@@ -74,6 +74,26 @@ formula_compiler = ">=2.0.0"
 
 This requires formula compiler capability 2 or newer.
 
+### Capability 2.1.0: input lifecycle
+
+The binary's formula compiler capability is `2.1.0`. Version `2.1.0` adds the
+top-level `input_lifecycle` key (`"external"` or `"graph"`), compiled onto the
+workflow root as `gc.input_lifecycle`. A `2.0.0` compiler ignores unknown
+top-level keys, so it would compile a graph-owned workflow as externally owned
+and claim-time retirement would close the workflow's remaining steps once its
+input settled. A formula that declares `input_lifecycle` must therefore carry
+constraints that exclude `2.0.0` and select the graph compiler:
+
+```toml
+input_lifecycle = "graph"
+
+[requires]
+formula_compiler = ">=2.1.0"
+```
+
+`validateExplicitGraphCompilerRequirement` enforces this for compilation,
+fragment compilation, and the doctor check alike.
+
 ### Legacy alias
 
 During migration, this legacy form is accepted as an alias for
@@ -138,6 +158,8 @@ Minimum rules:
    `extends`; child formulas cannot weaken or erase parent requirements.
 9. Non-overlapping composed requirements are rejected with
    `formula.compiler_requirement_conflict`.
+10. A formula declaring `input_lifecycle` must have requirements that exclude
+    compiler capability `2.0.0` and select the graph compiler.
 
 Gas City should use a standard semver comparator implementation rather than a
 custom parser.
