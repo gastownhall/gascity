@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/supervisor"
 )
 
@@ -211,6 +213,33 @@ func TestDecideDriftAction(t *testing.T) {
 			wantDryRun:    true,
 			wantBinaryBit: true,
 			wantRefusal:   refusalSharedSupervisor,
+		},
+		{
+			name:          "other city config unreadable + --allow-supervisor-restart + drift (still fails closed)",
+			localBuildID:  localID,
+			supervisorID:  driftedID,
+			flags:         driftFlags{OtherCities: []string{"a (/a)"}, OtherUnreadable: []string{"a (/a): boom"}, AllowSharedRestart: true},
+			wantError:     true,
+			wantBinaryBit: true,
+			wantRefusal:   refusalKillSwitchUnknown,
+		},
+		{
+			name:          "other city kill-switch + another city's config unreadable + drift (the kill switch is named)",
+			localBuildID:  localID,
+			supervisorID:  driftedID,
+			flags:         driftFlags{OtherCities: []string{"a (/a)", "b (/b)"}, OtherKillSwitches: []string{"a (/a)"}, OtherUnreadable: []string{"b (/b): boom"}, AllowSharedRestart: true},
+			wantError:     true,
+			wantBinaryBit: true,
+			wantRefusal:   refusalKillSwitch,
+		},
+		{
+			name:          "--dry-run + other city config unreadable + drift (reports the refusal)",
+			localBuildID:  localID,
+			supervisorID:  driftedID,
+			flags:         driftFlags{DryRun: true, OtherCities: []string{"a (/a)"}, OtherUnreadable: []string{"a (/a): boom"}, AllowSharedRestart: true},
+			wantDryRun:    true,
+			wantBinaryBit: true,
+			wantRefusal:   refusalKillSwitchUnknown,
 		},
 	}
 
@@ -1063,5 +1092,188 @@ func TestRunStartDriftCheck_DryRunReportsSharedSupervisorRefusal(t *testing.T) {
 	}
 	if strings.Contains(out, "(would auto-restart; --dry-run)") {
 		t.Errorf("stdout claims a real run would auto-restart:\n%s", out)
+	}
+}
+
+// TestReadCityKillSwitch pins how a city's [daemon].auto_restart_on_drift
+// kill switch is read: only that key is decoded, so an error elsewhere in
+// the config cannot hide it; a missing city.toml sets none; a city.toml that
+// exists but cannot be read or decoded is an error, never "no kill switch".
+func TestReadCityKillSwitch(t *testing.T) {
+	writeConfig := func(content string) func(*testing.T, string) {
+		return func(t *testing.T, dir string) { writeCityToml(t, dir, content) }
+	}
+	for _, tc := range []struct {
+		name           string
+		setup          func(t *testing.T, dir string)
+		wantKillSwitch bool
+		wantErr        string
+	}{
+		{name: "missing city directory", setup: func(t *testing.T, dir string) {
+			if err := os.Remove(dir); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "no city.toml", setup: func(*testing.T, string) {}},
+		{name: "unset", setup: writeConfig("[workspace]\nname = \"production\"\n")},
+		{name: "enabled", setup: writeConfig("[daemon]\nauto_restart_on_drift = true\n")},
+		{name: "kill switch", setup: writeConfig("[daemon]\nauto_restart_on_drift = false\n"), wantKillSwitch: true},
+		{name: "kill switch beside a field the config loader rejects", setup: writeConfig(killSwitchBesideRejectedFieldToml), wantKillSwitch: true},
+		{name: "syntax error", setup: writeConfig(killSwitchWithSyntaxErrorToml), wantErr: "parsing"},
+		{name: "kill switch of the wrong type", setup: writeConfig("[daemon]\nauto_restart_on_drift = \"no\"\n"), wantErr: "parsing"},
+		{name: "city.toml is a directory", setup: func(t *testing.T, dir string) {
+			if err := os.Mkdir(filepath.Join(dir, "city.toml"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, wantErr: "city.toml"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "production")
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			tc.setup(t, dir)
+			got, err := readCityKillSwitch(dir)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("readCityKillSwitch = (%v, %v), want an error mentioning %q", got, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got != tc.wantKillSwitch {
+				t.Fatalf("readCityKillSwitch = (%v, %v), want (%v, nil)", got, err, tc.wantKillSwitch)
+			}
+		})
+	}
+}
+
+// killSwitchBesideRejectedFieldToml sets the kill switch in a city.toml that
+// config.Load rejects for an unrelated reason: the removed [dolt].mode field.
+const killSwitchBesideRejectedFieldToml = "[workspace]\nname = \"production\"\n\n[daemon]\nauto_restart_on_drift = false\n\n[dolt]\nmode = \"server\"\n"
+
+// killSwitchWithSyntaxErrorToml sets the kill switch in a city.toml that is
+// not valid TOML, as one caught mid-edit.
+const killSwitchWithSyntaxErrorToml = "[workspace]\nname = \"production\"\n\n[daemon]\nauto_restart_on_drift = false\n\n[agent\n"
+
+// TestReadDaemonAutoRestartReadsTheTargetKillSwitch pins the target city's
+// own read: its kill switch is honored beside a field the config loader
+// rejects, and a city.toml that cannot be decoded leaves auto-restart on.
+func TestReadDaemonAutoRestartReadsTheTargetKillSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name, cityToml string
+		want           bool
+	}{
+		{name: "unset", cityToml: "[workspace]\nname = \"production\"\n", want: true},
+		{name: "kill switch", cityToml: "[daemon]\nauto_restart_on_drift = false\n", want: false},
+		{name: "kill switch beside a field the config loader rejects", cityToml: killSwitchBesideRejectedFieldToml, want: false},
+		{name: "syntax error", cityToml: killSwitchWithSyntaxErrorToml, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeCityToml(t, dir, tc.cityToml)
+			if got := readDaemonAutoRestart(dir); got != tc.want {
+				t.Fatalf("readDaemonAutoRestart = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRunStartDriftCheck_OtherCityKillSwitchHonoredBesideRejectedField pins
+// that another city's kill switch blocks the restart, even with
+// --allow-supervisor-restart, when the rest of that city's city.toml fails
+// the config loader (as a stricter new build may reject it).
+func TestRunStartDriftCheck_OtherCityKillSwitchHonoredBesideRejectedField(t *testing.T) {
+	cityPath, setCommit := driftCheckEnv(t, "old-build-id")
+	setCommit("new-build-id")
+
+	oldDry, oldNoAR, oldAllow := dryRunMode, noAutoRestartMode, allowSupervisorRestart
+	dryRunMode, noAutoRestartMode, allowSupervisorRestart = false, false, true
+	t.Cleanup(func() { dryRunMode, noAutoRestartMode, allowSupervisorRestart = oldDry, oldNoAR, oldAllow })
+
+	productionCity := registerOtherDriftCity(t, killSwitchBesideRejectedFieldToml)
+	if _, err := config.Load(fsys.OSFS{}, filepath.Join(productionCity, "city.toml")); err == nil {
+		t.Fatal("fixture premise: config.Load must reject production's city.toml")
+	}
+	killed, spawned, systemctl := countingRestartHelpers(t)
+
+	var stdout, stderr bytes.Buffer
+	exitCode, cont := runStartDriftCheck(cityPath, &stdout, &stderr)
+	if *killed != 0 || *spawned != 0 || *systemctl != 0 {
+		t.Fatalf("restart attempted despite city production's kill switch (kill=%d spawn=%d systemctl=%d)\nstderr:\n%s", *killed, *spawned, *systemctl, stderr.String())
+	}
+	if exitCode != 1 || cont {
+		t.Fatalf("runStartDriftCheck = (%d, %v), want (1, false)\nstderr:\n%s", exitCode, cont, stderr.String())
+	}
+	for _, want := range []string{"production", productionCity, "auto_restart_on_drift = false"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr missing %q:\n%s", want, stderr.String())
+		}
+	}
+}
+
+// TestRunStartDriftCheck_UnreadableOtherCityConfigBlocksAllowedRestart pins
+// that another city whose city.toml cannot be decoded blocks the restart
+// even with --allow-supervisor-restart: whether its kill switch forbids the
+// restart is unknown, so gc start refuses, naming the city and the error,
+// and does not offer the flag that cannot help.
+func TestRunStartDriftCheck_UnreadableOtherCityConfigBlocksAllowedRestart(t *testing.T) {
+	cityPath, setCommit := driftCheckEnv(t, "old-build-id")
+	setCommit("new-build-id")
+
+	oldDry, oldNoAR, oldAllow := dryRunMode, noAutoRestartMode, allowSupervisorRestart
+	dryRunMode, noAutoRestartMode, allowSupervisorRestart = false, false, true
+	t.Cleanup(func() { dryRunMode, noAutoRestartMode, allowSupervisorRestart = oldDry, oldNoAR, oldAllow })
+
+	productionCity := registerOtherDriftCity(t, killSwitchWithSyntaxErrorToml)
+	killed, spawned, systemctl := countingRestartHelpers(t)
+
+	var stdout, stderr bytes.Buffer
+	exitCode, cont := runStartDriftCheck(cityPath, &stdout, &stderr)
+	if *killed != 0 || *spawned != 0 || *systemctl != 0 {
+		t.Fatalf("restart attempted although production's kill switch cannot be read (kill=%d spawn=%d systemctl=%d)\nstderr:\n%s", *killed, *spawned, *systemctl, stderr.String())
+	}
+	if exitCode != 1 || cont {
+		t.Fatalf("runStartDriftCheck = (%d, %v), want (1, false)\nstderr:\n%s", exitCode, cont, stderr.String())
+	}
+	for _, want := range []string{"production", filepath.Join(productionCity, "city.toml"), "parsing", "auto_restart_on_drift", supervisorRestartGuidance()} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr missing %q:\n%s", want, stderr.String())
+		}
+	}
+	if strings.Contains(stderr.String(), "--allow-supervisor-restart") {
+		t.Errorf("stderr offers --allow-supervisor-restart, which cannot allow this restart:\n%s", stderr.String())
+	}
+	if got := len(loadDriftRestartHistory(driftRestartHistoryPath())); got != 0 {
+		t.Errorf("drift restart history entries = %d, want 0: a refused restart must not spend the loop-guard budget", got)
+	}
+}
+
+// TestRunStartDriftCheck_DryRunReportsUnreadableOtherCityConfig pins that
+// --dry-run says a real run would refuse because another city's kill switch
+// cannot be read, and names that city.
+func TestRunStartDriftCheck_DryRunReportsUnreadableOtherCityConfig(t *testing.T) {
+	cityPath, setCommit := driftCheckEnv(t, "old-build-id")
+	setCommit("new-build-id")
+
+	oldDry, oldNoAR, oldAllow := dryRunMode, noAutoRestartMode, allowSupervisorRestart
+	dryRunMode, noAutoRestartMode, allowSupervisorRestart = true, false, true
+	t.Cleanup(func() { dryRunMode, noAutoRestartMode, allowSupervisorRestart = oldDry, oldNoAR, oldAllow })
+
+	productionCity := registerOtherDriftCity(t, killSwitchWithSyntaxErrorToml)
+	killed, spawned, systemctl := countingRestartHelpers(t)
+
+	var stdout, stderr bytes.Buffer
+	exitCode, cont := runStartDriftCheck(cityPath, &stdout, &stderr)
+	if exitCode != 0 || cont {
+		t.Fatalf("runStartDriftCheck = (%d, %v), want (0, false) on --dry-run", exitCode, cont)
+	}
+	if *killed != 0 || *spawned != 0 || *systemctl != 0 {
+		t.Fatalf("--dry-run restarted the supervisor (kill=%d spawn=%d systemctl=%d)", *killed, *spawned, *systemctl)
+	}
+	out := stdout.String()
+	for _, want := range []string{"would refuse", "unreadable city.toml: production", filepath.Join(productionCity, "city.toml"), "--dry-run"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout missing %q:\n%s", want, out)
+		}
 	}
 }

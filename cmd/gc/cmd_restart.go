@@ -76,15 +76,14 @@ func cmdRestartJSON(args []string, stdout, stderr io.Writer, jsonOut bool) int {
 
 // restartWouldRefuseDrift reports whether the start leg of gc restart would
 // refuse to restart a drifted supervisor. It checks before the stop leg so
-// a refusal leaves the city registered and running instead of stopped. On
-// refusal it writes the reason to stderr.
+// a refusal stops nothing. On refusal it writes the reason to stderr.
 func restartWouldRefuseDrift(cityPath string, stderr io.Writer) bool {
 	probe, ok := probeStartDrift(cityPath)
 	if !ok || !probe.Result.Error {
 		return false
 	}
 	printStartDriftRefusal(stderr, probe)
-	fmt.Fprintln(stderr, "gc restart: nothing was stopped; the city is still registered and running.") //nolint:errcheck // best-effort stderr
+	fmt.Fprintln(stderr, "gc restart: nothing was stopped.") //nolint:errcheck // best-effort stderr
 	return true
 }
 

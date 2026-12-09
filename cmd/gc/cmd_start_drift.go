@@ -13,8 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/gastownhall/gascity/internal/config"
-	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/pidutil"
 )
 
@@ -28,7 +28,9 @@ import (
 // registered city; TenantsUnknown means the registry could not be read, so
 // the set of affected cities is unknown. OtherKillSwitches names the other
 // cities whose own `[daemon].auto_restart_on_drift = false` kill switch
-// forbids the restart. AllowSharedRestart is the
+// forbids the restart; OtherUnreadable names, with the error, the other
+// cities whose city.toml exists but cannot be read, so whether their kill
+// switch forbids the restart is unknown. AllowSharedRestart is the
 // `--allow-supervisor-restart` flag, which permits restarting a supervisor
 // that serves other cities.
 type driftFlags struct {
@@ -37,6 +39,7 @@ type driftFlags struct {
 	KillSwitchActive   bool
 	OtherCities        []string
 	OtherKillSwitches  []string
+	OtherUnreadable    []string
 	TenantsUnknown     bool
 	AllowSharedRestart bool
 }
@@ -52,6 +55,10 @@ const (
 	// refusalKillSwitch is a `[daemon].auto_restart_on_drift = false`
 	// kill switch in a city the restart would cycle.
 	refusalKillSwitch
+	// refusalKillSwitchUnknown means the city.toml of another city the
+	// restart would cycle cannot be read, so whether its kill switch
+	// forbids the restart is unknown.
+	refusalKillSwitchUnknown
 	// refusalTenantsUnknown means the city registry could not be read, so
 	// the cities a restart would cycle are unknown.
 	refusalTenantsUnknown
@@ -69,6 +76,8 @@ func driftRestartRefusal(flags driftFlags) driftRefusal {
 		return refusalNoAutoRestart
 	case flags.KillSwitchActive || len(flags.OtherKillSwitches) > 0:
 		return refusalKillSwitch
+	case len(flags.OtherUnreadable) > 0:
+		return refusalKillSwitchUnknown
 	case flags.TenantsUnknown:
 		return refusalTenantsUnknown
 	case len(flags.OtherCities) > 0 && !flags.AllowSharedRestart:
@@ -361,7 +370,9 @@ func probeStartDrift(cityPath string) (startDriftProbe, bool) {
 	if detectGCBinaryDrift(localGCBinaryIdentity(), status) {
 		// Only a drifted supervisor can be restarted, so the other cities
 		// it serves are read only once drift is known.
-		flags.OtherCities, flags.OtherKillSwitches, tenantsErr = driftRestartTenants(cityPath)
+		var tenants supervisorTenants
+		tenants, tenantsErr = driftRestartTenants(cityPath)
+		flags.OtherCities, flags.OtherKillSwitches, flags.OtherUnreadable = tenants.Cities, tenants.KillSwitches, tenants.Unreadable
 		flags.TenantsUnknown = tenantsErr != nil
 	}
 	return startDriftProbe{
@@ -561,23 +572,50 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 	return 0, true
 }
 
-// driftRestartTenants lists, as "name (path)", the registered cities other
-// than cityPath that a restart of the shared supervisor would cycle, and the
-// subset whose [daemon].auto_restart_on_drift kill switch forbids it.
-func driftRestartTenants(cityPath string) (cities, killSwitches []string, err error) {
+// supervisorTenants describes the registered cities, other than the
+// target, that a restart of the shared supervisor would cycle.
+type supervisorTenants struct {
+	// Cities labels every other registered city as "name (path)".
+	Cities []string
+	// KillSwitches labels the cities whose
+	// [daemon].auto_restart_on_drift = false kill switch forbids the
+	// restart.
+	KillSwitches []string
+	// Unreadable labels, as "name (path): error", the cities whose
+	// city.toml exists but cannot be read, so whether their kill switch
+	// forbids the restart is unknown.
+	Unreadable []string
+}
+
+// driftRestartTenants reads the registered cities other than cityPath that
+// a restart of the shared supervisor would cycle, and each one's kill
+// switch. The error is the registry read error.
+func driftRestartTenants(cityPath string) (supervisorTenants, error) {
 	others, err := otherRegisteredCities(cityPath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("reading the city registry: %w", err)
+		return supervisorTenants{}, fmt.Errorf("reading the city registry: %w", err)
 	}
-	cities = make([]string, 0, len(others))
+	tenants := supervisorTenants{Cities: make([]string, 0, len(others))}
 	for _, e := range others {
 		label := fmt.Sprintf("%s (%s)", e.EffectiveName(), e.Path)
-		cities = append(cities, label)
-		if !readDaemonAutoRestart(e.Path) {
-			killSwitches = append(killSwitches, label)
+		tenants.Cities = append(tenants.Cities, label)
+		killSwitch, err := readCityKillSwitch(e.Path)
+		switch {
+		case err != nil:
+			tenants.Unreadable = append(tenants.Unreadable, fmt.Sprintf("%s: %v", label, err))
+		case killSwitch:
+			tenants.KillSwitches = append(tenants.KillSwitches, label)
 		}
 	}
-	return cities, killSwitches, nil
+	return tenants, nil
+}
+
+// printCityList writes each of cities on its own indented line after
+// prefix.
+func printCityList(w io.Writer, prefix string, cities []string) {
+	for _, city := range cities {
+		fmt.Fprintf(w, "  %s%s\n", prefix, city) //nolint:errcheck // best-effort output
+	}
 }
 
 // printDriftRefusal writes the operator-facing error for a drift restart
@@ -592,18 +630,18 @@ func printDriftRefusal(w io.Writer, refusal driftRefusal, flags driftFlags, tena
 		}
 		if len(flags.OtherKillSwitches) > 0 {
 			fmt.Fprintln(w, "error: supervisor binary drift; auto-restart disabled by [daemon].auto_restart_on_drift = false in the city.toml of other cities the shared supervisor serves:") //nolint:errcheck // best-effort stderr
-			for _, city := range flags.OtherKillSwitches {
-				fmt.Fprintf(w, "  - %s\n", city) //nolint:errcheck // best-effort stderr
-			}
+			printCityList(w, "- ", flags.OtherKillSwitches)
 			fmt.Fprintf(w, "Restart manually with '%s'.\n", guidance) //nolint:errcheck // best-effort stderr
 		}
+	case refusalKillSwitchUnknown:
+		fmt.Fprintln(w, "error: supervisor binary drift; cannot read the city.toml of other cities the shared supervisor serves, so whether their [daemon].auto_restart_on_drift kill switch forbids a restart is unknown:") //nolint:errcheck // best-effort stderr
+		printCityList(w, "- ", flags.OtherUnreadable)
+		fmt.Fprintf(w, "Fix those files, or restart the supervisor explicitly with '%s'.\n", guidance) //nolint:errcheck // best-effort stderr
 	case refusalTenantsUnknown:
 		fmt.Fprintf(w, "error: supervisor binary drift; cannot tell which other cities the shared supervisor serves (%v), so it will not be restarted from a city-scoped command. Restart it explicitly with '%s'.\n", tenantsErr, guidance) //nolint:errcheck // best-effort stderr
 	case refusalSharedSupervisor:
 		fmt.Fprintf(w, "error: supervisor binary drift; the shared supervisor also serves %s:\n", pluralCities(len(flags.OtherCities))) //nolint:errcheck // best-effort stderr
-		for _, city := range flags.OtherCities {
-			fmt.Fprintf(w, "  - %s\n", city) //nolint:errcheck // best-effort stderr
-		}
+		printCityList(w, "- ", flags.OtherCities)
 		fmt.Fprintf(w, "Restarting it would cycle every city above, so a city-scoped command will not do it. Restart it explicitly with '%s', or rerun with --%s.\n", guidance, allowSupervisorRestartFlag) //nolint:errcheck // best-effort stderr
 	default:
 		fmt.Fprintf(w, "error: supervisor binary drift; rerun 'gc start' (or '%s') to apply changes.\n", guidance) //nolint:errcheck // best-effort stderr
@@ -621,9 +659,10 @@ func printDriftDryRunOutcome(w io.Writer, refusal driftRefusal, flags driftFlags
 		fmt.Fprintln(w, "(would refuse to auto-restart: --no-auto-restart; --dry-run)") //nolint:errcheck // best-effort stdout
 	case refusalKillSwitch:
 		fmt.Fprintln(w, "(would refuse to auto-restart: [daemon].auto_restart_on_drift = false; --dry-run)") //nolint:errcheck // best-effort stdout
-		for _, city := range flags.OtherKillSwitches {
-			fmt.Fprintf(w, "  kill switch set by: %s\n", city) //nolint:errcheck // best-effort stdout
-		}
+		printCityList(w, "kill switch set by: ", flags.OtherKillSwitches)
+	case refusalKillSwitchUnknown:
+		fmt.Fprintln(w, "(would refuse to auto-restart: cannot read the [daemon].auto_restart_on_drift kill switch of other cities; --dry-run)") //nolint:errcheck // best-effort stdout
+		printCityList(w, "unreadable city.toml: ", flags.OtherUnreadable)
 	case refusalTenantsUnknown:
 		fmt.Fprintf(w, "(would refuse to auto-restart: cannot tell which other cities the shared supervisor serves (%v); --dry-run)\n", tenantsErr) //nolint:errcheck // best-effort stdout
 	case refusalSharedSupervisor:
@@ -631,9 +670,7 @@ func printDriftDryRunOutcome(w io.Writer, refusal driftRefusal, flags driftFlags
 	}
 	if len(flags.OtherCities) > 0 {
 		fmt.Fprintf(w, "A supervisor restart would cycle %s:\n", pluralCities(len(flags.OtherCities))) //nolint:errcheck // best-effort stdout
-		for _, city := range flags.OtherCities {
-			fmt.Fprintf(w, "  - %s\n", city) //nolint:errcheck // best-effort stdout
-		}
+		printCityList(w, "- ", flags.OtherCities)
 	}
 }
 
@@ -739,17 +776,40 @@ func readSupervisorExeLink(pid int) (string, bool, error) {
 	return path, deleted, nil
 }
 
-// readDaemonAutoRestart loads city.toml's [daemon].auto_restart_on_drift
-// setting. Returns true (the safe default) when the config can't be
-// loaded — startup-blocking config errors are a separate concern and
-// shouldn't piggy-back on the drift path.
+// readDaemonAutoRestart reads the target city's
+// [daemon].auto_restart_on_drift setting. Returns true (the safe default)
+// when city.toml can't be read or decoded — startup-blocking config errors
+// are a separate concern and shouldn't piggy-back on the drift path.
 func readDaemonAutoRestart(cityPath string) bool {
+	killSwitch, err := readCityKillSwitch(cityPath)
+	return err != nil || !killSwitch
+}
+
+// readCityKillSwitch reports whether the city.toml in cityPath sets the
+// [daemon].auto_restart_on_drift = false kill switch. It decodes only that
+// key, matching it as the config loader does, so an error elsewhere in the
+// file cannot hide the kill switch. A missing city.toml (a registry entry
+// whose city is gone) sets none; one that exists but cannot be read or
+// decoded returns the error.
+func readCityKillSwitch(cityPath string) (bool, error) {
 	tomlPath := filepath.Join(cityPath, "city.toml")
-	cfg, err := config.Load(fsys.OSFS{}, tomlPath)
-	if err != nil {
-		return true
+	data, err := os.ReadFile(tomlPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	return cfg.Daemon.AutoRestartOnDriftEnabled()
+	if err != nil {
+		return false, err
+	}
+	var peek struct {
+		Daemon struct {
+			AutoRestartOnDrift *bool `toml:"auto_restart_on_drift"`
+		} `toml:"daemon"`
+	}
+	if _, err := toml.Decode(string(data), &peek); err != nil {
+		return false, fmt.Errorf("parsing %s: %w", tomlPath, err)
+	}
+	daemon := config.DaemonConfig{AutoRestartOnDrift: peek.Daemon.AutoRestartOnDrift}
+	return !daemon.AutoRestartOnDriftEnabled(), nil
 }
 
 // defaultRestartHelpers wires the production restartHelpers using the

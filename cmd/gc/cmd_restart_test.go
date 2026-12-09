@@ -878,7 +878,7 @@ func TestRestartRefusesSharedSupervisorDriftBeforeStopLeg(t *testing.T) {
 	if _, registered, err := registeredCityEntry(cityPath); err != nil || !registered {
 		t.Fatalf("target city registered = %v (err %v), want still registered", registered, err)
 	}
-	for _, want := range []string{"production", "--allow-supervisor-restart"} {
+	for _, want := range []string{"production", "--allow-supervisor-restart", "gc restart: nothing was stopped."} {
 		if !strings.Contains(stderr.String(), want) {
 			t.Errorf("stderr missing %q:\n%s", want, stderr.String())
 		}

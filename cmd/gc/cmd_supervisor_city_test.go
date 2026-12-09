@@ -3220,6 +3220,43 @@ func TestConfirmCrossCitySupervisorImpactNoPromptWarnsAndProceeds(t *testing.T) 
 	}
 }
 
+// TestConfirmCrossCitySupervisorImpactOffersRestartFlagOnlyWhereCarried
+// pins that the cross-city warning offers --allow-supervisor-restart only to
+// gc start, the verb that does not prompt and carries the flag; gc init and
+// gc register, which prompt, reject it.
+func TestConfirmCrossCitySupervisorImpactOffersRestartFlagOnlyWhereCarried(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		promptOnImpact bool
+		wantFlag       bool
+	}{
+		{name: "gc start", promptOnImpact: false, wantFlag: true},
+		{name: "gc init and gc register", promptOnImpact: true, wantFlag: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_HOME", t.TempDir())
+			if err := supervisor.NewRegistry(supervisor.RegistryPath()).Register(filepath.Join(t.TempDir(), "other-city"), "other-city"); err != nil {
+				t.Fatalf("seed register other: %v", err)
+			}
+			oldAlive, oldYes := supervisorAliveHook, assumeYesForSupervisorCycle
+			supervisorAliveHook, assumeYesForSupervisorCycle = func() int { return 1234 }, true
+			t.Cleanup(func() { supervisorAliveHook, assumeYesForSupervisorCycle = oldAlive, oldYes })
+
+			var stderr bytes.Buffer
+			if !confirmCrossCitySupervisorImpact(filepath.Join(t.TempDir(), "new-city"), tc.promptOnImpact, &stderr) {
+				t.Fatalf("--yes should proceed; stderr=%q", stderr.String())
+			}
+			out := stderr.String()
+			if got := strings.Contains(out, "--allow-supervisor-restart"); got != tc.wantFlag {
+				t.Fatalf("warning offers --allow-supervisor-restart = %v, want %v:\n%s", got, tc.wantFlag, out)
+			}
+			if !strings.Contains(out, "deliberate supervisor restart") {
+				t.Fatalf("warning should name the deliberate supervisor restart:\n%s", out)
+			}
+		})
+	}
+}
+
 // erroringSupervisorRegistry is a test double that fails List with a fixed
 // error, used to validate the fail-open-with-warning behavior on registry
 // read errors (PR #2638 review feedback C1).
