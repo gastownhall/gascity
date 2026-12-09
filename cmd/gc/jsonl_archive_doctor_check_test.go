@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
@@ -616,5 +617,141 @@ func TestFormatArchivePushFailureMessage(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("formatArchivePushFailureMessage(%d, %q) = %q, want %q", tt.count, tt.stderr, got, tt.want)
 		}
+	}
+}
+
+// jsonlDoctorNow is the injected doctor clock for scope-export freshness tests.
+var jsonlDoctorNow = time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+
+func runJsonlArchiveCheckAt(t *testing.T, cityPath string, env map[string]string, now time.Time) *doctor.CheckResult {
+	t.Helper()
+	check := newJsonlArchiveDoctorCheck(cityPath)
+	check.getenv = stubArchiveEnv{vars: env}.get
+	check.now = func() time.Time { return now }
+	return check.Run(&doctor.CheckContext{CityPath: cityPath})
+}
+
+// stamp formats a time jsonl-export.sh would write: UTC RFC3339, whole seconds.
+func stamp(at time.Time) string { return at.UTC().Format(time.RFC3339) }
+
+// jsonlArchiveMode sets up one of the check's four mode exits: the archive
+// remote configuration plus the push-health state keys that select it.
+type jsonlArchiveMode struct {
+	name         string
+	origin       string // "" for none
+	pushState    string // push-health state keys, comma-terminated
+	wantStatus   doctor.CheckStatus
+	wantSeverity doctor.CheckSeverity
+	wantText     string
+	wantHint     string // "" when the mode has no hint of its own
+}
+
+func jsonlArchiveModes(t *testing.T) []jsonlArchiveMode {
+	return []jsonlArchiveMode{
+		{"push mode", "https://example.invalid/archive.git", `"last_push_at":"2026-05-11T12:00:00Z",`, doctor.StatusWarning, doctor.SeverityAdvisory, "push mode, last successful push 2026-05-11T12:00:00Z", ""},
+		{"local-only", "", "", doctor.StatusWarning, doctor.SeverityBlocking, "local-only mode", "remote add origin"},
+		{"push failures", "https://example.invalid/archive.git", `"consecutive_push_failures":2,`, doctor.StatusError, doctor.SeverityBlocking, "2 consecutive push failure(s)", "verify credentials"},
+		{"local-path origin", filepath.Join(t.TempDir(), "archive.git"), "", doctor.StatusWarning, doctor.SeverityBlocking, "local-path origin configured", "remote set-url origin"},
+	}
+}
+
+// setupJsonlArchiveMode builds the archive and state for mode with the given
+// scope_exports JSON value ("" leaves the record absent).
+func setupJsonlArchiveMode(t *testing.T, mode jsonlArchiveMode, scopeExports string) (string, map[string]string) {
+	t.Helper()
+	cityDir := t.TempDir()
+	stateDir := t.TempDir()
+	archiveDir := filepath.Join(cityDir, "archive")
+	initBareArchiveRepo(t, archiveDir, false)
+	if mode.origin != "" {
+		runGit(t, archiveDir, "remote", "add", "origin", mode.origin)
+	}
+	body := "{" + mode.pushState
+	if scopeExports != "" {
+		body += `"scope_exports":` + scopeExports + ","
+	}
+	writeArchiveState(t, stateDir, strings.TrimSuffix(body, ",")+"}")
+	return cityDir, map[string]string{"GC_PACK_STATE_DIR": stateDir, "GC_JSONL_ARCHIVE_REPO": archiveDir}
+}
+
+// AC-4: a recent run with a scope whose last export is 14 days old names the
+// scope and its age at every mode exit, keeping each mode's own diagnostic,
+// status, severity and hint, and raising a healthy push mode to an advisory
+// Warning.
+func TestJsonlArchiveDoctorCheck_StaleScopeExportWarnsInEveryMode(t *testing.T) {
+	record := `{"last_run_at":"` + stamp(jsonlDoctorNow.Add(-15*time.Minute)) + `","scopes":{` +
+		`"city":{"last_export_at":"` + stamp(jsonlDoctorNow.Add(-14*24*time.Hour)) + `"},` +
+		`"rig:api":{"last_export_at":"` + stamp(jsonlDoctorNow.Add(-15*time.Minute)) + `"}}}`
+	for _, mode := range jsonlArchiveModes(t) {
+		t.Run(mode.name, func(t *testing.T) {
+			cityDir, env := setupJsonlArchiveMode(t, mode, record)
+			result := runJsonlArchiveCheckAt(t, cityDir, env, jsonlDoctorNow)
+
+			if result.Status != mode.wantStatus || result.Severity != mode.wantSeverity {
+				t.Fatalf("status/severity = %v/%v, want %v/%v; result=%#v", result.Status, result.Severity, mode.wantStatus, mode.wantSeverity, result)
+			}
+			const finding = `scope city: last export 336h0m0s ago, over the 24h0m0s limit`
+			if !strings.Contains(result.Message, mode.wantText) || !strings.Contains(result.Message, finding) {
+				t.Fatalf("message = %q, want the mode diagnostic %q and %q", result.Message, mode.wantText, finding)
+			}
+			if strings.Contains(result.Message, "rig:api") {
+				t.Fatalf("message = %q names the fresh scope rig:api", result.Message)
+			}
+			if len(result.Details) != 1 || result.Details[0] != finding {
+				t.Fatalf("details = %q, want exactly [%q]", result.Details, finding)
+			}
+			if !strings.Contains(result.FixHint, mode.wantHint) || !strings.Contains(result.FixHint, "gc order history jsonl-export") || !strings.Contains(result.FixHint, "gc order check") {
+				t.Fatalf("fix hint = %q, want %q plus the order inspection commands", result.FixHint, mode.wantHint)
+			}
+		})
+	}
+}
+
+// AC-4: age is strictly over 24h to warn, a never-exported scope ages from
+// tracked_since, and findings are sorted by scope.
+func TestJsonlArchiveDoctorCheck_StaleScopeExportBoundaryAndTracking(t *testing.T) {
+	runAt := stamp(jsonlDoctorNow.Add(-time.Minute))
+	for _, tc := range []struct {
+		name   string
+		scopes string
+		want   []string
+	}{
+		{"exactly 24h is within the limit", `"city":{"last_export_at":"` + stamp(jsonlDoctorNow.Add(-24*time.Hour)) + `"}`, nil},
+		{
+			"one second over 24h warns", `"city":{"last_export_at":"` + stamp(jsonlDoctorNow.Add(-24*time.Hour-time.Second)) + `"}`,
+			[]string{"scope city: last export 24h0m0s ago, over the 24h0m0s limit"},
+		},
+		{
+			"never exported ages from tracked_since", `"rig:new":{"tracked_since":"` + stamp(jsonlDoctorNow.Add(-30*time.Hour)) + `"}`,
+			[]string{"scope rig:new: no export since tracking began 30h0m0s ago, over the 24h0m0s limit"},
+		},
+		{"tracked under 24h is within the limit", `"rig:new":{"tracked_since":"` + stamp(jsonlDoctorNow.Add(-23*time.Hour)) + `"}`, nil},
+		{
+			"findings sorted by scope", `"rig:zeta":{"last_export_at":"` + stamp(jsonlDoctorNow.Add(-48*time.Hour)) + `"},` +
+				`"city":{"last_export_at":"` + stamp(jsonlDoctorNow.Add(-72*time.Hour)) + `"},` +
+				`"rig:alpha":{"tracked_since":"` + stamp(jsonlDoctorNow.Add(-25*time.Hour)) + `"}`,
+			[]string{
+				"scope city: last export 72h0m0s ago, over the 24h0m0s limit",
+				"scope rig:alpha: no export since tracking began 25h0m0s ago, over the 24h0m0s limit",
+				"scope rig:zeta: last export 48h0m0s ago, over the 24h0m0s limit",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityDir, env := setupJsonlArchiveMode(t, jsonlArchiveModes(t)[0], `{"last_run_at":"`+runAt+`","scopes":{`+tc.scopes+`}}`)
+			result := runJsonlArchiveCheckAt(t, cityDir, env, jsonlDoctorNow)
+			if tc.want == nil {
+				if result.Status != doctor.StatusOK || len(result.Details) != 0 {
+					t.Fatalf("result = %#v, want OK with no scope findings", result)
+				}
+				return
+			}
+			if result.Status != doctor.StatusWarning || result.Severity != doctor.SeverityAdvisory {
+				t.Fatalf("status/severity = %v/%v, want advisory Warning; result=%#v", result.Status, result.Severity, result)
+			}
+			if strings.Join(result.Details, "\n") != strings.Join(tc.want, "\n") {
+				t.Fatalf("details = %q, want %q", result.Details, tc.want)
+			}
+		})
 	}
 }

@@ -6,20 +6,48 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/git"
 )
 
+// jsonlScopeExportMaxAge is how long a tracked bead scope may go without an
+// export reaching the archive, while export runs continue, before
+// jsonl-archive warns. It matches the bd backup freshness horizon: 96 runs at
+// jsonl-export's default 15-minute interval.
+const jsonlScopeExportMaxAge = 24 * time.Hour
+
 // jsonlArchiveState mirrors the keys the jsonl-export.sh script persists in
-// its state file. Only the push-health fields are read here; other keys
-// (pending spike alerts, etc.) are intentionally ignored so this check stays
-// a narrow projection of "is the archive being backed up off-box?".
+// its state file. Only the push-health fields and the scope_exports record
+// are read here; other keys (pending spike alerts, etc.) are intentionally
+// ignored so this check stays a narrow projection of "is the archive being
+// backed up, off-box, for every scope?".
 type jsonlArchiveState struct {
 	ConsecutivePushFailures int    `json:"consecutive_push_failures,omitempty"`
 	LastPushAt              string `json:"last_push_at,omitempty"`
 	LastPushStderr          string `json:"last_push_stderr,omitempty"`
+	// ScopeExports is decoded on its own (see scopeExportFindings), so a
+	// malformed record cannot discard the push-health fields above.
+	ScopeExports json.RawMessage `json:"scope_exports,omitempty"`
+}
+
+// jsonlScopeExports is the scope_exports record jsonl-export.sh keeps: when
+// the exporter last ran and, per bead scope ("city" or "rig:<name>"), when
+// that scope last exported to the archive.
+type jsonlScopeExports struct {
+	LastRunAt string                      `json:"last_run_at"`
+	Scopes    map[string]jsonlScopeExport `json:"scopes"`
+}
+
+// jsonlScopeExport is one scope's entry: the run time of its last export that
+// reached the archive or, for a scope that has never exported, when the
+// exporter first saw it fail.
+type jsonlScopeExport struct {
+	LastExportAt string `json:"last_export_at,omitempty"`
+	TrackedSince string `json:"tracked_since,omitempty"`
 }
 
 type jsonlArchiveDoctorCheck struct {
@@ -28,6 +56,15 @@ type jsonlArchiveDoctorCheck struct {
 	getenv func(string) string
 	// git command override for tests. nil means use exec.Command("git", ...).
 	runGit func(dir string, args ...string) ([]byte, error)
+	// clock override for tests. nil means use time.Now.
+	now func() time.Time
+}
+
+func (c *jsonlArchiveDoctorCheck) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 func newJsonlArchiveDoctorCheck(cityPath string) *jsonlArchiveDoctorCheck {
@@ -201,7 +238,7 @@ func (c *jsonlArchiveDoctorCheck) Run(_ *doctor.CheckContext) *doctor.CheckResul
 	archiveRepo := c.resolveArchiveRepo()
 	stateFile := c.resolveStateFile()
 
-	_, stateExists, stateErr := c.readState(stateFile)
+	state, stateExists, stateErr := c.readState(stateFile)
 	if stateErr != nil {
 		r.Status = doctor.StatusError
 		r.Message = fmt.Sprintf("reading %s: %v", stateFile, stateErr)
@@ -226,8 +263,7 @@ func (c *jsonlArchiveDoctorCheck) Run(_ *doctor.CheckContext) *doctor.CheckResul
 		}
 	}
 
-	// Re-read the state so we can use the parsed values for push messaging.
-	state, _, _ := c.readState(stateFile)
+	scopeFindings := scopeExportFindings(state.ScopeExports, c.clock())
 
 	// When there's no archive repo yet but state exists (rare), we still
 	// report OK: the next run will create the repo.
@@ -249,14 +285,14 @@ func (c *jsonlArchiveDoctorCheck) Run(_ *doctor.CheckContext) *doctor.CheckResul
 		r.Status = doctor.StatusWarning
 		r.Message = "local-only mode — commits stay on this host, off-box backup disabled"
 		r.FixHint = fmt.Sprintf(`configure a remote with "git -C %s remote add origin <url>" to enable push mode`, archiveRepo)
-		return r
+		return withScopeExportFindings(r, scopeFindings)
 	}
 
 	if state.ConsecutivePushFailures > 0 {
 		r.Status = doctor.StatusError
 		r.Message = formatArchivePushFailureMessage(state.ConsecutivePushFailures, state.LastPushStderr)
 		r.FixHint = fmt.Sprintf(`check "git -C %s remote -v", verify credentials, then let the next jsonl-export run retry`, archiveRepo)
-		return r
+		return withScopeExportFindings(r, scopeFindings)
 	}
 
 	pushURLs, err := c.archivePushURLs(archiveRepo)
@@ -278,7 +314,7 @@ func (c *jsonlArchiveDoctorCheck) Run(_ *doctor.CheckContext) *doctor.CheckResul
 		r.Status = doctor.StatusWarning
 		r.Message = "local-path origin configured — commits stay on this host, off-box backup disabled"
 		r.FixHint = fmt.Sprintf(`replace origin with an off-box remote using "git -C %s remote set-url origin <url>"`, archiveRepo)
-		return r
+		return withScopeExportFindings(r, scopeFindings)
 	}
 
 	r.Status = doctor.StatusOK
@@ -286,6 +322,69 @@ func (c *jsonlArchiveDoctorCheck) Run(_ *doctor.CheckContext) *doctor.CheckResul
 		r.Message = fmt.Sprintf("push mode, last successful push %s", state.LastPushAt)
 	} else {
 		r.Message = "push mode, no pushes attempted yet"
+	}
+	return withScopeExportFindings(r, scopeFindings)
+}
+
+// scopeExportFindings names each scope in a scope_exports record whose last
+// export, or tracking start when it has never exported, is more than
+// jsonlScopeExportMaxAge before now. Findings are sorted. An absent record
+// yields none: freshness is then unmeasured, not stale.
+func scopeExportFindings(raw json.RawMessage, now time.Time) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var rec jsonlScopeExports
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return nil
+	}
+	var findings []string
+	for scope, entry := range rec.Scopes {
+		if finding, stale := staleScopeExportFinding(scope, entry, now); stale {
+			findings = append(findings, finding)
+		}
+	}
+	sort.Strings(findings)
+	return findings
+}
+
+// staleScopeExportFinding reports whether one scope entry is over the age
+// limit and, if so, the finding that names it.
+func staleScopeExportFinding(scope string, entry jsonlScopeExport, now time.Time) (string, bool) {
+	stampText, what := entry.LastExportAt, "last export"
+	if stampText == "" {
+		stampText, what = entry.TrackedSince, "no export since tracking began"
+	}
+	at, err := time.Parse(time.RFC3339, stampText)
+	if err != nil {
+		return "", false
+	}
+	age := now.Sub(at)
+	if age <= jsonlScopeExportMaxAge {
+		return "", false
+	}
+	return fmt.Sprintf("scope %s: %s %s ago, over the %s limit", scope, what, age.Round(time.Minute), jsonlScopeExportMaxAge), true
+}
+
+// withScopeExportFindings adds scope-export findings to a mode result. A
+// healthy result becomes an advisory Warning; a Warning or Error keeps its
+// status and severity. The findings join the mode's own message, Details
+// and hint.
+func withScopeExportFindings(r *doctor.CheckResult, findings []string) *doctor.CheckResult {
+	if len(findings) == 0 {
+		return r
+	}
+	if r.Status == doctor.StatusOK {
+		r.Status = doctor.StatusWarning
+		r.Severity = doctor.SeverityAdvisory
+	}
+	r.Message += "; " + strings.Join(findings, "; ")
+	r.Details = append(r.Details, findings...)
+	const hint = `see why the scope is not exporting with "gc order history jsonl-export" and "gc order check"`
+	if r.FixHint == "" {
+		r.FixHint = hint
+	} else {
+		r.FixHint += "; " + hint
 	}
 	return r
 }
