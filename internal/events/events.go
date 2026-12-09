@@ -440,8 +440,9 @@ const (
 	// BeadsSchemaMigrationPending fires when the supervisor's city init is
 	// refused because bd 1.4 will not open a store still at the bd 1.3 schema
 	// until the operator runs `bd migrate schema` in it. gc never migrates; it
-	// re-checks every minute. Emitted once per transition into that state, not
-	// per re-check; the payload names the schemas and the command.
+	// re-checks every minute. Emitted once per transition into that state and
+	// once more each time bd refuses another store, not per re-check; the
+	// payload names the store, the schemas and the command.
 	BeadsSchemaMigrationPending = "beads.schema.migration_pending"
 
 	// BeadsStoreNativeStoodDown fires once per scope when a running controller

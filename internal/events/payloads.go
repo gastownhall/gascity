@@ -253,8 +253,9 @@ type BeadsSchemaMigrationPendingPayload struct {
 	DBSchema int `json:"db_schema"`
 	// BinarySchema is the schema the city's bd expects (74 for bd 1.4).
 	BinarySchema int `json:"binary_schema"`
-	// Scope is the store bd refused: "city" or the rig's name. Empty when
-	// the init failure does not identify the scope.
+	// Scope is the store bd refused: "city" or "rig/<name>", as
+	// beads.blocked.recomputed names it. Empty when the init failure does not
+	// identify the scope.
 	Scope string `json:"scope"`
 	// Command is the operator's migration command for that scope, as gc
 	// start prints it: "cd <scope> && BEADS_DIR=<scope>/.beads bd migrate

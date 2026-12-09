@@ -231,14 +231,15 @@ migrated, gc refuses to start it too.
   (#9893).
 - **City event `beads.schema.migration_pending`**: a supervisor-run city
   whose store bd 1.4 refuses until `bd migrate schema` runs records it once
-  each time it enters that state, not on every re-check. The payload carries
-  `db_schema`, `binary_schema`, the store's `scope` (`city` or the rig's
-  name; empty when the failure names none) and the `command` `gc start`
-  prints for it. A failure that names no store, or one gc no longer lists,
-  gets the bare migration verb (`bd migrate schema`, with `--force` for a
-  store that syncs with a Dolt remote; a city that pins its bd gets the
-  pinned binary's path in place of `bd`), which names no store. gc never
-  runs it (#9892, #9901).
+  for each store bd refuses: when it enters that state, and again when bd
+  refuses the next store after a migration, not on every re-check. The
+  payload carries `db_schema`, `binary_schema`, the store's `scope` (`city`
+  or `rig/<name>`; empty when the failure names none) and the `command`
+  `gc start` prints for it. A failure that names no store, or one gc no
+  longer lists, gets the bare migration verb (`bd migrate schema`, with
+  `--force` for a store that syncs with a Dolt remote; a city that pins its
+  bd gets the pinned binary's path in place of `bd`), which names no store.
+  gc never runs it (#9892, #9901).
 - **Log event `beads.store.native_stood_down`**, recorded once per scope when
   the controller stands a native store down. It is not in the API's known
   event types (#9893).

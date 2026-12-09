@@ -1893,8 +1893,8 @@ var initFailureBDSeries = func(cityPath string) string {
 }
 
 // initFailureScopeProxied reports whether the bd scope an init failure names
-// is on bd's proxied-server path: the rig of an "init rig %q beads" step, the
-// city for "init city beads", and otherwise any scope of the city. A
+// (migrationEventScopeFromMessage) is on bd's proxied-server path, and for a
+// failure that names no listed scope, whether any scope of the city is. A
 // variable so tests choose the topology.
 var initFailureScopeProxied = func(cityPath, msg string) bool {
 	cfg, err := loadCityConfig(cityPath, io.Discard)
@@ -1902,14 +1902,11 @@ var initFailureScopeProxied = func(cityPath, msg string) bool {
 		cfg = nil
 	}
 	scopes := schemaMigrationScopes(cityPath, cfg)
-	for _, s := range scopes {
-		if s.Kind == "rig" && strings.Contains(msg, fmt.Sprintf("init rig %q beads:", s.Name)) {
-			return s.Proxied
-		}
-	}
-	for _, s := range scopes {
-		if s.Kind == "city" && strings.Contains(msg, "init city beads:") {
-			return s.Proxied
+	if kind, name, ok := migrationEventScopeFromMessage(msg); ok {
+		for _, s := range scopes {
+			if s.Kind == kind && s.Name == name {
+				return s.Proxied
+			}
 		}
 	}
 	for _, s := range scopes {
@@ -2318,13 +2315,14 @@ func startOneCity(
 			}
 			// The pending latch is the previous failure's class: it clears
 			// when the city leaves the class (another failure, or a
-			// successful init removing the record).
+			// successful init removing the record). The event also fires
+			// when bd refuses another store, so each refused store is named.
 			prevClass := initFailureTransient
 			if ifrec.lastError != "" {
 				prevClass = classifyInitFailureMessage(ifrec.lastError)
 			}
 			wasPending := prevClass == initFailureMigrationPending
-			emitPending = class == initFailureMigrationPending && !wasPending
+			emitPending = class == initFailureMigrationPending && (!wasPending || migrationPendingStoreChanged(ifrec.lastError, msg))
 			ifrec.count++
 			ifrec.dirAbsent = 0
 			delay := initFailureBackoffDelay(ifrec.count, msg)
