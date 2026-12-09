@@ -4774,3 +4774,157 @@ func TestDrainUnitConvoyControlID(t *testing.T) {
 		t.Fatalf("DrainUnitConvoyControlID(convoy of another kind) = %q, want empty", got)
 	}
 }
+
+// fenceDrainBead re-creates on a live bead the state a client killed
+// mid-instantiation leaves (#6179): open, gc.instantiating=true, type and
+// routing moved under the gc.deferred_* keys, as fenceGraphWorkflowBead does.
+func fenceDrainBead(t *testing.T, store beads.Store, id string) {
+	t.Helper()
+	b, err := store.Get(id)
+	if err != nil {
+		t.Fatalf("reading %s to fence: %v", id, err)
+	}
+	meta := map[string]string{
+		beadmeta.InstantiatingMetadataKey: "true",
+		beadmeta.DeferredTypeMetadataKey:  b.Type,
+	}
+	if routed := b.Metadata[beadmeta.RoutedToMetadataKey]; routed != "" {
+		meta[beadmeta.DeferredRoutedToMetadataKey] = routed
+		meta[beadmeta.RoutedToMetadataKey] = ""
+	}
+	gate := "gate"
+	if err := store.Update(id, beads.UpdateOpts{Type: &gate, Metadata: meta}); err != nil {
+		t.Fatalf("fencing %s: %v", id, err)
+	}
+}
+
+// seedDrainUnfinishedItemRoot seeds one drain item-root chain under key in
+// the shape a client killed mid-instantiation leaves; rootFenced names
+// whether the item root itself is still fenced (abandoned) or activated over
+// a fenced step.
+func seedDrainUnfinishedItemRoot(t *testing.T, store *beads.MemStore, key string, rootFenced bool) (root, step beads.Bead) {
+	t.Helper()
+	root, err := store.Create(beads.Bead{Title: "item root", Type: "task", Metadata: map[string]string{
+		beadmeta.ItemRootKeyMetadataKey:     key,
+		beadmeta.KindMetadataKey:            beadmeta.KindWorkflow,
+		beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step, err = store.Create(beads.Bead{Title: "item step", Type: "task", Metadata: map[string]string{
+		beadmeta.RootBeadIDMetadataKey: root.ID,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenceDrainBead(t, store, step.ID)
+	if rootFenced {
+		fenceDrainBead(t, store, root.ID)
+	}
+	return root, step
+}
+
+// TestDrainItemRootNeverAdoptsAFencedChain (#6179, AC-4): a drain manifest
+// row whose item-root key matches a chain a killed client left unfinished is
+// never adopted as the row's live item root: a fenced-root chain is retired
+// and a fresh item root minted for the row, and a chain whose root activated
+// over fenced steps is resumed and recorded as the row's item root.
+func TestDrainItemRootNeverAdoptsAFencedChain(t *testing.T) {
+	formulatest.EnableV2ForTest(t)
+	for _, tc := range []struct {
+		name       string
+		rootFenced bool
+	}{
+		{name: "fenced item root is retired, fresh root minted", rootFenced: true},
+		{name: "activated item root is resumed and recorded", rootFenced: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeDrainItemFormula(t, dir)
+			store := beads.NewMemStore()
+			runRoot, err := store.Create(beads.Bead{Title: "run root", Type: "task", Metadata: map[string]string{
+				beadmeta.KindMetadataKey:            beadmeta.KindWorkflow,
+				beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			control, err := store.Create(beads.Bead{Title: "drain", Type: "task", Metadata: map[string]string{
+				"gc.kind":                      "drain",
+				beadmeta.RootBeadIDMetadataKey: runRoot.ID,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			unit, err := store.Create(beads.Bead{Title: "unit", Type: "convoy"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			member, err := store.Create(beads.Bead{Title: "member", Type: "task"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, step := seedDrainUnfinishedItemRoot(t, store, "item-key-1", tc.rootFenced)
+			row := &drainManifestRow{Index: 0, MemberID: member.ID, ItemRootKey: "item-key-1"}
+			gotID, created, err := ensureDrainItemRoot(beadstest.Graph(store), control, unit, member, 1, row, "drain-item", nil, nil, ProcessOptions{FormulaSearchPaths: []string{dir}, Work: beadstest.Work(store)})
+			if err != nil {
+				t.Fatalf("ensureDrainItemRoot: %v", err)
+			}
+			afterRoot, err := store.Get(root.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			afterStep, err := store.Get(step.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.rootFenced {
+				if created != true {
+					t.Fatalf("ensureDrainItemRoot created = %v, want true (a fresh root after retiring the abandoned one)", created)
+				}
+				if gotID == root.ID {
+					t.Fatalf("drain replay adopted item root %s while its chain is still fenced", root.ID)
+				}
+				if afterRoot.Status != "closed" {
+					t.Errorf("abandoned item root %s status = %q, want closed", root.ID, afterRoot.Status)
+				}
+				if got := afterRoot.Metadata[beadmeta.MoleculeFailedMetadataKey]; got != "true" {
+					t.Errorf("abandoned item root molecule_failed = %q, want true", got)
+				}
+				if got := afterRoot.Metadata[beadmeta.FailureReasonMetadataKey]; got != "instantiation_abandoned" {
+					t.Errorf("abandoned item root gc.failure_reason = %q, want instantiation_abandoned", got)
+				}
+				if afterStep.Status != "closed" {
+					t.Errorf("fenced item step %s status = %q, want closed with the retired chain", step.ID, afterStep.Status)
+				}
+				fresh, err := store.Get(gotID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if fresh.Status != "open" {
+					t.Errorf("fresh item root %s status = %q, want open", fresh.ID, fresh.Status)
+				}
+				if got := fresh.Metadata[beadmeta.InstantiatingMetadataKey]; got != "" {
+					t.Errorf("fresh item root gc.instantiating = %q, want cleared", got)
+				}
+			} else {
+				if created != false {
+					t.Fatalf("ensureDrainItemRoot created = %v, want false (the resumed original)", created)
+				}
+				if gotID != root.ID {
+					t.Fatalf("drain replay returned item root %s, want the resumed original %s", gotID, root.ID)
+				}
+				if afterStep.Type != "task" {
+					t.Errorf("resumed item step %s type = %q, want task restored", step.ID, afterStep.Type)
+				}
+				if got := afterStep.Metadata[beadmeta.InstantiatingMetadataKey]; got != "" {
+					t.Errorf("resumed item step %s gc.instantiating = %q, want cleared", step.ID, got)
+				}
+				if got := afterStep.Metadata[beadmeta.DeferredTypeMetadataKey]; got != "" {
+					t.Errorf("resumed item step %s gc.deferred_type = %q, want cleared", step.ID, got)
+				}
+			}
+		})
+	}
+}

@@ -1828,17 +1828,8 @@ func closeFailedDrainItemRoots(store beads.GraphStore, controlID, itemRootKey st
 	if store == (beads.GraphStore{}) || itemRootKey == "" {
 		return nil
 	}
-	matches, err := sourceworkflow.KeyedRoots(storeMolecule, beadmeta.ItemRootKeyMetadataKey, itemRootKey, beads.WithBothTiers)
-	if err != nil {
-		return fmt.Errorf("%s: looking up failed drain item roots for key %s: %w", controlID, itemRootKey, err)
-	}
-	for _, root := range matches {
-		if root.Status == "closed" || root.Metadata[beadmeta.MoleculeFailedMetadataKey] != "true" {
-			continue
-		}
-		if _, err := sourceworkflow.CloseWorkflowSubtree(storeMolecule, root.ID); err != nil {
-			return fmt.Errorf("%s: closing failed drain item root %s: %w", controlID, root.ID, err)
-		}
+	if err := molecule.RecoverKeyedRoots(storeMolecule, beadmeta.ItemRootKeyMetadataKey, itemRootKey, beads.WithBothTiers); err != nil {
+		return fmt.Errorf("%s: %w", controlID, err)
 	}
 	return nil
 }
