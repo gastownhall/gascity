@@ -7,10 +7,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
 
 // snapshotScopeTree returns every regular file under root as its path
@@ -335,5 +338,203 @@ func TestUnservedRigsOnlyFailsClosedOnWrappedErrors(t *testing.T) {
 	}
 	if !errors.Is(partial, causeA) || !errors.Is(partial, causeB) {
 		t.Fatalf("errors.Is does not reach every rig's cause through %v", partial)
+	}
+}
+
+// TestStartBeadsLifecycleRecordsTheRigsItLeftUnserved pins that the boot
+// lifecycle records, for the runtime built after it, the rigs it left
+// unserved, and that a later boot replaces that record: one whose rigs all
+// initialize leaves none.
+func TestStartBeadsLifecycleRecordsTheRigsItLeftUnserved(t *testing.T) {
+	cityPath, cfg := startBeadsLifecycleFixtureForTest(t, "qcore", "t3code")
+	useBdSchemaNoticesForTest(t)
+	t.Cleanup(func() {
+		bootCityStores.Delete(filepath.Clean(cityPath))
+		bootUnservedRigs.Delete(filepath.Clean(cityPath))
+	})
+	failing := cfg.Rigs[0].Path
+	old := startBeadsLifecycleInitRig
+	startBeadsLifecycleInitRig = func(_ string, dir, _ string) error {
+		if dir == failing {
+			return errors.New("exec beads init: unreachable")
+		}
+		return nil
+	}
+	t.Cleanup(func() { startBeadsLifecycleInitRig = old })
+
+	var stderr bytes.Buffer
+	if err := startBeadsLifecycle(cityPath, "test-city", cfg, &stderr); err != nil {
+		t.Fatalf("startBeadsLifecycle: %v", err)
+	}
+	got := bootUnservedRigsFor(cityPath)
+	if len(got) != 1 || got[0].name != "qcore" || got[0].err == nil || got[0].err.Error() != "exec beads init: unreachable" {
+		t.Fatalf("boot record of unserved rigs = %+v, want qcore with its init failure", got)
+	}
+
+	failing = ""
+	stderr.Reset()
+	if err := startBeadsLifecycle(cityPath, "test-city", cfg, &stderr); err != nil {
+		t.Fatalf("second startBeadsLifecycle: %v", err)
+	}
+	if got := bootUnservedRigsFor(cityPath); len(got) != 0 {
+		t.Fatalf("boot record of unserved rigs after a boot that served every rig = %+v, want none", got)
+	}
+}
+
+// TestStartBeadsLifecycleNamesUnservedRigsInALaterFatalError pins that when a
+// step after the rig loop fails, the error still names each rig the run had
+// already left unserved, with its init failure, and stays fatal.
+func TestStartBeadsLifecycleNamesUnservedRigsInALaterFatalError(t *testing.T) {
+	cityPath, cfg := startBeadsLifecycleFixtureForTest(t, "qcore", "t3code")
+	useBdSchemaNoticesForTest(t)
+	old := startBeadsLifecycleInitRig
+	startBeadsLifecycleInitRig = func(_ string, dir, _ string) error {
+		if dir == cfg.Rigs[0].Path {
+			return errors.New("exec beads init: unreachable")
+		}
+		return nil
+	}
+	t.Cleanup(func() { startBeadsLifecycleInitRig = old })
+	// t3code is served, but a directory sits where its routes.jsonl goes, so
+	// writing its routes, after the rig loop left qcore unserved, fails.
+	if err := os.MkdirAll(filepath.Join(cfg.Rigs[1].Path, ".beads", "routes.jsonl", "occupied"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var stderr bytes.Buffer
+	err := startBeadsLifecycle(cityPath, "test-city", cfg, &stderr)
+	if err == nil {
+		t.Fatal("startBeadsLifecycle succeeded, want t3code's routes failure")
+	}
+	for _, want := range []string{"writing routes", `init rig "qcore" beads: exec beads init: unreachable; leaving the rig unserved`} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("err = %q, want it to contain %q", err, want)
+		}
+	}
+	if _, partial := unservedRigsOnly(err); partial {
+		t.Fatalf("err = %v was accepted as a partial result, want it fatal", err)
+	}
+}
+
+// TestStartBeadsLifecycleRetriesARigThatLostAStartupRace pins that boot, as
+// reload does, runs the lifecycle once more when a rig lost a transient
+// managed-Dolt startup race, and leaves the rig unserved only when that run
+// fails too. Any other rig failure is not retried.
+func TestStartBeadsLifecycleRetriesARigThatLostAStartupRace(t *testing.T) {
+	race := errors.New("exec beads init: dolt server exited during startup")
+	for _, tc := range []struct {
+		name string
+		// failures are qcore's init results, call by call; later calls succeed.
+		failures     []error
+		wantInits    int
+		wantRetry    bool
+		wantUnserved bool
+	}{
+		{name: "the second run serves the rig", failures: []error{race}, wantInits: 2, wantRetry: true},
+		{name: "the race is lost twice", failures: []error{race, race}, wantInits: 2, wantRetry: true, wantUnserved: true},
+		{name: "a failure that is not transient is not retried", failures: []error{errors.New("exec beads init: unreachable")}, wantInits: 1, wantUnserved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath, cfg := startBeadsLifecycleFixtureForTest(t, "qcore", "t3code")
+			useBdSchemaNoticesForTest(t)
+			t.Cleanup(func() {
+				bootCityStores.Delete(filepath.Clean(cityPath))
+				bootUnservedRigs.Delete(filepath.Clean(cityPath))
+			})
+			prevDelay := cityRuntimeReloadLifecycleRetryDelay
+			cityRuntimeReloadLifecycleRetryDelay = 0
+			t.Cleanup(func() { cityRuntimeReloadLifecycleRetryDelay = prevDelay })
+			inits := 0
+			old := startBeadsLifecycleInitRig
+			startBeadsLifecycleInitRig = func(_ string, dir, _ string) error {
+				if dir != cfg.Rigs[0].Path {
+					return nil
+				}
+				inits++
+				if inits <= len(tc.failures) {
+					return tc.failures[inits-1]
+				}
+				return nil
+			}
+			t.Cleanup(func() { startBeadsLifecycleInitRig = old })
+
+			var stderr bytes.Buffer
+			if err := startBeadsLifecycle(cityPath, "test-city", cfg, &stderr); err != nil {
+				t.Fatalf("startBeadsLifecycle: %v", err)
+			}
+			if inits != tc.wantInits {
+				t.Fatalf("qcore inited %d time(s), want %d; stderr:\n%s", inits, tc.wantInits, stderr.String())
+			}
+			if retried := strings.Contains(stderr.String(), "transient bead lifecycle failure: "); retried != tc.wantRetry {
+				t.Fatalf("retry reported = %v, want %v; stderr:\n%s", retried, tc.wantRetry, stderr.String())
+			}
+			if unserved := unservedRigReportLine(stderr.String(), "qcore") != ""; unserved != tc.wantUnserved {
+				t.Fatalf("qcore reported unserved = %v, want %v; stderr:\n%s", unserved, tc.wantUnserved, stderr.String())
+			}
+			if recorded := len(bootUnservedRigsFor(cityPath)) == 1; recorded != tc.wantUnserved {
+				t.Fatalf("boot record names qcore unserved = %v, want %v", recorded, tc.wantUnserved)
+			}
+		})
+	}
+}
+
+// TestTransientUnservedRigsRetriesOnlyARigsStartupRace pins which lifecycle
+// results boot retries: a partial result in which a rig lost a transient
+// startup race, and nothing else. A failure of the city scope is the
+// supervisor's to retry.
+func TestTransientUnservedRigsRetriesOnlyARigsStartupRace(t *testing.T) {
+	race := errors.New("exec beads init: dolt server exited during startup")
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"a rig lost the race":          {err: &unservedRigsError{rigs: []unservedRig{{name: "qcore", err: race}}}, want: true},
+		"a rig failed otherwise":       {err: &unservedRigsError{rigs: []unservedRig{{name: "qcore", err: errors.New("exec beads init: unreachable")}}}},
+		"the city scope lost the race": {err: fmt.Errorf("init city beads: %w", race)},
+		"a wrapped partial result":     {err: fmt.Errorf("writing routes: %w", &unservedRigsError{rigs: []unservedRig{{name: "qcore", err: race}}})},
+		"the lifecycle succeeded":      {err: nil},
+	} {
+		if got := transientUnservedRigs(tc.err); got != tc.want {
+			t.Errorf("%s: transientUnservedRigs(%v) = %v, want %v", name, tc.err, got, tc.want)
+		}
+	}
+	report := transientFailureReport(&unservedRigsError{rigs: []unservedRig{{name: "qcore", err: race}}})
+	if report != `init rig "qcore" beads: exec beads init: dolt server exited during startup` {
+		t.Fatalf("transientFailureReport = %q, want the rig and its failure without the unserved suffix", report)
+	}
+}
+
+// TestRigsServedAgainNamesOnlyTheRigsARunServed pins which rigs a lifecycle
+// run counts as served again: the rigs an earlier run left unserved that the
+// run's config still binds and the run did not leave unserved, except a
+// suspended rig, whose store gc leaves cold.
+func TestRigsServedAgainNamesOnlyTheRigsARunServed(t *testing.T) {
+	cityPath := t.TempDir()
+	suspended := true
+	if err := suspensionstate.SetRigSuspended(fsys.OSFS{}, cityPath, "cold", &suspended); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.City{Rigs: []config.Rig{
+		{Name: "never-failed", Path: filepath.Join(cityPath, "never-failed")},
+		{Name: "back", Path: filepath.Join(cityPath, "back")},
+		{Name: "still-failing", Path: filepath.Join(cityPath, "still-failing")},
+		{Name: "cold", Path: filepath.Join(cityPath, "cold")},
+		{Name: "unbound"},
+	}}
+	failure := errors.New("exec beads init: unreachable")
+	previous := []unservedRig{
+		{name: "removed", err: failure},
+		{name: "unbound", err: failure},
+		{name: "cold", err: failure},
+		{name: "still-failing", err: failure},
+		{name: "back", err: failure},
+	}
+	unserved := []unservedRig{{name: "still-failing", err: failure}}
+
+	if got := rigsServedAgain(cityPath, cfg, previous, unserved); !slices.Equal(got, []string{"back"}) {
+		t.Fatalf("rigsServedAgain = %v, want [back]", got)
+	}
+	if got := rigsServedAgain(cityPath, cfg, nil, unserved); got != nil {
+		t.Fatalf("rigsServedAgain after a run that left no rig unserved = %v, want none", got)
 	}
 }

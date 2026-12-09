@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -119,6 +120,10 @@ type CityRuntime struct {
 	// drainedLastTick records, per suspended scope root, whether its sessions
 	// were already drained on the previous tick (retireSuspendedScopes).
 	drainedLastTick map[string]bool
+	// unservedRigs are the rigs the city's last bead lifecycle run (boot's,
+	// then each reload's) left unserved. Only the goroutine that runs config
+	// reloads reads or writes it.
+	unservedRigs []unservedRig
 	// bootCityStore is the bd store binding the city's boot lifecycle left
 	// behind; reload refuses to run against, or adopt, any other.
 	bootCityStore cityStoreRecord
@@ -584,6 +589,7 @@ func newCityRuntime(p CityRuntimeParams) (*CityRuntime, error) {
 	cr := &CityRuntime{
 		storageRoutes:           routes,
 		bootCityStore:           bootCityStoreFor(p.CityPath),
+		unservedRigs:            bootUnservedRigsFor(p.CityPath),
 		cityPath:                p.CityPath,
 		cityName:                p.CityName,
 		configName:              configName,
@@ -2702,7 +2708,10 @@ func (cr *CityRuntime) reloadConfigTraced(
 	cityRoot string,
 	trace *sessionReconcilerTraceCycle,
 	source reloadSource,
-) reloadControlReply {
+) (reply reloadControlReply) {
+	// Whichever path returns it, a reply names the rigs the city's bead
+	// lifecycle has left unserved.
+	defer func() { reply.UnservedRigs = unservedRigReplies(cr.unservedRigs) }()
 	var warnings []string
 	appendWarning := func(message string) {
 		warnings = append(warnings, message)
@@ -2765,6 +2774,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 		}
 	}
 	if cr.configRev != "" && result.Revision == cr.configRev {
+		cr.retryUnservedRigs(source, cityRoot, appendWarning)
 		ordersChanged, orderSummary, orderErr := cr.rescanOrderDispatcher(ctx, cityRoot, result.Cfg, "gc reload: order scan", time.Now())
 		if orderErr != nil {
 			err := fmt.Errorf("order reload: %w", orderErr)
@@ -2802,6 +2812,11 @@ func (cr *CityRuntime) reloadConfigTraced(
 			if !cr.cs.updateFromRuntime(result.Cfg, cr.sp, result.Revision) {
 				return rejectSuperseded("during same-revision metadata publication")
 			}
+			// The publication reopened every store handle, and each
+			// convergence scope holds the handle it was built on. The
+			// retry above lands here when serving a rig again wrote the
+			// rig's metadata.json, as the first init of its store does.
+			cr.rebuildConvergenceHandler()
 			message := fmt.Sprintf("Config reloaded: bead store metadata changed (rev %s)", shortRev(result.Revision))
 			if ordersChanged {
 				message = fmt.Sprintf("Config reloaded: bead store metadata changed; orders reloaded: %s (rev %s)", orderSummary, shortRev(result.Revision))
@@ -2936,29 +2951,8 @@ func (cr *CityRuntime) reloadConfigTraced(
 		appendWarning(fmt.Sprintf("config reload: %s", w))
 	}
 	resolveRigPaths(cityRoot, nextCfg.Rigs)
-	var lifecycleErr error
-	for attempt := 1; attempt <= cityRuntimeReloadLifecycleRetryLimit; attempt++ {
-		lifecycleErr = cityRuntimeStartBeadsLifecycle(cityRoot, cr.cityName, nextCfg, cr.bootCityStore, cr.stderr)
-		if lifecycleErr == nil {
-			break
-		}
-		if attempt == cityRuntimeReloadLifecycleRetryLimit || !isRetryableManagedDoltLifecycleError(lifecycleErr) {
-			break
-		}
-		appendWarning(fmt.Sprintf("config reload: transient bead lifecycle failure: %v; retrying", lifecycleErr))
-		if cityRuntimeReloadLifecycleRetryDelay > 0 {
-			time.Sleep(cityRuntimeReloadLifecycleRetryDelay)
-		}
-	}
-	// A rig whose init failed was left unserved with nothing written into
-	// its scope; the city and every other rig were served. Report each such
-	// rig and apply the config.
-	if partial, ok := unservedRigsOnly(lifecycleErr); ok {
-		for _, rig := range partial.rigs {
-			appendWarning("config reload: " + rig.report())
-		}
-		lifecycleErr = nil
-	}
+	// A rig left unserved is reported and the config is still applied.
+	lifecycleErr := cr.runReloadBeadsLifecycle(cityRoot, nextCfg, appendWarning)
 	// The lifecycle migrates only a database it is bootstrapping. Every other
 	// one whose schema differs from the linked beads library's goes back to
 	// the operator in the reply, with the command that migrates it, whether
@@ -3248,6 +3242,103 @@ func (cr *CityRuntime) reloadConfigTraced(
 		Message:  message,
 		Revision: result.Revision,
 		Warnings: warnings,
+	}
+}
+
+// runReloadBeadsLifecycle runs the bead lifecycle for cfg on behalf of a
+// reload, holding the city to the store binding boot recorded. A failure
+// isRetryableManagedDoltLifecycleError whitelists is retried
+// (retryTransientBeadsLifecycle). A rig whose init failed was left unserved,
+// with nothing more written into its scope, while the city and every other
+// rig were served: each such rig is reported through warn, and the runtime
+// keeps them for the next reload to retry. A rig the runtime kept that the
+// run served again has its store handle reopened (reopenRigStores), and is
+// kept and reported the same way while its reopened store does not answer.
+// Once a handle is reopened the convergence scopes are rebuilt, since each
+// holds the handle it was built on. Any other failure is returned, and the
+// rigs kept stay as they were.
+func (cr *CityRuntime) runReloadBeadsLifecycle(cityRoot string, cfg *config.City, warn func(string)) error {
+	lifecycleErr := retryTransientBeadsLifecycle(func() error {
+		return cityRuntimeStartBeadsLifecycle(cityRoot, cr.cityName, cfg, cr.bootCityStore, cr.stderr)
+	}, isRetryableManagedDoltLifecycleError, func(err error) {
+		warn(fmt.Sprintf("config reload: transient bead lifecycle failure: %s; retrying", transientFailureReport(err)))
+	})
+	unserved, err := acceptUnservedRigs(lifecycleErr, func(rig unservedRig) {
+		warn("config reload: " + rig.report())
+	})
+	if err != nil {
+		return err
+	}
+	reopened, failed := cr.reopenRigStores(rigsServedAgain(cityRoot, cfg, cr.unservedRigs, unserved))
+	for _, rig := range failed {
+		warn("config reload: " + rig.report())
+		unserved = append(unserved, rig)
+	}
+	cr.unservedRigs = unserved
+	if reopened {
+		cr.rebuildConvergenceHandler()
+	}
+	return nil
+}
+
+// reopenRigStores reopens the runtime's handles on the named rigs' bead
+// stores, which it opened while those stores could not serve, against the
+// config it serves; every other rig keeps its handle. It reports whether it
+// published a reopened handle, and returns in failed the named rigs whose
+// reopened store does not answer, with why.
+func (cr *CityRuntime) reopenRigStores(names []string) (reopened bool, failed []unservedRig) {
+	if len(names) == 0 {
+		return false, nil
+	}
+	if cr.cs != nil {
+		return cr.cs.reopenRigStores(names)
+	}
+	return cr.reopenStandaloneRigStores(names)
+}
+
+// reopenStandaloneRigStores is reopenRigStores for a runtime with no
+// controller state, whose own rig store handles only the controller goroutine
+// writes. A rig whose reopened store does not answer a ping keeps the handle
+// it had, if any.
+func (cr *CityRuntime) reopenStandaloneRigStores(names []string) (reopened bool, failed []unservedRig) {
+	stores := make(map[string]beads.Store, len(cr.standaloneRigStores)+len(names))
+	maps.Copy(stores, cr.standaloneRigStores)
+	for _, rig := range rigsNamed(cr.cfg, names) {
+		if strings.TrimSpace(rig.Path) == "" {
+			continue // unbound: it has no handle (openStandaloneRigStores)
+		}
+		store, err := openStoreAtForCity(rig.Path, cr.cityPath)
+		if err == nil {
+			if err = store.Ping(); err != nil {
+				if closeErr := closeBeadStoreHandle(store); closeErr != nil {
+					fmt.Fprintf(cr.stderr, "%s: close unanswering rig bead store %q: %v\n", cr.logPrefix, rig.Name, closeErr) //nolint:errcheck // best-effort stderr
+				}
+			}
+		}
+		if err != nil {
+			failed = append(failed, unservedRig{name: rig.Name, err: fmt.Errorf("its store did not reopen: %w", err)})
+			continue
+		}
+		stores[rig.Name] = store
+		reopened = true
+	}
+	if reopened {
+		cr.setStandaloneStores(cr.standaloneCityStore, stores)
+	}
+	return reopened, failed
+}
+
+// retryUnservedRigs re-runs the bead lifecycle for the config being served
+// when an operator's reload finds that config unchanged while some rig is
+// unserved: a reload is how an operator retries such a rig once its store is
+// back. A reload the config watcher triggers does not. A failure only warns,
+// since the config being served does not change.
+func (cr *CityRuntime) retryUnservedRigs(source reloadSource, cityRoot string, warn func(string)) {
+	if source != reloadSourceManual || len(cr.unservedRigs) == 0 {
+		return
+	}
+	if err := cr.runReloadBeadsLifecycle(cityRoot, cr.cfg, warn); err != nil {
+		warn(fmt.Sprintf("config reload: retrying unserved rigs: %v", err))
 	}
 }
 

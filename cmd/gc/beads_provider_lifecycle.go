@@ -193,6 +193,29 @@ func isRetryableManagedDoltLifecycleError(err error) bool {
 		strings.Contains(msg, "table not found: config")
 }
 
+// retryTransientBeadsLifecycle runs lifecycle and runs it again, after
+// cityRuntimeReloadLifecycleRetryDelay, while its result is one retryable
+// accepts, up to cityRuntimeReloadLifecycleRetryLimit runs in all: the bounded
+// retry boot and reload share. It tells retrying about each result it
+// retries and returns the last run's.
+func retryTransientBeadsLifecycle(lifecycle func() error, retryable func(error) bool, retrying func(error)) error {
+	var err error
+	for attempt := 1; attempt <= cityRuntimeReloadLifecycleRetryLimit; attempt++ {
+		err = lifecycle()
+		if err == nil {
+			break
+		}
+		if attempt == cityRuntimeReloadLifecycleRetryLimit || !retryable(err) {
+			break
+		}
+		retrying(err)
+		if cityRuntimeReloadLifecycleRetryDelay > 0 {
+			time.Sleep(cityRuntimeReloadLifecycleRetryDelay)
+		}
+	}
+	return err
+}
+
 // ── Consolidated lifecycle operations ────────────────────────────────────
 //
 // The bead store lifecycle has a strict ordering:
@@ -212,20 +235,24 @@ func isRetryableManagedDoltLifecycleError(err error) bool {
 
 // startBeadsLifecycle is the boot bead lifecycle, run by gc start and the
 // supervisor's city prepare: start → init+hooks(city) → init+hooks(each rig) →
-// regenerate routes, then it records the city's store binding for the runtime
-// built after it. A rig whose init fails is reported on stderr and left
-// unserved; the city is still served. Config reload must run
-// startBeadsLifecycleForReload instead, which holds the city to that record.
-// Rigs must have absolute paths before calling (resolve relative paths
-// first).
+// regenerate routes, then it records the city's store binding, and the rigs
+// it left unserved, for the runtime built after it. A rig whose init fails is
+// reported on stderr and left unserved; the city is still served. When a
+// rig's failure is a transient managed-Dolt startup race, the lifecycle runs
+// once more first, as reload's does; a failure of the city scope is left to
+// the caller (the supervisor retries a city that fails to start). Config
+// reload must run startBeadsLifecycleForReload instead, which holds the city
+// to that record. Rigs must have absolute paths before calling (resolve
+// relative paths first).
 func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer) error {
-	err := startBeadsLifecycleResolvingCityDatabase(cityPath, cfg, stderr, nil)
-	if partial, ok := unservedRigsOnly(err); ok {
-		for _, rig := range partial.rigs {
-			fmt.Fprintln(stderr, rig.report()) //nolint:errcheck // best-effort stderr
-		}
-		err = nil
-	}
+	result := retryTransientBeadsLifecycle(func() error {
+		return startBeadsLifecycleResolvingCityDatabase(cityPath, cfg, stderr, nil)
+	}, transientUnservedRigs, func(err error) {
+		fmt.Fprintf(stderr, "transient bead lifecycle failure: %s; retrying\n", transientFailureReport(err)) //nolint:errcheck // best-effort stderr
+	})
+	unserved, err := acceptUnservedRigs(result, func(rig unservedRig) {
+		fmt.Fprintln(stderr, rig.report()) //nolint:errcheck // best-effort stderr
+	})
 	// Init migrates only a database it is bootstrapping. Name every other
 	// one whose schema differs from the linked beads library's, with the
 	// command an operator runs, whether or not the lifecycle succeeded: a
@@ -234,8 +261,10 @@ func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer)
 	if err != nil {
 		return err
 	}
-	// The binding boot leaves behind is the one every reload must keep.
+	// The binding boot leaves behind is the one every reload must keep, and
+	// the rigs it left unserved are the ones the runtime's reloads retry.
 	recordBootCityStore(cityPath)
+	recordBootUnservedRigs(cityPath, unserved)
 	return nil
 }
 
@@ -248,7 +277,8 @@ func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer)
 // A failure before or during the city scope's init is returned as is. A rig
 // whose init fails is left unserved and the loop goes on to the next rig;
 // when every other step succeeds, the result is an *unservedRigsError naming
-// those rigs, which the caller reports (see unservedRigsOnly).
+// those rigs, which the caller reports (see unservedRigsOnly). A step after
+// the loop that fails returns an error that also names them.
 func startBeadsLifecycleResolvingCityDatabase(cityPath string, cfg *config.City, stderr io.Writer, bootStore *cityStoreRecord) error {
 	if err := ensureFreshRigProviderOwnership(cityPath, cfg); err != nil {
 		return err
@@ -373,14 +403,14 @@ func startBeadsLifecycleResolvingCityDatabase(cityPath string, cfg *config.City,
 	// only a fresh init may write.
 	served := withoutUnservedRigs(cfg, unservedRigs)
 	if err := normalizeCanonicalBdScopeFilesResolvingCityDatabase(cityPath, served, bootStore, stderr); err != nil {
-		return err
+		return withUnservedRigs(err, unservedRigs)
 	}
 	// Regenerate routes for cross-rig routing. Every table still lists every
 	// rig's prefix; only the served scopes get one.
 	if len(cfg.Rigs) > 0 {
 		allRigs := collectRigRoutes(cityPath, cfg)
 		if err := writeRoutesInto(collectRigRoutes(cityPath, served), allRigs); err != nil {
-			return fmt.Errorf("writing routes: %w", err)
+			return withUnservedRigs(fmt.Errorf("writing routes: %w", err), unservedRigs)
 		}
 	}
 	if len(unservedRigs) > 0 {

@@ -15,7 +15,9 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
 
 // degradeCityAgent is the city-scoped named agent of the reload degrade
@@ -72,24 +74,47 @@ func cityAgentEnvA(cfg *config.City) (string, bool) {
 // rigStoreOpenCounter swaps the controller's rig-store factory seam for
 // in-memory stores, the way stubManagedDoltStoreOpeners does for the city and
 // sweep stores, so the harness's own store opens never reach the exec
-// provider under test, and counts the opens per scope root.
+// provider under test, and counts the opens per scope root. An open of a
+// scope marked down fails, as an open does while the rig's store is down.
 type rigStoreOpenCounter struct {
 	mu     sync.Mutex
 	counts map[string]int
+	down   map[string]bool
 }
 
 func stubControllerRigStoreOpener(t *testing.T) *rigStoreOpenCounter {
 	t.Helper()
-	counter := &rigStoreOpenCounter{counts: map[string]int{}}
+	counter := &rigStoreOpenCounter{counts: map[string]int{}, down: map[string]bool{}}
 	prev := controllerStateOpenRigStoreAtForCity
-	controllerStateOpenRigStoreAtForCity = func(_ context.Context, opts beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
-		counter.mu.Lock()
-		counter.counts[filepath.Clean(opts.ScopeRoot)]++
-		counter.mu.Unlock()
-		return beads.StoreOpenResult{Store: beads.NewMemStore()}, nil
-	}
+	controllerStateOpenRigStoreAtForCity = counter.openResult
 	t.Cleanup(func() { controllerStateOpenRigStoreAtForCity = prev })
 	return counter
+}
+
+// openResult is open in the shape of a store factory.
+func (c *rigStoreOpenCounter) openResult(_ context.Context, opts beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
+	store, err := c.open(opts.ScopeRoot)
+	return beads.StoreOpenResult{Store: store}, err
+}
+
+// open counts an open of scopeRoot's store and returns a fresh in-memory
+// store, or an error while the scope is marked down.
+func (c *rigStoreOpenCounter) open(scopeRoot string) (beads.Store, error) {
+	scopeRoot = filepath.Clean(scopeRoot)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.counts[scopeRoot]++
+	if c.down[scopeRoot] {
+		return nil, fmt.Errorf("rig store %s is down", scopeRoot)
+	}
+	return beads.NewMemStore(), nil
+}
+
+// setDown makes every later open of scopeRoot's store fail while down is true.
+func (c *rigStoreOpenCounter) setDown(scopeRoot string, down bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.down[filepath.Clean(scopeRoot)] = down
 }
 
 func (c *rigStoreOpenCounter) opens(scopeRoot string) int {
@@ -105,7 +130,7 @@ type degradeReloadHarness struct {
 	qcorePath, t3cdPath  string
 	logFile              string
 	cr                   *CityRuntime
-	cs                   *controllerState
+	cs                   *controllerState // nil for a runtime without one
 	opens                *rigStoreOpenCounter
 	stdout, stderr       *bytes.Buffer
 	bootRigs, reloadRigs []string
@@ -114,8 +139,21 @@ type degradeReloadHarness struct {
 // newDegradeReloadHarness boots a city declaring bootRigs with A="1", wires
 // the spy to fail "init" for failingScope (a path the harness picks by name:
 // "city", "qcore" or "t3code"), and leaves city.toml rewritten to declare
-// reloadRigs with A="2" — the reload's only other change.
+// reloadRigs with A="2" — the reload's only other change. Its runtime
+// serves the API's controller state.
 func newDegradeReloadHarness(t *testing.T, failingScope string, bootRigs, reloadRigs []string) *degradeReloadHarness {
+	t.Helper()
+	return buildDegradeReloadHarness(t, failingScope, bootRigs, reloadRigs, true)
+}
+
+// newStandaloneDegradeReloadHarness is newDegradeReloadHarness for a runtime
+// with no controller state (API disabled), which holds its own store handles.
+func newStandaloneDegradeReloadHarness(t *testing.T, failingScope string, bootRigs, reloadRigs []string) *degradeReloadHarness {
+	t.Helper()
+	return buildDegradeReloadHarness(t, failingScope, bootRigs, reloadRigs, false)
+}
+
+func buildDegradeReloadHarness(t *testing.T, failingScope string, bootRigs, reloadRigs []string, withControllerState bool) *degradeReloadHarness {
 	t.Helper()
 	clearGCEnv(t)
 	h := &degradeReloadHarness{bootRigs: bootRigs, reloadRigs: reloadRigs}
@@ -189,9 +227,19 @@ func newDegradeReloadHarness(t *testing.T, failingScope string, bootRigs, reload
 		Stderr: h.stderr,
 	})
 
-	h.cs = newControllerState(context.Background(), cfg, sp, events.NewFake(), "test-city", h.cityPath)
-	h.cs.cityBeadStore = beads.NewMemStore()
-	h.cr.setControllerState(h.cs)
+	if withControllerState {
+		h.cs = newControllerState(context.Background(), cfg, sp, events.NewFake(), "test-city", h.cityPath)
+		h.cs.cityBeadStore = beads.NewMemStore()
+		h.cr.setControllerState(h.cs)
+	} else {
+		// A runtime with no controller state opens its own rig stores
+		// through the shared store factory, and reopens its city store on a
+		// reload.
+		prevFactory, prevCityStore := openStoreFactoryForCity, reloadOpenCityStore
+		openStoreFactoryForCity = h.opens.openResult
+		reloadOpenCityStore = func(string) (beads.Store, error) { return beads.NewMemStore(), nil }
+		t.Cleanup(func() { openStoreFactoryForCity, reloadOpenCityStore = prevFactory, prevCityStore })
+	}
 	h.cr.sessionDrains = newDrainTracker()
 
 	writeSite(reloadRigs)
@@ -206,7 +254,14 @@ func (h *degradeReloadHarness) reload() reloadControlReply {
 	return h.cr.reloadConfigTraced(context.Background(), &lastProviderName, h.cityPath, nil, reloadSourceManual)
 }
 
+// rigStore returns the runtime's handle on rig name's store: its controller
+// state's, or the runtime's own when it has none.
 func (h *degradeReloadHarness) rigStore(name string) beads.Store {
+	if h.cs == nil {
+		h.cr.serviceStateMu.RLock()
+		defer h.cr.serviceStateMu.RUnlock()
+		return h.cr.standaloneRigStores[name]
+	}
 	h.cs.mu.RLock()
 	defer h.cs.mu.RUnlock()
 	return h.cs.beadStores[name]
@@ -234,6 +289,7 @@ func (h *degradeReloadHarness) requireApplied(t *testing.T, reply reloadControlR
 	if !warningsContain(reply.Warnings, managedDoltUnreachableFragment) {
 		t.Fatalf("reply.Warnings = %v, want the provider's refusal %q", reply.Warnings, managedDoltUnreachableFragment)
 	}
+	requireUnservedRigsReplied(t, reply, "qcore")
 	if got, ok := cityAgentEnvA(h.cr.cfg); !ok || got != "2" {
 		t.Fatalf("%s env A after reload = %q (present=%v), want \"2\"", degradeCityAgent, got, ok)
 	}
@@ -245,6 +301,21 @@ func (h *degradeReloadHarness) requireApplied(t *testing.T, reply reloadControlR
 	}
 	if strings.Contains(h.stderr.String(), "keeping old config") {
 		t.Fatalf("stderr = %q, want no whole-city reload refusal", h.stderr.String())
+	}
+}
+
+// requireUnservedRigsReplied fails unless reply names exactly the rigs in
+// names as unserved, in order, each with the provider's refusal as its reason.
+func requireUnservedRigsReplied(t *testing.T, reply reloadControlReply, names ...string) {
+	t.Helper()
+	if len(reply.UnservedRigs) != len(names) {
+		t.Fatalf("reply.UnservedRigs = %+v, want exactly %v", reply.UnservedRigs, names)
+	}
+	for i, name := range names {
+		rig := reply.UnservedRigs[i]
+		if rig.Name != name || !strings.Contains(rig.Reason, managedDoltUnreachableFragment) {
+			t.Fatalf("reply.UnservedRigs[%d] = %+v, want %q with the provider's refusal %q", i, rig, name, managedDoltUnreachableFragment)
+		}
 	}
 }
 
@@ -303,13 +374,30 @@ func TestCityRuntimeReloadAppliesCityScopedProviderEnvWhenOneRigBeadsInitFails(t
 		}
 	})
 
-	t.Run("a new rig whose init fails is left untouched", func(t *testing.T) {
+	t.Run("a new rig whose init fails gets no store binding and no routes", func(t *testing.T) {
 		h := newDegradeReloadHarness(t, "qcore", []string{"t3code"}, []string{"qcore", "t3code"})
+		// A city-local formula, which every rig inherits: a real city has
+		// formula layers, and the reload links them into each rig's .beads.
+		formulas := filepath.Join(h.cityPath, "formulas")
+		if err := os.MkdirAll(formulas, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(formulas, "degrade-probe.toml"), []byte("formula = \"degrade-probe\"\n\n[[steps]]\nid = \"only\"\ntitle = \"Only step\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		oldRev := h.cr.configRev
 		reply := h.reload()
 		h.requireApplied(t, reply, oldRev)
-		if _, err := os.Stat(filepath.Join(h.qcorePath, ".beads")); !os.IsNotExist(err) {
-			t.Fatalf("stat %s/.beads err = %v, want the new unserved rig's scope left untouched", h.qcorePath, err)
+		beadsDir := filepath.Join(h.qcorePath, ".beads")
+		// The formula layer reached the unserved rig, so the assertions below
+		// hold with every writer of a reload running against it.
+		if _, err := os.Stat(filepath.Join(beadsDir, "formulas", "degrade-probe.toml")); err != nil {
+			t.Fatalf("precondition: the city formula was not linked into the unserved rig: %v", err)
+		}
+		for _, name := range []string{"metadata.json", "config.yaml", "routes.jsonl"} {
+			if _, err := os.Stat(filepath.Join(beadsDir, name)); !os.IsNotExist(err) {
+				t.Fatalf("stat %s err = %v, want the new unserved rig given no %s", filepath.Join(beadsDir, name), err, name)
+			}
 		}
 	})
 }
@@ -392,4 +480,389 @@ func TestBeadLifecycleCityScopeInitFailureStaysFatal(t *testing.T) {
 			t.Fatalf("configRev = %q, want the old revision %q kept", h.cr.configRev, oldRev)
 		}
 	})
+}
+
+// TestCityRuntimeUnchangedReloadRetriesAnUnservedRig pins that an operator's
+// reload retries the init of every rig the last bead lifecycle left
+// unserved even when the config did not change, which is the remedy once
+// the rig's store is back, and that a watch-triggered reload of an
+// unchanged config does not. A reload whose lifecycle fails before it
+// reaches the rigs keeps them, so the next one still retries them.
+func TestCityRuntimeUnchangedReloadRetriesAnUnservedRig(t *testing.T) {
+	rigs := []string{"qcore", "t3code"}
+	// degraded applies the harness's reload, which leaves qcore unserved, and
+	// returns how many spy ops were logged by then: the next reload's ops
+	// come after them.
+	degraded := func(t *testing.T) (*degradeReloadHarness, int) {
+		t.Helper()
+		h := newDegradeReloadHarness(t, "qcore", rigs, rigs)
+		oldRev := h.cr.configRev
+		h.requireApplied(t, h.reload(), oldRev)
+		return h, len(readSpyOps(t, h.logFile))
+	}
+	// cityScopeFails makes the spy fail the city scope's init, which ends a
+	// lifecycle run before its rig loop, and returns the provider it replaced.
+	cityScopeFails := func(t *testing.T, h *degradeReloadHarness) string {
+		t.Helper()
+		qcoreFails := os.Getenv("GC_BEADS")
+		t.Setenv("GC_BEADS", "exec:"+writeOneRigFailingBeadsSpy(t, h.logFile, h.cityPath))
+		return qcoreFails
+	}
+	// requireQcoreStillRetried puts provider back and requires the next
+	// unchanged reload to retry qcore's init: the runtime still holds it.
+	requireQcoreStillRetried := func(t *testing.T, h *degradeReloadHarness, provider string) {
+		t.Helper()
+		t.Setenv("GC_BEADS", provider)
+		seen := len(readSpyOps(t, h.logFile))
+		reply := h.reload()
+		if !initScopeRecorded(recordedInitScopes(readSpyOps(t, h.logFile)[seen:]), h.qcorePath) {
+			t.Fatalf("the unchanged reload after the failure did not retry qcore's init; reply=%+v", reply)
+		}
+		requireUnservedRigsReplied(t, reply, "qcore")
+	}
+
+	t.Run("the rig's store is back", func(t *testing.T) {
+		h, seen := degraded(t)
+		t.Setenv("GC_BEADS", "exec:"+writeOneRigFailingBeadsSpy(t, h.logFile, filepath.Join(h.cityPath, "no-such-scope")))
+		rev := h.cr.configRev
+
+		reply := h.reload()
+
+		if !initScopeRecorded(recordedInitScopes(readSpyOps(t, h.logFile)[seen:]), h.qcorePath) {
+			t.Fatalf("an unchanged reload did not retry qcore's init; reply=%+v", reply)
+		}
+		if reply.Outcome != reloadOutcomeNoChange || h.cr.configRev != rev {
+			t.Fatalf("reply = %+v, configRev %q -> %q; want no_change at the same revision", reply, rev, h.cr.configRev)
+		}
+		if warningsContain(reply.Warnings, "leaving the rig unserved") || len(reply.UnservedRigs) != 0 {
+			t.Fatalf("reply = %+v, want qcore served: no unserved-rig warning and no rig named unserved", reply)
+		}
+
+		// With every rig served, the next unchanged reload runs no lifecycle.
+		seen = len(readSpyOps(t, h.logFile))
+		h.reload()
+		if ops := readSpyOps(t, h.logFile)[seen:]; len(recordedInitScopes(ops)) != 0 {
+			t.Fatalf("an unchanged reload with every rig served ran the bead lifecycle: %v", spyOpSummaries(ops))
+		}
+	})
+
+	t.Run("the rig's store still fails", func(t *testing.T) {
+		h, seen := degraded(t)
+		rev := h.cr.configRev
+
+		reply := h.reload()
+
+		if !initScopeRecorded(recordedInitScopes(readSpyOps(t, h.logFile)[seen:]), h.qcorePath) {
+			t.Fatalf("an unchanged reload did not retry qcore's init; reply=%+v", reply)
+		}
+		if reply.Outcome != reloadOutcomeNoChange || h.cr.configRev != rev {
+			t.Fatalf("reply = %+v, configRev %q -> %q; want no_change at the same revision", reply, rev, h.cr.configRev)
+		}
+		if !warningsContain(reply.Warnings, `init rig "qcore" beads:`) {
+			t.Fatalf("reply.Warnings = %v, want qcore reported unserved again", reply.Warnings)
+		}
+		requireUnservedRigsReplied(t, reply, "qcore")
+	})
+
+	t.Run("a watch-triggered reload does not retry", func(t *testing.T) {
+		h, seen := degraded(t)
+		lastProviderName := "fake"
+
+		reply := h.cr.reloadConfigTraced(context.Background(), &lastProviderName, h.cityPath, nil, reloadSourceWatch)
+
+		if ops := readSpyOps(t, h.logFile)[seen:]; len(recordedInitScopes(ops)) != 0 {
+			t.Fatalf("a watch-triggered reload of an unchanged config ran the bead lifecycle: %v", spyOpSummaries(ops))
+		}
+		requireUnservedRigsReplied(t, reply, "qcore")
+	})
+
+	t.Run("a retry that fails at the city scope keeps the rig", func(t *testing.T) {
+		h, _ := degraded(t)
+		provider := cityScopeFails(t, h)
+
+		reply := h.reload()
+
+		if !warningsContain(reply.Warnings, "config reload: retrying unserved rigs: ") {
+			t.Fatalf("reply.Warnings = %v, want the failed retry reported", reply.Warnings)
+		}
+		requireUnservedRigsReplied(t, reply, "qcore")
+		requireQcoreStillRetried(t, h, provider)
+	})
+
+	t.Run("a changed-config reload that fails at the city scope keeps the rig", func(t *testing.T) {
+		h, _ := degraded(t)
+		applied, err := os.ReadFile(h.tomlPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		provider := cityScopeFails(t, h)
+		if err := os.WriteFile(h.tomlPath, degradeCityTOML("3", rigs...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		reply := h.reload()
+
+		if reply.Outcome != reloadOutcomeFailed {
+			t.Fatalf("reply = %+v, want the changed config refused", reply)
+		}
+		requireUnservedRigsReplied(t, reply, "qcore")
+		// Back on the applied config, the next reload is an unchanged one.
+		if err := os.WriteFile(h.tomlPath, applied, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		requireQcoreStillRetried(t, h, provider)
+	})
+}
+
+// requireRigStoreAnswers fails unless store, the runtime's handle on rig's
+// bead store, takes a write and reads it back.
+func requireRigStoreAnswers(t *testing.T, rig string, store beads.Store) {
+	t.Helper()
+	if store == nil {
+		t.Fatalf("the runtime holds no store handle for rig %q", rig)
+	}
+	created, err := store.Create(beads.Bead{Title: "reopen probe"})
+	if err != nil {
+		t.Fatalf("rig %q store: Create: %v", rig, err)
+	}
+	if _, err := store.Get(created.ID); err != nil {
+		t.Fatalf("rig %q store: Get(%q): %v", rig, created.ID, err)
+	}
+}
+
+// requireConvergenceScopeOnPublishedStore fails unless the runtime's
+// convergence scope for rig holds the store handle the runtime publishes for
+// that rig, the one a scope built now would get, and lists the rig's
+// convergence loops through it. A scope left on a handle a reload replaced
+// reads a dead store, a retired cache or a store nothing else reads.
+func requireConvergenceScopeOnPublishedStore(t *testing.T, h *degradeReloadHarness, rig string) {
+	t.Helper()
+	scope := h.cr.convScope(rig)
+	if scope == nil {
+		t.Fatalf("the runtime has no convergence scope for rig %q", rig)
+	}
+	published := h.cr.rigBeadStores()[rig]
+	if published == nil {
+		t.Fatalf("the runtime publishes no store handle for rig %q", rig)
+	}
+	if scope.store != published {
+		t.Fatalf("rig %q convergence scope holds a store handle the runtime no longer publishes", rig)
+	}
+	if _, err := scope.adapter.listConvergence(); err != nil {
+		t.Fatalf("rig %q convergence scope cannot list its loops: %v", rig, err)
+	}
+}
+
+// TestCityRuntimeReloadReopensTheStoreOfARigItServesAgain pins that a reload
+// whose bead lifecycle serves a rig again also reopens the runtime's handle
+// on that rig's store, opened while the store was down, and keeps every other
+// rig's handle, with a controller state and without one. The convergence
+// scopes, which hold the handles they were built on, move to the reopened
+// handle, also when it replaced a healthy one. The spy's init writes no
+// metadata.json, as a re-init leaves an existing rig's unchanged, so no store
+// metadata change rebuilds the handle; one subtest writes it, as the first
+// init of a rig's store does, so that the reload republishes every handle.
+func TestCityRuntimeReloadReopensTheStoreOfARigItServesAgain(t *testing.T) {
+	// unservedWithDeadHandle applies a reload that adds qcore while its store
+	// is down: its init fails, and the runtime's open of its store fails too.
+	unservedWithDeadHandle := func(t *testing.T, newHarness func(*testing.T, string, []string, []string) *degradeReloadHarness) *degradeReloadHarness {
+		t.Helper()
+		h := newHarness(t, "qcore", []string{"t3code"}, []string{"qcore", "t3code"})
+		h.opens.setDown(h.qcorePath, true)
+		oldRev := h.cr.configRev
+		h.requireApplied(t, h.reload(), oldRev)
+		if store := h.rigStore("qcore"); store != nil && store.Ping() == nil {
+			t.Fatal("precondition: qcore's handle answers although its store was down when it was opened")
+		}
+		return h
+	}
+	// storeBack brings qcore's store back: its init and its open succeed.
+	storeBack := func(t *testing.T, h *degradeReloadHarness) {
+		t.Helper()
+		t.Setenv("GC_BEADS", "exec:"+writeOneRigFailingBeadsSpy(t, h.logFile, filepath.Join(h.cityPath, "no-such-scope")))
+		h.opens.setDown(h.qcorePath, false)
+	}
+
+	for _, rt := range []struct {
+		name       string
+		newHarness func(*testing.T, string, []string, []string) *degradeReloadHarness
+	}{
+		{"with a controller state", newDegradeReloadHarness},
+		{"without a controller state", newStandaloneDegradeReloadHarness},
+	} {
+		t.Run(rt.name, func(t *testing.T) {
+			t.Run("an unchanged reload", func(t *testing.T) {
+				h := unservedWithDeadHandle(t, rt.newHarness)
+				t3code, t3codeOpens := h.rigStore("t3code"), h.opens.opens(h.t3cdPath)
+				storeBack(t, h)
+
+				reply := h.reload()
+
+				if reply.Outcome != reloadOutcomeNoChange || len(reply.UnservedRigs) != 0 {
+					t.Fatalf("reply = %+v, want no_change with every rig served", reply)
+				}
+				requireRigStoreAnswers(t, "qcore", h.rigStore("qcore"))
+				if h.rigStore("t3code") != t3code || h.opens.opens(h.t3cdPath) != t3codeOpens {
+					t.Fatal("the reload reopened t3code's healthy store handle, want it kept")
+				}
+				requireConvergenceScopeOnPublishedStore(t, h, "qcore")
+				requireConvergenceScopeOnPublishedStore(t, h, "t3code")
+			})
+
+			// qcore's init is refused while its store opens fine, so its
+			// convergence loops run on a working handle, which the reload
+			// that serves it again replaces and retires.
+			t.Run("a rig whose init was refused while its store opened", func(t *testing.T) {
+				h := rt.newHarness(t, "qcore", []string{"t3code"}, []string{"qcore", "t3code"})
+				oldRev := h.cr.configRev
+				h.requireApplied(t, h.reload(), oldRev)
+				healthy := h.rigStore("qcore")
+				requireConvergenceScopeOnPublishedStore(t, h, "qcore")
+				storeBack(t, h)
+
+				reply := h.reload()
+
+				if reply.Outcome != reloadOutcomeNoChange || len(reply.UnservedRigs) != 0 {
+					t.Fatalf("reply = %+v, want no_change with every rig served", reply)
+				}
+				if h.rigStore("qcore") == healthy {
+					t.Fatal("precondition: the reload kept qcore's handle; this subtest needs one it replaces")
+				}
+				requireRigStoreAnswers(t, "qcore", h.rigStore("qcore"))
+				requireConvergenceScopeOnPublishedStore(t, h, "qcore")
+			})
+
+			t.Run("a store that does not reopen keeps the rig unserved", func(t *testing.T) {
+				h := unservedWithDeadHandle(t, rt.newHarness)
+				storeBack(t, h)
+				h.opens.setDown(h.qcorePath, true) // its init succeeds; its open does not
+
+				reply := h.reload()
+
+				qcore, ok := unservedRigNamed(reply.UnservedRigs, "qcore")
+				if !ok || !strings.Contains(qcore.Reason, "did not reopen") {
+					t.Fatalf("reply.UnservedRigs = %+v, want qcore unserved because its store did not reopen", reply.UnservedRigs)
+				}
+				if !warningsContain(reply.Warnings, `init rig "qcore" beads: its store did not reopen`) {
+					t.Fatalf("reply.Warnings = %v, want qcore reported unserved", reply.Warnings)
+				}
+
+				// The next reload retries it and serves it once its store opens.
+				h.opens.setDown(h.qcorePath, false)
+				if reply := h.reload(); len(reply.UnservedRigs) != 0 {
+					t.Fatalf("reply.UnservedRigs = %+v, want qcore served once its store opens", reply.UnservedRigs)
+				}
+				requireRigStoreAnswers(t, "qcore", h.rigStore("qcore"))
+			})
+
+			t.Run("a suspended rig's store is left cold", func(t *testing.T) {
+				h := rt.newHarness(t, "qcore", []string{"t3code"}, []string{"qcore", "t3code"})
+				suspended := true
+				if err := suspensionstate.SetRigSuspended(fsys.OSFS{}, h.cityPath, "qcore", &suspended); err != nil {
+					t.Fatal(err)
+				}
+				h.opens.setDown(h.qcorePath, true)
+				oldRev := h.cr.configRev
+				h.requireApplied(t, h.reload(), oldRev)
+				storeBack(t, h)
+				opens := h.opens.opens(h.qcorePath)
+
+				reply := h.reload()
+
+				if len(reply.UnservedRigs) != 0 {
+					t.Fatalf("reply.UnservedRigs = %+v, want none", reply.UnservedRigs)
+				}
+				if got := h.opens.opens(h.qcorePath); got != opens {
+					t.Fatalf("the reload opened suspended qcore's store %d time(s), want it left cold", got-opens)
+				}
+			})
+		})
+	}
+
+	// A runtime without a controller state reopens every rig's store on a
+	// changed config anyway; a controller state reuses every handle whose
+	// rig keeps its topology and metadata.json.
+	t.Run("with a controller state, a changed-config reload", func(t *testing.T) {
+		h := unservedWithDeadHandle(t, newDegradeReloadHarness)
+		t3code := h.rigStore("t3code")
+		storeBack(t, h)
+		if err := os.WriteFile(h.tomlPath, degradeCityTOML("3", h.reloadRigs...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		reply := h.reload()
+
+		if reply.Outcome != reloadOutcomeApplied || len(reply.UnservedRigs) != 0 {
+			t.Fatalf("reply = %+v, want the config applied with every rig served", reply)
+		}
+		requireRigStoreAnswers(t, "qcore", h.rigStore("qcore"))
+		if h.rigStore("t3code") != t3code {
+			t.Fatal("the reload reopened t3code's healthy store handle, want it kept")
+		}
+	})
+
+	// The first init of a rig's store writes its metadata.json, so the
+	// unchanged reload that serves the rig again also finds the store
+	// metadata changed and republishes every handle.
+	t.Run("with a controller state, a retry whose init writes the rig's metadata.json", func(t *testing.T) {
+		h := unservedWithDeadHandle(t, newDegradeReloadHarness)
+		t3code := h.rigStore("t3code")
+		storeBack(t, h)
+		metadata := scopeMetadataJSONPath(h.qcorePath)
+		if err := os.MkdirAll(filepath.Dir(metadata), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(metadata, []byte(`{"backend":"dolt"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		reply := h.reload()
+
+		if reply.Outcome != reloadOutcomeApplied || len(reply.UnservedRigs) != 0 {
+			t.Fatalf("reply = %+v, want the store metadata change applied with every rig served", reply)
+		}
+		if h.rigStore("t3code") == t3code {
+			t.Fatal("precondition: the reload kept t3code's handle; this subtest needs every handle republished")
+		}
+		for _, rig := range []string{"qcore", "t3code"} {
+			requireRigStoreAnswers(t, rig, h.rigStore(rig))
+			requireConvergenceScopeOnPublishedStore(t, h, rig)
+		}
+	})
+}
+
+// TestNewCityRuntimeStartsFromTheRigsItsBootLeftUnserved pins that a runtime
+// starts from the rigs its city's boot lifecycle left unserved, so that its
+// first unchanged reload retries them.
+func TestNewCityRuntimeStartsFromTheRigsItsBootLeftUnserved(t *testing.T) {
+	cityPath := t.TempDir()
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	writeCityRuntimeConfig(t, tomlPath, "fake")
+	cfg, err := config.Load(osFS{}, tomlPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	booted := []unservedRig{{name: "qcore", err: errors.New("exec beads init: unreachable")}}
+	recordBootUnservedRigs(cityPath, booted)
+	t.Cleanup(func() { bootUnservedRigs.Delete(filepath.Clean(cityPath)) })
+
+	sp := runtime.NewFake()
+	cr := newTestCityRuntime(t, CityRuntimeParams{
+		CityPath: cityPath,
+		CityName: "test-city",
+		TomlPath: tomlPath,
+		Cfg:      cfg,
+		SP:       sp,
+		BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+			return DesiredStateResult{State: map[string]TemplateParams{}}
+		},
+		Dops:   newDrainOps(sp),
+		Rec:    events.Discard,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	})
+
+	if len(cr.unservedRigs) != 1 || cr.unservedRigs[0] != booted[0] {
+		t.Fatalf("runtime's unserved rigs = %+v, want the boot lifecycle's %+v", cr.unservedRigs, booted)
+	}
 }
