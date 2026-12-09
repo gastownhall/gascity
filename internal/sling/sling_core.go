@@ -807,12 +807,12 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 				return result, fmt.Errorf("%w", err)
 			}
 			// --force replaces a live same-formula convoy-first root only
-			// while no worker holds one of its steps (#8707).
-			var supersede []beads.Bead
-			if opts.Force {
-				if supersede, err = convoyFirstReplacementRoots(deps, beadID, formulaName); err != nil {
-					return result, err
-				}
+			// while no worker holds one of its steps (#8707). It is retired
+			// before the replacement is minted, and restored if the
+			// replacement is not minted or does not start.
+			retired, err := retireConvoyFirstWorkflows(deps, beadID, formulaName, opts.Force)
+			if err != nil {
+				return result, err
 			}
 			// The replaced root is a graph.v2 workflow root, and every root
 			// this sling can find here was BORN through deps.GraphStore
@@ -824,7 +824,7 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 			// relocated, so a single-store sling is byte-identical.
 			replacedSnapshot, err := snapshotGraphV2ReplacementRoot(deps.GraphStore, formulaName, formulaVars, opts.ScopeKind, opts.ScopeRef, opts.Force)
 			if err != nil {
-				return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
+				return result, errors.Join(fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err), restoreSupersededWorkflows(deps.GraphStore, retired))
 			}
 			mResult, err := InstantiateSlingFormula(context.Background(), formulaName, searchPaths, molecule.Options{
 				Title:            opts.Title,
@@ -833,32 +833,25 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 				PriorityOverride: BeadPriorityOverride(deps.Store, graphInv.InputConvoy),
 			}, "", opts.ScopeKind, opts.ScopeRef, a, deps, opts.Force)
 			if err != nil {
-				return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
-			}
-			retired, err := retireSupersededWorkflows(deps.GraphStore, beadID, mResult.RootID, supersede)
-			if err != nil {
-				return result, err
+				return result, errors.Join(fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err), restoreSupersededWorkflows(deps.GraphStore, retired))
 			}
 			wfResult, wfErr := doStartGraphWorkflow(mResult.RootID, "", beadID, SlingMergeStrategy(opts.Merge, beadID, deps, a), a, method, deps)
 			wfResult.FormulaName = formulaName
-			if wfErr != nil && len(retired) > 0 {
-				return wfResult, errors.Join(wfErr, abandonReplacement(deps.GraphStore, mResult.RootID, retired))
+			if wfErr != nil {
+				// Same store the snapshot was taken from and the replacement
+				// root was created in: a rollback that closed the replacement
+				// through a store that does not hold it would leave the failed
+				// launch live and restore nothing.
+				if rollbackErr := rollbackGraphV2ReplacementLaunch(deps.GraphStore, beadID, mResult.RootID, replacedSnapshot, retired); rollbackErr != nil {
+					return wfResult, errors.Join(wfErr, rollbackErr)
+				}
+				return wfResult, wfErr
 			}
 			if err := retireSupersededInputConvoys(deps.Store, beadID, retired); err != nil {
 				// The replacement is live and owns the input; a convoy that
 				// would not close must not fail the launch that already
 				// succeeded, so it surfaces as a warning.
 				wfResult.BeadWarnings = append(wfResult.BeadWarnings, fmt.Sprintf("retiring superseded input convoys of %s on %s: %v", formulaName, beadID, err))
-			}
-			if wfErr != nil {
-				// Same store the snapshot was taken from and the replacement
-				// root was created in: a rollback that closed the replacement
-				// through a store that does not hold it would leave the failed
-				// launch live and restore nothing.
-				if rollbackErr := rollbackGraphV2ReplacementLaunch(deps.GraphStore, mResult.RootID, replacedSnapshot); rollbackErr != nil {
-					return wfResult, errors.Join(wfErr, rollbackErr)
-				}
-				return wfResult, wfErr
 			}
 			// The convoy-first branch deliberately passes an empty
 			// sourceBeadID (the source is tracked through the input convoy,
@@ -1355,7 +1348,12 @@ type pendingSourceWorkflowLaunch struct {
 	workflowID string
 	storeRef   string
 	finalize   func() (SlingResult, error)
-	rollback   func() error
+	// rollback closes the launch's root, for a launch that superseded
+	// nothing.
+	rollback func() error
+	// abandon closes the launch's root fenced and then runs restore, for a
+	// forced launch that retired live roots (abandonReplacement).
+	abandon func(restore func() error) error
 }
 
 type sourceWorkflowRoot struct {
@@ -1711,6 +1709,9 @@ func pendingGraphWorkflowLaunch(rootID, sourceBeadID, workBeadID, mergeStrategy 
 			_, err := sourceworkflow.CloseWorkflowSubtree(beads.GraphMolecule(deps.GraphStore), rootID)
 			return err
 		},
+		abandon: func(restore func() error) error {
+			return abandonReplacement(deps.GraphStore, sourceBeadID, rootID, restore)
+		},
 	}
 }
 
@@ -1737,11 +1738,13 @@ func blockingWorkflowIDs(roots []sourceWorkflowRoot) []string {
 	return slices.Compact(ids)
 }
 
+// restoreBlockingWorkflowState restores the members each retired root's
+// fenced close closed, in close order (restoreInCloseOrder).
 func restoreBlockingWorkflowState(states []workflowRestoreState) error {
 	var restoreErr error
 	for _, state := range states {
 		// state.store may hold a graph or a v1 work molecule: a relabel until the T7 Molecule intent (typed-store T5a).
-		if err := sourceworkflow.RestoreWorkflowBeads(beads.GraphMolecule(beads.GraphStore{Store: state.store}), state.snapshots); err != nil {
+		if err := restoreInCloseOrder(beads.GraphMolecule(beads.GraphStore{Store: state.store}), state.snapshots); err != nil {
 			restoreErr = errors.Join(restoreErr, fmt.Errorf("restore workflow %s in %s: %w", state.rootID, state.storeRef, err))
 		}
 	}
@@ -1759,28 +1762,38 @@ func sourceRoutingSnapshot(b beads.Bead) map[string]string {
 	return snapshot
 }
 
+// rollbackSourceWorkflowReplacement undoes a launch that failed once its root
+// was minted: it closes the root, then restores the source's workflow_id and
+// routing and the roots states retired. A launch that retired live roots
+// closes its root fenced and restores nothing unless that close succeeds
+// (pendingSourceWorkflowLaunch.abandon): a worker may already run one of its
+// steps.
 func rollbackSourceWorkflowReplacement(launch pendingSourceWorkflowLaunch, store beads.WorkStore, sourceBeadID, previousWorkflowID string, previousRouting map[string]string, states []workflowRestoreState) error {
+	restore := func() error {
+		var rollbackErr error
+		if sourceBeadID != "" {
+			// A launch repoints workflow_id and restamps the routing
+			// (restampWorkBeadRouting), so the rollback puts both back: a
+			// source left with the restamped routing would have no pool route
+			// and no live workflow to run it.
+			restore := map[string]string{"workflow_id": previousWorkflowID}
+			maps.Copy(restore, previousRouting)
+			if err := store.SetMetadataBatch(sourceBeadID, restore); err != nil && !errors.Is(err, beads.ErrNotFound) {
+				rollbackErr = fmt.Errorf("restore source workflow_id and routing on %s: %w", sourceBeadID, err)
+			}
+		}
+		return errors.Join(rollbackErr, restoreBlockingWorkflowState(states))
+	}
+	if len(states) > 0 && launch.abandon != nil {
+		return launch.abandon(restore)
+	}
 	var rollbackErr error
 	if launch.rollback != nil {
 		if err := launch.rollback(); err != nil {
-			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("rollback new workflow %s: %w", launch.workflowID, err))
+			rollbackErr = fmt.Errorf("rollback new workflow %s: %w", launch.workflowID, err)
 		}
 	}
-	if sourceBeadID != "" {
-		// A launch repoints workflow_id and restamps the routing
-		// (restampWorkBeadRouting), so the rollback puts both back: a source
-		// left with the restamped routing would have no pool route and no
-		// live workflow to run it.
-		restore := map[string]string{"workflow_id": previousWorkflowID}
-		maps.Copy(restore, previousRouting)
-		if err := store.SetMetadataBatch(sourceBeadID, restore); err != nil && !errors.Is(err, beads.ErrNotFound) {
-			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restore source workflow_id and routing on %s: %w", sourceBeadID, err))
-		}
-	}
-	if err := restoreBlockingWorkflowState(states); err != nil {
-		rollbackErr = errors.Join(rollbackErr, err)
-	}
-	return rollbackErr
+	return errors.Join(rollbackErr, restore())
 }
 
 // withSourceWorkflowLaunchLock launches a source workflow under the source
@@ -1846,34 +1859,31 @@ func withSourceWorkflowLaunchLock(ctx context.Context, deps SlingDeps, sourceBea
 				}
 			}
 		}
-		launch, err := fn()
-		if err != nil {
-			return err
-		}
-		if launch.workflowID == "" {
-			return fmt.Errorf("source workflow launch for %s returned empty workflow id", sourceBeadID)
-		}
 		// A non-forced launch over a blocking root was refused above, so the
-		// roots left here are forced out. Each is closed fenced: a worker that
-		// holds or claims one of its steps refuses the replacement (#8707).
-		// restoreState records only the members this launch closed, the
-		// rollback's to restore: restoring a member it never closed could undo
-		// a worker's claim.
+		// roots left here are forced out. Each is closed fenced before the
+		// replacement is minted, as retireSupersededWorkflows closes a
+		// convoy-first root: a worker that holds or claims one of its steps
+		// refuses the launch with nothing minted (#8707). restoreState records
+		// only the members this launch closed, the rollback's to restore:
+		// restoring a member it never closed could undo a worker's claim.
 		var restoreState []workflowRestoreState
 		for _, root := range blockingRoots {
-			if root.root.ID == "" || sameWorkflowRoot(root, launch.workflowID, launch.storeRef) {
+			if root.root.ID == "" {
 				continue
 			}
 			// root.store may hold a graph or a v1 work molecule: a relabel until the T7 Molecule intent (typed-store T5a).
 			closed, err := closeWorkflowSubtreeFenced(beads.GraphMolecule(beads.GraphStore{Store: root.store}), sourceBeadID, root.root.ID)
 			if err != nil {
-				err = fmt.Errorf("close superseded workflow %s for %s: %w", root.root.ID, sourceBeadID, err)
-				if rollbackErr := rollbackSourceWorkflowReplacement(launch, deps.Store, sourceBeadID, previousWorkflowID, previousRouting, restoreState); rollbackErr != nil {
-					return errors.Join(err, rollbackErr)
-				}
-				return err
+				return errors.Join(fmt.Errorf("close superseded workflow %s for %s: %w", root.root.ID, sourceBeadID, err), restoreBlockingWorkflowState(restoreState))
 			}
 			restoreState = append(restoreState, workflowRestoreState{rootID: root.root.ID, store: root.store, storeRef: root.storeRef, snapshots: closed})
+		}
+		launch, err := fn()
+		if err != nil {
+			return errors.Join(err, restoreBlockingWorkflowState(restoreState))
+		}
+		if launch.workflowID == "" {
+			return errors.Join(fmt.Errorf("source workflow launch for %s returned empty workflow id", sourceBeadID), restoreBlockingWorkflowState(restoreState))
 		}
 		result, err = launch.finalize()
 		if err != nil {
@@ -2340,18 +2350,21 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 
 	// Dry-run: return early with container preview info. Every child goes to
 	// the one target, so the batch result carries the target warnings once.
+	// The preview refuses what the batch would: held children above, and
+	// children owned outside the target.
 	if opts.DryRun {
+		eligible, ownerFailed, ownerRefusals := previewForeignOwners(open, useFormula, opts, deps, querier)
 		batchResult := newTargetResult(opts, deps)
 		batchResult.DryRun = true
 		batchResult.BeadID = b.ID
 		batchResult.ContainerType = b.Type
 		batchResult.Method = "batch"
 		batchResult.Total = len(children)
-		batchResult.Routed = len(open)
+		batchResult.Routed = len(eligible)
 		batchResult.Skipped = len(skipped)
-		batchResult.Failed = len(owned) + len(holdRefusals)
-		batchResult.Children = heldChildResults(holdRefusals)
-		return batchResult, errors.Join(holdRefusals...)
+		batchResult.Failed = len(owned) + len(holdRefusals) + len(ownerRefusals)
+		batchResult.Children = append(heldChildResults(holdRefusals), ownerFailed...)
+		return batchResult, errors.Join(slices.Concat(holdRefusals, ownerRefusals)...)
 	}
 
 	// Pre-check molecule attachments.
@@ -2434,7 +2447,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 			}
 		}
 
-		if opts.OnFormula != "" && !routeOnly && !opts.Force && !opts.Reassign {
+		if useFormula != "" && !routeOnly && !opts.Force && !opts.Reassign {
 			if err := foreignOwner(child, a, deps); err != nil {
 				childResult.fail(err)
 				batchResult.Children = append(batchResult.Children, childResult)

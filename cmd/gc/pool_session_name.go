@@ -330,7 +330,19 @@ func releaseOrphanedPoolAssignments(
 		if assignee == "" && wb.Status == "in_progress" && isCanonicalWorkflowRoot(wb) {
 			continue
 		}
-		template := routedToOrLegacyWorkflowTarget(wb)
+		// A forced replacement's fence names no session, so no session answers
+		// to it, but it is no dead pool assignee either: it holds a superseded
+		// workflow's step until the replacement closes it or its rollback
+		// releases it, and a rollback that could not restore what it closed
+		// leaves it on purpose (sling.IsWorkflowReplacementFence).
+		if sling.IsWorkflowReplacementFence(assignee) {
+			keepLog.log(wb.ID, assignee, keptReplacementFence)
+			continue
+		}
+		// A graph-launched input carries no gc.routed_to; the route a
+		// workflow-held keep stamped on it is the one this sweep serves it by
+		// once its seat has closed (takenOverRunTarget).
+		template := firstNonEmpty(routedToOrLegacyWorkflowTarget(wb), takenOverRunTarget(wb))
 		if template == "" {
 			continue
 		}
@@ -766,6 +778,10 @@ func (r currentBeadReporters) holders(wb beads.Bead, agentCfg *config.Agent, wor
 	slices.Sort(rows)
 	return rows
 }
+
+// keptReplacementFence is the keep-log reason for a claim a forced
+// replacement's fence holds (sling.IsWorkflowReplacementFence).
+const keptReplacementFence = "a forced workflow replacement's fence, not a session"
 
 // currentBeadKeepReason is the keep-log reason for a claim holders kept. The
 // rows arrive sorted, so the reason stays stable across ticks and the

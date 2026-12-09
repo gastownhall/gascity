@@ -38,17 +38,49 @@ func foreignOwner(b beads.Bead, a config.Agent, deps SlingDeps) error {
 	return &ForeignOwnerError{BeadID: b.ID, Owner: owner, Target: target}
 }
 
-// refuseForeignOwnerAttach refuses a single --on sling that would attach a
-// fresh formula to an existing bead claimed outside the target and its pool,
-// unless --reassign or --force overrides it. A route-only re-route attaches
-// nothing, and an implicit default formula keeps its plain-route fallback. A
-// bead that already carries an attachment is left to the attachment conflict
-// check, which names that attachment.
+// previewForeignOwners is a batch dry run's preview of the foreign-owner
+// refusal the batch gives a child it would attach formulaName to
+// (foreignOwner): eligible is children less the refused ones, failed each
+// refused child as a failed result, and refusals their errors. A child is
+// decided as the batch decides it: none is refused under --force or
+// --reassign, and neither is a child the batch would skip (no longer open, or
+// already routed to the target) or only re-route (BeadCheckResult.RouteOnly).
+func previewForeignOwners(children []beads.Bead, formulaName string, opts SlingOpts, deps SlingDeps, querier BeadQuerier) (eligible []beads.Bead, failed []SlingChildResult, refusals []error) {
+	if formulaName == "" || opts.Force || opts.Reassign {
+		return children, nil, nil
+	}
+	for _, c := range children {
+		check := CheckBeadStateWithOptions(querier, c.ID, opts.Target, deps, BeadCheckOptions{NoConvoy: opts.NoConvoy})
+		var skipped SlingChildResult
+		if !(&batchSkips{}).skip(check, &skipped) && !check.RouteOnly {
+			if err := foreignOwner(c, opts.Target, deps); err != nil {
+				child := SlingChildResult{BeadID: c.ID}
+				child.fail(err)
+				failed, refusals = append(failed, child), append(refusals, err)
+				continue
+			}
+		}
+		eligible = append(eligible, c)
+	}
+	return eligible, failed, refusals
+}
+
+// refuseForeignOwnerAttach refuses a single sling that would attach a fresh
+// formula (--on or the target's default) to an existing bead claimed outside
+// the target and its pool, unless --reassign or --force overrides it: the
+// formula would run beside the owner's work (#8707). A route-only re-route
+// attaches nothing. A bead that already carries an attachment is left to the
+// attachment conflict check, which names that attachment, and under an
+// implicit default formula may route the bead plain instead.
 func refuseForeignOwnerAttach(opts SlingOpts, deps SlingDeps, querier BeadQuerier, result SlingResult) error {
-	if opts.OnFormula == "" || opts.Force || opts.Reassign || result.routeOnly {
+	if opts.Force || opts.Reassign || result.routeOnly {
 		return nil
 	}
-	b, ok := BeadFromGetters(opts.BeadOrFormula, querier, deps.Store)
+	formulaName, beadID := slingLaunchFormula(opts, opts.Target)
+	if formulaName == "" || beadID == "" {
+		return nil
+	}
+	b, ok := BeadFromGetters(beadID, querier, deps.Store)
 	if !ok {
 		return nil
 	}

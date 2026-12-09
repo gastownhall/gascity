@@ -183,7 +183,7 @@ func TestGraphV2ReplacementSnapshotAndRollbackUseTheGraphStore(t *testing.T) {
 	if err := graph.Update(replaced.RootID, beads.UpdateOpts{Status: &closed}); err != nil {
 		t.Fatalf("closing the replaced root: %v", err)
 	}
-	if err := rollbackGraphV2ReplacementLaunch(deps.GraphStore, "", snapshot); err != nil {
+	if err := rollbackGraphV2ReplacementLaunch(deps.GraphStore, convoy.ID, "", snapshot, nil); err != nil {
 		t.Fatalf("rollbackGraphV2ReplacementLaunch: %v", err)
 	}
 	restored, err := graph.Get(replaced.RootID)

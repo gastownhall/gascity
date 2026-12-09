@@ -367,11 +367,15 @@ func TestCarriedPoolRouteSkipsAnExpandedRoot(t *testing.T) {
 
 // laneDirect needs an agent that runs generic sessions and a route of the
 // claim's own; laneCarried takes any configured agent and a plain claim's
-// run_target (M04).
+// run_target (M04). A graph-launched input's run_target, which a
+// workflow-held keep stamps, is a route of its own on both lanes; a workflow
+// step's is not.
 func TestReleaseRouteLanes(t *testing.T) {
 	cfg := &config.City{Agents: []config.Agent{persistentWorker(), {Name: "fixed", Dir: "repo", StartCommand: "true", MaxActiveSessions: intPtr(0)}}}
 	routed := beads.Bead{Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "repo/fixed"}}
 	targeted := beads.Bead{Metadata: map[string]string{beadmeta.RunTargetMetadataKey: "repo/worker"}}
+	takenOver := beads.Bead{Metadata: map[string]string{beadmeta.RunTargetMetadataKey: "repo/worker", beadmeta.ExecutionRoutedToMetadataKey: "repo/worker"}}
+	takenOverStep := beads.Bead{Metadata: map[string]string{beadmeta.RunTargetMetadataKey: "repo/worker", beadmeta.ExecutionRoutedToMetadataKey: "repo/worker", beadmeta.RootBeadIDMetadataKey: "gc-root"}}
 	for _, tc := range []struct {
 		name   string
 		b      beads.Bead
@@ -383,6 +387,9 @@ func TestReleaseRouteLanes(t *testing.T) {
 		{"routed to a fixed agent a named session backs, carried", routed, laneCarried, true},
 		{"a plain run_target, direct", targeted, laneDirect, false},
 		{"a plain run_target, carried", targeted, laneCarried, true},
+		{"a taken-over input's run_target, direct", takenOver, laneDirect, true},
+		{"a taken-over input's run_target, carried", takenOver, laneCarried, true},
+		{"a taken-over workflow step's run_target, direct", takenOverStep, laneDirect, false},
 	} {
 		c := cfg
 		if strings.Contains(tc.name, "named session") {

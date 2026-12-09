@@ -3579,10 +3579,10 @@ func TestRollbackGraphV2ReplacementLaunchRestoresReplacedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = rollbackGraphV2ReplacementLaunch(beadstest.Graph(store), replacement.ID, graphV2ReplacementSnapshot{
+	err = rollbackGraphV2ReplacementLaunch(beadstest.Graph(store), "BL-1", replacement.ID, graphV2ReplacementSnapshot{
 		rootID:    replaced.ID,
 		snapshots: snapshots,
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("rollbackGraphV2ReplacementLaunch: %v", err)
 	}

@@ -108,22 +108,51 @@ func convoyFirstReplacementRoots(deps SlingDeps, beadID, formulaName string) ([]
 	return roots, nil
 }
 
-// retireSupersededWorkflows closes the subtree of each root replacementID
-// supersedes, after the replacement was minted, through the fenced close
-// closeReplacedGraphV2Root runs: a worker that holds or claims one of its
-// steps meanwhile refuses the replacement. Any refusal or failure closes the
-// unstarted replacement and restores what was retired, so either the
-// replacement alone stays live or the originals do.
-func retireSupersededWorkflows(store beads.GraphStore, beadID, replacementID string, roots []beads.Bead) ([]supersededWorkflow, error) {
+// retireConvoyFirstWorkflows retires, for a forced relaunch of formulaName on
+// beadID, the live same-formula convoy-first roots it supersedes, refusing
+// while a worker holds a step of any of them (convoyFirstReplacementRoots,
+// retireSupersededWorkflows). Without force it retires nothing.
+func retireConvoyFirstWorkflows(deps SlingDeps, beadID, formulaName string, force bool) ([]supersededWorkflow, error) {
+	if !force {
+		return nil, nil
+	}
+	roots, err := convoyFirstReplacementRoots(deps, beadID, formulaName)
+	if err != nil {
+		return nil, err
+	}
+	return retireSupersededWorkflows(deps.GraphStore, beadID, roots)
+}
+
+// retireSupersededWorkflows closes the subtree of each root a forced relaunch
+// on beadID supersedes through the fenced close closeReplacedGraphV2Root runs:
+// a worker that holds or claims one of its steps meanwhile refuses the
+// relaunch. It runs before the replacement is minted, as the root-key
+// replacement does (materializeCompiledSlingFormula): a minted replacement's
+// steps are routed and claimable at once, so a refusal after the mint could
+// only abandon a replacement a worker may already be running. Any refusal or
+// failure restores what was retired, so the originals stay live.
+func retireSupersededWorkflows(store beads.GraphStore, beadID string, roots []beads.Bead) ([]supersededWorkflow, error) {
 	var retired []supersededWorkflow
 	for _, root := range roots {
 		snapshots, err := closeReplacedGraphV2Root(store, beadID, root.ID)
 		if err != nil {
-			return nil, errors.Join(err, abandonReplacement(store, replacementID, retired))
+			return nil, errors.Join(err, restoreSupersededWorkflows(store, retired))
 		}
 		retired = append(retired, supersededWorkflow{root: root, snapshots: snapshots})
 	}
 	return retired, nil
+}
+
+// restoreSupersededWorkflows restores each workflow a forced relaunch retired
+// to the state its retirement found it in.
+func restoreSupersededWorkflows(store beads.GraphStore, retired []supersededWorkflow) error {
+	var errs []error
+	for _, s := range retired {
+		if err := restoreInCloseOrder(beads.GraphMolecule(store), s.snapshots); err != nil {
+			errs = append(errs, fmt.Errorf("restore superseded workflow %s: %w", s.root.ID, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // fencedWriteAttempts bounds how often a fenced write of one member (its
@@ -138,9 +167,22 @@ const workflowReplacementFencePrefix = "gc-replacing:"
 // workflowReplacementFence is the assignee closeWorkflowSubtreeFenced gives
 // each member of rootID it is about to close. It names no session, and a
 // claim takes a bead only while it is unassigned or already the claimant's,
-// so no worker claims a fenced member.
+// so no worker claims a fenced member. Nor does the controller's dead-assignee
+// sweep release one as a dead pool assignee's claim
+// (IsWorkflowReplacementFence).
 func workflowReplacementFence(rootID string) string {
 	return workflowReplacementFencePrefix + rootID
+}
+
+// IsWorkflowReplacementFence reports whether assignee is a forced
+// replacement's fence (workflowReplacementFence) rather than a session. A
+// fenced member stays assigned so until the replacement closes it or its
+// rollback releases the fence; a rollback that cannot restore every member it
+// closed leaves the fences on purpose, so no step is claimed while a blocker
+// of it may still be closed. A release that reads an assignee no session
+// answers to as dead must leave such a member alone.
+func IsWorkflowReplacementFence(assignee string) bool {
+	return strings.HasPrefix(strings.TrimSpace(assignee), workflowReplacementFencePrefix)
 }
 
 // closeWorkflowSubtreeFenced closes rootID's open workflow members for a
@@ -163,9 +205,11 @@ func workflowReplacementFence(rootID string) string {
 // It refuses, closing nothing, when a worker holds any member of rootID's
 // subtree, and returns a *WorkflowReplacementUnfencedError when the store
 // cannot fence. A refusal or failure undoes what it did
-// (rollbackFencedClose). It returns the snapshots of the members it closed, as
-// they were before the fence, which a later rollback restores. A member it
-// closed keeps the fence as its assignee.
+// (rollbackFencedClose), a close that failed without a verdict included: it
+// may have committed, so the rollback reads that member again. It returns
+// the snapshots of the members it closed, as they were before the fence,
+// which a later rollback restores. A member it closed keeps the fence as its
+// assignee.
 func closeWorkflowSubtreeFenced(store beads.MoleculeTarget, inputID, rootID string) ([]sourceworkflow.WorkflowBeadSnapshot, error) {
 	if err := refuseHeldReplacement(store, inputID, rootID); err != nil {
 		return nil, err
@@ -185,35 +229,53 @@ func closeWorkflowSubtreeFenced(store beads.MoleculeTarget, inputID, rootID stri
 		return nil, &WorkflowReplacementUnfencedError{BeadID: inputID, WorkflowID: rootID, Err: beads.ErrConditionalWriteUnsupported}
 	}
 	ids = rootLast(ids, rootID)
-	fence := workflowReplacementFence(rootID)
-	fenced := make(map[string]sourceworkflow.WorkflowBeadSnapshot, len(ids))
+	done := fencedClose{rootID: rootID, fence: workflowReplacementFence(rootID), ids: ids, fenced: make(map[string]sourceworkflow.WorkflowBeadSnapshot, len(ids))}
 	for _, id := range ids {
 		if id == rootID {
 			continue
 		}
-		snapshot, attempted, err := fenceMember(store, writer, id, fence)
+		snapshot, attempted, err := fenceMember(store, writer, id, done.fence)
 		if attempted {
-			fenced[id] = snapshot
+			done.fenced[id] = snapshot
 		}
 		if err != nil {
-			return nil, errors.Join(attributeReplacementRefusal(err, inputID, rootID), rollbackFencedClose(store, writer, fence, ids, fenced, nil))
+			return nil, errors.Join(attributeReplacementRefusal(err, inputID, rootID), rollbackFencedClose(store, writer, done))
 		}
 	}
-	var closed []sourceworkflow.WorkflowBeadSnapshot
 	for _, id := range ids {
-		snapshot, landed, err := closeMemberFenced(store, writer, id, id == rootID)
-		if landed {
-			if before, ok := fenced[id]; ok && snapshot.Assignee == fence {
-				snapshot.Assignee = before.Assignee
-			}
-			delete(fenced, id)
-			closed = append(closed, snapshot)
+		snapshot, outcome, err := closeMemberFenced(store, writer, id, id == rootID)
+		if before, ok := done.fenced[id]; ok && snapshot.Assignee == done.fence {
+			snapshot.Assignee = before.Assignee
+		}
+		switch outcome {
+		case memberClosed:
+			delete(done.fenced, id)
+			done.closed = append(done.closed, snapshot)
+		case memberCloseUnsure:
+			done.unsure = &snapshot
 		}
 		if err != nil {
-			return nil, errors.Join(attributeReplacementRefusal(err, inputID, rootID), rollbackFencedClose(store, writer, fence, ids, fenced, closed))
+			return nil, errors.Join(attributeReplacementRefusal(err, inputID, rootID), rollbackFencedClose(store, writer, done))
 		}
 	}
-	return closed, nil
+	return done.closed, nil
+}
+
+// fencedClose is what a closeWorkflowSubtreeFenced of rootID did before it
+// was refused or failed, which rollbackFencedClose undoes. Each snapshot is
+// the member as it was before its fence.
+type fencedClose struct {
+	rootID, fence string
+	// ids is every member, in close order, the root last.
+	ids []string
+	// fenced holds, by ID, each member the fence may have landed on and no
+	// close has yet.
+	fenced map[string]sourceworkflow.WorkflowBeadSnapshot
+	// closed holds the members it closed, in close order.
+	closed []sourceworkflow.WorkflowBeadSnapshot
+	// unsure is the member whose close was written and failed without a
+	// verdict, if any: the close may have committed.
+	unsure *sourceworkflow.WorkflowBeadSnapshot
 }
 
 // rootLast returns ids with rootID moved to the end. OrderedOpenWorkflowSubtree
@@ -249,19 +311,86 @@ func attributeReplacementRefusal(err error, inputID, rootID string) error {
 
 // rollbackFencedClose undoes a refused or failed closeWorkflowSubtreeFenced:
 // it restores the members it closed, from their snapshots in close order,
-// then releases the fence on every member of ids it fenced and did not close.
-// The order keeps a fenced step unclaimable until its blockers are open again:
-// a blocker restored after the release would leave the step ready, so a
-// worker could claim it before its blocker reopened. It restores only what
+// then releases the fence on every member it fenced and did not close. A
+// member whose close failed without a verdict is read again first: closed
+// by this replacement (closedByReplacement), it is restored after the others;
+// still open, its fence is released with theirs.
+//
+// The order keeps a fenced step unclaimable until its blockers are open
+// again: a blocker restored after the release would leave the step ready, so
+// a worker could claim it before its blocker reopened. For the same reason the
+// fences stay, and the error names them, while a member the replacement
+// closed is still closed, or may be: a restore that fails stops there, and a
+// close the read cannot settle restores nothing past it. It restores only what
 // the close did: a member it never closed or fenced may be a worker's claim.
-func rollbackFencedClose(store beads.MoleculeTarget, writer beads.ConditionalWriter, fence string, ids []string, fenced map[string]sourceworkflow.WorkflowBeadSnapshot, closed []sourceworkflow.WorkflowBeadSnapshot) error {
-	errs := []error{sourceworkflow.RestoreWorkflowBeads(store, closed)}
-	for _, id := range ids {
-		if snapshot, ok := fenced[id]; ok {
-			errs = append(errs, releaseFence(store, writer, fence, snapshot))
+func rollbackFencedClose(store beads.MoleculeTarget, writer beads.ConditionalWriter, done fencedClose) error {
+	if done.unsure != nil {
+		landed, err := closedByReplacement(store, done.rootID, done.fence, done.unsure.ID)
+		switch {
+		case err != nil:
+			return errors.Join(err, restoreInCloseOrder(store, done.closed), fencesLeft(done))
+		case landed:
+			delete(done.fenced, done.unsure.ID)
+			done.closed = append(done.closed, *done.unsure)
+		}
+	}
+	if err := restoreInCloseOrder(store, done.closed); err != nil {
+		return errors.Join(err, fencesLeft(done))
+	}
+	var errs []error
+	for _, id := range done.ids {
+		if snapshot, ok := done.fenced[id]; ok {
+			errs = append(errs, releaseFence(store, writer, done.fence, snapshot))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// closedByReplacement reads member id again after its close failed without a
+// verdict, and reports whether that close committed: the member is closed
+// and still carries the fence, or it is the workflow root, which no fence
+// guards and nothing else closes while its members are fenced. A member gone or
+// still open was not closed. An error is a read that could not settle it.
+func closedByReplacement(store beads.MoleculeTarget, rootID, fence, id string) (bool, error) {
+	b, err := beads.LiveFor(store).Get(id)
+	switch {
+	case errors.Is(err, beads.ErrNotFound):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("re-reading %s after its close failed: %w", id, err)
+	}
+	return b.Status == "closed" && (id == rootID || b.Assignee == fence), nil
+}
+
+// restoreInCloseOrder reopens closed, the members a refused replacement
+// closed, from their snapshots in close order. It stops at the first restore
+// that fails: a member after it may be a step it blocks, which reopened would
+// be ready to claim while its blocker stays closed.
+func restoreInCloseOrder(store beads.MoleculeTarget, closed []sourceworkflow.WorkflowBeadSnapshot) error {
+	for i := range closed {
+		if err := sourceworkflow.RestoreWorkflowBeads(store, closed[i:i+1]); err != nil {
+			return fmt.Errorf("restoring the members the replacement closed stopped at %s: %w", closed[i].ID, err)
+		}
+	}
+	return nil
+}
+
+// fencesLeft reports the members a rollback leaves fenced, or nil when it
+// leaves none: each keeps the replacement fence as its assignee, which no
+// worker claims, until the same forced relaunch runs again or an operator
+// reopens it.
+func fencesLeft(done fencedClose) error {
+	var left []string
+	for _, id := range done.ids {
+		if _, ok := done.fenced[id]; ok {
+			left = append(left, id)
+		}
+	}
+	if len(left) == 0 {
+		return nil
+	}
+	return fmt.Errorf("left %s assigned to %s, so none is claimed while a member the replacement closed may still be closed: run the same sling --force again, or reopen each closed member and release each of these with `gc bd update <step> --assignee \"\"`",
+		strings.Join(left, ", "), done.fence)
 }
 
 // fenceMember assigns member id to fence at the revision of a live read that
@@ -297,25 +426,44 @@ func releaseFence(store beads.MoleculeTarget, writer beads.ConditionalWriter, fe
 	return err
 }
 
+// memberClose is how closeMemberFenced left one member.
+type memberClose int
+
+const (
+	// memberOpen: no close committed. The member was gone or closed
+	// already, a worker held it, or its close was refused or never written.
+	memberOpen memberClose = iota
+	// memberClosed: the close committed.
+	memberClosed
+	// memberCloseUnsure: the close was written and failed without a
+	// verdict. A transport failure reads the same whether the store
+	// committed the close before it or not, so the rollback reads the member
+	// again (closedByReplacement).
+	memberCloseUnsure
+)
+
 // closeMemberFenced closes one member closeWorkflowSubtreeFenced reached, at
 // the revision of a live read that found it open and unheld; root is the
 // workflow root, which no worker claims. A member gone or already closed is
-// left alone. landed reports that it closed the member, whose state as that
-// read found it snapshot holds; a close that landed but whose outcome stamp
-// failed is landed with the error.
-func closeMemberFenced(store beads.MoleculeTarget, writer beads.ConditionalWriter, id string, root bool) (snapshot sourceworkflow.WorkflowBeadSnapshot, landed bool, err error) {
-	read, _, err := writeAtLiveRevision(store, id, "closing", unheldMember(root), func(b beads.Bead) error {
+// left alone. Unless outcome is memberOpen, snapshot is the member as that
+// read found it. A close that landed but whose outcome stamp failed is
+// memberClosed with the error.
+func closeMemberFenced(store beads.MoleculeTarget, writer beads.ConditionalWriter, id string, root bool) (snapshot sourceworkflow.WorkflowBeadSnapshot, outcome memberClose, err error) {
+	landed := false
+	read, wrote, err := writeAtLiveRevision(store, id, "closing", unheldMember(root), func(b beads.Bead) error {
 		var closeErr error
 		landed, closeErr = closeAtRevision(store, writer, b)
 		return closeErr
 	})
 	switch {
 	case landed:
-		return workflowBeadSnapshot(read), true, err
+		return workflowBeadSnapshot(read), memberClosed, err
 	case beads.IsConditionalWriteUnsupported(err):
-		return snapshot, false, &WorkflowReplacementUnfencedError{Err: err}
+		return snapshot, memberOpen, &WorkflowReplacementUnfencedError{Err: err}
+	case wrote && err != nil:
+		return workflowBeadSnapshot(read), memberCloseUnsure, err
 	}
-	return snapshot, false, err
+	return snapshot, memberOpen, err
 }
 
 // unheldMember is the check a fenced write applies to each read of a member:
@@ -367,7 +515,8 @@ func writeAtLiveRevision(store beads.MoleculeTarget, id, verb string, check func
 // CloseWorkflowSubtree stamps: together with the close where the store can
 // commit them in one write, otherwise stamped once the close landed (a closed
 // bead is no longer claimable, so the stamp needs no fence). landed reports
-// whether the close itself landed.
+// that the close itself committed; a close error with landed false may still
+// have committed (memberCloseUnsure).
 func closeAtRevision(store beads.MoleculeTarget, writer beads.ConditionalWriter, b beads.Bead) (landed bool, err error) {
 	stamp := map[string]string{
 		beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped,
@@ -401,19 +550,29 @@ func workflowBeadSnapshot(b beads.Bead) sourceworkflow.WorkflowBeadSnapshot {
 	}
 }
 
-// abandonReplacement closes the replacement root and restores the roots it
-// had superseded.
-func abandonReplacement(store beads.GraphStore, replacementID string, retired []supersededWorkflow) error {
-	var errs []error
-	if _, err := sourceworkflow.CloseWorkflowSubtree(beads.GraphMolecule(store), replacementID); err != nil {
-		errs = append(errs, fmt.Errorf("close replacement workflow %s: %w", replacementID, err))
+// abandonReplacement closes replacementID, a forced relaunch's replacement on
+// inputID that failed after it was minted, and once it is closed runs
+// restore, which brings back what the replacement superseded. The
+// replacement's steps were routed and claimable from the moment it was
+// minted, so it closes through the fenced close: a step a worker took is
+// never closed under it while a restored original runs the same input again.
+// A replacement the fenced close refuses, or fails to close, is left live
+// with nothing restored, so either the replacement alone stays live or the
+// originals do.
+//
+// The launch's own failure is the caller's error. Why the replacement stayed
+// is reported in words, without the close's error types, so the launch never
+// reads as one refused for a held or unfenceable workflow (a 409).
+func abandonReplacement(store beads.GraphStore, inputID, replacementID string, restore func() error) error {
+	_, err := closeWorkflowSubtreeFenced(beads.GraphMolecule(store), inputID, replacementID)
+	var held *WorkflowReplacementHeldError
+	switch {
+	case errors.As(err, &held):
+		return fmt.Errorf("left replacement workflow %s on %s live, and what it superseded retired: a worker holds its step(s) %s", replacementID, inputID, strings.Join(held.HeldSteps, ", "))
+	case err != nil:
+		return fmt.Errorf("left replacement workflow %s on %s live, and what it superseded retired: closing it failed: %v", replacementID, inputID, err) //nolint:errorlint // reported, not wrapped: the launch's failure is the error's type
 	}
-	for _, s := range retired {
-		if err := sourceworkflow.RestoreWorkflowBeads(beads.GraphMolecule(store), s.snapshots); err != nil {
-			errs = append(errs, fmt.Errorf("restore superseded workflow %s: %w", s.root.ID, err))
-		}
-	}
-	return errors.Join(errs...)
+	return restore()
 }
 
 // retireSupersededInputConvoys closes the synthetic input convoy each retired

@@ -1567,7 +1567,7 @@ func materializeCompiledSlingFormula(ctx context.Context, recipe *formula.Recipe
 			if cleanupErr := closeFailedGraphV2Roots(graphStore, recipe); cleanupErr != nil {
 				rollbackErr = errors.Join(rollbackErr, cleanupErr)
 			}
-			if restoreErr := sourceworkflow.RestoreWorkflowBeads(beads.GraphMolecule(graphStore), replacedSnapshots); restoreErr != nil {
+			if restoreErr := restoreInCloseOrder(beads.GraphMolecule(graphStore), replacedSnapshots); restoreErr != nil {
 				rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restore replaced formulas v2 root %s: %w", replacedRootID, restoreErr))
 			}
 			if rollbackErr != nil {
@@ -1616,7 +1616,7 @@ func closeReplacedGraphV2Root(store beads.GraphStore, inputID, rootID string) ([
 		return nil, fmt.Errorf("closing replaced formulas v2 subtree %s: %w", rootID, err)
 	}
 	if err := store.SetMetadata(rootID, beadmeta.FailureReasonMetadataKey, "graphv2_force_replaced"); err != nil {
-		if restoreErr := sourceworkflow.RestoreWorkflowBeads(storeMolecule, snapshots); restoreErr != nil {
+		if restoreErr := restoreInCloseOrder(storeMolecule, snapshots); restoreErr != nil {
 			return nil, errors.Join(fmt.Errorf("marking replaced formulas v2 root %s: %w", rootID, err), restoreErr)
 		}
 		return nil, fmt.Errorf("marking replaced formulas v2 root %s: %w", rootID, err)
@@ -1668,22 +1668,32 @@ func snapshotGraphV2ReplacementRoot(store beads.GraphStore, formulaName string, 
 	}, nil
 }
 
-func rollbackGraphV2ReplacementLaunch(store beads.GraphStore, replacementRootID string, snapshot graphV2ReplacementSnapshot) error {
-	storeMolecule := beads.GraphMolecule(store)
-	if store == (beads.GraphStore{}) || snapshot.rootID == "" || len(snapshot.snapshots) == 0 {
+// rollbackGraphV2ReplacementLaunch undoes a forced launch on inputID whose
+// replacement, replacementRootID, did not start: it closes the replacement and
+// restores what the launch superseded, the root-key root snapshot captured and
+// the convoy-first roots retired. The replacement closes fenced, and only
+// then is anything restored (abandonReplacement). A launch that superseded
+// nothing is left as it is.
+func rollbackGraphV2ReplacementLaunch(store beads.GraphStore, inputID, replacementRootID string, snapshot graphV2ReplacementSnapshot, retired []supersededWorkflow) error {
+	keyed := snapshot.rootID != "" && len(snapshot.snapshots) > 0
+	if store == (beads.GraphStore{}) || (!keyed && len(retired) == 0) {
 		return nil
 	}
-	var rollbackErr error
-	replacementRootID = strings.TrimSpace(replacementRootID)
-	if replacementRootID != "" && replacementRootID != snapshot.rootID {
-		if _, err := sourceworkflow.CloseWorkflowSubtree(storeMolecule, replacementRootID); err != nil {
-			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("close replacement formulas v2 root %s: %w", replacementRootID, err))
+	restore := func() error {
+		rollbackErr := restoreSupersededWorkflows(store, retired)
+		if !keyed {
+			return rollbackErr
 		}
+		if err := sourceworkflow.RestoreWorkflowBeads(beads.GraphMolecule(store), snapshot.snapshots); err != nil {
+			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restore replaced formulas v2 root %s: %w", snapshot.rootID, err))
+		}
+		return rollbackErr
 	}
-	if err := sourceworkflow.RestoreWorkflowBeads(storeMolecule, snapshot.snapshots); err != nil {
-		rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restore replaced formulas v2 root %s: %w", snapshot.rootID, err))
+	replacementRootID = strings.TrimSpace(replacementRootID)
+	if replacementRootID == "" || replacementRootID == snapshot.rootID {
+		return restore()
 	}
-	return rollbackErr
+	return abandonReplacement(store, inputID, replacementRootID, restore)
 }
 
 func closeFailedGraphV2Roots(store beads.GraphStore, recipe *formula.Recipe) error {
