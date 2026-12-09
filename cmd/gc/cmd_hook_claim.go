@@ -2393,7 +2393,8 @@ func hookRetireIfInputSettled(candidate beads.Bead, opts hookClaimOptions, ops h
 // assigned to one of identityCandidates, keeps it pending. A root with no
 // input convoy, or a convoy with no resolvable members, is never complete. For
 // a live graph.v2 root, input that prove proves absent — the convoy itself, or
-// every member it tracks — is purged.
+// every member it tracks — is purged. A root whose gc.input_lifecycle is graph
+// owns its input's settlement, so its input is pending whatever its state.
 func workflowInputDone(ctx context.Context, store beads.WorkStore, candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
 	return workflowInputDoneAcross(ctx, store, store, candidate, identityCandidates, prove)
 }
@@ -2433,6 +2434,12 @@ func workflowInputDoneAcross(ctx context.Context, graph beads.Store, work beads.
 		}
 	}
 	pending := workflowInputVerdict{RootID: rootID, State: workflowInputPending}
+	// The root's input lifecycle decides whether input state can retire the
+	// workflow at all: graph-owned input is settled by the workflow's own
+	// steps, so its remaining obligations run after the input is terminal.
+	if strings.TrimSpace(root.Metadata[beadmeta.InputLifecycleMetadataKey]) == beadmeta.InputLifecycleGraph {
+		return pending, nil
+	}
 	convoyID := strings.TrimSpace(root.Metadata[beadmeta.InputConvoyIDMetadataKey])
 	if convoyID == "" {
 		return pending, nil
