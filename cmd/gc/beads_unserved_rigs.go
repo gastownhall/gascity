@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"strings"
+
+	"github.com/gastownhall/gascity/internal/config"
 )
 
 // unservedRig is a rig whose bead store init failed in a lifecycle run that
@@ -50,4 +52,24 @@ func (e *unservedRigsError) Unwrap() []error {
 func unservedRigsOnly(err error) (*unservedRigsError, bool) {
 	partial, ok := err.(*unservedRigsError) //nolint:errorlint // the non-traversing assertion is the point: see the doc comment above — errors.As would accept a fatal error that merely wraps or joins a partial result
 	return partial, ok
+}
+
+// withoutUnservedRigs returns a shallow copy of cfg whose Rigs leave out the
+// unserved rigs, for the lifecycle steps that write into each rig's scope.
+func withoutUnservedRigs(cfg *config.City, unserved []unservedRig) *config.City {
+	if len(unserved) == 0 {
+		return cfg
+	}
+	skip := make(map[string]bool, len(unserved))
+	for _, r := range unserved {
+		skip[r.name] = true
+	}
+	served := *cfg
+	served.Rigs = make([]config.Rig, 0, len(cfg.Rigs))
+	for _, rig := range cfg.Rigs {
+		if !skip[rig.Name] {
+			served.Rigs = append(served.Rigs, rig)
+		}
+	}
+	return &served
 }

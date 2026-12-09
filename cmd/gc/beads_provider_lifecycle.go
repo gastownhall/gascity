@@ -367,13 +367,19 @@ func startBeadsLifecycleResolvingCityDatabase(cityPath string, cfg *config.City,
 			unservedRigs = append(unservedRigs, unservedRig{name: cfg.Rigs[i].Name, err: err})
 		}
 	}
-	if err := normalizeCanonicalBdScopeFilesResolvingCityDatabase(cityPath, cfg, bootStore, stderr); err != nil {
+	// Nothing more is written into an unserved rig's scope: its .beads stays
+	// exactly as it was, which is its previous binding. Normalization would
+	// otherwise stamp a missing metadata.json with the proxied-server marker
+	// only a fresh init may write.
+	served := withoutUnservedRigs(cfg, unservedRigs)
+	if err := normalizeCanonicalBdScopeFilesResolvingCityDatabase(cityPath, served, bootStore, stderr); err != nil {
 		return err
 	}
-	// Regenerate routes for cross-rig routing.
+	// Regenerate routes for cross-rig routing. Every table still lists every
+	// rig's prefix; only the served scopes get one.
 	if len(cfg.Rigs) > 0 {
 		allRigs := collectRigRoutes(cityPath, cfg)
-		if err := writeAllRoutes(allRigs); err != nil {
+		if err := writeRoutesInto(collectRigRoutes(cityPath, served), allRigs); err != nil {
 			return fmt.Errorf("writing routes: %w", err)
 		}
 	}
