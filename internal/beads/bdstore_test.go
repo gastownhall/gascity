@@ -664,6 +664,50 @@ func TestBdStoreGetRetriesTransientWispTierFailure(t *testing.T) {
 	}
 }
 
+// TestBdStoreReadRetriesTransportErrors guards the other side of the
+// read-retry split: transport faults a retry can clear keep their retries.
+// None of these wrap ErrBDCommandTimeout — the bd-reported "context deadline
+// exceeded" comes from bd's own internals (a dial against a restarting Dolt),
+// and a bare "timed out after" in bd's stderr is a bd-reported timeout, not
+// the runner's budget — so isBdReadRetryableError must keep admitting them
+// (#3603's managed-Dolt-restart recovery case).
+func TestBdStoreReadRetriesTransportErrors(t *testing.T) {
+	for name, transportErr := range map[string]error{
+		"invalid connection":   errors.New("exit status 1: invalid connection"),
+		"bad connection":       errors.New("exit status 1: bad connection"),
+		"connection reset":     errors.New("exit status 1: connection reset by peer"),
+		"broken pipe":          errors.New("exit status 1: broken pipe"),
+		"i/o timeout":          errors.New("exit status 1: read tcp 127.0.0.1:1->127.0.0.1:4306: i/o timeout"),
+		"bd deadline exceeded": errors.New("exit status 1: context deadline exceeded"),
+		"bare timeout text":    errors.New("exit status 1: timed out after 5s"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			runner := func(_, _ string, args ...string) ([]byte, error) {
+				if args[0] != "list" {
+					t.Fatalf("unexpected bd command: %v", args)
+				}
+				calls++
+				if calls == 1 {
+					return nil, transportErr
+				}
+				return []byte(`[{"id":"bd-1","title":"row","status":"open","issue_type":"task"}]`), nil
+			}
+			s := beads.NewBdStore("/city", runner)
+			got, err := s.List(beads.ListQuery{Status: "open"})
+			if err != nil {
+				t.Fatalf("List after one %s failure: %v", name, err)
+			}
+			if len(got) != 1 || got[0].ID != "bd-1" {
+				t.Fatalf("List = %+v, want the row the retry returned", got)
+			}
+			if calls != 2 {
+				t.Fatalf("bd list invocations = %d, want 2 (transport failure + retry)", calls)
+			}
+		})
+	}
+}
+
 // TestBdStoreReadDoesNotRetryOwnExecTimeout pins the read-retry loop's
 // behavior when the runner's own per-command or caller budget — not a
 // transport fault — is what failed the read (#5256). Such an error wraps
