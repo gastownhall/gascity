@@ -870,3 +870,144 @@ func TestRevision_EditDuringLoadIsNotStampedWithNewRevision(t *testing.T) {
 		}
 	}
 }
+
+// Binding a declared rig's path in .gc/site.toml changes the effective config
+// (the rig's resolved path), so it must change the revision; otherwise a reload
+// after writing site.toml reports "no config changes" and never runs the rig's
+// bead lifecycle (gastownhall/gascity#9053).
+func TestRevision_ChangesWhenSiteBindingBindsRigPath(t *testing.T) {
+	dir := t.TempDir()
+	cityPath := filepath.Join(dir, "city.toml")
+	rigDir := filepath.Join(dir, "repos", "frontend")
+	if err := os.MkdirAll(rigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "city.toml", `[workspace]
+name = "test"
+
+[[rigs]]
+name = "frontend"
+`)
+
+	cfg, prov, err := LoadWithIncludes(fsys.OSFS{}, cityPath)
+	if err != nil {
+		t.Fatalf("LoadWithIncludes: %v", err)
+	}
+	if len(cfg.Rigs) != 1 || cfg.Rigs[0].Path != "" {
+		t.Fatalf("before binding: rigs = %+v, want one unbound rig", cfg.Rigs)
+	}
+	before := Revision(fsys.OSFS{}, prov, cfg, dir)
+
+	writeFile(t, dir, filepath.Join(".gc", "site.toml"), "[[rig]]\nname = \"frontend\"\npath = \""+rigDir+"\"\n")
+
+	reloadedCfg, reloadedProv, err := LoadWithIncludes(fsys.OSFS{}, cityPath)
+	if err != nil {
+		t.Fatalf("reloading config: %v", err)
+	}
+	if len(reloadedCfg.Rigs) != 1 || reloadedCfg.Rigs[0].Path != rigDir {
+		t.Fatalf("after binding: rigs = %+v, want frontend bound to %q", reloadedCfg.Rigs, rigDir)
+	}
+	after := Revision(fsys.OSFS{}, reloadedProv, reloadedCfg, dir)
+	if after == before {
+		t.Fatalf("revision unchanged (%q) after .gc/site.toml bound rig frontend to %q; reload would skip the rig's bead lifecycle", after, rigDir)
+	}
+}
+
+// TestRevision_SiteBindingInputs pins which .gc/site.toml changes move the
+// revision: every change to the bytes the loader applies does, and nothing
+// else under .gc/ does.
+func TestRevision_SiteBindingInputs(t *testing.T) {
+	const cityTOML = "[workspace]\nname = \"test\"\n\n[[rigs]]\nname = \"frontend\"\n"
+	siteTOML := func(path string) string {
+		return "[[rig]]\nname = \"frontend\"\npath = \"" + path + "\"\n"
+	}
+	sitePath := filepath.Join(".gc", "site.toml")
+
+	revisionOf := func(t *testing.T, dir string, opts LoadOptions) string {
+		t.Helper()
+		cfg, prov, err := LoadWithIncludesOptions(fsys.OSFS{}, filepath.Join(dir, "city.toml"), opts)
+		if err != nil {
+			t.Fatalf("LoadWithIncludesOptions: %v", err)
+		}
+		return Revision(fsys.OSFS{}, prov, cfg, dir)
+	}
+
+	tests := []struct {
+		name string
+		// setup writes the initial state; change mutates it between loads.
+		setup     func(t *testing.T, dir string)
+		change    func(t *testing.T, dir string)
+		afterOpts LoadOptions
+		wantSame  bool
+	}{
+		{
+			name:   "rebinding rig to another path changes revision",
+			setup:  func(t *testing.T, dir string) { writeFile(t, dir, sitePath, siteTOML(filepath.Join(dir, "a"))) },
+			change: func(t *testing.T, dir string) { writeFile(t, dir, sitePath, siteTOML(filepath.Join(dir, "b"))) },
+		},
+		{
+			name:  "removing the binding changes revision",
+			setup: func(t *testing.T, dir string) { writeFile(t, dir, sitePath, siteTOML(filepath.Join(dir, "a"))) },
+			change: func(t *testing.T, dir string) {
+				if err := os.Remove(filepath.Join(dir, sitePath)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:   "changing only workspace_prefix changes revision",
+			setup:  func(t *testing.T, dir string) { writeFile(t, dir, sitePath, "workspace_prefix = \"aa\"\n") },
+			change: func(t *testing.T, dir string) { writeFile(t, dir, sitePath, "workspace_prefix = \"bb\"\n") },
+		},
+		{
+			name:     "rewriting identical bytes keeps revision",
+			setup:    func(t *testing.T, dir string) { writeFile(t, dir, sitePath, siteTOML(filepath.Join(dir, "a"))) },
+			change:   func(t *testing.T, dir string) { writeFile(t, dir, sitePath, siteTOML(filepath.Join(dir, "a"))) },
+			wantSame: true,
+		},
+		{
+			name:     "unrelated file under .gc keeps revision",
+			setup:    func(t *testing.T, dir string) { writeFile(t, dir, sitePath, siteTOML(filepath.Join(dir, "a"))) },
+			change:   func(t *testing.T, dir string) { writeFile(t, dir, filepath.Join(".gc", "other.toml"), "x = 1\n") },
+			wantSame: true,
+		},
+		{
+			name:     "no site.toml gives equal revisions",
+			setup:    func(*testing.T, string) {},
+			change:   func(*testing.T, string) {},
+			wantSame: true,
+		},
+		{
+			name:      "skipping the revision snapshot gives the same value",
+			setup:     func(t *testing.T, dir string) { writeFile(t, dir, sitePath, siteTOML(filepath.Join(dir, "a"))) },
+			change:    func(*testing.T, string) {},
+			afterOpts: LoadOptions{SkipRevisionSnapshot: true},
+			wantSame:  true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, dir, "city.toml", cityTOML)
+			tt.setup(t, dir)
+			before := revisionOf(t, dir, LoadOptions{})
+			tt.change(t, dir)
+			after := revisionOf(t, dir, tt.afterOpts)
+			if got := before == after; got != tt.wantSame {
+				t.Fatalf("revision equal = %v, want %v (before %q, after %q)", got, tt.wantSame, before, after)
+			}
+		})
+	}
+
+	t.Run("hand-built provenance falls back to reading site.toml", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, dir, "city.toml", cityTOML)
+		prov := &Provenance{Sources: []string{filepath.Join(dir, "city.toml")}}
+		cfg := &City{Rigs: []Rig{{Name: "frontend"}}}
+		before := Revision(fsys.OSFS{}, prov, cfg, dir)
+		writeFile(t, dir, sitePath, siteTOML(filepath.Join(dir, "a")))
+		if after := Revision(fsys.OSFS{}, prov, cfg, dir); after == before {
+			t.Fatalf("revision unchanged (%q) after writing site.toml for a hand-built Provenance", after)
+		}
+	})
+}
