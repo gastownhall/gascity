@@ -284,6 +284,14 @@ type scopeSchemaState struct {
 	// PATH. A bd command printed for the scope runs it, not whichever bd comes
 	// first on the operator's PATH.
 	BDExe string
+	// GCBDBinary is the bd `gc bd` runs in a ViaGC scope
+	// (schemaScopeGCBDBinary), "" when the scope is not ViaGC or that bd does
+	// not resolve. In a city that pins its bd it is the pin for the city and
+	// for a rig whose config inherits the city's endpoint
+	// (`gc.endpoint_origin: inherited_city`), but the bd from PATH for a rig
+	// whose metadata names a backend and whose config gc never canonicalized
+	// (a bd-served rig the provider owns).
+	GCBDBinary string
 	// Detail is the unclassified or unverified failure, or why the probe was
 	// skipped.
 	Detail string
@@ -309,9 +317,22 @@ type schemaProbeScope struct {
 	// Proxied is a scope on bd's proxied-server path (bd starts the store's
 	// server itself).
 	Proxied bool
-	// BdServer and SharesCityDataDir: see scopeSchemaState.
+	// BdServer, SharesCityDataDir and GCBDBinary: see scopeSchemaState.
 	BdServer          bool
 	SharesCityDataDir bool
+	GCBDBinary        string
+}
+
+// schemaScopeGCBDBinary is the bd `gc bd` runs in scopeRoot
+// (resolveBdBinaryForScope, the resolver doBd uses), "" when it does not
+// resolve. Consulted for ViaGC scopes only, whose guidance row is a `gc bd`
+// command. A variable so tests choose it.
+var schemaScopeGCBDBinary = func(cityPath, scopeRoot string) string {
+	bin, err := resolveBdBinaryForScope(cityPath, scopeRoot)
+	if err != nil {
+		return ""
+	}
+	return bin
 }
 
 // schemaScopeBdServer reports whether bd serves scopeRoot's store with its
@@ -337,8 +358,15 @@ func newSchemaProbeScope(cityPath string, cfg *config.City, kind, name, root str
 	if sc.ViaGC {
 		sc.BdServer = schemaScopeBdServer(cityPath, root)
 		sc.SharesCityDataDir = kind == "rig" && schemaScopeSharesCityDataDir(cityPath, root)
+		sc.GCBDBinary = schemaScopeGCBDBinary(cityPath, root)
 	}
 	return sc
+}
+
+// state is the scope's probe result before its read: its topology, and the
+// city's pinned bd the probe judges it with (bdExe, empty for bd on PATH).
+func (sc schemaProbeScope) state(cityPath, bdExe string) scopeSchemaState {
+	return scopeSchemaState{Kind: sc.Kind, Name: sc.Name, Root: sc.Root, ViaGC: sc.ViaGC, BdServer: sc.BdServer, SharesCityDataDir: sc.SharesCityDataDir, CityPath: cityPath, BDExe: bdExe, GCBDBinary: sc.GCBDBinary}
 }
 
 // schemaScopeProxied reports whether scopeRoot is on bd's proxied-server
@@ -608,7 +636,7 @@ func probeCitySchemaStates(cityPath string, cfg *config.City, opts schemaProbeOp
 	res.Scopes = make([]scopeSchemaState, len(scopes))
 	forEachBounded(len(scopes), blockedRepairParallelism, func(i int) {
 		scope := scopes[i]
-		st := scopeSchemaState{Kind: scope.Kind, Name: scope.Name, Root: scope.Root, ViaGC: scope.ViaGC, BdServer: scope.BdServer, SharesCityDataDir: scope.SharesCityDataDir, CityPath: cityPath, BDExe: bdExe}
+		st := scope.state(cityPath, bdExe)
 		if opts.skip != nil {
 			if why, skip := opts.skip(scope); skip {
 				st.State = schemaNotChecked
@@ -703,8 +731,11 @@ func schemaProbeDetail(s string) string {
 //     city directory, `gc bd --rig <name> migrate schema` for a rig. gc
 //     writes dolt.auto-start: false into these scopes, so a plain bd cannot
 //     reach the stopped server; `gc bd` starts it and routes bd to the scope.
-//     It runs the city's pinned bd there (resolveBdBinaryForScope), so the
-//     command names no bd.
+//     gc's resolver (resolveBdBinaryForScope) runs the city's pinned bd for
+//     the city and for a rig that inherits the city's endpoint, so that
+//     command names no bd. For a rig it may keep on the bd from PATH
+//     (gcBDRowRunsAnotherBD), the command puts the pin's directory first on
+//     PATH (gcBDPinPathPrefix).
 //   - a database that syncs with a Dolt remote: the same, with --force, on
 //     ONE clone of that remote only (the remote-migrate gate).
 func migrationCommandFor(s scopeSchemaState) string {
@@ -726,7 +757,53 @@ func migrationCommandFor(s scopeSchemaState) string {
 	if s.Kind == "rig" {
 		gcVerb = "gc bd --rig " + shellQuoteIfNeeded(s.Name) + " " + bdSubcommand(verb)
 	}
-	return "cd " + shellQuoteIfNeeded(city) + " && " + gcVerb
+	return "cd " + shellQuoteIfNeeded(city) + " && " + gcBDPinPathPrefix(s) + gcVerb
+}
+
+// gcBDRowRunsAnotherBD reports whether the `gc bd` row the guidance prints
+// for s may run a bd other than the city's pin, the bd the probe checked the
+// store with. gc's resolver keeps a rig whose metadata names a backend, and
+// whose config does not inherit the city's endpoint, on the bd from PATH (a
+// bd-served rig the provider owns, whose config gc never canonicalizes). A bd
+// gc could not resolve counts as another bd.
+func gcBDRowRunsAnotherBD(s scopeSchemaState) bool {
+	if !s.ViaGC || s.Remedy == remedyGatewayAdmin || !cityPinsBD(s.BDExe) {
+		return false
+	}
+	return s.GCBDBinary == "" || !samePath(s.GCBDBinary, s.BDExe)
+}
+
+// pathCanSelectBD reports whether putting pin's directory first on PATH makes
+// a `bd` lookup find pin: it must be named bd, in a directory a PATH entry
+// can name.
+func pathCanSelectBD(pin string) bool {
+	return filepath.Base(pin) == "bd" && !strings.ContainsRune(filepath.Dir(pin), os.PathListSeparator)
+}
+
+// gcBDPinPathPrefix is the environment prefix that makes a printed `gc bd`
+// command run the city's pin when gc's resolver may not (gcBDRowRunsAnotherBD):
+// the resolver looks bd up on PATH there, so the pin's directory goes first.
+// It is "" otherwise, and for a pin PATH cannot select (gcBDPinNote says what
+// to do instead).
+func gcBDPinPathPrefix(s scopeSchemaState) string {
+	if !gcBDRowRunsAnotherBD(s) || !pathCanSelectBD(s.BDExe) {
+		return ""
+	}
+	return "PATH=" + shellQuoteIfNeeded(filepath.Dir(s.BDExe)) + `:"$PATH" `
+}
+
+// gcBDPinNote is the guidance's note under a `gc bd` row gc's resolver may not
+// run with the city's pin (gcBDRowRunsAnotherBD): the bd `gc bd` runs for the
+// store, and how the row runs the pin instead.
+func gcBDPinNote(s scopeSchemaState) string {
+	runs := "`gc bd` runs " + s.GCBDBinary + " for this store, not the city's pin"
+	if s.GCBDBinary == "" {
+		runs = "gc could not resolve the bd `gc bd` runs for this store"
+	}
+	if pathCanSelectBD(s.BDExe) {
+		return "(" + runs + "; the PATH prefix shown makes it run " + s.BDExe + ")"
+	}
+	return "(" + runs + ": run it with a link named bd to " + s.BDExe + " in a directory first on PATH)"
 }
 
 // bdSubcommand drops the leading "bd " of an operator command, for a form
@@ -792,6 +869,9 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 				line("      (bd runs this store's Dolt server; the `gc bd` command shown migrates it)")
 			case s.ViaGC && s.Remedy != remedyGatewayAdmin:
 				line("      (gc-managed Dolt server: `gc bd` starts it for the migration; a plain bd cannot reach it)")
+			}
+			if gcBDRowRunsAnotherBD(s) {
+				line("      %s", gcBDPinNote(s))
 			}
 			switch s.Remedy {
 			case remedyForceOneClone:

@@ -679,6 +679,24 @@ func TestProbeCitySchemaStatesRecordsServerAndDataDirTopology(t *testing.T) {
 	}
 }
 
+// The probe records, for each scope on gc's managed Dolt server, the bd
+// `gc bd` runs there: the guidance's row for the scope is a `gc bd` command.
+// A scope with a plain-bd row records none.
+func TestProbeCitySchemaStatesRecordsTheBdGCBDRuns(t *testing.T) {
+	stubSchemaProbe(t, "bd version 1.4.0 (x)", map[string]bool{"/srv/city": true, "/srv/rigs/backend": true}, nil)
+	oldGCBD := schemaScopeGCBDBinary
+	schemaScopeGCBDBinary = func(_, root string) string { return "/bd-for" + root }
+	t.Cleanup(func() { schemaScopeGCBDBinary = oldGCBD })
+	res := probeCitySchemaStates("/srv/city", twoRigCity(), schemaProbeOptions{})
+	got := []string{}
+	for _, s := range res.Scopes {
+		got = append(got, s.Label()+":"+s.GCBDBinary)
+	}
+	if want := "city:/bd-for/srv/city,frontend:,backend:/bd-for/srv/rigs/backend"; strings.Join(got, ",") != want {
+		t.Fatalf("recorded gc bd binaries = %v, want %s", got, want)
+	}
+}
+
 func boolWord(b bool) string {
 	if b {
 		return "yes"
