@@ -2,6 +2,28 @@ name: RC Gate
 
 on:
   workflow_dispatch:
+    inputs:
+      scope:
+        description: >-
+          full = the legacy RC Gate plus the bd bridge cells; legacy = the
+          legacy RC Gate only; bridge = only the bd bridge cells
+          (bd-bridge-gate.yml), for iterating on the v1.5.2 bridge.
+        type: choice
+        options: [full, legacy, bridge]
+        default: full
+      bd-version:
+        description: >-
+          bd release the legacy RC Gate jobs install instead of BD_VERSION
+          (Cell A: v1.3.4). Empty = BD_VERSION. ci_parity keeps ci.yml's pin.
+        type: string
+        default: ""
+      bd14-version:
+        description: >-
+          bd 1.4 release for the bd bridge b-* and c-upgrade cells (and the
+          fake 1.5.0 the guard cells wrap). Empty = v1.4.0-rc.4. The release
+          needs SHA-256 pins in .github/scripts/install-bd-archive.sh.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -23,6 +45,7 @@ jobs:
   # Reuse the shared CI graph so RC inherits new parity checks automatically.
   ci_parity:
     name: CI parity
+    if: ${{ inputs.scope != 'bridge' }}
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
@@ -32,6 +55,7 @@ jobs:
 
   ubuntu_fast_tests:
     name: ubuntu / fast tests / ${{ matrix.label }}
+    if: ${{ inputs.scope != 'bridge' }}
     runs-on: blacksmith-32vcpu-ubuntu-2404
     timeout-minutes: ${{ matrix.timeout_minutes }}
     strategy:
@@ -71,13 +95,14 @@ jobs:
       - uses: ./.github/actions/setup-gascity-ubuntu
         with:
           dolt-version: ${{ env.DOLT_VERSION }}
-          bd-version: ${{ env.BD_VERSION }}
+          bd-version: ${{ inputs.bd-version || env.BD_VERSION }}
           install-claude-cli: "false"
       - name: Run fast test shard
         run: ${{ matrix.command }}
 
   ubuntu_make_check_docs:
     name: ubuntu / make check-docs
+    if: ${{ inputs.scope != 'bridge' }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 20
     steps:
@@ -85,7 +110,7 @@ jobs:
       - uses: ./.github/actions/setup-gascity-ubuntu
         with:
           dolt-version: ${{ env.DOLT_VERSION }}
-          bd-version: ${{ env.BD_VERSION }}
+          bd-version: ${{ inputs.bd-version || env.BD_VERSION }}
           install-claude-cli: "false"
       - name: Run make check-docs
         run: make check-docs
@@ -96,6 +121,7 @@ jobs:
   # (scripts/check-embedded-pins).
   ubuntu_embedded_pins:
     name: ubuntu / embedded pins are the latest releases
+    if: ${{ inputs.scope != 'bridge' }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
@@ -111,6 +137,7 @@ jobs:
 
   ubuntu_acceptance_a:
     name: ubuntu / acceptance A / ${{ matrix.label }}
+    if: ${{ inputs.scope != 'bridge' }}
     needs: ci_parity
     runs-on: blacksmith-32vcpu-ubuntu-2404
     timeout-minutes: ${{ matrix.timeout_minutes }}
@@ -161,7 +188,7 @@ jobs:
       - uses: ./.github/actions/setup-gascity-ubuntu
         with:
           dolt-version: ${{ env.DOLT_VERSION }}
-          bd-version: ${{ env.BD_VERSION }}
+          bd-version: ${{ inputs.bd-version || env.BD_VERSION }}
           install-claude-cli: "true"
       - name: Validate Ollama Claude configuration
         run: |
@@ -175,6 +202,7 @@ jobs:
 
   ubuntu_acceptance_b:
     name: ubuntu / acceptance B / ${{ matrix.shard_index }} of 3
+    if: ${{ inputs.scope != 'bridge' }}
     runs-on: blacksmith-32vcpu-ubuntu-2404
     timeout-minutes: 20
     strategy:
@@ -186,17 +214,29 @@ jobs:
       - uses: ./.github/actions/setup-gascity-ubuntu
         with:
           dolt-version: ${{ env.DOLT_VERSION }}
-          bd-version: ${{ env.BD_VERSION }}
+          bd-version: ${{ inputs.bd-version || env.BD_VERSION }}
           install-claude-cli: "false"
       - name: Fetch the v1.5.0-rc1 tag for the split-storage upgrade scenario
         # TestSplitStorageMigratedFormulaCompletes builds gc from this tag; the
         # checkout above is shallow and tagless.
         run: git fetch --no-tags --depth=1 origin +refs/tags/v1.5.0-rc1:refs/tags/v1.5.0-rc1
+      - name: Install the bd v1.5.0-rc1 shipped with for the split-storage upgrade scenario
+        # That gc links beads v1.3.1 and refuses a store a bd >= 1.4.0 created
+        # or migrated, so the scenario runs its half on bd v1.3.1 (the tag's
+        # deps.env BD_VERSION; SHA-256 pinned in install-bd-archive.sh). The
+        # test reads it from GC_ACCEPTANCE_SPLIT_RC1_BD_BIN (WI-6b, #9881).
+        # Installed on every run: with bd-version v1.4.x it is required, and
+        # with a 1.3.x bd it is the same half on the bd that rc1 shipped with.
+        run: |
+          bin_dir="${RUNNER_TEMP}/bd-split-rc1"
+          BD_INSTALL_BIN_DIR="$bin_dir" .github/scripts/install-bd-archive.sh v1.3.1
+          echo "GC_ACCEPTANCE_SPLIT_RC1_BD_BIN=${bin_dir}/bd" >> "$GITHUB_ENV"
       - name: Run acceptance B shard
         run: GC_REQUIRE_ACCEPTANCE_SPLIT_RC1_GC=1 GO_TEST_TAGS=acceptance_b GO_TEST_TIMEOUT=10m GO_TEST_COUNT=1 ./scripts/test-go-test-shard ./test/acceptance/tier_b ${{ matrix.shard_index }} 3
 
   ubuntu_acceptance_c:
     name: ubuntu / acceptance C / ${{ matrix.shard_index }} of 5
+    if: ${{ inputs.scope != 'bridge' }}
     needs: ubuntu_acceptance_a
     runs-on: blacksmith-32vcpu-ubuntu-2404
     timeout-minutes: 60
@@ -220,7 +260,7 @@ jobs:
       - uses: ./.github/actions/setup-gascity-ubuntu
         with:
           dolt-version: ${{ env.DOLT_VERSION }}
-          bd-version: ${{ env.BD_VERSION }}
+          bd-version: ${{ inputs.bd-version || env.BD_VERSION }}
       - name: Validate Ollama Claude configuration
         run: |
           test -n "$OLLAMA_API_KEY" || { echo "Missing OLLAMA_API_KEY GitHub secret" >&2; exit 1; }
@@ -233,6 +273,7 @@ jobs:
 
   ubuntu_integration_shards:
     name: ubuntu / integration / ${{ matrix.shard_name }}
+    if: ${{ inputs.scope != 'bridge' }}
     needs: ubuntu_acceptance_c
     runs-on: blacksmith-32vcpu-ubuntu-2404
     timeout-minutes: ${{ matrix.timeout_minutes }}
@@ -343,7 +384,7 @@ jobs:
       - uses: ./.github/actions/setup-gascity-ubuntu
         with:
           dolt-version: ${{ env.DOLT_VERSION }}
-          bd-version: ${{ env.BD_VERSION }}
+          bd-version: ${{ inputs.bd-version || env.BD_VERSION }}
           install-claude-cli: "true"
       - name: Validate Ollama Claude configuration
         run: |
@@ -357,6 +398,7 @@ jobs:
 
   ubuntu_tutorial:
     name: ubuntu / tutorial goldens / ${{ matrix.shard_index }} of 6
+    if: ${{ inputs.scope != 'bridge' }}
     needs: ubuntu_integration_shards
     runs-on: blacksmith-32vcpu-ubuntu-2404
     timeout-minutes: 110
@@ -381,7 +423,7 @@ jobs:
       - uses: ./.github/actions/setup-gascity-ubuntu
         with:
           dolt-version: ${{ env.DOLT_VERSION }}
-          bd-version: ${{ env.BD_VERSION }}
+          bd-version: ${{ inputs.bd-version || env.BD_VERSION }}
       - name: Validate Ollama Claude configuration
         run: |
           test -n "$OLLAMA_API_KEY" || { echo "Missing OLLAMA_API_KEY GitHub secret" >&2; exit 1; }
@@ -394,6 +436,7 @@ jobs:
 
   ubuntu_goreleaser_snapshot:
     name: ubuntu / goreleaser snapshot
+    if: ${{ inputs.scope != 'bridge' }}
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
@@ -403,7 +446,7 @@ jobs:
       - uses: ./.github/actions/setup-gascity-ubuntu
         with:
           dolt-version: ${{ env.DOLT_VERSION }}
-          bd-version: ${{ env.BD_VERSION }}
+          bd-version: ${{ inputs.bd-version || env.BD_VERSION }}
           install-claude-cli: "false"
       - name: Verify release output is ignored
         run: make check-release-dist-ignore
@@ -428,6 +471,7 @@ jobs:
 
   mac_regression:
     name: Mac regression
+    if: ${{ inputs.scope != 'bridge' }}
     permissions:
       contents: read
     uses: ./.github/workflows/mac-regression.yml
@@ -435,6 +479,16 @@ jobs:
       suite: full
       force_blacksmith: true
     secrets: inherit
+
+  # gc v1.5.2 bd bridge cells (bd 1.3.x and 1.4.x under one gc build).
+  bd_bridge:
+    name: bd bridge
+    if: ${{ inputs.scope != 'legacy' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/bd-bridge-gate.yml
+    with:
+      bd-next: ${{ inputs.bd14-version || 'v1.4.0-rc.4' }}
 
   rc_summary:
     name: RC summary
@@ -452,6 +506,7 @@ jobs:
       - ubuntu_tutorial
       - ubuntu_goreleaser_snapshot
       - mac_regression
+      - bd_bridge
     env:
       NEEDS_JSON: ${{ toJSON(needs) }}
     steps:

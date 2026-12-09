@@ -1,0 +1,205 @@
+# bd bridge gate (gc v1.5.2): gc linking beads 1.3.x must run under the bd
+# CLI 1.3.x AND 1.4.x. Every cell is its own job so a failure localizes, and
+# every binary is pinned by SHA-256 (.github/scripts/install-{bd,dolt}-archive.sh
+# and scripts/gate-bd-bridge/lib.sh for the gc v1.5.1 release).
+#
+#   a-drill-*   control: bd 1.3.4 through the same drill as B (the harness's
+#               own control; the full existing suite with bd 1.3.4 is the
+#               RC Gate's legacy jobs, see rc-gate.yml `bd-version`)
+#   a-control-dolt22  control: bd 1.3.4 on Dolt 2.2.0 (input dolt-floor), the
+#               pair v1.5.1 users run today, now that deps.env pins 2.6.0
+#   b-*         bd 1.4 on PATH (input bd-next = RC Gate's bd14-version,
+#               default v1.4.0-rc.4): init/start/work loop/mail/sessions/
+#               doctor/restart per topology, with the foreign-handshake sentinel
+#   c-upgrade   v1.5.1+bd 1.3.4+Dolt 2.2.0 city -> gc hotfix -> bd 1.4 and
+#               Dolt 2.6.0 together -> guidance, no silent migration (bd 1.4
+#               reports the store below v74) -> backup -> migrate -> all
+#               items readable/writable, readers and doctor clean -> bd 1.3.4
+#               refused (D4) -> the way back: the pre-bd-1.4 copy restored,
+#               bd 1.3.4 reads every item
+#   c-upgrade-managed  ADVISORY: the gc-managed Dolt upgrade (gc v1.3.1 makes
+#               the city): guidance routes each scope through
+#               `gc bd --city <city> [--rig <name>] migrate schema`, which
+#               then migrates it
+#   d4-store-ahead  a store at bd 1.4's schema with bd 1.3.4 back on PATH:
+#               gc start refuses "store needs bd >= 1.4", the store reads back
+#   neg-*       bd 1.2.2 and a fake bd 1.5.0 refused with the guard message
+#
+# An advisory cell is non-blocking twice over: its job has continue-on-error
+# (matrix `advisory: true`), and the summary ignores its verdict (cells.json
+# `advisory`). Keep the two lists in step.
+#
+# Runs from RC Gate (rc-gate.yml, `scope: bridge|full`) on the dispatched ref.
+name: bd bridge gate
+
+on:
+  workflow_call:
+    inputs:
+      bd-control:
+        type: string
+        default: v1.3.4
+      bd-next:
+        description: >-
+          The bd 1.4 release for the b-* and c-upgrade cells (RC Gate input
+          bd14-version). Must be pinned in .github/scripts/install-bd-archive.sh.
+        type: string
+        default: v1.4.0-rc.4
+      dolt-next:
+        type: string
+        default: "2.6.0"
+      dolt-floor:
+        description: >-
+          The Dolt v1.5.1 users run today, for a-control-dolt22 and the
+          start of c-upgrade and c-upgrade-managed. Must
+          be pinned in .github/scripts/install-dolt-archive.sh.
+        type: string
+        default: "2.2.0"
+      guard-regex:
+        description: Override the expected version-guard refusal (extended regex).
+        type: string
+        default: ""
+      migrate-cmd:
+        description: One migration command, run in the city (empty = the command gc printed for each scope).
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build_gc:
+    name: bridge / build gc
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+      - name: Build gc
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          go build -buildvcs=false \
+            -ldflags "-X main.version=1.5.2-gate -X main.commit=$(git rev-parse --short HEAD)" \
+            -o out/gc ./cmd/gc
+          out/gc version
+      - name: Harness self-test
+        run: python3 -m unittest discover -s scripts/gate-bd-bridge -p 'test_*.py' -v
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bridge-gc
+          path: out/gc
+          if-no-files-found: error
+
+  cell:
+    name: bridge / ${{ matrix.id }}
+    needs: build_gc
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 45
+    continue-on-error: ${{ matrix.advisory == true }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: a-drill-proxied, args: "drill a-drill-proxied BD_CONTROL DOLT_PINNED proxied" }
+          - { id: a-drill-split, args: "drill a-drill-split BD_CONTROL DOLT_PINNED split" }
+          - { id: a-drill-direct, args: "drill a-drill-direct BD_CONTROL DOLT_PINNED direct" }
+          - { id: a-drill-embedded, args: "drill a-drill-embedded BD_CONTROL DOLT_PINNED embedded" }
+          - { id: a-control-dolt22, args: "drill a-control-dolt22 BD_CONTROL DOLT_FLOOR proxied" }
+          - { id: b-proxied, args: "drill b-proxied BD_NEXT DOLT_NEXT proxied" }
+          - { id: b-direct, args: "drill b-direct BD_NEXT DOLT_NEXT direct" }
+          - { id: b-embedded, args: "drill b-embedded BD_NEXT DOLT_NEXT embedded" }
+          - { id: b-split, args: "drill b-split BD_NEXT DOLT_NEXT split" }
+          - { id: c-upgrade, args: "upgrade c-upgrade" }
+          - { id: c-upgrade-managed, args: "upgrade-managed c-upgrade-managed", advisory: true }
+          - { id: d4-store-ahead, args: "store-ahead d4-store-ahead" }
+          - { id: neg-bd-old, args: "guard neg-bd-old old" }
+          - { id: neg-bd-fake-1.5.0, args: "guard neg-bd-fake-1.5.0 fake" }
+          - { id: neg-bd-fake-1.5.0-warn, args: "guard-warn neg-bd-fake-1.5.0-warn" }
+    env:
+      GATE_BD_CONTROL: ${{ inputs.bd-control }}
+      GATE_BD_NEXT: ${{ inputs.bd-next }}
+      GATE_DOLT_NEXT: ${{ inputs.dolt-next }}
+      GATE_DOLT_FLOOR: ${{ inputs.dolt-floor }}
+      GATE_MIGRATE_CMD: ${{ inputs.migrate-cmd }}
+      GATE_GUARD_REGEX_OVERRIDE: ${{ inputs.guard-regex }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bridge-gc
+          path: ${{ runner.temp }}/gc-hotfix
+      - name: Install runner packages
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq tmux jq tcpdump
+      - name: Run cell
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/gc-hotfix/gc"
+          export GC_HOTFIX_BIN="$RUNNER_TEMP/gc-hotfix/gc"
+          export GATE_ROOT="$RUNNER_TEMP/bdgate"
+          export GATE_OUT="$RUNNER_TEMP/bdgate-out/${{ matrix.id }}"
+          if [ -n "$GATE_GUARD_REGEX_OVERRIDE" ]; then export GATE_GUARD_REGEX="$GATE_GUARD_REGEX_OVERRIDE"; fi
+          dolt_pinned="$(sed -n 's/^DOLT_VERSION=//p' deps.env)"
+          args="${{ matrix.args }}"
+          args="${args//BD_CONTROL/$GATE_BD_CONTROL}"
+          args="${args//BD_NEXT/$GATE_BD_NEXT}"
+          args="${args//DOLT_NEXT/$GATE_DOLT_NEXT}"
+          args="${args//DOLT_PINNED/$dolt_pinned}"
+          args="${args//DOLT_FLOOR/$GATE_DOLT_FLOOR}"
+          # shellcheck disable=SC2086
+          scripts/gate-bd-bridge/run-cell.sh $args
+      - name: Upload cell result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bridge-cell-${{ matrix.id }}
+          path: |
+            ${{ runner.temp }}/bdgate-out/${{ matrix.id }}
+          if-no-files-found: warn
+
+  summary:
+    name: bridge / matrix summary
+    if: ${{ always() }}
+    needs: cell
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: bridge-cell-*
+          path: results
+      - name: Summarize
+        run: |
+          set -euo pipefail
+          cat >cells.json <<'EOF'
+          [
+            {"id": "a-drill-proxied", "title": "control: bd 1.3.4, default proxied city"},
+            {"id": "a-drill-split", "title": "control: bd 1.3.4, split-store city"},
+            {"id": "a-drill-direct", "title": "control: bd 1.3.4, bd-owned server mode"},
+            {"id": "a-drill-embedded", "title": "control: bd 1.3.4, adopted embedded workspace"},
+            {"id": "a-control-dolt22", "title": "control: bd 1.3.4 + Dolt 2.2.0 (what v1.5.1 users run), proxied city"},
+            {"id": "b-proxied", "title": "bd 1.4: default proxied city"},
+            {"id": "b-direct", "title": "bd 1.4: bd-owned server mode (--beads-transport direct)"},
+            {"id": "b-embedded", "title": "bd 1.4: adopted embedded workspace"},
+            {"id": "b-split", "title": "bd 1.4: split-store city"},
+            {"id": "c-upgrade", "title": "upgrade drill v1.5.1+bd 1.3.4 -> hotfix -> bd 1.4 -> migrate"},
+            {"id": "c-upgrade-managed", "title": "gc-managed Dolt upgrade: gc v1.3.1 city -> hotfix -> bd 1.4 -> gc bd --city [--rig] migrate schema", "advisory": true},
+            {"id": "d4-store-ahead", "title": "D4: bd 1.4 store under bd 1.3.4 -> gc start refuses (store needs bd >= 1.4)"},
+            {"id": "neg-bd-old", "title": "bd 1.2.2 refused"},
+            {"id": "neg-bd-fake-1.5.0", "title": "fake bd 1.5.0 refused"},
+            {"id": "neg-bd-fake-1.5.0-warn", "title": "GC_BD_VERSION_GUARD=warn: fake bd 1.5.0 allowed with the warning"}
+          ]
+          EOF
+          mkdir -p summary
+          python3 scripts/gate-bd-bridge/summarize.py --results results --cells cells.json \
+            --markdown summary/matrix-summary.md --json summary/matrix-summary.json \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload matrix summary
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bridge-matrix-summary
+          path: summary
+          if-no-files-found: warn
