@@ -1363,19 +1363,7 @@ func closeFormulaCookFailedGraphV2Roots(store beads.Store, recipe *formula.Recip
 	if key == "" {
 		return nil
 	}
-	matches, err := sourceworkflow.KeyedRoots(storeMolecule, beadmeta.Graphv2RootKeyMetadataKey, key)
-	if err != nil {
-		return fmt.Errorf("looking up failed formulas v2 roots for key %s: %w", key, err)
-	}
-	for _, root := range matches {
-		if root.Status == "closed" || root.Metadata[beadmeta.MoleculeFailedMetadataKey] != "true" {
-			continue
-		}
-		if _, err := sourceworkflow.CloseWorkflowSubtree(storeMolecule, root.ID); err != nil {
-			return fmt.Errorf("closing failed formulas v2 root %s: %w", root.ID, err)
-		}
-	}
-	return nil
+	return molecule.RecoverKeyedRoots(storeMolecule, beadmeta.Graphv2RootKeyMetadataKey, key)
 }
 
 func existingFormulaCookGraphV2Root(store beads.Store, recipe *formula.Recipe) (*molecule.Result, error) {
@@ -1387,7 +1375,8 @@ func existingFormulaCookGraphV2Root(store beads.Store, recipe *formula.Recipe) (
 		return nil, nil
 	}
 	// store may hold a graph or a v1 work molecule: a relabel until the T7 Molecule intent (typed-store T5a).
-	matches, err := sourceworkflow.KeyedRoots(beads.GraphMolecule(beads.GraphStore{Store: store}), beadmeta.Graphv2RootKeyMetadataKey, key)
+	storeMolecule := beads.GraphMolecule(beads.GraphStore{Store: store})
+	matches, err := sourceworkflow.KeyedRoots(storeMolecule, beadmeta.Graphv2RootKeyMetadataKey, key)
 	if err != nil {
 		return nil, fmt.Errorf("looking up formulas v2 root key %s: %w", key, err)
 	}
@@ -1396,6 +1385,18 @@ func existingFormulaCookGraphV2Root(store beads.Store, recipe *formula.Recipe) (
 	}
 	if len(matches) > 1 {
 		return nil, fmt.Errorf("formulas v2 root key %s has multiple live roots: %s, %s", key, matches[0].ID, matches[1].ID)
+	}
+	// Last-line refusal (#6179): a chain still carrying the instantiation
+	// fence without molecule_failed is not a live workflow. The cook path
+	// recovers it (retire or resume) before this lookup runs under the same
+	// lock, so reaching here with a fence means the pass did not run — refuse
+	// rather than adopt, so the attach bead is never wired to a dead chain.
+	unfinished, err := molecule.FindUnfinishedInstantiation(storeMolecule, matches[0])
+	if err != nil {
+		return nil, fmt.Errorf("checking formulas v2 root key %s for an unfinished instantiation: %w", key, err)
+	}
+	if unfinished != nil {
+		return nil, fmt.Errorf("formulas v2 root key %s: root %s is mid-instantiation (fenced beads, no molecule_failed); run the recovery pass and retry", key, matches[0].ID)
 	}
 	rootStep := recipe.RootStep()
 	idMapping := map[string]string{}

@@ -2078,3 +2078,118 @@ formulas_dir = "beta-formulas"
 		t.Errorf("--rig nope error = %v, want rig not found", err)
 	}
 }
+
+// cookFenceBead re-creates on a live bead the state a client killed
+// mid-instantiation leaves (#6179): open, gc.instantiating=true, type and
+// routing moved under the gc.deferred_* keys, as fenceGraphWorkflowBead does.
+func cookFenceBead(t *testing.T, store beads.Store, id string) {
+	t.Helper()
+	b, err := store.Get(id)
+	if err != nil {
+		t.Fatalf("reading %s to fence: %v", id, err)
+	}
+	meta := map[string]string{
+		beadmeta.InstantiatingMetadataKey: "true",
+		beadmeta.DeferredTypeMetadataKey:  b.Type,
+	}
+	if routed := b.Metadata[beadmeta.RoutedToMetadataKey]; routed != "" {
+		meta[beadmeta.DeferredRoutedToMetadataKey] = routed
+		meta[beadmeta.RoutedToMetadataKey] = ""
+	}
+	gate := "gate"
+	if err := store.Update(id, beads.UpdateOpts{Type: &gate, Metadata: meta}); err != nil {
+		t.Fatalf("fencing %s: %v", id, err)
+	}
+}
+
+// seedCookUnfinishedChain seeds one graph.v2 workflow chain under key in the
+// shape a client killed mid-instantiation leaves; rootFenced names whether the
+// root itself is still fenced (abandoned) or activated over a fenced step.
+func seedCookUnfinishedChain(t *testing.T, store *beads.MemStore, key string, rootFenced bool) (root, step beads.Bead) {
+	t.Helper()
+	root, err := store.Create(beads.Bead{Title: "cook root", Type: "task", Metadata: map[string]string{
+		beadmeta.Graphv2RootKeyMetadataKey:  key,
+		beadmeta.KindMetadataKey:            beadmeta.KindWorkflow,
+		beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step, err = store.Create(beads.Bead{Title: "cook step", Type: "task", Metadata: map[string]string{
+		beadmeta.RootBeadIDMetadataKey: root.ID,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookFenceBead(t, store, step.ID)
+	if rootFenced {
+		cookFenceBead(t, store, root.ID)
+	}
+	return root, step
+}
+
+// TestFormulaCookAttachLookupNeverWiresAFencedChain (#6179, AC-3): the cook
+// --attach path's same-key recovery-and-lookup pair never adopts a chain that
+// still has a fenced bead: a fenced-root chain is retired (so the cook wires
+// the attach bead to a fresh chain), and an activated-root chain is resumed
+// and adopted with its fence cleared.
+func TestFormulaCookAttachLookupNeverWiresAFencedChain(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		rootFenced bool
+	}{
+		{name: "fenced root is retired, not adopted", rootFenced: true},
+		{name: "activated root is resumed and adopted", rootFenced: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			root, step := seedCookUnfinishedChain(t, store, "cook-k", tc.rootFenced)
+			recipe := &formula.Recipe{Steps: []formula.RecipeStep{{ID: "root", Metadata: map[string]string{beadmeta.Graphv2RootKeyMetadataKey: "cook-k"}}}}
+			if err := closeFormulaCookFailedGraphV2Roots(store, recipe); err != nil {
+				t.Fatalf("closeFormulaCookFailedGraphV2Roots: %v", err)
+			}
+			got, err := existingFormulaCookGraphV2Root(store, recipe)
+			if err != nil {
+				t.Fatalf("existingFormulaCookGraphV2Root: %v", err)
+			}
+			afterRoot, err := store.Get(root.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			afterStep, err := store.Get(step.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.rootFenced {
+				if got != nil {
+					t.Fatalf("cook lookup adopted root %s; a fenced-root chain is abandoned and must be retired so the cook mints a fresh one", got.RootID)
+				}
+				if afterRoot.Status != "closed" {
+					t.Errorf("abandoned cook root %s status = %q, want closed", root.ID, afterRoot.Status)
+				}
+				if got := afterRoot.Metadata[beadmeta.MoleculeFailedMetadataKey]; got != "true" {
+					t.Errorf("abandoned cook root molecule_failed = %q, want true", got)
+				}
+				if got := afterRoot.Metadata[beadmeta.FailureReasonMetadataKey]; got != "instantiation_abandoned" {
+					t.Errorf("abandoned cook root gc.failure_reason = %q, want instantiation_abandoned", got)
+				}
+				if afterStep.Status != "closed" {
+					t.Errorf("fenced cook step %s status = %q, want closed with the retired chain", step.ID, afterStep.Status)
+				}
+			} else {
+				if got == nil || got.RootID != root.ID {
+					t.Fatalf("cook lookup = %+v, want the resumed original root %s", got, root.ID)
+				}
+				if afterStep.Type != "task" {
+					t.Errorf("resumed cook step %s type = %q, want task restored", step.ID, afterStep.Type)
+				}
+				if got := afterStep.Metadata[beadmeta.InstantiatingMetadataKey]; got != "" {
+					t.Errorf("resumed cook step %s gc.instantiating = %q, want cleared", step.ID, got)
+				}
+				if got := afterStep.Metadata[beadmeta.DeferredTypeMetadataKey]; got != "" {
+					t.Errorf("resumed cook step %s gc.deferred_type = %q, want cleared", step.ID, got)
+				}
+			}
+		})
+	}
+}
