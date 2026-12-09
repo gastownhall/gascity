@@ -42,13 +42,12 @@ func recoverTestRoot(t *testing.T, store *beads.MemStore, key string) beads.Bead
 	return root
 }
 
-// recoverTestStep creates one step bead under root; extra decorates it and
-// ephemeral routes it to the wisp tier.
-func recoverTestStep(t *testing.T, store *beads.MemStore, root beads.Bead, extra map[string]string, ephemeral bool) beads.Bead {
+// recoverTestStep creates one step bead under root; extra decorates it.
+func recoverTestStep(t *testing.T, store *beads.MemStore, root beads.Bead, extra map[string]string) beads.Bead {
 	t.Helper()
 	meta := map[string]string{beadmeta.RootBeadIDMetadataKey: root.ID}
 	maps.Copy(meta, extra)
-	step, err := store.Create(beads.Bead{Title: "step", Type: "task", Metadata: meta, Ephemeral: ephemeral})
+	step, err := store.Create(beads.Bead{Title: "step", Type: "task", Metadata: meta})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,10 +93,10 @@ func TestRecoverKeyedRootsLeavesAttachOwnedFencedBeadsAlone(t *testing.T) {
 	root := recoverTestRoot(t, store, "k")
 	attachedStep := recoverTestStep(t, store, root, map[string]string{
 		beadmeta.AttachRootIDMetadataKey: "attach-1",
-	}, false)
+	})
 	attachedRoot := recoverTestStep(t, store, root, map[string]string{
 		"idempotency_key": "cook-1",
-	}, false)
+	})
 	fenceTestBead(t, store, attachedStep.ID)
 	fenceTestBead(t, store, attachedRoot.ID)
 
@@ -107,4 +106,39 @@ func TestRecoverKeyedRootsLeavesAttachOwnedFencedBeadsAlone(t *testing.T) {
 	assertBeadUnchanged(t, "healthy root", store, mustGetTestBead(t, store, root.ID))
 	assertBeadUnchanged(t, "attach-owned step", store, mustGetTestBead(t, store, attachedStep.ID))
 	assertBeadUnchanged(t, "attach-owned root", store, mustGetTestBead(t, store, attachedRoot.ID))
+}
+
+// TestRecoverKeyedRootsHealthyChainNoWriteFailedRootClosedAsToday (#6179,
+// AC-7): a fully healthy chain under the key gets no write, and a root
+// already marked molecule_failed is closed with gc.outcome=skipped exactly as
+// the pre-fix passes closed it.
+func TestRecoverKeyedRootsHealthyChainNoWriteFailedRootClosedAsToday(t *testing.T) {
+	store := beads.NewMemStore()
+	healthyRoot := recoverTestRoot(t, store, "healthy-k")
+	healthyStep := recoverTestStep(t, store, healthyRoot, nil)
+
+	if err := RecoverKeyedRoots(beadstest.GraphMolecule(store), beadmeta.Graphv2RootKeyMetadataKey, "healthy-k"); err != nil {
+		t.Fatalf("RecoverKeyedRoots(healthy): %v", err)
+	}
+	assertBeadUnchanged(t, "healthy root", store, mustGetTestBead(t, store, healthyRoot.ID))
+	assertBeadUnchanged(t, "healthy step", store, mustGetTestBead(t, store, healthyStep.ID))
+
+	failedRoot := recoverTestRoot(t, store, "failed-k")
+	failedStep := recoverTestStep(t, store, failedRoot, nil)
+	if err := store.SetMetadata(failedRoot.ID, beadmeta.MoleculeFailedMetadataKey, "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecoverKeyedRoots(beadstest.GraphMolecule(store), beadmeta.Graphv2RootKeyMetadataKey, "failed-k"); err != nil {
+		t.Fatalf("RecoverKeyedRoots(failed): %v", err)
+	}
+	afterRoot := mustGetTestBead(t, store, failedRoot.ID)
+	if afterRoot.Status != "closed" {
+		t.Errorf("failed root %s status = %q, want closed", failedRoot.ID, afterRoot.Status)
+	}
+	if got := afterRoot.Metadata[beadmeta.OutcomeMetadataKey]; got != beadmeta.OutcomeSkipped {
+		t.Errorf("failed root gc.outcome = %q, want %q", got, beadmeta.OutcomeSkipped)
+	}
+	if afterStep := mustGetTestBead(t, store, failedStep.ID); afterStep.Status != "closed" {
+		t.Errorf("failed root step %s status = %q, want closed with the subtree", failedStep.ID, afterStep.Status)
+	}
 }
