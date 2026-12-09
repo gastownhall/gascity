@@ -212,8 +212,8 @@ func nativeBdRunPinsSharedServerOff(configPath, transport string, initializing, 
 // ambient BEADS_EPHEMERAL_ROOT from one bd run: only a proxied provider init,
 // whose store is durable and may be never-idle, which bd refuses beside the
 // marker.
-func nativeBdRunDropsEphemeralRoot(_ string, _ bool) bool {
-	return false
+func nativeBdRunDropsEphemeralRoot(transport string, initializing bool) bool {
+	return initializing && transport == "proxied"
 }
 
 // isRegularFile is `[ -f path ]`.

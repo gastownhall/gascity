@@ -18,7 +18,7 @@ import (
 // ([beads] proxied_idle_timeout = "0"), so an ambient marker inherited from
 // the operator's shell or an enclosing ephemeral workspace must not reach bd
 // on those inits. Dropping the idle-timeout flag instead would hand the store
-// bd's 45s ephemeral default, so the flag stays and the marker goes.
+// bd's own 30s default, so the flag stays and the marker goes.
 
 // writeMarkerRecordingBd writes a fake bd into dir that appends one line per
 // call, "<BEADS_EPHEMERAL_ROOT as bd saw it>\t<argv>", to the returned log. It

@@ -2275,7 +2275,7 @@ func initDefaultRigBdStore(cityPath, dir, prefix, doltDatabase string) error {
 		applyProxiedSharedServerOptOut(env)
 		// The store is durable and its timeout may be "never", which bd
 		// refuses beside an ambient BEADS_EPHEMERAL_ROOT=1. Pinned off rather
-		// than the flag omitted: omitted, bd applies its short ephemeral
+		// than the flag omitted: omitted, bd applies its own 30s
 		// default and the store is no longer never-idle.
 		env["BEADS_EPHEMERAL_ROOT"] = "0"
 		// The idle timeout is always passed explicitly: left out, bd retires

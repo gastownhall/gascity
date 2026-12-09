@@ -294,9 +294,7 @@ func (p *nativeBdProvider) runBd(dir string, stdout, stderr io.Writer, args ...s
 			env = env.with(pair[0], pair[1])
 		}
 	}
-	// The store being created is durable and may be never-idle, which bd
-	// refuses beside an ambient BEADS_EPHEMERAL_ROOT=1.
-	if env.get("GC_BEADS_PROVIDER_INIT") == "1" && env.get("GC_BEADS_TRANSPORT") == "proxied" {
+	if nativeBdRunDropsEphemeralRoot(env.get("GC_BEADS_TRANSPORT"), env.get("GC_BEADS_PROVIDER_INIT") == "1") {
 		env = env.without("BEADS_EPHEMERAL_ROOT")
 	}
 	traceNativeBdArgv(env, dir, args)
