@@ -118,6 +118,10 @@ func TestPreflightEligibleOnUnreachableBDContextWhenIdentityVerified(t *testing.
 		DatabaseProjectID: func(string) (string, bool, error) {
 			return "gc-local", true, nil
 		},
+		BDVersion:             testBDVersionReader("1.0.4"),
+		DatabaseSchemaCursors: testSchemaCursorsAtCeiling,
+		SchemaCeilingMain:     testSchemaCeilingMain,
+		SchemaCeilingIgnored:  testSchemaCeilingIgnored,
 	}
 
 	result, err := checker.Check(scope)
@@ -409,7 +413,27 @@ func testPreflightChecker(metadata string, ctx PreflightBDContext, dbProjectID s
 		DatabaseProjectID: func(string) (string, bool, error) {
 			return dbProjectID, dbProjectID != "", nil
 		},
+		BDVersion:             testBDVersionReader(ctx.BDVersion),
+		DatabaseSchemaCursors: testSchemaCursorsAtCeiling,
+		SchemaCeilingMain:     testSchemaCeilingMain,
+		SchemaCeilingIgnored:  testSchemaCeilingIgnored,
 	}
+}
+
+// The schema gates' healthy defaults for fixtures that test other checks: bd
+// reports the same release the fixture's bd context does, and the store sits
+// exactly at the linked library's ceilings.
+const (
+	testSchemaCeilingMain    = 66
+	testSchemaCeilingIgnored = 26
+)
+
+func testBDVersionReader(version string) func() (string, error) {
+	return func() (string, error) { return "bd version " + version + " (test)", nil }
+}
+
+func testSchemaCursorsAtCeiling(string) (int, int, bool, error) {
+	return testSchemaCeilingMain, testSchemaCeilingIgnored, true, nil
 }
 
 func preflightMetadataJSON(body string) string {
@@ -435,6 +459,8 @@ func assertCheckOrder(t *testing.T, result PreflightResult) {
 		PreflightCheckDoltModeSafe,
 		PreflightCheckIdentityMatch,
 		PreflightCheckVersionCompat,
+		PreflightCheckBDSeries,
+		PreflightCheckSchemaCompat,
 		PreflightCheckContractShape,
 	}
 	if len(result.Checks) != len(want) {
@@ -592,6 +618,11 @@ func TestPreflightEligibleOnReplacedBeadsModuleWithReadableBDContext(t *testing.
 		DatabaseProjectID: func(string) (string, bool, error) {
 			return "gc-local", true, nil
 		},
+		BDVersion:                 testBDVersionReader("1.1.0"),
+		DatabaseSchemaCursors:     testSchemaCursorsAtCeiling,
+		SchemaCeilingMain:         testSchemaCeilingMain,
+		SchemaCeilingIgnored:      testSchemaCeilingIgnored,
+		PinnedBeadsLibraryVersion: "v1.1.0",
 	}
 
 	result, err := checker.Check(scope)
@@ -634,6 +665,10 @@ func TestPreflightBlocksOnRealVersionSkew(t *testing.T) {
 		DatabaseProjectID: func(string) (string, bool, error) {
 			return "gc-local", true, nil
 		},
+		BDVersion:             testBDVersionReader("1.1.0"),
+		DatabaseSchemaCursors: testSchemaCursorsAtCeiling,
+		SchemaCeilingMain:     testSchemaCeilingMain,
+		SchemaCeilingIgnored:  testSchemaCeilingIgnored,
 	}
 
 	result, err := checker.Check(scope)
@@ -755,6 +790,10 @@ func TestPreflightEligibleOnSemverCompatibleNewerBD(t *testing.T) {
 		DatabaseProjectID: func(string) (string, bool, error) {
 			return "gc-local", true, nil
 		},
+		BDVersion:             testBDVersionReader("1.1.2"),
+		DatabaseSchemaCursors: testSchemaCursorsAtCeiling,
+		SchemaCeilingMain:     testSchemaCeilingMain,
+		SchemaCeilingIgnored:  testSchemaCeilingIgnored,
 	}
 
 	result, err := checker.Check(scope)
