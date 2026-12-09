@@ -90,9 +90,9 @@ prints the steps for each store. Upgrade in this order, in one sitting:
 2. `gc stop <city>`. For a supervisor-managed city, also run
    `gc supervisor stop` (it stops every city it manages). `gc stop` can leave
    running the Dolt server bd runs for a `--beads-transport direct` store:
-   run `cd <store> && bd dolt stop` for each (bd's "dolt server is not
-   running" means it is already stopped), then check that no
-   `dolt sql-server` still runs for the city's stores.
+   run `cd <store> && BEADS_DIR=<store>/.beads bd dolt stop` for each
+   (bd's "dolt server is not running" means it is already stopped), then
+   check that no `dolt sql-server` still runs for the city's stores.
 3. Back up every store while the city is stopped: a cold copy, outside
    `.beads/`, of each store's Dolt data directory. That is `.beads/dolt`
    unless the store's `metadata.json` sets `dolt_data_dir` or bd runs with
@@ -100,14 +100,17 @@ prints the steps for each store. Upgrade in this order, in one sitting:
    gc-managed Dolt server lives in the city's copy. Check that every
    database is in the copy: it is your only way back to bd 1.3.x and
    Dolt 2.2. Do not run `gc start`, even with `--dry-run`, until the copy is
-   done.
+   done: it starts the city's stores.
 4. Install bd 1.4 and Dolt 2.6.0 or newer.
 5. `gc start <city>` refuses and prints the steps for each store. Follow
-   them, including the command for each store: `bd migrate schema` in the
-   store's directory, or `gc bd migrate schema` (for a rig,
-   `gc bd --rig <name> migrate schema`) from the city for a direct or
-   gc-managed Dolt store. Add `--force` only for a database that syncs with
-   a Dolt remote, on one clone of that remote. Do not set
+   them, including the command for each store:
+   `BEADS_DIR=<store>/.beads bd migrate schema` in the store's directory, or
+   `gc bd --city <city> migrate schema` (for a rig,
+   `gc bd --city <city> --rig <name> migrate schema`) from the city for a
+   direct or gc-managed Dolt store. Each command names its store, so it
+   migrates the store listed even from an agent's shell, whose environment
+   names the agent's own store. Add `--force` only for a database that
+   syncs with a Dolt remote, on one clone of that remote. Do not set
    `BD_IGNORE_SCHEMA_SKEW` or `BD_ALLOW_MIGRATE`. The printed steps stop the
    city again and take a second backup. That one comes after the check ran
    bd 1.4 in every store, so it can only undo a failed migration: keep your

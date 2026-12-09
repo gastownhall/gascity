@@ -112,6 +112,7 @@ func init() {
 	RegisterPayload(BeadClaimReleased, BeadClaimReleasedPayload{})
 	RegisterPayload(HookClaimReclaimedStale, HookClaimReclaimedStalePayload{})
 	RegisterPayload(BeadsBlockedRecomputed, BlockedRecomputedPayload{})
+	RegisterPayload(BeadsSchemaMigrationPending, BeadsSchemaMigrationPendingPayload{})
 }
 
 // StoreDiskWarnPayload is the typed payload for gc.store.disk_warn events.
@@ -243,3 +244,24 @@ type BlockedRecomputedPayload struct {
 
 // IsEventPayload marks BlockedRecomputedPayload as an events.Payload variant.
 func (BlockedRecomputedPayload) IsEventPayload() {}
+
+// BeadsSchemaMigrationPendingPayload is the typed payload for
+// beads.schema.migration_pending events: bd refuses a city store still at an
+// older schema until the operator migrates it.
+type BeadsSchemaMigrationPendingPayload struct {
+	// DBSchema is the store's schema version (66 for a bd 1.3 store).
+	DBSchema int `json:"db_schema"`
+	// BinarySchema is the schema the city's bd expects (74 for bd 1.4).
+	BinarySchema int `json:"binary_schema"`
+	// Command is the per-store migration verb, run with the city's bd: "bd
+	// migrate schema", or "bd migrate schema --force" for a store that syncs
+	// with a Dolt remote (run on one clone of that remote only). A city that
+	// pins its bd gets the pinned binary's path in place of "bd". It names no
+	// store, so it is not a command to run as it stands: run from a shell that
+	// exports BEADS_DIR, it acts on the store BEADS_DIR names. The refusal of
+	// gc start prints each store's full command. gc never runs it.
+	Command string `json:"command"`
+}
+
+// IsEventPayload marks BeadsSchemaMigrationPendingPayload as an events.Payload variant.
+func (BeadsSchemaMigrationPendingPayload) IsEventPayload() {}

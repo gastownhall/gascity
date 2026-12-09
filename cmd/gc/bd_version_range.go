@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +15,9 @@ import (
 )
 
 // The bd CLI range this gc supports (gascity#5907). This file is the one home
-// of that policy: gc init, gc start and gc doctor all classify bd through it.
+// of that policy: gc init, gc start, gc doctor and the supervisor all classify
+// bd through it, and all judge the bd binary the city's stores run
+// (cityBDBinary).
 //
 // The floor is the release that introduced bd's persisted ownership and
 // transport contract. The ceiling is exclusive: bd 1.5 is a release series this
@@ -116,6 +119,18 @@ func bdUnsupportedMessage(v bdVersionVerdict) string {
 	return fmt.Sprintf("bd v%s is not supported: %s", v.Version, bdSupportedRangeText())
 }
 
+// bdPinnedAt names a city's pinned bd binary (cityBDBinary) after its version
+// in a GC_BD_VERSION_GUARD=warn warning (" at /opt/bd/bd"), and is empty for
+// bd on PATH. A refusal names the pin in its fix (bdOutOfRangeFixHint); a
+// warning has no fix, and a pinned city runs a bd that the operator's own
+// `bd version` may not report.
+func bdPinnedAt(binary string) string {
+	if !filepath.IsAbs(binary) {
+		return ""
+	}
+	return " at " + binary
+}
+
 // bdVersionGuardWarnOnly reports whether the operator downgraded the range
 // guard to a warning.
 func bdVersionGuardWarnOnly() bool {
@@ -188,6 +203,15 @@ func currentBDBinaryFingerprint(binary string) (bdBinaryFingerprint, error) {
 		return bdBinaryFingerprint{Path: path}, err
 	}
 	return bdBinaryFingerprint{Path: path, Size: info.Size(), ModTime: info.ModTime()}, nil
+}
+
+// cityBDLabel names a city's bd binary in an operator message, with its
+// resolved path when it was found.
+func cityBDLabel(fp bdBinaryFingerprint) string {
+	if fp.Path == "" {
+		return "the city's bd"
+	}
+	return "the city's bd (" + fp.Path + ")"
 }
 
 // bdVersionCache holds one verdict per bd executable, keyed by its resolved
@@ -272,4 +296,42 @@ func newBDVersionRangeDoctorCheck(cityPath string) doctor.Check {
 		}
 		return bdVersionRangeDoctorReport(v, binary), nil
 	})
+}
+
+// bdOutOfRangeMarker is in every out-of-range refusal (bdUnsupportedMessage),
+// so the supervisor can classify one from its init failure text.
+const bdOutOfRangeMarker = "is not supported: this gc supports bd >= "
+
+// isBDOutOfRangeMessage reports whether msg is an out-of-range bd refusal.
+func isBDOutOfRangeMessage(msg string) bool {
+	return strings.Contains(msg, bdOutOfRangeMarker)
+}
+
+// supervisorCheckBDRange applies the bd range check `gc start` applies
+// (checkHardDependencies) to a supervisor city start, so a supervisor booting
+// with an out-of-range bd refuses the city with the same message instead of
+// failing later in an obscure way. Like gc start, it judges the bd the city's
+// stores run (cityBDBinary), not merely the first bd on the supervisor's PATH.
+// GC_BD_VERSION_GUARD=warn downgrades the refusal to a warning, as it does
+// for `gc start`; the supervisor reads it from its own environment, which its
+// service file carries over from the `gc start` that installed it
+// (supervisorServiceEnvKeys). A city that does not use bd, a bd that cannot
+// be found (the beads lifecycle reports that; a pin that does not resolve is
+// judged as bd on PATH, as by gc start), and an unparsed version (a dev
+// build) all pass.
+func supervisorCheckBDRange(cityPath, cityName string, stderr io.Writer) error {
+	if !initNeedsBdTooling(cityPath) {
+		return nil
+	}
+	binary := cityBDBinary(cityPath)
+	v, err := cachedBDVersion(binary)
+	if err != nil || !v.Parsed || v.Supported() {
+		return nil
+	}
+	if bdVersionGuardWarnOnly() {
+		fmt.Fprintf(stderr, "gc supervisor: city '%s': warning: bd v%s%s is not supported: %s; continuing because %s\n", //nolint:errcheck // best-effort stderr
+			cityName, v.Version, bdPinnedAt(binary), bdSupportedRangeText(), bdVersionGuardOverrideText())
+		return nil
+	}
+	return fmt.Errorf("%s; %s", bdUnsupportedMessage(v), bdOutOfRangeFixHint(binary))
 }

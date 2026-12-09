@@ -69,11 +69,14 @@ migrated, gc refuses to start it too.
   ignored with one warning. It turns the bd range refusal of `gc init`,
   `gc start` and the supervisor into a warning
   (`gc: warning: bd v1.5.0 is outside the supported range ...; continuing
-  because GC_BD_VERSION_GUARD=warn`). It does not skip anything else: the
+  because GC_BD_VERSION_GUARD=warn`). The supervisor reads it from its own
+  environment: `gc start` and `gc supervisor install` copy it from the
+  calling shell into the launchd or systemd service file they write. It
+  does not skip anything else: the
   Dolt >= 2.6.0 floor for bd >= 1.4 still applies, gc still never opens a
   store natively with a newer bd series, and the store schema check still
   runs, in both directions, and still refuses a start. That combination is
-  untested and unsupported (#9884, #9899, #9900).
+  untested and unsupported (#9884, #9892, #9899, #9900).
 - **Upgrading to bd 1.4 is a one-way store migration that you run.** bd 1.4
   moves every beads store from the bd 1.3 schema (v66) to v74 and refuses
   every read and write on a store until `bd migrate schema` has run in it.
@@ -84,7 +87,9 @@ migrated, gc refuses to start it too.
   `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE`; test guards keep it that
   way (#9881, #9900). With bd 1.4 on PATH, `gc start` checks the city and
   every rig store and, if one is still at v66, prints the steps and exits 1
-  before registering the city (`--dry-run` prints them and continues). The
+  before registering the city. `--dry-run` reads no stopped store: it prints
+  the steps for the stores it read, names each stopped store as not
+  checked, and continues. The
   procedure, in one sitting for every store of the city:
   1. Upgrade gc to 1.5.2 first. Keep bd 1.3.x and your Dolt until step 4.
      On Homebrew, `brew upgrade gascity` can also upgrade beads (to bd 1.4,
@@ -94,7 +99,8 @@ migrated, gc refuses to start it too.
      `gc supervisor stop` (it stops every city it manages), so the
      supervisor does not restart a store's Dolt server during the copy.
      `gc stop` can leave running the Dolt server bd runs for a
-     `--beads-transport direct` store: run `cd <store> && bd dolt stop` for
+     `--beads-transport direct` store: run
+     `cd <store> && BEADS_DIR=<store>/.beads bd dolt stop` for
      each (bd's "dolt server is not running" means it is already stopped),
      then check that no `dolt sql-server` still runs for the city's stores.
   3. Back up every store while the city is stopped: a cold copy, outside
@@ -104,18 +110,22 @@ migrated, gc refuses to start it too.
      legacy gc-managed Dolt server lives in the city's copy. Check that
      every database is in the copy: it is the only way back to bd 1.3.x and
      Dolt 2.2. Do not run `gc start`, even with `--dry-run`, before the copy
-     is done: its store check starts each stopped proxied store's bd proxy.
+     is done: it starts the city's stores.
   4. Install bd 1.4 and Dolt 2.6.0 or newer.
   5. `gc start <city>`. It refuses and prints the steps for each store.
      Follow them: they stop the city again, since the check itself ran bd
      1.4 in every store, and take a second backup. That one comes after the
      check, so it can only undo a failed migration: keep the step-3 copy as
      the way back to bd 1.3.x and Dolt 2.2. The command printed for
-     each store is `cd <store> && bd migrate schema` for a proxied, embedded
-     or split-storage store, or `cd <city> && gc bd migrate schema` (for a
-     rig, `gc bd --rig <name> migrate schema`) for a
+     each store is `cd <store> && BEADS_DIR=<store>/.beads bd migrate schema`
+     for a proxied, embedded or split-storage store, or
+     `cd <city> && gc bd --city <city> migrate schema` (for a rig,
+     `gc bd --city <city> --rig <name> migrate schema`) for a
      `--beads-transport direct` store or one on the legacy gc-managed Dolt
-     server. A store whose database syncs with a Dolt remote takes
+     server. Each names its store, so it migrates the store listed even from
+     a shell that exports `BEADS_DIR` or gc's city and rig variables, as an
+     agent's does; in a city that pins its bd, the printed command runs the
+     pinned binary. A store whose database syncs with a Dolt remote takes
      `--force`, on ONE clone of that remote only. A gateway-owned schema is
      migrated by the gateway's administrator.
   6. `gc start <city>`.
@@ -138,8 +148,9 @@ migrated, gc refuses to start it too.
 - **Staying on bd 1.3.x means never running bd 1.4 against the city.** Do
   not run bd 1.4, or `gc start` with bd 1.4 installed (its check runs bd 1.4
   in every store), against a city you mean to keep on bd 1.3.x. If that has
-  happened, run `bd dolt stop` with bd 1.4 in each store's directory,
-  reinstall bd 1.3.x, and restore each store from a backup taken before bd
+  happened, run `BEADS_DIR=<store>/.beads bd dolt stop` with bd 1.4 in each
+  store's directory, reinstall bd 1.3.x, and restore each store from a
+  backup taken before bd
   1.4 first ran (#9899).
 - **With bd 1.4.x on PATH, every store goes through the bd CLI.** gc no longer
   opens a direct-mode store natively while bd 1.4 is installed (the new
@@ -221,9 +232,11 @@ migrated, gc refuses to start it too.
 - **City event `beads.schema.migration_pending`**: a supervisor-run city
   whose store bd 1.4 refuses until `bd migrate schema` runs records it once
   each time it enters that state, not on every re-check. The payload carries
-  `db_schema`, `binary_schema`, the store's `scope` (`city` or the rig's
-  name) and the `command` `gc start` prints for it; gc never runs it (#9892,
-  #9901).
+  `db_schema`, `binary_schema` and `command`, the migration verb
+  (`bd migrate schema`, with `--force` for a store that syncs with a Dolt
+  remote; a city that pins its bd gets the pinned binary's path in place of
+  `bd`). The command names no store: `gc start` and `gc doctor` print each
+  store's full command. gc never runs it (#9892).
 - **Log event `beads.store.native_stood_down`**, recorded once per scope when
   the controller stands a native store down. It is not in the API's known
   event types (#9893).
@@ -304,8 +317,10 @@ migrated, gc refuses to start it too.
   It reports them `not checked` rather than start them. `gc start` checks
   them.
 - **`gc start`'s store check starts each stopped proxied store's bd proxy**,
-  even when it then refuses or runs with `--dry-run`. Under bd 1.4 that
-  counts as running bd 1.4 against the store (see "Staying on bd 1.3.x").
+  even when it then refuses. With `--dry-run` the check reads no stopped
+  store, but the rest of the dry run still starts the city's stores. Under
+  bd 1.4 that counts as running bd 1.4 against the store (see "Staying on
+  bd 1.3.x").
 - **A schema read past its 30-second deadline is not killed**; it is still
   bounded by bd's own read timeout.
 - **`gc bd` rejects flags that only bd 1.4 has.** Its flag table comes from bd

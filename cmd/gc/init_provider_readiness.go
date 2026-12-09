@@ -809,8 +809,11 @@ func checkHardDependencies(cityPath string) []missingDep {
 				continue
 			}
 			if d.name == "bd" && bdVersionGuardWarnOnly() {
-				bdVersionGuardWarn(fmt.Sprintf("bd v%s is outside the supported range (%s); continuing because %s",
-					ver, reason, bdVersionGuardOverrideText()))
+				// The warning carries no fix hint, so it names a pinned bd
+				// itself: the operator's own `bd version` may report a
+				// different bd from PATH.
+				bdVersionGuardWarn(fmt.Sprintf("bd v%s%s is outside the supported range (%s); continuing because %s",
+					ver, bdPinnedAt(bdBinary), reason, bdVersionGuardOverrideText()))
 				continue
 			}
 			installHint := d.installHint

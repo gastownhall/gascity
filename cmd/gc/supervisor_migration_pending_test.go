@@ -3,13 +3,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/supervisor"
 )
 
@@ -259,5 +264,163 @@ func TestReconcileCitiesParksAPinnedCityUntilItsPinChanges(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "bd binary changed since the last init failure") {
 		t.Fatalf("missing the bd-change retry line:\n%s", stderr.String())
+	}
+}
+
+// A city.toml edit or a bd swap cuts a pending city's backoff short and
+// retries at once. That retry is still a re-check, not a transition: while bd
+// refuses the same store, the supervisor records no second
+// beads.schema.migration_pending event and logs the short line, not the
+// pointer again. A retry that leaves the class still clears the latch.
+func TestReconcileCitiesKeepsMigrationPendingLatchAcrossEarlyRetries(t *testing.T) {
+	reg, cityPath := newWedgedInitCity(t)
+	cr := newCityRegistry()
+	key := canonicalTestPath(cityPath)
+	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
+	stubSupervisorBDFingerprint(t, &fp)
+	failure := "beads lifecycle: init city beads: " + bd14ProxiedRead
+	calls := stubSupervisorPrepare(t, func(int) error { return errors.New(failure) })
+
+	var stdout, stderr bytes.Buffer
+	pass := func(why string, wantCalls, wantEvents int) {
+		t.Helper()
+		stderr.Reset()
+		reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+		if *calls != wantCalls {
+			t.Fatalf("%s: calls = %d, want %d (stderr: %s)", why, *calls, wantCalls, stderr.String())
+		}
+		if n := len(migrationPendingEvents(t, cityPath)); n != wantEvents {
+			t.Fatalf("%s: %d migration_pending events in total, want %d (stderr: %s)", why, n, wantEvents, stderr.String())
+		}
+	}
+	bumpConfig := func(by time.Duration) {
+		t.Helper()
+		mtime := time.Now().Add(by)
+		if err := os.Chtimes(filepath.Join(cityPath, "city.toml"), mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const pointer = "Re-checking every"
+
+	pass("entering the pending class", 1, 1)
+	if !strings.Contains(stderr.String(), pointer) {
+		t.Fatalf("entering the class must log the pointer:\n%s", stderr.String())
+	}
+
+	// Inside the minute, city.toml changes: retried at once, same refusal.
+	bumpConfig(time.Minute)
+	pass("config change while pending", 2, 1)
+	if got := stderr.String(); strings.Contains(got, pointer) || !strings.Contains(got, "migration pending, next check in") {
+		t.Fatalf("a config-change retry of the same refusal must log the short line only:\n%s", got)
+	}
+
+	// Inside the minute, the bd binary changes: retried at once, same refusal.
+	fp = bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 2, ModTime: time.Unix(1700000600, 0)}
+	pass("bd change while pending", 3, 1)
+	if got := stderr.String(); !strings.Contains(got, "bd binary changed since the last init failure") || strings.Contains(got, pointer) {
+		t.Fatalf("a bd-change retry of the same refusal must log the retry and the short line only:\n%s", got)
+	}
+
+	// An early retry that leaves the class clears the latch, so the next
+	// entry is a new transition.
+	failure = "controller lock: lock held by another process"
+	bumpConfig(2 * time.Minute)
+	pass("config change, then a transient failure", 4, 1)
+	failure = "beads lifecycle: init city beads: " + bd14ProxiedRead
+	elapseInitBackoff(cr, key)
+	pass("re-entering the pending class", 5, 2)
+	if !strings.Contains(stderr.String(), pointer) {
+		t.Fatalf("re-entering the class must log the pointer again:\n%s", stderr.String())
+	}
+}
+
+// migrationPendingEvents reads every beads.schema.migration_pending event the
+// city has recorded.
+func migrationPendingEvents(t *testing.T, cityPath string) []events.Event {
+	t.Helper()
+	all, err := events.ReadAll(filepath.Join(cityPath, citylayout.RuntimeRoot, "events.jsonl"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("read city events: %v", err)
+	}
+	var out []events.Event
+	for _, e := range all {
+		if e.Type == events.BeadsSchemaMigrationPending {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// The supervisor emits one beads.schema.migration_pending city event per
+// transition into the pending class: never one per 60s re-check, and again
+// only after the city has left the class.
+func TestReconcileCitiesEmitsMigrationPendingEventOncePerTransition(t *testing.T) {
+	reg, cityPath := newWedgedInitCity(t)
+	cr := newCityRegistry()
+	key := canonicalTestPath(cityPath)
+	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
+	stubSupervisorBDFingerprint(t, &fp)
+	failure := "beads lifecycle: init city beads: " + bd14RemoteRefusal
+	calls := stubSupervisorPrepare(t, func(int) error { return errors.New(failure) })
+
+	var stdout, stderr bytes.Buffer
+	pass := func(wantCalls int) {
+		t.Helper()
+		elapseInitBackoff(cr, key)
+		reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+		if *calls != wantCalls {
+			t.Fatalf("calls = %d, want %d (stderr: %s)", *calls, wantCalls, stderr.String())
+		}
+	}
+
+	pass(1)
+	got := migrationPendingEvents(t, cityPath)
+	if len(got) != 1 {
+		t.Fatalf("entering the pending class emitted %d migration_pending events, want 1 (stderr: %s)", len(got), stderr.String())
+	}
+	e := got[0]
+	if e.Actor != "supervisor" || e.Subject != "wedged-city" {
+		t.Fatalf("event actor/subject = %q/%q, want supervisor/wedged-city", e.Actor, e.Subject)
+	}
+	var payload events.BeadsSchemaMigrationPendingPayload
+	if err := json.Unmarshal(e.Payload, &payload); err != nil {
+		t.Fatalf("payload: %v (%s)", err, e.Payload)
+	}
+	want := events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Command: "bd migrate schema --force"}
+	if payload != want {
+		t.Fatalf("payload = %+v, want %+v", payload, want)
+	}
+
+	// Every 60s re-check that still finds the store unmigrated is a retry, not
+	// a transition.
+	pass(2)
+	pass(3)
+	if n := len(migrationPendingEvents(t, cityPath)); n != 1 {
+		t.Fatalf("re-checks emitted %d migration_pending events in total, want still 1", n)
+	}
+
+	// Leaving the class (here: a transient failure) clears the latch, so the
+	// next entry is a new transition.
+	failure = "controller lock: lock held by another process"
+	pass(4)
+	if n := len(migrationPendingEvents(t, cityPath)); n != 1 {
+		t.Fatalf("a non-pending failure emitted a migration_pending event (total %d)", n)
+	}
+	failure = "beads lifecycle: init city beads: " + bd14ProxiedRead
+	pass(5)
+	pass(6)
+	got = migrationPendingEvents(t, cityPath)
+	if len(got) != 2 {
+		t.Fatalf("re-entering the pending class: %d events in total, want 2", len(got))
+	}
+	if err := json.Unmarshal(got[1].Payload, &payload); err != nil || payload.Command != bdMigrateSchemaCommand {
+		t.Fatalf("second event payload = %+v (%v), want the plain command", payload, err)
+	}
+
+	// The structural classes never emit it.
+	failure = "beads lifecycle: init city beads: " + bd14GatewayRefusal
+	pass(7)
+	if n := len(migrationPendingEvents(t, cityPath)); n != 2 {
+		t.Fatalf("a gateway-owned schema emitted a migration_pending event (total %d)", n)
 	}
 }

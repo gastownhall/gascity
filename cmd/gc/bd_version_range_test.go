@@ -65,6 +65,22 @@ func TestBDUnsupportedMessageNamesFoundVersionAndRange(t *testing.T) {
 			t.Fatalf("bdUnsupportedMessage = %q, want it to contain %q", msg, want)
 		}
 	}
+	if !isBDOutOfRangeMessage(msg) {
+		t.Fatalf("bdUnsupportedMessage = %q lacks the out-of-range marker", msg)
+	}
+
+	// A city's pin is named in the fix, and the refusal the supervisor builds
+	// from both keeps the marker it classifies by.
+	const pin = "/opt/bd-1.5/bd"
+	if got := bdOutOfRangeFixHint(pin); !strings.Contains(got, pin) {
+		t.Fatalf("bdOutOfRangeFixHint(pin) = %q, want it to name the pin %s", got, pin)
+	}
+	if refusal := msg + "; " + bdOutOfRangeFixHint(pin); !isBDOutOfRangeMessage(refusal) {
+		t.Fatalf("pinned refusal %q lacks the out-of-range marker", refusal)
+	}
+	if got := bdOutOfRangeFixHint("bd"); got != bdOutOfRangeInstallHint {
+		t.Fatalf("bdOutOfRangeFixHint(bd) = %q, want %q", got, bdOutOfRangeInstallHint)
+	}
 }
 
 // stubBdRangeDeps makes every dependency present and answers `<bin> version`
@@ -612,4 +628,60 @@ func TestCachedBDVersionKeepsAVerdictPerBinary(t *testing.T) {
 	if path, pin := p.readsOf("bd"), p.readsOf(p.pinBD); path != 1 || pin != 1 {
 		t.Fatalf("bd version reads: PATH %d, pin %d; want one per unchanged binary", path, pin)
 	}
+}
+
+// A city that pins bd in [workspace.env] runs that bd for every store command,
+// so the supervisor judges the pin as gc init and gc start do, not the first
+// bd on its own PATH: a supported pin is accepted under an unsupported PATH
+// bd, and an unsupported pin is refused under a supported one, with a fix
+// that names the pin (the operator's own `bd version` reports PATH's bd). The
+// GC_BD_VERSION_GUARD=warn warnings of gc start and the supervisor have no
+// fix to name the pin in, so they name it themselves.
+func TestBDRangeChecksJudgeTheCityPinnedBd(t *testing.T) {
+	t.Run("supported pin, unsupported bd on PATH", func(t *testing.T) {
+		p := stubBDPair(t, "bd version 1.5.0", "bd version 1.3.4")
+		var stderr bytes.Buffer
+		if err := supervisorCheckBDRange(p.pinnedCity(t), "c", &stderr); err != nil || stderr.Len() != 0 {
+			t.Fatalf("a city pinning bd 1.3.4 = (%v, %q), want accepted silently whatever bd is on PATH", err, stderr.String())
+		}
+		if n := p.readsOf("bd"); n != 0 {
+			t.Fatalf("the bd on PATH was read %d times; the city does not run it", n)
+		}
+	})
+	t.Run("unsupported pin, supported bd on PATH", func(t *testing.T) {
+		p := stubBDPair(t, "bd version 1.3.4", "bd version 1.5.0")
+		cityPath := p.pinnedCity(t)
+		err := supervisorCheckBDRange(cityPath, "c", &bytes.Buffer{})
+		if err == nil {
+			t.Fatal("a city pinning bd 1.5.0 was accepted for the supported bd on PATH")
+		}
+		for _, want := range []string{"bd v1.5.0 is not supported: this gc supports bd >= 1.3.0 and < 1.5.0", bdOutOfRangeFixHint(p.pinBD), p.pinBD} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("supervisor refusal %q lacks %q", err, want)
+			}
+		}
+		if got := classifyInitFailureMessage("init: " + err.Error()); got != initFailureStructural {
+			t.Fatalf("the pinned refusal classifies as %v, want structural", got)
+		}
+
+		t.Setenv(bdVersionGuardEnv, "warn")
+		var stderr bytes.Buffer
+		if err := supervisorCheckBDRange(cityPath, "c", &stderr); err != nil {
+			t.Fatalf("supervisorCheckBDRange under %s=warn: %v", bdVersionGuardEnv, err)
+		}
+		want := "gc supervisor: city 'c': warning: bd v1.5.0 at " + p.pinBD + " is not supported: this gc supports bd >= 1.3.0 and < 1.5.0; continuing because GC_BD_VERSION_GUARD=warn"
+		if got := strings.TrimSpace(stderr.String()); got != want {
+			t.Fatalf("supervisor warning = %q, want %q", got, want)
+		}
+		var warnings []string
+		oldWarn := bdVersionGuardWarn
+		bdVersionGuardWarn = func(msg string) { warnings = append(warnings, msg) }
+		t.Cleanup(func() { bdVersionGuardWarn = oldWarn })
+		if missing := checkHardDependencies(cityPath); len(missing) != 0 {
+			t.Fatalf("missing = %#v, want none under %s=warn", missing, bdVersionGuardEnv)
+		}
+		if len(warnings) != 1 || !strings.Contains(warnings[0], "bd v1.5.0 at "+p.pinBD+" is outside the supported range") {
+			t.Fatalf("warnings = %q, want one naming the pin %s", warnings, p.pinBD)
+		}
+	})
 }
