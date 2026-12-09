@@ -253,9 +253,10 @@ func outcomesOf(records []SessionReconcilerTraceRecord) []TraceOutcomeCode {
 }
 
 // requireFreedUndesired asserts the tick just run closed the undesired
-// slot-1 row through the free-slot close of reap_stale_session_beads (the
-// gc_swept sweep), which runs before the tick's orphan close and leaves it
-// nothing to decide.
+// slot-1 row through the free-slot close of sweepUndesiredPoolSessionBeads
+// (the gc_swept sweep, bead_reconcile_tick's
+// bead_reconcile.sweep_undesired_pool_sessions sub-phase), which runs before
+// the reconciler's orphan close and leaves it nothing to decide.
 func (e *asleepSlotEnv) requireFreedUndesired(tick string) {
 	e.t.Helper()
 	got := e.rowBead()
@@ -285,11 +286,11 @@ func (e *asleepSlotEnv) requireFreshCreates(tick string, want int) {
 
 // TestPoolAsleepSlotReclaimLegacyUndesiredCloseThenCreate covers AC-1: with
 // the pool template not desired, tick 1 closes the freeable asleep row (the
-// undesired pool sweep in reap_stale_session_beads closes it before the
-// orphan close in bead_reconcile_tick reaches it) and tick 2's demand pass
-// creates a fresh slot-1 session for the routed work. An operator's suspend
-// and rows the sweep never takes (a leased create, a manual row) keep the
-// slot; a row holding work resumes.
+// undesired pool sweep, sweepUndesiredPoolSessionBeads, closes it in
+// bead_reconcile_tick before the reconciler's orphan close reaches it) and
+// tick 2's demand pass creates a fresh slot-1 session for the routed work. An
+// operator's suspend and rows the sweep never takes (a leased create, a
+// manual row) keep the slot; a row holding work resumes.
 func TestPoolAsleepSlotReclaimLegacyUndesiredCloseThenCreate(t *testing.T) {
 	sleptAt := time.Now().UTC().Add(-30 * time.Minute).Format(time.RFC3339)
 	freeable := []struct {
@@ -374,6 +375,13 @@ func TestPoolAsleepSlotReclaimLegacyUndesiredCloseThenCreate(t *testing.T) {
 			Assignee: strPtr(e.row.Metadata["session_name"]),
 		}); err != nil {
 			t.Fatalf("assigning work to the row: %v", err)
+		}
+		// The work's work_dir lets the tick's assigned-work snapshot resolve
+		// the resumed start's directory. Without one, the start falls back to
+		// resolveTaskWorkDir, which lists the work through the sessions store:
+		// a cross-class read the split-strict ratchet flags.
+		if err := e.store.SetMetadataBatch(e.work.ID, map[string]string{"work_dir": t.TempDir()}); err != nil {
+			t.Fatalf("stamping the work's work_dir: %v", err)
 		}
 		e.tick()
 		got := e.rowBead()
