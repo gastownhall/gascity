@@ -699,7 +699,11 @@ func TestCmdSessionReset_RequestsFreshRestartWithController(t *testing.T) {
 	}
 }
 
-func TestCmdSessionReset_ControllerClearFailureDoesNotQueueRestart(t *testing.T) {
+// TestCmdSessionReset_ControllerClearFailureWarnsAndRequestsRestart pins
+// #5973: the named-session circuit-breaker clear is bookkeeping, not the
+// reset. When the controller fails it, reset warns, as gc session kill does,
+// and still requests the fresh restart.
+func TestCmdSessionReset_ControllerClearFailureWarnsAndRequestsRestart(t *testing.T) {
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_SESSION", "fake")
 
@@ -741,11 +745,14 @@ func TestCmdSessionReset_ControllerClearFailureDoesNotQueueRestart(t *testing.T)
 	defer lis.Close()         //nolint:errcheck
 	defer os.Remove(sockPath) //nolint:errcheck
 
-	commands := make(chan string, 3)
+	// Four connections: the liveness ping, the probe poke, the breaker
+	// clear, and the keyed poke the reset enqueues once it is requested.
+	const wantConns = 4
+	commands := make(chan string, wantConns)
 	errCh := make(chan error, 1)
 	go func() {
 		defer close(commands)
-		for i := 0; i < 3; i++ {
+		for i := 0; i < wantConns; i++ {
 			conn, err := lis.Accept()
 			if err != nil {
 				errCh <- err
@@ -776,47 +783,14 @@ func TestCmdSessionReset_ControllerClearFailureDoesNotQueueRestart(t *testing.T)
 	}()
 
 	var stdout, stderr bytes.Buffer
-	if code := cmdSessionReset([]string{"session-a"}, "", &stdout, &stderr, false); code != 1 {
-		t.Fatalf("cmdSessionReset = %d, want 1; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	if code := cmdSessionReset([]string{"session-a"}, "", &stdout, &stderr, false); code != 0 {
+		t.Fatalf("cmdSessionReset = %d, want 0 (the breaker clear is best-effort); stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stderr.String(), `clearing session circuit breaker for "session-a": clear failed`) {
-		t.Fatalf("stderr = %q, want controller clear failure", stderr.String())
+	if want := `gc session reset: warning: clearing session circuit breaker for "session-a": clear failed`; !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stderr = %q, want %q", stderr.String(), want)
 	}
-
-	gotCommands := make([]string, 0, 3)
-	deadline := time.After(2 * time.Second)
-	for len(gotCommands) < 3 {
-		select {
-		case err := <-errCh:
-			if err != nil {
-				t.Fatalf("controller socket: %v", err)
-			}
-		case cmd, ok := <-commands:
-			if !ok {
-				t.Fatalf("controller commands = %v, want ping, poke, reset", gotCommands)
-			}
-			gotCommands = append(gotCommands, cmd)
-		case <-deadline:
-			t.Fatalf("timed out waiting for controller commands, got %v", gotCommands)
-		}
-	}
-	if gotCommands[0] != "ping\n" || gotCommands[1] != "poke\n" || !strings.HasPrefix(gotCommands[2], "session-circuit-reset:") {
-		t.Fatalf("controller commands = %v, want ping, poke, reset", gotCommands)
-	}
-
-	reloaded, err := openCityStoreAt(cityDir)
-	if err != nil {
-		t.Fatalf("openCityStoreAt(reload): %v", err)
-	}
-	got, err := reloaded.Get(bead.ID)
-	if err != nil {
-		t.Fatalf("store.Get(%s): %v", bead.ID, err)
-	}
-	if got.Metadata["restart_requested"] == "true" {
-		t.Fatalf("restart_requested = true, want no queued reset after controller clear failure")
-	}
-	if got.Metadata["continuation_reset_pending"] == "true" {
-		t.Fatalf("continuation_reset_pending = true, want no queued reset after controller clear failure")
+	if want := "Session " + bead.ID + " reset requested."; !strings.Contains(stdout.String(), want) {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
 	}
 }
 
