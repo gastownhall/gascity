@@ -737,6 +737,47 @@ func TestRegisterCityWithSupervisorControllerLockRetryReloadTimeoutWaits(t *test
 	}
 }
 
+func TestRegisterCityWithSupervisorRealReloadClientTimeoutReachesReadiness(t *testing.T) {
+	cityPath := writeReloadOutcomeTestCity(t, "")
+	gcHome := shortTempDir(t, "gc-home-")
+	t.Setenv("GC_HOME", gcHome)
+	t.Setenv("XDG_RUNTIME_DIR", shortTempDir(t, "gc-run-"))
+
+	startTestSupervisorSocket(t, filepath.Join(gcHome, "supervisor.sock"), func(cmd string) string {
+		switch cmd {
+		case "ping":
+			return "4242\n"
+		case "reload":
+			return "timeout\n"
+		default:
+			return ""
+		}
+	})
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int { return 0 },
+		reloadSupervisor,
+		func() int { return 4242 },
+		func(string) (bool, string, bool) { return true, "running", true },
+		time.Second,
+		time.Millisecond,
+	)
+	waits := 0
+	waitForSupervisorCityHook = func(_ string, _ bool, _ time.Duration, _ io.Writer) error {
+		waits++
+		return nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := registerCityWithSupervisor(cityPath, &stdout, &stderr, "gc register", false)
+	if code != 0 {
+		t.Fatalf("registerCityWithSupervisor code = %d, want 0\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	if waits != 1 {
+		t.Fatalf("waitForSupervisorCityHook called %d times, want 1", waits)
+	}
+}
+
 func TestRegisterCityWithSupervisorFailsFastWhenSupervisorStopsDuringWait(t *testing.T) {
 	gcHome := t.TempDir()
 	t.Setenv("GC_HOME", gcHome)
