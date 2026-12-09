@@ -1,7 +1,9 @@
 package molecule
 
 import (
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -96,6 +98,88 @@ func TestRecoverKeyedRootsLeavesAttachOwnedFencedBeadsUntouched(t *testing.T) {
 				if got := c.get(t, id); !reflect.DeepEqual(got, want) {
 					t.Fatalf("bead %s was written by the keyed pass:\n got  %+v\n want %+v", id, got, want)
 				}
+			}
+		})
+	}
+}
+
+var errInjectedRecoveryWrite = errors.New("injected store failure")
+
+// recoveryWriteFailingStore refuses one kind of recovery write while armed.
+type recoveryWriteFailingStore struct {
+	beads.Store
+	failUpdate, failStamp, failClose bool
+}
+
+func (s *recoveryWriteFailingStore) Update(id string, opts beads.UpdateOpts) error {
+	if s.failUpdate {
+		return errInjectedRecoveryWrite
+	}
+	return s.Store.Update(id, opts)
+}
+
+func (s *recoveryWriteFailingStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	if s.failStamp {
+		return errInjectedRecoveryWrite
+	}
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+func (s *recoveryWriteFailingStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
+	if s.failClose {
+		return 0, errInjectedRecoveryWrite
+	}
+	return s.Store.CloseAll(ids, metadata)
+}
+
+// TestRecoverKeyedRootsSurfacesStoreFailuresAndConverges (#6179 AC-6): a
+// refused resume, stamp or close is returned wrapped and naming the root, and
+// a rerun against a healthy store finishes the same recovery.
+func TestRecoverKeyedRootsSurfacesStoreFailuresAndConverges(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		fenceRoot bool
+		arm       func(*recoveryWriteFailingStore)
+	}{
+		{name: "resume update refused", fenceRoot: false, arm: func(s *recoveryWriteFailingStore) { s.failUpdate = true }},
+		{name: "abandoned stamp refused", fenceRoot: true, arm: func(s *recoveryWriteFailingStore) { s.failStamp = true }},
+		{name: "abandoned close refused", fenceRoot: true, arm: func(s *recoveryWriteFailingStore) { s.failClose = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newUnfinishedChain(t)
+			if tc.fenceRoot {
+				beadstest.FenceAsUnfinishedInstantiation(t, c.store, c.rootID)
+			}
+			beadstest.FenceAsUnfinishedInstantiation(t, c.store, c.stepID)
+			failing := &recoveryWriteFailingStore{Store: c.store}
+			tc.arm(failing)
+
+			err := RecoverKeyedRoots(beadstest.GraphMolecule(failing), beadmeta.Graphv2RootKeyMetadataKey, unfinishedTestKey, beads.WithBothTiers)
+			if !errors.Is(err, errInjectedRecoveryWrite) {
+				t.Fatalf("RecoverKeyedRoots error = %v, want it to wrap the store failure", err)
+			}
+			if !strings.Contains(err.Error(), c.rootID) {
+				t.Fatalf("RecoverKeyedRoots error %q does not name root %s", err, c.rootID)
+			}
+
+			if err := c.recover(); err != nil {
+				t.Fatalf("RecoverKeyedRoots on a healthy store: %v", err)
+			}
+			root, step := c.get(t, c.rootID), c.get(t, c.stepID)
+			if tc.fenceRoot {
+				if root.Status != "closed" || root.Metadata[beadmeta.MoleculeFailedMetadataKey] != "true" || root.Metadata[beadmeta.FailureReasonMetadataKey] != InstantiationAbandonedReason {
+					t.Fatalf("root after rerun = status %q metadata %v, want closed and marked abandoned", root.Status, root.Metadata)
+				}
+				if step.Status != "closed" {
+					t.Fatalf("fenced step after rerun status = %q, want closed", step.Status)
+				}
+				return
+			}
+			if root.Status == "closed" || step.Status == "closed" {
+				t.Fatalf("resumable chain was closed: root %q step %q", root.Status, step.Status)
+			}
+			if step.Metadata[InstantiatingMetadataKey] != "" || step.Type != "task" || step.Assignee != "rig/worker" || step.Metadata[beadmeta.RoutedToMetadataKey] != "rig/worker" {
+				t.Fatalf("step after rerun = type %q assignee %q metadata %v, want the healthy activation", step.Type, step.Assignee, step.Metadata)
 			}
 		})
 	}
