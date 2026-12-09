@@ -755,3 +755,95 @@ func TestJsonlArchiveDoctorCheck_StaleScopeExportBoundaryAndTracking(t *testing.
 		})
 	}
 }
+
+// AC-5: fresh scopes, an absent record, or a run older than 24h add no scope
+// warning at any mode exit, however old the archive's last commit or push;
+// each mode's own result is unchanged.
+func TestJsonlArchiveDoctorCheck_NoScopeExportWarningWithoutActiveStaleness(t *testing.T) {
+	recentRun := stamp(jsonlDoctorNow.Add(-15 * time.Minute))
+	for _, tc := range []struct{ name, record string }{
+		{"fresh scopes", `{"last_run_at":"` + recentRun + `","scopes":{` +
+			`"city":{"last_export_at":"` + recentRun + `"},` +
+			`"rig:new":{"tracked_since":"` + stamp(jsonlDoctorNow.Add(-2*time.Hour)) + `"}}}`},
+		{"absent record", ""},
+		{"no scopes yet", `{"last_run_at":"` + recentRun + `","scopes":{}}`},
+		{"run older than 24h", `{"last_run_at":"` + stamp(jsonlDoctorNow.Add(-25*time.Hour)) + `","scopes":{` +
+			`"city":{"last_export_at":"` + stamp(jsonlDoctorNow.Add(-14*24*time.Hour)) + `"}}}`},
+	} {
+		for _, mode := range jsonlArchiveModes(t) {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				cityDir, env := setupJsonlArchiveMode(t, mode, tc.record)
+				// The archive's only commit is two weeks old.
+				commit := exec.Command("git", "-C", env["GC_JSONL_ARCHIVE_REPO"], "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "old snapshot")
+				commit.Env = append(os.Environ(), "GIT_AUTHOR_DATE="+stamp(jsonlDoctorNow.Add(-14*24*time.Hour)), "GIT_COMMITTER_DATE="+stamp(jsonlDoctorNow.Add(-14*24*time.Hour)))
+				if out, err := commit.CombinedOutput(); err != nil {
+					t.Fatalf("git commit: %v\n%s", err, out)
+				}
+				result := runJsonlArchiveCheckAt(t, cityDir, env, jsonlDoctorNow)
+
+				wantStatus, wantSeverity := mode.wantStatus, mode.wantSeverity
+				if wantStatus == doctor.StatusWarning && wantSeverity == doctor.SeverityAdvisory {
+					wantStatus, wantSeverity = doctor.StatusOK, doctor.SeverityBlocking
+				}
+				if result.Status != wantStatus || result.Severity != wantSeverity || len(result.Details) != 0 {
+					t.Fatalf("result = %#v, want the mode's own %v/%v with no details", result, wantStatus, wantSeverity)
+				}
+				if !strings.Contains(result.Message, mode.wantText) || strings.Contains(result.Message, "scope") {
+					t.Fatalf("message = %q, want only the mode diagnostic %q", result.Message, mode.wantText)
+				}
+				if strings.Contains(result.FixHint, "gc order history") {
+					t.Fatalf("fix hint = %q gained the scope-export hint", result.FixHint)
+				}
+			})
+		}
+	}
+}
+
+// AC-5: a scope_exports record that is present but not usable is diagnosed
+// explicitly rather than read as absent, while a malformed state file as a
+// whole keeps its tolerated handling.
+func TestJsonlArchiveDoctorCheck_MalformedScopeExportsDiagnosed(t *testing.T) {
+	recentRun := stamp(jsonlDoctorNow.Add(-15 * time.Minute))
+	future := stamp(jsonlDoctorNow.Add(time.Hour))
+	for _, tc := range []struct{ name, record, want string }{
+		{"not an object", `"yesterday"`, "scope_exports record is malformed"},
+		{"null", `null`, "scope_exports record is malformed"},
+		{"scope entry not an object", `{"last_run_at":"` + recentRun + `","scopes":{"city":"ok"}}`, "scope_exports record is malformed"},
+		{"empty record", `{}`, "scope_exports last_run_at is missing"},
+		{"invalid run time", `{"last_run_at":"yesterday","scopes":{}}`, `scope_exports last_run_at "yesterday" is not an RFC3339 time`},
+		{"future run time", `{"last_run_at":"` + future + `","scopes":{}}`, "scope_exports last_run_at " + future + " is in the future"},
+		{"missing scopes", `{"last_run_at":"` + recentRun + `"}`, "scope_exports record has no scopes object"},
+		{"scope without times", `{"last_run_at":"` + recentRun + `","scopes":{"city":{}}}`, "scope_exports scope city has neither last_export_at nor tracked_since"},
+		{"invalid scope time", `{"last_run_at":"` + recentRun + `","scopes":{"city":{"last_export_at":"soon"}}}`, `scope_exports scope city last_export_at "soon" is not an RFC3339 time`},
+		{"future tracking time", `{"last_run_at":"` + recentRun + `","scopes":{"rig:api":{"tracked_since":"` + future + `"}}}`, "scope_exports scope rig:api tracked_since " + future + " is in the future"},
+		{"invalid record behind a stale run", `{"last_run_at":"` + stamp(jsonlDoctorNow.Add(-48*time.Hour)) + `","scopes":{"city":{}}}`, "scope_exports scope city has neither last_export_at nor tracked_since"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityDir, env := setupJsonlArchiveMode(t, jsonlArchiveModes(t)[0], tc.record)
+			result := runJsonlArchiveCheckAt(t, cityDir, env, jsonlDoctorNow)
+			if result.Status != doctor.StatusWarning || result.Severity != doctor.SeverityAdvisory {
+				t.Fatalf("status/severity = %v/%v, want advisory Warning; result=%#v", result.Status, result.Severity, result)
+			}
+			if !strings.Contains(strings.Join(result.Details, "\n"), tc.want) || !strings.Contains(result.Message, tc.want) {
+				t.Fatalf("message = %q, details = %q, want a diagnostic containing %q", result.Message, result.Details, tc.want)
+			}
+		})
+	}
+
+	t.Run("push failures keep their status", func(t *testing.T) {
+		cityDir, env := setupJsonlArchiveMode(t, jsonlArchiveModes(t)[2], `{}`)
+		result := runJsonlArchiveCheckAt(t, cityDir, env, jsonlDoctorNow)
+		if result.Status != doctor.StatusError || !strings.Contains(result.Message, "2 consecutive push failure(s)") || !strings.Contains(result.Message, "scope_exports last_run_at is missing") {
+			t.Fatalf("result = %#v, want the push-failure Error plus the record diagnostic", result)
+		}
+	})
+
+	t.Run("malformed state file stays tolerated", func(t *testing.T) {
+		cityDir, env := setupJsonlArchiveMode(t, jsonlArchiveModes(t)[0], "")
+		writeArchiveState(t, env["GC_PACK_STATE_DIR"], `{"scope_exports": {"last_run_at": `)
+		result := runJsonlArchiveCheckAt(t, cityDir, env, jsonlDoctorNow)
+		if result.Status != doctor.StatusOK || len(result.Details) != 0 {
+			t.Fatalf("result = %#v, want the tolerated OK for unparseable state", result)
+		}
+	})
+}

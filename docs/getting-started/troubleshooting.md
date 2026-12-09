@@ -1203,6 +1203,40 @@ removed, local-only detection clears that stale failure counter while
 retaining `pending_archive_push` so deferred commits are still pushed if
 `origin` returns.
 
+### A scope that stops reaching the archive
+
+A run can succeed while one bead store stays out of the archive. A rig whose
+store is unreachable, or whose export fails, is listed as not run in that
+run's `order.skipped` event, and the other scopes still commit. To make that
+visible, `jsonl-export` records in its state file when each scope last
+exported to the archive, and `gc doctor`'s `jsonl-archive` check reads it:
+
+```text
+  ⚠ jsonl-archive — push mode, last successful push 2026-11-20T11:45:00Z; scope rig:api: last export 336h0m0s ago, over the 24h0m0s limit (advisory)
+```
+
+The check names a scope when its last export, or the time `jsonl-export`
+first saw it fail if it has never exported, is more than 24 hours old. In
+push mode the result is an advisory warning. A local-only, local-path or
+push-failure result keeps its own status and adds the scope findings. Start
+with `gc order history jsonl-export` to see the run output, then
+`gc order check`.
+
+A scope with no changes still counts as exported, so an idle archive whose
+last commit is weeks old does not warn. Scopes with nothing of their own to
+export leave the record: removed or suspended rigs, stores that are not bd,
+bd stores that serve no SQL (embedded mode, reported as not archived), and a
+rig that shares a database with an earlier scope.
+
+The check only measures while `jsonl-export` keeps running. When the last
+run is more than 24 hours old it adds no scope findings, because no recent
+run has measured the scopes. An exporter that stopped running is reported by
+`gc doctor`'s order checks instead. Some cases are never covered: an
+exporter you have turned off or run only by hand, a city whose state file
+has no record yet, and a newly added rig that a repeated spike halt keeps
+the run from reaching. A record that is present but unreadable is reported
+as such rather than treated as missing.
+
 ### Reading a `JSONL push failed [HIGH]` escalation
 
 When push mode is active and `git push` fails `GC_JSONL_MAX_PUSH_FAILURES`
