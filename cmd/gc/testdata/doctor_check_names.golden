@@ -55,6 +55,7 @@ pgrep-binary
 lsof-binary
 beads-role
 bd-version-range
+beads-schema-migration
 controller
 supervisor-http-api
 supervisor-unit-ownership

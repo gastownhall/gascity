@@ -1,0 +1,760 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doctor"
+)
+
+// Verbatim bd refusals (beads v1.4.0-rc.4 internal/storage/schema/schema.go
+// SchemaBehindError, internal/storage/schema/migrate_consent.go, and v1.3.4
+// SchemaSkewError), as gc's bd runner reports them.
+const (
+	bd14PlainRefusal   = "schema version mismatch: database is at v66, binary expects v74; bd does not migrate a database without explicit consent — run `bd migrate schema` in that workspace to migrate, keep using a bd release that matches schema v66, or set BD_IGNORE_SCHEMA_SKEW=1 to open it anyway (queries that need what the pending migrations add still fail)"
+	bd14RemoteRefusal  = "schema version mismatch: database is at v66, binary expects v74; bd does not migrate a database without explicit consent — this proxied-server workspace's database syncs with a Dolt remote, so the bare `bd migrate schema` refuses here: run `bd migrate schema --force` on ONE clone of that remote only, keep using a bd release that matches schema v66, or set BD_IGNORE_SCHEMA_SKEW=1 to open it anyway (queries that need what the pending migrations add still fail)"
+	bd14GatewayRefusal = "schema version mismatch: database is at v66, binary expects v74; the gateway server owns this database's schema and bd never migrates it — ask the server administrator to upgrade the database, or keep using a bd release that matches schema v66"
+	bd14ProxiedRead    = "bd count --json: exit status 1: Error: failed to open uow provider: uow: init schema: " + bd14PlainRefusal
+	bd14ServerRead     = "bd count --json: exit status 1: Error: failed to open database: " + bd14PlainRefusal
+	bd14EmbeddedJSON   = `exit status 1: {"error": "database schema is at v66; this bd requires v74 (8 pending migration(s)), and bd no longer migrates a database without explicit consent", "migrate_consent": {}}`
+	bd14EmbeddedHuman  = "exit status 1: This database is at schema v66; this bd release uses schema v74.\nbd no longer upgrades a database automatically (see the release notes)."
+	bd13AheadRefusal   = `init: beads lifecycle: init city beads: bd list: exit status 1: { "error": "schema version mismatch: database is at v74, binary knows up to v66 (8 migrations ahead)", "schema_skew": {"current_version":74,"delta":8,"required_version":66}, "schema_version": 1 }`
+)
+
+func TestClassifyBDSchemaRefusal(t *testing.T) {
+	tests := []struct {
+		name   string
+		text   string
+		ok     bool
+		state  schemaState
+		db     int
+		bin    int
+		remedy migrateRemedy
+	}{
+		{"plain", bd14PlainRefusal, true, schemaPending, 66, 74, remedyPlain},
+		{"proxied read prefix", bd14ProxiedRead, true, schemaPending, 66, 74, remedyPlain},
+		{"server read", bd14ServerRead, true, schemaPending, 66, 74, remedyPlain},
+		{"remote force one clone", bd14RemoteRefusal, true, schemaPending, 66, 74, remedyForceOneClone},
+		{"gateway", bd14GatewayRefusal, true, schemaPending, 66, 74, remedyGatewayAdmin},
+		{"embedded consent json", bd14EmbeddedJSON, true, schemaPending, 66, 74, remedyPlain},
+		{"embedded consent human", bd14EmbeddedHuman, true, schemaPending, 66, 74, remedyPlain},
+		{"bd 1.3 ahead", bd13AheadRefusal, true, schemaAhead, 74, 66, ""},
+		{"bd 1.3 ahead plain", "schema version mismatch: database is at v53, binary knows up to v49 (4 migrations ahead)", true, schemaAhead, 53, 49, ""},
+		{"unrelated", "controller lock: lock held by another process", false, "", 0, 0, ""},
+		{"empty", "", false, "", 0, 0, ""},
+		{"dolt unreachable", "Error: failed to open database: Dolt server unreachable at 127.0.0.1:3307: dial tcp: connection refused", false, "", 0, 0, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, ok := classifyBDSchemaRefusal(tt.text)
+			if ok != tt.ok {
+				t.Fatalf("ok = %v, want %v (%+v)", ok, tt.ok, r)
+			}
+			if !ok {
+				return
+			}
+			if r.State != tt.state || r.DBVersion != tt.db || r.BinaryVersion != tt.bin || r.Remedy != tt.remedy {
+				t.Fatalf("refusal = %+v, want state=%s db=%d bin=%d remedy=%q", r, tt.state, tt.db, tt.bin, tt.remedy)
+			}
+		})
+	}
+}
+
+func TestIsMigrationPendingRefusal(t *testing.T) {
+	for text, want := range map[string]bool{
+		bd14ProxiedRead:    true,
+		bd14RemoteRefusal:  true,
+		bd14EmbeddedJSON:   true,
+		bd14GatewayRefusal: false, // only the gateway's administrator can migrate it
+		bd13AheadRefusal:   false, // needs a newer bd, not a migration
+		"lock held":        false,
+	} {
+		if got := isMigrationPendingRefusal(text); got != want {
+			t.Errorf("isMigrationPendingRefusal(%.60q...) = %v, want %v", text, got, want)
+		}
+	}
+}
+
+// stubSchemaProbe pins bd's version and every scope's topology, and answers
+// each scope's read from replies (keyed by scope root; absent = success).
+// It returns the argv census of every bd call the probe made.
+func stubSchemaProbe(t *testing.T, bdLine string, viaGC map[string]bool, replies map[string]string) *probeCensus {
+	t.Helper()
+	oldVersion := schemaProbeBDVersion
+	schemaProbeBDVersion = func(string) (bdVersionVerdict, error) { return classifyBDVersionLine(bdLine), nil }
+	t.Cleanup(func() { schemaProbeBDVersion = oldVersion })
+	oldEligible := schemaMigrationScopeEligible
+	schemaMigrationScopeEligible = func(string, string) bool { return true }
+	t.Cleanup(func() { schemaMigrationScopeEligible = oldEligible })
+	oldGC := schemaScopeOnGCManagedServer
+	schemaScopeOnGCManagedServer = func(_ string, _ *config.City, root string) bool { return viaGC[root] }
+	t.Cleanup(func() { schemaScopeOnGCManagedServer = oldGC })
+	oldBackup := schemaScopeBackup
+	schemaScopeBackup = func(string, *config.City, schemaProbeScope) scopeBackup { return scopeBackup{} }
+	t.Cleanup(func() { schemaScopeBackup = oldBackup })
+	census := &probeCensus{}
+	oldRunner := schemaProbeRunner
+	schemaProbeRunner = func(_ string, _ *config.City, _ schemaProbeScope) beads.CommandRunner {
+		return func(dir, name string, args ...string) ([]byte, error) {
+			census.record(dir, name, args)
+			if reply, ok := replies[dir]; ok {
+				return nil, errors.New(reply)
+			}
+			return []byte(`{"count":3}`), nil
+		}
+	}
+	t.Cleanup(func() { schemaProbeRunner = oldRunner })
+	return census
+}
+
+type probeCensus struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (c *probeCensus) record(dir, name string, args []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, dir+": "+name+" "+strings.Join(args, " "))
+}
+
+func (c *probeCensus) all() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.calls...)
+}
+
+func twoRigCity() *config.City {
+	return &config.City{Rigs: []config.Rig{
+		{Name: "frontend", Path: "/srv/rigs/frontend"},
+		{Name: "backend", Path: "/srv/rigs/backend"},
+	}}
+}
+
+func TestProbeCitySchemaStatesListsCityAndEveryRig(t *testing.T) {
+	census := stubSchemaProbe(t, "bd version 1.4.0-rc.4 (Build: release/1.4.0@7c0e969e2)", nil, map[string]string{
+		"/srv/city":          bd14ProxiedRead,
+		"/srv/rigs/frontend": bd14ProxiedRead,
+		"/srv/rigs/backend":  "bd count --json: exit status 1: Error: failed to open uow provider: uow: init schema: " + bd14RemoteRefusal,
+	})
+
+	res := probeCitySchemaStates("/srv/city", twoRigCity(), schemaProbeOptions{})
+	if !res.Probed || res.BDVersion != "1.4.0-rc.4" {
+		t.Fatalf("probe = %+v, want probed with bd 1.4.0-rc.4", res)
+	}
+	if len(res.Scopes) != 3 {
+		t.Fatalf("scopes = %+v, want city + 2 rigs", res.Scopes)
+	}
+	want := []struct {
+		label  string
+		remedy migrateRemedy
+	}{{"city", remedyPlain}, {"frontend", remedyPlain}, {"backend", remedyForceOneClone}}
+	for i, w := range want {
+		s := res.Scopes[i]
+		if s.Label() != w.label || s.State != schemaPending || s.DBMain != 66 || s.BinaryMain != 74 || s.Remedy != w.remedy {
+			t.Errorf("scope %d = %+v, want %s pending 66->74 remedy %q", i, s, w.label, w.remedy)
+		}
+	}
+	if got := len(res.blocking()); got != 3 {
+		t.Fatalf("blocking = %d, want 3", got)
+	}
+
+	// The guidance names every scope, city and rigs, each on one line with
+	// its own command (the bridge gate matches per line).
+	text := migrationGuidanceText("/srv/city", res.BDVersion, res.Scopes)
+	for _, want := range []string{
+		"city  /srv/city   schema v66 -> v74   cd /srv/city && bd migrate schema\n",
+		"rig frontend  /srv/rigs/frontend   schema v66 -> v74   cd /srv/rigs/frontend && bd migrate schema\n",
+		"rig backend  /srv/rigs/backend   schema v66 -> v74   cd /srv/rigs/backend && bd migrate schema --force\n",
+		"run it on ONE clone of that remote only",
+		"ONE-WAY",
+		"Back up",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("guidance missing %q:\n%s", want, text)
+		}
+	}
+
+	// Nothing the probe ran migrates: one read per scope, and no other verb.
+	calls := census.all()
+	if len(calls) != 3 {
+		t.Fatalf("bd calls = %q, want one read per scope", calls)
+	}
+	for _, c := range calls {
+		if !strings.HasSuffix(c, ": bd count --json") || strings.Contains(c, "migrate") {
+			t.Errorf("probe ran %q, want only `bd count --json`", c)
+		}
+	}
+}
+
+func TestProbeCitySchemaStatesSkipsBd13(t *testing.T) {
+	census := stubSchemaProbe(t, "bd version 1.3.4 (x)", nil, map[string]string{"/srv/city": bd14ProxiedRead})
+	res := probeCitySchemaStates("/srv/city", twoRigCity(), schemaProbeOptions{})
+	if res.Probed || len(res.Scopes) != 0 {
+		t.Fatalf("probe = %+v, want no probe under bd 1.3", res)
+	}
+	if calls := census.all(); len(calls) != 0 {
+		t.Fatalf("bd 1.3 city ran %q, want no bd call", calls)
+	}
+}
+
+// The probe gate judges the bd the stores run, which every scope's runner
+// takes from the city's pin: a city that pins bd 1.4 is probed with bd 1.3 on
+// PATH, and a city that pins bd 1.3 is not probed with bd 1.4 on PATH.
+func TestProbeCitySchemaStatesFollowsThePinnedBD(t *testing.T) {
+	for _, tt := range []struct {
+		name, pathLine, pinLine string
+		wantProbed              bool
+		wantVersion             string
+	}{
+		{name: "pinned 1.4, bd 1.3 on PATH", pathLine: "bd version 1.3.4", pinLine: "bd version 1.4.0", wantProbed: true, wantVersion: "1.4.0"},
+		{name: "pinned 1.3, bd 1.4 on PATH", pathLine: "bd version 1.4.0", pinLine: "bd version 1.3.4", wantVersion: "1.3.4"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			gate := schemaProbeBDVersion
+			census := stubSchemaProbe(t, "", nil, nil)
+			schemaProbeBDVersion = gate
+			p := stubBDPair(t, tt.pathLine, tt.pinLine)
+			res := probeCitySchemaStates(p.pinnedCity(t), &config.City{}, schemaProbeOptions{})
+			if res.Probed != tt.wantProbed || res.BDVersion != tt.wantVersion {
+				t.Fatalf("probe = %+v, want probed=%v judging the pinned bd %s", res, tt.wantProbed, tt.wantVersion)
+			}
+			if calls := census.all(); (len(calls) > 0) != tt.wantProbed {
+				t.Fatalf("probe ran %q, want bd reads only when probed", calls)
+			}
+		})
+	}
+}
+
+func TestProbeCitySchemaStatesSkippedScopeRunsNoBd(t *testing.T) {
+	census := stubSchemaProbe(t, "bd version 1.4.0 (x)", nil, map[string]string{"/srv/city": bd14ProxiedRead})
+	res := probeCitySchemaStates("/srv/city", twoRigCity(), schemaProbeOptions{
+		skip: func(scope schemaProbeScope) (string, bool) {
+			return doctor.StoreNotRunningMessage, scope.Root != "/srv/rigs/backend"
+		},
+	})
+	var states []string
+	for _, s := range res.Scopes {
+		states = append(states, s.Label()+"="+string(s.State))
+	}
+	if got := strings.Join(states, ","); got != "city=not_checked,frontend=not_checked,backend=current" {
+		t.Fatalf("states = %s", got)
+	}
+	if calls := census.all(); len(calls) != 1 || !strings.HasPrefix(calls[0], "/srv/rigs/backend:") {
+		t.Fatalf("bd calls = %q, want only the running backend scope", calls)
+	}
+}
+
+func TestProbeCitySchemaStatesUnknownAndCurrent(t *testing.T) {
+	stubSchemaProbe(t, "bd version 1.4.0 (x)", nil, map[string]string{
+		"/srv/rigs/frontend": "bd count --json: exit status 1: Error: failed to open database: Dolt server unreachable",
+	})
+	res := probeCitySchemaStates("/srv/city", twoRigCity(), schemaProbeOptions{})
+	if res.Scopes[0].State != schemaCurrent || res.Scopes[1].State != schemaUnknown || res.Scopes[2].State != schemaCurrent {
+		t.Fatalf("scopes = %+v", res.Scopes)
+	}
+	if len(res.blocking()) != 0 {
+		t.Fatal("an unreadable scope must not block a start")
+	}
+	if got := migrationGuidanceText("/srv/city", res.BDVersion, res.Scopes); got != "" {
+		t.Fatalf("guidance = %q, want none", got)
+	}
+}
+
+func TestMigrationCommandForEachTopology(t *testing.T) {
+	tests := []struct {
+		name string
+		s    scopeSchemaState
+		want string
+	}{
+		{"proxied city", scopeSchemaState{Kind: "city", Root: "/c", CityPath: "/c"}, "cd /c && bd migrate schema"},
+		{"proxied rig", scopeSchemaState{Kind: "rig", Name: "fe", Root: "/r/fe", CityPath: "/c"}, "cd /r/fe && bd migrate schema"},
+		{"proxied rig with remote", scopeSchemaState{Kind: "rig", Name: "fe", Root: "/r/fe", CityPath: "/c", Remedy: remedyForceOneClone}, "cd /r/fe && bd migrate schema --force"},
+		{"direct city", scopeSchemaState{Kind: "city", Root: "/c", CityPath: "/c", ViaGC: true}, "cd /c && gc bd migrate schema"},
+		{"direct rig", scopeSchemaState{Kind: "rig", Name: "fe", Root: "/r/fe", CityPath: "/c", ViaGC: true}, "cd /c && gc bd --rig fe migrate schema"},
+		{"direct rig with remote", scopeSchemaState{Kind: "rig", Name: "fe", Root: "/r/fe", CityPath: "/c", ViaGC: true, Remedy: remedyForceOneClone}, "cd /c && gc bd --rig fe migrate schema --force"},
+		{"path with a space", scopeSchemaState{Kind: "city", Root: "/my city", CityPath: "/my city"}, "cd '/my city' && bd migrate schema"},
+		{"gateway", scopeSchemaState{Kind: "city", Root: "/c", Remedy: remedyGatewayAdmin}, "ask the gateway server's administrator to upgrade the database"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := migrationCommandFor(tt.s); got != tt.want {
+				t.Fatalf("migrationCommandFor = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// wantMigrationGuidanceGolden is the operator text for a proxied city with a
+// proxied rig, a rig on gc's legacy managed Dolt server (its database lives
+// in the city's data dir) and an embedded rig. The CHANGELOG and the bridge
+// gate quote it.
+const wantMigrationGuidanceGolden = `gc: bd 1.4.0 is installed, and these beads stores still use the bd 1.3 schema.
+bd 1.4 refuses every read and write on them until each one is migrated:
+
+  city  /srv/city   schema v66 -> v74   cd /srv/city && bd migrate schema
+  rig frontend  /srv/rigs/frontend   schema v66 -> v74   cd /srv/rigs/frontend && bd migrate schema
+  rig backend  /srv/rigs/backend   schema v66 -> v74   cd /srv/city && gc bd --rig backend migrate schema
+      (gc-managed Dolt server: ` + "`gc bd`" + ` starts it for the migration; a plain bd cannot reach it)
+  rig tools  /srv/rigs/tools   schema v66 -> v74   cd /srv/rigs/tools && bd migrate schema
+
+The migration is ONE-WAY: afterwards bd 1.3.x, and Gas City releases before 1.5.2,
+cannot use these stores. Gas City 1.5.2 supports migrated stores (it uses the bd
+CLI for them).
+
+  1. gc stop /srv/city
+  2. Back up every store listed while the city is stopped (a cold copy, outside .beads/):
+       BACKUP="$HOME/gc-beads-backup-$(date +%Y%m%d-%H%M%S)" && mkdir -p "$BACKUP"
+       cp -a /srv/city/.beads/dolt "$BACKUP/city-dolt"
+       cp -a /srv/rigs/frontend/.beads/dolt "$BACKUP/rig-frontend-dolt"
+       (rig backend's database is inside the city copy: gc's managed Dolt server keeps it there)
+       cp -a /srv/rigs/tools/.beads/embeddeddolt "$BACKUP/rig-tools-embeddeddolt"
+  3. Run each store's command shown above. Do not set BD_IGNORE_SCHEMA_SKEW or
+     BD_ALLOW_MIGRATE, and migrate every store listed before starting the city.
+  4. gc start /srv/city
+
+To stay on bd 1.3.x instead: bd 1.4 has already opened every store listed (that
+is how gc found it pending), and bd 1.3.x may refuse a store bd 1.4 has opened.
+Staying on bd 1.3.x therefore means restoring each store from a backup taken
+before bd 1.4 first ran (a copy taken now, as in step 2 above, is too late).
+Keep this order, and stop while bd 1.4 is still installed: until ` + "`gc stop`" + `, gc
+reopens the stores with bd 1.4 (a running city, or the supervisor's re-check),
+and a bd 1.3 cannot replace a proxy that bd 1.4 started (it times out after 15s).
+
+  1. gc stop /srv/city
+  2. Install bd 1.3.4.
+  3. Restore every store listed from that backup.
+  4. gc start /srv/city
+`
+
+func TestRenderMigrationGuidanceGolden(t *testing.T) {
+	pending := func(kind, name, root string, viaGC bool, b scopeBackup) scopeSchemaState {
+		return scopeSchemaState{Kind: kind, Name: name, Root: root, CityPath: "/srv/city", State: schemaPending, DBMain: 66, BinaryMain: 74, Remedy: remedyPlain, ViaGC: viaGC, Backup: b}
+	}
+	scopes := []scopeSchemaState{
+		pending("city", "", "/srv/city", false, scopeBackup{}),
+		pending("rig", "frontend", "/srv/rigs/frontend", false, scopeBackup{}),
+		pending("rig", "backend", "/srv/rigs/backend", true, scopeBackup{Source: backupCityDataDir}),
+		{Kind: "rig", Name: "docs", Root: "/srv/rigs/docs", State: schemaCurrent},
+		pending("rig", "tools", "/srv/rigs/tools", false, scopeBackup{Source: backupEmbedded, Found: true}),
+	}
+	if got := migrationGuidanceText("/srv/city", "1.4.0", scopes); got != wantMigrationGuidanceGolden {
+		t.Fatalf("guidance mismatch.\n--- got ---\n%s\n--- want ---\n%s", got, wantMigrationGuidanceGolden)
+	}
+}
+
+func TestRenderMigrationGuidanceAhead(t *testing.T) {
+	text := migrationGuidanceText("/srv/city", "1.3.4", []scopeSchemaState{
+		{Kind: "city", Root: "/srv/city", State: schemaAhead, DBMain: 74, BinaryMain: 66},
+	})
+	for _, want := range []string{"city  /srv/city   schema v74, bd knows up to v66", "The store needs bd >= 1.4"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("guidance missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "migrate schema") {
+		t.Fatalf("ahead guidance must not tell the operator to migrate:\n%s", text)
+	}
+}
+
+func stubStartSchemaProbe(t *testing.T, res schemaProbeResult) *int {
+	t.Helper()
+	calls := 0
+	old := startSchemaProbe
+	startSchemaProbe = func(string) schemaProbeResult {
+		calls++
+		return res
+	}
+	t.Cleanup(func() { startSchemaProbe = old })
+	return &calls
+}
+
+func pendingCityProbe(cityPath string) schemaProbeResult {
+	return schemaProbeResult{BDVersion: "1.4.0-rc.4", Probed: true, Scopes: []scopeSchemaState{
+		{Kind: "city", Root: cityPath, CityPath: cityPath, State: schemaPending, DBMain: 66, BinaryMain: 74, Remedy: remedyPlain},
+		{Kind: "rig", Name: "gaterig", Root: "/srv/gaterig", CityPath: cityPath, State: schemaPending, DBMain: 66, BinaryMain: 74, Remedy: remedyPlain},
+	}}
+}
+
+func TestRefuseStartForPendingMigration(t *testing.T) {
+	stubStartSchemaProbe(t, pendingCityProbe("/srv/city"))
+	var stderr bytes.Buffer
+	if !refuseStartForPendingMigration("/srv/city", &stderr, false) {
+		t.Fatal("a pending migration must refuse the start")
+	}
+	text := stderr.String()
+	for _, want := range []string{
+		"city  /srv/city   schema v66 -> v74   cd /srv/city && bd migrate schema",
+		"rig gaterig  /srv/gaterig   schema v66 -> v74   cd /srv/gaterig && bd migrate schema",
+		"gc start: refusing to start",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("stderr missing %q:\n%s", want, text)
+		}
+	}
+
+	stderr.Reset()
+	if refuseStartForPendingMigration("/srv/city", &stderr, true) {
+		t.Fatal("--dry-run prints the guidance and continues")
+	}
+	if !strings.Contains(stderr.String(), "rig gaterig") {
+		t.Fatalf("--dry-run must still print the guidance:\n%s", stderr.String())
+	}
+
+	stubStartSchemaProbe(t, schemaProbeResult{BDVersion: "1.4.0", Probed: true, Scopes: []scopeSchemaState{{Kind: "city", State: schemaCurrent}}})
+	stderr.Reset()
+	if refuseStartForPendingMigration("/srv/city", &stderr, false) || stderr.Len() != 0 {
+		t.Fatalf("a migrated city must start silently; stderr=%q", stderr.String())
+	}
+}
+
+func TestDoStartRefusesPendingMigrationBeforeSupervisorRegistration(t *testing.T) {
+	clearInheritedBeadsEnv(t)
+	configureIsolatedRuntimeEnv(t)
+	t.Setenv("GC_BEADS", "")
+	t.Setenv("GC_DOLT", "")
+	stubInitDependencyChecks(t)
+	stubInitDoltAuthorIdentity(t, map[string]string{"user.name": "Gate", "user.email": "gate@example.com"})
+	cityPath := writeBootstrappedManagedBdCity(t)
+	probes := stubStartSchemaProbe(t, pendingCityProbe(cityPath))
+
+	calledRegister := false
+	oldRegister := registerCityWithSupervisorTestHook
+	registerCityWithSupervisorTestHook = func(_ string, _ string, _ io.Writer, _ io.Writer) (bool, int) {
+		calledRegister = true
+		return true, 0
+	}
+	t.Cleanup(func() { registerCityWithSupervisorTestHook = oldRegister })
+
+	var stdout, stderr bytes.Buffer
+	if code := doStart([]string{cityPath}, false, &stdout, &stderr); code != 1 {
+		t.Fatalf("doStart code = %d, want 1; stderr=%q", code, stderr.String())
+	}
+	if calledRegister {
+		t.Fatal("a city with a pending migration must not be registered with the supervisor")
+	}
+	if *probes == 0 {
+		t.Fatal("gc start did not probe the stores")
+	}
+	if !strings.Contains(stderr.String(), "rig gaterig") || !strings.Contains(stderr.String(), "bd migrate schema") {
+		t.Fatalf("stderr missing the per-scope guidance:\n%s", stderr.String())
+	}
+}
+
+func TestBeadsSchemaMigrationDoctorReport(t *testing.T) {
+	rep := beadsSchemaMigrationReport("/srv/city", pendingCityProbe("/srv/city"))
+	res := doctor.NewBeadsSchemaMigrationCheck(func() (doctor.BeadsSchemaMigrationReport, error) { return rep, nil }).Run(&doctor.CheckContext{})
+	if res.Status != doctor.StatusError {
+		t.Fatalf("status = %v, want error: %+v", res.Status, res)
+	}
+	if !strings.Contains(res.Message, "rig gaterig") || !strings.Contains(res.Message, "migration") {
+		t.Fatalf("message must name every scope and the migration: %q", res.Message)
+	}
+	found := false
+	for _, d := range res.Details {
+		if strings.Contains(d, "gaterig") && strings.Contains(d, "bd migrate schema") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("details must carry the rig's command line: %q", res.Details)
+	}
+}
+
+// Doctor never starts a server: a scope on gc's managed Dolt server is not
+// read while the city is stopped (gc's runner would restart that server), and
+// a stopped proxied store is not read either.
+func TestBeadsSchemaMigrationDoctorCheckNeverStartsAStore(t *testing.T) {
+	census := stubSchemaProbe(t, "bd version 1.4.0 (x)",
+		map[string]bool{"/srv/city": true, "/srv/rigs/frontend": true},
+		map[string]string{"/srv/rigs/backend": bd14ProxiedRead})
+	oldStopped := doctorProxiedStoreNotRunning
+	doctorProxiedStoreNotRunning = func(string) bool { return false }
+	t.Cleanup(func() { doctorProxiedStoreNotRunning = oldStopped })
+
+	res := newBeadsSchemaMigrationDoctorCheck("/srv/city", twoRigCity(), nil, newDoctorStoreGate(false)).Run(&doctor.CheckContext{})
+	if res.Status != doctor.StatusError || !strings.Contains(res.Message, "rig backend") {
+		t.Fatalf("the running proxied rig must still be reported pending: %+v", res)
+	}
+	calls := census.all()
+	if len(calls) != 1 || !strings.HasPrefix(calls[0], "/srv/rigs/backend:") {
+		t.Fatalf("doctor read %q, want only the proxied rig (managed scopes of a stopped city are not read)", calls)
+	}
+
+	// A running city's managed scopes are read.
+	census = stubSchemaProbe(t, "bd version 1.4.0 (x)",
+		map[string]bool{"/srv/city": true, "/srv/rigs/frontend": true}, nil)
+	newBeadsSchemaMigrationDoctorCheck("/srv/city", twoRigCity(), nil, newDoctorStoreGate(true)).Run(&doctor.CheckContext{})
+	if got := len(census.all()); got != 3 {
+		t.Fatalf("running city: %d reads, want 3", got)
+	}
+}
+
+// A city that pins bd runs that bd in every store, and a shell's `cd` does not
+// apply [workspace.env]: a command gc does not route through `gc bd` names the
+// pinned bd by its path, so the operator migrates with the bd that refused the
+// store, never another bd on PATH.
+func TestMigrationCommandForRunsTheCitysPinnedBD(t *testing.T) {
+	tests := []struct {
+		name string
+		s    scopeSchemaState
+		want string
+	}{
+		{"pinned city", scopeSchemaState{Kind: "city", Root: "/c", CityPath: "/c", BDBinary: "/opt/beads/bd"}, "cd /c && /opt/beads/bd migrate schema"},
+		{"pinned rig with remote", scopeSchemaState{Kind: "rig", Name: "fe", Root: "/r/fe", CityPath: "/c", BDBinary: "/opt/beads/bd", Remedy: remedyForceOneClone}, "cd /r/fe && /opt/beads/bd migrate schema --force"},
+		{"pin path with a space", scopeSchemaState{Kind: "rig", Name: "fe", Root: "/r/fe", CityPath: "/c", BDBinary: "/opt/my beads/bd"}, "cd /r/fe && '/opt/my beads/bd' migrate schema"},
+		{"gc bd applies the pin itself", scopeSchemaState{Kind: "rig", Name: "fe", Root: "/r/fe", CityPath: "/c", ViaGC: true, BDBinary: "/opt/beads/bd"}, "cd /c && gc bd --rig fe migrate schema"},
+		{"bd from PATH", scopeSchemaState{Kind: "city", Root: "/c", CityPath: "/c", BDBinary: "bd"}, "cd /c && bd migrate schema"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := migrationCommandFor(tt.s); got != tt.want {
+				t.Fatalf("migrationCommandFor = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// gc start probes a city pinned to bd 1.4 behind a bd 1.3 on PATH with the pin.
+// Every bd command the guidance prints names that pin (here the store's
+// migration), and the way back to bd 1.3.x moves the pin instead of installing
+// a bd 1.3 on PATH, which the city does not run.
+func TestRefuseStartForPendingMigrationNamesThePinnedBD(t *testing.T) {
+	p := stubBDPair(t, "bd version 1.3.4", "bd version 1.4.0")
+	cityPath := p.pinnedCity(t)
+	gate := schemaProbeBDVersion
+	stubSchemaProbe(t, "", nil, map[string]string{cityPath: bd14ProxiedRead})
+	schemaProbeBDVersion = gate
+
+	var stderr bytes.Buffer
+	if !refuseStartForPendingMigration(cityPath, &stderr, false) {
+		t.Fatalf("a store the pinned bd 1.4 refuses must refuse the start:\n%s", stderr.String())
+	}
+	text := stderr.String()
+	if row := "city  " + cityPath + "   schema v66 -> v74   cd " + cityPath + " && " + p.pinBD + " migrate schema\n"; !strings.Contains(text, row) {
+		t.Errorf("guidance missing the pinned command row %q:\n%s", row, text)
+	}
+	prose := strings.Join(strings.Fields(text), " ")
+	for _, want := range []string{
+		"gc: bd 1.4.0 (the city's pinned " + p.pinBD + ") is installed",
+		"1. gc stop " + cityPath + " 2. Point the city's bd pin at bd 1.3.4. 3. Restore every store listed from that backup.",
+	} {
+		if !strings.Contains(prose, want) {
+			t.Errorf("guidance missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "&& bd migrate schema") || strings.Contains(text, "`bd dolt stop`") {
+		t.Fatalf("guidance names a bare bd, which runs the bd 1.3.4 on PATH:\n%s", text)
+	}
+	if n := p.readsOf("bd"); n != 0 {
+		t.Fatalf("the bd on PATH was read %d times; the city does not run it", n)
+	}
+}
+
+// Staying on bd 1.3.x needs a backup from before bd 1.4 first ran: bd 1.4
+// opened every store the guidance lists, and the step-2 copy comes after that.
+// The way back is a procedure of its own, in a load-bearing order. It starts
+// with step 1's stop while bd 1.4 is still installed, because until `gc stop`
+// a running city or the supervisor's re-check reopens the stores with bd 1.4,
+// and a bd 1.3 cannot replace a proxy bd 1.4 started. bd 1.3.4 goes in before
+// the restore, and the city starts last.
+func TestRenderMigrationGuidanceWayBackToBD13NeedsAnEarlierBackup(t *testing.T) {
+	const why = `To stay on bd 1.3.x instead: bd 1.4 has already opened every store listed (that
+is how gc found it pending), and bd 1.3.x may refuse a store bd 1.4 has opened.
+Staying on bd 1.3.x therefore means restoring each store from a backup taken
+before bd 1.4 first ran (a copy taken now, as in step 2 above, is too late).
+Keep this order, and stop while bd 1.4 is still installed: until ` + "`gc stop`" + `, gc
+reopens the stores with bd 1.4 (a running city, or the supervisor's re-check),
+and a bd 1.3 cannot replace a proxy that bd 1.4 started (it times out after 15s).
+
+  1. gc stop /srv/city
+     ` + "`gc stop`" + ` can leave running the Dolt server bd runs for each of these stores; stop it
+     ("dolt server is not running" from bd means it is already stopped):
+`
+	tests := []struct {
+		name, bd, want string
+	}{
+		{"bd on PATH", "bd", why + `       cd /srv/rigs/served && bd dolt stop
+     Make sure no dolt sql-server is still running for these stores before restoring.
+  2. Install bd 1.3.4.
+  3. Restore every store listed from that backup.
+  4. gc start /srv/city
+`},
+		{"the city's pinned bd", "/opt/beads/1.4.0/bd", why + `       cd /srv/rigs/served && /opt/beads/1.4.0/bd dolt stop
+     Make sure no dolt sql-server is still running for these stores before restoring.
+  2. Point the city's bd pin at bd 1.3.4.
+  3. Restore every store listed from that backup.
+  4. gc start /srv/city
+`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			text := migrationGuidanceText("/srv/city", "1.4.0", []scopeSchemaState{
+				{Kind: "city", Root: "/srv/city", CityPath: "/srv/city", State: schemaPending, DBMain: 66, BinaryMain: 74, Remedy: remedyPlain, BDBinary: tt.bd},
+				{Kind: "rig", Name: "served", Root: "/srv/rigs/served", CityPath: "/srv/city", State: schemaPending, DBMain: 66, BinaryMain: 74, Remedy: remedyPlain, ViaGC: true, Backup: scopeBackup{Source: backupBdServer}, BDBinary: tt.bd},
+			})
+			i := strings.Index(text, "To stay on bd 1.3.x instead:")
+			if i < 0 {
+				t.Fatalf("guidance has no way back to bd 1.3.x:\n%s", text)
+			}
+			if got := text[i:]; got != tt.want {
+				t.Fatalf("way back to bd 1.3.x mismatch.\n--- got ---\n%s\n--- want ---\n%s", got, tt.want)
+			}
+		})
+	}
+}
+
+// guidanceSteps returns the numbered steps first..last-1 of the guidance.
+func guidanceSteps(t *testing.T, text string, first, last int) string {
+	t.Helper()
+	start := strings.Index(text, "  "+string(rune('0'+first))+". ")
+	end := strings.Index(text, "  "+string(rune('0'+last))+". ")
+	if start < 0 || end < start {
+		t.Fatalf("guidance has no steps %d..%d:\n%s", first, last, text)
+	}
+	return text[start:end]
+}
+
+// Step 2 copies each store from where its database lives, and step 1 stops
+// the Dolt server bd runs for a store, which `gc stop` leaves running.
+func TestRenderMigrationGuidanceBacksUpEachTopology(t *testing.T) {
+	pending := func(kind, name, root string, viaGC bool, b scopeBackup) scopeSchemaState {
+		return scopeSchemaState{Kind: kind, Name: name, Root: root, CityPath: "/srv/city", State: schemaPending, DBMain: 66, BinaryMain: 74, Remedy: remedyPlain, ViaGC: viaGC, Backup: b}
+	}
+	gateway := pending("rig", "gw", "/srv/rigs/gw", false, scopeBackup{})
+	gateway.Remedy = remedyGatewayAdmin
+	scopes := []scopeSchemaState{
+		pending("city", "", "/srv/city", true, scopeBackup{}),
+		pending("rig", "managed", "/srv/rigs/managed", true, scopeBackup{Source: backupCityDataDir}),
+		pending("rig", "emb", "/srv/rigs/emb", false, scopeBackup{Source: backupEmbedded, Found: true}),
+		pending("rig", "lost", "/srv/rigs/lost", false, scopeBackup{Source: backupEmbedded}),
+		pending("rig", "served", "/srv/rigs/served", true, scopeBackup{Source: backupBdServer}),
+		pending("rig", "ext", "/srv/rigs/ext", false, scopeBackup{Source: backupOnServer}),
+		gateway,
+	}
+	want := `  1. gc stop /srv/city
+     ` + "`gc stop`" + ` can leave running the Dolt server bd runs for each of these stores; stop it
+     ("dolt server is not running" from bd means it is already stopped):
+       cd /srv/rigs/served && bd dolt stop
+     Make sure no dolt sql-server is still running for these stores before copying.
+  2. Back up every store listed while the city is stopped (a cold copy, outside .beads/):
+       BACKUP="$HOME/gc-beads-backup-$(date +%Y%m%d-%H%M%S)" && mkdir -p "$BACKUP"
+       cp -a /srv/city/.beads/dolt "$BACKUP/city-dolt"
+       (rig managed's database is inside the city copy: gc's managed Dolt server keeps it there)
+       cp -a /srv/rigs/emb/.beads/embeddeddolt "$BACKUP/rig-emb-embeddeddolt"
+       cp -a /srv/rigs/lost/.beads/embeddeddolt "$BACKUP/rig-lost-embeddeddolt"
+       (WARNING: gc finds no embedded Dolt database for rig lost under /srv/rigs/lost/.beads/embeddeddolt: find this store's database and copy it before you migrate)
+       cp -a /srv/rigs/served/.beads/dolt "$BACKUP/rig-served-dolt"
+       (rig ext's database is on an external Dolt server: back it up there; gc cannot copy it)
+       (rig gw's database is owned by a gateway server: back it up there; gc cannot copy it)
+`
+	text := migrationGuidanceText("/srv/city", "1.4.0", scopes)
+	if got := guidanceSteps(t, text, 1, 3); got != want {
+		t.Fatalf("steps 1-2 mismatch.\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+	if !strings.Contains(text, "rig served  /srv/rigs/served   schema v66 -> v74   cd /srv/city && gc bd --rig served migrate schema\n      (bd runs this store's Dolt server; the `gc bd` command shown migrates it)\n") {
+		t.Fatalf("a bd-served store must not be labeled gc-managed:\n%s", text)
+	}
+
+	// A rig on the city's managed data dir still gets the city's copy when
+	// the city's own store is already migrated.
+	text = migrationGuidanceText("/srv/city", "1.4.0", []scopeSchemaState{pending("rig", "managed", "/srv/rigs/managed", true, scopeBackup{Source: backupCityDataDir})})
+	if got := guidanceSteps(t, text, 2, 3); !strings.Contains(got, "cp -a /srv/city/.beads/dolt \"$BACKUP/city-dolt\"\n       (rig managed's database is inside the city copy") {
+		t.Fatalf("step 2 must copy the city's data dir for the rig:\n%s", got)
+	}
+}
+
+// doltScopeMetadata is a Dolt scope's metadata.json in the given dolt_mode.
+func doltScopeMetadata(doltMode, database string) map[string]string {
+	return map[string]string{"database": "dolt", "backend": "dolt", "dolt_mode": doltMode, "dolt_database": database}
+}
+
+// mkDoltRepo makes dir a Dolt repository (a .dolt subdirectory).
+func mkDoltRepo(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, ".dolt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// schemaScopeBackup reads where each store's database lives from the scope's
+// own files, and the directory step 2 copies for a local store holds that
+// store's database.
+func TestSchemaScopeBackupFindsEachStoresDatabase(t *testing.T) {
+	clearInheritedBeadsEnv(t)
+	base := t.TempDir()
+	cityPath := filepath.Join(base, "city")
+	writeScopeMetadata(t, cityPath, doltScopeMetadata("server", "hq"))
+	mkDoltRepo(t, filepath.Join(cityPath, ".beads", "dolt", "hq"))
+	// gc's legacy managed Dolt server: it published a runtime for the city
+	// and serves the managed rig's database from the city's data dir.
+	mkDoltRepo(t, filepath.Join(cityPath, ".beads", "dolt", "managed_db"))
+	if err := os.MkdirAll(filepath.Dir(managedDoltStatePath(cityPath)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(managedDoltStatePath(cityPath), []byte(`{"running":false}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rig := func(name string) string { return filepath.Join(base, "rigs", name) }
+	writeScopeMetadata(t, rig("managed"), doltScopeMetadata("server", "managed_db"))
+	writeScopeMetadata(t, rig("emb"), doltScopeMetadata("embedded", "emb_db"))
+	mkDoltRepo(t, filepath.Join(rig("emb"), ".beads", "embeddeddolt", "emb_db"))
+	writeScopeMetadata(t, rig("lost"), doltScopeMetadata("embedded", "lost_db"))
+	writeScopeMetadata(t, rig("served"), doltScopeMetadata("server", "served_db"))
+	mkDoltRepo(t, filepath.Join(rig("served"), ".beads", "dolt", "served_db"))
+	if err := os.WriteFile(filepath.Join(rig("served"), ".beads", "dolt-server-config.yaml"), []byte("listener:\n  port: 3317\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeScopeMetadata(t, rig("proxied"), doltScopeMetadata("proxied-server", "px_db"))
+	mkDoltRepo(t, filepath.Join(rig("proxied"), ".beads", "dolt", "px_db"))
+	writeScopeMetadata(t, rig("ext"), doltScopeMetadata("server", "ext_db"))
+	cfg := &config.City{Rigs: []config.Rig{
+		{Name: "managed", Path: rig("managed")},
+		{Name: "emb", Path: rig("emb")},
+		{Name: "lost", Path: rig("lost")},
+		{Name: "served", Path: rig("served")},
+		{Name: "proxied", Path: rig("proxied")},
+		{Name: "ext", Path: rig("ext"), DoltHost: "db.example.com", DoltPort: "3306"},
+	}}
+
+	for _, tt := range []struct {
+		scope  schemaProbeScope
+		db     string
+		want   scopeBackup
+		copies string // the directory step 2 copies; "" when gc cannot copy it
+	}{
+		{schemaProbeScope{Kind: "city", Root: cityPath, ViaGC: true}, "hq", scopeBackup{Source: backupDataDir}, filepath.Join(cityPath, ".beads", "dolt")},
+		{schemaProbeScope{Kind: "rig", Name: "managed", Root: rig("managed"), ViaGC: true}, "managed_db", scopeBackup{Source: backupCityDataDir}, filepath.Join(cityPath, ".beads", "dolt")},
+		{schemaProbeScope{Kind: "rig", Name: "emb", Root: rig("emb")}, "emb_db", scopeBackup{Source: backupEmbedded, Found: true}, filepath.Join(rig("emb"), ".beads", "embeddeddolt")},
+		{schemaProbeScope{Kind: "rig", Name: "lost", Root: rig("lost")}, "", scopeBackup{Source: backupEmbedded}, filepath.Join(rig("lost"), ".beads", "embeddeddolt")},
+		{schemaProbeScope{Kind: "rig", Name: "served", Root: rig("served"), ViaGC: true}, "served_db", scopeBackup{Source: backupBdServer}, filepath.Join(rig("served"), ".beads", "dolt")},
+		{schemaProbeScope{Kind: "rig", Name: "proxied", Root: rig("proxied")}, "px_db", scopeBackup{Source: backupDataDir}, filepath.Join(rig("proxied"), ".beads", "dolt")},
+		{schemaProbeScope{Kind: "rig", Name: "ext", Root: rig("ext")}, "", scopeBackup{Source: backupOnServer}, ""},
+	} {
+		label := tt.scope.Kind + " " + tt.scope.Name
+		got := schemaScopeBackup(cityPath, cfg, tt.scope)
+		if got != tt.want {
+			t.Errorf("%s: backup = %+v, want %+v", label, got, tt.want)
+			continue
+		}
+		s := scopeSchemaState{Kind: tt.scope.Kind, Name: tt.scope.Name, Root: tt.scope.Root, CityPath: cityPath, State: schemaPending, Remedy: remedyPlain, ViaGC: tt.scope.ViaGC, Backup: got}
+		dir, _, _ := backupCopyFor(s)
+		if dir != tt.copies {
+			t.Errorf("%s: step 2 copies %q, want %q", label, dir, tt.copies)
+		}
+		if tt.db != "" {
+			if info, err := os.Stat(filepath.Join(dir, tt.db, ".dolt")); err != nil || !info.IsDir() {
+				t.Errorf("%s: step 2's copy of %s does not hold the store's database %s", label, dir, tt.db)
+			}
+		}
+	}
+}

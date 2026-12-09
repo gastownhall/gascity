@@ -1765,6 +1765,11 @@ type initFailRecord struct {
 	configMod time.Time // mtime of city.toml at last failure
 	lastError string    // last error message for user-facing feedback
 	dirAbsent int       // consecutive failures where the city directory is gone
+	// bdFingerprint is the city's bd binary (cityBDBinary) at the last
+	// failure. A changed bd (a `brew upgrade beads`, a downgrade, or a
+	// replaced pinned binary) clears any backoff, structural included: the
+	// failure may have been bd's.
+	bdFingerprint bdBinaryFingerprint
 }
 
 const staleCityDirAbsentThreshold = 3
@@ -1776,14 +1781,44 @@ const staleCityDirAbsentThreshold = 3
 // trigger (#4484).
 const structuralInitFailureBackoff = time.Hour
 
+// initFailureClass is how the supervisor retries a failed city init.
+type initFailureClass int
+
+const (
+	// initFailureTransient retries with capped exponential backoff.
+	initFailureTransient initFailureClass = iota
+	// initFailureStructural waits structuralInitFailureBackoff.
+	initFailureStructural
+	// initFailureMigrationPending is bd 1.4 refusing a store still at the bd
+	// 1.3 schema until the operator runs `bd migrate schema` in it. gc never
+	// migrates, and cannot see the operator do it, so it re-checks every
+	// migrationPendingRetryInterval: the city starts within a minute of the
+	// last store being migrated instead of staying parked for an hour.
+	initFailureMigrationPending
+)
+
+// classifyInitFailureMessage classifies an init failure message. Mirrors
+// runtime.IsSessionGone's message-substring classification style for
+// external-subprocess errors with no typed sentinel available.
+func classifyInitFailureMessage(msg string) initFailureClass {
+	if isMigrationPendingRefusal(msg) {
+		return initFailureMigrationPending
+	}
+	if strings.Contains(msg, "schema version mismatch") {
+		return initFailureStructural
+	}
+	return initFailureTransient
+}
+
 // isStructuralInitFailureMessage reports whether msg indicates an init
 // failure that no amount of retrying -- or editing city.toml -- can ever
 // resolve, e.g. a bd schema-version gate ("database is at vN, binary
-// knows up to vM"), which requires an out-of-band bd binary upgrade.
-// Mirrors runtime.IsSessionGone's message-substring classification style
-// for external-subprocess errors with no typed sentinel available.
+// knows up to vM"), which requires an out-of-band bd binary upgrade, or a
+// gateway-owned schema only its administrator can migrate. A pending
+// migration the operator can run (bd 1.4's "binary expects vM") is not
+// structural; see initFailureMigrationPending.
 func isStructuralInitFailureMessage(msg string) bool {
-	return strings.Contains(msg, "schema version mismatch")
+	return classifyInitFailureMessage(msg) == initFailureStructural
 }
 
 // initFailureBackoffDelay computes the retry backoff for the count-th
@@ -1791,10 +1826,14 @@ func isStructuralInitFailureMessage(msg string) bool {
 // backoff (10s doubling to a 5-minute ceiling, unchanged from before
 // #4484); structural failures (see isStructuralInitFailureMessage) back
 // off to structuralInitFailureBackoff immediately, since the standard
-// escalation cannot help a failure retrying will never resolve.
+// escalation cannot help a failure retrying will never resolve. A pending
+// migration re-checks every migrationPendingRetryInterval.
 func initFailureBackoffDelay(count int, msg string) time.Duration {
-	if isStructuralInitFailureMessage(msg) {
+	switch classifyInitFailureMessage(msg) {
+	case initFailureStructural:
 		return structuralInitFailureBackoff
+	case initFailureMigrationPending:
+		return migrationPendingRetryInterval
 	}
 	exp := count - 1
 	if exp > 5 {
@@ -1806,6 +1845,32 @@ func initFailureBackoffDelay(count int, msg string) time.Duration {
 	}
 	return delay
 }
+
+// supervisorBDFingerprint identifies the bd binary a city runs
+// (cityBDBinary) for the init backoff. A variable so tests can model a
+// `brew upgrade beads`.
+var supervisorBDFingerprint = func(cityPath string) bdBinaryFingerprint {
+	fp, _ := currentBDBinaryFingerprint(cityBDBinary(cityPath))
+	return fp
+}
+
+// initFailureBDChanged reports whether the city's bd binary differs from the
+// one recorded at its last init failure. An unrecorded or unreadable binary
+// is not a change.
+func initFailureBDChanged(cityPath string, recorded bdBinaryFingerprint) bool {
+	if recorded.Path == "" {
+		return false
+	}
+	now := supervisorBDFingerprint(cityPath)
+	if now.Path == "" {
+		return false
+	}
+	return now.Path != recorded.Path || now.Size != recorded.Size || !now.ModTime.Equal(recorded.ModTime)
+}
+
+// supervisorPrepareCity is the supervisor's critical city initialization. A
+// variable so tests can fail it with a chosen message.
+var supervisorPrepareCity = prepareCityForSupervisor
 
 // supervisorBootStepReportThreshold is how long a named boot step has to take
 // before it is worth a line in the supervisor log. Every step of a city start
@@ -2084,10 +2149,21 @@ func startOneCity(
 	})
 	if skipInit {
 		// Check if config was modified since last failure.
-		if info, err := os.Stat(tomlPath); err != nil || !info.ModTime().After(ifr.configMod) {
+		configChanged := false
+		if info, err := os.Stat(tomlPath); err == nil && info.ModTime().After(ifr.configMod) {
+			configChanged = true
+		}
+		// A changed bd binary may have been the failure (a bd upgrade that
+		// needs a migration, a downgrade below a migrated store, or the fix
+		// for either), so it retries now, whatever the class.
+		bdChanged := !configChanged && initFailureBDChanged(path, ifr.bdFingerprint)
+		if !configChanged && !bdChanged {
 			return
 		}
-		// Config changed — reset backoff and retry.
+		if bdChanged {
+			fmt.Fprintf(stderr, "gc supervisor: city '%s': bd binary changed since the last init failure; retrying now\n", name) //nolint:errcheck
+		}
+		// Config or bd changed — reset backoff and retry.
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			_ map[string]cityInitProgress,
@@ -2121,6 +2197,8 @@ func startOneCity(
 		if info, stErr := os.Stat(tomlPath); stErr == nil {
 			configMod = info.ModTime()
 		}
+		bdFingerprint := supervisorBDFingerprint(path)
+		class := classifyInitFailureMessage(msg)
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			initStatus map[string]cityInitProgress,
@@ -2133,15 +2211,22 @@ func startOneCity(
 				ifrec = &initFailRecord{}
 				initFailures[path] = ifrec
 			}
+			wasPending := ifrec.lastError != "" && classifyInitFailureMessage(ifrec.lastError) == initFailureMigrationPending
 			ifrec.count++
 			ifrec.dirAbsent = 0
 			delay := initFailureBackoffDelay(ifrec.count, msg)
 			ifrec.backoff = time.Now().Add(delay)
 			ifrec.configMod = configMod
 			ifrec.lastError = msg
-			if isStructuralInitFailureMessage(msg) {
+			ifrec.bdFingerprint = bdFingerprint
+			switch {
+			case class == initFailureMigrationPending && !wasPending:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending: bd refuses a store still at the bd 1.3 schema until `%s` runs in it, and gc never migrates. Run `gc start %s` or `gc doctor` for every store's steps (back up first; the migration is one-way). Re-checking every %s.\n", cityName, bdMigrateSchemaCommand, path, delay) //nolint:errcheck
+			case class == initFailureMigrationPending:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending, next check in %s\n", cityName, delay) //nolint:errcheck
+			case class == initFailureStructural:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix), next check in %s\n", cityName, delay) //nolint:errcheck
-			} else {
+			default:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': init failure #%d, next retry in %s\n", cityName, ifrec.count, delay) //nolint:errcheck
 			}
 		})
@@ -2183,7 +2268,7 @@ func startOneCity(
 	})
 
 	// Run critical city initialization (same steps as cmd_start.go).
-	if err := prepareCityForSupervisor(path, cityName, cfg, stderr, func(status string) {
+	if err := supervisorPrepareCity(path, cityName, cfg, stderr, func(status string) {
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			initStatus map[string]cityInitProgress,

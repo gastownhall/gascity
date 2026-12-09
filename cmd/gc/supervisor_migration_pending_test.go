@@ -1,0 +1,263 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/supervisor"
+)
+
+// A city whose store bd 1.4 refuses until `bd migrate schema` runs must not be
+// parked for the structural hour: the operator migrates out of band, and the
+// city must come back within a minute of the last store being migrated
+// (owner decision Q2).
+
+func TestInitFailureBackoffDelayMigrationPending(t *testing.T) {
+	tests := []struct {
+		name  string
+		msg   string
+		want  time.Duration
+		class initFailureClass
+	}{
+		{"proxied pending", "init: beads lifecycle: init city beads: " + bd14ProxiedRead, migrationPendingRetryInterval, initFailureMigrationPending},
+		{"remote pending (--force)", "init: " + bd14RemoteRefusal, migrationPendingRetryInterval, initFailureMigrationPending},
+		{"embedded consent", "init: " + bd14EmbeddedJSON, migrationPendingRetryInterval, initFailureMigrationPending},
+		{"gateway stays structural", "init: " + bd14GatewayRefusal, structuralInitFailureBackoff, initFailureStructural},
+		{"ahead stays structural", bd13AheadRefusal, structuralInitFailureBackoff, initFailureStructural},
+		{"transient", "controller lock: lock held by another process", 10 * time.Second, initFailureTransient},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := classifyInitFailureMessage(tt.msg); got != tt.class {
+				t.Fatalf("class = %v, want %v", got, tt.class)
+			}
+			for _, count := range []int{1, 2, 30} {
+				want := tt.want
+				if tt.class == initFailureTransient && count > 1 {
+					continue
+				}
+				if got := initFailureBackoffDelay(count, tt.msg); got != want {
+					t.Fatalf("initFailureBackoffDelay(%d) = %s, want %s", count, got, want)
+				}
+			}
+		})
+	}
+	if migrationPendingRetryInterval != 60*time.Second {
+		t.Fatalf("migrationPendingRetryInterval = %s, want 60s (owner decision Q2)", migrationPendingRetryInterval)
+	}
+	if isStructuralInitFailureMessage("init: " + bd14ProxiedRead) {
+		t.Fatal("a pending migration must not be classified structural")
+	}
+}
+
+// stubSupervisorPrepare replaces the supervisor's city init with fail and
+// counts the calls.
+func stubSupervisorPrepare(t *testing.T, fail func(call int) error) *int {
+	t.Helper()
+	calls := 0
+	old := supervisorPrepareCity
+	supervisorPrepareCity = func(cityPath, cityName string, cfg *config.City, stderr io.Writer, progress func(string)) error {
+		calls++
+		if err := fail(calls); err != nil {
+			return err
+		}
+		return old(cityPath, cityName, cfg, stderr, progress)
+	}
+	t.Cleanup(func() { supervisorPrepareCity = old })
+	return &calls
+}
+
+func stubSupervisorBDFingerprint(t *testing.T, fp *bdBinaryFingerprint) {
+	t.Helper()
+	old := supervisorBDFingerprint
+	supervisorBDFingerprint = func(string) bdBinaryFingerprint { return *fp }
+	t.Cleanup(func() { supervisorBDFingerprint = old })
+}
+
+func initFailureRecordFor(cr *cityRegistry, path string) *initFailRecord {
+	var out *initFailRecord
+	cr.ReadCallback(func(
+		_ map[string]*managedCity,
+		_ map[string]cityInitProgress,
+		initFailures map[string]*initFailRecord,
+		_ map[string]*panicRecord,
+	) {
+		if rec := initFailures[path]; rec != nil {
+			cp := *rec
+			out = &cp
+		}
+	})
+	return out
+}
+
+func TestReconcileCitiesRetriesPendingMigrationEveryMinuteAndUnparksAfterMigration(t *testing.T) {
+	reg, cityPath := newWedgedInitCity(t)
+	cr := newCityRegistry()
+	key := canonicalTestPath(cityPath)
+	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
+	stubSupervisorBDFingerprint(t, &fp)
+	migrated := false
+	calls := stubSupervisorPrepare(t, func(int) error {
+		if migrated {
+			return nil
+		}
+		return errors.New("beads lifecycle: init city beads: " + bd14ProxiedRead)
+	})
+
+	var stdout, stderr bytes.Buffer
+	before := time.Now()
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	rec := initFailureRecordFor(cr, key)
+	if rec == nil || *calls != 1 {
+		t.Fatalf("first pass: record=%+v calls=%d, want one pending failure (stderr: %s)", rec, *calls, stderr.String())
+	}
+	if wait := rec.backoff.Sub(before); wait > migrationPendingRetryInterval+5*time.Second || wait < migrationPendingRetryInterval-5*time.Second {
+		t.Fatalf("pending migration backoff = %s, want ~%s, never the structural hour", wait, migrationPendingRetryInterval)
+	}
+	first := stderr.String()
+	if strings.Contains(first, "STRUCTURAL") {
+		t.Fatalf("a pending migration must not log a STRUCTURAL park:\n%s", first)
+	}
+	if !strings.Contains(first, "beads store migration pending") || !strings.Contains(first, "bd migrate schema") || !strings.Contains(first, "Re-checking every 1m0s") {
+		t.Fatalf("first pass must log the pending class with its pointer:\n%s", first)
+	}
+
+	// Inside the minute: still parked, no new attempt.
+	stderr.Reset()
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 1 {
+		t.Fatalf("a parked city was retried before its minute (calls=%d)", *calls)
+	}
+
+	// After the minute, still unmigrated: retried, logged briefly (the long
+	// pointer is once per transition).
+	elapseInitBackoff(cr, key)
+	stderr.Reset()
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 2 {
+		t.Fatalf("pending city was not re-checked after its minute (calls=%d)", *calls)
+	}
+	if got := stderr.String(); strings.Contains(got, "Re-checking every") || !strings.Contains(got, "migration pending, next check in 1m0s") {
+		t.Fatalf("second pending pass log:\n%s", got)
+	}
+
+	// The operator migrates. The next check (within the minute) gets past
+	// init: the migration park is gone. This fixture's runtime then fails for
+	// its own unrelated reason, which proves the init itself succeeded.
+	migrated = true
+	elapseInitBackoff(cr, key)
+	stderr.Reset()
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 3 {
+		t.Fatalf("migrated city was not re-checked (calls=%d)", *calls)
+	}
+	rec = initFailureRecordFor(cr, key)
+	if rec != nil && isMigrationPendingRefusal(rec.lastError) {
+		t.Fatalf("migrated city still parked for migration: %+v", rec)
+	}
+	if rec == nil || !strings.HasPrefix(rec.lastError, "city runtime:") {
+		t.Fatalf("after migration the city must pass init (got record %+v; stderr: %s)", rec, stderr.String())
+	}
+}
+
+func TestReconcileCitiesBDChangeClearsStructuralBackoff(t *testing.T) {
+	reg, cityPath := newWedgedInitCity(t)
+	cr := newCityRegistry()
+	key := canonicalTestPath(cityPath)
+	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
+	stubSupervisorBDFingerprint(t, &fp)
+	calls := stubSupervisorPrepare(t, func(int) error {
+		return errors.New("beads lifecycle: init city beads: bd list: exit status 1: schema version mismatch: database is at v74, binary knows up to v66 (8 migrations ahead)")
+	})
+
+	var stdout, stderr bytes.Buffer
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if !strings.Contains(stderr.String(), "STRUCTURAL") {
+		t.Fatalf("a store ahead of bd stays structural:\n%s", stderr.String())
+	}
+	if rec := initFailureRecordFor(cr, key); rec == nil || rec.bdFingerprint != fp {
+		t.Fatalf("record must carry the bd fingerprint: %+v", rec)
+	}
+
+	// Same bd: parked.
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 1 {
+		t.Fatalf("structural park retried with the same bd (calls=%d)", *calls)
+	}
+
+	// `brew upgrade beads`: a new binary clears the hour at once.
+	fp = bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 2, ModTime: time.Unix(1700000600, 0)}
+	stderr.Reset()
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 2 {
+		t.Fatalf("a changed bd binary did not clear the structural backoff (calls=%d; stderr: %s)", *calls, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "bd binary changed since the last init failure") {
+		t.Fatalf("missing the bd-change retry line:\n%s", stderr.String())
+	}
+}
+
+func TestInitFailureBDChanged(t *testing.T) {
+	now := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(10, 0)}
+	stubSupervisorBDFingerprint(t, &now)
+	const city = "/srv/city"
+	if initFailureBDChanged(city, bdBinaryFingerprint{}) {
+		t.Fatal("an unrecorded fingerprint is not a change")
+	}
+	if initFailureBDChanged(city, now) {
+		t.Fatal("the same binary is not a change")
+	}
+	if !initFailureBDChanged(city, bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(9, 0)}) {
+		t.Fatal("a new mtime is a change")
+	}
+	now = bdBinaryFingerprint{}
+	if initFailureBDChanged(city, bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1}) {
+		t.Fatal("an unreadable bd now is not a change")
+	}
+}
+
+// A supervised city that pins bd runs that bd, so its init failures are the
+// pin's: the backoff records the pinned binary, a new bd on PATH leaves a
+// structural park alone, and replacing the pinned binary clears it at once.
+func TestReconcileCitiesParksAPinnedCityUntilItsPinChanges(t *testing.T) {
+	reg, cityPath := newWedgedInitCity(t)
+	cr := newCityRegistry()
+	key := canonicalTestPath(cityPath)
+	p := stubBDPair(t, "bd version 1.4.0", "bd version 1.3.4")
+	p.pinIn(t, cityPath)
+	calls := stubSupervisorPrepare(t, func(int) error {
+		return errors.New("beads lifecycle: init city beads: bd list: exit status 1: schema version mismatch: database is at v74, binary knows up to v66 (8 migrations ahead)")
+	})
+
+	var stdout, stderr bytes.Buffer
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	rec := initFailureRecordFor(cr, key)
+	if rec == nil || *calls != 1 || !strings.Contains(stderr.String(), "STRUCTURAL") {
+		t.Fatalf("first pass: record=%+v calls=%d, want one structural park (stderr: %s)", rec, *calls, stderr.String())
+	}
+	if rec.bdFingerprint.Path != p.pinBD {
+		t.Fatalf("the park records bd %q, want the city's pinned %q", rec.bdFingerprint.Path, p.pinBD)
+	}
+
+	writeExecutable(t, p.pathBD, "#!/bin/sh\n# a newer bd on PATH\nexit 1\n")
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 1 {
+		t.Fatalf("a new bd on PATH cleared the park of a city that pins another bd (calls=%d)", *calls)
+	}
+
+	writeExecutable(t, p.pinBD, "#!/bin/sh\n# the replaced pin, a newer bd\nexit 1\n")
+	stderr.Reset()
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 2 {
+		t.Fatalf("replacing the pinned bd did not clear the park (calls=%d; stderr: %s)", *calls, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "bd binary changed since the last init failure") {
+		t.Fatalf("missing the bd-change retry line:\n%s", stderr.String())
+	}
+}

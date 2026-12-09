@@ -612,6 +612,11 @@ func doStartWithNameOverrideJSON(args []string, controllerMode bool, stdout, std
 		fmt.Fprintln(stderr, "gc start: install the missing dependencies, then try again") //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	// bd 1.4 refuses a store still at the bd 1.3 schema; gc never migrates
+	// one, so it refuses the start and prints the operator's steps.
+	if refuseStartForPendingMigration(cityPath, stderr, false) {
+		return 1
+	}
 	if status := checkDoltAuthorIdentity(cityPath); status.blocked() {
 		printDoltAuthorIdentityBlock(stderr, "gc start", status)
 		return 1
@@ -758,6 +763,9 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 		}
 		fmt.Fprintln(stderr)                                                               //nolint:errcheck // best-effort stderr
 		fmt.Fprintln(stderr, "gc start: install the missing dependencies, then try again") //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	if refuseStartForPendingMigration(cityPath, stderr, dryRunMode) {
 		return 1
 	}
 	if status := checkDoltAuthorIdentity(cityPath); status.blocked() {
