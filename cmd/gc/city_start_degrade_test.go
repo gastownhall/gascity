@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -248,4 +249,62 @@ func TestUnservedRigsOnlyFailsClosedOnWrappedErrors(t *testing.T) {
 	if got := len(e.Unwrap()); got != 2 {
 		t.Fatalf("Unwrap() yielded %d causes, want 2", got)
 	}
+}
+
+// TestBeadLifecycleCityScopeInitFailureStaysFatal pins the other side of the
+// degrade: a failure of the city scope's own init is not one rig's problem.
+// Boot refuses the city and reload keeps the old config, exactly as before
+// the per-rig degrade existed.
+func TestBeadLifecycleCityScopeInitFailureStaysFatal(t *testing.T) {
+	t.Run("boot", func(t *testing.T) {
+		cityPath, qcorePath, t3codePath, logFile := newTwoRigDegradeCity(t, degradeFailCity)
+		cfg := twoRigDegradeConfig(qcorePath, t3codePath)
+
+		var stderr bytes.Buffer
+		err := prepareCityForSupervisor(cityPath, "test-city", cfg, &stderr, nil)
+		if err == nil {
+			t.Fatal("prepareCityForSupervisor succeeded although the city scope's init failed")
+		}
+		if !strings.Contains(err.Error(), `beads lifecycle: init city beads:`) || !strings.Contains(err.Error(), managedDoltUnreachableFragment) {
+			t.Fatalf("err = %v, want the wrapped city-scope init failure carrying the provider's refusal", err)
+		}
+		// The rig loop is never reached: no rig was initialized.
+		if scopes := recordedInitScopes(readSpyOps(t, logFile)); initScopeRecorded(scopes, qcorePath) || initScopeRecorded(scopes, t3codePath) {
+			t.Fatalf("rigs were initialized although the city scope failed: %v", scopes)
+		}
+		if _, ok := bootCityStores.Load(filepath.Clean(cityPath)); ok {
+			t.Fatal("bootCityStores holds a record although the city never booted")
+		}
+	})
+	t.Run("reload", func(t *testing.T) {
+		cityPath, qcorePath, t3codePath, _ := newTwoRigDegradeCity(t, degradeFailCity)
+		writeTwoRigCityAndSite(t, cityPath, qcorePath, t3codePath, "1")
+
+		cfg, err := config.Load(osFS{}, filepath.Join(cityPath, "city.toml"))
+		if err != nil {
+			t.Fatalf("load config: %v", err)
+		}
+		if _, err := config.ApplySiteBindings(osFS{}, cityPath, cfg); err != nil {
+			t.Fatalf("apply site bindings: %v", err)
+		}
+		var stdout, stderr bytes.Buffer
+		cr, _, _ := newTwoRigReloadRuntime(t, cityPath, cfg, &stdout, &stderr)
+
+		writeTwoRigCityAndSite(t, cityPath, qcorePath, t3codePath, "2")
+		lastProviderName := "fake"
+		reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceManual)
+
+		if reply.Outcome != reloadOutcomeFailed {
+			t.Fatalf("reply.Outcome = %q, want %q", reply.Outcome, reloadOutcomeFailed)
+		}
+		if !strings.Contains(reply.Error, "init city beads:") || !strings.Contains(reply.Error, managedDoltUnreachableFragment) {
+			t.Fatalf("reply.Error = %q, want the city-scope init failure carrying the provider's refusal", reply.Error)
+		}
+		if !strings.Contains(stderr.String(), "keeping old config") {
+			t.Fatalf("stderr = %q, want the refusal to keep the old config", stderr.String())
+		}
+		if got, ok := cityAgentEnvA(cr.cfg); !ok || got != "1" {
+			t.Fatalf("city agent env A after refused reload = %q (present=%v), want the old value \"1\"", got, ok)
+		}
+	})
 }
