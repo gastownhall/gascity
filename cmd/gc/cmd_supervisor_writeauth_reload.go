@@ -132,6 +132,12 @@ const (
 	supervisorReloadTimeout supervisorReloadOutcome = "timeout"
 )
 
+// supervisorReloadTimeoutMessage is the stderr line the reload client prints
+// when the supervisor queued the reconcile but did not finish it inside its
+// wait. The city-start path matches this line to tell a slow reconcile from
+// a dead supervisor.
+const supervisorReloadTimeoutMessage = "gc supervisor reload: reconcile did not finish before timeout"
+
 // supervisorReloadReply answers supervisorReloadReportCommand.
 type supervisorReloadReply struct {
 	Outcome supervisorReloadOutcome `json:"outcome"`
@@ -254,7 +260,7 @@ func writeSupervisorReloadReply(stdout, stderr io.Writer, jsonOut bool, reply su
 		return 1
 	case supervisorReloadTimeout:
 		printWriteAuthKeyReload(stdout, stderr, jsonOut, reply.WriteAuthKeys)
-		fmt.Fprintln(stderr, "gc supervisor reload: reconcile did not finish before timeout") //nolint:errcheck // best-effort stderr
+		fmt.Fprintln(stderr, supervisorReloadTimeoutMessage) //nolint:errcheck // best-effort stderr
 		return 1
 	default:
 		fmt.Fprintf(stderr, "gc supervisor reload: unexpected supervisor reply outcome %q\n", reply.Outcome) //nolint:errcheck // best-effort stderr

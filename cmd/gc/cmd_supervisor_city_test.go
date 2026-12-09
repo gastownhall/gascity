@@ -418,6 +418,148 @@ func TestRegisterCityWithSupervisorKeepsRegistrationWhenReloadFails(t *testing.T
 	}
 }
 
+// A reload whose reconcile was queued but did not finish in time reached a
+// live supervisor: registration must skip the zombie retry (one ensure, one
+// reload) and let the readiness wait judge the city.
+func TestRegisterCityWithSupervisorReloadTimeoutSkipsZombieRetry(t *testing.T) {
+	gcHome := t.TempDir()
+	t.Setenv("GC_HOME", gcHome)
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	if err := os.MkdirAll(cityPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"bright-lights\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ensures := 0
+	reloads := 0
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int {
+			ensures++
+			return 0
+		},
+		func(_, stderr io.Writer) int {
+			reloads++
+			_, _ = io.WriteString(stderr, "gc supervisor reload: reconcile did not finish before timeout\n")
+			return 1
+		},
+		func() int { return 4242 },
+		func(string) (bool, string, bool) { return true, "running", true },
+		20*time.Millisecond,
+		time.Millisecond,
+	)
+
+	var stdout, stderr bytes.Buffer
+	code := registerCityWithSupervisor(cityPath, &stdout, &stderr, "gc register", true)
+	if code != 0 {
+		t.Fatalf("registerCityWithSupervisor code = %d, want 0 (reload timeout is an async reconcile and the city became ready)\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	if reloads != 1 {
+		t.Fatalf("reloadSupervisorHook called %d times, want 1 (a reload timeout skips the zombie retry)", reloads)
+	}
+	if ensures != 1 {
+		t.Fatalf("ensureSupervisorRunningHook called %d times, want 1 (no zombie retry)", ensures)
+	}
+	if !strings.Contains(stderr.String(), "reload timed out") {
+		t.Fatalf("stderr = %q, want the reload-timeout notice", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Waiting for supervisor to start city") {
+		t.Fatalf("stdout = %q, want the readiness wait reached", stdout.String())
+	}
+	if strings.Contains(stderr.String(), "keeping registration") || strings.Contains(stderr.String(), "reconcile failed") {
+		t.Fatalf("stderr = %q, want neither keep-registration nor reconcile-failed", stderr.String())
+	}
+}
+
+// A reload timeout is not a success either: when the city never reports
+// ready, the command still fails and keeps the registration.
+func TestRegisterCityWithSupervisorReloadTimeoutStillRequiresReadiness(t *testing.T) {
+	gcHome := t.TempDir()
+	t.Setenv("GC_HOME", gcHome)
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	if err := os.MkdirAll(cityPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"bright-lights\"\n[session]\nstartup_timeout = \"20ms\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reloads := 0
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int { return 0 },
+		func(_, stderr io.Writer) int {
+			reloads++
+			_, _ = io.WriteString(stderr, "gc supervisor reload: reconcile did not finish before timeout\n")
+			return 1
+		},
+		func() int { return 4242 },
+		func(string) (bool, string, bool) { return false, "", true },
+		20*time.Millisecond,
+		time.Millisecond,
+	)
+
+	var stdout, stderr bytes.Buffer
+	code := registerCityWithSupervisor(cityPath, &stdout, &stderr, "gc register", true)
+	if code != 1 {
+		t.Fatalf("registerCityWithSupervisor code = %d, want 1 (the city never became ready)\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "keeping registration") {
+		t.Fatalf("stderr = %q, want keep-registration message", stderr.String())
+	}
+	if reloads != 1 {
+		t.Fatalf("reloadSupervisorHook called %d times, want 1", reloads)
+	}
+}
+
+// reloadSupervisorForCityStart classifies the hook's exit code together with
+// its stderr: only a whole-line timeout report means the reconcile was
+// queued, everything else keeps the fatal handling.
+func TestReloadSupervisorForCityStartClassifiesOutcome(t *testing.T) {
+	cases := []struct {
+		name   string
+		exit   int
+		output string
+		want   cityStartReload
+	}{
+		{name: "acked on exit zero", exit: 0, output: "", want: cityStartReloadAcked},
+		{name: "pending after an unrelated line", exit: 1, output: "gc supervisor: reload: write-auth keys reloaded: no change\ngc supervisor reload: reconcile did not finish before timeout\n", want: cityStartReloadPending},
+		{name: "pending with surrounding whitespace", exit: 1, output: "  gc supervisor reload: reconcile did not finish before timeout \n", want: cityStartReloadPending},
+		{name: "failed on busy", exit: 1, output: "gc supervisor reload: reconcile queue is busy; try again shortly\n", want: cityStartReloadFailed},
+		{name: "failed on not responding", exit: 1, output: "gc supervisor reload: supervisor not responding (may be shutting down); try 'gc supervisor start'\n", want: cityStartReloadFailed},
+		{name: "failed with no output", exit: 1, output: "", want: cityStartReloadFailed},
+		{name: "failed on a line that only contains the timeout text", exit: 1, output: "warning: gc supervisor reload: reconcile did not finish before timeout\n", want: cityStartReloadFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			oldReload := reloadSupervisorHook
+			reloadSupervisorHook = func(stdout, stderr io.Writer) int {
+				fmt.Fprint(stdout, "reload stdout\n") //nolint:errcheck // test fake
+				fmt.Fprint(stderr, tc.output)         //nolint:errcheck // test fake
+				return tc.exit
+			}
+			t.Cleanup(func() { reloadSupervisorHook = oldReload })
+
+			var stdout, stderr bytes.Buffer
+			if got := reloadSupervisorForCityStart(&stdout, &stderr); got != tc.want {
+				t.Fatalf("reloadSupervisorForCityStart() = %v, want %v", got, tc.want)
+			}
+			if !strings.Contains(stdout.String(), "reload stdout") {
+				t.Fatalf("stdout = %q, want the hook's stdout forwarded", stdout.String())
+			}
+			if tc.output != "" && !strings.Contains(stderr.String(), tc.output) {
+				t.Fatalf("stderr = %q, want the hook's stderr forwarded", stderr.String())
+			}
+			// A caller that discards stderr must not panic the classifier.
+			_ = reloadSupervisorForCityStart(&stdout, nil)
+		})
+	}
+}
+
 func TestRegisterCityWithSupervisorFailsFastWhenSupervisorStopsDuringWait(t *testing.T) {
 	gcHome := t.TempDir()
 	t.Setenv("GC_HOME", gcHome)
@@ -3572,5 +3714,48 @@ func TestSessionStartAwaitsSupervisor(t *testing.T) {
 				t.Fatalf("socket dials = %d, want 0", dials.Load())
 			}
 		})
+	}
+}
+
+// Issue #5333: a supervisor reload that times out waiting for the reconcile
+// acknowledgement reached the supervisor; registration must fall through to
+// the readiness wait instead of failing before it.
+func TestRegisterCityWithSupervisorTreatsReloadTimeoutAsAsyncStart(t *testing.T) {
+	gcHome := t.TempDir()
+	t.Setenv("GC_HOME", gcHome)
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	if err := os.MkdirAll(cityPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"bright-lights\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int { return 0 },
+		func(_, stderr io.Writer) int {
+			_, _ = io.WriteString(stderr, "gc supervisor reload: reconcile did not finish before timeout\n")
+			return 1
+		},
+		func() int { return 4242 },
+		func(string) (bool, string, bool) { return true, "running", true },
+		time.Second,
+		time.Millisecond,
+	)
+	waitCalled := false
+	waitForSupervisorCityHook = func(_ string, _ bool, _ time.Duration, _ io.Writer) error {
+		waitCalled = true
+		return nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := registerCityWithSupervisor(cityPath, &stdout, &stderr, "gc register", false)
+	if code != 0 {
+		t.Fatalf("registerCityWithSupervisor code = %d, want 0 (reload timeout is an async reconcile, city became ready)\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	if !waitCalled {
+		t.Fatalf("readiness wait was not reached after reload timeout\nstderr: %s", stderr.String())
 	}
 }
