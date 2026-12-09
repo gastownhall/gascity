@@ -433,9 +433,10 @@ type infraMigrationReport struct {
 	ServedProvider string
 	ServedNotePath string
 	// Snapshots carries the binding-corrupt evidence: the complete binding
-	// snapshots the operator can restore from, read when the damage was
-	// found. It travels on the report for the same reason Stranded does.
-	Snapshots *infraBindingSnapshots
+	// snapshots the operator can restore from, per directory, read when the
+	// damage was found. It travels on the report for the same reason
+	// Stranded does.
+	Snapshots []infraBindingSnapshotDir
 	// Cleared carries the cleared note on the genesis-blocked refusal of a
 	// revert to the work binding after the work store was cleared: the city
 	// would start with no infrastructure state, and the refusal names the
@@ -697,7 +698,7 @@ func infraMigrationOperatorAdvice(report infraMigrationReport, logPrefix string)
 		// A complete sentence of its own: neither canned tail applies, because
 		// the binding is the only copy of what it holds and the remedy is a
 		// restore of it, never a revert away from it.
-		return infraBindingCorruptAdvice(report, logPrefix)
+		return infraBindingCorruptAdvice(report, logPrefix, "the city is not started")
 	case infraMigrationIdentityMismatch:
 		situation = fmt.Sprintf("%s: binding %q (%s) belongs to a different work store than this city does: %v. Serving it would hand this city the sessions, messages and workflows of another work store. Restore the work store the binding was converged from, or archive %s and start fresh.",
 			logPrefix, report.Target.Binding, report.Target.MarkerPath(), report.Fault, report.Target.Root)

@@ -14,9 +14,11 @@ import (
 
 // storageBindingIntegrityCheck runs the controller boot's page probe (PRAGMA
 // quick_check) over the split city's binding database, so an operator learns
-// the binding is damaged without starting the city. It opens only the binding
-// file, read-only, and so is registered outside doctor's store gate: it never
-// starts the work store's proxy or server.
+// the binding is damaged without starting the city. It reads the binding's
+// convergence state as the boot does first: only a converged (marked) binding
+// is probed, and a stale one is reported as the boot refuses it. It opens only
+// the binding's files, the database read-only, and so is registered outside
+// doctor's store gate: it never starts the work store's proxy or server.
 type storageBindingIntegrityCheck struct {
 	cfg      *config.City
 	cityPath string
@@ -45,11 +47,20 @@ func (c *storageBindingIntegrityCheck) Run(ctx *doctor.CheckContext) *doctor.Che
 	case !ok:
 		return okCheck(c.Name(), "not applicable: the city does not split its infrastructure classes onto a SQLite binding")
 	}
-	info, err := os.Stat(target.Database)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return okCheck(c.Name(), fmt.Sprintf("binding %q: no binding database yet at %s", target.Binding, target.Database))
+	switch state, err := readInfraConvergenceState(target); {
 	case err != nil:
+		return warnCheck(c.Name(), fmt.Sprintf("binding %q: could not check %s: %v", target.Binding, target.Database, err), "", nil)
+	case state == infraConvergenceAbsent:
+		return okCheck(c.Name(), fmt.Sprintf("binding %q has not converged (no marker at %s), so nothing is served from %s yet", target.Binding, target.MarkerPath(), target.Database))
+	case state == infraConvergenceStale:
+		result := errorCheck(c.Name(),
+			fmt.Sprintf("binding %q: %s claims convergence but %s, so the controller refuses to boot the city", target.Binding, target.MarkerPath(), infraStaleCause(target)),
+			"`"+infraStaleBindingRemedy(target)+"`", nil)
+		result.Severity = doctor.SeverityBlocking
+		return result
+	}
+	info, err := os.Stat(target.Database)
+	if err != nil {
 		return warnCheck(c.Name(), fmt.Sprintf("binding %q: could not check %s: %v", target.Binding, target.Database, err), "", nil)
 	}
 
@@ -72,8 +83,8 @@ func (c *storageBindingIntegrityCheck) Run(ctx *doctor.CheckContext) *doctor.Che
 		return okCheck(c.Name(), fmt.Sprintf("binding %q database %s passed PRAGMA quick_check (%d bytes in %s)", target.Binding, target.Database, info.Size(), elapsed))
 	case errors.Is(err, beads.ErrSQLiteCorrupt):
 		result := errorCheck(c.Name(),
-			infraMigrationOperatorAdvice(infraBindingCorruptReport(c.cityPath, target, err), "gc doctor"),
-			"`"+storageStopCommand+"`, then `"+snapshotRestoreCommand("<id>")+"`", nil)
+			infraBindingCorruptAdvice(infraBindingCorruptReport(c.cityPath, target, err), "gc doctor", "the controller refuses to boot the city"),
+			infraBindingRestoreHint(), nil)
 		result.Severity = doctor.SeverityBlocking
 		return result
 	default:

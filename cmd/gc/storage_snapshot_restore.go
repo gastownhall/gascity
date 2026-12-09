@@ -210,13 +210,7 @@ func putBackInfraRestoreRecord(target infraBindingTarget, prior []byte) error {
 
 // snapshotRestoreInstruction is the command that restores snapshot id from to.
 func snapshotRestoreInstruction(id, to string) string {
-	return snapshotRestoreCommand(id) + " --to " + to
-}
-
-// snapshotRestoreCommand is the command that restores binding snapshot id
-// from the default snapshot directory.
-func snapshotRestoreCommand(id string) string {
-	return "gc storage snapshot restore " + id + " --binding --" + storageFleetStoppedFlag
+	return "gc storage snapshot restore " + id + " --binding --" + storageFleetStoppedFlag + " --to " + to
 }
 
 // infraRestoreStaleCause says what an unfinished restore has done, for a

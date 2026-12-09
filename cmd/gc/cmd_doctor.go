@@ -502,7 +502,7 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	// Data checks.
 	if cfgErr == nil && cfg != nil {
 		register(doctor.NewBDSplitStoreCheck(cityPath))
-		// Opens only the binding file, never the work store, so no store gate.
+		// Reads only the binding's files, never the work store, so no store gate.
 		register(newStorageBindingIntegrityCheck(cfg, cityPath))
 		if storeOK {
 			registerCityStoreCheck(doctor.NewBeadsStoreCheck(cityPath, openStoreResultForCity(cityPath)))

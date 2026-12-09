@@ -1,13 +1,16 @@
 package main
 
 import (
+	"errors"
 	"io"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
+	"github.com/gastownhall/gascity/internal/events"
 )
 
 // runStorageBindingIntegrityDoctor runs `gc doctor --check
@@ -75,6 +78,9 @@ func TestDoctorBlocksOnACorruptBindingWithoutStartingTheWorkStore(t *testing.T) 
 			t.Errorf("storage-binding-integrity does not name %q:\n%s", want, report)
 		}
 	}
+	if strings.Contains(result.Message, "the city is not started") {
+		t.Errorf("storage-binding-integrity says the city is not started, which is the boot's refusal; doctor also checks a running city:\n%s", result.Message)
+	}
 	if !doctor.ProxiedStoreNotRunning(request.CityPath) {
 		t.Error("the work-store proxy is running after doctor checked the binding")
 	}
@@ -82,9 +88,9 @@ func TestDoctorBlocksOnACorruptBindingWithoutStartingTheWorkStore(t *testing.T) 
 
 // TestStorageBindingIntegrityStaysQuietWhereItDoesNotApply walks the legs
 // that must never alarm: a city with no split at all, and a split city whose
-// binding database has not been created yet (the state an unconverged city is
-// in — the boot gate has its own refusal for that, and creating the file here
-// would answer the check's own question).
+// binding has not converged (no marker, and no binding database yet: the
+// state an unconverged city is in — the boot gate has its own refusal for
+// that, and creating the file here would answer the check's own question).
 func TestStorageBindingIntegrityStaysQuietWhereItDoesNotApply(t *testing.T) {
 	// No split: every class on the work binding.
 	cityPath := t.TempDir()
@@ -93,11 +99,79 @@ func TestStorageBindingIntegrityStaysQuietWhereItDoesNotApply(t *testing.T) {
 		t.Fatalf("an unsplit city reported %+v; want OK not applicable", res)
 	}
 
-	// A split city with no binding database yet.
+	// A split city whose binding has not converged.
 	split, _, _ := preflightReadyCity(t, 0)
+	probed := countInfraBindingQuickChecks(t)
 	res = newStorageBindingIntegrityCheck(split.Cfg, split.CityPath).Run(&doctor.CheckContext{CityPath: split.CityPath})
-	if res.Status != doctor.StatusOK || !strings.Contains(res.Message, "no binding database yet") {
-		t.Fatalf("a bindingless split city reported %+v; want OK naming the absence", res)
+	if res.Status != doctor.StatusOK || !strings.Contains(res.Message, "has not converged") {
+		t.Fatalf("an unconverged split city reported %+v; want OK naming the absence", res)
+	}
+	if len(*probed) != 0 {
+		t.Errorf("quick_check ran on %v over an unconverged binding", *probed)
+	}
+}
+
+// TestStorageBindingIntegrityReportsAStaleBindingAsTheBootRefusesIt: a marked
+// binding whose database is gone, or whose re-copy has not finished, is
+// stale, and the controller's boot refuses it. The doctor check reports it as
+// a blocking error naming the same cause and the same remedy as that refusal,
+// without probing the database.
+func TestStorageBindingIntegrityReportsAStaleBindingAsTheBootRefusesIt(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stale func(t *testing.T, target infraBindingTarget)
+	}{
+		{name: "database gone", stale: func(t *testing.T, target infraBindingTarget) {
+			for _, path := range []string{target.Database, target.Database + "-wal", target.Database + "-shm"} {
+				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+			}
+		}},
+		{name: "re-copy unfinished", stale: func(t *testing.T, target infraBindingTarget) {
+			if err := os.WriteFile(target.RecopyRecordPath(), []byte("re-copy in progress\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request, target := convergedSplitCity(t)
+			tc.stale(t, target)
+			if state, err := readInfraConvergenceState(target); err != nil || state != infraConvergenceStale {
+				t.Fatalf("precondition: binding state %v (%v), want stale", state, err)
+			}
+			cause, remedy := infraStaleCause(target), infraStaleBindingRemedy(target)
+			probed := countInfraBindingQuickChecks(t)
+
+			result := newStorageBindingIntegrityCheck(request.Cfg, request.CityPath).Run(&doctor.CheckContext{CityPath: request.CityPath})
+
+			if result.Status != doctor.StatusError || result.Severity != doctor.SeverityBlocking {
+				t.Errorf("storage-binding-integrity = status %v severity %v over a stale binding, want a blocking error: %s", result.Status, result.Severity, result.Message)
+			}
+			if !strings.Contains(result.Message, cause) {
+				t.Errorf("storage-binding-integrity does not name the stale cause %q:\n%s", cause, result.Message)
+			}
+			if !strings.Contains(result.FixHint, remedy) {
+				t.Errorf("storage-binding-integrity's hint %q does not name the remedy %q", result.FixHint, remedy)
+			}
+			if len(*probed) != 0 {
+				t.Errorf("quick_check ran on %v over a stale binding", *probed)
+			}
+
+			routes, err := controllerStorageBootGate(request.CityPath, request.Cfg, "gc start", events.NewFake(), io.Discard)
+			if routes != nil {
+				_ = routes.close()
+				t.Fatal("the controller gate served the stale binding")
+			}
+			if err == nil {
+				t.Fatal("precondition: the controller gate accepted the stale binding the doctor check reports")
+			}
+			for _, want := range []string{cause, remedy} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the boot's refusal does not name %q, which the doctor check reports:\n%v", want, err)
+				}
+			}
+		})
 	}
 }
 

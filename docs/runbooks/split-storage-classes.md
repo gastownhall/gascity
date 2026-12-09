@@ -2266,16 +2266,21 @@ proven-copy manifest.
   in proportion to the database's size; the boot logs one line with the size,
   the verdict and how long it took. A database with damaged pages is refused
   as `binding-corrupt` (a `storage.binding.unconverged` event): the refusal
-  names the database, what SQLite found, the newest snapshots and the restore
-  command (see "Restoring the binding"), and `gc start` fails at once instead
+  names the database and what SQLite found, and lists the newest complete
+  snapshots in `.gc/snapshots` and in the `binding-snapshot` order's
+  `binding-archive`, each as the restore command that takes it, `--to`
+  included (see "Restoring the binding"). `gc start` fails at once instead
   of waiting out `[daemon].start_ready_timeout`. `gc` commands and the
   periodic recheck do not run this probe.
 
 `gc doctor`'s `storage-binding-integrity` check runs the same probe without
-starting anything: it opens only the binding file, read-only, so it works on a
-stopped city and never starts the work store's proxy. It passes naming the
-database, size and duration, and reports damage as a blocking error with the
-restore command.
+starting anything: it reads only the binding's files, the database read-only,
+so it works on a stopped city and never starts the work store's proxy. Like
+the boot, it probes only a converged binding. It passes naming the database,
+size and duration, and reports damage as a blocking error with the same
+snapshot list. A stale binding, whose marker is present but whose database is
+gone or whose re-copy or restore has not finished, is a blocking error too,
+naming the command that repairs it, because the boot refuses it.
 
 The manifest also records which rules decided what counts as infrastructure
 when the copy ran, and every later check classifies the work store by those

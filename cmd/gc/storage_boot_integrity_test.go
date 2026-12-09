@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/storebinding"
 )
@@ -106,6 +108,166 @@ func TestControllerStorageBootGateRefusesCorruptBinding(t *testing.T) {
 	}
 	if payload.Database != target.Database {
 		t.Errorf("recorded database %q, want %q", payload.Database, target.Database)
+	}
+}
+
+// writeBindingSnapshotDirs makes a snapshot directory in dir for each id:
+// complete ones with a manifest, interrupted ones without, which is all
+// snapshotIDs reads to tell them apart.
+func writeBindingSnapshotDirs(t *testing.T, dir string, complete, interrupted []string) {
+	t.Helper()
+	for _, id := range append(slices.Clone(complete), interrupted...) {
+		if err := os.MkdirAll(filepath.Join(dir, id), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range complete {
+		if err := os.WriteFile(filepath.Join(dir, id, storageSnapshotManifestName), []byte("{}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// bindingRestoreCommand is the restore command an operator runs for binding
+// snapshot id in dir, spelled out so the tests pin what the refusal prints.
+func bindingRestoreCommand(id, dir string) string {
+	return "gc storage snapshot restore " + id + " --binding --fleet-stopped --to " + dir
+}
+
+// TestCorruptBindingRefusalNamesTheBindingSnapshotOrdersSnapshots is #9231's
+// restore pointer in the default configuration: the only binding backups are
+// the core binding-snapshot order's, in
+// <city>/.gc/runtime/packs/core/binding-archive, and both the boot's refusal
+// and the doctor check name the newest of them as the restore command that
+// carries that directory's --to. An interrupted snapshot there is not offered.
+func TestCorruptBindingRefusalNamesTheBindingSnapshotOrdersSnapshots(t *testing.T) {
+	request, _ := corruptConvergedSplitCity(t)
+	archive := filepath.Join(request.CityPath, ".gc", "runtime", "packs", "core", "binding-archive")
+	const newest, older, interrupted = "20261208T060000Z", "20261208T000000Z", "20261208T120000Z"
+	writeBindingSnapshotDirs(t, archive, []string{older, newest}, []string{interrupted})
+
+	routes, err := controllerStorageBootGate(request.CityPath, request.Cfg, "gc start", events.NewFake(), io.Discard)
+	if routes != nil {
+		_ = routes.close()
+		t.Fatal("the controller gate opened routes over a corrupt binding")
+	}
+	if err == nil {
+		t.Fatal("the controller gate accepted the corrupt binding")
+	}
+	doctorResult := newStorageBindingIntegrityCheck(request.Cfg, request.CityPath).Run(&doctor.CheckContext{CityPath: request.CityPath})
+	if doctorResult.Status != doctor.StatusError {
+		t.Fatalf("storage-binding-integrity = %v over the corrupt binding: %s", doctorResult.Status, doctorResult.Message)
+	}
+
+	for surface, text := range map[string]string{"the boot's refusal": err.Error(), "the doctor check": doctorResult.Message} {
+		newestAt := strings.Index(text, bindingRestoreCommand(newest, archive))
+		olderAt := strings.Index(text, bindingRestoreCommand(older, archive))
+		if newestAt < 0 || olderAt < 0 {
+			t.Errorf("%s does not name the order's snapshots as their restore commands with --to %s:\n%s", surface, archive, text)
+		} else if newestAt > olderAt {
+			t.Errorf("%s names %s before the newer %s:\n%s", surface, older, newest, text)
+		}
+		if strings.Contains(text, interrupted) {
+			t.Errorf("%s offers the interrupted snapshot %s:\n%s", surface, interrupted, text)
+		}
+		if want := storageSnapshotDefaultDir(request.CityPath) + " holds no complete snapshot"; !strings.Contains(text, want) {
+			t.Errorf("%s does not say %q:\n%s", surface, want, text)
+		}
+	}
+}
+
+// TestBindingCorruptAdviceNamesEachDirectorysNewestSnapshots: the
+// binding-corrupt advice lists the default snapshot directory and the
+// binding-snapshot order's binding-archive, each by its newest complete
+// snapshots, newest first and at most infraBindingSnapshotsNamed, every one as
+// the restore command that carries its own --to. Interrupted snapshots are
+// never offered, and a directory that cannot be listed says so.
+func TestBindingCorruptAdviceNamesEachDirectorysNewestSnapshots(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// setup fills the city's two snapshot directories.
+		setup func(t *testing.T, defaultDir, archive string)
+		// named holds, per directory, the ids the advice must name, newest
+		// first; omitted the ids it must not.
+		named   map[string][]string
+		omitted []string
+		// says is a sentence the advice must carry, with {default} and
+		// {archive} standing for the two directories.
+		says []string
+	}{
+		{
+			name: "the default directory's newest, capped",
+			setup: func(t *testing.T, defaultDir, _ string) {
+				writeBindingSnapshotDirs(t, defaultDir,
+					[]string{"20260101T000000Z", "20260102T000000Z", "20260103T000000Z", "20260103T000000Z-2"},
+					[]string{"20260104T000000Z"})
+			},
+			named:   map[string][]string{"default": {"20260103T000000Z-2", "20260103T000000Z", "20260102T000000Z"}},
+			omitted: []string{"20260101T000000Z", "20260104T000000Z"},
+			says:    []string{"{archive} holds no complete snapshot"},
+		},
+		{
+			name: "both directories",
+			setup: func(t *testing.T, defaultDir, archive string) {
+				writeBindingSnapshotDirs(t, defaultDir, []string{"20261201T000000Z"}, nil)
+				writeBindingSnapshotDirs(t, archive, []string{"20261208T000000Z", "20261208T060000Z"}, nil)
+			},
+			named: map[string][]string{
+				"default": {"20261201T000000Z"},
+				"archive": {"20261208T060000Z", "20261208T000000Z"},
+			},
+		},
+		{
+			name: "a directory that cannot be listed",
+			setup: func(t *testing.T, defaultDir, archive string) {
+				if err := os.MkdirAll(filepath.Dir(defaultDir), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(defaultDir, []byte("not a directory\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				writeBindingSnapshotDirs(t, archive, []string{"20261208T060000Z"}, nil)
+			},
+			named: map[string][]string{"archive": {"20261208T060000Z"}},
+			says:  []string{"the snapshots in {default} could not be listed"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			dirs := map[string]string{
+				"default": filepath.Join(cityPath, ".gc", "snapshots"),
+				"archive": filepath.Join(cityPath, ".gc", "runtime", "packs", "core", "binding-archive"),
+			}
+			tc.setup(t, dirs["default"], dirs["archive"])
+			target := infraBindingTarget{Binding: "infra", Database: filepath.Join(cityPath, "store", "beads.db")}
+
+			advice := infraMigrationOperatorAdvice(infraBindingCorruptReport(cityPath, target, beads.ErrSQLiteCorrupt), "gc start")
+
+			for dir, ids := range tc.named {
+				last := -1
+				for _, id := range ids {
+					at := strings.Index(advice, bindingRestoreCommand(id, dirs[dir]))
+					switch {
+					case at < 0:
+						t.Errorf("the advice does not name %s as %q:\n%s", id, bindingRestoreCommand(id, dirs[dir]), advice)
+					case at < last:
+						t.Errorf("the advice names %s out of newest-first order:\n%s", id, advice)
+					}
+					last = at
+				}
+			}
+			for _, id := range tc.omitted {
+				if strings.Contains(advice, id) {
+					t.Errorf("the advice names %s:\n%s", id, advice)
+				}
+			}
+			for _, says := range tc.says {
+				want := strings.NewReplacer("{default}", dirs["default"], "{archive}", dirs["archive"]).Replace(says)
+				if !strings.Contains(advice, want) {
+					t.Errorf("the advice does not say %q:\n%s", want, advice)
+				}
+			}
+		})
 	}
 }
 
