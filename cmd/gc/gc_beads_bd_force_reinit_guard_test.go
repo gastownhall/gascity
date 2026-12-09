@@ -2051,3 +2051,21 @@ func TestGcBeadsBdInitRetriesUndeterminedEmptinessThenInitializesPlainly(t *test
 		t.Fatalf("metadata.json.gc-init-stub left behind after a successful plain init (stat err = %v)", err)
 	}
 }
+
+// TestGcBeadsBdServerInitArgvNeverCarriesForce pins the first requested
+// outcome of gastownhall/gascity#6631 statically: the two helpers through
+// which op_init issues every server-mode bd init build a plain argv, so no
+// path through them can reach bd's destructive `--force` (--reinit-local)
+// preflight. A store op_init cannot prove empty is refused instead (see
+// TestGcBeadsBdInitFailsClosedWhenBdTableCountIsUndetermined).
+func TestGcBeadsBdServerInitArgvNeverCarriesForce(t *testing.T) {
+	src := readGCBeadsBdScript(t)
+	for _, name := range []string{"run_bd_init_pinned", "run_bd_init_pinned_over_verified_empty"} {
+		body := extractShellFunction(t, src, name)
+		for _, flag := range []string{"--force", "--reinit-local"} {
+			if strings.Contains(body, flag) {
+				t.Errorf("%s can pass %s to bd init:\n%s", name, flag, body)
+			}
+		}
+	}
+}
