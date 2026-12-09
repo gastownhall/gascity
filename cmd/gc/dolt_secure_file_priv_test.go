@@ -178,11 +178,15 @@ func resolvedTempDir(t *testing.T) string {
 	return dir
 }
 
-// fakeManagedDoltDirOwner is the owner and group fakeManagedDoltOwners makes
-// one directory report.
+// fakeManagedDoltDirOwner is the owner, group and POSIX ACL
+// fakeManagedDoltOwners makes one directory report.
 type fakeManagedDoltDirOwner struct {
 	ownedByUser bool
 	gid         int
+	// acl makes the directory carry a POSIX access ACL; aclErr makes the ACL
+	// check fail instead.
+	acl    bool
+	aclErr error
 }
 
 // fakeManagedDoltForeignGID is the group fakeManagedDoltOwners reports for a
@@ -191,18 +195,23 @@ const fakeManagedDoltForeignGID = 4100
 
 // fakeManagedDoltOwners makes the ancestor walk see exactly the ownership a
 // test sets up. Directories named (by base name) in owners report the current
-// user or another one, and the given gid; gc's own confinement directories
-// report their real owner; every other directory reports another user. The
-// user-private-group lookup returns privateGID, or fails with noPrivateGID.
+// user or another one, and the given gid and ACL; gc's own confinement
+// directories report their real owner; every other directory reports another
+// user and no ACL. The user-private-group lookup returns privateGID, or fails
+// with noPrivateGID.
 //
 // Without it the walk would stop at the test temp root, which is private to
 // this user, before it reached the directories under test.
 func fakeManagedDoltOwners(t *testing.T, owners map[string]fakeManagedDoltDirOwner, privateGID int, noPrivateGID error) {
 	t.Helper()
-	origUID, origGID, origPrivate := managedDoltSecureFileOwnerUID, managedDoltSecureFileOwnerGID, managedDoltSecureFileUserPrivateGroup
+	origUID, origGID, origPrivate, origACL := managedDoltSecureFileOwnerUID, managedDoltSecureFileOwnerGID, managedDoltSecureFileUserPrivateGroup, managedDoltSecureFileHasAccessACL
 	t.Cleanup(func() {
-		managedDoltSecureFileOwnerUID, managedDoltSecureFileOwnerGID, managedDoltSecureFileUserPrivateGroup = origUID, origGID, origPrivate
+		managedDoltSecureFileOwnerUID, managedDoltSecureFileOwnerGID, managedDoltSecureFileUserPrivateGroup, managedDoltSecureFileHasAccessACL = origUID, origGID, origPrivate, origACL
 	})
+	managedDoltSecureFileHasAccessACL = func(path string) (bool, error) {
+		owner := owners[filepath.Base(path)]
+		return owner.acl, owner.aclErr
+	}
 	foreignUID := func() int { return managedDoltSecureFileCurrentUID() + 1 }
 	managedDoltSecureFileOwnerUID = func(info os.FileInfo) (int, bool) {
 		if owner, ok := owners[info.Name()]; ok {
@@ -290,16 +299,20 @@ func TestWriteManagedDoltConfigFileRefusesGroupWritableAncestor(t *testing.T) {
 // user-private-group exception: Ubuntu's umask 002 makes every directory a
 // user creates 0775 in the user's own single-member group, and such a
 // directory (or a 0750 home in that group) keeps every other user out just as
-// a 0755 (or 0700) one does. Group write from any other group still refuses.
+// a 0755 (or 0700) one does. Group write from any other group still refuses,
+// and so does a directory with a POSIX ACL, or one gc cannot check for an ACL:
+// there the group bits are the ACL mask, which can cover other users too.
 func TestWriteManagedDoltConfigFileUserPrivateGroupAncestors(t *testing.T) {
 	const privateGID = 4242
 	noPrivateGroup := errors.New("uid 4242 has no entry in /etc/passwd")
+	aclUnreadable := errors.New("read system.posix_acl_access: input/output error")
 	type fixtureDir struct {
 		name  string
 		mode  os.FileMode
 		owner fakeManagedDoltDirOwner
 	}
 	userPrivate := fakeManagedDoltDirOwner{ownedByUser: true, gid: privateGID}
+	userPrivateWithACL := fakeManagedDoltDirOwner{ownedByUser: true, gid: privateGID, acl: true}
 	tests := []struct {
 		name         string
 		dirs         []fixtureDir // from the top down, below a non-private base
@@ -367,6 +380,30 @@ func TestWriteManagedDoltConfigFileUserPrivateGroupAncestors(t *testing.T) {
 				{name: "shared", mode: 0o777, owner: fakeManagedDoltDirOwner{gid: fakeManagedDoltForeignGID}},
 			},
 			refusedAt: "shared",
+		},
+		{
+			name:        "user's 0775 directory in its user-private group carrying a POSIX ACL is refused",
+			dirs:        []fixtureDir{{name: "projects", mode: 0o775, owner: userPrivateWithACL}},
+			refusedAt:   "projects",
+			wantInError: "its group (gid 4242) is your user-private group, but it carries a POSIX ACL",
+		},
+		{
+			name:        "user's 0775 directory in its user-private group that gc cannot check for an ACL is refused",
+			dirs:        []fixtureDir{{name: "projects", mode: 0o775, owner: fakeManagedDoltDirOwner{ownedByUser: true, gid: privateGID, aclErr: aclUnreadable}}},
+			refusedAt:   "projects",
+			wantInError: "its group (gid 4242) is your user-private group, but gc could not check it for a POSIX ACL: " + aclUnreadable.Error(),
+		},
+		{
+			name: "0750 home in the user-private group carrying a POSIX ACL is not private",
+			dirs: []fixtureDir{
+				{name: "home", mode: 0o750, owner: userPrivateWithACL},
+				{name: "shared", mode: 0o777, owner: fakeManagedDoltDirOwner{gid: fakeManagedDoltForeignGID}},
+			},
+			refusedAt: "shared",
+		},
+		{
+			name: "0750 home in the user-private group carrying a POSIX ACL is not itself refused",
+			dirs: []fixtureDir{{name: "home", mode: 0o750, owner: userPrivateWithACL}},
 		},
 	}
 	for _, tc := range tests {

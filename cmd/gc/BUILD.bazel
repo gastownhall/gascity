@@ -251,6 +251,8 @@ go_library(
         "dolt_runtime_publication.go",
         "dolt_scope_watchdog.go",
         "dolt_secure_file_priv.go",
+        "dolt_secure_file_priv_acl_linux.go",
+        "dolt_secure_file_priv_acl_other.go",
         "dolt_secure_file_priv_unix.go",
         "dolt_secure_file_priv_windows.go",
         "dolt_sql_health.go",
@@ -1084,6 +1086,7 @@ go_test(
         "dolt_runtime_test_helpers_test.go",
         "dolt_scope_watchdog_sweep_test.go",
         "dolt_scope_watchdog_test.go",
+        "dolt_secure_file_priv_acl_linux_test.go",
         "dolt_secure_file_priv_real_dolt_test.go",
         "dolt_secure_file_priv_shell_test.go",
         "dolt_secure_file_priv_test.go",
@@ -1682,9 +1685,11 @@ go_test(
     ] + select({
         "@rules_go//go/platform:android": [
             "//internal/pathdurability",
+            "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:linux": [
             "//internal/pathdurability",
+            "@org_golang_x_sys//unix",
         ],
         "//conditions:default": [],
     }),

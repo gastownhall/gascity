@@ -126,21 +126,72 @@ func nonPrivateTempDir(t *testing.T) string {
 	return dir
 }
 
+// The harness's getfattr, in place of the attr package's getfattr, which the
+// shell walk asks whether the user's directory carries a POSIX access ACL.
+// Each answers the same for every path, as getfattr -h -n
+// system.posix_acl_access -- <path> would.
+const (
+	// shellGetfattrNoACL answers as getfattr does for a directory without an
+	// access ACL.
+	shellGetfattrNoACL = `getfattr() { for last; do :; done; printf '%s: system.posix_acl_access: No such attribute\n' "$last" >&2; return 1; }`
+	// shellGetfattrACL answers as getfattr does for a directory with one.
+	shellGetfattrACL = `getfattr() { for last; do :; done; printf '# file: %s\nsystem.posix_acl_access=0sAgAAAAEABwD/////AgAHAP7/AAAEAAcA/////xAABwD/////IAAFAP////8=\n' "$last"; }`
+	// shellGetfattrUnsupported answers as getfattr does on a filesystem
+	// without POSIX ACL support, where GNU ls prints no "+" either.
+	shellGetfattrUnsupported = `getfattr() { for last; do :; done; printf '%s: system.posix_acl_access: Operation not supported\n' "$last" >&2; return 1; }`
+	// shellGetfattrMissing answers as the shell does where no getfattr is
+	// installed.
+	shellGetfattrMissing = `getfattr() { echo 'sh: 1: getfattr: not found' >&2; return 127; }`
+	// shellGetfattrHost defines no getfattr: the harness runs the one PATH
+	// finds, if any.
+	shellGetfattrHost = ""
+)
+
+// shellACLMark is what the harness's ls -l prints after the mode bits of the
+// user's directory, where ls marks an ACL with a "+".
+type shellACLMark int
+
+const (
+	// shellACLMarkAsLs keeps the mode string as ls prints it.
+	shellACLMarkAsLs shellACLMark = iota
+	// shellACLMarkAdded appends a "+", whether or not the directory carries an
+	// ACL.
+	shellACLMarkAdded
+	// shellACLMarkHidden drops the "+", as BusyBox ls marks no ACL.
+	shellACLMarkHidden
+)
+
 // shellOwnedOnlySetup makes the shell harness report every directory as
 // another user's except own, which keeps its real owner (this user); modes and
 // groups stay real. The account-database lookup reports privateGID as the
-// user's private group, or none when it is negative. It is the shell twin of
+// user's private group, or none when it is negative, and getfattr reports that
+// no directory carries a POSIX access ACL. It is the shell twin of
 // fakeManagedDoltOwners: without it the walk would stop at the private test
 // temp roots above own.
 func shellOwnedOnlySetup(own string, privateGID int) string {
+	return shellOwnedOnlySetupACL(own, privateGID, shellACLMarkAsLs, shellGetfattrNoACL)
+}
+
+// shellOwnedOnlySetupACL is shellOwnedOnlySetup where ls -l prints own's ACL
+// mark as mark says, and getfattr is the shell function getfattr defines (one
+// of the shellGetfattr answers).
+func shellOwnedOnlySetupACL(own string, privateGID int, mark shellACLMark, getfattr string) string {
 	lookup := "managed_dolt_user_private_gid() { :; }"
 	if privateGID >= 0 {
 		lookup = fmt.Sprintf("managed_dolt_user_private_gid() { echo %d; }", privateGID)
 	}
+	markOwn := ""
+	switch mark {
+	case shellACLMarkAdded:
+		markOwn = `if (path == own) mode = mode "+"; `
+	case shellACLMarkHidden:
+		markOwn = `if (path == own) sub(/\+$/, "", mode); `
+	}
 	return fmt.Sprintf(`managed_dolt_dir_stat() {
-    LC_ALL=C ls -ldn -- "$1" | awk -v path="$1" -v own=%s 'NR == 1 { print $1, (path == own ? $3 : 4294967294), $4 }'
+    LC_ALL=C ls -ldn -- "$1" | awk -v path="$1" -v own=%s 'NR == 1 { mode = $1; %sprint mode, (path == own ? $3 : 4294967294), $4 }'
 }
-%s`, shellquote.Quote(own), lookup)
+%s
+%s`, shellquote.Quote(own), markOwn, lookup, getfattr)
 }
 
 func fileGroupForTest(t *testing.T, path string) int {
@@ -207,7 +258,11 @@ func TestGcBeadsBdShellConfigWriterAcceptsLooseAncestorBelowPrivateDir(t *testin
 // TestGcBeadsBdShellConfigWriterUserPrivateGroupAncestor pins the shell
 // twin of the user-private-group exception. The directory under test keeps its
 // real owner (this user) and group; the account-database lookup reports that
-// group, or another one, as the user's private group.
+// group, or another one, as the user's private group. The exception also needs
+// getfattr to report that the directory carries no POSIX access ACL: a "+"
+// after the mode bits (ls -l's mark for an ACL), an ACL that getfattr reads
+// although ls marks none (BusyBox ls), or a getfattr that cannot tell (missing,
+// or a filesystem without POSIX ACLs) takes the exception away.
 func TestGcBeadsBdShellConfigWriterUserPrivateGroupAncestor(t *testing.T) {
 	t.Run("0775 directory", func(t *testing.T) {
 		projects := filepath.Join(nonPrivateTempDir(t), "projects")
@@ -222,8 +277,39 @@ func TestGcBeadsBdShellConfigWriterUserPrivateGroupAncestor(t *testing.T) {
 			t.Fatalf("refusal does not say why the group is not the user's own:\n%s", out)
 		}
 
+		aclNote := fmt.Sprintf("its group (gid %d) is your user-private group, but it carries a POSIX ACL", gid)
+		uncheckedNote := fmt.Sprintf("its group (gid %d) is your user-private group, but gc-beads-bd could not check it for a POSIX ACL", gid)
+		for _, tc := range []struct {
+			name     string
+			mark     shellACLMark
+			getfattr string
+			note     string
+		}{
+			{name: "ls marks an ACL", mark: shellACLMarkAdded, getfattr: shellGetfattrNoACL, note: aclNote},
+			{name: "getfattr reads an ACL that ls does not mark", mark: shellACLMarkHidden, getfattr: shellGetfattrACL, note: aclNote},
+			{name: "getfattr is missing", mark: shellACLMarkAsLs, getfattr: shellGetfattrMissing, note: uncheckedNote + ": sh: 1: getfattr: not found"},
+			{name: "the filesystem has no POSIX ACLs", mark: shellACLMarkAsLs, getfattr: shellGetfattrUnsupported, note: uncheckedNote + ": " + projects + ": system.posix_acl_access: Operation not supported"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				out, status := runShellConfigWriter(t, configFile, dataDir, shellOwnedOnlySetupACL(projects, gid, tc.mark, tc.getfattr))
+				wantShellConfigWriterRefusal(t, out, status, configFile, projects)
+				if !strings.Contains(out, tc.note) {
+					t.Fatalf("refusal does not say why the user-private-group exception does not apply (want %q):\n%s", tc.note, out)
+				}
+			})
+		}
+
 		out, status = runShellConfigWriter(t, configFile, dataDir, shellOwnedOnlySetup(projects, gid))
 		wantShellConfigWriterConfined(t, out, status, configFile)
+	})
+	t.Run("another user's 0775 directory in the user's private group", func(t *testing.T) {
+		base := nonPrivateTempDir(t)
+		projects := filepath.Join(base, "projects")
+		mkdirMode(t, projects, 0o775)
+		configFile := shellConfigFixture(t, projects)
+
+		out, status := runShellConfigWriter(t, configFile, filepath.Join(projects, "data"), shellOwnedOnlySetup(base, fileGroupForTest(t, projects)))
+		wantShellConfigWriterRefusal(t, out, status, configFile, projects)
 	})
 	t.Run("0750 home ends the walk", func(t *testing.T) {
 		home := filepath.Join(nonPrivateTempDir(t), "home")
@@ -234,12 +320,100 @@ func TestGcBeadsBdShellConfigWriterUserPrivateGroupAncestor(t *testing.T) {
 		configFile := shellConfigFixture(t, shared)
 		dataDir := filepath.Join(shared, "data")
 
-		out, status := runShellConfigWriter(t, configFile, dataDir, shellOwnedOnlySetup(home, gid+1))
-		wantShellConfigWriterRefusal(t, out, status, configFile, shared)
+		for _, tc := range []struct {
+			name  string
+			setup string
+		}{
+			{name: "not the user's private group", setup: shellOwnedOnlySetup(home, gid+1)},
+			{name: "ls marks an ACL", setup: shellOwnedOnlySetupACL(home, gid, shellACLMarkAdded, shellGetfattrNoACL)},
+			{name: "getfattr reads an ACL that ls does not mark", setup: shellOwnedOnlySetupACL(home, gid, shellACLMarkHidden, shellGetfattrACL)},
+			{name: "getfattr is missing", setup: shellOwnedOnlySetupACL(home, gid, shellACLMarkAsLs, shellGetfattrMissing)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				out, status := runShellConfigWriter(t, configFile, dataDir, tc.setup)
+				wantShellConfigWriterRefusal(t, out, status, configFile, shared)
+			})
+		}
 
-		out, status = runShellConfigWriter(t, configFile, dataDir, shellOwnedOnlySetup(home, gid))
+		out, status := runShellConfigWriter(t, configFile, dataDir, shellOwnedOnlySetup(home, gid))
 		wantShellConfigWriterConfined(t, out, status, configFile)
 	})
+}
+
+// TestManagedDoltDirAccessACLShellReadsGetfattr pins the shell twin of
+// fileHasAccessACL to getfattr -h -n system.posix_acl_access: an attribute it
+// prints is an access ACL, only its "No such attribute" means none, and every
+// other answer, a missing getfattr included, is the reason the walk cannot
+// tell.
+func TestManagedDoltDirAccessACLShellReadsGetfattr(t *testing.T) {
+	const dir = "/srv/city/projects"
+	for _, tc := range []struct {
+		name string
+		path string
+		// getfattr is the body of the getfattr stub, which runs only with the
+		// arguments the walk must pass.
+		getfattr string
+		want     string
+	}{
+		{
+			name:     "access ACL",
+			getfattr: `printf '# file: %s\nsystem.posix_acl_access=0sAgAAAA==\n' "$5"`,
+			want:     "present",
+		},
+		{
+			name:     "no such attribute",
+			getfattr: `printf '%s: system.posix_acl_access: No such attribute\n' "$5" >&2; return 1`,
+			want:     "none",
+		},
+		{
+			name:     "filesystem without POSIX ACLs",
+			getfattr: `printf '%s: system.posix_acl_access: Operation not supported\n' "$5" >&2; return 1`,
+			want:     "unknown: " + dir + ": system.posix_acl_access: Operation not supported",
+		},
+		{
+			name:     "permission denied",
+			getfattr: `printf '%s: system.posix_acl_access: Permission denied\n' "$5" >&2; return 1`,
+			want:     "unknown: " + dir + ": system.posix_acl_access: Permission denied",
+		},
+		{
+			name:     "path that contains the phrase",
+			path:     "/srv/No such attribute",
+			getfattr: `printf '%s: system.posix_acl_access: Operation not supported\n' "$5" >&2; return 1`,
+			want:     "unknown: /srv/No such attribute: system.posix_acl_access: Operation not supported",
+		},
+		{
+			name:     "getfattr is missing",
+			getfattr: `echo 'sh: 1: getfattr: not found' >&2; return 127`,
+			want:     "unknown: sh: 1: getfattr: not found",
+		},
+		{
+			name:     "silent failure",
+			getfattr: `return 1`,
+			want:     "unknown: getfattr failed without a message",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := tc.path
+			if path == "" {
+				path = dir
+			}
+			harness := gcBeadsBdPreludeForTest(t) + fmt.Sprintf(`
+getfattr() {
+    [ "$*" = %s ] || { echo "unexpected getfattr arguments: $*"; return 2; }
+    %s
+}
+printf 'acl: [%%s]\n' "$(managed_dolt_dir_access_acl %s)"
+`, shellquote.Quote("-h -n system.posix_acl_access -- "+path), tc.getfattr, shellquote.Quote(path))
+			harnessPath := filepath.Join(t.TempDir(), "dir-access-acl-harness.sh")
+			if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out := string(runShHarness(t, harnessPath, "managed_dolt_dir_access_acl", sanitizedBaseEnv()))
+			if line := "acl: [" + tc.want + "]\n"; !strings.Contains(out, line) {
+				t.Fatalf("managed_dolt_dir_access_acl output lacks %q:\n%s", line, out)
+			}
+		})
+	}
 }
 
 func TestGcBeadsBdShellConfigWriterRefusesSecureFileDirInsideSymlinkedDataDir(t *testing.T) {

@@ -208,10 +208,16 @@ migrated, gc refuses to start it too.
   member, that Debian, Ubuntu and Fedora create for each user together with
   umask 002. So the 0775 directories, and the 0750 home, of such a layout
   pass. gc reads that group from `/etc/passwd` and `/etc/group` only, so a
-  group defined in LDAP or sssd does not count. To clear an ancestor
-  refusal, remove group and other write from the named directory
-  (`chmod go-w <ancestor>`), or make a directory above it that you own
-  private (`chmod 700 <dir>`). For a directory shared with a team on
+  group defined in LDAP or sssd does not count. Group permission does not
+  count on a directory with a POSIX ACL either (`ls -l` prints a `+` after
+  its mode): its group bits are then the ACL mask, which can extend to other
+  users. Nor does it count where gc cannot read the ACL: on every system but
+  Linux, and on filesystems without POSIX ACL support. gc-beads-bd's shell
+  writer reads the ACL with `getfattr` from the attr package, so where
+  `getfattr` is not installed, group permission does not count there either.
+  To clear an ancestor refusal, remove group and other write from the named
+  directory (`chmod go-w <ancestor>`), or make a directory above it that you
+  own private (`chmod 700 <dir>`). For a directory shared with a team on
   purpose, set its sticky bit (`chmod +t <ancestor>`) instead: members keep
   write access, but can no longer rename entries they do not own. That
   protects the city only when you or root own the sticky directory, since
@@ -319,7 +325,8 @@ migrated, gc refuses to start it too.
   a private parent.) A running server picks it up at its next managed start,
   and that start fails closed when gc cannot verify the directories (see
   Upgrading Notes). gc-beads-bd's shell writer, which it uses when no gc
-  binary is available, applies the same checks (#9902).
+  binary is available, applies the same checks and reads POSIX ACLs with
+  `getfattr` (#9902).
 
 ### Known Issues
 

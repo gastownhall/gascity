@@ -1866,8 +1866,8 @@ managed_dolt_dir_stat() {
 
 # managed_dolt_mode_private succeeds when mode string $1 (ls -l form) lets no
 # user but the owner enter the directory: no search permission for other, and
-# none for group unless $2 is non-empty (the group is the owner's user-private
-# group).
+# none for group unless $2 is non-empty (the group permission counts as the
+# owner's own).
 managed_dolt_mode_private() {
     case $1 in
         ?????????[xt]*) return 1 ;;
@@ -1880,8 +1880,8 @@ managed_dolt_mode_private() {
 
 # managed_dolt_mode_loose succeeds when mode string $1 (ls -l form) lets another
 # user replace the directory's entries: no sticky bit, and writable by other,
-# or by group unless $2 is non-empty (the group is the owner's user-private
-# group).
+# or by group unless $2 is non-empty (the group permission counts as the
+# owner's own).
 managed_dolt_mode_loose() {
     case $1 in
         ?????????[tT]*) return 1 ;;
@@ -1893,16 +1893,45 @@ managed_dolt_mode_loose() {
     esac
 }
 
+# managed_dolt_dir_access_acl reports whether directory $1, not following a
+# final symlink, carries a POSIX access ACL (Linux's system.posix_acl_access),
+# read with getfattr from the attr package. It prints "none" only when getfattr
+# reports no such attribute, "present" when it reads one, and otherwise
+# "unknown: " and why it cannot tell: getfattr is missing, the filesystem does
+# not support POSIX ACLs, or getfattr fails another way. Twin of gc's
+# fileHasAccessACL.
+managed_dolt_dir_access_acl() {
+    local out
+    if out=$(LC_ALL=C getfattr -h -n system.posix_acl_access -- "$1" 2>&1); then
+        echo present
+        return 0
+    fi
+    case $out in
+        *': system.posix_acl_access: No such attribute') echo none ;;
+        *) printf 'unknown: %s\n' "${out:-getfattr failed without a message}" ;;
+    esac
+}
+
 # verify_managed_dolt_secure_file_ancestors dies when an ancestor of directory
 # $1 (absolute, symlinks resolved) lets another user replace the subtree that
 # holds it: one writable by others without the sticky bit. It walks from / down
 # and stops, accepted, at the first ancestor private to the current user (one it
 # owns that no other user can enter). Group permission counts as the user's own
-# on the user's directories in its user-private group, so the 0775 directories
-# and 0750 home of a user-private-group layout pass. Twin of gc's
-# verifyManagedDoltSecureFileAncestors; keep the two in step.
+# on the user's directories in its user-private group that carry no POSIX
+# access ACL, so the 0775 directories and 0750 home of a user-private-group
+# layout pass. Under an ACL the group permission bits are the ACL mask, the
+# most that any user or group the ACL names may get. Only getfattr's "no such
+# attribute" shows that a directory has no ACL (managed_dolt_dir_access_acl):
+# where getfattr is missing or cannot read the ACL, as on a filesystem without
+# POSIX ACL support, group permission does not count, as in gc. A "+" that
+# ls -l prints after the mode bits, its mark for an ACL, denies the exception
+# before getfattr runs. GNU ls also prints it for a directory whose only ACL is
+# a default ACL, which grants nothing on the directory itself: this walk denies
+# such a directory the group exception that gc's grants, so it is stricter
+# there, never looser. Twin of gc's verifyManagedDoltSecureFileAncestors; keep
+# the two in step.
 verify_managed_dolt_secure_file_ancestors() {
-    local dir uid private_gid path rest stat mode owner group user_group group_note
+    local dir uid private_gid path rest stat mode owner group user_group group_note acl
     dir=$1
     uid=$(id -u) || die "failed to read the current uid"
     private_gid=$(managed_dolt_user_private_gid "$uid" /etc/passwd /etc/group 2>/dev/null) || private_gid=
@@ -1915,21 +1944,28 @@ verify_managed_dolt_secure_file_ancestors() {
         owner=${stat%% *}
         group=${stat#* }
         user_group=
-        if [ "$owner" = "$uid" ] && [ -n "$private_gid" ] && [ "$group" = "$private_gid" ]; then
-            user_group=1
+        group_note=
+        if [ "$owner" = "$uid" ]; then
+            if [ -z "$private_gid" ] || [ "$group" != "$private_gid" ]; then
+                group_note="; its group (gid $group) is not your user-private group${private_gid:+ (gid $private_gid)}"
+            else
+                case $mode in
+                    ??????????+*) acl=present ;;
+                    *) acl=$(managed_dolt_dir_access_acl "$path") ;;
+                esac
+                case $acl in
+                    none) user_group=1 ;;
+                    present) group_note="; its group (gid $group) is your user-private group, but it carries a POSIX ACL, which can give other users that group permission" ;;
+                    *) group_note="; its group (gid $group) is your user-private group, but gc-beads-bd could not check it for a POSIX ACL: ${acl#"unknown: "}" ;;
+                esac
+            fi
         fi
         if [ "$owner" = "$uid" ] && managed_dolt_mode_private "$mode" "$user_group"; then
             return 0
         fi
         if managed_dolt_mode_loose "$mode" "$user_group"; then
-            group_note=
             case $mode in
-                ????????w*) ;;
-                *)
-                    if [ "$owner" = "$uid" ]; then
-                        group_note="; its group (gid $group) is not your user-private group${private_gid:+ (gid $private_gid)}"
-                    fi
-                    ;;
+                ????????w*) group_note= ;;
             esac
             die "refusing secure_file_priv directory $dir: ancestor $path is writable by group or other without the sticky bit (mode $mode)$group_note; remove that write permission (chmod go-w $path) or make a directory above it private to you (chmod 700)"
         fi

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,13 +35,15 @@ const managedDoltSecureFileDirName = "dolt-sql-files"
 // names.
 const managedDoltSecureFileSubdirName = "files"
 
-// These are package-level so tests can exercise the ownership and group rules
-// without running as another user or editing the account databases.
+// These are package-level so tests can exercise the ownership, group and ACL
+// rules without running as another user, editing the account databases or
+// relying on the filesystem's ACL support.
 var (
 	managedDoltSecureFileCurrentUID       = os.Getuid
 	managedDoltSecureFileOwnerUID         = fileOwnerUID
 	managedDoltSecureFileOwnerGID         = fileOwnerGID
 	managedDoltSecureFileUserPrivateGroup = lookupUserPrivateGroup
+	managedDoltSecureFileHasAccessACL     = fileHasAccessACL
 )
 
 // prepareManagedDoltSecureFileDir creates (if needed) and verifies the
@@ -129,11 +132,11 @@ func prepareManagedDoltPrivateDir(dir string) error {
 // it owns that no other user can enter), since no other user reaches anything
 // below that.
 //
-// Group permission counts as the user's own when the directory is the user's
-// and belongs to the user's user-private group (lookupUserPrivateGroup).
-// Debian, Ubuntu and Fedora pair such groups with umask 002, so a 0775
-// directory the user made, or a 0750 home, is as closed to other users as a
-// 0755 or 0700 one.
+// Group permission counts as the user's own when the directory is the user's,
+// belongs to the user's user-private group (lookupUserPrivateGroup) and
+// carries no POSIX ACL (managedDoltAncestorTrust.groupDenial). Debian, Ubuntu
+// and Fedora pair such groups with umask 002, so a 0775 directory the user
+// made, or a 0750 home, is as closed to other users as a 0755 or 0700 one.
 func verifyManagedDoltSecureFileAncestors(dir string, uid int) error {
 	if runtime.GOOS == "windows" {
 		return nil
@@ -152,12 +155,12 @@ func verifyManagedDoltSecureFileAncestors(dir string, uid int) error {
 		if err != nil {
 			return fmt.Errorf("verify secure_file_priv ancestor %s: %w", p, err)
 		}
-		private, loose := trust.classify(info)
+		private, loose, groupDenial := trust.classify(p, info)
 		if private {
 			return nil
 		}
 		if loose {
-			return trust.looseAncestorError(dir, p, info)
+			return looseAncestorError(dir, p, info.Mode(), groupDenial)
 		}
 	}
 	return nil
@@ -178,17 +181,22 @@ func newManagedDoltAncestorTrust(uid int) managedDoltAncestorTrust {
 	return managedDoltAncestorTrust{uid: uid, privateGID: gid, noPrivateGID: err}
 }
 
-// classify reports whether ancestor info is private to the user (it owns it,
-// and no other user can enter it) and whether it is loose (another user can
-// replace its entries: writable by others, without the sticky bit).
-func (t managedDoltAncestorTrust) classify(info os.FileInfo) (private, loose bool) {
+// classify reports whether ancestor p (info) is private to the user (it owns
+// it, and no other user can enter it) and whether it is loose (another user
+// can replace its entries: writable by others, without the sticky bit). For
+// the user's own directory, groupDenial says why its group permission does
+// not count as the user's own; it is nil when it does.
+func (t managedDoltAncestorTrust) classify(p string, info os.FileInfo) (private, loose bool, groupDenial error) {
 	mode := info.Mode()
 	owned := t.ownedByUser(info)
-	userGroup := owned && t.inUserPrivateGroup(info)
+	if owned {
+		groupDenial = t.groupDenial(p, info)
+	}
+	userGroup := owned && groupDenial == nil
 	private = owned && mode&0o001 == 0 && (mode&0o010 == 0 || userGroup)
 	writable := mode&0o002 != 0 || (mode&0o020 != 0 && !userGroup)
 	loose = writable && mode&os.ModeSticky == 0
-	return private, loose
+	return private, loose, groupDenial
 }
 
 func (t managedDoltAncestorTrust) ownedByUser(info os.FileInfo) bool {
@@ -196,23 +204,39 @@ func (t managedDoltAncestorTrust) ownedByUser(info os.FileInfo) bool {
 	return ok && owner == t.uid
 }
 
-func (t managedDoltAncestorTrust) inUserPrivateGroup(info os.FileInfo) bool {
+// groupDenial returns nil when the group permission of the user's directory p
+// counts as the user's own, and otherwise why it does not. It counts only when
+// p belongs to the user's user-private group and gc has read that p carries no
+// POSIX ACL. Under an ACL the group permission bits are the ACL mask: the most
+// that any user or group the ACL names may get, so they no longer describe
+// that group alone.
+func (t managedDoltAncestorTrust) groupDenial(p string, info os.FileInfo) error {
 	gid, ok := managedDoltSecureFileOwnerGID(info)
-	return ok && t.noPrivateGID == nil && gid == t.privateGID
+	switch {
+	case !ok:
+		return errors.New("gc cannot read its group")
+	case t.noPrivateGID != nil:
+		return fmt.Errorf("its group (gid %d) counts only if it is your user-private group, and gc found none: %w", gid, t.noPrivateGID)
+	case gid != t.privateGID:
+		return fmt.Errorf("its group (gid %d) is not your user-private group (gid %d)", gid, t.privateGID)
+	}
+	hasACL, err := managedDoltSecureFileHasAccessACL(p)
+	if err != nil {
+		return fmt.Errorf("its group (gid %d) is your user-private group, but gc could not check it for a POSIX ACL: %w", gid, err)
+	}
+	if hasACL {
+		return fmt.Errorf("its group (gid %d) is your user-private group, but it carries a POSIX ACL, which can give other users that group permission", gid)
+	}
+	return nil
 }
 
-// looseAncestorError is the refusal for dir's loose ancestor p. When only
-// group write refused the user's own directory, it says why that group is not
-// the user's private one.
-func (t managedDoltAncestorTrust) looseAncestorError(dir, p string, info os.FileInfo) error {
-	mode := info.Mode()
+// looseAncestorError is the refusal for dir's loose ancestor p (mode). When
+// only group write refused the user's own directory, groupDenial says why that
+// group permission did not count as the user's own.
+func looseAncestorError(dir, p string, mode os.FileMode, groupDenial error) error {
 	groupNote := ""
-	if gid, ok := managedDoltSecureFileOwnerGID(info); ok && mode&0o002 == 0 && t.ownedByUser(info) {
-		if t.noPrivateGID != nil {
-			groupNote = fmt.Sprintf("; its group (gid %d) counts only if it is your user-private group, and gc found none: %v", gid, t.noPrivateGID)
-		} else {
-			groupNote = fmt.Sprintf("; its group (gid %d) is not your user-private group (gid %d)", gid, t.privateGID)
-		}
+	if groupDenial != nil && mode&0o002 == 0 {
+		groupNote = "; " + groupDenial.Error()
 	}
 	return fmt.Errorf("refusing secure_file_priv directory %s: ancestor %s is writable by group or other without the sticky bit (mode %s)%s; remove that write permission (chmod go-w %s) or make a directory above it private to you (chmod 700)", dir, p, mode.Perm(), groupNote, p)
 }
