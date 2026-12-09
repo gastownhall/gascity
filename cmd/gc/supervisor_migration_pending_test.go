@@ -355,7 +355,9 @@ func TestReconcileCitiesParksAPinnedCityUntilItsPinChanges(t *testing.T) {
 	if rec == nil || *calls != 1 || !strings.Contains(stderr.String(), "STRUCTURAL") {
 		t.Fatalf("first pass: record=%+v calls=%d, want one structural park (stderr: %s)", rec, *calls, stderr.String())
 	}
-	if rec.bdFingerprint.Path != p.pinBD {
+	// The fingerprint records the symlink-resolved path (on macOS the temp
+	// dir is under /var, a symlink to /private/var), so compare canonically.
+	if canonicalTestPath(rec.bdFingerprint.Path) != canonicalTestPath(p.pinBD) {
 		t.Fatalf("the park records bd %q, want the city's pinned %q", rec.bdFingerprint.Path, p.pinBD)
 	}
 

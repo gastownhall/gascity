@@ -27,6 +27,11 @@ const (
 	posixACLUndefinedID  = ^uint32(0)
 )
 
+// shellGetfattrHost defines no getfattr for the shell harness: it runs the one
+// PATH finds, if any. It lives here because only the Linux ACL tests use it;
+// in the !windows shell test file it is unused on darwin and fails lint.
+const shellGetfattrHost = ""
+
 // Permissions of the named-user entry the tests add.
 const (
 	posixACLSearch          = 0o1
