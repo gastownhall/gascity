@@ -161,6 +161,28 @@
 #   GC_DOLT_COMPACT_ONLY_DBS              (optional) — comma-separated list of
 #                                         database names to compact. When set,
 #                                         all other databases are skipped.
+#   GC_DOLT_COMPACT_LOCK_ROOT             (optional) — absolute path of the
+#                                         compactor lock root. Default
+#                                         /tmp/gc-dolt-compact-<uid>, one
+#                                         private root per Unix user (the
+#                                         root is forced to mode 0700, so a
+#                                         root another user created is
+#                                         unusable; an empty value means
+#                                         the default). The default never
+#                                         follows TMPDIR or
+#                                         XDG_RUNTIME_DIR: those often
+#                                         differ between a supervisor-run
+#                                         order and an interactive run, and
+#                                         two runs that resolve different
+#                                         roots stop excluding each other.
+#                                         A missing directory is created and
+#                                         every run forces mode 0700, so it
+#                                         must be a dedicated directory,
+#                                         never a shared one such as /tmp
+#                                         itself. Every compactor that must
+#                                         exclude another (order env
+#                                         overrides and interactive runs)
+#                                         must resolve to the same root.
 #   GC_DOLT_MANAGED_LOCAL                 (optional) — 1 for gc-managed local
 #                                         runtime validation; 0 allows explicit
 #                                         loopback host/port targets and skips
@@ -556,6 +578,18 @@ case "$compact_remote" in
     ;;
 esac
 
+# The lock root must be absolute: a relative one would resolve against each
+# run's working directory, so whether two runs exclude each other would
+# silently depend on where each started. Empty means the per-user default.
+case "${GC_DOLT_COMPACT_LOCK_ROOT:-}" in
+  ''|/*) ;;
+  *)
+    printf 'compact: invalid GC_DOLT_COMPACT_LOCK_ROOT=%s (must be an absolute path)\n' \
+      "$GC_DOLT_COMPACT_LOCK_ROOT" >&2
+    exit 2
+    ;;
+esac
+
 # Cross-city flock keyed on host:port so concurrent compactions on the
 # same Dolt server don't interleave. Compaction holds open transactions
 # and a second compactor running concurrently would race on the
@@ -570,7 +604,7 @@ if compact_dolt_host_is_local "$lock_host"; then
   lock_host="127.0.0.1"
 fi
 lock_key=$(printf '%s-%s' "$lock_host" "$GC_DOLT_PORT" | tr -c 'A-Za-z0-9_.-' '-')
-lock_root="/tmp/gc-dolt-compact-$(id -u)"
+lock_root="${GC_DOLT_COMPACT_LOCK_ROOT:-/tmp/gc-dolt-compact-$(id -u)}"
 old_umask=$(umask)
 umask 077
 mkdir -p "$lock_root" || {

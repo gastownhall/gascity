@@ -8057,3 +8057,40 @@ func TestCompactScriptDefaultLockRootIsPerUser(t *testing.T) {
 		})
 	}
 }
+
+// TestCompactScriptLockRootOverride covers the GC_DOLT_COMPACT_LOCK_ROOT
+// override (ga-13w9q1): a live lock held under the override root must skip
+// the run, and a relative override — whose meaning would silently depend on
+// each run's working directory — is rejected up front like every other
+// invalid setting.
+func TestCompactScriptLockRootOverride(t *testing.T) {
+	t.Run("held_lock_under_the_override_skips", func(t *testing.T) {
+		fixture := newCompactScriptFixture(t)
+		lockRoot := t.TempDir()
+		holdCompactLock(t, lockRoot, fixture.port)
+		out, err := fixture.run(t, "below_threshold",
+			"GC_DOLT_COMPACT_THRESHOLD_COMMITS=500",
+			"GC_DOLT_COMPACT_LOCK_ROOT="+lockRoot)
+		if err != nil {
+			t.Fatalf("held-lock skip must exit 0: %v\n%s", err, out)
+		}
+		want := fmt.Sprintf("compact: another compaction already running for 127.0.0.1:%d — skipping", fixture.port)
+		if !strings.Contains(out, want) {
+			t.Fatalf("compactor ignored the lock held under the override root %s, want %q:\n%s", lockRoot, want, out)
+		}
+		assertCompactMadeNoDoltMutations(t, fixture.doltLog)
+	})
+
+	t.Run("relative_override_is_rejected", func(t *testing.T) {
+		fixture := newCompactScriptFixture(t)
+		out, err := fixture.run(t, "success", "GC_DOLT_COMPACT_LOCK_ROOT=locks")
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+			t.Fatalf("relative lock root must exit 2: got err=%v\nout=%s", err, out)
+		}
+		if !strings.Contains(out, "invalid GC_DOLT_COMPACT_LOCK_ROOT=locks (must be an absolute path)") {
+			t.Fatalf("output must name the invalid override:\n%s", out)
+		}
+		assertCompactMadeNoDoltMutations(t, fixture.doltLog)
+	})
+}
