@@ -7,6 +7,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -79,45 +80,6 @@ func (f unfinishedLaunchFixture) chainMembers(t *testing.T) []beads.Bead {
 	return out
 }
 
-// fenceAsKilledClient rewrites a live bead into the state molecule.Instantiate
-// leaves before its activation loop reaches it: readiness-excluded type,
-// gc.instantiating set, assignee and routing parked under gc.deferred_*.
-func fenceAsKilledClient(t *testing.T, store beads.Store, id string) {
-	t.Helper()
-	b, err := store.Get(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	meta := map[string]string{beadmeta.InstantiatingMetadataKey: "true"}
-	update := beads.UpdateOpts{Metadata: meta}
-	if !beads.IsReadyExcludedBead(b) {
-		typ := b.Type
-		if typ == "" {
-			typ = "task"
-		}
-		meta[beadmeta.DeferredTypeMetadataKey] = typ
-		gate := "gate"
-		update.Type = &gate
-	}
-	if b.Assignee != "" {
-		meta[beadmeta.DeferredAssigneeMetadataKey] = b.Assignee
-		empty := ""
-		update.Assignee = &empty
-	}
-	for source, deferred := range map[string]string{
-		beadmeta.RoutedToMetadataKey:          beadmeta.DeferredRoutedToMetadataKey,
-		beadmeta.ExecutionRoutedToMetadataKey: beadmeta.DeferredExecutionRoutedToMetadataKey,
-	} {
-		if v := b.Metadata[source]; v != "" {
-			meta[deferred] = v
-			meta[source] = ""
-		}
-	}
-	if err := store.Update(id, update); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func liveRootsUnderKey(t *testing.T, store beads.Store, key string) []beads.Bead {
 	t.Helper()
 	var live []beads.Bead
@@ -137,9 +99,9 @@ func TestSlingRelaunchRetiresChainKilledBeforeActivation(t *testing.T) {
 	f := newUnfinishedLaunchFixture(t)
 	store := f.deps.Store
 	members := f.chainMembers(t)
-	fenceAsKilledClient(t, store, f.rootID)
+	beadstest.FenceAsUnfinishedInstantiation(t, store, f.rootID)
 	for _, m := range members {
-		fenceAsKilledClient(t, store, m.ID)
+		beadstest.FenceAsUnfinishedInstantiation(t, store, m.ID)
 	}
 
 	res, err := f.launch()
@@ -225,7 +187,7 @@ func TestSlingRelaunchResumesChainKilledDuringActivation(t *testing.T) {
 	healthy := map[string]activationView{}
 	for _, m := range members {
 		healthy[m.ID] = activationViewOf(m)
-		fenceAsKilledClient(t, store, m.ID)
+		beadstest.FenceAsUnfinishedInstantiation(t, store, m.ID)
 	}
 	before := countAllBeads(t, store)
 
