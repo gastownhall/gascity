@@ -1,6 +1,7 @@
 package sling
 
 import (
+	"errors"
 	"maps"
 	"strings"
 	"testing"
@@ -394,5 +395,115 @@ func TestSlingLaunchResumesARootActivatedOverFencedSteps(t *testing.T) {
 			ids = append(ids, r.ID)
 		}
 		t.Fatalf("live graph.v2 roots = %v, want only the resumed root %s", ids, first.WorkflowID)
+	}
+}
+
+// errStampWriteRefused is the sentinel a stampFailingStore returns from the
+// write the retirement stamp makes, so a test can prove the launch path
+// surfaces that store error rather than swallowing it.
+var errStampWriteRefused = errors.New("stamp write refused by test store")
+
+// stampFailingStore is a graph store whose SetMetadataBatch fails for one
+// bead id only — the retire stamp RecoverKeyedRoots writes on an abandoned
+// root. Every other write passes through.
+type stampFailingStore struct {
+	beads.Store
+	failID string
+}
+
+func (s *stampFailingStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	if id == s.failID {
+		return errStampWriteRefused
+	}
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+// TestSlingLaunchRecoveryStoreErrorAdoptsNothing (#6179, AC-6): when the
+// recovery pass's retire stamp fails, the relaunch returns an error that
+// wraps the store error and names the abandoned root, adopts the fenced chain
+// as nothing, mints nothing, and a later run against the healthy store
+// completes the same recovery.
+func TestSlingLaunchRecoveryStoreErrorAdoptsNothing(t *testing.T) {
+	formulaDir := t.TempDir()
+	writeGraphV2ConvoyFormula(t, formulaDir)
+	cfg := graphV2SlingTestConfig(t, formulaDir)
+	deps, work, graph := splitSlingDeps(t, cfg)
+	deps.CityPath = t.TempDir()
+
+	convoy, err := work.Create(beads.Bead{Title: "input", Type: "convoy"})
+	if err != nil {
+		t.Fatalf("creating the input convoy: %v", err)
+	}
+	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
+	first, err := DoSling(SlingOpts{Target: a, BeadOrFormula: convoy.ID, OnFormula: "graph-work"}, deps, deps.Store)
+	if err != nil {
+		t.Fatalf("first launch: %v", err)
+	}
+	if first.WorkflowID == "" {
+		t.Fatal("the first launch started no workflow; there is nothing to abandon")
+	}
+	// Kill-mid-instantiation shape: the whole chain is still fenced.
+	fenceUnfinishedBead(t, graph, first.WorkflowID)
+	steps, err := graph.ListByMetadata(map[string]string{beadmeta.RootBeadIDMetadataKey: first.WorkflowID}, 0)
+	if err != nil || len(steps) == 0 {
+		t.Fatalf("listing the chain's steps: %v (%d)", err, len(steps))
+	}
+	for _, s := range steps {
+		fenceUnfinishedBead(t, graph, s.ID)
+	}
+	fencedRoot, err := graph.Get(first.WorkflowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	flakyDeps := deps
+	flakyDeps.GraphStore = beadstest.Graph(&stampFailingStore{Store: graph, failID: first.WorkflowID})
+	_, err = DoSling(SlingOpts{Target: a, BeadOrFormula: convoy.ID, OnFormula: "graph-work"}, flakyDeps, flakyDeps.Store)
+	if err == nil {
+		t.Fatal("relaunch over the abandoned chain succeeded despite the failing retire stamp")
+	}
+	if !errors.Is(err, errStampWriteRefused) {
+		t.Fatalf("relaunch error = %v, want it to wrap the store error %v", err, errStampWriteRefused)
+	}
+	if !strings.Contains(err.Error(), first.WorkflowID) {
+		t.Fatalf("relaunch error %q does not name the abandoned root %s", err, first.WorkflowID)
+	}
+	// Nothing was adopted or minted: the fenced chain is untouched and is
+	// still the only live root under the key.
+	still, err := graph.Get(first.WorkflowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if still.Revision != fencedRoot.Revision || still.Type != fencedRoot.Type || still.Status != fencedRoot.Status {
+		t.Errorf("abandoned root after the failed pass = status %q type %q revision %d, want the untouched fence (status %q type %q revision %d)", still.Status, still.Type, still.Revision, fencedRoot.Status, fencedRoot.Type, fencedRoot.Revision)
+	}
+	if got := still.Metadata[beadmeta.MoleculeFailedMetadataKey]; got == "true" {
+		t.Error("abandoned root carries molecule_failed although the retire stamp failed")
+	}
+	if live := liveGraphV2Roots(t, graph); len(live) != 1 || live[0].ID != first.WorkflowID {
+		ids := make([]string, 0, len(live))
+		for _, r := range live {
+			ids = append(ids, r.ID)
+		}
+		t.Fatalf("live graph.v2 roots after the failed pass = %v, want only the untouched %s", ids, first.WorkflowID)
+	}
+
+	// A later run against the healthy store completes the same recovery.
+	second, err := DoSling(SlingOpts{Target: a, BeadOrFormula: convoy.ID, OnFormula: "graph-work"}, deps, deps.Store)
+	if err != nil {
+		t.Fatalf("relaunch over the abandoned chain with a healthy store: %v", err)
+	}
+	if second.WorkflowID == "" || second.WorkflowID == first.WorkflowID {
+		t.Fatalf("healthy relaunch returned workflow %q, want a fresh root beside the retired %s", second.WorkflowID, first.WorkflowID)
+	}
+	retired, err := graph.Get(first.WorkflowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retired.Status != "closed" {
+		t.Errorf("abandoned root %s status = %q, want closed", retired.ID, retired.Status)
+	}
+	if got := retired.Metadata[beadmeta.MoleculeFailedMetadataKey]; got != "true" {
+		t.Errorf("abandoned root molecule_failed = %q, want true", got)
 	}
 }
