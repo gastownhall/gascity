@@ -69,14 +69,14 @@ func cookScopedWorkWithBareClosedBody(t *testing.T) scopedWorkFixture {
 // stampRootStoreRef stamps gc.root_store_ref on every member of the workflow,
 // as sling does on every workflow it launches. The dispatcher's stopped-root
 // gate reads it.
-func (fx scopedWorkFixture) stampRootStoreRef(t *testing.T) {
+func stampRootStoreRef(t *testing.T, store beads.Store, rootID string) {
 	t.Helper()
-	members, err := molecule.ListSubtree(beadstest.GraphMolecule(fx.store), fx.rootID)
+	members, err := molecule.ListSubtree(beadstest.GraphMolecule(store), rootID)
 	if err != nil {
 		t.Fatalf("listing cooked members: %v", err)
 	}
 	for _, member := range members {
-		if err := fx.store.SetMetadata(member.ID, beadmeta.RootStoreRefMetadataKey, "rig:test"); err != nil {
+		if err := store.SetMetadata(member.ID, beadmeta.RootStoreRefMetadataKey, "rig:test"); err != nil {
 			t.Fatalf("stamping %s gc.root_store_ref: %v", member.ID, err)
 		}
 	}
@@ -97,7 +97,8 @@ func readyIDs(t *testing.T, store beads.Store) map[string]bool {
 }
 
 // workerCloseFunc returns the metadata a fake worker closes a ready work bead
-// with.
+// with. A nil result holds the bead: the worker passes it by, the way a pool
+// holds a claim.
 type workerCloseFunc func(bead beads.Bead) map[string]string
 
 // runMoleculeByReadiness drives rootID to quiescence the way a city does,
@@ -107,6 +108,15 @@ type workerCloseFunc func(bead beads.Bead) map[string]string
 // non-nil, receives the dispatcher's trace lines.
 func runMoleculeByReadiness(t *testing.T, store beads.Store, rootID string, closeWork workerCloseFunc, tracef func(string, ...any)) map[string]bool {
 	t.Helper()
+	return runMoleculeByReadinessWith(t, store, rootID, closeWork, ProcessOptions{Tracef: tracef})
+}
+
+// runMoleculeByReadinessWith is runMoleculeByReadiness serving every control
+// with opts, its Work set to store: a ralph's exec check needs
+// opts.CityPath.
+func runMoleculeByReadinessWith(t *testing.T, store beads.Store, rootID string, closeWork workerCloseFunc, opts ProcessOptions) map[string]bool {
+	t.Helper()
+	opts.Work = beadstest.Work(store)
 	handed := make(map[string]bool)
 	const maxRounds = 60
 	for round := 0; round < maxRounds; round++ {
@@ -131,7 +141,7 @@ func runMoleculeByReadiness(t *testing.T, store beads.Store, rootID string, clos
 					continue
 				}
 				if servingControls {
-					_, err := ProcessControl(beadstest.Graph(store), current, ProcessOptions{Work: beadstest.Work(store), Tracef: tracef})
+					_, err := ProcessControl(beadstest.Graph(store), current, opts)
 					if errors.Is(err, ErrControlPending) {
 						continue
 					}
@@ -142,7 +152,11 @@ func runMoleculeByReadiness(t *testing.T, store beads.Store, rootID string, clos
 					continue
 				}
 				handed[current.ID] = true
-				if err := updateMetadataAndClose(beadstest.Graph(store), current.ID, closeWork(current)); err != nil {
+				closeMetadata := closeWork(current)
+				if closeMetadata == nil {
+					continue
+				}
+				if err := updateMetadataAndClose(beadstest.Graph(store), current.ID, closeMetadata); err != nil {
 					t.Fatalf("worker close %s: %v", current.ID, err)
 				}
 				progressed = true
@@ -671,7 +685,7 @@ func TestScopeBodyBareCloseThenRunCancelReleasesTheTeardown(t *testing.T) {
 // that way must record skipped as its body's verdict, so the teardown runs.
 func TestScopeBodyBareCloseThenRootClosedByHandReleasesTheTeardown(t *testing.T) {
 	fx := cookScopedWorkWithBareClosedBody(t)
-	fx.stampRootStoreRef(t)
+	stampRootStoreRef(t, fx.store, fx.rootID)
 	if err := fx.store.Close(fx.rootID); err != nil {
 		t.Fatalf("closing root %s by hand: %v", fx.rootID, err)
 	}
@@ -708,7 +722,7 @@ func TestScopeBodyBareCloseThenRootClosedByHandReleasesTheTeardown(t *testing.T)
 // teardown runs.
 func TestScopeBodyBareCloseThenCancelMarkerReleasesTheTeardown(t *testing.T) {
 	fx := cookScopedWorkWithBareClosedBody(t)
-	fx.stampRootStoreRef(t)
+	stampRootStoreRef(t, fx.store, fx.rootID)
 	if err := fx.store.SetMetadata(fx.rootID, beadmeta.CancelRequestedMetadataKey, "true"); err != nil {
 		t.Fatalf("stamping the cancel marker on root %s: %v", fx.rootID, err)
 	}
@@ -721,6 +735,323 @@ func TestScopeBodyBareCloseThenCancelMarkerReleasesTheTeardown(t *testing.T) {
 	}
 	if !handed[fx.teardown[0]] {
 		t.Fatalf("teardown attempt %s never became Ready under the cancel marker:\n%s", fx.teardown[0], memberReport(t, fx.store, fx.rootID))
+	}
+}
+
+// scopedRalphFormula is the adopt-pr shape: an outer scope whose members are a
+// ralph loop over one child and a plain step, and a teardown that needs the
+// body. From iteration 2 on, the dispatcher mints each iteration's body from
+// the loop's frozen step, so that body carries the loop's gc.scope_ref=body
+// beside its own scope body role. Two scope bodies then carry the outer
+// scope's ref, and only one of them is its body.
+const scopedRalphFormula = `formula = "scoped-ralph"
+version = 2
+contract = "graph.v2"
+
+[[steps]]
+id = "loop"
+title = "Review loop"
+metadata = { "gc.scope_ref" = "body", "gc.scope_role" = "member", "gc.on_fail" = "abort_scope" }
+
+[steps.ralph]
+max_attempts = 3
+
+[steps.ralph.check]
+mode = "exec"
+path = "` + ralphHardFailCheckScript + `"
+timeout = "30s"
+
+[[steps.children]]
+id = "review"
+title = "Review"
+metadata = { "gc.scope_ref" = "body", "gc.scope_role" = "member", "gc.on_fail" = "abort_scope" }
+
+[[steps]]
+id = "report"
+title = "Report"
+metadata = { "gc.scope_ref" = "body", "gc.scope_role" = "member", "gc.on_fail" = "abort_scope" }
+
+[[steps]]
+id = "body"
+title = "Body"
+needs = ["loop", "report"]
+metadata = { "gc.kind" = "scope", "gc.scope_role" = "body", "gc.scope_name" = "worktree" }
+
+[[steps]]
+id = "cleanup-worktree"
+title = "Clean up the worktree"
+needs = ["body"]
+metadata = { "gc.kind" = "cleanup", "gc.scope_ref" = "body", "gc.scope_role" = "teardown" }
+`
+
+// newestFirstListStore is a MemStore whose store-ordered lists put the newest
+// bead first, as the production graph store's do: its ids count up through the
+// negative range ("gcg--9223372036826237065"), so a later id sorts first.
+// SQLite in a test mints "gc-<n>", and whether a later bead lists first there
+// depends on how many digits its id has.
+type newestFirstListStore struct {
+	*beads.MemStore
+}
+
+// List answers a store-ordered, unlimited query newest first.
+func (s *newestFirstListStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	result, err := s.MemStore.List(query)
+	if err != nil || query.Sort != beads.SortDefault || query.Limit > 0 {
+		return result, err
+	}
+	slices.Reverse(result)
+	return result, nil
+}
+
+// scopedRalphStores are the stores a ralph-member scope test cooks on: a
+// MemStore, which lists oldest first, the same MemStore listing newest first,
+// and a real SQLite store.
+func scopedRalphStores() []drainStoreCase {
+	return append(drainUnforcedAbortStores(), drainStoreCase{
+		name: "newest-first",
+		open: func(*testing.T) (beads.Store, *beads.MemStore) {
+			store := &newestFirstListStore{MemStore: beads.NewMemStore()}
+			return store, store.MemStore
+		},
+	})
+}
+
+// scopedRalphFixture is a cooked scopedRalphFormula whose outer scope body was
+// closed out of band.
+type scopedRalphFixture struct {
+	store    beads.Store
+	opts     ProcessOptions
+	rootID   string
+	bodyID   string
+	teardown string
+}
+
+// cookScopedRalphWithBareClosedBody cooks scopedRalphFormula on the store tc
+// opens, with the loop's check passing from iteration checkPassFrom on (0:
+// never), and closes the outer body as "gc bd close <body> --force" does.
+func cookScopedRalphWithBareClosedBody(t *testing.T, tc drainStoreCase, checkPassFrom int) scopedRalphFixture {
+	t.Helper()
+	city := newCompiledRalphCity(t, "scoped-ralph", scopedRalphFormula, checkPassFrom)
+	store, _ := tc.open(t)
+	cooked, err := molecule.Cook(context.Background(), beadstest.GraphMolecule(store), city.name, []string{city.formulaDir}, molecule.Options{})
+	if err != nil {
+		t.Fatalf("Cook: %v", err)
+	}
+	fx := scopedRalphFixture{store: store, opts: ProcessOptions{CityPath: city.cityPath}, rootID: cooked.RootID}
+	members, err := molecule.ListSubtree(beadstest.GraphMolecule(store), fx.rootID)
+	if err != nil {
+		t.Fatalf("listing cooked members: %v", err)
+	}
+	for _, member := range members {
+		switch member.Metadata[beadmeta.StepRefMetadataKey] {
+		case "scoped-ralph.body":
+			fx.bodyID = member.ID
+		case "scoped-ralph.cleanup-worktree":
+			fx.teardown = member.ID
+		}
+	}
+	if fx.bodyID == "" || fx.teardown == "" {
+		t.Fatalf("premise: want the outer scope body and the teardown step:\n%s", memberReport(t, store, fx.rootID))
+	}
+	if err := store.Close(fx.bodyID); err != nil {
+		t.Fatalf("force-closing body %s: %v", fx.bodyID, err)
+	}
+	return fx
+}
+
+// requireIterationBodyCarryingTheScopeRef asserts the shape these tests
+// exist for: an iteration-2 body that carries the outer scope's ref beside the
+// outer body itself, and returns it.
+func requireIterationBodyCarryingTheScopeRef(t *testing.T, fx scopedRalphFixture) beads.Bead {
+	t.Helper()
+	iteration := drainBeadByRefSuffix(t, drainStoreAll(t, fx.store), "scoped-ralph.loop.iteration.2")
+	if iteration.Metadata[beadmeta.KindMetadataKey] != beadmeta.KindScope ||
+		iteration.Metadata[beadmeta.ScopeRoleMetadataKey] != beadmeta.ScopeRoleBody ||
+		iteration.Metadata[beadmeta.ScopeRefMetadataKey] != "body" {
+		t.Fatalf("premise: iteration-2 body %s = kind %q role %q scope_ref %q, want a scope body carrying gc.scope_ref=body",
+			iteration.ID, iteration.Metadata[beadmeta.KindMetadataKey], iteration.Metadata[beadmeta.ScopeRoleMetadataKey], iteration.Metadata[beadmeta.ScopeRefMetadataKey])
+	}
+	return iteration
+}
+
+// TestScopeBodyBareCloseConvergesPastARalphIterationBody is AC-3 and AC-4 with
+// a ralph member that reaches iteration 2, whose runtime-minted body carries
+// the outer scope's ref. A store that lists that iteration body ahead of the
+// outer body must not make the scope's convergence take it for the outer
+// body: the outer body records the scope's verdict, the teardown runs, and
+// the root closes with the same outcome.
+func TestScopeBodyBareCloseConvergesPastARalphIterationBody(t *testing.T) {
+	t.Parallel()
+	for _, path := range []struct {
+		name          string
+		checkPassFrom int
+		want          string
+	}{
+		{name: "pass at iteration 2", checkPassFrom: 2, want: beadmeta.OutcomePass},
+		{name: "fail exhausted", checkPassFrom: 0, want: beadmeta.OutcomeFail},
+	} {
+		for _, tc := range scopedRalphStores() {
+			t.Run(path.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				fx := cookScopedRalphWithBareClosedBody(t, tc, path.checkPassFrom)
+				assertNotReady(t, fx.store, fx.rootID, fx.teardown)
+
+				handed := runMoleculeByReadinessWith(t, fx.store, fx.rootID, passingWorker, fx.opts)
+
+				requireIterationBodyCarryingTheScopeRef(t, fx)
+				body := mustGetBead(t, fx.store, fx.bodyID)
+				if got := body.Metadata[beadmeta.OutcomeMetadataKey]; got != path.want {
+					t.Fatalf("outer body %s gc.outcome = %q, want %q:\n%s", fx.bodyID, got, path.want, memberReport(t, fx.store, fx.rootID))
+				}
+				if !handed[fx.teardown] {
+					t.Fatalf("teardown %s never became Ready after the scope settled:\n%s", fx.teardown, memberReport(t, fx.store, fx.rootID))
+				}
+				root := mustGetBead(t, fx.store, fx.rootID)
+				if root.Status != "closed" || root.Metadata[beadmeta.OutcomeMetadataKey] != path.want {
+					t.Fatalf("root %s = %s outcome=%q, want closed %s:\n%s", fx.rootID, root.Status, root.Metadata[beadmeta.OutcomeMetadataKey], path.want, memberReport(t, fx.store, fx.rootID))
+				}
+			})
+		}
+	}
+}
+
+// TestScopeBodyBareCloseThenRootClosedByHandMidRalphIteration closes the root by
+// hand while the ralph member's iteration 2 runs, its body open and carrying
+// the outer scope's ref. The scope-check closed under the stopped root must
+// record skipped on the outer body, not find the open iteration body and
+// record nothing, so the teardown runs.
+func TestScopeBodyBareCloseThenRootClosedByHandMidRalphIteration(t *testing.T) {
+	t.Parallel()
+	for _, tc := range scopedRalphStores() {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fx := cookScopedRalphWithBareClosedBody(t, tc, 0)
+			// Run iteration 1 and let its failed check mint iteration 2, holding
+			// that iteration's work and the plain member.
+			holdReportAndIteration2 := func(bead beads.Bead) map[string]string {
+				if strings.HasSuffix(bead.Metadata[beadmeta.StepRefMetadataKey], ".report") ||
+					bead.Metadata[beadmeta.IterationMetadataKey] == "2" {
+					return nil
+				}
+				return passingWorker(bead)
+			}
+			runMoleculeByReadinessWith(t, fx.store, fx.rootID, holdReportAndIteration2, fx.opts)
+			if iteration := requireIterationBodyCarryingTheScopeRef(t, fx); iteration.Status != "open" {
+				t.Fatalf("premise: iteration-2 body %s is %s, want open while its work is held:\n%s", iteration.ID, iteration.Status, memberReport(t, fx.store, fx.rootID))
+			}
+			// Stamped only now: the stopped-root gate reads it, and a rig ref on
+			// the loop would route the iterations it mints to a rig
+			// control-dispatcher this city does not configure.
+			stampRootStoreRef(t, fx.store, fx.rootID)
+			if err := fx.store.Close(fx.rootID); err != nil {
+				t.Fatalf("closing root %s by hand: %v", fx.rootID, err)
+			}
+
+			handed := runMoleculeByReadinessWith(t, fx.store, fx.rootID, passingWorker, fx.opts)
+
+			body := mustGetBead(t, fx.store, fx.bodyID)
+			if got := body.Metadata[beadmeta.OutcomeMetadataKey]; got != beadmeta.OutcomeSkipped {
+				t.Fatalf("outer body %s gc.outcome = %q under the hand-closed root, want %q:\n%s", fx.bodyID, got, beadmeta.OutcomeSkipped, memberReport(t, fx.store, fx.rootID))
+			}
+			if !handed[fx.teardown] {
+				t.Fatalf("teardown %s never became Ready under the hand-closed root:\n%s", fx.teardown, memberReport(t, fx.store, fx.rootID))
+			}
+		})
+	}
+}
+
+// TestScopeBodyLookupsRankTheBodyThatNamesTheScopeFirst pins the rank both
+// scope body lookups share, in either list order: a body whose own step ref
+// names the scope outranks one that only carries the ref as its gc.scope_ref
+// (a ralph iteration body minted at runtime), open or closed, and within a
+// rank an open body outranks a closed one.
+func TestScopeBodyLookupsRankTheBodyThatNamesTheScopeFirst(t *testing.T) {
+	t.Parallel()
+	type body struct {
+		iteration bool
+		status    string
+	}
+	title := func(b body) string {
+		if b.iteration {
+			return "iteration body " + b.status
+		}
+		return "own body " + b.status
+	}
+	for _, tc := range []struct {
+		name   string
+		bodies []body
+		want   body
+	}{
+		{
+			name:   "an open own body over an open iteration body",
+			bodies: []body{{status: "open"}, {iteration: true, status: "open"}},
+			want:   body{status: "open"},
+		},
+		{
+			name:   "a closed own body over an open iteration body",
+			bodies: []body{{status: "closed"}, {iteration: true, status: "open"}},
+			want:   body{status: "closed"},
+		},
+		{
+			name:   "a closed own body over a closed iteration body",
+			bodies: []body{{status: "closed"}, {iteration: true, status: "closed"}},
+			want:   body{status: "closed"},
+		},
+		{
+			name:   "an open own body over a closed own body",
+			bodies: []body{{status: "closed"}, {status: "open"}},
+			want:   body{status: "open"},
+		},
+		{
+			name:   "an open iteration body when no body names the scope",
+			bodies: []body{{iteration: true, status: "closed"}, {iteration: true, status: "open"}},
+			want:   body{iteration: true, status: "open"},
+		},
+	} {
+		for _, newestFirst := range []bool{false, true} {
+			order := "oldest first"
+			if newestFirst {
+				order = "newest first"
+			}
+			t.Run(tc.name+"/"+order, func(t *testing.T) {
+				t.Parallel()
+				var store beads.Store = beads.NewMemStore()
+				if newestFirst {
+					store = &newestFirstListStore{MemStore: beads.NewMemStore()}
+				}
+				root := mustCreateWorkflowBead(t, store, beads.Bead{Title: "workflow", Type: "task", Metadata: map[string]string{
+					beadmeta.KindMetadataKey: beadmeta.KindWorkflow,
+				}})
+				for _, b := range tc.bodies {
+					metadata := map[string]string{
+						beadmeta.KindMetadataKey:       beadmeta.KindScope,
+						beadmeta.ScopeRoleMetadataKey:  beadmeta.ScopeRoleBody,
+						beadmeta.RootBeadIDMetadataKey: root.ID,
+						beadmeta.StepRefMetadataKey:    "demo.body",
+					}
+					if b.iteration {
+						metadata[beadmeta.StepRefMetadataKey] = "demo.loop.iteration.2"
+						metadata[beadmeta.ScopeRefMetadataKey] = "body"
+					}
+					mustCreateWorkflowBead(t, store, beads.Bead{Title: title(b), Type: "task", Status: b.status, Metadata: metadata})
+				}
+
+				members, err := beads.DirectMembers(store, root.ID)
+				if err != nil {
+					t.Fatalf("DirectMembers: %v", err)
+				}
+				if got, ok := viewScopeBody(members, root.ID, "body"); !ok || got.Title != title(tc.want) {
+					t.Fatalf("viewScopeBody = %q (found %t), want %q", got.Title, ok, title(tc.want))
+				}
+				got, err := resolveScopeBodyOnce(beadstest.Graph(store), root.ID, "body")
+				if err != nil {
+					t.Fatalf("resolveScopeBodyOnce: %v", err)
+				}
+				if got.Title != title(tc.want) {
+					t.Fatalf("resolveScopeBodyOnce = %q, want %q", got.Title, title(tc.want))
+				}
+			})
+		}
 	}
 }
 

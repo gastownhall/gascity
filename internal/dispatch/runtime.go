@@ -2066,15 +2066,24 @@ func resolveScopeBodyFromMembers(all []beads.Bead, rootID, scopeRef string) (bea
 	return beads.Bead{}, fmt.Errorf("%w: scope %q not found under root %s", errScopeBodyMissing, scopeRef, rootID)
 }
 
+// resolveScopeBodyOnce reads scopeRef's body under rootID: the root's
+// role-tagged scope bodies ranked by pickScopeBody, then any scope bead
+// matching the ref. The open bodies are read first and answer when one names
+// the scope as its own; otherwise a closed body that does still outranks an
+// open one that only carries the ref, so the closed ones are read too.
 func resolveScopeBodyOnce(store beads.GraphStore, rootID, scopeRef string) (beads.Bead, error) {
-	if bead, ok, err := resolveScopeBodyByRole(store, rootID, scopeRef, false); err != nil {
+	open, err := listScopeBodies(store, rootID, false)
+	if err != nil {
 		return beads.Bead{}, err
-	} else if ok {
+	}
+	if bead, ok := pickScopeBody(open, scopeRef); ok && matchScopeRef(bead, scopeRef) == scopeRefOwn {
 		return bead, nil
 	}
-	if bead, ok, err := resolveScopeBodyByRole(store, rootID, scopeRef, true); err != nil {
+	bodies, err := listScopeBodies(store, rootID, true)
+	if err != nil {
 		return beads.Bead{}, err
-	} else if ok {
+	}
+	if bead, ok := pickScopeBody(bodies, scopeRef); ok {
 		return bead, nil
 	}
 	all, err := beads.DirectMembers(store, rootID)
@@ -2087,8 +2096,10 @@ func resolveScopeBodyOnce(store beads.GraphStore, rootID, scopeRef string) (bead
 	return beads.Bead{}, fmt.Errorf("%w: scope %q not found under root %s", errScopeBodyMissing, scopeRef, rootID)
 }
 
-func resolveScopeBodyByRole(store beads.GraphStore, rootID, scopeRef string, includeClosed bool) (beads.Bead, bool, error) {
-	matches, err := beads.LiveFor(store).List(beads.ListQuery{
+// listScopeBodies reads the role-tagged scope bodies of rootID, the closed ones
+// too when includeClosed.
+func listScopeBodies(store beads.GraphStore, rootID string, includeClosed bool) ([]beads.Bead, error) {
+	return beads.LiveFor(store).List(beads.ListQuery{
 		Metadata: map[string]string{
 			beadmeta.RootBeadIDMetadataKey: rootID,
 			beadmeta.KindMetadataKey:       beadmeta.KindScope,
@@ -2096,15 +2107,6 @@ func resolveScopeBodyByRole(store beads.GraphStore, rootID, scopeRef string, inc
 		},
 		IncludeClosed: includeClosed,
 	})
-	if err != nil {
-		return beads.Bead{}, false, err
-	}
-	for _, bead := range matches {
-		if matchesScopeRef(bead, scopeRef) {
-			return bead, true, nil
-		}
-	}
-	return beads.Bead{}, false, nil
 }
 
 func canSkipScopeMemberWithDeps(deps []beads.Dep, pending map[string]beads.Bead) bool {
@@ -2226,19 +2228,74 @@ func isLogicalDescendant(logical, candidate beads.Bead) bool {
 	return false
 }
 
+// findScopeBody is a scope body lookup's last resort: any scope bead of
+// rootID, role-tagged or not, ranked by pickScopeBody.
 func findScopeBody(all []beads.Bead, rootID, scopeRef string) (beads.Bead, bool) {
+	var scopes []beads.Bead
 	for _, bead := range all {
-		if bead.Metadata[beadmeta.RootBeadIDMetadataKey] != rootID {
-			continue
-		}
-		if bead.Metadata[beadmeta.KindMetadataKey] != beadmeta.KindScope {
-			continue
-		}
-		if matchesScopeRef(bead, scopeRef) {
-			return bead, true
+		if bead.Metadata[beadmeta.RootBeadIDMetadataKey] == rootID && bead.Metadata[beadmeta.KindMetadataKey] == beadmeta.KindScope {
+			scopes = append(scopes, bead)
 		}
 	}
-	return beads.Bead{}, false
+	return pickScopeBody(scopes, scopeRef)
+}
+
+// scopeRefMatch is how a scope bead names a scope ref, weakest first.
+type scopeRefMatch int
+
+const (
+	// scopeRefUnmatched: the bead does not name the scope.
+	scopeRefUnmatched scopeRefMatch = iota
+	// scopeRefMember: the bead carries the ref only as its gc.scope_ref, so it
+	// sits inside the scope. A ralph iteration body minted at runtime
+	// (iteration 2 on) is one: it copies its step's gc.scope_ref beside its
+	// own scope body role.
+	scopeRefMember
+	// scopeRefOwn: the bead's gc.step_ref is the ref, or ends in "." and the
+	// ref (authored refs are step-local, compiled step refs
+	// formula-namespaced), so it is the scope's own body.
+	scopeRefOwn
+)
+
+// matchScopeRef reports how bead names scopeRef.
+func matchScopeRef(bead beads.Bead, scopeRef string) scopeRefMatch {
+	if scopeRef == "" {
+		return scopeRefUnmatched
+	}
+	stepRef := bead.Metadata[beadmeta.StepRefMetadataKey]
+	if stepRef == scopeRef || strings.HasSuffix(stepRef, "."+scopeRef) {
+		return scopeRefOwn
+	}
+	if bead.Metadata[beadmeta.ScopeRefMetadataKey] == scopeRef {
+		return scopeRefMember
+	}
+	return scopeRefUnmatched
+}
+
+// pickScopeBody returns scopeRef's body among candidates, the scope beads a
+// lookup gathered. A bead that names the scope as its own (scopeRefOwn)
+// outranks one that only sits inside it (scopeRefMember), open or closed:
+// taking an iteration body for the scope it sits in would record that scope's
+// verdict on the iteration and leave the scope's own body, closed out of band,
+// without one forever. Within a rank an open bead outranks a closed one, and
+// then the first in candidates wins.
+func pickScopeBody(candidates []beads.Bead, scopeRef string) (beads.Bead, bool) {
+	var best beads.Bead
+	bestRank := 0
+	for _, bead := range candidates {
+		match := matchScopeRef(bead, scopeRef)
+		if match == scopeRefUnmatched {
+			continue
+		}
+		rank := 2 * int(match)
+		if strings.TrimSpace(bead.Status) != "closed" {
+			rank++
+		}
+		if rank > bestRank {
+			best, bestRank = bead, rank
+		}
+	}
+	return best, bestRank > 0
 }
 
 func setOutcomeAndClose(store beads.GraphStore, beadID, outcome string) error {
@@ -2308,17 +2365,6 @@ func reconcileClosedScopeMemberWithOptions(store beads.GraphStore, beadID string
 		return ControlResult{}, nil
 	}
 	return reconcileTerminalScopedMemberWithOptions(store, closedBead, opts)
-}
-
-func matchesScopeRef(bead beads.Bead, scopeRef string) bool {
-	if scopeRef == "" {
-		return false
-	}
-	if bead.Metadata[beadmeta.ScopeRefMetadataKey] == scopeRef {
-		return true
-	}
-	stepRef := bead.Metadata[beadmeta.StepRefMetadataKey]
-	return stepRef == scopeRef || strings.HasSuffix(stepRef, "."+scopeRef)
 }
 
 func resolveFinalizeOutcome(store beads.GraphStore, finalizer beads.Bead, opts ProcessOptions) (string, error) {
