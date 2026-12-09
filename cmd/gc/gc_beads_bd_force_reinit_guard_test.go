@@ -2069,3 +2069,27 @@ func TestGcBeadsBdServerInitArgvNeverCarriesForce(t *testing.T) {
 		}
 	}
 }
+
+// TestGcBeadsBdInitEmptinessRefusalIsNotRecoveredByGc pins that the refusal
+// for a store that cannot be proven empty reaches gc as a plain failure: none
+// of gc's bd-init error matchers may read it as "retry the init", "already
+// initialized, treat as success" or "commit the dirty tables and retry",
+// each of which would turn the refusal back into an init over an unverified
+// store.
+func TestGcBeadsBdInitEmptinessRefusalIsNotRecoveredByGc(t *testing.T) {
+	run := runGcBeadsBdInitWithFlakyBdTableCount(t, -1)
+	if run.err == nil || !strings.Contains(run.out, "data-safety") || !strings.Contains(run.out, "'hq'") {
+		t.Fatalf("expected init to refuse the unproven store with a data-safety refusal naming 'hq', got err=%v:\n%s", run.err, run.out)
+	}
+
+	err := errors.New(run.out)
+	for name, matches := range map[string]func(error) bool{
+		"shouldRetryExecBdInit":       shouldRetryExecBdInit,
+		"isBdAlreadyInitializedError": isBdAlreadyInitializedError,
+		"isBdInitDirtyTablesError":    isBdInitDirtyTablesError,
+	} {
+		if matches(err) {
+			t.Errorf("%s matched the emptiness refusal; gc would recover from it instead of failing:\n%s", name, run.out)
+		}
+	}
+}
