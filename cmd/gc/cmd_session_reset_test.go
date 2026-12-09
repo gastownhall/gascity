@@ -792,6 +792,29 @@ func TestCmdSessionReset_ControllerClearFailureWarnsAndRequestsRestart(t *testin
 	if want := "Session " + bead.ID + " reset requested."; !strings.Contains(stdout.String(), want) {
 		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
 	}
+
+	// handle.Reset was reached: the fresh restart is queued for the
+	// controller, which rotates the key and hash when it applies it.
+	reloaded, err := openCityStoreAt(cityDir)
+	if err != nil {
+		t.Fatalf("openCityStoreAt(reload): %v", err)
+	}
+	got, err := reloaded.Get(bead.ID)
+	if err != nil {
+		t.Fatalf("store.Get(%s): %v", bead.ID, err)
+	}
+	if got.Metadata["restart_requested"] != "true" {
+		t.Fatalf("restart_requested = %q, want true after a failed breaker clear", got.Metadata["restart_requested"])
+	}
+	if got.Metadata["continuation_reset_pending"] != "true" {
+		t.Fatalf("continuation_reset_pending = %q, want true after a failed breaker clear", got.Metadata["continuation_reset_pending"])
+	}
+	if got.Metadata["session_key"] != "original-key" {
+		t.Fatalf("session_key = %q, want original key preserved until reconcile", got.Metadata["session_key"])
+	}
+	if got.Metadata["started_config_hash"] != "hash-before-reset" {
+		t.Fatalf("started_config_hash = %q, want original hash preserved until reconcile", got.Metadata["started_config_hash"])
+	}
 }
 
 func TestResetSessionCircuitBreakerOnControllerMalformedReply(t *testing.T) {
