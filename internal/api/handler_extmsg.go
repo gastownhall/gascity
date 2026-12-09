@@ -67,12 +67,12 @@ func (s *Server) extmsgDefaultAgentForConversation() func(extmsg.ConversationRef
 	}
 }
 
-// extmsgResolveSessionSelector builds the OutboundDeps session-selector
-// resolver: it maps a selector — a configured agent identity, session name,
-// alias, or concrete session bead ID — to the concrete ID of a live session,
-// without materializing one. HandleOutbound uses it to authorize publishes on
-// agent-bound conversations.
-func (s *Server) extmsgResolveSessionSelector() func(ctx context.Context, selector string) (string, error) {
+// extmsgResolveSessionSelector builds the extmsg session-selector resolver:
+// it maps a selector — a configured agent identity, session name, alias, or
+// concrete session bead ID — to the concrete ID of a live session, without
+// materializing one. HandleOutbound uses it to authorize publishes, and
+// ListPublishTargets to list the conversations those publishes may reach.
+func (s *Server) extmsgResolveSessionSelector() extmsg.SessionSelectorResolver {
 	store := s.state.Stores().Sessions()
 	if store == (beads.SessionStore{}) {
 		return nil

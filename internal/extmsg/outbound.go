@@ -36,18 +36,31 @@ type OutboundResult struct {
 	TranscriptEntry *ConversationTranscriptRecord `json:"TranscriptEntry,omitempty"`
 }
 
+// SessionSelectorResolver resolves a session selector — a configured agent
+// identity, session name, alias, or concrete session bead ID — to the
+// concrete ID of a live session, without materializing one. The API layer
+// supplies its session target resolution, which needs the city config to
+// resolve configured agent identities.
+type SessionSelectorResolver func(ctx context.Context, selector string) (string, error)
+
 // OutboundDeps bundles the dependencies for outbound processing.
 //
-// ResolveSessionSelector resolves a session selector — a configured agent
-// identity, session name, alias, or concrete session bead ID — to the
-// concrete ID of a live session. The API layer supplies its session target
-// resolution; extmsg stays free of session-layer imports. It is required
-// only to publish on agent-bound conversations.
+// ResolveSessionSelector is required only to publish on agent-bound
+// conversations. Without it, a 1:1 binding accepts only its exact owner
+// selector.
 type OutboundDeps struct {
 	Services               Services
 	Registry               *AdapterRegistry
 	EmitEvent              func(eventType, subject string, payload events.Payload)
-	ResolveSessionSelector func(ctx context.Context, selector string) (string, error)
+	ResolveSessionSelector SessionSelectorResolver
+}
+
+// outboundRoute is how HandleOutbound authorized a publish: the session the
+// publish is credited to (delivery context owner and event subject) and, on a
+// binding path, the binding generation.
+type outboundRoute struct {
+	publishingSession string
+	bindingGeneration int64
 }
 
 // HandleOutbound publishes a message from a session to an external conversation.
@@ -80,83 +93,9 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 	}
 
 	// Step 2: Authorize the publish.
-	//
-	// publishingSession is the session we credit for the publish (delivery
-	// context owner + event subject). On the binding path this is the
-	// binding's session; on the group fallback path it is the caller's
-	// session. bindingGeneration is non-zero only on the binding path.
-	var publishingSession string
-	var bindingGeneration int64
-	agentBound := binding != nil && binding.AgentName != ""
-	switch {
-	case agentBound:
-		// Agent-bound conversations defer session identity to delivery
-		// time: the publish is authorized when the caller's session is
-		// the one the bound agent currently resolves to.
-		if deps.ResolveSessionSelector == nil {
-			return nil, fmt.Errorf("conversation %s/%s is bound to agent %s but no session selector resolution is available",
-				req.Conversation.Provider, req.Conversation.ConversationID, binding.AgentName)
-		}
-		agentSessionID, err := deps.ResolveSessionSelector(ctx, binding.AgentName)
-		if err != nil {
-			return nil, fmt.Errorf("resolving bound agent %q session: %w", binding.AgentName, err)
-		}
-		if req.SessionID != "" {
-			callerSessionID, err := deps.ResolveSessionSelector(ctx, req.SessionID)
-			if err != nil {
-				return nil, fmt.Errorf("resolving publishing session %q: %w", req.SessionID, err)
-			}
-			if callerSessionID != agentSessionID {
-				return nil, fmt.Errorf("session %q does not own binding for conversation %s/%s (bound to agent %s, currently session %s)",
-					req.SessionID, req.Conversation.Provider, req.Conversation.ConversationID, binding.AgentName, agentSessionID)
-			}
-		}
-		publishingSession = agentSessionID
-		bindingGeneration = binding.BindingGeneration
-	case binding != nil:
-		if req.SessionID != "" && binding.SessionID != req.SessionID {
-			// A binding stored under another address of the caller's own
-			// live session (a seat, session name or alias) is still its
-			// binding.
-			same, err := sameLiveSession(ctx, deps.ResolveSessionSelector, req.SessionID, binding.SessionID)
-			if err != nil {
-				return nil, err
-			}
-			if !same {
-				// Cross-wire: the caller is trying to post into a channel
-				// owned by another session. Surface it as a structured
-				// warning before rejecting, so the otherwise-silent misroute
-				// is observable (RCA gc-5aie6). The error contract below is
-				// unchanged.
-				if deps.EmitEvent != nil {
-					deps.EmitEvent(events.ExtMsgOutboundChannelMismatch, req.SessionID, OutboundChannelMismatchPayload{
-						Provider:       req.Conversation.Provider,
-						ConversationID: req.Conversation.ConversationID,
-						PostingSession: req.SessionID,
-						OwnerSession:   binding.SessionID,
-					})
-				}
-				return nil, fmt.Errorf("session %q does not own binding for conversation %s/%s (bound to %s)",
-					req.SessionID, req.Conversation.Provider, req.Conversation.ConversationID, binding.SessionID)
-			}
-		}
-		publishingSession = binding.SessionID
-		bindingGeneration = binding.BindingGeneration
-	case req.SessionID == "":
-		// No binding and no caller session — preserve the historical error
-		// string so external callers that pattern-match it stay green.
-		return nil, fmt.Errorf("no active binding for conversation %s/%s",
-			req.Conversation.Provider, req.Conversation.ConversationID)
-	default:
-		decision, err := deps.Services.Groups.ResolveOutbound(ctx, req.Conversation, req.SessionID)
-		if err != nil {
-			return nil, fmt.Errorf("resolving group route: %w", err)
-		}
-		if decision == nil || decision.Match != GroupRouteParticipantMatch {
-			return nil, fmt.Errorf("no active binding for conversation %s/%s",
-				req.Conversation.Provider, req.Conversation.ConversationID)
-		}
-		publishingSession = req.SessionID
+	route, err := authorizeOutbound(ctx, deps, binding, req)
+	if err != nil {
+		return nil, err
 	}
 
 	// Step 3: Look up adapter.
@@ -206,11 +145,11 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 	// agent binding does not pin, so the transcript is the authoritative
 	// outbound record there too.
 	now := time.Now()
-	if binding != nil && !agentBound {
+	if binding != nil && binding.AgentName == "" {
 		dc := DeliveryContextRecord{
-			SessionID:         publishingSession,
+			SessionID:         route.publishingSession,
 			Conversation:      req.Conversation,
-			BindingGeneration: bindingGeneration,
+			BindingGeneration: route.bindingGeneration,
 			LastPublishedAt:   now,
 			LastMessageID:     receipt.MessageID,
 			SourceSessionID:   req.SessionID,
@@ -245,11 +184,13 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 
 	// Step 7: Emit event.
 	// Wake and peer fanout are handled by the caller. The event subject is
-	// the publishing session — identical to binding.SessionID on the
-	// binding path (Step 2 enforces equality with req.SessionID), and the
-	// caller's session on the group fallback path.
+	// the publishing session. On the 1:1 binding path it is the binding's
+	// stored owner selector, which differs from req.SessionID when Step 2
+	// admitted the owner presenting another address of the same live
+	// session. On the agent-binding path it is the session the agent
+	// resolves to, and on the group fallback path the caller's session.
 	if deps.EmitEvent != nil {
-		deps.EmitEvent(events.ExtMsgOutbound, publishingSession, OutboundEventPayload{
+		deps.EmitEvent(events.ExtMsgOutbound, route.publishingSession, OutboundEventPayload{
 			Provider:       req.Conversation.Provider,
 			ConversationID: req.Conversation.ConversationID,
 			Session:        req.SessionID,
@@ -260,13 +201,113 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 	return result, nil
 }
 
+// authorizeOutbound is HandleOutbound's Step 2: it authorizes a publish to
+// req.Conversation, whose active binding is binding (nil when unbound).
+func authorizeOutbound(ctx context.Context, deps OutboundDeps, binding *SessionBindingRecord, req OutboundRequest) (outboundRoute, error) {
+	switch {
+	case binding != nil && binding.AgentName != "":
+		return authorizeAgentBinding(ctx, deps.ResolveSessionSelector, *binding, req)
+	case binding != nil:
+		return authorizeSessionBinding(ctx, deps, *binding, req)
+	case req.SessionID == "":
+		// No binding and no caller session — preserve the historical error
+		// string so external callers that pattern-match it stay green.
+		return outboundRoute{}, fmt.Errorf("no active binding for conversation %s/%s",
+			req.Conversation.Provider, req.Conversation.ConversationID)
+	default:
+		return authorizeGroupRoute(ctx, deps.Services.Groups, req)
+	}
+}
+
+// authorizeAgentBinding authorizes a publish on an agent-bound conversation.
+// Agent-bound conversations defer session identity to delivery time: the
+// publish is authorized when the caller's session is the one the bound agent
+// currently resolves to, and is credited to that session.
+func authorizeAgentBinding(ctx context.Context, resolve SessionSelectorResolver, binding SessionBindingRecord, req OutboundRequest) (outboundRoute, error) {
+	if resolve == nil {
+		return outboundRoute{}, fmt.Errorf("conversation %s/%s is bound to agent %s but no session selector resolution is available",
+			req.Conversation.Provider, req.Conversation.ConversationID, binding.AgentName)
+	}
+	agentSessionID, err := resolve(ctx, binding.AgentName)
+	if err != nil {
+		return outboundRoute{}, fmt.Errorf("resolving bound agent %q session: %w", binding.AgentName, err)
+	}
+	if req.SessionID != "" {
+		callerSessionID, err := resolve(ctx, req.SessionID)
+		if err != nil {
+			return outboundRoute{}, fmt.Errorf("resolving publishing session %q: %w", req.SessionID, err)
+		}
+		if callerSessionID != agentSessionID {
+			return outboundRoute{}, fmt.Errorf("session %q does not own binding for conversation %s/%s (bound to agent %s, currently session %s)",
+				req.SessionID, req.Conversation.Provider, req.Conversation.ConversationID, binding.AgentName, agentSessionID)
+		}
+	}
+	return outboundRoute{publishingSession: agentSessionID, bindingGeneration: binding.BindingGeneration}, nil
+}
+
+// authorizeSessionBinding authorizes a publish on a conversation bound 1:1 to
+// a session when the caller owns the binding (ownsSessionBinding), and
+// credits it to the binding's session.
+func authorizeSessionBinding(ctx context.Context, deps OutboundDeps, binding SessionBindingRecord, req OutboundRequest) (outboundRoute, error) {
+	owned, err := ownsSessionBinding(ctx, deps.ResolveSessionSelector, req.SessionID, binding)
+	if err != nil {
+		return outboundRoute{}, err
+	}
+	if !owned {
+		// Cross-wire: the caller is trying to post into a channel owned by
+		// another session. Surface it as a structured warning before
+		// rejecting, so the otherwise-silent misroute is observable (RCA
+		// gc-5aie6). The error contract below is unchanged.
+		if deps.EmitEvent != nil {
+			deps.EmitEvent(events.ExtMsgOutboundChannelMismatch, req.SessionID, OutboundChannelMismatchPayload{
+				Provider:       req.Conversation.Provider,
+				ConversationID: req.Conversation.ConversationID,
+				PostingSession: req.SessionID,
+				OwnerSession:   binding.SessionID,
+			})
+		}
+		return outboundRoute{}, fmt.Errorf("session %q does not own binding for conversation %s/%s (bound to %s)",
+			req.SessionID, req.Conversation.Provider, req.Conversation.ConversationID, binding.SessionID)
+	}
+	return outboundRoute{publishingSession: binding.SessionID, bindingGeneration: binding.BindingGeneration}, nil
+}
+
+// authorizeGroupRoute authorizes a publish on an unbound conversation when
+// the caller is a participant of the group bound to it, and credits it to the
+// caller's session.
+func authorizeGroupRoute(ctx context.Context, groups GroupService, req OutboundRequest) (outboundRoute, error) {
+	decision, err := groups.ResolveOutbound(ctx, req.Conversation, req.SessionID)
+	if err != nil {
+		return outboundRoute{}, fmt.Errorf("resolving group route: %w", err)
+	}
+	if decision == nil || decision.Match != GroupRouteParticipantMatch {
+		return outboundRoute{}, fmt.Errorf("no active binding for conversation %s/%s",
+			req.Conversation.Provider, req.Conversation.ConversationID)
+	}
+	return outboundRoute{publishingSession: req.SessionID}, nil
+}
+
+// ownsSessionBinding reports whether the session presenting caller owns the
+// 1:1 session binding: it presents the binding's stored owner selector, or
+// another address of the same live session (sameLiveSession), since a binding
+// stored under a seat, session name or alias is still that session's. An
+// empty caller asserts no session and is not checked. HandleOutbound
+// authorizes a publish through a session binding by this rule, and
+// ListPublishTargets lists a session binding by it.
+func ownsSessionBinding(ctx context.Context, resolve SessionSelectorResolver, caller string, binding SessionBindingRecord) (bool, error) {
+	if caller == "" || binding.SessionID == caller {
+		return true, nil
+	}
+	return sameLiveSession(ctx, resolve, caller, binding.SessionID)
+}
+
 // sameLiveSession reports whether two different selectors name the same live
 // session, so a 1:1 binding stored under one address of a session (a seat,
 // session name or alias) is owned by the same session presenting another (its
 // live bead ID). A nil resolver, or a selector that names no session, is not
 // the same session. Any other resolver failure is returned as a safe
 // operation error that carries neither selector.
-func sameLiveSession(ctx context.Context, resolve func(context.Context, string) (string, error), caller, owner string) (bool, error) {
+func sameLiveSession(ctx context.Context, resolve SessionSelectorResolver, caller, owner string) (bool, error) {
 	if resolve == nil {
 		return false, nil
 	}

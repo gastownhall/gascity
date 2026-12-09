@@ -2,6 +2,7 @@ package extmsg
 
 import (
 	"context"
+	"maps"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -12,7 +13,7 @@ import (
 func TestListPublishTargets_SeatKeyedParticipantByLiveBeadID(t *testing.T) {
 	room := newSeatKeyedRoom(t)
 
-	targets, err := room.fabric.Bindings.ListPublishTargets(context.Background(), room.liveID)
+	targets, err := room.fabric.Bindings.ListPublishTargets(context.Background(), room.liveID, nil)
 	if err != nil {
 		t.Fatalf("ListPublishTargets(live bead ID): %v", err)
 	}
@@ -29,7 +30,7 @@ func TestListPublishTargets_SeatKeyedParticipantByLiveBeadID(t *testing.T) {
 	}
 
 	unrelatedID := makeSessionBeadWith(t, room.sessions, map[string]string{"session_name": "rig/unrelated"})
-	targets, err = room.fabric.Bindings.ListPublishTargets(context.Background(), unrelatedID)
+	targets, err = room.fabric.Bindings.ListPublishTargets(context.Background(), unrelatedID, nil)
 	if err != nil {
 		t.Fatalf("ListPublishTargets(unrelated): %v", err)
 	}
@@ -39,12 +40,14 @@ func TestListPublishTargets_SeatKeyedParticipantByLiveBeadID(t *testing.T) {
 }
 
 // publishTargetCity is one live session (bead ID, session_name rig/worker,
-// alias wk) and one other live session, over a single messaging store.
+// alias wk) and one other live session, over a single store. resolve is a
+// session selector resolver over the same sessions.
 type publishTargetCity struct {
-	fabric  Services
-	resolve func(context.Context, string) (string, error)
-	liveID  string
-	otherID string
+	fabric   Services
+	sessions *beads.MemStore
+	resolve  SessionSelectorResolver
+	liveID   string
+	otherID  string
 }
 
 func newPublishTargetCity(t *testing.T) publishTargetCity {
@@ -57,7 +60,8 @@ func newPublishTargetCity(t *testing.T) publishTargetCity {
 		t.Fatalf("NewServicesWithSessionDirectory: %v", err)
 	}
 	return publishTargetCity{
-		fabric: fabric,
+		fabric:   fabric,
+		sessions: store,
 		resolve: func(_ context.Context, selector string) (string, error) {
 			info, err := directory.ResolveAddress(selector, false)
 			return info.ID, err
@@ -76,6 +80,19 @@ func (c publishTargetCity) bind(t *testing.T, ref ConversationRef, sessionID str
 	})
 	if err != nil {
 		t.Fatalf("Bind(%s, %s): %v", ref.ConversationID, sessionID, err)
+	}
+	return binding
+}
+
+func (c publishTargetCity) bindAgent(t *testing.T, ref ConversationRef, agent string) SessionBindingRecord {
+	t.Helper()
+	binding, err := c.fabric.Bindings.Bind(context.Background(), testControllerCaller(), BindInput{
+		Conversation: ref,
+		AgentName:    agent,
+		Now:          testNow(),
+	})
+	if err != nil {
+		t.Fatalf("Bind(%s, agent %s): %v", ref.ConversationID, agent, err)
 	}
 	return binding
 }
@@ -102,8 +119,49 @@ func (c publishTargetCity) joinRoom(t *testing.T, ref ConversationRef, sessionID
 	return group, participant
 }
 
+// targets lists selector's publish targets through resolve, keyed by
+// conversation ID.
+func (c publishTargetCity) targets(t *testing.T, selector string, resolve SessionSelectorResolver) map[string]PublishTarget {
+	t.Helper()
+	targets, err := c.fabric.Bindings.ListPublishTargets(context.Background(), selector, resolve)
+	if err != nil {
+		t.Fatalf("ListPublishTargets(%s): %v", selector, err)
+	}
+	got := make(map[string]PublishTarget, len(targets))
+	for _, target := range targets {
+		got[target.Conversation.ConversationID] = target
+	}
+	if len(got) != len(targets) {
+		t.Fatalf("ListPublishTargets(%s) = %#v, want one target per conversation", selector, targets)
+	}
+	return got
+}
+
+// publish runs HandleOutbound for selector on ref with resolve as its session
+// selector resolver, and returns its error.
+func (c publishTargetCity) publish(t *testing.T, selector string, ref ConversationRef, resolve SessionSelectorResolver) error {
+	t.Helper()
+	adapter, _, deps := newOutboundDepsFor(c.fabric, ref)
+	deps.ResolveSessionSelector = resolve
+	_, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+		SessionID:    selector,
+		Conversation: ref,
+		Text:         "hello",
+	})
+	if err == nil && len(adapter.publishs) != 1 {
+		t.Fatalf("adapter publishes for %s = %d, want 1", ref.ConversationID, len(adapter.publishs))
+	}
+	return err
+}
+
 func roomRef(id string) ConversationRef {
 	ref := seatKeyedRoomRef()
+	ref.ConversationID = id
+	return ref
+}
+
+func threadRef(id string) ConversationRef {
+	ref := testConversationRef()
 	ref.ConversationID = id
 	return ref
 }
@@ -126,16 +184,9 @@ func TestListPublishTargets_RoutesBindingsAndRoomsByEveryAddress(t *testing.T) {
 
 	for _, selector := range []string{city.liveID, "rig/worker", "wk"} {
 		t.Run(selector, func(t *testing.T) {
-			targets, err := city.fabric.Bindings.ListPublishTargets(context.Background(), selector)
-			if err != nil {
-				t.Fatalf("ListPublishTargets: %v", err)
-			}
-			got := make(map[string]PublishTarget, len(targets))
-			for _, target := range targets {
-				got[target.Conversation.ConversationID] = target
-			}
-			if len(got) != len(targets) || len(got) != 3 {
-				t.Fatalf("targets = %#v, want one each for %s, %s and %s", targets, thread.ConversationID, open.ConversationID, bound.ConversationID)
+			got := city.targets(t, selector, city.resolve)
+			if len(got) != 3 {
+				t.Fatalf("targets = %#v, want one each for %s, %s and %s", got, thread.ConversationID, open.ConversationID, bound.ConversationID)
 			}
 			if target := got[thread.ConversationID]; target.Route != PublishRouteBinding || target.BindingID != direct.ID {
 				t.Fatalf("1:1 target = %#v, want binding %s", target, direct.ID)
@@ -150,30 +201,151 @@ func TestListPublishTargets_RoutesBindingsAndRoomsByEveryAddress(t *testing.T) {
 				t.Fatalf("room bound to another session listed: %#v", got[foreign.ConversationID])
 			}
 
-			for _, target := range targets {
-				adapter, _, deps := newOutboundDepsFor(city.fabric, target.Conversation)
-				deps.ResolveSessionSelector = city.resolve
-				if _, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
-					SessionID:    selector,
-					Conversation: target.Conversation,
-					Text:         "hello",
-				}); err != nil {
+			for _, target := range got {
+				if err := city.publish(t, selector, target.Conversation, city.resolve); err != nil {
 					t.Fatalf("HandleOutbound(%s) for listed target: %v", target.Conversation.ConversationID, err)
 				}
-				if len(adapter.publishs) != 1 {
-					t.Fatalf("adapter publishes for %s = %d, want 1", target.Conversation.ConversationID, len(adapter.publishs))
+			}
+			if err := city.publish(t, selector, foreign, city.resolve); err == nil {
+				t.Fatalf("HandleOutbound(%s) accepted a room bound to another session", foreign.ConversationID)
+			}
+		})
+	}
+
+	got := city.targets(t, city.otherID, city.resolve)
+	if target, ok := got[foreign.ConversationID]; len(got) != 1 || !ok || target.Route != PublishRouteBinding {
+		t.Fatalf("ListPublishTargets(other) = %#v, want only its binding on %s", got, foreign.ConversationID)
+	}
+}
+
+// TestListPublishTargets_AgentBindingsMatchOutbound covers agent-bound
+// conversations: one is listed, as a direct conversation or as a room the
+// session participates in, exactly when its agent resolves, through the
+// resolver HandleOutbound authorizes with, to the querying live session, and
+// HandleOutbound accepts a publish from that session to every listed one and
+// to no other.
+func TestListPublishTargets_AgentBindingsMatchOutbound(t *testing.T) {
+	city := newPublishTargetCity(t)
+	// A named session carries its configured identity, the name an agent
+	// binding stores, as its alias.
+	helperID := makeSessionBeadWith(t, city.sessions, map[string]string{"session_name": "rig--helper", "alias": "rig/helper"})
+	makeSessionBeadWith(t, city.sessions, map[string]string{"session_name": "rig--other-agent", "alias": "rig/other-agent"})
+
+	direct := city.bindAgent(t, threadRef("dm-helper"), "rig/helper")
+	room := roomRef("room-bound-to-my-agent")
+	city.joinRoom(t, room, helperID)
+	roomBinding := city.bindAgent(t, room, "rig/helper")
+
+	otherRoom := roomRef("room-bound-to-other-agent")
+	city.joinRoom(t, otherRoom, helperID)
+	refused := []ConversationRef{
+		city.bindAgent(t, threadRef("dm-other-agent"), "rig/other-agent").Conversation,
+		city.bindAgent(t, threadRef("dm-no-live-session"), "rig/asleep").Conversation,
+		city.bindAgent(t, otherRoom, "rig/other-agent").Conversation,
+	}
+
+	want := map[string]PublishTarget{
+		direct.Conversation.ConversationID: {Conversation: direct.Conversation, Route: PublishRouteBinding, BindingID: direct.ID, SessionID: helperID},
+		room.ConversationID:                {Conversation: room, Route: PublishRouteBinding, BindingID: roomBinding.ID, SessionID: helperID},
+	}
+	for _, selector := range []string{helperID, "rig/helper", "rig--helper"} {
+		t.Run(selector, func(t *testing.T) {
+			got := city.targets(t, selector, city.resolve)
+			if !maps.Equal(got, want) {
+				t.Fatalf("targets = %#v, want %#v", got, want)
+			}
+			for _, target := range got {
+				if err := city.publish(t, selector, target.Conversation, city.resolve); err != nil {
+					t.Fatalf("HandleOutbound(%s) for listed target: %v", target.Conversation.ConversationID, err)
+				}
+			}
+			for _, ref := range refused {
+				if err := city.publish(t, selector, ref, city.resolve); err == nil {
+					t.Fatalf("HandleOutbound(%s) accepted an agent-bound conversation discovery omits", ref.ConversationID)
 				}
 			}
 		})
 	}
 
-	targets, err := city.fabric.Bindings.ListPublishTargets(context.Background(), city.otherID)
-	if err != nil {
-		t.Fatalf("ListPublishTargets(other): %v", err)
+	t.Run("agent resolving ambiguously", func(t *testing.T) {
+		resolve := func(ctx context.Context, selector string) (string, error) {
+			if selector == "rig/helper" {
+				return "", session.ErrAmbiguous
+			}
+			return city.resolve(ctx, selector)
+		}
+		if got := city.targets(t, helperID, resolve); len(got) != 0 {
+			t.Fatalf("targets = %#v, want none", got)
+		}
+		if err := city.publish(t, helperID, direct.Conversation, resolve); err == nil {
+			t.Fatal("HandleOutbound accepted an agent binding whose agent resolves ambiguously")
+		}
+	})
+
+	t.Run("without a resolver", func(t *testing.T) {
+		if got := city.targets(t, helperID, nil); len(got) != 0 {
+			t.Fatalf("targets = %#v, want none", got)
+		}
+		if err := city.publish(t, helperID, direct.Conversation, nil); err == nil {
+			t.Fatal("HandleOutbound accepted an agent binding without a resolver")
+		}
+	})
+}
+
+// TestListPublishTargets_SessionBindingOwnedAsOutboundDecides covers the 1:1
+// owner rule discovery shares with HandleOutbound: a binding stored under
+// another address of the caller's live session is listed only when the
+// resolver confirms both name that session, so a caller the resolver does not
+// resolve (a named session whose identity left the config, say) is offered no
+// binding HandleOutbound refuses.
+func TestListPublishTargets_SessionBindingOwnedAsOutboundDecides(t *testing.T) {
+	city := newPublishTargetCity(t)
+	thread := city.bind(t, testConversationRef(), "wk").Conversation
+
+	got := city.targets(t, city.liveID, city.resolve)
+	if target, ok := got[thread.ConversationID]; len(got) != 1 || !ok || target.Route != PublishRouteBinding {
+		t.Fatalf("targets = %#v, want the alias-keyed binding on %s", got, thread.ConversationID)
 	}
-	if len(targets) != 1 || targets[0].Conversation.ConversationID != foreign.ConversationID || targets[0].Route != PublishRouteBinding {
-		t.Fatalf("ListPublishTargets(other) = %#v, want only its binding on %s", targets, foreign.ConversationID)
+	if err := city.publish(t, city.liveID, thread, city.resolve); err != nil {
+		t.Fatalf("HandleOutbound(listed binding): %v", err)
 	}
+
+	callerNotResolved := func(ctx context.Context, selector string) (string, error) {
+		if selector == city.liveID {
+			return "", session.ErrSessionNotFound
+		}
+		return city.resolve(ctx, selector)
+	}
+	for name, resolve := range map[string]SessionSelectorResolver{
+		"caller not resolved": callerNotResolved,
+		"without a resolver":  nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := city.targets(t, city.liveID, resolve); len(got) != 0 {
+				t.Fatalf("targets = %#v, want none", got)
+			}
+			if err := city.publish(t, city.liveID, thread, resolve); err == nil {
+				t.Fatal("HandleOutbound accepted a binding discovery omits")
+			}
+			if got := city.targets(t, "wk", resolve); len(got) != 1 {
+				t.Fatalf("targets(exact owner selector) = %#v, want the binding", got)
+			}
+		})
+	}
+}
+
+// TestListPublishTargets_FailsClosedOnResolverError covers a resolver failure
+// other than not-found or ambiguous: discovery returns a safe operation error
+// that names no selector instead of a partial list.
+func TestListPublishTargets_FailsClosedOnResolverError(t *testing.T) {
+	city := newPublishTargetCity(t)
+	city.bindAgent(t, threadRef("dm-worker"), "rig/worker")
+	resolve := func(context.Context, string) (string, error) {
+		return "", unsafeSessionDirectoryError("rig/worker", city.liveID)
+	}
+
+	_, err := city.fabric.Bindings.ListPublishTargets(context.Background(), city.liveID, resolve)
+	requireSessionDirectoryFailure(t, err, "resolve publish target session", "rig/worker", city.liveID)
 }
 
 func TestListPublishTargets_AmbiguousSelectorIsExactOnly(t *testing.T) {
@@ -190,7 +362,7 @@ func TestListPublishTargets_AmbiguousSelectorIsExactOnly(t *testing.T) {
 	city.joinRoom(t, roomRef("room-other-address"), "gc-live")
 	directory.err = session.ErrAmbiguous
 
-	targets, err := fabric.Bindings.ListPublishTargets(context.Background(), "rig/worker")
+	targets, err := fabric.Bindings.ListPublishTargets(context.Background(), "rig/worker", nil)
 	if err != nil {
 		t.Fatalf("ListPublishTargets: %v", err)
 	}
@@ -210,19 +382,17 @@ func TestListPublishTargets_NameKeyedParticipantBeforeReaperTick(t *testing.T) {
 		t.Fatalf("participant SessionID = %q, want the name key rig/worker", participant.SessionID)
 	}
 
-	targets, err := city.fabric.Bindings.ListPublishTargets(context.Background(), city.liveID)
-	if err != nil {
-		t.Fatalf("ListPublishTargets: %v", err)
-	}
-	if len(targets) != 1 || targets[0].Route != PublishRouteGroup || targets[0].GroupID != group.ID || targets[0].ParticipantID != participant.ID {
-		t.Fatalf("targets = %#v, want one group target for group %s participant %s", targets, group.ID, participant.ID)
+	got := city.targets(t, city.liveID, city.resolve)
+	if target, ok := got[room.ConversationID]; len(got) != 1 || !ok || target.Route != PublishRouteGroup || target.GroupID != group.ID || target.ParticipantID != participant.ID {
+		t.Fatalf("targets = %#v, want one group target for group %s participant %s", got, group.ID, participant.ID)
 	}
 }
 
 // TestListPublishTargets_ExcludesRoomBoundToOtherSessionOrAgent covers the
 // binding-first rule: a room whose root conversation carries an active binding
-// owned by another session, or bound to an agent, is omitted even though the
-// queried session participates in it.
+// owned by another session, or bound to an agent that does not resolve to the
+// queried session, is omitted even though the queried session participates in
+// it.
 func TestListPublishTargets_ExcludesRoomBoundToOtherSessionOrAgent(t *testing.T) {
 	city := newPublishTargetCity(t)
 
@@ -232,19 +402,9 @@ func TestListPublishTargets_ExcludesRoomBoundToOtherSessionOrAgent(t *testing.T)
 
 	boundToAgent := roomRef("room-bound-to-agent")
 	city.joinRoom(t, boundToAgent, city.liveID)
-	if _, err := city.fabric.Bindings.Bind(context.Background(), testControllerCaller(), BindInput{
-		Conversation: boundToAgent,
-		AgentName:    "worker-agent",
-		Now:          testNow(),
-	}); err != nil {
-		t.Fatalf("Bind(agent): %v", err)
-	}
+	city.bindAgent(t, boundToAgent, "worker-agent")
 
-	targets, err := city.fabric.Bindings.ListPublishTargets(context.Background(), city.liveID)
-	if err != nil {
-		t.Fatalf("ListPublishTargets: %v", err)
-	}
-	if len(targets) != 0 {
-		t.Fatalf("targets = %#v, want none: both rooms are bound to other targets", targets)
+	if got := city.targets(t, city.liveID, city.resolve); len(got) != 0 {
+		t.Fatalf("targets = %#v, want none: both rooms are bound to other targets", got)
 	}
 }

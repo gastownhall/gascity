@@ -211,8 +211,9 @@ func (s *Server) humaHandleExtMsgBindingList(ctx context.Context, input *ExtMsgB
 
 // humaHandleExtMsgPublishTargetList is the Huma-typed handler for
 // GET /v0/extmsg/publish-targets: every conversation the session may publish
-// to, through its 1:1 bindings and the rooms it participates in under any of
-// its addresses.
+// to, through its 1:1 bindings, the agent bindings whose agent resolves to it
+// and the rooms it participates in under any of its addresses. Discovery
+// resolves selectors with the resolver outbound publishes are authorized with.
 func (s *Server) humaHandleExtMsgPublishTargetList(ctx context.Context, input *ExtMsgPublishTargetListInput) (*ListOutput[extmsg.PublishTarget], error) {
 	index := s.latestIndex()
 	svc, err := s.humaExtmsgServices()
@@ -220,7 +221,7 @@ func (s *Server) humaHandleExtMsgPublishTargetList(ctx context.Context, input *E
 		return nil, err
 	}
 
-	targets, err := svc.Bindings.ListPublishTargets(ctx, input.SessionID)
+	targets, err := svc.Bindings.ListPublishTargets(ctx, input.SessionID, s.extmsgResolveSessionSelector())
 	if err != nil {
 		if errors.Is(err, extmsg.ErrInvalidInput) {
 			return nil, apierr.InvalidRequest.Msg(err.Error())

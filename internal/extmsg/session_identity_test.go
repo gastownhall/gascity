@@ -302,7 +302,7 @@ func TestSeatKeyedRoomFailsClosedOnSessionDirectoryError(t *testing.T) {
 
 	t.Run("publish targets", func(t *testing.T) {
 		room := setup(t)
-		_, err := room.fabric.Bindings.ListPublishTargets(context.Background(), room.liveID)
+		_, err := room.fabric.Bindings.ListPublishTargets(context.Background(), room.liveID, nil)
 		requireSessionDirectoryFailure(t, err, "resolve session identity", room.seat, room.liveID)
 	})
 

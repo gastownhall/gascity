@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
@@ -155,6 +156,120 @@ func TestHandleExtMsgPublishTargetsFindsSeatKeyedRoomByLiveBeadID(t *testing.T) 
 	got := resp.Items[0]
 	if got.Route != extmsg.PublishRouteGroup || got.Conversation != room.ref || got.GroupID != room.group.ID || got.ParticipantID != room.participant.ID || got.Handle != room.participant.Handle {
 		t.Fatalf("publish target = %#v, want group route on %+v for participant %s (%s) in %s", got, room.ref, room.participant.ID, room.participant.Handle, room.group.ID)
+	}
+}
+
+// listExtMsgPublishTargetConversations returns the conversations
+// GET /extmsg/publish-targets lists for selector, keyed by conversation ID.
+func listExtMsgPublishTargetConversations(t *testing.T, fs *fakeState, srv *Server, selector string) map[string]extmsg.ConversationRef {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, cityURL(fs, "/extmsg/publish-targets?session_id=")+url.QueryEscape(selector), nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("publish-targets(%s) status = %d, want 200; body: %s", selector, rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Items []extmsg.PublishTarget `json:"items"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode publish-targets(%s): %v", selector, err)
+	}
+	got := make(map[string]extmsg.ConversationRef, len(resp.Items))
+	for _, item := range resp.Items {
+		got[item.Conversation.ConversationID] = item.Conversation
+	}
+	return got
+}
+
+// TestHandleExtMsgPublishTargetsMatchOutboundThroughServerResolver walks
+// GET /extmsg/publish-targets → POST /extmsg/outbound through the server's own
+// session selector resolver, for a named session's live bead ID and for its
+// configured identity: every conversation listed publishes (an agent binding,
+// a room bound to the agent, a 1:1 binding stored under the configured
+// identity and a room joined under it), and a conversation bound to another
+// session is neither listed nor accepted.
+func TestHandleExtMsgPublishTargetsMatchOutboundThroughServerResolver(t *testing.T) {
+	fs, srv, services, agentThread := newExtMsgAgentBindingFixture(t)
+	caller := extmsg.Caller{Kind: extmsg.CallerController, ID: "test"}
+	liveID, err := srv.resolveSessionIDMaterializingNamed(beadstest.Sessions(fs.cityBeadStore), "myrig/worker")
+	if err != nil {
+		t.Fatalf("materialize myrig/worker: %v", err)
+	}
+	imposter := createTestSession(t, fs.cityBeadStore, fs.sp, "Imposter")
+	conversation := func(id string, kind extmsg.ConversationKind) extmsg.ConversationRef {
+		ref := agentThread
+		ref.ConversationID = id
+		ref.Kind = kind
+		return ref
+	}
+	bind := func(ref extmsg.ConversationRef, input extmsg.BindInput) {
+		t.Helper()
+		input.Conversation = ref
+		input.Now = time.Now().UTC()
+		if _, err := services.Bindings.Bind(context.Background(), caller, input); err != nil {
+			t.Fatalf("Bind(%s): %v", ref.ConversationID, err)
+		}
+	}
+	join := func(ref extmsg.ConversationRef, sessionID string) {
+		t.Helper()
+		group, err := services.Groups.EnsureGroup(context.Background(), caller, extmsg.EnsureGroupInput{
+			RootConversation: ref,
+			Mode:             extmsg.GroupModeLauncher,
+			DefaultHandle:    "worker",
+		})
+		if err != nil {
+			t.Fatalf("EnsureGroup(%s): %v", ref.ConversationID, err)
+		}
+		if _, err := services.Groups.UpsertParticipant(context.Background(), caller, extmsg.UpsertParticipantInput{
+			GroupID:   group.ID,
+			Handle:    "worker",
+			SessionID: sessionID,
+			Public:    true,
+		}); err != nil {
+			t.Fatalf("UpsertParticipant(%s): %v", ref.ConversationID, err)
+		}
+	}
+
+	bind(agentThread, extmsg.BindInput{AgentName: "myrig/worker"})
+	agentRoom := conversation("room-agent", extmsg.ConversationRoom)
+	join(agentRoom, liveID)
+	bind(agentRoom, extmsg.BindInput{AgentName: "myrig/worker"})
+	identityThread := conversation("thread-identity", extmsg.ConversationThread)
+	bind(identityThread, extmsg.BindInput{SessionID: "myrig/worker"})
+	seatRoom := conversation("room-seat", extmsg.ConversationRoom)
+	join(seatRoom, "myrig/worker")
+	foreign := conversation("thread-foreign", extmsg.ConversationThread)
+	bind(foreign, extmsg.BindInput{SessionID: imposter.ID})
+
+	want := []string{agentThread.ConversationID, agentRoom.ConversationID, identityThread.ConversationID, seatRoom.ConversationID}
+	for _, selector := range []string{liveID, "myrig/worker"} {
+		got := listExtMsgPublishTargetConversations(t, fs, srv, selector)
+		if len(got) != len(want) {
+			t.Fatalf("publish-targets(%s) = %v, want %v", selector, got, want)
+		}
+		for _, id := range want {
+			ref, ok := got[id]
+			if !ok {
+				t.Fatalf("publish-targets(%s) = %v, want %s listed", selector, got, id)
+			}
+			rec := postExtMsg(t, fs, srv, "/extmsg/outbound", map[string]any{
+				"session_id":   selector,
+				"conversation": conversationBody(ref),
+				"text":         "hello from " + selector,
+			})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("outbound(%s, %s) status = %d, want 200; body: %s", selector, id, rec.Code, rec.Body.String())
+			}
+		}
+		rec := postExtMsg(t, fs, srv, "/extmsg/outbound", map[string]any{
+			"session_id":   selector,
+			"conversation": conversationBody(foreign),
+			"text":         "not my conversation",
+		})
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("outbound(%s, foreign) status = %d, want %d; body: %s", selector, rec.Code, http.StatusUnprocessableEntity, rec.Body.String())
+		}
 	}
 }
 
