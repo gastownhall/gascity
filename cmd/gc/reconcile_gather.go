@@ -444,7 +444,7 @@ func censusDemandEnv(c *sessionCensus, store beads.Store, rigs map[string]beads.
 type templateMemoKey struct {
 	ID, Template, CommonName, SessionName, SessionNameExplicit, AgentName, Alias string
 	Origin, ManualMetadata, PoolSlot, NamedIdentity                              string
-	Named, PoolManaged, DependencyOnly                                           bool
+	Named, PoolManaged, DependencyOnly, APICreated                               bool
 	TriggerBeadID, TriggerStoreRef, Pack                                         string
 	AliasDeferred                                                                bool
 }
@@ -455,8 +455,8 @@ func templateMemoKeyOf(info session.Info) templateMemoKey {
 		SessionNameExplicit: info.SessionNameExplicit, AgentName: session.AgentNameInfo(info), Alias: info.Alias,
 		Origin: info.SessionOrigin, ManualMetadata: info.ManualSessionMetadata, PoolSlot: info.PoolSlot,
 		NamedIdentity: info.ConfiguredNamedIdentity, Named: info.ConfiguredNamedSession, PoolManaged: info.PoolManaged,
-		DependencyOnly: info.DependencyOnly,
-		TriggerBeadID:  info.TriggerBeadID, TriggerStoreRef: info.TriggerBeadStoreRef, Pack: info.Pack,
+		DependencyOnly: info.DependencyOnly, APICreated: info.APICreated,
+		TriggerBeadID: info.TriggerBeadID, TriggerStoreRef: info.TriggerBeadStoreRef, Pack: info.Pack,
 		AliasDeferred: poolRuntimeAliasIsDeferredInfo(info),
 	}
 }

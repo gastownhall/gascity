@@ -199,7 +199,9 @@ func newSessionBeadSnapshotFromInfosAndCircuits(infos []sessionpkg.Info, circuit
 				sessionNameByAgentName[agentName] = sn
 			}
 		}
-		if isPoolManagedSessionInfo(in) {
+		// Neither a pool seat nor an API-created row (an extra instance of a
+		// multi-session template) is the template's own session.
+		if isPoolManagedSessionInfo(in) || isAPICreatedSessionInfo(in) {
 			continue
 		}
 		if template := in.Template; template != "" {

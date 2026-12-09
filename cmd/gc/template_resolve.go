@@ -132,10 +132,16 @@ type TemplateParams struct {
 	// it when its fresh read finds that bead gone: an operator close won
 	// the race (mc-58gr9).
 	NamedCanonicalOnly bool
-	// ManualSession marks a discovered root created outside pool scale logic
-	// (for example via `gc session new`). These sessions stay desired without
-	// inflating poolDesired for config-managed slots.
+	// ManualSession marks a discovered root whose origin is, or migrates to,
+	// manual: one created outside pool scale logic (for example via
+	// `gc session new`). These sessions stay desired without inflating
+	// poolDesired for config-managed slots.
 	ManualSession bool
+	// APICreated marks a discovered root the API created on a multi-session
+	// template (the api_created marker). Its origin stays ephemeral, so it
+	// stays eligible for routed work, but like a manual session it is
+	// user-owned: never pool capacity. See userOwned.
+	APICreated bool
 	// PoolSlot is the 1-based slot number within the pool. Set during
 	// buildDesiredState for pool instances so syncSessionBeads can stamp
 	// pool_slot metadata without reverse-engineering the slot from the name

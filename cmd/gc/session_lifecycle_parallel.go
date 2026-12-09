@@ -1754,7 +1754,7 @@ func validateConcretePoolPreparedWorkDir(candidate startCandidate, cityPath stri
 }
 
 func concretePoolTemplateWorkDirs(candidate startCandidate, cityPath string, cfg *config.City) (templateDir, concreteDir string, ok bool) {
-	if cfg == nil || candidate.info.ManualSession || candidate.tp.ManualSession || !isPoolManagedSessionInfo(candidate.info) {
+	if cfg == nil || candidate.info.ManualSession || candidate.tp.userOwned() || !isPoolManagedSessionInfo(candidate.info) {
 		return "", "", false
 	}
 	template := strings.TrimSpace(candidate.logicalTemplate(cfg))
