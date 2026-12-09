@@ -461,7 +461,8 @@ jobs:
       # and BD_VERSION — every other job's bd — carries those flags as of
       # v1.3.0, so the row would run there too. It stays here as the single
       # home for the one contract that needs a real CAS-capable bd, and
-      # BD_PREV_VERSION (v1.0.4) still cannot run it. The target refuses to skip.
+      # BD_PREV_VERSION was v1.0.4, which could not run it, until the v1.5.2
+      # bridge raised it to v1.3.0. The target refuses to skip.
       - name: bd conditional-release CAS contract (current)
         run: make test-bd-conditional-release-contract
 
