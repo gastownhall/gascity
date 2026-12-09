@@ -2950,6 +2950,15 @@ func (cr *CityRuntime) reloadConfigTraced(
 			time.Sleep(cityRuntimeReloadLifecycleRetryDelay)
 		}
 	}
+	// A rig whose init failed was left unserved with nothing written into
+	// its scope; the city and every other rig were served. Report each such
+	// rig and apply the config.
+	if partial, ok := unservedRigsOnly(lifecycleErr); ok {
+		for _, rig := range partial.rigs {
+			appendWarning("config reload: " + rig.report())
+		}
+		lifecycleErr = nil
+	}
 	// The lifecycle migrates only a database it is bootstrapping. Every other
 	// one whose schema differs from the linked beads library's goes back to
 	// the operator in the reply, with the command that migrates it, whether
