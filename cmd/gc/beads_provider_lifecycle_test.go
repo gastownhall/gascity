@@ -8463,7 +8463,7 @@ esac
 	if err == nil {
 		t.Fatalf("gc-beads-bd init succeeded although the schema probe never answered:\n%s", out)
 	}
-	if !strings.Contains(string(out), "refusing to force-reinitialize") {
+	if !strings.Contains(string(out), "refusing to initialize") {
 		t.Fatalf("expected a data-safety refusal, got:\n%s", out)
 	}
 	if !strings.Contains(string(out), "connection refused") {
@@ -8816,31 +8816,62 @@ func TestGcBeadsBdInitHealsInterruptedBootstrapBeforeInit(t *testing.T) {
 }
 
 // TestGcBeadsBdInitNeverResetsADatabaseWithIssues is the safety half of the
-// heal: the same dirty working set on a database that holds bd's own tables
-// is not a bootstrap, and the script must leave it alone (no DOLT_RESET) and
-// refuse to initialize over it at all, rather than forcing an init as the
-// old code did and letting bd's guard speak after the damage.
+// heal: the same dirty working set on a database that holds issues is not a
+// bootstrap, and the script must never reset it (no DOLT_RESET). Init reaches
+// that decision at two different points, one per subtest:
+//
+//   - The schema is ready, so the heal runs and its zero-issues check is the
+//     only thing standing between the dirty working set and the reset. The
+//     issue count must have been read, or the subtest would also pass on a
+//     heal that gave up before reaching the check.
+//   - The schema probe reads missing while bd's tables are present, so init
+//     refuses before the heal runs at all, rather than initializing over the
+//     store as the old code did and letting bd's guard speak after the damage.
 func TestGcBeadsBdInitNeverResetsADatabaseWithIssues(t *testing.T) {
-	// Without flock the init dies at its flock guard before the emptiness
-	// revalidation, and "no reset" would hold whatever the stub happened to
-	// answer.
+	// Without flock init dies at a flock guard before either decision point,
+	// and "no reset" would hold whatever the stub happened to answer.
 	requireFlockForTest(t)
-	h := newGcBeadsBdHealTest(t, true, 3, "tables-present")
 
-	out, err := h.runInit(t)
-	if err == nil {
-		t.Fatalf("gc-beads-bd init should refuse to initialize over a database holding bd tables, but succeeded:\n%s", out)
-	}
-	if !strings.Contains(string(out), "holds bd tables but its bd schema stayed unreadable across retries") {
-		t.Fatalf("expected the holds-bd-tables refusal, got:\n%s", out)
-	}
-	sql, _ := h.logs(t)
-	if strings.Contains(sql, "DOLT_RESET") {
-		t.Fatalf("a database with issues must never be reset, got:\n%s\noutput:\n%s", sql, out)
-	}
-	if strings.Contains(string(out), "interrupted bd bootstrap") {
-		t.Fatalf("heal must not announce on a database with issues:\n%s", out)
-	}
+	t.Run("schema ready, the heal declines", func(t *testing.T) {
+		h := newGcBeadsBdHealTest(t, true, 3, "init-done")
+
+		out, err := h.runInit(t)
+		if err != nil {
+			t.Fatalf("gc-beads-bd init failed: %v\n%s", err, out)
+		}
+		sql, _ := h.logs(t)
+		if !strings.Contains(sql, "SELECT COUNT(*) FROM issues") {
+			t.Fatalf("the heal never read the issue count, so its zero-issues check went unexercised:\n%s\noutput:\n%s", sql, out)
+		}
+		if strings.Contains(sql, "DOLT_RESET") {
+			t.Fatalf("a database with issues must never be reset, got:\n%s\noutput:\n%s", sql, out)
+		}
+		if strings.Contains(string(out), "interrupted bd bootstrap") {
+			t.Fatalf("heal must not announce on a database with issues:\n%s", out)
+		}
+	})
+
+	t.Run("schema unreadable over bd tables, refused before the heal", func(t *testing.T) {
+		h := newGcBeadsBdHealTest(t, true, 3, "tables-present")
+
+		out, err := h.runInit(t)
+		if err == nil {
+			t.Fatalf("gc-beads-bd init should refuse to initialize over a database holding bd tables, but succeeded:\n%s", out)
+		}
+		if !strings.Contains(string(out), "holds bd tables but its bd schema stayed unreadable across retries") {
+			t.Fatalf("expected the holds-bd-tables refusal, got:\n%s", out)
+		}
+		sql, bdArgs := h.logs(t)
+		if strings.Contains(sql, "FROM dolt_status") {
+			t.Fatalf("the heal inspected the working set of a database init was refusing:\n%s\noutput:\n%s", sql, out)
+		}
+		if strings.Contains(sql, "DOLT_RESET") {
+			t.Fatalf("a database with issues must never be reset, got:\n%s\noutput:\n%s", sql, out)
+		}
+		if strings.Contains(bdArgs, "init ") {
+			t.Fatalf("bd init ran over a database holding bd tables:\n%s", bdArgs)
+		}
+	})
 }
 
 // TestGcBeadsBdInitHealsOnlyAConfirmedInterruptedBootstrap pins what licenses
@@ -12687,7 +12718,10 @@ esac
 	// database: "table not found: config" until bd init has run. A stub that
 	// answers every query with success reads as an already-initialized
 	// database, which the fresh-scope path correctly ADOPTS instead of
-	// running the bd init this test is about.
+	// running the bd init this test is about. The emptiness probes (the
+	// bd-table count and the schema_migrations existence checks) answer zero
+	// for the same reason: init runs only over a store the revalidation under
+	// the init lock proves empty, and an empty answer is not proof.
 	fakeDolt := filepath.Join(binDir, "dolt")
 	fakeDoltScript := `#!/bin/sh
 set -eu
@@ -12707,6 +12741,10 @@ case "$query" in
     fi
     echo "error on line 1 for query SELECT 1 FROM config LIMIT 1: Error 1146 (HY000): table not found: config" >&2
     exit 1
+    ;;
+  *"FROM information_schema.tables WHERE table_schema = 'fe'"*)
+    printf 'cnt\n0\n'
+    exit 0
     ;;
   *)
     exit 0

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -119,6 +120,107 @@ func TestStoreHoldsBdTablesDistinguishesEmptyFromUndetermined(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestStoreHoldsBdTablesNamesTheReadThatLeftItUndetermined pins what the
+// emptiness refusal tells an operator. Three reads can leave
+// bd_runtime_store_holds_bd_tables undetermined, and they fail for different
+// reasons: the catalog can answer the bd-table count while a lost chunk keeps
+// schema_migrations unreadable. So BD_TABLES_PROBE_ERROR names the read that
+// failed, and a determined answer clears a reason an earlier call left.
+func TestStoreHoldsBdTablesNamesTheReadThatLeftItUndetermined(t *testing.T) {
+	t.Parallel()
+
+	src := readGCBeadsBdScript(t)
+	var functions strings.Builder
+	for _, fn := range []string{
+		"valid_sql_name",
+		"dolt_client",
+		"bd_runtime_bd_table_count",
+		"bd_runtime_schema_cursor",
+		"bd_runtime_schema_migration_count",
+		"bd_runtime_store_holds_bd_tables",
+	} {
+		functions.WriteString(extractShellFunction(t, src, fn) + "\n")
+	}
+
+	for _, tc := range []struct {
+		failing    string
+		want       int
+		wantReason string
+	}{
+		{"count", bdTablesUnknown, "the bd-table count query gave no count"},
+		{"cursor", bdTablesUnknown, "the schema_migrations cursor read gave no version"},
+		{"rows", bdTablesUnknown, "the schema_migrations row count read gave no count"},
+		{"none", bdTablesAbsent, ""},
+	} {
+		t.Run(tc.failing, func(t *testing.T) {
+			binDir := t.TempDir()
+			writeFakeEmptinessReadsDolt(t, binDir, tc.failing)
+			reasonFile := filepath.Join(t.TempDir(), "reason")
+			// The stale reason stands in for an earlier undetermined call;
+			// connect_host is overridden so only the reads are exercised.
+			script := "connect_host() { printf '127.0.0.1'; }\n" +
+				functions.String() +
+				"BD_TABLES_PROBE_ERROR='stale reason from an earlier call'\n" +
+				"rc=0\n" +
+				"bd_runtime_store_holds_bd_tables hq || rc=$?\n" +
+				"printf '%s' \"$BD_TABLES_PROBE_ERROR\" > \"$1\"\n" +
+				"exit \"$rc\"\n"
+
+			got := exitCodeOf(t, runGCBeadsBdSnippet(t, script, binDir, reasonFile))
+			if got != tc.want {
+				t.Fatalf("bd_runtime_store_holds_bd_tables = %d, want %d with the %q read failing", got, tc.want, tc.failing)
+			}
+			reason, err := os.ReadFile(reasonFile)
+			if err != nil {
+				t.Fatalf("read BD_TABLES_PROBE_ERROR: %v", err)
+			}
+			if string(reason) != tc.wantReason {
+				t.Fatalf("BD_TABLES_PROBE_ERROR = %q, want %q with the %q read failing", reason, tc.wantReason, tc.failing)
+			}
+		})
+	}
+}
+
+// writeFakeEmptinessReadsDolt installs a dolt stub for the three reads
+// bd_runtime_store_holds_bd_tables makes, over a database whose
+// schema_migrations table exists: the bd-table count ("count"), the
+// schema_migrations cursor ("cursor") and its row count ("rows"). The read
+// named by failing exits 1 like a server that did not answer, and every other
+// read answers zero.
+func writeFakeEmptinessReadsDolt(t *testing.T, dir, failing string) {
+	t.Helper()
+	writeExecutable(t, filepath.Join(dir, "dolt"), fmt.Sprintf(`#!/bin/sh
+failing=%q
+query=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-q" ]; then
+    query="$arg"
+    break
+  fi
+  prev="$arg"
+done
+case "$query" in
+  *"IN ('issues',"*) read=count ;;
+  *"table_name = 'schema_migrations'"*)
+    printf 'cnt\n1\n'
+    exit 0
+    ;;
+  *"MAX(version)"*) read=cursor ;;
+  *"FROM "*"schema_migrations"*) read=rows ;;
+  *)
+    echo "unexpected query: $query" >&2
+    exit 64
+    ;;
+esac
+if [ "$read" = "$failing" ]; then
+  echo "query timed out" >&2
+  exit 1
+fi
+printf 'cnt\n0\n'
+`, failing))
 }
 
 // TestBdRuntimeBdTableCountRejectsUnsafeDatabaseNames keeps the count query's
@@ -324,7 +426,7 @@ esac
 	got := out
 	for _, want := range []string{
 		"holds bd tables but its bd schema stayed unreadable across retries",
-		"refusing to force-reinitialize",
+		"refusing to initialize",
 		"'hq'",
 	} {
 		if !strings.Contains(got, want) {
@@ -1127,7 +1229,7 @@ esac
 	}
 
 	for _, want := range []string{
-		"refusing to force-reinitialize",
+		"refusing to initialize",
 		"'hq'",
 	} {
 		if !strings.Contains(out, want) {
@@ -1296,7 +1398,7 @@ esac
 	}
 
 	for _, want := range []string{
-		"refusing to force-reinitialize",
+		"refusing to initialize",
 		"'hq'",
 	} {
 		if !strings.Contains(out, want) {
@@ -1936,7 +2038,7 @@ esac
 // metadata.json in place, never invoking bd init, and releasing the lock it
 // died holding.
 func TestGcBeadsBdInitFailsClosedWhenBdTableCountIsUndetermined(t *testing.T) {
-	flockPath := requireFlockForTest(t)
+	requireFlockForTest(t)
 	cityPath, script := gcBeadsBdFailsClosedCity(t)
 
 	binDir := filepath.Join(t.TempDir(), "bin")
@@ -1986,7 +2088,14 @@ esac
 	} else if !os.IsNotExist(readErr) {
 		t.Fatalf("read bd init state: %v", readErr)
 	}
-	for _, want := range []string{"'hq'", "refusing", "data-safety"} {
+	// The refusal names the read that kept failing, so an operator can tell
+	// a catalog that does not answer from an unreadable schema_migrations.
+	for _, want := range []string{
+		"'hq'",
+		"could not be proven empty (the bd-table count query gave no count)",
+		"refusing to initialize",
+		"data-safety",
+	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("refusal is not self-describing, missing %q:\n%s", want, out)
 		}
@@ -2027,9 +2136,15 @@ esac
 	}
 	// The refusal dies while holding the exclusive init lock; the process
 	// exit must have released it, or every later initializer would time out
-	// on a lock nobody holds.
-	lockErr := exec.Command(flockPath, "-n", "-x", filepath.Join(lockDir, "hq.lock"), "true").Run()
-	if lockErr != nil {
+	// on a lock nobody holds. The lock file is opened without O_CREATE, so
+	// the claim below cannot pass on a file this test made: the run must
+	// have taken the lock in the first place.
+	lockFile, openErr := os.OpenFile(filepath.Join(lockDir, "hq.lock"), os.O_RDWR, 0)
+	if openErr != nil {
+		t.Fatalf("open the init lock file (the revalidation under the lock must have created it): %v", openErr)
+	}
+	t.Cleanup(func() { _ = lockFile.Close() })
+	if lockErr := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); lockErr != nil {
 		t.Fatalf("init lock still held after the failed run (a die under the lock must release it via process exit): %v", lockErr)
 	}
 }

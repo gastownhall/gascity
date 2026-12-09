@@ -1127,7 +1127,7 @@ ensure_doltlite_runtime_custom_types() {
 }
 
 # bd_runtime_schema_state answers three ways, and every caller that would
-# force a re-initialization on the answer must honour all three:
+# initialize the store on the answer must honour all three:
 #   0  the pinned database carries a bd schema (the probe query answered)
 #   1  it does not (dolt reported the config table missing)
 #   2  unknown: the probe itself failed (server not answering, database not
@@ -1404,7 +1404,7 @@ finish_bd_schema_migrations() {
 }
 
 # bd_runtime_schema_ready is the read-only view: true only when the schema is
-# known to be present. Callers that decide to FORCE on a negative answer must
+# known to be present. Callers that would initialize on a negative answer must
 # use probe_schema_state_or_die instead, which never lets "unknown" pass for
 # "missing". It runs the same probe as bd_runtime_schema_state's 0 answer
 # rather than calling it, so it stays self-contained for the tests that lift
@@ -1439,7 +1439,7 @@ probe_schema_state_or_die() {
         fi
         sleep 1
     done
-    die "cannot tell whether database '$db' already carries a bd schema (probe failed: ${BD_SCHEMA_PROBE_ERROR:-no output}); refusing to force-reinitialize (data-safety). retry once the Dolt server answers"
+    die "cannot tell whether database '$db' already carries a bd schema (probe failed: ${BD_SCHEMA_PROBE_ERROR:-no output}); refusing to initialize (data-safety). retry once the Dolt server answers"
 }
 
 # probe_store_holds_bd_tables_or_die returns 0 when the store holds bd's own
@@ -1447,7 +1447,9 @@ probe_schema_state_or_die() {
 # undetermined answer a few times, and refuses to go on when it stays
 # undetermined: initializing onto a database nobody could inspect is the same
 # data-safety failure the unreachable-server check refuses, and the probe's
-# own contract forbids collapsing "could not tell" into "empty".
+# own contract forbids collapsing "could not tell" into "empty". The refusal
+# names the read that last failed (BD_TABLES_PROBE_ERROR): the catalog count
+# and the schema_migrations reads fail for different reasons.
 probe_store_holds_bd_tables_or_die() {
     local db="$1"
     local attempt=0
@@ -1467,14 +1469,14 @@ probe_store_holds_bd_tables_or_die() {
         fi
         sleep 1
     done
-    die "database '$db' could not be proven empty (bd-table count probe failed); refusing to force-reinitialize (data-safety). retry once the Dolt server answers queries against database '$db'"
+    die "database '$db' could not be proven empty (${BD_TABLES_PROBE_ERROR:-the emptiness probe failed}); refusing to initialize (data-safety). retry once the Dolt server answers queries against database '$db', or inspect the store with 'bd dolt status' if the same read keeps failing."
 }
 
 # server_reachable reports whether the managed Dolt server answers a
 # trivial query. Used to distinguish a transient connection failure
 # (port drift, an exclusive lock held by a stale dolt, a slow server
 # start) from a genuinely missing schema/registration before deciding to
-# force a destructive reinit. server_sql carries the connect target, so
+# initialize over the store. server_sql carries the connect target, so
 # this stays in lockstep with bd_runtime_schema_ready / ensure_database_registered.
 server_reachable() {
     server_sql "SELECT 1" >/dev/null 2>&1
@@ -1558,9 +1560,9 @@ wait_for_bd_runtime_schema() {
 # The table names below are bd's, listed literally. That is a known ceiling on
 # how much the guard protects: if bd renames these or adds others, a populated
 # store whose tables all fall outside the list counts 0 and reads as empty, so
-# the force-reinit gets authorized again. The failure lands on the behaviour
-# that shipped before this guard existed rather than on something worse, and
-# widening the list belongs with whatever change renames the tables.
+# an init over it gets authorized again. That plain init is no worse than the
+# forced one that shipped before this guard existed, and widening the list
+# belongs with whatever change renames the tables.
 bd_runtime_bd_table_count() {
     local db="$1"
     local host output
@@ -1661,7 +1663,8 @@ bd_runtime_schema_migration_count() {
 #      cursor but rows still sitting in schema_migrations -- a parked store a
 #      migrator already finished with and exited (ga-m1qxc8) -- for the same
 #      reason: real prior state, not a fresh database.
-#   2  could not tell, because a query did not answer.
+#   2  could not tell, because a query did not answer. Which read it was is
+#      left in BD_TABLES_PROBE_ERROR, so a refusal can name it.
 #
 # Collapsing 2 into either of the others is the mistake this exists to prevent.
 # Folding it into 0 turns an unreadable count into a refusal to initialize a
@@ -1670,26 +1673,37 @@ bd_runtime_schema_migration_count() {
 # migration-row-count reads: either one failing on a zero table count is
 # unknown (2), not empty, because there is no way to distinguish "fresh" from
 # "settled state the probe just misread" without both answering.
+BD_TABLES_PROBE_ERROR=""
 bd_runtime_store_holds_bd_tables() {
     local db="$1"
     local count cursor mig_count
-    count=$(bd_runtime_bd_table_count "$db") || return 2
+    BD_TABLES_PROBE_ERROR=""
+    count=$(bd_runtime_bd_table_count "$db") || count=""
     case "$count" in
-        ''|*[!0-9]*) return 2 ;;
+        ''|*[!0-9]*)
+            BD_TABLES_PROBE_ERROR="the bd-table count query gave no count"
+            return 2
+            ;;
     esac
     if [ "$count" -gt 0 ]; then
         return 0
     fi
-    cursor=$(bd_runtime_schema_cursor "$db") || return 2
+    cursor=$(bd_runtime_schema_cursor "$db") || cursor=""
     case "$cursor" in
-        ''|*[!0-9]*) return 2 ;;
+        ''|*[!0-9]*)
+            BD_TABLES_PROBE_ERROR="the schema_migrations cursor read gave no version"
+            return 2
+            ;;
     esac
     if [ "$cursor" -gt 0 ]; then
         return 0
     fi
-    mig_count=$(bd_runtime_schema_migration_count "$db") || return 2
+    mig_count=$(bd_runtime_schema_migration_count "$db") || mig_count=""
     case "$mig_count" in
-        ''|*[!0-9]*) return 2 ;;
+        ''|*[!0-9]*)
+            BD_TABLES_PROBE_ERROR="the schema_migrations row count read gave no count"
+            return 2
+            ;;
     esac
     [ "$mig_count" -gt 0 ]
 }
@@ -4708,7 +4722,7 @@ op_init() {
         # waits for the server to come up instead of initializing over live
         # data.
         if ! server_reachable; then
-            die "managed Dolt server unreachable while inspecting existing store '$dolt_database'; refusing to force-reinitialize (data-safety). retry once the Dolt server is reachable."
+            die "managed Dolt server unreachable while inspecting existing store '$dolt_database'; refusing to initialize (data-safety). retry once the Dolt server is reachable."
         fi
         if ensure_database_registered "$dolt_database"; then
             local schema_ready=false
@@ -4738,9 +4752,9 @@ op_init() {
                         # earlier read that produced holds_bd_tables is stale by
                         # however long the wait just ran.
                         if [ "$(bd_runtime_reinit_refusal_subject "$dolt_database")" = "tables" ]; then
-                            die "database '$dolt_database' holds bd tables but its bd schema stayed unreadable across retries; refusing to force-reinitialize (data-safety). a forced reinit re-runs migrations over the existing working set, which beads rejects when a table it migrates carries uncommitted changes (gastownhall/beads#4566). inspect the store with 'bd dolt status' before retrying."
+                            die "database '$dolt_database' holds bd tables but its bd schema stayed unreadable across retries; refusing to initialize (data-safety). an init over them re-runs migrations over the existing working set, which beads rejects when a table it migrates carries uncommitted changes (gastownhall/beads#4566). inspect the store with 'bd dolt status' before retrying."
                         else
-                            die "database '$dolt_database' has a schema_migrations cursor in progress but it never settled; refusing to force-reinitialize (data-safety). this means a concurrent initializer is still migrating '$dolt_database', or a previous migration crashed mid-way. a forced reinit cannot succeed here -- beads refuses to auto-apply pending migrations to a database with existing history -- and would only corrupt the store further. wait for the concurrent init to finish, or inspect the stalled migration with 'bd dolt status' before retrying."
+                            die "database '$dolt_database' has a schema_migrations cursor in progress but it never settled; refusing to initialize (data-safety). this means a concurrent initializer is still migrating '$dolt_database', or a previous migration crashed mid-way. an init cannot succeed here -- beads refuses to auto-apply pending migrations to a database with existing history -- and would only corrupt the store further. wait for the concurrent init to finish, or inspect the stalled migration with 'bd dolt status' before retrying."
                         fi
                     else
                         # Undetermined: the table count never answered, so there is
@@ -4748,7 +4762,7 @@ op_init() {
                         # exclusive init lock before anything is initialized (see
                         # the revalidation below); a store that cannot be proven
                         # empty there is refused, not initialized.
-                        echo "warning: could not determine whether '$dolt_database' holds bd tables; emptiness will be re-checked under the init lock before anything is initialized" >&2
+                        echo "warning: could not determine whether '$dolt_database' holds bd tables (${BD_TABLES_PROBE_ERROR:-the emptiness probe failed}); emptiness will be re-checked under the init lock before anything is initialized" >&2
                     fi
                 fi
             fi
@@ -4871,9 +4885,9 @@ op_init() {
 
         if probe_store_holds_bd_tables_or_die "$dolt_database"; then
             if [ "$(bd_runtime_reinit_refusal_subject "$dolt_database")" = "tables" ]; then
-                die "database '$dolt_database' now holds bd tables that were not there moments ago; refusing to force-reinitialize (data-safety). a concurrent initializer completed between the freshness check and this forced reinit; forcing now would re-run migrations over its working set, which beads rejects when a table it migrates carries uncommitted changes (gastownhall/beads#4566). inspect the store with 'bd dolt status' before retrying."
+                die "database '$dolt_database' now holds bd tables that were not there moments ago; refusing to initialize (data-safety). a concurrent initializer completed between the freshness check and this init; initializing now would re-run migrations over its working set, which beads rejects when a table it migrates carries uncommitted changes (gastownhall/beads#4566). inspect the store with 'bd dolt status' before retrying."
             else
-                die "database '$dolt_database' now has a schema_migrations cursor in progress that was not there moments ago; refusing to force-reinitialize (data-safety). a concurrent initializer started migrating '$dolt_database' between the freshness check and this forced reinit, and beads refuses to auto-apply pending migrations to a database with existing history. wait for the concurrent init to finish, or inspect the migration with 'bd dolt status' before retrying."
+                die "database '$dolt_database' now has a schema_migrations cursor in progress that was not there moments ago; refusing to initialize (data-safety). a concurrent initializer started migrating '$dolt_database' between the freshness check and this init, and beads refuses to auto-apply pending migrations to a database with existing history. wait for the concurrent init to finish, or inspect the migration with 'bd dolt status' before retrying."
             fi
         fi
         # Verified empty under the lock -- no bd tables, no schema_migrations

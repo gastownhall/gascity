@@ -780,14 +780,19 @@ could not acquire init lock for database '<db>' (<lock file>) within <N>s; a con
 ```
 
 ```text
-database '<db>' has a schema_migrations cursor in progress but it never settled; refusing to force-reinitialize (data-safety).
+database '<db>' has a schema_migrations cursor in progress but it never settled; refusing to initialize (data-safety).
+```
+
+```text
+database '<db>' could not be proven empty (<the read that failed>); refusing to initialize (data-safety).
 ```
 
 Cause: initializers of one database coordinate through a per-database lock
-file. A schema migration holds it shared, so migrations can overlap. A
-destructive step (resetting an interrupted bootstrap or forcing a reinit) holds
-it exclusive, so a reset never lands on another initializer's migration in
-flight. Three settings govern that, and each error points at one:
+file. A schema migration holds it shared, so migrations can overlap. A step that
+decides whether state may be discarded or initialized (resetting an interrupted
+bootstrap, or proving a store empty before initializing it) holds it exclusive,
+so neither lands on another initializer's migration in flight. Three settings
+govern that, and each of the first three errors points at one:
 
 | Variable | Default | What it controls |
 |---|---|---|
@@ -805,6 +810,10 @@ flight. Three settings govern that, and each error points at one:
   advance. A read that fails counts as one of those. With the default backoff
   that takes a few seconds. The cap bounds the wait only when the reads
   themselves are slow enough to reach it first.
+- The fourth means init could not prove the store empty. One of its reads of
+  the database (the bd-table count, or a `schema_migrations` read, named in the
+  parentheses) failed on every try while init held the lock. Init initializes
+  only a store it has proven empty, so it refuses rather than guess.
 
 Fix: inspect the store before changing anything. From the affected city or rig
 directory:
@@ -827,6 +836,9 @@ command. Then, by error:
 - **Cursor never settled:** raising `GC_DOLT_SCHEMA_SETTLE_TIMEOUT_MS` does not
   help a migration that has stopped advancing. Inspect the stalled migration
   with `bd dolt status`.
+- **Could not be proven empty:** rerun once the Dolt server answers queries
+  against the database. No setting relaxes this check. If the same read keeps
+  failing, inspect the store with `bd dolt status` before retrying.
 
 Do not delete lock files, and do not point initializers of one database at
 different lock directories: either one removes the exclusion the lock provides.
