@@ -106,6 +106,48 @@ func TestWorkflowInputDoneDetectsTerminalConvoyMember(t *testing.T) {
 	}
 }
 
+// TestWorkflowInputDoneGraphLifecycleKeepsSettledInputPending is the #8870
+// repro at the verdict seam: a root compiled with input_lifecycle = "graph"
+// owns settling its input convoy's work, so even a terminal convoy must stay
+// pending — the claim path keeps serving the workflow instead of retiring
+// its tail while the workflow is still running. The stamp decides from the
+// root itself and from a step under it.
+func TestWorkflowInputDoneGraphLifecycleKeepsSettledInputPending(t *testing.T) {
+	store, root, step := seedDoneWorkflow(t, "closed")
+	if err := store.Update(root.ID, beads.UpdateOpts{Metadata: map[string]string{
+		beadmeta.InputLifecycleMetadataKey: beadmeta.InputLifecycleGraph,
+	}}); err != nil {
+		t.Fatalf("stamp root: %v", err)
+	}
+	// The claim path's candidates are listed from the store, so the root
+	// candidate carries the stamp (unlike the pre-stamp in-memory copy).
+	stampedRoot, err := store.Get(root.ID)
+	if err != nil {
+		t.Fatalf("reload root: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		candidate beads.Bead
+	}{
+		{name: "root", candidate: stampedRoot},
+		{name: "step", candidate: step},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootID, done, err := workflowInputCompleteIn(store, tc.candidate, nil)
+			if err != nil {
+				t.Fatalf("workflowInputDone: %v", err)
+			}
+			if done {
+				t.Fatal("done = true for a graph-owned workflow whose input settled, want false")
+			}
+			if rootID != root.ID {
+				t.Fatalf("rootID = %q, want %q", rootID, root.ID)
+			}
+		})
+	}
+}
+
 // TestWorkflowRootIDForInputCheck pins which bead a candidate's input check
 // reads as its workflow root: the root a step names wins over an input convoy
 // id the step also carries; a bead is its own root only when it names no

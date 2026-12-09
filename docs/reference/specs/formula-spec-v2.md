@@ -711,6 +711,17 @@ Both refusals are lifted by the same missing mechanism, a cross-class
 membership edge (`ga-2orlf`). Cities that author no `[storage]` section are
 unaffected and `--attach` behaves exactly as it always has.
 
+**Input settlement.** `gc hook --claim` retires a workflow whose input
+convoy's work is already terminal (or proven absent from every store): the
+root and its open steps close as skipped, so the pool stops re-dispatching
+dead work poured for an input that will never change. The root's
+`gc.input_lifecycle` stamp (section 2) decides who owns that settlement:
+`graph` — the workflow settles its own tail, so however terminal the input
+looks, the claim path reports pending and keeps serving the workflow (#8870);
+`external`, the default when the root carries no stamp, keeps the
+terminal-input retirement. Only the authoritative root's stamp decides — a
+step's copied `gc.input_convoy_id` or lifecycle metadata never does.
+
 **Control dispatch.** The orchestrator's control dispatcher processes every
 open control bead by `gc.kind`: `retry`, `ralph`, `check`, `retry-eval`,
 `fanout`, `drain`, `scope-check`, and `workflow-finalize`. An

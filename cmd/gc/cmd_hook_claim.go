@@ -2433,6 +2433,16 @@ func workflowInputDoneAcross(ctx context.Context, graph beads.Store, work beads.
 		}
 	}
 	pending := workflowInputVerdict{RootID: rootID, State: workflowInputPending}
+	// The root's input_lifecycle declares who settles the input convoy's
+	// work (#8870): a graph workflow settles its own tail, so however
+	// terminal the input looks the claim path keeps serving it. external —
+	// the default when the root carries no stamp — keeps the terminal-input
+	// retirement. Only the authoritative root's stamp decides; a step's
+	// copied metadata never does (workflowRootIDForInputCheck already
+	// resolved the candidate to this root).
+	if strings.EqualFold(strings.TrimSpace(root.Metadata[beadmeta.InputLifecycleMetadataKey]), beadmeta.InputLifecycleGraph) {
+		return pending, nil
+	}
 	convoyID := strings.TrimSpace(root.Metadata[beadmeta.InputConvoyIDMetadataKey])
 	if convoyID == "" {
 		return pending, nil

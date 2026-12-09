@@ -1974,6 +1974,7 @@ go_test(
         "init_storage_test.go",
         "init_workspace_prefix_preserve_test.go",
         "initial_message_windows_test.go",
+        "input_lifecycle_settlement_test.go",
         "input_outcome_projection_test.go",
         "invocation_store_memo_test.go",
         "json_oddball_root_test.go",
