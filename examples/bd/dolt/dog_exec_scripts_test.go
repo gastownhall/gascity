@@ -7977,3 +7977,91 @@ func TestCompactScriptIgnoresUnsecurableSharedLockRoot(t *testing.T) {
 		t.Fatalf("output missing the normal below-threshold pass:\n%s", out)
 	}
 }
+
+// compactLockKey is the lock key run.sh derives for a fixture: the managed
+// loopback host collapses to 127.0.0.1, joined to the fixture's port.
+func compactLockKey(port int) string {
+	return fmt.Sprintf("127.0.0.1-%d", port)
+}
+
+// compactDefaultLockRoot is the per-user lock root run.sh uses when
+// GC_DOLT_COMPACT_LOCK_ROOT is unset or empty.
+func compactDefaultLockRoot() string {
+	return fmt.Sprintf("/tmp/gc-dolt-compact-%d", os.Geteuid())
+}
+
+// holdCompactLock plants a live compaction holder for the fixture's endpoint
+// under root: a <key>.dir whose pid file names this test process, which
+// lock_holder_alive reports as alive through kill -0 with or without flock(1).
+// Cleanup removes only the files of this key, never root, because the default
+// root is shared with this user's real compactor.
+func holdCompactLock(t *testing.T, root string, port int) {
+	t.Helper()
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatalf("mkdir lock root %s: %v", root, err)
+	}
+	key := compactLockKey(port)
+	lockDir := filepath.Join(root, key+".dir")
+	lockFile := filepath.Join(root, key+".lock")
+	pidPath := filepath.Join(lockDir, "pid")
+	if err := os.Mkdir(lockDir, 0o700); err != nil {
+		t.Fatalf("mkdir lock dir %s: %v", lockDir, err)
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(pidPath)
+		_ = os.Remove(lockDir)
+		_ = os.Remove(lockFile)
+	})
+	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600); err != nil {
+		t.Fatalf("write lock pid %s: %v", pidPath, err)
+	}
+}
+
+// assertCompactDidNotMutate fails when the fixture's dolt log shows a
+// flatten or GC call.
+func assertCompactDidNotMutate(t *testing.T, fixture compactScriptFixture) {
+	t.Helper()
+	data, err := os.ReadFile(fixture.doltLog)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read dolt log: %v", err)
+	}
+	for _, call := range []string{"DOLT_RESET", "DOLT_COMMIT", "DOLT_GC"} {
+		if strings.Contains(string(data), call) {
+			t.Fatalf("compact must not call %s:\n%s", call, data)
+		}
+	}
+}
+
+// assertCompactSkippedForHeldLock checks the script saw a live lock for the
+// fixture's endpoint, exited 0 and left Dolt alone.
+func assertCompactSkippedForHeldLock(t *testing.T, fixture compactScriptFixture, out string, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("compact with a held lock should exit 0: %v\n%s", err, out)
+	}
+	want := fmt.Sprintf("another compaction already running for 127.0.0.1:%d", fixture.port)
+	if !strings.Contains(out, want) {
+		t.Fatalf("output missing %q:\n%s", want, out)
+	}
+	assertCompactDidNotMutate(t, fixture)
+}
+
+// TestCompactScriptDefaultLockRootIsPerUser requires the default lock root to
+// be /tmp/gc-dolt-compact-<euid>, with an empty GC_DOLT_COMPACT_LOCK_ROOT
+// treated as unset.
+func TestCompactScriptDefaultLockRootIsPerUser(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{name: "unset"},
+		{name: "empty", env: []string{"GC_DOLT_COMPACT_LOCK_ROOT="}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newCompactScriptFixture(t)
+			holdCompactLock(t, compactDefaultLockRoot(), fixture.port)
+			out, err := fixture.run(t, "success", tc.env...)
+			assertCompactSkippedForHeldLock(t, fixture, out, err)
+		})
+	}
+}
