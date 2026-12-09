@@ -8065,3 +8065,28 @@ func TestCompactScriptDefaultLockRootIsPerUser(t *testing.T) {
 		})
 	}
 }
+
+// TestCompactScriptLockRootOverride covers GC_DOLT_COMPACT_LOCK_ROOT: the
+// compactor locks under the named absolute directory instead of the per-user
+// default.
+func TestCompactScriptLockRootOverride(t *testing.T) {
+	t.Run("held_lock_under_the_override_skips", func(t *testing.T) {
+		fixture := newCompactScriptFixture(t)
+		root := t.TempDir()
+		holdCompactLock(t, root, fixture.port)
+		out, err := fixture.run(t, "success", "GC_DOLT_COMPACT_LOCK_ROOT="+root)
+		assertCompactSkippedForHeldLock(t, fixture, out, err)
+	})
+	t.Run("relative_override_is_rejected", func(t *testing.T) {
+		fixture := newCompactScriptFixture(t)
+		out, err := fixture.run(t, "success", "GC_DOLT_COMPACT_LOCK_ROOT=locks")
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+			t.Fatalf("relative lock root should exit 2: got err=%v\nout=%s", err, out)
+		}
+		if !strings.Contains(out, "invalid GC_DOLT_COMPACT_LOCK_ROOT=locks") {
+			t.Fatalf("output missing the invalid lock root error:\n%s", out)
+		}
+		assertCompactDidNotMutate(t, fixture)
+	})
+}

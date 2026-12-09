@@ -158,6 +158,14 @@
 #   GC_DOLT_COMPACT_DRY_RUN              (optional) — when set, prints
 #                                         what would happen but does not
 #                                         execute any DOLT_RESET / COMMIT.
+#   GC_DOLT_COMPACT_LOCK_ROOT
+#     (default: /tmp/gc-dolt-compact-<uid>) — absolute path of the directory
+#                     holding the host:port compaction lock. A missing
+#                     directory is created and every run forces it to mode
+#                     0700, so name a dedicated directory, never a shared one
+#                     such as /tmp. Compactors that must exclude each other
+#                     (the order's env via [[orders.overrides]], and
+#                     interactive runs) must resolve to the same root.
 #   GC_DOLT_COMPACT_ONLY_DBS              (optional) — comma-separated list of
 #                                         database names to compact. When set,
 #                                         all other databases are skipped.
@@ -568,7 +576,14 @@ if compact_dolt_host_is_local "$lock_host"; then
   lock_host="127.0.0.1"
 fi
 lock_key=$(printf '%s-%s' "$lock_host" "$GC_DOLT_PORT" | tr -c 'A-Za-z0-9_.-' '-')
-lock_root="/tmp/gc-dolt-compact-$(id -u)"
+lock_root="${GC_DOLT_COMPACT_LOCK_ROOT:-/tmp/gc-dolt-compact-$(id -u)}"
+case "$lock_root" in
+  /*) ;;
+  *)
+    printf 'compact: invalid GC_DOLT_COMPACT_LOCK_ROOT=%s (must be an absolute path)\n' "$lock_root" >&2
+    exit 2
+    ;;
+esac
 old_umask=$(umask)
 umask 077
 mkdir -p "$lock_root" || {
