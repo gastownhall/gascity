@@ -63,7 +63,8 @@ const (
 	// STATUS rather than the ready set, but it is just as blind to a claim
 	// living in a relocated class binding, which is what made a session unable
 	// to see work it already owned. Under bd-1.0.5 semantics the read also
-	// passes --include-ephemeral (assignedInProgressRead).
+	// passes --include-ephemeral and excludes the dispatch holds before its
+	// limit (assignedInProgressRead).
 	bdListInProgressCommand = "bd list --status in_progress"
 )
 
@@ -826,13 +827,21 @@ func servableInProgressRowsScript(limit int) string {
 // the step it claimed and is handed fresh work instead (#9442). The flag is
 // bd's plane-only knob and keeps `bd list`'s infra-type exclusion, so mail in
 // that plane stays out of the read without --exclude-type.
+//
+// That read also excludes beadmeta.DispatchHoldLabels (never the human label)
+// before its limit, as the federated read and the assigned-ready tier do
+// (#8010). bd merges the two planes before it applies --limit, so a held row of
+// one plane that sorts first would otherwise take the one-row slot (or the
+// candidates read's first non-anchor slot), the serve gate would skip it, and
+// the unheld claim behind it, which the history plane alone served, would
+// never be read. The serve gate's own hold check stays as the backstop.
 func assignedInProgressRead(shellVar string, topo QueryTopology, args string, limit int) string {
 	reader := bdListInProgressCommand
 	if topo.FederatedReady {
 		reader = gcReadyCommand + ` --status in_progress`
 		args = ` --exclude-type=` + mailMessageBeadType + args
 	} else if topo.includeEphemeralReady() {
-		args = bdReadyIncludeEphemeralArg(true) + args
+		args = bdReadyIncludeEphemeralArg(true) + excludeLabelArgs(beadmeta.DispatchHoldLabels) + args
 	}
 	return `r=$(` + reader + ` --assignee="$` + shellVar + `"` + args + ` --json --limit=` + strconv.Itoa(limit) + `)` +
 		workQueryReadFailure(reader) + `; ` +
@@ -884,8 +893,11 @@ func standardAssignedInProgressWorkQueryScript(topo QueryTopology) string {
 // dimension above, so it shares the same fall-through.
 //
 // Scope (ga-5736js): the hold check is the WORK-SERVING decision only, and it
-// reads the candidate row after the tier's read has cut it to one. The wisp
-// probes (ephemeralAssignedInProgressProbeScript and
+// reads the candidate row after the tier's read has cut it to one. Where that
+// read already excludes the holds ahead of its cut (the federated read, and
+// the single-store read under bd-1.0.5 semantics; assignedInProgressRead), the
+// check is the backstop. The wisp probes
+// (ephemeralAssignedInProgressProbeScript and
 // ephemeralAssignedReadyProbeScript) drop held rows inside their own jq
 // selection, ahead of their `.[:1]` cut, so they pass checkHold=false: the
 // count here would always read zero for them.

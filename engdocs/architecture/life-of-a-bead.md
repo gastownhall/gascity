@@ -189,7 +189,12 @@ in-progress tier's `bd list --status in_progress` read also passes
 `--include-ephemeral`, because that mode stores formula roots and steps as
 no-history rows in the wisps table, which plain `bd list` and the
 `ephemeral=true` probe never return; without it a session could not see the
-step it claimed. On a city that serves a
+step it claimed. That read also excludes the dispatch holds before its
+limit: bd merges both planes before it applies the limit, so a held row
+sorting first would otherwise take the slot and hide the session's unheld
+claim behind it. The bd-1.0.5 mode therefore needs a bd whose `bd list`
+registers `--include-ephemeral` (OSS bd v1.3.1 or newer); `gc start` refuses
+one that does not. On a city that serves a
 coordination class from a store `bd` cannot reach from the work directory,
 the topology swaps the `bd ready` and `bd list` reads for the federated
 reader `gc ready`. When the reconciler runs the query with no session

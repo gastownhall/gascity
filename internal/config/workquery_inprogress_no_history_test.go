@@ -3,6 +3,8 @@ package config
 import (
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
 )
 
 // This file pins the crash-recovery tier's view of a session's own claims under
@@ -16,25 +18,38 @@ import (
 // through the ready reads (which do pass that flag), and the hook drains it
 // with no_work while the claim stays stranded.
 
-// fakeBDNoHistoryClaim is a plane-sensitive `bd`. `list` returns the session's
-// in-progress rows only when argv carries `--include-ephemeral` (the rows omit
-// `ephemeral`, as a no-history row does); the true-wisp `query` probe returns
-// nothing; `ready` serves an unrelated bead only to the routed read. The rows
-// `list` returns come from $FAKE_BD_LIST_ROWS, cut to one row for a
-// `--limit=1` read the way bd bounds it.
+// fakeBDNoHistoryClaim is a plane-sensitive `bd`. `list` answers only the
+// session's own identity, gc-sess-1. With `--include-ephemeral` it returns
+// $FAKE_BD_LIST_ROWS, the session's in-progress rows of both planes in bd's
+// merged order (a no-history row omits `ephemeral`); without the flag it
+// returns $FAKE_BD_HISTORY_ROWS, the history plane alone (none when unset).
+// Like bd, it drops a row carrying an --exclude-label label before it bounds
+// the answer by --limit. The true-wisp `query` probe returns nothing; `ready`
+// serves an unrelated bead only to the routed read.
 const fakeBDNoHistoryClaim = `#!/bin/sh
 case "$1" in
   list)
-    case "$*" in
-      *"--include-ephemeral"*)
-        case "$*" in
-          *'--assignee=gc-sess-1 '*'--limit=1') printf '%s' "$FAKE_BD_LIST_ROWS" | jq -c '.[:1]' ;;
-          *'--assignee=gc-sess-1 '*) printf '%s' "$FAKE_BD_LIST_ROWS" ;;
-          *) printf '[]' ;;
-        esac
-        ;;
-      *) printf '[]' ;;
-    esac
+    own=false
+    plane=history
+    limit=0
+    excluded='[]'
+    prev=
+    for arg in "$@"; do
+      [ "$prev" = --exclude-label ] && excluded=$(printf '%s' "$excluded" | jq -c --arg label "$arg" '. + [$label]')
+      case "$arg" in
+        --assignee=gc-sess-1) own=true ;;
+        --include-ephemeral) plane=all ;;
+        --limit=*) limit="${arg#--limit=}" ;;
+      esac
+      prev="$arg"
+    done
+    rows='[]'
+    if [ "$own" = true ]; then
+      if [ "$plane" = all ]; then rows="$FAKE_BD_LIST_ROWS"; else rows="${FAKE_BD_HISTORY_ROWS:-[]}"; fi
+    fi
+    printf '%s' "$rows" | jq -c --argjson excluded "$excluded" --argjson limit "$limit" '
+      [.[] | select(([(.labels // [])[] | . as $label | select($excluded | index($label) != null)] | length) == 0)]
+      | if $limit > 0 then .[:$limit] else . end'
     ;;
   show)
     printf '[{"id":"nh-step","dependencies":[]}]'
@@ -119,6 +134,81 @@ func TestBD105WorkQueryPrefersOwnedNoHistoryStepBehindGraphRoot(t *testing.T) {
 			}
 			if ids["nh-root"] || ids["routed-bead"] {
 				t.Fatalf("work query = %q, the owned step must win over the graph root and fresh work", res.stdout)
+			}
+		})
+	}
+}
+
+// historyStepRow is the session's unheld, history-backed claim: the one row a
+// plain `bd list` returns.
+const historyStepRow = `{"id":"hist-step","issue_type":"task","status":"in_progress","assignee":"gc-sess-1","priority":2}`
+
+// heldNoHistoryStepRow is the session's no-history step parked on the dispatch
+// hold label. It sorts ahead of historyStepRow in bd's merged order.
+func heldNoHistoryStepRow(label string) string {
+	return `{"id":"nh-held","issue_type":"task","status":"in_progress","assignee":"gc-sess-1","priority":1,"labels":["` +
+		label + `"],"metadata":{"gc.kind":"task","gc.root_bead_id":"nh-root"}}`
+}
+
+// TestBD105WorkQueryHeldNoHistoryRowDoesNotHideHistoryClaim pins the read's
+// dispatch-hold exclusion. A held no-history row that sorts ahead of the
+// session's unheld, history-backed claim must not take the one-row read's only
+// slot, nor the candidates read's first non-anchor slot behind a graph root:
+// the serve gate skips a held row after the cut, so the claim behind it would
+// never be read, and the session would be handed fresh routed work, which a
+// plain `bd list` (history plane only) never did. The read drops the holds
+// before its limit, so the claim wins.
+func TestBD105WorkQueryHeldNoHistoryRowDoesNotHideHistoryClaim(t *testing.T) {
+	requireJQ(t)
+	for _, label := range beadmeta.DispatchHoldLabels {
+		held := heldNoHistoryStepRow(label)
+		for _, tc := range []struct {
+			name   string
+			merged []string
+		}{
+			{"one-row read", []string{held, historyStepRow}},
+			{"candidates read behind a graph root", []string{noHistoryRootRow, held, historyStepRow}},
+		} {
+			for _, shape := range noHistoryAgentShapes() {
+				t.Run(label+"/"+tc.name+"/"+shape.name, func(t *testing.T) {
+					env := noHistoryEnv("[" + strings.Join(tc.merged, ",") + "]")
+					env["FAKE_BD_HISTORY_ROWS"] = "[" + historyStepRow + "]"
+					res := runGeneratedQueryWithBD(t, shape.agent.EffectiveWorkQueryFor(singleStoreTopology()),
+						env, fakeGCReadyFails, fakeBDNoHistoryClaim)
+					if res.exit != 0 {
+						t.Fatalf("work query exited %d (stdout=%q stderr=%q)", res.exit, res.stdout, res.stderr)
+					}
+					ids := workQueryOutputIDs(t, strings.TrimSpace(res.stdout))
+					if !ids["hist-step"] {
+						t.Fatalf("work query = %q, want the session's unheld claim hist-step", res.stdout)
+					}
+					if ids["nh-held"] || ids["nh-root"] || ids["routed-bead"] {
+						t.Fatalf("work query = %q, the unheld claim must win over the held row, the graph root and fresh work", res.stdout)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestBD105WorkQueryServesHumanLabeledClaim is the control on the excluded set:
+// the read drops the dispatch holds alone. bd's human label is not one, and the
+// assignee-scoped tiers stay transparent to it, so a claimed row carrying it is
+// still served ahead of the claim behind it.
+func TestBD105WorkQueryServesHumanLabeledClaim(t *testing.T) {
+	requireJQ(t)
+	human := strings.Replace(heldNoHistoryStepRow(beadmeta.HumanLabel), `"nh-held"`, `"nh-human"`, 1)
+	for _, shape := range noHistoryAgentShapes() {
+		t.Run(shape.name, func(t *testing.T) {
+			env := noHistoryEnv("[" + human + "," + historyStepRow + "]")
+			env["FAKE_BD_HISTORY_ROWS"] = "[" + historyStepRow + "]"
+			res := runGeneratedQueryWithBD(t, shape.agent.EffectiveWorkQueryFor(singleStoreTopology()),
+				env, fakeGCReadyFails, fakeBDNoHistoryClaim)
+			if res.exit != 0 {
+				t.Fatalf("work query exited %d (stdout=%q stderr=%q)", res.exit, res.stdout, res.stderr)
+			}
+			if got := workQueryOutputIDOrder(t, strings.TrimSpace(res.stdout)); len(got) != 1 || got[0] != "nh-human" {
+				t.Fatalf("work query = %q, want the human-labeled claim nh-human served", res.stdout)
 			}
 		})
 	}
