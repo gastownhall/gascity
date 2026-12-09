@@ -55,7 +55,7 @@ func TestAgentSliceWrapsNewSessionWithCommandAndEnv(t *testing.T) {
 	if len(exec.calls) == 0 {
 		t.Fatal("no tmux calls recorded")
 	}
-	args := exec.calls[0]
+	args := createArgv(exec.calls[0])
 	got := args[len(args)-1]
 	// The env -u prefix must end up INSIDE the scope wrapper so the unset
 	// still applies to the agent process.
@@ -154,7 +154,7 @@ func TestAgentSliceEmptyCommandNotWrapped(t *testing.T) {
 	if err := tm.NewSessionWithCommandAndEnv("gc-test-empty", "/work", "", map[string]string{"LANG": "C"}); err != nil {
 		t.Fatalf("NewSessionWithCommandAndEnv: %v", err)
 	}
-	args := exec.calls[0]
+	args := createArgv(exec.calls[0])
 	if got := args[len(args)-1]; got != "" {
 		t.Fatalf("pane command = %q, want empty", got)
 	}

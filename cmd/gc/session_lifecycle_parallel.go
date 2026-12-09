@@ -2673,7 +2673,13 @@ func restoreUnattemptedStartCircuitBreaker(result startResult, sessFront *sessio
 		(!startResultRequiresStoreOnlyCommit(result) && !startResultRestoresPreWakeIdentity(result)) {
 		return
 	}
-	prepared := result.prepared
+	restoreStartCircuitBreaker(result.prepared, sessFront, stderr)
+}
+
+// restoreStartCircuitBreaker removes the named-session restart record the
+// prepared start made before Provider.Start, when it made one. The undo is
+// restoreEntrySnapshot's, so concurrent progress and resets win.
+func restoreStartCircuitBreaker(prepared preparedStart, sessFront *sessionpkg.Store, stderr io.Writer) {
 	if prepared.circuitBreaker == nil || prepared.circuitBreakerIdentity == "" {
 		return
 	}
@@ -2980,6 +2986,7 @@ func commitAsyncStartResultWithContext(
 func settleUncommittedAsyncStart(result startResult, refresh asyncStartRefreshVerdict, sp runtime.Provider, sessFront *sessionpkg.Store, clk clock.Clock, stderr io.Writer) string {
 	restoreUnattemptedStartCircuitBreaker(result, sessFront, stderr)
 	if result.err != nil && result.startPostponed {
+		restoreStartCircuitBreaker(result.prepared, sessFront, stderr)
 		result.prepared.postponeMemo.note(result.prepared.candidate.info.ID, clk.Now())
 	}
 	if startResultRestoresPreWakeIdentity(result) {
@@ -4091,10 +4098,13 @@ func commitCapacityRefusal(result startResult, sessFront *sessionpkg.Store, wave
 // commitStartPostponed commits a start the session's own launch command
 // postponed. Like a capacity refusal it undoes PreWake (restorePreWakeState)
 // and records no rollback, startup-health episode, wake failure or
-// conversation reset; unlike one it is no evidence about the endpoint.
+// conversation reset; unlike one it is no evidence about the endpoint. It
+// restarted nothing either, so it gives back the named-session restart it
+// recorded (restoreStartCircuitBreaker).
 func commitStartPostponed(result startResult, sessFront *sessionpkg.Store, clk clock.Clock, wave int, stderr io.Writer, trace *sessionReconcilerTraceCycle) {
 	name := result.prepared.candidate.name()
 	tp := result.prepared.candidate.tp
+	restoreStartCircuitBreaker(result.prepared, sessFront, stderr)
 	retryAfter := result.prepared.postponeMemo.note(result.prepared.candidate.info.ID, clk.Now())
 	fmt.Fprintf(stderr, "session reconciler: start of %s postponed by its launch command; retrying after %s: %s\n", name, retryAfter, formatLifecycleError(result.err)) //nolint:errcheck
 	telemetry.RecordAgentStart(context.Background(), name, tp.DisplayName(), result.err)

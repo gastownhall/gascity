@@ -4,10 +4,13 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/resilience"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -252,6 +255,79 @@ func TestCommitStartResult_StartPostponedWithoutGuardHoldsPendingCreate(t *testi
 	}
 }
 
+// commandDriftingStarter rewrites its row's command while each Start runs, so
+// an async commit finds the start stale and settles it uncommitted
+// (settleUncommittedAsyncStart). Start returns the fake's result.
+type commandDriftingStarter struct {
+	*runtime.Fake
+	store  beads.Store
+	id     string
+	drifts atomic.Int32
+}
+
+func (p *commandDriftingStarter) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	if err := p.store.SetMetadata(p.id, "command", fmt.Sprintf("drifted-cmd-%d", p.drifts.Add(1))); err != nil {
+		return err
+	}
+	return p.Fake.Start(ctx, name, cfg)
+}
+
+// Kills a postponement counted as a named-session restart: under the legacy
+// session_circuit_breaker, allowing one restart per window, three postponed
+// starts of a named session in a row each reach the provider and leave no
+// restart on the breaker or on the row (on the sync commit, the async commit
+// and the uncommitted async settle), and the start after them lands.
+func TestStartPostponed_RecordsNoNamedSessionRestart(t *testing.T) {
+	for _, mode := range []string{"sync", "async commit", "async settle"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newCapacityEnv(t, true, "template-a")
+			cb := e.namedIdentityBreaker(t)
+			c := e.namedCandidate(t)
+			drifting := &commandDriftingStarter{Fake: e.sp, store: e.store, id: c.info.ID}
+			run := func(postponed bool) {
+				switch {
+				case mode == "sync":
+					e.start(context.Background(), e.refreshed(c))
+				case mode == "async settle" && postponed:
+					e.startAsyncWith(t, drifting, e.refreshed(c))
+				default:
+					e.startAsync(t, e.refreshed(c))
+				}
+			}
+			e.sp.StartErrors["session-a"] = startPostponement("session-a", "")
+
+			for range 3 {
+				run(true)
+			}
+
+			if n := e.sp.CountCalls("Start", "session-a"); n != 3 {
+				t.Fatalf("Start calls = %d, want every postponed start to reach the provider\nlog:\n%s", n, e.log.String())
+			}
+			if stale := strings.Count(e.log.String(), "ignoring stale async start result for session-a"); (mode == "async settle") != (stale == 3) {
+				t.Fatalf("%d starts settled uncommitted, want 3 only in the settle mode\nlog:\n%s", stale, e.log.String())
+			}
+			for _, snap := range cb.Snapshot(e.clk.Now().UTC()) {
+				if snap.Identity == "rig-a/session-a" && (snap.RestartCount != 0 || snap.State != circuitClosed.String()) {
+					t.Fatalf("breaker %s = %s with %d restarts, want closed with none after postponements", snap.Identity, snap.State, snap.RestartCount)
+				}
+			}
+			got := e.bead(t, c.info.ID)
+			if st, restarts := got.Metadata[sessionpkg.SessionCircuitStateMetadataKey], got.Metadata[sessionpkg.SessionCircuitRestartsMetadataKey]; st == sessionpkg.SessionCircuitStateOpen || restarts != "" {
+				t.Fatalf("row circuit state %q restarts %q, want no restart recorded for a postponement", st, restarts)
+			}
+
+			delete(e.sp.StartErrors, "session-a")
+			run(false)
+			if n := e.sp.CountCalls("Start", "session-a"); n != 4 {
+				t.Fatalf("Start calls = %d after the postponements, want the next start admitted\nlog:\n%s", n, e.log.String())
+			}
+			if !e.sp.IsRunning("session-a") {
+				t.Fatal("the start after the postponements did not land")
+			}
+		})
+	}
+}
+
 // requireNoStartFailureAccounting fails when session s's postponed start was
 // committed as a failure or as an endpoint refusal.
 func requireNoStartFailureAccounting(t *testing.T, e *capacityEnv) {
@@ -403,6 +479,62 @@ func TestReconcileSessionBeads_StartPostponedSkipsWakeWithoutBudget(t *testing.T
 	}
 }
 
+// Pins the 10m never-started lease the design keeps for a postponed pending
+// create (it adds no postponement hold): past the lease, the stale-session
+// reaper (a creating row) and the reconciler's lease rollback (a
+// start-pending row) each roll the postponed create back like any
+// never-started create, starting nothing, and the recreated row, a new bead,
+// is paced from scratch: its first postponement waits 10s.
+func TestReapStaleSessionBeads_RollsBackPostponedNeverStartedCreateAtLease(t *testing.T) {
+	for _, tc := range []struct{ path, state string }{
+		{"reaper", "creating"},
+		{"reconciler", "start-pending"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			testCity := t.TempDir()
+			e := newCapacityEnv(t, true, "a")
+			m := withPostponeMemo(e)
+			a := e.pendingCreate(t, "a", "e", map[string]string{
+				"state":                     tc.state,
+				"pending_create_started_at": e.clk.Now().UTC().Format(time.RFC3339),
+			})
+			e.sp.StartErrors["a"] = startPostponement("a", "")
+			e.start(context.Background(), e.refreshed(a))
+			requireHeldPendingCreate(t, e.bead(t, a.info.ID))
+			for range 4 {
+				e.clk.Advance(m.until(a.info.ID).Sub(e.clk.Now()))
+				e.start(context.Background(), e.refreshed(a))
+			}
+			if got, want := m.until(a.info.ID).Sub(e.clk.Now()), vetoBackoff(5); got != want {
+				t.Fatalf("backoff after five postponements = %s, want %s", got, want)
+			}
+
+			e.clk.Advance(pendingCreateNeverStartedTimeout)
+			switch tc.path {
+			case "reaper":
+				reapStaleSessionBeads(testCity, e.store, testSeatWork(testCity, nil, e.store, nil), e.sp, e.dt, nil, e.clk, &e.log)
+			case "reconciler":
+				e.reconcileTraced(e.bead(t, a.info.ID))
+			}
+
+			if got := e.bead(t, a.info.ID); got.Status != "closed" {
+				t.Fatalf("row status = %q past the lease, want the postponed create rolled back\nlog:\n%s", got.Status, e.log.String())
+			}
+			if n := e.sp.CountCalls("Start", "a"); n != 5 {
+				t.Fatalf("Start calls = %d, want the rollback to start nothing", n)
+			}
+			recreated := e.pendingCreate(t, "a", "e", nil)
+			if at := m.until(recreated.info.ID); !at.IsZero() {
+				t.Fatalf("recreated row waits until %s, want no postponement record", at)
+			}
+			e.start(context.Background(), recreated)
+			if got, want := m.until(recreated.info.ID).Sub(e.clk.Now()), vetoBackoff(1); got != want {
+				t.Fatalf("recreated row's first postponement waits %s, want %s", got, want)
+			}
+		})
+	}
+}
+
 // Kills a v2 postponement settled as a start failure, or left unpaced: the
 // row's start (the tmux shape over an absent runtime, and the exec shape)
 // restores its PreWake with no wake-failure or startup-health accrual,
@@ -531,4 +663,103 @@ func TestCapacityRefusal_TakesNoStartPostponementPath(t *testing.T) {
 			t.Fatalf("breaker = %v trips=%d, want open after one refusal", st.State, st.Trips)
 		}
 	})
+}
+
+// startPostponingProvider postpones every start while postponing is set,
+// tearing down the box it launched, as a launcher exiting 81 does.
+type startPostponingProvider struct {
+	*runtime.Fake
+	postponing bool
+}
+
+func (p *startPostponingProvider) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	if p.postponing {
+		p.Fake.Start(ctx, name, cfg) //nolint:errcheck // records the call; the postponement below is the result
+		p.Stop(name)                 //nolint:errcheck
+		return startPostponement(name, "")
+	}
+	return p.Fake.Start(ctx, name, cfg)
+}
+
+func (p *startPostponingProvider) startCalls() int {
+	n := 0
+	for _, call := range p.SnapshotCalls() {
+		if call.Method == "Start" {
+			n++
+		}
+	}
+	return n
+}
+
+// recordedIDs returns the session IDs the memo holds a postponement for.
+func (m *startPostponeMemo) recordedIDs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Sorted(maps.Keys(m.records))
+}
+
+// Kills the control-dispatcher tick's memo wiring: the tick paces its starts
+// by the city's start-postponement memo, so a second tick inside the 10s
+// backoff starts nothing, even once the launcher would let it.
+func TestControlDispatcherTick_PacesStartPostponement(t *testing.T) {
+	sp := &startPostponingProvider{Fake: runtime.NewFake(), postponing: true}
+	cr := newBrokerAgentRuntime(t, config.ControlDispatcherAgentName, config.ControlDispatcherStartCommandFor("{{.Agent}}"), sp, nil)
+
+	cr.controlDispatcherTick(context.Background())
+	if n := sp.startCalls(); n != 1 {
+		t.Fatalf("first dispatcher tick Start calls = %d, want 1", n)
+	}
+	if ids := cr.ensureStartPostponeMemo().recordedIDs(); len(ids) != 1 {
+		t.Fatalf("postponement records = %v, want the dispatcher session's", ids)
+	}
+
+	sp.postponing = false
+	cr.controlDispatcherTick(context.Background())
+	if n := sp.startCalls(); n != 1 {
+		t.Fatalf("Start calls after the second tick = %d, want no new start inside the postponement backoff", n)
+	}
+}
+
+// Kills the main tick's memo wiring and its retain: a second tick inside the
+// 10s backoff starts nothing, even once the launcher would let it, and after
+// the postponed session's row closes the next tick drops its record.
+func TestCityRuntimeTick_PacesStartPostponement(t *testing.T) {
+	sp := &startPostponingProvider{Fake: runtime.NewFake(), postponing: true}
+	cr := newBrokerAgentRuntime(t, "worker", "worker-cmd", sp, nil)
+	dirty := &atomic.Bool{}
+	lastProviderName := ""
+	prevPoolRunning := make(map[string]bool)
+	// Each tick waits for its async starts to commit without closing the
+	// tracker to the next tick's (waitForAsyncStarts is a shutdown wait).
+	tick := func() {
+		t.Helper()
+		cr.tick(context.Background(), dirty, &lastProviderName, cr.cityPath, &prevPoolRunning, "poke")
+		if err := cr.asyncStarts.waitLaunchedStarts(context.Background(), hangBudget); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tick()
+	if n := sp.startCalls(); n != 1 {
+		t.Fatalf("first tick Start calls = %d, want 1", n)
+	}
+	memo := cr.ensureStartPostponeMemo()
+	ids := memo.recordedIDs()
+	if len(ids) != 1 {
+		t.Fatalf("postponement records = %v, want the worker session's", ids)
+	}
+
+	sp.postponing = false
+	tick()
+	if n := sp.startCalls(); n != 1 {
+		t.Fatalf("Start calls after the second tick = %d, want no new start inside the postponement backoff", n)
+	}
+
+	if err := cr.sessionsBeadStore().Close(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	tick()
+	if at := memo.until(ids[0]); !at.IsZero() {
+		t.Fatalf("closed session's postponement record kept until %s, want it dropped", at)
+	}
 }
