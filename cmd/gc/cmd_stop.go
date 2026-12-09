@@ -401,6 +401,7 @@ func cmdStopBodyWithoutSuccess(cityPath string, cfg *config.City, force bool, st
 		// A bd 1.4 binary over stores still at the bd 1.3 schema refused
 		// once per configured agent and pool and kept gc stop running past
 		// five minutes.
+		fmt.Fprintln(stderr, "gc stop: bead store unavailable, stopping sessions without bead bookkeeping (session sleep reasons are not recorded)") //nolint:errcheck // best-effort warning
 		sessStore = nil
 	}
 
@@ -488,8 +489,10 @@ func teardownServerForStop(sp runtime.Provider, stderr io.Writer, logPrefix stri
 }
 
 // markCityStopSessionSleepReason records city-stop as the sleep reason of every
-// active session bead. It reports whether the store answered: false means the
-// store refused the read, and the caller must not keep asking it.
+// active session bead. It reports whether the store answered the session
+// listing: false means the listing failed and nothing was marked. It prints
+// only that error; whether the stop goes on without the store is the caller's
+// decision.
 func markCityStopSessionSleepReason(sessFront *session.Store, stderr io.Writer) bool {
 	if !sessFront.Backed() {
 		return true
@@ -501,7 +504,7 @@ func markCityStopSessionSleepReason(sessFront *session.Store, stderr io.Writer) 
 	// typed twin (sessionMetadataStateInfo) + the Info.SleepReason mirror.
 	sessions, err := sessFront.ListLabeledSessionInfosUnfiltered()
 	if err != nil {
-		fmt.Fprintf(stderr, "gc stop: bead store unavailable, stopping sessions without bead bookkeeping (session sleep reasons are not recorded): %v\n", err) //nolint:errcheck // best-effort warning
+		fmt.Fprintf(stderr, "gc stop: marking sessions: %v\n", err) //nolint:errcheck // best-effort warning
 		return false
 	}
 	for _, info := range sessions {
