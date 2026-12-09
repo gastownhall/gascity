@@ -407,27 +407,7 @@ const (
 	// Windows evidence, release-mode and Windows-only-list bumps; none alters another.
 	// F1: one named herdr prompt-suffix test in the existing native Windows job,
 	// retaining its verbose output and exit status in windows-native.log.
-	//
-	// Bumped again (ci-speed-review-2026-11-20.md right-sizing): CodeQL's
-	// actions/javascript-typescript/python analyze legs (build-mode none,
-	// under a minute wall) move from 16 to 2 vCPU, and ci.yml's pack-gate
-	// job (2.0/2.3 min p50/p90, almost entirely network round trips, not
-	// CPU) moves from 32 to 2 vCPU. The go leg, CPU-bound and the ~5-minute
-	// PR-critical-path floor, instead trials a 32 vCPU runner; its job name
-	// ("Analyze (go)") is unchanged, only runs-on keyed off
-	// matrix.language. mac-regression.yml drops its automatic pull_request
-	// trigger (and the now-dead paths-filter step and pull_request decision
-	// branch): the per-PR Mac tier fails on 92-100% of PR runs on a known
-	// case-folding bug, costs about $5.1k/30 days, and gates nothing, while
-	// the schedule and workflow_dispatch(suite=needs-mac) branches keep
-	// nightly and needs-mac-label coverage unchanged; merge_group keeps its
-	// trigger. Reviewed delta: four runs-on changes, one trigger and one
-	// step removed, one decision branch narrowed; no new job, step command
-	// or permission.
-	//
-	// Rehashed for the merge of the right-sizing bump above with F1's herdr
-	// step; neither alters the other.
-	expectedCIExecutionHash     = "24f49984d8236a270422985f3a4e7f0aa8d22e7e7a184669981f07eddd675a7d"
+	expectedCIExecutionHash     = "6ab2e94864d73d99224acfdfff38fcd87fae6b4a169ebe8bf0ddf136986ff325"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,

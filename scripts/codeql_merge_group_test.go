@@ -52,18 +52,17 @@ func TestCodeQLMergeGroupReportsWithoutAnalysis(t *testing.T) {
 		"needs.runner-policy.outputs.runner_16vcpu": "blacksmith-16vcpu-ubuntu-2404",
 		"needs.runner-policy.outputs.runner_32vcpu": "blacksmith-32vcpu-ubuntu-2404",
 	}
-	// Outside a merge group, the Go leg trials a 32 vCPU runner (the next
-	// floor on the PR critical path, ci-speed-review-2026-11-20.md §7,
-	// §11 item 9); the other three legs run under a minute on 16 vCPU
-	// today and are right-sized to 2 vCPU (§11 item 11).
+	// A merge group puts every leg on 2 vCPU. Elsewhere the Go leg, CPU-bound
+	// autobuild and extraction, trials a 32 vCPU runner, and the other three
+	// legs (build-mode none, under a minute) run on 2 vCPU. Every leg is
+	// evaluated with its matrix values, the way GitHub computes runs-on.
 	events := []struct {
 		name        string
 		ctx         map[string]string
-		runner      string // merge_group: every leg's runner
-		goRunner    string // other events: the go leg's runner
-		otherRunner string // other events: every other leg's runner
+		goRunner    string // the go leg's runner
+		otherRunner string // every other leg's runner
 	}{
-		{name: "merge_group", ctx: mergeGroupCtx(nil), runner: "blacksmith-2vcpu-ubuntu-2404"},
+		{name: "merge_group", ctx: mergeGroupCtx(nil), goRunner: "blacksmith-2vcpu-ubuntu-2404", otherRunner: "blacksmith-2vcpu-ubuntu-2404"},
 		{name: "pull_request", ctx: map[string]string{"github.event_name": "pull_request", "github.ref": "refs/pull/7001/merge"}, goRunner: "blacksmith-32vcpu-ubuntu-2404", otherRunner: "blacksmith-2vcpu-ubuntu-2404"},
 		{name: "push", ctx: map[string]string{"github.event_name": "push", "github.ref": "refs/heads/main"}, goRunner: "blacksmith-32vcpu-ubuntu-2404", otherRunner: "blacksmith-2vcpu-ubuntu-2404"},
 		{name: "schedule", ctx: map[string]string{"github.event_name": "schedule", "github.ref": "refs/heads/main"}, goRunner: "blacksmith-32vcpu-ubuntu-2404", otherRunner: "blacksmith-2vcpu-ubuntu-2404"},
@@ -72,23 +71,16 @@ func TestCodeQLMergeGroupReportsWithoutAnalysis(t *testing.T) {
 	for _, ev := range events {
 		ctx := maps.Clone(ev.ctx)
 		maps.Copy(ctx, runners)
-		if ev.name == "merge_group" {
-			if got := interpolateGH(t, job.RunsOn, ctx); got != ev.runner {
-				t.Errorf("%s: analyze runs on %q, want %q", ev.name, got, ev.runner)
-			}
-		}
 		for _, leg := range include {
 			ctx := maps.Clone(ctx)
 			ctx["matrix.language"] = leg["language"]
 			ctx["matrix.build-mode"] = leg["build-mode"]
-			if ev.name != "merge_group" {
-				want := ev.otherRunner
-				if leg["language"] == "go" {
-					want = ev.goRunner
-				}
-				if got := interpolateGH(t, job.RunsOn, ctx); got != want {
-					t.Errorf("%s, %s leg: analyze runs on %q, want %q", ev.name, leg["language"], got, want)
-				}
+			want := ev.otherRunner
+			if leg["language"] == "go" {
+				want = ev.goRunner
+			}
+			if got := interpolateGH(t, job.RunsOn, ctx); got != want {
+				t.Errorf("%s, %s leg: analyze runs on %q, want %q", ev.name, leg["language"], got, want)
 			}
 			if ev.name != "merge_group" {
 				// A skipped step has no outputs: only a run that took the

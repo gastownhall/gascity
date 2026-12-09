@@ -68,15 +68,31 @@ on:
         default: "1"
   schedule:
     - cron: "17 3 * * *"
-  # No automatic pull_request trigger: the per-PR smoke tier
-  # (quality/make test/12 cmd-gc shards/acceptance) failed on
-  # TestProxyProcessReapRegistryMatchesAnEquivalentSpelling on 92-100% of PR
-  # runs and cost about $5.1k/30d while gating nothing (not a required
-  # check); see ci-speed-review-2026-11-20.md §6, §7, §11 item 10. Coverage
-  # now comes from the nightly schedule above (full tier) and, on demand,
-  # the needs-mac PR label (dispatch-labeled-pr-suite.yml dispatches this
-  # workflow with suite=needs-mac).
-  #
+  # A pull request into one of the branches below gets a "Mac regression
+  # summary" on its head. For a same-repository, non-draft pull request the
+  # gate selects:
+  # - with the needs-mac label: smoke and full, at each new head;
+  # - without it, into main (the default branch): no tier. A smoke run on
+  #   every pull request push would cost about $5.1k of macOS runners per 30
+  #   days for a check that is not required, so runtime Mac coverage for
+  #   those changes comes from the nightly schedule above (full tier);
+  # - without it, into a hotfix/** or release/** branch: smoke. GitHub runs
+  #   the schedule on the default branch only, so it never tests these.
+  # A fork or draft pull request runs no tier. A run with no tier uses only
+  # the Linux runner-policy, gate and summary jobs and reports "Not run".
+  # The PR evidence watchdog requires this summary on the head of a
+  # needs-mac pull request (scripts/prwatchdog). Adding the label to a
+  # trusted author's non-draft pull request also dispatches a run
+  # (dispatch-labeled-pr-suite.yml, suite=needs-mac), which does not provide
+  # it: its checks land on the base branch's commit. For a fork pull request
+  # that dispatched run is the only Mac run.
+  pull_request:
+    branches: [main, 'hotfix/**', 'release/**']
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
   # Merge queue: this is not a required check, so a merge group does not
   # need it to report. It is kept here anyway, passed straight through by
   # the gate with no tier run, in case it becomes required later (the
@@ -101,8 +117,9 @@ env:
 # Tier routing is centralized in the `gate` job below, which always runs
 # and computes run_smoke/run_full/run_review_formulas plus a human-readable
 # `reason` from the trigger (schedule / workflow_dispatch suite input /
-# same-repo non-draft PR: smoke unless the diff is docs-only, full with the
-# `needs-mac` label / merge group: passed through). Every tier job reads
+# same-repo non-draft PR: smoke and full with the `needs-mac` label; without
+# it, no tier into the default branch and smoke into any other / merge
+# group: passed through). Every tier job reads
 # exactly one of those booleans via `needs.gate.outputs.*` instead of
 # duplicating the trigger expression, and no tier needs another, so a red
 # smoke tier cannot skip (and hide) the integration tiers.
@@ -147,16 +164,16 @@ jobs:
       run_review_formulas: ${{ steps.gate.outputs.run_review_formulas }}
       reason: ${{ steps.gate.outputs.reason }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-        with:
-          repository: ${{ inputs.head_repo || github.repository }}
-          ref: ${{ inputs.head_sha || github.sha }}
-          persist-credentials: false
       - name: Decide which tiers should run
         id: gate
         env:
           EVENT_NAME: ${{ github.event_name }}
           SUITE_INPUT: ${{ inputs.suite }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          NEEDS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'needs-mac') }}
+          BASE_REF: ${{ github.base_ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           run_smoke=false
           run_full=false
@@ -181,6 +198,21 @@ jobs:
                 reason="manual dispatch (suite=smoke)"
                 ;;
             esac
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ "$PR_HEAD_REPO" != "${{ github.repository }}" ]]; then
+              reason="pull request from a fork, skipping"
+            elif [[ "$PR_DRAFT" == "true" ]]; then
+              reason="draft pull request, skipping"
+            elif [[ "$NEEDS_LABEL" == "true" ]]; then
+              run_smoke=true; run_full=true
+              reason="pull request carries needs-mac label"
+            elif [[ "$BASE_REF" != "$DEFAULT_BRANCH" ]]; then
+              # The nightly schedule runs on the default branch only.
+              run_smoke=true
+              reason="pull request into $BASE_REF, which the nightly schedule does not cover: running smoke tier"
+            else
+              reason="pull request into $BASE_REF without needs-mac label, skipping (Mac runs nightly on $BASE_REF; add needs-mac to run it on this pull request)"
+            fi
           elif [[ "$EVENT_NAME" == "merge_group" ]]; then
             reason="merge_group: not a required check, no tier run"
           fi
