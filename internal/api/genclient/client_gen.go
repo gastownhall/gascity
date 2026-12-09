@@ -13954,7 +13954,7 @@ type GetV0CityByCityNameWorkReadyParams struct {
 	// Limit At most this many rows, cut after the merge and the order; 0 is unlimited.
 	Limit *int64 `form:"limit,omitempty" json:"limit,omitempty"`
 
-	// Status List beads in this status instead of ready work.
+	// Status List beads in this status instead of ready work. "open" is the open set: open and blocked beads.
 	Status *GetV0CityByCityNameWorkReadyParamsStatus `form:"status,omitempty" json:"status,omitempty"`
 }
 

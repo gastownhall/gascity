@@ -22724,7 +22724,7 @@ export type GetV0CityByCityNameWorkReadyData = {
          */
         limit?: number;
         /**
-         * List beads in this status instead of ready work.
+         * List beads in this status instead of ready work. "open" is the open set: open and blocked beads.
          */
         status?: 'open' | 'in_progress' | 'blocked' | 'closed';
     };

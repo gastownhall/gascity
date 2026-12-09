@@ -1557,8 +1557,9 @@ func (c *CachingStore) fetchDirtyOverlay(todo []string, suppressed map[string]st
 
 // PrimeActive loads the common active bead statuses (partialPrimeStatuses:
 // open, blocked and in_progress) across both persistent issues and ephemeral
-// wisps into the cache. Legs that overlap (a store whose non-Live "open"
-// already answers the open set) merge by ID. These are fast indexed
+// wisps into the cache. A bead two legs list (a store whose non-Live "open"
+// already answers the open set, or a bead that moved between the reads)
+// merges by ID, keeping the later leg's row. These are fast indexed
 // queries that populate enough data for
 // startup paths without waiting for a full scan. The cache enters
 // cachePartial state: filtered active queries and Get hit cache for primed
@@ -1583,12 +1584,17 @@ func (c *CachingStore) PrimeActive() error {
 		all = append(all, beads...)
 	}
 	beadMap := make(map[string]Bead, len(all))
+	slot := make(map[string]int, len(all))
 	merged := all[:0]
 	for _, b := range all {
-		if _, dup := beadMap[b.ID]; dup {
+		// A bead listed twice keeps the later row: the legs are read in
+		// order, so the later read is the newer one.
+		beadMap[b.ID] = cloneBead(b)
+		if i, dup := slot[b.ID]; dup {
+			merged[i] = b
 			continue
 		}
-		beadMap[b.ID] = cloneBead(b)
+		slot[b.ID] = len(merged)
 		merged = append(merged, b)
 	}
 	all = merged

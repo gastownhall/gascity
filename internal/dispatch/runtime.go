@@ -227,7 +227,7 @@ func ProcessControl(store beads.GraphStore, bead beads.Bead, opts ProcessOptions
 		opts.routeCfg = &routeConfigCache{}
 	}
 	opts.view = &rootView{}
-	if !beads.IsOpenStatus(bead.Status) {
+	if bead.Status != "open" {
 		// A control bead that is not open — typically closed while a stale
 		// row still offers it, or stuck at in_progress after a rogue
 		// `bd update --status in_progress` from a worker — is a no-op:

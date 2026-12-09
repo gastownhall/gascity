@@ -11,7 +11,8 @@ import (
 )
 
 // fakeBdStatusRow is one issue in fakeBdStatusCLI's ledger, carrying bd's RAW
-// stored status (bd has more statuses than Gas City's open/in_progress/closed).
+// stored status (bd has more statuses than Gas City's open, blocked,
+// in_progress and closed).
 type fakeBdStatusRow struct {
 	id, status string
 }
@@ -72,12 +73,13 @@ func fakeBdStatusCLI(t *testing.T, rows []fakeBdStatusRow) beads.CommandRunner {
 // TestReadyStatusLegsAreExhaustiveOnBdStore pins the workflows pack's root
 // inventory contract on the bd-backed store: `gc ready --metadata-field ...
 // --status {open,in_progress,blocked,closed}` must, across the four legs, list
-// EVERY bead. bd stores richer statuses (blocked, deferred, hooked, pinned,
-// custom review/testing) that mapBdStatus folds into Gas City's "open", but the
-// open leg pushed `--status=open` down to bd, which matches only the literal
-// stored "open" — and the blocked leg's bd rows are then relabeled "open" and
-// dropped by the status filter. Such a root was invisible to all four legs, so
-// the pack could sling a duplicate child workflow for it.
+// EVERY bead. bd stores richer statuses than Gas City's: mapBdStatus passes
+// blocked through and folds deferred, hooked, pinned and custom ones such as
+// review into "open". bd's own `--status=open` matches only the literal stored
+// "open", so an open leg pushed down to bd would miss every folded row, and a
+// root no leg lists can be slung a duplicate child workflow. The open leg
+// answers Gas City's open set (beads.IsOpenStatus), so a blocked row is listed
+// by both the open and the blocked leg, and every other row by exactly one.
 func TestReadyStatusLegsAreExhaustiveOnBdStore(t *testing.T) {
 	rows := []fakeBdStatusRow{
 		{id: "gc-open", status: "open"},
@@ -111,22 +113,26 @@ func TestReadyStatusLegsAreExhaustiveOnBdStore(t *testing.T) {
 		}
 	}
 	// Each bd status folded into Gas City's "open" must be served by the open
-	// leg, the same answer the native store gives (it excludes only closed and
-	// in_progress), and every row must be listed by its own leg only: the open
-	// leg reads all non-closed rows, so it must keep in_progress ones out.
+	// leg alone, the same answer the native store gives (it excludes only
+	// closed and in_progress). A blocked row is served by the blocked leg, and
+	// by the open leg too, which answers the open set. in_progress and closed
+	// rows are served by their own leg only: the open leg reads all non-closed
+	// rows, so it must keep in_progress ones out.
 	for _, row := range rows {
-		want := "open"
+		var want []string
 		switch row.status {
 		case "in_progress", "closed":
-			want = row.status
+			want = []string{row.status}
+		case "blocked":
+			want = []string{readywork.StatusBlocked, readywork.StatusOpen}
+		default:
+			want = []string{readywork.StatusOpen}
 		}
-		if !slices.Contains(seen[row.id], want) {
-			t.Errorf("bead %s (bd status %q) listed by legs %v, want it in the %q leg", row.id, row.status, seen[row.id], want)
-		}
-		for _, leg := range seen[row.id] {
-			if leg != want {
-				t.Errorf("bead %s (bd status %q) leaked into the %q leg; want only %q", row.id, row.status, leg, want)
-			}
+		got := slices.Clone(seen[row.id])
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Errorf("bead %s (bd status %q) listed by legs %v, want exactly %v", row.id, row.status, seen[row.id], want)
 		}
 	}
 }

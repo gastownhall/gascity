@@ -18,8 +18,9 @@ const (
 
 // The statuses --status accepts.
 const (
-	// StatusOpen is Gas City's open status: every non-closed bead that is not
-	// in_progress (see readOpenStatusCandidates).
+	// StatusOpen is Gas City's open set: every non-closed bead that is not
+	// in_progress, blocked beads included (beads.IsOpenStatus), so its leg
+	// overlaps the StatusBlocked leg (see readOpenStatusCandidates).
 	StatusOpen = "open"
 	// StatusInProgress is the crash-recovery tier, the one status whose rows
 	// carry their blockers (blocked_by): a step assigned to a worker that just

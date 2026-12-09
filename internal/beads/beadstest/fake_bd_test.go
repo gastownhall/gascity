@@ -1,6 +1,8 @@
 package beadstest
 
 import (
+	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -75,6 +77,70 @@ func TestFakeBdUpdateEnforcesItsPreconditions(t *testing.T) {
 	}
 	if got, err := store.Get(created.ID); err != nil || got.Status != "closed" {
 		t.Fatalf("after the swap: status = %q (%v), want closed", got.Status, err)
+	}
+}
+
+// TestFakeBdStatusFilterMatchesTheStoredStatusExactly pins the fake's status
+// filters to bd's: `bd list --status=open` and a `bd query` status clause
+// match the stored status literally, so a bead moved to blocked is absent from
+// the open answer and present in the blocked one, as real bd answers, whatever
+// a non-Live "open" means to the MemStore behind the fake.
+func TestFakeBdStatusFilterMatchesTheStoredStatusExactly(t *testing.T) {
+	f := NewFakeBd()
+	store := f.NewBdStore()
+	blocked := "blocked"
+	ids := map[string]string{}
+	for _, tc := range []struct {
+		name      string
+		ephemeral bool
+		status    string
+	}{
+		{name: "open", status: "open"},
+		{name: "blocked", status: blocked},
+		{name: "open wisp", ephemeral: true, status: "open"},
+		{name: "blocked wisp", ephemeral: true, status: blocked},
+	} {
+		created, err := store.Create(beads.Bead{Title: tc.name, Type: "task", Ephemeral: tc.ephemeral})
+		if err != nil {
+			t.Fatalf("Create(%s): %v", tc.name, err)
+		}
+		if tc.status == blocked {
+			if err := store.Update(created.ID, beads.UpdateOpts{Status: &blocked}); err != nil {
+				t.Fatalf("bd update --status blocked (%s): %v", tc.name, err)
+			}
+		}
+		ids[tc.name] = created.ID
+	}
+
+	listed := func(args ...string) []string {
+		t.Helper()
+		out, err := f.Run("", "bd", args...)
+		if err != nil {
+			t.Fatalf("bd %v: %v", args, err)
+		}
+		var rows []fakeBdIssue
+		if err := json.Unmarshal(out, &rows); err != nil {
+			t.Fatalf("bd %v: decode %q: %v", args, out, err)
+		}
+		var got []string
+		for _, row := range rows {
+			got = append(got, row.ID)
+		}
+		slices.Sort(got)
+		return got
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{args: []string{"list", "--json", "--status=open"}, want: "open"},
+		{args: []string{"list", "--json", "--status=blocked"}, want: "blocked"},
+		{args: []string{"query", "--json", "ephemeral=true AND status=open"}, want: "open wisp"},
+		{args: []string{"query", "--json", "ephemeral=true AND status=blocked"}, want: "blocked wisp"},
+	} {
+		if got := listed(tc.args...); !slices.Equal(got, []string{ids[tc.want]}) {
+			t.Errorf("bd %v = %v, want only the %s bead %s", tc.args, got, tc.want, ids[tc.want])
+		}
 	}
 }
 

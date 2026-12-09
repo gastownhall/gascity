@@ -13,7 +13,7 @@ type WorkReadyInput struct {
 	ExcludeLabel  []string `query:"exclude_label,explode" required:"false" doc:"Drop beads carrying this label. Repeatable."`
 	Sort          string   `query:"sort" required:"false" enum:"oldest,newest" doc:"Order: oldest or newest by created_at. Omitted is the canonical ready order (priority, created_at, id)."`
 	Limit         int      `query:"limit" required:"false" minimum:"0" doc:"At most this many rows, cut after the merge and the order; 0 is unlimited."`
-	Status        string   `query:"status" required:"false" enum:"open,in_progress,blocked,closed" doc:"List beads in this status instead of ready work."`
+	Status        string   `query:"status" required:"false" enum:"open,in_progress,blocked,closed" doc:"List beads in this status instead of ready work. \"open\" is the open set: open and blocked beads."`
 }
 
 // readyWorkQuery is the input as the reader's query.

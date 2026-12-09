@@ -2028,12 +2028,13 @@ func collectAssignedWorkBeadsWithStores(
 			}
 			// Open assigned molecule roots that count as wake demand. Whether an
 			// open assigned root is demand must be decided from the bead's RAW
-			// status, not the collapsed Bead.Status: mapBdStatus folds bd's
-			// blocked/deferred/review/testing into "open", so a blocked assigned
-			// root reads as "open" through the cache and would wrongly re-enter
-			// demand (EB-42o8/gc-nz5i; extends gc-4zb/#4395). A Live read reaches
-			// the backing store's raw --status=open filter, which excludes it —
-			// see listOpenForControllerDemandLive.
+			// status, not the cache's open: mapBdStatus folds bd's
+			// deferred/review/testing into "open", and a non-Live "open" lists a
+			// blocked root with the open set, so a parked assigned root would
+			// wrongly re-enter demand through the cache (EB-42o8/gc-nz5i;
+			// extends gc-4zb/#4395). A Live read reaches the backing store's raw
+			// --status=open filter, which excludes it — see
+			// listOpenForControllerDemandLive.
 			start = pass.now()
 			openDemand, err := reads.RawOpen(source.store)
 			pass.read(read("list_open", demandReadTierLive), start, len(openDemand), err)
@@ -2061,11 +2062,15 @@ func collectAssignedWorkBeadsWithStores(
 			// the blocked-routed reaper's input (appendOpenRoutedWorkUnique ->
 			// releaseOrphanedPoolAssignments) exactly as it was, so nothing the
 			// reaper relied on is removed — "do not remove the blocked-routed
-			// reaper until a reviewed binary is deployed" (gc-ft31x). A blocked
-			// bead captured here is not counted as demand regardless:
-			// appendOpenRoutedWorkUnique never markReadyAssigned (see the
-			// skipReadyAssignees note below), and releaseOrphanedPoolAssignments'
-			// own live re-read (liveWorkAssignmentStillReleasable) skips it.
+			// reaper until a reviewed binary is deployed" (gc-ft31x). A parked
+			// bead captured here is not counted as demand regardless, and keeps
+			// its claim: appendOpenRoutedWorkUnique never markReadyAssigned (see
+			// the skipReadyAssignees note below). releaseOrphanedPoolAssignments
+			// skips a blocked bead, which this non-Live "open" lists with the
+			// open set, at its exact open/in_progress status guard, and a status
+			// bd folds into "open" (deferred, hooked, review) at its live
+			// re-read (liveWorkAssignmentStillReleasable), whose raw open leaves
+			// the bead out.
 			start = pass.now()
 			openRouted, err := reads.Cached(source.store, beads.ListQuery{Status: "open"})
 			pass.read(read("list_open", demandReadTierCached), start, len(openRouted), err)
