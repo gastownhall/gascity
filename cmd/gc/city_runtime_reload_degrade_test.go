@@ -92,6 +92,12 @@ func stubControllerRigStoreOpener(t *testing.T) *rigStoreOpenCounter {
 	return counter
 }
 
+func (c *rigStoreOpenCounter) opens(scopeRoot string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.counts[filepath.Clean(scopeRoot)]
+}
+
 // degradeReloadHarness is a running city whose bead provider is the exec spy
 // of writeOneRigFailingBeadsSpy, ready for one reload.
 type degradeReloadHarness struct {
@@ -200,6 +206,12 @@ func (h *degradeReloadHarness) reload() reloadControlReply {
 	return h.cr.reloadConfigTraced(context.Background(), &lastProviderName, h.cityPath, nil, reloadSourceManual)
 }
 
+func (h *degradeReloadHarness) rigStore(name string) beads.Store {
+	h.cs.mu.RLock()
+	defer h.cs.mu.RUnlock()
+	return h.cs.beadStores[name]
+}
+
 // requireApplied fails unless the reload applied A="2" at a new revision with
 // a warning reporting qcore as unserved and no whole-city refusal.
 func (h *degradeReloadHarness) requireApplied(t *testing.T, reply reloadControlReply, oldRev string) {
@@ -306,6 +318,25 @@ func TestCityRuntimeReloadAppliesCityScopedProviderEnvWhenOneRigBeadsInitFails(t
 // applied around a rig whose init failed, in which no scope's metadata.json
 // changes, keeps the controller's existing store for that rig: the same
 // instance, and the rig store opener not called for it again.
+func TestCityRuntimeReloadKeepsAnUnservedRigsStoreHandle(t *testing.T) {
+	h := newDegradeReloadHarness(t, "qcore", []string{"qcore", "t3code"}, []string{"qcore", "t3code"})
+	before := h.rigStore("qcore")
+	if before == nil {
+		t.Fatal("precondition: controller has no store for qcore")
+	}
+	opensBefore := h.opens.opens(h.qcorePath)
+	oldRev := h.cr.configRev
+
+	reply := h.reload()
+	h.requireApplied(t, reply, oldRev)
+
+	if after := h.rigStore("qcore"); after != before {
+		t.Fatalf("controller store for qcore = %p, want the pre-reload instance %p kept", after, before)
+	}
+	if got := h.opens.opens(h.qcorePath); got != opensBefore {
+		t.Fatalf("rig store opener called %d more time(s) for qcore, want 0", got-opensBefore)
+	}
+}
 
 // TestBeadLifecycleCityScopeInitFailureStaysFatal pins that only rigs are
 // left unserved: a city whose own scope cannot be initialized still refuses
