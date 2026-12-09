@@ -292,22 +292,23 @@ func (p *Parser) resolve(formula *Formula) (*Formula, error) {
 
 	// Build merged formula from parents
 	merged := &Formula{
-		Formula:     formula.Formula,
-		Description: formula.Description,
-		Catalog:     formula.Catalog,
-		Metadata:    cloneFormulaMetadata(formula.Metadata),
-		Contract:    formula.Contract,
-		Requires:    cloneRequirements(formula.Requires),
-		Type:        formula.Type,
-		Source:      formula.Source,
-		ContentHash: formula.ContentHash,
-		Phase:       formula.Phase,
-		Pour:        formula.Pour,
-		Vars:        make(map[string]*VarDef),
-		Steps:       nil,
-		Scopes:      cloneScopeDecls(formula.Scopes),
-		Template:    nil,
-		Compose:     nil,
+		Formula:        formula.Formula,
+		Description:    formula.Description,
+		Catalog:        formula.Catalog,
+		Metadata:       cloneFormulaMetadata(formula.Metadata),
+		Contract:       formula.Contract,
+		Requires:       cloneRequirements(formula.Requires),
+		Type:           formula.Type,
+		Source:         formula.Source,
+		ContentHash:    formula.ContentHash,
+		Phase:          formula.Phase,
+		Pour:           formula.Pour,
+		InputLifecycle: formula.InputLifecycle,
+		Vars:           make(map[string]*VarDef),
+		Steps:          nil,
+		Scopes:         cloneScopeDecls(formula.Scopes),
+		Template:       nil,
+		Compose:        nil,
 	}
 
 	// Apply each parent in order
@@ -340,6 +341,13 @@ func (p *Parser) resolve(formula *Formula) (*Formula, error) {
 		// declaration wins because merged was seeded from the child.
 		if merged.Phase == "" {
 			merged.Phase = parent.Phase
+		}
+
+		// Input lifecycle follows the same cascade: the child's explicit
+		// declaration (including an explicit external) wins, otherwise the
+		// first declaring parent supplies it (#8870).
+		if merged.InputLifecycle == "" {
+			merged.InputLifecycle = parent.InputLifecycle
 		}
 
 		// Pour is an opt-in escalation: any parent or the child requesting

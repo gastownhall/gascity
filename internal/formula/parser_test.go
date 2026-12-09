@@ -1440,6 +1440,101 @@ func TestResolve_InheritsGraphContractFromParent(t *testing.T) {
 	}
 }
 
+// TestResolveInputLifecycleInheritance pins the extends semantics of the
+// input_lifecycle declaration (#8870): the child's explicit declaration wins,
+// otherwise the first declaring parent wins — including an explicit child
+// external overriding a parent graph.
+func TestResolveInputLifecycleInheritance(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		child       string
+		parentA     string
+		parentB     string
+		wantResolve string
+	}{
+		{
+			name:        "child declares graph",
+			child:       "graph",
+			wantResolve: "graph",
+		},
+		{
+			name:        "child external overrides parent graph",
+			child:       "external",
+			parentA:     "graph",
+			wantResolve: "external",
+		},
+		{
+			name:        "first declaring parent wins",
+			parentA:     "graph",
+			parentB:     "external",
+			wantResolve: "graph",
+		},
+		{
+			name:        "undeclared stays undeclared",
+			wantResolve: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			formulaDir := filepath.Join(dir, ".beads", "formulas")
+			if err := os.MkdirAll(formulaDir, 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			writeLifecycleExtendsFormula := func(name, lifecycle string, extends ...string) string {
+				content := `{
+  "formula": "` + name + `",
+  "version": 2,
+  "type": "workflow",
+  "requires": {"formula_compiler": ">=2.1.0"},`
+				if lifecycle != "" {
+					content += ` "input_lifecycle": "` + lifecycle + `",`
+				}
+				if len(extends) > 0 {
+					quoted := make([]string, 0, len(extends))
+					for _, parent := range extends {
+						quoted = append(quoted, `"`+parent+`"`)
+					}
+					content += ` "extends": [` + strings.Join(quoted, ", ") + `],`
+				}
+				content += `
+  "steps": [
+    {"id": "` + name + `-work", "title": "Work"}
+  ]
+}`
+				path := filepath.Join(formulaDir, name+".formula.json")
+				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+					t.Fatalf("write %s: %v", name, err)
+				}
+				return path
+			}
+
+			parents := make([]string, 0, 2)
+			if tc.parentA != "" {
+				parents = append(parents, "lifecycle-parent-a")
+				writeLifecycleExtendsFormula("lifecycle-parent-a", tc.parentA)
+			}
+			if tc.parentB != "" {
+				parents = append(parents, "lifecycle-parent-b")
+				writeLifecycleExtendsFormula("lifecycle-parent-b", tc.parentB)
+			}
+			childPath := writeLifecycleExtendsFormula("lifecycle-child", tc.child, parents...)
+
+			p := NewParser(formulaDir)
+			f, err := p.ParseFile(childPath)
+			if err != nil {
+				t.Fatalf("ParseFile: %v", err)
+			}
+			resolved, err := p.Resolve(f)
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			if got := resolved.InputLifecycle; got != tc.wantResolve {
+				t.Fatalf("resolved.InputLifecycle = %q, want %q", got, tc.wantResolve)
+			}
+		})
+	}
+}
+
 func TestResolve_PreservesChildCatalogWithoutInheritingParentCatalog(t *testing.T) {
 	dir := t.TempDir()
 	formulaDir := filepath.Join(dir, ".beads", "formulas")
