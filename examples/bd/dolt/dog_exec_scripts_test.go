@@ -8093,4 +8093,29 @@ func TestCompactScriptLockRootOverride(t *testing.T) {
 		}
 		assertCompactMadeNoDoltMutations(t, fixture.doltLog)
 	})
+
+	t.Run("fresh_override_is_created_private", func(t *testing.T) {
+		fixture := newCompactScriptFixture(t)
+		lockRoot := filepath.Join(t.TempDir(), "locks")
+		out, err := fixture.run(t, "success", "GC_DOLT_COMPACT_LOCK_ROOT="+lockRoot)
+		if err != nil {
+			t.Fatalf("compact failed under a fresh override root: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "below_threshold=2000") {
+			t.Fatalf("output missing the normal below-threshold pass:\n%s", out)
+		}
+		info, err := os.Stat(lockRoot)
+		if err != nil {
+			t.Fatalf("stat override root: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("override root perms = %o, want 700", perm)
+		}
+		key := fmt.Sprintf("127.0.0.1-%d", fixture.port)
+		for _, leftover := range []string{key + ".lock", key + ".dir"} {
+			if _, err := os.Stat(filepath.Join(lockRoot, leftover)); !os.IsNotExist(err) {
+				t.Fatalf("lock artifact %s must be cleaned up after the run (stat err=%v)", leftover, err)
+			}
+		}
+	})
 }
