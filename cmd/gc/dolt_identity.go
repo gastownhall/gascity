@@ -86,17 +86,19 @@ var managedDoltDataDirMismatchFn = managedDoltDataDirMismatch
 // expects — i.e. a foreign/"squatter" Dolt has taken the port.
 //
 // When no live managed port resolves because the managed record is stale (its
-// server died), the port the record last named is probed instead, provided
-// something listens there (see recordedManagedDoltProbePort).
+// server died), the port the record last named is probed instead, provided gc
+// owns the city's Dolt lifecycle and something listens there (see
+// recordedManagedDoltProbePort).
 //
 // It returns true ONLY on a confirmed mismatch: a successful @@datadir read
 // whose value differs from the expected ${cityPath}/.beads/dolt. Any inability
 // to determine identity (not a bd-store city, no live or recorded managed port,
-// nothing listening on the recorded port, query error, unparseable result)
-// returns false — failing OPEN so a transient SQL
-// hiccup never wedges the fleet. Genuine store-unreachability is already handled
-// by the demand-read error path (storeQueryPartial); this check covers the case
-// the partial path cannot see: a *successful* read of the *wrong* store.
+// no gc-owned Dolt lifecycle behind the recorded port, nothing listening on it,
+// query error, unparseable result) returns false — failing OPEN so a transient
+// SQL hiccup never wedges the fleet. Genuine store-unreachability is already
+// handled by the demand-read error path (storeQueryPartial); this check covers
+// the case the partial path cannot see: a *successful* read of the *wrong*
+// store.
 //
 // Probe errors are logged to stderr (best-effort) so a persistent fail-open is
 // observable rather than silent.
@@ -131,10 +133,24 @@ func managedDoltDataDirMismatch(ctx context.Context, cityPath string, stderr io.
 
 // recordedManagedDoltProbePort returns the port a managed runtime record last
 // named for layout's data dir, whether or not its server is still alive: the
-// published hint (present only for a gc-owned lifecycle), else the provider
-// record. It returns "" when neither names a port in 1-65535 for this data
-// dir. It never scans for a next-available port and never writes state.
+// published hint, else the provider record. Only a city whose Dolt lifecycle
+// gc owns has such a port. Any other city (DoltLite, a bd-owned scope) can
+// still carry a provider record from an earlier stop, but its store never
+// reads that port, so it returns "" there, and also when ownership cannot be
+// determined. It returns "" when neither record names a port in 1-65535 for
+// this data dir. It never scans for a next-available port and never writes
+// state.
 func recordedManagedDoltProbePort(cityPath string, layout managedDoltRuntimeLayout, stderr io.Writer) string {
+	owned, err := managedDoltLifecycleOwned(cityPath)
+	if err != nil {
+		if stderr != nil {
+			fmt.Fprintf(stderr, "managed dolt identity probe: determine managed dolt ownership: %v\n", err) //nolint:errcheck // best-effort stderr
+		}
+		return ""
+	}
+	if !owned {
+		return ""
+	}
 	hint, found, err := readPublishedDoltRuntimeStateHint(cityPath)
 	if err != nil && stderr != nil {
 		fmt.Fprintf(stderr, "managed dolt identity probe: %v\n", err) //nolint:errcheck // best-effort stderr

@@ -110,9 +110,6 @@ gc bd --city ~/my-city migrate schema          # the city's own database
 gc bd --rig my-project migrate schema          # repeat for each rig
 ```
 
-Use `gc dolt restart` here: `gc stop` removes the Dolt runtime state that
-`gc dolt start` needs, so `gc dolt start` fails on a stopped city.
-
 Each run prints a warning that it is applying the pending schema migrations
 to a shared server database and that older `bd` clients will refuse the
 database, then `✓ Schema already at v66`. The last line says "already" even on

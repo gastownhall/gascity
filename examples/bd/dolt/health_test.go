@@ -861,7 +861,14 @@ exit 1
 // JSON-mode assertions that must not see stray stderr) vs
 // CombinedOutput() (for human-mode assertions and failure messages).
 func newHealthScriptCmd(root string, env []string, args ...string) *exec.Cmd {
-	cmd := exec.Command("sh", append([]string{filepath.Join(root, healthScript)}, args...)...)
+	return newPackScriptCmd(root, healthScript, env, args...)
+}
+
+// newPackScriptCmd builds an *exec.Cmd that runs the pack script at
+// scriptPath, relative to the pack root, under sh with the given
+// environment and args.
+func newPackScriptCmd(root, scriptPath string, env []string, args ...string) *exec.Cmd {
+	cmd := exec.Command("sh", append([]string{filepath.Join(root, scriptPath)}, args...)...)
 	cmd.Env = env
 	return cmd
 }

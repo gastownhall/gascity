@@ -146,22 +146,22 @@ human_duration() {
 # runtime.sh and shared with the status/logs commands.
 should_probe_sql=false
 is_external=false
-# recorded_port is the port a stale managed state last recorded, set only
-# when no live managed port resolved (runtime.sh GC_DOLT_RECORDED_PORT);
-# port_holder_pid names whatever process listens there. The recorded port is
-# never probed over TCP or SQL: a foreign server squatting on it would
-# answer both and make the outage look healthy (gascity#2930, #7294).
+# recorded_port is the port the managed state last recorded, set only when
+# no live managed port resolved (runtime.sh GC_DOLT_RECORDED_PORT; runtime.sh
+# leaves GC_DOLT_PORT empty only for a local host); port_holder_pid names
+# whatever process listens there. The recorded port is never probed over TCP
+# or SQL: a foreign server squatting on it would answer both and make the
+# outage look healthy (gascity#2930, #7294). An inherited GC_DOLT_PORT that
+# only repeats the recorded port is a copy of the dead server's endpoint, so
+# it is dropped rather than probed.
 recorded_port=""
 port_holder_pid=0
-if [ -z "$GC_DOLT_PORT" ]; then
-  if is_local_dolt_host "$host"; then
-    recorded_port="$GC_DOLT_RECORDED_PORT"
-    if [ -n "$recorded_port" ]; then
-      holder_pid=$(managed_runtime_listener_pid "$recorded_port" || true)
-      [ -n "$holder_pid" ] && port_holder_pid="$holder_pid"
-    fi
-  else
-    is_external=true
+if [ -z "$GC_DOLT_PORT" ] || [ "$GC_DOLT_PORT" = "$GC_DOLT_RECORDED_PORT" ]; then
+  GC_DOLT_PORT=""
+  recorded_port="$GC_DOLT_RECORDED_PORT"
+  if [ -n "$recorded_port" ]; then
+    holder_pid=$(managed_runtime_listener_pid "$recorded_port" || true)
+    [ -n "$holder_pid" ] && port_holder_pid="$holder_pid"
   fi
 elif is_local_dolt_host "$host"; then
   # The pid of a state file port resolution trusts names the server ahead
@@ -718,11 +718,12 @@ if [ "$json_output" = true ]; then
   # MUST NOT be read as a downed server — a reachable remote endpoint is
   # healthy at `server.reachable=true, server.external=true` (su-deol8).
   #
-  # When the managed runtime state is stale (it records a server that has
-  # died), `server.port` is the port it last recorded (0 when none) and
-  # `server.port_holder_pid` names the process listening there (0 when none,
-  # and always 0 outside the stale case), so a foreign server squatting on
-  # the city's port is visible without being probed.
+  # When no live managed server resolves (the managed runtime state records
+  # a server that has died, or a stop), `server.port` is the port it last
+  # recorded (0 when none) and `server.port_holder_pid` names the process
+  # listening there (0 when none, and always 0 when a live managed server or
+  # an operator's own GC_DOLT_PORT is probed), so a foreign server squatting
+  # on the city's port is visible without being probed.
   cat <<JSONEOF
 {
   "timestamp": "$timestamp",
@@ -822,9 +823,11 @@ elif [ "$is_external" = true ] && [ "$server_reachable" = true ]; then
 elif [ "$is_external" = true ]; then
   echo "Server: external endpoint unreachable ($host:$GC_DOLT_PORT)"
 elif [ -n "$recorded_port" ]; then
+  state_note="managed server stopped"
+  [ "$GC_DOLT_RECORDED_RUNNING" = true ] && state_note="managed runtime state is stale"
   holder_note=""
   [ "$port_holder_pid" != 0 ] && holder_note=", held by pid $port_holder_pid"
-  echo "Server: not running (managed runtime state is stale; recorded port $recorded_port$holder_note)"
+  echo "Server: not running ($state_note; recorded port $recorded_port$holder_note)"
 else
   echo "Server: not running"
 fi

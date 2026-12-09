@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,20 +27,10 @@ func staleRuntimeStateCity(t *testing.T, cityPath string, port int) string {
 	t.Helper()
 	writeRuntimeStateFileForScript(t, cityPath, "dolt-state.json", runtimeStateForScript{
 		running: true,
-		pid:     reapedPID(t),
+		pid:     reapedChildPID(t),
 		port:    port,
 	})
 	return filepath.Join(cityPath, ".gc", "runtime", "packs", "dolt", "dolt-state.json")
-}
-
-// reapedPID returns the pid of a process that has exited and been reaped.
-func reapedPID(t *testing.T) int {
-	t.Helper()
-	dead := exec.Command("true")
-	if err := dead.Run(); err != nil {
-		t.Fatalf("run short-lived process: %v", err)
-	}
-	return dead.Process.Pid
 }
 
 // exitCode returns the exit status of a finished command, failing the test
@@ -75,13 +64,12 @@ func TestDoltStartDelegatesWhenRuntimeStateIsStale(t *testing.T) {
 	writeExecutable(t, filepath.Join(scriptsDir, "gc-beads-bd.sh"),
 		"#!/bin/sh\nprintf '%s %s\\n' \"$1\" \"${GC_DOLT_JOURNAL_RESTORE_TIMEOUT_SECONDS-unset}\" >> '"+seen+"'\nexit 0\n")
 
-	cmd := exec.Command("sh", filepath.Join(root, "commands", "start", "run.sh"))
-	cmd.Env = append(filteredEnv("PATH"),
+	cmd := newPackScriptCmd(root, "commands/start/run.sh", append(filteredEnv("PATH"),
 		"GC_CITY_PATH="+cityPath,
 		"GC_PACK_DIR="+root,
 		"GC_DOLT_STATE_FILE="+stateFile,
 		"PATH="+os.Getenv("PATH"),
-	)
+	))
 	out, err := cmd.CombinedOutput()
 	if code := exitCode(t, err); code != 0 {
 		t.Fatalf("gc dolt start on stale running:true state exited %d, want the provider's 0\n%s", code, out)
@@ -107,13 +95,12 @@ func TestDoltStartOnStaleStateExitsWithProviderStatus(t *testing.T) {
 	}
 	writeExecutable(t, filepath.Join(scriptsDir, "gc-beads-bd.sh"), "#!/bin/sh\nexit 2\n")
 
-	cmd := exec.Command("sh", filepath.Join(root, "commands", "start", "run.sh"))
-	cmd.Env = append(filteredEnv("PATH"),
+	cmd := newPackScriptCmd(root, "commands/start/run.sh", append(filteredEnv("PATH"),
 		"GC_CITY_PATH="+cityPath,
 		"GC_PACK_DIR="+root,
 		"GC_DOLT_STATE_FILE="+stateFile,
 		"PATH="+os.Getenv("PATH"),
-	)
+	))
 	out, err := cmd.CombinedOutput()
 	if code := exitCode(t, err); code != 2 {
 		t.Fatalf("gc dolt start exited %d, want the provider's 2\n%s", code, out)
@@ -134,13 +121,12 @@ func TestRuntimeCommandsWithoutOptInStillExit78OnStaleState(t *testing.T) {
 	}
 	writeExecutable(t, filepath.Join(scriptsDir, "gc-beads-bd.sh"), "#!/bin/sh\nexit 0\n")
 
-	cmd := exec.Command("sh", filepath.Join(root, "commands", "status", "run.sh"))
-	cmd.Env = append(filteredEnv("PATH"),
+	cmd := newPackScriptCmd(root, "commands/status/run.sh", append(filteredEnv("PATH"),
 		"GC_CITY_PATH="+cityPath,
 		"GC_PACK_DIR="+root,
 		"GC_DOLT_STATE_FILE="+stateFile,
 		"PATH="+os.Getenv("PATH"),
-	)
+	))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -188,17 +174,12 @@ func staleHealthEnv(t *testing.T, root, cityPath, stateFile string) ([]string, s
 	return env, doltCalls
 }
 
-// closedLoopbackPort returns a loopback port nothing listens on.
+// closedLoopbackPort returns a loopback port nothing listens on: the port
+// of a listener that has been closed.
 func closedLoopbackPort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	if err := ln.Close(); err != nil {
-		t.Fatalf("close listener: %v", err)
-	}
+	port, closeListener := startReachableTCPListener(t)
+	closeListener()
 	return port
 }
 
@@ -293,9 +274,9 @@ func TestHealthScriptStaleStateWithoutRecordedPortReportsPortZero(t *testing.T) 
 	root := repoRoot(t)
 	cityPath := t.TempDir()
 	stateFile := filepath.Join(t.TempDir(), "dolt-state.json")
-	writeRuntimeStateFileForScript(t, cityPath, "dolt-state.json", runtimeStateForScript{running: true, pid: reapedPID(t), port: 42534})
+	writeRuntimeStateFileForScript(t, cityPath, "dolt-state.json", runtimeStateForScript{running: true, pid: reapedChildPID(t), port: 42534})
 	if err := os.WriteFile(stateFile, []byte(fmt.Sprintf(
-		`{"running":true,"pid":%d,"port":42534,"data_dir":%q}`, reapedPID(t), filepath.Join(t.TempDir(), "foreign"),
+		`{"running":true,"pid":%d,"port":42534,"data_dir":%q}`, reapedChildPID(t), filepath.Join(t.TempDir(), "foreign"),
 	)), 0o644); err != nil {
 		t.Fatalf("write foreign stale state: %v", err)
 	}
@@ -312,43 +293,136 @@ func TestHealthScriptStaleStateWithoutRecordedPortReportsPortZero(t *testing.T) 
 // managed state is stale, a foreign listener on the recorded port is named
 // in the report and in the dolt-health order's failure message, and is never
 // SQL-probed: a squatter answering SELECT 1 would make the outage look
-// healthy.
+// healthy. An inherited GC_DOLT_PORT that only repeats the recorded port is a
+// copy of the dead server's endpoint, so it changes none of that.
 func TestHealthScriptStaleStateNamesRecordedPortHolder(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		seedsRecorded bool
+	}{
+		{name: "GC_DOLT_PORT unset"},
+		{name: "GC_DOLT_PORT repeats the recorded port", seedsRecorded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := repoRoot(t)
+			cityPath := t.TempDir()
+			port, closeListener := startReachableTCPListener(t)
+			t.Cleanup(closeListener)
+			stateFile := staleRuntimeStateCity(t, cityPath, port)
+			env, doltCalls := staleHealthEnv(t, root, cityPath, stateFile)
+			if tc.seedsRecorded {
+				env = append(env, fmt.Sprintf("GC_DOLT_PORT=%d", port))
+			}
+
+			out, report := runStaleHealthJSON(t, root, env)
+			server := report.Server
+			if server.Running || server.Reachable || server.Port != port {
+				t.Fatalf("server = running=%t reachable=%t port=%d, want running=false reachable=false port=%d\n%s",
+					server.Running, server.Reachable, server.Port, port, out)
+			}
+			if server.PortHolderPID == nil || *server.PortHolderPID != os.Getpid() {
+				t.Fatalf("server.port_holder_pid = %v, want the listener's pid %d\n%s", server.PortHolderPID, os.Getpid(), out)
+			}
+			if calls := readFileOrEmpty(t, doltCalls); strings.Contains(calls, fmt.Sprintf("--port %d", port)) {
+				t.Fatalf("health sent dolt to the recorded port of a stale state:\n%s", calls)
+			}
+
+			check := newPackScriptCmd(root, "commands/health-check/run.sh", env)
+			check.Stdin = bytes.NewReader(out)
+			var stderr bytes.Buffer
+			check.Stderr = &stderr
+			if code := exitCode(t, check.Run()); code != 1 {
+				t.Fatalf("health-check exited %d, want 1\nstderr:\n%s", code, stderr.String())
+			}
+			for _, want := range []string{fmt.Sprintf("port=%d", port), fmt.Sprintf("port_holder_pid=%d", os.Getpid())} {
+				if !strings.Contains(stderr.String(), want) {
+					t.Fatalf("health-check stderr missing %q:\n%s", want, stderr.String())
+				}
+			}
+		})
+	}
+}
+
+// TestHealthScriptStaleStateProbesAnotherSeededPort pins that a GC_DOLT_PORT
+// naming another port than the stale state recorded stays the endpoint
+// health probes: the operator pointed it at a server of their own.
+func TestHealthScriptStaleStateProbesAnotherSeededPort(t *testing.T) {
 	root := repoRoot(t)
 	cityPath := t.TempDir()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
+	recorded := closedLoopbackPort(t)
+	seeded, closeListener := startReachableTCPListener(t)
+	t.Cleanup(closeListener)
+	stateFile := staleRuntimeStateCity(t, cityPath, recorded)
+	env, doltCalls := staleHealthEnv(t, root, cityPath, stateFile)
+	env = append(env, fmt.Sprintf("GC_DOLT_PORT=%d", seeded))
+
+	out, report := runStaleHealthJSON(t, root, env)
+	if report.Server.Port != seeded {
+		t.Fatalf("server.port = %d, want the seeded port %d\n%s", report.Server.Port, seeded, out)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
-	port := ln.Addr().(*net.TCPAddr).Port
-	stateFile := staleRuntimeStateCity(t, cityPath, port)
+	if calls := readFileOrEmpty(t, doltCalls); !strings.Contains(calls, fmt.Sprintf("--port %d", seeded)) {
+		t.Fatalf("health did not probe the seeded port %d; dolt calls:\n%s", seeded, calls)
+	}
+}
+
+// TestHealthScriptReportsStoppedRuntimeStateAsStopped pins that a managed
+// state recording a stop (what `gc stop` leaves: running false, pid 0, port
+// kept) is reported as a stopped server, not as stale state.
+func TestHealthScriptReportsStoppedRuntimeStateAsStopped(t *testing.T) {
+	root := repoRoot(t)
+	cityPath := t.TempDir()
+	port := closedLoopbackPort(t)
+	writeRuntimeStateFileForScript(t, cityPath, "dolt-state.json", runtimeStateForScript{port: port})
+	stateFile := filepath.Join(cityPath, ".gc", "runtime", "packs", "dolt", "dolt-state.json")
 	env, doltCalls := staleHealthEnv(t, root, cityPath, stateFile)
 
 	out, report := runStaleHealthJSON(t, root, env)
 	server := report.Server
-	if server.Running || server.Reachable || server.Port != port {
-		t.Fatalf("server = running=%t reachable=%t port=%d, want running=false reachable=false port=%d\n%s",
-			server.Running, server.Reachable, server.Port, port, out)
-	}
-	if server.PortHolderPID == nil || *server.PortHolderPID != os.Getpid() {
-		t.Fatalf("server.port_holder_pid = %v, want the listener's pid %d\n%s", server.PortHolderPID, os.Getpid(), out)
+	if server.Running || server.Reachable || server.PID != 0 || server.Port != port {
+		t.Fatalf("server = running=%t reachable=%t pid=%d port=%d, want running=false reachable=false pid=0 port=%d\n%s",
+			server.Running, server.Reachable, server.PID, server.Port, port, out)
 	}
 	if calls := readFileOrEmpty(t, doltCalls); strings.Contains(calls, fmt.Sprintf("--port %d", port)) {
-		t.Fatalf("health sent dolt to the recorded port of a stale state:\n%s", calls)
+		t.Fatalf("health sent dolt to the recorded port of a stopped server:\n%s", calls)
 	}
 
-	check := exec.Command("sh", filepath.Join(root, "commands", "health-check", "run.sh"))
-	check.Env = env
-	check.Stdin = bytes.NewReader(out)
-	var stderr bytes.Buffer
-	check.Stderr = &stderr
-	if code := exitCode(t, check.Run()); code != 1 {
-		t.Fatalf("health-check exited %d, want 1\nstderr:\n%s", code, stderr.String())
+	humanOut, err := newHealthScriptCmd(root, env).CombinedOutput()
+	if code := exitCode(t, err); code != 1 {
+		t.Fatalf("gc dolt health on stopped state exited %d, want 1\n%s", code, humanOut)
 	}
-	for _, want := range []string{fmt.Sprintf("port=%d", port), fmt.Sprintf("port_holder_pid=%d", os.Getpid())} {
-		if !strings.Contains(stderr.String(), want) {
-			t.Fatalf("health-check stderr missing %q:\n%s", want, stderr.String())
-		}
+	want := fmt.Sprintf("Server: not running (managed server stopped; recorded port %d)\n", port)
+	if !strings.Contains(string(humanOut), want) {
+		t.Fatalf("gc dolt health output missing %q:\n%s", want, humanOut)
+	}
+}
+
+// TestStaleStateHandlingSkipsRemoteHosts pins that the commands handling
+// stale state keep the exit 78 and its byte-identical explanation for a
+// remote GC_DOLT_HOST without a port: there a missing port is a
+// configuration error, not a dead managed server.
+func TestStaleStateHandlingSkipsRemoteHosts(t *testing.T) {
+	for _, script := range []string{"commands/health/run.sh", "commands/start/run.sh"} {
+		t.Run(script, func(t *testing.T) {
+			root := repoRoot(t)
+			cityPath := t.TempDir()
+			stateFile := staleRuntimeStateCity(t, cityPath, 42534)
+
+			cmd := newPackScriptCmd(root, script, append(filteredEnv("PATH"),
+				"GC_CITY_PATH="+cityPath,
+				"GC_PACK_DIR="+root,
+				"GC_DOLT_STATE_FILE="+stateFile,
+				"GC_DOLT_HOST=db.example.com",
+				"PATH="+os.Getenv("PATH"),
+			))
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if code := exitCode(t, cmd.Run()); code != 78 {
+				t.Fatalf("%s exited %d, want 78\nstdout:\n%s\nstderr:\n%s", script, code, stdout.String(), stderr.String())
+			}
+			if want := expectedPortResolveError(stateFile, cityPath, "present but not running"); stderr.String() != want {
+				t.Fatalf("%s stderr = %q, want %q", script, stderr.String(), want)
+			}
+		})
 	}
 }
