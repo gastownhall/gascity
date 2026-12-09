@@ -62,18 +62,35 @@ func TestBeadsSchemaMigrationCheckRows(t *testing.T) {
 				{Label: "city", State: "current"}, {Label: "frontend", State: "current"},
 			}},
 			wantStatus:  StatusOK,
-			wantMessage: []string{"bd 1.3.4: no beads store is ahead of it"},
+			wantMessage: []string{"bd 1.3.4: no checked beads store is ahead of it"},
 		},
 		{
 			// A stopped bd 1.3 city is not a warning: gc start reads every
-			// store before it starts.
+			// store bd 1.3.x checks before it starts.
 			name: "bd 1.3 stopped store not checked",
 			rep: BeadsSchemaMigrationReport{BDVersion: "1.3.4", Probed: true, AheadOnly: true, Scopes: []BeadsSchemaScope{
 				{Label: "city", State: "not_checked", Detail: StoreNotRunningMessage},
 				{Label: "frontend", State: "current"},
 			}},
 			wantStatus:  StatusOK,
-			wantMessage: []string{"bd 1.3.4: no beads store is ahead of it", "(city: " + StoreNotRunningMessage + ")"},
+			wantMessage: []string{"bd 1.3.4: no checked beads store is ahead of it", "(city: " + StoreNotRunningMessage + ")"},
+		},
+		{
+			// bd 1.3.x cannot check a proxied store at all. The OK speaks
+			// for the checked stores only, and names every scope it skipped
+			// next to its own reason.
+			name: "bd 1.3 proxied and stopped stores not checked",
+			rep: BeadsSchemaMigrationReport{BDVersion: "1.3.4", Probed: true, AheadOnly: true, Scopes: []BeadsSchemaScope{
+				{Label: "city", State: "not_checked", Detail: "not checked: bd 1.3.x opens a proxied store without checking its schema"},
+				{Label: "frontend", State: "not_checked", Detail: StoreNotRunningMessage},
+				{Label: "backend", State: "not_checked", Detail: "not checked: bd 1.3.x opens a proxied store without checking its schema"},
+				{Label: "docs", State: "current"},
+			}},
+			wantStatus: StatusOK,
+			wantMessage: []string{
+				"bd 1.3.4: no checked beads store is ahead of it",
+				"(city, rig backend: not checked: bd 1.3.x opens a proxied store without checking its schema; rig frontend: " + StoreNotRunningMessage + ")",
+			},
 		},
 		{
 			name: "bd 1.3 unreadable",

@@ -1795,8 +1795,8 @@ const (
 	// migrationPendingRetryInterval: the city starts within a minute of the
 	// last store being migrated instead of staying parked for an hour.
 	initFailureMigrationPending
-	// initFailureStoreAhead is a store already migrated to a schema the bd
-	// on PATH does not know (bd 1.3.x over a store bd 1.4 migrated, owner
+	// initFailureStoreAhead is a store already migrated to a schema the
+	// city's bd does not know (bd 1.3.x over a store bd 1.4 migrated, owner
 	// scenario D4). Installing bd 1.4 fixes it, which a changed bd binary
 	// notices at once; until then it re-checks every
 	// migrationPendingRetryInterval, never the structural hour.
@@ -2252,7 +2252,7 @@ func startOneCity(
 			case class == initFailureMigrationPending:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending, next check in %s\n", cityName, delay) //nolint:errcheck
 			case class == initFailureStoreAhead && prevClass != initFailureStoreAhead:
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd: it was migrated to a schema the bd on PATH does not know, and bd refuses it: %s. Run `gc start %s` or `gc doctor` for every store. Re-checking every %s, and at once when the bd binary changes.\n", cityName, storeAheadRemedy, path, delay) //nolint:errcheck
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd: it was migrated to a schema %s does not know, and bd refuses it: %s. Run `gc start %s` for every store. Re-checking every %s, and at once when the bd binary changes.\n", cityName, cityBDLabel(bdFingerprint), storeAheadRemedy, path, delay) //nolint:errcheck
 			case class == initFailureStoreAhead:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd, next check in %s\n", cityName, delay) //nolint:errcheck
 			case class == initFailureStructural && isBDOutOfRangeMessage(msg):

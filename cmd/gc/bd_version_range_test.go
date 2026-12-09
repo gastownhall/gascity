@@ -684,4 +684,40 @@ func TestBDRangeChecksJudgeTheCityPinnedBd(t *testing.T) {
 			t.Fatalf("warnings = %q, want one naming the pin %s", warnings, p.pinBD)
 		}
 	})
+	for _, tt := range []struct {
+		name     string
+		pathLine string
+		pinLine  string
+		doltLine string
+	}{
+		{
+			name:     "pinned bd 1.4 under a PATH bd 1.5",
+			pathLine: "bd version 1.5.0",
+			pinLine:  "bd version 1.4.0",
+			doltLine: "dolt version " + bd14DoltMinVersion,
+		},
+		{
+			name:     "pinned bd 1.3.4 under a PATH bd 1.4 keeps the bd 1.3 Dolt floor",
+			pathLine: "bd version 1.4.0",
+			pinLine:  "bd version 1.3.4",
+			doltLine: "dolt version " + doltMinVersion,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := stubBDPair(t, tt.pathLine, tt.pinLine)
+			p.doltLine = tt.doltLine
+			cityPath := p.pinnedCity(t)
+			if missing := checkHardDependencies(cityPath); len(missing) != 0 {
+				t.Fatalf("checkHardDependencies missing = %#v, want none for the pinned bd", missing)
+			}
+			if err := supervisorCheckBDRange(cityPath, "c", &bytes.Buffer{}); err != nil {
+				t.Fatalf("supervisorCheckBDRange = %v, want the pinned bd accepted", err)
+			}
+			res := newBDVersionRangeDoctorCheck(cityPath).Run(&doctor.CheckContext{})
+			pinVersion := strings.TrimPrefix(tt.pinLine, "bd version ")
+			if res.Status == doctor.StatusError || !strings.Contains(res.Message, pinVersion) {
+				t.Fatalf("doctor result = %+v, want no error, reporting the pinned bd %s", res, pinVersion)
+			}
+		})
+	}
 }

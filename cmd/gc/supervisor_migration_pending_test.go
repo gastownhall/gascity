@@ -245,6 +245,11 @@ func TestReconcileCitiesRetriesStoreAheadEveryMinuteAndOnBDSwap(t *testing.T) {
 	if !strings.Contains(first, storeAheadRemedy) || !strings.Contains(first, "Re-checking every 1m0s") {
 		t.Fatalf("first pass must log the ahead remedy:\n%s", first)
 	}
+	// It names the bd it judged, and sends the operator to gc start only: gc
+	// doctor does not read the stopped stores of a city the supervisor refused.
+	if !strings.Contains(first, "the city's bd (/usr/bin/bd)") || strings.Contains(first, "gc doctor") {
+		t.Fatalf("first pass must name the city's bd and point at gc start only:\n%s", first)
+	}
 	if n := len(migrationPendingEvents(t, cityPath)); n != 0 {
 		t.Fatalf("a store ahead of bd emitted %d migration_pending events, want 0", n)
 	}
