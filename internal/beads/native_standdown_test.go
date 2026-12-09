@@ -3,7 +3,11 @@ package beads
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +20,7 @@ import (
 	beadsschema "github.com/steveyegge/beads/schema"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/rollout/gate"
 )
 
 // WI-5 (gc v1.5.2 bridge): a scope that opened natively stands down to the bd
@@ -180,6 +185,255 @@ func TestNativeReconnectSchemaSkewIsTerminalAndStandsTheScopeDown(t *testing.T) 
 	}
 }
 
+// errTestBindingRefusal stands in for a storage-binding provider's
+// unsupported-schema error.
+var errTestBindingRefusal = errors.New("test binding: schema not supported by the linked beads library")
+
+// bindingRefusalForTest is the WithNativeStandDownRefusal a binding provider
+// passes at open, recording the stand-downs it was asked to refuse for.
+func bindingRefusalForTest(seen *[]NativeStandDown) NativeDoltStoreOption {
+	return WithNativeStandDownRefusal(func(record NativeStandDown) error {
+		*seen = append(*seen, record)
+		return fmt.Errorf("%w (stood down on %s); move the binding to the bd provider", errTestBindingRefusal, record.Gate)
+	})
+}
+
+// A store with no bd CLI fallback (a storage binding's engine) refuses with
+// its owner's error once its scope stands down, never with the bd CLI text, and
+// still matches ErrNativeStoodDown. A store born into the latch refuses the same
+// way.
+func TestStandDownNativeScopeFencesAStoreWithoutFallbackWithItsOwnersRefusal(t *testing.T) {
+	scope := filepath.Join(t.TempDir(), "binding")
+	var seen []NativeStandDown
+	var creates atomic.Int32
+	store := newNativeDoltStoreForTest(&nativeDoltStorageSpy{
+		createIssue: func(context.Context, *beadslib.Issue, string) error { creates.Add(1); return nil },
+	}, bindingRefusalForTest(&seen))
+	store.bindScope(scope)
+	t.Cleanup(func() { _ = store.CloseStore() })
+
+	StandDownNativeScope(scope, string(contract.PreflightCheckBDSeries), "bd 1.4.x is a newer release series")
+
+	_, err := store.Create(Bead{Title: "x", Type: "task"})
+	if !errors.Is(err, ErrNativeStoodDown) || !errors.Is(err, errTestBindingRefusal) {
+		t.Fatalf("Create on a stood-down store without fallback = %v, want ErrNativeStoodDown and the owner's refusal", err)
+	}
+	if strings.Contains(err.Error(), "bd CLI") || !strings.Contains(err.Error(), "move the binding") {
+		t.Fatalf("error text %q must be the owner's refusal, not a bd CLI fallback that does not exist", err.Error())
+	}
+	if creates.Load() != 0 {
+		t.Fatal("a write reached the native handle of a stood-down store without fallback")
+	}
+	if len(seen) != 1 || seen[0].Gate != string(contract.PreflightCheckBDSeries) || seen[0].Scope != filepath.Clean(scope) {
+		t.Fatalf("refusal built for %+v, want once for the bd_series stand-down of %s", seen, scope)
+	}
+
+	var bornSeen []NativeStandDown
+	born := newNativeDoltStoreForTest(&nativeDoltStorageSpy{}, bindingRefusalForTest(&bornSeen))
+	born.bindScope(scope)
+	t.Cleanup(func() { _ = born.CloseStore() })
+	if _, err := born.Get("gc-1"); !errors.Is(err, errTestBindingRefusal) || !errors.Is(err, ErrNativeStoodDown) {
+		t.Fatalf("Get on a store without fallback born into the latch = %v, want the owner's refusal", err)
+	}
+}
+
+// The store's own schema-skew detection (a reconnect the library refused) fences
+// a store without fallback with its owner's refusal too, and keeps the
+// library's SchemaSkewError reachable.
+func TestNativeReconnectSchemaSkewOnAStoreWithoutFallbackRefusesWithItsOwnersError(t *testing.T) {
+	scope := filepath.Join(t.TempDir(), "binding")
+	var seen []NativeStandDown
+	store := newNativeDoltStoreForTest(deadSearchStorage(errors.New("begin read tx: dial tcp 127.0.0.1:58216: connection refused")), bindingRefusalForTest(&seen))
+	store.bindScope(scope)
+	t.Cleanup(func() { _ = store.CloseStore() })
+	store.readRetryBudgetOverride = 5 * time.Second
+	store.reopen = func(context.Context) (beadslib.Storage, error) {
+		return nil, &beadsschema.SchemaSkewError{DBVersion: 74, BinaryVersion: 66}
+	}
+	_, err := store.Get("gc-1")
+	if !errors.Is(err, errTestBindingRefusal) || !errors.Is(err, ErrNativeSchemaSkew) || !IsSchemaSkewError(err) {
+		t.Fatalf("Get = %v, want the owner's refusal over the library's SchemaSkewError", err)
+	}
+	if len(seen) != 1 || seen[0].Gate != BeadsGateSchemaSkew {
+		t.Fatalf("refusal built for %+v, want once for the schema_skew stand-down", seen)
+	}
+}
+
+// A stood-down native store is not an incapable one: the conditional-writes
+// seam answers with the fence error, so auto fires no degrade event and require
+// raises no typed refusal. A closed store answers ErrStoreClosed.
+func TestResolveConditionalWriterOnAStoodDownNativeStoreReturnsItsFenceError(t *testing.T) {
+	for _, mode := range []gate.Mode{gate.Auto, gate.Require} {
+		t.Run(string(mode), func(t *testing.T) {
+			scope := filepath.Join(t.TempDir(), "city")
+			store := nativeStoreAtScopeForTest(t, scope, &nativeDoltStorageSpy{})
+			degrades := 0
+			if err := StampOpenedStore(store, "NativeDoltStore", mode, func(ConditionalWritesDegrade) { degrades++ }, nil); err != nil {
+				t.Fatalf("StampOpenedStore: %v", err)
+			}
+			if writer, _, err := ResolveConditionalWriter(store); writer == nil || err != nil {
+				t.Fatalf("live store: ResolveConditionalWriter = (%T, %v), want its writer", writer, err)
+			}
+			StandDownNativeScope(scope, string(contract.PreflightCheckBDSeries), "bd 1.4.x")
+			for name, target := range map[string]Store{"native": store, "cached": NewCachingStore(store, nil)} {
+				writer, diag, err := ResolveConditionalWriter(target)
+				if writer != nil || diag != nil || !errors.Is(err, ErrNativeStoodDown) || IsConditionalWritesRequired(err) {
+					t.Fatalf("%s: ResolveConditionalWriter = (%T, %v, %v), want (nil, nil, ErrNativeStoodDown)", name, writer, diag, err)
+				}
+			}
+			if degrades != 0 {
+				t.Fatalf("a stood-down store fired %d degrade event(s), want none", degrades)
+			}
+
+			closed := nativeStoreAtScopeForTest(t, filepath.Join(t.TempDir(), "other"), &nativeDoltStorageSpy{})
+			if err := StampOpenedStore(closed, "NativeDoltStore", mode, func(ConditionalWritesDegrade) { degrades++ }, nil); err != nil {
+				t.Fatalf("StampOpenedStore: %v", err)
+			}
+			if err := closed.CloseStore(); err != nil {
+				t.Fatalf("CloseStore: %v", err)
+			}
+			if writer, diag, err := ResolveConditionalWriter(closed); writer != nil || diag != nil || !errors.Is(err, ErrStoreClosed) {
+				t.Fatalf("closed: ResolveConditionalWriter = (%T, %v, %v), want (nil, nil, ErrStoreClosed)", writer, diag, err)
+			}
+			if degrades != 0 {
+				t.Fatalf("a closed store fired %d degrade event(s), want none", degrades)
+			}
+		})
+	}
+}
+
+// sqlHandleStorage is native storage that exposes a SQL handle, as the linked
+// library's server-mode store does.
+type sqlHandleStorage struct {
+	*nativeDoltStorageSpy
+	db *sql.DB
+}
+
+func (s sqlHandleStorage) DB() *sql.DB { return s.db }
+
+// fakeSQLConnector hands out connections that answer nothing; it counts them.
+type fakeSQLConnector struct{ opened atomic.Int32 }
+
+func (c *fakeSQLConnector) Connect(context.Context) (driver.Conn, error) {
+	c.opened.Add(1)
+	return fakeSQLConn{}, nil
+}
+
+func (c *fakeSQLConnector) Driver() driver.Driver { return fakeSQLDriver{} }
+
+type fakeSQLDriver struct{}
+
+func (fakeSQLDriver) Open(string) (driver.Conn, error) { return fakeSQLConn{}, nil }
+
+type fakeSQLConn struct{}
+
+func (fakeSQLConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("fake SQL connection")
+}
+func (fakeSQLConn) Close() error              { return nil }
+func (fakeSQLConn) Begin() (driver.Tx, error) { return nil, errors.New("fake SQL connection") }
+
+// readNativeDoltStoreSQL reads over the store's own SQL handle while the store
+// is live, refuses with the fence error once it stood down, and names a storage
+// with no SQL handle with ErrNativeStoreNoSQLHandle.
+func TestReadNativeDoltStoreSQLUsesTheStoresOwnHandleAndHonorsTheFence(t *testing.T) {
+	connector := &fakeSQLConnector{}
+	db := sql.OpenDB(connector)
+	t.Cleanup(func() { _ = db.Close() })
+	scope := filepath.Join(t.TempDir(), "binding")
+	store := nativeStoreAtScopeForTest(t, scope, sqlHandleStorage{nativeDoltStorageSpy: &nativeDoltStorageSpy{}, db: db})
+
+	errRead := errors.New("read result")
+	reads := 0
+	read := func(_ context.Context, conn *sql.Conn) error {
+		if conn == nil {
+			t.Fatal("read got no connection")
+		}
+		reads++
+		return errRead
+	}
+	if err := readNativeDoltStoreSQL(context.Background(), store, read); !errors.Is(err, errRead) || reads != 1 || connector.opened.Load() != 1 {
+		t.Fatalf("live store: err=%v reads=%d connections=%d, want the read's own result over one connection of the store's handle", err, reads, connector.opened.Load())
+	}
+
+	StandDownNativeScope(scope, string(contract.PreflightCheckSchemaCompat), "store v74")
+	if err := readNativeDoltStoreSQL(context.Background(), store, read); !errors.Is(err, ErrNativeStoodDown) || reads != 1 {
+		t.Fatalf("stood-down store: err=%v reads=%d, want the fence error and no read", err, reads)
+	}
+
+	bare := nativeStoreAtScopeForTest(t, filepath.Join(t.TempDir(), "embedded"), &nativeDoltStorageSpy{})
+	if err := readNativeDoltStoreSQL(context.Background(), bare, read); !errors.Is(err, ErrNativeStoreNoSQLHandle) || reads != 1 {
+		t.Fatalf("storage without a SQL handle: err=%v reads=%d, want ErrNativeStoreNoSQLHandle and no read", err, reads)
+	}
+}
+
+// cursorSQLConnector hands out connections that answer every query with one
+// row of the two schema cursors.
+type cursorSQLConnector struct{ main, ignored int64 }
+
+func (c cursorSQLConnector) Connect(context.Context) (driver.Conn, error) {
+	return cursorSQLConn(c), nil
+}
+
+func (cursorSQLConnector) Driver() driver.Driver { return fakeSQLDriver{} }
+
+type cursorSQLConn cursorSQLConnector
+
+func (cursorSQLConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("cursor SQL connection: queries are answered directly")
+}
+func (cursorSQLConn) Close() error { return nil }
+func (cursorSQLConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("cursor SQL connection: read-only")
+}
+
+func (c cursorSQLConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	return &cursorSQLRows{values: []driver.Value{c.main, c.ignored}}, nil
+}
+
+type cursorSQLRows struct {
+	values []driver.Value
+	done   bool
+}
+
+func (*cursorSQLRows) Columns() []string { return []string{"main", "ignored"} }
+func (*cursorSQLRows) Close() error      { return nil }
+
+func (r *cursorSQLRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	copy(dest, r.values)
+	return nil
+}
+
+// ReadNativeDoltStoreSchemaCursors reads both lanes over the store's own
+// handle, refuses with the fence error once the store stood down, and returns
+// ErrNativeStoreNoSQLHandle for a storage it cannot read over (an embedded
+// engine), so a caller can tell that apart from a failed read.
+func TestReadNativeDoltStoreSchemaCursorsReadsBothLanesOverTheStoresOwnHandle(t *testing.T) {
+	db := sql.OpenDB(cursorSQLConnector{main: 66, ignored: 31})
+	t.Cleanup(func() { _ = db.Close() })
+	scope := filepath.Join(t.TempDir(), "city")
+	store := nativeStoreAtScopeForTest(t, scope, sqlHandleStorage{nativeDoltStorageSpy: &nativeDoltStorageSpy{}, db: db})
+
+	main, ignored, err := ReadNativeDoltStoreSchemaCursors(context.Background(), store)
+	if err != nil || main != 66 || ignored != 31 {
+		t.Fatalf("ReadNativeDoltStoreSchemaCursors = %d, %d, %v; want 66, 31 read over the store's handle", main, ignored, err)
+	}
+
+	bare := nativeStoreAtScopeForTest(t, filepath.Join(t.TempDir(), "embedded"), &nativeDoltStorageSpy{})
+	if _, _, err := ReadNativeDoltStoreSchemaCursors(context.Background(), bare); !errors.Is(err, ErrNativeStoreNoSQLHandle) {
+		t.Fatalf("storage without a SQL handle: err=%v, want ErrNativeStoreNoSQLHandle", err)
+	}
+
+	StandDownNativeScope(scope, string(contract.PreflightCheckSchemaCompat), "store v74")
+	if _, _, err := ReadNativeDoltStoreSchemaCursors(context.Background(), store); !errors.Is(err, ErrNativeStoodDown) {
+		t.Fatalf("stood-down store: err=%v, want the fence error", err)
+	}
+}
+
 // factoryStandDownChecker is an eligible checker whose bd_series and
 // schema_compat outcomes are chosen by the test.
 func factoryStandDownChecker(scope, bdLine string, cursorsOK bool) contract.PreflightChecker {
@@ -260,6 +514,51 @@ func TestOpenStoreAtForCityStoodDownScopeNeedsBothChecksToPassOutright(t *testin
 	}
 	if result.Diagnostic.PreflightGate != BeadsGateNativeStoodDown {
 		t.Fatalf("gate = %q, want %q for a promoted-eligible verdict", result.Diagnostic.PreflightGate, BeadsGateNativeStoodDown)
+	}
+}
+
+// A deferred schema_compat PASS (an external endpoint whose cursors gc could
+// not read) proves nothing about the store. A scope latched for an
+// ignored-lane skew, which the library's main-lane drift guard does not
+// catch, stays on the bd CLI when the reopen's cursor read fails.
+func TestOpenStoreAtForCityStoodDownScopeStaysOnBdCLIOnADeferredSchemaPass(t *testing.T) {
+	t.Setenv(nativeForceFallbackEnv, "")
+	t.Setenv(BDIgnoreSchemaSkewEnv, "")
+	scope := filepath.Join(t.TempDir(), "city")
+	StandDownNativeScope(scope, string(contract.PreflightCheckSchemaCompat),
+		"database ignored-lane schema is v31, ahead of the linked beads library's v26 (schema skew); gc uses the bd CLI")
+	checker := factoryStandDownChecker(scope, "bd version 1.3.4 (x)", false)
+	checker.DeferIdentityToNativeOpen = func(string) bool { return true }
+	precheck, err := checker.Check(scope)
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	deferred := false
+	for _, check := range precheck.Checks {
+		deferred = deferred || contract.SchemaCheckDeferred(check)
+	}
+	if !precheck.NativeStoreEligible || !deferred {
+		t.Fatalf("fixture verdict eligible=%v deferredSchema=%v; the test needs an eligible verdict resting on a deferred schema PASS", precheck.NativeStoreEligible, deferred)
+	}
+	bd := NewMemStore()
+	result, err := OpenStoreAtForCity(context.Background(), StoreOpenOptions{
+		ScopeRoot:        scope,
+		Provider:         "bd",
+		PreflightChecker: checker,
+		OpenBdStore:      func() (Store, error) { return bd, nil },
+		OpenNativeStore: func() (Store, error) {
+			t.Fatal("native open attempted for a stood-down scope on a deferred schema PASS")
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenStoreAtForCity: %v", err)
+	}
+	if result.Store != Store(bd) || result.Diagnostic.PreflightGate != BeadsGateNativeStoodDown {
+		t.Fatalf("store=%T gate=%q, want the bd store under %q", result.Store, result.Diagnostic.PreflightGate, BeadsGateNativeStoodDown)
+	}
+	if _, ok := NativeStandDownFor(scope); !ok {
+		t.Fatal("a deferred schema PASS cleared the stand-down latch")
 	}
 }
 

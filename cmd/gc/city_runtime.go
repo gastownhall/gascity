@@ -1232,8 +1232,10 @@ func (cr *CityRuntime) tick(
 	// release series or a store moved ahead of the linked library mid-run. It
 	// runs ahead of the filesystem-pressure gate: it is the data-integrity
 	// guard (a skipped tick would widen the window in which the old library
-	// can write into a migrated store), and its steady cost is one cursor read
-	// per native scope.
+	// can write into a migrated store), and its steady cost is a stat of the
+	// city's bd (found by a PATH lookup unless an explicit BD_BIN pins it; how
+	// the city selects bd is decided once per published config) plus one
+	// cursor read per native scope.
 	standDownStart := time.Now()
 	cr.nativeStandDownTick()
 	if trace != nil {

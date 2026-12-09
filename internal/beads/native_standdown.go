@@ -1,6 +1,8 @@
 package beads
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
 )
 
 // Native stand-down (gc v1.5.2 bridge, WI-5).
@@ -32,7 +35,8 @@ import (
 //     the factory, which picks the bd CLI.
 //   - The factory clears the latch, and so lets the scope open natively again
 //     in this process, only when bd_series and schema_compat both PASS outright
-//     (a WARN that preflight promoted to ELIGIBLE is not enough).
+//     (a WARN that preflight promoted to ELIGIBLE is not enough, nor is the
+//     deferred schema PASS of an endpoint whose cursors gc could not read).
 
 // ErrNativeStoodDown marks an operation refused because its native store was
 // stood down; the scope is served through the bd CLI from now on.
@@ -75,12 +79,19 @@ func (d NativeStandDown) SchemaAhead() bool {
 // NativeStandDownError is the fence error every operation on a stood-down
 // native store returns. It matches ErrNativeStoodDown, and ErrNativeSchemaSkew
 // when the cause was a schema moved ahead; Cause is the detecting error, if any.
+// Refusal is set for a store with no bd CLI fallback (see
+// WithNativeStandDownRefusal): it is the error its owner answers with instead,
+// and the fence error reads as it and matches it.
 type NativeStandDownError struct {
-	Record NativeStandDown
-	Cause  error
+	Record  NativeStandDown
+	Cause   error
+	Refusal error
 }
 
 func (e *NativeStandDownError) Error() string {
+	if e.Refusal != nil {
+		return e.Refusal.Error()
+	}
 	return fmt.Sprintf("native beads store for %s stood down (%s: %s); gc serves this scope through the bd CLI",
 		e.Record.Scope, e.Record.Gate, e.Record.Reason)
 }
@@ -93,8 +104,26 @@ func (e *NativeStandDownError) Is(target error) bool {
 }
 
 // Unwrap exposes the detecting error (for example the library's
-// SchemaSkewError) to errors.Is / errors.As.
-func (e *NativeStandDownError) Unwrap() error { return e.Cause }
+// SchemaSkewError) and the owner's refusal to errors.Is / errors.As.
+func (e *NativeStandDownError) Unwrap() []error {
+	var errs []error
+	for _, err := range []error{e.Cause, e.Refusal} {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}
+
+// WithNativeStandDownRefusal marks a store that has no bd CLI to fall back to
+// (a storage binding's engine): when its scope stands down, every operation
+// fails with the error refuse builds from the stand-down record, so the store's
+// owner names the way out instead of a bd CLI fallback that does not exist.
+// The error is wrapped in the NativeStandDownError, which still matches
+// ErrNativeStoodDown.
+func WithNativeStandDownRefusal(refuse func(NativeStandDown) error) NativeDoltStoreOption {
+	return func(s *NativeDoltStore) { s.standDownRefusal = refuse }
+}
 
 var nativeStandDownRegistry = struct {
 	mu      sync.Mutex
@@ -146,7 +175,7 @@ func standDownNativeScope(scope, gate, reason string, cause error) (NativeStandD
 	// Fence outside the registry lock: each fence waits for that store's
 	// in-flight operations.
 	for _, store := range stores {
-		store.fence(&NativeStandDownError{Record: record, Cause: cause})
+		store.fence(record, cause)
 	}
 	return record, !exists
 }
@@ -208,7 +237,7 @@ func registerNativeStore(store *NativeDoltStore) {
 	record, latched := reg.latches[store.scopeRoot]
 	reg.mu.Unlock()
 	if latched {
-		store.fence(&NativeStandDownError{Record: record})
+		store.fence(record, nil)
 	}
 }
 
@@ -247,18 +276,78 @@ func NativeDoltStoreScope(s *NativeDoltStore) string {
 	return s.scopeRoot
 }
 
-// fence latches the store's terminal stand-down error. Taking the write lock
-// waits for every operation holding the read lock, so in-flight operations
-// finish on the handle and every later one fails with err.
-func (s *NativeDoltStore) fence(err error) {
+// fence latches the store's terminal stand-down error for record; the first
+// fence wins. Taking the write lock waits for every operation holding the read
+// lock, so in-flight operations finish on the handle and every later one fails
+// with that error.
+func (s *NativeDoltStore) fence(record NativeStandDown, cause error) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.standDownErr == nil {
+		err := &NativeStandDownError{Record: record, Cause: cause}
+		if s.standDownRefusal != nil {
+			err.Refusal = s.standDownRefusal(record)
+		}
 		s.standDownErr = err
 	}
-	s.mu.Unlock()
+}
+
+// fenceError is the error a stood-down store refuses every operation with, nil
+// while the store still serves.
+func (s *NativeDoltStore) fenceError() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.standDownErr
+}
+
+// ErrNativeStoreNoSQLHandle marks a native store whose storage exposes no SQL
+// handle (the linked library's embedded engine), so nothing can be read over
+// the store's own connection.
+var ErrNativeStoreNoSQLHandle = errors.New("native beads store exposes no SQL handle")
+
+// ReadNativeDoltStoreSchemaCursors reads a native store's two schema cursors,
+// the main and the ignored migration lane, in one round trip over the store's
+// own live handle: the database the store writes to, signed in the way the
+// store is. That is what makes it the reader for a store gc cannot reach the
+// way preflight does: an external endpoint whose root/plaintext login fails,
+// and a storage binding's workspace, which is not a city or rig scope. A
+// stood-down or closed store refuses with its error, and a store with no SQL
+// handle with ErrNativeStoreNoSQLHandle.
+func ReadNativeDoltStoreSchemaCursors(ctx context.Context, s *NativeDoltStore) (main, ignored int, err error) {
+	var cursors proxyendpoint.Cursors
+	err = readNativeDoltStoreSQL(ctx, s, func(ctx context.Context, conn *sql.Conn) error {
+		var readErr error
+		cursors, readErr = proxyendpoint.ReadCursorsDirect(ctx, conn)
+		return readErr
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return cursors.Main, cursors.Ignored, nil
+}
+
+// readNativeDoltStoreSQL runs read over one connection of a native store's own
+// live SQL handle, under the store's read lock: a fence waits for the read to
+// finish, and a stood-down or closed store refuses it with its error.
+func readNativeDoltStoreSQL(ctx context.Context, s *NativeDoltStore, read func(context.Context, *sql.Conn) error) error {
+	storage, release, err := s.acquireStorage()
+	if err != nil {
+		return err
+	}
+	defer release()
+	accessor, ok := storage.(interface{ DB() *sql.DB })
+	if !ok || accessor.DB() == nil {
+		return fmt.Errorf("native beads store for %s: %w", s.scopeRoot, ErrNativeStoreNoSQLHandle)
+	}
+	conn, err := accessor.DB().Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("native beads store for %s: %w", s.scopeRoot, err)
+	}
+	defer conn.Close() //nolint:errcheck // returns the connection to the store's own pool
+	return read(ctx, conn)
 }
 
 // NativeDoltStoreStoodDown reports whether a native store has been fenced by a
@@ -267,28 +356,25 @@ func NativeDoltStoreStoodDown(s *NativeDoltStore) bool {
 	if s == nil {
 		return false
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.standDownErr != nil
+	return s.fenceError() != nil
 }
 
 // standDownOnSchemaSkew handles the library's SchemaSkewError seen on a live
 // store (a reconnect after `bd migrate schema`): latch the scope (fencing
-// every store for it, this one included) and return the terminal error.
+// every store for it, this one included) and return the terminal error. A
+// store with no scope is not in the registry, so it is fenced directly here.
 func (s *NativeDoltStore) standDownOnSchemaSkew(cause error) error {
 	record, _ := standDownNativeScope(s.scopeRoot, BeadsGateSchemaSkew, cause.Error(), cause)
-	err := &NativeStandDownError{Record: record, Cause: cause}
-	// A store with no scope is not in the registry; fence it directly.
-	s.fence(err)
-	return err
+	s.fence(record, cause)
+	return s.fenceError()
 }
 
 // NewNativeDoltStoreForScopeForTest builds a registered native store for scope
-// over storage, the way the factory's opener does, so tests outside this
-// package can exercise stand-down against a store they control. Not for
-// production use.
-func NewNativeDoltStoreForScopeForTest(scope string, storage NativeStorage) *NativeDoltStore {
-	store := newNativeDoltStoreForTest(storage)
+// over storage, the way the factory's opener does (options first, then the
+// scope), so tests outside this package can exercise stand-down against a
+// store they control. Not for production use.
+func NewNativeDoltStoreForScopeForTest(scope string, storage NativeStorage, opts ...NativeDoltStoreOption) *NativeDoltStore {
+	store := newNativeDoltStoreForTest(storage, opts...)
 	store.bindScope(scope)
 	return store
 }

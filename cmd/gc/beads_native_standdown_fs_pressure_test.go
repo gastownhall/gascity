@@ -38,7 +38,7 @@ func TestCityRuntimeTickRunsNativeStandDownUnderFSPressure(t *testing.T) {
 	cr.nativeStandDown = &nativeStandDownMonitor{
 		cityPath:    cs.cityPath,
 		fingerprint: func() (string, error) { return "bd@1.3.4", nil },
-		checker:     func() nativeStandDownChecker { return &fakeStandDownChecker{} },
+		checker:     func(_, _ []*beads.NativeDoltStore) nativeStandDownChecker { return &fakeStandDownChecker{} },
 		held:        func() []*beads.NativeDoltStore { heldCalls++; return nil },
 		reopen:      func() {},
 	}

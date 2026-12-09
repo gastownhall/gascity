@@ -23,6 +23,10 @@ type NativeStandDownMarker struct {
 	PID        int               `json:"pid"`
 	WrittenAt  time.Time         `json:"written_at"`
 	StandDowns []NativeStandDown `json:"stand_downs"`
+	// Bindings names the scopes among StandDowns that a storage binding's
+	// engine serves. They have no bd CLI fallback: every operation on the
+	// classes they serve refuses until the controller process restarts.
+	Bindings []string `json:"bindings,omitempty"`
 }
 
 // NativeStandDownMarkerPath is the marker file for a city, under the hidden
@@ -32,8 +36,9 @@ func NativeStandDownMarkerPath(cityPath string) string {
 }
 
 // WriteNativeStandDownMarker records standDowns for cityPath on behalf of pid,
-// or removes the marker when standDowns is empty.
-func WriteNativeStandDownMarker(cityPath string, pid int, standDowns []NativeStandDown) error {
+// bindings naming those served by a storage binding's engine, or removes the
+// marker when standDowns is empty.
+func WriteNativeStandDownMarker(cityPath string, pid int, standDowns []NativeStandDown, bindings []string) error {
 	path := NativeStandDownMarkerPath(cityPath)
 	if len(standDowns) == 0 {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -45,6 +50,7 @@ func WriteNativeStandDownMarker(cityPath string, pid int, standDowns []NativeSta
 		PID:        pid,
 		WrittenAt:  time.Now().UTC(),
 		StandDowns: standDowns,
+		Bindings:   bindings,
 	}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode native stand-down marker: %w", err)

@@ -324,7 +324,11 @@ func runWorkflowServe(agentName string, follow bool, _ io.Writer, stderr io.Writ
 	}
 	workflowTracef("serve start agent=%s city=%s dir=%s", agentCfg.QualifiedName(), cityPath, workDir)
 	if !follow {
-		_, err := drainWorkflowServeWork(agentCfg, cityPath, workDir, workQuery, workEnv, stderr)
+		// One drain call can run busy cycles for as long as a follow-mode
+		// call, through the binding engine it memoizes, so it runs the same
+		// stand-down guard before each cycle (WI-5).
+		standDown := newWorkflowServeStandDownGuard(cityPath, stderr)
+		_, err := drainWorkflowServeWork(agentCfg, cityPath, workDir, workQuery, workEnv, standDown.tick, stderr)
 		return err
 	}
 	return runWorkflowServeFollow(agentCfg, cityPath, workDir, workQuery, workEnv, stderr)
@@ -425,11 +429,18 @@ type workflowServeDrainResult struct {
 // drainWorkflowServeWork runs the control-dispatcher drain loop to completion
 // for a single invocation. Returns whether it advanced a control bead and
 // whether the queue still contains only pending work so the --follow caller
-// can distinguish blocked work from genuine idle.
-func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuery string, workEnv map[string]string, stderr io.Writer) (workflowServeDrainResult, error) {
+// can distinguish blocked work from genuine idle. beforeCycle, when set, runs
+// at the top of every cycle, before the cycle lists its work: a call lists
+// again after every cycle that processed a bead, so a busy queue keeps one
+// call running for minutes, and a check that must precede each cycle's writes
+// cannot run once per call.
+func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuery string, workEnv map[string]string, beforeCycle func(), stderr io.Writer) (workflowServeDrainResult, error) {
 	result := workflowServeDrainResult{}
 	idlePolls := 0
 	for {
+		if beforeCycle != nil {
+			beforeCycle()
+		}
 		serveQuery := workflowServeWorkQuery(agentCfg, workQuery)
 		queue, err := workflowServeList(serveQuery, storePath, workEnv)
 		if err != nil {
@@ -532,10 +543,14 @@ func runWorkflowServeFollow(agentCfg config.Agent, cityPath, storePath, workQuer
 	eventCh := make(chan workflowWatchResult, 1)
 	go pumpWorkflowEvents(done, watcher, eventCh)
 
+	// This process lives as long as its session and memoizes the storage
+	// binding's engine; the controller's stand-down cannot fence it, so the
+	// drain re-checks it before each cycle writes through it (WI-5).
+	standDown := newWorkflowServeStandDownGuard(cityPath, stderr)
 	idleSweeps := 0
 	var pendingWakeErr error
 	for {
-		drainResult, err := drainWorkflowServeWork(agentCfg, cityPath, storePath, workQuery, workEnv, stderr)
+		drainResult, err := drainWorkflowServeWork(agentCfg, cityPath, storePath, workQuery, workEnv, standDown.tick, stderr)
 		if err != nil {
 			// A transient work-query/store failure — most commonly the
 			// work-query timeout (hookWorkQueryTimeout) when the bead store is

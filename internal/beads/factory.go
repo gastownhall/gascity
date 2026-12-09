@@ -238,7 +238,9 @@ func OpenStoreAtForCity(ctx context.Context, opts StoreOpenOptions) (StoreOpenRe
 	// A scope whose native store stood down in this process (WI-5) opens
 	// natively again only when the two checks that stand it down both PASS
 	// outright. A verdict that is ELIGIBLE only because preflight promoted a
-	// WARN (bd or the cursors could not be read) keeps it on the bd CLI.
+	// WARN (bd or the cursors could not be read), or that rests on the
+	// deferred schema PASS of an endpoint gc could not read, keeps it on the
+	// bd CLI.
 	if standDown, stoodDown := NativeStandDownFor(opts.ScopeRoot); stoodDown {
 		if !standDownChecksPass(result) {
 			diag := BeadsDiagnostic{
@@ -493,7 +495,11 @@ func forceNativeFallback() bool {
 
 // standDownChecksPass reports whether bd_series and schema_compat are both
 // present and PASS in a preflight result: the bar a stood-down scope must
-// clear to open natively again in the same process.
+// clear to open natively again in the same process. The deferred
+// schema_compat PASS of an external endpoint whose cursors gc could not read
+// is no proof, so it does not count: the library's open-time drift check
+// covers the main lane only, and a scope latched for an ignored-lane skew
+// would open natively on it.
 func standDownChecksPass(result contract.PreflightResult) bool {
 	series, schema := false, false
 	for _, check := range result.Checks {
@@ -501,7 +507,7 @@ func standDownChecksPass(result contract.PreflightResult) bool {
 		case contract.PreflightCheckBDSeries:
 			series = check.State == contract.PreflightCheckPass
 		case contract.PreflightCheckSchemaCompat:
-			schema = check.State == contract.PreflightCheckPass
+			schema = check.State == contract.PreflightCheckPass && !contract.SchemaCheckDeferred(check)
 		}
 	}
 	return series && schema

@@ -11,6 +11,7 @@ go_library(
     deps = [
         "//internal/beadmeta",
         "//internal/beads/contract",
+        "//internal/beads/proxyendpoint",
         "//internal/deps",
         "//internal/doltversion",
         "//internal/fsys",

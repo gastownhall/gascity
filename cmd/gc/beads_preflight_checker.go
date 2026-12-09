@@ -16,6 +16,9 @@ import (
 	"github.com/gastownhall/gascity/internal/fsys"
 )
 
+// schemaCursorReadTimeout bounds one read of a scope's two schema cursors.
+const schemaCursorReadTimeout = 5 * time.Second
+
 func newBeadsPreflightChecker(cityPath, provider string) contract.PreflightChecker {
 	ceilingMain, ceilingIgnored := beads.PinnedSchemaCursors()
 	return contract.PreflightChecker{
@@ -94,7 +97,7 @@ func preflightDatabaseSchemaCursorsReaderWith(
 		if err != nil {
 			return 0, 0, false, err
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), schemaCursorReadTimeout)
 		defer cancel()
 		conn, err := db.Conn(ctx)
 		if err != nil {

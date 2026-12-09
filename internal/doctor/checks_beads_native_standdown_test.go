@@ -23,7 +23,7 @@ func TestBeadsNativeStandDownCheckLiveControllerWarnsWithEveryScope(t *testing.T
 	if err := beads.WriteNativeStandDownMarker(city, os.Getpid(), []beads.NativeStandDown{
 		{Scope: city, Gate: "bd_series", Reason: "bd 1.4.x is a newer release series than this gc's linked beads library v1.3.2", At: at},
 		{Scope: city + "/rigs/fe", Gate: "schema_compat", Reason: "database main-lane schema is v74, ahead of the linked beads library's v66", At: at},
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	r := NewBeadsNativeStandDownCheck(city).Run(&CheckContext{})
@@ -51,9 +51,44 @@ func TestBeadsNativeStandDownCheckLiveControllerWarnsWithEveryScope(t *testing.T
 	}
 }
 
+// A stood-down storage binding engine has no bd CLI to fall back to: doctor
+// says so for that scope, and does not describe it as running on the bd CLI.
+func TestBeadsNativeStandDownCheckNamesABindingEngineWithoutFallback(t *testing.T) {
+	city := t.TempDir()
+	binding := city + "/.gc/bindings/infra"
+	at := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	if err := beads.WriteNativeStandDownMarker(city, os.Getpid(), []beads.NativeStandDown{
+		{Scope: binding, Gate: "schema_compat", Reason: "database main-lane schema is v74, ahead of the linked beads library's v66", At: at},
+	}, []string{binding}); err != nil {
+		t.Fatal(err)
+	}
+	r := NewBeadsNativeStandDownCheck(city).Run(&CheckContext{})
+	if r.Status != StatusWarning || !strings.Contains(r.Message, "1 storage binding engine(s) with no bd CLI fallback") || !strings.Contains(r.Message, "0 onto the bd CLI") {
+		t.Fatalf("result = %v %q, want a warning counting the binding engine apart", r.Status, r.Message)
+	}
+	joined := strings.Join(r.Details, "\n")
+	if !strings.Contains(joined, "storage binding engine: it has no bd CLI fallback") || strings.Contains(joined, "run on the bd CLI") {
+		t.Fatalf("details %q, want the binding marked and no bd CLI description for it", joined)
+	}
+	if !strings.Contains(r.FixHint, "move the binding to the bd provider") {
+		t.Fatalf("fix hint = %q, want the binding's way out", r.FixHint)
+	}
+
+	if err := beads.WriteNativeStandDownMarker(city, os.Getpid(), []beads.NativeStandDown{
+		{Scope: city, Gate: "bd_series", Reason: "bd 1.4.x", At: at},
+		{Scope: binding, Gate: "bd_series", Reason: "bd 1.4.x", At: at},
+	}, []string{binding}); err != nil {
+		t.Fatal(err)
+	}
+	r = NewBeadsNativeStandDownCheck(city).Run(&CheckContext{})
+	if !strings.Contains(r.Message, "1 onto the bd CLI, 1 storage binding engine(s)") || !strings.Contains(strings.Join(r.Details, "\n"), "run on the bd CLI") {
+		t.Fatalf("mixed result = %q %q, want the city scope on the bd CLI and the binding counted apart", r.Message, r.Details)
+	}
+}
+
 func TestBeadsNativeStandDownCheckStaleMarkerIsOK(t *testing.T) {
 	city := t.TempDir()
-	if err := beads.WriteNativeStandDownMarker(city, 1<<30, []beads.NativeStandDown{{Scope: city, Gate: "bd_series", Reason: "x", At: time.Now()}}); err != nil {
+	if err := beads.WriteNativeStandDownMarker(city, 1<<30, []beads.NativeStandDown{{Scope: city, Gate: "bd_series", Reason: "x", At: time.Now()}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	r := NewBeadsNativeStandDownCheck(city).Run(&CheckContext{})

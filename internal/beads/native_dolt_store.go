@@ -343,6 +343,10 @@ type NativeDoltStore struct {
 	// set, under mu, every operation fails with it without touching storage and
 	// no reconnect installs a fresh handle. It is never cleared.
 	standDownErr error
+	// standDownRefusal, set at open by WithNativeStandDownRefusal, builds the
+	// refusal of a store that has no bd CLI fallback (a storage binding's
+	// engine); the fence error carries it.
+	standDownRefusal func(NativeStandDown) error
 	// scopeRoot is the canonical scope directory the store was opened for,
 	// empty for a store built directly from a storage value. It keys the
 	// stand-down registry.
@@ -415,6 +419,7 @@ var (
 	_ StorageGraphApplyStore        = (*NativeDoltStore)(nil)
 	_ EphemeralGraphApplyStore      = (*NativeDoltStore)(nil)
 	_ conditionalWritesModeCarrier  = (*NativeDoltStore)(nil)
+	_ conditionalWritesLiveness     = (*NativeDoltStore)(nil)
 	_ ForeignIDCreator              = (*NativeDoltStore)(nil)
 )
 

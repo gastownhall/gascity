@@ -36,11 +36,9 @@ const (
 // would issue old-shape SQL against; neither is gc's to fix through a store it
 // opened for a read.
 //
-// It returns two ints rather than the proxyendpoint.Cursors the probe produces,
-// because importing that package from here closes a cycle: proxyendpoint dials
-// through internal/doltpool, whose own tests reach internal/config and back
-// round to internal/beads. The comparison is one line at the two call sites that
-// need it, and it is not worth a package boundary to save.
+// It returns two ints, the shape contract.PreflightChecker's schema ceilings
+// and ReadNativeDoltStoreSchemaCursors use, rather than the
+// proxyendpoint.Cursors the probe produces.
 func PinnedSchemaCursors() (main, ignored int) {
 	return SchemaCursorMain, SchemaCursorIgnored
 }
