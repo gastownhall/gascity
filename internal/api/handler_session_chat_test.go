@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -282,18 +283,114 @@ func TestBuildSessionResumeFallsBackToStoredCommandWhenTemplateOverridesInvalid(
 
 	info := createTestSession(t, fs.cityBeadStore, fs.sp, "Chat")
 	info.Template = "myrig/worker"
+	// The created bead carries session_origin=manual, so resolution goes
+	// through the bare provider; name it so the resolver actually reaches
+	// the invalid-overrides fallback this test locks.
+	info.Provider = "test-agent"
 	info.Command = "/bin/echo --stored"
 	if err := fs.cityBeadStore.SetMetadata(info.ID, "template_overrides", "{"); err != nil {
 		t.Fatalf("SetMetadata(template_overrides): %v", err)
 	}
 
 	srv := New(fs)
+	var buf bytes.Buffer
+	restore := captureLog(t, &buf)
 	cmd, _, err := srv.buildSessionResume(info)
+	restore()
 	if err != nil {
 		t.Fatalf("buildSessionResume: %v", err)
 	}
 	if got, want := cmd, "/bin/echo --stored"; got != want {
 		t.Fatalf("resume command = %q, want %q", got, want)
+	}
+	assertSessionFallbackWarning(t, buf.String(), info.ID, "parsing template overrides")
+}
+
+// TestBuildSessionResumeLogsUnhonoredTemplateOptionPin locks #8507 on the
+// resume path: when a session's pinned template option cannot be honored,
+// buildSessionResume still succeeds with the fallback command but says so —
+// one warning naming the session and the resolution error. The configured
+// resume command keeps its own silent fallback, and an empty stored command
+// falls back to the configured launch command, each still with exactly one
+// warning.
+func TestBuildSessionResumeLogsUnhonoredTemplateOptionPin(t *testing.T) {
+	// Guard the fixture: the direct builder must reject the undeclared pin,
+	// so a failure below is the resolver dropping a real error, not a fixture
+	// that never produces one.
+	guardFS := probeOnlyFakeState(t)
+	guardSrv := New(guardFS)
+	guardMetadata := map[string]string{"template_overrides": `{"permission_mode":"bogus"}`}
+	resolved, _, transport, _ := guardSrv.resolveSessionRuntimeWithMetadata(session.Info{
+		ID: "sess-guard", Template: "probe", Command: "probe-cli --mode default", WorkDir: t.TempDir(),
+	}, guardMetadata)
+	if resolved == nil {
+		t.Fatal("provider did not resolve")
+	}
+	guardOverrides, _ := session.ParseTemplateOverrides(guardMetadata)
+	if _, buildErr := config.BuildProviderLaunchCommand(guardFS.cityPath, resolved, guardOverrides, transport); buildErr == nil {
+		t.Fatal("precondition: BuildProviderLaunchCommand should reject the undeclared closed-option value")
+	}
+
+	for _, tc := range []struct {
+		name           string
+		storedCommand  string
+		resumeCommand  string
+		sessionKey     string
+		wantCommand    string
+		wantDiagnostic string
+	}{
+		{
+			name:           "undeclared closed-option value",
+			storedCommand:  "probe-cli --mode default",
+			wantCommand:    "probe-cli --mode default",
+			wantDiagnostic: "invalid value for permission_mode: bogus",
+		},
+		{
+			name:           "configured resume command survives an invalid pin",
+			storedCommand:  "probe-cli --mode default",
+			resumeCommand:  "probe-cli resume {{.SessionKey}}",
+			sessionKey:     "key-7",
+			wantCommand:    "probe-cli resume key-7",
+			wantDiagnostic: "invalid value for permission_mode: bogus",
+		},
+		{
+			name:           "empty stored command falls back to the configured command",
+			storedCommand:  "",
+			wantCommand:    "probe-cli",
+			wantDiagnostic: "invalid value for permission_mode: bogus",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := probeOnlyFakeState(t)
+			if tc.resumeCommand != "" {
+				probe := fs.cfg.Providers["probe"]
+				probe.ResumeCommand = tc.resumeCommand
+				fs.cfg.Providers["probe"] = probe
+			}
+			info := createTestSession(t, fs.cityBeadStore, fs.sp, "Chat")
+			info.Template = "probe"
+			info.Provider = "probe"
+			info.Command = tc.storedCommand
+			if tc.sessionKey != "" {
+				info.SessionKey = tc.sessionKey
+			}
+			if err := fs.cityBeadStore.SetMetadata(info.ID, "template_overrides", `{"permission_mode":"bogus"}`); err != nil {
+				t.Fatalf("SetMetadata(template_overrides): %v", err)
+			}
+
+			srv := New(fs)
+			var buf bytes.Buffer
+			restore := captureLog(t, &buf)
+			cmd, _, err := srv.buildSessionResume(info)
+			restore()
+			if err != nil {
+				t.Fatalf("buildSessionResume: %v", err)
+			}
+			if got, want := cmd, tc.wantCommand; got != want {
+				t.Fatalf("resume command = %q, want %q", got, want)
+			}
+			assertSessionFallbackWarning(t, buf.String(), info.ID, tc.wantDiagnostic)
+		})
 	}
 }
 
