@@ -8113,4 +8113,43 @@ func TestCompactScriptLockRootOverride(t *testing.T) {
 			}
 		}
 	})
+	t.Run("uncreatable_override_names_override", func(t *testing.T) {
+		fixture := newCompactScriptFixture(t)
+		parent := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(parent, []byte("file\n"), 0o600); err != nil {
+			t.Fatalf("write blocking file: %v", err)
+		}
+		root := filepath.Join(parent, "locks")
+		out, err := fixture.run(t, "success", "GC_DOLT_COMPACT_LOCK_ROOT="+root)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("uncreatable lock root should exit 1: got err=%v\nout=%s", err, out)
+		}
+		for _, want := range []string{"unable to create lock directory " + root, "GC_DOLT_COMPACT_LOCK_ROOT"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("output missing %q:\n%s", want, out)
+			}
+		}
+		assertCompactDidNotMutate(t, fixture)
+	})
+}
+
+// TestCompactScriptUnsecurableLockRootNamesOverride requires the chmod
+// failure on an existing lock root to stop the run before Dolt and to point
+// the operator at GC_DOLT_COMPACT_LOCK_ROOT.
+func TestCompactScriptUnsecurableLockRootNamesOverride(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	root := t.TempDir()
+	writeDenyChmod(t, fixture.binDir, root)
+	out, err := fixture.run(t, "success", "GC_DOLT_COMPACT_LOCK_ROOT="+root)
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("unsecurable lock root should exit 1: got err=%v\nout=%s", err, out)
+	}
+	for _, want := range []string{"unable to secure lock directory " + root, "GC_DOLT_COMPACT_LOCK_ROOT"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+	assertCompactDidNotMutate(t, fixture)
 }
