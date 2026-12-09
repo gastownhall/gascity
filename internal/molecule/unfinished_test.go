@@ -184,3 +184,43 @@ func TestRecoverKeyedRootsSurfacesStoreFailuresAndConverges(t *testing.T) {
 		})
 	}
 }
+
+// TestRecoverKeyedRootsKeepsHealthyAndFailedRootBehavior (#6179 AC-7): a
+// healthy chain gets no write, and a molecule_failed root is still closed with
+// gc.outcome=skipped.
+func TestRecoverKeyedRootsKeepsHealthyAndFailedRootBehavior(t *testing.T) {
+	t.Run("healthy chain", func(t *testing.T) {
+		c := newUnfinishedChain(t)
+		before := map[string]beads.Bead{c.rootID: c.get(t, c.rootID), c.stepID: c.get(t, c.stepID)}
+		unfinished, err := FindUnfinishedInstantiation(c.target(), before[c.rootID])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if unfinished != nil {
+			t.Fatalf("FindUnfinishedInstantiation = %+v, want nil for a healthy chain", unfinished)
+		}
+		if err := c.recover(); err != nil {
+			t.Fatalf("RecoverKeyedRoots: %v", err)
+		}
+		for id, want := range before {
+			if got := c.get(t, id); !reflect.DeepEqual(got, want) {
+				t.Fatalf("healthy bead %s was written:\n got  %+v\n want %+v", id, got, want)
+			}
+		}
+	})
+	t.Run("molecule_failed root", func(t *testing.T) {
+		c := newUnfinishedChain(t)
+		if err := c.store.SetMetadata(c.rootID, beadmeta.MoleculeFailedMetadataKey, "true"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.recover(); err != nil {
+			t.Fatalf("RecoverKeyedRoots: %v", err)
+		}
+		for _, id := range []string{c.rootID, c.stepID} {
+			b := c.get(t, id)
+			if b.Status != "closed" || b.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped {
+				t.Fatalf("bead %s = status %q outcome %q, want closed with %s", id, b.Status, b.Metadata[beadmeta.OutcomeMetadataKey], beadmeta.OutcomeSkipped)
+			}
+		}
+	})
+}
