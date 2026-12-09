@@ -228,11 +228,12 @@ func validateExplicitGraphCompilerRequirement(f *Formula) error {
 	if requiresExplicitGraphCompilerRequirement(f) {
 		return errors.New(explicitGraphRequirementError)
 	}
-	return nil
+	return validateInputLifecycleRequirement(f)
 }
 
 // ValidateExplicitGraphCompilerRequirement verifies that formulas using
-// graph-only constructs explicitly declare a graph-capable formula compiler.
+// graph-only constructs explicitly declare a graph-capable formula compiler,
+// and that an input_lifecycle declaration requires a compiler that honors it.
 func ValidateExplicitGraphCompilerRequirement(f *Formula) error {
 	return validateExplicitGraphCompilerRequirement(f)
 }

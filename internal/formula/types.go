@@ -1350,6 +1350,7 @@ func (f *Formula) Validate() error {
 	if f.Type != "" && !f.Type.IsValid() {
 		errs = append(errs, fmt.Sprintf("type: invalid value %q (must be workflow, expansion, or aspect)", f.Type))
 	}
+	errs = append(errs, validateInputLifecycleDeclaration(f)...)
 
 	// Validate variables
 	for name, v := range f.Vars {

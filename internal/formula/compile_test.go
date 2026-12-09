@@ -3447,3 +3447,37 @@ path = ".gascity/checks/widget.sh"
 		t.Fatalf("check controls' gc.max_attempts = %v, want [4]", got)
 	}
 }
+
+// TestCompileInputLifecycleRejectedWithV2Disabled keeps the host switch in
+// the declaration's blast radius: with [daemon] formula_v2 disabled the host
+// capability is 1.0.0 and the declaration's requirement fails before
+// materialization.
+func TestCompileInputLifecycleRejectedWithV2Disabled(t *testing.T) {
+	enableV2ForTest(t)
+	dir := t.TempDir()
+	formulaContent := `
+formula = "settle-notice"
+input_lifecycle = "graph"
+
+[requires]
+formula_compiler = ">=2.1.0"
+
+[[steps]]
+id = "settle"
+title = "Settle the source work"
+`
+	if err := os.WriteFile(filepath.Join(dir, "settle-notice.toml"), []byte(formulaContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prev := IsFormulaV2Enabled()
+	SetFormulaV2Enabled(false)
+	defer SetFormulaV2Enabled(prev)
+
+	_, err := Compile(context.Background(), "settle-notice", []string{dir}, nil)
+	if err == nil {
+		t.Fatal("Compile succeeded, want unsatisfied compiler requirement")
+	}
+	requireErrorContains(t, err, "formula.compiler_requirement_unsatisfied")
+	requireErrorContains(t, err, "[daemon] formula_v2 is disabled")
+}
