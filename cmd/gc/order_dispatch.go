@@ -334,9 +334,9 @@ type orderSetSnapshot struct {
 // orders lane's passMu (orders_lane.go), and every drain of a lane-owned
 // instance runs under that lock too, so addInflight's check-and-create
 // happens-before any drain call on the same instance. inflightRuns holds the
-// tracking-bead IDs of those same goroutines, so the controller's stale
-// watchdog can leave a still-running dispatch's single-flight gate open
-// (runInFlight).
+// tracking-bead IDs of those same goroutines (runInFlight), so the
+// controller's stale watchdog can leave a still-running dispatch's tracking
+// bead open (its order's single-flight gate shut).
 //
 // dispatchCtx is the parent context for every dispatchOne goroutine. The
 // per-goroutine ctx is derived to cancel when EITHER the caller's tick
