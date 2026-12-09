@@ -47,12 +47,31 @@ def write_pcap(path, packets):
             f.write(frame)
 
 
-def write_records(path, control_proto=1):
-    rec = {"pid": 1, "port": PROXY_PORT, "control_port": CONTROL_PORT}
+PIDFILE = "/c/.beads/dolt/proxy.pid"
+
+
+def proxy(port, control_port, control_proto=1, pid=1):
+    rec = {"pid": pid, "port": port, "control_port": control_port}
     if control_proto is not None:
         rec["control_proto"] = control_proto
+    return rec
+
+
+def write_poll(path, *sightings):
+    """sightings: (file, record, seconds the poll saw it), as lib.sh's poll
+    writes them: one line per file per pass, in time order."""
+    lines = sorted((s, i, f, rec) for i, (f, rec, seen) in enumerate(sightings) for s in seen)
     with open(path, "w") as f:
-        f.write(json.dumps({"file": "/c/.beads/dolt/proxy.pid", "seen": 0, "record": rec}) + "\n")
+        for s, _, file, rec in lines:
+            f.write(json.dumps({"file": file, "seen": s, "record": rec}) + "\n")
+
+
+def write_records(path, control_proto=1):
+    # The proxy lives through the whole capture: the poll sees it every second.
+    write_poll(path, (PIDFILE, proxy(PROXY_PORT, CONTROL_PORT, control_proto), range(0, 11)))
+
+
+MYSQL_GREETING = b"\x4a\x00\x00\x00\x0a8.0.33\x00"
 
 
 class SentinelTest(unittest.TestCase):
@@ -268,6 +287,125 @@ class SentinelTest(unittest.TestCase):
         self.assertEqual(hs.main(["--pcap", self.pcap, "--records", self.records, "--json", out]), 0)
         self.assertEqual(hs.main(["--pcap", self.pcap, "--records", self.records, "--json", out,
                                   "--require-judged"]), 3)
+
+    def test_record_without_a_poll_time_is_bad_input(self):
+        write_pcap(self.pcap, [])
+        with open(self.records, "w") as f:
+            f.write(json.dumps({"file": PIDFILE, "record": proxy(PROXY_PORT, CONTROL_PORT)}) + "\n")
+        out = os.path.join(self.dir, "out.json")
+        self.assertEqual(hs.main(["--pcap", self.pcap, "--records", self.records, "--json", out]), 2)
+
+
+class PortLifetimeTest(unittest.TestCase):
+    """A port holds the role a proxy.pid record gave it only while the poll
+    saw that record: the kernel hands a freed port to the next proxy."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.pcap = os.path.join(self.dir, "lo.pcap")
+        self.records = os.path.join(self.dir, "records.jsonl")
+
+    def judge(self, packets, *sightings):
+        write_pcap(self.pcap, packets)
+        write_poll(self.records, *sightings)
+        return hs.judge(self.pcap, self.records)
+
+    def main(self, packets, *sightings):
+        write_pcap(self.pcap, packets)
+        write_poll(self.records, *sightings)
+        return hs.main(["--pcap", self.pcap, "--records", self.records,
+                        "--json", os.path.join(self.dir, "out.json"), "--require-judged"])
+
+    def test_bd13_greeting_on_a_port_a_later_bdproxy1_proxy_reuses_is_not_judged(self):
+        # A bd 1.3 proxy (no control_proto) greets its MySQL clients; after
+        # the upgrade a bd 1.4 proxy draws the same data port. Only the
+        # handshake made while the bd 1.4 record held the port is judged.
+        packets = [
+            (1.0, 50020, PROXY_PORT, SYN, b""),
+            (1.0, PROXY_PORT, 50020, SYN | ACK, b""),
+            (1.01, PROXY_PORT, 50020, PSH | ACK, MYSQL_GREETING),
+            (8.5, 50021, PROXY_PORT, SYN, b""),
+            (8.5, PROXY_PORT, 50021, SYN | ACK, b""),
+            (8.51, PROXY_PORT, 50021, PSH | ACK, MYSQL_GREETING),
+            (11.5, 50022, PROXY_PORT, SYN, b""),
+            (11.5, PROXY_PORT, 50022, SYN | ACK, b""),
+            (11.51, 50022, PROXY_PORT, PSH | ACK, b"BDPROXY1 " + b"a" * 64 + b"\n"),
+        ]
+        sightings = ((PIDFILE, proxy(PROXY_PORT, CONTROL_PORT, None, pid=1), range(0, 10)),
+                     (PIDFILE, proxy(PROXY_PORT, 40003, pid=2), range(10, 21)))
+        rep = self.judge(packets, *sightings)
+        self.assertEqual(rep["foreign"], [])
+        self.assertEqual(rep["counts"]["bdproxy1"], 1)
+        self.assertEqual(rep["not_judged"], 2)
+        self.assertEqual(self.main(packets, *sightings), 0)
+
+    def test_silent_dial_of_a_data_port_later_reused_as_a_control_port_fails(self):
+        # The plain-MySQL dial hit a BDPROXY1 data port; that a later proxy
+        # took the port for its control listener does not excuse it, and that
+        # proxy's own control traffic on the port is not judged.
+        packets = [
+            (1.0, 50030, PROXY_PORT, SYN, b""),
+            (1.0, PROXY_PORT, 50030, SYN | ACK, b""),
+            (6.0, PROXY_PORT, 50030, FIN | ACK, b""),
+            (11.5, 50031, 40003, SYN, b""),
+            (11.5, 40003, 50031, SYN | ACK, b""),
+            (11.51, 50031, 40003, PSH | ACK, b"BDPROXY1 " + b"a" * 64 + b"\n"),
+            (12.0, 50032, PROXY_PORT, SYN, b""),
+            (12.0, PROXY_PORT, 50032, SYN | ACK, b""),
+            (12.01, 50032, PROXY_PORT, PSH | ACK, b"IDENT mac\n"),
+        ]
+        sightings = ((PIDFILE, proxy(PROXY_PORT, CONTROL_PORT, pid=1), range(0, 7)),
+                     (PIDFILE, proxy(40003, PROXY_PORT, pid=2), range(10, 21)))
+        rep = self.judge(packets, *sightings)
+        self.assertEqual([(c["class"], c["port"], c["start"]) for c in rep["foreign"]],
+                         [("silent_until_server_close", PROXY_PORT, 1.0)])
+        self.assertEqual(rep["counts"]["bdproxy1"], 1)
+        self.assertEqual(rep["not_judged"], 1)
+        self.assertEqual(self.main(packets, *sightings), 1)
+
+    def test_dial_between_a_data_record_and_the_ports_next_role_is_judged(self):
+        # No poll saw either record around the dial: the port may still have
+        # been the BDPROXY1 data port, so the dial is judged (fail closed).
+        rep = self.judge([
+            (6.5, 50040, PROXY_PORT, SYN, b""),
+            (6.51, 50040, PROXY_PORT, PSH | ACK, b"\x20\x00\x00\x01\x85\xa6"),
+        ], (PIDFILE, proxy(PROXY_PORT, CONTROL_PORT, pid=1), range(0, 5)),
+            (PIDFILE, proxy(40005, PROXY_PORT, pid=2), range(9, 16)))
+        self.assertEqual([c["class"] for c in rep["foreign"]], ["foreign_payload"])
+
+    def test_stale_record_does_not_outrank_the_proxy_that_bound_the_port_after_it(self):
+        # A killed proxy leaves its proxy.pid behind, so the poll keeps
+        # seeing it; the record first seen later holds the port.
+        rep = self.judge([
+            (15.0, 50050, PROXY_PORT, SYN, b""),
+            (15.0, PROXY_PORT, 50050, SYN | ACK, b""),
+            (15.01, 50050, PROXY_PORT, PSH | ACK, b"IDENT mac\n"),
+        ], ("/a/.beads/dolt/proxy.pid", proxy(PROXY_PORT, CONTROL_PORT, pid=1), range(0, 21)),
+            ("/b/.beads/dolt/proxy.pid", proxy(40005, PROXY_PORT, pid=2), range(10, 21)))
+        self.assertEqual(rep["foreign"], [])
+        self.assertEqual(rep["not_judged"], 1)
+
+    def test_dial_long_after_the_proxy_record_is_gone_is_not_judged(self):
+        # The proxy stopped and removed its proxy.pid; whatever listens on
+        # the port later is no BDPROXY1 proxy.
+        rep = self.judge([
+            (1.0, 50060, PROXY_PORT, SYN, b""),
+            (1.01, 50060, PROXY_PORT, PSH | ACK, b"BDPROXY1 x\n"),
+            (30.0, 50061, PROXY_PORT, SYN, b""),
+            (30.0, PROXY_PORT, 50061, SYN | ACK, b""),
+            (30.01, PROXY_PORT, 50061, PSH | ACK, MYSQL_GREETING),
+        ], (PIDFILE, proxy(PROXY_PORT, CONTROL_PORT), range(0, 6)))
+        self.assertEqual(rep["foreign"], [])
+        self.assertEqual((rep["counts"]["bdproxy1"], rep["not_judged"]), (1, 1))
+
+    def test_dial_just_before_the_poll_first_saw_the_proxy_is_judged(self):
+        # bd dials its new proxy as soon as it is up, before the next poll.
+        rep = self.judge([
+            (9.2, 50070, PROXY_PORT, SYN, b""),
+            (9.2, PROXY_PORT, 50070, SYN | ACK, b""),
+            (14.2, PROXY_PORT, 50070, FIN | ACK, b""),
+        ], (PIDFILE, proxy(PROXY_PORT, CONTROL_PORT), range(10, 21)))
+        self.assertEqual([c["class"] for c in rep["foreign"]], ["silent_until_server_close"])
 
 
 if __name__ == "__main__":

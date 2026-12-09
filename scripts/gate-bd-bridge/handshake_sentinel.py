@@ -9,10 +9,28 @@ waits for a greeting that never comes until the proxy closes it after 5s.
 Inputs:
   --pcap     a classic pcap of loopback TCP (tcpdump -i lo -w)
   --records  JSON lines {"file":..,"seen":..,"record":<proxy.pid JSON>} from
-             the cell's proxy.pid poll
+             the cell's proxy.pid poll, which reads every proxy.pid about
+             once a second; seen is the poll's time in whole epoch seconds
 Only data ports whose proxy.pid carries control_proto >= 1 (the post-upgrade
 marker; there is no data_auth_required field) are judged; a bd 1.3 proxy
 speaks plain MySQL legitimately.
+
+A port has a role only while a record gives it one. A proxy publishes
+proxy.pid after it binds its ports and removes it before it closes them, and
+the kernel can hand a freed port to a later proxy in another role, so one
+capture can hold a port as a bd 1.3 data port, a BDPROXY1 data port and a
+control port in turn. Each connection is judged against the record live at
+its first packet:
+  - a record the poll saw both before and after that packet held the port
+    then; of two such records (the proxy.pid a killed proxy left behind and
+    the one of the proxy that bound the port after it), the one first seen
+    later holds it;
+  - otherwise, near a hand-over, the connection is judged when any record the
+    poll saw within --poll-slack-secs (default 5s) of it made the port a
+    BDPROXY1 data port: fail closed;
+  - a connection no record covers is counted as not_judged.
+A file whose record changes starts a new record, so a restarted proxy never
+inherits its predecessor's ports.
 
 Each TCP connection to a judged port is classified:
   bdproxy1                  first client payload starts with "BDPROXY1 "
@@ -49,34 +67,86 @@ MAGIC = b"BDPROXY1 "
 # A bare liveness dial (gc's ProbeDialTimeout is 500ms) connects and closes at
 # once; a client still silent after this long was waiting for a greeting.
 SILENT_CLIENT_SECS = 1.0
+# How far from the polls that saw a record its proxy may still hold its ports:
+# the poll sleeps 1s between passes, each pass runs a find and a few processes
+# per file, and a loaded runner stretches both.
+POLL_SLACK_SECS = 5.0
 CLASSES = ("bdproxy1", "foreign_payload", "silent_until_server_close",
            "silent_until_client_gave_up", "tcp_probe", "refused", "open")
 FOREIGN = ("foreign_payload", "silent_until_server_close", "silent_until_client_gave_up")
 FIN, SYN, RST, ACK = 0x01, 0x02, 0x04, 0x10
 
 
-def judged_ports(records_path):
-    data, control = set(), set()
+class Claim:
+    """One proxy.pid record, from the first to the last poll that saw it."""
+
+    def __init__(self, record, seen):
+        self.data_port = int(record.get("port") or 0)
+        self.control_port = int(record.get("control_port") or 0)
+        try:
+            proto = int(record.get("control_proto") or 0)
+        except (TypeError, ValueError):
+            proto = 0
+        self.bdproxy1 = proto >= 1
+        self.first = self.last = seen
+
+    def names(self, port):
+        return port in (self.data_port, self.control_port)
+
+    def judges(self, port):
+        """Whether this record makes port a BDPROXY1 data port."""
+        return self.bdproxy1 and port == self.data_port
+
+    def held(self, ts):
+        """Whether the poll saw this record both before and after ts. A poll
+        stamped s read the file at some instant of [s, s + 1)."""
+        return self.first + 1 <= ts <= self.last
+
+    def near(self, ts, slack):
+        return self.first - slack <= ts < self.last + 1 + slack
+
+
+def load_claims(records_path):
+    """Every proxy.pid record in poll order. A line that is not JSON (an
+    empty proxy.pid, a poll killed mid-line) is skipped; a record without a
+    poll time is bad input."""
+    claims, current = [], {}  # current: file -> (record text, its Claim)
     with open(records_path) as f:
-        for line in f:
+        for n, line in enumerate(f, 1):
             line = line.strip()
             if not line:
                 continue
             try:
-                rec = json.loads(line).get("record") or {}
+                obs = json.loads(line)
             except ValueError:
                 continue
+            rec = obs.get("record") if isinstance(obs, dict) else None
             if not isinstance(rec, dict):
                 continue
-            if rec.get("control_port"):
-                control.add(int(rec["control_port"]))
             try:
-                proto = int(rec.get("control_proto") or 0)
-            except (TypeError, ValueError):
-                proto = 0
-            if proto >= 1 and rec.get("port"):
-                data.add(int(rec["port"]))
-    return data - control
+                seen = float(obs["seen"])
+            except (KeyError, TypeError, ValueError):
+                raise ValueError(f"{records_path}:{n}: no poll time (seen) in {line[:120]}") from None
+            text = json.dumps(rec, sort_keys=True)
+            prev = current.get(obs.get("file"))
+            if prev is not None and prev[0] == text:
+                prev[1].first, prev[1].last = min(prev[1].first, seen), max(prev[1].last, seen)
+                continue
+            claim = Claim(rec, seen)
+            claims.append(claim)
+            current[obs.get("file")] = (text, claim)
+    return claims
+
+
+def bdproxy1_data_port_at(claims, port, ts, slack):
+    """Whether port was a BDPROXY1 data port at ts, the first packet of a
+    connection to it (the rules are in the module docstring)."""
+    near = [c for c in claims if c.names(port) and c.near(ts, slack)]
+    held = [c for c in near if c.held(ts)]
+    if held:
+        latest = max(c.first for c in held)
+        near = [c for c in held if c.first == latest]
+    return any(c.judges(port) for c in near)
 
 
 def packets(pcap_path):
@@ -213,16 +283,22 @@ def connections(pcap_path, ports):
     return conns
 
 
-def judge(pcap_path, records_path, silent_client_secs=SILENT_CLIENT_SECS):
-    ports = judged_ports(records_path)
+def judge(pcap_path, records_path, silent_client_secs=SILENT_CLIENT_SECS,
+          poll_slack_secs=POLL_SLACK_SECS):
+    claims = load_claims(records_path)
+    ports = {c.data_port for c in claims if c.bdproxy1 and c.data_port}
     counts = dict.fromkeys(CLASSES, 0)
-    foreign = []
+    foreign, not_judged = [], 0
     for c in connections(pcap_path, ports):
+        if not bdproxy1_data_port_at(claims, c.port, c.start, poll_slack_secs):
+            not_judged += 1
+            continue
         cls = c.classify(silent_client_secs)
         counts[cls] += 1
         if cls in FOREIGN:
             foreign.append(c.report(cls))
-    return {"judged_ports": sorted(ports), "counts": counts, "foreign": foreign}
+    return {"judged_ports": sorted(ports), "counts": counts, "not_judged": not_judged,
+            "foreign": foreign}
 
 
 def main(argv=None):
@@ -234,9 +310,11 @@ def main(argv=None):
                     help="exit 3 when no BDPROXY1 connection was seen (a blind sentinel)")
     ap.add_argument("--silent-client-secs", type=float, default=SILENT_CLIENT_SECS,
                     help="a silent client that closes after this long is foreign, not a TCP probe")
+    ap.add_argument("--poll-slack-secs", type=float, default=POLL_SLACK_SECS,
+                    help="how far from the polls that saw a proxy.pid record its proxy may hold its ports")
     args = ap.parse_args(argv)
     try:
-        report = judge(args.pcap, args.records, args.silent_client_secs)
+        report = judge(args.pcap, args.records, args.silent_client_secs, args.poll_slack_secs)
     except (OSError, ValueError) as e:
         print(f"sentinel: {e}", file=sys.stderr)
         return 2
@@ -245,6 +323,8 @@ def main(argv=None):
             json.dump(report, f, indent=2)
     print(f"judged BDPROXY1 data ports: {report['judged_ports'] or 'none (no control_proto>=1 proxy seen)'}")
     print("connections: " + ", ".join(f"{k}={v}" for k, v in report["counts"].items()))
+    if report["not_judged"]:
+        print(f"not judged (no BDPROXY1 record held the port then): {report['not_judged']}")
     for c in report["foreign"]:
         print(f"FOREIGN {c['class']} port={c['port']} from={c['client_port']} "
               f"lasted={c['duration']}s first_bytes={c['first_bytes'] or '-'}")

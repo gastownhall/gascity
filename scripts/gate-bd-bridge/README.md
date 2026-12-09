@@ -48,7 +48,7 @@ The summary job uploads `bridge-matrix-summary`, which holds
 | c-upgrade | gc v1.5.1, then the gc build; bd 1.3.4 + Dolt 2.2.0, then bd 1.4 + Dolt 2.6.0 together | see the upgrade drill below |
 | c-upgrade-managed (advisory) | gc v1.3.1, then the gc build; bd 1.3.4 + Dolt 2.2.0, then bd 1.4 + Dolt 2.6.0 together | the gc-managed Dolt upgrade: see below |
 | d4-store-ahead | gc build; bd 1.4, then 1.3.4; Dolt 2.6.0 | a store at bd 1.4's schema with bd 1.3.4 back on PATH: `gc start` refuses with `store needs bd >= 1.4`, and bd 1.4 then reads every item back |
-| neg-bd-old | bd 1.2.2 | `gc init` and `gc start` refuse with the guard message, and init writes no store |
+| neg-bd-old | bd 1.2.2 | `gc init` and `gc start` refuse with the guard message on a line that names the bd they found (`- bd (found v1.2.2; ...)`), and init writes no store |
 | neg-bd-fake-1.5.0 | a bd that reports 1.5.0 and forwards to `bd14-version` | the same as neg-bd-old |
 | neg-bd-fake-1.5.0-warn | the same fake bd, `GC_BD_VERSION_GUARD=warn` | init succeeds and `gc init` / `gc start` print the guard warning |
 
@@ -151,6 +151,19 @@ own. A client SYN starts a new connection when the previous one closed or
 carried data, or when the SYN has a new ISN. So a later valid handshake never
 hides an earlier foreign one.
 
+A port's role lasts only as long as the `proxy.pid` record that gave it. The
+cell polls every `proxy.pid` about once a second, and the kernel can hand a
+freed port to a later proxy as its data or control port. One capture can
+therefore hold a port as a bd 1.3 data port, a BDPROXY1 data port and a
+control port in turn. Each connection is judged against the record that held
+its port at the connection's first packet, which is the record the poll saw
+both before and after that packet. When two such records name the port, the
+later one holds it, because a killed proxy leaves its `proxy.pid` behind.
+Near a hand-over, no record was seen on both sides of the packet. There the
+connection is judged when any record seen within `--poll-slack-secs` (5s)
+made the port a BDPROXY1 data port, so the check fails closed. Connections no
+record covers are counted as `not_judged`.
+
 The wire is not the only witness. On a bd 1.4 proxied or split city,
 `doctor_endpoint.py bdproxy1` reads gc doctor's own `beads-store` payload
 (`results[].payload.endpoint`) from the running and restart doctor runs. It
@@ -197,7 +210,10 @@ These are workflow inputs on `bd-bridge-gate.yml`, or env vars for
 - `GATE_SUPERVISOR_WAIT`: how long c-upgrade waits for the supervisor's first
   re-check, in seconds. The default is 150.
 
-Harness self-test, which needs nothing but python3:
+Harness self-test, which needs nothing but python3 and bash. It reads files
+outside this directory (gc's pinned refusal line in
+`cmd/gc/bd_version_range_test.go`, the gate workflow), so run it in a full
+checkout, from the repository root:
 
 ```sh
 python3 -m unittest discover -s scripts/gate-bd-bridge -p 'test_*.py'

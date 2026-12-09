@@ -57,6 +57,18 @@ GATE_DOLT_PINNED="${GATE_DOLT_PINNED:-$(sed -n 's/^DOLT_VERSION=//p' "$GATE_REPO
 # storeAheadRemedy).
 : "${GATE_STORE_AHEAD_REGEX:=store needs bd >= 1\.4}"
 
+# guard_names_bd VERSION LOG: gc init's and gc start's refusal names the bd it
+# found, on WI-1's missing-dependency line
+#   "  - bd (found v1.5.0; this gc supports bd >= 1.3.0 and < 1.5.0)"
+# (cmd/gc/bd_version_range_test.go wantBd150RefusalLine; test_lib_guard.py
+# holds this check to it). `bd v<version> is not supported` is gc doctor's
+# sentence, not theirs. A fixed string, so a bare version cannot pass for it:
+# the log's command line holds the cell id ("neg-bd-fake-1.5.0") and the range
+# reads "< 1.5.0", but neither says "(found v".
+guard_names_bd() {
+  grep -Fq -- "- bd (found v$1; " "$2"
+}
+
 GATE_ROOT="${GATE_ROOT:-${RUNNER_TEMP:-/tmp}/bd-bridge-gate}"
 GATE_CELL="${GATE_CELL:-unnamed}"
 GATE_OUT="${GATE_OUT:-$GATE_ROOT/out/$GATE_CELL}"
@@ -346,6 +358,9 @@ sentinel_start() { # ROOT...
   fi
   (
     # The poll outlives missing roots and find errors; it must not inherit -e.
+    # `seen` scopes each record to the polls that saw it: the judge holds a
+    # connection to the record live at its first packet, since a freed port
+    # can come back as another proxy's data or control port.
     set +euo pipefail
     while :; do
       find "$@" -name proxy.pid -type f 2>/dev/null | while read -r f; do
@@ -377,7 +392,12 @@ sentinel_stop_and_judge() { # KIND [--require-judged]
   run_step "sentinel-judge" python3 "$GATE_LIB_DIR/handshake_sentinel.py" \
     --pcap "$GATE_PCAP" --records "$GATE_PORTS" --json "$GATE_OUT/sentinel.json" ${require:+"$require"}
   # The capture is large; keep only the verdict unless the sentinel failed.
-  if [[ "$STEP_RC" -eq 0 ]]; then rm -f "$GATE_PCAP"; else gzip -f "$GATE_PCAP"; fi
+  # A capture tcpdump never wrote must not stop the verdict being recorded.
+  if [[ "$STEP_RC" -eq 0 ]]; then
+    rm -f "$GATE_PCAP"
+  elif [[ -f "$GATE_PCAP" ]]; then
+    gzip -f "$GATE_PCAP" || log "sentinel: could not compress $GATE_PCAP; kept it as is"
+  fi
   if [[ "$STEP_RC" -eq 0 ]]; then
     record "no-plain-mysql-dial-of-bdproxy1-port" pass "$kind" "$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
   else

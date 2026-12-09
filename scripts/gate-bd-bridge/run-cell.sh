@@ -228,8 +228,9 @@ init_city() { # TOPOLOGY KIND
     direct) check "city-is-server-mode" "$kind" "$(dolt_mode_is "$CITY" server || true)" dolt_mode_is "$CITY" server ;;
     # gc canonicalizes a managed scope to dolt_mode=server (see the
     # bd-split-store notice), so the adopted mode is recorded, not judged;
-    # a-drill-embedded is the bd 1.3.4 control for it.
-    embedded) observe "city-dolt-mode-after-adopt" dolt_mode_is "$CITY" embedded ;;
+    # a-drill-embedded is the bd 1.3.4 control for it. Read in this shell:
+    # observe runs its command under timeout, which cannot run a function.
+    embedded) record "city-dolt-mode-after-adopt" info observe "$(dolt_mode_is "$CITY" embedded || true)" ;;
   esac
   if [[ "$topo" == split ]]; then
     cat >>"$CITY/city.toml" <<'EOF'
@@ -762,18 +763,14 @@ cmd_guard() {
       exit 2
       ;;
   esac
-  # gc names the offending bd in its own sentence (WI-1 bdUnsupportedMessage).
-  # A bare version would match without it: the step log starts with the
-  # command line, whose city path holds the cell id, and the supported range
-  # itself reads "< 1.5.0".
-  local named_re="bd v${label//./\\.} is not supported"
+  # gc names the offending bd on its own refusal line (lib.sh guard_names_bd).
+  local named="the refusal lists \`- bd (found v$label; ...)\`"
 
   use_tools "$GC_HOTFIX" "$bad" "$dolt"
   mkdir -p "$(dirname "$CITY")"
   expect_refused "gc-init-refuses-bd-$label" required "$GATE_GUARD_REGEX" \
     gc init --skip-provider-readiness --no-start --provider claude "$CITY"
-  check "init-refusal-names-bd-$label" required "the refusal says \`bd v$label is not supported\`" \
-    grep -Eq -- "$named_re" "$STEP_LOG"
+  check "init-refusal-names-bd-$label" required "$named" guard_names_bd "$label" "$STEP_LOG"
   check "init-wrote-no-store" required "no .beads/metadata.json after a refused init" \
     test ! -e "$CITY/.beads/metadata.json"
   rm -rf "$CITY"
@@ -786,8 +783,7 @@ cmd_guard() {
   use_tools "$GC_HOTFIX" "$bad" "$dolt"
   gc supervisor stop --wait >/dev/null 2>&1 || true
   expect_refused "gc-start-refuses-bd-$label" required "$GATE_GUARD_REGEX" gc start "$CITY"
-  check "start-refusal-names-bd-$label" required "the refusal says \`bd v$label is not supported\`" \
-    grep -Eq -- "$named_re" "$STEP_LOG"
+  check "start-refusal-names-bd-$label" required "$named" guard_names_bd "$label" "$STEP_LOG"
   observe "gc-bd-list-under-bd-$label" gcity bd list --json
   observe "gc-doctor-under-bd-$label" gcity doctor --json --check-timeout 60s
   gc_stop_all "$CITY"
