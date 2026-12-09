@@ -574,6 +574,59 @@ func TestRegisterCityWithSupervisorReloadTimeoutWaitsEvenWhenSupervisorGone(t *t
 	}
 }
 
+// A reload that fails without the timeout line is still treated as a
+// possibly-zombie supervisor: the retry (a second ensure and a second
+// reload) runs exactly as before the timeout classification existed.
+func TestRegisterCityWithSupervisorNonTimeoutReloadFailureStillRetries(t *testing.T) {
+	gcHome := t.TempDir()
+	t.Setenv("GC_HOME", gcHome)
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	if err := os.MkdirAll(cityPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"bright-lights\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ensures := 0
+	reloads := 0
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int {
+			ensures++
+			return 0
+		},
+		func(_, stderr io.Writer) int {
+			reloads++
+			_, _ = io.WriteString(stderr, "gc supervisor reload: supervisor not responding (may be shutting down); try 'gc supervisor start'\n")
+			return 1
+		},
+		func() int { return 0 },
+		func(string) (bool, string, bool) { return false, "", true },
+		20*time.Millisecond,
+		time.Millisecond,
+	)
+
+	var stdout, stderr bytes.Buffer
+	code := registerCityWithSupervisor(cityPath, &stdout, &stderr, "gc register", true)
+	if code != 1 {
+		t.Fatalf("registerCityWithSupervisor code = %d, want 1\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "reconcile failed") {
+		t.Fatalf("stderr = %q, want reconcile-failed message", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "keeping registration") {
+		t.Fatalf("stderr = %q, want keep-registration message", stderr.String())
+	}
+	if reloads != 2 {
+		t.Fatalf("reloadSupervisorHook called %d times, want 2 (the zombie retry runs)", reloads)
+	}
+	if ensures != 2 {
+		t.Fatalf("ensureSupervisorRunningHook called %d times, want 2 (the zombie retry runs)", ensures)
+	}
+}
+
 // reloadSupervisorForCityStart classifies the hook's exit code together with
 // its stderr: only a whole-line timeout report means the reconcile was
 // queued, everything else keeps the fatal handling.
