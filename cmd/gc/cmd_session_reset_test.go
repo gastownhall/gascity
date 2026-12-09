@@ -84,6 +84,13 @@ func TestCmdSessionReset_ClearsCircuitBreaker(t *testing.T) {
 		t.Fatalf("cmdSessionReset = %d, want 0; stderr=%s", code, stderr.String())
 	}
 
+	// The healthy clear stays silent: only a failed one warns. (This legacy
+	// city fixture never imports the builtin packs, so config loading prints
+	// its own unrelated warning; the clear itself must not add one.)
+	if strings.Contains(stderr.String(), "warning: clearing session circuit breaker") {
+		t.Fatalf("stderr = %q, want no breaker-clear warning when the clear succeeds", stderr.String())
+	}
+
 	if cb.IsOpen(identity, now.Add(time.Minute)) {
 		t.Fatalf("breaker still OPEN for %q after `gc session reset %s`", identity, identity)
 	}
