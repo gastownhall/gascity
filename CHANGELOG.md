@@ -191,15 +191,37 @@ migrated, gc refuses to start it too.
   (#9885)
 - **gc's managed Dolt server refuses to start when gc cannot verify its
   `dolt-sql-files` directory** (see Security). gc creates that directory
-  beside the managed `dolt-config.yaml` (by default
-  `.gc/runtime/packs/dolt/dolt-sql-files`) and checks it before every
-  managed start. The start fails with
-  `refusing secure_file_priv directory <dir>: <reason>` when the directory
-  is a symlink or not a directory, is owned by another user, lies inside
-  the Dolt data directory, or sits below a group- or other-writable
-  directory without the sticky bit (unless a directory above that one is
-  private to the user). Fix the path the error names (for such an ancestor,
-  remove its group and other write permission) and start again (#9902).
+  and its child `files` beside the managed `dolt-config.yaml` (by default
+  `.gc/runtime/packs/dolt/dolt-sql-files`) and checks them before every
+  managed start, whether from `gc start` or the supervisor. The start fails
+  with `refusing secure_file_priv directory <dir>: <reason>` when either
+  directory is a symlink or not a directory, is owned by another user or
+  lies inside the Dolt data directory, or when an ancestor is writable by
+  group or other without the sticky bit (`ancestor <ancestor> is writable
+  by group or other without the sticky bit (mode <mode>)`). Fix the path
+  the error names and start again. Ancestors below a directory private to
+  you are not checked. The check reads permission bits, not owners: an
+  ancestor that another user owns is not refused, and that user can still
+  rename what is in it, so keep the city below directories that you or root
+  own. Group write is accepted on your own directories whose group is your
+  user-private group: the group named after you, with you as its only
+  member, that Debian, Ubuntu and Fedora create for each user together with
+  umask 002. So the 0775 directories, and the 0750 home, of such a layout
+  pass. gc reads that group from `/etc/passwd` and `/etc/group` only, so a
+  group defined in LDAP or sssd does not count. Group permission does not
+  count on a directory with a POSIX ACL either (`ls -l` prints a `+` after
+  its mode): its group bits are then the ACL mask, which can extend to other
+  users. Nor does it count where gc cannot read the ACL: on every system but
+  Linux, and on filesystems without POSIX ACL support. gc-beads-bd's shell
+  writer reads the ACL with `getfattr` from the attr package, so where
+  `getfattr` is not installed, group permission does not count there either.
+  To clear an ancestor refusal, remove group and other write from the named
+  directory (`chmod go-w <ancestor>`), or make a directory above it that you
+  own private (`chmod 700 <dir>`). For a directory shared with a team on
+  purpose, set its sticky bit (`chmod +t <ancestor>`) instead: members keep
+  write access, but can no longer rename entries they do not own. That
+  protects the city only when you or root own the sticky directory, since
+  its owner can still rename anything in it (#9902).
 - **Homebrew cannot hold bd back for you.** The `gascity` formula's
   `depends_on "beads"` carries no version, so `brew upgrade` moves bd to 1.4
   as soon as Homebrew has it, whether or not gc is ready, and
@@ -295,12 +317,16 @@ migrated, gc refuses to start it too.
 ### Security
 
 - **gc's managed Dolt server confines SQL file access.** Its
-  `secure_file_priv` now names a private directory, `dolt-sql-files` (mode
-  0700, beside the managed `dolt-config.yaml`), so `LOAD_FILE`,
+  `secure_file_priv` now names `dolt-sql-files/files` beside the managed
+  `dolt-config.yaml` (both directories mode 0700), so `LOAD_FILE`,
   `LOAD DATA INFILE` and `SELECT ... INTO OUTFILE`/`DUMPFILE` cannot reach
-  other paths. A running server picks it up at its next managed start, and
-  that start fails closed when gc cannot verify the directory (see Upgrading
-  Notes) (#9902).
+  any path outside `dolt-sql-files`. (Dolt matches the paths of the last
+  three by string prefix, which is why the confinement directory sits inside
+  a private parent.) A running server picks it up at its next managed start,
+  and that start fails closed when gc cannot verify the directories (see
+  Upgrading Notes). gc-beads-bd's shell writer, which it uses when no gc
+  binary is available, applies the same checks and reads POSIX ACLs with
+  `getfattr` (#9902).
 
 ### Known Issues
 
