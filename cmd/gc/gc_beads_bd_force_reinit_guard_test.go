@@ -2024,3 +2024,30 @@ func TestGcBeadsBdInitFailsClosedWhenBdTableCountIsUndetermined(t *testing.T) {
 		}
 	}
 }
+
+// TestGcBeadsBdInitRetriesUndeterminedEmptinessThenInitializesPlainly pins
+// that the revalidation under the init lock retries an undetermined
+// emptiness read before refusing: a count that fails once there and then
+// answers "zero bd tables, no migration history" is a verified-empty store,
+// initialized by exactly one plain pinned bd init with gc's metadata stub set
+// aside, never by bd's destructive `bd init --force` (--reinit-local).
+func TestGcBeadsBdInitRetriesUndeterminedEmptinessThenInitializesPlainly(t *testing.T) {
+	// The first-stage read and the first revalidation attempt fail.
+	run := runGcBeadsBdInitWithFlakyBdTableCount(t, 2)
+
+	if run.err != nil {
+		t.Fatalf("init over a store reconfirmed empty on retry should succeed: %v\n%s", run.err, run.out)
+	}
+	if got := strings.Count(run.initCalls, "args=init "); got != 1 {
+		t.Fatalf("bd init invocations = %d, want 1:\n%s\nscript output:\n%s", got, run.initCalls, run.out)
+	}
+	if !strings.Contains(run.initCalls, "metadata=no args=init --quiet --server -p gc --database hq ") {
+		t.Fatalf("bd init was not the plain pinned init with gc's metadata stub set aside:\n%s", run.initCalls)
+	}
+	if strings.Contains(run.initCalls, "--force") || strings.Contains(run.initCalls, "--reinit-local") {
+		t.Fatalf("bd init carried --force/--reinit-local over a verified-empty store:\n%s", run.initCalls)
+	}
+	if _, err := os.Stat(run.metadataPath + ".gc-init-stub"); !os.IsNotExist(err) {
+		t.Fatalf("metadata.json.gc-init-stub left behind after a successful plain init (stat err = %v)", err)
+	}
+}
