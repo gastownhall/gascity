@@ -652,6 +652,70 @@ func TestSessionResetOpRollbackClosesViaRollbackAndReplays(t *testing.T) {
 	}
 }
 
+// TestSessionResetOpSucceedsWhenTheBreakerClearFails pins #5973's op
+// contract: a circuit-breaker clear that fails is a warning, so the reset's
+// op closes succeeded via the legacy path and --json emits the reset result
+// alone. An implementation that still closes the op failed on the clear, or
+// drops the restart request, fails here.
+func TestSessionResetOpSucceedsWhenTheBreakerClearFails(t *testing.T) {
+	h := newCLIOpHarness(t, map[string]string{"GC_OPS_LIFECYCLE": "auto"})
+	c := newCLIOpCity(t, h, nil)
+	ctl := startCLIOpController(t, c.dir)
+	ctl.failBreakerReset.Store(true)
+	var stdout, stderr bytes.Buffer
+	if code := cmdSessionReset([]string{killPokeSessionIdentity}, "", &stdout, &stderr, true); code != 0 {
+		t.Fatalf("reset = %d; stderr=%s", code, stderr.String())
+	}
+	if ctl.breakerResets.Load() != 1 {
+		t.Fatalf("controller breaker resets = %d, want 1", ctl.breakerResets.Load())
+	}
+	op := cliOpOnly(t, h.opStore)
+	cliOpWantOutcome(t, op, opjournal.ArmSucceeded, "", legacyop.ViaLegacy)
+	validateJSONAgainstResultSchema(t, []string{"session", "reset"}, stdout.Bytes())
+	if !strings.Contains(stderr.String(), "warning: clearing session circuit breaker") {
+		t.Fatalf("stderr = %q, want the breaker warning", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "gc session reset: op ") {
+		t.Fatalf("stderr = %q, want no op line over a warning-only clear failure", stderr.String())
+	}
+	if got := c.row(t).Metadata["restart_requested"]; got != "true" {
+		t.Fatalf("restart_requested = %q, want true", got)
+	}
+}
+
+// A rollback whose breaker clear failed still rolls back: the clear is
+// bookkeeping on every reset path, so the warning rides along and the op
+// closes succeeded via the rollback.
+func TestSessionResetOpRollbackSucceedsWhenTheBreakerClearFails(t *testing.T) {
+	h := newCLIOpHarness(t, map[string]string{"GC_OPS_LIFECYCLE": "auto"})
+	now := time.Now().UTC()
+	c := newCLIOpCity(t, h, map[string]string{
+		"state":                     "creating",
+		"generation":                "3",
+		"instance_token":            "tok-stuck",
+		"pending_create_claim":      "true",
+		"pending_create_started_at": now.Add(-2 * time.Hour).Format(time.RFC3339),
+		"last_woke_at":              now.Add(-time.Hour).Format(time.RFC3339),
+	})
+	if err := c.sp.Stop(c.name); err != nil {
+		t.Fatalf("stopping fake runtime: %v", err)
+	}
+	ctl := startCLIOpController(t, c.dir)
+	ctl.failBreakerReset.Store(true)
+	var stdout, stderr bytes.Buffer
+	if code := cmdSessionReset([]string{killPokeSessionIdentity}, "", &stdout, &stderr, true); code != 0 {
+		t.Fatalf("reset = %d; stderr=%s", code, stderr.String())
+	}
+	m := cliOpJSON(t, stdout.Bytes())
+	if m["mode"] != "rollback" {
+		t.Fatalf("reset JSON %v, want mode=rollback", m)
+	}
+	if !strings.Contains(stderr.String(), "warning: clearing session circuit breaker") {
+		t.Fatalf("stderr = %q, want the breaker warning", stderr.String())
+	}
+	cliOpWantOutcome(t, cliOpOnly(t, h.opStore), opjournal.ArmSucceeded, "", legacyop.ViaLegacyRollback)
+}
+
 // cliOpFailingGetStore fails reads of one bead once armed.
 type cliOpFailingGetStore struct {
 	beads.Store
