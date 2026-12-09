@@ -170,6 +170,66 @@ func scopeTreeNames(m map[string]string) []string {
 	return keys
 }
 
+// TestStartBeadsLifecycleInitsAProviderRefusedRigOncePerRun pins that a rig
+// whose init the provider refuses for data safety is asked exactly once per
+// run, with the same argv shape as a healthy rig (nothing forces it), and
+// that the refusal is reported verbatim each time while the lifecycle
+// succeeds.
+func TestStartBeadsLifecycleInitsAProviderRefusedRigOncePerRun(t *testing.T) {
+	clearGCEnv(t)
+	cityPath := filepath.Join(t.TempDir(), "city")
+	qcorePath := filepath.Join(cityPath, "rigs", "qcore")
+	t3codePath := filepath.Join(cityPath, "rigs", "t3code")
+	for _, dir := range []string{qcorePath, t3codePath} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	logFile := filepath.Join(t.TempDir(), "beads-ops.log")
+	t.Setenv("GC_BEADS", "exec:"+writeOneRigFailingBeadsSpy(t, logFile, qcorePath))
+	cleanupManagedDoltTestCity(t, cityPath)
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}, Rigs: []config.Rig{
+		{Name: "qcore", Path: qcorePath},
+		{Name: "t3code", Path: t3codePath},
+	}}
+
+	seen := 0
+	for run := 1; run <= 2; run++ {
+		var stderr bytes.Buffer
+		if err := startBeadsLifecycle(cityPath, "test-city", cfg, &stderr); err != nil {
+			t.Fatalf("run %d: startBeadsLifecycle: %v", run, err)
+		}
+		ops := readSpyOps(t, logFile)
+		runOps := ops[seen:]
+		seen = len(ops)
+		var qcoreInits, t3codeInits [][]string
+		for _, op := range runOps {
+			if len(op) < 2 || op[0] != "init" {
+				continue
+			}
+			switch op[1] {
+			case qcorePath:
+				qcoreInits = append(qcoreInits, op)
+			case t3codePath:
+				t3codeInits = append(t3codeInits, op)
+			}
+		}
+		if len(qcoreInits) != 1 {
+			t.Fatalf("run %d: qcore init ops = %v, want exactly one", run, qcoreInits)
+		}
+		if len(t3codeInits) != 1 {
+			t.Fatalf("run %d: t3code init ops = %v, want exactly one", run, t3codeInits)
+		}
+		if len(qcoreInits[0]) != len(t3codeInits[0]) {
+			t.Fatalf("run %d: qcore init argv %q differs in shape from t3code's %q", run, qcoreInits[0], t3codeInits[0])
+		}
+		line := unservedRigReportLine(stderr.String(), "qcore")
+		if !strings.Contains(line, managedDoltUnreachableFragment) || !strings.Contains(line, "refusing to force-reinitialize (data-safety). retry once the Dolt server is reachable.") {
+			t.Fatalf("run %d: unserved-rig line = %q, want the provider's refusal verbatim; stderr:\n%s", run, line, stderr.String())
+		}
+	}
+}
+
 // TestStartBeadsLifecycleLeavesFailedRigsUnservedEdgeCases pins the edges of
 // leaving a rig unserved: every rig failing still leaves the city served, a
 // suspended rig whose init is attempted and fails is left unserved like any
