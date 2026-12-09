@@ -247,3 +247,48 @@ func TestStartBeadsLifecycleWritesNothingIntoAnUnservedRigsScope(t *testing.T) {
 		}
 	})
 }
+
+// recordedInitOps returns, in order, the argv of every "init" op the spy
+// logged for dir.
+func recordedInitOps(ops [][]string, dir string) [][]string {
+	var inits [][]string
+	for _, op := range ops {
+		if len(op) >= 2 && op[0] == "init" && op[1] == dir {
+			inits = append(inits, op)
+		}
+	}
+	return inits
+}
+
+// TestStartBeadsLifecycleInitsAProviderRefusedRigOncePerRun pins the retry
+// economy of the degrade: the provider's data-safety refusal is not
+// transient — the reload path's retryable-lifecycle whitelist never matches
+// it — so one lifecycle run asks the provider to init the refused scope
+// exactly once, and the next run (a reload, a restart) asks again, once.
+// One ask per run keeps the refusal cheap while the rig still converges the
+// moment its store returns.
+func TestStartBeadsLifecycleInitsAProviderRefusedRigOncePerRun(t *testing.T) {
+	cityPath, qcorePath, t3codePath, logFile := newTwoRigDegradeCity(t, degradeFailQcore)
+	cfg := twoRigDegradeConfig(qcorePath, t3codePath)
+
+	for run := 1; run <= 2; run++ {
+		var stderr bytes.Buffer
+		if err := startBeadsLifecycle(cityPath, "test-city", cfg, &stderr); err != nil {
+			t.Fatalf("run %d: startBeadsLifecycle refused the whole city: %v", run, err)
+		}
+		if !strings.Contains(stderr.String(), "refusing to force-reinitialize (data-safety)") {
+			t.Fatalf("run %d: stderr = %q, want the provider's data-safety refusal carried into the report", run, stderr.String())
+		}
+	}
+
+	ops := readSpyOps(t, logFile)
+	for _, dir := range []string{qcorePath, t3codePath, cityPath} {
+		inits := recordedInitOps(ops, dir)
+		if len(inits) != 2 {
+			t.Fatalf("scope %q was init-requested %d time(s) across two runs, want exactly one per run; ops=%v", dir, len(inits), spyOpSummaries(ops))
+		}
+		if len(inits[0]) != len(inits[1]) || inits[0][0] != inits[1][0] {
+			t.Fatalf("the two init requests for %q differ in shape: %v vs %v", dir, inits[0], inits[1])
+		}
+	}
+}
