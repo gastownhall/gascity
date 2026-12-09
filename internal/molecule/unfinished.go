@@ -221,13 +221,17 @@ func closeFencedMembersUnderClosedRoot(store beads.MoleculeTarget, root beads.Be
 // closeFencedMembers closes the named fenced members of rootID by id — the
 // subtree close lists members without a tier mode, so wisp-tier steps stay
 // open past it — and leaves already-closed ids alone (CloseAll skips them).
+// Each member carries the abandonment reason under both keys readers use:
+// close_reason, like every subtree close, and gc.failure_reason, mirroring
+// the stamp the retired root itself gets.
 func closeFencedMembers(store beads.MoleculeTarget, rootID string, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
 	if _, err := store.CloseAll(ids, map[string]string{
-		beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped,
-		"close_reason":              InstantiationAbandonedReason,
+		beadmeta.OutcomeMetadataKey:       beadmeta.OutcomeSkipped,
+		"close_reason":                    InstantiationAbandonedReason,
+		beadmeta.FailureReasonMetadataKey: InstantiationAbandonedReason,
 	}); err != nil {
 		return fmt.Errorf("closing fenced members of abandoned formulas v2 root %s: %w", rootID, err)
 	}

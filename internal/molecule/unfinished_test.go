@@ -142,3 +142,57 @@ func TestRecoverKeyedRootsHealthyChainNoWriteFailedRootClosedAsToday(t *testing.
 		t.Errorf("failed root step %s status = %q, want closed with the subtree", failedStep.ID, afterStep.Status)
 	}
 }
+
+// TestRecoverKeyedRootsClosesFencedStragglersUnderAClosedRoot (#6179, AC-8):
+// an open own member that still carries the fence under an already-closed
+// root — a retirement killed after the subtree close, or a wisp-tier member
+// the untiered close missed — is closed with gc.outcome=skipped and
+// gc.failure_reason=instantiation_abandoned while the closed root gets no
+// write; a closed root with no open fenced member gets no write at all.
+func TestRecoverKeyedRootsClosesFencedStragglersUnderAClosedRoot(t *testing.T) {
+	store := beads.NewMemStore()
+	root := recoverTestRoot(t, store, "straggler-k")
+	closed := "closed"
+	if err := store.Update(root.ID, beads.UpdateOpts{Status: &closed}); err != nil {
+		t.Fatal(err)
+	}
+	straggler := recoverTestStep(t, store, root, nil)
+	wisp, err := store.Create(beads.Bead{Title: "wisp step", Type: "task", Metadata: map[string]string{
+		beadmeta.RootBeadIDMetadataKey: root.ID,
+	}, Ephemeral: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenceTestBead(t, store, straggler.ID)
+	fenceTestBead(t, store, wisp.ID)
+	rootBefore := mustGetTestBead(t, store, root.ID)
+
+	if err := RecoverKeyedRoots(beadstest.GraphMolecule(store), beadmeta.Graphv2RootKeyMetadataKey, "straggler-k"); err != nil {
+		t.Fatalf("RecoverKeyedRoots: %v", err)
+	}
+	assertBeadUnchanged(t, "closed root", store, rootBefore)
+	for _, member := range []beads.Bead{straggler, wisp} {
+		after := mustGetTestBead(t, store, member.ID)
+		if after.Status != "closed" {
+			t.Errorf("fenced member %s status = %q, want closed", member.ID, after.Status)
+			continue
+		}
+		if got := after.Metadata[beadmeta.OutcomeMetadataKey]; got != beadmeta.OutcomeSkipped {
+			t.Errorf("fenced member %s gc.outcome = %q, want %q", member.ID, got, beadmeta.OutcomeSkipped)
+		}
+		if got := after.Metadata[beadmeta.FailureReasonMetadataKey]; got != InstantiationAbandonedReason {
+			t.Errorf("fenced member %s gc.failure_reason = %q, want %q", member.ID, got, InstantiationAbandonedReason)
+		}
+	}
+
+	quietRoot := recoverTestRoot(t, store, "quiet-k")
+	if err := store.Update(quietRoot.ID, beads.UpdateOpts{Status: &closed}); err != nil {
+		t.Fatal(err)
+	}
+	quietStep := recoverTestStep(t, store, quietRoot, nil)
+	if err := RecoverKeyedRoots(beadstest.GraphMolecule(store), beadmeta.Graphv2RootKeyMetadataKey, "quiet-k"); err != nil {
+		t.Fatalf("RecoverKeyedRoots(quiet): %v", err)
+	}
+	assertBeadUnchanged(t, "quiet closed root", store, mustGetTestBead(t, store, quietRoot.ID))
+	assertBeadUnchanged(t, "quiet unfenced member", store, mustGetTestBead(t, store, quietStep.ID))
+}
