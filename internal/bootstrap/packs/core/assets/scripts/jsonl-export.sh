@@ -370,15 +370,22 @@ has_pending_archive_push() {
 #
 # last_export_at is the run time of the scope's last export that reached the
 # archive; tracked_since is when a scope that has never exported was first seen
-# failing. The scope loop sorts each scope it visits into a list
+# failing. The scope loop sorts each scope it visits into one of three lists
 # (newline-separated labels):
 #   SCOPE_EXPORTED  exported this run (unchanged data included)
 #   SCOPE_FAILED    unreachable or export failed: keeps its entry, or starts
 #                   tracking when it has none, and never gains a success
-# Every other entry is kept as it was.
+#   SCOPE_DROPPED   not a bd store, a bd store without SQL, or a database an
+#                   earlier scope already exported: nothing of its own to track
+# Planned scopes the loop never reached (a HALT stops it) keep their entries
+# unchanged. When the rig list was read, entries for scopes no longer planned
+# (removed or suspended rigs) are pruned; when it was not, they are kept.
 SCOPE_RUN_AT=""
+SCOPE_PLANNED=""
+SCOPE_RIGS_ENUMERATED=0
 SCOPE_EXPORTED=""
 SCOPE_FAILED=""
+SCOPE_DROPPED=""
 
 # scope_list_add <list> <label> prints list with label appended. The
 # separator leads, because command substitution strips trailing newlines.
@@ -397,14 +404,22 @@ record_scope_exports() {
 
     if ! updated=$(read_state_json | jq -c \
         --arg now "$SCOPE_RUN_AT" \
+        --arg planned "$SCOPE_PLANNED" \
+        --arg rigs_enumerated "$SCOPE_RIGS_ENUMERATED" \
         --arg exported "$SCOPE_EXPORTED" \
-        --arg failed "$SCOPE_FAILED" '
+        --arg failed "$SCOPE_FAILED" \
+        --arg dropped "$SCOPE_DROPPED" '
         def labels: split("\n") | map(select(length > 0));
-        (.scope_exports // {"scopes": {}}) as $prev
+        ($planned | labels) as $planned
+        | (.scope_exports // {"scopes": {}}) as $prev
         | if ($prev | type) != "object" or (($prev.scopes // {}) | type) != "object" then
             error("scope_exports must be an object whose scopes is an object")
           else . end
         | ($prev.scopes // {}
+            | if $rigs_enumerated == "1" then
+                with_entries(select(.key as $k | any($planned[]; . == $k)))
+              else . end
+            | reduce ($dropped | labels)[] as $l (.; del(.[$l]))
             | reduce ($failed | labels)[] as $l (.; if has($l) then . else .[$l] = {"tracked_since": $now} end)
             | reduce ($exported | labels)[] as $l (.; .[$l] = {"last_export_at": $now})
           ) as $scopes
@@ -1277,11 +1292,14 @@ export_scope() {
 # Every scope is visited through bd: the city first, then each rig.
 SCOPE_RUN_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 SCOPE_SPECS="city"
+SCOPE_PLANNED=$(scope_list_add "" "city")
 if RIG_NAMES=$(core_rig_names); then
+    SCOPE_RIGS_ENUMERATED=1
     while IFS= read -r rig_name; do
         [ -n "$rig_name" ] || continue
         SCOPE_SPECS="$SCOPE_SPECS
 rig $rig_name"
+        SCOPE_PLANNED=$(scope_list_add "$SCOPE_PLANNED" "rig:$rig_name")
     done <<< "$RIG_NAMES"
 else
     echo "jsonl-export: gc rig list failed; exporting the city scope only" >&2
@@ -1298,6 +1316,7 @@ while IFS= read -r SCOPE_SPEC; do
         if [ "$SCOPE_NOT_BD" -eq 1 ]; then
             echo "jsonl-export: $SCOPE_LABEL is not a bd bead store; nothing to export there"
             order_outcome_scope_skipped "$SCOPE_LABEL" "not a bd bead store"
+            SCOPE_DROPPED=$(scope_list_add "$SCOPE_DROPPED" "$SCOPE_LABEL")
             continue
         fi
         if [ "$SCOPE_SQL_UNSUPPORTED" -eq 1 ]; then
@@ -1305,6 +1324,7 @@ while IFS= read -r SCOPE_SPEC; do
             TOTAL_DBS=$((TOTAL_DBS + 1))
             record_not_archived_scope "$SCOPE_LABEL"
             order_outcome_scope_skipped "$SCOPE_LABEL" "bead store serves no SQL (bd embedded mode)"
+            SCOPE_DROPPED=$(scope_list_add "$SCOPE_DROPPED" "$SCOPE_LABEL")
             continue
         fi
         echo "jsonl-export: $SCOPE_LABEL unreachable through gc bd: $SCOPE_LAST_ERROR" >&2
@@ -1320,6 +1340,8 @@ $VISITED_DBS
         *"
 $SCOPE_DB
 "*)
+            # The first scope on this database owns its result.
+            SCOPE_DROPPED=$(scope_list_add "$SCOPE_DROPPED" "$SCOPE_LABEL")
             continue
             ;;
     esac
