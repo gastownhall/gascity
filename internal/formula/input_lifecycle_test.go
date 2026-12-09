@@ -244,3 +244,76 @@ title = "Work"
 		t.Fatalf("root %s = %q (IsRoot=%v), want %q", beadmeta.InputLifecycleMetadataKey, got, recipe.Steps[0].IsRoot, beadmeta.InputLifecycleExternal)
 	}
 }
+
+// TestInputLifecycleInheritsThroughExtends: an explicit child declaration
+// wins, an undeclared child takes the first declaring parent in extends
+// order, and an explicit child "external" overrides a parent's "graph".
+func TestInputLifecycleInheritsThroughExtends(t *testing.T) {
+	enableV2ForTest(t)
+	dir := t.TempDir()
+	parent := func(name, lifecycle string) string {
+		decl := ""
+		if lifecycle != "" {
+			decl = "input_lifecycle = \"" + lifecycle + "\"\n"
+		}
+		return "formula = \"" + name + "\"\n" + decl + `
+[requires]
+formula_compiler = ">=2.1.0"
+
+[[steps]]
+id = "` + name + `-work"
+title = "Work"
+`
+	}
+	writeInputLifecycleFormula(t, dir, "undeclared-parent", parent("undeclared-parent", ""))
+	writeInputLifecycleFormula(t, dir, "graph-parent", parent("graph-parent", beadmeta.InputLifecycleGraph))
+	writeInputLifecycleFormula(t, dir, "external-parent", parent("external-parent", beadmeta.InputLifecycleExternal))
+	child := func(name, lifecycle string, extends ...string) string {
+		decl := ""
+		if lifecycle != "" {
+			decl = "input_lifecycle = \"" + lifecycle + "\"\n"
+		}
+		quoted := make([]string, 0, len(extends))
+		for _, e := range extends {
+			quoted = append(quoted, "\""+e+"\"")
+		}
+		return "formula = \"" + name + "\"\n" + decl + "extends = [" + strings.Join(quoted, ", ") + "]\n"
+	}
+
+	for _, tc := range []struct {
+		name      string
+		lifecycle string
+		extends   []string
+		want      string
+	}{
+		{name: "inherits-graph", extends: []string{"graph-parent"}, want: beadmeta.InputLifecycleGraph},
+		{name: "first-declaring-parent", extends: []string{"undeclared-parent", "graph-parent", "external-parent"}, want: beadmeta.InputLifecycleGraph},
+		{name: "first-declaring-parent-external", extends: []string{"external-parent", "graph-parent"}, want: beadmeta.InputLifecycleExternal},
+		{name: "child-external-overrides-graph", lifecycle: beadmeta.InputLifecycleExternal, extends: []string{"graph-parent"}, want: beadmeta.InputLifecycleExternal},
+		{name: "child-graph-overrides-external", lifecycle: beadmeta.InputLifecycleGraph, extends: []string{"external-parent"}, want: beadmeta.InputLifecycleGraph},
+		{name: "undeclared-everywhere", extends: []string{"undeclared-parent"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeInputLifecycleFormula(t, dir, tc.name, child(tc.name, tc.lifecycle, tc.extends...))
+			parser := NewParser(dir)
+			f, err := parser.LoadByName(tc.name)
+			if err != nil {
+				t.Fatalf("LoadByName: %v", err)
+			}
+			resolved, err := parser.Resolve(f)
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			if resolved.InputLifecycle != tc.want {
+				t.Fatalf("resolved InputLifecycle = %q, want %q", resolved.InputLifecycle, tc.want)
+			}
+			recipe, err := Compile(context.Background(), tc.name, []string{dir}, nil)
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			if got := recipe.Steps[0].Metadata[beadmeta.InputLifecycleMetadataKey]; got != tc.want {
+				t.Fatalf("compiled root %s = %q, want %q", beadmeta.InputLifecycleMetadataKey, got, tc.want)
+			}
+		})
+	}
+}
