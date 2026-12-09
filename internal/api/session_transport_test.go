@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
@@ -237,4 +238,36 @@ func TestShouldPreserveStoredRuntimeCommandForTransportRejectsExecutableOnlyMatc
 	) {
 		t.Fatal("shouldPreserveStoredRuntimeCommandForTransport() = true, want false")
 	}
+}
+
+func TestStartedConfigHashProvesACPTransportDoesNotLogFallback(t *testing.T) {
+	fs := newSessionFakeState(t)
+	srv := New(fs)
+	resolved := &config.ResolvedProvider{
+		Name:       "probe",
+		Command:    "probe-cli",
+		ACPCommand: "probe-acp",
+	}
+	info := session.Info{
+		ID:       "sess-hash",
+		Template: "probe",
+		Provider: "probe",
+		Command:  "probe-cli --stored",
+		WorkDir:  t.TempDir(),
+	}
+	metadata := map[string]string{
+		"started_config_hash": "deadbeef",
+		"template_overrides":  `{`,
+	}
+	if _, err := srv.resolvedSessionRuntimeCommand(resolved, "acp", info.Command, metadata); err == nil {
+		t.Fatal("precondition: ACP command resolution accepted malformed overrides, want an error")
+	}
+	if _, err := srv.resolvedSessionRuntimeCommand(resolved, "", info.Command, metadata); err == nil {
+		t.Fatal("precondition: default command resolution accepted malformed overrides, want an error")
+	}
+
+	var logBuf bytes.Buffer
+	t.Cleanup(captureLog(t, &logBuf))
+	srv.startedConfigHashProvesACPTransport(info, metadata, resolved, info.WorkDir, "acp", "")
+	assertNoUnhonoredPinWarning(t, logBuf.String(), info.ID)
 }

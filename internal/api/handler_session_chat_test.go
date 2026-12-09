@@ -302,6 +302,35 @@ func TestBuildSessionResumeFallsBackToStoredCommandWhenTemplateOverridesInvalid(
 	assertOneUnhonoredPinWarning(t, logBuf.String(), info.ID, "parsing template overrides")
 }
 
+func TestBuildSessionResumeHonorsDeclaredTemplateOptionPinWithoutWarning(t *testing.T) {
+	fs := newSessionFakeState(t)
+	fs.cfg.Providers["probe"] = unhonoredPinProbeProvider()
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{
+		Template: "probe", Title: "chat", Command: "probe-cli --mode default",
+		WorkDir: t.TempDir(), Provider: "probe", Hints: runtime.Config{},
+		ExtraMeta: map[string]string{"session_origin": "manual"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := fs.cityBeadStore.SetMetadata(info.ID, "template_overrides", `{"permission_mode":"plan"}`); err != nil {
+		t.Fatalf("SetMetadata(template_overrides): %v", err)
+	}
+
+	srv := New(fs)
+	var logBuf bytes.Buffer
+	t.Cleanup(captureLog(t, &logBuf))
+	cmd, _, err := srv.buildSessionResume(info)
+	if err != nil {
+		t.Fatalf("buildSessionResume: %v", err)
+	}
+	if !strings.Contains(cmd, "--mode plan") {
+		t.Fatalf("resume command = %q, want it to contain %q", cmd, "--mode plan")
+	}
+	assertNoUnhonoredPinWarning(t, logBuf.String(), info.ID)
+}
+
 func TestBuildSessionResumeLogsUnhonoredTemplateOptionPin(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
