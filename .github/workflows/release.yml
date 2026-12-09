@@ -234,6 +234,11 @@ jobs:
                 Get started:
                   gc init <city-path>      # create a new city
                   gc start <city-path>     # start an existing city
+
+                Gas City 1.5.2 supports bd 1.3.x and 1.4.x. Moving to bd 1.4
+                migrates every beads store one-way: read the 1.5.2 release
+                notes first. With bd 1.4 installed, gc start prints the
+                migration steps for each store that needs them.
               EOS
             end
 

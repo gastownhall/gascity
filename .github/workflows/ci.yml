@@ -314,7 +314,7 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ${{ needs.runner-policy.outputs.runner_32vcpu }}
     env:
-      DOLT_VERSION: "2.2.0"
+      DOLT_VERSION: "2.6.0"
       BD_VERSION: "v1.3.2"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -343,7 +343,7 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ${{ needs.runner-policy.outputs.runner_32vcpu }}
     env:
-      DOLT_VERSION: "2.2.0"
+      DOLT_VERSION: "2.6.0"
       BD_VERSION: "v1.3.2"
     strategy:
       fail-fast: false
@@ -461,7 +461,8 @@ jobs:
       # and BD_VERSION — every other job's bd — carries those flags as of
       # v1.3.0, so the row would run there too. It stays here as the single
       # home for the one contract that needs a real CAS-capable bd, and
-      # BD_PREV_VERSION (v1.0.4) still cannot run it. The target refuses to skip.
+      # BD_PREV_VERSION was v1.0.4, which could not run it, until the v1.5.2
+      # bridge raised it to v1.3.0. The target refuses to skip.
       - name: bd conditional-release CAS contract (current)
         run: make test-bd-conditional-release-contract
 
@@ -507,7 +508,7 @@ jobs:
     runs-on: ${{ needs.runner-policy.outputs.runner_32vcpu }}
     timeout-minutes: 110
     env:
-      DOLT_VERSION: "2.2.0"
+      DOLT_VERSION: "2.6.0"
       GC_REQUIRE_ACCEPTANCE_TOOLING: "1"
       # Tier A skips the matrix to stay a smoke tier. This is the job that runs
       # it, so this is the job that opts in.
@@ -759,7 +760,7 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     env:
-      DOLT_VERSION: "2.2.0"
+      DOLT_VERSION: "2.6.0"
       BD_VERSION: "v1.3.2"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -937,7 +938,7 @@ jobs:
             timeout_minutes: 15
             command: ./scripts/test-integration-shard rest-smoke-2-of-2
     env:
-      DOLT_VERSION: "2.2.0"
+      DOLT_VERSION: "2.6.0"
       BD_VERSION: "v1.3.2"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -964,7 +965,7 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     env:
-      DOLT_VERSION: "2.2.0"
+      DOLT_VERSION: "2.6.0"
       BD_VERSION: "v1.3.2"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6

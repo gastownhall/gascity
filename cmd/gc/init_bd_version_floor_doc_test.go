@@ -7,37 +7,39 @@ import (
 )
 
 // The --beads-transport help — and docs/reference/cli.md, which is generated
-// from it — claimed "Any fresh init, with or without a selector, requires bd >=
-// 1.3.0". checkHardDependencies raises the floor to bdFreshProviderMinVersion
-// only when an initializing ownership record exists, and the legacy
-// `--dolt-host` alias without a selector writes none
-// (persistFreshProviderOwnership returns early for it), so that init passes at
-// the 1.0.4 floor. The behavior is the intended one — the design doc's "bd
-// version floor" section documents it — so the text is what has to change.
-func TestBeadsTransportHelpMatchesTheBdVersionFloorTheCodeEnforces(t *testing.T) {
+// from it — states the bd version floor. v1.5.1 had two floors (1.3.0 for a
+// fresh provider-owned init, 1.0.4 for the legacy --dolt-host alias without a
+// selector). The v1.5.2 bridge enforces one supported range for every scope,
+// so the help must state that range and must not mention the old 1.0.4 floor.
+func TestBeadsTransportHelpMatchesTheBdVersionRangeTheCodeEnforces(t *testing.T) {
 	usage := beadsTransportFlagUsage(t)
 
-	if strings.Contains(usage, "Any fresh init, with or without a selector, requires bd >= "+bdFreshProviderMinVersion) {
-		t.Errorf("help still claims an unconditional %s floor: %q", bdFreshProviderMinVersion, usage)
+	want := "requires bd >= " + bdSupportedMin + " and < " + bdSupportedMaxExclusive
+	if !strings.Contains(usage, want) {
+		t.Errorf("help does not state the enforced range %q: %q", want, usage)
 	}
-	for _, want := range []string{bdFreshProviderMinVersion, bdMinVersion, "--dolt-host"} {
-		if !strings.Contains(usage, want) {
-			t.Errorf("help does not mention %q, so it cannot state the alias exception: %q", want, usage)
-		}
-	}
-}
-
-// The exception only exists because the two floors differ. If they are ever
-// unified the help above is wrong again, and this is the assertion that says so.
-func TestBdVersionFloorsAreDistinct(t *testing.T) {
-	if bdMinVersion == bdFreshProviderMinVersion {
-		t.Fatalf("bdMinVersion and bdFreshProviderMinVersion are both %q; the --beads-transport help describes two floors", bdMinVersion)
+	if strings.Contains(usage, "1.0.4") {
+		t.Errorf("help still describes the retired 1.0.4 floor: %q", usage)
 	}
 }
 
-// The alias init journals no initializing ownership record, which is the exact
-// condition checkHardDependencies raises the floor on. Without a record, the
-// floor stays at bdMinVersion.
+// The floor the dependency check enforces is the bottom of the supported range,
+// and the fresh provider-owned floor no longer sits above it.
+func TestBdMinVersionIsTheSupportedRangeFloor(t *testing.T) {
+	if got := classifyBDVersionLine("bd version " + bdMinVersion); !got.Supported() {
+		t.Fatalf("bdMinVersion %q is outside the supported range: %+v", bdMinVersion, got)
+	}
+	if got := classifyBDVersionLine("bd version 1.2.9"); got.Supported() {
+		t.Fatalf("bd 1.2.9 is inside the supported range; bdMinVersion %q is not its floor", bdMinVersion)
+	}
+	if bdFreshProviderMinVersion != bdMinVersion {
+		t.Fatalf("bdFreshProviderMinVersion = %q, want it equal to bdMinVersion %q", bdFreshProviderMinVersion, bdMinVersion)
+	}
+}
+
+// The legacy alias init journals no initializing ownership record. Since the
+// bridge the bd floor no longer depends on that record; this pins the
+// ownership behavior itself.
 func TestLegacyDoltHostAliasJournalsNoInitializingOwnership(t *testing.T) {
 	city := t.TempDir()
 	opts := hostedDoltInitOptions{Host: "db.example", Port: "4406", Database: "hosted", ProjectID: "p1"}
@@ -52,7 +54,7 @@ func TestLegacyDoltHostAliasJournalsNoInitializingOwnership(t *testing.T) {
 		t.Fatalf("providerScopeOwnershipHasInitializingEntry: %v", err)
 	}
 	if pending {
-		t.Fatalf("the alias init journaled an initializing record, which would raise the floor to %s", bdFreshProviderMinVersion)
+		t.Fatal("the alias init journaled an initializing record")
 	}
 }
 

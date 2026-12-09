@@ -356,6 +356,8 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	// that will all fail for the same root cause.
 	if initNeedsBdTooling(cityPath) {
 		register(&doctor.BeadsRoleCheck{})
+		register(newBDVersionRangeDoctorCheck(cityPath))
+		register(newBeadsSchemaMigrationDoctorCheck(cityPath, cfg, cfgErr, storeGate))
 	}
 
 	// Controller check + supervisor HTTP check + session checks. Session

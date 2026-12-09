@@ -1,0 +1,150 @@
+package doctor
+
+import (
+	"fmt"
+	"strings"
+)
+
+// BeadsSchemaScope is one bd scope's schema verdict, as the gc command probed
+// it.
+type BeadsSchemaScope struct {
+	// Label is "city" or the rig's name.
+	Label string
+	// Root is the scope's directory.
+	Root string
+	// State is "current", "pending", "ahead", "unknown" or "not_checked".
+	State string
+	// DBVersion and BinaryVersion are the store's schema and the schema the
+	// city's bd (its workspace pin, else bd on PATH) expects (pending) or
+	// knows up to (ahead).
+	DBVersion     int
+	BinaryVersion int
+	// Command is the exact operator command for a pending scope.
+	Command string
+	// Detail is an unclassified failure, or why the scope was not checked.
+	Detail string
+}
+
+// BeadsSchemaMigrationReport is the caller's probe of every bd scope. The
+// probe (which runs bd) and the operator text live in the gc command; doctor
+// only renders them, so this package never executes bd itself.
+type BeadsSchemaMigrationReport struct {
+	// BDVersion is the city's bd (its workspace pin, else bd on PATH).
+	BDVersion string
+	// Probed is false when no probe applies (bd is not a 1.4.x release).
+	Probed bool
+	Scopes []BeadsSchemaScope
+	// Guidance is the full operator text for pending and ahead scopes.
+	Guidance string
+}
+
+// BeadsSchemaMigrationCheck reports bd scopes whose store bd refuses until
+// the operator migrates it (bd 1.4 over a bd 1.3 schema), or whose store is
+// newer than the city's bd. gc never migrates a store, so it cannot fix.
+type BeadsSchemaMigrationCheck struct {
+	read func() (BeadsSchemaMigrationReport, error)
+}
+
+// NewBeadsSchemaMigrationCheck returns a beads-schema-migration check backed
+// by read.
+func NewBeadsSchemaMigrationCheck(read func() (BeadsSchemaMigrationReport, error)) *BeadsSchemaMigrationCheck {
+	return &BeadsSchemaMigrationCheck{read: read}
+}
+
+// Name returns the check identifier.
+func (c *BeadsSchemaMigrationCheck) Name() string { return "beads-schema-migration" }
+
+// Run classifies the probe.
+func (c *BeadsSchemaMigrationCheck) Run(_ *CheckContext) *CheckResult {
+	r := &CheckResult{Name: c.Name()}
+	rep, err := c.read()
+	if err != nil {
+		r.Status = StatusWarning
+		r.Message = fmt.Sprintf("could not check beads store schemas: %v", err)
+		return r
+	}
+	if !rep.Probed {
+		r.Status = StatusOK
+		if rep.BDVersion != "" {
+			r.Message = fmt.Sprintf("bd %s: no bd 1.4 schema migration applies", rep.BDVersion)
+		} else {
+			r.Message = "no bd 1.4 schema migration applies"
+		}
+		return r
+	}
+	var pending, ahead, unknown, notChecked, current []BeadsSchemaScope
+	for _, s := range rep.Scopes {
+		switch s.State {
+		case "pending":
+			pending = append(pending, s)
+		case "ahead":
+			ahead = append(ahead, s)
+		case "current":
+			current = append(current, s)
+		case "not_checked":
+			notChecked = append(notChecked, s)
+		default:
+			unknown = append(unknown, s)
+		}
+	}
+	switch {
+	case len(pending) > 0:
+		r.Status = StatusError
+		r.Message = fmt.Sprintf("beads store migration pending: bd %s refuses %s (schema v%d -> v%d) until each is migrated; back up first, the migration is one-way",
+			rep.BDVersion, scopeLabels(pending), pending[0].DBVersion, pending[0].BinaryVersion)
+		r.Details = guidanceLines(rep.Guidance)
+		r.FixHint = strings.Join(guidanceLines(rep.Guidance), "\n      ")
+	case len(ahead) > 0:
+		r.Status = StatusError
+		r.Message = fmt.Sprintf("beads store %s is at schema v%d, newer than bd %s knows (v%d): the store needs bd >= 1.4",
+			scopeLabels(ahead), ahead[0].DBVersion, rep.BDVersion, ahead[0].BinaryVersion)
+		r.Details = guidanceLines(rep.Guidance)
+		r.FixHint = "install a bd 1.4.x release; the migration is one-way, so bd 1.3.x cannot use these stores again"
+	case len(notChecked) > 0:
+		r.Status = StatusWarning
+		r.Message = fmt.Sprintf("bd %s: schema migration not checked for %s: %s; `gc start` checks every store and prints the migration steps if one is pending",
+			rep.BDVersion, scopeLabels(notChecked), notChecked[0].Detail)
+	case len(unknown) > 0:
+		r.Status = StatusWarning
+		r.Message = fmt.Sprintf("bd %s: could not read the schema of %s", rep.BDVersion, scopeLabels(unknown))
+		for _, s := range unknown {
+			r.Details = append(r.Details, fmt.Sprintf("%s: %s", s.Label, s.Detail))
+		}
+	default:
+		r.Status = StatusOK
+		r.Message = fmt.Sprintf("bd %s: all %d beads stores use the bd 1.4 schema (gc uses the bd CLI for them)", rep.BDVersion, len(current))
+	}
+	return r
+}
+
+// CanFix returns false: gc never migrates a beads store.
+func (c *BeadsSchemaMigrationCheck) CanFix() bool { return false }
+
+// Fix is a no-op.
+func (c *BeadsSchemaMigrationCheck) Fix(_ *CheckContext) error { return nil }
+
+// WarmupEligible returns false: the probe runs bd in every scope.
+func (c *BeadsSchemaMigrationCheck) WarmupEligible() bool { return false }
+
+func scopeLabels(scopes []BeadsSchemaScope) string {
+	labels := make([]string, 0, len(scopes))
+	for _, s := range scopes {
+		if s.Label == "city" {
+			labels = append(labels, "city")
+			continue
+		}
+		labels = append(labels, "rig "+s.Label)
+	}
+	return strings.Join(labels, ", ")
+}
+
+func guidanceLines(text string) []string {
+	var out []string
+	for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		out = append(out, strings.TrimRight(line, " "))
+	}
+	return out
+}
