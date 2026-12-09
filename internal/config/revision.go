@@ -51,7 +51,7 @@ func Revision(fs fsys.FS, prov *Provenance, cfg *City, cityRoot string) string {
 		h.Write([]byte{0})    //nolint:errcheck // hash.Write never errors
 	}
 
-	writeRevisionSiteBinding(h, fs, cityRoot)
+	writeRevisionSiteBinding(h, fs, prov, cityRoot)
 
 	// Hash rig pack directory contents (all pack sources).
 	rigs := cfg.Rigs
@@ -220,10 +220,18 @@ func (p *Provenance) recordMissingSourceContents(fs fsys.FS) {
 	}
 }
 
-// writeRevisionSiteBinding hashes .gc/site.toml. An absent file contributes
-// nothing, so cities without a site binding keep their revision.
-func writeRevisionSiteBinding(h hash.Hash, fs fsys.FS, cityRoot string) {
+// writeRevisionSiteBinding hashes the .gc/site.toml content the loader
+// applied, falling back to reading the file for a Provenance the loader did
+// not build. An absent file contributes nothing, so cities without a site
+// binding keep their revision.
+func writeRevisionSiteBinding(h hash.Hash, fs fsys.FS, prov *Provenance, cityRoot string) {
 	path := SiteBindingPath(cityRoot)
+	if prov.siteBinding != nil {
+		if prov.siteBinding.exists {
+			writeRevisionBytes(h, "site-binding:"+path, prov.siteBinding.data)
+		}
+		return
+	}
 	data, err := fs.ReadFile(path)
 	if err != nil {
 		return

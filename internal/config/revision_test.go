@@ -1011,3 +1011,48 @@ func TestRevision_SiteBindingInputs(t *testing.T) {
 		}
 	})
 }
+
+// Revision must hash the site.toml bytes the loader applied, not the file as it
+// stands when Revision runs: a binding written between the load and the hash
+// would otherwise stamp a config that lacks the binding with the revision of
+// one that has it, and the runtime would never reload into the binding.
+func TestRevision_HashesSiteBindingBytesTheLoaderApplied(t *testing.T) {
+	dir := t.TempDir()
+	cityPath := filepath.Join(dir, "city.toml")
+	writeFile(t, dir, "city.toml", "[workspace]\nname = \"test\"\n\n[[rigs]]\nname = \"frontend\"\n")
+	sitePath := filepath.Join(".gc", "site.toml")
+	pathA := filepath.Join(dir, "a")
+	pathB := filepath.Join(dir, "b")
+	writeFile(t, dir, sitePath, "[[rig]]\nname = \"frontend\"\npath = \""+pathA+"\"\n")
+
+	cfgA, provA, err := LoadWithIncludes(fsys.OSFS{}, cityPath)
+	if err != nil {
+		t.Fatalf("loading binding A: %v", err)
+	}
+	revA := Revision(fsys.OSFS{}, provA, cfgA, dir)
+
+	cfgA2, provA2, err := LoadWithIncludes(fsys.OSFS{}, cityPath)
+	if err != nil {
+		t.Fatalf("reloading binding A: %v", err)
+	}
+	if got := cfgA2.Rigs[0].Path; got != pathA {
+		t.Fatalf("second load frontend path = %q, want %q", got, pathA)
+	}
+
+	writeFile(t, dir, sitePath, "[[rig]]\nname = \"frontend\"\npath = \""+pathB+"\"\n")
+
+	if got := Revision(fsys.OSFS{}, provA2, cfgA2, dir); got != revA {
+		t.Fatalf("revision of the binding-A load = %q after site.toml moved to B, want the binding-A revision %q", got, revA)
+	}
+
+	cfgB, provB, err := LoadWithIncludes(fsys.OSFS{}, cityPath)
+	if err != nil {
+		t.Fatalf("loading binding B: %v", err)
+	}
+	if got := cfgB.Rigs[0].Path; got != pathB {
+		t.Fatalf("binding-B load frontend path = %q, want %q", got, pathB)
+	}
+	if revB := Revision(fsys.OSFS{}, provB, cfgB, dir); revB == revA {
+		t.Fatalf("revision of the binding-B load = %q, want it to differ from the binding-A revision", revB)
+	}
+}
