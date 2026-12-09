@@ -56,7 +56,7 @@ var nativeBdMirrorPins = map[nativeBdMirrorPart]string{
 	{"gc-beads-bd.sh", "scope_is_proxied"}:              "8512dfb07563fc3c58b3bdaeb1522fa691e7e59fac97151ac92b8278b11f538d",
 	{"gc-beads-bd.sh", "provider_owned_scope_is_local"}: "694e1518a0438ada4f89815736cfdd9ad4a2672bb9a780d2b066793ea6951e4e",
 	{"gc-beads-bd.sh", "scope_pins_shared_server_off"}:  "d7eedba7eaf43b2d4da5657f3bb46ba4eea51b88d1ec0003f59aeca11e5f01d8",
-	{"gc-beads-bd.sh", "run_provider_owned_bd"}:         "6f3b2caa13a84552e570e3edd995526e9a456f31eedee5bafc7f9acde60a72cb",
+	{"gc-beads-bd.sh", "run_provider_owned_bd"}:         "ae0064247050526b5e48a2d04cdfbe8e9a4fc9b48b30d1ba68667f577fa0d401",
 
 	// R3 recover.
 	{"dolt-fsync-stall.sh", "fsync_stall_env_ms"}:                      "17df755e6da33fb0150c53a594b598970ff4bf06f9a2461ddcd3ac7cdecb0951",
