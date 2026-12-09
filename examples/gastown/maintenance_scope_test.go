@@ -1771,3 +1771,71 @@ func TestJsonlExportHaltKeepsUnvisitedScopes(t *testing.T) {
 		t.Fatalf("scopes = %v, want city exported, rig:api unchanged and no rig:fresh entry", rec.Scopes)
 	}
 }
+
+// AC-7: when the archive cannot stage or commit the run's exports, nothing
+// reached the archive, so the run records no export: the scope_exports record
+// stays exactly as it was, and the run still fails with its usual diagnostic.
+func TestJsonlExportRecordsNothingWhenArchiveWriteFails(t *testing.T) {
+	agedState := `{"scope_exports":{"last_run_at":"` + seededStamp + `","scopes":{"city":{"last_export_at":"` + seededStamp + `"}}}}`
+	requireUnrecorded := func(t *testing.T, statePath string, out []byte, runErr error, diagnostic, archive, prevHead string) {
+		t.Helper()
+		if runErr == nil || !strings.Contains(string(out), diagnostic) {
+			t.Fatalf("run err = %v, want a failed run reporting %q; output:\n%s", runErr, diagnostic, out)
+		}
+		if head := strings.TrimSpace(runGitOut(t, archive, "rev-parse", "HEAD")); head != prevHead {
+			t.Fatalf("HEAD = %s, want unchanged %s", head, prevHead)
+		}
+		_, rec := readJSONLExportState(t, statePath)
+		if rec == nil || rec.LastRunAt != seededStamp || len(rec.Scopes) != 1 || rec.Scopes["city"] != (jsonlScopeExportEntry{LastExportAt: seededStamp}) {
+			t.Fatalf("scope_exports = %+v, want the seeded record unchanged", rec)
+		}
+	}
+
+	for _, tc := range []struct{ failing, diagnostic string }{
+		{"add", "staging archive outputs failed"},
+		{"commit", "archive snapshot commit failed"},
+	} {
+		t.Run("normal "+tc.failing, func(t *testing.T) {
+			f := newScopeFixture(t, `
+  *"SELECT * FROM "*"hq"*".issues"*)
+    printf '{"rows":[{"id":"hq-1","title":"city work","issue_type":"task"}%s]}\n' "${FAKE_EXTRA_ROW:-}"
+    ;;`)
+			f.env["FAKE_RIG_LIST_JSON"] = `{"rigs":[]}`
+			f.env["FAKE_SCOPE_DBS"] = "city=hq"
+			archive := filepath.Join(f.cityDir, "archive")
+			jsonlScopeEnv(t, f, archive)
+			stateDir := t.TempDir()
+			f.env["GC_PACK_STATE_DIR"] = stateDir
+			statePath := filepath.Join(stateDir, "jsonl-export-state.json")
+
+			// A successful run records, so the failing run below has a record
+			// it must leave alone.
+			runScript(t, coreScriptPath("jsonl-export.sh"), f.env)
+			_, rec := readJSONLExportState(t, statePath)
+			requireRecentRun(t, rec)
+			writeJSONLExportState(t, stateDir, agedState)
+			prevHead := strings.TrimSpace(runGitOut(t, archive, "rev-parse", "HEAD"))
+
+			f.env["FAKE_EXTRA_ROW"] = `,{"id":"hq-2","title":"more work","issue_type":"task"}`
+			writeGitSubcommandFailureStub(t, f.binDir, lookPathGit(t), tc.failing)
+			out, runErr := runScriptResult(t, coreScriptPath("jsonl-export.sh"), f.env)
+			requireUnrecorded(t, statePath, out, runErr, tc.diagnostic, archive, prevHead)
+		})
+	}
+
+	t.Run("HALT commit", func(t *testing.T) {
+		cityDir := t.TempDir()
+		binDir := t.TempDir()
+		stateDir := t.TempDir()
+		archive := filepath.Join(cityDir, "archive")
+		prevHead := initSeedArchive(t, archive, 100)
+		writeMultiRecordDoltStub(t, binDir, 10)
+		writeJsonlExportGCStub(t, binDir)
+		writeGitSubcommandFailureStub(t, binDir, lookPathGit(t), "commit")
+		env := jsonlExportEnv(t, cityDir, binDir, stateDir, archive, filepath.Join(t.TempDir(), "gc.log"), filepath.Join(t.TempDir(), "gc-mail.log"))
+		statePath := writeJSONLExportState(t, stateDir, agedState)
+
+		out, runErr := runScriptResult(t, coreScriptPath("jsonl-export.sh"), env)
+		requireUnrecorded(t, statePath, out, runErr, "HALT baseline commit failed", archive, prevHead)
+	})
+}
