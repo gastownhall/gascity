@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -240,12 +241,33 @@ func TestLaunchdPlistEnvironment(t *testing.T) {
 		"binary":    []byte("bplist00\xd1\x01\x02\x03\x04\x00\x00\x08"),
 		"malformed": []byte("<?xml version=\"1.0\"?>\n<plist><dict><key>EnvironmentVariables</key><dict>"),
 		"empty":     nil,
+		"raw &":     supervisorEnvCarryRawAmpersandPlist,
 	} {
-		if env, err := launchdPlistEnvironment(bad); err == nil {
+		env, err := launchdPlistEnvironment(bad)
+		if err == nil {
 			t.Fatalf("%s plist: env = %v, want an error", name, env)
 		}
+		if strings.Contains(err.Error(), "ssw0rd") {
+			t.Fatalf("%s plist: error %q quotes the document", name, err)
+		}
+	}
+	if _, err := launchdPlistEnvironment(supervisorEnvCarryRawAmpersandPlist); err == nil || !strings.Contains(err.Error(), "line 3") {
+		t.Fatalf("raw & plist error = %v, want it to name line 3", err)
 	}
 }
+
+// supervisorEnvCarryRawAmpersandSecret is a credential holding a raw '&',
+// which encoding/xml rejects in an error message that quotes the text after
+// it.
+const supervisorEnvCarryRawAmpersandSecret = "hunter&ssw0rd-6120"
+
+// supervisorEnvCarryRawAmpersandPlist is a hand-edited XML plist whose
+// environment holds supervisorEnvCarryRawAmpersandSecret unescaped, on line 3.
+var supervisorEnvCarryRawAmpersandPlist = []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>EnvironmentVariables</key><dict>
+<key>GC_DOLT_PASSWORD</key><string>` + supervisorEnvCarryRawAmpersandSecret + `</string>
+</dict></dict></plist>
+`)
 
 func TestInstallSupervisorLaunchdReportsRewriteKeyNamesOnly(t *testing.T) {
 	path, _ := supervisorEnvCarryLaunchdFixture(t, 0)
@@ -315,47 +337,65 @@ func TestInstallSupervisorLaunchdWarnsOnDroppedManagedEnv(t *testing.T) {
 }
 
 func TestInstallSupervisorLaunchdRefusesUnparseableExistingPlist(t *testing.T) {
-	binaryPlist := []byte("bplist00\xd1\x01\x02_\x10\x14EnvironmentVariables\xd1\x03\x04XGC_BEADSTfile\x08\x0b")
+	for name, plist := range map[string][]byte{
+		"binary plist":                      []byte("bplist00\xd1\x01\x02_\x10\x14EnvironmentVariables\xd1\x03\x04XGC_BEADSTfile\x08\x0b"),
+		"XML plist with a raw & in a value": supervisorEnvCarryRawAmpersandPlist,
+	} {
+		t.Run(name+" without force", func(t *testing.T) {
+			path, calls := supervisorEnvCarryLaunchdFixture(t, 4242)
+			writeSupervisorEnvCarryFile(t, path, plist)
 
-	t.Run("without force", func(t *testing.T) {
-		path, calls := supervisorEnvCarryLaunchdFixture(t, 4242)
-		writeSupervisorEnvCarryFile(t, path, binaryPlist)
-
-		var stdout, stderr bytes.Buffer
-		if code := installSupervisorLaunchd(supervisorEnvCarryServiceData(), &stdout, &stderr); code == 0 {
-			t.Fatalf("installSupervisorLaunchd code = 0, want non-zero; stderr=%q", stderr.String())
-		}
-		if got := readSupervisorEnvCarryFile(t, path); !bytes.Equal(got, binaryPlist) {
-			t.Fatalf("unparseable plist was overwritten:\n%s", got)
-		}
-		if len(*calls) != 0 {
-			t.Fatalf("launchctl calls = %v, want none when refusing", *calls)
-		}
-		for _, want := range []string{path, "plutil -convert xml1 " + path, "gc supervisor install --force"} {
-			if !strings.Contains(stderr.String(), want) {
-				t.Fatalf("stderr = %q, want it to contain %q", stderr.String(), want)
+			var stdout, stderr bytes.Buffer
+			if code := installSupervisorLaunchd(supervisorEnvCarryServiceData(), &stdout, &stderr); code != supervisorInstallExitEnvUnreadable {
+				t.Fatalf("installSupervisorLaunchd code = %d, want %d (env unreadable); stderr=%q", code, supervisorInstallExitEnvUnreadable, stderr.String())
 			}
-		}
-	})
+			if got := readSupervisorEnvCarryFile(t, path); !bytes.Equal(got, plist) {
+				t.Fatalf("unparseable plist was overwritten:\n%s", got)
+			}
+			if len(*calls) != 0 {
+				t.Fatalf("launchctl calls = %v, want none when refusing", *calls)
+			}
+			for _, want := range []string{path, "plutil -convert xml1 " + path, "gc supervisor install --force"} {
+				if !strings.Contains(stderr.String(), want) {
+					t.Fatalf("stderr = %q, want it to contain %q", stderr.String(), want)
+				}
+			}
+			assertNoSupervisorEnvCarryLeak(t, supervisorEnvCarryRawAmpersandSecret, stdout.String(), stderr.String())
+		})
 
-	t.Run("with force", func(t *testing.T) {
-		path, _ := supervisorEnvCarryLaunchdFixture(t, 0)
-		setSupervisorInstallForceForTest(t, true)
-		writeSupervisorEnvCarryFile(t, path, binaryPlist)
-		data := supervisorEnvCarryServiceData()
+		t.Run(name+" with force", func(t *testing.T) {
+			path, _ := supervisorEnvCarryLaunchdFixture(t, 0)
+			setSupervisorInstallForceForTest(t, true)
+			writeSupervisorEnvCarryFile(t, path, plist)
+			data := supervisorEnvCarryServiceData()
 
-		var stdout, stderr bytes.Buffer
-		if code := installSupervisorLaunchd(data, &stdout, &stderr); code != 0 {
-			t.Fatalf("installSupervisorLaunchd --force code = %d; stderr=%q", code, stderr.String())
+			var stdout, stderr bytes.Buffer
+			if code := installSupervisorLaunchd(data, &stdout, &stderr); code != 0 {
+				t.Fatalf("installSupervisorLaunchd --force code = %d; stderr=%q", code, stderr.String())
+			}
+			got := readSupervisorEnvCarryFile(t, path)
+			if v, _ := launchdPlistEnvValue(got, "GC_HOME"); v != data.GCHome {
+				t.Fatalf("forced plist GC_HOME = %q, want %q:\n%s", v, data.GCHome, got)
+			}
+			if !strings.Contains(stderr.String(), "not kept") || !strings.Contains(stderr.String(), path) {
+				t.Fatalf("stderr = %q, want a warning that the existing env of %s was not kept", stderr.String(), path)
+			}
+			assertNoSupervisorEnvCarryLeak(t, supervisorEnvCarryRawAmpersandSecret, stdout.String(), stderr.String())
+		})
+	}
+}
+
+// assertNoSupervisorEnvCarryLeak fails t when an output of an install
+// contains secret, or the part of it after a '&' that an XML entity error
+// would quote.
+func assertNoSupervisorEnvCarryLeak(t *testing.T, secret string, outputs ...string) {
+	t.Helper()
+	_, tail, _ := strings.Cut(secret, "&")
+	for _, out := range outputs {
+		if strings.Contains(out, secret) || (tail != "" && strings.Contains(out, tail)) {
+			t.Fatalf("output leaks the env value %q: %q", secret, out)
 		}
-		got := readSupervisorEnvCarryFile(t, path)
-		if v, _ := launchdPlistEnvValue(got, "GC_HOME"); v != data.GCHome {
-			t.Fatalf("forced plist GC_HOME = %q, want %q:\n%s", v, data.GCHome, got)
-		}
-		if !strings.Contains(stderr.String(), "not kept") || !strings.Contains(stderr.String(), path) {
-			t.Fatalf("stderr = %q, want a warning that the existing env of %s was not kept", stderr.String(), path)
-		}
-	})
+	}
 }
 
 // supervisorEnvCarrySystemdFixture points HOME and GC_HOME at a temp dir,
@@ -425,12 +465,13 @@ func TestInstallSupervisorSystemdCarriesOperatorEnvironmentLine(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		installed := []byte(strings.Replace(rendered, "\n[Install]", "Environment=\"GC_BEADS=file\n\n[Install]", 1))
+		// A section header systemd cannot parse stops it loading the unit.
+		installed := []byte(strings.Replace(rendered, "\n[Install]", "Environment=GC_BEADS=file\n\n[Install", 1))
 		writeSupervisorEnvCarryFile(t, path, installed)
 
 		var stdout, stderr bytes.Buffer
-		if code := installSupervisorSystemd(data, &stdout, &stderr); code == 0 {
-			t.Fatalf("installSupervisorSystemd code = 0, want non-zero; stderr=%q", stderr.String())
+		if code := installSupervisorSystemd(data, &stdout, &stderr); code != supervisorInstallExitEnvUnreadable {
+			t.Fatalf("installSupervisorSystemd code = %d, want %d (env unreadable); stderr=%q", code, supervisorInstallExitEnvUnreadable, stderr.String())
 		}
 		if got := readSupervisorEnvCarryFile(t, path); !bytes.Equal(got, installed) {
 			t.Fatalf("unit with an unreadable environment was overwritten:\n%s", got)
@@ -438,18 +479,110 @@ func TestInstallSupervisorSystemdCarriesOperatorEnvironmentLine(t *testing.T) {
 		if len(*calls) != 0 {
 			t.Fatalf("systemctl calls = %v, want none when refusing", *calls)
 		}
-		if !strings.Contains(stderr.String(), path) || !strings.Contains(stderr.String(), "--force") {
-			t.Fatalf("stderr = %q, want the unit path and the --force remedy", stderr.String())
+		for _, want := range []string{path, "invalid section header", "--force"} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Fatalf("stderr = %q, want it to contain %q", stderr.String(), want)
+			}
+		}
+	})
+
+	t.Run("single-quoted values keep what systemd decodes", func(t *testing.T) {
+		path, _ := supervisorEnvCarrySystemdFixture(t, false)
+		data := supervisorEnvCarryServiceData()
+		rendered, err := renderSupervisorTemplate(supervisorSystemdTemplate, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		installed := strings.Replace(rendered, "\n[Install]", `Environment='MY_OPT_IN=two\swords' 'QUOTED=it\'s' 'TABBED=a\tb'`+"\n\n[Install]", 1)
+		writeSupervisorEnvCarryFile(t, path, []byte(installed))
+
+		var stdout, stderr bytes.Buffer
+		if code := installSupervisorSystemd(data, &stdout, &stderr); code != 0 {
+			t.Fatalf("installSupervisorSystemd code = %d; stderr=%q", code, stderr.String())
+		}
+		got := string(readSupervisorEnvCarryFile(t, path))
+		for _, want := range []string{
+			"\nEnvironment=MY_OPT_IN=\"two words\"\n",
+			"\nEnvironment=QUOTED=\"it's\"\n",
+			"\nEnvironment=TABBED=\"a\\tb\"\n",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("regenerated unit lacks %q:\n%s", want, got)
+			}
+		}
+		if !strings.Contains(stderr.String(), "env kept from the existing file (not managed by gc): MY_OPT_IN, QUOTED, TABBED") {
+			t.Fatalf("stderr = %q, want the three kept keys named", stderr.String())
+		}
+	})
+
+	t.Run("continued Environment= line survives regeneration", func(t *testing.T) {
+		path, _ := supervisorEnvCarrySystemdFixture(t, false)
+		data := supervisorEnvCarryServiceData()
+		rendered, err := renderSupervisorTemplate(supervisorSystemdTemplate, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		installed := strings.Replace(rendered, "\n[Install]", "Environment=GC_BEADS=file \\\n# an operator note\n    MY_OPT_IN=value\n\n[Install]", 1)
+		writeSupervisorEnvCarryFile(t, path, []byte(installed))
+
+		var stdout, stderr bytes.Buffer
+		if code := installSupervisorSystemd(data, &stdout, &stderr); code != 0 {
+			t.Fatalf("installSupervisorSystemd code = %d; stderr=%q", code, stderr.String())
+		}
+		got := string(readSupervisorEnvCarryFile(t, path))
+		for _, want := range []string{"\nEnvironment=GC_BEADS=\"file\"\n", "\nEnvironment=MY_OPT_IN=\"value\"\n"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("regenerated unit lacks %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("assignments systemd ignores are dropped and named by position", func(t *testing.T) {
+		path, calls := supervisorEnvCarrySystemdFixture(t, false)
+		data := supervisorEnvCarryServiceData()
+		rendered, err := renderSupervisorTemplate(supervisorSystemdTemplate, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const secret = "dolt-secret-6120"
+		installed := strings.Replace(rendered, "\n[Install]", "Environment=GC_BEADS=file "+secret+" \"MY_TOKEN="+secret+"\n\n[Install]", 1)
+		writeSupervisorEnvCarryFile(t, path, []byte(installed))
+		at := strings.Index(installed, "Environment=GC_BEADS=")
+		if at < 0 {
+			t.Fatalf("fixture lacks the hand-added line:\n%s", installed)
+		}
+		lineNo := strings.Count(installed[:at], "\n") + 1
+
+		var stdout, stderr bytes.Buffer
+		if code := installSupervisorSystemd(data, &stdout, &stderr); code != 0 {
+			t.Fatalf("installSupervisorSystemd code = %d; stderr=%q", code, stderr.String())
+		}
+		got := string(readSupervisorEnvCarryFile(t, path))
+		if !strings.Contains(got, "\nEnvironment=GC_BEADS=\"file\"\n") || strings.Contains(got, secret) {
+			t.Fatalf("regenerated unit = %s; want GC_BEADS kept and the ignored assignments dropped", got)
+		}
+		for _, want := range []string{
+			fmt.Sprintf("line %d, assignment 2: no KEY=", lineNo),
+			fmt.Sprintf("line %d, assignment 3 and the rest of the line: unbalanced double quote", lineNo),
+		} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Fatalf("stderr = %q, want it to contain %q", stderr.String(), want)
+			}
+		}
+		assertNoSupervisorEnvCarryLeak(t, secret, stdout.String(), stderr.String())
+		if !strings.Contains(strings.Join(*calls, "\n"), "--user start ") {
+			t.Fatalf("systemctl calls = %v, want the install to go ahead and start the service", *calls)
 		}
 	})
 }
 
 func TestSystemdUnitEnvironment(t *testing.T) {
 	tests := []struct {
-		name    string
-		unit    string
-		want    map[string]string
-		wantErr string
+		name        string
+		unit        string
+		want        map[string]string
+		wantIgnored []string
+		wantErr     string
 	}{
 		{
 			name: "gc's own quoted form round-trips",
@@ -472,9 +605,9 @@ func TestSystemdUnitEnvironment(t *testing.T) {
 			want: map[string]string{"GC_BEADS": "file", "X": "y z"},
 		},
 		{
-			name: "single quotes keep backslashes",
-			unit: "[Service]\nEnvironment='A=\\n'\n",
-			want: map[string]string{"A": "\\n"},
+			name: "single quotes decode escapes as double quotes do",
+			unit: "[Service]\nEnvironment='A=\\n' 'B=two\\swords' 'C=it\\'s' 'D=a\\tb' 'E=\"\\x41\"'\n",
+			want: map[string]string{"A": "\n", "B": "two words", "C": "it's", "D": "a\tb", "E": "\"A\""},
 		},
 		{
 			name: "last assignment wins across lines",
@@ -506,14 +639,88 @@ func TestSystemdUnitEnvironment(t *testing.T) {
 			unit: "[Service]\nEnvironment=A=\n",
 			want: map[string]string{"A": ""},
 		},
-		{name: "unbalanced double quote", unit: "[Service]\nEnvironment=\"A=1\n", wantErr: "unbalanced double quote"},
-		{name: "unbalanced single quote", unit: "[Service]\nEnvironment='A=1\n", wantErr: "unbalanced single quote"},
-		{name: "word without KEY=", unit: "[Service]\nEnvironment=A=1 lonely\n", wantErr: "has no KEY="},
-		{name: "bad escape", unit: "[Service]\nEnvironment=\"A=\\q\"\n", wantErr: "invalid escape"},
+		{
+			name: "continued assignment list",
+			unit: "[Service]\nEnvironment=GC_BEADS=file \\\n    MY_OPT_IN=value\nEnvironment=C=3\n",
+			want: map[string]string{"GC_BEADS": "file", "MY_OPT_IN": "value", "C": "3"},
+		},
+		{
+			name: "continued quoted value joins with a space",
+			unit: "[Service]\nEnvironment=\"A=one \\\ntwo\"\n",
+			want: map[string]string{"A": "one  two"},
+		},
+		{
+			name: "comment lines inside a continuation are skipped",
+			unit: "[Service]\nEnvironment=A=1 \\\n# B=commented\n  ; C=commented\n  D=4\n",
+			want: map[string]string{"A": "1", "D": "4"},
+		},
+		{
+			name: "an empty line ends a continuation",
+			unit: "[Service]\nEnvironment=A=1 \\\n\nB=2\n",
+			want: map[string]string{"A": "1"},
+		},
+		{
+			name: "an escaped backslash at the end does not continue the line",
+			unit: "[Service]\nEnvironment=A=x\\\\\nEnvironment=B=2\n",
+			want: map[string]string{"A": "x\\", "B": "2"},
+		},
+		{
+			name: "a continuation at the end of the file",
+			unit: "[Service]\nEnvironment=A=1 \\",
+			want: map[string]string{"A": "1"},
+		},
+		{
+			name: "CRLF line endings",
+			unit: "[Service]\r\nEnvironment=A=1 \\\r\n B=2\r\n",
+			want: map[string]string{"A": "1", "B": "2"},
+		},
+		{
+			name:        "a word without KEY= is ignored, the rest of the line kept",
+			unit:        "[Service]\nEnvironment=A=1 lonely =x C=3\nEnvironment=\"\"\n",
+			want:        map[string]string{"A": "1", "C": "3"},
+			wantIgnored: []string{"line 2, assignment 2: no KEY=", "line 2, assignment 3: no KEY=", "line 3, assignment 1: no KEY="},
+		},
+		{
+			name:        "an unbalanced double quote ignores the rest of the line",
+			unit:        "[Service]\nEnvironment=A=1 \"B=2 C=3\nEnvironment=D=4\n",
+			want:        map[string]string{"A": "1", "D": "4"},
+			wantIgnored: []string{"line 2, assignment 2 and the rest of the line: unbalanced double quote"},
+		},
+		{
+			name:        "an unbalanced single quote",
+			unit:        "[Service]\nEnvironment='A=1\n",
+			want:        map[string]string{},
+			wantIgnored: []string{"line 2, assignment 1 and the rest of the line: unbalanced single quote"},
+		},
+		{
+			name:        "a bad escape inside single quotes",
+			unit:        "[Service]\nEnvironment='A=\\q' B=2\n",
+			want:        map[string]string{},
+			wantIgnored: []string{"line 2, assignment 1 and the rest of the line: invalid escape sequence"},
+		},
+		{
+			name:        "a NUL escape",
+			unit:        "[Service]\nEnvironment=\"A=\\x00\" B=2\n",
+			want:        map[string]string{},
+			wantIgnored: []string{"line 2, assignment 1 and the rest of the line: invalid escape sequence"},
+		},
+		{
+			name:        "a backslash before a blank is a trailing backslash, not a continuation",
+			unit:        "[Service]\nEnvironment=A=1 \\ \nB=2\n",
+			want:        map[string]string{"A": "1"},
+			wantIgnored: []string{"line 2, assignment 2 and the rest of the line: trailing backslash"},
+		},
+		{
+			name:        "a continued line is numbered by its first line",
+			unit:        "[Service]\n\nEnvironment=A=1 \\\n  lonely\n",
+			want:        map[string]string{"A": "1"},
+			wantIgnored: []string{"line 3, assignment 2: no KEY="},
+		},
+		{name: "invalid section header", unit: "[Service]\nEnvironment=A=1\n[Install\n", wantErr: "line 3: invalid section header"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := systemdUnitEnvironment([]byte(tt.unit))
+			got, ignored, err := systemdUnitEnvironment([]byte(tt.unit))
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("err = %v, want it to contain %q (env %v)", err, tt.wantErr, got)
@@ -526,6 +733,9 @@ func TestSystemdUnitEnvironment(t *testing.T) {
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("env = %q, want %q", got, tt.want)
 			}
+			if !reflect.DeepEqual(ignored, tt.wantIgnored) {
+				t.Fatalf("ignored = %q, want %q", ignored, tt.wantIgnored)
+			}
 		})
 	}
 
@@ -536,9 +746,9 @@ func TestSystemdUnitEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env, err := systemdUnitEnvironment([]byte(rendered))
-	if err != nil {
-		t.Fatalf("rendered unit: %v", err)
+	env, ignored, err := systemdUnitEnvironment([]byte(rendered))
+	if err != nil || len(ignored) != 0 {
+		t.Fatalf("rendered unit: ignored %q, err %v", ignored, err)
 	}
 	want := map[string]string{
 		"GC_HOME":                             data.GCHome,
@@ -560,12 +770,15 @@ func TestInstallSupervisorSystemdRefusesUnparseableExistingUnit(t *testing.T) {
 		t.Fatal(err)
 	}
 	const secret = "dolt-secret-6120"
-	handEdited := []byte(strings.Replace(rendered, "\n[Install]", "Environment=\"GC_DOLT_PASSWORD="+secret+"\n\n[Install]", 1))
+	// An assignment systemd ignores (the unbalanced quote) holding a
+	// credential, and a section header systemd cannot parse, which stops it
+	// loading the unit.
+	handEdited := []byte(strings.Replace(rendered, "\n[Install]", "Environment=\"GC_DOLT_PASSWORD="+secret+"\n\n[Install", 1))
 	writeSupervisorEnvCarryFile(t, path, handEdited)
 
 	var stdout, stderr bytes.Buffer
-	if code := installSupervisorSystemd(data, &stdout, &stderr); code != 1 {
-		t.Fatalf("installSupervisorSystemd code = %d, want 1; stderr=%q", code, stderr.String())
+	if code := installSupervisorSystemd(data, &stdout, &stderr); code != supervisorInstallExitEnvUnreadable {
+		t.Fatalf("installSupervisorSystemd code = %d, want %d (env unreadable); stderr=%q", code, supervisorInstallExitEnvUnreadable, stderr.String())
 	}
 	if got := readSupervisorEnvCarryFile(t, path); !bytes.Equal(got, handEdited) {
 		t.Fatalf("refused install rewrote the unparseable unit:\n got: %q\nwant: %q", got, handEdited)
@@ -573,12 +786,42 @@ func TestInstallSupervisorSystemdRefusesUnparseableExistingUnit(t *testing.T) {
 	if len(*calls) != 0 {
 		t.Fatalf("systemctl calls = %v, want none when the existing unit is refused", *calls)
 	}
-	for _, want := range []string{path, "gc supervisor install --force"} {
+	for _, want := range []string{path, "invalid section header", "gc supervisor install --force"} {
 		if !strings.Contains(stderr.String(), want) {
 			t.Fatalf("stderr = %q, want it to name %q", stderr.String(), want)
 		}
 	}
-	if strings.Contains(stderr.String(), secret) || strings.Contains(stdout.String(), secret) {
-		t.Fatalf("refusal leaked the unreadable line's value; stdout=%q stderr=%q", stdout.String(), stderr.String())
+	assertNoSupervisorEnvCarryLeak(t, secret, stdout.String(), stderr.String())
+}
+
+// ensureSupervisorRunning's install leg needs the real HOME, where the
+// service file would be the operator's own, so this drives the two legs it
+// chains. An install that refuses to overwrite an existing service file whose
+// environment it cannot read returns supervisorInstallExitEnvUnreadable (the
+// refusal tests above pin that), and ensureSupervisorRunning then starts no
+// supervisor outside the service, which would run without that environment
+// and with this shell's whole environment instead (#6966). Such a start is
+// observable here without forking: under this test's overridden HOME it
+// stops at its HOME guard and says so, as the control case shows.
+func TestEnsureSupervisorRunningStartsNoBareSupervisorOverAnUnreadableServiceEnv(t *testing.T) {
+	requireHomeOverrideGuard(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GC_HOME", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv(supervisorIsolatedHomeEnv, "")
+	t.Setenv(supervisorSystemdUnitEnv, "")
+
+	var stdout, stderr bytes.Buffer
+	if code := supervisorInstallFallback(supervisorInstallExitEnvUnreadable, &stdout, &stderr); code != 1 {
+		t.Fatalf("fallback after an env-unreadable refusal = %d, want 1; stderr=%q", code, stderr.String())
+	}
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("fallback after an env-unreadable refusal tried to start a supervisor; stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := supervisorInstallFallback(1, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "gc supervisor start:") {
+		t.Fatalf("fallback after another install failure = %d, stderr=%q; want the start outside the service, stopped by the HOME guard", code, stderr.String())
 	}
 }
