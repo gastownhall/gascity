@@ -7,23 +7,21 @@ package main
 // MemStore carries "blocked" verbatim. Held by a dead seat, such a claim stayed
 // assigned to that seat for good.
 //
-// The release paths whose policy admits blocked work (releasePolicy.blocked)
-// list each identity's claims on every leg live with no status, keep the
-// store-blocked ones, and give each back under the path's usual guards in one
-// write fenced on the raw blocked status and the old holder. The write carries
-// no status: the claim stays blocked, with its hold, deferral, dependencies,
-// notes and routing, and only its holder and session ties are cleared.
+// The release paths whose holder is gone and whose policy admits blocked work
+// (releasePolicy.blocked) read those claims apart, at the close-time
+// re-read's cost (blockedSeatWork), or take them from the tick's census (the
+// dead-assignee sweep, the legacy confirmed-orphan release), and give each
+// back under the path's usual guards in one write fenced on the raw blocked
+// status and the old holder. The write carries no status: the claim stays
+// blocked, with its hold, deferral, dependencies, notes and routing, and only
+// its holder and session ties are cleared.
 
 import (
 	"errors"
 	"fmt"
-	"log"
 	"strings"
-	"sync"
 
 	"github.com/gastownhall/gascity/internal/beads"
-	"github.com/gastownhall/gascity/internal/mail/beadmail"
-	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
 // storeStatusBlocked is the raw status a store records for blocked work.
@@ -55,69 +53,6 @@ func (p releasePolicy) admits(b beads.Bead) bool {
 		}
 	}
 	return false
-}
-
-// storeBlocked lists the store-blocked claims scope's identities hold on
-// every leg sw reads: one live list per leg and identity, both tiers, with no
-// status. Session, repairable-session and mail rows are not claims. A list
-// that fails contributes no rows and its error; an empty identity is never
-// listed.
-func (sw *SeatWork) storeBlocked(scope workScope) ([]seatWorkHit, error) {
-	if err := sw.Legs().unusable(); err != nil {
-		return nil, err
-	}
-	sw.once.Do(sw.load)
-	var ids []string
-	seenID := make(map[string]bool)
-	for _, id := range scope.scopeIDs() {
-		if id = strings.TrimSpace(id); id != "" && !seenID[id] {
-			seenID[id] = true
-			ids = append(ids, id)
-		}
-	}
-	var lists []seatWorkList
-	for leg := range sw.read {
-		for _, id := range ids {
-			lists = append(lists, seatWorkList{leg: leg, q: beads.ListQuery{Assignee: id, TierMode: beads.TierBoth, Live: true}})
-		}
-	}
-	rows := make([][]beads.Bead, len(lists))
-	errs := make([]error, len(lists))
-	var wg sync.WaitGroup
-	for i, l := range lists {
-		wg.Add(1)
-		go func(i int, l seatWorkList) {
-			defer wg.Done()
-			defer recoverLeg(&errs[i], "blocked seat work leg", log.Writer())
-			rows[i], errs[i] = sw.read[l.leg].store.List(l.q)
-		}(i, l)
-	}
-	wg.Wait()
-	type legBead struct {
-		leg int
-		id  string
-	}
-	seen := make(map[legBead]bool)
-	var hits []seatWorkHit
-	var err error
-	for i, l := range lists {
-		if errs[i] != nil {
-			err = errors.Join(err, fmt.Errorf("listing blocked work held by %q: %w", l.q.Assignee, errs[i]))
-			continue
-		}
-		for _, b := range rows[i] {
-			key := legBead{l.leg, b.ID}
-			if !storeBlocked(b) || strings.TrimSpace(b.Assignee) != l.q.Assignee || seen[key] {
-				continue
-			}
-			if sessionpkg.IsSessionBeadOrRepairable(b) || beadmail.IsMessageBead(b) {
-				continue
-			}
-			seen[key] = true
-			hits = append(hits, seatWorkHit{store: sw.read[l.leg].store, bead: b})
-		}
-	}
-	return hits, err
 }
 
 // releaseServedStoreBlocked is releaseServed for a store-blocked claim. A

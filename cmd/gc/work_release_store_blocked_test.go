@@ -1,15 +1,21 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"io"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 )
 
 // A store-blocked claim is one whose backing store records it blocked: bd
@@ -75,7 +81,9 @@ func assertBlockedReleaseWrite(t *testing.T, ledger *bdGuardLedger, deferUntil *
 
 // AC-1: the close cascade, through bd and through the production cache over
 // bd, releases a claim bd records blocked in one guarded write that keeps it
-// blocked.
+// blocked. The cached leg is a controller's once its full prime landed: the
+// blocked read answers from the cache and lists no bd live; an uncached bd
+// leg (a one-shot command's) is listed live, per identity, with no status.
 func TestReleaseClaimsStoreBlockedCachedBdCascade(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -87,12 +95,20 @@ func TestReleaseClaimsStoreBlockedCachedBdCascade(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			later := time.Now().UTC().Add(6 * time.Hour).Truncate(time.Second)
 			ledger := blockedLedger(&later)
+			// A bd that predates the ready projection: the full prime keeps
+			// every row and leaves only readiness to live reads.
+			ledger.version = "1.0.0"
 			var store beads.Store = beads.NewBdStoreWithPrefix(t.TempDir(), ledger.run, "bd")
 			if tc.cache {
-				store = beads.NewCachingStoreForTest(store, nil)
+				cache := beads.NewCachingStoreForTest(store, nil)
+				if err := cache.Prime(context.Background()); err != nil {
+					t.Fatalf("prime: %v", err)
+				}
+				store = cache
 			}
 			scope, seat := blockedScope()
 			legs := testWorkLegs("", servingCity("worker"), store, nil)
+			primed := len(ledger.listed())
 
 			out, err := ReleaseClaims(seatWorkFor(legs, scope), scope, seat, releaseCloseCascade, ReleaseOpts{Late: true})
 			if err != nil {
@@ -102,18 +118,29 @@ func TestReleaseClaimsStoreBlockedCachedBdCascade(t *testing.T) {
 				t.Fatalf("released %v (kept %v, failed %v, why %v), want the blocked claim", out.Released, out.Kept, out.Failed, out.Why)
 			}
 			assertBlockedReleaseWrite(t, ledger, &later)
+			statusFree := slices.DeleteFunc(ledger.listed()[primed:], listsStatus)
+			if tc.cache && len(statusFree) != 0 {
+				t.Fatalf("bd lists %v: the cached leg's blocked read listed bd live", statusFree)
+			}
+			if !tc.cache && (len(statusFree) != 1 || !slices.Contains(statusFree[0], "--assignee="+blockedHolder)) {
+				t.Fatalf("bd lists with no status %v, want one live list of the holder", statusFree)
+			}
 		})
 	}
 }
 
 // AC-1: every enabled policy releases a verbatim-blocked claim of a dead
-// holder, keeping it blocked; the disabled ones leave it assigned.
+// holder, keeping it blocked; the disabled ones leave it assigned, unread.
+// The killed seat and the stranded repair are disabled: inside a tick they
+// release from the tick's read alone, and the close a seat ends in runs the
+// cascade, which gives the claim back.
 func TestReleaseClaimsStoreBlockedPolicies(t *testing.T) {
 	for why, enabled := range map[releaseWhy]bool{
-		releaseKilledSeat:     true,
 		releaseCloseCascade:   true,
-		releaseStrandedRepair: true,
 		releaseRetired:        true,
+		releaseOrphan:         true,
+		releaseKilledSeat:     false,
+		releaseStrandedRepair: false,
 		releaseDrainAck:       false,
 	} {
 		store := fencedMemStore(t)
@@ -133,8 +160,8 @@ func TestReleaseClaimsStoreBlockedPolicies(t *testing.T) {
 		if enabled && (len(out.Released) != 1 || got.Assignee != "") {
 			t.Errorf("policy %d: released %d, assignee %q; want the blocked claim released", why, len(out.Released), got.Assignee)
 		}
-		if !enabled && (len(out.Released) != 0 || got.Assignee != blockedHolder) {
-			t.Errorf("policy %d: released %d, assignee %q; want the blocked claim kept", why, len(out.Released), got.Assignee)
+		if !enabled && (len(out.Released)+len(out.Kept)+len(out.Failed) != 0 || got.Assignee != blockedHolder) {
+			t.Errorf("policy %d: outcome %+v, assignee %q; want the blocked claim left unread with its holder", why, out, got.Assignee)
 		}
 	}
 }
@@ -142,7 +169,9 @@ func TestReleaseClaimsStoreBlockedPolicies(t *testing.T) {
 // AC-2: the dead-assignee sweep releases a claim bd records blocked, which the
 // census reads folded to open: its live verification reads the owning store's
 // raw status, its write is guarded on it, and a repeated sweep over the same
-// stale census row writes nothing more.
+// stale census row writes nothing more. Its stderr line and its
+// bead.dead_assignee_reopened event say the claim stays blocked, never that
+// it was reopened for the pool.
 func TestOrphanSweepStoreBlockedUsesOwningLeg(t *testing.T) {
 	t.Run("bd folded", func(t *testing.T) {
 		ledger := blockedLedger(nil)
@@ -154,10 +183,12 @@ func TestOrphanSweepStoreBlockedUsesOwningLeg(t *testing.T) {
 		if wb.Status != "open" || wb.SourceStatus != "blocked" {
 			t.Fatalf("census row status %q source %q, want bd's blocked folded to open", wb.Status, wb.SourceStatus)
 		}
-		if released := sweepOrphanedPoolRow(store, wb); len(released) != 1 {
+		released := sweepOrphanedPoolRow(store, wb)
+		if len(released) != 1 {
 			t.Fatalf("released = %v, want the blocked claim of the dead holder; bd updates %v", released, ledger.updates)
 		}
 		assertBlockedReleaseWrite(t, ledger, nil)
+		assertBlockedOrphanReleaseSaysSo(t, wb, released[0])
 		if released := sweepOrphanedPoolRow(store, wb); len(released) != 0 {
 			t.Fatalf("repeat sweep released %v, want nothing once ownership is cleared", released)
 		}
@@ -168,9 +199,11 @@ func TestOrphanSweepStoreBlockedUsesOwningLeg(t *testing.T) {
 	t.Run("verbatim", func(t *testing.T) {
 		store := fencedMemStore(t)
 		wb := createWork(t, store, "blocked", blockedHolder, routedToWorker())
-		if released := sweepOrphanedPoolRow(store, wb); len(released) != 1 {
+		released := sweepOrphanedPoolRow(store, wb)
+		if len(released) != 1 {
 			t.Fatalf("released = %v, want the verbatim-blocked claim", released)
 		}
+		assertBlockedOrphanReleaseSaysSo(t, wb, released[0])
 		got, err := store.Get(wb.ID)
 		if err != nil {
 			t.Fatal(err)
@@ -184,22 +217,55 @@ func TestOrphanSweepStoreBlockedUsesOwningLeg(t *testing.T) {
 	})
 }
 
-// listRecordingStore records every List query it serves.
+// assertBlockedOrphanReleaseSaysSo checks the operator signals of r, the
+// orphan release of the store-blocked census row wb: the stderr line and the
+// bead.dead_assignee_reopened message say only its dead assignee was cleared
+// and that it stays blocked.
+func assertBlockedOrphanReleaseSaysSo(t *testing.T, wb beads.Bead, r releasedPoolAssignment) {
+	t.Helper()
+	if !r.Blocked {
+		t.Fatalf("released %+v, want it marked blocked", r)
+	}
+	if line, want := releasedOrphanedPoolWorkLine(r), "released orphaned pool work: "+wb.ID+" (assignee cleared; it stays blocked until its hold is lifted)"; line != want {
+		t.Errorf("stderr line = %q, want %q", line, want)
+	}
+	rec := events.NewFake()
+	emitDeadAssigneeReopenedEvents(rec, []beads.Bead{wb}, []releasedPoolAssignment{r}, time.Now())
+	want := "released blocked work " + wb.ID + " assigned to dead session " + blockedHolder +
+		" (route worker); assignee cleared, and it stays blocked until its hold is lifted"
+	if len(rec.Events) != 1 || rec.Events[0].Type != events.BeadDeadAssigneeReopened || rec.Events[0].Message != want {
+		t.Fatalf("events = %+v, want one %s saying %q", rec.Events, events.BeadDeadAssigneeReopened, want)
+	}
+}
+
+// listRecordingStore records every List query it serves. A SeatWork lists
+// its legs concurrently, so the record is guarded; the lists themselves still
+// run at once.
 type listRecordingStore struct {
 	*beads.MemStore
+	mu      sync.Mutex
 	queries []beads.ListQuery
 }
 
 func (s *listRecordingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.mu.Lock()
 	s.queries = append(s.queries, q)
+	s.mu.Unlock()
 	return s.MemStore.List(q)
 }
 
+// recorded is a copy of the queries served so far.
+func (s *listRecordingStore) recorded() []beads.ListQuery {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.queries)
+}
+
 // statusFreeLists counts the assignee lists with no status filter: the
-// blocked discovery's shape.
+// blocked read's shape.
 func (s *listRecordingStore) statusFreeLists() int {
 	n := 0
-	for _, q := range s.queries {
+	for _, q := range s.recorded() {
 		if q.Assignee != "" && q.Status == "" {
 			n++
 		}
@@ -208,7 +274,7 @@ func (s *listRecordingStore) statusFreeLists() int {
 }
 
 // AC-3: drain-ack keeps a blocked continuation claim and issues no blocked
-// discovery list.
+// read.
 func TestDrainAckKeepsStoreBlockedContinuation(t *testing.T) {
 	store := &listRecordingStore{MemStore: beads.NewMemStore()}
 	blocked := createWork(t, store.MemStore, "blocked", "worker-1", routedToWorker())
@@ -223,7 +289,7 @@ func TestDrainAckKeepsStoreBlockedContinuation(t *testing.T) {
 		t.Fatalf("unstarted in_progress claim status=%q assignee=%q, want it released", status, assignee)
 	}
 	if n := store.statusFreeLists(); n != 0 {
-		t.Fatalf("drain-ack issued %d blocked-discovery list(s): %+v", n, store.queries)
+		t.Fatalf("drain-ack issued %d blocked-read list(s): %+v", n, store.recorded())
 	}
 }
 
@@ -257,22 +323,26 @@ func TestWorkLadderAndStalledStopKeepStoreBlockedContinuation(t *testing.T) {
 	}
 }
 
-// AC-4: a blocked claim takes each enabled path's existing keeps: the killed
-// seat's started-work keep, the unserved-route keep, and the stranded
-// repair's detached hold, which keeps the repair from closing past it.
+// AC-4: a blocked claim takes each enabled path's existing keeps: the
+// unserved-route keep and the orphan release's detached hold. The killed
+// seat's started-work keep and the stranded repair's detached hold never
+// meet one: those paths leave a blocked claim to the cascade of the close
+// they end in, so it neither keeps the killed seat's open claims nor holds
+// the repair's close.
 func TestStoreBlockedReleaseKeepsProtectedClaims(t *testing.T) {
 	scope, seat := blockedScope()
-	t.Run("killed seat keeps everything beside started work", func(t *testing.T) {
+	t.Run("killed seat gives back its open claim and leaves the blocked one", func(t *testing.T) {
 		store := fencedMemStore(t)
 		blocked := createWork(t, store, "blocked", blockedHolder, routedToWorker())
-		createWork(t, store, "in_progress", blockedHolder, routedToWorker())
+		open := createWork(t, store, "open", blockedHolder, routedToWorker())
 		out, err := ReleaseClaims(seatWorkFor(testWorkLegs("", servingCity("worker"), store, nil), scope), scope, seat, releaseKilledSeat, ReleaseOpts{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if out.Why[blocked.ID] != keptStarted || len(out.Released) != 0 {
-			t.Fatalf("why %v released %d, want the blocked claim kept with the started one", out.Why, len(out.Released))
+		if len(out.Released) != 1 || out.Released[0].bead.ID != open.ID || out.Why[blocked.ID] != "" {
+			t.Fatalf("released %v why %v, want the open claim released and the blocked one unread", out.Released, out.Why)
 		}
+		assertWork(t, store, open.ID, "open", "")
 		assertWork(t, store, blocked.ID, "blocked", blockedHolder)
 	})
 	t.Run("unserved route", func(t *testing.T) {
@@ -287,9 +357,23 @@ func TestStoreBlockedReleaseKeepsProtectedClaims(t *testing.T) {
 		}
 		assertWork(t, store, blocked.ID, "blocked", blockedHolder)
 	})
-	t.Run("stranded repair holds a detached claim", func(t *testing.T) {
+	t.Run("orphan release holds a detached claim", func(t *testing.T) {
 		resetDetachedProbeHoldLogForTest()
 		t.Cleanup(resetDetachedProbeHoldLogForTest)
+		store := fencedMemStore(t)
+		meta := routedToWorker()
+		meta[detachedProbeMetadataKey] = "tmux:" + filepath.Join(t.TempDir(), "gone") + ":soak-loop"
+		blocked := createWork(t, store, "blocked", blockedHolder, meta)
+		out, err := ReleaseClaims(seatWorkFor(testWorkLegs("", servingCity("worker"), store, nil), scope), scope, seat, releaseOrphan, ReleaseOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.HeldDetached() != 1 || len(out.Released) != 0 {
+			t.Fatalf("held %d released %d (why %v), want the detached blocked claim held", out.HeldDetached(), len(out.Released), out.Why)
+		}
+		assertWork(t, store, blocked.ID, "blocked", blockedHolder)
+	})
+	t.Run("stranded repair leaves a detached blocked claim to its close", func(t *testing.T) {
 		store := fencedMemStore(t)
 		meta := routedToWorker()
 		meta[detachedProbeMetadataKey] = "tmux:" + filepath.Join(t.TempDir(), "gone") + ":soak-loop"
@@ -298,8 +382,8 @@ func TestStoreBlockedReleaseKeepsProtectedClaims(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if out.HeldDetached() != 1 || len(out.Released) != 0 {
-			t.Fatalf("held %d released %d (why %v), want the detached blocked claim held", out.HeldDetached(), len(out.Released), out.Why)
+		if out.HeldDetached() != 0 || len(out.Released)+len(out.Kept)+len(out.Failed) != 0 {
+			t.Fatalf("outcome %+v, want the blocked claim unread: nothing to hold the repair's close", out)
 		}
 		assertWork(t, store, blocked.ID, "blocked", blockedHolder)
 	})
@@ -480,5 +564,271 @@ func TestReleaseBlockedWorkPreservesSchedulingState(t *testing.T) {
 	if routed.Assignee != "" || routed.Status != "blocked" || routed.Metadata[beadmeta.RunTargetMetadataKey] != "repo/worker" {
 		t.Fatalf("routeless claim: status=%q assignee=%q run_target=%q; want released blocked into the seat's route repo/worker",
 			routed.Status, routed.Assignee, routed.Metadata[beadmeta.RunTargetMetadataKey])
+	}
+}
+
+// bdGuardSeat creates a live-looking session bead in sessions, the seat a
+// ledger's row is assigned to.
+func bdGuardSeat(t *testing.T, sessions beads.Store) beads.Bead {
+	t.Helper()
+	seat, err := sessions.Create(beads.Bead{
+		Title:    "worker",
+		Type:     sessionBeadType,
+		Labels:   []string{sessionBeadLabel},
+		Metadata: map[string]string{"session_name": "worker-1", "template": "worker", "state": "active"},
+	})
+	if err != nil {
+		t.Fatalf("create session bead: %v", err)
+	}
+	return seat
+}
+
+// A bd-backed leg with a cache answers the cascade's blocked read from that
+// cache alone (mc-3ixn3.16). When the cache cannot answer not-closed (never
+// primed, or primed in part: PrimeActive, as a controller's cache is until
+// its full prime lands, lists bd's raw open and in_progress, which leave the
+// blocked claim out), the read lists no bd live, and the release log names
+// the leg it left unread rather than missing the claim in silence. The claim
+// stays assigned for a later read.
+func TestCloseCascadeReportsBlockedClaimsItCannotReadOnABdLeg(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		prime func(*beads.CachingStore) error
+	}{
+		{name: "never primed", prime: func(*beads.CachingStore) error { return nil }},
+		{name: "primed in part", prime: (*beads.CachingStore).PrimeActive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sessions := beads.NewMemStore()
+			seat := bdGuardSeat(t, sessions)
+			ledger := newBdGuardLedger("blocked", seat.ID, nil)
+			cache := beads.NewCachingStore(beads.NewBdStoreWithPrefix(t.TempDir(), ledger.run, "bd"), nil)
+			if err := tc.prime(cache); err != nil {
+				t.Fatalf("prime: %v", err)
+			}
+
+			var stderr bytes.Buffer
+			out := releaseWorkFromClosedSessionBeadExcept(sessions, testSeatWork("", servingCity("worker"), cache, nil), seat, nil, &stderr)
+
+			if len(out.Released) != 0 || len(ledger.updates) != 0 {
+				t.Fatalf("released %d, bd updates %v; want nothing released from a leg the read could not list", len(out.Released), ledger.updates)
+			}
+			if !strings.Contains(stderr.String(), "leg city work store: store-blocked claims not read in full") {
+				t.Fatalf("stderr = %q, want the unread leg named", stderr.String())
+			}
+			if statusFree := slices.DeleteFunc(ledger.listed(), listsStatus); len(statusFree) != 0 {
+				t.Fatalf("bd lists %v: the blocked read listed the bd leg live", statusFree)
+			}
+			if got := ledger.row(); got.Status != "blocked" || got.Assignee != seat.ID {
+				t.Fatalf("row = status %q assignee %q, want it left blocked on %s", got.Status, got.Assignee, seat.ID)
+			}
+		})
+	}
+}
+
+// A work store cache primed in part, over a store bd does not back, answers
+// the blocked read with its open rows and says it read in part: those rows
+// leave out a claim an event blocked since the prime. The cascade does not
+// take them for every store-blocked claim: it names the leg in the release
+// log, and the claim stays assigned for a later read.
+func TestCloseCascadeNamesTheLegAPartialCacheReadsInPart(t *testing.T) {
+	backing := beads.NewMemStore()
+	cache := beads.NewCachingStoreForTest(backing, nil)
+	seat := bdGuardSeat(t, backing)
+	claim, err := backing.Create(beads.Bead{Title: "claim", Assignee: seat.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.PrimeActive(); err != nil {
+		t.Fatalf("prime active: %v", err)
+	}
+	// The holder blocks its claim in another process; the cache learns of it
+	// from the event, not from a read.
+	blocked := "blocked"
+	if err := backing.Update(claim.ID, beads.UpdateOpts{Status: &blocked}); err != nil {
+		t.Fatalf("block claim: %v", err)
+	}
+	row, err := backing.Get(claim.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := beads.EncodeBeadEventPayload(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.ApplyEvent("bead.updated", payload)
+	if got, err := cache.Get(claim.ID); err != nil || got.Status != "blocked" {
+		t.Fatalf("cache row status %q (%v), want the event-patched blocked claim", got.Status, err)
+	}
+
+	var stderr bytes.Buffer
+	out := releaseWorkFromClosedSessionBeadExcept(cache, testSeatWork("", servingCity("worker"), cache, nil), seat, nil, &stderr)
+
+	if len(out.Released) != 0 {
+		t.Fatalf("released %v, want nothing: the read cannot see the claim", out.Released)
+	}
+	if !strings.Contains(stderr.String(), "leg city work store: store-blocked claims not read in full") {
+		t.Fatalf("stderr = %q, want the leg read in part named", stderr.String())
+	}
+	assertWork(t, backing, claim.ID, "blocked", seat.ID)
+}
+
+// A controller's work store cache, fully primed, answers the cascade's
+// blocked read from memory: a corpse close gives the seat's store-blocked
+// claim back, still blocked, and lists the work store's backing per identity
+// not once (mc-3ixn3.16).
+func TestCloseCascadeGivesBackABlockedClaimFromAFullCache(t *testing.T) {
+	cityPath := t.TempDir()
+	cfg := &config.City{Workspace: config.Workspace{Name: "kill-town"}, Agents: []config.Agent{persistentWorker()}}
+	sessions := beads.NewMemStore()
+	backing := &killRaceStore{Store: fencedMemStore(t)}
+	seat := sessionInfosFromBeads([]beads.Bead{createCanonicalPoolSession(t, sessions, &cfg.Agents[0], seatWorkNow.Add(-time.Hour), 1)})[0]
+	claim := createWork(t, backing.Store, "blocked", seat.ID, nil)
+	cache := beads.NewCachingStore(backing, nil)
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+	registerWorkShapeWith(t, cityPath, "split", sessions, cache)
+	var mu sync.Mutex
+	var perIdentity []beads.ListQuery
+	backing.afterList = func(q beads.ListQuery, _ []beads.Bead) {
+		if q.Assignee != "" || len(q.Assignees) > 0 {
+			mu.Lock()
+			perIdentity = append(perIdentity, q)
+			mu.Unlock()
+		}
+	}
+
+	if !closeBead(sessions, testSeatWork(cityPath, cfg, sessions, nil), seat, "dead-runtime", seatWorkNow, io.Discard) {
+		t.Fatal("corpse close refused")
+	}
+	assertWork(t, backing.Store, claim.ID, "blocked", "")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(perIdentity) != 0 {
+		t.Fatalf("the close listed the work store's backing per identity %d times (first %+v); want the cache only", len(perIdentity), perIdentity[0])
+	}
+}
+
+// The stranded repair's half of #7685: a stranded seat that also holds a
+// store-blocked claim loses that claim with the seat, and the claim keeps its
+// hold. The repair's own release does not read blocked claims (inside a tick
+// it releases from the tick's index alone), so it leaves the claim assigned
+// and counts nothing failed or held, even over a bd leg its cache cannot
+// answer: a failure there would hold the seat open on every tick. The repair
+// then closes the seat, and the close's cascade gives the claim back.
+func TestStrandedRepairLeavesABlockedClaimToItsCascade(t *testing.T) {
+	now := time.Date(2026, 5, 23, 12, 0, 0, 0, time.UTC)
+	seatWithBlockedClaim := func(t *testing.T) (*beads.MemStore, beads.Bead, beads.Bead, beads.Bead) {
+		t.Helper()
+		store := fencedMemStore(t)
+		seat, err := store.Create(beads.Bead{
+			Title: "worker session", Type: sessionBeadType, Status: "open",
+			Metadata: map[string]string{"session_name": "worker-mc-dead", "pool_managed": "true"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store, seat, createWork(t, store, "in_progress", seat.ID, routedToWorker()), createWork(t, store, "blocked", seat.ID, routedToWorker())
+	}
+
+	t.Run("the repair's release leaves it", func(t *testing.T) {
+		store, seat, started, blocked := seatWithBlockedClaim(t)
+		var stderr bytes.Buffer
+		res := unclaimWorkAssignedToRetiredSessionInfo(testSeatWork("", servingCity("worker"), store, nil), store, seedSessionInfo(seat), &stderr)
+		if res.Failed != 0 || res.Held != 0 || res.Released != 1 {
+			t.Fatalf("unclaim = %+v, want the started claim released and nothing failed or held (stderr: %s)", res, stderr.String())
+		}
+		assertWork(t, store, started.ID, "open", "")
+		assertWork(t, store, blocked.ID, "blocked", seat.ID)
+	})
+	t.Run("over a bd leg its cache cannot answer", func(t *testing.T) {
+		sessions := beads.NewMemStore()
+		seat := bdGuardSeat(t, sessions)
+		ledger := newBdGuardLedger("blocked", seat.ID, nil)
+		cold := beads.NewCachingStore(beads.NewBdStoreWithPrefix(t.TempDir(), ledger.run, "bd"), nil)
+		var stderr bytes.Buffer
+		res := unclaimWorkAssignedToRetiredSessionInfo(testSeatWork("", servingCity("worker"), cold, nil), sessions, seedSessionInfo(seat), &stderr)
+		if res.Failed != 0 || res.Held != 0 {
+			t.Fatalf("unclaim = %+v, want nothing failed or held (stderr: %s)", res, stderr.String())
+		}
+		if got := ledger.row(); got.Status != "blocked" || got.Assignee != seat.ID || len(ledger.updates) != 0 {
+			t.Fatalf("row = status %q assignee %q, bd updates %v; want the blocked claim left to the cascade", got.Status, got.Assignee, ledger.updates)
+		}
+	})
+	t.Run("the close's cascade gives it back", func(t *testing.T) {
+		store, seat, started, blocked := seatWithBlockedClaim(t)
+		seat.Metadata[strandedEventEmittedKey] = now.Add(-strandedRepairConfirmGrace - time.Minute).Format(time.RFC3339)
+		var stderr bytes.Buffer
+		if !repairStrandedPoolWorkerBead(testSeatWork("", servingCity("worker"), store, nil), store, seedSessionInfo(seat), &clock.Fake{Time: now}, &stderr) {
+			t.Fatalf("repair = false, want the seat closed (stderr: %s)", stderr.String())
+		}
+		assertWork(t, store, started.ID, "open", "")
+		assertWork(t, store, blocked.ID, "blocked", "")
+		if row, _ := store.Get(seat.ID); row.Status != "closed" {
+			t.Fatalf("session status = %q, want closed", row.Status)
+		}
+	})
+}
+
+// The v2 orphan close's release gives back an orphaned seat's store-blocked
+// claim with its blocked read, and words its bead.dead_assignee_reopened as
+// the dead-assignee sweep does: the claim was not reopened, only cleared of
+// its dead assignee.
+func TestCloseReleaseWordsABlockedOrphanReleaseAsKeptBlocked(t *testing.T) {
+	store := fencedMemStore(t)
+	claim := createWork(t, store, "blocked", blockedHolder, routedToWorker())
+	scope, seat := blockedScope()
+	c := &closeReleases{legs: testWorkLegs("", servingCity("worker"), store, nil), now: time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC), stderr: io.Discard}
+
+	done, err := c.release(closeRelease{why: releaseOrphan, scope: scope, seat: seat})
+	if err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	want := "released blocked work " + claim.ID + " assigned to dead session " + blockedHolder +
+		" (route worker); assignee cleared, and it stays blocked until its hold is lifted"
+	if len(done.events) != 1 || done.events[0].Type != events.BeadDeadAssigneeReopened || done.events[0].Message != want {
+		t.Fatalf("events = %+v, want one %s saying %q", done.events, events.BeadDeadAssigneeReopened, want)
+	}
+	assertWork(t, store, claim.ID, "blocked", "")
+}
+
+// A killed seat (B1) holding a store-blocked claim beside an open routed one
+// loses both in one tick over a controller's fully primed work store cache:
+// B1 gives back the open claim from the tick's read and leaves the blocked
+// one, and the seat's close then gives that back from the cache, still
+// blocked. No read lists the work store's backing per identity.
+func TestKilledSeatCloseGivesBackItsBlockedClaim(t *testing.T) {
+	e := newKilledSeatEnv(t, persistentWorker())
+	work := &killRaceStore{Store: fencedMemStore(t)}
+	routed := createWork(t, work.Store, "open", e.seat.ID, routedClaim())
+	blocked := createWork(t, work.Store, "blocked", e.seat.ID, routedClaim())
+	cache := beads.NewCachingStore(work, nil)
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+	registerWorkShapeWith(t, e.city, "split", e.store, cache)
+
+	var mu sync.Mutex
+	var perIdentity []beads.ListQuery
+	tickAtCityWatching(t, e, claims(routed), func(reconcile func()) {
+		work.afterList = func(q beads.ListQuery, _ []beads.Bead) {
+			if q.Assignee != "" || len(q.Assignees) > 0 {
+				mu.Lock()
+				perIdentity = append(perIdentity, q)
+				mu.Unlock()
+			}
+		}
+		defer func() { work.afterList = nil }()
+		reconcile()
+	})
+
+	assertWork(t, work.Store, routed.ID, "open", "")
+	assertWork(t, work.Store, blocked.ID, "blocked", "")
+	assertClosedAsKilled(t, e.reload(t, e.seat.ID))
+	mu.Lock()
+	defer mu.Unlock()
+	if len(perIdentity) != 0 {
+		t.Fatalf("the tick listed the work store's backing per identity %d times (first %+v); want the index and the cache only", len(perIdentity), perIdentity[0])
 	}
 }

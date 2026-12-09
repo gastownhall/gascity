@@ -73,9 +73,14 @@ func sessionBeadAssigneeIdentitiesForConfigInfo(i session.Info, cfg *config.City
 	return identities
 }
 
+// releasedPoolAssignment is one claim an orphan release gave back: its ID,
+// its index in the snapshot the release read, and whether its store recorded
+// it blocked (storeBlocked), which the release kept, clearing only the dead
+// assignee.
 type releasedPoolAssignment struct {
-	ID    string
-	Index int
+	ID      string
+	Index   int
+	Blocked bool
 }
 
 // PoolSessionName derives the bead-ID-scoped runtime session name for a pool
@@ -413,7 +418,7 @@ func releaseOrphanedPoolAssignments(
 			keepLog.log(wb.ID, assignee, out.Why[wb.ID])
 			continue
 		}
-		released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i})
+		released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i, Blocked: storeBlocked(wb)})
 	}
 	if recordPhase != nil {
 		recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.release_orphaned_pool_assignments.release_sweep", sweepStart, map[string]any{
@@ -529,7 +534,7 @@ func releaseConfirmedOrphanSessionWork(
 			continue
 		}
 		if out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, seat, cfg, ReleaseOpts{}); len(out.Released) > 0 {
-			released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i})
+			released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i, Blocked: storeBlocked(wb)})
 		}
 	}
 	return released

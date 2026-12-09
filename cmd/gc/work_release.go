@@ -80,8 +80,9 @@ type releasePolicy struct {
 	// runtime dead (detachedProbeAllowsOrphanRelease).
 	detached bool
 	// blocked gives back the claims the store records blocked too, which no
-	// status-filtered read returns (SeatWork.storeBlocked): the claim stays
-	// blocked, and only its holder and session ties are cleared.
+	// status-filtered read returns: ReleaseClaims reads them apart, at the
+	// close-time re-read's cost (blockedSeatWork). The claim stays blocked,
+	// and only its holder and session ties are cleared.
 	blocked bool
 }
 
@@ -121,17 +122,23 @@ var (
 //     on a pool route alone;
 //   - every release clears the gc.detached of the claim it gives back, in
 //     the same write (releaseServed), so no reopened claim carries a probe;
-//   - the paths whose seat is gone (the killed seat, the cascade, the
-//     stranded repair, both orphan releases and the retired-session sweep)
-//     give back store-blocked claims too, still blocked, under the same
-//     guards: nothing else ever frees a dead seat's blocked claim. Drain-ack,
-//     the work ladder and the execution-stalled stop keep them: their seat
-//     lives, and a blocked claim is its continuation.
+//   - the paths that release from a holder that is gone (the cascade, both
+//     orphan releases and the retired-session sweep) give back store-blocked
+//     claims too, still blocked, under the same guards: nothing else ever
+//     frees a dead holder's blocked claim. The dead-assignee sweep and the
+//     legacy confirmed-orphan release take them from the tick's census; the
+//     others, the v2 orphan close's release included, read them at the
+//     close-time re-read's cost (blockedSeatWork). The killed seat and the
+//     stranded repair do not read for them: inside a tick they release from
+//     the tick's read alone, and the close a seat ends in runs the cascade,
+//     which gives them back. Drain-ack, the work ladder and the
+//     execution-stalled stop keep them: their seat lives, and a blocked claim
+//     is its continuation.
 var releasePolicies = map[releaseWhy]releasePolicy{
-	releaseKilledSeat:     {statuses: openOrStarted, startedKeeps: true, lane: laneDirect, seatRoute: true, blocked: true},
+	releaseKilledSeat:     {statuses: openOrStarted, startedKeeps: true, lane: laneDirect, seatRoute: true},
 	releaseDrainAck:       {statuses: startedOnly, startedNamedKeeps: true, lane: laneCarried, seatRoute: true},
 	releaseCloseCascade:   {statuses: openOrStarted, lane: laneCarried, seatRoute: true, blocked: true},
-	releaseStrandedRepair: {statuses: openOrStarted, lane: laneCarried, seatRoute: true, detached: true, blocked: true},
+	releaseStrandedRepair: {statuses: openOrStarted, lane: laneCarried, seatRoute: true, detached: true},
 	releaseOrphan:         {statuses: openOrStarted, lane: laneDirect, pool: true, detached: true, blocked: true},
 	releaseRetired:        {statuses: openOrStarted, lane: laneCarried, seatRoute: true, blocked: true},
 	releaseLadder:         {statuses: startedOnly, lane: laneCarried, seatRoute: true},
@@ -298,11 +305,11 @@ func ReleaseClaims(sw *SeatWork, scope ReleaseScope, seat releaseSeat, why relea
 	p := releasePolicies[why]
 	claims, err := sw.snapshot(seatWorkQuery{scope: scope, statuses: p.statuses}, false)
 	if opts.Late {
-		late, lateErr := lateSeatWork(sw.Legs(), scope, p.statuses, nil)
+		late, lateErr := lateSeatWork(sw.Legs(), scope, p.statuses, nil, closeReRead)
 		claims, err = appendUniqueSeatWork(claims, late), errors.Join(err, lateErr)
 	}
 	if p.blocked && sw.Legs().unusable() == nil {
-		blocked, blockedErr := sw.storeBlocked(scope)
+		blocked, blockedErr := blockedSeatWork(sw.Legs(), scope)
 		claims, err = appendUniqueSeatWork(blocked, claims), errors.Join(err, blockedErr)
 	}
 	// The refusal needs no config: it releases nothing, so a seat whose

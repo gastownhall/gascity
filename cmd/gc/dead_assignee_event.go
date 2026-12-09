@@ -21,7 +21,8 @@ import (
 // released carries the ID and the index into assignedWorkBeads (the pre-reopen
 // snapshot) so the dead assignee and routed_to can be read off the bead as it
 // looked when it was reopened. A stale/out-of-range index is skipped rather
-// than fabricating a payload.
+// than fabricating a payload. A store-blocked claim (released.Blocked) was not
+// reopened, only cleared of its dead assignee, and its message says so.
 func emitDeadAssigneeReopenedEvents(rec events.Recorder, assignedWorkBeads []beads.Bead, released []releasedPoolAssignment, now time.Time) {
 	if rec == nil || len(released) == 0 {
 		return
@@ -39,7 +40,7 @@ func emitDeadAssigneeReopenedEvents(rec events.Recorder, assignedWorkBeads []bea
 			Ts:      now.UTC(),
 			Actor:   "gc",
 			Subject: r.ID,
-			Message: formatDeadAssigneeReopenedMessage(r.ID, deadAssignee, routedTo),
+			Message: formatDeadAssigneeReopenedMessage(r.ID, deadAssignee, routedTo, r.Blocked),
 			Payload: api.BeadDeadAssigneeReopenedPayloadJSON(r.ID, deadAssignee, routedTo),
 		})
 	}
@@ -54,19 +55,35 @@ func emitDeadAssigneeReopenedEvents(rec events.Recorder, assignedWorkBeads []bea
 // template ever existed to die. The generic "assigned to dead session
 // <template>" wording is misleading there, so that shape gets its own
 // sentence (ga-r22k2y).
-func formatDeadAssigneeReopenedMessage(beadID, deadAssignee, routedTo string) string {
+//
+// A store-blocked claim (blocked) is not reopened: the release cleared only
+// its dead assignee, and no pool can claim it until its hold is lifted, so
+// its text says that instead (#7685).
+func formatDeadAssigneeReopenedMessage(beadID, deadAssignee, routedTo string, blocked bool) string {
+	head, tail := "reopened routed work ", "; assignee cleared so the pool can reclaim it"
+	if blocked {
+		head, tail = "released blocked work ", "; assignee cleared, and it stays blocked until its hold is lifted"
+	}
 	route := routedTo
 	if route == "" {
 		route = "<unrouted>"
 	}
 	if deadAssignee != "" && deadAssignee == routedTo {
-		return "reopened routed work " + beadID + " routed to " + route +
-			" with no live session claiming it; assignee cleared so the pool can reclaim it"
+		return head + beadID + " routed to " + route + " with no live session claiming it" + tail
 	}
 	assignee := deadAssignee
 	if assignee == "" {
 		assignee = "<unknown>"
 	}
-	return "reopened routed work " + beadID + " assigned to dead session " + assignee +
-		" (route " + route + "); assignee cleared so the pool can reclaim it"
+	return head + beadID + " assigned to dead session " + assignee + " (route " + route + ")" + tail
+}
+
+// releasedOrphanedPoolWorkLine is the stderr line naming r, a claim an orphan
+// release gave back: a store-blocked one was not reopened, so its line says
+// it stays blocked.
+func releasedOrphanedPoolWorkLine(r releasedPoolAssignment) string {
+	if r.Blocked {
+		return "released orphaned pool work: " + r.ID + " (assignee cleared; it stays blocked until its hold is lifted)"
+	}
+	return "released orphaned pool work: " + r.ID
 }

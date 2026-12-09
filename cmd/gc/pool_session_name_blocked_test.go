@@ -31,8 +31,8 @@ func TestReleaseConfirmedOrphanSessionWork_ReleasesBlockedClaimHeldByOrphanedSea
 	})
 
 	released := releaseConfirmedOrphanSessionWork(blockedPoolCity(), store, nil, []beads.Bead{claim}, nil, info)
-	if len(released) != 1 || released[0].ID != claim.ID {
-		t.Fatalf("released = %v, want the blocked claim %s", released, claim.ID)
+	if len(released) != 1 || released[0].ID != claim.ID || !released[0].Blocked {
+		t.Fatalf("released = %+v, want the blocked claim %s, marked blocked for its event and log line", released, claim.ID)
 	}
 
 	got, err := store.Get(claim.ID)

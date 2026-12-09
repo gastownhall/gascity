@@ -34,13 +34,17 @@ func (e bdGuardExit) ExitCode() int { return e.code }
 // just before a guarded update is evaluated. `bd list` filters on the RAW
 // stored status, as bd does, so a row bd records deferred is absent from
 // --status=open; a label filter matches nothing, since the row carries none,
-// and the ephemeral-tier `bd query` leg is empty.
+// and the ephemeral-tier `bd query` leg is empty. It records every `bd list`
+// it serves (listed). version, when set, answers `bd version`, which a
+// CachingStore's full prime asks before its ready projection.
 type bdGuardLedger struct {
 	mu           sync.Mutex
 	bead         beads.Bead
 	noGuards     bool
 	beforeUpdate func(*beads.Bead)
 	updates      [][]string
+	lists        [][]string
+	version      string
 }
 
 func (l *bdGuardLedger) run(_, name string, args ...string) ([]byte, error) {
@@ -53,9 +57,12 @@ func (l *bdGuardLedger) run(_, name string, args ...string) ([]byte, error) {
 	case len(args) == 2 && args[1] == "--help":
 		// The conditional-writes probe: this bd has no --if-revision.
 		return []byte("Usage: bd " + args[0]), nil
+	case args[0] == "version" && l.version != "":
+		return []byte("bd version " + l.version), nil
 	case args[0] == "show":
 		return l.render()
 	case args[0] == "list":
+		l.lists = append(l.lists, append([]string(nil), args...))
 		return l.list(args[1:])
 	case args[0] == "query":
 		// The ephemeral-tier leg of a both-tier list: the row is durable.
@@ -159,6 +166,18 @@ func (l *bdGuardLedger) row() beads.Bead {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.bead
+}
+
+// listed is a copy of every `bd list` the ledger served, in order.
+func (l *bdGuardLedger) listed() [][]string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.lists)
+}
+
+// listsStatus reports whether a recorded `bd list` carried a status filter.
+func listsStatus(args []string) bool {
+	return slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "--status") })
 }
 
 func newBdGuardLedger(status, assignee string, extra map[string]string) *bdGuardLedger {

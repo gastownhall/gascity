@@ -458,7 +458,7 @@ func (c *closeReleases) release(r closeRelease) (closeReleased, error) {
 			assignee, route := strings.TrimSpace(b.Assignee), strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
 			done.events = append(done.events, events.Event{
 				Type: events.BeadDeadAssigneeReopened, Ts: c.now.UTC(), Actor: "gc", Subject: b.ID,
-				Message: formatDeadAssigneeReopenedMessage(b.ID, assignee, route),
+				Message: formatDeadAssigneeReopenedMessage(b.ID, assignee, route, storeBlocked(b)),
 				Payload: api.BeadDeadAssigneeReopenedPayloadJSON(b.ID, assignee, route),
 			})
 		}
