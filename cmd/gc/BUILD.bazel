@@ -1473,6 +1473,7 @@ go_test(
         "cmd_gendoc_test.go",
         "cmd_git_credential_test.go",
         "cmd_github_runs_contract_test.go",
+        "cmd_github_runs_dryrun_test.go",
         "cmd_github_runs_rework_test.go",
         "cmd_github_test.go",
         "cmd_graph_test.go",
