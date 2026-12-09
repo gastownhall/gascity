@@ -1,0 +1,36 @@
+{
+  "name": "gc-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Read-only MCP server over the Gas City supervisor HTTP API",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "gen:types": "openapi-typescript ../../internal/api/openapi.json -o src/api-types.ts",
+    "gen:catalog": "node scripts/gen-read-catalog.mjs",
+    "gen": "npm run gen:types && npm run gen:catalog",
+    "check:catalog": "node scripts/gen-read-catalog.mjs --check",
+    "prebuild": "npm run gen",
+    "build": "tsc -p tsconfig.json",
+    "pretypecheck": "npm run gen",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "pretest": "npm run build",
+    "test": "vitest run",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "openapi-typescript": "7.13.0",
+    "prettier": "3.10.2",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2"
+  }
+}
