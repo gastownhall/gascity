@@ -1848,3 +1848,179 @@ esac
 			waitErrB, outB.String(), errB.String())
 	}
 }
+
+// flakyBdTableCountInitRun is what runGcBeadsBdInitWithFlakyBdTableCount
+// observed: the script's combined output and exit error, every bd init argv
+// (each prefixed with whether metadata.json existed during the call), how
+// many times the bd-table count was queried, and where the scope and the
+// init lock live.
+type flakyBdTableCountInitRun struct {
+	out             string
+	err             error
+	initCalls       string
+	tableCountReads int
+	metadataPath    string
+	initLockFile    string
+}
+
+// runGcBeadsBdInitWithFlakyBdTableCount runs `gc-beads-bd init <city> gc hq`
+// over a scope with gc-preseeded server-mode metadata.json for a registered
+// database "hq" that has no bd config table. The bd-table count query fails
+// for its first countFailures reads (every read when countFailures < 0) and
+// answers zero bd tables after that; the schema_migrations checks always
+// answer that the table does not exist.
+func runGcBeadsBdInitWithFlakyBdTableCount(t *testing.T, countFailures int) flakyBdTableCountInitRun {
+	t.Helper()
+	cityPath := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cityPath, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	metadataPath := filepath.Join(cityPath, ".beads", "metadata.json")
+	if err := os.WriteFile(metadataPath,
+		[]byte(`{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"hq"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	materializeBuiltinPacksForTest(t, cityPath)
+	script := gcBeadsBdScriptPath(cityPath)
+
+	binDir := filepath.Join(t.TempDir(), "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeExecutable(t, filepath.Join(binDir, "sleep"), "#!/bin/sh\nexit 0\n")
+
+	stateDir := t.TempDir()
+	initLog := filepath.Join(stateDir, "bd-init-calls")
+	countLog := filepath.Join(stateDir, "bd-table-count-reads")
+	fakeBd := fmt.Sprintf(`#!/bin/sh
+set -eu
+case "${1:-}" in
+  init)
+    if [ -f "$BEADS_DIR/metadata.json" ]; then
+      printf 'metadata=yes args=%%s\n' "$*" >> %q
+    else
+      printf 'metadata=no args=%%s\n' "$*" >> %q
+    fi
+    : > %q
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`, initLog, initLog, filepath.Join(stateDir, "initialized"))
+	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte(fakeBd), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// The server answers and the database is registered; bd's config table
+	// appears only once a bd init has run.
+	fakeDolt := fmt.Sprintf(`#!/bin/sh
+set -eu
+query=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-q" ]; then
+    query="$arg"
+    break
+  fi
+  prev="$arg"
+done
+case "$query" in
+  *"'issues'"*)
+    echo read >> %[1]q
+    reads=$(wc -l < %[1]q | tr -d '[:space:]')
+    if [ %[2]d -lt 0 ] || [ "$reads" -le %[2]d ]; then
+      echo "query timed out" >&2
+      exit 1
+    fi
+    printf 'cnt\n0\n'
+    exit 0
+    ;;
+  *"information_schema.tables"*"schema_migrations"*)
+    printf 'cnt\n0\n'
+    exit 0
+    ;;
+  *"FROM config"*)
+    if [ -e %[3]q ]; then
+      exit 0
+    fi
+    echo "table not found: config" >&2
+    exit 1
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`, countLog, countFailures, filepath.Join(stateDir, "initialized"))
+	if err := os.WriteFile(filepath.Join(binDir, "dolt"), []byte(fakeDolt), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	lockDir := t.TempDir()
+	stdout, stderr, err := runGCBeadsBdCommand(t, sanitizedBaseEnv(append(gcBeadsBdTestHomeEnv(t),
+		"GC_CITY_PATH="+cityPath,
+		"GC_DOLT_INIT_LOCK_DIR="+lockDir,
+		"PATH="+strings.Join([]string{binDir, os.Getenv("PATH")}, string(os.PathListSeparator)),
+	)...), script, "init", cityPath, "gc", "hq")
+
+	run := flakyBdTableCountInitRun{
+		out:          stdout + stderr,
+		err:          err,
+		metadataPath: metadataPath,
+		initLockFile: filepath.Join(lockDir, "hq.lock"),
+	}
+	if data, readErr := os.ReadFile(initLog); readErr == nil {
+		run.initCalls = string(data)
+	} else if !os.IsNotExist(readErr) {
+		t.Fatalf("read bd init log: %v", readErr)
+	}
+	if data, readErr := os.ReadFile(countLog); readErr == nil {
+		run.tableCountReads = strings.Count(string(data), "read\n")
+	} else if !os.IsNotExist(readErr) {
+		t.Fatalf("read bd-table count log: %v", readErr)
+	}
+	return run
+}
+
+// TestGcBeadsBdInitFailsClosedWhenBdTableCountIsUndetermined pins the
+// fail-closed half of gastownhall/gascity#6631: a registered database whose
+// bd schema probe fails and whose bd-table count cannot be read is not proven
+// empty, so op_init must refuse rather than run any bd init over it -- least
+// of all bd's destructive `bd init --force` (--reinit-local).
+func TestGcBeadsBdInitFailsClosedWhenBdTableCountIsUndetermined(t *testing.T) {
+	run := runGcBeadsBdInitWithFlakyBdTableCount(t, -1)
+
+	if run.initCalls != "" {
+		t.Fatalf("bd init ran over a database whose emptiness could not be established; it must fail closed:\nbd init calls:\n%s\nscript output:\n%s", run.initCalls, run.out)
+	}
+	if run.err == nil {
+		t.Fatalf("init over a database with an undetermined bd-table count should fail closed, got success:\n%s", run.out)
+	}
+	for _, want := range []string{"'hq'", "refusing", "data-safety"} {
+		if !strings.Contains(run.out, want) {
+			t.Errorf("refusal output does not contain %q:\n%s", want, run.out)
+		}
+	}
+	for _, stale := range []string{"proceeding on the earlier classification", "reinitializing on an unverified schema probe"} {
+		if strings.Contains(run.out, stale) {
+			t.Errorf("output still announces the warn-and-proceed path (%q):\n%s", stale, run.out)
+		}
+	}
+	if _, err := os.Stat(run.metadataPath); err != nil {
+		t.Errorf("metadata.json must be left in place after the refusal: %v", err)
+	}
+	// One first-stage read, then three attempts under the init lock.
+	if run.tableCountReads != 4 {
+		t.Errorf("bd-table count read %d times, want 4 (one classification read plus three revalidation attempts):\n%s", run.tableCountReads, run.out)
+	}
+	if _, err := exec.LookPath("flock"); err == nil {
+		if lockErr := exec.Command("flock", "-x", "-n", run.initLockFile, "true").Run(); lockErr != nil {
+			t.Errorf("init lock %s is still held after the refusal: %v", run.initLockFile, lockErr)
+		}
+	}
+}

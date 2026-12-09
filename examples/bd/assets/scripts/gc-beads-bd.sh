@@ -1440,6 +1440,32 @@ probe_schema_state_or_die() {
     die "cannot tell whether database '$db' already carries a bd schema (probe failed: ${BD_SCHEMA_PROBE_ERROR:-no output}); refusing to force-reinitialize (data-safety). retry once the Dolt server answers"
 }
 
+# probe_store_holds_bd_tables_or_die returns 0 (bd tables or migration state
+# present) or 1 (verified empty), retrying an undetermined answer from
+# bd_runtime_store_holds_bd_tables a few times, and refuses to go on when it
+# stays undetermined: a database nobody could prove empty is not a fresh
+# store, and initializing over it is the same data-safety failure
+# probe_schema_state_or_die refuses (gastownhall/gascity#6631).
+probe_store_holds_bd_tables_or_die() {
+    local db="$1"
+    local attempt=0
+    local state
+    while :; do
+        # `|| state=$?`: see probe_schema_state_or_die.
+        state=0
+        bd_runtime_store_holds_bd_tables "$db" || state=$?
+        if [ "$state" -ne 2 ]; then
+            return "$state"
+        fi
+        attempt=$((attempt + 1))
+        if [ "$attempt" -ge 3 ]; then
+            break
+        fi
+        sleep 1
+    done
+    die "cannot prove database '$db' is empty: its bd-table and migration counts did not answer across $attempt attempts; refusing to force-reinitialize (data-safety). retry once the Dolt server answers queries against '$db'"
+}
+
 # server_reachable reports whether the managed Dolt server answers a
 # trivial query. Used to distinguish a transient connection failure
 # (port drift, an exclusive lock held by a stale dolt, a slow server
@@ -4710,11 +4736,11 @@ op_init() {
                         fi
                     else
                         # Undetermined: the table count never answered, so there is
-                        # no evidence either way. Keep the pre-existing behaviour
-                        # rather than inventing a new way for init to fail, but say
-                        # so, because this is the one path that still reinitializes
-                        # on an unverified negative.
-                        echo "warning: could not determine whether '$dolt_database' holds bd tables; reinitializing on an unverified schema probe" >&2
+                        # no evidence either way. Nothing is initialized on this
+                        # read: the revalidation under the exclusive init lock
+                        # below re-checks emptiness and refuses if it still
+                        # cannot be proven.
+                        echo "warning: could not determine whether '$dolt_database' holds bd tables; re-checking emptiness under the init lock before initializing" >&2
                     fi
                 fi
             fi
@@ -4829,16 +4855,17 @@ op_init() {
         fi
         acquire_init_lock "$dolt_database" exclusive
 
+        # The one authority every route above passes through: an emptiness
+        # read taken under the exclusive lock, which fails closed when it
+        # stays undetermined (probe_store_holds_bd_tables_or_die).
         local reinit_still_empty=0
-        bd_runtime_store_holds_bd_tables "$dolt_database" || reinit_still_empty=$?
+        probe_store_holds_bd_tables_or_die "$dolt_database" || reinit_still_empty=$?
         if [ "$reinit_still_empty" -eq 0 ]; then
             if [ "$(bd_runtime_reinit_refusal_subject "$dolt_database")" = "tables" ]; then
                 die "database '$dolt_database' now holds bd tables that were not there moments ago; refusing to force-reinitialize (data-safety). a concurrent initializer completed between the freshness check and this forced reinit; forcing now would re-run migrations over its working set, which beads rejects when a table it migrates carries uncommitted changes (gastownhall/beads#4566). inspect the store with 'bd dolt status' before retrying."
             else
                 die "database '$dolt_database' now has a schema_migrations cursor in progress that was not there moments ago; refusing to force-reinitialize (data-safety). a concurrent initializer started migrating '$dolt_database' between the freshness check and this forced reinit, and beads refuses to auto-apply pending migrations to a database with existing history. wait for the concurrent init to finish, or inspect the migration with 'bd dolt status' before retrying."
             fi
-        elif [ "$reinit_still_empty" -eq 2 ]; then
-            echo "warning: could not confirm '$dolt_database' is still empty immediately before forcing; proceeding on the earlier classification" >&2
         else
             # reinit_still_empty == 1: freshly reconfirmed genuinely empty --
             # no bd tables, no schema_migrations history at all, not merely
