@@ -1211,7 +1211,44 @@ export_scope() {
     return 0
 }
 
-# Every scope is visited through bd: the city first, then each rig.
+# scope_export_result <label> <outcome> collects one visited scope's outcome
+# for record_scope_exports, which persists them in the state file at the
+# archive convergence points below.
+scope_export_result() {
+    SCOPE_EXPORT_RESULTS="${SCOPE_EXPORT_RESULTS}${1}"$'\t'"${2}"$'\n'
+}
+
+# record_scope_exports persists the run's per-scope export facts beside the
+# push-health keys in jsonl-export-state.json:
+#   {"scope_exports":{"last_run_at":"…","scopes":{"city":{"last_export_at":"…"}}}}
+# The read-modify-write goes through the existing primary/backup writer, so
+# unrelated keys and failure history survive. Successful scopes — including
+# unchanged exports and the HALT-triggering scope — get last_export_at set to
+# the run time. A transform or primary-write failure is loud and aborts the
+# run: silently dropping or corrupting the record would hide the archive gap
+# this record exists to expose.
+record_scope_exports() {
+    local updated
+    if ! updated=$(read_state_json | jq -c \
+        --arg run_at "$SCOPE_EXPORT_RUN_AT" \
+        --arg results "$SCOPE_EXPORT_RESULTS" '
+        ($results | split("\n") | map(select(length > 0) | split("\t") | {label: .[0], outcome: .[1]})) as $visited
+        | (.scope_exports.scopes // {}) as $scopes
+        | ($visited | map(select(.outcome == "exported") | .label)
+            | reduce .[] as $label ($scopes; .[$label] = {last_export_at: $run_at})) as $scopes
+        | .scope_exports = {last_run_at: $run_at, scopes: $scopes}
+    '); then
+        echo "jsonl-export: recording scope exports in state failed" >&2
+        return 1
+    fi
+    write_state_json "$updated" || return 1
+}
+
+# Every scope is visited through bd: the city first, then each rig. The
+# scope-export stamps all carry one run time so a single run records one
+# coherent moment.
+SCOPE_EXPORT_RUN_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+SCOPE_EXPORT_RESULTS=""
 SCOPE_SPECS="city"
 if RIG_NAMES=$(core_rig_names); then
     while IFS= read -r rig_name; do
@@ -1275,6 +1312,7 @@ $SCOPE_DB
     TOTAL_EXPORTED=$((TOTAL_EXPORTED + CURRENT_COUNT))
 
     STAGE_PATHS+=("$DB" "$DB.jsonl")
+    scope_export_result "$SCOPE_LABEL" exported
 
     # Step 3: Spike detection — compare record counts against previous commit.
     PREV_COUNT=0
@@ -1336,6 +1374,9 @@ if [ "$HALTED" -eq 1 ]; then
         }
         set_pending_archive_push
     fi
+    # Archive convergence point (HALT): the exported scopes are committed (or
+    # already current), so their exports count as archived.
+    record_scope_exports || exit 1
     set_pending_spike_alert "$HALT_DB" "$HALT_PREV_COUNT" "$HALT_CURRENT_COUNT" "$HALT_DELTA" "$SPIKE_THRESHOLD"
     if send_spike_alert "$HALT_DB" "$HALT_PREV_COUNT" "$HALT_CURRENT_COUNT" "$HALT_DELTA" "$SPIKE_THRESHOLD"; then
         clear_pending_spike_alert "$HALT_DB"
@@ -1351,6 +1392,10 @@ if [ "$HALTED" -eq 1 ]; then
 fi
 
 if git diff --cached --quiet 2>/dev/null; then
+    # Archive convergence point (nothing changed): every exported scope's
+    # content already matches HEAD, so its export counts as archived even
+    # though this run commits nothing.
+    record_scope_exports || exit 1
     if has_pending_archive_push || archive_has_local_only_commits; then
         if should_attempt_push; then
             PUSH_STATUS="ok"
@@ -1391,6 +1436,10 @@ commit_archive_snapshot \
     exit 1
 }
 set_pending_archive_push
+
+# Archive convergence point (snapshot committed): the exported scopes are in
+# the archive now; a later push or maintenance failure does not undo that.
+record_scope_exports || exit 1
 
 if should_attempt_push; then
     PUSH_STATUS="ok"
