@@ -543,29 +543,37 @@ func startBeadsLifecycleFixtureForTest(t *testing.T, rigs ...string) (string, *c
 
 // TestStartBeadsLifecycleNamesBdSchemaGapsWhetherOrNotItSucceeds pins that the
 // boot lifecycle (gc start's, and the supervisor's city start) writes the bd
-// schema notices to its stderr when it succeeds and when it fails: a city
-// store the pinned bd cannot open is one way it fails, and then the notice is
-// what says why and what to run.
+// schema notices to its stderr when it succeeds and when it fails. A rig
+// init failure is no longer a way it fails — that degrades — so the failing
+// case trips the lifecycle after init: a served rig whose routes cannot be
+// written. Either way the notice is what says why and what to run.
 func TestStartBeadsLifecycleNamesBdSchemaGapsWhetherOrNotItSucceeds(t *testing.T) {
 	const notice = "bd schema: rig \"my-project\" database \"mp\" …"
 	for _, tc := range []struct {
-		name    string
-		initErr error
+		name  string
+		fails bool
 	}{
-		{"lifecycle succeeds", nil},
-		{"lifecycle fails", errors.New("exec beads init: boom")},
+		{"lifecycle succeeds", false},
+		{"lifecycle fails after init", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cityPath, cfg := startBeadsLifecycleFixtureForTest(t, "my-project")
 			calls := useBdSchemaNoticesForTest(t, notice)
 			old := startBeadsLifecycleInitRig
-			startBeadsLifecycleInitRig = func(string, string, string) error { return tc.initErr }
+			startBeadsLifecycleInitRig = func(string, string, string) error { return nil }
 			t.Cleanup(func() { startBeadsLifecycleInitRig = old })
+			if tc.fails {
+				// The rig's .beads as a regular file makes the routes write
+				// fail once every init has succeeded.
+				if err := os.WriteFile(filepath.Join(cfg.Rigs[0].Path, ".beads"), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
 
 			var stderr bytes.Buffer
 			err := startBeadsLifecycle(cityPath, "test-city", cfg, &stderr)
-			if (err != nil) != (tc.initErr != nil) {
-				t.Fatalf("startBeadsLifecycle err = %v, want error %v", err, tc.initErr != nil)
+			if (err != nil) != tc.fails {
+				t.Fatalf("startBeadsLifecycle err = %v, want failure %v", err, tc.fails)
 			}
 			if *calls != 1 || !strings.Contains(stderr.String(), "warning: "+notice+"\n") {
 				t.Fatalf("notices asked %d time(s), stderr:\n%s", *calls, stderr.String())
@@ -577,7 +585,7 @@ func TestStartBeadsLifecycleNamesBdSchemaGapsWhetherOrNotItSucceeds(t *testing.T
 // TestStartBeadsLifecycleLeavesARigItCannotServeUnserved pins that a rig whose
 // database the pinned bd could not open because of its schema does not take
 // the city down: the lifecycle says so, leaves that rig unserved, and goes on
-// to the next rig. Any other rig init failure still fails the lifecycle.
+// to the next rig — the same degrade any other init failure now gets.
 func TestStartBeadsLifecycleLeavesARigItCannotServeUnserved(t *testing.T) {
 	cityPath, cfg := startBeadsLifecycleFixtureForTest(t, "skewed", "healthy")
 	useBdSchemaNoticesForTest(t)

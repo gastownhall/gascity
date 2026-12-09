@@ -213,11 +213,23 @@ func isRetryableManagedDoltLifecycleError(err error) bool {
 // startBeadsLifecycle is the boot bead lifecycle, run by gc start and the
 // supervisor's city prepare: start → init+hooks(city) → init+hooks(each rig) →
 // regenerate routes, then it records the city's store binding for the runtime
-// built after it. Config reload must run startBeadsLifecycleForReload instead,
-// which holds the city to that record. Rigs must have absolute paths before
-// calling (resolve relative paths first).
+// built after it. A rig whose init fails is left unserved and named on
+// stderr; the city still boots. Config reload must run
+// startBeadsLifecycleForReload instead, which holds the city to that record.
+// Rigs must have absolute paths before calling (resolve relative paths
+// first).
 func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer) error {
 	err := startBeadsLifecycleResolvingCityDatabase(cityPath, cfg, stderr, nil)
+	if partial, ok := unservedRigsOnly(err); ok {
+		// The city scope and every healthy rig initialized; only some rigs
+		// are unserved. Report each and boot anyway: returning the error
+		// here is what kept an entire city unpublished (the supervisor
+		// never saw a nil) over one rig's unreachable store.
+		for _, rig := range partial.rigs {
+			fmt.Fprintln(stderr, rig.report()) //nolint:errcheck // best-effort stderr
+		}
+		err = nil
+	}
 	// Init migrates only a database it is bootstrapping. Name every other
 	// one whose schema differs from the linked beads library's, with the
 	// command an operator runs, whether or not the lifecycle succeeded: a
@@ -236,6 +248,10 @@ func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer)
 // is read from metadata with a default-name fallback. Reload passes the
 // binding recorded at boot; city init and normalization hold the city's
 // metadata to it and take the database name from it, never the fallback.
+// Rigs whose init fails anywhere outside the bd schema gap are left
+// unserved; when every city-scope step succeeded, they are returned as a
+// *unservedRigsError after normalization and routes ran. City-scope
+// failures return unchanged and stay fatal.
 func startBeadsLifecycleResolvingCityDatabase(cityPath string, cfg *config.City, stderr io.Writer, bootStore *cityStoreRecord) error {
 	if err := ensureFreshRigProviderOwnership(cityPath, cfg); err != nil {
 		return err
@@ -326,6 +342,7 @@ func startBeadsLifecycleResolvingCityDatabase(cityPath string, cfg *config.City,
 		return fmt.Errorf("init city beads: %w", err)
 	}
 	suspended := suspendedBeadsScopes(cityPath, cfg)
+	var unserved []unservedRig
 	for i := range cfg.Rigs {
 		if strings.TrimSpace(cfg.Rigs[i].Path) == "" {
 			continue
@@ -342,12 +359,19 @@ func startBeadsLifecycleResolvingCityDatabase(cityPath string, cfg *config.City,
 			// a database it is bootstrapping). Leave that rig unserved, as
 			// the runtime leaves any rig whose store will not open, rather
 			// than take the whole city down for it.
-			var unserved *bdSchemaUnservedError
-			if errors.As(err, &unserved) {
+			var unservedSchema *bdSchemaUnservedError
+			if errors.As(err, &unservedSchema) {
 				fmt.Fprintf(stderr, "init rig %q beads: %v; leaving the rig unserved until its database is migrated\n", cfg.Rigs[i].Name, err) //nolint:errcheck // best-effort stderr
 				continue
 			}
-			return fmt.Errorf("init rig %q beads: %w", cfg.Rigs[i].Name, err)
+			// Any other init failure leaves the rig unserved too: a city
+			// must not refuse to boot or reload because one rig's store
+			// cannot be reached — the city scope and every healthy rig are
+			// held hostage otherwise (#6181). The lifecycle's callers decide
+			// what the degradation means: boot prints the report, reload
+			// warns and applies.
+			unserved = append(unserved, unservedRig{name: cfg.Rigs[i].Name, err: err})
+			continue
 		}
 	}
 	if err := normalizeCanonicalBdScopeFilesResolvingCityDatabase(cityPath, cfg, bootStore, stderr); err != nil {
@@ -359,6 +383,9 @@ func startBeadsLifecycleResolvingCityDatabase(cityPath string, cfg *config.City,
 		if err := writeAllRoutes(allRigs); err != nil {
 			return fmt.Errorf("writing routes: %w", err)
 		}
+	}
+	if len(unserved) > 0 {
+		return &unservedRigsError{rigs: unserved}
 	}
 	return nil
 }
