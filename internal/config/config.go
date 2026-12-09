@@ -3274,10 +3274,13 @@ type DaemonConfig struct {
 	// woken for work (assigned or routed work, demand-driven pool and
 	// on-demand sessions, explicit wakes, attached terminals) start before
 	// sessions kept up only by configuration (named sessions with mode
-	// "always", min_active_sessions floors, pins) that have no work; within
-	// each group the session least recently woken, or least recently failed
-	// to start, goes first. When the budget is not exhausted, every ready
-	// session starts in the same tick.
+	// "always", pool sessions revived to their min_active_sessions floor
+	// after a city stop, pins) that have no work; within each group the
+	// session least recently woken, or least recently failed to start, goes
+	// first. The one start an endpoint recovering from capacity refusals
+	// admits, its probe, goes to its session refused least, from either
+	// group. When the budget is not exhausted, every ready session starts in
+	// the same tick.
 	// Nil (unset) defaults to 5. Values <= 0 are treated as the default — set a
 	// positive integer to override.
 	MaxWakesPerTick *int `toml:"max_wakes_per_tick,omitempty" jsonschema:"default=5"`

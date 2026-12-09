@@ -8,8 +8,9 @@ import (
 // TestAwakeDecisionStanding pins AwakeDecision.Standing (ga-z4joq0, #7680):
 // true exactly for a wake configuration alone produces (named-always,
 // min-active, pin, and reset-pending in place of one of those or of no
-// reason) with no assigned work and no named, routed or work-query demand
-// for the identity; false for every other reason.
+// reason) with no assigned work, no named, routed or work-query demand for
+// the identity and no explicit wake request; false for every other reason.
+// computeAwakeSetChecked also holds bead-ID keying to the same decisions.
 func TestAwakeDecisionStanding(t *testing.T) {
 	always := []AwakeNamedSession{{Identity: "rig/patrol", Template: "rig/patrol", Mode: "always"}}
 	onDemand := []AwakeNamedSession{{Identity: "rig/patrol", Template: "rig/patrol", Mode: "on_demand"}}
@@ -76,6 +77,43 @@ func TestAwakeDecisionStanding(t *testing.T) {
 			input:      AwakeInput{Agents: patrolAgent, NamedSessions: always, NamedSessionRoutedDemand: map[string]bool{"rig/patrol": true}, SessionBeads: []AwakeSessionBead{{ID: "mc-9", SessionName: "rig/patrol", Template: "rig/patrol", State: "asleep"}}},
 			session:    "rig/patrol",
 			wantReason: "named-always",
+		},
+		// An explicit wake request (gc session wake, the API wake, gc nudge,
+		// message delivery) is demand for the session it names. The
+		// mode="always" pass relabels it named-always, for idle sleep and
+		// drain, without making it standing.
+		{
+			name: "named-always with an explicit wake",
+			input: AwakeInput{Agents: patrolAgent, NamedSessions: always, SessionBeads: patrolBead(func(b *AwakeSessionBead) {
+				b.ExplicitWake, b.ExplicitWakeStartable = true, true
+			})},
+			session:    "rig--patrol",
+			wantReason: "named-always",
+		},
+		{
+			name: "named-always without a row: explicit wake",
+			input: AwakeInput{Agents: patrolAgent, NamedSessions: always, SessionBeads: []AwakeSessionBead{{
+				ID: "mc-9", SessionName: "rig/patrol", Template: "rig/patrol", State: "asleep", ExplicitWake: true, ExplicitWakeStartable: true,
+			}}},
+			session:    "rig/patrol",
+			wantReason: "named-always",
+		},
+		{
+			name: "reset-pending that displaced named-always with an explicit wake",
+			input: AwakeInput{Agents: patrolAgent, NamedSessions: always, SessionBeads: patrolBead(func(b *AwakeSessionBead) {
+				b.ExplicitWake, b.ExplicitWakeStartable, b.ContinuationResetPending = true, true, true
+			})},
+			session:    "rig--patrol",
+			wantReason: "reset-pending",
+		},
+		{
+			name: "named-always with an explicit wake its agent cannot start",
+			input: AwakeInput{Agents: patrolAgent, NamedSessions: always, SessionBeads: patrolBead(func(b *AwakeSessionBead) {
+				b.ExplicitWake = true
+			})},
+			session:      "rig--patrol",
+			wantReason:   "named-always",
+			wantStanding: true,
 		},
 		{
 			name: "min-active",

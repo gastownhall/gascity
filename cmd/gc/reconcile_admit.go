@@ -128,7 +128,8 @@ type intent struct {
 	Rank     time.Time   // orders starts oldest first within their tier: wakeFairnessTime (START-009)
 	// Standing marks a start for a wake configuration alone produces
 	// (selectionEntry.Standing): it is admitted after the demand starts and
-	// the creates, from the tokens they leave.
+	// the creates, from the tokens they leave, but for the probe of an
+	// endpoint that is not closed (probeSlot).
 	Standing bool
 	// CreatePlan is a create's plan; Floor marks a pool create that
 	// satisfies a min_active_sessions floor, for the fair share.
@@ -259,11 +260,12 @@ type admission struct {
 	poolAdmitted bool
 }
 
-// admit is the pass's admission (P4). In order: demand starts, in LRU rank
-// with probe rotation inside each endpoint; adopts; named creates, then pool
-// creates in fair-share order; standing starts (intent.Standing), as the
-// demand starts are ordered; the other probing effects; row writes. Each
-// intent is checked against the boot gate, its row's backoff, the swap
+// admit is the pass's admission (P4). In order: demand starts, in LRU rank;
+// adopts; named creates, then pool creates in fair-share order; standing
+// starts (intent.Standing), in LRU rank; the other probing effects; row
+// writes. Probe rotation then permutes each endpoint's start slots
+// (probeSlot): across both start tiers unless the endpoint's gate is closed.
+// Each intent is checked against the boot gate, its row's backoff, the swap
 // pause, then its class's caps.
 //
 //gc:pure
@@ -361,8 +363,10 @@ func admitTierOf(it intent) admitTier {
 }
 
 // order sorts intents into admission order, stably, and gathers the pool
-// creates' fair-share demand. Each start tier is in LRU rank, then key, with
-// probe rotation inside each endpoint's slots.
+// creates' fair-share demand. Each start tier is in LRU rank, then key;
+// probe rotation then permutes each endpoint's start slots (probeSlot), so a
+// standing start on an endpoint that is not closed can take the probe in a
+// refused demand start's slot, and never another endpoint's.
 func (a *admission) order(intents []intent) []intent {
 	startTier := func(t admitTier) bool { return t == tierStarts || t == tierStandingStarts }
 	out := slices.Clone(intents)
@@ -376,17 +380,13 @@ func (a *admission) order(intents []intent) []intent {
 		}
 		return x.Key.Leg < y.Key.Leg || (x.Key.Leg == y.Key.Leg && x.Key.ID < y.Key.ID)
 	})
-	for lo := 0; lo < len(out); {
-		tier, hi := admitTierOf(out[lo]), lo+1
-		for hi < len(out) && admitTierOf(out[hi]) == tier {
-			hi++
+	rotateProbeSlots(out, func(it intent) probeSlot {
+		if !startTier(admitTierOf(it)) {
+			return probeSlot{}
 		}
-		if startTier(tier) {
-			rotateProbeSlots(out[lo:hi], func(it intent) endpointKey { return it.Endpoint },
-				func(k endpointKey, it intent) int { return a.in.Endpoints[k].Refusals[it.Key.ID] })
-		}
-		lo = hi
-	}
+		gate, _ := a.gate(it.Endpoint)
+		return probeSlotOf(it.Endpoint, gate, it.Standing)
+	}, func(k endpointKey, it intent) int { return a.in.Endpoints[k].Refusals[it.Key.ID] })
 	for _, it := range out {
 		if admitTierOf(it) != tierPoolCreates {
 			continue
@@ -435,8 +435,9 @@ func (a *admission) admitOne(it *intent) string {
 	}
 	switch spec.class {
 	case capStarts:
-		// A standing start follows the creates, so it may spend only the
-		// tokens they leave; a demand start precedes them (createTokens 0).
+		// A start in the standing tier follows the creates, so it may spend
+		// only the tokens they leave; one in the demand tier precedes them
+		// (createTokens 0).
 		held, cause := a.startCause(it.Key, it.Endpoint, a.bucket.Tokens-a.createTokens, 0)
 		if a.starved = a.starved || cause == causeAwaitingBudget; cause != "" {
 			return cause

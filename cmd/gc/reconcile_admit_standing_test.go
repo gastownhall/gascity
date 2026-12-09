@@ -40,11 +40,14 @@ func TestAdmitDemandBeforeStandingStarts(t *testing.T) {
 	}
 }
 
-// TestAdmitStandingStartsRotateProbesWithinTheirTier pins probe rotation
-// within the standing tier: on a half-open endpoint, the standing start
-// refused least this episode is the one probe its tier offers, and a
-// standing start never takes the probe from a demand start.
-func TestAdmitStandingStartsRotateProbesWithinTheirTier(t *testing.T) {
+// TestAdmitStandingStartsRotateProbes pins probe rotation for standing
+// starts. On an endpoint whose gate is not closed, the start refused least
+// this episode is its one probe, whatever its wake class: a demand start
+// refused on every window cannot keep a standing start from probing and
+// closing the breaker, and equal refusals keep the class order. On a closed
+// endpoint, which has no probe, a demand start stays ahead of a standing one
+// however often it was refused.
+func TestAdmitStandingStartsRotateProbes(t *testing.T) {
 	in := admitIn(5, 4)
 	in.Endpoints = map[endpointKey]endpointView{"provider:a": {Gate: gateProbe, Refusals: map[string]int{"gc-1": 3}}}
 	res := admit(in, []intent{standingStartOn(1, "provider:a", -time.Hour), standingStartOn(2, "provider:a", -time.Minute)})
@@ -53,8 +56,66 @@ func TestAdmitStandingStartsRotateProbesWithinTheirTier(t *testing.T) {
 	}
 	in.Endpoints["provider:a"] = endpointView{Gate: gateProbe, Refusals: map[string]int{"gc-3": 3}}
 	res = admit(in, []intent{standingStartOn(1, "provider:a", -time.Hour), startOn(3, "provider:a", 0)})
+	if got := fmt.Sprint(keysOf(res.Admitted)); got != "[start:gc-1]" {
+		t.Fatalf("admitted %v, want the standing start's probe: the demand start was refused three times", got)
+	}
+	in.Endpoints["provider:a"] = endpointView{Gate: gateProbe}
+	res = admit(in, []intent{standingStartOn(1, "provider:a", -time.Hour), startOn(3, "provider:a", 0)})
 	if got := fmt.Sprint(keysOf(res.Admitted)); got != "[start:gc-3]" {
-		t.Fatalf("admitted %v, want the demand start's probe even with more refusals", got)
+		t.Fatalf("admitted %v, want the demand start's probe when neither was refused", got)
+	}
+
+	closed := admitIn(1, 4)
+	closed.Endpoints = map[endpointKey]endpointView{"provider:a": {Gate: gateClosed, Refusals: map[string]int{"gc-3": 3}}}
+	res = admit(closed, []intent{standingStartOn(1, "provider:a", -time.Hour), startOn(3, "provider:a", 0)})
+	if got := fmt.Sprint(keysOf(res.Admitted)); got != "[start:gc-3]" {
+		t.Fatalf("closed endpoint: admitted %v, want the demand start ahead of the standing one", got)
+	}
+}
+
+// TestAdmitStandingProbeTakesOnlyItsEndpointsDemandSlot pins where a
+// rotated standing probe lands: in its own endpoint's start slots only. A
+// standing start on a half-open endpoint with no demand start of its own
+// stays behind another endpoint's demand start; with a refused demand start
+// of its own, it takes that start's slot, not the other endpoint's.
+func TestAdmitStandingProbeTakesOnlyItsEndpointsDemandSlot(t *testing.T) {
+	in := admitIn(1, 4)
+	in.Endpoints = map[endpointKey]endpointView{"provider:a": {Gate: gateProbe}}
+	res := admit(in, []intent{standingStartOn(1, "provider:a", -time.Hour), startOn(2, "", 0)})
+	if got := fmt.Sprint(keysOf(res.Admitted)); got != "[start:gc-2]" {
+		t.Fatalf("admitted %v, want the other endpoint's demand start ahead of the standing probe", got)
+	}
+
+	in = admitIn(2, 4)
+	in.Endpoints = map[endpointKey]endpointView{"provider:a": {Gate: gateProbe, Refusals: map[string]int{"gc-3": 3}}}
+	res = admit(in, []intent{standingStartOn(1, "provider:a", -time.Hour), startOn(2, "", 0), startOn(3, "provider:a", -2*time.Hour)})
+	if got := fmt.Sprint(keysOf(res.Admitted)); got != "[start:gc-1 start:gc-2]" {
+		t.Fatalf("admitted %v, want the standing probe in the refused demand start's slot, then the other endpoint's start", got)
+	}
+}
+
+// TestAllocatorExplicitWakeOfAlwaysNamedRowIsADemandStart is the v2 half of
+// the explicit-wake rule: a stopped always named row with an explicit wake
+// request (gc session wake, the API wake, gc nudge, message delivery) keeps
+// its named-always reason but is a demand wake, so its start is admitted
+// ahead of an idle always named row's standing start that has waited longer.
+func TestAllocatorExplicitWakeOfAlwaysNamedRowIsADemandStart(t *testing.T) {
+	d := newAllocFixture(t, chatCity("always")).sessions(chatRow("gc-1", "1", "wake_request", "explicit")).decide()
+	e := entryOf(t, d, "gc-1")
+	if e.Desired != desireWake || e.Reason != "named-always" || e.Standing {
+		t.Fatalf("explicitly woken always named row = %s/%s standing %v, want a demand named-always wake", e.Desired, e.Reason, e.Standing)
+	}
+
+	k := rowKey{Leg: "sessions", ID: "gc-1"}
+	row := censusRow{Key: k, Info: session.Info{ID: "gc-1", SessionName: "s-gc-1", State: "asleep", SleptAt: admitT0.Add(-time.Minute).Format(time.RFC3339)}}
+	woken, ok := (&rowFacts{w: &World{Now: allocNow}, k: k, row: row, found: true, entry: e}).startIntent(decideStart)
+	if !ok || woken.Kind != intentStart || woken.Standing {
+		t.Fatalf("startIntent = (%+v, %v), want a demand start", woken, ok)
+	}
+	woken.Key = k // the decide loop keys every arm's intent to its row
+	res := admit(admitIn(1, 4), []intent{standingStartOn(2, "", -time.Hour), woken})
+	if got := fmt.Sprint(keysOf(res.Admitted)); got != "[start:gc-1]" {
+		t.Fatalf("admitted %v, want the explicitly woken row's start ahead of the longer-waiting standing start", got)
 	}
 }
 

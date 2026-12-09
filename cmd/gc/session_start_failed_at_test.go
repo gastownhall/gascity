@@ -176,6 +176,50 @@ func TestLegacyStartFailureStampsLastStartFailedAt(t *testing.T) {
 		}
 		requireStartFailedStamp(t, got, env.clk.Now())
 	})
+
+	// A start with no PreWake undo to apply (the PreWake ran without a runtime
+	// lease, with no city runtime dir) clears last_woke_at directly; the stamp
+	// rides that write.
+	t.Run("failure without a PreWake undo clears last_woke_at", func(t *testing.T) {
+		e := newCapacityEnv(t, false, "s")
+		c := asleepSession(t, e, map[string]string{"last_woke_at": e.clk.Now().Add(-time.Minute).UTC().Format(time.RFC3339)})
+		commitStartFailure(startResult{
+			prepared: preparedStart{candidate: c},
+			err:      boom,
+			outcome:  TraceOutcomeProviderError,
+		}, sessionFrontDoor(e.store), e.clk, events.Discard, 0, io.Discard, nil)
+		requireStartFailedStamp(t, e.bead(t, c.info.ID), e.clk.Now())
+	})
+
+	// A relaunch of an abandoned creating row keeps its creating marker and
+	// the last_woke_at its PreWake wrote, so the stale-creating reaper cannot
+	// close it before the retry: the failure only stamps, and the fresh
+	// last_woke_at still ranks it.
+	t.Run("relaunch keeps its creating marker", func(t *testing.T) {
+		e := newCapacityEnv(t, false, "r")
+		woke := e.clk.Now().Add(-time.Second).UTC().Format(time.RFC3339)
+		c := e.session(t, "r", "", map[string]string{
+			"session_name": "r", "template": "r", "state": "creating", "generation": "2",
+			"continuation_epoch": "1", "instance_token": "tok-r", "last_woke_at": woke,
+		})
+		undo := preWakeUndo{
+			token:   "tok-r",
+			written: session.MetadataPatch{"state": "creating", "last_woke_at": woke},
+			restore: session.MetadataPatch{"state": "creating", "last_woke_at": ""},
+		}
+		commitStartFailure(startResult{
+			prepared: preparedStart{candidate: c, preWakeUndo: undo},
+			err:      boom,
+			outcome:  TraceOutcomeProviderError,
+		}, sessionFrontDoor(e.store), e.clk, events.Discard, 0, io.Discard, nil)
+		got := e.bead(t, c.info.ID)
+		if got.Metadata["state"] != "creating" || got.Metadata["last_woke_at"] != woke {
+			t.Fatalf("state %q last_woke_at %q, want the creating marker and its last_woke_at %q kept", got.Metadata["state"], got.Metadata["last_woke_at"], woke)
+		}
+		if got, want := got.Metadata[lastStartFailedAt], e.clk.Now().UTC().Format(time.RFC3339); got != want {
+			t.Fatalf("%s = %q, want the failure time %q", lastStartFailedAt, got, want)
+		}
+	})
 }
 
 // TestAbandonStampsLastStartFailedAt is AC-6 of ga-z4joq0 in v2: the

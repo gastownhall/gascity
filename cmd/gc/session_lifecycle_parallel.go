@@ -189,7 +189,8 @@ type startCandidate struct {
 	// standing mirrors the candidate's AwakeDecision.Standing at the append
 	// site: a wake configuration alone produces (named-always, min-active,
 	// pin) for a session with no work. A contended wake budget spends its
-	// slots on demand candidates first (sortCandidatesByWakeFairness). Zero
+	// slots on demand candidates first (sortCandidatesByWakeFairness), but
+	// for the probe of an endpoint that is not closed (probeSlot). Zero
 	// (demand) on the non-pipeline construction sites, which never sort.
 	standing bool
 
@@ -284,12 +285,6 @@ func sortCandidatesByWakeFairness(candidates []startCandidate) {
 		}
 		return wakeFairnessTime(candidates[i]).Before(wakeFairnessTime(candidates[j]))
 	})
-}
-
-// demandPrefixLen is the length of the demand prefix of candidates sorted by
-// sortCandidatesByWakeFairness: the index of the first standing candidate.
-func demandPrefixLen(candidates []startCandidate) int {
-	return sort.Search(len(candidates), func(i int) bool { return candidates[i].standing })
 }
 
 func (c startCandidate) logicalTemplate(cfg *config.City) string {
@@ -5801,11 +5796,11 @@ func executePlannedStartsTraced(
 		sortCandidatesByWakeFairness(ready)
 		// Probe rotation: among sessions on a refusing endpoint, the ones
 		// refused least this episode go first, so a poisoned oldest session
-		// cannot monopolize the half-open probe. It rotates within each class
-		// so a standing session never takes a demand session's slot.
-		demand := demandPrefixLen(ready)
-		sortCandidatesByProbeRotation(ready[:demand], capacityGuard)
-		sortCandidatesByProbeRotation(ready[demand:], capacityGuard)
+		// cannot monopolize the half-open probe. It crosses the wake classes
+		// only within the slots of an endpoint that is not closed (probeSlot):
+		// a standing session takes a demand session's slot only to probe its
+		// own endpoint.
+		sortCandidatesByProbeRotation(ready, capacityGuard)
 		for offset := 0; offset < len(ready); {
 			if wakeCount >= maxWakes {
 				for _, candidate := range ready[offset:] {
