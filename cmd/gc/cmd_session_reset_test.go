@@ -83,6 +83,9 @@ func TestCmdSessionReset_ClearsCircuitBreaker(t *testing.T) {
 	if code := cmdSessionReset([]string{identity}, "", &stdout, &stderr, false); code != 0 {
 		t.Fatalf("cmdSessionReset = %d, want 0; stderr=%s", code, stderr.String())
 	}
+	if strings.Contains(stderr.String(), "warning: clearing session circuit breaker") {
+		t.Fatalf("stderr = %q, want no breaker-clear warning when the controller clears the breaker", stderr.String())
+	}
 
 	if cb.IsOpen(identity, now.Add(time.Minute)) {
 		t.Fatalf("breaker still OPEN for %q after `gc session reset %s`", identity, identity)
