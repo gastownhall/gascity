@@ -693,6 +693,42 @@ func TestBdStoreReadDoesNotRetryOwnExecTimeout(t *testing.T) {
 	}
 }
 
+// TestBdStoreReadRetriesTransportErrors guards that excluding the exec
+// runner's own deadline from read retry does not over-exclude: transport
+// faults, including deadline text that bd itself reported, stay retryable.
+func TestBdStoreReadRetriesTransportErrors(t *testing.T) {
+	for _, failure := range []string{
+		"invalid connection",
+		"driver: bad connection",
+		"read tcp 127.0.0.1:53001->127.0.0.1:3306: connection reset by peer",
+		"write tcp 127.0.0.1:53001->127.0.0.1:3306: broken pipe",
+		"dial tcp 127.0.0.1:3306: i/o timeout",
+		"Error: dial tcp 127.0.0.1:3306: context deadline exceeded",
+		"exit status 1: bd: query timed out after 5s",
+	} {
+		t.Run(failure, func(t *testing.T) {
+			lists := 0
+			runner := func(_, _ string, args ...string) ([]byte, error) {
+				if args[0] != "list" {
+					return nil, fmt.Errorf("unexpected bd %s", args[0])
+				}
+				lists++
+				if lists == 1 {
+					return nil, errors.New("exit status 1: " + failure)
+				}
+				return []byte(`[{"id":"gc-1","title":"run","status":"open","issue_type":"task","labels":["order-run:dolt-health"]}]`), nil
+			}
+			got, err := beads.NewBdStore("/city", runner).List(beads.ListQuery{Label: "order-run:dolt-health"})
+			if err != nil {
+				t.Fatalf("List after one %q failure: %v", failure, err)
+			}
+			if lists != 2 || len(got) != 1 || got[0].ID != "gc-1" {
+				t.Fatalf("List = %+v after %d bd list runs, want gc-1 after one retry", got, lists)
+			}
+		})
+	}
+}
+
 func TestBdStoreGetWispTierFailureWithNoMatchTextIsNotNotFound(t *testing.T) {
 	// A failure can carry bd's no-match wording without bd having answered:
 	// a transport fault that outlasted the read retries, or an infrastructure
