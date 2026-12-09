@@ -627,6 +627,122 @@ func TestRegisterCityWithSupervisorNonTimeoutReloadFailureStillRetries(t *testin
 	}
 }
 
+// When only the retry reload times out, the reconcile was still queued:
+// fall through to the readiness wait instead of failing outright.
+func TestRegisterCityWithSupervisorRetryReloadTimeoutWaitsForReadiness(t *testing.T) {
+	gcHome := t.TempDir()
+	t.Setenv("GC_HOME", gcHome)
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	if err := os.MkdirAll(cityPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"bright-lights\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reloads := 0
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int { return 0 },
+		func(_, stderr io.Writer) int {
+			reloads++
+			if reloads == 1 {
+				_, _ = io.WriteString(stderr, "gc supervisor reload: supervisor not responding (may be shutting down); try 'gc supervisor start'\n")
+				return 1
+			}
+			_, _ = io.WriteString(stderr, "gc supervisor reload: reconcile did not finish before timeout\n")
+			return 1
+		},
+		func() int { return 0 },
+		func(string) (bool, string, bool) { return false, "", true },
+		20*time.Millisecond,
+		time.Millisecond,
+	)
+	waits := 0
+	waitForSupervisorCityHook = func(string, bool, time.Duration, io.Writer) error {
+		waits++
+		return nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := registerCityWithSupervisor(cityPath, &stdout, &stderr, "gc register", true)
+	if code != 0 {
+		t.Fatalf("registerCityWithSupervisor code = %d, want 0\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	if waits != 1 {
+		t.Fatalf("waitForSupervisorCityHook called %d times, want 1 (a timed-out retry reload still reaches the wait)", waits)
+	}
+	if strings.Contains(stderr.String(), "reconcile failed") {
+		t.Fatalf("stderr = %q, want no reconcile-failed for a timed-out retry reload", stderr.String())
+	}
+}
+
+// A timed-out retry reload on the controller-lock path is also an async
+// reconcile: fall through to the second readiness wait, not "reconcile
+// retry failed".
+func TestRegisterCityWithSupervisorControllerLockRetryReloadTimeoutWaits(t *testing.T) {
+	gcHome := t.TempDir()
+	t.Setenv("GC_HOME", gcHome)
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	if err := os.MkdirAll(cityPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"bright-lights\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	initialInfo, err := os.Stat(tomlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialMod := initialInfo.ModTime()
+
+	reloads := 0
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int { return 0 },
+		func(_, stderr io.Writer) int {
+			reloads++
+			if reloads == 1 {
+				return 0
+			}
+			_, _ = io.WriteString(stderr, "gc supervisor reload: reconcile did not finish before timeout\n")
+			return 1
+		},
+		func() int { return 4242 },
+		func(string) (bool, string, bool) {
+			info, err := os.Stat(tomlPath)
+			if err != nil {
+				t.Fatalf("stat city.toml: %v", err)
+			}
+			if reloads >= 2 && info.ModTime().After(initialMod) {
+				return true, "", true
+			}
+			return false, "init_failed", true
+		},
+		20*time.Millisecond,
+		time.Millisecond,
+	)
+	supervisorCityErrorHook = func(string) string {
+		return "controller lock: controller already running"
+	}
+	waitForSupervisorControllerStopHook = func(string, time.Duration) error { return nil }
+
+	var stdout, stderr bytes.Buffer
+	code := registerCityWithSupervisor(cityPath, &stdout, &stderr, "gc register", true)
+	if code != 0 {
+		t.Fatalf("registerCityWithSupervisor code = %d, want 0\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	if reloads != 2 {
+		t.Fatalf("reloadSupervisorHook called %d times, want 2", reloads)
+	}
+	if strings.Contains(stderr.String(), "reconcile retry failed") {
+		t.Fatalf("stderr = %q, want no reconcile-retry-failed for a timed-out retry reload", stderr.String())
+	}
+}
+
 // reloadSupervisorForCityStart classifies the hook's exit code together with
 // its stderr: only a whole-line timeout report means the reconcile was
 // queued, everything else keeps the fatal handling.

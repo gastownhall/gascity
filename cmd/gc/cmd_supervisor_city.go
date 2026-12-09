@@ -532,11 +532,11 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 			keepRegisteredCity(entry, stderr, commandName, "supervisor did not start after retry")
 			return 1
 		}
-		if reloadSupervisorHook(stdout, stderr) != 0 {
+		reload = reloadSupervisorForCityStart(stdout, stderr)
+		if reload == cityStartReloadFailed {
 			keepRegisteredCity(entry, stderr, commandName, "reconcile failed")
 			return 1
 		}
-		reload = cityStartReloadAcked
 	}
 	if reload == cityStartReloadPending {
 		fmt.Fprintf(stderr, "%s: supervisor reload timed out before its reconcile finished; waiting for the city to start\n", commandName) //nolint:errcheck // best-effort stderr
@@ -625,7 +625,7 @@ func retrySupervisorCityStartAfterControllerLock(cityPath string, stdout, stderr
 	if err := bumpSupervisorCityConfigModTime(cityPath); err != nil {
 		return true, errors.Join(startErr, fmt.Errorf("retry trigger failed: %w", err))
 	}
-	if reloadSupervisorHook(stdout, stderr) != 0 {
+	if reloadSupervisorForCityStart(stdout, stderr) == cityStartReloadFailed {
 		return true, fmt.Errorf("%w; reconcile retry failed", startErr)
 	}
 	if err := waitForSupervisorCityHook(cityPath, true, supervisorCityStartTimeout(cityPath), stdout); err != nil {
