@@ -732,6 +732,16 @@ resource = "listener_helper"
 calls = 1
 
 [[count]]
+path = "cmd/gc/cmd_suspend_supervisor_route_test.go"
+resource = "http_test_server"
+calls = 1
+
+[[count]]
+path = "cmd/gc/cmd_suspend_wake_test.go"
+resource = "net_listen"
+calls = 1
+
+[[count]]
 path = "cmd/gc/cmd_wait_partial_test.go"
 resource = "http_test_server"
 calls = 1
