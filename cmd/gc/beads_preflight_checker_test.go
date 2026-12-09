@@ -83,6 +83,23 @@ func TestPreflightDatabaseSchemaCursorsReaderNeverDialsProxiedOrUnresolvedScopes
 	}
 }
 
+// A direct/server scope's cursors are read over the pooled handle, both lanes
+// in one round trip, and handed to schema_compat as read.
+func TestPreflightDatabaseSchemaCursorsReaderReadsBothLanes(t *testing.T) {
+	db := sql.OpenDB(cursorConnector{main: 74, ignored: 31})
+	t.Cleanup(func() { _ = db.Close() })
+	read := preflightDatabaseSchemaCursorsReaderWith(
+		func(string) (contract.DoltConnectionTarget, bool, error) {
+			return contract.DoltConnectionTarget{Host: "127.0.0.1", Port: "3307", Database: "gascity", DoltMode: "server"}, true, nil
+		},
+		func(contract.DoltConnectionTarget) (*sql.DB, error) { return db, nil },
+	)
+	main, ignored, ok, err := read("/city")
+	if err != nil || !ok || main != 74 || ignored != 31 {
+		t.Fatalf("read = main %d ignored %d ok %v err %v, want 74/31 read", main, ignored, ok, err)
+	}
+}
+
 func TestPreflightDatabaseSchemaCursorsReaderSurfacesOpenErrors(t *testing.T) {
 	wantErr := errors.New("dial tcp 127.0.0.1:3307: connection refused")
 	read := preflightDatabaseSchemaCursorsReaderWith(

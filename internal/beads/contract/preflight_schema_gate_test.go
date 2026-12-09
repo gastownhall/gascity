@@ -351,7 +351,8 @@ func TestPreflightPromotionRefusesAnUnreadableBd(t *testing.T) {
 // IsBDAbsentError is the one classifier both native schema gates (this
 // package's bd_series check and the beads-workspace binding) use for "no bd
 // answers this scope": only a missing executable counts, however it is
-// wrapped, and only as the typed error, never as message text.
+// wrapped, and only as a typed error (exec.ErrNotFound, or ErrBDNotFound from
+// gc's own bd resolver), never as message text.
 func TestIsBDAbsentErrorMatchesOnlyAMissingExecutable(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -360,6 +361,7 @@ func TestIsBDAbsentErrorMatchesOnlyAMissingExecutable(t *testing.T) {
 	}{
 		{"no bd executable", bdNotInstalled(), true},
 		{"wrapped", fmt.Errorf("running bd version: %w", bdNotInstalled()), true},
+		{"gc's resolver found no bd", fmt.Errorf("%w: %w", ErrBDNotFound, errors.New("bd not found in PATH")), true},
 		{"no error", nil, false},
 		{"pinned bd is gone", &os.PathError{Op: "fork/exec", Path: "/opt/bd/1.3.4/bd", Err: syscall.ENOENT}, false},
 		{"timeout", fmt.Errorf("bd version: %w", context.DeadlineExceeded), false},
@@ -370,6 +372,35 @@ func TestIsBDAbsentErrorMatchesOnlyAMissingExecutable(t *testing.T) {
 			if got := IsBDAbsentError(tc.err); got != tc.want {
 				t.Fatalf("IsBDAbsentError(%v) = %v, want %v", tc.err, got, tc.want)
 			}
+		})
+	}
+}
+
+// CheckSchemaCompat is the exported single-check entry a live native handle's
+// owner (WI-5 stand-down) uses; it must give exactly the verdict the full
+// preflight records for schema_compat.
+func TestCheckSchemaCompatMatchesPreflight(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		main, ignored int
+		want          PreflightCheckState
+	}{
+		{name: "equal", main: 66, ignored: 26, want: PreflightCheckPass},
+		{name: "main ahead", main: 74, ignored: 26, want: PreflightCheckFail},
+		{name: "ignored ahead", main: 66, ignored: 31, want: PreflightCheckFail},
+		{name: "behind", main: 60, ignored: 20, want: PreflightCheckPass},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checker := schemaGateChecker("", cursorsAt(tc.main, tc.ignored))
+			single := checker.CheckSchemaCompat("/city")
+			if single.ID != PreflightCheckSchemaCompat || single.State != tc.want {
+				t.Fatalf("CheckSchemaCompat = %s/%s, want schema_compat/%s", single.ID, single.State, tc.want)
+			}
+			full, err := checker.Check("/city")
+			if err != nil {
+				t.Fatalf("Check: %v", err)
+			}
+			assertCheckState(t, full, PreflightCheckSchemaCompat, single.State)
 		})
 	}
 }

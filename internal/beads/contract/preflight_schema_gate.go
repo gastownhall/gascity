@@ -113,25 +113,33 @@ func (c PreflightChecker) seriesLibraryVersion() string {
 	return strings.TrimSpace(c.PinnedBeadsLibraryVersion)
 }
 
+// ErrBDNotFound marks a `bd version` read that failed because gc's own bd
+// resolver found no bd executable for the scope (not a timeout, a kill or an
+// environment projection failure). A BDVersion reader wraps it, or
+// exec.ErrNotFound, so IsBDAbsentError can tell "no bd" from "bd that did not
+// answer".
+var ErrBDNotFound = errors.New("bd executable not found")
+
 // IsBDAbsentError reports whether err, from running `bd version`, means no bd
-// executable was found: exec.ErrNotFound, however it is wrapped. It proves only
-// that the PATH gc itself searched has no bd, and it is the one `bd version`
-// failure both native schema gates (the bd_series check here and the
-// beads-workspace binding) read as "no bd answers this scope". Every other
-// failure (a timeout, a non-zero exit, a bd that cannot be executed, an
-// environment gc could not build) leaves a bd that may still be serving the
-// scope, so its release series stays unconfirmed. It matches the typed error
-// only, never message text.
+// executable was found: exec.ErrNotFound, or ErrBDNotFound from gc's own bd
+// resolver, however it is wrapped. It proves only that the PATH gc itself
+// searched has no bd, and it is the one `bd version` failure both native
+// schema gates (the bd_series check here and the beads-workspace binding) read
+// as "no bd answers this scope". Every other failure (a timeout, a non-zero
+// exit, a bd that cannot be executed, an environment gc could not build)
+// leaves a bd that may still be serving the scope, so its release series stays
+// unconfirmed. It matches the typed errors only, never message text.
 func IsBDAbsentError(err error) bool {
-	return errors.Is(err, exec.ErrNotFound)
+	return errors.Is(err, exec.ErrNotFound) || errors.Is(err, ErrBDNotFound)
 }
 
 // bdSeriesAbsentSummary is the bd_series WARN for a bd that is not installed:
 // `bd version` failed because no bd executable was found (IsBDAbsentError).
-// It is the one bd_series outcome the unreachable-bd-context promotion may
-// treat like the bd-context checks: with no bd installed, no bd answers this
-// scope for the library to split-brain against, identity was verified over
-// SQL, and schema_compat still gates a store ahead of the library.
+// It is the one bd_series outcome the unreachable-bd-context promotion (the G1
+// exception) may treat like the bd-context checks: with no bd installed, no bd
+// answers this scope for the library to split-brain against, provided gc
+// itself verified identity and schema over SQL, and schema_compat still gates
+// a store ahead of the library.
 const bdSeriesAbsentSummary = "bd is not installed (no bd executable found); bd release series could not be confirmed"
 
 // bdSeriesUnreadableSummary is the bd_series WARN for a `bd version` that
@@ -144,6 +152,21 @@ const bdSeriesUnreadableSummary = "bd version could not be read; bd release seri
 // bdVersionErrorDiagnostic is the AdditionalDiagnostics key that carries the
 // `bd version` error, so an unconfirmed series names its cause.
 const bdVersionErrorDiagnostic = "bd_version_error"
+
+// Deferred-proof summaries: an external endpoint's identity and schema are
+// verified by the library at native open, not by gc over SQL. They PASS the
+// checks but are not proofs the G1 exception may rest on.
+const (
+	identityDeferredSummary = "database identity deferred to native-open verification (external endpoint)"
+	schemaDeferredSummary   = "database schema deferred to native-open verification (external endpoint)"
+)
+
+// SchemaCheckDeferred reports whether a schema_compat result is the deferred
+// PASS of an external endpoint whose cursors gc could not read: no proof was
+// made, the library's open-time drift check is the gate.
+func SchemaCheckDeferred(result PreflightCheckResult) bool {
+	return result.ID == PreflightCheckSchemaCompat && result.State == PreflightCheckPass && result.Summary == schemaDeferredSummary
+}
 
 // CheckBDSeries runs the bd_series check on its own: FAIL when the bd CLI is a
 // newer release series than the linked beads library, PASS when it is not,
@@ -191,6 +214,13 @@ func (c PreflightChecker) checkBDSeries() (result PreflightCheckResult, bdAbsent
 	}
 }
 
+// CheckSchemaCompat runs the schema_compat check on its own for scope. It is
+// exported so a holder of a live native handle (WI-5's stand-down) re-runs the
+// exact decision preflight makes, rather than a copy of it.
+func (c PreflightChecker) CheckSchemaCompat(scope string) PreflightCheckResult {
+	return c.checkSchemaCompat(scope)
+}
+
 // checkSchemaCompat is an ahead-only backport of main's checkSchemaCompat: it
 // FAILs when either schema lane is ahead of the linked library's ceiling, WARNs
 // when the cursors cannot be read, and PASSes (deferred) for an external
@@ -205,7 +235,7 @@ func (c PreflightChecker) checkSchemaCompat(scope string) PreflightCheckResult {
 	main, ignored, ok, err := c.DatabaseSchemaCursors(scope)
 	if err != nil || !ok {
 		if c.DeferIdentityToNativeOpen != nil && c.DeferIdentityToNativeOpen(scope) {
-			return NewPreflightCheckResult(PreflightCheckSchemaCompat, PreflightCheckPass, "database schema deferred to native-open verification (external endpoint)", details)
+			return NewPreflightCheckResult(PreflightCheckSchemaCompat, PreflightCheckPass, schemaDeferredSummary, details)
 		}
 		return NewPreflightCheckResult(PreflightCheckSchemaCompat, PreflightCheckWarn, "database schema could not be confirmed", details)
 	}

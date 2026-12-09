@@ -11,6 +11,7 @@ go_library(
     deps = [
         "//internal/beadmeta",
         "//internal/beads/contract",
+        "//internal/beads/proxyendpoint",
         "//internal/deps",
         "//internal/doltversion",
         "//internal/fsys",
@@ -134,6 +135,7 @@ go_test(
         "native_dolt_store_reconnect_test.go",
         "native_dolt_store_test.go",
         "native_dolt_store_update_retry_test.go",
+        "native_standdown_test.go",
         "native_step_topology_test.go",
         "query_ids_test.go",
         "query_seek_test.go",

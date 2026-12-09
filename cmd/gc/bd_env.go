@@ -95,34 +95,11 @@ func bdContextCommandRunnerForCity(cityPath string) beads.CommandRunner {
 // Returning "" means no pin was configured anywhere, and the caller keeps its
 // own ambient executable lookup.
 func workspacePinnedBdBinary(cityPath string) (string, error) {
-	pinned, err := workspacePinnedBdBinaryOptional(cityPath)
+	selection, err := workspaceBdSelection(cityPath)
 	if err != nil {
 		return "", err
 	}
-	if pinned != "" {
-		return pinned, nil
-	}
-	// This re-stats and re-parses the city.toml that
-	// workspacePinnedBdBinaryOptional already read, solely to re-answer whether
-	// workspace.env configured a PATH at all. The duplicate is deliberate: it
-	// keeps the optional resolver's contract to a single answer ("which bd is
-	// pinned") rather than returning an intermediate signal that exists only
-	// for this one strict caller. Both loads use the no-refresh loader, which
-	// omits the managed-provider-shim rewrite the full loader performs, so what
-	// repeats here is a parse and not a side effect.
-	if _, err := os.Stat(filepath.Join(cityPath, "city.toml")); errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	} else if err != nil {
-		return "", err
-	}
-	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
-	if err != nil {
-		return "", err
-	}
-	if _, configured := cfg.Workspace.Env["PATH"]; configured {
-		return "", fmt.Errorf("workspace.env PATH is configured but contains no executable bd at an absolute path")
-	}
-	return "", nil
+	return selection.strictPin()
 }
 
 // workspacePinnedBdBinaryOptional resolves an explicitly configured bd
@@ -148,10 +125,73 @@ func workspacePinnedBdBinary(cityPath string) (string, error) {
 // mind when changing either: this function decides whether a pin exists,
 // that one only applies a pin already decided here.
 func workspacePinnedBdBinaryOptional(cityPath string) (string, error) {
-	if _, err := os.Stat(filepath.Join(cityPath, "city.toml")); errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	} else if err != nil {
+	selection, err := workspaceBdSelection(cityPath)
+	if err != nil {
 		return "", err
+	}
+	return selection.pin(), nil
+}
+
+// bdSelection is how a scope's configuration selects its bd executable, as
+// distinct from the executable it selects at a given moment. Deciding it reads
+// the city config; resolving it reads none, so a caller that resolves bd often
+// (the native stand-down monitor) keeps one selection per config and resolves
+// it on each use, as each bd subprocess's environment resolves it: an explicit
+// executable is used as is, and a searched PATH is searched again, which finds
+// a bd installed in an earlier directory.
+type bdSelection struct {
+	// pinned is an explicit executable: workspace.env BD_BIN, or an inherited
+	// BD_BIN when workspace.env configures neither BD_BIN nor PATH.
+	pinned string
+	// workspacePath is workspace.env's PATH, searched for bd on each
+	// resolution. It counts only when pathConfigured: an explicit workspace
+	// PATH is authoritative even when it holds no bd.
+	workspacePath  string
+	pathConfigured bool
+}
+
+// errWorkspacePathHasNoBd reports a configured workspace.env PATH that holds no
+// bd. Strict callers refuse it rather than run another bd in its place.
+var errWorkspacePathHasNoBd = errors.New("workspace.env PATH is configured but contains no executable bd at an absolute path")
+
+// pin is the bd the selection pins now: the explicit executable, or the first
+// bd on the configured workspace PATH ("" when that PATH holds none), or ""
+// when nothing pins bd.
+func (s bdSelection) pin() string {
+	if s.pathConfigured {
+		return bdOnWorkspacePath(s.workspacePath)
+	}
+	return s.pinned
+}
+
+// strictPin is pin, but a configured workspace PATH that holds no bd is
+// errWorkspacePathHasNoBd rather than an empty pin.
+func (s bdSelection) strictPin() (string, error) {
+	pinned := s.pin()
+	if pinned == "" && s.pathConfigured {
+		return "", errWorkspacePathHasNoBd
+	}
+	return pinned, nil
+}
+
+// executable is the bd the selection runs now: the strict pin, else the bd on
+// the process PATH (errBdNotOnPath when there is none).
+func (s bdSelection) executable() (string, error) {
+	pinned, err := s.strictPin()
+	if err != nil || pinned != "" {
+		return pinned, err
+	}
+	return bdOnPath()
+}
+
+// workspaceBdSelection reads how workspace.env, or an inherited BD_BIN, selects
+// bd: the decision half of workspacePinnedBdBinaryOptional, from one config
+// load. A configured workspace PATH is kept to be searched, not searched here.
+func workspaceBdSelection(cityPath string) (bdSelection, error) {
+	if _, err := os.Stat(filepath.Join(cityPath, "city.toml")); errors.Is(err, os.ErrNotExist) {
+		return bdSelection{}, nil
+	} else if err != nil {
+		return bdSelection{}, err
 	}
 	// Resolving an executable is an environment-only operation. Use the
 	// no-refresh loader here: the full loader rewrites the generated managed
@@ -160,35 +200,24 @@ func workspacePinnedBdBinaryOptional(cityPath string) (string, error) {
 	// entrypoint.
 	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
 	if err != nil {
-		return "", err
+		return bdSelection{}, err
 	}
 	env := expandEnvMap(cfg.Workspace.Env)
 	if raw := strings.TrimSpace(env["BD_BIN"]); raw != "" {
 		if !filepath.IsAbs(raw) {
-			return "", fmt.Errorf("workspace.env BD_BIN must be an absolute executable path")
+			return bdSelection{}, fmt.Errorf("workspace.env BD_BIN must be an absolute executable path")
 		}
 		candidate, err := exec.LookPath(raw)
 		if err != nil {
-			return "", fmt.Errorf("workspace.env BD_BIN %q is not executable: %w", raw, err)
+			return bdSelection{}, fmt.Errorf("workspace.env BD_BIN %q is not executable: %w", raw, err)
 		}
-		return candidate, nil
+		return bdSelection{pinned: candidate}, nil
 	}
-	pathValue, configured := env["PATH"]
-	if configured {
-		for _, dir := range filepath.SplitList(pathValue) {
-			dir = strings.TrimSpace(dir)
-			if !filepath.IsAbs(dir) {
-				continue
-			}
-			candidate, err := exec.LookPath(filepath.Join(dir, "bd"))
-			if err == nil && filepath.IsAbs(candidate) {
-				return candidate, nil
-			}
-		}
+	if pathValue, configured := env["PATH"]; configured {
 		// An explicit workspace PATH is authoritative. Do not silently
 		// substitute the controller's ambient BD_BIN when that PATH does not
 		// contain bd; the strict caller reports the configuration error.
-		return "", nil
+		return bdSelection{workspacePath: pathValue, pathConfigured: true}, nil
 	}
 	// Fresh `gc init` runs before the generated city.toml can carry a
 	// workspace.env pin. An explicitly inherited BD_BIN is still an operator
@@ -199,16 +228,32 @@ func workspacePinnedBdBinaryOptional(cityPath string) (string, error) {
 	if raw := strings.TrimSpace(os.Getenv("BD_BIN")); raw != "" {
 		if !filepath.IsAbs(raw) {
 			warnIgnoredAmbientBdBin(raw, "not an absolute path")
-			return "", nil
+			return bdSelection{}, nil
 		}
 		candidate, err := exec.LookPath(raw)
 		if err != nil {
 			warnIgnoredAmbientBdBin(raw, "not executable")
-			return "", nil
+			return bdSelection{}, nil
 		}
-		return candidate, nil
+		return bdSelection{pinned: candidate}, nil
 	}
-	return "", nil
+	return bdSelection{}, nil
+}
+
+// bdOnWorkspacePath returns the first executable bd in a configured
+// workspace.env PATH, skipping relative entries, or "" when there is none.
+func bdOnWorkspacePath(pathValue string) string {
+	for _, dir := range filepath.SplitList(pathValue) {
+		dir = strings.TrimSpace(dir)
+		if !filepath.IsAbs(dir) {
+			continue
+		}
+		candidate, err := exec.LookPath(filepath.Join(dir, "bd"))
+		if err == nil && filepath.IsAbs(candidate) {
+			return candidate
+		}
+	}
+	return ""
 }
 
 // ambientBdBinWarnOut receives the ignored-ambient-BD_BIN warning. Tests swap
@@ -242,20 +287,34 @@ var errBdNotOnPath = errors.New("bd not found in PATH")
 // but unresolvable pin is returned verbatim rather than masked as a missing
 // binary.
 func resolveBdBinaryForScope(cityPath, scopeRoot string) (string, error) {
-	bound, err := scopeStoreIsExternallyBound(cityPath, scopeRoot)
+	selection, err := bdSelectionForScope(cityPath, scopeRoot)
 	if err != nil {
 		return "", err
 	}
-	usesCityBackend := samePath(cityPath, scopeRoot) || !scopeOverridesCityBackend(cityPath, scopeRoot)
-	if bound || usesCityBackend {
-		pinned, err := workspacePinnedBdBinary(cityPath)
-		if err != nil {
-			return "", err
-		}
-		if pinned = strings.TrimSpace(pinned); filepath.IsAbs(pinned) {
-			return pinned, nil
-		}
+	return selection.executable()
+}
+
+// bdSelectionForScope is the configuration half of resolveBdBinaryForScope:
+// how the scope's configuration selects its bd. The city scope and the scopes
+// that inherit its backend or carry a complete binding of their own take the
+// workspace selection; any other scope runs the bd on the process PATH. It
+// reads the city config, so a caller that resolves bd often keeps the
+// selection for one config and resolves it with executable on each use.
+func bdSelectionForScope(cityPath, scopeRoot string) (bdSelection, error) {
+	bound, err := scopeStoreIsExternallyBound(cityPath, scopeRoot)
+	if err != nil {
+		return bdSelection{}, err
 	}
+	usesCityBackend := samePath(cityPath, scopeRoot) || !scopeOverridesCityBackend(cityPath, scopeRoot)
+	if !bound && !usesCityBackend {
+		return bdSelection{}, nil
+	}
+	return workspaceBdSelection(cityPath)
+}
+
+// bdOnPath is the bd executable on the process PATH, the one a scope that
+// nothing pins runs, or errBdNotOnPath when there is none.
+func bdOnPath() (string, error) {
 	bdPath, err := exec.LookPath("bd")
 	if err != nil {
 		return "", errBdNotOnPath

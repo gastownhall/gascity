@@ -22,7 +22,7 @@ func seedCLIStorageRoutes(t *testing.T, cityPath string, routes *storageRoutes) 
 	t.Helper()
 	resetCLIStorageRoutes(t)
 	entry := cliStorageRoutesEntryFor(filepath.Clean(cityPath))
-	entry.once.Do(func() { entry.routes = routes })
+	entry.resolve(func() *storageRoutes { return routes })
 }
 
 // newOrphanControlFixture writes a control bead whose workflow root was

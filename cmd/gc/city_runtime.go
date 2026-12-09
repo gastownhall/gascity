@@ -155,7 +155,12 @@ type CityRuntime struct {
 
 	rec events.Recorder
 	cs  *controllerState // nil when controller-managed bead stores are unavailable
-	svc *workspacesvc.Manager
+	// nativeStandDown is the WI-5 native stand-down monitor for cs, rebuilt
+	// when cs is replaced (nativeStandDownOwner). Only the tick goroutine
+	// touches it.
+	nativeStandDown      *nativeStandDownMonitor
+	nativeStandDownOwner *controllerState
+	svc                  *workspacesvc.Manager
 
 	poolSessions      map[string]time.Duration
 	poolDeathHandlers map[string]poolDeathInfo
@@ -1218,6 +1223,23 @@ func (cr *CityRuntime) tick(
 				completeManualReload()
 			}
 		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	// WI-5: stand live native beads handles down to the bd CLI when bd changed
+	// release series or a store moved ahead of the linked library mid-run. It
+	// runs ahead of the filesystem-pressure gate: it is the data-integrity
+	// guard (a skipped tick would widen the window in which the old library
+	// can write into a migrated store), and its steady cost is a stat of the
+	// city's bd (found by a PATH lookup unless an explicit BD_BIN pins it; how
+	// the city selects bd is decided once per published config) plus one
+	// cursor read per native scope.
+	standDownStart := time.Now()
+	cr.nativeStandDownTick()
+	if trace != nil {
+		trace.RecordControllerOperation(TraceSiteControllerTickPhase, TraceReasonRetained, TraceOutcomeComplete, "native_standdown", time.Since(standDownStart), nil)
 	}
 	if ctx.Err() != nil {
 		return
@@ -3592,6 +3614,26 @@ func ensureManagedDoltPublishedForRuntime(
 	if err := healthFn(cityPath); err != nil {
 		fmt.Fprintf(stderr, "%s: managed dolt health preflight: %v\n", logPrefix, err) //nolint:errcheck // best-effort stderr
 	}
+}
+
+// nativeStandDownTick runs the native stand-down monitor (WI-5) against the
+// controller's current stores. The monitor is bound to one controllerState;
+// a replaced state gets a fresh monitor.
+func (cr *CityRuntime) nativeStandDownTick() {
+	if cr.cs == nil {
+		return
+	}
+	if cr.nativeStandDown == nil || cr.nativeStandDownOwner != cr.cs {
+		stderr, prefix := cr.stderr, cr.logPrefix
+		cr.nativeStandDown = newControllerNativeStandDownMonitor(cr.cs, func(format string, args ...any) {
+			if stderr == nil {
+				return
+			}
+			fmt.Fprintf(stderr, "%s: %s", prefix, fmt.Sprintf(format, args...)) //nolint:errcheck // best-effort stderr
+		})
+		cr.nativeStandDownOwner = cr.cs
+	}
+	cr.nativeStandDown.tick()
 }
 
 // syncBeadsAndUpdateIndex runs syncSessionBeads.

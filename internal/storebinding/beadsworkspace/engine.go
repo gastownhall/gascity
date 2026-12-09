@@ -100,7 +100,16 @@ func (p *workspaceProvider) openWorkspace(spec storebinding.BindingSpec, classes
 	if err != nil && beads.IsSchemaSkewError(err) {
 		return nil, p.schemaRefusal(fmt.Sprintf("this workspace's store is ahead of it (%v)", err))
 	}
-	return engine, err
+	if err != nil {
+		return engine, err
+	}
+	if err := p.refuseSchemaAhead(engine); err != nil {
+		if closeErr := engine.CloseStore(); closeErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("closing the refused workspace of binding %q: %w", p.spec.Name, closeErr))
+		}
+		return nil, err
+	}
+	return engine, nil
 }
 
 // ErrWorkspaceSchemaUnsupported reports a workspace this build's linked beads
@@ -157,16 +166,66 @@ func (p *workspaceProvider) refuseUnsupportedSchema() error {
 	return nil
 }
 
+// workspaceSchemaReadTimeout bounds the read of an opened workspace's two
+// schema cursors.
+const workspaceSchemaReadTimeout = 5 * time.Second
+
+// refuseSchemaAhead applies the gate's post-open half (schema_compat, the same
+// decision the factory makes for a city or rig scope) to the opened engine: it
+// reads both cursor lanes over the engine's own handle and refuses a store
+// ahead of the linked library on either. The library's own forward-drift guard
+// reads only the main lane, and a bd 1.4 may have applied ignored-lane
+// migrations on its own. An engine whose cursors cannot be read (an embedded
+// engine has no SQL handle) decides nothing, as an unreadable bd version does;
+// a running controller's stand-down monitor reads it again on every tick.
+func (p *workspaceProvider) refuseSchemaAhead(engine workspaceEngine) error {
+	native, ok := engine.(*beads.NativeDoltStore)
+	if !ok {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), workspaceSchemaReadTimeout)
+	defer cancel()
+	cursorMain, cursorIgnored, err := beads.ReadNativeDoltStoreSchemaCursors(ctx, native)
+	if err != nil {
+		return nil
+	}
+	ceilingMain, ceilingIgnored := beads.PinnedSchemaCursors()
+	result := contract.PreflightChecker{
+		DatabaseSchemaCursors: func(string) (int, int, bool, error) { return cursorMain, cursorIgnored, true, nil },
+		SchemaCeilingMain:     ceilingMain,
+		SchemaCeilingIgnored:  ceilingIgnored,
+	}.CheckSchemaCompat(p.root)
+	if result.State != contract.PreflightCheckFail {
+		return nil
+	}
+	return p.schemaRefusal(fmt.Sprintf("this workspace's store is ahead of it (its schema cursors read main v%d, ignored v%d; the library's are v%d, v%d)",
+		cursorMain, cursorIgnored, ceilingMain, ceilingIgnored))
+}
+
 func (p *workspaceProvider) schemaRefusal(cause string) error {
 	return fmt.Errorf("%w: storage binding %q uses the linked beads library (schema v%d); %s. Move the binding to the bd provider or use gc >= 1.6",
 		ErrWorkspaceSchemaUnsupported, p.spec.Name, beads.SchemaCursorMain, cause)
 }
 
-// openWorkspaceLibrary is the library open itself, after the schema gate.
+// standDownRefusal is the error every operation on this binding's engine
+// returns once gc stands its native handle down mid-run (the controller's
+// stand-down monitor, or the control dispatcher's serve loop, each in its own
+// process): bd moved to a newer release series, or the store moved ahead of
+// the linked library, after the open-time gate passed. The binding has no bd
+// CLI engine to fall back to, so the classes it serves refuse with the same
+// unsupported-schema error an open would, naming the way out.
+func (p *workspaceProvider) standDownRefusal(record beads.NativeStandDown) error {
+	return p.schemaRefusal(fmt.Sprintf("gc stood its native handle down mid-run (%s check)", record.Gate))
+}
+
+// openWorkspaceLibrary is the library open itself, after the schema gate. The
+// engine carries the binding's stand-down refusal, so a mid-run stand-down of
+// its scope fails every operation with ErrWorkspaceSchemaUnsupported.
 func (p *workspaceProvider) openWorkspaceLibrary(spec storebinding.BindingSpec, classes storebinding.ClassSet) (workspaceEngine, error) {
 	fence := beads.WithNativeDoltStoreReservedIDPrefixes(storebinding.EngineReservedPrefixes(classes)...)
+	refuse := beads.WithNativeStandDownRefusal(p.standDownRefusal)
 	if spec.Provider != ProviderID || strings.TrimSpace(spec.URL) == "" || spec.Auth != storebinding.AuthCredentialProvider {
-		return workspaceOpenNativeStore(context.Background(), p.root, fence)
+		return workspaceOpenNativeStore(context.Background(), p.root, fence, refuse)
 	}
 	executable, err := workspaceExecutable()
 	if err != nil {
@@ -186,7 +245,7 @@ func (p *workspaceProvider) openWorkspaceLibrary(spec storebinding.BindingSpec, 
 		return beads.OpenNativeStorageAtWithoutAmbientEnvWithCredentialCommand(ctx, p.root, command)
 	}
 	return beads.OpenNativeDoltStoreAtWithoutAmbientEnvWithCredentialCommand(
-		context.Background(), p.root, command, beads.WithNativeReopen(reopen), fence)
+		context.Background(), p.root, command, beads.WithNativeReopen(reopen), fence, refuse)
 }
 
 // admit hands back an opened workspace this binding may serve from, and closes
