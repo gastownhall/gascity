@@ -1652,16 +1652,21 @@ func TestClaudeLongLiteralTextIsNotOnlyABracketedPaste(t *testing.T) {
 // TestClaudePasteLeadIn pins how a Claude-family pane's literal delivery is
 // shaped by message size (issue #7669): every message over
 // claudePasteThreshold bytes is delivered as the typed lead-in line plus a
-// bracketed paste of the unchanged body.
+// bracketed paste of the unchanged body, and every message within the bound
+// keeps main's one typed send-keys -l burst — no lead-in, no staged buffer,
+// no paste — exactly as Claude Code records typed input.
 func TestClaudePasteLeadIn(t *testing.T) {
 	rows := []struct {
-		name string
-		text string
+		name  string
+		text  string
+		typed bool
 	}{
-		{"801-byte single line", strings.Repeat("a", claudePasteThreshold+1)},
-		{"1 KB multi-line", strings.Repeat("line of text\n", 80)},
-		{"1,200-byte multi-byte UTF-8", strings.Repeat("é", 600)},
-		{"4.6 KB", strings.Repeat("b", 4600)},
+		{name: "801-byte single line", text: strings.Repeat("a", claudePasteThreshold+1)},
+		{name: "1 KB multi-line", text: strings.Repeat("line of text\n", 80)},
+		{name: "1,200-byte multi-byte UTF-8", text: strings.Repeat("é", 600)},
+		{name: "4.6 KB", text: strings.Repeat("b", 4600)},
+		{name: "exactly 800 bytes", text: strings.Repeat("c", claudePasteThreshold), typed: true},
+		{name: "447-byte 11-line", text: strings.Repeat(strings.Repeat("w", 39)+"\n", 10) + strings.Repeat("w", 47), typed: true},
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
@@ -1670,6 +1675,10 @@ func TestClaudePasteLeadIn(t *testing.T) {
 			tm.exec = exec
 			if err := tm.sendLiteralText(context.Background(), "gc-claude-pane", row.text); err != nil {
 				t.Fatalf("sendLiteralText: %v", err)
+			}
+			if row.typed {
+				assertTypedBurstDelivery(t, exec.calls, row.text)
+				return
 			}
 			assertLeadInPasteDelivery(t, exec.calls, exec.loaded, row.text)
 		})
@@ -1689,4 +1698,30 @@ func tmuxSubcommands(calls [][]string) []string {
 		}
 	}
 	return subs
+}
+
+// lanePasteCounts counts load-buffer and paste-buffer calls.
+func lanePasteCounts(calls [][]string) (loads, pastes int) {
+	for _, call := range calls {
+		switch laneSubcommand(call) {
+		case "load-buffer":
+			loads++
+		case "paste-buffer":
+			pastes++
+		}
+	}
+	return loads, pastes
+}
+
+// assertTypedBurstDelivery pins a delivery that must arrive as exactly one
+// typed send-keys -l of the whole message and nothing else: no lead-in
+// line, no staged buffer, no paste.
+func assertTypedBurstDelivery(t *testing.T, calls [][]string, text string) {
+	t.Helper()
+	if got := laneTypedTexts(t, calls); !slices.Equal(got, []string{text}) {
+		t.Fatalf("typed texts = %q, want exactly the whole message", got)
+	}
+	if loads, pastes := lanePasteCounts(calls); loads != 0 || pastes != 0 {
+		t.Fatalf("typed delivery staged %d buffers and pasted %d times, want none (subcommands %q)", loads, pastes, tmuxSubcommands(calls))
+	}
 }
