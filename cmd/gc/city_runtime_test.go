@@ -10040,3 +10040,59 @@ func TestCityRuntimeReloadBeadsLifecycleWithoutRecord(t *testing.T) {
 		}
 	})
 }
+
+// writeReloadGateRigToml rewrites the city config with one pathed rig,
+// changing only [daemon] between calls.
+func writeReloadGateRigToml(t *testing.T, cityPath, shutdownTimeout string) {
+	t.Helper()
+	doc := "[workspace]\nname = \"test-city\"\n\n[beads]\nprovider = \"file\"\n\n[session]\nprovider = \"fake\"\n\n[[rigs]]\nname = \"alpha\"\npath = \"rigs/alpha\"\n"
+	if shutdownTimeout != "" {
+		doc += "\n[daemon]\nshutdown_timeout = \"" + shutdownTimeout + "\"\n"
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(doc), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+}
+
+// Runtime suspension is a lifecycle input: a suspend or resume between
+// reloads changes what a lifecycle run would do, so it must invalidate the
+// snapshot even when the config itself is unchanged — including a state
+// rewrite that only moves the epoch (issue #8848).
+func TestCityRuntimeReloadTreatsSuspensionAsLifecycleInput(t *testing.T) {
+	cityPath := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cityPath, "rigs", "alpha"), 0o755); err != nil {
+		t.Fatalf("mkdir rig dir: %v", err)
+	}
+	writeReloadGateRigToml(t, cityPath, "")
+	t.Cleanup(func() { clearBeadsReloadLifecycleRecord(cityPath) })
+	bootFileProviderCityForReload(t, cityPath)
+
+	cr := newReloadGateRuntime(t, cityPath)
+	calls := countCityRuntimeStartBeadsLifecycle(t)
+	lastProviderName := "fake"
+
+	steps := []struct {
+		name     string
+		timeout  string
+		suspend  string // suspension-state document to write first, if any
+		wantRuns int
+	}{
+		{name: "daemon-only change skips", timeout: "1s", wantRuns: 0},
+		{name: "city suspended runs", timeout: "2s", suspend: `{"city":{"suspended":true},"updated_at":"2026-12-10T01:00:00Z"}`, wantRuns: 1},
+		{name: "unchanged suspension skips", timeout: "3s", wantRuns: 1},
+		{name: "epoch-only rewrite runs", timeout: "4s", suspend: `{"updated_at":"2026-12-10T02:00:00Z"}`, wantRuns: 2},
+	}
+	for _, step := range steps {
+		if step.suspend != "" {
+			writeSuspensionState(t, cityPath, step.suspend)
+		}
+		writeReloadGateRigToml(t, cityPath, step.timeout)
+		reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+		if reply.Outcome != reloadOutcomeApplied {
+			t.Fatalf("%s: reply.Outcome = %q, want %q; error=%q", step.name, reply.Outcome, reloadOutcomeApplied, reply.Error)
+		}
+		if len(*calls) != step.wantRuns {
+			t.Fatalf("%s: beads lifecycle ran %d time(s), want %d", step.name, len(*calls), step.wantRuns)
+		}
+	}
+}
