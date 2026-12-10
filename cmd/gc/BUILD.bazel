@@ -1221,6 +1221,7 @@ go_test(
         "bd_env_library_backend_test.go",
         "bd_env_managed_recovery_unix_test.go",
         "bd_env_proxied_test.go",
+        "bd_env_scope_binary_test.go",
         "bd_env_test.go",
         "bd_env_workspace_env_lock_test.go",
         "bd_env_workspace_env_test.go",

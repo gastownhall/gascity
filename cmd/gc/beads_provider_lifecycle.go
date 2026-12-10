@@ -3783,7 +3783,30 @@ func providerLifecycleProcessEnvWithError(cityPath, provider string) ([]string, 
 	if err != nil {
 		return nil, err
 	}
-	return providerLifecycleProcessEnvFromBase(cityPath, provider, env)
+	env, err = providerLifecycleProcessEnvFromBase(cityPath, provider, env)
+	if err != nil {
+		return nil, err
+	}
+	return overlayResolvedScopeBdBinary(cityPath, cityPath, provider, env), nil
+}
+
+// overlayResolvedScopeBdBinary pins BD_BIN in a bd pack operation's
+// environment to the one absolute bd this gc resolves for the scope, so the
+// version witness, `bd init`, `bd migrate schema`, health and recover all run
+// the same named binary (the script's "${BD_BIN:-bd}" forks). A bd that does not
+// resolve — no pin, none on PATH, or a configuration fault the composed env
+// reports or the script itself will — keeps the composed env's BD_BIN: empty,
+// which masks a stale inherited value, with no new env-construction failure
+// here.
+func overlayResolvedScopeBdBinary(cityPath, scopeRoot, provider string, env []string) []string {
+	if !providerUsesBdStoreContract(provider) {
+		return env
+	}
+	bdPath, err := resolveBdBinaryForScope(cityPath, scopeRoot)
+	if err != nil || strings.TrimSpace(bdPath) == "" {
+		return env
+	}
+	return overlayEnvEntries(env, map[string]string{"BD_BIN": bdPath})
 }
 
 // providerLifecycleProcessEnvForScopeInitWithError builds the process env a
@@ -3796,6 +3819,9 @@ func providerLifecycleProcessEnvForScopeInitWithError(cityPath, scopeRoot, provi
 	if err != nil {
 		return nil, err
 	}
+	// The scope's own resolution wins over the city-scope one the base env
+	// carries: a rig that overrides the city backend resolves its own bd.
+	env = overlayResolvedScopeBdBinary(cityPath, scopeRoot, provider, env)
 	if providerUsesBdStoreContract(provider) && scopeRuntimeEnvIndependentOfCityProjection(cityPath, scopeRoot) {
 		env = providerLifecycleIndependentScopeInitEnv(cityPath, scopeRoot, env)
 	}
