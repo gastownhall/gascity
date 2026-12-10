@@ -20,18 +20,19 @@ import (
 // Drain decide reasons. A begin, cancel or void carries the drain reason
 // after the colon.
 const (
-	decideDrainBegin     = "drain-begin:"
-	decideDrainCancel    = "drain-cancel:"
-	decideDrainVoid      = "drain-void:"
-	decideStopResidue    = "drain-void:residue"
-	decideStopActive     = "stop-requested"
-	decideDrainSignal    = "drain-signal:"
-	decideAckVoid        = "drain-ack-void"             // C6a ruling 3
-	decideFloorAckCancel = "drain-ack-cancel:min-floor" // DRAIN-010, PAR-FLOORACK
-	decideWakeGrace      = "undesired-wake-grace"       // INC-003
-	decideDrainWorkKept  = "drain-kept:assigned-work"
-	decideIdleUnprovable = "drain-kept:idle-unprovable" // SESS-621
-	decideIdleStopClear  = "idle-stop-pending-clear"    // SESS-616
+	decideDrainBegin         = "drain-begin:"
+	decideDrainCancel        = "drain-cancel:"
+	decideDrainVoid          = "drain-void:"
+	decideStopResidue        = "drain-void:residue"
+	decideStopActive         = "stop-requested"
+	decideDrainSignal        = "drain-signal:"
+	decideAckVoid            = "drain-ack-void"             // C6a ruling 3
+	decideFloorAckCancel     = "drain-ack-cancel:min-floor" // DRAIN-010, PAR-FLOORACK
+	decideWakeGrace          = "undesired-wake-grace"       // INC-003
+	decideDrainWorkKept      = "drain-kept:assigned-work"
+	decideIdleUnprovable     = "drain-kept:idle-unprovable" // SESS-621
+	decideIdleStopClear      = "idle-stop-pending-clear"    // SESS-616
+	decideDrainHeartbeatKept = "drain-kept:heartbeat-hold"  // #6173
 )
 
 // Drain reasons and markers the allocation does not name.
@@ -184,10 +185,11 @@ func armDrainVoidCancel(r *rowFacts) (intent, bool) {
 	switch {
 	case p.authorized == nil || (p.keepHolds && r.entry.Desired == desireKeep):
 		return intent{}, false
-	case drainLens(r, req.Reason) || (req.Reason == reasonNoWake && workKeepsNoWakeRow(r)):
+	case drainLens(r, req.Reason) || (req.Reason == reasonNoWake && workKeepsNoWakeRow(r)) || (req.Reason == drainOrphaned && r.heartbeatKeepsOrphan()):
 		// Work assigned to a no-wake-reason row after its begin: legacy's
 		// assigned-work cancel at its ack (DRAIN-046), which the begin's
-		// keep matches (C6a2 review 1b).
+		// keep matches (C6a2 review 1b). An agent heartbeat holding the
+		// row it was begun over: legacy's heartbeat cancel lens (#6173).
 		kind = intentDrainCancel
 	case p.authorized(r, req.Reason):
 		return intent{}, false
@@ -207,6 +209,20 @@ func armDrainVoidCancel(r *rowFacts) (intent, bool) {
 // not count awake because it is blocked, which legacy still counts.
 func workKeepsNoWakeRow(r *rowFacts) bool {
 	return r.entry.AssignedWork != nil || r.inProgressWorkAssigned(releaseScope(r.row.Info, worldCfg(r.w)))
+}
+
+// heartbeatKeepsOrphan reports whether an agent heartbeat hold keeps this
+// Drain/orphaned row from its begin, and cancels its request (#6173), in
+// heartbeatKeepsUndesiredSeat's scope — the live-claim veto's pool, named
+// and agent-config facts — over pass-read facts: OperatorSuspend carries
+// what legacy's live veto reads the environment for, keeping admit pure.
+func (r *rowFacts) heartbeatKeepsOrphan() bool {
+	cfg := worldCfg(r.w)
+	return r.entry.Desired == desireDrain && r.entry.DrainReason == drainOrphaned &&
+		heartbeatHeld(r.row.Info, r.w.Now) &&
+		cfg != nil && isPoolManagedSessionInfo(r.row.Info) && !isNamedSessionInfo(r.row.Info) &&
+		sessionAgentConfigInfo(cfg, r.row.Info) != nil &&
+		r.w.OperatorSuspend[r.k] == ""
 }
 
 // inProgressWorkAssigned reports in-progress work the pass's demand read
@@ -391,7 +407,9 @@ func idleProof(w *World, info session.Info, reason string) (allowed, probe bool)
 // suspended it (v5.4); a last_woke_at a grace or more ahead gets none, as
 // legacy's skew guard (mc-qfgfd). An unexpired timer hold or quarantine is
 // not operator-dormant (D1 rule 2), so a begin proceeds where legacy
-// drains; a user-hold row is, and C6b2's direct stop owns it. An idle begin
+// drains — except a heartbeat-held pool orphan within the veto's scope,
+// which is kept and requeued at its hold's end (#6173); a user-hold row is
+// [operator-dormant], and C6b2's direct stop owns it. An idle begin
 // passes SESS-621's gate and writes the idle latch, the row's sleep policy
 // fingerprint (D2). A requested row is signaled (armSignal); an acked one
 // is A11's, and a signaled one A4's. A woken row's leftover
@@ -433,6 +451,12 @@ func armDrainBegin(r *rowFacts) (intent, bool) {
 		// (DRAIN-046), so a session it keeps running is never drained (ruling
 		// at the C6a2 review: match legacy).
 		return intent{Reason: decideDrainWorkKept}, true
+	case reason == drainOrphaned && r.heartbeatKeepsOrphan():
+		// A heartbeat-held pool orphan within the veto's scope is kept
+		// (#6173), requeued at its hold's end; HeartbeatHeld implies an empty
+		// sleep_intent, so no leftover idle-stop mark needs clearing.
+		r.after(requeueUntil(r.w.Now, session.DispositionOfInfo(info).Heartbeat))
+		return intent{Reason: decideDrainHeartbeatKept}, true
 	case e.Desired == desireDrain && wakeGracePreservesUndesiredRow(info, r.w.Now) && r.w.OperatorSuspend[r.k] == "":
 		woke, _ := parseRFC3339Metadata(info.LastWokeAt)
 		r.after(requeueUntil(r.w.Now, woke.Add(wakeUndesiredGrace)))

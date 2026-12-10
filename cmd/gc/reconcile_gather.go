@@ -138,9 +138,11 @@ type World struct {
 	SessionsStore beads.Store
 	RigStores     map[string]beads.Store
 	// OperatorSuspend is the explicit operator suspend cause (city, rig,
-	// agent or session) of each canonical row inside INC-003's grace, the
-	// only rows that read it: such a row gets no grace (v5.4 D2). Gather
-	// reads it, since operatorSuspendCause reads the environment.
+	// agent or session) of each canonical row inside INC-003's grace or
+	// held by an agent heartbeat, the only rows that read it: a grace row
+	// gets no grace (v5.4 D2), and a held row's drain reads it for the
+	// heartbeat keep's scope (#6173). Gather reads it, since
+	// operatorSuspendCause reads the environment.
 	OperatorSuspend map[rowKey]string
 	// WorkLegs are the city work legs the effects' live work read (L5) plans
 	// over: minted from the city work store, never the sessions store
@@ -309,12 +311,13 @@ func gather(e gatherEnv, p *planner, now time.Time) (World, error) {
 }
 
 // operatorSuspendCauses is operatorSuspendCause for each of rows woken
-// within INC-003's grace of now, keeping the causes only. The rig resolver
-// is costly on path-style dirs, so no other row pays for it.
+// within INC-003's grace of now or held by an agent heartbeat (#6173),
+// keeping the causes only. The rig resolver is costly on path-style dirs,
+// so no other row pays for it.
 func operatorSuspendCauses(cfg *config.City, cityPath string, rows []censusRow, st suspensionstate.State, now time.Time) map[rowKey]string {
 	causes := make(map[rowKey]string)
 	for _, row := range rows {
-		if !wakeGracePreservesUndesiredRow(row.Info, now) {
+		if !wakeGracePreservesUndesiredRow(row.Info, now) && !heartbeatHeld(row.Info, now) {
 			continue
 		}
 		if cause := operatorSuspendCause(cfg, cityPath, row.Info, st); cause != "" {

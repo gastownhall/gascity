@@ -3987,9 +3987,9 @@ func classifyOverlaySession(
 	// not be recovered merely because it is pending or creating.
 	_, sessionAlreadyDesired := desired[sn]
 	// Skip held beads — the reconciler's wakeReasons handles held_until,
-	// but we still need the bead in desired state so the reconciler
-	// doesn't classify it as orphaned. Only skip if we can't resolve
-	// the template.
+	// and a held pool seat that leaves the desired set is held open by the
+	// orphaned drain's heartbeat keep (#6173), not by desired state. Only
+	// skip if we can't resolve the template.
 	template := resolvedSessionTemplateInfo(info, cfg)
 	if template == "" {
 		return overlayVerdict{}

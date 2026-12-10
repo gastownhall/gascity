@@ -455,7 +455,9 @@ func TestGatherReadsOperatorSuspendOnlyInsideGrace(t *testing.T) {
 // TestDrainBeginsUnderHoldOrQuarantineAsLegacy (owner ruling: an unexpired
 // hold or quarantine is not operator-dormant, D1 rule 2). Kills a begin
 // withheld where legacy drains: a live quarantined row the allocation
-// sleeps, and an orphaned row under a hold.
+// sleeps, and an orphaned row under a hold. Its non-pool orphan still
+// begins; a heartbeat-held pool orphan is kept instead (#6173,
+// TestHeartbeatHoldKeepsPoolOrphanAsLegacy).
 func TestDrainBeginsUnderHoldOrQuarantineAsLegacy(t *testing.T) {
 	quarantined := []string{"quarantined_until", rowAt(time.Minute), "sleep_reason", "quarantine"}
 	for _, c := range []struct {
@@ -765,4 +767,38 @@ func TestFloorAckOverATokenlessCorpseIsSignaled(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHeartbeatHoldKeepsPoolOrphanAsLegacy (#6173): a heartbeat-held pool
+// orphan is kept where a non-pool one begins
+// (TestDrainBeginsUnderHoldOrQuarantineAsLegacy) — no intent, requeued at its
+// hold's end — and a requested (unsignaled) orphaned drain under the hold is
+// canceled.
+func TestHeartbeatHoldKeepsPoolOrphanAsLegacy(t *testing.T) {
+	heldPoolRow := func(hold time.Duration) []string {
+		return []string{
+			"pool_managed", "true", "pool_slot", "1",
+			"held_until", rowAt(hold),
+			"last_woke_at", rowAt(-time.Hour),
+		}
+	}
+	withPoolCfg := func(w *World) {
+		w.Env = &reconcileEnv{Cfg: &config.City{Agents: []config.Agent{{Name: "worker"}}}}
+	}
+	t.Run("kept, requeued at the hold's end", func(t *testing.T) {
+		it, next := decideDrain(t, heldPoolRow(45*time.Minute), undesired(drainOrphaned), withPoolCfg)
+		if it.Kind != "" || it.Reason != "drain-kept:heartbeat-hold" || len(it.Patch) != 0 {
+			t.Fatalf("held pool orphan: %+v patch=%v, want the heartbeat keep", it, it.Patch)
+		}
+		if want := gatherNow.Add(45 * time.Minute); !next.Equal(want) {
+			t.Fatalf("requeue = %v, want the hold's end %v", next, want)
+		}
+	})
+	t.Run("requested orphaned drain canceled", func(t *testing.T) {
+		meta := append(heldPoolRow(45*time.Minute), intentAt(drainOrphaned, "3")...)
+		it, _ := decideDrain(t, meta, undesired(drainOrphaned), withPoolCfg)
+		if it.Kind != intentDrainCancel || it.Reason != decideDrainCancel+drainOrphaned {
+			t.Fatalf("requested orphaned drain under a hold: %+v, want %s", it, decideDrainCancel+drainOrphaned)
+		}
+	})
 }
