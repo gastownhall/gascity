@@ -9761,3 +9761,57 @@ func TestCityRuntimeRun_ReadyBeforeRetentionSweep(t *testing.T) {
 	default:
 	}
 }
+
+// newStartupRetentionRuntime is seedRetentionWatchdogCity prepared for the
+// order-pass entry points: wall-clock dated (dispatchOrdersLocked reads
+// time.Now), a counting order dispatcher, the wisp index migration marked done
+// and the managed-Dolt preflight declined, so a pass touches only the seeded
+// store.
+func newStartupRetentionRuntime(t *testing.T) (*CityRuntime, beads.Store, *countingOrderDispatcher, *bytes.Buffer) {
+	t.Helper()
+	cr, store, stderrBuf := seedRetentionWatchdogCity(t, time.Now(), time.Hour)
+	od := &countingOrderDispatcher{}
+	cr.od = od
+	cr.wispIndexMigrationApplied = true
+	cr.managedDoltOwned = func(string) (bool, error) { return false, nil }
+	cr.managedDoltPort = func(string) string { return "" }
+	cr.managedDoltHealth = func(context.Context, string) error { return nil }
+	return cr, store, od, stderrBuf
+}
+
+// assertRetentionGuardBeads checks which seeded guard-NN beads survive: the
+// first pruned are gone and the rest remain.
+func assertRetentionGuardBeads(t *testing.T, store beads.Store, prefix string, pruned int) {
+	t.Helper()
+	for i := range minClosedOrderTrackingRetained + 2 {
+		id := fmt.Sprintf("%s-%02d", prefix, i)
+		_, err := store.Get(id)
+		if i < pruned {
+			if !errors.Is(err, beads.ErrNotFound) {
+				t.Fatalf("Get(%s) err = %v, want ErrNotFound (should be pruned)", id, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("Get(%s): %v, want the bead kept", id, err)
+		}
+	}
+}
+
+// TestDispatchOrders_StartupPassDefersOrderTrackingRetention pins #6429: the
+// pre-readiness startup pass leaves the always-due retention watchdog alone —
+// nothing pruned, stamp still zero — so readiness never waits on its unbounded
+// closed-set read.
+func TestDispatchOrders_StartupPassDefersOrderTrackingRetention(t *testing.T) {
+	cr, store, _, stderrBuf := newStartupRetentionRuntime(t)
+
+	cr.dispatchOrders(context.Background(), cr.cityPath)
+
+	assertRetentionGuardBeads(t, store, "guard", 0)
+	if !cr.orderTrackingRetentionWatchdogLast.IsZero() {
+		t.Fatalf("orderTrackingRetentionWatchdogLast = %v after the startup pass, want zero so the first lane pass runs retention", cr.orderTrackingRetentionWatchdogLast)
+	}
+	if got := stderrBuf.String(); !strings.Contains(got, "order-tracking retention watchdog: deferred on boot") {
+		t.Fatalf("stderr = %q, want the boot-deferral line", got)
+	}
+}
