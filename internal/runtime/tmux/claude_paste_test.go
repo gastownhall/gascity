@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -188,4 +189,63 @@ func TestClaudePasteLeadInCommandTooLongFallback(t *testing.T) {
 	if got := inputSteps(t, e.calls); !slices.Equal(got, want) {
 		t.Fatalf("input steps = %q\nwant %q", got, want)
 	}
+}
+
+// AC-4: every family other than claude, and a pane with no identified
+// family, gets exactly the input sequence it got before the lead-in existed.
+func TestClaudePasteLeadInLeavesOtherFamiliesUnchanged(t *testing.T) {
+	multi := "first line of the message\nsecond line of the message"
+	oneKB := strings.Repeat("z", 1024)
+	fiveKB := longClaudeMessage(5 * 1024)
+	pasted := func(text string) []string { return []string{"load:" + text, "paste:-p -d"} }
+	cases := []struct {
+		name, provider, text string
+		tooLong              bool
+		want                 []string
+	}{
+		{name: "codex 200 B multi-line", provider: "codex", text: longClaudeMessage(200), want: pasted(longClaudeMessage(200))},
+		{name: "codex short multi-line", provider: "codex", text: multi, want: pasted(multi)},
+		{name: "codex 5 KB", provider: "codex", text: fiveKB, want: pasted(fiveKB)},
+		{name: "codex 1 KB command too long", provider: "codex", text: oneKB, tooLong: true, want: append([]string{"type:" + oneKB}, pasted(oneKB)...)},
+		{name: "opencode 1 KB", provider: "opencode", text: oneKB, want: []string{"type:" + oneKB}},
+		{name: "opencode 5 KB", provider: "opencode", text: fiveKB, want: pasted(fiveKB)},
+		{name: "gemini 1 KB multi-line", provider: "gemini", text: longClaudeMessage(1024), want: []string{"type:" + longClaudeMessage(1024)}},
+		{name: "gemini 5 KB", provider: "gemini", text: fiveKB, want: pasted(fiveKB)},
+		{name: "copilot 1 KB", provider: "copilot", text: oneKB, want: []string{"type:" + oneKB}},
+		{name: "unidentified 1 KB", text: oneKB, want: []string{"type:" + oneKB}},
+		{name: "unidentified 5 KB", text: fiveKB, want: pasted(fiveKB)},
+		{name: "unidentified 1 KB command too long", text: oneKB, tooLong: true, want: append([]string{"type:" + oneKB}, pasted(oneKB)...)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tm, e := newLiteralDeliveryTmux(tc.provider)
+			if tc.tooLong {
+				e.fail = map[string][]error{"send-keys": {errors.New("command too long")}}
+			}
+			if err := tm.sendLiteralText(context.Background(), "gc-other", tc.text); err != nil {
+				t.Fatalf("sendLiteralText: %v", err)
+			}
+			if got := inputSteps(t, e.calls); !slices.Equal(got, tc.want) {
+				t.Fatalf("input steps = %q\nwant %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("copilot 20 KB startup prompt", func(t *testing.T) {
+		tm, e := newLiteralDeliveryTmux("copilot")
+		text := longClaudeMessage(20 * 1024)
+		if err := tm.sendStartupKeysLiteralWithRetry(context.Background(), "gc-copilot", text, "copilot", time.Second); err != nil {
+			t.Fatalf("sendStartupKeysLiteralWithRetry: %v", err)
+		}
+		var want []string
+		for _, chunk := range splitPasteText(text, copilotMaxPasteBytes) {
+			want = append(want, pasted(chunk)...)
+		}
+		if len(want) < 4 {
+			t.Fatalf("a %d-byte prompt split into %d steps, want at least two chunks", len(text), len(want))
+		}
+		if got := inputSteps(t, e.calls); !slices.Equal(got, want) {
+			t.Fatalf("input steps = %q\nwant %q", got, want)
+		}
+	})
 }
