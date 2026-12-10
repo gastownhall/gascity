@@ -2767,3 +2767,336 @@ max_active_sessions = 1
 		})
 	}
 }
+
+// poolRouteCity writes a city whose "worker-pool" agent is a multi-session
+// pool target — attempt routing clears the assignee and keeps the route — and
+// which has a control dispatcher for attempt control steps.
+func poolRouteCity(t *testing.T) string {
+	t.Helper()
+	cityPath := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(`
+[workspace]
+name = "test-city"
+
+[daemon]
+formula_v2 = true
+
+[[agent]]
+name = "worker-pool"
+max_active_sessions = 2
+
+[[agent]]
+name = "control-dispatcher"
+max_active_sessions = 1
+`), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	return cityPath
+}
+
+// holdWorkflowRoot sets the workflow root in progress and assigns it to holder.
+// An empty holder leaves the root in progress without an assignee.
+func holdWorkflowRoot(t *testing.T, store beads.Store, rootID, holder string) {
+	t.Helper()
+	inProgress := "in_progress"
+	opts := beads.UpdateOpts{Status: &inProgress}
+	if holder != "" {
+		opts.Assignee = &holder
+	}
+	if err := store.Update(rootID, opts); err != nil {
+		t.Fatalf("holding root %s: %v", rootID, err)
+	}
+}
+
+// affineStepMetadata is the session-affinity pair a step carries to declare
+// continuation ownership: the session that holds the group keeps the work.
+const (
+	affinityKey = "gc.session_affinity"
+	groupKey    = "gc.continuation_group"
+	runTarget   = "gc.run_target"
+)
+
+// rootGetProbeStore wraps a store for holder-inheritance probes. It counts
+// reads of the workflow root made before molecule.Attach starts — Attach's
+// own liveness probe of the container root is not an inheritance lookup, and
+// Attach reads the control bead first, so reads of the control mark the
+// attach phase — and can inject a failure into that same pre-attach root read
+// while leaving every other store operation functional.
+type rootGetProbeStore struct {
+	beads.Store
+	controlID     string
+	rootID        string
+	failRootRead  error
+	attachStarted bool
+	rootReads     int
+}
+
+func (s *rootGetProbeStore) Get(id string) (beads.Bead, error) {
+	if id == s.controlID {
+		s.attachStarted = true
+	}
+	if id == s.rootID && !s.attachStarted {
+		s.rootReads++
+		if s.failRootRead != nil {
+			return beads.Bead{}, s.failRootRead
+		}
+	}
+	return s.Store.Get(id)
+}
+
+// TestSpawnNextAttemptRootHolderInheritanceFallbacks pins the compatibility
+// contract of holder inheritance: when the workflow root cannot supply a
+// holder — not in progress, closed, unassigned, absent, or unreadable — the
+// attempt keeps today's unassigned behavior, the spawn itself still succeeds,
+// and a failed root lookup leaves a diagnostic instead of vanishing silently.
+// Every case is driven directly through spawnNextAttempt: ProcessControl has
+// its own earlier root gates, and this change must not weaken them.
+func TestSpawnNextAttemptRootHolderInheritanceFallbacks(t *testing.T) {
+	t.Parallel()
+	cityPath := poolRouteCity(t)
+	const holder = "gc-session-holder"
+
+	// newAffineSpawnFixture builds a workflow root (status and assignee
+	// configurable), a retry control over a session-affine pool-routed step,
+	// and returns the control a case drives spawnNextAttempt with. An empty
+	// rootID builds a control with no gc.root_bead_id, which attaches
+	// self-rooted.
+	newAffineSpawnFixture := func(t *testing.T, store beads.Store, rootID, rootStatus, rootAssignee string) beads.Bead {
+		t.Helper()
+		if rootID != "" {
+			root := mustCreate(t, store, beads.Bead{
+				Title:    "workflow",
+				Metadata: map[string]string{"gc.kind": "workflow"},
+			})
+			if rootStatus != "" || rootAssignee != "" {
+				holdWorkflowRoot(t, store, root.ID, rootAssignee)
+				if rootStatus != "" && rootStatus != "in_progress" {
+					status := rootStatus
+					if err := store.Update(root.ID, beads.UpdateOpts{Status: &status}); err != nil {
+						t.Fatalf("setting root status %q: %v", status, err)
+					}
+				}
+			}
+			rootID = root.ID
+		}
+		spec := &formula.Step{
+			ID:    "review",
+			Title: "Review",
+			Type:  "task",
+			Retry: &formula.RetrySpec{MaxAttempts: 3},
+			Metadata: map[string]string{
+				affinityKey: "require",
+				groupKey:    "main",
+				runTarget:   "worker-pool",
+			},
+		}
+		specJSON, err := json.Marshal(spec)
+		if err != nil {
+			t.Fatalf("marshal step spec: %v", err)
+		}
+		controlMeta := map[string]string{
+			"gc.kind":             "retry",
+			"gc.step_ref":         "mol-test.review",
+			"gc.step_id":          "review",
+			"gc.max_attempts":     "3",
+			"gc.source_step_spec": string(specJSON),
+			"gc.control_epoch":    "1",
+		}
+		if rootID != "" {
+			controlMeta["gc.root_bead_id"] = rootID
+		}
+		return mustCreate(t, store, beads.Bead{Title: "review retry", Metadata: controlMeta})
+	}
+
+	// assertSpawnedUnassigned checks the fallback outcome: the spawn succeeded,
+	// the attempt exists, and it stays unassigned with its route and affinity
+	// metadata intact.
+	assertSpawnedUnassigned := func(t *testing.T, store beads.Store, rootID string) {
+		t.Helper()
+		attempt2 := findAttemptByRef(t, store, rootID, "mol-test.review.attempt.2")
+		if attempt2.ID == "" {
+			t.Fatal("attempt 2 not created: a failed holder lookup must not fail the spawn")
+		}
+		if attempt2.Assignee != "" {
+			t.Errorf("attempt 2 assignee = %q, want empty: this root supplies no holder", attempt2.Assignee)
+		}
+		if got := attempt2.Metadata["gc.routed_to"]; got != "worker-pool" {
+			t.Errorf("attempt 2 gc.routed_to = %q, want worker-pool", got)
+		}
+		if got := attempt2.Metadata[affinityKey]; got != "require" {
+			t.Errorf("attempt 2 gc.session_affinity = %q, want require", got)
+		}
+		if got := attempt2.Metadata[groupKey]; got != "main" {
+			t.Errorf("attempt 2 gc.continuation_group = %q, want main", got)
+		}
+	}
+
+	// spawnOpts builds ProcessOptions for a direct spawnNextAttempt probe,
+	// capturing trace lines into trace when non-nil.
+	spawnOpts := func(store beads.Store, trace *[]string) ProcessOptions {
+		opts := ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath}
+		if trace != nil {
+			opts.Tracef = func(format string, args ...any) {
+				*trace = append(*trace, fmt.Sprintf(format, args...))
+			}
+		}
+		return opts
+	}
+
+	t.Run("open root leaves the attempt unassigned", func(t *testing.T) {
+		t.Parallel()
+		store := beads.NewMemStore()
+		control := newAffineSpawnFixture(t, store, "root", "", "")
+		err := spawnNextAttempt(t.Context(), beadstest.Graph(store), control, 2, spawnOpts(store, nil))
+		if err != nil {
+			t.Fatalf("spawnNextAttempt: %v", err)
+		}
+		assertSpawnedUnassigned(t, store, control.Metadata["gc.root_bead_id"])
+	})
+
+	t.Run("closed root leaves the attempt unassigned", func(t *testing.T) {
+		t.Parallel()
+		store := beads.NewMemStore()
+		control := newAffineSpawnFixture(t, store, "root", "closed", holder)
+		err := spawnNextAttempt(t.Context(), beadstest.Graph(store), control, 2, spawnOpts(store, nil))
+		if err != nil {
+			t.Fatalf("spawnNextAttempt: %v", err)
+		}
+		assertSpawnedUnassigned(t, store, control.Metadata["gc.root_bead_id"])
+	})
+
+	t.Run("in-progress root without an assignee leaves the attempt unassigned", func(t *testing.T) {
+		t.Parallel()
+		store := beads.NewMemStore()
+		control := newAffineSpawnFixture(t, store, "root", "in_progress", "")
+		err := spawnNextAttempt(t.Context(), beadstest.Graph(store), control, 2, spawnOpts(store, nil))
+		if err != nil {
+			t.Fatalf("spawnNextAttempt: %v", err)
+		}
+		assertSpawnedUnassigned(t, store, control.Metadata["gc.root_bead_id"])
+	})
+
+	t.Run("self-rooted control leaves the attempt unassigned", func(t *testing.T) {
+		t.Parallel()
+		store := beads.NewMemStore()
+		control := newAffineSpawnFixture(t, store, "", "", "")
+		err := spawnNextAttempt(t.Context(), beadstest.Graph(store), control, 2, spawnOpts(store, nil))
+		if err != nil {
+			t.Fatalf("spawnNextAttempt: %v", err)
+		}
+		// Attach self-roots the attempt at the control when no root id names
+		// a container, so the search root here is the control.
+		assertSpawnedUnassigned(t, store, control.ID)
+	})
+
+	t.Run("absent root bead leaves the attempt unassigned and traces the lookup", func(t *testing.T) {
+		t.Parallel()
+		store := beads.NewMemStore()
+		control := newAffineSpawnFixture(t, store, "", "", "")
+		err := store.SetMetadata(control.ID, "gc.root_bead_id", "gc-no-such-root")
+		if err != nil {
+			t.Fatalf("stamping absent root id: %v", err)
+		}
+		control = mustGet(t, store, control.ID)
+		trace := []string(nil)
+		err = spawnNextAttempt(t.Context(), beadstest.Graph(store), control, 2, spawnOpts(store, &trace))
+		if err != nil {
+			t.Fatalf("spawnNextAttempt: %v", err)
+		}
+		assertSpawnedUnassigned(t, store, "gc-no-such-root")
+		for _, line := range trace {
+			if strings.Contains(line, "gc-no-such-root") && strings.Contains(line, "holder lookup failed") {
+				return
+			}
+		}
+		t.Errorf("no holder-lookup diagnostic for the absent root in trace %v", trace)
+	})
+
+	t.Run("root read error leaves the attempt unassigned and traces the diagnostic", func(t *testing.T) {
+		t.Parallel()
+		inner := beads.NewMemStore()
+		root := mustCreate(t, inner, beads.Bead{
+			Title:    "workflow",
+			Metadata: map[string]string{"gc.kind": "workflow"},
+		})
+		holdWorkflowRoot(t, inner, root.ID, holder)
+		spec := &formula.Step{
+			ID:    "review",
+			Title: "Review",
+			Type:  "task",
+			Retry: &formula.RetrySpec{MaxAttempts: 3},
+			Metadata: map[string]string{
+				affinityKey: "require",
+				groupKey:    "main",
+				runTarget:   "worker-pool",
+			},
+		}
+		specJSON, err := json.Marshal(spec)
+		if err != nil {
+			t.Fatalf("marshal step spec: %v", err)
+		}
+		control := mustCreate(t, inner, beads.Bead{
+			Title: "review retry",
+			Metadata: map[string]string{
+				"gc.kind":             "retry",
+				"gc.root_bead_id":     root.ID,
+				"gc.step_ref":         "mol-test.review",
+				"gc.step_id":          "review",
+				"gc.max_attempts":     "3",
+				"gc.source_step_spec": string(specJSON),
+				"gc.control_epoch":    "1",
+			},
+		})
+		probe := &rootGetProbeStore{
+			Store:        inner,
+			controlID:    control.ID,
+			rootID:       root.ID,
+			failRootRead: errors.New("store is down"),
+		}
+		trace := []string(nil)
+		err = spawnNextAttempt(t.Context(), beadstest.Graph(probe), control, 2, spawnOpts(probe, &trace))
+		if err != nil {
+			t.Fatalf("spawnNextAttempt: %v (a holder lookup failure must not fail the spawn)", err)
+		}
+		// The root IS held here; only the injected read failure keeps the
+		// attempt unassigned, proving the fallback fired on the read itself.
+		assertSpawnedUnassigned(t, probe, root.ID)
+		found := false
+		for _, line := range trace {
+			if strings.Contains(line, control.ID) && strings.Contains(line, root.ID) && strings.Contains(line, "store is down") {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("no holder-lookup diagnostic for the failed root read in trace %v", trace)
+		}
+	})
+
+	t.Run("held root traces each pin", func(t *testing.T) {
+		t.Parallel()
+		store := beads.NewMemStore()
+		control := newAffineSpawnFixture(t, store, "root", "in_progress", holder)
+		trace := []string(nil)
+		err := spawnNextAttempt(t.Context(), beadstest.Graph(store), control, 2, spawnOpts(store, &trace))
+		if err != nil {
+			t.Fatalf("spawnNextAttempt: %v", err)
+		}
+		rootID := control.Metadata["gc.root_bead_id"]
+		attempt2 := findAttemptByRef(t, store, rootID, "mol-test.review.attempt.2")
+		if attempt2.ID == "" {
+			t.Fatal("attempt 2 not created")
+		}
+		if attempt2.Assignee != holder {
+			t.Errorf("attempt 2 assignee = %q, want %q", attempt2.Assignee, holder)
+		}
+		found := false
+		for _, line := range trace {
+			if strings.Contains(line, control.ID) && strings.Contains(line, rootID) && strings.Contains(line, holder) && strings.Contains(line, "pinned") {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("no pin diagnostic in trace %v", trace)
+		}
+	})
+}
