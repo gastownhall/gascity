@@ -173,3 +173,19 @@ func TestClaudePasteLeadInShortMessageIsTyped(t *testing.T) {
 		})
 	}
 }
+
+// AC-3: when tmux rejects a short Claude message's send-keys -l as too long,
+// the paste it falls back to is preceded by the lead-in, never bare. The first
+// "type:" step is the rejected send-keys, which typed nothing.
+func TestClaudePasteLeadInCommandTooLongFallback(t *testing.T) {
+	tm, e := newLiteralDeliveryTmux("claude")
+	e.fail = map[string][]error{"send-keys": {errors.New("command too long")}}
+	text := "short message;\nsecond line"
+	if err := tm.sendLiteralText(context.Background(), "gc-claude", text); err != nil {
+		t.Fatalf("sendLiteralText: %v", err)
+	}
+	want := []string{"type:" + text, "load:" + text, "type:" + claudePasteLeadIn, "paste:-p -d"}
+	if got := inputSteps(t, e.calls); !slices.Equal(got, want) {
+		t.Fatalf("input steps = %q\nwant %q", got, want)
+	}
+}

@@ -2848,6 +2848,9 @@ func (t *Tmux) sendLiteralText(ctx context.Context, target, text string) error {
 	}
 	_, err := t.runCtx(ctx, append([]string{"send-keys", "-t", paneTarget(target), "-l"}, runtime.TmuxLiteralArgs(text)...)...)
 	if isCommandTooLongError(err) {
+		if t.isClaudeTarget(target) {
+			return t.pasteLiteralTextWithLeadIn(ctx, target, text, claudePasteLeadIn)
+		}
 		return t.pasteLiteralText(ctx, target, text)
 	}
 	return err
