@@ -1423,6 +1423,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fallback) sets `secure_file_priv` to a verified private directory beside
   the config, and a managed start fails closed when that directory cannot be
   verified. See the 1.5.2 entry for the directory checks and remedies.
+- **`gc stop` stops asking a bead store that refused (#9903).** When no
+  controller serves the city and the store refuses the stop's first read
+  (bd 1.4 over stores still at the bd 1.3 schema, for example), `gc stop`
+  prints the refusal once, says it is stopping sessions without bead
+  bookkeeping, and stops the sessions the runtime reports without reading
+  the store again. It used to read the refusing store once per configured
+  agent and pool, each read through gc's bd transport also running a
+  provider health and recover cycle, and could run past five minutes. The
+  sweeps that need the store (recorded sessions an unattested runtime
+  cannot list, starts left creating) are still reported unread, so such a
+  stop finishes its work but is not confirmed.
 - **`gc hook --claim` no longer panics on Windows.** mvdan.cc/sh v3.13.1
   translated the glob `*[![:space:]]*` in the generated work query into a
   regexp with no closing bracket, so the work query's identity loop

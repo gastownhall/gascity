@@ -1605,6 +1605,7 @@ go_test(
         "cmd_stop_confirm_test.go",
         "cmd_stop_exec_server_lifecycle_test.go",
         "cmd_stop_server_lifecycle_test.go",
+        "cmd_stop_store_refusal_test.go",
         "cmd_stop_test.go",
         "cmd_storage_repair_sequence_test.go",
         "cmd_storage_split_final_test.go",
