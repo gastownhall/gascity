@@ -2173,7 +2173,7 @@ func initBeadsForDirWithExecutor(cityPath, dir, prefix, doltDatabase string, exe
 				return err
 			}
 			if strings.TrimSpace(cityPath) == "" {
-				baseEnv = os.Environ()
+				baseEnv = beads.WithoutBDMigrateConsentEnv(os.Environ())
 			}
 			env := overlayEnvEntries(baseEnv, map[string]string{
 				"BEADS_DIR": filepath.Join(dir, ".beads"),

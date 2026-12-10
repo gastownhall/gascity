@@ -86,6 +86,13 @@
 
 set -e
 
+# bd's migrate consent never reaches this script's bd calls (PHASE3 P3-03b):
+# either variable, inherited from an operator's shell, would let any bd open
+# here migrate an existing database one-way for every client of it. The one
+# `bd migrate schema` below (finish_bd_schema_migrations) needs neither: the
+# verb is its own consent, given only for a database this init bootstraps.
+unset BD_ALLOW_MIGRATE BD_ALLOW_REMOTE_MIGRATE
+
 # --- Configuration ---
 
 # DOLT_PORT is set after derived paths are resolved (see allocate_port below).

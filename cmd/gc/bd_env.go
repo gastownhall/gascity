@@ -2687,7 +2687,11 @@ func mergeRuntimeEnv(environ []string, overrides map[string]string) []string {
 		out = append(out, key+"="+overrides[key])
 	}
 	out = preserveHostedBeadsCredentialEnv(out, environ, overrides)
-	return out
+	// Every env this builds is for a child gc runs for its own store,
+	// lifecycle or probe work, so it never carries bd's migrate consent
+	// (PHASE3 P3-03b): an operator's exported BD_ALLOW_MIGRATE must not let
+	// gc's first bd read migrate every store.
+	return beads.WithoutBDMigrateConsentEnv(out)
 }
 
 // hostedBeadsCredentialPassthroughKeys are env vars the bd provider needs to
