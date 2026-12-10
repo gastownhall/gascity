@@ -142,9 +142,6 @@ const (
 	// shellGetfattrMissing answers as the shell does where no getfattr is
 	// installed.
 	shellGetfattrMissing = `getfattr() { echo 'sh: 1: getfattr: not found' >&2; return 127; }`
-	// shellGetfattrHost defines no getfattr: the harness runs the one PATH
-	// finds, if any.
-	shellGetfattrHost = ""
 )
 
 // shellACLMark is what the harness's ls -l prints after the mode bits of the
