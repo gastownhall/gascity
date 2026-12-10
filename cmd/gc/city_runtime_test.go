@@ -9815,3 +9815,22 @@ func TestDispatchOrders_StartupPassDefersOrderTrackingRetention(t *testing.T) {
 		t.Fatalf("stderr = %q, want the boot-deferral line", got)
 	}
 }
+
+// TestOrdersLanePass_RunsOrderTrackingRetentionDeferredByStartupPass: the
+// retention the startup pass deferred is due on the first orders-lane pass —
+// deferred, not dropped.
+func TestOrdersLanePass_RunsOrderTrackingRetentionDeferredByStartupPass(t *testing.T) {
+	cr, store, od, _ := newStartupRetentionRuntime(t)
+
+	cr.dispatchOrders(context.Background(), cr.cityPath)
+	before := time.Now()
+	cr.runOrdersLanePass(context.Background(), cr.cityPath, ordersLaneReasonCadence)
+
+	assertRetentionGuardBeads(t, store, "guard", 2)
+	if cr.orderTrackingRetentionWatchdogLast.Before(before) {
+		t.Fatalf("orderTrackingRetentionWatchdogLast = %v, want stamped by the lane pass (at or after %v)", cr.orderTrackingRetentionWatchdogLast, before)
+	}
+	if od.dispatches != 2 {
+		t.Fatalf("dispatches = %d, want 2 (startup pass + lane pass)", od.dispatches)
+	}
+}
