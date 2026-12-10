@@ -746,7 +746,8 @@ as provenance) stranded three ordinary work beads on substrate.
 How a command gets through:
 
 - **The bd binary's command tree must match a pinned inventory.** gc does
-  not trust the version string: every Enterprise build reports 1.3.0, and an
+  not trust the version string: Enterprise builds report their OSS base
+  (1.3.0 before release 2026.11.7.1, 1.3.4 from 2026.11.7.1 on), and an
   OSS build from main reports 1.3.2 with a tree that differs from the 1.3.2
   tag's. Instead gc walks the binary's `--help` for every visible command and
   compares the commands, aliases and flags (shorthand, type, default,

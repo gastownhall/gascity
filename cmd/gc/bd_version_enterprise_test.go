@@ -37,16 +37,16 @@ func bdEnterpriseJSON(schema, product string) string {
 }`, schema, product)
 }
 
-// stubBDVersionOutputs answers `bd version` by its flags: text for
+// stubBDVersionOutputs answers `bd version` of bd on PATH by its flags: text for
 // bdVersionTextFlag, JSON for bdVersionJSONFlag.
-func stubBDVersionOutputs(t *testing.T, s *bdVersionStub, binary, text, json string, jsonErr error) {
+func stubBDVersionOutputs(t *testing.T, s *bdVersionStub, text, json string, jsonErr error) {
 	t.Helper()
 	bdVersionRun = func(b string, flags ...string) (string, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		joined := strings.Join(flags, " ")
 		s.runs[b] = append(s.runs[b], joined)
-		if b != binary {
+		if b != "bd" {
 			return "", fmt.Errorf("unexpected binary %s", b)
 		}
 		if joined == bdVersionJSONFlag {
@@ -176,7 +176,7 @@ func TestBDVersionPolicyAdmitsBDEnterpriseByProductSchema(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s := stubBDVersionPolicy(t)
-			stubBDVersionOutputs(t, s, "bd", tt.text, tt.json, tt.jsonErr)
+			stubBDVersionOutputs(t, s, tt.text, tt.json, tt.jsonErr)
 			var warnings []string
 			warn := func(m string) { warnings = append(warnings, m) }
 			for range 3 {
@@ -225,7 +225,7 @@ func TestBDVersionPolicyAdmitsBDEnterpriseByProductSchema(t *testing.T) {
 func TestBDVersionPolicyReadsTheProductBlockInsideTheJSONEnvelope(t *testing.T) {
 	s := stubBDVersionPolicy(t)
 	envelope := `{"schema_version": 1, "data": ` + bdEnterpriseJSON(bdEnterpriseProductSchema, "2026.11.7.1") + `}`
-	stubBDVersionOutputs(t, s, "bd", bdEnterpriseTextLine("2026.11.7.1"), envelope, nil)
+	stubBDVersionOutputs(t, s, bdEnterpriseTextLine("2026.11.7.1"), envelope, nil)
 	v, err := cachedBDVersionInRange("bd", "1.4.0", "1.5.0")
 	if err != nil || !v.AdmittedByProductSchema || v.Product != "2026.11.7.1" {
 		t.Fatalf("enveloped = (%+v, %v), want admitted 2026.11.7.1", v, err)
@@ -236,7 +236,7 @@ func TestBDVersionPolicyReadsTheProductBlockInsideTheJSONEnvelope(t *testing.T) 
 // does not read its JSON: the admission is inert until the floor moves.
 func TestBDVersionPolicyEnterpriseAdmissionIsInertUnderTodaysFloor(t *testing.T) {
 	s := stubBDVersionPolicy(t)
-	stubBDVersionOutputs(t, s, "bd", bdEnterpriseTextLine("2026.11.7.1"), bdEnterpriseJSON(bdEnterpriseProductSchema, "2026.11.7.1"), nil)
+	stubBDVersionOutputs(t, s, bdEnterpriseTextLine("2026.11.7.1"), bdEnterpriseJSON(bdEnterpriseProductSchema, "2026.11.7.1"), nil)
 	if err := judgeBDVersion("bd", func(m string) { t.Fatalf("warning %q", m) }); err != nil {
 		t.Fatalf("judgeBDVersion = %v, want nil", err)
 	}
@@ -260,7 +260,7 @@ func TestBDVersionPolicyRemembersAFailedProductRead(t *testing.T) {
 	t.Cleanup(func() { bdVersionNow = oldNow })
 
 	text := bdEnterpriseTextLine("2026.11.7.1")
-	stubBDVersionOutputs(t, s, "bd", text, "", errors.New("timed out"))
+	stubBDVersionOutputs(t, s, text, "", errors.New("timed out"))
 	for range 3 {
 		if v, err := cachedBDVersionInRange("bd", "1.4.0", "1.5.0"); err != nil || v.Supported() || v.ProductReadErr == "" {
 			t.Fatalf("read = (%+v, %v), want a remembered refusal", v, err)
@@ -269,7 +269,7 @@ func TestBDVersionPolicyRemembersAFailedProductRead(t *testing.T) {
 	if n := len(s.runsOf("bd")); n != 2 {
 		t.Fatalf("bd version ran %d times, want one text and one JSON read", n)
 	}
-	stubBDVersionOutputs(t, s, "bd", text, bdEnterpriseJSON(bdEnterpriseProductSchema, "2026.11.7.1"), nil)
+	stubBDVersionOutputs(t, s, text, bdEnterpriseJSON(bdEnterpriseProductSchema, "2026.11.7.1"), nil)
 	now = now.Add(bdVersionFailureRetryAfter - time.Second)
 	if v, _ := cachedBDVersionInRange("bd", "1.4.0", "1.5.0"); v.Supported() || len(s.runsOf("bd")) != 2 {
 		t.Fatalf("within the retry window: %+v runs=%d, want the remembered refusal", v, len(s.runsOf("bd")))

@@ -28,8 +28,9 @@ import (
 
 // The bd trust policy for split cities: gc bd's allowlist is pinned to bd
 // COMMAND TREES, not to version strings. Version strings cannot be trusted —
-// every Enterprise build says 1.3.0, and OSS main says 1.3.2 with a tree that
-// differs from the v1.3.2 tag's — so a binary is accepted only when its
+// Enterprise builds say their OSS base (1.3.0 before 2026.11.7.1, 1.3.4 from
+// 2026.11.7.1 on), and OSS main says 1.3.2 with a tree that differs from the
+// v1.3.2 tag's — so a binary is accepted only when its
 // command tree equals the visible projection of a pinned inventory
 // (bdflags.MatchHelpTree), and that inventory's decisions then apply.
 //

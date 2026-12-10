@@ -660,6 +660,17 @@ var initRunVersion = func(binary string) (string, error) {
 // runVersionProbe runs "<binary> version", with flags after the verb, under
 // the init probes' retry budget and returns the first line of its output.
 func runVersionProbe(binary string, flags ...string) (string, error) {
+	out, err := runVersionProbeOutput(binary, flags...)
+	if err != nil {
+		return "", err
+	}
+	return strings.SplitN(out, "\n", 2)[0], nil
+}
+
+// runVersionProbeOutput runs "<binary> version", with flags after the verb,
+// under the init probes' retry budget and returns its whole output, trimmed
+// (`bd version --json` is indented over many lines).
+func runVersionProbeOutput(binary string, flags ...string) (string, error) {
 	var out []byte
 	err := runInitProbeWithRetry(context.Background(), binary+" version", func(ctx context.Context) error {
 		cmd := initRunVersionCommandContext(ctx, binary, append([]string{"version"}, flags...)...)
@@ -671,8 +682,7 @@ func runVersionProbe(binary string, flags ...string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	line := strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0]
-	return line, nil
+	return strings.TrimSpace(string(out)), nil
 }
 
 // Minimum versions for beads-provider binaries.

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -49,14 +50,37 @@ type bdVersionVerdict struct {
 	Parsed       bool
 	BelowMin     bool
 	AtOrAboveMax bool
-	// Series is the major.minor of Version.
+	// Series is the major.minor of Version, or the floor's series for a
+	// build AdmittedByProductSchema.
 	Series string
+
+	// Product is the bd-enterprise product version (`bd version --json`
+	// product.version) of an Enterprise build whose line is below the
+	// floor, when its product block carries bdEnterpriseProductSchema.
+	Product string
+	// AdmittedByProductSchema is set when that product version is
+	// bdEnterpriseAdmissionMin or later: the build counts as the floor's
+	// (linked) series although its line reports an older one. Version keeps
+	// what the line says. See admitBDEnterpriseByProduct.
+	AdmittedByProductSchema bool
+	// ProductReadErr is why the product block could not be read; such a
+	// build is not admitted.
+	ProductReadErr string
 }
 
 // Supported reports whether the verdict allows bd. An unparsed version (a
 // dev build, a calendar-versioned build) is allowed.
 func (v bdVersionVerdict) Supported() bool {
 	return !v.BelowMin && !v.AtOrAboveMax
+}
+
+// Describe names the judged bd for messages and doctor: "bd v1.4.0", or
+// "bd-enterprise 2026.11.7.1 (admitted by product schema)".
+func (v bdVersionVerdict) Describe() string {
+	if v.AdmittedByProductSchema {
+		return "bd-enterprise " + v.Product + " (admitted by product schema)"
+	}
+	return "bd v" + v.Version
 }
 
 // classifyBDVersionLine places the first line of `bd version` against the
@@ -94,6 +118,142 @@ func classifyVersionLineInRange(line, minVersion, maxExclusive string) bdVersion
 	v.BelowMin = semver.Compare(release, semver.Canonical("v"+minVersion)) < 0
 	v.AtOrAboveMax = maxExclusive != "" && semver.Compare(release, semver.Canonical("v"+maxExclusive)) >= 0
 	return v
+}
+
+// bd-enterprise admission (PHASE3 P3-05c, OD-P3-2(a)). Every bd-enterprise
+// build at schema 74/31 (release enterprise-v2026.11.7.1 and later) prints
+// `bd version 1.3.4 (Enterprise 2026.11.7.1, Observer ...; ...)`: its OSS
+// base is frozen on 1.3.4, so a version-only floor of 1.4.0 would refuse
+// every enterprise user. Such a build is admitted as the floor's series when
+// `bd version --json` declares product.schema bdEnterpriseProductSchema and
+// a product.version of bdEnterpriseAdmissionMin or later. The admission only
+// lifts a line below the floor (never one at or above the ceiling), and
+// stores are still judged by their schema cursors, never by this version.
+// Drop it when bd-enterprise stamps a supported OSS base.
+const (
+	bdEnterpriseProductSchema = "com.gascity.bd-enterprise.version/v1"
+	bdEnterpriseAdmissionMin  = "2026.11.7.1"
+	// bdEnterpriseLineMarker is in every bd-enterprise version line
+	// (formatVersionLine: "bd version %s (Enterprise %s, Observer %s; %s)").
+	bdEnterpriseLineMarker = "(Enterprise "
+	// bdVersionJSONFlag asks `bd version` for its JSON form.
+	bdVersionJSONFlag = "--json"
+)
+
+// bdVersionLineIsEnterprise reports whether a `bd version` line is a
+// bd-enterprise build's.
+func bdVersionLineIsEnterprise(line string) bool {
+	return strings.Contains(line, bdEnterpriseLineMarker)
+}
+
+// bdNeedsProductRead reports whether verdict v of line is one the
+// bd-enterprise admission may lift: an Enterprise line below the floor.
+// Nothing else pays the JSON read.
+func bdNeedsProductRead(v bdVersionVerdict) bool {
+	return v.Parsed && v.BelowMin && !v.AtOrAboveMax && bdVersionLineIsEnterprise(v.Raw)
+}
+
+// bdVersionProduct is the product block of `bd version --json`
+// (bd-enterprise cmd/bd/product_version_enterprise.go).
+type bdVersionProduct struct {
+	Schema  string `json:"schema"`
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+// parseBDVersionProduct reads the product block from `bd version --json`
+// output, plain or inside BD_JSON_ENVELOPE's "data". ok is false when there
+// is no product block.
+func parseBDVersionProduct(out string) (product bdVersionProduct, ok bool, err error) {
+	var doc struct {
+		Product *bdVersionProduct `json:"product"`
+		Data    *struct {
+			Product *bdVersionProduct `json:"product"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		return bdVersionProduct{}, false, fmt.Errorf("parsing bd version --json: %w", err)
+	}
+	switch {
+	case doc.Product != nil:
+		return *doc.Product, true, nil
+	case doc.Data != nil && doc.Data.Product != nil:
+		return *doc.Data.Product, true, nil
+	}
+	return bdVersionProduct{}, false, nil
+}
+
+// admitBDEnterpriseByProduct applies the bd-enterprise admission to v (an
+// Enterprise line below the floor, bdNeedsProductRead) given its
+// `bd version --json` output and read error, against the floor minVersion.
+func admitBDEnterpriseByProduct(v bdVersionVerdict, out string, readErr error, minVersion string) bdVersionVerdict {
+	if readErr != nil {
+		v.ProductReadErr = readErr.Error()
+		return v
+	}
+	product, ok, err := parseBDVersionProduct(out)
+	if err != nil {
+		v.ProductReadErr = err.Error()
+		return v
+	}
+	if !ok || product.Schema != bdEnterpriseProductSchema {
+		return v
+	}
+	v.Product = product.Version
+	if cmp, ok := compareDottedCalendarVersions(product.Version, bdEnterpriseAdmissionMin); !ok || cmp < 0 {
+		return v
+	}
+	v.AdmittedByProductSchema = true
+	v.BelowMin = false
+	v.Series = strings.TrimPrefix(semver.MajorMinor(semver.Canonical("v"+minVersion)), "v")
+	return v
+}
+
+// compareDottedCalendarVersions compares two dotted numeric versions
+// (2026.11.7.1) component by component, a missing component counting as 0.
+// ok is false unless both are dot-separated runs of decimal digits; no other
+// calendar parsing is done.
+func compareDottedCalendarVersions(a, b string) (cmp int, ok bool) {
+	pa, okA := dottedNumbers(a)
+	pb, okB := dottedNumbers(b)
+	if !okA || !okB {
+		return 0, false
+	}
+	for i := 0; i < len(pa) || i < len(pb); i++ {
+		var x, y int
+		if i < len(pa) {
+			x = pa[i]
+		}
+		if i < len(pb) {
+			y = pb[i]
+		}
+		if x != y {
+			if x < y {
+				return -1, true
+			}
+			return 1, true
+		}
+	}
+	return 0, true
+}
+
+func dottedNumbers(s string) ([]int, bool) {
+	if s == "" {
+		return nil, false
+	}
+	parts := strings.Split(s, ".")
+	nums := make([]int, 0, len(parts))
+	for _, p := range parts {
+		if p == "" || strings.Trim(p, "0123456789") != "" {
+			return nil, false
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return nil, false
+		}
+		nums = append(nums, n)
+	}
+	return nums, true
 }
 
 // bdReleaseCore strips prerelease and build metadata from a canonical semver.
@@ -196,7 +356,19 @@ type bdOutOfRangeError struct {
 }
 
 func (e *bdOutOfRangeError) Error() string {
-	return bdUnsupportedMessage(e.Verdict) + "; " + bdOutOfRangeFixHint(e.Verdict, e.Binary)
+	return bdUnsupportedMessage(e.Verdict) + bdEnterpriseRefusalNote(e.Verdict) + "; " + bdOutOfRangeFixHint(e.Verdict, e.Binary)
+}
+
+// bdEnterpriseRefusalNote says why a refused bd-enterprise build was not
+// admitted by its product schema, when gc looked.
+func bdEnterpriseRefusalNote(v bdVersionVerdict) string {
+	switch {
+	case v.ProductReadErr != "":
+		return fmt.Sprintf(" (could not read its bd-enterprise product version: %s)", v.ProductReadErr)
+	case v.Product != "":
+		return fmt.Sprintf(" (bd-enterprise %s predates %s, the first build this gc admits)", v.Product, bdEnterpriseAdmissionMin)
+	}
+	return ""
 }
 
 // bdVersionGuardWarnOnly reports whether the operator downgraded the range
@@ -275,6 +447,7 @@ type bdVersionRead struct {
 	mu      sync.Mutex
 	valid   bool
 	id      bdBinaryID
+	bounds  [2]string
 	verdict bdVersionVerdict
 	err     error
 	readAt  time.Time
@@ -338,21 +511,43 @@ const bdVersionTextFlag = "--json=false"
 // bdVersionTextFlag (cobra's unknown-flag error).
 const bdUnknownJSONFlag = "unknown flag: --json"
 
-// bdVersionRun runs `<binary> version` with flags and returns the first line.
-// Tests replace it.
-var bdVersionRun = runVersionProbe
+// bdVersionRun runs `<binary> version` with flags and returns its output,
+// trimmed. Tests replace it.
+var bdVersionRun = runVersionProbeOutput
 
 // readBDVersionLine reads the first line of `<binary> version --json=false`
 // (bdVersionTextFlag). A bd that refuses the flag (bdUnknownJSONFlag) is
 // read again without it, so the range checks still see its version and
 // refuse it. Any other failure is returned as it is.
 func readBDVersionLine(binary string) (string, error) {
-	line, err := bdVersionRun(binary, bdVersionTextFlag)
+	out, err := bdVersionRun(binary, bdVersionTextFlag)
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) && strings.Contains(string(exitErr.Stderr), bdUnknownJSONFlag) {
-		return bdVersionRun(binary)
+		out, err = bdVersionRun(binary)
 	}
-	return line, err
+	if err != nil {
+		return "", err
+	}
+	return strings.SplitN(out, "\n", 2)[0], nil
+}
+
+// readAndClassifyBD reads the version line of the bd executable binary and
+// places it against [minVersion, maxExclusive). An Enterprise line below
+// the floor (bdNeedsProductRead) is read again as JSON for the
+// bd-enterprise admission; a failure of that read refuses the build and is
+// recorded in the verdict (ProductReadErr), never as the read's error, which
+// would skip the check.
+func readAndClassifyBD(binary, minVersion, maxExclusive string) (bdVersionVerdict, error) {
+	line, err := readBDVersionLine(binary)
+	if err != nil {
+		return bdVersionVerdict{}, err
+	}
+	v := classifyVersionLineInRange(line, minVersion, maxExclusive)
+	if bdNeedsProductRead(v) {
+		out, readErr := bdVersionRun(binary, bdVersionJSONFlag)
+		v = admitBDEnterpriseByProduct(v, out, readErr, minVersion)
+	}
+	return v, nil
 }
 
 // cachedBDVersion classifies the bd executable binary ("bd" from PATH, or a
@@ -363,35 +558,38 @@ func readBDVersionLine(binary string) (string, error) {
 // identified is read uncached. Concurrent callers asking about one binary
 // share one read. A bd that cannot be found is errBDNotFound.
 func cachedBDVersion(binary string) (bdVersionVerdict, error) {
+	return cachedBDVersionInRange(binary, bdSupportedMin, bdSupportedMaxExclusive)
+}
+
+// cachedBDVersionInRange is cachedBDVersion against [minVersion,
+// maxExclusive). The bd-enterprise admission is part of the cached verdict:
+// its JSON read shares the slot's single flight, and a failed product read
+// is remembered like a failed version read. A slot read against other
+// bounds is read again.
+func cachedBDVersionInRange(binary, minVersion, maxExclusive string) (bdVersionVerdict, error) {
 	path, id, err := currentBDBinaryFingerprint(binary)
 	if path == "" {
 		return bdVersionVerdict{}, err
 	}
 	if err != nil {
-		line, readErr := readBDVersionLine(binary)
-		if readErr != nil {
-			return bdVersionVerdict{}, readErr
-		}
-		return classifyBDVersionLine(line), nil
+		return readAndClassifyBD(binary, minVersion, maxExclusive)
 	}
+	bounds := [2]string{minVersion, maxExclusive}
 	slot := bdVersionReadFor(id.Path)
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
-	if slot.valid && slot.id == id {
-		if slot.err == nil {
+	if slot.valid && slot.id == id && slot.bounds == bounds {
+		if slot.err == nil && slot.verdict.ProductReadErr == "" {
 			return slot.verdict, nil
 		}
 		if bdVersionNow().Sub(slot.readAt) < bdVersionFailureRetryAfter {
-			return bdVersionVerdict{}, slot.err
+			return slot.verdict, slot.err
 		}
 	}
-	line, err := readBDVersionLine(binary)
-	v := bdVersionVerdict{}
-	if err == nil {
-		v = classifyBDVersionLine(line)
-	}
+	v, err := readAndClassifyBD(binary, minVersion, maxExclusive)
 	slot.valid = true
 	slot.id = id
+	slot.bounds = bounds
 	slot.verdict = v
 	slot.err = err
 	slot.readAt = bdVersionNow()
@@ -419,7 +617,13 @@ func bdVersionNoticeKey(kind, binary string) string {
 // A bd that cannot be found is nil with no notice: the caller reports a
 // missing bd itself.
 func judgeBDVersion(binary string, warn func(string)) error {
-	v, err := cachedBDVersion(binary)
+	return judgeBDVersionInRange(binary, bdSupportedMin, bdSupportedMaxExclusive, warn)
+}
+
+// judgeBDVersionInRange is judgeBDVersion against [minVersion,
+// maxExclusive). The messages state the supported range constants.
+func judgeBDVersionInRange(binary, minVersion, maxExclusive string, warn func(string)) error {
+	v, err := cachedBDVersionInRange(binary, minVersion, maxExclusive)
 	switch {
 	case errors.Is(err, errBDNotFound):
 		return nil
