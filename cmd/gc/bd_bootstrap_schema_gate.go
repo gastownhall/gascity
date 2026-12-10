@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,8 +107,8 @@ func (g bdSchemaGap) aheadOfLinked() bool {
 // sampleBdBootstrapProvenance runs before a managed scope's init. It returns
 // nil when the gate does not apply: the scope is not one whose database the bd
 // pack adopts on gc's managed Dolt server (bdSchemaScopeEligible), no managed
-// port resolves, the database already exists in the managed catalog, or the
-// scope's bd is pinned.
+// port resolves, the database already exists in the managed catalog or the
+// catalog cannot be listed, or the scope's bd is pinned.
 func sampleBdBootstrapProvenance(cityPath, dir, database string) (*bdBootstrapProvenance, error) {
 	database = strings.TrimSpace(database)
 	if database == "" || isLegacyManagedDoltProbeDatabase(database) || !bdSchemaScopeEligible(cityPath, dir) || isExternalDolt(cityPath) {
@@ -119,7 +120,12 @@ func sampleBdBootstrapProvenance(cityPath, dir, database string) (*bdBootstrapPr
 	}
 	dbs, err := managedDoltListUserDatabases(port)
 	if err != nil {
-		return nil, fmt.Errorf("listing the managed Dolt catalog before initializing scope %s: %w", dir, err)
+		// Without the catalog the gate cannot tell a bootstrap from an
+		// existing database, and it never refuses or drops a database it
+		// cannot prove this init created. The init's own catalog verify
+		// reports a server that cannot list.
+		log.Printf("gc: bootstrap schema gate skipped for scope %s: listing the managed Dolt catalog: %v", dir, err)
+		return nil, nil
 	}
 	for _, d := range dbs {
 		if strings.EqualFold(d, database) {
