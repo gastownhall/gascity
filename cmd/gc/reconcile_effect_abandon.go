@@ -29,7 +29,7 @@ import (
 //   - any other failure restores PreWake, unless PreWake found the row
 //     already creating (#7570's kept marker), and accrues a wake failure,
 //     resetting the conversation unless its transcript is on disk
-//     (START-035).
+//     (START-035); one that died during startup also accrues #46 (#5442).
 //
 // A deferred outcome, an MCP persist error and a commit-time error write
 // nothing: S1 adopts or launches next pass. A10's rollback is the same
@@ -96,8 +96,10 @@ func failStart(v txView, out startOutcome, cause string, err error) txStep {
 }
 
 // readStartFailure is the failure Call's reads and the #46 accrual (a lost
-// accrual only delays its quarantine, v5 §13): the screen peek, and for the
-// classes that accrue a wake failure the transcript probe.
+// accrual only delays its quarantine, v5 §13): the screen peek, the episode
+// accrual for the classes that earn it (a committed row's startup death
+// included, #5442), and for the classes that accrue a wake failure the
+// transcript probe.
 func readStartFailure(ctx context.Context, c txCaps, f startFailure) startFailureRead {
 	r := startFailureRead{startFailure: f}
 	var pane string
@@ -109,13 +111,23 @@ func readStartFailure(ctx context.Context, c txCaps, f startFailure) startFailur
 		r.terminal = runtime.ProviderTerminalErrorReason(pane)
 		r.rateLimit = r.terminal == "" && runtime.ContainsProviderRateLimitScreen(pane)
 	}
+	var accrue bool
 	switch {
 	case r.rateLimit, r.terminal != "", f.cause == causeAttribution && errors.Is(f.err, runtime.ErrSessionExists):
 	case f.pending, f.cause == causePrepare, f.cause == causeAttribution:
-		_ = c.episode.fail(f.episode, f.launch.TemplateName, f.err, c.start.clock.Now(), c.start.rec, c.start.stderr)
+		accrue = true
 	default:
 		r.keeps = wakeFailureKeepsConversation(f.row, launchTranscriptRoots(f.cfg, f.launch))
 		r.resume = startResumeFailure(f.resumed, f.died, f.row.SessionKey, f.err, pane)
+		// A committed row's startup death accrues too (#5442): the episode
+		// outlives the row's flat wake-quarantine cycle, escalating the retry
+		// cadence. The screens above (rate-limit, terminal, attribution
+		// collision) keep precedence, and commitStep classifies a capacity
+		// refusal before died, so f.died alone keys the accrual.
+		accrue = f.died
+	}
+	if accrue {
+		_ = c.episode.fail(f.episode, f.launch.TemplateName, f.err, c.start.clock.Now(), c.start.rec, c.start.stderr)
 	}
 	return r
 }

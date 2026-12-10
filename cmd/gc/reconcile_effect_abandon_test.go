@@ -1181,8 +1181,9 @@ func TestCommitStepRoutesFailures(t *testing.T) {
 	}
 }
 
-// Kills a failure Call that skips #46 for the classes S3 accrues it on, or
-// accrues it for a terminal error, and one that misses a rate-limit screen.
+// Kills a failure Call that skips #46 for the classes S3 accrues it on (a
+// committed row's startup death included), or accrues it for a terminal
+// error, and one that misses a rate-limit screen.
 func TestReadStartFailureAccrues(t *testing.T) {
 	boom := errors.New("boom")
 	for _, c := range []struct {
@@ -1199,6 +1200,7 @@ func TestReadStartFailureAccrues(t *testing.T) {
 		{"terminal", startFailure{cause: causeStartError, err: boom, pending: true, terminal: "model_not_found"}, "", false, false},
 		{"rate-limited", startFailure{cause: causeStartError, err: boom, pending: true, peek: true}, "Usage limit reached", false, true},
 		{"any other", startFailure{cause: causeStartError, err: boom}, "", false, false},
+		{"committed startup death", startFailure{cause: causeDiedDuringStartup, err: boom, died: true}, "", true, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			m := beads.NewMemStore()
@@ -1212,6 +1214,35 @@ func TestReadStartFailureAccrues(t *testing.T) {
 				t.Fatalf("episode %+v, rate limit %v; want accrued %v, rate limit %v", ep, r.rateLimit, c.accrues, c.limited)
 			}
 		})
+	}
+}
+
+// START-031 parity: legacy's recordStartupHealthFailure and v2's
+// startupHealthRecord.fail accrue byte-identical episodes for the same
+// failure, so the reconciler-mode latch changes no accounting for a
+// committed row's startup death.
+func TestStartupHealthAccrualParityLegacyV2(t *testing.T) {
+	err := fmt.Errorf("starting session: %w", runtime.ErrSessionDiedDuringStartup)
+	legacyStore, v2Store := beads.NewMemStore(), beads.NewMemStore()
+	info := session.Info{ID: "gc-9"}
+	name := "s-gc-9"
+	recordStartupHealthFailure(info, name, "worker", err, sessionFrontDoor(legacyStore), &clock.Fake{Time: gatherNow}, events.Discard, io.Discard)
+	if failErr := (startupHealthRecord{store: v2Store}).fail(startupHealthEpisodeKey(info, name), "worker", err, gatherNow, events.Discard, io.Discard); failErr != nil {
+		t.Fatalf("v2 fail: %v", failErr)
+	}
+	legacy, lerr := sessionFrontDoor(legacyStore).LoadStartupHealthEpisode(startupHealthEpisodeKey(info, name))
+	if lerr != nil {
+		t.Fatalf("legacy LoadStartupHealthEpisode: %v", lerr)
+	}
+	v2, verr := sessionFrontDoor(v2Store).LoadStartupHealthEpisode(startupHealthEpisodeKey(info, name))
+	if verr != nil {
+		t.Fatalf("v2 LoadStartupHealthEpisode: %v", verr)
+	}
+	if legacy.ConsecutiveCount != 1 || v2.ConsecutiveCount != 1 {
+		t.Fatalf("counts: legacy %d v2 %d, want 1 and 1", legacy.ConsecutiveCount, v2.ConsecutiveCount)
+	}
+	if legacy != v2 {
+		t.Fatalf("legacy episode %+v != v2 episode %+v", legacy, v2)
 	}
 }
 
