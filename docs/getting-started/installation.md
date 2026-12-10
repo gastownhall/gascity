@@ -43,7 +43,7 @@ install method, install the latest
 [Beads release](https://github.com/gastownhall/beads/releases).
 
 A new city's `gc bd` runs only a bd whose command tree gc pins: bd 1.3.2,
-1.3.3 or 1.3.4, or the pinned Enterprise 1.3.0 build. Put the real `bd` binary
+1.3.3, 1.3.4 or 1.4.0, or the pinned Enterprise 1.3.0 build. Put the real `bd` binary
 on `PATH`, not a mise or asdf shim or a wrapper script. With bd 1.3.0 or 1.3.1,
 or a bd gc cannot check, `gc init` creates the city single-store and prints how
 to split it after you upgrade bd. `gc init --from` does the same with an

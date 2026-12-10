@@ -419,8 +419,13 @@ func (c PreflightChecker) checkIdentityMatch(scope string, metadata preflightMet
 // can actually open. This is the eligibility gate for native-store
 // activation: its verdict (not checkBDVersionHint's) decides PASS/FAIL.
 //
-// beads' own rule (internal/storage/schema/schema.go, vendored at
-// github.com/steveyegge/beads@v1.3.4):
+// beads' own rule (internal/storage/schema/schema.go; the line numbers below
+// are github.com/steveyegge/beads@v1.3.4's). beads v1.4.0 adds a migrate
+// consent gate in front of all of it: MigrateUp (schema.go:973-983 there)
+// refuses a store whose main lane is behind, before any write, with a
+// *MigrateConsentError, unless BD_ALLOW_MIGRATE or BD_ALLOW_REMOTE_MIGRATE is
+// set in the process environment or the caller is `bd migrate schema`. A
+// fresh database and one at the latest version never consult it.
 //   - DB schema AHEAD of the linked library's LatestVersion() (or, on the
 //     ignored lane, LatestIgnoredVersion()) is always refused: CheckForwardDrift
 //     (schema.go:161, backed by checkSchemaSkew, schema.go:133) runs
@@ -629,7 +634,7 @@ func newerSemverCompatibleBD(bdVersion, libraryVersion string) bool {
 // same-series pin move must re-prove the schema premise for its own pair.
 //
 // gascity's own pins do not currently produce that pairing (BD_VERSION and
-// BD_CURRENT_VERSION are both v1.3.4), so this widening is not load-bearing
+// BD_CURRENT_VERSION are both v1.4.0), so this widening is not load-bearing
 // for the current bump. It is kept so that an operator running a bd from
 // elsewhere in a series whose schema identity has been checked is not refused
 // a native store for a skew that pair does not carry.

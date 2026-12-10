@@ -11,12 +11,13 @@
  go_library(
      name = "beads",
      srcs = [
-@@ -18,11 +23,13 @@
+@@ -19,12 +24,14 @@
          "//internal/storage/backends",
          "//internal/storage/dolt",
          "//internal/storage/domain",
 -        "//internal/storage/embeddeddolt",
          "//internal/storage/schema",
+         "//internal/storage/uowstore",
          "//internal/types",
          "//internal/workspacegate",
 -    ],

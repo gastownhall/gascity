@@ -99,10 +99,10 @@ import (
 // SchemaVersions().
 const (
 	// SchemaCursorMain is schema.LatestVersion() for the pinned library.
-	SchemaCursorMain = 66
+	SchemaCursorMain = 74
 	// SchemaCursorIgnored is schema.LatestIgnoredVersion() for the pinned
 	// library.
-	SchemaCursorIgnored = 26
+	SchemaCursorIgnored = 31
 )
 
 // PinnedSchemaCursors returns the pair a proxied database must already be at
@@ -142,9 +142,11 @@ func PinnedSchemaCursors() (main, ignored int) {
 // connector, never through the linked library, which is what makes this gate
 // runnable BEFORE the library open. The library's own open-time checks cover
 // the MAIN lane only — CheckForwardDrift refuses it ahead, the shared-store
-// migrate gate refuses it behind — and nothing in the open consults the ignored
-// lane before migrating it (council pr2 D-F7), so this gate is the only check
-// that lane gets.
+// migrate gate refuses it behind (since beads v1.4.0 the migrate consent gate
+// also refuses a behind main lane before any write, unless BD_ALLOW_MIGRATE or
+// BD_ALLOW_REMOTE_MIGRATE is in the process environment) — and nothing in the
+// open consults the ignored lane before migrating it (council pr2 D-F7), so
+// this gate is the only check that lane gets.
 //
 // "Match" is equality, not "at least". A database BEHIND the library is one the
 // library would migrate on open — a write to somebody else's shared database
@@ -159,7 +161,8 @@ func PinnedSchemaCursors() (main, ignored int) {
 // contradicts down to a "reality floor" — min(raw, 11) when
 // `leases.granted_node` is missing, min(raw, 18) or min(raw, 21) when the
 // dolt_ignored `events` or `bd_events_journal`/`bd_events_seq` tables are
-// (beads v1.3.1), and 0 when `wisps`/`wisp_dependencies` are — and beads
+// (beads v1.3.1), min(raw, 29) when `wisp_id_tombstones` is (beads v1.4.0),
+// and 0 when `wisps`/`wisp_dependencies` are — and beads
 // documents these shapes as real in the field. Comparing the RAW
 // cursor therefore proved nothing: a database at raw ignored=26 with the
 // sentinel absent passed this gate, the proxied open is WRITABLE
