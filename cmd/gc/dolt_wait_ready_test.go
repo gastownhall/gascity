@@ -119,4 +119,17 @@ func TestCheckManagedDoltPortOwner(t *testing.T) {
 			t.Fatalf("checkManagedDoltPortOwner() error = %v, want a retryable error, not held-by-other", err)
 		}
 	})
+	t.Run("non-positive pid is never the owner", func(t *testing.T) {
+		free := listenOnRandomPort(t)
+		freePort := listenerPort(free)
+		_ = free.Close()
+		err := checkManagedDoltPortOwner(freePort, 0)
+		if err == nil {
+			t.Fatal("checkManagedDoltPortOwner(port, 0) error = nil, want an error: pid 0 must never own a port")
+		}
+		var held *managedDoltPortHeldByOtherError
+		if errors.As(err, &held) {
+			t.Fatalf("checkManagedDoltPortOwner(port, 0) error = %v, want an invalid-pid error, not held-by-other", err)
+		}
+	})
 }

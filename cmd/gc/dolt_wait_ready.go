@@ -150,8 +150,11 @@ func (e *managedDoltPortHeldByOtherError) Error() string {
 // checkManagedDoltPortOwner returns nil when pid is the listener on port. A
 // listener that is some other pid yields a *managedDoltPortHeldByOtherError;
 // no listener at all (or one that cannot be identified) yields a plain error
-// the caller keeps polling through.
+// the caller keeps polling through. A non-positive pid is never the owner.
 func checkManagedDoltPortOwner(port string, pid int) error {
+	if pid <= 0 {
+		return fmt.Errorf("invalid pid %d", pid)
+	}
 	holder := findPortHolderPID(port, pid)
 	switch {
 	case holder == pid:
