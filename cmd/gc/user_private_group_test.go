@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -188,7 +189,7 @@ func TestParseAccountID(t *testing.T) {
 	}
 	// The largest 32-bit id fits int only where int is 64-bit.
 	got, err := parseAccountID("4294967295")
-	if strconv.IntSize == 64 && (err != nil || got != 4294967295) {
+	if strconv.IntSize == 64 && (err != nil || int64(got) != math.MaxUint32) {
 		t.Errorf("parseAccountID(%q) = %d, %v; want 4294967295", "4294967295", got, err)
 	}
 	if strconv.IntSize == 32 && err == nil {
