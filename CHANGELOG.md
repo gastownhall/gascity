@@ -1273,6 +1273,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The supervisor refuses to start a city on an unsupported bd.** Before
+  anything runs bd, a supervised city whose stores run bd is checked against
+  the supported bd range (bd >= 1.3.0 and < 1.5.0), judging the bd the city
+  runs (its `[workspace.env]` `BD_BIN` or `PATH` pin, or `BD_BIN` in the
+  supervisor's environment, else bd on PATH). A bd outside the range fails
+  the city start with
+  `bd (found vX; this gc supports bd >= 1.3.0 and < 1.5.0); ...` and parks it
+  as a structural init failure (retried hourly, or when `city.toml`
+  changes), with a line naming `GC_BD_VERSION_GUARD=warn` as the override.
+  Exactly `GC_BD_VERSION_GUARD=warn` in the supervisor's environment turns
+  the refusal into one warning per bd binary; `gc start` and
+  `gc supervisor install` now copy it from the calling shell into the
+  launchd or systemd service file, as gc 1.5.2 did. A city whose stores do
+  not run bd (the `file` provider) never reads bd.
 - **Implicit provider agents' workers start with the core pack's builtin
   worker prompt chosen by `formula_v2`: graph-worker by default, pool-worker
   with `formula_v2 = false`.** The choice now holds at launch, on resume and

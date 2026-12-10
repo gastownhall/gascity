@@ -2034,11 +2034,13 @@ const structuralInitFailureBackoff = time.Hour
 // isStructuralInitFailureMessage reports whether msg indicates an init
 // failure that no amount of retrying -- or editing city.toml -- can ever
 // resolve, e.g. a bd schema-version gate ("database is at vN, binary
-// knows up to vM"), which requires an out-of-band bd binary upgrade.
+// knows up to vM"), which requires an out-of-band bd binary upgrade, or an
+// out-of-range bd (supervisorCheckBDRange), which only installing or pinning
+// another bd (or GC_BD_VERSION_GUARD=warn) fixes.
 // Mirrors runtime.IsSessionGone's message-substring classification style
 // for external-subprocess errors with no typed sentinel available.
 func isStructuralInitFailureMessage(msg string) bool {
-	return strings.Contains(msg, "schema version mismatch")
+	return strings.Contains(msg, "schema version mismatch") || isBDOutOfRangeMessage(msg)
 }
 
 // initFailureBackoffDelay computes the retry backoff for the count-th
@@ -2407,9 +2409,12 @@ func startOneCity(
 			ifrec.configMod = configMod
 			ifrec.lastError = msg
 			ifrec.bd = bd
-			if isStructuralInitFailureMessage(msg) {
+			switch {
+			case isBDOutOfRangeMessage(msg):
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: the city's bd is outside the supported range; install or pin a supported bd, or set %s in the supervisor's environment, next check in %s\n", cityName, bdVersionGuardOverrideText(), delay) //nolint:errcheck
+			case isStructuralInitFailureMessage(msg):
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix; a changed bd binary retries at once), next check in %s\n", cityName, delay) //nolint:errcheck
-			} else {
+			default:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': init failure #%d, next retry in %s\n", cityName, ifrec.count, delay) //nolint:errcheck
 			}
 		})
@@ -3121,6 +3126,11 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 	}
 	if err := workspacesvc.ValidateRuntimeSupport(cfg.Services); err != nil {
 		return fmt.Errorf("validate services: %w", err)
+	}
+
+	// The bd version range, before anything runs bd (PHASE3 P3-08).
+	if err := supervisorCheckBDRange(cityPath, cityName, stderr); err != nil {
+		return err
 	}
 
 	// Refresh builtin packs after config validation so commands and managed
