@@ -23,18 +23,19 @@ FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e13857
 # deps.env BD_CURRENT_VERSION -- not deps.env BD_VERSION, which is the published
 # tarball CI installs and may lag. The `grep Version = "${bd_version}"` below
 # fails the build if this drifts from the fetched source.
-ARG BD_VERSION=v1.3.4
-ARG BD_SOURCE_REF=7ef2fd05eb0cd3bdbde051f93cfc14ccf270cdde
-ARG BD_SOURCE_SHA256=fcf0e7a23c889b24a6c4cc0edb5053a602d3a410dc1fb0c6efaa5574c3118682
-ARG BD_BUILD=7ef2fd05eb0
+ARG BD_VERSION=v1.4.0
+ARG BD_SOURCE_REF=98652e20e06d6e1f5d20c54533dd5640119f6bc2
+ARG BD_SOURCE_SHA256=071eb3e07796c5b84f47337a5bc8201f045bc5d136c3f6ea041e5ddc91deb319
+ARG BD_BUILD=98652e20e06
 ARG BD_BRANCH=HEAD
 ARG GRPC_VERSION=1.83.2
 ARG THRIFT_VERSION=0.24.0
 ARG XNET_VERSION=0.62.0
 ARG JOSE_VERSION=4.1.6
-# BD_SOURCE_REF's go.mod pins klauspost/compress 1.18.7, which GO-2026-6865
-# (panic on two-block frames) affects; 1.20.2 is fixed and requires no other
-# module, so its `go get` cannot move any of the pins above.
+# klauspost/compress below 1.20.2 is affected by GO-2026-6865 (panic on
+# two-block frames). beads v1.4.0's go.mod already requires 1.20.2, so this
+# `go get` is a no-op today; it stays as the floor check for later pins. 1.20.2
+# requires no other module, so its `go get` cannot move any of the pins above.
 ARG COMPRESS_VERSION=1.20.2
 
 # Rebuild the exact released source with its production CGO/pure-Go-regex
