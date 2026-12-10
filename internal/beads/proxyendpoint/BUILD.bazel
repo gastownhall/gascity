@@ -35,6 +35,8 @@ go_test(
         "poolkey_test.go",
         "post_open_test.go",
         "probe_cursor_reality_test.go",
+        "probe_data_auth_integration_test.go",
+        "probe_data_auth_test.go",
         "probe_session_test.go",
         "probe_test.go",
         "record_test.go",

@@ -277,6 +277,7 @@ go_test(
         "native_transport_test.go",
         "parent_projection_wait_test.go",
         "proxied_admission_test.go",
+        "proxied_guard_tick_bdproxy1_test.go",
         "proxied_guard_tick_test.go",
         "proxied_incident_log_test.go",
         "proxied_store_conformance_test.go",

@@ -21,7 +21,8 @@ import (
 // //test/conversationlane's six targets (OJ-12x, split by its
 // INTEGRATION_SOLO_TESTS on 2026-10-24) and //test/dolttest:dolttest_test;
 // beads_test then went 11->16 and tmux_test 3->6 (95 actions, owner
-// decision 2026-11-21, see integrationPackagesTwoWaveExceptionPinned);
+// decision 2026-11-21, see integrationPackagesTwoWaveExceptionPinned), and
+// //internal/beads/proxyendpoint and //internal/doctor joined (97 actions);
 // recompute with
 //
 //	T=$(bazel query 'tests(//test:integration_packages)' | paste -sd+ | sed 's/+/ + /g')
@@ -43,7 +44,9 @@ var integrationPackagesShards = map[string]int{
 	"//internal/bdflags:bdflags_test":                            1,
 	"//internal/beads/exec:exec_test":                            1,
 	"//internal/beads:beads_test":                                16,
+	"//internal/beads/proxyendpoint:proxyendpoint_test":          1,
 	"//internal/credentialprovider:credentialprovider_test":      1,
+	"//internal/doctor:doctor_test":                              1,
 	"//internal/orders:orders_test":                              1,
 	"//internal/processgroup:processgroup_test":                  1,
 	"//internal/runtime/acp:acp_test":                            1,
@@ -261,7 +264,13 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // shard is shorter and whichever of them lands in the second wave costs
 // less tail, not more. This is a split, not more concurrency: --jobs stays
 // 64, so the farm's per-lane load does not grow.
-const integrationPackagesTwoWaveExceptionPinned = 95
+// Raised by 2 for //internal/beads/proxyendpoint:proxyendpoint_test and
+// //internal/doctor:doctor_test, which joined the lane with their fake
+// BDPROXY1 listener tests (forward-port of #9882): two unsharded actions of
+// about 3 s and 16 s on rbe-west, inside the second wave and shorter than
+// its tail.
+// Together with the 2026-12-04 resharding above, the pin is 95 + 2 = 97.
+const integrationPackagesTwoWaveExceptionPinned = 97
 
 // checkIntegrationPackagesJobsBudget reports whether total (the lane's test
 // action count) is acceptable against effective (its --jobs). total may

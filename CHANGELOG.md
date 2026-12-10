@@ -1417,6 +1417,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gc no longer opens a plain MySQL session on a bd 1.4 proxy's data port,
+  and the Dolt cleanup reaper keeps bd 1.4's Dolt child (forward-port of
+  #9882).** A bd 1.4 proxy accepts only bd's BDPROXY1 handshake there and
+  marks its `proxy.pid` with `control_proto`. For a marked proxy, the
+  `beads-store` doctor check now reports it as not probed instead of
+  stalling for the probe budget, and the proxied lane's guard tick never
+  re-reads cursors behind a marked record. The reaper now recognises a Dolt child launched from
+  `proxy-child.launch-config.yaml` beside a live bd proxy, as it already did
+  for `config.yaml` and `proxy-child.runtime-config.yaml`.
 - **gc's managed Dolt server confines SQL file access on main too (#9902).**
   The `secure_file_priv` hardening that shipped in 1.5.2 is now on main:
   the managed `dolt-config.yaml` (from both gc and the `gc-beads-bd.sh`

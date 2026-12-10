@@ -63,6 +63,10 @@ type ProxiedEndpointPayload struct {
 	// PID and ControlPort come from the record as written.
 	PID         int `json:"pid,omitempty"`
 	ControlPort int `json:"control_port,omitempty"`
+	// ControlProto is the record's data-port protocol marker. beads v1.4.0
+	// writes 1; an older bd writes none. A marked proxy's data port accepts
+	// only bd's BDPROXY1 handshake, so doctor never probes it.
+	ControlProto int `json:"control_proto,omitempty"`
 	// Generation identifies the proxy process without printing its birth
 	// token, which embeds the host's boot id.
 	Generation string `json:"generation,omitempty"`
@@ -230,7 +234,8 @@ func proxiedFallbackStoreMessage(proxied *beads.ProxiedDiagnostic) string {
 }
 
 // inspectProxiedEndpoint reads and classifies a proxied scope's endpoint, and
-// probes its data port when — and only when — the record proves a live proxy.
+// probes its data port when — and only when — the record proves a live proxy
+// that serves plain MySQL there (no control_proto marker).
 //
 // The order is what keeps this read-only and cheap. Reading the record and
 // checking the process table costs two small files and no connection at all; a
@@ -266,6 +271,7 @@ func inspectProxiedEndpoint(scopeRoot, database string) *ProxiedEndpointPayload 
 		Port:             ep.Record.Port,
 		PID:              ep.Record.PID,
 		ControlPort:      ep.Record.ControlPort,
+		ControlProto:     ep.Record.ControlProto,
 		Verdict:          ep.Verdict.String(),
 		Evidence:         ep.Liveness.Evidence.String(),
 		BirthEvidence:    ep.Liveness.Birth.String(),
@@ -295,6 +301,19 @@ func inspectProxiedEndpoint(scopeRoot, database string) *ProxiedEndpointPayload 
 	if !ep.Verdict.Live() {
 		return payload
 	}
+	if ep.Record.RequiresDataAuth() {
+		// beads v1.4.0's data port accepts only bd's BDPROXY1 handshake. A
+		// plain MySQL probe there gets no greeting: it would sit out the whole
+		// session budget, hold one of bd's connections, and conclude nothing.
+		// Probe stays absent, which the payload already reads as "no probe
+		// attempted". A sidecar error already in Detail is kept ahead of it.
+		if payload.Detail != "" {
+			payload.Detail += "; " + bdProxy1NotProbedDetail
+		} else {
+			payload.Detail = bdProxy1NotProbedDetail
+		}
+		return payload
+	}
 
 	probe := probeProxiedEndpoint(context.Background(), ep, database)
 	payload.Probe = probe.Outcome.String()
@@ -308,6 +327,10 @@ func inspectProxiedEndpoint(scopeRoot, database string) *ProxiedEndpointPayload 
 	}
 	return payload
 }
+
+// bdProxy1NotProbedDetail is the endpoint detail for a live proxy whose record
+// carries the control_proto marker.
+const bdProxy1NotProbedDetail = "bd 1.4 proxy: the data port accepts only bd's BDPROXY1 handshake; not probed"
 
 // expectedCursors is the linked library's schema pair.
 func expectedCursors() proxyendpoint.Cursors {
