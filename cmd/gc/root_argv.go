@@ -1,12 +1,16 @@
 package main
 
-import "strings"
+import (
+	"context"
+	"strings"
+)
 
 // rootCommandOptions controls side effects performed while constructing the
 // Cobra tree. invocationArgs is always the injected run(args) slice and never
 // includes argv[0].
 type rootCommandOptions struct {
 	invocationArgs            []string
+	boxAgentServe             func(context.Context, []string) (int, error)
 	discoverPackCommands      bool
 	eagerPackCommandDiscovery bool
 }

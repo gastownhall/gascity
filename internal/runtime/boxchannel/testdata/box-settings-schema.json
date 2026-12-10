@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/gastownhall/gascity/internal/runtime/boxchannel/box-settings",
+  "$ref": "#/$defs/boxSettings",
+  "$defs": {
+    "boxSettings": {
+      "properties": {
+        "ping_interval": {
+          "type": "integer"
+        },
+        "missed_pings": {
+          "type": "integer"
+        },
+        "exec_deadline": {
+          "type": "integer"
+        },
+        "cancel_grace": {
+          "type": "integer"
+        },
+        "reconnect_min": {
+          "type": "integer"
+        },
+        "reconnect_max": {
+          "type": "integer"
+        },
+        "max_inflight": {
+          "type": "integer"
+        },
+        "output_cap": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "ping_interval",
+        "missed_pings",
+        "exec_deadline",
+        "cancel_grace",
+        "reconnect_min",
+        "reconnect_max",
+        "max_inflight",
+        "output_cap"
+      ]
+    }
+  }
+}

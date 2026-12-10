@@ -27,6 +27,12 @@ tags = ["external"]
 reason = "TestDatedWaiversAgainstToday is the one place a dated waiver (provider ledger, resource census, beads conformance skips) is compared with time.Now(); it must re-run every day, so it is never cached. The ledgers' own structural tests stay cached and date-free."
 evidence = ["internal/testpolicy/waiverexpiry/waiverexpiry_test.go"]
 
+[[target]]
+package = "internal/runtime/boxchannel/pid1test"
+tags = ["external", "no-remote-exec"]
+reason = "The explicit PID1 tier exercises an owned local Podman image and process namespace. Its BOXCHANNEL_PID1_IMAGE and engine state are external inputs, so lifecycle evidence must execute locally and never come from a test-result cache. The core unit and TLS/process integration targets remain hermetic and cacheable."
+evidence = ["internal/runtime/boxchannel/pid1test/supervisor_pid1_integration_test.go"]
+
 [[reviewed]]
 package = "cmd/gc"
 signal = "wall-clock"

@@ -50,6 +50,7 @@ var integrationPackagesShards = map[string]int{
 	"//internal/orders:orders_test":                              1,
 	"//internal/processgroup:processgroup_test":                  1,
 	"//internal/runtime/acp:acp_test":                            1,
+	"//internal/runtime/boxchannel:boxchannel_test":              1,
 	"//internal/runtime/exec:exec_test":                          1,
 	"//internal/runtime/herdr:herdr_test":                        1,
 	"//internal/runtime/ssh:ssh_test":                            1,
