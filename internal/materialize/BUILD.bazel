@@ -47,6 +47,7 @@ go_test(
         "mcp_read_test.go",
         "mcp_read_windows_test.go",
         "mcp_test.go",
+        "skills_junction_windows_test.go",
         "skills_test.go",
         "testenv_import_test.go",
     ],
@@ -59,7 +60,12 @@ go_test(
         "//internal/testenv",
         "//internal/testutil",
         "@com_github_burntsushi_toml//:toml",
-    ],
+    ] + select({
+        "@rules_go//go/platform:windows": [
+            "@org_golang_x_sys//windows",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 # --- bazel_repo_srcs (managed by tools/bazel/repo_tree.py) ---

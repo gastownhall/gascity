@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -356,5 +357,92 @@ func TestResolveFormulas_NonFormulaFilesIgnored(t *testing.T) {
 	}
 	if len(entries) != 2 {
 		t.Errorf("got %d entries, want 2 (canonical + legacy compatibility links)", len(entries))
+	}
+}
+
+// withoutFormulaSymlinks makes ResolveFormulas behave as on Windows without
+// the symlink privilege.
+func withoutFormulaSymlinks(t *testing.T) {
+	t.Helper()
+	old := formulaSymlinkProbe
+	t.Cleanup(func() { formulaSymlinkProbe = old })
+	formulaSymlinkProbe = func() error { return errors.New("symbolic links are unavailable") }
+}
+
+func TestResolveFormulas_WithoutSymlinksCreatesNothingAndWarnsOncePerTarget(t *testing.T) {
+	withoutFormulaSymlinks(t)
+	dir := t.TempDir()
+	layer := filepath.Join(dir, "formulas")
+	writeFormulaFile(t, layer, "mol-a.toml", "formula a")
+	writeFormulaFile(t, layer, "mol-b.formula.toml", "formula b")
+
+	city := filepath.Join(dir, "city")
+	// A real file the user placed is never touched.
+	writeFormulaFile(t, filepath.Join(city, ".beads", "formulas"), "mol-b.toml", "user file")
+
+	if err := ResolveFormulas(city, []string{layer}); !errors.Is(err, errFormulaLinksSkipped) {
+		t.Fatalf("first ResolveFormulas = %v, want errFormulaLinksSkipped", err)
+	}
+	if err := ResolveFormulas(city, []string{layer}); err != nil {
+		t.Fatalf("second ResolveFormulas for the same target = %v, want nil (warned once)", err)
+	}
+	rig := filepath.Join(dir, "rig")
+	if err := ResolveFormulas(rig, []string{layer}); !errors.Is(err, errFormulaLinksSkipped) {
+		t.Fatalf("ResolveFormulas for another target = %v, want errFormulaLinksSkipped", err)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(city, ".beads", "formulas"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "mol-b.toml" {
+		t.Fatalf("city formulas dir = %v, want only the user's mol-b.toml", entries)
+	}
+	if data, err := os.ReadFile(filepath.Join(city, ".beads", "formulas", "mol-b.toml")); err != nil || string(data) != "user file" {
+		t.Fatalf("user file = %q, %v", data, err)
+	}
+	if _, err := os.Lstat(filepath.Join(rig, ".beads", "formulas")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rig formulas dir was created: %v", err)
+	}
+}
+
+func TestResolveFormulas_WithoutSymlinksStillRemovesStaleLinks(t *testing.T) {
+	dir := t.TempDir()
+	layer1 := filepath.Join(dir, "layer1")
+	layer2 := filepath.Join(dir, "layer2")
+	writeFormulaFile(t, layer1, "mol-a.toml", "shadowed")
+	writeFormulaFile(t, layer2, "mol-a.toml", "winner")
+	writeFormulaFile(t, layer1, "mol-gone.toml", "removed later")
+
+	city := filepath.Join(dir, "city")
+	symlinkDir := filepath.Join(city, ".beads", "formulas")
+	if err := os.MkdirAll(symlinkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	links := map[string]string{
+		"mol-a.toml":         filepath.Join(layer2, "mol-a.toml"),    // correct
+		"mol-a.formula.toml": filepath.Join(layer1, "mol-a.toml"),    // shadowed layer
+		"mol-gone.toml":      filepath.Join(layer1, "mol-gone.toml"), // no longer a formula
+		"mol-dangling.toml":  filepath.Join(layer1, "missing.toml"),  // dangling
+	}
+	for name, target := range links {
+		if err := os.Symlink(target, filepath.Join(symlinkDir, name)); err != nil {
+			t.Skipf("this process cannot create symlinks to set up the stale links: %v", err)
+		}
+	}
+	if err := os.Remove(filepath.Join(layer1, "mol-gone.toml")); err != nil {
+		t.Fatal(err)
+	}
+
+	withoutFormulaSymlinks(t)
+	if err := ResolveFormulas(city, []string{layer1, layer2}); !errors.Is(err, errFormulaLinksSkipped) {
+		t.Fatalf("ResolveFormulas = %v, want errFormulaLinksSkipped", err)
+	}
+	entries, err := os.ReadDir(symlinkDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "mol-a.toml" {
+		t.Fatalf("formulas dir = %v, want only the still-correct mol-a.toml link", entries)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"time"
@@ -417,6 +418,9 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	}
 	if bdBatchFileCheckApplies(cityPath) {
 		register(newBdBatchFileCheck(cityPath))
+	}
+	if c := newWindowsSymlinksCheck(goruntime.GOOS, symlinkProbe); c != nil {
+		register(c)
 	}
 
 	// Controller check + supervisor HTTP check + session checks. Session

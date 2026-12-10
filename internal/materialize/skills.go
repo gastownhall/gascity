@@ -586,7 +586,7 @@ func Run(req Request) (Result, error) {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("lstat %q: %v", path, lerr))
 			continue
 		}
-		if info.Mode()&os.ModeSymlink == 0 {
+		if !fsys.IsSymlinkOrJunction(path, info) {
 			// Regular file or directory — not ours, leave alone.
 			continue
 		}
@@ -711,7 +711,7 @@ func Run(req Request) (Result, error) {
 			// Something exists. If it's a symlink we already handled it
 			// in step 3 (otherwise the desiredByName entry would have
 			// been deleted). It's user content — skip and report.
-			if info.Mode()&os.ModeSymlink != 0 {
+			if fsys.IsSymlinkOrJunction(path, info) {
 				// Symlink still exists despite the cleanup pass — likely
 				// an external-target symlink the user owns.
 				result.Skipped = append(result.Skipped, SkippedConflict{
@@ -1029,32 +1029,85 @@ func targetUnderOwnedRoot(target string, ownedRoots []string) bool {
 // the missing tail. Delegates to pathutil.NormalizePathForCompare, which
 // also collapses platform path aliases (macOS /tmp → /private/tmp; certain
 // Linux distros where /var symlinks elsewhere) so comparisons against
-// materializer-written targets don't break on an unresolved prefix.
+// materializer-written targets don't break on an unresolved prefix. On
+// Windows it also resolves directory junctions, which EvalSymlinks leaves
+// in place, so a junction alias of an owned root compares equal to the
+// physical path.
 //
 // Always returns a nil error; the signature is kept for call-site
 // compatibility (all callers already treat resolution failure as
 // non-fatal).
 func canonicalizePath(path string) (string, error) { //nolint:unparam // error slot preserves the call-site contract for all 7 callers
-	return pathutil.NormalizePathForCompare(path), nil
+	canon := pathutil.NormalizePathForCompare(path)
+	for hop := 0; hop < 8 && canon != ""; hop++ {
+		resolved, err := fsys.ResolveDirJunctions(canon)
+		if err != nil || resolved == canon {
+			break
+		}
+		canon = pathutil.NormalizePathForCompare(resolved)
+	}
+	return canon, nil
 }
+
+// symlinkFunc creates the symlinks atomicSymlink renames into place. Tests
+// replace it to exercise the junction fallback.
+var symlinkFunc = os.Symlink
 
 // atomicSymlink creates or replaces a symlink at path pointing to
 // target via tmp-then-rename. POSIX rename(2) is atomic, so observers
 // never see a missing or partially-written symlink during replacement.
+//
+// On Windows without the symlink privilege it links with a directory
+// junction instead (see replaceWithJunction), which is not atomic. An
+// existing junction at path is removed before the rename even when the
+// symlink is created, because Windows refuses to rename onto a junction;
+// that replacement is not atomic either.
 func atomicSymlink(target, path string) error {
 	dir := filepath.Dir(path)
 	tmp, err := tempSymlinkPath(dir, filepath.Base(path))
 	if err != nil {
 		return fmt.Errorf("allocating temp symlink path: %w", err)
 	}
-	if err := os.Symlink(target, tmp); err != nil {
+	if err := symlinkFunc(target, tmp); err != nil {
+		if fsys.IsSymlinkPrivilegeError(err) {
+			if jerr := replaceWithJunction(target, path); jerr != nil {
+				return fmt.Errorf("creating temp symlink %q: %w; junction fallback: %w", tmp, err, jerr)
+			}
+			return nil
+		}
 		return fmt.Errorf("creating temp symlink %q: %w", tmp, err)
+	}
+	if info, err := os.Lstat(path); err == nil && fsys.IsDirJunction(path, info) {
+		if err := os.Remove(path); err != nil {
+			_ = os.Remove(tmp)
+			return fmt.Errorf("removing old junction %q: %w", path, err)
+		}
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("renaming temp symlink into place: %w", err)
 	}
 	return nil
+}
+
+// replaceWithJunction points path at the directory target with a Windows
+// directory junction, removing a link already at path first. Windows
+// refuses to rename onto an existing junction, so a replacement is
+// remove-then-create and not atomic: a reader can briefly find the name
+// missing, and a failed create leaves it missing until the next pass.
+// Anything at path other than a symlink or junction is left alone.
+func replaceWithJunction(target, path string) error {
+	if info, err := os.Lstat(path); err == nil {
+		if !fsys.IsSymlinkOrJunction(path, info) {
+			return fmt.Errorf("%q is not a link", path)
+		}
+		if err := os.Remove(path); err != nil {
+			return fmt.Errorf("removing old link %q: %w", path, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return fsys.CreateDirJunction(target, path)
 }
 
 // tempSymlinkPath produces a unique temporary path next to the target
@@ -1083,7 +1136,7 @@ func tryRemoveLegacyStub(path, name string, dryRun bool) (bool, string) {
 		// Missing is the converged state; not a warning.
 		return false, ""
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
+	if fsys.IsSymlinkOrJunction(path, info) {
 		// Already a symlink — converged.
 		return false, ""
 	}

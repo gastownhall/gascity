@@ -156,6 +156,7 @@ go_test(
         "select_test.go",
         "skill_checks_test.go",
         "skill_dangling_sink_check_test.go",
+        "skill_dangling_sink_check_windows_test.go",
         "stale_local_pack_dir_check_test.go",
         "store_liveness_test.go",
         "tempdir_guard_test.go",
