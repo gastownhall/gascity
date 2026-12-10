@@ -23,13 +23,47 @@ type convergenceRequest struct {
 	User    string            `json:"user,omitempty"` // resolved client-side for audit attribution
 	Params  map[string]string `json:"params"`         // command-specific parameters
 	replyCh chan convergenceReply
-	// canceled is set by handleConvergeSocketCmd when its 60s reply wait
-	// expires, so the event loop can skip a request whose caller already
-	// gave up on (gastownhall/gascity#8387) instead of still running it: the
-	// value sent on the channel is a copy of this struct, but the pointer is
-	// shared, so a late Store(true) on the sender's side is visible to
-	// whichever side eventually dequeues and processes the request.
-	canceled *atomic.Bool
+	// handoff decides whether the event loop starts this request or the
+	// socket caller abandons it after its reply wait expires. The value sent
+	// on the channel is a copy of this struct; the pointer is shared, so both
+	// sides contend on the same state. Nil for requests that cannot be
+	// abandoned.
+	handoff *convergenceHandoff
+}
+
+// convergenceHandoff states. A request leaves pending exactly once, to
+// either started or abandoned, and never returns.
+const (
+	convergenceHandoffPending int32 = iota
+	convergenceHandoffStarted
+	convergenceHandoffAbandoned
+)
+
+// convergenceHandoff arbitrates between the event loop starting a queued
+// convergence request and the socket caller abandoning it once its reply
+// wait expires: exactly one of start and abandon succeeds
+// (gastownhall/gascity#8387).
+type convergenceHandoff struct {
+	state atomic.Int32
+}
+
+// start moves a pending request to started and reports whether the caller
+// may process it. A nil handoff always starts.
+func (h *convergenceHandoff) start() bool {
+	if h == nil {
+		return true
+	}
+	return h.state.CompareAndSwap(convergenceHandoffPending, convergenceHandoffStarted)
+}
+
+// abandon moves a pending request to abandoned and reports whether it did,
+// in which case the request is never processed. A nil handoff cannot be
+// abandoned.
+func (h *convergenceHandoff) abandon() bool {
+	if h == nil {
+		return false
+	}
+	return h.state.CompareAndSwap(convergenceHandoffPending, convergenceHandoffAbandoned)
 }
 
 // convergenceReply is the response from the event loop to a socket command.
@@ -425,15 +459,15 @@ func (cr *CityRuntime) safeHandleConvergenceRequest(ctx context.Context, req con
 // handleConvergenceRequest dispatches a single convergence command to the
 // scope selected by the request's "rig" parameter.
 func (cr *CityRuntime) handleConvergenceRequest(ctx context.Context, req convergenceRequest) convergenceReply {
+	// The socket caller abandons a request it stopped waiting for and tells
+	// its caller the request was not run; running it now would succeed
+	// behind that caller's back and, on a retry, create a second loop for
+	// the same work (gastownhall/gascity#8387).
+	if !req.handoff.start() {
+		return convergenceReply{Error: fmt.Sprintf("%s request not started: it is no longer pending because the caller's reply wait expired", req.Command)}
+	}
 	if cr.convScopes == nil {
 		return convergenceReply{Error: "convergence not available (no bead store)"}
-	}
-	// The socket handler gave up waiting on req.replyCh and already told its
-	// caller this request failed; running it now would silently succeed
-	// behind that caller's back and, on a retry, create a second loop for
-	// the same work (gastownhall/gascity#8387). Skip it instead.
-	if req.canceled != nil && req.canceled.Load() {
-		return convergenceReply{Error: "request abandoned: caller's reply wait already expired"}
 	}
 
 	// Use client-supplied username for audit attribution; fall back to

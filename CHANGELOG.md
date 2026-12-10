@@ -1417,6 +1417,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Pending `gc converge` requests that time out are now refused when
+  dequeued instead of running after the caller sees a failure
+  (#8387).** Timeout replies distinguish a request that was not run
+  (`controller did not respond in time; the request was not run`) from
+  one the controller already started, which may still complete; check
+  `gc converge list` or `gc converge status` before retrying that one.
+  Work that already started is not cancelled.
 - **`gc hook --claim` no longer panics on Windows.** mvdan.cc/sh v3.13.1
   translated the glob `*[![:space:]]*` in the generated work query into a
   regexp with no closing bracket, so the work query's identity loop
