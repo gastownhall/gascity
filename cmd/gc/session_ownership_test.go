@@ -686,3 +686,55 @@ func TestHeartbeatHoldKeepsUndesiredPoolSeat(t *testing.T) {
 		}
 	})
 }
+
+// TestHeartbeatHoldScopeExclusionsStillDrain (#6173): each scope exclusion —
+// the agent suspended, the agent removed from config, a hold beyond the
+// heartbeat horizon — still takes the orphaned drain it took before the keep
+// existed; the paired held control row proves the exclusion, not the fixture,
+// is what drains.
+func TestHeartbeatHoldScopeExclusionsStillDrain(t *testing.T) {
+	hold := func(t *testing.T, f *ownershipFixture, d time.Duration) {
+		t.Helper()
+		f.env.setSessionMetadata(&f.session, map[string]string{
+			"held_until": f.env.clk.Now().Add(d).UTC().Format(time.RFC3339),
+		})
+	}
+	drive := func(f *ownershipFixture) {
+		f.ageBeyondWakeGrace()
+		f.env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{f.session}, map[string]int{}, f.dops)
+	}
+	t.Run("held control row is kept", func(t *testing.T) {
+		f := newOwnershipFixture(t)
+		hold(t, f, 45*time.Minute)
+		drive(f)
+		if stopped, why := f.stopObservation(t); stopped {
+			t.Fatalf("held control row stopped (%s); stdout:\n%s\nstderr:\n%s", why, f.env.stdout.String(), f.env.stderr.String())
+		}
+	})
+	for _, c := range []struct {
+		name  string
+		hold  time.Duration
+		apply func(f *ownershipFixture)
+	}{
+		{name: "agent suspended", hold: 45 * time.Minute, apply: func(f *ownershipFixture) {
+			f.env.cfg.Agents[0].Suspended = true
+		}},
+		{name: "agent removed from config", hold: 45 * time.Minute, apply: func(f *ownershipFixture) {
+			f.env.cfg = &config.City{Agents: []config.Agent{{Name: "other"}}}
+		}},
+		{name: "hold beyond the heartbeat horizon", hold: 14 * time.Hour},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newOwnershipFixture(t)
+			if c.apply != nil {
+				c.apply(f)
+			}
+			hold(t, f, c.hold)
+			drive(f)
+			stopped, why := f.stopObservation(t)
+			if !stopped || why != "drain:orphaned" {
+				t.Fatalf("%s: stop observation = %q (stopped=%v), want drain:orphaned; stdout:\n%s\nstderr:\n%s", c.name, why, stopped, f.env.stdout.String(), f.env.stderr.String())
+			}
+		})
+	}
+}

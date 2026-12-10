@@ -802,3 +802,39 @@ func TestHeartbeatHoldKeepsPoolOrphanAsLegacy(t *testing.T) {
 		}
 	})
 }
+
+// TestHeartbeatHoldPoolOrphanScopeExclusionsBegin (#6173): outside the keep's
+// scope — the agent suspended, the agent missing from config, a hold beyond
+// the heartbeat horizon — the undesired row takes the orphaned begin it took
+// before the keep existed.
+func TestHeartbeatHoldPoolOrphanScopeExclusionsBegin(t *testing.T) {
+	heldPoolRow := func(hold time.Duration) []string {
+		return []string{
+			"pool_managed", "true", "pool_slot", "1",
+			"held_until", rowAt(hold),
+			"last_woke_at", rowAt(-time.Hour),
+		}
+	}
+	for _, c := range []struct {
+		name string
+		cfg  *config.City
+		hold time.Duration
+		// suspended mirrors gather for the suspended agent: the pure arm
+		// reads the pass's OperatorSuspend cause, not the environment.
+		suspended bool
+	}{
+		{"agent suspended", &config.City{Agents: []config.Agent{{Name: "worker", Suspended: true}}}, 45 * time.Minute, true},
+		{"agent missing from config", &config.City{Agents: []config.Agent{{Name: "other"}}}, 45 * time.Minute, false},
+		{"hold beyond the heartbeat horizon", &config.City{Agents: []config.Agent{{Name: "worker"}}}, 14 * time.Hour, false},
+	} {
+		it, _ := decideDrain(t, heldPoolRow(c.hold), undesired(drainOrphaned), func(w *World) {
+			w.Env = &reconcileEnv{Cfg: c.cfg}
+			if c.suspended {
+				w.OperatorSuspend = map[rowKey]string{rowKeyOf("gc-1"): "agent"}
+			}
+		})
+		if it.Kind != intentDrainBegin || it.Reason != decideDrainBegin+drainOrphaned {
+			t.Errorf("%s: %+v, want the orphaned begin", c.name, it)
+		}
+	}
+}
