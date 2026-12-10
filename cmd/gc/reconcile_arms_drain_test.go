@@ -849,3 +849,14 @@ func TestHeartbeatHoldScopeExclusionsDrainAsToday(t *testing.T) {
 		})
 	}
 }
+
+// TestHeartbeatHoldLapseBeginsOrphanedDrain (#6173). Kills a keep that
+// outlives its hold: at held_until with no renewal the kept seat's next
+// decide begins its orphaned drain.
+func TestHeartbeatHoldLapseBeginsOrphanedDrain(t *testing.T) {
+	_, next := decideDrain(t, heartbeatPoolSeat, undesired(drainOrphaned), heartbeatPoolConfig)
+	it, _ := decideDrain(t, heartbeatPoolSeat, undesired(drainOrphaned), heartbeatPoolConfig, func(w *World) { w.Now = next })
+	if it.Kind != intentDrainBegin || it.Reason != decideDrainBegin+drainOrphaned {
+		t.Fatalf("at the kept requeue %v: %+v, want the orphaned begin", next, it)
+	}
+}
