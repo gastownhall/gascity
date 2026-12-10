@@ -2678,6 +2678,16 @@ type OrdersConfig struct {
 	// with how many condition orders a city defines, not with this setting,
 	// and at cold start, before any tracking bead exists, neither gate holds
 	// a simultaneously-due set back.
+	//
+	// The rotation's place survives a config reload or order rescan, so a
+	// stable set of N budgeted orders reaches every one within ceil(N/B)
+	// passes at budget B, across reloads. A smaller budget lengthens that
+	// latency; it does not by itself starve an order. Continually inserting
+	// or reordering orders, or restarting the process, has no fixed bound,
+	// so the supervisor emits order.starved once an order has stayed
+	// unreached for twice the largest ceil(N/B) seen in that streak (at
+	// most once an hour per streak). The threshold counts passes, so its
+	// wall-clock delay depends on how fast passes actually progress.
 	MaxDispatchesPerTick *int `toml:"max_dispatches_per_tick,omitempty"`
 	// Overrides apply per-order field overrides after scanning.
 	// Each override targets an order by name and optionally by rig.

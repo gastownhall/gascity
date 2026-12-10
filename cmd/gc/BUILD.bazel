@@ -2071,6 +2071,7 @@ go_test(
         "order_dispatch_graph_store_test.go",
         "order_dispatch_orders_store_test.go",
         "order_dispatch_reserved_test.go",
+        "order_dispatch_rotation_test.go",
         "order_dispatch_seam_test.go",
         "order_dispatch_suppression_test.go",
         "order_dispatch_test.go",

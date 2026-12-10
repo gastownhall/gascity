@@ -252,6 +252,7 @@ var builtinAuthorship = map[string]Authorship{
 	OrderCompleted:                AuthorController,
 	OrderSuppressed:               AuthorController,
 	OrderSkipped:                  AuthorController,
+	OrderStarved:                  AuthorController,
 	OrderInapplicable:             AuthorController,
 	RequestResultCityCreate:       AuthorController,
 	RequestResultCityUnregister:   AuthorController,

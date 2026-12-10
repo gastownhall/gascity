@@ -4528,6 +4528,17 @@ type OrderSkippedScope struct {
 	Scope  string `json:"scope"`
 }
 
+// OrderStarvedPayload defines model for OrderStarvedPayload.
+type OrderStarvedPayload struct {
+	Consecutive          int64  `json:"consecutive"`
+	FirstUnreached       string `json:"first_unreached"`
+	MaxDispatchesPerTick int64  `json:"max_dispatches_per_tick"`
+	OrderCount           int64  `json:"order_count"`
+	OrderName            string `json:"order_name"`
+	RotationPasses       int64  `json:"rotation_passes"`
+	UnreachedForMs       int64  `json:"unreached_for_ms"`
+}
+
 // OrderSuppressedPayload defines model for OrderSuppressedPayload.
 type OrderSuppressedPayload struct {
 	Consecutive     int64  `json:"consecutive"`
@@ -8981,6 +8992,22 @@ type TypedEventStreamEnvelopeOrderSkipped struct {
 	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
 }
 
+// TypedEventStreamEnvelopeOrderStarved defines model for TypedEventStreamEnvelopeOrderStarved.
+type TypedEventStreamEnvelopeOrderStarved struct {
+	Actor            string                   `json:"actor"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          OrderStarvedPayload      `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
 // TypedEventStreamEnvelopeOrderSuppressed defines model for TypedEventStreamEnvelopeOrderSuppressed.
 type TypedEventStreamEnvelopeOrderSuppressed struct {
 	Actor            string                   `json:"actor"`
@@ -11255,6 +11282,23 @@ type TypedTaggedEventStreamEnvelopeOrderSkipped struct {
 	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
 	Message          *string                  `json:"message,omitempty"`
 	Payload          OrderSkippedPayload      `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
+// TypedTaggedEventStreamEnvelopeOrderStarved defines model for TypedTaggedEventStreamEnvelopeOrderStarved.
+type TypedTaggedEventStreamEnvelopeOrderStarved struct {
+	Actor            string                   `json:"actor"`
+	City             string                   `json:"city"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          OrderStarvedPayload      `json:"payload"`
 	RunId            *string                  `json:"run_id,omitempty"`
 	Seq              int64                    `json:"seq"`
 	SessionId        *string                  `json:"session_id,omitempty"`
@@ -15191,6 +15235,32 @@ func (t *EventPayload) FromOrderSkippedPayload(v OrderSkippedPayload) error {
 
 // MergeOrderSkippedPayload performs a merge with any union data inside the EventPayload, using the provided OrderSkippedPayload
 func (t *EventPayload) MergeOrderSkippedPayload(v OrderSkippedPayload) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsOrderStarvedPayload returns the union data inside the EventPayload as a OrderStarvedPayload
+func (t EventPayload) AsOrderStarvedPayload() (OrderStarvedPayload, error) {
+	var body OrderStarvedPayload
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromOrderStarvedPayload overwrites any union data inside the EventPayload as the provided OrderStarvedPayload
+func (t *EventPayload) FromOrderStarvedPayload(v OrderStarvedPayload) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeOrderStarvedPayload performs a merge with any union data inside the EventPayload, using the provided OrderStarvedPayload
+func (t *EventPayload) MergeOrderStarvedPayload(v OrderStarvedPayload) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -20084,6 +20154,34 @@ func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeOrderSkipped(v T
 	return err
 }
 
+// AsTypedEventStreamEnvelopeOrderStarved returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeOrderStarved
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeOrderStarved() (TypedEventStreamEnvelopeOrderStarved, error) {
+	var body TypedEventStreamEnvelopeOrderStarved
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeOrderStarved overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeOrderStarved
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeOrderStarved(v TypedEventStreamEnvelopeOrderStarved) error {
+	v.Type = "order.starved"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeOrderStarved performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeOrderStarved
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeOrderStarved(v TypedEventStreamEnvelopeOrderStarved) error {
+	v.Type = "order.starved"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedEventStreamEnvelopeOrderSuppressed returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeOrderSuppressed
 func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeOrderSuppressed() (TypedEventStreamEnvelopeOrderSuppressed, error) {
 	var body TypedEventStreamEnvelopeOrderSuppressed
@@ -22144,6 +22242,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeOrderInapplicable()
 	case "order.skipped":
 		return t.AsTypedEventStreamEnvelopeOrderSkipped()
+	case "order.starved":
+		return t.AsTypedEventStreamEnvelopeOrderStarved()
 	case "order.suppressed":
 		return t.AsTypedEventStreamEnvelopeOrderSuppressed()
 	case "project.identity.stamped":
@@ -24253,6 +24353,34 @@ func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeOrde
 	return err
 }
 
+// AsTypedTaggedEventStreamEnvelopeOrderStarved returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeOrderStarved
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeOrderStarved() (TypedTaggedEventStreamEnvelopeOrderStarved, error) {
+	var body TypedTaggedEventStreamEnvelopeOrderStarved
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeOrderStarved overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeOrderStarved
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeOrderStarved(v TypedTaggedEventStreamEnvelopeOrderStarved) error {
+	v.Type = "order.starved"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeOrderStarved performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeOrderStarved
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeOrderStarved(v TypedTaggedEventStreamEnvelopeOrderStarved) error {
+	v.Type = "order.starved"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedTaggedEventStreamEnvelopeOrderSuppressed returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeOrderSuppressed
 func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeOrderSuppressed() (TypedTaggedEventStreamEnvelopeOrderSuppressed, error) {
 	var body TypedTaggedEventStreamEnvelopeOrderSuppressed
@@ -26313,6 +26441,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeOrderInapplicable()
 	case "order.skipped":
 		return t.AsTypedTaggedEventStreamEnvelopeOrderSkipped()
+	case "order.starved":
+		return t.AsTypedTaggedEventStreamEnvelopeOrderStarved()
 	case "order.suppressed":
 		return t.AsTypedTaggedEventStreamEnvelopeOrderSuppressed()
 	case "project.identity.stamped":

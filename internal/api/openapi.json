@@ -3645,6 +3645,9 @@
             "$ref": "#/components/schemas/OrderSkippedPayload"
           },
           {
+            "$ref": "#/components/schemas/OrderStarvedPayload"
+          },
+          {
             "$ref": "#/components/schemas/OrderSuppressedPayload"
           },
           {
@@ -6662,6 +6665,47 @@
         "required": [
           "scope",
           "reason"
+        ],
+        "type": "object"
+      },
+      "OrderStarvedPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "consecutive": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "first_unreached": {
+            "type": "string"
+          },
+          "max_dispatches_per_tick": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "order_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "order_name": {
+            "type": "string"
+          },
+          "rotation_passes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "unreached_for_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "order_name",
+          "consecutive",
+          "first_unreached",
+          "unreached_for_ms",
+          "max_dispatches_per_tick",
+          "order_count",
+          "rotation_passes"
         ],
         "type": "object"
       },
@@ -15244,6 +15288,7 @@
             "order.fired": "#/components/schemas/TypedEventStreamEnvelopeOrderFired",
             "order.inapplicable": "#/components/schemas/TypedEventStreamEnvelopeOrderInapplicable",
             "order.skipped": "#/components/schemas/TypedEventStreamEnvelopeOrderSkipped",
+            "order.starved": "#/components/schemas/TypedEventStreamEnvelopeOrderStarved",
             "order.suppressed": "#/components/schemas/TypedEventStreamEnvelopeOrderSuppressed",
             "project.identity.stamped": "#/components/schemas/TypedEventStreamEnvelopeProjectIdentityStamped",
             "provider.swapped": "#/components/schemas/TypedEventStreamEnvelopeProviderSwapped",
@@ -15524,6 +15569,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeOrderSkipped"
+          },
+          {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopeOrderStarved"
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeOrderSuppressed"
@@ -17573,6 +17621,7 @@
                 "order.failed",
                 "order.suppressed",
                 "order.skipped",
+                "order.starved",
                 "order.inapplicable",
                 "provider.swapped",
                 "worker.operation",
@@ -19915,6 +19964,63 @@
           "payload"
         ],
         "title": "TypedEventStreamEnvelope order.skipped",
+        "type": "object"
+      },
+      "TypedEventStreamEnvelopeOrderStarved": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/OrderStarvedPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "order.starved",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope order.starved",
         "type": "object"
       },
       "TypedEventStreamEnvelopeOrderSuppressed": {
@@ -23810,6 +23916,7 @@
             "order.fired": "#/components/schemas/TypedTaggedEventStreamEnvelopeOrderFired",
             "order.inapplicable": "#/components/schemas/TypedTaggedEventStreamEnvelopeOrderInapplicable",
             "order.skipped": "#/components/schemas/TypedTaggedEventStreamEnvelopeOrderSkipped",
+            "order.starved": "#/components/schemas/TypedTaggedEventStreamEnvelopeOrderStarved",
             "order.suppressed": "#/components/schemas/TypedTaggedEventStreamEnvelopeOrderSuppressed",
             "project.identity.stamped": "#/components/schemas/TypedTaggedEventStreamEnvelopeProjectIdentityStamped",
             "provider.swapped": "#/components/schemas/TypedTaggedEventStreamEnvelopeProviderSwapped",
@@ -24090,6 +24197,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeOrderSkipped"
+          },
+          {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeOrderStarved"
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeOrderSuppressed"
@@ -26262,6 +26372,7 @@
                 "order.failed",
                 "order.suppressed",
                 "order.skipped",
+                "order.starved",
                 "order.inapplicable",
                 "provider.swapped",
                 "worker.operation",
@@ -28765,6 +28876,67 @@
           "city"
         ],
         "title": "TypedTaggedEventStreamEnvelope order.skipped",
+        "type": "object"
+      },
+      "TypedTaggedEventStreamEnvelopeOrderStarved": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/OrderStarvedPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "order.starved",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope order.starved",
         "type": "object"
       },
       "TypedTaggedEventStreamEnvelopeOrderSuppressed": {

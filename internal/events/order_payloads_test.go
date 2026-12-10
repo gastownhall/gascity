@@ -144,3 +144,52 @@ func TestOrderInapplicableIsAKnownEventTypeWithATypedPayload(t *testing.T) {
 		t.Fatalf("round-trip = %+v, want %+v", got, want)
 	}
 }
+
+// TestOrderStarvedIsAKnownEventTypeWithATypedPayload pins the registration and
+// the wire round-trip of order.starved, including its JSON key names.
+func TestOrderStarvedIsAKnownEventTypeWithATypedPayload(t *testing.T) {
+	t.Parallel()
+
+	if !slices.Contains(KnownEventTypes, OrderStarved) {
+		t.Fatalf("%q is missing from KnownEventTypes; the SSE projection would carry it untyped", OrderStarved)
+	}
+	want := OrderStarvedPayload{
+		OrderName:            "rig:triage-sweep",
+		Consecutive:          12,
+		FirstUnreached:       "2026-11-02T13:37:00Z",
+		UnreachedForMS:       360_000,
+		MaxDispatchesPerTick: 4,
+		OrderCount:           21,
+		RotationPasses:       6,
+	}
+	raw := OrderStarvedPayloadJSON(want)
+	decoded, typed, err := DecodePayload(OrderStarved, raw)
+	if err != nil {
+		t.Fatalf("DecodePayload: %v", err)
+	}
+	if !typed {
+		t.Fatal("DecodePayload reported no registered type for order.starved")
+	}
+	got, ok := decoded.(OrderStarvedPayload)
+	if !ok {
+		t.Fatalf("DecodePayload returned %T, want OrderStarvedPayload", decoded)
+	}
+	if got != want {
+		t.Fatalf("round-trip = %+v, want %+v", got, want)
+	}
+	var shape map[string]any
+	if err := json.Unmarshal(raw, &shape); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	for _, key := range []string{
+		"order_name", "consecutive", "first_unreached", "unreached_for_ms",
+		"max_dispatches_per_tick", "order_count", "rotation_passes",
+	} {
+		if _, ok := shape[key]; !ok {
+			t.Fatalf("payload JSON is missing %q: %s", key, raw)
+		}
+	}
+	if AuthorshipOf(OrderStarved) != AuthorController {
+		t.Fatalf("order.starved author = %v, want controller", AuthorshipOf(OrderStarved))
+	}
+}

@@ -491,6 +491,12 @@ const (
 	// reach, or a safety gate that held a step back. It accompanies the run's
 	// order.completed so a skip is never read as a clean completion.
 	OrderSkipped = "order.skipped"
+	// OrderStarved reports that the per-tick dispatch budget has left an order
+	// unreached on a run of consecutive completed passes long enough that the
+	// budget rotation is not making progress past it: twice the ring's rotation
+	// bound ceil(orders/budget). It observes only; scheduling is unchanged.
+	// Rate-bounded at the emit site (see cmd/gc/order_dispatch.go).
+	OrderStarved = "order.starved"
 	// OrderInapplicable reports that an order declares requires_backend and
 	// its bead scope uses a backend it does not name, so the dispatcher will
 	// not run it there. It is not a failure: the order is reported, not
@@ -787,7 +793,7 @@ var KnownEventTypes = []string{
 	RequestResultSessionSubmit, RequestResultRigCreate, RequestFailed,
 	RequestAccepted, RigProvisionProgress,
 	CityCreated, CityUnregisterRequested,
-	OrderFired, OrderCompleted, OrderFailed, OrderSuppressed, OrderSkipped, OrderInapplicable,
+	OrderFired, OrderCompleted, OrderFailed, OrderSuppressed, OrderSkipped, OrderStarved, OrderInapplicable,
 	ProviderSwapped, WorkerOperation, ProjectIdentityStamped, SupervisorFSPressureSkippedTick,
 	MoleculeResolved,
 	SupervisorStarted, SupervisorShutdownRequested, SupervisorRequest,
