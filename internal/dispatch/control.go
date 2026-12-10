@@ -934,7 +934,7 @@ func spawnNextAttempt(ctx context.Context, store beads.GraphStore, control beads
 		applyAttemptStepRoute(&recipe.Steps[i], target, routeCfg, opts.Sessions)
 	}
 
-	inheritRootHolderAssignee(store, control, recipe)
+	inheritRootHolderAssignee(store, control, recipe, opts)
 
 	epoch := 0
 	if raw := control.Metadata[beadmeta.ControlEpochMetadataKey]; raw != "" {
@@ -993,8 +993,11 @@ func spawnNextAttempt(ctx context.Context, store beads.GraphStore, control beads
 // then gc.root_bead_id, then the control itself); a control self-rooted at its
 // own id has no enclosing workflow to inherit a holder from. Any read miss
 // keeps today's behavior: a root that cannot supply a holder leaves the recipe
-// unchanged and the spawn proceeds unassigned.
-func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recipe *formula.Recipe) {
+// unchanged and the spawn proceeds unassigned, and a failed lookup is traced
+// (control id, root id, error) so the fallback stays observable instead of
+// vanishing silently. Each pin is traced too, so the inheritance is observable
+// end to end.
+func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recipe *formula.Recipe, opts ProcessOptions) {
 	var eligible []*formula.RecipeStep
 	for i := range recipe.Steps {
 		if affineStepEligibleForRootHolder(&recipe.Steps[i]) {
@@ -1011,7 +1014,15 @@ func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recip
 		return
 	}
 	root, err := store.Get(rootID)
-	if err != nil || !strings.EqualFold(strings.TrimSpace(root.Status), "in_progress") {
+	if err != nil {
+		// The fallback keeps the recipe unassigned — a root the store cannot
+		// supply never fails the spawn — but the miss is traced so the
+		// fallback stays observable instead of vanishing silently.
+		opts.tracef("spawn-attempt bead=%s root=%s holder lookup failed err=%v (attempt stays unassigned)",
+			control.ID, rootID, err)
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(root.Status), "in_progress") {
 		return
 	}
 	holder := strings.TrimSpace(root.Assignee)
@@ -1020,6 +1031,8 @@ func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recip
 	}
 	for _, step := range eligible {
 		step.Assignee = holder
+		opts.tracef("spawn-attempt bead=%s root=%s holder=%s pinned affine step=%s",
+			control.ID, rootID, holder, step.ID)
 	}
 }
 
