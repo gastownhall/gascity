@@ -301,7 +301,11 @@ never-idle proxy (a pool held across an idle exit is pinned to a dead
 generation), so with a finite timeout a `GC_BEADS_PROXIED_NATIVE=1`
 controller's long-lived handles read through bd, with verdict
 `idle_policy_finite`. Short-lived opens (a CLI command, doctor) are still
-served natively.
+served natively. A proxy whose `proxy.pid` carries bd 1.4's `control_proto`
+marker serves its data port to bd's BDPROXY1 handshake alone, so the lane
+declines every open on it, short- or long-lived, from the record and before
+any dial, with the terminal verdict `data_auth_required`; reads take the bd
+front door.
 
 Readiness is a single `bd ping`, with no outer retry loop: bd's provider open
 already waits up to 15s for the proxy endpoint and then up to 30s for the Dolt
