@@ -66,16 +66,29 @@ var consentSites = map[string][]string{
 		// The opt-in projection (beads.allow_schema_behind_migrate) and its
 		// delete without the opt-in.
 		"cmd/gc/bd_env.go#nativeDoltOpenEnvForScopeContext",
+		// The bd child scrub list: every bd child env builder removes it,
+		// inherited or overridden (PHASE3 P3-03b).
+		"internal/beads/bd_migrate_consent_env.go#BDMigrateConsentEnvKeys",
+		// The bd pack script unsets it at entry, whatever environment
+		// reaches the script (PHASE3 P3-03b).
+		"examples/bd/assets/scripts/gc-beads-bd.sh#<top>",
 	},
 	allowMigrate: {
 		// The constant itself.
 		"internal/beads/native_dolt_store.go#BDAllowMigrateEnvKey",
-		// The direct native open's projection list, which always unsets it.
-		"internal/beads/native_dolt_store.go#bdRemoteMigrateOpenEnvKeys",
+		// The direct native open's withhold list, projected from no env, so
+		// every open window unsets it whatever the caller's env carries.
+		"internal/beads/native_dolt_store.go#bdAllowMigrateOpenEnvKeys",
 		// The proxied window's scrub list.
 		"internal/beads/native_dolt_proxied_open.go#proxiedOnlyOpenEnvKeys",
 		// The native open env drops it, with or without the opt-in.
 		"cmd/gc/bd_env.go#nativeDoltOpenEnvForScopeContext",
+		// The bd child scrub list: every bd child env builder removes it,
+		// inherited or overridden (PHASE3 P3-03b).
+		"internal/beads/bd_migrate_consent_env.go#BDMigrateConsentEnvKeys",
+		// The bd pack script unsets it at entry, whatever environment
+		// reaches the script (PHASE3 P3-03b).
+		"examples/bd/assets/scripts/gc-beads-bd.sh#<top>",
 	},
 }
 
@@ -142,7 +155,7 @@ func TestGCNamesMigrateConsentOnlyAtPolicySites(t *testing.T) {
 		}
 		for _, s := range sortedKeys(found[variable]) {
 			if !allowed[s] && !allowedTestOnly[s] {
-				t.Errorf("%s is named at %s, which is not a policy site: gc never sets bd's migrate consent and never lets an ambient one reach bd or the linked library (PHASE3 P3-03, OD-P3-1). A new projection or scrub site is one added line in consentSites, with a reason.", variable, s)
+				t.Errorf("%s is named at %s, which is not a policy site: gc never sets bd's migrate consent and never lets an ambient one reach the linked library (PHASE3 P3-03, OD-P3-1). A new projection or scrub site is one added line in consentSites, with a reason.", variable, s)
 			}
 		}
 	}

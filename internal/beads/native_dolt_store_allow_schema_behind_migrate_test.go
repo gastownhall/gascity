@@ -155,7 +155,9 @@ func TestDirectOpenProjectsBDAllowRemoteMigrateFromTheCallerEnv(t *testing.T) {
 // environment), and gc never gives it. An operator's exported
 // BD_ALLOW_MIGRATE=1 must therefore be unset for every direct native open
 // window, whether or not the caller carries the city's
-// beads.allow_schema_behind_migrate projection, and restored afterwards.
+// beads.allow_schema_behind_migrate projection, and restored afterwards. The
+// window decides it alone: a caller env that carries BD_ALLOW_MIGRATE itself
+// is not projected either.
 func TestDirectOpenWithholdsAmbientBDAllowMigrate(t *testing.T) {
 	for _, opener := range []struct {
 		name string
@@ -164,6 +166,14 @@ func TestDirectOpenWithholdsAmbientBDAllowMigrate(t *testing.T) {
 		{name: "env-carrying open, no opt-in", open: func(t *testing.T, scopeRoot string) {
 			t.Helper()
 			store, err := OpenNativeDoltStoreAt(context.Background(), scopeRoot, nil)
+			if err != nil {
+				t.Fatalf("OpenNativeDoltStoreAt: %v", err)
+			}
+			t.Cleanup(func() { _ = store.CloseStore() })
+		}},
+		{name: "caller env carrying BD_ALLOW_MIGRATE itself", open: func(t *testing.T, scopeRoot string) {
+			t.Helper()
+			store, err := OpenNativeDoltStoreAt(context.Background(), scopeRoot, map[string]string{"BD_ALLOW_MIGRATE": "caller-consent"})
 			if err != nil {
 				t.Fatalf("OpenNativeDoltStoreAt: %v", err)
 			}

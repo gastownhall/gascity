@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -134,5 +135,96 @@ func TestPreflightBlocksOnOptInWithAnOlderBDSeries(t *testing.T) {
 	assertCheckState(t, result, PreflightCheckVersionCompat, PreflightCheckFail)
 	if !strings.Contains(result.FallbackReason, "older beads series") {
 		t.Errorf("FallbackReason = %q, want it to say the pinned bd is of an older beads series", result.FallbackReason)
+	}
+}
+
+// TestCheckSchemaCompatDeferredEndpointNeverCarriesAnUncheckedOptIn pins that
+// the opt-in's consent rests on a series check that actually ran (PHASE3
+// P3-03). An external endpoint whose cursor probe cannot read the database
+// defers the schema to native open, where beads' own shared/remote migrate
+// gate refuses a behind database, but only while gc withholds that gate's
+// consent. An opted-in city's open carries it (BD_ALLOW_REMOTE_MIGRATE), so a
+// deferral PASS would hand the linked library consent that neither series rule
+// had checked: the opted-in deferral WARNs instead, and the scope stays on bd.
+// Without the opt-in the deferral still PASSes, and a local endpoint's failed
+// probe still WARNs as before.
+func TestCheckSchemaCompatDeferredEndpointNeverCarriesAnUncheckedOptIn(t *testing.T) {
+	accessDenied := func(string) (PreflightSchemaCursors, bool, error) {
+		return PreflightSchemaCursors{}, false, errors.New("Error 1045 (28000): Access denied for user 'root'")
+	}
+	noEndpoint := func(string) (PreflightSchemaCursors, bool, error) {
+		return PreflightSchemaCursors{}, false, nil
+	}
+	for _, tt := range []struct {
+		name        string
+		cursors     func(string) (PreflightSchemaCursors, bool, error)
+		deferred    bool
+		allowBehind bool
+		want        PreflightCheckState
+		wantSummary string
+	}{
+		{name: "deferred external endpoint, probe refused + opt-in -> WARN", cursors: accessDenied, deferred: true, allowBehind: true, want: PreflightCheckWarn, wantSummary: "beads.allow_schema_behind_migrate cannot be checked against the linked beads series"},
+		{name: "deferred external endpoint, nothing read + opt-in -> WARN", cursors: noEndpoint, deferred: true, allowBehind: true, want: PreflightCheckWarn, wantSummary: "beads.allow_schema_behind_migrate cannot be checked against the linked beads series"},
+		{name: "deferred external endpoint without opt-in -> PASS (deferred)", cursors: accessDenied, deferred: true, allowBehind: false, want: PreflightCheckPass, wantSummary: "deferred to native-open verification"},
+		{name: "local endpoint, probe refused + opt-in -> WARN as before", cursors: accessDenied, deferred: false, allowBehind: true, want: PreflightCheckWarn, wantSummary: "database schema could not be confirmed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := PreflightChecker{
+				SchemaLatestVersion:       66,
+				SchemaSeriesFloor:         66,
+				SchemaSeries:              "1.3",
+				AllowSchemaBehindMigrate:  func(string) bool { return tt.allowBehind },
+				DeferIdentityToNativeOpen: func(string) bool { return tt.deferred },
+				DatabaseSchemaCursors:     tt.cursors,
+			}
+			got := c.checkSchemaCompat("/city", "1.2.2")
+			if got.State != tt.want {
+				t.Fatalf("state = %q, want %q (summary: %q)", got.State, tt.want, got.Summary)
+			}
+			if !strings.Contains(got.Summary, tt.wantSummary) {
+				t.Fatalf("summary = %q, want it to contain %q", got.Summary, tt.wantSummary)
+			}
+			if tt.deferred && tt.allowBehind && !strings.Contains(got.Summary, "`bd migrate schema`") {
+				t.Errorf("summary = %q, want the unchecked opt-in to name the operator's `bd migrate schema`", got.Summary)
+			}
+		})
+	}
+}
+
+// TestPreflightKeepsAnOptedInExternalEndpointWithAnUnreadableSchemaOnBd is the
+// Check()-level shape of the same rule: an opted-in city whose external
+// endpoint defers both identity and schema to native open is not
+// native-eligible, because the open would carry migrate consent that no series
+// check stood behind. The same scope without the opt-in stays eligible
+// (TestPreflightDefersIdentityToNativeOpenForExternalEndpoint).
+func TestPreflightKeepsAnOptedInExternalEndpointWithAnUnreadableSchemaOnBd(t *testing.T) {
+	scope := "/city"
+	checker := testPreflightChecker(preflightMetadataJSON(`{
+		"backend": "dolt",
+		"dolt_mode": "server",
+		"dolt_database": "bd_prj_c069247fbac36e2b",
+		"project_id": "prj_c069247fbac36e2b"
+	}`), PreflightBDContext{Backend: "dolt", DoltMode: "server"}, "")
+	checker.DatabaseProjectID = func(string) (string, bool, error) {
+		return "", false, errors.New("dial hosted gateway: access denied")
+	}
+	checker.DatabaseSchemaCursors = func(string) (PreflightSchemaCursors, bool, error) {
+		return PreflightSchemaCursors{}, false, errors.New("dial hosted gateway: access denied")
+	}
+	checker.DeferIdentityToNativeOpen = func(string) bool { return true }
+	checker.AllowSchemaBehindMigrate = func(string) bool { return true }
+
+	result, err := checker.Check(scope)
+	if err != nil {
+		t.Fatalf("Check() error = %v", err)
+	}
+	assertPreflightVerdict(t, result, PreflightVerdictDegraded, false)
+	assertCheckState(t, result, PreflightCheckIdentityMatch, PreflightCheckPass)
+	assertCheckState(t, result, PreflightCheckVersionCompat, PreflightCheckWarn)
+	if result.Fallback != PreflightFallbackBdStore {
+		t.Errorf("Fallback = %q, want %q", result.Fallback, PreflightFallbackBdStore)
+	}
+	if !strings.Contains(result.FallbackReason, "beads.allow_schema_behind_migrate cannot be checked") {
+		t.Errorf("FallbackReason = %q, want it to say the opt-in cannot be checked on this endpoint", result.FallbackReason)
 	}
 }

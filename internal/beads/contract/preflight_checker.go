@@ -492,20 +492,20 @@ func (c PreflightChecker) checkSchemaCompat(scope, bdVersion string) PreflightCh
 	}
 	cursors, ok, err := c.DatabaseSchemaCursors(scope)
 	if err != nil || !ok {
-		// Mirrors checkIdentityMatch's external-endpoint deferral exactly: the
-		// direct SQL cursor probe dials as plaintext root and cannot authenticate
-		// an externally hosted beads-gateway (EIA-as-username + TLS credential
+		// Mirrors checkIdentityMatch's external-endpoint deferral: the direct
+		// SQL cursor probe dials as plaintext root and cannot authenticate an
+		// externally hosted beads-gateway (EIA-as-username + TLS credential
 		// command only), so a probe failure there is routine, not evidence of a
 		// schema mismatch. For such an endpoint beads' own open-time gates are
 		// the authoritative check — CheckForwardDrift refuses forward schema
-		// skew unconditionally on every open, and a behind schema is gated
-		// behind the shared/remote migrate consent gate — so defer to native
-		// open rather than guessing here and degrading an otherwise-healthy
-		// external city to BdStore. A local endpoint, whose probe should have
-		// succeeded, still degrades so its genuine probe failure is not
-		// silently ignored.
+		// skew unconditionally on every open, and a behind schema meets the
+		// shared/remote migrate consent gate — so defer to native open rather
+		// than guessing here and degrading an otherwise-healthy external city
+		// to BdStore. A local endpoint, whose probe should have succeeded,
+		// still degrades so its genuine probe failure is not silently ignored.
+		// For an opted-in city the deferral WARNs (deferredSchemaCompat).
 		if c.DeferIdentityToNativeOpen != nil && c.DeferIdentityToNativeOpen(scope) {
-			return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckPass, "database schema deferred to native-open verification (external endpoint)", details)
+			return c.deferredSchemaCompat(scope, details)
 		}
 		// A probe failure is not evidence of a schema mismatch — only that the
 		// signal could not be read (e.g. the database is unreachable). Degrade
@@ -529,6 +529,22 @@ func (c PreflightChecker) checkSchemaCompat(scope, bdVersion string) PreflightCh
 		}
 	}
 	return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckPass, "database schema is compatible with the linked beads library", details)
+}
+
+// deferredSchemaCompat is checkSchemaCompat's verdict for an external endpoint
+// whose cursors the direct probe could not read. Beads' shared/remote migrate
+// consent gate guards a behind schema at native open only while gc withholds
+// that gate's consent. An opted-in city's open carries it
+// (BD_ALLOW_REMOTE_MIGRATE), and with the cursors unread neither series rule
+// (crossSeriesRefusal) could run, so a deferral PASS would let the linked
+// library migrate the database across a series unchecked (PHASE3 P3-03). For
+// an opted-in city the deferral therefore WARNs, which keeps the scope on
+// BdStore; otherwise it PASSes and native open decides.
+func (c PreflightChecker) deferredSchemaCompat(scope string, details PreflightDetails) PreflightCheckResult {
+	if c.AllowSchemaBehindMigrate != nil && c.AllowSchemaBehindMigrate(scope) {
+		return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckWarn, "database schema could not be read on this external endpoint, so beads.allow_schema_behind_migrate cannot be checked against the linked beads series, and gc does not hand the linked library migrate consent it could not check: turn the opt-in off to defer the schema to native-open verification, and migrate a behind database with `bd migrate schema` from a bd of the linked library's series", details)
+	}
+	return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckPass, "database schema deferred to native-open verification (external endpoint)", details)
 }
 
 // crossSeriesRefusal reports why AllowSchemaBehindMigrate cannot consent to
