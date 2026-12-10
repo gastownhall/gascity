@@ -1215,6 +1215,7 @@ go_test(
         "backend_env_census_test.go",
         "batchfile_windows_test.go",
         "bd_batchfile_windows_test.go",
+        "bd_bootstrap_schema_gate_test.go",
         "bd_buildinfo_test.go",
         "bd_child_migrate_consent_test.go",
         "bd_close_actor_test.go",
