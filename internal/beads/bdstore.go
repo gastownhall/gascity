@@ -3793,6 +3793,10 @@ func (s *BdStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 // subprocess call, unlike the dependency edges above — but a targeted one:
 // see blockerStatuses for why this must never go through List/bd list
 // (ga-ntr7gn).
+//
+// A control candidate is exempt from the veto (WorkOutcomeGatesDependent):
+// its edges are left out of the blocker fetch, it keeps its place in the
+// result, and a frontier of only controls fetches nothing.
 func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	if len(candidates) == 0 {
 		return candidates, nil
@@ -3802,7 +3806,9 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	}
 	depsByID := make(map[string][]Dep, len(candidates))
 	for _, c := range candidates {
-		depsByID[c.ID] = c.Dependencies
+		if WorkOutcomeGatesDependent(c.Metadata) {
+			depsByID[c.ID] = c.Dependencies
+		}
 	}
 	blockerIDSet := make(map[string]bool)
 	for _, deps := range depsByID {

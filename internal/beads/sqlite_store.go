@@ -1816,7 +1816,8 @@ func sqliteReadyCandidateSQL(q ReadyQuery, projection, blocking string) (string,
 // sqliteReadyBlockerExists is SQLite's one statement of "blocked": an EXISTS
 // over issueCol's blocks/waits-for/conditional-blocks edges whose target is not
 // closed, or closed with gc.work_outcome=blocked unless it is a formula step
-// (gc.step_ref) that passed (gc.outcome=pass). A target missing from this
+// (gc.step_ref) that passed (gc.outcome=pass) or the dependent is a control
+// bead (WorkOutcomeGatesDependent). A target missing from this
 // store (deleted, or another store's id) has no status and so blocks. Ready
 // negates it and enrichReadyProjectionForCache selects it, so the store and a
 // cache over it cannot disagree about which rows are blocked.
@@ -1829,7 +1830,13 @@ func sqliteReadyBlockerExists(issueCol string) string {
 			  AND (
 			    COALESCE(blocker.status, '') <> 'closed'
 			    OR (
-			         EXISTS (
+			         NOT EXISTS (
+			           SELECT 1 FROM metadata k
+			           WHERE k.bead_id = %s
+			             AND k.meta_key = '%s'
+			             AND k.meta_value IN (%s)
+			         )
+			         AND EXISTS (
 			           SELECT 1 FROM metadata m
 			           WHERE m.bead_id = blocker.id
 			             AND m.meta_key = '%s'
@@ -1851,7 +1858,18 @@ func sqliteReadyBlockerExists(issueCol string) string {
 			         )
 			       )
 			  )
-		  )`, issueCol, beadmeta.WorkOutcomeMetadataKey, beadmeta.WorkOutcomeBlocked, beadmeta.OutcomeMetadataKey, beadmeta.OutcomePass, beadmeta.StepRefMetadataKey)
+		  )`, issueCol, issueCol, beadmeta.KindMetadataKey, sqliteControlKindList(), beadmeta.WorkOutcomeMetadataKey, beadmeta.WorkOutcomeBlocked, beadmeta.OutcomeMetadataKey, beadmeta.OutcomePass, beadmeta.StepRefMetadataKey)
+}
+
+// sqliteControlKindList renders beadmeta.ControlKinds as a quoted SQL IN list
+// for sqliteReadyBlockerExists. The kinds are fixed vocabulary constants, not
+// caller input.
+func sqliteControlKindList() string {
+	quoted := make([]string, len(beadmeta.ControlKinds))
+	for i, kind := range beadmeta.ControlKinds {
+		quoted[i] = "'" + strings.ReplaceAll(kind, "'", "''") + "'"
+	}
+	return strings.Join(quoted, ",")
 }
 
 // Children returns all non-closed beads whose ParentID matches the given ID.

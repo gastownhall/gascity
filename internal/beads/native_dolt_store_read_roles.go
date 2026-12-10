@@ -451,6 +451,10 @@ const nativeReadyEdgeFanoutLimit = 8
 // children rather than the spawner's own status). Only the closed-and-blocked
 // case — invisible to the store's own check — may override that verdict.
 //
+// A control candidate is exempt from the veto (WorkOutcomeGatesDependent):
+// its edges are not read, it keeps its place in the result, and a frontier of
+// only controls makes no read at all.
+//
 // It runs INSIDE Ready's withReadRetry closure on the caller's ctx/storage, so
 // it must not call anything that re-enters withReadRetry.
 //
@@ -496,7 +500,12 @@ func (s *NativeDoltStore) filterReadyByWorkOutcome(ctx context.Context, storage 
 	}
 	ids := make([]string, 0, len(candidates))
 	for _, c := range candidates {
-		ids = append(ids, c.ID)
+		if WorkOutcomeGatesDependent(c.Metadata) {
+			ids = append(ids, c.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return candidates, nil
 	}
 	edgeReader, err := storage.EdgeReader()
 	if err != nil {

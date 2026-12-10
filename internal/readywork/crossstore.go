@@ -104,6 +104,11 @@ type blockerVerdict struct {
 	// satisfied reports whether the blocker releases its dependents: closed,
 	// and not closed blocked, in every store that holds it.
 	satisfied bool
+	// closedBlockedOnly reports that every copy holding the blocker back is
+	// closed with gc.work_outcome=blocked, the veto a control dependent is
+	// exempt from (beads.WorkOutcomeGatesDependent). An unresolved blocker or a
+	// live copy never sets it.
+	closedBlockedOnly bool
 	// reason says where the verdict came from when it did not come from the
 	// row's own store.
 	reason string
@@ -135,8 +140,9 @@ func verdictOfCopies(id string, copies []heldCopy) blockerVerdict {
 	}
 	if held != nil && held.bead.Status == "closed" {
 		return blockerVerdict{
-			status: BlockerClosedBlocked,
-			reason: fmt.Sprintf("blocker %s is closed with gc.work_outcome=blocked in the %s store, which releases none of its dependents", id, held.label),
+			status:            BlockerClosedBlocked,
+			closedBlockedOnly: true,
+			reason:            fmt.Sprintf("blocker %s is closed with gc.work_outcome=blocked in the %s store, which releases none of its dependents", id, held.label),
 		}
 	}
 	if held != nil {
@@ -263,7 +269,8 @@ func (cs *crossStore) mergeStranded(own int, rows, items []beads.Bead, owners ma
 }
 
 // blockedRows returns which of rows, every one served by legs[own], a blocker
-// holds back, judging each row once per read.
+// holds back, judging each row once per read. A control row is not held back
+// by a blocker whose only unreleased copies are closed blocked.
 func (cs *crossStore) blockedRows(ctx context.Context, own int, rows []beads.Bead) (map[string]bool, error) {
 	out := make(map[string]bool, len(rows))
 	if cs == nil || own < 0 || own >= len(cs.legs) || len(rows) == 0 {
@@ -320,9 +327,14 @@ func (cs *crossStore) blockedRows(ctx context.Context, own int, rows []beads.Bea
 	if err != nil {
 		return nil, err
 	}
+	outcomeGates := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		outcomeGates[row.ID] = beads.WorkOutcomeGatesDependent(row.Metadata)
+	}
 	blockedNow := make(map[string]bool, len(pending))
 	for _, e := range verify {
-		if !verdicts[e.target].satisfied {
+		v := verdicts[e.target]
+		if !v.satisfied && (outcomeGates[e.row] || !v.closedBlockedOnly) {
 			blockedNow[e.row] = true
 		}
 	}

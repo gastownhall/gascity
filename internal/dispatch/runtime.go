@@ -717,12 +717,34 @@ func abortScopeWith(store beads.GraphStore, snapshot scopeSnapshot, opts Process
 }
 
 // closedWithHardFailure reports whether a bead closed with gc.outcome=fail and
-// an explicit gc.failure_class=hard. An empty or transient class is not hard:
-// such a failure stays repairable by the next attempt or iteration.
+// an explicit gc.failure_class=hard, or closed blocked (closedBlocked). An
+// empty or transient class is otherwise not hard: such a failure stays
+// repairable by the next attempt or iteration.
 func closedWithHardFailure(bead beads.Bead) bool {
+	if closedBlocked(bead) {
+		return true
+	}
 	return bead.Status == "closed" &&
 		strings.TrimSpace(bead.Metadata[beadmeta.OutcomeMetadataKey]) == beadmeta.OutcomeFail &&
 		strings.TrimSpace(bead.Metadata[beadmeta.FailureClassMetadataKey]) == beadmeta.FailureClassHard
+}
+
+// closedBlocked reports whether a bead closed with a blocked work outcome
+// (beads.ReadinessWorkOutcome) and no explicit non-failure verdict: its worker
+// stopped without finishing the work, which no further attempt or iteration of
+// the same work repairs. An explicit gc.outcome of pass, skipped or canceled
+// takes precedence; a missing or unknown outcome counts as blocked, so a
+// bare blocked close settles failed rather than as success.
+func closedBlocked(bead beads.Bead) bool {
+	if bead.Status != "closed" || beads.ReadinessWorkOutcome(bead.Metadata) != beadmeta.WorkOutcomeBlocked {
+		return false
+	}
+	switch strings.TrimSpace(bead.Metadata[beadmeta.OutcomeMetadataKey]) {
+	case beadmeta.OutcomePass, beadmeta.OutcomeSkipped, beadmeta.OutcomeCanceled:
+		return false
+	default:
+		return true
+	}
 }
 
 // firstHardFailedMember returns the scope work member, in bead-ID order, that
@@ -1118,7 +1140,9 @@ func preserveScopeCheckForSubject(candidate beads.Bead, deps []beads.Dep, subjec
 // not scope aborts; the retry controller itself carries gc.on_fail=abort_scope
 // and aborts the scope at the level that owns the retry budget if the retry
 // is ultimately exhausted. Outside that exemption, gc.outcome=fail is always
-// a failure. For beads that opted into gc.on_fail=abort_scope, the
+// a failure, and so is a blocked close without an explicit pass, skipped or
+// canceled outcome (closedBlocked). For beads that opted into
+// gc.on_fail=abort_scope, the
 // worker-result contract is fail-closed (mirroring the retry metadata
 // firewall in classifyRetryAttempt): a bare close with no gc.outcome, or an
 // unknown gc.outcome value, is treated as a failure rather than as success.
@@ -1131,7 +1155,7 @@ func beadOutcomeFailed(subject beads.Bead) bool {
 		return false
 	}
 	outcome := strings.TrimSpace(subject.Metadata[beadmeta.OutcomeMetadataKey])
-	if outcome == beadmeta.OutcomeFail {
+	if outcome == beadmeta.OutcomeFail || closedBlocked(subject) {
 		return true
 	}
 	if !onFailAbortScope {

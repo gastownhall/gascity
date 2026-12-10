@@ -16,9 +16,9 @@ import (
 
 // integrationPackagesShards: //test:integration_packages' test targets and
 // each one's shard_count (1 when unsharded), i.e. the integration-packages
-// lane's test actions, one per target shard. aquery-verified (86 TestRunner
-// actions) with beads_test at 11 shards (gascity #8083), plus
-// //test/conversationlane's six targets (OJ-12x, split by its
+// lane's test actions, one per target shard. aquery-verified: 84 TestRunner
+// actions with beads_test at 8 shards (gascity #9703; 11 since #8083),
+// counting //test/conversationlane's six targets (OJ-12x, split by its
 // INTEGRATION_SOLO_TESTS on 2026-10-24) and //test/dolttest:dolttest_test;
 // recompute with
 //
@@ -40,7 +40,7 @@ var integrationPackagesShards = map[string]int{
 	"//internal/api:api_test":                                    6,
 	"//internal/bdflags:bdflags_test":                            1,
 	"//internal/beads/exec:exec_test":                            1,
-	"//internal/beads:beads_test":                                11,
+	"//internal/beads:beads_test":                                8,
 	"//internal/credentialprovider:credentialprovider_test":      1,
 	"//internal/orders:orders_test":                              1,
 	"//internal/processgroup:processgroup_test":                  1,

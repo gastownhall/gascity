@@ -1197,3 +1197,137 @@ func TestLegGateKeepsEveryRowWhoseOwnVerdictStands(t *testing.T) {
 		}
 	}
 }
+
+// TestReadOffersAControlBehindABlockerClosedBlockedInEveryCopy pins the
+// control exemption on a split city (ga-cl5l4d): a control bead behind a
+// blocker every copy of which is closed with gc.work_outcome=blocked is
+// offered, because controls settle the failed step; ordinary work behind the
+// same blocker stays held. Both rows share one memoized verdict, so the
+// exemption is the dependent's, not the verdict's. A control stays held when
+// any copy of its blocker is live, when the blocker's actual status is the
+// nonterminal "blocked" (the string BlockerClosedBlocked shares), and when no
+// store holds the blocker.
+func TestReadOffersAControlBehindABlockerClosedBlockedInEveryCopy(t *testing.T) {
+	control := map[string]string{"gc.kind": "workflow-finalize"}
+	for _, tc := range []struct {
+		name         string
+		setup        func(t *testing.T, binding beads.Store) (target string, extra []Leg)
+		controlReady bool
+	}{
+		{"every copy closed blocked", func(t *testing.T, binding beads.Store) (string, []Leg) {
+			bl := mustCreate(t, binding, beads.Bead{Title: "failed step", Type: "task", Priority: intRef(4)})
+			closeBlocked(t, binding, bl.ID)
+			rig := beads.NewMemStore()
+			rig.HonorExplicitIDs = true
+			if _, err := rig.Create(beads.Bead{ID: bl.ID, Title: "copy, closed blocked", Type: "task", Priority: intRef(4)}); err != nil {
+				t.Fatal(err)
+			}
+			closeBlocked(t, rig, bl.ID)
+			return bl.ID, []Leg{testLeg("rig:r", rig)}
+		}, true},
+		{"one copy still open", func(t *testing.T, binding beads.Store) (string, []Leg) {
+			bl := mustCreate(t, binding, beads.Bead{Title: "failed step", Type: "task", Priority: intRef(4)})
+			closeBlocked(t, binding, bl.ID)
+			rig := beads.NewMemStore()
+			rig.HonorExplicitIDs = true
+			if _, err := rig.Create(beads.Bead{ID: bl.ID, Title: "copy, open", Type: "task", Priority: intRef(4)}); err != nil {
+				t.Fatal(err)
+			}
+			return bl.ID, []Leg{testLeg("rig:r", rig)}
+		}, false},
+		{"actual status blocked", func(t *testing.T, binding beads.Store) (string, []Leg) {
+			bl := mustCreate(t, binding, beads.Bead{Title: "live step, status blocked", Type: "task", Priority: intRef(4)})
+			status := "blocked"
+			if err := binding.Update(bl.ID, beads.UpdateOpts{Status: &status}); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := binding.Get(bl.ID); err != nil || got.Status != "blocked" {
+				t.Fatalf("binding holds %s as %q, %v; the case needs status blocked", bl.ID, got.Status, err)
+			}
+			return bl.ID, nil
+		}, false},
+		{"held by no store", func(*testing.T, beads.Store) (string, []Leg) {
+			return "gcg-999", nil
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := beads.NewMemStore()
+			binding := sqliteBinding(t)
+			target, extra := tc.setup(t, binding)
+			ctl := mustCreate(t, work, beads.Bead{Title: "finalize", Type: "task", Metadata: control})
+			row := mustCreate(t, work, beads.Bead{Title: "work", Type: "task"})
+			for _, id := range []string{ctl.ID, row.ID} {
+				if err := work.DepAdd(id, "external:"+target, "blocks"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			legs := append([]Leg{testLeg("work", externalBlockerStore{Store: work})}, extra...)
+			legs = append(legs, Leg{Label: "graph", Store: binding, ClassBinding: true, ReservedPrefixes: []string{"gcg"}})
+
+			got := readyIDs(t, legs, Query{})
+			if slices.Contains(got, row.ID) {
+				t.Fatalf("ready = %v served ordinary work %s behind %s", got, row.ID, target)
+			}
+			if slices.Contains(got, ctl.ID) != tc.controlReady {
+				t.Fatalf("ready = %v: control %s served = %v, want %v", got, ctl.ID, !tc.controlReady, tc.controlReady)
+			}
+		})
+	}
+}
+
+// TestLegGateReusesOneVerdictForControlAndWorkRows pins that the exemption is
+// applied per dependent over a verdict shared by the read: a control and a work
+// row behind the same closed-blocked blocker, gated in either order through one
+// LegGate, split the same way.
+func TestLegGateReusesOneVerdictForControlAndWorkRows(t *testing.T) {
+	binding := sqliteBinding(t)
+	bl := mustCreate(t, binding, beads.Bead{Title: "failed step", Type: "task", Priority: intRef(4)})
+	closeBlocked(t, binding, bl.ID)
+	work := beads.NewMemStore()
+	ctl := mustCreate(t, work, beads.Bead{Title: "retry", Type: "task", Metadata: map[string]string{"gc.kind": "retry"}})
+	row := mustCreate(t, work, beads.Bead{Title: "work", Type: "task"})
+	for _, id := range []string{ctl.ID, row.ID} {
+		if err := work.DepAdd(id, "external:"+bl.ID, "blocks"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legs := []Leg{
+		testLeg("work", externalBlockerStore{Store: work}),
+		{Label: "graph", Store: binding, ClassBinding: true, ReservedPrefixes: []string{"gcg"}},
+	}
+	ctlBead, err := work.Get(ctl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowBead, err := work.Get(row.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, order := range [][]beads.Bead{{rowBead}, {ctlBead}, {ctlBead, rowBead}} {
+		g := NewLegGate(legs, beads.ReadyQuery{})
+		var kept []string
+		for _, b := range order {
+			got, err := g.Gate(context.Background(), 0, []beads.Bead{b})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range got {
+				kept = append(kept, k.ID)
+			}
+		}
+		if slices.Contains(kept, row.ID) {
+			t.Fatalf("gating %d row(s) kept work row %s behind a closed-blocked blocker: %v", len(order), row.ID, kept)
+		}
+		if slices.Contains(rowIDsOf(order), ctl.ID) && !slices.Contains(kept, ctl.ID) {
+			t.Fatalf("gating %d row(s) held control %s behind a closed-blocked blocker: %v", len(order), ctl.ID, kept)
+		}
+	}
+}
+
+func rowIDsOf(rows []beads.Bead) []string {
+	ids := make([]string, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+	return ids
+}

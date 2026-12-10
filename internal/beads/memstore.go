@@ -563,6 +563,7 @@ func (m *MemStore) readyLocked(ctx context.Context, q ReadyQuery) ([]Bead, error
 			continue
 		}
 		blocked := false
+		outcomeGates := WorkOutcomeGatesDependent(b.Metadata)
 		for _, dep := range m.deps {
 			if err := contextErr(); err != nil {
 				return nil, err
@@ -575,7 +576,11 @@ func (m *MemStore) readyLocked(ctx context.Context, q ReadyQuery) ([]Bead, error
 			default:
 				continue
 			}
-			if !DependencySatisfied(statusByID[dep.DependsOnID], workOutcomeByID[dep.DependsOnID]) {
+			status := statusByID[dep.DependsOnID]
+			if status == "closed" && !outcomeGates {
+				continue
+			}
+			if !DependencySatisfied(status, workOutcomeByID[dep.DependsOnID]) {
 				blocked = true
 				break
 			}

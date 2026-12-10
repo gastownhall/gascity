@@ -426,11 +426,12 @@ func ralphIterationLiveMembers(store beads.GraphStore, control, iteration beads.
 // ralph iteration: the iteration itself when it closed hard (a childless
 // ralph's work bead, or a scope body whose abort kept its member's record), or
 // else a hard-failed member of the iteration's scope. The member scan covers
-// iteration bodies aborted before abortScope kept that record. Only an explicit
-// hard class counts, matching the retry classifier and the legacy check path;
-// an empty or transient class leaves the loop to iterate.
+// iteration bodies aborted before abortScope kept that record. An explicit
+// hard class counts, as does an iteration closed with gc.work_outcome=blocked
+// whatever its class (closedWithHardFailure); any other empty or transient
+// class leaves the loop to iterate.
 func ralphIterationHardFailure(store beads.GraphStore, control, iteration beads.Bead, opts ProcessOptions) (beads.Bead, bool, error) {
-	if strings.TrimSpace(iteration.Metadata[beadmeta.OutcomeMetadataKey]) != beadmeta.OutcomeFail {
+	if strings.TrimSpace(iteration.Metadata[beadmeta.OutcomeMetadataKey]) != beadmeta.OutcomeFail && !closedBlocked(iteration) {
 		return beads.Bead{}, false, nil
 	}
 	if closedWithHardFailure(iteration) {

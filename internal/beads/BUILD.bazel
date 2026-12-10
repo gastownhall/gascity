@@ -87,6 +87,7 @@ go_test(
         "bead_database_dirs_internal_test.go",
         "beads_test.go",
         "binary_versions_test.go",
+        "blocked_work_outcome_ready_internal_test.go",
         "cached_read_exact_test.go",
         "caching_store_batch_reads_test.go",
         "caching_store_batch_test.go",
@@ -348,11 +349,12 @@ go_test(
         },
         "//conditions:default": {},
     }),
-    # The integration build (//test:integration_packages) runs ~1700 tests for
-    # ~300 s on one worker; 11 shards bring each to under a minute. The guard
+    # The integration build (//test:integration_packages) runs ~1700 tests;
+    # at 8 shards each shard ran 39-91 s on rbe-west (2026-12-08). The guard
     # scripts/integration_packages_shards_test.go keeps the tests in
-    # heavy_tests.txt apart.
-    shard_count = 11,
+    # heavy_tests.txt apart, and the lane's action budget
+    # (scripts/bazel_integration_packages_budget_test.go) rules out more shards.
+    shard_count = 8,
     deps = [
         "//internal/beadmeta",
         "//internal/beads/beadstest",
