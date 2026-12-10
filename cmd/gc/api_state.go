@@ -719,8 +719,13 @@ func (cs *controllerState) setBeadsQuiescent(quiescent bool) {
 }
 
 // openRigStore creates a bead store for a rig path using the given provider.
+// A rig whose bootstrap the schema gate refused gets none: its store is dark,
+// as a store that will not open is, and says why.
 func (cs *controllerState) openRigStore(provider, rigName, rigPath, prefix string, cfg *config.City) beads.Store {
 	scopeRoot := resolveStoreScopeRoot(cs.cityPath, rigPath)
+	if withheld := bdBootstrapRefusalWithholds(cs.cityPath, scopeRoot); withheld != nil {
+		return unavailableStore{err: fmt.Errorf("open rig store %s: %w", scopeRoot, withheld)}
+	}
 	openExecStore := func() (beads.Store, error) {
 		s := beadsexec.NewStore(strings.TrimPrefix(provider, "exec:"))
 		env := gcExecStoreEnv(cs.cityPath, execStoreTarget{
@@ -2738,9 +2743,19 @@ func (cs *controllerState) SuspendRig(name string) error {
 	})
 }
 
-// ResumeRig clears suspended on the rig in city.toml.
+// ResumeRig records an explicit resume of the rig in runtime state. A rig
+// whose bootstrap gc keeps a refusal of stays suspended
+// (bdBootstrapRefusalHoldsRig): the resume fails as a validation error, which
+// the API reports to the client, and records nothing.
 func (cs *controllerState) ResumeRig(name string) error {
 	return cs.mutateAndPoke(func() error {
+		cfg, err := cs.editor.LoadRaw()
+		if err != nil {
+			return err
+		}
+		if held := bdBootstrapRefusalHoldsRig(cs.cityPath, cfg, name); held != nil {
+			return fmt.Errorf("%w: %w", configedit.ErrValidation, held)
+		}
 		return cs.editor.ResumeRig(name)
 	})
 }

@@ -245,36 +245,45 @@ var errBdNotOnPath = errors.New("bd not found in PATH")
 // but unresolvable pin is returned verbatim rather than masked as a missing
 // binary.
 func resolveBdBinaryForScope(cityPath, scopeRoot string) (string, error) {
-	bdPath, _, err := resolveBdBinaryForScopeWithSource(cityPath, scopeRoot)
-	return bdPath, err
-}
-
-// resolveBdBinaryForScopeWithSource is resolveBdBinaryForScope that also
-// reports where the bd came from: pinned is true for a workspace pin
-// (workspace.env BD_BIN, the workspace PATH, or an inherited absolute
-// BD_BIN), false for the ambient PATH lookup. A pinned bd is the operator's
-// choice; an ambient one is whichever bd the process happens to find.
-func resolveBdBinaryForScopeWithSource(cityPath, scopeRoot string) (bdPath string, pinned bool, err error) {
 	bound, err := scopeStoreIsExternallyBound(cityPath, scopeRoot)
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
 	usesCityBackend := samePath(cityPath, scopeRoot) || !scopeOverridesCityBackend(cityPath, scopeRoot) ||
 		scopeInheritsCityDoltEndpoint(cityPath, scopeRoot)
 	if bound || usesCityBackend {
-		pin, err := workspacePinnedBdBinary(cityPath)
+		pinned, err := workspacePinnedBdBinary(cityPath)
 		if err != nil {
-			return "", false, err
+			return "", err
 		}
-		if pin = strings.TrimSpace(pin); filepath.IsAbs(pin) {
-			return pin, true, nil
+		if pinned = strings.TrimSpace(pinned); filepath.IsAbs(pinned) {
+			return pinned, nil
 		}
 	}
-	bdPath, err = exec.LookPath("bd")
+	bdPath, err := exec.LookPath("bd")
 	if err != nil {
-		return "", false, errBdNotOnPath
+		return "", errBdNotOnPath
 	}
-	return bdPath, false, nil
+	return bdPath, nil
+}
+
+// bdPackOpBdBinary resolves the bd a bd pack op for scopeRoot runs. The city
+// projection hands the workspace pin to the op of every scope alike
+// (applyWorkspacePinnedBdBinary), so a pin wins for each of them, a rig whose
+// own commands resolveBdBinaryForScope answers from PATH included. Without a
+// pin the op runs the bd resolveBdBinaryForScope finds. pinned reports the
+// pin: the operator's choice, where the bd on PATH is whichever bd the
+// process happens to find.
+func bdPackOpBdBinary(cityPath, scopeRoot string) (bdPath string, pinned bool, err error) {
+	pin, err := workspacePinnedBdBinaryOptional(cityPath)
+	if err != nil {
+		return "", false, err
+	}
+	if pin = strings.TrimSpace(pin); filepath.IsAbs(pin) {
+		return pin, true, nil
+	}
+	bdPath, err = resolveBdBinaryForScope(cityPath, scopeRoot)
+	return bdPath, false, err
 }
 
 // scopeStoreIsExternallyBound reports whether a scope's bead store is served by

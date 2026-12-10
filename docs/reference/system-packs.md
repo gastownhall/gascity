@@ -90,8 +90,10 @@ other database keeps its schema until an operator migrates it. `gc start`,
 schema differs from the Beads library built into `gc`, with the command to
 run. A rig whose database the city's `bd` cannot open because of that
 difference is left unserved instead of stopping the city. A database that a
-`bd` found on `PATH`, not pinned with `BD_BIN`, creates ahead of that library
-is refused, and dropped when it holds no beads. See
+`bd` found on `PATH`, not pinned with `BD_BIN`, creates on the city's Dolt
+server in server mode ahead of that library is refused and kept: every later
+start refuses it again until the operator settles it, and a rig whose
+database was refused stays suspended. See
 [Databases Gas City leaves to you](/getting-started/upgrading#databases-gas-city-leaves-to-you).
 
 ## Doctor Repair And Migration
