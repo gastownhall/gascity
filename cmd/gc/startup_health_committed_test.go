@@ -249,6 +249,39 @@ func TestCommittedPoolSessionStartupDeathAlertAndDoctorVisibility(t *testing.T) 
 	}
 }
 
+// AC-5: the next successful start clears the accrued episode and the doctor
+// check reports OK for it again.
+func TestCommittedPoolSessionStartupDeathEpisodeClearsOnRecovery(t *testing.T) {
+	l := newCommittedStartupDeathLane(t, "worker")
+	for n := 1; n <= defaultMaxWakeAttempts; n++ {
+		l.failOnce(t, n)
+		l.advancePastHold(t)
+	}
+	if ep := l.episode(t); ep.ConsecutiveCount != defaultMaxWakeAttempts || ep.QuarantinedUntil.IsZero() {
+		t.Fatalf("precondition: episode %+v, want %d failures with a quarantine", ep, defaultMaxWakeAttempts)
+	}
+	if result := l.doctorRun(t); result.Status != doctor.StatusError {
+		t.Fatalf("precondition: doctor status %v, want an error", result.Status)
+	}
+
+	delete(l.env.sp.StartErrors, l.sn)
+	l.advancePastHold(t)
+	before := l.env.sp.CountCalls("Start", l.sn)
+	l.tick(t)
+	if got := l.env.sp.CountCalls("Start", l.sn); got != before+1 {
+		t.Fatalf("the recovery tick issued %d start(s), want one (stderr=%q)", got-before, l.env.stderr.String())
+	}
+	if !l.env.sp.IsRunning(l.sn) {
+		t.Fatalf("%s is not running after the recovery start", l.sn)
+	}
+	if ep := l.episode(t); ep.ConsecutiveCount != 0 || !ep.StartHoldUntil().IsZero() {
+		t.Fatalf("episode after recovery = %+v, want cleared", ep)
+	}
+	if result := l.doctorRun(t); result.Status != doctor.StatusOK {
+		t.Fatalf("doctor after recovery = %v (%s), want OK", result.Status, result.Message)
+	}
+}
+
 // AC-1 and AC-4 on the commit itself: commitStartFailure accrues the
 // startup-health episode for a committed row's startup death (capacity
 // refusals and other start errors excepted), with the bead-level
