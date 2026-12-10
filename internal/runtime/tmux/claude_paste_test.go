@@ -299,3 +299,44 @@ func TestClaudePasteLeadInRefusedLeadInRetriesWholeDelivery(t *testing.T) {
 		t.Fatalf("input steps = %q\nwant %q", got, want)
 	}
 }
+
+// AC-6: the lead-in is one fixed line, the same bytes for every message and
+// session: at most 200 bytes, starting with an ASCII letter, ending in exactly
+// one LF, with no other control character.
+func TestClaudePasteLeadInIsOneFixedLine(t *testing.T) {
+	deliveries := []struct{ provider, target, text string }{
+		{"claude", "gc-first", longClaudeMessage(900)},
+		{" Claude ", "gc-second-session", strings.Repeat("ü wholly different text ", 80)},
+	}
+	var leadIns []string
+	for _, d := range deliveries {
+		tm, e := newLiteralDeliveryTmux(d.provider)
+		if err := tm.sendLiteralText(context.Background(), d.target, d.text); err != nil {
+			t.Fatalf("sendLiteralText(%s): %v", d.target, err)
+		}
+		steps := inputSteps(t, e.calls)
+		if len(steps) != 3 || !strings.HasPrefix(steps[1], "type:") {
+			t.Fatalf("input steps for %s = %q, want load, lead-in, paste", d.target, steps)
+		}
+		leadIns = append(leadIns, strings.TrimPrefix(steps[1], "type:"))
+	}
+	if leadIns[0] != leadIns[1] || leadIns[0] != claudePasteLeadIn {
+		t.Fatalf("lead-ins %q differ from each other or from claudePasteLeadIn", leadIns)
+	}
+
+	leadIn := claudePasteLeadIn
+	if len(leadIn) > 200 {
+		t.Errorf("lead-in is %d bytes, want at most 200", len(leadIn))
+	}
+	if c := leadIn[0]; (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+		t.Errorf("lead-in starts with %q, want an ASCII letter", c)
+	}
+	if !strings.HasSuffix(leadIn, "\n") || strings.HasSuffix(leadIn, "\n\n") {
+		t.Errorf("lead-in %q must end with exactly one LF", leadIn)
+	}
+	for i, r := range strings.TrimSuffix(leadIn, "\n") {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			t.Errorf("lead-in has control character %U at byte %d", r, i)
+		}
+	}
+}
