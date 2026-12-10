@@ -10155,3 +10155,122 @@ func TestCityRuntimeReloadSkipStillGuardsScopeOwnershipDrift(t *testing.T) {
 		t.Fatalf("beads lifecycle ran %d time(s) after the post-restore unchanged reload; want to stay at 1", len(*calls))
 	}
 }
+
+// Every reload records one controller-operation record for the beads
+// lifecycle on the beads_lifecycle site: outcome skipped with decision
+// unchanged when the gate skips, outcome complete with decision changed when
+// it runs, outcome failed with attempts when the run fails (issue #8848).
+func TestCityRuntimeReloadRecordsBeadsLifecycleTrace(t *testing.T) {
+	cityPath := t.TempDir()
+	writeCityRuntimeConfig(t, filepath.Join(cityPath, "city.toml"), "fake")
+	t.Cleanup(func() { clearBeadsReloadLifecycleRecord(cityPath) })
+	bootFileProviderCityForReload(t, cityPath)
+
+	tracer := newSessionReconcilerTracer(cityPath, "test-city", io.Discard)
+	if !tracer.Enabled() {
+		t.Fatal("tracer should be enabled")
+	}
+	cycle := tracer.BeginCycle(TraceTickTriggerPatrol, "", time.Now().UTC(), &config.City{})
+	if cycle == nil {
+		t.Fatal("BeginCycle returned nil")
+	}
+
+	cr := newReloadGateRuntime(t, cityPath)
+	failLifecycle := false
+	calls := 0
+	prev := cityRuntimeStartBeadsLifecycle
+	cityRuntimeStartBeadsLifecycle = func(_ string, _ string, _ *config.City, _ cityStoreRecord, _ io.Writer) error {
+		calls++
+		if failLifecycle {
+			return errors.New("simulated lifecycle failure")
+		}
+		return nil
+	}
+	t.Cleanup(func() { cityRuntimeStartBeadsLifecycle = prev })
+	lastProviderName := "fake"
+
+	// Reload 1: unchanged inputs — the gate skips.
+	writeReloadDaemonOnlyToml(t, cityPath, "1s")
+	reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, cycle, reloadSourceWatch)
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
+	// Reload 2: a changed lifecycle input — the gate runs and succeeds.
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n\n[beads]\nprovider = \"file\"\nevent_hooks = false\n\n[session]\nprovider = \"fake\"\n"), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	reply = cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, cycle, reloadSourceWatch)
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("second reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
+	// Reload 3: a changed lifecycle input again — the gate runs and fails.
+	failLifecycle = true
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n\n[beads]\nprovider = \"file\"\n\n[session]\nprovider = \"fake\"\n"), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	reply = cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, cycle, reloadSourceWatch)
+	if reply.Outcome != reloadOutcomeFailed {
+		t.Fatalf("third reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeFailed, reply.Error)
+	}
+
+	if err := cycle.End(TraceCompletionCompleted, map[string]any{}); err != nil {
+		t.Fatalf("End cycle: %v", err)
+	}
+	if err := tracer.Close(); err != nil {
+		t.Fatalf("close tracer: %v", err)
+	}
+	records, err := ReadTraceRecords(traceCityRuntimeDir(cityPath), TraceFilter{})
+	if err != nil {
+		t.Fatalf("ReadTraceRecords: %v", err)
+	}
+	var got []SessionReconcilerTraceRecord
+	for _, rec := range records {
+		if rec.Fields["operation_name"] == "beads_lifecycle" {
+			got = append(got, rec)
+		}
+	}
+	want := []struct {
+		outcome  TraceOutcomeCode
+		decision string
+		attempts int
+	}{
+		{outcome: "skipped", decision: "unchanged", attempts: 0},
+		{outcome: "complete", decision: "changed", attempts: 1},
+		{outcome: "failed", decision: "changed", attempts: 1},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("beads_lifecycle operation records = %d, want %d", len(got), len(want))
+	}
+	for i, w := range want {
+		rec := got[i]
+		if rec.SiteCode != TraceSiteCode("beads_lifecycle") {
+			t.Errorf("record %d site = %q, want beads_lifecycle", i, rec.SiteCode)
+		}
+		if rec.OutcomeCode != w.outcome {
+			t.Errorf("record %d outcome = %q, want %q", i, rec.OutcomeCode, w.outcome)
+		}
+		if rec.Fields["decision"] != w.decision {
+			t.Errorf("record %d decision = %v, want %q", i, rec.Fields["decision"], w.decision)
+		}
+		attempts := 0
+		switch v := rec.Fields["attempts"].(type) {
+		case float64:
+			attempts = int(v)
+		case int:
+			attempts = v
+		default:
+			t.Errorf("record %d attempts = %#v, want a number", i, rec.Fields["attempts"])
+		}
+		if attempts != w.attempts {
+			t.Errorf("record %d attempts = %v, want %d", i, rec.Fields["attempts"], w.attempts)
+		}
+		if rec.DurationMS < 0 {
+			t.Errorf("record %d duration_ms = %d, want a present duration", i, rec.DurationMS)
+		}
+		for key, val := range rec.Fields {
+			if s, ok := val.(string); ok && strings.Contains(s, cityPath) {
+				t.Errorf("record %d field %q leaks the city path: %q", i, key, s)
+			}
+		}
+	}
+}
