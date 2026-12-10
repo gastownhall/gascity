@@ -23,8 +23,11 @@ func legacyEnrichFromBead(m *Manager, b beads.Bead) Info {
 		transport, _ := m.transportForBead(b, sessName)
 		info.Transport = transport
 		_ = m.routeACPIfNeeded(b.Metadata["provider"], transport, sessName)
-		if m.sp != nil && info.State == StateActive && !m.sp.IsRunning(sessName) {
-			info.State = StateAsleep
+		if m.sp != nil && info.State == StateActive {
+			info.Liveness = classifyActiveRuntime(m.sp, sessName)
+			if info.Liveness != LivenessRunning {
+				info.State = StateAsleep
+			}
 		}
 	}
 	if info.State == StateActive && m.sp != nil {
@@ -83,8 +86,8 @@ func TestEnrichInfoMatchesBeadOverlay(t *testing.T) {
 	}
 
 	// Non-vacuous outcome checks.
-	if got := m.EnrichInfo(infoFromPersistedBead(corpus["running-active"])); !got.Attached || !got.LastActive.Equal(activeAt) || got.State != StateActive {
-		t.Errorf("running-active: attached=%v lastActive=%v state=%q, want attached, %v, active", got.Attached, got.LastActive, got.State, activeAt)
+	if got := m.EnrichInfo(infoFromPersistedBead(corpus["running-active"])); !got.Attached || !got.LastActive.Equal(activeAt) || got.State != StateActive || got.Liveness != LivenessRunning {
+		t.Errorf("running-active: attached=%v lastActive=%v state=%q liveness=%q, want attached, %v, active, running", got.Attached, got.LastActive, got.State, got.Liveness, activeAt)
 	}
 	if got := m.EnrichInfo(infoFromPersistedBead(corpus["stale-active"])); got.State != StateAsleep {
 		t.Errorf("stale-active: state=%q, want asleep (stale-active downgrade)", got.State)

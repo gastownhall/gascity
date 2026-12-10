@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api/genclient"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 func sessionListStrPtr(s string) *string { return &s }
@@ -369,3 +370,32 @@ func TestClientListSessionsAsksForWakeReasonsOnlyWhenTold(t *testing.T) {
 		t.Errorf("wake_reasons query per request = %q, want true then absent", asked)
 	}
 }
+
+// TestSessionListViewFromGenCarriesLiveness pins the liveness decode: a set
+// value passes through verbatim, and an absent key (a server that predates
+// the field, or a row the server did not check) decodes to empty, never to
+// unobserved or not_running.
+func TestSessionListViewFromGenCarriesLiveness(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wire *genclient.SessionResponseLiveness
+		want session.Liveness
+	}{
+		{"absent", nil, ""},
+		{"running", livenessPtr(genclient.Running), session.LivenessRunning},
+		{"not_running", livenessPtr(genclient.NotRunning), session.LivenessNotRunning},
+		{"unobserved", livenessPtr(genclient.Unobserved), session.LivenessUnobserved},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := sessionListViewFromGen(genclient.SessionResponse{Id: "gc-1", CreatedAt: "2026-10-28T10:00:00Z", Liveness: tc.wire})
+			if err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if v.Liveness != tc.want {
+				t.Fatalf("Liveness = %q, want %q", v.Liveness, tc.want)
+			}
+		})
+	}
+}
+
+func livenessPtr(l genclient.SessionResponseLiveness) *genclient.SessionResponseLiveness { return &l }

@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading Notes
 
+- **`gc session list --json` tells an unobservable runtime from a stopped
+  one (#5762).** Each open session recorded active now carries `liveness`
+  on both routes, and the API's session responses carry it too: `running`,
+  `not_running` (the runtime was observed absent or exited) or `unobserved`
+  (gc could not read the runtime, for example during a runtime outage, so
+  whether it runs is unknown). An absent `liveness` means not checked (a
+  closed or non-active session, or a server that predates the field), never
+  `not_running`. `state` still reads `asleep`, and `running` still reads
+  `false`, for both `not_running` and `unobserved`, so a consumer that must
+  fail closed reads `liveness`, not `state` or `running`: only `not_running`
+  is an observed absence. On herdr and on exec packs without `observe.v1`,
+  whose reads cannot tell a stopped runtime from one they could not read, a
+  session recorded active that is not running reads `unobserved`. The table
+  also prints one stderr line naming the sessions whose runtime gc could not
+  observe. `schema_version` stays `"1"`.
+
 - **gc no longer migrates an existing bd database's schema; an operator
   does.** `bd migrate schema` is bd's consent to a one-way schema change for
   every client of a database (gastownhall/beads#5920 on a shared server,

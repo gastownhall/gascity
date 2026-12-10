@@ -833,7 +833,18 @@ session_list_failed error document.
 
 The REASON column shows a session's lifecycle reason (a hold, sleep,
 quarantine or open circuit), else the reasons it is kept awake (session,
-config, create, attached, pin, ...), else "-", on every route.`,
+config, create, attached, pin, ...), else "-", on every route.
+
+STATE reads asleep for a session recorded active whose runtime is not
+running, and also for one whose runtime gc could not observe (a runtime
+outage). On every route, --json rows of open sessions recorded active carry
+liveness, what gc observed of the runtime: running, not_running (observed
+absent or exited) or unobserved (could not be read, so whether it runs is
+unknown). An absent liveness means not checked (a closed or non-active
+session, or a server that predates the field), never not_running. A
+consumer that must fail closed reads liveness, not state or running: only
+not_running is an observed absence. The table prints one line on stderr
+naming the sessions whose runtime gc could not observe.`,
 		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			if cmdSessionList(stateFilter, templateFilter, jsonOutput, stdout, stderr) != 0 {
@@ -990,8 +1001,32 @@ func renderSessionListFromAPI(cr api.CachedRead[[]api.SessionListView], stateFil
 	}
 	_ = w.Flush() //nolint:errcheck // best-effort stdout
 
+	writeUnobservedRuntimeNote(stderr, sessionListJSONRowsFromAPI(cr.Body))
 	writeCacheAgeFooter(stderr, cr.AgeSeconds, cr.Refresh)
 	return 0
+}
+
+// writeUnobservedRuntimeNote writes one stderr line after a session list
+// table naming the listed sessions whose runtime gc could not observe
+// (liveness unobserved): the table reads their STATE as asleep, which may be
+// wrong. It writes nothing when every listed runtime was observed or not
+// checked. Both routes' table renderers call it.
+func writeUnobservedRuntimeNote(stderr io.Writer, rows []sessionListJSONRow) {
+	var ids []string
+	for _, r := range rows {
+		if r.Liveness == session.LivenessUnobserved {
+			ids = append(ids, r.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	noun, pronoun := "sessions", "their"
+	if len(ids) == 1 {
+		noun, pronoun = "session", "its"
+	}
+	fmt.Fprintf(stderr, "gc session list: could not observe the runtime of %d %s (%s); %s STATE may be wrong\n", //nolint:errcheck // best-effort stderr
+		len(ids), noun, strings.Join(ids, ", "), pronoun)
 }
 
 // sessionListAge formats a session's age for the list table; a zero creation
@@ -1177,6 +1212,7 @@ func doSessionListFallback(stateFilter, templateFilter string, jsonOutput bool, 
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", s.ID, s.Template, state, reason, target, title, workDir, age, lastActive, lastNudge) //nolint:errcheck // best-effort stdout
 	}
 	_ = w.Flush() //nolint:errcheck // best-effort stdout
+	writeUnobservedRuntimeNote(stderr, sessionListJSONRows(sessions))
 	return 0
 }
 
@@ -1206,7 +1242,7 @@ var listSessionHistory = func(front *session.Store) ([]session.Info, error) {
 // sessionListJSONRow is one `gc session list --json` row. Both routes print
 // it: a local read fills command, session_key and the resume fields, which
 // the API redacts; an API-served read fills running, reason, last_output and
-// program_status, which only the server observes.
+// program_status, which only the server observes. Both fill liveness.
 type sessionListJSONRow struct {
 	ID        string        `json:"id"`
 	Name      string        `json:"name,omitempty"`
@@ -1240,6 +1276,10 @@ type sessionListJSONRow struct {
 	LastNudgeDeliveredAt *time.Time `json:"last_nudge_delivered_at,omitempty"`
 	Attached             bool       `json:"attached"`
 	Closed               bool       `json:"closed"`
+	// Liveness is what gc observed of the runtime of an open session recorded
+	// active (session.Info.Liveness), on both routes: running, not_running, or
+	// unobserved when the runtime could not be read. Empty means not checked.
+	Liveness session.Liveness `json:"liveness,omitempty"`
 
 	// Running, Reason, LastOutput and ProgramStatus are set only on an
 	// API-served read: they are the server's own observations, and the CLI
@@ -1354,6 +1394,7 @@ func sessionListJSONRows(sessions []session.Info) []sessionListJSONRow {
 			LastActive:           sessionListLastActive(s.LastActive),
 			LastNudgeDeliveredAt: sessionListNudge(s.LastNudgeDeliveredAt),
 			Attached:             s.Attached,
+			Liveness:             s.Liveness,
 		}
 	}
 	return rows
@@ -1386,6 +1427,7 @@ func sessionListJSONRowsFromAPI(views []api.SessionListView) []sessionListJSONRo
 			LastActive:           sessionListLastActive(v.LastActive),
 			LastNudgeDeliveredAt: sessionListNudge(v.LastNudgeDeliveredAt),
 			Attached:             v.Attached,
+			Liveness:             v.Liveness,
 			Running:              &running,
 			Reason:               v.Reason,
 			LastOutput:           v.LastOutput,

@@ -4457,6 +4457,10 @@ export type SessionResponse = {
     last_active?: string;
     last_nudge_delivered_at?: string;
     last_output?: string;
+    /**
+     * What gc observed of the runtime of an open session recorded active: running, not_running (observed absent or exited), or unobserved (the runtime could not be observed, so the session may be running or not; its state then reads asleep). Present only on open sessions recorded active. Absent means not checked (another state, a closed session, or a server that predates the field), never not_running. A consumer that must fail closed reads liveness, not state or running: only not_running is an observed absence.
+     */
+    liveness?: 'running' | 'not_running' | 'unobserved';
     metadata?: {
         [key: string]: string;
     };
@@ -4473,7 +4477,7 @@ export type SessionResponse = {
     reason?: string;
     rig?: string;
     /**
-     * Whether the session's runtime was live when this response was built, in any open state. It observes the runtime, not the agent: on tmux it is true while the session has a pane whose process has not exited, so a pane still running a launch wrapper or shell before the agent starts reads true, and a pane kept by remain-on-exit after its process exited reads false. GET /session/{id} and GET /sessions read the same probe, which tmux serves from a fleet snapshot refreshed at most every 2 s. Point-in-time: a session in a transitional state (creating, start-pending, draining) can start or stop its process right after; a client confirming quiescence should re-read after its last transition settles.
+     * Whether the session's runtime was live when this response was built, in any open state. It observes the runtime, not the agent: on tmux it is true while the session has a pane whose process has not exited, so a pane still running a launch wrapper or shell before the agent starts reads true, and a pane kept by remain-on-exit after its process exited reads false. It is also false when the runtime could not be observed; liveness tells an observed absence from that. GET /session/{id} and GET /sessions read the same probe, which tmux serves from a fleet snapshot refreshed at most every 2 s. Point-in-time: a session in a transitional state (creating, start-pending, draining) can start or stop its process right after; a client confirming quiescence should re-read after its last transition settles.
      */
     running: boolean;
     session_name: string;

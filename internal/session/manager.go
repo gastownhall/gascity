@@ -69,6 +69,24 @@ const (
 	StateQuarantined State = "quarantined"
 )
 
+// Liveness classifies what the runtime overlay established about an open
+// session recorded active: running, not_running (an observed absence) or
+// unobserved (the runtime could not tell). The zero value is empty: the
+// session's runtime was not checked (it is not recorded active, it is
+// closed, or no provider observed it), which is never not_running.
+type Liveness string
+
+const (
+	// LivenessRunning means the provider vouches for a live runtime.
+	LivenessRunning Liveness = "running"
+	// LivenessNotRunning means the provider observed the runtime absent.
+	LivenessNotRunning Liveness = "not_running"
+	// LivenessUnobserved means the provider could not tell: an observation
+	// failure, not an observed absence. The state downgrade that accompanies
+	// it is a guess, and consumers must fail closed on it.
+	LivenessUnobserved Liveness = "unobserved"
+)
+
 // BeadType is the bead type for chat sessions.
 const BeadType = "session"
 
@@ -96,9 +114,13 @@ type Info struct {
 	// label). IsSessionBeadOrRepairableInfo reads it to classify repairable
 	// beads without touching the raw bead. Additive, internal-only (absent from
 	// the HTTP wire).
-	Type          string
-	Template      string
-	State         State
+	Type     string
+	Template string
+	State    State
+	// Liveness is the live overlay's classification of the runtime of an
+	// open session recorded active (see the Liveness type). Empty on
+	// persisted infos and on rows the overlay does not classify.
+	Liveness      Liveness
 	Closed        bool
 	Title         string
 	Alias         string
@@ -2559,12 +2581,13 @@ func (m *Manager) infoFromBead(b beads.Bead) Info {
 }
 
 // EnrichInfo applies the live runtime overlay to a persisted Info projection:
-// transport detection, ACP routing, stale-active→asleep downgrade, and
-// attachment/last-active. It is the runtime half of infoFromBead extracted onto
-// an Info parameter, so a caller that already holds a persisted Info (e.g. from
-// Store.ListAll) can enrich it without a second bead read. infoFromBead is now
-// exactly EnrichInfo(infoFromPersistedBead(b)); that refactoring identity, plus
-// the manager's existing Get/List tests, is the oracle.
+// transport detection, ACP routing, stale-active→asleep downgrade (now
+// classified by Info.Liveness), and attachment/last-active. It is the runtime
+// half of infoFromBead extracted onto an Info parameter, so a caller that
+// already holds a persisted Info (e.g. from Store.ListAll) can enrich it
+// without a second bead read. infoFromBead is now exactly
+// EnrichInfo(infoFromPersistedBead(b)); that refactoring identity, plus the
+// manager's existing Get/List tests, is the oracle.
 //
 // It reads only Info fields that mirror the exact bead metadata the raw overlay
 // cracked (via transportForInfo), so it is byte-identical to the raw overlay.
@@ -2577,9 +2600,16 @@ func (m *Manager) EnrichInfo(info Info) Info {
 		_ = m.routeACPIfNeeded(info.Provider, transport, sessName)
 
 		// Surface stale "awake" / "active" beads as dormant immediately.
-		// The controller also heals metadata on the next tick.
-		if m.sp != nil && info.State == StateActive && !m.sp.IsRunning(sessName) {
-			info.State = StateAsleep
+		// The controller also heals metadata on the next tick. Liveness
+		// classifies what the classification found: a runtime the provider
+		// vouches for keeps its active state, and a runtime the provider
+		// cannot observe takes the same downgrade as an observed absence —
+		// Liveness records that that downgrade is a guess, not an observation.
+		if m.sp != nil && info.State == StateActive {
+			info.Liveness = classifyActiveRuntime(m.sp, sessName)
+			if info.Liveness != LivenessRunning {
+				info.State = StateAsleep
+			}
 		}
 	}
 
@@ -2592,6 +2622,82 @@ func (m *Manager) EnrichInfo(info Info) Info {
 	}
 
 	return info
+}
+
+// classifyActiveRuntime classifies the runtime of an open session recorded
+// active. LivenessRunning when the provider vouches for a live runtime — its
+// IsRunning read, or the error-aware liveness read when the session started
+// between the two — with no error-aware read taken on top of a vouch.
+// LivenessNotRunning for an observed absence: an error wrapping
+// ErrSessionNotFound and not ErrRuntimeUnavailable, a dead pane (Corpse, which
+// only a read that saw the session listed reports), or a nil-error
+// not-running read that runtimeAbsenceConfirmed accepts. LivenessUnobserved
+// when the runtime could not tell: any other error (one wrapping
+// ErrRuntimeUnavailable stays unknown, SESSION-RUNTIME-009), or a not-running
+// read runtimeAbsenceConfirmed does not accept. Whether the routed leaf
+// reports its read failures is read before the error-aware read it vouches
+// for: an exec pack that declares observe.v1 answers that read with its
+// legacy is-running while a failed handshake is cached, and a handshake retry
+// that succeeds during or after the read turns the capability on. The
+// capability never turns off, so the value read first can be stale only in
+// the safe direction, as runtime.ListRunningWithAttestation's attestation
+// read before its listing is.
+func classifyActiveRuntime(sp runtime.Provider, sessName string) Liveness {
+	if sp.IsRunning(sessName) {
+		return LivenessRunning
+	}
+	leaf, _, known := runtime.ResolveBackend(sp, sessName)
+	leafReportsFailures := known && runtime.ReportsLivenessFailures(leaf)
+	obs, err := runtime.ObserveLivenessWithError(sp, sessName, nil)
+	if err != nil {
+		if errors.Is(err, runtime.ErrSessionNotFound) && !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+			return LivenessNotRunning
+		}
+		return LivenessUnobserved
+	}
+	if obs.Running {
+		return LivenessRunning
+	}
+	if obs.Corpse || runtimeAbsenceConfirmed(sp, sessName, leafReportsFailures) {
+		return LivenessNotRunning
+	}
+	return LivenessUnobserved
+}
+
+// runtimeAbsenceConfirmed reports whether a nil-error not-running answer of
+// the error-aware liveness read of name is an observed absence.
+// leafReportsFailures is whether the leaf a known route serves name from
+// (runtime.ResolveBackend) reported its read failures
+// (runtime.ReportsLivenessFailures: tmux, ACP, subprocess, an exec pack with
+// observe.v1, k8s, ssh, t3bridge) before that read was taken; such a leaf
+// stands behind its own answer. Any other read can be a bare IsRunning, which
+// answers "not running" for a runtime it could not look at (herdr's agent
+// query, an exec pack's is-running without observe.v1), so the absence counts
+// only when the provider attests its ListRunning complete
+// (runtime.ListRunningAttested) and that listing answers without error and
+// without name. An unattested listing is not read: it can omit a live session
+// without an error (herdr drops a bound session whose lookup failed, and an
+// exec pack without observe.v1 lists nothing when its list-running is
+// unimplemented). Every listing error refuses, a server-absent one included,
+// since this read holds no independent proof of the runtime's death to weigh
+// it against.
+func runtimeAbsenceConfirmed(sp runtime.Provider, name string, leafReportsFailures bool) bool {
+	if leafReportsFailures {
+		return true
+	}
+	if !runtime.ListRunningAttested(sp) {
+		return false
+	}
+	listed, attested, err := runtime.ListRunningWithAttestation(sp, name)
+	if err != nil || !attested {
+		return false
+	}
+	for _, n := range listed {
+		if strings.TrimSpace(n) == name {
+			return false
+		}
+	}
+	return true
 }
 
 // EnrichInfos applies EnrichInfo to each element in place and returns the same
