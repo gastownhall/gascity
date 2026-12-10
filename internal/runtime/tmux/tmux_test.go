@@ -2879,15 +2879,6 @@ func TestSendPasteChunksMarksPartialDelivery(t *testing.T) {
 	}
 }
 
-func assertTmuxCommand(t *testing.T, args []string, want string) {
-	t.Helper()
-
-	joined := "\x00" + strings.Join(args, "\x00") + "\x00"
-	if !strings.Contains(joined, "\x00"+want+"\x00") {
-		t.Fatalf("tmux call = %v, want command %q", args, want)
-	}
-}
-
 func TestNudgeSession_WithRetry(t *testing.T) {
 	if !hasTmux() {
 		t.Skip("tmux not installed")

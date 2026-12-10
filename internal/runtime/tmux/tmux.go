@@ -324,9 +324,11 @@ var (
 	// and something typed is left, so it is not runtime.ErrSessionBusy.
 	// Callers count the attempt as failed.
 	errNudgeSubmitHeld = errors.New("nudge typed but its submit was held back and the typed message was not cleared")
-	// errPartialPasteDelivery means one or more chunks reached the provider
-	// before a later chunk failed. Startup callers must discard that session so
-	// reconciliation cannot accept an agent with a truncated role prompt.
+	// errPartialPasteDelivery means input reached the provider before the rest
+	// of its delivery failed: one or more chunks before a later chunk, or the
+	// typed Claude paste lead-in before any of the pasted body. Startup callers
+	// must discard that session so reconciliation cannot accept an agent with a
+	// truncated or missing role prompt.
 	errPartialPasteDelivery = errors.New("nudge: partial paste delivery")
 	// ErrNudgeSubmitDeliveredUnobserved indicates the submit Enter reached the
 	// pane AND the composer drained, so delivery is proven -- only the busy
@@ -2875,8 +2877,11 @@ func (t *Tmux) pasteLiteralText(ctx context.Context, target, text string) error 
 // pasteLiteralTextWithLeadIn stages text in a tmux buffer and pastes it into
 // target as one bracketed paste. A non-empty leadIn is typed after the buffer
 // is staged and before the paste, so only the paste can fail once the pane has
-// received input; that failure wraps errPartialPasteDelivery, and no caller
-// retries it into a second lead-in.
+// received input; that failure wraps errPartialPasteDelivery.
+// sendTextWithRetry and sendStartupNudgeWithRetry never retry it. A queued
+// nudge that fails this way is requeued, and nudgeSession clears the composer
+// before the next attempt only when it finds no client attached; with a client
+// attached, that attempt types a second lead-in after the first.
 func (t *Tmux) pasteLiteralTextWithLeadIn(ctx context.Context, target, text, leadIn string) error {
 	tmp, err := os.CreateTemp("", "gc-tmux-paste-*")
 	if err != nil {
