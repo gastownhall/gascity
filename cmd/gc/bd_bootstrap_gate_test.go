@@ -455,3 +455,173 @@ func TestBootstrapSchemaGateHonorsExplicitPin(t *testing.T) {
 		assertNoticeNamesPin(t, run.city)
 	})
 }
+
+// assertGateSkippedBootstrapProceeds pins what a bootstrap the gate let run
+// did: it completed today's path — readiness wait and catalog verify each
+// once — and dropped nothing.
+func assertGateSkippedBootstrapProceeds(t *testing.T, run *bdBootstrapGateRun) {
+	t.Helper()
+	if run.err != nil {
+		t.Fatalf("initAndHookDir error = %v, want nil", run.err)
+	}
+	if len(run.dropCalls) != 0 {
+		t.Errorf("drop calls = %v, want none", run.dropCalls)
+	}
+	if run.readyCalls != 1 || run.verifyCalls != 1 {
+		t.Errorf("readiness ran %d times and verify %d times, want 1 each: a bootstrap the gate lets run completes today's path", run.readyCalls, run.verifyCalls)
+	}
+}
+
+// assertGapStillCarriedByBdSchemaNotice stubs the notice machinery's read and
+// asserts the scope's bd-schema notice still carries the gap: a database the
+// gate is not entitled to judge keeps today's notice and CLI fallback.
+func assertGapStillCarriedByBdSchemaNotice(t *testing.T, city string) {
+	t.Helper()
+	origDeps := liveBdSchemaDeps
+	t.Cleanup(func() { liveBdSchemaDeps = origDeps })
+	deps := liveBdSchemaDeps
+	deps.read = func(_ string, scope bdSchemaScope) (bdSchemaGap, bool, error) {
+		gap, found := gateAheadGap(67, 26)
+		gap.scope = scope
+		return gap, found, nil
+	}
+	liveBdSchemaDeps = deps
+	notices := bdSchemaNotices(city, &config.City{})
+	if len(notices) != 1 {
+		t.Fatalf("bd-schema notices = %v, want the gap carried by the existing notice", notices)
+	}
+	if msg := notices[0]; !strings.Contains(msg, "v67/26") || !strings.Contains(msg, "bd version 1.3.4 (gc test stub)") {
+		t.Errorf("notice %q does not carry the gap's cursors and the resolved bd's version line", msg)
+	}
+}
+
+// TestBootstrapSchemaGateSkipsPreexistingDatabase pins AC-5 of #5348: the gate
+// judges bootstraps, not databases. A database the managed catalog already
+// listed before this init is not this bootstrap's to refuse or drop, however
+// far ahead of the linked schema it sits — the existing bd-schema notice and
+// the CLI fallback keep carrying it — and a fresh bootstrap that lands at or
+// behind the linked schema proceeds as today.
+func TestBootstrapSchemaGateSkipsPreexistingDatabase(t *testing.T) {
+	t.Run("database already in the catalog, ahead of the linked schema", func(t *testing.T) {
+		run := driveBdBootstrapGateInit(t, func(r *bdBootstrapGateRun) {
+			r.listSnapshot = func(int) ([]string, error) {
+				return []string{"hq", "other"}, nil
+			}
+			r.gap, r.gapFound = gateAheadGap(67, 26)
+		})
+		assertGateSkippedBootstrapProceeds(t, run)
+		if run.readCalls != 0 {
+			t.Errorf("the gate read the schema %d times of a database this bootstrap did not create; its judgment is provenance, not content", run.readCalls)
+		}
+		assertGapStillCarriedByBdSchemaNotice(t, run.city)
+	})
+	t.Run("database already in the catalog, behind the linked schema", func(t *testing.T) {
+		run := driveBdBootstrapGateInit(t, func(r *bdBootstrapGateRun) {
+			r.listSnapshot = func(int) ([]string, error) {
+				return []string{"hq", "other"}, nil
+			}
+			r.gap, r.gapFound = gateAheadGap(53, 11)
+		})
+		assertGateSkippedBootstrapProceeds(t, run)
+	})
+	t.Run("fresh bootstrap lands exactly at the linked schema", func(t *testing.T) {
+		run := driveBdBootstrapGateInit(t, func(r *bdBootstrapGateRun) {
+			r.listSnapshot = func(int) ([]string, error) {
+				return []string{"other"}, nil
+			}
+			r.gap, r.gapFound = gateAheadGap(66, 26)
+		})
+		assertGateSkippedBootstrapProceeds(t, run)
+		if run.readCalls != 1 {
+			t.Errorf("schema read ran %d times, want 1: a fresh bootstrap is verified once", run.readCalls)
+		}
+	})
+	t.Run("fresh bootstrap lands behind the linked schema", func(t *testing.T) {
+		run := driveBdBootstrapGateInit(t, func(r *bdBootstrapGateRun) {
+			r.listSnapshot = func(int) ([]string, error) {
+				return []string{"other"}, nil
+			}
+			r.gap, r.gapFound = gateAheadGap(53, 11)
+		})
+		assertGateSkippedBootstrapProceeds(t, run)
+	})
+}
+
+// TestBootstrapSchemaGateNeverListsForScopesItDoesNotServe pins the other
+// half of AC-5: the gate's provenance sample must never list the managed
+// catalog for a scope the managed lifecycle does not serve. Embedded,
+// proxied, provider-owned, DoltLite and skip-managed scopes keep their
+// storage mode and their databases untouched (#6118), so with a managed port
+// resolvable and a bd on PATH — everything else the sample needs — the
+// scope's kind alone must keep the listing from running.
+func TestBootstrapSchemaGateNeverListsForScopesItDoesNotServe(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		backend  string
+		metadata string
+		journal  bool
+	}{
+		{"embedded scope", "", `{"database":"dolt","backend":"dolt","dolt_mode":"embedded","dolt_database":"hq"}`, false},
+		{"proxied-server scope", "", `{"database":"dolt","backend":"dolt","dolt_mode":"proxied-server","dolt_database":"hq"}`, false},
+		{"provider-owned scope", "", `{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"hq"}`, true},
+		{"DoltLite city", "doltlite", `{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"hq"}`, false},
+		{"scope bound to a store gc does not serve", "", `{"backend":"dolt","storage_endpoint":"opaque-remote","storage_database":"work"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_BEADS", "")
+			t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+			t.Setenv("GC_BEADS_BACKEND", tc.backend)
+			t.Setenv("BD_BIN", "")
+			cityPath := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(cityPath, ".beads"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(scopeMetadataJSONPath(cityPath), []byte(tc.metadata), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.journal {
+				if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"owned\"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeProviderScopeOwnershipJournal(cityPath, providerScopeOwnershipJournal{
+					Version: 1,
+					Scopes: map[string]providerScopeOwnershipEntry{
+						"city": {
+							ScopePath:      normalizePathForCompare(cityPath),
+							LifecycleOwner: providerScopeLifecycleOwner,
+							State:          providerScopeReady,
+						},
+					},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Everything the sample needs besides eligibility: a bd on PATH
+			// and a resolvable managed port. Only the scope's kind stands
+			// between this configuration and a catalog listing.
+			scopeBdStubOnPATH(t)
+			stop := publishRejectingManagedDoltRuntimeForTest(t, cityPath)
+			defer stop()
+
+			origList := managedDoltListUserDatabases
+			t.Cleanup(func() { managedDoltListUserDatabases = origList })
+			listed := 0
+			managedDoltListUserDatabases = func(string) ([]string, error) {
+				listed++
+				return nil, nil
+			}
+
+			p, err := sampleBdBootstrapProvenance(cityPath, cityPath, "hq")
+			if err != nil {
+				t.Fatalf("sampleBdBootstrapProvenance error = %v, want nil: a scope the gate does not serve is not an error", err)
+			}
+			if listed != 0 {
+				t.Errorf("the catalog was listed %d times for a scope the gate does not serve", listed)
+			}
+			if p != (bdBootstrapProvenance{}) {
+				t.Errorf("provenance = %+v, want the zero provenance for a scope the gate does not serve", p)
+			}
+		})
+	}
+}
