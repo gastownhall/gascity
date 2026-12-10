@@ -2819,8 +2819,10 @@ func (t *Tmux) sendHiddenAttachedText(ctx context.Context, target, text string) 
 // isTransientSendKeysError returns true if the error from tmux send-keys is
 // transient and safe to retry. "not in a mode" occurs when the target pane's
 // TUI hasn't initialized its input handling yet (common during cold startup).
+// A partial paste delivery is never transient: some input already reached the
+// pane, and a retry would type it again.
 func isTransientSendKeysError(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, errPartialPasteDelivery) {
 		return false
 	}
 	msg := err.Error()
