@@ -9652,6 +9652,8 @@ type retentionBlockedRun struct {
 
 func startRetentionBlockedRun(t *testing.T) *retentionBlockedRun {
 	t.Helper()
+	// A busy host must not pressure-skip the lane pass a poke wakes.
+	t.Setenv(fsPressureThresholdEnv, "100")
 	cityPath := t.TempDir()
 	tomlPath := filepath.Join(cityPath, "city.toml")
 	writeCityRuntimeConfig(t, tomlPath, "fake")
@@ -9853,4 +9855,34 @@ func TestDispatchOrders_StartupPassRunsOtherWatchdogsAndDispatch(t *testing.T) {
 	if od.dispatches != 1 {
 		t.Fatalf("dispatches = %d, want exactly 1 on the startup pass", od.dispatches)
 	}
+}
+
+// TestCityRuntimeRun_FirstTickRunsDeferredRetention: once the city is ready,
+// the first steady-state tick wakes the orders lane, which runs the retention
+// the startup pass deferred and prunes past the retain floor.
+func TestCityRuntimeRun_FirstTickRunsDeferredRetention(t *testing.T) {
+	r := startRetentionBlockedRun(t)
+	r.awaitStarted(t)
+
+	r.poke <- struct{}{}
+	select {
+	case <-r.store.reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first steady-state tick did not reach the deferred order-tracking retention read within 10s")
+	}
+	r.release()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		_, err00 := r.store.Get("ready-00")
+		_, err01 := r.store.Get("ready-01")
+		if errors.Is(err00, beads.ErrNotFound) && errors.Is(err01, beads.ErrNotFound) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("deferred retention did not prune ready-00/ready-01 within 10s: errs = %v, %v", err00, err01)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	assertRetentionGuardBeads(t, r.store, "ready", 2)
 }
