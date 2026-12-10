@@ -18,6 +18,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doltversion"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
 var (
@@ -651,6 +652,36 @@ var initRunDoltConfigGet = func(ctx context.Context, key string) (string, error)
 	return value, nil
 }
 
+// initRunGitConfigGet reads a git config value.
+var initRunGitConfigGet = func(ctx context.Context, key string) (string, error) {
+	var value, stderrText string
+	err := runInitProbeWithRetry(ctx, "git config", func(ctx context.Context) error {
+		var stdout, stderr bytes.Buffer
+		cmd := exec.CommandContext(ctx, "git", "config", "--global", key)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		cmd.WaitDelay = initProbeWaitDelay
+		runErr := cmd.Run()
+		value = strings.TrimSpace(stdout.String())
+		stderrText = strings.TrimSpace(stderr.String())
+		return runErr
+	})
+	if errors.Is(err, errInitProbeTimedOut) {
+		return "", err
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && value == "" {
+			return "", nil // git config returns exit 1 when key doesn't exist
+		}
+		if stderrText != "" {
+			return value, fmt.Errorf("%w: %s", err, stderrText)
+		}
+		return value, err
+	}
+	return value, nil
+}
+
 // initRunVersion runs "<binary> version" and returns the first line.
 // Tests can override this.
 var initRunVersion = func(binary string) (string, error) {
@@ -940,12 +971,19 @@ type doltAuthorIdentityProbeError struct {
 type doltAuthorIdentityStatus struct {
 	missingKeys []string
 	probeErrors []doltAuthorIdentityProbeError
+	// gitIdentity holds git config values for missing Dolt keys, used only to
+	// prefill the suggested `dolt config` commands. Dolt config is never
+	// written automatically.
+	gitIdentity map[string]string
 }
 
 func (s doltAuthorIdentityStatus) blocked() bool {
 	return len(s.missingKeys) > 0 || len(s.probeErrors) > 0
 }
 
+// checkDoltAuthorIdentity verifies Dolt author identity is set. When keys are
+// missing it also reads the matching git identity so the blocked-startup
+// message can suggest ready-to-run commands.
 func checkDoltAuthorIdentity(cityPath string) doltAuthorIdentityStatus {
 	if !initNeedsLocalDoltIdentity(cityPath) {
 		return doltAuthorIdentityStatus{}
@@ -974,7 +1012,34 @@ func checkDoltAuthorIdentity(cityPath string) doltAuthorIdentityStatus {
 			status.missingKeys = append(status.missingKeys, key)
 		}
 	}
+
+	if len(status.missingKeys) > 0 && len(status.probeErrors) == 0 {
+		status.gitIdentity = detectGitIdentity(ctx, status.missingKeys)
+	}
+
 	return status
+}
+
+// detectGitIdentity returns the global git config values for keys, skipping
+// any that are unset or unreadable. It never fails: git identity is only a
+// hint for the suggested commands.
+func detectGitIdentity(ctx context.Context, keys []string) map[string]string {
+	if _, err := initLookPath("git"); err != nil {
+		return nil
+	}
+	var identity map[string]string
+	for _, key := range keys {
+		value, err := initRunGitConfigGet(ctx, key)
+		value = strings.TrimSpace(value)
+		if err != nil || value == "" {
+			continue
+		}
+		if identity == nil {
+			identity = make(map[string]string, len(keys))
+		}
+		identity[key] = value
+	}
+	return identity
 }
 
 func initNeedsLocalDoltIdentity(cityPath string) bool {
@@ -1068,10 +1133,16 @@ func printDoltAuthorIdentityBlock(stderr io.Writer, commandName string, status d
 		for _, key := range status.missingKeys {
 			fmt.Fprintf(stderr, "  - %s\n", key) //nolint:errcheck // best-effort stderr
 		}
-		fmt.Fprintln(stderr, "")                                                             //nolint:errcheck // best-effort stderr
-		fmt.Fprintln(stderr, `Set it with:`)                                                 //nolint:errcheck // best-effort stderr
-		fmt.Fprintln(stderr, `  dolt config --global --add user.name "Your Name"`)           //nolint:errcheck // best-effort stderr
-		fmt.Fprintln(stderr, `  dolt config --global --add user.email "you@example.com"`)    //nolint:errcheck // best-effort stderr
+		fmt.Fprintln(stderr, "") //nolint:errcheck // best-effort stderr
+
+		if len(status.gitIdentity) > 0 {
+			fmt.Fprintln(stderr, `Set it with (values prefilled from your git config):`) //nolint:errcheck // best-effort stderr
+		} else {
+			fmt.Fprintln(stderr, `Set it with:`) //nolint:errcheck // best-effort stderr
+		}
+		for _, key := range []string{"user.name", "user.email"} {
+			fmt.Fprintf(stderr, "  dolt config --global --add %s %s\n", key, doltIdentityCommandValue(key, status.gitIdentity)) //nolint:errcheck // best-effort stderr
+		}
 		fmt.Fprintln(stderr, "")                                                             //nolint:errcheck // best-effort stderr
 		fmt.Fprintf(stderr, "%s: set the Dolt identity, then run 'gc start'\n", commandName) //nolint:errcheck // best-effort stderr
 		return
@@ -1079,6 +1150,19 @@ func printDoltAuthorIdentityBlock(stderr io.Writer, commandName string, status d
 
 	fmt.Fprintln(stderr, "")                                                                             //nolint:errcheck // best-effort stderr
 	fmt.Fprintf(stderr, "%s: resolve the Dolt identity probe error, then run 'gc start'\n", commandName) //nolint:errcheck // best-effort stderr
+}
+
+// doltIdentityCommandValue returns the shell-quoted value for a suggested
+// `dolt config --global --add <key>` command: the detected git value when
+// known, otherwise the generic placeholder.
+func doltIdentityCommandValue(key string, gitIdentity map[string]string) string {
+	if value, ok := gitIdentity[key]; ok {
+		return shellquote.Quote(value)
+	}
+	if key == "user.email" {
+		return `"you@example.com"`
+	}
+	return `"Your Name"`
 }
 
 func initAnyToolAvailable(names ...string) bool {
