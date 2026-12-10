@@ -146,3 +146,30 @@ func TestClaudePasteLeadInLongMessage(t *testing.T) {
 		})
 	}
 }
+
+// AC-2: a Claude-family message of at most claudePasteThreshold bytes that
+// tmux accepts is typed as one send-keys -l, with no lead-in and no buffer.
+func TestClaudePasteLeadInShortMessageIsTyped(t *testing.T) {
+	// Ten lines of 40 bytes and a 47-byte last line: the reporter's 447-byte,
+	// 11-line message that arrived as one typed turn.
+	elevenLines := strings.Repeat("Reply with the word below, then stop it\n", 10) + "RED-447 is the word to reply with, then stop it"
+	if len(elevenLines) != 447 || strings.Count(elevenLines, "\n") != 10 {
+		t.Fatalf("fixture is %d bytes, %d LFs", len(elevenLines), strings.Count(elevenLines, "\n"))
+	}
+	cases := map[string]string{
+		"exactly the threshold":    strings.Repeat("y", claudePasteThreshold),
+		"447-byte 11-line message": elevenLines,
+	}
+	for name, text := range cases {
+		t.Run(name, func(t *testing.T) {
+			tm, e := newLiteralDeliveryTmux("claude")
+			if err := tm.sendLiteralText(context.Background(), "gc-claude", text); err != nil {
+				t.Fatalf("sendLiteralText: %v", err)
+			}
+			want := []string{"type:" + text}
+			if got := inputSteps(t, e.calls); !slices.Equal(got, want) {
+				t.Fatalf("input steps = %q\nwant %q", got, want)
+			}
+		})
+	}
+}
