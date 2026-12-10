@@ -70,6 +70,52 @@ func TestSchemaCursorsMatchPinnedBeads(t *testing.T) {
 	}
 }
 
+// TestSchemaCursorSeriesFloorMatchesPinnedSeries ties the linked series and
+// its floor cursor to go.mod (PHASE3 P3-03). beads.allow_schema_behind_migrate
+// never crosses a series, and the floor is what decides "across": a stale
+// floor after a series bump would let the opt-in migrate a previous-series
+// store one-way inside gc. So a pin whose major.minor is not
+// SchemaCursorSeries fails until both constants are restated, and while go.mod
+// pins a .0 release the floor must be that release's main cursor, which is
+// SchemaCursorMain. (Under a patch pin the floor cannot be read from the
+// module cache, which holds only the pinned release; it was restated by hand
+// at the series bump this test forced.)
+func TestSchemaCursorSeriesFloorMatchesPinnedSeries(t *testing.T) {
+	version := beadstest.PinnedBeadsVersion(t)
+	major, minor, patch, ok := splitBeadsRelease(version)
+	if !ok {
+		t.Fatalf("go.mod pins beads %q, which is not a vMAJOR.MINOR.PATCH release; the series floor cannot be checked", version)
+	}
+	if series := major + "." + minor; series != beads.SchemaCursorSeries {
+		t.Fatalf("go.mod pins beads %s, series %s, but internal/beads/schema_cursor.go states SchemaCursorSeries %q.\n"+
+			"Restate SchemaCursorSeries as %q and SchemaCursorSeriesFloor as the main cursor of beads v%s.0: "+
+			"the floor is what keeps beads.allow_schema_behind_migrate from migrating a store across a series.",
+			version, series, beads.SchemaCursorSeries, series, series)
+	}
+	if beads.SchemaCursorSeriesFloor <= 0 || beads.SchemaCursorSeriesFloor > beads.SchemaCursorMain {
+		t.Fatalf("SchemaCursorSeriesFloor = %d, want 1..SchemaCursorMain (%d)", beads.SchemaCursorSeriesFloor, beads.SchemaCursorMain)
+	}
+	if patch == "0" && beads.SchemaCursorSeriesFloor != beads.SchemaCursorMain {
+		t.Fatalf("go.mod pins beads %s, a .0 release, so SchemaCursorSeriesFloor (%d) must equal its main cursor SchemaCursorMain (%d)",
+			version, beads.SchemaCursorSeriesFloor, beads.SchemaCursorMain)
+	}
+}
+
+// splitBeadsRelease splits a "vMAJOR.MINOR.PATCH[-pre]" module version.
+func splitBeadsRelease(version string) (major, minor, patch string, ok bool) {
+	core, _, _ := strings.Cut(strings.TrimPrefix(version, "v"), "-")
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return "", "", "", false
+	}
+	for _, p := range parts {
+		if _, err := strconv.Atoi(p); err != nil {
+			return "", "", "", false
+		}
+	}
+	return parts[0], parts[1], parts[2], true
+}
+
 // TestIgnoredSentinelsMatchPinnedBeads is the sentinel half of the cursor drift
 // pin, and it is STRUCTURAL over the library's sentinel set (council pr2 D-F4).
 //
