@@ -22,7 +22,8 @@ import (
 // INTEGRATION_SOLO_TESTS on 2026-10-24) and //test/dolttest:dolttest_test;
 // beads_test then went 11->16 and tmux_test 3->6 (95 actions, owner
 // decision 2026-11-21, see integrationPackagesTwoWaveExceptionPinned), and
-// //internal/beads/proxyendpoint and //internal/doctor joined (97 actions);
+// //internal/beads/proxyendpoint and //internal/doctor joined (97 actions),
+// then //internal/runtime/boxchannel:boxchannel_test (98 actions);
 // recompute with
 //
 //	T=$(bazel query 'tests(//test:integration_packages)' | paste -sd+ | sed 's/+/ + /g')
@@ -240,7 +241,7 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // first scheduling wave. Farm owner maintainer-city-c3's before/after found
 // no lane gain and a farm guard regression (OSS queue-wait p95 8.9s->22.9s),
 // so #7795 was reverted and the lane is back to running in two waves under
-// the inherited --jobs=64. 86 test actions (aquery-verified, see
+// the inherited --jobs=64. 98 test actions (aquery-verified, see
 // integrationPackagesShards above) is accepted as a known, pinned exception
 // so the budget check still catches further growth. If the count grows
 // above this pin, that is this lane asking for a bigger second-wave tail,
@@ -271,7 +272,14 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // about 3 s and 16 s on rbe-west, inside the second wave and shorter than
 // its tail.
 // Together with the 2026-12-04 resharding above, the pin is 95 + 2 = 97.
-const integrationPackagesTwoWaveExceptionPinned = 97
+// Raised by 1 for //internal/runtime/boxchannel:boxchannel_test (ga-ad6vticb;
+// decision ga-crlcfyxk): one unsharded action holding the package's default-tier and
+// integration-tagged proofs, admitted while its own farm run stays at 60 s or less,
+// which adds a slot to the second wave but nothing to the lane's tail on the seven
+// fresh nightlies of 2026-12-03..09. A shard_count above 1, or a second boxchannel
+// target in this suite, is a new raise decision.
+// Together with the raises above, the pin is 97 + 1 = 98.
+const integrationPackagesTwoWaveExceptionPinned = 98
 
 // checkIntegrationPackagesJobsBudget reports whether total (the lane's test
 // action count) is acceptable against effective (its --jobs). total may
