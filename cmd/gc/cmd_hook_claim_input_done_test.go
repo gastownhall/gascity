@@ -813,3 +813,20 @@ func TestWorkflowInputDoneCompleteWhenNoOwnDrainRecordedTheConvoy(t *testing.T) 
 		t.Fatalf("workflowInputDone(%s) = done=%v rootID=%q; terminal input no drain of this root recorded stays complete, want done=true rootID=%q", step.ID, done, rootID, root.ID)
 	}
 }
+
+// TestWorkflowInputDoneCompleteWhenOwnDrainHadNoRows is the empty-drain
+// guard: a drain of this root recorded the convoy with gc.drain_count=0 —
+// it fanned nothing out, so the terminal members are not its progress — and
+// the input stays complete, as before the fix.
+func TestWorkflowInputDoneCompleteWhenOwnDrainHadNoRows(t *testing.T) {
+	store, root, input, step := seedDrainedInputWorkflow(t, false, 2)
+	addClosedDrainStep(t, store, root.ID, input.ID, "0")
+
+	rootID, done, err := workflowInputCompleteIn(store, step, nil)
+	if err != nil {
+		t.Fatalf("workflowInputDone(%s): %v", step.ID, err)
+	}
+	if !done || rootID != root.ID {
+		t.Fatalf("workflowInputDone(%s) = done=%v rootID=%q; a drain with no rows did not consume the convoy, want done=true rootID=%q", step.ID, done, rootID, root.ID)
+	}
+}
