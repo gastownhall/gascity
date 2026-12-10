@@ -1417,6 +1417,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Copilot's folder-trust dialog was not answered, so the startup prompt
+  was lost (#8738).** GitHub Copilot CLI asks Gemini's "Do you trust the
+  files in this folder?" but marks its cursor with `❯` and labels the rows
+  `1. Yes`, `2. Yes, and remember this folder for future sessions` and
+  `3. No (Esc)`. The startup-dialog step read it only as Gemini's layout,
+  found no rows and sent no keys, so the startup prompt was typed into the
+  dialog. The step now reads the dialog with both layouts, answers only
+  when exactly one of them finds its cursor and trust row, and selects the
+  session-only `1. Yes` through the same closed loop as the other agents'
+  trust dialogs.
+
 - **`gc hook --claim` no longer panics on Windows.** mvdan.cc/sh v3.13.1
   translated the glob `*[![:space:]]*` in the generated work query into a
   regexp with no closing bracket, so the work query's identity loop

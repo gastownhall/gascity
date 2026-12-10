@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -703,11 +704,12 @@ const copilotComposer = "❯"
 
 // fakeCopilotTrustPane models Copilot CLI's folder-trust dialog
 // (copilotTrustDialog). The "❯" cursor starts on row (1 "Yes", 2 "Yes, and
-// remember", 3 "No"); Up and Down move it and stop at the ends; Enter
-// confirms the row it is on. After Enter the pane shows the composer, or a
-// shell prompt for "No".
+// remember", 3 "No"); Up and Down move it, unless dropMoves is set, and stop
+// at the ends; Enter confirms the row it is on. After Enter the pane shows
+// the composer, or a shell prompt for "No".
 type fakeCopilotTrustPane struct {
 	row       int
+	dropMoves bool
 	sent      []string
 	confirmed string // "" until Enter; then "once", "remember" or "no"
 }
@@ -731,11 +733,11 @@ func (p *fakeCopilotTrustPane) sendKeys(keys ...string) error {
 		}
 		switch k {
 		case "Up":
-			if p.row > 1 {
+			if !p.dropMoves && p.row > 1 {
 				p.row--
 			}
 		case "Down":
-			if p.row < 3 {
+			if !p.dropMoves && p.row < 3 {
 				p.row++
 			}
 		case "Enter":
@@ -841,6 +843,90 @@ func TestAcceptStartupDialogsFromStreamCopilotTrustDialog(t *testing.T) {
 			}
 			if pane.confirmed != "once" || !reflect.DeepEqual(pane.sent, tt.wantSent) {
 				t.Fatalf("sent = %v confirmed = %q, want %v once", pane.sent, pane.confirmed, tt.wantSent)
+			}
+		})
+	}
+}
+
+// TestAcceptStartupDialogsMovesCopilotTrustDialogOffOtherRows drives the
+// polling sequence through a Copilot trust dialog from each starting row:
+// the handler must confirm only the session-only "1. Yes", sending Enter once
+// and only from a frame showing it selected.
+func TestAcceptStartupDialogsMovesCopilotTrustDialogOffOtherRows(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		row      int
+		wantSent []string
+	}{
+		{name: "session-only row preselected", row: 1, wantSent: []string{"Enter"}},
+		{name: "remember row preselected", row: 2, wantSent: []string{"Up", "Enter"}},
+		{name: "no row preselected", row: 3, wantSent: []string{"Up", "Up", "Enter"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			withZeroDialogTimings(t)
+			pane := &fakeCopilotTrustPane{row: tt.row}
+
+			if err := AcceptStartupDialogsWithTimeout(context.Background(), time.Second, pane.peek, pane.sendKeys); err != nil {
+				t.Fatalf("AcceptStartupDialogsWithTimeout() error = %v", err)
+			}
+			if pane.confirmed != "once" || !reflect.DeepEqual(pane.sent, tt.wantSent) {
+				t.Fatalf("sent = %v confirmed = %q, want %v and \"once\" (row 1)", pane.sent, pane.confirmed, tt.wantSent)
+			}
+		})
+	}
+}
+
+// TestAcceptWorkspaceTrustDialogCopilotMovesDropped pins that when Copilot
+// drops every movement key, the closed loop never confirms the row the
+// cursor is stuck on: it sends no Enter and reports the dialog unconfirmed.
+func TestAcceptWorkspaceTrustDialogCopilotMovesDropped(t *testing.T) {
+	withZeroDialogTimings(t)
+	pane := &fakeCopilotTrustPane{row: 3, dropMoves: true}
+
+	err := acceptWorkspaceTrustDialog(context.Background(), newStartupDialogBudget(time.Second), pane.peek, pane.sendKeys)
+	if !errors.Is(err, ErrWorkspaceTrustUnconfirmed) {
+		t.Fatalf("error = %v, want ErrWorkspaceTrustUnconfirmed", err)
+	}
+	if pane.confirmed != "" || slices.Contains(pane.sent, "Enter") {
+		t.Fatalf("sent = %v confirmed = %q, want no Enter and the dialog left unconfirmed", pane.sent, pane.confirmed)
+	}
+}
+
+// TestAcceptStartupDialogsFromStreamCopilotTrustDialogFallsBackToPeeks
+// drives the exec provider's sequence (exec.go dismissStartupDialogs)
+// through a Copilot trust dialog whose cursor is off "1. Yes": the stream
+// sends nothing, since it cannot re-read the screen after a move, and
+// reports itself inconclusive, so the polling fallback moves the selection
+// and confirms session-only trust.
+func TestAcceptStartupDialogsFromStreamCopilotTrustDialogFallsBackToPeeks(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		row      int
+		wantSent []string
+	}{
+		{name: "remember row preselected", row: 2, wantSent: []string{"Up", "Enter"}},
+		{name: "no row preselected", row: 3, wantSent: []string{"Up", "Up", "Enter"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			withZeroDialogTimings(t)
+			pane := &fakeCopilotTrustPane{row: tt.row}
+			snapshots := make(chan string, 1)
+			snapshots <- copilotTrustDialogSelecting(tt.row)
+			t.Cleanup(func() { close(snapshots) })
+
+			observed, err := AcceptStartupDialogsFromStreamWithStatus(context.Background(), 2*time.Second, snapshots, pane.sendKeys)
+			if err != nil {
+				t.Fatalf("stream error = %v", err)
+			}
+			if observed || len(pane.sent) != 0 {
+				t.Fatalf("stream observed = %v sent = %v, want inconclusive with no keys sent", observed, pane.sent)
+			}
+
+			if err := AcceptStartupDialogsWithTimeout(context.Background(), 2*time.Second, pane.peek, pane.sendKeys); err != nil {
+				t.Fatalf("polling fallback error = %v", err)
+			}
+			if pane.confirmed != "once" || !reflect.DeepEqual(pane.sent, tt.wantSent) {
+				t.Fatalf("sent = %v confirmed = %q, want %v and \"once\" (row 1)", pane.sent, pane.confirmed, tt.wantSent)
 			}
 		})
 	}

@@ -253,6 +253,23 @@ func TestWorkspaceTrustConfirmKeysAnswersBottomMostTrustQuestion(t *testing.T) {
 			want:    []string{"Enter"},
 		},
 		{
+			name: "Copilot dialog in scrollback above live Gemini dialog",
+			content: copilotTrustDialog + "\n$ gemini\n" +
+				"Do you trust the files in this folder?\n  1. Trust folder (city)\n  2. Trust parent folder\n● 3. Don't trust",
+			want: []string{"Up", "Up", "Enter"},
+		},
+		{
+			name: "Gemini dialog in scrollback above live Copilot dialog",
+			content: "Do you trust the files in this folder?\n● 1. Trust folder (city)\n  2. Trust parent folder\n  3. Don't trust" +
+				"\n$ copilot\n" + copilotTrustDialogSelecting(3),
+			want: []string{"Up", "Up", "Enter"},
+		},
+		{
+			name:    "Codex 0.156 dialog in scrollback above live Copilot dialog",
+			content: codex0156TrustDialog + "\n$ copilot\n" + copilotTrustDialogSelecting(2),
+			want:    []string{"Up", "Enter"},
+		},
+		{
 			name:    "Claude dialog in scrollback above live Codex 0.156 dialog",
 			content: realTrustDialogNoExitSelected + "\n$ codex\n" + codex0156TrustDialogQuitSelected,
 			want:    []string{"Up", "Enter"},
@@ -505,5 +522,103 @@ func TestAcceptWorkspaceTrustDialogCopilotUnsafeRowsSendNothing(t *testing.T) {
 	}
 	if len(sent) != 0 {
 		t.Fatalf("acceptWorkspaceTrustDialog() sent = %v, want no keys without a session-only trust row", sent)
+	}
+}
+
+// copilotTrustDialogBorderless is copilotTrustDialogBoxed without its box:
+// the frame lines dropped and the side borders and padding stripped.
+func copilotTrustDialogBorderless(content string) string {
+	var out []string
+	for _, line := range strings.Split(content, "\n") {
+		if strings.HasPrefix(line, "╭") || strings.HasPrefix(line, "╰") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "│ ")
+		out = append(out, strings.TrimRight(line, "│ "))
+	}
+	return strings.Join(out, "\n")
+}
+
+func TestWorkspaceTrustConfirmKeysCopilotTrustPreSelected(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		content string
+	}{
+		{name: "boxed", content: copilotTrustDialogBoxed},
+		{name: "borderless", content: copilotTrustDialogBorderless(copilotTrustDialogBoxed)},
+		{name: "heavy border", content: strings.ReplaceAll(copilotTrustDialogBoxed, "│", "┃")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			keys, ok := workspaceTrustConfirmKeys(tt.content)
+			if !ok {
+				t.Fatalf("workspaceTrustConfirmKeys() ok = false, want true")
+			}
+			if want := []string{"Enter"}; !reflect.DeepEqual(keys, want) {
+				t.Fatalf("workspaceTrustConfirmKeys() = %v, want %v", keys, want)
+			}
+		})
+	}
+}
+
+func TestWorkspaceTrustConfirmKeysCopilotOtherSelection(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		content string
+		want    []string
+	}{
+		{name: "remember row selected", content: copilotTrustDialogSelecting(2), want: []string{"Up", "Enter"}},
+		{name: "no row selected", content: copilotTrustDialogSelecting(3), want: []string{"Up", "Up", "Enter"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			keys, ok := workspaceTrustConfirmKeys(tt.content)
+			if !ok {
+				t.Fatalf("workspaceTrustConfirmKeys() ok = false, want true")
+			}
+			if !reflect.DeepEqual(keys, tt.want) {
+				t.Fatalf("workspaceTrustConfirmKeys() = %v, want %v (session-only \"1. Yes\")", keys, tt.want)
+			}
+		})
+	}
+}
+
+// TestWorkspaceTrustConfirmKeysCopilotIncomplete pins that a Copilot trust
+// dialog without both a cursor and the session-only "1. Yes" row gets no
+// keys: never a blind Enter, and never persistent trust.
+func TestWorkspaceTrustConfirmKeysCopilotIncomplete(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		content string
+	}{
+		{
+			name: "remember row only",
+			content: "│ Do you trust the files in this folder?                     │\n" +
+				"│ ❯ 2. Yes, and remember this folder for future sessions     │\n" +
+				"│   3. No (Esc)                                              │",
+		},
+		{
+			name:    "no session-only row",
+			content: strings.Replace(copilotTrustDialogSelecting(2), "1. Yes ", "       ", 1),
+		},
+		{
+			name:    "no cursor",
+			content: strings.Replace(copilotTrustDialog, "│ ❯ 1. Yes", "│   1. Yes", 1),
+		},
+		{
+			name:    "unsupported session-row wording",
+			content: strings.Replace(copilotTrustDialog, "1. Yes    ", "1. Yes, once", 1),
+		},
+		{
+			name: "truncated before the option rows",
+			content: "╭────────────────────────────────────────────────────────────╮\n" +
+				"│ Do you trust the files in this folder?                     │\n" +
+				"│                                                            │",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			keys, ok := workspaceTrustConfirmKeys(tt.content)
+			if ok || len(keys) != 0 {
+				t.Fatalf("workspaceTrustConfirmKeys() = %v, %v; want no keys, false", keys, ok)
+			}
+		})
 	}
 }
