@@ -2132,6 +2132,9 @@ func nativeDoltOpenEnvForScopeContext(ctx context.Context, cityPath string, cfg 
 	} else {
 		delete(env, beads.BDAllowRemoteMigrateEnvKey)
 	}
+	// bd's general migrate consent is never gc's to give, opt-in or not
+	// (PHASE3 P3-03, OD-P3-1); the open window unsets it as well.
+	delete(env, beads.BDAllowMigrateEnvKey)
 	return env, nil
 }
 

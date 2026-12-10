@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading Notes
 
+- **`beads.allow_schema_behind_migrate` never migrates a database across a
+  beads series, and gc's own store opens never carry bd's
+  `BD_ALLOW_MIGRATE`.** The opt-in now lets gc's own store migrate only a
+  database already in the linked beads series (main schema cursor at or
+  above the series' first release, v66 for beads 1.3) and only while the
+  pinned bd is not of an older series; anything else fails the native-store
+  preflight and stays on bd, with the `bd migrate schema` an operator runs.
+  An opted-in scope on an external Dolt endpoint whose schema the preflight
+  cannot read (a TLS or credential-command gateway) stays on bd as well,
+  since the opt-in cannot be checked there; with the opt-in off, such a
+  scope opens natively as before and the library's own migrate gate decides.
+  With beads 1.4 linked, the library migrates a store whenever
+  `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE` is in gc's environment, so
+  gc's direct store opens now always run with `BD_ALLOW_MIGRATE` unset, as
+  they already did `BD_ALLOW_REMOTE_MIGRATE` outside the opt-in. As beads
+  advises, do not export either variable where gc runs. (PHASE3 P3-03)
 - **gc no longer migrates an existing bd database's schema; an operator
   does.** `bd migrate schema` is bd's consent to a one-way schema change for
   every client of a database (gastownhall/beads#5920 on a shared server,
