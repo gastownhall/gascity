@@ -13,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
 
 // Ownership veto tests: a pool worker that holds a live claim must never be
@@ -577,4 +578,49 @@ func TestSessionOwnsLiveClaim_StopsAtFoundBead(t *testing.T) {
 			t.Fatalf("rig reads for a claim missing from the city leg: alpha +%d, beta +%d; want alpha only", rigA.count()-aBefore, rigB.count()-bBefore)
 		}
 	})
+}
+
+// TestHeartbeatKeepsUndesiredSeatScope pins the heartbeat keep's scope
+// (#6173): the hold itself (Disposition.HeartbeatHeld — a live held_until
+// under no sleep intent, inside the heartbeat horizon) AND the live-claim
+// veto's pool/config/suspension scope. Any one exclusion refuses the keep.
+func TestHeartbeatKeepsUndesiredSeatScope(t *testing.T) {
+	now := time.Date(2026, 3, 8, 12, 0, 0, 0, time.UTC)
+	held := func(d time.Duration) string { return now.Add(d).UTC().Format(time.RFC3339) }
+	base := sessionpkg.Info{
+		Template:    "worker",
+		PoolManaged: true,
+		HeldUntil:   held(45 * time.Minute),
+	}
+	mod := func(fns ...func(*sessionpkg.Info)) sessionpkg.Info {
+		info := base
+		for _, fn := range fns {
+			fn(&info)
+		}
+		return info
+	}
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	for _, c := range []struct {
+		name string
+		info sessionpkg.Info
+		cfg  *config.City
+		want bool
+	}{
+		{"pool row, configured agent, held 45m", base, cfg, true},
+		{"sleep_intent user-hold", mod(func(i *sessionpkg.Info) { i.SleepIntent = "user-hold" }), cfg, false},
+		{"sleep_intent wait-hold", mod(func(i *sessionpkg.Info) { i.SleepIntent = "wait-hold" }), cfg, false},
+		{"sleep_intent idle-stop-pending", mod(func(i *sessionpkg.Info) { i.SleepIntent = "idle-stop-pending" }), cfg, false},
+		{"expired held_until", mod(func(i *sessionpkg.Info) { i.HeldUntil = held(-time.Minute) }), cfg, false},
+		{"held_until beyond the heartbeat horizon", mod(func(i *sessionpkg.Info) { i.HeldUntil = held(14 * time.Hour) }), cfg, false},
+		{"unreadable held_until", mod(func(i *sessionpkg.Info) { i.HeldUntil = "not-a-time" }), cfg, false},
+		{"named row", mod(func(i *sessionpkg.Info) { i.ConfiguredNamedSession = true }), cfg, false},
+		{"non-pool row", mod(func(i *sessionpkg.Info) { i.PoolManaged = false }), cfg, false},
+		{"agent suspended", base, &config.City{Agents: []config.Agent{{Name: "worker", Suspended: true}}}, false},
+		{"agent missing from config", base, &config.City{}, false},
+		{"nil cfg", base, nil, false},
+	} {
+		if got := heartbeatKeepsUndesiredSeat("", c.cfg, c.info, suspensionstate.State{}, now); got != c.want {
+			t.Errorf("%s: heartbeatKeepsUndesiredSeat = %v, want %v", c.name, got, c.want)
+		}
+	}
 }

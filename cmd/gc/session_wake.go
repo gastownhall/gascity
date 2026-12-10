@@ -442,9 +442,10 @@ func orphanedDrainInFlightInfo(info sessions.Info, sp runtime.Provider, dt *drai
 }
 
 // cancelOrphanedDrainForLiveClaimInfo cancels an in-flight reconciler-owned
-// "orphaned" drain — the tracked drain and/or its published drain ack — once the
-// session is known to hold a live claim. It reports whether anything was
-// canceled.
+// "orphaned" drain — the tracked drain and/or its published drain ack — once
+// the session is known to outlive the verdict: a live claim, or the agent
+// heartbeat hold that keeps an undesired seat open (#6173). It reports
+// whether anything was canceled.
 func cancelOrphanedDrainForLiveClaimInfo(info sessions.Info, sp runtime.Provider, dt *drainTracker, name string) bool {
 	canceled := dt != nil && cancelSessionDrainIfInfo(info, sp, dt, liveClaimDrainReasonCancelable)
 	if reason, ok := reconcilerDrainAckMatchesSessionInfo(info, sp, name); ok && liveClaimDrainReasonCancelable(reason) {

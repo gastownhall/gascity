@@ -2856,6 +2856,30 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							continue
 						}
 					}
+					// A live agent heartbeat (`gc runtime heartbeat`) holds an
+					// undesired pool seat open the same way it defers the timers:
+					// the hold excludes the seat from request reuse, so the
+					// desired set drops it while the agent is mid-run, and
+					// draining it as orphaned loses the run the hold exists to
+					// protect (#6173). Cancel any drain begun before the hold
+					// became visible, scoped like the veto above
+					// (liveClaimVetoApplies): operator intent still drains.
+					if reason == "orphaned" && heartbeatKeepsUndesiredSeat(cityPath, cfg, infoPostHeal, suspState, clk.Now()) {
+						drainCanceled := cancelOrphanedDrainForLiveClaimInfo(infoPostHeal, sp, dt, name)
+						if trace != nil {
+							template := normalizedSessionTemplateInfo(infoPostHeal, cfg)
+							if template == "" {
+								template = infoPostHeal.Template
+							}
+							trace.RecordDecision(TraceSiteReconcilerOrphaned, TraceReasonCode(reason), TraceOutcomeKeptOpen, template, name, traceRecordPayload{
+								"provider_alive":       providerAlive,
+								"heartbeat_held_until": strings.TrimSpace(infoPostHeal.HeldUntil),
+								"drain_canceled":       drainCanceled,
+							})
+						}
+						logDrainSkip(dt, stdout, id, fmt.Sprintf("Skipping orphaned drain for '%s': agent heartbeat hold", name), clk.Now())
+						continue
+					}
 					// #3630: a LIVE named session reaches this drain only because
 					// its configured spec is absent this tick (preserve did not fire
 					// above) and it has no live assigned work. A namedSessionSpecs

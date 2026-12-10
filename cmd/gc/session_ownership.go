@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -27,6 +28,13 @@ import (
 //     the claim becomes visible;
 //   - the no-wake-reason / idle drain (reconcileSessionBeads, !shouldWake &&
 //     alive arm).
+//
+// Beside the claim, an agent heartbeat (`gc runtime heartbeat`, a live
+// held_until under no sleep intent) keeps an undesired pool seat from its
+// orphaned drain (#6173) in the same deciders, through
+// heartbeatKeepsUndesiredSeat: the hold excludes the seat from request
+// reuse, so the desired set drops it mid-run by construction, while the
+// keep holds it open for exactly as long as the hold lasts.
 //
 // Intent-class stops (user suspend or kill, agent removed from config, city
 // stop, config drift, max-age, the agent's own drain-ack, execution-stalled)
@@ -56,6 +64,17 @@ func liveClaimVetoApplies(cityPath string, cfg *config.City, info sessionpkg.Inf
 		return false
 	}
 	return !isAgentEffectivelySuspendedWith(cfg, cityPath, agentCfg, suspState)
+}
+
+// heartbeatKeepsUndesiredSeat reports whether an agent heartbeat
+// (Disposition.HeartbeatHeld, the `gc runtime heartbeat` keep-alive) keeps
+// info, a live seat the desired set no longer holds, from its orphaned drain
+// (#6173). Its scope is the live-claim veto's (liveClaimVetoApplies):
+// removing the agent from config or suspending it still drains the seat, and
+// so does any sleep intent or a hold outside the heartbeat horizon.
+func heartbeatKeepsUndesiredSeat(cityPath string, cfg *config.City, info sessionpkg.Info, suspState suspensionstate.State, now time.Time) bool {
+	return sessionpkg.DispositionOfInfo(info).HeartbeatHeld(now) &&
+		liveClaimVetoApplies(cityPath, cfg, info, suspState)
 }
 
 // sessionOwnsLiveClaim reports whether the session still owns the work bead it

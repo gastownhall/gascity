@@ -16107,3 +16107,73 @@ func TestReconcileSessionBeads_AlwaysNamedDeadPane(t *testing.T) {
 		})
 	}
 }
+
+// Issue #6173: a running pool seat with a live heartbeat hold (held_until in
+// the future) that has fallen out of the desired set must not be drained as
+// "orphaned" by the not-desired arm; the hold keeps it alive past
+// defaultDrainTimeout.
+func TestReconcileSessionBeads_HeartbeatHeldPoolSeatNotDrainedAsOrphan(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	_ = env.sp.Start(context.Background(), "worker-1", runtime.Config{})
+	session := env.createSessionBead("worker-1", "worker")
+	env.markSessionActive(&session)
+	heldUntil := env.clk.Now().Add(45 * time.Minute).UTC().Format(time.RFC3339)
+	env.setSessionMetadata(&session, map[string]string{
+		"held_until":           heldUntil,
+		poolManagedMetadataKey: boolMetadata(true),
+		"last_woke_at":         env.clk.Now().Add(-wakeUndesiredGrace - time.Minute).UTC().Format(time.RFC3339),
+	})
+
+	env.reconcile([]beads.Bead{session})
+	if ds := env.dt.get(session.ID); ds != nil {
+		t.Errorf("heartbeat-held pool seat must not begin a drain, got reason=%q", ds.reason)
+	}
+
+	env.clk.Time = env.clk.Now().Add(defaultDrainTimeout + time.Minute)
+	got, err := env.store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", session.ID, err)
+	}
+	env.reconcile([]beads.Bead{got})
+	if !env.sp.IsRunning("worker-1") {
+		t.Fatalf("heartbeat-held pool seat must survive past defaultDrainTimeout; stdout:\n%s", env.stdout.String())
+	}
+}
+
+// The keep of a heartbeat-held undesired pool seat is traced at the orphaned
+// site with the hold's horizon, so `gc trace` shows why the seat survived the
+// tick (#6173).
+func TestReconcileSessionBeads_HeartbeatHeldPoolSeatKeptOpenTraced(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	_ = env.sp.Start(context.Background(), "worker-1", runtime.Config{})
+	session := env.createSessionBead("worker-1", "worker")
+	env.markSessionActive(&session)
+	heldUntil := env.clk.Now().Add(45 * time.Minute).UTC().Format(time.RFC3339)
+	env.setSessionMetadata(&session, map[string]string{
+		"held_until":           heldUntil,
+		poolManagedMetadataKey: boolMetadata(true),
+		"last_woke_at":         env.clk.Now().Add(-wakeUndesiredGrace - time.Minute).UTC().Format(time.RFC3339),
+	})
+	trace := newPoolDesiredStateTestTrace("worker")
+
+	env.reconcileINC003Traced(env.city, trace, session)
+
+	var kept *SessionReconcilerTraceRecord
+	for i := range trace.records {
+		r := &trace.records[i]
+		if r.SiteCode == TraceSiteReconcilerOrphaned && r.SessionName == "worker-1" && r.ReasonCode == TraceReasonCode("orphaned") && r.OutcomeCode == TraceOutcomeKeptOpen {
+			kept = r
+		}
+	}
+	if kept == nil {
+		t.Fatalf("no kept-open record at %s for worker-1; records: %+v", TraceSiteReconcilerOrphaned, trace.records)
+	}
+	if got, _ := kept.Fields["heartbeat_held_until"].(string); got != heldUntil {
+		t.Errorf("trace heartbeat_held_until = %q, want %q", got, heldUntil)
+	}
+	if got := kept.Fields["provider_alive"]; got != true {
+		t.Errorf("trace provider_alive = %#v, want true", got)
+	}
+}
