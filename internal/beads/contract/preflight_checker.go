@@ -486,7 +486,6 @@ func (c PreflightChecker) checkIdentityMatch(scope string, metadata preflightMet
 // Add checkWireCompat as a new named check alongside this one once beads S6
 // ships a probe surface.
 func (c PreflightChecker) checkSchemaCompat(scope, bdVersion string) PreflightCheckResult {
-	_ = bdVersion // TDD scaffold: the series rule lands in the next commit.
 	details := PreflightDetails{}
 	if c.DatabaseSchemaCursors == nil {
 		return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckWarn, "database schema cursor reader is not configured", details)
@@ -515,15 +514,64 @@ func (c PreflightChecker) checkSchemaCompat(scope, bdVersion string) PreflightCh
 	}
 	details.SchemaVersion = cursors.Main
 	allowBehind := c.AllowSchemaBehindMigrate != nil && c.AllowSchemaBehindMigrate(scope)
-	if result, failed := c.schemaLaneFailure("main", cursors.Main, c.schemaLatestVersion(), allowBehind, details); failed {
+	var optInRefused string
+	if allowBehind {
+		if optInRefused = c.crossSeriesRefusal(cursors.Main, bdVersion); optInRefused != "" {
+			allowBehind = false
+		}
+	}
+	if result, failed := c.schemaLaneFailure("main", cursors.Main, c.schemaLatestVersion(), allowBehind, optInRefused, details); failed {
 		return result
 	}
 	if cursors.IgnoredChecked {
-		if result, failed := c.schemaLaneFailure("ignored", cursors.Ignored, c.SchemaLatestIgnoredVersion, allowBehind, details); failed {
+		if result, failed := c.schemaLaneFailure("ignored", cursors.Ignored, c.SchemaLatestIgnoredVersion, allowBehind, optInRefused, details); failed {
 			return result
 		}
 	}
 	return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckPass, "database schema is compatible with the linked beads library", details)
+}
+
+// crossSeriesRefusal reports why AllowSchemaBehindMigrate cannot consent to
+// migrating a database whose main cursor is mainCursor, or "" when it can.
+// The opt-in never crosses a beads series (PHASE3 P3-03, OD-P3-1):
+//
+//   - a main cursor below the linked series' floor (SchemaSeriesFloor) would
+//     be migrated across a series, one-way, by the linked library;
+//   - a pinned bd of an older series than the library's (bdVersion, from
+//     `bd context`) would then refuse the store the library migrated.
+//
+// Either move is the operator's own `bd migrate schema`. An unknown bd
+// version leaves the floor rule alone to decide.
+func (c PreflightChecker) crossSeriesRefusal(mainCursor int, bdVersion string) string {
+	floor := c.SchemaSeriesFloor
+	if floor <= 0 {
+		floor = c.schemaLatestVersion()
+	}
+	if mainCursor < floor {
+		return fmt.Sprintf("its main-lane schema %d is below the linked beads series' floor %d, and beads.allow_schema_behind_migrate never migrates a database across a beads series", mainCursor, floor)
+	}
+	series := strings.TrimSpace(c.SchemaSeries)
+	if series == "" {
+		library := c.linkedBeadsLibrary()
+		if library.unconfirmableReason() != "" {
+			return ""
+		}
+		series = strings.TrimPrefix(semver.MajorMinor(canonicalSemver(library.Version)), "v")
+	}
+	bd := canonicalSemver(bdVersion)
+	lib := "v" + strings.TrimPrefix(series, "v")
+	if series == "" || !semver.IsValid(bd) || !semver.IsValid(lib) {
+		return ""
+	}
+	if semver.Compare(semver.MajorMinor(bd), semver.MajorMinor(lib)) < 0 {
+		return fmt.Sprintf("the pinned bd %s is of an older beads series than the linked library's %s, which would refuse the database once the library migrated it, so beads.allow_schema_behind_migrate does not apply", strings.TrimSpace(bdVersion), series)
+	}
+	return ""
+}
+
+// canonicalSemver prefixes a bare version with "v" for golang.org/x/mod/semver.
+func canonicalSemver(version string) string {
+	return "v" + strings.TrimPrefix(strings.TrimSpace(version), "v")
 }
 
 // bdVersionForSchemaCompat is the pinned bd's own semver as checkSchemaCompat
@@ -540,7 +588,10 @@ func bdVersionForSchemaCompat(ctx PreflightBDContext, err error) string {
 // the lane does not fail. ceiling<=0 means the lane has no configured ceiling
 // to gate against (e.g. SchemaLatestIgnoredVersion left at its zero value by
 // a caller that cannot supply it), in which case the lane is never checked.
-func (c PreflightChecker) schemaLaneFailure(lane string, current, ceiling int, allowBehind bool, details PreflightDetails) (PreflightCheckResult, bool) {
+//
+// optInRefused, when set, says why the city's opt-in does not apply to this
+// database (crossSeriesRefusal), and replaces the "needs an opt-in" remedy.
+func (c PreflightChecker) schemaLaneFailure(lane string, current, ceiling int, allowBehind bool, optInRefused string, details PreflightDetails) (PreflightCheckResult, bool) {
 	if ceiling <= 0 {
 		return PreflightCheckResult{}, false
 	}
@@ -549,6 +600,10 @@ func (c PreflightChecker) schemaLaneFailure(lane string, current, ceiling int, a
 	case current > ceiling:
 		return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckFail,
 			fmt.Sprintf("database %s-lane schema is version %d, ahead of the linked beads library's schema %d; the linked library cannot open this database (schema skew)", lane, current, ceiling),
+			details), true
+	case current < ceiling && !allowBehind && optInRefused != "":
+		return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckFail,
+			fmt.Sprintf("database %s-lane schema is version %d, behind the linked beads library's schema %d; %s: migrate it first (`bd migrate schema` from a bd of the linked library's series, once every client of the database runs one)", lane, current, ceiling, optInRefused),
 			details), true
 	case current < ceiling && !allowBehind:
 		return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckFail,

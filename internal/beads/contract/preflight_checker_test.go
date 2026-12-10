@@ -935,8 +935,8 @@ func TestCheckSchemaCompatGate(t *testing.T) {
 				SchemaLatestIgnoredVersion: tt.latestIgnored,
 				// Every row is a gap within one beads series; the series
 				// rules are TestCheckSchemaCompatOptInNeverCrossesASeries's.
-				SchemaSeriesFloor: 1,
-				AllowSchemaBehindMigrate:   func(string) bool { return tt.allowBehind },
+				SchemaSeriesFloor:        1,
+				AllowSchemaBehindMigrate: func(string) bool { return tt.allowBehind },
 				DatabaseSchemaCursors: func(string) (PreflightSchemaCursors, bool, error) {
 					return tt.cursors, true, nil
 				},
