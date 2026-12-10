@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -552,5 +553,114 @@ func TestSkipDoneWorkflowPreservesRecordedOutcomesAndExistingMetadata(t *testing
 	}
 	if got, _ := store.Get(root.ID); got.Metadata[beadmeta.InputConvoyIDMetadataKey] == "" {
 		t.Errorf("the root's input convoy id was clobbered by the skip close")
+	}
+}
+
+// seedDrainedInputWorkflow seeds a workflow root whose gc.input_convoy_id
+// input convoy tracks memberCount members, all closed, plus an open
+// post-drain step under the root. repointed selects the #9325 shape a build
+// formula's decompose step leaves: gc.var.convoy_id still names the launch
+// convoy (with an open member) while gc.input_convoy_id and
+// gc.build.implementation_convoy_id name the implementation convoy. Without
+// it the input convoy is the launch convoy itself (gc.var.convoy_id names it
+// too), as `implement --on <convoy>` leaves the root.
+func seedDrainedInputWorkflow(t *testing.T, repointed bool, memberCount int) (*beads.MemStore, beads.Bead, beads.Bead, beads.Bead) {
+	t.Helper()
+	store := beads.NewMemStore()
+	input, err := store.Create(beads.Bead{Title: "input convoy", Type: "convoy"})
+	if err != nil {
+		t.Fatalf("create input convoy: %v", err)
+	}
+	for i := 0; i < memberCount; i++ {
+		member, err := store.Create(beads.Bead{Title: fmt.Sprintf("drained work %d", i+1)})
+		if err != nil {
+			t.Fatalf("create member %d: %v", i+1, err)
+		}
+		if err := store.Close(member.ID); err != nil {
+			t.Fatalf("close member %d: %v", i+1, err)
+		}
+		if err := convoy.TrackItemIn(convoy.MemberClasses{Convoy: beadstest.Work(store)}, input.ID, member.ID); err != nil {
+			t.Fatalf("track member %d: %v", i+1, err)
+		}
+	}
+	launch := input
+	if repointed {
+		launchMember, err := store.Create(beads.Bead{Title: "launch input work"})
+		if err != nil {
+			t.Fatalf("create launch member: %v", err)
+		}
+		launch, err = store.Create(beads.Bead{Title: "launch input convoy", Type: "convoy"})
+		if err != nil {
+			t.Fatalf("create launch convoy: %v", err)
+		}
+		if err := convoy.TrackItemIn(convoy.MemberClasses{Convoy: beadstest.Work(store)}, launch.ID, launchMember.ID); err != nil {
+			t.Fatalf("track launch member: %v", err)
+		}
+	}
+	rootMeta := map[string]string{
+		beadmeta.KindMetadataKey:                beadmeta.KindWorkflow,
+		beadmeta.FormulaContractMetadataKey:     beadmeta.FormulaContractGraphV2,
+		beadmeta.InputConvoyIDMetadataKey:       input.ID,
+		beadmeta.FormulaVarPrefix + "convoy_id": launch.ID,
+		beadmeta.RoutedToMetadataKey:            "rig/worker",
+	}
+	if repointed {
+		rootMeta["gc.build.implementation_convoy_id"] = input.ID
+	}
+	root, err := store.Create(beads.Bead{Title: "build-basic", Metadata: rootMeta})
+	if err != nil {
+		t.Fatalf("create root: %v", err)
+	}
+	step, err := store.Create(beads.Bead{Title: "publish", Metadata: map[string]string{
+		beadmeta.RootBeadIDMetadataKey:        root.ID,
+		beadmeta.ContinuationGroupMetadataKey: "pool-workflow",
+		beadmeta.RoutedToMetadataKey:          "rig/worker",
+	}})
+	if err != nil {
+		t.Fatalf("create publish step: %v", err)
+	}
+	return store, root, input, step
+}
+
+// addClosedDrainStep seeds a closed drain control step of the workflow rooted
+// at rootID that recorded convoyID as the convoy it fanned out, with
+// drainCount as its gc.drain_count — the record every expanded drain stamps
+// on itself and keeps through its close.
+func addClosedDrainStep(t *testing.T, store beads.Store, rootID, convoyID, drainCount string) {
+	t.Helper()
+	drain, err := store.Create(beads.Bead{Title: "drain", Metadata: map[string]string{
+		beadmeta.RootBeadIDMetadataKey:          rootID,
+		beadmeta.DrainParentConvoyIDMetadataKey: convoyID,
+		beadmeta.DrainCountMetadataKey:          drainCount,
+	}})
+	if err != nil {
+		t.Fatalf("create drain step: %v", err)
+	}
+	if err := store.Close(drain.ID); err != nil {
+		t.Fatalf("close drain step: %v", err)
+	}
+}
+
+// TestWorkflowInputDonePendingAfterInputConvoyRepointed reproduces
+// gastownhall/gascity#9325: a build formula's decompose step repoints the
+// root's gc.input_convoy_id onto its implementation convoy while the launch
+// input convoy survives open in gc.var.convoy_id, and the workflow's own
+// drain fanned that implementation convoy out. Once the implementation work
+// is terminal the root still owns an open publish step, so the input check
+// must hold the workflow pending instead of retiring it: the drained
+// members going terminal is the drain's progress, not proof the workflow
+// has nothing left to do. Without the drain record the minimized shape
+// stays complete by design — it is indistinguishable from input poured for
+// already-closed work (#6475) — and every real build root carries the drain.
+func TestWorkflowInputDonePendingAfterInputConvoyRepointed(t *testing.T) {
+	store, root, input, step := seedDrainedInputWorkflow(t, true, 1)
+	addClosedDrainStep(t, store, root.ID, input.ID, "1")
+
+	rootID, done, err := workflowInputCompleteIn(store, step, nil)
+	if err != nil {
+		t.Fatalf("workflowInputDone(%s): %v", step.ID, err)
+	}
+	if done {
+		t.Fatalf("workflowInputDone(%s) = complete for root %s: the root's own drain fanned input convoy %s out into 1 item, so its terminal members are the drain's progress and open step %s still waits; retiring would skip publish/finalize (#9325)", step.ID, rootID, input.ID, step.ID)
 	}
 }

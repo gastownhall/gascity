@@ -559,7 +559,10 @@ and `gc.graphv2_vars.v1` (runtime variable snapshot). Non-batch
 instantiation stamps `gc.formula_hash` (SHA-256 of the raw formula file
 bytes) and `gc.formula_source` on the root; `gc formula version-check
 <bead-id>` compares the stored hash against the on-disk recipe to detect
-formula drift since spawn.
+formula drift since spawn. `gc.input_convoy_id` names the convoy the
+workflow's drain steps fan out, and a step may repoint it to a convoy it
+created; the launch input stays in the reserved `convoy_id` variable
+(`gc.var.convoy_id`), which nothing rewrites.
 
 **`gc.kind` vocabulary.** The compiler and dispatcher reserve these values
 of the `gc.kind` step-metadata key (all hyphenated):

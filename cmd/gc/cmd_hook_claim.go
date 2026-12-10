@@ -2391,7 +2391,10 @@ func hookRetireIfInputSettled(candidate beads.Bead, opts hookClaimOptions, ops h
 // non-terminal but handed off to an assignee outside identityCandidates (no
 // longer ours to wait on); a member that is still unassigned, or still
 // assigned to one of identityCandidates, keeps it pending. A root with no
-// input convoy, or a convoy with no resolvable members, is never complete. For
+// input convoy, or a convoy with no resolvable members, is never complete. A
+// convoy the workflow's own drain fanned out into at least one item is never
+// complete either: those members are the drain's work in progress, not proof
+// the workflow has nothing left to do (workflowRootDrainedConvoy, #9325). For
 // a live graph.v2 root, input that prove proves absent — the convoy itself, or
 // every member it tracks — is purged.
 func workflowInputDone(ctx context.Context, store beads.WorkStore, candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
@@ -2472,6 +2475,14 @@ func workflowInputDoneAcross(ctx context.Context, graph beads.Store, work beads.
 		return workflowStepAssignees(graph, rootID)
 	})
 	if err != nil || !settled {
+		return pending, err
+	}
+	// A convoy this workflow's own drain fanned out into items is its work in
+	// progress, not settled input: the workflow graph (the drain's outcome,
+	// then the steps after it) decides what runs next, not claim-time
+	// retirement (#9325). A failed lookup keeps the candidate, so a store
+	// hiccup can never suppress real work.
+	if drained, err := workflowRootDrainedConvoy(graph, rootID, convoyID); err != nil || drained {
 		return pending, err
 	}
 	return workflowInputVerdict{RootID: rootID, State: workflowInputComplete}, nil
