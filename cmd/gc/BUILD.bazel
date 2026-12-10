@@ -103,6 +103,7 @@ go_library(
         "bd_split_judged_files.go",
         "bd_split_judges.go",
         "bd_subject_route.go",
+        "bd_version_range.go",
         "bd_wisp_tier.go",
         "bd_write_guard.go",
         "bead_format.go",
@@ -1027,6 +1028,7 @@ go_library(
         "@com_github_spf13_pflag//:pflag",
         "@com_github_steveyegge_beads//journalops",
         "@in_gopkg_yaml_v3//:yaml_v3",
+        "@org_golang_x_mod//semver",
         "@org_golang_x_term//:term",
     ] + select({
         "@rules_go//go/platform:aix": [
@@ -1245,6 +1247,7 @@ go_test(
         "bd_split_judged_files_test.go",
         "bd_split_judges_test.go",
         "bd_testscript_test.go",
+        "bd_version_range_test.go",
         "bd_wisp_tier_test.go",
         "bead_event_relic_residence_test.go",
         "bead_format_test.go",

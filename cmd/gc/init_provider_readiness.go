@@ -654,9 +654,15 @@ var initRunDoltConfigGet = func(ctx context.Context, key string) (string, error)
 // initRunVersion runs "<binary> version" and returns the first line.
 // Tests can override this.
 var initRunVersion = func(binary string) (string, error) {
+	return runVersionProbe(binary)
+}
+
+// runVersionProbe runs "<binary> version", with flags after the verb, under
+// the init probes' retry budget and returns the first line of its output.
+func runVersionProbe(binary string, flags ...string) (string, error) {
 	var out []byte
 	err := runInitProbeWithRetry(context.Background(), binary+" version", func(ctx context.Context) error {
-		cmd := initRunVersionCommandContext(ctx, binary, "version")
+		cmd := initRunVersionCommandContext(ctx, binary, append([]string{"version"}, flags...)...)
 		cmd.WaitDelay = initProbeWaitDelay
 		var runErr error
 		out, runErr = cmd.Output()
