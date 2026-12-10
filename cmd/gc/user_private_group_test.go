@@ -1,6 +1,8 @@
 package main
 
 import (
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -149,5 +151,48 @@ func TestParseUserPrivateGroup(t *testing.T) {
 				t.Fatalf("parseUserPrivateGroup(%d) = %d, %v; want %d", tc.uid, got, err, tc.wantGID)
 			}
 		})
+	}
+}
+
+// TestParseAccountID pins the id field rule: decimal digits only, within the
+// 32-bit uid_t/gid_t range. An out-of-range id is an error, never a wrapped
+// or truncated int.
+func TestParseAccountID(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		want  int
+		ok    bool
+	}{
+		{field: "0", want: 0, ok: true},
+		{field: "1000", want: 1000, ok: true},
+		{field: "0065534", want: 65534, ok: true},
+		{field: "2147483647", want: 2147483647, ok: true},
+		{field: "4294967296", ok: false},
+		{field: "18446744073709551616", ok: false},
+		{field: "", ok: false},
+		{field: "-1", ok: false},
+		{field: "+1", ok: false},
+		{field: " 1", ok: false},
+		{field: "1_000", ok: false},
+		{field: "0x10", ok: false},
+	} {
+		got, err := parseAccountID(tc.field)
+		if !tc.ok {
+			if err == nil {
+				t.Errorf("parseAccountID(%q) = %d, want an error", tc.field, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("parseAccountID(%q) = %d, %v; want %d", tc.field, got, err, tc.want)
+		}
+	}
+	// The largest 32-bit id fits int only where int is 64-bit.
+	got, err := parseAccountID("4294967295")
+	if strconv.IntSize == 64 && (err != nil || int64(got) != math.MaxUint32) {
+		t.Errorf("parseAccountID(%q) = %d, %v; want 4294967295", "4294967295", got, err)
+	}
+	if strconv.IntSize == 32 && err == nil {
+		t.Errorf("parseAccountID(%q) = %d, want an error on a 32-bit int", "4294967295", got)
 	}
 }
