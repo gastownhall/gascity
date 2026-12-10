@@ -28,6 +28,11 @@ import (
 // that library (an OSS city can pin any bd), so the notice also names what the
 // pinned bd reports. A rig whose database the pinned bd cannot open at all is
 // left unserved rather than failing the city (bdSchemaUnservedError).
+//
+// The notice covers databases gc did not create and bootstraps by a pinned
+// bd. A bootstrap by an unpinned bd, one found on PATH, that lands ahead of
+// the linked library is refused instead, and an empty database it created is
+// rolled back (bd_bootstrap_schema_gate.go, bdBootstrapSchemaAheadError).
 
 // bdSchemaScope is one bd scope whose database the bd pack's init adopts on a
 // Dolt server: the only kind of database whose migration init used to run on
@@ -467,6 +472,39 @@ func (e *bdSchemaUnservedError) Error() string {
 }
 
 func (e *bdSchemaUnservedError) Unwrap() error { return e.err }
+
+// bdBootstrapSchemaAheadError is a gc-managed scope's fresh bootstrap that a
+// bd nobody pinned left ahead of the schema of the beads library linked into
+// gc. gc's native store could never open such a database, so the init refuses
+// it before anything adopts the store. The bead lifecycle leaves a rig in that
+// state unserved; the city scope and gc rig add fail with it.
+type bdBootstrapSchemaAheadError struct {
+	scope    string
+	database string
+	// bdPath is the bd that bootstrapped the database, empty when gc resolved
+	// none and the provider op ran whichever bd its PATH found; bdVersion is
+	// what it reports about itself, empty when it could not be read.
+	bdPath    string
+	bdVersion string
+	observed  proxyendpoint.Cursors
+	linked    proxyendpoint.Cursors
+}
+
+func (e *bdBootstrapSchemaAheadError) Error() string {
+	var b strings.Builder
+	bd := "the bd on the provider's PATH"
+	if strings.TrimSpace(e.bdPath) != "" {
+		bd = "bd " + e.bdPath
+	}
+	fmt.Fprintf(&b, "refusing the bootstrap of scope %s: %s", e.scope, bd)
+	if v := strings.TrimSpace(e.bdVersion); v != "" {
+		fmt.Fprintf(&b, " (%q)", v)
+	}
+	fmt.Fprintf(&b, ", found on PATH rather than pinned, created database %q at schema %s (main/ignored migration lanes), ahead of %s, the schema of the beads library linked into gc, so gc's native store could never open it",
+		e.database, bdSchemaCursors(e.observed), bdSchemaCursors(e.linked))
+	fmt.Fprintf(&b, ". Pin a bd at schema %s with [workspace.env] BD_BIN in city.toml, or pin this bd there to accept bd-CLI-only access to the store", bdSchemaCursors(e.linked))
+	return b.String()
+}
 
 // scopeReadinessError wraps the failure of a scope's post-init readiness
 // wait. It is a bdSchemaUnservedError when the scope's database reads as not

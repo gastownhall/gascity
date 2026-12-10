@@ -13183,15 +13183,15 @@ func TestVerifyManagedDoltDatabaseExistsAfterInitSkipsLegacyProbeDatabase(t *tes
 
 func TestVerifyManagedDoltDatabaseExistsAfterInitCatalogMatch(t *testing.T) {
 	original := verifyManagedDoltDatabaseExistsAfterInit
-	originalListDatabases := managedDoltListUserDatabasesAfterInit
-	t.Cleanup(func() { managedDoltListUserDatabasesAfterInit = originalListDatabases })
+	originalListDatabases := managedDoltListUserDatabases
+	t.Cleanup(func() { managedDoltListUserDatabases = originalListDatabases })
 
 	cityPath := setupBdContractCityForTest(t)
 	stop := publishRejectingManagedDoltRuntimeForTest(t, cityPath)
 	defer stop()
 
 	called := false
-	managedDoltListUserDatabasesAfterInit = func(port string) ([]string, error) {
+	managedDoltListUserDatabases = func(port string) ([]string, error) {
 		called = true
 		if strings.TrimSpace(port) == "" {
 			t.Fatal("managed Dolt port was empty")
@@ -13209,14 +13209,14 @@ func TestVerifyManagedDoltDatabaseExistsAfterInitCatalogMatch(t *testing.T) {
 
 func TestVerifyManagedDoltDatabaseExistsAfterInitUsesProviderStateWhenPublishedStateIsMissing(t *testing.T) {
 	original := verifyManagedDoltDatabaseExistsAfterInit
-	originalListDatabases := managedDoltListUserDatabasesAfterInit
-	t.Cleanup(func() { managedDoltListUserDatabasesAfterInit = originalListDatabases })
+	originalListDatabases := managedDoltListUserDatabases
+	t.Cleanup(func() { managedDoltListUserDatabases = originalListDatabases })
 
 	cityPath := setupBdContractCityForTest(t)
 	port := writeReachableProviderManagedDoltState(t, cityPath)
 
 	called := false
-	managedDoltListUserDatabasesAfterInit = func(gotPort string) ([]string, error) {
+	managedDoltListUserDatabases = func(gotPort string) ([]string, error) {
 		called = true
 		if gotPort != strconv.Itoa(port) {
 			t.Fatalf("managed Dolt port = %q, want provider-state port %d", gotPort, port)
@@ -13237,14 +13237,14 @@ func TestVerifyManagedDoltDatabaseExistsAfterInitUsesProviderStateWhenPublishedS
 
 func TestVerifyManagedDoltDatabaseExistsAfterInitCatalogMiss(t *testing.T) {
 	original := verifyManagedDoltDatabaseExistsAfterInit
-	originalListDatabases := managedDoltListUserDatabasesAfterInit
-	t.Cleanup(func() { managedDoltListUserDatabasesAfterInit = originalListDatabases })
+	originalListDatabases := managedDoltListUserDatabases
+	t.Cleanup(func() { managedDoltListUserDatabases = originalListDatabases })
 
 	cityPath := setupBdContractCityForTest(t)
 	stop := publishRejectingManagedDoltRuntimeForTest(t, cityPath)
 	defer stop()
 
-	managedDoltListUserDatabasesAfterInit = func(port string) ([]string, error) {
+	managedDoltListUserDatabases = func(port string) ([]string, error) {
 		if strings.TrimSpace(port) == "" {
 			t.Fatal("managed Dolt port was empty")
 		}

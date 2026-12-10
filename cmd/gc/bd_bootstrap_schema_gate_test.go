@@ -1,12 +1,18 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
 	"github.com/gastownhall/gascity/internal/fsys"
 )
 
@@ -128,4 +134,209 @@ func TestBdPackLifecycleEnvCarriesResolvedBdBinary(t *testing.T) {
 			}
 		})
 	}
+}
+
+// bootstrapGateFixture is a city whose own scope inits through a fake bd pack
+// script on a managed Dolt port, with every seam the bootstrap schema gate and
+// the steps after it reach replaced by a recorder.
+type bootstrapGateFixture struct {
+	city     string
+	database string
+	// bdPath is the bd the scope resolves, the stub first on PATH.
+	bdPath string
+	// preexisting lists the database in the catalog before the init.
+	preexisting bool
+	// gap is what the gate's schema read returns.
+	gap      bdSchemaGap
+	gapFound bool
+	gapErr   error
+	// lists counts managed catalog listings; reads counts schema reads.
+	lists, reads, waits, verifies int
+	initRan                       bool
+}
+
+const bootstrapGateStubBdVersion = "99.0.0"
+
+// newBootstrapGateFixture builds the fixture. extraToml is appended to the
+// city's city.toml; publishPort false leaves the managed port unresolvable.
+func newBootstrapGateFixture(t *testing.T, extraToml string, publishPort bool) *bootstrapGateFixture {
+	t.Helper()
+	clearInheritedBeadsEnv(t)
+	resetWorkspaceEnvCache()
+	t.Cleanup(resetWorkspaceEnvCache)
+	f := &bootstrapGateFixture{city: t.TempDir(), database: "hq", gapFound: true}
+	body := "[workspace]\nname = \"demo\"\nprefix = \"gc\"\n" + extraToml
+	if err := os.WriteFile(filepath.Join(f.city, "city.toml"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	beadsDir := filepath.Join(f.city, ".beads")
+	if err := os.MkdirAll(filepath.Join(beadsDir, "hooks"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := contract.EnsureCanonicalMetadata(fsys.OSFS{}, filepath.Join(beadsDir, "metadata.json"), contract.MetadataState{
+		Database:     "dolt",
+		Backend:      "dolt",
+		DoltMode:     "server",
+		DoltDatabase: f.database,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A gc-managed hook that installBeadHooks removes: still present after
+	// init means hook install never ran.
+	if err := os.WriteFile(filepath.Join(beadsDir, "hooks", "on_create"), []byte("#!/bin/sh\n# Installed by gc\n\"$GC_BIN\" event emit\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubDir := t.TempDir()
+	f.bdPath = writeStubBdForTest(t, stubDir, bootstrapGateStubBdVersion)
+	t.Setenv("PATH", stubDir+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin")
+	t.Setenv("BD_BIN", "")
+
+	initMarker := filepath.Join(t.TempDir(), "init-ran")
+	script := filepath.Join(t.TempDir(), "gc-beads-bd")
+	scriptBody := fmt.Sprintf(`#!/bin/sh
+set -eu
+case "$1" in
+  init)
+    : > %q
+    [ -e "$2/.beads/.local_version" ] || printf '%%s\n' "$BD_BIN" > "$2/.beads/.local_version"
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`, initMarker)
+	if err := os.WriteFile(script, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_BEADS", "exec:"+script)
+	t.Setenv("GC_BEADS_SCOPE_ROOT", f.city)
+	if publishPort {
+		stop := publishRejectingManagedDoltRuntimeForTest(t, f.city)
+		t.Cleanup(stop)
+	}
+
+	initRan := func() bool {
+		_, err := os.Stat(initMarker)
+		return err == nil
+	}
+	oldList := managedDoltListUserDatabases
+	managedDoltListUserDatabases = func(string) ([]string, error) {
+		f.lists++
+		if f.preexisting || initRan() {
+			return []string{f.database}, nil
+		}
+		return nil, nil
+	}
+	oldFinalize := finalizeCanonicalBdScopeInitForProvider
+	finalizeCanonicalBdScopeInitForProvider = func(string, string, string, string) error { return nil }
+	oldWait := initAndHookDirWaitForScopeReady
+	initAndHookDirWaitForScopeReady = func(context.Context, string, string, time.Time) error {
+		f.waits++
+		return nil
+	}
+	oldVerify := verifyManagedDoltDatabaseExistsAfterInit
+	verifyManagedDoltDatabaseExistsAfterInit = func(string, string, string) error {
+		f.verifies++
+		return nil
+	}
+	oldDeps := liveBdBootstrapGateDeps
+	liveBdBootstrapGateDeps.read = func(_ string, scope bdSchemaScope) (bdSchemaGap, bool, error) {
+		f.reads++
+		f.initRan = initRan()
+		if !samePath(scope.root, f.city) {
+			t.Errorf("schema read for scope %q, want the city %q", scope.root, f.city)
+		}
+		return f.gap, f.gapFound, f.gapErr
+	}
+	t.Cleanup(func() {
+		managedDoltListUserDatabases = oldList
+		finalizeCanonicalBdScopeInitForProvider = oldFinalize
+		initAndHookDirWaitForScopeReady = oldWait
+		verifyManagedDoltDatabaseExistsAfterInit = oldVerify
+		liveBdBootstrapGateDeps = oldDeps
+	})
+	return f
+}
+
+// setGap makes the gate's schema read report the database at observed.
+func (f *bootstrapGateFixture) setGap(observed proxyendpoint.Cursors) {
+	linked := linkedCursorsForTest()
+	f.gap = bdSchemaGap{
+		scope:    bdSchemaScope{root: f.city},
+		database: f.database,
+		observed: observed,
+		linked:   linked,
+	}
+	f.gapFound = observed != linked
+}
+
+// hookInstallRan reports whether installBeadHooks ran over the scope.
+func (f *bootstrapGateFixture) hookInstallRan() bool {
+	_, err := os.Stat(filepath.Join(f.city, ".beads", "hooks", "on_create"))
+	return os.IsNotExist(err)
+}
+
+// TestInitAndHookDirRefusesUnpinnedBootstrapAheadOfLinkedSchema pins the
+// bootstrap schema gate: when an unpinned bd from PATH bootstraps a database
+// that was not in the managed catalog and leaves it ahead of the linked
+// library's schema on either lane, init refuses with a typed error naming the
+// bd, its version, both schemas and the pin remedy, before the readiness wait,
+// the catalog verify and hook install. A gap read error fails init rather than
+// proceeding as verified, and with no managed port the gate never runs.
+func TestInitAndHookDirRefusesUnpinnedBootstrapAheadOfLinkedSchema(t *testing.T) {
+	linked := linkedCursorsForTest()
+	for _, tc := range []struct {
+		name     string
+		observed proxyendpoint.Cursors
+	}{
+		{"main lane ahead", proxyendpoint.Cursors{Main: linked.Main + 1, Ignored: linked.Ignored}},
+		{"only the ignored lane ahead", proxyendpoint.Cursors{Main: linked.Main, Ignored: linked.Ignored + 1}},
+		{"main behind and ignored ahead", proxyendpoint.Cursors{Main: linked.Main - 1, Ignored: linked.Ignored + 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBootstrapGateFixture(t, "", true)
+			f.setGap(tc.observed)
+
+			err := initAndHookDirResolvingDatabase(f.city, f.city, "gc", nil)
+			var refused *bdBootstrapSchemaAheadError
+			if !errors.As(err, &refused) {
+				t.Fatalf("initAndHookDirResolvingDatabase err = %v, want *bdBootstrapSchemaAheadError", err)
+			}
+			if !f.initRan {
+				t.Fatal("the gate read the schema before the bootstrap ran")
+			}
+			for _, want := range []string{f.bdPath, "bd version " + bootstrapGateStubBdVersion, `"hq"`, bdSchemaCursors(tc.observed), bdSchemaCursors(linked), "[workspace.env] BD_BIN"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("refusal %q does not name %q", err, want)
+				}
+			}
+			if f.waits != 0 || f.verifies != 0 || f.hookInstallRan() {
+				t.Fatalf("after the refusal: readiness waits=%d, catalog verifies=%d, hook install ran=%t; want none", f.waits, f.verifies, f.hookInstallRan())
+			}
+		})
+	}
+
+	t.Run("gap read error", func(t *testing.T) {
+		f := newBootstrapGateFixture(t, "", true)
+		f.gapErr = errors.New("connection refused")
+		err := initAndHookDirResolvingDatabase(f.city, f.city, "gc", nil)
+		if err == nil || !strings.Contains(err.Error(), `verifying the schema of database "hq" that this bootstrap created`) || !strings.Contains(err.Error(), "connection refused") {
+			t.Fatalf("err = %v, want the schema read failure in context", err)
+		}
+		if f.waits != 0 || f.hookInstallRan() {
+			t.Fatalf("init proceeded past an unverified bootstrap: waits=%d hook install ran=%t", f.waits, f.hookInstallRan())
+		}
+	})
+
+	t.Run("managed port unresolvable before init", func(t *testing.T) {
+		f := newBootstrapGateFixture(t, "", false)
+		f.setGap(proxyendpoint.Cursors{Main: linked.Main + 1, Ignored: linked.Ignored})
+		if err := initAndHookDirResolvingDatabase(f.city, f.city, "gc", nil); err != nil {
+			t.Fatalf("initAndHookDirResolvingDatabase: %v", err)
+		}
+		if f.lists != 0 || f.reads != 0 {
+			t.Fatalf("gate ran without a managed port: catalog listings=%d schema reads=%d", f.lists, f.reads)
+		}
+	})
 }

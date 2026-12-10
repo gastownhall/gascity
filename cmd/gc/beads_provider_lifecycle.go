@@ -1100,6 +1100,10 @@ func initAndHookDirResolvingDatabase(cityPath, dir, prefix string, bootStore *ci
 	if err := normalizeCanonicalBdScopeFilesForInit(cityPath, dir, prefix, doltDatabase); err != nil {
 		return err
 	}
+	bootstrap, err := sampleBdBootstrapProvenance(cityPath, dir, doltDatabase)
+	if err != nil {
+		return err
+	}
 	if err := initBeadsForDir(cityPath, dir, prefix, doltDatabase); err != nil {
 		return err
 	}
@@ -1109,10 +1113,19 @@ func initAndHookDirResolvingDatabase(cityPath, dir, prefix string, bootStore *ci
 	if err := ensureGCOwnedProxiedScopeSharedServerOff(cityPath, dir); err != nil {
 		return err
 	}
-	if cityUsesBdStoreContract(cityPath) && currentResolvableManagedDoltPort(cityPath) != "" {
+	managedPort := cityUsesBdStoreContract(cityPath) && currentResolvableManagedDoltPort(cityPath) != ""
+	if managedPort {
 		if err := syncManagedDoltPortMirrors(cityPath); err != nil {
 			return fmt.Errorf("sync managed dolt port mirrors after init: %w", err)
 		}
+	}
+	// A fresh bootstrap by an unpinned bd that landed ahead of the linked
+	// schema is refused here, before the readiness wait, the catalog verify
+	// and hook install adopt the store.
+	if err := bootstrap.check(cityPath, liveBdBootstrapGateDeps); err != nil {
+		return err
+	}
+	if managedPort {
 		if err := initAndHookDirWaitForScopeReady(context.Background(), dir, cityPath, time.Now().Add(10*time.Second)); err != nil {
 			return scopeReadinessError(cityPath, dir, err)
 		}
@@ -1331,7 +1344,7 @@ var verifyManagedDoltDatabaseExistsAfterInit = func(cityPath, dir, dbName string
 		return nil
 	}
 
-	dbs, err := managedDoltListUserDatabasesAfterInit(port)
+	dbs, err := managedDoltListUserDatabases(port)
 	if err != nil {
 		return err
 	}
@@ -1343,7 +1356,10 @@ var verifyManagedDoltDatabaseExistsAfterInit = func(cityPath, dir, dbName string
 	return fmt.Errorf("database %q not found in managed Dolt server catalog after init for scope %s (server-visible: %v); bd init reported success but the database was never created — usually means CREATE DATABASE was swallowed (see gc-beads-bd.sh)", dbName, dir, dbs)
 }
 
-var managedDoltListUserDatabasesAfterInit = func(port string) ([]string, error) {
+// managedDoltListUserDatabases lists the user databases in the catalog of the
+// managed Dolt server on port: the bootstrap schema gate's sample of whether a
+// scope's database exists before its init, and the post-init catalog verify.
+var managedDoltListUserDatabases = func(port string) ([]string, error) {
 	host, user := managedDoltConnectHost(""), "root"
 	// Pooled handle owned by internal/doltpool; do not Close.
 	db, err := managedDoltOpenDB(host, port, user)
