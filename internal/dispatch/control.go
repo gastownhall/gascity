@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/gastownhall/gascity/internal/agent"
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
@@ -987,19 +988,29 @@ func spawnNextAttempt(ctx context.Context, store beads.GraphStore, control beads
 // session already holding the workflow root; left open and unassigned, any
 // fresh pool session can claim it while the root's holder is live. When the
 // root is in progress and held, its assignee is copied onto every eligible
-// step without touching its route, labels, or affinity metadata.
+// step in the holder's lane without touching the step's route, labels, or
+// affinity metadata.
+//
+// The holder's lane is the route it claimed the root under (rootClaimRoute).
+// A step the formula routed to a different lane is never pinned: an assignee
+// is served its work whatever the work's route, so the pin would hand another
+// agent template's step to the holder and hide it from the pool the formula
+// routed it to. A root that records no route, or a step routed nowhere,
+// leaves no lane to disagree with, and the step is pinned.
 //
 // The container is resolved the way attachment resolves it (workflow_id,
 // then gc.root_bead_id, then the control itself); a control self-rooted at its
-// own id has no enclosing workflow to inherit a holder from. When
-// ProcessControl already read the root for this control's gate, that read is
-// reused instead of paying a second store Get; only a gate root naming a
-// different bead falls back to one fresh lookup. Any read miss
-// keeps today's behavior: a root that cannot supply a holder leaves the recipe
-// unchanged and the spawn proceeds unassigned, and a failed lookup is traced
-// (control id, root id, error) so the fallback stays observable instead of
-// vanishing silently. Each pin is traced too, so the inheritance is observable
-// end to end.
+// own id has no enclosing workflow to inherit a holder from. The root is read
+// here, at spawn time, and only when an eligible step exists: the holder is a
+// lease the reconciler clears when its session dies, and a root read earlier
+// in this invocation (a ralph exec check can run for minutes before the next
+// iteration spawns) can name a holder that has since died or handed off. Any
+// read miss keeps today's behavior: a root that cannot supply a holder leaves
+// the recipe unchanged and the spawn proceeds unassigned, and a failed lookup
+// is traced (control id, root id, error) so the fallback stays observable
+// instead of vanishing silently. Each pin, and each step left unpinned because
+// it is routed off the holder's lane, is traced too, so the inheritance is
+// observable end to end.
 func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recipe *formula.Recipe, opts ProcessOptions) {
 	var eligible []*formula.RecipeStep
 	for i := range recipe.Steps {
@@ -1016,23 +1027,14 @@ func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recip
 	if rootID == control.ID {
 		return
 	}
-	// The invocation's gate root is the bead ProcessControl already read for
-	// this control; reuse it when it is this root instead of paying a second
-	// store read. A gate root naming another bead is not this control's root.
-	var root beads.Bead
-	if opts.gateRoot != nil && opts.gateRoot.ID == rootID {
-		root = *opts.gateRoot
-	} else {
-		read, err := store.Get(rootID)
-		if err != nil {
-			// The fallback keeps the recipe unassigned — a root the store cannot
-			// supply never fails the spawn — but the miss is traced so the
-			// fallback stays observable instead of vanishing silently.
-			opts.tracef("spawn-attempt bead=%s root=%s holder lookup failed err=%v (attempt stays unassigned)",
-				control.ID, rootID, err)
-			return
-		}
-		root = read
+	root, err := store.Get(rootID)
+	if err != nil {
+		// The fallback keeps the recipe unassigned — a root the store cannot
+		// supply never fails the spawn — but the miss is traced so the
+		// fallback stays observable instead of vanishing silently.
+		opts.tracef("spawn-attempt bead=%s root=%s holder lookup failed err=%v (attempt stays unassigned)",
+			control.ID, rootID, err)
+		return
 	}
 	if !strings.EqualFold(strings.TrimSpace(root.Status), "in_progress") {
 		return
@@ -1041,11 +1043,42 @@ func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recip
 	if holder == "" {
 		return
 	}
+	lane := rootClaimRoute(root)
 	for _, step := range eligible {
+		routed := strings.TrimSpace(step.Metadata[beadmeta.RoutedToMetadataKey])
+		if !holderLaneServesRoute(lane, routed) {
+			opts.tracef("spawn-attempt bead=%s root=%s holder=%s lane=%s left affine step=%s routed_to=%s unpinned (routed off the holder's lane)",
+				control.ID, rootID, holder, lane, step.ID, routed)
+			continue
+		}
 		step.Assignee = holder
 		opts.tracef("spawn-attempt bead=%s root=%s holder=%s pinned affine step=%s",
 			control.ID, rootID, holder, step.ID)
 	}
+}
+
+// rootClaimRoute returns the route a session claims root under, resolved the
+// way the hook's claim path resolves a candidate's route (hookClaimRoute in
+// cmd/gc): its gc.routed_to, else the gc.run_target of a workflow root that
+// was never expanded, a root-only molecule whose root is itself the work. An
+// expanded root is never claimed by route, so its run target names no lane.
+func rootClaimRoute(root beads.Bead) string {
+	if routed := strings.TrimSpace(root.Metadata[beadmeta.RoutedToMetadataKey]); routed != "" {
+		return routed
+	}
+	if strings.TrimSpace(root.Metadata[beadmeta.KindMetadataKey]) != beadmeta.KindWorkflow ||
+		strings.TrimSpace(root.Metadata[beadmeta.WorkflowExpandedMetadataKey]) == "true" {
+		return ""
+	}
+	return strings.TrimSpace(root.Metadata[beadmeta.RunTargetMetadataKey])
+}
+
+// holderLaneServesRoute reports whether a step routed to routed belongs to the
+// root holder's lane. Routes compare the way the hook compares them
+// (agent.RouteIdentitiesEqual); a blank lane or route has nothing to disagree
+// with.
+func holderLaneServesRoute(lane, routed string) bool {
+	return lane == "" || routed == "" || agent.RouteIdentitiesEqual(routed, lane)
 }
 
 // affineStepEligibleForRootHolder reports whether a routed attempt recipe step
