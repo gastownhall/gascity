@@ -13,12 +13,15 @@ import (
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
-// TestKeylessPoolSessionStartupDeathLoopIsBounded reproduces issue #5442: a
-// pool session with no session_key whose every Start dies during startup must
-// not be retried forever. After defaultMaxWakeAttempts consecutive startup
-// deaths the episode quarantines the identity (doctor-visible) and further
-// reconcile ticks inside the quarantine window issue no further
-// Provider.Start.
+// TestKeylessPoolSessionStartupDeathLoopIsBounded guards the pending-create
+// path of issue #5442's startup-death loop: a pool session with no
+// session_key whose every Start dies during startup is rolled back and
+// recreated each cycle, and each rollback accrues the startup-health episode,
+// so after defaultMaxWakeAttempts consecutive startup deaths the episode
+// quarantines the identity (doctor-visible) and further reconcile ticks
+// inside the quarantine window issue no further Provider.Start. The
+// committed-row loop #5442 reports is pinned by the tests in
+// startup_health_committed_test.go.
 func TestKeylessPoolSessionStartupDeathLoopIsBounded(t *testing.T) {
 	env := newReconcilerTestEnv(t)
 	const placeholderKey = "worker-1"

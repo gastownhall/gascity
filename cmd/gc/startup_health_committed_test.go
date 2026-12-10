@@ -306,6 +306,66 @@ func TestCommittedPoolSessionStartupDeathRecoveryClearsEpisode(t *testing.T) {
 	}
 }
 
+// wakeVerdict is `gc session wake`'s will-not-start verdict on the harness
+// row as it stands, with the worker agent configured.
+func (h *committedStartupDeathHarness) wakeVerdict() string {
+	h.t.Helper()
+	sessFront := sessionFrontDoor(h.env.store)
+	row, err := sessFront.Get(h.beadID)
+	if err != nil {
+		h.t.Fatalf("Get(%s): %v", h.beadID, err)
+	}
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	why, _ := wakeWillNotStart(row, wakeVerdictDeps{cfg: cfg, cityPath: h.env.city, sessFront: sessFront}, h.env.clk.Now())
+	return why
+}
+
+// TestCommittedStartupDeathHoldYieldsToOneOperatorWake kills an episode hold
+// that `gc session wake` cannot release, a wake verdict that reports a start
+// the gate refuses, and a release that outlasts the one launch the wake asked
+// for (#5442 review): after six committed startup deaths the episode holds
+// the row past its lapsed bead quarantine; the wake releases the hold, its
+// verdict reports the start, and the next tick starts the row once. That
+// launch dies, and its PreWake undo restores the wake request, but every tick
+// before the episode's new hold starts nothing, and the verdict reports the
+// hold.
+func TestCommittedStartupDeathHoldYieldsToOneOperatorWake(t *testing.T) {
+	h := newCommittedStartupDeathHarness(t)
+	for n := 1; n <= 6; n++ {
+		h.nextStart(n)
+	}
+	hold := h.episode().StartHoldUntil()
+	h.env.clk.Advance(30 * time.Second)
+	if starts := h.tick(); starts != 0 || !h.env.clk.Now().Before(hold) {
+		t.Fatalf("before the wake: %d start(s) at %v, want the episode's hold %v to hold the row", starts, h.env.clk.Now(), hold)
+	}
+	if _, err := sessionFrontDoor(h.env.store).WakeSession(h.beadID, h.env.clk.Now().UTC(), sessionpkg.WakeOpts{}); err != nil {
+		t.Fatalf("WakeSession(%s): %v", h.beadID, err)
+	}
+	if why := h.wakeVerdict(); why != "" {
+		t.Fatalf("wake verdict %q, want the start the gate makes", why)
+	}
+	if starts := h.tick(); starts != 1 {
+		t.Fatalf("the tick after the wake: %d start(s), want the one launch the wake released (stderr=%s)", starts, h.env.stderr.String())
+	}
+	ep := h.episode()
+	if ep.ConsecutiveCount != 7 {
+		t.Fatalf("episode %+v after the released launch died, want its seventh failure", ep)
+	}
+	if got := h.bead().Metadata["wake_request"]; got != string(sessionpkg.WakeCauseExplicit) {
+		t.Fatalf("wake_request %q after the released launch died, want the request its PreWake undo restores", got)
+	}
+	if why := h.wakeVerdict(); !strings.Contains(why, "startup-health") {
+		t.Fatalf("wake verdict %q after the released launch died, want the episode's hold", why)
+	}
+	hold = ep.StartHoldUntil()
+	for h.env.clk.Advance(30 * time.Second); h.env.clk.Now().Before(hold); h.env.clk.Advance(30 * time.Second) {
+		if starts := h.tick(); starts != 0 {
+			t.Fatalf("%d start(s) at %v, before the episode's hold %v: the restored wake request released it again", starts, h.env.clk.Now(), hold)
+		}
+	}
+}
+
 // TestCommitStartFailureCommittedStartupDeathAccruesEpisode kills a legacy
 // committed start-failure arm that accrues the startup-health episode on
 // anything but a startup death, or that changes its wake-failure accounting:
@@ -444,6 +504,57 @@ func TestV2CommittedStartupDeathEpisodeClearsOnRecovery(t *testing.T) {
 	}
 	if result := check.Run(&doctor.CheckContext{}); result.Status != doctor.StatusOK {
 		t.Fatalf("doctor status %v after recovery, want OK (%#v)", result.Status, result)
+	}
+}
+
+// TestV2OperatorWakeReleasesTheEpisodeHoldForOneLaunch kills a v2 start gate
+// that holds a seat its operator woke, and a release that outlasts the one
+// launch the wake asked for (#5442 review): a seat its episode holds, woken
+// since the episode's last failure, is started; that launch dies during
+// startup, its abandon restores the wake request with the rest of its
+// PreWake and the episode accrues the death, and the seat's next decision
+// holds it until the episode's new hold.
+func TestV2OperatorWakeReleasesTheEpisodeHoldForOneLaunch(t *testing.T) {
+	requested := gatherNow.Add(-time.Minute).Format(time.RFC3339)
+	k := failingLaunch(t, errV2Died, "asleep", "wake_request", string(sessionpkg.WakeCauseExplicit), "wake_requested_at", requested)
+	key := startupHealthEpisodeKey(k.p.World.Census.Rows[k.it.Key].Info, "s-gc-1")
+	if err := sessionFrontDoor(k.cache).SaveStartupHealthEpisode(sessionpkg.StartupHealthEpisode{
+		SessionName: key, ConsecutiveCount: 6, FirstFailureAt: gatherNow.Add(-time.Hour), LastFailureAt: gatherNow.Add(-2 * time.Minute),
+		QuarantinedUntil: gatherNow.Add(3 * time.Minute), BackoffUntil: gatherNow.Add(6 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// decide is the seat's decision on a pass that reads the row and its
+	// episode as they stand, wanting it awake with its runtime gone.
+	decide := func() (intent, time.Time) {
+		t.Helper()
+		w := *k.p.World
+		w.Census = readCensus(t, gatherNow, censusLegs(rowLeg, k.cache))
+		ep, err := sessionFrontDoor(k.cache).LoadStartupHealthEpisode(key)
+		if err != nil {
+			t.Fatalf("LoadStartupHealthEpisode(%s): %v", key, err)
+		}
+		w.Episodes = map[string]sessionpkg.StartupHealthEpisode{key: ep}
+		a := &allocDecision{Snapshot: &selectionSnapshot{Entries: map[rowKey]*selectionEntry{
+			k.it.Key: {Key: k.it.Key, Liveness: livenessGone, Desired: desireWake},
+		}}}
+		return decideRow(&w, a, k.it.Key)
+	}
+	if it, _ := decide(); it.Kind != intentStart {
+		t.Fatalf("the woken seat: decideRow = (%q, %q), want the start the wake released", it.Kind, it.Reason)
+	}
+	if s := k.runKind(); s.Cause != causeDiedDuringStartup {
+		t.Fatalf("settlement %+v, want died-during-startup", s)
+	}
+	if got := k.meta("wake_request"); got != string(sessionpkg.WakeCauseExplicit) {
+		t.Fatalf("wake_request %q after the released launch died, want the request its abandon restores", got)
+	}
+	ep := v2Episode(t, k)
+	if ep.ConsecutiveCount != 7 {
+		t.Fatalf("episode %+v after the released launch died, want its seventh failure", ep)
+	}
+	if it, next := decide(); it.Reason != decideStartEpisode || !next.Equal(ep.StartHoldUntil()) {
+		t.Fatalf("after the released launch died: decideRow = (%q, %q, next %v), want held until the episode's hold %v", it.Kind, it.Reason, next, ep.StartHoldUntil())
 	}
 }
 

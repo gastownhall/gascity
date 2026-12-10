@@ -1,7 +1,7 @@
 # TestDispositionReadRatchet baseline (R7): raw reads of the five disposition keys per production file.
 # The counts may only fall; lower a file's count when it falls.
 cmd/gc/allocator_plan.go 1
-cmd/gc/api_state_wake_refusal.go 2
+cmd/gc/api_state_wake_refusal.go 1
 cmd/gc/build_desired_state_pool_info.go 6
 cmd/gc/cmd_session.go 3
 cmd/gc/compute_awake_bridge.go 3
