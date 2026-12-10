@@ -1780,3 +1780,94 @@ func TestClaudePasteLeadInOnCommandTooLong(t *testing.T) {
 	}
 	assertLeadInPasteDelivery(t, exec, text)
 }
+
+// laneExecutor is a fake tmux executor that answers keyed GC_PROVIDER
+// lookups with provider and accepts every command, recording each call.
+type laneExecutor struct {
+	calls    [][]string
+	provider string
+}
+
+func (e *laneExecutor) execute(args []string) (string, error) {
+	cp := append([]string(nil), args...)
+	e.calls = append(e.calls, cp)
+	if laneSubcommand(cp) == "show-environment" && e.provider != "" {
+		return "GC_PROVIDER=" + e.provider, nil
+	}
+	return "", nil
+}
+
+func (e *laneExecutor) executeCtx(_ context.Context, args []string) (string, error) {
+	return e.execute(args)
+}
+
+// assertPastedDelivery pins a delivery that must arrive as bracketed pastes
+// of staged buffers with no typed send-keys at all (no lead-in line).
+func assertPastedDelivery(t *testing.T, calls [][]string) {
+	t.Helper()
+	if got := laneTypedTexts(t, calls); len(got) != 0 {
+		t.Fatalf("pasted delivery typed %q, want no send-keys", got)
+	}
+	loads, pastes := lanePasteCounts(calls)
+	if loads == 0 || pastes != loads {
+		t.Fatalf("pasted delivery load/paste = %d/%d, want equal and non-zero (subcommands %q)", loads, pastes, tmuxSubcommands(calls))
+	}
+	for _, call := range calls {
+		if laneSubcommand(call) == "paste-buffer" && (!slices.Contains(call, "-p") || !slices.Contains(call, "-d")) {
+			t.Fatalf("paste-buffer call = %q, want bracketed -p -d", call)
+		}
+	}
+}
+
+// TestNonClaudeFamiliesDeliveryUnchanged pins issue #7669's fix scope: only
+// Claude-family panes change delivery shape. Codex keeps its multiline
+// bracketed paste, the 4096-byte paste rule keeps holding for every family,
+// short and unidentified panes keep their typed burst, and copilot keeps its
+// chunked startup pastes. Read-only lookups may differ; the input commands
+// that reach the pane must not, and the lead-in never appears.
+func TestNonClaudeFamiliesDeliveryUnchanged(t *testing.T) {
+	rows := []struct {
+		name     string
+		provider string
+		text     string
+		typed    bool
+	}{
+		{"codex short multiline", "codex", "alpha\nbeta\ngamma\n", false},
+		{"codex 5 KB", "codex", strings.Repeat("x\n", 2500), false},
+		{"opencode 1 KB", "opencode", strings.Repeat("y", 1000), true},
+		{"opencode 5 KB", "opencode", strings.Repeat("z", 5000), false},
+		{"unidentified 900 B", "", strings.Repeat("w", 900), true},
+		{"unidentified 5 KB", "", strings.Repeat("v", 5000), false},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			exec := &laneExecutor{provider: row.provider}
+			tm := NewTmux()
+			tm.exec = exec
+			if err := tm.sendLiteralText(context.Background(), "lane-target", row.text); err != nil {
+				t.Fatalf("sendLiteralText: %v", err)
+			}
+			if row.typed {
+				assertTypedBurstDelivery(t, exec.calls, row.text)
+			} else {
+				assertPastedDelivery(t, exec.calls)
+			}
+		})
+	}
+
+	t.Run("copilot 20 KB startup", func(t *testing.T) {
+		exec := &laneExecutor{provider: "copilot"}
+		tm := NewTmux()
+		tm.exec = exec
+		text := strings.Repeat("c", 20*1024)
+		if err := tm.sendStartupKeysLiteralWithRetry(context.Background(), "%1", text, "copilot", 2*time.Second); err != nil {
+			t.Fatalf("sendStartupKeysLiteralWithRetry: %v", err)
+		}
+		if got := laneTypedTexts(t, exec.calls); len(got) != 0 {
+			t.Fatalf("copilot chunked startup typed %q, want pastes only", got)
+		}
+		if loads, pastes := lanePasteCounts(exec.calls); loads != 2 || pastes != 2 {
+			t.Fatalf("copilot 20 KB startup load/paste = %d/%d, want 2/2 (subcommands %q)", loads, pastes, tmuxSubcommands(exec.calls))
+		}
+	})
+}
