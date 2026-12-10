@@ -4030,6 +4030,24 @@ type ListBodyProviderResponse struct {
 	Total int64 `json:"total"`
 }
 
+// ListBodyPublishTarget defines model for ListBodyPublishTarget.
+type ListBodyPublishTarget struct {
+	// Items The list of items.
+	Items *[]PublishTarget `json:"items"`
+
+	// NextCursor Cursor for the next page of results.
+	NextCursor *string `json:"next_cursor,omitempty"`
+
+	// Partial True when one or more backends failed and the list is incomplete.
+	Partial *bool `json:"partial,omitempty"`
+
+	// PartialErrors Human-readable errors from backends that failed during aggregation.
+	PartialErrors *[]string `json:"partial_errors,omitempty"`
+
+	// Total Total number of items matching the query.
+	Total int64 `json:"total"`
+}
+
 // ListBodyRigPatch defines model for ListBodyRigPatch.
 type ListBodyRigPatch struct {
 	// Items The list of items.
@@ -4943,6 +4961,17 @@ type PublishReceipt struct {
 	MessageID    string             `json:"MessageID"`
 	Metadata     *map[string]string `json:"Metadata,omitempty"`
 	RetryAfter   int64              `json:"RetryAfter"`
+}
+
+// PublishTarget defines model for PublishTarget.
+type PublishTarget struct {
+	BindingID     string          `json:"BindingID"`
+	Conversation  ConversationRef `json:"Conversation"`
+	GroupID       string          `json:"GroupID"`
+	Handle        string          `json:"Handle"`
+	ParticipantID string          `json:"ParticipantID"`
+	Route         string          `json:"Route"`
+	SessionID     string          `json:"SessionID"`
 }
 
 // ReadinessItem defines model for ReadinessItem.
@@ -13203,6 +13232,12 @@ type DeleteV0CityByCityNameExtmsgParticipantsParams struct {
 type PostV0CityByCityNameExtmsgParticipantsParams struct {
 	// XGCRequest Anti-CSRF header required on mutation requests. Any non-empty value is accepted; the header's presence is what the server checks.
 	XGCRequest string `json:"X-GC-Request"`
+}
+
+// GetV0CityByCityNameExtmsgPublishTargetsParams defines parameters for GetV0CityByCityNameExtmsgPublishTargets.
+type GetV0CityByCityNameExtmsgPublishTargetsParams struct {
+	// SessionId Session selector (bead ID, session name or alias) to list publish targets for.
+	SessionId string `form:"session_id" json:"session_id"`
 }
 
 // GetV0CityByCityNameExtmsgTranscriptParams defines parameters for GetV0CityByCityNameExtmsgTranscript.
@@ -26753,6 +26788,9 @@ type ClientInterface interface {
 
 	PostV0CityByCityNameExtmsgParticipants(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgParticipantsParams, body PostV0CityByCityNameExtmsgParticipantsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// GetV0CityByCityNameExtmsgPublishTargets request
+	GetV0CityByCityNameExtmsgPublishTargets(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgPublishTargetsParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// GetV0CityByCityNameExtmsgTranscript request
 	GetV0CityByCityNameExtmsgTranscript(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgTranscriptParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -28105,6 +28143,18 @@ func (c *Client) PostV0CityByCityNameExtmsgParticipantsWithBody(ctx context.Cont
 
 func (c *Client) PostV0CityByCityNameExtmsgParticipants(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgParticipantsParams, body PostV0CityByCityNameExtmsgParticipantsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewPostV0CityByCityNameExtmsgParticipantsRequest(c.Server, cityName, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) GetV0CityByCityNameExtmsgPublishTargets(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgPublishTargetsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetV0CityByCityNameExtmsgPublishTargetsRequest(c.Server, cityName, params)
 	if err != nil {
 		return nil, err
 	}
@@ -33502,6 +33552,58 @@ func NewPostV0CityByCityNameExtmsgParticipantsRequestWithBody(server string, cit
 
 		req.Header.Set("X-GC-Request", headerParam0)
 
+	}
+
+	return req, nil
+}
+
+// NewGetV0CityByCityNameExtmsgPublishTargetsRequest generates requests for GetV0CityByCityNameExtmsgPublishTargets
+func NewGetV0CityByCityNameExtmsgPublishTargetsRequest(server string, cityName string, params *GetV0CityByCityNameExtmsgPublishTargetsParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "cityName", cityName, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v0/city/%s/extmsg/publish-targets", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		queryValues := queryURL.Query()
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "session_id", params.SessionId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		queryURL.RawQuery = queryValues.Encode()
+	}
+
+	req, err := http.NewRequest("GET", queryURL.String(), nil)
+	if err != nil {
+		return nil, err
 	}
 
 	return req, nil
@@ -41473,6 +41575,9 @@ type ClientWithResponsesInterface interface {
 
 	PostV0CityByCityNameExtmsgParticipantsWithResponse(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgParticipantsParams, body PostV0CityByCityNameExtmsgParticipantsJSONRequestBody, reqEditors ...RequestEditorFn) (*PostV0CityByCityNameExtmsgParticipantsResponse, error)
 
+	// GetV0CityByCityNameExtmsgPublishTargetsWithResponse request
+	GetV0CityByCityNameExtmsgPublishTargetsWithResponse(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgPublishTargetsParams, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameExtmsgPublishTargetsResponse, error)
+
 	// GetV0CityByCityNameExtmsgTranscriptWithResponse request
 	GetV0CityByCityNameExtmsgTranscriptWithResponse(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgTranscriptParams, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameExtmsgTranscriptResponse, error)
 
@@ -43444,6 +43549,33 @@ func (r PostV0CityByCityNameExtmsgParticipantsResponse) Status() string {
 
 // StatusCode returns HTTPResponse.StatusCode
 func (r PostV0CityByCityNameExtmsgParticipantsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+type GetV0CityByCityNameExtmsgPublishTargetsResponse struct {
+	Body                      []byte
+	HTTPResponse              *http.Response
+	JSON200                   *ListBodyPublishTarget
+	ApplicationproblemJSON400 *ErrorModel
+	ApplicationproblemJSON404 *ErrorModel
+	ApplicationproblemJSON422 *ErrorModel
+	ApplicationproblemJSON500 *ErrorModel
+	ApplicationproblemJSON503 *ErrorModel
+}
+
+// Status returns HTTPResponse.Status
+func (r GetV0CityByCityNameExtmsgPublishTargetsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetV0CityByCityNameExtmsgPublishTargetsResponse) StatusCode() int {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.StatusCode
 	}
@@ -47324,6 +47456,15 @@ func (c *ClientWithResponses) PostV0CityByCityNameExtmsgParticipantsWithResponse
 		return nil, err
 	}
 	return ParsePostV0CityByCityNameExtmsgParticipantsResponse(rsp)
+}
+
+// GetV0CityByCityNameExtmsgPublishTargetsWithResponse request returning *GetV0CityByCityNameExtmsgPublishTargetsResponse
+func (c *ClientWithResponses) GetV0CityByCityNameExtmsgPublishTargetsWithResponse(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgPublishTargetsParams, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameExtmsgPublishTargetsResponse, error) {
+	rsp, err := c.GetV0CityByCityNameExtmsgPublishTargets(ctx, cityName, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetV0CityByCityNameExtmsgPublishTargetsResponse(rsp)
 }
 
 // GetV0CityByCityNameExtmsgTranscriptWithResponse request returning *GetV0CityByCityNameExtmsgTranscriptResponse
@@ -52146,6 +52287,67 @@ func ParsePostV0CityByCityNameExtmsgParticipantsResponse(rsp *http.Response) (*P
 			return nil, err
 		}
 		response.ApplicationproblemJSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON422 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseGetV0CityByCityNameExtmsgPublishTargetsResponse parses an HTTP response from a GetV0CityByCityNameExtmsgPublishTargetsWithResponse call
+func ParseGetV0CityByCityNameExtmsgPublishTargetsResponse(rsp *http.Response) (*GetV0CityByCityNameExtmsgPublishTargetsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetV0CityByCityNameExtmsgPublishTargetsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest ListBodyPublishTarget
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON400 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
 		var dest ErrorModel

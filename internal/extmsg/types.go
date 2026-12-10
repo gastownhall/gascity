@@ -558,6 +558,7 @@ type BindingService interface {
 	Bind(ctx context.Context, caller Caller, input BindInput) (SessionBindingRecord, error)
 	ResolveByConversation(ctx context.Context, ref ConversationRef) (*SessionBindingRecord, error)
 	ListBySession(ctx context.Context, sessionID string) ([]SessionBindingRecord, error)
+	ListPublishTargets(ctx context.Context, sessionSelector string, resolve SessionSelectorResolver) ([]PublishTarget, error)
 	Touch(ctx context.Context, caller Caller, bindingID string, now time.Time) error
 	Unbind(ctx context.Context, caller Caller, input UnbindInput) ([]SessionBindingRecord, error)
 }
