@@ -4879,7 +4879,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// self-healing cadence and must not surface on the session row (or,
 			// through it, in gc doctor) as a crash-loop quarantine.
 			if hold := startupEpisode.StartHoldUntil(); !hold.IsZero() && clk.Now().Before(hold) {
-				continue // startup-health crash-loop protection (pending-create failures)
+				continue // startup-health crash-loop protection (pending-create failures, committed startup deaths)
 			}
 			// A start is in flight only while its holder lives: one a crashed
 			// controller left between PreWake and its commit is relaunched
