@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -10094,5 +10095,63 @@ func TestCityRuntimeReloadTreatsSuspensionAsLifecycleInput(t *testing.T) {
 		if len(*calls) != step.wantRuns {
 			t.Fatalf("%s: beads lifecycle ran %d time(s), want %d", step.name, len(*calls), step.wantRuns)
 		}
+	}
+}
+
+// Skipping the lifecycle restart must not skip the ownership guard either: a
+// scope-ownership journal that drifted after boot fails an otherwise-unchanged
+// reload before any lifecycle run, and the failure voids the snapshot so the
+// next reload after the journal is removed runs the lifecycle again
+// (issue #8848).
+func TestCityRuntimeReloadSkipStillGuardsScopeOwnershipDrift(t *testing.T) {
+	cityPath := t.TempDir()
+	writeCityRuntimeConfig(t, filepath.Join(cityPath, "city.toml"), "fake")
+	t.Cleanup(func() { clearBeadsReloadLifecycleRecord(cityPath) })
+	bootFileProviderCityForReload(t, cityPath)
+
+	cr := newReloadGateRuntime(t, cityPath)
+	calls := countCityRuntimeStartBeadsLifecycle(t)
+
+	if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
+		t.Fatalf("mkdir .gc: %v", err)
+	}
+	journalPath := filepath.Join(cityPath, ".gc", scopeOwnershipFile)
+	drift := `{"version":1,"scopes":{"rig:ghost":{"scope_path":` + strconv.Quote(filepath.Join(cityPath, "elsewhere")) + `,"lifecycle_owner":"provider","state":"ready"}}}`
+	if err := os.WriteFile(journalPath, []byte(drift), 0o600); err != nil {
+		t.Fatalf("write ownership journal: %v", err)
+	}
+
+	writeReloadDaemonOnlyToml(t, cityPath, "1s")
+	lastProviderName := "fake"
+	reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+	if reply.Outcome != reloadOutcomeFailed || !strings.Contains(reply.Error, "scope ownership journal path drift") {
+		t.Fatalf("reply = %q / %q, want failed with the ownership drift error", reply.Outcome, reply.Error)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("beads lifecycle ran %d time(s); the skip path's ownership guard must refuse before any lifecycle run", len(*calls))
+	}
+
+	// The failed reload left no snapshot, so removing the journal and
+	// reloading runs the lifecycle — and that run re-records, so a third
+	// unchanged reload skips.
+	if err := os.Remove(journalPath); err != nil {
+		t.Fatalf("remove ownership journal: %v", err)
+	}
+	writeReloadDaemonOnlyToml(t, cityPath, "2s")
+	reply = cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("second reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("beads lifecycle ran %d time(s) after the journal was removed; want 1", len(*calls))
+	}
+
+	writeReloadDaemonOnlyToml(t, cityPath, "3s")
+	reply = cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("third reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("beads lifecycle ran %d time(s) after the post-restore unchanged reload; want to stay at 1", len(*calls))
 	}
 }
