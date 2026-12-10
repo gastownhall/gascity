@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -299,6 +300,8 @@ func TestCommitStartFailureCommittedStartupDeathAccruesEpisode(t *testing.T) {
 		accrues bool
 	}{
 		{"startup death", died, true, true},
+		{"capacity refusal wrapping a startup death", &runtime.CapacityError{ExitCode: 75, Err: died}, true, false},
+		{"non-death start error", errors.New("boom"), false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			clk := &clock.Fake{Time: now}
@@ -362,6 +365,27 @@ func TestV2CommittedStartupDeathAccruesAndKeepsTheAbandon(t *testing.T) {
 	}
 	if ep := v2Episode(t, k); ep.ConsecutiveCount != 1 || ep.Kind != sessionpkg.FailureKindOther {
 		t.Fatalf("episode %+v, want one failure accrued", ep)
+	}
+}
+
+// TestV2CommittedNonDeathFailuresDoNotAccrue kills a v2 committed arm that
+// accrues on a failure that is not a startup death: an unpaced capacity
+// refusal wrapping a startup death and a plain start error each keep the
+// abandon's one wake failure and leave no episode.
+func TestV2CommittedNonDeathFailuresDoNotAccrue(t *testing.T) {
+	for name, err := range map[string]error{
+		"capacity refusal wrapping a startup death": &runtime.CapacityError{ExitCode: 75, Err: errV2Died},
+		"non-death start error":                     errors.New("boom"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := failingLaunch(t, err, "asleep", "sleep_reason", "idle", "wake_attempts", "1")
+			if s := k.runKind(); s.Cause != causeStartError || k.meta("wake_attempts") != "2" {
+				t.Fatalf("settlement %+v, attempts %q; want start-error with one wake failure accrued", s, k.meta("wake_attempts"))
+			}
+			if ep := v2Episode(t, k); ep.ConsecutiveCount != 0 {
+				t.Fatalf("episode %+v, want none", ep)
+			}
+		})
 	}
 }
 
