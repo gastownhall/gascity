@@ -500,6 +500,12 @@ type bdBootstrapSchemaAheadError struct {
 	bdVersion string
 	observed  proxyendpoint.Cursors
 	linked    proxyendpoint.Cursors
+	// dropped reports that gc dropped the empty database the bootstrap
+	// created; kept, when not empty, says why gc kept it instead.
+	// witnessErr is a failure to remove the bootstrap witness after a drop.
+	dropped    bool
+	kept       string
+	witnessErr error
 }
 
 func (e *bdBootstrapSchemaAheadError) Error() string {
@@ -514,6 +520,15 @@ func (e *bdBootstrapSchemaAheadError) Error() string {
 	}
 	fmt.Fprintf(&b, ", found on PATH rather than pinned, created database %q at schema %s (main/ignored migration lanes), ahead of %s, the schema of the beads library linked into gc, so gc's native store could never open it",
 		e.database, bdSchemaCursors(e.observed), bdSchemaCursors(e.linked))
+	switch {
+	case e.dropped:
+		fmt.Fprintf(&b, "; gc dropped the empty database %q so the next start bootstraps it again", e.database)
+		if e.witnessErr != nil {
+			fmt.Fprintf(&b, ", but removing the bootstrap witness failed (%v), so remove .beads/.local_version before then", e.witnessErr)
+		}
+	case e.kept != "":
+		fmt.Fprintf(&b, "; gc kept database %q: %s", e.database, e.kept)
+	}
 	fmt.Fprintf(&b, ". Pin a bd at schema %s with [workspace.env] BD_BIN in city.toml, or pin this bd there to accept bd-CLI-only access to the store", bdSchemaCursors(e.linked))
 	return b.String()
 }

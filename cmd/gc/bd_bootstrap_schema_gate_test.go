@@ -150,22 +150,29 @@ type bootstrapGateFixture struct {
 	gap      bdSchemaGap
 	gapFound bool
 	gapErr   error
-	// lists counts managed catalog listings; reads counts schema reads.
+	// issueCount and countErr are what the gate's issue count returns;
+	// dropErr is what its drop returns.
+	issueCount int
+	countErr   error
+	dropErr    error
+	// lists counts managed catalog listings; reads counts schema reads;
+	// drops records each database the gate dropped.
 	lists, reads, waits, verifies int
+	drops                         []string
 	initRan                       bool
 }
 
 const bootstrapGateStubBdVersion = "99.0.0"
 
-// newBootstrapGateFixture builds the fixture. extraToml is appended to the
-// city's city.toml; publishPort false leaves the managed port unresolvable.
-func newBootstrapGateFixture(t *testing.T, extraToml string, publishPort bool) *bootstrapGateFixture {
+// newBootstrapGateFixture builds the fixture; publishPort false leaves the
+// managed port unresolvable.
+func newBootstrapGateFixture(t *testing.T, publishPort bool) *bootstrapGateFixture {
 	t.Helper()
 	clearInheritedBeadsEnv(t)
 	resetWorkspaceEnvCache()
 	t.Cleanup(resetWorkspaceEnvCache)
 	f := &bootstrapGateFixture{city: t.TempDir(), database: "hq", gapFound: true}
-	body := "[workspace]\nname = \"demo\"\nprefix = \"gc\"\n" + extraToml
+	body := "[workspace]\nname = \"demo\"\nprefix = \"gc\"\n"
 	if err := os.WriteFile(filepath.Join(f.city, "city.toml"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -249,6 +256,19 @@ esac
 		}
 		return f.gap, f.gapFound, f.gapErr
 	}
+	liveBdBootstrapGateDeps.countIssues = func(_, database string) (int, error) {
+		if database != f.database {
+			t.Errorf("issue count for database %q, want %q", database, f.database)
+		}
+		return f.issueCount, f.countErr
+	}
+	liveBdBootstrapGateDeps.drop = func(_, database string) error {
+		if f.dropErr != nil {
+			return f.dropErr
+		}
+		f.drops = append(f.drops, database)
+		return nil
+	}
 	t.Cleanup(func() {
 		managedDoltListUserDatabases = oldList
 		finalizeCanonicalBdScopeInitForProvider = oldFinalize
@@ -269,6 +289,12 @@ func (f *bootstrapGateFixture) setGap(observed proxyendpoint.Cursors) {
 		linked:   linked,
 	}
 	f.gapFound = observed != linked
+}
+
+// witnessPath is the scope's bootstrap witness, which the fake init writes
+// when it is absent.
+func (f *bootstrapGateFixture) witnessPath() string {
+	return filepath.Join(f.city, ".beads", ".local_version")
 }
 
 // hookInstallRan reports whether installBeadHooks ran over the scope.
@@ -295,7 +321,7 @@ func TestInitAndHookDirRefusesUnpinnedBootstrapAheadOfLinkedSchema(t *testing.T)
 		{"main behind and ignored ahead", proxyendpoint.Cursors{Main: linked.Main - 1, Ignored: linked.Ignored + 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newBootstrapGateFixture(t, "", true)
+			f := newBootstrapGateFixture(t, true)
 			f.setGap(tc.observed)
 
 			err := initAndHookDirResolvingDatabase(f.city, f.city, "gc", nil)
@@ -318,7 +344,7 @@ func TestInitAndHookDirRefusesUnpinnedBootstrapAheadOfLinkedSchema(t *testing.T)
 	}
 
 	t.Run("gap read error", func(t *testing.T) {
-		f := newBootstrapGateFixture(t, "", true)
+		f := newBootstrapGateFixture(t, true)
 		f.gapErr = errors.New("connection refused")
 		err := initAndHookDirResolvingDatabase(f.city, f.city, "gc", nil)
 		if err == nil || !strings.Contains(err.Error(), `verifying the schema of database "hq" that this bootstrap created`) || !strings.Contains(err.Error(), "connection refused") {
@@ -330,7 +356,7 @@ func TestInitAndHookDirRefusesUnpinnedBootstrapAheadOfLinkedSchema(t *testing.T)
 	})
 
 	t.Run("managed port unresolvable before init", func(t *testing.T) {
-		f := newBootstrapGateFixture(t, "", false)
+		f := newBootstrapGateFixture(t, false)
 		f.setGap(proxyendpoint.Cursors{Main: linked.Main + 1, Ignored: linked.Ignored})
 		if err := initAndHookDirResolvingDatabase(f.city, f.city, "gc", nil); err != nil {
 			t.Fatalf("initAndHookDirResolvingDatabase: %v", err)
@@ -339,4 +365,66 @@ func TestInitAndHookDirRefusesUnpinnedBootstrapAheadOfLinkedSchema(t *testing.T)
 			t.Fatalf("gate ran without a managed port: catalog listings=%d schema reads=%d", f.lists, f.reads)
 		}
 	})
+}
+
+// TestBootstrapSchemaGateRollsBackOnlyAnEmptyDatabaseItCreated pins the
+// refusal's rollback: a refused bootstrap whose database holds no issues is
+// dropped, and the bootstrap witness is removed only when the init wrote it.
+// A database holding an issue, or whose issues cannot be counted, is kept,
+// and the refusal says so.
+func TestBootstrapSchemaGateRollsBackOnlyAnEmptyDatabaseItCreated(t *testing.T) {
+	linked := linkedCursorsForTest()
+	ahead := proxyendpoint.Cursors{Main: linked.Main + 1, Ignored: linked.Ignored}
+	for _, tc := range []struct {
+		name           string
+		witnessExisted bool
+		issueCount     int
+		countErr       error
+		dropErr        error
+		wantDrop       bool
+		wantWitness    bool
+		wantMessage    string
+	}{
+		{name: "empty database it created", wantDrop: true, wantWitness: false, wantMessage: `dropped the empty database "hq"`},
+		{name: "empty database, witness existed before init", witnessExisted: true, wantDrop: true, wantWitness: true, wantMessage: `dropped the empty database "hq"`},
+		{name: "database holding an issue", issueCount: 1, wantWitness: true, wantMessage: `kept database "hq": it holds 1 issues`},
+		{name: "issue count unreadable", countErr: errors.New("table not found: issues"), wantWitness: true, wantMessage: `kept database "hq": counting its issues failed: table not found: issues`},
+		{name: "drop fails", dropErr: errors.New("database is locked"), wantWitness: true, wantMessage: `kept database "hq": dropping it failed: database is locked`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBootstrapGateFixture(t, true)
+			f.setGap(ahead)
+			f.issueCount, f.countErr, f.dropErr = tc.issueCount, tc.countErr, tc.dropErr
+			if tc.witnessExisted {
+				if err := os.WriteFile(f.witnessPath(), []byte("operator\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err := initAndHookDirResolvingDatabase(f.city, f.city, "gc", nil)
+			var refused *bdBootstrapSchemaAheadError
+			if !errors.As(err, &refused) {
+				t.Fatalf("initAndHookDirResolvingDatabase err = %v, want *bdBootstrapSchemaAheadError", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantMessage) {
+				t.Errorf("refusal %q does not say %q", err, tc.wantMessage)
+			}
+			wantDrops := 0
+			if tc.wantDrop {
+				wantDrops = 1
+			}
+			if len(f.drops) != wantDrops || (wantDrops == 1 && f.drops[0] != f.database) {
+				t.Errorf("drops = %q, want %d drop of %q", f.drops, wantDrops, f.database)
+			}
+			_, statErr := os.Stat(f.witnessPath())
+			if gotWitness := statErr == nil; gotWitness != tc.wantWitness {
+				t.Errorf("witness present = %t, want %t", gotWitness, tc.wantWitness)
+			}
+			if tc.witnessExisted {
+				if b, _ := os.ReadFile(f.witnessPath()); string(b) != "operator\n" {
+					t.Errorf("pre-existing witness rewritten: %q", b)
+				}
+			}
+		})
+	}
 }
