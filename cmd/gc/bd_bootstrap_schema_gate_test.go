@@ -428,3 +428,56 @@ func TestBootstrapSchemaGateRollsBackOnlyAnEmptyDatabaseItCreated(t *testing.T) 
 		})
 	}
 }
+
+// TestBootstrapSchemaGateHonorsExplicitPin pins that an operator's pin is
+// consent: a bootstrap by a bd pinned through [workspace.env] BD_BIN, or by
+// an inherited absolute BD_BIN, that lands ahead of the linked library is
+// neither refused nor rolled back, and the bd-schema notice for the database
+// names the pinned bd.
+func TestBootstrapSchemaGateHonorsExplicitPin(t *testing.T) {
+	linked := linkedCursorsForTest()
+	for _, tc := range []struct {
+		name string
+		pin  func(t *testing.T, f *bootstrapGateFixture, pinned string)
+	}{
+		{"workspace.env BD_BIN", func(t *testing.T, f *bootstrapGateFixture, pinned string) {
+			body := "[workspace]\nname = \"demo\"\nprefix = \"gc\"\n\n[workspace.env]\nBD_BIN = " + strconv.Quote(pinned) + "\n"
+			if err := os.WriteFile(filepath.Join(f.city, "city.toml"), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			resetWorkspaceEnvCache()
+		}},
+		{"inherited absolute BD_BIN", func(t *testing.T, _ *bootstrapGateFixture, pinned string) {
+			t.Setenv("BD_BIN", pinned)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBootstrapGateFixture(t, true)
+			f.setGap(proxyendpoint.Cursors{Main: linked.Main + 1, Ignored: linked.Ignored})
+			pinned := writeStubBdForTest(t, t.TempDir(), "98.0.0")
+			tc.pin(t, f, pinned)
+
+			if err := initAndHookDirResolvingDatabase(f.city, f.city, "gc", nil); err != nil {
+				t.Fatalf("initAndHookDirResolvingDatabase with a pinned bd: %v", err)
+			}
+			if len(f.drops) != 0 || f.reads != 0 {
+				t.Fatalf("gate acted on a pinned bootstrap: drops=%q schema reads=%d", f.drops, f.reads)
+			}
+			if f.waits != 1 || !f.hookInstallRan() {
+				t.Fatalf("init stopped short: readiness waits=%d hook install ran=%t", f.waits, f.hookInstallRan())
+			}
+
+			deps := liveBdSchemaDeps
+			deps.read = func(string, bdSchemaScope) (bdSchemaGap, bool, error) { return f.gap, f.gapFound, nil }
+			report := collectBdSchemaReport(newBdSchemaCity(f.city, nil), []bdSchemaScope{{label: "city", root: f.city}}, deps)
+			if len(report.notices) != 1 {
+				t.Fatalf("notices = %q, want one", report.notices)
+			}
+			// An ahead notice names the pinned bd by what it reports about
+			// itself; the PATH bd that bootstrapped reports another version.
+			if !strings.Contains(report.notices[0], `the pinned bd reports "bd version 98.0.0"`) || strings.Contains(report.notices[0], bootstrapGateStubBdVersion) {
+				t.Fatalf("notice %q does not name the pinned bd %q alone (PATH bd %q at %s)", report.notices[0], pinned, f.bdPath, bootstrapGateStubBdVersion)
+			}
+		})
+	}
+}
