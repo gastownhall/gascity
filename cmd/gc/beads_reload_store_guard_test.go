@@ -545,3 +545,95 @@ func TestCityRuntimeReloadKeepsOldConfigWhenCityMetadataLost(t *testing.T) {
 		t.Fatalf("stderr = %q, want a keeping-old-config failure naming metadata.json", stderr.String())
 	}
 }
+
+// bootBdCityForReload runs the production boot bead lifecycle for an
+// established bd-contract city, so reload-gate tests hold a snapshot the test
+// never seeds directly.
+func bootBdCityForReload(t *testing.T, cityPath string) {
+	t.Helper()
+	bootCfg, err := loadCityConfig(cityPath, io.Discard)
+	if err != nil {
+		t.Fatalf("load boot config: %v", err)
+	}
+	resolveRigPaths(cityPath, bootCfg.Rigs)
+	if err := startBeadsLifecycle(cityPath, "test-city", bootCfg, io.Discard); err != nil {
+		t.Fatalf("boot beads lifecycle: %v", err)
+	}
+}
+
+// writeBdCityDaemonOnlyToml rewrites an established bd city's config changing
+// only [daemon], keeping the exec provider and its script untouched.
+func writeBdCityDaemonOnlyToml(t *testing.T, cityPath, shutdownTimeout string) {
+	t.Helper()
+	script := filepath.Join(cityPath, "gc-beads-bd.sh")
+	doc := "[workspace]\nname = \"test-city\"\n\n[beads]\nprovider = \"exec:" + script + "\"\n\n[session]\nprovider = \"fake\"\n\n[daemon]\nshutdown_timeout = \"" + shutdownTimeout + "\"\n"
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(doc), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+}
+
+// Skipping the lifecycle restart must not skip the store guards: on a
+// bd-contract city whose snapshot says nothing changed, a rewritten
+// metadata.json binding still fails the reload before any provider op, and
+// the failure voids the snapshot so the restored binding runs the lifecycle
+// again (issue #8848).
+func TestCityRuntimeReloadSkipStillGuardsBdStoreBinding(t *testing.T) {
+	cityPath, callLog := establishedBdCity(t, "")
+	stubManagedDoltStoreOpeners(t)
+	t.Cleanup(func() {
+		clearBeadsReloadLifecycleRecord(cityPath)
+		bootCityStores.Delete(filepath.Clean(cityPath))
+	})
+	// Boot the hosted binding: a complete storage binding boots without a
+	// provider op, so the boot lifecycle runs to its end against the stub
+	// (the fixture choice TestBootCityStoreIsRecordedByBootNotByRuntimeConstruction
+	// uses for the same reason).
+	if err := os.WriteFile(scopeMetadataJSONPath(cityPath), []byte(hostedMetadata), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bootBdCityForReload(t, cityPath)
+
+	cr := newReloadGateRuntime(t, cityPath)
+	calls := countCityRuntimeStartBeadsLifecycle(t)
+
+	// Rewrite the booted binding to the gci dolt binding, then change only
+	// [daemon].
+	if err := os.WriteFile(scopeMetadataJSONPath(cityPath), []byte(gciMetadata), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeBdCityDaemonOnlyToml(t, cityPath, "2s")
+	lastProviderName := "fake"
+	reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceManual)
+
+	assertNoCityStoreCreated(t, cityPath, callLog, []byte(gciMetadata))
+	if reply.Outcome != reloadOutcomeFailed || !strings.Contains(reply.Error, restartToAdopt) {
+		t.Fatalf("reply = %q / %q, want failed with %q", reply.Outcome, reply.Error, restartToAdopt)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("beads lifecycle ran %d time(s); the skip path's guard must refuse before any lifecycle run", len(*calls))
+	}
+
+	// The failed reload left no snapshot, so restoring the binding and
+	// reloading again runs the lifecycle — and that run re-records, so a
+	// third unchanged reload skips.
+	if err := os.WriteFile(scopeMetadataJSONPath(cityPath), []byte(hostedMetadata), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeBdCityDaemonOnlyToml(t, cityPath, "3s")
+	reply = cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceManual)
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("second reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("beads lifecycle ran %d time(s) after the binding was restored; want 1", len(*calls))
+	}
+
+	writeBdCityDaemonOnlyToml(t, cityPath, "4s")
+	reply = cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceManual)
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("third reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("beads lifecycle ran %d time(s) after the post-restore unchanged reload; want to stay at 1", len(*calls))
+	}
+}
