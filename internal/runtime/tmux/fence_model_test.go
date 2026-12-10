@@ -536,6 +536,9 @@ type fencedScenario struct {
 	// want is an input event the scenario must deliver: proof it reached the
 	// path it names.
 	want string
+	// submitted is the message a simulated Claude pane must submit when it
+	// is not want's text (a long message arrives after the paste lead-in).
+	submitted string
 }
 
 func nudgeOp(text string, immediate bool) func(context.Context, *Provider, runtime.InputFence) error {
@@ -556,7 +559,7 @@ func fencedScenarios() []fencedScenario {
 	return []fencedScenario{
 		{name: "claude short immediate", model: claudeModel(""), run: nudgeOp("run the tests;", true), want: "text:run the tests;"},
 		{name: "claude short wait-idle", model: claudeModel(""), run: nudgeOp("run the tests", false), want: "text:run the tests"},
-		{name: "claude long", model: claudeModel(""), run: nudgeOp(long, true), want: "text:" + long},
+		{name: "claude long", model: claudeModel(""), run: nudgeOp(long, true), want: "text:" + long, submitted: claudePasteLeadIn + long},
 		{name: "claude with a draft to clear", model: claudeModel("stale draft"), run: nudgeOp("hello", true), want: "key:C-k"},
 		{name: "claude copy mode parked", model: func() *fenceModel {
 			m := claudeModel("")()
@@ -817,7 +820,11 @@ func TestFencedInputMatchesUnfencedInputEvents(t *testing.T) {
 			if !slices.Equal(fSubmitted, uSubmitted) || fDraft != uDraft {
 				t.Errorf("fenced pane submitted %q, draft %q; unfenced pane submitted %q, draft %q", fSubmitted, fDraft, uSubmitted, uDraft)
 			}
-			if text, ok := strings.CutPrefix(sc.want, "text:"); ok && !slices.Contains(uSubmitted, text) {
+			text, ok := strings.CutPrefix(sc.want, "text:")
+			if sc.submitted != "" {
+				text, ok = sc.submitted, true
+			}
+			if ok && !slices.Contains(uSubmitted, text) {
 				t.Errorf("unfenced pane submitted %q, want it to include %q", uSubmitted, text)
 			}
 		})
