@@ -340,3 +340,37 @@ func TestClaudePasteLeadInIsOneFixedLine(t *testing.T) {
 		}
 	}
 }
+
+// AC-7: a fenced nudge of a long message to a Claude pane types the lead-in
+// and pastes the body each from inside the fence guard, with no bare input
+// command, and the pane submits the lead-in followed by the body as one turn.
+func TestClaudePasteLeadInFencedNudge(t *testing.T) {
+	text := strings.Repeat("fenced body line; with $HOME and #{x} and 'quotes'\n", 30)
+	if len(text) <= claudePasteThreshold || len(text) > maxSendKeysLiteralLen {
+		t.Fatalf("fixture is %d bytes, want over %d and at most %d", len(text), claudePasteThreshold, maxSendKeysLiteralLen)
+	}
+	m := claudeModel("")()
+	if err := nudgeOp(text, true)(context.Background(), fenceModelProvider(m), testFence); err != nil {
+		t.Fatalf("NudgeFenced: %v", err)
+	}
+	bare, events, buffers := m.snapshot()
+	if len(bare) != 0 {
+		t.Fatalf("input commands ran outside the fence guard: %q", bare)
+	}
+	if buffers != 0 {
+		t.Fatalf("%d tmux buffers left behind", buffers)
+	}
+	var texts []string
+	for _, ev := range events {
+		if s, ok := strings.CutPrefix(ev, "text:"); ok {
+			texts = append(texts, s)
+		}
+	}
+	if want := []string{claudePasteLeadIn, text}; !slices.Equal(texts, want) {
+		t.Fatalf("text reaching the pane = %q\nwant %q", texts, want)
+	}
+	submitted, draft := m.inner.(*fakeClaudePane).state()
+	if want := []string{claudePasteLeadIn + text}; !slices.Equal(submitted, want) || draft != "" {
+		t.Fatalf("pane submitted %q with draft %q, want %q and an empty draft", submitted, draft, want)
+	}
+}
