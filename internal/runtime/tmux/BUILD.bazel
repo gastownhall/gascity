@@ -7,6 +7,7 @@ go_library(
         "agent_slice.go",
         "background_work.go",
         "claude_background_stop.go",
+        "claude_paste.go",
         "codex_background_stop.go",
         "composer_clear.go",
         "cutover.go",

@@ -2668,11 +2668,19 @@ func TestSendKeysLiteralWithRetryUsesPasteBufferForLargeText(t *testing.T) {
 		t.Fatalf("sendKeysLiteralWithRetry() = %v, want nil", err)
 	}
 
-	if len(fe.calls) != 2 {
-		t.Fatalf("tmux calls = %d, want 2: %#v", len(fe.calls), fe.calls)
+	// Resolving whether the pane is Claude-family may query the pane first
+	// (read-only); the delivery itself stays one staged buffer and one
+	// bracketed paste, with no typed send-keys.
+	subs := tmuxSubcommands(fe.calls)
+	loadAt, pasteAt := slices.Index(subs, "load-buffer"), slices.Index(subs, "paste-buffer")
+	if loadAt < 0 || pasteAt != loadAt+1 {
+		t.Fatalf("tmux subcommands = %q, want load-buffer then paste-buffer", subs)
 	}
-	assertTmuxCommand(t, fe.calls[0], "load-buffer")
-	assertTmuxCommand(t, fe.calls[1], "paste-buffer")
+	for i, sub := range subs {
+		if sub == "send-keys" {
+			t.Fatalf("call %d = %v: large text must not be typed", i, fe.calls[i])
+		}
+	}
 }
 
 func TestSendStartupKeysLiteralWithRetryChunksLargeCopilotText(t *testing.T) {

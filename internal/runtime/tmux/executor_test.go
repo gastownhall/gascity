@@ -1556,3 +1556,137 @@ func TestRunPinsCallerServerFromTMUX(t *testing.T) {
 		})
 	}
 }
+
+// laneSubcommand names the tmux subcommand of a recorded call, skipping the
+// global flags runCtxRaw puts first.
+func laneSubcommand(call []string) string {
+	for _, a := range call {
+		if !strings.HasPrefix(a, "-") {
+			return a
+		}
+	}
+	return ""
+}
+
+// laneTypedTexts lists the text of every send-keys -l among calls, read as
+// tmux reads it.
+func laneTypedTexts(t *testing.T, calls [][]string) []string {
+	t.Helper()
+	var texts []string
+	for _, call := range calls {
+		if laneSubcommand(call) != "send-keys" || !slices.Contains(call, "-l") {
+			continue
+		}
+		rest := call[slices.Index(call, "-l")+1:]
+		text, err := runtime.TmuxLiteralText(rest)
+		if err != nil {
+			t.Fatalf("send-keys -l args %q: %v", rest, err)
+		}
+		texts = append(texts, text)
+	}
+	return texts
+}
+
+// captureLoadBufferExecutor records the contents of each load-buffer's file
+// at the moment tmux reads it, wrapping fakeExecutor's recording.
+type captureLoadBufferExecutor struct {
+	fakeExecutor
+	loaded []string
+}
+
+func (c *captureLoadBufferExecutor) executeCtx(ctx context.Context, args []string) (string, error) {
+	if laneSubcommand(args) == "load-buffer" {
+		if data, err := os.ReadFile(args[len(args)-1]); err == nil {
+			c.loaded = append(c.loaded, string(data))
+		}
+	}
+	return c.fakeExecutor.executeCtx(ctx, args)
+}
+
+// assertLeadInPasteDelivery pins the AC-1 shape: one load-buffer of exactly
+// the message bytes, then exactly one send-keys -l carrying only the lead-in
+// line, then one bracketed paste-buffer -p -d, and no send-keys -l carrying
+// any part of the message.
+func assertLeadInPasteDelivery(t *testing.T, calls [][]string, loaded []string, text string) {
+	t.Helper()
+	if len(loaded) != 1 || loaded[0] != text {
+		t.Fatalf("load-buffer file contents = %d files %q, want exactly the %d-byte message", len(loaded), loaded, len(text))
+	}
+	if got := laneTypedTexts(t, calls); !slices.Equal(got, []string{claudePasteLeadIn}) {
+		t.Fatalf("send-keys -l texts = %q, want exactly one lead-in line", got)
+	}
+	subs := tmuxSubcommands(calls)
+	loadAt, pasteAt := slices.Index(subs, "load-buffer"), slices.Index(subs, "paste-buffer")
+	sendAt := slices.Index(subs, "send-keys")
+	if loadAt < 0 || sendAt != loadAt+1 || pasteAt != sendAt+1 {
+		t.Fatalf("tmux subcommands = %q, want load-buffer, send-keys, paste-buffer in order", subs)
+	}
+	for _, call := range calls {
+		if laneSubcommand(call) == "paste-buffer" && (!slices.Contains(call, "-p") || !slices.Contains(call, "-d")) {
+			t.Fatalf("paste-buffer call = %q, want bracketed -p -d", call)
+		}
+	}
+}
+
+// TestClaudeLongLiteralTextIsNotOnlyABracketedPaste is issue #7669: Claude
+// Code 2.1.296 collapses a bracketed paste of 4+ lines or ~800+ characters
+// into a <pasted_content> attachment and tells the model not to act on it
+// unless the user's own words ask. A long message sent to a Claude session
+// must therefore arrive as a typed lead-in line followed by the pasted body,
+// never as nothing but a bracketed paste.
+func TestClaudeLongLiteralTextIsNotOnlyABracketedPaste(t *testing.T) {
+	exec := &captureLoadBufferExecutor{fakeExecutor: fakeExecutor{out: "GC_PROVIDER=claude"}}
+	tm := NewTmux()
+	tm.exec = exec
+
+	text := strings.Repeat("Write these lines exactly to the file, then reply done.\n", maxSendKeysLiteralLen/56+2)
+	if len(text) <= maxSendKeysLiteralLen {
+		t.Fatalf("test text is %d bytes, want over %d", len(text), maxSendKeysLiteralLen)
+	}
+	if err := tm.sendLiteralText(context.Background(), "gc-claude-long", text); err != nil {
+		t.Fatalf("sendLiteralText: %v", err)
+	}
+	assertLeadInPasteDelivery(t, exec.calls, exec.loaded, text)
+}
+
+// TestClaudePasteLeadIn pins how a Claude-family pane's literal delivery is
+// shaped by message size (issue #7669): every message over
+// claudePasteThreshold bytes is delivered as the typed lead-in line plus a
+// bracketed paste of the unchanged body.
+func TestClaudePasteLeadIn(t *testing.T) {
+	rows := []struct {
+		name string
+		text string
+	}{
+		{"801-byte single line", strings.Repeat("a", claudePasteThreshold+1)},
+		{"1 KB multi-line", strings.Repeat("line of text\n", 80)},
+		{"1,200-byte multi-byte UTF-8", strings.Repeat("é", 600)},
+		{"4.6 KB", strings.Repeat("b", 4600)},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			exec := &captureLoadBufferExecutor{fakeExecutor: fakeExecutor{out: "GC_PROVIDER=claude"}}
+			tm := NewTmux()
+			tm.exec = exec
+			if err := tm.sendLiteralText(context.Background(), "gc-claude-pane", row.text); err != nil {
+				t.Fatalf("sendLiteralText: %v", err)
+			}
+			assertLeadInPasteDelivery(t, exec.calls, exec.loaded, row.text)
+		})
+	}
+}
+
+// tmuxSubcommands lists each recorded call's tmux subcommand, skipping the
+// global flags runCtxRaw puts first.
+func tmuxSubcommands(calls [][]string) []string {
+	var subs []string
+	for _, call := range calls {
+		for _, a := range call {
+			if !strings.HasPrefix(a, "-") {
+				subs = append(subs, a)
+				break
+			}
+		}
+	}
+	return subs
+}

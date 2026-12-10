@@ -2840,6 +2840,13 @@ func nextPasteBufferName() string {
 }
 
 func (t *Tmux) sendLiteralText(ctx context.Context, target, text string) error {
+	// Claude Code collapses deliveries over claudePasteThreshold into a
+	// <pasted_content> attachment the model is told not to obey unless the
+	// user's own words ask (issue #7669), so a long Claude-family message is
+	// typed as a lead-in line followed by a bracketed paste of the body.
+	if len(text) > claudePasteThreshold && t.isClaudeTarget(target) {
+		return t.pasteLiteralTextWithLeadIn(ctx, target, text, claudePasteLeadIn)
+	}
 	if len(text) > maxSendKeysLiteralLen || t.pastesMultilineText(target, text) {
 		return t.pasteLiteralText(ctx, target, text)
 	}
@@ -2861,6 +2868,16 @@ func (t *Tmux) pastesMultilineText(target, text string) bool {
 }
 
 func (t *Tmux) pasteLiteralText(ctx context.Context, target, text string) error {
+	return t.pasteLiteralTextWithLeadIn(ctx, target, text, "")
+}
+
+// pasteLiteralTextWithLeadIn pastes text into target as one bracketed
+// paste, typing leadIn first when it is not empty. The body is staged in a
+// buffer before anything is typed, so a failed lead-in send-keys leaves
+// nothing in the pane (the deferred delete-buffer drops the staged body),
+// while a paste that fails after the lead-in was typed is reported as a
+// partial delivery: the pane now holds the lead-in line.
+func (t *Tmux) pasteLiteralTextWithLeadIn(ctx context.Context, target, text, leadIn string) error {
 	tmp, err := os.CreateTemp("", "gc-tmux-paste-*")
 	if err != nil {
 		return fmt.Errorf("creating tmux paste buffer file: %w", err)
@@ -2887,6 +2904,12 @@ func (t *Tmux) pasteLiteralText(ctx context.Context, target, text string) error 
 			_, _ = t.run("delete-buffer", "-b", bufferName)
 		}
 	}()
+
+	if leadIn != "" {
+		if _, err := t.runCtx(ctx, append([]string{"send-keys", "-t", paneTarget(target), "-l"}, runtime.TmuxLiteralArgs(leadIn)...)...); err != nil {
+			return err
+		}
+	}
 
 	// Force bracketed paste so multiline nudges arrive as one paste operation
 	// instead of being interpreted as individual keypresses by provider TUIs.
