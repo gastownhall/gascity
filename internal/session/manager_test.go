@@ -6804,3 +6804,64 @@ func TestManagerCloseStampsUsageCloseMarker(t *testing.T) {
 		t.Errorf("usage_closed_at = %q, want %q", got, closeAt.Format(time.RFC3339Nano))
 	}
 }
+
+// seedSessionRecordedActive stores one open session bead recorded active over
+// sp and returns its manager, the bead id and the runtime name.
+func seedSessionRecordedActive(t *testing.T, sp runtime.Provider) (*Manager, string, string) {
+	t.Helper()
+	store := beads.NewMemStore()
+	mgr := newTestManager(t, store, sp)
+	b, err := store.Create(beads.Bead{Type: BeadType, Labels: []string{LabelSession}, Metadata: map[string]string{
+		"state": string(StateActive), "provider": "claude", "work_dir": "/tmp", "command": "claude --dangerously",
+	}})
+	if err != nil {
+		t.Fatalf("Create bead: %v", err)
+	}
+	sessName := sessionNameFor(b.ID)
+	if err := store.SetMetadata(b.ID, "session_name", sessName); err != nil {
+		t.Fatalf("SetMetadata(session_name): %v", err)
+	}
+	return mgr, b.ID, sessName
+}
+
+// unobservedLivenessProvider cannot vouch for any session: IsRunning reads
+// false and the error-aware liveness read fails with an observation error, as
+// a tmux state cache past its stale TTL does.
+type unobservedLivenessProvider struct {
+	*runtime.Fake
+	observed int
+}
+
+func (p *unobservedLivenessProvider) IsRunning(string) bool { return false }
+
+func (p *unobservedLivenessProvider) ObserveLivenessWithError(name string, _ []string) (runtime.Liveness, error) {
+	p.observed++
+	return runtime.Liveness{}, fmt.Errorf("reading session %s's snapshot: %w", name, runtime.ErrRuntimeUnavailable)
+}
+
+// TestEnrichInfoReportsUnobservedRuntime pins the read-path half of
+// SESSION-RUNTIME-009's rule for the Info projection: a session recorded
+// active whose runtime cannot be observed is downgraded to asleep as today,
+// but Info.Liveness says the runtime could not tell, and the overlay reads no
+// attachment or activity for it.
+func TestEnrichInfoReportsUnobservedRuntime(t *testing.T) {
+	sp := &unobservedLivenessProvider{Fake: runtime.NewFake()}
+	mgr, id, sessName := seedSessionRecordedActive(t, sp)
+
+	info, err := mgr.Get(id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if info.Liveness != LivenessUnobserved {
+		t.Errorf("Liveness = %q, want %q", info.Liveness, LivenessUnobserved)
+	}
+	if info.State != StateAsleep {
+		t.Errorf("State = %q, want %q", info.State, StateAsleep)
+	}
+	if n := sp.CountCalls("IsAttached", sessName); n != 0 {
+		t.Errorf("IsAttached calls = %d, want 0: an unobserved runtime gets no overlay read", n)
+	}
+	if n := sp.CountCalls("GetLastActivity", sessName); n != 0 {
+		t.Errorf("GetLastActivity calls = %d, want 0: an unobserved runtime gets no overlay read", n)
+	}
+}

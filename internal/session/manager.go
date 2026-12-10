@@ -69,6 +69,24 @@ const (
 	StateQuarantined State = "quarantined"
 )
 
+// Liveness classifies what the runtime overlay established about an open
+// session recorded active: running, not_running (an observed absence) or
+// unobserved (the runtime could not tell). The zero value is empty: the
+// session's runtime was not checked (it is not recorded active, it is
+// closed, or no provider observed it), which is never not_running.
+type Liveness string
+
+const (
+	// LivenessRunning means the provider vouches for a live runtime.
+	LivenessRunning Liveness = "running"
+	// LivenessNotRunning means the provider observed the runtime absent.
+	LivenessNotRunning Liveness = "not_running"
+	// LivenessUnobserved means the provider could not tell: an observation
+	// failure, not an observed absence. The state downgrade that accompanies
+	// it is a guess, and consumers must fail closed on it.
+	LivenessUnobserved Liveness = "unobserved"
+)
+
 // BeadType is the bead type for chat sessions.
 const BeadType = "session"
 
@@ -96,9 +114,13 @@ type Info struct {
 	// label). IsSessionBeadOrRepairableInfo reads it to classify repairable
 	// beads without touching the raw bead. Additive, internal-only (absent from
 	// the HTTP wire).
-	Type          string
-	Template      string
-	State         State
+	Type     string
+	Template string
+	State    State
+	// Liveness is the live overlay's classification of the runtime of an
+	// open session recorded active (see the Liveness type). Empty on
+	// persisted infos and on rows the overlay does not classify.
+	Liveness      Liveness
 	Closed        bool
 	Title         string
 	Alias         string
@@ -2559,12 +2581,13 @@ func (m *Manager) infoFromBead(b beads.Bead) Info {
 }
 
 // EnrichInfo applies the live runtime overlay to a persisted Info projection:
-// transport detection, ACP routing, stale-active→asleep downgrade, and
-// attachment/last-active. It is the runtime half of infoFromBead extracted onto
-// an Info parameter, so a caller that already holds a persisted Info (e.g. from
-// Store.ListAll) can enrich it without a second bead read. infoFromBead is now
-// exactly EnrichInfo(infoFromPersistedBead(b)); that refactoring identity, plus
-// the manager's existing Get/List tests, is the oracle.
+// transport detection, ACP routing, stale-active→asleep downgrade (now
+// classified by Info.Liveness), and attachment/last-active. It is the runtime
+// half of infoFromBead extracted onto an Info parameter, so a caller that
+// already holds a persisted Info (e.g. from Store.ListAll) can enrich it
+// without a second bead read. infoFromBead is now exactly
+// EnrichInfo(infoFromPersistedBead(b)); that refactoring identity, plus the
+// manager's existing Get/List tests, is the oracle.
 //
 // It reads only Info fields that mirror the exact bead metadata the raw overlay
 // cracked (via transportForInfo), so it is byte-identical to the raw overlay.
@@ -2577,8 +2600,11 @@ func (m *Manager) EnrichInfo(info Info) Info {
 		_ = m.routeACPIfNeeded(info.Provider, transport, sessName)
 
 		// Surface stale "awake" / "active" beads as dormant immediately.
-		// The controller also heals metadata on the next tick.
+		// The controller also heals metadata on the next tick. A runtime the
+		// provider cannot observe takes the same downgrade, and Liveness
+		// records that the downgrade is a guess, not an observation.
 		if m.sp != nil && info.State == StateActive && !m.sp.IsRunning(sessName) {
+			info.Liveness = unobservedRuntimeLiveness(m.sp, sessName)
 			info.State = StateAsleep
 		}
 	}
@@ -2592,6 +2618,18 @@ func (m *Manager) EnrichInfo(info Info) Info {
 	}
 
 	return info
+}
+
+// unobservedRuntimeLiveness classifies the runtime of a session recorded
+// active whose provider's IsRunning read false, when only the unobserved case
+// is classified: LivenessUnobserved when the error-aware liveness read cannot
+// vouch for the runtime (an error other than ErrSessionNotFound), empty
+// otherwise.
+func unobservedRuntimeLiveness(sp runtime.Provider, sessName string) Liveness {
+	if _, err := runtime.ObserveLivenessWithError(sp, sessName, nil); err != nil && !errors.Is(err, runtime.ErrSessionNotFound) {
+		return LivenessUnobserved
+	}
+	return ""
 }
 
 // EnrichInfos applies EnrichInfo to each element in place and returns the same
