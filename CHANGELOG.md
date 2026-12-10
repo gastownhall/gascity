@@ -1417,6 +1417,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gc no longer opens a plain MySQL session on a bd 1.4 proxy's data port,
+  and the Dolt cleanup reaper keeps bd 1.4's Dolt child (forward-port of
+  #9882).** A bd 1.4 proxy accepts only bd's BDPROXY1 handshake there and
+  marks its `proxy.pid` with `control_proto`. For a marked proxy, the
+  `beads-store` doctor check now reports it as not probed instead of
+  stalling for the probe budget, and the proxied lane's guard tick never
+  re-reads cursors behind a marked record. The reaper now recognises a Dolt child launched from
+  `proxy-child.launch-config.yaml` beside a live bd proxy, as it already did
+  for `config.yaml` and `proxy-child.runtime-config.yaml`.
 - **`gc hook --claim` no longer panics on Windows.** mvdan.cc/sh v3.13.1
   translated the glob `*[![:space:]]*` in the generated work query into a
   regexp with no closing bracket, so the work query's identity loop

@@ -130,6 +130,8 @@ go_test(
         "checks_program_capture_test.go",
         "checks_provider_parity_test.go",
         "checks_proxied_backup_coverage_test.go",
+        "checks_proxied_endpoint_bdproxy1_integration_test.go",
+        "checks_proxied_endpoint_bdproxy1_test.go",
         "checks_proxied_endpoint_test.go",
         "checks_proxied_external_backup_test.go",
         "checks_proxied_provider_test.go",
