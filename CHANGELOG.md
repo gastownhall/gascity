@@ -1430,6 +1430,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of timing out on every retry. The reaper now recognises a Dolt child launched from
   `proxy-child.launch-config.yaml` beside a live bd proxy, as it already did
   for `config.yaml` and `proxy-child.runtime-config.yaml`.
+- **The opt-in proxied native lane declines a bd 1.4 proxy cleanly.** With
+  `GC_BEADS_PROXIED_NATIVE=1`, or inside the `gc storage migrate` window
+  that forces the lane on, a proxy whose `proxy.pid` carries bd 1.4's
+  `control_proto` marker is now declined from the record, before any dial
+  and without a bd verb, with the terminal verdict `data_auth_required`, and
+  reads take the bd front door. The lane used to probe that data port anyway
+  and report the healthy proxy as `backend_unreachable`, a misleading
+  verdict that a long-lived open retried on every pass.
 - **gc's managed Dolt server confines SQL file access on main too (#9902).**
   The `secure_file_priv` hardening that shipped in 1.5.2 is now on main:
   the managed `dolt-config.yaml` (from both gc and the `gc-beads-bd.sh`
