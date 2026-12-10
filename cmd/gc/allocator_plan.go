@@ -105,6 +105,7 @@ func (p *decidePass) demand() {
 	projected, _ := projectControlDispatcherRoutes(p.cfg, collected.UnassignedRouted, collected.UnassignedRoutedRefs)
 	collected.DefaultCounts, collected.DefaultDemand = withoutSuppressedRoutes(collected, projected)
 	collected.UnassignedRouted = projected
+	p.collected = collected
 	p.merged = mergeCollectedDemand(p.cfg, collected)
 	for _, refused := range p.merged.NameRefusals {
 		p.refuseWork(refused.Template, "", rowKey{}, SessionRequest{WorkBeadID: refused.WorkBeadID}, refused.err())
@@ -289,6 +290,7 @@ func (p *decidePass) computePoolDesired() {
 	}
 	mergeNamedSessionDemand(p.poolDesired, p.named.workReady, p.cfg)
 	p.snap.PoolDesired = p.poolDesired
+	p.routedWorkUncounted = routedWorkUncountedGaps(p.cfg, p.collected, p.poolDesired, p.storePartial())
 }
 
 // parkSeats is the pass's park verdicts (parkSeats) over the rows that hold

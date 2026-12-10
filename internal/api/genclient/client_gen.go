@@ -5240,6 +5240,16 @@ type RotatedPayload struct {
 	PriorLastSeq  int64  `json:"prior_last_seq"`
 }
 
+// RoutedWorkUncountedPayload defines model for RoutedWorkUncountedPayload.
+type RoutedWorkUncountedPayload struct {
+	HiddenFromReady  int64   `json:"hidden_from_ready"`
+	OutsideProbeLegs int64   `json:"outside_probe_legs"`
+	SampleBeadId     *string `json:"sample_bead_id,omitempty"`
+	SampleBeadType   *string `json:"sample_bead_type,omitempty"`
+	SampleStoreRef   *string `json:"sample_store_ref,omitempty"`
+	Template         string  `json:"template"`
+}
+
 // Run defines model for Run.
 type Run struct {
 	// Formula Formula name driving the run, when known.
@@ -7877,6 +7887,22 @@ type TypedEventStreamEnvelopeAgentClaimsStalled struct {
 	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
 }
 
+// TypedEventStreamEnvelopeAgentRoutedWorkUncounted defines model for TypedEventStreamEnvelopeAgentRoutedWorkUncounted.
+type TypedEventStreamEnvelopeAgentRoutedWorkUncounted struct {
+	Actor            string                     `json:"actor"`
+	DependsOnStepIds *[]string                  `json:"depends_on_step_ids,omitempty"`
+	Message          *string                    `json:"message,omitempty"`
+	Payload          RoutedWorkUncountedPayload `json:"payload"`
+	RunId            *string                    `json:"run_id,omitempty"`
+	Seq              int64                      `json:"seq"`
+	SessionId        *string                    `json:"session_id,omitempty"`
+	StepId           *string                    `json:"step_id,omitempty"`
+	Subject          *string                    `json:"subject,omitempty"`
+	Ts               time.Time                  `json:"ts"`
+	Type             string                     `json:"type"`
+	Workflow         *WorkflowEventProjection   `json:"workflow,omitempty"`
+}
+
 // TypedEventStreamEnvelopeBackendCredentialResolved defines model for TypedEventStreamEnvelopeBackendCredentialResolved.
 type TypedEventStreamEnvelopeBackendCredentialResolved struct {
 	Actor            string                           `json:"actor"`
@@ -10090,6 +10116,23 @@ type TypedTaggedEventStreamEnvelopeAgentClaimsStalled struct {
 	Ts               time.Time                `json:"ts"`
 	Type             string                   `json:"type"`
 	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
+// TypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted defines model for TypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted.
+type TypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted struct {
+	Actor            string                     `json:"actor"`
+	City             string                     `json:"city"`
+	DependsOnStepIds *[]string                  `json:"depends_on_step_ids,omitempty"`
+	Message          *string                    `json:"message,omitempty"`
+	Payload          RoutedWorkUncountedPayload `json:"payload"`
+	RunId            *string                    `json:"run_id,omitempty"`
+	Seq              int64                      `json:"seq"`
+	SessionId        *string                    `json:"session_id,omitempty"`
+	StepId           *string                    `json:"step_id,omitempty"`
+	Subject          *string                    `json:"subject,omitempty"`
+	Ts               time.Time                  `json:"ts"`
+	Type             string                     `json:"type"`
+	Workflow         *WorkflowEventProjection   `json:"workflow,omitempty"`
 }
 
 // TypedTaggedEventStreamEnvelopeBackendCredentialResolved defines model for TypedTaggedEventStreamEnvelopeBackendCredentialResolved.
@@ -15461,6 +15504,32 @@ func (t *EventPayload) MergeRotatedPayload(v RotatedPayload) error {
 	return err
 }
 
+// AsRoutedWorkUncountedPayload returns the union data inside the EventPayload as a RoutedWorkUncountedPayload
+func (t EventPayload) AsRoutedWorkUncountedPayload() (RoutedWorkUncountedPayload, error) {
+	var body RoutedWorkUncountedPayload
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromRoutedWorkUncountedPayload overwrites any union data inside the EventPayload as the provided RoutedWorkUncountedPayload
+func (t *EventPayload) FromRoutedWorkUncountedPayload(v RoutedWorkUncountedPayload) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeRoutedWorkUncountedPayload performs a merge with any union data inside the EventPayload, using the provided RoutedWorkUncountedPayload
+func (t *EventPayload) MergeRoutedWorkUncountedPayload(v RoutedWorkUncountedPayload) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsSessionClosedPayload returns the union data inside the EventPayload as a SessionClosedPayload
 func (t EventPayload) AsSessionClosedPayload() (SessionClosedPayload, error) {
 	var body SessionClosedPayload
@@ -18170,6 +18239,34 @@ func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeAgentClaimsStalle
 // MergeTypedEventStreamEnvelopeAgentClaimsStalled performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeAgentClaimsStalled
 func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeAgentClaimsStalled(v TypedEventStreamEnvelopeAgentClaimsStalled) error {
 	v.Type = "agent.claims_stalled"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedEventStreamEnvelopeAgentRoutedWorkUncounted returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeAgentRoutedWorkUncounted
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeAgentRoutedWorkUncounted() (TypedEventStreamEnvelopeAgentRoutedWorkUncounted, error) {
+	var body TypedEventStreamEnvelopeAgentRoutedWorkUncounted
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeAgentRoutedWorkUncounted overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeAgentRoutedWorkUncounted
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeAgentRoutedWorkUncounted(v TypedEventStreamEnvelopeAgentRoutedWorkUncounted) error {
+	v.Type = "agent.routed_work_uncounted"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeAgentRoutedWorkUncounted performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeAgentRoutedWorkUncounted
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeAgentRoutedWorkUncounted(v TypedEventStreamEnvelopeAgentRoutedWorkUncounted) error {
+	v.Type = "agent.routed_work_uncounted"
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -22008,6 +22105,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeAgentClaimsResumed()
 	case "agent.claims_stalled":
 		return t.AsTypedEventStreamEnvelopeAgentClaimsStalled()
+	case "agent.routed_work_uncounted":
+		return t.AsTypedEventStreamEnvelopeAgentRoutedWorkUncounted()
 	case "backend.credential_resolved":
 		return t.AsTypedEventStreamEnvelopeBackendCredentialResolved()
 	case "bead.claim_failed":
@@ -22339,6 +22438,34 @@ func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeAgent
 // MergeTypedTaggedEventStreamEnvelopeAgentClaimsStalled performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeAgentClaimsStalled
 func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeAgentClaimsStalled(v TypedTaggedEventStreamEnvelopeAgentClaimsStalled) error {
 	v.Type = "agent.claims_stalled"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted() (TypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted, error) {
+	var body TypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted(v TypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted) error {
+	v.Type = "agent.routed_work_uncounted"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted(v TypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted) error {
+	v.Type = "agent.routed_work_uncounted"
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -26177,6 +26304,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeAgentClaimsResumed()
 	case "agent.claims_stalled":
 		return t.AsTypedTaggedEventStreamEnvelopeAgentClaimsStalled()
+	case "agent.routed_work_uncounted":
+		return t.AsTypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted()
 	case "backend.credential_resolved":
 		return t.AsTypedTaggedEventStreamEnvelopeBackendCredentialResolved()
 	case "bead.claim_failed":

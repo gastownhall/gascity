@@ -78,6 +78,17 @@ type passObserver struct {
 	claimedCut map[string]struct{}
 	// peekHeld is each held row's refusal count at its last peek-held alert.
 	peekHeld map[rowKey]int
+	// uncounted is each standing routed-work gap's last
+	// agent.routed_work_uncounted record, by template
+	// (observeRoutedWorkUncounted).
+	uncounted map[string]recordedUncountedGap
+}
+
+// recordedUncountedGap is a template's routed-work gap as last recorded, and
+// when.
+type recordedUncountedGap struct {
+	gap RoutedWorkUncountedGap
+	at  time.Time
 }
 
 // stopEscalationKey is one row incarnation's stop request.
@@ -282,6 +293,33 @@ func (p *planner) observeWorktreeRefusals(trace []allocTraceRecord) {
 		}
 	}
 	p.obs.worktreeRefused = refused
+}
+
+// observeRoutedWorkUncounted records an agent.routed_work_uncounted event for
+// a gap the pass's decide found when the template's gap first appears or its
+// counts or sample change, and while it stands unchanged, again once a patrol
+// has passed since its last record, as the pass record is emitted. A
+// template whose gap closed is forgotten, so a recurrence records at once.
+// The memory is the planner's, so a restart records each standing gap at
+// once.
+func (p *planner) observeRoutedWorkUncounted(gaps []RoutedWorkUncountedGap, now time.Time) {
+	if p.rec == nil {
+		return
+	}
+	recorded := make(map[string]recordedUncountedGap, len(gaps))
+	var due []RoutedWorkUncountedGap
+	for _, gap := range gaps {
+		if last, seen := p.obs.uncounted[gap.Template]; seen && last.gap == gap && now.Sub(last.at) < p.patrol() {
+			recorded[gap.Template] = last
+			continue
+		}
+		recorded[gap.Template] = recordedUncountedGap{gap: gap, at: now}
+		due = append(due, gap)
+	}
+	p.obs.uncounted = recorded
+	for _, ev := range routedWorkUncountedEvents(due, now) {
+		p.record(ev)
+	}
 }
 
 // escalateStop is D6's stop-outstanding alert for row, whose signaled stop
