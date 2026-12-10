@@ -3830,7 +3830,9 @@ func withResolvedScopeBdBinary(env []string, cityPath, scopeRoot, provider strin
 	if err != nil {
 		return nil, fmt.Errorf("resolving the bd for scope %s: %w", scopeRoot, err)
 	}
-	return overlayEnvEntries(env, map[string]string{"BD_BIN": bdPath}), nil
+	// Only BD_BIN changes: the env is already composed, and re-filtering it
+	// would strip the projected Dolt credentials.
+	return append(removeEnvKey(env, "BD_BIN"), "BD_BIN="+bdPath), nil
 }
 
 // providerLifecycleProcessEnvForScopeInitWithError builds the process env a
