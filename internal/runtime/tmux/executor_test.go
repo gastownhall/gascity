@@ -1986,3 +1986,57 @@ func TestClaudePasteLeadInRetriedAfterTransientLeadInFailure(t *testing.T) {
 		t.Fatalf("accepted lead-in at %d, paste at %d, want the paste after the lead-in", acceptedAt, pasteAt)
 	}
 }
+
+// TestClaudePasteLeadInShape pins the lead-in line's contract: one constant
+// line, at most 200 bytes, starting with an ASCII letter, ending with
+// exactly one LF, no other control characters, and the same bytes for every
+// delivery (it never varies with the message, session or config).
+func TestClaudePasteLeadInShape(t *testing.T) {
+	s := claudePasteLeadIn
+	if len(s) == 0 || len(s) > 200 {
+		t.Fatalf("lead-in is %d bytes, want 1..200", len(s))
+	}
+	if c := s[0]; c < 'A' || (c > 'Z' && c < 'a') || c > 'z' {
+		t.Fatalf("lead-in starts with %q, want an ASCII letter", string(rune(c)))
+	}
+	if !strings.HasSuffix(s, "\n") || strings.HasSuffix(s, "\n\n") {
+		t.Fatalf("lead-in must end with exactly one LF: %q", s)
+	}
+	for _, r := range s[:len(s)-1] {
+		if r < 0x20 || r == 0x7f {
+			t.Fatalf("lead-in holds control character %q", r)
+		}
+	}
+}
+
+// The lead-in is transport, not content: different messages to different
+// panes of the same family must carry byte-identical lead-in lines.
+func TestClaudePasteLeadInConstantAcrossDeliveries(t *testing.T) {
+	first := &captureLoadBufferExecutor{fakeExecutor: fakeExecutor{out: "GC_PROVIDER=claude"}}
+	tmFirst := NewTmuxWithConfig(DefaultConfig())
+	tmFirst.exec = first
+	msgOne := strings.Repeat("first message body\n", 60)
+	if err := tmFirst.sendLiteralText(context.Background(), "gc-one", msgOne); err != nil {
+		t.Fatalf("first delivery: %v", err)
+	}
+
+	second := &captureLoadBufferExecutor{fakeExecutor: fakeExecutor{out: "GC_PROVIDER=claude"}}
+	tmSecond := NewTmuxWithConfig(DefaultConfig())
+	tmSecond.exec = second
+	msgTwo := strings.Repeat("a completely different body ", 40)
+	if err := tmSecond.sendLiteralText(context.Background(), "gc-two", msgTwo); err != nil {
+		t.Fatalf("second delivery: %v", err)
+	}
+
+	gotFirst := first.acceptedTypedTexts(t)
+	gotSecond := second.acceptedTypedTexts(t)
+	if len(gotFirst) != 1 || len(gotSecond) != 1 {
+		t.Fatalf("typed texts = %q and %q, want exactly the lead-in in each", gotFirst, gotSecond)
+	}
+	if gotFirst[0] != gotSecond[0] {
+		t.Fatalf("lead-in differs across deliveries: %q vs %q", gotFirst[0], gotSecond[0])
+	}
+	if gotFirst[0] != claudePasteLeadIn {
+		t.Fatalf("lead-in = %q, want the constant claudePasteLeadIn", gotFirst[0])
+	}
+}
