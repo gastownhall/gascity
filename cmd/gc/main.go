@@ -188,8 +188,10 @@ func runWithRootCommandOptions(args []string, stdout, stderr io.Writer, options 
 
 func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writer, options rootCommandOptions, lifecycle *productMetricsInvocationLifecycle) int {
 	// Whatever this invocation opened for one-shot storage routing closes here,
-	// after the command has run and before the process reports its code.
-	defer func() { _ = closeCLIStorageRoutes() }()
+	// after the command has run and before the process reports its code. A
+	// close that would wait on a local read the deadline abandoned is bounded
+	// (local_read_deadline.go).
+	defer closeCLIStorageRoutesAtExit(stderr)
 
 	prevCityFlag, prevRigFlag := cityFlag, rigFlag
 	prevContextFlag, prevCityURLFlag, prevCityNameFlag := contextFlag, cityURLFlag, cityNameFlag
@@ -1572,7 +1574,7 @@ func openCityStoreAt(cityPath string) (beads.Store, error) {
 // instead of reloading city.toml and every pack include. A nil cfg loads, like
 // openCityStoreAt. Long-lived callers must keep openCityStoreAt.
 func openCityStoreAtWithConfig(cityPath string, cfg *config.City) (beads.Store, error) {
-	return openOneShotStoreAtForCityWithConfig(cityPath, cityPath, cfg)
+	return openOneShotStoreAtForCityWithConfig(context.Background(), cityPath, cityPath, cfg)
 }
 
 func openCityStoreResultAt(cityPath string) (beads.StoreOpenResult, error) {
@@ -1783,7 +1785,7 @@ func openStoreResultAtForCityWithAuthority(storePath, cityPath string, modeOverr
 var openStoreFactoryForCity = beads.OpenStoreAtForCity
 
 func openStoreResultAtForCityWithConfig(storePath, cityPath string, cfg *config.City, modeOverride gate.Mode, haveMode, authoritative, longLived bool, nativeOverride *beads.NativeTransportMode) (beads.StoreOpenResult, error) {
-	return openWorkStoreResultAtForCityScoped(storePath, cityPath, cfg, modeOverride, haveMode, authoritative, longLived, false, nativeOverride)
+	return openWorkStoreResultAtForCityScoped(context.Background(), storePath, cityPath, cfg, modeOverride, haveMode, authoritative, longLived, false, nativeOverride)
 }
 
 // openOneShotStoreAtForCityWithConfig is openStoreAtForCityWithConfig for a
@@ -1802,8 +1804,13 @@ func openStoreResultAtForCityWithConfig(storePath, cityPath string, cfg *config.
 // (openCityStoreAtWithConfig, oneShotRigStoreOpener) and the one-shot convoy
 // store openers (openAllConvoyStoresAt, openConvoyStoreByIDAt) are the only
 // callers.
-func openOneShotStoreAtForCityWithConfig(storePath, cityPath string, cfg *config.City) (beads.Store, error) {
-	result, err := openWorkStoreResultAtForCityScoped(storePath, cityPath, cfg, gate.ModeUnset, false, false, false, true, nil)
+//
+// ctx bounds the store open as far as the beads factory honors it; a caller
+// with no deadline passes context.Background(). The deadline-bounded convoy
+// status leg (local_read_deadline.go) is the one caller that passes a real
+// deadline today.
+func openOneShotStoreAtForCityWithConfig(ctx context.Context, storePath, cityPath string, cfg *config.City) (beads.Store, error) {
+	result, err := openWorkStoreResultAtForCityScoped(ctx, storePath, cityPath, cfg, gate.ModeUnset, false, false, false, true, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1816,8 +1823,11 @@ func openOneShotStoreAtForCityWithConfig(storePath, cityPath string, cfg *config
 // work view (split_strict_seam.go), and unchanged otherwise. A long-lived open
 // is the controller's: it wraps the store in its cache and hands out views at
 // its own accessors, so it gets the raw store here.
-func openWorkStoreResultAtForCityScoped(storePath, cityPath string, cfg *config.City, modeOverride gate.Mode, haveMode, authoritative, longLived, oneShotConfig bool, nativeOverride *beads.NativeTransportMode) (beads.StoreOpenResult, error) {
-	result, err := openStoreResultAtForCityScoped(storePath, cityPath, cfg, modeOverride, haveMode, authoritative, longLived, oneShotConfig, nativeOverride)
+//
+// ctx bounds the open as far as the beads factory honors it (see
+// openOneShotStoreAtForCityWithConfig).
+func openWorkStoreResultAtForCityScoped(ctx context.Context, storePath, cityPath string, cfg *config.City, modeOverride gate.Mode, haveMode, authoritative, longLived, oneShotConfig bool, nativeOverride *beads.NativeTransportMode) (beads.StoreOpenResult, error) {
+	result, err := openStoreResultAtForCityScoped(ctx, storePath, cityPath, cfg, modeOverride, haveMode, authoritative, longLived, oneShotConfig, nativeOverride)
 	if err == nil && !longLived {
 		result.Store = splitStrictWorkView(result.Store)
 	}
@@ -1827,7 +1837,11 @@ func openWorkStoreResultAtForCityScoped(storePath, cityPath string, cfg *config.
 // openStoreResultAtForCityScoped is the shared open body. oneShotConfig
 // reports that cfg is this one-shot invocation's own fresh load, which lets
 // the bd city-scope open reuse it; see openOneShotStoreAtForCityWithConfig.
-func openStoreResultAtForCityScoped(storePath, cityPath string, cfg *config.City, modeOverride gate.Mode, haveMode, authoritative, longLived, oneShotConfig bool, nativeOverride *beads.NativeTransportMode) (beads.StoreOpenResult, error) {
+//
+// ctx reaches the beads store factory (openStoreFactoryForCity) so a
+// deadline-bounded caller's open is bounded as far as the factory honors it;
+// every caller without a deadline passes context.Background().
+func openStoreResultAtForCityScoped(ctx context.Context, storePath, cityPath string, cfg *config.City, modeOverride gate.Mode, haveMode, authoritative, longLived, oneShotConfig bool, nativeOverride *beads.NativeTransportMode) (beads.StoreOpenResult, error) {
 	runtimeCityPath := cityPath
 	if runtimeCityPath == "" {
 		runtimeCityPath = cityForStoreDir(storePath)
@@ -1895,7 +1909,7 @@ func openStoreResultAtForCityScoped(storePath, cityPath string, cfg *config.City
 		}
 		return openBdStoreAtWithConfig(scopeRoot, runtimeCityPath, cfg, nativeTransport)
 	}
-	result, err := openStoreFactoryForCity(context.Background(), beads.StoreOpenOptions{
+	result, err := openStoreFactoryForCity(ctx, beads.StoreOpenOptions{
 		ScopeRoot:                  scopeRoot,
 		CityPath:                   runtimeCityPath,
 		Provider:                   provider,
@@ -1967,7 +1981,10 @@ func openStoreResultAtForCityScoped(storePath, cityPath string, cfg *config.City
 				}
 				return beads.OpenNativeStorage(ctx, scopeRoot, freshEnv)
 			}
-			return beads.OpenNativeDoltStoreAt(context.Background(), scopeRoot, env, beads.WithNativeReopen(reopen))
+			// The open runs under this call's ctx, so a deadline-bounded
+			// caller's native open stops at its deadline. The factory calls
+			// this only during the open, and the store keeps no ctx past it.
+			return beads.OpenNativeDoltStoreAt(ctx, scopeRoot, env, beads.WithNativeReopen(reopen))
 		},
 	})
 	if err != nil {

@@ -1091,7 +1091,7 @@ var openStorageScopeStore = openPhysicalScopeStore
 // transport (storage_maintenance.go).
 func openPhysicalScopeStore(storePath, cityPath string) (beads.Store, error) {
 	cfg, transport := migrationWindowOpen(cityPath)
-	result, err := openStoreResultAtForCityScoped(storePath, cityPath, cfg, gate.ModeUnset, false, false, false, false, transport)
+	result, err := openStoreResultAtForCityScoped(context.Background(), storePath, cityPath, cfg, gate.ModeUnset, false, false, false, false, transport)
 	if err != nil {
 		return nil, err
 	}

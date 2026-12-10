@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -1130,7 +1131,7 @@ func openAllConvoyStoresAt(cityPath string, stderr io.Writer, cmdName string) ([
 	// Each open reuses this invocation's cfg rather than reloading city.toml
 	// and every pack include once per store.
 	stores, err := openConvoyStores(cfg, cityPath, "", func(storeDir string) (beads.Store, error) {
-		return openOneShotStoreAtForCityWithConfig(storeDir, cityPath, cfg)
+		return openOneShotStoreAtForCityWithConfig(context.Background(), storeDir, cityPath, cfg)
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", cmdName, err)                   //nolint:errcheck // best-effort stderr
@@ -1426,22 +1427,42 @@ func openConvoyStoreByID(convoyID string, stderr io.Writer, cmdName string) (bea
 		fmt.Fprintf(stderr, "%s: %v\n", cmdName, err) //nolint:errcheck // best-effort stderr
 		return nil, 1
 	}
-	return openConvoyStoreByIDAt(convoyID, cityPath, stderr, cmdName)
+	return openConvoyStoreByIDAt(context.Background(), nil, convoyID, cityPath, stderr, cmdName)
 }
 
 // openConvoyStoreByIDAt is openConvoyStoreByID with a pre-resolved cityPath,
 // used by routed callers that already resolved the city before dispatching
 // to a fallback or mutation path.
-func openConvoyStoreByIDAt(convoyID, cityPath string, stderr io.Writer, cmdName string) (beads.Store, int) {
+//
+// ctx bounds the store opens: once it is done no further store is opened.
+// phase records each step for a caller that reports a stall; a caller with no
+// deadline passes context.Background() and a nil phase.
+func openConvoyStoreByIDAt(ctx context.Context, phase *localReadPhase, convoyID, cityPath string, stderr io.Writer, cmdName string) (beads.Store, int) {
+	phase.set("loading city config")
 	cfg, prov, err := config.LoadWithIncludes(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"))
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", cmdName, err) //nolint:errcheck // best-effort stderr
 		return nil, 1
 	}
 	emitLoadCityConfigWarnings(stderr, prov)
+	phase.set("locating " + convoyID)
 	// Each probed store reuses this invocation's cfg; see openAllConvoyStoresAt.
 	store, err := resolveConvoyStore(convoyID, cfg, cityPath, func(storeDir string) (beads.Store, error) {
-		return openOneShotStoreAtForCityWithConfig(storeDir, cityPath, cfg)
+		if err := localReadStoreOpening(ctx, phase, storeDir); err != nil {
+			return nil, err
+		}
+		store, err := openOneShotStoreAtForCityWithConfig(ctx, storeDir, cityPath, cfg)
+		if err != nil {
+			return nil, err
+		}
+		if err := localReadStoreOpened(ctx, phase, convoyID); err != nil {
+			// Under the split-strict test gate the store is the gate's work
+			// view, which has no CloseStore: release the store under it.
+			// splitStrictSeam is nil in production, where this is store.
+			opened, _ := storeref.Unview(splitStrictSeam, store)
+			return nil, errors.Join(err, closeBeadStoreHandle(opened))
+		}
+		return store, nil
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", cmdName, err)                   //nolint:errcheck // best-effort stderr
@@ -1591,21 +1612,26 @@ var convoyStatusAPIClient = func(cityPath string) (*api.Client, string) {
 // Emits exactly one route=... log line per exit path (gated on GC_DEBUG).
 func routeConvoyStatus(cityPath, convoyID string, c *api.Client, nilReason string, jsonOut bool, stdout, stderr io.Writer) int {
 	var cr api.CachedRead[api.ConvoyStatusView]
+	// reason is the route reason the local leg runs under, carried into its
+	// timeout diagnostic: nilReason without a client, else the fetch's own.
+	reason := nilReason
 	return routeRead(c, "convoy status", nilReason, stderr,
 		func() error {
 			var err error
 			if cr, err = c.GetConvoy(convoyID); err != nil {
+				reason = api.FallbackReason(c, err)
 				return err
 			}
 			// Graph/workflow convoys return an empty Convoy.ID — force a fallback
 			// so the workflow-aware local path can render it.
 			if cr.Body.Convoy.ID == "" {
-				return fallbackAfterFetch{Reason: "workflow-convoy"}
+				reason = "workflow-convoy"
+				return fallbackAfterFetch{Reason: reason}
 			}
 			return nil
 		},
 		func() int { return renderConvoyStatusFromAPI(cr, jsonOut, stdout, stderr) },
-		func() int { return doConvoyStatusFallback(cityPath, convoyID, jsonOut, stdout, stderr) },
+		func() int { return doConvoyStatusFallback(cityPath, convoyID, reason, jsonOut, stdout, stderr) },
 	)
 }
 
@@ -1627,13 +1653,25 @@ func renderConvoyStatusFromAPI(cr api.CachedRead[api.ConvoyStatusView], jsonOut 
 	return 0
 }
 
-// doConvoyStatusFallback is the direct-bd path for "gc convoy status".
-func doConvoyStatusFallback(cityPath, convoyID string, jsonOut bool, stdout, stderr io.Writer) int {
-	store, code := openConvoyStoreByIDAt(convoyID, cityPath, stderr, "gc convoy status")
-	if store == nil {
+// doConvoyStatusFallback is the direct-bd path for "gc convoy status". Its
+// store resolution and reads run under localReadDeadline; on expiry it fails
+// with a diagnostic naming the stalled phase and the route reason the router
+// fell back with. It renders only after every read has finished, so stdout
+// never holds a partial result.
+func doConvoyStatusFallback(cityPath, convoyID, reason string, jsonOut bool, stdout, stderr io.Writer) int {
+	read, code := runLocalReadWithDeadline("convoy status", reason, stderr, func(ctx context.Context, phase *localReadPhase, stderr io.Writer) (convoyStatusRead, int) {
+		store, code := openConvoyStoreByIDAt(ctx, phase, convoyID, cityPath, stderr, "gc convoy status")
+		if store == nil {
+			return convoyStatusRead{}, code
+		}
+		return readConvoyStatus(ctx, phase, convoyID, store.Get, func(id string) ([]beads.Bead, error) {
+			return listConvoyChildren(store, id, true)
+		}, stderr)
+	})
+	if !read.ok {
 		return code
 	}
-	return doConvoyStatusWithJSON(store, []string{convoyID}, jsonOut, stdout, stderr)
+	return renderConvoyStatus(read, jsonOut, stdout, stderr)
 }
 
 // doConvoyStatus shows detailed status of a convoy and its children.
@@ -1646,30 +1684,61 @@ func doConvoyStatusWithJSON(store beads.Store, args []string, jsonOut bool, stdo
 		fmt.Fprintln(stderr, "gc convoy status: missing convoy ID") //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	id := args[0]
+	read, code := readConvoyStatus(context.Background(), nil, args[0], store.Get, func(id string) ([]beads.Bead, error) {
+		return listConvoyChildren(store, id, true)
+	}, stderr)
+	if !read.ok {
+		return code
+	}
+	return renderConvoyStatus(read, jsonOut, stdout, stderr)
+}
 
-	convoy, err := store.Get(id)
+// convoyStatusRead is what gc convoy status read for one convoy. ok reports a
+// complete read; a failed read has already reported itself on stderr.
+type convoyStatusRead struct {
+	convoy   beads.Bead
+	children []beads.Bead
+	ok       bool
+}
+
+// readConvoyStatus reads convoy id with get and its members with members,
+// reporting a failure on stderr. It records each read in phase and starts no
+// read once ctx is done.
+func readConvoyStatus(ctx context.Context, phase *localReadPhase, id string, get func(id string) (beads.Bead, error), members func(id string) ([]beads.Bead, error), stderr io.Writer) (convoyStatusRead, int) {
+	if err := ctx.Err(); err != nil {
+		fmt.Fprintf(stderr, "gc convoy status: %v\n", err) //nolint:errcheck // best-effort stderr
+		return convoyStatusRead{}, 1
+	}
+	phase.set("reading convoy " + id)
+	convoy, err := get(id)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc convoy status: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
+		return convoyStatusRead{}, 1
 	}
 	if convoy.Type != "convoy" {
 		fmt.Fprintf(stderr, "gc convoy status: bead %s is not a convoy\n", id) //nolint:errcheck // best-effort stderr
-		return 1
+		return convoyStatusRead{}, 1
 	}
-
-	children, err := listConvoyChildren(store, id, true)
+	if err := ctx.Err(); err != nil {
+		fmt.Fprintf(stderr, "gc convoy status: %v\n", err) //nolint:errcheck // best-effort stderr
+		return convoyStatusRead{}, 1
+	}
+	phase.set("listing members of " + id)
+	children, err := members(id)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc convoy status: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
+		return convoyStatusRead{}, 1
 	}
+	return convoyStatusRead{convoy: convoy, children: children, ok: true}, 0
+}
 
-	progress := convoyProgressFromChildren(children)
-
+// renderConvoyStatus writes a completed convoy status read as JSON or text.
+func renderConvoyStatus(read convoyStatusRead, jsonOut bool, stdout, stderr io.Writer) int {
+	progress := convoyProgressFromChildren(read.children)
 	if jsonOut {
-		return writeConvoyStatusJSON(convoy, children, progress, stdout, stderr)
+		return writeConvoyStatusJSON(read.convoy, read.children, progress, stdout, stderr)
 	}
-	writeConvoyStatusText(stdout, convoy, children, progress)
+	writeConvoyStatusText(stdout, read.convoy, read.children, progress)
 	return 0
 }
 

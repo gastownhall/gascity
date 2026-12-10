@@ -312,3 +312,69 @@ esac
 		})
 	}
 }
+
+// molDoWorkReadStepBlock returns the bash block under the do-work step's "Read
+// your assignment" heading, with the convoy variable rendered as cv-1.
+func molDoWorkReadStepBlock(t *testing.T) string {
+	t.Helper()
+	step := formulaStep(t, readFormula(t, "mol-do-work.toml"), "do-work")
+	const marker = "**1. Read your assignment:**"
+	at := strings.Index(step, marker)
+	if at < 0 {
+		t.Fatalf("do-work step has no %q section", marker)
+	}
+	section := step[at:]
+	open := strings.Index(section, "```bash\n")
+	if open < 0 {
+		t.Fatal("read-assignment section has no bash block")
+	}
+	body := section[open+len("```bash\n"):]
+	end := strings.Index(body, "```")
+	if end < 0 {
+		t.Fatal("read-assignment bash block is unterminated")
+	}
+	return strings.ReplaceAll(body[:end], "{{convoy_id}}", "cv-1")
+}
+
+// TestMolDoWorkReadStepStopsOnFailedConvoyStatus pins that the do-work step's
+// first block stops on a failed or timed-out gc convoy status, naming that
+// read, instead of misreading the empty result as a convoy without exactly one
+// tracked member and going on to read a bead.
+func TestMolDoWorkReadStepStopsOnFailedConvoyStatus(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not installed")
+	}
+	scriptPath := filepath.Join(t.TempDir(), "read-step.sh")
+	if err := os.WriteFile(scriptPath, []byte(molDoWorkReadStepBlock(t)), 0o644); err != nil {
+		t.Fatalf("write read-step block: %v", err)
+	}
+	binDir, logPath := fakeGCBin(t, `case "$*" in
+"convoy status cv-1 --json") echo 'gc convoy status: local store read timed out after 1m0s while opening store /city (route=fallback reason=controller-down)' >&2; exit 1 ;;
+"bd show "*) echo '[{"id":"ga-work"}]' ;;
+*) echo "unexpected gc $*" >&2; exit 2 ;;
+esac
+`)
+	if err := os.WriteFile(logPath, nil, 0o644); err != nil {
+		t.Fatalf("create gc log: %v", err)
+	}
+
+	out, runErr := runPackScript(t, scriptPath, binDir, closeStepEnvKeys, nil)
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read gc log: %v", err)
+	}
+	logged := string(data)
+
+	if runErr == nil {
+		t.Fatalf("block exited 0 after gc convoy status failed\noutput:\n%s\ngc calls:\n%s", out, logged)
+	}
+	if !strings.Contains(out, "gc convoy status cv-1") {
+		t.Errorf("diagnostic does not name gc convoy status cv-1:\n%s", out)
+	}
+	if strings.Contains(out, "exactly one tracked member") {
+		t.Errorf("block misread the failed read as a convoy-shape problem:\n%s", out)
+	}
+	if strings.Contains(logged, "gc bd show") {
+		t.Errorf("block read a bead after gc convoy status failed:\n%s", logged)
+	}
+}
