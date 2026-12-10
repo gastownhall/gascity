@@ -179,6 +179,12 @@ func writeManagedDoltConfigFile(path, host, port, dataDir, logLevel string, dolt
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
 	}
+	// Fail closed: no config, and so no server start, without a verified
+	// private directory to confine SQL file access to.
+	secureFileDir, err := prepareManagedDoltSecureFileDir(path, dataDir)
+	if err != nil {
+		return err
+	}
 	waitTimeout := managedDoltWaitTimeoutForConfig(doltConfig, os.Getenv)
 	waitTimeoutLine := ""
 	if waitTimeout > 0 {
@@ -241,7 +247,12 @@ system_variables:
   dolt_stats_gc_enabled: "OFF"
   dolt_stats_memory_only: "ON"
   dolt_stats_paused: "ON"
-%s`, logLevel, port, host, maxConnections, readTimeoutMillis, writeTimeoutMillis, dataDir, autoGCEnabled, archiveLevel, autoGCSysVar, waitTimeoutLine)
+  # Confines LOAD_FILE, LOAD DATA INFILE and SELECT ... INTO OUTFILE/DUMPFILE
+  # to this private directory (Dolt's default "" allows any path the server
+  # can reach). gc never reads or writes files through SQL. Read-only from
+  # SQL, so a config change plus restart is the only way to change it.
+  secure_file_priv: %s
+%s`, logLevel, port, host, maxConnections, readTimeoutMillis, writeTimeoutMillis, dataDir, autoGCEnabled, archiveLevel, autoGCSysVar, managedDoltYAMLString(secureFileDir), waitTimeoutLine)
 	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("write config file: %w", err)
 	}
