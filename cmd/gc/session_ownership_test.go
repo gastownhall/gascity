@@ -13,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
 
 // Ownership veto tests: a pool worker that holds a live claim must never be
@@ -577,4 +578,150 @@ func TestSessionOwnsLiveClaim_StopsAtFoundBead(t *testing.T) {
 			t.Fatalf("rig reads for a claim missing from the city leg: alpha +%d, beta +%d; want alpha only", rigA.count()-aBefore, rigB.count()-bBefore)
 		}
 	})
+}
+
+// Heartbeat-hold keep (#6173): a pool seat an agent heartbeat holds
+// (Disposition.HeartbeatHeld) is kept from its orphaned drain while the live-claim
+// veto's scope applies.
+
+// holdUntil stamps the session's held_until d after the fixture's clock.
+func (f *ownershipFixture) holdUntil(d time.Duration) string {
+	heldUntil := f.env.clk.Now().Add(d).UTC().Format(time.RFC3339)
+	f.env.setSessionMetadata(&f.session, map[string]string{"held_until": heldUntil})
+	return heldUntil
+}
+
+func TestHeartbeatKeepsUndesiredSeatScope(t *testing.T) {
+	now := time.Date(2026, 8, 28, 23, 40, 0, 0, time.UTC)
+	at := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
+	cfg := func() *config.City {
+		return &config.City{Agents: []config.Agent{{Name: ownershipPoolTemplate, MaxActiveSessions: intPtr(4)}}}
+	}
+	for _, c := range []struct {
+		name string
+		meta map[string]string
+		cfg  func() *config.City
+		want bool
+	}{
+		{name: "heartbeat-held pool seat", meta: map[string]string{"held_until": at(45 * time.Minute)}, cfg: cfg, want: true},
+		{name: "user-hold intent", meta: map[string]string{"held_until": at(45 * time.Minute), "sleep_intent": "user-hold"}, cfg: cfg},
+		{name: "wait-hold intent", meta: map[string]string{"held_until": at(45 * time.Minute), "sleep_intent": "wait-hold"}, cfg: cfg},
+		{name: "idle-stop-pending intent", meta: map[string]string{"held_until": at(45 * time.Minute), "sleep_intent": "idle-stop-pending"}, cfg: cfg},
+		{name: "expired hold", meta: map[string]string{"held_until": at(-time.Minute)}, cfg: cfg},
+		{name: "hold beyond the heartbeat horizon", meta: map[string]string{"held_until": at(14 * time.Hour)}, cfg: cfg},
+		{name: "unreadable hold", meta: map[string]string{"held_until": "tomorrow"}, cfg: cfg},
+		{name: "no hold", meta: map[string]string{}, cfg: cfg},
+		{name: "named row", meta: map[string]string{"held_until": at(45 * time.Minute), "configured_named_session": "true"}, cfg: cfg},
+		{name: "non-pool row", meta: map[string]string{"held_until": at(45 * time.Minute), poolManagedMetadataKey: ""}, cfg: cfg},
+		{name: "agent suspended", meta: map[string]string{"held_until": at(45 * time.Minute)}, cfg: func() *config.City {
+			c := cfg()
+			c.Agents[0].Suspended = true
+			return c
+		}},
+		{name: "agent missing", meta: map[string]string{"held_until": at(45 * time.Minute)}, cfg: func() *config.City {
+			return &config.City{Agents: []config.Agent{{Name: "other"}}}
+		}},
+		{name: "nil config", meta: map[string]string{"held_until": at(45 * time.Minute)}, cfg: func() *config.City { return nil }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			meta := map[string]string{"template": ownershipPoolTemplate, "session_name": ownershipWorkerName, "state": "active", poolManagedMetadataKey: "true"}
+			for k, v := range c.meta {
+				if v == "" {
+					delete(meta, k)
+					continue
+				}
+				meta[k] = v
+			}
+			info := sessionInfoFromBead(beads.Bead{ID: "gc-1", Type: "session", Status: "open", Metadata: meta})
+			if got := heartbeatKeepsUndesiredSeat("", c.cfg(), info, suspensionstate.State{}, now); got != c.want {
+				t.Fatalf("heartbeatKeepsUndesiredSeat = %v, want %v (meta %v)", got, c.want, meta)
+			}
+		})
+	}
+}
+
+// heartbeatDeciders are the legacy orphaned-drain deciders of
+// ownershipDeciders: the not-desired live arm's begin.
+func heartbeatDeciders() []ownershipDecider {
+	var out []ownershipDecider
+	for _, d := range ownershipDeciders() {
+		if strings.HasPrefix(d.name, "orphaned drain begin") {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// heartbeatVariants mutate the fixture after the cache was primed. kept
+// reports whether the heartbeat hold must keep the seat from its orphaned
+// drain.
+func heartbeatVariants() []ownershipVariant {
+	return []ownershipVariant{
+		{name: "heartbeat hold +45m", kept: true, apply: func(_ *testing.T, f *ownershipFixture) { f.holdUntil(45 * time.Minute) }},
+	}
+}
+
+func TestHeartbeatHoldKeepsUndesiredPoolSeat(t *testing.T) {
+	for _, decider := range heartbeatDeciders() {
+		for _, variant := range heartbeatVariants() {
+			t.Run(decider.name+"/"+variant.name, func(t *testing.T) {
+				f := newOwnershipFixture(t)
+				f.ageBeyondWakeGrace()
+				variant.apply(t, f)
+				decider.drive(t, f)
+				stopped, why := f.stopObservation(t)
+				if variant.kept && stopped {
+					t.Fatalf("heartbeat-held pool seat was stopped (%s); stdout:\n%s\nstderr:\n%s", why, f.env.stdout.String(), f.env.stderr.String())
+				}
+				if !variant.kept && why != decider.negativeStop {
+					t.Fatalf("stop observation = %q (stopped=%v), want %q: the heartbeat keep must not keep this seat; stdout:\n%s\nstderr:\n%s", why, stopped, decider.negativeStop, f.env.stdout.String(), f.env.stderr.String())
+				}
+			})
+		}
+	}
+}
+
+// TestHeartbeatHoldKeepsUndesiredPoolSeatTraced: the begin's keep is traced
+// kept_open at the orphaned site with the hold it honored.
+func TestHeartbeatHoldKeepsUndesiredPoolSeatTraced(t *testing.T) {
+	f := newOwnershipFixture(t)
+	f.ageBeyondWakeGrace()
+	heldUntil := f.holdUntil(45 * time.Minute)
+	trace := newPoolDesiredStateTestTrace(ownershipPoolTemplate)
+	f.env.reconcileINC003Traced("", trace, f.session)
+	if stopped, why := f.stopObservation(t); stopped {
+		t.Fatalf("heartbeat-held pool seat was stopped (%s); stdout:\n%s", why, f.env.stdout.String())
+	}
+	for _, r := range trace.records {
+		if r.SiteCode == TraceSiteReconcilerOrphaned && r.SessionName == ownershipWorkerName && r.OutcomeCode == TraceOutcomeKeptOpen {
+			if got := r.Fields["heartbeat_held_until"]; got != heldUntil {
+				t.Fatalf("trace heartbeat_held_until = %#v, want %q", got, heldUntil)
+			}
+			return
+		}
+	}
+	t.Fatalf("no %s/%s trace record for %q; records: %+v", TraceSiteReconcilerOrphaned, TraceOutcomeKeptOpen, ownershipWorkerName, trace.records)
+}
+
+// TestHeartbeatHoldKeepsUndesiredPoolSeatUntilHoldEnds: the hold keeps the
+// undesired seat past defaultDrainTimeout.
+func TestHeartbeatHoldKeepsUndesiredPoolSeatUntilHoldEnds(t *testing.T) {
+	f := newOwnershipFixture(t)
+	f.ageBeyondWakeGrace()
+	f.holdUntil(45 * time.Minute)
+	tick := func() {
+		f.env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{f.session}, map[string]int{}, f.dops)
+	}
+	tick()
+	f.env.clk.Time = f.env.clk.Now().Add(defaultDrainTimeout + time.Minute)
+	tick()
+	if !f.env.sp.IsRunning(ownershipWorkerName) {
+		t.Fatalf("heartbeat-held pool seat stopped past defaultDrainTimeout; stdout:\n%s", f.env.stdout.String())
+	}
+	if ds := f.env.dt.get(f.session.ID); ds != nil {
+		t.Fatalf("drain tracked under the heartbeat hold: reason=%q", ds.reason)
+	}
+	if ack, _ := f.env.sp.GetMeta(ownershipWorkerName, "GC_DRAIN_ACK"); ack != "" {
+		t.Fatalf("GC_DRAIN_ACK = %q under the heartbeat hold, want unset", ack)
+	}
 }
