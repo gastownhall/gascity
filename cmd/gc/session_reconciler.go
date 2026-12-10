@@ -2717,6 +2717,30 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 								continue
 							}
 						}
+						// Heartbeat keep (#6173): the same hold that gates the
+						// begin below must also cancel a reconciler-owned
+						// orphaned drain once its ack is published — this
+						// branch runs first on the next tick, so without a lens
+						// here it would stop the held seat the begin gate keeps.
+						// Unlike the claim lens it needs no assigned-work view;
+						// the agent's own drain ack is never reconciler-owned
+						// (orphanedDrainInFlightInfo) and still stops.
+						if providerAlive && orphanedDrainInFlightInfo(infoPostHeal, sp, dt, name) &&
+							heartbeatKeepsUndesiredSeat(cityPath, cfg, infoPostHeal, suspState, clk.Now()) &&
+							cancelOrphanedDrainForLiveClaimInfo(infoPostHeal, sp, dt, name) {
+							_ = dops.clearDrain(name)
+							template := normalizedSessionTemplateInfo(infoPostHeal, cfg)
+							if template == "" {
+								template = infoPostHeal.Template
+							}
+							fmt.Fprintf(stdout, "Canceled drain-acked session '%s' (agent heartbeat hold)\n", name) //nolint:errcheck
+							if trace != nil {
+								trace.RecordDecision(TraceSiteDrainCancel, TraceReasonOrphaned, TraceOutcomeCancel, template, name, traceRecordPayload{
+									"heartbeat_held_until": strings.TrimSpace(infoPostHeal.HeldUntil),
+								})
+							}
+							continue
+						}
 						if providerAlive && hasAssignedWork {
 							if cancelSessionDrainForAssignedWorkInfo(infoPostHeal, sp, dt) ||
 								cancelRecoveredDrainForAssignedWorkInfo(infoPostHeal, sp, name) {

@@ -624,3 +624,65 @@ func TestHeartbeatKeepsUndesiredSeatScope(t *testing.T) {
 		}
 	}
 }
+
+// TestHeartbeatHoldKeepsUndesiredPoolSeat (#6173): a heartbeat hold holds an
+// undesired pool seat open across every orphaned-drain decider — the begin, a
+// tracked in-flight drain, and one whose reconciler ack is already published
+// (canceled, not stop-pending) — while the agent's own drain ack still stops
+// it: that is the agent's intent, not a reconciler verdict to undo.
+func TestHeartbeatHoldKeepsUndesiredPoolSeat(t *testing.T) {
+	notDesired := func(f *ownershipFixture) {
+		f.env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{f.session}, map[string]int{}, f.dops)
+	}
+	holdHeartbeat := func(t *testing.T, f *ownershipFixture) {
+		t.Helper()
+		f.env.setSessionMetadata(&f.session, map[string]string{
+			"held_until": f.env.clk.Now().Add(45 * time.Minute).UTC().Format(time.RFC3339),
+		})
+	}
+	t.Run("begin kept", func(t *testing.T) {
+		f := newOwnershipFixture(t)
+		holdHeartbeat(t, f)
+		f.ageBeyondWakeGrace()
+		notDesired(f)
+		if stopped, why := f.stopObservation(t); stopped {
+			t.Fatalf("heartbeat-held seat stopped at the begin (%s); stdout:\n%s\nstderr:\n%s", why, f.env.stdout.String(), f.env.stderr.String())
+		}
+	})
+	t.Run("tracked in-flight drain canceled", func(t *testing.T) {
+		f := newOwnershipFixture(t)
+		f.beginInFlightOrphanedDrain(t, "orphaned", false)
+		holdHeartbeat(t, f)
+		notDesired(f)
+		if stopped, why := f.stopObservation(t); stopped {
+			t.Fatalf("in-flight orphaned drain not canceled under a hold (%s); stdout:\n%s\nstderr:\n%s", why, f.env.stdout.String(), f.env.stderr.String())
+		}
+		if ds := f.env.dt.get(f.session.ID); ds != nil {
+			t.Fatalf("tracked orphaned drain survived the tick: %+v", ds)
+		}
+	})
+	t.Run("reconciler ack published: canceled, not stop-pending", func(t *testing.T) {
+		f := newOwnershipFixture(t)
+		f.beginInFlightOrphanedDrain(t, "orphaned", true)
+		holdHeartbeat(t, f)
+		notDesired(f)
+		if stopped, why := f.stopObservation(t); stopped {
+			t.Fatalf("acked orphaned drain not canceled under a hold (%s); stdout:\n%s\nstderr:\n%s", why, f.env.stdout.String(), f.env.stderr.String())
+		}
+		if ack, _ := f.env.sp.GetMeta(ownershipWorkerName, "GC_DRAIN_ACK"); ack != "" {
+			t.Fatalf("reconciler drain ack survived the tick: %q", ack)
+		}
+	})
+	t.Run("agent-sourced ack still stops", func(t *testing.T) {
+		f := newOwnershipFixture(t)
+		holdHeartbeat(t, f)
+		if err := f.dops.setDrainAck(ownershipWorkerName); err != nil {
+			t.Fatalf("setDrainAck: %v", err)
+		}
+		notDesired(f)
+		stopped, why := f.stopObservation(t)
+		if !stopped || why != "stop-pending" {
+			t.Fatalf("agent-sourced ack under a hold: stopped=%v why=%q, want stop-pending; stdout:\n%s\nstderr:\n%s", stopped, why, f.env.stdout.String(), f.env.stderr.String())
+		}
+	})
+}
