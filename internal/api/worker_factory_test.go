@@ -674,6 +674,42 @@ func assertOneUnhonoredPinWarning(t *testing.T, logText, sessionID, wantCause st
 	}
 }
 
+func assertNoUnhonoredPinWarning(t *testing.T, logText, sessionID string) {
+	t.Helper()
+	if lines := unhonoredPinWarnings(logText, sessionID); len(lines) != 0 {
+		t.Fatalf("got unexpected %q warnings for session %s: %q", unhonoredPinWarningMarker, sessionID, lines)
+	}
+}
+
+func TestResolveWorkerSessionRuntimeHonorsDeclaredTemplateOptionPinWithoutWarning(t *testing.T) {
+	fs := newSessionFakeState(t)
+	fs.cfg.Providers["probe"] = unhonoredPinProbeProvider()
+	srv := New(fs)
+	info := session.Info{
+		ID:       "sess-pin",
+		Template: "probe",
+		Provider: "probe",
+		Command:  "probe-cli --mode default",
+		WorkDir:  t.TempDir(),
+	}
+
+	var logBuf bytes.Buffer
+	t.Cleanup(captureLog(t, &logBuf))
+	runtimeCfg, err := srv.resolveWorkerSessionRuntimeWithMetadata(info, "", map[string]string{
+		"template_overrides": `{"permission_mode":"plan"}`,
+	})
+	if err != nil {
+		t.Fatalf("resolveWorkerSessionRuntimeWithMetadata: %v", err)
+	}
+	if runtimeCfg == nil {
+		t.Fatal("resolveWorkerSessionRuntimeWithMetadata() = nil")
+	}
+	if !strings.Contains(runtimeCfg.Command, "--mode plan") {
+		t.Fatalf("Command = %q, want it to contain %q", runtimeCfg.Command, "--mode plan")
+	}
+	assertNoUnhonoredPinWarning(t, logBuf.String(), info.ID)
+}
+
 func TestResolveWorkerSessionRuntimeLogsUnhonoredTemplateOptionPin(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
