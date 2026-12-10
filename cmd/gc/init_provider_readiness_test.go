@@ -1636,6 +1636,111 @@ func TestCheckHardDependenciesEnforcesTheBd130Floor(t *testing.T) {
 	}
 }
 
+// writeBdCompatibilityCity writes a city whose [beads] section selects the bd
+// compatibility mode; an empty mode leaves the section out, as a city on the
+// default does.
+func writeBdCompatibilityCity(t *testing.T, compatibility string) string {
+	t.Helper()
+	dir := t.TempDir()
+	data := "[workspace]\nname = \"demo\"\n"
+	if compatibility != "" {
+		data += "\n[beads]\nbd_compatibility = \"" + compatibility + "\"\n"
+	}
+	if err := os.WriteFile(filepath.Join(dir, "city.toml"), []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// TestCheckHardDependenciesRequiresBdListIncludeEphemeralUnderBD105 pins the
+// requirement bd_compatibility = "bd-1.0.5" adds: that mode's work query passes
+// `bd list --include-ephemeral`, and a bd whose `list` does not register the
+// flag (OSS v1.3.0) fails every work query. Start refuses such a bd and names
+// both ways out. The check asks bd rather than comparing versions, because an
+// enterprise build that reports 1.3.0 registers the flag and must pass. The
+// default and bd-1.0.4 modes never pass the flag, so they neither ask nor
+// refuse. A bd that is missing is reported once, as bd, and a help bd cannot
+// print is no evidence the flag is missing.
+func TestCheckHardDependenciesRequiresBdListIncludeEphemeralUnderBD105(t *testing.T) {
+	const helpWithFlag = "Flags:\n      --include-ephemeral   Include ephemeral wisp-plane rows in output (normally hidden)\n      --json                Output in JSON format\n"
+	const helpWithoutFlag = "Flags:\n      --include-infra   Include infrastructure beads (agent, rig, role, message)\n      --json            Output in JSON format\n"
+	for _, tc := range []struct {
+		name          string
+		compatibility string
+		bdVersion     string
+		bdMissing     bool
+		help          string
+		helpErr       error
+		wantProbe     bool
+		want          []string
+	}{
+		{name: "bd-1.0.5 on OSS bd 1.3.0", compatibility: config.BeadsBDCompatibility105, bdVersion: "1.3.0", help: helpWithoutFlag, wantProbe: true, want: []string{bdListIncludeEphemeralDep}},
+		{name: "bd-1.0.5 on an enterprise bd 1.3.0 that registers the flag", compatibility: config.BeadsBDCompatibility105, bdVersion: "1.3.0 (Enterprise 2026.10.17; 77612097c: enterprise@77612097cec0)", help: helpWithFlag, wantProbe: true},
+		{name: "bd-1.0.5 on OSS bd 1.3.1", compatibility: config.BeadsBDCompatibility105, bdVersion: "1.3.1", help: helpWithFlag, wantProbe: true},
+		{name: "bd-1.0.5 with bd missing", compatibility: config.BeadsBDCompatibility105, bdMissing: true, help: helpWithoutFlag, want: []string{"bd"}},
+		{name: "bd-1.0.5 when bd cannot print its help", compatibility: config.BeadsBDCompatibility105, bdVersion: "1.3.0", helpErr: errors.New("exit status 2"), wantProbe: true},
+		{name: "default mode on OSS bd 1.3.0", bdVersion: "1.3.0", help: helpWithoutFlag},
+		{name: "bd-1.0.4 on OSS bd 1.3.0", compatibility: config.BeadsBDCompatibility104, bdVersion: "1.3.0", help: helpWithoutFlag},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_BEADS", "bd")
+			city := writeBdCompatibilityCity(t, tc.compatibility)
+
+			oldLookPath := initLookPath
+			initLookPath = func(name string) (string, error) {
+				if name == "bd" && tc.bdMissing {
+					return "", os.ErrNotExist
+				}
+				return "/usr/bin/" + name, nil
+			}
+			t.Cleanup(func() { initLookPath = oldLookPath })
+
+			oldRunVersion := initRunVersion
+			initRunVersion = func(binary string) (string, error) {
+				switch binary {
+				case "bd":
+					return "bd version " + tc.bdVersion, nil
+				case "dolt":
+					return "dolt version " + doltMinVersion, nil
+				default:
+					return binary + " version", nil
+				}
+			}
+			t.Cleanup(func() { initRunVersion = oldRunVersion })
+
+			probes := 0
+			oldRunBdListHelp := initRunBdListHelp
+			initRunBdListHelp = func() (string, error) {
+				probes++
+				return tc.help, tc.helpErr
+			}
+			t.Cleanup(func() { initRunBdListHelp = oldRunBdListHelp })
+
+			missing := assertPlatformFindings(t, checkHardDependencies(city), managedDoltLifecycleDep)
+			if probed := probes > 0; probed != tc.wantProbe {
+				t.Errorf("bd list --help probes = %d, want probed=%v", probes, tc.wantProbe)
+			}
+			var got []string
+			for _, dep := range missing {
+				got = append(got, dep.name)
+			}
+			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+				t.Fatalf("missing deps = %#v, want %q", missing, tc.want)
+			}
+			for _, dep := range missing {
+				if dep.name != bdListIncludeEphemeralDep {
+					continue
+				}
+				for _, remedy := range []string{"v1.3.1", `bd_compatibility = "bd-1.0.4"`} {
+					if !strings.Contains(dep.installHint, remedy) {
+						t.Errorf("install hint = %q, want it to name %q", dep.installHint, remedy)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestCheckHardDependenciesRejectsDoltPreReleaseAtFloor(t *testing.T) {
 	t.Setenv("GC_BEADS", "bd")
 

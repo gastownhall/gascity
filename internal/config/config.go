@@ -1471,7 +1471,10 @@ type BeadsConfig struct {
 	// BDCompatibility selects the bd CLI semantics Gas City may rely on.
 	// Empty defaults to "bd-1.0.4", which keeps claimable work history-backed
 	// and avoids bd ready/list flags that are unavailable or incomplete in bd
-	// 1.0.4.
+	// 1.0.4. "bd-1.0.5" needs a bd whose `bd list` registers
+	// --include-ephemeral, which the work query's in-progress read passes: OSS
+	// bd v1.3.1 and newer do, v1.3.0 does not. gc start refuses a bd without
+	// the flag; on such a bd, keep "bd-1.0.4".
 	BDCompatibility string `toml:"bd_compatibility,omitempty" jsonschema:"enum=bd-1.0.4,enum=bd-1.0.5"`
 	// ConditionalWrites selects the bead-write discipline: "off" (legacy,
 	// byte-identical), "auto" (compare-and-swap where the store is capable,
@@ -1697,6 +1700,12 @@ const (
 	// 1.0.4, where ready filtering is reliable only for history-backed rows.
 	BeadsBDCompatibility104 = "bd-1.0.4"
 	// BeadsBDCompatibility105 opts into bd 1.0.5 CLI/storage semantics.
+	// The generated work queries then pass `bd list --include-ephemeral` on
+	// the crash-recovery read, so the installed bd must register that flag on
+	// `list` (OSS bd >= 1.3.1 does, as can an enterprise build that reports
+	// 1.3.0; OSS bd v1.3.0 does not). gc start refuses a bd without it, and a
+	// read that reaches one anyway fails loudly instead of answering no-work;
+	// a city pinned to such a bd must set bd-1.0.4 instead.
 	BeadsBDCompatibility105 = "bd-1.0.5"
 )
 

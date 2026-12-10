@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading Notes
 
+- **`bd_compatibility = "bd-1.0.5"` now needs a bd whose `bd list` registers
+  `--include-ephemeral`: OSS bd v1.3.1 or newer.** In that mode formula roots
+  and steps are no-history rows in bd's wisps table, which plain `bd list`
+  never returns, so a session could not see a step it had claimed and was
+  handed new work while the claim stayed stranded (#9442). The work query's
+  in-progress read now passes `--include-ephemeral`, and it drops
+  dispatch-held rows before its limit, so a held row cannot hide the claim
+  behind it. OSS bd v1.3.0, which gc still accepts otherwise, does not
+  register the flag on `list`, and every work query would fail on it. For a
+  bd-1.0.5 city, `gc start` now asks the installed bd (`bd list --help`) and
+  refuses one without the flag, naming both ways out: upgrade bd, or set
+  `bd_compatibility = "bd-1.0.4"`, the default. The check asks bd rather than
+  comparing versions, so an enterprise build that reports 1.3.0 and registers
+  the flag passes. Cities on the default mode are unaffected.
+
 - **gc no longer migrates an existing bd database's schema; an operator
   does.** `bd migrate schema` is bd's consent to a one-way schema change for
   every client of a database (gastownhall/beads#5920 on a shared server,

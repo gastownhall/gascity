@@ -684,6 +684,49 @@ const (
 	bdFreshProviderMinVersion = "1.3.0"
 )
 
+// The bd capability bd_compatibility = "bd-1.0.5" adds to the bd floor: the
+// generated work query's crash-recovery read passes `bd list
+// --include-ephemeral` (config.BeadsBDCompatibility105).
+const (
+	bdListIncludeEphemeralFlag = "--include-ephemeral"
+	bdListIncludeEphemeralDep  = `bd list --include-ephemeral (for bd_compatibility = "bd-1.0.5")`
+	bdListIncludeEphemeralHint = `upgrade bd to v1.3.1 or newer (https://github.com/gastownhall/beads/releases), or set bd_compatibility = "bd-1.0.4" in the [beads] section of city.toml`
+)
+
+// initRunBdListHelp runs `bd list --help` and returns its output. Tests can
+// override this.
+var initRunBdListHelp = func() (string, error) {
+	var out []byte
+	err := runInitProbeWithRetry(context.Background(), "bd list --help", func(ctx context.Context) error {
+		cmd := initRunVersionCommandContext(ctx, "bd", "list", "--help")
+		cmd.WaitDelay = initProbeWaitDelay
+		var runErr error
+		out, runErr = cmd.Output()
+		return runErr
+	})
+	return string(out), err
+}
+
+// bdListRegistersIncludeEphemeral reports whether the bd on PATH registers
+// --include-ephemeral on `bd list`. It asks bd's help rather than comparing
+// versions: OSS bd registers the flag from v1.3.1, but an enterprise build
+// that reports 1.3.0 can register it too. A bd that is not on PATH counts as
+// capable here, because the bd entry already reports it missing. So does a bd
+// whose help cannot be read, as a bd whose version cannot be read meets the
+// floor (depMeetsMinVersion): an unanswered probe is no evidence the flag is
+// missing, and the work query's read still fails loudly on a bd that rejects
+// it.
+func bdListRegistersIncludeEphemeral() bool {
+	if _, err := initLookPath("bd"); err != nil {
+		return true
+	}
+	help, err := initRunBdListHelp()
+	if err != nil {
+		return true
+	}
+	return strings.Contains(help, bdListIncludeEphemeralFlag)
+}
+
 // checkHardDependencies verifies that all required binaries are available
 // (and meet minimum version requirements) before handing off to the supervisor.
 // Returns a list of missing or outdated deps. Without this check, missing
@@ -720,6 +763,7 @@ func checkHardDependencies(cityPath string) []missingDep {
 	}
 	selectionCfg, selectionCfgOK := initSessionSelectionConfig(cityPath)
 	runtimes := sessionRuntimeNamesFromConfig(selectionCfg, selectionCfgOK)
+	usesBD105 := selectionCfgOK && selectionCfg != nil && selectionCfg.Beads.UsesBD105CLISemantics()
 
 	deps := []dep{
 		{
@@ -752,6 +796,15 @@ func checkHardDependencies(cityPath string) []missingDep {
 			installHint: "https://github.com/gastownhall/beads/releases",
 			minVersion:  bdRequiredVersion,
 			condition:   func() bool { return needsBd },
+		},
+		{
+			// bd_compatibility = "bd-1.0.5" makes the work query's
+			// crash-recovery read pass `bd list --include-ephemeral`, so a bd
+			// whose list does not register the flag fails every work query.
+			name:        bdListIncludeEphemeralDep,
+			installHint: bdListIncludeEphemeralHint,
+			condition:   func() bool { return needsBd && usesBD105 },
+			available:   bdListRegistersIncludeEphemeral,
 		},
 		{
 			// Having the binary is not the same as being able to run a server
