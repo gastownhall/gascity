@@ -1417,6 +1417,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gc's managed Dolt server confines SQL file access on main too (#9902).**
+  The `secure_file_priv` hardening that shipped in 1.5.2 is now on main:
+  the managed `dolt-config.yaml` (from both gc and the `gc-beads-bd.sh`
+  fallback) sets `secure_file_priv` to a verified private directory beside
+  the config, and a managed start fails closed when that directory cannot be
+  verified. See the 1.5.2 entry for the directory checks and remedies.
 - **`gc hook --claim` no longer panics on Windows.** mvdan.cc/sh v3.13.1
   translated the glob `*[![:space:]]*` in the generated work query into a
   regexp with no closing bracket, so the work query's identity loop
