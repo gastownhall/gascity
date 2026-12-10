@@ -3822,6 +3822,11 @@ export const zSessionResponse = z.object({
     last_active: z.string().optional(),
     last_nudge_delivered_at: z.string().optional(),
     last_output: z.string().optional(),
+    liveness: z.enum([
+        'running',
+        'not_running',
+        'unobserved'
+    ]).optional(),
     metadata: z.record(z.string(), z.string()).optional(),
     model: z.string().optional(),
     options: z.record(z.string(), z.string()).optional(),

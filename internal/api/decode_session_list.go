@@ -97,7 +97,11 @@ type SessionListView struct {
 	LastNudgeDeliveredAt time.Time
 	Attached             bool
 	// Running is the server's own observation of the session runtime.
-	Running    bool
+	Running bool
+	// Liveness is the server's runtime check of a session recorded active,
+	// passed through verbatim; empty when the server sent none (not checked,
+	// or a server that predates the field), never not_running.
+	Liveness   session.Liveness
 	LastOutput string
 	// ProgramStatus is the session program's own status report; nil means
 	// unknown, never idle.
@@ -143,6 +147,7 @@ func sessionListViewFromGen(g genclient.SessionResponse) (SessionListView, error
 		WorkerDir:     derefStr(g.WorkerDir),
 		Attached:      g.Attached,
 		Running:       g.Running,
+		Liveness:      livenessFromGen(g.Liveness),
 		LastOutput:    derefStr(g.LastOutput),
 		ProgramStatus: programStatusFromGen(g.ProgramStatus),
 	}
@@ -178,4 +183,13 @@ func derefStrings(p *[]string) []string {
 		return nil
 	}
 	return *p
+}
+
+// livenessFromGen passes the wire liveness through as the session enum; an
+// absent key is empty ("not checked").
+func livenessFromGen(l *genclient.SessionResponseLiveness) session.Liveness {
+	if l == nil {
+		return ""
+	}
+	return session.Liveness(*l)
 }

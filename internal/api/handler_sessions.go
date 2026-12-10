@@ -62,8 +62,12 @@ type sessionResponse struct {
 	// not exited, not proof the agent itself is up: a launch wrapper or shell
 	// pane reads true, a remain-on-exit corpse reads false. A session in a
 	// transitional state (creating, start-pending, draining) can start or stop
-	// its process right after that.
-	Running       bool   `json:"running" doc:"Whether the session's runtime was live when this response was built, in any open state. It observes the runtime, not the agent: on tmux it is true while the session has a pane whose process has not exited, so a pane still running a launch wrapper or shell before the agent starts reads true, and a pane kept by remain-on-exit after its process exited reads false. GET /session/{id} and GET /sessions read the same probe, which tmux serves from a fleet snapshot refreshed at most every 2 s. Point-in-time: a session in a transitional state (creating, start-pending, draining) can start or stop its process right after; a client confirming quiescence should re-read after its last transition settles."`
+	// its process right after that. It is also false when the provider could
+	// not observe the runtime; Liveness tells the two apart.
+	Running bool `json:"running" doc:"Whether the session's runtime was live when this response was built, in any open state. It observes the runtime, not the agent: on tmux it is true while the session has a pane whose process has not exited, so a pane still running a launch wrapper or shell before the agent starts reads true, and a pane kept by remain-on-exit after its process exited reads false. It is also false when the runtime could not be observed; liveness tells an observed absence from that. GET /session/{id} and GET /sessions read the same probe, which tmux serves from a fleet snapshot refreshed at most every 2 s. Point-in-time: a session in a transitional state (creating, start-pending, draining) can start or stop its process right after; a client confirming quiescence should re-read after its last transition settles."`
+	// Liveness is the live overlay's runtime check of a session recorded
+	// active (session.Info.Liveness); absent when the session was not checked.
+	Liveness      string `json:"liveness,omitempty" enum:"running,not_running,unobserved" doc:"What gc observed of the runtime of an open session recorded active: running, not_running (observed absent or exited), or unobserved (the runtime could not be observed, so the session may be running or not; its state then reads asleep). Present only on open sessions recorded active. Absent means not checked (another state, a closed session, or a server that predates the field), never not_running. A consumer that must fail closed reads liveness, not state or running: only not_running is an observed absence."`
 	ActiveBead    string `json:"active_bead,omitempty"`
 	LastOutput    string `json:"last_output,omitempty"`
 	Model         string `json:"model,omitempty"`
@@ -168,6 +172,7 @@ func sessionToResponse(info session.Info, cfg *config.City) sessionResponse {
 		WorkerDir:   strings.TrimSpace(info.WorkerDir),
 		CreatedAt:   info.CreatedAt.Format(time.RFC3339),
 		Attached:    info.Attached,
+		Liveness:    string(info.Liveness),
 		Rig:         rig,
 	}
 	// Populate pool and agent_kind from config lookup. The pool field is
