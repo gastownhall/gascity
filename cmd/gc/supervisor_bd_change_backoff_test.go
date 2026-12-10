@@ -256,3 +256,12 @@ func TestStartOneCityBDFingerprintReadErrorIsDeterministic(t *testing.T) {
 		h.wantParked("bd still unreadable")
 	})
 }
+
+// TestInitFailureBDChangedIgnoresAnUnrecordedFingerprint: a record made before
+// any bd was looked at (the absent-directory branch) is never a bd change.
+func TestInitFailureBDChangedIgnoresAnUnrecordedFingerprint(t *testing.T) {
+	installSupervisorBDStub(t)
+	if initFailureBDChanged(t.TempDir(), supervisorBDState{}) {
+		t.Fatal("an unrecorded bd state counted as a change")
+	}
+}

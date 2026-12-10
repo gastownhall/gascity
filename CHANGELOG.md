@@ -1417,6 +1417,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The supervisor retries a parked city as soon as its bd binary changes.**
+  A city whose init failed waited out its backoff even after the operator
+  replaced bd, and a structural failure (a bd schema gate) parked it for an
+  hour. The supervisor now remembers the city's bd binary (its workspace
+  pin, else `bd` on `PATH`) at each init failure; when the binary differs at
+  the next start attempt (upgraded, downgraded, replaced, installed or
+  removed), it clears the backoff, structural included, logs
+  `bd binary changed since the last init failure; retrying now` and retries
+  the city at once. A bd that stays missing or unreadable is no change.
+
 - **gc no longer opens a plain MySQL session on a bd 1.4 proxy's data port,
   and the Dolt cleanup reaper keeps bd 1.4's Dolt child (forward-port of
   #9882).** A bd 1.4 proxy accepts only bd's BDPROXY1 handshake there and
