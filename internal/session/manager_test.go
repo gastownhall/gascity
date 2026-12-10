@@ -6865,3 +6865,50 @@ func TestEnrichInfoReportsUnobservedRuntime(t *testing.T) {
 		t.Errorf("GetLastActivity calls = %d, want 0: an unobserved runtime gets no overlay read", n)
 	}
 }
+
+// absenceLivenessProvider reports no session running and answers the
+// error-aware liveness read with one fixed observation.
+type absenceLivenessProvider struct {
+	*runtime.Fake
+	obs runtime.Liveness
+	err error
+}
+
+func (p *absenceLivenessProvider) IsRunning(string) bool { return false }
+
+func (p *absenceLivenessProvider) ObserveLivenessWithError(string, []string) (runtime.Liveness, error) {
+	return p.obs, p.err
+}
+
+// TestEnrichInfoReportsNotRunningForObservedAbsence pins the observed-absence
+// arm of the liveness classification: every way a provider can confirm a
+// session recorded active is not running — a nil-error not-running read, a
+// dead pane (Corpse), an error wrapping ErrSessionNotFound, or a provider
+// with no error-aware liveness read at all — reads LivenessNotRunning, with
+// the state downgrade to asleep unchanged.
+func TestEnrichInfoReportsNotRunningForObservedAbsence(t *testing.T) {
+	cases := []struct {
+		name string
+		sp   runtime.Provider
+	}{
+		{name: "nil-error absence", sp: &absenceLivenessProvider{Fake: runtime.NewFake()}},
+		{name: "dead pane", sp: &absenceLivenessProvider{Fake: runtime.NewFake(), obs: runtime.Liveness{Corpse: true}}},
+		{name: "session not found", sp: &absenceLivenessProvider{Fake: runtime.NewFake(), err: fmt.Errorf("%w: gc-1", runtime.ErrSessionNotFound)}},
+		{name: "provider without an error-aware read", sp: runtime.NewFake()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, id, _ := seedSessionRecordedActive(t, tc.sp)
+			info, err := mgr.Get(id)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if info.Liveness != LivenessNotRunning {
+				t.Errorf("Liveness = %q, want %q", info.Liveness, LivenessNotRunning)
+			}
+			if info.State != StateAsleep {
+				t.Errorf("State = %q, want %q", info.State, StateAsleep)
+			}
+		})
+	}
+}

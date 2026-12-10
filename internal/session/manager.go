@@ -2604,7 +2604,7 @@ func (m *Manager) EnrichInfo(info Info) Info {
 		// provider cannot observe takes the same downgrade, and Liveness
 		// records that the downgrade is a guess, not an observation.
 		if m.sp != nil && info.State == StateActive && !m.sp.IsRunning(sessName) {
-			info.Liveness = unobservedRuntimeLiveness(m.sp, sessName)
+			info.Liveness = notRunningRuntimeLiveness(m.sp, sessName)
 			info.State = StateAsleep
 		}
 	}
@@ -2620,16 +2620,16 @@ func (m *Manager) EnrichInfo(info Info) Info {
 	return info
 }
 
-// unobservedRuntimeLiveness classifies the runtime of a session recorded
-// active whose provider's IsRunning read false, when only the unobserved case
-// is classified: LivenessUnobserved when the error-aware liveness read cannot
-// vouch for the runtime (an error other than ErrSessionNotFound), empty
-// otherwise.
-func unobservedRuntimeLiveness(sp runtime.Provider, sessName string) Liveness {
+// notRunningRuntimeLiveness classifies the runtime of a session recorded
+// active whose provider's IsRunning read false: LivenessNotRunning for an
+// observed absence (a nil-error read the provider answers, or an error
+// wrapping ErrSessionNotFound) and LivenessUnobserved when the runtime could
+// not tell (any other error).
+func notRunningRuntimeLiveness(sp runtime.Provider, sessName string) Liveness {
 	if _, err := runtime.ObserveLivenessWithError(sp, sessName, nil); err != nil && !errors.Is(err, runtime.ErrSessionNotFound) {
 		return LivenessUnobserved
 	}
-	return ""
+	return LivenessNotRunning
 }
 
 // EnrichInfos applies EnrichInfo to each element in place and returns the same

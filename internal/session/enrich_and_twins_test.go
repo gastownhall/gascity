@@ -24,6 +24,7 @@ func legacyEnrichFromBead(m *Manager, b beads.Bead) Info {
 		info.Transport = transport
 		_ = m.routeACPIfNeeded(b.Metadata["provider"], transport, sessName)
 		if m.sp != nil && info.State == StateActive && !m.sp.IsRunning(sessName) {
+			info.Liveness = notRunningRuntimeLiveness(m.sp, sessName)
 			info.State = StateAsleep
 		}
 	}
