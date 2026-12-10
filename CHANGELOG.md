@@ -1423,7 +1423,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   marks its `proxy.pid` with `control_proto`. For a marked proxy, the
   `beads-store` doctor check now reports it as not probed instead of
   stalling for the probe budget, and the proxied lane's guard tick never
-  re-reads cursors behind a marked record. The reaper now recognises a Dolt child launched from
+  re-reads cursors behind a marked record. Provider-owned project-identity
+  reconcile (`gc init` and new rigs on the proxied topology) no longer
+  dials a marked proxy either: it leaves the identity bd wrote at init in
+  place, says the database layer was not reconciled, and lets init finish
+  instead of timing out on every retry. The reaper now recognises a Dolt child launched from
   `proxy-child.launch-config.yaml` beside a live bd proxy, as it already did
   for `config.yaml` and `proxy-child.runtime-config.yaml`.
 - **gc's managed Dolt server confines SQL file access on main too (#9902).**
