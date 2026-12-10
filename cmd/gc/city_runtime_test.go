@@ -9747,3 +9747,28 @@ func TestCityRuntimeRun_ReadyBeforeRetentionSweep(t *testing.T) {
 		t.Fatal("city neither reported ready nor reached the retention read within 30s")
 	}
 }
+
+// TestDispatchOrders_StartupPassDefersOrderTrackingRetention pins the boot
+// half of #6429: the startup dispatch defers the order-tracking retention
+// watchdog, so a fresh runtime's closed tracking history survives the boot
+// pass and the watchdog's interval stamp stays zero for the first lane pass.
+func TestDispatchOrders_StartupPassDefersOrderTrackingRetention(t *testing.T) {
+	clearInheritedBeadsEnv(t)
+	// dispatchOrdersLocked reads the wall clock, so the fixture dates its
+	// seeds and backup state from now.
+	cr, store, _ := seedRetentionWatchdogCity(t, time.Now(), time.Hour)
+	cr.wispIndexMigrationApplied = true
+	cr.od = &countingOrderDispatcher{}
+
+	cr.dispatchOrders(context.Background(), cr.cityPath)
+
+	for i := range minClosedOrderTrackingRetained + 2 {
+		id := fmt.Sprintf("guard-%02d", i)
+		if _, err := store.Get(id); err != nil {
+			t.Fatalf("startup pass pruned %s: the boot dispatch must defer retention: %v", id, err)
+		}
+	}
+	if !cr.orderTrackingRetentionWatchdogLast.IsZero() {
+		t.Fatalf("orderTrackingRetentionWatchdogLast = %v, want the zero time so the first orders-lane pass finds retention due", cr.orderTrackingRetentionWatchdogLast)
+	}
+}
