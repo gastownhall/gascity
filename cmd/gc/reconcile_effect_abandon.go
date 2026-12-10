@@ -29,7 +29,7 @@ import (
 //   - any other failure restores PreWake, unless PreWake found the row
 //     already creating (#7570's kept marker), and accrues a wake failure,
 //     resetting the conversation unless its transcript is on disk
-//     (START-035).
+//     (START-035); one that died during startup also accrues #46.
 //
 // A deferred outcome, an MCP persist error and a commit-time error write
 // nothing: S1 adopts or launches next pass. A10's rollback is the same
@@ -96,8 +96,9 @@ func failStart(v txView, out startOutcome, cause string, err error) txStep {
 }
 
 // readStartFailure is the failure Call's reads and the #46 accrual (a lost
-// accrual only delays its quarantine, v5 §13): the screen peek, and for the
-// classes that accrue a wake failure the transcript probe.
+// accrual only delays its quarantine, v5 §13, and is reported to stderr):
+// the screen peek, and for the classes that accrue a wake failure the
+// transcript probe.
 func readStartFailure(ctx context.Context, c txCaps, f startFailure) startFailureRead {
 	r := startFailureRead{startFailure: f}
 	var pane string
@@ -109,13 +110,23 @@ func readStartFailure(ctx context.Context, c txCaps, f startFailure) startFailur
 		r.terminal = runtime.ProviderTerminalErrorReason(pane)
 		r.rateLimit = r.terminal == "" && runtime.ContainsProviderRateLimitScreen(pane)
 	}
+	accrue := false
 	switch {
 	case r.rateLimit, r.terminal != "", f.cause == causeAttribution && errors.Is(f.err, runtime.ErrSessionExists):
 	case f.pending, f.cause == causePrepare, f.cause == causeAttribution:
-		_ = c.episode.fail(f.episode, f.launch.TemplateName, f.err, c.start.clock.Now(), c.start.rec, c.start.stderr)
+		accrue = true
 	default:
 		r.keeps = wakeFailureKeepsConversation(f.row, launchTranscriptRoots(f.cfg, f.launch))
 		r.resume = startResumeFailure(f.resumed, f.died, f.row.SessionKey, f.err, pane)
+		// A committed row whose launch died during startup accrues #46 as a
+		// pending create does, so its retries back off, escalate once and
+		// show in gc doctor (#5442); its wake-failure accounting is unchanged.
+		accrue = f.died
+	}
+	if accrue {
+		if err := c.episode.fail(f.episode, f.launch.TemplateName, f.err, c.start.clock.Now(), c.start.rec, c.start.stderr); err != nil && c.start.stderr != nil {
+			fmt.Fprintf(c.start.stderr, "session reconciler: accruing startup-health episode for %s: %v\n", f.name, err) //nolint:errcheck
+		}
 	}
 	return r
 }
