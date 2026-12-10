@@ -20,6 +20,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionauto "github.com/gastownhall/gascity/internal/runtime/auto"
+	sessionexec "github.com/gastownhall/gascity/internal/runtime/exec"
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
 	"github.com/gastownhall/gascity/internal/runtime/tmux"
 	"github.com/gastownhall/gascity/internal/sessionlog"
@@ -6952,39 +6953,121 @@ func TestEnrichInfoSessionStartedBetweenReadsStaysActive(t *testing.T) {
 	}
 }
 
-// absenceLivenessProvider reports no session running and answers the
-// error-aware liveness read with one fixed observation.
-type absenceLivenessProvider struct {
-	*runtime.Fake
-	obs runtime.Liveness
-	err error
+// absenceReadBackend is a runtime backend whose IsRunning reads false for
+// every session and whose liveness reads answer obs (with obsErr on the
+// error-aware read) whatever runs, as a read that folds an observation failure
+// into "not running" does: herdr's agent query, an exec pack's is-running
+// without observe.v1. Its listing answers as scripted: listErr fails it,
+// listsName names the session it is asked about, and listings, when set,
+// counts the calls.
+type absenceReadBackend struct {
+	runtime.FullFake
+	obs       runtime.Liveness
+	obsErr    error
+	listErr   error
+	listsName bool
+	listings  *int
 }
 
-func (p *absenceLivenessProvider) IsRunning(string) bool { return false }
+func (absenceReadBackend) IsRunning(string) bool { return false }
 
-func (p *absenceLivenessProvider) ObserveLivenessWithError(string, []string) (runtime.Liveness, error) {
-	return p.obs, p.err
+func (b absenceReadBackend) ObserveLiveness(string, []string) runtime.Liveness { return b.obs }
+
+func (b absenceReadBackend) ObserveLivenessWithError(string, []string) (runtime.Liveness, error) {
+	return b.obs, b.obsErr
+}
+
+func (b absenceReadBackend) ListRunning(prefix string) ([]string, error) {
+	if b.listings != nil {
+		*b.listings++
+	}
+	if b.listErr != nil {
+		return nil, b.listErr
+	}
+	if b.listsName {
+		return []string{prefix}, nil
+	}
+	return nil, nil
+}
+
+// errListingFailed is a runtime listing that could not be read.
+var errListingFailed = fmt.Errorf("listing sessions: %w", runtime.ErrRuntimeUnavailable)
+
+// absenceReadProfile returns b as backend p over a fresh fake.
+func absenceReadProfile(p runtime.Profile, b absenceReadBackend) runtime.Provider {
+	b.FullFake = runtime.FullFake{Fake: runtime.NewFake()}
+	return runtime.NewFakeProfile(p, b)
+}
+
+// seededAuto returns an auto provider over defaultSP and an idle ACP backend
+// whose route table is seeded, so a session without an ACP route is known to
+// be served by defaultSP.
+func seededAuto(defaultSP runtime.Provider) runtime.Provider {
+	sp := sessionauto.New(defaultSP, runtime.NewFakeProfile(runtime.ProfileACP, runtime.FullFake{Fake: runtime.NewFake()}))
+	sp.SeedRoutes(nil)
+	return sp
 }
 
 // TestEnrichInfoReportsNotRunningForObservedAbsence pins the observed-absence
-// arm of the liveness classification: every way a provider can confirm a
-// session recorded active is not running — a nil-error not-running read, a
-// dead pane (Corpse), an error wrapping ErrSessionNotFound, or a provider
-// with no error-aware liveness read at all — reads LivenessNotRunning, with
-// the state downgrade to asleep unchanged.
+// arm of the liveness classification: every way a provider confirms that a
+// session recorded active is not running reads LivenessNotRunning, with the
+// state downgrade to asleep unchanged. A routed leaf whose error-aware read
+// reports its own failures (runtime.ReportsLivenessFailures: tmux, an exec
+// pack with observe.v1, k8s, ssh, t3bridge) answers absence itself, so its
+// listing is not read even when it would fail: k8s pays no apiserver LIST
+// per row. A dead pane (Corpse) and an error wrapping ErrSessionNotFound
+// alone are absences only an observation reports, even where the listing
+// still names the pane. Without a known route, the absence counts once the
+// provider's attested listing answers without error and without the session.
 func TestEnrichInfoReportsNotRunningForObservedAbsence(t *testing.T) {
 	cases := []struct {
-		name string
-		sp   runtime.Provider
+		name         string
+		sp           func(listings *int) runtime.Provider
+		wantListings int
 	}{
-		{name: "nil-error absence", sp: &absenceLivenessProvider{Fake: runtime.NewFake()}},
-		{name: "dead pane", sp: &absenceLivenessProvider{Fake: runtime.NewFake(), obs: runtime.Liveness{Corpse: true}}},
-		{name: "session not found", sp: &absenceLivenessProvider{Fake: runtime.NewFake(), err: fmt.Errorf("%w: gc-1", runtime.ErrSessionNotFound)}},
-		{name: "provider without an error-aware read", sp: runtime.NewFake()},
+		{name: "tmux nil-error absence", sp: func(n *int) runtime.Provider {
+			return absenceReadProfile(runtime.ProfileTmux, absenceReadBackend{listErr: errListingFailed, listings: n})
+		}},
+		{name: "exec with observe.v1 nil-error absence", sp: func(n *int) runtime.Provider {
+			return absenceReadProfile(runtime.ProfileExecV2, absenceReadBackend{listErr: errListingFailed, listings: n})
+		}},
+		{name: "k8s nil-error absence", sp: func(n *int) runtime.Provider {
+			return absenceReadProfile(runtime.ProfileK8s, absenceReadBackend{listErr: errListingFailed, listings: n})
+		}},
+		{name: "ssh nil-error absence", sp: func(n *int) runtime.Provider {
+			return absenceReadProfile(runtime.ProfileSSH, absenceReadBackend{listErr: errListingFailed, listings: n})
+		}},
+		{name: "t3bridge nil-error absence", sp: func(n *int) runtime.Provider {
+			return absenceReadProfile(runtime.ProfileT3Bridge, absenceReadBackend{listErr: errListingFailed, listings: n})
+		}},
+		{name: "auto routing to tmux", sp: func(n *int) runtime.Provider {
+			return seededAuto(absenceReadProfile(runtime.ProfileTmux, absenceReadBackend{listErr: errListingFailed, listings: n}))
+		}},
+		{name: "auto routing to ssh", sp: func(n *int) runtime.Provider {
+			return seededAuto(absenceReadProfile(runtime.ProfileSSH, absenceReadBackend{listErr: errListingFailed, listings: n}))
+		}},
+		{name: "dead pane the listing still names", sp: func(n *int) runtime.Provider {
+			// An unseeded auto route is a guess, so the routed tmux leaf does
+			// not answer for itself; its listing names the corpse.
+			return sessionauto.New(
+				absenceReadProfile(runtime.ProfileTmux, absenceReadBackend{obs: runtime.Liveness{Corpse: true}, listsName: true, listings: n}),
+				runtime.NewFakeProfile(runtime.ProfileACP, runtime.FullFake{Fake: runtime.NewFake()}))
+		}},
+		{name: "session not found", sp: func(n *int) runtime.Provider {
+			return absenceReadProfile(runtime.ProfileK8s, absenceReadBackend{obsErr: fmt.Errorf("%w: gc-1", runtime.ErrSessionNotFound), listErr: errListingFailed, listings: n})
+		}},
+		{name: "auto guessing the tmux route, attested listing without the session", sp: func(n *int) runtime.Provider {
+			// The guessed leaf does not answer for itself; both backends
+			// attest their listings, so the merged listing decides.
+			return sessionauto.New(
+				absenceReadProfile(runtime.ProfileTmux, absenceReadBackend{listings: n}),
+				runtime.NewFakeProfile(runtime.ProfileACP, runtime.FullFake{Fake: runtime.NewFake()}))
+		}, wantListings: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			mgr, id, _ := seedSessionRecordedActive(t, tc.sp)
+			var listings int
+			mgr, id, _ := seedSessionRecordedActive(t, tc.sp(&listings))
 			info, err := mgr.Get(id)
 			if err != nil {
 				t.Fatalf("Get: %v", err)
@@ -6995,7 +7078,191 @@ func TestEnrichInfoReportsNotRunningForObservedAbsence(t *testing.T) {
 			if info.State != StateAsleep {
 				t.Errorf("State = %q, want %q", info.State, StateAsleep)
 			}
+			if listings != tc.wantListings {
+				t.Errorf("ListRunning calls = %d, want %d", listings, tc.wantListings)
+			}
 		})
+	}
+}
+
+// TestEnrichInfoReportsUnobservedForUnconfirmedAbsence pins the #5762 rule
+// for runtimes whose liveness read cannot report its own failure: herdr
+// folds a failed agent query into "not running", and an exec pack without
+// observe.v1 answers with its is-running, so a nil-error not-running read
+// from them is not an observed absence. Their listings prove none either
+// (runtime.ListRunningAttested is false: herdr's omits a bound session whose
+// agent or pane lookup failed while its agent list answered, and a pack's
+// list-running lists nothing when unimplemented), so the row reads
+// LivenessUnobserved, downgraded to asleep as before, and the listing is not
+// read. The leaf an auto provider routes the session to decides, not the
+// composite, whose own read claims to report failures, and only through a
+// known route: before the route table is seeded the leaf is a guess, so the
+// composite's attested listing decides, and one that fails or still names
+// the session confirms nothing. A failure that a leaf reporting its failures
+// reports stays unknown, and so does an error that wraps
+// ErrRuntimeUnavailable even when it also wraps ErrSessionNotFound
+// (SESSION-RUNTIME-009).
+func TestEnrichInfoReportsUnobservedForUnconfirmedAbsence(t *testing.T) {
+	cases := []struct {
+		name         string
+		sp           func(listings *int) runtime.Provider
+		wantListings int
+	}{
+		{name: "herdr listing without the session", sp: func(n *int) runtime.Provider {
+			return absenceReadProfile(runtime.ProfileHerdr, absenceReadBackend{listings: n})
+		}},
+		{name: "exec without observe.v1 listing without the session", sp: func(n *int) runtime.Provider {
+			return absenceReadProfile(runtime.ProfileExec, absenceReadBackend{listings: n})
+		}},
+		{name: "auto routing to herdr listing without the session", sp: func(n *int) runtime.Provider {
+			return seededAuto(absenceReadProfile(runtime.ProfileHerdr, absenceReadBackend{listings: n}))
+		}},
+		{name: "auto guessing the tmux route listing fails", sp: func(n *int) runtime.Provider {
+			return sessionauto.New(
+				absenceReadProfile(runtime.ProfileTmux, absenceReadBackend{listErr: errListingFailed, listings: n}),
+				runtime.NewFakeProfile(runtime.ProfileACP, runtime.FullFake{Fake: runtime.NewFake()}))
+		}, wantListings: 1},
+		{name: "auto guessing the tmux route listing still names the session", sp: func(n *int) runtime.Provider {
+			return sessionauto.New(
+				absenceReadProfile(runtime.ProfileTmux, absenceReadBackend{listsName: true, listings: n}),
+				runtime.NewFakeProfile(runtime.ProfileACP, runtime.FullFake{Fake: runtime.NewFake()}))
+		}, wantListings: 1},
+		{name: "ssh box unreachable", sp: func(n *int) runtime.Provider {
+			return absenceReadProfile(runtime.ProfileSSH, absenceReadBackend{obsErr: fmt.Errorf("ssh observe gc-1: %w", runtime.ErrRuntimeUnavailable), listings: n})
+		}},
+		{name: "not found and unavailable", sp: func(n *int) runtime.Provider {
+			return absenceReadProfile(runtime.ProfileTmux, absenceReadBackend{
+				obsErr: errors.Join(runtime.ErrSessionNotFound, runtime.ErrRuntimeUnavailable), listings: n,
+			})
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var listings int
+			mgr, id, _ := seedSessionRecordedActive(t, tc.sp(&listings))
+			info, err := mgr.Get(id)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if info.Liveness != LivenessUnobserved {
+				t.Errorf("Liveness = %q, want %q: the runtime did not confirm the absence", info.Liveness, LivenessUnobserved)
+			}
+			if info.State != StateAsleep {
+				t.Errorf("State = %q, want %q", info.State, StateAsleep)
+			}
+			if listings != tc.wantListings {
+				t.Errorf("ListRunning calls = %d, want %d", listings, tc.wantListings)
+			}
+		})
+	}
+}
+
+// TestEnrichInfoReadsALegacyExecPackOutageUnobserved pins #5762 on a real exec
+// pack without observe.v1 whose backend cannot be read: its is-running fails,
+// which the provider reads as "not running", and its listing cannot prove a
+// box gone (an unimplemented list-running exits 2 and lists nothing, as can
+// a backend it could not read), so a session recorded active reads
+// LivenessUnobserved whatever list-running would answer, and reading it
+// never runs list-running.
+func TestEnrichInfoReadsALegacyExecPackOutageUnobserved(t *testing.T) {
+	for _, c := range []struct{ name, listRunning string }{
+		{"list-running unimplemented", "exit 2"},
+		{"list-running lists nothing", "exit 0"},
+		{"list-running fails", `echo "backend unreachable" >&2; exit 1`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ops := filepath.Join(dir, "ops")
+			script := filepath.Join(dir, "pack")
+			body := fmt.Sprintf(`#!/bin/sh
+echo "$1" >> %q
+case "$1" in
+  is-running) echo "backend unreachable" >&2; exit 1 ;;
+  list-running) %s ;;
+  *) exit 2 ;;
+esac
+`, ops, c.listRunning)
+			if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			mgr, id, _ := seedSessionRecordedActive(t, sessionexec.NewSeamBacked(script))
+			info, err := mgr.Get(id)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if info.Liveness != LivenessUnobserved {
+				t.Errorf("Liveness = %q, want %q: the pack could not read its backend", info.Liveness, LivenessUnobserved)
+			}
+			if info.State != StateAsleep {
+				t.Errorf("State = %q, want %q", info.State, StateAsleep)
+			}
+			ran, err := os.ReadFile(ops)
+			if err != nil {
+				t.Fatalf("reading the pack's op log: %v", err)
+			}
+			if !slices.Contains(strings.Fields(string(ran)), "is-running") {
+				t.Errorf("pack ops = %q, want an is-running read", ran)
+			}
+			if slices.Contains(strings.Fields(string(ran)), "list-running") {
+				t.Errorf("pack ops = %q, want no list-running: its listing cannot prove a box gone", ran)
+			}
+		})
+	}
+}
+
+// handshakeRecoveringProvider is an exec pack that declares observe.v1 and
+// whose failed handshake recovers while the error-aware liveness read runs.
+// That read answers as the legacy is-running does, with a nil-error "not
+// running" for a backend it could not read, and the recovery turns the
+// capability on: from then on LivenessReadsFresh and the listing's
+// attestation read true. The listing fails, since the backend still cannot
+// be read.
+type handshakeRecoveringProvider struct {
+	*runtime.Fake
+	ready    bool
+	listings int
+}
+
+func (p *handshakeRecoveringProvider) IsRunning(string) bool { return false }
+
+func (p *handshakeRecoveringProvider) ObserveLivenessWithError(string, []string) (runtime.Liveness, error) {
+	p.ready = true
+	return runtime.Liveness{}, nil
+}
+
+func (p *handshakeRecoveringProvider) LivenessReadsFresh() bool { return p.ready }
+
+func (p *handshakeRecoveringProvider) ListRunningComplete() bool { return p.ready }
+
+func (p *handshakeRecoveringProvider) ListRunning(string) ([]string, error) {
+	p.listings++
+	return nil, errListingFailed
+}
+
+// TestEnrichInfoReadsTheLeafCapabilityBeforeTheRead pins the order of
+// SESSION-RUNTIME-041's leaf rule: whether the routed leaf reports its read
+// failures is read before the error-aware read it would vouch for. An exec
+// pack's capability turns on when its failed handshake recovers, which can
+// happen while that read runs, and the read was then the legacy is-running,
+// so its nil-error "not running" is not an observed absence. Read before the
+// read, the capability does not vouch for it; the pack's listing, attested
+// by then, decides, and it fails, so the row reads LivenessUnobserved.
+func TestEnrichInfoReadsTheLeafCapabilityBeforeTheRead(t *testing.T) {
+	sp := &handshakeRecoveringProvider{Fake: runtime.NewFake()}
+	mgr, id, _ := seedSessionRecordedActive(t, sp)
+
+	info, err := mgr.Get(id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if info.Liveness != LivenessUnobserved {
+		t.Errorf("Liveness = %q, want %q: the capability turned on during the read it would vouch for", info.Liveness, LivenessUnobserved)
+	}
+	if info.State != StateAsleep {
+		t.Errorf("State = %q, want %q", info.State, StateAsleep)
+	}
+	if sp.listings != 1 {
+		t.Errorf("ListRunning calls = %d, want 1: the listing, attested once the handshake recovered, decides", sp.listings)
 	}
 }
 

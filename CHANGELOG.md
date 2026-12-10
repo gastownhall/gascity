@@ -19,8 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `not_running`. `state` still reads `asleep`, and `running` still reads
   `false`, for both `not_running` and `unobserved`, so a consumer that must
   fail closed reads `liveness`, not `state` or `running`: only `not_running`
-  is an observed absence. The table also prints one stderr line naming the
-  sessions whose runtime gc could not observe. `schema_version` stays `"1"`.
+  is an observed absence. On herdr and on exec packs without `observe.v1`,
+  whose reads cannot tell a stopped runtime from one they could not read, a
+  session recorded active that is not running reads `unobserved`. The table
+  also prints one stderr line naming the sessions whose runtime gc could not
+  observe. `schema_version` stays `"1"`.
 
 - **gc no longer migrates an existing bd database's schema; an operator
   does.** `bd migrate schema` is bd's consent to a one-way schema change for

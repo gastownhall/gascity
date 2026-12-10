@@ -76,6 +76,26 @@ func FreshReadable(leaf Provider) bool {
 	return fresh || byConstruction && m.LivenessReadsFresh()
 }
 
+// ReportsLivenessFailures reports a leaf whose error-aware liveness read
+// ([LivenessObserverWithError]) returns an error for a runtime it could not
+// read, so a nil-error "not running" from it is an observed absence. Unlike
+// [FreshReadable], which implies it, it does not ask that the read be
+// current, so k8s, ssh and t3bridge report their failures too. A leaf
+// without the error-aware read (herdr) answers from IsRunning, which folds a
+// failed read into "not running", and so does a leaf that reads fresh by
+// construction only while it does not ([FreshByConstruction]: an exec pack
+// without observe.v1 answers with its is-running).
+func ReportsLivenessFailures(leaf Provider) bool {
+	if FreshReadable(leaf) {
+		return true
+	}
+	if _, ok := leaf.(LivenessObserverWithError); !ok {
+		return false
+	}
+	_, byConstruction := leaf.(FreshByConstruction)
+	return !byConstruction
+}
+
 // FreshLivenessObserver is the optional capability for a liveness read that
 // reflects the runtime at or after since (v5 O1 "fresh for the effect").
 type FreshLivenessObserver interface {

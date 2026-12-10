@@ -2628,22 +2628,76 @@ func (m *Manager) EnrichInfo(info Info) Info {
 // active. LivenessRunning when the provider vouches for a live runtime — its
 // IsRunning read, or the error-aware liveness read when the session started
 // between the two — with no error-aware read taken on top of a vouch.
-// LivenessNotRunning for an observed absence: a nil-error not-running read
-// (a dead pane included) or an error wrapping ErrSessionNotFound.
-// LivenessUnobserved when the runtime could not tell: any other error, an
-// observation failure rather than an observed absence.
+// LivenessNotRunning for an observed absence: an error wrapping
+// ErrSessionNotFound and not ErrRuntimeUnavailable, a dead pane (Corpse, which
+// only a read that saw the session listed reports), or a nil-error
+// not-running read that runtimeAbsenceConfirmed accepts. LivenessUnobserved
+// when the runtime could not tell: any other error (one wrapping
+// ErrRuntimeUnavailable stays unknown, SESSION-RUNTIME-009), or a not-running
+// read runtimeAbsenceConfirmed does not accept. Whether the routed leaf
+// reports its read failures is read before the error-aware read it vouches
+// for: an exec pack that declares observe.v1 answers that read with its
+// legacy is-running while a failed handshake is cached, and a handshake retry
+// that succeeds during or after the read turns the capability on. The
+// capability never turns off, so the value read first can be stale only in
+// the safe direction, as runtime.ListRunningWithAttestation's attestation
+// read before its listing is.
 func classifyActiveRuntime(sp runtime.Provider, sessName string) Liveness {
 	if sp.IsRunning(sessName) {
 		return LivenessRunning
 	}
+	leaf, _, known := runtime.ResolveBackend(sp, sessName)
+	leafReportsFailures := known && runtime.ReportsLivenessFailures(leaf)
 	obs, err := runtime.ObserveLivenessWithError(sp, sessName, nil)
-	if err != nil && !errors.Is(err, runtime.ErrSessionNotFound) {
+	if err != nil {
+		if errors.Is(err, runtime.ErrSessionNotFound) && !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+			return LivenessNotRunning
+		}
 		return LivenessUnobserved
 	}
 	if obs.Running {
 		return LivenessRunning
 	}
-	return LivenessNotRunning
+	if obs.Corpse || runtimeAbsenceConfirmed(sp, sessName, leafReportsFailures) {
+		return LivenessNotRunning
+	}
+	return LivenessUnobserved
+}
+
+// runtimeAbsenceConfirmed reports whether a nil-error not-running answer of
+// the error-aware liveness read of name is an observed absence.
+// leafReportsFailures is whether the leaf a known route serves name from
+// (runtime.ResolveBackend) reported its read failures
+// (runtime.ReportsLivenessFailures: tmux, ACP, subprocess, an exec pack with
+// observe.v1, k8s, ssh, t3bridge) before that read was taken; such a leaf
+// stands behind its own answer. Any other read can be a bare IsRunning, which
+// answers "not running" for a runtime it could not look at (herdr's agent
+// query, an exec pack's is-running without observe.v1), so the absence counts
+// only when the provider attests its ListRunning complete
+// (runtime.ListRunningAttested) and that listing answers without error and
+// without name. An unattested listing is not read: it can omit a live session
+// without an error (herdr drops a bound session whose lookup failed, and an
+// exec pack without observe.v1 lists nothing when its list-running is
+// unimplemented). Every listing error refuses, a server-absent one included,
+// since this read holds no independent proof of the runtime's death to weigh
+// it against.
+func runtimeAbsenceConfirmed(sp runtime.Provider, name string, leafReportsFailures bool) bool {
+	if leafReportsFailures {
+		return true
+	}
+	if !runtime.ListRunningAttested(sp) {
+		return false
+	}
+	listed, attested, err := runtime.ListRunningWithAttestation(sp, name)
+	if err != nil || !attested {
+		return false
+	}
+	for _, n := range listed {
+		if strings.TrimSpace(n) == name {
+			return false
+		}
+	}
+	return true
 }
 
 // EnrichInfos applies EnrichInfo to each element in place and returns the same

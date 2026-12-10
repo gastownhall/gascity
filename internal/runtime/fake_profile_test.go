@@ -238,6 +238,41 @@ func TestFakeProfilesMatchTheirBackends(t *testing.T) {
 	}
 }
 
+// Kills a liveness read trusted to report its failures where it folds them
+// into "not running" (herdr's agent query, an exec pack's is-running without
+// observe.v1), and one distrusted where it reports them (k8s, ssh,
+// t3bridge): each backend production builds, and its profile, answers
+// ReportsLivenessFailures as its error-aware read behaves, and every
+// FreshReadable one reports its failures.
+func TestReportsLivenessFailuresMatchesEachBackend(t *testing.T) {
+	want := map[runtime.Profile]bool{
+		runtime.ProfileTmux:       true,
+		runtime.ProfileACP:        true,
+		runtime.ProfileSubprocess: true,
+		runtime.ProfileHerdr:      false,
+		runtime.ProfileK8s:        true,
+		runtime.ProfileExec:       false,
+		runtime.ProfileSSH:        true,
+		runtime.ProfileT3Bridge:   true,
+		runtime.ProfileExecV2:     true,
+	}
+	backends := productionBackends(t)
+	for p := runtime.ProfileTmux; p <= runtime.ProfileExecV2; p++ {
+		fake := runtime.NewFakeProfile(p, runtime.FullFake{Fake: runtime.NewFake()})
+		for _, sp := range []runtime.Provider{backends[p], fake} {
+			if got := runtime.ReportsLivenessFailures(sp); got != want[p] {
+				t.Errorf("profile %d (%T): ReportsLivenessFailures = %v, want %v", p, sp, got, want[p])
+			}
+			if runtime.FreshReadable(sp) && !runtime.ReportsLivenessFailures(sp) {
+				t.Errorf("profile %d (%T): FreshReadable but not ReportsLivenessFailures", p, sp)
+			}
+		}
+	}
+	if runtime.ReportsLivenessFailures(runtime.NewFake()) {
+		t.Error("ReportsLivenessFailures(a Fake without the error-aware read) = true")
+	}
+}
+
 // traits are p's answers to the optional interfaces that report a backend's
 // fixed traits, "-" for one it does not implement.
 func traits(p runtime.Provider) string {

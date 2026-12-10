@@ -1382,7 +1382,7 @@ calls = 1
 [[count]]
 path = "cmd/gc/session_list_unified_test.go"
 resource = "http_test_server"
-calls = 1
+calls = 3
 
 [[count]]
 path = "cmd/gc/session_model_phase0_hook_spec_test.go"
