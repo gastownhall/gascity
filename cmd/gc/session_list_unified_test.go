@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -428,4 +429,97 @@ func TestRenderSessionListFromAPICarriesLiveness(t *testing.T) {
 			t.Errorf("%s: liveness = %#v, want %q", id, got, want)
 		}
 	}
+}
+
+// sessionListNoteLines returns the stderr lines that report unobserved
+// runtimes.
+func sessionListNoteLines(stderr string) []string {
+	var lines []string
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.Contains(line, "could not observe the runtime") {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// TestSessionListUnobservedRuntimeNote pins #5762's table note on both
+// routes: a table that lists a row whose runtime gc could not observe prints
+// the table unchanged, exits 0, and writes exactly one stderr line naming the
+// count and ids of those sessions; a table with no such row writes none.
+func TestSessionListUnobservedRuntimeNote(t *testing.T) {
+	t.Run("local", func(t *testing.T) {
+		clearGCEnv(t)
+		clearInheritedCityRoutingEnv(t)
+		blind, _, _, _ := seedSessionListLivenessRows(t)
+
+		var stdout, stderr bytes.Buffer
+		if code := doSessionListFallback("", "", false, &stdout, &stderr); code != 0 {
+			t.Fatalf("doSessionListFallback = %d; stderr=%s", code, stderr.String())
+		}
+		want := "gc session list: could not observe the runtime of 1 session (" + blind + "); its STATE may be wrong"
+		if got := sessionListNoteLines(stderr.String()); len(got) != 1 || got[0] != want {
+			t.Fatalf("note lines = %q, want exactly [%q]", got, want)
+		}
+		if strings.Contains(stdout.String(), "could not observe") {
+			t.Fatalf("the note reached stdout: %s", stdout.String())
+		}
+		if !strings.Contains(stdout.String(), blind) {
+			t.Fatalf("the table lost the unobserved row: %s", stdout.String())
+		}
+
+		installSessionListLivenessProvider(t, []string{"live-running"}, nil)
+		stdout.Reset()
+		stderr.Reset()
+		if code := doSessionListFallback("", "", false, &stdout, &stderr); code != 0 {
+			t.Fatalf("doSessionListFallback (all observed) = %d; stderr=%s", code, stderr.String())
+		}
+		if got := sessionListNoteLines(stderr.String()); len(got) != 0 {
+			t.Fatalf("note lines with every runtime observed = %q, want none", got)
+		}
+	})
+
+	t.Run("api", func(t *testing.T) {
+		serve := func(t *testing.T, blindLiveness string) (stdout, stderr string) {
+			t.Helper()
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				row := func(id, state string, running bool, liveness string) map[string]any {
+					return map[string]any{
+						"id": id, "template": "worker", "state": state, "title": "", "session_name": "s-" + id,
+						"provider": "", "created_at": "2026-10-27T10:00:00Z", "attached": false,
+						"running": running, "agent_name": "", "liveness": liveness,
+					}
+				}
+				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+					"items": []map[string]any{
+						row("gc-1", "asleep", false, blindLiveness),
+						row("gc-2", "asleep", false, "not_running"),
+						row("gc-3", "asleep", false, blindLiveness),
+						row("gc-4", "active", true, "running"),
+					},
+				})
+			}))
+			defer ts.Close()
+			var out, errOut bytes.Buffer
+			client := api.NewCityScopedClient(ts.URL, "test-city")
+			if code := routeSessionList(t.TempDir(), "", "", client, "", false, &out, &errOut); code != 0 {
+				t.Fatalf("routeSessionList = %d; stderr=%s", code, errOut.String())
+			}
+			return out.String(), errOut.String()
+		}
+
+		blindOut, blindErr := serve(t, "unobserved")
+		observedOut, observedErr := serve(t, "not_running")
+		want := "gc session list: could not observe the runtime of 2 sessions (gc-1, gc-3); their STATE may be wrong"
+		if got := sessionListNoteLines(blindErr); len(got) != 1 || got[0] != want {
+			t.Fatalf("note lines = %q, want exactly [%q]", got, want)
+		}
+		if blindOut != observedOut {
+			t.Fatalf("stdout differs from the same rows read not_running:\n%s\nvs\n%s", blindOut, observedOut)
+		}
+		if got := sessionListNoteLines(observedErr); len(got) != 0 {
+			t.Fatalf("note lines with every runtime observed = %q, want none", got)
+		}
+	})
 }
