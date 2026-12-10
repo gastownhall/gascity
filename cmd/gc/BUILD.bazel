@@ -2689,6 +2689,7 @@ go_test(
         "subagent_kill_guard_test.go",
         "suggest_test.go",
         "supervisor_bd_change_backoff_test.go",
+        "supervisor_bd_range_test.go",
         "supervisor_binary_mismatch_test.go",
         "supervisor_binary_probe_test.go",
         "supervisor_boot_phases_test.go",

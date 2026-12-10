@@ -564,6 +564,56 @@ func TestBuildSupervisorServiceDataPersistsLogTeeViaSupervisorEnvOptIn(t *testin
 	}
 }
 
+// TestBuildSupervisorServiceDataPersistsBDVersionGuard pins the documented
+// escape hatch for an out-of-range bd: `GC_BD_VERSION_GUARD=warn gc start`
+// regenerates the service file, and the supervisor's own bd range check
+// (supervisorCheckBDRange) reads the override from that service environment.
+// Without the variable in the service file, the shell's override relaxed only
+// gc start's check while the supervisor refused the city. Units written by
+// gc 1.5.2 carry the key too, so a regenerated unit keeps it.
+func TestBuildSupervisorServiceDataPersistsBDVersionGuard(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	t.Setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+	t.Setenv("GC_SUPERVISOR_ENV", "")
+	t.Setenv(bdVersionGuardEnv, "warn")
+
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	if got := supervisorServiceEnvMap(data.ExtraEnv); got[bdVersionGuardEnv] != "warn" {
+		t.Fatalf("ExtraEnv[%s] = %q, want %q without a GC_SUPERVISOR_ENV opt-in (all env: %#v)", bdVersionGuardEnv, got[bdVersionGuardEnv], "warn", got)
+	}
+
+	launchdContent, err := renderSupervisorTemplate(supervisorLaunchdTemplate, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(launchdContent, "<key>"+bdVersionGuardEnv+"</key>") {
+		t.Fatalf("launchd plist missing %s env:\n%s", bdVersionGuardEnv, launchdContent)
+	}
+	systemdContent, err := renderSupervisorTemplate(supervisorSystemdTemplate, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(systemdContent, "Environment="+bdVersionGuardEnv+`="warn"`) {
+		t.Fatalf("systemd unit missing %s env:\n%s", bdVersionGuardEnv, systemdContent)
+	}
+
+	// Unset in the shell: the regenerated service file drops it, so a later
+	// plain `gc start` puts the supervisor back on the enforced range.
+	t.Setenv(bdVersionGuardEnv, "")
+	data, err = buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	if got, ok := supervisorServiceEnvMap(data.ExtraEnv)[bdVersionGuardEnv]; ok {
+		t.Fatalf("ExtraEnv[%s] = %q, want omitted when the shell does not set it", bdVersionGuardEnv, got)
+	}
+}
+
 func TestBuildSupervisorServiceDataIncludesProviderEnv(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
