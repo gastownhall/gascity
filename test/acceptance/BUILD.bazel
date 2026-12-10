@@ -301,13 +301,14 @@ exports_files(
 # GC_ACCEPTANCE_BD_BIN names the cell's bd and nothing else is used: a set
 # override that does not resolve fails the test (helpers.RequireBD).
 #
-#   prev     deps.env BD_PREV_VERSION, the minimum-supported release; until
-#            a 1.4.x patch release it is the current cell's release too
+#   prev     deps.env BD_PREV_VERSION, the minimum-supported release
 #   current  deps.env BD_CURRENT_REF; that commit is the v1.3.4 tag, whose
 #            release binary is @bd_bin_v1_3_4 (scripts/bd_contract_pins_test.go
 #            pins the correspondence)
 BD_CLI_CONTRACT_RUN = "-test.run=^(TestBdBasicCRUD|TestBdDependencies|TestBdDestructive|TestBdWorkflow|TestRunBDIsolatesHOMEFromSharedServerConfig|TestBdReadsScopePortFileUnderWithheldSessionEnv)$$"
 
+# Until a 1.4.x patch release, BD_PREV_VERSION is the current cell's release
+# too (PHASE3 OD-P3-2), so both cells run @bd_bin_v1_4_0.
 go_variant_test(
     name = "bd_cli_contract_prev_test",
     size = "large",
