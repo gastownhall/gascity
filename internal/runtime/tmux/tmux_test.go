@@ -2532,6 +2532,7 @@ func TestIsTransientSendKeysError(t *testing.T) {
 		{"nil error", nil, false},
 		{"not in a mode", fmt.Errorf("tmux send-keys: not in a mode"), true},
 		{"not in a mode wrapped", fmt.Errorf("nudge: %w", fmt.Errorf("tmux send-keys: not in a mode")), true},
+		{"partial paste delivery, not in a mode text", fmt.Errorf("%w: lead-in typed, pasting body: %w", errPartialPasteDelivery, errors.New("tmux paste-buffer: not in a mode")), false},
 		{"session not found", ErrSessionNotFound, false},
 		{"no server", ErrNoServer, false},
 		{"generic error", fmt.Errorf("something else"), false},

@@ -1871,3 +1871,118 @@ func TestNonClaudeFamiliesDeliveryUnchanged(t *testing.T) {
 		}
 	})
 }
+
+// claudeLaneExecutor answers keyed GC_PROVIDER lookups with provider and can
+// fail every paste-buffer, recording each call.
+type claudeLaneExecutor struct {
+	calls     [][]string
+	provider  string
+	failPaste error
+	pastes    int
+}
+
+func (e *claudeLaneExecutor) execute(args []string) (string, error) {
+	cp := append([]string(nil), args...)
+	e.calls = append(e.calls, cp)
+	switch laneSubcommand(cp) {
+	case "show-environment":
+		if e.provider != "" {
+			return "GC_PROVIDER=" + e.provider, nil
+		}
+	case "paste-buffer":
+		e.pastes++
+		if e.failPaste != nil {
+			return "", e.failPaste
+		}
+	}
+	return "", nil
+}
+
+func (e *claudeLaneExecutor) executeCtx(_ context.Context, args []string) (string, error) {
+	return e.execute(args)
+}
+
+// TestClaudePasteLeadInPartialDeliveryNotRetried is AC-5 of issue #7669:
+// when the body paste fails after the lead-in line was typed, the delivery
+// reports errPartialPasteDelivery, the error is not transient — even when
+// its text says "not in a mode", so the retry loop must not replay the
+// delivery and type the lead-in a second time — and the lead-in was typed
+// exactly once.
+func TestClaudePasteLeadInPartialDeliveryNotRetried(t *testing.T) {
+	rows := []struct {
+		name     string
+		pasteErr error
+	}{
+		{"generic paste failure", errors.New("tmux paste-buffer: buffer vanished")},
+		{"not in a mode paste failure", errors.New("tmux paste-buffer: not in a mode")},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			exec := &claudeLaneExecutor{provider: "claude", failPaste: row.pasteErr}
+			cfg := DefaultConfig()
+			cfg.NudgeRetryInterval = time.Millisecond
+			tm := NewTmuxWithConfig(cfg)
+			tm.exec = exec
+
+			text := strings.Repeat("p", 900)
+			err := tm.sendKeysLiteralWithRetry(context.Background(), "gc-claude-pane", text, 300*time.Millisecond)
+			if !errors.Is(err, errPartialPasteDelivery) {
+				t.Fatalf("err = %v, want errPartialPasteDelivery", err)
+			}
+			if isTransientSendKeysError(err) {
+				t.Fatalf("err = %v: a partial paste delivery must not be transient", err)
+			}
+			leadIns := 0
+			for _, typed := range laneTypedTexts(t, exec.calls) {
+				if typed == claudePasteLeadIn {
+					leadIns++
+				}
+			}
+			if leadIns != 1 {
+				t.Fatalf("lead-in typed %d times, want exactly once (calls %q)", leadIns, tmuxSubcommands(exec.calls))
+			}
+			if exec.pastes != 1 {
+				t.Fatalf("paste attempted %d times, want once", exec.pastes)
+			}
+		})
+	}
+}
+
+// A transient failure of the lead-in's own send-keys (the pane's TUI not
+// ready yet) still retries the whole delivery, and the failed attempt
+// pasted nothing: the lead-in line is accepted exactly once, followed by
+// one paste of the body.
+func TestClaudePasteLeadInRetriedAfterTransientLeadInFailure(t *testing.T) {
+	exec := &captureLoadBufferExecutor{fakeExecutor: fakeExecutor{
+		outs: []string{"GC_PROVIDER=claude", "", "", "", "GC_PROVIDER=claude"},
+		errs: []error{nil, nil, errors.New("tmux send-keys: not in a mode")},
+	}}
+	cfg := DefaultConfig()
+	cfg.NudgeRetryInterval = time.Millisecond
+	tm := NewTmuxWithConfig(cfg)
+	tm.exec = exec
+
+	text := strings.Repeat("q", 900)
+	if err := tm.sendKeysLiteralWithRetry(context.Background(), "gc-claude-pane", text, 2*time.Second); err != nil {
+		t.Fatalf("sendKeysLiteralWithRetry: %v", err)
+	}
+	accepted := 0
+	acceptedAt, pasteAt := -1, -1
+	for i, call := range exec.calls {
+		switch laneSubcommand(call) {
+		case "send-keys":
+			if slices.Contains(call, "-l") && exec.accepted(i) && laneTypedTexts(t, [][]string{call})[0] == claudePasteLeadIn {
+				accepted++
+				acceptedAt = i
+			}
+		case "paste-buffer":
+			pasteAt = i
+		}
+	}
+	if accepted != 1 {
+		t.Fatalf("lead-in accepted %d times, want exactly once (calls %q)", accepted, tmuxSubcommands(exec.calls))
+	}
+	if pasteAt < 0 || acceptedAt > pasteAt {
+		t.Fatalf("accepted lead-in at %d, paste at %d, want the paste after the lead-in", acceptedAt, pasteAt)
+	}
+}

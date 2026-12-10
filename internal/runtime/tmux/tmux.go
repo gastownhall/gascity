@@ -2819,8 +2819,13 @@ func (t *Tmux) sendHiddenAttachedText(ctx context.Context, target, text string) 
 // isTransientSendKeysError returns true if the error from tmux send-keys is
 // transient and safe to retry. "not in a mode" occurs when the target pane's
 // TUI hasn't initialized its input handling yet (common during cold startup).
+// A partial paste delivery is never transient: the lead-in line already
+// reached the pane, so a retry would type it a second time (issue #7669).
 func isTransientSendKeysError(err error) bool {
 	if err == nil {
+		return false
+	}
+	if errors.Is(err, errPartialPasteDelivery) {
 		return false
 	}
 	msg := err.Error()
@@ -2919,6 +2924,9 @@ func (t *Tmux) pasteLiteralTextWithLeadIn(ctx context.Context, target, text, lea
 	// Force bracketed paste so multiline nudges arrive as one paste operation
 	// instead of being interpreted as individual keypresses by provider TUIs.
 	if _, err := t.runCtx(ctx, "paste-buffer", "-p", "-d", "-b", bufferName, "-t", paneTarget(target)); err != nil {
+		if leadIn != "" {
+			return fmt.Errorf("%w: lead-in typed, pasting body: %w", errPartialPasteDelivery, err)
+		}
 		return fmt.Errorf("pasting tmux buffer: %w", err)
 	}
 	loaded = false
