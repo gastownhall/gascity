@@ -69,6 +69,7 @@ jq-binary
 pgrep-binary
 lsof-binary
 beads-role
+bd-version-range
 controller
 supervisor-http-api
 supervisor-unit-ownership

@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading Notes
 
+- **`beads.allow_schema_behind_migrate` never migrates a database across a
+  beads series, and gc's own store opens never carry bd's
+  `BD_ALLOW_MIGRATE`.** The opt-in now lets gc's own store migrate only a
+  database already in the linked beads series (main schema cursor at or
+  above the series' first release, v66 for beads 1.3) and only while the
+  pinned bd is not of an older series; anything else fails the native-store
+  preflight and stays on bd, with the `bd migrate schema` an operator runs.
+  An opted-in scope on an external Dolt endpoint whose schema the preflight
+  cannot read (a TLS or credential-command gateway) stays on bd as well,
+  since the opt-in cannot be checked there; with the opt-in off, such a
+  scope opens natively as before and the library's own migrate gate decides.
+  With beads 1.4 linked, the library migrates a store whenever
+  `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE` is in gc's environment, so
+  gc's direct store opens now always run with `BD_ALLOW_MIGRATE` unset, as
+  they already did `BD_ALLOW_REMOTE_MIGRATE` outside the opt-in. As beads
+  advises, do not export either variable where gc runs. (PHASE3 P3-03)
 - **gc no longer migrates an existing bd database's schema; an operator
   does.** `bd migrate schema` is bd's consent to a one-way schema change for
   every client of a database (gastownhall/beads#5920 on a shared server,
@@ -1059,6 +1075,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`gc doctor` reports the city's bd against the supported bd range
+  (`bd-version-range`).** For a city whose stores run bd, the check reads
+  the bd the city runs (its `[workspace.env]` `BD_BIN`/`PATH` pin, else bd on
+  PATH) and reports an ERROR when that version is outside the range this gc
+  supports, with the same message and fix `gc init` and `gc start` use; a
+  pinned bd's fix names the pin. `GC_BD_VERSION_GUARD=warn` (exactly that
+  value) turns the ERROR into a WARNING. A bd version that cannot be read or
+  parsed (a dev build) is a WARNING, since the range was not checked. gc
+  never installs or changes bd, so the check has no `--fix`.
+
 - **Config: `[beads] migrate_command` names the migrator in `bd schema:`
   notices.** When a city's pinned bd is not the binary an operator migrates
   with, `migrate_command` (a one-line Go template over the database's city,
@@ -1274,6 +1300,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The supervisor refuses to start a city on an unsupported bd.** Before
+  anything runs bd, a supervised city whose stores run bd is checked against
+  the supported bd range (bd >= 1.3.0 and < 1.5.0), judging the bd the city
+  runs (its `[workspace.env]` `BD_BIN` or `PATH` pin, or `BD_BIN` in the
+  supervisor's environment, else bd on PATH). A bd outside the range fails
+  the city start with
+  `bd (found vX; this gc supports bd >= 1.3.0 and < 1.5.0); ...` and parks it
+  as a structural init failure (retried hourly, or when `city.toml`
+  changes), with a line naming `GC_BD_VERSION_GUARD=warn` as the override.
+  Exactly `GC_BD_VERSION_GUARD=warn` in the supervisor's environment turns
+  the refusal into one warning per bd binary; `gc start` and
+  `gc supervisor install` now copy it from the calling shell into the
+  launchd or systemd service file, as gc 1.5.2 did. A city whose stores do
+  not run bd (the `file` provider) never reads bd.
 - **Implicit provider agents' workers start with the core pack's builtin
   worker prompt chosen by `formula_v2`: graph-worker by default, pool-worker
   with `formula_v2 = false`.** The choice now holds at launch, on resume and
@@ -1433,6 +1473,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   --inject` stays.
 
 ### Fixed
+
+- **The supervisor retries a parked city as soon as its bd binary changes.**
+  A city whose init failed waited out its backoff even after the operator
+  replaced bd, and a structural failure (a bd schema gate) parked it for an
+  hour. The supervisor now remembers the city's bd binary (its workspace
+  pin, else `bd` on `PATH`) at each init failure; when the binary differs at
+  the next start attempt (upgraded, downgraded, replaced, installed or
+  removed), it clears the backoff, structural included, logs
+  `bd binary changed since the last init failure; retrying now` and retries
+  the city at once. A bd that stays missing or unreadable is no change.
 
 - **gc no longer opens a plain MySQL session on a bd 1.4 proxy's data port,
   and the Dolt cleanup reaper keeps bd 1.4's Dolt child (forward-port of

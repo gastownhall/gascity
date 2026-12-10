@@ -345,7 +345,8 @@ func customTypesStoreEnv(ctx *CheckContext, dir string) ([]string, error) {
 	for key, value := range overrides {
 		out = append(out, key+"="+value)
 	}
-	return out, nil
+	// doctor's bd calls never carry bd's migrate consent (PHASE3 P3-03b).
+	return beads.WithoutBDMigrateConsentEnv(out), nil
 }
 
 // customTypesBDCommand builds a bd invocation for this store: the scrubbed

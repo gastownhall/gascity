@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/doctor"
 	"golang.org/x/mod/semver"
 )
 
@@ -27,8 +28,9 @@ import (
 // BD_PREV_VERSION and the ceiling to the series gc links (go.mod's beads)
 // plus one minor, so a series bump cannot leave the range behind.
 //
-// gc init and gc start judge bd here (checkHardDependencies); the doctor
-// check and the supervisor adopt it in their own changes.
+// gc init and gc start (checkHardDependencies), the supervisor's city start
+// (supervisorCheckBDRange) and gc doctor's bd-version-range check all judge
+// bd here.
 const (
 	bdSupportedMin          = bdMinVersion
 	bdSupportedMaxExclusive = "1.5.0"
@@ -449,4 +451,39 @@ func judgeBDVersion(binary string, warn func(string)) error {
 		return nil
 	}
 	return &bdOutOfRangeError{Verdict: v, Binary: binary}
+}
+
+// bdVersionRangeDoctorReport projects the verdict on the bd executable binary
+// into doctor's report. The message and fix are the refusal gc init and gc
+// start give, so the doctor row and the refusal never disagree.
+func bdVersionRangeDoctorReport(v bdVersionVerdict, binary string) doctor.BDVersionRangeReport {
+	rep := doctor.BDVersionRangeReport{
+		Raw:       v.Raw,
+		Version:   v.Version,
+		Parsed:    v.Parsed,
+		Supported: v.Supported(),
+		Series:    v.Series,
+	}
+	if rep.Parsed && !rep.Supported {
+		rep.Message = bdUnsupportedMessage(v)
+		rep.FixHint = bdOutOfRangeFixHint(v, binary)
+		if bdVersionGuardWarnOnly(bdVersionGuardWarn) {
+			rep.GuardOverride = bdVersionGuardOverrideText()
+		}
+	}
+	return rep
+}
+
+// newBDVersionRangeDoctorCheck returns the bd-version-range doctor check for
+// the bd the city's stores run (cityBDBinary), read through the shared
+// per-binary cache.
+func newBDVersionRangeDoctorCheck(cityPath string) doctor.Check {
+	return doctor.NewBDVersionRangeCheck(func() (doctor.BDVersionRangeReport, error) {
+		binary := cityBDBinary(cityPath)
+		v, err := cachedBDVersion(binary)
+		if err != nil {
+			return doctor.BDVersionRangeReport{}, err
+		}
+		return bdVersionRangeDoctorReport(v, binary), nil
+	})
 }

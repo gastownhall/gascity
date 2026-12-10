@@ -85,8 +85,14 @@ type bdSchemaCity struct {
 	// `migrate` (see bd_split_allowlist.go).
 	split bool
 	// allowBehind reports the city's beads.allow_schema_behind_migrate
-	// opt-in, under which gc's own store open migrates a behind database.
+	// opt-in, under which gc's own store open migrates a behind database
+	// whose main cursor is at or above seriesFloor.
 	allowBehind bool
+	// seriesFloor is the linked beads series' floor cursor
+	// (beads.SchemaCursorSeriesFloor): the opt-in never migrates a database
+	// across a series (PHASE3 P3-03), so below it the notice gives the
+	// operator's command instead.
+	seriesFloor int
 	// migrateCommand is the city's beads.migrate_command template, empty for
 	// gc's default command.
 	migrateCommand string
@@ -99,6 +105,7 @@ func newBdSchemaCity(cityPath string, cfg *config.City) bdSchemaCity {
 		path:        cityPath,
 		split:       workStoreClassHolds(cfg) != nil,
 		allowBehind: cityAllowSchemaBehindMigrate(cityPath, cfg),
+		seriesFloor: beads.SchemaCursorSeriesFloor,
 	}
 	if cfg != nil {
 		city.migrateCommand = cfg.Beads.MigrateCommand
@@ -201,11 +208,16 @@ func (g bdSchemaGap) notice(city bdSchemaCity, bdPath, bdVersion string) string 
 			bdSchemaCursors(g.observed))
 		return b.String()
 	}
-	if city.allowBehind {
+	switch {
+	case city.allowBehind && g.observed.Main < city.seriesFloor:
+		fmt.Fprintf(&b, " beads.allow_schema_behind_migrate is on for this city, but it never migrates a database across a beads series, and this database is below the linked series' floor v%d, so gc leaves it at the schema it has: migrating changes the schema for every client of the database at once, and a bd built for the older schema then refuses it.", city.seriesFloor)
+		b.WriteString(g.twoLaneCaution())
+		fmt.Fprintf(&b, " Once every client of this database runs a bd that knows %s, an operator migrates it with a bd at that schema: %s", bdSchemaCursors(g.linked), g.migrateCommand(city, bdPath))
+	case city.allowBehind:
 		b.WriteString(" beads.allow_schema_behind_migrate is on for this city, so gc's own store migrates it the next time it opens it; that setting is the operator's consent.")
 		b.WriteString(g.twoLaneCaution())
 		fmt.Fprintf(&b, " To migrate it first, once every client of this database runs a bd that knows %s: %s", bdSchemaCursors(g.linked), g.migrateCommand(city, bdPath))
-	} else {
+	default:
 		b.WriteString(" gc migrates a database only while bootstrapping it: migrating changes the schema for every client of the database at once, and a bd built for the older schema then refuses it. Until it is migrated, the pinned bd may refuse it too.")
 		b.WriteString(g.twoLaneCaution())
 		fmt.Fprintf(&b, " Once every client of this database runs a bd that knows %s, an operator migrates it with a bd at that schema: %s", bdSchemaCursors(g.linked), g.migrateCommand(city, bdPath))
