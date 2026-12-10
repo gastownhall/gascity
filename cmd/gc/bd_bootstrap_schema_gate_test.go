@@ -539,6 +539,92 @@ func TestBootstrapSchemaGateSkipsPreexistingDatabase(t *testing.T) {
 			if _, err := os.Stat(f.witnessPath()); err != nil {
 				t.Fatalf("bootstrap witness: %v", err)
 			}
+			if tc.preexisting && f.gap.aheadOfLinked() {
+				// A database the gate does not judge keeps today's
+				// bd-schema notice and CLI fallback.
+				deps := liveBdSchemaDeps
+				deps.read = func(string, bdSchemaScope) (bdSchemaGap, bool, error) { return f.gap, f.gapFound, nil }
+				report := collectBdSchemaReport(newBdSchemaCity(f.city, nil), []bdSchemaScope{{label: "city", root: f.city}}, deps)
+				if len(report.notices) != 1 || !strings.Contains(report.notices[0], bdSchemaCursors(f.gap.observed)) {
+					t.Fatalf("notices = %q, want one carrying the preexisting database's %s", report.notices, bdSchemaCursors(f.gap.observed))
+				}
+			}
+		})
+	}
+}
+
+// TestBootstrapSchemaGateNeverListsForScopesItDoesNotServe pins that the
+// gate's provenance sample never lists the managed catalog for a scope the
+// managed lifecycle does not serve. With a managed port resolvable and a bd
+// on PATH, the scope's kind alone keeps embedded, proxied, provider-owned,
+// DoltLite and skip-managed scopes away from the listing.
+func TestBootstrapSchemaGateNeverListsForScopesItDoesNotServe(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		backend  string
+		metadata string
+		journal  bool
+	}{
+		{"embedded scope", "", `{"database":"dolt","backend":"dolt","dolt_mode":"embedded","dolt_database":"hq"}`, false},
+		{"proxied-server scope", "", `{"database":"dolt","backend":"dolt","dolt_mode":"proxied-server","dolt_database":"hq"}`, false},
+		{"provider-owned scope", "", `{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"hq"}`, true},
+		{"DoltLite city", "doltlite", `{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"hq"}`, false},
+		{"scope bound to a store gc does not serve", "", `{"backend":"dolt","storage_endpoint":"opaque-remote","storage_database":"work"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearInheritedBeadsEnv(t)
+			t.Setenv("GC_BEADS", "")
+			t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+			t.Setenv("GC_BEADS_BACKEND", tc.backend)
+			t.Setenv("BD_BIN", "")
+			cityPath := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(cityPath, ".beads"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(scopeMetadataJSONPath(cityPath), []byte(tc.metadata), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.journal {
+				if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"owned\"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeProviderScopeOwnershipJournal(cityPath, providerScopeOwnershipJournal{
+					Version: 1,
+					Scopes: map[string]providerScopeOwnershipEntry{
+						"city": {
+							ScopePath:      normalizePathForCompare(cityPath),
+							LifecycleOwner: providerScopeLifecycleOwner,
+							State:          providerScopeReady,
+						},
+					},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Everything the sample needs besides eligibility: a bd on PATH
+			// and a resolvable managed port.
+			stubDir := t.TempDir()
+			writeStubBdForTest(t, stubDir, bootstrapGateStubBdVersion)
+			t.Setenv("PATH", stubDir+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin")
+			stop := publishRejectingManagedDoltRuntimeForTest(t, cityPath)
+			defer stop()
+
+			original := managedDoltListUserDatabases
+			t.Cleanup(func() { managedDoltListUserDatabases = original })
+			listed := 0
+			managedDoltListUserDatabases = func(string) ([]string, error) {
+				listed++
+				return nil, nil
+			}
+
+			p, err := sampleBdBootstrapProvenance(cityPath, cityPath, "hq")
+			if err != nil {
+				t.Fatalf("sampleBdBootstrapProvenance: %v, want nil for a scope the gate does not serve", err)
+			}
+			if listed != 0 || p != nil {
+				t.Fatalf("catalog listings=%d provenance=%+v, want no listing and no provenance for a scope the gate does not serve", listed, p)
+			}
 		})
 	}
 }

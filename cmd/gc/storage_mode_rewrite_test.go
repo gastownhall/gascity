@@ -986,6 +986,66 @@ func TestInitializingAnEmbeddedRigNeverRunsManagedDoltInit(t *testing.T) {
 	}
 }
 
+// TestInitializingAnEmbeddedCityNeverRunsManagedDoltInit is the
+// city-scope sibling of the rig guard above, added with #5348's bootstrap
+// schema gate: the gate puts new managed-Dolt work on the init path, and a
+// city whose own store is embedded must stay beneath it. With the managed
+// port resolvable and a bd from a release line far ahead of the linked
+// library first on PATH — the displacement scenario the issue describes —
+// the door still must not call the managed provider and must leave .beads
+// byte-identical. It passes today and must keep passing.
+func TestInitializingAnEmbeddedCityNeverRunsManagedDoltInit(t *testing.T) {
+	cityPath := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cityPath, ".beads", "embeddeddolt", "hq", ".dolt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeScopeMetadata(t, cityPath, map[string]string{
+		"database":      "dolt",
+		"backend":       "dolt",
+		"dolt_mode":     "embedded",
+		"dolt_database": "hq",
+	})
+	if err := os.WriteFile(filepath.Join(cityPath, ".beads", "config.yaml"), []byte(cleanEmbeddedRigConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	callsFile := recordingBdProviderScript(t, cityPath)
+	stubNewerEmbeddedScopeBd(t)
+	publishManagedCityDoltPort(t, cityPath)
+	before := snapshotScopeBeadsFiles(t, cityPath)
+	captureStorageModeChanges(t)
+
+	for pass := 1; pass <= 2; pass++ {
+		if err := initAndHookDir(cityPath, cityPath, "hq"); err != nil {
+			t.Fatalf("initAndHookDir (pass %d): %v", pass, err)
+		}
+		assertScopeBeadsFilesUnchanged(t, fmt.Sprintf("initAndHookDir (pass %d)", pass), before, snapshotScopeBeadsFiles(t, cityPath))
+	}
+	if data, err := os.ReadFile(callsFile); err == nil {
+		t.Fatalf("managed-Dolt provider ran for an embedded city scope; calls:\n%s", data)
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("read provider calls: %v", err)
+	}
+}
+
+// stubNewerEmbeddedScopeBd puts a bd first on PATH that reports a version from
+// a release line far ahead of the beads library gc links, answering the two
+// reads the embedded init door's types registration makes the way a store bd
+// init just created does.
+func stubNewerEmbeddedScopeBd(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		`if [ "$1" = version ]; then printf '%s\n' 'bd version 99.0.0'; fi` + "\n" +
+		"case \"$1 $2\" in\n" +
+		"  'config get') printf '{\"key\":\"types.custom\",\"value\":\"\"}\\n' ;;\n" +
+		"  'types --json') printf '{\"core_types\":[]}\\n' ;;\n" +
+		"esac\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
 // TestInitializingAnAlreadyStampedEmbeddedRigStillScrubsGcsClaims keeps the
 // init door's skip from stranding a rig an earlier gc already stamped: the
 // endpoint claims gc provably owns still come off on the way past.
