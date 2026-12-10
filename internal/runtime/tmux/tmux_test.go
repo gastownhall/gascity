@@ -2630,8 +2630,11 @@ func TestSendKeysLiteralWithRetry_NonTransientFailsFast(t *testing.T) {
 }
 
 func TestSendKeysLiteralWithRetryFallsBackToPasteBufferOnCommandTooLong(t *testing.T) {
-	fe := &fakeExecutor{
-		errs: []error{errors.New("command too long")},
+	// %1 is an unidentified pane: the family lookups the fallback adds are
+	// read-only, and the delivery stays the rejected burst, one staged buffer
+	// and one bracketed paste, with no lead-in and no second send-keys.
+	fe := &literalDeliveryExecutor{
+		fail: map[string][]error{"send-keys": {errors.New("command too long")}},
 	}
 	tm := NewTmuxWithConfig(DefaultConfig())
 	tm.exec = fe
@@ -2641,19 +2644,13 @@ func TestSendKeysLiteralWithRetryFallsBackToPasteBufferOnCommandTooLong(t *testi
 		t.Fatalf("sendKeysLiteralWithRetry() = %v, want nil", err)
 	}
 
-	if len(fe.calls) != 3 {
-		t.Fatalf("tmux calls = %d, want 3: %#v", len(fe.calls), fe.calls)
+	want := []string{"type:large startup prompt", "load:large startup prompt", "paste:-p -d"}
+	if got := inputSteps(t, fe.calls); !slices.Equal(got, want) {
+		t.Fatalf("input steps = %q, want %q", got, want)
 	}
-	first := strings.Join(fe.calls[0], " ")
-	if !strings.Contains(first, "send-keys") || !strings.Contains(first, "-l") {
-		t.Fatalf("first call = %v, want literal send-keys", fe.calls[0])
-	}
-	assertTmuxCommand(t, fe.calls[1], "load-buffer")
-	assertTmuxCommand(t, fe.calls[2], "paste-buffer")
-	third := strings.Join(fe.calls[2], "\x00")
-	for _, want := range []string{"\x00-p\x00", "\x00-d\x00", "\x00-t\x00%1"} {
-		if !strings.Contains(third, want) {
-			t.Fatalf("paste-buffer call = %v, missing %q", fe.calls[2], want)
+	for _, call := range fe.calls {
+		if call[0] == "paste-buffer" && !strings.Contains("\x00"+strings.Join(call, "\x00")+"\x00", "\x00-t\x00%1\x00") {
+			t.Fatalf("paste-buffer call = %v, missing -t %%1", call)
 		}
 	}
 }
