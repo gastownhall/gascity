@@ -331,3 +331,64 @@ func TestCommitStartFailureCommittedStartupDeathAccruesEpisode(t *testing.T) {
 		})
 	}
 }
+
+// errV2Died is a v2 launch's startup death.
+var errV2Died = fmt.Errorf("%w: session %q", runtime.ErrSessionDiedDuringStartup, "s-gc-1")
+
+// v2Episode is the kit row's startup-health episode.
+func v2Episode(t *testing.T, k *txKit) sessionpkg.StartupHealthEpisode {
+	t.Helper()
+	key := startupHealthEpisodeKey(k.p.World.Census.Rows[k.it.Key].Info, "s-gc-1")
+	ep, err := sessionFrontDoor(k.backing).LoadStartupHealthEpisode(key)
+	if err != nil {
+		t.Fatalf("LoadStartupHealthEpisode(%s): %v", key, err)
+	}
+	return ep
+}
+
+// TestV2CommittedStartupDeathAccruesAndKeepsTheAbandon kills a v2 committed
+// start-failure arm that does not accrue the startup-health episode on a
+// startup death, or that changes the abandon's writes: the fifth failed
+// launch of a committed seat dies during startup, settles died-during-startup,
+// accrues one episode failure, and writes the same wake_attempts and
+// quarantine as any other failure.
+func TestV2CommittedStartupDeathAccruesAndKeepsTheAbandon(t *testing.T) {
+	k := failingLaunch(t, errV2Died, "asleep", "sleep_reason", "idle", "wake_attempts", "4")
+	if s := k.runKind(); s.Cause != causeDiedDuringStartup {
+		t.Fatalf("settlement %+v, want died-during-startup", s)
+	}
+	if k.meta("wake_attempts") != "5" || k.meta("sleep_reason") != "quarantine" || k.meta("quarantined_until") == "" {
+		t.Fatalf("attempts %q reason %q quarantined_until %q; want the abandon's accrual and quarantine", k.meta("wake_attempts"), k.meta("sleep_reason"), k.meta("quarantined_until"))
+	}
+	if ep := v2Episode(t, k); ep.ConsecutiveCount != 1 || ep.Kind != sessionpkg.FailureKindOther {
+		t.Fatalf("episode %+v, want one failure accrued", ep)
+	}
+}
+
+// TestReadStartFailureCommittedStartupDeathMatchesLegacy kills a v2
+// committed startup-death accrual that drifts from legacy's: for the same
+// errors and clock, readStartFailure and recordStartupHealthFailure accrue
+// equal episodes (count, kind, backoff, quarantine), a deadline included.
+func TestReadStartFailureCommittedStartupDeathMatchesLegacy(t *testing.T) {
+	for name, err := range map[string]error{
+		"startup death":          errV2Died,
+		"deadline startup death": fmt.Errorf("%w: %w", context.DeadlineExceeded, errV2Died),
+	} {
+		t.Run(name, func(t *testing.T) {
+			v2Store, legacyStore := beads.NewMemStore(), beads.NewMemStore()
+			clk := &clock.Fake{Time: gatherNow}
+			for i := 0; i < defaultMaxWakeAttempts+1; i++ {
+				caps := txCaps{episode: startupHealthRecord{store: v2Store}, start: startCaps{sp: newSimProvider(), clock: newFakePlannerClock(clk.Now())}}
+				readStartFailure(context.Background(), caps, startFailure{cause: causeDiedDuringStartup, err: err, died: true, name: "s-gc-1", episode: "s-gc-1"})
+				recordStartupHealthFailure(sessionpkg.Info{}, "s-gc-1", "", err, sessionFrontDoor(legacyStore), clk, events.Discard, io.Discard)
+				v2, _ := sessionFrontDoor(v2Store).LoadStartupHealthEpisode("s-gc-1")
+				legacy, _ := sessionFrontDoor(legacyStore).LoadStartupHealthEpisode("s-gc-1")
+				if v2.ConsecutiveCount != i+1 || v2.ConsecutiveCount != legacy.ConsecutiveCount || v2.Kind != legacy.Kind ||
+					!v2.BackoffUntil.Equal(legacy.BackoffUntil) || !v2.QuarantinedUntil.Equal(legacy.QuarantinedUntil) {
+					t.Fatalf("failure %d: v2 episode %+v, legacy %+v; want equal", i+1, v2, legacy)
+				}
+				clk.Advance(time.Hour)
+			}
+		})
+	}
+}
