@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api/genclient"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 func sessionListStrPtr(s string) *string { return &s }
@@ -367,5 +368,33 @@ func TestClientListSessionsAsksForWakeReasonsOnlyWhenTold(t *testing.T) {
 	}
 	if strings.Join(asked, "|") != "true|" {
 		t.Errorf("wake_reasons query per request = %q, want true then absent", asked)
+	}
+}
+
+// TestSessionListViewFromGenCarriesLiveness pins the liveness decode: a set
+// value passes through verbatim, and an absent one (an older server) decodes
+// as the empty Liveness — "not checked", never not_running.
+func TestSessionListViewFromGenCarriesLiveness(t *testing.T) {
+	unobserved, notRunning := genclient.Unobserved, genclient.NotRunning
+	items := []genclient.SessionResponse{
+		{Id: "gc-1", State: "active", SessionName: "s1", CreatedAt: "2026-10-28T10:00:00Z", Liveness: &unobserved},
+		{Id: "gc-2", State: "active", SessionName: "s2", CreatedAt: "2026-10-28T10:00:00Z", Liveness: &notRunning},
+		{Id: "gc-3", State: "asleep", SessionName: "s3", CreatedAt: "2026-10-28T10:00:00Z"},
+	}
+	views, err := sessionListViewsFromGen(&genclient.ListBodySessionResponse{Items: &items})
+	if err != nil {
+		t.Fatalf("sessionListViewsFromGen: %v", err)
+	}
+	if len(views) != 3 {
+		t.Fatalf("len(views) = %d, want 3", len(views))
+	}
+	if views[0].Liveness != session.LivenessUnobserved {
+		t.Errorf("gc-1 Liveness = %q, want %q", views[0].Liveness, session.LivenessUnobserved)
+	}
+	if views[1].Liveness != session.LivenessNotRunning {
+		t.Errorf("gc-2 Liveness = %q, want %q", views[1].Liveness, session.LivenessNotRunning)
+	}
+	if views[2].Liveness != "" {
+		t.Errorf("gc-3 Liveness = %q, want empty (older server: not checked, never not_running)", views[2].Liveness)
 	}
 }

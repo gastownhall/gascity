@@ -10008,6 +10008,15 @@
           "last_output": {
             "type": "string"
           },
+          "liveness": {
+            "description": "The runtime overlay's classification of a session recorded active: running (the provider vouches for the runtime), not_running (an observed absence) or unobserved (the provider could not tell, so the state downgrade that accompanies it is a guess). Absent means the runtime was not checked — the session is not recorded active, or it is closed — which is never not_running. A fail-closed consumer reads this field, not state or running, to tell an observed downgrade from a guessed one.",
+            "enum": [
+              "running",
+              "not_running",
+              "unobserved"
+            ],
+            "type": "string"
+          },
           "metadata": {
             "additionalProperties": {
               "type": "string"
@@ -10040,7 +10049,7 @@
             "type": "string"
           },
           "running": {
-            "description": "Whether the session's runtime was live when this response was built, in any open state. It observes the runtime, not the agent: on tmux it is true while the session has a pane whose process has not exited, so a pane still running a launch wrapper or shell before the agent starts reads true, and a pane kept by remain-on-exit after its process exited reads false. GET /session/{id} and GET /sessions read the same probe, which tmux serves from a fleet snapshot refreshed at most every 2 s. Point-in-time: a session in a transitional state (creating, start-pending, draining) can start or stop its process right after; a client confirming quiescence should re-read after its last transition settles.",
+            "description": "Whether the session's runtime was live when this response was built, in any open state. It observes the runtime, not the agent: on tmux it is true while the session has a pane whose process has not exited, so a pane still running a launch wrapper or shell before the agent starts reads true, and a pane kept by remain-on-exit after its process exited reads false. A runtime the provider cannot observe also reads false — liveness tells that apart from an observed absence. GET /session/{id} and GET /sessions read the same probe, which tmux serves from a fleet snapshot refreshed at most every 2 s. Point-in-time: a session in a transitional state (creating, start-pending, draining) can start or stop its process right after; a client confirming quiescence should re-read after its last transition settles.",
             "type": "boolean"
           },
           "session_name": {

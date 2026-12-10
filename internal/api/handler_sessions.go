@@ -60,10 +60,21 @@ type sessionResponse struct {
 	// open state: whether the provider held it live when this response was
 	// built (sessionRuntimeRunning). On tmux that is a pane whose process has
 	// not exited, not proof the agent itself is up: a launch wrapper or shell
-	// pane reads true, a remain-on-exit corpse reads false. A session in a
-	// transitional state (creating, start-pending, draining) can start or stop
-	// its process right after that.
-	Running       bool   `json:"running" doc:"Whether the session's runtime was live when this response was built, in any open state. It observes the runtime, not the agent: on tmux it is true while the session has a pane whose process has not exited, so a pane still running a launch wrapper or shell before the agent starts reads true, and a pane kept by remain-on-exit after its process exited reads false. GET /session/{id} and GET /sessions read the same probe, which tmux serves from a fleet snapshot refreshed at most every 2 s. Point-in-time: a session in a transitional state (creating, start-pending, draining) can start or stop its process right after; a client confirming quiescence should re-read after its last transition settles."`
+	// pane reads true, a remain-on-exit corpse reads false. A runtime the
+	// provider cannot observe reads false here too — Liveness classifies what
+	// the probe actually established. A session in a transitional state
+	// (creating, start-pending, draining) can start or stop its process right
+	// after that.
+	Running bool `json:"running" doc:"Whether the session's runtime was live when this response was built, in any open state. It observes the runtime, not the agent: on tmux it is true while the session has a pane whose process has not exited, so a pane still running a launch wrapper or shell before the agent starts reads true, and a pane kept by remain-on-exit after its process exited reads false. A runtime the provider cannot observe also reads false — liveness tells that apart from an observed absence. GET /session/{id} and GET /sessions read the same probe, which tmux serves from a fleet snapshot refreshed at most every 2 s. Point-in-time: a session in a transitional state (creating, start-pending, draining) can start or stop its process right after; a client confirming quiescence should re-read after its last transition settles."`
+	// Liveness classifies what the runtime overlay established about a
+	// session recorded active when this response was built (the same
+	// classification EnrichInfo records in Info.Liveness): "running" (the
+	// provider vouches for the runtime), "not_running" (an observed absence)
+	// or "unobserved" (the provider could not tell, so the state downgrade
+	// that accompanies it is a guess). Absent means the runtime was not
+	// checked — the session is not recorded active, or it is closed — which
+	// is never "not_running".
+	Liveness      string `json:"liveness,omitempty" enum:"running,not_running,unobserved" doc:"The runtime overlay's classification of a session recorded active: running (the provider vouches for the runtime), not_running (an observed absence) or unobserved (the provider could not tell, so the state downgrade that accompanies it is a guess). Absent means the runtime was not checked — the session is not recorded active, or it is closed — which is never not_running. A fail-closed consumer reads this field, not state or running, to tell an observed downgrade from a guessed one."`
 	ActiveBead    string `json:"active_bead,omitempty"`
 	LastOutput    string `json:"last_output,omitempty"`
 	Model         string `json:"model,omitempty"`
@@ -168,6 +179,7 @@ func sessionToResponse(info session.Info, cfg *config.City) sessionResponse {
 		WorkerDir:   strings.TrimSpace(info.WorkerDir),
 		CreatedAt:   info.CreatedAt.Format(time.RFC3339),
 		Attached:    info.Attached,
+		Liveness:    string(info.Liveness),
 		Rig:         rig,
 	}
 	// Populate pool and agent_kind from config lookup. The pool field is
