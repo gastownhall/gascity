@@ -651,11 +651,11 @@ var initRunDoltConfigGet = func(ctx context.Context, key string) (string, error)
 	return value, nil
 }
 
-// initRunVersion runs "<binary> version" and returns the first line.
-// Tests can override this.
-var initRunVersion = func(binary string) (string, error) {
-	return runVersionProbe(binary)
-}
+// initRunVersion runs "<binary> version", with flags after the verb, and
+// returns the first line. The bd version policy reads bd through it
+// (bdVersionRun), so a stub here answers every version probe gc init and
+// gc start run. Tests can override this.
+var initRunVersion = runVersionProbe
 
 // runVersionProbe runs "<binary> version", with flags after the verb, under
 // the init probes' retry budget and returns the first line of its output.

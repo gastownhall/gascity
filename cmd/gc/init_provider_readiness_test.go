@@ -157,7 +157,7 @@ func stubInitDependencyChecks(t *testing.T) {
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return "bd version " + bdFreshProviderMinVersion, nil
@@ -811,7 +811,7 @@ func TestCheckHardDependenciesRequiresBd13ForPendingProviderScope(t *testing.T) 
 	initLookPath = func(string) (string, error) { return "/usr/bin/tool", nil }
 	t.Cleanup(func() { initLookPath = oldLookPath })
 	oldVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		if binary == "bd" {
 			return "bd version 1.2.1", nil
 		}
@@ -865,7 +865,7 @@ func TestCheckHardDependenciesRequiresBd13ForPendingProviderRig(t *testing.T) {
 			initLookPath = func(string) (string, error) { return "/usr/bin/tool", nil }
 			t.Cleanup(func() { initLookPath = oldLookPath })
 			oldVersion := initRunVersion
-			initRunVersion = func(binary string) (string, error) {
+			initRunVersion = func(binary string, _ ...string) (string, error) {
 				if binary == "bd" {
 					return "bd version 1.2.2", nil
 				}
@@ -895,7 +895,7 @@ func TestFreshProviderBd13FloorAcceptsReleaseCandidateAndRelease(t *testing.T) {
 		want    bool
 	}{{"1.2.2", false}, {"1.3.0-rc.1", true}, {"1.3.0", true}} {
 		t.Run(tt.version, func(t *testing.T) {
-			initRunVersion = func(string) (string, error) { return "bd version " + tt.version, nil }
+			initRunVersion = func(string, ...string) (string, error) { return "bd version " + tt.version, nil }
 			_, got := depMeetsMinVersion("bd", bdFreshProviderMinVersion)
 			if got != tt.want {
 				t.Fatalf("bd %s accepted=%t, want %t", tt.version, got, tt.want)
@@ -1476,7 +1476,7 @@ func TestCheckHardDependenciesTreatsExecGcBeadsBdAsBdContract(t *testing.T) {
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return "bd version " + bdMinVersion, nil
@@ -1512,7 +1512,7 @@ func TestCheckHardDependenciesRequiresBoundedRunnerForBdContract(t *testing.T) {
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return "bd version " + bdMinVersion, nil
@@ -1557,7 +1557,7 @@ func TestCheckHardDependenciesAcceptsPythonFallbackForBdContract(t *testing.T) {
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return "bd version " + bdMinVersion, nil
@@ -1605,7 +1605,7 @@ func TestCheckHardDependenciesEnforcesTheBd130Floor(t *testing.T) {
 			t.Cleanup(func() { initLookPath = oldLookPath })
 
 			oldRunVersion := initRunVersion
-			initRunVersion = func(binary string) (string, error) {
+			initRunVersion = func(binary string, _ ...string) (string, error) {
 				switch binary {
 				case "bd":
 					return "bd version " + tc.bd, nil
@@ -1646,7 +1646,7 @@ func TestCheckHardDependenciesRejectsDoltPreReleaseAtFloor(t *testing.T) {
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "dolt":
 			return "dolt version 2.0.7-rc1", nil
@@ -1702,7 +1702,7 @@ prefix = "fe"
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return "bd version " + bdMinVersion, nil
@@ -1761,7 +1761,7 @@ path = "frontend"
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return "bd version " + bdMinVersion, nil
@@ -1977,7 +1977,7 @@ func TestDoStartForegroundReportsHardDependenciesBeforeDoltIdentity(t *testing.T
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return "bd version " + bdMinVersion, nil

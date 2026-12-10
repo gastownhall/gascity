@@ -1978,6 +1978,7 @@ go_test(
         "infra_scope_integration_test.go",
         "infra_scope_test.go",
         "init_bd_version_floor_doc_test.go",
+        "init_bd_version_range_test.go",
         "init_existing_store_test.go",
         "init_from_hosted_dolt_test.go",
         "init_hosted_dolt_selector_test.go",

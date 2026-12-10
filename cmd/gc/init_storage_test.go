@@ -25,7 +25,7 @@ import (
 func stubInitBDVersion(t *testing.T, line string) {
 	t.Helper()
 	prev := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		if filepath.Base(binary) != "bd" {
 			return prev(binary)
 		}
@@ -581,7 +581,7 @@ func TestInitStorageSplitOnAFileStoreNeverProbesBD(t *testing.T) {
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_SESSION", "")
 	prev := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		if filepath.Base(binary) == "bd" {
 			t.Errorf("gc init probed bd for a file-store city")
 		}

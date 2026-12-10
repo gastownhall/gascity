@@ -337,9 +337,11 @@ const bdVersionTextFlag = "--json=false"
 // bdVersionTextFlag (cobra's unknown-flag error).
 const bdUnknownJSONFlag = "unknown flag: --json"
 
-// bdVersionRun runs `<binary> version` with flags and returns the first line.
-// Tests replace it.
-var bdVersionRun = runVersionProbe
+// bdVersionRun runs `<binary> version` with flags and returns the first line,
+// through initRunVersion. Tests replace either.
+var bdVersionRun = func(binary string, flags ...string) (string, error) {
+	return initRunVersion(binary, flags...)
+}
 
 // readBDVersionLine reads the first line of `<binary> version --json=false`
 // (bdVersionTextFlag). A bd that refuses the flag (bdUnknownJSONFlag) is
