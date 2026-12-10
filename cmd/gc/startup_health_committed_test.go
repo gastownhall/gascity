@@ -13,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
@@ -184,6 +185,24 @@ func (h *committedStartupDeathHarness) nextStart(n int) time.Time {
 	return time.Time{}
 }
 
+func (h *committedStartupDeathHarness) alerts() int {
+	h.t.Helper()
+	n := 0
+	for _, e := range h.rec.Events {
+		if e.Type == events.SessionStartupHealthAlert {
+			n++
+		}
+	}
+	return n
+}
+
+func (h *committedStartupDeathHarness) doctor() *doctor.CheckResult {
+	h.t.Helper()
+	return newStartupHealthEpisodesCheck(&config.City{}, h.t.TempDir(), func(string) (beads.Store, error) {
+		return h.env.store, nil
+	}).Run(&doctor.CheckContext{})
+}
+
 // TestCommittedPoolSessionStartupDeathsAccrueStartupHealthEpisode kills a
 // committed start-failure arm that does not feed the startup-health
 // episode (#5442, Recipe A): each startup death of a committed pool row's
@@ -224,6 +243,36 @@ func TestCommittedPoolSessionStartupDeathsAccrueStartupHealthEpisode(t *testing.
 			if starts := h.tick(); starts != 0 {
 				t.Fatalf("failure 6: %d start(s) after the bead quarantine lapsed, before the episode hold %v", starts, hold)
 			}
+		}
+	}
+}
+
+// TestCommittedPoolSessionStartupDeathAlertsOnceAndDoctorErrors kills a
+// committed startup-death loop that never escalates (#5442: "a
+// permanently-wedged pool worker is not reported as such by any doctor
+// check"): the fifth consecutive startup death records exactly one
+// session.startup_health_alert, failures 6-7 record no more, and from the
+// fifth the startup-health-episodes doctor check errors naming the episode.
+func TestCommittedPoolSessionStartupDeathAlertsOnceAndDoctorErrors(t *testing.T) {
+	h := newCommittedStartupDeathHarness(t)
+	for n := 1; n <= 7; n++ {
+		h.nextStart(n)
+		want := 0
+		if n >= defaultMaxWakeAttempts {
+			want = 1
+		}
+		if got := h.alerts(); got != want {
+			t.Fatalf("failure %d: %d startup-health alert(s), want %d", n, got, want)
+		}
+		if n < defaultMaxWakeAttempts {
+			continue
+		}
+		result := h.doctor()
+		if result.Status != doctor.StatusError {
+			t.Fatalf("failure %d: doctor status %v, want error (%#v)", n, result.Status, result)
+		}
+		if details := strings.Join(result.Details, "\n"); !strings.Contains(details, h.episodeKey) {
+			t.Fatalf("failure %d: doctor details do not name episode %s:\n%s", n, h.episodeKey, details)
 		}
 	}
 }
