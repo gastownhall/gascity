@@ -1417,6 +1417,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`gc init`, `gc register`, and `gc start` no longer print a systemd
+  install error when a supervisor is already serving the home.** The
+  platform-service install is still refreshed on hosts with a service
+  manager. Where none can host a unit (a foreground supervisor under a
+  container init, or a shell without a user-systemd session) the only
+  thing the install could do was fail and tell the user to enable
+  lingering or start a supervisor that was already running.
 - **`gc hook --claim` no longer panics on Windows.** mvdan.cc/sh v3.13.1
   translated the glob `*[![:space:]]*` in the generated work query into a
   regexp with no closing bracket, so the work query's identity loop
