@@ -2608,6 +2608,7 @@ go_test(
         "start_deferral_memo_test.go",
         "start_gate_classification_test.go",
         "start_output_test.go",
+        "startup_death_keyless_bound_repro_test.go",
         "startup_delivered_flag_comment_test.go",
         "startup_health_backoff_test.go",
         "startup_health_committed_test.go",
