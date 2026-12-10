@@ -9884,3 +9884,159 @@ func TestCityRuntimeReloadRunsBeadsLifecycleWhenBeadsConfigChanges(t *testing.T)
 		t.Fatalf("beads lifecycle ran %d time(s) after the unchanged follow-up reload; want to stay at 1", len(*calls))
 	}
 }
+
+// newReloadGateRuntime builds a runtime over an already-written city.toml so a
+// test can drive reloadConfigTraced directly, with the lifecycle seam left for
+// the test to observe.
+func newReloadGateRuntime(t *testing.T, cityPath string) *CityRuntime {
+	t.Helper()
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	cfg, err := config.Load(osFS{}, tomlPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	sp := runtime.NewFake()
+	cr := newTestCityRuntime(t, CityRuntimeParams{
+		CityPath:  cityPath,
+		CityName:  "test-city",
+		TomlPath:  tomlPath,
+		LogPrefix: "gc reload",
+		Cfg:       cfg,
+		SP:        sp,
+		BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+			return DesiredStateResult{State: map[string]TemplateParams{}}
+		},
+		Dops:   newDrainOps(sp),
+		Rec:    events.Discard,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	})
+	cs := newControllerState(context.Background(), cfg, sp, events.NewFake(), "test-city", cityPath)
+	cs.cityBeadStore = beads.NewMemStore()
+	cr.setControllerState(cs)
+	cr.sessionDrains = newDrainTracker()
+	return cr
+}
+
+// writeReloadDaemonOnlyToml rewrites the city config changing only [daemon],
+// the canonical "nothing the bead lifecycle reads" reload.
+func writeReloadDaemonOnlyToml(t *testing.T, cityPath, shutdownTimeout string) {
+	t.Helper()
+	doc := "[workspace]\nname = \"test-city\"\n\n[beads]\nprovider = \"file\"\n\n[session]\nprovider = \"fake\"\n\n[daemon]\nshutdown_timeout = \"" + shutdownTimeout + "\"\n"
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(doc), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+}
+
+// Without a snapshot the gate must fall back to running the lifecycle: a first
+// changed reload runs and records, a failed run leaves no record behind, and
+// provider teardown voids the record so the next reload runs again
+// (issue #8848).
+func TestCityRuntimeReloadBeadsLifecycleWithoutRecord(t *testing.T) {
+	t.Run("first reload without boot runs and records", func(t *testing.T) {
+		cityPath := t.TempDir()
+		writeCityRuntimeConfig(t, filepath.Join(cityPath, "city.toml"), "fake")
+		t.Cleanup(func() { clearBeadsReloadLifecycleRecord(cityPath) })
+		cr := newReloadGateRuntime(t, cityPath)
+		calls := countCityRuntimeStartBeadsLifecycle(t)
+		lastProviderName := "fake"
+
+		writeReloadDaemonOnlyToml(t, cityPath, "1s")
+		reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+		if reply.Outcome != reloadOutcomeApplied {
+			t.Fatalf("reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeApplied, reply.Error)
+		}
+		if len(*calls) != 1 {
+			t.Fatalf("beads lifecycle ran %d time(s) on the first reload without a boot record; want 1", len(*calls))
+		}
+
+		writeReloadDaemonOnlyToml(t, cityPath, "2s")
+		reply = cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+		if reply.Outcome != reloadOutcomeApplied {
+			t.Fatalf("second reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeApplied, reply.Error)
+		}
+		if len(*calls) != 1 {
+			t.Fatalf("beads lifecycle ran %d time(s) on the follow-up unchanged reload; want to stay at 1", len(*calls))
+		}
+	})
+
+	t.Run("failed run leaves no record", func(t *testing.T) {
+		cityPath := t.TempDir()
+		writeCityRuntimeConfig(t, filepath.Join(cityPath, "city.toml"), "fake")
+		t.Cleanup(func() { clearBeadsReloadLifecycleRecord(cityPath) })
+		cr := newReloadGateRuntime(t, cityPath)
+
+		calls := 0
+		failFirst := true
+		prev := cityRuntimeStartBeadsLifecycle
+		cityRuntimeStartBeadsLifecycle = func(_ string, _ string, _ *config.City, _ cityStoreRecord, _ io.Writer) error {
+			calls++
+			if failFirst {
+				failFirst = false
+				return errors.New("simulated lifecycle failure")
+			}
+			return nil
+		}
+		t.Cleanup(func() { cityRuntimeStartBeadsLifecycle = prev })
+		lastProviderName := "fake"
+
+		writeReloadDaemonOnlyToml(t, cityPath, "1s")
+		reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+		if reply.Outcome != reloadOutcomeFailed {
+			t.Fatalf("reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeFailed, reply.Error)
+		}
+		if calls != 1 {
+			t.Fatalf("beads lifecycle ran %d time(s) on the failing reload; want 1", calls)
+		}
+
+		writeReloadDaemonOnlyToml(t, cityPath, "2s")
+		reply = cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+		if reply.Outcome != reloadOutcomeApplied {
+			t.Fatalf("second reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeApplied, reply.Error)
+		}
+		if calls != 2 {
+			t.Fatalf("beads lifecycle ran %d time(s) after the failed reload; want the follow-up to run (2)", calls)
+		}
+
+		writeReloadDaemonOnlyToml(t, cityPath, "3s")
+		reply = cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+		if reply.Outcome != reloadOutcomeApplied {
+			t.Fatalf("third reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeApplied, reply.Error)
+		}
+		if calls != 2 {
+			t.Fatalf("beads lifecycle ran %d time(s) after the successful follow-up; want to stay at 2", calls)
+		}
+	})
+
+	t.Run("provider teardown voids the record", func(t *testing.T) {
+		cityPath := t.TempDir()
+		writeCityRuntimeConfig(t, filepath.Join(cityPath, "city.toml"), "fake")
+		t.Cleanup(func() { clearBeadsReloadLifecycleRecord(cityPath) })
+		bootFileProviderCityForReload(t, cityPath)
+		cr := newReloadGateRuntime(t, cityPath)
+		calls := countCityRuntimeStartBeadsLifecycle(t)
+		lastProviderName := "fake"
+
+		writeReloadDaemonOnlyToml(t, cityPath, "1s")
+		reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+		if reply.Outcome != reloadOutcomeApplied {
+			t.Fatalf("reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeApplied, reply.Error)
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("beads lifecycle restarted %d time(s) for an unchanged reload after boot; want 0", len(*calls))
+		}
+
+		if err := shutdownBeadsProvider(cityPath); err != nil {
+			t.Fatalf("shutdown beads provider: %v", err)
+		}
+
+		writeReloadDaemonOnlyToml(t, cityPath, "2s")
+		reply = cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+		if reply.Outcome != reloadOutcomeApplied {
+			t.Fatalf("second reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeApplied, reply.Error)
+		}
+		if len(*calls) != 1 {
+			t.Fatalf("beads lifecycle ran %d time(s) on the first reload after teardown; want 1", len(*calls))
+		}
+	})
+}
