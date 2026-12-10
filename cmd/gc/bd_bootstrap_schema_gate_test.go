@@ -145,8 +145,10 @@ type bootstrapGateFixture struct {
 	database string
 	// bdPath is the bd the scope resolves, the stub first on PATH.
 	bdPath string
-	// preexisting lists the database in the catalog before the init.
+	// preexisting lists the database in the catalog before the init;
+	// listErr fails every catalog listing.
 	preexisting bool
+	listErr     error
 	// gap is what the gate's schema read returns.
 	gap      bdSchemaGap
 	gapFound bool
@@ -231,6 +233,9 @@ esac
 	oldList := managedDoltListUserDatabases
 	managedDoltListUserDatabases = func(string) ([]string, error) {
 		f.lists++
+		if f.listErr != nil {
+			return nil, f.listErr
+		}
 		if f.preexisting || initRan() {
 			return []string{f.database}, nil
 		}
@@ -353,6 +358,22 @@ func TestInitAndHookDirRefusesUnpinnedBootstrapAheadOfLinkedSchema(t *testing.T)
 		}
 		if f.waits != 0 || f.hookInstallRan() {
 			t.Fatalf("init proceeded past an unverified bootstrap: waits=%d hook install ran=%t", f.waits, f.hookInstallRan())
+		}
+	})
+
+	t.Run("catalog unreadable before init", func(t *testing.T) {
+		f := newBootstrapGateFixture(t, true)
+		f.setGap(proxyendpoint.Cursors{Main: linked.Main + 1, Ignored: linked.Ignored})
+		f.listErr = errors.New("connection refused")
+		err := initAndHookDirResolvingDatabase(f.city, f.city, "gc", nil)
+		if err == nil || !strings.Contains(err.Error(), "listing the managed Dolt catalog before initializing scope") || !strings.Contains(err.Error(), "connection refused") {
+			t.Fatalf("err = %v, want the catalog listing failure in context", err)
+		}
+		if _, statErr := os.Stat(f.witnessPath()); !os.IsNotExist(statErr) {
+			t.Fatalf("bootstrap witness stat = %v, want absent: init ran without knowing whether it creates the database", statErr)
+		}
+		if f.reads != 0 || len(f.drops) != 0 || f.waits != 0 || f.hookInstallRan() {
+			t.Fatalf("init went on past an unreadable catalog: schema reads=%d drops=%q readiness waits=%d hook install ran=%t", f.reads, f.drops, f.waits, f.hookInstallRan())
 		}
 	})
 

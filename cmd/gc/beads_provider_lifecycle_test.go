@@ -193,6 +193,7 @@ func TestStartBeadsLifecycleTreatsDoltMetadataWithoutModeAsLegacyDirect(t *testi
 	}
 	t.Setenv("GC_DOLT", "")
 	writeReachableProviderManagedDoltState(t, cityPath)
+	stubManagedDoltCatalogForTest(t, "hq")
 	cfg, err := loadCityConfig(cityPath, io.Discard)
 	if err != nil {
 		t.Fatal(err)
@@ -14242,6 +14243,7 @@ func TestStartBeadsLifecycleKeepsNoJournalCityOnLegacyDirectPath(t *testing.T) {
 	// the lifecycle reaches its following init call. It is deliberately absent
 	// for the classification above.
 	writeReachableProviderManagedDoltState(t, cityPath)
+	stubManagedDoltCatalogForTest(t)
 	cfg, err := loadCityConfig(cityPath, io.Discard)
 	if err != nil {
 		t.Fatal(err)

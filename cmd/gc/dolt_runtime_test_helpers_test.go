@@ -134,3 +134,16 @@ while True:
 	}
 	t.Fatalf("managed port blocker on %d did not become ready", port)
 }
+
+// stubManagedDoltCatalogForTest makes the managed Dolt catalog list exactly
+// databases. Fixtures whose reachable port is a bare TCP listener, not a Dolt
+// server, use it so the bootstrap schema gate's pre-init catalog sample reads
+// a catalog instead of failing the init.
+func stubManagedDoltCatalogForTest(t *testing.T, databases ...string) {
+	t.Helper()
+	original := managedDoltListUserDatabases
+	t.Cleanup(func() { managedDoltListUserDatabases = original })
+	managedDoltListUserDatabases = func(string) ([]string, error) {
+		return append([]string(nil), databases...), nil
+	}
+}
