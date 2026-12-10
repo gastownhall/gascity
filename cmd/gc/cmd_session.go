@@ -1001,8 +1001,32 @@ func renderSessionListFromAPI(cr api.CachedRead[[]api.SessionListView], stateFil
 	}
 	_ = w.Flush() //nolint:errcheck // best-effort stdout
 
+	writeUnobservedRuntimeNote(stderr, sessionListJSONRowsFromAPI(cr.Body))
 	writeCacheAgeFooter(stderr, cr.AgeSeconds, cr.Refresh)
 	return 0
+}
+
+// writeUnobservedRuntimeNote writes one stderr line after a session list
+// table naming the listed sessions whose runtime gc could not observe
+// (liveness unobserved): the table reads their STATE as asleep, which may be
+// wrong. It writes nothing when every listed runtime was observed or not
+// checked. Both routes' table renderers call it.
+func writeUnobservedRuntimeNote(stderr io.Writer, rows []sessionListJSONRow) {
+	var ids []string
+	for _, r := range rows {
+		if r.Liveness == session.LivenessUnobserved {
+			ids = append(ids, r.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	noun, pronoun := "sessions", "their"
+	if len(ids) == 1 {
+		noun, pronoun = "session", "its"
+	}
+	fmt.Fprintf(stderr, "gc session list: could not observe the runtime of %d %s (%s); %s STATE may be wrong\n", //nolint:errcheck // best-effort stderr
+		len(ids), noun, strings.Join(ids, ", "), pronoun)
 }
 
 // sessionListAge formats a session's age for the list table; a zero creation
@@ -1188,6 +1212,7 @@ func doSessionListFallback(stateFilter, templateFilter string, jsonOutput bool, 
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", s.ID, s.Template, state, reason, target, title, workDir, age, lastActive, lastNudge) //nolint:errcheck // best-effort stdout
 	}
 	_ = w.Flush() //nolint:errcheck // best-effort stdout
+	writeUnobservedRuntimeNote(stderr, sessionListJSONRows(sessions))
 	return 0
 }
 
