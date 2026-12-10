@@ -9758,7 +9758,13 @@ func TestDispatchOrders_StartupPassDefersOrderTrackingRetention(t *testing.T) {
 	// seeds and backup state from now.
 	cr, store, _ := seedRetentionWatchdogCity(t, time.Now(), time.Hour)
 	cr.wispIndexMigrationApplied = true
-	cr.od = &countingOrderDispatcher{}
+	cr.managedDoltOwned = func(string) (bool, error) { return false, nil }
+	od := &countingOrderDispatcher{}
+	cr.od = od
+	// The lane pass runs the FS-pressure gate; a busy host must not skip it.
+	origPressurePath := fsPressurePath
+	fsPressurePath = filepath.Join(t.TempDir(), "absent-pressure")
+	t.Cleanup(func() { fsPressurePath = origPressurePath })
 
 	cr.dispatchOrders(context.Background(), cr.cityPath)
 
@@ -9770,5 +9776,27 @@ func TestDispatchOrders_StartupPassDefersOrderTrackingRetention(t *testing.T) {
 	}
 	if !cr.orderTrackingRetentionWatchdogLast.IsZero() {
 		t.Fatalf("orderTrackingRetentionWatchdogLast = %v, want the zero time so the first orders-lane pass finds retention due", cr.orderTrackingRetentionWatchdogLast)
+	}
+
+	// First orders-lane pass: the deferred retention runs, off the readiness
+	// path, and prunes the two oldest past the retain-10 floor.
+	cr.runOrdersLanePass(context.Background(), cr.cityPath, ordersLaneReasonCadence)
+
+	for _, id := range []string{"guard-00", "guard-01"} {
+		if _, err := store.Get(id); !errors.Is(err, beads.ErrNotFound) {
+			t.Fatalf("Get(%s) err = %v, want ErrNotFound (pruned by the first lane pass)", id, err)
+		}
+	}
+	for i := 2; i < minClosedOrderTrackingRetained+2; i++ {
+		id := fmt.Sprintf("guard-%02d", i)
+		if _, err := store.Get(id); err != nil {
+			t.Fatalf("%s should be preserved at the retain floor: %v", id, err)
+		}
+	}
+	if cr.orderTrackingRetentionWatchdogLast.IsZero() {
+		t.Fatal("orderTrackingRetentionWatchdogLast is zero after the first lane pass: deferred retention must stamp the watchdog")
+	}
+	if od.dispatches != 2 {
+		t.Fatalf("dispatches after the first lane pass = %d, want 2", od.dispatches)
 	}
 }
