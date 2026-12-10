@@ -481,3 +481,42 @@ func TestBootstrapSchemaGateHonorsExplicitPin(t *testing.T) {
 		})
 	}
 }
+
+// TestBootstrapSchemaGateSkipsPreexistingDatabase pins that the gate acts only
+// on a database the init creates: a database already in the managed catalog
+// before the init is neither refused nor dropped at any schema (the bd-schema
+// notice covers it), and a fresh bootstrap at or behind the linked schema
+// proceeds untouched.
+func TestBootstrapSchemaGateSkipsPreexistingDatabase(t *testing.T) {
+	linked := linkedCursorsForTest()
+	for _, tc := range []struct {
+		name        string
+		preexisting bool
+		observed    proxyendpoint.Cursors
+		wantReads   int
+	}{
+		{"preexisting database ahead", true, proxyendpoint.Cursors{Main: linked.Main + 1, Ignored: linked.Ignored + 1}, 0},
+		{"preexisting database behind", true, proxyendpoint.Cursors{Main: linked.Main - 1, Ignored: linked.Ignored}, 0},
+		{"fresh database at the linked schema", false, linked, 1},
+		{"fresh database behind", false, proxyendpoint.Cursors{Main: linked.Main - 1, Ignored: linked.Ignored}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBootstrapGateFixture(t, true)
+			f.preexisting = tc.preexisting
+			f.setGap(tc.observed)
+
+			if err := initAndHookDirResolvingDatabase(f.city, f.city, "gc", nil); err != nil {
+				t.Fatalf("initAndHookDirResolvingDatabase: %v", err)
+			}
+			if f.reads != tc.wantReads || len(f.drops) != 0 {
+				t.Fatalf("schema reads=%d drops=%q, want %d reads and no drop", f.reads, f.drops, tc.wantReads)
+			}
+			if f.waits != 1 || f.verifies != 1 || !f.hookInstallRan() {
+				t.Fatalf("init stopped short: waits=%d verifies=%d hook install ran=%t", f.waits, f.verifies, f.hookInstallRan())
+			}
+			if _, err := os.Stat(f.witnessPath()); err != nil {
+				t.Fatalf("bootstrap witness: %v", err)
+			}
+		})
+	}
+}
