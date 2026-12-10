@@ -347,6 +347,16 @@ func startBeadsLifecycleResolvingCityDatabase(cityPath string, cfg *config.City,
 				fmt.Fprintf(stderr, "init rig %q beads: %v; leaving the rig unserved until its database is migrated\n", cfg.Rigs[i].Name, err) //nolint:errcheck // best-effort stderr
 				continue
 			}
+			// A rig whose fresh bootstrap the schema gate refused (an
+			// unpinned bd would have left it ahead of the linked schema)
+			// waits for an operator to pin a compatible bd. Leave that rig
+			// unserved the same way rather than take the whole city down
+			// for it.
+			var refused *bdBootstrapSchemaAheadError
+			if errors.As(err, &refused) {
+				fmt.Fprintf(stderr, "init rig %q beads: %v; leaving the rig unserved until a compatible bd is pinned\n", cfg.Rigs[i].Name, err) //nolint:errcheck // best-effort stderr
+				continue
+			}
 			return fmt.Errorf("init rig %q beads: %w", cfg.Rigs[i].Name, err)
 		}
 	}

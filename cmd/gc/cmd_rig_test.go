@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -3346,6 +3347,59 @@ func TestDoRigAdd_AdoptWithBdContractProvider_NonAdoptControlInvokesInit(t *test
 	}
 	if len(initCalls) == 0 {
 		t.Fatalf("control: non-adopt rig add invoked initAndHookDir 0 times; stub not wired in? stderr=%s", stderr.String())
+	}
+}
+
+// TestDoRigAdd_ReturnsBootstrapSchemaRefusal pins #5348 AC-6's rig-add half:
+// `gc rig add` runs the same init door the lifecycle does, so a rig whose
+// fresh bootstrap the schema gate refused — an unpinned bd would have left
+// it ahead of the linked schema — surfaces that refusal as the command's
+// error instead of registering a rig gc cannot read.
+func TestDoRigAdd_ReturnsBootstrapSchemaRefusal(t *testing.T) {
+	cityPath := t.TempDir()
+	writeSchema2RigCity(t, cityPath, "test-city", "[workspace]\n", "")
+	provider := filepath.Join(cityPath, "gc-beads-bd")
+	if err := os.WriteFile(provider, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_BEADS", "exec:"+provider)
+	t.Setenv("GC_DOLT", "")
+
+	origEnsure := initDirIfReadyEnsureBeadsProvider
+	origInit := initDirIfReadyInitAndHookDir
+	origWait := initDirIfReadyWaitForManagedDolt
+	t.Cleanup(func() {
+		initDirIfReadyEnsureBeadsProvider = origEnsure
+		initDirIfReadyInitAndHookDir = origInit
+		initDirIfReadyWaitForManagedDolt = origWait
+	})
+	initDirIfReadyEnsureBeadsProvider = func(string) error { return nil }
+	initDirIfReadyWaitForManagedDolt = func(string, time.Duration) error { return nil }
+	initDirIfReadyInitAndHookDir = func(_, _, _ string) error {
+		return &bdBootstrapSchemaAheadError{
+			bdPath:    "/opt/new-bd/bin/bd",
+			bdVersion: "bd version 2.0.0",
+			database:  "rf",
+			observed:  proxyendpoint.Cursors{Main: 67, Ignored: 26},
+			linked:    proxyendpoint.Cursors{Main: 66, Ignored: 26},
+		}
+	}
+
+	rigPath := filepath.Join(t.TempDir(), "fresh-rig")
+	if err := os.MkdirAll(filepath.Join(rigPath, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := doRigAdd(fsys.OSFS{}, cityPath, rigPath, nil, "", "rf", "", false, false, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("doRigAdd = 0, want nonzero: a bootstrap the gate refused is rig add's error (stderr=%s)", stderr.String())
+	}
+	out := stderr.String()
+	for _, want := range []string{"gc rig add:", "ahead of the beads library linked into gc", "[workspace.env] BD_BIN"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stderr does not carry %q of the refusal:\n%s", want, out)
+		}
 	}
 }
 

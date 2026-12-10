@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -623,5 +624,49 @@ func TestBootstrapSchemaGateNeverListsForScopesItDoesNotServe(t *testing.T) {
 				t.Errorf("provenance = %+v, want the zero provenance for a scope the gate does not serve", p)
 			}
 		})
+	}
+}
+
+// TestStartBeadsLifecycleLeavesRefusedRigUnserved pins AC-6 of #5348: a rig
+// whose fresh bootstrap the gate refused does not take the city down with
+// it. startBeadsLifecycle reports the rig unserved with the refusal and the
+// pin remedy on stderr and goes on to init the rigs whose stores did open —
+// the same deal a schema-skewed rig gets; `gc rig add` runs the same door,
+// so it returns the refusal. Any other rig init failure still fails the
+// lifecycle.
+func TestStartBeadsLifecycleLeavesRefusedRigUnserved(t *testing.T) {
+	cityPath, cfg := startBeadsLifecycleFixtureForTest(t, "refused", "healthy")
+	useBdSchemaNoticesForTest(t)
+	var inited []string
+	old := startBeadsLifecycleInitRig
+	startBeadsLifecycleInitRig = func(_, dir, _ string) error {
+		inited = append(inited, dir)
+		if dir == cfg.Rigs[0].Path {
+			gap, _ := gateAheadGap(67, 26)
+			return &bdBootstrapSchemaAheadError{
+				bdPath:    "/opt/new-bd/bin/bd",
+				bdVersion: "bd version 2.0.0",
+				database:  "rf",
+				observed:  gap.observed,
+				linked:    gap.linked,
+			}
+		}
+		return nil
+	}
+	t.Cleanup(func() { startBeadsLifecycleInitRig = old })
+
+	var stderr bytes.Buffer
+	if err := startBeadsLifecycle(cityPath, "test-city", cfg, &stderr); err != nil {
+		t.Fatalf("startBeadsLifecycle: %v, want nil: a refused rig is left unserved, not taken as the city's failure", err)
+	}
+	if len(inited) != 2 || inited[1] != cfg.Rigs[1].Path {
+		t.Fatalf("rigs initialized = %v, want both, the healthy one after the refused one", inited)
+	}
+	out := stderr.String()
+	if !strings.Contains(out, `init rig "refused" beads:`) || !strings.Contains(out, "leaving the rig unserved until a compatible bd is pinned") {
+		t.Fatalf("stderr does not report the refused rig with its remedy:\n%s", out)
+	}
+	if !strings.Contains(out, "[workspace.env] BD_BIN") {
+		t.Errorf("stderr does not name the pin remedy; the refusal text carries it:\n%s", out)
 	}
 }
