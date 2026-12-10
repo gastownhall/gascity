@@ -1042,6 +1042,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`gc doctor` reports the city's bd against the supported bd range
+  (`bd-version-range`).** For a city whose stores run bd, the check reads
+  the bd the city runs (its `[workspace.env]` `BD_BIN`/`PATH` pin, else bd on
+  PATH) and reports an ERROR when that version is outside the range this gc
+  supports, with the same message and fix `gc init` and `gc start` use; a
+  pinned bd's fix names the pin. `GC_BD_VERSION_GUARD=warn` (exactly that
+  value) turns the ERROR into a WARNING. A bd version that cannot be read or
+  parsed (a dev build) is a WARNING, since the range was not checked. gc
+  never installs or changes bd, so the check has no `--fix`.
+
 - **Config: `[beads] migrate_command` names the migrator in `bd schema:`
   notices.** When a city's pinned bd is not the binary an operator migrates
   with, `migrate_command` (a one-line Go template over the database's city,
