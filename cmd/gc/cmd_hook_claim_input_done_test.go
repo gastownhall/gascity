@@ -796,3 +796,20 @@ func keptIDs(kept []beads.Bead) []string {
 	}
 	return ids
 }
+
+// TestWorkflowInputDoneCompleteWhenNoOwnDrainRecordedTheConvoy is the
+// unchanged retirement shape (#6475): input members all terminal and no
+// drain of this root ever fanned the convoy out. The workflow really has
+// nothing left to wait on, so the input is complete and the claim retires it
+// as skipped; the drain-record rule must not widen into this case.
+func TestWorkflowInputDoneCompleteWhenNoOwnDrainRecordedTheConvoy(t *testing.T) {
+	store, root, _, step := seedDrainedInputWorkflow(t, false, 1)
+
+	rootID, done, err := workflowInputCompleteIn(store, step, nil)
+	if err != nil {
+		t.Fatalf("workflowInputDone(%s): %v", step.ID, err)
+	}
+	if !done || rootID != root.ID {
+		t.Fatalf("workflowInputDone(%s) = done=%v rootID=%q; terminal input no drain of this root recorded stays complete, want done=true rootID=%q", step.ID, done, rootID, root.ID)
+	}
+}
