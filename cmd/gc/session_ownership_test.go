@@ -659,12 +659,28 @@ func heartbeatDeciders() []ownershipDecider {
 	return out
 }
 
+// holdAt stamps the session's held_until d after the fixture's clock.
+func (f *ownershipFixture) holdAt(d time.Duration) {
+	f.env.setSessionMetadata(&f.session, map[string]string{"held_until": f.env.clk.Now().Add(d).UTC().Format(time.RFC3339)})
+}
+
 // heartbeatVariants mutate the fixture after the cache was primed. kept
 // reports whether the heartbeat hold must keep the seat from its orphaned
-// drain.
+// drain; every other variant is one scope exclusion, which takes the
+// decider's existing stop.
 func heartbeatVariants() []ownershipVariant {
 	return []ownershipVariant{
 		{name: "heartbeat hold +45m", kept: true, apply: func(_ *testing.T, f *ownershipFixture) { f.heartbeatHold() }},
+		{name: "agent suspended", apply: func(_ *testing.T, f *ownershipFixture) {
+			f.heartbeatHold()
+			f.env.cfg.Agents[0].Suspended = true
+		}},
+		{name: "agent removed from config", apply: func(_ *testing.T, f *ownershipFixture) {
+			f.heartbeatHold()
+			f.env.cfg = &config.City{Agents: []config.Agent{{Name: "other"}}}
+		}},
+		{name: "expired hold", apply: func(_ *testing.T, f *ownershipFixture) { f.holdAt(-time.Minute) }},
+		{name: "hold beyond the heartbeat horizon", apply: func(_ *testing.T, f *ownershipFixture) { f.holdAt(14 * time.Hour) }},
 	}
 }
 
