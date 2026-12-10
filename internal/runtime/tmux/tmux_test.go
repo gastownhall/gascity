@@ -2659,20 +2659,22 @@ func TestSendKeysLiteralWithRetryFallsBackToPasteBufferOnCommandTooLong(t *testi
 }
 
 func TestSendKeysLiteralWithRetryUsesPasteBufferForLargeText(t *testing.T) {
-	fe := &fakeExecutor{}
+	// %1 is an unidentified pane: the family lookups are read-only, and the
+	// delivery stays one staged buffer and one bracketed paste, never typed.
+	fe := &literalDeliveryExecutor{}
 	tm := NewTmuxWithConfig(DefaultConfig())
 	tm.exec = fe
 
-	err := tm.sendKeysLiteralWithRetry(context.Background(), "%1", strings.Repeat("x", maxSendKeysLiteralLen+1), time.Second)
+	text := strings.Repeat("x", maxSendKeysLiteralLen+1)
+	err := tm.sendKeysLiteralWithRetry(context.Background(), "%1", text, time.Second)
 	if err != nil {
 		t.Fatalf("sendKeysLiteralWithRetry() = %v, want nil", err)
 	}
 
-	if len(fe.calls) != 2 {
-		t.Fatalf("tmux calls = %d, want 2: %#v", len(fe.calls), fe.calls)
+	want := []string{"load:" + text, "paste:-p -d"}
+	if got := inputSteps(t, fe.calls); !slices.Equal(got, want) {
+		t.Fatalf("input steps = %q, want %q", got, want)
 	}
-	assertTmuxCommand(t, fe.calls[0], "load-buffer")
-	assertTmuxCommand(t, fe.calls[1], "paste-buffer")
 }
 
 func TestSendStartupKeysLiteralWithRetryChunksLargeCopilotText(t *testing.T) {
