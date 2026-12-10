@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/doctor"
 	"golang.org/x/mod/semver"
 )
 
@@ -25,7 +26,7 @@ import (
 // built from these two constants, so moving the range is a change to them
 // alone.
 //
-// Nothing calls this policy yet; the dependency check, the doctor check and
+// gc doctor's bd-version-range check reports it; the dependency check and
 // the supervisor adopt it in their own changes.
 const (
 	bdSupportedMin          = bdMinVersion
@@ -445,4 +446,39 @@ func judgeBDVersion(binary string, warn func(string)) error {
 		return nil
 	}
 	return &bdOutOfRangeError{Verdict: v, Binary: binary}
+}
+
+// bdVersionRangeDoctorReport projects the verdict on the bd executable binary
+// into doctor's report. The message and fix are the refusal gc init and gc
+// start give, so the doctor row and the refusal never disagree.
+func bdVersionRangeDoctorReport(v bdVersionVerdict, binary string) doctor.BDVersionRangeReport {
+	rep := doctor.BDVersionRangeReport{
+		Raw:       v.Raw,
+		Version:   v.Version,
+		Parsed:    v.Parsed,
+		Supported: v.Supported(),
+		Series:    v.Series,
+	}
+	if rep.Parsed && !rep.Supported {
+		rep.Message = bdUnsupportedMessage(v)
+		rep.FixHint = bdOutOfRangeFixHint(v, binary)
+		if bdVersionGuardWarnOnly(bdVersionGuardWarn) {
+			rep.GuardOverride = bdVersionGuardOverrideText()
+		}
+	}
+	return rep
+}
+
+// newBDVersionRangeDoctorCheck returns the bd-version-range doctor check for
+// the bd the city's stores run (cityBDBinary), read through the shared
+// per-binary cache.
+func newBDVersionRangeDoctorCheck(cityPath string) doctor.Check {
+	return doctor.NewBDVersionRangeCheck(func() (doctor.BDVersionRangeReport, error) {
+		binary := cityBDBinary(cityPath)
+		v, err := cachedBDVersion(binary)
+		if err != nil {
+			return doctor.BDVersionRangeReport{}, err
+		}
+		return bdVersionRangeDoctorReport(v, binary), nil
+	})
 }
