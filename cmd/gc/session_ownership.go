@@ -70,8 +70,19 @@ func liveClaimVetoApplies(cityPath string, cfg *config.City, info sessionpkg.Inf
 // (liveClaimVetoApplies): removing the agent from config or suspending it
 // still drains the seat.
 func heartbeatKeepsUndesiredSeat(cityPath string, cfg *config.City, info sessionpkg.Info, suspState suspensionstate.State, now time.Time) bool {
-	return sessionpkg.DispositionOfInfo(info).HeartbeatHeld(now) &&
+	return heartbeatHoldsConfiguredPoolSeat(cfg, info, now) &&
 		liveClaimVetoApplies(cityPath, cfg, info, suspState)
+}
+
+// heartbeatHoldsConfiguredPoolSeat is the pure half of
+// heartbeatKeepsUndesiredSeat, without the suspension read: an agent heartbeat
+// holds info, a pool-managed, non-named seat whose agent is configured. The v2
+// decide uses it alone, because its allocation already classifies a suspended
+// agent's, rig's or city's seat as a suspended drain, never an orphaned one.
+func heartbeatHoldsConfiguredPoolSeat(cfg *config.City, info sessionpkg.Info, now time.Time) bool {
+	return cfg != nil && isPoolManagedSessionInfo(info) && !isNamedSessionInfo(info) &&
+		sessionAgentConfigInfo(cfg, info) != nil &&
+		sessionpkg.DispositionOfInfo(info).HeartbeatHeld(now)
 }
 
 // sessionOwnsLiveClaim reports whether the session still owns the work bead it
