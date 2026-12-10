@@ -176,10 +176,10 @@ dolt.user: orchestrator
 		t.Fatalf("precondition: expected a resolvable managed port so the guard regression would be observable")
 	}
 
-	orig := managedDoltListUserDatabasesAfterInit
-	t.Cleanup(func() { managedDoltListUserDatabasesAfterInit = orig })
+	orig := managedDoltListUserDatabases
+	t.Cleanup(func() { managedDoltListUserDatabases = orig })
 	called := false
-	managedDoltListUserDatabasesAfterInit = func(string) ([]string, error) {
+	managedDoltListUserDatabases = func(string) ([]string, error) {
 		called = true
 		return nil, fmt.Errorf("managed-catalog lister must not run for an external dolt endpoint")
 	}

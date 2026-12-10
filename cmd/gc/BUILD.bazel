@@ -79,6 +79,7 @@ go_library(
         "autoclose_sweep.go",
         "bd_assignee_shape.go",
         "bd_batchfile.go",
+        "bd_bootstrap_schema_gate.go",
         "bd_buildinfo.go",
         "bd_close_actor.go",
         "bd_close_events.go",

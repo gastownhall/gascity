@@ -223,6 +223,22 @@ unserved, the city's log says so, and the other rigs are served until you
 migrate it. The city's own database has no such fallback, so the city does
 not start until it is migrated.
 
+A database `gc` creates is held to the library's schema. When a `bd` found on
+`PATH`, rather than pinned, creates a database at a schema newer than the
+library, `gc` refuses that bootstrap: no `gc` process could open the store it
+made. The error names the `bd`, its version, both schemas, and the remedy:
+pin a `bd` that matches the library with `BD_BIN` under `[workspace.env]` in
+`city.toml`, or pin this `bd` there to accept a store only the `bd` CLI can
+open. If the new database holds no beads, `gc` drops it so the next start
+bootstraps it again; otherwise it keeps the database and says so. `gc rig add`
+fails with that error, and `gc start` and `gc reload` leave the rig unserved
+and serve the others.
+
+```toml
+[workspace.env]
+BD_BIN = "/usr/local/bin/bd"
+```
+
 ## Start the city and check it
 
 ```bash

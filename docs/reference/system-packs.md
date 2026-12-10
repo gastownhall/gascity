@@ -89,7 +89,9 @@ other database keeps its schema until an operator migrates it. `gc start`,
 `gc reload` and the `bd-schema` check of `gc doctor` name each database whose
 schema differs from the Beads library built into `gc`, with the command to
 run. A rig whose database the city's `bd` cannot open because of that
-difference is left unserved instead of stopping the city. See
+difference is left unserved instead of stopping the city. A database that a
+`bd` found on `PATH`, not pinned with `BD_BIN`, creates ahead of that library
+is refused, and dropped when it holds no beads. See
 [Databases Gas City leaves to you](/getting-started/upgrading#databases-gas-city-leaves-to-you).
 
 ## Doctor Repair And Migration
