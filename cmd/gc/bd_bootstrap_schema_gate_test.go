@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -518,5 +519,102 @@ func TestBootstrapSchemaGateSkipsPreexistingDatabase(t *testing.T) {
 				t.Fatalf("bootstrap witness: %v", err)
 			}
 		})
+	}
+}
+
+// TestStartBeadsLifecycleLeavesRefusedRigUnserved pins that a rig whose
+// bootstrap the gate refused does not take the city down: the lifecycle
+// reports the refusal on stderr, leaves that rig unserved, and serves the
+// rigs after it.
+func TestStartBeadsLifecycleLeavesRefusedRigUnserved(t *testing.T) {
+	cityPath, cfg := startBeadsLifecycleFixtureForTest(t, "refused", "healthy")
+	useBdSchemaNoticesForTest(t)
+	linked := linkedCursorsForTest()
+	refusal := &bdBootstrapSchemaAheadError{
+		scope:    cfg.Rigs[0].Path,
+		database: "refused",
+		bdPath:   "/usr/local/bin/bd",
+		observed: proxyendpoint.Cursors{Main: linked.Main + 1, Ignored: linked.Ignored},
+		linked:   linked,
+		dropped:  true,
+	}
+	var inited []string
+	old := startBeadsLifecycleInitRig
+	startBeadsLifecycleInitRig = func(_ string, dir, _ string) error {
+		inited = append(inited, dir)
+		if dir == cfg.Rigs[0].Path {
+			return fmt.Errorf("init beads for %s: %w", dir, refusal)
+		}
+		return nil
+	}
+	t.Cleanup(func() { startBeadsLifecycleInitRig = old })
+
+	var stderr bytes.Buffer
+	if err := startBeadsLifecycle(cityPath, "test-city", cfg, &stderr); err != nil {
+		t.Fatalf("startBeadsLifecycle: %v", err)
+	}
+	if len(inited) != 2 || inited[1] != cfg.Rigs[1].Path {
+		t.Fatalf("rigs initialized = %v, want both, the healthy one after the refused one", inited)
+	}
+	for _, want := range []string{`init rig "refused" beads:`, refusal.Error(), "leaving the rig unserved until a compatible bd is pinned"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr does not say %q:\n%s", want, stderr.String())
+		}
+	}
+}
+
+// TestRigAddFailsWithBootstrapRefusal pins the other half of AC-6: gc rig add
+// does not leave a refused rig behind as if it were served; it fails with the
+// refusal, which names the remedy.
+func TestRigAddFailsWithBootstrapRefusal(t *testing.T) {
+	cityPath := t.TempDir()
+	writeSchema2RigCity(t, cityPath, "test-city", "[workspace]\n", "")
+	t.Setenv("GC_BEADS", "exec:"+filepath.Join(cityPath, "gc-beads-bd"))
+	t.Setenv("GC_DOLT", "")
+	rigPath := filepath.Join(t.TempDir(), "refused-rig")
+	if err := os.MkdirAll(rigPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linked := linkedCursorsForTest()
+	refusal := &bdBootstrapSchemaAheadError{
+		scope:    rigPath,
+		database: "rr",
+		bdPath:   "/usr/local/bin/bd",
+		observed: proxyendpoint.Cursors{Main: linked.Main + 1, Ignored: linked.Ignored},
+		linked:   linked,
+		dropped:  true,
+	}
+
+	origEnsure := initDirIfReadyEnsureBeadsProvider
+	origInit := initDirIfReadyInitAndHookDir
+	origWait := initDirIfReadyWaitForManagedDolt
+	t.Cleanup(func() {
+		initDirIfReadyEnsureBeadsProvider = origEnsure
+		initDirIfReadyInitAndHookDir = origInit
+		initDirIfReadyWaitForManagedDolt = origWait
+	})
+	initDirIfReadyEnsureBeadsProvider = func(string) error { return nil }
+	initDirIfReadyWaitForManagedDolt = func(string, time.Duration) error { return nil }
+	var initCalls int
+	initDirIfReadyInitAndHookDir = func(_, dir, _ string) error {
+		initCalls++
+		if samePath(dir, rigPath) {
+			return refusal
+		}
+		return nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := doRigAdd(fsys.OSFS{}, cityPath, rigPath, nil, "", "rr", "", false, false, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("doRigAdd returned 0 after a refused bootstrap; stdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+	}
+	if initCalls == 0 {
+		t.Fatal("doRigAdd never reached the rig's init")
+	}
+	for _, want := range []string{"refusing the bootstrap of scope", "[workspace.env] BD_BIN"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("doRigAdd stderr does not carry the refusal (%q):\n%s", want, stderr.String())
+		}
 	}
 }
