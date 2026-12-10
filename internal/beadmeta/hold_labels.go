@@ -100,13 +100,31 @@ func HasHumanLabel(labels []string) bool {
 // the last word on what a session is served, and it compares that way: a
 // "Hold:External" row is stripped by the hook, so it is not work either.
 func HasDispatchHold(labels []string) bool {
-	for _, label := range labels {
-		label = strings.TrimSpace(label)
+	return DispatchHold(labels) != ""
+}
+
+// DispatchHold returns the canonical DispatchHoldLabels value the first held
+// label in labels matches, or "" when labels carry no dispatch hold. It
+// compares as HasDispatchHold does (trimmed, case-insensitive), so a
+// "Hold:External" label answers HoldExternalLabel; callers that report a
+// hold name the canonical value rather than the label's spelling.
+func DispatchHold(labels []string) string {
+	_, hold := DispatchHoldLabel(labels)
+	return hold
+}
+
+// DispatchHoldLabel is DispatchHold that also returns the held label exactly
+// as labels spell it, "" with the hold when labels carry none. Removing a
+// hold takes that spelling: bd matches a label to remove exactly, so
+// removing the canonical value leaves a "Hold:External" label in place.
+func DispatchHoldLabel(labels []string) (label, hold string) {
+	for _, raw := range labels {
+		trimmed := strings.TrimSpace(raw)
 		for _, hold := range DispatchHoldLabels {
-			if strings.EqualFold(label, hold) {
-				return true
+			if strings.EqualFold(trimmed, hold) {
+				return raw, hold
 			}
 		}
 	}
-	return false
+	return "", ""
 }

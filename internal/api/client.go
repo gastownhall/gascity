@@ -1963,6 +1963,7 @@ func (c *Client) Sling(req SlingRequest) (SlingResult, error) {
 			Failed:        int(b.Failed),
 			Skipped:       int(b.Skipped),
 			Idempotent:    int(b.Idempotent),
+			Held:          int(b.Held),
 		}
 	}
 	if r.Children != nil {
@@ -1972,6 +1973,7 @@ func (c *Client) Sling(req SlingRequest) (SlingResult, error) {
 				BeadID:     c.BeadId,
 				Outcome:    string(c.Outcome),
 				Status:     derefStr(c.Status),
+				Hold:       derefStr(c.Hold),
 				Reason:     derefStr(c.Reason),
 				Formula:    derefStr(c.Formula),
 				WorkflowID: derefStr(c.WorkflowId),

@@ -126,7 +126,17 @@ func preflight(opts SlingOpts, deps SlingDeps, querier BeadQuerier) (SlingResult
 			return result, err
 		}
 		if idempotent {
+			if shouldGuardDispatchHold(opts) {
+				if err := guardDispatchHold(opts, deps, &result); err != nil {
+					return result, err
+				}
+			}
 			return result, nil
+		}
+	}
+	if shouldGuardDispatchHold(opts) {
+		if err := guardDispatchHold(opts, deps, &result); err != nil {
+			return result, err
 		}
 	}
 	if shouldValidateBuiltInRouteStoreReachable(opts, deps) {
@@ -2276,6 +2286,17 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		}
 	}
 
+	// A non-forced v1 formula batch over a held container is refused as a
+	// unit before any member is listed or written; a dry run previews that
+	// refusal as a batch that routes nothing.
+	containerHeld := false
+	if useFormula != "" && !opts.Force {
+		var held HeldInput
+		if held, containerHeld = heldInput(b.ID, b.Labels); containerHeld && !opts.DryRun {
+			return SlingResult{Target: a.QualifiedName()}, newDispatchHoldError("", []HeldInput{held})
+		}
+	}
+
 	children, err := listContainerChildren(querier, b.ID, true)
 	if err != nil {
 		return SlingResult{}, fmt.Errorf("listing children of %s: %w", b.ID, err)
@@ -2302,6 +2323,15 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		return SlingResult{}, fmt.Errorf("%s %s has no open children", b.Type, b.ID)
 	}
 
+	// A non-forced formula batch skips its held children (each with a
+	// warning) and launches the rest; the pre-launch checks below run over
+	// the children the listing leaves eligible.
+	holdGuard := useFormula != "" && !opts.Force
+	eligible, holds := open, batchHolds{}
+	if holdGuard {
+		eligible, holds = partitionListedHolds(open)
+	}
+
 	// Cross-rig guard on container.
 	if !opts.Force && !opts.DryRun {
 		if err := crossRigRefusal(opts, deps, b.ID, a); err != nil {
@@ -2316,8 +2346,12 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 
 	// Refuse an unresolvable base_branch for any child before the dry-run
 	// preview, so a convoy dry run reports what the real dispatch would do.
-	if err := checkBatchSlingBaseBranches(useFormula, open, opts, deps, a); err != nil {
+	if err := checkBatchSlingBaseBranches(useFormula, eligible, opts, deps, a); err != nil {
 		return SlingResult{}, err
+	}
+	var holdWarnings []string
+	if !opts.Force && (useFormula == "" || opts.DryRun) {
+		holdWarnings = batchHoldWarnings(b, open)
 	}
 
 	// Dry-run: return early with container preview info. Every child goes to
@@ -2329,9 +2363,14 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		batchResult.ContainerType = b.Type
 		batchResult.Method = "batch"
 		batchResult.Total = len(children)
-		batchResult.Routed = len(open)
-		batchResult.Skipped = len(skipped)
+		batchResult.Routed = len(eligible)
+		if containerHeld {
+			batchResult.Routed = 0
+		}
+		batchResult.Skipped = len(skipped) + len(holds.held)
+		batchResult.HeldCt = len(holds.held)
 		batchResult.Failed = len(owned)
+		batchResult.BeadWarnings = append(batchResult.BeadWarnings, holdWarnings...)
 		return batchResult, nil
 	}
 
@@ -2352,10 +2391,11 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		if err != nil {
 			return SlingResult{}, fmt.Errorf("instantiating formula %q on %s %s: %w", useFormula, b.Type, b.ID, err)
 		}
-		if err := validateBatchSlingFormulaRuntimeVars(context.Background(), useFormula, searchPaths, opts, open, a, deps); err != nil {
+		if err := validateBatchSlingFormulaRuntimeVars(context.Background(), useFormula, searchPaths, opts, eligible, a, deps); err != nil {
 			return SlingResult{}, fmt.Errorf("instantiating formula %q on %s %s: %w", useFormula, b.Type, b.ID, err)
 		}
-		if err := checkBatchNoMoleculeChildren(querier, open, deps.attachmentScope(), &batchResult, isGraph && opts.Force); err != nil {
+		eligible = holds.refresh(querier, deps.StoreRef, eligible)
+		if err := checkBatchNoMoleculeChildren(querier, eligible, deps.attachmentScope(), &batchResult, isGraph && opts.Force); err != nil {
 			return batchResult, fmt.Errorf("%w", err)
 		}
 	}
@@ -2368,6 +2408,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 	}
 	batchResult.Method = batchMethod
 	batchResult.Total = len(children)
+	batchResult.BeadWarnings = append(batchResult.BeadWarnings, holdWarnings...)
 
 	routed := 0
 	failed := 0
@@ -2394,11 +2435,37 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 				NoConvoy: opts.NoConvoy,
 			})
 			if skips.skip(check, &childResult) {
+				if childResult.Status == "" {
+					// A settled idempotent skip leaves a held child parked.
+					batchResult.BeadWarnings = append(batchResult.BeadWarnings, holds.observed(child.ID)...)
+				}
 				batchResult.Children = append(batchResult.Children, childResult)
 				continue
 			}
 			batchResult.BeadWarnings = append(batchResult.BeadWarnings, check.Warnings...)
 			routeOnly = check.RouteOnly
+		}
+
+		// A route-only child is re-routed without a formula, so only a launch
+		// is held back; a route-only held child is warned about.
+		if routeOnly {
+			batchResult.BeadWarnings = append(batchResult.BeadWarnings, holds.observed(child.ID)...)
+		} else if holdGuard {
+			hold, err := holds.atDispatch(querier, deps.StoreRef, child.ID)
+			if err != nil {
+				childResult.fail(err)
+				batchResult.Children = append(batchResult.Children, childResult)
+				childErrors = append(childErrors, err)
+				telemetry.RecordSling(context.Background(), a.QualifiedName(), TargetType(&a), batchMethod, err)
+				failed++
+				continue
+			}
+			if hold != "" {
+				skips.skipHeld(&childResult, hold)
+				batchResult.BeadWarnings = append(batchResult.BeadWarnings, dispatchHoldWarning(child.ID, hold))
+				batchResult.Children = append(batchResult.Children, childResult)
+				continue
+			}
 		}
 
 		if shouldValidateBuiltInRouteStoreReachable(opts, deps) {
@@ -2516,9 +2583,10 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 
 	batchResult.Routed = routed
 	batchResult.Failed = failed
-	batchResult.Skipped = skips.idempotent + skips.notOpen + len(skipped)
+	batchResult.Skipped = skips.idempotent + skips.notOpen + skips.held + len(skipped)
 	batchResult.IdempotentCt = skips.idempotent
 	batchResult.NotOpenCt = skips.notOpen
+	batchResult.HeldCt = skips.held
 
 	if opts.Nudge && routed > 0 {
 		batchResult.NudgeAgent = &a
@@ -2548,10 +2616,19 @@ func (e *OwnedChildError) Error() string {
 }
 
 // batchSkips counts the open children DoSlingBatch skips on their fresh
-// pre-dispatch check.
+// pre-dispatch check or for a dispatch hold.
 type batchSkips struct {
 	idempotent int
 	notOpen    int
+	held       int
+}
+
+// skipHeld marks childResult skipped for the canonical dispatch hold it
+// carries and counts it.
+func (s *batchSkips) skipHeld(childResult *SlingChildResult, hold string) {
+	childResult.Skipped = true
+	childResult.Hold = hold
+	s.held++
 }
 
 // skip reports whether DoSlingBatch must skip a child given check, marking

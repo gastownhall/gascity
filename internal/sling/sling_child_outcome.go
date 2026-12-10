@@ -16,7 +16,8 @@ const (
 	// ChildOutcomeFailed is a child whose routing failed; FailReason says why.
 	ChildOutcomeFailed = "failed"
 	// ChildOutcomeSkipped is a child this sling left alone: already routed to
-	// the target, or not open (Status names its status).
+	// the target, held back by a dispatch hold (Hold names it), or not open
+	// (Status names its status).
 	ChildOutcomeSkipped = "skipped"
 )
 

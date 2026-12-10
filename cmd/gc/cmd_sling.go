@@ -148,7 +148,7 @@ Examples:
 	}
 	cmd.Flags().BoolVarP(&formula, "formula", "f", false, "treat argument as formula name")
 	cmd.Flags().BoolVar(&nudge, "nudge", false, "nudge target after routing")
-	cmd.Flags().BoolVar(&force, "force", false, "suppress warnings, allow cross-rig routing, allow formulas v2 workflow replacement, and for direct bead routes dispatch even if the bead does not resolve in the local store")
+	cmd.Flags().BoolVar(&force, "force", false, "suppress warnings, launch a formula over inputs carrying a dispatch hold (hold labels kept), allow cross-rig routing, allow formulas v2 workflow replacement, and for direct bead routes dispatch even if the bead does not resolve in the local store")
 	cmd.Flags().StringVarP(&title, "title", "t", "", "wisp root bead title (with --formula or --on)")
 	cmd.Flags().StringArrayVar(&vars, "var", nil, "variable substitution for formula (key=value, repeatable)")
 	cmd.Flags().StringVar(&merge, "merge", "", "merge strategy: direct, mr, or local")
@@ -1067,9 +1067,12 @@ func printBatchSlingResult(result sling.SlingResult, stdout, stderr io.Writer) {
 	for _, child := range result.Children {
 		switch {
 		case child.Skipped:
-			if child.Status != "" {
+			switch {
+			case child.Status != "":
 				fmt.Fprintf(stdout, "  Skipped %s (status: %s)\n", child.BeadID, child.Status) //nolint:errcheck
-			} else {
+			case child.Hold != "":
+				fmt.Fprintf(stdout, "  Skipped %s — dispatch hold %s\n", child.BeadID, child.Hold) //nolint:errcheck
+			default:
 				fmt.Fprintf(stdout, "  Skipped %s — already routed to %s\n", child.BeadID, result.Target) //nolint:errcheck
 			}
 		case child.Failed:
@@ -1095,6 +1098,9 @@ func printBatchSlingResult(result sling.SlingResult, stdout, stderr io.Writer) {
 	summary := fmt.Sprintf("Slung %d/%d children of %s → %s", result.Routed, result.Total, result.BeadID, result.Target)
 	if result.IdempotentCt > 0 {
 		summary += fmt.Sprintf(" (%d already routed)", result.IdempotentCt)
+	}
+	if result.HeldCt > 0 {
+		summary += fmt.Sprintf(" (%d held)", result.HeldCt)
 	}
 	fmt.Fprintln(stdout, summary) //nolint:errcheck
 }
@@ -1208,7 +1214,7 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 		// so printing it verbatim duplicates every child line. Summarize
 		// instead when we have per-child detail.
 		if len(result.Children) > 0 {
-			fmt.Fprintf(stderr, "%d/%d children failed\n", result.Failed, result.Failed+result.Routed+result.IdempotentCt+result.NotOpenCt) //nolint:errcheck
+			fmt.Fprintf(stderr, "%d/%d children failed\n", result.Failed, result.Failed+result.Routed+result.IdempotentCt+result.NotOpenCt+result.HeldCt) //nolint:errcheck
 		} else {
 			fmt.Fprintln(stderr, err) //nolint:errcheck
 		}
@@ -1296,6 +1302,7 @@ type slingJSONBatchSummary struct {
 	Failed        int    `json:"failed"`
 	Skipped       int    `json:"skipped"`
 	Idempotent    int    `json:"idempotent"`
+	Held          int    `json:"held"`
 }
 
 func writeSlingJSONResult(result sling.SlingResult, dashboardURL string, stdout, stderr io.Writer) int {
@@ -1332,6 +1339,7 @@ func slingJSONFromResult(result sling.SlingResult) slingJSONResult {
 			Failed:        result.Failed,
 			Skipped:       result.Skipped,
 			Idempotent:    result.IdempotentCt,
+			Held:          result.HeldCt,
 		}
 	}
 	return payload
@@ -2336,11 +2344,26 @@ func dryRunBatch(opts slingOpts, deps slingDeps, stdout, _ io.Writer,
 	// Cross-rig section — show when container bead prefix doesn't match agent's rig.
 	printCrossRigSection(w, b.ID, a, deps.Cfg)
 
+	// A non-forced formula batch holds back held inputs: a held container
+	// refuses the whole batch, and a held child is skipped.
+	formulaBatch := opts.OnFormula != "" || (!opts.NoFormula && a.EffectiveDefaultSlingFormula() != "")
+	holdGuard := formulaBatch && !opts.Force
+	containerHold := ""
+	if holdGuard {
+		containerHold = beadmeta.DispatchHold(b.Labels)
+	}
+	if containerHold != "" {
+		w("  Dispatch hold: " + containerHold + " — the formula batch is refused as a unit")
+		w("  (release the hold, or rerun with --force)")
+		w("")
+	}
+
 	// Children list. routeOnly holds the open children the target already
 	// claims but that are routed elsewhere: the live batch re-routes them
 	// without attaching a formula (BeadCheckResult.RouteOnly), unless --force.
-	// skipped holds the open children already routed to the target, which the
-	// live batch neither cooks nor routes, unless --force.
+	// skipped holds the open children the live batch neither cooks nor
+	// routes: those already routed to the target, unless --force, and those a
+	// formula batch holds back.
 	routeOnly := make(map[string]bool)
 	skipped := make(map[string]bool)
 	w(fmt.Sprintf("  Children (%d total, %d open):", len(children), len(open)))
@@ -2350,16 +2373,26 @@ func dryRunBatch(opts slingOpts, deps slingDeps, stdout, _ io.Writer,
 			check := sling.CheckBeadStateWithOptions(querier, c.ID, a, deps, sling.BeadCheckOptions{
 				NoConvoy: opts.NoConvoy,
 			})
+			childHold := ""
+			if holdGuard {
+				childHold = beadmeta.DispatchHold(c.Labels)
+			}
 			switch {
+			case containerHold != "":
+				skipped[c.ID] = true
+				w("    " + clabel + " (open) → not slung (" + b.Type + " held)")
 			case check.Idempotent && !opts.Force:
 				skipped[c.ID] = true
 				w("    " + clabel + " (open) → already routed (skip)")
 			case check.RouteOnly && !opts.Force:
 				routeOnly[c.ID] = true
 				w("    " + clabel + " (open) → would re-route only (claimed by target; no wisp)")
+			case childHold != "":
+				skipped[c.ID] = true
+				w("    " + clabel + " (open) → dispatch hold " + childHold + " (skip)")
 			default:
 				suffix := " → would route"
-				if opts.OnFormula != "" || (!opts.NoFormula && a.EffectiveDefaultSlingFormula() != "") {
+				if formulaBatch {
 					suffix = " → would route + attach wisp"
 				}
 				w("    " + clabel + " (open)" + suffix)

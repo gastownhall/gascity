@@ -5915,6 +5915,10 @@ export type SlingBatchSummary = {
      */
     failed: number;
     /**
+     * Children a formula batch skipped because they carry a dispatch hold (hold:mayor or hold:external).
+     */
+    held: number;
+    /**
      * Children skipped because they were already routed to the target.
      */
     idempotent: number;
@@ -5923,7 +5927,7 @@ export type SlingBatchSummary = {
      */
     routed: number;
     /**
-     * Children skipped: already routed, or not open.
+     * Children skipped: already routed, held back by a dispatch hold, or not open.
      */
     skipped: number;
     /**
@@ -5961,11 +5965,15 @@ export type SlingChildOutcome = {
      */
     formula?: string;
     /**
+     * The canonical dispatch hold (hold:mayor or hold:external) the child carries, when a formula batch skipped it for that hold.
+     */
+    hold?: string;
+    /**
      * Root of the formula wisp attached to the child, when a non-graph formula was attached.
      */
     molecule_id?: string;
     /**
-     * routed: this sling routed the child (or attached a formula to it). failed: routing it failed; see reason. skipped: already routed to the target, or not open (see status).
+     * routed: this sling routed the child (or attached a formula to it). failed: routing it failed; see reason. skipped: already routed to the target, held back by a dispatch hold (see hold), or not open (see status).
      */
     outcome: 'routed' | 'failed' | 'skipped';
     /**
@@ -5992,7 +6000,7 @@ export type SlingInputBody = {
      */
     bead?: string;
     /**
-     * Bypass cross-rig guards; for direct bead routes, also bypass missing-bead validation. Formula-backed graph routes may replace existing live workflow roots but still require the source bead to exist.
+     * Bypass cross-rig guards; for direct bead routes, also bypass missing-bead validation. Formula-backed graph routes may replace existing live workflow roots but still require the source bead to exist. A formula launch over inputs carrying a dispatch hold (hold:mayor, hold:external) proceeds and leaves the hold labels in place.
      */
     force?: boolean;
     /**
