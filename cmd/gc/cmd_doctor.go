@@ -25,10 +25,11 @@ import (
 )
 
 var (
-	newDoctorDoltServerCheck    = doctor.NewDoltServerCheck
-	newDoctorRigDoltServerCheck = doctor.NewRigDoltServerCheck
-	newDoctorDoltBackupCheck    = doctor.NewDoltBackupCheck
-	newDoctorDoltLocalOnlyCheck = doctor.NewDoltLocalOnlyRemoteCheck
+	newDoctorDoltServerCheck      = doctor.NewDoltServerCheck
+	newDoctorRigDoltServerCheck   = doctor.NewRigDoltServerCheck
+	newDoctorRigStoreBindingCheck = doctor.NewRigStoreBindingCheck
+	newDoctorDoltBackupCheck      = doctor.NewDoltBackupCheck
+	newDoctorDoltLocalOnlyCheck   = doctor.NewDoltLocalOnlyRemoteCheck
 )
 
 func newDoctorCmd(stdout, stderr io.Writer) *cobra.Command {
@@ -669,6 +670,9 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	// bead store triggers bd auto-start of orphan Dolt servers (ga-wzk).
 	if cfgErr == nil && cfg != nil {
 		// bead-store-preflight already registered early (near city data gates) when storeOK is false.
+		// The store-binding check reads its export baseline from the same
+		// archive repository the core JSONL exporter writes to.
+		jsonlArchiveRepo := newJsonlArchiveDoctorCheck(cityPath).resolveArchiveRepo()
 		for _, rig := range activeRigs {
 			register(doctor.NewRigPathCheck(rig))
 			// Per-bead worktrees live at <rig>/worktrees/, not under
@@ -685,6 +689,14 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 				register(storeGate.Check(doctor.NewRigBeadsCheck(cityPath, rig, storeFactory), rigScope, rigLabel))
 			}
 			register(newDoctorRigDoltServerCheck(cityPath, rig, !rigUsesManagedBdStoreContract(cityPath, rig) || opts.SkipRigDoltChecks))
+			// Store-binding check: unlike the dolt-server check above, this
+			// never skips based on endpoint origin (explicit vs inherited).
+			// It always queries the rig's configured database directly, which
+			// is what catches a database missing from an otherwise-reachable
+			// shared endpoint (the 2026-08-10 incident's undetected failure
+			// mode). Same managed-bd-store-contract/SkipRigDoltChecks gate as
+			// the dolt-server check, since it needs the same connection setup.
+			register(newDoctorRigStoreBindingCheck(cityPath, rig, !rigUsesManagedBdStoreContract(cityPath, rig) || opts.SkipRigDoltChecks).WithArchiveRepo(jsonlArchiveRepo))
 			if storeOK {
 				register(storeGate.Check(doctor.NewCustomTypesCheck(rig.Path, rig.Name, doctorScopeBdBinary(cityPath, rig.Path)), rigScope, rigLabel))
 				register(storeGate.Check(newHoldLabelConventionsCheck(rig.Path, rig.Name, storeFactory), rigScope, rigLabel))

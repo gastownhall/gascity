@@ -206,6 +206,10 @@ func (c *ScaleCheckWorkQueryCorrespondenceCheck) WarmupEligible() bool { return 
 
 // WarmupEligible returns false; this check is not part of the
 // `gc start` warm-up scan.
+func (c *RigStoreBindingCheck) WarmupEligible() bool { return false }
+
+// WarmupEligible returns false; this check is not part of the
+// `gc start` warm-up scan.
 func (c *SkillCollisionCheck) WarmupEligible() bool { return false }
 
 // WarmupEligible returns false; this check is not part of the
