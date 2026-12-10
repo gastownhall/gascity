@@ -1206,7 +1206,7 @@ var listSessionHistory = func(front *session.Store) ([]session.Info, error) {
 // sessionListJSONRow is one `gc session list --json` row. Both routes print
 // it: a local read fills command, session_key and the resume fields, which
 // the API redacts; an API-served read fills running, reason, last_output and
-// program_status, which only the server observes.
+// program_status, which only the server observes. Both fill liveness.
 type sessionListJSONRow struct {
 	ID        string        `json:"id"`
 	Name      string        `json:"name,omitempty"`
@@ -1240,6 +1240,10 @@ type sessionListJSONRow struct {
 	LastNudgeDeliveredAt *time.Time `json:"last_nudge_delivered_at,omitempty"`
 	Attached             bool       `json:"attached"`
 	Closed               bool       `json:"closed"`
+	// Liveness is what gc observed of the runtime of an open session recorded
+	// active (session.Info.Liveness), on both routes: running, not_running, or
+	// unobserved when the runtime could not be read. Empty means not checked.
+	Liveness session.Liveness `json:"liveness,omitempty"`
 
 	// Running, Reason, LastOutput and ProgramStatus are set only on an
 	// API-served read: they are the server's own observations, and the CLI
@@ -1354,6 +1358,7 @@ func sessionListJSONRows(sessions []session.Info) []sessionListJSONRow {
 			LastActive:           sessionListLastActive(s.LastActive),
 			LastNudgeDeliveredAt: sessionListNudge(s.LastNudgeDeliveredAt),
 			Attached:             s.Attached,
+			Liveness:             s.Liveness,
 		}
 	}
 	return rows
@@ -1386,6 +1391,7 @@ func sessionListJSONRowsFromAPI(views []api.SessionListView) []sessionListJSONRo
 			LastActive:           sessionListLastActive(v.LastActive),
 			LastNudgeDeliveredAt: sessionListNudge(v.LastNudgeDeliveredAt),
 			Attached:             v.Attached,
+			Liveness:             v.Liveness,
 			Running:              &running,
 			Reason:               v.Reason,
 			LastOutput:           v.LastOutput,
