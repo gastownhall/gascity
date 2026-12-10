@@ -414,7 +414,8 @@ func (s *Server) findLiveActiveBeadForAssignees(rig string, assignees ...string)
 // and ends the search the same way, so a lower-priority bead never stands in
 // for the unread one. Both read only the stores activeBeadSearchScope picks.
 func (s *Server) findActiveBeadForAssigneesWithFreshness(rig string, lookup *activeWorkLookup, assignees ...string) string {
-	stores, rigNames := activeBeadSearchScope(workStoresByName(s.state.Stores(), s.state.CityName()), s.loadCacheColdRigs(), rig)
+	st := s.state.Stores()
+	stores, rigNames := activeBeadSearchScope(workStoresByName(st, s.state.CityName()), s.loadCacheColdRigs(), rig)
 	seen := make(map[string]bool, len(assignees))
 	var unique []string
 	for _, assignee := range assignees {
@@ -436,7 +437,7 @@ func (s *Server) findActiveBeadForAssigneesWithFreshness(rig string, lookup *act
 				Limit:    1,
 				Sort:     beads.SortCreatedDesc,
 			}
-			matches, ok := lookup.list(s.state, rn, stores[rn], query)
+			matches, ok := lookup.list(s.state, st, rn, stores[rn], query)
 			if !ok {
 				return ""
 			}

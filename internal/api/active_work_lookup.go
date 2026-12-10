@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/storeref"
 )
 
 // activeWorkLookup bounds the active-work enrichment of one list response
@@ -36,17 +37,18 @@ func newActiveWorkLookup(ctx context.Context) *activeWorkLookup {
 	return &activeWorkLookup{ctx: ctx, budget: statusStoreReadTimeout, left: statusStoreReadTimeout}
 }
 
-// list reads query from store, the store of rig, for one row under what is
-// left of the budget, and charges the read's time to it. A store with a cache
-// (beads.RefreshingCachedLister) answers from it when it can: a clean cache
-// at once, a dirty one once the cache's own refresh of its dirty rows ends.
-// That refresh runs on past the budget when it must, so a later row or
-// response finds the rows refreshed. Any other read goes through
-// statusListStoreWithTimeout. Once the lookup has failed, or the budget is
-// spent, only a clean cache answers, and nothing is read or refreshed. A read
-// that fails, a refresh the budget ran out waiting for, or a read the spent
+// list reads query from store, the work store the epoch st opened under rig,
+// for one row under what is left of the budget, and charges the read's time
+// to it. A store with a cache (beads.RefreshingCachedLister) answers from it
+// when it can: a clean cache at once, a dirty one once the cache's own
+// refresh of its dirty rows ends. That refresh runs on past the budget when
+// it must, so a later row or response finds the rows refreshed. Any other
+// read goes through statusListStoreWithTimeout, on the store's work leg in
+// st (workLegByName). Once the lookup has failed, or the budget is spent,
+// only a clean cache answers, and nothing is read or refreshed. A read that
+// fails, a refresh the budget ran out waiting for, or a read the spent
 // budget refuses fails the lookup; list then reports false.
-func (l *activeWorkLookup) list(state State, rig string, store beads.WorkStore, query beads.ListQuery) ([]beads.Bead, bool) {
+func (l *activeWorkLookup) list(state State, st storeref.Stores, rig string, store beads.WorkStore, query beads.ListQuery) ([]beads.Bead, bool) {
 	spent := l.budget - l.left
 	wait := l.left
 	if l.err != nil {
@@ -73,7 +75,12 @@ func (l *activeWorkLookup) list(state State, rig string, store beads.WorkStore, 
 		l.fail(rig, fmt.Errorf("not read: earlier reads spent the %s active-work budget", l.budget))
 		return nil, false
 	}
-	rows, err := statusListStoreWithTimeout(ctx, state, store, query)
+	leg, err := workLegByName(st, state.CityName(), rig)
+	if err != nil {
+		l.fail(rig, err)
+		return nil, false
+	}
+	rows, err := statusListStoreWithTimeout(ctx, state, leg, query)
 	if err != nil {
 		l.fail(rig, l.noteSpent(err, spent))
 		return nil, false
