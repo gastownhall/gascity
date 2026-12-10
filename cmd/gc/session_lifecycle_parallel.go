@@ -4316,6 +4316,8 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 		// bead closes and is recreated), the episode survives the
 		// pending-create bead's replacement so a session name that never
 		// gets past pending-create still quarantines (ga-o04bfr.1.1).
+		// The committed (non-rollback) arm below accrues the same episode
+		// when the start died during startup (#5442).
 		if trace != nil {
 			trace.RecordOperation(TraceSiteLifecycleStartRollback, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, traceRecordPayload{
 				"error": formatLifecycleError(result.err),
@@ -4378,6 +4380,14 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	// recordWakeFailure's ApplyPatchInfo/SetMarker writes.
 	rf := startResumeFailure(result.prepared.resumed, result.diedDuringStartup, result.prepared.candidate.info.SessionKey, result.err, result.diedPane)
 	_ = recordWakeFailure(result.prepared.candidate.info, result.prepared.transcriptRoots, sessFront, clk, tp.DisplayName(), rf, rec)
+	// A committed row's startup death accrues the startup-health episode too
+	// (#5442): the episode outlives the row's flat five-minute wake quarantine,
+	// escalating the retry cadence and surfacing the death loop (alert +
+	// gc doctor) instead of re-stamping the flat quarantine forever. Startup
+	// deaths only — other start errors keep the base behavior.
+	if result.diedDuringStartup {
+		recordStartupHealthFailure(info, name, tp.TemplateName, result.err, sessFront, clk, rec, stderr)
+	}
 	if trace != nil {
 		trace.RecordOperation(TraceSiteLifecycleStartFailed, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, traceRecordPayload{
 			"error": formatLifecycleError(result.err),
