@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -584,9 +585,14 @@ func TestSessionOwnsLiveClaim_StopsAtFoundBead(t *testing.T) {
 // (Disposition.HeartbeatHeld) is kept from its orphaned drain while the live-claim
 // veto's scope applies.
 
-// holdUntil stamps the session's held_until d after the fixture's clock.
-func (f *ownershipFixture) holdUntil(d time.Duration) string {
-	heldUntil := f.env.clk.Now().Add(d).UTC().Format(time.RFC3339)
+// heartbeatHoldFor is the hold `gc runtime heartbeat` renews in the tests: 45
+// minutes ahead, well inside MaxHeartbeatDuration.
+const heartbeatHoldFor = 45 * time.Minute
+
+// heartbeatHold stamps the session's held_until heartbeatHoldFor after the
+// fixture's clock, with no sleep_intent, and returns it.
+func (f *ownershipFixture) heartbeatHold() string {
+	heldUntil := f.env.clk.Now().Add(heartbeatHoldFor).UTC().Format(time.RFC3339)
 	f.env.setSessionMetadata(&f.session, map[string]string{"held_until": heldUntil})
 	return heldUntil
 }
@@ -641,11 +647,12 @@ func TestHeartbeatKeepsUndesiredSeatScope(t *testing.T) {
 }
 
 // heartbeatDeciders are the legacy orphaned-drain deciders of
-// ownershipDeciders: the not-desired live arm's begin.
+// ownershipDeciders: the not-desired live arm's begin, an orphaned drain in
+// flight there, and one the drain-acked branch would stop.
 func heartbeatDeciders() []ownershipDecider {
 	var out []ownershipDecider
 	for _, d := range ownershipDeciders() {
-		if strings.HasPrefix(d.name, "orphaned drain begin") {
+		if strings.HasPrefix(d.name, "orphaned drain") {
 			out = append(out, d)
 		}
 	}
@@ -657,7 +664,7 @@ func heartbeatDeciders() []ownershipDecider {
 // drain.
 func heartbeatVariants() []ownershipVariant {
 	return []ownershipVariant{
-		{name: "heartbeat hold +45m", kept: true, apply: func(_ *testing.T, f *ownershipFixture) { f.holdUntil(45 * time.Minute) }},
+		{name: "heartbeat hold +45m", kept: true, apply: func(_ *testing.T, f *ownershipFixture) { f.heartbeatHold() }},
 	}
 }
 
@@ -686,7 +693,7 @@ func TestHeartbeatHoldKeepsUndesiredPoolSeat(t *testing.T) {
 func TestHeartbeatHoldKeepsUndesiredPoolSeatTraced(t *testing.T) {
 	f := newOwnershipFixture(t)
 	f.ageBeyondWakeGrace()
-	heldUntil := f.holdUntil(45 * time.Minute)
+	heldUntil := f.heartbeatHold()
 	trace := newPoolDesiredStateTestTrace(ownershipPoolTemplate)
 	f.env.reconcileINC003Traced("", trace, f.session)
 	if stopped, why := f.stopObservation(t); stopped {
@@ -708,7 +715,7 @@ func TestHeartbeatHoldKeepsUndesiredPoolSeatTraced(t *testing.T) {
 func TestHeartbeatHoldKeepsUndesiredPoolSeatUntilHoldEnds(t *testing.T) {
 	f := newOwnershipFixture(t)
 	f.ageBeyondWakeGrace()
-	f.holdUntil(45 * time.Minute)
+	f.heartbeatHold()
 	tick := func() {
 		f.env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{f.session}, map[string]int{}, f.dops)
 	}
@@ -724,4 +731,39 @@ func TestHeartbeatHoldKeepsUndesiredPoolSeatUntilHoldEnds(t *testing.T) {
 	if ack, _ := f.env.sp.GetMeta(ownershipWorkerName, "GC_DRAIN_ACK"); ack != "" {
 		t.Fatalf("GC_DRAIN_ACK = %q under the heartbeat hold, want unset", ack)
 	}
+}
+
+// TestHeartbeatHoldCancelsInFlightOrphanedDrain: under the hold, a
+// reconciler-owned orphaned drain in flight is canceled (tracker entry gone,
+// reconciler ack cleared), while the agent's own drain-ack still stops the
+// seat.
+func TestHeartbeatHoldCancelsInFlightOrphanedDrain(t *testing.T) {
+	for _, acked := range []bool{false, true} {
+		t.Run(map[bool]string{false: "tracked", true: "reconciler ack published"}[acked], func(t *testing.T) {
+			f := newOwnershipFixture(t)
+			f.heartbeatHold()
+			f.beginInFlightOrphanedDrain(t, "orphaned", acked)
+			f.env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{f.session}, map[string]int{}, f.dops)
+			if stopped, why := f.stopObservation(t); stopped {
+				t.Fatalf("heartbeat-held pool seat still being stopped (%s); stdout:\n%s", why, f.env.stdout.String())
+			}
+			if src, _ := f.env.sp.GetMeta(ownershipWorkerName, reconcilerDrainAckSourceKey); src != "" {
+				t.Fatalf("%s = %q, want the reconciler ack cleared", reconcilerDrainAckSourceKey, src)
+			}
+			if acked && !slices.Contains(f.dops.clearDrainCalls, ownershipWorkerName) {
+				t.Fatalf("clearDrain calls = %v, want the published drain ack cleared for %s", f.dops.clearDrainCalls, ownershipWorkerName)
+			}
+		})
+	}
+	t.Run("agent-sourced ack", func(t *testing.T) {
+		f := newOwnershipFixture(t)
+		f.heartbeatHold()
+		if err := f.dops.setDrainAck(ownershipWorkerName); err != nil {
+			t.Fatalf("setDrainAck: %v", err)
+		}
+		f.env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{f.session}, map[string]int{}, f.dops)
+		if _, why := f.stopObservation(t); why != "stop-pending" {
+			t.Fatalf("stop observation = %q, want stop-pending: the agent's own drain-ack is not the heartbeat keep's to cancel; stdout:\n%s", why, f.env.stdout.String())
+		}
+	})
 }
