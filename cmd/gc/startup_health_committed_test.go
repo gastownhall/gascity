@@ -249,9 +249,10 @@ func TestCommittedPoolSessionStartupDeathAlertAndDoctorVisibility(t *testing.T) 
 	}
 }
 
-// AC-1 on the commit itself: commitStartFailure accrues the startup-health
-// episode for a committed row's startup death, with the bead-level
-// wake-failure accounting unchanged.
+// AC-1 and AC-4 on the commit itself: commitStartFailure accrues the
+// startup-health episode for a committed row's startup death (capacity
+// refusals and other start errors excepted), with the bead-level
+// wake-failure accounting identical in every row.
 func TestCommitStartFailureCommittedStartupDeathAccruesEpisode(t *testing.T) {
 	clk := &clock.Fake{Time: time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)}
 	for _, c := range []struct {
@@ -261,6 +262,8 @@ func TestCommitStartFailureCommittedStartupDeathAccruesEpisode(t *testing.T) {
 		count int // the episode's ConsecutiveCount after the commit
 	}{
 		{"a startup death", fmt.Errorf("%w; last pane output: pane is dead", runtime.ErrSessionDiedDuringStartup), true, 1},
+		{"a capacity refusal wrapping a death", &runtime.CapacityError{ExitCode: 75, Err: fmt.Errorf("%w: endpoint drained", runtime.ErrSessionDiedDuringStartup)}, true, 0},
+		{"another start error", fmt.Errorf("spawn: no such file"), false, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			store := beads.NewMemStore()

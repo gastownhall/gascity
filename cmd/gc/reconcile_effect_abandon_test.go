@@ -1201,6 +1201,9 @@ func TestReadStartFailureAccrues(t *testing.T) {
 		{"rate-limited", startFailure{cause: causeStartError, err: boom, pending: true, peek: true}, "Usage limit reached", false, true},
 		{"any other", startFailure{cause: causeStartError, err: boom}, "", false, false},
 		{"committed startup death", startFailure{cause: causeDiedDuringStartup, err: boom, died: true}, "", true, false},
+		{"committed death, rate-limit screen", startFailure{cause: causeDiedDuringStartup, err: boom, died: true, peek: true}, "Usage limit reached", false, true},
+		{"committed death, terminal reason", startFailure{cause: causeDiedDuringStartup, err: boom, died: true, terminal: "model_not_found"}, "", false, false},
+		{"committed death, attribution collision", startFailure{cause: causeAttribution, err: runtime.ErrSessionExists, died: true}, "", false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			m := beads.NewMemStore()

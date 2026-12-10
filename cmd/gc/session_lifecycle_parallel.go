@@ -4384,8 +4384,9 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	// (#5442): the episode outlives the row's flat five-minute wake quarantine,
 	// escalating the retry cadence and surfacing the death loop (alert +
 	// gc doctor) instead of re-stamping the flat quarantine forever. Startup
-	// deaths only — other start errors keep the base behavior.
-	if result.diedDuringStartup {
+	// deaths only — other start errors and capacity refusals (a drained
+	// endpoint, not a crashing session) keep the base behavior.
+	if result.diedDuringStartup && !runtime.IsProviderCapacity(result.err) {
 		recordStartupHealthFailure(info, name, tp.TemplateName, result.err, sessFront, clk, rec, stderr)
 	}
 	if trace != nil {
