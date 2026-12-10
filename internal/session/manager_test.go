@@ -6866,6 +6866,92 @@ func TestEnrichInfoReportsUnobservedRuntime(t *testing.T) {
 	}
 }
 
+// runningProbeCountingProvider runs its sessions (IsRunning inherited from the
+// embedded Fake) and counts error-aware liveness reads, so a code path that
+// takes one on a vouched runtime is visible.
+type runningProbeCountingProvider struct {
+	*runtime.Fake
+	probed int
+}
+
+func (p *runningProbeCountingProvider) ObserveLivenessWithError(name string, _ []string) (runtime.Liveness, error) {
+	p.probed++
+	return runtime.Liveness{}, fmt.Errorf("unexpected error-aware read for %s", name)
+}
+
+// TestEnrichInfoRunningRuntimeSkipsErrorAwareProbe pins the running arm of the
+// liveness classification: a session recorded active whose provider's
+// IsRunning vouches for it reads LivenessRunning, keeps its active state and
+// its attachment/last-active overlay, and takes no error-aware liveness read
+// on top of the vouch.
+func TestEnrichInfoRunningRuntimeSkipsErrorAwareProbe(t *testing.T) {
+	sp := &runningProbeCountingProvider{Fake: runtime.NewFake()}
+	mgr, id, sessName := seedSessionRecordedActive(t, sp)
+	activeAt := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	if err := sp.Start(context.Background(), sessName, runtime.Config{}); err != nil {
+		t.Fatalf("start fake session: %v", err)
+	}
+	sp.SetAttached(sessName, true)
+	sp.SetActivity(sessName, activeAt)
+
+	info, err := mgr.Get(id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if info.Liveness != LivenessRunning {
+		t.Errorf("Liveness = %q, want %q", info.Liveness, LivenessRunning)
+	}
+	if info.State != StateActive {
+		t.Errorf("State = %q, want %q (a vouched runtime keeps active)", info.State, StateActive)
+	}
+	if !info.Attached || !info.LastActive.Equal(activeAt) {
+		t.Errorf("Attached = %v, LastActive = %v, want true and %v from the provider", info.Attached, info.LastActive, activeAt)
+	}
+	if sp.probed != 0 {
+		t.Errorf("ObserveLivenessWithError calls = %d, want 0: the IsRunning vouch takes no second read", sp.probed)
+	}
+}
+
+// startedBetweenReadsProvider's fast IsRunning read is stale-false while its
+// error-aware read sees the session running: the session started between the
+// two reads.
+type startedBetweenReadsProvider struct {
+	*runtime.Fake
+}
+
+func (p *startedBetweenReadsProvider) IsRunning(string) bool { return false }
+
+func (p *startedBetweenReadsProvider) ObserveLivenessWithError(string, []string) (runtime.Liveness, error) {
+	return runtime.Liveness{Running: true, Alive: true}, nil
+}
+
+// TestEnrichInfoSessionStartedBetweenReadsStaysActive pins the richer-read
+// arm of the liveness classification: when the error-aware liveness read says
+// the session is running after IsRunning said otherwise, the overlay trusts
+// the richer read — LivenessRunning, the active state kept, and the
+// attachment/last-active overlay applied.
+func TestEnrichInfoSessionStartedBetweenReadsStaysActive(t *testing.T) {
+	sp := &startedBetweenReadsProvider{Fake: runtime.NewFake()}
+	mgr, id, sessName := seedSessionRecordedActive(t, sp)
+	activeAt := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	sp.SetAttached(sessName, true)
+	sp.SetActivity(sessName, activeAt)
+
+	info, err := mgr.Get(id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if info.Liveness != LivenessRunning {
+		t.Errorf("Liveness = %q, want %q", info.Liveness, LivenessRunning)
+	}
+	if info.State != StateActive {
+		t.Errorf("State = %q, want %q (the richer read vouches for the runtime)", info.State, StateActive)
+	}
+	if !info.Attached || !info.LastActive.Equal(activeAt) {
+		t.Errorf("Attached = %v, LastActive = %v, want true and %v from the overlay", info.Attached, info.LastActive, activeAt)
+	}
+}
+
 // absenceLivenessProvider reports no session running and answers the
 // error-aware liveness read with one fixed observation.
 type absenceLivenessProvider struct {
