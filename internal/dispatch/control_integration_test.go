@@ -3197,3 +3197,74 @@ func TestInheritRootHolderAssigneeSkipsIneligibleRecipeSteps(t *testing.T) {
 		}
 	}
 }
+
+// AC-4: minting a ralph iteration under a held root pins only the affine
+// executable child; the scope root that copies the loop's affinity pair, the
+// non-affine child and any control or spec beads stay unassigned, and the
+// pinned child keeps its assignment while blocked behind its sibling.
+func TestSpawnNextRalphIterationPinsAffineChildrenToRootHolder(t *testing.T) {
+	t.Parallel()
+	cityPath := writeAffineRetryCity(t)
+	store := beads.NewMemStore()
+	affinity := map[string]string{
+		"gc.session_affinity":   "require",
+		"gc.continuation_group": "main",
+	}
+	spec := &formula.Step{
+		ID:       "review-loop",
+		Title:    "Review loop",
+		Type:     "task",
+		Metadata: affinity,
+		Ralph:    &formula.RalphSpec{MaxAttempts: 5, Check: &formula.RalphCheckSpec{Mode: "exec", Path: "check.sh"}},
+		Children: []*formula.Step{
+			{ID: "summarize", Title: "Summarize", Type: "task", Metadata: map[string]string{"gc.run_target": "lane"}},
+			{ID: "apply", Title: "Apply", Type: "task", Needs: []string{"summarize"}, Metadata: map[string]string{
+				"gc.run_target":         "lane",
+				"gc.session_affinity":   "require",
+				"gc.continuation_group": "main",
+			}},
+		},
+	}
+	specJSON, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatalf("marshal spec: %v", err)
+	}
+	root := makeHeldRoot(t, store, "in_progress", "gc-wisp-holder", nil)
+	loop := mustCreate(t, store, beads.Bead{Title: "Review loop", Metadata: map[string]string{
+		"gc.kind":             "ralph",
+		"gc.root_bead_id":     root.ID,
+		"gc.step_id":          "review-loop",
+		"gc.step_ref":         "mol.review-loop",
+		"gc.max_attempts":     "5",
+		"gc.source_step_spec": string(specJSON),
+		"gc.control_epoch":    "1",
+	}})
+
+	if err := spawnNextAttempt(t.Context(), beadstest.Graph(store), loop, 2, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath}); err != nil {
+		t.Fatalf("spawnNextAttempt: %v", err)
+	}
+	scope := findAttemptByRef(t, store, root.ID, "mol.review-loop.iteration.2")
+	apply := findAttemptByRef(t, store, root.ID, "mol.review-loop.iteration.2.apply")
+	summarize := findAttemptByRef(t, store, root.ID, "mol.review-loop.iteration.2.summarize")
+	if scope.ID == "" || apply.ID == "" || summarize.ID == "" {
+		t.Fatalf("iteration 2 not attached: scope=%q apply=%q summarize=%q", scope.ID, apply.ID, summarize.ID)
+	}
+	if scope.Metadata["gc.kind"] != beadmeta.KindScope || scope.Metadata["gc.session_affinity"] != "require" {
+		t.Fatalf("premise: iteration root kind=%q affinity=%q, want an affine scope", scope.Metadata["gc.kind"], scope.Metadata["gc.session_affinity"])
+	}
+	if apply.Assignee != "gc-wisp-holder" {
+		t.Errorf("affine child assignee = %q, want gc-wisp-holder", apply.Assignee)
+	}
+	all, err := store.List(beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	for _, b := range all {
+		if b.ID == apply.ID || !strings.HasPrefix(b.Metadata["gc.step_ref"], "mol.review-loop.iteration.2") {
+			continue
+		}
+		if b.Assignee != "" {
+			t.Errorf("%s (kind=%q ref=%q) assignee = %q, want unassigned", b.ID, b.Metadata["gc.kind"], b.Metadata["gc.step_ref"], b.Assignee)
+		}
+	}
+}
