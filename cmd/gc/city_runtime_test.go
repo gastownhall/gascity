@@ -9813,3 +9813,74 @@ func TestCityRuntimeReloadSkipsBeadsLifecycleWhenBeadsConfigUnchanged(t *testing
 		t.Fatalf("beads lifecycle restarted %d time(s) on the second unchanged reload; want 0", len(*calls))
 	}
 }
+
+// A reload that changes a permitted lifecycle input must still run the bead
+// lifecycle, and the run must re-derive the record from the published config:
+// the next unchanged reload skips again (issue #8848).
+func TestCityRuntimeReloadRunsBeadsLifecycleWhenBeadsConfigChanges(t *testing.T) {
+	cityPath := t.TempDir()
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	writeCityRuntimeConfig(t, tomlPath, "fake")
+	t.Cleanup(func() { clearBeadsReloadLifecycleRecord(cityPath) })
+	bootFileProviderCityForReload(t, cityPath)
+
+	cfg, err := config.Load(osFS{}, tomlPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	sp := runtime.NewFake()
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	cr := newTestCityRuntime(t, CityRuntimeParams{
+		CityPath:  cityPath,
+		CityName:  "test-city",
+		TomlPath:  tomlPath,
+		LogPrefix: "gc reload",
+		Cfg:       cfg,
+		SP:        sp,
+		BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+			return DesiredStateResult{State: map[string]TemplateParams{}}
+		},
+		Dops:   newDrainOps(sp),
+		Rec:    events.Discard,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+
+	cs := newControllerState(context.Background(), cfg, sp, events.NewFake(), "test-city", cityPath)
+	cs.cityBeadStore = beads.NewMemStore()
+	cr.setControllerState(cs)
+	cr.sessionDrains = newDrainTracker()
+
+	calls := countCityRuntimeStartBeadsLifecycle(t)
+
+	// [beads] event_hooks is a lifecycle input; [daemon] stays untouched.
+	hooksOff := false
+	if err := os.WriteFile(tomlPath, []byte("[workspace]\nname = \"test-city\"\n\n[beads]\nprovider = \"file\"\nevent_hooks = false\n\n[session]\nprovider = \"fake\"\n"), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	lastProviderName := "fake"
+	reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("reply.Outcome = %q, want %q; error=%q stderr=%q", reply.Outcome, reloadOutcomeApplied, reply.Error, stderr.String())
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("beads lifecycle ran %d time(s) for a reload that changed [beads]; want 1", len(*calls))
+	}
+	if got := (*calls)[0].Beads.EventHooks; got == nil || *got != hooksOff {
+		t.Errorf("lifecycle ran with beads event_hooks = %v, want the changed value false", got)
+	}
+
+	// The successful run must have re-derived the record from the published
+	// config, so the next unchanged reload skips instead of running again.
+	if err := os.WriteFile(tomlPath, []byte("[workspace]\nname = \"test-city\"\n\n[beads]\nprovider = \"file\"\nevent_hooks = false\n\n[session]\nprovider = \"fake\"\n\n[daemon]\nshutdown_timeout = \"1s\"\n"), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	reply = cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("second reply.Outcome = %q, want %q; error=%q stderr=%q", reply.Outcome, reloadOutcomeApplied, reply.Error, stderr.String())
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("beads lifecycle ran %d time(s) after the unchanged follow-up reload; want to stay at 1", len(*calls))
+	}
+}
