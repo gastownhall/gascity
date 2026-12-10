@@ -2394,6 +2394,13 @@ func hookRetireIfInputSettled(candidate beads.Bead, opts hookClaimOptions, ops h
 // input convoy, or a convoy with no resolvable members, is never complete. For
 // a live graph.v2 root, input that prove proves absent — the convoy itself, or
 // every member it tracks — is purged.
+//
+// A convoy one of the root's own drain steps fanned out into at least one item
+// is never complete: its members going terminal is the workflow's progress
+// through its own graph (a drain, then the steps after it), not input that was
+// already done when the workflow was poured. gc.input_convoy_id names the
+// convoy the workflow drains, which a step may repoint to a convoy it created,
+// so it is not the launch input.
 func workflowInputDone(ctx context.Context, store beads.WorkStore, candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
 	return workflowInputDoneAcross(ctx, store, store, candidate, identityCandidates, prove)
 }
@@ -2472,6 +2479,11 @@ func workflowInputDoneAcross(ctx context.Context, graph beads.Store, work beads.
 		return workflowStepAssignees(graph, rootID)
 	})
 	if err != nil || !settled {
+		return pending, err
+	}
+	// The root's own drain steps live with its root, on the graph leg. A failed
+	// lookup keeps the candidate, so a store hiccup never suppresses real work.
+	if drained, err := workflowRootDrainedConvoy(graph, rootID, convoyID); err != nil || drained {
 		return pending, err
 	}
 	return workflowInputVerdict{RootID: rootID, State: workflowInputComplete}, nil
