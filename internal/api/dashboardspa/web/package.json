@@ -40,6 +40,7 @@
     "typescript-eslint": "^8.59.4"
   },
   "overrides": {
+    "cross-spawn": "^7.1.1",
     "js-yaml": "^4.3.2"
   }
 }
