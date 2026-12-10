@@ -313,9 +313,38 @@ Run the same thing locally with:
 bazel test //... --config=fresh
 ```
 
-The nightly run also adds `//test/acceptance:acceptance_realtime_tests` to
-the acceptance lane: the timer-bound acceptance rows at their real timers,
-which PR and push runs shorten (next section).
+### Real-timer lanes
+
+Two lanes run timer-bound tests at their real timers, beside the lanes that
+run the same tests on every pull request:
+
+| Lane | Runs | What PR runs do instead |
+|---|---|---|
+| `acceptance-realtime` | `//test/acceptance:acceptance_realtime_tests` (`REALTIME_TESTS`) | shorten the quiescence window and the proxy idle timeout (next section) |
+| `integration-packages-realtime` | `//test/conversationlane:conversationlane_realtime_tests` (`REALTIME_TWINS`) | run the same X2 host (both store arms) and X8 targets, at the same 2-minute controller lane lease for now |
+
+`bazel.yml` starts both on the nightly schedule (`bazel-nightly.yml`), on
+every dispatch, RC Gate's included, and on fresh runs, in every execution
+mode. They never start on a pull request, merge group or push, and they are
+never path-gated. They gate like any other lane, so a red one fails the
+nightly, a dispatch and RC Gate. On the nightly, the `realtime-alert` job
+opens, or comments on, the open `realtime-nightly` issue. The issue names the
+red lanes and links the commits since the last green nightly. Check that
+issue before you debug a red dispatch.
+
+The conversation-lane twins run their targets' exact flags (`SOLO_ARGS` in
+`test/conversationlane/BUILD.bazel`) with no extra env. The suite's name must
+not end in `_integration_solo_tests`: `tools/bazel/integration_suite.py` adds
+every suite with that suffix to `//test:integration_packages`, and the twins
+would then run on every pull request.
+`scripts/conversationlane_targets_test.go` keeps the suite name off that
+suffix. To run a lane on a branch, or by hand:
+
+```bash
+gh workflow run bazel.yml --ref <branch>
+bazel test --config=ci --config=acceptance //test/acceptance:acceptance_realtime_tests
+bazel test --config=ci --config=integration-packages //test/conversationlane:conversationlane_realtime_tests
+```
 
 ### Test-only timer hooks
 
@@ -344,7 +373,8 @@ whether the hook is active or ignored, and the quiescence rows fail unless gc
 reports it active. They also fail unless the `gc` on their PATH, the one exec
 orders and pack scripts run, is the binary under test, and whenever an order
 they run fails. `test/acceptance/BUILD.bazel` sets both variables
-(`SOLO_ENV`); its `REALTIME_TESTS` run the same rows with neither, nightly.
+(`SOLO_ENV`); its `REALTIME_TESTS` run the same rows with neither, in the
+`acceptance-realtime` lane (Real-timer lanes, above).
 
 ### Lane failpoints
 
@@ -631,7 +661,8 @@ executed tests. Pass one `PHASE=FILE` per invocation; `--json-out PATH`
 writes the machine-readable report (schema 1), `--allow-missing` shows an
 absent file as "no BEP file" instead of failing, and `--top N` sizes the
 slowest list. In CI, each `bazel.yml` lane (unit, acceptance,
-integration-packages, integration-smoke, integration) uploads its BEP file, redacted to the fields the report reads
+integration-packages, integration-smoke, integration, split-strict,
+acceptance-realtime, integration-packages-realtime) uploads its BEP file, redacted to the fields the report reads
 (`internal/testpolicy/bepsummary/redact.jq`: a raw BEP file holds the
 expanded command line, including `--remote_executor`), and the
 `bazel / test cache report` job reports them in one table in its job
