@@ -6998,3 +6998,45 @@ func TestEnrichInfoReportsNotRunningForObservedAbsence(t *testing.T) {
 		})
 	}
 }
+
+// TestEnrichInfoLeavesLivenessEmptyWhenNotChecked pins the "not checked" zero
+// value: rows not recorded active, closed rows and a nil provider get an empty
+// Liveness and no error-aware liveness read.
+func TestEnrichInfoLeavesLivenessEmptyWhenNotChecked(t *testing.T) {
+	store := beads.NewMemStore()
+	sp := &runningProbeCountingProvider{Fake: runtime.NewFake()}
+	mgr := newTestManager(t, store, sp)
+	for _, state := range []string{"asleep", "suspended"} {
+		b, err := store.Create(beads.Bead{
+			Title:  "liveness s-" + state,
+			Type:   BeadType,
+			Labels: []string{LabelSession},
+			Metadata: map[string]string{
+				"template":     "helper",
+				"state":        state,
+				"session_name": "s-" + state,
+			},
+		})
+		if err != nil {
+			t.Fatalf("Create session %q: %v", state, err)
+		}
+		got, err := mgr.Get(b.ID)
+		if err != nil {
+			t.Fatalf("Get %s: %v", state, err)
+		}
+		if got.Liveness != "" {
+			t.Errorf("%s row: Liveness = %q, want empty", state, got.Liveness)
+		}
+	}
+	closed := mgr.EnrichInfo(Info{ID: "s-closed", SessionName: "s-closed", State: StateActive, Closed: true})
+	if closed.Liveness != "" {
+		t.Errorf("closed row: Liveness = %q, want empty", closed.Liveness)
+	}
+	if sp.probed != 0 {
+		t.Errorf("ObserveLivenessWithError called %d times for rows not checked, want 0", sp.probed)
+	}
+	noProvider := newTestManager(t, beads.NewMemStore(), nil)
+	if got := noProvider.EnrichInfo(Info{ID: "s-nil", SessionName: "s-nil", State: StateActive}); got.Liveness != "" {
+		t.Errorf("nil provider: Liveness = %q, want empty", got.Liveness)
+	}
+}

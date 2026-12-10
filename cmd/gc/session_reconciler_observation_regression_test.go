@@ -356,7 +356,13 @@ func TestAdvanceSessionDrains_LivenessUnavailableAfterVerifiedStopDefersCompleti
 	city := t.TempDir()
 	now := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
 	clk := &clock.Fake{Time: now}
-	sp := &sequencedRuntimeObservationProvider{Fake: runtime.NewFake(), livenessUnavailableAt: map[int]bool{2: true}}
+	// The tick's reads of the row, in order: the pre-stop exit check (#1),
+	// then — after the verified stop — the confirmation re-probe's three
+	// reads of the stopped-but-recorded-active row (#2 the handle build's
+	// enrichment classification, #3 the observe's own Get's classification,
+	// #4 the authoritative ObserveRuntimeForInfo). Script #4, so the tick
+	// cannot observe the process it must confirm exited.
+	sp := &sequencedRuntimeObservationProvider{Fake: runtime.NewFake(), livenessUnavailableAt: map[int]bool{4: true}}
 	store := beads.NewMemStore()
 	dt := newDrainTracker()
 	if err := sp.Start(context.Background(), "test-session", runtime.Config{}); err != nil {
@@ -411,8 +417,8 @@ func TestAdvanceSessionDrains_LivenessUnavailableAfterVerifiedStopDefersCompleti
 	if sp.IsRunning("test-session") {
 		t.Fatal("verified stop did not stop underlying fake runtime")
 	}
-	if livenessCalls, _ := sp.counts(); livenessCalls != 2 {
-		t.Fatalf("liveness observations = %d, want initial plus post-stop", livenessCalls)
+	if livenessCalls, _ := sp.counts(); livenessCalls != 4 {
+		t.Fatalf("liveness observations = %d, want the pre-stop check plus the post-stop re-probe's three reads", livenessCalls)
 	}
 }
 
