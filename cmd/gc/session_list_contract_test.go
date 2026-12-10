@@ -354,6 +354,7 @@ func TestSessionListRowStructsMatchSchema(t *testing.T) {
 		var row sessionListJSONRow
 		fillAllFields(t, &row)
 		row.LastActive = "2026-10-28T12:00:00Z"
+		row.Liveness = session.LivenessUnobserved
 		var out, errOut bytes.Buffer
 		age := 1.5
 		if code := writeSessionListJSON([]sessionListJSONRow{row}, "all", "x", &age, &out, &errOut); code != 0 {
@@ -373,6 +374,7 @@ func TestSessionListRowStructsMatchSchema(t *testing.T) {
 	t.Run("api-row", func(t *testing.T) {
 		var view api.SessionListView
 		fillAllFields(t, &view)
+		view.Liveness = session.LivenessUnobserved
 		rows := sessionListJSONRowsFromAPI([]api.SessionListView{view})
 		if len(rows) != 1 {
 			t.Fatalf("rows = %v", rows)
@@ -384,6 +386,9 @@ func TestSessionListRowStructsMatchSchema(t *testing.T) {
 		if r.Running == nil || !*r.Running || r.Reason == "" || r.LastOutput == "" || r.ProgramStatus == nil {
 			t.Fatalf("an API row must carry the server's running, reason, last_output and program_status: %+v", r)
 		}
+		if r.Liveness != session.LivenessUnobserved {
+			t.Fatalf("an API row must carry the server's liveness: %+v", r)
+		}
 		if empty := sessionListJSONRowsFromAPI(nil); empty == nil {
 			t.Fatalf("sessionListJSONRowsFromAPI(nil) must be non-nil")
 		}
@@ -392,14 +397,14 @@ func TestSessionListRowStructsMatchSchema(t *testing.T) {
 	t.Run("local-row", func(t *testing.T) {
 		info := session.Info{
 			ID: "gc-1", Template: "worker", State: session.StateActive, Command: "x", SessionKey: "k",
-			CreatedAt: time.Date(2026, 10, 28, 12, 0, 0, 0, time.UTC),
+			CreatedAt: time.Date(2026, 10, 28, 12, 0, 0, 0, time.UTC), Liveness: session.LivenessNotRunning,
 		}
 		r := sessionListJSONRows([]session.Info{info})[0]
 		if r.Running != nil || r.Reason != "" || r.LastOutput != "" || r.ProgramStatus != nil {
 			t.Fatalf("a local row carries an API-only field: %+v", r)
 		}
-		if r.Command != "x" || r.SessionKey != "k" {
-			t.Fatalf("a local row must carry command and session_key: %+v", r)
+		if r.Command != "x" || r.SessionKey != "k" || r.Liveness != session.LivenessNotRunning {
+			t.Fatalf("a local row must carry command, session_key and liveness: %+v", r)
 		}
 	})
 }

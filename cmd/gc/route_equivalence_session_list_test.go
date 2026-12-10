@@ -331,6 +331,20 @@ func assertSessionListEquivalenceValues(t *testing.T, filter string, local map[s
 	if row := sessionListRowByID(t, local, ids.asleep); row != nil && row["rig"] != "omega" {
 		t.Errorf("asleep row rig = %#v, want omega", row["rig"])
 	}
+	// liveness is not an additive key: both routes print what gc observed of
+	// an active row's runtime, and nothing for a row it did not check.
+	for id, want := range map[string]any{ids.active: "running", ids.stale: "not_running"} {
+		if row := sessionListRowByID(t, local, id); row != nil && row["liveness"] != want {
+			t.Errorf("row %s liveness = %#v, want %#v", id, row["liveness"], want)
+		}
+	}
+	for _, id := range []string{ids.suspended, ids.asleep, ids.closed} {
+		if row := sessionListRowByID(t, local, id); row != nil {
+			if got, ok := row["liveness"]; ok {
+				t.Errorf("unchecked row %s liveness = %#v, want absent", id, got)
+			}
+		}
+	}
 	switch filter {
 	case "all":
 		summary, _ := local["summary"].(map[string]any)

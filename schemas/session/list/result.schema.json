@@ -142,9 +142,17 @@
             "type": "boolean",
             "description": "True for a closed session, whose state is \"closed\"."
           },
+          "liveness": {
+            "enum": [
+              "running",
+              "not_running",
+              "unobserved"
+            ],
+            "description": "What gc observed of the runtime of an open session recorded active, on every route: running; not_running (the runtime was observed absent or exited); or unobserved (the runtime could not be read, for example a runtime outage, so whether it runs is unknown). Present only on open sessions recorded active. Absent means not checked (a closed or non-active session, or a server that predates the field), never not_running. state reads asleep for both not_running and unobserved, so a consumer that must fail closed reads liveness, not state or running: only not_running is an observed absence."
+          },
           "running": {
             "type": "boolean",
-            "description": "API-routed output only: whether the server observed the session runtime as live when it built the response (on tmux, a pane whose process has not exited). Absent on a local read; the CLI does not compute it."
+            "description": "API-routed output only: whether the server observed the session runtime as live when it built the response (on tmux, a pane whose process has not exited). False both when the runtime was observed not running and when it could not be observed; liveness tells them apart. Absent on a local read; the CLI does not compute it."
           },
           "reason": {
             "type": "string",
