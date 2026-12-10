@@ -116,23 +116,6 @@ const capacityEndpointForgetAfter = 10 * time.Minute
 // without a new refusal.
 const capacityValveMemory = time.Hour
 
-// breakerStateChangedEventType is the event emitted on every capacity
-// breaker transition. Its payload is breakerStateChangedPayload. Like
-// events.ProviderHealthGateAlert it is not in events.KnownEventTypes yet, so
-// subscribers receive it through the custom-event envelope.
-const breakerStateChangedEventType = "breaker.state_changed"
-
-// breakerStateChangedPayload is the breaker.state_changed payload. Its shape
-// matches events.BreakerStateChangedPayload from gastownhall/gascity#5953.
-type breakerStateChangedPayload struct {
-	Scope     string `json:"scope"`
-	OpClass   string `json:"op_class"`
-	From      string `json:"from"`
-	To        string `json:"to"`
-	Failures  int    `json:"failures,omitempty"`
-	BackoffMs int64  `json:"backoff_ms,omitempty"`
-}
-
 // startVerdict is what a start attempt says about its endpoint's capacity.
 type startVerdict int
 
@@ -377,7 +360,9 @@ func (g *endpointCapacityGuard) noteSeen(k endpointKey) {
 // endpointHoldForRows returns a hold check for rows seen without template
 // params (the stale-session reaper runs before desired state is built). The
 // endpoint comes from config: the agent's selected upstream, else the provider
-// recorded on the row, which is already the resolved leaf.
+// recorded on the row, which is already the resolved leaf. The reaper combines
+// this hold with the start-deferral memo's through pendingCreateHold; a reader
+// that sees only the bead (gc session wake) sees neither.
 func endpointHoldForRows(cfg *config.City, g *endpointCapacityGuard) func(sessionpkg.Info) bool {
 	return func(info sessionpkg.Info) bool {
 		var tp TemplateParams
@@ -568,7 +553,7 @@ func (g *endpointCapacityGuard) flush(rec events.Recorder, stderr io.Writer) {
 		if rec == nil {
 			continue
 		}
-		payload, err := json.Marshal(breakerStateChangedPayload{
+		payload, err := json.Marshal(events.BreakerStateChangedPayload{
 			Scope:     t.Scope,
 			OpClass:   t.OpClass,
 			From:      t.From.String(),
@@ -580,7 +565,7 @@ func (g *endpointCapacityGuard) flush(rec events.Recorder, stderr io.Writer) {
 			continue
 		}
 		rec.Record(events.Event{
-			Type:    breakerStateChangedEventType,
+			Type:    events.BreakerStateChanged,
 			Ts:      t.At.UTC(),
 			Actor:   "gc",
 			Subject: t.Scope,

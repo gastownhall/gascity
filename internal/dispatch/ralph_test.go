@@ -10,6 +10,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/convergence"
 )
 
@@ -194,7 +195,7 @@ func TestRunRalphCheckPackRelativeCheckPathWorkDirFallback(t *testing.T) {
 		Metadata: map[string]string{"gc.kind": "scope", "gc.root_bead_id": root.ID},
 	})
 
-	result, err := runRalphCheck(store, control, subject, 1, ProcessOptions{CityPath: cityPath})
+	result, err := runRalphCheck(beadstest.Graph(store), control, subject, 1, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath})
 	if err != nil {
 		t.Fatalf("runRalphCheck: %v (the pack-relative check_path should fall back to the store root)", err)
 	}
@@ -240,7 +241,7 @@ func TestRunRalphCheckWorkDirRelativeCheckPathKeepsPrecedence(t *testing.T) {
 		Metadata: map[string]string{"gc.kind": "scope", "gc.root_bead_id": root.ID},
 	})
 
-	result, err := runRalphCheck(store, control, subject, 1, ProcessOptions{CityPath: cityPath})
+	result, err := runRalphCheck(beadstest.Graph(store), control, subject, 1, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath})
 	if err != nil {
 		t.Fatalf("runRalphCheck: %v", err)
 	}
@@ -248,6 +249,88 @@ func TestRunRalphCheckWorkDirRelativeCheckPathKeepsPrecedence(t *testing.T) {
 	// proves the worktree script ran, i.e. the fallback did not shadow it.
 	if result.Outcome != convergence.GatePass {
 		t.Fatalf("Outcome = %q (stderr=%q), want pass from the worktree-relative script", result.Outcome, result.Stderr)
+	}
+}
+
+// TestRunRalphCheckFailsClosedOnTornDownWorkDir covers the recurring
+// finalize-stall bug: a control gate's gc.work_dir points at a per-step
+// worktree that no longer exists, and gc.check_path never existed anywhere
+// except there, so both the work_dir-relative join and the #3008 store-root
+// fallback miss. The gate has no verdict, so it must not pass: it refuses with
+// the typed unlaunchable error (which holds the step open on the drift-pending
+// lane instead of quarantining it), and the message names the missing path.
+func TestRunRalphCheckFailsClosedOnTornDownWorkDir(t *testing.T) {
+	cityPath := t.TempDir()
+	// workDir is never created on disk: it stands in for a torn-down worktree.
+	workDir := filepath.Join(cityPath, "worktrees", "reaped-task")
+	checkRel := "check.sh"
+
+	store := beads.NewMemStore()
+	root := mustCreate(t, store, beads.Bead{Title: "workflow", Metadata: map[string]string{"gc.kind": "workflow"}})
+	control := mustCreate(t, store, beads.Bead{
+		Title: "review loop",
+		Metadata: map[string]string{
+			"gc.kind":         "ralph",
+			"gc.root_bead_id": root.ID,
+			"gc.check_path":   checkRel,
+			"gc.work_dir":     workDir,
+			"gc.max_attempts": "3",
+		},
+	})
+	subject := mustCreate(t, store, beads.Bead{
+		Title:    "review loop iteration 1",
+		Metadata: map[string]string{"gc.kind": "scope", "gc.root_bead_id": root.ID},
+	})
+
+	result, err := runRalphCheck(beadstest.Graph(store), control, subject, 1, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath})
+	if result.Outcome == convergence.GatePass {
+		t.Fatalf("Outcome = %q (stdout=%q): a torn-down worktree must never pass the gate", result.Outcome, result.Stdout)
+	}
+	var unlaunchable *UnlaunchableCheckError
+	if !errors.As(err, &unlaunchable) || !errors.Is(err, ErrControlDriftPending) {
+		t.Fatalf("runRalphCheck error = %v, want an *UnlaunchableCheckError that holds the step open (ErrControlDriftPending)", err)
+	}
+	// The refusal names the first missing path under the torn-down worktree.
+	if !strings.Contains(err.Error(), cityPath) || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("runRalphCheck error = %q, want it to name the missing path under %q", err, cityPath)
+	}
+}
+
+// TestRunRalphCheckStillErrorsOnMissingScriptInLiveWorkDir pins that when
+// gc.work_dir exists on disk but lacks the check script, and no copy exists
+// under the store root, runRalphCheck refuses with the typed unlaunchable
+// error (held open on the drift-pending lane) rather than passing or running
+// anything.
+func TestRunRalphCheckStillErrorsOnMissingScriptInLiveWorkDir(t *testing.T) {
+	cityPath := t.TempDir()
+	workDir := filepath.Join(cityPath, "worktrees", "live-task")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	checkRel := "check.sh"
+	// Deliberately do not create checkRel anywhere - neither under workDir
+	// nor under cityPath.
+
+	store := beads.NewMemStore()
+	root := mustCreate(t, store, beads.Bead{Title: "workflow", Metadata: map[string]string{"gc.kind": "workflow"}})
+	control := mustCreate(t, store, beads.Bead{
+		Title: "review loop",
+		Metadata: map[string]string{
+			"gc.kind":         "ralph",
+			"gc.root_bead_id": root.ID,
+			"gc.check_path":   checkRel,
+			"gc.work_dir":     workDir,
+			"gc.max_attempts": "3",
+		},
+	})
+	subject := mustCreate(t, store, beads.Bead{
+		Title:    "review loop iteration 1",
+		Metadata: map[string]string{"gc.kind": "scope", "gc.root_bead_id": root.ID},
+	})
+
+	_, err := runRalphCheck(beadstest.Graph(store), control, subject, 1, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath})
+	if !errors.As(err, new(*UnlaunchableCheckError)) || !errors.Is(err, ErrControlDriftPending) {
+		t.Fatalf("runRalphCheck error = %v, want an *UnlaunchableCheckError wrapping ErrControlDriftPending", err)
 	}
 }
 
@@ -284,7 +367,7 @@ func TestRunRalphCheckEnvTracksSubject(t *testing.T) {
 		t.Fatalf("test setup: subject and control share ID %q", subject.ID)
 	}
 
-	result, err := runRalphCheck(store, control, subject, 1, ProcessOptions{CityPath: cityPath})
+	result, err := runRalphCheck(beadstest.Graph(store), control, subject, 1, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath})
 	if err != nil {
 		t.Fatalf("runRalphCheck: %v", err)
 	}
@@ -329,7 +412,7 @@ func TestProcessRalphCheckHardSubjectFailureTerminatesWithoutRetry(t *testing.T)
 		t.Fatalf("close run1: %v", err)
 	}
 
-	result, err := ProcessControl(store, check1, ProcessOptions{CityPath: cityPath})
+	result, err := ProcessControl(beadstest.Graph(store), check1, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath})
 	if err != nil {
 		t.Fatalf("ProcessControl(check1): %v", err)
 	}
@@ -384,7 +467,7 @@ func TestProcessRalphCheckSoftSubjectFailureStillRetries(t *testing.T) {
 		t.Fatalf("close run1: %v", err)
 	}
 
-	result, err := ProcessControl(store, check1, ProcessOptions{CityPath: cityPath})
+	result, err := ProcessControl(beadstest.Graph(store), check1, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath})
 	if err != nil {
 		t.Fatalf("ProcessControl(check1): %v", err)
 	}
@@ -441,7 +524,7 @@ func TestProcessRalphCheckFinishesInterruptedSettle(t *testing.T) {
 				t.Fatalf("close logical: %v", err)
 			}
 
-			result, err := ProcessControl(store, check1, ProcessOptions{CityPath: cityPath})
+			result, err := ProcessControl(beadstest.Graph(store), check1, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath})
 			if err != nil {
 				t.Fatalf("ProcessControl(check1): %v", err)
 			}

@@ -24,8 +24,10 @@ package main
 // controlScopeTakesGraphClass and the convergence scope map, and it gave a rig
 // scope its own WORK store for graph rows. That was the source of every
 // rig-store graph write on a split city: rig convergence, `cook --attach` in a
-// rig, and control dispatch over the trees those two created. Typed-stores T2
-// moves graphPlacementForScope into storeref.Stores.Graph(scope) unchanged.
+// rig, and control dispatch over the trees those two created. Since
+// typed-stores T2 the rule itself is storeref's (storeref.Place, which
+// Stores.Graph() mints from); graphPlacementForScope is its raw form for
+// callers that still take a beads.Store.
 
 import (
 	"errors"
@@ -73,11 +75,10 @@ func (s graphScope) rootStoreRef(cityName string) string {
 //
 // It goes through resolveGraphStore so the worker-site refusal applies exactly
 // as it does to every other graph-class write. scope is not consulted for the
-// store choice — that is the point of the rule — but it is part of the
-// signature so T2 can move this to Stores.Graph(scope) without changing a
-// caller.
+// store choice — that is the point of the rule — but it stays in the signature
+// so the scope a caller names is still visible where the rule is applied.
 func graphPlacementForScope(routes *storageRoutes, cfg *config.City, cityPath string, scope graphScope, scopeStore beads.Store) beads.Store {
-	_ = scope // deliberately unused: the rule is scope-independent; kept for Stores.Graph(scope) (T2)
+	_ = scope // deliberately unused: the rule is scope-independent
 	return resolveGraphStore(routes, scopeStore, cfg, cityPath, nil)
 }
 
@@ -152,7 +153,9 @@ func graphResidenceForTree(placement, relic beads.Store, id string, accept func(
 	if err == nil || relic == nil || relic == placement || !errors.Is(err, beads.ErrNotFound) {
 		return b, placement, err
 	}
-	rb, rerr := relic.Get(id)
+	// Relic leg (S4 debt): a rig ledger holds graph rows only until the rig
+	// is imported (gc storage migrate --from-rigs); the leg retires with it.
+	rb, rerr := beads.RelicGet(relic, id)
 	switch {
 	case rerr == nil:
 		return rb, relic, nil
@@ -197,6 +200,11 @@ type rigGraphMarkers struct {
 // city's infra.migrated once a rig's graph rows are proven copied.
 func rigGraphImportMarkerName(rig string) string { return "infra.rig." + rig + ".migrated" }
 
+// rigGraphInFlightName is the record an import writes before it touches the
+// binding and removes after its marker (S4b): while it exists the rig is
+// never relic-free, and boot refuses.
+func rigGraphInFlightName(rig string) string { return "infra.rig." + rig + ".importing" }
+
 // rigGraphCleanMarkerName is the per-rig record S4b writes when a census found
 // no infrastructure row in the rig's store at all (and `gc rig add` writes for
 // a new, empty rig store on a split city).
@@ -212,7 +220,10 @@ func rigGraphClearedNotePath(cityPath, rig string) string {
 // graph row any more, so readers may stop consulting it as a relic leg:
 //
 //   - its clean record exists (a census found no infrastructure row); or
-//   - its import marker exists AND its cleared note says the clear completed.
+//   - its import marker exists AND its cleared note says the clear completed;
+//
+// and the record names the store the rig resolves to now, and no import of
+// it is in flight.
 //
 // Everything else — no records, a marker with a pending or unreadable note, a
 // routes value that does not know where the records live, a rig name that
@@ -227,13 +238,27 @@ func (r *storageRoutes) rigGraphRelicFree(rig string) bool {
 	if m.bindingRoot == "" || !rigNameIsFileSafe(rig) {
 		return false
 	}
-	if fileExists(filepath.Join(m.bindingRoot, rigGraphCleanMarkerName(rig))) {
-		return true
-	}
-	if !fileExists(filepath.Join(m.bindingRoot, rigGraphImportMarkerName(rig))) {
+	if m.cityPath == "" {
 		return false
 	}
-	if m.cityPath == "" {
+	// A record speaks only for the store it names (S4b): a new store under a
+	// reused rig name keeps its relic legs until it is censused itself.
+	storeRoot := ""
+	for _, r := range m.rigs {
+		if r.Name == rig && strings.TrimSpace(r.Path) != "" {
+			storeRoot = resolveStoreScopeRoot(m.cityPath, r.Path)
+		}
+	}
+	if storeRoot == "" {
+		return false
+	}
+	if fileExists(filepath.Join(m.bindingRoot, rigGraphInFlightName(rig))) {
+		return false
+	}
+	if rigRecordSpeaksFor(filepath.Join(m.bindingRoot, rigGraphCleanMarkerName(rig)), storeRoot) {
+		return true
+	}
+	if !rigRecordSpeaksFor(filepath.Join(m.bindingRoot, rigGraphImportMarkerName(rig)), storeRoot) {
 		return false
 	}
 	note, found, err := readInfraClearedNoteAt(rigGraphClearedNotePath(m.cityPath, rig))

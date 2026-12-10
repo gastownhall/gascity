@@ -217,10 +217,22 @@ target — usable directly with `dolt clone file://...`.
 
 ## Emergency rollback
 
-Use this if `dolt gc` corrupts the store (a future Dolt regression
+Use this if `dolt gc` corrupts a database's store (a future Dolt regression
 slipping past the smoke test). The most recent successful snapshot
 is the recovery point; failed snapshots are retained for postmortem,
 not for restore.
+
+The data dir (`.beads/dolt/`) is shared by every database in the city, so
+recovery is **per-database**: move only `<data_dir>/<db>` aside, never the
+data dir itself, and leave every sibling database in place (#1979).
+
+A snapshot is a `dolt backup` of one database (the database directory the
+maintenance loop is wired with), not of every database in the data dir, so
+restore it only as that database. In observe-only mode (see Current wiring
+status) the loop writes no snapshot at all and `success/` stays empty.
+Restore any other database, or one with no snapshot, from its own backup
+(`jq .backups <data_dir>/<db>/.dolt/repo_state.json`; Step 4 of the dolt
+pack's `docs/journal-corruption-recovery.md`).
 
 1. **Stop the controller:**
 
@@ -228,23 +240,43 @@ not for restore.
    gc stop
    ```
 
-2. **Move the broken store aside (do not delete — keep it for
-   postmortem):**
+2. **Move only the broken database's store aside (do not delete — keep it
+   for postmortem):**
 
    ```sh
-   cd <city>/.beads
-   mv dolt dolt.broken-$(date -u +%Y%m%dT%H%M%SZ)
+   cd <city>
+   mkdir -p .gc/runtime/packs/dolt/corrupt-aside
+   mv .beads/dolt/<db> .gc/runtime/packs/dolt/corrupt-aside/<db>.<timestamp>
    ```
+
+   The aside copy must stay outside `<data_dir>`: the managed server treats
+   every directory under it as a database, so a damaged copy left there, even
+   renamed, crash-loops the server (`root hash doesn't exist: <hash>` in
+   `gc dolt logs`).
+
+   Repeat per corrupt database if more than one is affected, restoring each
+   from its own source; each aside copy lands where start-time journal
+   recovery keeps its own, and the `dolt-corrupt-aside` doctor check reports
+   it until you remove it.
 
 3. **Pick the most recent successful snapshot** under
    `.beads/dolt-backups/success/` (sorted lexicographically — the
    timestamp format makes lexical order equal to time order).
 
-4. **Restore it as the new bead store** with `dolt clone`:
+4. **Restore it into the data dir** with `dolt backup restore`, run from
+   the data dir so the named database is re-created as `<data_dir>/<db>`:
 
    ```sh
-   cd <city>/.beads
-   dolt clone file://$(pwd)/dolt-backups/success/<timestamp> dolt
+   cd <city>/.beads/dolt
+   dolt backup restore file://$(pwd)/../dolt-backups/success/<timestamp> <db>
+   ```
+
+   A restored copy has no backups registered. Register again each one the
+   moved-aside store lists (`jq .backups` on its `.dolt/repo_state.json`):
+
+   ```sh
+   cd <city>/.beads/dolt/<db>
+   dolt backup add <name> <url>
    ```
 
 5. **Restart the controller and verify:**
@@ -254,6 +286,15 @@ not for restore.
    gc maintenance status
    bd list --json --limit 1
    ```
+
+   A restored store lacks bd's clone-local tables. `gc start` does not
+   migrate a restored database; it prints a `bd schema:` notice (also
+   `gc doctor --check bd-schema`). Run `gc bd migrate schema` after
+   `gc start`; `bd list` reports `table not found: leases` until you do.
+   `Schema already at v<N>` is the expected output when nothing is missing.
+   A remote-backed scope is
+   refused; see "Step 4 (after a fresh clone)" in the dolt pack's
+   `docs/journal-corruption-recovery.md` before going further.
 
 If the most recent snapshot is also unreadable, repeat with the
 next-newest entry under `success/`. The retention policy keeps the

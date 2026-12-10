@@ -77,7 +77,9 @@ func attachGraftClassRefusal(cityPath, scopeRoot, attachBeadID string, scope, at
 	if attachStore != scope {
 		return nil
 	}
-	source, err := scope.Get(attachBeadID)
+	// Relic read (S4 debt) on a split city: the attach store is the scope
+	// store only when the bead lives in a pre-S4 rig tree (residence, S4a).
+	source, err := beads.RelicGet(scope, attachBeadID)
 	if err != nil {
 		if errors.Is(err, beads.ErrNotFound) {
 			return nil
@@ -92,7 +94,7 @@ func attachGraftClassRefusal(cityPath, scopeRoot, attachBeadID string, scope, at
 		return rigAttachGraftRefusal(attachBeadID, source)
 	}
 	return fmt.Errorf(
-		"--attach %s: %s is %s class and lives in a WORK store rather than in the %s binding, and the sub-DAG a graft materializes is %s class whatever the formula's version — molecule.Attach stamps gc.root_bead_id on every step it creates, and a graph.v2 pour is graph class end to end. This city serves the %s class from its own binding, so neither end of the graft is expressible: written beside %s the sub-DAG is a graph-class bead born in the work ledger, which is the stranded write `%s` counts and every later command refuses on; written into the binding the work store keeps a `blocks` row naming an id it cannot resolve, which no backend rejects and every Ready implementation reads as a blocker that never clears (#5150). Carrying that block across the store boundary needs a cross-class membership edge: ga-2orlf. Until it lands, --attach onto a work-resident bead is not supported on a split city; attach to a bead the binding owns instead. If an earlier cook already stranded beads here, stop every writer and copy them into the binding with `%s`",
+		"--attach %s: %s is %s class and lives in a WORK store rather than in the %s binding, and the sub-DAG a graft materializes is %s class whatever the formula's version — molecule.Attach stamps gc.root_bead_id on every step it creates, and a graph.v2 pour is graph class end to end. This city serves the %s class from its own binding, so neither end of the graft is expressible: written beside %s the sub-DAG is a graph-class bead born in the work ledger, which is the stranded write `%s` counts, invisible to every graph reader until it is repaired; written into the binding the work store keeps a `blocks` row naming an id it cannot resolve, which no backend rejects and every Ready implementation reads as a blocker that never clears (#5150). Carrying that block across the store boundary needs a cross-class membership edge: ga-2orlf. Until it lands, --attach onto a work-resident bead is not supported on a split city; attach to a bead the binding owns instead. If an earlier cook already stranded beads here, stop every writer and copy them into the binding with `%s`",
 		attachBeadID,
 		attachBeadID,
 		coordclass.Classify(source),

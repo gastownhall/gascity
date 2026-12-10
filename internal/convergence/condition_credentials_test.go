@@ -27,7 +27,7 @@ func writeFakeUserCredentials(t *testing.T) string {
 func environLookup(t *testing.T, env ConditionEnv) map[string]string {
 	t.Helper()
 	lookup := make(map[string]string)
-	for _, v := range env.Environ() {
+	for _, v := range requireConditionEnviron(t, env) {
 		if name, value, ok := strings.Cut(v, "="); ok {
 			lookup[name] = value
 		}

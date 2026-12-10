@@ -41,6 +41,7 @@ func mergeGroupCtx(extra map[string]string) map[string]string {
 		"github.event_name":                          "merge_group",
 		"github.repository":                          mergeQueueRepo,
 		"github.repository_owner":                    "gastownhall",
+		"github.repository_owner_id":                 gastownhallOwnerID,
 		"github.actor":                               mergeQueueBotActor,
 		"github.ref":                                 mergeQueueRef,
 		"github.run_id":                              mergeQueueRunID,
@@ -80,6 +81,7 @@ type mqJob struct {
 	Name     string            `yaml:"name"`
 	If       string            `yaml:"if"`
 	RunsOn   string            `yaml:"runs-on"`
+	Uses     string            `yaml:"uses"`
 	Needs    yaml.Node         `yaml:"needs"`
 	Env      map[string]string `yaml:"env"`
 	Steps    []mqStep          `yaml:"steps"`
@@ -88,6 +90,8 @@ type mqJob struct {
 			// A literal list (codeql.yml) or an expression (bazel.yml's
 			// fromJSON of the rbe job's lanes).
 			Include yaml.Node `yaml:"include"`
+			// Every other key: the matrix's own variables, and exclude.
+			Other map[string]yaml.Node `yaml:",inline"`
 		} `yaml:"matrix"`
 	} `yaml:"strategy"`
 }
@@ -132,11 +136,12 @@ func mqStepKey(s mqStep) string {
 
 // TestMergeQueueRequiredChecksRunOnMergeGroup: the three workflows run on
 // merge_group (exactly checks_requested), every required check is produced
-// by a job of theirs, and no producing job, nor any job it needs, has an
-// `if` that skips it on a merge group (a skipped required check never
-// reports, and the entry waits until the queue's timeout ejects it).
+// by a job of theirs (requiredCheckProducers, which names each job's checks
+// the way GitHub posts them), and no producing job, nor any job it needs,
+// has an `if` that skips it on a merge group. A skipped producer reports
+// Success without its gate running, and a skipped matrix producer leaves its
+// legs Pending until the queue's timeout ejects the entry.
 func TestMergeQueueRequiredChecksRunOnMergeGroup(t *testing.T) {
-	producers := map[string]string{} // required check -> workflow:job
 	workflows := map[string]mqWorkflow{}
 	for _, rel := range mergeQueueWorkflows {
 		wf := readMergeQueueWorkflow(t, rel)
@@ -152,27 +157,10 @@ func TestMergeQueueRequiredChecksRunOnMergeGroup(t *testing.T) {
 		if err := mg.Decode(&trig); err != nil || !slices.Equal(trig.Types, []string{"checks_requested"}) {
 			t.Errorf("%s merge_group types = %v (%v), want exactly [checks_requested]", rel, trig.Types, err)
 		}
-		for id, job := range wf.Jobs {
-			names := []string{job.Name}
-			if strings.Contains(job.Name, "${{ matrix.language }}") {
-				names = nil
-				var include []map[string]string
-				if err := job.Strategy.Matrix.Include.Decode(&include); err != nil {
-					t.Fatalf("%s job %s matrix include: %v", rel, id, err)
-				}
-				for _, entry := range include {
-					names = append(names, strings.ReplaceAll(job.Name, "${{ matrix.language }}", entry["language"]))
-				}
-			}
-			for _, name := range names {
-				if slices.Contains(gascityRequiredChecks, name) {
-					if prev, dup := producers[name]; dup {
-						t.Errorf("required check %q is produced by %s and %s:%s", name, prev, rel, id)
-					}
-					producers[name] = rel + ":" + id
-				}
-			}
-		}
+	}
+	producers, duplicates := requiredCheckProducers(t, workflows, gascityRequiredChecks)
+	for _, duplicate := range duplicates {
+		t.Error(duplicate)
 	}
 	for _, name := range gascityRequiredChecks {
 		p, ok := producers[name]
@@ -180,7 +168,7 @@ func TestMergeQueueRequiredChecksRunOnMergeGroup(t *testing.T) {
 			t.Errorf("required check %q is produced by no job of %v", name, mergeQueueWorkflows)
 			continue
 		}
-		rel, id, _ := strings.Cut(p, ":")
+		rel, id := p.workflow, p.job
 		wf := workflows[rel]
 		// The producing job and its needs closure run on a merge group.
 		seen := map[string]bool{}
@@ -242,11 +230,15 @@ var mergeQueueEventExprs = map[string]string{
 	"bazel.yml jobs.rbe.steps[lanes].env.EVENT":                                            "merge_group",                // the PR lane set
 	"bazel.yml jobs.rrc-seed.if":                                                           "false",                      // seeds on push to main only
 	"bazel.yml jobs.rrc-verify.if":                                                         "false",                      // nightly and dispatch only
+	"bazel.yml jobs.split-strict-alert.if":                                                 "false",                      // nightly only
 	"bazel.yml jobs.rbe.steps[base].if":                                                    "false",                      // the queue ref is already the merge
-	"bazel.yml jobs.rbe.steps[splitpaths].if":                                              "false",                      // a merge group has no PR file list; the lane never runs there
-	"bazel.yml jobs.rbe.steps[splitpaths].env.PR_NUMBER":                                   "",                           // (step skipped)
-	"bazel.yml jobs.lane.steps[Split-strict downward ratchet].if":                          "false",                      // nightly and dispatch only; the lane never runs in a merge group
-	"bazel.yml jobs.rbe.steps[base].env.BASE_REF":                                          "",                           // (step skipped)
+	"bazel.yml jobs.rbe.steps[splitpaths].if":                                              "true",                       // the stopgap: judges the entry's own diff instead of a PR's files
+	"bazel.yml jobs.rbe.steps[splitpaths].env.EVENT":                                       "merge_group",
+	"bazel.yml jobs.rbe.steps[splitpaths].env.PR_NUMBER":                                   "", // the compare-API arm is used instead
+	"bazel.yml jobs.rbe.steps[splitpaths].env.BASE_SHA":                                    mergeQueueBaseSHA,
+	"bazel.yml jobs.rbe.steps[splitpaths].env.HEAD_SHA":                                    mergeQueueHeadSHA,
+	"bazel.yml jobs.lane.steps[Split-strict downward ratchet].if":                          "false", // nightly and dispatch only
+	"bazel.yml jobs.rbe.steps[base].env.BASE_REF":                                          "",      // (step skipped)
 	"bazel.yml jobs.rbe.steps[Pre-warm the OSS worker pool (rbe-west)].env.DEFAULT_BRANCH": "main",
 	"bazel.yml jobs.lane.steps[worker-env].env.DEFAULT_BRANCH":                             "main",
 	"bazel.yml jobs.lane.steps[bazel].env.RBE_FORK_PR":                                     "", // fork modes only
@@ -270,6 +262,14 @@ var mergeQueueEventExprs = map[string]string{
 	"ci.yml jobs.runner-policy.steps[policy].env.PR_AUTHOR":  "", // runner_policy.py ignores it
 	"ci.yml jobs.changes.steps[filter].with.base":            mergeQueueBaseSHA,
 	"ci.yml jobs.changes.steps[filter].with.ref":             mergeQueueHeadSHA,
+	// The native Windows logs (ga-a9fk0bph): the log header and the artifact name read
+	// the PR head SHA with a github.sha fallback, so a merge group uses its own run's
+	// SHA; the model context leaves both SHAs empty, hence "" and the bare "--1".
+	"ci.yml jobs.windows-lane-test.steps[Test the Windows allowlist].env.PR_HEAD_SHA":                           "",
+	"ci.yml jobs.credential-provider-windows.steps[Test credential-provider unit contract].env.PR_HEAD_SHA":     "",
+	"ci.yml jobs.credential-provider-windows.steps[Test Windows Job Object descendant cleanup].env.PR_HEAD_SHA": "",
+	"ci.yml jobs.windows-lane-test.steps[Retain the native Windows test log].with.name":                         "windows-lane-test--1",
+	"ci.yml jobs.credential-provider-windows.steps[Retain the credential-provider Windows test logs].with.name": "credential-provider-windows--1",
 	// codeql.yml: a merge group reports the required Analyze checks from
 	// the merge-group step alone, on the 2 vCPU runner
 	// (codeql_merge_group_test.go).

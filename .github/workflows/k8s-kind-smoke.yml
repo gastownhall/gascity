@@ -1,0 +1,207 @@
+name: Kubernetes kind smoke
+
+# An optional, bounded, advisory lane: build the contrib/k8s images, stand up a
+# real kind cluster, run a city whose sessions are pods, sling one bead to an
+# LLM-free probe agent, and verify on the host that exactly that bead closed.
+# It uses no secret and no model credential, so it runs the same for a fork's
+# pull request as for a branch of this repository (permissions: contents: read).
+#
+# It is advisory twice over. No required check or merge queue waits on it, and
+# no other workflow calls it (scripts/k8s_kind_smoke_workflow_test.go). A red
+# run is still a red run: nothing here swallows a failure. The summary job
+# fails closed when the report is missing, and it writes an explicit
+# incomplete report in that case.
+#
+# The one entry point is contrib/k8s/kind/harness.sh, the same script a person
+# runs locally. Every accommodation it makes for a gascity defect is a marked,
+# derived inventory entry (contrib/k8s/kind/workaround-inventory.json), and
+# the report counts them per mode: probe mode covers no Claude login, trust,
+# inference, mail or rig path. Refs #9522.
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+    inputs:
+      inject_failure:
+        description: Prove the failure paths (smoke dies; or the harness exits before it writes a report).
+        required: false
+        type: choice
+        default: none
+        options:
+          - none
+          - smoke
+          - before-report
+
+permissions:
+  contents: read
+
+concurrency:
+  group: k8s-kind-smoke-${{ github.event_name }}-${{ (github.event_name == 'pull_request' && github.event.pull_request.number) || github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The shared runner policy, and whether this pull request touches anything
+  # the smoke exercises. A schedule or a dispatch always runs the smoke; only a
+  # pull request is path-routed, and the summary classifies that skip.
+  route:
+    name: Route kind smoke
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    outputs:
+      runner_2vcpu: ${{ steps.policy.outputs.runner_2vcpu }}
+      runner_8vcpu: ${{ steps.policy.outputs.runner_8vcpu }}
+      runner_16vcpu: ${{ steps.policy.outputs.runner_16vcpu }}
+      runner_32vcpu: ${{ steps.policy.outputs.runner_32vcpu }}
+      use_blacksmith: ${{ steps.policy.outputs.use_blacksmith }}
+      smoke: ${{ github.event_name != 'pull_request' || steps.filter.outputs.k8s == 'true' }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - name: Select runner backend
+        id: policy
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          FORCE_BLACKSMITH: 'false'
+        run: |
+          python3 .github/workflows/scripts/runner_policy.py
+      # token: '' detects a pull request's changes with git, as ci.yml does.
+      - uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4.0.1
+        id: filter
+        with:
+          token: ''
+          filters: |
+            k8s:
+              - 'internal/runtime/k8s/**'
+              - 'internal/runtime/envsecret*.go'
+              - 'internal/processenv/**'
+              - 'internal/config/**'
+              - 'cmd/gc/runtime_registry*.go'
+              - 'contrib/session-scripts/gc-session-k8s'
+              - 'contrib/k8s/**'
+              - '.github/workflows/k8s-kind-smoke.yml'
+              - '.github/workflows/scripts/runner_policy.py'
+              - '.github/scripts/install-bd-archive.sh'
+              - '.github/scripts/install-dolt-archive.sh'
+              - '.github/scripts/install-br-archive.sh'
+              - 'deps.env'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Makefile'
+
+  smoke:
+    name: kind smoke (probe)
+    needs: route
+    if: ${{ github.event_name != 'pull_request' || needs.route.outputs.smoke == 'true' }}
+    runs-on: ${{ needs.route.outputs.runner_16vcpu }}
+    timeout-minutes: 40
+    env:
+      SMOKE_AGENT: probe
+      INJECT_FAILURE: ${{ inputs.inject_failure || 'none' }}
+      ENGINE: docker
+      KIND_EXPERIMENTAL_PROVIDER: docker
+      SMOKE_TIMEOUT: '300'
+    steps:
+      # The runner context is not available in workflow or job env, so the
+      # paths under RUNNER_TEMP (outside the workspace, which is the docker
+      # build context) are exported here, before any step uses them.
+      - name: Export the harness paths
+        run: |
+          echo "HARNESS_STATE=${RUNNER_TEMP}/kind-state" >> "$GITHUB_ENV"
+          echo "HARNESS_REPORT_DIR=${RUNNER_TEMP}/kind-smoke-report" >> "$GITHUB_ENV"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: ./.github/actions/go-mod-download
+      - name: Run the kind smoke harness
+        timeout-minutes: 30
+        run: |
+          bash contrib/k8s/kind/harness.sh all
+      # The harness writes only sanitized files under HARNESS_REPORT_DIR (the
+      # report and redacted diagnostics); the kubeconfig and credentials never
+      # leave HARNESS_STATE.
+      - name: Upload the report and diagnostics
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kind-smoke-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.HARNESS_REPORT_DIR }}
+          retention-days: '14'
+          if-no-files-found: warn
+
+  summary:
+    name: kind smoke summary
+    needs: [route, smoke]
+    if: ${{ always() }}
+    runs-on: ${{ needs.route.outputs.runner_2vcpu || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    env:
+      ROUTE_RESULT: ${{ needs.route.result }}
+      ROUTE_SMOKE: ${{ needs.route.outputs.smoke }}
+      SMOKE_RESULT: ${{ needs.smoke.result }}
+      INJECT_FAILURE: ${{ inputs.inject_failure || 'none' }}
+      HARNESS_MODE: probe
+      HARNESS_ENGINE: docker
+    steps:
+      - name: Export the report path
+        run: |
+          echo "HARNESS_REPORT_DIR=${RUNNER_TEMP}/kind-smoke-report" >> "$GITHUB_ENV"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - name: Download the smoke report
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kind-smoke-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.HARNESS_REPORT_DIR }}
+      # The disposition. The one allowed skip is a pull request the route
+      # found irrelevant. A schedule or a dispatch that did not run the smoke,
+      # a smoke that failed or was cancelled, and a smoke that "passed" without
+      # a passing report are all failures; a missing report is replaced by an
+      # explicit incomplete one so the run never ends without a durable record.
+      - name: Classify the run
+        run: |
+          set -uo pipefail
+          report_dir="${HARNESS_REPORT_DIR}"
+          report="${report_dir}/report.json"
+          kind=contrib/k8s/kind
+          mkdir -p "$report_dir"
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          fail() { echo "kind smoke: $*" >&2; printf '%s\n' "kind smoke FAILED: $*" >> "$summary"; exit 1; }
+
+          if [ "$ROUTE_RESULT" != success ]; then
+            fail "the route job ended ${ROUTE_RESULT:-unknown}, so no decision was made"
+          fi
+          if [ "$SMOKE_RESULT" = skipped ] && [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$ROUTE_SMOKE" = false ]; then
+            printf '%s\n' "kind smoke skipped: this pull request touches nothing the smoke exercises." >> "$summary"
+            echo "kind smoke: skipped for an irrelevant pull request"
+            exit 0
+          fi
+          if [ ! -s "$report" ]; then
+            python3 "$kind/report.py" "$kind/workaround-inventory.json" "$kind/harness.sh" > "$report" || printf '%s\n' '{"schema":"gascity.k8s-kind-smoke.report/v1","outcome":"incomplete","failed_stage":"before-report"}' > "$report"
+            python3 "$kind/report.py" --markdown "$report" >> "$summary" 2>/dev/null || true
+            fail "no report was produced (smoke result: ${SMOKE_RESULT:-none}); wrote an incomplete report"
+          fi
+          python3 "$kind/report.py" --markdown "$report" >> "$summary" 2>/dev/null || true
+          outcome=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("outcome",""))' "$report") || fail "report is not valid JSON"
+          if [ "$SMOKE_RESULT" != success ]; then
+            fail "smoke result is ${SMOKE_RESULT:-none} (report outcome: $outcome)"
+          fi
+          if [ "$outcome" != pass ]; then
+            fail "smoke job passed but the report outcome is ${outcome:-missing}"
+          fi
+          echo "kind smoke: pass"
+      - name: Upload the summary's report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kind-smoke-summary-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.HARNESS_REPORT_DIR }}/report.json
+          retention-days: '14'
+          if-no-files-found: ignore
