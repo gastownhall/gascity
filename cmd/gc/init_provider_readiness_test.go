@@ -2557,3 +2557,43 @@ func TestInstallInitRemoteImportsGascityTemplateNeedsNoNetwork(t *testing.T) {
 		t.Fatalf("roles pack not materialized from embedded content: %v", err)
 	}
 }
+
+// TestCheckHardDependenciesRejectsBdNewerThanLinkedLibrary reproduces
+// gastownhall/gascity#5348: the managed bootstrap runs whichever bd PATH (or
+// the pin) selects, and that bd creates and migrates the canonical database.
+// A bd from a release line far ahead of the beads library linked into gc can
+// create a schema the native reader cannot open, so readiness must refuse it
+// before any store is created or selected. Today only a floor is enforced.
+func TestCheckHardDependenciesRejectsBdNewerThanLinkedLibrary(t *testing.T) {
+	t.Setenv("GC_BEADS", "bd")
+
+	oldLookPath := initLookPath
+	initLookPath = func(name string) (string, error) {
+		return "/usr/bin/" + name, nil
+	}
+	t.Cleanup(func() { initLookPath = oldLookPath })
+
+	const futureBd = "99.0.0"
+	oldRunVersion := initRunVersion
+	initRunVersion = func(binary string) (string, error) {
+		switch binary {
+		case "bd":
+			return "bd version " + futureBd, nil
+		case "dolt":
+			return "dolt version " + doltMinVersion, nil
+		case "flock", "tmux", "jq", "git", "pgrep", "lsof":
+			return binary + " version", nil
+		default:
+			return binary + " version " + doltMinVersion, nil
+		}
+	}
+	t.Cleanup(func() { initRunVersion = oldRunVersion })
+
+	missing := assertPlatformFindings(t, checkHardDependencies(t.TempDir()), managedDoltLifecycleDep)
+	for _, dep := range missing {
+		if strings.HasPrefix(dep.name, "bd") {
+			return
+		}
+	}
+	t.Fatalf("missing deps = %#v: bd v%s (a release line far ahead of the linked beads library) was admitted for managed bootstrap; want it refused before any store is created", missing, futureBd)
+}

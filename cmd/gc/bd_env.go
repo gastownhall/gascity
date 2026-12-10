@@ -241,26 +241,37 @@ var errBdNotOnPath = errors.New("bd not found in PATH")
 // but unresolvable pin is returned verbatim rather than masked as a missing
 // binary.
 func resolveBdBinaryForScope(cityPath, scopeRoot string) (string, error) {
+	bdPath, _, err := resolveBdBinaryForScopeWithSource(cityPath, scopeRoot)
+	return bdPath, err
+}
+
+// resolveBdBinaryForScopeWithSource is resolveBdBinaryForScope with the
+// provenance of its answer. pinned reports that the path is an operator's
+// choice — [workspace.env] BD_BIN, a workspace PATH, or an inherited absolute
+// BD_BIN — so the bootstrap schema gate leaves a pinned bd's result alone
+// (sampleBdBootstrapProvenance); false means the path is whatever PATH
+// resolved, which no one chose for this city.
+func resolveBdBinaryForScopeWithSource(cityPath, scopeRoot string) (string, bool, error) {
 	bound, err := scopeStoreIsExternallyBound(cityPath, scopeRoot)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	usesCityBackend := samePath(cityPath, scopeRoot) || !scopeOverridesCityBackend(cityPath, scopeRoot) ||
 		scopeInheritsCityDoltEndpoint(cityPath, scopeRoot)
 	if bound || usesCityBackend {
 		pinned, err := workspacePinnedBdBinary(cityPath)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		if pinned = strings.TrimSpace(pinned); filepath.IsAbs(pinned) {
-			return pinned, nil
+			return pinned, true, nil
 		}
 	}
 	bdPath, err := exec.LookPath("bd")
 	if err != nil {
-		return "", errBdNotOnPath
+		return "", false, errBdNotOnPath
 	}
-	return bdPath, nil
+	return bdPath, false, nil
 }
 
 // scopeStoreIsExternallyBound reports whether a scope's bead store is served by

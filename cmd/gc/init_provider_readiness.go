@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -682,6 +683,13 @@ const (
 	// contract, introduced with the 1.3 release candidate. It equals the init
 	// floor today; it stays a separate anchor so it can move independently.
 	bdFreshProviderMinVersion = "1.3.0"
+	// bdLinkedLibraryVersion is the beads library linked into this binary
+	// (go.mod's require; deps.env BD_VERSION moves with it). An unpinned bd
+	// from a release line with a greater major can create and migrate the
+	// canonical database past what the library reads (#5348), so readiness
+	// refuses it before any store is created; a pinned bd is an operator's
+	// explicit choice and is admitted at any release line.
+	bdLinkedLibraryVersion = "1.3.4"
 )
 
 // checkHardDependencies verifies that all required binaries are available
@@ -708,6 +716,10 @@ func checkHardDependencies(cityPath string) []missingDep {
 		minVersion  string      // empty = no version check
 		condition   func() bool // if non-nil, only checked when true
 		available   func() bool // if non-nil, custom availability probe
+		// ceiling, when non-nil and non-empty, is the release line (the
+		// major of the named version) a binary the city did not pin must
+		// come from: a newer line can leave stores this gc cannot read.
+		ceiling func() string
 	}
 
 	needsBd := initNeedsBdTooling(cityPath)
@@ -751,6 +763,7 @@ func checkHardDependencies(cityPath string) []missingDep {
 			name:        "bd",
 			installHint: "https://github.com/gastownhall/beads/releases",
 			minVersion:  bdRequiredVersion,
+			ceiling:     func() string { return bdUnpinnedCeiling(cityPath) },
 			condition:   func() bool { return needsBd },
 		},
 		{
@@ -819,8 +832,54 @@ func checkHardDependencies(cityPath string) []missingDep {
 				})
 			}
 		}
+		if d.ceiling != nil {
+			if ceiling := d.ceiling(); ceiling != "" {
+				if ver, ok := depFromReleaseLineAtMost(d.name, ceiling); ver != "" && !ok {
+					missing = append(missing, missingDep{
+						name:        fmt.Sprintf("%s (found v%s, a release line newer than the beads library v%s linked into gc; pin a compatible one with [workspace.env] BD_BIN)", d.name, ver, ceiling),
+						installHint: "pin a compatible bd via [workspace.env] BD_BIN in city.toml, or install one from " + d.installHint,
+					})
+				}
+			}
+		}
 	}
 	return missing
+}
+
+// bdUnpinnedCeiling returns the release line an unpinned bd must come from —
+// the beads library linked into gc — or "" when the city pins a bd, because a
+// pin is an operator's explicit choice and is admitted at any release line.
+// A city whose pin cannot be read is not confirmed to have one, so the
+// ceiling applies; the config error surfaces through the paths that resolve
+// the pin for real work.
+func bdUnpinnedCeiling(cityPath string) string {
+	if pinned, err := workspacePinnedBdBinaryOptional(cityPath); err == nil && strings.TrimSpace(pinned) != "" {
+		return ""
+	}
+	return bdLinkedLibraryVersion
+}
+
+// depFromReleaseLineAtMost reports whether binary's version is from a release
+// line at or before ceiling's (a major no greater than its). Like the floor
+// check, a version that cannot be read is not refused here — the runtime's
+// own gates carry that judgment.
+func depFromReleaseLineAtMost(binary, ceiling string) (string, bool) {
+	line, err := initRunVersion(binary)
+	if err != nil {
+		return "", true
+	}
+	ver := parseDepVersionLine(line)
+	if ver == "" {
+		return "", true
+	}
+	return ver, leadingVersionNumber(ver) <= leadingVersionNumber(ceiling)
+}
+
+// leadingVersionNumber reads a dot-separated version's major.
+func leadingVersionNumber(v string) int {
+	major, _, _ := strings.Cut(strings.TrimSpace(v), ".")
+	n, _ := strconv.Atoi(major)
+	return n
 }
 
 // initSessionSelectionConfig loads the config that decides this city's

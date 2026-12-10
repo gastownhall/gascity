@@ -72,6 +72,14 @@ func (g bdSchemaGap) behind() bool {
 	return g.direction == beads.ProxiedSkewDirBehind
 }
 
+// aheadOfLinked reports whether the database is ahead of the linked library
+// on either lane. direction names only the first lane that differs, so a
+// database whose main is behind but whose ignored lane is ahead — unreadable
+// to the library all the same — needs the per-lane comparison.
+func (g bdSchemaGap) aheadOfLinked() bool {
+	return g.observed.Main > g.linked.Main || g.observed.Ignored > g.linked.Ignored
+}
+
 // bdSchemaCursors renders a cursor pair the way operators write a schema:
 // v<main>/<ignored>.
 func bdSchemaCursors(c proxyendpoint.Cursors) string {
@@ -467,6 +475,37 @@ func (e *bdSchemaUnservedError) Error() string {
 }
 
 func (e *bdSchemaUnservedError) Unwrap() error { return e.err }
+
+// bdBootstrapSchemaAheadError is a bootstrap gc itself started — the database
+// was absent before init and the bd that ran was whatever PATH resolved, an
+// operator's pin nowhere in sight — that left the database ahead of the
+// schema of the beads library linked into gc, which cannot read it. Refusing
+// at bootstrap is the one point where the damage is still contained: the
+// database is seconds old, so an empty one can be dropped and the operator
+// pins a compatible bd before anything else runs (#5348).
+type bdBootstrapSchemaAheadError struct {
+	// bdPath and bdVersion name the binary that ran and the first line its
+	// `version` printed.
+	bdPath    string
+	bdVersion string
+	// database is the canonical database the bootstrap created.
+	database string
+	// observed and linked are the database's cursors as the linked library
+	// reads them, and the library's own.
+	observed proxyendpoint.Cursors
+	linked   proxyendpoint.Cursors
+}
+
+func (e *bdBootstrapSchemaAheadError) Error() string {
+	var b strings.Builder
+	if version := strings.TrimSpace(e.bdVersion); version != "" {
+		fmt.Fprintf(&b, "bd %s (%s)", e.bdPath, version)
+	} else {
+		fmt.Fprintf(&b, "bd %s", e.bdPath)
+	}
+	fmt.Fprintf(&b, " created database %q at schema %s, ahead of the beads library linked into gc (%s), which cannot read it; pin a compatible bd with [workspace.env] BD_BIN in city.toml, or leave this database to bd-CLI use only", e.database, bdSchemaCursors(e.observed), bdSchemaCursors(e.linked))
+	return b.String()
+}
 
 // scopeReadinessError wraps the failure of a scope's post-init readiness
 // wait. It is a bdSchemaUnservedError when the scope's database reads as not
