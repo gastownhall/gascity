@@ -2633,22 +2633,31 @@ func findAttemptByRef(t *testing.T, store beads.Store, _, stepRef string) beads.
 
 // A pool-routed, session-affine attempt is pinned to the live session holding
 // its workflow root, so no other pool session can take it before the lane does.
+// The pin follows the holder, not any route agreement: a root with no recorded
+// route, or one whose recorded route differs from the attempt's own target,
+// still pins, and the workflow_id container names the holder to inherit when
+// it names a different container than gc.root_bead_id. The attempt keeps its
+// route and affinity metadata either way.
 func TestSpawnNextAttemptPinsAffineAttemptToRootHolder(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name       string
-		rootHolder string
-		want       string
-		rootStatus string // defaults to in_progress
-		dropRootID bool   // blank the control's gc.root_bead_id
-		lane       string // control gc.execution_routed_to
+		name           string
+		rootHolder     string
+		want           string
+		rootStatus     string // defaults to in_progress
+		dropRootID     bool   // blank the control's gc.root_bead_id
+		lane           string // control gc.execution_routed_to, the root's default lane
+		workflowHolder string // holder stamped on a distinct workflow_id container
 	}{
 		{name: "held root", rootHolder: "gc-wisp-holder", want: "gc-wisp-holder"},
+		{name: "held root, matching root route", rootHolder: "gc-wisp-holder", want: "gc-wisp-holder", lane: "lane"},
+		{name: "held root, differing root route", rootHolder: "gc-wisp-holder", want: "gc-wisp-holder", lane: "other-agent"},
+		{name: "held root, padded mixed-case status", rootHolder: "gc-wisp-holder", want: "gc-wisp-holder", rootStatus: " In_Progress "},
 		{name: "unheld root", rootHolder: "", want: ""},
 		{name: "root not in_progress", rootHolder: "gc-wisp-holder", want: "", rootStatus: "open"},
 		{name: "missing root id", rootHolder: "gc-wisp-holder", want: "", dropRootID: true},
-		{name: "other lane", rootHolder: "gc-wisp-holder", want: "", lane: "other-agent"},
+		{name: "workflow_id names a distinct held container", rootHolder: "gc-root-holder", want: "gc-workflow-holder", workflowHolder: "gc-workflow-holder"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -2712,6 +2721,19 @@ max_active_sessions = 1
 			if tc.dropRootID {
 				delete(controlMeta, "gc.root_bead_id")
 			}
+			if tc.workflowHolder != "" {
+				// A distinct workflow_id names a second container, held by
+				// another session; the pin must follow it, not gc.root_bead_id.
+				workflow := mustCreate(t, store, beads.Bead{
+					Title:    "outer workflow",
+					Metadata: map[string]string{"gc.kind": "workflow"},
+				})
+				wStatus, wHolder := "in_progress", tc.workflowHolder
+				if err := store.Update(workflow.ID, beads.UpdateOpts{Status: &wStatus, Assignee: &wHolder}); err != nil {
+					t.Fatalf("hold workflow container: %v", err)
+				}
+				controlMeta["workflow_id"] = workflow.ID
+			}
 			if tc.lane != "" {
 				controlMeta["gc.execution_routed_to"] = tc.lane
 			}
@@ -2732,6 +2754,15 @@ max_active_sessions = 1
 			}
 			if attempt2.Assignee != tc.want {
 				t.Errorf("attempt 2 assignee = %q, want %q", attempt2.Assignee, tc.want)
+			}
+			if got := attempt2.Metadata["gc.routed_to"]; got != "lane" {
+				t.Errorf("attempt 2 gc.routed_to = %q, want lane (the pin keeps the attempt's route)", got)
+			}
+			if got := attempt2.Metadata["gc.session_affinity"]; got != "require" {
+				t.Errorf("attempt 2 gc.session_affinity = %q, want require (affinity metadata preserved)", got)
+			}
+			if got := attempt2.Metadata["gc.continuation_group"]; got != "main" {
+				t.Errorf("attempt 2 gc.continuation_group = %q, want main (group metadata preserved)", got)
 			}
 		})
 	}

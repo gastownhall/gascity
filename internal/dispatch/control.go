@@ -979,49 +979,68 @@ func spawnNextAttempt(ctx context.Context, store beads.GraphStore, control beads
 	return nil
 }
 
-// inheritRootHolderAssignee pins a session-affine attempt to the session that
-// holds its workflow root. A pool-routed attempt is minted with no assignee, so
-// between the closing step and the lane's next claim any other pool session can
-// take it. A held root (in_progress + assignee; the reconciler clears it when the
-// holder dies) names the live lane. Best effort: any read miss leaves the attempt
-// unassigned, i.e. the previous behavior.
+// inheritRootHolderAssignee pins session-affine worker steps of a freshly
+// routed attempt recipe to the workflow root's live holder.
+//
+// Pool routing mints attempts unassigned — a session binds on claim — but a
+// step that requires session affinity with a continuation group belongs to the
+// session already holding the workflow root; left open and unassigned, any
+// fresh pool session can claim it while the root's holder is live. When the
+// root is in progress and held, its assignee is copied onto every eligible
+// step without touching its route, labels, or affinity metadata.
+//
+// The container is resolved the way attachment resolves it (workflow_id,
+// then gc.root_bead_id, then the control itself); a control self-rooted at its
+// own id has no enclosing workflow to inherit a holder from. Any read miss
+// keeps today's behavior: a root that cannot supply a holder leaves the recipe
+// unchanged and the spawn proceeds unassigned.
 func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recipe *formula.Recipe) {
-	lane := strings.TrimSpace(control.Metadata[beadmeta.ExecutionRoutedToMetadataKey])
-	var pinned []*formula.RecipeStep
+	var eligible []*formula.RecipeStep
 	for i := range recipe.Steps {
-		step := &recipe.Steps[i]
-		kind := step.Metadata[beadmeta.KindMetadataKey]
-		if kind == beadmeta.KindSpec || isAttemptControlKind(kind) || strings.TrimSpace(step.Assignee) != "" {
-			continue
-		}
-		// An attempt routed to a different lane than the one holding the root is never pinned to that holder.
-		if routed := strings.TrimSpace(step.Metadata[beadmeta.RoutedToMetadataKey]); lane != "" && routed != "" && routed != lane {
-			continue
-		}
-		if step.Metadata[beadmeta.SessionAffinityMetadataKey] == "require" &&
-			strings.TrimSpace(step.Metadata[beadmeta.ContinuationGroupMetadataKey]) != "" {
-			pinned = append(pinned, step)
+		if affineStepEligibleForRootHolder(&recipe.Steps[i]) {
+			eligible = append(eligible, &recipe.Steps[i])
 		}
 	}
-	// Read the root only when an affine step needs it: the common retry pays no extra store call.
-	if len(pinned) == 0 {
+	// Read the root only when an affine step needs it: the common retry pays
+	// no extra store call.
+	if len(eligible) == 0 {
 		return
 	}
-	rootID := strings.TrimSpace(control.Metadata[beadmeta.RootBeadIDMetadataKey])
-	if rootID == "" {
+	rootID := beadmeta.ResolveNestingRootID(control.Metadata, control.ID)
+	if rootID == control.ID {
 		return
 	}
 	root, err := store.Get(rootID)
-	if err != nil || root.Status != "in_progress" {
+	if err != nil || !strings.EqualFold(strings.TrimSpace(root.Status), "in_progress") {
 		return
 	}
 	holder := strings.TrimSpace(root.Assignee)
 	if holder == "" {
 		return
 	}
-	for _, step := range pinned {
+	for _, step := range eligible {
 		step.Assignee = holder
 	}
+}
+
+// affineStepEligibleForRootHolder reports whether a routed attempt recipe step
+// is session-affine worker work eligible to inherit the workflow root's
+// holder: executable (no control or topology kinds), unassigned, and carrying
+// a required session affinity with a nonblank continuation group.
+func affineStepEligibleForRootHolder(step *formula.RecipeStep) bool {
+	if !isSharedDrainExecutableStep(step) {
+		return false
+	}
+	if strings.TrimSpace(step.Assignee) != "" {
+		return false
+	}
+	if step.Metadata == nil {
+		return false
+	}
+	if strings.TrimSpace(step.Metadata[beadmeta.SessionAffinityMetadataKey]) != "require" {
+		return false
+	}
+	return strings.TrimSpace(step.Metadata[beadmeta.ContinuationGroupMetadataKey]) != ""
 }
 
 type partialAttemptAttachError struct {
