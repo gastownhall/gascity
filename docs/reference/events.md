@@ -84,6 +84,11 @@ stdout, but the line schema is different from list mode.
 - The CLI only emits matching event envelopes.
 - Heartbeat SSE frames are consumed internally and are **not** written to
   stdout.
+- A `stream_reset` frame (a resume cursor above a city's event head, after
+  its event log was recreated) is **not** written to stdout either. The
+  command writes a notice to stderr, adopts the frame's lower cursor for its
+  next reconnect, and keeps streaming. See
+  [Stream reset](/reference/api#stream-reset).
 - If `--watch` times out without a match, stdout is empty and the command exits
   successfully.
 - API streams without `after_seq`, `after_cursor`, or `Last-Event-ID` start
@@ -186,7 +191,7 @@ text, not JSON.
 For stream mode, keep these separate:
 
 - The SSE `event:` value is the transport envelope name:
-  `event`, `tagged_event`, or `heartbeat`.
+  `event`, `tagged_event`, `heartbeat`, or `stream_reset`.
 - The JSON object's `type` field is the semantic event type:
   `bead.created`, `mail.sent`, `session.woke`, and so on.
 
@@ -226,4 +231,5 @@ The CLI does not define independent event DTOs. Its stability contract is:
   `TaggedEventStreamEnvelope`
 - the explicit CLI framing rules on this page:
   JSONL for list and stream modes, plain text for `--seq`, empty stdout for
-  no-match list queries, and heartbeat suppression in stream mode
+  no-match list queries, and heartbeat and `stream_reset` suppression in
+  stream mode

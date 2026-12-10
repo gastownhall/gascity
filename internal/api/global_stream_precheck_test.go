@@ -129,7 +129,7 @@ func TestResolveGlobalStreamCursors(t *testing.T) {
 	}
 
 	t.Run("head start resolves every city to its latest cursor", func(t *testing.T) {
-		cursors, err := resolveGlobalStreamCursors(newMux(), "")
+		cursors, _, err := resolveGlobalStreamCursors(newMux(), "")
 		if err != nil {
 			t.Fatalf("resolveGlobalStreamCursors: %v", err)
 		}
@@ -139,7 +139,7 @@ func TestResolveGlobalStreamCursors(t *testing.T) {
 	})
 
 	t.Run("explicit zero replays every current provider from zero", func(t *testing.T) {
-		cursors, err := resolveGlobalStreamCursors(newMux(), "0")
+		cursors, _, err := resolveGlobalStreamCursors(newMux(), "0")
 		if err != nil {
 			t.Fatalf("resolveGlobalStreamCursors: %v", err)
 		}
@@ -151,7 +151,7 @@ func TestResolveGlobalStreamCursors(t *testing.T) {
 	t.Run("resume preserves present cities and floors omitted cities to latest", func(t *testing.T) {
 		// A resume cursor that names alpha at 2 but omits the registered beta.
 		resume := events.FormatCursor(map[string]uint64{"alpha": 2})
-		cursors, err := resolveGlobalStreamCursors(newMux(), resume)
+		cursors, _, err := resolveGlobalStreamCursors(newMux(), resume)
 		if err != nil {
 			t.Fatalf("resolveGlobalStreamCursors: %v", err)
 		}
@@ -164,7 +164,7 @@ func TestResolveGlobalStreamCursors(t *testing.T) {
 	})
 
 	t.Run("malformed sequences floor providers to latest instead of replaying from zero", func(t *testing.T) {
-		cursors, err := resolveGlobalStreamCursors(newMux(), "alpha:nope,beta:nope")
+		cursors, _, err := resolveGlobalStreamCursors(newMux(), "alpha:nope,beta:nope")
 		if err != nil {
 			t.Fatalf("resolveGlobalStreamCursors: %v", err)
 		}
@@ -176,7 +176,7 @@ func TestResolveGlobalStreamCursors(t *testing.T) {
 	t.Run("fails closed when latest cursor errors", func(t *testing.T) {
 		mux := events.NewMultiplexer()
 		mux.Add("alpha", &afterSeqRecordingProvider{latestErr: errors.New("boom")})
-		if _, err := resolveGlobalStreamCursors(mux, ""); err == nil {
+		if _, _, err := resolveGlobalStreamCursors(mux, ""); err == nil {
 			t.Fatal("expected error when LatestCursor fails, got nil")
 		}
 	})

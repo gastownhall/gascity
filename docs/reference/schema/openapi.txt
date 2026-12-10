@@ -3931,6 +3931,43 @@
         ],
         "type": "object"
       },
+      "EventStreamResetEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "head_seq": {
+            "description": "The city event log's head when the stream resumed.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "Why the cursor could not be honored. Clients must treat an unknown reason as a generic reset.",
+            "enum": [
+              "cursor_ahead"
+            ],
+            "type": "string"
+          },
+          "requested_seq": {
+            "description": "The resume cursor the client sent.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resume_seq": {
+            "description": "Delivery continues after this seq; adopt it as the resume cursor.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reason",
+          "requested_seq",
+          "resume_seq",
+          "head_seq"
+        ],
+        "type": "object"
+      },
       "ExecutionClaimWindowExpiredPayload": {
         "additionalProperties": false,
         "properties": {
@@ -15151,6 +15188,48 @@
           "ts",
           "actor",
           "city"
+        ],
+        "type": "object"
+      },
+      "TaggedEventStreamResetEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "city": {
+            "description": "The city whose cursor component was reset.",
+            "type": "string"
+          },
+          "head_seq": {
+            "description": "The city event log's head when the stream resumed the city.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "Why the city's cursor component could not be honored. Clients must treat an unknown reason as a generic reset.",
+            "enum": [
+              "cursor_ahead"
+            ],
+            "type": "string"
+          },
+          "requested_seq": {
+            "description": "The city's cursor component the stream could not honor.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resume_seq": {
+            "description": "Delivery of the city's events continues after this seq; the frame's id carries it as the city's cursor component.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "city",
+          "reason",
+          "requested_seq",
+          "resume_seq",
+          "head_seq"
         ],
         "type": "object"
       },
@@ -41017,7 +41096,7 @@
     },
     "/v0/city/{cityName}/events/stream": {
       "get": {
-        "description": "Server-Sent Events stream of city events with optional workflow projections. Supports reconnection via Last-Event-ID header or after_seq query param; omitting both starts at the current city event head.",
+        "description": "Server-Sent Events stream of city events with optional workflow projections. Supports reconnection via Last-Event-ID header or after_seq query param; omitting both starts at the current city event head. A resume cursor above the city's event head (its log was reset) is answered with a stream_reset frame before any event: the stream resumes after its resume_seq, which the frame's id carries, so the client adopts resume_seq as its cursor and refetches state derived from earlier events.",
         "operationId": "stream-events",
         "parameters": [
           {
@@ -41110,6 +41189,32 @@
                           "event"
                         ],
                         "title": "Event heartbeat",
+                        "type": "object"
+                      },
+                      {
+                        "properties": {
+                          "data": {
+                            "$ref": "#/components/schemas/EventStreamResetEvent"
+                          },
+                          "event": {
+                            "const": "stream_reset",
+                            "description": "The event name.",
+                            "type": "string"
+                          },
+                          "id": {
+                            "description": "The event ID.",
+                            "type": "integer"
+                          },
+                          "retry": {
+                            "description": "The retry time in milliseconds.",
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "data",
+                          "event"
+                        ],
+                        "title": "Event stream_reset",
                         "type": "object"
                       }
                     ]
@@ -60567,7 +60672,7 @@
     },
     "/v0/events/stream": {
       "get": {
-        "description": "Server-Sent Events stream of supervisor-tagged events. Supports reconnection via Last-Event-ID header or after_cursor query param; omitting both starts at the current supervisor event head.",
+        "description": "Server-Sent Events stream of supervisor-tagged events. Supports reconnection via Last-Event-ID header or after_cursor query param; omitting both starts at the current supervisor event head. A cursor component above its city's event head (the city's log was reset), at connect or when the city reattaches, is answered with a stream_reset frame naming the city: that city resumes after the frame's resume_seq, which the frame's composite id carries, so the client adopts the id as its cursor and refetches that city's state derived from earlier events.",
         "operationId": "stream-supervisor-events",
         "parameters": [
           {
@@ -60622,6 +60727,32 @@
                           "event"
                         ],
                         "title": "Event heartbeat",
+                        "type": "object"
+                      },
+                      {
+                        "properties": {
+                          "data": {
+                            "$ref": "#/components/schemas/TaggedEventStreamResetEvent"
+                          },
+                          "event": {
+                            "const": "stream_reset",
+                            "description": "The event name.",
+                            "type": "string"
+                          },
+                          "id": {
+                            "description": "The event resume cursor.",
+                            "type": "string"
+                          },
+                          "retry": {
+                            "description": "The retry time in milliseconds.",
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "data",
+                          "event"
+                        ],
+                        "title": "Event stream_reset",
                         "type": "object"
                       },
                       {

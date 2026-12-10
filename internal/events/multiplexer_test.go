@@ -906,6 +906,289 @@ func TestMuxWatcherSyncDetachesRemovedCityAndResumesOnReturn(t *testing.T) {
 	}
 }
 
+// queueSignalProvider wraps a Fake whose watcher reports, by closing queued,
+// that the MuxWatcher asked it for the event after its first want events. The
+// MuxWatcher asks for the next event only once it has queued the previous one,
+// so by then all want events are queued in the merged channel.
+type queueSignalProvider struct {
+	*Fake
+	want   int
+	queued chan struct{}
+}
+
+func (p *queueSignalProvider) Watch(ctx context.Context, afterSeq uint64) (Watcher, error) {
+	inner, err := p.Fake.Watch(ctx, afterSeq)
+	if err != nil {
+		return nil, err
+	}
+	return &queueSignalWatcher{Watcher: inner, want: p.want, queued: p.queued}, nil
+}
+
+type queueSignalWatcher struct {
+	Watcher
+	want, returned int
+	once           sync.Once
+	queued         chan struct{}
+}
+
+func (w *queueSignalWatcher) Next() (Event, error) {
+	if w.returned == w.want {
+		w.once.Do(func() { close(w.queued) })
+	}
+	e, err := w.Watcher.Next()
+	if err == nil {
+		w.returned++
+	}
+	return e, err
+}
+
+// A city whose log was recreated while it was away returns to the watcher
+// with events of its earlier watcher still queued in the merged channel.
+// Supersede, called from the start callback before the city's new watcher
+// attaches, marks those queued events superseded and none of the new
+// watcher's, so the consumer can drop them instead of reading their seqs as
+// positions in the new log. Other cities are unaffected.
+func TestMuxWatcherSupersedeMarksQueuedEventsOfEarlierAttaches(t *testing.T) {
+	m := NewMultiplexer()
+	oldLog := &queueSignalProvider{Fake: NewFake(), want: 3, queued: make(chan struct{})}
+	for _, actor := range []string{"old-1", "old-2", "old-3"} {
+		oldLog.Record(Event{Type: SessionWoke, Actor: actor})
+	}
+	b := NewFake()
+	m.Add("city-a", oldLog)
+	m.Add("city-b", b)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w, err := m.Watch(ctx, map[string]uint64{"city-a": 0, "city-b": 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close() //nolint:errcheck
+	waitClosed(t, oldLog.queued, "city-a's old watcher queuing its events")
+
+	if _, err := w.Sync(map[string]Provider{"city-b": b}, headStart); err != nil {
+		t.Fatalf("Sync() detach error = %v", err)
+	}
+	newLog := NewFake()
+	newLog.Record(Event{Type: SessionWoke, Actor: "new-1"})
+	supersede := func(city string, p Provider) (uint64, error) {
+		w.Supersede(city)
+		return p.LatestSeq()
+	}
+	if _, err := w.Sync(map[string]Provider{"city-a": newLog, "city-b": b}, supersede); err != nil {
+		t.Fatalf("Sync() re-attach error = %v", err)
+	}
+
+	for _, want := range []string{"old-1", "old-2", "old-3"} {
+		te := nextWithin(t, w)
+		if te.City != "city-a" || te.Actor != want {
+			t.Fatalf("Next() = %+v, want city-a %s, still queued from the old log", te, want)
+		}
+		if !w.Superseded(te) {
+			t.Fatalf("Superseded(%s) = false, want true for an event of the old log", want)
+		}
+	}
+	newLog.Record(Event{Type: SessionWoke, Actor: "new-2"})
+	b.Record(Event{Type: SessionWoke, Actor: "b-1"})
+	got := map[string]bool{}
+	for range 2 {
+		te := nextWithin(t, w)
+		if w.Superseded(te) {
+			t.Fatalf("Superseded(%+v) = true, want false for an event delivered after the re-attach", te)
+		}
+		got[te.City+":"+te.Actor] = true
+	}
+	if !got["city-a:new-2"] || !got["city-b:b-1"] {
+		t.Fatalf("Next() delivered %v, want city-a:new-2 and city-b:b-1", got)
+	}
+}
+
+// Supersede fences only the city's watchers that were detached or ended. An
+// attach attempt that timed out can call it after a later Sync re-attached the
+// city on its new log: the watcher attached then keeps its events, and the
+// detached watcher's queued events stay superseded.
+func TestMuxWatcherSupersedeSparesTheAttachedWatcher(t *testing.T) {
+	m := NewMultiplexer()
+	oldLog := &queueSignalProvider{Fake: NewFake(), want: 2, queued: make(chan struct{})}
+	for _, actor := range []string{"old-1", "old-2"} {
+		oldLog.Record(Event{Type: SessionWoke, Actor: actor})
+	}
+	b := NewFake()
+	m.Add("city-a", oldLog)
+	m.Add("city-b", b)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w, err := m.Watch(ctx, map[string]uint64{"city-a": 0, "city-b": 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close() //nolint:errcheck
+	waitClosed(t, oldLog.queued, "city-a's old watcher queuing its events")
+
+	if _, err := w.Sync(map[string]Provider{"city-b": b}, headStart); err != nil {
+		t.Fatalf("Sync() detach error = %v", err)
+	}
+	newLog := NewFake()
+	if _, err := w.Sync(map[string]Provider{"city-a": newLog, "city-b": b}, headStart); err != nil {
+		t.Fatalf("Sync() re-attach error = %v", err)
+	}
+	w.Supersede("city-a")
+
+	for _, want := range []string{"old-1", "old-2"} {
+		te := nextWithin(t, w)
+		if te.City != "city-a" || te.Actor != want {
+			t.Fatalf("Next() = %+v, want city-a %s, still queued from the old log", te, want)
+		}
+		if !w.Superseded(te) {
+			t.Fatalf("Superseded(%s) = false, want true for an event of the detached watcher", want)
+		}
+	}
+	newLog.Record(Event{Type: SessionWoke, Actor: "new-1"})
+	te := nextWithin(t, w)
+	if te.City != "city-a" || te.Actor != "new-1" {
+		t.Fatalf("Next() = %+v, want city-a new-1", te)
+	}
+	if w.Superseded(te) {
+		t.Fatalf("Superseded(%+v) = true, want false: the city's attached watcher is not superseded", te)
+	}
+}
+
+// stuckAfterProvider is a Fake whose watcher delivers its first want events,
+// signals queued, and then blocks in Next, ignoring its context, until
+// released: a watcher slow to notice that it was detached.
+type stuckAfterProvider struct {
+	*Fake
+	want    int
+	queued  chan struct{}
+	release chan struct{}
+}
+
+func (p *stuckAfterProvider) Watch(ctx context.Context, afterSeq uint64) (Watcher, error) {
+	inner, err := p.Fake.Watch(ctx, afterSeq)
+	if err != nil {
+		return nil, err
+	}
+	return &stuckAfterWatcher{Watcher: inner, p: p}, nil
+}
+
+type stuckAfterWatcher struct {
+	Watcher
+	p        *stuckAfterProvider
+	returned int
+}
+
+func (w *stuckAfterWatcher) Next() (Event, error) {
+	if w.returned == w.p.want {
+		close(w.p.queued)
+		<-w.p.release
+		return Event{}, errors.New("released")
+	}
+	w.returned++
+	return w.Watcher.Next()
+}
+
+// A watcher is retired as Sync detaches it, not when its goroutine exits:
+// Supersede, called while the city re-attaches, fences the queued events of a
+// detached watcher that has not returned from Next yet.
+func TestMuxWatcherSupersedeFencesADetachedWatcherStillRunning(t *testing.T) {
+	m := NewMultiplexer()
+	oldLog := &stuckAfterProvider{Fake: NewFake(), want: 2, queued: make(chan struct{}), release: make(chan struct{})}
+	defer close(oldLog.release)
+	for _, actor := range []string{"old-1", "old-2"} {
+		oldLog.Record(Event{Type: SessionWoke, Actor: actor})
+	}
+	b := NewFake()
+	m.Add("city-a", oldLog)
+	m.Add("city-b", b)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w, err := m.Watch(ctx, map[string]uint64{"city-a": 0, "city-b": 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close() //nolint:errcheck
+	waitClosed(t, oldLog.queued, "city-a's old watcher queuing its events")
+
+	if _, err := w.Sync(map[string]Provider{"city-b": b}, headStart); err != nil {
+		t.Fatalf("Sync() detach error = %v", err)
+	}
+	supersede := func(city string, p Provider) (uint64, error) {
+		w.Supersede(city)
+		return p.LatestSeq()
+	}
+	if _, err := w.Sync(map[string]Provider{"city-a": NewFake(), "city-b": b}, supersede); err != nil {
+		t.Fatalf("Sync() re-attach error = %v", err)
+	}
+	for _, want := range []string{"old-1", "old-2"} {
+		te := nextWithin(t, w)
+		if te.City != "city-a" || te.Actor != want {
+			t.Fatalf("Next() = %+v, want city-a %s, still queued from the old log", te, want)
+		}
+		if !w.Superseded(te) {
+			t.Fatalf("Superseded(%s) = false, want true for an event of the detached watcher", want)
+		}
+	}
+}
+
+// endAfterProvider is a Fake whose watchers end, as the watcher of a log that
+// was recreated can, once they have delivered n events.
+type endAfterProvider struct {
+	*Fake
+	n int
+}
+
+func (p *endAfterProvider) Watch(ctx context.Context, afterSeq uint64) (Watcher, error) {
+	inner, err := p.Fake.Watch(ctx, afterSeq)
+	if err != nil {
+		return nil, err
+	}
+	return &endAfterWatcher{Watcher: inner, left: p.n}, nil
+}
+
+type endAfterWatcher struct {
+	Watcher
+	left int
+}
+
+func (w *endAfterWatcher) Next() (Event, error) {
+	if w.left == 0 {
+		return Event{}, errors.New("log recreated")
+	}
+	w.left--
+	return w.Watcher.Next()
+}
+
+// A watcher that ended on its own is retired like a detached one: Supersede
+// fences the events it delivered before it ended.
+func TestMuxWatcherSupersedeFencesAWatcherThatEnded(t *testing.T) {
+	m := NewMultiplexer()
+	oldLog := &endAfterProvider{Fake: NewFake(), n: 2}
+	for _, actor := range []string{"old-1", "old-2"} {
+		oldLog.Record(Event{Type: SessionWoke, Actor: actor})
+	}
+	m.Add("city-a", oldLog)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w, err := m.Watch(ctx, map[string]uint64{"city-a": 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close() //nolint:errcheck
+
+	delivered := []TaggedEvent{nextWithin(t, w), nextWithin(t, w)}
+	// Next reports that all watchers finished only once the ended watcher's
+	// goroutine has detached the city.
+	if _, err := nextResultWithin(t, w); err == nil {
+		t.Fatal("Next() error = nil, want all watchers finished once city-a's watcher ended")
+	}
+	w.Supersede("city-a")
+	for _, te := range delivered {
+		if !w.Superseded(te) {
+			t.Fatalf("Superseded(%+v) = false, want true for an event of the watcher that ended", te)
+		}
+	}
+}
+
 // Swapping the only watched city for another in one Sync must not end the
 // stream: "all watchers finished" is reported only when nothing is attached.
 func TestMuxWatcherSyncSwapsLastCityWithoutFinishing(t *testing.T) {

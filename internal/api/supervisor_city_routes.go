@@ -554,13 +554,17 @@ func (sm *SupervisorMux) registerCityRoutes() {
 		Path:        cityScopePrefix + "/events/stream",
 		Summary:     "Stream city events in real time",
 		Description: "Server-Sent Events stream of city events with optional workflow projections. " +
-			"Supports reconnection via Last-Event-ID header or after_seq query param; omitting both starts at the current city event head.",
+			"Supports reconnection via Last-Event-ID header or after_seq query param; omitting both starts at the current city event head. " +
+			"A resume cursor above the city's event head (its log was reset) is answered with a stream_reset frame before any event: " +
+			"the stream resumes after its resume_seq, which the frame's id carries, so the client adopts resume_seq as its cursor " +
+			"and refetches state derived from earlier events.",
 	}, map[string]any{
 		"event": sseEventContract{
 			runtimeSample: eventStreamEnvelope{},
 			schemaSample:  typedEventStreamEnvelopeSchema{},
 		},
-		"heartbeat": HeartbeatEvent{},
+		"heartbeat":    HeartbeatEvent{},
+		"stream_reset": EventStreamResetEvent{},
 	},
 		sseCityPrecheck(sm, (*Server).checkEventStream),
 		sseCityStream(sm, (*Server).streamEvents))

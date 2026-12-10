@@ -340,6 +340,8 @@ requests.
   emits:
   - `event: event` with `EventStreamEnvelope`
   - `event: heartbeat` with `HeartbeatEvent`
+  - `event: stream_reset` with `EventStreamResetEvent` (see
+    [Stream reset](#stream-reset))
 - Async session mutations in that city (`session.create`,
   `session.message`, `session.submit`) complete on this stream. Match
   terminal `request.result.session.*` or `request.failed` events by
@@ -347,6 +349,8 @@ requests.
 - Resume:
   - `Last-Event-ID` or `after_seq`; omit both to start from the
     current city event head.
+  - A cursor above the city's event head gets a `stream_reset` frame
+    before any event.
 - `gc events` in city scope outputs one `TypedEventStreamEnvelope` JSON
   object per line.
 - `gc events --watch` and `gc events --follow` in city scope output one
@@ -376,18 +380,76 @@ change.
   emits:
   - `event: tagged_event` with `TaggedEventStreamEnvelope`
   - `event: heartbeat` with `HeartbeatEvent`
+  - `event: stream_reset` with `TaggedEventStreamResetEvent` (see
+    [Stream reset](#stream-reset))
 - Async supervisor mutations (`city.create`, `city.unregister`) complete
   on this stream. Match terminal `request.result.city.*` or
   `request.failed` events by `payload.request_id`.
 - Resume:
   - `Last-Event-ID` or `after_cursor`; omit both to start from the
     current supervisor event head.
+  - A cursor component above its city's event head gets a
+    `stream_reset` frame naming that city, at connect or when the city
+    reattaches to an open stream.
 - `gc events` in supervisor scope outputs one `TypedTaggedEventStreamEnvelope`
   JSON object per line.
 - `gc events --watch` and `gc events --follow` in supervisor scope
   output one `TaggedEventStreamEnvelope` JSON object per line.
 - `gc events --seq` in supervisor scope prints the current composite
   supervisor cursor, suitable for `--after-cursor`.
+
+### Stream reset
+
+A city's event log can be recreated: its event file or its whole city
+directory is replaced, as when a city is deleted and created again under
+the same name. Its sequence numbers then start over, so a cursor saved
+before the reset can be above the new log's head. The stream does not
+wait for the log to grow past that cursor, which would silently skip
+every event in between. It sends a `stream_reset` frame and resumes from
+the current head:
+
+| Field | Meaning |
+|---|---|
+| `reason` | Why the cursor could not be honored. `cursor_ahead`: it is above the city's event head. |
+| `requested_seq` | The sequence number the client asked to resume after. |
+| `resume_seq` | The sequence number the stream resumes after. |
+| `head_seq` | The city's event head when the stream checked the cursor. |
+| `city` | The city whose log was reset (supervisor stream only). |
+
+The stream compares the cursor with the head the city's events provider
+reports. An `exec:` events provider whose script does not answer
+`latest-seq` reports a head of 0, so every resumed cursor is above it:
+the stream resets and replays the city's log from the start.
+
+On the city stream the frame comes before any event, and its `id:` is
+`resume_seq`; a frame whose `resume_seq` is 0 (the new log is still
+empty) has no `id:` line. On the supervisor stream it can also arrive
+mid-stream, when a city whose log was reset reattaches; its `id:` is the
+composite cursor with that city's component set to `resume_seq`. When
+several cities reset at connect, each frame lowers only its own city's
+component, so a client that reconnects with an earlier frame's `id:`
+still gets the later cities' resets. The connection stays open; the
+client does not reconnect.
+
+When a client receives `stream_reset`:
+
+1. Replace its cursor with the frame's: `resume_seq` on the city stream,
+   the frame's `id:` on the supervisor stream. Replace it even though
+   the new value is lower. A browser `EventSource` does this for you,
+   since it resends the last `id:` as `Last-Event-ID`. After a frame
+   with no `id:` line it keeps its old cursor until the next event, so
+   reopen it with `after_seq=0`.
+2. Treat state it derived from that city's earlier events as possibly
+   incomplete: events in the new log up to `resume_seq` are not
+   replayed. Refetch the city's snapshots it relies on and apply events
+   above their `X-GC-Index` idempotently by `seq` (see
+   [Snapshot index](#snapshot-index)).
+3. Treat a `reason` it does not recognize as a generic reset and handle
+   it the same way.
+
+`gc events --watch` and `gc events --follow` follow this contract: they
+write a notice to stderr, never stdout, adopt the new cursor and keep
+streaming.
 
 ### Pending Interactions
 
@@ -466,7 +528,7 @@ Treat the events as idempotent updates to the list you read:
 ### Transport vs Semantic Type
 
 - The SSE `event:` line is the transport envelope:
-  `event`, `tagged_event`, or `heartbeat`.
+  `event`, `tagged_event`, `heartbeat`, or `stream_reset`.
 - The semantic event kind is the JSON payload's `type` field:
   `bead.created`, `mail.sent`, `session.woke`, and so on.
 - The CLI does not define a separate event schema. It streams the same

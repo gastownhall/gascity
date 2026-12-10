@@ -29,6 +29,9 @@ var ErrMuxWatcherFinished = errors.New("events: mux watcher is closed or finishe
 type TaggedEvent struct {
 	Event
 	City string `json:"city"`
+	// attach numbers the MuxWatcher attach of City whose watcher delivered
+	// the event, for MuxWatcher.Superseded. It is zero outside a MuxWatcher.
+	attach uint64
 }
 
 // Multiplexer merges events from multiple city providers into one
@@ -275,13 +278,15 @@ func (m *Multiplexer) Watch(ctx context.Context, cursors map[string]uint64) (*Mu
 	providers := m.snapshot()
 	childCtx, cancel := context.WithCancel(ctx)
 	w := &MuxWatcher{
-		ctx:     childCtx,
-		cancel:  cancel,
-		ch:      make(chan TaggedEvent, 16),
-		done:    make(chan struct{}),
-		timeout: m.providerOperationTimeout(),
-		cities:  make(map[string]*muxCity),
-		holds:   1, // keep ch open until the initial attach completes
+		ctx:        childCtx,
+		cancel:     cancel,
+		ch:         make(chan TaggedEvent, 16),
+		done:       make(chan struct{}),
+		timeout:    m.providerOperationTimeout(),
+		cities:     make(map[string]*muxCity),
+		retired:    make(map[string]uint64),
+		superseded: make(map[string]uint64),
+		holds:      1, // keep ch open until the initial attach completes
 	}
 
 	attached := 0
@@ -411,17 +416,21 @@ type MuxWatcher struct {
 	closeOnce sync.Once
 	timeout   time.Duration
 
-	mu       sync.Mutex
-	cities   map[string]*muxCity // attached cities by name
-	active   int                 // running fan-in goroutines
-	holds    int                 // in-progress attaches that keep ch open
-	finished bool                // ch is closed
-	stayOpen bool                // a StayOpen hold keeps ch open until Close
+	mu         sync.Mutex
+	cities     map[string]*muxCity // attached cities by name
+	attaches   uint64              // city attaches started, numbering each one
+	retired    map[string]uint64   // per city, the last attach whose watcher was detached or ended
+	superseded map[string]uint64   // per city, the last attach Supersede superseded
+	active     int                 // running fan-in goroutines
+	holds      int                 // in-progress attaches that keep ch open
+	finished   bool                // ch is closed
+	stayOpen   bool                // a StayOpen hold keeps ch open until Close
 }
 
 // muxCity is one attached city's fan-in goroutine.
 type muxCity struct {
 	cancel context.CancelFunc
+	attach uint64 // this attach's number, carried by the events it delivers
 }
 
 // startCity registers an attached city and starts its fan-in goroutine. It
@@ -442,7 +451,8 @@ func (w *MuxWatcher) startCity(result watchAttachResult) error {
 		result.cancel()
 		return err
 	}
-	c := &muxCity{cancel: result.cancel}
+	w.attaches++
+	c := &muxCity{cancel: result.cancel, attach: w.attaches}
 	w.cities[result.city] = c
 	w.active++
 	go w.pump(result.ctx, result.city, c, result.watcher)
@@ -463,7 +473,7 @@ func (w *MuxWatcher) pump(ctx context.Context, city string, c *muxCity, watcher 
 			return
 		}
 		select {
-		case w.ch <- TaggedEvent{Event: e, City: city}:
+		case w.ch <- TaggedEvent{Event: e, City: city, attach: c.attach}:
 		case <-ctx.Done():
 			return
 		case <-w.done:
@@ -479,8 +489,17 @@ func (w *MuxWatcher) cityDone(city string, c *muxCity) {
 	if w.cities[city] == c {
 		delete(w.cities, city)
 	}
+	w.retireLocked(city, c)
 	w.active--
 	w.finishIfIdleLocked()
+}
+
+// retireLocked records that c, a watcher of city, was detached or ended, so
+// Supersede may supersede its events. PRECONDITION: w.mu is held.
+func (w *MuxWatcher) retireLocked(city string, c *muxCity) {
+	if c.attach > w.retired[city] {
+		w.retired[city] = c.attach
+	}
 }
 
 // release drops an attach hold taken by Watch or Sync.
@@ -551,9 +570,12 @@ func (w *MuxWatcher) Cities() []string {
 //
 // Sync returns the start seq of every city it attached. Cities that could not
 // be attached are reported in the joined error and stay detached, so a later
-// Sync retries them; the cities that did attach are unaffected. It returns
-// ErrMuxWatcherFinished, attaching nothing, when the watcher was closed or all
-// its city watchers had already ended.
+// Sync retries them; the cities that did attach are unaffected. An attach that
+// does not complete within the provider timeout is one of those: Sync gives up
+// on it and returns while its start callback may still be running, and closes
+// the watcher the attach opens late. It returns ErrMuxWatcherFinished,
+// attaching nothing, when the watcher was closed or all its city watchers had
+// already ended.
 func (w *MuxWatcher) Sync(providers map[string]Provider, start func(city string, p Provider) (uint64, error)) (map[string]uint64, error) {
 	w.mu.Lock()
 	if w.finished || w.isClosed() {
@@ -565,6 +587,7 @@ func (w *MuxWatcher) Sync(providers map[string]Provider, start func(city string,
 		if _, ok := providers[city]; !ok {
 			delete(w.cities, city)
 			c.cancel()
+			w.retireLocked(city, c)
 		}
 	}
 	missing := make(map[string]Provider)
@@ -594,6 +617,32 @@ func (w *MuxWatcher) Sync(providers map[string]Provider, start func(city string,
 		started[result.city] = result.seq
 	}
 	return started, errors.Join(errs...)
+}
+
+// Supersede marks the events of every watcher of city that was detached or
+// ended so far as superseded, including those still queued in the merged
+// channel or already read by Next into a consumer's buffer. A consumer that
+// resumes city on a recreated log calls it before the city's watcher on the
+// new log attaches. Sync attaches a city only while none of its watchers is
+// attached, so by then every earlier watcher of the city was detached or
+// ended: the seqs of their events name events of the earlier log, and
+// Superseded lets the consumer drop them rather than read them as positions in
+// the new log. The watcher attached when Supersede runs, if any, and the
+// watchers attached afterwards are not superseded, so a late call cannot cost
+// the city's live watcher its events.
+func (w *MuxWatcher) Supersede(city string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.superseded[city] = w.retired[city]
+}
+
+// Superseded reports whether te was delivered by a watcher of its city that
+// Supersede superseded.
+func (w *MuxWatcher) Superseded(te TaggedEvent) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	last, ok := w.superseded[te.City]
+	return ok && te.attach <= last
 }
 
 // Next blocks until the next tagged event is available or the context

@@ -123,6 +123,21 @@ func (c *StreamCursor) Attach(started map[string]uint64) {
 	}
 }
 
+// Rebase moves city's position to seq, even below its current position, when
+// the city's log was recreated and its earlier seqs no longer name the events
+// the stream delivered. The city rejoins the composite cursor at seq and its
+// departed memory is forgotten, so a following Attach keeps seq and Advance
+// accepts the new log's seqs above it.
+func (c *StreamCursor) Rebase(city string, seq uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.departed[city]; ok {
+		delete(c.departed, city)
+		c.dropOrderLocked(city)
+	}
+	c.live[city] = seq
+}
+
 func (c *StreamCursor) dropOrderLocked(city string) {
 	for i, name := range c.order {
 		if name == city {
