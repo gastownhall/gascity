@@ -1,9 +1,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
 )
 
 // The bootstrap schema gate (#5348). A gc-managed bootstrap runs whichever bd
@@ -30,25 +34,32 @@ import (
 
 // bdBootstrapProvenance is what init sampled about a bootstrap before running
 // it: whether the gate applies to this scope at all, whether this init
-// creates the canonical database, and which bd — chosen by whom — runs.
+// creates the canonical database, which bd — chosen by whom — runs, and the
+// facts the refusal's rollback needs (the server's port, and whether the
+// .local_version witness predates the init).
 type bdBootstrapProvenance struct {
 	gateEligible      bool
 	createdByThisInit bool
 	bdPath            string
 	pinned            bool
+	port              string
+	witnessExisted    bool
 }
 
 // bdBootstrapGateDeps are the server reads and writes behind the gate,
-// swapped by tests. drop is the rollback the refusal performs on an empty
-// database it created (AC-3); until that lands it is never invoked.
+// swapped by tests.
 type bdBootstrapGateDeps struct {
-	read func(cityPath string, scope bdSchemaScope) (bdSchemaGap, bool, error)
-	drop func(port, database string) error
+	read        func(cityPath string, scope bdSchemaScope) (bdSchemaGap, bool, error)
+	countIssues func(port, database string) (int, error)
+	drop        func(port, database string) error
 }
 
-// liveBdBootstrapGateDeps reads real databases.
+// liveBdBootstrapGateDeps reads real databases, counts real bead rows and
+// drops real ones.
 var liveBdBootstrapGateDeps = bdBootstrapGateDeps{
-	read: readBdScopeSchemaGap,
+	read:        readBdScopeSchemaGap,
+	countIssues: countManagedDoltDatabaseIssues,
+	drop:        dropManagedDoltDatabase,
 }
 
 // sampleBdBootstrapProvenance samples, before init runs, what the gate needs
@@ -86,6 +97,9 @@ func sampleBdBootstrapProvenance(cityPath, dir, database string) (bdBootstrapPro
 	p.gateEligible = true
 	p.bdPath = bdPath
 	p.pinned = pinned
+	p.port = port
+	_, statErr := os.Stat(filepath.Join(dir, ".beads", ".local_version"))
+	p.witnessExisted = statErr == nil
 	p.createdByThisInit = !catalogListsDatabase(dbs, database)
 	return p, nil
 }
@@ -120,11 +134,83 @@ func refuseBdBootstrapAheadOfLinkedSchema(cityPath, dir, database string, p bdBo
 	if !found || !gap.aheadOfLinked() {
 		return nil
 	}
-	return &bdBootstrapSchemaAheadError{
+	refusal := &bdBootstrapSchemaAheadError{
 		bdPath:    p.bdPath,
 		bdVersion: bdVersionLine(p.bdPath),
 		database:  database,
 		observed:  gap.observed,
 		linked:    gap.linked,
 	}
+	rollBackRefusedBootstrap(dir, database, p, refusal)
+	return refusal
+}
+
+// rollBackRefusedBootstrap contains the damage of a refused bootstrap. The
+// database is seconds old, but "created by this init" is not "empty": an
+// operator's hook or a rerun may have written to it, so the bead rows are
+// counted before anything is dropped. An empty database is dropped from the
+// managed catalog, and the .local_version witness bd's init wrote goes with
+// it — one that predates the init is an operator's and stays. A database
+// that holds bead rows, whose count cannot be read, or whose drop fails is
+// kept, and the refusal says which happened: kept data must never be masked
+// by a cleanup that half-ran.
+func rollBackRefusedBootstrap(dir, database string, p bdBootstrapProvenance, refusal *bdBootstrapSchemaAheadError) {
+	issues, err := liveBdBootstrapGateDeps.countIssues(p.port, database)
+	if err != nil {
+		refusal.keptNote = fmt.Sprintf("; the database was kept: its issue count could not be read (%v), so gc will not drop it blindly", err)
+		return
+	}
+	if issues > 0 {
+		refusal.keptNote = fmt.Sprintf("; the database was kept: it already holds %d issue(s)", issues)
+		return
+	}
+	if err := liveBdBootstrapGateDeps.drop(p.port, database); err != nil {
+		refusal.keptNote = fmt.Sprintf("; the database was kept: dropping the empty database failed (%v)", err)
+		return
+	}
+	refusal.droppedEmpty = true
+	if p.witnessExisted {
+		return
+	}
+	witness := filepath.Join(dir, ".beads", ".local_version")
+	if err := os.Remove(witness); err != nil && !errors.Is(err, os.ErrNotExist) {
+		refusal.keptNote = fmt.Sprintf("; the empty database was dropped, but removing the witness %s failed: %v", witness, err)
+	}
+}
+
+// countManagedDoltDatabaseIssues counts the bead rows in database over a
+// server-level connection to the managed Dolt at port, the connection shape
+// the catalog listing uses (the database itself is not USEd).
+func countManagedDoltDatabaseIssues(port, database string) (int, error) {
+	host, user := managedDoltConnectHost(""), "root"
+	db, err := managedDoltOpenDB(host, port, user)
+	if err != nil {
+		return 0, fmt.Errorf("connect to managed Dolt at %s:%s: %w", host, port, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	safe := strings.ReplaceAll(database, "`", "``")
+	var n int
+	if err := db.QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM `%s`.issues", safe)).Scan(&n); err != nil { //nolint:gosec // G201: identifier-escaped
+		return 0, fmt.Errorf("count issues in database %q: %w", database, err)
+	}
+	return n, nil
+}
+
+// dropManagedDoltDatabase drops database from the managed Dolt at port.
+// Backticks in the identifier are escaped and IF EXISTS keeps the drop
+// idempotent, the same contract as the teardown path's drops.
+func dropManagedDoltDatabase(port, database string) error {
+	host, user := managedDoltConnectHost(""), "root"
+	db, err := managedDoltOpenDB(host, port, user)
+	if err != nil {
+		return fmt.Errorf("connect to managed Dolt at %s:%s: %w", host, port, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupDropTimeout)
+	defer cancel()
+	safe := strings.ReplaceAll(database, "`", "``")
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", safe)); err != nil { //nolint:gosec // G201: identifier-escaped
+		return fmt.Errorf("drop database %q: %w", database, err)
+	}
+	return nil
 }

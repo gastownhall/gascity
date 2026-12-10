@@ -28,6 +28,12 @@ import (
 // that library (an OSS city can pin any bd), so the notice also names what the
 // pinned bd reports. A rig whose database the pinned bd cannot open at all is
 // left unserved rather than failing the city (bdSchemaUnservedError).
+//
+// A bootstrap itself is the one exception: when the init that created a
+// database ran an unpinned bd that left it ahead of the linked library's
+// schema, the bootstrap schema gate (bd_bootstrap_gate.go) refuses before the
+// database is served — dropping an empty one it created — rather than letting
+// the damage surface after adoption (#5348).
 
 // bdSchemaScope is one bd scope whose database the bd pack's init adopts on a
 // Dolt server: the only kind of database whose migration init used to run on
@@ -494,6 +500,12 @@ type bdBootstrapSchemaAheadError struct {
 	// reads them, and the library's own.
 	observed proxyendpoint.Cursors
 	linked   proxyendpoint.Cursors
+	// droppedEmpty reports that the rollback removed the (empty) database
+	// this bootstrap created; keptNote, when not empty, is the rendered
+	// clause saying the database was kept and why. Neither set means the
+	// rollback has not run.
+	droppedEmpty bool
+	keptNote     string
 }
 
 func (e *bdBootstrapSchemaAheadError) Error() string {
@@ -503,7 +515,13 @@ func (e *bdBootstrapSchemaAheadError) Error() string {
 	} else {
 		fmt.Fprintf(&b, "bd %s", e.bdPath)
 	}
-	fmt.Fprintf(&b, " created database %q at schema %s, ahead of the beads library linked into gc (%s), which cannot read it; pin a compatible bd with [workspace.env] BD_BIN in city.toml, or leave this database to bd-CLI use only", e.database, bdSchemaCursors(e.observed), bdSchemaCursors(e.linked))
+	fmt.Fprintf(&b, " created database %q at schema %s, ahead of the beads library linked into gc (%s), which cannot read it", e.database, bdSchemaCursors(e.observed), bdSchemaCursors(e.linked))
+	if e.droppedEmpty {
+		b.WriteString("; the empty database was dropped from the managed server, so pinning a compatible bd and re-running init starts clean")
+	} else if e.keptNote != "" {
+		b.WriteString(e.keptNote)
+	}
+	b.WriteString("; pin a compatible bd with [workspace.env] BD_BIN in city.toml, or leave this database to bd-CLI use only")
 	return b.String()
 }
 

@@ -155,6 +155,39 @@ On a city that splits its storage the line gives the pinned `bd` itself, run
 in the rig's directory with `BEADS_DIR` set to it. Run that from a shell with
 no `BEADS_DOLT_*` variables set, or `bd` may reach another server.
 
+### A bootstrap that lands ahead is refused
+
+The notice above is for databases that already exist. A database Gas City is
+*creating* is held to a tighter rule: the `bd` that bootstraps it must not
+leave it at a schema newer than the one built into `gc`, because `gc` could
+never read it back. With no `bd` pinned, a newer one first on your `PATH`
+makes `gc init` (or `gc rig add`) refuse:
+
+```text
+gc init: bd /opt/new-bd/bin/bd (bd version 2.0.0) created database "hq" at
+schema v70/26, ahead of the beads library linked into gc (v66/26), which
+cannot read it; the empty database was dropped from the managed server, so
+pinning a compatible bd and re-running init starts clean; pin a compatible
+bd with [workspace.env] BD_BIN in city.toml, or leave this database to
+bd-CLI use only
+```
+
+An empty database the bootstrap created is dropped for you, together with
+the version witness `bd` wrote beside it; one that already holds issues, or
+whose contents could not be checked, is kept and the message says so. Pin
+the `bd` you want and re-run:
+
+```toml
+[workspace.env]
+BD_BIN = "/opt/beads/bd-1.3/bin/bd"
+```
+
+A pinned `bd` is your explicit choice: it may bootstrap at any schema, and
+the `bd schema:` notice above carries any gap it leaves. For the same
+reason, `gc init` also refuses a `bd` from a newer release line when no pin
+is set — before any database is created — so the mismatch never gets that
+far.
+
 ### Migrate both lanes
 
 Beads records a database's schema in two migration lanes, shown as

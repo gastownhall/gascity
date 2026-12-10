@@ -27,6 +27,13 @@ type bdBootstrapGateRun struct {
 	gap      bdSchemaGap
 	gapFound bool
 	readErr  error
+	// issueCount and countErr are what the gate's issue count reports.
+	issueCount int
+	countErr   error
+	countCalls int
+	// preExistingWitness seeds <scope>/.beads/.local_version before init,
+	// the shape of a scope whose witness predates the bootstrap.
+	preExistingWitness bool
 
 	// bdPath is the stub bd the driver puts first on PATH; the resolver's
 	// answer and the refusal's version line come from it.
@@ -41,6 +48,9 @@ type bdBootstrapGateRun struct {
 	verifyCalls  int
 	dropCalls    []string
 	hookSurvived bool
+	// witnessExistsAfter reports whether <scope>/.beads/.local_version
+	// exists once init has returned.
+	witnessExistsAfter bool
 }
 
 // driveBdBootstrapGateInit builds a gc-managed bd-contract city scope whose
@@ -89,6 +99,14 @@ func driveBdBootstrapGateInit(t *testing.T, configure func(r *bdBootstrapGateRun
 		defer stop()
 	}
 
+	if run.preExistingWitness {
+		if err := os.MkdirAll(filepath.Join(city, ".beads"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(city, ".beads", ".local_version"), []byte("pre-existing\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	hooksDir := filepath.Join(city, ".beads", "hooks")
 	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -110,6 +128,10 @@ func driveBdBootstrapGateInit(t *testing.T, configure func(r *bdBootstrapGateRun
 		run.readCalls++
 		return run.gap, run.gapFound, run.readErr
 	}
+	deps.countIssues = func(_, _ string) (int, error) {
+		run.countCalls++
+		return run.issueCount, run.countErr
+	}
 	deps.drop = func(_, database string) error {
 		run.dropCalls = append(run.dropCalls, database)
 		return nil
@@ -127,6 +149,8 @@ func driveBdBootstrapGateInit(t *testing.T, configure func(r *bdBootstrapGateRun
 	run.err = initAndHookDir(city, city, "gc")
 	_, statErr := os.Stat(stampedHook)
 	run.hookSurvived = statErr == nil
+	_, witnessErr := os.Stat(filepath.Join(city, ".beads", ".local_version"))
+	run.witnessExistsAfter = witnessErr == nil
 	return run
 }
 
@@ -158,9 +182,6 @@ func TestInitAndHookDirRefusesUnpinnedBootstrapAheadOfLinkedSchema(t *testing.T)
 		}
 		if !run.hookSurvived {
 			t.Error("installBeadHooks ran after a bootstrap refusal; it must not run")
-		}
-		if len(run.dropCalls) != 0 {
-			t.Errorf("drop ran for %v; the refusal itself drops nothing", run.dropCalls)
 		}
 	}
 
@@ -249,6 +270,96 @@ func TestInitAndHookDirRefusesUnpinnedBootstrapAheadOfLinkedSchema(t *testing.T)
 		}
 		if run.readCalls != 0 {
 			t.Errorf("schema read ran %d times with no managed port", run.readCalls)
+		}
+	})
+}
+
+// TestBootstrapSchemaGateRollsBackOnlyAnEmptyDatabaseItCreated pins AC-3 of
+// #5348: the refusal contains its own damage. A refused database that holds
+// zero issues is dropped from the managed catalog, and the .local_version
+// witness bd's init wrote is removed — but only when the init wrote it; one
+// that existed before is an operator's and stays. A database with an issue in
+// it, or one whose count cannot be read, is kept, and the refusal says so.
+func TestBootstrapSchemaGateRollsBackOnlyAnEmptyDatabaseItCreated(t *testing.T) {
+	t.Run("empty database is dropped and its witness removed", func(t *testing.T) {
+		run := driveBdBootstrapGateInit(t, func(r *bdBootstrapGateRun) {
+			r.listSnapshot = func(int) ([]string, error) {
+				return []string{"other"}, nil
+			}
+			r.gap, r.gapFound = gateAheadGap(67, 26)
+		})
+		var refused *bdBootstrapSchemaAheadError
+		if !errors.As(run.err, &refused) {
+			t.Fatalf("initAndHookDir error = %v, want *bdBootstrapSchemaAheadError", run.err)
+		}
+		if len(run.dropCalls) != 1 || run.dropCalls[0] != "hq" {
+			t.Errorf("drop calls = %v, want exactly one drop of the database this bootstrap created (hq)", run.dropCalls)
+		}
+		if run.witnessExistsAfter {
+			t.Error("the witness this init wrote (.beads/.local_version) still exists; an empty refused database must leave no witness behind")
+		}
+		if msg := run.err.Error(); !strings.Contains(msg, "was dropped") {
+			t.Errorf("refusal message %q does not say the empty database was dropped", msg)
+		}
+		if run.countCalls != 1 {
+			t.Errorf("issue count ran %d times, want 1", run.countCalls)
+		}
+	})
+	t.Run("database holding an issue is kept", func(t *testing.T) {
+		run := driveBdBootstrapGateInit(t, func(r *bdBootstrapGateRun) {
+			r.listSnapshot = func(int) ([]string, error) {
+				return []string{"other"}, nil
+			}
+			r.gap, r.gapFound = gateAheadGap(67, 26)
+			r.issueCount = 3
+		})
+		var refused *bdBootstrapSchemaAheadError
+		if !errors.As(run.err, &refused) {
+			t.Fatalf("initAndHookDir error = %v, want *bdBootstrapSchemaAheadError", run.err)
+		}
+		if len(run.dropCalls) != 0 {
+			t.Errorf("drop calls = %v, want none for a database holding issues", run.dropCalls)
+		}
+		if msg := run.err.Error(); !strings.Contains(msg, "the database was kept") || !strings.Contains(msg, "3 issue") {
+			t.Errorf("refusal message %q does not say the database was kept with its 3 issues", msg)
+		}
+	})
+	t.Run("unreadable count keeps the database", func(t *testing.T) {
+		run := driveBdBootstrapGateInit(t, func(r *bdBootstrapGateRun) {
+			r.listSnapshot = func(int) ([]string, error) {
+				return []string{"other"}, nil
+			}
+			r.gap, r.gapFound = gateAheadGap(67, 26)
+			r.countErr = errors.New("count refused")
+		})
+		var refused *bdBootstrapSchemaAheadError
+		if !errors.As(run.err, &refused) {
+			t.Fatalf("initAndHookDir error = %v, want *bdBootstrapSchemaAheadError", run.err)
+		}
+		if len(run.dropCalls) != 0 {
+			t.Errorf("drop calls = %v, want none for an unreadable issue count", run.dropCalls)
+		}
+		if msg := run.err.Error(); !strings.Contains(msg, "could not be read") {
+			t.Errorf("refusal message %q does not say the issue count could not be read", msg)
+		}
+	})
+	t.Run("witness that predates the init is never removed", func(t *testing.T) {
+		run := driveBdBootstrapGateInit(t, func(r *bdBootstrapGateRun) {
+			r.listSnapshot = func(int) ([]string, error) {
+				return []string{"other"}, nil
+			}
+			r.gap, r.gapFound = gateAheadGap(67, 26)
+			r.preExistingWitness = true
+		})
+		var refused *bdBootstrapSchemaAheadError
+		if !errors.As(run.err, &refused) {
+			t.Fatalf("initAndHookDir error = %v, want *bdBootstrapSchemaAheadError", run.err)
+		}
+		if len(run.dropCalls) != 1 || run.dropCalls[0] != "hq" {
+			t.Errorf("drop calls = %v, want exactly one drop of the empty database this bootstrap created", run.dropCalls)
+		}
+		if !run.witnessExistsAfter {
+			t.Error("a witness that predates the init was removed; only the witness this init wrote goes")
 		}
 	})
 }
