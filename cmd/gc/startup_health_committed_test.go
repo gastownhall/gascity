@@ -1,0 +1,284 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
+)
+
+// committedStartupDeathHarness drives one committed pool session row (its
+// pending create already committed by a clean start) through the legacy
+// reconciler while every re-wake dies during startup: the Recipe A shape of
+// #5442, a pool worker restarted on its own bead.
+type committedStartupDeathHarness struct {
+	t          *testing.T
+	env        *reconcilerTestEnv
+	rec        *events.Fake
+	sn         string // the runtime session name
+	beadID     string // the committed row
+	workID     string // the in-progress work the row holds
+	episodeKey string
+}
+
+func newCommittedStartupDeathHarness(t *testing.T) *committedStartupDeathHarness {
+	t.Helper()
+	env := newReconcilerTestEnv(t)
+	rec := events.NewFake()
+	env.rec = rec
+	const placeholderKey = "worker-1"
+	env.desiredState[placeholderKey] = TemplateParams{
+		Command:      "chaos-cmd",
+		SessionName:  placeholderKey,
+		TemplateName: "worker",
+		InstanceName: "pack/worker-1",
+		PoolSlot:     1,
+		ResolvedProvider: &config.ResolvedProvider{
+			Name:       "fake",
+			Command:    "chaos-cmd",
+			PromptMode: "none",
+		},
+	}
+	h := &committedStartupDeathHarness{t: t, env: env, rec: rec}
+	h.sync()
+	for tick := 0; tick < 30; tick++ {
+		h.reconcile()
+		b := h.bead()
+		if strings.TrimSpace(b.Metadata["pending_create_claim"]) == "" && b.Metadata["state"] == string(sessionpkg.StateActive) {
+			break
+		}
+		env.clk.Advance(time.Minute)
+	}
+	b := h.bead()
+	if b.Status == "closed" || strings.TrimSpace(b.Metadata["pending_create_claim"]) != "" || !env.sp.IsRunning(h.sn) {
+		t.Fatalf("setup: row %s never committed (status %q, state %q, claim %q, running %v; stderr=%s)",
+			h.beadID, b.Status, b.Metadata["state"], b.Metadata["pending_create_claim"], env.sp.IsRunning(h.sn), env.stderr.String())
+	}
+	h.episodeKey = startupHealthEpisodeKey(sessionInfoFromBead(b), h.sn)
+	// The worker holds in-progress work, so its dead runtime is re-woken on
+	// its own row rather than the row closing as a drained, freeable slot.
+	work, err := env.store.Create(beads.Bead{Title: "in-flight work", Type: "task", Status: "open", Assignee: h.beadID})
+	if err != nil {
+		t.Fatalf("creating work bead: %v", err)
+	}
+	inProgress := "in_progress"
+	if err := env.store.Update(work.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
+		t.Fatalf("claiming work bead: %v", err)
+	}
+	h.workID = work.ID
+	// Past the stable-run window, then the runtime dies and every re-wake
+	// dies during startup.
+	env.clk.Advance(time.Hour)
+	if err := env.sp.Stop(h.sn); err != nil {
+		t.Fatalf("stopping %s: %v", h.sn, err)
+	}
+	env.sp.StartErrors[h.sn] = fmt.Errorf("%w: session %q; last pane output: model must use provider/model prefix", runtime.ErrSessionDiedDuringStartup, h.sn)
+	return h
+}
+
+// sync runs syncSessionBeads, keying the desired state by the bead's
+// runtime name once the bead exists.
+func (h *committedStartupDeathHarness) sync() {
+	h.t.Helper()
+	var stderr bytes.Buffer
+	openIndex := syncSessionBeads("", h.env.store, h.env.desiredState, h.env.sp, allConfiguredDS(h.env.desiredState), h.env.cfg, h.env.clk, &stderr, false)
+	if len(openIndex) != 1 {
+		h.t.Fatalf("want exactly 1 open bead, got %v (stderr=%s)", openIndex, stderr.String())
+	}
+	for sn, id := range openIndex {
+		if h.beadID != "" && id != h.beadID {
+			h.t.Fatalf("committed row %s replaced by %s (stderr=%s)", h.beadID, id, h.env.stderr.String())
+		}
+		h.sn, h.beadID = sn, id
+	}
+	for k, tp := range h.env.desiredState {
+		if k != h.sn {
+			delete(h.env.desiredState, k)
+			tp.SessionName = h.sn
+			h.env.desiredState[h.sn] = tp
+		}
+	}
+}
+
+// reconcile is one legacy reconciler pass; once the row holds work, the
+// pass sees that work as the controller's assigned-work snapshot does, so
+// the work wakes the row.
+func (h *committedStartupDeathHarness) reconcile() {
+	h.t.Helper()
+	sessions, err := loadSessionBeads(h.env.store)
+	if err != nil {
+		h.t.Fatalf("loadSessionBeads: %v", err)
+	}
+	if h.workID == "" {
+		h.env.reconcile(sessions)
+		return
+	}
+	work, err := h.env.store.Get(h.workID)
+	if err != nil {
+		h.t.Fatalf("store.Get(%s): %v", h.workID, err)
+	}
+	e := h.env
+	reconcileSessionBeadsAtPath(
+		context.Background(), e.city, sessions, e.desiredState, configuredSessionNames(e.cfg, "", e.store), e.cfg, e.sp,
+		e.store, nil, []beads.Bead{work}, nil, nil, e.dt, map[string]int{"worker": 1}, false, nil, "",
+		nil, e.clk, e.rec, 0, 0, &e.stdout, &e.stderr,
+		e.startOptions...,
+	)
+}
+
+// tick is one controller tick; it returns the Provider.Starts it issued.
+func (h *committedStartupDeathHarness) tick() int {
+	h.t.Helper()
+	before := h.env.sp.CountCalls("Start", h.sn)
+	h.sync()
+	h.reconcile()
+	return h.env.sp.CountCalls("Start", h.sn) - before
+}
+
+func (h *committedStartupDeathHarness) bead() beads.Bead {
+	h.t.Helper()
+	b, err := h.env.store.Get(h.beadID)
+	if err != nil {
+		h.t.Fatalf("store.Get(%s): %v", h.beadID, err)
+	}
+	return b
+}
+
+func (h *committedStartupDeathHarness) episode() sessionpkg.StartupHealthEpisode {
+	h.t.Helper()
+	ep, err := sessionFrontDoor(h.env.store).LoadStartupHealthEpisode(h.episodeKey)
+	if err != nil {
+		h.t.Fatalf("LoadStartupHealthEpisode(%s): %v", h.episodeKey, err)
+	}
+	return ep
+}
+
+// nextStart advances the clock in 30s steps until a tick issues start n
+// (which dies while StartErrors holds); it returns the start's time and fails
+// the test if no start comes within two hours.
+func (h *committedStartupDeathHarness) nextStart(n int) time.Time {
+	const limit = 2 * time.Hour
+	h.t.Helper()
+	for waited := time.Duration(0); waited <= limit; waited += 30 * time.Second {
+		now := h.env.clk.Now()
+		if starts := h.tick(); starts > 0 {
+			if starts != 1 {
+				h.t.Fatalf("start %d: %d starts in one tick, want 1", n, starts)
+			}
+			return now
+		}
+		h.env.clk.Advance(30 * time.Second)
+	}
+	h.t.Fatalf("start %d: no start within %v (episode %+v, row %v; stderr=%s)", n, limit, h.episode(), h.bead().Metadata, h.env.stderr.String())
+	return time.Time{}
+}
+
+// TestCommittedPoolSessionStartupDeathsAccrueStartupHealthEpisode kills a
+// committed start-failure arm that does not feed the startup-health
+// episode (#5442, Recipe A): each startup death of a committed pool row's
+// re-wake accrues one ConsecutiveCount with startupBackoffUntil's backoff on
+// the same, never-closed row, and no Start is issued before the episode's
+// StartHoldUntil — in particular after failure 6, once the bead-level 5m
+// quarantine has lapsed but the episode's 8m backoff has not.
+func TestCommittedPoolSessionStartupDeathsAccrueStartupHealthEpisode(t *testing.T) {
+	h := newCommittedStartupDeathHarness(t)
+	var hold time.Time
+	for n := 1; n <= 7; n++ {
+		if !hold.IsZero() {
+			for h.env.clk.Now().Before(hold) {
+				if starts := h.tick(); starts != 0 {
+					t.Fatalf("failure %d: %d start(s) at %v, before the episode's hold %v", n, starts, h.env.clk.Now(), hold)
+				}
+				h.env.clk.Advance(30 * time.Second)
+			}
+		}
+		at := h.nextStart(n)
+		ep := h.episode()
+		if ep.ConsecutiveCount != n {
+			t.Fatalf("failure %d: episode %s count %d, want %d (%+v)", n, h.episodeKey, ep.ConsecutiveCount, n, ep)
+		}
+		if want := startupBackoffUntil(n, at); !ep.BackoffUntil.Equal(want) {
+			t.Fatalf("failure %d: BackoffUntil %v, want %v", n, ep.BackoffUntil, want)
+		}
+		if b := h.bead(); b.Status == "closed" {
+			t.Fatalf("failure %d: committed row %s closed", n, h.beadID)
+		}
+		hold = ep.StartHoldUntil()
+		if n == 6 {
+			quarantine, err := time.Parse(time.RFC3339, h.bead().Metadata["quarantined_until"])
+			if err != nil || !quarantine.Before(hold) {
+				t.Fatalf("failure 6: bead quarantine %q (%v), want one lapsing before the episode hold %v", h.bead().Metadata["quarantined_until"], err, hold)
+			}
+			h.env.clk.Time = quarantine.Add(30 * time.Second)
+			if starts := h.tick(); starts != 0 {
+				t.Fatalf("failure 6: %d start(s) after the bead quarantine lapsed, before the episode hold %v", starts, hold)
+			}
+		}
+	}
+}
+
+// TestCommitStartFailureCommittedStartupDeathAccruesEpisode kills a legacy
+// committed start-failure arm that accrues the startup-health episode on
+// anything but a startup death, or that changes its wake-failure accounting:
+// a startup death accrues one failure; a capacity refusal wrapping a startup
+// death and a non-death start error accrue none; in every case the row's
+// writes equal the committed arm's restore plus recordWakeFailure.
+func TestCommitStartFailureCommittedStartupDeathAccruesEpisode(t *testing.T) {
+	now := time.Date(2026, 3, 8, 12, 0, 0, 0, time.UTC)
+	died := fmt.Errorf("%w: session %q", runtime.ErrSessionDiedDuringStartup, "worker")
+	row := func() beads.Bead {
+		return makeBead("b1", map[string]string{
+			"session_name": "worker", "template": "worker", "provider": "claude", "work_dir": "/work", "wake_attempts": "1",
+		})
+	}
+	tp := TemplateParams{SessionName: "worker", TemplateName: "worker"}
+	for _, c := range []struct {
+		name    string
+		err     error
+		died    bool
+		accrues bool
+	}{
+		{"startup death", died, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			clk := &clock.Fake{Time: now}
+			store := newTestStore()
+			store.persistRow(row())
+			commitStartFailure(startResult{
+				prepared:          preparedStart{candidate: startCandidate{info: seedSessionInfo(row()), tp: tp}},
+				err:               c.err,
+				outcome:           TraceOutcomeProviderError,
+				diedDuringStartup: c.died,
+			}, sessionFrontDoor(store), clk, events.Discard, 0, io.Discard, nil)
+
+			want := newTestStore()
+			want.persistRow(row())
+			if err := sessionFrontDoor(want).SetMarker("b1", "last_woke_at", ""); err != nil {
+				t.Fatal(err)
+			}
+			recordWakeFailure(seedSessionInfo(row()), nil, sessionFrontDoor(want), clk, tp.DisplayName(), startResumeFailure(false, c.died, "", c.err, ""), events.Discard)
+			if !reflect.DeepEqual(store.metadata["b1"], want.metadata["b1"]) {
+				t.Fatalf("row writes %v, want the wake-failure accounting's %v", store.metadata["b1"], want.metadata["b1"])
+			}
+
+			ep, err := sessionFrontDoor(store).LoadStartupHealthEpisode("worker")
+			if err != nil {
+				t.Fatalf("LoadStartupHealthEpisode: %v", err)
+			}
+			if accrued := ep.ConsecutiveCount == 1; accrued != c.accrues || ep.ConsecutiveCount > 1 {
+				t.Fatalf("episode %+v, want accrued %v", ep, c.accrues)
+			}
+		})
+	}
+}

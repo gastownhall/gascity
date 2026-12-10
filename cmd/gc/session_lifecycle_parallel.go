@@ -4378,6 +4378,12 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	// recordWakeFailure's ApplyPatchInfo/SetMarker writes.
 	rf := startResumeFailure(result.prepared.resumed, result.diedDuringStartup, result.prepared.candidate.info.SessionKey, result.err, result.diedPane)
 	_ = recordWakeFailure(result.prepared.candidate.info, result.prepared.transcriptRoots, sessFront, clk, tp.DisplayName(), rf, rec)
+	if result.diedDuringStartup && !runtime.IsProviderCapacity(result.err) {
+		// A committed row whose re-wake died during startup accrues the same
+		// session-name-keyed startup-health episode a pending create does, so
+		// its retries back off, escalate once and show in gc doctor (#5442).
+		recordStartupHealthFailure(info, name, tp.TemplateName, result.err, sessFront, clk, rec, stderr)
+	}
 	if trace != nil {
 		trace.RecordOperation(TraceSiteLifecycleStartFailed, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, traceRecordPayload{
 			"error": formatLifecycleError(result.err),
