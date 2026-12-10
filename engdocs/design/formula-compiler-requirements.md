@@ -94,6 +94,16 @@ formula_compiler = ">=2.1.0"
 `validateExplicitGraphCompilerRequirement` enforces this for compilation,
 fragment compilation, and the doctor check alike.
 
+A `graph` root opts out of every claim-time retirement in `gc hook --claim`,
+not only the one its own settlement would trigger. That includes the
+anti-repeat retirement of input that was already terminal when the workflow
+was poured and the purge retirement (`input_purged`) of input proven absent
+from every store of the city. A graph-owned formula therefore owns its
+termination. Each step must
+close (`pass`, `skipped`, or `fail`) when it finds its input already settled
+or gone rather than drain-ack with the step still open; otherwise the hook
+hands the same step out again on every claim.
+
 ### Legacy alias
 
 During migration, this legacy form is accepted as an alias for

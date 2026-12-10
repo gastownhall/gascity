@@ -186,7 +186,7 @@ declaration as an error.
 | `scope` | []table | Scope membership declared by step id, resolved after `extends` (section 3.5) |
 | `type` | string | `workflow` (default), `expansion`, or `aspect` |
 | `phase` | string | Legacy v1 materialization mechanics, not a v2 authoring choice: `"liquid"` (pour) or `"vapor"`. `phase = "vapor"` without `pour` compiles a root-only recipe — steps are not materialized as beads. This selects how v1 stores a run's work (see the section 0.1 hedge: the storage shape is implementation, not part of the definition of a formula); it is accepted for compatibility and must not be used to design new formulas |
-| `input_lifecycle` | string | Who settles the workflow's input convoy work: `"external"` (the default, also meant by omitting the key) or `"graph"` (the workflow's own steps settle it). Compiled onto the workflow root as `gc.input_lifecycle` (section 2) and read when a worker claims a step (section 3). Workflow formulas only; any other value, or a declaration on an `expansion` or `aspect` formula, fails validation. Requires `[requires] formula_compiler = ">=2.1.0"` (section 5) |
+| `input_lifecycle` | string | Who settles the workflow's input convoy work: `"external"` (the default, also meant by omitting the key) or `"graph"` (the workflow's own steps settle it). A `"graph"` workflow is not retired at claim time for the state of its input, even input that was already terminal when it started or that no store still holds, so each of its steps must close on settled input (section 3). Compiled onto the workflow root as `gc.input_lifecycle` (section 2) and read when a worker claims a step (section 3). Workflow formulas only; any other value, or a declaration on an `expansion` or `aspect` formula, fails validation. Requires `[requires] formula_compiler = ">=2.1.0"` (section 5) |
 | `pour` | bool | Materialize each step as a bead row (checkpoint recovery). Default `false`. Monotonic through `extends`: any ancestor's `pour = true` sticks |
 | `catalog` | table | `{name, description}` opting the formula into workflow-catalog discovery (`gc formula catalog`) |
 | `template` | []table | Expansion template steps for `type = "expansion"` formulas (`{target}` / `{target.description}` placeholders) |
@@ -697,6 +697,17 @@ selects the behavior:
 | absent or `external` | The root and its open steps close with `gc.outcome = "skipped"` and the step is not handed out |
 | `graph` | Nothing is retired: the workflow's steps settle their own input, so finalization, teardown, and steps that depend on them still run |
 | any other value | Nothing is retired; the check fails with an error naming the root and the value, and the step stays claimable |
+
+A `graph` root turns off every claim-time retirement, not only the one its
+own settlement would trigger. Input that was already terminal when the
+workflow started (the work closed before the pour, or the formula slung over
+it twice) does not retire it. Neither does input proven to exist in no store
+of the city, which closes an `external` or undeclared root and its open steps
+as a hard failure (`gc.failure_reason = "input_purged"`). Each step of a
+graph-owned formula must therefore close, with `gc.outcome` `pass`,
+`skipped`, or `fail`, when it finds its input already settled or gone. A
+step left open is handed out again at the next claim, so a worker that stops
+without closing it gets the same step back indefinitely.
 
 The same rule applies when the root lives in a different store from its input
 convoy (a city with a `[storage]` binding).

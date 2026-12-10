@@ -16,15 +16,26 @@ import (
 // verdict and retirement read from and written to the one store, and returns
 // the candidates it kept plus what it logged.
 func retireOverStore(store beads.Store, candidate beads.Bead) ([]beads.Bead, string) {
+	return retireOverStoreWith(store, candidate, "rig/worker", nil)
+}
+
+// retireOverStoreWith is retireOverStore for a claim that serves route and
+// proves input absent with prover (nil proves nothing). A purged verdict
+// retires the workflow the way the production seam does, as a hard failure.
+func retireOverStoreWith(store beads.Store, candidate beads.Bead, route string, prover workflowInputAbsenceProver) ([]beads.Bead, string) {
 	ops := hookClaimOps{
 		InputVerdict: func(ctx context.Context, _ string, _ []string, b beads.Bead, ids []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
 			return workflowInputDone(ctx, beadstest.Work(store), b, ids, prove)
 		},
-		RetireWorkflow: func(_ context.Context, _ string, _ []string, verdict workflowInputVerdict) error {
+		RetireWorkflow: func(ctx context.Context, _ string, _ []string, verdict workflowInputVerdict) error {
+			if verdict.State == workflowInputPurged {
+				return failPurgedWorkflow(ctx, store, verdict.RootID)
+			}
 			return skipDoneWorkflow(store, verdict.RootID)
 		},
+		ProveInputAbsent: prover,
 	}
-	opts := hookClaimOptions{Assignee: "worker-1", RouteTargets: []string{"rig/worker"}}
+	opts := hookClaimOptions{Assignee: "worker-1", RouteTargets: []string{route}}
 	var stderr bytes.Buffer
 	kept := retireDoneWorkflowCandidates([]beads.Bead{candidate}, opts, ops, "/rig", &stderr)
 	return kept, stderr.String()
@@ -63,6 +74,18 @@ func assertKept(t *testing.T, kept []beads.Bead, id, stderr string) {
 	}
 }
 
+// assertKeptSilently checks that the candidate was kept and that the
+// retirement check logged nothing. An unknown lifecycle also keeps the
+// candidate, but logs its failed check, so only the log shows that the
+// lifecycle was recognized.
+func assertKeptSilently(t *testing.T, kept []beads.Bead, id, stderr string) {
+	t.Helper()
+	assertKept(t, kept, id, stderr)
+	if stderr != "" {
+		t.Errorf("retirement check for %s logged %q, want nothing: a recognized input lifecycle keeps the candidate without an error", id, stderr)
+	}
+}
+
 // TestHookClaimKeepsGraphOwnedTailAfterInputSettles: a workflow whose root
 // declares graph-owned input keeps its remaining steps claimable after its own
 // settlement step closes (or hands off) the input; claim-time retirement does
@@ -75,8 +98,46 @@ func TestHookClaimKeepsGraphOwnedTailAfterInputSettles(t *testing.T) {
 
 			kept, stderr := retireOverStore(store, step)
 
-			assertKept(t, kept, step.ID, stderr)
+			assertKeptSilently(t, kept, step.ID, stderr)
 			assertStillOpen(t, store, root.ID, step.ID)
+		})
+	}
+}
+
+// TestHookClaimKeepsGraphOwnedWorkflowWhoseInputIsProvenAbsent: graph
+// ownership also exempts a workflow from the purge retirement. Its input
+// convoy is proven to exist in no store, which retires an external or
+// undeclared graph.v2 root and its open steps as input_purged; a graph root
+// keeps the candidate and its steps open without asking for the proof.
+func TestHookClaimKeepsGraphOwnedWorkflowWhoseInputIsProvenAbsent(t *testing.T) {
+	for _, lifecycle := range []string{beadmeta.InputLifecycleGraph, beadmeta.InputLifecycleExternal, ""} {
+		name := lifecycle
+		if name == "" {
+			name = "undeclared"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			w := seedPurgedInputWorkflow(t, store, "gc-gone")
+			if lifecycle != "" {
+				stampInputLifecycle(t, store, w.root.ID, lifecycle)
+			}
+			prover := &recordingProver{absent: map[string]bool{"gc-gone": true}}
+
+			kept, stderr := retireOverStoreWith(store, w.open, "worker", prover.prove)
+
+			if lifecycle == beadmeta.InputLifecycleGraph {
+				assertKeptSilently(t, kept, w.open.ID, stderr)
+				assertStillOpen(t, store, w.root.ID, w.open.ID, w.active.ID)
+				if len(prover.calls) != 0 {
+					t.Errorf("absence proof asked for %v; a graph-owned root is never purged, so its claim must not prove the input absent", prover.calls)
+				}
+				return
+			}
+			if len(kept) != 0 {
+				t.Fatalf("kept = %v, want the step retired: its input is proven absent (stderr=%q)", kept, stderr)
+			}
+			assertPurgeRetired(t, store, w.root.ID, w.open.ID, w.active.ID)
+			assertFinishedOutcomeKept(t, store, w.finished.ID)
 		})
 	}
 }
@@ -159,7 +220,7 @@ func TestHookClaimInputLifecycleRootGovernsStepCopiesSingleStore(t *testing.T) {
 			kept, stderr := retireOverStore(store, step)
 
 			if tc.wantKept {
-				assertKept(t, kept, step.ID, stderr)
+				assertKeptSilently(t, kept, step.ID, stderr)
 				assertStillOpen(t, store, root.ID, step.ID)
 				return
 			}
@@ -238,7 +299,7 @@ func TestClassRoutedHookInputLifecyclePolicyComesFromTheAuthoritativeRoot(t *tes
 			kept, stderr := f.retire(t, ops, step)
 
 			if tc.wantKept {
-				assertKept(t, kept, step.ID, stderr)
+				assertKeptSilently(t, kept, step.ID, stderr)
 				f.assertOpen(t, f.root.ID, f.step.ID, step.ID)
 				return
 			}

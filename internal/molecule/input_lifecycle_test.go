@@ -9,14 +9,12 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
-	"github.com/gastownhall/gascity/internal/formulatest"
 )
 
 // TestCookPersistsInputLifecycleOnRootOnly: the compiled input_lifecycle
 // stamp is written with the root bead itself, so it is in the store before
 // any step can be claimed, and no step bead receives it.
 func TestCookPersistsInputLifecycleOnRootOnly(t *testing.T) {
-	formulatest.EnableV2ForTest(t)
 	dir := t.TempDir()
 	content := `
 formula = "graph-owned"

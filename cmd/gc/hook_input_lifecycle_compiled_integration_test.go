@@ -182,6 +182,12 @@ metadata = { "fixture.stage" = "notice", "gc.run_target" = "worker", "gc.kind" =
 				if code != 0 {
 					t.Fatalf("hook code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 				}
+				// An unknown lifecycle also keeps every candidate, so only the
+				// absence of a failed input check proves the root's value was
+				// recognized.
+				if strings.Contains(stderr.String(), "checking input convoy") {
+					t.Fatalf("claim logged a failed input check for lifecycle %q: %s", lifecycle, stderr.String())
+				}
 				var claim hookClaimJSONResult
 				if err := json.Unmarshal(stdout.Bytes(), &claim); err != nil {
 					t.Fatal(err)
