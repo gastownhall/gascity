@@ -27,17 +27,17 @@ and only from a city that is itself provider-owned (see below).
 
 ### bd version floor
 
-Every **fresh** provider-owned init needs bd ≥ 1.3.0 — the default one as much
-as a selector-driven one, because both journal a pending ownership record and
-`checkHardDependencies` raises the floor whenever one exists
-(`bdFreshProviderMinVersion`). On an older bd, `gc init` refuses typed before
-touching the store: `missing required dependencies: bd (found vX, need
-v1.3.0+)`. There is no silent fallback to the legacy path. The legacy
-`--dolt-host` alias used without `--beads-transport`/`--beads-target` journals
-no ownership record, and the general init floor (`bdMinVersion`, also 1.3.0)
-applies to it. `beads.bd_compatibility` in `city.toml` is a different knob: it
-selects which bd CLI *semantics* gc relies on at runtime and does not lower or
-raise this init floor.
+Every **fresh** provider-owned init needs bd ≥ 1.4.0 — the default one as much
+as a selector-driven one. Since the beads 1.4 link every init that uses bd,
+the legacy `--dolt-host` alias included, is held to one supported range,
+bd ≥ 1.4.0 and < 1.5.0 (`bdMinVersion`, `bdFreshProviderMinVersion` and
+`bdSupportedMaxExclusive`, `cmd/gc/bd_version_range.go`), judged on the bd the
+city pins. On a bd outside it, `gc init` refuses typed before touching the
+store: `missing required dependencies: bd (found v1.3.4; this gc supports bd
+>= 1.4.0 and < 1.5.0)`. There is no silent fallback to the legacy path.
+`beads.bd_compatibility` in `city.toml` is a different knob: it selects which
+bd CLI *semantics* gc relies on at runtime and does not lower or raise this
+init floor.
 
 ### External targets
 
