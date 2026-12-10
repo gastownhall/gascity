@@ -49,8 +49,8 @@ tick_debounce = "500ms"
 # The builtin-pack-imports doctor check repairs missing entries.
 [imports.core]
 source = "https://github.com/gastownhall/gascity.git//internal/bootstrap/packs/core"
-version = "sha:2e643dc2eb5ff84d9853ecaa6961a87a8e4043ae"
+version = "sha:5618ef7125124542c1765d6cfe50dfcd975b126a"
 
 [imports.bd]
 source = "https://github.com/gastownhall/gascity.git//examples/bd"
-version = "sha:2e643dc2eb5ff84d9853ecaa6961a87a8e4043ae"
+version = "sha:5618ef7125124542c1765d6cfe50dfcd975b126a"
