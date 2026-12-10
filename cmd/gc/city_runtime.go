@@ -2936,19 +2936,69 @@ func (cr *CityRuntime) reloadConfigTraced(
 		appendWarning(fmt.Sprintf("config reload: %s", w))
 	}
 	resolveRigPaths(cityRoot, nextCfg.Rigs)
+	lifecycleStarted := time.Now()
+	candidateInputs, inputsErr := captureBeadsLifecycleInputs(cityRoot, nextCfg)
+	priorInputs, hasPriorInputs := beadsReloadLifecycleRecordFor(cityRoot)
+	lifecycleDecision := beadsLifecycleDecisionUnrecorded
+	lifecycleAttempts := 0
+	lifecycleSkipped := false
 	var lifecycleErr error
-	for attempt := 1; attempt <= cityRuntimeReloadLifecycleRetryLimit; attempt++ {
-		lifecycleErr = cityRuntimeStartBeadsLifecycle(cityRoot, cr.cityName, nextCfg, cr.bootCityStore, cr.stderr)
-		if lifecycleErr == nil {
-			break
+	switch {
+	case inputsErr != nil:
+		// An input that cannot be resolved never skips: the reload fails
+		// below like a lifecycle failure, and no record survives it.
+		clearBeadsReloadLifecycleRecord(cityRoot)
+		lifecycleErr = inputsErr
+	case hasPriorInputs && beadsLifecycleInputsEqual(priorInputs, candidateInputs):
+		// The changed revision leaves every lifecycle input as the last
+		// successful run left it (#8848): run only the checks a skip must
+		// still run, not the provider start, per-scope init, normalization,
+		// and route writes. The record is re-established only after this
+		// candidate publishes; any failure below leaves it absent so the
+		// next reload re-runs the full lifecycle.
+		lifecycleDecision = beadsLifecycleDecisionUnchanged
+		clearBeadsReloadLifecycleRecord(cityRoot)
+		if guardErr := checkBeadsReloadLifecycleGuards(cityRoot, nextCfg, cr.bootCityStore); guardErr != nil {
+			lifecycleErr = guardErr
+		} else {
+			lifecycleSkipped = true
 		}
-		if attempt == cityRuntimeReloadLifecycleRetryLimit || !isRetryableManagedDoltLifecycleError(lifecycleErr) {
-			break
+	default:
+		if hasPriorInputs {
+			lifecycleDecision = beadsLifecycleDecisionChanged
 		}
-		appendWarning(fmt.Sprintf("config reload: transient bead lifecycle failure: %v; retrying", lifecycleErr))
-		if cityRuntimeReloadLifecycleRetryDelay > 0 {
-			time.Sleep(cityRuntimeReloadLifecycleRetryDelay)
+		clearBeadsReloadLifecycleRecord(cityRoot)
+		for attempt := 1; attempt <= cityRuntimeReloadLifecycleRetryLimit; attempt++ {
+			lifecycleAttempts = attempt
+			lifecycleErr = cityRuntimeStartBeadsLifecycle(cityRoot, cr.cityName, nextCfg, cr.bootCityStore, cr.stderr)
+			if lifecycleErr == nil {
+				break
+			}
+			if attempt == cityRuntimeReloadLifecycleRetryLimit || !isRetryableManagedDoltLifecycleError(lifecycleErr) {
+				break
+			}
+			appendWarning(fmt.Sprintf("config reload: transient bead lifecycle failure: %v; retrying", lifecycleErr))
+			if cityRuntimeReloadLifecycleRetryDelay > 0 {
+				time.Sleep(cityRuntimeReloadLifecycleRetryDelay)
+			}
 		}
+	}
+	// One always-on operation records the decision either way: outcome
+	// skipped/complete/failed, the decision inputs behind it, the attempts a
+	// run took, and the duration. Section names and counts only — never
+	// configuration values.
+	lifecycleOutcome := TraceOutcomeComplete
+	switch {
+	case lifecycleErr != nil:
+		lifecycleOutcome = TraceOutcomeFailed
+	case lifecycleSkipped:
+		lifecycleOutcome = TraceOutcomeSkipped
+	}
+	if trace != nil {
+		trace.RecordControllerOperation(TraceSiteBeadsLifecycle, TraceReasonRetained, lifecycleOutcome, "beads_lifecycle", time.Since(lifecycleStarted), map[string]any{
+			"decision": lifecycleDecision,
+			"attempts": lifecycleAttempts,
+		})
 	}
 	// The lifecycle migrates only a database it is bootstrapping. Every other
 	// one whose schema differs from the linked beads library's goes back to
@@ -3078,6 +3128,13 @@ func (cr *CityRuntime) reloadConfigTraced(
 	cr.refreshProcessTableScan(nextSp, cr.cfg, nextCfg)
 	if !cr.publishRuntimeConfig(nextCfg, nextSp, nextDops, result.Revision) {
 		return rejectSuperseded("during runtime publication")
+	}
+	// The published candidate's inputs are now the ones in force. Re-resolve
+	// them and retain the snapshot only when they still match what the
+	// decision compared: an input that changed during preparation must not be
+	// recorded as one successful snapshot.
+	if inputsErr == nil {
+		retainBeadsReloadLifecycleInputs(cityRoot, nextCfg, candidateInputs)
 	}
 	if providerChanged {
 		cr.rec.Record(events.Event{

@@ -2,6 +2,7 @@ package main
 
 import (
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
@@ -70,6 +71,24 @@ func (s beadsScopeSuspension) anyRig() bool { return len(s.rigs) > 0 }
 // withoutCity is s with only the rigs suspended in their own right.
 func (s beadsScopeSuspension) withoutCity() beadsScopeSuspension {
 	return beadsScopeSuspension{rigs: s.rigs, epoch: s.epoch}
+}
+
+// suspendedRigPaths returns the normalized scope roots of the rigs suspended
+// in their own right, sorted for deterministic comparison.
+func (s beadsScopeSuspension) suspendedRigPaths() []string {
+	paths := make([]string, 0, len(s.rigs))
+	for path := range s.rigs {
+		paths = append(paths, path)
+	}
+	slices.Sort(paths)
+	return paths
+}
+
+// suspensionEpoch returns when the runtime suspension state was last written.
+// Every suspend and resume rewrites it, so equality of the epoch is what tells
+// two captures apart even when the effective state came back to the same one.
+func (s beadsScopeSuspension) suspensionEpoch() time.Time {
+	return s.epoch
 }
 
 // beadsScopeIdleRetired reports whether scopeRoot is a bd-owned proxied scope
