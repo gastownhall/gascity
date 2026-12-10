@@ -9713,3 +9713,103 @@ func TestCityRuntimeShutdownSweepsWhenAttestationTurnsOnDuringTheListing(t *test
 		t.Fatalf("probe-1 survived the shutdown: the blind listing was read as attested; stderr = %q", stderr.String())
 	}
 }
+
+// bootFileProviderCityForReload runs the production boot bead lifecycle for a
+// minimal file-provider city, loading its config through the same composed
+// loader boot uses, so reload-gate tests get a snapshot the test never seeds
+// directly.
+func bootFileProviderCityForReload(t *testing.T, cityPath string) {
+	t.Helper()
+	bootCfg, err := loadCityConfig(cityPath, io.Discard)
+	if err != nil {
+		t.Fatalf("load boot config: %v", err)
+	}
+	resolveRigPaths(cityPath, bootCfg.Rigs)
+	if err := startBeadsLifecycle(cityPath, "test-city", bootCfg, io.Discard); err != nil {
+		t.Fatalf("boot beads lifecycle: %v", err)
+	}
+}
+
+// countCityRuntimeStartBeadsLifecycle replaces the reload lifecycle seam with
+// a counter that records the config each call ran with.
+func countCityRuntimeStartBeadsLifecycle(t *testing.T) *[]*config.City {
+	t.Helper()
+	var calls []*config.City
+	prev := cityRuntimeStartBeadsLifecycle
+	cityRuntimeStartBeadsLifecycle = func(_ string, _ string, cfg *config.City, _ cityStoreRecord, _ io.Writer) error {
+		calls = append(calls, cfg)
+		return nil
+	}
+	t.Cleanup(func() {
+		cityRuntimeStartBeadsLifecycle = prev
+	})
+	return &calls
+}
+
+// An applied reload whose bead-lifecycle inputs are unchanged must not
+// restart the bead lifecycle: that restart runs on the reconciler tick ahead
+// of session reconcile and delays drain-ack stops (issue #8848).
+func TestCityRuntimeReloadSkipsBeadsLifecycleWhenBeadsConfigUnchanged(t *testing.T) {
+	cityPath := t.TempDir()
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	writeCityRuntimeConfig(t, tomlPath, "fake")
+	t.Cleanup(func() { clearBeadsReloadLifecycleRecord(cityPath) })
+	bootFileProviderCityForReload(t, cityPath)
+
+	cfg, err := config.Load(osFS{}, tomlPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	sp := runtime.NewFake()
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	cr := newTestCityRuntime(t, CityRuntimeParams{
+		CityPath:  cityPath,
+		CityName:  "test-city",
+		TomlPath:  tomlPath,
+		LogPrefix: "gc reload",
+		Cfg:       cfg,
+		SP:        sp,
+		BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+			return DesiredStateResult{State: map[string]TemplateParams{}}
+		},
+		Dops:   newDrainOps(sp),
+		Rec:    events.Discard,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+
+	cs := newControllerState(context.Background(), cfg, sp, events.NewFake(), "test-city", cityPath)
+	cs.cityBeadStore = beads.NewMemStore()
+	cr.setControllerState(cs)
+	cr.sessionDrains = newDrainTracker()
+
+	calls := countCityRuntimeStartBeadsLifecycle(t)
+
+	// Only [daemon] changes; [beads], [dolt] and rigs are identical.
+	data := []byte("[workspace]\nname = \"test-city\"\n\n[beads]\nprovider = \"file\"\n\n[session]\nprovider = \"fake\"\n\n[daemon]\nshutdown_timeout = \"1s\"\n")
+	if err := os.WriteFile(tomlPath, data, 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	lastProviderName := "fake"
+	reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("reply.Outcome = %q, want %q; error=%q stderr=%q", reply.Outcome, reloadOutcomeApplied, reply.Error, stderr.String())
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("beads lifecycle restarted %d time(s) for a reload that left [beads]/[dolt]/rigs unchanged; want 0", len(*calls))
+	}
+	// The skip must not strand the snapshot: an ordinary publication retains
+	// it, so the next unchanged reload skips too.
+	if err := os.WriteFile(tomlPath, []byte("[workspace]\nname = \"test-city\"\n\n[beads]\nprovider = \"file\"\n\n[session]\nprovider = \"fake\"\n\n[daemon]\nshutdown_timeout = \"2s\"\n"), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	reply = cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("second reply.Outcome = %q, want %q; error=%q stderr=%q", reply.Outcome, reloadOutcomeApplied, reply.Error, stderr.String())
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("beads lifecycle restarted %d time(s) on the second unchanged reload; want 0", len(*calls))
+	}
+}
