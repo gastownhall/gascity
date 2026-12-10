@@ -113,10 +113,14 @@ func workspacePinnedBdBinary(cityPath string) (string, error) {
 		return "", err
 	}
 	if _, configured := expandEnvMap(table)["PATH"]; configured {
-		return "", fmt.Errorf("workspace.env PATH is configured but contains no executable bd at an absolute path")
+		return "", errWorkspacePathHasNoBd
 	}
 	return "", nil
 }
+
+// errWorkspacePathHasNoBd is workspacePinnedBdBinary's refusal of a declared
+// workspace PATH that resolves no bd.
+var errWorkspacePathHasNoBd = errors.New("workspace.env PATH is configured but contains no executable bd at an absolute path")
 
 // workspacePinnedBdBinaryOptional resolves an explicitly configured bd
 // executable without requiring every workspace PATH customization to contain

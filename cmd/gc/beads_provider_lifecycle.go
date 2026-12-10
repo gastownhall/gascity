@@ -3783,7 +3783,31 @@ func providerLifecycleProcessEnvWithError(cityPath, provider string) ([]string, 
 	if err != nil {
 		return nil, err
 	}
-	return providerLifecycleProcessEnvFromBase(cityPath, provider, env)
+	env, err = providerLifecycleProcessEnvFromBase(cityPath, provider, env)
+	if err != nil {
+		return nil, err
+	}
+	return withResolvedScopeBdBinary(env, cityPath, cityPath, provider)
+}
+
+// withResolvedScopeBdBinary sets BD_BIN in a bd pack op's env to the absolute
+// bd resolveBdBinaryForScope resolves for scopeRoot, so the op's version
+// witness, init, schema migration, health and recovery all run the one bd gc
+// names, not whichever bd the op's PATH holds. When no bd resolves (none on
+// PATH, or a declared workspace PATH without one), BD_BIN keeps the value the
+// city projection wrote and the script reports the missing bd itself.
+func withResolvedScopeBdBinary(env []string, cityPath, scopeRoot, provider string) ([]string, error) {
+	if !providerUsesBdStoreContract(provider) {
+		return env, nil
+	}
+	bdPath, err := resolveBdBinaryForScope(cityPath, scopeRoot)
+	if errors.Is(err, errBdNotOnPath) || errors.Is(err, errWorkspacePathHasNoBd) {
+		return env, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolving the bd for scope %s: %w", scopeRoot, err)
+	}
+	return overlayEnvEntries(env, map[string]string{"BD_BIN": bdPath}), nil
 }
 
 // providerLifecycleProcessEnvForScopeInitWithError builds the process env a
@@ -3799,7 +3823,7 @@ func providerLifecycleProcessEnvForScopeInitWithError(cityPath, scopeRoot, provi
 	if providerUsesBdStoreContract(provider) && scopeRuntimeEnvIndependentOfCityProjection(cityPath, scopeRoot) {
 		env = providerLifecycleIndependentScopeInitEnv(cityPath, scopeRoot, env)
 	}
-	return env, nil
+	return withResolvedScopeBdBinary(env, cityPath, scopeRoot, provider)
 }
 
 // withProxiedInitIdleTimeout adds the idle timeout gc resolved for scopeRoot
