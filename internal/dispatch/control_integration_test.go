@@ -3100,3 +3100,222 @@ func TestSpawnNextAttemptRootHolderInheritanceFallbacks(t *testing.T) {
 		}
 	})
 }
+
+// TestSpawnNextAttemptRootHolderInheritanceSkipsIneligibleSteps pins that
+// holder inheritance never rewrites the routing outcome of a step that is not
+// eligible for it: direct-session assignments stay with their session, one-shot
+// steps stay independent with the affinity pair routing already cleared, steps
+// without a full affinity contract stay unassigned, and a step parked on a
+// dispatch hold is not work for ANY session — the root holder included.
+func TestSpawnNextAttemptRootHolderInheritanceSkipsIneligibleSteps(t *testing.T) {
+	t.Parallel()
+	const holder = "gc-session-holder"
+
+	newHeldRoot := func(t *testing.T, store beads.Store) beads.Bead {
+		t.Helper()
+		root := mustCreate(t, store, beads.Bead{
+			Title:    "workflow",
+			Metadata: map[string]string{"gc.kind": "workflow"},
+		})
+		holdWorkflowRoot(t, store, root.ID, holder)
+		return root
+	}
+
+	newControl := func(t *testing.T, store beads.Store, rootID string, step *formula.Step) beads.Bead {
+		t.Helper()
+		specJSON, err := json.Marshal(step)
+		if err != nil {
+			t.Fatalf("marshal step spec: %v", err)
+		}
+		return mustCreate(t, store, beads.Bead{
+			Title: "review retry",
+			Metadata: map[string]string{
+				"gc.kind":             "retry",
+				"gc.root_bead_id":     rootID,
+				"gc.step_ref":         "mol-test.review",
+				"gc.step_id":          "review",
+				"gc.max_attempts":     "3",
+				"gc.source_step_spec": string(specJSON),
+				"gc.control_epoch":    "1",
+			},
+		})
+	}
+
+	affineStep := func(mutate func(*formula.Step)) *formula.Step {
+		step := &formula.Step{
+			ID:    "review",
+			Title: "Review",
+			Type:  "task",
+			Retry: &formula.RetrySpec{MaxAttempts: 3},
+			Metadata: map[string]string{
+				affinityKey: "require",
+				groupKey:    "main",
+				runTarget:   "worker-pool",
+			},
+		}
+		if mutate != nil {
+			mutate(step)
+		}
+		return step
+	}
+
+	t.Run("direct-session assignment is retained", func(t *testing.T) {
+		t.Parallel()
+		cityPath, sessions, sessionID := namedWorkerSessionCity(t)
+		store := beads.NewMemStore()
+		root := newHeldRoot(t, store)
+		control := newControl(t, store, root.ID, affineStep(func(step *formula.Step) {
+			step.Metadata[runTarget] = "worker"
+		}))
+		err := spawnNextAttempt(t.Context(), beadstest.Graph(store), control, 2, ProcessOptions{
+			Work:     beadstest.Work(store),
+			Sessions: beadstest.Sessions(sessions),
+			CityPath: cityPath,
+		})
+		if err != nil {
+			t.Fatalf("spawnNextAttempt: %v", err)
+		}
+		attempt2 := findAttemptByRef(t, store, root.ID, "mol-test.review.attempt.2")
+		if attempt2.ID == "" {
+			t.Fatal("attempt 2 not created")
+		}
+		if attempt2.Assignee != sessionID {
+			t.Errorf("attempt 2 assignee = %q, want the named session %q: direct-session routing is authoritative", attempt2.Assignee, sessionID)
+		}
+		if got := attempt2.Metadata["gc.routed_to"]; got != "" {
+			t.Errorf("attempt 2 gc.routed_to = %q, want none for a direct session route", got)
+		}
+	})
+
+	t.Run("one-shot target stays independent", func(t *testing.T) {
+		t.Parallel()
+		cityPath := t.TempDir()
+		if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(`
+[workspace]
+name = "test-city"
+
+[daemon]
+formula_v2 = true
+
+[[agent]]
+name = "claude-sonnet-one-shot"
+lifecycle = "one_shot"
+max_active_sessions = 2
+
+[[agent]]
+name = "control-dispatcher"
+max_active_sessions = 1
+`), 0o644); err != nil {
+			t.Fatalf("write city.toml: %v", err)
+		}
+		store := beads.NewMemStore()
+		root := newHeldRoot(t, store)
+		control := newControl(t, store, root.ID, affineStep(func(step *formula.Step) {
+			step.Metadata[runTarget] = "claude-sonnet-one-shot"
+		}))
+		err := spawnNextAttempt(t.Context(), beadstest.Graph(store), control, 2, ProcessOptions{
+			Work:     beadstest.Work(store),
+			CityPath: cityPath,
+		})
+		if err != nil {
+			t.Fatalf("spawnNextAttempt: %v", err)
+		}
+		attempt2 := findAttemptByRef(t, store, root.ID, "mol-test.review.attempt.2")
+		if attempt2.ID == "" {
+			t.Fatal("attempt 2 not created")
+		}
+		if attempt2.Assignee != "" {
+			t.Errorf("attempt 2 assignee = %q, want empty: a one-shot runtime carries no session to pin", attempt2.Assignee)
+		}
+		if got := attempt2.Metadata[affinityKey]; got != "" {
+			t.Errorf("attempt 2 gc.session_affinity = %q, want unset: routing cleared the stale pair", got)
+		}
+		if got := attempt2.Metadata[groupKey]; got != "" {
+			t.Errorf("attempt 2 gc.continuation_group = %q, want unset: routing cleared the stale pair", got)
+		}
+		if got := attempt2.Metadata["gc.routed_to"]; got != "claude-sonnet-one-shot" {
+			t.Errorf("attempt 2 gc.routed_to = %q, want claude-sonnet-one-shot", got)
+		}
+	})
+
+	t.Run("missing continuation group does not pin", func(t *testing.T) {
+		t.Parallel()
+		cityPath := poolRouteCity(t)
+		store := beads.NewMemStore()
+		root := newHeldRoot(t, store)
+		control := newControl(t, store, root.ID, affineStep(func(step *formula.Step) {
+			delete(step.Metadata, groupKey)
+		}))
+		err := spawnNextAttempt(t.Context(), beadstest.Graph(store), control, 2, ProcessOptions{
+			Work:     beadstest.Work(store),
+			CityPath: cityPath,
+		})
+		if err != nil {
+			t.Fatalf("spawnNextAttempt: %v", err)
+		}
+		attempt2 := findAttemptByRef(t, store, root.ID, "mol-test.review.attempt.2")
+		if attempt2.ID == "" {
+			t.Fatal("attempt 2 not created")
+		}
+		if attempt2.Assignee != "" {
+			t.Errorf("attempt 2 assignee = %q, want empty: no group means no continuation contract", attempt2.Assignee)
+		}
+		if got := attempt2.Metadata[affinityKey]; got != "require" {
+			t.Errorf("attempt 2 gc.session_affinity = %q, want require (routing output preserved)", got)
+		}
+	})
+
+	t.Run("non-required affinity does not pin", func(t *testing.T) {
+		t.Parallel()
+		cityPath := poolRouteCity(t)
+		store := beads.NewMemStore()
+		root := newHeldRoot(t, store)
+		control := newControl(t, store, root.ID, affineStep(func(step *formula.Step) {
+			step.Metadata[affinityKey] = "prefer"
+		}))
+		err := spawnNextAttempt(t.Context(), beadstest.Graph(store), control, 2, ProcessOptions{
+			Work:     beadstest.Work(store),
+			CityPath: cityPath,
+		})
+		if err != nil {
+			t.Fatalf("spawnNextAttempt: %v", err)
+		}
+		attempt2 := findAttemptByRef(t, store, root.ID, "mol-test.review.attempt.2")
+		if attempt2.ID == "" {
+			t.Fatal("attempt 2 not created")
+		}
+		if attempt2.Assignee != "" {
+			t.Errorf("attempt 2 assignee = %q, want empty: advisory affinity does not declare continuation ownership", attempt2.Assignee)
+		}
+		if got := attempt2.Metadata[groupKey]; got != "main" {
+			t.Errorf("attempt 2 gc.continuation_group = %q, want main (routing output preserved)", got)
+		}
+	})
+
+	t.Run("dispatch hold excludes inheritance", func(t *testing.T) {
+		t.Parallel()
+		cityPath := poolRouteCity(t)
+		store := beads.NewMemStore()
+		root := newHeldRoot(t, store)
+		control := newControl(t, store, root.ID, affineStep(func(step *formula.Step) {
+			step.Labels = []string{beadmeta.HoldExternalLabel}
+		}))
+		err := spawnNextAttempt(t.Context(), beadstest.Graph(store), control, 2, ProcessOptions{
+			Work:     beadstest.Work(store),
+			CityPath: cityPath,
+		})
+		if err != nil {
+			t.Fatalf("spawnNextAttempt: %v", err)
+		}
+		attempt2 := findAttemptByRef(t, store, root.ID, "mol-test.review.attempt.2")
+		if attempt2.ID == "" {
+			t.Fatal("attempt 2 not created")
+		}
+		if attempt2.Assignee != "" {
+			t.Errorf("attempt 2 assignee = %q, want empty: a held bead is not work for the root holder either", attempt2.Assignee)
+		}
+		if got := attempt2.Metadata[groupKey]; got != "main" {
+			t.Errorf("attempt 2 gc.continuation_group = %q, want main (routing output preserved)", got)
+		}
+	})
+}

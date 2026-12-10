@@ -1038,10 +1038,15 @@ func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recip
 
 // affineStepEligibleForRootHolder reports whether a routed attempt recipe step
 // is session-affine worker work eligible to inherit the workflow root's
-// holder: executable (no control or topology kinds), unassigned, and carrying
-// a required session affinity with a nonblank continuation group.
+// holder: executable (no control or topology kinds), not parked on a dispatch
+// hold (hold:mayor / hold:external — a held bead is not work for any session,
+// the root holder included), unassigned, and carrying a required session
+// affinity with a nonblank continuation group.
 func affineStepEligibleForRootHolder(step *formula.RecipeStep) bool {
 	if !isSharedDrainExecutableStep(step) {
+		return false
+	}
+	if beadmeta.HasDispatchHold(step.Labels) {
 		return false
 	}
 	if strings.TrimSpace(step.Assignee) != "" {
