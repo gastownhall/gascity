@@ -203,7 +203,7 @@ func TestWorkLadderNudgeIsALaneNotice(t *testing.T) {
 		t.Fatalf("key %q, want %q", op.ClientKey, wantLadderKey(e, 1))
 	case !op.StartBy.Equal(lc.now.Add(2*time.Minute + 45*time.Second)):
 		t.Fatalf("start_by %v, want +2m45s", op.StartBy.Sub(lc.now))
-	case op.Payload != fmt.Sprintf(ladderStartedNudge, id):
+	case op.Payload != fmt.Sprintf(defaultHeldClaimNudge, id):
 		t.Fatalf("payload %q", op.Payload)
 	}
 	if e.Notice != (workladder.NoticeMark{Op: op.ID, At: lc.now}) || e.Attempts != 1 {
@@ -922,6 +922,21 @@ func (s *ambiguousCreateStore) Get(id string) (beads.Bead, error) {
 	return s.laneTestStore.Get(id)
 }
 
+// opRefusingCreateStore, while armed, refuses the create of an op bead with an
+// ErrInvalidRequest: a proposal the op store refuses for the request itself,
+// one no retry of the same request can ever fix.
+type opRefusingCreateStore struct {
+	laneTestStore
+	arm atomic.Bool
+}
+
+func (s *opRefusingCreateStore) Create(b beads.Bead) (beads.Bead, error) {
+	if b.Type == opjournal.BeadType && s.arm.Load() {
+		return beads.Bead{}, fmt.Errorf("the request as written is refused: %w", opjournal.ErrInvalidRequest)
+	}
+	return s.laneTestStore.Create(b)
+}
+
 func TestWorkLadderNoticeProposalFailures(t *testing.T) {
 	t.Run("the journal cannot be listed", func(t *testing.T) {
 		var fs *failingOpListStore
@@ -998,12 +1013,20 @@ func TestWorkLadderNoticeProposalFailures(t *testing.T) {
 			t.Fatalf("%d failure tallies after an outage, want one for the seat", tallies)
 		}
 	})
-	t.Run("the configured nudge is too large", func(t *testing.T) {
-		lc := newLadderLaneCity(t, "message")
-		lc.env.Cfg.Agents[0].Nudge = strings.Repeat("x", opjournal.MaxInlinePayload+1)
+	// A proposal the journal refuses for the request itself (an invalid
+	// request): the mark is cleared at once and the attempt counts, with one
+	// work.nudge_failed.
+	t.Run("the journal refuses the notice", func(t *testing.T) {
+		var fs *opRefusingCreateStore
+		lc := newLadderLaneCityOver(t, func(s laneTestStore) beads.Store {
+			fs = &opRefusingCreateStore{laneTestStore: s}
+			return fs
+		}, "message")
 		id := lc.claim("unstarted")
 		lc.at(0)
+		fs.arm.Store(true)
 		lc.at(halfPast(1))
+		fs.arm.Store(false)
 		if e := lc.entry(id); !e.Notice.IsZero() || e.Attempts != 1 || e.Refused != 0 {
 			t.Fatalf("entry %+v, want counted as failed", e)
 		}
@@ -1346,6 +1369,9 @@ func TestWorkLadderNoticeNotItsMarkIsWithdrawn(t *testing.T) {
 	}
 }
 
+// Each ladder notice carries its kind's built-in text whatever nudge the
+// agent configures: the configured nudge is startup text and never reaches
+// the ladder (#9196 option a).
 func TestWorkLadderNoticeDeliveredByTheLaneHost(t *testing.T) {
 	for name, setup := range map[string]func(lc *ladderLaneCity) (string, string){
 		"trigger": func(lc *ladderLaneCity) (string, string) {
@@ -1360,37 +1386,46 @@ func TestWorkLadderNoticeDeliveredByTheLaneHost(t *testing.T) {
 		"claimed": func(lc *ladderLaneCity) (string, string) { return lc.claim("unstarted"), ladderClaimedNudge },
 		"started": func(lc *ladderLaneCity) (string, string) {
 			id := lc.startedClaim()
-			return id, fmt.Sprintf(ladderStartedNudge, id)
+			return id, fmt.Sprintf(defaultHeldClaimNudge, id)
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			lc := newLadderLaneCity(t, "message")
-			_, text := setup(lc)
-			lc.at(0)
-			lc.at(halfPast(1))
-			op := lc.onlyOp()
-			delivered, err := opjournal.RenderDelivery([]opjournal.Op{op}, opjournal.TextReminder, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if want := reminderGolden("planner", text); delivered != want {
-				t.Fatalf("delivered %q, want %q", delivered, want)
-			}
-			leaks := []string{op.ID, op.ClientKey, ladderNoticePrincipal}
-			if !strings.Contains(text, lc.seat) { // the test's bead and seat ids may coincide
-				leaks = append(leaks, lc.seat)
-			}
-			for _, leak := range leaks {
-				if strings.Contains(delivered, leak) {
-					t.Fatalf("delivered text names %q", leak)
+		for _, nudge := range []struct {
+			label string
+			text  string
+		}{
+			{"no configured nudge", ""},
+			{"a procedure nudge", "Check for merge-ready beads and merge them to main."},
+		} {
+			t.Run(name+" with "+nudge.label, func(t *testing.T) {
+				lc := newLadderLaneCity(t, "message")
+				lc.env.Cfg.Agents[0].Nudge = nudge.text
+				_, text := setup(lc)
+				lc.at(0)
+				lc.at(halfPast(1))
+				op := lc.onlyOp()
+				delivered, err := opjournal.RenderDelivery([]opjournal.Op{op}, opjournal.TextReminder, false)
+				if err != nil {
+					t.Fatal(err)
 				}
-			}
-			lc.closeOp(op.ID, succeeded)
-			lc.at(2 * time.Minute)
-			if n := len(lc.events(events.WorkNudged)); n != 1 {
-				t.Fatalf("work.nudged = %d after delivery, want 1", n)
-			}
-		})
+				if want := reminderGolden("planner", text); delivered != want {
+					t.Fatalf("delivered %q, want %q", delivered, want)
+				}
+				leaks := []string{op.ID, op.ClientKey, ladderNoticePrincipal}
+				if !strings.Contains(text, lc.seat) { // the test's bead and seat ids may coincide
+					leaks = append(leaks, lc.seat)
+				}
+				for _, leak := range leaks {
+					if strings.Contains(delivered, leak) {
+						t.Fatalf("delivered text names %q", leak)
+					}
+				}
+				lc.closeOp(op.ID, succeeded)
+				lc.at(2 * time.Minute)
+				if n := len(lc.events(events.WorkNudged)); n != 1 {
+					t.Fatalf("work.nudged = %d after delivery, want 1", n)
+				}
+			})
+		}
 	}
 }
 
@@ -1873,7 +1908,7 @@ func TestWorkLadderNoticeTypedByARunningLaneHost(t *testing.T) {
 	if arm, reason := lc.op(m.Op).Outcome.Effective(); arm != opjournal.ArmSucceeded {
 		t.Fatalf("outcome %s{%s}, want succeeded", arm, reason)
 	}
-	text := fmt.Sprintf(ladderStartedNudge, id)
+	text := fmt.Sprintf(defaultHeldClaimNudge, id)
 	if ns := lc.f.nudges(); len(ns) != 1 || ns[0].Message != reminderGolden("planner", text) {
 		t.Fatalf("typed %+v, want one reminder block carrying %q", ns, text)
 	}

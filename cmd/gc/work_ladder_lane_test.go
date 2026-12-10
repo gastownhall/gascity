@@ -756,9 +756,10 @@ func TestWorkLadderUsesLastAllocation(t *testing.T) {
 	}
 }
 
-// A trigger that stays unclaimed is nudged with the agent's configured
-// nudge, then recycled through the planner's inbox after its third nudge
-// goes unanswered, once its live read still finds it open and unclaimed.
+// A trigger that stays unclaimed is nudged with the built-in pool claim line
+// whatever nudge the agent configures, then recycled through the planner's
+// inbox after its third nudge goes unanswered, once its live read still finds
+// it open and unclaimed.
 func TestWorkLadderRecyclesAnUnclaimedTrigger(t *testing.T) {
 	c := newLadderCity(t)
 	b, err := c.work.Create(beads.Bead{Title: "trigger", Type: "task"})
@@ -766,15 +767,15 @@ func TestWorkLadderRecyclesAnUnclaimedTrigger(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.trigger = b.ID
-	c.env.Cfg.Agents[0].Nudge = "configured claim nudge"
+	c.env.Cfg.Agents[0].Nudge = "Check for merge-ready beads and merge them to main."
 	c.setRow(map[string]string{beadmeta.TriggerBeadIDMetadataKey: b.ID})
 	c.run(25*time.Minute, 30*time.Second, nil)
 	if len(c.nudgedAt) != 4 || len(c.posted) != 1 {
 		t.Fatalf("nudges %v, posted %+v; want three, then a recycle with the fourth", c.nudgedAt, c.posted)
 	}
 	for _, call := range c.sp.Calls {
-		if call.Method == "Nudge" && call.Message != "configured claim nudge" {
-			t.Fatalf("trigger nudge %q, want the configured one", call.Message)
+		if call.Method == "Nudge" && call.Message != defaultPoolClaimNudge {
+			t.Fatalf("trigger nudge %q, want the built-in %q", call.Message, defaultPoolClaimNudge)
 		}
 	}
 	// The never-claimed trigger is escalated once, with the second nudge
@@ -1095,6 +1096,29 @@ func TestWorkLadderSeeds(t *testing.T) {
 	}
 }
 
+// ladderNudgeText is pure over the nudge: every kind's text is built in, and
+// no config can change it (#9196 option a).
+func TestLadderNudgeText(t *testing.T) {
+	const bead = "ga-1"
+	for _, tc := range []struct {
+		name string
+		n    workladder.Nudge
+		want string
+	}{
+		{"a trigger", workladder.Nudge{Kind: workladder.KindTrigger, Rung: workladder.RungAssigned}, defaultPoolClaimNudge},
+		{"a continuation", workladder.Nudge{Kind: workladder.KindContinuation, Rung: workladder.RungAssigned}, ladderClaimedNudge},
+		{"an unstarted claim", workladder.Nudge{Kind: workladder.KindClaim, Rung: workladder.RungClaimed}, ladderClaimedNudge},
+		{"a started claim", workladder.Nudge{Kind: workladder.KindClaim, Rung: workladder.RungStarted, Key: workladder.ClaimKey{Bead: bead}}, fmt.Sprintf(defaultHeldClaimNudge, bead)},
+		{"an escalated claim", workladder.Nudge{Kind: workladder.KindClaim, Rung: workladder.RungEscalated, Key: workladder.ClaimKey{Bead: bead}}, fmt.Sprintf(defaultHeldClaimNudge, bead)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ladderNudgeText(tc.n); got != tc.want {
+				t.Fatalf("ladderNudgeText(%+v) = %q, want %q", tc.n, got, tc.want)
+			}
+		})
+	}
+}
+
 // The started text is built in: a configured nudge never replaces it.
 func TestWorkLadderStartedTextIsBuiltIn(t *testing.T) {
 	c := newLadderCity(t)
@@ -1103,7 +1127,7 @@ func TestWorkLadderStartedTextIsBuiltIn(t *testing.T) {
 	c.setRow(map[string]string{beadmeta.CurrentClaimBeadIDMetadataKey: id})
 	c.run(5*time.Minute, 30*time.Second, nil)
 	for _, call := range c.sp.Calls {
-		if call.Method == "Nudge" && call.Message != fmt.Sprintf(ladderStartedNudge, id) {
+		if call.Method == "Nudge" && call.Message != fmt.Sprintf(defaultHeldClaimNudge, id) {
 			t.Fatalf("started nudge %q, want the built-in text", call.Message)
 		}
 	}
@@ -1687,7 +1711,7 @@ func TestWorkLadderRedrivesAnAnswerWhoseTurnDied(t *testing.T) {
 			last = call
 		}
 	}
-	if want := fmt.Sprintf(ladderStartedNudge, id); last.Message != want {
+	if want := fmt.Sprintf(defaultHeldClaimNudge, id); last.Message != want {
 		t.Fatalf("nudge text %q, want the started text %q", last.Message, want)
 	}
 	if len(c.posted) != 0 || len(c.events(events.WorkReleased)) != 0 || len(escalations(c)) != 0 {
@@ -2104,7 +2128,8 @@ func TestLadderLeavesNonPoolNamedSessionsAlone(t *testing.T) {
 }
 
 // End to end: the ladder nudges a collapsed singleton seat's unclaimed
-// trigger with the agent's claim nudge.
+// trigger with the built-in pool claim line, whatever nudge the agent
+// configures.
 func TestWorkLadderNudgesACollapsedSingletonSeat(t *testing.T) {
 	cfg := collapsedSingletonCfg()
 	sessions := beads.NewMemStore()
@@ -2141,8 +2166,8 @@ func TestWorkLadderNudgesACollapsedSingletonSeat(t *testing.T) {
 		t.Fatalf("Nudge calls on collapsed seat %q = 0, want the ladder to nudge its unclaimed trigger", name)
 	}
 	for _, call := range sp.Calls {
-		if call.Method == "Nudge" && call.Message != "configured claim nudge" {
-			t.Fatalf("nudge %q, want the configured claim nudge", call.Message)
+		if call.Method == "Nudge" && call.Message != defaultPoolClaimNudge {
+			t.Fatalf("nudge %q, want the built-in pool claim line %q", call.Message, defaultPoolClaimNudge)
 		}
 	}
 }

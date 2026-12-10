@@ -107,10 +107,10 @@ func buildWarmClaimTriggerProbe(cfg *config.City, resolve warmClaimTriggerResolv
 }
 
 // warmBindClaimText is the claim instruction a warm reuse reminds slot s
-// with: its template's configured nudge, else the pool default, the text the
-// claim backstop sends later (stalledPoolClaimNudgeFor). A template that
-// suppresses its startup prompt (the deterministic control dispatcher) gets
-// none, as at cold start.
+// with: the pool claim line, the text the claim backstop sends later
+// (stalledPoolClaimNudgeFor), or none when its template names no configured
+// agent or suppresses its startup prompt (the deterministic control
+// dispatcher), as at cold start.
 func warmBindClaimText(cfg *config.City, s beads.Bead) string {
 	if suppressStartupPromptForAgent(findAgentByTemplate(cfg, normalizedSessionTemplate(s, cfg))) {
 		return ""

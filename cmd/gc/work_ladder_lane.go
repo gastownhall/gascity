@@ -57,12 +57,11 @@ import (
 // and the planner's writes to the same row.
 const workLadderCommitAttempts = 4
 
-// The nudge texts (§6.6). A started claim's is built in and never names
-// --drain-ack, whatever the pack configures.
-const (
-	ladderClaimedNudge = "Run gc hook --claim --json now; it returns the work assigned to you. Execute it."
-	ladderStartedNudge = "You hold %s and its step has started. Continue it now (run gc hook --claim --json to re-read your assignment). If you are waiting on something, say what, then stop."
-)
+// ladderClaimedNudge is the ladder's claim line (§6.6), a continuation's and
+// an unstarted claim's text. It names gc as the agent's shell invokes it
+// (runtime.GCCommandName). A started claim's text is defaultHeldClaimNudge,
+// which never names --drain-ack.
+const ladderClaimedNudge = "Run " + runtime.GCCommandName + " hook --claim --json now; it returns the work assigned to you. Execute it."
 
 // decideWorkLadder is one seat's ladder decision under OD7's policy. It is
 // pure (WL7): the v2purity analyzer holds it, and workladder.Decide under it,
@@ -956,7 +955,7 @@ func recycleReason(r workladder.Recycle) string {
 // as the conversation lane acks it: a provider that refuses the turn at once
 // is one cause, and that refusal answers this nudge.
 func (p *ladderPass) nudge(row beads.Bead, n workladder.Nudge, gen int64) {
-	text := p.nudgeText(row, n)
+	text := ladderNudgeText(n)
 	fields := workLadderEventFields{Kind: n.Kind.String(), Rung: n.Rung.String(), Attempt: n.Attempt, Paused: n.Paused}
 	// The delivery's time is its attempt's start, read before the call: a
 	// delivery returns only once the runtime confirms the submit (a tmux
@@ -1000,16 +999,16 @@ func ladderDeliver(sp runtime.Provider, name, text string) error {
 	return sp.Nudge(name, runtime.TextContent(text))
 }
 
-// nudgeText is n's text (§6.6): a trigger's is the agent's configured nudge
-// or the pool default; a continuation's and an unstarted claim's the
-// configured nudge or the claim line; a started claim's is built in.
-func (p *ladderPass) nudgeText(row beads.Bead, n workladder.Nudge) string {
-	configured := strings.TrimSpace(claimNudgeFor(p.cfg, row))
+// ladderNudgeText is n's text (§6.6), built in for every kind: a trigger's
+// is the pool claim line; a continuation's and an unstarted claim's the
+// claim line; a started claim's (an escalated claim's too) is the held-claim
+// line naming its bead. The agent's configured nudge is startup text; the
+// ladder never resends it (#9196 option a), which the signature shows: no
+// cfg, no row.
+func ladderNudgeText(n workladder.Nudge) string {
 	switch {
 	case n.Kind == workladder.KindClaim && n.Rung >= workladder.RungStarted:
-		return fmt.Sprintf(ladderStartedNudge, n.Key.Bead)
-	case configured != "":
-		return configured
+		return fmt.Sprintf(defaultHeldClaimNudge, n.Key.Bead)
 	case n.Kind == workladder.KindTrigger:
 		return defaultPoolClaimNudge
 	default:
