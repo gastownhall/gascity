@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
+	"github.com/gastownhall/gascity/internal/config"
 )
 
 // bdBootstrapGateRun is one drive of initAndHookDirResolvingDatabase's
@@ -34,6 +35,11 @@ type bdBootstrapGateRun struct {
 	// preExistingWitness seeds <scope>/.beads/.local_version before init,
 	// the shape of a scope whose witness predates the bootstrap.
 	preExistingWitness bool
+	// extraCityTOML is written as the city's city.toml before init (a
+	// [workspace.env] BD_BIN pin); inheritedBDBin replaces the BD_BIN the
+	// run inherits from the test process's environment.
+	extraCityTOML  string
+	inheritedBDBin string
 
 	// bdPath is the stub bd the driver puts first on PATH; the resolver's
 	// answer and the refusal's version line come from it.
@@ -49,8 +55,9 @@ type bdBootstrapGateRun struct {
 	dropCalls    []string
 	hookSurvived bool
 	// witnessExistsAfter reports whether <scope>/.beads/.local_version
-	// exists once init has returned.
+	// exists once init has returned; city is the fixture's city directory.
 	witnessExistsAfter bool
+	city               string
 }
 
 // driveBdBootstrapGateInit builds a gc-managed bd-contract city scope whose
@@ -83,8 +90,14 @@ func driveBdBootstrapGateInit(t *testing.T, configure func(r *bdBootstrapGateRun
 	}
 
 	run.bdPath = scopeBdStubOnPATH(t)
-	t.Setenv("BD_BIN", "")
+	t.Setenv("BD_BIN", run.inheritedBDBin)
 	city := setupBdContractCityForTest(t)
+	run.city = city
+	if run.extraCityTOML != "" {
+		if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte(run.extraCityTOML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// The provider op runs a stub script whose base name matches the bd
 	// contract's, and the canonical finalizer (which opens the store) is
 	// stubbed: neither needs the Dolt server the gate reasons about.
@@ -361,5 +374,84 @@ func TestBootstrapSchemaGateRollsBackOnlyAnEmptyDatabaseItCreated(t *testing.T) 
 		if !run.witnessExistsAfter {
 			t.Error("a witness that predates the init was removed; only the witness this init wrote goes")
 		}
+	})
+}
+
+// writePinnedBdStub writes an executable bd stub that answers `version`,
+// for a pin an operator declares.
+func writePinnedBdStub(t *testing.T) string {
+	t.Helper()
+	pin := filepath.Join(t.TempDir(), "pinned-bd")
+	const body = "#!/bin/sh\nif [ \"$1\" = version ]; then printf '%s\\n' 'bd version 1.3.4 (gc test stub)'; fi\nexit 0\n"
+	if err := os.WriteFile(pin, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return pin
+}
+
+// TestBootstrapSchemaGateHonorsExplicitPin pins AC-4 of #5348: a pin is an
+// operator's explicit choice, so a bootstrap it watches land ahead of the
+// linked schema completes as today — no refusal, no drop — and the existing
+// bd-schema notice carries the gap, naming the pinned bd.
+func TestBootstrapSchemaGateHonorsExplicitPin(t *testing.T) {
+	assertPinnedBootstrapProceeds := func(t *testing.T, run *bdBootstrapGateRun) {
+		t.Helper()
+		if run.err != nil {
+			t.Fatalf("initAndHookDir error = %v, want nil: a pinned bd's bootstrap is the operator's choice", run.err)
+		}
+		if run.readCalls != 0 {
+			t.Errorf("the gate read the schema %d times of a pinned bootstrap; a pin owns the outcome", run.readCalls)
+		}
+		if len(run.dropCalls) != 0 {
+			t.Errorf("drop calls = %v, want none for a pinned bootstrap", run.dropCalls)
+		}
+	}
+	assertNoticeNamesPin := func(t *testing.T, city string) {
+		t.Helper()
+		origDeps := liveBdSchemaDeps
+		t.Cleanup(func() { liveBdSchemaDeps = origDeps })
+		deps := liveBdSchemaDeps
+		deps.read = func(_ string, scope bdSchemaScope) (bdSchemaGap, bool, error) {
+			gap, found := gateAheadGap(67, 26)
+			gap.scope = scope
+			return gap, found, nil
+		}
+		liveBdSchemaDeps = deps
+		notices := bdSchemaNotices(city, &config.City{})
+		if len(notices) != 1 {
+			t.Fatalf("bd-schema notices = %v, want the pinned bootstrap's gap carried by the existing notice", notices)
+		}
+		if msg := notices[0]; !strings.Contains(msg, "v67/26") || !strings.Contains(msg, "bd version 1.3.4 (gc test stub)") {
+			t.Errorf("notice %q does not carry the gap's cursors and the pinned bd's version line", msg)
+		}
+	}
+
+	t.Run("workspace.env BD_BIN pin", func(t *testing.T) {
+		pin := writePinnedBdStub(t)
+		run := driveBdBootstrapGateInit(t, func(r *bdBootstrapGateRun) {
+			r.extraCityTOML = "[workspace]\nname = \"pin-city\"\n\n[workspace.env]\nBD_BIN = \"" + pin + "\"\n"
+			r.listSnapshot = func(int) ([]string, error) {
+				return []string{"other"}, nil
+			}
+			r.gap, r.gapFound = gateAheadGap(67, 26)
+		})
+		assertPinnedBootstrapProceeds(t, run)
+		assertNoticeNamesPin(t, run.city)
+	})
+	t.Run("inherited absolute BD_BIN", func(t *testing.T) {
+		pin := writePinnedBdStub(t)
+		run := driveBdBootstrapGateInit(t, func(r *bdBootstrapGateRun) {
+			// A bootstrap runs after gc init has written city.toml; the pin
+			// it honors is the absolute BD_BIN inherited by the process, not
+			// anything declared in the file.
+			r.extraCityTOML = "[workspace]\nname = \"ambient-city\"\n"
+			r.inheritedBDBin = pin
+			r.listSnapshot = func(int) ([]string, error) {
+				return []string{"other"}, nil
+			}
+			r.gap, r.gapFound = gateAheadGap(67, 26)
+		})
+		assertPinnedBootstrapProceeds(t, run)
+		assertNoticeNamesPin(t, run.city)
 	})
 }
