@@ -455,7 +455,8 @@ func TestGatherReadsOperatorSuspendOnlyInsideGrace(t *testing.T) {
 // TestDrainBeginsUnderHoldOrQuarantineAsLegacy (owner ruling: an unexpired
 // hold or quarantine is not operator-dormant, D1 rule 2). Kills a begin
 // withheld where legacy drains: a live quarantined row the allocation
-// sleeps, and an orphaned row under a hold.
+// sleeps, and a non-pool orphaned row under a hold (a heartbeat-held pool
+// orphan is kept: TestHeartbeatHoldKeepsPoolOrphanAsLegacy).
 func TestDrainBeginsUnderHoldOrQuarantineAsLegacy(t *testing.T) {
 	quarantined := []string{"quarantined_until", rowAt(time.Minute), "sleep_reason", "quarantine"}
 	for _, c := range []struct {
@@ -764,5 +765,31 @@ func TestFloorAckOverATokenlessCorpseIsSignaled(t *testing.T) {
 				t.Fatalf("decideRow = (%q, %q) %v, want reason %q", it.Kind, it.Reason, it.Patch, c.want)
 			}
 		})
+	}
+}
+
+// heartbeatPoolSeat is gc-1 as a pool seat an agent heartbeat holds
+// (held_until 45m ahead, no sleep_intent), woken past INC-003's grace.
+var heartbeatPoolSeat = []string{poolManagedMetadataKey, "true", "pool_slot", "1", "held_until", rowAt(45 * time.Minute), "last_woke_at", rowAt(-time.Hour)}
+
+// heartbeatPoolConfig is the city that configures gc-1's template "worker"
+// as an unsuspended pool agent.
+func heartbeatPoolConfig(w *World) {
+	w.Env = &reconcileEnv{Cfg: &config.City{Agents: []config.Agent{{Name: "worker", MaxActiveSessions: intPtr(4)}}}}
+}
+
+// TestHeartbeatHoldKeepsPoolOrphanAsLegacy (#6173). Kills a heartbeat-held
+// pool seat that v2 drains as orphaned where legacy keeps it: with no stop
+// request the begin is withheld until held_until, and a requested orphaned
+// stop is canceled.
+func TestHeartbeatHoldKeepsPoolOrphanAsLegacy(t *testing.T) {
+	it, next := decideDrain(t, heartbeatPoolSeat, undesired(drainOrphaned), heartbeatPoolConfig)
+	if it.Kind != "" || it.Reason != decideDrainHeartbeatKept || len(it.Patch) != 0 || !next.Equal(gatherNow.Add(45*time.Minute)) {
+		t.Fatalf("no request: %+v next %v, want %s with no patch and a requeue at held_until", it, next, decideDrainHeartbeatKept)
+	}
+	requested := append(slices.Clone(heartbeatPoolSeat), intentAt(drainOrphaned, "3")...)
+	it, _ = decideDrain(t, requested, undesired(drainOrphaned), heartbeatPoolConfig)
+	if it.Kind != intentDrainCancel || it.Reason != decideDrainCancel+drainOrphaned {
+		t.Fatalf("requested orphaned stop: %+v, want %s %s", it, intentDrainCancel, decideDrainCancel+drainOrphaned)
 	}
 }
