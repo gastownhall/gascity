@@ -300,6 +300,12 @@ schema declares:
 | Data only the direct read has | `gc session list` prints `command`, `session_key` and the `resume_*` fields only on the direct read; the API never sends them. Set `GC_NO_API=1` if a script needs them. For a local city, `--state closed` and `--state all` always use the direct read, so they carry these fields and no `running` or `_cache_age_s`. |
 | Keys you don't recognize | Ignore them. New optional keys can appear without a `schema_version` bump. |
 
+`gc session list` also prints `liveness` on every route — `running`,
+`not_running` or `unobserved` for a session recorded active whose runtime was
+checked, absent otherwise — so a fail-closed consumer can tell an observed stop
+(`not_running`) from an unobservable one (`unobserved`) without depending on
+the API-only `running`, which is false either way.
+
 A few values can still differ between the routes for the same city state:
 
 - `gc session list`: for a session that recorded no provider, the API route

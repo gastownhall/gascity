@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading Notes
 
+- **`gc session list` rows now carry `liveness`.** A session recorded active
+  whose runtime was checked reports `running`, `not_running` (an observed
+  absence) or `unobserved` (the provider could not tell, so the row's
+  `state` downgrade is a guess). An absent key means the runtime was not
+  checked — never `not_running`. A fail-closed consumer reads `liveness`,
+  not `state` or `running`: `running` is also false when the runtime is
+  merely unobservable. Both CLI routes print the field, the API's
+  `GET /sessions` and `GET /session/{id}` send it, and the table form adds a
+  note on stderr naming sessions whose runtime could not be observed
+  (#5762).
+
 - **gc no longer migrates an existing bd database's schema; an operator
   does.** `bd migrate schema` is bd's consent to a one-way schema change for
   every client of a database (gastownhall/beads#5920 on a shared server,

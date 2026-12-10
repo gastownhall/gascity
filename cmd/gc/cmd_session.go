@@ -810,6 +810,15 @@ attached and closed. A closed session has state "closed" and closed true.
 last_active is "" for a session that has not been active. Timestamps are
 RFC 3339 in UTC.
 
+A session recorded active whose runtime was checked carries liveness on
+every route: running (the provider vouches for the runtime), not_running
+(an observed absence) or unobserved (the provider could not tell). An
+absent key means the runtime was not checked — never not_running. When
+liveness is unobserved the row's state is a guess: read liveness, not
+state or running, to tell an observed stop from an unobservable one. The
+table prints the same warning as a note on stderr naming the sessions
+whose runtime could not be observed.
+
 When the city's API serves the read (a supervisor-hosted city, a standalone
 controller's [api] port, or a remote target such as --city-url), the
 document also carries _cache_age_s, and each row carries running (the
