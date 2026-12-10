@@ -727,7 +727,8 @@ func TestHeartbeatHoldKeepsUndesiredPoolSeatTraced(t *testing.T) {
 }
 
 // TestHeartbeatHoldKeepsUndesiredPoolSeatUntilHoldEnds: the hold keeps the
-// undesired seat past defaultDrainTimeout.
+// undesired seat past defaultDrainTimeout, and once it lapses unrenewed the
+// seat drains as orphaned.
 func TestHeartbeatHoldKeepsUndesiredPoolSeatUntilHoldEnds(t *testing.T) {
 	f := newOwnershipFixture(t)
 	f.ageBeyondWakeGrace()
@@ -746,6 +747,12 @@ func TestHeartbeatHoldKeepsUndesiredPoolSeatUntilHoldEnds(t *testing.T) {
 	}
 	if ack, _ := f.env.sp.GetMeta(ownershipWorkerName, "GC_DRAIN_ACK"); ack != "" {
 		t.Fatalf("GC_DRAIN_ACK = %q under the heartbeat hold, want unset", ack)
+	}
+	// The hold lapses unrenewed: the still-undesired seat drains as orphaned.
+	f.env.clk.Time = f.env.clk.Now().Add(heartbeatHoldFor)
+	tick()
+	if _, why := f.stopObservation(t); why != "drain:orphaned" {
+		t.Fatalf("after the hold lapsed: stop observation = %q, want drain:orphaned; stdout:\n%s", why, f.env.stdout.String())
 	}
 }
 

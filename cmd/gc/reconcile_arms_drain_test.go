@@ -849,3 +849,33 @@ func TestHeartbeatHoldScopeExclusionsDrainAsToday(t *testing.T) {
 		})
 	}
 }
+
+// TestHeartbeatHoldLapseBeginsOrphanedDrain (#6173). Kills a keep that
+// outlives its hold: at held_until with no renewal the kept seat's next
+// decide begins its orphaned drain.
+func TestHeartbeatHoldLapseBeginsOrphanedDrain(t *testing.T) {
+	_, next := decideDrain(t, heartbeatPoolSeat, undesired(drainOrphaned), heartbeatPoolConfig)
+	it, _ := decideDrain(t, heartbeatPoolSeat, undesired(drainOrphaned), heartbeatPoolConfig, func(w *World) { w.Now = next })
+	if it.Kind != intentDrainBegin || it.Reason != decideDrainBegin+drainOrphaned {
+		t.Fatalf("at the kept requeue %v: %+v, want the orphaned begin", next, it)
+	}
+}
+
+// TestHeartbeatHoldPoolOrphanLapsedHoldBegins (#6173): once the hold lapses
+// with no renewal, the keep is gone. A6's timer-heal clears the stale
+// held_until on the next decide, and the healed row takes the orphaned begin
+// it always took.
+func TestHeartbeatHoldPoolOrphanLapsedHoldBegins(t *testing.T) {
+	held := slices.Index(heartbeatPoolSeat, "held_until")
+	lapsed := slices.Clone(heartbeatPoolSeat)
+	lapsed[held+1] = rowAt(-time.Minute)
+	it, _ := decideDrain(t, lapsed, undesired(drainOrphaned), heartbeatPoolConfig)
+	if it.Kind != intentRowHeal || it.Reason != decideTimerHeal {
+		t.Fatalf("lapsed hold: %+v, want the timer-heal that clears it (no keep)", it)
+	}
+	healed := slices.Delete(slices.Clone(heartbeatPoolSeat), held, held+2)
+	it, _ = decideDrain(t, healed, undesired(drainOrphaned), heartbeatPoolConfig)
+	if it.Kind != intentDrainBegin || it.Reason != decideDrainBegin+drainOrphaned {
+		t.Fatalf("healed row after the lapse: %+v, want the orphaned begin", it)
+	}
+}
