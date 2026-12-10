@@ -9119,3 +9119,111 @@ func TestHandleSessionListActiveBeadSkipsSuspendedRig(t *testing.T) {
 		t.Fatalf("session %s not listed in %+v", info.ID, resp.Items)
 	}
 }
+
+// partlyObservableRuntime is a runtime that cannot observe the sessions named
+// in blind (as unobservableRuntime cannot observe any) and reads every other
+// session from its fake: its error-aware liveness read reports an absent
+// session not running with a nil error.
+type partlyObservableRuntime struct {
+	runtime.FullFake
+	blind map[string]bool
+}
+
+func (p partlyObservableRuntime) IsRunning(name string) bool {
+	return !p.blind[name] && p.FullFake.IsRunning(name)
+}
+
+func (p partlyObservableRuntime) ObserveLivenessWithError(name string, _ []string) (runtime.Liveness, error) {
+	if p.blind[name] {
+		return runtime.Liveness{}, fmt.Errorf("reading session %s's snapshot: %w", name, runtime.ErrRuntimeUnavailable)
+	}
+	running := p.FullFake.IsRunning(name)
+	return runtime.Liveness{Running: running, Alive: running}, nil
+}
+
+// TestSessionListReportsUnobservedRuntime pins the liveness key of #5762: an
+// active session whose runtime cannot be observed, one whose runtime is
+// absent, a running one and one recorded asleep read unobserved, not_running,
+// running and no key, on both the list and the get, while running keeps its
+// two-valued probe and the listing stays complete.
+func TestSessionListReportsUnobservedRuntime(t *testing.T) {
+	fs := newSessionFakeState(t)
+	blind := createTestSession(t, fs.cityBeadStore, fs.sp, "Blind")
+	absent := createTestSession(t, fs.cityBeadStore, fs.sp, "Absent")
+	running := createTestSession(t, fs.cityBeadStore, fs.sp, "Running")
+	asleep := createTestSession(t, fs.cityBeadStore, fs.sp, "Asleep")
+	for _, info := range []session.Info{absent, asleep} {
+		if err := fs.sp.Stop(info.SessionName); err != nil {
+			t.Fatalf("stop %s: %v", info.SessionName, err)
+		}
+	}
+	if err := fs.cityBeadStore.SetMetadata(asleep.ID, "state", string(session.StateAsleep)); err != nil {
+		t.Fatalf("record %s asleep: %v", asleep.ID, err)
+	}
+	fs.sessionProvider = partlyObservableRuntime{FullFake: runtime.FullFake{Fake: fs.sp}, blind: map[string]bool{blind.SessionName: true}}
+	h := newTestCityHandlerWith(t, fs, New(fs))
+
+	type want struct {
+		liveness string // "" means the key is absent
+		running  bool
+	}
+	wants := map[string]want{
+		blind.ID:   {liveness: "unobserved"},
+		absent.ID:  {liveness: "not_running"},
+		running.ID: {liveness: "running", running: true},
+		asleep.ID:  {},
+	}
+	check := func(route string, row map[string]any) {
+		t.Helper()
+		id, _ := row["id"].(string)
+		w, ok := wants[id]
+		if !ok {
+			t.Fatalf("%s: unexpected session %q", route, id)
+		}
+		got, present := row["liveness"]
+		switch {
+		case w.liveness == "" && present:
+			t.Errorf("%s %s: liveness = %v, want no key", route, id, got)
+		case w.liveness != "" && got != w.liveness:
+			t.Errorf("%s %s: liveness = %v (present %v), want %q", route, id, got, present, w.liveness)
+		}
+		if row["running"] != w.running {
+			t.Errorf("%s %s: running = %v, want %v", route, id, row["running"], w.running)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", cityURL(fs, "/sessions"), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	var list struct {
+		Items   []map[string]any `json:"items"`
+		Partial bool             `json:"partial"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if list.Partial {
+		t.Errorf("list partial = true, want false: an unobserved runtime is not a listing failure")
+	}
+	if len(list.Items) != len(wants) {
+		t.Fatalf("list returned %d sessions, want %d", len(list.Items), len(wants))
+	}
+	for _, row := range list.Items {
+		check("list", row)
+	}
+
+	for id := range wants {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", cityURL(fs, "/session/")+id, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("get %s status = %d, body %s", id, rec.Code, rec.Body.String())
+		}
+		var row map[string]any
+		if err := json.NewDecoder(rec.Body).Decode(&row); err != nil {
+			t.Fatalf("decode get %s: %v", id, err)
+		}
+		check("get", row)
+	}
+}
