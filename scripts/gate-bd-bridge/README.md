@@ -187,6 +187,33 @@ The wire is not the only witness. On a bd 1.4 proxied or split city,
 requires a live endpoint with `control_proto: 1` and no `probe` field (WI-3).
 The bd 1.3.4 proxied controls record the endpoint without judging it.
 
+## Doctor's cold-start order check
+
+Every "doctor is clean" step (`run-cell.sh doctor_clean`) goes through
+`lib.sh doctor_with_order_retry`. gc doctor's `order-firing-current` check
+goes blocking when an order that has never fired is overdue by 1.5x its
+interval. Right after `gc start` the supervisor has not ticked every order
+yet. In direct mode (bd serves its own Dolt) a tick is slow, so the check is
+red in short windows, seen at about 45s to 115s after start, and then clears.
+This is a pre-existing false positive. v1.5.1 behaves the same way.
+
+When doctor exits 1 and `doctor_retry.py classify` finds that
+`order-firing-current` is the only blocking failure, the gate does this:
+
+1. Records the attempt as `gc-doctor-<suffix>-stale-order-<n>`
+   (`info`/`observe`) and keeps its log.
+2. Waits `GATE_DOCTOR_RETRY_PAUSE` seconds and runs the full doctor again.
+
+`gc-doctor-<suffix>` is judged on the last run. These cases fail the step:
+
+- Any other blocking failure, including one next to a stale order.
+- A report whose `blocking_failed` count disagrees with its results.
+- Any exit code other than 0 or 1.
+- `order-firing-current` still stale when the next pause would pass
+  `GATE_DOCTOR_RETRY_BUDGET` seconds after the first attempt.
+
+`test_doctor_retry.py` replays real doctor logs from `testdata/doctor`.
+
 ## Advisory cells
 
 An advisory cell never blocks the gate. Its matrix entry carries
@@ -226,6 +253,9 @@ These are workflow inputs on `bd-bridge-gate.yml`, or env vars for
   no remote, so the default is empty.
 - `GATE_SUPERVISOR_WAIT`: how long c-upgrade waits for the supervisor's first
   re-check, in seconds. The default is 150.
+- `GATE_DOCTOR_RETRY_PAUSE`, `GATE_DOCTOR_RETRY_BUDGET`: the pause between
+  doctor runs and the total budget, in seconds, for the cold-start
+  `order-firing-current` retry (see above). The defaults are 20 and 240.
 
 Harness self-test, which needs nothing but python3 and bash. It reads files
 outside this directory (gc's pinned refusal line in

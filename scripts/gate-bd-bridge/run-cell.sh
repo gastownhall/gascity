@@ -320,8 +320,10 @@ observe_readers() {
     bash -c "! grep -Eil 'forward.drift|CheckForwardDrift|panic:' '$GATE_OUT'/logs/*-$sfx.log 2>/dev/null | grep -q ."
 }
 
+# doctor_clean SUFFIX KIND: gc doctor exits 0, allowing for its cold-start
+# order-firing-current false positive (lib.sh doctor_with_order_retry).
 doctor_clean() { # SUFFIX KIND
-  expect_ok "gc-doctor-$1" "$2" gcity doctor --json --check-timeout 120s
+  doctor_with_order_retry "gc-doctor-$1" "$2" gcity doctor --json --check-timeout 120s
   DOCTOR_LOG="$STEP_LOG"
 }
 

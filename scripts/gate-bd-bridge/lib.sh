@@ -177,6 +177,53 @@ check() {
   fi
 }
 
+# doctor_with_order_retry NAME KIND CMD... : run a `gc doctor --json` CMD and
+# judge it like expect_ok, except for gc doctor's cold-start false positive:
+# order-firing-current goes blocking when an order that never fired is 1.5x
+# its interval overdue, and right after gc start (slow ticks in direct mode)
+# it is red in short windows that clear on their own (identical in v1.5.1).
+# When CMD exits 1 and that check is the ONLY blocking failure
+# (doctor_retry.py classify), the attempt is recorded as info (its log is
+# kept), and after GATE_DOCTOR_RETRY_PAUSE seconds the full doctor runs again,
+# within GATE_DOCTOR_RETRY_BUDGET seconds of the first attempt. NAME is
+# judged on the last run: any other blocking failure, or order-firing-current
+# still stale when the budget runs out, fails it. Sets STEP_LOG to the last
+# run's log.
+doctor_with_order_retry() {
+  local name="$1" kind="$2"
+  shift 2
+  local pause="${GATE_DOCTOR_RETRY_PAUSE:-20}" budget="${GATE_DOCTOR_RETRY_BUDGET:-240}"
+  local start="$SECONDS" attempt=1 verdict verdict_rc
+  while :; do
+    run_step "$name" "$@"
+    if [[ "$STEP_RC" -eq 0 ]]; then
+      local detail="exit 0"
+      ((attempt == 1)) || detail="exit 0 on attempt $attempt, $((SECONDS - start))s after the first"
+      record "$name" pass "$kind" "$detail" "$STEP_LOG"
+      return 0
+    fi
+    verdict_rc=0
+    if [[ "$STEP_RC" -eq 1 ]]; then
+      verdict="$(python3 "$GATE_LIB_DIR/doctor_retry.py" classify --log "$STEP_LOG" 2>&1)" || verdict_rc=$?
+    fi
+    if [[ "$verdict_rc" -eq 3 ]] && ((SECONDS - start + pause < budget)); then
+      record "$name-stale-order-$attempt" info observe \
+        "attempt $attempt: $verdict; re-running doctor in ${pause}s" "$STEP_LOG"
+      sleep "$pause"
+      attempt=$((attempt + 1))
+      continue
+    fi
+    local why=""
+    if [[ "$verdict_rc" -eq 3 ]]; then
+      why="order-firing-current still stale after $attempt attempt(s) in $((SECONDS - start))s (budget ${budget}s): "
+    elif [[ "$STEP_RC" -eq 1 ]]; then
+      why="$verdict: "
+    fi
+    record "$name" fail "$kind" "exit $STEP_RC (attempt $attempt): $why$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+    return 0
+  done
+}
+
 tail_excerpt() {
   tail -n 12 "$1" | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-600
 }
