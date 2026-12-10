@@ -2882,3 +2882,197 @@ func TestSpawnNextAttemptPinsAffineAttemptToRootHolderAcrossRootRoutes(t *testin
 		})
 	}
 }
+
+// rootGetFailStore fails every Get of failID with err.
+type rootGetFailStore struct {
+	beads.Store
+	failID string
+	err    error
+}
+
+func (s *rootGetFailStore) Get(id string) (beads.Bead, error) {
+	if id == s.failID {
+		return beads.Bead{}, s.err
+	}
+	return s.Store.Get(id)
+}
+
+// traceRecorder collects ProcessOptions.Tracef lines.
+type traceRecorder struct{ lines []string }
+
+func (r *traceRecorder) tracef(format string, args ...any) {
+	r.lines = append(r.lines, fmt.Sprintf(format, args...))
+}
+
+func (r *traceRecorder) find(substrs ...string) string {
+	for _, line := range r.lines {
+		matched := true
+		for _, s := range substrs {
+			if !strings.Contains(line, s) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return line
+		}
+	}
+	return ""
+}
+
+// AC-2: an optional holder lookup that finds no held root, or fails, leaves
+// the attempt unassigned without failing the mint; a failed lookup is traced
+// with the control, the root and the error.
+func TestSpawnNextAttemptRootHolderLookupFallsBack(t *testing.T) {
+	t.Parallel()
+
+	lookupErr := errors.New("store offline")
+	for _, tc := range []struct {
+		name        string
+		rootStatus  string
+		failRootGet bool
+		controlMeta func(rootID string) map[string]string
+		wantTrace   func(controlID, rootID string) []string
+	}{
+		{
+			name:        "root read error",
+			rootStatus:  "in_progress",
+			failRootGet: true,
+			wantTrace: func(controlID, rootID string) []string {
+				return []string{"control=" + controlID, "root=" + rootID, lookupErr.Error()}
+			},
+		},
+		{
+			name:       "root missing",
+			rootStatus: "in_progress",
+			controlMeta: func(string) map[string]string {
+				return map[string]string{"gc.root_bead_id": "gc-missing-root"}
+			},
+			wantTrace: func(controlID, _ string) []string {
+				return []string{"control=" + controlID, "root=gc-missing-root", "err="}
+			},
+		},
+		{name: "closed root", rootStatus: "closed"},
+		{name: "open root", rootStatus: "open"},
+		{
+			name:       "self-rooted control",
+			rootStatus: "in_progress",
+			controlMeta: func(string) map[string]string {
+				return map[string]string{"gc.root_bead_id": ""}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cityPath := writeAffineRetryCity(t)
+			mem := beads.NewMemStore()
+			root := makeHeldRoot(t, mem, tc.rootStatus, "gc-wisp-holder", nil)
+			var extra map[string]string
+			if tc.controlMeta != nil {
+				extra = tc.controlMeta(root.ID)
+			}
+			control := makeAffineRetryControl(t, mem, root.ID, affineRetrySpec(), extra)
+			var store beads.Store = mem
+			if tc.failRootGet {
+				store = &rootGetFailStore{Store: mem, failID: root.ID, err: lookupErr}
+			}
+			traces := &traceRecorder{}
+
+			if err := spawnNextAttempt(t.Context(), beadstest.Graph(store), control, 2, ProcessOptions{
+				Work:     beadstest.Work(store),
+				CityPath: cityPath,
+				Tracef:   traces.tracef,
+			}); err != nil {
+				t.Fatalf("spawnNextAttempt: %v", err)
+			}
+			attempt2 := findAttemptByRef(t, mem, root.ID, "mol-test.review.attempt.2")
+			if attempt2.ID == "" {
+				t.Fatal("attempt 2 not created")
+			}
+			if attempt2.Assignee != "" {
+				t.Errorf("attempt 2 assignee = %q, want unassigned", attempt2.Assignee)
+			}
+			if tc.wantTrace == nil {
+				if line := traces.find("attempt-root-holder lookup-failed"); line != "" {
+					t.Errorf("unexpected lookup-failure trace %q", line)
+				}
+				return
+			}
+			want := append([]string{"attempt-root-holder lookup-failed"}, tc.wantTrace(control.ID, root.ID)...)
+			if traces.find(want...) == "" {
+				t.Errorf("no trace containing %q; traces:\n%s", want, strings.Join(traces.lines, "\n"))
+			}
+		})
+	}
+}
+
+// AC-2: the holder lookup resolves the container the way attachment does
+// (workflow_id before gc.root_bead_id) and takes the root from a matching
+// gate-root snapshot instead of reading it again.
+func TestSpawnNextAttemptRootHolderLookupResolvesContainer(t *testing.T) {
+	t.Parallel()
+
+	t.Run("workflow_id wins over gc.root_bead_id", func(t *testing.T) {
+		t.Parallel()
+		cityPath := writeAffineRetryCity(t)
+		store := beads.NewMemStore()
+		workflow := makeHeldRoot(t, store, "in_progress", "gc-workflow-holder", nil)
+		outer := makeHeldRoot(t, store, "in_progress", "gc-outer-holder", nil)
+		control := makeAffineRetryControl(t, store, outer.ID, affineRetrySpec(), map[string]string{"workflow_id": workflow.ID})
+
+		if err := spawnNextAttempt(t.Context(), beadstest.Graph(store), control, 2, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath}); err != nil {
+			t.Fatalf("spawnNextAttempt: %v", err)
+		}
+		attempt2 := findAttemptByRef(t, store, workflow.ID, "mol-test.review.attempt.2")
+		if attempt2.Assignee != "gc-workflow-holder" {
+			t.Errorf("attempt 2 assignee = %q, want the workflow_id root's holder gc-workflow-holder", attempt2.Assignee)
+		}
+	})
+
+	t.Run("matching gate root snapshot is used without a read", func(t *testing.T) {
+		t.Parallel()
+		cityPath := writeAffineRetryCity(t)
+		mem := beads.NewMemStore()
+		root := makeHeldRoot(t, mem, "in_progress", "gc-wisp-holder", nil)
+		control := makeAffineRetryControl(t, mem, root.ID, affineRetrySpec(), nil)
+		store := &rootGetFailStore{Store: mem, failID: root.ID, err: errors.New("root read not expected")}
+		traces := &traceRecorder{}
+
+		if err := spawnNextAttempt(t.Context(), beadstest.Graph(store), control, 2, ProcessOptions{
+			Work:     beadstest.Work(store),
+			CityPath: cityPath,
+			Tracef:   traces.tracef,
+			gateRoot: &root,
+		}); err != nil {
+			t.Fatalf("spawnNextAttempt: %v", err)
+		}
+		attempt2 := findAttemptByRef(t, mem, root.ID, "mol-test.review.attempt.2")
+		if attempt2.Assignee != "gc-wisp-holder" {
+			t.Errorf("attempt 2 assignee = %q, want gc-wisp-holder from the gate-root snapshot", attempt2.Assignee)
+		}
+		if line := traces.find("attempt-root-holder lookup-failed"); line != "" {
+			t.Errorf("holder lookup read the root despite a matching snapshot: %q", line)
+		}
+	})
+
+	t.Run("mismatched gate root snapshot is ignored", func(t *testing.T) {
+		t.Parallel()
+		cityPath := writeAffineRetryCity(t)
+		store := beads.NewMemStore()
+		root := makeHeldRoot(t, store, "in_progress", "gc-wisp-holder", nil)
+		other := beads.Bead{ID: "gc-other-root", Status: "in_progress", Assignee: "gc-stale-holder"}
+		control := makeAffineRetryControl(t, store, root.ID, affineRetrySpec(), nil)
+
+		if err := spawnNextAttempt(t.Context(), beadstest.Graph(store), control, 2, ProcessOptions{
+			Work:     beadstest.Work(store),
+			CityPath: cityPath,
+			gateRoot: &other,
+		}); err != nil {
+			t.Fatalf("spawnNextAttempt: %v", err)
+		}
+		attempt2 := findAttemptByRef(t, store, root.ID, "mol-test.review.attempt.2")
+		if attempt2.Assignee != "gc-wisp-holder" {
+			t.Errorf("attempt 2 assignee = %q, want gc-wisp-holder read from the store", attempt2.Assignee)
+		}
+	})
+}

@@ -934,7 +934,7 @@ func spawnNextAttempt(ctx context.Context, store beads.GraphStore, control beads
 		applyAttemptStepRoute(&recipe.Steps[i], target, routeCfg, opts.Sessions)
 	}
 
-	inheritRootHolderAssignee(store, control, recipe)
+	inheritRootHolderAssignee(store, control, recipe, opts)
 
 	epoch := 0
 	if raw := control.Metadata[beadmeta.ControlEpochMetadataKey]; raw != "" {
@@ -983,9 +983,11 @@ func spawnNextAttempt(ctx context.Context, store beads.GraphStore, control beads
 // holds its workflow root. A pool-routed attempt is minted with no assignee, so
 // between the closing step and the lane's next claim any other pool session can
 // take it. A held root (in_progress + assignee; the reconciler clears it when the
-// holder dies) names the live lane. Best effort: any read miss leaves the attempt
-// unassigned, i.e. the previous behavior.
-func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recipe *formula.Recipe) {
+// holder dies) names the live lane. The root is the container attachment nests
+// the attempt under (beadmeta.ResolveNestingRootID), taken from the matching
+// gate-root snapshot when ProcessControl already read it. Best effort: a failed
+// lookup is traced and, like an unheld root, leaves the attempt unassigned.
+func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recipe *formula.Recipe, opts ProcessOptions) {
 	lane := strings.TrimSpace(control.Metadata[beadmeta.ExecutionRoutedToMetadataKey])
 	var pinned []*formula.RecipeStep
 	for i := range recipe.Steps {
@@ -1007,21 +1009,35 @@ func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recip
 	if len(pinned) == 0 {
 		return
 	}
-	rootID := strings.TrimSpace(control.Metadata[beadmeta.RootBeadIDMetadataKey])
-	if rootID == "" {
+	rootID := beadmeta.ResolveNestingRootID(control.Metadata, control.ID)
+	if rootID == control.ID {
 		return
 	}
-	root, err := store.Get(rootID)
-	if err != nil || !strings.EqualFold(strings.TrimSpace(root.Status), "in_progress") {
+	root, err := rootHolderSnapshot(store, rootID, opts)
+	if err != nil {
+		opts.tracef("attempt-root-holder lookup-failed control=%s root=%s err=%v", control.ID, rootID, err)
 		return
 	}
-	holder := strings.TrimSpace(root.Assignee)
-	if holder == "" {
+	if !strings.EqualFold(strings.TrimSpace(root.Status), "in_progress") || strings.TrimSpace(root.Assignee) == "" {
 		return
 	}
 	for _, step := range pinned {
-		step.Assignee = holder
+		step.Assignee = root.Assignee
+		opts.tracef("attempt-root-holder pinned control=%s root=%s step=%s assignee=%s", control.ID, rootID, step.ID, root.Assignee)
 	}
+}
+
+// rootHolderSnapshot returns the workflow root rootID, reusing ProcessControl's
+// gate-root read for this invocation when it names the same bead.
+func rootHolderSnapshot(store beads.GraphStore, rootID string, opts ProcessOptions) (beads.Bead, error) {
+	if opts.gateRoot != nil && opts.gateRoot.ID == rootID {
+		return *opts.gateRoot, nil
+	}
+	root, err := store.Get(rootID)
+	if err != nil {
+		return beads.Bead{}, fmt.Errorf("reading workflow root %s: %w", rootID, err)
+	}
+	return root, nil
 }
 
 type partialAttemptAttachError struct {
