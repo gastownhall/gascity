@@ -838,3 +838,31 @@ func TestHeartbeatHoldPoolOrphanScopeExclusionsBegin(t *testing.T) {
 		}
 	}
 }
+
+// TestHeartbeatHoldPoolOrphanLapsedHoldBegins (#6173): once the hold lapses
+// with no renewal, the keep is gone — A6's timer-heal clears the stale
+// held_until on the next decide, and the healed row (or one whose hold was
+// never renewed away) takes the orphaned begin it always took.
+func TestHeartbeatHoldPoolOrphanLapsedHoldBegins(t *testing.T) {
+	poolRow := func(heldUntil string) []string {
+		meta := []string{
+			"pool_managed", "true", "pool_slot", "1",
+			"last_woke_at", rowAt(-time.Hour),
+		}
+		if heldUntil != "" {
+			meta = append(meta, "held_until", heldUntil)
+		}
+		return meta
+	}
+	withPoolCfg := func(w *World) {
+		w.Env = &reconcileEnv{Cfg: &config.City{Agents: []config.Agent{{Name: "worker"}}}}
+	}
+	it, _ := decideDrain(t, poolRow(rowAt(-time.Minute)), undesired(drainOrphaned), withPoolCfg)
+	if it.Kind != intentRowHeal || it.Reason != decideTimerHeal {
+		t.Fatalf("lapsed hold: %+v, want the timer-heal that clears it (no keep)", it)
+	}
+	it, _ = decideDrain(t, poolRow(""), undesired(drainOrphaned), withPoolCfg)
+	if it.Kind != intentDrainBegin || it.Reason != decideDrainBegin+drainOrphaned {
+		t.Fatalf("healed row after the lapse: %+v, want the orphaned begin", it)
+	}
+}

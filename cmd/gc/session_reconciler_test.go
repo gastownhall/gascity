@@ -16177,3 +16177,46 @@ func TestReconcileSessionBeads_HeartbeatHeldPoolSeatKeptOpenTraced(t *testing.T)
 		t.Errorf("trace provider_alive = %#v, want true", got)
 	}
 }
+
+// TestHeartbeatHoldKeepsUndesiredPoolSeatUntilHoldEnds (#6173): the keep
+// lasts exactly as long as the hold — held, no drain begins and the seat
+// survives past defaultDrainTimeout; once held_until passes with no renewal
+// and the seat is still undesired, the next tick tracks the orphaned drain it
+// always took.
+func TestHeartbeatHoldKeepsUndesiredPoolSeatUntilHoldEnds(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	_ = env.sp.Start(context.Background(), "worker-1", runtime.Config{})
+	session := env.createSessionBead("worker-1", "worker")
+	env.markSessionActive(&session)
+	env.setSessionMetadata(&session, map[string]string{
+		"held_until":           env.clk.Now().Add(45 * time.Minute).UTC().Format(time.RFC3339),
+		poolManagedMetadataKey: boolMetadata(true),
+		"last_woke_at":         env.clk.Now().Add(-wakeUndesiredGrace - time.Minute).UTC().Format(time.RFC3339),
+	})
+	tick := func() {
+		got, err := env.store.Get(session.ID)
+		if err != nil {
+			t.Fatalf("Get(%s): %v", session.ID, err)
+		}
+		env.reconcile([]beads.Bead{got})
+	}
+
+	tick()
+	if ds := env.dt.get(session.ID); ds != nil {
+		t.Fatalf("held seat began a drain: %+v", ds)
+	}
+	env.clk.Time = env.clk.Now().Add(defaultDrainTimeout + time.Minute)
+	tick()
+	if !env.sp.IsRunning("worker-1") {
+		t.Fatalf("held seat stopped before its hold ended; stdout:\n%s", env.stdout.String())
+	}
+	if ack, _ := env.sp.GetMeta("worker-1", "GC_DRAIN_ACK"); ack != "" {
+		t.Fatalf("GC_DRAIN_ACK = %q under a live hold", ack)
+	}
+	env.clk.Time = env.clk.Now().Add(46 * time.Minute)
+	tick()
+	if ds := env.dt.get(session.ID); ds == nil || ds.reason != "orphaned" {
+		t.Fatalf("after the hold lapsed: drain = %+v, want drain:orphaned", ds)
+	}
+}
