@@ -278,6 +278,34 @@ func TestCommittedPoolSessionStartupDeathAlertsOnceAndDoctorErrors(t *testing.T)
 	}
 }
 
+// TestCommittedPoolSessionStartupDeathRecoveryClearsEpisode kills a
+// committed row whose accrued episode outlives its recovery: after five
+// startup deaths (doctor errors), the next start that commits clears the
+// episode and the doctor check reports OK.
+func TestCommittedPoolSessionStartupDeathRecoveryClearsEpisode(t *testing.T) {
+	h := newCommittedStartupDeathHarness(t)
+	for n := 1; n <= defaultMaxWakeAttempts; n++ {
+		h.nextStart(n)
+	}
+	if ep := h.episode(); ep.ConsecutiveCount != defaultMaxWakeAttempts {
+		t.Fatalf("episode %s count %d after %d startup deaths, want %d", h.episodeKey, ep.ConsecutiveCount, defaultMaxWakeAttempts, defaultMaxWakeAttempts)
+	}
+	if result := h.doctor(); result.Status != doctor.StatusError {
+		t.Fatalf("doctor status %v before recovery, want error", result.Status)
+	}
+	delete(h.env.sp.StartErrors, h.sn)
+	h.nextStart(defaultMaxWakeAttempts + 1)
+	if !h.env.sp.IsRunning(h.sn) {
+		t.Fatalf("%s not running after the recovering start (stderr=%s)", h.sn, h.env.stderr.String())
+	}
+	if ep := h.episode(); ep.ConsecutiveCount != 0 || !ep.StartHoldUntil().IsZero() {
+		t.Fatalf("episode %s after recovery = %+v, want cleared", h.episodeKey, ep)
+	}
+	if result := h.doctor(); result.Status != doctor.StatusOK {
+		t.Fatalf("doctor status %v after recovery, want OK (%#v)", result.Status, result)
+	}
+}
+
 // TestCommitStartFailureCommittedStartupDeathAccruesEpisode kills a legacy
 // committed start-failure arm that accrues the startup-health episode on
 // anything but a startup death, or that changes its wake-failure accounting:
@@ -386,6 +414,36 @@ func TestV2CommittedNonDeathFailuresDoNotAccrue(t *testing.T) {
 				t.Fatalf("episode %+v, want none", ep)
 			}
 		})
+	}
+}
+
+// TestV2CommittedStartupDeathEpisodeClearsOnRecovery kills a v2 committed
+// episode that outlives the seat's recovery: a committed startup death
+// accrued through the failure Call's read is cleared by the next launch that
+// commits, and the doctor check reports OK.
+func TestV2CommittedStartupDeathEpisodeClearsOnRecovery(t *testing.T) {
+	k, _ := launchKit(t, "asleep")
+	row := k.p.World.Census.Rows[k.it.Key].Info
+	key := startupHealthEpisodeKey(row, "s-gc-1")
+	caps := txCaps{episode: startupHealthRecord{store: k.cache}, start: startCaps{sp: k.sp, clock: newFakePlannerClock(gatherNow)}}
+	for i := 0; i < defaultMaxWakeAttempts; i++ {
+		readStartFailure(context.Background(), caps, startFailure{cause: causeDiedDuringStartup, err: errV2Died, died: true, row: row, name: "s-gc-1", episode: key})
+	}
+	if ep := v2Episode(t, k); ep.ConsecutiveCount != defaultMaxWakeAttempts {
+		t.Fatalf("episode %+v after %d committed startup deaths, want %d", ep, defaultMaxWakeAttempts, defaultMaxWakeAttempts)
+	}
+	check := newStartupHealthEpisodesCheck(&config.City{}, t.TempDir(), func(string) (beads.Store, error) { return k.backing, nil })
+	if result := check.Run(&doctor.CheckContext{}); result.Status != doctor.StatusError {
+		t.Fatalf("doctor status %v before recovery, want error", result.Status)
+	}
+	if s := k.runKind(); s.Outcome != settledLanded {
+		t.Fatalf("settlement %+v, want the launch committed", s)
+	}
+	if ep := v2Episode(t, k); ep.ConsecutiveCount != 0 {
+		t.Fatalf("episode %+v after the committed launch, want cleared", ep)
+	}
+	if result := check.Run(&doctor.CheckContext{}); result.Status != doctor.StatusOK {
+		t.Fatalf("doctor status %v after recovery, want OK (%#v)", result.Status, result)
 	}
 }
 
