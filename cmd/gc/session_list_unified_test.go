@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -405,4 +406,91 @@ func TestRenderSessionListFromAPICarriesLiveness(t *testing.T) {
 	} else {
 		t.Fatalf("missing gc-3: %s", stdout.String())
 	}
+}
+
+// TestSessionListUnobservedRuntimeNote pins the table's stderr note for
+// liveness (#5762): when a listed row's runtime the provider could not
+// observe, one line after the table names the row and warns its STATE cell
+// may be wrong; stdout is byte-identical to the same rows marked not_running
+// (the note never disturbs the table), the exit code stays 0, and no
+// unobserved row prints nothing. Both routes share the note.
+func TestSessionListUnobservedRuntimeNote(t *testing.T) {
+	t.Run("local", func(t *testing.T) {
+		clearGCEnv(t)
+		clearInheritedCityRoutingEnv(t)
+		run := func(unobservable map[string]bool) (string, string, string, int) {
+			cityDir := writeSessionListTestCity(t)
+			store, err := openCityStoreAt(cityDir)
+			if err != nil {
+				t.Fatalf("openCityStoreAt: %v", err)
+			}
+			unobs := seedSessionListBead(t, store, "unobserved", map[string]string{
+				"session_name": "lv-unobs", "template": "worker", "state": "active", "provider": "claude",
+			})
+			seedSessionListBead(t, store, "absent", map[string]string{
+				"session_name": "lv-absent", "template": "worker", "state": "active", "provider": "claude",
+			})
+			origBuild := buildSessionProviderByName
+			t.Cleanup(func() { buildSessionProviderByName = origBuild })
+			sp := &cmdLivenessProvider{Fake: runtime.NewFake(), unobservable: unobservable}
+			buildSessionProviderByName = func(*config.City, string, config.SessionConfig, string, string) (runtime.Provider, error) {
+				return sp, nil
+			}
+			var stdout, stderr bytes.Buffer
+			code := doSessionListFallback("", "", false, &stdout, &stderr)
+			return unobs, stdout.String(), stderr.String(), code
+		}
+
+		unobs, stdout, stderr, code := run(map[string]bool{"lv-unobs": true})
+		if code != 0 {
+			t.Fatalf("doSessionListFallback = %d, stderr=%s", code, stderr)
+		}
+		wantNote := fmt.Sprintf("gc session list: could not observe the runtime of 1 session (%s); its STATE may be wrong\n", unobs)
+		if !strings.Contains(stderr, wantNote) {
+			t.Errorf("stderr = %q, want the note %q after the table", stderr, wantNote)
+		}
+
+		_, controlOut, controlErr, code := run(nil)
+		if code != 0 {
+			t.Fatalf("control doSessionListFallback = %d, stderr=%s", code, controlErr)
+		}
+		if stdout != controlOut {
+			t.Errorf("stdout with an unobserved row differs from the same rows marked not_running:\nunobserved: %q\ncontrol:   %q", stdout, controlOut)
+		}
+		if strings.Contains(controlErr, "could not observe the runtime") {
+			t.Errorf("control stderr carries the note with no unobserved row: %q", controlErr)
+		}
+	})
+
+	t.Run("api", func(t *testing.T) {
+		render := func(lv session.Liveness) (string, string, int) {
+			views := []api.SessionListView{
+				{ID: "gc-1", Template: "worker", State: "asleep", SessionName: "lv-unobs", Liveness: lv, CreatedAt: time.Now()},
+				{ID: "gc-2", Template: "worker", State: "active", SessionName: "lv-live", Liveness: session.LivenessRunning, CreatedAt: time.Now()},
+			}
+			var stdout, stderr bytes.Buffer
+			code := renderSessionListFromAPI(api.CachedRead[[]api.SessionListView]{Body: views}, "", "", false, &stdout, &stderr)
+			return stdout.String(), stderr.String(), code
+		}
+
+		stdout, stderr, code := render(session.LivenessUnobserved)
+		if code != 0 {
+			t.Fatalf("renderSessionListFromAPI = %d, stderr=%s", code, stderr)
+		}
+		wantNote := "gc session list: could not observe the runtime of 1 session (gc-1); its STATE may be wrong\n"
+		if !strings.Contains(stderr, wantNote) {
+			t.Errorf("stderr = %q, want the note %q after the table", stderr, wantNote)
+		}
+
+		controlOut, controlErr, code := render(session.LivenessNotRunning)
+		if code != 0 {
+			t.Fatalf("control renderSessionListFromAPI = %d, stderr=%s", code, controlErr)
+		}
+		if stdout != controlOut {
+			t.Errorf("stdout with an unobserved row differs from the same rows marked not_running:\nunobserved: %q\ncontrol:   %q", stdout, controlOut)
+		}
+		if strings.Contains(controlErr, "could not observe the runtime") {
+			t.Errorf("control stderr carries the note with no unobserved row: %q", controlErr)
+		}
+	})
 }

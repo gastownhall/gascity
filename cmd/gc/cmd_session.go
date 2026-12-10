@@ -990,6 +990,16 @@ func renderSessionListFromAPI(cr api.CachedRead[[]api.SessionListView], stateFil
 	}
 	_ = w.Flush() //nolint:errcheck // best-effort stdout
 
+	unobserved := make([]string, 0, len(cr.Body))
+	for _, s := range cr.Body {
+		if s.Liveness == session.LivenessUnobserved {
+			unobserved = append(unobserved, s.ID)
+		}
+	}
+	if note := sessionListUnobservedRuntimeNote(unobserved); note != "" {
+		fmt.Fprintln(stderr, note) //nolint:errcheck // best-effort stderr
+	}
+
 	writeCacheAgeFooter(stderr, cr.AgeSeconds, cr.Refresh)
 	return 0
 }
@@ -1028,6 +1038,23 @@ func sessionViewProgramStatus(ps *api.SessionProgramStatus, now time.Time) strin
 		return status
 	}
 	return status + " " + formatDuration(max(now.Sub(ps.Since), 0))
+}
+
+// sessionListUnobservedRuntimeNote returns the stderr note that follows the
+// session list table when any listed row's runtime the provider could not
+// observe: the STATE cell of those rows is the overlay's guess, so the note
+// names them. No unobserved row yields "" (nothing printed). Both table
+// renderers — the local read and the API route — feed it the ids of their
+// unobserved rows, so every route prints the same note for the same rows.
+func sessionListUnobservedRuntimeNote(ids []string) string {
+	switch len(ids) {
+	case 0:
+		return ""
+	case 1:
+		return fmt.Sprintf("gc session list: could not observe the runtime of 1 session (%s); its STATE may be wrong", ids[0])
+	default:
+		return fmt.Sprintf("gc session list: could not observe the runtime of %d sessions (%s); their STATE may be wrong", len(ids), strings.Join(ids, ", "))
+	}
 }
 
 // cmdSessionList is the CLI entry point for "gc session list". It routes
@@ -1177,6 +1204,16 @@ func doSessionListFallback(stateFilter, templateFilter string, jsonOutput bool, 
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", s.ID, s.Template, state, reason, target, title, workDir, age, lastActive, lastNudge) //nolint:errcheck // best-effort stdout
 	}
 	_ = w.Flush() //nolint:errcheck // best-effort stdout
+
+	unobserved := make([]string, 0, len(sessions))
+	for _, s := range sessions {
+		if s.Liveness == session.LivenessUnobserved {
+			unobserved = append(unobserved, s.ID)
+		}
+	}
+	if note := sessionListUnobservedRuntimeNote(unobserved); note != "" {
+		fmt.Fprintln(stderr, note) //nolint:errcheck // best-effort stderr
+	}
 	return 0
 }
 
