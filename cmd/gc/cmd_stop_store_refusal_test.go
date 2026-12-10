@@ -63,7 +63,9 @@ func (s *refusingStopStore) Get(string) (beads.Bead, error) {
 // health/recover cycle), so the stop ran past five minutes. The store is
 // shutdown bookkeeping only: after its first refusal gc stop must say so once,
 // stop asking, and still stop every running session from the runtime's own
-// inventory.
+// inventory. That includes the session provider it builds next: loading the
+// provider's session-bead snapshot opens the store again and lists the
+// sessions once more, so the read count covers that opener too.
 //
 // On main a store that cannot list the city's sessions also leaves the stop
 // unconfirmed (#9271): on an unattested runtime the recorded-session sweep is
@@ -119,9 +121,17 @@ func TestCmdStopBodyStopsAskingARefusingStore(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			oldFactory := sessionProviderForStopCity
-			t.Cleanup(func() { sessionProviderForStopCity = oldFactory })
-			sessionProviderForStopCity = func(*config.City, string) (runtime.Provider, error) { return sp, nil }
+			// The stop builds its session provider through the production
+			// factories; only the runtime they build is the fake. A factory
+			// that loads the session-bead snapshot opens the store through
+			// its own opener, so point that opener at the refusing store
+			// too: its reads count with the stop's own.
+			oldBuild, oldOpenProviderStore := buildSessionProviderByName, openSessionProviderStore
+			t.Cleanup(func() { buildSessionProviderByName, openSessionProviderStore = oldBuild, oldOpenProviderStore })
+			buildSessionProviderByName = func(*config.City, string, config.SessionConfig, string, string) (runtime.Provider, error) {
+				return sp, nil
+			}
+			openSessionProviderStore = func(string) (beads.Store, error) { return store, nil }
 			storeStops := 0
 			overrideShutdownBeadsProviderForStop(t, func(string) error { storeStops++; return nil })
 
@@ -130,7 +140,7 @@ func TestCmdStopBodyStopsAskingARefusingStore(t *testing.T) {
 
 			errText := stderr.String()
 			if got := store.reads.Load(); got != 1 {
-				t.Fatalf("refusing store was read %d times during gc stop, want exactly 1 (the first refusal ends bead bookkeeping); stderr=%q", got, errText)
+				t.Fatalf("refusing store was read %d times during gc stop, want exactly 1 (the first refusal ends bead bookkeeping, and the session provider is built without its session-bead snapshot); stderr=%q", got, errText)
 			}
 			if n := strings.Count(errText, "schema version mismatch"); n != 1 {
 				t.Fatalf("stderr carries the store refusal %d times, want once; stderr=%q", n, errText)

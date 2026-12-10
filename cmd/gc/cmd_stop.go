@@ -634,7 +634,8 @@ func stopCityWithoutControllerForStop(cityPath string, cfg *config.City, force b
 	// configured agent and pool and kept gc stop running past five minutes.
 	// Dropping the store must not confirm the stop, though: the sweeps that
 	// read it (recorded sessions, starts left creating) are reported unread
-	// below, as they are when they fail on their own.
+	// below, as they are when they fail on their own. Nor may the session
+	// provider read it again (sessionProviderForStop).
 	var storeDropped error
 	if !markCityStopSessionSleepReason(sessionFrontDoor(sessStore), stderr) {
 		fmt.Fprintln(stderr, "gc stop: bead store unavailable, stopping sessions without bead bookkeeping (session sleep reasons are not recorded)") //nolint:errcheck // best-effort warning
@@ -642,7 +643,7 @@ func stopCityWithoutControllerForStop(cityPath string, cfg *config.City, force b
 		sessStore = nil
 	}
 
-	sp, err := sessionProviderForStopCity(cfg, cityPath)
+	sp, err := sessionProviderForStop(cfg, cityPath, storeDropped != nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc stop: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -929,19 +930,41 @@ func stopInterruptedStartsForStop(cityPath string, sessFront *session.Store, sp 
 // from. A variable so tests can prove the already-stopped path never opens it.
 var openCityStoreForStop = openCityStoreAt
 
-// sessionProviderForStopProbe builds the session provider
-// cityAlreadyStoppedForStop lists the runtime through. A variable so tests can
-// substitute a fake runtime.
+// sessionProviderForStopProbe builds the session provider gc stop uses where it
+// must not read the bead store: cityAlreadyStoppedForStop and the stop's
+// confirmations list the runtime through it, and gc stop's own stop of a city
+// stops sessions through it once the store refused its first read
+// (sessionProviderForStop). A variable so tests can substitute a fake runtime.
 var sessionProviderForStopProbe = newStopProbeSessionProvider
 
 // newStopProbeSessionProvider is the city's session provider without the
 // session-bead snapshot sessionProviderForStopCity loads to seed ACP routes.
 // Listing what is running needs no routes: the composite provider lists every
-// backend. Loading the snapshot would read the store, which is the one thing
-// the already-stopped check must not do.
+// backend. Nor does stopping: for a name it has no route for, it tries the
+// other backend too. Loading the snapshot would read the store, which is the
+// one thing the already-stopped check must not do, and which a store that
+// refused the stop's first read would only refuse again.
 func newStopProbeSessionProvider(cfg *config.City, cityPath string) (runtime.Provider, error) {
 	ctx := sessionProviderContextForCity(cfg, cityPath, os.Getenv("GC_SESSION"))
 	sp, err := newSessionProviderFromContext(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	return sp, nil
+}
+
+// sessionProviderForStop builds the session provider gc stop's own stop of a
+// city stops sessions through. Once the bead store refused the stop's first
+// read (storeDropped), that is the probe provider: the city's provider loads a
+// session-bead snapshot, which opens the store through its own opener and
+// lists the city's sessions again, only to be refused again. A refused
+// snapshot load yields the probe's provider anyway, its ACP routes taken from
+// the configuration alone.
+func sessionProviderForStop(cfg *config.City, cityPath string, storeDropped bool) (runtime.Provider, error) {
+	if storeDropped {
+		return sessionProviderForStopProbe(cfg, cityPath)
+	}
+	sp, err := sessionProviderForStopCity(cfg, cityPath)
 	if err != nil {
 		return nil, err
 	}
