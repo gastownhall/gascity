@@ -742,3 +742,34 @@ func TestPaneGuardFinishLostServerAfterInputIsUnconfirmed(t *testing.T) {
 		})
 	}
 }
+
+// A fenced nudge of a long Claude-family message must still deliver typed
+// words with the paste (issue #7669): Claude Code 2.1.296 collapses a paste
+// over ~800 characters into a <pasted_content> attachment the model is told
+// not to obey unless the user's own words ask, so the lead-in line must be
+// typed ahead of the pasted body — and inside a fenced operation every
+// input command, the lead-in included, runs under the guard.
+func TestFencedNudgeLongClaudeTypesLeadInBeforePaste(t *testing.T) {
+	m := claudeModel("")()
+	m.env["GC_PROVIDER"] = "claude"
+	p := fenceModelProvider(m)
+	long := strings.Repeat("fenced long line of text\n", 60)
+	if len(long) <= claudePasteThreshold {
+		t.Fatalf("test text is %d bytes, want over %d", len(long), claudePasteThreshold)
+	}
+	if err := p.NudgeFenced(context.Background(), fenceModelSession, runtime.TextContent(long), runtime.FencedNudge{Fence: testFence, Immediate: true}); err != nil {
+		t.Fatalf("NudgeFenced: %v", err)
+	}
+	bare, events, _ := m.snapshot()
+	if len(bare) != 0 {
+		t.Fatalf("input commands ran outside the fence guard: %q", bare)
+	}
+	body := slices.Index(events, "text:"+long)
+	if body < 0 {
+		t.Fatalf("the pasted body never reached the pane: %q", events)
+	}
+	leadIn := slices.Index(events, "text:"+claudePasteLeadIn)
+	if leadIn < 0 || leadIn > body {
+		t.Fatalf("the typed lead-in must precede the pasted body (lead-in at %d, body at %d): %q", leadIn, body, events)
+	}
+}
