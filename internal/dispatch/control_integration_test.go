@@ -3319,3 +3319,342 @@ max_active_sessions = 1
 		}
 	})
 }
+
+// writeAffineRetryCity writes a city whose "lane" agent is a multi-session
+// pool target for ralph iteration children, with a control dispatcher for
+// attempt control steps.
+func writeAffineRetryCity(t *testing.T) string {
+	t.Helper()
+	cityPath := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(`
+[workspace]
+name = "test-city"
+
+[daemon]
+formula_v2 = true
+
+[[agent]]
+name = "lane"
+max_active_sessions = 4
+
+[[agent]]
+name = "control-dispatcher"
+max_active_sessions = 1
+`), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	return cityPath
+}
+
+// TestSpawnNextRalphIterationPinsAffineChildrenToRootHolder pins that minting
+// a ralph iteration under a held root pins only the affine executable child;
+// the scope root that copies the loop's affinity pair, the non-affine child
+// and any control or spec beads stay unassigned.
+func TestSpawnNextRalphIterationPinsAffineChildrenToRootHolder(t *testing.T) {
+	t.Parallel()
+	cityPath := writeAffineRetryCity(t)
+	store := beads.NewMemStore()
+	spec := &formula.Step{
+		ID:       "review-loop",
+		Title:    "Review loop",
+		Type:     "task",
+		Metadata: map[string]string{"gc.session_affinity": "require", "gc.continuation_group": "main"},
+		Ralph:    &formula.RalphSpec{MaxAttempts: 5, Check: &formula.RalphCheckSpec{Mode: "exec", Path: "check.sh"}},
+		Children: []*formula.Step{
+			{ID: "summarize", Title: "Summarize", Type: "task", Metadata: map[string]string{"gc.run_target": "lane"}},
+			{ID: "apply", Title: "Apply", Type: "task", Needs: []string{"summarize"}, Metadata: map[string]string{
+				"gc.run_target":         "lane",
+				"gc.session_affinity":   "require",
+				"gc.continuation_group": "main",
+			}},
+		},
+	}
+	specJSON, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatalf("marshal spec: %v", err)
+	}
+	root := mustCreate(t, store, beads.Bead{
+		Title:    "workflow",
+		Metadata: map[string]string{"gc.kind": "workflow"},
+	})
+	holdWorkflowRoot(t, store, root.ID, "gc-wisp-holder")
+	loop := mustCreate(t, store, beads.Bead{Title: "Review loop", Metadata: map[string]string{
+		"gc.kind":             "ralph",
+		"gc.root_bead_id":     root.ID,
+		"gc.step_id":          "review-loop",
+		"gc.step_ref":         "mol.review-loop",
+		"gc.max_attempts":     "5",
+		"gc.source_step_spec": string(specJSON),
+		"gc.control_epoch":    "1",
+	}})
+
+	err = spawnNextAttempt(t.Context(), beadstest.Graph(store), loop, 2, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath})
+	if err != nil {
+		t.Fatalf("spawnNextAttempt: %v", err)
+	}
+	scope := findAttemptByRef(t, store, root.ID, "mol.review-loop.iteration.2")
+	apply := findAttemptByRef(t, store, root.ID, "mol.review-loop.iteration.2.apply")
+	summarize := findAttemptByRef(t, store, root.ID, "mol.review-loop.iteration.2.summarize")
+	if scope.ID == "" || apply.ID == "" || summarize.ID == "" {
+		t.Fatalf("iteration 2 not attached: scope=%q apply=%q summarize=%q", scope.ID, apply.ID, summarize.ID)
+	}
+	if scope.Metadata["gc.kind"] != beadmeta.KindScope || scope.Metadata["gc.session_affinity"] != "require" {
+		t.Fatalf("premise: iteration root kind=%q affinity=%q, want an affine scope", scope.Metadata["gc.kind"], scope.Metadata["gc.session_affinity"])
+	}
+	if apply.Assignee != "gc-wisp-holder" {
+		t.Errorf("affine child assignee = %q, want gc-wisp-holder", apply.Assignee)
+	}
+	all, err := store.List(beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	for _, b := range all {
+		if b.ID == apply.ID || !strings.HasPrefix(b.Metadata["gc.step_ref"], "mol.review-loop.iteration.2") {
+			continue
+		}
+		if b.Assignee != "" {
+			t.Errorf("%s (kind=%q ref=%q) assignee = %q, want unassigned", b.ID, b.Metadata["gc.kind"], b.Metadata["gc.step_ref"], b.Assignee)
+		}
+	}
+}
+
+// TestSpawnNextAttemptRootHolderInheritanceReadBudget pins the store-call
+// contract of holder inheritance: recipes with no eligible step add no root
+// reads at all, several eligible children share a single root read, and the
+// invocation's gate root — the bead ProcessControl already read for this
+// control — is reused instead of re-read when it is this root. Only a gate
+// root naming a different bead pays a lookup. Reads are counted before
+// molecule.Attach starts: Attach's own liveness probe of the container root is
+// not an inheritance lookup (rootGetProbeStore).
+func TestSpawnNextAttemptRootHolderInheritanceReadBudget(t *testing.T) {
+	t.Parallel()
+	cityPath := poolRouteCity(t)
+	const holder = "gc-session-holder"
+
+	affineStep := func(t *testing.T, ralph bool, children int) string {
+		t.Helper()
+		step := &formula.Step{
+			ID:    "loop",
+			Title: "Loop",
+			Type:  "task",
+			Metadata: map[string]string{
+				affinityKey: "require",
+				groupKey:    "main",
+				runTarget:   "worker-pool",
+			},
+		}
+		if ralph {
+			step.Ralph = &formula.RalphSpec{MaxAttempts: 3}
+			for i := 0; i < children; i++ {
+				step.Children = append(step.Children, &formula.Step{
+					ID:    fmt.Sprintf("task-%d", i),
+					Title: fmt.Sprintf("Task %d", i),
+					Type:  "task",
+					Metadata: map[string]string{
+						affinityKey: "require",
+						groupKey:    "main",
+						runTarget:   "worker-pool",
+					},
+				})
+			}
+		} else {
+			step.Retry = &formula.RetrySpec{MaxAttempts: 3}
+		}
+		specJSON, err := json.Marshal(step)
+		if err != nil {
+			t.Fatalf("marshal step spec: %v", err)
+		}
+		return string(specJSON)
+	}
+
+	// newProbedSpawn builds a held workflow root and a ralph control whose
+	// spec is the given JSON, on a root-read-probing store.
+	newProbedSpawn := func(t *testing.T, specJSON string) (*rootGetProbeStore, beads.Bead, beads.Bead) {
+		t.Helper()
+		inner := beads.NewMemStore()
+		root := mustCreate(t, inner, beads.Bead{
+			Title:    "workflow",
+			Metadata: map[string]string{"gc.kind": "workflow"},
+		})
+		holdWorkflowRoot(t, inner, root.ID, holder)
+		control := mustCreate(t, inner, beads.Bead{
+			Title: "loop ralph",
+			Metadata: map[string]string{
+				"gc.kind":             "ralph",
+				"gc.root_bead_id":     root.ID,
+				"gc.step_ref":         "mol-test.loop",
+				"gc.step_id":          "loop",
+				"gc.max_attempts":     "3",
+				"gc.source_step_spec": specJSON,
+				"gc.control_epoch":    "1",
+			},
+		})
+		probe := &rootGetProbeStore{Store: inner, controlID: control.ID, rootID: root.ID}
+		return probe, control, root
+	}
+
+	spawn := func(t *testing.T, probe *rootGetProbeStore, control beads.Bead, opts ProcessOptions) {
+		t.Helper()
+		if err := spawnNextAttempt(t.Context(), beadstest.Graph(probe), control, 2, opts); err != nil {
+			t.Fatalf("spawnNextAttempt: %v", err)
+		}
+	}
+	plainOpts := func(probe *rootGetProbeStore) ProcessOptions {
+		return ProcessOptions{Work: beadstest.Work(probe), CityPath: cityPath}
+	}
+
+	t.Run("no eligible steps adds no root reads", func(t *testing.T) {
+		t.Parallel()
+		spec := &formula.Step{
+			ID:    "loop",
+			Title: "Loop",
+			Type:  "task",
+			Ralph: &formula.RalphSpec{MaxAttempts: 3},
+			// No affinity pair: nothing is eligible, so no root lookup happens.
+			Metadata: map[string]string{runTarget: "worker-pool"},
+		}
+		specJSON, err := json.Marshal(spec)
+		if err != nil {
+			t.Fatalf("marshal step spec: %v", err)
+		}
+		probe, control, _ := newProbedSpawn(t, string(specJSON))
+		spawn(t, probe, control, plainOpts(probe))
+		if probe.rootReads != 0 {
+			t.Errorf("pre-attach root reads = %d, want 0: a recipe with no eligible step must not look up the root", probe.rootReads)
+		}
+	})
+
+	t.Run("several eligible children share one root read", func(t *testing.T) {
+		t.Parallel()
+		probe, control, root := newProbedSpawn(t, affineStep(t, true, 3))
+		spawn(t, probe, control, plainOpts(probe))
+		if probe.rootReads != 1 {
+			t.Errorf("pre-attach root reads = %d, want 1 for three eligible children", probe.rootReads)
+		}
+		for i := 0; i < 3; i++ {
+			child := findAttemptByRef(t, probe, root.ID, fmt.Sprintf("mol-test.loop.iteration.2.task-%d", i))
+			if child.ID == "" {
+				t.Fatalf("task-%d child not created", i)
+			}
+			if child.Assignee != holder {
+				t.Errorf("task-%d assignee = %q, want the root holder %q", i, child.Assignee, holder)
+			}
+		}
+	})
+
+	t.Run("matching gate root is reused without a root read", func(t *testing.T) {
+		t.Parallel()
+		probe, control, root := newProbedSpawn(t, affineStep(t, true, 1))
+		heldRoot := mustGet(t, probe, root.ID)
+		probe.rootReads = 0 // the fixture's own read is not part of the spawn
+		opts := plainOpts(probe)
+		opts.gateRoot = &heldRoot
+		spawn(t, probe, control, opts)
+		if probe.rootReads != 0 {
+			t.Errorf("pre-attach root reads = %d, want 0: the gate root is this root and must be reused", probe.rootReads)
+		}
+		child := findAttemptByRef(t, probe, root.ID, "mol-test.loop.iteration.2.task-0")
+		if child.ID == "" {
+			t.Fatal("task-0 child not created")
+		}
+		if child.Assignee != holder {
+			t.Errorf("task-0 assignee = %q, want the root holder %q (the cached root still pins)", child.Assignee, holder)
+		}
+	})
+
+	t.Run("gate root naming another bead still reads the root once", func(t *testing.T) {
+		t.Parallel()
+		probe, control, root := newProbedSpawn(t, affineStep(t, true, 1))
+		other := mustCreate(t, probe, beads.Bead{Title: "another workflow root"})
+		otherRoot := mustGet(t, probe, other.ID)
+		opts := plainOpts(probe)
+		opts.gateRoot = &otherRoot
+		spawn(t, probe, control, opts)
+		if probe.rootReads != 1 {
+			t.Errorf("pre-attach root reads = %d, want 1: a gate root for another bead is an this control's root", probe.rootReads)
+		}
+		child := findAttemptByRef(t, probe, root.ID, "mol-test.loop.iteration.2.task-0")
+		if child.ID == "" {
+			t.Fatal("task-0 child not created")
+		}
+		if child.Assignee != holder {
+			t.Errorf("task-0 assignee = %q, want the root holder %q", child.Assignee, holder)
+		}
+	})
+}
+
+// TestProcessControlRetryPinsAffineAttemptToRootHolder runs the reported case
+// through the normal orchestration path: ProcessControl's root gate reads the
+// workflow root, lets the retry through, and that same root read supplies the
+// holder pin when the next attempt is attached.
+func TestProcessControlRetryPinsAffineAttemptToRootHolder(t *testing.T) {
+	t.Parallel()
+	cityPath := poolRouteCity(t)
+	const holder = "gc-session-holder"
+
+	store := beads.NewMemStore()
+	root := mustCreate(t, store, beads.Bead{
+		Title:    "workflow",
+		Metadata: map[string]string{"gc.kind": "workflow"},
+	})
+	holdWorkflowRoot(t, store, root.ID, holder)
+	spec := &formula.Step{
+		ID:    "review",
+		Title: "Review",
+		Type:  "task",
+		Retry: &formula.RetrySpec{MaxAttempts: 3},
+		Metadata: map[string]string{
+			affinityKey: "require",
+			groupKey:    "main",
+			runTarget:   "worker-pool",
+		},
+	}
+	specJSON, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatalf("marshal step spec: %v", err)
+	}
+	control := mustCreate(t, store, beads.Bead{
+		Title: "review retry",
+		Metadata: map[string]string{
+			"gc.kind":             "retry",
+			"gc.root_bead_id":     root.ID,
+			"gc.root_store_ref":   "city:test-city",
+			"gc.step_ref":         "mol-test.review",
+			"gc.step_id":          "review",
+			"gc.max_attempts":     "3",
+			"gc.source_step_spec": string(specJSON),
+			"gc.control_epoch":    "1",
+		},
+	})
+	attempt1 := makeAttemptBead(t, store, root.ID, "mol-test.review.attempt.1", 1, map[string]string{
+		"gc.outcome":        "fail",
+		"gc.failure_class":  "transient",
+		"gc.failure_reason": "timeout",
+	})
+	mustDep(t, store, control.ID, attempt1.ID, "blocks")
+
+	result, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, control.ID), ProcessOptions{
+		Work:     beadstest.Work(store),
+		CityPath: cityPath,
+	})
+	if err != nil {
+		t.Fatalf("ProcessControl(retry): %v", err)
+	}
+	if result.Action != "retry" {
+		t.Fatalf("action = %q, want retry", result.Action)
+	}
+
+	attempt2 := findAttemptByRef(t, store, root.ID, "mol-test.review.attempt.2")
+	if attempt2.ID == "" {
+		t.Fatal("attempt 2 not created")
+	}
+	if attempt2.Assignee != holder {
+		t.Errorf("attempt 2 assignee = %q, want the live root holder %q", attempt2.Assignee, holder)
+	}
+	if got := attempt2.Metadata["gc.routed_to"]; got != "worker-pool" {
+		t.Errorf("attempt 2 gc.routed_to = %q, want worker-pool", got)
+	}
+	if got := attempt2.Metadata[groupKey]; got != "main" {
+		t.Errorf("attempt 2 gc.continuation_group = %q, want main", got)
+	}
+}

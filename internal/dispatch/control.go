@@ -991,7 +991,10 @@ func spawnNextAttempt(ctx context.Context, store beads.GraphStore, control beads
 //
 // The container is resolved the way attachment resolves it (workflow_id,
 // then gc.root_bead_id, then the control itself); a control self-rooted at its
-// own id has no enclosing workflow to inherit a holder from. Any read miss
+// own id has no enclosing workflow to inherit a holder from. When
+// ProcessControl already read the root for this control's gate, that read is
+// reused instead of paying a second store Get; only a gate root naming a
+// different bead falls back to one fresh lookup. Any read miss
 // keeps today's behavior: a root that cannot supply a holder leaves the recipe
 // unchanged and the spawn proceeds unassigned, and a failed lookup is traced
 // (control id, root id, error) so the fallback stays observable instead of
@@ -1013,14 +1016,23 @@ func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recip
 	if rootID == control.ID {
 		return
 	}
-	root, err := store.Get(rootID)
-	if err != nil {
-		// The fallback keeps the recipe unassigned — a root the store cannot
-		// supply never fails the spawn — but the miss is traced so the
-		// fallback stays observable instead of vanishing silently.
-		opts.tracef("spawn-attempt bead=%s root=%s holder lookup failed err=%v (attempt stays unassigned)",
-			control.ID, rootID, err)
-		return
+	// The invocation's gate root is the bead ProcessControl already read for
+	// this control; reuse it when it is this root instead of paying a second
+	// store read. A gate root naming another bead is not this control's root.
+	var root beads.Bead
+	if opts.gateRoot != nil && opts.gateRoot.ID == rootID {
+		root = *opts.gateRoot
+	} else {
+		read, err := store.Get(rootID)
+		if err != nil {
+			// The fallback keeps the recipe unassigned — a root the store cannot
+			// supply never fails the spawn — but the miss is traced so the
+			// fallback stays observable instead of vanishing silently.
+			opts.tracef("spawn-attempt bead=%s root=%s holder lookup failed err=%v (attempt stays unassigned)",
+				control.ID, rootID, err)
+			return
+		}
+		root = read
 	}
 	if !strings.EqualFold(strings.TrimSpace(root.Status), "in_progress") {
 		return
