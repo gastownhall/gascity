@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
@@ -163,6 +165,12 @@ func (l *committedStartupDeathLane) row(t *testing.T) beads.Bead {
 	return b
 }
 
+// doctorRun runs the startup-health-episodes check over the lane's store.
+func (l *committedStartupDeathLane) doctorRun(t *testing.T) *doctor.CheckResult {
+	t.Helper()
+	return newStartupHealthEpisodesCheck(l.env.cfg, l.env.city, func(string) (beads.Store, error) { return l.env.store, nil }).Run(&doctor.CheckContext{})
+}
+
 // AC-1: a committed pool row whose every start dies during startup accrues
 // one startup-health failure per attempt with the schedule's escalating
 // backoff, and a tick after the bead-level quarantine expires but before the
@@ -204,6 +212,40 @@ func TestCommittedPoolSessionStartupDeathsAccrueStartupHealthEpisode(t *testing.
 	// now bounds, having counted all seven without resetting.
 	if got := b.Metadata["wake_attempts"]; got != "2" {
 		t.Fatalf("wake_attempts = %q, want 2 (the flat cycle reset at the expired bead quarantine; the escalation lives in the episode)", got)
+	}
+}
+
+// AC-2: the escalation is visible — exactly one session.startup_health_alert
+// for the episode, on the threshold failure (none on 1-4 or 6-7), and the
+// startup-health-episodes doctor check reports an error naming the key.
+func TestCommittedPoolSessionStartupDeathAlertAndDoctorVisibility(t *testing.T) {
+	l := newCommittedStartupDeathLane(t, "worker")
+	alerts := func() int {
+		n := 0
+		for _, ev := range l.rec.Events {
+			if ev.Type == events.SessionStartupHealthAlert {
+				n++
+			}
+		}
+		return n
+	}
+	for n := 1; n <= 7; n++ {
+		l.failOnce(t, n)
+		want := 0
+		if n >= defaultMaxWakeAttempts {
+			want = 1
+		}
+		if got := alerts(); got != want {
+			t.Fatalf("failure %d: %d startup-health alerts so far, want %d", n, got, want)
+		}
+		l.advancePastHold(t)
+	}
+	result := l.doctorRun(t)
+	if result.Status != doctor.StatusError {
+		t.Fatalf("doctor status %v (%s), want an error for the accrued episode", result.Status, result.Message)
+	}
+	if !strings.Contains(strings.Join(result.Details, "\n"), l.key) {
+		t.Fatalf("doctor details %v, want the episode key %q named", result.Details, l.key)
 	}
 }
 
