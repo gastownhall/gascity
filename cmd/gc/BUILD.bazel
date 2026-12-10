@@ -1249,6 +1249,7 @@ go_test(
         "bd_split_judged_files_test.go",
         "bd_split_judges_test.go",
         "bd_testscript_test.go",
+        "bd_version_enterprise_test.go",
         "bd_version_range_doctor_test.go",
         "bd_version_range_test.go",
         "bd_wisp_tier_test.go",
