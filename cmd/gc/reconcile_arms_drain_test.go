@@ -793,3 +793,59 @@ func TestHeartbeatHoldKeepsPoolOrphanAsLegacy(t *testing.T) {
 		t.Fatalf("requested orphaned stop: %+v, want %s %s", it, intentDrainCancel, decideDrainCancel+drainOrphaned)
 	}
 }
+
+// TestHeartbeatHoldScopeExclusionsDrainAsToday (#6173). Kills a heartbeat
+// keep wider than legacy's: each scope exclusion of a heartbeat-held seat
+// decides as an unheld one does, a begin with no request and no cancel of a
+// requested stop.
+func TestHeartbeatHoldScopeExclusionsDrainAsToday(t *testing.T) {
+	without := func(meta []string, keys ...string) []string {
+		var out []string
+		for i := 0; i+1 < len(meta); i += 2 {
+			if !slices.Contains(keys, meta[i]) {
+				out = append(out, meta[i], meta[i+1])
+			}
+		}
+		return out
+	}
+	with := func(meta []string, kv ...string) []string {
+		return append(without(meta, kv[0]), kv...)
+	}
+	removed := func(w *World) {
+		w.Env = &reconcileEnv{Cfg: &config.City{Agents: []config.Agent{{Name: "other"}}}}
+	}
+	suspendedAgent := func(w *World) {
+		w.Env = &reconcileEnv{Cfg: &config.City{Agents: []config.Agent{{Name: "worker", Suspended: true}}}}
+	}
+	for _, c := range []struct {
+		name   string
+		meta   []string
+		reason string // the drain reason the allocation classifies
+		world  func(*World)
+		begins bool // an unheld row with no request begins the drain
+	}{
+		{"agent suspended", heartbeatPoolSeat, drainSuspended, suspendedAgent, true},
+		{"agent removed from config", heartbeatPoolSeat, drainOrphaned, removed, true},
+		{"non-pool row", without(heartbeatPoolSeat, poolManagedMetadataKey, "pool_slot"), drainOrphaned, heartbeatPoolConfig, true},
+		{"named row", with(heartbeatPoolSeat, "configured_named_session", "true"), drainOrphaned, heartbeatPoolConfig, true},
+		{"user-hold intent", with(heartbeatPoolSeat, "sleep_intent", "user-hold"), drainOrphaned, heartbeatPoolConfig, false},
+		{"hold beyond the heartbeat horizon", with(heartbeatPoolSeat, "held_until", rowAt(14*time.Hour)), drainOrphaned, heartbeatPoolConfig, true},
+		// An expired hold is the timer heal's to clear first; the begin follows.
+		{"expired hold", with(heartbeatPoolSeat, "held_until", rowAt(-time.Minute)), drainOrphaned, heartbeatPoolConfig, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			it, _ := decideDrain(t, c.meta, undesired(c.reason), c.world)
+			if it.Reason == decideDrainHeartbeatKept {
+				t.Fatalf("no request: %+v, want no heartbeat keep", it)
+			}
+			if c.begins && (it.Kind != intentDrainBegin || it.Reason != decideDrainBegin+c.reason) {
+				t.Fatalf("no request: %+v, want the %s begin", it, c.reason)
+			}
+			requested := append(slices.Clone(c.meta), intentAt(c.reason, "3")...)
+			it, _ = decideDrain(t, requested, undesired(c.reason), c.world)
+			if it.Kind == intentDrainCancel || it.Reason == decideDrainCancel+c.reason {
+				t.Fatalf("requested %s stop: %+v, want it not canceled", c.reason, it)
+			}
+		})
+	}
+}
