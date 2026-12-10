@@ -9746,6 +9746,38 @@ func TestCityRuntimeRun_ReadyBeforeRetentionSweep(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("city neither reported ready nor reached the retention read within 30s")
 	}
+
+	// Deferred, not dropped: the first steady-state tick (a poke) reaches the
+	// retention read, and once released it prunes the two oldest of the
+	// twelve seeded beads, keeping the newest ten.
+	pokeCh <- struct{}{}
+	select {
+	case <-store.reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the deferred retention read was never reached after the first post-readiness tick")
+	}
+	releaseRead()
+	pruneDeadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := store.Get("ready-00"); errors.Is(err, beads.ErrNotFound) {
+			break
+		}
+		if time.Now().After(pruneDeadline) {
+			t.Fatal("the deferred retention pass did not prune ready-00 within 10s of release")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, id := range []string{"ready-00", "ready-01"} {
+		if _, err := store.Get(id); !errors.Is(err, beads.ErrNotFound) {
+			t.Fatalf("Get(%s) err = %v, want ErrNotFound (pruned by the deferred retention pass)", id, err)
+		}
+	}
+	for i := 2; i < minClosedOrderTrackingRetained+2; i++ {
+		id := fmt.Sprintf("ready-%02d", i)
+		if _, err := store.Get(id); err != nil {
+			t.Fatalf("%s should be preserved at the retain floor: %v", id, err)
+		}
+	}
 }
 
 // TestDispatchOrders_StartupPassDefersOrderTrackingRetention pins the boot
