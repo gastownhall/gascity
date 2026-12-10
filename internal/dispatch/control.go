@@ -1012,7 +1012,7 @@ func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recip
 		return
 	}
 	root, err := store.Get(rootID)
-	if err != nil || root.Status != "in_progress" {
+	if err != nil || !strings.EqualFold(strings.TrimSpace(root.Status), "in_progress") {
 		return
 	}
 	holder := strings.TrimSpace(root.Assignee)

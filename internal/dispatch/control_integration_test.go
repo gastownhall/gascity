@@ -2736,3 +2736,149 @@ max_active_sessions = 1
 		})
 	}
 }
+
+// writeAffineRetryCity writes a city with a normal pool lane, a second pool,
+// a one-shot pool and the control dispatcher, for root-holder pin tests.
+func writeAffineRetryCity(t *testing.T) string {
+	t.Helper()
+	cityPath := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(`
+[workspace]
+name = "test-city"
+
+[daemon]
+formula_v2 = true
+
+[[agent]]
+name = "lane"
+max_active_sessions = 4
+
+[[agent]]
+name = "other-agent"
+max_active_sessions = 4
+
+[[agent]]
+name = "one-shot-lane"
+lifecycle = "one_shot"
+max_active_sessions = 2
+
+[[agent]]
+name = "control-dispatcher"
+max_active_sessions = 1
+`), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	return cityPath
+}
+
+// makeHeldRoot creates a workflow root with the given status, assignee and
+// extra metadata.
+func makeHeldRoot(t *testing.T, store beads.Store, status, holder string, meta map[string]string) beads.Bead {
+	t.Helper()
+	rootMeta := map[string]string{"gc.kind": "workflow"}
+	for k, v := range meta {
+		rootMeta[k] = v
+	}
+	root := mustCreate(t, store, beads.Bead{Title: "workflow", Metadata: rootMeta})
+	if err := store.Update(root.ID, beads.UpdateOpts{Status: &status, Assignee: &holder}); err != nil {
+		t.Fatalf("hold root: %v", err)
+	}
+	return mustGet(t, store, root.ID)
+}
+
+// makeAffineRetryControl creates a retry control for spec under root with a
+// transiently failed attempt 1. extra overrides the control's metadata; an
+// empty value deletes the key.
+func makeAffineRetryControl(t *testing.T, store beads.Store, rootID string, spec *formula.Step, extra map[string]string) beads.Bead {
+	t.Helper()
+	specJSON, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatalf("marshal step spec: %v", err)
+	}
+	meta := map[string]string{
+		"gc.kind":             "retry",
+		"gc.root_bead_id":     rootID,
+		"gc.step_ref":         "mol-test." + spec.ID,
+		"gc.step_id":          spec.ID,
+		"gc.max_attempts":     "3",
+		"gc.source_step_spec": string(specJSON),
+		"gc.control_epoch":    "1",
+	}
+	for k, v := range extra {
+		if v == "" {
+			delete(meta, k)
+			continue
+		}
+		meta[k] = v
+	}
+	control := mustCreate(t, store, beads.Bead{Title: spec.ID + " retry", Metadata: meta})
+	attempt1 := makeAttemptBead(t, store, rootID, "mol-test."+spec.ID+".attempt.1", 1, map[string]string{
+		"gc.outcome":        "fail",
+		"gc.failure_class":  "transient",
+		"gc.failure_reason": "timeout",
+	})
+	mustDep(t, store, control.ID, attempt1.ID, "blocks")
+	return mustGet(t, store, control.ID)
+}
+
+// affineRetrySpec is a retry step routed to the "lane" pool and carrying the
+// session-affinity pair.
+func affineRetrySpec() *formula.Step {
+	return &formula.Step{
+		ID:    "review",
+		Title: "Review",
+		Type:  "task",
+		Retry: &formula.RetrySpec{MaxAttempts: 3},
+		Metadata: map[string]string{
+			"gc.session_affinity":   "require",
+			"gc.continuation_group": "main",
+			"gc.run_target":         "lane",
+		},
+	}
+}
+
+// AC-1: a held root pins the eligible attempt regardless of the root's own
+// recorded route, and the attempt keeps its route and affinity metadata. A
+// held status is matched trimmed and case-insensitively.
+func TestSpawnNextAttemptPinsAffineAttemptToRootHolderAcrossRootRoutes(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		rootStatus string
+		rootMeta   map[string]string
+	}{
+		{name: "root without route", rootStatus: "in_progress"},
+		{name: "root on same route", rootStatus: "in_progress", rootMeta: map[string]string{"gc.routed_to": "lane", "gc.execution_routed_to": "lane"}},
+		{name: "root on different route", rootStatus: "in_progress", rootMeta: map[string]string{"gc.routed_to": "other-agent", "gc.execution_routed_to": "other-agent"}},
+		{name: "status case and padding", rootStatus: " In_Progress "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cityPath := writeAffineRetryCity(t)
+			store := beads.NewMemStore()
+			root := makeHeldRoot(t, store, tc.rootStatus, "gc-wisp-holder", tc.rootMeta)
+			control := makeAffineRetryControl(t, store, root.ID, affineRetrySpec(), nil)
+
+			if _, err := processRetryControl(beadstest.Graph(store), control, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath}); err != nil {
+				t.Fatalf("processRetryControl: %v", err)
+			}
+			attempt2 := findAttemptByRef(t, store, root.ID, "mol-test.review.attempt.2")
+			if attempt2.ID == "" {
+				t.Fatal("attempt 2 not created")
+			}
+			if attempt2.Assignee != "gc-wisp-holder" {
+				t.Errorf("attempt 2 assignee = %q, want gc-wisp-holder", attempt2.Assignee)
+			}
+			for key, want := range map[string]string{
+				"gc.routed_to":          "lane",
+				"gc.session_affinity":   "require",
+				"gc.continuation_group": "main",
+			} {
+				if got := attempt2.Metadata[key]; got != want {
+					t.Errorf("attempt 2 %s = %q, want %q", key, got, want)
+				}
+			}
+		})
+	}
+}
