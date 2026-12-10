@@ -9619,3 +9619,131 @@ func TestCityRuntimeShutdownSweepsWhenAttestationTurnsOnDuringTheListing(t *test
 		t.Fatalf("probe-1 survived the shutdown: the blind listing was read as attested; stderr = %q", stderr.String())
 	}
 }
+
+// retentionReadBlockingStore blocks the order-tracking retention read (the
+// closed order-tracking list with no limit) until release is closed, and
+// signals reached the first time that read starts. The startup backlog
+// advisory lists with a limit, so it is not caught here.
+type retentionReadBlockingStore struct {
+	beads.Store
+
+	reachedOnce sync.Once
+	reached     chan struct{}
+	release     chan struct{}
+}
+
+func (s *retentionReadBlockingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if query.Status == "closed" && query.Label == labelOrderTracking && query.Limit == 0 {
+		s.reachedOnce.Do(func() { close(s.reached) })
+		<-s.release
+	}
+	return s.Store.List(query)
+}
+
+// TestCityRuntimeRun_ReadyBeforeRetentionSweep pins #6429: the closed
+// order-tracking retention sweep is unbounded maintenance work and must not
+// run on the pre-readiness startup-orders pass. With the retention read
+// blocked, the city must still report ready.
+func TestCityRuntimeRun_ReadyBeforeRetentionSweep(t *testing.T) {
+	cityPath := t.TempDir()
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	writeCityRuntimeConfig(t, tomlPath, "fake")
+	cfg, err := config.Load(osFS{}, tomlPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	sp := runtime.NewFake()
+
+	// A fresh recovery point, so the bulk-delete guard lets the retention
+	// sweep run rather than skipping it.
+	backupDir := filepath.Join(cityPath, ".beads", "backup")
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", backupDir, err)
+	}
+	now := time.Now()
+	backupState := fmt.Sprintf(`{"timestamp":%q}`, now.Add(-time.Hour).Format(time.RFC3339))
+	if err := os.WriteFile(filepath.Join(backupDir, "backup_state.json"), []byte(backupState), 0o644); err != nil {
+		t.Fatalf("write backup_state.json: %v", err)
+	}
+
+	// 12 closed order-tracking beads of one order, 8 days old: past the 7d
+	// TTL, the 2 oldest past the retain-10 floor.
+	seed := make([]beads.Bead, 0, minClosedOrderTrackingRetained+2)
+	for i := range minClosedOrderTrackingRetained + 2 {
+		seed = append(seed, beads.Bead{
+			ID:        fmt.Sprintf("ready-%02d", i),
+			Title:     "order:ready",
+			Status:    "closed",
+			Type:      "task",
+			CreatedAt: now.Add(-8*24*time.Hour + time.Duration(i)*time.Minute),
+			Labels:    []string{"order-run:ready", labelOrderTracking},
+			Ephemeral: true,
+		})
+	}
+	store := &retentionReadBlockingStore{
+		Store:   beads.NewMemStoreFrom(100, seed, nil),
+		reached: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	releaseRead := func() { releaseOnce.Do(func() { close(store.release) }) }
+	defer releaseRead()
+
+	pokeCh := make(chan struct{}, 1)
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	cr := newTestCityRuntime(t, CityRuntimeParams{
+		CityPath: cityPath,
+		CityName: "test-city",
+		TomlPath: tomlPath,
+		Cfg:      cfg,
+		SP:       sp,
+		PokeCh:   pokeCh,
+		BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+			return DesiredStateResult{State: map[string]TemplateParams{}}
+		},
+		Dops:      newDrainOps(sp),
+		Rec:       events.Discard,
+		OnStarted: func() { startedOnce.Do(func() { close(started) }) },
+		Stdout:    io.Discard,
+		Stderr:    io.Discard,
+	})
+	cr.od = &recordingOrderDispatcher{}
+	cs := newControllerState(context.Background(), cfg, sp, events.NewFake(), "test-city", cityPath)
+	cs.cityBeadStore = store
+	cr.setControllerState(cs)
+
+	// No TestMain neutralizes FS pressure in this package: point the gauge at
+	// a path that does not exist, so a busy host cannot pressure-skip the
+	// orders-lane pass the deferred retention read runs on.
+	origPressurePath := fsPressurePath
+	fsPressurePath = filepath.Join(t.TempDir(), "absent-pressure")
+	t.Cleanup(func() { fsPressurePath = origPressurePath })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cr.run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		releaseRead()
+		<-done
+	})
+
+	select {
+	case <-started:
+	case <-store.reached:
+		// A backstop lane pass may already be parked in the blocked read. It
+		// runs on the lane goroutine, off the readiness path, so readiness
+		// must still fire while it is parked.
+		select {
+		case <-started:
+		case <-time.After(10 * time.Second):
+			t.Fatal("order-tracking retention read blocked city readiness: OnStarted did not fire while the retention sweep was in progress (the sweep runs synchronously in startup-orders before onStarted)")
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("city neither reported ready nor reached the retention read within 30s")
+	}
+}
