@@ -862,3 +862,20 @@ func TestWorkflowInputDoneDrainLookupErrorKeepsTheCandidate(t *testing.T) {
 		t.Errorf("stderr = %q, want the drain lookup failure reported", stderr.String())
 	}
 }
+
+// TestWorkflowInputDoneCompleteWhenNoOwnDrainRecordedTheConvoy is the
+// unchanged retirement shape (#6475): input members all terminal and no
+// drain of this root ever fanned the convoy out. The workflow really has
+// nothing left to wait on, so the input is complete and the claim retires it
+// as skipped; the drain-record rule must not widen into this case.
+func TestWorkflowInputDoneCompleteWhenNoOwnDrainRecordedTheConvoy(t *testing.T) {
+	w := seedLaunchDrainedWorkflow(t)
+
+	rootID, done, err := workflowInputCompleteIn(w.store, w.publish, nil)
+	if err != nil {
+		t.Fatalf("workflowInputDone(%s): %v", w.publish.ID, err)
+	}
+	if !done || rootID != w.root.ID {
+		t.Fatalf("workflowInputDone(%s) = done=%v rootID=%q; terminal input no drain of this root recorded stays complete, want done=true rootID=%q", w.publish.ID, done, rootID, w.root.ID)
+	}
+}
