@@ -2852,6 +2852,11 @@ func (t *Tmux) sendLiteralText(ctx context.Context, target, text string) error {
 	}
 	_, err := t.runCtx(ctx, append([]string{"send-keys", "-t", paneTarget(target), "-l"}, runtime.TmuxLiteralArgs(text)...)...)
 	if isCommandTooLongError(err) {
+		// The rejected burst typed nothing, so the fallback must itself
+		// carry typed words for a Claude-family pane (issue #7669).
+		if t.isClaudeTarget(target) {
+			return t.pasteLiteralTextWithLeadIn(ctx, target, text, claudePasteLeadIn)
+		}
 		return t.pasteLiteralText(ctx, target, text)
 	}
 	return err

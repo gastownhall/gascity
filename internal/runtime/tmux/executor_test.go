@@ -1588,10 +1588,12 @@ func laneTypedTexts(t *testing.T, calls [][]string) []string {
 }
 
 // captureLoadBufferExecutor records the contents of each load-buffer's file
-// at the moment tmux reads it, wrapping fakeExecutor's recording.
+// at the moment tmux reads it, and which calls tmux accepted, wrapping
+// fakeExecutor's recording.
 type captureLoadBufferExecutor struct {
 	fakeExecutor
-	loaded []string
+	loaded  []string
+	results []error // per recorded call
 }
 
 func (c *captureLoadBufferExecutor) executeCtx(ctx context.Context, args []string) (string, error) {
@@ -1600,28 +1602,60 @@ func (c *captureLoadBufferExecutor) executeCtx(ctx context.Context, args []strin
 			c.loaded = append(c.loaded, string(data))
 		}
 	}
-	return c.fakeExecutor.executeCtx(ctx, args)
+	out, err := c.fakeExecutor.executeCtx(ctx, args)
+	c.results = append(c.results, err)
+	return out, err
+}
+
+// accepted reports whether tmux took call i; a rejected send-keys (command
+// too long) typed nothing into the pane.
+func (c *captureLoadBufferExecutor) accepted(i int) bool {
+	return i < len(c.results) && c.results[i] == nil
+}
+
+// acceptedTypedTexts lists the text of every send-keys -l tmux accepted,
+// read as tmux reads it.
+func (c *captureLoadBufferExecutor) acceptedTypedTexts(t *testing.T) []string {
+	t.Helper()
+	var texts []string
+	for i, call := range c.calls {
+		if laneSubcommand(call) != "send-keys" || !slices.Contains(call, "-l") || !c.accepted(i) {
+			continue
+		}
+		rest := call[slices.Index(call, "-l")+1:]
+		text, err := runtime.TmuxLiteralText(rest)
+		if err != nil {
+			t.Fatalf("send-keys -l args %q: %v", rest, err)
+		}
+		texts = append(texts, text)
+	}
+	return texts
 }
 
 // assertLeadInPasteDelivery pins the AC-1 shape: one load-buffer of exactly
-// the message bytes, then exactly one send-keys -l carrying only the lead-in
-// line, then one bracketed paste-buffer -p -d, and no send-keys -l carrying
-// any part of the message.
-func assertLeadInPasteDelivery(t *testing.T, calls [][]string, loaded []string, text string) {
+// the message bytes, then exactly one accepted send-keys -l carrying only
+// the lead-in line, then one bracketed paste-buffer -p -d, and no accepted
+// send-keys -l carrying any part of the message.
+func assertLeadInPasteDelivery(t *testing.T, exec *captureLoadBufferExecutor, text string) {
 	t.Helper()
-	if len(loaded) != 1 || loaded[0] != text {
-		t.Fatalf("load-buffer file contents = %d files %q, want exactly the %d-byte message", len(loaded), loaded, len(text))
+	if len(exec.loaded) != 1 || exec.loaded[0] != text {
+		t.Fatalf("load-buffer file contents = %d files %q, want exactly the %d-byte message", len(exec.loaded), exec.loaded, len(text))
 	}
-	if got := laneTypedTexts(t, calls); !slices.Equal(got, []string{claudePasteLeadIn}) {
-		t.Fatalf("send-keys -l texts = %q, want exactly one lead-in line", got)
+	if got := exec.acceptedTypedTexts(t); !slices.Equal(got, []string{claudePasteLeadIn}) {
+		t.Fatalf("accepted send-keys -l texts = %q, want exactly one lead-in line", got)
 	}
-	subs := tmuxSubcommands(calls)
+	subs := tmuxSubcommands(exec.calls)
 	loadAt, pasteAt := slices.Index(subs, "load-buffer"), slices.Index(subs, "paste-buffer")
-	sendAt := slices.Index(subs, "send-keys")
-	if loadAt < 0 || sendAt != loadAt+1 || pasteAt != sendAt+1 {
-		t.Fatalf("tmux subcommands = %q, want load-buffer, send-keys, paste-buffer in order", subs)
+	leadInAt := -1
+	for i, call := range exec.calls {
+		if laneSubcommand(call) == "send-keys" && slices.Contains(call, "-l") && exec.accepted(i) {
+			leadInAt = i
+		}
 	}
-	for _, call := range calls {
+	if loadAt < 0 || leadInAt < 0 || pasteAt < 0 || loadAt > leadInAt || leadInAt > pasteAt {
+		t.Fatalf("tmux subcommands = %q, want load-buffer, accepted lead-in send-keys, paste-buffer in order", subs)
+	}
+	for _, call := range exec.calls {
 		if laneSubcommand(call) == "paste-buffer" && (!slices.Contains(call, "-p") || !slices.Contains(call, "-d")) {
 			t.Fatalf("paste-buffer call = %q, want bracketed -p -d", call)
 		}
@@ -1646,7 +1680,7 @@ func TestClaudeLongLiteralTextIsNotOnlyABracketedPaste(t *testing.T) {
 	if err := tm.sendLiteralText(context.Background(), "gc-claude-long", text); err != nil {
 		t.Fatalf("sendLiteralText: %v", err)
 	}
-	assertLeadInPasteDelivery(t, exec.calls, exec.loaded, text)
+	assertLeadInPasteDelivery(t, exec, text)
 }
 
 // TestClaudePasteLeadIn pins how a Claude-family pane's literal delivery is
@@ -1680,7 +1714,7 @@ func TestClaudePasteLeadIn(t *testing.T) {
 				assertTypedBurstDelivery(t, exec.calls, row.text)
 				return
 			}
-			assertLeadInPasteDelivery(t, exec.calls, exec.loaded, row.text)
+			assertLeadInPasteDelivery(t, exec, row.text)
 		})
 	}
 }
@@ -1724,4 +1758,25 @@ func assertTypedBurstDelivery(t *testing.T, calls [][]string, text string) {
 	if loads, pastes := lanePasteCounts(calls); loads != 0 || pastes != 0 {
 		t.Fatalf("typed delivery staged %d buffers and pasted %d times, want none (subcommands %q)", loads, pastes, tmuxSubcommands(calls))
 	}
+}
+
+// TestClaudePasteLeadInOnCommandTooLong is AC-3 of issue #7669: when tmux
+// rejects a Claude-family pane's typed burst as "command too long", the
+// fallback is the lead-in shape — one typed lead-in line and one bracketed
+// paste of the unchanged body — never a bare paste-buffer, because the
+// rejected burst typed nothing and a bare paste is the attachment the model
+// is told not to obey.
+func TestClaudePasteLeadInOnCommandTooLong(t *testing.T) {
+	exec := &captureLoadBufferExecutor{fakeExecutor: fakeExecutor{
+		out:  "GC_PROVIDER=claude",
+		errs: []error{errors.New("tmux send-keys: command too long")},
+	}}
+	tm := NewTmux()
+	tm.exec = exec
+
+	text := strings.Repeat("t", 500)
+	if err := tm.sendLiteralText(context.Background(), "gc-claude-pane", text); err != nil {
+		t.Fatalf("sendLiteralText: %v", err)
+	}
+	assertLeadInPasteDelivery(t, exec, text)
 }

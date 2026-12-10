@@ -2641,19 +2641,27 @@ func TestSendKeysLiteralWithRetryFallsBackToPasteBufferOnCommandTooLong(t *testi
 		t.Fatalf("sendKeysLiteralWithRetry() = %v, want nil", err)
 	}
 
-	if len(fe.calls) != 3 {
-		t.Fatalf("tmux calls = %d, want 3: %#v", len(fe.calls), fe.calls)
-	}
 	first := strings.Join(fe.calls[0], " ")
 	if !strings.Contains(first, "send-keys") || !strings.Contains(first, "-l") {
 		t.Fatalf("first call = %v, want literal send-keys", fe.calls[0])
 	}
-	assertTmuxCommand(t, fe.calls[1], "load-buffer")
-	assertTmuxCommand(t, fe.calls[2], "paste-buffer")
-	third := strings.Join(fe.calls[2], "\x00")
+	// Resolving whether the pane is Claude-family may query the pane between
+	// the rejected burst and the paste (read-only); the delivery is still one
+	// staged buffer and one bracketed paste, with no further send-keys.
+	subs := tmuxSubcommands(fe.calls)
+	loadAt, pasteAt := slices.Index(subs, "load-buffer"), slices.Index(subs, "paste-buffer")
+	if loadAt < 0 || pasteAt != loadAt+1 {
+		t.Fatalf("tmux subcommands = %q, want load-buffer then paste-buffer", subs)
+	}
+	paste := strings.Join(fe.calls[pasteAt], "\x00")
 	for _, want := range []string{"\x00-p\x00", "\x00-d\x00", "\x00-t\x00%1"} {
-		if !strings.Contains(third, want) {
-			t.Fatalf("paste-buffer call = %v, missing %q", fe.calls[2], want)
+		if !strings.Contains(paste, want) {
+			t.Fatalf("paste-buffer call = %v, missing %q", fe.calls[pasteAt], want)
+		}
+	}
+	for i, sub := range subs {
+		if sub == "send-keys" && i > 0 {
+			t.Fatalf("call %d = %v: the fallback must paste, not type", i, fe.calls[i])
 		}
 	}
 }
