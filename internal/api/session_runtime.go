@@ -449,11 +449,7 @@ func (s *Server) buildSessionResume(info session.Info) (string, runtime.Config, 
 		return "", runtime.Config{}, err
 	}
 	resolvedInfo := info
-	if command, err := s.resolvedSessionRuntimeCommand(resolved, transport, info.Command, metadata); err == nil {
-		resolvedInfo.Command = command
-	} else {
-		resolvedInfo.Command = fallbackSessionRuntimeCommand(resolved, transport, info.Command, info.Provider)
-	}
+	resolvedInfo.Command = s.sessionRuntimeCommandOrFallback(info, resolved, transport, metadata)
 	resumeCommand := resolved.ResumeCommand
 	if overrides, err := session.ParseTemplateOverrides(metadata); err == nil {
 		if command, err := config.BuildProviderResumeCommand(resolved, overrides); err == nil && strings.TrimSpace(command) != "" {
