@@ -28,6 +28,10 @@
             "type": "array",
             "items": { "type": "string" }
           },
+          "handoff_bead_ids": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
           "ready": { "type": "boolean" }
         },
         "additionalProperties": true
