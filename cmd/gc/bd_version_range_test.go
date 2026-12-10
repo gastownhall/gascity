@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -534,23 +535,29 @@ func TestBDVersionPolicyCacheRemembersAFailedRead(t *testing.T) {
 	}
 }
 
-// Concurrent callers asking about one binary share one read.
+// Concurrent callers asking about one binary share one read: while the
+// first read is in flight the others wait on it, and none runs bd again.
 func TestBDVersionPolicyCacheSharesOneConcurrentRead(t *testing.T) {
 	stubBDVersionPolicy(t)
+	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
 	var runs atomic.Int32
 	bdVersionRun = func(string, ...string) (string, error) {
-		runs.Add(1)
+		if runs.Add(1) == 1 {
+			entered <- struct{}{}
+		}
 		<-release
 		return "bd version 1.4.0", nil
 	}
 	const callers = 8
-	var wg sync.WaitGroup
+	var started, done sync.WaitGroup
 	results := make(chan string, callers)
 	for range callers {
-		wg.Add(1)
+		started.Add(1)
+		done.Add(1)
 		go func() {
-			defer wg.Done()
+			defer done.Done()
+			started.Done()
 			v, err := cachedBDVersion("bd")
 			if err != nil {
 				results <- err.Error()
@@ -559,14 +566,16 @@ func TestBDVersionPolicyCacheSharesOneConcurrentRead(t *testing.T) {
 			results <- v.Version
 		}()
 	}
-	// Let the callers pile up on the one in-flight read.
-	deadline := time.Now().Add(5 * time.Second)
-	for runs.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	// One read is in flight and every caller has started; whichever of them
+	// reaches the cache before the read ends waits on it, and any later one
+	// finds its verdict.
+	<-entered
+	started.Wait()
+	for range callers {
+		runtime.Gosched()
 	}
-	time.Sleep(20 * time.Millisecond)
 	close(release)
-	wg.Wait()
+	done.Wait()
 	close(results)
 	for got := range results {
 		if got != "1.4.0" {
