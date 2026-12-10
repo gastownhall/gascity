@@ -9834,3 +9834,23 @@ func TestOrdersLanePass_RunsOrderTrackingRetentionDeferredByStartupPass(t *testi
 		t.Fatalf("dispatches = %d, want 2 (startup pass + lane pass)", od.dispatches)
 	}
 }
+
+// TestDispatchOrders_StartupPassRunsOtherWatchdogsAndDispatch: only retention
+// is deferred on boot. The stale-tracking sweep (which unjams strict order
+// gates the boot dispatch reads) and the nudge-mail sweep still run, and due
+// orders still dispatch once.
+func TestDispatchOrders_StartupPassRunsOtherWatchdogsAndDispatch(t *testing.T) {
+	cr, _, od, _ := newStartupRetentionRuntime(t)
+
+	cr.dispatchOrders(context.Background(), cr.cityPath)
+
+	if cr.orderSweepWatchdogLast.IsZero() {
+		t.Fatal("orderSweepWatchdogLast is zero after the startup pass, want the stale-tracking sweep to run on boot")
+	}
+	if cr.nudgeMailSweepWatchdogLast.IsZero() {
+		t.Fatal("nudgeMailSweepWatchdogLast is zero after the startup pass, want the nudge-mail sweep to run on boot")
+	}
+	if od.dispatches != 1 {
+		t.Fatalf("dispatches = %d, want exactly 1 on the startup pass", od.dispatches)
+	}
+}
