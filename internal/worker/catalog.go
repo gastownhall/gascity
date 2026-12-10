@@ -70,8 +70,8 @@ func sessionRecordViaManager(m *sessionpkg.Manager, id string) (sessionpkg.Info,
 // sessionRecordPersisted is sessionRecordViaManager without the live runtime
 // overlay: the persisted read, the empty-type heal and the error bridge, and no
 // provider call. Info.Transport, State, Attached and LastActive are therefore
-// the stored values, not the live ones (Manager.EnrichInfo rewrites exactly
-// those four). Use it where a stalled provider must not be waited on and only
+// the stored values, not the live ones, and Liveness is empty
+// (Manager.EnrichInfo rewrites exactly those five). Use it where a stalled provider must not be waited on and only
 // the stored identity (ID, SessionName, Provider, Template, AgentName, Alias) or
 // the metadata is read: the worker operation event.
 func sessionRecordPersisted(m *sessionpkg.Manager, id string) (sessionpkg.Info, sessionpkg.PersistedResponse, error) {

@@ -2639,6 +2639,9 @@ func TestGetDowngradesStaleActiveStateToAsleep(t *testing.T) {
 	if got.State != StateAsleep {
 		t.Fatalf("Get state = %q, want %q", got.State, StateAsleep)
 	}
+	if got.Liveness != LivenessNotRunning {
+		t.Fatalf("Get liveness = %q, want %q", got.Liveness, LivenessNotRunning)
+	}
 }
 
 func TestPeek(t *testing.T) {
@@ -6802,5 +6805,196 @@ func TestManagerCloseStampsUsageCloseMarker(t *testing.T) {
 	}
 	if got := closed.Metadata["usage_closed_at"]; got != closeAt.Format(time.RFC3339Nano) {
 		t.Errorf("usage_closed_at = %q, want %q", got, closeAt.Format(time.RFC3339Nano))
+	}
+}
+
+// enrichLivenessProvider is a runtime.Fake with the error-aware liveness read
+// scripted per session name. It counts its own ObserveLivenessWithError calls
+// so a test can pin which rows paid the second read.
+type enrichLivenessProvider struct {
+	*runtime.Fake
+	answers  map[string]freshAnswer
+	observed map[string]int
+}
+
+func newEnrichLivenessProvider() *enrichLivenessProvider {
+	return &enrichLivenessProvider{Fake: runtime.NewFake(), answers: map[string]freshAnswer{}, observed: map[string]int{}}
+}
+
+func (p *enrichLivenessProvider) ObserveLivenessWithError(name string, _ []string) (runtime.Liveness, error) {
+	p.observed[name]++
+	a := p.answers[name]
+	return a.live, a.err
+}
+
+// seedLivenessSession stores an open session bead recorded in state with the
+// given runtime session name and returns its id.
+func seedLivenessSession(t *testing.T, store beads.Store, sessName, state string) string {
+	t.Helper()
+	b, err := store.Create(beads.Bead{
+		Title:  "liveness " + sessName,
+		Type:   BeadType,
+		Labels: []string{LabelSession},
+		Metadata: map[string]string{
+			"template":     "helper",
+			"state":        state,
+			"session_name": sessName,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create session %q: %v", sessName, err)
+	}
+	return b.ID
+}
+
+func TestEnrichInfoReportsUnobservedRuntime(t *testing.T) {
+	for name, err := range map[string]error{
+		"runtime unavailable": fmt.Errorf("tmux state cache stale: %w", runtime.ErrRuntimeUnavailable),
+		"unclassified error":  errors.New("snapshot read failed"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			sp := newEnrichLivenessProvider()
+			sp.answers["s-blind"] = freshAnswer{err: err}
+			mgr := newTestManager(t, store, sp)
+			id := seedLivenessSession(t, store, "s-blind", "active")
+
+			got, getErr := mgr.Get(id)
+			if getErr != nil {
+				t.Fatalf("Get: %v", getErr)
+			}
+			if got.Liveness != LivenessUnobserved {
+				t.Errorf("Liveness = %q, want %q", got.Liveness, LivenessUnobserved)
+			}
+			if got.State != StateAsleep {
+				t.Errorf("State = %q, want %q", got.State, StateAsleep)
+			}
+			if sp.observed["s-blind"] != 1 {
+				t.Errorf("ObserveLivenessWithError calls = %d, want 1", sp.observed["s-blind"])
+			}
+			for _, method := range []string{"IsAttached", "GetLastActivity"} {
+				if n := sp.CountCalls(method, "s-blind"); n != 0 {
+					t.Errorf("%s calls = %d, want 0 for an unobserved runtime", method, n)
+				}
+			}
+		})
+	}
+}
+
+func TestEnrichInfoReportsNotRunningForObservedAbsence(t *testing.T) {
+	scripted := func(a freshAnswer) func() runtime.Provider {
+		return func() runtime.Provider {
+			sp := newEnrichLivenessProvider()
+			sp.answers["s-gone"] = a
+			return sp
+		}
+	}
+	cases := map[string]func() runtime.Provider{
+		"nil-error absence": scripted(freshAbsent),
+		"dead pane":         scripted(freshCorpse),
+		"session not found": scripted(freshAnswer{err: fmt.Errorf("probe: %w", runtime.ErrSessionNotFound)}),
+		"plain fake":        func() runtime.Provider { return runtime.NewFake() },
+	}
+	for name, newProvider := range cases {
+		t.Run(name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			sp := newProvider()
+			mgr := newTestManager(t, store, sp)
+			id := seedLivenessSession(t, store, "s-gone", "active")
+
+			got, err := mgr.Get(id)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if got.Liveness != LivenessNotRunning {
+				t.Errorf("Liveness = %q, want %q", got.Liveness, LivenessNotRunning)
+			}
+			if got.State != StateAsleep {
+				t.Errorf("State = %q, want %q", got.State, StateAsleep)
+			}
+		})
+	}
+
+	t.Run("blank session name", func(t *testing.T) {
+		store := beads.NewMemStore()
+		sp := newEnrichLivenessProvider()
+		mgr := newTestManager(t, store, sp)
+		got := mgr.EnrichInfo(Info{ID: "s-blank", State: StateActive})
+		if got.Liveness != LivenessNotRunning || got.State != StateAsleep {
+			t.Errorf("blank name: Liveness = %q, State = %q, want %q, %q", got.Liveness, got.State, LivenessNotRunning, StateAsleep)
+		}
+	})
+}
+
+func TestEnrichInfoRunningRuntimeSkipsErrorAwareProbe(t *testing.T) {
+	store := beads.NewMemStore()
+	sp := newEnrichLivenessProvider()
+	if err := sp.Start(context.Background(), "s-live", runtime.Config{}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	sp.SetAttached("s-live", true)
+	activeAt := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	sp.SetActivity("s-live", activeAt)
+	mgr := newTestManager(t, store, sp)
+	id := seedLivenessSession(t, store, "s-live", "active")
+
+	got, err := mgr.Get(id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Liveness != LivenessRunning || got.State != StateActive {
+		t.Errorf("Liveness = %q, State = %q, want %q, %q", got.Liveness, got.State, LivenessRunning, StateActive)
+	}
+	if !got.Attached || !got.LastActive.Equal(activeAt) {
+		t.Errorf("overlay: Attached = %v, LastActive = %v, want true, %v", got.Attached, got.LastActive, activeAt)
+	}
+	if sp.observed["s-live"] != 0 {
+		t.Errorf("ObserveLivenessWithError calls = %d, want 0 when IsRunning answers true", sp.observed["s-live"])
+	}
+}
+
+func TestEnrichInfoRunningOnErrorAwareReadAfterIsRunningMiss(t *testing.T) {
+	store := beads.NewMemStore()
+	sp := newEnrichLivenessProvider()
+	sp.answers["s-late"] = freshRunning
+	mgr := newTestManager(t, store, sp)
+	id := seedLivenessSession(t, store, "s-late", "active")
+
+	got, err := mgr.Get(id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Liveness != LivenessRunning || got.State != StateActive {
+		t.Errorf("Liveness = %q, State = %q, want %q, %q", got.Liveness, got.State, LivenessRunning, StateActive)
+	}
+	if sp.CountCalls("IsAttached", "s-late") != 1 {
+		t.Errorf("IsAttached calls = %d, want 1: the overlay runs for a running session", sp.CountCalls("IsAttached", "s-late"))
+	}
+}
+
+func TestEnrichInfoLeavesLivenessEmptyWhenNotChecked(t *testing.T) {
+	store := beads.NewMemStore()
+	sp := newEnrichLivenessProvider()
+	mgr := newTestManager(t, store, sp)
+	for _, state := range []string{"asleep", "suspended"} {
+		id := seedLivenessSession(t, store, "s-"+state, state)
+		got, err := mgr.Get(id)
+		if err != nil {
+			t.Fatalf("Get %s: %v", state, err)
+		}
+		if got.Liveness != "" {
+			t.Errorf("%s row: Liveness = %q, want empty", state, got.Liveness)
+		}
+	}
+	closed := mgr.EnrichInfo(Info{ID: "s-closed", SessionName: "s-closed", State: StateActive, Closed: true})
+	if closed.Liveness != "" {
+		t.Errorf("closed row: Liveness = %q, want empty", closed.Liveness)
+	}
+	if n := len(sp.observed); n != 0 {
+		t.Errorf("ObserveLivenessWithError called for %d rows not checked, want 0", n)
+	}
+	noProvider := newTestManager(t, beads.NewMemStore(), nil)
+	if got := noProvider.EnrichInfo(Info{ID: "s-nil", SessionName: "s-nil", State: StateActive}); got.Liveness != "" {
+		t.Errorf("nil provider: Liveness = %q, want empty", got.Liveness)
 	}
 }

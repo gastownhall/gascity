@@ -32,6 +32,20 @@ import (
 // does not produce under `go test`.
 var rootIsCityInfrastructure = proctable.RootIsCityInfrastructure
 
+// Liveness is the outcome of the live overlay's runtime check of a session
+// recorded active. The zero value means the runtime was not checked.
+type Liveness string
+
+const (
+	// LivenessRunning means the provider reported the session's runtime running.
+	LivenessRunning Liveness = "running"
+	// LivenessNotRunning means the provider observed the runtime absent or dead.
+	LivenessNotRunning Liveness = "not_running"
+	// LivenessUnobserved means the provider could not observe the runtime, so
+	// the session may be running or not.
+	LivenessUnobserved Liveness = "unobserved"
+)
+
 // State represents the runtime state of a chat session.
 type State string
 
@@ -121,6 +135,11 @@ type Info struct {
 	// whose delivery loop has stalled.
 	LastNudgeDeliveredAt time.Time
 	Attached             bool
+	// Liveness is what the live runtime overlay (EnrichInfo) observed of an
+	// open session recorded active: running, not_running, or unobserved when
+	// the provider could not tell. It is empty on persisted infos and on rows
+	// the overlay did not check (not recorded active, closed, or no provider).
+	Liveness Liveness
 	// ContinuationEpoch is the persisted continuation_epoch marker, used by the
 	// wait registration/retry paths to stamp registered_epoch on wait beads and
 	// to scope LogicalConversationID. Additive, internal-only: it is NOT emitted
@@ -2559,8 +2578,11 @@ func (m *Manager) infoFromBead(b beads.Bead) Info {
 }
 
 // EnrichInfo applies the live runtime overlay to a persisted Info projection:
-// transport detection, ACP routing, stale-active→asleep downgrade, and
-// attachment/last-active. It is the runtime half of infoFromBead extracted onto
+// transport detection, ACP routing, the runtime liveness check of a session
+// recorded active, stale-active→asleep downgrade, and attachment/last-active.
+// The liveness check sets Info.Liveness (see runtimeLiveness); every outcome
+// other than running downgrades State to asleep, so Liveness is what tells an
+// observed absence from a runtime the provider could not observe. It is the runtime half of infoFromBead extracted onto
 // an Info parameter, so a caller that already holds a persisted Info (e.g. from
 // Store.ListAll) can enrich it without a second bead read. infoFromBead is now
 // exactly EnrichInfo(infoFromPersistedBead(b)); that refactoring identity, plus
@@ -2578,8 +2600,11 @@ func (m *Manager) EnrichInfo(info Info) Info {
 
 		// Surface stale "awake" / "active" beads as dormant immediately.
 		// The controller also heals metadata on the next tick.
-		if m.sp != nil && info.State == StateActive && !m.sp.IsRunning(sessName) {
-			info.State = StateAsleep
+		if m.sp != nil && info.State == StateActive {
+			info.Liveness = m.runtimeLiveness(sessName)
+			if info.Liveness != LivenessRunning {
+				info.State = StateAsleep
+			}
 		}
 	}
 
@@ -2592,6 +2617,27 @@ func (m *Manager) EnrichInfo(info Info) Info {
 	}
 
 	return info
+}
+
+// runtimeLiveness classifies the runtime of a session recorded active. A true
+// IsRunning is running with no further provider call. Otherwise the
+// error-aware read decides: running when the session came up between the two
+// reads, not_running for an observed absence or dead pane (a nil error or
+// runtime.ErrSessionNotFound), and unobserved for any other error, the same
+// fail-closed rule the reconciler applies before it sweeps a session.
+func (m *Manager) runtimeLiveness(sessName string) Liveness {
+	if m.sp.IsRunning(sessName) {
+		return LivenessRunning
+	}
+	obs, err := runtime.ObserveLivenessWithError(m.sp, sessName, nil)
+	switch {
+	case err == nil && obs.Running:
+		return LivenessRunning
+	case err == nil, errors.Is(err, runtime.ErrSessionNotFound):
+		return LivenessNotRunning
+	default:
+		return LivenessUnobserved
+	}
 }
 
 // EnrichInfos applies EnrichInfo to each element in place and returns the same

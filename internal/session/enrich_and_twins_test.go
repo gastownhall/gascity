@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -23,8 +24,19 @@ func legacyEnrichFromBead(m *Manager, b beads.Bead) Info {
 		transport, _ := m.transportForBead(b, sessName)
 		info.Transport = transport
 		_ = m.routeACPIfNeeded(b.Metadata["provider"], transport, sessName)
-		if m.sp != nil && info.State == StateActive && !m.sp.IsRunning(sessName) {
-			info.State = StateAsleep
+		if m.sp != nil && info.State == StateActive {
+			info.Liveness = LivenessRunning
+			if !m.sp.IsRunning(sessName) {
+				info.State = StateAsleep
+				info.Liveness = LivenessNotRunning
+				obs, err := runtime.ObserveLivenessWithError(m.sp, sessName, nil)
+				if err == nil && obs.Running {
+					info.State = StateActive
+					info.Liveness = LivenessRunning
+				} else if err != nil && !errors.Is(err, runtime.ErrSessionNotFound) {
+					info.Liveness = LivenessUnobserved
+				}
+			}
 		}
 	}
 	if info.State == StateActive && m.sp != nil {
