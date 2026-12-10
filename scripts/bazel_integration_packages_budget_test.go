@@ -41,7 +41,9 @@ var integrationPackagesShards = map[string]int{
 	"//internal/bdflags:bdflags_test":                            1,
 	"//internal/beads/exec:exec_test":                            1,
 	"//internal/beads:beads_test":                                11,
+	"//internal/beads/proxyendpoint:proxyendpoint_test":          1,
 	"//internal/credentialprovider:credentialprovider_test":      1,
+	"//internal/doctor:doctor_test":                              1,
 	"//internal/orders:orders_test":                              1,
 	"//internal/processgroup:processgroup_test":                  1,
 	"//internal/runtime/acp:acp_test":                            1,
@@ -250,7 +252,12 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // Raised to 87 for //test/dolttest:dolttest_test (one
 // unsharded action that runs in about a second locally, 3 s under host load),
 // which adds a slot to the second wave but nothing to the lane's tail.
-const integrationPackagesTwoWaveExceptionPinned = 87
+// Raised to 89 for //internal/beads/proxyendpoint:proxyendpoint_test and
+// //internal/doctor:doctor_test, which joined the lane with their fake
+// BDPROXY1 listener tests (forward-port of #9882): two unsharded actions of
+// about 3 s and 16 s on rbe-west, inside the second wave and shorter than
+// its tail.
+const integrationPackagesTwoWaveExceptionPinned = 89
 
 // checkIntegrationPackagesJobsBudget reports whether total (the lane's test
 // action count) is acceptable against effective (its --jobs). total may
