@@ -2720,10 +2720,14 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						// Heartbeat-hold cancel lens (#6173): the not-desired arm's
 						// heartbeat keep never sees an orphaned drain whose reconciler ack
 						// is already published, because this branch runs first. Cancel it
-						// here too; the agent's own drain-ack is not orphanedDrainInFlight
-						// and is still honored.
-						if providerAlive && orphanedDrainInFlightInfo(infoPostHeal, sp, dt, name) &&
-							heartbeatKeepsUndesiredSeat(cityPath, cfg, infoPostHeal, suspState, clk.Now()) &&
+						// here too, only while the ack is the controller's own
+						// (drainAckOwnerOf): an orphaned drain still tracked beside the
+						// agent's own drain-ack does not make that ack the reconciler's,
+						// and an ack whose source cannot be read is markDrainAckStopPending's
+						// to defer.
+						if providerAlive && heartbeatKeepsUndesiredSeat(cityPath, cfg, infoPostHeal, suspState, clk.Now()) &&
+							drainAckOwnerOf(sp, name) == drainAckOwnerController &&
+							orphanedDrainInFlightInfo(infoPostHeal, sp, dt, name) &&
 							cancelOrphanedDrainForLiveClaimInfo(infoPostHeal, sp, dt, name) {
 							_ = dops.clearDrain(name)
 							template := normalizedSessionTemplateInfo(infoPostHeal, cfg)
@@ -2733,7 +2737,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							fmt.Fprintf(stdout, "Canceled drain-acked session '%s' (agent heartbeat hold)\n", name) //nolint:errcheck
 							if trace != nil {
 								trace.RecordDecision(TraceSiteDrainCancel, TraceReasonOrphaned, TraceOutcomeCancel, template, name, traceRecordPayload{
-									"heartbeat_held_until": strings.TrimSpace(infoPostHeal.HeldUntil),
+									"heartbeat_held_until": heartbeatHeldUntil(infoPostHeal),
 								})
 							}
 							continue
@@ -2882,7 +2886,8 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					// new work, which drops it from the desired set, but that is no
 					// verdict that the seat is orphaned. Keep it and cancel an orphaned
 					// drain already in flight; once the hold lapses it drains as before.
-					// Config removal and suspension are not kept (liveClaimVetoApplies).
+					// Config removal and suspension are not kept (liveClaimVetoApplies),
+					// nor a hold beside an operator's sleep reason.
 					if reason == "orphaned" && heartbeatKeepsUndesiredSeat(cityPath, cfg, infoPostHeal, suspState, clk.Now()) {
 						drainCanceled := cancelOrphanedDrainForLiveClaimInfo(infoPostHeal, sp, dt, name)
 						if trace != nil {
@@ -2892,7 +2897,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							}
 							trace.RecordDecision(TraceSiteReconcilerOrphaned, TraceReasonCode(reason), TraceOutcomeKeptOpen, template, name, traceRecordPayload{
 								"provider_alive":       providerAlive,
-								"heartbeat_held_until": strings.TrimSpace(infoPostHeal.HeldUntil),
+								"heartbeat_held_until": heartbeatHeldUntil(infoPostHeal),
 								"drain_canceled":       drainCanceled,
 							})
 						}

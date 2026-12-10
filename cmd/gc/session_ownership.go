@@ -76,13 +76,24 @@ func heartbeatKeepsUndesiredSeat(cityPath string, cfg *config.City, info session
 
 // heartbeatHoldsConfiguredPoolSeat is the pure half of
 // heartbeatKeepsUndesiredSeat, without the suspension read: an agent heartbeat
-// holds info, a pool-managed, non-named seat whose agent is configured. The v2
-// decide uses it alone, because its allocation already classifies a suspended
-// agent's, rig's or city's seat as a suspended drain, never an orphaned one.
+// holds info, a pool-managed, non-named seat whose agent is configured. A hold
+// beside an operator's sleep reason (Disposition.Reason: user-hold, killed,
+// city-stop) is the operator's, not a heartbeat, even with no sleep_intent. The
+// v2 decide uses it alone, because its allocation already classifies a
+// suspended agent's, rig's or city's seat as a suspended drain, never an
+// orphaned one.
 func heartbeatHoldsConfiguredPoolSeat(cfg *config.City, info sessionpkg.Info, now time.Time) bool {
-	return cfg != nil && isPoolManagedSessionInfo(info) && !isNamedSessionInfo(info) &&
-		sessionAgentConfigInfo(cfg, info) != nil &&
-		sessionpkg.DispositionOfInfo(info).HeartbeatHeld(now)
+	if cfg == nil || !isPoolManagedSessionInfo(info) || isNamedSessionInfo(info) || sessionAgentConfigInfo(cfg, info) == nil {
+		return false
+	}
+	d := sessionpkg.DispositionOfInfo(info)
+	return d.HeartbeatHeld(now) && d.Reason == ""
+}
+
+// heartbeatHeldUntil is info's heartbeat hold read off its Disposition, in the
+// form `gc runtime heartbeat` prints, for the heartbeat keep's traces.
+func heartbeatHeldUntil(info sessionpkg.Info) string {
+	return sessionpkg.DispositionOfInfo(info).Heartbeat.UTC().Format(time.RFC3339)
 }
 
 // sessionOwnsLiveClaim reports whether the session still owns the work bead it

@@ -613,6 +613,13 @@ func TestHeartbeatKeepsUndesiredSeatScope(t *testing.T) {
 		{name: "user-hold intent", meta: map[string]string{"held_until": at(45 * time.Minute), "sleep_intent": "user-hold"}, cfg: cfg},
 		{name: "wait-hold intent", meta: map[string]string{"held_until": at(45 * time.Minute), "sleep_intent": "wait-hold"}, cfg: cfg},
 		{name: "idle-stop-pending intent", meta: map[string]string{"held_until": at(45 * time.Minute), "sleep_intent": "idle-stop-pending"}, cfg: cfg},
+		// An operator's sleep reason (Disposition.Reason) makes the hold the
+		// operator's even with no sleep_intent; any other reason left on the
+		// row does not.
+		{name: "operator sleep reason user-hold", meta: map[string]string{"held_until": at(45 * time.Minute), "sleep_reason": "user-hold"}, cfg: cfg},
+		{name: "operator sleep reason killed", meta: map[string]string{"held_until": at(45 * time.Minute), "sleep_reason": "killed"}, cfg: cfg},
+		{name: "operator sleep reason city-stop", meta: map[string]string{"held_until": at(45 * time.Minute), "sleep_reason": "city-stop"}, cfg: cfg},
+		{name: "non-operator sleep reason", meta: map[string]string{"held_until": at(45 * time.Minute), "sleep_reason": "idle"}, cfg: cfg, want: true},
 		{name: "expired hold", meta: map[string]string{"held_until": at(-time.Minute)}, cfg: cfg},
 		{name: "hold beyond the heartbeat horizon", meta: map[string]string{"held_until": at(14 * time.Hour)}, cfg: cfg},
 		{name: "unreadable hold", meta: map[string]string{"held_until": "tomorrow"}, cfg: cfg},
@@ -678,6 +685,10 @@ func heartbeatVariants() []ownershipVariant {
 		{name: "agent removed from config", apply: func(_ *testing.T, f *ownershipFixture) {
 			f.heartbeatHold()
 			f.env.cfg = &config.City{Agents: []config.Agent{{Name: "other"}}}
+		}},
+		{name: "operator sleep reason", apply: func(_ *testing.T, f *ownershipFixture) {
+			f.heartbeatHold()
+			f.env.setSessionMetadata(&f.session, map[string]string{"sleep_reason": "user-hold"})
 		}},
 		{name: "expired hold", apply: func(_ *testing.T, f *ownershipFixture) { f.holdAt(-time.Minute) }},
 		{name: "hold beyond the heartbeat horizon", apply: func(_ *testing.T, f *ownershipFixture) { f.holdAt(14 * time.Hour) }},
@@ -759,7 +770,8 @@ func TestHeartbeatHoldKeepsUndesiredPoolSeatUntilHoldEnds(t *testing.T) {
 // TestHeartbeatHoldCancelsInFlightOrphanedDrain: under the hold, a
 // reconciler-owned orphaned drain in flight is canceled (tracker entry gone,
 // reconciler ack cleared), while the agent's own drain-ack still stops the
-// seat.
+// seat, with or without an orphaned drain in flight beside it, and an ack
+// whose source is unreadable is left as it is.
 func TestHeartbeatHoldCancelsInFlightOrphanedDrain(t *testing.T) {
 	for _, acked := range []bool{false, true} {
 		t.Run(map[bool]string{false: "tracked", true: "reconciler ack published"}[acked], func(t *testing.T) {
@@ -789,4 +801,55 @@ func TestHeartbeatHoldCancelsInFlightOrphanedDrain(t *testing.T) {
 			t.Fatalf("stop observation = %q, want stop-pending: the agent's own drain-ack is not the heartbeat keep's to cancel; stdout:\n%s", why, f.env.stdout.String())
 		}
 	})
+	// The agent's own drain-ack beside a reconciler orphaned drain still in
+	// flight: tracked only, or with the reconciler's ack published and then
+	// replaced by the agent's. The tracked drain does not make the ack the
+	// reconciler's, so the agent's ack stops the seat and is never cleared.
+	for _, published := range []bool{false, true} {
+		t.Run(map[bool]string{false: "agent ack beside a tracked orphaned drain", true: "agent ack after the reconciler ack published"}[published], func(t *testing.T) {
+			f := newOwnershipFixture(t)
+			f.heartbeatHold()
+			f.beginInFlightOrphanedDrain(t, "orphaned", published)
+			f.agentDrainAck(t)
+			f.env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{f.session}, map[string]int{}, f.dops)
+			if _, why := f.stopObservation(t); why != "stop-pending" {
+				t.Fatalf("stop observation = %q, want stop-pending: a tracked orphaned drain does not make the agent's drain-ack the heartbeat keep's to cancel; stdout:\n%s", why, f.env.stdout.String())
+			}
+			if slices.Contains(f.dops.clearDrainCalls, ownershipWorkerName) {
+				t.Fatalf("clearDrain calls = %v, want the agent's drain ack kept for %s", f.dops.clearDrainCalls, ownershipWorkerName)
+			}
+		})
+	}
+	// An ack whose source cannot be read is no one's to cancel yet: the
+	// heartbeat keep leaves the ack and its tracked drain for a tick that can
+	// read it.
+	t.Run("ack source unreadable", func(t *testing.T) {
+		f := newOwnershipFixture(t)
+		f.heartbeatHold()
+		f.beginInFlightOrphanedDrain(t, "orphaned", true)
+		f.env.sp.GetMetaErrors[ownershipWorkerName] = map[string]error{reconcilerDrainAckSourceKey: errors.New("transient metadata read failure")}
+		f.env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{f.session}, map[string]int{}, f.dops)
+		if slices.Contains(f.dops.clearDrainCalls, ownershipWorkerName) {
+			t.Fatalf("clearDrain calls = %v, want no clear while the ack's source is unreadable; stdout:\n%s", f.dops.clearDrainCalls, f.env.stdout.String())
+		}
+		if ds := f.env.dt.get(f.session.ID); ds == nil || ds.reason != "orphaned" {
+			t.Fatalf("tracked drain = %+v, want the orphaned drain kept while its ack's source is unreadable; stdout:\n%s", ds, f.env.stdout.String())
+		}
+		if ack, _ := f.env.sp.GetMeta(ownershipWorkerName, "GC_DRAIN_ACK"); ack != "1" {
+			t.Fatalf("GC_DRAIN_ACK = %q, want the ack kept while its source is unreadable", ack)
+		}
+	})
+}
+
+// agentDrainAck is the agent's own `gc runtime drain-ack`: the runtime's ack
+// metadata, sourced to the agent, as providerDrainOps writes it, and the
+// fixture's drain ops reporting the ack.
+func (f *ownershipFixture) agentDrainAck(t *testing.T) {
+	t.Helper()
+	if err := (&providerDrainOps{sp: f.env.sp}).setDrainAck(ownershipWorkerName); err != nil {
+		t.Fatalf("providerDrainOps.setDrainAck: %v", err)
+	}
+	if err := f.dops.setDrainAck(ownershipWorkerName); err != nil {
+		t.Fatalf("setDrainAck: %v", err)
+	}
 }

@@ -829,6 +829,8 @@ func TestHeartbeatHoldScopeExclusionsDrainAsToday(t *testing.T) {
 		{"non-pool row", without(heartbeatPoolSeat, poolManagedMetadataKey, "pool_slot"), drainOrphaned, heartbeatPoolConfig, true},
 		{"named row", with(heartbeatPoolSeat, "configured_named_session", "true"), drainOrphaned, heartbeatPoolConfig, true},
 		{"user-hold intent", with(heartbeatPoolSeat, "sleep_intent", "user-hold"), drainOrphaned, heartbeatPoolConfig, false},
+		{"operator sleep reason user-hold", with(heartbeatPoolSeat, "sleep_reason", "user-hold"), drainOrphaned, heartbeatPoolConfig, true},
+		{"operator sleep reason city-stop", with(heartbeatPoolSeat, "sleep_reason", "city-stop"), drainOrphaned, heartbeatPoolConfig, true},
 		{"hold beyond the heartbeat horizon", with(heartbeatPoolSeat, "held_until", rowAt(14*time.Hour)), drainOrphaned, heartbeatPoolConfig, true},
 		// An expired hold is the timer heal's to clear first; the begin follows.
 		{"expired hold", with(heartbeatPoolSeat, "held_until", rowAt(-time.Minute)), drainOrphaned, heartbeatPoolConfig, false},
