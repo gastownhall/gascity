@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -3075,4 +3076,124 @@ func TestSpawnNextAttemptRootHolderLookupResolvesContainer(t *testing.T) {
 			t.Errorf("attempt 2 assignee = %q, want gc-wisp-holder read from the store", attempt2.Assignee)
 		}
 	})
+}
+
+// AC-3: under a held root, a retry step that is not eligible keeps its routed
+// assignment, and a one-shot pool keeps losing the affinity pair.
+func TestSpawnNextAttemptRootHolderPinSkipsIneligibleSteps(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		mutate       func(*formula.Step)
+		wantLabel    string
+		wantAffinity string
+	}{
+		{name: "missing affinity", mutate: func(s *formula.Step) { delete(s.Metadata, "gc.session_affinity") }},
+		{name: "non-require affinity", mutate: func(s *formula.Step) { s.Metadata["gc.session_affinity"] = "prefer" }, wantAffinity: "prefer"},
+		{name: "blank continuation group", mutate: func(s *formula.Step) { s.Metadata["gc.continuation_group"] = "  " }, wantAffinity: "require"},
+		{name: "dispatch hold", mutate: func(s *formula.Step) { s.Labels = []string{beadmeta.HoldExternalLabel} }, wantLabel: beadmeta.HoldExternalLabel, wantAffinity: "require"},
+		{name: "one-shot pool", mutate: func(s *formula.Step) { s.Metadata["gc.run_target"] = "one-shot-lane" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cityPath := writeAffineRetryCity(t)
+			store := beads.NewMemStore()
+			root := makeHeldRoot(t, store, "in_progress", "gc-wisp-holder", nil)
+			spec := affineRetrySpec()
+			tc.mutate(spec)
+			control := makeAffineRetryControl(t, store, root.ID, spec, nil)
+
+			if _, err := processRetryControl(beadstest.Graph(store), control, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath}); err != nil {
+				t.Fatalf("processRetryControl: %v", err)
+			}
+			attempt2 := findAttemptByRef(t, store, root.ID, "mol-test.review.attempt.2")
+			if attempt2.ID == "" {
+				t.Fatal("attempt 2 not created")
+			}
+			if attempt2.Assignee != "" {
+				t.Errorf("attempt 2 assignee = %q, want unassigned", attempt2.Assignee)
+			}
+			if got := attempt2.Metadata["gc.session_affinity"]; got != tc.wantAffinity {
+				t.Errorf("attempt 2 gc.session_affinity = %q, want %q", got, tc.wantAffinity)
+			}
+			if tc.wantLabel != "" && !slices.Contains(attempt2.Labels, tc.wantLabel) {
+				t.Errorf("attempt 2 labels = %v, want %q kept", attempt2.Labels, tc.wantLabel)
+			}
+		})
+	}
+
+	t.Run("direct session binding", func(t *testing.T) {
+		t.Parallel()
+		cityPath, sessions, sessionID := namedWorkerSessionCity(t)
+		store := beads.NewMemStore()
+		root := makeHeldRoot(t, store, "in_progress", "gc-wisp-holder", nil)
+		spec := affineRetrySpec()
+		spec.Metadata["gc.run_target"] = "worker"
+		control := makeAffineRetryControl(t, store, root.ID, spec, nil)
+
+		if _, err := processRetryControl(beadstest.Graph(store), control, ProcessOptions{
+			Work:     beadstest.Work(store),
+			Sessions: beadstest.Sessions(sessions),
+			CityPath: cityPath,
+		}); err != nil {
+			t.Fatalf("processRetryControl: %v", err)
+		}
+		attempt2 := findAttemptByRef(t, store, root.ID, "mol-test.review.attempt.2")
+		if attempt2.Assignee != sessionID {
+			t.Errorf("attempt 2 assignee = %q, want the direct session %q", attempt2.Assignee, sessionID)
+		}
+	})
+}
+
+// AC-3: the pin skips control and topology kinds, populated assignees and
+// dispatch holds even when they carry the affinity pair.
+func TestInheritRootHolderAssigneeSkipsIneligibleRecipeSteps(t *testing.T) {
+	t.Parallel()
+
+	affine := func(id, kind string, labels []string, assignee string) formula.RecipeStep {
+		return formula.RecipeStep{
+			ID:       id,
+			Labels:   labels,
+			Assignee: assignee,
+			Metadata: map[string]string{
+				"gc.kind":               kind,
+				"gc.session_affinity":   "require",
+				"gc.continuation_group": "main",
+			},
+		}
+	}
+	recipe := &formula.Recipe{Steps: []formula.RecipeStep{
+		affine("work", beadmeta.KindTask, nil, ""),
+		affine("work-padded", beadmeta.KindTask, nil, ""),
+		affine("retry-control", beadmeta.KindRetry, nil, ""),
+		affine("check-control", beadmeta.KindCheck, nil, ""),
+		affine("workflow", beadmeta.KindWorkflow, nil, ""),
+		affine("scope", beadmeta.KindScope, nil, ""),
+		affine("spec", beadmeta.KindSpec, nil, ""),
+		affine("held", beadmeta.KindTask, []string{beadmeta.HoldMayorLabel}, ""),
+		affine("assigned", beadmeta.KindTask, nil, "gc-direct-session"),
+	}}
+	recipe.Steps[1].Metadata["gc.session_affinity"] = " require "
+	root := beads.Bead{ID: "gc-root", Status: "in_progress", Assignee: "gc-wisp-holder"}
+	control := beads.Bead{ID: "gc-control", Metadata: map[string]string{"gc.root_bead_id": root.ID}}
+
+	inheritRootHolderAssignee(beadstest.Graph(beads.NewMemStore()), control, recipe, ProcessOptions{gateRoot: &root})
+
+	want := map[string]string{
+		"work":          "gc-wisp-holder",
+		"work-padded":   "gc-wisp-holder",
+		"retry-control": "",
+		"check-control": "",
+		"workflow":      "",
+		"scope":         "",
+		"spec":          "",
+		"held":          "",
+		"assigned":      "gc-direct-session",
+	}
+	for _, step := range recipe.Steps {
+		if step.Assignee != want[step.ID] {
+			t.Errorf("step %s assignee = %q, want %q", step.ID, step.Assignee, want[step.ID])
+		}
+	}
 }

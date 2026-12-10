@@ -992,18 +992,14 @@ func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recip
 	var pinned []*formula.RecipeStep
 	for i := range recipe.Steps {
 		step := &recipe.Steps[i]
-		kind := step.Metadata[beadmeta.KindMetadataKey]
-		if kind == beadmeta.KindSpec || isAttemptControlKind(kind) || strings.TrimSpace(step.Assignee) != "" {
+		if !rootHolderPinEligible(step) {
 			continue
 		}
 		// An attempt routed to a different lane than the one holding the root is never pinned to that holder.
 		if routed := strings.TrimSpace(step.Metadata[beadmeta.RoutedToMetadataKey]); lane != "" && routed != "" && routed != lane {
 			continue
 		}
-		if step.Metadata[beadmeta.SessionAffinityMetadataKey] == "require" &&
-			strings.TrimSpace(step.Metadata[beadmeta.ContinuationGroupMetadataKey]) != "" {
-			pinned = append(pinned, step)
-		}
+		pinned = append(pinned, step)
 	}
 	// Read the root only when an affine step needs it: the common retry pays no extra store call.
 	if len(pinned) == 0 {
@@ -1025,6 +1021,22 @@ func inheritRootHolderAssignee(store beads.GraphStore, control beads.Bead, recip
 		step.Assignee = root.Assignee
 		opts.tracef("attempt-root-holder pinned control=%s root=%s step=%s assignee=%s", control.ID, rootID, step.ID, root.Assignee)
 	}
+}
+
+// rootHolderPinEligible reports whether a routed recipe step is unassigned,
+// session-affine worker work: it requires session affinity within a nonblank
+// continuation group, is no control or workflow-topology bead, and carries no
+// dispatch hold. A populated assignee (a direct-session binding) is kept.
+func rootHolderPinEligible(step *formula.RecipeStep) bool {
+	kind := strings.TrimSpace(step.Metadata[beadmeta.KindMetadataKey])
+	if isAttemptControlKind(kind) || slices.Contains(beadmeta.WorkflowTopologyKinds, kind) {
+		return false
+	}
+	if strings.TrimSpace(step.Assignee) != "" || beadmeta.HasDispatchHold(step.Labels) {
+		return false
+	}
+	return strings.TrimSpace(step.Metadata[beadmeta.SessionAffinityMetadataKey]) == "require" &&
+		strings.TrimSpace(step.Metadata[beadmeta.ContinuationGroupMetadataKey]) != ""
 }
 
 // rootHolderSnapshot returns the workflow root rootID, reusing ProcessControl's
