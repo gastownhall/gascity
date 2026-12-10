@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -663,4 +664,135 @@ func TestWorkflowInputDonePendingAfterInputConvoyRepointed(t *testing.T) {
 	if done {
 		t.Fatalf("workflowInputDone(%s) = complete for root %s: the root's own drain fanned input convoy %s out into 1 item, so its terminal members are the drain's progress and open step %s still waits; retiring would skip publish/finalize (#9325)", step.ID, rootID, input.ID, step.ID)
 	}
+}
+
+// TestWorkflowInputDonePendingWhenOwnDrainConsumedLaunchConvoy is #9325's
+// second shape: nothing is repointed (gc.input_convoy_id still names the
+// launch convoy, and gc.var.convoy_id names it too), but the workflow's own
+// drain fanned that launch convoy out — `implement --on <convoy>` — so once
+// the members close, that progress must hold the workflow's post-drain steps
+// pending instead of retiring them.
+func TestWorkflowInputDonePendingWhenOwnDrainConsumedLaunchConvoy(t *testing.T) {
+	store, root, input, step := seedDrainedInputWorkflow(t, false, 2)
+	addClosedDrainStep(t, store, root.ID, input.ID, "2")
+
+	rootID, done, err := workflowInputCompleteIn(store, step, nil)
+	if err != nil {
+		t.Fatalf("workflowInputDone(%s): %v", step.ID, err)
+	}
+	if done {
+		t.Fatalf("workflowInputDone(%s) = complete for root %s: the root's own drain fanned its launch convoy %s out into 2 items, so the terminal members are the drain's progress and open step %s still waits (#9325)", step.ID, rootID, input.ID, step.ID)
+	}
+}
+
+// TestWorkflowInputDoneDrainRecordScope pins which drain records hold a
+// workflow pending: a drain of THIS root over the input convoy it names,
+// with rows. Another workflow's drain of the same convoy retires nothing,
+// nor does this root's stale record of a convoy it no longer names — while
+// one drain with rows among several without still holds it.
+func TestWorkflowInputDoneDrainRecordScope(t *testing.T) {
+	t.Run("another roots drain of the same convoy retires", func(t *testing.T) {
+		store, _, input, step := seedDrainedInputWorkflow(t, false, 1)
+		otherRoot, err := store.Create(beads.Bead{Title: "other workflow", Metadata: map[string]string{
+			beadmeta.KindMetadataKey:          beadmeta.KindWorkflow,
+			beadmeta.InputConvoyIDMetadataKey: input.ID,
+		}})
+		if err != nil {
+			t.Fatalf("create other root: %v", err)
+		}
+		addClosedDrainStep(t, store, otherRoot.ID, input.ID, "1")
+
+		if _, done, err := workflowInputCompleteIn(store, step, nil); err != nil || !done {
+			t.Fatalf("workflowInputDone = done=%v err=%v; another workflow's drain of the convoy is not this root's work in progress, want complete", done, err)
+		}
+	})
+	t.Run("this roots stale record of another convoy retires", func(t *testing.T) {
+		store, root, _, step := seedDrainedInputWorkflow(t, false, 1)
+		stale, err := store.Create(beads.Bead{Title: "stale convoy", Type: "convoy"})
+		if err != nil {
+			t.Fatalf("create stale convoy: %v", err)
+		}
+		addClosedDrainStep(t, store, root.ID, stale.ID, "1")
+
+		if _, done, err := workflowInputCompleteIn(store, step, nil); err != nil || !done {
+			t.Fatalf("workflowInputDone = done=%v err=%v; a drain record of a convoy the root no longer names is stale, want complete", done, err)
+		}
+	})
+	t.Run("one drain with rows among several without holds", func(t *testing.T) {
+		store, root, input, step := seedDrainedInputWorkflow(t, false, 2)
+		addClosedDrainStep(t, store, root.ID, input.ID, "0")
+		addClosedDrainStep(t, store, root.ID, input.ID, "1")
+
+		if _, done, err := workflowInputCompleteIn(store, step, nil); err != nil || done {
+			t.Fatalf("workflowInputDone = done=%v err=%v; one of the root's drains over the convoy fanned rows out, want pending", done, err)
+		}
+	})
+}
+
+// drainLookupFailingStore fails exactly the drain-record lookup (a List keyed
+// on gc.drain_parent_convoy_id) and answers every other read through the
+// wrapped store.
+type drainLookupFailingStore struct {
+	beads.Store
+	err error
+}
+
+func (s drainLookupFailingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if _, isDrainLookup := query.Metadata[beadmeta.DrainParentConvoyIDMetadataKey]; isDrainLookup {
+		return nil, s.err
+	}
+	return s.Store.List(query)
+}
+
+// TestWorkflowInputDonePendingWhenDrainLookupFails pins the failure mode of
+// the drain-record read: a store that cannot answer it holds the workflow
+// pending and returns the error naming the root and the convoy, and the
+// retirement keeps the candidate, so a store hiccup can never suppress real
+// work (hookRetireIfInputSettled's error path).
+func TestWorkflowInputDonePendingWhenDrainLookupFails(t *testing.T) {
+	store, root, input, step := seedDrainedInputWorkflow(t, true, 1)
+	addClosedDrainStep(t, store, root.ID, input.ID, "1")
+	failing := drainLookupFailingStore{Store: store, err: errors.New("drain index offline")}
+
+	_, done, err := workflowInputCompleteIn(failing, step, nil)
+	if err == nil || done {
+		t.Fatalf("workflowInputDone = done=%v err=%v; a failed drain lookup must hold the workflow pending and surface the error", done, err)
+	}
+	for _, id := range []string{root.ID, input.ID} {
+		if !strings.Contains(err.Error(), id) {
+			t.Fatalf("workflowInputDone error = %q; want it to name the root %s and the convoy %s it could not look up drains for", err.Error(), root.ID, input.ID)
+		}
+	}
+
+	var stderr bytes.Buffer
+	ops := hookClaimOps{
+		InputVerdict: func(ctx context.Context, _ string, _ []string, candidate beads.Bead, ids []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
+			return workflowInputDone(ctx, beadstest.Work(failing), candidate, ids, prove)
+		},
+		RetireWorkflow: func(context.Context, string, []string, workflowInputVerdict) error {
+			t.Fatal("retired a workflow whose drain lookup failed")
+			return nil
+		},
+	}
+	opts := hookClaimOptions{
+		Assignee:           "worker-1",
+		IdentityCandidates: []string{"worker-1"},
+		RouteTargets:       []string{"rig/worker"},
+	}
+	kept := retireDoneWorkflowCandidates([]beads.Bead{step}, opts, ops, "/work", &stderr)
+	if len(kept) != 1 || kept[0].ID != step.ID {
+		t.Fatalf("kept = %v (stderr=%q); a workflow whose drain lookup failed must keep its candidate", keptIDs(kept), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "checking input convoy") {
+		t.Fatalf("stderr = %q; want the lookup failure logged", stderr.String())
+	}
+}
+
+// keptIDs lists the ids of kept candidates for failure messages.
+func keptIDs(kept []beads.Bead) []string {
+	ids := make([]string, len(kept))
+	for i, b := range kept {
+		ids[i] = b.ID
+	}
+	return ids
 }
