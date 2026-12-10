@@ -2717,6 +2717,27 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 								continue
 							}
 						}
+						// Heartbeat-hold cancel lens (#6173): the not-desired arm's
+						// heartbeat keep never sees an orphaned drain whose reconciler ack
+						// is already published, because this branch runs first. Cancel it
+						// here too; the agent's own drain-ack is not orphanedDrainInFlight
+						// and is still honored.
+						if providerAlive && orphanedDrainInFlightInfo(infoPostHeal, sp, dt, name) &&
+							heartbeatKeepsUndesiredSeat(cityPath, cfg, infoPostHeal, suspState, clk.Now()) &&
+							cancelOrphanedDrainForLiveClaimInfo(infoPostHeal, sp, dt, name) {
+							_ = dops.clearDrain(name)
+							template := normalizedSessionTemplateInfo(infoPostHeal, cfg)
+							if template == "" {
+								template = infoPostHeal.Template
+							}
+							fmt.Fprintf(stdout, "Canceled drain-acked session '%s' (agent heartbeat hold)\n", name) //nolint:errcheck
+							if trace != nil {
+								trace.RecordDecision(TraceSiteDrainCancel, TraceReasonOrphaned, TraceOutcomeCancel, template, name, traceRecordPayload{
+									"heartbeat_held_until": strings.TrimSpace(infoPostHeal.HeldUntil),
+								})
+							}
+							continue
+						}
 						if providerAlive && hasAssignedWork {
 							if cancelSessionDrainForAssignedWorkInfo(infoPostHeal, sp, dt) ||
 								cancelRecoveredDrainForAssignedWorkInfo(infoPostHeal, sp, name) {
