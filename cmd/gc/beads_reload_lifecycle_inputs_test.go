@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -486,5 +487,105 @@ func TestNormalizeBeadsLifecycleScopePath(t *testing.T) {
 	// A pathless city with no city root must not panic or invent a root.
 	if got := normalizeBeadsLifecycleScopePath("", ""); got != "" {
 		t.Errorf("normalizeBeadsLifecycleScopePath(\"\", \"\") = %q, want empty", got)
+	}
+}
+
+// The gate skips only on a resolved capture that equals the record. A capture
+// that failed decides unresolvable even over a record, so the lifecycle runs
+// instead of the reload failing on an input the lifecycle may never read.
+func TestBeadsReloadLifecycleDecision(t *testing.T) {
+	recorded := beadsLifecycleInputs{Provider: "file"}
+	differing := beadsLifecycleInputs{Provider: "bd"}
+	captureErr := errors.New("resolve workspace bd pin: not executable")
+	cases := []struct {
+		name       string
+		candidate  beadsLifecycleInputs
+		captureErr error
+		hasPrior   bool
+		want       string
+	}{
+		{name: "resolved and equal to the record", candidate: recorded, hasPrior: true, want: beadsLifecycleDecisionUnchanged},
+		{name: "resolved and differing from the record", candidate: differing, hasPrior: true, want: beadsLifecycleDecisionChanged},
+		{name: "resolved without a record", candidate: recorded, want: beadsLifecycleDecisionUnrecorded},
+		{name: "unresolved over an equal record", candidate: recorded, captureErr: captureErr, hasPrior: true, want: beadsLifecycleDecisionUnresolvable},
+		{name: "unresolved without a record", candidate: recorded, captureErr: captureErr, want: beadsLifecycleDecisionUnresolvable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := beadsReloadLifecycleDecision(tc.candidate, tc.captureErr, recorded, tc.hasPrior)
+			if got != tc.want {
+				t.Errorf("decision = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// changed_inputs names exactly the top-level inputs that differ, so a trace
+// can tell a [beads] edit from a rig or suspension change, and it names
+// nothing when the captures are equal.
+func TestBeadsLifecycleInputsChanged(t *testing.T) {
+	clearInheritedBeadsEnv(t)
+	const base = "[workspace]\nname = \"test-city\"\n\n[beads]\nprovider = \"file\"\n\n[[rigs]]\nname = \"alpha\"\npath = \"rigs/alpha\"\n"
+	cityPath, cfg := lifecycleInputsTestCity(t, base)
+	baseInputs, err := captureBeadsLifecycleInputs(cityPath, cfg)
+	if err != nil {
+		t.Fatalf("capture base inputs: %v", err)
+	}
+	if got := beadsLifecycleInputsChanged(baseInputs, captureLifecycleInputsForToml(t, cityPath, base+"\n[daemon]\nshutdown_timeout = \"1s\"\n")); len(got) != 0 {
+		t.Errorf("changed inputs for a [daemon]-only edit = %v, want none", got)
+	}
+	cases := []struct {
+		name string
+		toml string
+		want []string
+	}{
+		{
+			name: "beads event hooks",
+			toml: replaceBeadsLine(base, "\n[beads]\nprovider = \"file\"\nevent_hooks = false\n"),
+			want: []string{"Beads"},
+		},
+		{
+			name: "rig dolt host",
+			toml: base + "dolt_host = \"dolt.internal\"\n",
+			want: []string{"Rigs"},
+		},
+		{
+			name: "workspace prefix",
+			toml: "[workspace]\nname = \"test-city\"\nprefix = \"zz\"\n\n[beads]\nprovider = \"file\"\n\n[[rigs]]\nname = \"alpha\"\npath = \"rigs/alpha\"\n",
+			want: []string{"Workspace", "HQPrefix"},
+		},
+		{
+			// The rig inherits the city's idle timeout, so one [beads] edit
+			// names three inputs, in declaration order.
+			name: "city proxied idle timeout",
+			toml: replaceBeadsLine(base, "\n[beads]\nprovider = \"file\"\nproxied_idle_timeout = \"45m\"\n"),
+			want: []string{"Beads", "Rigs", "ProxiedIdleTimeout"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := beadsLifecycleInputsChanged(baseInputs, captureLifecycleInputsForToml(t, cityPath, tc.toml))
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("changed inputs = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	t.Run("suspension", func(t *testing.T) {
+		writeSuspensionState(t, cityPath, `{"city":{"suspended":true},"updated_at":"2026-12-10T01:00:00Z"}`)
+		got := beadsLifecycleInputsChanged(baseInputs, captureLifecycleInputsForToml(t, cityPath, base))
+		if want := []string{"CitySuspended", "SuspensionEpoch"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("changed inputs = %v, want %v", got, want)
+		}
+	})
+}
+
+// changed_inputs reads the snapshot through reflection, which can name only
+// exported fields: an unexported input would panic the reload's trace record.
+func TestBeadsLifecycleInputsFieldsAreExported(t *testing.T) {
+	rt := reflect.TypeOf(beadsLifecycleInputs{})
+	for i := 0; i < rt.NumField(); i++ {
+		if field := rt.Field(i); !field.IsExported() {
+			t.Errorf("beadsLifecycleInputs.%s is unexported; changed_inputs cannot name it", field.Name)
+		}
 	}
 }

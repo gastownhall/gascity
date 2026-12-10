@@ -12,11 +12,15 @@ import (
 )
 
 // Decision names for the changed-revision reload gate, recorded in the
-// beads_lifecycle trace operation.
+// beads_lifecycle trace operation. Only unchanged skips the lifecycle;
+// changed (an input differs from the record), unrecorded (there is no record)
+// and unresolvable (the candidate's inputs could not be resolved, so there is
+// nothing to compare) run it.
 const (
-	beadsLifecycleDecisionUnchanged  = "unchanged"
-	beadsLifecycleDecisionChanged    = "changed"
-	beadsLifecycleDecisionUnrecorded = "unrecorded"
+	beadsLifecycleDecisionUnchanged    = "unchanged"
+	beadsLifecycleDecisionChanged      = "changed"
+	beadsLifecycleDecisionUnrecorded   = "unrecorded"
+	beadsLifecycleDecisionUnresolvable = "unresolvable"
 )
 
 // beadsLifecycleRigInputs is the projection of one [[rigs]] entry the beads
@@ -172,6 +176,38 @@ func beadsLifecycleInputsEqual(a, b beadsLifecycleInputs) bool {
 	return reflect.DeepEqual(a, b)
 }
 
+// beadsLifecycleInputsChanged names the top-level inputs that differ between
+// two captures, in declaration order: the trace's changed_inputs. It returns
+// names only, so no configuration value leaves the snapshot, and it is empty
+// exactly when beadsLifecycleInputsEqual holds.
+func beadsLifecycleInputsChanged(a, b beadsLifecycleInputs) []string {
+	av, bv := reflect.ValueOf(a), reflect.ValueOf(b)
+	var changed []string
+	for i := 0; i < av.NumField(); i++ {
+		if !reflect.DeepEqual(av.Field(i).Interface(), bv.Field(i).Interface()) {
+			changed = append(changed, av.Type().Field(i).Name)
+		}
+	}
+	return changed
+}
+
+// beadsReloadLifecycleDecision decides the changed-revision reload gate from
+// the candidate's capture and the record of the last successful run. A capture
+// that failed decides unresolvable whatever the record holds: there is nothing
+// to compare, so the lifecycle runs.
+func beadsReloadLifecycleDecision(candidate beadsLifecycleInputs, captureErr error, prior beadsLifecycleInputs, hasPrior bool) string {
+	switch {
+	case captureErr != nil:
+		return beadsLifecycleDecisionUnresolvable
+	case !hasPrior:
+		return beadsLifecycleDecisionUnrecorded
+	case beadsLifecycleInputsEqual(prior, candidate):
+		return beadsLifecycleDecisionUnchanged
+	default:
+		return beadsLifecycleDecisionChanged
+	}
+}
+
 // normalizeBeadsLifecycleScopePath resolves a configured scope path the way
 // the suspension view does: empty stays empty (the scope skips initialization),
 // a relative path resolves against the city, and the result is normalized for
@@ -216,6 +252,87 @@ func retainBeadsReloadLifecycleInputs(cityPath string, cfg *config.City, candida
 		return
 	}
 	recordBeadsReloadLifecycleInputs(cityPath, fresh)
+}
+
+// beadsReloadLifecycleCandidate is a reload candidate's side of the gate: the
+// lifecycle inputs captured from it, and whether they resolved.
+type beadsReloadLifecycleCandidate struct {
+	inputs   beadsLifecycleInputs
+	resolved bool
+}
+
+// retainPublished re-establishes the snapshot once the candidate's config is
+// published (retainBeadsReloadLifecycleInputs). A candidate whose inputs did
+// not resolve leaves no snapshot, so the next reload runs the lifecycle again.
+func (c beadsReloadLifecycleCandidate) retainPublished(cityPath string, cfg *config.City) {
+	if c.resolved {
+		retainBeadsReloadLifecycleInputs(cityPath, cfg, c.inputs)
+	}
+}
+
+// runReloadBeadsLifecycle is the bead-lifecycle step of a changed-revision
+// reload. It captures the candidate's lifecycle inputs and voids the record,
+// which only a published candidate re-establishes (retainPublished). When the
+// inputs equal the record of the last successful run it skips the lifecycle
+// (#8848) and runs only the guards a skip must still run; every other decision
+// runs the lifecycle with the transient-failure retry. Inputs that cannot be
+// resolved therefore never skip and never fail the reload by themselves: the
+// lifecycle runs and reports its own errors, as at boot. One always-on trace
+// operation records the outcome (skipped, complete or failed), the decision,
+// for a changed decision the names of the inputs that differ, the attempts a
+// run took, and the duration: names and counts only, never configuration
+// values.
+func (cr *CityRuntime) runReloadBeadsLifecycle(cityRoot string, nextCfg *config.City, trace *sessionReconcilerTraceCycle, appendWarning func(string)) (beadsReloadLifecycleCandidate, error) {
+	started := time.Now()
+	inputs, captureErr := captureBeadsLifecycleInputs(cityRoot, nextCfg)
+	prior, hasPrior := beadsReloadLifecycleRecordFor(cityRoot)
+	clearBeadsReloadLifecycleRecord(cityRoot)
+	decision := beadsReloadLifecycleDecision(inputs, captureErr, prior, hasPrior)
+	var (
+		attempts int
+		err      error
+	)
+	outcome := TraceOutcomeComplete
+	if decision == beadsLifecycleDecisionUnchanged {
+		outcome = TraceOutcomeSkipped
+		err = checkBeadsReloadLifecycleGuards(cityRoot, nextCfg, cr.bootCityStore)
+	} else {
+		attempts, err = cr.startBeadsLifecycleWithRetry(cityRoot, nextCfg, appendWarning)
+	}
+	if err != nil {
+		outcome = TraceOutcomeFailed
+	}
+	if trace != nil {
+		fields := map[string]any{"decision": decision, "attempts": attempts}
+		if decision == beadsLifecycleDecisionChanged {
+			fields["changed_inputs"] = beadsLifecycleInputsChanged(prior, inputs)
+		}
+		trace.RecordControllerOperation(TraceSiteBeadsLifecycle, TraceReasonRetained, outcome, "beads_lifecycle", time.Since(started), fields)
+	}
+	return beadsReloadLifecycleCandidate{inputs: inputs, resolved: captureErr == nil}, err
+}
+
+// startBeadsLifecycleWithRetry runs the reload bead lifecycle, retrying a
+// transient managed-Dolt failure up to cityRuntimeReloadLifecycleRetryLimit
+// attempts in all. It returns the attempts made and the last attempt's error.
+func (cr *CityRuntime) startBeadsLifecycleWithRetry(cityRoot string, nextCfg *config.City, appendWarning func(string)) (int, error) {
+	attempts := 0
+	var err error
+	for attempt := 1; attempt <= cityRuntimeReloadLifecycleRetryLimit; attempt++ {
+		attempts = attempt
+		err = cityRuntimeStartBeadsLifecycle(cityRoot, cr.cityName, nextCfg, cr.bootCityStore, cr.stderr)
+		if err == nil {
+			break
+		}
+		if attempt == cityRuntimeReloadLifecycleRetryLimit || !isRetryableManagedDoltLifecycleError(err) {
+			break
+		}
+		appendWarning(fmt.Sprintf("config reload: transient bead lifecycle failure: %v; retrying", err))
+		if cityRuntimeReloadLifecycleRetryDelay > 0 {
+			time.Sleep(cityRuntimeReloadLifecycleRetryDelay)
+		}
+	}
+	return attempts, err
 }
 
 // deepCopyConfigValue returns a deep copy of v with nil and empty maps and

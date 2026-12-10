@@ -10158,8 +10158,10 @@ func TestCityRuntimeReloadSkipStillGuardsScopeOwnershipDrift(t *testing.T) {
 
 // Every reload records one controller-operation record for the beads
 // lifecycle on the beads_lifecycle site: outcome skipped with decision
-// unchanged when the gate skips, outcome complete with decision changed when
-// it runs, outcome failed with attempts when the run fails (issue #8848).
+// unchanged when the gate skips, outcome complete with decision changed and
+// the names of the changed inputs when it runs, outcome failed with attempts
+// when the run fails, and decision unresolvable when the inputs cannot be
+// captured, without the capture error's configuration values (issue #8848).
 func TestCityRuntimeReloadRecordsBeadsLifecycleTrace(t *testing.T) {
 	cityPath := t.TempDir()
 	writeCityRuntimeConfig(t, filepath.Join(cityPath, "city.toml"), "fake")
@@ -10212,6 +10214,17 @@ func TestCityRuntimeReloadRecordsBeadsLifecycleTrace(t *testing.T) {
 	if reply.Outcome != reloadOutcomeFailed {
 		t.Fatalf("third reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeFailed, reply.Error)
 	}
+	// Reload 4: a workspace bd pin that cannot resolve (its path is under the
+	// city, so a leaked capture error would show up below) — the gate runs.
+	failLifecycle = false
+	missingBd := filepath.Join(cityPath, "missing-bd")
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n\n[workspace.env]\nBD_BIN = "+strconv.Quote(missingBd)+"\n\n[beads]\nprovider = \"file\"\n\n[session]\nprovider = \"fake\"\n"), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	reply = cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, cycle, reloadSourceWatch)
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("fourth reply.Outcome = %q, want %q; error=%q", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
 
 	if err := cycle.End(TraceCompletionCompleted, map[string]any{}); err != nil {
 		t.Fatalf("End cycle: %v", err)
@@ -10230,13 +10243,15 @@ func TestCityRuntimeReloadRecordsBeadsLifecycleTrace(t *testing.T) {
 		}
 	}
 	want := []struct {
-		outcome  TraceOutcomeCode
-		decision string
-		attempts int
+		outcome       TraceOutcomeCode
+		decision      string
+		attempts      int
+		changedInputs []string // nil: no changed_inputs field
 	}{
 		{outcome: "skipped", decision: "unchanged", attempts: 0},
-		{outcome: "complete", decision: "changed", attempts: 1},
-		{outcome: "failed", decision: "changed", attempts: 1},
+		{outcome: "complete", decision: "changed", attempts: 1, changedInputs: []string{"Beads"}},
+		{outcome: "failed", decision: "changed", attempts: 1, changedInputs: []string{"Beads"}},
+		{outcome: "complete", decision: "unresolvable", attempts: 1},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("beads_lifecycle operation records = %d, want %d", len(got), len(want))
@@ -10267,10 +10282,169 @@ func TestCityRuntimeReloadRecordsBeadsLifecycleTrace(t *testing.T) {
 		if rec.DurationMS < 0 {
 			t.Errorf("record %d duration_ms = %d, want a present duration", i, rec.DurationMS)
 		}
-		for key, val := range rec.Fields {
-			if s, ok := val.(string); ok && strings.Contains(s, cityPath) {
-				t.Errorf("record %d field %q leaks the city path: %q", i, key, s)
+		raw, present := rec.Fields["changed_inputs"]
+		switch {
+		case w.changedInputs == nil && present:
+			t.Errorf("record %d changed_inputs = %#v, want no such field for decision %q", i, raw, w.decision)
+		case w.changedInputs != nil:
+			if names, ok := traceFieldStrings(raw); !ok || !slices.Equal(names, w.changedInputs) {
+				t.Errorf("record %d changed_inputs = %#v, want %v", i, raw, w.changedInputs)
 			}
 		}
+		for key, val := range rec.Fields {
+			if strings.Contains(fmt.Sprint(val), cityPath) {
+				t.Errorf("record %d field %q leaks the city path: %v", i, key, val)
+			}
+		}
+	}
+}
+
+// traceFieldStrings reads a string-list trace field as a trace file decodes
+// it, reporting false for anything else.
+func traceFieldStrings(raw any) ([]string, bool) {
+	list, ok := raw.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]string, 0, len(list))
+	for _, v := range list {
+		s, ok := v.(string)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, s)
+	}
+	return out, true
+}
+
+// countRealCityRuntimeStartBeadsLifecycle wraps the reload lifecycle seam
+// with a counter that still runs the production lifecycle.
+func countRealCityRuntimeStartBeadsLifecycle(t *testing.T) *int {
+	t.Helper()
+	runs := 0
+	prev := cityRuntimeStartBeadsLifecycle
+	cityRuntimeStartBeadsLifecycle = func(cityPath, cityName string, cfg *config.City, rec cityStoreRecord, stderr io.Writer) error {
+		runs++
+		return prev(cityPath, cityName, cfg, rec, stderr)
+	}
+	t.Cleanup(func() {
+		cityRuntimeStartBeadsLifecycle = prev
+	})
+	return &runs
+}
+
+// unresolvableInputsCityToml writes a file-provider city config with the given
+// [workspace.env] lines, extra [beads] lines and rig tables, changing only
+// [daemon] between calls.
+func unresolvableInputsCityToml(t *testing.T, cityPath, workspaceEnv, beadsLines, rigs, shutdownTimeout string) {
+	t.Helper()
+	doc := "[workspace]\nname = \"test-city\"\n"
+	if workspaceEnv != "" {
+		doc += "\n[workspace.env]\n" + workspaceEnv
+	}
+	doc += "\n[beads]\nprovider = \"file\"\n" + beadsLines + "\n[session]\nprovider = \"fake\"\n" + rigs
+	doc += "\n[daemon]\nshutdown_timeout = \"" + shutdownTimeout + "\"\n"
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(doc), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+}
+
+// A lifecycle input that cannot be resolved leaves the reload gate nothing to
+// compare, so the reload runs the bead lifecycle as it did before the gate
+// existed. The capture resolves inputs that only bd-backed scopes act on: the
+// workspace bd pin, and the city, environment and rig proxied idle timeouts
+// that config load reports only as warnings. Boot tolerates their failure, so
+// refusing the reload on it would let a city boot and then refuse every config
+// edit, agents and orders included. Each case must apply reload after reload
+// through the production lifecycle, run that lifecycle every time, and never
+// record a snapshot (issue #8848).
+func TestCityRuntimeReloadRunsBeadsLifecycleWhenInputsUnresolvable(t *testing.T) {
+	cases := []struct {
+		name           string
+		workspaceEnv   func(cityPath string) string
+		beadsLines     string
+		rigs           string
+		envIdle        string
+		wantCaptureErr string
+	}{
+		{
+			name: "unexecutable workspace bd pin",
+			workspaceEnv: func(cityPath string) string {
+				return "BD_BIN = " + strconv.Quote(filepath.Join(cityPath, "missing-bd")) + "\n"
+			},
+			wantCaptureErr: "resolve workspace bd pin",
+		},
+		{
+			name:           "sub-minimum city proxied idle timeout",
+			beadsLines:     "proxied_idle_timeout = \"30s\"\n",
+			wantCaptureErr: "resolve city proxied idle timeout",
+		},
+		{
+			name:           "invalid proxied idle timeout environment override",
+			envIdle:        "bogus",
+			wantCaptureErr: "resolve city proxied idle timeout",
+		},
+		{
+			name:           "sub-minimum rig proxied idle timeout",
+			rigs:           "\n[[rigs]]\nname = \"alpha\"\npath = \"rigs/alpha\"\nbeads_proxied_idle_timeout = \"30s\"\n",
+			wantCaptureErr: `resolve rig "alpha" proxied idle timeout`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearInheritedBeadsEnv(t)
+			// The supervisor reloads non-strict: a config warning does not
+			// refuse the candidate, so only the gate could refuse it.
+			prevStrict := strictMode
+			strictMode = false
+			t.Cleanup(func() { strictMode = prevStrict })
+			if tc.envIdle != "" {
+				t.Setenv(config.ProxiedIdleTimeoutEnv, tc.envIdle)
+			}
+			cityPath := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(cityPath, "rigs", "alpha"), 0o755); err != nil {
+				t.Fatalf("mkdir rig dir: %v", err)
+			}
+			t.Cleanup(func() { clearBeadsReloadLifecycleRecord(cityPath) })
+			workspaceEnv := ""
+			if tc.workspaceEnv != nil {
+				workspaceEnv = tc.workspaceEnv(cityPath)
+			}
+			write := func(shutdownTimeout string) {
+				unresolvableInputsCityToml(t, cityPath, workspaceEnv, tc.beadsLines, tc.rigs, shutdownTimeout)
+			}
+			write("1s")
+
+			// The case must really fail the capture, or it proves nothing.
+			cfg, err := config.Load(osFS{}, filepath.Join(cityPath, "city.toml"))
+			if err != nil {
+				t.Fatalf("load config: %v", err)
+			}
+			resolveRigPaths(cityPath, cfg.Rigs)
+			if _, err := captureBeadsLifecycleInputs(cityPath, cfg); err == nil || !strings.Contains(err.Error(), tc.wantCaptureErr) {
+				t.Fatalf("capture error = %v, want one containing %q", err, tc.wantCaptureErr)
+			}
+
+			bootFileProviderCityForReload(t, cityPath)
+			if _, ok := beadsReloadLifecycleRecordFor(cityPath); ok {
+				t.Fatal("boot recorded a snapshot of inputs that do not resolve")
+			}
+			cr := newReloadGateRuntime(t, cityPath)
+			runs := countRealCityRuntimeStartBeadsLifecycle(t)
+			lastProviderName := "fake"
+			for i, shutdownTimeout := range []string{"2s", "3s"} {
+				write(shutdownTimeout)
+				reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+				if reply.Outcome != reloadOutcomeApplied {
+					t.Fatalf("reload %d: reply.Outcome = %q, want %q; error=%q", i+1, reply.Outcome, reloadOutcomeApplied, reply.Error)
+				}
+				if *runs != i+1 {
+					t.Fatalf("reload %d: beads lifecycle ran %d time(s), want %d: unresolvable inputs must run it on every reload", i+1, *runs, i+1)
+				}
+				if _, ok := beadsReloadLifecycleRecordFor(cityPath); ok {
+					t.Fatalf("reload %d recorded a snapshot of inputs that do not resolve", i+1)
+				}
+			}
+		})
 	}
 }
