@@ -2600,12 +2600,16 @@ func (m *Manager) EnrichInfo(info Info) Info {
 		_ = m.routeACPIfNeeded(info.Provider, transport, sessName)
 
 		// Surface stale "awake" / "active" beads as dormant immediately.
-		// The controller also heals metadata on the next tick. A runtime the
-		// provider cannot observe takes the same downgrade, and Liveness
-		// records that the downgrade is a guess, not an observation.
-		if m.sp != nil && info.State == StateActive && !m.sp.IsRunning(sessName) {
-			info.Liveness = notRunningRuntimeLiveness(m.sp, sessName)
-			info.State = StateAsleep
+		// The controller also heals metadata on the next tick. Liveness
+		// classifies what the classification found: a runtime the provider
+		// vouches for keeps its active state, and a runtime the provider
+		// cannot observe takes the same downgrade as an observed absence —
+		// Liveness records that that downgrade is a guess, not an observation.
+		if m.sp != nil && info.State == StateActive {
+			info.Liveness = classifyActiveRuntime(m.sp, sessName)
+			if info.Liveness != LivenessRunning {
+				info.State = StateAsleep
+			}
 		}
 	}
 
@@ -2620,14 +2624,24 @@ func (m *Manager) EnrichInfo(info Info) Info {
 	return info
 }
 
-// notRunningRuntimeLiveness classifies the runtime of a session recorded
-// active whose provider's IsRunning read false: LivenessNotRunning for an
-// observed absence (a nil-error read the provider answers, or an error
-// wrapping ErrSessionNotFound) and LivenessUnobserved when the runtime could
-// not tell (any other error).
-func notRunningRuntimeLiveness(sp runtime.Provider, sessName string) Liveness {
-	if _, err := runtime.ObserveLivenessWithError(sp, sessName, nil); err != nil && !errors.Is(err, runtime.ErrSessionNotFound) {
+// classifyActiveRuntime classifies the runtime of an open session recorded
+// active. LivenessRunning when the provider vouches for a live runtime — its
+// IsRunning read, or the error-aware liveness read when the session started
+// between the two — with no error-aware read taken on top of a vouch.
+// LivenessNotRunning for an observed absence: a nil-error not-running read
+// (a dead pane included) or an error wrapping ErrSessionNotFound.
+// LivenessUnobserved when the runtime could not tell: any other error, an
+// observation failure rather than an observed absence.
+func classifyActiveRuntime(sp runtime.Provider, sessName string) Liveness {
+	if sp.IsRunning(sessName) {
+		return LivenessRunning
+	}
+	obs, err := runtime.ObserveLivenessWithError(sp, sessName, nil)
+	if err != nil && !errors.Is(err, runtime.ErrSessionNotFound) {
 		return LivenessUnobserved
+	}
+	if obs.Running {
+		return LivenessRunning
 	}
 	return LivenessNotRunning
 }
