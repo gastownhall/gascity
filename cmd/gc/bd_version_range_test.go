@@ -265,8 +265,10 @@ func stubBDVersionPolicy(t *testing.T) *bdVersionStub {
 		idErr:   map[string]error{},
 		runs:    map[string][]string{},
 	}
-	oldLookPath, oldID, oldRun := initLookPath, bdVersionFingerprint, bdVersionRun
-	t.Cleanup(func() { initLookPath, bdVersionFingerprint, bdVersionRun = oldLookPath, oldID, oldRun })
+	oldLookPath, oldID, oldRun, oldJSONRun := initLookPath, bdVersionFingerprint, bdVersionRun, bdVersionJSONRun
+	t.Cleanup(func() {
+		initLookPath, bdVersionFingerprint, bdVersionRun, bdVersionJSONRun = oldLookPath, oldID, oldRun, oldJSONRun
+	})
 	initLookPath = func(name string) (string, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -292,6 +294,15 @@ func stubBDVersionPolicy(t *testing.T) *bdVersionStub {
 		defer s.mu.Unlock()
 		s.runs[binary] = append(s.runs[binary], strings.Join(flags, " "))
 		return s.lines[binary], s.errs[binary]
+	}
+	// Only a bd-enterprise line below the floor is read as JSON; a test that
+	// expects that read stubs it (stubBDVersionOutputs). Any other read is
+	// recorded, so a run count shows it.
+	bdVersionJSONRun = func(binary string) (string, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.runs[binary] = append(s.runs[binary], bdVersionJSONFlag)
+		return "", fmt.Errorf("bd version %s of %s: not stubbed", bdVersionJSONFlag, binary)
 	}
 	return s
 }

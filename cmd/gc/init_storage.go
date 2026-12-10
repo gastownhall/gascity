@@ -291,8 +291,9 @@ func initStorageLayout(cityPath string) (string, error) {
 // A split city's gc bd runs only a bd whose command tree matches a pinned
 // inventory (bd_inventory_trust.go), so the bd is judged the same way: by its
 // tree, never by its version string alone, because Enterprise builds report
-// their OSS base (1.3.0 before 2026.11.7.1, 1.3.4 from 2026.11.7.1 on) and an
-// OSS build from main reports 1.3.2 with another tree. On
+// their frozen OSS base, not the series they implement (1.3.2 for
+// 2026.11.4.2, 1.3.4 from 2026.11.7.1 on), and an OSS build from main reports
+// 1.3.2 with another tree. On
 // top of that the floor holds OSS releases before 1.3.2 single-store (bd 1.3.1
 // has 1.3.2's tree): a binary reporting an older version is admitted only as
 // the pinned build its tree matched (the Enterprise 1.3.0 build). With no bd

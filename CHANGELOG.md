@@ -1072,16 +1072,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   product schema.** Every bd-enterprise build at schema 74/31 prints
   `bd version 1.3.4 (Enterprise ...)`, because its OSS base is frozen on
   1.3.4. When that line is below gc's bd floor, gc reads
-  `bd version --json` once per binary and treats the build as the supported
+  `bd version --json` once per binary and treats the build as the 1.4
   series if its `product.schema` is `com.gascity.bd-enterprise.version/v1`
   and its `product.version` is 2026.11.7.1 or later (compared number by
-  number), naming it `bd-enterprise <version> (admitted by product schema)`.
-  An older enterprise build, one without that product block, or one whose
-  JSON cannot be read is refused like any other bd below the floor, and the
-  refusal says why. Other bds are judged by their version line alone and are
-  never asked for JSON. Stores are still judged by their schema cursors. The
-  admission has no effect while the floor is 1.3.0; it applies once the floor
-  moves to 1.4.0.
+  number). An older enterprise build, or one without that product block, is
+  refused like any other bd below the floor; the refusal says why and names
+  the fix, bd-enterprise 2026.11.7.1 or later. When `bd version --json`
+  cannot be run, the build is refused as unconfirmed rather than out of
+  range, with the error and bd's stderr, so a retry can admit it. Other bds
+  are judged by their version line alone and are never asked for JSON.
+  Stores are still judged by their schema cursors. The admission has no
+  effect while the floor is 1.3.0; it applies once the floor moves to 1.4.0,
+  and admits no build once the floor moves past 1.4.
 - **Config: `[beads] migrate_command` names the migrator in `bd schema:`
   notices.** When a city's pinned bd is not the binary an operator migrates
   with, `migrate_command` (a one-line Go template over the database's city,
