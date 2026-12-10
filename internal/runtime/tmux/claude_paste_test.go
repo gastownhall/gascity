@@ -249,3 +249,53 @@ func TestClaudePasteLeadInLeavesOtherFamiliesUnchanged(t *testing.T) {
 		}
 	})
 }
+
+// AC-5: once the lead-in is typed, a failed paste is a partial delivery that
+// the retry loop never replays, even when tmux says "not in a mode".
+func TestClaudePasteLeadInPasteFailureIsNotRetried(t *testing.T) {
+	text := longClaudeMessage(2048)
+	for name, pasteErr := range map[string]error{
+		"generic error": errors.New("pane is dead"),
+		"not in a mode": errors.New("not in a mode"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			tm, e := newLiteralDeliveryTmux("claude")
+			tm.cfg.NudgeRetryInterval = time.Millisecond
+			e.fail = map[string][]error{"paste-buffer": {pasteErr}}
+			err := tm.sendKeysLiteralWithRetry(context.Background(), "gc-claude", text, time.Second)
+			if !errors.Is(err, errPartialPasteDelivery) {
+				t.Fatalf("err = %v, want errPartialPasteDelivery", err)
+			}
+			if !errors.Is(err, pasteErr) {
+				t.Fatalf("err = %v, want it to wrap the paste error %v", err, pasteErr)
+			}
+			if isTransientSendKeysError(err) {
+				t.Fatalf("isTransientSendKeysError(%v) = true, want a partial delivery never retried", err)
+			}
+			want := []string{"load:" + text, "type:" + claudePasteLeadIn, "paste:-p -d", "delete"}
+			if got := inputSteps(t, e.calls); !slices.Equal(got, want) {
+				t.Fatalf("input steps = %q\nwant %q", got, want)
+			}
+		})
+	}
+}
+
+// AC-5 edge: a lead-in tmux refuses with "not in a mode" reached nothing, so
+// the retry stages the body again and types the lead-in once more; the
+// refused attempt pasted nothing and dropped its staged buffer.
+func TestClaudePasteLeadInRefusedLeadInRetriesWholeDelivery(t *testing.T) {
+	text := longClaudeMessage(2048)
+	tm, e := newLiteralDeliveryTmux("claude")
+	tm.cfg.NudgeRetryInterval = time.Millisecond
+	e.fail = map[string][]error{"send-keys": {errors.New("not in a mode")}}
+	if err := tm.sendKeysLiteralWithRetry(context.Background(), "gc-claude", text, time.Second); err != nil {
+		t.Fatalf("sendKeysLiteralWithRetry: %v", err)
+	}
+	want := []string{
+		"load:" + text, "type:" + claudePasteLeadIn, "delete",
+		"load:" + text, "type:" + claudePasteLeadIn, "paste:-p -d",
+	}
+	if got := inputSteps(t, e.calls); !slices.Equal(got, want) {
+		t.Fatalf("input steps = %q\nwant %q", got, want)
+	}
+}
