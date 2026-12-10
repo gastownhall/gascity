@@ -700,8 +700,11 @@ func TestJsonlArchiveDoctorCheck_StaleScopeExportWarnsInEveryMode(t *testing.T) 
 			if len(result.Details) != 1 || result.Details[0] != finding {
 				t.Fatalf("details = %q, want exactly [%q]", result.Details, finding)
 			}
-			if !strings.Contains(result.FixHint, mode.wantHint) || !strings.Contains(result.FixHint, "gc order history jsonl-export") || !strings.Contains(result.FixHint, "gc order check") {
-				t.Fatalf("fix hint = %q, want %q plus the order inspection commands", result.FixHint, mode.wantHint)
+			if !strings.Contains(result.FixHint, mode.wantHint) ||
+				!strings.Contains(result.FixHint, `"gc events --type order.skipped --payload-match order_name=jsonl-export"`) ||
+				!strings.Contains(result.FixHint, `"gc order run jsonl-export"`) ||
+				strings.Contains(result.FixHint, "scope_exports key") {
+				t.Fatalf("fix hint = %q, want %q plus the commands that show the skipped scopes and their errors, without the record remedy", result.FixHint, mode.wantHint)
 			}
 		})
 	}
@@ -774,11 +777,10 @@ func TestJsonlArchiveDoctorCheck_NoScopeExportWarningWithoutActiveStaleness(t *t
 			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
 				cityDir, env := setupJsonlArchiveMode(t, mode, tc.record)
 				// The archive's only commit is two weeks old.
-				commit := exec.Command("git", "-C", env["GC_JSONL_ARCHIVE_REPO"], "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "old snapshot")
-				commit.Env = append(os.Environ(), "GIT_AUTHOR_DATE="+stamp(jsonlDoctorNow.Add(-14*24*time.Hour)), "GIT_COMMITTER_DATE="+stamp(jsonlDoctorNow.Add(-14*24*time.Hour)))
-				if out, err := commit.CombinedOutput(); err != nil {
-					t.Fatalf("git commit: %v\n%s", err, out)
-				}
+				twoWeeksAgo := stamp(jsonlDoctorNow.Add(-14 * 24 * time.Hour))
+				t.Setenv("GIT_AUTHOR_DATE", twoWeeksAgo)
+				t.Setenv("GIT_COMMITTER_DATE", twoWeeksAgo)
+				runGit(t, env["GC_JSONL_ARCHIVE_REPO"], "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "old snapshot")
 				result := runJsonlArchiveCheckAt(t, cityDir, env, jsonlDoctorNow)
 
 				wantStatus, wantSeverity := mode.wantStatus, mode.wantSeverity
@@ -791,7 +793,7 @@ func TestJsonlArchiveDoctorCheck_NoScopeExportWarningWithoutActiveStaleness(t *t
 				if !strings.Contains(result.Message, mode.wantText) || strings.Contains(result.Message, "scope") {
 					t.Fatalf("message = %q, want only the mode diagnostic %q", result.Message, mode.wantText)
 				}
-				if strings.Contains(result.FixHint, "gc order history") {
+				if strings.Contains(result.FixHint, "order.skipped") || strings.Contains(result.FixHint, "gc order run") {
 					t.Fatalf("fix hint = %q gained the scope-export hint", result.FixHint)
 				}
 			})
@@ -827,6 +829,7 @@ func TestJsonlArchiveDoctorCheck_MalformedScopeExportsDiagnosed(t *testing.T) {
 			if !strings.Contains(strings.Join(result.Details, "\n"), tc.want) || !strings.Contains(result.Message, tc.want) {
 				t.Fatalf("message = %q, details = %q, want a diagnostic containing %q", result.Message, result.Details, tc.want)
 			}
+			assertScopeExportRecordHint(t, result.FixHint, env)
 		})
 	}
 
@@ -836,6 +839,10 @@ func TestJsonlArchiveDoctorCheck_MalformedScopeExportsDiagnosed(t *testing.T) {
 		if result.Status != doctor.StatusError || !strings.Contains(result.Message, "2 consecutive push failure(s)") || !strings.Contains(result.Message, "scope_exports last_run_at is missing") {
 			t.Fatalf("result = %#v, want the push-failure Error plus the record diagnostic", result)
 		}
+		if !strings.Contains(result.FixHint, "verify credentials") {
+			t.Fatalf("fix hint = %q, want the push-failure hint kept", result.FixHint)
+		}
+		assertScopeExportRecordHint(t, result.FixHint, env)
 	})
 
 	t.Run("malformed state file stays tolerated", func(t *testing.T) {
@@ -846,4 +853,19 @@ func TestJsonlArchiveDoctorCheck_MalformedScopeExportsDiagnosed(t *testing.T) {
 			t.Fatalf("result = %#v, want the tolerated OK for unparseable state", result)
 		}
 	})
+}
+
+// assertScopeExportRecordHint checks that hint tells the operator how to clear
+// an unusable scope_exports record in the state file env names, and does not
+// send them to the skipped-scope commands, which cannot clear it.
+func assertScopeExportRecordHint(t *testing.T, hint string, env map[string]string) {
+	t.Helper()
+	stateFile := filepath.Join(env["GC_PACK_STATE_DIR"], "jsonl-export-state.json")
+	if !strings.Contains(hint, "remove the scope_exports key from "+stateFile+" and keep the file") ||
+		!strings.Contains(hint, stateFile+".bak") {
+		t.Fatalf("fix hint = %q, want the remedy that removes the scope_exports key from %s, keeps the file and names its .bak copy", hint, stateFile)
+	}
+	if strings.Contains(hint, "order.skipped") || strings.Contains(hint, "gc order run") {
+		t.Fatalf("fix hint = %q, want no skipped-scope hint for a record problem", hint)
+	}
 }

@@ -395,10 +395,11 @@ scope_list_add() {
 
 # record_scope_exports folds this run's scope results into scope_exports.
 # Called only once the run's exports are in the archive (committed, or
-# unchanged from HEAD), so a failed staging or commit records no export. A
-# scope_exports value that is not the expected shape is reported and left
-# untouched rather than silently replaced. Returns 1, after saying why on
-# stderr, when the state cannot be updated.
+# unchanged from HEAD), so a failed staging or commit records no export. Only
+# an absent scope_exports key starts a new record: a present value that is not
+# the expected shape, null and false included, is reported and left untouched
+# rather than silently replaced. Returns 1, after saying why on stderr, when
+# the state cannot be updated.
 record_scope_exports() {
     local updated
 
@@ -411,11 +412,11 @@ record_scope_exports() {
         --arg dropped "$SCOPE_DROPPED" '
         def labels: split("\n") | map(select(length > 0));
         ($planned | labels) as $planned
-        | (.scope_exports // {"scopes": {}}) as $prev
-        | if ($prev | type) != "object" or (($prev.scopes // {}) | type) != "object" then
+        | (if has("scope_exports") then .scope_exports else {"scopes": {}} end) as $prev
+        | if ($prev | type) != "object" or ($prev.scopes | type) != "object" then
             error("scope_exports must be an object whose scopes is an object")
           else . end
-        | ($prev.scopes // {}
+        | ($prev.scopes
             | if $rigs_enumerated == "1" then
                 with_entries(select(.key as $k | any($planned[]; . == $k)))
               else . end

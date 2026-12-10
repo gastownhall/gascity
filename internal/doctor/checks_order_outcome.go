@@ -268,9 +268,11 @@ func (c *OrderOutcomeHealthyCheck) Run(ctx *CheckContext) *CheckResult {
 		// A current declaration means the newest event is order.skipped,
 		// which already ends the failure walk: streak and grace skips are 0.
 		if declaration, declared := latestOrderDeclaration(outcomes, order.ScopedName()); declared {
-			// Advisory Warning, like every result of this check: the run did
-			// not do all its work, which is not success.
-			worst = worseStatus(worst, StatusWarning)
+			// Reported, never raised above OK: many declarations recur on
+			// every run by design (an order with nothing to do on this
+			// store), and the payload cannot tell those from a failing
+			// scope. An order whose skipped work can go stale reports that
+			// staleness in its own check.
 			result.Details = append(result.Details, describeOrderDeclaration(order, declaration))
 			declaring++
 			if firstDeclaringHint == "" {

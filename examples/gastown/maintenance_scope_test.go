@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -1697,6 +1698,69 @@ func TestJsonlExportTracksFailingScopes(t *testing.T) {
 		if got := rec.Scopes[scope]; got != (jsonlScopeExportEntry{LastExportAt: rec.LastRunAt}) {
 			t.Fatalf("recovered run: scope %s = %+v, want only last_export_at %s", scope, got, rec.LastRunAt)
 		}
+	}
+}
+
+// A scope_exports value that is present but not the record's shape, null and
+// false included, is reported and left exactly as it was, so gc doctor still
+// sees the corrupt evidence instead of a fresh record that restarts every
+// scope's tracking. Only an absent key starts a new record. The export itself
+// still succeeds.
+func TestJsonlExportLeavesMalformedScopeExportsUntouched(t *testing.T) {
+	for _, tc := range []struct{ name, value string }{
+		{"null record", `null`},
+		{"false record", `false`},
+		{"string record", `"yesterday"`},
+		{"null scopes", `{"last_run_at":"` + seededStamp + `","scopes":null}`},
+		{"false scopes", `{"last_run_at":"` + seededStamp + `","scopes":false}`},
+		{"array scopes", `{"last_run_at":"` + seededStamp + `","scopes":[]}`},
+		{"missing scopes", `{"last_run_at":"` + seededStamp + `"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newScopeFixture(t, `
+  *"SELECT * FROM "*"hq"*".issues"*)
+    printf '{"rows":[{"id":"hq-1","title":"city work","issue_type":"task"}]}\n'
+    ;;`)
+			f.env["FAKE_RIG_LIST_JSON"] = `{"rigs":[]}`
+			f.env["FAKE_SCOPE_DBS"] = "city=hq"
+			jsonlScopeEnv(t, f, filepath.Join(f.cityDir, "archive"))
+			stateDir := t.TempDir()
+			f.env["GC_PACK_STATE_DIR"] = stateDir
+			statePath := writeJSONLExportState(t, stateDir, `{"unrelated_key":"keep me","scope_exports":`+tc.value+`}`)
+
+			out, err := runScriptResult(t, coreScriptPath("jsonl-export.sh"), f.env)
+			if err != nil {
+				t.Fatalf("run err = %v, want the export to succeed; output:\n%s", err, out)
+			}
+			for _, diagnostic := range []string{
+				"scope_exports must be an object whose scopes is an object",
+				"recording scope export results failed; scope_exports left unchanged",
+			} {
+				if !strings.Contains(string(out), diagnostic) {
+					t.Fatalf("output lacks %q:\n%s", diagnostic, out)
+				}
+			}
+
+			data, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatalf("ReadFile(%s): %v", statePath, err)
+			}
+			var whole map[string]any
+			if err := json.Unmarshal(data, &whole); err != nil {
+				t.Fatalf("state is not a JSON object: %v\n%s", err, data)
+			}
+			var want any
+			if err := json.Unmarshal([]byte(tc.value), &want); err != nil {
+				t.Fatalf("seeded value %s: %v", tc.value, err)
+			}
+			got, present := whole["scope_exports"]
+			if !present || !reflect.DeepEqual(got, want) {
+				t.Fatalf("scope_exports = %#v (present %v), want the seeded %s untouched; state:\n%s", got, present, tc.value, data)
+			}
+			if whole["unrelated_key"] != "keep me" {
+				t.Fatalf("unrelated state lost: %s", data)
+			}
+		})
 	}
 }
 

@@ -263,7 +263,7 @@ func (c *jsonlArchiveDoctorCheck) Run(_ *doctor.CheckContext) *doctor.CheckResul
 		}
 	}
 
-	scopeFindings := scopeExportFindings(state.ScopeExports, c.clock())
+	scopeFindings := scopeExportFindings(state.ScopeExports, c.clock(), stateFile)
 
 	// When there's no archive repo yet but state exists (rare), we still
 	// report OK: the next run will create the repo.
@@ -326,24 +326,37 @@ func (c *jsonlArchiveDoctorCheck) Run(_ *doctor.CheckContext) *doctor.CheckResul
 	return withScopeExportFindings(r, scopeFindings)
 }
 
-// scopeExportFindings evaluates a scope_exports record at now. An absent
-// record yields nothing: freshness is then unmeasured, not stale. A record
-// that is present but unusable yields its problems, so corrupt evidence is
-// not mistaken for absent evidence. A run older than jsonlScopeExportMaxAge
-// yields nothing: with no recent run there is no recent measurement, and the
-// scheduled-order checks own an exporter that stopped running. Otherwise each
-// scope whose last export, or tracking start when it has never exported, is
-// more than jsonlScopeExportMaxAge old is named. Results are sorted.
-func scopeExportFindings(raw json.RawMessage, now time.Time) []string {
+// scopeExportReport is what a scope_exports record adds to a mode result:
+// lines for its message and Details, and the hint that clears them.
+type scopeExportReport struct {
+	lines []string
+	hint  string
+}
+
+// scopeExportStaleHint is the fix hint for scopes past jsonlScopeExportMaxAge:
+// the commands that show why a scope did not export.
+const scopeExportStaleHint = `list the skipped scopes and their reasons with "gc events --type order.skipped --payload-match order_name=jsonl-export", ` +
+	`and print the gc bd error for a failing scope with "gc order run jsonl-export"`
+
+// scopeExportFindings evaluates the scope_exports record read from stateFile
+// at now. An absent record yields nothing: freshness is then unmeasured, not
+// stale. A record that is present but unusable yields its problems, so
+// corrupt evidence is not mistaken for absent evidence. A run older than
+// jsonlScopeExportMaxAge yields nothing: with no recent run there is no recent
+// measurement, and the scheduled-order checks own an exporter that stopped
+// running. Otherwise each scope whose last export, or tracking start when it
+// has never exported, is more than jsonlScopeExportMaxAge old is named, with
+// scopeExportStaleHint. Lines are sorted.
+func scopeExportFindings(raw json.RawMessage, now time.Time, stateFile string) scopeExportReport {
 	if len(raw) == 0 {
-		return nil
+		return scopeExportReport{}
 	}
 	var rec *jsonlScopeExports
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return []string{fmt.Sprintf("scope_exports record is malformed: %v", err)}
+		return scopeExportRecordProblems(stateFile, fmt.Sprintf("scope_exports record is malformed: %v", err))
 	}
 	if rec == nil {
-		return []string{"scope_exports record is malformed: null"}
+		return scopeExportRecordProblems(stateFile, "scope_exports record is malformed: null")
 	}
 
 	var problems []string
@@ -374,14 +387,28 @@ func scopeExportFindings(raw json.RawMessage, now time.Time) []string {
 		}
 	}
 	if len(problems) > 0 {
-		sort.Strings(problems)
-		return problems
+		return scopeExportRecordProblems(stateFile, problems...)
 	}
 	if now.Sub(runAt) > jsonlScopeExportMaxAge {
-		return nil
+		return scopeExportReport{}
 	}
 	sort.Strings(findings)
-	return findings
+	return scopeExportReport{lines: findings, hint: scopeExportStaleHint}
+}
+
+// scopeExportRecordProblems reports problems with the scope_exports record in
+// stateFile, sorted, with a hint for a problem the next jsonl-export run does
+// not clear. That run rewrites the run time and the entry of each scope that
+// exports, but leaves a record or scopes value of the wrong shape, and a
+// failing scope's entry, as they are. Removing the key clears any problem; a
+// deleted state file instead comes back from its .bak copy, record included.
+func scopeExportRecordProblems(stateFile string, problems ...string) scopeExportReport {
+	sort.Strings(problems)
+	return scopeExportReport{
+		lines: problems,
+		hint: fmt.Sprintf("if a problem outlasts the next jsonl-export run, remove the scope_exports key from %[1]s and keep the file "+
+			"(jsonl-export restores a deleted one from %[1]s.bak, record included); the run after that starts a new record", stateFile),
+	}
 }
 
 // scopeExportTime parses one required scope_exports timestamp, returning a
@@ -400,25 +427,24 @@ func scopeExportTime(field, value string, now time.Time) (time.Time, string) {
 	return at, ""
 }
 
-// withScopeExportFindings adds scope-export findings to a mode result. A
+// withScopeExportFindings adds a scope-export report to a mode result. A
 // healthy result becomes an advisory Warning; a Warning or Error keeps its
-// status and severity. The findings join the mode's own message, Details
-// and hint.
-func withScopeExportFindings(r *doctor.CheckResult, findings []string) *doctor.CheckResult {
-	if len(findings) == 0 {
+// status and severity. The report's lines join the mode's own message and
+// Details, and its hint joins the mode's hint.
+func withScopeExportFindings(r *doctor.CheckResult, report scopeExportReport) *doctor.CheckResult {
+	if len(report.lines) == 0 {
 		return r
 	}
 	if r.Status == doctor.StatusOK {
 		r.Status = doctor.StatusWarning
 		r.Severity = doctor.SeverityAdvisory
 	}
-	r.Message += "; " + strings.Join(findings, "; ")
-	r.Details = append(r.Details, findings...)
-	const hint = `inspect the jsonl-export runs with "gc order history jsonl-export" and "gc order check"`
+	r.Message += "; " + strings.Join(report.lines, "; ")
+	r.Details = append(r.Details, report.lines...)
 	if r.FixHint == "" {
-		r.FixHint = hint
+		r.FixHint = report.hint
 	} else {
-		r.FixHint += "; " + hint
+		r.FixHint += "; " + report.hint
 	}
 	return r
 }

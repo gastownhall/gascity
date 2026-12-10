@@ -521,11 +521,13 @@ func orderOutcomeTestDetailNames(details []string) []string {
 // exec order exits 0 but declares a scope it could not run (#8520).
 const skipDeclaration = "partial: some scopes or steps did not run; not run: city (export failed)"
 
-// TestOrderOutcomeHealthy_FlagsOrderSkippingEveryRun reproduces #8520: an
+// TestOrderOutcomeHealthy_ReportsOrderSkippingEveryRun reproduces #8520: an
 // order whose exec exits 0 but declares a skipped scope on every run records
 // order.completed followed by order.skipped. A day of such runs must not read
-// as a healthy order, and must not be counted as a failing one either.
-func TestOrderOutcomeHealthy_FlagsOrderSkippingEveryRun(t *testing.T) {
+// as succeeding, and must not be counted as failing either. The declaration
+// is reported, not raised above OK: its payload cannot tell a scope that
+// fails from one that does not apply, and such declarations recur by design.
+func TestOrderOutcomeHealthy_ReportsOrderSkippingEveryRun(t *testing.T) {
 	now := time.Now().UTC()
 	cityPath, cfg := orderFiringTestCity(t)
 	writeOrderFiringTestOrder(t, cityPath, "jsonl-export", "cooldown", "15m")
@@ -541,8 +543,8 @@ func TestOrderOutcomeHealthy_FlagsOrderSkippingEveryRun(t *testing.T) {
 	writeOrderFiringTestEvents(t, cityPath, evts...)
 
 	result := NewOrderOutcomeHealthyCheck(cfg, cityPath).Run(&CheckContext{CityPath: cityPath})
-	if result.Status == StatusOK {
-		t.Fatalf("96 consecutive runs that skipped the same scope reported OK: msg=%q details=%v", result.Message, result.Details)
+	if result.Status != StatusOK {
+		t.Fatalf("status = %v, want StatusOK: a declaration alone never raises the check; msg=%q details=%v", result.Status, result.Message, result.Details)
 	}
 	if result.Severity != SeverityAdvisory {
 		t.Fatalf("severity = %v, want SeverityAdvisory", result.Severity)
@@ -562,6 +564,42 @@ func TestOrderOutcomeHealthy_FlagsOrderSkippingEveryRun(t *testing.T) {
 	}
 	if want := "Inspect with: gc order check && gc order history jsonl-export"; result.FixHint != want {
 		t.Fatalf("FixHint = %q, want %q", result.FixHint, want)
+	}
+}
+
+// crossRigDepsNonBdDeclaration is what the controller records for every run of
+// the core cross-rig-deps order in a city whose bead store is not bd: the
+// order has nothing to resolve there, so it declares the skip each time.
+const crossRigDepsNonBdDeclaration = "skipped: not a bd bead store; not run: city (not a bd bead store)"
+
+// A declaration that recurs by design on every run, here cross-rig-deps in a
+// file-backed city, must not keep gc doctor warning in a supported setup: the
+// check stays OK and still reports the declaration.
+func TestOrderOutcomeHealthy_RecurringNonBdDeclarationStaysOK(t *testing.T) {
+	now := time.Now().UTC()
+	cityPath, cfg := orderFiringTestCity(t)
+	writeOrderFiringTestOrder(t, cityPath, "cross-rig-deps", "cooldown", "5m")
+
+	var evts []events.Event
+	for i := 288; i >= 1; i-- {
+		ts := now.Add(-time.Duration(i) * 5 * time.Minute)
+		evts = append(evts,
+			events.Event{Type: events.OrderCompleted, Ts: ts, Subject: "cross-rig-deps"},
+			events.Event{Type: events.OrderSkipped, Ts: ts, Subject: "cross-rig-deps", Message: crossRigDepsNonBdDeclaration},
+		)
+	}
+	writeOrderFiringTestEvents(t, cityPath, evts...)
+
+	result := NewOrderOutcomeHealthyCheck(cfg, cityPath).Run(&CheckContext{CityPath: cityPath})
+	if result.Status != StatusOK {
+		t.Fatalf("status = %v, want StatusOK for a declaration that recurs by design; msg=%q details=%v", result.Status, result.Message, result.Details)
+	}
+	if want := "no repeated scheduled-order execution failures; declared outcomes present"; result.Message != want {
+		t.Fatalf("message = %q, want %q", result.Message, want)
+	}
+	want := `cross-rig-deps: last run declared an incomplete outcome "` + crossRigDepsNonBdDeclaration + `"`
+	if len(result.Details) != 1 || result.Details[0] != want {
+		t.Fatalf("details = %v, want [%q]", result.Details, want)
 	}
 }
 
@@ -678,7 +716,7 @@ func TestOrderOutcomeHealthyDeclarationOrderings(t *testing.T) {
 					{Type: events.OrderSkipped, Ts: now.Add(-15 * time.Minute), Subject: s},
 				}
 			},
-			wantStatus:  StatusWarning,
+			wantStatus:  StatusOK,
 			wantMessage: "no repeated scheduled-order execution failures; declared outcomes present",
 			wantDetail:  "jsonl-export: last run declared an incomplete outcome (no declaration message recorded)",
 		},
