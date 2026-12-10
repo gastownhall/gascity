@@ -56,6 +56,7 @@ go_test(
         "mode_test.go",
         "preflight_bdcontext_skip_test.go",
         "preflight_checker_test.go",
+        "preflight_series_floor_test.go",
         "preflight_test.go",
         "remote_backends_test.go",
         "shared_server_test.go",

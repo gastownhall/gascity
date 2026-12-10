@@ -105,6 +105,33 @@ const (
 	SchemaCursorIgnored = 26
 )
 
+// The linked beads series and its floor (PHASE3 P3-03, OD-P3-1).
+//
+// beads.allow_schema_behind_migrate lets the linked library migrate a database
+// whose schema trails the library's, but only WITHIN the linked series: gc
+// never migrates a store across a beads series. A database whose main cursor
+// is below SchemaCursorSeriesFloor would be moved across a series, one-way, so
+// the native-store preflight refuses it whatever the opt-in says and the move
+// stays the operator's own `bd migrate schema`.
+//
+// SchemaCursorSeriesFloor is the LOWEST main cursor any release of the series
+// ships: the main cursor of its .0 release. For the 1.3 series that is 66
+// (0066_add_events_journal_actor, new in v1.3.0; v1.2.x stops at 65), and no
+// 1.3 patch release added a main-lane migration, so it equals
+// SchemaCursorMain. A patch release that adds one raises SchemaCursorMain and
+// leaves the floor where it is; that gap is the only one the opt-in admits.
+//
+// TestSchemaCursorSeriesFloorMatchesPinnedSeries ties both to go.mod: the
+// pinned version's major.minor must be SchemaCursorSeries, so a series bump
+// fails until both are restated, and while go.mod pins a .0 release the floor
+// must equal SchemaCursorMain.
+const (
+	// SchemaCursorSeries is the linked library's release series, major.minor.
+	SchemaCursorSeries = "1.3"
+	// SchemaCursorSeriesFloor is the main cursor of the series' .0 release.
+	SchemaCursorSeriesFloor = 66
+)
+
 // PinnedSchemaCursors returns the pair a proxied database must already be at
 // before gc may open the linked library against it.
 //

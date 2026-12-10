@@ -103,6 +103,20 @@ type PreflightChecker struct {
 	// caller that cannot supply this value still gets a correct, if partial,
 	// check on the main lane alone.
 	SchemaLatestIgnoredVersion int
+	// SchemaSeriesFloor is the lowest main-lane schema cursor of the linked
+	// beads library's release series (internal/beads.SchemaCursorSeriesFloor).
+	// AllowSchemaBehindMigrate consents only to a migration within that
+	// series: a database whose main cursor is below the floor fails the
+	// schema gate whatever the opt-in says (PHASE3 P3-03). Zero fails closed:
+	// the floor is taken to be the library's own ceiling, so an opt-in never
+	// crosses a series the caller did not state.
+	SchemaSeriesFloor int
+	// SchemaSeries is the linked beads library's release series as
+	// "major.minor" (internal/beads.SchemaCursorSeries). The opt-in is also
+	// inert when the bd that `bd context` reports is of an older series. Empty
+	// reads the series from the linked library's own version; when that is
+	// unconfirmable too, only the floor rule applies.
+	SchemaSeries string
 }
 
 // Check runs the beads backend preflight for scope and returns typed diagnostics.
@@ -157,7 +171,7 @@ func (c PreflightChecker) Check(scope string) (PreflightResult, error) {
 			c.checkBDContextAgreement(metadata, bdCtx, bdCtxErr),
 			c.checkDoltModeSafe(metadata, bdCtx, bdCtxErr),
 			c.checkIdentityMatch(scope, metadata),
-			c.checkSchemaCompat(scope),
+			c.checkSchemaCompat(scope, bdVersionForSchemaCompat(bdCtx, bdCtxErr)),
 			c.checkBDVersionHint(bdCtx, bdCtxErr),
 			c.checkContractShape(metadata),
 		}
@@ -471,7 +485,8 @@ func (c PreflightChecker) checkIdentityMatch(scope string, metadata preflightMet
 // to native-open's own handshake failure rather than a preflight-time guess.
 // Add checkWireCompat as a new named check alongside this one once beads S6
 // ships a probe surface.
-func (c PreflightChecker) checkSchemaCompat(scope string) PreflightCheckResult {
+func (c PreflightChecker) checkSchemaCompat(scope, bdVersion string) PreflightCheckResult {
+	_ = bdVersion // TDD scaffold: the series rule lands in the next commit.
 	details := PreflightDetails{}
 	if c.DatabaseSchemaCursors == nil {
 		return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckWarn, "database schema cursor reader is not configured", details)
@@ -509,6 +524,15 @@ func (c PreflightChecker) checkSchemaCompat(scope string) PreflightCheckResult {
 		}
 	}
 	return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckPass, "database schema is compatible with the linked beads library", details)
+}
+
+// bdVersionForSchemaCompat is the pinned bd's own semver as checkSchemaCompat
+// reads it: empty when bd context could not be read.
+func bdVersionForSchemaCompat(ctx PreflightBDContext, err error) string {
+	if err != nil {
+		return ""
+	}
+	return ctx.BDVersion
 }
 
 // schemaLaneFailure checks one schema lane (main or ignored) against its
