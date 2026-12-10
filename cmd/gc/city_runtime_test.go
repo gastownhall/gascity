@@ -9777,6 +9777,15 @@ func TestDispatchOrders_StartupPassDefersOrderTrackingRetention(t *testing.T) {
 	if !cr.orderTrackingRetentionWatchdogLast.IsZero() {
 		t.Fatalf("orderTrackingRetentionWatchdogLast = %v, want the zero time so the first orders-lane pass finds retention due", cr.orderTrackingRetentionWatchdogLast)
 	}
+	if cr.orderSweepWatchdogLast.IsZero() {
+		t.Fatal("orderSweepWatchdogLast is zero: only retention is deferred on the boot pass; the stale-tracking sweep must still run")
+	}
+	if cr.nudgeMailSweepWatchdogLast.IsZero() {
+		t.Fatal("nudgeMailSweepWatchdogLast is zero: only retention is deferred on the boot pass; the nudge-mail sweep must still run")
+	}
+	if od.dispatches != 1 {
+		t.Fatalf("boot pass dispatches = %d, want 1: only retention is deferred", od.dispatches)
+	}
 
 	// First orders-lane pass: the deferred retention runs, off the readiness
 	// path, and prunes the two oldest past the retain-10 floor.
