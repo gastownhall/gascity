@@ -1,15 +1,14 @@
 # Gas City
 
-Gas City is an orchestration-builder SDK — a Go toolkit for composing
-multi-agent coding workflows. It extracts the battle-tested subsystems from
-Steve Yegge's Gas Town (github.com/steveyegge/gastown) into a configurable
-SDK where **all role behavior is user-supplied configuration** and the SDK
-provides only infrastructure. The core principle: **ZERO hardcoded roles.**
+Gas City is a Go orchestration-builder SDK for multi-agent coding workflows.
+It extracts Steve Yegge's Gas Town subsystems (github.com/steveyegge/gastown)
+into an SDK: **all role behavior is user-supplied configuration**;
+the SDK provides only infrastructure. The core principle: **ZERO hardcoded roles.**
 The SDK has no built-in Mayor, Deacon, Polecat, or any other role. If a
 line of Go references a specific role name, it's a bug.
 
-You can build Gas Town in Gas City, or Ralph, or Claude Code Agent Teams,
-or any other orchestration pack — via specific configurations.
+Build Gas Town, Ralph, Claude Code Agent Teams or any other orchestration
+pack in Gas City through configuration.
 
 **Why Gas City exists:** Gas Town proved multi-agent orchestration works,
 but all its roles are hardwired in Go code. Steve realized the way work is
@@ -28,6 +27,7 @@ next to that code; read the matching file before changing it.
 | `internal/api/`, `internal/events/`, `internal/extmsg/`, CLI code that constructs events or calls the API client, the OpenAPI spec, or the dashboard | `internal/api/AGENTS.md` |
 | `internal/config/` (agent or rig config fields) | `internal/config/AGENTS.md` |
 | `internal/runtime/k8s/` | `internal/runtime/k8s/AGENTS.md` |
+| `internal/runtime/boxchannel/` | `internal/runtime/boxchannel/AGENTS.md` |
 | `internal/session/` | `internal/session/AGENTS.md` |
 | `internal/sessionlog/` | `internal/sessionlog/AGENTS.md` |
 | `internal/runtime/acp/` | `internal/runtime/acp/AGENTS.md` |

@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/gastownhall/gascity/internal/runtime/boxchannel/protocol-declaration",
+  "$ref": "#/$defs/protocolDeclaration",
+  "$defs": {
+    "protocolDeclaration": {
+      "properties": {
+        "version": {
+          "type": "integer"
+        },
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "locality": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "version",
+        "capabilities",
+        "locality"
+      ]
+    }
+  }
+}

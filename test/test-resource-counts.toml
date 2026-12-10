@@ -146,6 +146,12 @@ resource = "fixed_sleep"
 calls = 1
 
 [[count]]
+path = "cmd/gc/box_agent_process_integration_test.go"
+resource = "subprocess"
+calls = 1
+tagged = true
+
+[[count]]
 path = "cmd/gc/build_desired_state_test.go"
 resource = "fixed_sleep"
 calls = 1
@@ -2601,6 +2607,12 @@ tagged = true
 path = "internal/runtime/acp/proctable_linux_test.go"
 resource = "subprocess"
 calls = 2
+tagged = true
+
+[[count]]
+path = "internal/runtime/boxchannel/pid1test/supervisor_pid1_integration_test.go"
+resource = "subprocess"
+calls = 4
 tagged = true
 
 [[count]]
