@@ -833,7 +833,18 @@ session_list_failed error document.
 
 The REASON column shows a session's lifecycle reason (a hold, sleep,
 quarantine or open circuit), else the reasons it is kept awake (session,
-config, create, attached, pin, ...), else "-", on every route.`,
+config, create, attached, pin, ...), else "-", on every route.
+
+STATE reads asleep for a session recorded active whose runtime is not
+running, and also for one whose runtime gc could not observe (a runtime
+outage). On every route, --json rows of open sessions recorded active carry
+liveness, what gc observed of the runtime: running, not_running (observed
+absent or exited) or unobserved (could not be read, so whether it runs is
+unknown). An absent liveness means not checked (a closed or non-active
+session, or a server that predates the field), never not_running. A
+consumer that must fail closed reads liveness, not state or running: only
+not_running is an observed absence. The table prints one line on stderr
+naming the sessions whose runtime gc could not observe.`,
 		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			if cmdSessionList(stateFilter, templateFilter, jsonOutput, stdout, stderr) != 0 {

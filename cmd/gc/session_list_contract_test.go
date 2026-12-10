@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"reflect"
 	"sort"
@@ -431,6 +432,29 @@ func assertRowSchemaSync(t *testing.T, items map[string]any, full, minimal any) 
 	for _, r := range required {
 		if !emitted[r.(string)] {
 			t.Errorf("schema requires %q but a minimal %T row does not emit it", r, minimal)
+		}
+	}
+}
+
+// TestSessionListLivenessReadingRuleDocumented pins #5762's published reading
+// rule where a consumer meets it: `gc session list --help` and the list
+// schema's liveness, running and last_active descriptions each name the three
+// liveness values, say an absent liveness is never not_running, and tell a
+// fail-closed consumer to read liveness, not state or running.
+func TestSessionListLivenessReadingRuleDocumented(t *testing.T) {
+	items, _ := sessionListSchema(t)
+	props, _ := items["properties"].(map[string]any)
+	texts := map[string]string{"--help": newSessionListCmd(io.Discard, io.Discard).Long}
+	for _, key := range []string{"liveness", "running", "last_active"} {
+		prop, _ := props[key].(map[string]any)
+		desc, _ := prop["description"].(string)
+		texts["schema "+key] = desc
+	}
+	for where, text := range texts {
+		for _, want := range []string{"running", "not_running", "unobserved", "never not_running", "reads liveness, not state or running"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s does not say %q:\n%s", where, want, text)
+			}
 		}
 	}
 }
