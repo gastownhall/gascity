@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-10
+
 Gas City 1.5.2 is a bridge release on the 1.5.1 line. It keeps linking the
 beads v1.3.2 library and runs with **either bd 1.3.x or bd 1.4.x**. It never
 migrates a beads store itself. When bd 1.4 is installed and a store still has
