@@ -451,3 +451,40 @@ func TestClassRoutedHookReclaimStaleFollowsTheBinding(t *testing.T) {
 		}
 	})
 }
+
+// TestClassRoutedHookKeepsAWorkflowWhoseDrainConsumedItsInput is #9325 on a
+// split city: the workflow's own drain fanned its input convoy out, the
+// fanned work went terminal, and a post-drain step is claimable. The
+// retirement must hold the workflow — its drain's record lives only in the
+// binding, so a drain lookup on the work leg would miss it and retire the
+// workflow, skipping publish and finalize on a green-looking run.
+func TestClassRoutedHookKeepsAWorkflowWhoseDrainConsumedItsInput(t *testing.T) {
+	f := newDoneWorkflowSplitFixture(t, true)
+	drain, err := f.binding.Create(beads.Bead{Title: "drain", Type: "task", Metadata: map[string]string{
+		beadmeta.RootBeadIDMetadataKey:          f.root.ID,
+		beadmeta.DrainParentConvoyIDMetadataKey: f.convoyID,
+		beadmeta.DrainCountMetadataKey:          "1",
+	}})
+	if err != nil {
+		t.Fatalf("create drain step in the binding: %v", err)
+	}
+	if err := f.binding.Close(drain.ID); err != nil {
+		t.Fatalf("close drain step: %v", err)
+	}
+	ops := classRoutedHookClaimOps(f.baseOps(t), f.route)
+
+	kept, stderr := f.retire(t, ops, f.step)
+	if len(kept) != 1 {
+		t.Fatalf("candidate %s dropped (stderr=%q); its workflow %s drained its own input convoy %s into 1 item, which is work in progress, not settled input", f.step.ID, stderr, f.root.ID, f.convoyID)
+	}
+	f.assertOpen(t, f.root.ID, f.step.ID)
+	for _, id := range []string{f.root.ID, f.step.ID} {
+		got, err := f.binding.Get(id)
+		if err != nil {
+			t.Fatalf("reading %s from the binding: %v", id, err)
+		}
+		if got.Metadata[beadmeta.OutcomeMetadataKey] != "" {
+			t.Errorf("%s gained gc.outcome=%q; a kept workflow records no outcome", id, got.Metadata[beadmeta.OutcomeMetadataKey])
+		}
+	}
+}
