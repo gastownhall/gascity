@@ -68,6 +68,11 @@
             "type": "string",
             "description": "Lifecycle state; \"closed\" for a closed session."
           },
+          "liveness": {
+            "type": "string",
+            "enum": ["running", "not_running", "unobserved"],
+            "description": "The runtime overlay's classification of a session recorded active: running (the provider vouches for the runtime), not_running (an observed absence) or unobserved (the provider could not tell, so the state downgrade that accompanies it is a guess). Absent means the runtime was not checked — the session is not recorded active, or it is closed — which is never not_running. Printed on every route. A fail-closed consumer reads this field, not state or running, to tell an observed downgrade from a guessed one."
+          },
           "title": {
             "type": "string"
           },
@@ -128,7 +133,7 @@
                 "minLength": 1
               }
             ],
-            "description": "RFC 3339, UTC, second precision; empty when the session has not been active."
+            "description": "RFC 3339, UTC, second precision; empty unless the session is recorded active and its runtime is running and reported activity."
           },
           "last_nudge_delivered_at": {
             "type": "string",
@@ -144,7 +149,7 @@
           },
           "running": {
             "type": "boolean",
-            "description": "API-routed output only: whether the server observed the session runtime as live when it built the response (on tmux, a pane whose process has not exited). Absent on a local read; the CLI does not compute it."
+            "description": "API-routed output only: whether the server observed the session runtime as live when it built the response (on tmux, a pane whose process has not exited). Also false when the server could not observe the runtime; liveness tells that apart from an observed absence. Absent on a local read; the CLI does not compute it."
           },
           "reason": {
             "type": "string",

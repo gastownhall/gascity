@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -95,6 +98,9 @@ func TestSessionListLocalRowsUseUnifiedValues(t *testing.T) {
 	}
 	if row["rig"] != "omega" || row["name"] != "omega--worker" {
 		t.Errorf("rig/name = %#v/%#v, want omega/omega--worker", row["rig"], row["name"])
+	}
+	if liveness, ok := row["liveness"]; ok {
+		t.Errorf("asleep row liveness = %#v, want the key omitted (not checked, never not_running)", liveness)
 	}
 	for _, r := range sessionListRows(t, doc) {
 		if _, ok := r["closed"].(bool); !ok {
@@ -277,5 +283,126 @@ func TestRenderSessionListFromAPIReasonColumn(t *testing.T) {
 		if got := rows[id][col]; got != want {
 			t.Errorf("row %s REASON = %q, want %q", id, got, want)
 		}
+	}
+}
+
+// cmdLivenessProvider answers the error-aware liveness read per session name
+// (a fixed set of names reads an observation failure, every other name a
+// nil-error dead pane) and inherits the Fake's IsRunning: no session is
+// started, so every row's fast read is false.
+type cmdLivenessProvider struct {
+	*runtime.Fake
+	unobservable map[string]bool
+}
+
+func (p *cmdLivenessProvider) ObserveLivenessWithError(name string, _ []string) (runtime.Liveness, error) {
+	if p.unobservable[name] {
+		return runtime.Liveness{}, fmt.Errorf("reading session %s's snapshot: %w", name, runtime.ErrRuntimeUnavailable)
+	}
+	return runtime.Liveness{Corpse: true}, nil
+}
+
+// TestSessionListLocalJSONDistinguishesUnobservedRuntime pins the local
+// route's half of the liveness wire (#5762): two rows recorded active whose
+// runtime the provider cannot observe, or observes absent, print liveness
+// unobserved and not_running instead of two identical asleep rows, so a
+// fail-closed consumer can tell the guessed downgrade from the observed one.
+func TestSessionListLocalJSONDistinguishesUnobservedRuntime(t *testing.T) {
+	clearGCEnv(t)
+	clearInheritedCityRoutingEnv(t)
+	cityDir := writeSessionListTestCity(t)
+	store, err := openCityStoreAt(cityDir)
+	if err != nil {
+		t.Fatalf("openCityStoreAt: %v", err)
+	}
+	unobs := seedSessionListBead(t, store, "unobserved", map[string]string{
+		"session_name": "lv-unobs", "template": "worker", "state": "active", "provider": "claude",
+	})
+	absent := seedSessionListBead(t, store, "absent", map[string]string{
+		"session_name": "lv-absent", "template": "worker", "state": "active", "provider": "claude",
+	})
+	origBuild := buildSessionProviderByName
+	t.Cleanup(func() { buildSessionProviderByName = origBuild })
+	sp := &cmdLivenessProvider{Fake: runtime.NewFake(), unobservable: map[string]bool{"lv-unobs": true}}
+	buildSessionProviderByName = func(*config.City, string, config.SessionConfig, string, string) (runtime.Provider, error) {
+		return sp, nil
+	}
+
+	doc := runSessionListFallbackJSON(t, "")
+	for id, want := range map[string]map[string]any{
+		unobs:  {"liveness": "unobserved", "state": "asleep"},
+		absent: {"liveness": "not_running", "state": "asleep"},
+	} {
+		row := sessionListRowByID(t, doc, id)
+		if row == nil {
+			t.Fatalf("missing row %s: %v", id, doc)
+		}
+		for key, w := range want {
+			if row[key] != w {
+				t.Errorf("row %s %s = %#v, want %#v", id, key, row[key], w)
+			}
+		}
+	}
+}
+
+// TestRenderSessionListFromAPICarriesLiveness pins the API route's half: the
+// server's liveness value rides the row verbatim, and an older server that
+// sends no liveness omits the key — the CLI never prints unobserved or
+// not_running in its place.
+func TestRenderSessionListFromAPICarriesLiveness(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+			"items": []map[string]any{
+				{
+					"id": "gc-1", "template": "worker", "state": "asleep", "title": "",
+					"session_name": "lv-unobs", "provider": "claude", "created_at": "2026-10-28T10:00:00Z",
+					"attached": false, "running": false, "liveness": "unobserved", "agent_name": "worker",
+				},
+				{
+					"id": "gc-2", "template": "worker", "state": "active", "title": "",
+					"session_name": "lv-live", "provider": "claude", "created_at": "2026-10-28T10:00:00Z",
+					"attached": false, "running": true, "liveness": "running", "agent_name": "worker",
+				},
+				{
+					"id": "gc-3", "template": "worker", "state": "asleep", "title": "",
+					"session_name": "lv-old", "provider": "claude", "created_at": "2026-10-28T10:00:00Z",
+					"attached": false, "running": false, "agent_name": "worker",
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	var stdout, stderr bytes.Buffer
+	client := api.NewCityScopedClient(ts.URL, "test-city")
+	if code := routeSessionList(t.TempDir(), "all", "", client, "", true, &stdout, &stderr); code != 0 {
+		t.Fatalf("routeSessionList = %d; stderr=%s", code, stderr.String())
+	}
+	validateJSONAgainstBuiltinSchema(t, []string{"session", "list"}, stdout.Bytes())
+	var doc map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	for id, want := range map[string]map[string]any{
+		"gc-1": {"liveness": "unobserved"},
+		"gc-2": {"liveness": "running"},
+	} {
+		row := sessionListRowByID(t, doc, id)
+		if row == nil {
+			t.Fatalf("missing %s: %s", id, stdout.String())
+		}
+		for key, w := range want {
+			if row[key] != w {
+				t.Errorf("%s %s = %#v, want %#v", id, key, row[key], w)
+			}
+		}
+	}
+	if row := sessionListRowByID(t, doc, "gc-3"); row != nil {
+		if liveness, ok := row["liveness"]; ok {
+			t.Errorf("older-server row gc-3 liveness = %#v, want the key omitted (never unobserved or not_running)", liveness)
+		}
+	} else {
+		t.Fatalf("missing gc-3: %s", stdout.String())
 	}
 }

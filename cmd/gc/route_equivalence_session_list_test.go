@@ -322,6 +322,7 @@ func assertSessionListEquivalenceValues(t *testing.T, filter string, local map[s
 		for key, want := range map[string]any{
 			"last_active": "2026-10-28T12:00:00Z", "last_nudge_delivered_at": "2026-10-28T12:00:00Z",
 			"worker_dir": "/w/tree", "agent_name": "worker", "session_key": "key-1",
+			"liveness": "running",
 		} {
 			if row[key] != want {
 				t.Errorf("active row %s = %#v, want %#v", key, row[key], want)
@@ -330,6 +331,14 @@ func assertSessionListEquivalenceValues(t *testing.T, filter string, local map[s
 	}
 	if row := sessionListRowByID(t, local, ids.asleep); row != nil && row["rig"] != "omega" {
 		t.Errorf("asleep row rig = %#v, want omega", row["rig"])
+	}
+	if row := sessionListRowByID(t, local, ids.stale); row != nil {
+		if row["liveness"] != "not_running" {
+			t.Errorf("stale row liveness = %#v, want not_running on every route (an observed absence)", row["liveness"])
+		}
+		if _, ok := row["liveness"]; ok && row["state"] != "asleep" {
+			t.Errorf("stale row state = %#v, want asleep (the downgrade is unchanged)", row["state"])
+		}
 	}
 	switch filter {
 	case "all":

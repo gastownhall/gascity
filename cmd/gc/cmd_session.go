@@ -1208,18 +1208,25 @@ var listSessionHistory = func(front *session.Store) ([]session.Info, error) {
 // the API redacts; an API-served read fills running, reason, last_output and
 // program_status, which only the server observes.
 type sessionListJSONRow struct {
-	ID        string        `json:"id"`
-	Name      string        `json:"name,omitempty"`
-	Template  string        `json:"template"`
-	Provider  string        `json:"provider,omitempty"`
-	State     session.State `json:"state"`
-	Title     string        `json:"title,omitempty"`
-	Rig       string        `json:"rig,omitempty"`
-	Alias     string        `json:"alias,omitempty"`
-	AgentName string        `json:"agent_name,omitempty"`
-	Transport string        `json:"transport,omitempty"`
-	Command   string        `json:"command,omitempty"`
-	WorkDir   string        `json:"work_dir,omitempty"`
+	ID       string        `json:"id"`
+	Name     string        `json:"name,omitempty"`
+	Template string        `json:"template"`
+	Provider string        `json:"provider,omitempty"`
+	State    session.State `json:"state"`
+	// Liveness classifies what the runtime overlay established about a
+	// session recorded active: running, not_running or unobserved. Empty
+	// means the runtime was not checked — never not_running. Route-invariant:
+	// both routes compute it with the same domain overlay, so a fail-closed
+	// consumer reads it, not state or running, to tell an observed downgrade
+	// from a guessed one.
+	Liveness  session.Liveness `json:"liveness,omitempty"`
+	Title     string           `json:"title,omitempty"`
+	Rig       string           `json:"rig,omitempty"`
+	Alias     string           `json:"alias,omitempty"`
+	AgentName string           `json:"agent_name,omitempty"`
+	Transport string           `json:"transport,omitempty"`
+	Command   string           `json:"command,omitempty"`
+	WorkDir   string           `json:"work_dir,omitempty"`
 	// WorkerDir is the canonical agent process working directory (the raw
 	// worker_dir / gc.work_dir metadata, Info.WorkerDir). It is surfaced
 	// alongside the legacy WorkDir so consumers can reliably map an active
@@ -1335,6 +1342,7 @@ func sessionListJSONRows(sessions []session.Info) []sessionListJSONRow {
 			Name:                 sessionListJSONName(s.Alias, s.SessionName, s.ID),
 			Template:             s.Template,
 			State:                sessionListJSONState(s.State, s.Closed),
+			Liveness:             s.Liveness,
 			Closed:               s.Closed,
 			Title:                s.Title,
 			Rig:                  sessionListJSONRig(s.Template, s.SessionName),
@@ -1372,6 +1380,7 @@ func sessionListJSONRowsFromAPI(views []api.SessionListView) []sessionListJSONRo
 			Name:                 sessionListJSONName(v.Alias, v.SessionName, v.ID),
 			Template:             v.Template,
 			State:                sessionListJSONState(session.State(v.State), v.Closed),
+			Liveness:             v.Liveness,
 			Closed:               v.Closed,
 			Title:                v.Title,
 			Rig:                  sessionListJSONRig(v.Template, v.SessionName),

@@ -26,7 +26,12 @@ func (p *secondLivenessObservationUnavailableProvider) ObserveLivenessWithError(
 	p.observationCalls++
 	call := p.observationCalls
 	p.mu.Unlock()
-	if call == 2 {
+	// Each target-running observation of this recorded-active, not-running
+	// row makes three error-aware reads (#1-#3 the first observation: two
+	// enrichment classifications and the authoritative ObserveRuntimeForInfo;
+	// #4-#6 the second the same way). Call #6 is the second observation's
+	// authoritative read — the one whose failure must defer the lifecycle.
+	if call == 6 {
 		return runtime.Liveness{}, fmt.Errorf("preserved named observation: %w", runtime.ErrRuntimeUnavailable)
 	}
 	running := p.IsRunning(name)
@@ -166,8 +171,8 @@ func TestReconcileSessionBeadsPreservedNamedSecondaryLivenessErrorDefersLifecycl
 	if after.Status != before.Status || !maps.Equal(after.Metadata, before.Metadata) {
 		t.Fatalf("session mutated during secondary liveness error: before=%#v after=%#v", before, after)
 	}
-	if got := sp.observationCount(); got != 2 {
-		t.Fatalf("liveness observations = %d, want 2", got)
+	if got := sp.observationCount(); got != 6 {
+		t.Fatalf("liveness observations = %d, want both observations' three reads each", got)
 	}
 	if sp.CountCalls("Start", sessionName) != 0 || sp.CountCalls("Stop", sessionName) != 0 || len(rec.Events) != 0 || env.dt.get(session.ID) != nil {
 		t.Fatal("secondary liveness uncertainty caused a lifecycle side effect")
