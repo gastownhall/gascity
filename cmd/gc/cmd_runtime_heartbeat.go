@@ -65,6 +65,12 @@ and max-session-age timers until the hold expires. Call this at the start of
 slow operations that produce no terminal output and would otherwise trigger
 a false-alarm watchdog kill.
 
+While the hold is live, a pool session the pool no longer wants (after a
+scale-down, for example) keeps running and keeps its slot until the hold
+lapses unrenewed, so renewing the heartbeat defers that scale-down. Removing
+the agent from config, suspending the agent, its rig or the city, or an
+operator's suspend or kill still stops the session.
+
 The hold is automatically cleared by the reconciler once held_until passes.
 This is the agent-facing API for the held_until bead-metadata mechanism; it
 does not put the session into a suspended state or change its sleep_intent.
