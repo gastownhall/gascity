@@ -1421,3 +1421,94 @@ func TestProvider_RelaunchWithholdsTriggerIDsFromRespawnedPane(t *testing.T) {
 		})
 	}
 }
+
+// The work-admission twin of the trigger-id relaunch test above: an unmarked
+// session pins GC_CLAIMS_ROUTED_WORK empty, which keeps it out of the routed
+// pool work the work query's origin gate admits a marked session to, and a
+// respawned agent must keep that withholding. A tmux server forked from a
+// marked session's pane holds GC_CLAIMS_ROUTED_WORK=true in its global env,
+// and respawn-pane takes no env argument, so only a key marked removed in the
+// session env stays out of the respawned pane. A marked session's true is a
+// value rather than a withholding, and survives.
+func TestProvider_RelaunchWithholdsClaimsRoutedWorkFromRespawnedPane(t *testing.T) {
+	if !hasTmux() {
+		t.Skip("tmux not installed")
+	}
+	unmarked := map[string]string{"GC_CLAIMS_ROUTED_WORK": ""}
+	cases := []struct {
+		name      string
+		inherited string // GC_CLAIMS_ROUTED_WORK in the env the server forks from
+		provision func(p *Provider, name, workDir, command string) error
+		relaunch  map[string]string // cfg.Env on the relaunch
+		created   string            // what the provisioned pane sees
+		respawned string            // what the respawned pane sees
+	}{
+		{
+			// Relaunched WITHOUT Env: the create path's session-env marker
+			// has to carry the withholding on its own.
+			name:      "unmarked box this gc created on a contaminated server",
+			inherited: "true",
+			provision: func(p *Provider, name, workDir, command string) error {
+				return p.Start(context.Background(), name, runtime.Config{Command: command, WorkDir: workDir, Env: unmarked})
+			},
+			created:   "claims=[ABSENT]",
+			respawned: "claims=[ABSENT]",
+		},
+		{
+			// Provisioned the way a gc without the variable did: no pin, so
+			// the created pane inherits the server's value. The relaunch
+			// carries the pin in cfg.Env, as the reconciler does.
+			name:      "warm box an older gc provisioned on a contaminated server",
+			inherited: "true",
+			provision: func(p *Provider, name, workDir, command string) error {
+				return p.Tmux().NewSessionWithCommandAndEnv(name, workDir, command, map[string]string{})
+			},
+			relaunch:  unmarked,
+			created:   "claims=[true]",
+			respawned: "claims=[ABSENT]",
+		},
+		{
+			// The server holds an empty value, so only the session's own
+			// value can reach the respawned pane as true.
+			name:      "marked box",
+			inherited: "",
+			provision: func(p *Provider, name, workDir, command string) error {
+				return p.Start(context.Background(), name, runtime.Config{Command: command, WorkDir: workDir, Env: map[string]string{"GC_CLAIMS_ROUTED_WORK": "true"}})
+			},
+			created:   "claims=[true]",
+			respawned: "claims=[true]",
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// The subtest's server forks from this process.
+			t.Setenv("GC_CLAIMS_ROUTED_WORK", tc.inherited)
+			cfg := DefaultConfig()
+			cfg.SocketName = privateSocketName(fmt.Sprintf("dc%d", i))
+			p := NewProviderWithConfig(cfg)
+			name := fmt.Sprintf("gc-test-relaunch-claims-%d", i)
+			_ = p.Stop(name)
+			defer func() { _ = p.Stop(name) }()
+
+			workDir := t.TempDir()
+			marker := filepath.Join(workDir, "marker")
+			agentCmd := func(tag string) string {
+				return fmt.Sprintf(`sh -c 'printf %%s "%s claims=[${GC_CLAIMS_ROUTED_WORK-ABSENT}]" > %s; sleep 300'`, tag, marker)
+			}
+
+			if err := tc.provision(p, name, workDir, agentCmd("created")); err != nil {
+				t.Fatalf("provisioning: %v", err)
+			}
+			waitForMarker(t, marker, "created "+tc.created)
+
+			if err := p.Relaunch(context.Background(), name, runtime.Config{
+				Command: agentCmd("respawned"),
+				WorkDir: workDir,
+				Env:     tc.relaunch,
+			}); err != nil {
+				t.Fatalf("Relaunch: %v", err)
+			}
+			waitForMarker(t, marker, "respawned "+tc.respawned)
+		})
+	}
+}

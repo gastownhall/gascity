@@ -131,6 +131,26 @@ func IsDemandSpawnEnv(key string) bool {
 	return slices.Contains(DemandSpawnEnvKeys, key)
 }
 
+// WorkAdmissionEnvKeys are the variables that admit a session to work its
+// origin otherwise excludes: GC_CLAIMS_ROUTED_WORK, which the default work
+// query's origin gate reads. The session layer sets it at every start, "true"
+// only for a session whose own row carries the claims_routed_work marker and
+// empty for every other, so a copy inherited from the environment that
+// started the runtime admits nothing. That empty pin withholds authority, so
+// a runtime that applies an empty pin only to the command it execs first has
+// to make it durable for these keys, as for DemandSpawnEnvKeys: a tmux server
+// started from a marked session's pane holds the value in its global env, and
+// respawn-pane would hand it to an unmarked session it relaunches.
+var WorkAdmissionEnvKeys = []string{
+	"GC_CLAIMS_ROUTED_WORK",
+}
+
+// IsWorkAdmissionEnv reports whether key is one of WorkAdmissionEnvKeys, by
+// exact name.
+func IsWorkAdmissionEnv(key string) bool {
+	return slices.Contains(WorkAdmissionEnvKeys, key)
+}
+
 // ControllerOnlyEnvOverlay returns ControllerOnlyEnvKeys pinned to the empty
 // string, for use as the last layer of a session-env merge — after every
 // config-authored layer, so a city.toml entry naming one of these keys cannot

@@ -318,6 +318,7 @@ go_test(
         "//internal/fsys",
         "//internal/nudgepoller",
         "//internal/nudgequeue",
+        "//internal/processenv",
         "//internal/rollout/gate",
         "//internal/runtime",
         "//internal/runtime/acp",

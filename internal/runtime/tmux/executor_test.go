@@ -1371,6 +1371,57 @@ func TestDemandSpawnKeysMarkedRemovedOnCreateAndRespawn(t *testing.T) {
 	}
 }
 
+// An unmarked session pins GC_CLAIMS_ROUTED_WORK empty
+// (processenv.WorkAdmissionEnvKeys), and that withholding has to survive into
+// respawn-pane: the work query's origin gate admits a session running with the
+// value true to routed pool work, and a tmux server started from a marked
+// session's pane holds it in its global env. A marked session's true is a
+// value, not a withholding, so it is never marked.
+func TestWorkAdmissionKeyMarkedRemovedOnCreateAndRespawnWhenPinnedEmpty(t *testing.T) {
+	sessions := []struct {
+		name   string
+		claims string // GC_CLAIMS_ROUTED_WORK in the launch env
+		marked []string
+	}{
+		{"unmarked", "", []string{"GC_CLAIMS_ROUTED_WORK"}},
+		{"marked", "true", nil},
+	}
+	paths := []struct {
+		name string
+		run  func(*Tmux, map[string]string) error
+	}{
+		{"create", func(tm *Tmux, env map[string]string) error {
+			return tm.NewSessionWithCommandAndEnv("gc-test-claims-pin", "", "claude", env)
+		}},
+		{"respawn", func(tm *Tmux, env map[string]string) error {
+			return (&tmuxStartOps{tm: tm}).respawnAgent("gc-test-claims-pin", "/proj", "claude", env)
+		}},
+	}
+	for _, path := range paths {
+		for _, sess := range sessions {
+			t.Run(path.name+"/"+sess.name, func(t *testing.T) {
+				exec := &fakeExecutor{out: "agent\t@1.%0"}
+				tm := NewTmux()
+				tm.exec = exec
+
+				env := map[string]string{"GC_CITY": "/tmp/city", "GC_CLAIMS_ROUTED_WORK": sess.claims}
+				if err := path.run(tm, env); err != nil {
+					t.Fatalf("%s: %v", path.name, err)
+				}
+				var marked []string
+				for _, call := range exec.calls {
+					if i := slices.Index(call, "set-environment"); i >= 0 && slices.Contains(call[i:], "-r") {
+						marked = append(marked, call[len(call)-1])
+					}
+				}
+				if !slices.Equal(marked, sess.marked) {
+					t.Errorf("keys marked removed from the session env = %v, want %v", marked, sess.marked)
+				}
+			})
+		}
+	}
+}
+
 // TestNewTmuxCommandBoundsPipeWait pins the WaitDelay on every real tmux
 // subprocess. The hang it bounds needs a stopped tmux server holding the
 // client's stdio (passed over SCM_RIGHTS), which the executor seam cannot

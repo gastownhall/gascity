@@ -213,11 +213,12 @@ type hookClaimOptions struct {
 	// built for subprocesses, and its inherited-secret filter drops
 	// GC_INSTANCE_TOKEN.
 	StartedFence hookStartedFence
-	// PoolSeat is where the controller placed this pool seat, read off the
-	// session row the claim fence verified (hookClaimPoolSeatFor). It is the
-	// zero value for a named, manual or session-less claimant and whenever the
-	// fence did not read the row, which turns the seat checks of the
-	// fresh-claim tier off (hookClaimSeatLeaves).
+	// PoolSeat is where the controller placed this pool seat, or where a
+	// session the claims_routed_work marker admits to routed work runs, read
+	// off the session row the claim fence verified (hookClaimPoolSeatFor). It
+	// is the zero value for a named, unmarked manual or session-less claimant
+	// and whenever the fence did not read the row, which turns the seat checks
+	// of the fresh-claim tier off (hookClaimSeatLeaves).
 	PoolSeat hookPoolSeat
 }
 
@@ -3246,10 +3247,12 @@ func hookClaimManagedWorktreeDir(bead beads.Bead) (string, bool) {
 	return path, true
 }
 
-// hookPoolSeat is where the controller placed a pool session, read off the
-// session row the claim fence verified (hookClaimPoolSeatFor). The zero value
-// is no pool seat (a named, manual or session-less claimant, or a row the fence
-// did not read) and turns the seat checks off (hookClaimSeatLeaves).
+// hookPoolSeat is where the controller placed a pool session, or where a
+// session the claims_routed_work marker admits to its agent's routed pool work
+// runs, read off the session row the claim fence verified
+// (hookClaimPoolSeatFor). The zero value is no seat (a named, unmarked manual
+// or session-less claimant, or a row the fence did not read) and turns the
+// seat checks off (hookClaimSeatLeaves).
 type hookPoolSeat struct {
 	// WorkDir is the gc.work_dir the controller started the session in: a
 	// bead's verified worktree (poolTriggerMetadata) or the pool's own
@@ -3323,8 +3326,8 @@ func reportHookClaimLeftToAnotherSession(left []beads.Bead, seat hookPoolSeat, s
 // such bead it counts as demand, the controller starts a seat inside the
 // bead's own verified worktree, so that seat can claim it; a seat anywhere
 // else would run the bead's work in the wrong tree and on the wrong branch.
-// An empty seatWorkDir (not a pool seat, or a row the fence never read) turns
-// the check off.
+// An empty seatWorkDir (no seat: hookClaimSeatWorkDir; or a row the fence
+// never read) turns the check off.
 func hookClaimWorktreeHeldElsewhere(candidate beads.Bead, seatWorkDir string) bool {
 	seatWorkDir = strings.TrimSpace(seatWorkDir)
 	if seatWorkDir == "" {

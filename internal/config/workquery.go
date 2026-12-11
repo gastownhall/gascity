@@ -1188,12 +1188,30 @@ func ephemeralAssignedReadyProbeScript(shellVar string, topo QueryTopology) stri
 // fails closed on the first test.
 const namedSelfTargetAdmit = `[ -n "$GC_ALIAS" ] && [ "$1" = "$GC_ALIAS" ]`
 
+// claimsRoutedWorkAdmit is the origin-gate condition that admits a session the
+// configured-agent API created as one of its agent's workers (#5009). The
+// controller keeps that session's lifecycle manual (GC_SESSION_ORIGIN=manual,
+// SESSION-RECON-015) under an adhoc GC_ALIAS, so neither the ephemeral arm nor
+// namedSelfTargetAdmit fires. The session layer projects the row's
+// server-stamped claims_routed_work marker into GC_CLAIMS_ROUTED_WORK=true at
+// every start and sets the variable empty for every other session, so a value
+// inherited from the environment that started the runtime admits nothing. The
+// probes after the gate read only the session's own agent's route targets, so
+// the admitted work is work routed to that agent.
+const claimsRoutedWorkAdmit = `[ "$GC_CLAIMS_ROUTED_WORK" = true ]`
+
+// originGateAdmit is the condition under which both origin gates let a
+// non-ephemeral session continue to the routed tier. sh gives && and || equal
+// precedence, left to right, so the self-target pair binds before the claims
+// test.
+const originGateAdmit = namedSelfTargetAdmit + ` || ` + claimsRoutedWorkAdmit
+
 // poolDemandOriginGateScript emits the plain origin gate. It is valid only at
 // `sh -c` script top level, where $1 is the probe target baked in after `--`.
 func poolDemandOriginGateScript() string {
 	return `case "$GC_SESSION_ORIGIN" in ` +
 		`ephemeral|"") ;; ` +
-		`*) ` + namedSelfTargetAdmit + ` || exit 0 ;; ` +
+		`*) ` + originGateAdmit + ` || exit 0 ;; ` +
 		`esac; `
 }
 
@@ -1204,7 +1222,7 @@ func poolDemandOriginGateScript() string {
 func poolDemandOriginGateScriptWithGraphAnchorFallback() string {
 	return `case "$GC_SESSION_ORIGIN" in ` +
 		`ephemeral|"") ;; ` +
-		`*) ` + namedSelfTargetAdmit + ` || { [ -z "$gc_assigned_workflow_anchor_json" ] || printf "%s" "$gc_assigned_workflow_anchor_json"; exit 0; } ;; ` +
+		`*) ` + originGateAdmit + ` || { [ -z "$gc_assigned_workflow_anchor_json" ] || printf "%s" "$gc_assigned_workflow_anchor_json"; exit 0; } ;; ` +
 		`esac; `
 }
 

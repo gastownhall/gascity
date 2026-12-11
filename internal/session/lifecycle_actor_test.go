@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/processenv"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -134,5 +136,44 @@ func TestSyncRuntimeAliasRollsBackOnPartialFailure(t *testing.T) {
 		if got != "old-alias" {
 			t.Fatalf("%s after rollback = %q, want old-alias", key, got)
 		}
+	}
+}
+
+// TestRuntimeEnvWithSessionContextProjectsClaimsRoutedWork: a row the
+// configured-agent API stamped claims_routed_work=true starts with
+// GC_CLAIMS_ROUTED_WORK=true, whatever origin the controller has since given
+// it (SESSION-RECON-015). Every other row starts with the variable set and
+// empty, so a value inherited from the environment that started the runtime
+// never admits it to the work query's routed tier.
+func TestRuntimeEnvWithSessionContextProjectsClaimsRoutedWork(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		meta map[string]string
+		want string
+	}{
+		{name: "marked, reclassified manual", meta: map[string]string{"session_origin": "manual", ClaimsRoutedWorkMetadataKey: "true"}, want: "true"},
+		{name: "marked with padding, still ephemeral", meta: map[string]string{"session_origin": "ephemeral", ClaimsRoutedWorkMetadataKey: " true "}, want: "true"},
+		{name: "unmarked manual", meta: map[string]string{"session_origin": "manual"}},
+		{name: "marker false", meta: map[string]string{"session_origin": "manual", ClaimsRoutedWorkMetadataKey: "false"}},
+		{name: "named", meta: map[string]string{"session_origin": "named"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := infoFromPersistedBead(beads.Bead{ID: "session-id", Metadata: tc.meta})
+			env := RuntimeEnvWithSessionContext(info, DefaultGeneration, DefaultContinuationEpoch, "instance-token")
+			if got, ok := env[ClaimsRoutedWorkEnv]; !ok || got != tc.want {
+				t.Fatalf("%s = %q (set %v), want %q and set", ClaimsRoutedWorkEnv, got, ok, tc.want)
+			}
+		})
+	}
+}
+
+// TestClaimsRoutedWorkEnvIsAWorkAdmissionKey: the empty pin an unmarked row
+// gets withholds the routed work the origin gate admits a marked session to,
+// so a runtime that relaunches a session in place must keep it durable. tmux
+// does that for processenv.WorkAdmissionEnvKeys (it marks the key removed in
+// the session env), which must therefore name ClaimsRoutedWorkEnv.
+func TestClaimsRoutedWorkEnvIsAWorkAdmissionKey(t *testing.T) {
+	if !processenv.IsWorkAdmissionEnv(ClaimsRoutedWorkEnv) {
+		t.Fatalf("processenv.IsWorkAdmissionEnv(%q) = false; a tmux relaunch of an unmarked session would inherit a marked session's value", ClaimsRoutedWorkEnv)
 	}
 }

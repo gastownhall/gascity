@@ -78,6 +78,25 @@ func TestSessionCreateRefusesNonClientMetadata(t *testing.T) {
 	}
 }
 
+// TestSessionCreateRefusesClientClaimsRoutedWorkMarker: claims_routed_work is
+// server-stamped by the configured-agent create; a client cannot supply it on
+// either kind, so it cannot admit a provider chat to routed pool work.
+func TestSessionCreateRefusesClientClaimsRoutedWorkMarker(t *testing.T) {
+	for _, body := range []string{
+		`{"kind":"agent","name":"myrig/worker","metadata":{"claims_routed_work":"true"}}`,
+		`{"kind":"provider","name":"test-agent","metadata":{"claims_routed_work":"true"}}`,
+	} {
+		fs := newSessionFakeState(t)
+		h := newTestCityHandlerWith(t, fs, New(fs))
+		before, _ := fs.cityBeadStore.ListOpen()
+		rec := beadRequest(t, h, "POST", cityURL(fs, "/sessions"), body)
+		after, _ := fs.cityBeadStore.ListOpen()
+		if rec.Code != http.StatusUnprocessableEntity || strings.Join(problemLocations(t, rec), ",") != "body.metadata.claims_routed_work" || len(after) != len(before) {
+			t.Fatalf("%s: status %d (%s), beads %d -> %d: want 422 at body.metadata.claims_routed_work, nothing created", body, rec.Code, rec.Body.String(), len(before), len(after))
+		}
+	}
+}
+
 // TestSessionCreateWritesClientMetadata (the #7742 review): POST /sessions,
 // agent and provider, writes the client's real_world_app_* keys with the
 // create itself, so the row carries them before the controller can see it
