@@ -11,6 +11,10 @@ set -e
 
 : "${GC_CITY_PATH:?GC_CITY_PATH must be set}"
 PACK_DIR="${GC_PACK_DIR:-$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)}"
+# Stale managed state (running:true for a server that has died) is exactly
+# what this recovery command exists for: the gc-beads-bd start op handles it
+# and chooses the port itself, so this command never needs GC_DOLT_PORT.
+GC_DOLT_STALE_STATE_HANDLED=1
 . "$PACK_DIR/assets/scripts/runtime.sh"
 
 if [ ! -x "$GC_BEADS_BD_SCRIPT" ]; then

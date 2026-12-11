@@ -3998,6 +3998,109 @@ func TestRepairedManagedDoltRuntimeStateKeepsInfraScopeOnlyForItsPID(t *testing.
 	}
 }
 
+// TestRepairedManagedDoltRuntimeStateStampsStartedAtForANewHolder pins
+// gastownhall/gascity#7294 cause 5: a repair that moves the state to a
+// different live holder must not keep the dead server's started_at.
+func TestRepairedManagedDoltRuntimeStateStampsStartedAtForANewHolder(t *testing.T) {
+	cityPath := t.TempDir()
+	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
+	if err != nil {
+		t.Fatalf("resolveManagedDoltRuntimeLayout: %v", err)
+	}
+	port := reserveRandomTCPPort(t)
+	listener := startTCPListenerProcessInDir(t, port, layout.DataDir)
+	const deadServerStartedAt = "2026-10-07T04:14:28Z"
+
+	t.Run("recorded for the port holder", func(t *testing.T) {
+		repaired, ok := repairedManagedDoltRuntimeState(cityPath, layout, doltRuntimeState{
+			Running:   true,
+			PID:       listener.Process.Pid,
+			Port:      port,
+			DataDir:   layout.DataDir,
+			StartedAt: deadServerStartedAt,
+		})
+		if !ok {
+			t.Fatal("repairedManagedDoltRuntimeState = not ok, want ok")
+		}
+		if repaired.StartedAt != deadServerStartedAt {
+			t.Fatalf("repaired started_at = %q, want the holder's own %q", repaired.StartedAt, deadServerStartedAt)
+		}
+	})
+	t.Run("recorded for a stale pid", func(t *testing.T) {
+		before := time.Now().UTC().Truncate(time.Second)
+		repaired, ok := repairedManagedDoltRuntimeState(cityPath, layout, doltRuntimeState{
+			Running:    true,
+			PID:        999999,
+			Port:       port,
+			DataDir:    layout.DataDir,
+			StartedAt:  deadServerStartedAt,
+			InfraScope: "gascity-infra-0123456789abcdef.scope",
+		})
+		after := time.Now().UTC()
+		if !ok {
+			t.Fatal("repairedManagedDoltRuntimeState = not ok, want ok")
+		}
+		if repaired.PID != listener.Process.Pid || repaired.InfraScope != "" {
+			t.Fatalf("repaired pid=%d infra_scope=%q, want pid=%d infra_scope=\"\"", repaired.PID, repaired.InfraScope, listener.Process.Pid)
+		}
+		startedAt, err := time.Parse(time.RFC3339, repaired.StartedAt)
+		if err != nil {
+			t.Fatalf("repaired started_at %q: %v", repaired.StartedAt, err)
+		}
+		if startedAt.Before(before) || startedAt.After(after) {
+			t.Fatalf("repaired started_at = %s, want the repair time in [%s, %s], not the dead server's %s",
+				repaired.StartedAt, before.Format(time.RFC3339), after.Format(time.RFC3339), deadServerStartedAt)
+		}
+	})
+}
+
+// TestAdoptManagedDoltRuntimeHolder pins the record a repair writes for the
+// live holder of the managed port: a different holder gets the repair time as
+// started_at and no infra scope; the recorded server keeps both.
+func TestAdoptManagedDoltRuntimeHolder(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), ".beads", "dolt")
+	now := time.Date(2026, 10, 7, 8, 10, 33, 0, time.UTC)
+	const (
+		recordedPID = 4242
+		holderPID   = 5151
+		startedAt   = "2026-10-07T04:14:28Z"
+		unit        = "gascity-infra-0123456789abcdef.scope"
+	)
+	recorded := doltRuntimeState{Running: false, PID: recordedPID, Port: 3311, StartedAt: startedAt, InfraScope: unit}
+
+	for _, tc := range []struct {
+		name  string
+		state doltRuntimeState
+		pid   int
+		want  doltRuntimeState
+	}{
+		{
+			name:  "different holder",
+			state: recorded,
+			pid:   holderPID,
+			want:  doltRuntimeState{Running: true, PID: holderPID, Port: 3311, DataDir: dataDir, StartedAt: now.Format(time.RFC3339)},
+		},
+		{
+			name:  "recorded server",
+			state: recorded,
+			pid:   recordedPID,
+			want:  doltRuntimeState{Running: true, PID: recordedPID, Port: 3311, DataDir: dataDir, StartedAt: startedAt, InfraScope: unit},
+		},
+		{
+			name:  "recorded server without started_at",
+			state: doltRuntimeState{PID: recordedPID, Port: 3311},
+			pid:   recordedPID,
+			want:  doltRuntimeState{Running: true, PID: recordedPID, Port: 3311, DataDir: dataDir, StartedAt: now.Format(time.RFC3339)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := adoptManagedDoltRuntimeHolder(tc.state, tc.pid, dataDir, now); got != tc.want {
+				t.Fatalf("adoptManagedDoltRuntimeHolder = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestRecoverManagedDoltHealthyPortRepairKeepsTheHoldersInfraScope: the
 // healthy-port repair rebuilds the provider state for the live port holder
 // from the requested port alone. The infra scope the provider state recorded

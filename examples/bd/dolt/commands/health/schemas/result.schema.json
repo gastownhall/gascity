@@ -28,6 +28,10 @@
         },
         "latency_ms": {
           "type": "integer"
+        },
+        "port_holder_pid": {
+          "type": "integer",
+          "description": "PID of the process listening on the port the managed runtime state last recorded, when no live managed server resolves (the state names a server that has died, or records a stop; port then carries the recorded port, or 0 when none is recorded). 0 when nothing listens there, or when a live managed server or an operator's own GC_DOLT_PORT is probed. A non-zero value names a process holding the city's port that is not the managed server."
         }
       },
       "additionalProperties": true
