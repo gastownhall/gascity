@@ -2287,3 +2287,81 @@ func TestExecutionBackstopNeverDrainsAHookClaimedSeatWaitingOnABackgroundRun(t *
 		t.Fatalf("started stamp = %q, want %s|%s", got, token, f.work.ID)
 	}
 }
+
+// resetRefusingStore fails the first reset write — a marker patch that lowers
+// the attempt count to 0 while a marker with spent attempts stands — the way
+// a store hiccup can on the pass that first judges progress.
+type resetRefusingStore struct {
+	beads.Store
+	failed bool
+}
+
+func (s *resetRefusingStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	if kvs[executionClaimNudgeCountKey] == "0" && kvs[executionClaimNudgeWorkKey] != "" && !s.failed {
+		if current, err := s.Get(id); err == nil {
+			if count := strings.TrimSpace(current.Metadata[executionClaimNudgeCountKey]); count != "" && count != "0" {
+				s.failed = true
+				return errors.New("store unavailable")
+			}
+		}
+	}
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+// TestExecutionBackstopRetriesAResetWhoseWriteFailed (ga-b4mvkw, AC-8). A
+// reset whose marker write fails holds the pass — no nudge, no escalation,
+// the pacing stands — and the next pass with the same evidence attempts the
+// reset again, the same fail-safe stance as markStarted.
+func TestExecutionBackstopRetriesAResetWhoseWriteFailed(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t) // first sighting: observe
+	for i := 0; i < 2; i++ {
+		f.now = f.now.Add(idleClaimNudgeGrace + idleClaimNudgeBackoff)
+		f.idleFor(t, 10*time.Minute)
+		f.tick(t) // nudges 1 and 2
+	}
+	if got := f.nudgeCount(); got != 2 {
+		t.Fatalf("precondition: delivered nudges = %d, want 2; stdout=%s", got, f.stdout.String())
+	}
+
+	// Work past the reset span, then go quiet: the first acting pass's
+	// reset write fails.
+	for _, worked := range []time.Duration{5 * time.Minute, workladder.DefaultProgressReset + time.Minute} {
+		f.now = f.now.Add(worked)
+		f.sp.SetActivity(f.sessName, f.now)
+		f.tick(t) // not_quiet: held
+	}
+	f.now = f.now.Add(idleClaimNudgeGrace + time.Second)
+	f.sessionStore = &resetRefusingStore{Store: f.store}
+	f.tick(t)
+	if got := f.nudgeCount(); got != 2 {
+		t.Fatalf("nudges on a pass whose reset write failed = %d, want still 2 (the pass holds); stdout=%s", got, f.stdout.String())
+	}
+	if len(f.drained) != 0 || f.stalledEvents() != 0 {
+		t.Fatalf("drains %v, step_stalled %d; want neither while the reset retry is pending", f.drained, f.stalledEvents())
+	}
+	if got := f.sessionMeta(t, executionClaimNudgeCountKey); got != "2" {
+		t.Fatalf("attempt count after the failed write = %q, want 2 standing", got)
+	}
+
+	// The next pass with the same evidence attempts the reset again; this
+	// time it lands and the fresh budget's first nudge goes out.
+	f.now = f.now.Add(idleClaimNudgeGrace + idleClaimNudgeBackoff)
+	f.tick(t)
+	if got := strings.Count(f.stdout.String(), "restarting the nudge count"); got != 1 {
+		t.Fatalf("reset lines = %d, want the retried reset to land; stdout=%s", got, f.stdout.String())
+	}
+	if got := f.nudgeCount(); got != 3 {
+		t.Fatalf("delivered nudges after the retry = %d, want 2 spent plus the fresh budget's first; stdout=%s", got, f.stdout.String())
+	}
+	if got := f.sessionMeta(t, executionClaimNudgeCountKey); got != "1" {
+		t.Fatalf("attempt count after the retry = %q, want 1", got)
+	}
+	if got := f.sessionMeta(t, executionClaimNudgeAtKey); got != f.now.UTC().Format(time.RFC3339) {
+		t.Fatalf("window after the retry = %q, want the pass's now %s", got, f.now.UTC().Format(time.RFC3339))
+	}
+	if len(f.drained) != 0 {
+		t.Fatalf("drain requests = %v, want none", f.drained)
+	}
+}
