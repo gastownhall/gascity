@@ -129,7 +129,7 @@ func primeUnreadMailInjectionFromInbox(skip map[string]bool, mp mail.Provider, i
 	if len(messages) == 0 {
 		return ""
 	}
-	return formatInjectOutput(messages)
+	return formatInjectOutput(defaultMailIdentity(), messages)
 }
 
 // primeUnreadMailMessages returns the current agent's unread ordinary mail via
@@ -289,7 +289,7 @@ func sessionStartMailInjection(store beads.Store, live *session.Info, cityPath s
 	inbox := startMail.inbox
 	startMail.autoHandoffIDs = ids
 	startMail.autoHandoff = primeHookContextInjection{
-		text: formatInjectOutput(messages),
+		text: formatInjectOutput(target.display, messages),
 		afterDelivery: func() {
 			// Unless the managing gc hook run would discard the delivered
 			// output before the archive finished (hook_deadline.go).
