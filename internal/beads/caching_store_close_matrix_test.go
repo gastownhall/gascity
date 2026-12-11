@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 )
 
 // The close-path x bead.closed emission matrix: every way a CachingStore can
@@ -737,6 +739,123 @@ func TestCloseMatrixDrainOfEndedIntentQueuedClose(t *testing.T) {
 			if got := rec.count("bead.closed", seed.ID, "closed"); got != 3 {
 				t.Fatalf("bead.closed notifications for %s = %d, want 3 (one per close); events=%s", seed.ID, got, rec)
 			}
+		})
+	}
+}
+
+// manualCacheClock freezes the cache's clock (WithClock) so a local write's
+// 5s hold can be crossed deterministically: passes run inside the hold until
+// Advance moves past it.
+type manualCacheClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *manualCacheClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *manualCacheClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+// newCloseMatrixClockCache is newCloseMatrixCache (always the cached shape)
+// plus a manual clock: the seed's Create lands before the prime, so the row
+// carries the 5s local-write stamp on the frozen clock and reconcile passes
+// hold off until Advance crosses the window. seedMeta seeds the row's
+// metadata (a CAS key the rejection goes stale on).
+func newCloseMatrixClockCache(t *testing.T, seedMeta StringMap) (*closeMatrixBacking, *CachingStore, *closeEventRecorder, *manualCacheClock, Bead) {
+	t.Helper()
+	backing := &closeMatrixBacking{MemStore: NewMemStore()}
+	seed, err := backing.Create(Bead{Title: "matrix seed", Status: "open", Metadata: seedMeta})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	clock := &manualCacheClock{t: time.Now()}
+	rec := &closeEventRecorder{}
+	cs := NewCachingStoreForTest(backing, rec.onChange(t), WithClock(clock.Now))
+	if err := cs.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	rec.reset()
+	return backing, cs, rec, clock, seed
+}
+
+// closeMatrixRejection is one conditional write the cache rejects because the
+// backing row changed under the cached precondition — the teardown-release
+// shape of the reported defect. reject performs the write against the stale
+// cached view and reports whether the backing refused it; a non-nil err is an
+// unexpected failure, not the refusal itself.
+type closeMatrixRejection struct {
+	name     string
+	seedMeta StringMap
+	reject   func(cs *CachingStore, id string, preCloseRevision int64) (rejected bool, err error)
+}
+
+func closeMatrixRejections() []closeMatrixRejection {
+	return []closeMatrixRejection{
+		{"UpdateIfAssignment", nil, func(cs *CachingStore, id string, _ int64) (bool, error) {
+			ok, err := cs.UpdateIfAssignment(id, "open", "", UpdateOpts{Metadata: StringMap{"gc.note": "value"}})
+			return !ok, err
+		}},
+	}
+}
+
+// TestCloseMatrixExternalCloseThenRejectedConditionalWrite pins the reported
+// defect (#5370): a step closes behind the cache seconds before its session
+// tears down, the teardown's conditional write (still guarding the cached open
+// row) is refused, and the cache evicts its held open row. At base the close
+// is then unobservable — reconcile scans open rows, the recover pass
+// re-verifies only rows the cache still holds, and without a feed no read
+// announces it — so the finished run renders as a phantom blocked lane. The
+// eviction must keep the open row as a close baseline so a reconcile pass
+// after the local-write hold announces exactly one bead.closed.
+func TestCloseMatrixExternalCloseThenRejectedConditionalWrite(t *testing.T) {
+	t.Parallel()
+	for _, r := range closeMatrixRejections() {
+		t.Run(r.name, func(t *testing.T) {
+			t.Parallel()
+			backing, cs, rec, clock, seed := newCloseMatrixClockCache(t, r.seedMeta)
+			preClose, err := backing.Get(seed.ID)
+			if err != nil {
+				t.Fatalf("backing Get before the close: %v", err)
+			}
+			// The close lands behind the cache, as bd close does.
+			if err := backing.MemStore.Close(seed.ID); err != nil {
+				t.Fatalf("close behind the cache: %v", err)
+			}
+			// The conditional write guards on the cached open row; the backing
+			// row is closed, so the write is refused and the cache evicts.
+			rejected, err := r.reject(cs, seed.ID, preClose.Revision)
+			if err != nil {
+				t.Fatalf("conditional write %s: %v", r.name, err)
+			}
+			if !rejected {
+				t.Fatalf("conditional write %s unexpectedly succeeded", r.name)
+			}
+			if got := rec.count("bead.closed", seed.ID, "closed"); got != 0 {
+				t.Fatalf("bead.closed before any reconcile pass = %d, want 0; events=%s", got, rec)
+			}
+			// A pass inside the local-write hold must still announce nothing.
+			cs.ReconcileNowForTest()
+			if got := rec.count("bead.closed", seed.ID, "closed"); got != 0 {
+				t.Fatalf("bead.closed inside the local-write hold = %d, want 0; events=%s", got, rec)
+			}
+			// Past the hold, one reconcile pass announces the close exactly
+			// once — before any settling drain or live read.
+			clock.Advance(6 * time.Second)
+			cs.ReconcileNowForTest()
+			if got := rec.count("bead.closed", seed.ID, "closed"); got != 1 {
+				t.Fatalf("bead.closed after one post-hold pass = %d, want exactly 1; events=%s", got, rec)
+			}
+			// And it never announces again.
+			cs.ReconcileNowForTest()
+			settleCloseMatrix(t, cs)
+			assertOneBeadClosed(t, rec, seed.ID)
 		})
 	}
 }

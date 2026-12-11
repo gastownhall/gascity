@@ -168,6 +168,21 @@ type CachingStore struct {
 	// the row open drops the mark, as does an eviction; each reconcile merge
 	// drops the marks of rows it does not hold closed.
 	silentCloses map[string]struct{}
+	// evictedOpen holds, for an id whose held open row a conditional write's
+	// eviction removed, that row — kept only as the baseline against which a
+	// later close of the id is announced, never served as a cached row. A
+	// rejected conditional write (a teardown release whose guard the closed
+	// backing row now refuses) otherwise leaves no trace of the open row the
+	// cache held: the reconcile scan lists open rows only, the recover pass
+	// re-verifies only rows the cache still holds, and the close behind the
+	// cache goes unannounced (gastownhall/gascity#5370). A baseline lives
+	// until it is resolved — a reconcile pass that point-reads the id closed
+	// or gone announces the close and drops it, one that reads it open
+	// re-primes the row and drops it, an install of any row for the id drops
+	// it, and a tombstone (the id deleted) drops it. A full Prime replace
+	// keeps it: the next pass's pre-merge drop clears it if the id is held
+	// again.
+	evictedOpen map[string]Bead
 	// announcedClosesPruneNext is twice the entries the last prune of
 	// announcedCloses kept: recording a close prunes again only once the
 	// record has grown to it, so between prunes the record grows to at most
@@ -1063,6 +1078,9 @@ func (c *CachingStore) absorbFreshLocked(id string, bead Bead, now time.Time, op
 	}
 	bead = c.absorbReadyProjectionLocked(id, bead, opts)
 	c.beads[id] = cloneBead(bead)
+	// From here the held row is the id's close baseline: every install drops
+	// the eviction baseline a conditional write left behind.
+	delete(c.evictedOpen, id)
 	c.trackCloseTransitionLocked(id, previous, hadPrevious, bead, opts.closeAnnounced, opts.closeClaimed)
 	c.trackReadUpdateLocked(id, previous, hadPrevious, bead, opts.announceRead)
 	switch opts.depsMode {
@@ -1278,10 +1296,14 @@ func (c *CachingStore) evictLocked(id string) {
 
 // tombstoneLocked evicts id and installs a deletion fence at seq. seq must be a
 // mutationSeq value obtained under the same lock hold so the fence exceeds any
-// startSeq captured before this section. Caller must hold c.mu in write mode.
+// startSeq captured before this section. The id's eviction baseline goes with
+// the row: the deletion this fence records is already announced (bead.deleted),
+// so no later pass may announce a close from it. Caller must hold c.mu in write
+// mode.
 func (c *CachingStore) tombstoneLocked(id string, seq uint64) {
 	c.evictLocked(id)
 	c.deletedSeq[id] = seq
+	delete(c.evictedOpen, id)
 	// A new fence restarts retention, so a prune cannot raise the floor over
 	// it before the window has passed.
 	delete(c.retainedAt, id)
