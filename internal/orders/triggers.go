@@ -482,7 +482,8 @@ func mergeConditionEnv(environ, extra []string) []string {
 	return execenv.MergeEntries(environ, extra)
 }
 
-// checkEvent checks if matching events exist after the last cursor position.
+// checkEvent checks if events of any type the order lists in On exist after
+// the last cursor position.
 // Events emitted by order-tracking beads (controller bookkeeping) are excluded
 // to prevent event orders from self-firing on their own tracking-bead lifecycle.
 func checkEvent(a Order, ep events.Provider, cursorFn CursorFunc) TriggerResult {
@@ -494,10 +495,13 @@ func checkEvent(a Order, ep events.Provider, cursorFn CursorFunc) TriggerResult 
 		cursor = cursorFn(a.ScopedName())
 	}
 
-	matched, err := listEventsWithInFlight(ep, events.Filter{
-		Type:     a.On,
-		AfterSeq: cursor,
-	})
+	filter := events.Filter{AfterSeq: cursor}
+	if types := a.EventTypes(); len(types) == 1 {
+		filter.Type = types[0]
+	} else {
+		filter.Types = types
+	}
+	matched, err := listEventsWithInFlight(ep, filter)
 	if err != nil {
 		return TriggerResult{Due: false, ReadFailed: true, Reason: fmt.Sprintf("event: read error: %v", err)}
 	}

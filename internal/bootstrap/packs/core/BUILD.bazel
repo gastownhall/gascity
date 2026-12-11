@@ -87,6 +87,7 @@ go_test(
         "human_gate_script_test.go",
         "notify_claims_stall_script_test.go",
         "nudge_on_route_script_test.go",
+        "nudge_on_route_trigger_test.go",
         "pack_assets_test.go",
         "pack_formulas_test.go",
         "pack_orders_test.go",
@@ -104,6 +105,7 @@ go_test(
     embed = [":core"],
     deps = [
         "//examples/bd",
+        "//internal/events",
         "//internal/orders",
         "//internal/testenv",
         "@com_github_burntsushi_toml//:toml",

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	goruntime "runtime"
 	"strings"
 	"testing"
@@ -1254,5 +1255,157 @@ func TestCheckEventStart(t *testing.T) {
 	}
 	if _, err := CheckEventStart(events.NewFailFake(), 0); err == nil {
 		t.Fatal("unreadable head: CheckEventStart returned no error")
+	}
+}
+
+// TestCheckTriggerEventMultipleTypes covers an event order whose on lists
+// several comma-separated event types: an event of any listed type makes it
+// due, and the reason names the declared on value.
+func TestCheckTriggerEventMultipleTypes(t *testing.T) {
+	trackingPayload := mustMarshalLabels(t, []string{"order-run:nudge-on-route", "order-tracking"})
+	regularPayload := mustMarshalLabels(t, []string{"work:some-bead"})
+
+	tests := []struct {
+		name       string
+		events     []events.Event
+		cursor     uint64
+		wantDue    bool
+		wantReason string
+	}{
+		{
+			name:       "created only",
+			events:     []events.Event{{Type: events.BeadCreated, Payload: regularPayload}},
+			wantDue:    true,
+			wantReason: "event: 1 %s event(s)",
+		},
+		{
+			name:       "updated only",
+			events:     []events.Event{{Type: events.BeadUpdated, Payload: regularPayload}},
+			wantDue:    true,
+			wantReason: "event: 1 %s event(s)",
+		},
+		{
+			name: "one of each",
+			events: []events.Event{
+				{Type: events.BeadCreated, Payload: regularPayload},
+				{Type: events.BeadUpdated, Payload: regularPayload},
+			},
+			wantDue:    true,
+			wantReason: "event: 2 %s event(s)",
+		},
+		{
+			name:       "unlisted type only",
+			events:     []events.Event{{Type: events.BeadClosed, Payload: regularPayload}},
+			wantDue:    false,
+			wantReason: "event: no matching events",
+		},
+		{
+			name: "matches only at or below the cursor",
+			events: []events.Event{
+				{Type: events.BeadCreated, Payload: regularPayload},
+				{Type: events.BeadUpdated, Payload: regularPayload},
+				{Type: events.BeadClosed, Payload: regularPayload},
+			},
+			cursor:     2,
+			wantDue:    false,
+			wantReason: "event: no matching events",
+		},
+		{
+			name: "tracking-bead events only",
+			events: []events.Event{
+				{Type: events.BeadCreated, Payload: trackingPayload},
+				{Type: events.BeadUpdated, Payload: trackingPayload},
+			},
+			wantDue:    false,
+			wantReason: "event: no matching events",
+		},
+		{
+			name: "one tracking event plus one real event",
+			events: []events.Event{
+				{Type: events.BeadCreated, Payload: trackingPayload},
+				{Type: events.BeadUpdated, Payload: regularPayload},
+			},
+			wantDue:    true,
+			wantReason: "event: 1 %s event(s)",
+		},
+	}
+
+	for _, on := range []string{"bead.created,bead.updated", "bead.created, bead.updated"} {
+		for _, tt := range tests {
+			t.Run(on+"/"+tt.name, func(t *testing.T) {
+				ep := events.NewFake()
+				for _, e := range tt.events {
+					ep.Record(e)
+				}
+				a := Order{Name: "nudge-on-route", Trigger: "event", On: on}
+				result := CheckTrigger(a, time.Time{}, neverRan, ep, func(string) uint64 { return tt.cursor })
+				if result.Due != tt.wantDue {
+					t.Fatalf("Due = %v, want %v; reason: %s", result.Due, tt.wantDue, result.Reason)
+				}
+				want := tt.wantReason
+				if tt.wantDue {
+					want = fmt.Sprintf(tt.wantReason, on)
+				}
+				if result.Reason != want {
+					t.Errorf("Reason = %q, want %q", result.Reason, want)
+				}
+			})
+		}
+	}
+}
+
+// TestCheckTriggerEventMultipleTypesFileRecorder runs a multi-type event
+// check over a real FileRecorder, whose reader pre-screens lines by the
+// filter's Types.
+func TestCheckTriggerEventMultipleTypesFileRecorder(t *testing.T) {
+	a := Order{Name: "nudge-on-route", Trigger: "event", On: "bead.created,bead.updated"}
+
+	created := newEventsProvider(t, []events.Event{{Type: events.BeadCreated}})
+	if result := CheckTrigger(a, time.Time{}, neverRan, created, nil); !result.Due {
+		t.Errorf("created only: Due = false, want true; reason: %s", result.Reason)
+	}
+
+	closed := newEventsProvider(t, []events.Event{{Type: events.BeadClosed}})
+	if result := CheckTrigger(a, time.Time{}, neverRan, closed, nil); result.Due {
+		t.Errorf("closed only: Due = true, want false; reason: %s", result.Reason)
+	}
+}
+
+// filterSpyProvider records every Filter its List receives.
+type filterSpyProvider struct {
+	*events.Fake
+	filters []events.Filter
+}
+
+func (p *filterSpyProvider) List(filter events.Filter) ([]events.Event, error) {
+	p.filters = append(p.filters, filter)
+	return p.Fake.List(filter)
+}
+
+// TestCheckTriggerEventFilterShape pins the filter an event check reads: a
+// single-type on reads Filter{Type, AfterSeq} with Types nil, so providers
+// that match only Type (exec events providers) see it unchanged, and a
+// multi-type on reads Filter{Types, AfterSeq} with Type empty.
+func TestCheckTriggerEventFilterShape(t *testing.T) {
+	tests := []struct {
+		on   string
+		want events.Filter
+	}{
+		{on: "bead.closed", want: events.Filter{Type: "bead.closed", AfterSeq: 7}},
+		{
+			on:   "bead.created,bead.updated",
+			want: events.Filter{Types: []string{"bead.created", "bead.updated"}, AfterSeq: 7},
+		},
+	}
+	for _, tt := range tests {
+		ep := &filterSpyProvider{Fake: events.NewFake()}
+		a := Order{Name: "watch", Trigger: "event", On: tt.on}
+		CheckTrigger(a, time.Time{}, neverRan, ep, func(string) uint64 { return 7 })
+		if len(ep.filters) != 1 {
+			t.Fatalf("on=%q: List called %d times, want 1", tt.on, len(ep.filters))
+		}
+		if got := ep.filters[0]; !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("on=%q: List filter = %#v, want %#v", tt.on, got, tt.want)
+		}
 	}
 }
