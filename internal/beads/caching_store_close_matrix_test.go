@@ -28,6 +28,7 @@ type closeMatrixBacking struct {
 	*MemStore
 	afterWrite func()
 	onGet      func()
+	onList     func()
 	getErr     error
 }
 
@@ -36,6 +37,17 @@ func (s *closeMatrixBacking) fireAfterWrite() {
 		s.afterWrite = nil
 		hook()
 	}
+}
+
+// List fires the one-shot onList hook after the MemStore read completes, so a
+// test can mutate the store under a scan that already snapshotted its rows.
+func (s *closeMatrixBacking) List(q ListQuery) ([]Bead, error) {
+	rows, err := s.MemStore.List(q)
+	if hook := s.onList; hook != nil {
+		s.onList = nil
+		hook()
+	}
+	return rows, err
 }
 
 func (s *closeMatrixBacking) Get(id string) (Bead, error) {
