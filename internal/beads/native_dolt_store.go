@@ -813,6 +813,12 @@ const (
 	nativeReadRetryBackoff = 200 * time.Millisecond
 )
 
+// NativeReadRetryBudget is the default bound on one native read's
+// reconnect-and-retry chain (nativeReadRetryBudget). A caller that bounds a
+// whole sequence of native reads sizes its bound above it, so a read that
+// rides out a managed Dolt restart still completes.
+const NativeReadRetryBudget = nativeReadRetryBudget
+
 // withReadRetry runs a read against the native storage handle, transparently
 // reconnecting and retrying when the handle fails with a transient connection
 // error — the :3307 hard-kill/rebind class ("invalid connection", "i/o timeout",
