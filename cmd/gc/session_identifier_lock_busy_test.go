@@ -31,6 +31,13 @@ func shortLockWaitBudget(t *testing.T) {
 // slow creator in another process would, until the test ends.
 func holdSessionIdentifierLock(t *testing.T, cityPath, identifier string) {
 	t.Helper()
+	holdSessionIdentifierLockUntilReleased(t, cityPath, identifier)
+}
+
+// holdSessionIdentifierLockUntilReleased is holdSessionIdentifierLock with a
+// release func, for tests that free the lock and build again.
+func holdSessionIdentifierLockUntilReleased(t *testing.T, cityPath, identifier string) (release func()) {
+	t.Helper()
 	held := make(chan struct{})
 	releaseCh := make(chan struct{})
 	done := make(chan error, 1)
@@ -46,12 +53,19 @@ func holdSessionIdentifierLock(t *testing.T, cityPath, identifier string) {
 	case err := <-done:
 		t.Fatalf("holder of %q never acquired its lock: %v", identifier, err)
 	}
-	t.Cleanup(func() {
+	released := false
+	release = func() {
+		if released {
+			return
+		}
+		released = true
 		close(releaseCh)
 		if err := <-done; err != nil {
 			t.Errorf("holder of %q: %v", identifier, err)
 		}
-	})
+	}
+	t.Cleanup(release)
+	return release
 }
 
 // runBounded runs fn and fails the test, instead of hanging the suite, when it
@@ -312,5 +326,155 @@ func TestPoolRealizeProbeLockWaitAccumulatesAcrossBoundedAcquisitions(t *testing
 	}
 	if got := bp.realizeProbe.lockWait.Load(); got < int64(20*time.Millisecond) {
 		t.Fatalf("probe lockWait = %v, want at least most of the 30ms budget it waited out", time.Duration(got))
+	}
+}
+
+// seedBusyPoolSlotStore seeds two routed beads and one reusable seat for
+// "worker", so a build realizes a second slot (worker-2) as a create.
+func seedBusyPoolSlotStore(t *testing.T) *beads.MemStore {
+	t.Helper()
+	mem := beads.NewMemStore()
+	for i := 0; i < 2; i++ {
+		if _, err := mem.Create(beads.Bead{
+			Title:    fmt.Sprintf("routed %d", i),
+			Type:     "task",
+			Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := mem.Create(beads.Bead{
+		Title:  "worker seat",
+		Type:   sessionBeadType,
+		Labels: []string{session.LabelSession},
+		Metadata: map[string]string{
+			"session_name": "worker-1", "template": "worker", "agent_name": "worker-1",
+			"pool_slot": "1", "state": "active", "pool_managed": "true",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return mem
+}
+
+// TestBuildDesiredStateStalledPoolSlotIsCreatedOnNextTick pins the retry half
+// of the pool create's busy contract: the slot skipped under a busy lock is
+// created by the next build once the lock is free.
+func TestBuildDesiredStateStalledPoolSlotIsCreatedOnNextTick(t *testing.T) {
+	shortLockWaitBudget(t)
+	cityDir := t.TempDir()
+	cfg := busyLockWorkerCity()
+	mem := seedBusyPoolSlotStore(t)
+	build := func() (DesiredStateResult, string) {
+		snapshot, err := loadSessionBeadSnapshot(mem)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		var result DesiredStateResult
+		runBounded(t, "buildDesiredStateWithSessionBeads", func() {
+			result = buildDesiredStateWithSessionBeads("gc", cityDir, time.Now().UTC(), cfg, runtime.NewFake(),
+				mem, nil, snapshot, nil, &stderr)
+		})
+		return result, stderr.String()
+	}
+	const stalled = "slot stalled on a busy session identifier lock; retrying next tick"
+
+	release := holdSessionIdentifierLockUntilReleased(t, cityDir, "worker-2")
+	first, firstErr := build()
+	if len(first.State) != 1 || !strings.Contains(firstErr, stalled) {
+		t.Fatalf("busy tick: desired sessions = %d, stderr = %q, want 1 session and the stalled-slot line", len(first.State), firstErr)
+	}
+	release()
+
+	second, secondErr := build()
+	if len(second.State) != 2 {
+		t.Fatalf("next tick: desired sessions = %d, want 2 (the stalled slot created once the lock is free)\nstderr:\n%s", len(second.State), secondErr)
+	}
+	if strings.Contains(secondErr, stalled) {
+		t.Fatalf("next tick stderr = %q, want no stalled-slot line once the lock is free", secondErr)
+	}
+}
+
+// floorCreateBuildParams is the build params of a dependency-floor create for
+// a generic ephemeral "claude" agent in an empty store.
+func floorCreateBuildParams(t *testing.T) (*agentBuildParams, *config.Agent, *beads.MemStore) {
+	t.Helper()
+	store := beads.NewMemStore()
+	cfgAgent := config.Agent{Name: "claude", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(5)}
+	bp := &agentBuildParams{
+		cityPath:     t.TempDir(),
+		beadStore:    store,
+		sessionBeads: newSessionBeadSnapshot(nil),
+		agents:       []config.Agent{cfgAgent},
+	}
+	return bp, &cfgAgent, store
+}
+
+func TestSelectOrCreateDependencyPoolSessionBeadWithSlot_FloorIsCreatedOnNextTickOnceLockIsFree(t *testing.T) {
+	shortLockWaitBudget(t)
+	bp, cfgAgent, store := floorCreateBuildParams(t)
+	_, _, plan, err := selectOrPlanDependencyPoolSessionBead(bp, cfgAgent, "claude", time.Now())
+	if err != nil || plan == nil {
+		t.Fatalf("selectOrPlanDependencyPoolSessionBead plan = %#v, err = %v, want a fresh-row plan", plan, err)
+	}
+	release := holdSessionIdentifierLockUntilReleased(t, bp.cityPath, plan.qualifiedInstance)
+
+	runBounded(t, "busy floor create", func() {
+		_, _, err = selectOrCreateDependencyPoolSessionBeadWithSlot(bp, cfgAgent, "claude")
+	})
+	if !errors.Is(err, session.ErrSessionIdentifierBusy) {
+		t.Fatalf("busy tick error = %v, want errors.Is session.ErrSessionIdentifierBusy", err)
+	}
+	release()
+
+	var info session.Info
+	runBounded(t, "floor create after release", func() {
+		info, _, err = selectOrCreateDependencyPoolSessionBeadWithSlot(bp, cfgAgent, "claude")
+	})
+	if err != nil {
+		t.Fatalf("next tick error = %v, want the floor session created", err)
+	}
+	if info.ID == "" {
+		t.Fatalf("next tick returned no session: %#v", info)
+	}
+	created, listErr := store.ListByLabel(sessionBeadLabel, 0)
+	if listErr != nil {
+		t.Fatalf("listing session beads: %v", listErr)
+	}
+	if len(created) != 1 {
+		t.Fatalf("session beads = %d after the next tick, want exactly the one floor session", len(created))
+	}
+}
+
+// TestEnsureDependencyOnlyTemplate_BusyFloorLockStallsWithNamedLogLine drives
+// the floor create's busy branch through its production call site.
+func TestEnsureDependencyOnlyTemplate_BusyFloorLockStallsWithNamedLogLine(t *testing.T) {
+	shortLockWaitBudget(t)
+	bp, cfgAgent, store := floorCreateBuildParams(t)
+	_, _, plan, err := selectOrPlanDependencyPoolSessionBead(bp, cfgAgent, "claude", time.Now())
+	if err != nil || plan == nil {
+		t.Fatalf("selectOrPlanDependencyPoolSessionBead plan = %#v, err = %v, want a fresh-row plan", plan, err)
+	}
+	holdSessionIdentifierLock(t, bp.cityPath, plan.qualifiedInstance)
+
+	desired := map[string]TemplateParams{}
+	var stderr bytes.Buffer
+	runBounded(t, "ensureDependencyOnlyTemplate", func() {
+		ensureDependencyOnlyTemplate(bp, cfgAgent, desired, &stderr)
+	})
+	const want = `dependency floor "claude": slot stalled on a busy session identifier lock; retrying next tick`
+	if !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stderr = %q, want it to contain %q", stderr.String(), want)
+	}
+	if len(desired) != 0 {
+		t.Fatalf("desired = %#v, want nothing added while the floor lock is busy", desired)
+	}
+	created, listErr := store.ListByLabel(sessionBeadLabel, 0)
+	if listErr != nil {
+		t.Fatalf("listing session beads: %v", listErr)
+	}
+	if len(created) != 0 {
+		t.Fatalf("session beads = %#v, want none written while the floor lock is busy", created)
 	}
 }

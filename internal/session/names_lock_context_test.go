@@ -3,9 +3,13 @@ package session
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/citylayout"
 )
 
 // holdCityIdentifierLock takes the city-scoped identifier lock in a goroutine
@@ -212,6 +216,58 @@ func TestWithCitySessionLockWrappersKeepBlockingSemantics(t *testing.T) {
 		release()
 		if err := <-result; err != nil {
 			t.Errorf("%s wrapper after release: %v, want it to acquire", name, err)
+		}
+	}
+}
+
+func TestWithCitySessionIdentifierLocksContext_FreeLockWithAlreadyDoneContextStillAcquires(t *testing.T) {
+	cityPath := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	sentinel := errors.New("fn result")
+	ran := false
+	err := WithCitySessionIdentifierLocksContext(ctx, cityPath, []string{"worker-1", "worker-2"}, func() error {
+		ran = true
+		return sentinel
+	})
+	if !ran {
+		t.Fatalf("fn did not run on a free lock under a done ctx (err = %v): the first try must not be gated by ctx", err)
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("error = %v, want fn's own error returned", err)
+	}
+	if errors.Is(err, ErrSessionIdentifierBusy) {
+		t.Fatalf("error = %v: a free lock must never read as busy", err)
+	}
+}
+
+func TestWithCitySessionIdentifierLocksContext_LockDirFailureIsReturnedAndNotBusy(t *testing.T) {
+	cityPath := t.TempDir()
+	// A regular file where the lock directory belongs makes MkdirAll fail with
+	// ENOTDIR. File modes would not do: a root test runner ignores them.
+	locksDir := citylayout.SessionNameLocksDir(cityPath)
+	if err := os.MkdirAll(filepath.Dir(locksDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(locksDir, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	timed, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	for name, ctx := range map[string]context.Context{"background": context.Background(), "bounded": timed} {
+		err := WithCitySessionIdentifierLocksContext(ctx, cityPath, []string{"worker-1"}, func() error {
+			t.Errorf("%s: fn ran although the lock directory could not be created", name)
+			return nil
+		})
+		if err == nil {
+			t.Fatalf("%s: acquire succeeded although the lock directory is a file", name)
+		}
+		if errors.Is(err, ErrSessionIdentifierBusy) {
+			t.Fatalf("%s: error = %v: a lock-dir failure must not read as a busy lock", name, err)
+		}
+		if !strings.Contains(err.Error(), "creating session identifier lock dir") {
+			t.Fatalf("%s: error = %q, want the lock-dir failure returned as it is today", name, err)
 		}
 	}
 }
