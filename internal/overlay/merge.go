@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
 // mergeablePaths is the set of relative paths that get JSON-level merge
@@ -207,7 +209,7 @@ func mergeHooksMap(base, over map[string]any, wrapBareHooks bool) map[string]any
 		overArr, okOver := toSliceAny(v)
 		baseArr, okBase := toSliceAny(result[k])
 		if okOver && okBase {
-			result[k] = mergeHookArray(baseArr, overArr, wrapBareHooks)
+			result[k] = mergeHookArray(k, baseArr, overArr, wrapBareHooks)
 		} else {
 			result[k] = v
 		}
@@ -228,24 +230,35 @@ func mergeHooksMap(base, over map[string]any, wrapBareHooks bool) map[string]any
 // replaceable; an overlay entry with that identity replaces it and leaves the
 // earlier one untouched. Bare pack hooks are kept out of the matcher-"" slot
 // precisely so the fix does not add traffic to that ambiguity.
-func mergeHookArray(base, over []any, wrapBareHooks bool) []any {
+//
+// SessionStart entries carrying a managed prime command for the same city share
+// one identity (see managedSessionStartKeyPrefix), and base entries holding such
+// an identity are collapsed to a single slot, so stale managed variants left by
+// older releases do not survive alongside the current form.
+func mergeHookArray(category string, base, over []any, wrapBareHooks bool) []any {
 	// Build ordered result starting from base entries.
-	var result []any
+	var healed []any
 	if wrapBareHooks {
-		result = healBaseEntries(base)
+		healed = healBaseEntries(base)
 	} else {
-		result = make([]any, len(base))
-		copy(result, base)
+		healed = base
 	}
 
 	// Index base entries by identity for in-place replacement.
+	result := make([]any, 0, len(healed)+len(over))
 	baseIdx := make(map[string]int) // identity → index in result
-	for i, entry := range result {
+	for _, entry := range healed {
 		if m, ok := entry.(map[string]any); ok {
-			if key, hasKey := hookEntryKey(m); hasKey {
-				baseIdx[key] = i
+			if key, hasKey := categoryHookEntryKey(category, m); hasKey {
+				if idx, found := baseIdx[key]; found && strings.HasPrefix(key, managedSessionStartKeyPrefix) {
+					// A later managed variant replaces the earlier one in place.
+					result[idx] = entry
+					continue
+				}
+				baseIdx[key] = len(result)
 			}
 		}
+		result = append(result, entry)
 	}
 
 	for _, entry := range over {
@@ -254,7 +267,7 @@ func mergeHookArray(base, over []any, wrapBareHooks bool) []any {
 			result = append(result, entry)
 			continue
 		}
-		key, hasKey := hookEntryKey(m)
+		key, hasKey := categoryHookEntryKey(category, m)
 		if !hasKey {
 			// No identity → always append.
 			result = append(result, entry)
@@ -394,6 +407,108 @@ func emptyMatcherTwin(result []any, innerKey string) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+// managedSessionStartKeyPrefix starts the identity of every SessionStart entry
+// that carries a gc-managed Codex prime command. The rest of the key is the
+// command's --city binding (empty when unbound), so every shape a managed hook
+// for one city has shipped in shares an identity, while hooks bound to
+// different cities stay distinct.
+const managedSessionStartKeyPrefix = "managed-session-start-prime:"
+
+// categoryHookEntryKey extracts the identity key of a hook entry within a hook
+// category. Managed SessionStart prime entries key on their city binding (see
+// managedSessionStartKeyPrefix); every other entry uses hookEntryKey.
+func categoryHookEntryKey(category string, entry map[string]any) (string, bool) {
+	if category == "SessionStart" {
+		if city, ok := managedSessionStartEntryCity(entry); ok {
+			return managedSessionStartKeyPrefix + city, true
+		}
+	}
+	return hookEntryKey(entry)
+}
+
+// managedSessionStartEntryCity reports whether a SessionStart entry, in bare or
+// wrapped shape, carries a gc-managed Codex prime command, and returns that
+// command's --city binding.
+func managedSessionStartEntryCity(entry map[string]any) (string, bool) {
+	if command, ok := entry["command"].(string); ok {
+		if city, ok := managedSessionStartPrimeCity(command); ok {
+			return city, true
+		}
+	}
+	inner, ok := entry["hooks"].([]any)
+	if !ok {
+		return "", false
+	}
+	for _, hook := range inner {
+		m, ok := hook.(map[string]any)
+		if !ok {
+			continue
+		}
+		if command, ok := m["command"].(string); ok {
+			if city, ok := managedSessionStartPrimeCity(command); ok {
+				return city, true
+			}
+		}
+	}
+	return "", false
+}
+
+// managedSessionStartPrimeCity reports whether command is a gc-managed Codex
+// SessionStart prime command, in its direct or "gc hook run" wrapper shape, and
+// returns its --city value (empty when the command is unbound).
+func managedSessionStartPrimeCity(command string) (string, bool) {
+	// Managed commands carry an optional PATH-export prefix:
+	//   export PATH="..." && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart <gc ...>
+	// Strip it so the quoted PATH and the "&&" operator never reach the word
+	// splitter. Any other "&&" chain is user-authored and never managed.
+	if prefix, rest, chained := strings.Cut(command, "&&"); chained {
+		if !strings.HasPrefix(strings.TrimSpace(prefix), "export PATH=") || strings.Contains(rest, "&&") {
+			return "", false
+		}
+		command = rest
+	}
+	tokens := shellquote.Split(command)
+	i := 0
+	for i < len(tokens) && strings.Contains(tokens[i], "=") && !strings.HasPrefix(tokens[i], "=") {
+		i++ // skip leading env assignments (GC_MANAGED_SESSION_HOOK=1, …)
+	}
+	if i >= len(tokens) || !isManagedGCToken(tokens[i]) {
+		return "", false
+	}
+	args := tokens[i+1:]
+	// strip optional --city <dir> / --city=<dir>
+	city := ""
+	if len(args) >= 2 && args[0] == "--city" {
+		city = args[1]
+		args = args[2:]
+	} else if len(args) >= 1 && strings.HasPrefix(args[0], "--city=") {
+		city = strings.TrimPrefix(args[0], "--city=")
+		args = args[1:]
+	}
+	// direct: prime --hook --hook-format codex
+	if len(args) >= 4 && args[0] == "prime" && args[1] == "--hook" &&
+		args[2] == "--hook-format" && args[3] == "codex" {
+		return city, true
+	}
+	// wrapper: hook run … -- prime --hook --hook-format codex
+	if len(args) >= 2 && args[0] == "hook" && args[1] == "run" {
+		for j := 2; j+4 < len(args); j++ {
+			if args[j] == "--" && args[j+1] == "prime" && args[j+2] == "--hook" &&
+				args[j+3] == "--hook-format" && args[j+4] == "codex" {
+				return city, true
+			}
+		}
+	}
+	return "", false
+}
+
+// isManagedGCToken reports whether an unquoted argv word is a gc invocation
+// spelling that managed hooks have shipped with: bare gc, or the
+// "${GC_BIN:-gc}" expansion current installers write.
+func isManagedGCToken(token string) bool {
+	return token == "gc" || token == "${GC_BIN:-gc}"
 }
 
 // hookEntryKey extracts the identity key from a hook entry.
