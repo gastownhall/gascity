@@ -2532,6 +2532,7 @@ func TestIsTransientSendKeysError(t *testing.T) {
 		{"nil error", nil, false},
 		{"not in a mode", fmt.Errorf("tmux send-keys: not in a mode"), true},
 		{"not in a mode wrapped", fmt.Errorf("nudge: %w", fmt.Errorf("tmux send-keys: not in a mode")), true},
+		{"partial paste delivery, not in a mode text", fmt.Errorf("%w: lead-in typed, pasting body: %w", errPartialPasteDelivery, errors.New("tmux paste-buffer: not in a mode")), false},
 		{"session not found", ErrSessionNotFound, false},
 		{"no server", ErrNoServer, false},
 		{"generic error", fmt.Errorf("something else"), false},
@@ -2630,8 +2631,11 @@ func TestSendKeysLiteralWithRetry_NonTransientFailsFast(t *testing.T) {
 }
 
 func TestSendKeysLiteralWithRetryFallsBackToPasteBufferOnCommandTooLong(t *testing.T) {
-	fe := &fakeExecutor{
-		errs: []error{errors.New("command too long")},
+	// %1 is an unidentified pane: the family lookups the fallback adds are
+	// read-only, and the delivery stays the rejected burst, one staged buffer
+	// and one bracketed paste, with no lead-in and no second send-keys.
+	fe := &literalDeliveryExecutor{
+		fail: map[string][]error{"send-keys": {errors.New("command too long")}},
 	}
 	tm := NewTmuxWithConfig(DefaultConfig())
 	tm.exec = fe
@@ -2641,38 +2645,34 @@ func TestSendKeysLiteralWithRetryFallsBackToPasteBufferOnCommandTooLong(t *testi
 		t.Fatalf("sendKeysLiteralWithRetry() = %v, want nil", err)
 	}
 
-	if len(fe.calls) != 3 {
-		t.Fatalf("tmux calls = %d, want 3: %#v", len(fe.calls), fe.calls)
+	want := []string{"type:large startup prompt", "load:large startup prompt", "paste:-p -d"}
+	if got := inputSteps(t, fe.calls); !slices.Equal(got, want) {
+		t.Fatalf("input steps = %q, want %q", got, want)
 	}
-	first := strings.Join(fe.calls[0], " ")
-	if !strings.Contains(first, "send-keys") || !strings.Contains(first, "-l") {
-		t.Fatalf("first call = %v, want literal send-keys", fe.calls[0])
-	}
-	assertTmuxCommand(t, fe.calls[1], "load-buffer")
-	assertTmuxCommand(t, fe.calls[2], "paste-buffer")
-	third := strings.Join(fe.calls[2], "\x00")
-	for _, want := range []string{"\x00-p\x00", "\x00-d\x00", "\x00-t\x00%1"} {
-		if !strings.Contains(third, want) {
-			t.Fatalf("paste-buffer call = %v, missing %q", fe.calls[2], want)
+	for _, call := range fe.calls {
+		if call[0] == "paste-buffer" && !strings.Contains("\x00"+strings.Join(call, "\x00")+"\x00", "\x00-t\x00%1\x00") {
+			t.Fatalf("paste-buffer call = %v, missing -t %%1", call)
 		}
 	}
 }
 
 func TestSendKeysLiteralWithRetryUsesPasteBufferForLargeText(t *testing.T) {
-	fe := &fakeExecutor{}
+	// %1 is an unidentified pane: the family lookups are read-only, and the
+	// delivery stays one staged buffer and one bracketed paste, never typed.
+	fe := &literalDeliveryExecutor{}
 	tm := NewTmuxWithConfig(DefaultConfig())
 	tm.exec = fe
 
-	err := tm.sendKeysLiteralWithRetry(context.Background(), "%1", strings.Repeat("x", maxSendKeysLiteralLen+1), time.Second)
+	text := strings.Repeat("x", maxSendKeysLiteralLen+1)
+	err := tm.sendKeysLiteralWithRetry(context.Background(), "%1", text, time.Second)
 	if err != nil {
 		t.Fatalf("sendKeysLiteralWithRetry() = %v, want nil", err)
 	}
 
-	if len(fe.calls) != 2 {
-		t.Fatalf("tmux calls = %d, want 2: %#v", len(fe.calls), fe.calls)
+	want := []string{"load:" + text, "paste:-p -d"}
+	if got := inputSteps(t, fe.calls); !slices.Equal(got, want) {
+		t.Fatalf("input steps = %q, want %q", got, want)
 	}
-	assertTmuxCommand(t, fe.calls[0], "load-buffer")
-	assertTmuxCommand(t, fe.calls[1], "paste-buffer")
 }
 
 func TestSendStartupKeysLiteralWithRetryChunksLargeCopilotText(t *testing.T) {
@@ -2876,15 +2876,6 @@ func TestSendPasteChunksMarksPartialDelivery(t *testing.T) {
 	}, func() {})
 	if !errors.Is(err, errPartialPasteDelivery) {
 		t.Fatalf("sendPasteChunks() error = %v, want errPartialPasteDelivery", err)
-	}
-}
-
-func assertTmuxCommand(t *testing.T, args []string, want string) {
-	t.Helper()
-
-	joined := "\x00" + strings.Join(args, "\x00") + "\x00"
-	if !strings.Contains(joined, "\x00"+want+"\x00") {
-		t.Fatalf("tmux call = %v, want command %q", args, want)
 	}
 }
 

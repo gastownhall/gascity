@@ -324,9 +324,11 @@ var (
 	// and something typed is left, so it is not runtime.ErrSessionBusy.
 	// Callers count the attempt as failed.
 	errNudgeSubmitHeld = errors.New("nudge typed but its submit was held back and the typed message was not cleared")
-	// errPartialPasteDelivery means one or more chunks reached the provider
-	// before a later chunk failed. Startup callers must discard that session so
-	// reconciliation cannot accept an agent with a truncated role prompt.
+	// errPartialPasteDelivery means input reached the provider before the rest
+	// of its delivery failed: one or more chunks before a later chunk, or the
+	// typed Claude paste lead-in before any of the pasted body. Startup callers
+	// must discard that session so reconciliation cannot accept an agent with a
+	// truncated or missing role prompt.
 	errPartialPasteDelivery = errors.New("nudge: partial paste delivery")
 	// ErrNudgeSubmitDeliveredUnobserved indicates the submit Enter reached the
 	// pane AND the composer drained, so delivery is proven -- only the busy
@@ -2819,8 +2821,10 @@ func (t *Tmux) sendHiddenAttachedText(ctx context.Context, target, text string) 
 // isTransientSendKeysError returns true if the error from tmux send-keys is
 // transient and safe to retry. "not in a mode" occurs when the target pane's
 // TUI hasn't initialized its input handling yet (common during cold startup).
+// A partial paste delivery is never transient: some input already reached the
+// pane, and a retry would type it again.
 func isTransientSendKeysError(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, errPartialPasteDelivery) {
 		return false
 	}
 	msg := err.Error()
@@ -2840,11 +2844,17 @@ func nextPasteBufferName() string {
 }
 
 func (t *Tmux) sendLiteralText(ctx context.Context, target, text string) error {
+	if len(text) > claudePasteThreshold && t.isClaudeTarget(target) {
+		return t.pasteLiteralTextWithLeadIn(ctx, target, text, claudePasteLeadIn)
+	}
 	if len(text) > maxSendKeysLiteralLen || t.pastesMultilineText(target, text) {
 		return t.pasteLiteralText(ctx, target, text)
 	}
 	_, err := t.runCtx(ctx, append([]string{"send-keys", "-t", paneTarget(target), "-l"}, runtime.TmuxLiteralArgs(text)...)...)
 	if isCommandTooLongError(err) {
+		if t.isClaudeTarget(target) {
+			return t.pasteLiteralTextWithLeadIn(ctx, target, text, claudePasteLeadIn)
+		}
 		return t.pasteLiteralText(ctx, target, text)
 	}
 	return err
@@ -2861,6 +2871,18 @@ func (t *Tmux) pastesMultilineText(target, text string) bool {
 }
 
 func (t *Tmux) pasteLiteralText(ctx context.Context, target, text string) error {
+	return t.pasteLiteralTextWithLeadIn(ctx, target, text, "")
+}
+
+// pasteLiteralTextWithLeadIn stages text in a tmux buffer and pastes it into
+// target as one bracketed paste. A non-empty leadIn is typed after the buffer
+// is staged and before the paste, so only the paste can fail once the pane has
+// received input; that failure wraps errPartialPasteDelivery.
+// sendTextWithRetry and sendStartupNudgeWithRetry never retry it. A queued
+// nudge that fails this way is requeued, and nudgeSession clears the composer
+// before the next attempt only when it finds no client attached; with a client
+// attached, that attempt types a second lead-in after the first.
+func (t *Tmux) pasteLiteralTextWithLeadIn(ctx context.Context, target, text, leadIn string) error {
 	tmp, err := os.CreateTemp("", "gc-tmux-paste-*")
 	if err != nil {
 		return fmt.Errorf("creating tmux paste buffer file: %w", err)
@@ -2888,9 +2910,18 @@ func (t *Tmux) pasteLiteralText(ctx context.Context, target, text string) error 
 		}
 	}()
 
+	if leadIn != "" {
+		if _, err := t.runCtx(ctx, append([]string{"send-keys", "-t", paneTarget(target), "-l"}, runtime.TmuxLiteralArgs(leadIn)...)...); err != nil {
+			return fmt.Errorf("typing paste lead-in: %w", err)
+		}
+	}
+
 	// Force bracketed paste so multiline nudges arrive as one paste operation
 	// instead of being interpreted as individual keypresses by provider TUIs.
 	if _, err := t.runCtx(ctx, "paste-buffer", "-p", "-d", "-b", bufferName, "-t", paneTarget(target)); err != nil {
+		if leadIn != "" {
+			return fmt.Errorf("%w: lead-in typed, pasting tmux buffer: %w", errPartialPasteDelivery, err)
+		}
 		return fmt.Errorf("pasting tmux buffer: %w", err)
 	}
 	loaded = false
