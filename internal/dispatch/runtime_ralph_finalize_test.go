@@ -4,7 +4,7 @@ package dispatch
 // a body member of an earlier iteration that closed failed must not fail the
 // workflow when the loop's own control closed pass, and must keep failing it in
 // every other case. They build the workflow's beads by hand in a MemStore and
-// call terminalAbortScopeFailureMember, resolveFinalizeOutcome and
+// call terminalWorkflowFailureMember, resolveFinalizeOutcome and
 // resolveFinalizeFailureDiagnostics directly.
 //
 // The retry-attempt and one-bead predicate tests in runtime_test.go
@@ -24,7 +24,7 @@ import (
 )
 
 // ralphScan is a hand-built workflow root plus its finalizer, the inputs of
-// the finalize scan terminalAbortScopeFailureMember.
+// the finalize scan terminalWorkflowFailureMember.
 type ralphScan struct {
 	t         *testing.T
 	store     *beads.MemStore
@@ -67,9 +67,9 @@ func (s *ralphScan) add(closed bool, meta map[string]string) beads.Bead {
 
 func (s *ralphScan) terminal() (beads.Bead, bool) {
 	s.t.Helper()
-	got, found, err := terminalAbortScopeFailureMember(beadstest.Graph(s.store), s.root.ID, s.finalizer.ID, ProcessOptions{})
+	got, found, err := terminalWorkflowFailureMember(beadstest.Graph(s.store), s.root.ID, s.finalizer.ID, ProcessOptions{})
 	if err != nil {
-		s.t.Fatalf("terminalAbortScopeFailureMember: %v", err)
+		s.t.Fatalf("terminalWorkflowFailureMember: %v", err)
 	}
 	return got, found
 }
@@ -190,10 +190,10 @@ func ralphAssertTerminal(t *testing.T, s *ralphScan, want beads.Bead, wantFound 
 	t.Helper()
 	got, found := s.terminal()
 	if found != wantFound {
-		t.Fatalf("terminalAbortScopeFailureMember found = %t (bead %q), want %t", found, got.Metadata["gc.step_ref"], wantFound)
+		t.Fatalf("terminalWorkflowFailureMember found = %t (bead %q), want %t", found, got.Metadata["gc.step_ref"], wantFound)
 	}
 	if wantFound && got.ID != want.ID {
-		t.Fatalf("terminalAbortScopeFailureMember bead = %q (%s), want %q (%s)",
+		t.Fatalf("terminalWorkflowFailureMember bead = %q (%s), want %q (%s)",
 			got.Metadata["gc.step_ref"], got.ID, want.Metadata["gc.step_ref"], want.ID)
 	}
 }
@@ -539,7 +539,7 @@ func TestTerminalAbortScopeFailureMemberRalphIdempotentNoWrites(t *testing.T) {
 		t.Fatalf("found changed between two calls: %t then %t", first, second)
 	}
 	if after := snapshot(); !reflect.DeepEqual(before, after) {
-		t.Fatalf("terminalAbortScopeFailureMember wrote to the store:\nbefore=%+v\nafter=%+v", before, after)
+		t.Fatalf("terminalWorkflowFailureMember wrote to the store:\nbefore=%+v\nafter=%+v", before, after)
 	}
 	if got := mustGetBead(t, s.store, m.ID).Metadata["gc.outcome"]; got != beadmeta.OutcomeFail {
 		t.Errorf("M gc.outcome = %q, want %q", got, beadmeta.OutcomeFail)
@@ -611,7 +611,7 @@ func TestFinalizeCulpritSkipsExemptRalphMemberToNonRalphFailure(t *testing.T) {
 				t.Errorf("failure culprit = %q, want X %q (M is %q)", got, x.ID, m.ID)
 			}
 			if got, found := s.terminal(); !found || got.ID != x.ID {
-				t.Errorf("terminalAbortScopeFailureMember = (%q, %t), want X %q", got.ID, found, x.ID)
+				t.Errorf("terminalWorkflowFailureMember = (%q, %t), want X %q", got.ID, found, x.ID)
 			}
 		})
 	}
