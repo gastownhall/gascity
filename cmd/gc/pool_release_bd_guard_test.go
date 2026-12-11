@@ -595,3 +595,68 @@ func TestReleaseOrphanedPoolAssignments_NativeStoreKeepsStoreDeferredRow(t *test
 		t.Fatalf("native writes = %d, row = status %q assignee %q; want one release write leaving the row open and unassigned", writes, row.Status, row.Assignee)
 	}
 }
+
+// TestReleaseWorkBead_BdStoreStepClosedBeforeReleaseAnnouncesClose is the
+// gastownhall/gascity#5370 shape end to end on the bd-backed city: a worker
+// closes its step with `bd close`, behind the controller's cache, and the
+// session teardown then releases the snapshot it took while the step was in
+// progress. The guarded `bd update` is refused, so the cache evicts the open
+// row it held; the close must still reach the bus exactly once, as a
+// bead.closed the workflow tracker can act on, and the release must leave
+// the closed row alone.
+func TestReleaseWorkBead_BdStoreStepClosedBeforeReleaseAnnouncesClose(t *testing.T) {
+	ledger := newBdGuardLedger("in_progress", "worker-dead", map[string]string{beadmeta.ContinuationGroupMetadataKey: "grp-1"})
+	store := beads.NewBdStoreWithPrefix(t.TempDir(), ledger.run, "bd")
+	var clockMu sync.Mutex
+	now := time.Date(2026, 8, 8, 19, 41, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	var eventsMu sync.Mutex
+	var closed []string
+	cs := beads.NewCachingStoreForTest(store, func(eventType, beadID string, _ json.RawMessage) {
+		eventsMu.Lock()
+		defer eventsMu.Unlock()
+		if eventType == "bead.closed" {
+			closed = append(closed, beadID)
+		}
+	}, beads.WithClock(clock))
+	if err := cs.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	snapshot, err := cs.Get("bd-7")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+
+	ledger.mu.Lock()
+	ledger.bead.Status = "closed"
+	ledger.mu.Unlock()
+
+	wa := workAssignmentForStore(beads.WorkStore{Store: cs})
+	if err := wa.ReleaseWorkBead(snapshot, ""); err != nil {
+		t.Fatalf("ReleaseWorkBead = %v, want nil: the step moved on", err)
+	}
+	clockMu.Lock()
+	now = now.Add(6 * time.Second)
+	clockMu.Unlock()
+	cs.ReconcileNowForTest()
+	cs.ReconcileNowForTest()
+
+	ledger.mu.Lock()
+	updates := ledger.updates
+	ledger.mu.Unlock()
+	if len(updates) != 1 || testFlagValue(updates[0], "--if-status") != "in_progress" || testFlagValue(updates[0], "--if-assignee") != "worker-dead" {
+		t.Fatalf("bd updates = %v, want one write guarded on in_progress/worker-dead", updates)
+	}
+	if got := ledger.row(); got.Status != "closed" || got.Assignee != "worker-dead" {
+		t.Fatalf("row = status %q assignee %q, want the closed step left as it was", got.Status, got.Assignee)
+	}
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	if len(closed) != 1 || closed[0] != "bd-7" {
+		t.Fatalf("bead.closed events = %v, want exactly one for bd-7", closed)
+	}
+}
