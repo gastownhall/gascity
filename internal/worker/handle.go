@@ -652,6 +652,9 @@ type SessionSpec struct {
 	Resume       sessionpkg.ProviderResume
 	Hints        runtime.Config
 	Metadata     map[string]string
+	// FinalizeStartEnv completes Env for operations that can start or resume
+	// the runtime; see [ResolvedRuntime.FinalizeStartEnv].
+	FinalizeStartEnv SessionEnvFinalizer
 }
 
 // SessionHandleConfig configures a [SessionHandle].

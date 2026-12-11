@@ -29,6 +29,29 @@ Package-internal helpers in `internal/session/` may construct and use
 `session.Manager`; tests may construct it directly. Do not add new non-test
 direct `session.Manager.CreateSession` call sites outside the worker boundary.
 
+## Session environment scope
+
+The `cmd/gc` worker resolvers (`applyWorkerCreateRuntimeInputs` for create,
+`workerSessionEnvParts` for resume) project a configured agent's city or rig
+storage scope (bead provider, scope root and session backend) the way template
+creation does for a session outside a pod. Rig scope follows the agent's
+resolved rig, and city sessions clear inherited rig keys with explicit empty
+values. These resolvers use the agent's rig root and add no pod store identity
+(`GC_STORE_ROOT`, `GC_K8S_CITY_*`). Keep controller-only and city identity
+overlays authoritative over the scope.
+
+Known gap: `internal/api` session create and resume build a `ResolvedRuntime`
+with no scope projection and no `FinalizeStartEnv`, so an API or dashboard
+resume of a rig agent still launches without its rig scope.
+
+A handle rebuilt from a session row defers that projection to the operations
+that can start the runtime (`ResolvedRuntime.FinalizeStartEnv`). It reads the
+storage binding and may probe a managed Dolt server, so building, observing
+or killing a handle and live-only deliveries never pay for it or fail on it.
+An operation that can start the runtime projects even when the runtime is
+already live: a projection error fails `Message` or a waking nudge to a live
+session, and `Message` then skips its `QueueBehindPending` fallback.
+
 ## Bounded observation
 
 `worker.ObserveBounded` is how a caller waits on an observation (a handle read,

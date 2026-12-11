@@ -270,7 +270,9 @@ func TestEveryRuntimeConfigSiteAppliesProgramStatusArm(t *testing.T) {
 			cfg := newCity(tc.mode)
 			resolved := resolve(t, cfg)
 			sessionCfg := worker.ResolvedSessionConfig{Runtime: worker.ResolvedRuntime{Hints: workerSessionCreateHints(resolved)}}
-			applyWorkerCreateRuntimeInputs(&sessionCfg, cfg, cityDir, "worker", "", resolved)
+			if err := applyWorkerCreateRuntimeInputs(&sessionCfg, cfg, cityDir, "worker", "", "", resolved); err != nil {
+				t.Fatal(err)
+			}
 			if got := sessionCfg.Runtime.Hints.ProgramStatus; got != tc.wantArm {
 				t.Errorf("Hints.ProgramStatus = %+v, want %+v", got, tc.wantArm)
 			}
@@ -306,7 +308,9 @@ func TestEveryRuntimeConfigSiteAppliesProgramStatusArm(t *testing.T) {
 		cfg := newCity("on")
 		resolved := resolve(t, cfg)
 		sessionCfg := worker.ResolvedSessionConfig{Runtime: worker.ResolvedRuntime{Hints: workerSessionCreateHints(resolved)}}
-		applyWorkerCreateRuntimeInputs(&sessionCfg, cfg, t.TempDir(), "worker", config.SessionTransportACP, resolved)
+		if err := applyWorkerCreateRuntimeInputs(&sessionCfg, cfg, t.TempDir(), "worker", "", config.SessionTransportACP, resolved); err != nil {
+			t.Fatal(err)
+		}
 		if got := sessionCfg.Runtime.Hints.ProgramStatus; got != (runtime.ProgramStatusArm{}) {
 			t.Errorf("ACP Hints.ProgramStatus = %+v, want disarmed", got)
 		}
@@ -397,5 +401,26 @@ func TestTmuxConfigFromSessionCarriesProgramStatusSwitch(t *testing.T) {
 		if cfg.ProgramStatus != tc.want {
 			t.Errorf("program_status %q: tmux Config.ProgramStatus = %q, want %q", tc.set, cfg.ProgramStatus, tc.want)
 		}
+	}
+}
+
+func TestWorkerProgramStatusEnvOverridesAgent(t *testing.T) {
+	cityPath := newProgramStatusTestCity(t)
+	provider := programStatusTestProvider(programStatusTestBinding())
+	cfg := &config.City{
+		Session:   config.SessionConfig{ProgramStatus: "on"},
+		Agents:    []config.Agent{{Name: "runner", Provider: "test", Env: map[string]string{programStatusTestEnvKey: "0"}}},
+		Providers: map[string]config.ProviderSpec{"test": provider},
+	}
+	resolved, err := config.ResolveProvider(&cfg.Agents[0], &cfg.Workspace, cfg.Providers, func(string) (string, error) { return "/bin/echo", nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := resolvedWorkerSessionEnvWithConfig(cityPath, cfg, resolved, "runner", "runner", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := env[programStatusTestEnvKey]; got != "1" {
+		t.Errorf("forced program-status env = %q, want 1", got)
 	}
 }
