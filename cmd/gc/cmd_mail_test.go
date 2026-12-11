@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -5881,5 +5882,102 @@ func TestMailCheckInjectFooterMailboxEdgeCases(t *testing.T) {
 	}
 	if !strings.Contains(out, "'gc mail inbox evilinject'") {
 		t.Errorf("hostile recipient footer does not name the (sanitized) mailbox:\n%s", out)
+	}
+}
+
+// TestMailInjectFooterMailboxRoundTripsFromBareShell: the mailbox an injected
+// footer names, run as `gc mail inbox <mailbox>` from a shell with none of
+// GC_SESSION_ID, GC_ALIAS or GC_AGENT (an agent's tool shell; the city still
+// resolvable through GC_CITY), lists exactly the unread mail the injection
+// counted. It holds for a named session (its alias) and for a session with no
+// alias (its bead id).
+func TestMailInjectFooterMailboxRoundTripsFromBareShell(t *testing.T) {
+	footer := regexp.MustCompile(`or 'gc mail inbox ([^']+)' to see all\.`)
+	injected := regexp.MustCompile(`(?m)^- (\S+) from `)
+
+	for _, tc := range []struct {
+		name string
+		// arrange points the hook's environment at the session under test and
+		// returns the mailbox the footer must name, which the mail is sent to.
+		arrange func(t *testing.T, f hookBudgetFixture) (mailbox string)
+	}{
+		{name: "named session", arrange: func(_ *testing.T, _ hookBudgetFixture) string { return hookBudgetIdentity }},
+		{name: "session without alias", arrange: func(t *testing.T, f hookBudgetFixture) string {
+			store, err := openCityStoreAt(f.cityDir)
+			if err != nil {
+				t.Fatalf("openCityStoreAt: %v", err)
+			}
+			pooled, err := store.Create(beads.Bead{
+				Title:  "probe-a pool member",
+				Type:   session.BeadType,
+				Labels: []string{session.LabelSession},
+				Metadata: map[string]string{
+					"template":     hookBudgetIdentity,
+					"session_name": "probe-a-pool-1",
+					"state":        "active",
+				},
+			})
+			if err != nil {
+				t.Fatalf("Create(pooled session): %v", err)
+			}
+			resetHookBudgetProcessState(t)
+			t.Setenv("GC_SESSION_ID", pooled.ID)
+			t.Setenv("GC_SESSION_NAME", "probe-a-pool-1")
+			t.Setenv("GC_ALIAS", "")
+			t.Setenv("GC_AGENT", "")
+			return pooled.ID
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHookBudgetFixture(t)
+			want := tc.arrange(t, f)
+			mp, code := openCityMailProvider(io.Discard, "round trip seed")
+			if code != 0 {
+				t.Fatalf("openCityMailProvider = %d", code)
+			}
+			for _, subject := range []string{"first", "second"} {
+				if _, err := mp.Send("human", want, subject, "body of "+subject); err != nil {
+					t.Fatalf("Send(%q): %v", subject, err)
+				}
+			}
+			resetHookBudgetProcessState(t)
+
+			run := recordHookCommand(t, func(stdout, stderr io.Writer) int { return mailCheckInject(t, f, stdout, stderr) })
+			m := footer.FindStringSubmatch(run.stdout)
+			if m == nil {
+				t.Fatalf("injected footer names no mailbox:\n%s", run.stdout)
+			}
+			mailbox := m[1]
+			if mailbox != want {
+				t.Fatalf("footer mailbox = %q, want %q:\n%s", mailbox, want, run.stdout)
+			}
+			var counted []string
+			for _, line := range injected.FindAllStringSubmatch(run.stdout, -1) {
+				counted = append(counted, line[1])
+			}
+
+			t.Setenv("GC_SESSION_ID", "")
+			t.Setenv("GC_SESSION_NAME", "")
+			t.Setenv("GC_ALIAS", "")
+			t.Setenv("GC_AGENT", "")
+			resetHookBudgetProcessState(t)
+			var stdout, stderr bytes.Buffer
+			if code := cmdMailInboxWithJSON([]string{mailbox}, true, &stdout, &stderr); code != 0 {
+				t.Fatalf("gc mail inbox %s = %d; stderr=%s", mailbox, code, stderr.String())
+			}
+			var listed mailInboxJSONResult
+			if err := json.Unmarshal(stdout.Bytes(), &listed); err != nil {
+				t.Fatalf("decoding gc mail inbox --json: %v\n%s", err, stdout.String())
+			}
+			var ids []string
+			for _, msg := range listed.Messages {
+				ids = append(ids, msg.ID)
+			}
+			slices.Sort(counted)
+			slices.Sort(ids)
+			if len(counted) != 2 || !slices.Equal(ids, counted) {
+				t.Fatalf("gc mail inbox %s listed %v, want the injected %v (two messages)", mailbox, ids, counted)
+			}
+		})
 	}
 }
