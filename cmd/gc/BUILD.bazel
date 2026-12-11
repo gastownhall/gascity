@@ -2167,6 +2167,7 @@ go_test(
         "pool_trigger_same_trigger_rebind_test.go",
         "pool_trigger_workdir_purity_test.go",
         "pool_trigger_worktree_owner_test.go",
+        "pool_unmet_demand_trace_test.go",
         "pool_windows_test.go",
         "prepared_start_input_fence_test.go",
         "prepared_start_oversized_prompt_test.go",

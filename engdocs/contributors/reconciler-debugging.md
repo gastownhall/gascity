@@ -33,6 +33,9 @@ Arm the template even when you only suspect a pool is sitting correctly idle:
 the `pool_desired.compute` / `no_demand` / `skipped` decision — the positive
 evidence that the reconciler reached that template and found nothing to do — is
 detail-tier, so it reaches the persisted trace only once the template is armed.
+A pool whose `scale_check` demand sits unmet for five minutes (no session
+request, and no session being created for it) arms itself with the
+`unmet_demand` reason, so a long wait is traced without an operator arming it.
 
 If you want live visibility while reproducing:
 
