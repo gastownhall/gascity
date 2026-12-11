@@ -2652,6 +2652,38 @@ are node-local and ephemeral, never committed to Dolt, so extending them
 here would be a no-op). The underlying claim-staleness concern this would
 have addressed is tracked separately under `ga-aw5356`, not here.
 
+#### Fail-fast scheduling and progress summaries
+
+`scripts/test-local-parallel` owns the per-invocation job scheduler directly
+rather than piping jobspecs through `xargs`. It starts at most
+`LOCAL_TEST_JOBS` jobs and exits with the first failing jobspec's own exit
+status, never `xargs`' blanket 123.
+
+By default every queued job still runs after a failure, so one run reports
+every broken job. Set `LOCAL_TEST_FAIL_FAST=1` to stop launching queued jobs
+as soon as the first jobspec exits nonzero; the runner then drains whatever was
+already running under the existing supervised process group. A
+`LOCAL_TEST_JOBS=1` fail-fast run therefore fails without starting any later
+job, while a `LOCAL_TEST_JOBS>1` run may finish sibling jobs that had already
+started before the failure was observed. `make test-fast-parallel` forwards the
+variable through its `env -i`; the other `*-parallel` targets inherit it.
+
+```bash
+LOCAL_TEST_FAIL_FAST=1 make test-fast-parallel
+```
+
+The runner prints top-level progress lines outside per-job logs:
+
+```text
+test-local-progress timestamp=2026-08-15T03:00:00Z mode=fast total=11 started=4 completed=3 failed=1 skipped=7
+```
+
+Those lines are intentionally plain text so a live session can see started,
+completed, failed, and skipped counts without opening shard logs. The contract
+is covered by `scripts/test-local-fail-fast.sh`, run directly as the
+`local-fail-fast-selftest` job in `fast` and `full` modes; it checks both the
+default and the `LOCAL_TEST_FAIL_FAST=1` schedules.
+
 ### 2. Testscript (`.txtar` files in `cmd/gc/testdata/`)
 
 Test what the USER sees. Exercise the real CLI entrypoint by re-executing the

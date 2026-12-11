@@ -10,7 +10,7 @@ import (
 )
 
 // TestFanOutWorkerReceivesExportedGitConfigGlobal exercises the real
-// run_fan_out xargs/bash -c dispatch end to end instead of asserting on
+// run_fan_out job dispatch end to end instead of asserting on
 // source text: it extracts the live gc_test_gitconfig preamble and the
 // run_fan_out function body from the current file content and runs them
 // under a minimal synthetic harness. This catches an unexported
