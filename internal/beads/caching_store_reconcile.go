@@ -382,7 +382,7 @@ func (c *CachingStore) runReconciliation() {
 		freshByID[b.ID] = cloneBead(b)
 	}
 
-	confirmedClosed, deferred := c.recoverMissingFromList(freshByID)
+	confirmedClosed, deferred, resolvedBaselines := c.recoverMissingFromList(freshByID)
 
 	depMap, depsComplete, depErr := c.fetchDepsForBeads(freshByID)
 	if depErr != nil {
@@ -422,7 +422,7 @@ func (c *CachingStore) runReconciliation() {
 		return
 	}
 	now := c.clockNow()
-	res := c.mergeSnapshotLocked(freshByID, confirmedClosed, deferred, depMap, useFreshDeps, depErr != nil, startSeq, now)
+	res := c.mergeSnapshotLocked(freshByID, confirmedClosed, deferred, resolvedBaselines, depMap, useFreshDeps, depErr != nil, startSeq, now)
 	durMs := float64(time.Since(start).Microseconds()) / 1000.0
 	c.stats.LastReconcileMs = durMs
 	c.recordReconcileLatencyLocked(bdLatency)
@@ -581,23 +581,33 @@ type mergeSectionResult struct {
 // It is the deterministic seam of runReconciliation: pure in-memory, no I/O,
 // no clock reads (now injected), no notifications emitted (returned for the
 // caller to emit after unlock). Every per-id fate is decided by
-// reconcileMergeDecision; the three index sets it iterates (freshByID, the
-// cached rows absent from freshByID, and the orphan fence/deps ids) are
-// pairwise disjoint, so the passes cannot perturb each other. deferred names
-// the freshByID entries recoverMissingFromList filled from the cache because
-// it could not read the backing row: they are held, not absorbed, so their
-// row, mark and fences stay as they were. depsReadFailed reports that the
-// snapshot's dependency read failed: a row that does not answer for its edges
-// then keeps its mark. It bumps scanGen and fullScanGen, so a refetch whose
-// read predates the merge installs nothing over it, and a Prime whose listing
-// predates it skips its merge. Caller must hold c.mu (write lock).
+// reconcileMergeDecision; the four index sets it iterates (freshByID, the
+// cached rows absent from freshByID, the resolved baseline ids, and the orphan
+// fence/deps ids) are pairwise disjoint, so the passes cannot perturb each
+// other. deferred names the freshByID entries recoverMissingFromList filled
+// from the cache because it could not read the backing row: they are held, not
+// absorbed, so their row, mark and fences stay as they were.
+// resolvedBaselines names the eviction baselines this pass's point read
+// resolved (closed or gone behind the cache): the baseline step announces
+// their closes. depsReadFailed reports that the snapshot's dependency read
+// failed: a row that does not answer for its edges then keeps its mark. It
+// bumps scanGen and fullScanGen, so a refetch whose read predates the merge
+// installs nothing over it, and a Prime whose listing predates it skips its
+// merge. Caller must hold c.mu (write lock).
 func (c *CachingStore) mergeSnapshotLocked(
 	freshByID map[string]Bead, confirmedClosed map[string]Bead, deferred map[string]struct{},
+	resolvedBaselines map[string]struct{},
 	depMap map[string][]Dep, useFreshDeps, depsReadFailed bool,
 	startSeq uint64, now time.Time,
 ) mergeSectionResult {
 	c.scanGen++
 	c.fullScanGen = c.scanGen
+	// A row the cache holds again is its own close baseline; drop the
+	// eviction baseline a conditional write left behind so no later step
+	// announces a close the held-row paths already account for.
+	for id := range c.beads {
+		delete(c.evictedOpen, id)
+	}
 	// Preserve a cached is_blocked for any row the projection did not return
 	// this cycle. Two cases land here: a full projection failure (enrichErr
 	// left every row unenriched) and the narrower race where a row is still
@@ -718,6 +728,67 @@ func (c *CachingStore) mergeSnapshotLocked(
 			})
 		}
 		c.evictLocked(id)
+	}
+
+	// 2b. Baseline closes — the ids whose open row a conditional write
+	//     evicted and this pass's point read resolved (recoverMissingFromList).
+	//     The eviction loop above cannot see them (no held row), and the
+	//     orphan sweep below must not collect their fences before the close is
+	//     announced. The decision input mirrors the held path: the baseline
+	//     stands in for the cached row, so the same fence and local-write
+	//     recency tests decide whether this pass announces or keeps it.
+	if len(resolvedBaselines) > 0 {
+		baselineIDs := make([]string, 0, len(resolvedBaselines))
+		for id := range resolvedBaselines {
+			baselineIDs = append(baselineIDs, id)
+		}
+		sort.Strings(baselineIDs)
+		for _, id := range baselineIDs {
+			baseline, ok := c.evictedOpen[id]
+			if !ok {
+				// Dropped since the read resolved it (an install made the id
+				// held, or it was deleted): the held-row paths own it.
+				continue
+			}
+			d := reconcileMergeDecision(mergeRowInput{
+				freshExists:  false,
+				cachedExists: true,
+				cached:       baseline,
+				deletedAtSeq: c.deletedSeq[id],
+				beadAtSeq:    c.beadSeq[id],
+				writeAtSeq:   c.writeSeq[id],
+				startSeq:     startSeq,
+				localAt:      c.localBeadAt[id],
+				now:          now,
+				skipLabels:   true,
+			})
+			if d.action != mergeEvict {
+				// Fenced or inside the local-write hold: keep the baseline
+				// for a later pass. The orphan sweep applies the same tests,
+				// so it keeps this id's fences too.
+				continue
+			}
+			if d.notification == "bead.closed" {
+				// Same shape as the held path in step 2.
+				c.noteCloseAnnouncedLocked(id)
+				closed := cloneBead(baseline)
+				setBeadStatus(&closed, "closed")
+				if freshClosed, ok := confirmedClosed[id]; ok {
+					closed = cloneBead(freshClosed)
+					// Recorded under the lock, before the notification goes
+					// out, so a refresh that reads this close in between does
+					// not announce it again (RefreshRowReport's
+					// AnnounceUnheldClose).
+					c.recordAnnouncedCloseLocked(id, freshClosed, now)
+				}
+				res.notifications = append(res.notifications, cacheNotification{
+					eventType: "bead.closed",
+					bead:      closed,
+				})
+			}
+			c.evictLocked(id)
+			delete(c.evictedOpen, id)
+		}
 	}
 
 	// 3. Fence/deps-GC sweep — over orphan ids (a fence or deps entry with no
@@ -883,9 +954,18 @@ func (c *CachingStore) depsForReconcileLocked(id string, freshBead Bead, depMap 
 // entry is merged back conservatively, deferring the close to a later scan
 // when the backing store's state is unambiguous; the second map names those
 // deferred ids so the merge holds them rather than absorbing an unread row.
-// Callers must own freshByID and not access it concurrently while recovery is
-// running.
-func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) (map[string]Bead, map[string]struct{}) {
+//
+// It also point-reads every eviction baseline (evictedOpen) whose id is
+// neither held nor in freshByID: a rejected conditional write removed the row
+// from serving, so the held-row scan above cannot see it, and without this
+// read a close that landed behind the cache would never be announced. The
+// third map names the baselines the read resolved — closed (its fresh row
+// joined confirmedClosed), or gone — which the merge's baseline step then
+// announces. A baseline read still open rejoins freshByID like a
+// recovered-alive held row, and one the read could not settle (an error, or an
+// id mismatch) stays for a later pass and counts a deferral. Callers must own
+// freshByID and not access it concurrently while recovery is running.
+func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) (map[string]Bead, map[string]struct{}, map[string]struct{}) {
 	c.mu.RLock()
 	candidates := make(map[string]Bead)
 	for id, b := range c.beads {
@@ -897,18 +977,35 @@ func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) (map[st
 		}
 		candidates[id] = cloneBead(b)
 	}
+	var baselineIDs []string
+	for id := range c.evictedOpen {
+		if _, ok := freshByID[id]; ok {
+			continue
+		}
+		if _, held := c.beads[id]; held {
+			continue
+		}
+		baselineIDs = append(baselineIDs, id)
+	}
 	c.mu.RUnlock()
-	if len(candidates) == 0 {
-		return nil, nil
+	if len(candidates) == 0 && len(baselineIDs) == 0 {
+		return nil, nil, nil
 	}
 	var confirmedClosed map[string]Bead
 	var deferred map[string]struct{}
+	var resolvedBaselines map[string]struct{}
 	deferCached := func(id string, cached Bead) {
 		if deferred == nil {
 			deferred = make(map[string]struct{})
 		}
 		freshByID[id] = cached
 		deferred[id] = struct{}{}
+	}
+	resolveBaseline := func(id string) {
+		if resolvedBaselines == nil {
+			resolvedBaselines = make(map[string]struct{})
+		}
+		resolvedBaselines[id] = struct{}{}
 	}
 	var recoveredAlive int64
 	var deferredClose int64
@@ -945,13 +1042,51 @@ func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) (map[st
 			deferredClose++
 		}
 	}
+	sort.Strings(baselineIDs)
+	for _, id := range baselineIDs {
+		bead, err := c.backing.Get(id)
+		switch {
+		case err == nil:
+			if bead.ID != id {
+				c.recordProblem(
+					"verify evicted bead before close",
+					fmt.Errorf("%s: backing returned bead %q", id, bead.ID),
+				)
+				deferredClose++
+				continue
+			}
+			if bead.Status == "closed" {
+				if confirmedClosed == nil {
+					confirmedClosed = make(map[string]Bead)
+				}
+				confirmedClosed[id] = cloneBead(bead)
+				resolveBaseline(id)
+				continue
+			}
+			// Still open behind the cache: re-prime it like a recovered-alive
+			// held row. Nothing goes into the resolved set — there is no close
+			// to announce — and the merge's install drops the baseline.
+			freshByID[id] = cloneBead(bead)
+			recoveredAlive++
+		case errors.Is(err, ErrNotFound):
+			// Confirmed gone; the merge's baseline step announces the close
+			// from the baseline.
+			resolveBaseline(id)
+		default:
+			c.recordProblem(
+				"verify evicted bead before close",
+				fmt.Errorf("%s: %w", id, err),
+			)
+			deferredClose++
+		}
+	}
 	if recoveredAlive != 0 || deferredClose != 0 {
 		c.mu.Lock()
 		c.stats.ReconcileRecoveries += recoveredAlive
 		c.stats.ReconcileCloseDeferrals += deferredClose
 		c.mu.Unlock()
 	}
-	return confirmedClosed, deferred
+	return confirmedClosed, deferred, resolvedBaselines
 }
 
 func (c *CachingStore) preserveCachedReadyProjectionLocked(items map[string]Bead, depMap map[string][]Dep, useFreshDeps bool) {

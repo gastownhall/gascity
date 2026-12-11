@@ -337,6 +337,85 @@ func TestReleaseWorkBead_BdStoreGuardedRelease(t *testing.T) {
 	})
 }
 
+// bdGuardClock freezes the caching store's clock (beads.WithClock) so the
+// rejected release's local-write hold can be crossed deterministically: the
+// reconcile pass that announces the close runs inside the hold until Advance
+// moves past it.
+type bdGuardClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *bdGuardClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *bdGuardClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+// TestReleaseWorkBead_BdStoreStepClosedBeforeReleaseAnnouncesClose is issue
+// #5370 end to end on the bd-backed city: the step bead closes behind the
+// cache seconds before its session tears down, and the teardown release's
+// guarded write — still fencing the cached in_progress row — is refused by bd.
+// Without the eviction baseline the close is then unobservable: the census
+// scan lists no closed row, the recover pass re-verifies only rows the cache
+// holds, and a bd-backed city has no ledger feed, so the finished run renders
+// as a phantom blocked lane. The reconcile pass that point-reads the baseline
+// must announce exactly one bead.closed, with the caller reading nothing.
+func TestReleaseWorkBead_BdStoreStepClosedBeforeReleaseAnnouncesClose(t *testing.T) {
+	ledger := newBdGuardLedger("in_progress", "worker-dead", map[string]string{beadmeta.ContinuationGroupMetadataKey: "grp-1"})
+	store := beads.NewBdStoreWithPrefix(t.TempDir(), ledger.run, "bd")
+	clock := &bdGuardClock{t: time.Now()}
+	var mu sync.Mutex
+	closes := 0
+	cs := beads.NewCachingStoreForTest(store, func(eventType, beadID string, _ json.RawMessage) {
+		mu.Lock()
+		defer mu.Unlock()
+		if eventType == "bead.closed" && beadID == "bd-7" {
+			closes++
+		}
+	}, beads.WithClock(clock.Now))
+	if err := cs.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	snapshot, err := cs.Get("bd-7")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	// The step closes behind the cache, seconds before the session tears down.
+	ledger.mu.Lock()
+	ledger.bead.Status = "closed"
+	ledger.mu.Unlock()
+
+	wa := workAssignmentForStore(beads.WorkStore{Store: cs})
+	if err := wa.ReleaseWorkBead(snapshot, ""); err != nil {
+		t.Fatalf("ReleaseWorkBead: %v", err)
+	}
+	if len(ledger.updates) != 1 || testFlagValue(ledger.updates[0], "--if-status") != "in_progress" || testFlagValue(ledger.updates[0], "--if-assignee") != "worker-dead" {
+		t.Fatalf("bd updates = %v, want exactly one write guarded on in_progress/worker-dead", ledger.updates)
+	}
+	if got := ledger.row(); got.Status != "closed" || got.Assignee != "worker-dead" {
+		t.Fatalf("row = status %q assignee %q, want the close untouched by the refused release", got.Status, got.Assignee)
+	}
+
+	// No read of the bead after the release: the clock crosses the rejected
+	// write's local-write hold, and the reconcile pass alone must announce.
+	clock.Advance(6 * time.Second)
+	cs.ReconcileNowForTest()
+	cs.ReconcileNowForTest()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if closes != 1 {
+		t.Fatalf("bead.closed notifications for bd-7 = %d, want exactly 1", closes)
+	}
+}
+
 // sweepBdGuardLedger runs the pool orphan-release loop once over the ledger's
 // row, snapshotted through the bd-backed store as the reconciler reads it.
 func sweepBdGuardLedger(t *testing.T, store beads.Store, ledger *bdGuardLedger) []releasedPoolAssignment {

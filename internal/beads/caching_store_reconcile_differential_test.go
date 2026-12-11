@@ -53,18 +53,28 @@ type storeState struct {
 	localBeadAt  map[string]time.Time
 	deletedSeq   map[string]uint64
 	writeSeq     map[string]uint64
-	mutationSeq  uint64
-	backingIsBd  bool
+	// evictedOpen seeds the eviction baselines: open rows a conditional
+	// write removed from serving. The frozen branches predate them, so a
+	// seeded baseline is carried verbatim by the reference and transformed
+	// only by the NEW seam's baseline step.
+	evictedOpen map[string]Bead
+	mutationSeq uint64
+	backingIsBd bool
 }
 
 // snapshotInputs is the seam's argument tuple (mergeSnapshotLocked's params).
 type snapshotInputs struct {
 	freshByID       map[string]Bead
 	confirmedClosed map[string]Bead
-	depMap          map[string][]Dep
-	useFreshDeps    bool
-	startSeq        uint64
-	now             time.Time
+	// resolvedBaselines names the eviction baselines the pass's point read
+	// resolved (closed or gone behind the cache); the seam's baseline step
+	// announces them. Generators must keep them disjoint from freshByID and
+	// from st.beads, as recoverMissingFromList guarantees in production.
+	resolvedBaselines map[string]struct{}
+	depMap            map[string][]Dep
+	useFreshDeps      bool
+	startSeq          uint64
+	now               time.Time
 }
 
 // quiescent reports whether the OLD selector would take Branch B.
@@ -110,6 +120,10 @@ type mergeEndState struct {
 	// close. The merge's prune drops every mark of a row it does not hold
 	// closed.
 	silentCloseIDs map[string]struct{}
+	// evictedOpenIDs is the key set of evictedOpen: the ids whose eviction
+	// baseline survives the merge. The frozen branches predate baselines, so
+	// the reference end state cannot supply it.
+	evictedOpenIDs map[string]struct{}
 	// fenceFloor rises only when a retention older than the window is
 	// pruned; no seeded state carries one, so it must stay put.
 	fenceFloor     uint64
@@ -201,6 +215,7 @@ func cloneStoreState(st storeState) storeState {
 		localBeadAt:  cloneTimeMap(st.localBeadAt),
 		deletedSeq:   cloneU64Map(st.deletedSeq),
 		writeSeq:     cloneU64Map(st.writeSeq),
+		evictedOpen:  cloneBeadMap(st.evictedOpen),
 		mutationSeq:  st.mutationSeq,
 		backingIsBd:  st.backingIsBd,
 	}
@@ -208,12 +223,13 @@ func cloneStoreState(st storeState) storeState {
 
 func cloneSnapshotInputs(in snapshotInputs) snapshotInputs {
 	return snapshotInputs{
-		freshByID:       cloneBeadMap(in.freshByID),
-		confirmedClosed: cloneBeadMap(in.confirmedClosed),
-		depMap:          cloneDepMap(in.depMap),
-		useFreshDeps:    in.useFreshDeps,
-		startSeq:        in.startSeq,
-		now:             in.now,
+		freshByID:         cloneBeadMap(in.freshByID),
+		confirmedClosed:   cloneBeadMap(in.confirmedClosed),
+		resolvedBaselines: cloneDirty(in.resolvedBaselines),
+		depMap:            cloneDepMap(in.depMap),
+		useFreshDeps:      in.useFreshDeps,
+		startSeq:          in.startSeq,
+		now:               in.now,
 	}
 }
 
@@ -273,6 +289,7 @@ func newMergeHarnessStore(st storeState) (*CachingStore, *countingBacking) {
 		deletedSeq:   cloneU64Map(st.deletedSeq),
 		writeSeq:     cloneU64Map(st.writeSeq),
 		writeAt:      writeAtFor(st.writeSeq),
+		evictedOpen:  cloneBeadMap(st.evictedOpen),
 		mutationSeq:  st.mutationSeq,
 		state:        cacheLive,
 
@@ -337,6 +354,7 @@ func captureEndState(c *CachingStore) mergeEndState {
 		announcedPruneNext:   c.announcedClosesPruneNext,
 		announcedPrunedAt:    c.announcedClosesPrunedAt,
 		silentCloseIDs:       keySet(c.silentCloses),
+		evictedOpenIDs:       keySet(c.evictedOpen),
 		fenceFloor:           c.fenceFloor,
 		state:                c.state,
 		lastFreshAt:          c.lastFreshAt,
@@ -369,7 +387,7 @@ type mergeImplResult struct {
 func runNewMerge(st storeState, in snapshotInputs) mergeImplResult {
 	c, counter := newMergeHarnessStore(st)
 	c.mu.Lock()
-	res := c.mergeSnapshotLocked(in.freshByID, in.confirmedClosed, nil, in.depMap, in.useFreshDeps, false, in.startSeq, in.now)
+	res := c.mergeSnapshotLocked(in.freshByID, in.confirmedClosed, nil, in.resolvedBaselines, in.depMap, in.useFreshDeps, false, in.startSeq, in.now)
 	c.mu.Unlock()
 	return mergeImplResult{end: captureEndState(c), notifications: res.notifications, backingCalls: counterCalls(counter)}
 }
