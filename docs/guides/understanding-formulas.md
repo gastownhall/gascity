@@ -770,8 +770,10 @@ deterministic maintenance belongs in `exec`, judgment work in a formula.
 Triggers are `cooldown`, `cron`, `condition`, `event`, or `manual`. When the
 trigger fires, the orchestrator instantiates the formula and routes it to the
 pool. As with sling, a pool wakes only for Ready-visible roots, so order
-formulas routed to pools should be v2 (the dispatcher warns otherwise). Test
-any order with `gc order run <name>`, which bypasses the trigger.
+formulas routed to pools should be v2. The dispatcher warns otherwise; set
+`[orders] strict_pool_route_visibility = true` to fail such an order instead
+when its pool scales from zero. Test any order with `gc order run <name>`,
+which bypasses the trigger.
 
 See the [orders tutorial](/tutorials/07-orders) for triggers, layering, and
 overrides.
