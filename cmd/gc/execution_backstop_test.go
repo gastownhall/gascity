@@ -2087,3 +2087,49 @@ func TestExecutionBackstopRestartsTheCountAfterProgressPastTheResetSpan(t *testi
 		}
 	})
 }
+
+// TestExecutionBackstopStillDrainsAnUnstartedSeatThatOnlyAnswersBriefly
+// (ga-b4mvkw, AC-2). The complement of the reset: an answer is not progress.
+// An unstarted seat whose newest activity always sits inside the reset span
+// after its last nudge — a short reply to each nudge, then quiet again while
+// it waits — never has its pacing lowered, and drains exactly once with
+// exactly one execution.step_stalled once the cap and the last backoff are
+// spent, as at base. PR #7119's any-activity renewal was rejected by the
+// approved design; this row is its refusal.
+func TestExecutionBackstopStillDrainsAnUnstartedSeatThatOnlyAnswersBriefly(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t) // first sighting: observe
+
+	for cycle := 0; cycle < 2*idleClaimNudgeMaxAttempts; cycle++ {
+		// Quiet past the grace and the backoff: the ladder's next rung.
+		f.now = f.now.Add(idleClaimNudgeGrace + idleClaimNudgeBackoff)
+		f.tick(t)
+		if cycle < idleClaimNudgeMaxAttempts {
+			if got := f.nudgeCount(); got != cycle+1 {
+				t.Fatalf("cycle %d: delivered nudges = %d, want %d; stdout=%s", cycle, got, cycle+1, f.stdout.String())
+			}
+		}
+		// The seat answers ("still waiting on the gate") half a minute
+		// later: fresh output, and the next tick holds as not_quiet.
+		f.now = f.now.Add(30 * time.Second)
+		f.sp.SetActivity(f.sessName, f.now)
+		f.tick(t)
+	}
+
+	if got := f.nudgeCount(); got != idleClaimNudgeMaxAttempts {
+		t.Fatalf("delivered nudges = %d, want the cap %d; stdout=%s", got, idleClaimNudgeMaxAttempts, f.stdout.String())
+	}
+	if got := strings.Count(f.stdout.String(), "restarting the nudge count"); got != 0 {
+		t.Fatalf("an answer inside the reset span must not restart the count; stdout=%s", f.stdout.String())
+	}
+	if len(f.drained) != 1 || f.drained[0] != f.sessName {
+		t.Fatalf("drain requests = %v, want exactly one for %s; stdout=%s", f.drained, f.sessName, f.stdout.String())
+	}
+	if got := f.stalledEvents(); got != 1 {
+		t.Fatalf("execution.step_stalled events = %d, want exactly 1", got)
+	}
+	if got := f.sessionMeta(t, executionClaimNudgeCountKey); got != fmt.Sprintf("%d", idleClaimNudgeMaxAttempts) {
+		t.Fatalf("final attempt count = %q, want the cap, never lowered", got)
+	}
+}
