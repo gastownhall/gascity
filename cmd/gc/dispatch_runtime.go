@@ -826,9 +826,12 @@ func workflowServeControlReadyQueryForBeads(agentCfg config.Agent, beadsCfg conf
 	if beadsCfg.UsesBD105ReadySemantics() {
 		includeEphemeral = " --include-ephemeral"
 	}
+	// Keep in lockstep with mergeControlReadyGroups: skip instantiating and
+	// molecule_failed occurrences without marking them seen.
 	jqFilter := fmt.Sprintf(
-		`reduce add[] as $item ([]; if (($item.metadata // {})[%q] // "") != "" then . elif any(.[]; .id == $item.id) then . else . + [$item] end)`,
+		`reduce add[] as $item ([]; if (($item.metadata // {})[%q] // "") != "" then . elif (($item.metadata // {})[%q] // "") == "true" then . elif any(.[]; .id == $item.id) then . else . + [$item] end)`,
 		beadmeta.InstantiatingMetadataKey,
+		beadmeta.MoleculeFailedMetadataKey,
 	)
 	jqFilter = strings.ReplaceAll(jqFilter, `\`, `\\`)
 	jqFilter = strings.ReplaceAll(jqFilter, `"`, `\"`)

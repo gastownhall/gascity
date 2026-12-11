@@ -211,6 +211,21 @@ func agreementRows() []agreementRow {
 			wantServable: false, wantRewrittenTo: agreementTemplate,
 		},
 		{
+			// ga-68bpqu: a v1 pour that aborts partway leaves its steps routed
+			// and unfenced but stamped molecule_failed; the hook never serves
+			// such a step, so demand must not count it.
+			name: "open step of a partially-instantiated workflow",
+			bead: beads.Bead{
+				ID: "a-13", Status: "open", Type: "task",
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey:       agreementTemplate,
+					beadmeta.MoleculeFailedMetadataKey: "true",
+					beadmeta.InstantiatingMetadataKey:  "",
+				},
+			},
+			wantServable: false,
+		},
+		{
 			name: "assigned row",
 			bead: beads.Bead{
 				ID: "a-9", Status: "open", Type: "task", Assignee: "someone",

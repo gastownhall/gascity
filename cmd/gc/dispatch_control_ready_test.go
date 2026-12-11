@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -784,4 +785,118 @@ func TestControlReadyFallbackReadyKeepsReadonlyOnDirectScope(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDispatchFiltersSkipMoleculeFailedSteps encodes ga-68bpqu / #5833:
+// markFailed stamps molecule_failed=true and clears the instantiating fence in
+// one batch, so a step of a partially-instantiated workflow must stay unready
+// on both the control-ready merge and the hook candidate filter. An
+// in_progress failed step belongs to its claimant and stays visible to it.
+func TestDispatchFiltersSkipMoleculeFailedSteps(t *testing.T) {
+	failedStep := beads.Bead{ID: "ga-failed-step", Metadata: map[string]string{
+		beadmeta.MoleculeFailedMetadataKey: "true",
+		beadmeta.InstantiatingMetadataKey:  "",
+	}}
+	healthy := beads.Bead{ID: "ga-healthy", Metadata: map[string]string{"gc.kind": "retry"}}
+
+	got := mergeControlReadyGroups([]beads.Bead{failedStep, healthy})
+	if want := []string{"ga-healthy"}; !stringSlicesEqual(beadIDs(got), want) {
+		t.Errorf("mergeControlReadyGroups ids = %#v, want %#v (molecule_failed step served)", beadIDs(got), want)
+	}
+
+	hookOut := `[{"id":"ga-failed-step","status":"open","metadata":{"molecule_failed":"true","gc.instantiating":""}},` +
+		`{"id":"ga-healthy","status":"open"},` +
+		`{"id":"ga-failed-claimed","status":"in_progress","assignee":"worker-1","metadata":{"molecule_failed":"true"}},` +
+		`{"id":"ga-not-failed","status":"open","metadata":{"molecule_failed":"false"}},` +
+		`{"id":"ga-odd-metadata","status":"open","metadata":"not-an-object"},` +
+		`"not-an-object"]`
+	filtered := filterUnreadyHookCandidates(hookOut, time.Now())
+	if strings.Contains(filtered, "ga-failed-step") {
+		t.Errorf("filterUnreadyHookCandidates kept open molecule_failed step: %s", filtered)
+	}
+	for _, keep := range []string{"ga-healthy", "ga-failed-claimed", "ga-not-failed", "ga-odd-metadata", "not-an-object"} {
+		if !strings.Contains(filtered, keep) {
+			t.Errorf("filterUnreadyHookCandidates dropped %s: %s", keep, filtered)
+		}
+	}
+}
+
+// TestControlReadyJQTwinSkipsMoleculeFailed executes the jq reduce sliced out
+// of the shipped control-ready query and requires the ids the Go merge
+// returns: a failed occurrence is skipped without being marked seen, and only
+// the exact value "true" counts as failed.
+func TestControlReadyJQTwinSkipsMoleculeFailed(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not installed; the control-ready shell query merges with jq")
+	}
+	query := workflowServeControlReadyQuery(config.Agent{Name: config.ControlDispatcherAgentName, Dir: "gascity"})
+	program := controlReadyShellReduceProgram(t, query)
+
+	assigned := []beads.Bead{
+		{ID: "ga-failed-then-healthy", Metadata: map[string]string{
+			beadmeta.MoleculeFailedMetadataKey: "true",
+			beadmeta.InstantiatingMetadataKey:  "",
+		}},
+		{ID: "ga-healthy", Metadata: map[string]string{"gc.kind": "run"}},
+		{ID: "ga-empty", Metadata: map[string]string{beadmeta.MoleculeFailedMetadataKey: ""}},
+		{ID: "ga-false", Metadata: map[string]string{beadmeta.MoleculeFailedMetadataKey: "false"}},
+		{ID: "ga-padded", Metadata: map[string]string{beadmeta.MoleculeFailedMetadataKey: " true "}},
+		{ID: "ga-upper", Metadata: map[string]string{beadmeta.MoleculeFailedMetadataKey: "TRUE"}},
+		{ID: "ga-no-metadata"},
+	}
+	routed := []beads.Bead{
+		{ID: "ga-failed-routed", Metadata: map[string]string{beadmeta.MoleculeFailedMetadataKey: "true"}},
+		{ID: "ga-failed-then-healthy", Metadata: map[string]string{"gc.kind": "now-healthy"}},
+	}
+
+	var stdin bytes.Buffer
+	for _, group := range [][]beads.Bead{assigned, routed} {
+		encoded, err := json.Marshal(group)
+		if err != nil {
+			t.Fatalf("marshal fixture group: %v", err)
+		}
+		stdin.Write(encoded)
+		stdin.WriteByte('\n')
+	}
+	cmd := exec.Command("jq", "-s", program)
+	cmd.Stdin = &stdin
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("jq -s %q: %v\n%s", program, err, out)
+	}
+	var shellMerged []beads.Bead
+	if err := json.Unmarshal(out, &shellMerged); err != nil {
+		t.Fatalf("decode jq output %q: %v", out, err)
+	}
+
+	want := []string{"ga-healthy", "ga-empty", "ga-false", "ga-padded", "ga-upper", "ga-no-metadata", "ga-failed-then-healthy"}
+	goMerged := beadIDs(mergeControlReadyGroups(assigned, routed))
+	if !stringSlicesEqual(goMerged, want) {
+		t.Errorf("mergeControlReadyGroups ids = %#v, want %#v", goMerged, want)
+	}
+	if got := beadIDs(shellMerged); !stringSlicesEqual(got, goMerged) {
+		t.Errorf("shipped jq reduce ids = %#v, Go merge ids = %#v: the two control-ready surfaces disagree", got, goMerged)
+	}
+}
+
+// controlReadyShellReduceProgram slices the jq program out of the generated
+// query as it ships (between `jq -s "` and `" "$tmp"`) and undoes the
+// double-quote escaping workflowServeControlReadyQueryForBeads applies.
+func controlReadyShellReduceProgram(t *testing.T, query string) string {
+	t.Helper()
+	const openMarker, closeMarker = `jq -s "`, `" "$tmp"`
+	start := strings.Index(query, openMarker)
+	if start < 0 {
+		t.Fatalf("generated control-ready query has no jq -s merge:\n%s", query)
+	}
+	rest := query[start+len(openMarker):]
+	end := strings.Index(rest, closeMarker)
+	if end < 0 {
+		t.Fatalf("generated control-ready query's jq program is unterminated:\n%s", query)
+	}
+	program := rest[:end]
+	program = strings.ReplaceAll(program, `\$`, `$`)
+	program = strings.ReplaceAll(program, `\"`, `"`)
+	program = strings.ReplaceAll(program, `\\`, `\`)
+	return program
 }

@@ -649,3 +649,32 @@ func TestDoHookClaimTreatsBdNotClaimableRefusalAsALostClaim(t *testing.T) {
 		})
 	}
 }
+
+// TestPreassignHookContinuationGroupSkipsFailedMoleculeSibling: pre-assignment
+// promises the same answer the hook's serve filter gives, so an open sibling
+// stamped molecule_failed (ga-68bpqu) stays unpinned like a held one.
+func TestPreassignHookContinuationGroupSkipsFailedMoleculeSibling(t *testing.T) {
+	meta := map[string]string{"gc.kind": "workflow", "gc.root_bead_id": "root-1", "gc.continuation_group": "group-a", "gc.run_target": "route-1"}
+	failedMeta := map[string]string{beadmeta.MoleculeFailedMetadataKey: "true"}
+	for k, v := range meta {
+		failedMeta[k] = v
+	}
+	claimed := beads.Bead{ID: "work-1", Status: "in_progress", Metadata: meta}
+	ops := hookClaimOps{
+		ListContinuation: func(context.Context, string, []string, string, string) ([]beads.Bead, error) {
+			return []beads.Bead{
+				{ID: "sib-failed", Status: "open", Metadata: failedMeta},
+				{ID: "sib-healthy", Status: "open", Metadata: meta},
+			}, nil
+		},
+		AssignContinuation: func(context.Context, string, []string, string, string) error { return nil },
+	}
+	opts := hookClaimOptions{Assignee: "worker-1", SessionID: "gcs-1", RouteTargets: []string{"route-1"}}
+	assigned, err := preassignHookContinuationGroup(claimed, opts, ops, ".")
+	if err != nil {
+		t.Fatalf("preassignHookContinuationGroup() error = %v", err)
+	}
+	if want := []string{"sib-healthy"}; !reflect.DeepEqual(assigned, want) {
+		t.Fatalf("assigned = %#v, want %#v (molecule_failed sibling pinned)", assigned, want)
+	}
+}

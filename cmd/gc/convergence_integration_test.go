@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/convergence"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/featureflags"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -1427,6 +1428,301 @@ func TestConvergenceStop_PreservesClosedWispDescendants(t *testing.T) {
 	}
 	if _, ok := pos[stepB.ID]; ok {
 		t.Errorf("close calls %v include already-closed step b %s", store.closed, stepB.ID)
+	}
+}
+
+// TestConvergenceStore_FindByIdempotencyKeySkipsFailedPartialWisp pins the
+// idempotency lookup to live wisps. A pour that aborts partway leaves its root
+// marked molecule_failed with the iteration key already stamped, and every
+// adopt path — the handler's pour-failure fallback, the reconciler's
+// active_wisp repair, the manual-resume retry — asks this lookup whether a
+// wisp for the key exists. Adopting the corpse re-activates every child of a
+// workflow that cannot progress, and those steps are hidden from every hook
+// (ga-68bpqu / #5833), so the loop would wait on a wisp nobody can close.
+// Not found is the answer that sends the handler to waiting_manual and the
+// reconciler to a fresh pour; a live root under the same key — that fresh
+// pour — is still found, on both the parent-scoped path and the full-scan
+// fallback.
+func TestConvergenceStore_FindByIdempotencyKeySkipsFailedPartialWisp(t *testing.T) {
+	store := beads.NewMemStore()
+	adapter := newConvergenceStoreAdapter(store, nil, false)
+	parent, err := store.Create(beads.Bead{Title: "root", Type: "convergence"})
+	if err != nil {
+		t.Fatalf("creating parent: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		key  string
+	}{
+		{name: "parent-scoped lookup", key: convergence.IdempotencyKey(parent.ID, 2)},
+		{name: "full-scan fallback", key: "custom:" + parent.ID + ":2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failed, err := store.Create(beads.Bead{
+				Title: "partial wisp", Type: "task", ParentID: parent.ID,
+				Metadata: map[string]string{
+					"idempotency_key":                  tc.key,
+					beadmeta.MoleculeFailedMetadataKey: "true",
+				},
+			})
+			if err != nil {
+				t.Fatalf("creating failed wisp: %v", err)
+			}
+			if id, found, err := adapter.FindByIdempotencyKey(tc.key); err != nil || found {
+				t.Fatalf("FindByIdempotencyKey(%q) = (%q, %v, %v), want not found: root %s is marked molecule_failed and is not the wisp for its key", tc.key, id, found, err, failed.ID)
+			}
+
+			live, err := store.Create(beads.Bead{
+				Title: "retried wisp", Type: "task", ParentID: parent.ID,
+				Metadata: map[string]string{"idempotency_key": tc.key},
+			})
+			if err != nil {
+				t.Fatalf("creating live wisp: %v", err)
+			}
+			id, found, err := adapter.FindByIdempotencyKey(tc.key)
+			if err != nil {
+				t.Fatalf("FindByIdempotencyKey(%q): %v", tc.key, err)
+			}
+			if !found || id != live.ID {
+				t.Fatalf("FindByIdempotencyKey(%q) = (%q, %v), want the live root %s", tc.key, id, found, live.ID)
+			}
+		})
+	}
+}
+
+// TestConvergenceStore_PourWispPastFailedRootPoursFreshWisp exercises the same
+// exclusion through the pour path: pourWisp's idempotency check adopts an
+// existing root by key, so a pour retried after an abort must NOT adopt the
+// molecule_failed corpse — it pours a fresh root under the same key.
+func TestConvergenceStore_PourWispPastFailedRootPoursFreshWisp(t *testing.T) {
+	dir := t.TempDir()
+	formulaText := `formula = "assigned-flow"
+version = 1
+
+[[steps]]
+id = "work"
+title = "Work"
+assignee = "worker"
+metadata = { "gc.routed_to" = "pool/worker", "gc.execution_routed_to" = "pool/worker" }
+`
+	if err := os.WriteFile(filepath.Join(dir, "assigned-flow.toml"), []byte(formulaText), 0o644); err != nil {
+		t.Fatalf("writing formula: %v", err)
+	}
+
+	store := beads.NewMemStore()
+	adapter := newConvergenceStoreAdapter(store, []string{dir}, false)
+	parent, err := store.Create(beads.Bead{Title: "root", Type: "convergence"})
+	if err != nil {
+		t.Fatalf("creating parent: %v", err)
+	}
+	key := convergence.IdempotencyKey(parent.ID, 1)
+	failed, err := store.Create(beads.Bead{
+		Title: "partial wisp", Type: "task", ParentID: parent.ID,
+		Metadata: map[string]string{
+			"idempotency_key":                  key,
+			beadmeta.MoleculeFailedMetadataKey: "true",
+		},
+	})
+	if err != nil {
+		t.Fatalf("creating failed wisp: %v", err)
+	}
+
+	poured, err := adapter.PourWisp(parent.ID, "assigned-flow", key, nil, "")
+	if err != nil {
+		t.Fatalf("PourWisp: %v", err)
+	}
+	if poured == failed.ID {
+		t.Fatalf("PourWisp returned the molecule_failed root %s, want a fresh pour", poured)
+	}
+	fresh, err := store.Get(poured)
+	if err != nil {
+		t.Fatalf("poured wisp %s should exist: %v", poured, err)
+	}
+	if beadmeta.MoleculeFailed(fresh.Metadata[beadmeta.MoleculeFailedMetadataKey]) {
+		t.Fatalf("poured wisp %s carries molecule_failed", poured)
+	}
+}
+
+// midPourFailFormula is a v1 formula whose pour fails partway: its non-root
+// step routes through an undeclared variable, so the sequential pour stamps the
+// root it already created molecule_failed and returns the error, leaving that
+// root under the iteration key.
+const midPourFailFormula = `formula = "midpour-fail"
+version = 1
+
+[[steps]]
+id = "work"
+title = "Work"
+metadata = { "gc.routed_to" = "{{undeclared_rig}}/worker" }
+`
+
+// setupMidPourFailRuntime returns a convergence runtime whose city scope
+// resolves midPourFailFormula. Graph apply is off for the test, since the
+// sequential pour is the path that leaves a failed root behind.
+func setupMidPourFailRuntime(t *testing.T) (*CityRuntime, *beads.MemStore, *convergenceScope) {
+	t.Helper()
+	prevFlags := featureflags.Snapshot()
+	t.Cleanup(func() { featureflags.Apply(prevFlags) })
+	featureflags.Apply(featureflags.Flags{FormulaV2: prevFlags.FormulaV2, GraphApply: false})
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "midpour-fail.toml"), []byte(midPourFailFormula), 0o644); err != nil {
+		t.Fatalf("writing formula: %v", err)
+	}
+	cr, store := setupConvergenceRuntime(t)
+	scope := cr.newConvergenceScope("", store, cr.cityPath, []string{dir}, false)
+	cr.convScopes[""] = scope
+	return cr, store, scope
+}
+
+// assertHeldAfterMidPourFailure checks a loop whose pour of iteration failed
+// partway on every attempt. The idempotency lookup passes over the failed root
+// the pour leaves, so only the hold bounds the re-pour. The loop must hold in
+// waiting_manual (sling_failure) with exactly one failed root under the
+// iteration's key, and the controller must log the pour's cause exactly once.
+func assertHeldAfterMidPourFailure(t *testing.T, cr *CityRuntime, store beads.Store, scope *convergenceScope, rootID string, iteration int) {
+	t.Helper()
+	key := convergence.IdempotencyKey(rootID, iteration)
+	keyed, err := store.List(beads.ListQuery{
+		Metadata:      map[string]string{"idempotency_key": key},
+		IncludeClosed: true,
+	})
+	if err != nil {
+		t.Fatalf("listing beads under %s: %v", key, err)
+	}
+	failedRoots := 0
+	for _, b := range keyed {
+		if beadmeta.MoleculeFailed(b.Metadata[beadmeta.MoleculeFailedMetadataKey]) {
+			failedRoots++
+		}
+	}
+	if failedRoots != 1 || len(keyed) != 1 {
+		t.Errorf("beads under %s = %d (%d molecule_failed), want exactly 1 failed root: a loop whose pour failed partway poured again", key, len(keyed), failedRoots)
+	}
+
+	meta, err := scope.adapter.GetMetadata(rootID)
+	if err != nil {
+		t.Fatalf("reading loop metadata: %v", err)
+	}
+	if meta[convergence.FieldState] != convergence.StateWaitingManual || meta[convergence.FieldWaitingReason] != convergence.WaitSlingFailure {
+		t.Errorf("state = %q, waiting_reason = %q, want %q and %q", meta[convergence.FieldState], meta[convergence.FieldWaitingReason], convergence.StateWaitingManual, convergence.WaitSlingFailure)
+	}
+	if meta[convergence.FieldActiveWisp] != "" {
+		t.Errorf("active_wisp = %q, want empty", meta[convergence.FieldActiveWisp])
+	}
+
+	stderr := cr.stderr.(*bytes.Buffer).String()
+	if n := strings.Count(stderr, "unresolved variable(s)"); n != 1 {
+		t.Errorf("controller stderr reports the pour's cause %d times, want exactly once:\n%s", n, stderr)
+	}
+	if !strings.Contains(stderr, "holding the loop in waiting_manual (sling_failure)") {
+		t.Errorf("controller stderr does not report the hold:\n%s", stderr)
+	}
+}
+
+// TestConvergenceTrigger_MidPourFailureHoldsForOperator drives a trigger-gated
+// loop through the controller tick with a formula whose pour fails partway.
+// After the first failure the loop holds in waiting_manual (sling_failure),
+// later ticks pour nothing, and the tick logs the cause the held state does
+// not record.
+func TestConvergenceTrigger_MidPourFailureHoldsForOperator(t *testing.T) {
+	cr, store, scope := setupMidPourFailRuntime(t)
+	trigger := filepath.Join(t.TempDir(), "trigger.sh")
+	if err := os.WriteFile(trigger, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("writing trigger condition: %v", err)
+	}
+	root, err := store.Create(beads.Bead{Title: "loop", Type: "convergence", Metadata: map[string]string{
+		convergence.FieldState:            convergence.StateWaitingTrigger,
+		convergence.FieldIteration:        "0",
+		convergence.FieldMaxIterations:    "3",
+		convergence.FieldFormula:          "midpour-fail",
+		convergence.FieldGateMode:         convergence.GateModeManual,
+		convergence.FieldTrigger:          convergence.TriggerEvent,
+		convergence.FieldTriggerCondition: trigger,
+		convergence.FieldCityPath:         t.TempDir(),
+	}})
+	if err != nil {
+		t.Fatalf("creating loop root: %v", err)
+	}
+	if err := scope.adapter.populateIndex(); err != nil {
+		t.Fatalf("populateIndex: %v", err)
+	}
+
+	for tick := 1; tick <= 3; tick++ {
+		cr.convergenceTick(context.Background())
+	}
+
+	assertHeldAfterMidPourFailure(t, cr, store, scope, root.ID, 1)
+}
+
+// TestConvergence_MissingActiveWispMidPourFailureHoldsForOperator covers the
+// reconcile path. An active loop's iteration-2 wisp has been deleted, and the
+// next pour fails partway. The tick reconciles a loop whose active wisp is gone
+// on every pass, so without the hold each pass would leave another failed root
+// under the key. The startup reconcile reaches the same path once; it must log
+// the cause too, because no later tick reconciles the held loop.
+func TestConvergence_MissingActiveWispMidPourFailureHoldsForOperator(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		startup bool
+	}{
+		{name: "tick reconcile"},
+		{name: "startup reconcile", startup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cr, store, scope := setupMidPourFailRuntime(t)
+			root, err := store.Create(beads.Bead{Title: "loop", Type: "convergence", Metadata: map[string]string{
+				convergence.FieldState:         convergence.StateActive,
+				convergence.FieldIteration:     "1",
+				convergence.FieldMaxIterations: "3",
+				convergence.FieldFormula:       "midpour-fail",
+				convergence.FieldGateMode:      convergence.GateModeManual,
+				convergence.FieldCityPath:      t.TempDir(),
+			}})
+			if err != nil {
+				t.Fatalf("creating loop root: %v", err)
+			}
+			done, err := store.Create(beads.Bead{
+				Title: "iteration 1", Type: "task", ParentID: root.ID,
+				Metadata: map[string]string{"idempotency_key": convergence.IdempotencyKey(root.ID, 1)},
+			})
+			if err != nil {
+				t.Fatalf("creating iteration-1 wisp: %v", err)
+			}
+			if err := store.Close(done.ID); err != nil {
+				t.Fatalf("closing iteration-1 wisp: %v", err)
+			}
+			gone, err := store.Create(beads.Bead{
+				Title: "iteration 2", Type: "task", ParentID: root.ID,
+				Metadata: map[string]string{"idempotency_key": convergence.IdempotencyKey(root.ID, 2)},
+			})
+			if err != nil {
+				t.Fatalf("creating iteration-2 wisp: %v", err)
+			}
+			for key, value := range map[string]string{
+				convergence.FieldLastProcessedWisp: done.ID,
+				convergence.FieldActiveWisp:        gone.ID,
+			} {
+				if err := store.SetMetadata(root.ID, key, value); err != nil {
+					t.Fatalf("setting %s: %v", key, err)
+				}
+			}
+			if err := store.Delete(gone.ID); err != nil {
+				t.Fatalf("deleting the active wisp: %v", err)
+			}
+
+			if tc.startup {
+				cr.convergenceStartupReconcile(context.Background())
+			} else if err := scope.adapter.populateIndex(); err != nil {
+				t.Fatalf("populateIndex: %v", err)
+			}
+			for tick := 1; tick <= 3; tick++ {
+				cr.convergenceTick(context.Background())
+			}
+
+			assertHeldAfterMidPourFailure(t, cr, store, scope, root.ID, 2)
+		})
 	}
 }
 

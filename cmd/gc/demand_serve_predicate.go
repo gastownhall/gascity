@@ -10,7 +10,7 @@ package main
 // The controller's demand loop counted any ready, unassigned row whose route
 // normalized to T. The worker's Tier-3 query serves a strictly smaller set: it
 // passes --exclude-type=epic and one --exclude-label per dispatch hold, and it
-// matches the route by EXACT string. So three classes of row were permanent
+// matches the route by EXACT string. So four classes of row were permanent
 // capacity demand that no worker could ever claim:
 //
 //   - a routed EPIC (an unassigned parent has no executable spec — the query
@@ -18,7 +18,9 @@ package main
 //   - a bead parked on hold:mayor / hold:external (parked precisely because the
 //     next actor is not this worker),
 //   - a route stamped with a live slot suffix, "<base>-N", which the demand side
-//     normalizes to <base> and every raw consumer rejects.
+//     normalizes to <base> and every raw consumer rejects,
+//   - an open step of a workflow whose instantiation aborted partway
+//     (molecule_failed): the reader returns it and the hook strips it.
 //
 // Each one spawns a seat, the seat's hook reads empty, it drains, and the
 // controller counts the row again on the next tick. Forever.
@@ -140,7 +142,11 @@ func demandRowServable(b beads.Bead) bool {
 			}
 		}
 	}
-	return true
+	// PARTIAL WORKFLOW: exact (beadmeta.MoleculeFailed). A pour that aborted
+	// partway leaves its v1 steps routed and unfenced; the reader returns them
+	// and the hook strips them (isFailedPartialMoleculeHookCandidate), so no
+	// worker ever holds one and counting it spawns a seat that drains forever.
+	return !beadmeta.MoleculeFailed(b.Metadata[beadmeta.MoleculeFailedMetadataKey])
 }
 
 // demandRowClaimability names whether a trigger row a demand-spawned seat failed
@@ -179,6 +185,11 @@ const (
 	// held assigned work drained correctly; reporting it as a strand is what
 	// accompanied the hold-label wake/drain loop.
 	demandRowHeld demandRowClaimability = "held"
+	// demandRowMoleculeFailed: the row is a step of a workflow whose
+	// instantiation aborted partway (beadmeta.MoleculeFailed). The hook never
+	// serves an open failed row (isFailedPartialMoleculeHookCandidate), so like a
+	// hold this is PROOF of non-claimability read off a fresh bead-local field.
+	demandRowMoleculeFailed demandRowClaimability = "molecule_failed"
 	// demandRowStatusBlocked: bd itself parked the row with status "blocked". A bd
 	// read folds that status to "open" and keeps the raw value in
 	// Bead.SourceStatus, which is how the row is told apart. The status is a
@@ -205,8 +216,9 @@ const (
 )
 
 // classifyDemandRowClaimability answers the claimability question for one row.
-// Deferral and a dispatch hold are checked first: they are the causes that are
-// proof, so a row that is also flagged blocked classifies by the proof.
+// Deferral, a dispatch hold and a failed instantiation are checked first: they
+// are the causes that are proof, so a row that is also flagged blocked
+// classifies by the proof.
 //
 // An ABSENT is_blocked projection is not evidence of unblockedness, and this
 // predicate does not read it as any. bd's `list --json` / `show --json` payloads
@@ -239,6 +251,9 @@ func classifyDemandRowClaimability(b beads.Bead, now time.Time) demandRowClaimab
 	}
 	if beadmeta.HasDispatchHold(b.Labels) {
 		return demandRowHeld
+	}
+	if beadmeta.MoleculeFailed(b.Metadata[beadmeta.MoleculeFailedMetadataKey]) {
+		return demandRowMoleculeFailed
 	}
 	// Ahead of the is_blocked clause: the status is bead-local and fresh, so an
 	// explicit is_blocked=false (or an absent projection) cannot mask it.

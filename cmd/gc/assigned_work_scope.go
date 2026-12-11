@@ -515,3 +515,17 @@ func readyAssignedFlagsForBeads(readyAssigned map[storeScopedBeadKey]bool, beadL
 func assignedOpenWorkHeld(b beads.Bead) bool {
 	return b.Status == "open" && beadmeta.HasDispatchHold(b.Labels)
 }
+
+// assignedOpenWorkUnservable reports whether b is OPEN assigned work the
+// assignee's hook refuses to serve: parked on a dispatch hold
+// (assignedOpenWorkHeld) or a step of a workflow whose instantiation aborted
+// partway (beadmeta.MoleculeFailed, isFailedPartialMoleculeHookCandidate).
+// Wake readiness, keep-awake and the parked-seat check share it, so none of
+// them counts a row the hook would strip. An in_progress row of either kind is
+// a claimed ownership fact and still counts for its owner.
+func assignedOpenWorkUnservable(b beads.Bead) bool {
+	if assignedOpenWorkHeld(b) {
+		return true
+	}
+	return b.Status == "open" && beadmeta.MoleculeFailed(b.Metadata[beadmeta.MoleculeFailedMetadataKey])
+}

@@ -5692,7 +5692,7 @@ func drainStepRootFormulaName(root beads.Bead) string {
 // sessionHasAwakeAssignedWorkForReachableStore reports whether assigned work
 // should keep a session awake: in-progress work always counts, held or not,
 // while open work counts only when it is ready (unblocked, not deferred, and not
-// ready-excluded) and not parked on a dispatch hold (assignedOpenWorkHeld).
+// ready-excluded) and not unservable by the hook (assignedOpenWorkUnservable).
 func sessionHasAwakeAssignedWorkForReachableStore(sw *SeatWork, info sessionpkg.Info) (bool, error) {
 	scope := releaseScope(info, sw.Legs().cfg)
 	if sw == nil || sw.ids == nil {
@@ -5843,7 +5843,7 @@ func firstOpenClaimableAssignedWorkBeadForReachableStore(sw *SeatWork, info sess
 // TestReconcileSessionBeads_DrainAckDepConfirmReadErrorNoFireAndLogsError.
 func openAssignedRowProvablyNonClaimable(store beads.Store, item beads.Bead, now time.Time) (bool, error) {
 	switch classifyDemandRowClaimability(item, now) {
-	case demandRowDeferred, demandRowHeld, demandRowStatusBlocked:
+	case demandRowDeferred, demandRowHeld, demandRowMoleculeFailed, demandRowStatusBlocked:
 		return true, nil
 	case demandRowBlockednessUnproven:
 		return beadHasUnmetPlainBlocksDep(store, item.ID)
@@ -6421,16 +6421,17 @@ func sessionHasReadyAssignedWorkForTier(store beads.Store, assignee string, tier
 	if err != nil {
 		return false, err
 	}
-	// Ready is hold-transparent; the hook is not. Held open work cannot be
-	// served to this session, so it does not keep it awake (assignedOpenWorkHeld,
-	// the same gate desired-state wake demand applies in markReadyAssigned).
-	unheld := items[:0:0]
+	// Ready is hold-transparent and molecule_failed-transparent; the hook is
+	// not. Held or failed open work cannot be served to this session, so it does
+	// not keep it awake (assignedOpenWorkUnservable, the same gate desired-state
+	// wake demand applies in markReadyAssigned).
+	servable := items[:0:0]
 	for _, item := range items {
-		if !assignedOpenWorkHeld(item) {
-			unheld = append(unheld, item)
+		if !assignedOpenWorkUnservable(item) {
+			servable = append(servable, item)
 		}
 	}
-	return wa.HasNonSessionWork(unheld), nil
+	return wa.HasNonSessionWork(servable), nil
 }
 
 func sessionHasOpenAssignedWorkForTier(store beads.Store, assignee, status string, tierMode beads.TierMode, live bool) (bool, error) {

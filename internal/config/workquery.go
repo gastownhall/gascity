@@ -276,6 +276,25 @@ func excludeClaimantsFilterScript(shellVar string) string {
 		`fi; `
 }
 
+// dropFailedMoleculeRowsScript drops, in place, the OPEN rows of the JSON
+// array in shellVar that belong to a workflow whose instantiation aborted
+// partway (moleculeFailedJQ). bd has no negative metadata filter, so this runs
+// after a tier's read and before the tier picks what it serves: the hook never
+// serves such a row (cmd/gc isFailedPartialMoleculeHookCandidate), and a
+// bounded tier that served one would answer with nothing the worker can take
+// and starve the work behind it. An in_progress failed row belongs to its
+// claimant and is kept. Same shape as excludeClaimantsFilterScript: rewritten
+// only when a row was dropped, fail-open on a payload jq cannot parse.
+func dropFailedMoleculeRowsScript(shellVar string) string {
+	pred := `((.status // "") == "open" and ` + moleculeFailedJQ() + `)`
+	filter := `if type == "array" and any(.[]; ` + pred + `) then [.[] | select((` + pred + `) | not)] else empty end`
+	v := `"$` + shellVar + `"`
+	return `if [ -n ` + v + ` ] && [ ` + v + ` != "[]" ]; then ` +
+		`gc_unfailed=$(printf "%s" ` + v + ` | jq -c ` + shellquote.Quote(filter) + ` 2>/dev/null); ` +
+		`[ -n "$gc_unfailed" ] && ` + shellVar + `="$gc_unfailed"; ` +
+		`fi; `
+}
+
 // PoolDemandServeRules names, in Go, exactly what the generated Tier-3
 // pool-demand query will and will not serve a worker for a template.
 //
@@ -524,21 +543,25 @@ func poolDemandFirstRowFunctionScript(topo QueryTopology) string {
 		`r=$(` + routedReadyTierCommand(topo) + `)` + workQueryReadFailure(reader) + `; ` +
 		`gc_routed_window="$r"; ` +
 		excludeClaimantsFilterScript("r") +
+		dropFailedMoleculeRowsScript("r") +
 		// A full window that filtered to nothing may still have allowed work
 		// past it, so re-read the queue unbounded. Only this case pays for it.
 		`if [ "$r" = "[]" ] && [ "$gc_routed_window" != "[]" ] && ` +
 		`[ "$(printf "%s" "$gc_routed_window" | jq length 2>/dev/null)" = "` + strconv.Itoa(RoutedReadyClaimWindow) + `" ]; then ` +
 		`r=$(` + bdReadyPoolDemandShell("--limit=0", topo) + `)` + workQueryReadFailure(reader) + `; ` +
 		excludeClaimantsFilterScript("r") +
+		dropFailedMoleculeRowsScript("r") +
 		`fi; ` +
 		preferExecutablePoolDemandScript() +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit=20", topo) + `)` + workQueryReadFailure(reader) + `; ` +
 		excludeClaimantsFilterScript("legacy_candidates") +
+		dropFailedMoleculeRowsScript("legacy_candidates") +
 		`r=$(printf "%s" "$legacy_candidates" | ` + poolDemandMigrationFilterJQ(1) + ` 2>/dev/null); ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		legacyEphemeralPoolDemandFromSnapshotShell("legacy_ephemeral_candidates", 20, topo) +
 		excludeClaimantsFilterScript("legacy_ephemeral_candidates") +
+		dropFailedMoleculeRowsScript("legacy_ephemeral_candidates") +
 		`r=$(printf "%s" "$legacy_ephemeral_candidates" | jq '.[0:1]' 2>/dev/null); ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`return 1; ` +
@@ -607,7 +630,7 @@ func routedReadyTierCommand(topo QueryTopology) string {
 // TestPoolDemandCountFailsWhenTheEphemeralScanFails) — the same discipline
 // workQueryReadFailure gives the worker-side tiers.
 func poolDemandCountShell(target string, topo QueryTopology) string {
-	countFilter := `(add // []) | unique_by(.id) | map(` + executableWorkflowTopologyJQ() + `) | length`
+	countFilter := `(add // []) | map(select(` + moleculeFailedJQ() + ` | not)) | unique_by(.id) | map(` + executableWorkflowTopologyJQ() + `) | length`
 	script := `target="$1"; ` +
 		`ready_json=$(` + bdReadyPoolDemandShell("--limit 0", topo) + `) || exit $?; ` +
 		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit 0", topo) + `) || exit $?; ` +
@@ -615,6 +638,14 @@ func poolDemandCountShell(target string, topo QueryTopology) string {
 		legacyEphemeralPoolDemandShell(0, topo) +
 		`printf "%s\n%s\n%s\n" "$ready_json" "$legacy_json" "$legacy_ephemeral_json" | ` + shellquote.Join([]string{"jq", "-s", countFilter})
 	return shellquote.Join([]string{"sh", "-c", script, "--", target})
+}
+
+// moleculeFailedJQ renders the jq boolean twin of beadmeta.MoleculeFailed for
+// the row in scope: exact equality with "true" on the molecule_failed key. The
+// count-form drops such rows because the hook never serves them
+// (cmd/gc isFailedPartialMoleculeHookCandidate, demandRowServable).
+func moleculeFailedJQ() string {
+	return `(` + jqMeta(beadmeta.MoleculeFailedMetadataKey) + ` == "true")`
 }
 
 // Match the hook/controller gate even when scale_check runs the shell count
@@ -997,13 +1028,29 @@ func inProgressBlockedByEnrichmentScriptWithServeAction(federated bool, checkHol
 // held head from hiding an unheld assignment for the same identity. On bd-1.0.4
 // the wisp probe behind it (ephemeralAssignedReadyProbeScript) filters the same
 // way.
+//
+// bd cannot exclude a molecule_failed row ahead of the limit, so the head is
+// dropped after the read (dropFailedMoleculeRowsScript); a head that drop
+// empties re-reads the identity's assigned ready set unbounded and keeps the
+// first survivor, the Tier-3 widening pattern applied to this tier.
 func assignedReadyTierCommand(shellVar string, topo QueryTopology) string {
 	reader := readyReaderCommand(topo.FederatedReady)
-	return `r=$(` + reader + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) +
-		` --assignee="$` + shellVar + `"` + excludeLabelArgs(beadmeta.DispatchHoldLabels) +
-		` --json --limit=1)` +
-		workQueryReadFailure(reader) + `; ` +
-		excludeClaimantsFilterScript("r")
+	read := func(limit string) string {
+		return `r=$(` + reader + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) +
+			` --assignee="$` + shellVar + `"` + excludeLabelArgs(beadmeta.DispatchHoldLabels) +
+			` --json --limit=` + limit + `)` +
+			workQueryReadFailure(reader) + `; ` +
+			excludeClaimantsFilterScript("r")
+	}
+	return read("1") +
+		`gc_assigned_head="$r"; ` +
+		dropFailedMoleculeRowsScript("r") +
+		`if [ "$r" = "[]" ] && [ -n "$gc_assigned_head" ] && [ "$gc_assigned_head" != "[]" ]; then ` +
+		read("0") +
+		dropFailedMoleculeRowsScript("r") +
+		`gc_assigned_first=$(printf "%s" "$r" | jq -c 'if type == "array" then .[0:1] else empty end' 2>/dev/null); ` +
+		`[ -n "$gc_assigned_first" ] && r="$gc_assigned_first"; ` +
+		`fi; `
 }
 
 func standardAssignedReadyWorkQueryScript(topo QueryTopology) string {
@@ -1222,6 +1269,7 @@ func assignedGraphWorkflowAnchorReadyFunctionScript(topo QueryTopology) string {
 		`[ -z "$graph_anchor_id" ] && return 1; ` +
 		`r=$(` + readyCommand + `)` + workQueryReadFailure(reader) + `; ` +
 		excludeClaimantsFilterScript("r") +
+		dropFailedMoleculeRowsScript("r") +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`return 1; ` +
 		`}; `

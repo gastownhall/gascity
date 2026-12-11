@@ -167,7 +167,7 @@ func classifyDemandTrigger(triggerID, dir string, opts hookClaimOptions, ops hoo
 		// Deferred: gated by a future defer_until or bd's deferred status, fresh
 		// bead-local fields, so draining past it is correct pull. Held rows are
 		// already benign through demandRowServable above; demandRowHeld lands
-		// here for the same reason.
+		// here for the same reason, as does demandRowMoleculeFailed.
 		return status, events.DemandClaimBenign
 	}
 }

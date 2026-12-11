@@ -592,8 +592,11 @@ const (
 
 	// MoleculeFailedMetadataKey marks the beads of a partially-instantiated
 	// molecule as failed (value "true"). Written by internal/molecule
-	// markFailed on instantiation error paths; read by
-	// dispatch/sling/cmd/gc to skip or close failed roots.
+	// markFailed on instantiation error paths, which clears the
+	// InstantiatingMetadataKey fence in the same batch. Read through
+	// MoleculeFailed by every surface that serves work (the hook filter, the
+	// control-ready scan and its jq twin, continuation pre-assignment); the
+	// re-cook paths in sling, dispatch and cmd/gc close a marked subtree.
 	MoleculeFailedMetadataKey = "molecule_failed"
 
 	// MergeStrategyMetadataKey records the merge strategy chosen for a slung bead.
@@ -630,6 +633,15 @@ func IsKnownMergeStrategy(s string) bool {
 		}
 	}
 	return false
+}
+
+// MoleculeFailed reports whether value, a bead's MoleculeFailedMetadataKey
+// entry, marks the bead as part of a workflow whose instantiation aborted
+// partway. The rule is exact equality with "true", the only value markFailed
+// writes; it is not trimmed or case-folded because its jq twins compare
+// exactly, and a wider Go rule would hide a row the shell still serves.
+func MoleculeFailed(value string) bool {
+	return value == "true"
 }
 
 // OptionMetadataPrefix is the dynamic non-"gc."-prefixed key prefix under
