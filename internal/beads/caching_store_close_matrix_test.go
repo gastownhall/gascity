@@ -763,6 +763,12 @@ func closeMatrixRejections() []closeMatrixRejection {
 				t.Fatalf("UpdateIfAssignment on the snapshot = (%v, %v), want rejected", ok, err)
 			}
 		}},
+		{"UpdateIfMatch", func(t *testing.T, cs *CachingStore, seed Bead) {
+			t.Helper()
+			if err := cs.UpdateIfMatch(seed.ID, seed.Revision, UpdateOpts{Assignee: &empty}); !IsPreconditionFailed(err) {
+				t.Fatalf("UpdateIfMatch at the pre-close revision = %v, want a precondition failure", err)
+			}
+		}},
 	}
 }
 
