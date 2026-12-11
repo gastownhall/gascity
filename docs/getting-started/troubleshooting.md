@@ -852,6 +852,48 @@ has to be in the supervisor's own environment: see
 for setting it there and keeping it across a restart with `GC_SUPERVISOR_ENV`
 and `gc supervisor install`.
 
+## A Rig Is Left Unserved Because Its Bead Store Fails to Initialize
+
+Symptom: the city starts, or `gc reload` or `gc rig add` applies its
+changes, but the supervisor's output or the command's warnings include a line
+like:
+
+```text
+init rig "<rig>" beads: <provider error>; leaving the rig unserved
+```
+
+Cause: the bead store of that one rig could not be initialized. For example,
+its store is unreachable, or the bead provider refused to reinitialize it for
+data safety. One rig's store does not stop the rest of the city. The city's
+own store and every other rig are still served, and agents that do not need
+that rig's beads keep running. Gas City does not rebind the unserved rig's
+store or rewrite its routes, so its existing store stays as it was. Every
+other rig's routes still list the unserved rig's prefix.
+
+A failure of the city's own store is different: it still stops `gc start`
+with `beads lifecycle: init city beads: …`, and `gc reload` reports it failed
+and keeps the old config.
+
+Fix: the rest of the error is the provider's own message. Fix what it names,
+for example bring the rig's store back up. From the rig's directory:
+
+```bash
+bd dolt status
+```
+
+Then run `gc reload`. It retries every unserved rig, even when the config has
+not changed, and reopens its connection to the store of each rig it serves
+again, so the rig's beads are readable without a restart:
+
+```bash
+gc reload
+```
+
+A rig whose store still fails to initialize gets the same warning again. So
+does a rig whose store initializes but does not answer once reopened; its
+warning reads `its store did not reopen: …`. Restarting the city retries every
+unserved rig too.
+
 ## Supervisor Log Written Twice (journald + supervisor.log)
 
 `gc supervisor run` tees its output into `${GC_HOME}/supervisor.log`

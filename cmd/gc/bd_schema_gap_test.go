@@ -569,9 +569,14 @@ func TestStartBeadsLifecycleNamesBdSchemaGapsWhetherOrNotItSucceeds(t *testing.T
 	for _, tc := range []struct {
 		name    string
 		initErr error
+		// breakRoutes makes the rig's .beads a regular file, so writing its
+		// routes fails: a failure in a scope the lifecycle serves is fatal.
+		breakRoutes bool
+		wantErr     bool
 	}{
-		{"lifecycle succeeds", nil},
-		{"lifecycle fails", errors.New("exec beads init: boom")},
+		{name: "lifecycle succeeds"},
+		{name: "a rig is left unserved", initErr: errors.New("exec beads init: boom")},
+		{name: "lifecycle fails", breakRoutes: true, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cityPath, cfg := startBeadsLifecycleFixtureForTest(t, "my-project")
@@ -579,11 +584,16 @@ func TestStartBeadsLifecycleNamesBdSchemaGapsWhetherOrNotItSucceeds(t *testing.T
 			old := startBeadsLifecycleInitRig
 			startBeadsLifecycleInitRig = func(string, string, string) error { return tc.initErr }
 			t.Cleanup(func() { startBeadsLifecycleInitRig = old })
+			if tc.breakRoutes {
+				if err := os.WriteFile(filepath.Join(cfg.Rigs[0].Path, ".beads"), []byte("not a directory"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
 
 			var stderr bytes.Buffer
 			err := startBeadsLifecycle(cityPath, "test-city", cfg, &stderr)
-			if (err != nil) != (tc.initErr != nil) {
-				t.Fatalf("startBeadsLifecycle err = %v, want error %v", err, tc.initErr != nil)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("startBeadsLifecycle err = %v, want error %v", err, tc.wantErr)
 			}
 			if *calls != 1 || !strings.Contains(stderr.String(), "warning: "+notice+"\n") {
 				t.Fatalf("notices asked %d time(s), stderr:\n%s", *calls, stderr.String())
@@ -595,7 +605,8 @@ func TestStartBeadsLifecycleNamesBdSchemaGapsWhetherOrNotItSucceeds(t *testing.T
 // TestStartBeadsLifecycleLeavesARigItCannotServeUnserved pins that a rig whose
 // database the pinned bd could not open because of its schema does not take
 // the city down: the lifecycle says so, leaves that rig unserved, and goes on
-// to the next rig. Any other rig init failure still fails the lifecycle.
+// to the next rig. Any other rig init failure is left unserved the same way
+// (see the plain-init-error sibling below).
 func TestStartBeadsLifecycleLeavesARigItCannotServeUnserved(t *testing.T) {
 	cityPath, cfg := startBeadsLifecycleFixtureForTest(t, "skewed", "healthy")
 	useBdSchemaNoticesForTest(t)
@@ -619,6 +630,36 @@ func TestStartBeadsLifecycleLeavesARigItCannotServeUnserved(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), `init rig "skewed" beads:`) || !strings.Contains(stderr.String(), "leaving the rig unserved until its database is migrated") {
 		t.Fatalf("stderr does not say the skewed rig is left unserved:\n%s", stderr.String())
+	}
+}
+
+// TestStartBeadsLifecycleLeavesARigWithAPlainInitErrorUnserved is the
+// plain-init-error sibling of TestStartBeadsLifecycleLeavesARigItCannotServeUnserved:
+// a rig whose init fails for any reason other than its schema is reported
+// and left unserved, and the lifecycle goes on to the next rig.
+func TestStartBeadsLifecycleLeavesARigWithAPlainInitErrorUnserved(t *testing.T) {
+	cityPath, cfg := startBeadsLifecycleFixtureForTest(t, "unreachable", "healthy")
+	useBdSchemaNoticesForTest(t)
+	var inited []string
+	old := startBeadsLifecycleInitRig
+	startBeadsLifecycleInitRig = func(_ string, dir, _ string) error {
+		inited = append(inited, dir)
+		if dir == cfg.Rigs[0].Path {
+			return errors.New("exec beads init: managed Dolt server unreachable")
+		}
+		return nil
+	}
+	t.Cleanup(func() { startBeadsLifecycleInitRig = old })
+
+	var stderr bytes.Buffer
+	if err := startBeadsLifecycle(cityPath, "test-city", cfg, &stderr); err != nil {
+		t.Fatalf("startBeadsLifecycle: %v", err)
+	}
+	if len(inited) != 2 || inited[1] != cfg.Rigs[1].Path {
+		t.Fatalf("rigs initialized = %v, want both, the healthy one after the unreachable one", inited)
+	}
+	if !strings.Contains(stderr.String(), `init rig "unreachable" beads: exec beads init: managed Dolt server unreachable; leaving the rig unserved`+"\n") {
+		t.Fatalf("stderr does not say the unreachable rig is left unserved:\n%s", stderr.String())
 	}
 }
 

@@ -449,12 +449,19 @@ func doRigAddWithResult(fs fsys.FS, cityPath, rigPath string, includes []string,
 // reloadControllerAfterRigAdd asks the controller to apply the config a rig add
 // just saved and, for a rig whose store init was deferred to the controller on
 // a bd-store city, waits for that store to become accessible. The rig is
-// already saved, so an incomplete reload or a store that is still pending only
-// warns.
+// already saved, so an incomplete reload, a rig the controller left unserved,
+// or a store that is still pending only warns.
 func reloadControllerAfterRigAdd(cityPath, rigPath, name string, deferred bool, stderr io.Writer) {
-	reloadErr := rigReloadControllerConfig(cityPath)
+	reply, reloadErr := rigReloadControllerConfig(cityPath)
 	if errors.Is(reloadErr, errRigReloadIncomplete) {
 		fmt.Fprintf(stderr, "gc rig add: warning: rig %q saved but controller reload did not complete: %v; run gc reload\n", name, reloadErr) //nolint:errcheck // best-effort stderr
+	}
+	// The controller applied the config but could not initialize the rig's
+	// store, and nothing retries it before the next reload, so there is no
+	// store to wait for.
+	if rig, unserved := unservedRigNamed(reply.UnservedRigs, name); unserved {
+		fmt.Fprintf(stderr, "gc rig add: warning: %s (the rig is saved; fix what the error names, then run gc reload)\n", rig.report()) //nolint:errcheck // best-effort stderr
+		return
 	}
 	if reloadErr == nil && deferred && cityUsesBdStoreContract(cityPath) {
 		if waitErr := rigWaitForStoreAccessible(cityPath, rigPath, rigDeferredStoreInitWait); waitErr != nil {
@@ -1206,24 +1213,25 @@ var errRigReloadIncomplete = errors.New("controller reload did not complete")
 // absent controller (no socket, a refused connection, or an unavailable
 // controller) wakes the supervisor as reloadControllerConfig does; any other
 // failed exchange with a running controller reports errRigReloadIncomplete.
-func reloadControllerConfigAndWait(cityPath string) error {
+// The reply is returned only when the controller applied the config.
+func reloadControllerConfigAndWait(cityPath string) (reloadControlReply, error) {
 	if onWorkerSite(cityPath) {
-		return errWorkerSiteNoController
+		return reloadControlReply{}, errWorkerSiteNoController
 	}
 	reply, err := sendReloadControlRequestHook(cityPath, reloadControlRequest{Wait: true, Timeout: "5m"})
 	if err != nil {
 		// No controller listening: wake the supervisor; a later start reads the saved rig.
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, errControllerUnavailable) {
-			return pokeSupervisor()
+			return reloadControlReply{}, pokeSupervisor()
 		}
 		// A controller answered the connection but the exchange failed (timeout,
 		// unresponsive, unparsable reply): the rig is saved but may not be served yet.
-		return fmt.Errorf("%w: %w", errRigReloadIncomplete, err)
+		return reloadControlReply{}, fmt.Errorf("%w: %w", errRigReloadIncomplete, err)
 	}
 	if reply.Outcome != reloadOutcomeApplied && reply.Outcome != reloadOutcomeNoChange {
-		return fmt.Errorf("%w: outcome=%q error=%q message=%q", errRigReloadIncomplete, reply.Outcome, reply.Error, reply.Message)
+		return reloadControlReply{}, fmt.Errorf("%w: outcome=%q error=%q message=%q", errRigReloadIncomplete, reply.Outcome, reply.Error, reply.Message)
 	}
-	return nil
+	return reply, nil
 }
 
 // Direct writes bypass the API's mutateAndPoke path. Reload the running
