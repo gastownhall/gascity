@@ -1314,6 +1314,7 @@ go_test(
         "beads_shared_server_managed_test.go",
         "beads_shared_server_test.go",
         "build_desired_state_blocked_demand_test.go",
+        "build_desired_state_crew_dup_test.go",
         "build_desired_state_deferred_assigned_test.go",
         "build_desired_state_deferred_molecule_test.go",
         "build_desired_state_fresh_blocked_test.go",
