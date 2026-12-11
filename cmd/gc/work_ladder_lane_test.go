@@ -1505,6 +1505,27 @@ func TestWorkLadderBacksOffARefusingSeat(t *testing.T) {
 	}
 }
 
+// A seat whose runtime has no input channel (a subprocess session) refuses
+// every nudge the same way: the ladder backs off and alerts nudge_refused, as
+// for any refusing seat, instead of climbing its rungs toward a recycle.
+func TestWorkLadderBacksOffASeatWithNoInputChannel(t *testing.T) {
+	c := newLadderCity(t)
+	id := c.claim("running as a one-shot subprocess")
+	c.setRow(map[string]string{beadmeta.CurrentClaimBeadIDMetadataKey: id})
+	c.sp.NudgeErrors = map[string]error{ladderSeatName: fmt.Errorf("subprocess: %w", runtime.ErrNudgeUnsupported)}
+	c.run(6*time.Hour, 30*time.Second, nil)
+	calls := c.sp.CountCalls("Nudge", ladderSeatName)
+	if calls > 6*6+2 {
+		t.Fatalf("%d delivery attempts in 6h", calls)
+	}
+	if got, want := escalations(c), refusalAlertsUpTo(calls); len(want) < 4 || fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("escalations %v, want %d nudge_refused for %d refusals", got, len(want), calls)
+	}
+	if e := c.entry(id); e.Attempts != 0 || len(c.posted) != 0 {
+		t.Fatalf("entry %+v, recycles %+v: refusals moved it toward a recycle", e, c.posted)
+	}
+}
+
 // A claim closed between the snapshot and the release's live read is not a
 // release that failed: no work.release_unfinished, and the release clears.
 func TestWorkLadderReleaseOfAClosedClaimIsSilent(t *testing.T) {

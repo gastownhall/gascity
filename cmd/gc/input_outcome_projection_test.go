@@ -59,6 +59,7 @@ var sentinelByName = map[string]error{
 var inputOutcomeExemptions = map[string]string{
 	"FenceMismatchError":    "needs a fenced op; the ops carrier refuses every fenced entry point (ErrInputFenceUnsupported) before any op runs, and an unfenced partial delivery is unconfirmed",
 	"ErrPendingInteraction": "the session layer's translation of ErrNudgeRefusedPendingInteraction, which pending_interaction projects",
+	"ErrNudgeUnsupported":   "a runtime with no input channel (subprocess) answers it directly; no input-outcome word carries it over the exec wire",
 }
 
 // Lane classes and queue answers the projection table names.
@@ -363,8 +364,8 @@ func TestWarmBindNudgeAcksDeliveredUnobserved(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	fake.WaitForIdleErrors["slot-1"] = nil
-	if !nudgeWarmBindSlot(context.Background(), unobservedProvider{fake}, "slot-1", "work-a", "claim work-a") {
-		t.Fatal("nudgeWarmBindSlot = false, want a delivered-but-unobserved nudge counted as delivered")
+	if got := nudgeWarmBindSlot(context.Background(), unobservedProvider{fake}, "slot-1", "work-a", "claim work-a"); got != warmBindNoticeDirect {
+		t.Fatalf("nudgeWarmBindSlot = %v, want a delivered-but-unobserved nudge counted as delivered", got)
 	}
 }
 

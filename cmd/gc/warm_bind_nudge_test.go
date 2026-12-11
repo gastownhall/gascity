@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -219,6 +220,32 @@ func TestDeliverWarmBindClaimNudge_NoMarkerOnDeliveryFailure(t *testing.T) {
 	stored, _ := store.Get("s-1")
 	if got := stored.Metadata[warmBindNudgedForTriggerKey]; got != "" {
 		t.Fatalf("delivery failure: persisted marker = %q, want empty", got)
+	}
+}
+
+// A slot whose runtime has no input channel (a subprocess session) refuses
+// every nudge the same way, so the binding is given up on after one attempt:
+// the marker is stamped and a later tick neither nudges nor logs again.
+func TestDeliverWarmBindClaimNudge_GivesUpOnceOnAnUnsupportedNudge(t *testing.T) {
+	logs := captureStdLog(t)
+	sp := runtime.NewFake()
+	session := warmBindPoolSession()
+	sp.NudgeErrors = map[string]error{"worker-1": fmt.Errorf("subprocess %q: %w", "worker-1", runtime.ErrNudgeUnsupported)}
+	store := beads.NewMemStoreFrom(0, []beads.Bead{*session}, nil)
+
+	for range 2 {
+		deliverWarmBindClaimNudge(context.Background(), sp, store, nil, session, warmClaimText, alwaysUnclaimed)
+	}
+
+	if n, _ := countNudges(sp); n != 1 {
+		t.Fatalf("got %d nudges over two ticks, want 1: a runtime with no input channel is not retried", n)
+	}
+	stored, _ := store.Get("s-1")
+	if got := stored.Metadata[warmBindNudgedForTriggerKey]; got != "w-1" {
+		t.Fatalf("persisted marker = %q, want w-1: the binding is given up on", got)
+	}
+	if got := strings.Count(logs.String(), "gave up on the claim notice for worker-1"); got != 1 {
+		t.Fatalf("give-up logged %d times, want once; log:\n%s", got, logs.String())
 	}
 }
 

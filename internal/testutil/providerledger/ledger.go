@@ -126,6 +126,9 @@ type ProofRef struct {
 // hide a skip behind it.
 type ProofOptions struct {
 	DuplicateStartReconnects bool
+	// NudgeUnsupported marks a provider with no input channel, whose proof
+	// holds its nudges to runtime.ErrNudgeUnsupported instead of a delivery.
+	NudgeUnsupported bool
 }
 
 // Waiver is a temporary, owned exception to an applicable contract.
@@ -186,18 +189,20 @@ func Catalog() []Entry {
 		),
 		builtin(
 			"subprocess", "exact:subprocess", nil,
-			provedRuntime(
+			provedRuntimeWithOptions(
 				repoSymbol("internal/runtime/subprocess", "NewSeamBacked"),
 				"internal/runtime/subprocess/seam_conformance_test.go",
 				"TestSubprocessDefaultDirSeamConformance",
+				ProofOptions{NudgeUnsupported: true},
 				SymbolRef{ImportPath: "fmt", Name: "Sprintf"},
 				SymbolRef{ImportPath: "os", Name: "Getpid"},
 				SymbolRef{ImportPath: "sync/atomic", Name: "AddInt64"},
 			),
-			provedRuntime(
+			provedRuntimeWithOptions(
 				repoSymbol("internal/runtime/subprocess", "NewSeamBackedWithDir"),
 				"internal/runtime/subprocess/seam_conformance_test.go",
 				"TestSubprocessSeamConformance",
+				ProofOptions{NudgeUnsupported: true},
 				SymbolRef{ImportPath: "fmt", Name: "Sprintf"},
 				repoSymbol("internal/testutil", "ShortTempDir"),
 				SymbolRef{ImportPath: "sync/atomic", Name: "AddInt64"},

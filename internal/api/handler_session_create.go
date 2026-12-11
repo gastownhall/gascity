@@ -15,6 +15,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/reconcilekey"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/worker"
 )
@@ -418,6 +419,17 @@ func (s *Server) createProviderSession(w http.ResponseWriter, r *http.Request, s
 	if msg := strings.TrimSpace(body.Message); msg != "" {
 		if sendErr := s.deliverInitialMessage(r.Context(), store, info.ID, msg); sendErr != nil {
 			log.Printf("session %s: initial message delivery failed: %v", info.ID, sendErr)
+			if errors.Is(sendErr, runtime.ErrNudgeUnsupported) {
+				status := http.StatusUnprocessableEntity
+				detail := fmt.Sprintf("%s: session %s was created, but its initial message was not delivered: %v",
+					messageDeliveryUnsupportedCode, info.ID, sendErr)
+				// The key keeps this answer, so a retry names the same session
+				// instead of creating another.
+				s.idem.storeResponse(idemKey, bodyHash, status,
+					problemDetails{Title: http.StatusText(status), Status: status, Detail: detail})
+				writeError(w, status, "", detail)
+				return
+			}
 			rollbackErr := s.rollbackCreatedSession(store, info.ID)
 			s.idem.unreserve(idemKey)
 			if rollbackErr != nil {

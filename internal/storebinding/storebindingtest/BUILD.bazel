@@ -23,6 +23,7 @@ go_library(
         "//internal/mail/mailtest",
         "//internal/nudgequeue",
         "//internal/orders",
+        "//internal/runtime",
         "//internal/session",
         "//internal/storebinding",
     ],

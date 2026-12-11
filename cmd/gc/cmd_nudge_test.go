@@ -6288,6 +6288,16 @@ func TestFailedQueuedNudge_DeadLettersFenceMismatch(t *testing.T) {
 	}
 }
 
+func TestFailedQueuedNudge_DeadLettersUnsupportedNudge(t *testing.T) {
+	item := newQueuedNudge("worker", "claim your work", time.Now())
+
+	updated, dead := failedQueuedNudge(item, fmt.Errorf("delivering: %w", runtime.ErrNudgeUnsupported), time.Now())
+	if !dead || updated.DeadAt.IsZero() || updated.Attempts != 1 {
+		t.Fatalf("dead=%t DeadAt=%v attempts=%d, want dead-lettered on the first failure: a runtime with no input channel never takes it",
+			dead, updated.DeadAt, updated.Attempts)
+	}
+}
+
 func TestNudgeTargetPollerKeyFallbackOrder(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -8720,6 +8730,58 @@ func TestTryDeliverQueuedNudgesByPollerKeepsNudgeQueuedBehindPermissionPrompt(t 
 	// pick the nudge up again at once.
 	if !pending[0].DeliverAfter.After(time.Now()) {
 		t.Fatalf("deliver after = %v, want a later pass while the prompt waits for an answer", pending[0].DeliverAfter)
+	}
+}
+
+// TestTryDeliverQueuedNudgesByPollerDeadLettersAnUnsupportedNudgeAtOnce pins
+// that a nudge to a runtime with no input channel (a subprocess session) is
+// dead-lettered on its first failure, its reason kept, instead of retried
+// until the attempt ceiling: every retry would be refused the same way.
+func TestTryDeliverQueuedNudgesByPollerDeadLettersAnUnsupportedNudgeAtOnce(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	if err := enqueueQueuedNudge(dir, newQueuedNudge("worker", "review the deploy logs", time.Now().Add(-1*time.Minute))); err != nil {
+		t.Fatalf("enqueueQueuedNudge: %v", err)
+	}
+	store := openNudgeBeadStore(dir)
+	fake := runtime.NewFake()
+	mgr := newSessionManagerWithConfig(dir, store, fake, nil)
+	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "worker", Title: "Worker", Command: "codex", WorkDir: dir, Provider: "codex", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{WorkDir: dir}, ExtraMeta: map[string]string{"session_origin": "manual"}})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := mgr.Start(context.Background(), testOperatorIn(t, dir), info.ID, "", runtime.Config{WorkDir: dir}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	idleSince := time.Now().Add(-10 * time.Second)
+	fake.Activity = map[string]time.Time{info.SessionName: idleSince}
+	fake.NudgeErrors = map[string]error{info.SessionName: fmt.Errorf("subprocess %q: %w", info.SessionName, runtime.ErrNudgeUnsupported)}
+
+	target := nudgeTarget{
+		cityPath:    dir,
+		agent:       config.Agent{Name: "worker"},
+		sessionID:   info.ID,
+		resolved:    &config.ResolvedProvider{Name: "codex"},
+		sessionName: info.SessionName,
+	}
+	obs := worker.LiveObservation{Running: true, Alive: true, LastActivity: &idleSince}
+
+	delivered, err := tryDeliverQueuedNudgesByPoller(target, store, store, fake, 3*time.Second, obs)
+	if err != nil {
+		t.Fatalf("tryDeliverQueuedNudgesByPoller: %v", err)
+	}
+	if delivered {
+		t.Fatal("delivered = true, want false: a subprocess session takes no nudge")
+	}
+	pending, inFlight, dead, err := listQueuedNudges(dir, "worker", time.Now())
+	if err != nil {
+		t.Fatalf("listQueuedNudges: %v", err)
+	}
+	if len(pending) != 0 || len(inFlight) != 0 || len(dead) != 1 {
+		t.Fatalf("pending=%d inFlight=%d dead=%d, want the nudge dead-lettered on its first failure", len(pending), len(inFlight), len(dead))
+	}
+	if dead[0].Attempts != 1 || !strings.Contains(dead[0].LastError, runtime.ErrNudgeUnsupported.Error()) {
+		t.Fatalf("dead letter attempts=%d last error=%q, want 1 attempt and the unsupported reason", dead[0].Attempts, dead[0].LastError)
 	}
 }
 

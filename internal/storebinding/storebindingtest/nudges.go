@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/nudgequeue"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/storebinding"
 )
 
@@ -349,6 +350,31 @@ func RunNudgeFrontDoorTests(r Runner, suite NudgesSuite) {
 		}
 		if containsID(nudgeIDs(claimed), "n-fenced") {
 			r.Fatalf("ClaimDue = %v, want a fence-mismatched nudge never redelivered", nudgeIDs(claimed))
+		}
+	})
+
+	r.Run("RecordFailureDeadLettersAnUnsupportedNudgeImmediately", func(r Runner) {
+		queue := mustQueue(r, suite)
+		now := time.Now().UTC()
+		if err := queue.Enqueue(nudgeItem("n-no-input", "", now)); err != nil {
+			r.Fatalf("Enqueue: %v", err)
+		}
+		// A runtime with no input channel refuses every redelivery the same
+		// way, so a retry only delays the dead letter.
+		cause := fmt.Errorf("delivering to a subprocess session: %w", runtime.ErrNudgeUnsupported)
+		reported, err := queue.RecordFailure([]string{"n-no-input"}, cause, now)
+		if err != nil {
+			r.Fatalf("RecordFailure: %v", err)
+		}
+		if ids := nudgeIDs(reported); !containsID(ids, "n-no-input") {
+			r.Fatalf("the first RecordFailure on an unsupported nudge reported %v, want the nudge dead-lettered at once", ids)
+		}
+		claimed, err := queue.ClaimDue(storebinding.ClaimTarget{QueueKeys: []string{ConformanceNudgeAgent}}, now.Add(time.Hour))
+		if err != nil {
+			r.Fatalf("ClaimDue after the dead letter: %v", err)
+		}
+		if containsID(nudgeIDs(claimed), "n-no-input") {
+			r.Fatalf("ClaimDue = %v, want an unsupported nudge never redelivered", nudgeIDs(claimed))
 		}
 	})
 
