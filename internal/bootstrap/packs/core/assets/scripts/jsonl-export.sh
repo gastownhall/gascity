@@ -356,6 +356,85 @@ has_pending_archive_push() {
     [ "$(read_state_json | jq -r '.pending_archive_push // false')" = "true" ]
 }
 
+# Scope export tracking. gc doctor's jsonl-archive check reads the state's
+# scope_exports record to tell a scope that keeps failing to export, while
+# runs continue, from one that exports with no changes:
+#
+#   "scope_exports": {
+#     "last_run_at": "<UTC RFC3339>",
+#     "scopes": {
+#       "city":    {"last_export_at": "<UTC RFC3339>"},
+#       "rig:new": {"tracked_since": "<UTC RFC3339>"}
+#     }
+#   }
+#
+# last_export_at is the run time of the scope's last export that reached the
+# archive; tracked_since is when a scope that has never exported was first seen
+# failing. The scope loop sorts each scope it visits into one of three lists
+# (newline-separated labels):
+#   SCOPE_EXPORTED  exported this run (unchanged data included)
+#   SCOPE_FAILED    unreachable or export failed: keeps its entry, or starts
+#                   tracking when it has none, and never gains a success
+#   SCOPE_DROPPED   not a bd store, a bd store without SQL, or a database an
+#                   earlier scope already exported: nothing of its own to track
+# Planned scopes the loop never reached (a HALT stops it) keep their entries
+# unchanged. When the rig list was read, entries for scopes no longer planned
+# (removed or suspended rigs) are pruned; when it was not, they are kept.
+SCOPE_RUN_AT=""
+SCOPE_PLANNED=""
+SCOPE_RIGS_ENUMERATED=0
+SCOPE_EXPORTED=""
+SCOPE_FAILED=""
+SCOPE_DROPPED=""
+
+# scope_list_add <list> <label> prints list with label appended. The
+# separator leads, because command substitution strips trailing newlines.
+scope_list_add() {
+    printf '%s\n%s' "$1" "$2"
+}
+
+# record_scope_exports folds this run's scope results into scope_exports.
+# Called only once the run's exports are in the archive (committed, or
+# unchanged from HEAD), so a failed staging or commit records no export. Only
+# an absent scope_exports key starts a new record: a present value that is not
+# the expected shape, null and false included, is reported and left untouched
+# rather than silently replaced. Returns 1, after saying why on stderr, when
+# the state cannot be updated.
+record_scope_exports() {
+    local updated
+
+    if ! updated=$(read_state_json | jq -c \
+        --arg now "$SCOPE_RUN_AT" \
+        --arg planned "$SCOPE_PLANNED" \
+        --arg rigs_enumerated "$SCOPE_RIGS_ENUMERATED" \
+        --arg exported "$SCOPE_EXPORTED" \
+        --arg failed "$SCOPE_FAILED" \
+        --arg dropped "$SCOPE_DROPPED" '
+        def labels: split("\n") | map(select(length > 0));
+        ($planned | labels) as $planned
+        | (if has("scope_exports") then .scope_exports else {"scopes": {}} end) as $prev
+        | if ($prev | type) != "object" or ($prev.scopes | type) != "object" then
+            error("scope_exports must be an object whose scopes is an object")
+          else . end
+        | ($prev.scopes
+            | if $rigs_enumerated == "1" then
+                with_entries(select(.key as $k | any($planned[]; . == $k)))
+              else . end
+            | reduce ($dropped | labels)[] as $l (.; del(.[$l]))
+            | reduce ($failed | labels)[] as $l (.; if has($l) then . else .[$l] = {"tracked_since": $now} end)
+            | reduce ($exported | labels)[] as $l (.; .[$l] = {"last_export_at": $now})
+          ) as $scopes
+        | .scope_exports = ($prev + {"last_run_at": $now, "scopes": $scopes})
+    '); then
+        echo "jsonl-export: recording scope export results failed; scope_exports left unchanged" >&2
+        return 1
+    fi
+    if ! write_state_json "$updated"; then
+        echo "jsonl-export: writing scope export results failed" >&2
+        return 1
+    fi
+}
+
 refresh_archive_remote_branch() {
     git -c maintenance.auto=false -c gc.auto=0 fetch origin "$ARCHIVE_BRANCH" -q 2>/dev/null
 }
@@ -1212,12 +1291,16 @@ export_scope() {
 }
 
 # Every scope is visited through bd: the city first, then each rig.
+SCOPE_RUN_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 SCOPE_SPECS="city"
+SCOPE_PLANNED=$(scope_list_add "" "city")
 if RIG_NAMES=$(core_rig_names); then
+    SCOPE_RIGS_ENUMERATED=1
     while IFS= read -r rig_name; do
         [ -n "$rig_name" ] || continue
         SCOPE_SPECS="$SCOPE_SPECS
 rig $rig_name"
+        SCOPE_PLANNED=$(scope_list_add "$SCOPE_PLANNED" "rig:$rig_name")
     done <<< "$RIG_NAMES"
 else
     echo "jsonl-export: gc rig list failed; exporting the city scope only" >&2
@@ -1234,6 +1317,7 @@ while IFS= read -r SCOPE_SPEC; do
         if [ "$SCOPE_NOT_BD" -eq 1 ]; then
             echo "jsonl-export: $SCOPE_LABEL is not a bd bead store; nothing to export there"
             order_outcome_scope_skipped "$SCOPE_LABEL" "not a bd bead store"
+            SCOPE_DROPPED=$(scope_list_add "$SCOPE_DROPPED" "$SCOPE_LABEL")
             continue
         fi
         if [ "$SCOPE_SQL_UNSUPPORTED" -eq 1 ]; then
@@ -1241,12 +1325,14 @@ while IFS= read -r SCOPE_SPEC; do
             TOTAL_DBS=$((TOTAL_DBS + 1))
             record_not_archived_scope "$SCOPE_LABEL"
             order_outcome_scope_skipped "$SCOPE_LABEL" "bead store serves no SQL (bd embedded mode)"
+            SCOPE_DROPPED=$(scope_list_add "$SCOPE_DROPPED" "$SCOPE_LABEL")
             continue
         fi
         echo "jsonl-export: $SCOPE_LABEL unreachable through gc bd: $SCOPE_LAST_ERROR" >&2
         TOTAL_DBS=$((TOTAL_DBS + 1))
         record_failed_db "$SCOPE_LABEL"
         order_outcome_scope_skipped "$SCOPE_LABEL" "bead store unreachable"
+        SCOPE_FAILED=$(scope_list_add "$SCOPE_FAILED" "$SCOPE_LABEL")
         continue
     fi
     case "
@@ -1255,6 +1341,8 @@ $VISITED_DBS
         *"
 $SCOPE_DB
 "*)
+            # The first scope on this database owns its result.
+            SCOPE_DROPPED=$(scope_list_add "$SCOPE_DROPPED" "$SCOPE_LABEL")
             continue
             ;;
     esac
@@ -1266,6 +1354,7 @@ $SCOPE_DB
     if ! export_scope; then
         record_failed_db "$DB"
         order_outcome_scope_skipped "$SCOPE_LABEL" "export failed"
+        SCOPE_FAILED=$(scope_list_add "$SCOPE_FAILED" "$SCOPE_LABEL")
         continue
     fi
 
@@ -1275,6 +1364,7 @@ $SCOPE_DB
     TOTAL_EXPORTED=$((TOTAL_EXPORTED + CURRENT_COUNT))
 
     STAGE_PATHS+=("$DB" "$DB.jsonl")
+    SCOPE_EXPORTED=$(scope_list_add "$SCOPE_EXPORTED" "$SCOPE_LABEL")
 
     # Step 3: Spike detection — compare record counts against previous commit.
     PREV_COUNT=0
@@ -1336,6 +1426,10 @@ if [ "$HALTED" -eq 1 ]; then
         }
         set_pending_archive_push
     fi
+    # The HALT baseline holds every scope exported before the spike. A
+    # recording failure is reported on stderr and leaves the record stale for
+    # gc doctor to see; it does not hold back the alert or maintenance.
+    record_scope_exports || true
     set_pending_spike_alert "$HALT_DB" "$HALT_PREV_COUNT" "$HALT_CURRENT_COUNT" "$HALT_DELTA" "$SPIKE_THRESHOLD"
     if send_spike_alert "$HALT_DB" "$HALT_PREV_COUNT" "$HALT_CURRENT_COUNT" "$HALT_DELTA" "$SPIKE_THRESHOLD"; then
         clear_pending_spike_alert "$HALT_DB"
@@ -1351,6 +1445,8 @@ if [ "$HALTED" -eq 1 ]; then
 fi
 
 if git diff --cached --quiet 2>/dev/null; then
+    # Nothing staged: every exported scope matches the archive's HEAD.
+    record_scope_exports || true
     if has_pending_archive_push || archive_has_local_only_commits; then
         if should_attempt_push; then
             PUSH_STATUS="ok"
@@ -1391,6 +1487,9 @@ commit_archive_snapshot \
     exit 1
 }
 set_pending_archive_push
+# Before the push: a push or maintenance failure does not unarchive the
+# committed snapshot.
+record_scope_exports || true
 
 if should_attempt_push; then
     PUSH_STATUS="ok"
