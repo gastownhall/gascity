@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -2168,6 +2169,45 @@ func TestExecutionBackstopProgressNeverUnwindsAnEscalationLatch(t *testing.T) {
 	}
 }
 
+// TestExecutionBackstopRetriesALostDrainDespiteProgress (AC-5): the latch's
+// age bounds only the retry of a drain that was lost, never the escalation. A
+// seat escalated for this incarnation, whose activity then lands the span past
+// its last nudge and whose drain was lost, is escalated again once its latch
+// outlives executionStalledLatchRetryAfter, however long after: its count
+// does not restart and no nudge goes out past the cap.
+func TestExecutionBackstopRetriesALostDrainDespiteProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		past time.Duration // the pass, past the end of the latch's retry window
+	}{
+		{name: "the pass the latch's window ends", past: 0},
+		{name: "an hour after the latch's window ended", past: time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newExecutionBackstopFixture(t)
+			f.setInstanceToken(t, "incarnation-1")
+			driveToEscalation(t, f)
+			latchedAt := f.now
+			f.workUntil(t, f.lastNudgeAt(t).Add(executionProgressReset+time.Minute))
+
+			f.now = latchedAt.Add(executionStalledLatchRetryAfter + tc.past)
+			f.tick(t)
+
+			if f.resetLines() != 0 || f.nudgeCount() != idleClaimNudgeMaxAttempts {
+				t.Fatalf("reset lines %d, nudges %d; want no reset and no nudge past the cap; stdout=%s",
+					f.resetLines(), f.nudgeCount(), f.stdout.String())
+			}
+			if len(f.drained) != 2 || f.stalledEvents() != 2 {
+				t.Fatalf("drains %v, step_stalled %d; want the lost drain requested again; stdout=%s",
+					f.drained, f.stalledEvents(), f.stdout.String())
+			}
+			if got := f.sessionMeta(t, executionClaimNudgeCountKey); got != fmt.Sprint(idleClaimNudgeMaxAttempts) {
+				t.Fatalf("marker count = %q, want the spent budget kept", got)
+			}
+		})
+	}
+}
+
 // TestExecutionBackstopGivesAStartedSeatAFreshBudgetAfterProgress (AC-6): a
 // started seat held as executing, its nudges spent, that works the span past
 // its last nudge and then goes quiet gets a fresh budget of held-claim
@@ -2284,5 +2324,57 @@ func TestExecutionBackstopRetriesAResetWhoseWriteFailed(t *testing.T) {
 	if f.resetLines() != 1 || f.nudgeCount() != idleClaimNudgeMaxAttempts+1 || len(f.drained) != 0 {
 		t.Fatalf("once the write lands: reset lines %d, nudges %d, drains %v; want one reset and nudge 1 of a fresh budget; stdout=%s",
 			f.resetLines(), f.nudgeCount(), f.drained, f.stdout.String())
+	}
+}
+
+// TestExecutionBackstopReportsTheAttemptsSinceTheCountLastStarted: an
+// unstarted seat whose count restarted after progress, and which then spends
+// its fresh budget unanswered, is drained once. The drain line and the
+// execution.step_stalled payload count the nudges since the count last
+// started, not every nudge the claim was sent.
+func TestExecutionBackstopReportsTheAttemptsSinceTheCountLastStarted(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	driveToLastNudge(t, f)
+	act := f.lastNudgeAt(t).Add(executionProgressReset)
+	f.workUntil(t, act)
+	for end := act.Add(30 * time.Minute); f.now.Before(end); f.now = f.now.Add(time.Minute) {
+		f.tick(t)
+	}
+
+	if f.resetLines() != 1 || f.nudgeCount() != 2*idleClaimNudgeMaxAttempts {
+		t.Fatalf("reset lines %d, nudges %d; want one reset and two budgets of %d nudges; stdout=%s",
+			f.resetLines(), f.nudgeCount(), idleClaimNudgeMaxAttempts, f.stdout.String())
+	}
+	var stalled []events.ExecutionStepStalledPayload
+	for _, e := range f.rec.Events {
+		if e.Type != events.ExecutionStepStalled {
+			continue
+		}
+		var payload events.ExecutionStepStalledPayload
+		if err := json.Unmarshal(e.Payload, &payload); err != nil {
+			t.Fatalf("decoding the %s payload: %v", e.Type, err)
+		}
+		stalled = append(stalled, payload)
+	}
+	if len(f.drained) != 1 || len(stalled) != 1 || stalled[0].Attempts != idleClaimNudgeMaxAttempts {
+		t.Fatalf("drains %v, step_stalled payloads %+v; want one escalation reporting the %d attempts since the restart",
+			f.drained, stalled, idleClaimNudgeMaxAttempts)
+	}
+	line := fmt.Sprintf("execution-claim-nudge: %s still holds %s unexecuted after %d/%d nudge attempts since the nudge count last started; draining (%s)\n",
+		f.sessName, f.work.ID, idleClaimNudgeMaxAttempts, idleClaimNudgeMaxAttempts, executionStalledDrainReason)
+	if !strings.Contains(f.stdout.String(), line) {
+		t.Fatalf("drain line %q missing; stdout=%s", line, f.stdout.String())
+	}
+}
+
+// TestExecutionProgressResetOutlastsANudgeCycle: the reset span outlasts a
+// nudge's backoff plus the grace (executionProgressReset), so a seat that only
+// answers briefly is re-nudged, which moves its last nudge, before its
+// activity can span it. A ladder policy that shortened ProgressReset below
+// that would let such a seat restart its count forever on the rollback path.
+func TestExecutionProgressResetOutlastsANudgeCycle(t *testing.T) {
+	cycle := idleClaimNudgeBackoff + idleClaimNudgeGrace
+	if executionProgressReset <= cycle {
+		t.Fatalf("executionProgressReset = %v, want more than idleClaimNudgeBackoff + idleClaimNudgeGrace = %v", executionProgressReset, cycle)
 	}
 }
