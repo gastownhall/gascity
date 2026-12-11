@@ -216,7 +216,14 @@ func isRetryableManagedDoltLifecycleError(err error) bool {
 // built after it. Config reload must run startBeadsLifecycleForReload instead,
 // which holds the city to that record. Rigs must have absolute paths before
 // calling (resolve relative paths first).
-func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer) error {
+func startBeadsLifecycle(cityPath, cityName string, cfg *config.City, stderr io.Writer) error {
+	// The reload gate's snapshot describes this run: drop any stale record
+	// first, and capture the inputs under the identity the runtime built
+	// after the lifecycle will apply, so boot and reload project the same
+	// city name into derived values.
+	clearBeadsReloadLifecycleRecord(cityPath)
+	applyRuntimeCityIdentity(cfg, cityName)
+	inputs, inputsErr := captureBeadsLifecycleInputs(cityPath, cfg)
 	err := startBeadsLifecycleResolvingCityDatabase(cityPath, cfg, stderr, nil)
 	// Init migrates only a database it is bootstrapping. Name every other
 	// one whose schema differs from the linked beads library's, with the
@@ -228,6 +235,12 @@ func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer)
 	}
 	// The binding boot leaves behind is the one every reload must keep.
 	recordBootCityStore(cityPath)
+	// Retain the inputs only when they resolved: a boot that ran without a
+	// readable input set simply leaves no snapshot, and the first reload
+	// re-runs the lifecycle.
+	if inputsErr == nil {
+		recordBeadsReloadLifecycleInputs(cityPath, inputs)
+	}
 	return nil
 }
 
@@ -1964,6 +1977,9 @@ func ensureBeadsProvider(cityPath string) error {
 // readers the city itself spawns (#6857), and then stops the store even if a
 // poller could not be stopped.
 func shutdownBeadsProvider(cityPath string) error {
+	// The reload gate's snapshot describes stores this process's lifecycle
+	// left running; teardown voids it.
+	clearBeadsReloadLifecycleRecord(cityPath)
 	pollersErr := stopCityNudgePollers(cityPath)
 	storeErr := stopBeadsProviderBackend(cityPath)
 	if pollersErr == nil {

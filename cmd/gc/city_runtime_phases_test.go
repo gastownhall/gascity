@@ -373,7 +373,9 @@ func runFixtureTickCtx(ctx context.Context, cr *CityRuntime, trigger string) {
 // phase reordered, dropped, duplicated or changed in what it reads or writes
 // fails here, and so does a moved beadReconcileTick helper
 // (runDetachedHandoffOrphansDelta, runNudgeDispatchTick) no longer called, or
-// a read-only phase body (the extmsg reapers) gutted under its record.
+// a read-only phase body (the extmsg reapers) gutted under its record. The
+// soft reload's leading beads_lifecycle record is the reload gate's decision
+// (#8848), which the split predates.
 func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -389,6 +391,7 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 			withLane:   true,
 			trigger:    "reload",
 			wantOps: []string{
+				"beads_lifecycle beads_lifecycle",
 				"controller.tick.phase managed_dolt_preflight",
 				"controller.tick.phase wake_orders_lane",
 				"controller.tick.phase runtime_inventory_lane",
