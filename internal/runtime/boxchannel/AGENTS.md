@@ -25,9 +25,15 @@ The box agent reads its inputs from two mounted directories. These file names
 are the contract the pod backend fills; change them only with that backend.
 
 - Secret directory (`/var/run/gc-box/secret`): `settings.json`, `endpoint` (a
-  `wss://` URL), `launch_key` (64 hex characters), and either `tls_pin` (64 hex
-  characters, the SHA-256 of the hub key's SubjectPublicKeyInfo: pinned mode) or
-  an optional `ca.crt` (system trust mode).
+  `wss://` URL), `launch_key` (64 hex characters), `tls_mode` (exactly `pinned`
+  or `system`), and the trust material that mode requires. Pinned mode needs a
+  well-formed `tls_pin` (64 hex characters, the SHA-256 of the hub key's
+  SubjectPublicKeyInfo) and refuses `ca.crt`. System mode refuses `tls_pin` and
+  accepts an optional `ca.crt`, which REPLACES the system roots; absent, the host
+  roots apply. A missing, empty or unknown `tls_mode` and every other
+  combination is refused before the child starts, with an error that names the
+  file and never its contents. Nothing is inferred from which files exist, and
+  there is no fallback for an older Secret shape.
 - Pod info directory (`/var/run/gc-box/podinfo`): `session`, `launch_id`,
   `pod_name`, `pod_uid`.
 

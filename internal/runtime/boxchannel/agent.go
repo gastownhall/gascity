@@ -28,14 +28,16 @@ const (
 const boxVersion = "p2"
 
 // Files read by the box. Secret directory: settings.json (typed settings),
-// endpoint (wss:// URL), launch_key (64 hex characters), and either tls_pin
-// (64 hex characters, SHA-256 of the hub key's SubjectPublicKeyInfo) for pinned
-// trust or an optional ca.crt for system-chain trust. Downward API directory:
-// session, launch_id, pod_name, pod_uid.
+// endpoint (wss:// URL), launch_key (64 hex characters), tls_mode ("pinned" or
+// "system"), and the trust material that mode requires: tls_pin (64 hex
+// characters, SHA-256 of the hub key's SubjectPublicKeyInfo) for pinned trust,
+// or an optional ca.crt for system-chain trust that replaces the system roots.
+// Downward API directory: session, launch_id, pod_name, pod_uid.
 const (
 	fileSettings  = "settings.json"
 	fileEndpoint  = "endpoint"
 	fileLaunchKey = "launch_key"
+	fileTLSMode   = "tls_mode"
 	fileTLSPin    = "tls_pin"
 	fileCA        = "ca.crt"
 
@@ -127,28 +129,58 @@ func loadBoxLoopOptions(config AgentConfig) (boxLoopOptions, error) {
 	}, nil
 }
 
-// loadMountedTLS builds the box's trust configuration: pinned when a pin is
-// mounted, otherwise the system chain (plus ca.crt when present).
+// loadMountedTLS builds the box's trust configuration from the explicit
+// tls_mode file. Nothing is inferred from which other files exist: pinned mode
+// requires a well-formed tls_pin and refuses ca.crt; system mode refuses
+// tls_pin and uses the host roots, or exactly the certificates of an optional
+// ca.crt, which REPLACES the system roots. Errors name the file, never its
+// contents.
 func loadMountedTLS(secrets string) (config *tls.Config, err error) {
-	pin, err := readMountedHex(secrets, fileTLSPin, 32)
-	switch {
-	case err == nil:
-		return boxTLSConfig(tlsModePinned, pin, nil, "")
-	case !errors.Is(err, fs.ErrNotExist):
+	mode, err := readMounted(secrets, fileTLSMode)
+	if err != nil {
 		return nil, err
 	}
-	var roots *x509.CertPool
-	pem, err := os.ReadFile(filepath.Join(secrets, fileCA))
+	switch mode {
+	case tlsModePinned:
+		if err := refuseMounted(secrets, fileCA, tlsModePinned); err != nil {
+			return nil, err
+		}
+		pin, err := readMountedHex(secrets, fileTLSPin, 32)
+		if err != nil {
+			return nil, err
+		}
+		return boxTLSConfig(tlsModePinned, pin, nil, "")
+	case tlsModeSystem:
+		if err := refuseMounted(secrets, fileTLSPin, tlsModeSystem); err != nil {
+			return nil, err
+		}
+		var roots *x509.CertPool
+		pem, err := os.ReadFile(filepath.Join(secrets, fileCA))
+		switch {
+		case err == nil:
+			roots = x509.NewCertPool()
+			if !roots.AppendCertsFromPEM(pem) {
+				return nil, fmt.Errorf("box agent: %s holds no certificate", fileCA)
+			}
+		case !errors.Is(err, fs.ErrNotExist):
+			return nil, fmt.Errorf("box agent: reading %s: %w", fileCA, err)
+		}
+		return boxTLSConfig(tlsModeSystem, nil, roots, "")
+	}
+	return nil, fmt.Errorf("box agent: %s must name a trust mode (%s or %s)", fileTLSMode, tlsModePinned, tlsModeSystem)
+}
+
+// refuseMounted fails when name exists in dir, whatever it holds: the trust
+// mode forbids it. A stat error other than absence also refuses.
+func refuseMounted(dir, name, mode string) error {
+	_, err := os.Stat(filepath.Join(dir, name))
 	switch {
 	case err == nil:
-		roots = x509.NewCertPool()
-		if !roots.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("box agent: %s holds no certificate", fileCA)
-		}
-	case !errors.Is(err, fs.ErrNotExist):
-		return nil, fmt.Errorf("box agent: reading %s: %w", fileCA, err)
+		return fmt.Errorf("box agent: %s must be absent in %s trust mode", name, mode)
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
 	}
-	return boxTLSConfig(tlsModeSystem, nil, roots, "")
+	return fmt.Errorf("box agent: checking %s: %w", name, err)
 }
 
 func readMounted(dir, name string) (string, error) {
