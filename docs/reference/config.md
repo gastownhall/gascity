@@ -42,6 +42,7 @@ City is the top-level configuration for a Gas City instance.
 | `convergence` | ConvergenceConfig |  |  | Convergence configures convergence loop limits. |
 | `doctor` | DoctorConfig |  |  | Doctor configures gc doctor thresholds and policy toggles (worktree size warnings, nested-worktree auto-prune). |
 | `maintenance` | MaintenanceConfig |  |  | Maintenance configures periodic store-maintenance loops. |
+| `stalled_beads` | StalledBeadsConfig |  |  | StalledBeads configures the stalled in_progress bead alarm. |
 | `service` | []Service |  |  | Services declares workspace-owned HTTP services mounted on the controller edge under /svc/&#123;name&#125;. |
 | `webhook` | []Webhook |  |  | Webhooks declares inbound HTTP receivers mounted on the supervisor edge under /hook/&#123;name&#125;. Composed like Services (pack concatenation + SourceDir provenance + the default-closed public pack-guard). |
 | `webhooks` | WebhookPolicyConfig |  |  | WebhookPolicy holds city-level webhook governance (the [webhooks] table, notably allow_public grants). Authored only in the root city.toml; never merged from packs or fragments so a pack cannot grant itself exposure. |
@@ -90,9 +91,9 @@ Agent defines a configured agent in the city.
 | `tmux_alias` | string |  |  | TmuxAlias overrides the tmux session_name for pool and factory-created manual sessions of this agent. When unset, sessions fall back to the universal derivation ("s-&lt;beadID&gt;" for ad-hoc sessions, "&lt;basename&gt;-&lt;beadID&gt;" for pool sessions). When set, it is expanded as a Go text/template using the same PathContext fields as work_dir / session_setup (Agent, AgentBase, Rig, RigRoot, CityRoot, CityName, DefaultBranch), sanitized for tmux, and validated as an explicit session name. For pool sessions, a live-name collision appends the bead ID as a deterministic suffix. For manual `gc session new` sessions, tmux_alias becomes the explicit session_name and takes precedence over --alias, which remains the command/mail alias; duplicate explicit names fail closed. Configured named sessions keep their named-session runtime name instead of using tmux_alias. When no --alias is supplied, work_dir templates that use &#123;&#123;.Agent&#125;&#125; see the resolved tmux_alias as the concrete session identity. |
 | `scope` | string |  |  | Scope defines where this agent is instantiated: "city" (one per city) or "rig" (one per rig). Omit the field for an unscoped agent instantiated in both city and rig expansion contexts. Only meaningful for pack-defined agents; inline agents in city.toml use Dir directly. Enum: `city`, `rig` |
 | `suspended` | boolean |  |  | Suspended prevents the reconciler from spawning this agent. Toggle with gc agent suspend/resume. |
-| `pre_start` | []string |  |  | PreStart is a list of shell commands run before session creation. Commands run on the target filesystem: locally for tmux, inside the pod/container for exec providers. Template variables same as session_setup. On failure, the last 4 KiB of the command's stdout/stderr is included in the error and may appear in controller and reconciler logs; avoid set -x or echoing secrets in setup commands. |
+| `pre_start` | []string |  |  | PreStart is a list of shell commands run before session creation. Commands run on the target filesystem: locally for tmux, inside the pod/container for exec providers, and on gc's host for an exec runtime whose handshake declares fs.host with locality local. Template variables same as session_setup. On failure, the last 4 KiB of the command's stdout/stderr is included in the error and may appear in controller and reconciler logs; avoid set -x or echoing secrets in setup commands. |
 | `prompt_template` | string |  |  | PromptTemplate is the path to this agent's prompt template file. Relative paths resolve against the directory of the file that declares the agent: the city directory for city.toml, the fragment's directory for an included fragment, and the pack directory for an agent a pack declares — in pack.toml or in agents/&lt;name&gt;/agent.toml alike. Paths prefixed with "//" resolve against the city root. |
-| `nudge` | string |  |  | Nudge is text typed into the agent's session after startup. Used for CLI agents that don't accept command-line prompts. For a known pool session whose trigger remains unclaimed after the 90-second recovery grace period, an empty or whitespace-only Nudge does not opt out: it sends "Run gc hook --claim --drain-ack --json now; if it returns work, execute it immediately." This fallback applies only to the initial stalled-claim recovery; continuation-claim recovery remains configured-only. Unknown templates receive no fallback. |
+| `nudge` | string |  |  | Nudge is text typed into the agent's session after startup. Used for CLI agents that don't accept command-line prompts. Claim recovery never re-sends it: when a pool session's work stays unclaimed or unstarted past the 90-second recovery grace period, the controller sends its own built-in "gc hook --claim" instruction instead, whatever Nudge says. The legacy continuation-claim and unstarted-claim backstops still nudge only agents whose Nudge is non-empty; an empty or whitespace-only Nudge leaves those two silent. |
 | `session` | string |  |  | Session overrides the session transport for this agent. "" (default) uses the city-level session provider (typically tmux). "acp" uses the Agent Client Protocol (JSON-RPC over stdio). The agent's resolved provider must have supports_acp = true. Enum: `acp` |
 | `provider` | string |  |  | Provider names the provider preset to use for this agent. |
 | `context_advisory` | ContextAdvisory |  |  | ContextAdvisory overrides context-pressure guidance for this agent. |
@@ -111,6 +112,7 @@ Agent defines a configured agent in the city.
 | `max_active_sessions` | integer |  |  | MaxActiveSessions is the agent-level cap on concurrent sessions. Nil means inherit from rig, then workspace, then unlimited. Replaces pool.max. |
 | `min_active_sessions` | integer |  |  | MinActiveSessions is the minimum number of sessions to keep alive. Agent-level only. Counts against rig/workspace caps. Replaces pool.min. This controls pool sessions independently of [[named_session]] mode="always"; both produce sessions, and gc doctor reports accidental combinations. |
 | `scale_check` | string |  |  | ScaleCheck is a shell command template whose output reports new unassigned session demand. In bead-backed reconciliation this is additive: assigned work is resumed separately, and ScaleCheck reports only how many new generic sessions to start, still bounded by all cap levels. Legacy no-store evaluation continues to treat the output as the desired session count. If it contains Go template placeholders, gc expands them using the same PathContext fields as work_dir and session_setup (Agent, AgentBase, Rig, RigRoot, CityRoot, CityName, DefaultBranch) before running the command. |
+| `scale_check_authoritative` | boolean |  |  | ScaleCheckAuthoritative makes this pool's ScaleCheck the last word on new demand, its zeros included.  By default a cold pool with a custom ScaleCheck is ALSO probed by gc's own Ready()/gc.routed_to count, merged with max(). That default exists for a real case: a rig-scoped check cannot see work routed to it that lives in the city store, so without the probe such a pool would never wake (TestBuildDesiredState_ScaleFromZero_CrossRig). But max() means a custom check can never answer "no demand" while cold — max(0,1) is 1 — so a pool whose check deliberately withholds demand is re-woken every tick, finds the work its own check already judged unactionable, and drains. Measured in production: 43 spawn/drain cycles in 40 minutes, one Claude cold start every ~30s, for as long as a review was outstanding.  Set this only when the check reads the same store the routed work lives in — then the probe can discover nothing the check has not already weighed, and its disagreement is pure churn. A check that FAILS is still not a zero: it stays partial and falls through to the probe exactly as without this flag, so it adds no new way to strand routed work. |
 | `drain_timeout` | string |  | `5m` | DrainTimeout is the maximum time to wait for a session to finish its current work before force-killing it during scale-down. Duration string (e.g., "5m", "30m", "1h"). Defaults to "5m". |
 | `on_boot` | string |  |  | OnBoot is a shell command template run once at controller startup for this agent. If it contains Go template placeholders, gc expands them using the same PathContext fields as work_dir and session_setup (Agent, AgentBase, Rig, RigRoot, CityRoot, CityName, DefaultBranch) before running the command. |
 | `on_death` | string |  |  | OnDeath is a shell command template run when a session dies unexpectedly. If it contains Go template placeholders, gc expands them using the same PathContext fields as work_dir and session_setup (Agent, AgentBase, Rig, RigRoot, CityRoot, CityName, DefaultBranch) before running the command. |
@@ -217,6 +219,7 @@ AgentOverride modifies a pack-stamped agent for a specific rig.
 | `max_active_sessions` | integer |  |  | MaxActiveSessions overrides the agent-level cap on concurrent sessions. |
 | `min_active_sessions` | integer |  |  | MinActiveSessions overrides the minimum number of sessions to keep alive. |
 | `scale_check` | string |  |  | ScaleCheck overrides the shell command whose output reports new unassigned session demand for bead-backed reconciliation. |
+| `scale_check_authoritative` | boolean |  |  | ScaleCheckAuthoritative overrides whether this pool's ScaleCheck is the last word on new demand, its zeros included. See Agent. |
 | `option_defaults` | map[string]string |  |  | OptionDefaults adds or overrides provider option defaults for this agent. Keys are option keys, values are choice values. Merges additively (override keys win over existing agent keys). Example: option_defaults = &#123; model = "sonnet" &#125; |
 
 ## AgentPatch
@@ -278,6 +281,7 @@ AgentPatch modifies existing agents identified by rig scope and Name.
 | `max_active_sessions` | integer |  |  | MaxActiveSessions overrides the agent-level cap on concurrent sessions. |
 | `min_active_sessions` | integer |  |  | MinActiveSessions overrides the minimum number of sessions to keep alive. |
 | `scale_check` | string |  |  | ScaleCheck overrides the command template whose output reports new unassigned session demand for bead-backed reconciliation. Supports the same Go template placeholders as Agent.scale_check. |
+| `scale_check_authoritative` | boolean |  |  | ScaleCheckAuthoritative overrides whether this pool's ScaleCheck is the last word on new demand, its zeros included. See Agent. |
 | `option_defaults` | map[string]string |  |  | OptionDefaults adds or overrides provider option defaults for this agent. Keys are option keys, values are choice values. Merges additively (patch keys win over existing agent keys). Example: option_defaults = &#123; model = "sonnet" &#125; |
 
 ## BeadPolicyConfig
@@ -302,10 +306,27 @@ BeadsConfig holds bead store settings.
 | `conditional_writes` | string |  | `auto` | ConditionalWrites selects the bead-write discipline: "off" (legacy, byte-identical), "auto" (compare-and-swap where the store is capable, loud degrade otherwise), or "require" (CAS or a typed refusal). Empty defaults to "auto", except that a store that cannot fence (an exec store, or a bd without --if-revision) runs as "off" without a warning. GC_BEADS_CONDITIONAL_WRITES overrides it. Any other value fails config load. Enum: `off`, `auto`, `require` |
 | `guarded_release` | string |  |  | GuardedRelease selects the ownership-release discipline for work beads: "off" (legacy, owner-blind bd update/unclaim), "auto" (fence-guarded release verbs where the bd binary is capable, loud degrade otherwise), or "require" (guarded release or a typed refusal). Empty defaults to "off". Any other value fails config load. Enum: `off`, `auto`, `require` |
 | `allow_schema_behind_migrate` | boolean |  | `false` | AllowSchemaBehindMigrate opts this city in to letting the linked beads library migrate its database forward when the database's own schema cursor trails the library's ceiling. Without it, the native-store preflight schema check FAILs a behind schema (stays on BdStore) instead of risking a native open that would migrate a possibly-shared database; the direct native-open path withholds BD_ALLOW_REMOTE_MIGRATE from the linked library the same way. Default: false (nil). A break-glass GC_BEADS_ALLOW_SCHEMA_BEHIND_MIGRATE env override is registered in internal/rollout (beads.allow_schema_behind_migrate); read the effective value through internal/rollout.Flags.AllowSchemaBehindMigrate, never this field directly. |
+| `migrate_command` | string |  |  | MigrateCommand is the command gc's notices name for migrating an existing bd database whose schema is behind the beads library linked into gc (gc start, gc reload and gc doctor's bd-schema check). gc never runs it: migrating an existing database is the operator's consent. It is a one-line Go text/template rendered per database with the fields &#123;&#123;.City&#125;&#125;, &#123;&#123;.Rig&#125;&#125;, &#123;&#123;.ScopeDir&#125;&#125;, &#123;&#123;.BeadsDir&#125;&#125;, &#123;&#123;.Database&#125;&#125;, &#123;&#123;.Host&#125;&#125;, &#123;&#123;.Port&#125;&#125;, &#123;&#123;.Socket&#125;&#125; and &#123;&#123;.Bd&#125;&#125;, and a shq function that quotes a value for a POSIX shell. Set it when the city's pinned bd is not the binary to migrate with, so the notice names the migrator the operator trusts. Its bd must migrate to the schema of the bd the city pins and no further: the pinned bd refuses a database migrated past its own schema. Empty uses gc's default: gc bd ... migrate schema, or the pinned bd with BEADS_DIR in a city whose gc bd refuses migrate. A template that does not parse, or that does not render a single line for sample databases, fails config load. |
 | `proxied_idle_timeout` | string |  | `30m` | ProxiedIdleTimeout is how long a bd-owned proxied scope's proxy and Dolt child stay up with no connections before bd retires them; the next bd command restarts them. Go duration; "0" means never. A finite value must be at least 1m. Empty uses the default, 30m. It applies to scopes gc initializes (gc init, gc rig add, gc beads city migrate-proxied); bd cannot change an existing scope's value, and gc doctor reports drift. Overridden per rig by beads_proxied_idle_timeout and by the GC_BEADS_PROXIED_IDLE_TIMEOUT environment variable. |
 | `native_transport` | string |  | `auto` | NativeTransport selects whether this city's bead stores may open the native Dolt store at all: "off" (this city's stores never open natively; always BdStore, the bd CLI subprocess — logged once at boot) or "auto" (default: native when preflight-eligible, today's behavior). Empty defaults to "auto". Any other value (including "require", which belongs to conditional_writes/guarded_release, not this switch) fails config load. A running city keeps the stores it holds open on the value it read at boot until it restarts; every other open, by a gc command or for a single tick, reads the current value. GC_BEADS_FORCE_FALLBACK remains a deprecated process-wide alias for "off" that overrides every city's value for one release. Enum: `auto`, `off` |
 | `ledger_feed` | string |  | `off` | LedgerFeed selects whether the controller tails each bead scope's durable mutation journal to bring writes made outside gc (agents running bd, humans) into its caches within about a second instead of at the next re-scan: "off" (default) or "auto" (tail the scopes whose native or proxied store has the journal active; gc never turns the journal on). Any other value fails config load. Scopes that cannot be tailed stay on the re-scan, and gc doctor reports which. The stores of a non-work [storage] binding, and rigs that share the city's legacy file store, are never tailed: they stay on the re-scan, and gc doctor does not list them. A reload that changes ledger_feed rebuilds the controller's stores. Enum: `off`, `auto` |
 | `policies` | map[string]BeadPolicyConfig |  |  | Policies defines per-bead-use storage and garbage-collection defaults. Policy names are interpreted by higher-level systems; unknown names are preserved so packs can stage future policy classes without breaking load. |
+| `resilience` | BeadsResilienceConfig |  |  | Resilience configures the transport circuit breaker that guards bd subprocess and store operations ([beads.resilience]). |
+
+## BeadsResilienceConfig
+
+BeadsResilienceConfig holds circuit breaker settings for transport-class bead store failures.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `enabled` | boolean |  | `true` | Enabled toggles the breaker. Defaults to true. |
+| `consecutive_failures` | integer |  | `3` | ConsecutiveFailures is how many consecutive transport-class failures trip the breaker. Defaults to 3. |
+| `open_base` | string |  | `1s` | OpenBase is the initial open-state backoff cap as a duration string. Defaults to "1s". |
+| `open_max` | string |  | `60s` | OpenMax caps the open-state backoff as a duration string. Defaults to "60s". |
+| `half_open_interval` | string |  | `15s` | HalfOpenInterval is the minimum spacing between recovery probes while half-open, as a duration string. Defaults to "15s". |
+| `max_inflight_per_scope` | integer |  | `4` | MaxInflightPerScope bounds concurrent bd subprocesses per scope. The admission semaphore blocks the (n+1)th bd call for a scope until one in flight returns, capping the subprocess amplifier (plan item 1.9). Defaults to 4. Non-positive disables the per-scope cap. |
+| `max_inflight_global` | integer |  | `16` | MaxInflightGlobal bounds concurrent bd subprocesses across all scopes in the city. Defaults to 16. Non-positive disables the global cap. |
+| `max_admission_wait` | string |  | `30s` | MaxAdmissionWait bounds how long the admission semaphore waits for a free slot before failing fast, as a duration string. When the caps are saturated by bd subprocesses wedged on a backend transport timeout, a bounded wait prevents reconcile fan-out from blocking the controller tick indefinitely: an admission that cannot be granted within this window fails like an open breaker (typed ErrStoreUnavailable, zero subprocesses). Defaults to "30s". A non-positive value (e.g. "0s") restores the pre-bound behavior of blocking forever. |
 
 ## ChatSessionsConfig
 
@@ -389,7 +410,7 @@ DoctorConfig holds settings for the gc doctor surface.
 |-------|------|----------|---------|-------------|
 | `worktree_rig_warn_size` | string |  | `10GB` | WorktreeRigWarnSize is the per-rig warning threshold for a worktree population's total disk footprint. Reported by the worktree-disk-size check for .gc/worktrees/&lt;rig&gt;/, and by the rig:&lt;rig&gt;:worktrees check for the per-bead worktrees at &lt;rig&gt;/worktrees/. Go-style human size string ("10GB", "500MB"). Empty or unparseable falls back to the default (10 GB). |
 | `worktree_rig_error_size` | string |  | `50GB` | WorktreeRigErrorSize is the per-rig error threshold. When a rig worktree population exceeds this, the reporting check errors rather than warns. Empty or unparseable falls back to the default (50 GB). |
-| `nested_worktree_prune` | boolean |  | `false` | NestedWorktreePrune escalates the nested-worktree-prune check from warning to error severity when safely-prunable nested worktrees are present, so CI / scripted doctor runs fail until the operator runs `gc doctor --fix`. Actual removal still requires --fix; this flag does not auto-prune. Safety is enforced by mechanical checks (no uncommitted changes, no unpushed commits, no stashes) — never by role identity. |
+| `nested_worktree_prune` | boolean |  | `false` | NestedWorktreePrune escalates the nested-worktree-prune check from warning to error severity when safely-prunable nested worktrees are present, so CI / scripted doctor runs fail until the operator runs `gc doctor --fix`. Actual removal still requires --fix; this flag does not auto-prune. Safety is enforced by mechanical checks (no uncommitted changes, no unpushed commits) — never by role identity. |
 | `check` | []LocalDoctorCheck |  |  | Checks holds city-local inline doctor checks declared via [[doctor.check]] in city.toml. |
 
 ## DoltConfig
@@ -529,21 +550,46 @@ Import defines a named import of another pack.
 |-------|------|----------|---------|-------------|
 | `source` | string | **yes** |  | Source is the durable authored pack location: a local path, a remote git URL, or a dereferenceable GitHub tree URL for a pack below a repository root, such as "https://github.com/org/repo/tree/main/packs/foo". Registry handles are lookup-only in this release wave; authored [imports.*] entries store the resolved source plus optional version. |
 | `version` | string |  |  | Version is an optional semver constraint for git-backed imports (e.g., "^1.2"). Empty for local paths. "sha:&lt;hex&gt;" pins a specific commit. |
+| `agents_exclude` | []string |  |  | AgentsExclude removes named agent templates from this import edge. Selectors are matched against each agent's local name before the import binding is applied; other imported resources remain visible. |
 
 ## K8sConfig
 
-K8sConfig holds native K8s session provider settings.
+K8sConfig holds native K8s session provider settings; identity fields run_as_user, run_as_group, and fs_group cannot be combined with LINUX_USERNAME, including through GC_K8S_* environment overrides.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `namespace` | string |  | `gc` | Namespace is the K8s namespace for agent pods. Default: "gc". |
 | `image` | string |  |  | Image is the container image for agents. |
 | `context` | string |  |  | Context is the kubectl/kubeconfig context. Default: current. |
+| `run_as_user` | integer |  |  | RunAsUser is an optional numeric UID for generated agent pods. When unset, Kubernetes admission may assign a UID; otherwise the image's numeric non-root fallback is used. Gas City does not allocate UIDs. |
+| `run_as_group` | integer |  |  | RunAsGroup is an optional primary GID for generated agent pods. When unset, the image or cluster policy supplies the group identity. For a nonzero value, generated pods also join supplementary group 0 so image-layer HOME and prebaked workspace paths remain writable without changing the primary GID. |
+| `fs_group` | integer |  |  | FSGroup is an optional supplemental filesystem GID. It lets kubelet make mounted workspace volumes writable by the pod's non-root identity. |
 | `cpu_request` | string |  | `500m` | CPURequest is the pod CPU request. Default: "500m". |
 | `mem_request` | string |  | `1Gi` | MemRequest is the pod memory request. Default: "1Gi". |
 | `cpu_limit` | string |  | `2` | CPULimit is the pod CPU limit. Default: "2". |
 | `mem_limit` | string |  | `4Gi` | MemLimit is the pod memory limit. Default: "4Gi". |
 | `prebaked` | boolean |  |  | Prebaked skips init container staging and EmptyDir volumes when true. Use with images built by `gc build-image` that have city content baked in. |
+| `secret_env` | []K8sSecretEnv |  |  | SecretEnv projects Kubernetes Secret keys into named container env vars. A non-empty list replaces the default GITHUB_TOKEN projection. |
+| `secret_mounts` | []K8sSecretMount |  |  | SecretMounts mounts Kubernetes Secrets read-only into the agent container. A non-empty list replaces the default claude-credentials mount. |
+
+## K8sSecretEnv
+
+K8sSecretEnv describes a Secret key projected into a container environment variable.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `name` | string | **yes** |  |  |
+| `secret` | string | **yes** |  |  |
+| `key` | string | **yes** |  |  |
+
+## K8sSecretMount
+
+K8sSecretMount describes a Secret mounted read-only into an agent container.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `secret` | string | **yes** |  |  |
+| `mount_path` | string | **yes** |  |  |
 
 ## LocalDoctorCheck
 
@@ -564,7 +610,7 @@ MailConfig holds mail provider settings.
 |-------|------|----------|---------|-------------|
 | `provider` | string |  |  | Provider selects the mail backend: "fake", "fail", "exec:&lt;script&gt;", or "" (default: beadmail). |
 | `retention_ttl` | string |  |  | RetentionTTL has two consumers: it is how long read messages are retained before purge, and how long a read mail bead stays open before the nudge-mail sweep closes it. Empty or "0" disables read-message purge. The sweep distinguishes the two: empty leaves it at its own 60-minute default, while "0" disables its mail-close phase. |
-| `unread_retention_ttl` | string |  |  | UnreadRetentionTTL is how long a never-read mail bead stays open before the nudge-mail sweep closes it. Empty or "0" disables the unread-mail phase; it is opt-in so unread mail is never closed by default. |
+| `unread_retention_ttl` | string |  |  | UnreadRetentionTTL is how long a never-read mail bead stays open before the nudge-mail sweep closes it. Empty or "0" disables the unread-mail phase; it is opt-in so unread mail is never closed by default. Closing is not reclaiming: a closed unread mail bead stays in the store, addressable by ID, and is reclaimed only by the reaper's closed-wisp purge on bd 1.3.1 or newer; on an older bd it is retained indefinitely. |
 
 ## MaintenanceConfig
 
@@ -713,6 +759,8 @@ ProgramStatusBinding is a provider's program-status declaration: whether its pro
 | `app` | string |  |  | App is the program name the capture reader accepts reports from; reports naming another program are dropped. Empty accepts any program name. |
 | `relay` | boolean |  |  | Relay wraps the agent in the probe-answering relay, for programs that only report after their support probe is answered. Unset inherits. |
 | `hold_mid_turn` | boolean |  |  | HoldMidTurn declares that the program aborts its running turn when input is typed into it mid-turn. It governs the conversation lane's keystroke boundary and the bypass of the quiescence gate that a delivery starved on a never-quiet session takes. Under the [session] program_status switch on, the lane's quiescence boundary stays closed, and a delivery at it is held right before it is typed, while a fresh read of the program's own record shows a live working record; the lane takes the starved bypass only on such a read that decides and shows no live working record. Under off and shadow the lane never takes the starved bypass. Legacy delivery defers the bypass under on while such a read shows a live working record, and otherwise takes it as without the declaration. Every other delivery is unchanged. It reaches a pane when its capture is armed (create, respawn, heal), and heal keeps it current. Unset inherits. |
+| `decide_startup` | boolean |  |  | DecideStartup opts the startup ladder into deciding with the program's own record under the [session] program_status switch on: a turn start past the record read before the first send confirms the startup nudge, and a live blocked record holds the send (nothing is typed into the dialog) and, once the ladder runs out, hands the nudge back to be queued for the session. Without it the ladder decides from the screen alone, exactly as under off. Declare it only for a program whose records were shown to agree with the ladder's outcomes. Unset inherits. |
+| `decide_settle` | boolean |  |  | DecideSettle opts the interrupt settle into deciding with the program's own record under the [session] program_status switch on: the idle wait that follows an interrupt gc sent returns at the first root boundary past the pre-interrupt record, and a dialog the program reports since ends it as a pending interaction, so no further keys are sent. Without it the wait decides from the screen alone, exactly as under off. It reaches a pane when its capture is armed (create, respawn, heal), and heal keeps it current. Declare it only for a program whose records were shown to agree with the settle's outcomes. Unset inherits. |
 | `env` | map[string]string |  |  | Env is forced into the session environment when capture is armed (for example PI_PROGRAM_STATUS = "1"). It is not part of the launch fingerprint, so changing it does not relaunch running agents: keys gc sets itself (GC_*, BEADS_*, BD_*, GT_ROOT) are rejected. Keys merge per layer; an empty value withholds the variable. |
 
 ## ProviderOption
@@ -767,6 +815,7 @@ ProviderSpec defines a named provider's startup parameters.
 | `prompt_flag` | string |  |  | PromptFlag is the CLI flag used when prompt_mode is "flag" (e.g. "--prompt"). |
 | `ready_delay_ms` | integer |  |  | ReadyDelayMs is milliseconds to wait after launch before the provider is considered ready. |
 | `ready_prompt_prefix` | string |  |  | ReadyPromptPrefix is the string prefix that indicates the provider is ready for input. |
+| `not_ready_markers` | []string |  |  | NotReadyMarkers lists text the provider prints when it discards a submitted prompt because it is not ready for input yet, although its input prompt is already showing (Copilot prints "Managed account policy is still loading" until its policy loads). A runtime that sees one appear after delivering the startup prompt delivers the prompt again. |
 | `process_names` | []string |  |  | ProcessNames lists process names to look for when checking if the provider is running. |
 | `emits_permission_warning` | boolean |  |  | EmitsPermissionWarning is tri-state: nil = inherit, &true = enable, &false = explicit disable. |
 | `accept_startup_dialogs` | boolean |  |  | AcceptStartupDialogs is tri-state: nil = default startup dialog handling, &true = force dialog acceptance, &false = suppress it for providers that handle permissions entirely through launch flags. |
@@ -883,7 +932,7 @@ SessionConfig holds session provider settings.
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `provider` | string |  |  | Provider selects the session backend: "fake", "fail", "subprocess", "acp", "exec:&lt;script&gt;", "k8s", or "" (default: tmux). |
-| `k8s` | K8sConfig |  |  | K8s holds Kubernetes-specific settings for the native K8s provider. |
+| `k8s` | K8sConfig |  |  | K8s holds Kubernetes-specific settings for the native K8s provider. Pods never inherit the controller's own HOME, PATH, USER, LOGNAME, XDG_*, GC_HOME or GC_BIN; set one for pods in [workspace.env] or [agent.env]. |
 | `acp` | ACPSessionConfig |  |  | ACP holds settings for the ACP (Agent Client Protocol) session provider. |
 | `setup_timeout` | string |  | `10s` | SetupTimeout is the per-command/script timeout for session setup and pre_start commands. Duration string (e.g., "10s", "30s"). Defaults to "10s". |
 | `setup_max_timeout` | string |  |  | SetupMaxTimeout enables an activity-aware budget for session setup and pre_start commands. When set (e.g. "10m"), a setup command is no longer killed after setup_timeout of wall clock; instead setup_timeout bounds how long it may run without producing output (idle budget) and setup_max_timeout bounds its total runtime regardless of output (the runaway ceiling). A slow but healthy command — a large worktree checkout streaming progress — survives, while a hung one still dies after setup_timeout of silence. Duration string. Empty (the default) keeps the fixed setup_timeout deadline. |
@@ -896,6 +945,7 @@ SessionConfig holds session provider settings.
 | `startup_timeout` | string |  | `60s` | StartupTimeout is how long to wait for each agent's Start() call before treating it as failed. Duration string (e.g., "60s", "2m"). Defaults to "60s". |
 | `progress_stall_timeout` | string |  |  | ProgressStallTimeout, when set, enables progress-aware session recycling: a desired, alive, claim-less session on a healthy provider whose last provider-reported activity is older than this duration is restarted fresh. Such a session has likely parked (e.g. its turn ended on a provider auth error) and will not self-recover. Set this above the longest legitimate alive-idle period for the city; values below 5m are clamped to 5m. Duration string (e.g. "30m"). Unset/zero disables it. Legacy only: deprecated and ignored under the v2 reconciler, whose work ladder replaces it. |
 | `claim_holder_stall_timeout` | string |  |  | ClaimHolderStallTimeout, when set, enables progress-aware recycling of a desired, alive session that holds in-progress work but has stopped making progress. Because recycling a claim-holder interrupts work, set this above the longest legitimate quiet period. Values below 5m are clamped to 5m. Duration string (e.g. "20m"). Unset/zero disables it. Legacy only: deprecated and ignored under the v2 reconciler, whose work ladder replaces it. |
+| `escalation_to` | string |  |  | EscalationTo is the mail address that receives one escalation per continuous stall episode (the stalled in_progress bead alarm). Optional: when empty the alarm is log-only and nothing is sent. It is never defaulted to a role. |
 | `socket` | string |  |  | Socket specifies the tmux socket name for per-city isolation. When set, tmux commands connect to a dedicated server: "tmux -L &lt;socket&gt;" normally, or "tmux -S &lt;path&gt;" with the path pinned from $TMUX when gc runs in a pane of that same server, so a pane whose TMUX_TMPDIR differs from the controller's still reaches the server hosting it. When empty, defaults to the city name (workspace.name) — giving every city its own tmux server automatically. Set explicitly to override. |
 | `remote_match` | string |  |  | RemoteMatch is a substring pattern for the hybrid provider to route sessions to the remote (K8s) backend. Sessions whose names contain this pattern go to K8s; all others stay local (tmux). Overridden by the GC_HYBRID_REMOTE_MATCH env var if set. |
 | `program_status` | string |  | `off` | ProgramStatus is the city switch for OSC 7501 program status. "off" (the default) changes nothing. "shadow" arms capture on declared providers ([providers.&lt;p&gt;.program_status]) and compares readings without changing any decision. "on" lets valid readings decide. Enum: `off`, `shadow`, `on` |
@@ -909,6 +959,15 @@ SessionSleepConfig configures default idle sleep policies by session class.
 | `interactive_resume` | string |  |  | InteractiveResume applies to attachable sessions using wake_mode=resume. Accepts a duration string or "off". |
 | `interactive_fresh` | string |  |  | InteractiveFresh applies to attachable sessions using wake_mode=fresh. Accepts a duration string or "off". |
 | `noninteractive` | string |  |  | NonInteractive applies to sessions with attach=false. Accepts a duration string or "off". |
+
+## StalledBeadsConfig
+
+StalledBeadsConfig configures the stalled in_progress bead alarm: how long an in_progress bead may sit without its updated_at advancing before it is stalled.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `thresholds` | map[string]string |  |  | Thresholds maps a priority label ("P0", "P1", ...) to the stall threshold for in_progress beads of that priority. Duration strings (e.g., "90m"). Entries override the built-in defaults of P0=2h, P1=6h, P2=24h and P3=72h. Labels run P0 through P4, and one priority may be named once: "P1" together with "p1", or "P7", is rejected. |
+| `fallback_threshold` | string |  | `24h` | FallbackThreshold is the stall threshold for a bead whose priority has no entry (unset, or P4 and below). Duration string. Defaults to "24h". |
 
 ## StorageBindingConfig
 

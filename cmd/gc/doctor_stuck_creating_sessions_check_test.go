@@ -42,24 +42,46 @@ func stuckCreatingRoutedBead(id, routedTo, assignee string) beads.Bead {
 	}
 }
 
-// stuckCreatingTyped adapts a raw per-scope store opener to the typed handles
-// the check takes, minting them the way the doctor registration does.
-func stuckCreatingTyped(open func(string) (beads.Store, error)) func(string) (storeref.Stores, error) {
-	return func(path string) (storeref.Stores, error) {
-		scope, err := open(path)
-		if err != nil {
-			return storeref.Stores{}, err
+// stuckCreatingOver is the check over the stores open serves by path: the
+// city's Stores are minted the way the doctor registration mints them
+// (cliCityStores, over cityDir), so the routes a test seeds for cityDir decide
+// where each class resolves.
+func stuckCreatingOver(cfg *config.City, cityDir string, open func(string) (beads.Store, error)) *stuckCreatingSessionsCheck {
+	return newStuckCreatingSessionsCheck(cfg, cityDir, func(rigs []config.Rig, canceled func() bool) (storeref.Stores, map[string]error, error) {
+		return cliCityStores(cityDir, cfg, rigs, open, canceled)
+	})
+}
+
+// stuckCreatingByPath serves stores by path and refuses any other path.
+func stuckCreatingByPath(stores map[string]beads.Store) func(string) (beads.Store, error) {
+	return func(path string) (beads.Store, error) {
+		store, ok := stores[path]
+		if !ok {
+			return nil, fmt.Errorf("unexpected store path %q", path)
 		}
-		return cliStores(path, scope), nil
+		return store, nil
 	}
 }
 
-func stuckCreatingStoreFactory(store beads.Store) func(string) (storeref.Stores, error) {
-	return stuckCreatingTyped(func(string) (beads.Store, error) { return store, nil })
+// stuckCreatingUnsplit is the check over one store that holds every class: a
+// city that relocates nothing, with no rigs.
+func stuckCreatingUnsplit(t *testing.T, cfg *config.City, cityDir string, store beads.Store) *stuckCreatingSessionsCheck {
+	t.Helper()
+	seedNoRoutes(t, cityDir)
+	return stuckCreatingOver(cfg, cityDir, stuckCreatingByPath(map[string]beads.Store{cityDir: store}))
 }
 
 func stuckCreatingBuilderConfig() *config.City {
 	return &config.City{Agents: []config.Agent{{Name: "builder", Dir: "gascity"}}}
+}
+
+// stuckCreatingRigConfig is a city with rigs repo and other, a builder in each
+// and a city-scoped mayor.
+func stuckCreatingRigConfig(repoDir, otherDir string) *config.City {
+	return &config.City{
+		Agents: []config.Agent{{Name: "builder", Dir: "repo"}, {Name: "builder", Dir: "other"}, {Name: "mayor"}},
+		Rigs:   []config.Rig{{Name: "repo", Path: repoDir}, {Name: "other", Path: otherDir}},
+	}
 }
 
 // stuckCreatingFailingReadStore fails every List the predicate selects and
@@ -69,7 +91,7 @@ type stuckCreatingFailingReadStore struct {
 	fail func(beads.ListQuery) bool
 }
 
-func (s stuckCreatingFailingReadStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+func (s *stuckCreatingFailingReadStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	if s.fail(q) {
 		return nil, errors.New("dolt unreachable")
 	}
@@ -86,12 +108,7 @@ func TestStuckCreatingSessionsCheckWarnsOnAbandonedCreate(t *testing.T) {
 		stuckCreatingRoutedBead("GA-4", "gascity/pm", ""),
 	}, nil)
 
-	result := newStuckCreatingSessionsCheck(stuckCreatingBuilderConfig(), cityDir, stuckCreatingTyped(func(path string) (beads.Store, error) {
-		if path != cityDir {
-			return nil, fmt.Errorf("unexpected store path %q", path)
-		}
-		return store, nil
-	})).Run(&doctor.CheckContext{})
+	result := stuckCreatingUnsplit(t, stuckCreatingBuilderConfig(), cityDir, store).Run(&doctor.CheckContext{})
 
 	if result.Status != doctor.StatusWarning {
 		t.Fatalf("status = %v, want warning: %#v", result.Status, result)
@@ -114,7 +131,7 @@ func TestStuckCreatingSessionsCheckReportsZeroRoutedWithoutClaimingStarvation(t 
 		stuckCreatingSessionBead("SESS-1", "gascity/builder", "creating", 72*time.Hour, true),
 	}, nil)
 
-	result := newStuckCreatingSessionsCheck(stuckCreatingBuilderConfig(), cityDir, stuckCreatingStoreFactory(store)).Run(&doctor.CheckContext{})
+	result := stuckCreatingUnsplit(t, stuckCreatingBuilderConfig(), cityDir, store).Run(&doctor.CheckContext{})
 
 	if result.Status != doctor.StatusWarning {
 		t.Fatalf("status = %v, want warning (an orphaned record is still a fault): %#v", result.Status, result)
@@ -135,7 +152,7 @@ func TestStuckCreatingSessionsCheckOKWhenCreateWithinBound(t *testing.T) {
 		stuckCreatingRoutedBead("GA-1", "gascity/builder", ""),
 	}, nil)
 
-	result := newStuckCreatingSessionsCheck(stuckCreatingBuilderConfig(), cityDir, stuckCreatingStoreFactory(store)).Run(&doctor.CheckContext{})
+	result := stuckCreatingUnsplit(t, stuckCreatingBuilderConfig(), cityDir, store).Run(&doctor.CheckContext{})
 
 	if result.Status != doctor.StatusOK {
 		t.Fatalf("status = %v, want ok (a create inside its bound is normal): %#v", result.Status, result)
@@ -151,7 +168,7 @@ func TestStuckCreatingSessionsCheckOKWhileStartLeaseIsHeld(t *testing.T) {
 		stuckCreatingSessionBead("SESS-1", "gascity/builder", "creating", 5*time.Minute, true),
 	}, nil)
 
-	result := newStuckCreatingSessionsCheck(stuckCreatingBuilderConfig(), cityDir, stuckCreatingStoreFactory(store)).Run(&doctor.CheckContext{})
+	result := stuckCreatingUnsplit(t, stuckCreatingBuilderConfig(), cityDir, store).Run(&doctor.CheckContext{})
 
 	if result.Status != doctor.StatusOK {
 		t.Fatalf("status = %v, want ok (pending-create lease still held): %#v", result.Status, result)
@@ -168,7 +185,7 @@ func TestStuckCreatingSessionsCheckIgnoresSessionsNotMidCreate(t *testing.T) {
 		closedZombie,
 	}, nil)
 
-	result := newStuckCreatingSessionsCheck(stuckCreatingBuilderConfig(), cityDir, stuckCreatingStoreFactory(store)).Run(&doctor.CheckContext{})
+	result := stuckCreatingUnsplit(t, stuckCreatingBuilderConfig(), cityDir, store).Run(&doctor.CheckContext{})
 
 	if result.Status != doctor.StatusOK {
 		t.Fatalf("status = %v, want ok (active, asleep and closed sessions are not mid-create): %#v", result.Status, result)
@@ -183,7 +200,7 @@ func TestStuckCreatingSessionsCheckNamesCapacitySlotAndPoolMax(t *testing.T) {
 		stuckCreatingSessionBead("SESS-1", "gascity/builder", "creating", 72*time.Hour, true),
 	}, nil)
 
-	result := newStuckCreatingSessionsCheck(cfg, cityDir, stuckCreatingStoreFactory(store)).Run(&doctor.CheckContext{})
+	result := stuckCreatingUnsplit(t, cfg, cityDir, store).Run(&doctor.CheckContext{})
 
 	if result.Status != doctor.StatusWarning {
 		t.Fatalf("status = %v, want warning: %#v", result.Status, result)
@@ -198,43 +215,96 @@ func TestStuckCreatingSessionsCheckNamesCapacitySlotAndPoolMax(t *testing.T) {
 	}
 }
 
-func TestStuckCreatingSessionsCheckScansRigScopes(t *testing.T) {
-	cityDir := t.TempDir()
-	rigDir := t.TempDir()
-	cfg := &config.City{
-		Agents: []config.Agent{{Name: "builder", Dir: "repo"}},
-		Rigs:   []config.Rig{{Name: "repo", Path: rigDir}},
-	}
-	stores := map[string]beads.Store{
-		cityDir: beads.NewMemStoreFrom(0, nil, nil),
-		rigDir: beads.NewMemStoreFrom(0, []beads.Bead{
-			stuckCreatingSessionBead("SESS-1", "repo/builder", "creating", 72*time.Hour, true),
-		}, nil),
-	}
+// An unsplit city keeps its sessions in the city store, but a rig's work lives
+// in the rig's own store: the queue behind a stuck rig session is there.
+func TestStuckCreatingSessionsCheckCountsRoutedWorkInRigStoresOfAnUnsplitCity(t *testing.T) {
+	cityDir, repoDir, otherDir := t.TempDir(), t.TempDir(), t.TempDir()
+	seedNoRoutes(t, cityDir)
+	cityStore := beads.NewMemStoreFrom(0, []beads.Bead{
+		stuckCreatingSessionBead("SESS-1", "repo/builder", "creating", 72*time.Hour, true),
+		stuckCreatingSessionBead("SESS-2", "mayor", "creating", 72*time.Hour, true),
+		stuckCreatingRoutedBead("HQ-1", "repo/builder", ""),
+	}, nil)
+	repoStore := beads.NewMemStoreFrom(0, []beads.Bead{
+		stuckCreatingRoutedBead("RP-1", "repo/builder", ""),
+		stuckCreatingRoutedBead("RP-2", "repo/builder", ""),
+		stuckCreatingRoutedBead("RP-3", "repo/builder", "someone-else"),
+		stuckCreatingRoutedBead("RP-4", "mayor", ""),
+	}, nil)
+	otherStore := beads.NewMemStoreFrom(0, []beads.Bead{
+		stuckCreatingRoutedBead("OT-1", "repo/builder", ""), // another rig's store is not read for a repo template
+		stuckCreatingRoutedBead("OT-2", "mayor", ""),
+		stuckCreatingRoutedBead("OT-3", "mayor", ""),
+	}, nil)
+	cfg := stuckCreatingRigConfig(repoDir, otherDir)
 
-	result := newStuckCreatingSessionsCheck(cfg, cityDir, stuckCreatingTyped(func(path string) (beads.Store, error) {
-		store, ok := stores[path]
-		if !ok {
-			return nil, fmt.Errorf("unexpected store path %q", path)
-		}
-		return store, nil
+	result := stuckCreatingOver(cfg, cityDir, stuckCreatingByPath(map[string]beads.Store{
+		cityDir: cityStore, repoDir: repoStore, otherDir: otherStore,
 	})).Run(&doctor.CheckContext{})
 
 	if result.Status != doctor.StatusWarning {
 		t.Fatalf("status = %v, want warning: %#v", result.Status, result)
 	}
-	details := strings.Join(result.Details, "\n")
-	if !strings.Contains(details, "rig repo") {
-		t.Fatalf("details missing rig scope label:\n%s", details)
+	// SESS-1 (repo template): the city store's HQ-1 plus its own rig's RP-1, RP-2.
+	// SESS-2 (city-scoped template): RP-4 in repo plus OT-2, OT-3 in other.
+	for _, want := range []string{"SESS-1 stuck in creating for 3d (3 unclaimed routed bead(s))", "SESS-2 stuck in creating for 3d (3 unclaimed routed bead(s))"} {
+		if !strings.Contains(result.Message, want) {
+			t.Errorf("message missing %q: %s", want, result.Message)
+		}
+	}
+}
+
+// A relocated sessions class puts every session bead in the binding store and
+// the routed work in the city and rig stores. One stuck session is one finding
+// however many rigs the city has, and its queue is still counted.
+func TestStuckCreatingSessionsCheckReportsASplitCitySessionOnceAndCountsRigWork(t *testing.T) {
+	cityDir, repoDir, otherDir := t.TempDir(), t.TempDir(), t.TempDir()
+	binding := beads.NewMemStoreFrom(0, []beads.Bead{
+		stuckCreatingSessionBead("SESS-1", "repo/builder", "creating", 72*time.Hour, true),
+		stuckCreatingSessionBead("SESS-2", "other/builder", "creating", 48*time.Hour, true),
+	}, nil)
+	seedSplitRoutes(t, cityDir, binding)
+	cityStore := beads.NewMemStoreFrom(0, nil, nil)
+	repoStore := beads.NewMemStoreFrom(0, []beads.Bead{
+		stuckCreatingRoutedBead("RP-1", "repo/builder", ""),
+		stuckCreatingRoutedBead("RP-2", "repo/builder", ""),
+	}, nil)
+	otherStore := beads.NewMemStoreFrom(0, nil, nil)
+	cfg := stuckCreatingRigConfig(repoDir, otherDir)
+
+	result := stuckCreatingOver(cfg, cityDir, stuckCreatingByPath(map[string]beads.Store{
+		cityDir: cityStore, repoDir: repoStore, otherDir: otherStore,
+	})).Run(&doctor.CheckContext{})
+
+	if result.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want warning: %#v", result.Status, result)
+	}
+	if !strings.HasPrefix(result.Message, "2 session(s) with an abandoned create") {
+		t.Errorf("message = %q, want exactly the two stuck sessions, not one per rig scope", result.Message)
+	}
+	for _, id := range []string{"SESS-1", "SESS-2"} {
+		if n := strings.Count(result.Message, id); n != 1 {
+			t.Errorf("%s appears %d times in the message, want once: %s", id, n, result.Message)
+		}
+		if n := strings.Count(strings.Join(result.Details, "\n"), "session "+id+" "); n != 1 {
+			t.Errorf("%s appears %d times in the details, want once:\n%s", id, n, strings.Join(result.Details, "\n"))
+		}
+	}
+	if !strings.Contains(result.Message, "SESS-1 stuck in creating for 3d (2 unclaimed routed bead(s))") {
+		t.Errorf("message = %q, want SESS-1's queue in the rig store counted", result.Message)
+	}
+	if !strings.Contains(result.Message, "SESS-2 stuck in creating for 2d (0 unclaimed routed bead(s))") {
+		t.Errorf("message = %q, want SESS-2's measured zero", result.Message)
 	}
 }
 
 func TestStuckCreatingSessionsCheckWarnsOnSkippedStoreScope(t *testing.T) {
 	cityDir := t.TempDir()
+	seedNoRoutes(t, cityDir)
 
-	result := newStuckCreatingSessionsCheck(stuckCreatingBuilderConfig(), cityDir, stuckCreatingTyped(func(string) (beads.Store, error) {
+	result := stuckCreatingOver(stuckCreatingBuilderConfig(), cityDir, func(string) (beads.Store, error) {
 		return nil, errors.New("city offline")
-	})).Run(&doctor.CheckContext{})
+	}).Run(&doctor.CheckContext{})
 
 	if result.Status != doctor.StatusWarning {
 		t.Fatalf("status = %v, want warning (an unreadable store must not read as healthy): %#v", result.Status, result)
@@ -245,15 +315,59 @@ func TestStuckCreatingSessionsCheckWarnsOnSkippedStoreScope(t *testing.T) {
 	}
 }
 
+// A rig store that does not open leaves the sessions readable but the queues
+// behind them unmeasurable for every template that store could hold work for.
+func TestStuckCreatingSessionsCheckReportsUnknownWhenARigStoreDoesNotOpen(t *testing.T) {
+	cityDir, repoDir, otherDir := t.TempDir(), t.TempDir(), t.TempDir()
+	seedNoRoutes(t, cityDir)
+	cityStore := beads.NewMemStoreFrom(0, []beads.Bead{
+		stuckCreatingSessionBead("SESS-1", "repo/builder", "creating", 72*time.Hour, true),
+		stuckCreatingSessionBead("SESS-2", "other/builder", "creating", 72*time.Hour, true),
+		stuckCreatingSessionBead("SESS-3", "mayor", "creating", 72*time.Hour, true),
+	}, nil)
+	otherStore := beads.NewMemStoreFrom(0, nil, nil)
+	cfg := stuckCreatingRigConfig(repoDir, otherDir)
+
+	result := stuckCreatingOver(cfg, cityDir, func(path string) (beads.Store, error) {
+		switch path {
+		case cityDir:
+			return cityStore, nil
+		case otherDir:
+			return otherStore, nil
+		}
+		return nil, errors.New("repo store offline")
+	}).Run(&doctor.CheckContext{})
+
+	if result.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want warning: %#v", result.Status, result)
+	}
+	for _, want := range []string{
+		"SESS-1 stuck in creating for 3d (routed beads unknown)",       // its own rig did not open
+		"SESS-2 stuck in creating for 3d (0 unclaimed routed bead(s))", // the other rig's queue is fully read
+		"SESS-3 stuck in creating for 3d (routed beads unknown)",       // a city-scoped template reads every rig
+	} {
+		if !strings.Contains(result.Message, want) {
+			t.Errorf("message missing %q: %s", want, result.Message)
+		}
+	}
+	details := strings.Join(result.Details, "\n")
+	for _, want := range []string{"rig repo skipped: opening bead store: repo store offline", "rig repo was not read"} {
+		if !strings.Contains(details, want) {
+			t.Errorf("details missing %q:\n%s", want, details)
+		}
+	}
+}
+
 func TestStuckCreatingSessionsCheckReportsUnknownWhenAReadFails(t *testing.T) {
 	stuck := stuckCreatingSessionBead("SESS-1", "gascity/builder", "creating", 72*time.Hour, true)
 
 	t.Run("session listing fails", func(t *testing.T) {
-		store := stuckCreatingFailingReadStore{
+		store := &stuckCreatingFailingReadStore{
 			Store: beads.NewMemStoreFrom(0, []beads.Bead{stuck}, nil),
 			fail:  func(q beads.ListQuery) bool { return q.Label == "gc:session" },
 		}
-		result := newStuckCreatingSessionsCheck(stuckCreatingBuilderConfig(), t.TempDir(), stuckCreatingStoreFactory(store)).Run(&doctor.CheckContext{})
+		cityDir := t.TempDir()
+		result := stuckCreatingUnsplit(t, stuckCreatingBuilderConfig(), cityDir, store).Run(&doctor.CheckContext{})
 
 		if result.Status != doctor.StatusWarning {
 			t.Fatalf("status = %v, want warning, not a green result from a store that could not be read: %#v", result.Status, result)
@@ -266,30 +380,41 @@ func TestStuckCreatingSessionsCheckReportsUnknownWhenAReadFails(t *testing.T) {
 		}
 	})
 
-	t.Run("routed work read fails", func(t *testing.T) {
-		store := stuckCreatingFailingReadStore{
-			Store: beads.NewMemStoreFrom(0, []beads.Bead{stuck}, nil),
-			fail:  func(q beads.ListQuery) bool { return len(q.Metadata) > 0 },
-		}
-		result := newStuckCreatingSessionsCheck(stuckCreatingBuilderConfig(), t.TempDir(), stuckCreatingStoreFactory(store)).Run(&doctor.CheckContext{})
+	for name, failing := range map[string]string{"city": "city", "rig": "rig"} {
+		t.Run("routed work read fails in the "+name+" store", func(t *testing.T) {
+			cityDir, repoDir, otherDir := t.TempDir(), t.TempDir(), t.TempDir()
+			seedNoRoutes(t, cityDir)
+			routedRead := func(q beads.ListQuery) bool { return len(q.Metadata) > 0 }
+			var cityStore, repoStore beads.Store = beads.NewMemStoreFrom(0, []beads.Bead{stuckCreatingSessionBead("SESS-1", "repo/builder", "creating", 72*time.Hour, true)}, nil), beads.NewMemStoreFrom(0, nil, nil)
+			if failing == "city" {
+				cityStore = &stuckCreatingFailingReadStore{Store: cityStore, fail: routedRead}
+			} else {
+				repoStore = &stuckCreatingFailingReadStore{Store: repoStore, fail: routedRead}
+			}
+			cfg := stuckCreatingRigConfig(repoDir, otherDir)
 
-		if result.Status != doctor.StatusWarning {
-			t.Fatalf("status = %v, want warning: %#v", result.Status, result)
-		}
-		if !strings.Contains(result.Message, "SESS-1") {
-			t.Errorf("message = %q, want the stuck session still reported", result.Message)
-		}
-		if !strings.Contains(result.Message, "routed beads unknown") {
-			t.Errorf("message = %q, want the routed count reported as unknown", result.Message)
-		}
-		if strings.Contains(result.Message, "0 unclaimed routed bead(s)") {
-			t.Errorf("message = %q, an unread count must never be defaulted to zero", result.Message)
-		}
-		details := strings.Join(result.Details, "\n")
-		if !strings.Contains(details, "dolt unreachable") {
-			t.Errorf("details missing the read error:\n%s", details)
-		}
-	})
+			result := stuckCreatingOver(cfg, cityDir, stuckCreatingByPath(map[string]beads.Store{
+				cityDir: cityStore, repoDir: repoStore, otherDir: beads.NewMemStoreFrom(0, nil, nil),
+			})).Run(&doctor.CheckContext{})
+
+			if result.Status != doctor.StatusWarning {
+				t.Fatalf("status = %v, want warning: %#v", result.Status, result)
+			}
+			if !strings.Contains(result.Message, "SESS-1") {
+				t.Errorf("message = %q, want the stuck session still reported", result.Message)
+			}
+			if !strings.Contains(result.Message, "routed beads unknown") {
+				t.Errorf("message = %q, want the routed count reported as unknown", result.Message)
+			}
+			if strings.Contains(result.Message, "0 unclaimed routed bead(s)") {
+				t.Errorf("message = %q, an unread count must never be defaulted to zero", result.Message)
+			}
+			details := strings.Join(result.Details, "\n")
+			if !strings.Contains(details, "dolt unreachable") {
+				t.Errorf("details missing the read error:\n%s", details)
+			}
+		})
+	}
 }
 
 func TestStuckCreatingSessionsCheckDoesNotCountWorkForSessionWithoutTemplate(t *testing.T) {
@@ -302,7 +427,7 @@ func TestStuckCreatingSessionsCheckDoesNotCountWorkForSessionWithoutTemplate(t *
 		{ID: "GA-1", Title: "unrouted work", Type: "task", Status: "open"},
 	}, nil)
 
-	result := newStuckCreatingSessionsCheck(stuckCreatingBuilderConfig(), cityDir, stuckCreatingStoreFactory(store)).Run(&doctor.CheckContext{})
+	result := stuckCreatingUnsplit(t, stuckCreatingBuilderConfig(), cityDir, store).Run(&doctor.CheckContext{})
 
 	if result.Status != doctor.StatusWarning {
 		t.Fatalf("status = %v, want warning: %#v", result.Status, result)
@@ -315,11 +440,32 @@ func TestStuckCreatingSessionsCheckDoesNotCountWorkForSessionWithoutTemplate(t *
 	}
 }
 
+// Once the doctor runner abandons the check it stops issuing store calls and
+// says what it left unread, instead of reporting a clean bill.
+func TestStuckCreatingSessionsCheckStopsWhenAbandoned(t *testing.T) {
+	cityDir := t.TempDir()
+	store := beads.NewMemStoreFrom(0, []beads.Bead{
+		stuckCreatingSessionBead("SESS-1", "gascity/builder", "creating", 72*time.Hour, true),
+	}, nil)
+	done := make(chan struct{})
+	close(done)
+
+	result := stuckCreatingUnsplit(t, stuckCreatingBuilderConfig(), cityDir, store).Run(&doctor.CheckContext{Done: done})
+
+	if result.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want warning (an abandoned check read nothing it can vouch for): %#v", result.Status, result)
+	}
+	if details := strings.Join(result.Details, "\n"); !strings.Contains(details, "abandoned at its timeout") {
+		t.Errorf("details missing the abandonment note:\n%s", details)
+	}
+}
+
 func TestStuckCreatingSessionsCheckWarnsWhenItHasNothingToLookAt(t *testing.T) {
+	cityDir := t.TempDir()
 	store := beads.NewMemStoreFrom(0, nil, nil)
 	for name, check := range map[string]*stuckCreatingSessionsCheck{
-		"no config":     newStuckCreatingSessionsCheck(nil, t.TempDir(), stuckCreatingStoreFactory(store)),
-		"no bead store": newStuckCreatingSessionsCheck(stuckCreatingBuilderConfig(), t.TempDir(), nil),
+		"no config":     stuckCreatingUnsplit(t, nil, cityDir, store),
+		"no bead store": newStuckCreatingSessionsCheck(stuckCreatingBuilderConfig(), cityDir, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
 			result := check.Run(&doctor.CheckContext{})
@@ -339,7 +485,7 @@ func TestStuckCreatingSessionsCheckIsDetectionOnly(t *testing.T) {
 	store := beads.NewMemStoreFrom(0, []beads.Bead{
 		stuckCreatingSessionBead("SESS-1", "gascity/builder", "creating", 72*time.Hour, true),
 	}, nil)
-	check := newStuckCreatingSessionsCheck(stuckCreatingBuilderConfig(), cityDir, stuckCreatingStoreFactory(store))
+	check := stuckCreatingUnsplit(t, stuckCreatingBuilderConfig(), cityDir, store)
 
 	if check.CanFix() {
 		t.Fatal("expected CanFix to return false; releasing a slot is an operator decision")

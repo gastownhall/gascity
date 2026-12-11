@@ -23,6 +23,7 @@ bd-command-inventory
 legacy-suspended-field
 daemon-session-reconciler
 beads-ledger-feed
+city-suspension
 rollout:beads.conditional_writes
 rollout:beads.guarded_release
 rollout:daemon.formula_v2
@@ -42,12 +43,14 @@ duration-range
 provider-parity
 formula-requirements
 named-always-min-conflict
+scale-check-work-query-correspondence
 instructions-file
 service-secrets-perms
 skill-collision
 skill-dangling-sink
 order-firing-current
 order-outcome-healthy
+order-dispatch-floor
 codex-hooks-drift
 rig-pack-coverage
 pack-runtimes
@@ -66,6 +69,7 @@ jq-binary
 pgrep-binary
 lsof-binary
 beads-role
+bd-version-range
 controller
 supervisor-http-api
 supervisor-unit-ownership
@@ -87,6 +91,7 @@ dangling-blocking-edges
 hold-label-routed-to
 pool-idle-routed-work
 stuck-creating-sessions
+unreachable-routed-work
 v2-demand-migrations
 v2-session-migration
 exec-runtime-identity
@@ -108,6 +113,7 @@ dolt-journal-size
 dolt-log-size
 dolt-config
 dolt-version
+bd-schema
 events-log
 events-log-size
 bd-backup-size
