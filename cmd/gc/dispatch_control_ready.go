@@ -428,12 +428,14 @@ func controlReadyLegReady(dir string, binding beads.Store, includeEphemeral bool
 // loudly: a work query has nowhere to say "this answer is short", so a partial
 // union must not read as a complete queue.
 //
-// Every call reads afresh; nothing is reused by a later scan. The serve loop
+// Every call reads afresh; no row is kept for a later scan. The serve loop
 // re-scans only after it has written (processed a control bead) or after it has
 // waited for another writer (idle re-poll, event wake, follow sweep), so a
 // reused answer is stale on both arms: it re-offers the control bead the loop
 // just closed, and it hides the control bead a worker's close just made ready
-// (ga-vnycm2.9).
+// (ga-vnycm2.9). The one scan that does not get here is the one whose ledger
+// reports no write since a scan that found the queue empty
+// (tryControlReadyScan, dispatch_control_ready_unchanged.go).
 //
 // One Ready read per leg is the whole cost of a scan (ga-vnycm2.19): one
 // `bd ready` call on a bd leg, in-process on file, SQLite and native legs. Each
@@ -538,6 +540,12 @@ var controlReadyLegSourcesFn = controlReadyLegSources
 // readiness, not the decision logic (ga-ak6rt1): candidate precedence,
 // legacy/bare route aliasing, and the instantiating-metadata dedup filter are
 // reproduced exactly by evaluateControlReady.
+//
+// A scan reads the ledger afresh in every case but one: the scope's database
+// reports the working set under which an earlier scan found this dispatcher's
+// queue empty, and that scan is younger than controlReadyUnchangedCeiling
+// (dispatch_control_ready_unchanged.go). The queue is then still empty, and
+// the scan says so without loading the config or opening a store.
 func tryControlReadyScan(workQuery, dir string, env map[string]string) (queue []hookBead, handled bool, err error) {
 	parsed, ok := parseControlReadyQuery(workQuery)
 	if !ok {
@@ -545,9 +553,24 @@ func tryControlReadyScan(workQuery, dir string, env map[string]string) (queue []
 	}
 
 	cityPath := cityForStoreDir(dir)
-	cfg, _ := loadCityConfig(cityPath, io.Discard)
 	envList := mergeRuntimeEnv(os.Environ(), env)
 
+	// The ledger is asked whether it changed before it is asked what is ready,
+	// in that order: a write that lands during the read below then moves the
+	// token the next scan compares.
+	asked := time.Now()
+	key := controlReadyScanKey(dir, workQuery, envList)
+	reading, unchanged := controlReadyIdle.reading(key, dir, cityPath, controlReadyNow())
+	if unchanged {
+		workflowTracef("control-ready scan source=unchanged ready=0 queue=0 dur=%s", time.Since(asked))
+		return []hookBead{}, true, nil
+	}
+	// From here the scan reads the ledger, and how it comes out replaces what
+	// the last one left behind, on every return.
+	emptyQueue := false
+	defer func() { controlReadyIdle.settle(key, reading, emptyQueue) }()
+
+	cfg, _ := loadCityConfig(cityPath, io.Discard)
 	start := time.Now()
 	ready, opened, err := controlReadyLegsReady(dir, cityPath, cfg)
 	if err != nil {
@@ -562,6 +585,10 @@ func tryControlReadyScan(workQuery, dir string, env map[string]string) (queue []
 		}
 	}
 	queue = beadsToHookBeads(evaluateControlReady(ready, parsed, envList))
+	// Only an empty queue drawn from the legs' whole ready set is remembered:
+	// the fallback reads what it can reach of a scope whose legs would not
+	// open, and a ready set at the item limit may be a truncated one.
+	emptyQueue = opened && len(queue) == 0 && len(ready) < controlReadyFallbackLimit
 	workflowTracef("control-ready scan source=%s ready=%d queue=%d dur=%s", source, len(ready), len(queue), time.Since(start))
 	return queue, true, nil
 }
