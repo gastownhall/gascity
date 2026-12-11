@@ -69,9 +69,9 @@ func TestContainerCLIToolsRebuildWithPatchedGRPC(t *testing.T) {
 
 func TestAgentImageRebuildsBDAndGCWithPatchedGRPC(t *testing.T) {
 	const (
-		bdSourceRef    = "7ef2fd05eb0cd3bdbde051f93cfc14ccf270cdde"
-		bdSourceSHA256 = "fcf0e7a23c889b24a6c4cc0edb5053a602d3a410dc1fb0c6efaa5574c3118682"
-		bdBuild        = "7ef2fd05eb0"
+		bdSourceRef    = "98652e20e06d6e1f5d20c54533dd5640119f6bc2"
+		bdSourceSHA256 = "071eb3e07796c5b84f47337a5bc8201f045bc5d136c3f6ea041e5ddc91deb319"
+		bdBuild        = "98652e20e06"
 		bdBranch       = "HEAD"
 	)
 

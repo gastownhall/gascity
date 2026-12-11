@@ -9,11 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading Notes
 
+- **gc links beads v1.4.0, and CI, the k8s agent image and the pinned
+  installer move to bd v1.4.0.** The linked library's schema is v74/31 (main
+  and ignored migration lanes), up from v66/26. A store a bd 1.3.x created or
+  last migrated stays at v66 until an operator runs `bd migrate schema` with
+  bd 1.4 (one-way; back up first with the bd you have now, since bd 1.4
+  refuses `bd export` and `bd backup` on an unmigrated store). gc does not
+  migrate it: the library refuses to open a behind store unless
+  `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE` is set in gc's own
+  environment, so do not export either where gc runs. The library also
+  refuses a server-mode open of any `dolt sql-server` older than 2.6.0,
+  including external servers gc does not manage: upgrade such a server to
+  Dolt 2.6.0 or newer and restart it. A gc-managed server started by an older
+  Dolt keeps running it until `gc stop` and `gc start`. A split city's
+  `gc bd` now also runs bd 1.4.0, and refuses bd 1.4's new `versions` command
+  there until it is vetted.
+
 - **`beads.allow_schema_behind_migrate` never migrates a database across a
   beads series, and gc's own store opens never carry bd's
   `BD_ALLOW_MIGRATE`.** The opt-in now lets gc's own store migrate only a
   database already in the linked beads series (main schema cursor at or
-  above the series' first release, v66 for beads 1.3) and only while the
+  above the series' first release, v74 for beads 1.4) and only while the
   pinned bd is not of an older series; anything else fails the native-store
   preflight and stays on bd, with the `bd migrate schema` an operator runs.
   An opted-in scope on an external Dolt endpoint whose schema the preflight
@@ -68,7 +84,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which is one-way); at or above it, install a bd 1.4.x release or a Gas City
   release that supports bd 1.5. A prerelease counts as its release, and a bd
   whose version is not a release version (`dev`) is allowed with a warning.
-  `GC_BD_VERSION_GUARD=warn` (exactly that value, the v1.5.2 name) turns the
+  The floor applies to every bd, bd-enterprise builds included (they report
+  1.3.4 and are refused like any other bd below the range). The same range
+  now also governs the supervisor's city start and `gc doctor`'s
+  `bd-version-range` check. `GC_BD_VERSION_GUARD=warn` (exactly that value, the v1.5.2 name) turns the
   refusal into a warning. A city with no bd provider never runs bd. The bd
   pack's `check-bd` doctor check and the minimum-supported bd
   (`BD_PREV_VERSION`) move to 1.4.0 with it.
@@ -92,8 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     creates lives in the infrastructure store, so `gc sling <target> <root>`
     refuses it and names the launch to use instead: `gc sling <target>
     <formula> --formula`, or `--on <formula>` against a work bead.
-  - Its bd must be one a split city's `gc bd` runs: bd 1.3.2, 1.3.3 or 1.3.4,
-    or the pinned Enterprise 1.3.0 build, reached directly rather than
+  - Its bd must be one a split city's `gc bd` runs: bd 1.3.2, 1.3.3, 1.3.4 or
+    1.4.0, or the pinned Enterprise 1.3.0 build, reached directly rather than
     through a shim or wrapper script. With OSS bd 1.3.0 or 1.3.1, or a bd gc
     cannot match to a pinned command tree, `gc init` starts the city
     single-store and says why.
