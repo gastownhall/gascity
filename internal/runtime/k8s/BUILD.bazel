@@ -54,6 +54,7 @@ go_test(
         "channel_boundary_test.go",
         "channel_launch_test.go",
         "channel_legacy_pod_test.go",
+        "channel_mount_test.go",
         "channel_rbac_test.go",
         "channel_routing_test.go",
         "channel_start_integration_test.go",
