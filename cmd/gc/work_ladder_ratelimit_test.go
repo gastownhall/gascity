@@ -980,6 +980,7 @@ func TestWorkLadderRateLimitVocabularyMatchesTheEvent(t *testing.T) {
 		string(workladder.RateLimitCauseServed):              events.WorkRateLimitedCauseServed,
 		string(workladder.RateLimitCauseStale):               events.WorkRateLimitedCauseStale,
 		string(workladder.RateLimitCauseConversationChanged): events.WorkRateLimitedCauseConversationChanged,
+		string(workladder.RateLimitCauseNamedSession):        events.WorkRateLimitedCauseNamedSession,
 	} {
 		if core != wire {
 			t.Errorf("workladder %q is %q on the wire", core, wire)

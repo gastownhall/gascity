@@ -491,7 +491,7 @@ func TestRateLimitHeld(t *testing.T) {
 	for _, tc := range []struct {
 		hold  RestartHold
 		cause RateLimitCause
-	}{{RestartHoldAttached, RateLimitCauseAttached}, {RestartHoldAwaitingHuman, RateLimitCauseAwaitingHuman}} {
+	}{{RestartHoldAttached, RateLimitCauseAttached}, {RestartHoldAwaitingHuman, RateLimitCauseAwaitingHuman}, {RestartHoldNamedSession, RateLimitCauseNamedSession}} {
 		t.Run(string(tc.cause), func(t *testing.T) {
 			prev, o := confirmedPass(openSince(since))
 			o.RestartHold = tc.hold

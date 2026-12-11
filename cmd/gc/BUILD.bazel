@@ -2781,6 +2781,7 @@ go_test(
         "work_assignment_test.go",
         "work_assignment_write_test.go",
         "work_ladder_lane_test.go",
+        "work_ladder_named_test.go",
         "work_ladder_notice_test.go",
         "work_ladder_ratelimit_property_test.go",
         "work_ladder_ratelimit_test.go",

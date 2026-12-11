@@ -26,7 +26,7 @@ type DecodeIssue struct {
 func (d *DecodeIssue) Error() string { return d.Cell + ": " + d.Reason }
 
 var (
-	kindNames = map[Kind]string{KindTrigger: "trigger", KindContinuation: "continuation", KindClaim: "claim"}
+	kindNames = map[Kind]string{KindTrigger: "trigger", KindContinuation: "continuation", KindClaim: "claim", KindRouted: "routed"}
 	rungNames = map[Rung]string{RungAssigned: "assigned", RungClaimed: "claimed", RungStarted: "started", RungEscalated: "escalated"}
 	srcNames  = map[StartSource]string{
 		SrcAgent: "agent", SrcExecutionClaimStarted: "execution_claim_started",

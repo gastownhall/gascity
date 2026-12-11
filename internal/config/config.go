@@ -3294,7 +3294,11 @@ type DaemonConfig struct {
 	// controller restart.
 	SessionReconciler string `toml:"session_reconciler,omitempty" jsonschema:"enum=legacy,enum=v2,enum=off,enum=auto,enum=require"`
 	// WorkLadder selects how the v2 reconciler paces outstanding work on pool
-	// seats. "on" (default) runs the work-progress ladder: nudges back off from
+	// seats and on on_demand configured named sessions, whose open, unassigned
+	// work routed to them it only nudges (one alert after the third
+	// unanswered nudge; never released or recycled, and never restarted
+	// fresh: a rate-limited named session's restart waits and one alert says
+	// so). "on" (default) runs the work-progress ladder: nudges back off from
 	// 3 to 60 minutes and never stop, a started claim is recycled at most once
 	// and then escalated, and an unstarted claim is released after its third
 	// unanswered nudge (a nudge the seat could not take, such as one held at
