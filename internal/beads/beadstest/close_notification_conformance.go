@@ -80,6 +80,22 @@ func RunCloseNotificationTests(t *testing.T, newBacking func(t *testing.T) beads
 			_, err := cs.RefreshRow(seed.ID)
 			mustNoErr(t, "RefreshRow", err)
 		}},
+		{"ExternalCloseThenRejectedGuard", func(backing beads.Store) bool {
+			_, ok := beads.AssignmentGuardedUpdaterFor(backing)
+			return ok
+		}, func(t *testing.T, cs *beads.CachingStore, backing beads.Store, seed beads.Bead) {
+			// The teardown-release shape (gastownhall/gascity#5370): the close
+			// lands behind the cache, then the session's guarded release write
+			// on the cached open row is refused. The settling live list below
+			// then installs the closed row over the eviction baseline, so the
+			// read path must announce the close.
+			mustNoErr(t, "backing Close", backing.Close(seed.ID))
+			updated, err := cs.UpdateIfAssignment(seed.ID, "open", "", beads.UpdateOpts{Metadata: map[string]string{"gc.note": "value"}})
+			mustConditional(t, "UpdateIfAssignment on the closed row", err)
+			if updated {
+				t.Fatal("UpdateIfAssignment on the closed row updated, want the guard refused")
+			}
+		}},
 		{"ExternalCloseSeenByPrime", always, func(t *testing.T, cs *beads.CachingStore, backing beads.Store, seed beads.Bead) {
 			mustNoErr(t, "backing Close", backing.Close(seed.ID))
 			mustNoErr(t, "Prime", cs.Prime(context.Background()))

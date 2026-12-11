@@ -1076,12 +1076,24 @@ func (c *CachingStore) absorbFreshLocked(id string, bead Bead, now time.Time, op
 	if !hadPrevious && opts.evicted != nil {
 		previous, hadPrevious = *opts.evicted, true
 	}
+	// Close tracking only: with no row held and no evicted row supplied, the
+	// eviction baseline a rejected conditional write left behind still stands
+	// where this install lands, and a close installed over it is the close of
+	// a row the cache held open (gastownhall/gascity#5370). The baseline feeds
+	// nothing else — it is not a served row, so the read-update tracker and
+	// the read-install fence keep the unheld verdict.
+	closePrevious, closeHadPrevious := previous, hadPrevious
+	if !closeHadPrevious && opts.evicted == nil && !opts.closeAnnounced && !opts.closeClaimed {
+		if baseline, ok := c.closeBaselineLocked(id); ok {
+			closePrevious, closeHadPrevious = baseline, true
+		}
+	}
 	bead = c.absorbReadyProjectionLocked(id, bead, opts)
 	c.beads[id] = cloneBead(bead)
 	// From here the held row is the id's close baseline: every install drops
 	// the eviction baseline a conditional write left behind.
 	delete(c.evictedOpen, id)
-	c.trackCloseTransitionLocked(id, previous, hadPrevious, bead, opts.closeAnnounced, opts.closeClaimed)
+	c.trackCloseTransitionLocked(id, closePrevious, closeHadPrevious, bead, opts.closeAnnounced, opts.closeClaimed)
 	c.trackReadUpdateLocked(id, previous, hadPrevious, bead, opts.announceRead)
 	switch opts.depsMode {
 	case depsExplicit:

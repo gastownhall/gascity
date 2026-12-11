@@ -884,3 +884,49 @@ func TestCloseMatrixExternalCloseThenRejectedConditionalWrite(t *testing.T) {
 		})
 	}
 }
+
+// TestCloseMatrixExternalCloseThenRejectedConditionalWriteThenRead is the read
+// twin of TestCloseMatrixExternalCloseThenRejectedConditionalWrite: after the
+// close behind the cache and the refused conditional write leave the open row
+// as a close baseline, a reader installs the closed row over the baseline
+// before any reconcile pass. With no clock advance the local-write hold stays
+// in force, so a pass would announce nothing — the read path alone must
+// announce exactly one bead.closed, and neither the settle nor a second pass
+// may repeat it (gastownhall/gascity#5370).
+func TestCloseMatrixExternalCloseThenRejectedConditionalWriteThenRead(t *testing.T) {
+	t.Parallel()
+	racers := closeMatrixRacers()
+	if len(racers) < 3 || racers[0].name != "LiveList" || racers[1].name != "DirtyGet" || racers[2].name != "RefreshRow" {
+		t.Fatalf("racers 0-2 = %s, %s, %s, want LiveList, DirtyGet, RefreshRow", racers[0].name, racers[1].name, racers[2].name)
+	}
+	for _, r := range closeMatrixRejections() {
+		for _, racer := range racers[:3] {
+			t.Run(r.name+"/"+racer.name, func(t *testing.T) {
+				t.Parallel()
+				backing, cs, rec, _, seed := newCloseMatrixClockCache(t, r.seedMeta)
+				preClose, err := backing.Get(seed.ID)
+				if err != nil {
+					t.Fatalf("backing Get before the close: %v", err)
+				}
+				// The close lands behind the cache; the write guarding the
+				// cached open row is refused and evicts it.
+				if err := backing.MemStore.Close(seed.ID); err != nil {
+					t.Fatalf("close behind the cache: %v", err)
+				}
+				rejected, err := r.reject(cs, seed.ID, preClose.Revision)
+				if err != nil {
+					t.Fatalf("conditional write %s: %v", r.name, err)
+				}
+				if !rejected {
+					t.Fatalf("conditional write %s unexpectedly succeeded", r.name)
+				}
+				if got := rec.count("bead.closed", seed.ID, "closed"); got != 0 {
+					t.Fatalf("bead.closed before the racing read = %d, want 0; events=%s", got, rec)
+				}
+				racer.read(t, cs, seed.ID)
+				settleCloseMatrix(t, cs)
+				assertOneBeadClosed(t, rec, seed.ID)
+			})
+		}
+	}
+}
