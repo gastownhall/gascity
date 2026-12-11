@@ -943,6 +943,30 @@ func TestCloseMatrixRejectedConditionalWriteOnOpenRow(t *testing.T) {
 	}
 }
 
+// TestCloseMatrixOwnCloseAfterRejectedConditionalWrite: after a rejection
+// evicted a row that stays open, each of the cache's own closing writes
+// announces its close once, alone or with a reader racing its backing write.
+func TestCloseMatrixOwnCloseAfterRejectedConditionalWrite(t *testing.T) {
+	t.Parallel()
+	racers := append([]closeMatrixRacer{{"Alone", func(*testing.T, *CachingStore, string) {}}}, closeMatrixRacers()...)
+	for _, w := range closeMatrixWriters() {
+		for _, r := range racers {
+			t.Run(w.name+"/"+r.name, func(t *testing.T) {
+				t.Parallel()
+				backing, cs, rec, seed := newCloseMatrixCache(t, true)
+				rejectOnOpenRow(t, cs, seed.ID)
+				backing.afterWrite = func() { r.read(t, cs, seed.ID) }
+				if err := w.close(cs, seed.ID); err != nil {
+					t.Fatalf("%s: %v", w.name, err)
+				}
+				settleCloseMatrix(t, cs)
+				assertOneBeadClosed(t, rec, seed.ID)
+				assertNoCloseBaselines(t, cs)
+			})
+		}
+	}
+}
+
 // TestCloseMatrixRejectedConditionalWriteEdges pins the close baseline's
 // lifetime around the reported path: an external close followed by a
 // rejected UpdateIfAssignment.

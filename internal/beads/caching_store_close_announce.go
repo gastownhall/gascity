@@ -282,7 +282,8 @@ func (c *CachingStore) announceUnannouncedCloses() {
 // does not announce again. With no cached row, or one held only silently
 // (heldSilentlyLocked), uncachedOwns decides: a write that itself closed the
 // bead owns its close; one that merely refreshed an uncached row does not.
-// Even a write that closed the bead declines when closed, the row it is
+// A close baseline (evictedOpen) counts as a held open row, and the claim
+// drops it. Even a write that closed the bead declines when closed, the row it is
 // about to announce, is a close this cache announced recently
 // (announcedCloseCoversLocked): its backing close was a no-op on a row
 // closed already, whose close a re-scan or refresh announced before the row
@@ -299,6 +300,14 @@ func (c *CachingStore) announceUnannouncedCloses() {
 func (c *CachingStore) claimCloseLocked(id string, closed *Bead, uncachedOwns, fenced bool) bool {
 	if c.dropQueuedCloseLocked(id) {
 		return true
+	}
+	if _, held := c.beads[id]; !held {
+		if _, ok := c.evictedOpen[id]; ok {
+			// The close baseline of an evicted open row: this close is
+			// the one it stands in for.
+			delete(c.evictedOpen, id)
+			return true
+		}
 	}
 	previous, held := c.beads[id]
 	if !held || c.heldSilentlyLocked(id, previous) {
