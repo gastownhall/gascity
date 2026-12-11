@@ -61,7 +61,11 @@ func primeHookContextSuffix(cityPath string, sessionStart *primeSessionStart, st
 		// and it excludes the auto-handoff messages already rendered above so a
 		// beadmail-backed ordinary provider does not double-render them.
 		if !startMail.ownSessionClosed {
-			mail.text += primeUnreadMailInjectionFromInbox(startMail.autoHandoffIDs, startMail.ordinaryProvider, startMail.inbox, defaultMailIdentity())
+			mailbox := startMail.ownMailbox
+			if mailbox == "" {
+				mailbox = defaultMailIdentity()
+			}
+			mail.text += primeUnreadMailInjectionFromInbox(startMail.autoHandoffIDs, startMail.ordinaryProvider, startMail.inbox, mailbox)
 		}
 	}
 	return primeHookContextInjection{text: step.contentFor(cityPath) + mail.text, afterDelivery: mail.afterDelivery}
@@ -76,6 +80,12 @@ type sessionStartMail struct {
 	autoHandoffIDs   map[string]bool
 	ordinaryProvider mail.Provider
 	inbox            *beadmail.Inbox
+	// ownMailbox is the mailbox of the hook's own session (its alias, or its
+	// bead id when it has none), set when GC_SESSION_ID resolved to a session.
+	// The ordinary-mail block names it, since that session's inbox holds every
+	// message the block counts; without it the block names the first identity
+	// candidate it read.
+	ownMailbox string
 	// ownSessionClosed is set when the hook's own session bead is closed:
 	// neither block surfaces mail (refuseClosedHookSession).
 	ownSessionClosed bool
@@ -272,6 +282,7 @@ func sessionStartMailInjection(store beads.Store, live *session.Info, cityPath s
 			return startMail
 		}
 		startMail.inbox = inbox
+		startMail.ownMailbox = target.display
 		messages = inbox.UnreadAutoHandoffs()
 	} else {
 		messages, err = mp.CheckAutoHandoffs(target.recipients)

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -222,6 +223,21 @@ func TestPrimeInjectMailContentSurfacesUnreadMailForPromptlessWake(t *testing.T)
 	}
 	if !strings.Contains(got, "please review the auth PR") {
 		t.Fatalf("prime mail injection missing the seeded message body:\n%s", got)
+	}
+}
+
+// assertMailFooterNamesOnlyMailbox fails unless every 'gc mail inbox' command
+// in an injected mail block names mailbox: never the bare form an agent's tool
+// shell resolves to the human mailbox, and never another mailbox.
+func assertMailFooterNamesOnlyMailbox(t *testing.T, what, text, mailbox string) {
+	t.Helper()
+	if !strings.Contains(text, "or 'gc mail inbox "+mailbox+"' to see all.") {
+		t.Errorf("%s: footer does not name 'gc mail inbox %s':\n%s", what, mailbox, text)
+	}
+	for _, named := range regexp.MustCompile(`'gc mail inbox( [^']*)?'`).FindAllStringSubmatch(text, -1) {
+		if strings.TrimSpace(named[1]) != mailbox {
+			t.Errorf("%s: found %s, want every inbox command to name %q:\n%s", what, named[0], mailbox, text)
+		}
 	}
 }
 
@@ -1681,4 +1697,29 @@ func TestDoPrimeWithHook_DevNullStdinLetsEnvMarkersRoute(t *testing.T) {
 	if !strings.Contains(out, "[gastown] worker") {
 		t.Fatalf("stdout = %q, want hook beacon", out)
 	}
+}
+
+// TestPrimeHookMailFootersNameOwnMailbox: a managed session whose GC_SESSION_ID
+// resolves to its session bead gets both SessionStart mail blocks, the
+// auto-handoff one and the ordinary-mail one, naming its own mailbox (its
+// alias), not the bead id GC_SESSION_ID carries and not the bare command an
+// agent's tool shell resolves to the human mailbox.
+func TestPrimeHookMailFootersNameOwnMailbox(t *testing.T) {
+	f := newHookBudgetFixture(t)
+	f.autoHandoff(t)
+	f.sendMail(t, "status please")
+
+	run := recordHookCommand(t, func(stdout, stderr io.Writer) int { return primeHook(t, f, stdout, stderr) })
+	if run.code != 0 {
+		t.Fatalf("prime --hook = %d; stderr=%s", run.code, run.stderr)
+	}
+	for _, want := range []string{"context cycle", "status please"} {
+		if !strings.Contains(run.stdout, want) {
+			t.Fatalf("prime --hook output missing %q:\n%s", want, run.stdout)
+		}
+	}
+	if n := strings.Count(run.stdout, "or 'gc mail inbox "+hookBudgetIdentity+"' to see all."); n != 2 {
+		t.Errorf("footers naming 'gc mail inbox %s' = %d, want 2 (auto-handoff and ordinary blocks):\n%s", hookBudgetIdentity, n, run.stdout)
+	}
+	assertMailFooterNamesOnlyMailbox(t, "prime --hook", run.stdout, hookBudgetIdentity)
 }
