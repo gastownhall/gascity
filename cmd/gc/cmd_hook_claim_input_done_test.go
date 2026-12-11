@@ -554,3 +554,58 @@ func TestSkipDoneWorkflowPreservesRecordedOutcomesAndExistingMetadata(t *testing
 		t.Errorf("the root's input convoy id was clobbered by the skip close")
 	}
 }
+
+// A pool that grew from one seat no longer has a seat carrying its bare name,
+// but the input its canonical seat claimed is still held under that name, one
+// of the claiming seat's route targets: it is this lane's work, not handed off,
+// so the workflow is kept. A member held by another lane still retires it
+// (#9761).
+func TestRetireDoneWorkflowCandidatesKeepsInputHeldUnderOwnRouteTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name, holder string
+		retired      bool
+	}{
+		{name: "pool's own name", holder: "rig/worker", retired: false},
+		{name: "another lane", holder: "sysadmin/gastown.refinery", retired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, root, step := seedDoneWorkflow(t, "open")
+			members, err := convoy.MembersIn(convoy.MemberClasses{Convoy: beadstest.Work(store)}, root.Metadata[beadmeta.InputConvoyIDMetadataKey], true)
+			if err != nil || len(members) != 1 {
+				t.Fatalf("convoy.Members = %d, %v; want 1 member", len(members), err)
+			}
+			if err := store.Update(members[0].ID, beads.UpdateOpts{Status: strPtr("in_progress"), Assignee: strPtr(tc.holder)}); err != nil {
+				t.Fatalf("update work: %v", err)
+			}
+			retired := ""
+			ops := hookClaimOps{
+				InputVerdict: func(ctx context.Context, _ string, _ []string, candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
+					return workflowInputDone(ctx, beadstest.Work(store), candidate, identityCandidates, prove)
+				},
+				RetireWorkflow: func(_ context.Context, _ string, _ []string, verdict workflowInputVerdict) error {
+					retired = verdict.RootID
+					return nil
+				},
+			}
+			// A suffixed seat: its identities leave the bare template out; the
+			// bare template is only a route target.
+			opts := hookClaimOptions{
+				Assignee:           "rig/worker-2",
+				IdentityCandidates: []string{"rig/worker-2", "gc-seat-2"},
+				RouteTargets:       []string{"rig/worker"},
+			}
+			var stderr bytes.Buffer
+			kept := retireDoneWorkflowCandidates([]beads.Bead{step}, opts, ops, "/rig", &stderr)
+			if got := retired == root.ID; got != tc.retired {
+				t.Fatalf("retired = %v (root %q, kept %d, stderr %q), want %v", got, retired, len(kept), stderr.String(), tc.retired)
+			}
+			wantKept := 1
+			if tc.retired {
+				wantKept = 0
+			}
+			if len(kept) != wantKept {
+				t.Fatalf("kept %d candidates, want %d", len(kept), wantKept)
+			}
+		})
+	}
+}

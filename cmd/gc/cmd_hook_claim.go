@@ -2358,7 +2358,11 @@ func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions
 func hookRetireIfInputSettled(candidate beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), hookClaimMutationTimeout)
 	defer cancel()
-	verdict, err := ops.InputVerdict(ctx, dir, opts.Env, candidate, opts.IdentityCandidates, ops.ProveInputAbsent)
+	// Input held under one of this seat's route targets is this lane's too: a
+	// pool that grew from one seat keeps its canonical seat's claims under the
+	// bare name, which IdentityCandidates leaves out for adoption (#9761).
+	lane := hookClaimIdentityCandidates(append(append([]string{}, opts.IdentityCandidates...), opts.RouteTargets...)...)
+	verdict, err := ops.InputVerdict(ctx, dir, opts.Env, candidate, lane, ops.ProveInputAbsent)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc hook --claim: checking input convoy for %s: %v\n", candidate.ID, err) //nolint:errcheck
 		return false
