@@ -342,6 +342,12 @@ const (
 	// Serving it would hand this city another work store's sessions, mail and
 	// workflows, so boot and the storage verbs refuse.
 	infraMigrationIdentityMismatch
+	// infraMigrationBindingCorrupt reports a converged binding whose database
+	// SQLite reports as damaged (PRAGMA quick_check, proveInfraBindingPages).
+	// Every read that reaches a damaged page fails, so the controller's boot
+	// refuses it, and the remedy is the operator's: restore the binding from
+	// a snapshot they choose.
+	infraMigrationBindingCorrupt
 )
 
 // String names the outcome for operator-visible diagnostics and test failures.
@@ -367,6 +373,8 @@ func (o infraMigrationOutcome) String() string {
 		return "retained-copies"
 	case infraMigrationIdentityMismatch:
 		return "identity-mismatch"
+	case infraMigrationBindingCorrupt:
+		return "binding-corrupt"
 	}
 	return fmt.Sprintf("infraMigrationOutcome(%d)", int(o))
 }
@@ -424,6 +432,11 @@ type infraMigrationReport struct {
 	ServedBinding  string
 	ServedProvider string
 	ServedNotePath string
+	// Snapshots carries the binding-corrupt evidence: the complete binding
+	// snapshots the operator can restore from, per directory, read when the
+	// damage was found. It travels on the report for the same reason
+	// Stranded does.
+	Snapshots []infraBindingSnapshotDir
 	// Cleared carries the cleared note on the genesis-blocked refusal of a
 	// revert to the work binding after the work store was cleared: the city
 	// would start with no infrastructure state, and the refusal names the
@@ -681,6 +694,11 @@ func infraMigrationOperatorAdvice(report infraMigrationReport, logPrefix string)
 		} else {
 			situation = fmt.Sprintf("%s: this city's infrastructure binding %q could NOT be verified (reason above), so nothing here proved it is safe to serve from.", logPrefix, report.Target.Binding)
 		}
+	case infraMigrationBindingCorrupt:
+		// A complete sentence of its own: neither canned tail applies, because
+		// the binding is the only copy of what it holds and the remedy is a
+		// restore of it, never a revert away from it.
+		return infraBindingCorruptAdvice(report, logPrefix, "the city is not started")
 	case infraMigrationIdentityMismatch:
 		situation = fmt.Sprintf("%s: binding %q (%s) belongs to a different work store than this city does: %v. Serving it would hand this city the sessions, messages and workflows of another work store. Restore the work store the binding was converged from, or archive %s and start fresh.",
 			logPrefix, report.Target.Binding, report.Target.MarkerPath(), report.Fault, report.Target.Root)
@@ -1035,6 +1053,11 @@ func checkInfraClassConvergenceWith(cityPath string, cfg *config.City, logPrefix
 	}
 	report := inspectInfraConvergenceWith(cityPath, target, logPrefix, stderr, opts)
 	report.Target = target
+	if report.Outcome == infraMigrationBindingCorrupt {
+		// The revert evidence is read off the binding, which is damaged; the
+		// advice for this outcome never offers the revert.
+		return report
+	}
 	report.BindingProvenEmpty, report.BindingProbe = infraBindingHoldsNothing(target)
 	return report
 }
@@ -1074,6 +1097,16 @@ func inspectInfraConvergenceWith(cityPath string, target infraBindingTarget, log
 	}
 	switch state {
 	case infraConvergenceMarked:
+		if opts.proveBindingPages {
+			if err := proveInfraBindingPages(target, logPrefix, stderr); err != nil {
+				if errors.Is(err, beads.ErrSQLiteCorrupt) {
+					return infraBindingCorruptReport(cityPath, target, err)
+				}
+				report := say(err)
+				report.Transient = isTransientStoreFault(err)
+				return report
+			}
+		}
 		return confirmInfraConvergenceWith(cityPath, target, logPrefix, stderr, opts)
 	case infraConvergenceStale:
 		// A marker recording another work store holds first: the re-copy the

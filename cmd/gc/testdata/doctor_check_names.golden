@@ -78,6 +78,7 @@ agent-sessions
 zombie-sessions
 orphan-sessions
 bd-split-store
+storage-binding-integrity
 beads-store
 v2-routed-to-namespace
 executor-identity-residue

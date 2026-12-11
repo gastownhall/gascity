@@ -36,6 +36,7 @@ go_library(
         "@in_gopkg_yaml_v3//:yaml_v3",
         "@org_golang_x_sync//singleflight",
         "@org_modernc_sqlite//:sqlite",
+        "@org_modernc_sqlite//lib",
     ] + select({
         "@rules_go//go/platform:android": [
             "@org_golang_x_sys//unix",

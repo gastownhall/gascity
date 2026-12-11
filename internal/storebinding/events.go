@@ -30,8 +30,9 @@ type StorageBindingOutcomePayload struct {
 	// Outcome names what was concluded, and it is FINER than the event type.
 	// Six types carry the outcomes: not-configured, converged, genesis,
 	// uncheckable and stranded each have a type to themselves, while
-	// unconverged, born-split-blocked, genesis-blocked, retained-copies and
-	// identity-mismatch all arrive as storage.binding.unconverged.
+	// unconverged, born-split-blocked, genesis-blocked, retained-copies,
+	// identity-mismatch and binding-corrupt all arrive as
+	// storage.binding.unconverged.
 	//
 	// Those share a type because a subscriber branches on "is this city
 	// serving" and all of them answer no; they keep distinct outcomes because an

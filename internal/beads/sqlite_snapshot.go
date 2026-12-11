@@ -10,6 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // VacuumSQLiteInto writes an exact copy of the SQLite database at src to dst
@@ -49,19 +52,9 @@ func VacuumSQLiteInto(ctx context.Context, src, dst string) error {
 func SQLiteIntegrityCheck(ctx context.Context, path string) error {
 	var problems []string
 	err := withImmutableSQLite(path, func(db *sql.DB) error {
-		rows, err := db.QueryContext(ctx, "PRAGMA integrity_check")
-		if err != nil {
-			return err
-		}
-		defer rows.Close() //nolint:errcheck // read-only cursor
-		for rows.Next() {
-			var line string
-			if err := rows.Scan(&line); err != nil {
-				return err
-			}
-			problems = append(problems, line)
-		}
-		return rows.Err()
+		var err error
+		problems, err = sqliteCheckRows(ctx, db, "PRAGMA integrity_check")
+		return err
 	})
 	if err != nil {
 		return fmt.Errorf("integrity check: %w", err)
@@ -73,6 +66,78 @@ func SQLiteIntegrityCheck(ctx context.Context, path string) error {
 		return fmt.Errorf("integrity check of %s: no answer", path)
 	}
 	return fmt.Errorf("integrity check of %s failed: %s", path, strings.Join(problems, "; "))
+}
+
+// ErrSQLiteCorrupt is SQLiteQuickCheck's verdict on a database whose pages
+// SQLite reports as damaged: a quick_check finding, or a read refused as
+// SQLITE_CORRUPT or SQLITE_NOTADB.
+var ErrSQLiteCorrupt = errors.New("sqlite database is corrupt")
+
+// SQLiteQuickCheck runs PRAGMA quick_check(1) on the database at path and
+// returns an error wrapping ErrSQLiteCorrupt when SQLite reports damage.
+//
+// It reads every page, so it costs time in proportion to the database's
+// size. It opens one read-only connection with no mmap window, so it never
+// writes the database, never checkpoints its WAL, reads what a live writer
+// has committed to the WAL, and is safe beside that writer; a damaged page is
+// an error, not a fault. A missing file is an error wrapping fs.ErrNotExist,
+// and nothing is created. Any other failure to run the check (a busy
+// database, a permission fault, an I/O error, a canceled ctx) is returned
+// with context and does not wrap ErrSQLiteCorrupt: it is a fact about the
+// check, not about the database.
+func SQLiteQuickCheck(ctx context.Context, path string) error {
+	if _, err := os.Stat(path); err != nil {
+		return fmt.Errorf("quick_check of %s: %w", path, err)
+	}
+	db, err := sql.Open("sqlite", sqliteSnapshotSourceDSN(path))
+	if err != nil {
+		return sqliteQuickCheckFault(path, err)
+	}
+	defer db.Close() //nolint:errcheck // read-only handle
+	db.SetMaxOpenConns(1)
+	findings, err := sqliteCheckRows(ctx, db, "PRAGMA quick_check(1)")
+	if err != nil {
+		return sqliteQuickCheckFault(path, err)
+	}
+	switch {
+	case len(findings) == 1 && findings[0] == "ok":
+		return nil
+	case len(findings) == 0:
+		return fmt.Errorf("PRAGMA quick_check of %s: no answer", path)
+	}
+	return fmt.Errorf("%w: PRAGMA quick_check of %s: %s", ErrSQLiteCorrupt, path, strings.Join(findings, "; "))
+}
+
+// sqliteQuickCheckFault wraps an error that stopped SQLiteQuickCheck. Only an
+// error whose primary SQLite result code is SQLITE_CORRUPT or SQLITE_NOTADB
+// (a damaged page or header) is classified as ErrSQLiteCorrupt.
+func sqliteQuickCheckFault(path string, err error) error {
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) {
+		switch sqliteErr.Code() & 0xff {
+		case sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB:
+			return fmt.Errorf("%w: PRAGMA quick_check of %s: %w", ErrSQLiteCorrupt, path, err)
+		}
+	}
+	return fmt.Errorf("PRAGMA quick_check of %s: %w", path, err)
+}
+
+// sqliteCheckRows runs one check pragma and returns every row it answers.
+func sqliteCheckRows(ctx context.Context, db *sql.DB, pragma string) ([]string, error) {
+	rows, err := db.QueryContext(ctx, pragma)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close() //nolint:errcheck // read-only cursor
+	var lines []string
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			return nil, err
+		}
+		lines = append(lines, line)
+	}
+	return lines, rows.Err()
 }
 
 // sqliteSnapshotSourceDSN is the read-only DSN a snapshot reads its source
