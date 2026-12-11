@@ -159,9 +159,13 @@ type proxiedGuardOptions struct {
 	processTable proxyendpoint.ProcessTable
 	probe        func(ctx context.Context, ep proxyendpoint.Endpoint, database string) proxyendpoint.ProbeResult
 	cursors      func(ctx context.Context, pin Pin) (proxyendpoint.Cursors, error)
-	owner        func(ctx context.Context, pin Pin) proxiedOwner
-	ownerEvery   int
-	now          func() time.Time
+	// libraryCursors re-reads a library pin's cursors over the native leaf's
+	// own pool (P3-21): that pin's data port serves only BDPROXY1, which the
+	// probe session behind cursors cannot speak.
+	libraryCursors func(ctx context.Context, native *NativeDoltStore) (proxyendpoint.Cursors, error)
+	owner          func(ctx context.Context, pin Pin) proxiedOwner
+	ownerEvery     int
+	now            func() time.Time
 	// onStep observes each tick's conclusion. Tests use it; production leaves it
 	// nil.
 	onStep func(step proxiedGuardStep)
@@ -179,6 +183,9 @@ func (o proxiedGuardOptions) withDefaults() proxiedGuardOptions {
 	}
 	if o.cursors == nil {
 		o.cursors = proxiedGuardReadCursors
+	}
+	if o.libraryCursors == nil {
+		o.libraryCursors = proxiedGuardLibraryCursors
 	}
 	if o.owner == nil {
 		o.owner = proxiedGuardSocketOwner
@@ -326,7 +333,7 @@ func (g *proxiedGuard) tickSteps(ctx context.Context, n int) proxiedGuardStep {
 	}
 
 	// Step 2 — the cursors. The one demotion the design asks a tick to make.
-	if step := g.checkCursors(ctx, pin); step != proxiedGuardHeld {
+	if step := g.checkCursors(ctx, pin, native); step != proxiedGuardHeld {
 		return step
 	}
 
@@ -375,17 +382,20 @@ func (g *proxiedGuard) checkGeneration(ctx context.Context, pin Pin, native *Nat
 		}
 	}
 	if proxyendpoint.NewPoolKey(record, pin.Database()).SameGeneration(pin.PoolKey()) {
+		if record.RequiresDataAuth() && pin.ViaLibrary() {
+			// A library pin (P3-21): the cursor re-read below goes through the
+			// native leaf's own pool, whose connections speak BDPROXY1, never
+			// a probe session on the port.
+			return proxiedGuardHeld
+		}
 		if record.RequiresDataAuth() {
 			// The cursor re-read (proxiedGuardReadCursors) is a raw
 			// proxyendpoint.Probe on the pinned port: it takes no Record, so
 			// ProbeEndpoint's BDPROXY1 decline does not cover it. A record
 			// that says the data port accepts only bd's handshake gets no
-			// plain MySQL session from this tick. That is the steady state of
-			// a library pin (Pin.ViaLibrary, a BDPROXY1 proxy the linked
-			// library opened through its own proxied arm), whose generation
-			// the record still guards; a marker that appears in place under a
-			// plain pin is a change nobody expects. Either way it decides
-			// nothing here.
+			// plain MySQL session from this tick. A library pin took the arm
+			// above; a marker that appears in place under a plain pin is a
+			// change nobody expects, and it decides nothing here.
 			return proxiedGuardUndecided
 		}
 		return proxiedGuardHeld
@@ -537,8 +547,12 @@ func repinRefusedVerdict(pin Pin, record proxyendpoint.Record, err error) *Proxi
 // and a loaded box all look the same from here, and none of them is evidence
 // that the schema moved; treating one as drift would demote a healthy controller
 // store for a slow tick.
-func (g *proxiedGuard) checkCursors(ctx context.Context, pin Pin) proxiedGuardStep {
-	observed, err := g.opts.cursors(ctx, pin)
+func (g *proxiedGuard) checkCursors(ctx context.Context, pin Pin, native *NativeDoltStore) proxiedGuardStep {
+	read := func() (proxyendpoint.Cursors, error) { return g.opts.cursors(ctx, pin) }
+	if pin.ViaLibrary() {
+		read = func() (proxyendpoint.Cursors, error) { return g.opts.libraryCursors(ctx, native) }
+	}
+	observed, err := read()
 	if err != nil {
 		return proxiedGuardUndecided
 	}
