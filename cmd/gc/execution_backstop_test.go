@@ -2140,3 +2140,29 @@ func TestExecutionBackstopStillDrainsAnUnstartedSeatThatOnlyAnswersBriefly(t *te
 		t.Fatalf("drains %v, step_stalled %d; want exactly one of each; stdout=%s", f.drained, f.stalledEvents(), f.stdout.String())
 	}
 }
+
+// TestExecutionBackstopProgressNeverUnwindsAnEscalationLatch (AC-5): activity
+// past the span on a seat already escalated for this incarnation restarts
+// nothing: no further nudge, step_stalled or drain request.
+func TestExecutionBackstopProgressNeverUnwindsAnEscalationLatch(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	driveToEscalation(t, f)
+	last := f.lastNudgeAt(t)
+	act := last.Add(executionProgressReset + time.Minute)
+	f.workUntil(t, act)
+
+	for _, after := range []time.Duration{idleClaimNudgeGrace, idleClaimNudgeGrace + idleClaimNudgeBackoff} {
+		f.now = act.Add(after)
+		f.tick(t)
+	}
+
+	if f.resetLines() != 0 || f.nudgeCount() != idleClaimNudgeMaxAttempts {
+		t.Fatalf("reset lines %d, nudges %d; want no reset and no nudge past the cap; stdout=%s", f.resetLines(), f.nudgeCount(), f.stdout.String())
+	}
+	if len(f.drained) != 1 || f.stalledEvents() != 1 {
+		t.Fatalf("drains %v, step_stalled %d; want the one escalation only", f.drained, f.stalledEvents())
+	}
+	if got := f.sessionMeta(t, executionClaimNudgeCountKey); got != fmt.Sprint(idleClaimNudgeMaxAttempts) {
+		t.Fatalf("marker count = %q, want the spent budget kept", got)
+	}
+}
