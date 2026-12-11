@@ -283,20 +283,31 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		return fmt.Errorf("%w: ssh session %q", runtime.ErrSessionExists, name)
 	}
 
-	args := []string{"new-session", "-d", "-P", "-F", "#{pane_id}", "-s", name}
-	if cfg.WorkDir != "" {
-		args = append(args, "-c", cfg.WorkDir)
-	}
-	for _, k := range sortedKeys(cfg.Env) {
-		args = append(args, "-e", k+"="+cfg.Env[k])
-	}
-	args = append(args, resolveCommand(cfg))
-
 	// Secret env values never travel in a command line — not the box's, not this
 	// ssh client's. They are staged into private files on the box and referenced
 	// by path (see [stagedEnv]). Staging runs before PreStart because the prelude
-	// PreStart carries is what names the staged file.
+	// PreStart carries is what names the staged file. With no secret, nothing is
+	// staged and new-session goes out as argv.
 	_, secretEnv := runtime.SplitEnvByArgvSafety(cfg.Env)
+	argvLaunch := len(secretEnv) == 0
+
+	// On the argv path every caller-supplied argument goes through
+	// [runtime.TmuxArgvArg]; the staged tmux command file quotes them instead.
+	argvArg := func(s string) string {
+		if argvLaunch {
+			return runtime.TmuxArgvArg(s)
+		}
+		return s
+	}
+	args := []string{"new-session", "-d", "-P", "-F", "#{pane_id}", "-s", name}
+	if cfg.WorkDir != "" {
+		args = append(args, "-c", argvArg(cfg.WorkDir))
+	}
+	for _, k := range sortedKeys(cfg.Env) {
+		args = append(args, "-e", argvArg(k+"="+cfg.Env[k]))
+	}
+	args = append(args, argvArg(resolveCommand(cfg)))
+
 	staged, err := p.stageSecretEnv(ctx, secretEnv, args)
 	if err != nil {
 		return fmt.Errorf("ssh start %q: %w", name, startStepErr(ctx, "staging session env", err))
@@ -492,11 +503,12 @@ func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config
 	if err != nil {
 		return fmt.Errorf("ssh relaunch %q: %w", name, startStepErr(ctx, "agent pane", err))
 	}
+	// respawn-pane always goes out as argv (see [runtime.TmuxArgvArg]).
 	args := []string{"respawn-pane", "-k", "-t", target}
 	if cfg.WorkDir != "" {
-		args = append(args, "-c", cfg.WorkDir)
+		args = append(args, "-c", runtime.TmuxArgvArg(cfg.WorkDir))
 	}
-	args = append(args, resolveCommand(cfg))
+	args = append(args, runtime.TmuxArgvArg(resolveCommand(cfg)))
 	if _, code, err := p.tmux(ctx, name, args...); err != nil {
 		return fmt.Errorf("ssh relaunch %q: %w", name, startStepErr(ctx, "respawn-pane", err))
 	} else if code != 0 {
@@ -956,13 +968,13 @@ func (p *Provider) SetMeta(name, key, value string) error {
 	}
 	ctx, cancel := p.verbContext()
 	defer cancel()
-	args := []string{"set-environment", "-t", sessionTarget(name), key, value}
 	if !runtime.ArgvSecretEnvValue(key, value) {
-		if _, _, err := p.tmux(ctx, name, args...); err != nil {
+		if _, _, err := p.tmux(ctx, name, "set-environment", "-t", sessionTarget(name), key, runtime.TmuxArgvArg(value)); err != nil {
 			return fmt.Errorf("ssh set-meta %q %s: %w", name, key, err)
 		}
 		return nil
 	}
+	args := []string{"set-environment", "-t", sessionTarget(name), key, value}
 	staged, err := p.stageSecretEnv(ctx, map[string]string{key: value}, args)
 	if transportFailed(err) {
 		return fmt.Errorf("ssh set-meta %q %s: %w", name, key, err)
