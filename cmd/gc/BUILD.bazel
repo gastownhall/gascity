@@ -2638,6 +2638,7 @@ go_test(
         "startup_turn_launch_test.go",
         "status_api_url_test.go",
         "status_json_schema_contract_test.go",
+        "status_provider_snapshot_test.go",
         "status_provider_test.go",
         "status_timeouts_windows_test.go",
         "storage_boot_conditional_writes_test.go",
