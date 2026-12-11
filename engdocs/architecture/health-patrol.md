@@ -453,7 +453,17 @@ stubbed `ExecRunner`) with no external infrastructure dependencies. See
   heartbeat rather than fabricate pane output to keep `GetLastActivity()`
   fresh. A hold that lapses with the session still quiet resumes the
   escalation from its persisted attempt count; it does not restart the
-  grace window.
+  grace window. Activity at least 10 minutes after the last nudge does
+  restart the execution backstop's count and grace from that activity
+  (the work ladder's ProgressReset span, read off the activity clock
+  alone: unlike the ladder, the backstop reads no turn outcome, so
+  output from a turn the provider failed counts as progress), judged
+  only on a pass that can act; a short reply, the nudge echo, or a burst
+  inside that span restarts nothing, and an escalation is never unwound,
+  however old its latch, so a lost drain is requested again rather than
+  deferred. A seat that waits on a background run is safe when it
+  claims through `gc hook --claim` (its started claim is held, never
+  drained) or calls `gc runtime heartbeat --duration <d>`.
 
 - **Order dispatch goroutines are drained on controller exit**:
   Each due order launches a goroutine whose completion is tracked
