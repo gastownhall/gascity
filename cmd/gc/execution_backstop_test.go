@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionauto "github.com/gastownhall/gascity/internal/runtime/auto"
 	sessionhybrid "github.com/gastownhall/gascity/internal/runtime/hybrid"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/workladder"
 	"github.com/gastownhall/gascity/pkg/eventexport"
 )
@@ -2228,5 +2229,61 @@ func TestExecutionBackstopGivesAStartedSeatAFreshBudgetAfterProgress(t *testing.
 		if got != wantText {
 			t.Fatalf("nudge %d = %q, want the held-claim text %q", i+1, got, wantText)
 		}
+	}
+}
+
+// TestExecutionBackstopNeverDrainsAHookClaimedSeatWaitingOnABackgroundRun
+// (ga-b4mvkw, AC-7; PR #7119's scenario under the approved design). A seat
+// whose claim the hook recorded in work_started at the row's generation ends
+// its turn to wait on a long background run and answers every nudge with a
+// short turn. Its execution evidence holds it as executing once the nudges
+// are spent: never drained, no execution.step_stalled, however long the
+// wait. The answers sit inside the reset span, so it is the evidence that
+// saves this seat, not the progress reset.
+func TestExecutionBackstopNeverDrainsAHookClaimedSeatWaitingOnABackgroundRun(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	f.cfg.Agents[0].Nudge = "" // the maintainer-city pool templates, verbatim
+	f.workStoreRef = "gascity" // AssignedWorkStoreRefs' bare rig name
+	const token = "incarnation-1"
+	woke := f.now.Add(-20 * time.Minute)
+	cell := fmt.Sprintf(`{"v":1,"claims":[{"store":"rig:gascity","bead":%q,"gen":2,"at":%q,"via":"claim"}]}`,
+		f.work.ID, woke.Add(time.Minute).Format(time.RFC3339))
+	f.setSessionMeta(t, map[string]string{
+		"instance_token": token,
+		"generation":     "2",
+		"last_woke_at":   woke.Format(time.RFC3339),
+	})
+	// work_started is CASOnly: seed it by a CAS, as the hook writes it.
+	if ok, err := f.store.(*beads.MemStore).CompareAndSetMetadataKey(f.session.ID, sessionpkg.WorkStartedKey, "", cell); err != nil || !ok {
+		t.Fatalf("seeding %s: ok=%v err=%v", sessionpkg.WorkStartedKey, ok, err)
+	}
+
+	f.idleFor(t, 10*time.Minute) // the ended turn: quiet
+	f.tick(t)                    // first sighting: stamped started, observed
+
+	// Eight hours of fixture time at one reconcile a minute, the seat
+	// answering each nudge with a short turn right after it lands.
+	nudged := f.nudgeCount()
+	for minute := 0; minute < 8*60; minute++ {
+		f.now = f.now.Add(time.Minute)
+		f.tick(t)
+		if got := f.nudgeCount(); got > nudged {
+			nudged = got
+			f.sp.SetActivity(f.sessName, f.now) // the short answer's output
+		}
+	}
+
+	if len(f.drained) != 0 || f.stalledEvents() != 0 {
+		t.Fatalf("drains %v, step_stalled %d; want neither for a hook-claimed seat waiting on a background run; stdout=%s",
+			f.drained, f.stalledEvents(), f.stdout.String())
+	}
+	if got := f.nudgeCount(); got != idleClaimNudgeMaxAttempts {
+		t.Fatalf("delivered nudges = %d, want the cap %d (then held as executing); stdout=%s", got, idleClaimNudgeMaxAttempts, f.stdout.String())
+	}
+	if got := f.sessionMeta(t, executionClaimHoldKey); !strings.HasPrefix(got, executionHoldExecuting+" ") {
+		t.Fatalf("hold breadcrumb = %q, want %s once the nudges are spent", got, executionHoldExecuting)
+	}
+	if got := f.sessionMeta(t, executionClaimStartedKey); got != token+"|"+f.work.ID {
+		t.Fatalf("started stamp = %q, want %s|%s", got, token, f.work.ID)
 	}
 }
