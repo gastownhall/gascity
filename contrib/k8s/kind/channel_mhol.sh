@@ -6,7 +6,7 @@
 # saturated, and with a throttled reader, N=200 raw samples each. The driver is
 # TestMholControlFramesWaitAtMostOneCountedChunkOverRealTLS in
 # internal/runtime/boxchannel; CI runs it only for its counted writer-priority
-# bound. This script is the LOCAL invocation: it forces Bazel to execute on this
+# bound, at 20 samples per case (GC_MHOL_SAMPLES unset). This script sets 200. This script is the LOCAL invocation: it forces Bazel to execute on this
 # host (no remote executor, no cache, no cached result), reads back the raw
 # samples the test recorded, and writes $MHOL_OUT for the harness report.
 #
@@ -49,7 +49,7 @@ target=//internal/runtime/boxchannel:boxchannel_test
 cmd=(bazel test --config=integration --remote_executor= --remote_cache= --spawn_strategy=local
      --nocache_test_results --test_sharding_strategy=disabled
      --test_filter='^TestMholControlFramesWaitAtMostOneCountedChunkOverRealTLS$'
-     --test_env=GO_TEST_WRAP_TESTV=1 --test_output=errors "$target")
+     --test_env=GO_TEST_WRAP_TESTV=1 --test_env=GC_MHOL_SAMPLES=200 --test_output=errors "$target")
 echo "channel_mhol: ${cmd[*]} (cwd $PWD)" >&2
 rc=0
 "${cmd[@]}" || rc=$?
@@ -81,7 +81,9 @@ record = {
     "cases": {},
 }
 if raw:
-    record["cases"] = json.loads(raw).get("cases", {})
+    parsed = json.loads(raw)
+    record["cases"] = parsed.get("cases", {})
+    record["samples_per_case"] = parsed.get("samples_per_case")
 path = os.environ["MHOL_FILE"]
 handle, temp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".mhol-")
 with os.fdopen(handle, "w") as out:

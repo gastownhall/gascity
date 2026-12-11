@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -35,13 +36,35 @@ import (
 // N raw samples per case, to $TEST_UNDECLARED_OUTPUTS_DIR/mhol-raw.json for the
 // local driver (contrib/k8s/kind/channel_mhol.sh), which turns them into the
 // recorded verdict; a shared executor's wall clock is not a verdict.
+//
+// N is an input: GC_MHOL_SAMPLES unset runs 20 per case (CI), and the local
+// driver sets 200 on its own command line. The count gate applies to every
+// sample at either size, and mhol-raw.json records the count actually run.
 
 const (
-	mholSamples      = 200
+	mholSamplesEnv   = "GC_MHOL_SAMPLES"
+	mholSamplesCI    = 20
 	mholBulkDepth    = 16
 	mholControlGap   = 2 * time.Millisecond
 	mholThrottleRead = 100 * time.Microsecond
 )
+
+// mholSampleCount is the per-case sample count: mholSamplesCI when the
+// variable is unset, otherwise the value, which must be a positive whole
+// number. A set value that is not one is an error, never replaced by a default.
+func mholSampleCount(raw string, set bool) (int, error) {
+	if !set {
+		return mholSamplesCI, nil
+	}
+	if raw == "" || strings.Trim(raw, "0123456789") != "" {
+		return 0, fmt.Errorf("%s=%q: want a positive whole number", mholSamplesEnv, raw)
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("%s=%q: want a positive whole number", mholSamplesEnv, raw)
+	}
+	return n, nil
+}
 
 type mholCase struct {
 	Samples []float64 `json:"samples_ms"`
@@ -162,9 +185,9 @@ func (r *mholRig) produceBulk(ctx context.Context, wg *sync.WaitGroup) {
 	}()
 }
 
-// measure sends mholSamples control frames, one at a time, and records each
+// measure sends n control frames, one at a time, and records each
 // one's enqueue-to-receipt latency.
-func (r *mholRig) measure(t *testing.T, name string, saturated bool, readDelay time.Duration) mholCase {
+func (r *mholRig) measure(t *testing.T, name string, n int, saturated bool, readDelay time.Duration) mholCase {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
@@ -194,7 +217,7 @@ func (r *mholRig) measure(t *testing.T, name string, saturated bool, readDelay t
 		}
 	}
 	out := mholCase{Nproc: runtime.NumCPU()}
-	for len(out.Samples) < mholSamples {
+	for len(out.Samples) < n {
 		// The bulk count is read under the writer's own lock as the control
 		// frame is queued, so the count is exact: at most the one chunk the
 		// pump had already selected is counted after it.
@@ -230,7 +253,46 @@ func (r *mholRig) measure(t *testing.T, name string, saturated bool, readDelay t
 	return out
 }
 
+func TestMholSampleCountIsAnInputAndABadValueFails(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		set  bool
+		want int
+		bad  bool
+	}{
+		{name: "unset is the CI size", want: mholSamplesCI},
+		{name: "200 from the local driver", raw: "200", set: true, want: 200},
+		{name: "10", raw: "10", set: true, want: 10},
+		{name: "zero", raw: "0", set: true, bad: true},
+		{name: "negative", raw: "-5", set: true, bad: true},
+		{name: "not a number", raw: "many", set: true, bad: true},
+		{name: "fractional", raw: "20.5", set: true, bad: true},
+		{name: "set but empty", raw: "", set: true, bad: true},
+		{name: "padded", raw: " 20", set: true, bad: true},
+		{name: "plus sign", raw: "+20", set: true, bad: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := mholSampleCount(tc.raw, tc.set)
+			if tc.bad {
+				if err == nil {
+					t.Fatalf("mholSampleCount(%q) = %d, want an error", tc.raw, got)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("mholSampleCount(%q, set=%v) = %d, %v; want %d", tc.raw, tc.set, got, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestMholControlFramesWaitAtMostOneCountedChunkOverRealTLS(t *testing.T) {
+	raw, set := os.LookupEnv(mholSamplesEnv)
+	n, err := mholSampleCount(raw, set)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name      string
 		saturated bool
@@ -243,10 +305,10 @@ func TestMholControlFramesWaitAtMostOneCountedChunkOverRealTLS(t *testing.T) {
 	record := map[string]mholCase{}
 	for _, tc := range cases {
 		rig := newMholRig(t)
-		got := rig.measure(t, tc.name, tc.saturated, tc.delay)
+		got := rig.measure(t, tc.name, n, tc.saturated, tc.delay)
 		rig.stop()
-		if len(got.Samples) != mholSamples {
-			t.Fatalf("%s: %d samples, want %d", tc.name, len(got.Samples), mholSamples)
+		if len(got.Samples) != n {
+			t.Fatalf("%s: %d samples, want %d", tc.name, len(got.Samples), n)
 		}
 		if got.MaxBulkBeforeControl > 1 {
 			t.Errorf("%s: a control frame waited behind %d bulk chunks, want at most 1", tc.name, got.MaxBulkBeforeControl)
@@ -268,7 +330,7 @@ func TestMholControlFramesWaitAtMostOneCountedChunkOverRealTLS(t *testing.T) {
 	if dir == "" {
 		return
 	}
-	body, err := json.MarshalIndent(map[string]any{"cases": record}, "", "  ")
+	body, err := json.MarshalIndent(map[string]any{"samples_per_case": n, "cases": record}, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
