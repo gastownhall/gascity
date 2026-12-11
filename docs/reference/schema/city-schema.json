@@ -1548,6 +1548,10 @@
           "description": "MaxWakesPerTick caps how many sessions the reconciler may start in a\nsingle tick. Fresh generic pool session-bead creation uses the same\nbudget so the controller does not materialize more ordinary pool sessions\nthan it can wake. Bounded dependency-floor prerequisites are exempt.\nNil (unset) defaults to 5. Values \u003c= 0 are treated as the default — set a\npositive integer to override.",
           "default": 5
         },
+        "max_concurrent_wisps": {
+          "type": "integer",
+          "description": "MaxConcurrentWisps caps how many wisps may be live at once before the\ncontroller's order dispatcher holds back formula orders. A formula order\nthat is due and has cleared its own gates is deferred, not dropped, while\nthe live count is at the cap: it keeps its place in the rotation and is\nconsidered again on the next orders pass. A wisp is live while its root\nis open and, for a molecule or workflow root, while its subtree still has\nopen work. The count covers the graph binding on a split city and the\ncity and rig stores on a single-store city; a v1 poured molecule poured\ninto a rig work ledger on a split city is not counted. Exec orders,\nmanual `gc order run`, webhook-triggered orders and sling are not held\nback. This composes with orders.max_dispatches_per_tick, which bounds how\nmany orders a pass starts: a deferred order spends none of that budget.\nNil or a value \u003c= 0 means unlimited (the default)."
+        },
         "nudge_dispatcher": {
           "type": "string",
           "enum": [

@@ -856,6 +856,50 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 
 	m.prefetchConditionResults(candidates, now)
 
+	// daemon.max_concurrent_wisps holds formula orders back while the city
+	// already runs that many wisps; nil when the city sets no cap.
+	//
+	// The count covers every scope's graph store. On a split city one graph
+	// binding serves every scope, so the city's is the only store read. On a
+	// single-store city each scope store is its own graph store, so the city
+	// and every unsuspended rig are read, reusing the handles this pass opened.
+	wispCap := newOrderWispCap(m.cfg, func(limit int) (int, error) {
+		var counted []beads.Store
+		live := 0
+		for _, sweep := range orderTrackingSweepTargetsForConfig(cityPath, m.cfg) {
+			key := orderStoreTargetKey(sweep.target)
+			scopeStore, ok := stores[key]
+			if !ok {
+				opened, err := m.storeFn(sweep.target)
+				if err != nil {
+					return live, fmt.Errorf("opening %s store: %w", sweep.label, err)
+				}
+				stores[key] = opened
+				scopeStore = opened
+			}
+			graph := m.graphStoreFor(scopeStore)
+			if storeListContains(counted, graph) {
+				continue
+			}
+			counted = append(counted, graph)
+			n, err := m.countLiveOrderWisps(scopeStores(m.cityPath, m.storageRoutes, scopeStore).Graph(), limit-live)
+			live += n
+			if err != nil {
+				return live, fmt.Errorf("counting live wisps in %s graph store: %w", sweep.label, err)
+			}
+			if live >= limit {
+				return live, nil
+			}
+			if !beads.SameStore(graph, scopeStore) {
+				// A relocated graph store is the city's one binding: every
+				// other scope resolves to it too.
+				return live, nil
+			}
+		}
+		return live, nil
+	})
+	defer wispCap.report(m)
+
 	// Phase 2: the fire loop, in two passes over the same rotation order.
 	//
 	// A due condition order is not a sweep asking for its turn. Its check has
@@ -883,10 +927,10 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 		}
 	}
 	for _, cand := range unbudgeted {
-		m.fireCandidate(ctx, cand, trackingIndex, &inFlight, cityPath, now)
+		m.fireCandidate(ctx, cand, trackingIndex, wispCap, &inFlight, cityPath, now)
 	}
 	for i, cand := range budgeted {
-		if !m.fireCandidate(ctx, cand, trackingIndex, &inFlight, cityPath, now) {
+		if !m.fireCandidate(ctx, cand, trackingIndex, wispCap, &inFlight, cityPath, now) {
 			continue
 		}
 		if spendDispatchBudget(cand.idx) {
@@ -1011,7 +1055,7 @@ func (m *memoryOrderDispatcher) openWorkGateShut(ctx context.Context, cand *orde
 // it, so the gate logic exists once and the only difference between an
 // unbudgeted condition order and a budgeted sweep is what the caller does with
 // the answer.
-func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDispatchCandidate, trackingIndex *orderDispatchTrackingIndex, inFlight *sync.WaitGroup, cityPath string, now time.Time) bool {
+func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDispatchCandidate, trackingIndex *orderDispatchTrackingIndex, wispCap *orderWispCap, inFlight *sync.WaitGroup, cityPath string, now time.Time) bool {
 	a := cand.order
 	target := cand.target
 	store := cand.store
@@ -1144,6 +1188,13 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 		return false
 	}
 
+	// Checked last, after every per-order gate, so the live wisp count is read
+	// only for an order that would otherwise fire. A deferred order neither
+	// writes a tracking bead nor spends the pass's dispatch budget.
+	if !wispCap.admit(cand) {
+		return false
+	}
+
 	// Create the tracking bead (which suppresses re-fire on the next tick)
 	// and launch the shared dispatch core. The webhook receiver fires the
 	// same launchResolvedDispatch → dispatchOne path through the exported
@@ -1161,6 +1212,7 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 		return false
 	}
 	m.rememberLastRun(scoped, storeKeysForGate, trackingBead.CreatedAt)
+	wispCap.launched(cand)
 	return true
 }
 

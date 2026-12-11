@@ -3273,6 +3273,20 @@ type DaemonConfig struct {
 	// Nil (unset) defaults to 5. Values <= 0 are treated as the default — set a
 	// positive integer to override.
 	MaxWakesPerTick *int `toml:"max_wakes_per_tick,omitempty" jsonschema:"default=5"`
+	// MaxConcurrentWisps caps how many wisps may be live at once before the
+	// controller's order dispatcher holds back formula orders. A formula order
+	// that is due and has cleared its own gates is deferred, not dropped, while
+	// the live count is at the cap: it keeps its place in the rotation and is
+	// considered again on the next orders pass. A wisp is live while its root
+	// is open and, for a molecule or workflow root, while its subtree still has
+	// open work. The count covers the graph binding on a split city and the
+	// city and rig stores on a single-store city; a v1 poured molecule poured
+	// into a rig work ledger on a split city is not counted. Exec orders,
+	// manual `gc order run`, webhook-triggered orders and sling are not held
+	// back. This composes with orders.max_dispatches_per_tick, which bounds how
+	// many orders a pass starts: a deferred order spends none of that budget.
+	// Nil or a value <= 0 means unlimited (the default).
+	MaxConcurrentWisps *int `toml:"max_concurrent_wisps,omitempty"`
 	// NudgeDispatcher selects how queued nudges get delivered to running
 	// sessions. "legacy" (default) auto-spawns a per-session `gc nudge poll`
 	// process that polls the file-backed queue every 2s. "supervisor" runs
@@ -3687,6 +3701,22 @@ func (d *DaemonConfig) MaxWakesPerTickOrDefault() int {
 		return DefaultMaxWakesPerTick
 	}
 	return *d.MaxWakesPerTick
+}
+
+// WispBackpressureEnabled reports whether wisp backpressure is active.
+// Returns false when MaxConcurrentWisps is nil or <= 0 (unlimited).
+func (d *DaemonConfig) WispBackpressureEnabled() bool {
+	return d.MaxConcurrentWisps != nil && *d.MaxConcurrentWisps > 0
+}
+
+// ShouldThrottleWisps returns true when the active wisp count has reached
+// the configured cap and new wisp dispatch should be deferred.
+// Always returns false when backpressure is disabled (unlimited).
+func (d *DaemonConfig) ShouldThrottleWisps(activeCount int) bool {
+	if !d.WispBackpressureEnabled() {
+		return false
+	}
+	return activeCount >= *d.MaxConcurrentWisps
 }
 
 // DriftDrainTimeoutDuration returns the drift drain timeout as a time.Duration.
