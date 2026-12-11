@@ -1906,6 +1906,7 @@ go_test(
         "gc_beads_bd_password_argv_test.go",
         "gc_beads_bd_server_reachable_test.go",
         "gc_beads_bd_trace_lint_test.go",
+        "gc_beads_bd_verify_our_server_test.go",
         "gc_permissions_test.go",
         "generated_hook_windows_test.go",
         "generated_program_recognition_windows_test.go",
