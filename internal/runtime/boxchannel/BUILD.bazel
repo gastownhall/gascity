@@ -5,11 +5,14 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "boxchannel",
     srcs = [
+        "agent.go",
         "auth.go",
         "box.go",
         "codec.go",
         "dispatch.go",
         "exec.go",
+        "exec_unix.go",
+        "exec_windows.go",
         "handshake.go",
         "hub.go",
         "identity.go",
@@ -21,12 +24,15 @@ go_library(
         "settings.go",
         "supervisor.go",
         "tls.go",
+        "wire.go",
         "writer.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/runtime/boxchannel",
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/clock",
+        "@com_github_gorilla_websocket//:websocket",
+        "@io_opentelemetry_go_otel//attribute",
         "@io_opentelemetry_go_otel_metric//:metric",
     ],
 )
