@@ -48,14 +48,22 @@ func TestProxiedLibraryOpenGate(t *testing.T) {
 		dir      string
 	}{
 		{name: "the pinned pair on the pinned database", report: proxyendpoint.CursorReportForTest(pinned, proxyendpoint.CursorReality{}), database: "beads"},
-		{name: "an ignored lane behind", report: proxyendpoint.CursorReportForTest(proxyendpoint.Cursors{Main: main, Ignored: ignored - 1}, proxyendpoint.CursorReality{}),
-			database: "beads", verdict: ProxiedVerdictSchemaSkew, lane: ProxiedSkewLaneIgnored, dir: ProxiedSkewDirBehind},
-		{name: "a main lane ahead", report: proxyendpoint.CursorReportForTest(proxyendpoint.Cursors{Main: main + 1, Ignored: ignored}, proxyendpoint.CursorReality{}),
-			database: "beads", verdict: ProxiedVerdictSchemaSkew, lane: ProxiedSkewLaneMain, dir: ProxiedSkewDirAhead},
-		{name: "another database", report: proxyendpoint.CursorReportForTest(pinned, proxyendpoint.CursorReality{}),
-			database: "other", verdict: ProxiedVerdictNotOurs},
-		{name: "a reality nobody evaluated", report: proxyendpoint.CursorReport{Cursors: pinned},
-			database: "beads", verdict: ProxiedVerdictSchemaUnverified},
+		{
+			name: "an ignored lane behind", report: proxyendpoint.CursorReportForTest(proxyendpoint.Cursors{Main: main, Ignored: ignored - 1}, proxyendpoint.CursorReality{}),
+			database: "beads", verdict: ProxiedVerdictSchemaSkew, lane: ProxiedSkewLaneIgnored, dir: ProxiedSkewDirBehind,
+		},
+		{
+			name: "a main lane ahead", report: proxyendpoint.CursorReportForTest(proxyendpoint.Cursors{Main: main + 1, Ignored: ignored}, proxyendpoint.CursorReality{}),
+			database: "beads", verdict: ProxiedVerdictSchemaSkew, lane: ProxiedSkewLaneMain, dir: ProxiedSkewDirAhead,
+		},
+		{
+			name: "another database", report: proxyendpoint.CursorReportForTest(pinned, proxyendpoint.CursorReality{}),
+			database: "other", verdict: ProxiedVerdictNotOurs,
+		},
+		{
+			name: "a reality nobody evaluated", report: proxyendpoint.CursorReport{Cursors: pinned},
+			database: "beads", verdict: ProxiedVerdictSchemaUnverified,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			observed, err := ProxiedLibraryOpenGate(pin, tc.report, tc.database)
