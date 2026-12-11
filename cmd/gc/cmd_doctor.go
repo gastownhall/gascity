@@ -571,6 +571,11 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	// (gc -> bd.real -> dolt) that operators routinely misread as CPU saturation.
 	// Advisory + read-only (/proc/stat); no config needed.
 	register(newForkRateCheck())
+	// Host-level shell-config watch: a `gc` alias/function (oh-my-zsh's git
+	// plugin) shadows the gc binary in agent-inherited shell snapshots, so
+	// agents silently run `git commit` instead of gc and idle as if no work
+	// is hooked. Advisory + read-only; no config needed.
+	register(newGCShadowCheck())
 	// Managed Dolt ops checks (PR 3). Size + config drift are only
 	// meaningful when the workspace uses the managed bd/Dolt backend; rigs
 	// can inherit the city-managed server even when the city itself is not a
