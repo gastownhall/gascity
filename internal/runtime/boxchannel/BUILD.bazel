@@ -13,7 +13,7 @@ go_library(
         "exec.go",
         "exec_unix.go",
         "exec_windows.go",
-        "facade_declarations.go",
+        "facade.go",
         "handshake.go",
         "hub.go",
         "identity.go",
