@@ -535,7 +535,8 @@ type Pin struct {
 	// pin with no head is a perfectly good pin. It is carried so the OPENER can
 	// re-read the same value once the library open has returned and see whether
 	// the open moved HEAD. See ProxiedOpenUnmoved.
-	head string
+	head       string
+	viaLibrary bool
 }
 
 // Admitted reports whether this is a real pass rather than the zero value.
@@ -573,6 +574,9 @@ func (p Pin) Evidence() proxyendpoint.Evidence { return p.evidence }
 // not observed. See the field comment: it is an observation the opener re-reads
 // after the library open, not a fact admission decided on.
 func (p Pin) Head() string { return p.head }
+
+// ViaLibrary reports whether the pin is for the linked library's proxied arm.
+func (p Pin) ViaLibrary() bool { return p.viaLibrary }
 
 // withoutHead returns the pin with its HEAD observation dropped.
 //

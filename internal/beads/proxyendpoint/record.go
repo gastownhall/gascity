@@ -136,6 +136,10 @@ type Record struct {
 // session against such a port waits for a greeting that never comes.
 func (r Record) RequiresDataAuth() bool { return r.ControlProto != 0 }
 
+// LinkedLibraryControlProto is the control_proto value the linked beads
+// library's proxied arm speaks (beads pidfile.ControlProtoIdentMAC).
+const LinkedLibraryControlProto = 1
+
 // Sentinel outcomes of reading and validating a record. They are sentinels
 // rather than message text because every caller branches on them: doctor
 // reports them, and the admission path in the later slices decides between
