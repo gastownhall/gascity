@@ -265,7 +265,9 @@ func expandDrain(store beads.GraphStore, bead beads.Bead, opts ProcessOptions) (
 // chained behind it, workflow-finalize) reads skipped as no failure, so a
 // skipped drain would let the run finalize pass and close its source as done.
 // Only same-root predecessors are judged; a blocker outside the workflow (or
-// not resolvable from this store) is not this workflow's verdict to read.
+// not resolvable from this store) is not this workflow's verdict to read. A
+// predecessor that is a scope body closed without a verdict returns
+// ErrControlPending: it has no outcome to judge until its scope records one.
 func failedDrainPredecessor(store beads.GraphStore, drain beads.Bead, rootID string) (string, error) {
 	deps, err := store.DepList(drain.ID, "down")
 	if err != nil {
@@ -284,6 +286,11 @@ func failedDrainPredecessor(store beads.GraphStore, drain beads.Bead, rootID str
 		}
 		if predecessor.Status != "closed" || strings.TrimSpace(predecessor.Metadata[beadmeta.RootBeadIDMetadataKey]) != rootID {
 			continue
+		}
+		// A scope body closed out of band has no verdict yet, so it is neither
+		// a pass nor a failure: the drain waits for its scope to record one.
+		if beadmeta.ScopeBodyAwaitingVerdict(predecessor.Metadata) {
+			return "", fmt.Errorf("%w: %s: drain predecessor %s is a scope body closed without a verdict", ErrControlPending, drain.ID, predecessor.ID)
 		}
 		if beadOutcomeFailed(predecessor) {
 			return predecessor.ID, nil

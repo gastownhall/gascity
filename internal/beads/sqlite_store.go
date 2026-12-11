@@ -1816,7 +1816,9 @@ func sqliteReadyCandidateSQL(q ReadyQuery, projection, blocking string) (string,
 // sqliteReadyBlockerExists is SQLite's one statement of "blocked": an EXISTS
 // over issueCol's blocks/waits-for/conditional-blocks edges whose target is not
 // closed, or closed with gc.work_outcome=blocked unless it is a formula step
-// (gc.step_ref) that passed (gc.outcome=pass). A target missing from this
+// (gc.step_ref) that passed (gc.outcome=pass), or a closed scope body
+// (gc.kind=scope, gc.scope_role=body) with no gc.outcome verdict
+// (beadmeta.ScopeBodyAwaitingVerdict). A target missing from this
 // store (deleted, or another store's id) has no status and so blocks. Ready
 // negates it and enrichReadyProjectionForCache selects it, so the store and a
 // cache over it cannot disagree about which rows are blocked.
@@ -1850,8 +1852,29 @@ func sqliteReadyBlockerExists(issueCol string) string {
 			           )
 			         )
 			       )
+			    OR (
+			         EXISTS (
+			           SELECT 1 FROM metadata k
+			           WHERE k.bead_id = blocker.id
+			             AND k.meta_key = '%s'
+			             AND k.meta_value = '%s'
+			         )
+			         AND EXISTS (
+			           SELECT 1 FROM metadata sr
+			           WHERE sr.bead_id = blocker.id
+			             AND sr.meta_key = '%s'
+			             AND sr.meta_value = '%s'
+			         )
+			         AND NOT EXISTS (
+			           SELECT 1 FROM metadata v
+			           WHERE v.bead_id = blocker.id
+			             AND v.meta_key = '%s'
+			             AND TRIM(v.meta_value, char(32, 9, 10, 11, 12, 13)) <> ''
+			         )
+			       )
 			  )
-		  )`, issueCol, beadmeta.WorkOutcomeMetadataKey, beadmeta.WorkOutcomeBlocked, beadmeta.OutcomeMetadataKey, beadmeta.OutcomePass, beadmeta.StepRefMetadataKey)
+		  )`, issueCol, beadmeta.WorkOutcomeMetadataKey, beadmeta.WorkOutcomeBlocked, beadmeta.OutcomeMetadataKey, beadmeta.OutcomePass, beadmeta.StepRefMetadataKey,
+		beadmeta.KindMetadataKey, beadmeta.KindScope, beadmeta.ScopeRoleMetadataKey, beadmeta.ScopeRoleBody, beadmeta.OutcomeMetadataKey)
 }
 
 // Children returns all non-closed beads whose ParentID matches the given ID.

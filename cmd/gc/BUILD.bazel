@@ -1498,6 +1498,7 @@ go_test(
         "cmd_hook_claim_hold_label_test.go",
         "cmd_hook_claim_input_done_test.go",
         "cmd_hook_claim_metadata_test.go",
+        "cmd_hook_claim_readiness_gate_test.go",
         "cmd_hook_claim_receipt_ownership_test.go",
         "cmd_hook_claim_runid_test.go",
         "cmd_hook_claim_runmap_dir_test.go",

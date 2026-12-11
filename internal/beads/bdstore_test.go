@@ -3369,6 +3369,37 @@ func TestBdStoreReadyFailsWhenOmittedBlockerConfirmationFails(t *testing.T) {
 	}
 }
 
+// TestBdStoreReadyExcludesDependentOfVerdictlessScopeBody pins the scope-body
+// veto on BdStore: bd offers the dependent because its blocker IS closed, and
+// gc removes it because the blocker is a scope body closed out of band with no
+// gc.outcome verdict, so its scope has not settled (#6223).
+func TestBdStoreReadyExcludesDependentOfVerdictlessScopeBody(t *testing.T) {
+	runner, _ := bdStoreWorkOutcomeReadyRunner(`,"metadata":{"gc.kind":"scope","gc.scope_role":"body","gc.step_ref":"mol-scoped-work.body"}`)
+	s := beads.NewBdStore("/city", runner)
+	got, err := s.Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("Ready() = %+v, want empty: a scope body closed with no gc.outcome must not satisfy its dependent", got)
+	}
+}
+
+// TestBdStoreReadyKeepsDependentOfSettledScopeBody is the paired negative: a
+// scope body the dispatcher settled carries gc.outcome, and its dependent
+// (teardown) is ready whatever that verdict is.
+func TestBdStoreReadyKeepsDependentOfSettledScopeBody(t *testing.T) {
+	runner, _ := bdStoreWorkOutcomeReadyRunner(`,"metadata":{"gc.kind":"scope","gc.scope_role":"body","gc.step_ref":"mol-scoped-work.body","gc.outcome":"fail"}`)
+	s := beads.NewBdStore("/city", runner)
+	got, err := s.Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != "bd-dependent" {
+		t.Fatalf("Ready() = %+v, want [bd-dependent]: a scope body closed with a verdict must satisfy its dependent", got)
+	}
+}
+
 func TestBdStoreReadyEmpty(t *testing.T) {
 	runner := fakeRunner(map[string]struct {
 		out []byte

@@ -977,7 +977,11 @@ passed on: an item formula that needs the value declares the same default and
 derives it from its unit convoy.
 
 A `blocks` edge is satisfied by its predecessor's close whatever
-`gc.outcome` that close carries, but a drain does not expand when a direct
+`gc.outcome` that close carries. The one exception is a **scope body**: its
+close satisfies dependents only once it carries a `gc.outcome`, because only
+the orchestrator closes a body and it always writes one (§3.5) — a body
+closed without a verdict is an out-of-band close, and its dependents wait
+until the scope's verdict is recorded. But a drain does not expand when a direct
 blocking predecessor in the same workflow closed with a failed outcome: it
 reserves no members, creates no unit convoys or item roots, and closes with
 `gc.outcome = fail` and `gc.failure_reason = predecessor_failed`, naming the
@@ -1083,6 +1087,24 @@ needs = ["body"]
 metadata = { "gc.kind" = "cleanup", "gc.scope_ref" = "body", "gc.scope_role" = "teardown" }
 ```
 
+**A scope body settles on a verdict.** A scope body is *settled* only when
+it is closed **and** carries a `gc.outcome`: only the orchestrator closes a
+body, and it always writes one, so a body closed without a verdict — an
+out-of-band forced close — satisfies nothing (§3.3's exception). The scope's
+own convergence still owes that body a verdict: when its members settle
+(all passed, or the first failure aborting the scope), the orchestrator
+records the resulting `gc.outcome` on the already-closed body, and its
+dependents — teardown steps and `workflow-finalize` — proceed from there. A
+workflow that stops first ends the scope with it: a run cancel, the
+finalize sweep and a workflow root closed by hand each record their own
+outcome (`canceled` or `skipped`) as the body's verdict, so the teardown
+still runs. `gc hook --claim` applies the same rule before it claims a
+dependent, though `bd ready` on its own still lists one, because bd counts
+any closed blocker as satisfied. An operator can settle a body by hand with
+`gc bd update <body> --set-metadata gc.outcome=pass|fail`, but only once
+its members have settled: a verdict recorded while they still run releases
+the teardown under them.
+
 **Failure policy.** `gc.on_fail = "abort_scope"` is the only specified
 value of `gc.on_fail`. When a scoped member fails, the orchestrator skips
 all remaining open scope members, propagates non-`gc.*` member metadata
@@ -1104,7 +1126,13 @@ orchestrator aggregates the outcomes of its blockers into a single
 pass/fail, closes the workflow root with that outcome (root first, so a
 crash retries finalization), closes generated spec sidecars, and — on pass
 only — propagates closure across the `gc.source_bead_id` chain. Failures
-intentionally leave parent source beads open for investigation.
+intentionally leave parent source beads open for investigation. A scope
+body closed without a verdict is not an outcome to aggregate: the finalize
+stays pending and the root stays open until the body's verdict is recorded.
+A settled body is graded like an `abort_scope` member: `pass`, `skipped` and
+`canceled` are terminal non-failures, while `fail` — and any verdict no
+release writes — fails the workflow, naming the body in the source bead's
+`gc.failure_subject`.
 
 **Teardown is post-settlement.** Teardown work
 (`gc.scope_role = "teardown"`) is the one part of a workflow that outlives

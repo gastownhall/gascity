@@ -134,9 +134,10 @@ MEMBERS
 # still_held reports what still holds dependent $1 once $2, the blocker whose
 # close is being handled, has closed. A `blocks` blocker holds by gc's
 # readiness rule (beads.DependencySatisfied over beads.ReadinessWorkOutcome):
-# while it is not closed, and, once closed, while it closed blocked
-# (gc.work_outcome=blocked) unless it is a formula step (gc.step_ref set)
-# whose gc.outcome is pass. A pinned blocker holds whichever read serves it:
+# while it is not closed, and, once closed, while it is a scope body
+# (gc.kind=scope, gc.scope_role=body) with no gc.outcome verdict yet, or while
+# it closed blocked (gc.work_outcome=blocked) unless it is a formula step
+# (gc.step_ref set) whose gc.outcome is pass. A pinned blocker holds whichever read serves it:
 # the bd passthrough reports it "pinned", and the in-process class-binding
 # read folds it to "open". bd's own readiness counts it satisfied, so a
 # dependent only a pinned blocker holds goes unnudged; a seat parked on that
@@ -160,8 +161,10 @@ still_held() {
         def closed_blocked:
             (.metadata // {}) as $m
             | .status == "closed"
-              and $m["gc.work_outcome"] == "blocked"
-              and (($m["gc.step_ref"] // "") == "" or $m["gc.outcome"] != "pass");
+              and (($m["gc.kind"] == "scope" and $m["gc.scope_role"] == "body"
+                    and (($m["gc.outcome"] // "") | tostring | test("^\\s*$")))
+                   or ($m["gc.work_outcome"] == "blocked"
+                       and (($m["gc.step_ref"] // "") == "" or $m["gc.outcome"] != "pass")));
         def holds:
             if .external == true or (.status // "") == "" then false
             else .status != "closed" or closed_blocked end;
