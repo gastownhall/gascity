@@ -3216,7 +3216,7 @@ gc order
 | [gc order list](#gc-order-list) | List available orders |
 | [gc order run](#gc-order-run) | Execute an order manually |
 | [gc order show](#gc-order-show) | Show details of an order |
-| [gc order sweep-nudge-mail](#gc-order-sweep-nudge-mail) | Close stale delivered nudge beads and read mail beads |
+| [gc order sweep-nudge-mail](#gc-order-sweep-nudge-mail) | Close stale nudge beads and read mail beads |
 | [gc order sweep-tracking](#gc-order-sweep-tracking) | Close stale and prune closed order-tracking beads |
 
 ## gc order check
@@ -3318,7 +3318,7 @@ gc order show <name> [flags]
 
 ## gc order sweep-nudge-mail
 
-Close stale delivered nudge beads and read mail beads.
+Close stale nudge beads and read mail beads.
 
 Nudge beads that are past --nudge-ttl and not in the live nudge queue are
 closed. Read mail beads past --mail-ttl are closed. Closing unread mail is
@@ -3340,7 +3340,7 @@ gc order sweep-nudge-mail [flags]
 |------|------|---------|-------------|
 | `--dry-run` | bool |  | log what would be closed; make no changes |
 | `--mail-ttl` | duration | `1h0m0s` | min age before a read mail bead is closed; 0 disables the mail-close phase (default: cfg.Mail.RetentionTTL when set, else 1h0m0s) |
-| `--nudge-ttl` | duration | `10m0s` | min age before a delivered nudge bead is GC'd |
+| `--nudge-ttl` | duration | `10m0s` | min age before a nudge bead the live nudge queue no longer owns is GC'd |
 | `--quiet` | bool |  | suppress success output |
 | `--unread-mail-ttl` | duration | `0s` | min age before an unread mail bead is closed; 0 disables (default: cfg.Mail.UnreadRetentionTTL when set, else disabled) |
 
