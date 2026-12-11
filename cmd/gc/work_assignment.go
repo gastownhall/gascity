@@ -203,20 +203,8 @@ func (w workAssignment) releaseWorkBead(item beads.Bead, runTargetFallback strin
 	if store == nil {
 		return nil
 	}
-	metadata := clearedSessionAffinityMetadata()
-	if clearDetached {
-		metadata[beadmeta.DetachedMetadataKey] = ""
-	}
-	stampFallbackRoute := runTargetFallback != "" &&
-		strings.TrimSpace(item.Metadata[beadmeta.RunTargetMetadataKey]) == "" &&
-		strings.TrimSpace(item.Metadata[beadmeta.RoutedToMetadataKey]) == ""
-	if stampFallbackRoute {
-		metadata[beadmeta.RunTargetMetadataKey] = runTargetFallback
-	}
-	update := beads.UpdateOpts{
-		Assignee: stringPtr(""),
-		Metadata: metadata,
-	}
+	update, stampFallbackRoute := releaseWorkUpdate(item, runTargetFallback, clearDetached)
+	metadata := update.Metadata
 	if item.Status == "in_progress" {
 		update.Status = stringPtr("open")
 	}
@@ -286,7 +274,7 @@ func (w workAssignment) releaseWorkBead(item beads.Bead, runTargetFallback strin
 	// could not fence, or a fence lost to a write that may not have touched
 	// the assignment, leaves the bead assigned and returns an error, so a
 	// caller that gates a close on this release does not close over it.
-	outcome, err := releaseAssignmentFenced(store, item, update)
+	outcome, err := releaseAssignmentFenced(store, item, update, beadStatus)
 	if err != nil {
 		return fmt.Errorf("releasing %q: %w", item.ID, err)
 	}
@@ -299,6 +287,27 @@ func (w workAssignment) releaseWorkBead(item beads.Bead, runTargetFallback strin
 		return fmt.Errorf("releasing %q: the store cannot release it conditionally: %w", item.ID, beads.ErrConditionalWriteUnsupported)
 	}
 	return nil
+}
+
+// beadStatus is b's Status, the status an ordinary claim's fence compares.
+func beadStatus(b beads.Bead) string { return b.Status }
+
+// releaseWorkUpdate is a release write's fields but its status: the cleared
+// assignee and session-affinity metadata, gc.detached cleared when
+// clearDetached is set, and runTargetFallback stamped as run_target on a bead
+// carrying neither run_target nor routed_to, which stamped reports.
+func releaseWorkUpdate(item beads.Bead, runTargetFallback string, clearDetached bool) (update beads.UpdateOpts, stamped bool) {
+	metadata := clearedSessionAffinityMetadata()
+	if clearDetached {
+		metadata[beadmeta.DetachedMetadataKey] = ""
+	}
+	stamped = runTargetFallback != "" &&
+		strings.TrimSpace(item.Metadata[beadmeta.RunTargetMetadataKey]) == "" &&
+		strings.TrimSpace(item.Metadata[beadmeta.RoutedToMetadataKey]) == ""
+	if stamped {
+		metadata[beadmeta.RunTargetMetadataKey] = runTargetFallback
+	}
+	return beads.UpdateOpts{Assignee: stringPtr(""), Metadata: metadata}, stamped
 }
 
 // fencedReleaseOutcome is what releaseAssignmentFenced did with a release.
@@ -340,9 +349,13 @@ const (
 // The guarded update is tried first because on BdStore, which has no
 // --if-revision, the conditional writer resolves and then refuses at call
 // time, after the re-read has already cost a bd call.
-func releaseAssignmentFenced(store beads.Store, wb beads.Bead, opts beads.UpdateOpts) (fencedReleaseOutcome, error) {
+//
+// statusOf reads the status the fence compares, from wb and from the re-read
+// alike: beadStatus for an ordinary claim, storeStatus for a store-blocked
+// one, whose folded Status does not show the raw status its store records.
+func releaseAssignmentFenced(store beads.Store, wb beads.Bead, opts beads.UpdateOpts, statusOf func(beads.Bead) string) (fencedReleaseOutcome, error) {
 	if updater, ok := beads.AssignmentGuardedUpdaterFor(store); ok {
-		updated, err := updater.UpdateIfAssignment(wb.ID, wb.Status, strings.TrimSpace(wb.Assignee), opts)
+		updated, err := updater.UpdateIfAssignment(wb.ID, statusOf(wb), strings.TrimSpace(wb.Assignee), opts)
 		switch {
 		case err == nil && updated:
 			return fencedReleaseApplied, nil
@@ -363,7 +376,7 @@ func releaseAssignmentFenced(store beads.Store, wb beads.Bead, opts beads.Update
 	if err != nil {
 		return fencedReleaseRefused, fmt.Errorf("re-reading before release: %w", err)
 	}
-	if current.Status != wb.Status || strings.TrimSpace(current.Assignee) != strings.TrimSpace(wb.Assignee) {
+	if statusOf(current) != statusOf(wb) || strings.TrimSpace(current.Assignee) != strings.TrimSpace(wb.Assignee) {
 		return fencedReleaseChanged, nil
 	}
 	err = writer.UpdateIfMatch(wb.ID, current.Revision, opts)
@@ -536,7 +549,7 @@ func (w workAssignment) ReassignWorkBead(item beads.Bead, newSessionID string) e
 	if store == nil {
 		return nil
 	}
-	outcome, err := releaseAssignmentFenced(store, item, beads.UpdateOpts{Assignee: &newSessionID})
+	outcome, err := releaseAssignmentFenced(store, item, beads.UpdateOpts{Assignee: &newSessionID}, beadStatus)
 	if err != nil {
 		return fmt.Errorf("reassigning %q: %w", item.ID, err)
 	}

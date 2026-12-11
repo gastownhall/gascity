@@ -29,10 +29,10 @@ func TestReleasePoliciesTable(t *testing.T) {
 	want := map[releaseWhy]releasePolicy{
 		releaseKilledSeat:     {statuses: []string{"open", "in_progress"}, startedKeeps: true, lane: laneDirect, seatRoute: true},
 		releaseDrainAck:       {statuses: []string{"in_progress"}, startedNamedKeeps: true, lane: laneCarried, seatRoute: true},
-		releaseCloseCascade:   {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true},
+		releaseCloseCascade:   {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true, blocked: true},
 		releaseStrandedRepair: {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true, detached: true},
-		releaseOrphan:         {statuses: []string{"open", "in_progress"}, lane: laneDirect, pool: true, detached: true},
-		releaseRetired:        {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true},
+		releaseOrphan:         {statuses: []string{"open", "in_progress"}, lane: laneDirect, pool: true, detached: true, blocked: true},
+		releaseRetired:        {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true, blocked: true},
 		releaseLadder:         {statuses: []string{"in_progress"}, lane: laneCarried, seatRoute: true},
 		releaseStalled:        {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true},
 	}
@@ -1295,5 +1295,23 @@ func TestDetectorKeepsAFreshStampALaggingListCallsStale(t *testing.T) {
 	detectStrandedClaims(testWorkLegs("", cfg, lagging, nil), store, nil, &strandedClaimAlerts{rec: events.NewFake(), scanned: now.Add(-strandedRealertEvery)}, now)
 	if got, _ := store.Get(claim.ID); got.Metadata[beadmeta.StrandedSessionMetadataKey] != "gc-9" {
 		t.Fatalf("stamp %v, want the fresh stamp for gc-9 kept", got.Metadata)
+	}
+}
+
+// A raw-blocked claim held by a retired seat is released: the dead holder
+// goes, the blocked hold stays (ga-g7ou82, #7685).
+func TestRetiredSweepReleasesBlockedClaimOfDeadHolder(t *testing.T) {
+	c := newStrandCity(t, "blocked", nil)
+	served := c.claim["served"]
+	if served.Status != "blocked" {
+		t.Fatalf("fixture status = %q, want blocked", served.Status)
+	}
+	unclaimWorkAssignedToRetiredSessionBead(testWorkLegs(c.path, c.cfg, c.store, nil), c.store, c.seat, "", io.Discard)
+	got, err := c.store.Get(served.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Assignee != "" || got.Status != "blocked" {
+		t.Fatalf("blocked claim of a retired seat: status=%q assignee=%q; want status blocked, assignee cleared", got.Status, got.Assignee)
 	}
 }

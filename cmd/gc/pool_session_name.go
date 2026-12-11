@@ -75,9 +75,14 @@ func sessionBeadAssigneeIdentitiesForConfigInfo(i session.Info, cfg *config.City
 	return identities
 }
 
+// releasedPoolAssignment is one claim an orphan release gave back: its ID,
+// its index in the snapshot the release read, and whether its store recorded
+// it blocked (storeBlocked), which the release kept, clearing only the dead
+// assignee.
 type releasedPoolAssignment struct {
-	ID    string
-	Index int
+	ID      string
+	Index   int
+	Blocked bool
 }
 
 // PoolSessionName derives the bead-ID-scoped runtime session name for a pool
@@ -298,7 +303,7 @@ func releaseOrphanedPoolAssignments(
 	claimGate := newForeignClaimGate(cfg, sessionStore)
 	defer claimGate.log()
 	for i, wb := range assignedWorkBeads {
-		if wb.Status != "open" && wb.Status != "in_progress" {
+		if wb.Status != "open" && wb.Status != "in_progress" && !storeBlocked(wb) {
 			continue
 		}
 		// A bead carrying bd's human label waits on a person. Route-scoped
@@ -435,7 +440,7 @@ func releaseOrphanedPoolAssignments(
 			keepLog.log(wb.ID, assignee, out.Why[wb.ID])
 			continue
 		}
-		released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i})
+		released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i, Blocked: storeBlocked(wb)})
 	}
 	if recordPhase != nil {
 		recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.release_orphaned_pool_assignments.release_sweep", sweepStart, map[string]any{
@@ -552,7 +557,7 @@ func releaseConfirmedOrphanSessionWork(
 			continue
 		}
 		if out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, seat, cfg, ReleaseOpts{}); len(out.Released) > 0 {
-			released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i})
+			released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i, Blocked: storeBlocked(wb)})
 		}
 	}
 	return released
@@ -1006,7 +1011,7 @@ func releasePoolAssignmentWithRecheck(store beads.Store, wb beads.Bead, clearDet
 	if clearDetached {
 		opts.Metadata[detachedProbeMetadataKey] = ""
 	}
-	outcome, err := releaseAssignmentFenced(store, wb, opts)
+	outcome, err := releaseAssignmentFenced(store, wb, opts, beadStatus)
 	switch {
 	case err != nil:
 		log.Printf("releaseOrphanedPoolAssignments: releasing orphaned pool assignment %s: %v", wb.ID, err)
