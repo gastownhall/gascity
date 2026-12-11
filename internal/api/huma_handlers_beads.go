@@ -677,6 +677,13 @@ func (s *Server) humaHandleBeadReady(ctx context.Context, input *BeadReadyInput)
 			legs[i].rows = gated
 		}
 	}
+	// Every city's rows are then judged for workflow input (admitReadyRows),
+	// over the same legs read as the planned work federation reads them
+	// (inputAdmissionLegs).
+	admission := readywork.NewInputAdmission(inputAdmissionLegs(st, cityName, federated), time.Now)
+	for i := range legs {
+		legs[i].rows = admitReadyRows(ctx, admission, legs[i].rows, &pa, legs[i].leg.Label)
+	}
 	var all []beads.Bead
 	seen := make(map[string]bool)
 	for _, l := range legs {
@@ -704,6 +711,59 @@ func (s *Server) humaHandleBeadReady(ctx context.Context, input *BeadReadyInput)
 			PartialErrors: pa.messages(),
 		},
 	}, nil
+}
+
+// inputAdmissionLegs is legs, the ready federation's, each read by the workflow
+// input admission through the planned work federation's reader over the same
+// store: the city scope's (cityWorkLeg), and every leg of the work ledger as
+// GET /v0/beads reads it (storeref.WorkList, whose rigs and graph placement
+// are the ready federation's; it lists a rig named like the city in the
+// city's place, where the ready federation reads the city). The admission
+// looks every link of a workflow's input chain up in every leg, and the chain
+// crosses classes (a graph root names a work convoy), so on a split city most
+// of those reads ask a store for a row of a class it does not hold. Through the
+// class handles the ready reads take, each such read is a misroute; a planned
+// federation's leg declares it a residence probe. Only a leg no plan reads (an
+// epoch the plans refuse, one with no store to read) keeps its handle.
+func inputAdmissionLegs(st storeref.Stores, cityName string, legs []readywork.Leg) []readywork.Leg {
+	var planned []storeref.TypedLeg
+	if city, ok := cityWorkLeg(st); ok {
+		planned = append(planned, city)
+	}
+	if plan, err := st.Plan(storeref.WorkFederation{Kind: storeref.WorkList, CityName: cityName, SuspendedRigs: storeref.WorkReadsSuspendedRigs}); err == nil {
+		storeref.EachTypedLeg(plan, func(leg storeref.TypedLeg) { planned = append(planned, leg) })
+	}
+	out := slices.Clone(legs)
+	for i := range out {
+		for _, leg := range planned {
+			if beads.SameStore(leg.Reader, out[i].Store) {
+				out[i].Reader = leg.Reader
+				break
+			}
+		}
+	}
+	return out
+}
+
+// admitReadyRows keeps the rows of one ready leg whose workflow input
+// admission admits (readywork.InputAdmission): a native step reaches its input
+// only through its root, so its own edges cannot tell that input is held. A
+// held step is not served. One whose input could not be judged is not served
+// either, and pa records the failure under label, so the response says it is
+// short.
+func admitReadyRows(ctx context.Context, admission *readywork.InputAdmission, rows []beads.Bead, pa *partialAggregator, label string) []beads.Bead {
+	kept := rows[:0:0]
+	for _, row := range rows {
+		verdict, err := admission.Judge(ctx, row)
+		if err != nil {
+			pa.record(label, fmt.Errorf("workflow input of %s: %w", row.ID, err))
+			continue
+		}
+		if !verdict.Withheld {
+			kept = append(kept, row)
+		}
+	}
+	return kept
 }
 
 // humaHandleBeadGraph is the Huma-typed handler for GET /v0/beads/graph/{rootID}.

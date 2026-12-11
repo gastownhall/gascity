@@ -443,6 +443,51 @@ func TestHookWorkQueryStoresSkipsSuspendedRigs(t *testing.T) {
 	}
 }
 
+// TestHookPinnedClaimCityWorkStoresAreTheFederatedFrame (#9666 review): a
+// claim pinned to its primary entry reads its work through the federated
+// reader, so its split city's claim-time input gate reads every work store
+// that reader reads: the city store, then each rig the suspension state does
+// not suspend, whatever the agent's own rig. They are built once, and only
+// when the gate first asks for them. A claim that is not pinned reads its own
+// fan-out, and hands the gate no stores.
+func TestHookPinnedClaimCityWorkStoresAreTheFederatedFrame(t *testing.T) {
+	builds := 0
+	prev := hookStoreQueryEnv
+	hookStoreQueryEnv = func(_ string, _ *config.City, a *config.Agent) (map[string]string, error) {
+		builds++
+		return map[string]string{"GC_STORE": "leg-" + a.Dir}, nil
+	}
+	t.Cleanup(func() { hookStoreQueryEnv = prev })
+	cityDir := t.TempDir()
+	cfg := &config.City{Rigs: []config.Rig{
+		{Name: "riga", Path: filepath.Join(cityDir, "rigs", "riga")},
+		{Name: "rigb", Path: filepath.Join(cityDir, "rigs", "rigb")},
+		{Name: "rigc", Path: filepath.Join(cityDir, "rigs", "rigc")},
+	}}
+	agent := &config.Agent{Name: "worker", Dir: "riga"}
+	suspended := true
+	st := suspensionstate.State{Rigs: map[string]suspensionstate.Override{"rigb": {Suspended: &suspended}}}
+
+	if stores := hookPinnedClaimCityWorkStores(false, cityDir, cfg, agent, nil, st); stores != nil {
+		t.Fatalf("an unpinned claim handed its gate the city's work stores %v; its own fan-out is every store its query reads", stores())
+	}
+	stores := hookPinnedClaimCityWorkStores(true, cityDir, cfg, agent, nil, st)
+	if builds != 0 {
+		t.Fatalf("built %d leg environments before the gate asked for any", builds)
+	}
+	var refs []string
+	for _, store := range stores() {
+		refs = append(refs, store.storeRef)
+	}
+	if want := []string{"city:" + filepath.Base(cityDir), "rig:riga", "rig:rigc"}; !slices.Equal(refs, want) {
+		t.Fatalf("pinned claim's city work stores = %v, want %v (the city store, then every rig but the suspended rigb)", refs, want)
+	}
+	stores()
+	if builds != 3 {
+		t.Fatalf("built %d leg environments over two asks, want the city's and two rigs' once", builds)
+	}
+}
+
 // TestHookCommandDoesNotSearchASuspendedRig drives plain `gc hook` over a city
 // whose only rig store cannot be read: while the rig is serving, the failed
 // read is the answer (exit 2, the rig named); once the rig is suspended, the

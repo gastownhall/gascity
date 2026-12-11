@@ -26,6 +26,7 @@ import (
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/opjournal"
 	"github.com/gastownhall/gascity/internal/pathutil"
+	"github.com/gastownhall/gascity/internal/readywork"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/worktree"
@@ -219,6 +220,13 @@ type hookClaimOptions struct {
 	// fence did not read the row, which turns the seat checks of the
 	// fresh-claim tier off (hookClaimSeatLeaves).
 	PoolSeat hookPoolSeat
+	// GeneratedWorkQuery reports that the work query is the generated one
+	// (config.Agent.WorkQuery unset), whose routed tier reads the target's
+	// routed ready rows a window at a time (config.RoutedReadyClaimWindow).
+	// Only its window is read past when the input gate held back what it
+	// offered (claimPastHeldRoutedWindow): a custom work query selects its own
+	// work, and the routed tier read in its place would claim work it left out.
+	GeneratedWorkQuery bool
 }
 
 // continuationPinAssignee returns the identity a continuation sibling is pinned
@@ -274,6 +282,14 @@ type hookClaimOps struct {
 	// ProveInputAbsent proves workflow input ids absent from every store of
 	// the city. Nil proves nothing, so no input is ever read as purged.
 	ProveInputAbsent workflowInputAbsenceProver
+	// InputLegs opens the stores this invocation claims from as ready legs,
+	// bound to ctx. A claim tier's input gate (hookClaimInputGate) judges each
+	// candidate's workflow input over them pre-CAS, opening them anew under a
+	// read budget of its own for every judgment, so a step whose input is held
+	// is skipped rather than claimed; the generated work query's routed window
+	// the gate left with nothing claimable is read past over them
+	// (claimPastHeldRoutedWindow). Nil judges nothing.
+	InputLegs hookInputLegsFunc
 	// EmitClaimRejected publishes a bead.claim_rejected event when a claim is
 	// lost to a different live claimant (ADR-0009). Best-effort.
 	EmitClaimRejected hookEmitClaimRejectedFunc
@@ -421,6 +437,7 @@ type (
 	hookDrainPendingFunc          func(sessionID string) (bool, error)
 	hookInputVerdictFunc          func(ctx context.Context, dir string, env []string, candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error)
 	hookRetireWorkflowFunc        func(ctx context.Context, dir string, env []string, verdict workflowInputVerdict) error
+	hookInputLegsFunc             func(ctx context.Context, dir string, env []string) []readywork.Leg
 	hookEmitClaimRejectedFunc     func(beadID, existingClaimant, attemptedClaimant string)
 	hookResolveWorkBranchFunc     func(tree hookClaimWorkTree) string
 	hookResolveSessionWorkDirFunc func(sessionID string) string
@@ -498,6 +515,13 @@ type hookClaimResult struct {
 	// it only when the whole invocation claims nothing
 	// (reportHookClaimLeftToAnotherSession).
 	left []beads.Bead
+	// inputWithheld is set on a NON-terminal result when the fresh-claim tier
+	// skipped a candidate because its workflow's input is held
+	// (hookClaimInputGate). Meaningless on a terminal result.
+	inputWithheld bool
+	// inputs is a NON-terminal fresh-claim tier's input gate, whose judgments a
+	// read past the routed window reuses (claimPastHeldRoutedWindow).
+	inputs *hookClaimInputGate
 }
 
 func doHookClaim(workQuery, dir string, opts hookClaimOptions, ops hookClaimOps, stdout, stderr io.Writer) int {
@@ -529,7 +553,6 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 		return hookClaimResult{terminal: true, code: 1}
 	}
 	ops.applyDefaults()
-	now := ops.Now
 
 	// F-A. A provider callback is not a turn: its stdout goes to the hook
 	// runner, not to a model, so a claim minted here is parked the instant it is
@@ -607,29 +630,9 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 		return hookClaimResult{terminal: true, code: reportClaimWorkQueryFailure(err, stderr)}
 	}
 
-	normalized := normalizeWorkQueryOutput(strings.TrimSpace(output))
-	normalized = filterUnreadyHookCandidates(normalized, now())
-	if !workQueryHasReadyWork(normalized) {
-		return hookClaimResult{}
-	}
-	candidates, skipped, err := decodeHookClaimBeads(normalized)
-	if err != nil {
-		fmt.Fprintf(stderr, "gc hook --claim: requires JSON work_query output to identify claim candidates: %v\n", err) //nolint:errcheck
-		return hookClaimResult{terminal: true, code: 1}
-	}
-	for _, skip := range skipped {
-		fmt.Fprintf(stderr, "gc hook --claim: skipping undecodable bead %s: %v\n", skip.ID, skip.Err) //nolint:errcheck
-	}
-	if len(candidates) == 0 {
-		return hookClaimResult{}
-	}
-
-	// Retire, before any tier looks at them, the candidates whose workflow has
-	// nothing left to do because its input convoy work is already terminal or
-	// no longer exists anywhere.
-	candidates = retireDoneWorkflowCandidates(candidates, *opts, *ops, dir, stderr)
-	if len(candidates) == 0 {
-		return hookClaimResult{}
+	candidates, decoded := hookClaimCandidatesFrom(output, dir, opts, ops, stderr)
+	if decoded.terminal || len(candidates) == 0 {
+		return decoded
 	}
 
 	if result, bead, ok := hookClaimExistingAssignment(candidates, *opts); ok {
@@ -673,7 +676,46 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 	if !eligibleResult.terminal && readyResult.claimsErrored {
 		eligibleResult.claimsErrored = true
 	}
+	// A routed window the input gate held back may have admissible routed
+	// work past it, so read past the held rows: whenever the generated work
+	// query's window left nothing claimable after the gate withheld a
+	// candidate. The rows it offered are no measure of the window, which its
+	// own filters trim before printing (a row excluding this session, a
+	// workflow latch). A window of steps of a workflow the session runs is its
+	// anchor's, never the routed tier's, and is not read past.
+	if !eligibleResult.terminal && eligibleResult.inputWithheld && opts.GeneratedWorkQuery && eligibleResult.inputs.readsPastHeldRoutedWindow() {
+		return claimPastHeldRoutedWindow(eligibleResult, dir, opts, ops, stdout, stderr)
+	}
 	return eligibleResult
+}
+
+// hookClaimCandidatesFrom decodes a work query's output into the candidates
+// the claim tiers serve: rows that are not ready yet dropped
+// (filterUnreadyHookCandidates), undecodable ones reported and skipped, and
+// those whose workflow has nothing left to do retired
+// (retireDoneWorkflowCandidates). A terminal result is an output that is not
+// JSON, already reported.
+func hookClaimCandidatesFrom(output, dir string, opts *hookClaimOptions, ops *hookClaimOps, stderr io.Writer) ([]beads.Bead, hookClaimResult) {
+	normalized := normalizeWorkQueryOutput(strings.TrimSpace(output))
+	normalized = filterUnreadyHookCandidates(normalized, ops.Now())
+	if !workQueryHasReadyWork(normalized) {
+		return nil, hookClaimResult{}
+	}
+	candidates, skipped, err := decodeHookClaimBeads(normalized)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc hook --claim: requires JSON work_query output to identify claim candidates: %v\n", err) //nolint:errcheck
+		return nil, hookClaimResult{terminal: true, code: 1}
+	}
+	for _, skip := range skipped {
+		fmt.Fprintf(stderr, "gc hook --claim: skipping undecodable bead %s: %v\n", skip.ID, skip.Err) //nolint:errcheck
+	}
+	if len(candidates) == 0 {
+		return nil, hookClaimResult{}
+	}
+	// Retire, before any tier looks at them, the candidates whose workflow has
+	// nothing left to do because its input convoy work is already terminal or
+	// no longer exists anywhere.
+	return retireDoneWorkflowCandidates(candidates, *opts, *ops, dir, stderr), hookClaimResult{}
 }
 
 // applyDefaults fills any unset op seam with its production implementation, so
@@ -697,6 +739,9 @@ func (ops *hookClaimOps) applyDefaults() {
 	}
 	if ops.InputVerdict == nil {
 		ops.InputVerdict = hookInputDoneWithBdStore
+	}
+	if ops.InputLegs == nil {
+		ops.InputLegs = hookInputLegsWithBdStore
 	}
 	if ops.RetireWorkflow == nil {
 		ops.RetireWorkflow = hookRetireWorkflowWithBdStore
@@ -954,7 +999,8 @@ func refuseExpiredHookClaimWindow(candidateID string, ops hookClaimOps, stderr i
 // strand it.
 func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stdout, stderr io.Writer) hookClaimResult {
 	ctx, cancel := ops.claimMutationContext()
-	defer cancel()
+	defer func() { cancel() }() // the latest budget: an input judgment renews it
+	inputs := ops.newInputGate(dir, opts.Env, opts.IdentityCandidates)
 	claimsErrored := false
 	now := ops.nowOrWallClock()
 	for _, candidate := range candidates {
@@ -984,6 +1030,17 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		claimActor := strings.TrimSpace(candidate.Assignee)
 		if hookClaimWorkflowStop(ctx, candidate, claimActor, opts, ops, dir, stderr) {
 			continue
+		}
+		var input hookClaimInputVerdict
+		input, ctx, cancel = inputs.admit(ctx, cancel, candidate, ops, stderr)
+		switch input {
+		case hookClaimInputHeld:
+			continue
+		case hookClaimInputUnjudged:
+			claimsErrored = true
+			continue
+		case hookClaimInputWindowSpent:
+			return refuseExpiredHookClaimWindow(candidate.ID, ops, stderr)
 		}
 		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, claimActor)
 		// The straddle fence asks when the CAS landed; stamp it before the
@@ -1119,8 +1176,12 @@ func hookClaimBeadIsElsewhere(err error) bool {
 // whether any skip was an error so that drain stays distinguishable from idle.
 func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stdout, stderr io.Writer) hookClaimResult {
 	ctx, cancel := ops.claimMutationContext()
-	defer cancel()
+	defer func() { cancel() }() // the latest budget: an input judgment renews it
+	inputs := ops.newInputGate(dir, opts.Env, opts.IdentityCandidates)
 	claimsErrored := false
+	// inputWithheld records a candidate the input gate held back, which can
+	// leave a routed window with nothing claimable (claimPastHeldRoutedWindow).
+	inputWithheld := false
 	now := ops.nowOrWallClock()
 	seatManaged := sync.OnceValue(func() bool {
 		return hookSeatManaged(hookClaimLabel, opts.PoolSeat.WorkDir, ops.SeatInManagedWorktree, stderr)
@@ -1189,6 +1250,21 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		// minting a new obligation.
 		if hookClaimWorkflowStop(ctx, candidate, opts.Assignee, opts, ops, dir, stderr) {
 			continue
+		}
+		// Nor does either know a step's workflow input is held: the step
+		// reaches its input only through its root's metadata. A held input
+		// withholds the step until the hold lifts.
+		var input hookClaimInputVerdict
+		input, ctx, cancel = inputs.admit(ctx, cancel, candidate, ops, stderr)
+		switch input {
+		case hookClaimInputHeld:
+			inputWithheld = true
+			continue
+		case hookClaimInputUnjudged:
+			claimsErrored = true
+			continue
+		case hookClaimInputWindowSpent:
+			return refuseExpiredHookClaimWindow(candidate.ID, ops, stderr)
 		}
 		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, opts.Assignee)
 		// The straddle fence asks when the CAS landed; stamp it before the
@@ -1285,7 +1361,7 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		return hookClaimResult{terminal: true, code: writeHookClaimWorkResultForBead(result, claimed, opts, ops, dir, hookClaimMinted, landedAt, stdout, stderr)}
 	}
 
-	return hookClaimResult{claimsErrored: claimsErrored, left: leftToAnotherSession}
+	return hookClaimResult{claimsErrored: claimsErrored, inputWithheld: inputWithheld, inputs: inputs, left: leftToAnotherSession}
 }
 
 // mergeHookClaimCandidateMetadata retains work-query metadata when bd update
@@ -2406,13 +2482,7 @@ func workflowInputDone(ctx context.Context, store beads.WorkStore, candidate bea
 // It returns "" for a candidate that is not part of a workflow (no root, or its
 // own root without an input convoy).
 func workflowRootIDForInputCheck(candidate beads.Bead) string {
-	if rootID := strings.TrimSpace(candidate.Metadata[beadmeta.RootBeadIDMetadataKey]); rootID != "" && rootID != candidate.ID {
-		return rootID
-	}
-	if strings.TrimSpace(candidate.Metadata[beadmeta.InputConvoyIDMetadataKey]) != "" {
-		return candidate.ID
-	}
-	return ""
+	return readywork.WorkflowRootID(candidate)
 }
 
 // workflowInputDoneAcross is workflowInputDone with the workflow's two halves
@@ -2547,6 +2617,14 @@ func skipDoneWorkflow(store beads.Store, rootID string) error {
 }
 
 const hookSkipDoneWorkflowCloseReason = "hook --claim: input convoy work already terminal; nothing to do"
+
+// hookInputLegsWithBdStore is the default InputLegs seam: the hook's own bd
+// store, bound to ctx, which holds the root, its input convoy and the convoy's
+// members on a city that relocates nothing, and is the store the work query's
+// single-store routed tier reads.
+func hookInputLegsWithBdStore(ctx context.Context, dir string, env []string) []readywork.Leg {
+	return []readywork.Leg{{Label: "work", Store: hookClaimBdStoreContext(ctx, dir, env, "")}}
+}
 
 // hookInputDoneWithBdStore is the default InputVerdict seam: workflowInputDone
 // over the bd store at dir.

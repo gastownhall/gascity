@@ -553,7 +553,8 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	// maintainer-city) the claim would discard. No-op on a single-store city and
 	// for a custom work_query, where both forms are the same string.
 	var stores []hookStore
-	if singleStore := singleStoreHookWorkQuery(cityPath, cityName, cfg, &a, topo, stderr); hookStoresScopeToPrimary(workQuery, singleStore) {
+	scoped := hookStoresScopeToPrimary(workQuery, singleStoreHookWorkQuery(cityPath, cityName, cfg, &a, topo, stderr))
+	if scoped {
 		stores = []hookStore{hookWorkQueryPrimaryStore(cityPath, cfg, &a, agentForQuery, workDir, queryEnv, overrides)}
 	} else {
 		stores = hookWorkQueryStores(cityPath, cfg, &a, agentForQuery, workDir, queryEnv, overrides, buildEffectiveSuspendedRigNames(cfg, st))
@@ -622,6 +623,9 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 			StartedFence: hookStartedFenceOf(os.Environ()),
 			// The fenced row, so the worktree check costs no extra read.
 			PoolSeat: hookClaimPoolSeatFor(cityPath, cityName, cfg.Rigs, fencedSession, &a),
+			// Only the generated query's routed window is read past
+			// (claimPastHeldRoutedWindow).
+			GeneratedWorkQuery: a.WorkQuery == "",
 		}
 		var provisionWorktree hookProvisionWorktreeFunc
 		if opts.Worktree {
@@ -641,7 +645,8 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 				}
 			}
 		}
-		return claimHookWorkProvisioning(city, workQuery, workDir, queryEnv, stores, claimOpts, provisionWorktree, emitQueryFailure, stdout, stderr)
+		cityWorkStores := hookPinnedClaimCityWorkStores(scoped, cityPath, cfg, &a, overrides, st)
+		return claimHookWorkProvisioning(city, workQuery, workDir, queryEnv, stores, cityWorkStores, claimOpts, provisionWorktree, emitQueryFailure, stdout, stderr)
 	}
 	// The discovery door is fenced too: a draining seat must not be handed its
 	// preassigned continuation sibling by the packs' post-close `gc hook`.
@@ -925,13 +930,17 @@ func hookClaimSessionEligibility(info session.Info, instanceToken string) (hookC
 // city that relocates nothing the route is nil and the ops are the work-store
 // ops alone.
 func claimHookWork(city *hookCity, workQuery, workDir string, queryEnv []string, stores []hookStore, claimOpts hookClaimOptions, emitFailure func(command string, err error), stdout, stderr io.Writer) int {
-	return claimHookWorkProvisioning(city, workQuery, workDir, queryEnv, stores, claimOpts, nil, emitFailure, stdout, stderr)
+	return claimHookWorkProvisioning(city, workQuery, workDir, queryEnv, stores, nil, claimOpts, nil, emitFailure, stdout, stderr)
 }
 
 // claimHookWorkProvisioning is claimHookWork with the claimed bead's worktree
 // provisioned before its receipt is delivered (gc hook --claim --worktree).
-// A nil provisionWorktree is the plain claim.
-func claimHookWorkProvisioning(city *hookCity, workQuery, workDir string, queryEnv []string, stores []hookStore, claimOpts hookClaimOptions, provisionWorktree hookProvisionWorktreeFunc, emitFailure func(command string, err error), stdout, stderr io.Writer) int {
+// A nil provisionWorktree is the plain claim. cityWorkStores lists every work
+// store of the city (hookCityWorkStores) for a claim pinned to its primary
+// entry, whose work query reads them all through the federated reader; a split
+// city's claim-time input gate reads them beside stores. Nil leaves that gate
+// the stores alone, the legs every other claim's work query reads.
+func claimHookWorkProvisioning(city *hookCity, workQuery, workDir string, queryEnv []string, stores []hookStore, cityWorkStores func() []hookStore, claimOpts hookClaimOptions, provisionWorktree hookProvisionWorktreeFunc, emitFailure func(command string, err error), stdout, stderr io.Writer) int {
 	// The city relocates a class and its front door could not be projected.
 	// Claiming through the work store anyway would write ownership into a
 	// ledger that does not hold the bead, which is the wrong-answer lane this
@@ -939,6 +948,9 @@ func claimHookWorkProvisioning(city *hookCity, workQuery, workDir string, queryE
 	// exception, a binding with no claim CAS, degrades to unrouted claiming;
 	// see hookClaimRouteVerdict.
 	opened, err := hookClaimClassRouteForCity(city.path)
+	if opened != nil {
+		opened.inputWork = cityWorkStores
+	}
 	// Work-store writes announce themselves to the city's event log so the run
 	// views see a claim within a poll (hook_claim_bead_events.go). They are
 	// wrapped before the class route, whose binding writes announce themselves.

@@ -276,11 +276,21 @@ func t7eOps(home string) []t7dOp {
 // set of whole entries: which store was asked about which id, how, under
 // which verdict. A graph walk's frontier is the order its last List served,
 // map order over a CachingStore, so its ids are compared sorted.
-func t7eNormalize(op string, log []string) []string {
+//
+// The ready reader's reads by id of a workflow root (roots) are the workflow
+// input admission's (readywork.InputAdmission, #9666), which the frozen
+// reader predates: it reads each judged step's root from every leg. They are
+// left out on both sides. Its verdicts are still compared, through the
+// answer: this corpus pours no input convoy, so it withholds nothing, the
+// twin's step (a root two stores hold, neither copy naming an input) included.
+func t7eNormalize(op string, log []string, roots map[string]bool) []string {
 	out := make([]string, 0, len(log))
 	var gate []string
 	for _, entry := range log {
 		entry = t7eSortedParentIDs(entry)
+		if strings.HasPrefix(op, "humaHandleBeadReady") && t7eReadsARoot(entry, roots) {
+			continue
+		}
 		if strings.HasPrefix(op, "humaHandleBeadReady") && !strings.Contains(entry, " Ready ") {
 			gate = append(gate, entry)
 			continue
@@ -292,6 +302,31 @@ func t7eNormalize(op string, log []string) []string {
 		out = append(out, slices.Compact(slices.Sorted(slices.Values(gate)))...)
 	}
 	return out
+}
+
+// t7eReadsARoot reports whether a log entry is a read by id of one of roots.
+func t7eReadsARoot(entry string, roots map[string]bool) bool {
+	fields := strings.Fields(entry)
+	return len(fields) >= 3 && fields[1] == "Get" && roots[fields[2]]
+}
+
+// t7eWorkflowRoots is every workflow root a row of fx's stores names
+// (gc.root_bead_id).
+func t7eWorkflowRoots(t *testing.T, fx t7dFixture) map[string]bool {
+	t.Helper()
+	roots := make(map[string]bool)
+	for name, m := range fx.mems {
+		rows, err := m.List(beads.ListQuery{IncludeClosed: true, AllowScan: true})
+		if err != nil {
+			t.Fatalf("listing %s: %v", name, err)
+		}
+		for _, b := range rows {
+			if root := b.Metadata[beadmeta.RootBeadIDMetadataKey]; root != "" {
+				roots[root] = true
+			}
+		}
+	}
+	return roots
 }
 
 // t7eSortedParentIDs sorts the ids of a ParentIDs query in a log entry.
@@ -362,7 +397,8 @@ func TestBeadOwnerReadersMatchTheFrozenReaders(t *testing.T) {
 								t.Errorf("%s: live %s\n  frozen %s", op.name, got, want)
 								continue
 							}
-							w, g := t7eNormalize(op.name, *ffx.log), t7eNormalize(op.name, *lfx.log)
+							roots := t7eWorkflowRoots(t, ffx)
+							w, g := t7eNormalize(op.name, *ffx.log, roots), t7eNormalize(op.name, *lfx.log, roots)
 							if shape.cached {
 								w, g = t7dSortOpRuns(w), t7dSortOpRuns(g)
 							}

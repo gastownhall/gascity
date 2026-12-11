@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/fanout"
@@ -20,8 +21,16 @@ import (
 // has nowhere to say "this is short". Carrying it keeps that escalation visible
 // at the point it happens.
 type Leg struct {
-	Label   string
-	Store   beads.Store
+	Label string
+	Store beads.Store
+	// Reader, when set, is how InputAdmission reads the leg in place of Store:
+	// Store as a planned federation reads it (storeref.TypedLeg.Reader). The
+	// admission looks every link of a workflow's input chain up in every leg,
+	// and the chain crosses classes (a graph root names a work convoy); a
+	// planned federation's reader declares each such read to the split-strict
+	// gate as a residence probe, where a read through a class handle is a
+	// misroute. Nothing else reads it.
+	Reader  beads.StoreReader
 	OnError storeref.ErrPolicy
 	// ClassBinding marks a relocated coordination-class binding. It is the one
 	// leg whose rows can also live in an earlier leg: `gc storage migrate`
@@ -36,6 +45,15 @@ type Leg struct {
 	// That holds only while no work leg's prefix shadows a reserved one
 	// (pushdown.go, Co-resident ids).
 	ReservedPrefixes []string
+}
+
+// admissionReader is what InputAdmission reads the leg through: Reader when
+// set, else Store.
+func (l Leg) admissionReader() beads.StoreReader {
+	if l.Reader != nil {
+		return l.Reader
+	}
+	return l.Store
 }
 
 // LegFanOut bounds how many legs are read at once.
@@ -71,11 +89,19 @@ func Read(legs []Leg, q Query) ([]ReadyBead, error) {
 // caller that must stop those too hands in stores bound to ctx (the supervisor
 // binds every leg to its request, cmd/gc ready_work_api.go).
 func ReadContext(ctx context.Context, legs []Leg, q Query) ([]ReadyBead, error) {
+	return ReadContextAdmittedBy(ctx, legs, q, nil)
+}
+
+// ReadContextAdmittedBy is ReadContext judging each row's workflow input with
+// admission, a judge over legs whose memo the caller keeps
+// (InputAdmission.Over), so a workflow the caller has already judged is not
+// read again. A nil admission is a judge of the read's own.
+func ReadContextAdmittedBy(ctx context.Context, legs []Leg, q Query, admission *InputAdmission) ([]ReadyBead, error) {
 	c, err := compile(q)
 	if err != nil {
 		return nil, err
 	}
-	return readCompiled(ctx, legs, c, false)
+	return readCompiled(ctx, legs, c, false, admission)
 }
 
 // ReadUntilUnblocked is ReadContext for an in_progress answer ended at its first
@@ -100,7 +126,7 @@ func ReadUntilUnblocked(ctx context.Context, legs []Leg, q Query) ([]ReadyBead, 
 	if err != nil {
 		return nil, err
 	}
-	return readCompiled(ctx, legs, c, true)
+	return readCompiled(ctx, legs, c, true, nil)
 }
 
 // ValidateUntilUnblocked reports whether q is a query ReadUntilUnblocked can
@@ -137,10 +163,14 @@ func CutUntilUnblocked(rows []ReadyBead) []ReadyBead {
 }
 
 // readCompiled answers the compiled query c over legs, ending an in_progress
-// answer at its first unblocked row when untilUnblocked is set.
-func readCompiled(ctx context.Context, legs []Leg, c compiled, untilUnblocked bool) ([]ReadyBead, error) {
+// answer at its first unblocked row when untilUnblocked is set, and judging
+// workflow input with admission, or with a judge of its own when nil.
+func readCompiled(ctx context.Context, legs []Leg, c compiled, untilUnblocked bool, admission *InputAdmission) ([]ReadyBead, error) {
 	cs := newCrossStore(legs)
-	items, owners, err := readCandidates(ctx, legs, c, cs)
+	if admission == nil {
+		admission = NewInputAdmission(legs, time.Now)
+	}
+	items, owners, err := readCandidates(ctx, legs, c, cs, admission)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
@@ -151,8 +181,9 @@ func readCompiled(ctx context.Context, legs []Leg, c compiled, untilUnblocked bo
 		// On a split city the ready arm re-judges cross-store blockers
 		// (crossstore.go): it adds the rows a store strands behind an absent
 		// blocker, then withholds every row a blocker still holds. Elsewhere
-		// cs is nil and this is the stores' own answer.
-		items, err = readyAnswer(ctx, cs, c, items, owners)
+		// cs is nil and this is the stores' own answer. Every row that
+		// passes is then judged by its workflow's input (InputAdmission).
+		items, err = readyAnswer(ctx, cs, admission, c, items, owners)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
@@ -188,18 +219,45 @@ func readCompiled(ctx context.Context, legs []Leg, c compiled, untilUnblocked bo
 }
 
 // readyAnswer turns the ready arm's merged candidates into its answer: the
-// stranded rows added, the predicates applied, the order imposed, the bound
-// applied after the cross-store gate. A bounded read already sized each leg's
-// cut past the rows the gate holds (boundedRead), and every verdict is
-// memoized, so the gate here re-reads nothing it has judged.
-func readyAnswer(ctx context.Context, cs *crossStore, c compiled, items []beads.Bead, owners map[string]int) ([]beads.Bead, error) {
+// stranded rows added, the predicates applied, the order imposed, then the
+// cross-store gate and the input admission applied in order, a chunk at a
+// time, until the bound is met. A bounded read already sized each leg's cut
+// past the rows the gate and the admission hold (boundedRead), and every
+// verdict is memoized, so this re-reads nothing it has judged. Rows past the
+// bound are never judged, so an admission error past it cannot fail the read;
+// one at or before it does, as an unresolvable blocker does.
+func readyAnswer(ctx context.Context, cs *crossStore, admission *InputAdmission, c compiled, items []beads.Bead, owners map[string]int) ([]beads.Bead, error) {
 	items, err := cs.addStranded(ctx, readyReadQuery(c), items, owners)
 	if err != nil {
 		return nil, err
 	}
 	items = c.filter(items)
 	c.order(items)
-	return cs.gate(ctx, owners, items, c.query.Limit)
+	limit := c.query.Limit
+	chunk := len(items)
+	if limit > 0 {
+		chunk = limit + boundedSlack
+	}
+	kept := make([]beads.Bead, 0, min(len(items), max(limit, 0)))
+	for start := 0; start < len(items) && (limit <= 0 || len(kept) < limit); start += chunk {
+		gated, err := cs.gate(ctx, owners, items[start:min(start+chunk, len(items))], 0)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range gated {
+			if limit > 0 && len(kept) >= limit {
+				break
+			}
+			verdict, err := admission.Judge(ctx, row)
+			if err != nil {
+				return nil, fmt.Errorf("judging the workflow input of %s: %w", row.ID, err)
+			}
+			if !verdict.Withheld {
+				kept = append(kept, row)
+			}
+		}
+	}
+	return kept, nil
 }
 
 // readCandidates reads the merged candidate set from the legs, and which leg
@@ -221,10 +279,10 @@ func readyAnswer(ctx context.Context, cs *crossStore, c compiled, items []beads.
 // recorded at MERGE time rather than re-probed afterwards: the merge is
 // first-leg-wins, and a co-resident bead that is open in one leg and in_progress
 // in another would resolve to the wrong store under a fresh probe.
-func readCandidates(ctx context.Context, legs []Leg, c compiled, cs *crossStore) ([]beads.Bead, map[string]int, error) {
+func readCandidates(ctx context.Context, legs []Leg, c compiled, cs *crossStore, admission *InputAdmission) ([]beads.Bead, map[string]int, error) {
 	switch c.status {
 	case "":
-		return readReadyCandidates(ctx, legs, c, cs)
+		return readReadyCandidates(ctx, legs, c, cs, admission)
 	case StatusOpen:
 		return readOpenStatusCandidates(ctx, legs)
 	case StatusInProgress:

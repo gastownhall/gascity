@@ -994,6 +994,11 @@ resource = "fixed_sleep"
 calls = 2
 
 [[count]]
+path = "cmd/gc/hook_claim_input_gate_test.go"
+resource = "fixed_sleep"
+calls = 3
+
+[[count]]
 path = "cmd/gc/hook_claim_sigpipe_unwind_test.go"
 resource = "subprocess"
 calls = 1

@@ -250,37 +250,79 @@ func (r *v2DemandReads) Cached(store beads.Store, query beads.ListQuery) ([]bead
 // blocks their creates, so a fresh half buys nothing there, and serving it
 // without the error would under-count the other half. A cache that cannot
 // judge leaves the recording to serve alone, so the pass reads no backing.
+//
+// Every source's rows are then judged for workflow input by the lane's
+// recorded holds of the leg (legRecording.InputHolds, or an exact leg's
+// sourcePayload.InputHolds), so neither a recording
+// nor the cache's own blocker verdict serves a step whose input is held. A row
+// the recording did not judge is kept, as is every row when the leg has no
+// fresh recording, and a row whose recorded judgment failed is kept with the
+// read marked partial: demand is never under-counted from a missing judgment,
+// and the hook judges the row live before it claims it.
 func (r *v2DemandReads) ReadyAll(store beads.Store) ([]beads.Bead, error) {
-	if own := crossStoreGateLeg(r.gateLegs, store); own >= 0 {
-		recorded, err := r.recorded(store, "ready", legRecording.gatedReady)
-		cache, exact := demandLegCache(store)
-		if err != nil || !exact {
-			return recorded, err
-		}
-		leg := r.gateLegs[own]
-		return r.once(demandLegRead{leg: cache, shape: "gated-ready"}, func() ([]beads.Bead, error) {
-			judged, err := cache.ReadyJudgmentContext(context.Background(), beads.ReadyQuery{TierMode: beads.TierBoth})
-			if err != nil {
-				return recorded, nil
+	rows, err := func() ([]beads.Bead, error) {
+		if own := crossStoreGateLeg(r.gateLegs, store); own >= 0 {
+			recorded, err := r.recorded(store, "ready", legRecording.gatedReady)
+			cache, exact := demandLegCache(store)
+			if err != nil || !exact {
+				return recorded, err
 			}
-			return withOwnVerdictRows(recorded, judged, func(id string, deps []beads.Dep) bool {
-				return readywork.OwnVerdictStands(leg, id, deps, judged.Holds)
-			}), nil
-		})
-	}
-	cache, exact := demandLegCache(store)
-	if !exact {
-		return r.recorded(store, "ready", func(l legRecording) ([]beads.Bead, error) { return l.ReadyAll, l.ReadyAllErr })
-	}
-	return r.once(demandLegRead{leg: cache, shape: "ready"}, func() ([]beads.Bead, error) {
-		query := beads.ReadyQuery{TierMode: beads.TierBoth}
-		// Ready's dirty-row overlay serves only the zero query, so a refused
-		// strict read takes Ready's local backing read.
-		if rows, err := cache.ReadyContext(context.Background(), query); err == nil {
-			return rows, nil
+			leg := r.gateLegs[own]
+			return r.once(demandLegRead{leg: cache, shape: "gated-ready"}, func() ([]beads.Bead, error) {
+				judged, err := cache.ReadyJudgmentContext(context.Background(), beads.ReadyQuery{TierMode: beads.TierBoth})
+				if err != nil {
+					return recorded, nil
+				}
+				return withOwnVerdictRows(recorded, judged, func(id string, deps []beads.Dep) bool {
+					return readywork.OwnVerdictStands(leg, id, deps, judged.Holds)
+				}), nil
+			})
 		}
-		return cache.Ready(query)
+		cache, exact := demandLegCache(store)
+		if !exact {
+			return r.recorded(store, "ready", func(l legRecording) ([]beads.Bead, error) { return l.ReadyAll, l.ReadyAllErr })
+		}
+		return r.once(demandLegRead{leg: cache, shape: "ready"}, func() ([]beads.Bead, error) {
+			query := beads.ReadyQuery{TierMode: beads.TierBoth}
+			// Ready's dirty-row overlay serves only the zero query, so a refused
+			// strict read takes Ready's local backing read.
+			if rows, err := cache.ReadyContext(context.Background(), query); err == nil {
+				return rows, nil
+			}
+			return cache.Ready(query)
+		})
+	}()
+	if len(rows) == 0 {
+		return rows, err
+	}
+	var holds readywork.InputHolds
+	var holdsErr error
+	if s, lookupErr := r.rec.lookup(sourceDemand, store, r.now); lookupErr == nil {
+		holds, holdsErr = s.Leg.InputHolds, s.Leg.InputHoldsErr
+	} else if s, lookupErr := r.rec.lookup(sourceInputHolds, store, r.now); lookupErr == nil {
+		holds, holdsErr = s.InputHolds, partialInputHoldsErr(s.Err)
+	} else {
+		return rows, err
+	}
+	kept, admissionErr := withholdInputRows(rows, func(row beads.Bead) (readywork.InputVerdict, error) {
+		verdict, judgeErr := holds.Judge(row)
+		if errors.Is(judgeErr, readywork.ErrInputUnjudged) {
+			return verdict, nil
+		}
+		return verdict, judgeErr
 	})
+	return kept, joinGateErr(joinGateErr(err, holdsErr), admissionErr)
+}
+
+// partialInputHoldsErr is the failure of an exact leg's input-holds source
+// (a judgment that failed, or outlived its deadline, and recorded no holds) as
+// the v2 pass reads it: partial, so the rows it leaves unjudged are kept, not
+// trusted.
+func partialInputHoldsErr(err error) error {
+	if err == nil || beads.IsPartialResult(err) {
+		return err
+	}
+	return &beads.PartialResultError{Op: "v2 demand input admission", Err: err}
 }
 
 // withOwnVerdictRows merges a gate leg's Ready: a row the cache judged whose
