@@ -40,6 +40,8 @@ go_library(
 go_test(
     name = "boxchannel_test",
     srcs = [
+        "agent_integration_test.go",
+        "agent_test.go",
         "auth_integration_test.go",
         "auth_test.go",
         "box_integration_test.go",
