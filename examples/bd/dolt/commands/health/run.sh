@@ -447,8 +447,11 @@ fi
 # metadata-only scan flagged every live rig DB as an orphan whenever a rig's
 # metadata.json was sparse or unreachable (e.g. externally-pathed rigs) — a
 # false positive automation could act on destructively (#3200). Reuse
-# the cleanup authority; fall back to the metadata scan only when gc/jq are
-# unavailable (gc itself may be the failure this patrol is detecting).
+# the cleanup authority; fall back to the metadata scan when gc/jq are
+# unavailable (gc itself may be the failure this patrol is detecting) or the
+# dry run did not complete cleanly: a scan that could not reach the server
+# still exits 0 with an empty dropped.names (#7681), and a force blocker means
+# the candidate list was not vetted.
 orphan_list=""
 orphan_count=0
 if [ -d "$data_dir" ]; then
@@ -456,7 +459,7 @@ if [ -d "$data_dir" ]; then
   cleanup_ok=false
   if command -v gc >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
     cleanup_json=$(run_bounded 10 gc dolt-cleanup --json 2>/dev/null) || true
-    if [ -n "$cleanup_json" ] && printf '%s' "$cleanup_json" | jq -e '.dropped.names' >/dev/null 2>&1; then
+    if [ -n "$cleanup_json" ] && printf '%s' "$cleanup_json" | jq -e '.dropped.names and (.summary.errors_total // 0) == 0 and (.force_blockers | length) == 0' >/dev/null 2>&1; then
       orphan_names=$(printf '%s' "$cleanup_json" | jq -r '.dropped.names[]? // empty' 2>/dev/null)
       cleanup_ok=true
     fi
@@ -465,7 +468,7 @@ if [ -d "$data_dir" ]; then
   if [ "$cleanup_ok" != true ]; then
     # Fallback: approximate orphans from rig metadata (every DB whose name is
     # not referenced by a rig's metadata.json dolt_database). Less reliable
-    # than the cleanup authority — used only when gc/jq are unavailable.
+    # than the cleanup authority — used only when the authority is unusable.
     referenced=""
     while IFS= read -r meta; do
       [ -f "$meta" ] || continue
