@@ -2109,3 +2109,34 @@ func TestExecutionBackstopProgressResetClampsToNow(t *testing.T) {
 		t.Fatalf("persisted window = %q, want it clamped to now %q", got, want)
 	}
 }
+
+// TestExecutionBackstopStillDrainsAnUnstartedSeatThatOnlyAnswersBriefly
+// (AC-2): an unstarted seat that answers each nudge with a short turn and then
+// waits at its prompt never shows activity the span past a nudge. Its count is
+// never lowered, and it is drained once after its attempts and the last
+// backoff, as before the reset existed.
+func TestExecutionBackstopStillDrainsAnUnstartedSeatThatOnlyAnswersBriefly(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	quietSince := f.now.Add(-10 * time.Minute)
+	delivered, count := 0, 0
+	for end := f.now.Add(25 * time.Minute); f.now.Before(end); f.now = f.now.Add(time.Minute) {
+		f.sp.SetActivity(f.sessName, quietSince)
+		f.tick(t)
+		got := atoiOr0(f.sessionMeta(t, executionClaimNudgeCountKey))
+		if got < count {
+			t.Fatalf("marker count fell from %d to %d at %v; stdout=%s", count, got, f.now, f.stdout.String())
+		}
+		count = got
+		if n := f.nudgeCount(); n > delivered {
+			delivered = n
+			quietSince = f.now.Add(20 * time.Second) // a short reply
+		}
+	}
+	if delivered != idleClaimNudgeMaxAttempts || f.resetLines() != 0 {
+		t.Fatalf("nudges %d, reset lines %d; want the attempt cap %d and no reset; stdout=%s",
+			delivered, f.resetLines(), idleClaimNudgeMaxAttempts, f.stdout.String())
+	}
+	if len(f.drained) != 1 || f.stalledEvents() != 1 {
+		t.Fatalf("drains %v, step_stalled %d; want exactly one of each; stdout=%s", f.drained, f.stalledEvents(), f.stdout.String())
+	}
+}
