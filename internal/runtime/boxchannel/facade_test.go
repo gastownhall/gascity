@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/metric/noop"
+
+	"github.com/gastownhall/gascity/internal/clock"
 )
 
 func facadeConfig(t *testing.T) HubConfig {
@@ -35,6 +37,16 @@ func facadeConfig(t *testing.T) HubConfig {
 func TestHubFacadeAcceptsFullySpecifiedConfig(t *testing.T) {
 	if hub, err := NewHub(facadeConfig(t)); err != nil || hub == nil {
 		t.Fatalf("valid explicit facade configuration = %v, %v", hub, err)
+	}
+}
+
+func TestHubFacadeDefaultsItsRetentionClockToRealTime(t *testing.T) {
+	hub, err := NewHub(facadeConfig(t))
+	if err != nil || hub == nil {
+		t.Fatalf("valid facade configuration = %v", err)
+	}
+	if _, ok := hub.clock.(clock.Real); !ok {
+		t.Fatal("facade did not initialize the approved retention clock to clock.Real")
 	}
 }
 

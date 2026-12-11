@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/testutil"
 	"github.com/gorilla/websocket"
 )
@@ -30,6 +31,11 @@ type facadeRig struct {
 
 func newFacadeRig(t *testing.T, mutate func(*HubConfig)) *facadeRig {
 	t.Helper()
+	return newFacadeRigWithClock(t, mutate, nil)
+}
+
+func newFacadeRigWithClock(t *testing.T, mutate func(*HubConfig), testClock clock.Clock) *facadeRig {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -43,6 +49,9 @@ func newFacadeRig(t *testing.T, mutate func(*HubConfig)) *facadeRig {
 	hub, err := NewHub(cfg)
 	if err != nil || hub == nil {
 		t.Fatalf("constructing the approved facade: %v", err)
+	}
+	if testClock != nil {
+		hub.clock = testClock
 	}
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan error, 1)

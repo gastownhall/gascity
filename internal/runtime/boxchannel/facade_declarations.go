@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/metric"
+
+	"github.com/gastownhall/gascity/internal/clock"
 )
 
 // HubConfig is the architect-approved provider facade configuration. These
@@ -36,7 +38,9 @@ type HubConfig struct {
 }
 
 // Hub is the compile-only declaration of the per-city authenticated hub.
-type Hub struct{}
+type Hub struct {
+	clock clock.Clock // D2's approved clock seam; no facade behavior yet.
+}
 
 // ExecResult preserves command exit status and arbitrary output bytes.
 type ExecResult struct {

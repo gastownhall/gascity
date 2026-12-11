@@ -23,7 +23,8 @@ import (
 // beads_test then went 11->16 and tmux_test 3->6 (95 actions, owner
 // decision 2026-11-21, see integrationPackagesTwoWaveExceptionPinned), and
 // //internal/beads/proxyendpoint and //internal/doctor joined (97 actions),
-// then //internal/runtime/boxchannel:boxchannel_test (98 actions);
+// then //internal/runtime/boxchannel:boxchannel_test (98 actions), and
+// //internal/runtime/k8s:k8s_test (99 actions, ga-4m1rvhog);
 // recompute with
 //
 //	T=$(bazel query 'tests(//test:integration_packages)' | paste -sd+ | sed 's/+/ + /g')
@@ -54,6 +55,7 @@ var integrationPackagesShards = map[string]int{
 	"//internal/runtime/boxchannel:boxchannel_test":              1,
 	"//internal/runtime/exec:exec_test":                          1,
 	"//internal/runtime/herdr:herdr_test":                        1,
+	"//internal/runtime/k8s:k8s_test":                            1,
 	"//internal/runtime/ssh:ssh_test":                            1,
 	"//internal/runtime/subprocess:subprocess_test":              1,
 	"//internal/runtime/tmux:tmux_test":                          6,
@@ -241,7 +243,7 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // first scheduling wave. Farm owner maintainer-city-c3's before/after found
 // no lane gain and a farm guard regression (OSS queue-wait p95 8.9s->22.9s),
 // so #7795 was reverted and the lane is back to running in two waves under
-// the inherited --jobs=64. 98 test actions (aquery-verified, see
+// the inherited --jobs=64. 99 test actions (aquery-verified, see
 // integrationPackagesShards above) is accepted as a known, pinned exception
 // so the budget check still catches further growth. If the count grows
 // above this pin, that is this lane asking for a bigger second-wave tail,
@@ -279,7 +281,14 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // fresh nightlies of 2026-12-03..09. A shard_count above 1, or a second boxchannel
 // target in this suite, is a new raise decision.
 // Together with the raises above, the pin is 97 + 1 = 98.
-const integrationPackagesTwoWaveExceptionPinned = 98
+// Raised by 1 for //internal/runtime/k8s:k8s_test (ga-4m1rvhog): one
+// unsharded action for the whole package, conditional on its GREEN farm run
+// taking 30 s or less. Later k8s integration proofs join this same action;
+// a shard_count above 1 or a second k8s target is a new raise decision.
+// This composes the two independent allocations under ga-crlcfyxk section 9
+// and the 2026-12-10 rebased ruling on ga-38jje5k2; neither slot is free twice.
+// Together with the raises above, the recounted pin is 98 + 1 = 99.
+const integrationPackagesTwoWaveExceptionPinned = 99
 
 // checkIntegrationPackagesJobsBudget reports whether total (the lane's test
 // action count) is acceptable against effective (its --jobs). total may
