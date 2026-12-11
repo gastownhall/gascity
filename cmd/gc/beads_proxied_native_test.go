@@ -205,46 +205,6 @@ func TestProxiedOpenEnvForPinGolden(t *testing.T) {
 		})
 	}
 
-	// PHASE3 P3-20: a BDPROXY1 proxy is pinned for the linked library's own
-	// proxied arm, which beads takes for a proxied-server workspace unless the
-	// environment forces server mode AND names a port. So the env names no
-	// server endpoint at all: it pins the proxy root admission validated, the
-	// pool bound (applied through the handle's pool) and the author pair.
-	for _, tc := range []struct {
-		name      string
-		longLived bool
-		maxConns  string
-	}{
-		{"BDPROXY1 one-shot", false, "1"},
-		{"BDPROXY1 long-lived", true, "4"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			marked := newProxiedScopeFixture(t)
-			marked.record.ControlProto = proxyendpoint.LinkedLibraryControlProto
-			body, err := json.Marshal(marked.record)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(proxyendpoint.PIDPath(marked.root), body, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			pin := marked.admit(t, tc.longLived)
-			if !pin.ViaLibrary() {
-				t.Fatal("a BDPROXY1 record was not pinned for the library")
-			}
-			env := nativeDoltProxiedOpenEnvForPin("demo", pin, tc.longLived)
-			want := map[string]string{
-				"BEADS_PROXIED_SERVER_ROOT_PATH": marked.root,
-				"BEADS_DOLT_MAX_CONNS":           tc.maxConns,
-				"GIT_AUTHOR_NAME":                "gc",
-				"GIT_AUTHOR_EMAIL":               "gc@demo",
-			}
-			if !reflect.DeepEqual(env, want) {
-				t.Fatalf("library-proxied open env =\n%s\nwant\n%s", renderEnv(env), renderEnv(want))
-			}
-		})
-	}
-
 	// The author anchor is the city NAME (decision Q4). A city with none, or one
 	// whose "name" is really a path — which is what citylayout's GC_CITY anchor
 	// actually holds, the trap this arm exists to keep closed — falls back rather
@@ -763,13 +723,13 @@ esac`)
 		}
 	})
 
-	// beads v1.4.0's proxy serves its data port to bd's BDPROXY1 handshake
-	// alone (beads#7885) and says so in its record (control_proto). The lane
-	// never dials it: the record pins it for the linked library's proxied arm
-	// (PHASE3 P3-20), with no probe session and no bd verb.
+	// beads v1.4.0's proxy serves its data port to bd alone (BDPROXY1,
+	// beads#7885) and says so in its record (control_proto). The lane declines
+	// such a proxy from the record: no probe session, and, the verdict being
+	// terminal, no second pass of the long-lived ladder either.
 	markDataAuth := func(f *proxiedScopeFixture) {
 		f.t.Helper()
-		f.record.ControlProto = proxyendpoint.LinkedLibraryControlProto
+		f.record.ControlProto = 1
 		body, err := json.Marshal(f.record)
 		if err != nil {
 			f.t.Fatal(err)
@@ -780,12 +740,12 @@ esac`)
 	}
 	refuseDial := func(t *testing.T) func(context.Context, proxyendpoint.Endpoint, string) proxyendpoint.ProbeResult {
 		return func(context.Context, proxyendpoint.Endpoint, string) proxyendpoint.ProbeResult {
-			t.Fatal("the lane dialed a data port whose record says only bd's handshake is accepted there")
+			t.Fatal("the lane dialed a data port whose record says only bd can use it")
 			return proxyendpoint.ProbeResult{}
 		}
 	}
 
-	t.Run("a healthy BDPROXY1 proxy is pinned for the library on the first pass, spending nothing", func(t *testing.T) {
+	t.Run("a healthy proxy only bd can use spends nothing and ends a long-lived open on its first pass", func(t *testing.T) {
 		f := newProxiedScopeFixture(t)
 		markDataAuth(f)
 		ops := &scriptedProviderOps{}
@@ -796,19 +756,20 @@ esac`)
 			return nil
 		}
 
-		pin, err := opener.admit(context.Background(), true)
-		if err != nil || !pin.ViaLibrary() {
-			t.Fatalf("admit = (viaLibrary=%v, %v), want a library pin", pin.ViaLibrary(), err)
+		_, err := opener.admit(context.Background(), true)
+		verdict, typed := beads.ProxiedVerdictOf(err)
+		if !typed || verdict.Verdict != beads.ProxiedVerdictDataAuthRequired || !verdict.Terminal() {
+			t.Fatalf("admit = %v, want a terminal data_auth_required", err)
 		}
 		if spent := ops.spent(); len(spent) != 0 {
 			t.Errorf("a healthy proxy cost %v; bd has nothing to fix", spent)
 		}
 		if backoffs != 0 {
-			t.Errorf("the long-lived ladder slept %d time(s); the first pass admitted", backoffs)
+			t.Errorf("the long-lived ladder slept %d time(s) for a second pass; the record's answer cannot change between passes", backoffs)
 		}
 	})
 
-	t.Run("a stopped proxy bd restarts as a BDPROXY1 one costs exactly one probe", func(t *testing.T) {
+	t.Run("a stopped proxy bd restarts as one only bd can use costs exactly one probe", func(t *testing.T) {
 		f := newProxiedScopeFixture(t)
 		ops := &scriptedProviderOps{}
 		opener := newOpener(t, f, ops, refuseDial(t))
@@ -822,34 +783,12 @@ esac`)
 		}
 		t.Cleanup(func() { providerOwnedScopeLifecycleOp = restore })
 
-		pin, err := opener.admit(context.Background(), false)
-		if err != nil || !pin.ViaLibrary() {
-			t.Fatalf("admit = (viaLibrary=%v, %v), want a library pin once bd's proxy is back", pin.ViaLibrary(), err)
+		_, err := opener.admit(context.Background(), false)
+		if verdict, typed := beads.ProxiedVerdictOf(err); !typed || verdict.Verdict != beads.ProxiedVerdictDataAuthRequired {
+			t.Fatalf("admit = %v, want data_auth_required once bd's proxy is back", err)
 		}
 		if spent := strings.Join(ops.spent(), ","); spent != proxiedProviderProbeOp {
 			t.Fatalf("verbs spent = [%s], want exactly [probe]: an absent record is still worth one ask", spent)
-		}
-	})
-
-	t.Run("a marker the linked library does not speak still declines terminally", func(t *testing.T) {
-		f := newProxiedScopeFixture(t)
-		f.record.ControlProto = proxyendpoint.LinkedLibraryControlProto + 1
-		body, err := json.Marshal(f.record)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(proxyendpoint.PIDPath(f.root), body, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		ops := &scriptedProviderOps{}
-		opener := newOpener(t, f, ops, refuseDial(t))
-		_, err = opener.admit(context.Background(), true)
-		verdict, typed := beads.ProxiedVerdictOf(err)
-		if !typed || verdict.Verdict != beads.ProxiedVerdictDataAuthRequired || !verdict.Terminal() {
-			t.Fatalf("admit = %v, want a terminal data_auth_required", err)
-		}
-		if spent := ops.spent(); len(spent) != 0 {
-			t.Errorf("a proxy this build cannot speak to cost %v", spent)
 		}
 	})
 }

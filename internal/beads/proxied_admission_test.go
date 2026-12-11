@@ -693,21 +693,16 @@ func TestAdmitTable(t *testing.T) {
 	})
 }
 
-// TestAdmitPinsABDPROXY1ProxyForTheLinkedLibrary pins the beads v1.4.0 arm
-// (PHASE3 P3-20, owner decision OD-P3-3): a live proxy whose record carries
-// the control_proto marker serves its data port to bd's BDPROXY1 handshake
-// alone (beads#7885). gc's own probe speaks plain MySQL and must never dial
-// it, but the linked beads v1.4 library speaks the handshake: its proxied
-// arm (OpenBestAvailable on a proxied-server workspace) adopts the running
-// proxy exactly as the bd CLI does. So admission answers from the record —
-// no probe session, no bd verb — with a pin the opener hands to the library
-// arm instead of a port to dial.
+// TestAdmitDeclinesADataPortOnlyBdCanUse pins the beads v1.4.0 arm: a live
+// proxy whose record carries the control_proto marker serves its data port to
+// bd alone (the BDPROXY1 handshake, beads#7885), so admission declines it from
+// the record, before any dial and without a bd verb.
 //
-// Whatever the library cannot do still declines with data_auth_required
-// (#9960's verdict, kept as the fallback): a marker value this build's
-// library has not seen, and a workspace whose metadata would not route the
-// library through the proxy at all.
-func TestAdmitPinsABDPROXY1ProxyForTheLinkedLibrary(t *testing.T) {
+// The dial is the cost that matters. The probe speaks plain MySQL, and against
+// that port it waits out its whole session budget for a greeting the proxy
+// withholds: every flag-on open of a proxied scope paid that budget, and came
+// back budget_exhausted, before falling back to the bd front door anyway.
+func TestAdmitDeclinesADataPortOnlyBdCanUse(t *testing.T) {
 	markDataAuth := func(f *admissionFixture, proto int) {
 		f.t.Helper()
 		f.record.ControlProto = proto
@@ -717,18 +712,6 @@ func TestAdmitPinsABDPROXY1ProxyForTheLinkedLibrary(t *testing.T) {
 		return func(context.Context, proxyendpoint.Endpoint, string) proxyendpoint.ProbeResult {
 			t.Fatal("admission dialed a data port whose record says it accepts only bd's BDPROXY1 handshake")
 			return proxyendpoint.ProbeResult{}
-		}
-	}
-	wantLibraryPin := func(t *testing.T, pin Pin, err error, label string) {
-		t.Helper()
-		if err != nil {
-			t.Fatalf("%s: Admit = %v, want a pin for the linked library's proxied arm", label, err)
-		}
-		if !pin.Admitted() || !pin.ViaLibrary() {
-			t.Fatalf("%s: pin admitted=%v viaLibrary=%v, want an admitted library pin", label, pin.Admitted(), pin.ViaLibrary())
-		}
-		if pin.Head() != "" {
-			t.Fatalf("%s: a library pin carries head %q, but no session of gc's read one", label, pin.Head())
 		}
 	}
 	wantDeclined := func(t *testing.T, err error, label string) {
@@ -742,75 +725,40 @@ func TestAdmitPinsABDPROXY1ProxyForTheLinkedLibrary(t *testing.T) {
 		}
 	}
 
-	t.Run("a live BDPROXY1 proxy is pinned for the library in both lanes without a dial", func(t *testing.T) {
+	t.Run("a live marked proxy is declined from the record in both lanes", func(t *testing.T) {
 		f := newAdmissionFixture(t, "-1")
-		markDataAuth(f, proxyendpoint.LinkedLibraryControlProto)
+		markDataAuth(f, 1)
 		ops := &admissionOps{}
 		for _, longLived := range []bool{false, true} {
 			in := baseAdmissionInput(f, ops)
 			in.LongLived = longLived
 			in.Probe = refuseDial(t)
 			pin, err := Admit(context.Background(), in)
-			wantLibraryPin(t, pin, err, fmt.Sprintf("long-lived=%v", longLived))
-			if pin.Root() != f.root || pin.Database() != "beads" || pin.Generation() == "" {
-				t.Fatalf("long-lived=%v: pin root=%q database=%q generation=%q, want the record's root, the scope's database and a generation",
-					longLived, pin.Root(), pin.Database(), pin.Generation())
+			wantDeclined(t, err, fmt.Sprintf("long-lived=%v", longLived))
+			if pin.Admitted() {
+				t.Fatalf("long-lived=%v: a declined admission returned an openable pin", longLived)
 			}
 		}
 		if pings, recovers := ops.counts(); pings != 0 || recovers != 0 {
-			t.Errorf("a healthy BDPROXY1 proxy cost %d ping / %d recover, want 0/0: bd has nothing to fix", pings, recovers)
+			t.Errorf("a healthy proxy that only bd can use cost %d ping / %d recover, want 0/0: bd has nothing to fix", pings, recovers)
 		}
 	})
 
-	t.Run("a marker value the linked library does not speak is still declined", func(t *testing.T) {
+	t.Run("a marker value this build has not seen is declined too", func(t *testing.T) {
 		f := newAdmissionFixture(t, "-1")
-		markDataAuth(f, proxyendpoint.LinkedLibraryControlProto+1)
-		in := baseAdmissionInput(f, &admissionOps{})
-		in.Probe = refuseDial(t)
-		pin, err := Admit(context.Background(), in)
-		wantDeclined(t, err, "an unknown control_proto")
-		if pin.Admitted() {
-			t.Fatal("a declined admission returned an openable pin")
-		}
-	})
-
-	t.Run("a workspace whose metadata does not route the library through the proxy is declined", func(t *testing.T) {
-		// The library takes its proxied arm only for dolt_mode proxied-server.
-		// Without it, the hermetic window (no server mode, no port) would send
-		// the open somewhere else entirely, so admission declines instead.
-		f := newAdmissionFixture(t, "-1")
-		markDataAuth(f, proxyendpoint.LinkedLibraryControlProto)
-		if err := os.WriteFile(filepath.Join(f.scopeRoot, ".beads", "metadata.json"),
-			[]byte(`{"backend":"dolt","dolt_mode":"server","dolt_database":"beads"}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		markDataAuth(f, 2)
 		in := baseAdmissionInput(f, &admissionOps{})
 		in.Probe = refuseDial(t)
 		_, err := Admit(context.Background(), in)
-		wantDeclined(t, err, "dolt_mode server")
+		wantDeclined(t, err, "control_proto=2")
 	})
 
-	t.Run("a long-lived open on a finite-idle BDPROXY1 proxy is still idle_policy_finite", func(t *testing.T) {
-		f := newAdmissionFixture(t, "")
-		markDataAuth(f, proxyendpoint.LinkedLibraryControlProto)
-		in := baseAdmissionInput(f, &admissionOps{})
-		in.LongLived = true
-		in.Probe = refuseDial(t)
-		_, err := Admit(context.Background(), in)
-		if verdict, ok := ProxiedVerdictOf(err); !ok || verdict.Verdict != ProxiedVerdictIdlePolicyFinite {
-			t.Fatalf("Admit error = %v, want idle_policy_finite", err)
-		}
-		in.LongLived = false
-		pin, err := Admit(context.Background(), in)
-		wantLibraryPin(t, pin, err, "one-shot on a finite-idle proxy")
-	})
-
-	t.Run("a dead marked record still spends its one ping, then pins for the library", func(t *testing.T) {
-		// The ladder above the record is unchanged: a stopped or killed proxy
+	t.Run("a dead marked record still spends its one ping, then declines", func(t *testing.T) {
+		// The ladder above the probe is unchanged: a stopped or killed proxy
 		// is still worth exactly one ping, and bd's restarted proxy is then
 		// read like any other live one.
 		f := newAdmissionFixture(t, "-1")
-		markDataAuth(f, proxyendpoint.LinkedLibraryControlProto)
+		markDataAuth(f, 1)
 		f.alive = false
 		ops := &admissionOps{onPing: func() error {
 			f.alive = true
@@ -818,8 +766,8 @@ func TestAdmitPinsABDPROXY1ProxyForTheLinkedLibrary(t *testing.T) {
 		}}
 		in := baseAdmissionInput(f, ops)
 		in.Probe = refuseDial(t)
-		pin, err := Admit(context.Background(), in)
-		wantLibraryPin(t, pin, err, "after the ping")
+		_, err := Admit(context.Background(), in)
+		wantDeclined(t, err, "after the ping")
 		if pings, recovers := ops.counts(); pings != 1 || recovers != 0 {
 			t.Errorf("bd verbs = %d ping / %d recover, want exactly 1/0", pings, recovers)
 		}
@@ -829,7 +777,7 @@ func TestAdmitPinsABDPROXY1ProxyForTheLinkedLibrary(t *testing.T) {
 		// Validation outranks the marker: a record that is not this root's
 		// says nothing about this root's proxy.
 		f := newAdmissionFixture(t, "-1")
-		markDataAuth(f, proxyendpoint.LinkedLibraryControlProto)
+		markDataAuth(f, 1)
 		f.corrupt(func(rec *proxyendpoint.Record) {
 			rec.RootID = "0000000000000000000000000000000000000000000000000000000000000000"
 		})
@@ -841,7 +789,7 @@ func TestAdmitPinsABDPROXY1ProxyForTheLinkedLibrary(t *testing.T) {
 		}
 	})
 
-	t.Run("control: the same proxy without the marker is probed and pinned for a plain dial", func(t *testing.T) {
+	t.Run("control: the same proxy without the marker is probed and admitted", func(t *testing.T) {
 		f := newAdmissionFixture(t, "-1")
 		markDataAuth(f, 0)
 		probes := 0
@@ -851,9 +799,8 @@ func TestAdmitPinsABDPROXY1ProxyForTheLinkedLibrary(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Admit on an unmarked record: %v", err)
 		}
-		if !pin.Admitted() || pin.ViaLibrary() || probes != 1 {
-			t.Fatalf("an unmarked record: admitted=%v viaLibrary=%v after %d probe session(s), want a plain pin after 1",
-				pin.Admitted(), pin.ViaLibrary(), probes)
+		if !pin.Admitted() || probes != 1 {
+			t.Fatalf("an unmarked record: admitted=%v after %d probe session(s), want admitted after 1", pin.Admitted(), probes)
 		}
 	})
 }

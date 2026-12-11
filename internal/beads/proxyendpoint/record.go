@@ -116,8 +116,8 @@ type Record struct {
 }
 
 // RequiresDataAuth reports whether the proxy this record names authenticates
-// every data-port connection with bd's BDPROXY1 handshake, which gc cannot
-// perform.
+// every data-port connection with bd's BDPROXY1 handshake, which gc's own
+// sessions cannot perform.
 //
 // beads v1.4.0 (beads#7885, for #7884) made the proxy read a client-first
 // hello keyed by the owner-only proxy.secret before it dials Dolt or writes a
@@ -131,24 +131,15 @@ type Record struct {
 // names one that serves only bd.
 //
 // gc's own sessions have no way across that handshake: this package never
-// reads proxy.secret and its probe speaks plain MySQL, so a plain session
-// against such a port waits for a greeting that never comes. The linked beads
-// v1.4 library does speak it, through its proxied arm (OpenBestAvailable on a
-// proxied-server workspace); see SpokenByLinkedLibrary.
+// reads proxy.secret, and beads exports no BDPROXY1 dialer (beads#8412 is
+// unmerged), so a plain session against such a port waits for a greeting that
+// never comes. The linked beads v1.4 library speaks the handshake only inside
+// its proxied arm (OpenBestAvailable on a proxied-server workspace), and that
+// open is not read-only: it replays bd's ignored schema lane without
+// consulting it, and gc has no cursor read across the handshake to gate that
+// lane first. So the native lane declines every marked record
+// (data_auth_required) and does not take that arm.
 func (r Record) RequiresDataAuth() bool { return r.ControlProto != 0 }
-
-// LinkedLibraryControlProto is the control_proto value the linked beads
-// library's proxied arm speaks: beads v1.4.0's pidfile.ControlProtoIdentMAC,
-// the request-MAC IDENT control handshake that ships with the BDPROXY1 data
-// hello. A larger value is a protocol written by a bd newer than the linked
-// library.
-const LinkedLibraryControlProto = 1
-
-// SpokenByLinkedLibrary reports whether the linked beads library can open the
-// proxy this record names through its own proxied arm: a marked record whose
-// marker is the protocol the library speaks. An unmarked record serves plain
-// MySQL and is gc's own probe's to read; a marker from a newer bd is neither's.
-func (r Record) SpokenByLinkedLibrary() bool { return r.ControlProto == LinkedLibraryControlProto }
 
 // Sentinel outcomes of reading and validating a record. They are sentinels
 // rather than message text because every caller branches on them: doctor

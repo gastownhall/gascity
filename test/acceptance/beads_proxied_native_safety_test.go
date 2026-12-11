@@ -194,10 +194,13 @@ func TestProxiedNativeSafety(t *testing.T) {
 	// One `gc doctor --json` in the flag-on lane, before anything is disturbed:
 	// the lane has to be serving natively or none of the rows below are about it.
 	//
-	// On a proxy whose data port serves only bd's BDPROXY1 handshake (a bd
-	// from beads v1.4.0 on) the lane serves through the linked library's own
-	// proxied arm (PHASE3 P3-20). The rows that need a plain MySQL session on
-	// the data port give way to the two bd-only-port rows below.
+	// Unless only bd can use the proxy's data port (a bd from beads v1.4.0
+	// on): the lane can never serve such a proxy, and its settled answer is
+	// the declared refusal. The no-spawn rows below are still about the lane —
+	// its escalation ladder runs before that refusal — and so are the library
+	// rows, which open the library against a STOPPED proxy. The rows that need a
+	// served lane or a plain MySQL session on the data port give way to
+	// bd-only-port-refuses-the-library.
 	payload, result := readBeadsStorePayload(t, lane, cityRoot, "the safety city")
 	fixture.assertLaneSettled(t, payload, result, "the safety city did not settle, so none of these rows would be about the lane")
 
@@ -419,40 +422,39 @@ func TestProxiedNativeSafety(t *testing.T) {
 
 	if fixture.bdOnly {
 		// The three rows after this one cannot be measured on a proxy whose
-		// data port serves only bd's BDPROXY1 handshake. Both no-migrate rows
-		// skew the cursor tables over a plain MySQL session on that port, and
-		// the author row writes through a library handle opened by a plain
-		// dial of it: the port admits neither. What they protect is measured
-		// instead by the two rows below, on the production window itself: a
-		// window that names the port (the plain server arm) still fails
-		// closed, and the library window the lane now uses opens bd's database
-		// through the proxy without starting a server or an embedded store.
-		// The library's migrate-consent and schema-skew gates keep internal/
-		// beads coverage (the window withholds BD_ALLOW_*), the cursor gate
-		// TestAdmitTable, and the projected author pair cmd/gc
-		// TestProxiedOpenEnvForPinGolden.
+		// data port only bd can use. Both no-migrate rows skew the cursor
+		// tables over a plain MySQL session on that port and read the cursor
+		// gate against a lane that serves once they match, and the author row
+		// writes through a library handle opened over it: the port admits
+		// neither, and the lane declines this proxy from its record before
+		// its probe or any library open (data_auth_required, asserted above).
+		// What those rows protect, that no library handle of gc's migrates or
+		// writes bd's database through the proxy, is measured instead by the
+		// one row below, on the production window itself. The cursor gate
+		// keeps its coverage in internal/beads TestAdmitTable, and the
+		// projected author pair in cmd/gc TestProxiedOpenEnvForPinGolden.
 		//
 		// They are not registered at all, so nothing reports them as passed,
 		// and none skips (TestProxiedAcceptanceRowsNeverSkipInRow). This line
 		// is what puts their absence, and its reason, in the gate's output.
 		t.Log("NOT RUN on this bd-only data port: no-migrate-behind-ignored, no-migrate-ahead-main and author-latched-at-open. " +
-			"Their instrument is a plain MySQL session or a plain-dial library open on the proxy's data port, which accepts only bd's BDPROXY1 hello. " +
-			"bd-only-port-refuses-a-plain-dial and bd-only-port-opens-through-the-library run in their place; the cursor gate keeps internal/beads TestAdmitTable, " +
+			"Their instrument is a plain MySQL session or a library open on the proxy's data port, which accepts only bd's BDPROXY1 hello, " +
+			"and the lane declines this proxy from its record (data_auth_required) before any probe or open. " +
+			"bd-only-port-refuses-the-library runs in their place; the cursor gate keeps internal/beads TestAdmitTable, " +
 			"and the projected author pair cmd/gc TestProxiedOpenEnvForPinGolden.")
-		embedded := filepath.Join(cityRoot, ".beads", "embeddeddolt")
-		t.Run("bd-only-port-refuses-a-plain-dial", func(t *testing.T) {
-			// The production window with a plain server endpoint map against
-			// bd's LIVE proxy: the open the lane no longer makes for this
-			// proxy, made directly. It must fail closed. A handle would be
-			// gc's library talking to bd's database past the BDPROXY1
-			// handshake (or to whatever else answered); a dolt exec would be
-			// gc starting a server for a scope bd owns; and an embedded store
-			// appearing under .beads is the silent fallback beads lists as a
-			// 1.4.0 Known issue (beads#8323): a new, empty database where bd
-			// never reads.
+		t.Run("bd-only-port-refuses-the-library", func(t *testing.T) {
+			// The production window, the production endpoint map, and bd's
+			// LIVE proxy: the open the lane never attempts, made directly.
+			// It must fail closed. A handle would be gc's library talking to
+			// bd's database past the BDPROXY1 handshake (or to whatever else
+			// answered); a dolt exec would be gc starting a server for a scope
+			// bd owns; and an embedded store appearing under .beads is the
+			// silent fallback beads lists as a 1.4.0 Known issue (beads#8323):
+			// a new, empty database where bd never reads.
 			sentinel.Reset()
 			sentinel.TrapThisProcess(t)
 			env := proxiedAuthorWindowEnv(t, cityRoot, city)
+			embedded := filepath.Join(cityRoot, ".beads", "embeddeddolt")
 			if _, err := os.Stat(embedded); err == nil {
 				t.Fatalf("%s exists before the open, so this row could not tell whether the open created it", embedded)
 			}
@@ -463,49 +465,16 @@ func TestProxiedNativeSafety(t *testing.T) {
 			storage, err := beads.OpenNativeStorageAtProxied(ctx, cityRoot, env)
 			if err == nil {
 				_ = storage.Close()
-				t.Fatalf("the proxied window opened the library with a plain dial of bd's proxy on port %s, whose data port accepts only bd's BDPROXY1 handshake",
+				t.Fatalf("the proxied window opened the library over bd's proxy on port %s, whose data port accepts only bd's BDPROXY1 handshake",
 					env["BEADS_DOLT_SERVER_PORT"])
 			}
-			t.Logf("the proxied window's plain-dial library open over the bd-only data port %s failed closed after %s: %v",
+			t.Logf("the proxied window's library open over the bd-only data port %s failed closed after %s: %v",
 				env["BEADS_DOLT_SERVER_PORT"], time.Since(start).Round(time.Millisecond), err)
 			if mine := sentinel.FromThisProcess(); len(mine) != 0 {
 				t.Errorf("the open exec'd dolt %d time(s) from this process for a scope bd owns:\n%s", len(mine), sentinel.Describe())
 			}
 			if _, err := os.Stat(embedded); err == nil {
 				t.Errorf("the open left an embedded store at %s: gc's window fell back to a new, empty database instead of failing (beads#8323)", embedded)
-			}
-		})
-		t.Run("bd-only-port-opens-through-the-library", func(t *testing.T) {
-			// The window the lane uses for this proxy (PHASE3 P3-20): no server
-			// mode, no port, the admitted root pinned. The library's proxied
-			// arm adopts bd's running proxy and speaks the handshake, so the
-			// open must succeed and read bd's database, while starting no
-			// dolt sql-server from this process and creating no embedded
-			// store. The arm probes `dolt version` before it adopts the proxy,
-			// as every bd command in the workspace does, so the sentinel
-			// records here without the trap (which would refuse that probe)
-			// and any other verb from this process fails the row.
-			sentinel.Reset()
-			t.Setenv("PATH", sentinel.Dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			env := proxiedLibraryWindowEnv(t, cityRoot, city)
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
-			store, err := beads.OpenNativeDoltStoreAtProxied(ctx, cityRoot, env)
-			if err != nil {
-				t.Fatalf("the library window refused bd's live BDPROXY1 proxy: %v", err)
-			}
-			defer store.CloseStore() //nolint:errcheck // test handle
-			if _, err := store.List(beads.ListQuery{AllowScan: true}); err != nil {
-				t.Fatalf("listing bd's database through the library's proxied arm: %v", err)
-			}
-			for _, inv := range sentinel.FromThisProcess() {
-				if inv.Subcommand() != "version" {
-					t.Errorf("the library open exec'd `dolt %s` from this process for a scope bd owns:\n%s",
-						strings.Join(inv.Argv, " "), sentinel.Describe())
-				}
-			}
-			if _, err := os.Stat(embedded); err == nil {
-				t.Errorf("the library open left an embedded store at %s", embedded)
 			}
 		})
 		return
@@ -757,20 +726,6 @@ func proxiedAuthorWindowEnv(t *testing.T, scopeRoot string, city *helpers.City) 
 		"BEADS_DOLT_MAX_CONNS":       "1",
 		"GIT_AUTHOR_NAME":            "gc",
 		"GIT_AUTHOR_EMAIL":           "gc@" + proxiedCityName(t, city),
-	}
-}
-
-// proxiedLibraryWindowEnv is the open map the lane projects for a BDPROXY1
-// proxy (cmd/gc nativeDoltProxiedOpenEnvForPin on a library pin): the admitted
-// proxy root, the one-shot pool bound and the author pair, and no server
-// endpoint at all, so the linked library takes its own proxied arm.
-func proxiedLibraryWindowEnv(t *testing.T, scopeRoot string, city *helpers.City) map[string]string {
-	t.Helper()
-	return map[string]string{
-		"BEADS_PROXIED_SERVER_ROOT_PATH": proxiedScopeProxyRoot(t, scopeRoot),
-		"BEADS_DOLT_MAX_CONNS":           "1",
-		"GIT_AUTHOR_NAME":                "gc",
-		"GIT_AUTHOR_EMAIL":               "gc@" + proxiedCityName(t, city),
 	}
 }
 
