@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/metric"
 
@@ -433,12 +434,29 @@ func execClass(err error) string {
 	return string(failureInternal)
 }
 
+// argvIsUTF8 reports whether every element of argv survives the codec's JSON
+// strings unchanged.
+func argvIsUTF8(argv []string) bool {
+	for _, a := range argv {
+		if !utf8.ValidString(a) {
+			return false
+		}
+	}
+	return true
+}
+
 // checkExec refuses locally, with nothing sent, a request the connection
 // could not carry: an empty argv, an ended ctx, or a serialized control frame
 // above the codec's limit (stdin travels base64).
 func checkExec(ctx context.Context, argv []string, stdin []byte) error {
 	if len(argv) == 0 || argv[0] == "" {
 		return errors.New("runtime channel exec needs a non-empty argv")
+	}
+	// The codec carries argv as JSON strings, which replace invalid UTF-8; the
+	// facade refuses such an argv before the size probe, which would otherwise
+	// count each invalid byte as a six-byte escape.
+	if !argvIsUTF8(argv) {
+		return errors.New("runtime channel exec needs a valid UTF-8 argv")
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("runtime channel exec not sent: %w", err)

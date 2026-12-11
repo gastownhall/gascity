@@ -68,8 +68,11 @@ Keep these boundaries when implementing the tests:
   counted bulk chunk. Bound stream buffers and return typed `slow_consumer` on
   overflow. Keep protocol size limits independent of operator tunables.
 - Execute each request at most once. Bound in-flight work on both peers, preserve
-  arbitrary output bytes and argv, report start failures separately from exits,
-  and use process-group TERM/KILL cancellation. An operation error or recovered
+  arbitrary stdin, stdout and stderr bytes, report start failures separately
+  from exits, and use process-group TERM/KILL cancellation. Argv is any valid
+  UTF-8: the codec carries it as JSON strings, which replace invalid UTF-8, so
+  the facade refuses a non-UTF-8 argv locally, before the size probe and with
+  nothing sent (A6 argv wire ruling, 2026-12-11T12:36Z on ga-38jje5k2). An operation error or recovered
   panic leaves the connection loop usable. Disconnect never triggers exec retry.
 - P2 declares only `proc.exec`, protocol version 0, non-local locality and an
   empty bundle digest. Typed operations, streams opened by operations, pushed
