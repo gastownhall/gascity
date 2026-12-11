@@ -175,24 +175,48 @@ still_held() {
 EVENTS="$(gc events --type bead.closed --since "$LOOKBACK" 2>/dev/null)" || exit 0
 [ -n "$EVENTS" ] || exit 0
 
+# Session and message beads are left out: they are lifecycle records, never
+# blockers, and in a busy city they are many of the closes. Each blocker is
+# listed once, beside the seq of its latest close in the lookback (empty when
+# its events carry none), tab-separated.
 BLOCKERS="$(printf '%s\n' "$EVENTS" \
-    | jq -r '.payload.bead.id // empty' 2>/dev/null | sort -u)" || BLOCKERS=""
+    | jq -rs 'map(select((.payload.bead.issue_type // "") as $t | $t != "session" and $t != "message")
+                  | select((.payload.bead.id | strings) != ""))
+              | group_by(.payload.bead.id)[]
+              | [.[0].payload.bead.id, (map(.seq | numbers) | max // "" | tostring)]
+              | @tsv' 2>/dev/null)" || BLOCKERS=""
 [ -n "$BLOCKERS" ] || exit 0
 
 # Load dedup state (object mapping "<blocker>|<dependent>" -> ISO timestamp).
+# A "<blocker>|<seq>" key, the seq of the blocker's close in place of a
+# dependent, records a close whose dependency read found no dependents.
 STATE="$(cat "$STATE_FILE" 2>/dev/null || true)"
 echo "$STATE" | jq -e 'type == "object"' >/dev/null 2>&1 || STATE='{}'
 
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 NUDGED=0
-while IFS= read -r blocker; do
+while IFS="$(printf '\t')" read -r blocker close_seq; do
     [ -n "$blocker" ] || continue
+
+    # A close read before with no dependents is not read again: it stays in
+    # the lookback for several runs, and a dependency added after it never
+    # waits on it. The record names the close by its seq, so a later close of
+    # the same blocker (reopened, given a dependent, closed again) is read.
+    memo=""
+    [ -z "$close_seq" ] || memo="$blocker|$close_seq"
+    if [ -n "$memo" ] && echo "$STATE" | jq -e --arg k "$memo" 'has($k)' >/dev/null 2>&1; then continue; fi
 
     set_rig_args "$blocker"
     [ -z "$RIG_SUSPENDED" ] || continue
     DEPS="$(gc bd dep list "$blocker" ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} \
             --direction=up --type=blocks --json 2>/dev/null)" || continue
-    if [ -z "$DEPS" ] || [ "$DEPS" = "[]" ]; then continue; fi
+    if [ "$DEPS" = "[]" ]; then
+        if [ -n "$memo" ]; then
+            STATE="$(echo "$STATE" | jq --arg k "$memo" --arg now "$NOW" '.[$k] = $now')"
+        fi
+        continue
+    fi
+    [ -n "$DEPS" ] || continue
 
     # Dependents that are still open/deferred and have somewhere to send the
     # wake-up: an assigned dependent is nudged at its assignee; an unassigned
