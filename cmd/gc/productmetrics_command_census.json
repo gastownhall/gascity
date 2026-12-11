@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "next_id": 219,
+  "next_id": 220,
   "permanent_ids": [
     {
       "name": "help",
@@ -999,6 +999,22 @@
       "owner": "excluded",
       "mode": "hidden-private",
       "exclusion": "hidden-private"
+    },
+    {
+      "path": "gc convoy release",
+      "aliases": [],
+      "conditional_modes": [],
+      "hidden": false,
+      "effective_hidden": false,
+      "disable_flag_parsing": false,
+      "shape": "runnable",
+      "recording_policy": "recordable",
+      "mode": "standard",
+      "notice_policy": "eligible",
+      "classification": "convoy-release",
+      "owner": "immediate",
+      "id": 219,
+      "canonical_identity": true
     },
     {
       "path": "gc convoy reopen-source",
@@ -4802,6 +4818,23 @@
       "owner": "excluded",
       "mode": "hidden-private",
       "exclusion": "hidden-private"
+    },
+    {
+      "path": "gc workflow release",
+      "aliases": [],
+      "conditional_modes": [],
+      "hidden": false,
+      "effective_hidden": true,
+      "disable_flag_parsing": false,
+      "shape": "runnable",
+      "recording_policy": "recordable",
+      "mode": "workflow-compat",
+      "notice_policy": "ineligible",
+      "hidden_exception": "workflow-compat",
+      "classification": "convoy-release",
+      "owner": "immediate",
+      "id": 219,
+      "canonical_target": "gc convoy release"
     },
     {
       "path": "gc workflow reopen-source",

@@ -57,6 +57,7 @@ go_test(
         "range_test.go",
         "requirements_test.go",
         "resolve_test.go",
+        "retry_hold_test.go",
         "retry_test.go",
         "scope_decl_test.go",
         "scope_membership_test.go",
