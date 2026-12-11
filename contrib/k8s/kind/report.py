@@ -42,12 +42,20 @@ SCHEMA = "gascity.k8s-kind-smoke.report/v1"
 INVENTORY_SCHEMA = "gascity.k8s-kind-smoke.workaround-inventory/v1"
 
 
-def _derive_module():
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "derive-markers.py")
-    spec = importlib.util.spec_from_file_location("kind_derive_markers", path)
+def _sibling_module(filename: str, name: str):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _derive_module():
+    return _sibling_module("derive-markers.py", "kind_derive_markers")
+
+
+def _channel_module():
+    return _sibling_module("channel_evidence.py", "kind_channel_evidence")
 
 
 def _check_identity(inventory: dict, source_text: str) -> list:
@@ -128,7 +136,13 @@ def build_report(inventory: dict, source_text: str, run) -> dict:
     elif outcome == "pass" and not (smoke.get("closed") is True and cleanup.get("result") == "pass"):
         outcome = "fail"
 
-    return {
+    channel = None
+    if "runtime_channel" in record:
+        channel = _channel_module().summarize(record["runtime_channel"], record.get("run") or {})
+        if channel["enabled"] and channel["state"] != "pass" and outcome == "pass":
+            outcome = "fail"
+
+    report = {
         "schema": SCHEMA,
         "run": record.get("run") or {},
         "mode": mode or "unknown",
@@ -154,6 +168,9 @@ def build_report(inventory: dict, source_text: str, run) -> dict:
         "outcome": outcome,
         "failed_stage": record.get("failed_stage") or "",
     }
+    if channel is not None:
+        report["runtime_channel"] = channel
+    return report
 
 
 def _read_kv(path: str) -> dict:
@@ -184,7 +201,7 @@ def _run_identity(environ: dict) -> dict:
         "id": environ.get("GITHUB_RUN_ID") or environ.get("HARNESS_RUN_ID", ""),
         "attempt": environ.get("GITHUB_RUN_ATTEMPT", ""),
         "event": environ.get("GITHUB_EVENT_NAME") or "local",
-        "sha": environ.get("GITHUB_SHA", ""),
+        "sha": environ.get("GITHUB_SHA") or environ.get("HARNESS_SHA", ""),
         "ref": environ.get("GITHUB_REF", ""),
     }
 
@@ -234,12 +251,14 @@ def collect(state_dir: str, environ: dict) -> dict:
             "sha": sha,
             "mode": mode,
         }
-    return {
+    run = _run_identity(environ)
+    channel = _channel_module().collect(os.path.join(state_dir, "channel"), run)
+    record = {
         "outcome": result,
         "failed_stage": outcome.get("failed_stage", ""),
         "mode": mode,
         "engine": environ.get("HARNESS_ENGINE") or environ.get("ENGINE") or "unknown",
-        "run": _run_identity(environ),
+        "run": run,
         "versions": versions,
         "stages": stages,
         "smoke": {
@@ -252,6 +271,9 @@ def collect(state_dir: str, environ: dict) -> dict:
         "injected_failure": environ.get("HARNESS_INJECT_FAILURE") or environ.get("INJECT_FAILURE") or "none",
         "workaround_evidence": evidence,
     }
+    if channel is not None:
+        record["runtime_channel"] = channel
+    return record
 
 
 def render_markdown(report: dict) -> str:
@@ -286,10 +308,33 @@ def render_markdown(report: dict) -> str:
     if wa.get("applied"):
         lines.append("Applied: " + ", ".join(wa["applied"]))
         lines.append("")
+    lines.extend(_channel_markdown(report.get("runtime_channel")))
     if report.get("mode") == "probe":
         lines.append("This probe run exercises no Claude login, trust, inference, mail or rig path; "
                      "those are not covered by this lane.")
     return "\n".join(lines) + "\n"
+
+
+def _channel_markdown(channel) -> list:
+    """Return the job-summary lines for the runtime-channel section, if any."""
+    if not isinstance(channel, dict):
+        return []
+    if not channel.get("enabled"):
+        return ["Runtime channel: off (not measured).", ""]
+    counts = channel.get("audit_counts") or {}
+    mhol = channel.get("mhol") or {}
+    lines = [
+        "Runtime channel: %s; cleanliness %s; controller-only %s; final acceptance %s."
+        % (channel.get("state"), channel.get("cleanliness"), channel.get("controller_only_verdict"),
+           channel.get("final_acceptance")),
+        "Audit requests: B1 %s, B2 %s, B3 %s, B4 %s, pods/exec %s, total %s."
+        % tuple(counts.get(key, "?") for key in ("B1", "B2", "B3", "B4", "pods_exec", "total")),
+        "M-hol: %s%s." % (mhol.get("state", "not_run"),
+                          ", target " + str(mhol["target_verdict"]) if mhol.get("target_verdict") else ""),
+    ]
+    lines.extend("Problem: %s" % problem for problem in channel.get("problems") or [])
+    lines.append("")
+    return lines
 
 
 def main(argv: list) -> int:

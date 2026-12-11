@@ -53,6 +53,7 @@ API_PORT="${API_PORT:-19443}"                          # the city controller API
 SMOKE_AGENT="${SMOKE_AGENT:-probe}"                    # probe | claude
 SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-300}"                  # seconds for the slung bead to close
 INJECT_FAILURE="${INJECT_FAILURE:-none}"               # none | smoke | before-report
+RUNTIME_CHANNEL="${RUNTIME_CHANNEL-off}"               # off | on: the opt-in runtime-channel lane (see below)
 HARNESS_WORKAROUNDS_OFF="${HARNESS_WORKAROUNDS_OFF:-}" # comma-separated inventory ids
 KIND_VERSION="${KIND_VERSION:-v0.33.0}"
 KIND_SHA256="${KIND_SHA256:-aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d}"   # kind-linux-amd64
@@ -100,6 +101,13 @@ OWNED=0
 
 log()  { printf '%s [harness] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die()  { log "FAIL: $*"; exit 1; }
+
+# The channel switch is exactly on or off; anything else, an empty value too, is
+# refused before this run creates or touches anything.
+case "$RUNTIME_CHANNEL" in
+  on|off) ;;
+  *) die "RUNTIME_CHANNEL must be exactly 'on' or 'off' (the runtime channel switch), got '$RUNTIME_CHANNEL'" ;;
+esac
 
 # secure_state makes sure the state dir holds this user's tools, kubeconfig and
 # credentials and nobody else's: it is created private (0700), and an existing
@@ -331,9 +339,304 @@ preflight() {
   tools
 }
 
+# ---------------------------------------------------------------- runtime channel (opt-in lane)
+# RUNTIME_CHANNEL=on runs the city with the product's runtime channel: the host
+# controller listens on the host's current default-route IPv4 at a per-run port,
+# and pods dial it. It is OFF by default and OFF never writes a channel key. The
+# channel always needs its auth and per-launch Secret; the harness has no
+# switch for either. It changes nothing host-wide (no firewall, route, sysctl or
+# Podman setting): a lane that cannot be reached from a pod refuses and says why.
+#
+# Evidence is kept as plain files under $RUN/channel and judged by report.py
+# (channel_evidence.py): enabled, source.env, listener.env, ss.{before,during,
+# after}[.rc], image.env, probe.env, audit.{env,jsonl}, census.{env,jsonl},
+# commands.jsonl, window.start. Every stage reads the recorded switch, so staged
+# runs stay on one mode.
+CH="$RUN/channel"
+CH_CADENCE_MS="${CHANNEL_CENSUS_MS:-100}"
+CH_AUDIT_LOG=/var/log/kubernetes/audit.log
+CH_RISK="unreviewed but authenticated LAN listener: the controller binds one host IPv4 address and a per-run port with no firewall change; auth and a per-launch Secret stay on"
+# Orders whose helper processes would blur the controller-only census. Names a
+# city does not have are harmless in [orders] skip.
+CH_SKIP_ORDERS='"beads-health", "binding-snapshot", "cascade-nudge-on-blocker-close", "convoy-autoclose-backstop", "cross-rig-deps", "gate-sweep", "jsonl-export", "notify-on-claims-resumed", "notify-on-claims-stalled", "notify-on-human-gate-creation", "nudge-mail-sweep", "nudge-on-route", "order-tracking-sweep", "orphan-sweep", "prune-branches", "reaper", "renudge-stale-human-gates", "spawn-storm-detect", "dolt-health", "dolt-remotes-patrol", "mol-dog-backup", "mol-dog-compactor", "mol-dog-doctor", "mol-dog-phantom-db", "mol-dog-stale-db"'
+
+chan_active() { [ "$(cat "$CH/enabled" 2>/dev/null)" = on ]; }
+# chan_same refuses a stage whose switch differs from the one this run began with.
+chan_same() {
+  local saved; saved=$(cat "$CH/enabled" 2>/dev/null || true)
+  [ -z "$saved" ] || [ "$saved" = "$RUNTIME_CHANNEL" ] || die "RUNTIME_CHANNEL=$RUNTIME_CHANNEL differs from the channel switch this run began with ($saved)"
+}
+chan_now() { python3 -c 'import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))'; }
+chan_get() { sed -n "s/^$1=//p" "$CH/listener.env" 2>/dev/null | tail -1; }
+# chan_rec records one command of the lane: argv, cwd and the return code it gave.
+chan_rec() {
+  local rc=$1; shift
+  python3 -c 'import json, sys; print(json.dumps({"argv": sys.argv[3:], "cwd": sys.argv[2], "returncode": int(sys.argv[1])}))' "$rc" "$PWD" "$@" >> "$CH/commands.jsonl"
+}
+# chan_specific_v4 accepts a dotted-quad that can be one host's address: not the
+# wildcard, not loopback, not broadcast, no leading zeros.
+chan_specific_v4() {
+  local ip=$1 o; local IFS=.
+  [[ $ip =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
+  for o in $ip; do [ "$o" = "$(( 10#$o ))" ] && [ "$o" -le 255 ] || return 1; done
+  case "$ip" in 0.*|127.*|255.255.255.255) return 1 ;; esac
+}
+
+# chan_begin starts the channel record of a run: it is the first thing `up` does.
+chan_begin() {
+  case "$RUN$HARNESS_STATE" in *'"'*|*'\'*) die "channel: the state path must not contain a double quote or backslash" ;; esac
+  rm -rf "$CH"; mkdir -p "$CH"
+  printf '%s\n' "$RUNTIME_CHANNEL" > "$CH/enabled"
+  [ "$RUNTIME_CHANNEL" = on ] || return 0
+  case "$CH_CADENCE_MS" in ''|*[!0-9]*|0) die "CHANNEL_CENSUS_MS must be a whole number of milliseconds, at least 1" ;; esac
+  chan_lane
+  printf 'run_id=%s\nsha=%s\n' "${GITHUB_RUN_ID:-$RUN_ID}" "$(git -C "$GASCITY_SRC" rev-parse HEAD 2>/dev/null)" > "$CH/source.env"
+}
+
+# chan_lane finds the current default-route IPv4 address and picks a per-run
+# port. Nothing here binds that address.
+chan_lane() {
+  local out rc=0 found dev listen port host
+  out=$(bounded "$T_QUERY" ip -j -4 route show default 2>&1) || rc=$?
+  chan_rec "$rc" ip -j -4 route show default
+  [ "$rc" = 0 ] || die "channel: no IPv4 default route to listen on (ip exited $rc): $out"
+  found=$(printf '%s' "$out" | python3 -c '
+import json, sys
+row = next((r for r in json.load(sys.stdin) if r.get("dst") == "default"), None)
+if not row: sys.exit(1)
+if row.get("prefsrc") or row.get("src"): print("ip", row.get("prefsrc") or row.get("src"))
+elif row.get("dev"): print("dev", row["dev"])
+else: sys.exit(1)') || die "channel: the IPv4 default route names neither a source address nor a device: $out"
+  if [ "${found%% *}" = dev ]; then
+    dev=${found#* }; rc=0
+    out=$(bounded "$T_QUERY" ip -j -4 addr show dev "$dev" scope global 2>&1) || rc=$?
+    chan_rec "$rc" ip -j -4 addr show dev "$dev" scope global
+    [ "$rc" = 0 ] || die "channel: cannot read the IPv4 address of $dev (ip exited $rc): $out"
+    found="ip $(printf '%s' "$out" | python3 -c '
+import json, sys
+for row in json.load(sys.stdin):
+    for a in row.get("addr_info", []):
+        if a.get("family") == "inet" and a.get("local"): print(a["local"]); sys.exit(0)
+sys.exit(1)')" || die "channel: $dev has no IPv4 address"
+  fi
+  listen=${found#ip }
+  chan_specific_v4 "$listen" || die "channel: the default-route address '$listen' is not a specific non-loopback IPv4 address; a wildcard, loopback or IPv6 listener is never used"
+  host="${CHANNEL_ENDPOINT_HOST:-$listen}"
+  case "$host" in ''|*[!A-Za-z0-9.-]*) die "CHANNEL_ENDPOINT_HOST must be a DNS name or IPv4 address (got '$host')" ;; esac
+  port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()') \
+    || die "channel: cannot pick a per-run port"
+  printf 'listen=%s:%s\nendpoint=wss://%s:%s\nendpoint_host=%s\nport=%s\nrisk=%s\n' \
+    "$listen" "$port" "$host" "$port" "$host" "$port" "$CH_RISK" > "$CH/listener.env"
+  log "channel lane: listen $listen:$port, pods dial wss://$host:$port"
+}
+
+# chan_kind_config appends the API server audit log to the kind cluster config:
+# one Metadata-level log on the control-plane node, read back after the window.
+chan_kind_config() {
+  cat > "$RUN/audit-policy.yaml" <<POLICY
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: ["RequestReceived"]
+rules:
+- level: Metadata
+POLICY
+  cat >> "$RUN/kind.yaml" <<KINDCFG
+kubeadmConfigPatches:
+- |
+  kind: ClusterConfiguration
+  apiVersion: kubeadm.k8s.io/v1beta4
+  apiServer:
+    extraArgs:
+    - name: audit-policy-file
+      value: /etc/kubernetes/policies/audit-policy.yaml
+    - name: audit-log-path
+      value: $CH_AUDIT_LOG
+    - name: audit-log-maxsize
+      value: "1024"
+    extraVolumes:
+    - name: audit-policy
+      hostPath: /etc/kubernetes/policies
+      mountPath: /etc/kubernetes/policies
+      readOnly: true
+      pathType: DirectoryOrCreate
+    - name: audit-logs
+      hostPath: /var/log/kubernetes
+      mountPath: /var/log/kubernetes
+      readOnly: false
+      pathType: DirectoryOrCreate
+nodes:
+- role: control-plane
+  extraMounts:
+  - hostPath: "$RUN/audit-policy.yaml"
+    containerPath: /etc/kubernetes/policies/audit-policy.yaml
+    readOnly: true
+KINDCFG
+}
+
+# chan_config adds the channel keys to the runtime city.toml: the specific
+# listen address, the pod endpoint, and the order skip list. No trust, identity
+# or run-as key: the lane takes the product defaults (pinned trust).
+chan_config() {
+  if grep -q '^\[orders\]' "$CITY/city.toml"; then die "channel: $CITY/city.toml already has an [orders] table"; fi
+  printf 'channel_listen = "%s"\nchannel_endpoint = "%s"\n\n[orders]\nskip = [%s]\n' \
+    "$(chan_get listen)" "$(chan_get endpoint)" "$CH_SKIP_ORDERS" >> "$CITY/city.toml"
+}
+
+# chan_ss reads the listener table for the lane's port into ss.$1 with its
+# return code in ss.$1.rc, and returns that code.
+chan_ss() {
+  local out rc=0 port; port=$(chan_get port)
+  out=$(bounded "$T_QUERY" ss -H -ltnp "sport = :$port" 2>&1) || rc=$?
+  printf '%s\n' "$out" > "$CH/ss.$1"; printf '%s\n' "$rc" > "$CH/ss.$1.rc"
+  chan_rec "$rc" ss -H -ltnp "sport = :$port"
+  return "$rc"
+}
+chan_listening() { grep -q '^LISTEN' "$CH/ss.$1" 2>/dev/null; }
+
+chan_before() {
+  chan_ss before || die "channel: ss could not read the listener table before the run"
+  if chan_listening before; then die "channel: something already listens on port $(chan_get port); refusing to share it"; fi
+}
+
+chan_controller_pids() { scoped_pids "start --foreground ${CITY}\$"; }
+# chan_leaf prints the controller process itself: the member of the run's
+# controller command lines that has no child among them (its timeout wrapper
+# carries the same arguments).
+chan_leaf() {
+  local set p c leaf
+  set=" $(chan_controller_pids | tr '\n' ' ') "
+  for p in $set; do
+    leaf=1
+    for c in $(pgrep -P "$p" 2>/dev/null || true); do
+      case "$set" in *" $c "*) leaf=0 ;; esac
+    done
+    if [ "$leaf" = 1 ]; then printf '%s\n' "$p"; return 0; fi
+  done
+  return 1
+}
+
+# chan_image records the identity of the pod image: its config id and its
+# manifest digest, from the engine; when the engine will not say, the digest of
+# the saved archive, labelled as that.
+chan_image() {
+  local local_ref="gc-agent:$RUN_TAG" reg_ref="$REG/gc-agent:$RUN_TAG" cfg man rc=0 source=inspect sum
+  local fmt='{{.Digest}}'; [ "$ENGINE" = docker ] && fmt='{{index .RepoDigests 0}}'
+  cfg=$(bounded "$T_QUERY" "$ENGINE" image inspect --format '{{.Id}}' "$local_ref" 2>/dev/null | grep -oE '[0-9a-f]{64}' | head -1) || cfg=""
+  chan_rec 0 "$ENGINE" image inspect --format '{{.Id}}' "$local_ref"
+  man=$(bounded "$T_QUERY" "$ENGINE" image inspect --format "$fmt" "$reg_ref" 2>/dev/null | grep -oE 'sha256:[0-9a-f]{64}' | head -1 | cut -d: -f2) || man=""
+  chan_rec 0 "$ENGINE" image inspect --format "$fmt" "$reg_ref"
+  if [ -z "$cfg" ] || [ -z "$man" ]; then
+    sum=$(bounded "$T_BUILD" "$ENGINE" save "$local_ref" 2>/dev/null | sha256sum | awk '{print $1}') || rc=$?
+    chan_rec "$rc" "$ENGINE" save "$local_ref"
+    [[ $sum =~ ^[0-9a-f]{64}$ ]] && [ "$rc" = 0 ] || die "channel: cannot identify the image $local_ref"
+    [ -n "$cfg" ] || cfg=$sum
+    [ -n "$man" ] || man=$sum
+    source="save-sha256 (the engine gave no digest; not a registry manifest digest)"
+  fi
+  printf 'image_config=sha256:%s\nimage_manifest=sha256:%s\nimage_source=%s\nimage_ref=%s\n' "$cfg" "$man" "$source" "$local_ref" > "$CH/image.env"
+}
+
+# chan_dial proves a pod can open a TCP connection to the endpoint. No model
+# credential and no agent is involved: a throwaway pod runs bash's /dev/tcp.
+chan_dial() {
+  local image="$REG/gc-agent:$RUN_TAG" host port rc=0 name="gc-chan-dial-${RUN_TAG}"
+  wa_quiet pullalways || image="gc-agent:$RUN_TAG"
+  host=$(chan_get endpoint_host); port=$(chan_get port)
+  bounded "$T_GC" kubectl -n "$NAMESPACE" run "$name" --rm -i --restart=Never --image="$image" --command -- \
+    timeout 10 bash -c 'exec 3<>/dev/tcp/$0/$1' "$host" "$port" >"$LOGS/channel-dial.log" 2>&1 || rc=$?
+  chan_rec "$rc" kubectl -n "$NAMESPACE" run "$name" --rm -i --restart=Never --image="$image" --command -- timeout 10 bash -c 'exec 3<>/dev/tcp/$0/$1' "$host" "$port"
+  printf 'pod_dial_returncode=%s\n' "$rc" >> "$CH/listener.env"
+  if [ "$rc" != 0 ]; then tail -5 "$LOGS/channel-dial.log" >&2; die "channel: a pod cannot dial $host:$port (rc $rc); no firewall or route change is made to fix that"; fi
+}
+
+# chan_started runs once the controller says it started: it proves the listener
+# is the configured address and belongs to this run's controller, that a pod can
+# dial it, and starts the process census on the controller.
+chan_started() {
+  local listen ok=0 end addrs pids owner set root
+  listen=$(chan_get listen)
+  end=$(( SECONDS + $(cap_for 30) ))
+  while :; do
+    chan_ss during || die "channel: ss could not read the listener table while the controller ran"
+    if chan_listening during; then ok=1; break; fi
+    [ "$SECONDS" -lt "$end" ] || break
+    nap 1
+  done
+  [ "$ok" = 1 ] || die "channel: nothing listens on $listen while the controller runs"
+  addrs=$(awk '$1 == "LISTEN" { print $4 }' "$CH/ss.during" | sort -u)
+  [ "$addrs" = "$listen" ] || die "channel: the listener on the port is bound to '$addrs', not the configured $listen"
+  set=" $(chan_controller_pids | tr '\n' ' ') "
+  pids=$(grep -o 'pid=[0-9]*' "$CH/ss.during" | cut -d= -f2 | sort -u)
+  [ -n "$pids" ] || die "channel: ss did not name the process that owns $listen"
+  [ "$(printf '%s\n' "$pids" | grep -c .)" = 1 ] || die "channel: several processes own $listen: $(printf '%s ' $pids)"
+  owner=$pids
+  case "$set" in *" $owner "*) ;; *) die "channel: the listener on $listen belongs to pid $owner, not this run's controller" ;; esac
+  printf 'owner_pid=%s\n' "$owner" >> "$CH/listener.env"
+  chan_dial
+  chan_image
+  printf 'authenticated=true\nlaunch_secret=true\nbasis=%s\nhub_execs=0\nhub_execs_source=%s\n' \
+    "structural: the product channel has no unauthenticated mode and always mints a per-launch Secret; the exact-bead smoke closes through it" \
+    "unmeasured: the product exports no hub-exec counter, so 0 is a placeholder and not a measurement" > "$CH/probe.env"
+  root=$(chan_leaf) || die "channel: cannot identify the controller process for the census"
+  python3 "$KIND_DIR/channel_census.py" --root-pid "$root" --cadence-ms "$CH_CADENCE_MS" --out "$CH/census.jsonl" \
+    --env-file "$CH/census.env" --stop-file "$CH/census.stop" >"$LOGS/channel-census.log" 2>&1 </dev/null &
+  wait_for "$CH/census.jsonl" '"at"' 10 || die "channel: the process census did not start (see $LOGS/channel-census.log)"
+}
+
+# chan_user prints "<identity><TAB><source>": the identity the API server
+# audits this run's kubectl and controller as, and where the harness got it.
+chan_user() {
+  local user rc=0
+  user=$(bounded "$T_QUERY" kubectl auth whoami -o 'jsonpath={.status.userInfo.username}' 2>/dev/null) || rc=$?
+  chan_rec "$rc" kubectl auth whoami -o 'jsonpath={.status.userInfo.username}'
+  if [ -n "$user" ]; then printf '%s\tkubectl-auth-whoami\n' "$user"; return 0; fi
+  user=$(awk '/^users:/ { u = 1; next } u && /^- name:/ { print $3; exit }' "$KUBECONFIG" 2>/dev/null)
+  printf '%s\tkubeconfig-user-name (unverified against the audit log)\n' "$user"
+}
+
+chan_window_open() { chan_now > "$CH/window.start"; }
+
+# chan_window_close ends the counted window (the exact-bead smoke), stops the
+# census after one last sample, and reads the audit log back from the node.
+chan_window_close() {
+  local start end node rc=0 who user source
+  start=$(cat "$CH/window.start" 2>/dev/null) || die "channel: the counted window never opened"
+  end=$(chan_now)
+  : > "$CH/census.stop"
+  wait_for "$CH/census.env" cadence_ms 10 || die "channel: the process census did not finish (see $LOGS/channel-census.log)"
+  node=$(bounded "$T_QUERY" kind get nodes --name "$HARNESS_NAME" 2>/dev/null | head -1) || node=""
+  chan_rec 0 kind get nodes --name "$HARNESS_NAME"
+  bounded "$T_QUERY" "$ENGINE" exec "$node" cat "$CH_AUDIT_LOG" > "$CH/audit.jsonl" 2>"$LOGS/channel-audit.err" || rc=$?
+  chan_rec "$rc" "$ENGINE" exec "$node" cat "$CH_AUDIT_LOG"
+  who=$(chan_user); user=${who%%$'\t'*}; source=${who#*$'\t'}
+  # A local M-hol verdict (channel_mhol.sh) rides along; its sha is checked by the report.
+  if [ -f "$HARNESS_STATE/mhol.json" ]; then cp -f "$HARNESS_STATE/mhol.json" "$CH/mhol.json"; fi
+  printf 'returncode=%s\ncomplete=%s\nuser=%s\nuser_source=%s\nnamespace=%s\nstart=%s\nend=%s\nblock_kind=start\n' \
+    "$rc" "$([ "$rc" = 0 ] && echo true || echo false)" "$user" "$source" "$NAMESPACE" "$start" "$end" > "$CH/audit.env"
+}
+
+# chan_down stops the census and reads the listener table once more, after the
+# controller is gone. A listener that remains, or a table that cannot be read,
+# is a leftover: it returns 1 and names it in cleanup.leftovers.
+chan_down() {
+  local p port; port=$(chan_get port)
+  : > "$CH/census.stop"
+  nap 1
+  for p in $(scoped_pids "channel_census.py.*${CH}/census"); do kill "$p" 2>/dev/null; done
+  [ -n "$port" ] || return 0
+  if ! chan_ss after; then
+    echo "listener: ss could not verify port $port after the controller stopped" >> "$RUN/cleanup.leftovers"; return 1
+  fi
+  if chan_listening after; then
+    echo "listener: $(chan_get listen) survived the controller" >> "$RUN/cleanup.leftovers"; return 1
+  fi
+  return 0
+}
+
 # ---------------------------------------------------------------- up
 up() {
   mkdirs; tools
+  chan_begin
   local use_registry=0
   wa_on pullalways && use_registry=1
   # Refuse anything that existed before this run: the harness only ever deletes
@@ -359,6 +662,7 @@ EOF
   else
     printf 'kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\n' > "$RUN/kind.yaml"
   fi
+  if chan_active; then chan_kind_config; fi
   made "cluster $HARNESS_NAME"
   bounded "$T_KIND_CREATE" kind create cluster --name "$HARNESS_NAME" --image "$NODE_IMAGE" --config "$RUN/kind.yaml" \
     --kubeconfig "$KUBECONFIG" --wait 5m >"$LOGS/kind-create.log" 2>&1 || { cat "$LOGS/kind-create.log" >&2; die "kind create"; }
@@ -540,7 +844,7 @@ SH
   kv+=('BD_DISABLE_METRICS = "1"')
   local podenv="env = { $(IFS=,; printf '%s' "${kv[*]}" | sed 's/,/, /g') }"
   cat > "$CITY/agents/probe/agent.toml" <<EOF
-start_command = "sh {{.ConfigDir}}/agents/probe/probe-agent.sh"
+start_command = "sh '{{.ConfigDir}}/agents/probe/probe-agent.sh'"
 prompt_mode = "none"
 process_names = ["sh"]
 min_active_sessions = 0
@@ -593,6 +897,8 @@ city() {
     || { cat "$LOGS/city-init.log" >&2; die "gc init"; }
   made "city $CITY"
   printf '\n[session]\nprovider = "k8s"\n[session.k8s]\nnamespace = "%s"\n' "$NAMESPACE" >> "$CITY/city.toml"
+  chan_same
+  if chan_active; then chan_config; fi
   wa_on session-k8s-env || true
   sed -i "s/^port = 9443$/port = ${API_PORT}/" "$CITY/city.toml"
   local pid=""
@@ -606,9 +912,13 @@ city() {
     sed -i "s/^id = \".*\"/id = \"$pid\"/" "$CITY/.beads/identity.toml"
   fi
   write_agents "$db" "$pid"
+  if chan_active; then chan_before; fi
   made "controller $CITY"
   ( cd "$CITY" && GCX_CAP=0 gcx gc start --foreground "$CITY" >"$LOGS/controller.log" 2>&1 ) &
-  wait_for "$LOGS/controller.log" 'City started' 120 && return
+  if wait_for "$LOGS/controller.log" 'City started' 120; then
+    if chan_active; then chan_started; fi
+    return 0
+  fi
   tail -40 "$LOGS/controller.log" >&2; die "controller did not start"
 }
 
@@ -637,6 +947,8 @@ smoke() {
   local target=probe; [ "$SMOKE_AGENT" = claude ] && target=coder
   local out id t0=$SECONDS st left limit
   limit=$(cap_for "$SMOKE_TIMEOUT")
+  chan_same
+  if chan_active; then chan_window_open; fi
   out=$(cd "$CITY" && GCX_CAP=$T_GC gcx gc sling "$target" "k8s harness smoke: claim this bead with gc hook and close it.") || die "gc sling failed: $out"
   id=$(printf '%s\n' "$out" | sed -n 's/^Created \([^ ]*\) .*/\1/p' | head -1)
   [ -n "$id" ] || die "sling printed no bead id: $out"
@@ -647,6 +959,7 @@ smoke() {
     if [ "$st" = closed ]; then
       printf 'bead_id=%s\nclosed=true\nseconds_to_close=%s\nverified_by=host-gc-bd-show\n' "$id" $(( SECONDS - t0 )) > "$RUN/smoke.env"
       log "PASS: $id closed after $(( SECONDS - t0 ))s (verified on the host)"
+      if chan_active; then chan_window_close; fi
       return 0
     fi
     left=$(( limit - (SECONDS - t0) ))
@@ -679,7 +992,26 @@ collect_diagnostics() {
 }
 
 # ---------------------------------------------------------------- down (only what this run made)
-scoped_pids() { command -v pgrep >/dev/null 2>&1 && pgrep -f -- "$1" 2>/dev/null || true; }
+# scoped_pids lists the pids whose full command line matches the pattern. It
+# reads /proc itself because pgrep -f shows a C-locale process table with every
+# non-ASCII byte of a path replaced by "?", so a unicode scratch path never
+# matches; the pattern is an extended regex over the NUL-joined command line.
+scoped_pids() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import os, re, sys
+pattern = re.compile(sys.argv[1].encode())
+me = os.getpid()
+for entry in os.listdir("/proc"):
+    if not entry.isdigit() or int(entry) == me: continue
+    try:
+        with open("/proc/" + entry + "/cmdline", "rb") as f: line = f.read()
+    except OSError: continue
+    if pattern.search(line.rstrip(b"\0").replace(b"\0", b" ")): print(entry)
+' "$1" 2>/dev/null || true
+  elif command -v pgrep >/dev/null 2>&1; then pgrep -f -- "$1" 2>/dev/null || true
+  fi
+}
 
 # remove_image removes one image this run tagged, by that tag, without force.
 # A tag that is already gone is fine; a removal that fails is a leftover, and so
@@ -712,6 +1044,7 @@ down() {
   for p in $(scoped_pids "start --foreground ${CITY}\$") $(scoped_pids "--kubeconfig ${KUBECONFIG} .*port-forward"); do
     kill -9 "$p" 2>/dev/null
   done
+  if chan_active; then chan_down || failed=1; fi
   if was_made "cluster $HARNESS_NAME"; then
     bounded "$T_CLEAN" kind delete cluster --name "$HARNESS_NAME" >"$LOGS/kind-delete.log" 2>&1 || { failed=1; echo "cluster $HARNESS_NAME" >> "$RUN/cleanup.leftovers"; log "kind delete cluster $HARNESS_NAME failed"; }
   fi
@@ -747,6 +1080,7 @@ write_report() {
   local state="${1:-$RUN}" out="$HARNESS_REPORT_DIR/report.json" rc=0
   mkdir -p "$HARNESS_REPORT_DIR"
   HARNESS_ENGINE="$ENGINE" HARNESS_MODE="$SMOKE_AGENT" HARNESS_RUN_ID="$RUN_ID" \
+    HARNESS_SHA="$(git -C "$GASCITY_SRC" rev-parse HEAD 2>/dev/null || true)" \
     HARNESS_INJECT_FAILURE="$INJECT_FAILURE" \
     python3 "$KIND_DIR/report.py" --state "$state" "$INVENTORY" "$SELF" > "$out.tmp" 2>"$LOGS/report.err" || rc=$?
   if [ "$rc" = 0 ]; then
@@ -771,6 +1105,32 @@ refused_report() {
   printf 'outcome=fail\nfailed_stage=%s\n' "$stage" > "$d/outcome.env"
   printf 'result=skipped\n' > "$d/cleanup.env"
   write_report "$d"
+}
+
+# derive_outcome gives a staged run its verdict at the `report` stage: an `all`
+# run states its own in finish, but stage commands each end separately. The
+# verdict is read from the records the stages kept: a failed stage, or cleanup
+# that did not pass, fails the run; a run missing a stage or its cleanup is
+# incomplete. An outcome a run already wrote is kept.
+derive_outcome() {
+  [ -f "$RUN/outcome.env" ] && return 0
+  local outcome=pass failed="" st
+  for st in up build push deploy city smoke; do
+    if awk -F'\t' -v s="$st" '$1 == s && $2 != "pass" { bad = 1 } END { exit !bad }' "$RUN/stages.tsv" 2>/dev/null; then
+      outcome=fail; failed=$st; break
+    fi
+    if ! awk -F'\t' -v s="$st" '$1 == s && $2 == "pass" { ok = 1 } END { exit !ok }' "$RUN/stages.tsv" 2>/dev/null; then
+      outcome=incomplete; failed=${failed:-$st}
+    fi
+  done
+  if [ "$outcome" = pass ]; then
+    case "$(sed -n 's/^result=//p' "$RUN/cleanup.env" 2>/dev/null | tail -1)" in
+      pass) ;;
+      '') outcome=incomplete; failed=down ;;
+      *) outcome=fail; failed=down ;;
+    esac
+  fi
+  printf 'outcome=%s\nfailed_stage=%s\n' "$outcome" "$failed" > "$RUN/outcome.env"
 }
 
 # finish runs on every exit, including TERM/INT (which exit 143/130 through the
@@ -841,7 +1201,7 @@ case "$CMD" in
     if [ "$CMD" = up ]; then claim; else OWNED=1; fi
     stage "$CMD" ;;
   down) mkdirs; OWNED=1; trap finish EXIT; down ;;
-  report) mkdirs; OWNED=1; trap finish EXIT; : ;;
+  report) mkdirs; OWNED=1; trap finish EXIT; derive_outcome ;;
   status) status ;;
   *) echo "usage: $0 all|up|build|push|deploy|city|smoke|down|status|report" >&2; exit 2 ;;
 esac

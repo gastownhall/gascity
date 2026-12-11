@@ -93,6 +93,78 @@ Claude login, trust, inference, mail or rig path. `SMOKE_AGENT=claude` needs
 The docker engine path is only exercised on a runner. The namespace is
 `gc`, as `contrib/k8s` hard-codes it.
 
+## Runtime-channel lane (opt-in)
+
+`RUNTIME_CHANNEL=on` runs the same city with the product runtime channel: the
+host controller listens on this host's current default-route IPv4 address at a
+per-run port (picked fresh, never a fixed one), and pods dial it. The switch is
+exactly `on` or `off`, default `off`; anything else, an empty value included, is
+refused before the run creates anything, and every stage of a staged run must
+carry the same value. `off` writes no channel key. The channel's auth and
+per-launch Secret are always on; there is no switch for either.
+
+The lane changes nothing host-wide: no firewall, route, sysctl or Podman
+setting, no wildcard bind, no persistent listener. If a pod cannot dial the
+address, the host has no IPv4 default route, `ss` cannot be read, something
+else owns the port, or a listener outlives the controller, the run fails and
+says why; nothing is "fixed" for it. Stop and ask the architect before adding
+a firewall rule, a wildcard bind, a persistent listener, or running auth off.
+
+| Setting | Meaning |
+|---|---|
+| `RUNTIME_CHANNEL` | `on` or `off` (default `off`). |
+| `CHANNEL_ENDPOINT_HOST` | Host or address the pods dial (default: the listen address). The port is always the per-run one. |
+| `CHANNEL_CENSUS_MS` | Process-census cadence, whole milliseconds (default 100). |
+
+What an `on` run records under `$HARNESS_STATE/run/channel/` (and the report's
+`runtime_channel` section judges, `final_acceptance` always `pending`):
+
+- `listener.env`, `ss.before|during|after[.rc]`: the listen address, the pod
+  endpoint, the `ss` table before the controller starts, while it runs and after
+  it stops, the pid that owns the listener (it must be this run's controller),
+  and the throwaway-pod dial result (`bash` `/dev/tcp`, no agent, no credential).
+- `source.env`, `image.env`, `commands.jsonl`: run id, exact source SHA, the
+  pod image's config id and manifest digest, and every lane command with its cwd
+  and return code.
+- `census.jsonl`: the controller process and its descendants sampled from
+  `/proc` every `CHANNEL_CENSUS_MS` (`channel_census.py`). A sampler gap of two
+  cadences or more makes the census incomplete. Any process other than the
+  controller makes the run DIRTY. The city skips the orders that spawn helper
+  processes (`[orders] skip`).
+- `audit.jsonl`, `audit.env`: the API server's Metadata audit log, read back
+  from the control-plane node, for the counted smoke window; the report counts
+  the B1/B2/B3 requests and keeps `pods/exec` apart.
+- `mhol.json`: optional, see below.
+
+Limits of what this records, stated so nobody reads more into it:
+
+- `hub_execs` is `0` as an unmeasured placeholder (the product exports no
+  hub-exec counter) and is labelled so in `probe.env`.
+- Auth and the Secret are recorded as the structural basis (the product has no
+  unauthenticated mode), not as a wire capture.
+- When the engine will not report an image digest, the lane records the sha256
+  of `<engine> save` and says so in `image_source`. When `kubectl auth whoami`
+  is unavailable, the audit user is the kubeconfig's user name, labelled as
+  unverified.
+- The kind audit-log configuration (a kubeadm `v1beta4` patch plus a mounted
+  policy) has been exercised against fixtures only, not a live cluster.
+- There is one counted block, the smoke window; no steady-state block.
+
+### M-hol
+
+M-hol is how long one control frame waits at the single connection writer while
+bulk chunks are queued, over a real TLS websocket loopback. `bash
+contrib/k8s/kind/channel_mhol.sh` runs the driver
+(`internal/runtime/boxchannel/mhol_integration_test.go`) on this host through
+Bazel, with the remote executor, the cache and cached results off, and writes
+`$HARNESS_STATE/mhol.json`: N=200 raw samples for `unloaded`, `saturated` and
+`throttled_reader`, with the load average and CPU count of each case. The
+saturated p95 target is 50 ms; it is recorded on the host that ran it and is
+never gated in CI. CI runs the same test for a count only: a control frame waits
+behind at most one bulk chunk. Run it on the commit the harness run reports and
+before the `report` stage; the report refuses a verdict recorded for another
+commit. Without `mhol.json` the report says `NOT_RUN`.
+
 ## Failure injection
 
 `INJECT_FAILURE=smoke` dies at the start of the smoke stage;

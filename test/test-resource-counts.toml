@@ -2610,6 +2610,12 @@ calls = 2
 tagged = true
 
 [[count]]
+path = "internal/runtime/boxchannel/mhol_integration_test.go"
+resource = "fixed_sleep"
+calls = 4
+tagged = true
+
+[[count]]
 path = "internal/runtime/boxchannel/pid1test/supervisor_pid1_integration_test.go"
 resource = "subprocess"
 calls = 4

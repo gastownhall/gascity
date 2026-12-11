@@ -63,6 +63,7 @@ go_test(
         "identity_test.go",
         "liveness_test.go",
         "metrics_test.go",
+        "mhol_integration_test.go",
         "path_test.go",
         "preauth_test.go",
         "protocol_test.go",
