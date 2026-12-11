@@ -727,6 +727,32 @@ Apply the change by regenerating the service file:
 gc supervisor install  # rewrites the service file; restarts on change
 ```
 
+The keys listed above are managed by `gc`: each regeneration takes their
+values from the shell, `GC_SUPERVISOR_ENV` opt-ins, `secrets.env` and
+`launchctl getenv`, and drops a managed key that none of them supplies. Any
+other key you add to the service file (an `EnvironmentVariables` entry in the
+plist or an `Environment=` line in the unit), such as `GC_BEADS`, belongs to
+you: regeneration keeps it with its current value. To make such a key durable
+without editing the file, run `GC_SUPERVISOR_ENV=KEY KEY=value gc supervisor
+install` once; to remove a kept key, delete it from the file. When `gc`
+rewrites an existing service file, it prints on stderr which environment keys
+it added, changed, kept or removed, by name only.
+
+`gc` reads a unit's `Environment=` lines the way systemd does, including lines
+continued with a trailing backslash. An assignment systemd ignores (a word
+without `KEY=`, or the rest of a line after an unbalanced quote or a bad
+escape) never reached the supervisor, so regeneration drops it and names its
+line on stderr.
+
+If `gc` cannot read the existing file at all, it refuses to overwrite it,
+because it cannot read the environment to keep: a plist that is not an XML
+plist (for example a binary plist written by another tool), or a unit with a
+section header systemd cannot parse. A `gc start`, `gc init` or `gc register`
+that needs to start the supervisor then fails rather than start one outside
+the service without that environment. Convert the plist with `plutil -convert
+xml1 <path>` or fix the unit's line, and rerun, or pass `gc supervisor install
+--force` to overwrite the file without keeping its environment.
+
 ## A Custom Environment Variable Doesn't Reach Agent Sessions
 
 Symptom: a non-`GC_`-prefixed variable you've exported and confirmed is set
