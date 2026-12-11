@@ -422,6 +422,9 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	if bdBatchFileCheckApplies(cityPath) {
 		register(newBdBatchFileCheck(cityPath))
 	}
+	if cfgErr == nil && workQueryListsBdWispPlane(cfg) && initNeedsBdTooling(cityPath) {
+		register(newBdListPlaneFlagCheck(cfg))
+	}
 
 	// Controller check + supervisor HTTP check + session checks. Session
 	// checks are read-only reporting and register regardless of controller

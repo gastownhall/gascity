@@ -75,3 +75,30 @@ func TestAssignedInProgressTierOnSingleStore(t *testing.T) {
 		t.Errorf("single-store enrichment diverged from its pre-swap bytes: %q", single)
 	}
 }
+
+// TestAssignedInProgressReadsSpanWispPlaneUnderBD105 pins the bd-1.0.5
+// single-store crash-recovery reads, for the $id loop and the legacy-control
+// $cand loop: both the one-row tier read and the candidates read behind a graph
+// anchor ask bd for the wisp plane, where a no_history claim lives, and the
+// failure clause still names the bare reader.
+// TestAssignedInProgressTierOnSingleStore is the bd-1.0.4 control.
+func TestAssignedInProgressReadsSpanWispPlaneUnderBD105(t *testing.T) {
+	topo := singleStoreTopology()
+	for _, shellVar := range []string{"id", "cand"} {
+		for _, tc := range []struct {
+			name  string
+			got   string
+			limit string
+		}{
+			{"tier", assignedInProgressTierCommand(shellVar, topo), "1"},
+			{"candidates", assignedInProgressCandidatesTierCommand(shellVar, topo), "20"},
+		} {
+			want := `r=$(bd list --status in_progress --include-ephemeral --assignee="$` + shellVar + `" --json --limit=` + tc.limit + `)` +
+				workQueryReadFailure("bd list --status in_progress") + `; ` +
+				excludeClaimantsFilterScript("r")
+			if tc.got != want {
+				t.Errorf("bd-1.0.5 single-store %s read for $%s =\n  %q\nwant\n  %q", tc.name, shellVar, tc.got, want)
+			}
+		}
+	}
+}

@@ -848,6 +848,13 @@ func checkHardDependencies(cityPath string) []missingDep {
 			}
 		}
 	}
+	// bd_compatibility = "bd-1.0.5" makes the work query pass bdListPlaneFlag
+	// to `bd list`, which a bd at the version floor can lack. The bds that
+	// would run it differ from city to city, so the requirement names each
+	// one that lacks it rather than taking one table entry.
+	if needsBd && workQueryListsBdWispPlane(selectionCfg) {
+		missing = append(missing, bdListPlaneFlagMissing(selectionCfg)...)
+	}
 	return missing
 }
 

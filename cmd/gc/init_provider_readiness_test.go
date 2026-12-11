@@ -168,6 +168,8 @@ func stubInitDependencyChecks(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { initRunVersion = oldRunVersion })
+
+	stubBdListHelp(t, bdListHelpWithPlaneFlag, nil)
 }
 
 func stubInitDoltAuthorIdentity(t *testing.T, values map[string]string) {
