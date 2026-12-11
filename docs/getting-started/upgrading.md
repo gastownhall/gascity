@@ -223,6 +223,41 @@ unserved, the city's log says so, and the other rigs are served until you
 migrate it. The city's own database has no such fallback, so the city does
 not start until it is migrated.
 
+A database `gc` creates on its managed Dolt server, for a city or rig in
+server mode, is held to the library's schema. When a `bd` found on `PATH`,
+rather than pinned, creates such a database at a schema newer than the
+library, `gc` refuses that bootstrap: no `gc` process could open the store it
+made. `gc` never drops the database, because a client may already have
+written to it. It keeps the refusal instead, refuses the database again at
+every later start and reload, and holds the city or rig back until you
+settle it:
+
+- A refused city does not start. The supervisor tries it again when
+  `city.toml` or the `bd` changes, and otherwise once an hour.
+- `gc start` and `gc reload` suspend a refused rig, so no agent works in it,
+  and give it no bead store and no cross-rig route. The other rigs are
+  served.
+- `gc rig add` fails with the refusal.
+
+The error names the `bd`, its version, and both schemas. Settle it one of
+these ways:
+
+| To | Do this |
+|---|---|
+| Accept a store only the `bd` CLI can open | Pin this `bd` with `BD_BIN` under `[workspace.env]` in `city.toml`. |
+| Bootstrap the database again at the library's schema | Pin a `bd` that matches the library there. Then, while the city is down or the rig is still suspended, drop the new database from the managed Dolt server with `DROP DATABASE`; the next start bootstraps it again. |
+| Keep the database at its newer schema | Run a `gc` built on that schema. |
+
+```toml
+[workspace.env]
+BD_BIN = "/usr/local/bin/bd"
+```
+
+After a start or reload settles the refusal, resume the rig with
+`gc rig resume <rig>`, which refuses while the refusal stands. A scope in
+`proxied-server` mode, whose server `bd` runs itself, is not checked this
+way.
+
 ## Start the city and check it
 
 ```bash

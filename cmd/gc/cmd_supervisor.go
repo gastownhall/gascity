@@ -2034,13 +2034,16 @@ const structuralInitFailureBackoff = time.Hour
 // isStructuralInitFailureMessage reports whether msg indicates an init
 // failure that no amount of retrying -- or editing city.toml -- can ever
 // resolve, e.g. a bd schema-version gate ("database is at vN, binary
-// knows up to vM"), which requires an out-of-band bd binary upgrade, or an
+// knows up to vM"), which requires an out-of-band bd binary upgrade, an
 // out-of-range bd (supervisorCheckBDRange), which only installing or pinning
-// another bd (or GC_BD_VERSION_GUARD=warn) fixes.
+// another bd (or GC_BD_VERSION_GUARD=warn) fixes, or a bootstrap the schema
+// gate refused (bdBootstrapSchemaAheadError), which every start refuses again
+// until the operator pins a bd or drops the database.
 // Mirrors runtime.IsSessionGone's message-substring classification style
 // for external-subprocess errors with no typed sentinel available.
 func isStructuralInitFailureMessage(msg string) bool {
-	return strings.Contains(msg, "schema version mismatch") || isBDOutOfRangeMessage(msg)
+	return strings.Contains(msg, "schema version mismatch") || isBDOutOfRangeMessage(msg) ||
+		strings.Contains(msg, bdBootstrapRefusalPhrase)
 }
 
 // initFailureBackoffDelay computes the retry backoff for the count-th

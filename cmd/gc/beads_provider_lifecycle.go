@@ -337,17 +337,9 @@ func startBeadsLifecycleResolvingCityDatabase(cityPath string, cfg *config.City,
 		}
 		prefix := cfg.Rigs[i].EffectivePrefix()
 		if err := startBeadsLifecycleInitRig(cityPath, cfg.Rigs[i].Path, prefix); err != nil {
-			// A rig whose database the pinned bd cannot open because of its
-			// schema waits for an operator to migrate it (init migrates only
-			// a database it is bootstrapping). Leave that rig unserved, as
-			// the runtime leaves any rig whose store will not open, rather
-			// than take the whole city down for it.
-			var unserved *bdSchemaUnservedError
-			if errors.As(err, &unserved) {
-				fmt.Fprintf(stderr, "init rig %q beads: %v; leaving the rig unserved until its database is migrated\n", cfg.Rigs[i].Name, err) //nolint:errcheck // best-effort stderr
-				continue
+			if err := startBeadsLifecycleRigInitFailed(cityPath, cfg.Rigs[i].Name, err, stderr); err != nil {
+				return err
 			}
-			return fmt.Errorf("init rig %q beads: %w", cfg.Rigs[i].Name, err)
 		}
 	}
 	if err := normalizeCanonicalBdScopeFilesResolvingCityDatabase(cityPath, cfg, bootStore, stderr); err != nil {
@@ -360,6 +352,33 @@ func startBeadsLifecycleResolvingCityDatabase(cityPath string, cfg *config.City,
 			return fmt.Errorf("writing routes: %w", err)
 		}
 	}
+	return nil
+}
+
+// startBeadsLifecycleRigInitFailed settles what a rig's failed init does to
+// the start, and returns nil when the start goes on without the rig. A rig
+// whose database the pinned bd cannot open because of its schema waits for an
+// operator to migrate it (init migrates only a database it is bootstrapping):
+// it is left unserved, as the runtime leaves any rig whose store will not
+// open, rather than take the whole city down. A rig whose bootstrap by an
+// unpinned bd the schema gate refused is suspended, so no agent is dispatched
+// to it, and the controller withholds its store and routes while the refusal
+// stands (bdBootstrapRefusalWithholds). Any other failure fails the start.
+func startBeadsLifecycleRigInitFailed(cityPath, rigName string, err error, stderr io.Writer) error {
+	var unserved *bdSchemaUnservedError
+	if errors.As(err, &unserved) {
+		fmt.Fprintf(stderr, "init rig %q beads: %v; leaving the rig unserved until its database is migrated\n", rigName, err) //nolint:errcheck // best-effort stderr
+		return nil
+	}
+	var refused *bdBootstrapSchemaAheadError
+	if !errors.As(err, &refused) {
+		return fmt.Errorf("init rig %q beads: %w", rigName, err)
+	}
+	if _, serr := updateRigSuspension(fsys.OSFS{}, cityPath, rigName, suspendRigInState); serr != nil {
+		fmt.Fprintf(stderr, "init rig %q beads: %v\n", rigName, err) //nolint:errcheck // best-effort stderr
+		return fmt.Errorf("init rig %q beads: suspending the rig whose bootstrap gc refused: %w", rigName, serr)
+	}
+	fmt.Fprintf(stderr, "init rig %q beads: %v; suspended the rig: it gets no store, route or agent until the refusal is settled, then resume it with gc rig resume %s\n", rigName, err, rigName) //nolint:errcheck // best-effort stderr
 	return nil
 }
 
@@ -1009,8 +1028,19 @@ func initAndHookDir(cityPath, dir, prefix string) error {
 // must still name that store before any init branch classifies or writes the
 // scope, and every branch that names the city's Dolt database takes the
 // booted one instead of a default-name fallback. Only the city scope passes a
-// record.
+// record. An init that adopts the scope's store settles a bootstrap refusal
+// gc kept for the scope (bdBootstrapRefusal): what let it through is a pin, a
+// database the schema gate passed, or a scope the gate no longer covers.
 func initAndHookDirResolvingDatabase(cityPath, dir, prefix string, bootStore *cityStoreRecord) error {
+	if err := initAndHookScopeResolvingDatabase(cityPath, dir, prefix, bootStore); err != nil {
+		return err
+	}
+	return clearBdBootstrapRefusal(cityPath, dir)
+}
+
+// initAndHookScopeResolvingDatabase is initAndHookDirResolvingDatabase up to
+// the adopted store.
+func initAndHookScopeResolvingDatabase(cityPath, dir, prefix string, bootStore *cityStoreRecord) error {
 	// The provider start op that runs before the city's init can take
 	// seconds, and each branch below acts on the metadata as it is now.
 	if bootStore != nil {
@@ -1100,6 +1130,10 @@ func initAndHookDirResolvingDatabase(cityPath, dir, prefix string, bootStore *ci
 	if err := normalizeCanonicalBdScopeFilesForInit(cityPath, dir, prefix, doltDatabase); err != nil {
 		return err
 	}
+	bootstrap, err := sampleBdBootstrapProvenance(cityPath, dir, doltDatabase)
+	if err != nil {
+		return err
+	}
 	if err := initBeadsForDir(cityPath, dir, prefix, doltDatabase); err != nil {
 		return err
 	}
@@ -1109,10 +1143,19 @@ func initAndHookDirResolvingDatabase(cityPath, dir, prefix string, bootStore *ci
 	if err := ensureGCOwnedProxiedScopeSharedServerOff(cityPath, dir); err != nil {
 		return err
 	}
-	if cityUsesBdStoreContract(cityPath) && currentResolvableManagedDoltPort(cityPath) != "" {
+	managedPort := cityUsesBdStoreContract(cityPath) && currentResolvableManagedDoltPort(cityPath) != ""
+	if managedPort {
 		if err := syncManagedDoltPortMirrors(cityPath); err != nil {
 			return fmt.Errorf("sync managed dolt port mirrors after init: %w", err)
 		}
+	}
+	// A fresh bootstrap by an unpinned bd that landed ahead of the linked
+	// schema is refused here, before the readiness wait, the catalog verify
+	// and hook install adopt the store.
+	if err := bootstrap.check(cityPath, liveBdBootstrapGateDeps); err != nil {
+		return err
+	}
+	if managedPort {
 		if err := initAndHookDirWaitForScopeReady(context.Background(), dir, cityPath, time.Now().Add(10*time.Second)); err != nil {
 			return scopeReadinessError(cityPath, dir, err)
 		}
@@ -1331,7 +1374,7 @@ var verifyManagedDoltDatabaseExistsAfterInit = func(cityPath, dir, dbName string
 		return nil
 	}
 
-	dbs, err := managedDoltListUserDatabasesAfterInit(port)
+	dbs, err := managedDoltListUserDatabases(port)
 	if err != nil {
 		return err
 	}
@@ -1343,7 +1386,10 @@ var verifyManagedDoltDatabaseExistsAfterInit = func(cityPath, dir, dbName string
 	return fmt.Errorf("database %q not found in managed Dolt server catalog after init for scope %s (server-visible: %v); bd init reported success but the database was never created — usually means CREATE DATABASE was swallowed (see gc-beads-bd.sh)", dbName, dir, dbs)
 }
 
-var managedDoltListUserDatabasesAfterInit = func(port string) ([]string, error) {
+// managedDoltListUserDatabases lists the user databases in the catalog of the
+// managed Dolt server on port: the bootstrap schema gate's sample of whether a
+// scope's database exists before its init, and the post-init catalog verify.
+var managedDoltListUserDatabases = func(port string) ([]string, error) {
 	host, user := managedDoltConnectHost(""), "root"
 	// Pooled handle owned by internal/doltpool; do not Close.
 	db, err := managedDoltOpenDB(host, port, user)
@@ -3783,7 +3829,34 @@ func providerLifecycleProcessEnvWithError(cityPath, provider string) ([]string, 
 	if err != nil {
 		return nil, err
 	}
-	return providerLifecycleProcessEnvFromBase(cityPath, provider, env)
+	env, err = providerLifecycleProcessEnvFromBase(cityPath, provider, env)
+	if err != nil {
+		return nil, err
+	}
+	return withResolvedScopeBdBinary(env, cityPath, cityPath, provider)
+}
+
+// withResolvedScopeBdBinary sets BD_BIN in a bd pack op's env to the absolute
+// bd the op runs for scopeRoot (bdPackOpBdBinary): the workspace pin the city
+// projection carries, or else the bd on PATH. The op's version witness, init,
+// schema migration, health and recovery then all run the one bd gc names, not
+// whichever bd the op's PATH holds. When no bd resolves (none on PATH, or a
+// declared workspace PATH without one), BD_BIN keeps the value the city
+// projection wrote and the script reports the missing bd itself.
+func withResolvedScopeBdBinary(env []string, cityPath, scopeRoot, provider string) ([]string, error) {
+	if !providerUsesBdStoreContract(provider) {
+		return env, nil
+	}
+	bdPath, _, err := bdPackOpBdBinary(cityPath, scopeRoot)
+	if errors.Is(err, errBdNotOnPath) || errors.Is(err, errWorkspacePathHasNoBd) {
+		return env, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolving the bd for scope %s: %w", scopeRoot, err)
+	}
+	// Only BD_BIN changes: the env is already composed, and re-filtering it
+	// would strip the projected Dolt credentials.
+	return append(removeEnvKey(env, "BD_BIN"), "BD_BIN="+bdPath), nil
 }
 
 // providerLifecycleProcessEnvForScopeInitWithError builds the process env a
@@ -3799,7 +3872,7 @@ func providerLifecycleProcessEnvForScopeInitWithError(cityPath, scopeRoot, provi
 	if providerUsesBdStoreContract(provider) && scopeRuntimeEnvIndependentOfCityProjection(cityPath, scopeRoot) {
 		env = providerLifecycleIndependentScopeInitEnv(cityPath, scopeRoot, env)
 	}
-	return env, nil
+	return withResolvedScopeBdBinary(env, cityPath, scopeRoot, provider)
 }
 
 // withProxiedInitIdleTimeout adds the idle timeout gc resolved for scopeRoot
