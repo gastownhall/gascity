@@ -903,6 +903,46 @@ func TestCloseMatrixExternalCloseThenRejectedConditionalWriteThenRead(t *testing
 	}
 }
 
+// rejectOnOpenRow makes the cache's guarded write lose to an assignment the
+// cache never saw, while the row stays open: the write evicts the open row.
+func rejectOnOpenRow(t *testing.T, cs *CachingStore, id string) {
+	t.Helper()
+	empty := ""
+	ok, err := cs.UpdateIfAssignment(id, "open", "someone-else", UpdateOpts{Assignee: &empty})
+	if err != nil || ok {
+		t.Fatalf("UpdateIfAssignment on another assignee = (%v, %v), want rejected", ok, err)
+	}
+}
+
+// TestCloseMatrixRejectedConditionalWriteOnOpenRow: a rejection evicts a row
+// that stays open. Reads and passes that reinstall it announce no close, and a
+// later close behind the cache is announced once.
+func TestCloseMatrixRejectedConditionalWriteOnOpenRow(t *testing.T) {
+	t.Parallel()
+	readers := append([]closeMatrixRacer{{"NoRead", func(*testing.T, *CachingStore, string) {}}}, closeMatrixReadRacers()...)
+	for _, r := range readers {
+		t.Run(r.name, func(t *testing.T) {
+			t.Parallel()
+			backing, cs, rec, seed, advance := newClockedCloseMatrixCache(t)
+			rejectOnOpenRow(t, cs, seed.ID)
+			r.read(t, cs, seed.ID)
+			cs.ReconcileNowForTest()
+			advance(pastLocalWriteHold)
+			r.read(t, cs, seed.ID)
+			settleCloseMatrix(t, cs)
+			if got := rec.count("bead.closed", seed.ID, ""); got != 0 {
+				t.Fatalf("bead.closed while the row stayed open = %d, want 0; events=%s", got, rec)
+			}
+			if err := backing.MemStore.Close(seed.ID); err != nil {
+				t.Fatalf("external close: %v", err)
+			}
+			settleCloseMatrix(t, cs)
+			assertOneBeadClosed(t, rec, seed.ID)
+			assertNoCloseBaselines(t, cs)
+		})
+	}
+}
+
 // TestCloseMatrixRejectedConditionalWriteEdges pins the close baseline's
 // lifetime around the reported path: an external close followed by a
 // rejected UpdateIfAssignment.
