@@ -337,3 +337,55 @@ func doctorRunGit(t *testing.T, dir string, args ...string) {
 		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
 	}
 }
+
+// TestFormulaRequirementsCheckReportsInputLifecycleDeclarationErrors: the
+// doctor reports a graph-owned declaration that admits the 2.0.0 compiler
+// (which would drop it) and an unknown lifecycle value, before any pour.
+func TestFormulaRequirementsCheckReportsInputLifecycleDeclarationErrors(t *testing.T) {
+	dir := t.TempDir()
+	writeDoctorFormula(t, dir, "graph-owned-old-compiler", `
+formula = "graph-owned-old-compiler"
+input_lifecycle = "graph"
+
+[requires]
+formula_compiler = ">=2.0.0"
+
+[[steps]]
+id = "work"
+title = "Work"
+`)
+	writeDoctorFormula(t, dir, "unknown-lifecycle", `
+formula = "unknown-lifecycle"
+input_lifecycle = "self-settled"
+
+[requires]
+formula_compiler = ">=2.1.0"
+
+[[steps]]
+id = "work"
+title = "Work"
+`)
+
+	check := NewFormulaRequirementsCheck(&config.City{
+		Daemon: config.DaemonConfig{FormulaV2: boolPtr(true)},
+		FormulaLayers: config.FormulaLayers{
+			City: []string{dir},
+		},
+	}, t.TempDir())
+
+	result := check.Run(&CheckContext{})
+	if result.Status != StatusError {
+		t.Fatalf("Status = %v, want error; details:\n%s", result.Status, strings.Join(result.Details, "\n"))
+	}
+	details := strings.Join(result.Details, "\n")
+	for _, want := range []string{
+		"graph-owned-old-compiler",
+		`input_lifecycle = "graph" requires [requires] formula_compiler = ">=2.1.0"`,
+		"unknown-lifecycle",
+		`input_lifecycle: invalid value "self-settled"`,
+	} {
+		if !strings.Contains(details, want) {
+			t.Fatalf("details missing %q:\n%s", want, details)
+		}
+	}
+}

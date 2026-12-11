@@ -186,6 +186,7 @@ declaration as an error.
 | `scope` | []table | Scope membership declared by step id, resolved after `extends` (section 3.5) |
 | `type` | string | `workflow` (default), `expansion`, or `aspect` |
 | `phase` | string | Legacy v1 materialization mechanics, not a v2 authoring choice: `"liquid"` (pour) or `"vapor"`. `phase = "vapor"` without `pour` compiles a root-only recipe — steps are not materialized as beads. This selects how v1 stores a run's work (see the section 0.1 hedge: the storage shape is implementation, not part of the definition of a formula); it is accepted for compatibility and must not be used to design new formulas |
+| `input_lifecycle` | string | Who settles the workflow's input convoy work: `"external"` (the default, also meant by omitting the key) or `"graph"` (the workflow's own steps settle it). A `"graph"` workflow is not retired at claim time for the state of its input, even input that was already terminal when it started or that no store still holds, so each of its steps must close on settled input (section 3). Compiled onto the workflow root as `gc.input_lifecycle` (section 2) and read when a worker claims a step (section 3). Workflow formulas only; any other value, or a declaration on an `expansion` or `aspect` formula, fails validation. Requires `[requires] formula_compiler = ">=2.1.0"` (section 5) |
 | `pour` | bool | Materialize each step as a bead row (checkpoint recovery). Default `false`. Monotonic through `extends`: any ancestor's `pour = true` sticks |
 | `catalog` | table | `{name, description}` opting the formula into workflow-catalog discovery (`gc formula catalog`) |
 | `template` | []table | Expansion template steps for `type = "expansion"` formulas (`{target}` / `{target.description}` placeholders) |
@@ -416,6 +417,9 @@ condition evaluator's: `probe.status == 'complete'`,
   append.
 - Parent vars are inherited; child declarations override.
 - `phase` is taken from the child, else the first parent that declares one.
+- `input_lifecycle` is taken from the child, else the first parent that
+  declares one; a child's explicit `"external"` overrides a parent's
+  `"graph"`.
 - `pour` is monotonic: any ancestor's `pour = true` sticks; a child cannot
   opt out.
 - `contract` and `requires` come from the child, else the first parent —
@@ -552,7 +556,9 @@ The v2 compiler must emit a flat, topologically ordered graph:
 **Root stamping.** The recipe root is type `task` with
 `gc.kind = "workflow"` plus a `gc.formula_contract` marker recording the
 contract identifier (the same literal value accepted by the deprecated
-`contract` key). Sling additionally stamps the root with
+`contract` key). A formula that declares `input_lifecycle` stamps its value as
+`gc.input_lifecycle` on the root only; steps receive no compiler-generated
+copy. Sling additionally stamps the root with
 `gc.input_convoy_id` (targeted invocations), `gc.graphv2_root_key` (an
 idempotency key deduplicating repeat instantiations of the same workflow),
 and `gc.graphv2_vars.v1` (runtime variable snapshot). Non-batch
@@ -678,6 +684,33 @@ drain step requires a target convoy; an untargeted invocation fails with
 inject `convoy_id`, resolve the deprecated `issue` alias to the single
 tracked convoy member, and stamp the root as specified in section 2. The
 reserved-variable rules of section 1.4 are enforced at this point.
+
+**Input lifecycle at claim time.** Before handing a worker a step of a
+workflow whose root tracks an input convoy (`gc.input_convoy_id`), `gc hook
+--claim` checks that input. The workflow root decides: a step's
+`gc.root_bead_id` names it, and copies of `gc.input_convoy_id` or
+`gc.input_lifecycle` on the step are ignored. The root's `gc.input_lifecycle`
+selects the behavior:
+
+| Root `gc.input_lifecycle` | Input terminal or handed off to another lane |
+|---|---|
+| absent or `external` | The root and its open steps close with `gc.outcome = "skipped"` and the step is not handed out |
+| `graph` | Nothing is retired: the workflow's steps settle their own input, so finalization, teardown, and steps that depend on them still run |
+| any other value | Nothing is retired; the check fails with an error naming the root and the value, and the step stays claimable |
+
+A `graph` root turns off every claim-time retirement, not only the one its
+own settlement would trigger. Input that was already terminal when the
+workflow started (the work closed before the pour, or the formula slung over
+it twice) does not retire it. Neither does input proven to exist in no store
+of the city, which closes an `external` or undeclared root and its open steps
+as a hard failure (`gc.failure_reason = "input_purged"`). Each step of a
+graph-owned formula must therefore close, with `gc.outcome` `pass`,
+`skipped`, or `fail`, when it finds its input already settled or gone. A
+step left open is handed out again at the next claim, so a worker that stops
+without closing it gets the same step back indefinitely.
+
+The same rule applies when the root lives in a different store from its input
+convoy (a city with a `[storage]` binding).
 
 **Attach on a split city.** A city that serves the graph coordination class
 from its own `[storage]` binding refuses most of `gc formula cook --attach`
@@ -1267,6 +1300,31 @@ semver comparator; violations fail with
 comparator, for example ">=2.0.0"`, and unknown axes fail with
 `formula.requirement_unknown: unknown formula requirement "<key>";
 supported requirements: formula_compiler`.
+
+### Input lifecycle declaration
+
+The host formula compiler capability is `2.1.0` when `[daemon] formula_v2`
+is enabled. Compilers at `2.0.0` ignore the top-level `input_lifecycle` key
+and would compile a graph-owned workflow as externally owned, so a formula
+that declares `input_lifecycle` must carry `formula_compiler` constraints that
+exclude `2.0.0` and select the graph compiler, such as:
+
+```toml
+input_lifecycle = "graph"
+
+[requires]
+formula_compiler = ">=2.1.0"
+```
+
+Compiling, fragment compilation, and the `gc doctor` formula requirements
+check otherwise fail with:
+
+```text
+formula "<name>": input_lifecycle = "graph" requires [requires] formula_compiler = ">=2.1.0"; compilers before 2.1.0 ignore the declaration and would compile the workflow without it
+```
+
+Deploy a 2.1.0 host before opting a formula in. Nothing is migrated: roots
+poured without the stamp keep the external behavior.
 
 ### Explicit declaration rule
 
