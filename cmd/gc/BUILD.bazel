@@ -672,6 +672,7 @@ go_library(
         "reconcile_pass_metrics.go",
         "reconcile_planner.go",
         "reconcile_planner_runtime.go",
+        "reconcile_retirement.go",
         "reconcile_session_decide.go",
         "reconcile_session_effects.go",
         "reconcile_session_fence.go",
@@ -2307,6 +2308,7 @@ go_test(
         "reconcile_planner_test.go",
         "reconcile_ready_fanout_test.go",
         "reconcile_replay_test.go",
+        "reconcile_retirement_test.go",
         "reconcile_session_decide_test.go",
         "reconcile_session_differential_test.go",
         "reconcile_session_effects_test.go",
@@ -2810,6 +2812,7 @@ go_test(
         "testdata/**",
         "*.go",
     ]) + [
+        "//:engdocs_reconciler_v2",
         "//:go.mod",
         "//:go_work_files",
         "//:repo_go_srcs",

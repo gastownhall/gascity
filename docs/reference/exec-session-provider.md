@@ -1420,7 +1420,8 @@ Upgrading gc alone changes nothing for a script that does not declare the
 profile: the city stays legacy. Declaring `observe.v1` and
 `report-attachment` makes an unset `session_reconciler` resolve to v2 at the
 next controller start, unless the city falls back to legacy for another
-reason (pin `session_reconciler = "legacy"` to stay). It
+reason (pin `session_reconciler = "legacy"` to stay; `gc doctor` warns that
+legacy is deprecated while nothing else needs the pin). It
 also changes what the script's legacy city sees: a failed `observe` reads
 unknown rather than not running, listings are attested (so `gc stop` skips
 its per-name sweep), and a declared op's exit 2 is a failure. Before

@@ -3,26 +3,37 @@ title: "Session Reconciler v2"
 ---
 
 
-> Last verified against code: 2026-10-03
+> Last verified against code: 2026-12-05
 
 ## Summary
 
 The v2 session reconciler replaces the legacy tick reconciler, the one
 function that reads every store and decides every session on each
-controller tick. v2 is keyed. Each trigger is mapped to the keys it
-concerns: one session row, or the city-wide allocator. Workers drain
-those keys from a queue, and each key is reconciled on its own.
+controller tick. v2 is a planner: one goroutine runs passes that gather the
+city's inputs once, decide every session row and the city-wide allocation
+from them, admit the intents within caps and backoffs, and hand each
+admitted intent to an effect that writes or acts on its own, fenced
+([Model: the planner](#model-the-planner)).
 
-v2 is built in phases. This page describes what is on main today: the P2
-skeleton. The queue, the router, the lanes, the reload barrier, the worker
-FS-pressure gate and the maintenance split are all live. The controllers
-are trace-only: they record what they were asked to do and return. P3
-replaces the allocator, and P4 replaces the session controller in four
-behavior groups. Until both are in the build, a city cannot select v2
-(see [Admission](#admission)).
+This page describes what is on main:
+
+- **v2's effects are real.** The cutover (C9) made the planner submit what
+  admission lets through (`v2EffectsReal`), and its effects registry covers
+  start through stop, drain, close and rollback.
+- **v2 is the default.** An unset `session_reconciler` resolves to v2,
+  falling back to legacy from config alone when a legacy hold applies
+  ([Admission](#admission)).
+- **The O6 boot fallback.** A default v2 whose boot store checks would
+  refuse the city boots legacy instead, once, and says so
+  (`cmd/gc/reconcile_boot_fallback.go`).
+- **Legacy remains only for holds and pins.** A city runs legacy because
+  config holds it there, or because it pins `legacy`. Each hold has an ID,
+  doctor and the boot log report it, and a pin that no hold, and no store
+  state v2 would refuse, needs warns that legacy is deprecated
+  ([Legacy retirement](#legacy-retirement)).
 
 This page also imports the A1-A17 guarantees into the repository
-([Guarantees](#guarantees-a1-a17)). Until now they existed only outside it.
+([Guarantees](#guarantees-a1-a17)).
 
 ## The switch
 
@@ -31,7 +42,7 @@ This page also imports the A1-A17 guarantees into the repository
 - unset (the default): `v2` when the city can run it, else `legacy`
   (mc-dpo2b; see [Admission](#admission)).
 - `legacy`: the tick reconciler.
-- `v2`: the keyed reconciler.
+- `v2`: the planner ([Model: the planner](#model-the-planner)).
 - `off`, `auto` and `require`: the gc-enterprise spellings. They are
   deprecated aliases for `legacy`, and each one loads with a non-fatal
   warning.
@@ -173,166 +184,105 @@ lasts about one run.
 
 | Value | Result |
 |---|---|
-| `legacy` | OK |
+| `legacy`, with a legacy hold | OK, listing each hold |
+| `legacy`, no hold, store state v2 refuses (C0.7, or an O6 record) | OK, naming the refusal |
+| `legacy`, no hold and no such store state | WARN: legacy is deprecated and nothing in this config needs it; the fix removes the key |
 | unset, resolving to v2 | OK |
 | unset, falling back to legacy | WARN, naming each reason |
-| an alias | WARN |
+| an alias | WARN; with no hold and no such store state, the fix removes the key |
+| unset, v2 refused at boot (O6) | WARN, naming the refusal |
 | `v2`, admissible | OK |
 | v2 (set or default) with a setting v2 ignores | WARN |
 | `v2`, refused by the latch or by C0.7 | ERROR |
 | an unknown value | ERROR |
 
 Its message names the resolved mode and why: set explicitly, the v2
-default, or the legacy fallback.
+default, or the legacy fallback. Whenever the city resolves legacy (a pin,
+an alias, the unset-key fallback or a refused value), its details carry one
+`legacy hold <ID>: <reason>` line per hold, and a pin or alias no hold needs
+carries a `legacy needed by store state: <refusal>` line when C0.7 or the
+O6 record shows v2 would refuse its stores
+([Legacy retirement](#legacy-retirement)).
 
-## Model: keys, queue, router
+## Model: the planner
 
-### Keys
+### The pass (`cmd/gc/reconcile_planner.go`, `reconcile_pass.go`)
 
-A key names what reconciles. There are two kinds:
+The planner runs passes on one goroutine. Only that goroutine touches its
+in-flight map, backoffs and memos; every other goroutine reaches it through
+`markDirty`, the settlement queue, the start pause and stop, and reads what
+a pass publishes. One pass:
 
-- A **session key** (`rowKey{Leg, ID}`) is one session row: the census
-  label of its store, plus its bead ID. In P2 the leg is always the
-  sessions-class store, and `[storage]` is boot-latched, so the label is
-  stable for the process.
-- The **allocator** is one city-wide pass. It runs as a paced lane, not as
-  a queue key.
+1. **Gather** (`reconcile_gather.go`). Read the city once into an immutable
+   `World`: the sessions census on every leg that holds session rows, the
+   demand (assigned and routed work, read through the backstop lane), the
+   inventory pass's observation of the runtimes, the endpoint breakers and
+   the boot gate.
+2. **Allocate** (`allocator_*.go`). Decide the city-wide allocation from the
+   World: which rows are desired, which pool members are reused, grown or
+   held, and which creates are owed. A custom `scale_check` is read from the
+   external-reads lane, never run in the pass.
+3. **Decide each row** (`reconcile_session_decide.go`,
+   `reconcile_arms_*.go`). `decideRow` runs a row's arms (`rowArms`) in a fixed
+   order, A1 to A17: fences and identity, stop, heals, metadata, adopt and
+   rollback, zombie, restart, config drift, idle and stall, and the first
+   arm that proposes an intent decides the row. Plain row writes later arms propose
+   fold into the first item's patch, so they land in one compare-and-set.
+4. **Admit** (`reconcile_admit.go`). Admission applies the boot gate, the
+   per-row backoff, the per-class caps and the start pause, and defers the
+   rest with a cause the trace records. An intent whose kind has no
+   registered effect, or whose fresh facts do not match the kind's reads,
+   rests before admission and takes no cap.
+5. **Submit** (`planner.submit`). Each admitted intent's effect goes to the
+   executor under a new in-flight entry, recorded first so the next pass
+   counts it.
 
-Every trigger carries a reason. The reason kind is a short code from a
-closed set (`event`, `replay`, `api`, `socket`, `inventory`, `resync`,
-`boot`, `retry`, ...). Operator intents (`api`, `socket`) and
-`supervisor-reload` are urgent: they bypass a key's backoff gate.
+A pass is owed after a dirty mark, the patrol interval after the last pass
+ended (bounding a lost wake), or the last pass's earliest row deadline.
+Passes are paced: at least 250ms apart, and running at most a quarter of
+the time. A panicking pass is skipped and logged, and a follow-up is owed.
 
-### The queue (`internal/workqueue`)
+### Effects (`cmd/gc/reconcile_effects_registry.go`, `reconcile_effect_*.go`)
 
-The queue is a generic, stdlib-only keyed queue, used for session keys
-only.
+`effectSpecs` maps each intent kind to its effect: start, adopt, create,
+drift repair, restart and relaunch, live apply, rekey, zombie, drain begin,
+cancel and void, signal and its ack, stop, close, rollback, row metadata,
+runtime alias, marker clear, baseline and row heals. An effect gets the pass's
+`effectPass`: a fenced writer per census leg, the composite provider and the
+inputs the pass decided from. A row write re-decides against what it reads
+fresh and lands as a compare-and-set on the row's revision; a fresh kind
+re-reads the runtime facts its arm rested on before it acts. Each kind has
+a deadline: a start's `startup_timeout` plus 30s, a row write 30s, any other
+effect 60s.
 
-- **Dedupe.** Adding a key that is already queued merges its reasons into
-  the queued item, up to 8 reason kinds.
-- **Per-key serialization.** A key is never handed to two workers. A key
-  added while it is processing is marked dirty, and it requeues at `Done`.
-- **Two lanes.** Hot carries events, timers, API and snapshot diffs.
-  Resync carries the boot enqueue-all and the periodic resync. Hot goes
-  first, except that every 8th dequeue takes the oldest resync key, so a
-  sweep finishes under sustained hot load. A hot add promotes a queued
-  resync key.
-- **Timers.** Each key has one timer, which keeps the earliest deadline.
-- **Backoff.** A failed key backs off from 500ms, doubling to a 5m cap,
-  with ±10% jitter. Until the retry time, non-urgent adds and dirty
-  requeues are deferred (the backoff gate).
-- **Holds.** While any named hold is active, `Get` hands out nothing. The
-  reload barrier and the FS gate use holds.
-- **Shutdown.** `ShutDown` stops admission, and queued work never starts.
-- **Sequence numbers.** Every accepted add gets a queue-wide, monotonic
-  sequence number. An item carries the numbers of its first and latest
-  merged add, which coverage tracking uses (boot readiness, sweep time).
+An effect reports its end as a settlement, which the next pass applies to
+the in-flight map before it decides, so a row with work in flight is not
+proposed again.
 
-### The router (`cmd/gc/reconcile_router.go`)
+### Wakes, reloads and boot (`cmd/gc/reconcile_wake.go`, `reconcile_planner_runtime.go`, `city_runtime_v2.go`)
 
-The router maps every trigger to keys. It owns two reverse indexes:
-
-- identity to session rows: every name a work bead can be assigned under;
-- work bead to its last seen assignee.
-
-Bead events maintain the indexes incrementally, and the resync lane
-rebuilds them from cached census reads. The router has no write path:
-everything it does is an enqueue. That is why cache-reconcile replays can
-be routed like live events without re-creating the ga-yoix1 self-echo
-loop (INC-006). Replays are counted separately from live events.
-
-| Trigger | Keys |
-|---|---|
-| Session bead event or replay (sessions store) | that row, plus the allocator |
-| Session bead event or replay (another leg: a relic) | the allocator |
-| Work bead event or replay | the sessions of the old and the new assignee. The allocator only for a close or delete, or when the bead's current or previously indexed version carries `gc.routed_to` or an assignee |
-| Undecodable bead event | the allocator |
-| Inventory pass flip | for each changed name: the owning session row, else the rows the name resolves to (and a reused name's previous owner); plus the allocator. A primed or health change alone wakes only the allocator |
-| Session ID key (API, socket, lanes) | that row, with no index lookup |
-| Session name key (provider events, gone names) | the rows the name resolves to, else rows closed under it, else the allocator plus a resync |
-| Allocator, key-less or control-dispatch key | the allocator (MAINT-056) |
-| Supervisor reload | the allocator, plus a full resync |
-| Bead event tail gap | a full resync |
-
-Bead events follow the allocator wake policy (CONTRACT §1.1, C9). Any
-other work event, such as a change to unrouted, unassigned work, wakes no
-allocator pass and is counted (`allocator_wakes_suppressed`). The patrol
-backstop bounds the delay. To check whether a work bead was routed before,
-the router keeps a third index: the open work last seen with
-`gc.routed_to`. Rebuilds refresh it. It is capped at 65,536 IDs; past the
-cap, every work event wakes the allocator until a rebuild fits.
-
-Files the allocator reads have no event source. These are
-`.gc/runtime/suspension-state.json` (written by `gc rig suspend` and
-`resume` without a poke) and `.gc/cache/provider-health.json`. The pass or
-the external-reads lane picks up a change at the next patrol, which is the
-cadence at which legacy reads them per tick.
-
-A mapping panic is recovered. The panic is counted (`router_panics`), its
-trigger is dropped, and a resync is forced (F7).
-
-### The wake
-
-There is one wake sink (`controllerWake`, `cmd/gc/reconcile_wake.go`).
-Every enqueue in the process goes through it: the API, the socket, the
-config watcher, the lanes, the provider event pump and the bead event
-watcher. Under legacy the wake folds keys onto the tick's channels,
-exactly as before. Under v2 it hands them to the router.
-
-### The runtime (`cmd/gc/reconcile_runtime.go`)
-
-- **Workers.** Eight session workers drain the queue. Each reconcile runs
-  under `safeTick` with a 5m context deadline. A panic or an error backs
-  the key off; success forgets its failures and arms any requested
-  requeue.
-- **Allocator lane.** The allocator runs as a paced lane: a 100ms minimum
-  gap, a busy fraction of at most about 50%, and a backstop at the patrol
-  interval. Triggers that arrive during a pass fold into the next pass. A
-  failed pass backs off from 1s to 30s.
-- **Resync lane.** The resync lane has a 5m backstop and a 30s minimum gap.
-  A full pass rebuilds the router, adds every open session row on the
-  resync lane and wakes the allocator. A failed work census leg or an
-  overflow needs only a rebuild.
-- **Environment.** Workers read an immutable, per-generation
-  `reconcileEnv` (config, provider, config revision). They never read
-  `CityRuntime` fields, which a reload writes without a lock (F2).
-  `TestV2RuntimeDoesNotReferenceCityRuntime` enforces this.
-- **Boot.** Boot first reads the sessions and graph class stores (C0.7). A
-  store that cannot fence, or whose list reads drop the revision its live
-  reads carry (`beads.CheckListRevisionFidelity`), refuses the boot. A
-  store it could not read is retried with backoff, because a failed read is
-  no verdict on the store. A sample with no row able to decide (no open or
-  in-progress row, or legacy rows alone) is not decided: boot proceeds
-  without a verdict and records nothing, and only `gc doctor` names the
-  outcome, for a store it reads (it skips the read over native Dolt). Boot
-  runs the first resync pass synchronously. It retries a failed sessions
-  census, because a failed read is not an empty city. Then it starts the
-  workers and lanes, and reports ready once a pass has completed with the
-  boot gate open. Boot is idempotent (MAINT-005). While it waits, it
-  records the queue at every patrol interval (see
-  [Observability](#observability)). A city with no bead store latches
-  `no-store` and never boots (MAINT-003).
-- **Shutdown.** Shutdown cancels, closes admission, then joins the workers
-  and lanes, bounded by the shutdown timeout and outside any lock.
-
-### Reload barrier and FS gate (`cmd/gc/reconcile_barrier.go`)
-
-A config reload runs on the maintenance tick, under the barrier:
-
-1. Hold the queue and both lanes.
-2. Wait up to 30s for in-flight work to finish.
-3. Apply the reload with the unchanged `reloadConfigTraced`.
-4. Publish the next env.
-5. Run the hooks.
-6. Reply to a manual reload.
-7. Release the holds.
-
-If work is still running at the deadline, the reload aborts: the old
-config stays, and the reload retries at the next patrol.
-
-The worker FS gate is armed after readiness. Under sustained IO pressure
-it holds the queue and both lanes. After five held patrol intervals it
-releases for one interval (a forced window).
+- **Wakes.** There is one wake sink (`controllerWake`). Every enqueue in the
+  process goes through it: the API, the socket, the config watcher, the
+  lanes, the provider event pump and the bead event watcher. Under legacy
+  the wake folds keys onto the tick's channels. Under v2 an enqueue, a
+  relevant bead event (`reconcile_dirty.go`) or a bead event gap marks the
+  planner dirty.
+- **Reloads.** A config reload runs on the maintenance tick with the
+  unchanged `reloadConfigTraced`, then publishes the planner's next env
+  (`publishEnv`) and marks it dirty. Nothing pauses: a pass reads one env
+  however long it runs. A provider swap pauses starts around the swap.
+- **Environment.** A pass reads an immutable, per-generation `reconcileEnv`
+  (config, provider, config revision) through `plannerHost`, never the
+  `CityRuntime` fields a reload writes (F2).
+- **Boot.** Boot reads the sessions and graph class stores (C0.7), the exec
+  runtimes' handshakes (C0.8) and the boot census (C11). A store or
+  handshake that refuses refuses the boot; one that could not be read is
+  retried with backoff, because a failed read is no verdict. Then the lane
+  and the planner start, and the runtime is ready once a pass completes with
+  the boot gate open. Boot is idempotent (MAINT-005). A city with no bead
+  store latches `no-store` and never boots (MAINT-003).
+- **Shutdown.** Stop closes admission, waits for the executor until the
+  shutdown deadline, then joins the lane (GUAR-013).
 
 ## Exclusivity
 
@@ -383,61 +333,52 @@ so a trace query written for legacy finds them in both modes.
 
 ## Observability
 
-### The `reconcile_queue` record
+### The `reconcile_pass` and `v2_pass` records
 
-Every v2 maintenance tick records one `reconcile_queue` operation (site
-`reconcile.queue`) in its trace, however the tick ends. Maintenance ticks
-start only after readiness, so while boot waits, the startup step records
-one in its own trace (`initial_reconcile`) at every patrol interval. A
-legacy tick records none. Adds are counted since the previous record.
-Every other field is cumulative or current.
+Every pass records a `v2_pass` operation (site `reconcile.pass`) with the
+rows whose decision changed, admission's intents and the deferred with
+their causes. Every v2 maintenance tick records one `reconcile_pass`
+summary in its trace:
 
 | Fields | What |
 |---|---|
-| `boot` | What boot still waits on: `capabilities` (C0.7's read of the class stores has not passed), `runtime` (C0.8's read of the exec runtimes' handshakes has not passed), `census` (the boot census has not passed), `gate` (no pass has completed with the boot gate open), `ready`, or `no-store` (MAINT-003: the startup step found no bead store, so no workers; latched) |
-| `keys`, `depth_hot`, `depth_resync`, `processing`, `dirty`, `deferred`, `timers` | Queue state |
-| `oldest_hot_ms`, `oldest_resync_ms`, `longest_in_flight_ms` | The oldest queued key per lane, and the longest reconcile in flight |
-| `adds`, `dropped_adds` | Accepted adds by reason kind since the last record; adds refused after shutdown |
-| `reconciles`, `reconcile_failures`, `reconcile_panics` | Reconcile outcomes |
-| `latency_p50_ms`, `latency_p99_ms` | Enqueue-to-start latency of first attempts, every reason: the polled inputs of target 3, and queue health for target 6 |
-| `bead_event_latency_p50_ms`, `bead_event_latency_p99_ms` | The same, for reconciles a live bead event queued: the item's first reason is `event`, the add its wait is timed from. This is the bead-event half of target 3's evented inputs; provider events, API and socket keys are not split out |
-| `work_p50_ms`, `work_p99_ms` | Reconcile duration |
-| `session_reasons` | Reason kinds the trace-only session controller was handed (P2 only; P4 replaces it) |
-| `allocator_passes`, `allocator_failures`, `allocator_last_pass_ms`, `allocator_duty`, `allocator_wakes`, `allocator_wakes_suppressed` | The allocator lane; the duty is the busy fraction over the last 5m (target 4); wakes are the passes' reasons by kind; suppressed counts bead events the wake policy kept from the allocator |
-| `resync_sweep_ms`, `resync_superseded`, `resync_requests`, `boot_ms` | The last sweep's duration, superseded sweeps, resync wakes by reason, and the boot duration (target 6) |
-| `router_events`, `router_replays`, `router_undecodable`, `router_keys_out`, `router_unresolved`, `router_panics` | Router counters; `router_events` includes undecodable live events. A recovered mapping panic drops its trigger and forces a resync |
-| `holds`, `fs_gate` | Active holds; the worker FS gate (`unarmed`, `open` or `held`) |
+| `boot` | What boot still waits on, `ready`, or `no-store` (MAINT-003) |
+| `passes`, `wakes` | Passes run, and the wakes that asked for them, by reason |
+| `admitted`, `deferred` | Intents admitted by kind, and deferred by kind and cause |
 | `legacy_session_entries` | Refused legacy session entries. Must be 0 |
 
-The latency samples are windowed: the last 1024 reconciles.
-`TestV2MaintenanceTraceRecordsReconcileQueue` pins the field names.
+`TestV2MaintenanceTraceRecordsReconcilePass` pins the record.
 
 ### Alerts and banners
 
-- **Stuck reconcile.** When the record finds a session reconcile in flight
-  for at least twice the reload deadline (60s), it alerts on stderr, once
-  per stuck reconcile. A reload has already aborted on it by then, and
-  reloads keep aborting until it returns. The alert is raised whether or
-  not the tick is traced, and during boot too. It watches session
-  reconciles only; allocator and resync passes are P3's.
 - **Startup watchdog.** Under v2 the readiness watchdog (MAINT-004) prints
-  what boot waits on, the queue depth, the reconciles in flight and the
-  longest one, before its goroutine dump.
-- **Boot banner.** "session reconciler: v2 (skeleton: trace-only
-  controllers)".
-- **Barrier.** The barrier logs every aborted reload.
-- **FS gate.** The FS gate logs each pressure episode.
-
-`gc status` and API fields wait for P4.1. Per-reconcile trace records
-(MAINT-021) come with P3.
+  `session reconciler v2: boot=<state>` before its goroutine dump.
+- **Boot banner.** The controller logs its resolution once at boot:
+  - v2: `session reconciler: v2 (default: session_reconciler is unset)`, or
+    `session reconciler: v2 (set by [daemon] session_reconciler)`.
+  - the unset-key fallback: `warning: session reconciler: legacy (default
+    fallback: session_reconciler is unset and v2 is not available: <each
+    reason>); <fix>`.
+  - a legacy pin or alias no hold needs: `warning: session reconciler:
+    legacy (set by [daemon] session_reconciler) is deprecated and will be
+    removed: nothing in this config needs it; remove session_reconciler (v2
+    is the default; a city whose stores v2 refuses falls back to legacy at
+    boot and says why)`. A held pin logs nothing, and neither does a pin in
+    a city that holds the O6 record, or one on an exec session runtime:
+    deciding that needs the handshake probe, which a pin's boot never runs,
+    so doctor reports it.
+  - the O6 fallback: `WARNING: session reconciler: the default v2 would
+    refuse to boot this city (<refusal>); FALLING BACK TO LEGACY for this
+    boot. ...`.
 
 ### Bead event feed
 
-The bead event watcher (`startBeadEventWatcher`) feeds the caches and the
-router. When the tail breaks, the watcher re-watches from the last seq it
-read. `events.Provider.Watch` replays every retained event after that seq,
-so a resumed tail loses nothing and reports no gap. It reports an event
-gap, which forces a full resync, in these cases:
+The bead event watcher (`startBeadEventWatcher`) feeds the bead caches.
+When the tail breaks, the watcher re-watches from the last seq it read.
+`events.Provider.Watch` replays every retained event after that seq, so a
+resumed tail loses nothing and reports no gap. It reports an event gap,
+which marks the planner dirty (`OnEventGap`): the pass it runs reads every
+store. It reports one in these cases:
 
 - a re-watch that fails;
 - a watcher that breaks before reading past its cursor;
@@ -450,12 +391,16 @@ A log reset is not a gap the watcher can see. FileRecorder's watcher drops
 every event at or below the highest seq it has delivered, so after a reset
 it delivers nothing until the new log passes the old head, and a re-watch
 from the cursor does the same. Until P3-7 adds provider-level reset
-detection, v2 relies on the resync lane's 5m backstop to repair the
-router's indexes after one.
+detection, v2 relies on the planner's patrol pass, which reads every store,
+to bound what it misses after one.
 
-The legacy reconciler ignores gaps.
+The legacy reconciler ignores gaps: it reads every store each tick.
 
 ## BEHAVIORS rows touched by P2
+
+This table is P2's historical record: what the P2 skeleton built and
+tested, on the keyed queue the planner replaced. The tests it names that
+belonged to the queue and router are gone; the statuses are not maintained.
 
 The status values mean:
 
@@ -543,6 +488,12 @@ guarantee, where any exist. A guarantee is a v2 acceptance requirement
 from the phase its owner lands in. Before then, legacy keeps providing
 whatever main already has.
 
+The "Main today" and "Verdict" columns are the P2 PR's record, as the
+BEHAVIORS table above is, and they are not maintained: the router, the
+reload barrier and the P2 tests they cite went with the keyed queue the
+planner replaced. The guarantees themselves still define what v2 must
+keep.
+
 | ID | Guarantee | Row | Main today | Verdict |
 |---|---|---|---|---|
 | A1 | A keyed reconcile of one session reads only that session's row. It never lists the session fleet | GUAR-001 | Legacy lists the fleet every tick, by design. No analog | **Adopt**: the core v2 property. The session controller (P4.1) must pass a list-rejecting store test. In P2 the router lists only in the resync pass, from cached census reads |
@@ -556,26 +507,127 @@ whatever main already has.
 | A9 | Routed work gets a pool member: reuse the oldest idle member, else grow, else fall back at the cap. Manual and dependency-only sole members are refused | GUAR-009 | `build_desired_state_test.go` | **Adopt** at P3 (allocator). Caps count the cache plus the intent ledger |
 | A10/A11 | A session waiting on a dependency starts once when the dependency closes. A canceled or revoked wait starts nothing | GUAR-010 | None | **Adopt** at P4.3, through a router dependency-to-waiter index. The cancellation is re-read before the start |
 | A12 | On ambiguous input, refuse with zero effects: no writes, no runtime calls | GUAR-011 | Scattered fail-closed checks; no zero-effect counters | **Adopt as house style** for every P3/P4 decide. Each refusal test asserts a zero-effect counter. The P2 skeleton meets it vacuously (`TestV2TraceOnlyControllersWriteNothing`) |
-| A13 | `gc trace status` gives a live, read-only, race-safe view of keyed state, with human and JSON output in parity | GUAR-012 | `gc trace status` exists, but it reports the tracer (schema, head seq, active arms), not reconciler state | **Defer to P5**. Until then there is no live keyed view. The per-tick `reconcile_queue` record (P2-9) is the nearest substitute: a queue summary in the trace, written once per patrol, with no per-key state |
+| A13 | `gc trace status` gives a live, read-only, race-safe view of keyed state, with human and JSON output in parity | GUAR-012 | `gc trace status` exists, but it reports the tracer (schema, head seq, active arms), not reconciler state | **Defer to P5**. Until then there is no live keyed view. The per-tick `reconcile_pass` record is the nearest substitute: a pass summary in the trace, written once per patrol, with no per-key state |
 | A14 | Controller shutdown drains in-flight keyed work before teardown. Stop closes admission, joins workers and cannot deadlock | GUAR-013 | Legacy has no keyed admission | **Met for the skeleton** (P2-2, P2-6): `TestQueueShutDownStopsAdmissionAndNeverStartsQueued`, `TestV2StopClosesAdmissionJoinsWorkersWithoutStartingQueued`. The in-flight effect drain arrives with P4's effect executor |
 | A15 | A config reload never publishes a superseded snapshot and never blesses an incoherent store. A pack mutation rolls back fully | GUAR-014 | `TestCityRuntimeReloadRejectsRevisionSupersededDuringPreparation`, `TestCityRuntimeProviderReloadSupersededDuringCensusDoesNotPublishSwap` | **Inherited**. v2 runs the unchanged `reloadConfigTraced` inside the barrier, and a superseded reload publishes no env (`TestReloadBarrierSupersededReloadPublishesNothing`) |
 | A16 | A provider swap neither loses nor duplicates keyed sessions. It drains starts before listing the old provider and restores it on a list failure | GUAR-015 | `TestCityRuntimeReloadProviderSwapFailsOnPartialSessionListing` | **Partly inherited**. The barrier holds every reconcile across the swap (P2-7). The wait for in-flight effects is P4's `beforeProviderSwap` |
 | A17 | An agent-start latency benchmark (30 clean samples) guards the performance goal | GUAR-016 | None | **Adopt; the harness is kept** (owner decision). The 30-sample agent-start latency harness, `TestAgentStartLatencyPerf_V2`, is a P5 acceptance obligation, on top of the soak targets |
 
+## Legacy retirement
+
+Legacy is kept only while a city needs it. `legacyHolds`
+(`cmd/gc/reconcile_retirement.go`) lists every reason a config does, each
+a row of `legacyHoldCatalog`. Doctor lists the holds of a city that resolves
+legacy by ID, the unset-key fallback names them, and a `legacy` pin or alias
+with none, and no store state v2 would refuse, warns that legacy is
+deprecated. Holds are computed live from config, never recorded, and never
+carried in the mode resolution, so a CLI mode read on a pinned city
+(`cityRunsV2`) runs no exec handshake probe. Nor does a pinned city's boot:
+its deprecation line skips an exec session runtime, which doctor reports.
+
+| Hold | Held when | Lifted by |
+|---|---|---|
+| `PAR-DEP` | an agent sets `depends_on` | the PAR-DEP parity slice: dependency-gated wakes and floors under v2 |
+| `PAR-AGE` | an agent sets `max_session_age` | the PAR-AGE parity slice: max-age restarts under v2 |
+| `PAR-CHAT` | `[chat_sessions] idle_timeout` is set | the PAR-CHAT parity slice: chat auto-suspend under v2 |
+| `PAR-K8S` | the session runtime is `k8s`, or `hybrid` with its k8s leg | the PAR-K8S parity slice: the k8s runtime reads liveness fresh |
+| `PAR-HERDR` | the session runtime is `herdr` | the PAR-HERDR parity slice |
+| `PAR-T3` | the session runtime is `t3bridge`, or the legacy t3bridge `exec:` script | the PAR-T3 parity slice |
+| `PAR-SSH` | the session runtime is `ssh:` | the PAR-SSH parity slice |
+| `RUNTIME-UNSUPPORTED` | a registered runtime outside `v2SessionRuntimesAdmitted` that no slice covers | a parity slice that admits the runtime |
+| `EXEC-READY` | an exec runtime whose handshake does not declare `observe.v1` and `report-attachment`, or cannot be read, or whose name has surrounding whitespace | the operator: fix the script (`gc runtime conformance`), or the name |
+| `CW-OFF` | conditional writes resolve off (`[beads] conditional_writes` or `GC_BEADS_CONDITIONAL_WRITES`) | the operator: `auto` or `require` |
+| `STORE-SPLIT` | the sessions or graph class is on a binding that is not `sqlite-beads`, the `work` binding included | the operator: `gc storage migrate --from-work` (one hold per such binding) |
+
+A parity slice that lifts a hold deletes its catalog row and its row here
+in the same change: `TestReconcilerV2DocPinsLegacyRetirement` fails while
+the two differ.
+
+Store state that refuses a boot (C0.7, C11) is not a hold, since
+`legacyHolds` reads no store, but it can need a pin all the same. For an
+unset key the O6 fallback catches it at boot, falls back, and records the
+refusal (`.gc/reconciler-v2-fallback.json`). That record stays while the
+key pins `legacy`, since only a default-v2 boot probes again. So before a
+hold-free pin or alias is called deprecated, doctor reads C0.7's
+capabilities and the record, and the boot reads the record
+(`legacyStoreRefusal`); either refusal keeps the pin. C11's census alone,
+with no record, is seen only by doctor's `v2-session-migration` check. The
+deprecation's fix therefore removes the key, whose boot the O6 fallback
+guards, and never names `v2`, which store state can refuse outright.
+
+### Stages
+
+`[daemon] session_reconciler` is the only flag. The mode is latched at
+boot, so a city moves at its next controller restart.
+
+- **S0 (shipped).** Unset means v2 unless a hold applies. The O6 fallback
+  catches store-state refusals. `gc storage split` and `gc storage migrate`
+  move single-store cities. `legacy` is the rollback
+  (`TestCutoverRoundTripV2LegacyV2`).
+- **S1 (shipped).** Holds are reported by ID, and a hold-free pin warns.
+- **S2 (one slice per hold).** As each parity slice lands, unset-key cities
+  it held move to v2 on their next restart.
+- **S3 (last release with legacy).** Only operator holds remain, and every
+  legacy resolution warns.
+- **S4 (deletion).** `legacy` and the aliases parse and resolve to v2 with a
+  warning. A remaining operator hold refuses start with its fix, and so
+  does store state C0.7 or C11 refuses: no O6 fallback remains, so a city
+  that store state keeps on legacy must repair it first. The CLI keeps its
+  `cityRunsV2` legacy branches for one release of skew.
+- **S5.** The skew branches go, and `legacy` and the aliases become unknown
+  values.
+
+### The deletion rule
+
+The legacy mode is one per-process, whole-city latch, so removing it is
+atomic. It is deleted once both hold:
+
+- `legacyHoldCatalog` has no code-lifted (`PAR-*` or
+  `RUNTIME-UNSUPPORTED`) row left;
+- a deprecation release (S3) has warned every remaining pin, those that
+  store state needs included, naming the refusal they must repair.
+
+What goes incrementally before the cut: holds, one slice at a time, as
+PAR-EXEC and PAR-SC already were; and shared code v2 still uses, which
+moves out of legacy files ahead of the cut (`buildDesiredState`, the
+`canonicalizeLegacyBound*` helpers the backstop lane calls), so the cut
+only deletes. The evidence that dates S4 is a catalog with only operator
+rows and a maintainer-city soak of v2.
+
+### Triage of open session issues
+
+Each open P0/P1 session issue is triaged on its own issue by reproducing it
+under `session_reconciler = "v2"`:
+
+- **L (legacy-only).** Reachable only through a `legacySessionEntry`-guarded
+  path. It closes at S4.
+- **V (reproduces under v2).** Fix it. If it affects a held population, it
+  gates that hold's lift.
+- **B (mode-independent).** A separate track, untouched by the deletion.
+
+A V-class issue whose population still holds legacy joins the blocking
+list ahead of that hold's slice.
+
 ## Code map
 
 | File | Role |
 |---|---|
-| `cmd/gc/reconcile_mode.go` | Boot latch, admission, the drift warning, the doctor check |
-| `cmd/gc/reconcile_wiring.go` | `newControllerWiring`: channels, the mode, the wake, the v2 runtime |
+| `cmd/gc/reconcile_mode.go` | Boot latch, resolution, the drift warning, the doctor check |
+| `cmd/gc/reconcile_latch.go` | `v2LatchRefusals`: the features and runtimes v2 refuses |
+| `cmd/gc/reconcile_default.go` | `v2DefaultFallbacks`: why an unset key falls back to legacy |
+| `cmd/gc/reconcile_retirement.go` | `legacyHolds` and `legacyHoldCatalog` |
+| `cmd/gc/reconcile_boot_fallback.go` | The O6 boot fallback and its record |
+| `cmd/gc/reconcile_wiring.go` | `newControllerWiring`: channels, the mode, the wake, the planner runtime, the boot log |
 | `cmd/gc/reconcile_wake.go` | The one wake sink |
-| `cmd/gc/reconcile_router.go` | The router and its reverse indexes |
-| `cmd/gc/reconcile_runtime.go` | Workers, the allocator and resync lanes, boot, shutdown |
-| `cmd/gc/reconcile_barrier.go` | Reload barrier, lane holds, the worker FS gate |
-| `cmd/gc/reconcile_metrics.go` | Metrics and the `reconcile_queue` record |
+| `cmd/gc/reconcile_planner.go` | The planner loop: pacing, dirty marks, settlements |
+| `cmd/gc/reconcile_planner_runtime.go` | The planner runtime: host, boot checks, env publication, shutdown, the `reconcile_pass` record |
+| `cmd/gc/reconcile_gather.go` | Gather: the pass's `World` |
+| `cmd/gc/allocator_*.go` | The allocation |
+| `cmd/gc/reconcile_session_decide.go`, `reconcile_arms_*.go` | `decideRow` and its arms |
+| `cmd/gc/reconcile_admit.go`, `reconcile_pass.go` | Admission, submit and the pass trace |
+| `cmd/gc/reconcile_effects_registry.go`, `reconcile_effect_*.go` | The effects |
 | `cmd/gc/reconcile_maintenance.go` | `maintenancePhases` and the `legacySessionEntry` guard |
-| `cmd/gc/city_runtime_v2.go` | The city runtime's side: `v2Host` (F2), boot, the barrier call, the queue record call |
-| `internal/workqueue/` | The keyed queue |
+| `cmd/gc/city_runtime_v2.go` | The city runtime's side: `plannerHost` (F2), boot, reload, the pass record call |
 
 ## See Also
 
@@ -584,5 +636,5 @@ whatever main already has.
 - [Health Patrol](health-patrol.md) -- the legacy reconciliation state
   machine that v2 replaces
 - [Reconciler debugging](../contributors/reconciler-debugging.md) -- `gc
-  trace` workflows. The `reconcile_queue` record is an operation record in
+  trace` workflows. The `reconcile_pass` record is an operation record in
   its tick's cycle, so `gc trace cycle --tick <tick_id>` shows it

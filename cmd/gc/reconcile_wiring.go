@@ -37,8 +37,8 @@ type controllerWiring struct {
 // newControllerWiring latches the session reconciler and builds the wiring.
 // A refused mode is a start failure: the caller must not start the city.
 // lookupEnv carries the developer override (latchReconcilerMode). It logs the
-// latch's boot warnings (reconcilerBootWarnings) once, here, the one latch
-// both controller entry points share.
+// latch's boot warnings (reconcilerBootWarnings, legacyPinBootWarning) once,
+// here, the one latch both controller entry points share.
 func newControllerWiring(cfg *config.City, cityPath string, lookupEnv func(string) (string, bool), stderr io.Writer) (*controllerWiring, error) {
 	return newControllerWiringLoggingTo(cfg, cityPath, lookupEnv, stderr, stderr)
 }
@@ -52,7 +52,11 @@ func newControllerWiringLoggingTo(cfg *config.City, cityPath string, lookupEnv f
 		return nil, err
 	}
 	mode := res.Mode
-	for _, w := range reconcilerBootWarnings(cfg, lookupEnv, res) {
+	warnings := reconcilerBootWarnings(cfg, lookupEnv, res)
+	if pin := legacyPinBootWarning(cfg, cityPath, lookupEnv, res); pin != "" {
+		warnings = append(warnings, pin)
+	}
+	for _, w := range warnings {
 		fmt.Fprintf(bootLog, "warning: %s\n", w) //nolint:errcheck // best-effort log
 	}
 	w := &controllerWiring{

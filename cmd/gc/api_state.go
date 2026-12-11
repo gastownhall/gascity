@@ -808,15 +808,14 @@ func (cs *controllerState) openRigStore(provider, rigName, rigPath, prefix strin
 // A log reset is not seen here. FileRecorder's watcher drops every event at
 // or below the highest seq it has delivered (stepTail), so after a reset it
 // delivers nothing until the new log passes the old head, and a re-watch from
-// the cursor does the same. No gap is reported; a v2 router's indexes are
-// refreshed only by the resync lane's backstop (v2ResyncInterval, 5m) until
-// P3-7 adds provider-level reset detection.
+// the cursor does the same. No gap is reported; until P3-7 adds
+// provider-level reset detection, the v2 planner's patrol pass, which reads
+// every store, bounds what it misses.
 //
 // A city whose watcher does not start (no event provider, or a start cursor
 // that will not resolve) gets no event feed at all. It reports one gap, so a
-// v2 router resyncs once; after that only the resync lane's backstop
-// (v2ResyncInterval, 5m) refreshes its indexes until P3-7 adds a
-// patrol-cadence resync for a feedless city or refuses one. The legacy
+// v2 planner runs a pass; after that, with no bead event to mark it dirty,
+// its patrol pass bounds how late it sees a bead change. The legacy
 // reconciler ignores the gap.
 func (cs *controllerState) startBeadEventWatcher(ctx context.Context) {
 	// The entry point has wired the wake by now; the journal feeds wake
