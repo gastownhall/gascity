@@ -5161,7 +5161,7 @@ func TestRouteMailCheckInjectStoreSlowEmitsDegradedNotice(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0; stderr=%q stdout=%q", code, stderr.String(), stdout.String())
 	}
-	if got, want := stdout.String(), expectedMailCheckDegradedInjectOutput(); got != want {
+	if got, want := stdout.String(), expectedMailCheckDegradedInjectOutput("mayor"); got != want {
 		t.Fatalf("stdout = %q, want exact degraded notice %q", got, want)
 	}
 	assertMailRouteLog(t, stderr.String(), "api", "error")
@@ -5182,7 +5182,7 @@ func TestRouteMailCheckPartialStoreSlowInjectEmitsDegradedNotice(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0; stderr=%q stdout=%q", code, stderr.String(), stdout.String())
 	}
-	if got, want := stdout.String(), expectedMailCheckDegradedInjectOutput(); got != want {
+	if got, want := stdout.String(), expectedMailCheckDegradedInjectOutput("mayor"); got != want {
 		t.Fatalf("stdout = %q, want exact degraded notice %q", got, want)
 	}
 	assertMailRouteLog(t, stderr.String(), "api", "error")
@@ -5221,7 +5221,7 @@ func TestRouteMailCheckPartialProviderErrorInjectEmitsDegradedNotice(t *testing.
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0; stderr=%q stdout=%q", code, stderr.String(), stdout.String())
 	}
-	if got, want := stdout.String(), expectedMailCheckPartialDegradedInjectOutput(); got != want {
+	if got, want := stdout.String(), expectedMailCheckPartialDegradedInjectOutput("mayor"); got != want {
 		t.Fatalf("stdout = %q, want exact degraded notice %q", got, want)
 	}
 	assertMailRouteLog(t, stderr.String(), "api", "error")
@@ -5272,12 +5272,12 @@ func TestRouteMailCheckStoreSlowNonInjectReturnsError(t *testing.T) {
 	}
 }
 
-func expectedMailCheckDegradedInjectOutput() string {
-	return "<system-reminder>\n" + mailCheckDegradedNotice + "\n</system-reminder>\n"
+func expectedMailCheckDegradedInjectOutput(mailbox string) string {
+	return fmt.Sprintf("<system-reminder>\n[mail check degraded — store slow; run 'gc mail inbox %s' when the factory load drops]\n</system-reminder>\n", mailbox)
 }
 
-func expectedMailCheckPartialDegradedInjectOutput() string {
-	return "<system-reminder>\n" + mailCheckPartialDegradedNotice + "\n</system-reminder>\n"
+func expectedMailCheckPartialDegradedInjectOutput(mailbox string) string {
+	return fmt.Sprintf("<system-reminder>\n[mail check degraded — partial provider read; run 'gc mail inbox %s' after the provider recovers]\n</system-reminder>\n", mailbox)
 }
 
 func TestRouteMailPeekStoreSlowDoesNotFallback(t *testing.T) {
