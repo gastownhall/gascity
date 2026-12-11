@@ -218,6 +218,7 @@
               "runbooks/managed-city-endpoints",
               "runbooks/remote-hardened-city",
               "runbooks/split-storage-classes",
+              "runbooks/k8s-runtime-channel",
               "runbooks/dolt-compact",
               "runbooks/events-mirror"
             ]
