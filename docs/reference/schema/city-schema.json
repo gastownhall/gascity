@@ -1545,7 +1545,7 @@
         },
         "max_wakes_per_tick": {
           "type": "integer",
-          "description": "MaxWakesPerTick caps how many sessions the reconciler may start in a\nsingle tick. Fresh generic pool session-bead creation uses the same\nbudget so the controller does not materialize more ordinary pool sessions\nthan it can wake. Bounded dependency-floor prerequisites are exempt.\nNil (unset) defaults to 5. Values \u003c= 0 are treated as the default — set a\npositive integer to override.",
+          "description": "MaxWakesPerTick caps how many sessions the reconciler may start in a\nsingle tick. Fresh generic pool session-bead creation uses the same\nbudget so the controller does not materialize more ordinary pool sessions\nthan it can wake. Bounded dependency-floor prerequisites are exempt.\nWhen more sessions are ready to start than the budget allows, sessions\nwoken for work (assigned or routed work, demand-driven pool and\non-demand sessions, explicit wakes, attached terminals) start before\nsessions kept up only by configuration (named sessions with mode\n\"always\", pool sessions revived to their min_active_sessions floor\nafter a city stop, pins) that have no work; within each group the\nsession least recently woken, or least recently failed to start, goes\nfirst. The one start an endpoint recovering from capacity refusals\nadmits, its probe, goes to its session refused least, from either\ngroup. When the budget is not exhausted, every ready session starts in\nthe same tick.\nNil (unset) defaults to 5. Values \u003c= 0 are treated as the default — set a\npositive integer to override.",
           "default": 5
         },
         "nudge_dispatcher": {

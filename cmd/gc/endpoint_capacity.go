@@ -709,38 +709,63 @@ func abandonCapacityTicket(ticket *capacityTicket, rec events.Recorder, stderr i
 	ticket.guard.flush(rec, stderr)
 }
 
+// probeSlot is a group of start candidates whose slots probe rotation
+// permutes among themselves: one endpoint's candidates, split by wake class
+// (startCandidate.standing, intent.Standing) while the endpoint's gate is
+// closed. An endpoint that is not closed admits one start, its probe, so its
+// rotation crosses the classes: the session refused least this episode
+// probes whatever its class, and a demand session refused on every window
+// cannot keep a standing one from closing the breaker. A closed endpoint has
+// no probe, so its demand candidates keep their slots ahead of its standing
+// ones. The zero value is no group: the candidate keeps its place.
+type probeSlot struct {
+	endpoint endpointKey
+	standing bool
+}
+
+// probeSlotOf is the probe slot of a start on endpoint k, whose gate reads
+// gate, in the standing class or not.
+func probeSlotOf(k endpointKey, gate endpointGate, standing bool) probeSlot {
+	if k == "" {
+		return probeSlot{}
+	}
+	return probeSlot{endpoint: k, standing: standing && gate == gateClosed}
+}
+
 // sortCandidatesByProbeRotation stably reorders each endpoint's candidates,
-// within the slots that endpoint already holds, so sessions refused more often
-// this episode go last. Durable wake order is deliberately unchanged by a
-// refusal, so without this the oldest refused session would be chosen as the
-// probe on every window. Rotating within an endpoint's own slots never demotes
-// its sessions behind another endpoint's backlog.
+// within the slots that endpoint already holds (its probeSlot), so sessions
+// refused more often this episode go last. Durable wake order is deliberately
+// unchanged by a refusal, so without this the oldest refused session would be
+// chosen as the probe on every window. Rotating within an endpoint's own slots
+// never demotes its sessions behind another endpoint's backlog.
 func sortCandidatesByProbeRotation(candidates []startCandidate, g *endpointCapacityGuard) {
 	if g == nil {
 		return
 	}
-	rotateProbeSlots(candidates, func(c startCandidate) endpointKey { return resolvedEndpointKey(c.tp, c.info) },
-		func(k endpointKey, c startCandidate) int { return g.refusalsInEpisode(k, c.info.ID) })
+	rotateProbeSlots(candidates, func(c startCandidate) probeSlot {
+		k := resolvedEndpointKey(c.tp, c.info)
+		return probeSlotOf(k, endpointGateOf(g, k), c.standing)
+	}, func(k endpointKey, c startCandidate) int { return g.refusalsInEpisode(k, c.info.ID) })
 }
 
 // rotateProbeSlots is the probe rotation over any candidate type: within
-// each endpoint's own slots, fewest refusals first, stably. The v2
+// each probe slot's own positions, fewest refusals first, stably. The v2
 // allocator's grants share it, with refusals read from the pass's inputs.
-func rotateProbeSlots[T any](items []T, key func(T) endpointKey, refusals func(endpointKey, T) int) {
-	slots := make(map[endpointKey][]int)
+func rotateProbeSlots[T any](items []T, slot func(T) probeSlot, refusals func(endpointKey, T) int) {
+	slots := make(map[probeSlot][]int)
 	for i, c := range items {
-		if k := key(c); k != "" {
-			slots[k] = append(slots[k], i)
+		if s := slot(c); s != (probeSlot{}) {
+			slots[s] = append(slots[s], i)
 		}
 	}
-	for k, idx := range slots {
+	for s, idx := range slots {
 		if len(idx) < 2 {
 			continue
 		}
 		members := make([]T, len(idx))
 		ranks := make([]int, len(idx))
 		for j, i := range idx {
-			members[j], ranks[j] = items[i], refusals(k, items[i])
+			members[j], ranks[j] = items[i], refusals(s.endpoint, items[i])
 		}
 		order := make([]int, len(idx))
 		for j := range order {

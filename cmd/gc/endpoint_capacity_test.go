@@ -416,6 +416,70 @@ func TestExecutePlannedStarts_ProbeRotatesAmongRefusedSessions(t *testing.T) {
 	}
 }
 
+// TestExecutePlannedStarts_ProbeRotatesAcrossWakeClasses pins probe rotation
+// across wake classes (#7680): a demand session refused this episode does not
+// keep the half-open probe from a healthy standing session on the same
+// endpoint, so the standing session probes, the breaker closes, and the
+// refused session waits for the next pass.
+func TestExecutePlannedStarts_ProbeRotatesAcrossWakeClasses(t *testing.T) {
+	e := newCapacityEnv(t, true, "p", "s")
+	p := e.pendingCreate(t, "p", "e", nil)
+	s := e.pendingCreate(t, "s", "e", nil)
+	s.standing = true
+	e.sp.StartErrors["p"] = capacityRefusal("p", "")
+	refuseAt(t, e, p.info.ID, "p") // p is refused once this episode; the endpoint is open, its probe due
+
+	e.start(context.Background(), e.refreshed(p), e.refreshed(s))
+
+	if e.sp.CountCalls("Start", "s") != 1 || e.sp.CountCalls("Start", "p") != 0 {
+		t.Fatalf("Start calls = %+v, want the probe rotated to the standing session s", e.sp.SnapshotCalls())
+	}
+	if st := e.breakerStatus(capacityTestEndpoint); st.State != resilience.StateClosed {
+		t.Fatalf("breaker = %v, want closed by the standing session's probe", st.State)
+	}
+}
+
+// TestSortCandidatesByProbeRotationCrossesWakeClassesOnlyWhileNotClosed pins
+// the probe slots (probeSlot) of a class-sorted wave. While an endpoint is
+// closed it has no probe, so its demand candidates keep their slots ahead of
+// its standing ones, even when a refusal that tripped the poison valve left
+// a count on the closed endpoint. Once it is not closed, its one probe goes
+// to its candidate refused least, whatever the class, within its own slots:
+// another endpoint's candidates keep theirs.
+func TestSortCandidatesByProbeRotationCrossesWakeClassesOnlyWhileNotClosed(t *testing.T) {
+	now := time.Date(2026, 10, 12, 11, 0, 0, 0, time.UTC)
+	g := newEndpointCapacityGuard(func() time.Time { return now })
+	on := func(id, upstream string, standing bool) startCandidate {
+		return startCandidate{info: sessionpkg.Info{ID: id}, tp: TemplateParams{Upstream: upstream}, standing: standing}
+	}
+	wave := []startCandidate{on("demand-e", "e", false), on("demand-f", "f", false), on("standing-e", "e", true), on("standing-f", "f", true)}
+	order := func() string {
+		ready := append([]startCandidate(nil), wave...)
+		sortCandidatesByProbeRotation(ready, g)
+		ids := make([]string, len(ready))
+		for i, c := range ready {
+			ids[i] = c.info.ID
+		}
+		return strings.Join(ids, " ")
+	}
+
+	g.mu.Lock()
+	g.stateLocked(capacityTestEndpoint).refusals["demand-e"] = 2
+	g.mu.Unlock()
+	if got, want := order(), "demand-e demand-f standing-e standing-f"; got != want {
+		t.Fatalf("closed endpoint: order %q, want %q (class order kept)", got, want)
+	}
+
+	ticket, ok := g.Admit(capacityTestEndpoint, "outside", "outside")
+	if !ok {
+		t.Fatalf("Admit(%s) denied while closed", capacityTestEndpoint)
+	}
+	ticket.Resolve(verdictCapacity)
+	if got, want := order(), "standing-e demand-f demand-e standing-f"; got != want {
+		t.Fatalf("open endpoint: order %q, want %q (its probe rotated across classes within its own slots)", got, want)
+	}
+}
+
 func TestExecutePlannedStarts_ProbeSuccessClosesAndCapacityReopensDoubled(t *testing.T) {
 	e := newCapacityEnv(t, true, "s", "t")
 	s := e.pendingCreate(t, "s", "e", nil)

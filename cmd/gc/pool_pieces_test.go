@@ -76,7 +76,7 @@ func awakeKeyingDiff(input AwakeInput) string {
 // pre-refactor algorithm, or "" when they agree. Where the legacy result is
 // map-order dependent, both sides are normalized first.
 func awakePreRefactorDiff(input AwakeInput) string {
-	got, want := ComputeAwakeSet(input), computeAwakeSetPreRefactor(input)
+	got, want := withoutStanding(ComputeAwakeSet(input)), computeAwakeSetPreRefactor(input)
 	if legacyAwakeMapOrderDependent(input) {
 		got, want = normalizeScaledReasons(got), normalizeScaledReasons(want)
 	}
@@ -84,6 +84,17 @@ func awakePreRefactorDiff(input AwakeInput) string {
 		return fmt.Sprintf("name-keyed result differs from pre-refactor:\n got=%+v\nwant=%+v", got, want)
 	}
 	return ""
+}
+
+// withoutStanding clears AwakeDecision.Standing, a classification the frozen
+// pre-refactor algorithm predates (compute_awake_set_standing_test.go pins it).
+func withoutStanding(m map[string]AwakeDecision) map[string]AwakeDecision {
+	out := make(map[string]AwakeDecision, len(m))
+	for k, d := range m {
+		d.Standing = false
+		out[k] = d
+	}
+	return out
 }
 
 // legacyAwakeMapOrderDependent reports whether session-name keying is
@@ -363,7 +374,7 @@ func TestComputeAwakeSetKeyedByIDNamedResolvesToIdentityRow(t *testing.T) {
 		Now: time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC),
 	}
 	got := computeAwakeSetKeyed(in, awakeKeyBeadID)
-	want := map[string]AwakeDecision{"gc-1": {}, "gc-2": {ShouldWake: true, Reason: "named-always"}}
+	want := map[string]AwakeDecision{"gc-1": {}, "gc-2": {ShouldWake: true, Reason: "named-always", Standing: true}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("bead-ID keying:\n got=%+v\nwant=%+v", got, want)
 	}
@@ -384,9 +395,9 @@ func TestComputeAwakeSetKeyedByIDUnresolvedNamedDesiresEveryRowWithItsName(t *te
 	}
 	got := computeAwakeSetKeyed(in, awakeKeyBeadID)
 	want := map[string]AwakeDecision{
-		"gc-1": {ShouldWake: true, Reason: "named-always"},
+		"gc-1": {ShouldWake: true, Reason: "named-always", Standing: true},
 		"gc-2": {},
-		"gc-3": {ShouldWake: true, Reason: "named-always"},
+		"gc-3": {ShouldWake: true, Reason: "named-always", Standing: true},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("bead-ID keying:\n got=%+v\nwant=%+v", got, want)
