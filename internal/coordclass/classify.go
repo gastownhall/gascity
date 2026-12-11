@@ -30,6 +30,9 @@ const (
 	// labelNudge marks queued-nudge beads.
 	// Canonical: cmd/gc/nudge_beads.go (nudgeBeadLabel).
 	labelNudge = "gc:nudge"
+	// labelCrossStoreGate marks a bead mirroring a blocker held in another
+	// store, gating graph topology on it. Canonical: dispatch.CrossStoreGateLabel.
+	labelCrossStoreGate = "gc:cross-store-gate"
 	// labelNudgeQueue marks the DURABLE QUEUE's own beads, a family disjoint
 	// from the gc:nudge shadow beads above.
 	// Canonical: internal/storebinding/beads_nudge_queue.go (nudgeQueueLabel);
@@ -232,6 +235,16 @@ func classifyFields(beadType string, labels []string, metadata, metadataRefs map
 		return ClassWork
 	case isWorkflowMetadata(metadata) || isWorkflowMetadata(metadataRefs):
 		return ClassGraph
+	// A cross-store gate is graph topology: it holds graph.v2 steps behind a
+	// blocker held in another store, and it is minted in the graph binding —
+	// while a launch's workflow root does not exist yet, so it carries none of
+	// the workflow metadata above at mint time (dispatch.NewPendingCrossStoreGate).
+	// Without this arm it classified as work, and every strict split store
+	// refused the mint. No generation bump: an ownerless gate is a shape this
+	// classifier has never classified before, so no existing row reads
+	// differently under an earlier generation.
+	case hasLabel(labels, labelCrossStoreGate):
+		return ClassGraph
 	case beadType == typeConvergence:
 		return ClassGraph
 	// A coordination-owned session wait that carries no class label of its
@@ -332,7 +345,7 @@ var (
 	classifierLabels = map[string]bool{
 		labelWisp: true, labelGCWisp: true, labelOrderTracking: true, labelSession: true,
 		labelWait: true, labelOp: true, labelFact: true, labelRuntime: true,
-		labelNudge: true, labelNudgeQueue: true,
+		labelNudge: true, labelNudgeQueue: true, labelCrossStoreGate: true,
 	}
 	classifierLabelPrefixes = []string{labelExtmsgPrefix, labelSessionPrefix}
 	classifierMetadataKeys  = map[string]bool{

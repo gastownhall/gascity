@@ -64,6 +64,7 @@ go_test(
         "control_selfclose_test.go",
         "control_test.go",
         "crash_injection_test.go",
+        "cross_store_gate_launch_test.go",
         "cross_store_gate_test.go",
         "drain_conditional_test.go",
         "drain_test.go",
