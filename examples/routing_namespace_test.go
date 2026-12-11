@@ -2,6 +2,7 @@ package examples_test
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -532,6 +533,75 @@ func TestExampleWorktreeSetupScriptsAnchorOnConfiguredDefaultBranch(t *testing.T
 				t.Errorf("script's fresh-create no longer cuts from origin/$BRANCH: missing %q", want)
 			}
 		})
+	}
+}
+
+// TestLifecycleWorktreeSetupRestoresPreStagedEntries is a regression test
+// for #9027. gc stages CopyFiles into a pool slot's work dir before
+// pre_start, so the lifecycle example's worktree-setup.sh finds
+// .gc/settings.json and a sibling .gc/worktrees/ directory there. The
+// script moves them aside, creates the worktree, and merges them back with
+// the recursive merge_stage_entry. When the recursion shared SRC/DST with
+// its caller, the merge of worktrees/ targeted .gc/settings.json/worktrees
+// and the script exited 1 with the stage directory left beside the
+// worktree.
+func TestLifecycleWorktreeSetupRestoresPreStagedEntries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("worktree-setup.sh is a POSIX sh script")
+	}
+	script := filepath.Join(examplesRoot(t), "lifecycle", "packs", "lifecycle", "assets", "scripts", "worktree-setup.sh")
+
+	gitEnv := append(os.Environ(), "GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@test",
+		"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@test")
+	rig := t.TempDir()
+	for _, args := range [][]string{{"init", "-q"}, {"commit", "-q", "--allow-empty", "-m", "init"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = rig
+		cmd.Env = gitEnv
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+	}
+
+	parent := t.TempDir()
+	wt := filepath.Join(parent, "wt")
+	staged := map[string]string{
+		filepath.Join(".gc", "settings.json"):                        "{}\n",
+		filepath.Join(".gc", "worktrees", "x", ".omp", "hooks", "h"): "hook\n",
+	}
+	for rel, body := range staged {
+		path := filepath.Join(wt, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cmd := exec.Command("sh", script, rig, wt, "ws.worker-1")
+	cmd.Env = gitEnv
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("worktree-setup.sh on a pre-staged work dir: %v\n%s", err, out)
+	}
+
+	for rel, want := range staged {
+		got, err := os.ReadFile(filepath.Join(wt, rel))
+		if err != nil {
+			t.Errorf("pre-staged %s not restored: %v", rel, err)
+		} else if string(got) != want {
+			t.Errorf("pre-staged %s = %q, want %q", rel, got, want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(wt, ".beads", "redirect")); err != nil {
+		t.Errorf("provisioning did not run after the merge: %v", err)
+	}
+	leaked, err := filepath.Glob(filepath.Join(parent, ".gascity-worktree-stage.*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leaked) != 0 {
+		t.Errorf("stage directories left beside the worktree: %v", leaked)
 	}
 }
 

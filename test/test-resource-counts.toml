@@ -1797,6 +1797,11 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "examples/routing_namespace_test.go"
+resource = "subprocess"
+calls = 2
+
+[[count]]
 path = "internal/api/apierr/emitted_codes_guard_test.go"
 resource = "subprocess"
 calls = 1
