@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -26,6 +27,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/runtime/boxchannel"
 	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
@@ -70,6 +72,10 @@ type Provider struct {
 	pokes              runtime.PokeLedger // gc's own input, discounted from GetLastActivity
 	now                func() time.Time   // the poke ledger's clock; nil is time.Now
 	informer           *podInformer       // shared pod cache; nil reads the API server directly
+
+	channelHub            *boxchannel.Hub // the city's runtime-channel hub; nil launches legacy pods
+	channelWindow         time.Duration   // first-connection window for a channel launch's Start; <=0 is unbounded
+	channelOverflowLogged sync.Map        // sessions whose output overflow was already logged
 }
 
 // PodSecurityConfig supplies optional numeric identities for generated agent
@@ -292,31 +298,8 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	existing, err := p.ops.listPods(ctx, "gc-session="+label, "")
 	haveExisting := err == nil && len(existing) > 0
 	if haveExisting {
-		pod := &existing[0]
-		if pod.Status.Phase == corev1.PodRunning {
-			// Stale-pod detection: is the session's tmux server alive?
-			alive, definitive, probeErr := p.probeTmuxLiveness(ctx, pod)
-			if alive {
-				return fmt.Errorf("%w: session %q (pod: %s)", runtime.ErrSessionExists, name, pod.Name)
-			}
-			// tmux not answering — but if the pod is young, workspace init may
-			// still be blocking the tmux server from starting. Don't delete
-			// pods that are still within the startup window.
-			if time.Since(pod.CreationTimestamp.Time) < startupGracePeriod {
-				return fmt.Errorf("%w: %w: session %q (pod: %s)", runtime.ErrSessionInitializing, runtime.ErrExistingSessionInitializing, name, pod.Name)
-			}
-			if !definitive {
-				// Past the grace period the next statement deletes this pod.
-				// Only a probe that actually ran inside the container may
-				// authorize that: an apiserver or kubelet transport failure
-				// says nothing about tmux, and treating it as a negative
-				// destroys a live agent's box and the work in it. Report the
-				// established "I could not tell" signal so the caller defers
-				// instead of recreating.
-				return fmt.Errorf("%w: tmux liveness probe for session %q (pod: %s) could not answer: %w",
-					runtime.ErrRuntimeUnavailable, name, pod.Name, probeErr)
-			}
-			// Stale pod — tmux definitively dead and past grace period, recreate.
+		if err := p.vetExistingPod(ctx, name, &existing[0]); err != nil {
+			return err
 		}
 	}
 	// Don't let projection/config errors mask a healthy live Pod's normal
@@ -336,19 +319,15 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	if err != nil {
 		return fmt.Errorf("building pod for session %q: %w", name, err)
 	}
-	_, err = p.ops.createPod(ctx, pod)
+	launch, err := p.createLaunchedPod(ctx, name, pod)
 	if err != nil {
-		return fmt.Errorf("creating pod for session %q: %w", name, err)
+		return err
 	}
 
 	// cleanup deletes the pod on any startup failure after creation.
 	// Uses a fresh background context so cleanup succeeds even if the
 	// original ctx was canceled (which is the common failure path).
-	cleanup := func(_ string) {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = p.ops.deletePod(cleanupCtx, podName, 5)
-	}
+	cleanup := func(_ string) { p.cleanupLaunch(podName, launch, true) }
 
 	workDirStaged := false
 
@@ -449,18 +428,16 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	p.runPodPostLaunchSetup(ctx, podName, cfg)
 
 	// Answer startup dialogs (workspace trust, permissions) before the
-	// liveness probe and the initial nudge, matching the tmux adapter.
+	// liveness probe and the initial nudge, matching the tmux adapter. A
+	// channel launch answers them once its box is connected, because the
+	// dialogs are driven through the same steady-state transport.
 	nudgeAllowed := true
-	if k8sAcceptsStartupDialogs(cfg) {
-		allowed, err := p.runStartupDialogPass(ctx, name, cfg)
+	if !launch.channel() {
+		nudgeAllowed, err = p.answerStartupDialogs(ctx, name, cfg, cleanup)
 		if err != nil {
-			cleanup("startup dialogs canceled")
-			return fmt.Errorf("accepting startup dialogs for session %q: %w", name, err)
+			return err
 		}
-		nudgeAllowed = allowed
 	}
-
-	requiresPostStartLiveness := k8sRequiresPostStartLiveness(cfg)
 
 	// Post-start liveness check: verify interactive sessions survived startup.
 	// Agents that fail immediately (e.g. --resume with a stale session key)
@@ -472,17 +449,10 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	// should return from Start after the first tmux appearance and let normal
 	// session reconciliation observe completion, rather than converting clean
 	// command exit into startup failure.
-	if requiresPostStartLiveness && p.postStartSettle > 0 {
-		timer := time.NewTimer(p.postStartSettle)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			cleanup("post-start settle canceled")
-			return fmt.Errorf("waiting for post-start settle for session %q: %w", name, ctx.Err())
-		case <-timer.C:
+	if k8sRequiresPostStartLiveness(cfg) {
+		if err := p.settleAfterStart(ctx, name, cleanup); err != nil {
+			return err
 		}
-	}
-	if requiresPostStartLiveness {
 		_, tmuxErr := p.ops.execInPod(ctx, podName, "agent",
 			[]string{"tmux", "has-session", "-t", tmuxSession}, nil)
 		if tmuxErr != nil {
@@ -492,11 +462,83 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		}
 	}
 
+	if launch.channel() {
+		nudgeAllowed, err = p.connectChannel(ctx, name, podName, cfg, launch, cleanup)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Send initial nudge if configured (matches tmux adapter step 6).
 	if cfg.Nudge != "" && nudgeAllowed {
 		_ = p.Nudge(name, runtime.TextContent(cfg.Nudge))
 	}
 
+	return nil
+}
+
+// answerStartupDialogs runs the startup-dialog pass when the session's agent
+// needs one, and reports whether the initial nudge may follow. A failure has
+// already removed the pod.
+func (p *Provider) answerStartupDialogs(ctx context.Context, name string, cfg runtime.Config, cleanup func(string)) (bool, error) {
+	if !k8sAcceptsStartupDialogs(cfg) {
+		return true, nil
+	}
+	allowed, err := p.runStartupDialogPass(ctx, name, cfg)
+	if err != nil {
+		cleanup("startup dialogs canceled")
+		return false, fmt.Errorf("accepting startup dialogs for session %q: %w", name, err)
+	}
+	return allowed, nil
+}
+
+// settleAfterStart waits the post-start settle time, if one is configured. A
+// cancellation has already removed the pod.
+func (p *Provider) settleAfterStart(ctx context.Context, name string, cleanup func(string)) error {
+	if p.postStartSettle <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(p.postStartSettle)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		cleanup("post-start settle canceled")
+		return fmt.Errorf("waiting for post-start settle for session %q: %w", name, ctx.Err())
+	case <-timer.C:
+		return nil
+	}
+}
+
+// vetExistingPod decides whether Start may replace the session's existing pod.
+// It returns nil when the pod is stale and may be recreated, and the session
+// error the caller returns when the pod is live, still initializing, or could
+// not be probed.
+func (p *Provider) vetExistingPod(ctx context.Context, name string, pod *corev1.Pod) error {
+	if pod.Status.Phase != corev1.PodRunning {
+		return nil
+	}
+	// Stale-pod detection: is the session's tmux server alive?
+	alive, definitive, probeErr := p.probeTmuxLiveness(ctx, pod)
+	if alive {
+		return fmt.Errorf("%w: session %q (pod: %s)", runtime.ErrSessionExists, name, pod.Name)
+	}
+	// tmux not answering — but if the pod is young, workspace init may
+	// still be blocking the tmux server from starting. Don't delete
+	// pods that are still within the startup window.
+	if time.Since(pod.CreationTimestamp.Time) < startupGracePeriod {
+		return fmt.Errorf("%w: %w: session %q (pod: %s)", runtime.ErrSessionInitializing, runtime.ErrExistingSessionInitializing, name, pod.Name)
+	}
+	if !definitive {
+		// Past the grace period the caller deletes this pod. Only a probe
+		// that actually ran inside the container may authorize that: an
+		// apiserver or kubelet transport failure says nothing about tmux,
+		// and treating it as a negative destroys a live agent's box and the
+		// work in it. Report the established "I could not tell" signal so
+		// the caller defers instead of recreating.
+		return fmt.Errorf("%w: tmux liveness probe for session %q (pod: %s) could not answer: %w",
+			runtime.ErrRuntimeUnavailable, name, pod.Name, probeErr)
+	}
+	// Stale pod — tmux definitively dead and past grace period, recreate.
 	return nil
 }
 
@@ -675,6 +717,9 @@ func (p *Provider) Stop(name string) error {
 		if delErr := p.ops.deletePod(ctx, pods[i].Name, 5); delErr != nil && !apierrors.IsNotFound(delErr) {
 			errs = append(errs, fmt.Errorf("deleting pod %q: %w", pods[i].Name, delErr))
 		}
+		if secretErr := p.deleteLaunchSecret(ctx, &pods[i]); secretErr != nil {
+			errs = append(errs, secretErr)
+		}
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("k8s stop %q: %w", name, errors.Join(errs...))
@@ -691,13 +736,13 @@ func (p *Provider) Interrupt(name string) error {
 // IsRunning reports whether the session has a running pod with a live tmux session.
 func (p *Provider) IsRunning(name string) bool {
 	ctx := context.Background()
-	podName, err := p.findRunningPod(ctx, name)
+	pod, err := p.findRunningPodObject(ctx, name)
 	if err != nil {
 		return false
 	}
 	// Pod Running + tmux session alive.
-	_, err = p.ops.execInPod(ctx, podName, "agent",
-		[]string{"tmux", "has-session", "-t", tmuxSession}, nil)
+	_, err = p.execSteady(ctx, pod,
+		[]string{"tmux", "has-session", "-t", tmuxSession})
 	return err == nil
 }
 
@@ -746,7 +791,7 @@ func (p *Provider) ObserveLivenessWithError(name string, processNames []string) 
 		if strings.TrimSpace(processName) == "" {
 			continue
 		}
-		_, err := p.ops.execInPod(ctx, pod.Name, "agent", []string{"pgrep", "-f", processName}, nil)
+		_, err := p.execSteady(ctx, pod, []string{"pgrep", "-f", processName})
 		if err == nil {
 			return runtime.Liveness{Running: true, Alive: true}, nil
 		}
@@ -763,12 +808,12 @@ func (p *Provider) ObserveLivenessWithError(name string, processNames []string) 
 // session inside the pod.
 func (p *Provider) IsAttached(name string) bool {
 	ctx := context.Background()
-	podName, err := p.findRunningPod(ctx, name)
+	pod, err := p.findRunningPodObject(ctx, name)
 	if err != nil {
 		return false
 	}
-	output, err := p.ops.execInPod(ctx, podName, "agent",
-		[]string{"tmux", "display-message", "-t", tmuxSession, "-p", "#{session_attached}"}, nil)
+	output, err := p.execSteady(ctx, pod,
+		[]string{"tmux", "display-message", "-t", tmuxSession, "-p", "#{session_attached}"})
 	if err != nil {
 		return false
 	}
@@ -822,8 +867,8 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 	}
 
 	for _, pname := range processNames {
-		_, err := p.ops.execInPod(ctx, pod.Name, "agent",
-			[]string{"pgrep", "-f", pname}, nil)
+		_, err := p.execSteady(ctx, pod,
+			[]string{"pgrep", "-f", pname})
 		if err == nil {
 			return true
 		}
@@ -885,12 +930,12 @@ func (p *Provider) RunLive(_ string, _ runtime.Config) error {
 // SetMeta stores a key-value pair in the tmux environment.
 func (p *Provider) SetMeta(name, key, value string) error {
 	ctx := context.Background()
-	podName, err := p.findPod(ctx, name)
+	pod, err := p.findPod(ctx, name)
 	if err != nil {
 		return nil // best-effort
 	}
-	_, _ = p.ops.execInPod(ctx, podName, "agent",
-		[]string{"tmux", "set-environment", "-t", tmuxSession, key, value}, nil)
+	_, _ = p.execSteady(ctx, pod,
+		[]string{"tmux", "set-environment", "-t", tmuxSession, key, value})
 	return nil
 }
 
@@ -902,12 +947,12 @@ func (p *Provider) GetMeta(name, key string) (string, error) {
 	if isPodIdentityKey(key) {
 		return p.getPodIdentityMeta(ctx, name, key)
 	}
-	podName, err := p.findPod(ctx, name)
+	pod, err := p.findPod(ctx, name)
 	if err != nil {
 		return "", nil
 	}
-	output, err := p.ops.execInPod(ctx, podName, "agent",
-		[]string{"tmux", "show-environment", "-t", tmuxSession, key}, nil)
+	output, err := p.execSteady(ctx, pod,
+		[]string{"tmux", "show-environment", "-t", tmuxSession, key})
 	if err != nil {
 		return "", nil
 	}
@@ -945,8 +990,8 @@ func (p *Provider) getPodIdentityMeta(ctx context.Context, name, key string) (st
 	if found && value != "" {
 		return value, nil
 	}
-	output, err := p.ops.execInPod(ctx, pod.Name, "agent",
-		[]string{"tmux", "show-environment", "-t", tmuxSession, key}, nil)
+	output, err := p.execSteady(ctx, pod,
+		[]string{"tmux", "show-environment", "-t", tmuxSession, key})
 	if err != nil {
 		return "", fmt.Errorf("reading k8s session %q metadata %s: tmux environment: %w: %w", name, key, runtime.ErrRuntimeUnavailable, err)
 	}
@@ -1007,12 +1052,12 @@ func firstRunningPod(pods []corev1.Pod) *corev1.Pod {
 // RemoveMeta removes a metadata key from the tmux environment.
 func (p *Provider) RemoveMeta(name, key string) error {
 	ctx := context.Background()
-	podName, err := p.findPod(ctx, name)
+	pod, err := p.findPod(ctx, name)
 	if err != nil {
 		return nil // best-effort
 	}
-	_, _ = p.ops.execInPod(ctx, podName, "agent",
-		[]string{"tmux", "set-environment", "-t", tmuxSession, "-u", key}, nil)
+	_, _ = p.execSteady(ctx, pod,
+		[]string{"tmux", "set-environment", "-t", tmuxSession, "-u", key})
 	return nil
 }
 
@@ -1145,10 +1190,9 @@ func (p *Provider) probeTmuxLiveness(ctx context.Context, pod *corev1.Pod) (aliv
 	if running, known := agentContainerRunning(pod); known && !running {
 		return false, true, fmt.Errorf("agent container in pod %s is not running", pod.Name)
 	}
-	podName := pod.Name
 	for attempt := 0; attempt < livenessProbeAttempts; attempt++ {
-		_, err = p.ops.execInPod(ctx, podName, "agent",
-			[]string{"tmux", "has-session", "-t", tmuxSession}, nil)
+		_, err = p.execSteady(ctx, pod,
+			[]string{"tmux", "has-session", "-t", tmuxSession})
 		if err == nil {
 			return true, true, nil
 		}
@@ -1196,11 +1240,11 @@ func (p *Provider) carrier() runtime.Carrier {
 // error; only a transport failure (no running pod, stream error) yields err.
 // This is the connection the tmux carrier drives the session through.
 func (p *Provider) Exec(ctx context.Context, name string, argv []string) ([]byte, int, error) {
-	podName, err := p.findRunningPod(ctx, name)
+	pod, err := p.findRunningPodObject(ctx, name)
 	if err != nil {
 		return nil, -1, fmt.Errorf("k8s exec %q: %w", name, err)
 	}
-	out, err := p.ops.execInPod(ctx, podName, "agent", argv, nil)
+	out, err := p.execSteady(ctx, pod, argv)
 	if err != nil {
 		var exitErr execerr.ExitError
 		if errors.As(err, &exitErr) && exitErr.Exited() {
@@ -1239,18 +1283,18 @@ func (p *Provider) findRunningPodObject(ctx context.Context, name string) (*core
 }
 
 // findPod finds a pod by session label (any phase).
-func (p *Provider) findPod(ctx context.Context, name string) (string, error) {
+func (p *Provider) findPod(ctx context.Context, name string) (*corev1.Pod, error) {
 	label := SanitizeLabel(name)
 	// A cached pod that is not running is a negative for the callers that act
 	// on the pod (exec), so it is confirmed with one direct list.
 	pods, err := p.servePods(ctx, "gc-session="+label, "", func(pods []corev1.Pod) bool { return firstRunningPod(pods) != nil })
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if len(pods) == 0 {
-		return "", fmt.Errorf("no pod for session %q", name)
+		return nil, fmt.Errorf("no pod for session %q", name)
 	}
-	return pods[0].Name, nil
+	return pods[0].DeepCopy(), nil
 }
 
 // waitForDeletion waits for a pod to be deleted.

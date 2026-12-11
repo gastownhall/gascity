@@ -293,6 +293,14 @@ func channelListenProblem(raw string) string {
 	return ""
 }
 
+// validateK8sSection runs every load-time check of the [session.k8s] section.
+func validateK8sSection(root *City, path string) error {
+	if err := ValidateK8sSecretProjection(root, path); err != nil {
+		return err
+	}
+	return ValidateK8sChannel(root)
+}
+
 // ValidateK8sChannel validates the channel_* keys of the TOML alone, without
 // consulting the environment, so the answer does not depend on which process
 // loads the file. It returns the same errors as ResolveChannel.

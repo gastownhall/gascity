@@ -3,8 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "k8s",
     srcs = [
-        "channel_option_declarations.go",
-        "channel_verifier_declarations.go",
+        "channel.go",
         "cutover.go",
         "exec.go",
         "hostenv.go",
@@ -32,6 +31,7 @@ go_library(
         "@io_k8s_apimachinery//pkg/api/errors",
         "@io_k8s_apimachinery//pkg/api/resource",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
+        "@io_k8s_apimachinery//pkg/labels",
         "@io_k8s_apimachinery//pkg/runtime",
         "@io_k8s_apimachinery//pkg/watch",
         "@io_k8s_client_go//kubernetes",

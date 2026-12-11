@@ -63,32 +63,52 @@ or a completeness claim lists directly.
 
 ## Runtime-channel hello admission
 
-The provider receives the city-owned hub through `WithChannelHub` and the
-first-connection window through `WithChannelFirstConnectionTimeout`. It calls
-the facade but never constructs or serves a hub. The config resolver owns
+The provider receives the city-owned hub through `WithChannelHub` (or
+`ChannelBinding.Option`, which also binds the hub's callbacks to the provider)
+and the first-connection window through `WithChannelFirstConnectionTimeout`. It
+calls the facade but never constructs or serves a hub. The config resolver owns
 defaults and env; the provider applies no channel default. A positive window
 bounds only `WaitReady` after SPDY setup. A nonpositive window leaves that wait
 bounded by the caller's context. No hub or a legacy pod ignores the option.
 Own-window expiry composes the pod cause or the egress/image guidance and
 cleans the launch resources. Caller cancellation preserves its context error;
-tests must not pin the own-window error's Go type or wrap. The approved A4
-declarations currently implement no option behavior.
+tests must not pin the own-window error's Go type or wrap.
 
 The provider acceptance contract uses the informer only for the hub's
-`PodSynced` gate. Cold, unsynced and stopped informers refuse admission before
-calling the verifier, with zero pod GETs. A stopped informer cannot retain a
-sticky successful sync result.
+`PodSynced` gate (`ChannelBinding.PodSynced`: false until a provider is bound,
+then informer present, not stopped, and synced). Cold, unsynced and stopped
+informers refuse admission before calling the verifier, with zero pod GETs. A
+stopped informer cannot retain a sticky successful sync result.
 
-The verifier itself reads no informer state. Each candidate hello that reaches
-it makes exactly one direct `ops.getPod(ctx, podName)` with empty `GetOptions`
-under the caller's handshake deadline. UID, launch annotation and a nil deletion
-timestamp determine identity; phase and session labels do not. NotFound and
-identity mismatches return `(false, nil)`; other errors return `(false, err)`.
-There is no retry, LIST or remembered admission result. Steady-state operations
-add no pod GETs. Session binding belongs to the handshake and the provider's
-derived key from the pod's sanitized label.
+The verifier (`verifyChannelPod`) reads no informer state. Each candidate hello
+that reaches it makes exactly one direct `ops.getPod(ctx, podName)` with empty
+`GetOptions` under the caller's handshake deadline. UID, launch annotation and a
+nil deletion timestamp determine identity; phase and session labels do not.
+NotFound and identity mismatches return `(false, nil)`; other errors return
+`(false, err)`. There is no retry, LIST or remembered admission result.
+Steady-state operations add no pod GETs. Session binding belongs to the
+handshake and the provider's derived key from the pod's sanitized label. The
+authoritative C18 ruling is on ga-2h2527te and ga-38jje5k2, stamped
+2026-12-11T07:03Z.
 
-`channel_verifier_declarations.go` currently contains only the private
-compile-only refusal needed by the RED suite. The provider build replaces that
-declaration with the behavior above. The authoritative C18 ruling is on
-ga-2h2527te and ga-38jje5k2, stamped 2026-12-11T07:03Z.
+### Channel launch and steady-state routing
+
+- The ten steady-state sites (IsRunning, ObserveLivenessWithError, IsAttached,
+  ProcessAlive, SetMeta, GetMeta, getPodIdentityMeta, RemoveMeta,
+  probeTmuxLiveness, Exec) all reach the pod through the one unexported
+  `Provider.execSteady`. A pod without the `gc-launch-id` annotation stays on
+  SPDY. A channel pod goes through the hub; with no hub or no connection it is
+  immediately unavailable (`ErrRuntimeUnavailable`) and never falls back to
+  SPDY. Start, staging and Relaunch stay on SPDY. `channel_boundary_test.go`
+  fixes which functions may call `execInPod` directly.
+- A channel launch creates one derived-key Secret (`gc-box-<launch_id>`) before
+  the pod, then updates its ownerReference to the pod (no `blockOwnerDeletion`).
+  Stop and every Start failure delete it. The controller's RBAC on Secrets is
+  create, update and delete only; it never gets or lists one. K never appears in
+  Pod JSON.
+- Channel Secret volume: one `defaultMode`, 0440, no per-item mode, mounted
+  read-only. The channel sets no UID, GID, fsGroup or supplemental group,
+  chowns nothing and widens nothing. The box can read it only when the pod's
+  groups include GID 0 or the volume's fsGroup; otherwise it exits 2 at startup
+  and Start fails closed. The remedy is `[session.k8s] fs_group` or
+  `GC_K8S_FS_GROUP`.

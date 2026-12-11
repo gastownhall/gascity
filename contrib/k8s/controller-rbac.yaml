@@ -38,6 +38,13 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Secrets — the per-launch runtime-channel Secret of a pod. The controller
+  # creates it before the pod, updates it once to name the pod as its owner,
+  # and deletes it when the pod is stopped or its start fails. It never reads
+  # or lists Secrets.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

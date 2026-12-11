@@ -2,8 +2,10 @@ package k8s
 
 import (
 	"context"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/runtime/boxchannel"
 )
 
 // seamBackedProvider serves the legacy [runtime.Provider] through the
@@ -83,4 +85,22 @@ type Option func(*Provider)
 // remote-stage record.
 func WithCityName(cityName string) Option {
 	return func(p *Provider) { p.cityName = cityName }
+}
+
+// WithChannelHub binds the city's runtime-channel hub. A provider with a hub
+// launches each new pod with the box agent as its entrypoint and a per-launch
+// Secret, and serves that pod's steady-state operations over the box's
+// authenticated connection. A nil hub means no channel in this process: pods
+// launched with the channel stay unavailable from here, never reached over
+// pods/exec. The provider only calls the hub; it never builds or serves it.
+func WithChannelHub(h *boxchannel.Hub) Option {
+	return func(p *Provider) { p.channelHub = h }
+}
+
+// WithChannelFirstConnectionTimeout bounds how long Start waits, after its
+// setup, for the new box to authenticate and declare its protocol. A value of
+// zero or less leaves the caller's context as the only bound. It has no effect
+// without a bound hub or for a pod launched without the channel.
+func WithChannelFirstConnectionTimeout(d time.Duration) Option {
+	return func(p *Provider) { p.channelWindow = d }
 }

@@ -473,6 +473,10 @@ func (h *Hub) Exec(ctx context.Context, session, launchID string, argv []string,
 	}
 	result, err := entry.calls.exec(ctx, execArgs{Argv: argv, Stdin: stdin})
 	if err != nil {
+		if errors.Is(err, errOutputTooLarge) {
+			// The box has no meter; the hub counts the overflow it was told of.
+			h.metrics.addOutputTooLarge()
+		}
 		failure := &execError{class: execClass(err)}
 		if ctx.Err() != nil {
 			failure.ctx = ctx.Err()
