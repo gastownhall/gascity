@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +15,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/supervisor"
 )
 
 // stopErrorProvider wraps runtime.Fake but returns an error on Stop.
@@ -821,5 +825,81 @@ func TestCityStopMarkSkipsATypeDamagedRowQuietly(t *testing.T) {
 	}
 	if stderr.Len() != 0 || got.Metadata["sleep_reason"] != "" {
 		t.Fatalf("stderr %q, row %v; want the damaged row skipped quietly", stderr.String(), got.Metadata)
+	}
+}
+
+// restartSharedSupervisorFixture sets up a drifted live supervisor whose
+// registry holds the restart target "bravo" and another city, and replaces
+// the stop leg with stop. It returns the target's path.
+func restartSharedSupervisorFixture(t *testing.T, stop func(args []string, stdout, stderr io.Writer, timeout time.Duration, force bool) int) string {
+	t.Helper()
+	_, setCommit := driftCheckEnv(t, "old-build-id")
+	setCommit("new-build-id")
+	t.Chdir(t.TempDir())
+
+	oldDry, oldNoAR, oldAllow := dryRunMode, noAutoRestartMode, allowSupervisorRestart
+	dryRunMode, noAutoRestartMode = false, false
+	t.Cleanup(func() { dryRunMode, noAutoRestartMode, allowSupervisorRestart = oldDry, oldNoAR, oldAllow })
+
+	cityPath := filepath.Join(t.TempDir(), "bravo")
+	mkTestCity(t, cityPath)
+	if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := supervisor.NewRegistry(supervisor.RegistryPath()).Register(cityPath, "bravo"); err != nil {
+		t.Fatal(err)
+	}
+	registerOtherDriftCity(t, "")
+
+	oldStop := restartStopHook
+	restartStopHook = stop
+	t.Cleanup(func() { restartStopHook = oldStop })
+	return cityPath
+}
+
+// TestRestartRefusesSharedSupervisorDriftBeforeStopLeg pins that gc restart
+// of one city refuses a drift restart of the shared supervisor before its
+// stop leg runs, so the target stays registered and running.
+func TestRestartRefusesSharedSupervisorDriftBeforeStopLeg(t *testing.T) {
+	cityPath := restartSharedSupervisorFixture(t, func([]string, io.Writer, io.Writer, time.Duration, bool) int {
+		t.Fatal("gc restart ran its stop leg although the start leg would refuse")
+		return 1
+	})
+	allowSupervisorRestart = false
+	killed, spawned, systemctl := countingRestartHelpers(t)
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdRestartJSON([]string{cityPath}, &stdout, &stderr, false); code != 1 {
+		t.Fatalf("cmdRestartJSON = %d, want 1\nstderr:\n%s", code, stderr.String())
+	}
+	if *killed != 0 || *spawned != 0 || *systemctl != 0 {
+		t.Fatalf("gc restart cycled the shared supervisor (kill=%d spawn=%d systemctl=%d)", *killed, *spawned, *systemctl)
+	}
+	if _, registered, err := registeredCityEntry(cityPath); err != nil || !registered {
+		t.Fatalf("target city registered = %v (err %v), want still registered", registered, err)
+	}
+	for _, want := range []string{"production", "--allow-supervisor-restart", "gc restart: nothing was stopped."} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr missing %q:\n%s", want, stderr.String())
+		}
+	}
+}
+
+// TestRestartAllowSupervisorRestartRunsStopLeg is the companion: with
+// --allow-supervisor-restart the preflight passes and the stop leg runs.
+func TestRestartAllowSupervisorRestartRunsStopLeg(t *testing.T) {
+	stopped := false
+	cityPath := restartSharedSupervisorFixture(t, func([]string, io.Writer, io.Writer, time.Duration, bool) int {
+		stopped = true
+		return 1 // end the restart here; the start leg is covered elsewhere
+	})
+	allowSupervisorRestart = true
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdRestartJSON([]string{cityPath}, &stdout, &stderr, false); code != 1 {
+		t.Fatalf("cmdRestartJSON = %d, want the stubbed stop leg's 1\nstderr:\n%s", code, stderr.String())
+	}
+	if !stopped {
+		t.Fatalf("stop leg did not run with --allow-supervisor-restart\nstderr:\n%s", stderr.String())
 	}
 }

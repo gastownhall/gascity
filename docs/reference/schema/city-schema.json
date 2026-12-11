@@ -1579,7 +1579,7 @@
         },
         "auto_restart_on_drift": {
           "type": "boolean",
-          "description": "AutoRestartOnDrift controls whether `gc start` automatically restarts\nthe supervisor when it detects the running supervisor's binary or\npack snapshot has drifted from on-disk state. Nil (unset) defaults\nto true — operators get the correct-by-default behavior. Set to\nfalse as a global kill switch (e.g., for production cities where a\nrebuild on the host should not auto-restart the supervisor).",
+          "description": "AutoRestartOnDrift controls whether `gc start` automatically restarts\nthe supervisor when it detects the running supervisor's binary or\npack snapshot has drifted from on-disk state. Nil (unset) defaults\nto true — operators get the correct-by-default behavior. Set to\nfalse as a kill switch (e.g., for production cities where a rebuild\non the host should not auto-restart the supervisor). The supervisor\nis shared by every registered city, so the setting is honored for\nevery city a restart would cycle: `gc start` of any other city on the\nhost will not restart it either, even with --allow-supervisor-restart.",
           "default": true
         },
         "auto_reap_closed_bead_worktrees": {

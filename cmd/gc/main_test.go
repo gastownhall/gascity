@@ -111,7 +111,7 @@ func mustLoadTestSiteBinding(t *testing.T, fs fsys.FS, cityPath string) *config.
 }
 
 func configureSupervisorHooksForTests() {
-	ensureSupervisorRunningHook = func(_, _ io.Writer) int { return 0 }
+	ensureSupervisorRunningHook = func(_ supervisorRefreshPolicy, _, _ io.Writer) int { return 0 }
 	reloadSupervisorHook = func(_, _ io.Writer) int { return 0 }
 	supervisorAliveHook = func() int { return 0 }
 	// Neutralize systemd lingering so install tests never spawn loginctl

@@ -3988,6 +3988,7 @@ gc restart [path|name] [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--allow-supervisor-restart` | bool |  | allow restarting the shared supervisor even when it also runs other registered cities (cycles them) |
 | `--json` | bool |  | emit JSONL summary |
 
 ## gc resume
@@ -5380,6 +5381,7 @@ gc supervisor run
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--allow-supervisor-mismatch` | bool |  | start even when the running supervisor is a different gc installation than this binary |
+| `--allow-supervisor-restart` | bool |  | allow restarting the shared supervisor even when it also runs other registered cities (cycles them) |
 | `-n`, `--dry-run` | bool |  | preview the agents that would start and the MCP config, skill links, and .gitignore entries gc would write, without starting or writing them |
 | `--json` | bool |  | emit JSONL summary |
 | `--no-auto-restart` | bool |  | detect supervisor binary drift but do not auto-restart; exits non-zero on drift |

@@ -216,6 +216,13 @@ func systemdInstall(t *testing.T, installed, next string) (int, string, []string
 // the user manager only when reachable.
 func systemdInstallReaching(t *testing.T, installed, next string, reachable bool) (int, string, []string, bool) {
 	t.Helper()
+	return systemdInstallWithPolicy(t, supervisorRefreshPolicy{}, installed, next, reachable)
+}
+
+// systemdInstallWithPolicy is systemdInstallReaching under the refresh
+// policy policy.
+func systemdInstallWithPolicy(t *testing.T, policy supervisorRefreshPolicy, installed, next string, reachable bool) (int, string, []string, bool) {
+	t.Helper()
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
@@ -241,7 +248,7 @@ func systemdInstallReaching(t *testing.T, installed, next string, reachable bool
 	supervisorLingerEnabled = func(string) bool { return true }
 
 	var stdout, stderr bytes.Buffer
-	code := installSupervisorService("linux", tmuxServiceData(os.Getenv("GC_HOME"), next), &stdout, &stderr)
+	code := installSupervisorService("linux", policy, tmuxServiceData(os.Getenv("GC_HOME"), next), &stdout, &stderr)
 	got, err := os.ReadFile(path)
 	unchanged := installed == "" && errors.Is(err, os.ErrNotExist) || err == nil && string(got) == installed
 	return code, stderr.String(), calls, unchanged
@@ -463,6 +470,13 @@ func TestInstallSupervisorServiceLeavesAnUnreachableUserManagerToTheInstall(t *t
 // was.
 func launchdInstall(t *testing.T, next string) (int, string, []string, bool) {
 	t.Helper()
+	return launchdInstallWithPolicy(t, supervisorRefreshPolicy{}, next)
+}
+
+// launchdInstallWithPolicy is launchdInstall under the refresh policy
+// policy.
+func launchdInstallWithPolicy(t *testing.T, policy supervisorRefreshPolicy, next string) (int, string, []string, bool) {
+	t.Helper()
 	const installed = "old plist\n"
 	path := supervisorLaunchdPlistPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -479,7 +493,7 @@ func launchdInstall(t *testing.T, next string) (int, string, []string, bool) {
 		return nil
 	}
 	var stdout, stderr bytes.Buffer
-	code := installSupervisorService("darwin", tmuxServiceData(os.Getenv("GC_HOME"), next), &stdout, &stderr)
+	code := installSupervisorService("darwin", policy, tmuxServiceData(os.Getenv("GC_HOME"), next), &stdout, &stderr)
 	got, err := os.ReadFile(path)
 	return code, stderr.String(), calls, err == nil && string(got) == installed
 }
