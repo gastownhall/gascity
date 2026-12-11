@@ -322,6 +322,8 @@ def _channel_markdown(channel) -> list:
     if not channel.get("enabled"):
         return ["Runtime channel: off (not measured).", ""]
     counts = channel.get("audit_counts") or {}
+    audit = channel.get("audit") or {}
+    probe = channel.get("probe") or {}
     mhol = channel.get("mhol") or {}
     lines = [
         "Runtime channel: %s; cleanliness %s; controller-only %s; final acceptance %s."
@@ -329,8 +331,14 @@ def _channel_markdown(channel) -> list:
            channel.get("final_acceptance")),
         "Audit requests: B1 %s, B2 %s, B3 %s, B4 %s, pods/exec %s, total %s."
         % tuple(counts.get(key, "?") for key in ("B1", "B2", "B3", "B4", "pods_exec", "total")),
-        "M-hol: %s%s." % (mhol.get("state", "not_run"),
-                          ", target " + str(mhol["target_verdict"]) if mhol.get("target_verdict") else ""),
+        "Audit identity: %s (source: %s); other identity requests: %s."
+        % (audit.get("user", "unknown"), audit.get("user_source", "unknown"), counts.get("other_identity", "?")),
+        "Image identity: image source: %s." % channel.get("image_source", "unknown"),
+        "Probe: %s; hub execs %s (%s)." % (probe.get("basis", "no basis recorded"), probe.get("hub_execs", "?"),
+                                          probe.get("hub_execs_source", "no source recorded")),
+        "M-hol: %s%s%s." % (mhol.get("state", "not_run"),
+                            ", target " + str(mhol["target_verdict"]) if mhol.get("target_verdict") else "",
+                            " (target %s ms)" % mhol["judged_target_ms"] if mhol.get("judged_target_ms") is not None else ""),
     ]
     lines.extend("Problem: %s" % problem for problem in channel.get("problems") or [])
     lines.append("")

@@ -6,10 +6,14 @@ and stops it when the counted window ends. Each sample is one JSON line:
 
     {"at": "<RFC 3339 UTC, microseconds>", "processes": [{pid, ppid, start_ticks, exe, argv}, ...]}
 
-`processes` holds the root process and every descendant of it, read from
-/proc in one pass. A helper that starts and exits between two samples is
-invisible, so the cadence is the resolution of the census, and the report
-states it. The sampler never signals, attaches to, or measures its target.
+`processes` holds the root process, every descendant of it, and every other
+process running the root's own executable (a gc CLI the harness or an agent
+started is not a child of the controller, yet it builds a provider), read from
+/proc in one pass. The report judges only the root's executable; the other
+rows are kept as raw evidence. A helper that starts and exits between two
+samples is invisible, so the cadence is the resolution of the census, and the
+report states it. The sampler never signals, attaches to, or measures its
+target.
 
 The sampler stops when --stop-file appears or on SIGTERM/SIGINT, takes one
 last sample, and only then writes --env-file (cadence, return code, the root's
@@ -69,7 +73,7 @@ def _exe(pid):
 
 
 def snapshot(root):
-    """Return the rows of root and its descendants, ordered by pid."""
+    """Return the rows of root, its descendants and its binary's other processes, by pid."""
     table = {}
     for name in os.listdir("/proc"):
         if name.isdigit():
@@ -86,8 +90,13 @@ def snapshot(root):
             if pid not in members and ppid in members:
                 members.add(pid)
                 grew = True
-    return [{"pid": pid, "ppid": table[pid][0], "start_ticks": table[pid][1], "exe": _exe(pid), "argv": _argv(pid)}
-            for pid in sorted(members)]
+    root_exe = _exe(root)
+    rows = []
+    for pid in sorted(table):
+        exe = _exe(pid)
+        if pid in members or (root_exe and exe == root_exe):
+            rows.append({"pid": pid, "ppid": table[pid][0], "start_ticks": table[pid][1], "exe": exe, "argv": _argv(pid)})
+    return rows
 
 
 def main(argv):

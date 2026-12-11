@@ -90,6 +90,15 @@ func TestKindChannelHarnessSwitchIsIsolatedAcrossAllAndStages(t *testing.T) {
 					}
 					// ga-dqg6t7tx F1: a gc CLI is a gc-binary process the census would count
 					// as a helper, so the counted smoke reaches the controller over its HTTP API.
+					var routed bool
+					for _, call := range calls {
+						if call.Tool == "controller-api" && len(call.Args) == 2 && call.Args[0] == "POST" && strings.HasSuffix(call.Args[1], "/sling") {
+							routed = true
+						}
+					}
+					if !routed {
+						t.Error("the counted smoke never routed its bead through the controller API")
+					}
 					for _, call := range calls {
 						if call.Tool == "gc" && len(call.Args) > 0 && (call.Args[0] == "sling" || (len(call.Args) > 1 && call.Args[0] == "bd" && call.Args[1] == "show")) {
 							t.Errorf("the counted channel smoke ran a gc CLI: gc %s", strings.Join(call.Args, " "))
@@ -102,7 +111,7 @@ func TestKindChannelHarnessSwitchIsIsolatedAcrossAllAndStages(t *testing.T) {
 					}
 				}
 				if report := f.report(t); report.Outcome != "pass" || !report.Smoke.Closed {
-					t.Errorf("switch mode lost exact-bead smoke verification: %+v", report)
+					t.Errorf("switch mode lost exact-bead smoke verification: %+v\n%s", report, kindChannelProblems(f))
 				}
 				if mode == "on" {
 					body, err := os.ReadFile(filepath.Join(f.reportDir, "report.json"))
@@ -334,6 +343,12 @@ func newKindChannelHarnessFixtureAt(t *testing.T, stateName string) *kindHarness
 		f.env["HARNESS_STATE"] = newState
 	}
 	f.env["CHANNEL_ENDPOINT_HOST"] = "203.0.113.17"
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.env["API_PORT"] = strconv.Itoa(listener.Addr().(*net.TCPAddr).Port) // the fixture controller serves its API here
+	_ = listener.Close()
 	root, _ := json.Marshal(f.root)
 	state, _ := json.Marshal(f.state)
 	base := strings.ReplaceAll(kindToolStubFixture, `root / "state/run/city"`, `pathlib.Path(CHANNEL_STATE) / "run/city"`)
@@ -362,9 +377,42 @@ def controller_pids():
         if '--foreground' in argv and str(pathlib.Path(CHANNEL_STATE) / 'run/city') in argv:
             found.append(int(proc.name))
     return found
+def serve_controller_api(port):
+    # The controller's loopback HTTP API, as far as the counted smoke uses it. A request is
+    # recorded as tool "controller-api"; the bead and agent work is the stub's own sling/bd show,
+    # run unlogged, so the CLI call log shows only what the harness itself ran.
+    import http.server, subprocess, threading
+    me = os.path.realpath(sys.argv[0])
+    def stub(*args):
+        return subprocess.run([me, *args], env=dict(os.environ, KIND_FIXTURE_UNLOGGED="1"), capture_output=True, text=True)
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def reply(self, code, body):
+            data = json.dumps(body).encode()
+            self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+        def note(self):
+            with (cr / "calls.jsonl").open("a") as out: out.write(json.dumps(dict(tool="controller-api", args=[self.command, self.path])) + "\n")
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.note()
+            if self.headers.get("X-GC-Request") != "true": return self.reply(403, {"error": "missing X-GC-Request"})
+            if self.path.endswith("/beads"): return self.reply(200, {"id": "be-fixture-smoke", "status": "open"})
+            if self.path.endswith("/sling"):
+                done = stub("sling", json.loads(body or b"{}").get("target", "probe"), "fixture smoke")
+                return self.reply(200 if done.returncode == 0 else 500, {"status": "slung"} if done.returncode == 0 else {"error": done.stderr})
+            self.reply(404, {"error": "no route"})
+        def do_GET(self):
+            self.note()
+            if "/bead/" not in self.path: return self.reply(404, {"error": "no route"})
+            shown = stub("bd", "show", self.path.rsplit("/", 1)[1], "--json")
+            if shown.returncode != 0: return self.reply(500, {"error": "lookup"})
+            self.reply(200, json.loads(shown.stdout)[0])
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", int(port)), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
 if ct == "gc" and ca[:1] == ["start"] and "--foreground" in ca:
     (cr / "channel-city.toml").write_bytes((pathlib.Path(ca[-1]) / "city.toml").read_bytes())
     with (cr / "calls.jsonl").open("a") as out: out.write(json.dumps(dict(tool=ct, args=ca, home=os.environ.get("HOME", ""), gc_home=os.environ.get("GC_HOME", ""))) + "\n")
+    serve_controller_api(tomllib.loads((pathlib.Path(ca[-1]) / "city.toml").read_text()).get("api", {}).get("port", 0))
     print("City started", flush=True)
     signal.pause()  # a live owned controller, discovered through /proc, never a PID file
 if ct == "gc" and ca[:1] == ["stop"]:
@@ -394,6 +442,10 @@ if ct in ("ip", "ss", "firewall-cmd", "sysctl", "nft", "iptables"):
             print('LISTEN 0 4096 ' + listen + ' 0.0.0.0:* users:(("' + owner + '",pid=' + str(pid) + ',fd=9))')
     else: sys.exit(73)
     sys.exit(0)
+if ct == "kubectl" and ca[:2] == ["auth", "whoami"] and not co.get("whoami_unavailable"):
+    with (cr / "calls.jsonl").open("a") as out: out.write(json.dumps(dict(tool=ct, args=ca)) + "\n")
+    print("fixture-audited-user")  # the identity the API server audits, from kubectl auth whoami
+    sys.exit(0)
 if ct == "kubectl" and ("exec" in ca or "run" in ca) and co.get("dial_failure"):
     with (cr / "calls.jsonl").open("a") as out: out.write(json.dumps(dict(tool=ct, args=ca)) + "\n")
     print("fixture: pod cannot dial the proposed authenticated endpoint", file=sys.stderr)
@@ -410,4 +462,21 @@ func kindChannelCalls(t *testing.T, f *kindHarnessFixture) []kindToolCallFixture
 		t.Fatal(err)
 	}
 	return f.calls(t)
+}
+
+// kindChannelProblems returns the runtime_channel problems the report recorded, for a failure message.
+func kindChannelProblems(f *kindHarnessFixture) string {
+	body, err := os.ReadFile(filepath.Join(f.reportDir, "report.json"))
+	if err != nil {
+		return "no report.json: " + err.Error()
+	}
+	var report struct {
+		Channel struct {
+			Problems []string
+		} `json:"runtime_channel"`
+	}
+	if err := json.Unmarshal(body, &report); err != nil {
+		return "unreadable report.json: " + err.Error()
+	}
+	return "channel problems: " + strings.Join(report.Channel.Problems, "; ")
 }

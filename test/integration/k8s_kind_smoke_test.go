@@ -941,7 +941,8 @@ call = dict(tool=tool, args=args, home=os.environ.get("HOME", ""), gc_home=os.en
 if tool == "gc" and args and args[0] == "sling":
     legacy = root / "state/created.list"
     call["pid_state"] = bool(list((root / "state").rglob("*.pid"))) or (legacy.exists() and any(line.startswith("pid ") for line in legacy.read_text().splitlines()))
-with (root / "calls.jsonl").open("a") as output: output.write(json.dumps(call) + "\n")
+if not os.environ.get("KIND_FIXTURE_UNLOGGED"):
+    with (root / "calls.jsonl").open("a") as output: output.write(json.dumps(call) + "\n")
 state = root / "fake-resources.json"
 resources = json.loads(state.read_text()) if state.exists() else {}
 def save(): state.write_text(json.dumps(resources))

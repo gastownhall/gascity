@@ -14,15 +14,21 @@
 #
 # Run it on the commit the harness run reports (the report refuses a verdict whose
 # sha differs), before the harness's `report` stage or an `all` run. The p95
-# target is 50 ms for the saturated case; it is recorded on this host and never
-# gated anywhere else. The load average and CPU count are recorded per case.
+# target is the architect's fixed 50 ms for the saturated case; it is recorded
+# on this host and never gated anywhere else, and neither this script nor the
+# report takes another target (MHOL_TARGET_MS, if set, must be 50). Each sample
+# is the time from enqueue of a control frame to its receipt, a lower bound on
+# a full round trip. The load average and CPU count are recorded per case.
 set -Eeuo pipefail
 
 SRC="${GASCITY_SRC:-$(git rev-parse --show-toplevel)}"
 STATE="${HARNESS_STATE:-/var/tmp/gc-k8s-harness-${USER:-ci}}"
 OUT="${MHOL_OUT:-$STATE/mhol.json}"
-TARGET_MS="${MHOL_TARGET_MS:-50}"
-case "$TARGET_MS" in ''|*[!0-9]*|0) echo "channel_mhol: MHOL_TARGET_MS must be a positive whole number of milliseconds" >&2; exit 2 ;; esac
+TARGET_MS=50
+if [ -n "${MHOL_TARGET_MS:-}" ] && [ "$MHOL_TARGET_MS" != "$TARGET_MS" ]; then
+  echo "channel_mhol: the M-hol target is fixed at ${TARGET_MS} ms; MHOL_TARGET_MS=$MHOL_TARGET_MS is refused" >&2
+  exit 2
+fi
 
 cd "$SRC"
 sha=$(git rev-parse HEAD)
@@ -30,7 +36,14 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   echo "channel_mhol: the work tree has uncommitted changes; the recorded sha would not describe what ran" >&2
   exit 2
 fi
-mkdir -p "$(dirname "$OUT")"
+# The record's directory is private: created 0700, and refused when it is a
+# symlink, owned by someone else, or writable by group or other.
+OUT_DIR=$(dirname "$OUT")
+if [ ! -e "$OUT_DIR" ]; then mkdir -p "$(dirname "$OUT_DIR")" && mkdir -m 0700 "$OUT_DIR"; fi
+if [ -L "$OUT_DIR" ] || [ ! -d "$OUT_DIR" ] || [ "$(stat -c %u "$OUT_DIR")" != "$(id -u)" ] || [ $(( 8#$(stat -c %a "$OUT_DIR") & 8#022 )) -ne 0 ]; then
+  echo "channel_mhol: $OUT_DIR must be a private directory you own (not a symlink, not group/other writable)" >&2
+  exit 2
+fi
 
 target=//internal/runtime/boxchannel:boxchannel_test
 cmd=(bazel test --config=integration --remote_executor= --remote_cache= --spawn_strategy=local
@@ -42,8 +55,9 @@ rc=0
 "${cmd[@]}" || rc=$?
 
 raw=""
-dir=$(bazel info bazel-testlogs --config=integration 2>/dev/null)/internal/runtime/boxchannel/boxchannel_test/test.outputs
-if [ -f "$dir/outputs.zip" ]; then
+testlogs=$(bazel info bazel-testlogs --config=integration 2>/dev/null) || testlogs=""
+dir=$testlogs/internal/runtime/boxchannel/boxchannel_test/test.outputs
+if [ -n "$testlogs" ] && [ -f "$dir/outputs.zip" ]; then
   raw=$(python3 -I -c 'import sys, zipfile; print(zipfile.ZipFile(sys.argv[1]).read("mhol-raw.json").decode())' "$dir/outputs.zip" 2>/dev/null) || raw=""
 fi
 
@@ -61,6 +75,7 @@ record = {
     "command": os.environ["MHOL_CMD"],
     "cwd": os.environ["MHOL_CWD"],
     "units": "ms",
+    "sample_basis": "enqueue-to-receipt: a lower bound on a control-frame round trip",
     "returncode": rc,
     "target_ms": int(os.environ["MHOL_TARGET"]),
     "cases": {},

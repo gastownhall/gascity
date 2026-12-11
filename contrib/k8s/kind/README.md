@@ -126,11 +126,16 @@ What an `on` run records under `$HARNESS_STATE/run/channel/` (and the report's
 - `source.env`, `image.env`, `commands.jsonl`: run id, exact source SHA, the
   pod image's config id and manifest digest, and every lane command with its cwd
   and return code.
-- `census.jsonl`: the controller process and its descendants sampled from
-  `/proc` every `CHANNEL_CENSUS_MS` (`channel_census.py`). A sampler gap of two
-  cadences or more makes the census incomplete. Any process other than the
-  controller makes the run DIRTY. The city skips the orders that spawn helper
-  processes (`[orders] skip`).
+- `census.jsonl`: the controller process, its descendants and every other
+  process running the controller's own binary (a gc CLI is not a child of the
+  controller), sampled from `/proc` every `CHANNEL_CENSUS_MS`
+  (`channel_census.py`). A sampler gap of two cadences or more makes the census
+  incomplete. Any process of the controller's binary other than the controller
+  makes the run DIRTY; a process of another binary (a shell, `sleep`) is kept in
+  the raw samples and is not a helper. The counted smoke therefore runs no gc
+  CLI: it creates, routes and polls the smoke bead through the controller's own
+  HTTP API on loopback. The city skips the orders that spawn helper processes
+  (`[orders] skip`).
 - `audit.jsonl`, `audit.env`: the API server's Metadata audit log, read back
   from the control-plane node, for the counted smoke window; the report counts
   the B1/B2/B3 requests and keeps `pods/exec` apart.
@@ -143,9 +148,11 @@ Limits of what this records, stated so nobody reads more into it:
 - Auth and the Secret are recorded as the structural basis (the product has no
   unauthenticated mode), not as a wire capture.
 - When the engine will not report an image digest, the lane records the sha256
-  of `<engine> save` and says so in `image_source`. When `kubectl auth whoami`
-  is unavailable, the audit user is the kubeconfig's user name, labelled as
-  unverified.
+  of `<engine> save` and says so in `image_source`, which the report prints.
+  When `kubectl auth whoami` is unavailable, the audit user is the kubeconfig's
+  user name, labelled unverified, and the run cannot pass: an unverified user,
+  or a window whose only requests belong to other identities, is incomplete.
+  The report prints the user, its source and the `other_identity` count.
 - The kind audit-log configuration (a kubeadm `v1beta4` patch plus a mounted
   policy) has been exercised against fixtures only, not a live cluster.
 - There is one counted block, the smoke window; no steady-state block.
@@ -159,8 +166,11 @@ contrib/k8s/kind/channel_mhol.sh` runs the driver
 Bazel, with the remote executor, the cache and cached results off, and writes
 `$HARNESS_STATE/mhol.json`: N=200 raw samples for `unloaded`, `saturated` and
 `throttled_reader`, with the load average and CPU count of each case. The
-saturated p95 target is 50 ms; it is recorded on the host that ran it and is
-never gated in CI. CI runs the same test for a count only: a control frame waits
+saturated p95 target is the architect's fixed 50 ms: the report judges against
+that number itself, a record carrying another `target_ms` is invalid, and the
+report prints the target. Each sample is the time from enqueue of a control
+frame to its receipt, a lower bound on a full round trip. The result is
+recorded on the host that ran it and is never gated in CI. CI runs the same test for a count only: a control frame waits
 behind at most one bulk chunk. Run it on the commit the harness run reports and
 before the `report` stage; the report refuses a verdict recorded for another
 commit. Without `mhol.json` the report says `NOT_RUN`.

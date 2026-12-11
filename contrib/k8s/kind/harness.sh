@@ -519,12 +519,16 @@ chan_leaf() {
 # manifest digest, from the engine; when the engine will not say, the digest of
 # the saved archive, labelled as that.
 chan_image() {
-  local local_ref="gc-agent:$RUN_TAG" reg_ref="$REG/gc-agent:$RUN_TAG" cfg man rc=0 source=inspect sum
+  local local_ref="gc-agent:$RUN_TAG" reg_ref="$REG/gc-agent:$RUN_TAG" cfg man rc=0 source=inspect sum out rc_cfg=0 rc_man=0
   local fmt='{{.Digest}}'; [ "$ENGINE" = docker ] && fmt='{{index .RepoDigests 0}}'
-  cfg=$(bounded "$T_QUERY" "$ENGINE" image inspect --format '{{.Id}}' "$local_ref" 2>/dev/null | grep -oE '[0-9a-f]{64}' | head -1) || cfg=""
-  chan_rec 0 "$ENGINE" image inspect --format '{{.Id}}' "$local_ref"
-  man=$(bounded "$T_QUERY" "$ENGINE" image inspect --format "$fmt" "$reg_ref" 2>/dev/null | grep -oE 'sha256:[0-9a-f]{64}' | head -1 | cut -d: -f2) || man=""
-  chan_rec 0 "$ENGINE" image inspect --format "$fmt" "$reg_ref"
+  # The engine's own return code is what the report records; a parse that finds
+  # no digest is the fallback below, not a failed command.
+  out=$(bounded "$T_QUERY" "$ENGINE" image inspect --format '{{.Id}}' "$local_ref" 2>/dev/null) || rc_cfg=$?
+  chan_rec "$rc_cfg" "$ENGINE" image inspect --format '{{.Id}}' "$local_ref"
+  cfg=$(printf '%s\n' "$out" | grep -oE '[0-9a-f]{64}' | head -1) || cfg=""
+  out=$(bounded "$T_QUERY" "$ENGINE" image inspect --format "$fmt" "$reg_ref" 2>/dev/null) || rc_man=$?
+  chan_rec "$rc_man" "$ENGINE" image inspect --format "$fmt" "$reg_ref"
+  man=$(printf '%s\n' "$out" | grep -oE 'sha256:[0-9a-f]{64}' | head -1 | cut -d: -f2) || man=""
   if [ -z "$cfg" ] || [ -z "$man" ]; then
     sum=$(bounded "$T_BUILD" "$ENGINE" save "$local_ref" 2>/dev/null | sha256sum | awk '{print $1}') || rc=$?
     chan_rec "$rc" "$ENGINE" save "$local_ref"
@@ -923,11 +927,48 @@ city() {
 }
 
 # ---------------------------------------------------------------- smoke
-# host_status prints the status of bead $1 as the host's own gc sees it, or
-# "unverified" when the lookup fails or answers for a different bead.
+# chan_city_name prints the name the standalone controller serves its API under:
+# [workspace] name from the generated city.toml, else the directory name.
+chan_city_name() {
+  python3 -I -c '
+import os, sys, tomllib
+path = sys.argv[1]
+try:
+    with open(os.path.join(path, "city.toml"), "rb") as f:
+        name = tomllib.load(f).get("workspace", {}).get("name", "")
+except (OSError, ValueError):
+    name = ""
+print(name or os.path.basename(path))' "$CITY"
+}
+
+# chan_api calls the controller's own HTTP API on loopback: chan_api METHOD PATH [JSON].
+# The counted channel window runs no gc CLI, because a gc process is a census
+# helper; python3 is not the controller's binary, so this call is not counted.
+chan_api() {
+  local name; name=$(chan_city_name)
+  bounded "$T_QUERY" python3 -I -c '
+import sys, urllib.request
+method, url, body = sys.argv[1:4]
+request = urllib.request.Request(url, data=body.encode() if body else None, method=method,
+                                 headers={"X-GC-Request": "true", "Content-Type": "application/json"})
+try:
+    with urllib.request.urlopen(request, timeout=20) as response:
+        sys.stdout.write(response.read().decode())
+except Exception as error:
+    sys.stderr.write("%s\n" % error)
+    sys.exit(1)' "$1" "http://127.0.0.1:${API_PORT}/v0/city/${name}$2" "${3:-}"
+}
+
+# host_status prints the status of bead $1 as the host sees it (the controller's
+# API in a counted channel run, the host's own gc otherwise), or "unverified"
+# when the lookup fails or answers for a different bead.
 host_status() {
   local out
-  out=$(cd "$CITY" && GCX_CAP=$T_QUERY gcx gc bd show "$1" --json 2>/dev/null) || { echo unverified; return; }
+  if chan_active; then
+    out=$(chan_api GET "/bead/$1" 2>/dev/null) || { echo unverified; return; }
+  else
+    out=$(cd "$CITY" && GCX_CAP=$T_QUERY gcx gc bd show "$1" --json 2>/dev/null) || { echo unverified; return; }
+  fi
   printf '%s' "$out" | python3 -c '
 import json, sys
 want = sys.argv[1]
@@ -942,22 +983,40 @@ for row in rows:
 print("unverified")' "$1"
 }
 
+# smoke_sling routes a smoke bead to agent $1 and sets SMOKE_ID. A counted
+# channel run creates and routes it through the controller's API, so no gc
+# process runs inside the window.
+smoke_sling() {
+  local title="k8s harness smoke: claim this bead with gc hook and close it." out body
+  if ! chan_active; then
+    out=$(cd "$CITY" && GCX_CAP=$T_GC gcx gc sling "$1" "$title") || die "gc sling failed: $out"
+    SMOKE_ID=$(printf '%s\n' "$out" | sed -n 's/^Created \([^ ]*\) .*/\1/p' | head -1)
+    [ -n "$SMOKE_ID" ] || die "sling printed no bead id: $out"
+    return 0
+  fi
+  body=$(python3 -I -c 'import json, sys; print(json.dumps({"title": sys.argv[1]}))' "$title")
+  out=$(chan_api POST /beads "$body") || die "channel: the controller API did not create the smoke bead: $out"
+  SMOKE_ID=$(printf '%s' "$out" | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("id", ""))' 2>/dev/null) || SMOKE_ID=""
+  [ -n "$SMOKE_ID" ] || die "channel: the controller API returned no bead id: $out"
+  body=$(python3 -I -c 'import json, sys; print(json.dumps({"target": sys.argv[1], "bead": sys.argv[2]}))' "$1" "$SMOKE_ID")
+  out=$(chan_api POST /sling "$body") || die "channel: the controller API did not route $SMOKE_ID to $1: $out"
+}
+
 smoke() {
   [ "$INJECT_FAILURE" = smoke ] && die "injected failure: smoke"
   local target=probe; [ "$SMOKE_AGENT" = claude ] && target=coder
-  local out id t0=$SECONDS st left limit
+  local id t0=$SECONDS st left limit verified=host-gc-bd-show
+  if chan_active; then verified=controller-api; fi
   limit=$(cap_for "$SMOKE_TIMEOUT")
   chan_same
   if chan_active; then chan_window_open; fi
-  out=$(cd "$CITY" && GCX_CAP=$T_GC gcx gc sling "$target" "k8s harness smoke: claim this bead with gc hook and close it.") || die "gc sling failed: $out"
-  id=$(printf '%s\n' "$out" | sed -n 's/^Created \([^ ]*\) .*/\1/p' | head -1)
-  [ -n "$id" ] || die "sling printed no bead id: $out"
+  smoke_sling "$target"; id=$SMOKE_ID
   printf 'bead_id=%s\nclosed=false\nverified_by=\n' "$id" > "$RUN/smoke.env"
   log "slung $id -> $target; waiting up to ${limit}s for the host to see it closed"
   while :; do
     st=$(host_status "$id")
     if [ "$st" = closed ]; then
-      printf 'bead_id=%s\nclosed=true\nseconds_to_close=%s\nverified_by=host-gc-bd-show\n' "$id" $(( SECONDS - t0 )) > "$RUN/smoke.env"
+      printf 'bead_id=%s\nclosed=true\nseconds_to_close=%s\nverified_by=%s\n' "$id" $(( SECONDS - t0 )) "$verified" > "$RUN/smoke.env"
       log "PASS: $id closed after $(( SECONDS - t0 ))s (verified on the host)"
       if chan_active; then chan_window_close; fi
       return 0

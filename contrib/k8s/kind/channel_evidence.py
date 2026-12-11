@@ -26,6 +26,9 @@ Audit accounting (one deterministic rule, documented here and in the README)
     complete at ResponseStarted, so a WATCH never disappears from B1
   * only events by the configured user in the configured namespace are
     counted; the others are reported as other_identity, never dropped silently
+  * the configured user must come from kubectl auth whoami; a name read from
+    the kubeconfig is unverified, and a window whose only requests belong to
+    other identities is incomplete, so a wrong identity cannot read as zero
   * B1 pods list/watch with labelSelector exactly "gc-session" (the informer)
     B2 pods list with app=gc-agent and status.phase=Running (ListRunning)
     B3 pods requests selecting gc-session=<name>
@@ -45,6 +48,8 @@ TIME_RE = re.compile(r"^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d{1,9})
 PID_RE = re.compile(r"pid=(\d+)")
 MHOL_CASES = ("unloaded", "saturated", "throttled_reader")
 MHOL_SAMPLES = 200
+MHOL_TARGET_MS = 50  # the architect's saturated p95 bound; a record cannot move it
+VERIFIED_USER_SOURCE = "kubectl-auth-whoami"  # the only audit-identity source that names what the API server audits
 BLOCK_KINDS = ("steady", "start")
 FINAL_STATUS = "pending"
 
@@ -122,23 +127,26 @@ def _mhol(raw, run_sha):
     if raw.get("returncode") != 0 or not _is_int(raw.get("returncode")):
         found.fail("M-hol driver did not return 0")
     target = raw.get("target_ms")
-    if not _is_number(target) or target <= 0:
+    if not _is_number(target):
         found.miss("M-hol target_ms is missing or invalid")
+    elif target != MHOL_TARGET_MS:
+        found.fail("M-hol target_ms %s is not the architect's fixed %d ms; the judge never takes a target from the record" % (target, MHOL_TARGET_MS))
     cases = raw.get("cases") if isinstance(raw.get("cases"), dict) else {}
     derived = {}
     for name in MHOL_CASES:
         derived[name] = _mhol_case(name, cases.get(name), found)
     out = {"state": "invalid" if found.problems() else "measured", "problems": found.problems()}
-    for key in ("executor", "host", "sha", "command", "cwd", "units", "returncode", "target_ms"):
+    for key in ("executor", "host", "sha", "command", "cwd", "units", "sample_basis", "returncode", "target_ms"):
         if key in raw:
             out[key] = raw[key]
     out["cases"] = {name: row for name, row in derived.items() if row is not None}
     if out["state"] != "measured":
         return out
+    out["judged_target_ms"] = MHOL_TARGET_MS
     unloaded, saturated = derived["unloaded"], derived["saturated"]
     out["saturated_unloaded_p95_ratio"] = (
         None if unloaded["p95_ms"] == 0 else saturated["p95_ms"] / unloaded["p95_ms"])
-    out["target_verdict"] = "pass" if saturated["p95_ms"] <= target else "fail"
+    out["target_verdict"] = "pass" if saturated["p95_ms"] <= MHOL_TARGET_MS else "fail"
     miss = out["target_verdict"] == "fail"
     out["architect_stop"] = miss
     out["repeat_eligible"] = miss and saturated["load1"] > saturated["nproc"]
@@ -182,6 +190,8 @@ def _check_provenance(raw, run, found):
     for key in ("image_config", "image_manifest"):
         if not isinstance(raw.get(key), str) or not DIGEST_RE.match(raw[key]):
             found.miss("%s is missing or not a sha256 digest" % key)
+    if not _text(raw.get("image_source")):
+        found.miss("image_source is missing: the report cannot say where the image digests came from")
     commands = raw.get("commands")
     if not isinstance(commands, list) or not commands:
         found.miss("no command/cwd/return-code evidence")
@@ -337,6 +347,8 @@ def _audit_counts(audit, found):
     if not _text(audit.get("user")) or not _text(audit.get("namespace")):
         found.miss("the audit identity (user, namespace) is missing")
         return counts
+    if audit.get("user_source") != VERIFIED_USER_SOURCE:
+        found.miss("the audit user %r is not verified (source %r, want %s)" % (audit["user"], audit.get("user_source"), VERIFIED_USER_SOURCE))
     events = _audit_events(audit.get("jsonl"), found)
     for request in _group_requests(events).values():
         if not request["times"]:
@@ -360,6 +372,9 @@ def _audit_counts(audit, found):
             counts["B4"] += 1
         else:
             counts[kind] += 1
+    if counts["other_identity"] and not counts["total"]:
+        found.miss("the window holds %d requests by other identities and none by %s: the audit identity is probably wrong"
+                   % (counts["other_identity"], audit["user"]))
     if audit.get("block_kind") == "steady" and counts["pods_exec"]:
         found.fail("steady-state block carried %d pods/exec requests" % counts["pods_exec"])
     return counts
@@ -412,16 +427,34 @@ def _scan_census(samples, pid, ticks, cadence, audit, found):
             elif (at - previous) >= 2 * cadence * 1000:
                 found.miss("census gap of %.0f ms before sample %d (cadence %s ms)" % ((at - previous) / 1000, index, cadence))
         previous = at
-        seen = False
-        for process in processes:
-            if isinstance(process, dict) and process.get("pid") == pid and str(process.get("start_ticks")) == str(ticks):
-                seen = True
-            else:
-                helpers += 1
-        if not seen:
+        controller = next((p for p in processes if _is_controller(p, pid, ticks)), None)
+        if controller is None:
             found.miss("census sample %d lacks the controller (restart or PID reuse)" % index)
+            continue
+        if not _text(controller.get("exe")):
+            found.miss("census sample %d does not record the controller's executable" % index)
+            continue
+        helpers += sum(1 for p in processes if p is not controller and _same_binary(p, controller["exe"]))
     _check_census_span(samples, audit, found)
     return helpers
+
+
+def _is_controller(process, pid, ticks):
+    return isinstance(process, dict) and process.get("pid") == pid and str(process.get("start_ticks")) == str(ticks)
+
+
+def _same_binary(process, exe):
+    """Report whether a census row is the controller's own binary (a provider-building helper).
+
+    A process of another binary (a shell, sleep) is kept as raw evidence but is
+    not a helper. A row whose exe could not be read is matched by argv[0].
+    """
+    if not isinstance(process, dict):
+        return False
+    if _text(process.get("exe")):
+        return process["exe"] == exe
+    argv = process.get("argv")
+    return bool(isinstance(argv, list) and argv and isinstance(argv[0], str) and os.path.basename(argv[0]) == os.path.basename(exe))
 
 
 def _check_census_span(samples, audit, found):
@@ -453,7 +486,7 @@ def summarize(raw, run):
     audit = raw.get("audit")
     counts = _audit_counts(audit, found)
     cleanliness, census = _census(raw.get("census"), audit, found)
-    for key in ("run_id", "sha", "image_config", "image_manifest", "commands", "listener", "probe"):
+    for key in ("run_id", "sha", "image_config", "image_manifest", "image_source", "commands", "listener", "probe"):
         if key in raw:
             out[key] = raw[key]
     out["audit"] = audit if isinstance(audit, dict) else {}
