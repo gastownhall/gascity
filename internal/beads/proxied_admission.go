@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/pathutil"
 )
 
@@ -535,7 +538,11 @@ type Pin struct {
 	// pin with no head is a perfectly good pin. It is carried so the OPENER can
 	// re-read the same value once the library open has returned and see whether
 	// the open moved HEAD. See ProxiedOpenUnmoved.
-	head       string
+	head string
+	// viaLibrary marks a pin for a BDPROXY1 proxy (beads v1.4.0): the opener
+	// hands the workspace to the linked library's own proxied arm, which
+	// speaks the handshake, instead of naming the data port for a plain dial.
+	// Such a pin was never probed, so it carries no cursors and no head.
 	viaLibrary bool
 }
 
@@ -575,7 +582,8 @@ func (p Pin) Evidence() proxyendpoint.Evidence { return p.evidence }
 // after the library open, not a fact admission decided on.
 func (p Pin) Head() string { return p.head }
 
-// ViaLibrary reports whether the pin is for the linked library's proxied arm.
+// ViaLibrary reports whether the pin is for the linked library's proxied arm
+// (a BDPROXY1 proxy) rather than a plain dial of the data port. See the field.
 func (p Pin) ViaLibrary() bool { return p.viaLibrary }
 
 // withoutHead returns the pin with its HEAD observation dropped.
@@ -720,12 +728,18 @@ const (
 //     validation (a foreign root_id, a pre-schema-2 document) is refused HERE,
 //     with no dial ever spent on it;
 //  4. read the record's data-port protocol: a live proxy whose data port
-//     accepts only bd's BDPROXY1 handshake (beads v1.4.0) is refused here
-//     too, because the probe and the library open both speak plain MySQL;
+//     accepts only bd's BDPROXY1 handshake (beads v1.4.0) is never probed,
+//     because gc's probe speaks plain MySQL. When the marker is the one the
+//     linked library speaks and the workspace's metadata routes the library
+//     through the proxy, it is pinned for the library's own proxied arm
+//     (after step 5); otherwise it is refused, data_auth_required;
 //  5. resolve the idle policy, because a finite-idle proxy cannot host a
 //     long-lived handle whatever its health;
 //  6. probe, once, for a live endpoint;
 //  7. gate the probe's raw on-disk cursors against this binary's pinned pair.
+//
+// A library pin skips steps 6 and 7: the library's open refuses a main lane
+// behind it without migrate consent and one ahead of it as a schema skew.
 //
 // Step 7 runs BEFORE the library open and not after, and that is the whole
 // reason the cursors come from the probe rather than from a library read: the
@@ -848,24 +862,31 @@ func admitOnce(ctx context.Context, in AdmissionInput, root, beadsDir string) (P
 			"proxy liveness undetermined: "+ep.Verdict.String(), ep.Err)
 	}
 
-	if ep.Record.RequiresDataAuth() {
-		// A live proxy of bd's that serves its data port to bd alone (beads
-		// v1.4.0, beads#7885): every connection must open with a BDPROXY1
-		// hello keyed by proxy.secret, which gc never reads and has no client
-		// for. The probe below speaks plain MySQL, so on this port it could
-		// only sit out its whole session budget waiting for a greeting the
-		// proxy withholds and come back indeterminate (budget_exhausted): a
-		// one-shot open paid that budget before taking the bd front door
-		// anyway, and a long-lived one paid it once per outer pass. The
-		// record answers the question before any dial does, so the lane
-		// declines here — no probe session, no bd verb — and terminally,
-		// because no retry can teach this binary the handshake. The bd front
-		// door is the designed store for a proxied scope, so the scope loses
-		// nothing it has with the flag off.
+	if ep.Record.RequiresDataAuth() && !ep.Record.SpokenByLinkedLibrary() {
+		// A live proxy of bd's that serves its data port to a handshake
+		// neither gc's probe (plain MySQL) nor the linked library speaks: a
+		// control_proto written by a bd newer than the library. The record
+		// answers before any dial does, so the lane declines here — no probe
+		// session, no bd verb — and terminally, because no retry can teach this
+		// binary the protocol. The bd front door is the designed store for a
+		// proxied scope, so the scope loses nothing it has with the flag off.
 		return Pin{}, false, NewProxiedVerdictError(ProxiedVerdictDataAuthRequired,
-			fmt.Sprintf("the proxy record carries control_proto=%d: bd's proxy on data port %d accepts only bd's "+
-				"BDPROXY1 handshake, which this build cannot perform, so reads take the bd front door",
-				ep.Record.ControlProto, ep.Record.Port), nil)
+			fmt.Sprintf("the proxy record carries control_proto=%d: bd's proxy on data port %d accepts only a handshake "+
+				"this build's beads library does not speak (it speaks control_proto=%d), so reads take the bd front door",
+				ep.Record.ControlProto, ep.Record.Port, proxyendpoint.LinkedLibraryControlProto), nil)
+	}
+	viaLibrary := ep.Record.SpokenByLinkedLibrary()
+	if viaLibrary {
+		// A BDPROXY1 proxy (beads v1.4.0, beads#7885) is opened through the
+		// linked library's own proxied arm, and the library takes that arm only
+		// for a workspace whose metadata says proxied-server (beads
+		// routesThroughProxy). Anything else, opened in a window that names no
+		// server endpoint, would not reach this proxy at all.
+		if refusal := libraryProxiedArmRefusal(beadsDir); refusal != "" {
+			return Pin{}, false, NewProxiedVerdictError(ProxiedVerdictDataAuthRequired,
+				fmt.Sprintf("the proxy record carries control_proto=%d, and %s, so the linked library would not open "+
+					"this workspace through bd's proxy; reads take the bd front door", ep.Record.ControlProto, refusal), nil)
+		}
 	}
 
 	idle := proxyendpoint.ResolveIdlePolicy(sidecar, ep.Liveness.IdlePolicy)
@@ -878,6 +899,26 @@ func admitOnce(ctx context.Context, in AdmissionInput, root, beadsDir string) (P
 		// in the payload.
 		return Pin{}, false, NewProxiedVerdictError(ProxiedVerdictIdlePolicyFinite,
 			"long-lived native open refused: proxy idle policy is "+idle.String(), nil)
+	}
+
+	if viaLibrary {
+		// No probe session: gc's probe speaks plain MySQL, and this port
+		// serves only bd's handshake. The cursor gate the probe would have fed
+		// moves to the library, whose open refuses a main lane behind it
+		// without migrate consent (gc never grants it: the window withholds
+		// the BD_ namespace) and one ahead of it as a schema skew. The pin
+		// carries no head, so the opener's post-open HEAD comparison concludes
+		// nothing for it.
+		return Pin{
+			admitted:   true,
+			key:        key,
+			scopeRoot:  in.ScopeRoot,
+			root:       root,
+			database:   in.Database,
+			idle:       idle,
+			evidence:   ep.Liveness.Evidence,
+			viaLibrary: true,
+		}, false, nil
 	}
 
 	probe := in.Probe(ctx, ep, in.Database)
@@ -1691,4 +1732,29 @@ func ForgetProxiedPin(scopeRoot, database string) {
 	for _, longLived := range []bool{false, true} {
 		delete(proxiedPinMemo.entries, proxiedPinMemoKey(scopeRoot, database, longLived))
 	}
+}
+
+// libraryProxiedArmRefusal reports why the linked library would not take its
+// proxied arm for the workspace at beadsDir, or "" when it would: the arm is
+// taken for a Dolt workspace whose metadata.json says dolt_mode proxied-server
+// (beads routesThroughProxy, with the window naming no server mode and no
+// port). It reads the same file with the same reader the factory's
+// persisted-mode gate uses.
+func libraryProxiedArmRefusal(beadsDir string) string {
+	metadataPath := filepath.Join(beadsDir, "metadata.json")
+	if backend, ok, err := contract.ReadMetadataBackend(fsys.OSFS{}, metadataPath); err != nil {
+		return fmt.Sprintf("its metadata backend is unreadable (%v)", err)
+	} else if ok && !contract.IsDoltBackend(backend) {
+		return fmt.Sprintf("its metadata names backend %q", backend)
+	}
+	mode, ok, err := contract.ReadDoltMode(fsys.OSFS{}, metadataPath)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("its metadata dolt_mode is unreadable (%v)", err)
+	case !ok:
+		return "its metadata names no dolt_mode"
+	case !strings.EqualFold(strings.TrimSpace(mode), "proxied-server"):
+		return fmt.Sprintf("its metadata names dolt_mode %q, not proxied-server", mode)
+	}
+	return ""
 }

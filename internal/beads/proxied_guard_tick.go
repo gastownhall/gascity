@@ -380,9 +380,12 @@ func (g *proxiedGuard) checkGeneration(ctx context.Context, pin Pin, native *Nat
 			// proxyendpoint.Probe on the pinned port: it takes no Record, so
 			// ProbeEndpoint's BDPROXY1 decline does not cover it. A record
 			// that says the data port accepts only bd's handshake gets no
-			// plain MySQL session from this tick. Admission never pins a
-			// marked record and a bd upgrade is a generation move, so this is
-			// an in-place change nobody expects; it decides nothing.
+			// plain MySQL session from this tick. That is the steady state of
+			// a library pin (Pin.ViaLibrary, a BDPROXY1 proxy the linked
+			// library opened through its own proxied arm), whose generation
+			// the record still guards; a marker that appears in place under a
+			// plain pin is a change nobody expects. Either way it decides
+			// nothing here.
 			return proxiedGuardUndecided
 		}
 		return proxiedGuardHeld

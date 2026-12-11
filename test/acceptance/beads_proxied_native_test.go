@@ -26,13 +26,14 @@
 // real bd proxy on a real host actually produces when its Dolt child is killed
 // two different ways — and that is the fact the lane's safety argument rests on.
 //
-// A bd from beads v1.4.0 on runs a proxy the lane cannot serve at all: its data
-// port accepts only bd's BDPROXY1 handshake (beads#7885), and the lane declines
-// it from its record, data_auth_required, before any dial
-// (proxiedDataPortBdOnly). On such a bd every row still runs and still measures
-// the ladder — what each disturbance costs in bd verbs, and that the lane
-// settles again once bd's proxy is back — with that refusal over a live proxy
-// as the settled answer in place of a served store (assertLaneSettled).
+// A bd from beads v1.4.0 on runs a proxy whose data port accepts only bd's
+// BDPROXY1 handshake (beads#7885; proxiedDataPortBdOnly proves it from the
+// record and the port). gc's probe never dials it: the lane pins it from its
+// record and opens it through the linked beads library's own proxied arm,
+// which speaks the handshake (PHASE3 P3-20). So the settled answer is the same
+// served native store on either bd, and on a BDPROXY1 port a served store is
+// itself the proof that the open spoke the handshake, because the port sends a
+// client that does not nothing at all.
 package acceptance_test
 
 import (
@@ -63,17 +64,11 @@ type proxiedNativeCity struct {
 	city     *helpers.City
 	root     string
 	proxyDir string
-	// bdOnly records that the city's proxy serves its data port to bd alone
-	// (proxiedDataPortBdOnly), so the lane's settled answer for a healthy
-	// proxy is its declared refusal rather than a served native store.
+	// bdOnly records that the city's proxy serves its data port to bd's
+	// BDPROXY1 handshake alone (proxiedDataPortBdOnly), so the lane serves it
+	// through the linked library's proxied arm rather than a plain dial.
 	bdOnly bool
 }
-
-// proxiedDataAuthVerdict is the flag-on lane's verdict for a live proxy whose
-// data port only bd can use: beads v1.4.0 opens every data connection with
-// its BDPROXY1 handshake (beads#7885), which gc cannot perform, and marks its
-// proxy.pid with control_proto, from which the lane declines before any dial.
-const proxiedDataAuthVerdict = "data_auth_required"
 
 // proxiedRecordDoc is the part of bd's proxy.pid this file reads, decoded here
 // rather than with gc's own reader: the row is about whether gc read bd's
@@ -86,13 +81,12 @@ type proxiedRecordDoc struct {
 // proxiedDataPortBdOnly reports whether the live proxy under proxyRoot serves
 // its data port to bd alone, and proves it from both ends when it does.
 //
-// The record answers first: the lane declines a proxy whose proxy.pid carries
-// control_proto. The port answers second, because the marker is gc's evidence
-// and not the protocol itself: a client that sends no BDPROXY1 hello must be
-// sent nothing at all, where a plain-MySQL port greets at once. A bd that kept
-// the marker and dropped the handshake would have the lane declining a proxy
-// it could serve, and every row that expects the refusal would pass for the
-// wrong reason; this is where that fails instead.
+// The record answers first: the lane never probes a proxy whose proxy.pid
+// carries control_proto, and opens it through the linked library instead. The
+// port answers second, because the marker is gc's evidence and not the
+// protocol itself: a client that sends no BDPROXY1 hello must be sent nothing
+// at all, where a plain-MySQL port greets at once. That is also what makes a
+// served native store over this port proof that the open spoke the handshake.
 func proxiedDataPortBdOnly(t *testing.T, proxyRoot, label string) bool {
 	t.Helper()
 	var record proxiedRecordDoc
@@ -114,7 +108,7 @@ func proxiedDataPortBdOnly(t *testing.T, proxyRoot, label string) bool {
 	n, readErr := conn.Read(first[:])
 	held := time.Since(start).Round(time.Millisecond)
 	if n > 0 {
-		t.Fatalf("%s: proxy.pid carries control_proto %d, so the lane declines this proxy as one only bd can use, but its data port %s sent byte %#x %s after the connect to a client that sent no BDPROXY1 hello: the port speaks plain MySQL",
+		t.Fatalf("%s: proxy.pid carries control_proto %d, so the lane opens this proxy through the linked library's BDPROXY1 arm, but its data port %s sent byte %#x %s after the connect to a client that sent no BDPROXY1 hello: the port speaks plain MySQL",
 			label, record.ControlProto, addr, first[0], held)
 	}
 	t.Logf("%s: proxy.pid carries control_proto %d, and the data port %s sent nothing in %s to a client that sent no BDPROXY1 hello (%v): only bd can use it",
@@ -125,7 +119,7 @@ func proxiedDataPortBdOnly(t *testing.T, proxyRoot, label string) bool {
 // settledLane names what the flag-on lane must report for a healthy proxy.
 func (c *proxiedNativeCity) settledLane() string {
 	if c.bdOnly {
-		return "BdStore declined with verdict " + proxiedDataAuthVerdict + " over a live proxy (its data port accepts only bd)"
+		return "a served NativeDoltStore, opened through the linked library's BDPROXY1 arm"
 	}
 	return "a served NativeDoltStore"
 }
@@ -142,31 +136,25 @@ func proxiedLiveEvidence() string {
 }
 
 // assertLaneSettled is a row's check that the flag-on lane settled on a
-// healthy proxy, and returns the generation it settled on.
-//
-// On a proxy gc can speak to that is the served native store, pinned to the
-// generation in the store's own account. On one whose data port only bd can
-// use (c.bdOnly) it is the lane's declared refusal, data_auth_required, which
-// admission reaches only from a record that validated and a process that is
-// live; the generation then comes from doctor's independent endpoint account,
-// which must agree that the proxy is live on argv and birth evidence. Either
-// way it is the one outcome for a proxy that is up: anything else (a
-// budget_exhausted, a proxy_gone, a native store over a bd-only port) fails.
+// healthy proxy, and returns the generation it settled on: the served native
+// store, pinned to the generation in the store's own account. On a proxy whose
+// data port only bd's BDPROXY1 handshake can use (c.bdOnly) that is the
+// linked library's proxied arm, and doctor's independent endpoint account
+// must agree that the proxy is live on argv and birth evidence. Anything else
+// (a budget_exhausted, a proxy_gone, a declined lane) fails.
 func (c *proxiedNativeCity) assertLaneSettled(t *testing.T, payload beadsStorePayloadDoc, result doctorCheckResult, failure string) string {
 	t.Helper()
-	if !c.bdOnly {
-		if payload.Store != "NativeDoltStore" {
-			t.Fatalf("%s: store=%q %s\n  %s\n  want %s", failure, payload.Store, describeProxiedAccount(payload), result.Message, c.settledLane())
+	if payload.Store != "NativeDoltStore" || payload.Proxied == nil {
+		t.Fatalf("%s: store=%q %s\n  %s\n  want %s", failure, payload.Store, describeProxiedAccount(payload), result.Message, c.settledLane())
+	}
+	if c.bdOnly {
+		live := payload.Endpoint != nil && payload.Endpoint.Verdict == "live" && payload.Endpoint.Evidence == proxiedLiveEvidence()
+		if !live {
+			t.Fatalf("%s: a native store over a proxy doctor does not read live: %s\n  endpoint: %s\n  %s",
+				failure, describeProxiedAccount(payload), describeEndpointAccount(payload), result.Message)
 		}
-		return payload.Proxied.Endpoint.Generation
 	}
-	declined := payload.Store == "BdStore" && payload.Proxied != nil && payload.Proxied.Verdict == proxiedDataAuthVerdict
-	live := payload.Endpoint != nil && payload.Endpoint.Verdict == "live" && payload.Endpoint.Evidence == proxiedLiveEvidence()
-	if !declined || !live {
-		t.Fatalf("%s: store=%q %s\n  endpoint: %s\n  %s\n  want %s",
-			failure, payload.Store, describeProxiedAccount(payload), describeEndpointAccount(payload), result.Message, c.settledLane())
-	}
-	return payload.Endpoint.Generation
+	return payload.Proxied.Endpoint.Generation
 }
 
 // newProxiedNativeCity initialises a quiescent proxied city with the flag-on
@@ -338,10 +326,8 @@ func (c *proxiedNativeCity) reset(t *testing.T) {
 	c.calls.Reset()
 }
 
-// heal brings the city back to a settled lane, so each row starts from the
-// same place: a served native lane, or on a proxy whose data port only bd can
-// use the lane's declared refusal over a live proxy (settledLane). It returns
-// the generation the lane settled on.
+// heal brings the city back to a served native lane (settledLane), so each row
+// starts from the same place. It returns the generation the lane settled on.
 func (c *proxiedNativeCity) heal(t *testing.T, label string) string {
 	t.Helper()
 	deadline := time.Now().Add(90 * time.Second)
@@ -357,12 +343,8 @@ func (c *proxiedNativeCity) heal(t *testing.T, label string) string {
 			time.Sleep(time.Second)
 			continue
 		}
-		if !c.bdOnly && last.Store == "NativeDoltStore" && last.Proxied != nil && !last.Proxied.Demoted {
+		if last.Store == "NativeDoltStore" && last.Proxied != nil && !last.Proxied.Demoted {
 			return last.Proxied.Endpoint.Generation
-		}
-		if c.bdOnly && last.Store == "BdStore" && last.Proxied != nil && last.Proxied.Verdict == proxiedDataAuthVerdict &&
-			last.Endpoint != nil && last.Endpoint.Verdict == "live" {
-			return last.Endpoint.Generation
 		}
 		time.Sleep(time.Second)
 	}
@@ -497,9 +479,8 @@ func TestProxiedNativeLifecycle(t *testing.T) {
 	var baseGeneration string
 	t.Run("healthy-baseline", func(t *testing.T) {
 		// The control every other row is read against: on an undisturbed city
-		// the lane settles (serves natively, or on a proxy only bd can use
-		// declines it with data_auth_required) and spends no bd verb to decide
-		// it.
+		// the lane serves natively (on a BDPROXY1 proxy, through the linked
+		// library's proxied arm) and spends no bd verb to decide it.
 		c.reset(t)
 		payload, result := c.account(t, "an undisturbed proxied city")
 		census := c.census(t)
