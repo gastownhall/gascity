@@ -683,6 +683,39 @@ func TestFencedLiteralTextThatLooksLikeAFlag(t *testing.T) {
 	}
 }
 
+// TestFencedNudgePastesMultilineText is the fenced half of issue #6028: a
+// fenced nudge of a multi-line message under the send-keys limit must be one
+// bracketed paste inside the guard (paste-buffer with -p), never the
+// literal conversion (paste-buffer -d -r without -p), and nothing may run
+// outside the guard.
+func TestFencedNudgePastesMultilineText(t *testing.T) {
+	m := claudeModel("")()
+	p := fenceModelProvider(m)
+	if err := p.NudgeFenced(context.Background(), fenceModelSession, runtime.TextContent(fenceMultilineMessage), runtime.FencedNudge{Fence: testFence, Immediate: true}); err != nil {
+		t.Fatalf("NudgeFenced = %v", err)
+	}
+	bare, events, _ := m.snapshot()
+	if len(bare) != 0 {
+		t.Fatalf("bare input commands ran outside the guard: %q", bare)
+	}
+	if !slices.Contains(events, "text:"+fenceMultilineMessage) {
+		t.Fatalf("events %q, want the multi-line message delivered as one input", events)
+	}
+	pastes := 0
+	for _, c := range m.guardedInputs() {
+		if tmuxSubcommand(c) != "paste-buffer" {
+			continue
+		}
+		pastes++
+		if !slices.Contains(c, "-p") {
+			t.Errorf("guarded paste-buffer %q lacks -p, want the multi-line message bracketed", c)
+		}
+	}
+	if pastes != 1 {
+		t.Fatalf("guarded paste-buffer commands = %d, want 1 (guarded input %q)", pastes, m.guardedInputs())
+	}
+}
+
 // FI7: unfenced input commands keep main's behavior, never cut short by the
 // caller's context; only a fenced operation's input runs under it.
 func TestUnfencedInputCommandIgnoresCallerContext(t *testing.T) {

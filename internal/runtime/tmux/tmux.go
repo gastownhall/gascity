@@ -2839,8 +2839,13 @@ func nextPasteBufferName() string {
 	return fmt.Sprintf("gc-nudge-%d-%d", os.Getpid(), seq)
 }
 
+// sendLiteralText delivers text to target's pane: typed (send-keys -l) when
+// it is one line within the send-keys length limit, and as one bracketed
+// paste (pasteLiteralText: load-buffer + paste-buffer -p -d -r) when it is
+// longer than that limit or contains a line break, because a typed line
+// break is a keypress a provider TUI may read as submit.
 func (t *Tmux) sendLiteralText(ctx context.Context, target, text string) error {
-	if len(text) > maxSendKeysLiteralLen || t.pastesMultilineText(target, text) {
+	if len(text) > maxSendKeysLiteralLen || hasLineBreak(text) {
 		return t.pasteLiteralText(ctx, target, text)
 	}
 	_, err := t.runCtx(ctx, append([]string{"send-keys", "-t", paneTarget(target), "-l"}, runtime.TmuxLiteralArgs(text)...)...)
@@ -2850,14 +2855,14 @@ func (t *Tmux) sendLiteralText(ctx context.Context, target, text string) error {
 	return err
 }
 
-// pastesMultilineText reports whether text must reach target as one bracketed
-// paste even under maxSendKeysLiteralLen. Codex (codex-cli 0.162.1) reads
+// hasLineBreak reports whether text contains a line break (LF or CR: a typed
+// CR is Enter). Such text must reach every provider family as one bracketed
+// paste, never typed: a TUI reads a typed line break as a keypress — Claude
+// Code submits on it outright (#6028), and Codex (codex-cli 0.162.1) reads
 // typed multi-line text as a paste burst and takes the submit Enter that
-// follows as one more newline, so the message stays drafted in its composer:
-// every Mayor startup prompt did. A bracketed paste arrives as one paste, and
-// the Enter after it submits.
-func (t *Tmux) pastesMultilineText(target, text string) bool {
-	return strings.Contains(text, "\n") && sessionlog.ProviderFamily(t.providerEnv(target)) == "codex"
+// follows as one more newline, leaving the message drafted in its composer.
+func hasLineBreak(text string) bool {
+	return strings.ContainsAny(text, "\r\n")
 }
 
 func (t *Tmux) pasteLiteralText(ctx context.Context, target, text string) error {
@@ -2890,7 +2895,10 @@ func (t *Tmux) pasteLiteralText(ctx context.Context, target, text string) error 
 
 	// Force bracketed paste so multiline nudges arrive as one paste operation
 	// instead of being interpreted as individual keypresses by provider TUIs.
-	if _, err := t.runCtx(ctx, "paste-buffer", "-p", "-d", "-b", bufferName, "-t", paneTarget(target)); err != nil {
+	// Without -r tmux replaces every LF in the buffer with CR - Enter - so the
+	// message both stops being byte-exact and would still submit line by line
+	// in a TUI that has not enabled bracketed paste.
+	if _, err := t.runCtx(ctx, "paste-buffer", "-p", "-d", "-r", "-b", bufferName, "-t", paneTarget(target)); err != nil {
 		return fmt.Errorf("pasting tmux buffer: %w", err)
 	}
 	loaded = false
