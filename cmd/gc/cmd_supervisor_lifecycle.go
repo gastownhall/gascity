@@ -1658,6 +1658,9 @@ func doSupervisorInstall(stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc supervisor install: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	for _, key := range data.RefusedRoutingEnv {
+		fmt.Fprintf(stderr, "gc supervisor: not saving %s from the calling shell (a routing name); add it to GC_SUPERVISOR_ENV to keep it\n", key) //nolint:errcheck // best-effort stderr
+	}
 	return installSupervisorService(goruntime.GOOS, data, stdout, stderr)
 }
 
@@ -1748,6 +1751,9 @@ type supervisorServiceData struct {
 	// API-port collision; the systemd unit lists it in RestartPreventExitStatus
 	// so a duplicate install does not crash-loop on the shared port.
 	PortInUseExitCode int
+	// RefusedRoutingEnv names the shell routing variables install did not save;
+	// install prints them so the user can add them to GC_SUPERVISOR_ENV.
+	RefusedRoutingEnv []string
 }
 
 type supervisorServiceEnvVar struct {
@@ -1767,7 +1773,8 @@ func buildSupervisorServiceData() (*supervisorServiceData, error) {
 	if supervisor.UsesIsolatedGCHomeOverride() {
 		xdgRuntimeDir = ""
 	}
-	extraEnv, err := withRecordedTmuxTmpdir(supervisorServiceExtraEnv())
+	envEntries, refusedEnv := supervisorServiceExtraEnv()
+	extraEnv, err := withRecordedTmuxTmpdir(envEntries)
 	if err != nil {
 		return nil, err
 	}
@@ -1781,6 +1788,7 @@ func buildSupervisorServiceData() (*supervisorServiceData, error) {
 		Path:              searchpath.ExpandPath(homeDir, goruntime.GOOS, os.Getenv("PATH")),
 		ExtraEnv:          extraEnv,
 		PortInUseExitCode: supervisorExitCodePortInUse,
+		RefusedRoutingEnv: refusedEnv,
 	}, nil
 }
 
@@ -1907,8 +1915,9 @@ var supervisorServiceFixedEnvKeys = map[string]bool{
 	"XDG_RUNTIME_DIR":                     true,
 }
 
-func supervisorServiceExtraEnv() []supervisorServiceEnvVar {
+func supervisorServiceExtraEnv() ([]supervisorServiceEnvVar, []string) {
 	env := make(map[string]string)
+	var refused []string
 	explicitEnvKeys := supervisorServiceExplicitEnvKeys(os.Getenv("GC_SUPERVISOR_ENV"))
 	explicitEnvKeySet := make(map[string]bool, len(explicitEnvKeys))
 	for _, key := range explicitEnvKeys {
@@ -1917,6 +1926,13 @@ func supervisorServiceExtraEnv() []supervisorServiceEnvVar {
 	for _, entry := range os.Environ() {
 		key, val, ok := strings.Cut(entry, "=")
 		if !ok || val == "" || !shouldPersistSupervisorEnv(key) {
+			continue
+		}
+		// A routing name (base URL or model selector) only persists from the
+		// shell when explicitly opted in; routing must travel with the
+		// credential it accompanies, not with whatever shell ran install.
+		if isProviderRoutingEnv(key) && !explicitEnvKeySet[key] {
+			refused = append(refused, key)
 			continue
 		}
 		env[key] = val
@@ -1991,7 +2007,7 @@ func supervisorServiceExtraEnv() []supervisorServiceEnvVar {
 	for _, key := range keys {
 		out = append(out, supervisorServiceEnvVar{Name: key, Value: env[key]})
 	}
-	return out
+	return out, refused
 }
 
 func shouldPersistSupervisorEnv(key string) bool {
@@ -2009,6 +2025,17 @@ func shouldPersistSupervisorEnv(key string) bool {
 
 func isProviderCredentialEnv(key string) bool {
 	return processenv.IsProviderCredentialEnv(key)
+}
+
+// isProviderRoutingEnv reports whether key is a provider-scoped routing name:
+// where the credential is sent (*_BASE_URL) or which model it asks for
+// (*_MODEL). Such names are not credentials and are refused from the shell
+// unless explicitly opted in (gastownhall/gascity#9257).
+func isProviderRoutingEnv(key string) bool {
+	if !isProviderCredentialEnv(key) {
+		return false
+	}
+	return strings.HasSuffix(key, "_BASE_URL") || strings.HasSuffix(key, "_MODEL")
 }
 
 // supervisorSecretsEnvFileName is the dotenv-style file under GC_HOME that
