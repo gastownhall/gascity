@@ -902,6 +902,11 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			parked,
 			trace,
 		)
+		// The session overlay must not revive a pending create whose trigger
+		// left demand: retire it from this build's desired set.
+		for id := range pendingCreatesLeftDemand(poolDesiredStates, poolPartialRetentionTemplates) {
+			bp.retirePoolSeat(id)
+		}
 		bp.configurePoolSessionCreateFairShare(poolDesiredStates)
 		recordDemandSubPhase(trace, "demand_snapshot.compute_pool_desired", subPhaseStart, map[string]any{
 			"pools":      len(poolDesiredStates),

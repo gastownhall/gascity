@@ -189,6 +189,10 @@ type decidePass struct {
 	poolWork    []beads.Bead
 	// parked is the pass's park verdicts (parkSeats), by session bead ID.
 	parked parkedSeats
+	// leftDemand are the pending creates whose trigger left demand
+	// (pendingCreatesLeftDemand), by session bead ID: the overlay leaves
+	// them out of the desired set.
+	leftDemand map[string]bool
 	// inFlight are the planning reservations of the in-flight creates the
 	// census does not show yet (inFlightCreates), and standIns the templates
 	// of the pending-create rows the pool ones stand in for, by stand-in ID.
