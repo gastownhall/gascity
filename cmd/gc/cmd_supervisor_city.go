@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -481,11 +482,13 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 		keepRegisteredCity(entry, stderr, commandName, "supervisor did not start")
 		return 1
 	}
-	if reloadSupervisorHook(io.Discard, io.Discard) != 0 {
+	reload := reloadSupervisorForCityStart(io.Discard, io.Discard)
+	if reload == cityStartReloadFailed {
 		// The supervisor may be a zombie from a recent "gc supervisor stop" —
 		// alive enough to accept connections but unable to process reload
 		// because its main loop has exited. Poll for it to finish dying,
-		// start a fresh supervisor, and retry.
+		// start a fresh supervisor, and retry. A timed-out reload skips this:
+		// the supervisor queued it, so it is alive and still reconciling.
 		deadline := time.Now().Add(10 * time.Second)
 		for supervisorAliveHook() != 0 && time.Now().Before(deadline) {
 			time.Sleep(250 * time.Millisecond)
@@ -494,12 +497,19 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 			keepRegisteredCity(entry, stderr, commandName, "supervisor did not start after retry")
 			return 1
 		}
-		if reloadSupervisorHook(stdout, stderr) != 0 {
+		reload = reloadSupervisorForCityStart(stdout, stderr)
+		if reload == cityStartReloadFailed {
 			keepRegisteredCity(entry, stderr, commandName, "reconcile failed")
 			return 1
 		}
 	}
-	if supervisorAliveHook() != 0 {
+	if reload == cityStartReloadPending {
+		fmt.Fprintf(stderr, "%s: supervisor reload timed out before its reconcile finished; waiting for the city to start\n", commandName) //nolint:errcheck // best-effort stderr
+	}
+	// A timed-out reload always reaches the readiness wait: the supervisor
+	// just answered, and if it has since stopped, the wait reports that
+	// instead of letting the command succeed without a running city.
+	if reload == cityStartReloadPending || supervisorAliveHook() != 0 {
 		if showProgress {
 			logInitProgress(stdout, 8, "Waiting for supervisor to start city")
 		} else if stdout != nil {
@@ -518,6 +528,33 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 		}
 	}
 	return 0
+}
+
+// cityStartReload is how a reload sent while starting a city ended.
+type cityStartReload int
+
+const (
+	cityStartReloadAcked   cityStartReload = iota // the reconcile finished
+	cityStartReloadPending                        // queued; the reconcile was still running when the supervisor stopped waiting
+	cityStartReloadFailed                         // not running, not responding, busy, or an unexpected reply
+)
+
+// reloadSupervisorForCityStart sends a reload through reloadSupervisorHook
+// and classifies the result. The hook's output still reaches stdout and stderr.
+func reloadSupervisorForCityStart(stdout, stderr io.Writer) cityStartReload {
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	var captured bytes.Buffer
+	if reloadSupervisorHook(stdout, io.MultiWriter(&captured, stderr)) == 0 {
+		return cityStartReloadAcked
+	}
+	for _, line := range strings.Split(captured.String(), "\n") {
+		if strings.TrimSpace(line) == supervisorReloadTimeoutMessage {
+			return cityStartReloadPending
+		}
+	}
+	return cityStartReloadFailed
 }
 
 // registerCityForAPI is the registry-write portion of async
@@ -580,7 +617,7 @@ func retrySupervisorCityStartAfterControllerLock(cityPath string, stdout, stderr
 	if err := bumpSupervisorCityConfigModTime(cityPath); err != nil {
 		return true, errors.Join(startErr, fmt.Errorf("retry trigger failed: %w", err))
 	}
-	if reloadSupervisorHook(stdout, stderr) != 0 {
+	if reloadSupervisorForCityStart(stdout, stderr) == cityStartReloadFailed {
 		return true, fmt.Errorf("%w; reconcile retry failed", startErr)
 	}
 	if err := waitForSupervisorCityHook(cityPath, true, supervisorCityStartTimeout(cityPath), stdout); err != nil {
