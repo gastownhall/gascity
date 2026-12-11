@@ -769,6 +769,13 @@ func closeMatrixRejections() []closeMatrixRejection {
 				t.Fatalf("UpdateIfMatch at the pre-close revision = %v, want a precondition failure", err)
 			}
 		}},
+		{"CompareAndSetMetadataKey", func(t *testing.T, cs *CachingStore, seed Bead) {
+			t.Helper()
+			swapped, err := cs.CompareAndSetMetadataKey(seed.ID, "gc.test", "stale", "next")
+			if err != nil || swapped {
+				t.Fatalf("CompareAndSetMetadataKey on a stale value = (%v, %v), want not swapped", swapped, err)
+			}
+		}},
 	}
 }
 
