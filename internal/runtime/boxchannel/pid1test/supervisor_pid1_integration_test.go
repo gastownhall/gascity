@@ -33,17 +33,26 @@ func TestTiniReapsOrphanWithoutStealingSupervisedChildStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	fixture, err := os.ReadFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, mode := range []string{"control", "supervise"} {
 		t.Run(mode, func(t *testing.T) {
 			token := "gc-boxchannel-" + strings.ToLower(rand.Text())
 			dir := t.TempDir()
+			// Relabel an owned copy, never the shared Bazel output.
+			fixtureExecutable := filepath.Join(dir, "test-bin")
+			if err := os.WriteFile(fixtureExecutable, fixture, 0o700); err != nil {
+				t.Fatalf("copying owned PID1 fixture executable: %v", err)
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 3*testutil.ExecRaceTimeout)
 			defer cancel()
 			args := []string{
 				"run", "--rm", "--pull=never", "--name", token, "--label", "gc.boxchannel-test=" + token,
 				"--network=none", "--cap-drop=all", "--security-opt=no-new-privileges",
 				"--userns=keep-id:uid=1001,gid=1001", "--user=1001:1001", "--env=GOMAXPROCS=2",
-				"--volume", executable + ":/fixtures/test-bin:ro", "--volume", dir + ":/fixture:rw",
+				"--volume", fixtureExecutable + ":/fixtures/test-bin:ro,Z", "--volume", dir + ":/fixture:rw,Z",
 			}
 			if mode == "supervise" {
 				args = append(args, "--entrypoint=/usr/bin/tini", image, "--", "/fixtures/test-bin")
