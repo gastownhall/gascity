@@ -32,9 +32,9 @@ add per-key fragment merging: a fragment's `[session]` still replaces the
 whole table. A valid reload is inert for the running hub; channel changes
 take effect at the next city start and then each pod's next launch.
 
-`k8s_channel.go` currently has the A4 compile-only refusal needed by the RED
-suite. The provider build supplies its behavior. The authoritative A4 config
-ruling is on ga-38jje5k2, stamped 2026-12-11T08:50Z.
+`k8s_channel.go` holds the resolver; `ValidateK8sChannel` is the load-time
+entry. The authoritative A4 config ruling is on ga-38jje5k2, stamped
+2026-12-11T08:50Z.
 
 ## Adding agent config fields
 
