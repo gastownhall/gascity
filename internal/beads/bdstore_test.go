@@ -2749,8 +2749,8 @@ func TestBdStoreReadyFiltersFutureDeferredRows(t *testing.T) {
 // with the blocker row carrying blockerMetadata via a targeted "bd show"
 // call. Every "bd show" arg vector is recorded so a test can pin that the
 // lookup is a targeted show of the blocker's own ID, not an unbounded
-// "bd list --status=closed --all" scan of the whole ledger — bd list has no
-// --id flag, so an IDs-filtered List degrades into exactly that scan
+// "bd list --status=closed --all" scan of the whole ledger — an IDs-filtered
+// List whose ids bd can't be handed degrades into exactly that scan
 // (ga-ntr7gn).
 func bdStoreWorkOutcomeReadyRunner(blockerMetadata string) (beads.CommandRunner, *[]string) {
 	showArgs := &[]string{}
@@ -2803,9 +2803,9 @@ func TestBdStoreReadyExcludesDependentWhenBlockerClosedAsWorkOutcomeBlocked(t *t
 		t.Fatal("Ready() never issued the blocker lookup: the work-outcome veto cannot fire without it")
 	}
 	// The lookup must be a targeted "bd show bd-blocker", not an unbounded
-	// "bd list --status=closed --all" scan of the whole ledger: bd list has
-	// no --id flag, so an IDs-filtered List degrades into a full scan of
-	// every closed bead (ga-ntr7gn). A regression back to bd list would
+	// "bd list --status=closed --all" scan of the whole ledger: an
+	// IDs-filtered List whose ids bd can't be handed degrades into a full
+	// scan of every closed bead (ga-ntr7gn). A regression back to List would
 	// reintroduce that scan.
 	for _, args := range *showArgs {
 		if !strings.Contains(args, "bd-blocker") {
@@ -3926,15 +3926,16 @@ func TestBdStoreListPushesCallerLimitForIssuesTierDefaultSort(t *testing.T) {
 	}
 }
 
-// TestBdStoreListForcesUnboundedForIDs pins that ListQuery.IDs — a Go-side-
-// only residual filter bd list has no flag for — still forces --limit 0 so a
-// bd-side limit can never truncate before the ID match runs.
+// TestBdStoreListForcesUnboundedForIDs pins that ListQuery.IDs still forces
+// --limit 0 beside the --id pushdown: the pushdown is skipped for ids bd
+// can't carry, and then a bd-side limit could truncate before the ID match
+// runs, so the limit stays Go-side either way.
 func TestBdStoreListForcesUnboundedForIDs(t *testing.T) {
 	runner := fakeRunner(map[string]struct {
 		out []byte
 		err error
 	}{
-		`bd list --json --label=bounded-caller --include-infra --include-gates --limit 0`: {
+		`bd list --json --label=bounded-caller --include-infra --include-gates --limit 0 --id bd-b`: {
 			out: []byte(`[
 				{"id":"bd-a","title":"a","status":"open","issue_type":"task","created_at":"2026-05-01T00:00:00Z","labels":["bounded-caller"]},
 				{"id":"bd-b","title":"b","status":"open","issue_type":"task","created_at":"2026-05-02T00:00:00Z","labels":["bounded-caller"]}
