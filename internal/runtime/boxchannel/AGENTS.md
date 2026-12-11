@@ -4,8 +4,18 @@ This package owns backend-neutral P2 frames, authentication, connection handling
 and box execution: the codec and schema, the option-B handshake, the hub
 (registry and dispatcher), the box loop with reconnect, the single writer, exec,
 the supervisor and `Serve`, the entry the hidden `gc box-agent serve` command
-calls. It does not enable the channel in a city: the hub has no exported
-constructor and no config reaches it yet.
+calls. Provider-scope tests define the approved `HubConfig`, `Hub`/`NewHub`,
+`Serve`, `WaitReady`, `Exec`, `BoxSecretData`, and `ExecResult` facade. The
+declarations in `facade_declarations.go` deliberately refuse every call until
+the provider build implements them; no config enables a city yet.
+
+The facade keeps the master key, registry, dispatcher, errors, frame types,
+TLS configuration and handler private. Export no interface or second-transport
+hook. Each city supplies its own listener and existing informer-lease context;
+the provider only calls the facade. Constructor validation defaults nothing.
+`BoxSecretData` returns a fresh typed settings/key/trust mount, with no private
+CA writer in P2. Construction, listener lifetime, readiness and error contracts
+are recorded on ga-38jje5k2 in the 2026-12-11T06:39Z FACADE RULING.
 
 `HANDSHAKE.md` is the handshake review packet (exact bytes, vectors, failure
 edges, threat rows 1–7, residual risk, reviewer questions). Change

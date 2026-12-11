@@ -7,7 +7,7 @@ import (
 
 // verifyChannelPod is the compile-only C18 test seam. It currently refuses
 // every identity; the provider implementation must replace this declaration
-// with the informer-backed verification and bounded direct confirmation.
-func (*Provider) verifyChannelPod(context.Context, string, string, string, string) (bool, error) {
+// with exactly one consistent GET under the caller's handshake context.
+func (*Provider) verifyChannelPod(context.Context, string, string, string) (bool, error) {
 	return false, errors.New("runtime channel pod verifier not implemented")
 }

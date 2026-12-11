@@ -60,3 +60,24 @@ or a completeness claim lists directly.
   the reason once to the provider's stderr writer.
 - The `gc-session` label is set unconditionally in `buildPod` and has been since
   `pod.go` was created (`0bea5715ed3`); the informer's label scope relies on it.
+
+## Runtime-channel hello admission
+
+The provider acceptance contract uses the informer only for the hub's
+`PodSynced` gate. Cold, unsynced and stopped informers refuse admission before
+calling the verifier, with zero pod GETs. A stopped informer cannot retain a
+sticky successful sync result.
+
+The verifier itself reads no informer state. Each candidate hello that reaches
+it makes exactly one direct `ops.getPod(ctx, podName)` with empty `GetOptions`
+under the caller's handshake deadline. UID, launch annotation and a nil deletion
+timestamp determine identity; phase and session labels do not. NotFound and
+identity mismatches return `(false, nil)`; other errors return `(false, err)`.
+There is no retry, LIST or remembered admission result. Steady-state operations
+add no pod GETs. Session binding belongs to the handshake and the provider's
+derived key from the pod's sanitized label.
+
+`channel_verifier_declarations.go` currently contains only the private
+compile-only refusal needed by the RED suite. The provider build replaces that
+declaration with the behavior above. The authoritative C18 ruling is on
+ga-2h2527te and ga-38jje5k2, stamped 2026-12-11T07:03Z.

@@ -13,6 +13,7 @@ go_library(
         "exec.go",
         "exec_unix.go",
         "exec_windows.go",
+        "facade_declarations.go",
         "handshake.go",
         "hub.go",
         "identity.go",
@@ -40,6 +41,7 @@ go_library(
 go_test(
     name = "boxchannel_test",
     srcs = [
+        "admission_integration_test.go",
         "agent_integration_test.go",
         "agent_test.go",
         "auth_integration_test.go",
@@ -51,6 +53,8 @@ go_test(
         "exec_integration_test.go",
         "exec_signals_integration_test.go",
         "exec_test.go",
+        "facade_integration_test.go",
+        "facade_test.go",
         "handshake_vectors_test.go",
         "hub_preauth_integration_test.go",
         "hub_test.go",
@@ -84,6 +88,7 @@ go_test(
         "@com_github_invopop_jsonschema//:jsonschema",
         "@com_github_santhosh_tekuri_jsonschema_v6//:jsonschema",
         "@io_opentelemetry_go_otel//attribute",
+        "@io_opentelemetry_go_otel_metric//noop",
         "@io_opentelemetry_go_otel_sdk_metric//:metric",
         "@io_opentelemetry_go_otel_sdk_metric//metricdata",
     ] + select({
