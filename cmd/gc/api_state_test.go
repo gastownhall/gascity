@@ -3344,47 +3344,6 @@ func TestControllerStateMutationsPokeController(t *testing.T) {
 			},
 		},
 		{
-			name: "suspend city",
-			mutate: func(cs *controllerState) error {
-				return cs.SuspendCity()
-			},
-			verify: func(t *testing.T, cfg *config.City, cityDir string) {
-				t.Helper()
-				if cfg.Workspace.Suspended || cfg.Workspace.SuspendedOnStart {
-					t.Fatal("city.toml workspace must remain untouched by SuspendCity (runtime state owns the change)")
-				}
-				st, err := suspensionstate.Load(fsys.OSFS{}, cityDir)
-				if err != nil {
-					t.Fatalf("load city state: %v", err)
-				}
-				if !suspensionstate.IsCitySuspended(st) {
-					t.Fatal("city should be explicit-suspended in runtime state after SuspendCity")
-				}
-			},
-		},
-		{
-			name: "resume city",
-			initial: func(cfg *config.City) {
-				cfg.Workspace.SuspendedOnStart = true
-			},
-			mutate: func(cs *controllerState) error {
-				return cs.ResumeCity()
-			},
-			verify: func(t *testing.T, cfg *config.City, cityDir string) {
-				t.Helper()
-				if !cfg.Workspace.SuspendedOnStart {
-					t.Fatal("suspended_on_start should remain set in city.toml; ResumeCity records the override in runtime state")
-				}
-				st, err := suspensionstate.Load(fsys.OSFS{}, cityDir)
-				if err != nil {
-					t.Fatalf("load city state: %v", err)
-				}
-				if v, ok := suspensionstate.ExplicitCity(st); !ok || v {
-					t.Fatalf("city should have explicit resume in runtime state; got (%v, %v)", v, ok)
-				}
-			},
-		},
-		{
 			name: "enable order",
 			mutate: func(cs *controllerState) error {
 				return cs.EnableOrder("nightly", "rig1")
@@ -5297,12 +5256,13 @@ func TestControllerStateReloadPublicationWaitsOutConfigTransaction(t *testing.T)
 	}
 }
 
-// An API suspend or resume holds the publication lock while its state write
-// waits on the suspension fence, which the controller holds while it stops a
-// suspended scope's store. Other API config edits and reload publication wait
-// behind it. That stall is accepted: the fence holder never waits for the
-// publication lock, so the stall ends when the fence is released.
-func TestControllerStateSuspensionFenceWaitHoldsPublicationUntilFenceRelease(t *testing.T) {
+// An API rig suspend or resume holds the publication lock while its state
+// write waits on the suspension fence, which the controller holds while it
+// stops a suspended scope's store: the rig flip publishes a store generation.
+// Other API config edits and reload publication wait behind it. That stall is
+// accepted: the fence holder never waits for the publication lock, so the
+// stall ends when the fence is released.
+func TestControllerStateRigSuspensionFenceWaitHoldsPublicationUntilFenceRelease(t *testing.T) {
 	cs, tomlPath := newControllerStateMutationHarness(t)
 	releaseFence, err := suspensionstate.Fence(cs.cityPath)
 	if err != nil {
@@ -5311,14 +5271,14 @@ func TestControllerStateSuspensionFenceWaitHoldsPublicationUntilFenceRelease(t *
 	defer releaseFence()
 
 	suspendDone := make(chan error, 1)
-	go func() { suspendDone <- cs.SuspendCity() }()
+	go func() { suspendDone <- cs.SuspendRig("rig1") }()
 	awaitCond(t, func() bool {
 		if cs.publishMu.TryLock() {
 			cs.publishMu.Unlock()
 			return false
 		}
 		return true
-	}, "API suspend holding the publication lock while it waits on the suspension fence")
+	}, "API rig suspend holding the publication lock while it waits on the suspension fence")
 	editDone := make(chan error, 1)
 	go func() { editDone <- cs.SuspendAgent("rig1/worker") }()
 
@@ -5326,7 +5286,7 @@ func TestControllerStateSuspensionFenceWaitHoldsPublicationUntilFenceRelease(t *
 	for _, w := range []struct {
 		name string
 		done <-chan error
-	}{{"city suspend", suspendDone}, {"agent suspend", editDone}} {
+	}{{"rig suspend", suspendDone}, {"agent suspend", editDone}} {
 		select {
 		case err := <-w.done:
 			if err != nil {
@@ -5340,8 +5300,8 @@ func TestControllerStateSuspensionFenceWaitHoldsPublicationUntilFenceRelease(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !suspensionstate.IsCitySuspended(st) {
-		t.Fatal("city suspend did not land after the fence was released")
+	if !suspensionstate.IsRigSuspended(st, "rig1") {
+		t.Fatal("rig suspend did not land after the fence was released")
 	}
 	cfg, err := config.Load(fsys.OSFS{}, tomlPath)
 	if err != nil {
