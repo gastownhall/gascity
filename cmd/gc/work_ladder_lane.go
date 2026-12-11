@@ -1076,7 +1076,7 @@ const (
 	ladderReleaseReleased ladderReleaseOutcome = "released" // the claim was given back
 	ladderReleaseGone     ladderReleaseOutcome = "gone"     // finished, moved or parked since the snapshot
 	ladderReleaseStarted  ladderReleaseOutcome = "started"  // the live read found it handed to the seat
-	ladderReleaseKept     ladderReleaseOutcome = "kept"     // no lane serves its route, or no single live hit
+	ladderReleaseKept     ladderReleaseOutcome = "kept"     // no lane serves its route, its formula pinned it to the seat, or no single live hit
 	ladderReleaseFailed   ladderReleaseOutcome = "failed"
 )
 
@@ -1086,9 +1086,10 @@ const (
 // seat's turn, so it is started, not released. Otherwise it releases it
 // while still in_progress and assigned to the seat (ReleaseWorkBead fences
 // its write on both). Then it settles the cell by CAS: released, the release
-// is cleared; kept (no lane serves its route, no single live hit) or failed,
-// the entry is marked so it is nudged at Cap, with an alert, and the release
-// retried at Cap; found started, the entry is started.
+// is cleared; kept (no lane serves its route, its formula pinned it to the
+// seat, no single live hit) or failed, the entry is marked so it is nudged at
+// Cap, with an alert, and the release retried at Cap; found started, the
+// entry is started.
 func (p *ladderPass) release(row beads.Bead, key workladder.ClaimKey, gen int64) ladderReleaseOutcome {
 	info := sessionInfoFromBead(row)
 	scope := releaseScope(info, p.cfg)

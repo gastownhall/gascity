@@ -885,16 +885,18 @@ var ManagedWorktreeEvidenceKeys = append([]string{
 // cleared together whenever work is rerouted off its original session without a
 // preserved assignee (retry-to-pool, reopen-source, orphan/closed/retired-session
 // release); otherwise a later claim re-vacuums the bead onto an unrelated
-// session via the stale group. Both cmd/gc and internal/dispatch consume this
-// single list so a new affinity key cannot silently fix one clear path while
-// leaving another stale.
+// session via the stale group. A release from a seat that stays open
+// (drain-ack, the work ladder) keeps an assigned claim IsContinuationPinned
+// reports on that seat, with these keys intact, unless the claim is on a
+// dispatch hold (HasDispatchHold). Both cmd/gc and internal/dispatch consume
+// this single list so a new affinity key cannot silently fix one clear path
+// while leaving another stale.
 //
 // Of these keys, ContinuationGroupMetadataKey is the active routing vector: the
 // hook claim path reads it to vacuum open, unassigned sibling work onto the
-// claiming session. SessionAffinityMetadataKey is currently an advisory marker —
-// it is written (e.g. internal/dispatch/drain.go) but no Go routing path reads
-// it yet, so it is cleared alongside the group for hygiene and future-proofing
-// rather than because it gates routing today.
+// claiming session. SessionAffinityMetadataKey set to SessionAffinityRequire
+// beside a group is what IsContinuationPinned reads to keep such a claim on
+// its seat.
 var SessionAffinityMetadataKeys = []string{
 	SessionAffinityMetadataKey,
 	ContinuationGroupMetadataKey,

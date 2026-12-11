@@ -1895,7 +1895,7 @@ func stampDrainItemRecipe(recipe *formula.Recipe, control, unit, member beads.Be
 				step.Metadata = make(map[string]string)
 			}
 			step.Metadata[beadmeta.ContinuationGroupMetadataKey] = group
-			step.Metadata[beadmeta.SessionAffinityMetadataKey] = "require"
+			step.Metadata[beadmeta.SessionAffinityMetadataKey] = beadmeta.SessionAffinityRequire
 		}
 	}
 }
@@ -1919,7 +1919,7 @@ func isSharedDrainExecutableStep(step *formula.RecipeStep) bool {
 }
 
 func sharedDrainContinuationGroup(control beads.Bead) string {
-	group := "drain:" + control.ID
+	group := beadmeta.SharedDrainContinuationGroupPrefix + control.ID
 	if suffix := strings.TrimSpace(control.Metadata[beadmeta.DrainContinuationGroupMetadataKey]); suffix != "" {
 		group += ":" + suffix
 	}
