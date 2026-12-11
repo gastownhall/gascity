@@ -108,6 +108,12 @@ func TestProxiedNativeLaneOpensABDPROXY1ProxyThroughTheLibrary(t *testing.T) {
 	if spent := ops.spent(); len(spent) != 0 {
 		t.Errorf("a healthy proxy cost bd verbs %v", spent)
 	}
+	// P3-21: the library pin's cursor gate ran after the open, over the
+	// library's own BDPROXY1 pool, and the store reports the pair it read.
+	main, ignored := beads.PinnedSchemaCursors()
+	if got := store.Report().Cursors; got.Main != main || got.Ignored != ignored {
+		t.Fatalf("the store reports cursors %s, want the pinned pair main=%d ignored=%d read over the library pool", got, main, ignored)
+	}
 
 	for _, id := range []string{upstream, downstream} {
 		got, err := store.Get(id)

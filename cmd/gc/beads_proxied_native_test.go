@@ -1375,7 +1375,7 @@ func TestProxiedOpenRefusesAnOpenThatMovedHead(t *testing.T) {
 			t.Fatalf("the pin carries head %q, want the probe's: admission must record what it saw", pin.Head())
 		}
 
-		_, err = opener.openNativeLeaf(context.Background(), pin, false, beads.ProxiedIncidentSiteOpen)
+		_, _, err = opener.openNativeLeaf(context.Background(), pin, false, beads.ProxiedIncidentSiteOpen)
 		verdict, typed := beads.ProxiedVerdictOf(err)
 		if !typed {
 			t.Fatalf("openNativeLeaf err = %v, want a typed verdict the factory can fall back on", err)
@@ -1422,7 +1422,7 @@ func TestProxiedOpenRefusesAnOpenThatMovedHead(t *testing.T) {
 		if err != nil {
 			t.Fatalf("admit: %v", err)
 		}
-		if _, err := opener.openNativeLeaf(context.Background(), pin, false, beads.ProxiedIncidentSiteOpen); err != nil {
+		if _, _, err := opener.openNativeLeaf(context.Background(), pin, false, beads.ProxiedIncidentSiteOpen); err != nil {
 			t.Fatalf("a healthy open was refused: %v", err)
 		}
 		if n.reads != 1 || n.probes != 1 {
@@ -1438,7 +1438,7 @@ func TestProxiedOpenRefusesAnOpenThatMovedHead(t *testing.T) {
 		if n.probes != 1 {
 			t.Fatalf("the second open probed again (%d sessions); this row must exercise the memo", n.probes)
 		}
-		if _, err := opener.openNativeLeaf(context.Background(), memoized, false, beads.ProxiedIncidentSiteOpen); err != nil {
+		if _, _, err := opener.openNativeLeaf(context.Background(), memoized, false, beads.ProxiedIncidentSiteOpen); err != nil {
 			t.Fatalf("a memoized open was refused: %v", err)
 		}
 		if n.reads != 1 {
@@ -1459,7 +1459,7 @@ func TestProxiedOpenRefusesAnOpenThatMovedHead(t *testing.T) {
 		if err != nil {
 			t.Fatalf("admit: %v", err)
 		}
-		if _, err := opener.openNativeLeaf(context.Background(), pin, false, beads.ProxiedIncidentSiteOpen); err != nil {
+		if _, _, err := opener.openNativeLeaf(context.Background(), pin, false, beads.ProxiedIncidentSiteOpen); err != nil {
 			t.Fatalf("a failed belt-and-braces re-read refused an open the schema gate admitted: %v", err)
 		}
 		// Council pr2 E-S2: the check that exists to catch gc writing to bd's
@@ -1891,4 +1891,105 @@ func TestProxiedRecoverIssuesOneStopPerGeneration(t *testing.T) {
 	if got := runs(); got != 2 {
 		t.Fatalf("the provider's recover ran %d time(s) over two generations, want 2", got)
 	}
+}
+
+// TestProxiedLibraryPinIsGatedAfterTheOpen is PHASE3 P3-21 in the opener: a
+// library pin (a BDPROXY1 proxy, never probed) is held to the cursor gate
+// after the linked library's proxied arm opens it, through that handle's own
+// pool. A database off the pinned pair is refused and the leaf it opened is
+// closed; one at the pair is served, and the pin the leaf serves carries the
+// pair the read found, which is what the guard tick compares against.
+func TestProxiedLibraryPinIsGatedAfterTheOpen(t *testing.T) {
+	newLibraryOpener := func(t *testing.T, report proxyendpoint.CursorReport, database string, reads *int) (*proxiedNativeOpener, *closeCountingStorage) {
+		t.Helper()
+		f := newProxiedScopeFixture(t)
+		f.record.ControlProto = proxyendpoint.LinkedLibraryControlProto
+		body, err := json.Marshal(f.record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(proxyendpoint.PIDPath(f.root), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		leafStorage := &closeCountingStorage{}
+		opener := &proxiedNativeOpener{
+			cityPath:     t.TempDir(),
+			scopeRoot:    f.scopeRoot,
+			database:     "beads",
+			processTable: f.processTable(),
+			probe: func(context.Context, proxyendpoint.Endpoint, string) proxyendpoint.ProbeResult {
+				t.Fatal("the lane probed a BDPROXY1 data port")
+				return proxyendpoint.ProbeResult{}
+			},
+			observed:  beads.NewGenerationSet(),
+			recovered: beads.NewGenerationSet(),
+			sleep:     func(context.Context, time.Duration) error { return nil },
+			openNative: func(context.Context, string, map[string]string, ...beads.NativeDoltStoreOption) (*beads.NativeDoltStore, error) {
+				return beads.NewNativeDoltStoreOverStorageForTest(leafStorage), nil
+			},
+			leafObserve: func(context.Context, *beads.NativeDoltStore) (proxyendpoint.PostOpenReport, error) {
+				t.Fatal("a library pin carries no head, so the HEAD observation has nothing to compare")
+				return proxyendpoint.PostOpenReport{}, nil
+			},
+			libraryCursors: func(context.Context, beads.NativeStorage) (proxyendpoint.CursorReport, string, error) {
+				*reads++
+				return report, database, nil
+			},
+		}
+		return opener, leafStorage
+	}
+
+	t.Run("an ignored lane off the pinned pair is refused and the leaf closed", func(t *testing.T) {
+		pinned := newProxiedScopeFixture(t).pinnedCursors()
+		behind := proxyendpoint.Cursors{Main: pinned.Main, Ignored: pinned.Ignored - 1}
+		reads := 0
+		opener, leafStorage := newLibraryOpener(t, proxyendpoint.CursorReportForTest(behind, proxyendpoint.CursorReality{}), "beads", &reads)
+		pin, err := opener.admit(context.Background(), false)
+		if err != nil || !pin.ViaLibrary() {
+			t.Fatalf("admit = (viaLibrary=%v, %v), want a library pin", pin.ViaLibrary(), err)
+		}
+		_, _, err = opener.openNativeLeaf(context.Background(), pin, false, beads.ProxiedIncidentSiteOpen)
+		verdict, typed := beads.ProxiedVerdictOf(err)
+		if !typed || verdict.Verdict != beads.ProxiedVerdictSchemaSkew || verdict.Lane != beads.ProxiedSkewLaneIgnored {
+			t.Fatalf("openNativeLeaf = %v, want an ignored-lane schema_skew", err)
+		}
+		if reads != 1 {
+			t.Fatalf("post-open cursor reads = %d, want 1", reads)
+		}
+		if leafStorage.closed == 0 {
+			t.Fatal("the refused leaf was left open: a live pool on bd's proxy per refusal")
+		}
+	})
+
+	t.Run("a database at the pinned pair is served with the pair on its pin", func(t *testing.T) {
+		pinned := newProxiedScopeFixture(t).pinnedCursors()
+		reads := 0
+		opener, _ := newLibraryOpener(t, proxyendpoint.CursorReportForTest(pinned, proxyendpoint.CursorReality{}), "beads", &reads)
+		pin, err := opener.admit(context.Background(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		native, served, err := opener.openNativeLeaf(context.Background(), pin, false, beads.ProxiedIncidentSiteOpen)
+		if err != nil {
+			t.Fatalf("openNativeLeaf: %v", err)
+		}
+		t.Cleanup(func() { closeProxiedLeafQuietly(native) })
+		if served.Cursors() != pinned || !served.ViaLibrary() {
+			t.Fatalf("served pin cursors = %s viaLibrary=%v, want the read pair %s on the library pin", served.Cursors(), served.ViaLibrary(), pinned)
+		}
+	})
+
+	t.Run("a different database is refused", func(t *testing.T) {
+		pinned := newProxiedScopeFixture(t).pinnedCursors()
+		reads := 0
+		opener, _ := newLibraryOpener(t, proxyendpoint.CursorReportForTest(pinned, proxyendpoint.CursorReality{}), "elsewhere", &reads)
+		pin, err := opener.admit(context.Background(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = opener.openNativeLeaf(context.Background(), pin, false, beads.ProxiedIncidentSiteOpen)
+		if verdict, typed := beads.ProxiedVerdictOf(err); !typed || verdict.Verdict != beads.ProxiedVerdictNotOurs {
+			t.Fatalf("openNativeLeaf = %v, want not_ours", err)
+		}
+	})
 }

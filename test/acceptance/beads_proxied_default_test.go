@@ -1816,14 +1816,9 @@ func runProxiedNativeLaneGates(t *testing.T, bdPath, doltPath string) {
 		if payload.Proxied.Endpoint.Generation == "" {
 			t.Errorf("proxied endpoint names no generation: %+v", payload.Proxied.Endpoint)
 		}
-		switch {
-		case bdOnly:
-			// A BDPROXY1 proxy is never probed, so its pin carries no cursors:
-			// the library's own open gates the main lane (migrate consent,
-			// schema skew) until P3-21 reads both lanes through the library's
-			// pool after the open.
-			t.Logf("proxied cursors on the BDPROXY1 lane: %+v (not read before the open)", payload.Proxied.Cursors)
-		case payload.Proxied.Cursors.Main == 0:
+		// On a BDPROXY1 proxy the cursors are the ones the post-open gate read
+		// through the linked library's own pool (P3-21); elsewhere the probe's.
+		if payload.Proxied.Cursors.Main == 0 {
 			t.Errorf("proxied cursors = %+v: the cursor gate is what makes the open safe, and a zero main lane means it read nothing",
 				payload.Proxied.Cursors)
 		}
