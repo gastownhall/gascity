@@ -121,14 +121,17 @@ type startVerdict int
 
 const (
 	verdictNotAttempted startVerdict = iota // provider Start never called (prepare error, later gate, limiter)
-	verdictInconclusive                     // deferred/initializing/canceled/deadline/panic/other error/warm reuse
+	verdictInconclusive                     // deferred/initializing/canceled/deadline/panic/postponed/other error/warm reuse
 	verdictCapacity                         // runtime.IsProviderCapacity(err)
 	verdictSuccess                          // err==nil, provider Start actually called, outcome success/converged/exists
 )
 
 // classifyStartVerdict maps a start result onto its capacity verdict. Only a
 // start that actually reached the provider can prove capacity is free; a warm
-// reuse touches no endpoint and is inconclusive.
+// reuse touches no endpoint and is inconclusive. A start postponement
+// (runtime.IsStartPostponed) is the session's own refusal and says nothing
+// about the endpoint, so it is inconclusive too: it releases a probe it held
+// and never reaches the breaker or the poison valve.
 func classifyStartVerdict(r startResult) startVerdict {
 	if runtime.IsProviderCapacity(r.err) {
 		return verdictCapacity

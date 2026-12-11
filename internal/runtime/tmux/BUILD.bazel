@@ -184,6 +184,7 @@ go_test(
         "start_held_name_test.go",
         "start_ops_construction_test.go",
         "startcrash_redaction_test.go",
+        "startup_capacity_integration_test.go",
         "startup_capacity_test.go",
         "startup_oversized_nudge_test.go",
         "startup_test.go",

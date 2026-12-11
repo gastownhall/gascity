@@ -300,6 +300,11 @@ type CityRuntime struct {
 	// one-shot reconcile neither read nor write it.
 	startDeferrals *startDeferralMemo
 
+	// startPostponements paces sessions whose launch command postponed
+	// their start, built on first use by ensureStartPostponeMemo. It is
+	// process-local and survives config reload; a restart forgets it.
+	startPostponements *startPostponeMemo
+
 	// strandedAlerts raises session.stranded_claims across ticks
 	// (work_release.go); built on first use (strandedClaimAlerter).
 	strandedAlerts     *strandedClaimAlerts
@@ -3559,6 +3564,9 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.sweep_undesired_pool_sessions", phaseStart, traceSessionSnapshotFields(sessionBeads))
 	}
 	openInfos := sessionBeads.OpenInfos()
+	// Forget the postponements of sessions that are no longer open; a
+	// partial read keeps every record.
+	cr.ensureStartPostponeMemo().retain(result.SessionQueryPartial, openInfos)
 
 	// Use cr.cityName consistently — it's the authoritative runtime name.
 	cityName := cr.cityName
@@ -3614,6 +3622,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		withAssignedWorkDeferTracker(cr.adt),
 		withEndpointCapacityGuard(cr.ensureEndpointCapacityGuard()),
 		withStartDeferralMemo(cr.ensureStartDeferralMemo()),
+		withStartPostponeMemo(cr.ensureStartPostponeMemo()),
 		withOnDeathGate(cr.onDeathGate()),
 		withPrepareBudget(defaultStartPrepareBudget),
 		withReadyAssignedFlags(readyAssignedFlagsForBeads(result.ReadyAssigned, awakeAssignedWorkBeads, awakeAssignedStoreRefs)),
@@ -4074,6 +4083,16 @@ func (cr *CityRuntime) ensureStartDeferralMemo() *startDeferralMemo {
 	return cr.startDeferrals
 }
 
+// ensureStartPostponeMemo returns the city's start-postponement memo,
+// building it on first use. The main and control-dispatcher ticks share it;
+// both run on the controller loop.
+func (cr *CityRuntime) ensureStartPostponeMemo() *startPostponeMemo {
+	if cr.startPostponements == nil {
+		cr.startPostponements = newStartPostponeMemo()
+	}
+	return cr.startPostponements
+}
+
 func (cr *CityRuntime) requestAsyncStartFollowUpTick() {
 	if cr == nil {
 		return
@@ -4509,6 +4528,9 @@ func (cr *CityRuntime) controlDispatcherTick(ctx context.Context) {
 		// record of deferred pool creates. The cost is that a
 		// control-dispatcher create waiting on a start gate is not kept past
 		// its lease; it rolls back as it did before the memo.
+		// The start-postponement memo is shared: its records are per
+		// session and this run never replaces them wholesale.
+		withStartPostponeMemo(cr.ensureStartPostponeMemo()),
 		withOnDeathGate(cr.onDeathGate()),
 		withPrepareBudget(defaultStartPrepareBudget),
 		withParkedSeats(parked),

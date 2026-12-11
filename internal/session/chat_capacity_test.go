@@ -345,3 +345,53 @@ func TestAlwaysNamedFirstStartStillRetriesFresh(t *testing.T) {
 		})
 	}
 }
+
+// startPostponement is the tmux provider's exit-81 start error: the launch
+// command's own postponement, wrapping the startup death it also is.
+func startPostponement(sessName string) error {
+	return &runtime.StartPostponedError{
+		ExitCode: runtime.ExitCodeStartPostponed,
+		Err:      fmt.Errorf("%w: session %q; last pane output:\nwaiting for the workspace lease", runtime.ErrSessionDiedDuringStartup, sessName),
+	}
+}
+
+// A postponed resume, on the manager's bring-up path and on the reconciler's
+// respawn bridge, for a resumable session and a committed manual
+// conversation, is not a stale key: it launches once, keeps the resume
+// metadata, releases its route and returns the postponement itself, not
+// ErrConversationRetained.
+func TestEnsureRunning_StartPostponedSkipsFreshRetryAndKeepsKey(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		for _, runtimeOnly := range []bool{false, true} {
+			t.Run(fmt.Sprintf("manual=%t/runtimeOnly=%t", manual, runtimeOnly), func(t *testing.T) {
+				mgr, sp, store, id, sessName := seedResumableACPSession(t, startPostponement)
+				if manual {
+					setSessionMetadata(t, store, id, map[string]string{"session_origin": "manual"})
+				}
+				var err error
+				if runtimeOnly {
+					err = startRuntimeOnly(t, mgr, id, capacityTestResumeCmd, runtime.Config{WorkDir: "/tmp"})
+				} else {
+					err = mgr.Start(context.Background(), testActor(mgr, ActorOperator), id, capacityTestResumeCmd, runtime.Config{WorkDir: "/tmp"})
+				}
+				var postponed *runtime.StartPostponedError
+				if !errors.As(err, &postponed) || postponed.Error() != startPostponement(sessName).Error() || errors.Is(err, ErrConversationRetained) {
+					t.Fatalf("error = %v, want the postponement unchanged", err)
+				}
+				if got := startCallCount(sp); got != 1 {
+					t.Fatalf("Start called %d times, want 1: a postponement must not get a fresh-start relaunch", got)
+				}
+				b, getErr := store.Get(id)
+				if getErr != nil {
+					t.Fatalf("Get bead: %v", getErr)
+				}
+				if b.Metadata["session_key"] != capacityTestSessionKey || b.Metadata["started_config_hash"] != capacityTestConfigHash || b.Metadata["continuation_reset_pending"] != "" || b.Metadata[PrimedAtMetadataKey] != capacityTestPrimedAt {
+					t.Fatalf("resume metadata after the postponement: %v, want it kept", b.Metadata)
+				}
+				if !slices.Contains(sp.unrouted, sessName) {
+					t.Errorf("unrouted = %v, want the ACP route for %q released", sp.unrouted, sessName)
+				}
+			})
+		}
+	}
+}

@@ -8662,6 +8662,15 @@ func (p *capacityRefusingProvider) Start(ctx context.Context, name string, cfg r
 // the runtime to build its own.
 func newCapacityRefusingRuntime(t *testing.T, agentName, startCommand string, guard *endpointCapacityGuard) (*CityRuntime, *capacityRefusingProvider) {
 	t.Helper()
+	sp := &capacityRefusingProvider{Fake: runtime.NewFake(), refusing: true}
+	return newBrokerAgentRuntime(t, agentName, startCommand, sp, guard), sp
+}
+
+// newBrokerAgentRuntime builds a city runtime whose only agent (an always-on
+// pool of one) is served by upstream "broker" and started by sp. guard may be
+// nil, which leaves the runtime to build its own.
+func newBrokerAgentRuntime(t *testing.T, agentName, startCommand string, sp runtime.Provider, guard *endpointCapacityGuard) *CityRuntime {
+	t.Helper()
 	cityPath := t.TempDir()
 	one := 1
 	cfg := &config.City{
@@ -8674,7 +8683,6 @@ func newCapacityRefusingRuntime(t *testing.T, agentName, startCommand string, gu
 			MaxActiveSessions: &one,
 		}},
 	}
-	sp := &capacityRefusingProvider{Fake: runtime.NewFake(), refusing: true}
 	cr := &CityRuntime{
 		cityPath:      cityPath,
 		cityName:      "test-city",
@@ -8700,7 +8708,7 @@ func newCapacityRefusingRuntime(t *testing.T, agentName, startCommand string, gu
 		cityName:      "test-city",
 		cityPath:      cityPath,
 	})
-	return cr, sp
+	return cr
 }
 
 func (p *capacityRefusingProvider) startCalls() int {
