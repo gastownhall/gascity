@@ -182,3 +182,70 @@ func TestResolveDoltConnectionTargetBdOwnedRigBindingOutranksCityRuntime(t *test
 		t.Fatalf("target = %+v, want the rig's own binding db.example:4406", target)
 	}
 }
+
+// bd records the account it connected as in dolt_server_user. The target carries
+// it, so a gc connection to the scope's server is made as that account rather
+// than as root.
+func TestResolveDoltConnectionTargetReadsBdPersistedServerUser(t *testing.T) {
+	fs := fsys.OSFS{}
+	city := t.TempDir()
+	writeBdTemplateConfig(t, fs, city, "gc")
+	writeRawMetadata(t, fs, city, `{"database":"dolt","backend":"dolt","dolt_mode":"server",`+
+		`"dolt_server_host":"db.example","dolt_server_port":4406,"dolt_server_user":"cityuser","dolt_database":"hosted"}`)
+
+	target, err := ResolveDoltConnectionTarget(fs, city, city)
+	if err != nil {
+		t.Fatalf("ResolveDoltConnectionTarget(): %v", err)
+	}
+	if !target.External || target.Host != "db.example" || target.Port != "4406" {
+		t.Fatalf("target = %+v, want the external upstream db.example:4406", target)
+	}
+	if target.User != "cityuser" {
+		t.Fatalf("target user = %q, want cityuser from the persisted binding", target.User)
+	}
+}
+
+func TestResolveDoltConnectionTargetReadsBdPersistedServerUserOnSocketBinding(t *testing.T) {
+	fs := fsys.OSFS{}
+	city := t.TempDir()
+	writeBdTemplateConfig(t, fs, city, "gc")
+	writeRawMetadata(t, fs, city, `{"database":"dolt","backend":"dolt","dolt_mode":"server",`+
+		`"dolt_server_socket":"/var/run/dolt.sock","dolt_server_user":"cityuser","dolt_database":"hosted"}`)
+
+	target, err := ResolveDoltConnectionTarget(fs, city, city)
+	if err != nil {
+		t.Fatalf("ResolveDoltConnectionTarget(): %v", err)
+	}
+	if target.Socket != "/var/run/dolt.sock" || target.User != "cityuser" {
+		t.Fatalf("target = %+v, want the socket upstream as cityuser", target)
+	}
+}
+
+// A binding bd wrote without an account leaves the user empty: every consumer
+// reads that as root, which is the behavior of a scope nothing configured.
+func TestResolveDoltConnectionTargetLeavesUserEmptyWithoutPersistedServerUser(t *testing.T) {
+	fs := fsys.OSFS{}
+	city := t.TempDir()
+	writeBdTemplateConfig(t, fs, city, "gc")
+	writeRawMetadata(t, fs, city, bdExternalTCPMetadata)
+
+	target, err := ResolveDoltConnectionTarget(fs, city, city)
+	if err != nil {
+		t.Fatalf("ResolveDoltConnectionTarget(): %v", err)
+	}
+	if target.User != "" {
+		t.Fatalf("target user = %q, want empty when bd recorded none", target.User)
+	}
+}
+
+// An account alone is not a binding: it names no server, so the scope still
+// resolves as one with no persisted upstream.
+func TestPersistedServerBindingIgnoresUserWithoutEndpoint(t *testing.T) {
+	if binding, ok := persistedServerBinding([]byte(`{"dolt_server_user":"cityuser"}`)); ok {
+		t.Fatalf("persistedServerBinding() = (%+v, true), want no binding for a user alone", binding)
+	}
+	binding, ok := persistedServerBinding([]byte(`{"dolt_server_host":"db.example","dolt_server_port":4406,"dolt_server_user":" cityuser "}`))
+	if !ok || binding.DoltUser != "cityuser" {
+		t.Fatalf("persistedServerBinding() = (%+v, %v), want the user trimmed onto the binding", binding, ok)
+	}
+}

@@ -1070,12 +1070,18 @@ func bdExternalBindingTarget(fs fsys.FS, cityRoot, scopeRoot string, target Dolt
 	if err != nil {
 		return DoltConnectionTarget{}, false, err
 	}
+	// The account bd connected as when it initialized the scope. Left empty
+	// when bd recorded none, which every consumer reads as root.
+	if resolved.User == "" {
+		resolved.User = binding.DoltUser
+	}
 	return resolved, true, nil
 }
 
 // ReadPersistedServerBinding reads the server endpoint bd persisted for a
 // scope out of its metadata.json — dolt_server_host and dolt_server_port, or
-// dolt_server_socket. `bd init --server --external --server-host <h>
+// dolt_server_socket — and, when bd recorded one, the dolt_server_user it
+// connected as. `bd init --server --external --server-host <h>
 // --server-port <p>` writes them, and that is the only place the endpoint
 // lives: gc leaves a provider-owned scope's config.yaml alone, so nothing else
 // records which server the scope is bound to.
@@ -1103,18 +1109,23 @@ func persistedServerBinding(data []byte) (ConfigState, bool) {
 		Host   string `json:"dolt_server_host"`
 		Port   int    `json:"dolt_server_port"`
 		Socket string `json:"dolt_server_socket"`
+		User   string `json:"dolt_server_user"`
 	}
 	if err := json.Unmarshal(data, &meta); err != nil {
 		return ConfigState{}, false
 	}
+	// The user is not part of what makes a binding: a record naming only an
+	// account says nothing about which server it belongs to. It rides along
+	// with a binding that names one.
+	user := strings.TrimSpace(meta.User)
 	if socket := strings.TrimSpace(meta.Socket); socket != "" {
-		return ConfigState{DoltSocket: socket}, true
+		return ConfigState{DoltSocket: socket, DoltUser: user}, true
 	}
 	host := strings.TrimSpace(meta.Host)
 	if host == "" || meta.Port <= 0 {
 		return ConfigState{}, false
 	}
-	return ConfigState{DoltHost: host, DoltPort: strconv.Itoa(meta.Port)}, true
+	return ConfigState{DoltHost: host, DoltPort: strconv.Itoa(meta.Port), DoltUser: user}, true
 }
 
 // localServerTarget pins a target to a loopback server this host runs.

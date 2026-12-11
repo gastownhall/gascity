@@ -50,13 +50,19 @@ func TestNativeBdProviderInitRunsTheScriptsBdInit(t *testing.T) {
 		},
 		{
 			name:     "direct external over tcp",
-			env:      []string{"GC_BEADS_TRANSPORT=direct", "GC_BEADS_TARGET=external", "GC_DOLT_HOST=db.example", "GC_DOLT_PORT=3317"},
+			env:      []string{"GC_BEADS_TRANSPORT=direct", "GC_BEADS_TARGET=external", "GC_DOLT_HOST=db.example", "GC_DOLT_PORT=3317", "GC_DOLT_USER="},
 			database: "hq",
 			flags:    []string{"--server", "--external", "--server-host", "db.example", "--server-port", "3317"},
 		},
 		{
+			name:     "direct external over tcp with a configured user",
+			env:      []string{"GC_BEADS_TRANSPORT=direct", "GC_BEADS_TARGET=external", "GC_DOLT_HOST=db.example", "GC_DOLT_PORT=3317", "GC_DOLT_USER=cityuser"},
+			database: "hq",
+			flags:    []string{"--server", "--external", "--server-host", "db.example", "--server-port", "3317", "--server-user", "cityuser"},
+		},
+		{
 			name:     "direct external over a socket",
-			env:      []string{"GC_BEADS_TRANSPORT=direct", "GC_BEADS_TARGET=external", "GC_DOLT_HOST=db.example", "GC_DOLT_PORT=3317", "BEADS_DOLT_SERVER_SOCKET=C:\\run\\dolt.sock"},
+			env:      []string{"GC_BEADS_TRANSPORT=direct", "GC_BEADS_TARGET=external", "GC_DOLT_HOST=db.example", "GC_DOLT_PORT=3317", "GC_DOLT_USER=", "BEADS_DOLT_SERVER_SOCKET=C:\\run\\dolt.sock"},
 			database: "hq",
 			flags:    []string{"--server", "--external", "--server-socket", "C:\\run\\dolt.sock"},
 		},
