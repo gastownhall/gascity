@@ -59,6 +59,7 @@ var (
 		"codex":       {},
 		"gemini":      {},
 		"mimocode":    {},
+		"opencode":    {},
 		"pi":          {},
 		"zcode":       {},
 	}
@@ -69,6 +70,7 @@ var (
 		"gemini":      {},
 		"github_cli":  {},
 		"mimocode":    {},
+		"opencode":    {},
 		"pi":          {},
 		"zcode":       {},
 	}
@@ -97,6 +99,13 @@ var (
 			kind:        probeKindProvider,
 			probe: func(_ context.Context, homeDir string) providerProbeResult {
 				return probeAntigravity(homeDir)
+			},
+		},
+		"opencode": {
+			displayName: "OpenCode",
+			kind:        probeKindProvider,
+			probe: func(_ context.Context, homeDir string) providerProbeResult {
+				return probeOpenCode(homeDir)
 			},
 		},
 		"mimocode": {
@@ -544,6 +553,32 @@ func probeMimoCode(homeDir string) providerProbeResult {
 	return providerProbeResult{status: probeStatusConfigured}
 }
 
+// probeOpenCode recognizes OpenCode by its executable and the credential
+// store written by `opencode auth login`. OpenCode keeps that store under
+// the XDG data root, the same layout its fork mimo uses.
+func probeOpenCode(homeDir string) providerProbeResult {
+	if _, ok := findProbeBinary("opencode", homeDir); !ok {
+		return providerProbeResult{status: probeStatusNotInstalled, detail: "opencode executable not found in probe PATH"}
+	}
+
+	authPath := openCodeAuthPath(homeDir)
+	data, err := os.ReadFile(authPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return providerProbeResult{status: probeStatusNeedsAuth, detail: fmt.Sprintf("run `opencode auth login` (missing %s)", authPath)}
+		}
+		return providerProbeResult{status: probeStatusProbeError, detail: fmt.Sprintf("failed to read %s", authPath)}
+	}
+	var credentials map[string]json.RawMessage
+	if err := json.Unmarshal(data, &credentials); err != nil {
+		return providerProbeResult{status: probeStatusProbeError, detail: fmt.Sprintf("invalid JSON in %s", authPath)}
+	}
+	if len(credentials) == 0 {
+		return providerProbeResult{status: probeStatusNeedsAuth, detail: fmt.Sprintf("no credentials in %s; run `opencode auth login`", authPath)}
+	}
+	return providerProbeResult{status: probeStatusConfigured}
+}
+
 // probePi recognizes the pi coding agent by the presence of its auth
 // credential store at ~/.pi/agent/auth.json. pi writes that file on a
 // successful login, so its existence is the single configured/not-ready
@@ -651,11 +686,23 @@ func parseNodeVersion(raw string) (major, minor int, ok bool) {
 // data root: $XDG_DATA_HOME when set to an absolute path, otherwise
 // ~/.local/share.
 func mimoCodeAuthPath(homeDir string) string {
-	dataRoot := filepath.Join(homeDir, ".local", "share")
+	return filepath.Join(xdgDataRoot(homeDir), "mimocode", "auth.json")
+}
+
+// openCodeAuthPath resolves the credential store written by
+// `opencode auth login`: $XDG_DATA_HOME/opencode/auth.json when
+// XDG_DATA_HOME is an absolute path, otherwise ~/.local/share/opencode.
+func openCodeAuthPath(homeDir string) string {
+	return filepath.Join(xdgDataRoot(homeDir), "opencode", "auth.json")
+}
+
+// xdgDataRoot returns $XDG_DATA_HOME when it is set to an absolute path,
+// otherwise ~/.local/share.
+func xdgDataRoot(homeDir string) string {
 	if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" && filepath.IsAbs(xdg) {
-		dataRoot = xdg
+		return xdg
 	}
-	return filepath.Join(dataRoot, "mimocode", "auth.json")
+	return filepath.Join(homeDir, ".local", "share")
 }
 
 func probeGitHubCLI(ctx context.Context, homeDir string) providerProbeResult {
