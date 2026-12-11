@@ -3869,7 +3869,8 @@ func resolveDiscoveredSessionTemplate(bp *agentBuildParams, cfg *config.City, cf
 		resolveAgent         *config.Agent
 		sessionQualifiedName string
 	)
-	if isManualSessionInfoForAgent(info, cfgAgent) {
+	keepsOwn := keepsOwnSessionIdentity(info, cfgAgent)
+	if keepsOwn {
 		sessionQualifiedName = sessionBeadQualifiedNameInfo(bp.cityPath, cfgAgent, bp.rigs, info)
 		resolveAgent = sessionBeadConfigAgent(cfgAgent, sessionQualifiedName)
 	} else {
@@ -3891,18 +3892,20 @@ func resolveDiscoveredSessionTemplate(bp *agentBuildParams, cfg *config.City, cf
 		return TemplateParams{}, err
 	}
 	tp.ManualSession = isManualSessionInfoForAgent(info, cfgAgent)
-	if tp.ManualSession {
-		if manualAlias := strings.TrimSpace(info.Alias); manualAlias != "" {
-			// Explicit aliases from `gc session new --alias ...` are
-			// user-chosen command targets and must survive controller sync.
-			tp.Alias = manualAlias
+	tp.WorkScoped = info.WorkScoped
+	if keepsOwn {
+		if ownAlias := strings.TrimSpace(info.Alias); ownAlias != "" {
+			// Explicit aliases from `gc session new --alias ...` or an API
+			// create are user-chosen command targets and must survive
+			// controller sync.
+			tp.Alias = ownAlias
 		}
 	}
 	if isEphemeralSessionInfoForAgent(info, cfgAgent) {
-		if !tp.ManualSession || strings.TrimSpace(info.Alias) == "" {
+		if !keepsOwn || strings.TrimSpace(info.Alias) == "" {
 			tp.Alias = ""
 		}
-		if tp.ManualSession && sessionQualifiedName != "" {
+		if keepsOwn && sessionQualifiedName != "" {
 			tp.InstanceName = sessionQualifiedName
 		} else {
 			tp.InstanceName = info.SessionNameMetadata
@@ -4029,9 +4032,11 @@ func classifyOverlaySession(
 		templateDesired := desiredHasTemplate(desired, template)
 		// Pool-managed beads are controller-created capacity. A pending
 		// or creating bead that the pool pass did not select is stale
-		// capacity, not a reason to spawn a worker with an empty hook.
+		// capacity, not a reason to spawn a worker with an empty hook. A
+		// work-scoped create is not pool capacity: a client asked for it, so
+		// it starts while its pending-create lease holds.
 		controllerManagedPool := info.PoolManaged ||
-			strings.TrimSpace(info.PoolSlot) != "" || pendingCreate
+			strings.TrimSpace(info.PoolSlot) != "" || (pendingCreate && !info.WorkScoped)
 		if controllerManagedPool && isDrainedSessionInfo(info) {
 			return v
 		}
@@ -4051,7 +4056,21 @@ func classifyOverlaySession(
 			!sessionAlreadyDesired && !templateDesired && !poolPartialAlive {
 			return v
 		}
-		if !manualSession && (!creating || isStaleCreatingInfoAt(info, now)) && !templateDesired && !pendingCreate && !scaleCheckPartial {
+		// A work-scoped row is not pool capacity, so neither the template's
+		// other desired sessions nor the pool's demand read decide it. Once
+		// its pending create has started it takes the orphan path, which keeps
+		// it while it holds work or was woken within the undesired-wake grace
+		// and reclaims it after (SESSION-RECON-025). Added here, it would be
+		// desired with no wake reason and drain at once, unless it is pinned:
+		// the pin (pin_awake) is its wake reason, so the row stays desired, as
+		// a manual row does, until an unpin hands it back to the orphan path.
+		// The pin keeps the session, not its conversation, which a lost
+		// process still ends (SESSION-RECON-025).
+		takesOrphanPath := !templateDesired && !scaleCheckPartial
+		if info.WorkScoped {
+			takesOrphanPath = strings.TrimSpace(info.PinAwake) != "true"
+		}
+		if !manualSession && (!creating || isStaleCreatingInfoAt(info, now)) && !pendingCreate && takesOrphanPath {
 			return v
 		}
 	}
@@ -4843,12 +4862,13 @@ func finalizePoolRealization(bp *agentBuildParams, pr *poolRealization, desired 
 		sbInfo := item.sessionInfo
 		slot := item.slot
 		manualSession := isManualSessionInfoForAgent(sbInfo, cfgAgent)
+		keepsOwn := keepsOwnSessionIdentity(sbInfo, cfgAgent)
 		var (
 			resolveAgent      *config.Agent
 			qualifiedInstance string
 			poolSlot          int
 		)
-		if manualSession {
+		if keepsOwn {
 			qualifiedInstance = sessionBeadQualifiedNameInfo(bp.cityPath, cfgAgent, bp.rigs, sbInfo)
 			resolveAgent = sessionBeadConfigAgent(cfgAgent, qualifiedInstance)
 		} else {
@@ -4896,18 +4916,21 @@ func finalizePoolRealization(bp *agentBuildParams, pr *poolRealization, desired 
 			fmt.Fprintf(stderr, "buildDesiredState: pool %q session %s: %v (skipping)\n", qualifiedName, sbInfo.ID, err) //nolint:errcheck
 			continue
 		}
-		if manualSession {
-			tp.ManualSession = true
-			if manualAlias := strings.TrimSpace(sbInfo.Alias); manualAlias != "" {
-				tp.Alias = manualAlias
+		if keepsOwn {
+			tp.ManualSession = manualSession
+			tp.WorkScoped = sbInfo.WorkScoped
+			if ownAlias := strings.TrimSpace(sbInfo.Alias); ownAlias != "" || !manualSession {
+				// A work-scoped row's alias is the one its create chose, or none.
+				tp.Alias = ownAlias
 			}
 			if qualifiedInstance != "" {
 				tp.InstanceName = qualifiedInstance
 			} else {
 				tp.InstanceName = tp.SessionName
 			}
-			// Manual sessions are user-owned, even when they still carry legacy
-			// pool_slot metadata from before singleton normalization.
+			// Manual and work-scoped sessions keep their own identity, even
+			// when they still carry legacy pool_slot metadata from before
+			// singleton normalization.
 			tp.PoolSlot = 0
 		} else {
 			applyPoolInstanceIdentity(&tp, cfgAgent, qualifiedInstance, poolSlot, sbInfo)

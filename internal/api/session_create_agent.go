@@ -40,11 +40,19 @@ func (s *Server) agentTemplateLaunchCommand(agentCfg config.Agent, resolved *con
 	return launch.Command, nil
 }
 
-func agentSessionCreateMetadata(metadata map[string]string, identity string) map[string]string {
+// agentSessionCreateMetadata stamps an agent create's identity and origin. A
+// create on a multi-session template is work-scoped
+// (session.WorkScopedCreateMetadata): the controller keeps it ephemeral and
+// reclaims it once it holds no work, instead of reading it as a manual
+// session (SESSION-RECON-015).
+func agentSessionCreateMetadata(metadata map[string]string, identity string, agentCfg *config.Agent) map[string]string {
 	if metadata == nil {
 		metadata = make(map[string]string)
 	}
 	metadata["agent_name"] = identity
+	if agentCfg.SupportsMultipleSessions() {
+		return session.WorkScopedCreateMetadata(metadata)
+	}
 	metadata["session_origin"] = "ephemeral"
 	return metadata
 }

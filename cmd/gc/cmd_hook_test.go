@@ -2024,6 +2024,14 @@ esac
 	}{
 		// Ephemeral pool seat: the routed tier runs unconditionally (unchanged).
 		{name: "demand-created pool", origin: "ephemeral", alias: "worker-1", session: "test-city--worker-1", wantCode: 0, wantRouted: true},
+		// A work-scoped adhoc session of the same template (issue #6794): its
+		// origin stays ephemeral — the controller never reclassifies it to
+		// manual — so the origin gate admits the routed tier under the
+		// session's own adhoc alias too. Pairs with the contract test's
+		// Start-env assertion (GC_SESSION_ORIGIN=ephemeral): had the fix
+		// persisted origin=manual, this session would exit-1 here and never
+		// find work.
+		{name: "work-scoped adhoc", origin: "ephemeral", alias: "worker-adhoc-1", session: "worker-adhoc-1", wantCode: 0, wantRouted: true},
 		// Manual session whose probe target (poolDemandTarget() == "worker") is NOT
 		// its own alias: the origin gate keeps it out of another queue's generic
 		// routed demand. Self-target admit does not fire ("worker" != alias).

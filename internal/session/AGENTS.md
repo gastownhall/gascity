@@ -208,11 +208,35 @@ see `SESSION-HISTORY-EXACT-KEY`. OpenCode and ZCode still prefer a keyed hit
 model-usage paths in `internal/worker` resolve OpenCode by key only and never
 take the fallback.
 
+## Work-Scoped Sessions
+
+`work_scoped=true` (`WorkScopedMetadataKey`) is written only at create time,
+by `WorkScopedCreateMetadata` for an API agent create on a multi-session
+template. Never write, backfill or clear it in reconciliation, sync or repair:
+the marker is what tells a client's ephemeral session apart from a row created
+before it, which is still read as manual (SESSION-RECON-015). A marked row
+keeps its own identity but is not a manual session; it is reclaimed through
+the ordinary orphan path once it holds no work (SESSION-RECON-025). Keep it
+out of the overlay's desired state once its pending create has started,
+whatever else of its template is desired: a desired row with no wake reason
+drains at once, with none of the orphan path's grace or work keep. The one
+exception is a pinned row (`pin_awake`, written by `gc session pin` and the
+pin API): the pin is its wake reason, so it stays desired and is kept, and
+woken when it sleeps, until an unpin hands it back to the orphan path. A pin
+that is accepted must keep the session; never leave it to be drained. A pin
+keeps the session, not its conversation: a work-scoped row, pinned or not, is
+not a committed manual conversation (`HasStartedManualConversation`,
+`PreserveConversationOnRuntimeLoss`), so when its process is lost, legacy's
+dead-runtime corpse and pre-boot reapers close it, and the dead-runtime heal
+clears its `session_key` before a pinned row starts again
+(SESSION-RECON-025).
+
 ## Manual Close During Reconciliation
 
-A desired manual entry retains a previously discovered conversation; it is not
-a create request. If a close wins before synchronization refreshes the store,
-leave that conversation terminal instead of recreating its alias and runtime.
+A desired manual or work-scoped entry retains a previously discovered
+conversation; it is not a create request. If a close wins before
+synchronization refreshes the store, leave that conversation terminal instead
+of recreating its alias and runtime.
 
 ## Committed conversation recovery
 

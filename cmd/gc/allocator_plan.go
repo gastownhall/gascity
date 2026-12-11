@@ -542,8 +542,8 @@ func (p *decidePass) selectPoolRow(cfgAgent *config.Agent, info session.Info, sl
 	}
 	ref := desiredConfigRef{ConfigRev: p.in.ConfigRev, AgentTemplate: cfgAgent.QualifiedName()}
 	var resolveAgent *config.Agent
-	if isManualSessionInfoForAgent(info, cfgAgent) {
-		ref.ResolveKind, ref.ManualSession = resolveManual, true
+	if keepsOwnSessionIdentity(info, cfgAgent) {
+		ref.ResolveKind, ref.ManualSession = resolveManual, isManualSessionInfoForAgent(info, cfgAgent)
 		ref.QualifiedInstance = sessionBeadQualifiedNameInfo(p.in.CityPath, cfgAgent, p.cfg.Rigs, info)
 		resolveAgent = sessionBeadConfigAgent(cfgAgent, ref.QualifiedInstance)
 		ref.Alias = strings.TrimSpace(info.Alias)
@@ -835,8 +835,8 @@ func (p *decidePass) overlay() {
 		}
 		ref := desiredConfigRef{ConfigRev: p.in.ConfigRev, AgentTemplate: v.agent.QualifiedName()}
 		var resolveAgent *config.Agent
-		if isManualSessionInfoForAgent(info, v.agent) {
-			ref.ResolveKind, ref.ManualSession = resolveManual, true
+		if keepsOwnSessionIdentity(info, v.agent) {
+			ref.ResolveKind, ref.ManualSession = resolveManual, isManualSessionInfoForAgent(info, v.agent)
 			ref.QualifiedInstance = sessionBeadQualifiedNameInfo(p.in.CityPath, v.agent, p.cfg.Rigs, info)
 			resolveAgent = sessionBeadConfigAgent(v.agent, ref.QualifiedInstance)
 			ref.Alias = strings.TrimSpace(info.Alias)

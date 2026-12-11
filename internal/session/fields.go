@@ -476,6 +476,9 @@ var registry = slices.Concat([]Field{
 	same(ClassAssignmentIdentity, false, sites(op("cmd/gc/cmd_session.go", "cmdSessionNew"), op(srcManager, "Manager.stampConfiguredNamedSession")), NamedSessionMetadataKey),
 	same(ClassAssignmentIdentity, false, sites(legacy(srcPoolNames, "createPoolSessionBeadWithIdentifiers")), "agent_name"),
 	same(ClassLaunchConfig, false, sites(opCreate), "session_name_explicit"),
+	// Stamped at create only (an API agent create on a multi-session
+	// template); nothing writes it after, so no row is ever backfilled.
+	same(ClassAssignmentIdentity, false, sites(op("internal/session/work_scoped.go", "WorkScopedCreateMetadata")), WorkScopedMetadataKey),
 	same(ClassLaunchConfig, false, sites(legacyCreate, opCreate), "command"),
 	same(ClassAssignmentIdentity, false, sites(legacyCreate), "session_origin", "dependency_only"),
 	same(ClassLaunchConfig, false, sites(legacyCreate), "resume_flag", "resume_style", "resume_command", "session_id_flag", "wake_mode",

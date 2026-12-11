@@ -2134,11 +2134,11 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 				openBeads = upsertOpenSessionBead(openBeads, indexBySessionName, recovered)
 			}
 		}
-		if !exists && tp.ManualSession {
-			// Manual entries retain sessions discovered during planning; they
-			// are not create requests. A close can win before this fresh store
-			// read. Never replace that terminal conversation with a new bead
-			// carrying its old alias and runtime name.
+		if !exists && (tp.ManualSession || tp.WorkScoped) {
+			// Manual and work-scoped entries retain sessions discovered during
+			// planning; they are not create requests. A close can win before
+			// this fresh store read. Never replace that terminal conversation
+			// with a new bead carrying its old alias and runtime name.
 			continue
 		}
 		if !exists && tp.NamedCanonicalOnly {
@@ -2363,7 +2363,9 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 		if b.Metadata["session_origin"] != origin {
 			queueMeta("session_origin", origin)
 		}
-		if isManagedPool && b.Metadata[poolManagedMetadataKey] != boolMetadata(true) {
+		// A work-scoped row is ephemeral but never a pool seat.
+		if isManagedPool && b.Metadata[poolManagedMetadataKey] != boolMetadata(true) &&
+			strings.TrimSpace(b.Metadata[session.WorkScopedMetadataKey]) != boolMetadata(true) {
 			queueMeta(poolManagedMetadataKey, boolMetadata(true))
 		}
 		if isConfiguredNamed {
@@ -2384,7 +2386,10 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 		// Configured named sessions never carry a pool slot (cleared above).
 		// Backfilling here would re-derive one from a numeric name suffix
 		// (deputy-2 -> 2) and flap the bead against that clear every tick.
-		if !isConfiguredNamed && b.Metadata["pool_slot"] == "" {
+		// A work-scoped row keeps no slot either: its adhoc identity, or a
+		// client alias with a numeric suffix, is not a pool seat.
+		if !isConfiguredNamed && b.Metadata["pool_slot"] == "" &&
+			strings.TrimSpace(b.Metadata[session.WorkScopedMetadataKey]) != boolMetadata(true) {
 			queuePoolSlotMeta := queueMeta
 			if needsAliasSync && isManagedPool && isPoolInstance {
 				queuePoolSlotMeta = queueAliasGuardedMeta
@@ -2920,6 +2925,10 @@ func syncDesiredPoolSlots(
 			bead := openBeads[idx]
 			tp := desiredState[sn]
 			if tp.Alias != "" && bead.Metadata["alias"] != tp.Alias {
+				continue
+			}
+			// A work-scoped row is no pool seat: it takes no slot.
+			if strings.TrimSpace(bead.Metadata[session.WorkScopedMetadataKey]) == boolMetadata(true) {
 				continue
 			}
 			if tp.PoolSlot > 0 && usedSlots[tp.PoolSlot] == "" {

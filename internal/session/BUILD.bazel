@@ -93,6 +93,7 @@ go_library(
         "wait_store.go",
         "waits.go",
         "work_cells.go",
+        "work_scoped.go",
         "worker_dir.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/session",
@@ -286,6 +287,7 @@ go_test(
         "wedge_repro_test.go",
         "work_cells_resident_test.go",
         "work_cells_test.go",
+        "work_scoped_test.go",
         "worker_dir_test.go",
     ],
     data = glob(

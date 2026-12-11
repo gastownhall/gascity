@@ -72,11 +72,11 @@ type SessionGetInput struct {
 
 // sessionCreateBody is the request body for POST /v0/sessions.
 type sessionCreateBody struct {
-	Kind              string            `json:"kind,omitempty" doc:"Session target kind: agent or provider."`
+	Kind              string            `json:"kind,omitempty" doc:"Session target kind: agent or provider. A provider session is a manual chat that runs until a client closes it. An agent session is work-scoped on every agent except a single-session one (max_active_sessions = 1 with no namepool): the controller reclaims it once it holds no work, unless it is pinned (see the operation description)."`
 	Name              string            `json:"name,omitempty" doc:"Agent or provider name."`
 	Alias             string            `json:"alias,omitempty" doc:"Optional session alias."`
 	LegacySessionName *string           `json:"session_name,omitempty" doc:"Deprecated: use alias."`
-	Message           string            `json:"message,omitempty" doc:"Initial message to send to the session."`
+	Message           string            `json:"message,omitempty" doc:"Initial message to send to the session. It is not work: it does not keep a work-scoped agent session from being reclaimed."`
 	Async             bool              `json:"async,omitempty" doc:"Create session asynchronously (agent only)."`
 	Options           map[string]string `json:"options,omitempty" doc:"Provider/agent option overrides."`
 	ProjectID         string            `json:"project_id,omitempty" doc:"Opaque project context identifier."`
