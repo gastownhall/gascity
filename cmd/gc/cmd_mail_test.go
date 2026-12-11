@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -5887,4 +5888,122 @@ func TestMailInboxCommandNamesAndSanitizesMailbox(t *testing.T) {
 	if !strings.Contains(block, "gc mail inbox evilHIJACK") {
 		t.Fatalf("sanitized mailbox did not render into the footer:\n%s", block)
 	}
+}
+
+// mailInjectFooterMailbox extracts the mailbox an injected mail footer names.
+func mailInjectFooterMailbox(t *testing.T, out string) string {
+	t.Helper()
+	m := regexp.MustCompile(`gc mail inbox ([^']+)'`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("inject output names no gc mail inbox mailbox:\n%s", out)
+	}
+	return m[1]
+}
+
+// TestMailInjectFooterMailboxRoundTripsFromBareShell covers the acceptance
+// round trip of gastownhall/gascity#9059: the mailbox an injected footer names
+// must be listable by `gc mail inbox <mailbox>` from a bare shell — one with
+// GC_SESSION_ID, GC_ALIAS and GC_AGENT all unset, as an agent's Bash tool is —
+// and must list exactly the unread message IDs the injection counted. The
+// named mailbox is the session's alias when it has one, and its bead id when
+// it does not.
+func TestMailInjectFooterMailboxRoundTripsFromBareShell(t *testing.T) {
+	// injectIDs returns the message IDs the injection counted and listed.
+	injectIDs := func(t *testing.T, out string) []string {
+		t.Helper()
+		if !strings.Contains(out, "You have 1 unread message(s).") {
+			t.Fatalf("inject output did not count exactly one unread message:\n%s", out)
+		}
+		ids := regexp.MustCompile(`(?m)^- ([^ ]+) from `).FindAllStringSubmatch(out, -1)
+		if len(ids) != 1 {
+			t.Fatalf("inject output did not list exactly one message:\n%s", out)
+		}
+		return []string{ids[0][1]}
+	}
+	// listFromBareShell runs `gc mail inbox <mailbox>` with every identity
+	// environment variable unset, as the agent's tool shell would.
+	listFromBareShell := func(t *testing.T, mailbox string) []string {
+		t.Helper()
+		t.Setenv("GC_SESSION_ID", "")
+		t.Setenv("GC_ALIAS", "")
+		t.Setenv("GC_AGENT", "")
+		resetHookBudgetProcessState(t)
+		var stdout, stderr bytes.Buffer
+		if code := cmdMailInboxWithJSON([]string{mailbox}, true, &stdout, &stderr); code != 0 {
+			t.Fatalf("gc mail inbox %s = %d; stderr=%s stdout=%s", mailbox, code, stderr.String(), stdout.String())
+		}
+		var res mailInboxJSONResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("decode inbox JSON: %v\n%s", err, stdout.String())
+		}
+		got := make([]string, 0, len(res.Messages))
+		for _, m := range res.Messages {
+			got = append(got, m.ID)
+		}
+		return got
+	}
+
+	t.Run("session with alias names the alias", func(t *testing.T) {
+		f := newHookBudgetFixture(t)
+		f.sendMail(t, "round trip please")
+
+		var stdout, stderr bytes.Buffer
+		if code := cmdMailCheckWithFormat(nil, true, "", &stdout, &stderr); code != 0 {
+			t.Fatalf("mail check --inject = %d; stderr=%s", code, stderr.String())
+		}
+		mailbox := mailInjectFooterMailbox(t, stdout.String())
+		if mailbox != hookBudgetIdentity {
+			t.Fatalf("footer mailbox = %q, want the session alias %q", mailbox, hookBudgetIdentity)
+		}
+		want := injectIDs(t, stdout.String())
+		if got := listFromBareShell(t, mailbox); !slices.Equal(got, want) {
+			t.Fatalf("bare-shell gc mail inbox %s listed %v, want the injected %v", mailbox, got, want)
+		}
+	})
+
+	t.Run("session without alias names its bead id", func(t *testing.T) {
+		f := newHookBudgetFixture(t)
+		store, err := openCityStoreAt(f.cityDir)
+		if err != nil {
+			t.Fatalf("openCityStoreAt: %v", err)
+		}
+		pool, err := store.Create(beads.Bead{
+			Type:   session.BeadType,
+			Labels: []string{session.LabelSession},
+			Metadata: map[string]string{
+				"agent_name":   "pool-1",
+				"session_name": "runtime-pool-1",
+				"state":        "active",
+				"template":     "pool",
+			},
+		})
+		if err != nil {
+			t.Fatalf("create pool session: %v", err)
+		}
+		resetHookBudgetProcessState(t)
+		t.Setenv("GC_SESSION_ID", pool.ID)
+		t.Setenv("GC_ALIAS", "")
+		t.Setenv("GC_AGENT", "")
+		mp, code := openCityMailProvider(io.Discard, "test seed")
+		if mp == nil {
+			t.Fatalf("openCityMailProvider returned nil (code=%d)", code)
+		}
+		if _, err := mp.Send("human", pool.ID, "for the pool slot", "please continue"); err != nil {
+			t.Fatalf("seed Send: %v", err)
+		}
+		resetHookBudgetProcessState(t)
+
+		var stdout, stderr bytes.Buffer
+		if code := cmdMailCheckWithFormat(nil, true, "", &stdout, &stderr); code != 0 {
+			t.Fatalf("mail check --inject = %d; stderr=%s", code, stderr.String())
+		}
+		mailbox := mailInjectFooterMailbox(t, stdout.String())
+		if mailbox != pool.ID {
+			t.Fatalf("footer mailbox = %q, want the session bead id %q", mailbox, pool.ID)
+		}
+		want := injectIDs(t, stdout.String())
+		if got := listFromBareShell(t, mailbox); !slices.Equal(got, want) {
+			t.Fatalf("bare-shell gc mail inbox %s listed %v, want the injected %v", mailbox, got, want)
+		}
+	})
 }
