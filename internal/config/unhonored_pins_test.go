@@ -116,9 +116,9 @@ func TestOpenModelPinIsHonoredForEveryProvider(t *testing.T) {
 }
 
 // TestOpenEffortPinIsHonoredForEveryProvider is the effort half. "max" is a
-// canonical tier that claude's own defaults use, and pinning it on codex used
-// to be dropped on the floor because that enum stopped at xhigh — the value
-// looks blessed and was not portable (ga-fyh addendum).
+// canonical tier, and pinning it on codex used to be dropped on the floor
+// because that enum stopped at xhigh — the value looks blessed and was not
+// portable (ga-fyh addendum).
 func TestOpenEffortPinIsHonoredForEveryProvider(t *testing.T) {
 	for name, spec := range BuiltinProviders() {
 		opt := findOption(spec.OptionsSchema, "effort")
@@ -278,8 +278,8 @@ func TestBuiltinTemplatesUseConfigPlaceholder(t *testing.T) {
 }
 
 // TestCodexMaxEffortPinIsHonored is the concrete addendum case: codex's enum
-// stopped at xhigh, so effort = "max" — a tier claude's own OptionDefaults
-// use — was silently discarded on a codex agent.
+// stopped at xhigh, so effort = "max" — a canonical tier — was silently
+// discarded on a codex agent.
 func TestCodexMaxEffortPinIsHonored(t *testing.T) {
 	codex := BuiltinProviders()["codex"]
 	rp := &ResolvedProvider{

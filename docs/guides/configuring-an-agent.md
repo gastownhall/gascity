@@ -116,9 +116,9 @@ keeps the model selection portable and the flags server-side.
 `effort` is an options-schema key like `model`. Its tiers are
 `low · medium · high · xhigh · max`, and the harness renders the matching flag
 (for `claude`, `--effort <tier>`). The builtin `claude` harness defaults to
-`permission_mode = "unrestricted"` (`--dangerously-skip-permissions`) and
-`effort = "max"` (`--effort max`), so set `effort` explicitly when you want
-cheaper, faster turns. Three places set it:
+`permission_mode = "unrestricted"` (`--dangerously-skip-permissions`); effort
+has no default, so it runs on your own Claude Code settings unless you set
+`effort` (or `effort = ""` to suppress the flag entirely). Three places set it:
 
 ```toml
 # city.toml — every agent on the claude harness

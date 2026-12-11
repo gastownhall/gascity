@@ -255,7 +255,10 @@ var builtinProviderSpecs = map[string]BuiltinProviderSpec{
 		UpstreamAuthTokenEnv: "ANTHROPIC_AUTH_TOKEN",
 		OptionDefaults: map[string]string{
 			"permission_mode": "unrestricted",
-			"effort":          "max",
+			// No effort default: unless the city, agent or session chooses
+			// one, claude runs on the user's own settings. A hard "max" here
+			// overrode every user's configured effort and put unattended
+			// pool/dog workers on maximum reasoning (same rule as codex).
 		},
 		PromptMode:             "arg",
 		ReadyDelayMs:           10000,
