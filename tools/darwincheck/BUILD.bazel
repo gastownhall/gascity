@@ -351,6 +351,8 @@ go_darwin_check_test(
         "//internal/runtime/tmux:tmux_test",
         "//internal/runtime:runtime",
         "//internal/runtime:runtime_test",
+        "//internal/scaffold:scaffold",
+        "//internal/scaffold:scaffold_test",
         "//internal/sdnotify:sdnotify",
         "//internal/sdnotify:sdnotify_test",
         "//internal/searchpath:searchpath",
