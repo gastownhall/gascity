@@ -28,66 +28,125 @@ const (
 	pinnedKeyFile  = "identity.key"
 )
 
-// writePrivateFile publishes data at path atomically with mode 0600: a
-// temporary file in the same directory is written, synced and renamed.
-func writePrivateFile(path string, data []byte) error {
-	dir := filepath.Dir(path)
+// writeTempPrivate writes data to a synced 0600 temporary file in dir and
+// returns its name; the caller publishes or removes it.
+func writeTempPrivate(dir string, data []byte) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("creating %s: %w", dir, err)
+		return "", fmt.Errorf("creating %s: %w", dir, err)
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
-		return fmt.Errorf("creating temporary file in %s: %w", dir, err)
+		return "", fmt.Errorf("creating temporary file in %s: %w", dir, err)
 	}
-	cleanup := func() { _ = os.Remove(tmp.Name()) }
-	if _, err := tmp.Write(data); err != nil {
+	fail := func(step string, err error) (string, error) {
 		_ = tmp.Close()
-		cleanup()
-		return fmt.Errorf("writing %s: %w", filepath.Base(path), err)
+		_ = os.Remove(tmp.Name())
+		return "", fmt.Errorf("%s temporary file in %s: %w", step, dir, err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return fail("writing", err)
 	}
 	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return fmt.Errorf("securing %s: %w", filepath.Base(path), err)
+		return fail("securing", err)
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return fmt.Errorf("syncing %s: %w", filepath.Base(path), err)
+		return fail("syncing", err)
 	}
 	if err := tmp.Close(); err != nil {
-		cleanup()
-		return fmt.Errorf("closing %s: %w", filepath.Base(path), err)
+		_ = os.Remove(tmp.Name())
+		return "", fmt.Errorf("closing temporary file in %s: %w", dir, err)
 	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
-		cleanup()
-		return fmt.Errorf("publishing %s: %w", filepath.Base(path), err)
+	return tmp.Name(), nil
+}
+
+// syncDir flushes a directory entry change to disk.
+func syncDir(dir string) error {
+	handle, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("opening %s: %w", dir, err)
+	}
+	defer func() { _ = handle.Close() }()
+	if err := handle.Sync(); err != nil {
+		return fmt.Errorf("syncing %s: %w", dir, err)
 	}
 	return nil
 }
 
-// loadOrCreateMasterKey reads the hub's 32-byte master key from path, or
-// creates it atomically with 0600 inside a 0700 directory. An existing file of
-// any other length is an error and is never replaced.
-func loadOrCreateMasterKey(path string) ([]byte, error) {
+// writePrivateFile publishes data at path atomically with mode 0600: a
+// temporary file in the same directory is written, synced and renamed, and
+// the directory is synced.
+func writePrivateFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := writeTempPrivate(dir, data)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("publishing %s: %w", filepath.Base(path), err)
+	}
+	return syncDir(dir)
+}
+
+// createPrivateFile publishes data at path only if nothing is there: the
+// complete file is linked into place, so a concurrent creator either wins
+// whole or gets fs.ErrExist, and a reader never sees a partial file.
+func createPrivateFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := writeTempPrivate(dir, data)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp) }()
+	if err := os.Link(tmp, path); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return fs.ErrExist
+		}
+		return fmt.Errorf("publishing %s: %w", filepath.Base(path), err)
+	}
+	return syncDir(dir)
+}
+
+// readMasterKey reads and checks the master key file at path.
+func readMasterKey(path string) ([]byte, error) {
 	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) != masterKeyLength {
+		return nil, fmt.Errorf("master key file %s has %d bytes, want %d", filepath.Base(path), len(data), masterKeyLength)
+	}
+	return data, nil
+}
+
+// loadOrCreateMasterKey reads the hub's 32-byte master key from path, or
+// creates it atomically with 0600 inside a 0700 directory. Concurrent callers
+// converge on the one key that was linked first. An existing file of any other
+// length is an error and is never replaced.
+func loadOrCreateMasterKey(path string) ([]byte, error) {
+	key, err := readMasterKey(path)
 	switch {
 	case err == nil:
-		if len(data) != masterKeyLength {
-			return nil, fmt.Errorf("master key file %s has %d bytes, want %d", filepath.Base(path), len(data), masterKeyLength)
-		}
-		return data, nil
+		return key, nil
 	case !errors.Is(err, fs.ErrNotExist):
 		return nil, fmt.Errorf("reading master key %s: %w", filepath.Base(path), err)
 	}
-	key := make([]byte, masterKeyLength)
+	key = make([]byte, masterKeyLength)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
 		return nil, fmt.Errorf("generating master key: %w", err)
 	}
-	if err := writePrivateFile(path, key); err != nil {
+	switch err := createPrivateFile(path, key); {
+	case err == nil:
+		return key, nil
+	case errors.Is(err, fs.ErrExist):
+		winner, err := readMasterKey(path)
+		if err != nil {
+			return nil, fmt.Errorf("reading master key %s: %w", filepath.Base(path), err)
+		}
+		return winner, nil
+	default:
 		return nil, fmt.Errorf("creating master key: %w", err)
 	}
-	return key, nil
 }
 
 // loadTLSIdentity returns the hub's TLS identity. Pinned mode persists a

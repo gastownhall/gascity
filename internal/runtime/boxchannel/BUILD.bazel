@@ -20,7 +20,6 @@ go_library(
         "metrics.go",
         "path.go",
         "preauth.go",
-        "red_stubs.go",
         "registry.go",
         "settings.go",
         "supervisor.go",

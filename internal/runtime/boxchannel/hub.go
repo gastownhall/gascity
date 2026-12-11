@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -11,18 +12,15 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// defaultHelloCap bounds an unauthenticated message when the hub has no
-// pre-authentication budget.
-const defaultHelloCap = 64 << 10
-
 // protocolRequestID identifies the hub's one protocol request on a
 // connection. Exec requests count from 1, so 0 is never reused.
 const protocolRequestID = 0
 
 // hub is the websocket endpoint the boxes dial. It authenticates each
 // connection, registers it, negotiates the protocol and routes the box's
-// answers to the session's dispatcher. Everything except auth is optional so
-// the handshake can be exercised alone.
+// answers to the session's dispatcher. The registry and dispatcher are
+// optional so the handshake can be exercised alone; the authentication hooks,
+// the pre-authentication budget and liveness are not (see validate).
 type hub struct {
 	// auth is the per-connection state machine template; each connection gets
 	// its own copy with the exporter of its TLS session.
@@ -33,15 +31,45 @@ type hub struct {
 	dispatcher func(session string) *dispatcher
 	preauth    *preAuthBudget
 
-	// pingInterval and missedPings enable hub-side liveness when positive.
+	// pingInterval and missedPings configure hub-side liveness; both must be
+	// positive.
 	pingInterval time.Duration
 	missedPings  int
 }
 
-// ServeHTTP upgrades a TLS request to the box websocket and serves it.
+// validate reports why h cannot safely serve: there is no authentication-off,
+// unbounded or liveness-off mode, so every requirement below is mandatory.
+func (h *hub) validate() error {
+	if h.preauth == nil {
+		return errors.New("hub needs a pre-authentication budget")
+	}
+	if err := h.preauth.validate(); err != nil {
+		return err
+	}
+	if h.pingInterval <= 0 || h.missedPings <= 0 {
+		return errors.New("hub needs a positive ping interval and missed-ping limit")
+	}
+	return h.auth.validate()
+}
+
+// newHub returns h when it can serve, and an error naming what is missing
+// otherwise.
+func newHub(h hub) (*hub, error) {
+	if err := h.validate(); err != nil {
+		return nil, fmt.Errorf("configuring hub: %w", err)
+	}
+	return &h, nil
+}
+
+// ServeHTTP upgrades a TLS request to the box websocket and serves it. A hub
+// that fails validate refuses every request before the upgrade.
 func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.TLS == nil || !r.TLS.HandshakeComplete || r.TLS.Version != tls.VersionTLS13 {
 		http.Error(w, "TLS 1.3 required", http.StatusUpgradeRequired)
+		return
+	}
+	if err := h.validate(); err != nil {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	exporter, err := r.TLS.ExportKeyingMaterial(exporterLabel, nil, exporterLength)
@@ -50,19 +78,13 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unavailable", http.StatusInternalServerError)
 		return
 	}
-	var slot uint64
-	if h.preauth != nil {
-		if slot, err = h.preauth.admit(); err != nil {
-			http.Error(w, "too many connections", http.StatusServiceUnavailable)
-			return
-		}
+	slot, err := h.preauth.admit()
+	if err != nil {
+		http.Error(w, "too many connections", http.StatusServiceUnavailable)
+		return
 	}
 	var releaseOnce sync.Once
-	release := func() {
-		if h.preauth != nil {
-			releaseOnce.Do(func() { h.preauth.release(slot) })
-		}
-	}
+	release := func() { releaseOnce.Do(func() { h.preauth.release(slot) }) }
 	defer release()
 
 	upgrader := websocket.Upgrader{Subprotocols: []string{subprotocol}}
@@ -91,6 +113,7 @@ type hubConnection struct {
 	writer     *frameWriter
 	registered *registeredConnection
 	calls      *dispatcher
+	generation uint64 // the dispatcher generation this connection owns
 	pumps      sync.WaitGroup
 }
 
@@ -134,23 +157,19 @@ func (c *hubConnection) serve(release func()) {
 // generic close code on any error.
 func (c *hubConnection) authenticate(release func()) error {
 	budget := c.hub.preauth
-	helloCap := defaultHelloCap
-	if budget != nil {
-		helloCap = budget.helloCap
-		if err := c.conn.SetReadDeadline(budget.clock.Now().Add(budget.deadline)); err != nil {
-			return c.auth.fail(failureClassMalformed)
-		}
+	if err := c.conn.SetReadDeadline(budget.clock.Now().Add(budget.deadline)); err != nil {
+		return c.auth.fail(failureClassTransport)
 	}
-	c.conn.SetReadLimit(int64(helloCap))
+	c.conn.SetReadLimit(int64(budget.helloCap))
 	c.auth.register = c.registerWith(c.auth.register)
 	for c.auth.stage != stageAuthenticated {
 		kind, wire, err := c.conn.ReadMessage()
 		if err != nil {
-			return c.auth.fail(failureClassMalformed)
+			return c.auth.fail(readFailureClass(err))
 		}
-		if budget != nil && c.auth.stage == stageHello {
+		if c.auth.stage == stageHello {
 			if err := budget.checkHello(c.slot, len(wire)); err != nil {
-				return c.auth.fail(failureClassMalformed)
+				return c.auth.fail(readFailureClass(err))
 			}
 		}
 		if kind != websocket.TextMessage {
@@ -210,7 +229,7 @@ func (c *hubConnection) registerWith(inner func(hello) error) func(hello) error 
 			}
 		}
 		if c.calls != nil {
-			c.calls.connected(c.send)
+			c.generation = c.calls.connected(c.send)
 		}
 		return c.send(controlFrame{Request: &request{ID: protocolRequestID, Op: "protocol"}})
 	}
@@ -229,18 +248,16 @@ func (c *hubConnection) unregister() {
 
 // serveFrames reads the authenticated connection until it ends.
 func (c *hubConnection) serveFrames() {
-	if c.hub.pingInterval > 0 && c.hub.missedPings > 0 {
-		state := newLiveness(c.hub.pingInterval, c.hub.missedPings)
-		c.conn.SetPongHandler(func(string) error {
-			state.alive()
-			return nil
-		})
-		c.pumps.Add(1)
-		go func() {
-			defer c.pumps.Done()
-			keepAlive(c.ctx, c.conn, state, c.hub.pingInterval, func() { _ = c.conn.Close() })
-		}()
-	}
+	state := newLiveness(c.hub.pingInterval, c.hub.missedPings)
+	c.conn.SetPongHandler(func(string) error {
+		state.alive()
+		return nil
+	})
+	c.pumps.Add(1)
+	go func() {
+		defer c.pumps.Done()
+		keepAlive(c.ctx, c.conn, state, c.hub.pingInterval, func() { _ = c.conn.Close() })
+	}()
 	for {
 		kind, wire, err := c.conn.ReadMessage()
 		if err != nil {
@@ -281,17 +298,17 @@ func (c *hubConnection) route(frame controlFrame) bool {
 				return false
 			}
 			if c.calls != nil {
-				c.calls.setCapabilities(declaration.Capabilities)
+				c.calls.setCapabilitiesOn(c.generation, declaration.Capabilities)
 			}
 			return true
 		}
 		if c.calls != nil {
-			c.calls.complete(*frame.Response)
+			c.calls.completeOn(c.generation, *frame.Response)
 		}
 		return true
 	case frame.Failure != nil:
 		if c.calls != nil {
-			c.calls.fail(*frame.Failure)
+			c.calls.failOn(c.generation, *frame.Failure)
 		}
 		return true
 	}

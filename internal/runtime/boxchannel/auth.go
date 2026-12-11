@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+
+	"github.com/gorilla/websocket"
 )
 
 const (
@@ -23,6 +26,11 @@ const (
 	failureClassRegister  = "register_failed"
 	failureClassEntropy   = "entropy_failure"
 	failureClassExporter  = "exporter_unavailable"
+
+	// Read failures before authentication, by cause.
+	failureClassOversize  = "hello_too_large"
+	failureClassTimeout   = "handshake_timeout"
+	failureClassTransport = "read_failed"
 )
 
 // authFailure is a redacted refusal: the close code the peer sees and a
@@ -62,11 +70,45 @@ type authSession struct {
 	nonceH []byte
 }
 
+// validate reports the first hook or key the handshake cannot run without.
+func (s *authSession) validate() error {
+	switch {
+	case s.metrics == nil:
+		return errors.New("authentication needs metrics")
+	case len(s.master) == 0:
+		return errors.New("authentication needs a master key")
+	case s.nonce == nil:
+		return errors.New("authentication needs a nonce source")
+	case s.synced == nil:
+		return errors.New("authentication needs a pod cache sync check")
+	case s.verify == nil:
+		return errors.New("authentication needs a pod verifier")
+	case s.register == nil:
+		return errors.New("authentication needs a registration hook")
+	case s.onData == nil:
+		return errors.New("authentication needs a data hook")
+	}
+	return nil
+}
+
 func (s *authSession) fail(class string) error {
 	s.stage = stageFailed
 	s.key, s.nonceH = nil, nil
 	s.metrics.addAuthFailure(class)
 	return &authFailure{closeCode: authCloseCode, class: class}
+}
+
+// readFailureClass names why a pre-authentication read ended, so an attacker's
+// oversize or stalled connection is not counted as a malformed hello.
+func readFailureClass(err error) string {
+	var network net.Error
+	switch {
+	case errors.Is(err, websocket.ErrReadLimit), errors.Is(err, errHelloTooLarge):
+		return failureClassOversize
+	case errors.Is(err, errHandshakeDeadline), errors.As(err, &network) && network.Timeout():
+		return failureClassTimeout
+	}
+	return failureClassTransport
 }
 
 // canonicalLaunchID reports whether id is 32 lowercase hex characters.
@@ -98,6 +140,9 @@ func (s *authSession) acceptHello(ctx context.Context, message hello) (hubProof,
 	}
 	if s.synced == nil || !s.synced() {
 		return hubProof{}, s.fail(failureClassUnsynced)
+	}
+	if s.verify == nil {
+		return hubProof{}, s.fail(failureClassVerifier)
 	}
 	ok, err := s.verify(ctx, message.PodName, message.PodUID, message.LaunchID)
 	if err != nil {
@@ -147,6 +192,9 @@ func (s *authSession) acceptProof(message boxProof) error {
 func (s *authSession) receiveData(frame controlFrame) error {
 	if s.stage != stageAuthenticated {
 		return errors.New("data frame before authentication")
+	}
+	if s.onData == nil {
+		return errors.New("no data hook to receive the frame")
 	}
 	s.onData(frame)
 	return nil

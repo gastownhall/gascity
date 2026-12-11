@@ -113,7 +113,11 @@ func serveBoxConnection(ctx context.Context, options boxLoopOptions, message hel
 	if err := authenticateToHub(conn, options.key, message, exporter); err != nil {
 		return false, err
 	}
-	return true, serveBoxFrames(ctx, conn, options)
+	// The hub acknowledges an accepted proof by speaking first (its protocol
+	// request), so only then does the connection count as authenticated and
+	// reset the reconnect backoff.
+	err = serveBoxFrames(ctx, conn, options, func() { authenticated = true })
+	return authenticated, err
 }
 
 // boxExporter derives the TLS exporter value that binds the proofs to this
@@ -189,8 +193,9 @@ func readControlFrame(conn *websocket.Conn) (controlFrame, error) {
 
 // serveBoxFrames answers the hub's requests on an authenticated connection
 // until it ends. Operations run concurrently up to the box's own cap, and are
-// canceled and reaped when the connection ends.
-func serveBoxFrames(ctx context.Context, conn *websocket.Conn, options boxLoopOptions) error {
+// canceled and reaped when the connection ends. acknowledged runs once, when
+// the first valid hub frame arrives.
+func serveBoxFrames(ctx context.Context, conn *websocket.Conn, options boxLoopOptions, acknowledged func()) error {
 	connCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	defer func() {
@@ -237,6 +242,10 @@ func serveBoxFrames(ctx context.Context, conn *websocket.Conn, options boxLoopOp
 		if err != nil {
 			closeWith(conn, closeProtocolError)
 			return fmt.Errorf("decoding hub frame: %w", err)
+		}
+		if acknowledged != nil {
+			acknowledged()
+			acknowledged = nil
 		}
 		options.metrics.addFrame(frameKind(frame))
 		switch {

@@ -190,86 +190,119 @@ func decodeControl(data []byte) (controlFrame, error) {
 	if len(data) > maxControlBytes {
 		return controlFrame{}, fmt.Errorf("decoding control frame: %d bytes exceed the %d byte limit", len(data), maxControlBytes)
 	}
-	var keys map[string]json.RawMessage
+	var keys frameKeys
 	if err := strictUnmarshal(data, &keys); err != nil {
 		return controlFrame{}, fmt.Errorf("decoding control frame: %w", err)
 	}
-	has := func(names ...string) bool {
-		for _, name := range names {
-			if _, ok := keys[name]; ok {
-				return true
-			}
-		}
-		return false
-	}
 	switch {
-	case has("op"):
-		var w wireRequest
-		if err := strictUnmarshalFields(data, &w); err != nil {
-			return controlFrame{}, fmt.Errorf("decoding request frame: %w", err)
-		}
-		if !has("id") || !has("args") {
-			return controlFrame{}, errors.New("decoding request frame: id and args are required")
-		}
-		req := &request{ID: w.ID, Op: w.Op}
-		if w.Args.Argv != nil {
-			req.Args.Argv = *w.Args.Argv
-			if req.Args.Argv == nil {
-				req.Args.Argv = []string{}
-			}
-		}
-		req.Args.Stdin = absentBytes(w.Args.Stdin)
-		return controlFrame{Request: req}, nil
-	case has("exit"):
-		var w wireResponse
-		if err := strictUnmarshalFields(data, &w); err != nil {
-			return controlFrame{}, fmt.Errorf("decoding response frame: %w", err)
-		}
-		if !has("id") {
-			return controlFrame{}, errors.New("decoding response frame: id is required")
-		}
-		return controlFrame{Response: &response{ID: w.ID, Exit: w.Exit, Out: absentBytes(w.Out), Err: absentBytes(w.Err)}}, nil
-	case has("nonce_b", "session"):
-		var h hello
-		if err := strictUnmarshalFields(data, &h); err != nil {
-			return controlFrame{}, fmt.Errorf("decoding hello frame: %w", err)
-		}
-		if len(keys) != 8 {
-			return controlFrame{}, errors.New("decoding hello frame: every hello field is required")
-		}
-		return controlFrame{Hello: &h}, nil
-	case has("nonce_h", "proof_h"):
-		var h hubProof
-		if err := strictUnmarshalFields(data, &h); err != nil {
-			return controlFrame{}, fmt.Errorf("decoding hub proof frame: %w", err)
-		}
-		if len(keys) != 2 {
-			return controlFrame{}, errors.New("decoding hub proof frame: nonce_h and proof_h are required")
-		}
-		return controlFrame{HubProof: &h}, nil
-	case has("proof_b"):
-		var b boxProof
-		if err := strictUnmarshalFields(data, &b); err != nil {
-			return controlFrame{}, fmt.Errorf("decoding box proof frame: %w", err)
-		}
-		return controlFrame{BoxProof: &b}, nil
-	case has("error"):
-		var f failureFrame
-		if err := strictUnmarshalFields(data, &f); err != nil {
-			return controlFrame{}, fmt.Errorf("decoding failure frame: %w", err)
-		}
-		if !has("id") || f.Code == "" {
-			return controlFrame{}, errors.New("decoding failure frame: id and error are required")
-		}
-		return controlFrame{Failure: &f}, nil
-	case len(keys) == 1 && has("id"):
-		var c cancelFrame
-		if err := strictUnmarshalFields(data, &c); err != nil {
-			return controlFrame{}, fmt.Errorf("decoding cancel frame: %w", err)
-		}
-		return controlFrame{Cancel: &c}, nil
+	case keys.has("op"):
+		return decodeRequest(data, keys)
+	case keys.has("exit"):
+		return decodeResponse(data, keys)
+	case keys.has("nonce_b", "session"):
+		return decodeHello(data, keys)
+	case keys.has("nonce_h", "proof_h"):
+		return decodeHubProof(data, keys)
+	case keys.has("proof_b"):
+		return decodeBoxProof(data)
+	case keys.has("error"):
+		return decodeFailure(data, keys)
+	case len(keys) == 1 && keys.has("id"):
+		return decodeCancel(data)
 	}
 	return controlFrame{}, errors.New("decoding control frame: unknown frame shape")
+}
+
+// frameKeys is the set of top-level fields a frame carries.
+type frameKeys map[string]json.RawMessage
+
+// has reports whether any of names is present.
+func (k frameKeys) has(names ...string) bool {
+	for _, name := range names {
+		if _, ok := k[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeRequest(data []byte, keys frameKeys) (controlFrame, error) {
+	var w wireRequest
+	if err := strictUnmarshalFields(data, &w); err != nil {
+		return controlFrame{}, fmt.Errorf("decoding request frame: %w", err)
+	}
+	if !keys.has("id") || !keys.has("args") {
+		return controlFrame{}, errors.New("decoding request frame: id and args are required")
+	}
+	req := &request{ID: w.ID, Op: w.Op}
+	if w.Args.Argv != nil {
+		req.Args.Argv = *w.Args.Argv
+		if req.Args.Argv == nil {
+			req.Args.Argv = []string{}
+		}
+	}
+	req.Args.Stdin = absentBytes(w.Args.Stdin)
+	return controlFrame{Request: req}, nil
+}
+
+func decodeResponse(data []byte, keys frameKeys) (controlFrame, error) {
+	var w wireResponse
+	if err := strictUnmarshalFields(data, &w); err != nil {
+		return controlFrame{}, fmt.Errorf("decoding response frame: %w", err)
+	}
+	if !keys.has("id") {
+		return controlFrame{}, errors.New("decoding response frame: id is required")
+	}
+	return controlFrame{Response: &response{ID: w.ID, Exit: w.Exit, Out: absentBytes(w.Out), Err: absentBytes(w.Err)}}, nil
+}
+
+func decodeHello(data []byte, keys frameKeys) (controlFrame, error) {
+	var h hello
+	if err := strictUnmarshalFields(data, &h); err != nil {
+		return controlFrame{}, fmt.Errorf("decoding hello frame: %w", err)
+	}
+	if len(keys) != 8 {
+		return controlFrame{}, errors.New("decoding hello frame: every hello field is required")
+	}
+	return controlFrame{Hello: &h}, nil
+}
+
+func decodeHubProof(data []byte, keys frameKeys) (controlFrame, error) {
+	var h hubProof
+	if err := strictUnmarshalFields(data, &h); err != nil {
+		return controlFrame{}, fmt.Errorf("decoding hub proof frame: %w", err)
+	}
+	if len(keys) != 2 {
+		return controlFrame{}, errors.New("decoding hub proof frame: nonce_h and proof_h are required")
+	}
+	return controlFrame{HubProof: &h}, nil
+}
+
+func decodeBoxProof(data []byte) (controlFrame, error) {
+	var b boxProof
+	if err := strictUnmarshalFields(data, &b); err != nil {
+		return controlFrame{}, fmt.Errorf("decoding box proof frame: %w", err)
+	}
+	return controlFrame{BoxProof: &b}, nil
+}
+
+func decodeFailure(data []byte, keys frameKeys) (controlFrame, error) {
+	var f failureFrame
+	if err := strictUnmarshalFields(data, &f); err != nil {
+		return controlFrame{}, fmt.Errorf("decoding failure frame: %w", err)
+	}
+	if !keys.has("id") || f.Code == "" {
+		return controlFrame{}, errors.New("decoding failure frame: id and error are required")
+	}
+	return controlFrame{Failure: &f}, nil
+}
+
+func decodeCancel(data []byte) (controlFrame, error) {
+	var c cancelFrame
+	if err := strictUnmarshalFields(data, &c); err != nil {
+		return controlFrame{}, fmt.Errorf("decoding cancel frame: %w", err)
+	}
+	return controlFrame{Cancel: &c}, nil
 }
 
 // strictUnmarshal decodes exactly one JSON value and nothing after it.
