@@ -2166,3 +2166,45 @@ func TestExecutionBackstopProgressNeverUnwindsAnEscalationLatch(t *testing.T) {
 		t.Fatalf("marker count = %q, want the spent budget kept", got)
 	}
 }
+
+// TestExecutionBackstopGivesAStartedSeatAFreshBudgetAfterProgress (AC-6): a
+// started seat held as executing, its nudges spent, that works the span past
+// its last nudge and then goes quiet gets a fresh budget of held-claim
+// nudges, and is still never drained.
+func TestExecutionBackstopGivesAStartedSeatAFreshBudgetAfterProgress(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	f.cfg.Agents[0].Nudge = ""
+	f.startedSinceWake(t)
+	quiet := func(d time.Duration, since time.Time) {
+		for end := f.now.Add(d); f.now.Before(end); f.now = f.now.Add(time.Minute) {
+			f.sp.SetActivity(f.sessName, since)
+			f.tick(t)
+		}
+	}
+	quiet(30*time.Minute, f.now)
+	if got := len(f.nudgesDelivered()); got != idleClaimNudgeMaxAttempts {
+		t.Fatalf("precondition: nudges = %d, want the attempt cap %d; stdout=%s", got, idleClaimNudgeMaxAttempts, f.stdout.String())
+	}
+	if got := f.sessionMeta(t, executionClaimHoldKey); !strings.HasPrefix(got, executionHoldExecuting+" ") {
+		t.Fatalf("precondition: hold breadcrumb = %q, want %s", got, executionHoldExecuting)
+	}
+
+	act := f.lastNudgeAt(t).Add(executionProgressReset + 15*time.Minute)
+	f.workUntil(t, act)
+	quiet(30*time.Minute, act)
+
+	want := fmt.Sprintf(defaultHeldClaimNudge, f.work.ID)
+	got := f.nudgesDelivered()
+	if len(got) != 2*idleClaimNudgeMaxAttempts || got[len(got)-1] != want {
+		t.Fatalf("nudges = %q, want a fresh budget of %d held-claim nudges [%q]; stdout=%s", got, idleClaimNudgeMaxAttempts, want, f.stdout.String())
+	}
+	if f.resetLines() != 1 {
+		t.Fatalf("reset lines = %d, want 1; stdout=%s", f.resetLines(), f.stdout.String())
+	}
+	if len(f.drained) != 0 || f.stalledEvents() != 0 {
+		t.Fatalf("drains %v, step_stalled %d; want neither for a started seat", f.drained, f.stalledEvents())
+	}
+	if got := f.sessionMeta(t, executionClaimHoldKey); !strings.HasPrefix(got, executionHoldExecuting+" ") {
+		t.Fatalf("hold breadcrumb once the fresh budget is spent = %q, want %s", got, executionHoldExecuting)
+	}
+}
