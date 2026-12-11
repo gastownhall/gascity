@@ -5,6 +5,7 @@ package git
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,56 +26,73 @@ func installScriptGit(t *testing.T, body string) {
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
-// startOrphanFake installs a fake git running body, with GC_TEST_READY_FIFO
-// naming a fifo the script reports its orphan pid through. It returns a channel
-// that yields that pid (0 when the read fails); the orphan is killed at cleanup.
-func startOrphanFake(t *testing.T, body string) <-chan int {
+// reportOrphanPid is the script fragment a fake git runs right after
+// "sleep 30 &" to publish the orphan's pid: it writes the pid to a temp file and
+// renames it onto GC_TEST_READY_FILE, so the file appears already complete.
+//
+// A FIFO handoff is not safe here: when the fake git exits right after writing,
+// the macOS kernel can restart the reader's blocked open (SIGCHLD wakes it) and
+// drop the unread pid with the vanished writer, so the reopened read blocks
+// forever. A rename needs no rendezvous between the two processes.
+const reportOrphanPid = "echo $! > \"$GC_TEST_READY_FILE.tmp\"\n" +
+	"mv -f \"$GC_TEST_READY_FILE.tmp\" \"$GC_TEST_READY_FILE\"\n"
+
+// startOrphanFake installs a fake git running body, with GC_TEST_READY_FILE
+// naming the file the script publishes its orphan pid through (reportOrphanPid).
+// It returns that path; the orphan is killed at cleanup once its pid is there.
+func startOrphanFake(t *testing.T, body string) string {
 	t.Helper()
 	ready := filepath.Join(t.TempDir(), "ready")
-	if err := syscall.Mkfifo(ready, 0o600); err != nil {
-		t.Fatalf("Mkfifo(ready): %v", err)
-	}
 	installScriptGit(t, body)
-	t.Setenv("GC_TEST_READY_FIFO", ready)
-
-	pidCh := make(chan int, 1)
-	go func() {
-		data, err := os.ReadFile(ready)
-		if err != nil {
-			pidCh <- 0
-			return
-		}
-		pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
-		pidCh <- pid
-	}()
+	t.Setenv("GC_TEST_READY_FILE", ready)
 	t.Cleanup(func() {
-		select {
-		case pid := <-pidCh:
-			if p, err := os.FindProcess(pid); err == nil && pid > 0 {
-				_ = p.Kill()
-			}
-		default:
+		if pid, err := readOrphanPid(ready); err == nil {
+			killOrphan(pid)
 		}
 	})
-	return pidCh
+	return ready
 }
 
-func waitOrphanPid(t *testing.T, pidCh <-chan int) int {
+// readOrphanPid reads the pid the fake git published. The file is renamed into
+// place, so it is either absent (an error wrapping os.ErrNotExist) or complete.
+func readOrphanPid(pidFile string) (int, error) {
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		return 0, err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		return 0, fmt.Errorf("orphan pid file %s holds %q, want a positive pid", pidFile, data)
+	}
+	return pid, nil
+}
+
+func killOrphan(pid int) {
+	if p, err := os.FindProcess(pid); err == nil {
+		_ = p.Kill()
+	}
+}
+
+// waitOrphanPid polls pidFile until the fake git has published its orphan pid.
+func waitOrphanPid(t *testing.T, pidFile string) int {
 	t.Helper()
-	select {
-	case pid := <-pidCh:
-		if pid == 0 {
-			t.Fatal("fake git never reported its orphan pid")
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.After(30 * time.Second)
+	for {
+		pid, err := readOrphanPid(pidFile)
+		if err == nil {
+			t.Cleanup(func() { killOrphan(pid) })
+			return pid
 		}
-		t.Cleanup(func() {
-			if p, err := os.FindProcess(pid); err == nil {
-				_ = p.Kill()
-			}
-		})
-		return pid
-	case <-time.After(30 * time.Second):
-		t.Fatal("fake git did not report its orphan pid within 30s")
-		return 0
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("fake git reported a bad orphan pid: %v", err)
+		}
+		select {
+		case <-ticker.C:
+		case <-timeout:
+			t.Fatal("fake git did not report its orphan pid within 30s")
+		}
 	}
 }
 
@@ -82,9 +100,9 @@ func waitOrphanPid(t *testing.T, pidCh <-chan int) int {
 // that inherited the output pipe: the deadline kills git, then WaitDelay bounds
 // the wait. The orphan lives 30s; the call must return in well under that.
 func TestRunCtx_DeadlineBoundsWaitForPipeHoldingOrphanElapsed(t *testing.T) {
-	pidCh := startOrphanFake(t,
+	pidFile := startOrphanFake(t,
 		"sleep 30 &\n"+
-			"echo $! > \"$GC_TEST_READY_FIFO\"\n"+
+			reportOrphanPid+
 			"exec sleep 60\n")
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
@@ -95,7 +113,7 @@ func TestRunCtx_DeadlineBoundsWaitForPipeHoldingOrphanElapsed(t *testing.T) {
 		done <- err
 	}()
 
-	waitOrphanPid(t, pidCh)
+	waitOrphanPid(t, pidFile)
 	start := time.Now()
 	cancel()
 
@@ -140,8 +158,7 @@ func TestRunCtx_WithoutDeadlineStillWaitsForPipeHolder(t *testing.T) {
 // DefaultBranchCtx must return that error rather than walk on to a guessed
 // "main". The orphan lives 30s; the call must return in well under that.
 func TestDefaultBranchCtx_PipeHeldAfterExitReturnsErrorNotMain(t *testing.T) {
-	holdPipe := "sleep 30 &\n" +
-		"echo $! > \"$GC_TEST_READY_FIFO\"\n"
+	holdPipe := "sleep 30 &\n" + reportOrphanPid
 	cases := []struct {
 		name string
 		body string
@@ -159,14 +176,14 @@ func TestDefaultBranchCtx_PipeHeldAfterExitReturnsErrorNotMain(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			pidCh := startOrphanFake(t, tc.body)
+			pidFile := startOrphanFake(t, tc.body)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 			defer cancel()
 
 			start := time.Now()
 			branch, err := New(t.TempDir()).DefaultBranchCtx(ctx)
 			elapsed := time.Since(start)
-			pid := waitOrphanPid(t, pidCh)
+			pid := waitOrphanPid(t, pidFile)
 
 			if !errors.Is(err, exec.ErrWaitDelay) {
 				t.Fatalf("DefaultBranchCtx = %q, %v; want errors.Is(exec.ErrWaitDelay)", branch, err)
