@@ -92,10 +92,16 @@ func TestFreshCycleAnchorsWorkflowRoot(t *testing.T) {
 // assigned gw-new (open, unclaimed).
 func freshSim(t *testing.T, old beads.Bead, extra ...beads.Bead) *sim {
 	t.Helper()
+	return freshSimWith(t, simOpts{}, old, extra...)
+}
+
+// freshSimWith is freshSim with o's options.
+func freshSimWith(t *testing.T, o simOpts, old beads.Bead, extra ...beads.Bead) *sim {
+	t.Helper()
 	row := poolRow("gc-1", "worker", 1, "active", "instance_token", "tok-1", "session_key", "k-1", "last_woke_at", rowAt(-2*time.Hour),
 		"wake_mode", "fresh", "awake_started_at", rowAt(-2*time.Hour), session.CurrentBeadIDKey, "gw-old")
 	next := beads.Bead{ID: "gw-new", Title: "work", Type: "task", Status: "open", Assignee: "gc-1", Metadata: map[string]string{"gc.routed_to": "worker"}}
-	s := scripted(t, []string{"gc-1"}, append([]beads.Bead{row, old, next}, extra...)...)
+	s := scriptedWith(t, o, []string{"gc-1"}, append([]beads.Bead{row, old, next}, extra...)...)
 	s.cfg.Agents[0].WakeMode = "fresh" // the template's, which A7 keeps on the row
 	s.settle()
 	s.advance(simPatrol)

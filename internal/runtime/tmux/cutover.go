@@ -53,6 +53,8 @@ var (
 	// Stopping a stopped Codex turn's background terminals rides the
 	// embedded raw provider.
 	_ runtime.BackgroundWorkStopper = (*seamBackedProvider)(nil)
+	// So does reading whether its background work runs.
+	_ runtime.BackgroundWorkObserver = (*seamBackedProvider)(nil)
 )
 
 // NewSeamBackedWithConfig constructs a tmux provider served through the seams.

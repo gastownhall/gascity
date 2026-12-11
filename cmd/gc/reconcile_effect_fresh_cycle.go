@@ -23,6 +23,11 @@ import (
 // the anchor is gone, finished or unreadable.
 const causeFreshCycleDefer = "fresh-cycle-defer"
 
+// causeFreshCycleBusy: the routed leaf's boundary read holds the cycle
+// (freshCycleHold): a turn runs, an interaction is pending, background work
+// runs, or the read could not prove the session at its prompt.
+const causeFreshCycleBusy = "fresh-cycle-busy"
+
 // errFreshCycleUnread is why a cycle that could not be read defers: no world
 // or environment to name the session's identities, or no usable work legs.
 var errFreshCycleUnread = errors.New("fresh cycle: no world to read the session's work in")
@@ -100,13 +105,34 @@ func freshCycleAnchorID(v txView) string {
 	return strings.TrimSpace(e.AssignedWork.BeadID)
 }
 
-// stopDecideAfterProbe is stopDecide, after the fresh cycle's defer.
+// stopDecideAfterProbe is stopDecide, after the fresh cycle's defer and its
+// turn boundary's hold.
 func stopDecideAfterProbe(v txView, prev freshCyclePrev, err error) txStep {
-	if v.It.Reason == decideFreshCycle && freshCycleDefers(v.Row, prev, err) {
-		return txStep{Refuse: causeFreshCycleDefer}
+	if v.It.Reason == decideFreshCycle {
+		if freshCycleDefers(v.Row, prev, err) {
+			return txStep{Refuse: causeFreshCycleDefer}
+		}
+		if hold := freshCycleBoundaryHold(v); hold != "" && !v.It.ForcedCycle {
+			return txStep{Refuse: causeFreshCycleBusy, Err: &freshCycleHeldError{Hold: hold}}
+		}
 	}
 	return stopDecide(v)
 }
+
+// freshCycleBoundaryHold is the hold the effect's boundary read gives the
+// cycle, against the row's declared ready prompt; "" with no read.
+func freshCycleBoundaryHold(v txView) string {
+	if v.Fence.FreshBoundary == nil {
+		return ""
+	}
+	res, _ := v.World.Templates.lookup(v.Row)
+	return freshCycleHold(*v.Fence.FreshBoundary, freshPromptDeclared(res.TP))
+}
+
+// freshCycleHeldError names the hold that refused a fresh cycle.
+type freshCycleHeldError struct{ Hold string }
+
+func (e *freshCycleHeldError) Error() string { return "fresh cycle held: " + e.Hold }
 
 // freshCycleDefers is the defer, on the probe's answer. A read that failed,
 // expired included, defers: it proves nothing safe (the #7879 review). Then

@@ -65,6 +65,7 @@ var (
 	_ runtime.InterruptedTurnResetProvider  = (*Provider)(nil)
 	_ runtime.InputClearProvider            = (*Provider)(nil)
 	_ runtime.BackgroundWorkStopper         = (*Provider)(nil)
+	_ runtime.BackgroundWorkObserver        = (*Provider)(nil)
 	_ runtime.ProcessTableScanner           = (*Provider)(nil)
 	_ runtime.ServerLifecycleProvider       = (*Provider)(nil)
 	_ runtime.UnattendedSessionStopper      = (*Provider)(nil)

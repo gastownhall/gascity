@@ -36,6 +36,7 @@ type passTrace struct {
 	Admitted, Deferred []intent
 	Rows               []rowTrace
 	IdleTraces         []rowTrace // A15's ladder deferrals and decided stops, legacy's idle-timeout trace
+	FreshCycleTraces   []rowTrace // the fresh cycles held, and those forced past their drain_timeout (freshCycleMemory)
 	Alerts             []string
 }
 
@@ -47,6 +48,7 @@ type rowTrace struct {
 	Site                  TraceSiteCode // the trace site; zero is the v2 session decision
 	Template, SessionName string
 	Reason, Outcome       string
+	Detail                traceRecordPayload // fields the record adds to the row's key
 }
 
 // Row trace outcomes; a deferred intent's outcome is its cause after
@@ -123,6 +125,7 @@ func (p *planner) tracePass(e gatherEnv, now time.Time) passResult {
 		}
 	}
 	rec.IdleTraces = append(rec.IdleTraces, p.idle.stopTraces(&w, &a, intents, p.patrol())...)
+	rec.FreshCycleTraces = p.fresh.passTraces()
 	for _, ap := range a.Plans {
 		intents = append(intents, createIntent(cfg, w.Env.ConfigRev, ap))
 	}
@@ -299,13 +302,17 @@ func (p *planner) paceIdleProbes(w *World, intents []intent, now time.Time) (kep
 	return kept, paced
 }
 
-// idleWants advances A15's memory on the pass (setting its view on w),
-// asks the lane for the content clock's panes, and returns the ladder's
-// deferral traces.
+// idleWants advances A15's memory and the fresh cycles' (setting their
+// views on w), asks the lane for the content clock's panes and those of the
+// rows whose fresh cycle is due, or, on a leaf with no pane, their turns,
+// and returns the ladder's deferral traces.
 func (p *planner) idleWants(w *World, a *allocDecision) []rowTrace {
 	want, traces := p.idle.update(w, a, p.patrol(), p.stderr)
+	turns := p.fresh.update(w, a, want, p.stderr)
 	if p.observations != nil {
-		p.observations().WantContent(want)
+		cache := p.observations()
+		cache.WantContent(want)
+		cache.WantTurns(turns)
 	}
 	return traces
 }

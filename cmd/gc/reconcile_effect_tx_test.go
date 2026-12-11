@@ -954,6 +954,10 @@ func TestApplyFactsConsumesEveryField(t *testing.T) {
 		Stopped:     &agentStop{Name: "s1", Identity: "worker"},
 		Classified:  &classifiedRuntime{Key: rowKey{ID: "gc-1"}, Token: "tok", Crash: &events.Event{Type: events.SessionCrashed}, Recycle: true},
 		IdleKilled:  "worker",
+		FreshCycleForced: &freshCycleForcedStop{
+			Key: rowKey{ID: "gc-1"}, Template: "worker", Name: "s1", Prev: "gw-old", New: "gw-new",
+			LastHold: freshHoldTurnRunning, Held: 6 * time.Minute, Bound: 5 * time.Minute,
+		},
 	}
 	p.applyFacts(f, plannerT0)
 	consumed := map[string]bool{
@@ -966,6 +970,10 @@ func TestApplyFactsConsumesEveryField(t *testing.T) {
 		"Stopped":     slices.Equal(stops, []string{"s1/worker/drain-ack"}),
 		"Classified":  p.classified[rowKey{ID: "gc-1"}].Token == "tok" && p.classified[rowKey{ID: "gc-1"}].Crash != nil && p.classified[rowKey{ID: "gc-1"}].Recycle,
 		"IdleKilled":  slices.Equal(idleKills, []string{"worker"}),
+		"FreshCycleForced": func() bool {
+			got := p.fresh.passTraces()
+			return len(got) == 1 && got[0].Reason == string(TraceReasonFreshCycleForced) && got[0].Detail["new_bead_id"] == "gw-new"
+		}(),
 	}
 	ft := reflect.TypeOf(f)
 	for i := range ft.NumField() {

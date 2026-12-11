@@ -83,6 +83,7 @@ type drainTracker struct {
 	suspendDeferrals map[string]int                  // session bead ID -> consecutive ticks a named session has been suspend-drain-eligible with its spec absent (#3630)
 	liveClaimVetoes  map[string]string               // session bead ID -> claimed work bead ID whose live claim last vetoed a demand-class drain (log-once dedupe)
 	drainSkips       map[drainSkipKey]*drainSkipMark // session bead ID + condition kind -> last printed line (log-on-transition dedupe; session_drain_skip_log.go)
+	freshDeferrals   map[string]legacyFreshDeferral  // session bead ID -> fresh cycle its turn boundary holds (fresh_cycle_legacy_gate.go)
 	idleProbeCursor  int
 }
 

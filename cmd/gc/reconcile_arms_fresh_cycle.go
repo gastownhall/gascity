@@ -31,30 +31,62 @@ const decideFreshCycle = "fresh-cycle"
 // claimed that work itself, gets the stop verb with the fresh-cycle
 // finalize (freshCycleMintKey, freshCycleClearKey).
 func (r *rowFacts) freshCycle() (intent, bool) {
-	e, info := r.entry, r.row.Info
-	if e == nil || e.Desired != desireWake || e.AssignedWork == nil || !e.AssignedWork.RequiresFreshCycle || info.WakeMode != "fresh" {
+	info := r.row.Info
+	if !r.freshCycleDue() {
 		return intent{}, false
 	}
-	bead := strings.TrimSpace(e.AssignedWork.BeadID)
-	if bead == "" || strings.TrimSpace(info.CurrentClaimBeadID) == bead || operatorDormantStop(info, r.w.Now) {
+	// A cycle not yet held is proposed whatever the lane reads, so the
+	// effect's bead guards decide it before its boundary read can hold it
+	// (freshCycleMemory). A cycle held on its new bead past the row's bound
+	// (freshCycleBound) is forced: no turn boundary holds it, so neither the
+	// lane's busy read nor a backoff from a boundary hold delays it.
+	held, holding := r.freshCycleHeld()
+	forced := holding && r.freshCycleForcedDue(held)
+	obs, _ := r.observation()
+	// While a held cycle's session reads a turn running on the lane (its
+	// pane, or a protocol leaf's turn), the effect's boundary read would
+	// hold it again: nothing is proposed, so no refusal backs it off.
+	if holding && !forced && obs.Content == contentBusy {
 		return intent{}, false
 	}
 	// A deferred or refused cycle backs off its own key (the #7879 review):
 	// while that record is live the row falls through to its later arms,
 	// and is decided again when it releases.
+	lifted := false
 	if rec, ok := r.w.Backoff[freshCycleBackoffKey(r.k)]; ok && rec.live(r.w.Now) {
-		r.after(rec.Until.Sub(r.w.Now))
-		return intent{}, false
+		if lifted = freshCycleBackoffLifted(rec, forced, holding && freshCycleTurnEnded(held, obs)); !lifted {
+			r.after(rec.Until.Sub(r.w.Now))
+			return intent{}, false
+		}
 	}
 	if !r.freshOwnAlive() {
 		return intent{}, false
 	}
 	res, _ := r.w.Templates.lookup(info)
-	it := intent{Kind: intentStop, Reason: decideFreshCycle, Basis: rowBasis{Incarnation: r.row.Incarnation, InstanceToken: r.row.InstanceToken}, Finish: freshCycleClearKey}
+	it := intent{Kind: intentStop, Reason: decideFreshCycle, Basis: rowBasis{Incarnation: r.row.Incarnation, InstanceToken: r.row.InstanceToken}, Finish: freshCycleClearKey, ForcedCycle: forced, BackoffLifted: lifted}
 	if restartKeyMints(res.TP, info) {
 		it.Finish = freshCycleMintKey
 	}
 	return it, true
+}
+
+// freshCycleBackoffLifted reports whether live backoff rec no longer holds
+// the cycle: a boundary hold's backoff does not outlast the hold the lane
+// can see, so the cycle is decided once it is forced or the lane read the
+// turn that held it end.
+func freshCycleBackoffLifted(rec backoffRecord, forced, turnEnded bool) bool {
+	return rec.Cause == causeFreshCycleBusy && (forced || turnEnded)
+}
+
+// freshCycleDue reports whether the row's fresh cycle is due: a Wake row in fresh wake mode, not operator-dormant, whose assigned
+// work needs a fresh cycle and which has not claimed that work itself.
+func (r *rowFacts) freshCycleDue() bool {
+	e, info := r.entry, r.row.Info
+	if e == nil || e.Desired != desireWake || e.AssignedWork == nil || !e.AssignedWork.RequiresFreshCycle || info.WakeMode != "fresh" {
+		return false
+	}
+	bead := strings.TrimSpace(e.AssignedWork.BeadID)
+	return bead != "" && strings.TrimSpace(info.CurrentClaimBeadID) != bead && !operatorDormantStop(info, r.w.Now)
 }
 
 // freshCycleMintKey is the fresh cycle's finalize for a provider that takes

@@ -160,6 +160,9 @@ type planner struct {
 	// idle is A15's memory (idleState), lost on restart as legacy's
 	// trackers are.
 	idle idleMemory
+	// fresh is the held fresh cycles' memory (freshCycleMemory), lost on
+	// restart as legacy's drain tracker is.
+	fresh freshCycleMemory
 	// idleProbes are the idle begins submitted to prove an agent idle, by
 	// row, which paceIdleProbes holds a patrol apart.
 	idleProbes map[rowKey]idleProbe
@@ -415,6 +418,7 @@ func (p *planner) drainSettlements(now time.Time) {
 	for _, s := range items {
 		if !s.Late {
 			p.backoffSettled(s)
+			p.fresh.settled(s)
 			p.observeSettlement(s)
 			p.softReload.Load().settle(s)
 			if s.Kind == intentRuntimeAlias && (s.Outcome == settledLanded || s.Outcome == settledNoop) {
@@ -434,7 +438,8 @@ func (p *planner) drainSettlements(now time.Time) {
 // the recorder, each recovered alone; its drain transition and its
 // quarantine to legacy's telemetry; its worktree verdict to the work item's
 // backoff record (C6.5(a)); an alias write's owed runtime sync to the
-// planner's set. Every field is consumed here (TestApplyFactsConsumesEveryField).
+// planner's set; a forced fresh cycle to its memory's log and traces. Every
+// field is consumed here (TestApplyFactsConsumesEveryField).
 func (p *planner) applyFacts(f effectFacts, at time.Time) {
 	for _, ev := range f.Events {
 		if p.rec != nil {
@@ -455,6 +460,9 @@ func (p *planner) applyFacts(f effectFacts, at time.Time) {
 	}
 	if s := f.Stopped; s != nil {
 		recordAgentStop(context.Background(), s.Name, s.Identity, "drain-ack", nil)
+	}
+	if c := f.FreshCycleForced; c != nil {
+		p.fresh.forcedStop(*c, p.stderr)
 	}
 	switch {
 	case f.Work == nil:
