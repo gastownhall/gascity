@@ -1,0 +1,116 @@
+{
+  "metadata": {
+    "name": "legacy-channel-off",
+    "namespace": "test-ns",
+    "labels": {
+      "app": "gc-agent",
+      "gc-agent": "unknown",
+      "gc-session": "legacy-channel-off"
+    },
+    "annotations": {
+      "gc-session-name": "legacy-channel-off"
+    }
+  },
+  "spec": {
+    "volumes": [
+      {
+        "name": "ws",
+        "emptyDir": {}
+      },
+      {
+        "name": "claude-config",
+        "secret": {
+          "secretName": "claude-credentials",
+          "optional": true
+        }
+      }
+    ],
+    "containers": [
+      {
+        "name": "agent",
+        "image": "test-image:latest",
+        "command": [
+          "/bin/sh",
+          "-c"
+        ],
+        "args": [
+          "mkdir -p '/home/gcagent/.claude' \u0026\u0026 cp -rL /tmp/claude-secret/. '/home/gcagent/.claude'/ 2\u003e/dev/null; git config --global --add safe.directory '*' 2\u003e/dev/null; while [ ! -f /workspace/.gc-workspace-ready ]; do sleep 0.5; done; mkdir -p '/workspace' \u0026\u0026 cd '/workspace' \u0026\u0026 echo 'cHJpbnRmICclc1xuJyAnc2V0dXAgd2l0aCBxdW90ZXMn' | base64 -d | sh; CMD=$(printf '%s' \"$@\" | base64 -d) \u0026\u0026 f=\"${HOME:-/tmp}/.gc-agent-launch.sh\" \u0026\u0026 printf 'exec %s\\n' \"$CMD\" \u003e \"$f\" \u0026\u0026 chmod 0700 \"$f\" \u0026\u0026 tmux new-session -d -s main \"sh $f\" \u0026\u0026 sleep infinity",
+          "gc-agent-command",
+          "cHJpbnRmICclc1xuJyAnYSBxdW90ZWQgdmFsdWUnCnByaW50ZiAnJXMnIC0tIC1sZWFkaW5nCg=="
+        ],
+        "workingDir": "/workspace",
+        "env": [
+          {
+            "name": "EXAMPLE",
+            "value": "newlines\nand 'quotes' -- -leading"
+          },
+          {
+            "name": "GC_TMUX_SESSION",
+            "value": "main"
+          },
+          {
+            "name": "CLAUDE_CONFIG_DIR",
+            "value": "/home/gcagent/.claude"
+          },
+          {
+            "name": "GITHUB_TOKEN",
+            "valueFrom": {
+              "secretKeyRef": {
+                "name": "git-credentials",
+                "key": "token",
+                "optional": true
+              }
+            }
+          }
+        ],
+        "resources": {
+          "limits": {
+            "cpu": "2",
+            "memory": "4Gi"
+          },
+          "requests": {
+            "cpu": "500m",
+            "memory": "1Gi"
+          }
+        },
+        "volumeMounts": [
+          {
+            "name": "ws",
+            "mountPath": "/workspace"
+          },
+          {
+            "name": "claude-config",
+            "readOnly": true,
+            "mountPath": "/tmp/claude-secret"
+          }
+        ],
+        "imagePullPolicy": "Always",
+        "securityContext": {
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "runAsNonRoot": true,
+          "allowPrivilegeEscalation": false
+        },
+        "stdin": true,
+        "tty": true
+      }
+    ],
+    "restartPolicy": "Never",
+    "securityContext": {
+      "runAsUser": 23456,
+      "runAsGroup": 34567,
+      "runAsNonRoot": true,
+      "supplementalGroups": [
+        0
+      ],
+      "fsGroup": 45678,
+      "seccompProfile": {
+        "type": "RuntimeDefault"
+      }
+    }
+  },
+  "status": {}
+}
