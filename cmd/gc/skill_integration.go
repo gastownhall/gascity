@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/config"
@@ -14,6 +16,11 @@ import (
 )
 
 const sharedSkillCatalogSnapshotEnvVar = "GC_SHARED_SKILL_CATALOG_SNAPSHOT"
+
+// opencodeProviderFamily is the provider family whose `skill` tool (1.x)
+// registers each skill under its SKILL.md declared name, not its sink
+// directory, so its skills appendix leads with declared names.
+const opencodeProviderFamily = "opencode"
 
 // materializationRuntime is the city's session runtime as the skill and MCP
 // materialization gates see it: what the runtime guarantees about the
@@ -320,10 +327,15 @@ func effectiveInjectAssignedSkills(agent *config.Agent) bool {
 // entry so agents see both the name and a one-line purpose. Origin
 // tags identify where a shared skill came from: the city pack, an
 // imported pack binding, or a legacy compatibility bootstrap pack.
+//
+// provider is the agent's resolved provider family. For opencode the
+// fragment is rendered by writeOpencodeSkillsFragment; every other
+// provider gets the generic fragment.
 func buildAssignedSkillsPromptFragment(
 	agent *config.Agent,
 	city *materialize.CityCatalog,
 	agentCat materialize.AgentCatalog,
+	provider string,
 ) string {
 	if agent == nil {
 		return ""
@@ -349,6 +361,10 @@ func buildAssignedSkillsPromptFragment(
 	}
 
 	var b strings.Builder
+	if sink, ok := materialize.VendorSink(provider); ok && provider == opencodeProviderFamily {
+		writeOpencodeSkillsFragment(&b, agent.QualifiedName(), sink, agentCat.Entries, shared)
+		return b.String()
+	}
 	b.WriteString("## Skills available to this session\n\n")
 	fmt.Fprintf(&b, "You are `%s`. The following skills are materialized in your provider's skill directory and load automatically — you don't need to invoke anything extra.\n\n", //nolint:errcheck // fmt.Fprintf into a strings.Builder never errors
 		agent.QualifiedName())
@@ -388,17 +404,130 @@ func writeSkillBullets(b *strings.Builder, entries []materialize.SkillEntry, ori
 			b.WriteString(fm)
 			b.WriteString("`)")
 		}
-		if strings.TrimSpace(e.Description) != "" {
-			b.WriteString(" — ")
-			b.WriteString(strings.TrimSpace(e.Description))
+		writeSkillBulletTail(b, e, originTag)
+	}
+}
+
+// writeSkillBulletTail ends a skill bullet with its description (when the
+// SKILL.md frontmatter provided one), its origin tag (when originTag is
+// non-empty) and the newline.
+func writeSkillBulletTail(b *strings.Builder, e materialize.SkillEntry, originTag string) {
+	if strings.TrimSpace(e.Description) != "" {
+		b.WriteString(" — ")
+		b.WriteString(strings.TrimSpace(e.Description))
+	}
+	if originTag != "" && strings.TrimSpace(e.Origin) != "" {
+		b.WriteString(" *(")
+		b.WriteString(e.Origin)
+		b.WriteString(")*")
+	}
+	b.WriteString("\n")
+}
+
+// writeOpencodeSkillsFragment renders the skills appendix for an opencode
+// agent. opencode discovers every skill in its sink, but its 1.x `skill`
+// tool registers a skill under the SKILL.md declared name, while the sink
+// directory (the catalog name, binding-qualified for an imported skill) is
+// the ID a directory-keyed opencode lists instead. Each bullet therefore
+// leads with the declared name, labels a differing directory ID and the
+// skill's file, and the guidance tells the agent which to use and to read
+// the file when neither is registered. Skill bodies are not claimed to load
+// automatically.
+//
+// assigned and shared are the visible entries after agent-local shadowing
+// by catalog name. When several of them declare the same name, all stay
+// listed with their files, and one note sorted by name sends the agent to
+// those files: which one opencode registers under the name is not knowable
+// here, so no winner is named.
+func writeOpencodeSkillsFragment(b *strings.Builder, qualifiedName, sink string, assigned, shared []materialize.SkillEntry) {
+	filesByName := make(map[string][]string)
+	for _, entries := range [][]materialize.SkillEntry{assigned, shared} {
+		for _, e := range entries {
+			if declared := strings.TrimSpace(e.FrontmatterName); declared != "" {
+				filesByName[declared] = append(filesByName[declared], opencodeSkillFile(sink, e))
+			}
 		}
-		if originTag != "" && strings.TrimSpace(e.Origin) != "" {
-			b.WriteString(" *(")
-			b.WriteString(e.Origin)
-			b.WriteString(")*")
+	}
+	colliding := make(map[string]bool)
+	for name, files := range filesByName {
+		if len(files) > 1 {
+			colliding[name] = true
 		}
+	}
+
+	b.WriteString("## Skills available to this session\n\n")
+	fmt.Fprintf(b, "You are `%s`. The following skills are materialized in your provider's skill directory (`%s`). opencode discovers them there; a skill's instructions reach you when you invoke it with the `skill` tool or read its SKILL.md file.\n\n", //nolint:errcheck // fmt.Fprintf into a strings.Builder never errors
+		qualifiedName, sink)
+	b.WriteString("Each bullet leads with the skill's declared name — the `name:` in its SKILL.md frontmatter — which is the name to pass to the `skill` tool. When the skill's directory ID differs, the bullet labels it along with the skill's file: if the `skill` tool lists skills by directory ID instead, use the labeled directory ID. If the `skill` tool lists neither name, or a skill has no declared name, read the listed SKILL.md file rather than retrying a name the tool did not list.\n\n")
+
+	if len(assigned) > 0 {
+		b.WriteString("### Assigned to you\n\n")
+		writeOpencodeSkillBullets(b, assigned, "", sink, colliding)
 		b.WriteString("\n")
 	}
+	if len(shared) > 0 {
+		b.WriteString("### Shared in this scope\n\n")
+		writeOpencodeSkillBullets(b, shared, "origin", sink, colliding)
+		b.WriteString("\n")
+	}
+	writeOpencodeCollisionNote(b, filesByName, colliding)
+	b.WriteString("These are discovery-time hints, not execution gates — opencode discovers every skill in the sink directory regardless of what this appendix lists.\n")
+}
+
+// writeOpencodeCollisionNote writes one note, sorted by declared name,
+// listing the files of every visible skill whose declared name is in
+// colliding. It writes nothing when colliding is empty.
+func writeOpencodeCollisionNote(b *strings.Builder, filesByName map[string][]string, colliding map[string]bool) {
+	if len(colliding) == 0 {
+		return
+	}
+	names := make([]string, 0, len(colliding))
+	for name := range colliding {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		files := filesByName[name]
+		sort.Strings(files)
+		quoted := make([]string, len(files))
+		for i, f := range files {
+			quoted[i] = "`" + f + "`"
+		}
+		parts = append(parts, fmt.Sprintf("`%s` is declared by %s and %s", name, strings.Join(quoted[:len(quoted)-1], ", "), quoted[len(quoted)-1]))
+	}
+	b.WriteString("Declared-name collisions: more than one skill here declares the same name, and the `skill` tool may register only one of them under it. Choose by file rather than by name: ")
+	b.WriteString(strings.Join(parts, "; "))
+	b.WriteString(".\n\n")
+}
+
+// writeOpencodeSkillBullets renders opencode skill bullets: the declared
+// name as the primary token, then the directory ID and file when the
+// directory ID differs, or the file alone when the declared name is in
+// colliding. An entry with no declared name is identified by its
+// directory ID and file only, never presented as a name to load.
+func writeOpencodeSkillBullets(b *strings.Builder, entries []materialize.SkillEntry, originTag, sink string, colliding map[string]bool) {
+	for _, e := range entries {
+		file := opencodeSkillFile(sink, e)
+		declared := strings.TrimSpace(e.FrontmatterName)
+		switch {
+		case declared == "":
+			fmt.Fprintf(b, "- directory ID `%s` (file `%s`; no declared name, so read this file)", e.Name, file) //nolint:errcheck // fmt.Fprintf into a strings.Builder never errors
+		case declared != e.Name:
+			fmt.Fprintf(b, "- `%s` (directory ID `%s`; file `%s`)", declared, e.Name, file) //nolint:errcheck // fmt.Fprintf into a strings.Builder never errors
+		case colliding[declared]:
+			fmt.Fprintf(b, "- `%s` (file `%s`)", declared, file) //nolint:errcheck // fmt.Fprintf into a strings.Builder never errors
+		default:
+			fmt.Fprintf(b, "- `%s`", declared) //nolint:errcheck // fmt.Fprintf into a strings.Builder never errors
+		}
+		writeSkillBulletTail(b, e, originTag)
+	}
+}
+
+// opencodeSkillFile is the workdir-relative path of e's materialized
+// SKILL.md in the opencode sink.
+func opencodeSkillFile(sink string, e materialize.SkillEntry) string {
+	return path.Join(sink, e.Name, "SKILL.md")
 }
 
 // appendMaterializeSkillsPreStart appends a PreStart command that
