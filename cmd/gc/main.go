@@ -312,6 +312,10 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 // newRootCmdWithOptions constructs the built-in command tree and optionally
 // performs city/pack discovery selected from injected invocation arguments.
 func newRootCmdWithOptions(stdout, stderr io.Writer, options rootCommandOptions) *cobra.Command {
+	boxAgentServe := options.boxAgentServe
+	if boxAgentServe == nil {
+		boxAgentServe = boxAgentServeRunner(stdout, stderr)
+	}
 	root := &cobra.Command{
 		Use:           "gc",
 		Short:         "Gas City CLI — orchestration-builder for multi-agent workflows",
@@ -417,6 +421,7 @@ func newRootCmdWithOptions(stdout, stderr io.Writer, options rootCommandOptions)
 		newFormulaCmd(stdout, stderr),
 		newBdCmd(stdout, stderr),
 		newBdStoreBridgeCmd(stdout, stderr),
+		newBoxAgentCmd(stdout, stderr, boxAgentServe),
 		newDoltCleanupCmd(stdout, stderr),
 		newDoltConfigCmd(stdout, stderr),
 		newDoltStateCmd(stdout, stderr),

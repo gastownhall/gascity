@@ -977,6 +977,7 @@ go_library(
         "//internal/runtime",
         "//internal/runtime/acp",
         "//internal/runtime/auto",
+        "//internal/runtime/boxchannel",
         "//internal/runtime/exec",
         "//internal/runtime/guard",
         "//internal/runtime/herdr",

@@ -44,7 +44,7 @@ func rootCommandOptionsForArgs(args []string) rootCommandOptions {
 // overhead is most of its cost; discovery was about 0.13 s of it.
 func rootCommandSkipsPackDiscovery(command string) bool {
 	switch command {
-	case "metrics", "bd", "git-credential", "dolt-state", "dolt-config", "bd-store-bridge", "hook", "nudge", "mail", "prime", "ready":
+	case "metrics", "bd", "git-credential", "dolt-state", "dolt-config", "bd-store-bridge", "box-agent", "hook", "nudge", "mail", "prime", "ready":
 		return true
 	default:
 		return false

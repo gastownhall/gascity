@@ -1,8 +1,25 @@
 # Runtime channel core
 
 This package owns backend-neutral P2 frames, authentication, connection handling
-and box execution. The current source contains acceptance tests and compile-only
-declarations; it does not implement the channel or enable it in a city.
+and box execution: the codec and schema, the option-B handshake, the hub
+(registry and dispatcher), the box loop with reconnect, the single writer, exec,
+the supervisor and `Serve`, the entry the hidden `gc box-agent serve` command
+calls. It does not enable the channel in a city: the hub has no exported
+constructor and no config reaches it yet.
+
+`HANDSHAKE.md` is the handshake review packet (exact bytes, vectors, failure
+edges, threat rows 1–7, residual risk, reviewer questions). Change
+`handshake.go`, `auth.go`, `tls.go` or `preauth.go` only together with it.
+
+The box agent reads its inputs from two mounted directories. These file names
+are the contract the pod backend fills; change them only with that backend.
+
+- Secret directory (`/var/run/gc-box/secret`): `settings.json`, `endpoint` (a
+  `wss://` URL), `launch_key` (64 hex characters), and either `tls_pin` (64 hex
+  characters, the SHA-256 of the hub key's SubjectPublicKeyInfo: pinned mode) or
+  an optional `ca.crt` (system trust mode).
+- Pod info directory (`/var/run/gc-box/podinfo`): `session`, `launch_id`,
+  `pod_name`, `pod_uid`.
 
 Keep these boundaries when implementing the tests:
 
