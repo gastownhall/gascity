@@ -41,7 +41,7 @@ func drainAckRewakeTick(
 	t *testing.T,
 	cityPath string,
 	cfg *config.City,
-	sp *runtime.Fake,
+	sp runtime.Provider,
 	store beads.Store,
 	dops drainOps,
 	dt *drainTracker,
