@@ -1886,6 +1886,13 @@ func wakeDemandOverridesSleepSuppression(
 	if eval.HasAssignedWork || explicitWake {
 		return true
 	}
+	// A pending create is an in-flight start waiting for op=start. Stale
+	// sleep metadata on the creating row (an old detach or activity time)
+	// must not suppress it, or the row never starts and the create claim
+	// never clears.
+	if decision.Reason == reasonPendingCreate {
+		return true
+	}
 	// Routed demand wakes the canonical alias holder, for EVERY sleep class.
 	// Alias suppression (canonicalSingletonAliasHeldTemplates) deliberately
 	// drops the standby's poolDesired to zero while the holder exists, so the
@@ -4719,10 +4726,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// from before gc stop must not cancel the post-start guarantee.
 			// Interactive sessions honor their idle window against
 			// pool-scale demand — an idle chat session should still sleep
-			// to release resources. Three wakes override for every class:
-			// an attached terminal, a durable explicit wake request, and
-			// routed demand on the canonical alias holder (the only session
-			// that can serve it). An explicit sleep_intent (a user hold, the
+			// to release resources. Four wakes override for every class:
+			// an attached terminal, a durable explicit wake request, a
+			// pending create awaiting op=start, and routed demand on the
+			// canonical alias holder (the only session that can serve it).
+			// An explicit sleep_intent (a user hold, the
 			// session's own request) wins over all demand, the attachment
 			// included. The reconciler's own idle-stop-pending marker is the
 			// exception: it yields to an attachment.

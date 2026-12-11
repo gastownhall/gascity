@@ -43,6 +43,27 @@ func TestReconcilerWakeDemandOverridesSleepSuppressionForExplicitAndInteractiveR
 	}
 }
 
+// TestWakeDemandOverridesSleepSuppressionForPendingCreate: a pending create
+// is an in-flight start, so stale sleep metadata must not suppress it for any
+// sleep class. Both the legacy reconciler and the v2 allocator
+// (decidePass.configSleepSuppressed) decide through this function.
+func TestWakeDemandOverridesSleepSuppressionForPendingCreate(t *testing.T) {
+	pending := AwakeDecision{ShouldWake: true, Reason: reasonPendingCreate}
+	for _, class := range []config.SessionSleepClass{
+		config.SessionSleepInteractiveResume,
+		config.SessionSleepInteractiveFresh,
+		config.SessionSleepNonInteractive,
+	} {
+		policy := resolvedSessionSleepPolicy{Class: class}
+		if !wakeDemandOverridesSleepSuppression(pending, wakeEvaluation{}, policy, nil, "worker", "", false) {
+			t.Fatalf("class %q: a pending create must override sleep suppression", class)
+		}
+		if wakeDemandOverridesSleepSuppression(pending, wakeEvaluation{}, policy, nil, "worker", "user-hold", false) {
+			t.Fatalf("class %q: explicit sleep intent should still win over a pending create", class)
+		}
+	}
+}
+
 // explicitWakePendingInfo bounds the explicit-wake override: a wake request is
 // served once the session is up, or once it has slept since the request.
 func TestExplicitWakePendingInfo(t *testing.T) {
