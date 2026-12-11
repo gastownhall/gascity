@@ -416,19 +416,20 @@ func assertTopologyDoctor(t *testing.T, run *helpers.TopologyRun, allowedFailure
 // changes nothing off its own lane, which is a claim about the first assertion
 // and not about the second.
 //
-// A shape whose city proxy serves its data port to bd alone (a bd from beads
-// v1.4.0 on, proved by proxiedDataPortBdOnly from the record and the port) is
-// held to CityStoreNativeLaneBdOnly instead: the lane cannot serve that proxy,
-// and the pair is then BdStore twice, the flag-on one carrying the verdict.
+// A shape whose city proxy serves its data port to bd's BDPROXY1 handshake
+// alone (a bd from beads v1.4.0 on, proved by proxiedDataPortBdOnly from the
+// record and the port) is held to the same expectation: the lane opens it
+// through the linked library's proxied arm (PHASE3 P3-20), and a served store
+// over that port is the proof the open spoke the handshake.
 func assertTopologyNativeLane(t *testing.T, run *helpers.TopologyRun) {
 	t.Helper()
 	topo := run.Topology
 	lane := run.NativeLaneEnv()
 
 	want := *topo.CityStoreNativeLane
-	if topo.CityStoreNativeLaneBdOnly != nil &&
+	if topo.City.DoltMode == "proxied-server" &&
 		proxiedDataPortBdOnly(t, proxiedScopeProxyRoot(t, run.City.Dir), topo.Name+" city") {
-		want = *topo.CityStoreNativeLaneBdOnly
+		t.Logf("%s city: the flag-on lane must serve a BDPROXY1-only data port through the linked library", topo.Name)
 	}
 
 	out, _ := helpers.RunGC(lane, run.City.Dir, "doctor", "--json", "--check-timeout", topologyDoctorCheckTimeout)

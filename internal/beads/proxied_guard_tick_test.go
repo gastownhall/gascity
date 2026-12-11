@@ -37,6 +37,9 @@ type guardFixture struct {
 	cursors proxyendpoint.Cursors
 	// owner is what the injected socket-owner join answers.
 	owner proxiedOwner
+	// libraryCursors, when set, is the guard's read of a library pin's cursors
+	// over the native leaf's pool (P3-21). Nil fails the test if called.
+	libraryCursors func(context.Context, *NativeDoltStore) (proxyendpoint.Cursors, error)
 	// probes counts the probe sessions admission ran through this fixture.
 	probes int
 	// probeResult, when set, replaces the served answer the injected probe
@@ -142,6 +145,12 @@ func (f *guardFixture) start() {
 		cursors: func(context.Context, Pin) (proxyendpoint.Cursors, error) {
 			f.cursorReads++
 			return f.cursors, nil
+		},
+		libraryCursors: func(ctx context.Context, native *NativeDoltStore) (proxyendpoint.Cursors, error) {
+			if f.libraryCursors == nil {
+				f.t.Fatal("the guard read a library pin's cursors through a fixture that set no pool read")
+			}
+			return f.libraryCursors(ctx, native)
 		},
 		owner:      func(context.Context, Pin) proxiedOwner { return f.owner },
 		ownerEvery: 10,
@@ -1198,4 +1207,36 @@ func TestProxiedGuardTickStandsDownALeafTheReadPathAlreadyRepinned(t *testing.T)
 	if got := f.store.Pin().PoolKey().PID; got != 6002 {
 		t.Fatalf("re-pinned to pid %d, want the restarted proxy (6002)", got)
 	}
+}
+
+// libraryPin re-pins the fixture's store to a BDPROXY1 record admitted for the
+// linked library's proxied arm (P3-21), with the post-open cursors observed at
+// this binary's pinned pair.
+func (f *guardFixture) libraryPin(t *testing.T) {
+	t.Helper()
+	f.admitted.record.ControlProto = proxyendpoint.LinkedLibraryControlProto
+	f.admitted.persist()
+	pin, err := Admit(context.Background(), AdmissionInput{
+		ScopeRoot:    f.admitted.scopeRoot,
+		Database:     "beads",
+		ProcessTable: f.admitted.processTable(),
+		Probe:        f.probe,
+		LongLived:    true,
+		Observed:     NewGenerationSet(),
+		Recovered:    NewGenerationSet(),
+		SkipMemo:     true,
+	})
+	if err != nil || !pin.ViaLibrary() {
+		t.Fatalf("Admit = (viaLibrary=%v, %v), want a library pin", pin.ViaLibrary(), err)
+	}
+	pin, err = ProxiedLibraryOpenGate(pin, proxyendpoint.CursorReportForTest(pinnedCursors(), proxyendpoint.CursorReality{}), "beads")
+	if err != nil {
+		t.Fatalf("ProxiedLibraryOpenGate: %v", err)
+	}
+	store, err := NewProxiedStore(f.native, f.bd, pin)
+	if err != nil {
+		t.Fatalf("NewProxiedStore: %v", err)
+	}
+	f.store = store
+	f.probes = 0
 }

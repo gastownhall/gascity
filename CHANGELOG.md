@@ -1516,14 +1516,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of timing out on every retry. The reaper now recognises a Dolt child launched from
   `proxy-child.launch-config.yaml` beside a live bd proxy, as it already did
   for `config.yaml` and `proxy-child.runtime-config.yaml`.
-- **The opt-in proxied native lane declines a bd 1.4 proxy cleanly.** With
-  `GC_BEADS_PROXIED_NATIVE=1`, or inside the `gc storage migrate` window
-  that forces the lane on, a proxy whose `proxy.pid` carries bd 1.4's
-  `control_proto` marker is now declined from the record, before any dial
-  and without a bd verb, with the terminal verdict `data_auth_required`, and
-  reads take the bd front door. The lane used to probe that data port anyway
-  and report the healthy proxy as `backend_unreachable`, a misleading
-  verdict that a long-lived open retried on every pass.
+- **The opt-in proxied native lane serves a bd 1.4 proxy natively again.**
+  With `GC_BEADS_PROXIED_NATIVE=1`, or inside the `gc storage migrate`
+  window that forces the lane on, a proxy whose `proxy.pid` carries bd 1.4's
+  `control_proto` marker is opened through the linked beads library's own
+  proxied arm, which speaks bd's BDPROXY1 handshake, instead of a plain
+  MySQL dial of a data port bd 1.4 serves to the handshake alone. gc's own
+  probe never dials that port, and the open names no server endpoint, so it
+  never falls back to one. A marker the linked library does not speak (a
+  newer bd), or a workspace whose metadata would not route the library
+  through the proxy, is declined from the record with the terminal verdict
+  `data_auth_required`, and reads take the bd front door. The lane used to
+  probe that data port and report the healthy proxy as
+  `backend_unreachable`.
 - **gc's managed Dolt server confines SQL file access on main too (#9902).**
   The `secure_file_priv` hardening that shipped in 1.5.2 is now on main:
   the managed `dolt-config.yaml` (from both gc and the `gc-beads-bd.sh`
