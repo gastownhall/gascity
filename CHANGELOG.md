@@ -1092,6 +1092,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them (see Fixed). Correct or delete the entry, and check that the overrides
   below it, such as an `enabled = false`, still say what you want.
 
+- **With `read_auth_verify_key` set, the dashboard's per-city reads need a
+  read grant too.** The `/api/city/{city}/...` routes (config, supervisor
+  status, dolt trend, rig store health, run summary, run detail and its
+  stream) now answer 401 without an `X-GC-City-Read` grant for that city, as
+  `/v0/city/{city}` reads already did. A dashboard opened straight against
+  such a supervisor shows the "config unavailable" banner and no city data.
+  Serve it through a front you run that mints a fresh read grant for each
+  request, each poll and each stream reconnect included, with the same grant
+  format and audience as `/v0/city` reads (the reference minter,
+  `gc-write-mint --aud gc-city-read`, signs them unchanged). A supervisor
+  without `read_auth_verify_key` serves the dashboard as before, and the
+  host-level `/api` routes (health, builds, git commits) stay open either way.
+
 ### Added
 
 - **`gc doctor` reports the city's bd against the supported bd range
