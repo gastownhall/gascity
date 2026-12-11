@@ -260,6 +260,14 @@ func TestProviderLifecycleProcessEnvProjectsCanonicalDoltPaths(t *testing.T) {
 	t.Setenv("GC_DOLT_PID_FILE", "/tmp/wrong-pid")
 	t.Setenv("GC_DOLT_LOCK_FILE", "/tmp/wrong-lock")
 	t.Setenv("GC_DOLT_CONFIG_FILE", "/tmp/wrong-config")
+	// The absence assertion below must not depend on the ambient environment:
+	// a ready lifecycle env passes inherited shared-server keys through.
+	for _, key := range []string{"BD_DOLT_SHARED_SERVER", "BEADS_DOLT_SHARED_SERVER"} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	envEntries := mustProviderLifecycleProcessEnv(t, cityPath, "exec:"+gcBeadsBdScriptPath(cityPath))
 	env := map[string]string{}
@@ -283,6 +291,13 @@ func TestProviderLifecycleProcessEnvProjectsCanonicalDoltPaths(t *testing.T) {
 	for key, expected := range want {
 		if got := env[key]; got != expected {
 			t.Fatalf("providerLifecycleProcessEnv()[%s] = %q, want %q", key, got, expected)
+		}
+	}
+	// The shared-server opt-out belongs to the bd init paths only; a ready
+	// server-mode scope's steady-state env must not gain it.
+	for _, key := range []string{"BD_DOLT_SHARED_SERVER", "BEADS_DOLT_SHARED_SERVER"} {
+		if got, ok := env[key]; ok {
+			t.Fatalf("providerLifecycleProcessEnv()[%s] = %q, want it absent for a ready server-mode scope", key, got)
 		}
 	}
 }
@@ -4540,6 +4555,18 @@ provider = %q
 			}
 			if _, ok := env["BEADS_DOLT_PROXIED_SERVER"]; ok {
 				t.Errorf("BEADS_DOLT_PROXIED_SERVER should be absent for a legacy city without provider ownership")
+			}
+			// A gc-initiated server-mode init is gc-owned by construction and
+			// has no scope pin yet, so it must carry the shared-server opt-out
+			// itself: under a user-level dolt.shared-server: true, bd init would
+			// otherwise take the host-wide gate and persist the choice.
+			for key, want := range map[string]string{
+				"BD_DOLT_SHARED_SERVER":    "false",
+				"BEADS_DOLT_SHARED_SERVER": "0",
+			} {
+				if got := env[key]; got != want {
+					t.Errorf("%s = %q, want %q on a server-mode bd init", key, got, want)
+				}
 			}
 			for _, key := range []string{"BEADS_DOLT_SERVER_HOST"} {
 				if _, ok := env[key]; ok {
