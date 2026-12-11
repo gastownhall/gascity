@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -122,5 +123,43 @@ func TestBootIdentityIsFresh128BitProcessIdentity(t *testing.T) {
 	}
 	if value, err := randomBootID(failedEntropyReader{}); err == nil || value != "" {
 		t.Fatal("entropy failure fabricated a boot identity")
+	}
+}
+
+func TestConcurrentMasterKeyCreationConvergesOnOneKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "channel", "master.key")
+	const racers = 16
+	start := make(chan struct{})
+	keys := make([][]byte, racers)
+	errs := make([]error, racers)
+	var wg sync.WaitGroup
+	for i := range keys {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			keys[i], errs[i] = loadOrCreateMasterKey(path)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	onDisk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range keys {
+		if errs[i] != nil {
+			t.Fatalf("racer %d: %v", i, errs[i])
+		}
+		if !bytes.Equal(keys[i], onDisk) {
+			t.Fatalf("racer %d returned a key that is not the one on disk: concurrent starts would derive launch keys from different masters", i)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("losing racers left %d entries in the key directory, want only the key", len(entries))
 	}
 }
