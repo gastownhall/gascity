@@ -5161,7 +5161,7 @@ func TestRouteMailCheckInjectStoreSlowEmitsDegradedNotice(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0; stderr=%q stdout=%q", code, stderr.String(), stdout.String())
 	}
-	if got, want := stdout.String(), expectedMailCheckDegradedInjectOutput(); got != want {
+	if got, want := stdout.String(), expectedMailCheckDegradedInjectOutput("mayor"); got != want {
 		t.Fatalf("stdout = %q, want exact degraded notice %q", got, want)
 	}
 	assertMailRouteLog(t, stderr.String(), "api", "error")
@@ -5182,10 +5182,31 @@ func TestRouteMailCheckPartialStoreSlowInjectEmitsDegradedNotice(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0; stderr=%q stdout=%q", code, stderr.String(), stdout.String())
 	}
-	if got, want := stdout.String(), expectedMailCheckDegradedInjectOutput(); got != want {
+	if got, want := stdout.String(), expectedMailCheckDegradedInjectOutput("mayor"); got != want {
 		t.Fatalf("stdout = %q, want exact degraded notice %q", got, want)
 	}
 	assertMailRouteLog(t, stderr.String(), "api", "error")
+}
+
+// A no-argument injecting check names the identity its API probe asked about,
+// the hook's own GC_ALIAS, rather than leaving a bare 'gc mail inbox' that an
+// agent's tool shell resolves to the human mailbox.
+func TestRouteMailCheckInjectStoreSlowNoArgNamesDefaultIdentity(t *testing.T) {
+	cityPath := writeMailTestCity(t)
+	t.Setenv("GC_SESSION_ID", "")
+	t.Setenv("GC_ALIAS", "city.overseer")
+	t.Setenv("GC_AGENT", "")
+	srv := httptest.NewServer(mailProblemHandler(http.StatusServiceUnavailable, "store_slow: mail read timed out after 8s")(t))
+	defer srv.Close()
+	c := api.NewCityScopedClient(srv.URL, "test-city")
+
+	var stdout, stderr bytes.Buffer
+	if code := routeMailCheck(cityPath, nil, true, "", c, "", &stdout, &stderr); code != 0 {
+		t.Fatalf("exit = %d, want 0; stderr=%q stdout=%q", code, stderr.String(), stdout.String())
+	}
+	if got, want := stdout.String(), expectedMailCheckDegradedInjectOutput("city.overseer"); got != want {
+		t.Fatalf("stdout = %q, want exact degraded notice %q", got, want)
+	}
 }
 
 func TestRouteMailCheckPartialStoreSlowNonInjectReturnsError(t *testing.T) {
@@ -5221,7 +5242,7 @@ func TestRouteMailCheckPartialProviderErrorInjectEmitsDegradedNotice(t *testing.
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0; stderr=%q stdout=%q", code, stderr.String(), stdout.String())
 	}
-	if got, want := stdout.String(), expectedMailCheckPartialDegradedInjectOutput(); got != want {
+	if got, want := stdout.String(), expectedMailCheckPartialDegradedInjectOutput("mayor"); got != want {
 		t.Fatalf("stdout = %q, want exact degraded notice %q", got, want)
 	}
 	assertMailRouteLog(t, stderr.String(), "api", "error")
@@ -5272,12 +5293,12 @@ func TestRouteMailCheckStoreSlowNonInjectReturnsError(t *testing.T) {
 	}
 }
 
-func expectedMailCheckDegradedInjectOutput() string {
-	return "<system-reminder>\n" + mailCheckDegradedNotice + "\n</system-reminder>\n"
+func expectedMailCheckDegradedInjectOutput(mailbox string) string {
+	return "<system-reminder>\n[mail check degraded — store slow; run 'gc mail inbox " + mailbox + "' when the factory load drops]\n</system-reminder>\n"
 }
 
-func expectedMailCheckPartialDegradedInjectOutput() string {
-	return "<system-reminder>\n" + mailCheckPartialDegradedNotice + "\n</system-reminder>\n"
+func expectedMailCheckPartialDegradedInjectOutput(mailbox string) string {
+	return "<system-reminder>\n[mail check degraded — partial provider read; run 'gc mail inbox " + mailbox + "' after the provider recovers]\n</system-reminder>\n"
 }
 
 func TestRouteMailPeekStoreSlowDoesNotFallback(t *testing.T) {
