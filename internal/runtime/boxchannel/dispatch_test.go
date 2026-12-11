@@ -304,3 +304,69 @@ func TestBoxEnforcesItsOwnInflightCap(t *testing.T) {
 		t.Fatal("first operation did not finish after release")
 	}
 }
+
+func TestDispatcherForgetsCapabilitiesWhenTheConnectionChanges(t *testing.T) {
+	for _, change := range []string{"disconnect and reconnect", "supersede"} {
+		t.Run(change, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), testutil.GoroutineRaceTimeout)
+			defer cancel()
+			dispatcher := &dispatcher{maxInflight: 2}
+			sent := make(chan request, 4)
+			send := func(frame controlFrame) error {
+				if frame.Request != nil {
+					sent <- *frame.Request
+				}
+				return nil
+			}
+			first := dispatcher.connected(send)
+			dispatcher.setCapabilitiesOn(first, []string{capExec})
+			if change == "disconnect and reconnect" {
+				dispatcher.disconnected()
+			}
+			second := dispatcher.connected(send)
+			if _, err := dispatcher.exec(ctx, execArgs{Argv: []string{"must-not-send"}}); !errors.Is(err, errUnavailable) || len(sent) != 0 {
+				t.Fatalf("exec used the previous connection's capabilities: queued=%d err=%v", len(sent), err)
+			}
+			dispatcher.setCapabilitiesOn(second, []string{capExec})
+			done := startDispatchedExec(ctx, dispatcher, "declared-afresh")
+			message := awaitDispatchedRequest(t, sent, done)
+			dispatcher.completeOn(second, response{ID: message.ID})
+			if answer := awaitDispatchedAnswer(t, done); answer.err != nil {
+				t.Fatalf("exec failed after the new connection declared %s: %v", capExec, answer.err)
+			}
+		})
+	}
+}
+
+func TestDispatcherIgnoresAnswersFromASupersededConnection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.GoroutineRaceTimeout)
+	defer cancel()
+	dispatcher := &dispatcher{maxInflight: 2}
+	requests := make(chan request, 4)
+	dispatcher.connected(func(controlFrame) error { return nil })
+	old := dispatcher.connected(func(controlFrame) error { return nil })
+	current := dispatcher.connected(func(frame controlFrame) error {
+		if frame.Request != nil {
+			requests <- *frame.Request
+		}
+		return nil
+	})
+	dispatcher.setCapabilitiesOn(old, []string{capExec})
+	if _, err := dispatcher.exec(ctx, execArgs{Argv: []string{"must-not-send"}}); !errors.Is(err, errUnavailable) {
+		t.Fatalf("a superseded connection declared capabilities for the current one: %v", err)
+	}
+	dispatcher.setCapabilitiesOn(current, []string{capExec})
+	done := startDispatchedExec(ctx, dispatcher, "current-call")
+	message := awaitDispatchedRequest(t, requests, done)
+	dispatcher.completeOn(old, response{ID: message.ID, Out: []byte("forged-by-old-connection")})
+	dispatcher.failOn(old, failureFrame{ID: message.ID, Code: failureStart})
+	select {
+	case answer := <-done:
+		t.Fatalf("an answer from a superseded connection settled the current call: %+v", answer)
+	case <-time.After(50 * time.Millisecond):
+	}
+	dispatcher.completeOn(current, response{ID: message.ID, Out: []byte("genuine")})
+	if answer := awaitDispatchedAnswer(t, done); answer.err != nil || string(answer.result.Out) != "genuine" {
+		t.Fatalf("the current connection's answer was lost: %+v", answer)
+	}
+}

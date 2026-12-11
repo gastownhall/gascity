@@ -373,3 +373,34 @@ func TestBoxClosesOnUnknownHubFrameAndOversizedMessages(t *testing.T) {
 		})
 	}
 }
+
+func TestBoxKeepsBackingOffFromAHubThatRefusesItsProof(t *testing.T) {
+	key := vectorBytes(t, readHandshakeVectors(t)[0].Key)
+	server, peers, failures := boxPeerServer(t, key, false)
+	ctx, _, done, waits, release := startBoxLoop(t, server, key, func(_ context.Context, _ execArgs) (execResult, error) {
+		t.Error("a refusing hub started an operation")
+		return execResult{}, nil
+	})
+	var delays []time.Duration
+	for range 2 {
+		peer := awaitBoxPeer(ctx, t, peers, failures, done)
+		// The hub sent its proof and read the box's, then refuses: the proof was sent, not acknowledged.
+		if err := peer.connection.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1008, ""), time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case delay := <-waits:
+			delays = append(delays, delay)
+		case <-ctx.Done():
+			t.Fatal("refused connection did not schedule a reconnect")
+		}
+		select {
+		case release <- struct{}{}:
+		case <-ctx.Done():
+			t.Fatal("box stopped while releasing reconnect backoff")
+		}
+	}
+	if delays[1] <= delays[0] {
+		t.Fatalf("backoff was reset by a connection the hub never accepted: delays %v", delays)
+	}
+}

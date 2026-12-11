@@ -146,7 +146,7 @@ func (d *dispatcher) disconnected() {
 // connected installs send as the new connection's writer. A connection that
 // replaces one still installed (a supersede) answers the old connection's
 // pending calls with errUnavailable, since their responses can no longer arrive.
-func (d *dispatcher) connected(send func(controlFrame) error) {
+func (d *dispatcher) connected(send func(controlFrame) error) uint64 {
 	d.mu.Lock()
 	reconnect := d.lost || d.send != nil
 	var orphaned map[uint64]*pendingExec
@@ -162,6 +162,7 @@ func (d *dispatcher) connected(send func(controlFrame) error) {
 	if reconnect {
 		d.metrics.addReconnect()
 	}
+	return 0
 }
 
 // boxDispatcher is the box side: it enforces its own in-flight cap, runs
