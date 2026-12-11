@@ -169,7 +169,7 @@ func (p *decidePass) indexRealization() {
 	x.workByAssignee = make(map[string][]int)
 	x.workByID = make(map[string][]int)
 	for i, wb := range p.poolWork {
-		if wb.Status != "open" && wb.Status != "in_progress" {
+		if !beads.IsOpenStatus(wb.Status) && wb.Status != "in_progress" {
 			continue
 		}
 		x.workByID[wb.ID] = append(x.workByID[wb.ID], i)

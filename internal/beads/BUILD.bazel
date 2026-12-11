@@ -87,6 +87,8 @@ go_test(
         "bead_database_dirs_internal_test.go",
         "beads_test.go",
         "binary_versions_test.go",
+        "blocked_status_internal_test.go",
+        "blocked_status_test.go",
         "cached_read_exact_test.go",
         "caching_store_batch_reads_test.go",
         "caching_store_batch_test.go",

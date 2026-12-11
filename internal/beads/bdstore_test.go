@@ -3435,7 +3435,9 @@ func TestBdStoreStatusMapping(t *testing.T) {
 	}{
 		{"open", nil, "open", false, false},
 		{"in_progress", nil, "in_progress", false, false},
-		{"blocked", nil, "open", false, false},
+		{"blocked", nil, "blocked", false, false},
+		{"hooked", nil, "open", false, false},
+		{"pinned", nil, "open", false, false},
 		{"deferred", nil, "open", true, true},
 		// bd's deferred status is a deferral in its own right, dated or not
 		// (#6207): the date only says when bd's sweep may lift it, so both
@@ -6644,5 +6646,26 @@ func TestBdStoreClaimNonRefusalFailureStaysAnError(t *testing.T) {
 	_, ok, err := beads.NewBdStore("/city", runner).Claim("bd-42")
 	if err == nil || ok {
 		t.Fatalf("Claim = (ok=%v, err=%v), want an error for a failure that is not a claim refusal", ok, err)
+	}
+}
+
+// TestBdStoreGetCarriesBlockedStatus pins that bd's explicit blocked status
+// survives the read model instead of collapsing to open (ga-q7x1ma).
+func TestBdStoreGetCarriesBlockedStatus(t *testing.T) {
+	runner := fakeRunner(map[string]struct {
+		out []byte
+		err error
+	}{
+		`bd show --json bd-x`: {
+			out: []byte(`[{"id":"bd-x","title":"test","status":"blocked","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`),
+		},
+	})
+	s := beads.NewBdStore("/city", runner)
+	b, err := s.Get("bd-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Status != "blocked" {
+		t.Errorf("Status = %q, want %q (bd reports the bead blocked)", b.Status, "blocked")
 	}
 }

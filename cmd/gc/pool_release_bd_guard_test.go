@@ -397,6 +397,56 @@ func TestReleaseOrphanedPoolAssignments_BdStoreKeepsStoreDeferredRow(t *testing.
 	}
 }
 
+// TestOrphanReleasesKeepABdBlockedRowBlockedAndAssigned pins both orphan
+// releases on a row bd records blocked. The read model carries bd's blocked as
+// its own status, and the tick's cached open read lists it with the open set,
+// so each release sees it with a dead assignee. Releasing re-routes the claim
+// now, which a blocked bead is not open for: it keeps its status and holder,
+// and nothing is written.
+func TestOrphanReleasesKeepABdBlockedRowBlockedAndAssigned(t *testing.T) {
+	deadSeat := seedSessionInfo(beads.Bead{
+		ID:     "gcs-dead",
+		Status: "open",
+		Metadata: map[string]string{
+			"template":     "worker",
+			"session_name": "worker-dead",
+			"state":        "asleep",
+			"pool_managed": "true",
+		},
+	})
+	for _, tc := range []struct {
+		name    string
+		release func(store beads.Store, wb beads.Bead) []releasedPoolAssignment
+	}{
+		{name: "dead-assignee sweep", release: sweepOrphanedPoolRow},
+		{name: "confirmed orphan seat", release: func(store beads.Store, wb beads.Bead) []releasedPoolAssignment {
+			return releaseConfirmedOrphanSessionWork(testPoolReleaseConfig(), store, nil, []beads.Bead{wb}, []beads.Store{store}, deadSeat)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ledger := newBdGuardLedger("blocked", "worker-dead", nil)
+			store := beads.NewBdStoreWithPrefix(t.TempDir(), ledger.run, "bd")
+			wb, err := store.Get(ledger.row().ID)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if wb.Status != "blocked" {
+				t.Fatalf("snapshot status = %q, want bd's blocked carried through the read model", wb.Status)
+			}
+
+			if released := tc.release(store, wb); len(released) != 0 {
+				t.Fatalf("released = %#v, want none: a blocked row keeps its claim", released)
+			}
+			if len(ledger.updates) != 0 {
+				t.Fatalf("bd updates = %v, want no write to a row bd records blocked", ledger.updates)
+			}
+			if got := ledger.row(); got.Status != "blocked" || got.Assignee != "worker-dead" {
+				t.Fatalf("row = status %q assignee %q, want blocked and still assigned to worker-dead", got.Status, got.Assignee)
+			}
+		})
+	}
+}
+
 // TestReleaseOrphanedPoolAssignments_BdStoreReleasesStoreWokenRow is the other
 // half of issue #6207's release contract: once the store wakes the row a
 // release kept (status back to open, defer_until cleared, as bd's sweep or

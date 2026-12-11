@@ -3915,7 +3915,7 @@ gc ready [flags]
 | `--limit` | int |  | max beads to return (0 = unlimited) |
 | `--metadata-field` | stringArray |  | require metadata "key=value", or bare "key" for any non-empty value (repeatable) |
 | `--sort` | string |  | sort order: oldest\|newest (default: canonical ready order) |
-| `--status` | string |  | list beads in this status instead of ready work: open\|in_progress\|blocked\|closed |
+| `--status` | string |  | list beads in this status instead of ready work: open\|in_progress\|blocked\|closed (open is the open set: open and blocked beads) |
 | `--unassigned` | bool |  | only unassigned work |
 | `--until-unblocked` | bool |  | with --status in_progress, end the answer at its first unblocked row, resolving no row past it |
 

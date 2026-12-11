@@ -106,3 +106,22 @@ func TestChildStats(t *testing.T) {
 		})
 	}
 }
+
+// TestChildStatsCountsBlockedWispAsOpen pins that a blocked wisp is an open
+// iteration, as it was when bd's blocked status read "open".
+func TestChildStatsCountsBlockedWispAsOpen(t *testing.T) {
+	const bead = "root-1"
+	got := childStats([]BeadInfo{
+		{ID: "o1", Status: "open", IdempotencyKey: IdempotencyKey(bead, 2)},
+		{ID: "b1", Status: "blocked", IdempotencyKey: IdempotencyKey(bead, 4)},
+	}, bead)
+	want := ChildStats{
+		HighestClosedIter: -1,
+		HighestOpen:       BeadInfo{ID: "b1", Status: "blocked", IdempotencyKey: IdempotencyKey(bead, 4)},
+		HighestOpenIter:   4,
+		HighestOpenFound:  true,
+	}
+	if got != want {
+		t.Errorf("childStats() =\n  %+v\nwant\n  %+v", got, want)
+	}
+}

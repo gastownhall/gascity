@@ -234,6 +234,9 @@ func (f *FakeBd) list(flags map[string][]string) ([]byte, error) {
 	if v, ok := lastFlag(flags, "--status"); ok {
 		query.Status = v
 		query.IncludeClosed = query.IncludeClosed || v == "closed"
+		// bd matches the stored status literally; a non-Live "open" would
+		// widen to Gas City's open set (beads.IsOpenStatus).
+		query.Live = true
 	}
 	if v, ok := lastFlag(flags, "--assignee"); ok {
 		query.Assignee = v
@@ -345,6 +348,8 @@ func (f *FakeBd) query(flags map[string][]string, positional []string) ([]byte, 
 		case "status":
 			query.Status = v
 			query.IncludeClosed = query.IncludeClosed || v == "closed"
+			// bd matches the stored status literally, as in list.
+			query.Live = true
 		case "type":
 			query.Type = v
 		case "label":

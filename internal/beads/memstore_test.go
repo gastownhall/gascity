@@ -20,6 +20,7 @@ func TestMemStore(t *testing.T) {
 	beadstest.RunCloseReasonTests(t, factory)
 	beadstest.RunCloseNotificationTests(t, func(*testing.T) beads.Store { return beads.NewMemStore() })
 	beadstest.RunCloseReasonAfterReopenTests(t, factory)
+	beadstest.RunReopenBlockedStatusTests(t, factory)
 	beadstest.RunFenceConformance(t, factory)
 }
 

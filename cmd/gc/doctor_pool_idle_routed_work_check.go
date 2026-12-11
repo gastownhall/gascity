@@ -239,12 +239,14 @@ func (c *poolIdleRoutedWorkCheck) collectIdleInstances(store beads.Store, pools 
 // full-store scan. canceled is polled before each candidate's dependency
 // reads so an abandoned check stops issuing store calls.
 func unclaimedRoutedWork(store beads.Store, template string, canceled func() bool) ([]string, error) {
-	// Live so bd's raw --status=open filter drops blocked/deferred rows
-	// before mapBdStatus collapses them into "open" and the check reports
-	// work the instance is correct to leave alone (same tradeoff as
-	// listOpenForControllerDemandLive). FederatedReadTier because a
-	// relocated class leg answers at exactly the tier asked. Dependencies are
-	// checked separately because blocked work can still have status=open.
+	// Live so bd's raw --status=open filter drops blocked and deferred rows
+	// before the read model hands them to the check (blocked as an open-set
+	// member of a cached Status:"open" list, deferred folded to "open") and
+	// the check reports work the instance is correct to leave alone (same
+	// tradeoff as listOpenForControllerDemandLive). FederatedReadTier because
+	// a relocated class leg answers at exactly the tier asked. Dependencies
+	// are checked separately because dependency-blocked work can still have
+	// status=open.
 	live := beads.HandlesFor(store).Live
 	items, err := live.List(beads.ListQuery{
 		Status:   "open",

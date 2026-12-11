@@ -109,9 +109,10 @@ func (s *NativeDoltStore) Count(ctx context.Context, query ListQuery, excludeTyp
 //     predicate; List's callers apply it post-hydration.
 //   - non-default tiers: nativeIssueFilterFromListQuery defers the wisp
 //     tier filter to ApplyListQuery, so the backend result is a superset.
-//   - Status "open": translated to an exclude-list (closed, in_progress)
-//     while Matches requires status == "open" exactly, so beads in any
-//     other non-excluded status would be overcounted.
+//   - Status "open": a non-Live "open" is translated to an exclude-list
+//     (closed, in_progress) whose rows Matches keeps as the open set, while
+//     a Live "open" is bd's raw open (nativeListPushesRawOpen). Count has
+//     no Live-aware translation, so it keeps refusing the shape.
 //   - Assignees / ParentIDs / IDs / SeekAfter / UpdatedBefore: not translated
 //     into the filter at all; List narrows them Go-side.
 //   - Metadata / CreatedBefore / ParentID: translated, but List re-applies

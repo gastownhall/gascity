@@ -173,10 +173,13 @@ func TestDoltliteReadStoreRecordsSourceStatus(t *testing.T) {
 	if _, err := writer.Exec(`UPDATE issues SET status = 'blocked' WHERE id = 'gc-ready'`); err != nil {
 		t.Fatalf("parking gc-ready: %v", err)
 	}
+	if _, err := writer.Exec(`UPDATE issues SET status = 'hooked' WHERE id = 'gc-parent'`); err != nil {
+		t.Fatalf("hooking gc-parent: %v", err)
+	}
 
 	for _, tt := range []struct{ id, status, source string }{
-		{"gc-ready", "open", "blocked"},
-		{"gc-parent", "open", "open"},
+		{"gc-ready", "blocked", "blocked"},
+		{"gc-parent", "open", "hooked"},
 		{"gc-assigned-progress", "in_progress", "in_progress"},
 	} {
 		got, err := store.Get(tt.id)

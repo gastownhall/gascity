@@ -38097,12 +38097,12 @@
             }
           },
           {
-            "description": "Filter by bead status.",
+            "description": "Filter by bead status. \"open\" is the open set: open and blocked beads. \"blocked\" matches blocked beads exactly.",
             "explode": false,
             "in": "query",
             "name": "status",
             "schema": {
-              "description": "Filter by bead status.",
+              "description": "Filter by bead status. \"open\" is the open set: open and blocked beads. \"blocked\" matches blocked beads exactly.",
               "type": "string"
             }
           },
@@ -60045,12 +60045,12 @@
             }
           },
           {
-            "description": "List beads in this status instead of ready work.",
+            "description": "List beads in this status instead of ready work. \"open\" is the open set: open and blocked beads.",
             "explode": false,
             "in": "query",
             "name": "status",
             "schema": {
-              "description": "List beads in this status instead of ready work.",
+              "description": "List beads in this status instead of ready work. \"open\" is the open set: open and blocked beads.",
               "enum": [
                 "open",
                 "in_progress",

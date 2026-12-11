@@ -14576,7 +14576,7 @@ export type GetV0CityByCityNameBeadsData = {
          */
         limit?: number;
         /**
-         * Filter by bead status.
+         * Filter by bead status. "open" is the open set: open and blocked beads. "blocked" matches blocked beads exactly.
          */
         status?: string;
         /**
@@ -22728,7 +22728,7 @@ export type GetV0CityByCityNameWorkReadyData = {
          */
         limit?: number;
         /**
-         * List beads in this status instead of ready work.
+         * List beads in this status instead of ready work. "open" is the open set: open and blocked beads.
          */
         status?: 'open' | 'in_progress' | 'blocked' | 'closed';
     };

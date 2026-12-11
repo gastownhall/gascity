@@ -128,8 +128,9 @@ func demandLegCache(store beads.Store) (cache *beads.CachingStore, exact bool) {
 // v2DemandReads is the v2 allocator's demand reads for one pass, at one
 // clock (now). Per read:
 //
-//   - RawOpen and ReadyAll on an exact leg: the cache's List{open}, less the
-//     rows the backing's Live "open" leaves out (beads.LiveOpenLeavesOut),
+//   - RawOpen and ReadyAll on an exact leg: the cache's List{open} kept to
+//     raw "open" rows (the open set's blocked rows are parked, not demand),
+//     less the rows the backing's Live "open" leaves out (beads.LiveOpenLeavesOut),
 //     and its strict ReadyContext, falling back to Ready, which reads the
 //     local backing. On an exact backing the cached status is the raw status
 //     and the cached ready projection is complete.
@@ -137,8 +138,8 @@ func demandLegCache(store beads.Store) (cache *beads.CachingStore, exact bool) {
 //     legacy's own live read. A missing source, or one past its freshness,
 //     is a PartialResultError with no rows: the collectors
 //     mark the leg's templates partial (retain, block create) instead of
-//     reading zero demand. A bd leg's cache folds blocked work into "open"
-//     (EB-42o8), so it is never read for these.
+//     reading zero demand. A bd leg's cache folds deferred, review and
+//     testing work into "open" (EB-42o8), so it is never read for these.
 //   - ReadyAll on a split city's gate leg (crossStoreGateLegs), exact or not:
 //     the recording's Ready as the lane gated it (legRecording.gatedReady),
 //     because judging a row's cross-store blockers reads other stores. One
@@ -200,17 +201,18 @@ func (r *v2DemandReads) RawOpen(store beads.Store) ([]beads.Bead, error) {
 	})
 }
 
-// exactLegRawOpen is an exact leg's raw open from its cache's open rows: those
-// rows less the ones the backing's own Live "open" leaves out
-// (beads.LiveOpenLeavesOut). It returns a new slice, since rows may alias the
-// cache.
+// exactLegRawOpen is an exact leg's raw open from its cache's open rows: the
+// rows whose status is exactly "open" (a non-Live Status "open" list also
+// returns the open set's blocked rows, which are parked, never demand), less
+// the ones the backing's own Live "open" leaves out (beads.LiveOpenLeavesOut).
+// It returns a new slice, since rows may alias the cache.
 func exactLegRawOpen(rows []beads.Bead, now time.Time) []beads.Bead {
 	if len(rows) == 0 {
 		return rows
 	}
 	out := make([]beads.Bead, 0, len(rows))
 	for _, b := range rows {
-		if !beads.LiveOpenLeavesOut(b, now) {
+		if b.Status == "open" && !beads.LiveOpenLeavesOut(b, now) {
 			out = append(out, b)
 		}
 	}

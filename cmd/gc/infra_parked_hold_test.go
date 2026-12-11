@@ -63,6 +63,29 @@ func TestInfraCarryParkedHoldIsPureAndLeavesTheCallersMap(t *testing.T) {
 	}
 }
 
+// TestInfraCarryHoldsABdBlockedRowOpen: a bd-backed read keeps bd's blocked as
+// its own status, and the copy still holds the parked row open, as it holds
+// every parked status. Its carry is the one a row read with blocked folded to
+// open gets, so a copy an earlier build wrote compares equal, and the reverse
+// returns the untouched row blocked.
+func TestInfraCarryHoldsABdBlockedRowOpen(t *testing.T) {
+	read := infraCarryParkedHold(beads.Bead{ID: "gc-1", Status: "blocked", SourceStatus: "blocked", Metadata: beads.StringMap{"k": "v"}})
+	folded := infraCarryParkedHold(beads.Bead{ID: "gc-1", Status: "open", SourceStatus: "blocked", Metadata: beads.StringMap{"k": "v"}})
+	if diff := beadCopyDifference(read, folded); diff != "" {
+		t.Fatalf("a blocked row carries unlike the folded one: %s", diff)
+	}
+	if read.Status != "open" || read.DeferUntil == nil || !read.DeferUntil.Equal(infraParkedDeferUntil) {
+		t.Fatalf("carried status %q until %v, want open until %v", read.Status, read.DeferUntil, infraParkedDeferUntil)
+	}
+	got, err := reverseParkedHold(read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "blocked" || got.DeferUntil != nil {
+		t.Errorf("restored status %q until %v, want blocked with no deferral", got.Status, got.DeferUntil)
+	}
+}
+
 // TestReverseParkedHold: the reverse restores the recorded hold on a row the
 // split city still holds parked, keeps what the split city made of a row it
 // released, and refuses a record that does not parse.

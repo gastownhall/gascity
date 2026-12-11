@@ -72,3 +72,49 @@ func TestReadRefusesANegativeLimitBeforeReadingAnyStore(t *testing.T) {
 		t.Fatalf("--limit 0 = %v, want every row (0 is unlimited)", got)
 	}
 }
+
+// TestOpenStatusLegIncludesBlockedRows pins `--status open` as the open set
+// (beads.IsOpenStatus): a blocked root stays in the open leg, where callers
+// read it before bd's blocked status reached the read model, and the blocked
+// leg answers it exactly.
+func TestOpenStatusLegIncludesBlockedRows(t *testing.T) {
+	store := beads.NewMemStore()
+	ids := make(map[string]string)
+	for _, status := range []string{"open", "blocked", "in_progress", "closed"} {
+		created, err := store.Create(beads.Bead{Title: status + " bead", Type: "task"})
+		if err != nil {
+			t.Fatalf("create %s bead: %v", status, err)
+		}
+		if status != "open" {
+			s := status
+			if err := store.Update(created.ID, beads.UpdateOpts{Status: &s}); err != nil {
+				t.Fatalf("set %s: %v", status, err)
+			}
+		}
+		ids[status] = created.ID
+	}
+	legs := []Leg{{Label: "city", Store: store}}
+
+	for _, tc := range []struct {
+		status string
+		want   []string
+	}{
+		{status: StatusOpen, want: []string{ids["open"], ids["blocked"]}},
+		{status: StatusBlocked, want: []string{ids["blocked"]}},
+	} {
+		rows, err := Read(legs, Query{Status: tc.status})
+		if err != nil {
+			t.Fatalf("Read(--status %s): %v", tc.status, err)
+		}
+		var got []string
+		for _, row := range rows {
+			got = append(got, row.ID)
+		}
+		slices.Sort(got)
+		want := slices.Clone(tc.want)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Errorf("Read(--status %s) = %v, want %v", tc.status, got, want)
+		}
+	}
+}

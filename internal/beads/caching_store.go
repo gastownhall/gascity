@@ -429,7 +429,10 @@ const (
 	cacheDegraded
 )
 
-var partialPrimeStatuses = []string{"open", "in_progress"}
+// partialPrimeStatuses are the status legs PrimeActive lists. The blocked leg
+// completes the open set (IsOpenStatus) a partial cache serves for a non-Live
+// Status "open": a bd-backed store answers "open" with bd's raw open alone.
+var partialPrimeStatuses = []string{"open", "blocked", "in_progress"}
 
 type cacheProblemLogState struct {
 	lastAt     time.Time
@@ -1557,8 +1560,11 @@ func (c *CachingStore) fetchDirtyOverlay(todo []string, suppressed map[string]st
 	return fetched, nil
 }
 
-// PrimeActive loads the common active bead statuses (open + in_progress) across
-// both persistent issues and ephemeral wisps into the cache. These are fast indexed
+// PrimeActive loads the common active bead statuses (partialPrimeStatuses:
+// open, blocked and in_progress) across both persistent issues and ephemeral
+// wisps into the cache. A bead two legs list (a store whose non-Live "open"
+// already answers the open set, or a bead that moved between the reads)
+// merges by ID, keeping the later leg's row. These are fast indexed
 // queries that populate enough data for
 // startup paths without waiting for a full scan. The cache enters
 // cachePartial state: filtered active queries and Get hit cache for primed
@@ -1583,9 +1589,20 @@ func (c *CachingStore) PrimeActive() error {
 		all = append(all, beads...)
 	}
 	beadMap := make(map[string]Bead, len(all))
+	slot := make(map[string]int, len(all))
+	merged := all[:0]
 	for _, b := range all {
+		// A bead listed twice keeps the later row: the legs are read in
+		// order, so the later read is the newer one.
 		beadMap[b.ID] = cloneBead(b)
+		if i, dup := slot[b.ID]; dup {
+			merged[i] = b
+			continue
+		}
+		slot[b.ID] = len(merged)
+		merged = append(merged, b)
 	}
+	all = merged
 	depMap, depsComplete, depErr := c.fetchDepsForBeads(beadMap)
 	if depErr != nil {
 		partialErr = errors.Join(partialErr, depErr)

@@ -179,3 +179,91 @@ func TestSQLiteClaimRefusesAnOpenRowDeferredIntoTheFuture(t *testing.T) {
 		t.Fatalf("the holder's reclaim = (%+v, %v, %v), want a no-op success at revision %d", got, ok, err, held.Revision)
 	}
 }
+
+// TestSQLiteReadyAndClaimExcludeBlockedRows pins a SQLite store's treatment of
+// a row stored as "blocked" (ga-q7x1ma): the store records raw statuses, so a
+// blocked row serves back as "blocked" and is selected exactly by
+// Status:"blocked" — while Ready's b.status='open' predicate and Claim's exact
+// claimable-status gate (sqlite_store_claim.go) keep it out of offered and
+// claimable work. These sites never folded blocked into open, so this is a
+// pin of behavior that predates the split, not a change: it exists so a future
+// edit that widens Ready or Claim to the open set fails here, deliberately.
+// The non-Live "open" exclusion is SQLite's accepted raw-SQL pushdown: the
+// store filters b.status in SQL before ListQuery.Matches can widen "open" to
+// the open set, so a blocked row is absent from a SQLite list's "open" the
+// same way it is from a Live one. Only the exactLegRawOpen demand leg
+// (cmd/gc allocator_demand_reads.go) reads that shape for work, and it
+// re-filters Go-side.
+func TestSQLiteReadyAndClaimExcludeBlockedRows(t *testing.T) {
+	store := newReadySQLiteStore(t)
+	mk := func(title, status string) Bead {
+		t.Helper()
+		created, err := store.Create(Bead{Title: title, Type: "task", Status: status})
+		if err != nil {
+			t.Fatalf("Create(%q): %v", title, err)
+		}
+		stored, err := store.Get(created.ID)
+		if err != nil {
+			t.Fatalf("Get(%q): %v", title, err)
+		}
+		return stored
+	}
+	open := mk("open", "open")
+	blocked := mk("blocked", "blocked")
+
+	// A blocked row serves back carrying its status, and Status:"blocked"
+	// selects it exactly.
+	got, err := store.Get(blocked.ID)
+	if err != nil {
+		t.Fatalf("Get(blocked): %v", err)
+	}
+	if got.Status != "blocked" {
+		t.Fatalf("Get(blocked).Status = %q, want %q", got.Status, "blocked")
+	}
+	rows, err := store.List(ListQuery{Status: "blocked", AllowScan: true})
+	if err != nil {
+		t.Fatalf("List(blocked): %v", err)
+	}
+	if ids := readyBeadIDs(rows); len(ids) != 1 || ids[0] != blocked.ID {
+		t.Fatalf("List(blocked) = %v, want [%s]", ids, blocked.ID)
+	}
+
+	// Ready offers only genuinely open work: the blocked row is excluded.
+	ready, err := store.Ready()
+	if err != nil {
+		t.Fatalf("Ready: %v", err)
+	}
+	if ids := readyBeadIDs(ready); len(ids) != 1 || ids[0] != open.ID {
+		t.Fatalf("Ready = %v, want [%s]: a blocked row must not be offered", ids, open.ID)
+	}
+
+	// A non-Live "open" list pushes b.status into SQL, so it keeps the raw
+	// answer — the accepted gap noted above; a Live "open" is raw by contract.
+	for _, tc := range []struct {
+		name string
+		live bool
+	}{{"cached open", false}, {"live open", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := store.List(ListQuery{Status: "open", Live: tc.live, AllowScan: true})
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if ids := readyBeadIDs(rows); len(ids) != 1 || ids[0] != open.ID {
+				t.Fatalf("List = %v, want [%s]", ids, open.ID)
+			}
+		})
+	}
+
+	// Claim refuses a blocked bead without touching the row.
+	claimed, ok, err := store.Claim(blocked.ID, "worker")
+	if err != nil || ok {
+		t.Fatalf("Claim(blocked) = (%+v, %v, %v), want a refusal", claimed, ok, err)
+	}
+	after, err := store.Get(blocked.ID)
+	if err != nil {
+		t.Fatalf("Get after Claim: %v", err)
+	}
+	if after.Status != "blocked" || after.Assignee != "" || after.Revision != got.Revision {
+		t.Fatalf("the refused Claim wrote the row: before=%+v after=%+v", got, after)
+	}
+}

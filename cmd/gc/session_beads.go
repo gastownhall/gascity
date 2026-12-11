@@ -1462,7 +1462,7 @@ func killedSeatSnapshotHasRoutedClaim(cfg *config.City, assigned []beads.Bead, i
 	}
 	for _, b := range assigned {
 		routed := strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey]) != "" || strings.TrimSpace(b.Metadata[beadmeta.RunTargetMetadataKey]) != ""
-		if b.Status == "open" && identities[strings.TrimSpace(b.Assignee)] && routed {
+		if beads.IsOpenStatus(b.Status) && identities[strings.TrimSpace(b.Assignee)] && routed {
 			return true
 		}
 	}

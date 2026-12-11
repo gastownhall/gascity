@@ -181,6 +181,7 @@ func TestFileStore(t *testing.T) {
 	beadstest.RunCloseReasonTests(t, factory)
 	beadstest.RunCloseNotificationTests(t, open)
 	beadstest.RunCloseReasonAfterReopenTests(t, factory)
+	beadstest.RunReopenBlockedStatusTests(t, factory)
 	beadstest.RunFenceConformance(t, factory)
 }
 

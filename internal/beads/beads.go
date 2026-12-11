@@ -127,7 +127,7 @@ var ErrBDSilentFallback = errors.New("bd silent fallback to on-disk auto-import"
 type Bead struct {
 	ID        string    `json:"id"`
 	Title     string    `json:"title"`
-	Status    string    `json:"status"`     // "open", "in_progress", "closed"
+	Status    string    `json:"status"`     // "open", "blocked", "in_progress", "closed"
 	Type      string    `json:"issue_type"` // "task" default; matches bd wire format
 	Priority  *int      `json:"priority,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
@@ -228,7 +228,7 @@ type Bead struct {
 	// forward to their close. Reopening clears it.
 	CloseReason string `json:"close_reason,omitempty"`
 	// IndefinitelyDeferred preserves bd's status-based deferral after richer
-	// statuses normalize to Gas City's three-state model. It is set whenever
+	// statuses fold into Gas City's "open". It is set whenever
 	// the store records bd's deferred status, dated or not: defer_until only
 	// names when bd's own sweep may lift the deferral, and gc honors the lift
 	// once the store records it (#6207). Cache notifications restore
@@ -247,8 +247,8 @@ type Bead struct {
 	// decision, not a consequence of this tag.
 	IndefinitelyDeferred bool `json:"-"`
 	// SourceStatus is the status the backing store recorded, as read, before
-	// Status folded it into Gas City's three-state model: bd's blocked,
-	// deferred, review, testing, hooked and pinned all read as "open". Empty
+	// Status folded it into Gas City's statuses: bd's deferred, review,
+	// testing, hooked and pinned all read as "open" (blocked passes through). Empty
 	// means the store did not report one, or an explicit status transition
 	// (setBeadStatus) or an event-carried status superseded it. Like
 	// IndefinitelyDeferred it is store-internal and json:"-". CachingStore
@@ -899,6 +899,25 @@ func ReadinessWorkOutcome(metadata map[string]string) string {
 // Ready() results by default.
 func IsReadyExcludedType(t string) bool {
 	return readyExcludeTypes[t]
+}
+
+// IsOpenStatus reports whether status is in Gas City's open set: "open" or
+// "blocked". A blocked bead is unfinished work that is parked, not started, so
+// it is open work for every question that asks whether work is still pending.
+//
+// Each comparison of a bead status with "open" asks one of three questions,
+// and the question picks the comparison:
+//
+//   - Pending or live: is this work still unfinished, owned, or counted as
+//     open? Use IsOpenStatus.
+//   - Claimable or raw open: may this bead be readied, claimed, served as
+//     demand, or re-routed now? Compare exactly with "open": bd leaves blocked
+//     out of its ready set and refuses to claim it (IsReadyCandidateForTier).
+//   - Value identity: a query or write input, a Reopen short-circuit, an
+//     encoder rewrite, or an invariant on a bead Gas City created. Compare
+//     exactly.
+func IsOpenStatus(status string) bool {
+	return status == "open" || status == "blocked"
 }
 
 // IsReadyCandidate reports whether a bead passes the store-independent default

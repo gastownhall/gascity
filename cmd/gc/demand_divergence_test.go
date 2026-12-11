@@ -144,6 +144,15 @@ func TestDivergenceClassification(t *testing.T) {
 			wantClass: events.DemandClaimBlocked, wantStat: "open",
 		},
 		{
+			// A trigger row bd parked with its own blocked status. The read model
+			// carries that through as Status "blocked" now; the row must keep the
+			// classification it had when the fold read it as "open" —
+			// status_blocked, never benign.
+			name: "bd status-blocked", triggerID: "wb-1",
+			bead:      beads.Bead{ID: "wb-1", Status: "blocked", SourceStatus: "blocked", Type: "task", Metadata: routed},
+			wantClass: events.DemandClaimBlocked, wantStat: "blocked",
+		},
+		{
 			// bd's denormalized projection reads true, but the live deps are MET —
 			// the stale-true reading `bd recompute-blocked` exists to repair. The
 			// row is claimable, so burying it would hide a real divergence: the

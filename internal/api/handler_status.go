@@ -1145,10 +1145,10 @@ func statusStoredWorkCounts(ctx context.Context, state State, leg storeref.Typed
 		if slices.Contains(statusWorkExcludedTypes, b.Type) {
 			continue
 		}
-		switch b.Status {
-		case "in_progress":
+		switch {
+		case b.Status == "in_progress":
 			wc.InProgress++
-		case "open":
+		case beads.IsOpenStatus(b.Status):
 			wc.Open++
 		}
 	}

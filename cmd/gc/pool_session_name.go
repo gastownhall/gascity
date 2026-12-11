@@ -298,6 +298,8 @@ func releaseOrphanedPoolAssignments(
 	claimGate := newForeignClaimGate(cfg, sessionStore)
 	defer claimGate.log()
 	for i, wb := range assignedWorkBeads {
+		// Exact, not beads.IsOpenStatus: a release re-routes the claim now,
+		// and a blocked bead is parked, so it keeps its holder.
 		if wb.Status != "open" && wb.Status != "in_progress" {
 			continue
 		}

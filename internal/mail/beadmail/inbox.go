@@ -50,7 +50,7 @@ func (p *Provider) InboxForRoutes(routes []string) (*Inbox, error) {
 	}
 	rows := make([]beads.Bead, 0, len(candidates))
 	for _, b := range candidates {
-		if b.Status != "open" || !matchesRecipientRoute(cleaned, b.Assignee) {
+		if !beads.IsOpenStatus(b.Status) || !matchesRecipientRoute(cleaned, b.Assignee) {
 			continue
 		}
 		rows = append(rows, b)

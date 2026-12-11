@@ -310,28 +310,28 @@ func mustRoutedTo(t *testing.T, store beads.Store, id string) string {
 	return b.Metadata["gc.routed_to"]
 }
 
-// collapsedBlockedStatusStore models the production read path for a bead that is
+// blockedStatusStore models the production read path for a bead that is
 // blocked in the backing store. Two behaviors combine there, and neither is
 // visible from the bead alone:
 //
-//  1. mapBdStatus folds bd's blocked/deferred/review/testing into Gas City's
-//     three statuses, so a blocked bead decodes with Status "open". Every read
-//     that returns a beads.Bead — the cached List and the live Get alike — sees
-//     "open", so no status comparison downstream can recognize the block.
-//  2. CachingStore.List serves a non-Live query from its in-memory active set,
-//     filtering with ListQuery.Matches against that already-collapsed status.
-//     bd's server-side --status=open filter does see the raw status and does
-//     exclude blocked, but a cached read never reaches it.
+//  1. The read model carries bd's blocked through as Status "blocked", so
+//     every read that returns a beads.Bead — the cached List and the live
+//     Get alike — sees the block.
+//  2. CachingStore.List answers a non-Live Status:"open" query as the open
+//     set (ListQuery.Matches), and blocked is a member of it, so a cached
+//     read hands the blocked bead back as open demand. bd's server-side
+//     --status=open filter sees the raw status and excludes blocked, but a
+//     cached read never reaches it.
 //
 // A Live query bypasses the cache and reaches bd, which filters on the raw
 // status, so the blocked bead is correctly absent from liveSnapshot.
-type collapsedBlockedStatusStore struct {
+type blockedStatusStore struct {
 	beads.Store
-	cachedSnapshot []beads.Bead // non-Live: blocked rows present, collapsed to "open"
+	cachedSnapshot []beads.Bead // non-Live: blocked rows present as open-set members
 	liveSnapshot   []beads.Bead // Live: bd filtered the raw status server-side
 }
 
-func (s collapsedBlockedStatusStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+func (s blockedStatusStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	if q.Live {
 		return append([]beads.Bead(nil), s.liveSnapshot...), nil
 	}
@@ -349,24 +349,25 @@ func (s collapsedBlockedStatusStore) List(q beads.ListQuery) ([]beads.Bead, erro
 // bead never reopened, so this is a write onto a continuously blocked bead, not
 // a legitimate re-route of work that briefly became ready.
 //
-// The existing open+unassigned guards cannot catch it: the snapshot bead, the
-// belt-and-braces b.Status check, and the live re-read all observe the collapsed
-// "open". Gating requires a read that filters on the raw status, which is what
-// the Live query delegates to bd.
+// The existing open+unassigned guards cannot catch it: the cached snapshot
+// carries the bead as a member of the open set, so only a read that filters
+// on the raw status — the Live query, which delegates to bd — excludes it.
 func TestRouteRecoveryBackstopLegSkipsBlockedBead(t *testing.T) {
 	const pool = "/home/ds/projects/EnterpriseBench/enterprisebench-worker"
-	// Backing bead: blocked in bd, but decoded as "open" by mapBdStatus, so a
-	// live Get cannot reveal the block either. The reaper has already cleared
-	// gc.routed_to, leaving exactly carriedPoolRoute's recoverable shape.
+	// Backing bead: blocked in bd, carried through by the read model. The
+	// reaper has already cleared gc.routed_to, leaving exactly
+	// carriedPoolRoute's recoverable shape.
 	live := beads.NewMemStoreFrom(0, []beads.Bead{
-		{ID: "EB-42o8", Title: "finalize", Type: "task", Status: "open", Metadata: map[string]string{
+		{ID: "EB-42o8", Title: "finalize", Type: "task", Status: "blocked", Metadata: map[string]string{
 			"gc.run_target": pool,
 		}},
 	}, nil)
-	store := collapsedBlockedStatusStore{
+	store := blockedStatusStore{
 		Store: live,
+		// The cache hands the blocked bead back on a non-Live Status:"open"
+		// read: blocked is a member of the open set.
 		cachedSnapshot: []beads.Bead{
-			{ID: "EB-42o8", Title: "finalize", Type: "task", Status: "open", Metadata: map[string]string{
+			{ID: "EB-42o8", Title: "finalize", Type: "task", Status: "blocked", Metadata: map[string]string{
 				"gc.run_target": pool,
 			}},
 		},
@@ -383,6 +384,27 @@ func TestRouteRecoveryBackstopLegSkipsBlockedBead(t *testing.T) {
 	}
 	if route := strings.TrimSpace(mustRoutedTo(t, live, "EB-42o8")); route != "" {
 		t.Errorf("gc.routed_to = %q, want empty (a blocked bead must stay unrouted)", route)
+	}
+}
+
+// TestLiveOpenCandidatesSingleBlockedRowIsNotARouteCandidate pins the
+// single-ID branch of liveOpenCandidates: a Live Get decodes a blocked bead
+// as Status "blocked", and the exact compare excludes it — the same answer the
+// batched Live List gives through the backing's raw --status=open filter. A
+// blocked candidate is therefore neither restored nor quarantined:
+// restoreRoute never sees it, so no recheck failure is recorded against it.
+func TestLiveOpenCandidatesSingleBlockedRowIsNotARouteCandidate(t *testing.T) {
+	store := beads.NewMemStoreFrom(0, []beads.Bead{
+		{ID: "EB-42o8", Title: "finalize", Type: "task", Status: "blocked", Metadata: map[string]string{
+			"gc.run_target": "repo/pack.worker",
+		}},
+	}, nil)
+	rows, reads, err := liveOpenCandidates(store, []string{"EB-42o8"})
+	if err != nil {
+		t.Fatalf("liveOpenCandidates: %v", err)
+	}
+	if reads != 1 || len(rows) != 0 {
+		t.Fatalf("rows = %v, reads = %d, want no rows from 1 read (a blocked candidate is not raw-open)", rows, reads)
 	}
 }
 
