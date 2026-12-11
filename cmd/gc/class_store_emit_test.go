@@ -1213,10 +1213,11 @@ func TestClassStoreEmitOnlyForwardsClaims(t *testing.T) {
 	}
 }
 
-// The claim capability is why the wrapper carries Claim at all: the hook's
-// binding probe is a type assertion, and a wrapper that dropped the method
-// would degrade `gc hook --claim` to "this binding cannot claim" on every split
-// city — silently, because that degrade is a designed fallback.
+// The hook's binding probe asks the wrapper for its revision-fenced conditional
+// write (beads.ProbeConditionalWrites), and a wrapper that dropped or failed to
+// source that capability would degrade `gc hook --claim` to "this binding
+// cannot claim" on every split city — silently, because that degrade is a
+// designed fallback.
 func TestEmittingClassStoreStillSatisfiesTheHookClaimRoute(t *testing.T) {
 	cityPath := t.TempDir()
 	wrapped := splitClassRoutes(beads.NewMemStore()).withCLIEmission(cityPath).stores[coordclass.ClassGraph]

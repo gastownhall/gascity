@@ -299,10 +299,10 @@ func TestCanonicalizeLegacyBoundAssignedWorkWokenSessionClaimsRehomedWork(t *tes
 	}
 	ops := hookClaimOps{
 		Runner: func(string, string) (string, error) { return string(workQueryOutput), nil },
-		Claim: func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
 			t.Fatal("claim must not run: in-progress work already assigned to the canonical identity is an existing assignment")
 			return beads.Bead{}, false, nil
-		},
+		}),
 	}
 	opts := hookClaimOptions{
 		Assignee:           "planner-gc-1",
@@ -497,14 +497,14 @@ func TestCanonicalizeLegacyBoundUnassignedRoutedWorkCanonicalWorkerClaims(t *tes
 	claimInvoked := false
 	ops := hookClaimOps{
 		Runner: func(string, string) (string, error) { return string(workQueryOutput), nil },
-		Claim: func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
 			claimInvoked = true
 			claimed := rehomed
 			claimed.ID = id
 			claimed.Status = "in_progress"
 			claimed.Assignee = assignee
 			return claimed, true, nil
-		},
+		}),
 	}
 	opts := hookClaimOptions{
 		Assignee:           "planner-gc-1",

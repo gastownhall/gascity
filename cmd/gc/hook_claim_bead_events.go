@@ -105,8 +105,9 @@ func withHookClaimBeadEvents(ops hookClaimOps, cityPath string) hookClaimOps {
 		}
 	}
 
-	ops.Claim = func(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
-		claimed, ok, err := base.Claim(ctx, dir, env, beadID, assignee)
+	ops.Claim = func(ctx context.Context, dir string, env []string, req hookClaimRequest) (beads.Bead, bool, error) {
+		beadID := req.Observed.ID
+		claimed, ok, err := base.Claim(ctx, dir, env, req)
 		if ok {
 			// A committed claim whose canonical readback failed (ok with err)
 			// is still a committed claim; its row is read back when announced.

@@ -130,10 +130,10 @@ func TestClaimHookWorkDoesNotDrainWhenASecondaryStoreFails(t *testing.T) {
 	stores := twoStoreFanOut()
 	acked := false
 	ops := hookClaimOps{
-		Claim: func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
 			t.Fatal("nothing to claim, yet a claim ran")
 			return beads.Bead{}, false, nil
-		},
+		}),
 		DrainAck: func(io.Writer) error { acked = true; return nil },
 	}
 	var stdout, stderr bytes.Buffer
@@ -158,9 +158,9 @@ func TestClaimHookWorkServesWorkAndLogsAFailedSecondaryStore(t *testing.T) {
 	zeroClaimRetryPacing(t)
 	stores := twoStoreFanOut()
 	ops := hookClaimOps{
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		},
+		}),
 		EmitClaimRejected: func(string, string, string) {},
 		ResolveWorkBranch: func(hookClaimWorkTree) string { return "" },
 		StampWorkMeta: func(context.Context, string, []string, string, string, map[string]string) error {

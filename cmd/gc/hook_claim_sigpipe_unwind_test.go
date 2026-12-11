@@ -56,9 +56,9 @@ func runSigpipeUnwindHelper(mode, markerPath string) {
 	}
 	ops := hookClaimOps{
 		Runner: func(string, string) (string, error) { return turnBoundRoutedWork, nil },
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee}, true, nil
-		},
+		}),
 		Release: func(_ context.Context, _ string, _ []string, beadID, _ string) (bool, error) {
 			// The marker IS the assertion: it exists only if the unwind ran.
 			_ = os.WriteFile(markerPath, []byte("released "+beadID), 0o644)

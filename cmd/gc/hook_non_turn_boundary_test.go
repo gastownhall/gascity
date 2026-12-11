@@ -16,15 +16,35 @@ import (
 //
 // It answers `[]` to every other tier so the generated query reaches the routed
 // tier without dragging the blocked_by enrichment (which shells `bd show` and
-// jq) into the fixture. The recorded argv is the assertion surface: a claim is a
-// `bd update <id> --claim`, so its presence or absence in the log is direct
-// evidence of whether a mutation ran, which an exit code alone cannot give.
+// jq) into the fixture. The claim is generation-fenced, so the fake also serves
+// the row to `bd show` at revision 1, advertises --if-revision to the capability
+// probe, and honors the fenced `bd update --json <id> --status in_progress ...
+// --if-revision 1`. The recorded argv is the assertion surface: a claim is that
+// in_progress update, so its presence or absence in the log is direct evidence
+// of whether a mutation ran, which an exit code alone cannot give.
 func installNonTurnDemandProbe(t *testing.T) (argvLog string) {
 	t.Helper()
 	fakeBin := t.TempDir()
 	argvLog = filepath.Join(t.TempDir(), "bd-argv.log")
 	script := `#!/bin/sh
 printf '%s\n' "$*" >> "$BD_ARGV_LOG"
+if [ "$2" = "--help" ]; then
+  printf 'Flags:\n      --if-revision int\n'
+  exit 0
+fi
+if [ "$1" = "update" ] && [ "$3" = "demand-1" ]; then
+  : > "$BD_CLAIMED"
+  printf '[{"id":"demand-1","status":"in_progress","issue_type":"task","revision":2,"metadata":{"gc.routed_to":"worker"}}]'
+  exit 0
+fi
+if [ "$1" = "show" ] && [ "$3" = "demand-1" ]; then
+  if [ -f "$BD_CLAIMED" ]; then
+    printf '[{"id":"demand-1","status":"in_progress","assignee":"%s","issue_type":"task","revision":2,"metadata":{"gc.routed_to":"worker"}}]' "$(sed -n 's/.*--assignee \([^ ]*\).*/\1/p' "$BD_ARGV_LOG" | tail -n 1)"
+  else
+    printf '[{"id":"demand-1","status":"open","issue_type":"task","revision":1,"metadata":{"gc.routed_to":"worker"}}]'
+  fi
+  exit 0
+fi
 for a in "$@"; do
   if [ "$a" = "--metadata-field" ]; then
     printf '[{"id":"demand-1","status":"open","issue_type":"task","metadata":{"gc.routed_to":"worker"}}]'
@@ -38,6 +58,7 @@ printf '[]'
 	}
 	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("BD_ARGV_LOG", argvLog)
+	t.Setenv("BD_CLAIMED", filepath.Join(t.TempDir(), "claimed"))
 	return argvLog
 }
 
@@ -53,7 +74,7 @@ func nonTurnProbeClaimed(t *testing.T, argvLog string) bool {
 		t.Fatalf("reading bd argv log: %v", err)
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
-		if strings.Contains(line, "update") && strings.Contains(line, "--claim") {
+		if strings.HasPrefix(line, "update ") && strings.Contains(line, "--status in_progress") {
 			return true
 		}
 	}

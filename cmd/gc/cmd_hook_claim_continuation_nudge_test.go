@@ -69,10 +69,10 @@ func buildContinuationNudgeOps(candidates []beads.Bead, siblingIDs []string, enq
 			out, _ := json.Marshal(candidates)
 			return string(out), nil
 		},
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			meta := candidates[0].Metadata
 			return beads.Bead{ID: beadID, Assignee: assignee, Status: "in_progress", Metadata: meta}, true, nil
-		},
+		}),
 		ListContinuation: func(_ context.Context, _ string, _ []string, _, _ string) ([]beads.Bead, error) {
 			return siblings, nil
 		},

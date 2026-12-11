@@ -237,10 +237,10 @@ func TestHookClaimRetryCutByWindowExitsWithoutClaimOrDrain(t *testing.T) {
 			}
 			claimed := false
 			ops := h.ops()
-			ops.Claim = func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+			ops.Claim = hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 				claimed = true
 				return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee}, true, nil
-			}
+			})
 			ops.Now, ops.Sleep = clock.Now, clock.Sleep
 			ops.InvokedAt, ops.ClaimWindow = clock.invokedAt, retryWindowTestWindow
 			stores := []hookStore{{dir: "/rig", env: []string{"BEADS_DIR=/rig"}}}

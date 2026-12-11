@@ -113,26 +113,44 @@ work_query = "printf '[{\"id\":\"%s\",\"status\":\"open\",\"assignee\":\"\",\"me
 	stateDir := t.TempDir()
 	logPath := filepath.Join(stateDir, "bd.log")
 	ownerPath := filepath.Join(stateDir, "owner")
-	// `bd update <id> --claim --json` is the claim mutation (BdStore.Claim); it
-	// takes its actor implicitly from BEADS_ACTOR, so echoing that back as the
-	// claimed assignee is what a real bd does and what lets the claim be
-	// accepted as ours (hookClaimThroughStore). The owner file makes the
-	// subsequent canonical readback agree with the mutation.
+	// The claim is generation-fenced: bd show reads the open row at revision 1,
+	// then `bd update --json <id> --assignee A ... --if-revision 1` writes it.
+	// The script records that --assignee as the owner, so the canonical readback
+	// agrees with the mutation, and answers the `<verb> --help` capability probe
+	// with the --if-revision flag a fencing bd advertises.
 	script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\t%%s\n' "$BEADS_ACTOR" "$*" >> %q
+fenced=""
+assignee=""
+prev=""
 for arg in "$@"; do
-  if [ "$arg" = "--claim" ]; then
-    printf '%%s' "$BEADS_ACTOR" > %q
-    printf '{"id":"%s","status":"in_progress","assignee":"%%s"}' "$BEADS_ACTOR"
+  if [ "$arg" = "--help" ]; then
+    printf 'Flags:\n      --if-revision int\n'
     exit 0
   fi
+  if [ "$arg" = "--if-revision" ]; then
+    fenced=1
+  fi
+  if [ "$prev" = "--assignee" ]; then
+    assignee="$arg"
+  fi
+  prev="$arg"
 done
-if [ "$1" = "show" ] && [ -f %q ]; then
-  printf '[{"id":"%s","status":"in_progress","assignee":"%%s"}]' "$(cat %q)"
+if [ "$1" = "update" ] && [ -n "$fenced" ]; then
+  printf '%%s' "$assignee" > %q
+  printf '[{"id":"%s","status":"in_progress","assignee":"%%s","revision":2}]' "$assignee"
+  exit 0
+fi
+if [ "$1" = "show" ]; then
+  if [ -f %q ]; then
+    printf '[{"id":"%s","status":"in_progress","assignee":"%%s","revision":2}]' "$(cat %q)"
+  else
+    printf '[{"id":"%s","status":"open","assignee":"","revision":1,"metadata":{"gc.routed_to":"builder"}}]'
+  fi
   exit 0
 fi
 printf '[]'
-`, logPath, ownerPath, beadID, ownerPath, beadID, ownerPath)
+`, logPath, ownerPath, beadID, ownerPath, beadID, ownerPath, beadID)
 	if err := os.WriteFile(filepath.Join(fakeBin, "bd"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

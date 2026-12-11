@@ -326,7 +326,6 @@ cmd/gc/claim_class_route.go	classRoutedHookClaimOps	raw-result	1
 cmd/gc/claim_class_route.go	hookClaimClassRoute	raw-field	2
 cmd/gc/claim_class_route.go	hookClaimClassRoute.emitExecutionStepStarted	mint	1
 cmd/gc/claim_class_route.go	newClaimClassRouteOver	raw-param	1
-cmd/gc/claim_class_route.go	newHookClaimClassRoute	cap-assert	1
 cmd/gc/claim_class_route.go	newHookClaimClassRoute	raw-param	1
 cmd/gc/claim_identity_provenance.go	claimIdentityProvenance	mint	1
 cmd/gc/claim_identity_provenance.go	claimIdentityProvenance	raw-param	1
