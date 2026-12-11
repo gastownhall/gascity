@@ -57,7 +57,7 @@ TestCmdOrderSweepTrackingDryRunReportsWithoutClosing	fails under the gate: Get(s
 TestCmdOrderSweepTrackingTargetedCityOrderSkipsUnrelatedRigStore	fails under the gate: Get(stale): bead "gcg-1" is not in this store: bead not found
 TestCmdSessionCloseReleasesAssignedWorkBeads	fails under the gate: Get(session bead): bead "gcg-1" is not in this store: bead not found
 TestCmdSessionRename_RefusesBlankTitle	fails under the gate: Get(session bead): bead "gcg-1" is not in this store: bead not found
-TestCmdSessionReset_ControllerClearFailureDoesNotQueueRestart	fails under the gate: store.Get(gcg-1): bead "gcg-1" is not in this store: bead not found
+TestCmdSessionReset_ControllerClearFailureWarnsAndRequestsRestart	fails under the gate: store.Get(gcg-1): bead "gcg-1" is not in this store: bead not found
 TestCmdSessionReset_RequestsFreshRestartWithController	fails under the gate: store.Get(gcg-1): bead "gcg-1" is not in this store: bead not found
 TestCmdSessionReset_RollsBackStuckPendingCreate	fails under the gate: store.Get(gcg-1): bead "gcg-1" is not in this store: bead not found
 TestCmdSessionWait_AllowsRigDependencyBeads	fails under the gate: wait count = 0, want 1

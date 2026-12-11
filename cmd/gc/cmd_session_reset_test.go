@@ -83,6 +83,9 @@ func TestCmdSessionReset_ClearsCircuitBreaker(t *testing.T) {
 	if code := cmdSessionReset([]string{identity}, "", &stdout, &stderr, false); code != 0 {
 		t.Fatalf("cmdSessionReset = %d, want 0; stderr=%s", code, stderr.String())
 	}
+	if strings.Contains(stderr.String(), "warning: clearing session circuit breaker") {
+		t.Fatalf("stderr = %q, want no breaker-clear warning when the controller clears the breaker", stderr.String())
+	}
 
 	if cb.IsOpen(identity, now.Add(time.Minute)) {
 		t.Fatalf("breaker still OPEN for %q after `gc session reset %s`", identity, identity)
@@ -699,7 +702,11 @@ func TestCmdSessionReset_RequestsFreshRestartWithController(t *testing.T) {
 	}
 }
 
-func TestCmdSessionReset_ControllerClearFailureDoesNotQueueRestart(t *testing.T) {
+// TestCmdSessionReset_ControllerClearFailureWarnsAndRequestsRestart pins
+// #5973: the named-session circuit-breaker clear is bookkeeping, not the
+// reset. When the controller fails it, reset warns, as gc session kill does,
+// and still requests the fresh restart.
+func TestCmdSessionReset_ControllerClearFailureWarnsAndRequestsRestart(t *testing.T) {
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_SESSION", "fake")
 
@@ -741,11 +748,14 @@ func TestCmdSessionReset_ControllerClearFailureDoesNotQueueRestart(t *testing.T)
 	defer lis.Close()         //nolint:errcheck
 	defer os.Remove(sockPath) //nolint:errcheck
 
-	commands := make(chan string, 3)
+	// Four connections: the liveness ping, the probe poke, the breaker
+	// clear, and the keyed poke the reset enqueues once it is requested.
+	const wantConns = 4
+	commands := make(chan string, wantConns)
 	errCh := make(chan error, 1)
 	go func() {
 		defer close(commands)
-		for i := 0; i < 3; i++ {
+		for i := 0; i < wantConns; i++ {
 			conn, err := lis.Accept()
 			if err != nil {
 				errCh <- err
@@ -776,16 +786,21 @@ func TestCmdSessionReset_ControllerClearFailureDoesNotQueueRestart(t *testing.T)
 	}()
 
 	var stdout, stderr bytes.Buffer
-	if code := cmdSessionReset([]string{"session-a"}, "", &stdout, &stderr, false); code != 1 {
-		t.Fatalf("cmdSessionReset = %d, want 1; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	if code := cmdSessionReset([]string{"session-a"}, "", &stdout, &stderr, false); code != 0 {
+		t.Fatalf("cmdSessionReset = %d, want 0 (the breaker clear is best-effort); stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stderr.String(), `clearing session circuit breaker for "session-a": clear failed`) {
-		t.Fatalf("stderr = %q, want controller clear failure", stderr.String())
+	if want := `gc session reset: warning: clearing session circuit breaker for "session-a": clear failed`; !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stderr = %q, want %q", stderr.String(), want)
+	}
+	if want := "Session " + bead.ID + " reset requested."; !strings.Contains(stdout.String(), want) {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
 	}
 
-	gotCommands := make([]string, 0, 3)
+	// The reset ends with the keyed poke, so the controller reconciles the
+	// session, and retries the clear, right away.
+	gotCommands := make([]string, 0, wantConns)
 	deadline := time.After(2 * time.Second)
-	for len(gotCommands) < 3 {
+	for len(gotCommands) < wantConns {
 		select {
 		case err := <-errCh:
 			if err != nil {
@@ -793,7 +808,7 @@ func TestCmdSessionReset_ControllerClearFailureDoesNotQueueRestart(t *testing.T)
 			}
 		case cmd, ok := <-commands:
 			if !ok {
-				t.Fatalf("controller commands = %v, want ping, poke, reset", gotCommands)
+				t.Fatalf("controller commands = %v, want ping, poke, reset, keyed poke", gotCommands)
 			}
 			gotCommands = append(gotCommands, cmd)
 		case <-deadline:
@@ -801,9 +816,14 @@ func TestCmdSessionReset_ControllerClearFailureDoesNotQueueRestart(t *testing.T)
 		}
 	}
 	if gotCommands[0] != "ping\n" || gotCommands[1] != "poke\n" || !strings.HasPrefix(gotCommands[2], "session-circuit-reset:") {
-		t.Fatalf("controller commands = %v, want ping, poke, reset", gotCommands)
+		t.Fatalf("controller commands = %v, want ping, poke, reset first", gotCommands)
+	}
+	if want := keyedPokeCommand(reconcilekey.Session(bead.ID)) + "\n"; gotCommands[3] != want {
+		t.Fatalf("controller command 3 = %q, want the keyed poke %q", gotCommands[3], want)
 	}
 
+	// handle.Reset was reached: the fresh restart is queued for the
+	// controller, which rotates the key and hash when it applies it.
 	reloaded, err := openCityStoreAt(cityDir)
 	if err != nil {
 		t.Fatalf("openCityStoreAt(reload): %v", err)
@@ -812,11 +832,17 @@ func TestCmdSessionReset_ControllerClearFailureDoesNotQueueRestart(t *testing.T)
 	if err != nil {
 		t.Fatalf("store.Get(%s): %v", bead.ID, err)
 	}
-	if got.Metadata["restart_requested"] == "true" {
-		t.Fatalf("restart_requested = true, want no queued reset after controller clear failure")
+	if got.Metadata["restart_requested"] != "true" {
+		t.Fatalf("restart_requested = %q, want true after a failed breaker clear", got.Metadata["restart_requested"])
 	}
-	if got.Metadata["continuation_reset_pending"] == "true" {
-		t.Fatalf("continuation_reset_pending = true, want no queued reset after controller clear failure")
+	if got.Metadata["continuation_reset_pending"] != "true" {
+		t.Fatalf("continuation_reset_pending = %q, want true after a failed breaker clear", got.Metadata["continuation_reset_pending"])
+	}
+	if got.Metadata["session_key"] != "original-key" {
+		t.Fatalf("session_key = %q, want original key preserved until reconcile", got.Metadata["session_key"])
+	}
+	if got.Metadata["started_config_hash"] != "hash-before-reset" {
+		t.Fatalf("started_config_hash = %q, want original hash preserved until reconcile", got.Metadata["started_config_hash"])
 	}
 }
 
