@@ -44,9 +44,7 @@ func runMholScript(t *testing.T, layout string, mode os.FileMode, extraEnv ...st
 	gitEnv := append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
 	for _, args := range [][]string{{"init", "-q"}, {"commit", "-q", "--allow-empty", "-m", "seed"}} {
-		cmd := exec.Command("git", args...)
-		cmd.Dir, cmd.Env = repo, gitEnv
-		if out, err := cmd.CombinedOutput(); err != nil {
+		if out, err := runIn(repo, gitEnv, nil, "git", args...); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
 	}
@@ -97,14 +95,12 @@ func runMholScript(t *testing.T, layout string, mode os.FileMode, extraEnv ...st
 	}
 
 	script := filepath.Join(repoRoot(t), "contrib/k8s/kind/channel_mhol.sh")
-	cmd := exec.Command("bash", script)
-	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+	env := append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"GASCITY_SRC="+repo, "HARNESS_STATE="+state, "FAKE_TESTLOGS="+filepath.Join(root, "testlogs"),
 		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
-	cmd.Env = append(cmd.Env, extraEnv...)
+	env = append(env, extraEnv...)
 	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	err := cmd.Run()
+	_, err := runIn(repo, env, &stderr, "bash", script)
 	run := mholScriptRun{stderr: stderr.String()}
 	var exit *exec.ExitError
 	switch {
@@ -120,6 +116,18 @@ func runMholScript(t *testing.T, layout string, mode os.FileMode, extraEnv ...st
 		}
 	}
 	return run
+}
+
+// runIn runs one command in dir with env; stderr, when non-nil, receives the
+// command's standard error, otherwise it is part of the returned output.
+func runIn(dir string, env []string, stderr *bytes.Buffer, name string, args ...string) ([]byte, error) {
+	cmd := exec.Command(name, args...)
+	cmd.Dir, cmd.Env = dir, env
+	if stderr == nil {
+		return cmd.CombinedOutput()
+	}
+	cmd.Stderr = stderr
+	return cmd.Output()
 }
 
 func requireMholCases(t *testing.T, run mholScriptRun) {

@@ -3442,6 +3442,11 @@ resource = "subprocess"
 calls = 2
 
 [[count]]
+path = "scripts/k8s_channel_mhol_script_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
 path = "scripts/makefile_cgo_test.go"
 resource = "subprocess"
 calls = 1
