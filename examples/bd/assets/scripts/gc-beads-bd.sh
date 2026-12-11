@@ -17,6 +17,12 @@
 #                   127.0.0.1; 0.0.0.0 = managed local server exposed on all
 #                   interfaces; anything else = remote server GC won't manage)
 #   GC_DOLT_PORT  — dolt server port (default: ephemeral, hashed from city path)
+#   GC_DOLT_MANAGED_LOCAL — "0" on an init op marks GC_DOLT_HOST/GC_DOLT_PORT
+#                   as an explicit endpoint gc does not manage (a pinned rig,
+#                   an explicit or city_canonical scope): init then uses that
+#                   endpoint verbatim instead of allocate_port. Every other op,
+#                   and init without the marker, keep allocate_port's
+#                   state-first order.
 #   GC_DOLT_USER  — dolt user (default: root)
 #   GC_DOLT_PASSWORD — dolt password (default: empty)
 #   GC_BEADS_PROXY_EXTERNAL_HOST/PORT — adapter-only upstream endpoint for a
@@ -129,6 +135,10 @@ if ! command -v flock >/dev/null 2>&1; then
             ;;
     esac
 fi
+
+# EXPLICIT_DOLT_ENDPOINT is true for an init gc marked GC_DOLT_MANAGED_LOCAL=0
+# (set at the DOLT_PORT dispatch below): the endpoint is not the managed server.
+EXPLICIT_DOLT_ENDPOINT=false
 
 # Derived paths (set after GC_CITY_PATH validation).
 GC_DIR=""
@@ -248,6 +258,15 @@ is_remote() {
         ''|127.0.0.1|0.0.0.0|localhost|"::1"|"[::1]") return 1 ;;
     esac
     return 0
+}
+
+# valid_tcp_port reports whether $1 is a TCP port: a decimal integer from 1
+# to 65535 with no sign, leading zero or other characters.
+valid_tcp_port() {
+    case "${1:-}" in
+        ''|*[!0-9]*|0*) return 1 ;;
+    esac
+    [ "$1" -le 65535 ]
 }
 
 # connect_host returns the host to connect to (loopback IPv4 for local servers).
@@ -534,10 +553,12 @@ server_sql_retry() {
 # when exposing a directory as a SQL database, so compare normalized names.
 # Fails closed (reports "exists") when the server's disk is not ours to
 # inspect — a missing witness only re-arms bd's migration guard, while a
-# wrongly-written one bypasses it.
+# wrongly-written one bypasses it. That covers a remote host and an explicit
+# endpoint (GC_DOLT_MANAGED_LOCAL=0 init), even a loopback one: its data dir
+# is not DATA_DIR.
 managed_backing_store_exists() {
     local want="$1" d base
-    is_remote && return 0
+    { is_remote || [ "$EXPLICIT_DOLT_ENDPOINT" = true ]; } && return 0
     [ -n "$DATA_DIR" ] || return 0
     [ -d "$DATA_DIR" ] || return 1
     want=$(printf '%s' "$want" | tr '-' '_')
@@ -572,7 +593,10 @@ managed_backing_store_exists() {
 # along can read as "absent, then created". Such a database holds bd's tables
 # or its migration history, and a new one holds neither. Only a definite
 # "empty" counts; an unanswered probe does not. It starts false here, so a
-# value in the environment never counts.
+# value in the environment never counts. An explicit endpoint
+# (EXPLICIT_DOLT_ENDPOINT) has no disk gc can sample, so the catalog miss is
+# its call's whole view: that view never sets GC_DATABASE_CREATED_BY_ENSURE,
+# and only this stricter fact says the init created the database.
 INIT_CREATED_DATABASE=false
 ensure_database_registered() {
     local db="$1"
@@ -590,9 +614,11 @@ ensure_database_registered() {
     fi
 
     # Capture disk state BEFORE CREATE: adoption and creation are
-    # indistinguishable from the catalog's point of view.
+    # indistinguishable from the catalog's point of view. An explicit
+    # endpoint's disk is not DATA_DIR (managed_backing_store_exists fails
+    # closed for it), so there the catalog miss above stands in for it.
     local backing_absent=false
-    if ! managed_backing_store_exists "$db"; then
+    if [ "$EXPLICIT_DOLT_ENDPOINT" = true ] || ! managed_backing_store_exists "$db"; then
         backing_absent=true
     fi
 
@@ -609,7 +635,9 @@ ensure_database_registered() {
     for attempt in 1 2 3 4 5; do
         if server_sql "USE \`$db\`" >/dev/null 2>&1; then
             if [ "$backing_absent" = true ]; then
-                GC_DATABASE_CREATED_BY_ENSURE=true
+                if [ "$EXPLICIT_DOLT_ENDPOINT" != true ]; then
+                    GC_DATABASE_CREATED_BY_ENSURE=true
+                fi
                 local holds_bd_tables=0
                 bd_runtime_store_holds_bd_tables "$db" || holds_bd_tables=$?
                 if [ "$holds_bd_tables" -eq 1 ]; then
@@ -3169,7 +3197,10 @@ find_dolt_pid() {
     ps ax -o pid,args 2>/dev/null | grep "dolt sql-server" | grep -- "--data-dir.*$(basename "$DATA_DIR")" | grep -v grep | awk '{print $1}' | head -1
 }
 
-# allocate_port determines the dolt server port.
+# allocate_port determines the dolt server port. It is not consulted for an
+# init op that gc marked GC_DOLT_MANAGED_LOCAL=0: that scope's endpoint is not
+# the managed server, so its GC_DOLT_PORT is the authority (see the dispatch
+# below). Every other op and caller keeps this order.
 # Resolution order:
 #   1. State file has a reachable port + PID is alive → reuse it
 #   2. GC_DOLT_PORT env var (initial/operator override) → use it
@@ -3211,10 +3242,7 @@ allocate_port() {
     if [ -f "$STATE_FILE" ]; then
         local recorded_port
         recorded_port=$(load_state_field port)
-        case "$recorded_port" in
-            ''|*[!0-9]*|0*) recorded_port="" ;;
-        esac
-        if [ -n "$recorded_port" ] && [ "$recorded_port" -le 65535 ] &&
+        if valid_tcp_port "$recorded_port" &&
             ! run_lsof -nP -iTCP:"$recorded_port" -sTCP:LISTEN >/dev/null 2>&1; then
             echo "$recorded_port"
             return
@@ -4390,17 +4418,24 @@ ensure_current_era_version_witness() {
             # DATABASE IF NOT EXISTS ADOPTS an existing on-disk directory, and
             # an adopted store whose database carries no config table lands
             # here looking brand new. Stamping it would bypass bd's cross-era
-            # migration guard on exactly the workspace that needs it. Only the
-            # disk, sampled when this invocation STARTED (op_init, before the
-            # CREATE), answers whether this invocation created the store, so
-            # defer to that (upstream #5294's insight): refuse when the backing
-            # store already existed, which is the adoption case. A store this
-            # invocation created, or none at all (metadata-only re-seed), is a
-            # legitimate stamp. Fail closed: an unsampled flag counts as
-            # pre-existing, because a missing witness only re-arms bd's guard,
-            # while a wrongly-written one disarms it.
+            # migration guard on exactly the workspace that needs it. On a
+            # server whose disk gc samples, the disk, sampled when this
+            # invocation STARTED (op_init, before the CREATE), answers whether
+            # this invocation created the store, so defer to that (upstream
+            # #5294's insight): refuse when the backing store already existed,
+            # which is the adoption case. A store this invocation created, or
+            # none at all (metadata-only re-seed), is a legitimate stamp. An
+            # explicit endpoint's disk is not sampled (GC_STORE_PREEXISTED
+            # stays true there), so its only evidence is INIT_CREATED_DATABASE:
+            # the server did not list the database until this init's CREATE,
+            # and it then held nothing bd wrote. That fact outlives the
+            # registration that set it, which a forced re-seed repeats. Fail
+            # closed: an unsampled flag counts as pre-existing, because a
+            # missing witness only re-arms bd's guard, while a wrongly-written
+            # one disarms it.
             if [ "${GC_STORE_PREEXISTED:-true}" = true ] \
-                && [ "${GC_DATABASE_CREATED_BY_ENSURE:-false}" != true ]; then
+                && [ "${GC_DATABASE_CREATED_BY_ENSURE:-false}" != true ] \
+                && [ "$INIT_CREATED_DATABASE" != true ]; then
                 return 0
             fi
             ;;
@@ -4903,7 +4938,7 @@ op_init() {
         # so the caller's retry loop waits for the server to come up instead
         # of reinitializing live data.
         if ! server_reachable; then
-            die "managed Dolt server unreachable while inspecting existing store '$dolt_database'; refusing to force-reinitialize (data-safety). retry once the Dolt server is reachable."
+            die "Dolt server unreachable at $(connect_host):$DOLT_PORT while inspecting existing store '$dolt_database'; refusing to force-reinitialize (data-safety). retry once the Dolt server is reachable."
         fi
         if ensure_database_registered "$dolt_database"; then
             local schema_ready=false
@@ -6117,8 +6152,16 @@ else
     mkdir -p "$DATA_DIR" "$PACK_STATE_DIR"
 fi
 
-# Resolve DOLT_PORT now that STATE_FILE is set.
-DOLT_PORT=$(allocate_port)
+# Resolve DOLT_PORT now that STATE_FILE is set. An init that gc marked as
+# targeting an explicit endpoint uses the projected port verbatim: the managed
+# server's state describes a different server.
+if [ "$op" = init ] && [ "${GC_DOLT_MANAGED_LOCAL:-}" = 0 ]; then
+    valid_tcp_port "${GC_DOLT_PORT:-}" || die "init ${1:-}: GC_DOLT_MANAGED_LOCAL=0 names an explicit Dolt endpoint but GC_DOLT_PORT='${GC_DOLT_PORT:-}' is not a TCP port (1-65535); refusing to fall back to the city's managed server"
+    EXPLICIT_DOLT_ENDPOINT=true
+    DOLT_PORT="$GC_DOLT_PORT"
+else
+    DOLT_PORT=$(allocate_port)
+fi
 
 case "$op" in
     start)        op_start ;;

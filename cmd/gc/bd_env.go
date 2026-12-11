@@ -1199,30 +1199,40 @@ func applyCanonicalConfigStateDoltEnv(env map[string]string, cityPath, scopeRoot
 }
 
 func applyCanonicalScopeInitDoltEnv(env map[string]string, cityPath, scopeRoot string) error {
-	resolved, err := contract.ResolveScopeConfigState(fsys.OSFS{}, cityPath, scopeRoot, "")
-	if err != nil {
+	state, projected, err := canonicalScopeInitDoltState(cityPath, scopeRoot)
+	if err != nil || !projected {
 		return err
 	}
+	applyCanonicalConfigStateDoltEnv(env, cityPath, scopeRoot, state)
+	return nil
+}
+
+// canonicalScopeInitDoltState returns the canonical config state whose Dolt
+// endpoint provider-init projects for scopeRoot, and false when init keeps the
+// city's managed env: a city_canonical or explicit scope projects its own
+// state, an inherited_city scope projects only under a city_canonical city.
+func canonicalScopeInitDoltState(cityPath, scopeRoot string) (contract.ConfigState, bool, error) {
+	resolved, err := contract.ResolveScopeConfigState(fsys.OSFS{}, cityPath, scopeRoot, "")
+	if err != nil {
+		return contract.ConfigState{}, false, err
+	}
 	if resolved.Kind != contract.ScopeConfigAuthoritative {
-		return nil
+		return contract.ConfigState{}, false, nil
 	}
 	switch resolved.State.EndpointOrigin {
-	case contract.EndpointOriginManagedCity:
-		return nil
 	case contract.EndpointOriginCityCanonical, contract.EndpointOriginExplicit:
-		applyCanonicalConfigStateDoltEnv(env, cityPath, scopeRoot, resolved.State)
-		return nil
+		return resolved.State, true, nil
 	case contract.EndpointOriginInheritedCity:
 		cityResolved, err := contract.ResolveScopeConfigState(fsys.OSFS{}, cityPath, cityPath, "")
 		if err != nil {
-			return err
+			return contract.ConfigState{}, false, err
 		}
 		if cityResolved.Kind == contract.ScopeConfigAuthoritative && cityResolved.State.EndpointOrigin == contract.EndpointOriginCityCanonical {
-			applyCanonicalConfigStateDoltEnv(env, cityPath, scopeRoot, resolved.State)
+			return resolved.State, true, nil
 		}
-		return nil
+		return contract.ConfigState{}, false, nil
 	default:
-		return nil
+		return contract.ConfigState{}, false, nil
 	}
 }
 

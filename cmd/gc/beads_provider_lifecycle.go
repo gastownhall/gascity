@@ -1317,6 +1317,16 @@ var verifyManagedDoltDatabaseExistsAfterInit = func(cityPath, dir, dbName string
 		// that DB is already proven by bd init's own connection.
 		return nil
 	}
+	explicit, err := scopeInitDoltEndpointIsExplicit(cityPath, dir)
+	if err != nil {
+		return err
+	}
+	if explicit {
+		// The scope's database lives on its own explicit endpoint, which bd
+		// init's own connection already proved reachable; the managed catalog
+		// is a different server's.
+		return nil
+	}
 	port := currentResolvableManagedDoltPort(cityPath)
 	if port == "" {
 		return nil
@@ -2130,6 +2140,11 @@ func initBeadsForDirWithExecutor(cityPath, dir, prefix, doltDatabase string, exe
 				}
 			}
 			env := overlayEnvEntries(baseEnv, overrides)
+			if strings.TrimSpace(cityPath) != "" {
+				if env, err = stampExplicitDoltEndpointMarker(env, cityPath, dir); err != nil {
+					return fmt.Errorf("init %s: %w", dir, err)
+				}
+			}
 			if err := execute(script, env, args...); err != nil {
 				if isBdAlreadyInitializedError(err) {
 					return finalizeCanonicalBdScopeInitForProvider(cityPath, dir, prefix, canonicalDoltDatabase)
@@ -2153,6 +2168,14 @@ func initBeadsForDirWithExecutor(cityPath, dir, prefix, doltDatabase string, exe
 				// created this database, so clear it here instead of handing
 				// the operator that circular advice.
 				if isBdInitDirtyTablesError(err) {
+					// An explicit endpoint's working set lives on a server gc
+					// does not manage: committing through the managed server
+					// cannot clear it, so the operator gets bd's refusal with
+					// the endpoint and database it concerns.
+					if initDoltEnv := runtimeEnvEntriesToMap(env); initDoltEnv[explicitDoltEndpointEnvKey] == "0" {
+						return fmt.Errorf("init %s: Dolt endpoint %s:%s is not gc-managed; commit or discard the working set of database %q on that server, then retry: %w",
+							dir, explicitInitDoltHost(initDoltEnv["GC_DOLT_HOST"]), initDoltEnv["GC_DOLT_PORT"], canonicalDoltDatabase, err)
+					}
 					if recoverErr := recoverBdInitFromDirtyTables(cityPath, canonicalDoltDatabase, err, reinit); recoverErr != nil {
 						// A re-init that reports the scope is already
 						// initialized succeeded, exactly as it does on the
