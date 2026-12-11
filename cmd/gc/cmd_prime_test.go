@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -225,6 +226,21 @@ func TestPrimeInjectMailContentSurfacesUnreadMailForPromptlessWake(t *testing.T)
 	}
 }
 
+// assertMailFooterNamesOnlyMailbox fails unless every 'gc mail inbox' command
+// in an injected mail block names mailbox: never the bare form an agent's tool
+// shell resolves to the human mailbox, and never another mailbox.
+func assertMailFooterNamesOnlyMailbox(t *testing.T, what, text, mailbox string) {
+	t.Helper()
+	if !strings.Contains(text, "or 'gc mail inbox "+mailbox+"' to see all.") {
+		t.Errorf("%s: footer does not name 'gc mail inbox %s':\n%s", what, mailbox, text)
+	}
+	for _, named := range regexp.MustCompile(`'gc mail inbox( [^']*)?'`).FindAllStringSubmatch(text, -1) {
+		if strings.TrimSpace(named[1]) != mailbox {
+			t.Errorf("%s: found %s, want every inbox command to name %q:\n%s", what, named[0], mailbox, text)
+		}
+	}
+}
+
 // SessionStart hands the ordinary-mail read the provider it already built, so
 // the read must use it as is rather than resolving a city and reopening stores.
 func TestPrimeUnreadMailInjectionUsesProvidedProviderWithoutOpeningCity(t *testing.T) {
@@ -242,6 +258,9 @@ func TestPrimeUnreadMailInjectionUsesProvidedProviderWithoutOpeningCity(t *testi
 
 	if !strings.Contains(got, "review the result") {
 		t.Fatalf("injection = %q, want mail from the provided provider", got)
+	}
+	if !strings.Contains(got, "'gc mail inbox worker'") {
+		t.Fatalf("injection footer does not name the identity mailbox worker:\n%s", got)
 	}
 	if standalone := primeUnreadMailInjection(nil); standalone != "" {
 		t.Fatalf("standalone injection against a missing city = %q, want empty", standalone)
@@ -339,12 +358,20 @@ func TestSessionStartAutoHandoffUsesProvidedStoreWithoutOpeningCity(t *testing.T
 	if !ids[auto.ID] || ids[ordinary.ID] {
 		t.Fatalf("rendered IDs = %#v, want only auto-handoff %q", ids, auto.ID)
 	}
+	// The session has no alias, so its mailbox address is its bead id; the
+	// footer must name that, not a bare command (gastownhall/gascity#9059).
+	if !strings.Contains(injection.text, "'gc mail inbox "+sessionInfo.ID+"'") {
+		t.Fatalf("auto-handoff injection footer does not name the session's bead-id mailbox:\n%s", injection.text)
+	}
 	if provider == nil {
 		t.Fatal("ordinary mail provider = nil, want a provider over the provided store")
 	}
 	ordinaryText := primeUnreadMailInjectionWithProvider(ids, provider)
 	if !strings.Contains(ordinaryText, ordinary.Body) || strings.Contains(ordinaryText, auto.Body) {
 		t.Fatalf("ordinary injection = %q, want ordinary mail without the rendered auto-handoff", ordinaryText)
+	}
+	if !strings.Contains(ordinaryText, "'gc mail inbox "+sessionInfo.ID+"'") {
+		t.Fatalf("ordinary injection footer does not name the session's bead-id mailbox:\n%s", ordinaryText)
 	}
 	if injection.afterDelivery == nil {
 		t.Fatal("afterDelivery = nil, want archive acknowledgement")
@@ -1681,4 +1708,29 @@ func TestDoPrimeWithHook_DevNullStdinLetsEnvMarkersRoute(t *testing.T) {
 	if !strings.Contains(out, "[gastown] worker") {
 		t.Fatalf("stdout = %q, want hook beacon", out)
 	}
+}
+
+// TestPrimeHookMailFootersNameOwnMailbox: a managed session whose GC_SESSION_ID
+// resolves to its session bead gets both SessionStart mail blocks, the
+// auto-handoff one and the ordinary-mail one, naming its own mailbox (its
+// alias), not the bead id GC_SESSION_ID carries and not the bare command an
+// agent's tool shell resolves to the human mailbox.
+func TestPrimeHookMailFootersNameOwnMailbox(t *testing.T) {
+	f := newHookBudgetFixture(t)
+	f.autoHandoff(t)
+	f.sendMail(t, "status please")
+
+	run := recordHookCommand(t, func(stdout, stderr io.Writer) int { return primeHook(t, f, stdout, stderr) })
+	if run.code != 0 {
+		t.Fatalf("prime --hook = %d; stderr=%s", run.code, run.stderr)
+	}
+	for _, want := range []string{"context cycle", "status please"} {
+		if !strings.Contains(run.stdout, want) {
+			t.Fatalf("prime --hook output missing %q:\n%s", want, run.stdout)
+		}
+	}
+	if n := strings.Count(run.stdout, "or 'gc mail inbox "+hookBudgetIdentity+"' to see all."); n != 2 {
+		t.Errorf("footers naming 'gc mail inbox %s' = %d, want 2 (auto-handoff and ordinary blocks):\n%s", hookBudgetIdentity, n, run.stdout)
+	}
+	assertMailFooterNamesOnlyMailbox(t, "prime --hook", run.stdout, hookBudgetIdentity)
 }
