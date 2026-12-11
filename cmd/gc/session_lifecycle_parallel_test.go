@@ -1150,6 +1150,219 @@ func TestPrepareStartCandidate_UsesSessionIDForTaskWorkDir(t *testing.T) {
 	}
 }
 
+// configuredNamedWorkerCity is a city whose "worker" agent backs a configured
+// [[named_session]] of the same name.
+func configuredNamedWorkerCity() *config.City {
+	return &config.City{
+		Agents:        []config.Agent{{Name: "worker"}},
+		NamedSessions: []config.NamedSession{{Template: "worker"}},
+	}
+}
+
+// createConfiguredNamedWorkerSession creates the session bead of the
+// configured named session "worker" with extra metadata.
+func createConfiguredNamedWorkerSession(t *testing.T, store beads.Store, extra map[string]string) beads.Bead {
+	t.Helper()
+	meta := map[string]string{
+		"template":                  "worker",
+		"session_name":              "worker",
+		"configured_named_session":  "true",
+		"configured_named_identity": "worker",
+	}
+	maps.Copy(meta, extra)
+	session, err := store.Create(beads.Bead{
+		Title:    "worker",
+		Type:     sessionBeadType,
+		Labels:   []string{sessionBeadLabel, "agent:worker"},
+		Metadata: meta,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return session
+}
+
+// A configured named session whose work_dir changed in config starts in the
+// configured dir, not the stale dir its bead recorded at an earlier start.
+func TestBuildPreparedStartPrefersConfiguredWorkDirOverSessionMetadata(t *testing.T) {
+	for _, key := range []string{beadmeta.LegacyWorkDirMetadataKey, beadmeta.WorkDirMetadataKey} {
+		t.Run(key, func(t *testing.T) {
+			store := beads.NewMemStore()
+			session := createConfiguredNamedWorkerSession(t, store, map[string]string{key: "/stale/workspace"})
+
+			prepared, _, err := buildPreparedStart(startCandidate{
+				info: sessiontest.SeedBead(t, session),
+				tp: TemplateParams{
+					TemplateName: "worker",
+					SessionName:  "worker",
+					WorkDir:      "/configured/root",
+				},
+			}, configuredNamedWorkerCity(), store)
+			if err != nil {
+				t.Fatalf("buildPreparedStart: %v", err)
+			}
+			if prepared.cfg.WorkDir != "/configured/root" {
+				t.Fatalf("prepared.cfg.WorkDir = %q, want configured workdir", prepared.cfg.WorkDir)
+			}
+		})
+	}
+}
+
+// A task work_dir still wins over a configured named session's configured dir.
+func TestBuildPreparedStartTaskWorkDirOverridesConfiguredWorkDir(t *testing.T) {
+	store := beads.NewMemStore()
+	session := createConfiguredNamedWorkerSession(t, store, nil)
+	taskWorkDir := t.TempDir()
+	task, err := store.Create(beads.Bead{
+		Title: "task",
+		Metadata: map[string]string{
+			"work_dir": taskWorkDir,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := "in_progress"
+	assignee := session.ID
+	if err := store.Update(task.ID, beads.UpdateOpts{Status: &status, Assignee: &assignee}); err != nil {
+		t.Fatal(err)
+	}
+
+	prepared, _, err := buildPreparedStart(startCandidate{
+		info: sessiontest.SeedBead(t, session),
+		tp: TemplateParams{
+			TemplateName: "worker",
+			SessionName:  "worker",
+			WorkDir:      "/configured/root",
+		},
+	}, configuredNamedWorkerCity(), store)
+	if err != nil {
+		t.Fatalf("buildPreparedStart: %v", err)
+	}
+	if prepared.cfg.WorkDir != taskWorkDir {
+		t.Fatalf("prepared.cfg.WorkDir = %q, want task workdir %q", prepared.cfg.WorkDir, taskWorkDir)
+	}
+}
+
+// A configured named session that starts in its configured dir launches the
+// PreStart its core hash was computed over: the generated PreStart rendered
+// against the configured dir is not retargeted at the bead's stale dir, so
+// the started hash describes what actually launched.
+func TestBuildPreparedStartConfiguredNamedWorkDirKeepsHashedPreStart(t *testing.T) {
+	store := beads.NewMemStore()
+	session := createConfiguredNamedWorkerSession(t, store, map[string]string{beadmeta.WorkDirMetadataKey: "/stale/workspace"})
+	info := sessiontest.SeedBead(t, session)
+	preStart := []string{`"${GC_BIN:-gc}" internal materialize-skills --workdir ` + shellquote.Join([]string{"/configured/root"})}
+	tp := TemplateParams{
+		Command:      "test-cmd",
+		TemplateName: "worker",
+		SessionName:  "worker",
+		WorkDir:      "/configured/root",
+		Hints:        agent.StartupHints{PreStart: preStart},
+	}
+
+	prepared, _, err := buildPreparedStart(startCandidate{info: info, tp: tp}, configuredNamedWorkerCity(), store)
+	if err != nil {
+		t.Fatalf("buildPreparedStart: %v", err)
+	}
+	if prepared.cfg.WorkDir != "/configured/root" {
+		t.Fatalf("prepared.cfg.WorkDir = %q, want configured workdir", prepared.cfg.WorkDir)
+	}
+	if !reflect.DeepEqual(prepared.cfg.PreStart, preStart) {
+		t.Fatalf("prepared.cfg.PreStart = %q, want the configured-dir PreStart %q", prepared.cfg.PreStart, preStart)
+	}
+	if want := runtime.CoreFingerprint(sessionCoreConfigForHashInfo(tp, info)); prepared.coreHash != want {
+		t.Fatalf("prepared.coreHash = %q, want the drift hash %q", prepared.coreHash, want)
+	}
+}
+
+// Sessions that are not configured named sessions keep the work dir their
+// bead recorded over the template's: pool and allocator-bound seats record
+// the dir they were bound to, and a named-session bead whose
+// [[named_session]] entry is gone has no configured dir to defer to.
+func TestBuildPreparedStartKeepsRecordedWorkDirOutsideConfiguredNamedSessions(t *testing.T) {
+	cases := []struct {
+		name string
+		meta map[string]string
+		cfg  *config.City
+	}{
+		{
+			name: "plain session",
+			meta: map[string]string{"template": "worker", "session_name": "worker"},
+			cfg:  configuredNamedWorkerCity(),
+		},
+		{
+			name: "pool seat",
+			meta: map[string]string{"template": "worker", "session_name": "worker-1", "pool_slot": "1"},
+			cfg:  &config.City{Agents: []config.Agent{{Name: "worker", MaxActiveSessions: intPtr(2)}}},
+		},
+		{
+			name: "named bead without a named_session entry",
+			meta: map[string]string{
+				"template":                  "worker",
+				"session_name":              "worker",
+				"configured_named_session":  "true",
+				"configured_named_identity": "worker",
+			},
+			cfg: &config.City{Agents: []config.Agent{{Name: "worker"}}},
+		},
+	}
+	for _, tc := range cases {
+		for _, key := range []string{beadmeta.LegacyWorkDirMetadataKey, beadmeta.WorkDirMetadataKey} {
+			t.Run(tc.name+"/"+key, func(t *testing.T) {
+				store := beads.NewMemStore()
+				recorded := t.TempDir()
+				meta := maps.Clone(tc.meta)
+				meta[key] = recorded
+				session, err := store.Create(beads.Bead{
+					Title:    "worker",
+					Type:     sessionBeadType,
+					Labels:   []string{sessionBeadLabel, "agent:worker"},
+					Metadata: meta,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				info := sessiontest.SeedBead(t, session)
+				tp := TemplateParams{
+					TemplateName: "worker",
+					SessionName:  meta["session_name"],
+					WorkDir:      "/configured/root",
+				}
+
+				prepared, _, err := buildPreparedStart(startCandidate{info: info, tp: tp}, tc.cfg, store)
+				if err != nil {
+					t.Fatalf("buildPreparedStart: %v", err)
+				}
+				if prepared.cfg.WorkDir != recorded {
+					t.Fatalf("prepared.cfg.WorkDir = %q, want the recorded workdir %q", prepared.cfg.WorkDir, recorded)
+				}
+
+				r := effectReads{legs: testWorkLegs("", tc.cfg, store, nil).readOnly(), city: store}
+				w := &World{Env: &reconcileEnv{Cfg: tc.cfg}}
+				if got := launchWorkDir(r, w, info, tp); got != recorded {
+					t.Fatalf("v2 launchWorkDir = %q, want the recorded workdir %q", got, recorded)
+				}
+			})
+		}
+	}
+}
+
+// The v2 start effect's launch work dir (launchWorkDir, which picks the dir
+// its transcript probe reads) follows prepare: a configured named session
+// probes its configured dir, not its bead's stale dir.
+func TestV2LaunchWorkDirPrefersConfiguredNamedWorkDir(t *testing.T) {
+	store := beads.NewMemStore()
+	session := createConfiguredNamedWorkerSession(t, store, map[string]string{beadmeta.WorkDirMetadataKey: "/stale/workspace"})
+	cfg := configuredNamedWorkerCity()
+	tp := TemplateParams{TemplateName: "worker", SessionName: "worker", WorkDir: "/configured/root"}
+	r := effectReads{legs: testWorkLegs("", cfg, store, nil).readOnly(), city: store}
+	w := &World{Env: &reconcileEnv{Cfg: cfg}}
+	if got := launchWorkDir(r, w, sessiontest.SeedBead(t, session), tp); got != "/configured/root" {
+		t.Fatalf("v2 launchWorkDir = %q, want configured workdir", got)
+	}
+}
+
 // TestPrepareStartCandidate_StampOnlyWorkDirDoesNotOverrideSessionID is the
 // integration-level regression for the gc.work_dir feedback loop: gc.work_dir
 // is an observability stamp reconciliation mirrors from observed cwd, not
