@@ -9713,3 +9713,270 @@ func TestCityRuntimeShutdownSweepsWhenAttestationTurnsOnDuringTheListing(t *test
 		t.Fatalf("probe-1 survived the shutdown: the blind listing was read as attested; stderr = %q", stderr.String())
 	}
 }
+
+// retentionReadBlockingStore blocks the order-tracking retention read (closed
+// order-tracking beads, no limit) until release is closed, and closes reached
+// the first time that read starts. The boot backlog advisory reads with a
+// limit, so it is not caught.
+type retentionReadBlockingStore struct {
+	beads.Store
+
+	reachedOnce sync.Once
+	reached     chan struct{}
+	release     chan struct{}
+}
+
+func (s *retentionReadBlockingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if query.Status == "closed" && query.Label == labelOrderTracking && query.Limit == 0 {
+		s.reachedOnce.Do(func() { close(s.reached) })
+		<-s.release
+	}
+	return s.Store.List(query)
+}
+
+// retentionBlockedRun is a CityRuntime.run in flight over a store whose
+// retention read blocks, seeded with minClosedOrderTrackingRetained+2 prunable
+// closed tracking beads (ready-00 oldest) and a fresh backup.
+type retentionBlockedRun struct {
+	store   *retentionReadBlockingStore
+	started chan struct{}
+	poke    chan struct{}
+	release func()
+}
+
+func startRetentionBlockedRun(t *testing.T) *retentionBlockedRun {
+	t.Helper()
+	// A busy host must not pressure-skip the lane pass a poke wakes.
+	t.Setenv(fsPressureThresholdEnv, "100")
+	cityPath := t.TempDir()
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	writeCityRuntimeConfig(t, tomlPath, "fake")
+	cfg, err := config.Load(osFS{}, tomlPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+
+	now := time.Now()
+	backupDir := filepath.Join(cityPath, ".beads", "backup")
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", backupDir, err)
+	}
+	stateJSON := fmt.Sprintf(`{"timestamp":%q}`, now.Add(-time.Hour).Format(time.RFC3339))
+	if err := os.WriteFile(filepath.Join(backupDir, "backup_state.json"), []byte(stateJSON), 0o644); err != nil {
+		t.Fatalf("write backup_state.json: %v", err)
+	}
+	seed := make([]beads.Bead, 0, minClosedOrderTrackingRetained+2)
+	for i := range minClosedOrderTrackingRetained + 2 {
+		seed = append(seed, beads.Bead{
+			ID:        fmt.Sprintf("ready-%02d", i),
+			Title:     "order:ready",
+			Status:    "closed",
+			Type:      "task",
+			CreatedAt: now.Add(-8*24*time.Hour + time.Duration(i)*time.Minute),
+			Labels:    []string{"order-run:ready", labelOrderTracking},
+			Ephemeral: true,
+		})
+	}
+	r := &retentionBlockedRun{
+		store: &retentionReadBlockingStore{
+			Store:   beads.NewMemStoreFrom(100, seed, nil),
+			reached: make(chan struct{}),
+			release: make(chan struct{}),
+		},
+		started: make(chan struct{}),
+		poke:    make(chan struct{}, 1),
+	}
+	var releaseOnce sync.Once
+	r.release = func() { releaseOnce.Do(func() { close(r.store.release) }) }
+
+	sp := runtime.NewFake()
+	var startedOnce sync.Once
+	cr, err := newCityRuntime(CityRuntimeParams{
+		CityPath: cityPath,
+		CityName: "test-city",
+		TomlPath: tomlPath,
+		Cfg:      cfg,
+		SP:       sp,
+		BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+			return DesiredStateResult{State: map[string]TemplateParams{}}
+		},
+		Dops:      newDrainOps(sp),
+		Rec:       events.Discard,
+		PokeCh:    r.poke,
+		OnStarted: func() { startedOnce.Do(func() { close(r.started) }) },
+		Stdout:    io.Discard,
+		Stderr:    io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("building the city runtime: %v", err)
+	}
+	cr.od = &recordingOrderDispatcher{}
+	cs := newControllerState(context.Background(), cfg, sp, events.NewFake(), "test-city", cityPath)
+	cs.cityBeadStore = r.store
+	cr.setControllerState(cs)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cr.run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		r.release()
+		<-done
+	})
+	return r
+}
+
+// awaitStarted requires OnStarted within 10s. A backstop lane pass may already
+// be parked in the blocked retention read; that is off the readiness path, so
+// reaching the read first is not a failure.
+func (r *retentionBlockedRun) awaitStarted(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.started:
+	case <-time.After(10 * time.Second):
+		select {
+		case <-r.store.reached:
+			t.Fatal("order-tracking retention read blocked city readiness: OnStarted did not fire while the retention sweep was in progress (the sweep ran on the pre-readiness startup-orders pass)")
+		default:
+			t.Fatal("city did not report ready within 10s")
+		}
+	}
+}
+
+// TestCityRuntimeRun_ReadyBeforeRetentionSweep pins #6429: with the retention
+// read blocked indefinitely, the city still reports ready.
+func TestCityRuntimeRun_ReadyBeforeRetentionSweep(t *testing.T) {
+	r := startRetentionBlockedRun(t)
+	r.awaitStarted(t)
+	select {
+	case <-r.store.release:
+		t.Fatal("the retention read was released before readiness; the test no longer blocks it")
+	default:
+	}
+}
+
+// newStartupRetentionRuntime is seedRetentionWatchdogCity prepared for the
+// order-pass entry points: wall-clock dated (dispatchOrdersLocked reads
+// time.Now), a counting order dispatcher, the wisp index migration marked done
+// and the managed-Dolt preflight declined, so a pass touches only the seeded
+// store.
+func newStartupRetentionRuntime(t *testing.T) (*CityRuntime, beads.Store, *countingOrderDispatcher, *bytes.Buffer) {
+	t.Helper()
+	cr, store, stderrBuf := seedRetentionWatchdogCity(t, time.Now(), time.Hour)
+	od := &countingOrderDispatcher{}
+	cr.od = od
+	cr.wispIndexMigrationApplied = true
+	cr.managedDoltOwned = func(string) (bool, error) { return false, nil }
+	cr.managedDoltPort = func(string) string { return "" }
+	cr.managedDoltHealth = func(context.Context, string) error { return nil }
+	return cr, store, od, stderrBuf
+}
+
+// assertRetentionGuardBeads checks which seeded guard-NN beads survive: the
+// first pruned are gone and the rest remain.
+func assertRetentionGuardBeads(t *testing.T, store beads.Store, prefix string, pruned int) {
+	t.Helper()
+	for i := range minClosedOrderTrackingRetained + 2 {
+		id := fmt.Sprintf("%s-%02d", prefix, i)
+		_, err := store.Get(id)
+		if i < pruned {
+			if !errors.Is(err, beads.ErrNotFound) {
+				t.Fatalf("Get(%s) err = %v, want ErrNotFound (should be pruned)", id, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("Get(%s): %v, want the bead kept", id, err)
+		}
+	}
+}
+
+// TestDispatchOrders_StartupPassDefersOrderTrackingRetention pins #6429: the
+// pre-readiness startup pass leaves the always-due retention watchdog alone —
+// nothing pruned, stamp still zero — so readiness never waits on its unbounded
+// closed-set read.
+func TestDispatchOrders_StartupPassDefersOrderTrackingRetention(t *testing.T) {
+	cr, store, _, stderrBuf := newStartupRetentionRuntime(t)
+
+	cr.dispatchOrders(context.Background(), cr.cityPath)
+
+	assertRetentionGuardBeads(t, store, "guard", 0)
+	if !cr.orderTrackingRetentionWatchdogLast.IsZero() {
+		t.Fatalf("orderTrackingRetentionWatchdogLast = %v after the startup pass, want zero so the first lane pass runs retention", cr.orderTrackingRetentionWatchdogLast)
+	}
+	if got := stderrBuf.String(); !strings.Contains(got, "order-tracking retention watchdog: deferred on boot") {
+		t.Fatalf("stderr = %q, want the boot-deferral line", got)
+	}
+}
+
+// TestOrdersLanePass_RunsOrderTrackingRetentionDeferredByStartupPass: the
+// retention the startup pass deferred is due on the first orders-lane pass —
+// deferred, not dropped.
+func TestOrdersLanePass_RunsOrderTrackingRetentionDeferredByStartupPass(t *testing.T) {
+	cr, store, od, _ := newStartupRetentionRuntime(t)
+
+	cr.dispatchOrders(context.Background(), cr.cityPath)
+	before := time.Now()
+	cr.runOrdersLanePass(context.Background(), cr.cityPath, ordersLaneReasonCadence)
+
+	assertRetentionGuardBeads(t, store, "guard", 2)
+	if cr.orderTrackingRetentionWatchdogLast.Before(before) {
+		t.Fatalf("orderTrackingRetentionWatchdogLast = %v, want stamped by the lane pass (at or after %v)", cr.orderTrackingRetentionWatchdogLast, before)
+	}
+	if od.dispatches != 2 {
+		t.Fatalf("dispatches = %d, want 2 (startup pass + lane pass)", od.dispatches)
+	}
+}
+
+// TestDispatchOrders_StartupPassRunsOtherWatchdogsAndDispatch: only retention
+// is deferred on boot. The stale-tracking sweep (which unjams strict order
+// gates the boot dispatch reads) and the nudge-mail sweep still run, and due
+// orders still dispatch once.
+func TestDispatchOrders_StartupPassRunsOtherWatchdogsAndDispatch(t *testing.T) {
+	cr, _, od, _ := newStartupRetentionRuntime(t)
+
+	cr.dispatchOrders(context.Background(), cr.cityPath)
+
+	if cr.orderSweepWatchdogLast.IsZero() {
+		t.Fatal("orderSweepWatchdogLast is zero after the startup pass, want the stale-tracking sweep to run on boot")
+	}
+	if cr.nudgeMailSweepWatchdogLast.IsZero() {
+		t.Fatal("nudgeMailSweepWatchdogLast is zero after the startup pass, want the nudge-mail sweep to run on boot")
+	}
+	if od.dispatches != 1 {
+		t.Fatalf("dispatches = %d, want exactly 1 on the startup pass", od.dispatches)
+	}
+}
+
+// TestCityRuntimeRun_FirstTickRunsDeferredRetention: once the city is ready,
+// the first steady-state tick wakes the orders lane, which runs the retention
+// the startup pass deferred and prunes past the retain floor.
+func TestCityRuntimeRun_FirstTickRunsDeferredRetention(t *testing.T) {
+	r := startRetentionBlockedRun(t)
+	r.awaitStarted(t)
+
+	r.poke <- struct{}{}
+	select {
+	case <-r.store.reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first steady-state tick did not reach the deferred order-tracking retention read within 10s")
+	}
+	r.release()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		_, err00 := r.store.Get("ready-00")
+		_, err01 := r.store.Get("ready-01")
+		if errors.Is(err00, beads.ErrNotFound) && errors.Is(err01, beads.ErrNotFound) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("deferred retention did not prune ready-00/ready-01 within 10s: errs = %v, %v", err00, err01)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	assertRetentionGuardBeads(t, r.store, "ready", 2)
+}

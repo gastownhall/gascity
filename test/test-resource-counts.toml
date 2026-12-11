@@ -179,7 +179,7 @@ calls = 2
 [[count]]
 path = "cmd/gc/city_runtime_test.go"
 resource = "fixed_sleep"
-calls = 4
+calls = 5
 
 [[count]]
 path = "cmd/gc/city_runtime_test.go"
