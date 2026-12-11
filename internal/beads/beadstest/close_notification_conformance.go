@@ -90,7 +90,7 @@ func RunCloseNotificationTests(t *testing.T, newBacking func(t *testing.T) beads
 			// then installs the closed row over the eviction baseline, so the
 			// read path must announce the close.
 			mustNoErr(t, "backing Close", backing.Close(seed.ID))
-			updated, err := cs.UpdateIfAssignment(seed.ID, "open", "", beads.UpdateOpts{Metadata: map[string]string{"gc.note": "value"}})
+			updated, err := cs.UpdateIfAssignment(seed.ID, "open", "", beads.UpdateOpts{Metadata: map[string]string{"note": "value"}})
 			mustConditional(t, "UpdateIfAssignment on the closed row", err)
 			if updated {
 				t.Fatal("UpdateIfAssignment on the closed row updated, want the guard refused")
