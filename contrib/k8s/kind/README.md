@@ -172,8 +172,8 @@ report prints the target. Each sample is the time from enqueue of a control
 frame to its receipt, a lower bound on a full round trip. The result is
 recorded on the host that ran it and is never gated in CI. CI runs the same test for a count only: a control frame waits
 behind at most one bulk chunk. Run it on the commit the harness run reports and
-before the `report` stage; the report refuses a verdict recorded for another
-commit. Without `mhol.json` the report says `NOT_RUN`.
+before the smoke stage ends, when the harness copies `mhol.json` into the run;
+the report refuses a verdict recorded for another commit. Without `mhol.json` the report says `NOT_RUN`.
 
 ## Failure injection
 

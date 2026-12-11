@@ -13,7 +13,8 @@
 #   bash contrib/k8s/kind/channel_mhol.sh
 #
 # Run it on the commit the harness run reports (the report refuses a verdict whose
-# sha differs), before the harness's `report` stage or an `all` run. The p95
+# sha differs), before the smoke stage ends: the harness copies mhol.json into
+# its run then (also for an `all` run). The p95
 # target is the architect's fixed 50 ms for the saturated case; it is recorded
 # on this host and never gated anywhere else, and neither this script nor the
 # report takes another target (MHOL_TARGET_MS, if set, must be 50). Each sample
@@ -57,8 +58,17 @@ rc=0
 raw=""
 testlogs=$(bazel info bazel-testlogs --config=integration 2>/dev/null) || testlogs=""
 dir=$testlogs/internal/runtime/boxchannel/boxchannel_test/test.outputs
-if [ -n "$testlogs" ] && [ -f "$dir/outputs.zip" ]; then
+# Bazel leaves the undeclared outputs as a plain file by default and as
+# outputs.zip only under --zip_undeclared_test_outputs; read whichever exists.
+if [ -n "$testlogs" ] && [ -f "$dir/mhol-raw.json" ]; then
+  raw=$(cat "$dir/mhol-raw.json") || raw=""
+elif [ -n "$testlogs" ] && [ -f "$dir/outputs.zip" ]; then
   raw=$(python3 -I -c 'import sys, zipfile; print(zipfile.ZipFile(sys.argv[1]).read("mhol-raw.json").decode())' "$dir/outputs.zip" 2>/dev/null) || raw=""
+fi
+if [ -z "$raw" ]; then
+  echo "channel_mhol: no mhol-raw.json under $dir (neither the plain file nor outputs.zip)" >&2
+  # A passing run that recorded no samples measured nothing: write no record.
+  [ "$rc" -ne 0 ] || exit 3
 fi
 
 MHOL_RC=$rc MHOL_RAW=$raw MHOL_SHA=$sha MHOL_TARGET=$TARGET_MS MHOL_CMD="${cmd[*]}" MHOL_CWD=$PWD MHOL_FILE=$OUT \
