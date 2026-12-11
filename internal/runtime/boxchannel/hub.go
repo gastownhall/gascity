@@ -244,6 +244,9 @@ func (c *hubConnection) serveFrames() {
 	for {
 		kind, wire, err := c.conn.ReadMessage()
 		if err != nil {
+			if errors.Is(err, websocket.ErrReadLimit) {
+				drainPeer(c.conn)
+			}
 			return
 		}
 		if kind != websocket.TextMessage {

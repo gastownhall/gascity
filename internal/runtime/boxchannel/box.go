@@ -220,6 +220,11 @@ func serveBoxFrames(ctx context.Context, conn *websocket.Conn, options boxLoopOp
 	for {
 		kind, wire, err := conn.ReadMessage()
 		if err != nil {
+			if errors.Is(err, websocket.ErrReadLimit) {
+				// The library already queued its close frame; let the hub's
+				// remaining bytes drain so a reset cannot destroy it.
+				drainPeer(conn)
+			}
 			return fmt.Errorf("reading hub frame: %w", err)
 		}
 		state.alive()

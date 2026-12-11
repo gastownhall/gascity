@@ -2,6 +2,7 @@ package boxchannel
 
 import (
 	"context"
+	"io"
 	"sync"
 	"time"
 
@@ -19,15 +20,32 @@ const (
 
 	// closeWriteTimeout bounds one close or ping control write.
 	closeWriteTimeout = time.Second
+	// closeDrainWindow and closeDrainLimit bound how long, and how much, closeWith
+	// reads from a peer that is still sending after the close frame.
+	closeDrainWindow = 250 * time.Millisecond
+	closeDrainLimit  = 4 << 20
+
 	// dataWriteTimeout bounds one data frame write to a stalled peer.
 	dataWriteTimeout = 30 * time.Second
 )
 
 // closeWith sends a close frame with code and no reason text, then drops the
-// connection. A peer learns only the code.
+// connection. A peer learns only the code. Before closing, it discards what the
+// peer is still sending for a short, bounded time: closing a socket that holds
+// unread data resets the connection, which can destroy the close frame in
+// flight.
 func closeWith(conn *websocket.Conn, code int) {
 	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(closeWriteTimeout))
+	drainPeer(conn)
 	_ = conn.Close()
+}
+
+// drainPeer discards what the peer is still sending, for at most
+// closeDrainWindow and closeDrainLimit bytes. The caller then closes conn.
+func drainPeer(conn *websocket.Conn) {
+	if conn.SetReadDeadline(time.Now().Add(closeDrainWindow)) == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(conn.NetConn(), closeDrainLimit))
+	}
 }
 
 // newConnectionWriter returns the single writer for conn. Only its pump
