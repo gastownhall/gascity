@@ -2250,3 +2250,39 @@ func TestExecutionBackstopNeverDrainsAHookClaimedSeatWaitingOnABackgroundRun(t *
 		t.Fatalf("hold breadcrumb once the nudges are spent = %q, want %s", got, executionHoldExecuting)
 	}
 }
+
+// TestExecutionBackstopRetriesAResetWhoseWriteFailed (AC-8): a pass whose
+// reset write fails holds: no nudge, no escalation. The next pass with the
+// same evidence attempts the reset again, and once a write lands the fresh
+// budget starts.
+func TestExecutionBackstopRetriesAResetWhoseWriteFailed(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	driveToLastNudge(t, f)
+	refusing := true
+	w := &markerWritingStore{Store: f.store, refuse: func(kvs map[string]string) bool {
+		return refusing && kvs[executionClaimNudgeCountKey] == "0"
+	}}
+	f.sessionStore = w
+	act := f.lastNudgeAt(t).Add(executionProgressReset + time.Minute)
+	f.workUntil(t, act)
+
+	for i, after := range []time.Duration{idleClaimNudgeGrace, idleClaimNudgeGrace + time.Minute} {
+		f.now = act.Add(after)
+		f.tick(t)
+		if len(w.writes) != i+1 || w.writes[i][executionClaimNudgeCountKey] != "0" {
+			t.Fatalf("pass %d: marker writes = %v, want %d refused reset writes", i+1, w.writes, i+1)
+		}
+		if f.nudgeCount() != idleClaimNudgeMaxAttempts || len(f.drained) != 0 || f.stalledEvents() != 0 {
+			t.Fatalf("pass %d with the reset refused: nudges %d, drains %v, step_stalled %d; want a hold; stdout=%s",
+				i+1, f.nudgeCount(), f.drained, f.stalledEvents(), f.stdout.String())
+		}
+	}
+
+	refusing = false
+	f.now = f.now.Add(time.Minute)
+	f.tick(t)
+	if f.resetLines() != 1 || f.nudgeCount() != idleClaimNudgeMaxAttempts+1 || len(f.drained) != 0 {
+		t.Fatalf("once the write lands: reset lines %d, nudges %d, drains %v; want one reset and nudge 1 of a fresh budget; stdout=%s",
+			f.resetLines(), f.nudgeCount(), f.drained, f.stdout.String())
+	}
+}

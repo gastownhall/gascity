@@ -418,10 +418,16 @@ func (p poolExecutionBackstop) resolve(s beads.Bead, _ map[string]beads.Bead, se
 	}
 	// Every hold has returned, so this pass can act: only now is progress
 	// judged (the ladder's acts). A reset is mirrored into the Metadata map
-	// the engine shares, so its own state read sees the restarted pacing.
+	// the engine shares, so its own state read sees the restarted pacing. A
+	// reset whose write failed holds, as a failed stamp does: acting on the
+	// old pacing would escalate a seat that progressed, and the next pass
+	// judges the same evidence again.
 	same, attempts, last := p.state(s, target)
 	if same {
-		attempts, last, _ = p.progressReset(&s, target, attempts, last, activity)
+		var ok bool
+		if attempts, last, ok = p.progressReset(&s, target, attempts, last, activity); !ok {
+			return backstopTarget{}, backstopResolutionHold
+		}
 	}
 	// Execution evidence vetoes the escalation, never the nudge (ga-ba7k1f):
 	// a seat that started its step is not drained, but a seat whose turn
