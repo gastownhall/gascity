@@ -538,6 +538,20 @@ func TestInstantiateExternalDepsCreateBlockingDeps(t *testing.T) {
 	assertStoreDep(t, store, result.IDMapping["wf.step"], blocker.ID, "blocks")
 }
 
+// setGraphApplyForTest sets the graph-apply switch for the rest of t and
+// restores the previous value on cleanup. Instantiate reads the switch from a
+// legacy process global until the formula_v2 rollout migration moves it onto
+// Options (engdocs/plans/feature-flags/DESIGN.md, section 13.2). Other test
+// files in this package call this helper rather than the global, so the
+// package stays within its legacy-flag freeze ceiling
+// (internal/testenv/legacy_flag_freeze_test.go).
+func setGraphApplyForTest(t *testing.T, enabled bool) {
+	t.Helper()
+	prev := IsGraphApplyEnabled()
+	SetGraphApplyEnabled(enabled)
+	t.Cleanup(func() { SetGraphApplyEnabled(prev) })
+}
+
 func TestInstantiateUsesGraphApplyStoreWhenAvailable(t *testing.T) {
 	store := &graphApplySpyStore{MemStore: beads.NewMemStore()}
 	prev := IsGraphApplyEnabled()
