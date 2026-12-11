@@ -1,0 +1,4 @@
+node_modules
+dist
+src/api-types.ts
+src/read-catalog.ts

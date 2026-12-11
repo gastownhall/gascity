@@ -582,7 +582,19 @@ npm.npm_translate_lock(
     run_lifecycle_hooks = False,
     verify_node_modules_ignored = "//:.bazelignore",
 )
-use_repo(npm, "npm_dashboard", "npm_openclaw")
+# contrib/gc-mcp (//contrib/gc-mcp:gc_mcp_test). Its one install script
+# (fsevents, an optional macOS watcher) is not needed by `vitest run`.
+npm.npm_translate_lock(
+    name = "npm_gc_mcp",
+    data = [
+        "//contrib/gc-mcp:package.json",
+        "//contrib/gc-mcp:pnpm-workspace.yaml",
+    ],
+    pnpm_lock = "//contrib/gc-mcp:pnpm-lock.yaml",
+    run_lifecycle_hooks = False,
+    verify_node_modules_ignored = "//:.bazelignore",
+)
+use_repo(npm, "npm_dashboard", "npm_gc_mcp", "npm_openclaw")
 
 # pnpm itself, for `pnpm import` (make dashboard-lock).
 pnpm = use_extension("@aspect_rules_js//npm:extensions.bzl", "pnpm")
