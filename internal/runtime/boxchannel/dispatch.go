@@ -37,17 +37,44 @@ type dispatcher struct {
 	capabilities []string
 	send         func(controlFrame) error
 
-	mu      sync.Mutex
-	nextID  uint64
-	pending map[uint64]*pendingExec
-	lost    bool
+	mu         sync.Mutex
+	generation uint64 // bumped whenever the installed connection changes
+	nextID     uint64
+	pending    map[uint64]*pendingExec
+	lost       bool
 }
 
-// setCapabilities records the capabilities the box declared.
-func (d *dispatcher) setCapabilities(capabilities []string) {
+// current reports whether gen still names the installed connection.
+func (d *dispatcher) current(gen uint64) bool {
 	d.mu.Lock()
-	d.capabilities = slices.Clone(capabilities)
-	d.mu.Unlock()
+	defer d.mu.Unlock()
+	return d.generation == gen && d.send != nil
+}
+
+// setCapabilitiesOn records capabilities declared by the connection gen; a
+// superseded or disconnected connection cannot declare them for its successor.
+func (d *dispatcher) setCapabilitiesOn(gen uint64, capabilities []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.generation == gen && d.send != nil {
+		d.capabilities = slices.Clone(capabilities)
+	}
+}
+
+// completeOn delivers a response read from connection gen, ignoring one from
+// a connection that is no longer installed.
+func (d *dispatcher) completeOn(gen uint64, answer response) {
+	if d.current(gen) {
+		d.complete(answer)
+	}
+}
+
+// failOn delivers a failure read from connection gen, ignoring one from a
+// connection that is no longer installed.
+func (d *dispatcher) failOn(gen uint64, failure failureFrame) {
+	if d.current(gen) {
+		d.fail(failure)
+	}
 }
 
 // exec runs argv on the box and waits for its answer. A canceled ctx sends a
@@ -131,21 +158,26 @@ func failureError(code failureCode) error {
 	return errInternal
 }
 
-// disconnected fails every pending call with errUnavailable and refuses new
-// calls until connected supplies a new connection.
+// disconnected fails every pending call with errUnavailable, forgets the
+// declared capabilities and refuses new calls until connected supplies a new
+// connection.
 func (d *dispatcher) disconnected() {
 	d.mu.Lock()
 	pending := d.pending
 	d.pending, d.send, d.lost = nil, nil, true
+	d.capabilities = nil
+	d.generation++
 	d.mu.Unlock()
 	for _, call := range pending {
 		call.done <- execOutcome{err: errUnavailable}
 	}
 }
 
-// connected installs send as the new connection's writer. A connection that
-// replaces one still installed (a supersede) answers the old connection's
-// pending calls with errUnavailable, since their responses can no longer arrive.
+// connected installs send as the new connection's writer and returns the
+// generation that names it. The new connection starts with no declared
+// capabilities. A connection that replaces one still installed (a supersede)
+// answers the old connection's pending calls with errUnavailable, since their
+// responses can no longer arrive.
 func (d *dispatcher) connected(send func(controlFrame) error) uint64 {
 	d.mu.Lock()
 	reconnect := d.lost || d.send != nil
@@ -155,6 +187,9 @@ func (d *dispatcher) connected(send func(controlFrame) error) uint64 {
 		d.pending = nil
 	}
 	d.send, d.lost = send, false
+	d.capabilities = nil
+	d.generation++
+	gen := d.generation
 	d.mu.Unlock()
 	for _, call := range orphaned {
 		call.done <- execOutcome{err: errUnavailable}
@@ -162,7 +197,7 @@ func (d *dispatcher) connected(send func(controlFrame) error) uint64 {
 	if reconnect {
 		d.metrics.addReconnect()
 	}
-	return 0
+	return gen
 }
 
 // boxDispatcher is the box side: it enforces its own in-flight cap, runs

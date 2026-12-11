@@ -12,9 +12,28 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/testutil"
 	"github.com/gorilla/websocket"
 )
+
+// validatedTestHub returns a hub around state that passes newHub, with a
+// generous budget and liveness so a test exercises only what it names.
+func validatedTestHub(t *testing.T, state *authSession) *hub {
+	t.Helper()
+	if state.metrics == nil {
+		state.metrics, _ = channelMetricsFixture(t)
+	}
+	built, err := newHub(hub{
+		auth:         *state,
+		preauth:      &preAuthBudget{clock: clock.Real{}, deadline: time.Minute, helloCap: 4096, maxConnections: 4},
+		pingInterval: time.Hour, missedPings: 3,
+	})
+	if err != nil {
+		t.Fatalf("building the test hub: %v", err)
+	}
+	return built
+}
 
 func TestHubAuthenticationFailureClosesWebsocketWithoutProcessingData(t *testing.T) {
 	var commonCode int
@@ -25,7 +44,7 @@ func TestHubAuthenticationFailureClosesWebsocketWithoutProcessingData(t *testing
 			state.metrics = metrics
 			state.exporter = nil // The handler must derive it from this TLS session.
 			cert, roots, _ := channelTLSIdentity(t, false)
-			server := httptest.NewUnstartedServer(&hub{auth: *state})
+			server := httptest.NewUnstartedServer(validatedTestHub(t, state))
 			server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
 			server.StartTLS()
 			defer server.Close()
@@ -113,7 +132,7 @@ func authenticatedHubConnection(t *testing.T) (*websocket.Conn, <-chan controlFr
 	state.exporter = nil
 	state.onData = func(frame controlFrame) { accepted <- frame }
 	cert, roots, _ := channelTLSIdentity(t, false)
-	server := httptest.NewUnstartedServer(&hub{auth: *state})
+	server := httptest.NewUnstartedServer(validatedTestHub(t, state))
 	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
 	server.StartTLS()
 	t.Cleanup(server.Close)

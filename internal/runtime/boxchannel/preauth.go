@@ -9,6 +9,13 @@ import (
 	"github.com/gastownhall/gascity/internal/clock"
 )
 
+var (
+	// errHelloTooLarge reports a hello over the configured cap.
+	errHelloTooLarge = errors.New("hello over the cap")
+	// errHandshakeDeadline reports the whole-handshake deadline expiring.
+	errHandshakeDeadline = errors.New("handshake deadline expired")
+)
+
 // preAuthBudget bounds unauthenticated work: concurrent connections, the hello
 // size and the whole-handshake deadline. Invalid configuration is an error,
 // never a silent default.
@@ -72,10 +79,10 @@ func (b *preAuthBudget) checkHello(id uint64, size int) error {
 		return errors.New("unknown unauthenticated connection")
 	}
 	if size > b.helloCap {
-		return fmt.Errorf("hello of %d bytes exceeds the %d-byte cap", size, b.helloCap)
+		return fmt.Errorf("%w: %d bytes against a %d-byte cap", errHelloTooLarge, size, b.helloCap)
 	}
 	if b.clock.Now().Sub(start) >= b.deadline {
-		return errors.New("handshake deadline expired")
+		return errHandshakeDeadline
 	}
 	return nil
 }

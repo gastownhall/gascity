@@ -117,7 +117,7 @@ func TestDispatcherDisconnectDoesNotReplayReceivedExec(t *testing.T) {
 		t.Fatalf("lost connection reported success/exit instead of unavailable: %+v", answer)
 	}
 	var newSends atomic.Int32
-	dispatcher.connected(func(frame controlFrame) error {
+	gen := dispatcher.connected(func(frame controlFrame) error {
 		if frame.Request != nil {
 			newSends.Add(1)
 			if frame.Request.ID == original.ID {
@@ -127,6 +127,7 @@ func TestDispatcherDisconnectDoesNotReplayReceivedExec(t *testing.T) {
 		}
 		return nil
 	})
+	dispatcher.setCapabilitiesOn(gen, []string{capExec}) // a new connection declares afresh
 	second := startDispatchedExec(ctx, dispatcher, "explicit-new-request")
 	message := awaitDispatchedRequest(t, requests, second)
 	if message.ID == original.ID || len(message.Args.Argv) != 1 || message.Args.Argv[0] != "explicit-new-request" {

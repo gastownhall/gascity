@@ -47,6 +47,20 @@ proof_b = HMAC-SHA256(K, P("box") || P(nonce_h) || P(nonce_b) || P(exp))
 - The hub label and the box label differ and the nonce order differs, so a proof
   from one side is not valid as the other's.
 
+### Builder choices the design left open
+
+These were chosen by the implementer, not ruled by DESIGN-1. Each is pinned by
+the vectors or tests named here, and each is a reviewer question if it is not
+acceptable.
+
+| Choice | Value | Pinned by |
+|---|---|---|
+| HKDF salt | Absent (RFC 5869 then uses 32 zero bytes). The key is already uniformly random and per-session context is in `info`, so no salt adds nothing. | `TestLaunchKeyKnownAnswers` |
+| Output length L | 32 bytes (one HMAC-SHA256 key) | `TestLaunchKeyKnownAnswers` |
+| Nonce width | 32 bytes from `crypto/rand`, for both `nonce_b` and `nonce_h` | `TestNonceRandomnessAndEntropyFailure` |
+| Nonce and proof JSON form | Standard padded base64 (RFC 4648 section 4), not URL-safe, not hex | `TestExecOutputUsesBase64ByteStrings`, `TestControlFrameRoundTrips` |
+| `boot_id` | 32 lowercase hex characters from 16 random bytes: a per-process identity, not the node's boot id | `TestBootIdentityIsFresh128BitProcessIdentity` |
+
 ### Vector 1 (all values hex)
 
 | Field | Value |
@@ -97,9 +111,34 @@ accepts (pod name, pod UID, launch id) (stale, or verifier error); K derives;
 The box verifies `proof_h` with the key it already holds and sends `proof_b`
 only on success. A wrong hub proof closes the connection with no proof sent.
 
-The pre-authentication read limit is the hello cap (default 64 KiB; the box's
-own read limit is 4096 bytes before authentication). After authentication both
-ends raise the limit to 1 MiB for TEXT frames.
+The pre-authentication read limit is the hello cap. The cap is mandatory
+configuration with no default: a hub without a validated budget does not serve
+(section 4). The box's own read limit is 4096 bytes before authentication.
+After authentication both ends raise the limit to 1 MiB for TEXT frames.
+
+### Hub construction and the verifier contract
+
+`newHub` refuses to build a hub without: a pre-authentication budget (clock,
+deadline, hello cap, connection cap, each positive), a positive ping interval
+and missed-ping limit (hub liveness is never silently off), metrics, a master
+key, a nonce source, a cache-sync check, a pod verifier, a registration hook and
+a data hook. A `hub` value built any other way answers every request with 503
+before the upgrade and before the exporter is derived (after the 426 TLS
+check). `TestNewHubRefusesAnyMissingRequirement` and
+`TestHubLiteralWithoutValidatedBudgetRefusesBeforeUpgrade` cover this.
+
+The injected verifier is the only thing that ties a connection to the cluster.
+Its contract: it returns true with a nil error **only** when the cluster shows a
+pod with exactly that name and UID, carrying that launch id, for that session.
+Any lookup error, a pod that is absent, or a mismatch in any one of the three
+returns false or an error. The cache-sync check runs first: `synced() == false`
+refuses the connection before the verifier is called.
+
+The registry does not compare launch ids when a new connection replaces the
+session's current one. Launch ids are random, so there is no order to compare;
+**the verifier alone carries stale-launch safety.** A stale launch cannot
+register because the cluster no longer shows its pod, and a connection that
+passed verification is by definition the current launch.
 
 ## 4. Failure edges
 
@@ -111,20 +150,41 @@ Each edge names the layer that ends it and what an observer sees.
 | Untrusted, expired or wrong-host chain (system mode) | TLS | Same as above. |
 | TLS 1.2 offered | TLS | The handshake fails; no upgrade. |
 | Plain HTTP request to the hub, or no completed TLS 1.3 handshake | HTTP | 426 before any work. Nothing is read, counted or registered. |
-| Pre-auth slots full | HTTP | 503 before the upgrade. |
+| Hub not validly configured (no budget, liveness or authentication hook) | HTTP | 503 before the upgrade, after the 426 check. Verifier never called. |
+| Pre-auth slots full (cap + 1 concurrent unauthenticated connections) | HTTP | 503 before the upgrade. The dial fails with the 503 response; no websocket exists. |
 | Malformed hello, wrong stage, unknown or binary frame before auth | websocket | Close code 1008 |
 | Non-canonical launch id, stale pod UID, unsynced cache, verifier error | websocket | Close code 1008 |
 | Bad `proof_b` | websocket | Close code 1008 |
 | Entropy failure, exporter unavailable, registration refused | websocket | Close code 1008 |
-| Whole-handshake deadline, hello over cap | websocket | Connection closed by the hub with no data processed. |
+| Whole-handshake deadline (silent after upgrade, or stalled after the hub proof) | websocket | Close code 1008 at the deadline, no data processed. Counted as `handshake_timeout`. |
+| Hello over the cap (cap + 1 bytes) | websocket | Close code **1009**, sent by the websocket library itself when the read limit trips. The hub's own 1008 follows on a connection that already holds a close and is not delivered. A hello of exactly the cap is read. No verifier call. Counted as `hello_too_large`. |
+| Peer vanishes or resets before authentication | transport | No close frame reaches the peer. Counted as `read_failed`. |
+| Slot release | HTTP and websocket | The slot is returned on every exit: success, refusal, deadline, over-cap hello, vanished peer, and supersede of a session's earlier connection (which receives close code 1000). `TestHubPreAuthSlotIsReleasedOnEveryExitPath`. |
 | Bad `proof_h` (box side) | websocket | Box closes with 1008 and sends no proof. |
 
-The generic close code is **1008** (`authCloseCode`). Every websocket-state negative shares it (the
-nine named T6 negatives). The failure class (`stale_launch`,
+The generic close code is **1008** (`authCloseCode`). Every websocket-state
+negative shares it (the nine named T6 negatives), with one exception reviewed
+as ruling R6: an over-cap hello closes with the websocket library's own 1009,
+which the hub does not rewrite. The failure class (`stale_launch`,
 `malformed_hello`, `pod_cache_unsynced`, `pod_verifier_error`, `bad_proof`,
-`out_of_order`, `register_failed`, `entropy_failure`, `exporter_unavailable`)
+`out_of_order`, `register_failed`, `entropy_failure`, `exporter_unavailable`,
+and the read failures `hello_too_large`, `handshake_timeout`, `read_failed`)
 goes to the `gc.runtime_channel.auth_failures` counter and the log only. It
 carries no key, nonce, proof or input. A close frame carries no reason text.
+
+A read failure is classified by cause: the read limit or the hello cap is
+`hello_too_large`, the whole-handshake deadline or any network timeout is
+`handshake_timeout`, and everything else (reset, EOF, abnormal close) is
+`read_failed`. None is counted as `malformed_hello`, which means a frame the
+hub received and could not accept.
+
+**Close drain.** Every close the hub or box sends (`closeWith`) writes the close
+frame, then discards what the peer is still sending for at most 250 ms and 4 MiB
+before dropping the connection. Closing a socket that holds unread data resets
+it and can destroy the close frame in flight; the drain is why the peer sees
+the code. The same drain follows a read-limit error after authentication. The
+wire tests in `hub_preauth_integration_test.go` observe the codes above through
+a real TLS websocket, with a real budget.
 
 ## 5. Threat rows 1 to 7 (DESIGN-1 section 13) mapped to tests
 
@@ -135,8 +195,16 @@ carries no key, nonce, proof or input. A close frame carries no reason text.
 | 3 | MITM or relay: proofs bound to the TLS exporter | `TestStandardLibraryTLSExporterBindsTheActualConnection`, `TestMutualProofKnownAnswers`, `TestHubAuthenticationFailureClosesWebsocketWithoutProcessingData` (the "bad box proof" case first checks `proof_h` against an exporter taken from the real connection), `TestBoxNeverSendsProofOrDataAfterInvalidHubProof`, `TestBoxVerifiesHubBeforeEmittingItsProof` |
 | 4 | Rogue endpoint: SPKI pin | `TestChannelTLSBothTrustModesAndPreUpgradeRefusals` (wrong pin, untrusted, expired, wrong host, TLS 1.2), `TestHubRequiresTLS13`, `TestBoxRequiresTLS13` |
 | 5 | Replay of a deleted pod's key: pod UID and launch id | `TestAuthenticationRejectsNoncanonicalLaunchAsStale`, `TestAuthenticationRefusesUnsyncedOrFailedPodVerification`, `TestRegistrySupersedesOnlyTheSameSessionAndKeepsReplacement`, `TestRegistryMissingOrOldLaunchIsImmediatelyUnavailable`, the "stale pod UID" case of `TestHubAuthenticationFailureClosesWebsocketWithoutProcessingData` |
-| 6 | Guessing oracle: one generic close code | `TestAuthenticationNegativeMatrixSharesGenericCloseAndProcessesNothing`, `TestHubAuthenticationFailureClosesWebsocketWithoutProcessingData`, `TestAuthenticationRegistersOnlyAfterBothProofs`, `TestHubDoesNotAuthenticateAnOrdinaryHTTPRequest` |
+| 6 | Guessing oracle: one generic close code. The observable has **two stages**: a hello whose pod name, UID and launch id fail the identity check is closed with 1008 and no `hub_proof` is sent; a hello that passes it receives `hub_proof` and only a bad `proof_b` then closes with 1008. The hub proof is sent only after the identity check passed, so a peer that completes TLS can learn whether a (pod name, pod UID, launch id) triple matches the cluster; it learns nothing about the key. The close code never distinguishes the cases. | `TestAuthenticationNegativeMatrixSharesGenericCloseAndProcessesNothing`, `TestHubAuthenticationFailureClosesWebsocketWithoutProcessingData`, `TestAuthenticationRegistersOnlyAfterBothProofs`, `TestHubDoesNotAuthenticateAnOrdinaryHTTPRequest` |
 | 7 | Frames from a box are untrusted | `TestControlDecoderRejectsMalformedOrUnknownFrames`, `TestControlLimitCountsSerializedBytes`, `TestControlEncoderEnforcesEncodedByteLimit`, `TestHubControlLimitAppliesToRealSerializedMessages`, `TestHubRejectsUnknownBoxFrameAndInvalidBinaryBoundaries`, `TestBoxClosesOnUnknownHubFrameAndOversizedMessages`, `TestUnknownOperationDecodesWithoutBecomingUnknownFrame` |
+
+Pre-authentication wire tests, through a real TLS websocket with a real
+budget (`hub_preauth_integration_test.go`):
+`TestHubPreAuthOverCapHelloIsClosedWithTheLibraryCode`,
+`TestHubPreAuthEveryOtherRefusalIsTheGenericClose`,
+`TestHubPreAuthStalledPeerIsClosedAtTheDeadline`,
+`TestHubPreAuthRefusesOneConnectionAboveTheCapBeforeUpgrade` and
+`TestHubPreAuthSlotIsReleasedOnEveryExitPath`.
 
 Related: `TestNonceRandomnessAndEntropyFailure` (fresh nonces; an entropy
 failure fabricates none), the pre-authentication budget tests
@@ -146,6 +214,13 @@ failure fabricates none), the pre-authentication budget tests
 identity persistence tests.
 
 ## 6. Accepted residual risk
+
+The unauthenticated-connection cap is **global**, not per source address or per
+session: a peer that completes TLS can hold every slot until the handshake
+deadline and so deny new boxes a connection. This is denial of service, not an
+authentication bypass: no held slot is a registered connection, and an
+authenticated connection is not counted against the cap. It is bounded by the
+deadline, and rate limiting by source belongs to the network layer.
 
 DESIGN-1 section 8.6 accepts this: the box agent process can read its own
 derived key `K` from its mounted Secret, so a compromised agent can
@@ -167,9 +242,10 @@ as the cluster's etcd encryption makes it.
    acceptable? The HKDF label and the websocket subprotocol are the distinct
    string `gc-box.v1`.
 3. **Pre-authentication limits.** The code bounds a connection with a
-   whole-handshake deadline, a hello cap (64 KiB by default) and a cap on
-   concurrent unauthenticated connections, all injected by the caller and
-   validated (a zero or negative value is an error, not a default). The box
+   whole-handshake deadline, a hello cap and a cap on concurrent
+   unauthenticated connections, all injected by the caller and validated (a
+   zero or negative value is an error, not a default, and the hub does not
+   serve without them). The box
    side limits its own pre-auth reads to 4096 bytes and 15 seconds. The core
    fixes no production defaults for the deadline and the concurrency cap; the
    config step that owns them: my proposal, not code, is 10 seconds and 64

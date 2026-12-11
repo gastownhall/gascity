@@ -234,13 +234,15 @@ func TestHubPreAuthOverCapHelloIsClosedWithTheLibraryCode(t *testing.T) {
 		if rig.verified.Load() != before || rig.registrations.Load() != 0 {
 			t.Fatal("over-cap hello reached the verifier or the registry")
 		}
+		// The library's close reaches the peer before the hub records the
+		// failure; the slot is released only after it has.
+		rig.awaitNoSlots(t, "after an over-cap hello")
 		if got := rig.failures(t, failureClassOversize); got != 1 {
 			t.Fatalf("oversize failures = %d, want 1", got)
 		}
 		if got := rig.failures(t, failureClassMalformed); got != 0 {
 			t.Fatalf("an over-cap read was counted as %s %d times", failureClassMalformed, got)
 		}
-		rig.awaitNoSlots(t, "after an over-cap hello")
 	})
 }
 
@@ -273,10 +275,10 @@ func TestHubPreAuthEveryOtherRefusalIsTheGenericClose(t *testing.T) {
 			if closeError := awaitClose(t, connection); closeError.Code != authCloseCode {
 				t.Fatalf("closed with %d, want the generic %d", closeError.Code, authCloseCode)
 			}
+			rig.awaitNoSlots(t, "after "+test.name)
 			if got := rig.failures(t, test.class); got != 1 {
 				t.Fatalf("%s failures = %d, want 1", test.class, got)
 			}
-			rig.awaitNoSlots(t, "after "+test.name)
 		})
 	}
 }
@@ -306,13 +308,13 @@ func TestHubPreAuthStalledPeerIsClosedAtTheDeadline(t *testing.T) {
 			if elapsed := time.Since(started); elapsed < deadline-50*time.Millisecond {
 				t.Fatalf("closed after %v, before the %v whole-handshake deadline", elapsed, deadline)
 			}
+			rig.awaitNoSlots(t, "after the deadline")
 			if got := rig.failures(t, failureClassTimeout); got != 1 {
 				t.Fatalf("timeout failures = %d, want 1", got)
 			}
 			if got := rig.failures(t, failureClassMalformed); got != 0 {
 				t.Fatalf("a deadline expiry was counted as %s %d times", failureClassMalformed, got)
 			}
-			rig.awaitNoSlots(t, "after the deadline")
 		})
 	}
 }
