@@ -303,16 +303,23 @@ func TestKillFallsBackToTheFlock(t *testing.T) {
 }
 
 // TestSuspendAndCloseTakeTheRuntimeLease: an operator's suspend and close
-// stop only under the lease, and wait for it outside the mutation lock.
+// stop only under the lease, and wait for it outside the mutation lock. So
+// does an operator's suspend of a row a managed suspend left suspended over
+// its live runtime.
 func TestSuspendAndCloseTakeTheRuntimeLease(t *testing.T) {
-	for _, op := range []string{"suspend", "close"} {
+	for _, op := range []string{"suspend", "suspend of a suspended row", "close"} {
 		t.Run(op, func(t *testing.T) {
 			m := newManagerLeaseFixture(t)
 			if err := m.start(m.operator(nil)); err != nil {
 				t.Fatal(err)
 			}
+			if op == "suspend of a suspended row" {
+				if _, err := m.f.front.OperatorSuspend(m.info.ID, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
 			do := func() error {
-				if op == "suspend" {
+				if op != "close" {
 					return m.mgr.Suspend(context.Background(), testActor(m.mgr, ActorOperator), m.info.ID, false)
 				}
 				_, err := m.mgr.CloseDetailed(context.Background(), testActor(m.mgr, ActorOperator), m.info.ID)

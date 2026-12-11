@@ -1668,6 +1668,12 @@ const (
 // hold, so the controller's next wake reason resumes the session; an
 // already-suspended row is left as it is.
 //
+// An already-suspended row can still have a live runtime, which a managed
+// suspend leaves up for the controller's drain. An operator's suspend of such
+// a row stamps its hold again and stops the runtime, as from awake. The sweep
+// stops it and writes nothing but the cleared wake stamp, so the row keeps
+// its suspend and its hold.
+//
 // An ActorSweep suspend is the city stop/restart sweep's, which issues
 // suspend across every session bead with no state pre-filter and takes no
 // runtime lease. It additionally tolerates a draining seat: rejecting those
@@ -1700,15 +1706,14 @@ func (m *Manager) Suspend(ctx context.Context, by Actor, id string, soft bool) e
 			return &IllegalTransitionError{From: StateClosed, Command: CmdSuspend}
 		}
 		current := State(b.Metadata["state"])
-		if current == StateSuspended {
-			// An operator's suspend of a suspended row writes the hold (a
-			// suspended state alone, as the shutdown sweep leaves it, does not
-			// stop legacy's assigned-work wake), or stamps the one in force
-			// again; the runtime is already down.
-			if intent == suspendIntentOperator {
-				_, err := m.PersistedStore().OperatorSuspend(id, m.now())
-				return err
-			}
+		// A suspended row is no proof its runtime is down: a managed suspend
+		// (`gc session suspend` while the controller runs) writes it and
+		// leaves the runtime up for the controller's user-hold drain, and
+		// legacy keeps the row suspended for that whole drain
+		// (SESSION-LIFE-005). The idle auto-suspend, which holds nothing,
+		// leaves the row and that runtime to the drain; the sweep and an
+		// operator's suspend stop the runtime below.
+		if current == StateSuspended && intent == suspendIntentIdle {
 			return nil
 		}
 		// An operator's suspend, and the idle auto-suspend, stop the runtime
@@ -1808,8 +1813,17 @@ func (m *Manager) Suspend(ctx context.Context, by Actor, id string, soft bool) e
 		if current == StateDrained && intent != suspendIntentOperator {
 			return &IllegalTransitionError{From: current, Command: CmdSuspend}
 		}
-		if _, err := Transition(current, CmdSuspend); err != nil {
-			return err
+		// An already-suspended row takes no transition, only the stop below.
+		// An operator's suspend writes the hold (a suspended state alone, as
+		// the shutdown sweep leaves it, does not stop legacy's assigned-work
+		// wake), or stamps the one in force again, and stops the runtime as
+		// from awake. The sweep suspends nothing: it stops the runtime, the
+		// wake stamp cleared first, and writes no state.
+		alreadySuspended := current == StateSuspended
+		if !alreadySuspended {
+			if _, err := Transition(current, CmdSuspend); err != nil {
+				return err
+			}
 		}
 
 		// Every intent clears last_woke_at before the runtime goes: a tick
@@ -1831,8 +1845,9 @@ func (m *Manager) Suspend(ctx context.Context, by Actor, id string, soft bool) e
 			}
 			if err := m.tearDownRuntimeForSuspend(sessName); err != nil {
 				// The runtime is still live: restore what the suspend wrote, as
-				// a failed kill's rollback does, so the row never reads
-				// suspended over a live runtime. Decided on a fresh read and
+				// a failed kill's rollback does, so the row reads as it did
+				// before (a row the suspend moved from awake never reads
+				// suspended over a live runtime). Decided on a fresh read and
 				// fenced: only while the row still carries this suspend's
 				// stamp, and only the keys the suspend changed that still read
 				// as it wrote them, so a write since (a wait, a quarantine)
@@ -1857,6 +1872,11 @@ func (m *Manager) Suspend(ctx context.Context, by Actor, id string, soft bool) e
 				return fmt.Errorf("%w (restoring wake stamp: %w)", err, rbErr)
 			}
 			return err
+		}
+		// The sweep's stop of an already-suspended row writes no state: the
+		// row keeps its suspend, the operator's hold included.
+		if alreadySuspended {
+			return nil
 		}
 
 		// Update state and suspension timestamp together so stores with a

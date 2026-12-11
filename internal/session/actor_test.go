@@ -225,8 +225,8 @@ func TestQueueForEachActor(t *testing.T) {
 }
 
 // TestLifecycleVerbsRefuseAKindlessActorWithoutALease: a verb that takes no
-// lease (a send into a live runtime, a suspend of a suspended row) still
-// refuses an Actor with no kind.
+// lease (a send into a live runtime, the idle auto-suspend of a suspended
+// row) still refuses an Actor with no kind.
 func TestLifecycleVerbsRefuseAKindlessActorWithoutALease(t *testing.T) {
 	m := newManagerLeaseFixture(t)
 	if err := m.start(m.operator(nil)); err != nil {
@@ -242,7 +242,7 @@ func TestLifecycleVerbsRefuseAKindlessActorWithoutALease(t *testing.T) {
 	if err := m.mgr.Suspend(context.Background(), m.operator(nil), m.info.ID, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.mgr.Suspend(context.Background(), kindless, m.info.ID, false); !errors.Is(err, ErrNoActor) {
-		t.Fatalf("Suspend of a suspended row by no actor = %v, want ErrNoActor", err)
+	if err := m.mgr.Suspend(context.Background(), kindless, m.info.ID, true); !errors.Is(err, ErrNoActor) {
+		t.Fatalf("idle Suspend of a suspended row by no actor = %v, want ErrNoActor", err)
 	}
 }
