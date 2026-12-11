@@ -158,6 +158,7 @@ go_test(
         "integration_packages_shards_test.go",
         "integration_shards_test.go",
         "k8s_channel_evidence_test.go",
+        "k8s_channel_mhol_script_test.go",
         "k8s_kind_smoke_report_test.go",
         "k8s_kind_smoke_workflow_test.go",
         "lint_readonly_contract_test.go",
