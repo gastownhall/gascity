@@ -244,6 +244,8 @@ func buildExpectedNewEnd(st storeState, in snapshotInputs, postPreserveFresh map
 	exp.announcedPruneNext = 2 * len(exp.announcedCloseIDs)
 	exp.announcedPrunedAt = in.now
 	exp.silentCloseIDs = expectedSilentCloseIDs(st, exp)
+	// No seeded state carries a close baseline, and the merge records none.
+	exp.evictedOpenIDs = map[string]struct{}{}
 	return exp
 }
 

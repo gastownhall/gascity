@@ -168,6 +168,14 @@ type CachingStore struct {
 	// the row open drops the mark, as does an eviction; each reconcile merge
 	// drops the marks of rows it does not hold closed.
 	silentCloses map[string]struct{}
+	// evictedOpen holds the open row a conditional write's eviction removed
+	// (evictForConditionalWriteLocked), kept only as the close baseline and
+	// never served: a conditional eviction removes a row from serving, not
+	// from close accounting. The install that next puts the row back, a
+	// closing write's claim, and the reconcile's re-verify of the id compare
+	// with it as with a held open row, so a close made behind the cache while
+	// the row was evicted is still announced once.
+	evictedOpen map[string]Bead
 	// announcedClosesPruneNext is twice the entries the last prune of
 	// announcedCloses kept: recording a close prunes again only once the
 	// record has grown to it, so between prunes the record grows to at most
@@ -1281,6 +1289,8 @@ func (c *CachingStore) evictLocked(id string) {
 // startSeq captured before this section. Caller must hold c.mu in write mode.
 func (c *CachingStore) tombstoneLocked(id string, seq uint64) {
 	c.evictLocked(id)
+	// A deleted bead's close is not owed: the delete is the announcement.
+	delete(c.evictedOpen, id)
 	c.deletedSeq[id] = seq
 	// A new fence restarts retention, so a prune cannot raise the floor over
 	// it before the window has passed.

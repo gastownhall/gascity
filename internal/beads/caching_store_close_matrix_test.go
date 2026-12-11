@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 )
 
 // The close-path x bead.closed emission matrix: every way a CachingStore can
@@ -737,6 +739,253 @@ func TestCloseMatrixDrainOfEndedIntentQueuedClose(t *testing.T) {
 			if got := rec.count("bead.closed", seed.ID, "closed"); got != 3 {
 				t.Fatalf("bead.closed notifications for %s = %d, want 3 (one per close); events=%s", seed.ID, got, rec)
 			}
+		})
+	}
+}
+
+// closeMatrixRejection is a conditional write of the cache's that the backing
+// rejects because the cache fenced it on a row the backing no longer has.
+type closeMatrixRejection struct {
+	name   string
+	reject func(t *testing.T, cs *CachingStore, seed Bead)
+}
+
+// closeMatrixRejections are the conditional writes a session teardown or any
+// other fenced writer issues from a snapshot of a row that has since closed:
+// each is rejected by the backing and evicts the open row the cache held.
+func closeMatrixRejections() []closeMatrixRejection {
+	empty, open := "", "open"
+	return []closeMatrixRejection{
+		{"UpdateIfAssignment", func(t *testing.T, cs *CachingStore, seed Bead) {
+			t.Helper()
+			ok, err := cs.UpdateIfAssignment(seed.ID, seed.Status, seed.Assignee, UpdateOpts{Status: &open, Assignee: &empty})
+			if err != nil || ok {
+				t.Fatalf("UpdateIfAssignment on the snapshot = (%v, %v), want rejected", ok, err)
+			}
+		}},
+	}
+}
+
+// newClockedCloseMatrixCache is newCloseMatrixCache for a seed the cache
+// holds open, over a cache whose clock only the returned advance moves, so a
+// test can place a reconcile pass inside or after the local-write hold. The
+// seed carries gc.test=current.
+func newClockedCloseMatrixCache(t *testing.T) (*closeMatrixBacking, *CachingStore, *closeEventRecorder, Bead, func(time.Duration)) {
+	t.Helper()
+	var mu sync.Mutex
+	now := time.Date(2026, 8, 8, 19, 41, 0, 0, time.UTC)
+	clockNow := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		now = now.Add(d)
+	}
+	backing := &closeMatrixBacking{MemStore: NewMemStore()}
+	seed, err := backing.Create(Bead{Title: "matrix seed", Status: "open", Metadata: map[string]string{"gc.test": "current"}})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	rec := &closeEventRecorder{}
+	cs := NewCachingStoreForTest(backing, rec.onChange(t), WithClock(clockNow))
+	if err := cs.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	if seed, err = cs.Get(seed.ID); err != nil {
+		t.Fatalf("Get the snapshot: %v", err)
+	}
+	rec.reset()
+	return backing, cs, rec, seed, advance
+}
+
+// pastLocalWriteHold moves a reconcile pass past the 5 s window in which the
+// merge keeps the state a local write left (recentLocalMutation).
+const pastLocalWriteHold = 6 * time.Second
+
+// TestCloseMatrixExternalCloseThenRejectedConditionalWrite is the session
+// teardown of gastownhall/gascity#5370: a step bead the cache holds open is
+// closed behind it (bd close), and a release fenced on the pre-close snapshot
+// is rejected. No read touches the bead afterwards, so the cache's own
+// reconcile must announce the close, once, from the first pass after the
+// local-write hold.
+func TestCloseMatrixExternalCloseThenRejectedConditionalWrite(t *testing.T) {
+	t.Parallel()
+	for _, rj := range closeMatrixRejections() {
+		t.Run(rj.name, func(t *testing.T) {
+			t.Parallel()
+			backing, cs, rec, seed, advance := newClockedCloseMatrixCache(t)
+			if err := backing.MemStore.Close(seed.ID); err != nil {
+				t.Fatalf("external close: %v", err)
+			}
+			rj.reject(t, cs, seed)
+			if got := rec.count("bead.closed", seed.ID, ""); got != 0 {
+				t.Fatalf("bead.closed after the rejection = %d, want 0; events=%s", got, rec)
+			}
+			cs.ReconcileNowForTest()
+			if got := rec.count("bead.closed", seed.ID, ""); got != 0 {
+				t.Fatalf("bead.closed after a pass inside the hold = %d, want 0; events=%s", got, rec)
+			}
+			advance(pastLocalWriteHold)
+			cs.ReconcileNowForTest()
+			if got := rec.count("bead.closed", seed.ID, "closed"); got != 1 {
+				t.Fatalf("bead.closed after the first pass past the hold = %d, want 1; events=%s", got, rec)
+			}
+			cs.ReconcileNowForTest()
+			settleCloseMatrix(t, cs)
+			assertOneBeadClosed(t, rec, seed.ID)
+			assertNoCloseBaselines(t, cs)
+		})
+	}
+}
+
+// assertNoCloseBaselines fails when the cache still keeps the open row of a
+// conditional eviction as a close baseline after the case resolved.
+func assertNoCloseBaselines(t *testing.T, cs *CachingStore) {
+	t.Helper()
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	if n := len(cs.evictedOpen); n != 0 {
+		t.Fatalf("close baselines left = %d (%v), want none", n, cs.evictedOpen)
+	}
+}
+
+// TestCloseMatrixRejectedConditionalWriteEdges pins the close baseline's
+// lifetime around the reported path: an external close followed by a
+// rejected UpdateIfAssignment.
+func TestCloseMatrixRejectedConditionalWriteEdges(t *testing.T) {
+	t.Parallel()
+	release := closeMatrixRejections()[0]
+	closeAndReject := func(t *testing.T) (*closeMatrixBacking, *CachingStore, *closeEventRecorder, Bead, func(time.Duration)) {
+		t.Helper()
+		backing, cs, rec, seed, advance := newClockedCloseMatrixCache(t)
+		if err := backing.MemStore.Close(seed.ID); err != nil {
+			t.Fatalf("external close: %v", err)
+		}
+		release.reject(t, cs, seed)
+		return backing, cs, rec, seed, advance
+	}
+
+	t.Run("point read fails once", func(t *testing.T) {
+		t.Parallel()
+		backing, cs, rec, seed, advance := closeAndReject(t)
+		advance(pastLocalWriteHold)
+		backing.getErr = errors.New("bd show: transport failure")
+		cs.ReconcileNowForTest()
+		if got := rec.count("bead.closed", seed.ID, ""); got != 0 {
+			t.Fatalf("bead.closed after a pass whose point read failed = %d, want 0; events=%s", got, rec)
+		}
+		if got := cs.Stats().ReconcileCloseDeferrals; got != 1 {
+			t.Fatalf("ReconcileCloseDeferrals = %d, want 1", got)
+		}
+		cs.ReconcileNowForTest()
+		if got := rec.count("bead.closed", seed.ID, "closed"); got != 1 {
+			t.Fatalf("bead.closed after the next pass = %d, want 1; events=%s", got, rec)
+		}
+		settleCloseMatrix(t, cs)
+		assertOneBeadClosed(t, rec, seed.ID)
+		assertNoCloseBaselines(t, cs)
+	})
+
+	t.Run("deleted behind the cache", func(t *testing.T) {
+		t.Parallel()
+		backing, cs, rec, seed, advance := closeAndReject(t)
+		if err := backing.Delete(seed.ID); err != nil {
+			t.Fatalf("external delete: %v", err)
+		}
+		advance(pastLocalWriteHold)
+		cs.ReconcileNowForTest()
+		settleCloseMatrix(t, cs)
+		assertOneBeadClosed(t, rec, seed.ID)
+		assertNoCloseBaselines(t, cs)
+	})
+
+	t.Run("deleted behind the cache then refreshed", func(t *testing.T) {
+		t.Parallel()
+		backing, cs, rec, seed, advance := closeAndReject(t)
+		if err := backing.Delete(seed.ID); err != nil {
+			t.Fatalf("external delete: %v", err)
+		}
+		if _, err := cs.RefreshRow(seed.ID); err != nil && !errors.Is(err, ErrNotFound) {
+			t.Fatalf("RefreshRow: %v", err)
+		}
+		advance(pastLocalWriteHold)
+		settleCloseMatrix(t, cs)
+		assertOneBeadClosed(t, rec, seed.ID)
+		assertNoCloseBaselines(t, cs)
+	})
+
+	t.Run("closed and reopened behind the cache", func(t *testing.T) {
+		t.Parallel()
+		backing, cs, rec, seed, advance := closeAndReject(t)
+		if err := backing.MemStore.Reopen(seed.ID); err != nil {
+			t.Fatalf("external reopen: %v", err)
+		}
+		advance(pastLocalWriteHold)
+		settleCloseMatrix(t, cs)
+		if got := rec.count("bead.closed", seed.ID, ""); got != 0 {
+			t.Fatalf("bead.closed for a row open again = %d, want 0; events=%s", got, rec)
+		}
+		assertNoCloseBaselines(t, cs)
+	})
+
+	t.Run("two rejections", func(t *testing.T) {
+		t.Parallel()
+		_, cs, rec, seed, advance := closeAndReject(t)
+		release.reject(t, cs, seed)
+		advance(pastLocalWriteHold)
+		cs.ReconcileNowForTest()
+		settleCloseMatrix(t, cs)
+		assertOneBeadClosed(t, rec, seed.ID)
+		assertNoCloseBaselines(t, cs)
+	})
+
+	t.Run("prime that does not hold the row", func(t *testing.T) {
+		t.Parallel()
+		_, cs, rec, seed, advance := closeAndReject(t)
+		if err := cs.Prime(context.Background()); err != nil {
+			t.Fatalf("Prime: %v", err)
+		}
+		advance(pastLocalWriteHold)
+		cs.ReconcileNowForTest()
+		if got := rec.count("bead.closed", seed.ID, "closed"); got != 1 {
+			t.Fatalf("bead.closed after the pass past the hold = %d, want 1; events=%s", got, rec)
+		}
+		settleCloseMatrix(t, cs)
+		assertOneBeadClosed(t, rec, seed.ID)
+		assertNoCloseBaselines(t, cs)
+	})
+
+	for _, d := range []struct {
+		name   string
+		delete func(cs *CachingStore, backing *closeMatrixBacking, id string) error
+	}{
+		{"own Delete", func(cs *CachingStore, _ *closeMatrixBacking, id string) error { return cs.Delete(id) }},
+		{"own DeleteIfMatch", func(cs *CachingStore, backing *closeMatrixBacking, id string) error {
+			row, err := backing.MemStore.Get(id)
+			if err != nil {
+				return err
+			}
+			return cs.DeleteIfMatch(id, row.Revision)
+		}},
+	} {
+		t.Run(d.name, func(t *testing.T) {
+			t.Parallel()
+			backing, cs, rec, seed, advance := closeAndReject(t)
+			if err := d.delete(cs, backing, seed.ID); err != nil {
+				t.Fatalf("%s: %v", d.name, err)
+			}
+			advance(pastLocalWriteHold)
+			settleCloseMatrix(t, cs)
+			if got := rec.count("bead.closed", seed.ID, ""); got != 0 {
+				t.Fatalf("bead.closed after our own delete = %d, want 0; events=%s", got, rec)
+			}
+			if got := rec.count("bead.deleted", seed.ID, ""); got != 1 {
+				t.Fatalf("bead.deleted = %d, want 1; events=%s", got, rec)
+			}
+			assertNoCloseBaselines(t, cs)
 		})
 	}
 }

@@ -110,6 +110,10 @@ type mergeEndState struct {
 	// close. The merge's prune drops every mark of a row it does not hold
 	// closed.
 	silentCloseIDs map[string]struct{}
+	// evictedOpenIDs is the key set of evictedOpen: the close baselines of
+	// rows a conditional write evicted. The merge drops the baseline of every
+	// row it holds and settles those recovery resolved.
+	evictedOpenIDs map[string]struct{}
 	// fenceFloor rises only when a retention older than the window is
 	// pruned; no seeded state carries one, so it must stay put.
 	fenceFloor     uint64
@@ -337,6 +341,7 @@ func captureEndState(c *CachingStore) mergeEndState {
 		announcedPruneNext:   c.announcedClosesPruneNext,
 		announcedPrunedAt:    c.announcedClosesPrunedAt,
 		silentCloseIDs:       keySet(c.silentCloses),
+		evictedOpenIDs:       keySet(c.evictedOpen),
 		fenceFloor:           c.fenceFloor,
 		state:                c.state,
 		lastFreshAt:          c.lastFreshAt,
@@ -369,7 +374,7 @@ type mergeImplResult struct {
 func runNewMerge(st storeState, in snapshotInputs) mergeImplResult {
 	c, counter := newMergeHarnessStore(st)
 	c.mu.Lock()
-	res := c.mergeSnapshotLocked(in.freshByID, in.confirmedClosed, nil, in.depMap, in.useFreshDeps, false, in.startSeq, in.now)
+	res := c.mergeSnapshotLocked(in.freshByID, in.confirmedClosed, nil, nil, in.depMap, in.useFreshDeps, false, in.startSeq, in.now)
 	c.mu.Unlock()
 	return mergeImplResult{end: captureEndState(c), notifications: res.notifications, backingCalls: counterCalls(counter)}
 }

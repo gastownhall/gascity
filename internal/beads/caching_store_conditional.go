@@ -448,11 +448,19 @@ func (c *CachingStore) evictForConditionalClose(id string, generation uint64) (c
 	// revision), so it is a new close whatever was announced before.
 	own := c.claimCloseIntentLocked(id, generation, nil, true, false)
 	ev := c.evictForConditionalWriteLocked(id)
+	// The claim above settled this close, so the row it evicts is no
+	// baseline for another one.
+	delete(c.evictedOpen, id)
 	ev.closing = true
 	return ev, own
 }
 
-// evictForConditionalWriteLocked is evictForConditionalWrite's body. Caller
+// evictForConditionalWriteLocked is evictForConditionalWrite's body. A held
+// row that is not closed stays behind as the id's close baseline
+// (evictedOpen): the eviction takes the row out of serving, not out of close
+// accounting, so a close made behind the cache while the row is evicted is
+// still announced by whichever install, claim or reconcile next observes it.
+// Evicting an id the cache does not hold keeps the baseline it has. Caller
 // must hold c.mu in write mode.
 func (c *CachingStore) evictForConditionalWriteLocked(id string) conditionalEviction {
 	deps, hadDeps := c.deps[id]
@@ -469,6 +477,12 @@ func (c *CachingStore) evictForConditionalWriteLocked(id string) conditionalEvic
 		row:      cloneBead(row),
 	}
 	ev.seq = c.noteLocalMutationLocked(id)
+	if cached && row.Status != "closed" {
+		if c.evictedOpen == nil {
+			c.evictedOpen = make(map[string]Bead)
+		}
+		c.evictedOpen[id] = cloneBead(row)
+	}
 	delete(c.beads, id)
 	delete(c.deps, id)
 	c.dirty[id] = struct{}{}
