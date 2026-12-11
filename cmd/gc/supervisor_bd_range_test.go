@@ -42,41 +42,41 @@ func TestSupervisorBDRangeCheck(t *testing.T) {
 		wantErr string
 		wantLog string
 	}{
-		{name: "1.3 in range", version: "bd version 1.3.4 (Homebrew)"},
+		{name: "1.3 below floor", version: "bd version 1.3.4 (Homebrew)", wantErr: "bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.5.0); install a bd 1.4.x release; "},
 		{name: "1.4 in range", version: "bd version 1.4.0"},
 		{name: "1.4 prerelease in range", version: "bd version 1.4.0-rc.4"},
-		{name: "below floor", version: "bd version 1.2.2", wantErr: "bd (found v1.2.2; this gc supports bd >= 1.3.0 and < 1.5.0); install a bd "},
-		{name: "at ceiling", version: "bd version 1.5.0", wantErr: "bd (found v1.5.0; this gc supports bd >= 1.3.0 and < 1.5.0); install a bd "},
-		{name: "ceiling prerelease", version: "bd version 1.5.0-rc.1", wantErr: "bd (found v1.5.0-rc.1; this gc supports bd >= 1.3.0 and < 1.5.0)"},
+		{name: "below floor", version: "bd version 1.2.2", wantErr: "bd (found v1.2.2; this gc supports bd >= 1.4.0 and < 1.5.0); install a bd "},
+		{name: "at ceiling", version: "bd version 1.5.0", wantErr: "bd (found v1.5.0; this gc supports bd >= 1.4.0 and < 1.5.0); install a bd "},
+		{name: "ceiling prerelease", version: "bd version 1.5.0-rc.1", wantErr: "bd (found v1.5.0-rc.1; this gc supports bd >= 1.4.0 and < 1.5.0)"},
 		{
 			name:    "unparsed dev build",
 			version: "bd version dev",
-			wantLog: `gc supervisor: city 'c': warning: bd version "bd version dev" is not a release version; skipping the bd version range check (this gc supports bd >= 1.3.0 and < 1.5.0)`,
+			wantLog: `gc supervisor: city 'c': warning: bd version "bd version dev" is not a release version; skipping the bd version range check (this gc supports bd >= 1.4.0 and < 1.5.0)`,
 		},
 		{
 			name:    "warn override",
 			version: "bd version 1.5.0",
 			guard:   "warn",
-			wantLog: "gc supervisor: city 'c': warning: bd v1.5.0 is not supported (this gc supports bd >= 1.3.0 and < 1.5.0); continuing because GC_BD_VERSION_GUARD=warn",
+			wantLog: "gc supervisor: city 'c': warning: bd v1.5.0 is not supported (this gc supports bd >= 1.4.0 and < 1.5.0); continuing because GC_BD_VERSION_GUARD=warn",
 		},
 		{
 			name:    "warn override below floor",
 			version: "bd version 1.2.2",
 			guard:   "warn",
-			wantLog: "gc supervisor: city 'c': warning: bd v1.2.2 is not supported (this gc supports bd >= 1.3.0 and < 1.5.0); continuing because GC_BD_VERSION_GUARD=warn",
+			wantLog: "gc supervisor: city 'c': warning: bd v1.2.2 is not supported (this gc supports bd >= 1.4.0 and < 1.5.0); continuing because GC_BD_VERSION_GUARD=warn",
 		},
 		{
 			name:    "WARN is not warn",
 			version: "bd version 1.5.0",
 			guard:   "WARN",
-			wantErr: "bd (found v1.5.0; this gc supports bd >= 1.3.0 and < 1.5.0)",
+			wantErr: "bd (found v1.5.0; this gc supports bd >= 1.4.0 and < 1.5.0)",
 			wantLog: `gc supervisor: city 'c': warning: GC_BD_VERSION_GUARD="WARN" is not recognized and is ignored; only GC_BD_VERSION_GUARD=warn relaxes the bd version guard`,
 		},
 		{
 			name:    "trailing space is not warn",
 			version: "bd version 1.5.0",
 			guard:   "warn ",
-			wantErr: "bd (found v1.5.0; this gc supports bd >= 1.3.0 and < 1.5.0)",
+			wantErr: "bd (found v1.5.0; this gc supports bd >= 1.4.0 and < 1.5.0)",
 			wantLog: `gc supervisor: city 'c': warning: GC_BD_VERSION_GUARD="warn " is not recognized and is ignored; only GC_BD_VERSION_GUARD=warn relaxes the bd version guard`,
 		},
 	}
@@ -187,7 +187,7 @@ func TestSupervisorBDRangeCheckJudgesThePinnedBD(t *testing.T) {
 	})
 	t.Run("unsupported pin, supported bd on PATH", func(t *testing.T) {
 		s := stubBDVersionPolicy(t)
-		s.set("bd", "bd version 1.3.4", nil)
+		s.set("bd", "bd version 1.4.0", nil)
 		s.set(pin, "bd version 1.5.0", nil)
 		err := supervisorCheckBDRange(newSupervisorBDRangeCity(t, pinBody), "c", &bytes.Buffer{})
 		if err == nil || !strings.Contains(err.Error(), "found v1.5.0") || !strings.Contains(err.Error(), "this city runs its pinned bd "+pin) {
@@ -233,7 +233,7 @@ func TestReconcileCitiesRefusesOutOfRangeBD(t *testing.T) {
 	if rec == nil || rec.count != 1 {
 		t.Fatalf("first pass: record=%+v, want one refused init (stderr: %s)", rec, stderr.String())
 	}
-	if !strings.Contains(rec.lastError, "bd (found v1.5.0; this gc supports bd >= 1.3.0 and < 1.5.0)") {
+	if !strings.Contains(rec.lastError, "bd (found v1.5.0; this gc supports bd >= 1.4.0 and < 1.5.0)") {
 		t.Fatalf("the refusal must carry the shared out-of-range message, got %q", rec.lastError)
 	}
 	log := stderr.String()

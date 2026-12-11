@@ -24,10 +24,13 @@ import (
 // qualified against. A prerelease counts as its release, so 1.5.0-rc.1 is
 // refused and 1.4.0-rc.4 is accepted. Every message, hint and help string is
 // built from these two constants, so moving the range is a change to them
-// alone.
+// alone. scripts/bd_version_pin_test.go ties the floor to deps.env
+// BD_PREV_VERSION and the ceiling to the series gc links (go.mod's beads)
+// plus one minor, so a series bump cannot leave the range behind.
 //
-// gc doctor's bd-version-range check reports it; the dependency check and
-// the supervisor adopt it in their own changes.
+// gc init and gc start (checkHardDependencies), the supervisor's city start
+// (supervisorCheckBDRange) and gc doctor's bd-version-range check all judge
+// bd here.
 const (
 	bdSupportedMin          = bdMinVersion
 	bdSupportedMaxExclusive = "1.5.0"
@@ -338,9 +341,11 @@ const bdVersionTextFlag = "--json=false"
 // bdVersionTextFlag (cobra's unknown-flag error).
 const bdUnknownJSONFlag = "unknown flag: --json"
 
-// bdVersionRun runs `<binary> version` with flags and returns the first line.
-// Tests replace it.
-var bdVersionRun = runVersionProbe
+// bdVersionRun runs `<binary> version` with flags and returns the first line,
+// through initRunVersion. Tests replace either.
+var bdVersionRun = func(binary string, flags ...string) (string, error) {
+	return initRunVersion(binary, flags...)
+}
 
 // readBDVersionLine reads the first line of `<binary> version --json=false`
 // (bdVersionTextFlag). A bd that refuses the flag (bdUnknownJSONFlag) is

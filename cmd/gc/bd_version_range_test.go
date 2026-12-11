@@ -70,8 +70,9 @@ func TestBDVersionPolicyClassifiesVersionLinesAgainstTheLinkedRange(t *testing.T
 	})
 }
 
-// The same lines against today's range (>= bdMinVersion 1.3.0, < 1.5.0).
-func TestBDVersionPolicyClassifiesVersionLinesAgainstTodaysRange(t *testing.T) {
+// The same lines against a two-series range (>= 1.3.0, < 1.5.0, the v1.5.2
+// bridge's), so the classifier is pinned apart from the constants.
+func TestBDVersionPolicyClassifiesVersionLinesAgainstATwoSeriesRange(t *testing.T) {
 	runBDVersionLineRows(t, "1.3.0", "1.5.0", []bdVersionLineRow{
 		{line: "bd version 1.2.2 (3ac028bf: release/1.2.2)", wantVersion: "1.2.2", wantParsed: true, wantBelow: true, wantSeries: "1.2"},
 		{line: "bd version 1.3.0-rc.2", wantVersion: "1.3.0-rc.2", wantParsed: true, wantSeries: "1.3"},
@@ -97,6 +98,9 @@ func TestBDVersionPolicyRangeWithoutACeiling(t *testing.T) {
 func TestBDVersionPolicyConstants(t *testing.T) {
 	if bdSupportedMin != bdMinVersion {
 		t.Fatalf("bdSupportedMin = %q, want bdMinVersion %q", bdSupportedMin, bdMinVersion)
+	}
+	if bdMinVersion != "1.4.0" {
+		t.Fatalf("bdMinVersion = %q, want 1.4.0 (PHASE3 OD-P3-2)", bdMinVersion)
 	}
 	if bdSupportedMaxExclusive != "1.5.0" {
 		t.Fatalf("bdSupportedMaxExclusive = %q, want 1.5.0", bdSupportedMaxExclusive)

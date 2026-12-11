@@ -68,7 +68,7 @@ key and ignores the whole file, and Gas City honors only the first
 occurrence, so the scope stays opted out and the file is still removed. Do
 not use `explicit` at city scope; it is a rig-only endpoint origin and fails
 canonical validation.
-Every supported `bd` (1.3.0 or newer) imports a present `issues.jsonl` only
+Every supported `bd` (1.4.0 or newer) imports a present `issues.jsonl` only
 into an empty database, so the retained file is never re-applied over
 existing Dolt data.
 

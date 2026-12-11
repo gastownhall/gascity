@@ -72,6 +72,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database gc reports as current, and its own message names the schema it
   needs.
 
+- **gc init and gc start refuse a bd outside >= 1.4.0, < 1.5.0.** gc now
+  links the beads 1.4 library, so the supported bd is the 1.4 series: a bd
+  1.3.x cannot serve a store the 1.4 library migrated, and gc has not been
+  qualified against bd 1.5. The check judges the bd the city's stores run (its
+  `workspace.env` `BD_BIN` or `PATH` pin, else `bd` on `PATH`), reads it once
+  per run, and refuses with `bd (found v1.3.4; this gc supports bd >= 1.4.0
+  and < 1.5.0)` and the remedy: below the range, install a bd 1.4.x release,
+  backing up each store with the bd you have now first (after the upgrade
+  `gc start` and `gc doctor` list each store that needs `bd migrate schema`,
+  which is one-way); at or above it, install a bd 1.4.x release or a Gas City
+  release that supports bd 1.5. A prerelease counts as its release, and a bd
+  whose version is not a release version (`dev`) is allowed with a warning.
+  The floor applies to every bd, bd-enterprise builds included (they report
+  1.3.4 and are refused like any other bd below the range). The same range
+  now also governs the supervisor's city start and `gc doctor`'s
+  `bd-version-range` check. `GC_BD_VERSION_GUARD=warn` (exactly that value, the v1.5.2 name) turns the
+  refusal into a warning. A city with no bd provider never runs bd. The bd
+  pack's `check-bd` doctor check and the minimum-supported bd
+  (`BD_PREV_VERSION`) move to 1.4.0 with it.
+
 - **New cities are born split.** `gc init` now writes a `[storage]` section
   that keeps work in the work ledger and puts the five infrastructure classes
   (graph, sessions, messaging, orders, nudges) in one SQLite store under
