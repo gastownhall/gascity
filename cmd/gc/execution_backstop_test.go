@@ -2166,3 +2166,67 @@ func TestExecutionBackstopProgressNeverUnwindsAnEscalationLatch(t *testing.T) {
 		t.Fatalf("drains %v, step_stalled %d; want exactly the one escalation each", f.drained, f.stalledEvents())
 	}
 }
+
+// TestExecutionBackstopGivesAStartedSeatAFreshBudgetAfterProgress
+// (ga-b4mvkw, AC-6). A started seat is held as executing once its nudges are
+// spent, but real work past the reset span still buys it a fresh budget of
+// held-claim nudges — the seat's only way back to its claim — and it is
+// never drained either way.
+func TestExecutionBackstopGivesAStartedSeatAFreshBudgetAfterProgress(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	f.startedSinceWake(t)
+	driveToLastNudge(t, f) // the budget spent on held-claim nudges
+
+	// The next quiet pass holds the seat as executing: no fourth nudge.
+	f.now = f.now.Add(idleClaimNudgeGrace + idleClaimNudgeBackoff)
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t)
+	if got := f.nudgeCount(); got != idleClaimNudgeMaxAttempts {
+		t.Fatalf("nudges while merely held = %d, want the cap", got)
+	}
+	if got := f.sessionMeta(t, executionClaimHoldKey); !strings.HasPrefix(got, executionHoldExecuting+" ") {
+		t.Fatalf("hold breadcrumb = %q, want %s", got, executionHoldExecuting)
+	}
+
+	// The seat works past the reset span after its last nudge, then goes
+	// quiet: the reset lands and the fresh budget's first nudge goes out.
+	for _, worked := range []time.Duration{5 * time.Minute, workladder.DefaultProgressReset + time.Minute} {
+		f.now = f.now.Add(worked)
+		f.sp.SetActivity(f.sessName, f.now)
+		f.tick(t) // not_quiet: held
+	}
+	f.now = f.now.Add(idleClaimNudgeGrace + time.Second)
+	f.tick(t)
+	if got := strings.Count(f.stdout.String(), "restarting the nudge count"); got != 1 {
+		t.Fatalf("reset lines = %d, want exactly 1; stdout=%s", got, f.stdout.String())
+	}
+	if got := f.nudgeCount(); got != idleClaimNudgeMaxAttempts+1 {
+		t.Fatalf("delivered nudges after the reset = %d, want the cap plus the fresh budget's first; stdout=%s", got, f.stdout.String())
+	}
+
+	// The fresh budget runs out with no further progress: held as executing
+	// again, still never drained.
+	for i := 0; i < idleClaimNudgeMaxAttempts-1; i++ {
+		f.now = f.now.Add(idleClaimNudgeGrace + idleClaimNudgeBackoff)
+		f.idleFor(t, 10*time.Minute)
+		f.tick(t)
+	}
+	f.now = f.now.Add(idleClaimNudgeGrace + idleClaimNudgeBackoff)
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t)
+	if got := f.nudgeCount(); got != 2*idleClaimNudgeMaxAttempts {
+		t.Fatalf("delivered nudges = %d, want two full budgets", got)
+	}
+	if len(f.drained) != 0 || f.stalledEvents() != 0 {
+		t.Fatalf("drains %v, step_stalled %d; want neither for a started seat", f.drained, f.stalledEvents())
+	}
+	if got := f.sessionMeta(t, executionClaimHoldKey); !strings.HasPrefix(got, executionHoldExecuting+" ") {
+		t.Fatalf("hold breadcrumb = %q, want %s once the fresh budget is spent", got, executionHoldExecuting)
+	}
+	wantText := fmt.Sprintf(defaultHeldClaimNudge, f.work.ID)
+	for i, got := range f.nudgesDelivered() {
+		if got != wantText {
+			t.Fatalf("nudge %d = %q, want the held-claim text %q", i+1, got, wantText)
+		}
+	}
+}
