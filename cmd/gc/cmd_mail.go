@@ -36,11 +36,9 @@ import (
 type nudgeFunc func(recipient, messageID string) (opID string, err error)
 
 const (
-	mailInjectMaxMessages          = 3
-	mailInjectBodyPreviewSize      = 240
-	mailInjectPreviewScanSize      = 4096
-	mailCheckDegradedNotice        = "[mail check degraded — store slow; run 'gc mail inbox' when the factory load drops]"
-	mailCheckPartialDegradedNotice = "[mail check degraded — partial provider read; run 'gc mail inbox' after the provider recovers]"
+	mailInjectMaxMessages     = 3
+	mailInjectBodyPreviewSize = 240
+	mailInjectPreviewScanSize = 4096
 )
 
 type mailInboxJSONResult struct {
@@ -660,9 +658,9 @@ func routeMailCheck(_ string, args []string, inject bool, hookFormat string, c *
 			if err == nil {
 				if mailListHasPartial(cr.Body) {
 					logRoute(stderr, cmdName, "api", "error")
-					notice := formatMailCheckPartialDegradedNotice()
+					notice := formatMailCheckPartialDegradedNotice(recipient)
 					if mailListHasStoreSlowPartial(cr.Body) {
-						notice = formatMailCheckDegradedNotice()
+						notice = formatMailCheckDegradedNotice(recipient)
 					}
 					_ = writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", notice)
 					return 0
@@ -670,7 +668,7 @@ func routeMailCheck(_ string, args []string, inject bool, hookFormat string, c *
 			} else if !api.ShouldFallbackForRead(c, err) {
 				logRoute(stderr, cmdName, "api", "error")
 				if api.IsStoreSlowError(err) {
-					_ = writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", formatMailCheckDegradedNotice())
+					_ = writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", formatMailCheckDegradedNotice(recipient))
 				}
 				return 0
 			}
@@ -863,12 +861,18 @@ func mailPartialErrorDetail(partialErrors []string, fallback string) string {
 	return strings.Join(partialErrors, "; ")
 }
 
-func formatMailCheckDegradedNotice() string {
-	return "<system-reminder>\n" + mailCheckDegradedNotice + "\n</system-reminder>\n"
+// formatMailCheckDegradedNotice is the injected notice for a mail read of
+// mailbox the store was too slow to answer; it names the mailbox to list once
+// the load drops (mailInboxCommand).
+func formatMailCheckDegradedNotice(mailbox string) string {
+	return "<system-reminder>\n[mail check degraded — store slow; run '" + mailInboxCommand(mailbox) + "' when the factory load drops]\n</system-reminder>\n"
 }
 
-func formatMailCheckPartialDegradedNotice() string {
-	return "<system-reminder>\n" + mailCheckPartialDegradedNotice + "\n</system-reminder>\n"
+// formatMailCheckPartialDegradedNotice is the injected notice for a mail read
+// of mailbox a provider answered only in part; it names the mailbox to list
+// once the provider recovers (mailInboxCommand).
+func formatMailCheckPartialDegradedNotice(mailbox string) string {
+	return "<system-reminder>\n[mail check degraded — partial provider read; run '" + mailInboxCommand(mailbox) + "' after the provider recovers]\n</system-reminder>\n"
 }
 
 // doMailCheckFallback is the direct-bd path for `gc mail check`.
