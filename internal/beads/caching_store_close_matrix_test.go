@@ -821,6 +821,12 @@ func closeMatrixRejections() []closeMatrixRejection {
 			err := cs.UpdateIfMatch(id, preCloseRevision, UpdateOpts{Metadata: StringMap{"gc.note": "value"}})
 			return IsPreconditionFailed(err), nil
 		}},
+		{"CompareAndSetMetadataKey", StringMap{"gc.test": "current"}, func(cs *CachingStore, id string, _ int64) (bool, error) {
+			// The seed carries gc.test=current; the close bumped the
+			// revision, and a stale expected value loses the swap.
+			swapped, err := cs.CompareAndSetMetadataKey(id, "gc.test", "stale", "next")
+			return !swapped, err
+		}},
 	}
 }
 
