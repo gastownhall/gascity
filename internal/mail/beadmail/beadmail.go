@@ -263,21 +263,20 @@ func (p *Provider) SendHandoff(intent mail.HandoffIntent) (mail.Message, bool, e
 	if intent.To == "" {
 		return mail.Message{}, false, fmt.Errorf("beadmail handoff: recipient is required")
 	}
+	from, metadata, err := p.resolveSenderRoute(intent.From)
+	if err != nil {
+		return mail.Message{}, false, fmt.Errorf("beadmail handoff: %w", err)
+	}
+	to := handoffRecipient(intent, from)
 	dedupKey := strings.TrimSpace(intent.DedupKey)
 	if dedupKey != "" {
-		existing, suppressed, err := p.findLiveDuplicate(intent.To, dedupKey, true)
+		existing, suppressed, err := p.findLiveDuplicate(to, dedupKey, true)
 		if err != nil {
 			return mail.Message{}, false, fmt.Errorf("beadmail handoff: dedup probe for key %q: %w", dedupKey, err)
 		}
 		if suppressed {
 			return existing, true, nil
 		}
-	}
-	from, metadata, err := p.resolveSenderRoute(intent.From)
-	if err != nil {
-		return mail.Message{}, false, fmt.Errorf("beadmail handoff: %w", err)
-	}
-	if dedupKey != "" {
 		withDedup := make(map[string]string, len(metadata)+1)
 		for key, value := range metadata {
 			withDedup[key] = value
@@ -289,11 +288,27 @@ func (p *Provider) SendHandoff(intent mail.HandoffIntent) (mail.Message, bool, e
 	labels = append(labels, "thread:"+intent.ThreadID)
 	labels = append(labels, intent.ExtraLabels...)
 
-	b, err := p.createMessageBead(intent.Subject, intent.Body, from, intent.To, labels, metadata)
+	b, err := p.createMessageBead(intent.Subject, intent.Body, from, to, labels, metadata)
 	if err != nil {
 		return mail.Message{}, false, fmt.Errorf("beadmail handoff: %w", err)
 	}
 	return beadToMessage(b), false, nil
+}
+
+// handoffRecipient is the address a handoff is stored under and deduplicated
+// against. A self-handoff (gc handoff, and the gc handoff --auto that
+// PreCompact fires) names one session on both sides, but resolveSenderRoute can
+// re-render that address -- an aliasless pool member addresses itself by its
+// raw session ID and resolves to its session_name. Carrying the resolved sender
+// form to the recipient keeps the stored row naming one session once, so no
+// consumer comparing sender against recipient reads a self-addressed marker as
+// agent-to-agent mail (ga-28neu4). Delivery and the dedup probe are unaffected
+// either way: both renderings are in the session's own recipient route set.
+func handoffRecipient(intent mail.HandoffIntent, resolvedFrom string) string {
+	if resolvedFrom != "" && strings.TrimSpace(intent.To) == strings.TrimSpace(intent.From) {
+		return resolvedFrom
+	}
+	return intent.To
 }
 
 // createMessageBead is the single confined edge where a mail message becomes a
