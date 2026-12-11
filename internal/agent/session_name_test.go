@@ -46,6 +46,33 @@ func TestUnsanitizeQualifiedNameFromSession(t *testing.T) {
 	}
 }
 
+func TestRouteIdentitiesEqual(t *testing.T) {
+	tests := []struct {
+		name string
+		a, b string
+		want bool
+	}{
+		{name: "identical canonical", a: "repo/polecat", b: "repo/polecat", want: true},
+		{name: "canonical vs dash-encoded", a: "repo/polecat", b: "repo--polecat", want: true},
+		{name: "canonical vs dot-encoded", a: "wendy.wendy", b: "wendy__wendy", want: true},
+		{name: "different agents", a: "repo/polecat", b: "repo/reviewer", want: false},
+		{name: "empty vs non-empty", a: "", b: "repo/polecat", want: false},
+		{name: "case-differing spellings are distinct agents", a: "repo/Polecat", b: "repo/polecat", want: false},
+		{name: "legacy bound-template spelling is not collapsed", a: "repo/wendy.polecat", b: "repo/polecat", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := RouteIdentitiesEqual(tt.a, tt.b); got != tt.want {
+				t.Errorf("RouteIdentitiesEqual(%q, %q) = %v, want %v", tt.a, tt.b, got, tt.want)
+			}
+			if got := RouteIdentitiesEqual(tt.b, tt.a); got != tt.want {
+				t.Errorf("RouteIdentitiesEqual(%q, %q) = %v, want %v (reversed)", tt.b, tt.a, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestQualifiedNameRoundTripIsBestEffort(t *testing.T) {
 	// A name segment may legally contain "--" (validAgentName permits repeated
 	// hyphens), so encode/decode is not a bijection. See
