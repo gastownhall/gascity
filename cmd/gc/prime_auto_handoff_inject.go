@@ -81,10 +81,13 @@ type sessionStartMail struct {
 	ordinaryProvider mail.Provider
 	inbox            *beadmail.Inbox
 	// ownMailbox is the mailbox of the hook's own session (its alias, or its
-	// bead id when it has none), set when GC_SESSION_ID resolved to a session.
-	// The ordinary-mail block names it, since that session's inbox holds every
-	// message the block counts; without it the block names the first identity
-	// candidate it read.
+	// bead id when it has none), set when GC_SESSION_ID resolved to a session
+	// whose inbox was read. The ordinary-mail block names it. `gc mail inbox
+	// <ownMailbox>` lists the mail of each identity candidate that is a route
+	// of that inbox, as every candidate gc sets for a managed session is, but
+	// not mail a provider that reads no session inbox (exec:) holds under
+	// another address. Without it the block names the first identity
+	// candidate, which need not be the one holding the mail.
 	ownMailbox string
 	// ownSessionClosed is set when the hook's own session bead is closed:
 	// neither block surfaces mail (refuseClosedHookSession).
