@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8119,8 +8120,20 @@ const maintenanceBdAppliedIDsJSON = `    if [ -n "${BD_CLOSE_FAIL:-}" ]; then
 //     (a stub, or a real dolt sql-server at GC_DOLT_HOST/GC_DOLT_PORT in the
 //     dolt_integration tests), which plays the scope's store, so the
 //     store-content fixtures read the exact queries the scripts send through bd;
-//   - serves `export --all -o FILE` from the same store, converting the
-//     stub's issues rows into bd export JSONL (one record per line);
+//   - serves `export --all [--durable-plane] -o FILE` from the same store,
+//     converting the stub's issues rows into bd export JSONL (one record per
+//     line); with --durable-plane it follows the selector contract
+//     jsonl-export.sh documents at EXPORT_PLANE_FLAG (no released bd has the
+//     flag yet): it leaves out ephemeral and wisp_plane issue rows and keeps
+//     every memory record, which bd reads from outside the issue listing.
+//     Scopes listed in FAKE_NO_DURABLE_PLANE_SCOPES ("city rig:api") reject
+//     the flag the way every released bd does. Scopes listed in
+//     FAKE_DURABLE_PLANE_REFUSED_SCOPES list the flag in their help but refuse
+//     it the way gc's split-city guard refuses a flag its pinned bd inventory
+//     lacks;
+//   - answers `export --help` with bd's export flags, listing --durable-plane
+//     unless the scope is in FAKE_NO_DURABLE_PLANE_SCOPES, and fails it for
+//     scopes listed in FAKE_EXPORT_HELP_FAIL_SCOPES;
 //   - refuses scopes listed in FAKE_NOT_BD_SCOPES the way gc refuses a
 //     non-bd beads provider, and rigs listed in FAKE_UNBOUND_SCOPES
 //     ("rig:api") the way gc refuses a rig with no path binding;
@@ -8251,17 +8264,57 @@ if [ "${1:-}" = "bd" ]; then
       ;;
     export)
       fake_out=""
+      fake_durable_plane=""
+      fake_help=""
       while [ $# -gt 0 ]; do
-        if [ "$1" = "-o" ]; then
-          fake_out="$2"
-          shift
-        fi
+        case "$1" in
+          -o)
+            fake_out="$2"
+            shift
+            ;;
+          --durable-plane) fake_durable_plane=1 ;;
+          -h|--help) fake_help=1 ;;
+        esac
         shift
       done
+      fake_has_durable_plane=1
+      case " ${FAKE_NO_DURABLE_PLANE_SCOPES:-} " in
+        *" $fake_scope "*) fake_has_durable_plane="" ;;
+      esac
+      if [ -n "$fake_help" ]; then
+        case " ${FAKE_EXPORT_HELP_FAIL_SCOPES:-} " in
+          *" $fake_scope "*)
+            printf 'fake gc: %s export help unavailable\n' "$fake_scope" >&2
+            exit 1
+            ;;
+        esac
+        printf 'Usage:\n  bd export [flags]\n\nFlags:\n'
+        printf '      --all             Include all records (infra, templates, gates, memories)\n'
+        if [ -n "$fake_has_durable_plane" ]; then
+          printf '      --durable-plane   List only the durable issues table\n'
+        fi
+        printf '  -h, --help            help for export\n'
+        printf '  -o, --output string   Output file path (default: stdout)\n'
+        exit 0
+      fi
+      fake_rows='(.rows // [])[]'
+      if [ -n "$fake_durable_plane" ]; then
+        if [ -z "$fake_has_durable_plane" ]; then
+          echo "Error: unknown flag: --durable-plane" >&2
+          exit 1
+        fi
+        case " ${FAKE_DURABLE_PLANE_REFUSED_SCOPES:-} " in
+          *" $fake_scope "*)
+            echo "gc bd: refused on this split city: bd would reject this argv (unknown flag: --durable-plane), and gc forwards only vetted commands and flags here. Nothing was written." >&2
+            exit 1
+            ;;
+        esac
+        fake_rows='(.rows // [])[] | select(._type == "memory" or (((.ephemeral // false) or (.wisp_plane // false)) | not))'
+      fi
       fake_payload=$(DOLT_CLI_PASSWORD="${GC_DOLT_PASSWORD:-}" dolt --host "${GC_DOLT_HOST:-127.0.0.1}" --port "${GC_DOLT_PORT:-3307}" --user "${GC_DOLT_USER:-root}" --no-tls sql -r json -q "SELECT * FROM \` + "`" + `$fake_db\` + "`" + `.issues") || exit 1
       if [ -z "$fake_payload" ]; then
         : > "$fake_out"
-      elif ! printf '%s\n' "$fake_payload" | jq -c '(.rows // [])[]' > "$fake_out" 2>/dev/null; then
+      elif ! printf '%s\n' "$fake_payload" | jq -c "$fake_rows" > "$fake_out" 2>/dev/null; then
         printf '%s\n' "$fake_payload" > "$fake_out"
       fi
       exit 0
@@ -9176,6 +9229,321 @@ func TestJsonlExportScrubTrueFiltersRowsWithoutDroppingWholePayload(t *testing.T
 	}
 	if !strings.Contains(string(gcData), "records: 12") {
 		t.Fatalf("expected MAINTENANCE_DONE summary to report the scrubbed record count, got:\n%s", gcData)
+	}
+}
+
+// durablePlaneSeedRows is a scope's issues table for the durable-plane tests:
+// a task, a template, a role bead and a memory record beside five ephemeral
+// and five no-history (wisp_plane) wisps.
+func durablePlaneSeedRows() []string {
+	rows := []string{
+		`{"id":"prod-1","title":"durable task","issue_type":"task"}`,
+		`{"id":"prod-tmpl","title":"durable template","issue_type":"task","is_template":true}`,
+		`{"id":"prod-role","title":"durable role","issue_type":"role"}`,
+		`{"_type":"memory","key":"prod-memory","value":"remember this"}`,
+	}
+	for i := 1; i <= 5; i++ {
+		rows = append(rows,
+			fmt.Sprintf(`{"id":"wisp-%d","title":"transient %d","issue_type":"task","ephemeral":true}`, i, i),
+			fmt.Sprintf(`{"id":"plane-%d","title":"wisp plane %d","issue_type":"task","wisp_plane":true}`, i, i),
+		)
+	}
+	return rows
+}
+
+// durablePlaneRecordMarkers and transientRecordMarkers identify the seed's
+// records in an archived snapshot.
+var (
+	durablePlaneRecordMarkers = []string{`"id":"prod-1"`, `"id":"prod-tmpl"`, `"id":"prod-role"`, `"key":"prod-memory"`}
+	transientRecordMarkers    = []string{"wisp-1", "wisp-2", "wisp-3", "wisp-4", "wisp-5", "plane-1", "plane-2", "plane-3", "plane-4", "plane-5"}
+)
+
+// jsonlExportCalls returns each scope's `gc bd [--city C] [--rig R] export ...`
+// calls from the gc call log, in order, keyed "city" or "rig:<name>". A call
+// is written from its export verb on, with the -o path shown as FILE.
+func jsonlExportCalls(t *testing.T, gcLog string) map[string][]string {
+	t.Helper()
+	data, err := os.ReadFile(gcLog)
+	if err != nil {
+		t.Fatalf("ReadFile(gc log): %v", err)
+	}
+	calls := map[string][]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "bd" {
+			continue
+		}
+		fields = fields[1:]
+		scope := "city"
+		if len(fields) >= 2 && fields[0] == "--city" {
+			fields = fields[2:]
+		}
+		if len(fields) >= 2 && fields[0] == "--rig" {
+			scope = "rig:" + fields[1]
+			fields = fields[2:]
+		}
+		if len(fields) == 0 || fields[0] != "export" {
+			continue
+		}
+		call := slices.Clone(fields)
+		if out := slices.Index(call, "-o"); out >= 0 && out+1 < len(call) {
+			call[out+1] = "FILE"
+		}
+		calls[scope] = append(calls[scope], strings.Join(call, " "))
+	}
+	return calls
+}
+
+// assertJsonlExportCalls checks every scope's export calls, in order.
+func assertJsonlExportCalls(t *testing.T, gcLog string, want map[string][]string) {
+	t.Helper()
+	if got := jsonlExportCalls(t, gcLog); !maps.EqualFunc(got, want, slices.Equal) {
+		t.Fatalf("export calls per scope:\n got %q\nwant %q", got, want)
+	}
+}
+
+// Export calls as jsonlExportCalls writes them: the help probe, the
+// durable-plane export and the plain --all export.
+const (
+	jsonlExportHelpCall  = "export --help"
+	jsonlExportPlaneCall = "export --all --durable-plane -o FILE"
+	jsonlExportAllCall   = "export --all -o FILE"
+)
+
+// assertDurablePlaneArchive checks both archive files of the beads database
+// hold every durable seed record and none of the transient ones.
+func assertDurablePlaneArchive(t *testing.T, archiveRepo string) {
+	t.Helper()
+	for _, rel := range []string{filepath.Join("beads", "issues.jsonl"), "beads.jsonl"} {
+		data, err := os.ReadFile(filepath.Join(archiveRepo, rel))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", rel, err)
+		}
+		for _, want := range durablePlaneRecordMarkers {
+			if !strings.Contains(string(data), want) {
+				t.Fatalf("%s lost durable record %s:\n%s", rel, want, data)
+			}
+		}
+		for _, unwanted := range transientRecordMarkers {
+			if strings.Contains(string(data), `"`+unwanted+`"`) {
+				t.Fatalf("%s archived transient record %s:\n%s", rel, unwanted, data)
+			}
+		}
+	}
+}
+
+// TestJsonlExportAsksBdForTheDurablePlaneOnly pins ga-nsf1bv (#7541): a scope
+// whose bd lists --durable-plane in its export help is exported, after that
+// help probe, with one `gc bd export --all --durable-plane` call, so a bd that
+// honors the selector never lists the wisps plane or loads relations for the
+// transient records the archive drops. --all stays as the record-class
+// selector.
+func TestJsonlExportAsksBdForTheDurablePlaneOnly(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+
+	writeIssueRowsDoltStub(t, binDir, durablePlaneSeedRows())
+	writeJsonlExportGCStub(t, binDir)
+
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+	env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api","hq":false}]}`
+	env["FAKE_SCOPE_DBS"] = "rig:api=apidb"
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+	assertJsonlExportCalls(t, gcLog, map[string][]string{
+		"city":    {jsonlExportHelpCall, jsonlExportPlaneCall},
+		"rig:api": {jsonlExportHelpCall, jsonlExportPlaneCall},
+	})
+}
+
+// TestJsonlExportArchivesEveryDurableRecordClassFromTheDurablePlane pins
+// that the durable-plane export keeps templates, roles and memories in both
+// archive files, with and without scrub, while no transient record lands in
+// the archive.
+func TestJsonlExportArchivesEveryDurableRecordClassFromTheDurablePlane(t *testing.T) {
+	for _, scrub := range []string{"false", "true"} {
+		t.Run("scrub="+scrub, func(t *testing.T) {
+			cityDir := t.TempDir()
+			binDir := t.TempDir()
+			stateDir := t.TempDir()
+			gcLog := filepath.Join(t.TempDir(), "gc.log")
+			mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+			archiveRepo := filepath.Join(cityDir, "archive")
+
+			writeIssueRowsDoltStub(t, binDir, durablePlaneSeedRows())
+			writeJsonlExportGCStub(t, binDir)
+
+			env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+			env["GC_JSONL_SCRUB"] = scrub
+			runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+			assertJsonlExportCalls(t, gcLog, map[string][]string{
+				"city": {jsonlExportHelpCall, jsonlExportPlaneCall},
+			})
+			assertDurablePlaneArchive(t, archiveRepo)
+		})
+	}
+}
+
+// TestJsonlExportFallsBackToAllWhenBdLacksDurablePlane pins the plain --all
+// export of a scope that cannot take --durable-plane. A scope whose bd does
+// not list the flag in its export help, as no released bd does, or whose help
+// read fails, is never asked for it: gc's split-city guard refuses a flag its
+// pinned bd inventory lacks and records a gc_bd.refused event for each
+// refusal. A scope that lists the flag but still has it refused as unknown is
+// exported once more with plain --all. Either way the jq filter drops the
+// wisps plane, the snapshot matches the durable-plane one byte for byte, and
+// the scope counts as exported. The fallback is per scope: a rig whose bd
+// lists the selector keeps it. Every run scrubs, so the role bead survives
+// scrub on the fallback path too.
+func TestJsonlExportFallsBackToAllWhenBdLacksDurablePlane(t *testing.T) {
+	run := func(t *testing.T, fakeEnv map[string]string) (archiveRepo, gcLog, out string) {
+		t.Helper()
+		cityDir := t.TempDir()
+		binDir := t.TempDir()
+		stateDir := t.TempDir()
+		gcLog = filepath.Join(t.TempDir(), "gc.log")
+		mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+		archiveRepo = filepath.Join(cityDir, "archive")
+
+		initSeedArchive(t, archiveRepo, 4)
+		writeIssueRowsDoltStub(t, binDir, durablePlaneSeedRows())
+		writeJsonlExportGCStub(t, binDir)
+
+		env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+		env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api","hq":false}]}`
+		env["FAKE_SCOPE_DBS"] = "rig:api=apidb"
+		env["GC_JSONL_SCRUB"] = "true"
+		maps.Copy(env, fakeEnv)
+		data, err := runScriptResult(t, coreScriptPath("jsonl-export.sh"), env)
+		if err != nil {
+			t.Fatalf("jsonl-export.sh failed: %v\n%s", err, data)
+		}
+		return archiveRepo, gcLog, string(data)
+	}
+
+	selectorArchive, _, _ := run(t, nil)
+
+	const fallbackLine = "jsonl-export: bd for city has no --durable-plane; exporting --all and dropping the wisps plane here"
+	for _, tc := range []struct {
+		name      string
+		fakeEnv   map[string]string
+		cityCalls []string
+		// wantOnce are further output lines the run prints exactly once.
+		wantOnce []string
+	}{
+		{
+			name:      "help does not list the flag",
+			fakeEnv:   map[string]string{"FAKE_NO_DURABLE_PLANE_SCOPES": "city"},
+			cityCalls: []string{jsonlExportHelpCall, jsonlExportAllCall},
+		},
+		{
+			name:      "help read fails",
+			fakeEnv:   map[string]string{"FAKE_EXPORT_HELP_FAIL_SCOPES": "city"},
+			cityCalls: []string{jsonlExportHelpCall, jsonlExportAllCall},
+			wantOnce: []string{
+				"jsonl-export: gc bd export --help failed for city, so it is exported without --durable-plane: ",
+				"fake gc: city export help unavailable",
+			},
+		},
+		{
+			name:      "listed flag refused as unknown",
+			fakeEnv:   map[string]string{"FAKE_DURABLE_PLANE_REFUSED_SCOPES": "city"},
+			cityCalls: []string{jsonlExportHelpCall, jsonlExportPlaneCall, jsonlExportAllCall},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fallbackArchive, fallbackLog, out := run(t, tc.fakeEnv)
+
+			assertJsonlExportCalls(t, fallbackLog, map[string][]string{
+				"city":    tc.cityCalls,
+				"rig:api": {jsonlExportHelpCall, jsonlExportPlaneCall},
+			})
+			assertDurablePlaneArchive(t, fallbackArchive)
+
+			for _, line := range append([]string{fallbackLine}, tc.wantOnce...) {
+				if got := strings.Count(out, line); got != 1 {
+					t.Fatalf("count of %q = %d, want 1:\n%s", line, got, out)
+				}
+			}
+			if strings.Contains(out, "bd for rig:api has no --durable-plane") {
+				t.Fatalf("rig:api accepted the selector but reported a fallback:\n%s", out)
+			}
+			gcData, err := os.ReadFile(fallbackLog)
+			if err != nil {
+				t.Fatalf("ReadFile(gc log): %v", err)
+			}
+			if !strings.Contains(string(gcData), "jsonl — exported 2/2") || strings.Contains(string(gcData), "failed:") {
+				t.Fatalf("want both scopes exported and none failed; gc log:\n%s", gcData)
+			}
+
+			for _, rel := range []string{filepath.Join("beads", "issues.jsonl"), "beads.jsonl"} {
+				fallbackData, err := os.ReadFile(filepath.Join(fallbackArchive, rel))
+				if err != nil {
+					t.Fatalf("ReadFile(fallback %s): %v", rel, err)
+				}
+				selectorData, err := os.ReadFile(filepath.Join(selectorArchive, rel))
+				if err != nil {
+					t.Fatalf("ReadFile(selector %s): %v", rel, err)
+				}
+				if string(fallbackData) != string(selectorData) {
+					t.Fatalf("fallback %s differs from the durable-plane snapshot:\nfallback:\n%s\nselector:\n%s", rel, fallbackData, selectorData)
+				}
+			}
+		})
+	}
+}
+
+// TestJsonlExportDoesNotRetryAFailedDurablePlaneExport pins that only an
+// unknown-flag refusal triggers the --all fallback: any other durable-plane
+// export failure fails the scope as before, with bd's output reported and the
+// scope's archive outputs restored to HEAD.
+func TestJsonlExportDoesNotRetryAFailedDurablePlaneExport(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+
+	seedHead := initSeedArchive(t, archiveRepo, 4)
+	writeIssuesExportFailureDoltStub(t, binDir)
+	writeJsonlExportGCStub(t, binDir)
+
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+	data, err := runScriptResult(t, coreScriptPath("jsonl-export.sh"), env)
+	out := string(data)
+	if err != nil {
+		t.Fatalf("jsonl-export.sh failed: %v\n%s", err, out)
+	}
+
+	assertJsonlExportCalls(t, gcLog, map[string][]string{
+		"city": {jsonlExportHelpCall, jsonlExportPlaneCall},
+	})
+	if !strings.Contains(out, "jsonl-export: gc bd export failed for city (beads):") ||
+		!strings.Contains(out, "simulated issues export failure") {
+		t.Fatalf("want the export error line with bd's output:\n%s", out)
+	}
+	if strings.Contains(out, "has no --durable-plane") {
+		t.Fatalf("a non-flag failure reported the unknown-flag fallback:\n%s", out)
+	}
+
+	if got := runGitOut(t, archiveRepo, "rev-parse", "HEAD"); got != seedHead {
+		t.Fatalf("archive HEAD = %s, want unchanged %s", got, seedHead)
+	}
+	if status := runGitOut(t, archiveRepo, "status", "--short"); status != "" {
+		t.Fatalf("failed scope must leave the archive worktree at HEAD, got:\n%s", status)
+	}
+	gcData, err := os.ReadFile(gcLog)
+	if err != nil {
+		t.Fatalf("ReadFile(gc log): %v", err)
+	}
+	if !strings.Contains(string(gcData), "failed: beads") {
+		t.Fatalf("want the scope listed under failed:; gc log:\n%s", gcData)
 	}
 }
 
