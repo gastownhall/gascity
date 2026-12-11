@@ -305,7 +305,14 @@ served natively. A proxy whose `proxy.pid` carries bd 1.4's `control_proto`
 marker serves its data port to bd's BDPROXY1 handshake alone, so the lane
 declines every open on it, short- or long-lived, from the record and before
 any dial, with the terminal verdict `data_auth_required`; reads take the bd
-front door.
+front door. The linked beads library's own proxied arm (`OpenBestAvailable` on
+a proxied-server workspace) speaks that handshake, but the lane does not take
+it. That open replays bd's dolt-ignored schema lane
+(`ignored_schema_migrations`) without consulting it, and gc's cursor gate
+cannot read across the handshake to run first. The arm also starts a missing
+proxy from the first `bd` on gc's `PATH`, not the city's pinned bd. Serving
+these proxies natively needs a cursor read that runs before the open and
+migrates nothing.
 
 Readiness is a single `bd ping`, with no outer retry loop: bd's provider open
 already waits up to 15s for the proxy endpoint and then up to 30s for the Dolt
