@@ -280,6 +280,7 @@ go_test(
         "proxied_guard_tick_bdproxy1_test.go",
         "proxied_guard_tick_test.go",
         "proxied_incident_log_test.go",
+        "proxied_library_observation_test.go",
         "proxied_store_conformance_test.go",
         "proxied_store_exact_batch_test.go",
         "proxied_store_test.go",

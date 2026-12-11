@@ -302,10 +302,16 @@ generation), so with a finite timeout a `GC_BEADS_PROXIED_NATIVE=1`
 controller's long-lived handles read through bd, with verdict
 `idle_policy_finite`. Short-lived opens (a CLI command, doctor) are still
 served natively. A proxy whose `proxy.pid` carries bd 1.4's `control_proto`
-marker serves its data port to bd's BDPROXY1 handshake alone, so the lane
-declines every open on it, short- or long-lived, from the record and before
-any dial, with the terminal verdict `data_auth_required`; reads take the bd
-front door.
+marker serves its data port to bd's BDPROXY1 handshake alone. gc's probe never
+dials it: admission pins it from the record for the linked beads library's own
+proxied arm (`OpenBestAvailable` on a proxied-server workspace), and the open
+window names no server mode and no port, only the admitted proxy root, so the
+library adopts bd's running proxy and speaks the handshake as the bd CLI does.
+The library's migrate-consent and schema-skew gates refuse a behind or ahead
+main lane at open (the window withholds `BD_ALLOW_*`). A marker the linked
+library does not speak, or a workspace whose metadata is not
+`dolt_mode: proxied-server`, is declined from the record with the terminal
+verdict `data_auth_required`; reads take the bd front door.
 
 Readiness is a single `bd ping`, with no outer retry loop: bd's provider open
 already waits up to 15s for the proxy endpoint and then up to 30s for the Dolt

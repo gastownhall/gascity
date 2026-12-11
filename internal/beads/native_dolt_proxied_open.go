@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	beadslib "github.com/steveyegge/beads"
 
@@ -43,6 +45,13 @@ const bdEnvPrefix = "BD_"
 // statement of what the window decides, which is what a reader auditing the
 // hermetic claim needs.
 //
+// BEADS_PROXIED_SERVER_ROOT_PATH is projected with a value for a BDPROXY1
+// proxy, which the linked library opens through its own proxied arm: it pins
+// the library to the proxy root admission validated. Without it the window
+// (which withholds the BEADS_ namespace) would leave the library to resolve
+// the root from the sidecar, and an operator's exported value, which admission
+// honors as bd does, would have the two looking at different roots.
+//
 // The last two are the AUTHOR PAIR, and they are projected with values. They
 // are here because the projection reaches commit time, which is not obvious:
 // beads' applyConfigDefaults reads GIT_AUTHOR_NAME and GIT_AUTHOR_EMAIL during
@@ -58,6 +67,7 @@ var proxiedOnlyOpenEnvKeys = []string{
 	"BD_IGNORE_SCHEMA_SKEW",
 	"BD_SMART_GATE",
 	"BEADS_TEST_MODE",
+	"BEADS_PROXIED_SERVER_ROOT_PATH",
 	"GIT_AUTHOR_EMAIL",
 	"GIT_AUTHOR_NAME",
 }
@@ -168,6 +178,7 @@ func openNativeStorageProxied(ctx context.Context, scopeRoot string, env map[str
 	if err != nil {
 		return nil, "", err
 	}
+	boundProxiedPool(storage, env)
 	if !readPrefix {
 		return storage, "", nil
 	}
@@ -227,4 +238,24 @@ func ProxiedLeafObservation(ctx context.Context, store *NativeDoltStore) (proxye
 	}
 	defer release()
 	return ProxiedOpenedObservation(ctx, storage)
+}
+
+// boundProxiedPool applies the window's BEADS_DOLT_MAX_CONNS to the opened
+// handle's own pool. The plain server arm already reads that variable; the
+// library's proxied arm (a BDPROXY1 proxy) does not, and leaves its pool
+// unbounded, which against bd's proxy is the shape the long-lived cap exists to
+// prevent. Re-applying the same bound to a pool that already has it is a no-op.
+func boundProxiedPool(storage beadslib.Storage, env map[string]string) {
+	maxConns, err := strconv.Atoi(strings.TrimSpace(env["BEADS_DOLT_MAX_CONNS"]))
+	if err != nil || maxConns <= 0 {
+		return
+	}
+	accessor, ok := storage.(interface{ UnderlyingDB() *sql.DB })
+	if !ok {
+		return
+	}
+	if db := accessor.UnderlyingDB(); db != nil {
+		// database/sql lowers the idle bound with it when it is smaller.
+		db.SetMaxOpenConns(maxConns)
+	}
 }

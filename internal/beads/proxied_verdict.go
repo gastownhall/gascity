@@ -76,12 +76,15 @@ const (
 	ProxiedVerdictLegacySchema ProxiedVerdict = "legacy_schema"
 
 	// ProxiedVerdictDataAuthRequired reports a live proxy whose data port
-	// accepts only bd: its record carries the control_proto marker of beads
-	// v1.4.0, whose proxy opens every data connection with the BDPROXY1
-	// handshake keyed by the owner-only proxy.secret (beads#7885). gc speaks
-	// plain MySQL and beads exports no client for the handshake, so the lane
-	// cannot serve this proxy at all. It is decided from the record alone,
-	// before any dial (proxyendpoint.Record.RequiresDataAuth).
+	// accepts only a handshake this build cannot use for it: its record
+	// carries a control_proto marker (beads v1.4.0's proxy opens every data
+	// connection with the BDPROXY1 handshake keyed by the owner-only
+	// proxy.secret, beads#7885). gc's own probe speaks plain MySQL; the linked
+	// library speaks BDPROXY1 through its proxied arm, so a marker it speaks on
+	// a proxied-server workspace is pinned for that arm instead
+	// (Pin.ViaLibrary). This verdict is what is left: a marker from a bd newer
+	// than the library, or a workspace the library would not open through the
+	// proxy. It is decided from the record and metadata alone, before any dial.
 	ProxiedVerdictDataAuthRequired ProxiedVerdict = "data_auth_required"
 
 	// ProxiedVerdictIdlePolicyFinite reports the deliberate PR2 deviation: a

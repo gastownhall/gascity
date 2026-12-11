@@ -281,6 +281,12 @@ type proxiedNativeOpener struct {
 	leafObserve    func(ctx context.Context, native *beads.NativeDoltStore) (proxyendpoint.PostOpenReport, error)
 	storageObserve func(ctx context.Context, storage beads.NativeStorage) (proxyendpoint.PostOpenReport, error)
 
+	// libraryCursors is a library pin's post-open cursor read (P3-21): both
+	// lanes, the ignored lane's reality and DATABASE(), over the pool the
+	// linked library's proxied arm just built. A library pin was never probed,
+	// so this is where its cursor gate runs. Nil means the production reader.
+	libraryCursors func(ctx context.Context, storage beads.NativeStorage) (proxyendpoint.CursorReport, string, error)
+
 	// logger receives the post-open check's WARN when the re-read itself
 	// fails. Nil is slog.Default(): the composition roots build this opener
 	// without one, and the controller's rig stores pass no logger anywhere, so
@@ -390,7 +396,7 @@ func (o *proxiedNativeOpener) open(parent context.Context, longLived bool) (bead
 		return nil, pin.Report(), err
 	}
 
-	native, err := o.openNativeLeaf(ctx, pin, longLived, beads.ProxiedIncidentSiteOpen)
+	native, pin, err := o.openNativeLeaf(ctx, pin, longLived, beads.ProxiedIncidentSiteOpen)
 	if err != nil {
 		return nil, pin.Report(), err
 	}
@@ -439,7 +445,11 @@ func (o *proxiedNativeOpener) open(parent context.Context, longLived bool) (bead
 // configured exactly like the one it replaces — the read-only fence, the proxied
 // read budget and the reconnect hook are not things a second call site may
 // forget. site names the open for the post-open check's log line.
-func (o *proxiedNativeOpener) openNativeLeaf(ctx context.Context, pin beads.Pin, longLived bool, site string) (*beads.NativeDoltStore, error) {
+//
+// It returns the pin the leaf serves: a library pin comes back carrying the
+// cursors its post-open gate read (beads.ProxiedLibraryOpenGate), which the
+// guard tick compares later.
+func (o *proxiedNativeOpener) openNativeLeaf(ctx context.Context, pin beads.Pin, longLived bool, site string) (*beads.NativeDoltStore, beads.Pin, error) {
 	native, err := o.openNative(ctx, o.scopeRoot, nativeDoltProxiedOpenEnvForPin(o.cityName, pin, longLived),
 		// The reconnect hook is where a re-pin actually happens: it re-runs
 		// admission and re-projects the CURRENT generation's endpoint, on the
@@ -454,7 +464,17 @@ func (o *proxiedNativeOpener) openNativeLeaf(ctx context.Context, pin beads.Pin,
 		// graph-apply interface), in case a bare leaf ever escapes the wrapper.
 		beads.WithProxiedReadOnly())
 	if err != nil {
-		return nil, fmt.Errorf("open native store over bd's proxy at %s: %w", o.scopeRoot, err)
+		return nil, pin, fmt.Errorf("open native store over bd's proxy at %s: %w", o.scopeRoot, err)
+	}
+	if pin.ViaLibrary() {
+		gated, verdict := o.libraryOpenGate(ctx, pin, func(ctx context.Context) (proxyendpoint.CursorReport, string, error) {
+			return beads.ProxiedLibraryLeafCursorsWith(ctx, native, o.libraryCursorReader())
+		})
+		if verdict != nil {
+			closeProxiedLeafQuietly(native)
+			return nil, pin, verdict
+		}
+		return native, gated, nil
 	}
 	leafObserve := o.leafObserve
 	if leafObserve == nil {
@@ -464,9 +484,38 @@ func (o *proxiedNativeOpener) openNativeLeaf(ctx context.Context, pin beads.Pin,
 		return leafObserve(ctx, native)
 	}); verdict != nil {
 		closeProxiedLeafQuietly(native)
-		return nil, verdict
+		return nil, pin, verdict
 	}
-	return native, nil
+	return native, pin, nil
+}
+
+// libraryCursorReader is the injected post-open cursor read, or the
+// production one.
+func (o *proxiedNativeOpener) libraryCursorReader() func(context.Context, beads.NativeStorage) (proxyendpoint.CursorReport, string, error) {
+	if o.libraryCursors != nil {
+		return o.libraryCursors
+	}
+	return beads.ProxiedLibraryOpenedCursors
+}
+
+// libraryOpenGate is a library pin's cursor gate, run after the open over the
+// handle's own pool (P3-21). A read that fails is a verdict, not a pass: unlike
+// the HEAD observation, which is detection over a gate that already ran, this
+// read IS the gate for a pin nothing probed. On a verdict the memoized
+// admission is forgotten, so the next open re-admits and is gated again.
+func (o *proxiedNativeOpener) libraryOpenGate(ctx context.Context, pin beads.Pin, read func(context.Context) (proxyendpoint.CursorReport, string, error)) (beads.Pin, error) {
+	report, database, err := read(ctx)
+	if err != nil {
+		beads.ForgetProxiedPin(o.scopeRoot, pin.Database())
+		return pin, beads.NewNonTerminalProxiedVerdictError(beads.ProxiedVerdictSchemaUnverified,
+			"the cursor read after the library-proxied open failed, so the open is not admitted", err)
+	}
+	gated, verdict := beads.ProxiedLibraryOpenGate(pin, report, database)
+	if verdict != nil {
+		beads.ForgetProxiedPin(o.scopeRoot, pin.Database())
+		return pin, verdict
+	}
+	return gated, nil
 }
 
 // openUnmoved is the post-open half of the observation (council pr2 D-F3,
@@ -563,7 +612,7 @@ func (o *proxiedNativeOpener) recoverNativeLeaf() beads.NativeLeafReopener {
 		if err != nil {
 			return nil, beads.Pin{}, err
 		}
-		native, err := o.openNativeLeaf(ctx, pin, true, beads.ProxiedIncidentSiteGuardRecovery)
+		native, pin, err := o.openNativeLeaf(ctx, pin, true, beads.ProxiedIncidentSiteGuardRecovery)
 		if err != nil {
 			return nil, beads.Pin{}, err
 		}
@@ -659,6 +708,16 @@ func (o *proxiedNativeOpener) reopen(longLived bool) beads.NativeReopenFunc {
 		storage, err := o.openNativeStorage(ctx, o.scopeRoot, nativeDoltProxiedOpenEnvForPin(o.cityName, pin, longLived))
 		if err != nil {
 			return nil, err
+		}
+		if pin.ViaLibrary() {
+			read := o.libraryCursorReader()
+			if _, verdict := o.libraryOpenGate(ctx, pin, func(ctx context.Context) (proxyendpoint.CursorReport, string, error) {
+				return read(ctx, storage)
+			}); verdict != nil {
+				_ = storage.Close()
+				return nil, verdict
+			}
+			return storage, nil
 		}
 		// This is a library open like any other, so it takes the same
 		// post-open observation. A verdict returned from here ends the read on

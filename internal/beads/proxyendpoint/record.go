@@ -130,11 +130,25 @@ type Record struct {
 // and a record with any marker, including a value this package has not seen,
 // names one that serves only bd.
 //
-// gc has no way across that handshake. This package never reads proxy.secret,
-// and beads exports no BDPROXY1 dialer and no library open that uses one
-// (beads#8412 is unmerged; beads#8323 and the 1.4.0 Known issues), so a plain
-// session against such a port waits for a greeting that never comes.
+// gc's own sessions have no way across that handshake: this package never
+// reads proxy.secret and its probe speaks plain MySQL, so a plain session
+// against such a port waits for a greeting that never comes. The linked beads
+// v1.4 library does speak it, through its proxied arm (OpenBestAvailable on a
+// proxied-server workspace); see SpokenByLinkedLibrary.
 func (r Record) RequiresDataAuth() bool { return r.ControlProto != 0 }
+
+// LinkedLibraryControlProto is the control_proto value the linked beads
+// library's proxied arm speaks: beads v1.4.0's pidfile.ControlProtoIdentMAC,
+// the request-MAC IDENT control handshake that ships with the BDPROXY1 data
+// hello. A larger value is a protocol written by a bd newer than the linked
+// library.
+const LinkedLibraryControlProto = 1
+
+// SpokenByLinkedLibrary reports whether the linked beads library can open the
+// proxy this record names through its own proxied arm: a marked record whose
+// marker is the protocol the library speaks. An unmarked record serves plain
+// MySQL and is gc's own probe's to read; a marker from a newer bd is neither's.
+func (r Record) SpokenByLinkedLibrary() bool { return r.ControlProto == LinkedLibraryControlProto }
 
 // Sentinel outcomes of reading and validating a record. They are sentinels
 // rather than message text because every caller branches on them: doctor

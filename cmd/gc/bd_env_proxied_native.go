@@ -62,10 +62,32 @@ const (
 // in cmd/bd (init.go:450, :2938, :3501) and never under the library storage
 // path. Scrubbing it therefore cannot change library behavior; it keeps the
 // window honest if a future bd moves that read (plan Q3).
+//
+// A BDPROXY1 pin (beads v1.4.0, Pin.ViaLibrary) gets a different, even
+// smaller map, because its data port serves bd's handshake alone and a plain
+// dial of it is exactly what the server-mode keys above would cause: the
+// linked library keeps its plain server arm for a proxied-server workspace
+// whenever the environment forces server mode AND names a port (beads
+// routesThroughProxy, the named-port exemption). So that map names no server
+// endpoint at all, and the library opens the workspace through its own
+// proxied arm, which adopts bd's running proxy and speaks the handshake, as
+// the bd CLI does. It pins the proxy ROOT admission validated instead of a
+// port, keeps the pool bound (OpenNativeDoltStoreAtProxied applies it to the
+// handle's own pool, since the proxied arm reads no BEADS_DOLT_MAX_CONNS) and
+// the author pair. The window still withholds the BEADS_ and BD_ namespaces,
+// so no ambient server mode, port or migrate consent reaches that open.
 func nativeDoltProxiedOpenEnvForPin(cityName string, pin beads.Pin, longLived bool) map[string]string {
 	maxConns := proxiedNativeOneShotMaxConns
 	if longLived {
 		maxConns = proxiedNativeLongLivedMaxConns
+	}
+	if pin.ViaLibrary() {
+		return map[string]string{
+			proxyendpoint.RootPathEnv: pin.Root(),
+			"BEADS_DOLT_MAX_CONNS":    strconv.Itoa(maxConns),
+			"GIT_AUTHOR_NAME":         proxiedNativeAuthorName,
+			"GIT_AUTHOR_EMAIL":        proxiedNativeAuthorEmail(cityName),
+		}
 	}
 	return map[string]string{
 		"BEADS_DOLT_SERVER_MODE":     "1",
