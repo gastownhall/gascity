@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionauto "github.com/gastownhall/gascity/internal/runtime/auto"
 	sessionhybrid "github.com/gastownhall/gascity/internal/runtime/hybrid"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/pkg/eventexport"
 )
 
@@ -2206,5 +2207,46 @@ func TestExecutionBackstopGivesAStartedSeatAFreshBudgetAfterProgress(t *testing.
 	}
 	if got := f.sessionMeta(t, executionClaimHoldKey); !strings.HasPrefix(got, executionHoldExecuting+" ") {
 		t.Fatalf("hold breadcrumb once the fresh budget is spent = %q, want %s", got, executionHoldExecuting)
+	}
+}
+
+// TestExecutionBackstopNeverDrainsAHookClaimedSeatWaitingOnABackgroundRun
+// (AC-7, #6748, PR #7119): a seat whose hook recorded its claim in
+// work_started at the row's generation ends its turn on a background run and
+// answers every nudge with a short turn. Over eight hours it is never drained
+// or reported stalled, and once its nudges are spent it is held as executing.
+func TestExecutionBackstopNeverDrainsAHookClaimedSeatWaitingOnABackgroundRun(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	f.workStoreRef = "gascity" // AssignedWorkStoreRefs' bare rig name
+	f.setSessionMeta(t, map[string]string{
+		"instance_token": "incarnation-2",
+		"generation":     "2",
+		"last_woke_at":   f.now.Add(-20 * time.Minute).Format(time.RFC3339),
+	})
+	raw := fmt.Sprintf(`{"v":1,"claims":[{"store":"rig:gascity","bead":%q,"gen":2,"at":%q,"via":"claim"}]}`,
+		f.work.ID, f.now.Add(-19*time.Minute).UTC().Format(time.RFC3339))
+	if ok, err := f.store.(*beads.MemStore).CompareAndSetMetadataKey(f.session.ID, sessionpkg.WorkStartedKey, "", raw); err != nil || !ok {
+		t.Fatalf("seeding %s: ok=%v err=%v", sessionpkg.WorkStartedKey, ok, err)
+	}
+
+	quietSince := f.now // the turn ends; the background run goes on
+	delivered := 0
+	for end := f.now.Add(8 * time.Hour); f.now.Before(end); f.now = f.now.Add(time.Minute) {
+		f.sp.SetActivity(f.sessName, quietSince)
+		f.tick(t)
+		if n := len(f.nudgesDelivered()); n > delivered {
+			delivered = n
+			quietSince = f.now.Add(20 * time.Second) // "still waiting on the gate"
+		}
+	}
+
+	if len(f.drained) != 0 || f.stalledEvents() != 0 {
+		t.Fatalf("drains %v, step_stalled %d; want neither for a hook-claimed seat; stdout=%s", f.drained, f.stalledEvents(), f.stdout.String())
+	}
+	if delivered != idleClaimNudgeMaxAttempts {
+		t.Fatalf("nudges over 8h = %d, want the attempt cap %d", delivered, idleClaimNudgeMaxAttempts)
+	}
+	if got := f.sessionMeta(t, executionClaimHoldKey); !strings.HasPrefix(got, executionHoldExecuting+" ") {
+		t.Fatalf("hold breadcrumb once the nudges are spent = %q, want %s", got, executionHoldExecuting)
 	}
 }
