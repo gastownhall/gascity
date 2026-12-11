@@ -2096,6 +2096,95 @@
           },
           "type": "array",
           "description": "SecretMounts mounts Kubernetes Secrets read-only into the agent container.\nA non-empty list replaces the default claude-credentials mount."
+        },
+        "channel_endpoint": {
+          "type": "string",
+          "description": "ChannelEndpoint enables the runtime channel. Default: empty (off).\nPods dial this wss URL verbatim and need egress to it. A host is required;\nexplicit ports range from 1 to 65535. Userinfo, queries, fragments and\nunspecified IP addresses are refused. Env: GC_K8S_CHANNEL_ENDPOINT.\nCLI commands that build their own provider cannot reach pods that use the\nchannel until those commands use the API. Do not enable it in a production\ncity before P3. Changes take effect at the next city start and reach a pod\nat its next launch.\nAn in-cluster orchestrator needs an operator-supplied Service, pod egress\nrule and master-key Secret mount. Gas City supplies no orchestrator\nDeployment; a default-deny egress policy must allow this endpoint."
+        },
+        "channel_listen": {
+          "type": "string",
+          "description": "ChannelListen overrides the hub bind address with an IP literal and port\n(1-65535), without an IPv6 zone. Default: the endpoint's literal IP and\nexplicit port; a hostname endpoint requires an explicit listen address.\nAn explicit wildcard exposes the port on every interface.\nEnv: GC_K8S_CHANNEL_LISTEN."
+        },
+        "channel_trust": {
+          "type": "string",
+          "enum": [
+            "pinned",
+            "system"
+          ],
+          "description": "ChannelTrust selects pinned or system TLS trust. Default: pinned.\nEnv: GC_K8S_CHANNEL_TRUST.",
+          "default": "pinned"
+        },
+        "channel_tls_cert_file": {
+          "type": "string",
+          "description": "ChannelTLSCertFile is an absolute certificate-chain path for system trust\nonly. Default: unset; required with system trust.\nEnv: GC_K8S_CHANNEL_TLS_CERT_FILE."
+        },
+        "channel_tls_key_file": {
+          "type": "string",
+          "description": "ChannelTLSKeyFile is an absolute private-key path for system trust only.\nDefault: unset; required with system trust. Env: GC_K8S_CHANNEL_TLS_KEY_FILE."
+        },
+        "channel_master_key_file": {
+          "type": "string",
+          "description": "ChannelMasterKeyFile is the absolute master-key path. Default: the city's\n.gc/secrets/channel/master.key. Per-launch keys derive from it; replacing\nor losing it prevents running channel pods from authenticating until they\nare relaunched. Env: GC_K8S_CHANNEL_MASTER_KEY_FILE."
+        },
+        "channel_ping_interval": {
+          "type": "string",
+          "description": "ChannelPingInterval is a duration greater than zero and at most 1m.\nDefault: 5s. Env: GC_K8S_CHANNEL_PING_INTERVAL.",
+          "default": "5s"
+        },
+        "channel_missed_pings": {
+          "type": "integer",
+          "description": "ChannelMissedPings is the missed-ping count, from 1 to 10.\nDefault: 3. Env: GC_K8S_CHANNEL_MISSED_PINGS.",
+          "default": 3
+        },
+        "channel_exec_deadline": {
+          "type": "string",
+          "description": "ChannelExecDeadline is a duration greater than zero and at most 1h.\nDefault: 30s. Env: GC_K8S_CHANNEL_EXEC_DEADLINE.",
+          "default": "30s"
+        },
+        "channel_cancel_grace": {
+          "type": "string",
+          "description": "ChannelCancelGrace is a duration greater than zero and at most 1m.\nDefault: 2s. Env: GC_K8S_CHANNEL_CANCEL_GRACE.",
+          "default": "2s"
+        },
+        "channel_reconnect_min": {
+          "type": "string",
+          "description": "ChannelReconnectMin is a duration greater than zero and at most 10m.\nDefault: 1s. Env: GC_K8S_CHANNEL_RECONNECT_MIN.",
+          "default": "1s"
+        },
+        "channel_reconnect_max": {
+          "type": "string",
+          "description": "ChannelReconnectMax is a duration greater than zero, at most 10m and at\nleast ChannelReconnectMin. Default: 30s. Env: GC_K8S_CHANNEL_RECONNECT_MAX.",
+          "default": "30s"
+        },
+        "channel_max_inflight": {
+          "type": "integer",
+          "description": "ChannelMaxInflight is the concurrent exec count, from 1 to 64.\nDefault: 4. Env: GC_K8S_CHANNEL_MAX_INFLIGHT.",
+          "default": 4
+        },
+        "channel_output_cap_bytes": {
+          "type": "integer",
+          "description": "ChannelOutputCapBytes bounds raw exec output from 1 to 1048576 bytes.\nDefault: 524288. Env: GC_K8S_CHANNEL_OUTPUT_CAP_BYTES.",
+          "default": 524288
+        },
+        "channel_handshake_deadline": {
+          "type": "string",
+          "description": "ChannelHandshakeDeadline is a duration greater than zero and at most 1m.\nDefault: 10s. Env: GC_K8S_CHANNEL_HANDSHAKE_DEADLINE.",
+          "default": "10s"
+        },
+        "channel_hello_cap_bytes": {
+          "type": "integer",
+          "description": "ChannelHelloCapBytes bounds hello from 1 to 1048576 bytes. Values below\nthe real hello size make the hub refuse every box. Default: 4096.\nEnv: GC_K8S_CHANNEL_HELLO_CAP_BYTES.",
+          "default": 4096
+        },
+        "channel_max_pre_auth": {
+          "type": "integer",
+          "description": "ChannelMaxPreAuth bounds unauthenticated connections from 1 to 1024.\nDefault: 64. Env: GC_K8S_CHANNEL_MAX_PRE_AUTH.",
+          "default": 64
+        },
+        "channel_first_connection_timeout": {
+          "type": "string",
+          "description": "ChannelFirstConnectionTimeout bounds the first box connection wait after\npod setup, as a duration greater than zero and at most 10m. Default: 30s.\nSet session.startup_timeout above pod startup, setup and this window, or\nthe outer deadline's generic error wins. This value stays outside the\nmounted box settings. Env: GC_K8S_CHANNEL_FIRST_CONNECTION_TIMEOUT.",
+          "default": "30s"
         }
       },
       "additionalProperties": false,

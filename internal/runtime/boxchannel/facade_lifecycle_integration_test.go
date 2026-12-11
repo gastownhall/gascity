@@ -9,6 +9,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +18,48 @@ import (
 	"github.com/gastownhall/gascity/internal/testutil"
 	"github.com/gorilla/websocket"
 )
+
+func TestHubFacadeSystemSecretIsAcceptedByServe(t *testing.T) {
+	operator := t.TempDir()
+	if _, err := loadTLSIdentity(operator, "pinned", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	rig := newFacadeRig(t, func(cfg *HubConfig) {
+		cfg.TLSMode, cfg.IdentityDir = "system", ""
+		cfg.CertFile, cfg.KeyFile = filepath.Join(operator, pinnedCertFile), filepath.Join(operator, pinnedKeyFile)
+	})
+	launch := strings.Repeat("ab", 16)
+	data, err := rig.hub.BoxSecretData("sample-session", launch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 4 || string(data["tls_mode"]) != "system" || data["tls_pin"] != nil || data["ca.crt"] != nil {
+		t.Fatal("system writer did not emit exactly its four approved mounted inputs")
+	}
+	inputs := AgentConfig{SecretDir: t.TempDir(), PodInfoDir: t.TempDir()}
+	for key, value := range data {
+		if err := os.WriteFile(filepath.Join(inputs.SecretDir, key), value, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for key, value := range map[string]string{"session": "sample-session", "launch_id": launch, "pod_name": "sample-pod", "pod_uid": "sample-uid"} {
+		if err := os.WriteFile(filepath.Join(inputs.PodInfoDir, key), []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := filepath.Join(t.TempDir(), "started")
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
+	defer cancel()
+	// Child startup proves mounted-input acceptance. The independent TLS trust
+	// tests own authentication; this child deliberately exits immediately.
+	code, err := Serve(ctx, inputs, []string{os.Args[0], "-test.run=^TestMountedTrustRefusalChild$", "--", marker}, io.Discard, io.Discard, nil)
+	if err != nil || code != 0 {
+		t.Fatalf("Serve refused the system writer's exact Secret: %d, %v", code, err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("valid system Secret did not start its child: %v", err)
+	}
+}
 
 func facadeClientTLS(t *testing.T, rig *facadeRig) *tls.Config {
 	t.Helper()

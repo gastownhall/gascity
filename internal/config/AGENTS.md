@@ -15,6 +15,27 @@ keep already-owned workflow anchors available for continuation. Update the
 shell count and Go predicates together; otherwise an unclaimable latch can
 continually wake replacement workers.
 
+## Runtime-channel configuration
+
+`K8sConfig.ResolveChannel(cityPath, getenv)` is the sole owner of the strict
+`channel_*` defaults, ranges and `GC_K8S_CHANNEL_*` overrides. It is pure:
+use the injected getter, never I/O, `os.Getenv`, logging or a clock. Trim env
+values; preserve TOML strings. Empty strings are unset, while explicit zero
+counts and durations are errors. Errors name `[session.k8s]` and the key,
+also the env var when applicable, and never echo a value.
+
+Load and reload validate the TOML alone at the existing Secret-projection
+validation hook. City startup resolves again with the city's path and env.
+An absent effective endpoint returns a zero, disabled result after validating
+each present key; cross-field requirements apply only when enabled. Do not
+add per-key fragment merging: a fragment's `[session]` still replaces the
+whole table. A valid reload is inert for the running hub; channel changes
+take effect at the next city start and then each pod's next launch.
+
+`k8s_channel.go` currently has the A4 compile-only refusal needed by the RED
+suite. The provider build supplies its behavior. The authoritative A4 config
+ruling is on ga-38jje5k2, stamped 2026-12-11T08:50Z.
+
 ## Adding agent config fields
 
 When adding a field to `config.Agent`, also add it to `AgentPatch` and

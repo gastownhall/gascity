@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -17,6 +18,8 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/runtime/boxchannel"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // Embedding realK8sOps retains its production Secret writer while the existing
@@ -32,6 +35,7 @@ type channelStartOps struct {
 	cleanupErr error
 	setupDone  chan struct{}
 	beforeExec func()
+	afterSetup func(context.Context)
 }
 
 func (o *channelStartOps) execInPod(ctx context.Context, pod, container string, argv []string, _ io.Reader) (string, error) {
@@ -62,8 +66,47 @@ func (o *channelStartOps) execInPod(ctx context.Context, pod, container string, 
 		case o.setupDone <- struct{}{}:
 		default:
 		}
+		if o.afterSetup != nil {
+			o.afterSetup(ctx)
+		}
 	}
 	return "", nil
+}
+
+func TestChannelWindowWithoutHubDoesNotBoundLegacyStart(t *testing.T) {
+	client := k8sfake.NewClientset()
+	client.PrependReactor("create", "pods", func(action clienttesting.Action) (bool, kuberuntime.Object, error) {
+		pod := action.(clienttesting.CreateAction).GetObject().(*corev1.Pod)
+		pod.Status.Phase = corev1.PodRunning
+		return false, nil, nil
+	})
+	ops := &channelStartOps{realK8sOps: &realK8sOps{clientset: client, namespace: "test-ns"}}
+	p := newProviderWithOps(ops)
+	WithChannelFirstConnectionTimeout(time.Nanosecond)(p)
+	if err := p.Start(t.Context(), "legacy", runtime.Config{Command: "sample"}); err != nil {
+		t.Fatalf("a window with no bound hub changed legacy Start: %v", err)
+	}
+	for _, action := range client.Actions() {
+		if action.GetResource().Resource == "secrets" {
+			t.Fatal("window-only configuration enabled a channel Secret")
+		}
+	}
+}
+
+func TestChannelWindowIgnoresExistingLegacyPod(t *testing.T) {
+	pod := verifierPod()
+	pod.Name, pod.Labels["gc-session"], pod.Status.Phase = "legacy", "legacy", corev1.PodRunning
+	delete(pod.Annotations, "gc-launch-id")
+	client := k8sfake.NewClientset(&pod)
+	ops := &channelStartOps{realK8sOps: &realK8sOps{clientset: client, namespace: "test-ns"}}
+	p := newProviderWithOps(ops)
+	// No facade method may be called: this already-running legacy pod is
+	// recognized through SPDY before any new-launch channel machinery.
+	WithChannelHub(&boxchannel.Hub{})(p)
+	WithChannelFirstConnectionTimeout(time.Nanosecond)(p)
+	if err := p.Start(t.Context(), "legacy", runtime.Config{Command: "sample"}); !errors.Is(err, runtime.ErrSessionExists) {
+		t.Fatalf("window changed the existing legacy pod's result: %v", err)
+	}
 }
 
 func (o *channelStartOps) deletePod(ctx context.Context, name string, grace int64) error {
@@ -82,7 +125,7 @@ func TestChannelStartFailureCleansOnlyItsLaunchResources(t *testing.T) {
 			hub, _ := channelLaunchHub(t)
 			client := k8sfake.NewClientset()
 			failure := errors.New("injected Start boundary failure")
-			ctx, cancel := context.WithCancel(t.Context())
+			ctx, cancel := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
 			defer cancel()
 			ops := &channelStartOps{realK8sOps: &realK8sOps{clientset: client, namespace: "test-ns"}, failAt: phase, failure: failure, cancel: cancel}
 			client.PrependReactor("create", "pods", func(action clienttesting.Action) (bool, kuberuntime.Object, error) {
@@ -120,6 +163,24 @@ func TestChannelStartFailureCleansOnlyItsLaunchResources(t *testing.T) {
 			err := p.Start(ctx, "city/session", cfg)
 			if err == nil {
 				t.Fatal("injected Start failure reported success")
+			}
+			switch phase {
+			case "Secret creation":
+				if !apierrors.IsForbidden(err) {
+					t.Fatalf("Start did not preserve the injected Secret refusal: %v", err)
+				}
+			case "pod failed":
+				if !strings.Contains(err.Error(), "pod "+SanitizeName("city/session")+" failed") {
+					t.Fatalf("Start did not observe the failed pod phase: %v", err)
+				}
+			case "caller canceled after setup":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Start did not preserve cancellation after setup: %v", err)
+				}
+			default:
+				if !errors.Is(err, failure) {
+					t.Fatalf("Start did not reach its injected %s failure: %v", phase, err)
+				}
 			}
 			if ops.cleanupErr != nil {
 				t.Fatal(ops.cleanupErr)
@@ -167,7 +228,7 @@ func TestChannelStartFailureCleansOnlyItsLaunchResources(t *testing.T) {
 func TestChannelStartAssignsPodOwnerAfterUIDBeforeSetup(t *testing.T) {
 	hub, _ := channelLaunchHub(t)
 	client := k8sfake.NewClientset()
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
 	defer cancel()
 	ops := &channelStartOps{realK8sOps: &realK8sOps{clientset: client, namespace: "test-ns"}, cancel: cancel, failAt: "workspace readiness", failure: errors.New("injected setup failure")}
 	client.PrependReactor("create", "pods", func(action clienttesting.Action) (bool, kuberuntime.Object, error) {
@@ -186,8 +247,8 @@ func TestChannelStartAssignsPodOwnerAfterUIDBeforeSetup(t *testing.T) {
 			t.Error("SPDY setup began before the launch Secret owner update")
 		}
 	}
-	if err := p.Start(ctx, "city/session", runtime.Config{Command: "sample"}); err == nil {
-		t.Fatal("injected post-creation setup failure reported success")
+	if err := p.Start(ctx, "city/session", runtime.Config{Command: "sample"}); !errors.Is(err, ops.failure) {
+		t.Fatalf("Start did not reach its injected post-creation setup failure: %v", err)
 	}
 	var owner *metav1.OwnerReference
 	var podCreated bool

@@ -50,6 +50,7 @@ go_test(
         "beads_script_test.go",
         "channel_adapter_integration_test.go",
         "channel_admission_integration_test.go",
+        "channel_apiserver_integration_test.go",
         "channel_boundary_test.go",
         "channel_launch_test.go",
         "channel_legacy_pod_test.go",

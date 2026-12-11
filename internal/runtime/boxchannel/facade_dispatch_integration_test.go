@@ -76,6 +76,19 @@ func TestHubFacadeDispatcherRetentionIsLazyAndBounded(t *testing.T) {
 	}
 	disconnect(a, peerA)
 	peerB, b := connect("live-b") // First observes A absent; starts retention.
+	// Keep B's call pending across every sweep. Neither a live dispatcher nor
+	// an in-flight operation may be pruned at A's retention boundary.
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := rig.hub.Exec(ctx, b.Session, b.LaunchID, []string{"still-b"}, nil)
+		done <- err
+	}()
+	frame, err := readPeerControl(peerB)
+	if err != nil || frame.Request == nil {
+		t.Fatalf("live B did not receive its pending operation: %+v, %v", frame, err)
+	}
 	clock.advance(2*rig.config.ReconnectMax - time.Nanosecond)
 	_, _ = connect("before-retention-boundary")
 	peerA, _ = connect(a.Session)
@@ -90,19 +103,7 @@ func TestHubFacadeDispatcherRetentionIsLazyAndBounded(t *testing.T) {
 	if got := channelMetricValue(t, reader, "gc.runtime_channel.reconnects"); got != 1 {
 		t.Fatalf("A after twice ReconnectMax retained its dispatcher: reconnects=%d", got)
 	}
-	// A live entry survives every lazy sweep, demonstrated through its
-	// existing connection and negotiated dispatcher rather than map fields.
-	ctx, cancel := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := rig.hub.Exec(ctx, b.Session, b.LaunchID, []string{"still-b"}, nil)
-		done <- err
-	}()
-	frame, err := readPeerControl(peerB)
-	if err != nil || frame.Request == nil {
-		t.Fatalf("lazy sweep dropped a live dispatcher: %+v, %v", frame, err)
-	}
+	// Complete the original call through the original connection.
 	answer := response{ID: frame.Request.ID}
 	if err := writePeerControl(peerB, controlFrame{Response: &answer}); err != nil {
 		t.Fatal(err)

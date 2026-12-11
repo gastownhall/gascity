@@ -63,6 +63,17 @@ or a completeness claim lists directly.
 
 ## Runtime-channel hello admission
 
+The provider receives the city-owned hub through `WithChannelHub` and the
+first-connection window through `WithChannelFirstConnectionTimeout`. It calls
+the facade but never constructs or serves a hub. The config resolver owns
+defaults and env; the provider applies no channel default. A positive window
+bounds only `WaitReady` after SPDY setup. A nonpositive window leaves that wait
+bounded by the caller's context. No hub or a legacy pod ignores the option.
+Own-window expiry composes the pod cause or the egress/image guidance and
+cleans the launch resources. Caller cancellation preserves its context error;
+tests must not pin the own-window error's Go type or wrap. The approved A4
+declarations currently implement no option behavior.
+
 The provider acceptance contract uses the informer only for the hub's
 `PodSynced` gate. Cold, unsynced and stopped informers refuse admission before
 calling the verifier, with zero pod GETs. A stopped informer cannot retain a

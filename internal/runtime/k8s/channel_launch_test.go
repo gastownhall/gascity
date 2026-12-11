@@ -27,16 +27,22 @@ import (
 
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/boxchannel"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 func channelLaunchHub(t *testing.T) (*boxchannel.Hub, []byte) {
+	t.Helper()
+	return channelLaunchHubWithConfig(t, nil)
+}
+
+func channelLaunchHubWithConfig(t *testing.T, mutate func(*boxchannel.HubConfig)) (*boxchannel.Hub, []byte) {
 	t.Helper()
 	dir := t.TempDir()
 	master := bytes.Repeat([]byte{0xa5}, 32)
 	if err := os.WriteFile(filepath.Join(dir, "master"), master, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	hub, err := boxchannel.NewHub(boxchannel.HubConfig{
+	cfg := boxchannel.HubConfig{
 		Endpoint: "wss://127.0.0.1:8443", TLSMode: "pinned",
 		MasterKeyPath: filepath.Join(dir, "master"), IdentityDir: filepath.Join(dir, "identity"),
 		HandshakeDeadline: 2 * time.Second, HelloCap: 4096, MaxPreAuth: 4,
@@ -46,7 +52,11 @@ func channelLaunchHub(t *testing.T) (*boxchannel.Hub, []byte) {
 		PodSynced: func() bool { return true },
 		VerifyPod: func(context.Context, string, string, string) (bool, error) { return true, nil },
 		Meter:     noop.NewMeterProvider().Meter("channel-launch-test"),
-	})
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	hub, err := boxchannel.NewHub(cfg)
 	if err != nil || hub == nil {
 		t.Fatalf("constructing the channel Secret writer: %v", err)
 	}
@@ -59,6 +69,11 @@ func channelLaunchHub(t *testing.T) (*boxchannel.Hub, []byte) {
 func captureChannelLaunch(t *testing.T, raw string, cfg runtime.Config, security PodSecurityConfig) (*corev1.Pod, *corev1.Secret, []clienttesting.Action, []byte) {
 	t.Helper()
 	hub, master := channelLaunchHub(t)
+	return captureChannelLaunchWithHub(t, hub, master, raw, cfg, security)
+}
+
+func captureChannelLaunchWithHub(t *testing.T, hub *boxchannel.Hub, master []byte, raw string, cfg runtime.Config, security PodSecurityConfig) (*corev1.Pod, *corev1.Secret, []clienttesting.Action, []byte) {
+	t.Helper()
 	client := k8sfake.NewClientset()
 	var pod *corev1.Pod
 	stop := errors.New("injected pod creation refusal")
@@ -69,7 +84,9 @@ func captureChannelLaunch(t *testing.T, raw string, cfg runtime.Config, security
 	p := newProviderWithOps(&realK8sOps{clientset: client, namespace: "test-ns"})
 	p.podSecurity = security
 	WithChannelHub(hub)(p)
-	if err := p.Start(t.Context(), raw, cfg); !errors.Is(err, stop) {
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
+	defer cancel()
+	if err := p.Start(ctx, raw, cfg); !errors.Is(err, stop) {
 		t.Fatalf("Start did not reach the injected pod creation failure: %v", err)
 	}
 	if pod == nil {
@@ -88,6 +105,28 @@ func captureChannelLaunch(t *testing.T, raw string, cfg runtime.Config, security
 		t.Fatal("enabled Start never created the per-launch derived-key Secret")
 	}
 	return pod, secret, client.Actions(), master
+}
+
+func TestChannelNextLaunchUsesItsBoundHubSettingsSnapshot(t *testing.T) {
+	first, master := channelLaunchHub(t)
+	_, oldSecret, _, _ := captureChannelLaunchWithHub(t, first, master, "city/session", runtime.Config{Command: "sample"}, PodSecurityConfig{})
+	oldSettings := bytes.Clone(oldSecret.Data["settings.json"])
+	next, nextMaster := channelLaunchHubWithConfig(t, func(cfg *boxchannel.HubConfig) {
+		cfg.PingInterval = 7 * time.Second
+		cfg.OutputCap = 131073
+		cfg.HelloCap, cfg.MaxPreAuth = 8192, 9
+	})
+	_, nextSecret, _, _ := captureChannelLaunchWithHub(t, next, nextMaster, "city/session", runtime.Config{Command: "sample"}, PodSecurityConfig{})
+	var settings map[string]int64
+	if err := json.Unmarshal(nextSecret.Data["settings.json"], &settings); err != nil {
+		t.Fatal(err)
+	}
+	if len(settings) != 8 || settings["ping_interval"] != int64(7*time.Second) || settings["output_cap"] != 131073 {
+		t.Fatalf("next launch lost its new hub snapshot or leaked hub-only values: %v", settings)
+	}
+	if !bytes.Equal(oldSettings, oldSecret.Data["settings.json"]) || bytes.Equal(oldSettings, nextSecret.Data["settings.json"]) {
+		t.Fatal("next hub changed the old launch's settings or reused them")
+	}
 }
 
 func TestChannelLaunchCreatesSecretBeforePodAndDeletesItOnPodFailure(t *testing.T) {

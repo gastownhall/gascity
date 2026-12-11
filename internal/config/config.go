@@ -2171,6 +2171,8 @@ func (a *ACPSessionConfig) OutputBufferLinesOrDefault() int {
 // run_as_user, run_as_group, and fs_group cannot be combined with LINUX_USERNAME,
 // including through GC_K8S_* environment overrides.
 // Env vars (GC_K8S_*) override TOML values.
+// The channel_* keys follow that override rule strictly: invalid values are
+// errors and never fall back to another value.
 type K8sConfig struct {
 	// Namespace is the K8s namespace for agent pods. Default: "gc".
 	Namespace string `toml:"namespace,omitempty" jsonschema:"default=gc"`
@@ -2208,6 +2210,79 @@ type K8sConfig struct {
 	// SecretMounts mounts Kubernetes Secrets read-only into the agent container.
 	// A non-empty list replaces the default claude-credentials mount.
 	SecretMounts []K8sSecretMount `toml:"secret_mounts,omitempty"`
+	// ChannelEndpoint enables the runtime channel. Default: empty (off).
+	// Pods dial this wss URL verbatim and need egress to it. A host is required;
+	// explicit ports range from 1 to 65535. Userinfo, queries, fragments and
+	// unspecified IP addresses are refused. Env: GC_K8S_CHANNEL_ENDPOINT.
+	// CLI commands that build their own provider cannot reach pods that use the
+	// channel until those commands use the API. Do not enable it in a production
+	// city before P3. Changes take effect at the next city start and reach a pod
+	// at its next launch.
+	// An in-cluster orchestrator needs an operator-supplied Service, pod egress
+	// rule and master-key Secret mount. Gas City supplies no orchestrator
+	// Deployment; a default-deny egress policy must allow this endpoint.
+	ChannelEndpoint string `toml:"channel_endpoint,omitempty"`
+	// ChannelListen overrides the hub bind address with an IP literal and port
+	// (1-65535), without an IPv6 zone. Default: the endpoint's literal IP and
+	// explicit port; a hostname endpoint requires an explicit listen address.
+	// An explicit wildcard exposes the port on every interface.
+	// Env: GC_K8S_CHANNEL_LISTEN.
+	ChannelListen string `toml:"channel_listen,omitempty"`
+	// ChannelTrust selects pinned or system TLS trust. Default: pinned.
+	// Env: GC_K8S_CHANNEL_TRUST.
+	ChannelTrust string `toml:"channel_trust,omitempty" jsonschema:"default=pinned,enum=pinned,enum=system"`
+	// ChannelTLSCertFile is an absolute certificate-chain path for system trust
+	// only. Default: unset; required with system trust.
+	// Env: GC_K8S_CHANNEL_TLS_CERT_FILE.
+	ChannelTLSCertFile string `toml:"channel_tls_cert_file,omitempty"`
+	// ChannelTLSKeyFile is an absolute private-key path for system trust only.
+	// Default: unset; required with system trust. Env: GC_K8S_CHANNEL_TLS_KEY_FILE.
+	ChannelTLSKeyFile string `toml:"channel_tls_key_file,omitempty"`
+	// ChannelMasterKeyFile is the absolute master-key path. Default: the city's
+	// .gc/secrets/channel/master.key. Per-launch keys derive from it; replacing
+	// or losing it prevents running channel pods from authenticating until they
+	// are relaunched. Env: GC_K8S_CHANNEL_MASTER_KEY_FILE.
+	ChannelMasterKeyFile string `toml:"channel_master_key_file,omitempty"`
+	// ChannelPingInterval is a duration greater than zero and at most 1m.
+	// Default: 5s. Env: GC_K8S_CHANNEL_PING_INTERVAL.
+	ChannelPingInterval string `toml:"channel_ping_interval,omitempty" jsonschema:"default=5s"`
+	// ChannelMissedPings is the missed-ping count, from 1 to 10.
+	// Default: 3. Env: GC_K8S_CHANNEL_MISSED_PINGS.
+	ChannelMissedPings *int `toml:"channel_missed_pings,omitempty" jsonschema:"default=3"`
+	// ChannelExecDeadline is a duration greater than zero and at most 1h.
+	// Default: 30s. Env: GC_K8S_CHANNEL_EXEC_DEADLINE.
+	ChannelExecDeadline string `toml:"channel_exec_deadline,omitempty" jsonschema:"default=30s"`
+	// ChannelCancelGrace is a duration greater than zero and at most 1m.
+	// Default: 2s. Env: GC_K8S_CHANNEL_CANCEL_GRACE.
+	ChannelCancelGrace string `toml:"channel_cancel_grace,omitempty" jsonschema:"default=2s"`
+	// ChannelReconnectMin is a duration greater than zero and at most 10m.
+	// Default: 1s. Env: GC_K8S_CHANNEL_RECONNECT_MIN.
+	ChannelReconnectMin string `toml:"channel_reconnect_min,omitempty" jsonschema:"default=1s"`
+	// ChannelReconnectMax is a duration greater than zero, at most 10m and at
+	// least ChannelReconnectMin. Default: 30s. Env: GC_K8S_CHANNEL_RECONNECT_MAX.
+	ChannelReconnectMax string `toml:"channel_reconnect_max,omitempty" jsonschema:"default=30s"`
+	// ChannelMaxInflight is the concurrent exec count, from 1 to 64.
+	// Default: 4. Env: GC_K8S_CHANNEL_MAX_INFLIGHT.
+	ChannelMaxInflight *int `toml:"channel_max_inflight,omitempty" jsonschema:"default=4"`
+	// ChannelOutputCapBytes bounds raw exec output from 1 to 1048576 bytes.
+	// Default: 524288. Env: GC_K8S_CHANNEL_OUTPUT_CAP_BYTES.
+	ChannelOutputCapBytes *int `toml:"channel_output_cap_bytes,omitempty" jsonschema:"default=524288"`
+	// ChannelHandshakeDeadline is a duration greater than zero and at most 1m.
+	// Default: 10s. Env: GC_K8S_CHANNEL_HANDSHAKE_DEADLINE.
+	ChannelHandshakeDeadline string `toml:"channel_handshake_deadline,omitempty" jsonschema:"default=10s"`
+	// ChannelHelloCapBytes bounds hello from 1 to 1048576 bytes. Values below
+	// the real hello size make the hub refuse every box. Default: 4096.
+	// Env: GC_K8S_CHANNEL_HELLO_CAP_BYTES.
+	ChannelHelloCapBytes *int `toml:"channel_hello_cap_bytes,omitempty" jsonschema:"default=4096"`
+	// ChannelMaxPreAuth bounds unauthenticated connections from 1 to 1024.
+	// Default: 64. Env: GC_K8S_CHANNEL_MAX_PRE_AUTH.
+	ChannelMaxPreAuth *int `toml:"channel_max_pre_auth,omitempty" jsonschema:"default=64"`
+	// ChannelFirstConnectionTimeout bounds the first box connection wait after
+	// pod setup, as a duration greater than zero and at most 10m. Default: 30s.
+	// Set session.startup_timeout above pod startup, setup and this window, or
+	// the outer deadline's generic error wins. This value stays outside the
+	// mounted box settings. Env: GC_K8S_CHANNEL_FIRST_CONNECTION_TIMEOUT.
+	ChannelFirstConnectionTimeout string `toml:"channel_first_connection_timeout,omitempty" jsonschema:"default=30s"`
 }
 
 // K8sSecretEnv describes a Secret key projected into a container environment variable.
