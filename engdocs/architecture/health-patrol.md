@@ -455,6 +455,16 @@ stubbed `ExecRunner`) with no external infrastructure dependencies. See
   escalation from its persisted attempt count; it does not restart the
   grace window.
 
+- **Progress restarts the execution backstop's count**: activity at least
+  10 minutes after the last claim nudge (the work ladder's
+  `ProgressReset`) is progress, not an answer, so the execution-stalled
+  backstop restarts its attempt count and grace window from that activity —
+  judged only on a pass that can act, and each reset buys at most one more
+  bounded ladder. A short reply, the nudge echo, or a burst of output
+  inside that span restarts nothing. A seat waiting on a background run is
+  safe the declared ways: claim through `gc hook --claim`, or call
+  `gc runtime heartbeat --duration <d>`.
+
 - **Order dispatch goroutines are drained on controller exit**:
   Each due order launches a goroutine whose completion is tracked
   by an in-flight counter and channel signal. Controller shutdown

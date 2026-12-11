@@ -199,12 +199,20 @@ func TestExecutionBackstopAnAnswerToTheLastNudgeIsNotDrained(t *testing.T) {
 		t.Fatalf("hold breadcrumb once the last backoff passed = %q, want %s", got, executionHoldExecuting)
 	}
 
-	// Quiet through every later window: still held, never drained.
-	f.tickStale(t)
-	if len(f.drained) != 0 || f.stalledEvents() != 0 {
-		t.Fatalf("long after the last nudge: drains %v, step_stalled %d; want neither", f.drained, f.stalledEvents())
+	// Quiet through every later window, the seat's pane never again
+	// producing output past the reset span after the last nudge: still
+	// held, never drained. (Output past that span is progress and buys the
+	// seat a fresh budget of nudges first — TestExecutionBackstopGivesA-
+	// StartedSeatAFreshBudgetAfterProgress owns that row.)
+	for i := 0; i < 3; i++ {
+		f.now = f.now.Add(idleClaimNudgeBackoff)
+		f.idleFor(t, 10*time.Minute)
+		f.tick(t)
+		if len(f.drained) != 0 || f.stalledEvents() != 0 {
+			t.Fatalf("quiet window %d after the last nudge: drains %v, step_stalled %d; want neither", i+1, f.drained, f.stalledEvents())
+		}
 	}
 	if got := f.sessionMeta(t, executionClaimHoldKey); !strings.HasPrefix(got, executionHoldExecuting) {
-		t.Fatalf("hold breadcrumb long after the last nudge = %q, want %s", got, executionHoldExecuting)
+		t.Fatalf("hold breadcrumb after the later windows = %q, want %s", got, executionHoldExecuting)
 	}
 }

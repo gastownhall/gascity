@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionauto "github.com/gastownhall/gascity/internal/runtime/auto"
 	sessionhybrid "github.com/gastownhall/gascity/internal/runtime/hybrid"
+	"github.com/gastownhall/gascity/internal/workladder"
 	"github.com/gastownhall/gascity/pkg/eventexport"
 )
 
@@ -911,10 +912,11 @@ func TestExecutionBackstopReEscalatesWhenARestartLostTheLatchedDrain(t *testing.
 	driveToEscalation(t, f)
 	latchedAt := f.now
 
-	// Same incarnation, inside the window: latched on every tick.
+	// Same incarnation, inside the window: latched on every tick. The seat
+	// sits at its prompt with no output at all, so its activity clock stays
+	// where the escalation pass left it and no progress is ever judged.
 	for f.now.Add(idleClaimNudgeBackoff).Before(latchedAt.Add(executionStalledLatchRetryAfter)) {
 		f.now = f.now.Add(idleClaimNudgeBackoff)
-		f.idleFor(t, 10*time.Minute)
 		f.tick(t)
 	}
 	if len(f.drained) != 1 {
@@ -923,7 +925,6 @@ func TestExecutionBackstopReEscalatesWhenARestartLostTheLatchedDrain(t *testing.
 
 	// The window has passed with the claim still held: the drain was lost.
 	f.now = latchedAt.Add(executionStalledLatchRetryAfter)
-	f.idleFor(t, 10*time.Minute)
 	f.tick(t)
 	if len(f.drained) != 2 {
 		t.Fatalf("drain requests once the latch outlived its window = %v, want a second escalation", f.drained)
@@ -934,7 +935,6 @@ func TestExecutionBackstopReEscalatesWhenARestartLostTheLatchedDrain(t *testing.
 
 	// The re-written latch restarts the window.
 	f.now = f.now.Add(2 * time.Minute)
-	f.idleFor(t, 10*time.Minute)
 	f.tick(t)
 	if len(f.drained) != 2 {
 		t.Fatalf("drain requests right after re-latching = %v, want still 2", f.drained)
@@ -1964,4 +1964,126 @@ func TestExecutionBackstopANewClaimStartsWithoutTheOldLatch(t *testing.T) {
 	if got := f.sessionMeta(t, executionClaimNudgeStalledTokenKey); got != "incarnation-1" {
 		t.Fatalf("latch token after B's escalation = %q, want incarnation-1", got)
 	}
+}
+
+// TestExecutionBackstopRestartsTheCountAfterProgressPastTheResetSpan
+// (ga-b4mvkw, AC-1). The rollback backstop's attempt count only ever rose:
+// every hold left the pacing untouched, so a seat that worked between its
+// nudges resumed the ladder where it had left it and was escalated for the
+// nudges it spent before the work. The work ladder's bounded progress rule
+// closes that: activity at least executionProgressReset (the ladder's
+// ProgressReset, 10m) after the last nudge restarts the count and the grace
+// from that activity, and the same pass delivers nudge 1 of the fresh
+// budget, so the marker after it reads count 1 at the pass's now. Output
+// inside the span — the exact boundary excluded, Before being strict — is an
+// answer or a burst, and changes nothing.
+func TestExecutionBackstopRestartsTheCountAfterProgressPastTheResetSpan(t *testing.T) {
+	// drive nudges the seat twice, then works it in fresh-output bursts
+	// (each pass holds as not_quiet, pacing untouched) until its newest
+	// activity is worked[len-1] after nudge 2, and returns with the clock
+	// one grace past that activity: the next tick is the acting pass.
+	drive := func(t *testing.T, worked []time.Duration) *executionBackstopFixture {
+		t.Helper()
+		f := newExecutionBackstopFixture(t)
+		f.idleFor(t, 10*time.Minute)
+		f.tick(t) // first sighting: observe
+		for i := 0; i < 2; i++ {
+			f.now = f.now.Add(idleClaimNudgeGrace + idleClaimNudgeBackoff)
+			f.idleFor(t, 10*time.Minute)
+			f.tick(t) // nudges 1 and 2
+		}
+		secondNudge := f.now
+		if got := f.nudgeCount(); got != 2 {
+			t.Fatalf("precondition: delivered nudges = %d, want 2; stdout=%s", got, f.stdout.String())
+		}
+		for _, w := range worked {
+			f.now = secondNudge.Add(w)
+			f.sp.SetActivity(f.sessName, f.now)
+			f.tick(t) // not_quiet: held, the pacing untouched
+			if got := f.sessionMeta(t, executionClaimNudgeCountKey); got != "2" {
+				t.Fatalf("attempt count on a busy pass = %q, want 2 kept", got)
+			}
+		}
+		f.now = f.now.Add(idleClaimNudgeGrace + time.Second)
+		return f
+	}
+	assertReset := func(t *testing.T, f *executionBackstopFixture) {
+		t.Helper()
+		f.tick(t) // the acting pass: reset, then nudge 1 of the fresh budget
+		if got := strings.Count(f.stdout.String(), "restarting the nudge count"); got != 1 {
+			t.Fatalf("reset lines = %d, want exactly 1; stdout=%s", got, f.stdout.String())
+		}
+		if !strings.Contains(f.stdout.String(), "after nudge 2/3; restarting the nudge count") {
+			t.Fatalf("the reset line must name the nudge it restarts past; stdout=%s", f.stdout.String())
+		}
+		if got := f.nudgeCount(); got != 3 {
+			t.Fatalf("delivered nudges = %d, want 2 spent plus the fresh budget's first; stdout=%s", got, f.stdout.String())
+		}
+		if got := f.sessionMeta(t, executionClaimNudgeCountKey); got != "1" {
+			t.Fatalf("attempt count after the pass = %q, want 1 (a fresh budget's first nudge)", got)
+		}
+		if got := f.sessionMeta(t, executionClaimNudgeAtKey); got != f.now.UTC().Format(time.RFC3339) {
+			t.Fatalf("window after the pass = %q, want the pass's now %s", got, f.now.UTC().Format(time.RFC3339))
+		}
+		if len(f.drained) != 0 || f.stalledEvents() != 0 {
+			t.Fatalf("drains %v, step_stalled %d; want neither for a seat that progressed", f.drained, f.stalledEvents())
+		}
+	}
+	t.Run("past the span", func(t *testing.T) {
+		f := drive(t, []time.Duration{4 * time.Minute, 8 * time.Minute, workladder.DefaultProgressReset + time.Minute})
+		assertReset(t, f)
+	})
+	t.Run("exactly at the span", func(t *testing.T) {
+		// Before is strict: activity exactly last+10m is past the span.
+		f := drive(t, []time.Duration{4 * time.Minute, 8 * time.Minute, workladder.DefaultProgressReset})
+		assertReset(t, f)
+	})
+	t.Run("clamps a future activity to now", func(t *testing.T) {
+		// A runtime reporting activity ahead of the pass's clock (skew)
+		// must not write a window later than the pass itself: at is
+		// clamped to now. The engine can never observe this — a future
+		// activity is never quiet — so the reset is judged directly.
+		f := newExecutionBackstopFixture(t)
+		f.idleFor(t, 10*time.Minute)
+		f.tick(t)
+		for i := 0; i < 2; i++ {
+			f.now = f.now.Add(idleClaimNudgeGrace + idleClaimNudgeBackoff)
+			f.idleFor(t, 10*time.Minute)
+			f.tick(t)
+		}
+		s, err := f.store.Get(f.session.ID)
+		if err != nil {
+			t.Fatalf("re-reading the session bead: %v", err)
+		}
+		p := poolExecutionBackstop{store: f.store, stdout: &f.stdout, now: f.now}
+		target := backstopTarget{ID: f.work.ID}
+		attempts, last := 2, parseRFC3339OrZero(s.Metadata[executionClaimNudgeAtKey])
+		if last.IsZero() {
+			t.Fatalf("precondition: no marker window to judge progress against")
+		}
+		gotAttempts, gotAt, ok := p.progressReset(&s, target, attempts, last, last.Add(workladder.DefaultProgressReset+time.Minute))
+		if !ok || gotAttempts != 0 || !gotAt.Equal(f.now) {
+			t.Fatalf("reset = (%d, %s, %v), want (0, %s, true) with the future activity clamped to now",
+				gotAttempts, gotAt, ok, f.now)
+		}
+		if got := f.sessionMeta(t, executionClaimNudgeAtKey); got != f.now.UTC().Format(time.RFC3339) {
+			t.Fatalf("marker window after the reset = %q, want the pass's now %s", got, f.now.UTC().Format(time.RFC3339))
+		}
+	})
+	t.Run("a window short of the span", func(t *testing.T) {
+		f := drive(t, []time.Duration{4 * time.Minute, 8 * time.Minute, workladder.DefaultProgressReset - time.Minute})
+		f.tick(t) // no reset: the pass spends the ladder's own next attempt
+		if got := strings.Count(f.stdout.String(), "restarting the nudge count"); got != 0 {
+			t.Fatalf("activity inside the span must not reset; stdout=%s", f.stdout.String())
+		}
+		if got := f.nudgeCount(); got != 3 {
+			t.Fatalf("delivered nudges = %d, want the ladder's own third", got)
+		}
+		if got := f.sessionMeta(t, executionClaimNudgeCountKey); got != "3" {
+			t.Fatalf("attempt count after the pass = %q, want 3", got)
+		}
+		if len(f.drained) != 0 {
+			t.Fatalf("drain requests = %v, want none inside the last nudge's backoff", f.drained)
+		}
+	})
 }

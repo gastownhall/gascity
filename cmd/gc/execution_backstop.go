@@ -67,6 +67,14 @@ package main
 // hold never touches the pacing: it delays the next action by at most one
 // grace window and cannot reset or spend the attempts.
 //
+// Output that spans the reset window is progress, not an answer: activity at
+// least executionProgressReset after the last nudge restarts the count and
+// the grace from that activity (the work ladder's ProgressReset rule, which
+// this backstop mirrors so both paths judge the same seat alike), while a
+// short reply or a broadcast inside the span changes nothing. Progress is
+// judged only on a pass that can act, and a reset buys one more bounded
+// ladder, not immunity.
+//
 // # Exhaustion hands the session to a lane that already converges
 //
 // At the attempt cap the stall becomes a typed event and the session is handed
@@ -103,6 +111,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/workladder"
 )
 
 // Session-bead metadata keys for the execution backstop. Persisted for the same
@@ -180,6 +189,15 @@ const executionClaimNudgeLabel = "execution-claim-nudge"
 // tracker is in-memory and a supervisor restart discards it). Re-requesting is
 // safe: beginSessionDrainInfo is a no-op for a session already draining.
 const executionStalledLatchRetryAfter = 30 * time.Minute
+
+// executionProgressReset is the span after a nudge inside which activity
+// still counts as an answer rather than progress: the work ladder's
+// ProgressReset (workladder.DefaultProgressReset), so the rollback backstop
+// judges the same seat the canonical ladder does. It outlasts
+// idleClaimNudgeBackoff + idleClaimNudgeGrace (4m30s), so a quiet seat is
+// re-nudged — which advances the marker's window — before a single burst of
+// output could span it.
+const executionProgressReset = workladder.DefaultProgressReset
 
 // nudgeStalledPoolExecution re-delivers the configured claim nudge to a pool slot
 // that HOLDS an in-progress claim it never started executing, and escalates once
@@ -386,7 +404,8 @@ func (p poolExecutionBackstop) resolve(s beads.Bead, _ map[string]beads.Bead, se
 		p.observeHold(p.store, &s, executionHoldHeartbeat, p.stdout)
 		return backstopTarget{}, backstopResolutionHold
 	}
-	if hold := p.quietHold(s, sessName); hold != "" {
+	hold, activity := p.quietAt(s, sessName)
+	if hold != "" {
 		p.observeHold(p.store, &s, hold, p.stdout)
 		return backstopTarget{}, backstopResolutionHold
 	}
@@ -397,14 +416,63 @@ func (p poolExecutionBackstop) resolve(s beads.Bead, _ map[string]beads.Bead, se
 		Assignee: claim.Assignee,
 		Store:    claim.Store,
 	}
+	// Bounded progress, the ladder's rule (workladder.Policy.progressReset):
+	// judged only on a pass that can act — every hold above has returned,
+	// the rollback analog of the ladder's acts — against the one activity
+	// read the quiet verdict used. A failed reset write holds the pass; the
+	// next one re-judges the same evidence, the same fail-safe stance as
+	// markStarted.
+	same, attempts, last := p.state(s, target)
+	if same {
+		resetAttempts, resetAt, ok := p.progressReset(&s, target, attempts, last, activity)
+		if !ok {
+			return backstopTarget{}, backstopResolutionHold
+		}
+		attempts, last = resetAttempts, resetAt
+	}
 	// Execution evidence vetoes the escalation, never the nudge (ga-ba7k1f):
 	// a seat that started its step is not drained, but a seat whose turn
 	// ended while it still holds the claim is nudged like any other.
-	if same, attempts, last := p.state(s, target); same && started && p.escalatesNext(s, attempts, last) {
+	if same && started && p.escalatesNext(s, attempts, last) {
 		p.holdExecuting(&s, sessName, claim.BeadID, attempts)
 		return backstopTarget{}, backstopResolutionHold
 	}
 	return target, backstopResolutionOutstanding
+}
+
+// progressReset mirrors the work ladder's bounded progress rule
+// (workladder.Policy.progressReset) for the rollback backstop: activity at
+// least executionProgressReset after the last nudge is progress, not an
+// answer, so the attempt count and the grace window restart from that
+// activity and the seat earns one more ladder. It is reached only from a
+// pass that can act (resolve, after every hold has returned) and is judged
+// against activity, the one runtime read the quiet verdict was based on, so
+// a busy pass never buys a reset and no second read races the verdict.
+//
+// It does nothing — the pacing stands, ok true — when no nudge is spent, the
+// marker carries no window, the activity is inside the reset span (a short
+// reply, the nudge echo, a wall(1) burst), or the escalation latch holds: an
+// escalated claim stays escalated. Otherwise it rewrites only the pacing
+// marker — never the latch, the started stamp or the hold breadcrumb — with
+// the window at min(activity, now), logs one line, and reports the
+// restarted pacing. A failed write reports ok false so the pass holds and
+// the next one re-judges the same evidence.
+func (p poolExecutionBackstop) progressReset(s *beads.Bead, target backstopTarget, attempts int, last, activity time.Time) (int, time.Time, bool) {
+	if attempts == 0 || last.IsZero() || activity.Before(last.Add(executionProgressReset)) || p.stalledLatchHolds(s) {
+		return attempts, last, true
+	}
+	at := activity
+	if p.now.Before(at) {
+		at = p.now
+	}
+	if !writeExecutionClaimMarker(p.store, s, target, 0, at, p.stdout) {
+		return attempts, last, false
+	}
+	fmt.Fprintf(p.stdout, //nolint:errcheck // best-effort
+		"execution-claim-nudge: %s progressed on %s at %s, %s after nudge %d/%d; restarting the nudge count\n",
+		strings.TrimSpace(s.Metadata["session_name"]), target.ID, at.UTC().Format(time.RFC3339),
+		at.Sub(last).Round(time.Second), attempts, idleClaimNudgeMaxAttempts)
+	return 0, at, true
 }
 
 // holdExecuting records the executing hold on s, the escalation of its
@@ -455,26 +523,43 @@ func (p poolExecutionBackstop) escalatesNext(s beads.Bead, attempts int, last ti
 // storms. The snapshot is taken only once activity is stale, so a session still
 // producing output costs no pane capture.
 func (p poolExecutionBackstop) quietHold(s beads.Bead, sessName string) string {
-	hold := sessionQuietHold(p.sp, s, sessName, p.now, snapshotHoldFor)
-	shadowHold(p.sp, sessName, s.ID, sessionpkg.ProviderFamilyFromMetadata(s.Metadata, ""),
-		runtime.ProgramPointExecutionBackstop, hold != "", p.now, runtime.ProgramHoldVerdict)
+	hold, _ := p.quietAt(s, sessName)
 	return hold
 }
 
-// sessionQuietHold is quietHold for any backstop: the hold that keeps sp's
-// session sessName (its row s) from being treated as quiet at now, "" when it
-// is quiet, its screen read by screen. The pool-claim backstop reads it before
-// its terminal drain, with the screen read as its nudges read it
-// (turnHoldFor).
-func sessionQuietHold(sp runtime.Provider, s beads.Bead, sessName string, now time.Time, screen func(runtime.Provider, string) string) string {
+// quietAt is quietHold's verdict with the activity time it was based on: the
+// one runtime activity read the pass made. resolve's progress judgment
+// reuses it rather than taking a second read, which on tmux would be another
+// pane query and would race the quiet verdict.
+func (p poolExecutionBackstop) quietAt(s beads.Bead, sessName string) (string, time.Time) {
+	hold, activity := sessionQuietAt(p.sp, s, sessName, p.now, snapshotHoldFor)
+	shadowHold(p.sp, sessName, s.ID, sessionpkg.ProviderFamilyFromMetadata(s.Metadata, ""),
+		runtime.ProgramPointExecutionBackstop, hold != "", p.now, runtime.ProgramHoldVerdict)
+	return hold, activity
+}
+
+// sessionQuietAt is sessionQuietHold's verdict with the activity time it was
+// based on: "" when quiet, plus the GetLastActivity reading the verdict
+// weighed (the zero time when the runtime would not say).
+func sessionQuietAt(sp runtime.Provider, s beads.Bead, sessName string, now time.Time, screen func(runtime.Provider, string) string) (string, time.Time) {
 	last, err := sp.GetLastActivity(sessName)
 	if err != nil || last.IsZero() || now.Sub(last) < idleClaimNudgeGrace {
-		return executionHoldNotQuiet
+		return executionHoldNotQuiet, last
 	}
 	if !executionSnapshotVetoApplies(s.Metadata) {
-		return ""
+		return "", last
 	}
-	return screen(sp, sessName)
+	return screen(sp, sessName), last
+}
+
+// sessionQuietHold is sessionQuietAt's verdict alone, for any backstop: the
+// hold that keeps sp's session sessName (its row s) from being treated as
+// quiet at now, "" when it is quiet, its screen read by screen. The
+// pool-claim backstop reads it before its terminal drain, with the screen
+// read as its nudges read it (turnHoldFor).
+func sessionQuietHold(sp runtime.Provider, s beads.Bead, sessName string, now time.Time, screen func(runtime.Provider, string) string) string {
+	hold, _ := sessionQuietAt(sp, s, sessName, now, screen)
+	return hold
 }
 
 // snapshotHoldFor asks the runtime sp whether a session whose activity clock is
