@@ -60,6 +60,18 @@ var allowedNonMetadata = map[string]string{
 	"gc.productmetrics.recording":   "cobra annotation: product-metrics recording policy",
 	"gc.productmetrics.resolver":    "cobra annotation: product-metrics dynamic resolver",
 
+	// OpenTelemetry instrument names of the runtime channel, not metadata keys
+	// (internal/runtime/boxchannel/metrics.go). The package cannot import
+	// internal/telemetry, so its instruments live beside the code that moves them.
+	"gc.runtime_channel.connections":      "runtime-channel connections gauge instrument name",
+	"gc.runtime_channel.supersedes":       "runtime-channel supersede counter instrument name",
+	"gc.runtime_channel.auth_failures":    "runtime-channel authentication-failure counter instrument name",
+	"gc.runtime_channel.stale_launch":     "runtime-channel stale-launch counter instrument name",
+	"gc.runtime_channel.reconnects":       "runtime-channel reconnect counter instrument name",
+	"gc.runtime_channel.output_too_large": "runtime-channel oversize-output counter instrument name",
+	"gc.runtime_channel.frames":           "runtime-channel frame counter instrument name",
+	"gc.runtime_channel.exec_latency":     "runtime-channel exec latency histogram instrument name",
+
 	// Generated shell-completion filenames, not metadata keys.
 	"gc.bash": "shell completion filename (cmd/gc/cmd_shell.go)",
 	"gc.fish": "shell completion filename (cmd/gc/cmd_shell.go)",

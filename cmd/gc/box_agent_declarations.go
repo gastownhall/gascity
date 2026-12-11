@@ -12,14 +12,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// Environment overrides for the box agent's mounted inputs. They exist so a
-// process test can point the private command at a fixture; in an image the
-// defaults are the fixed mount points.
-const (
-	boxSecretDirEnv  = "GC_BOX_SECRET_DIR"
-	boxPodInfoDirEnv = "GC_BOX_PODINFO_DIR"
-)
-
 // newBoxAgentCmd builds the hidden `gc box-agent` group. The core runner is
 // injected so argument handling is exercised without a live hub.
 func newBoxAgentCmd(_, stderr io.Writer, serve func(context.Context, []string) (int, error)) *cobra.Command {
@@ -68,7 +60,6 @@ func boxAgentServeRunner(stdout, stderr io.Writer) func(context.Context, []strin
 		signals := make(chan os.Signal, 4)
 		signal.Notify(signals, syscall.SIGTERM, os.Interrupt)
 		defer signal.Stop(signals)
-		config := boxchannel.AgentConfig{SecretDir: os.Getenv(boxSecretDirEnv), PodInfoDir: os.Getenv(boxPodInfoDirEnv)}
-		return boxchannel.Serve(ctx, config, child, stdout, stderr, signals)
+		return boxchannel.Serve(ctx, boxchannel.AgentConfig{}, child, stdout, stderr, signals)
 	}
 }
