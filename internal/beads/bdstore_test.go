@@ -3926,15 +3926,18 @@ func TestBdStoreListPushesCallerLimitForIssuesTierDefaultSort(t *testing.T) {
 	}
 }
 
-// TestBdStoreListForcesUnboundedForIDs pins that ListQuery.IDs — a Go-side-
-// only residual filter bd list has no flag for — still forces --limit 0 so a
-// bd-side limit can never truncate before the ID match runs.
+// TestBdStoreListForcesUnboundedForIDs pins the convoy-probe and
+// route-recovery shape: a TierIssues id read with Limit 1. The ids go to bd as
+// one sorted, deduplicated --id= argument, which already bounds the read, and
+// the read stays --limit 0 because the caller's limit applies Go-side after
+// the id cut. The fixture also answers bd-a, outside the id set, so the
+// Go-side cut is what keeps the result exact.
 func TestBdStoreListForcesUnboundedForIDs(t *testing.T) {
 	runner := fakeRunner(map[string]struct {
 		out []byte
 		err error
 	}{
-		`bd list --json --label=bounded-caller --include-infra --include-gates --limit 0`: {
+		`bd list --json --label=bounded-caller --include-infra --include-gates --limit 0 --id=bd-b,bd-c`: {
 			out: []byte(`[
 				{"id":"bd-a","title":"a","status":"open","issue_type":"task","created_at":"2026-05-01T00:00:00Z","labels":["bounded-caller"]},
 				{"id":"bd-b","title":"b","status":"open","issue_type":"task","created_at":"2026-05-02T00:00:00Z","labels":["bounded-caller"]}
@@ -3942,12 +3945,78 @@ func TestBdStoreListForcesUnboundedForIDs(t *testing.T) {
 		},
 	})
 	s := beads.NewBdStore("/city", runner)
-	got, err := s.List(beads.ListQuery{Label: "bounded-caller", Limit: 1, IDs: []string{"bd-b"}})
+	got, err := s.List(beads.ListQuery{Label: "bounded-caller", Limit: 1, IDs: []string{"bd-c", "bd-b", "bd-c"}})
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
 	if len(got) != 1 || got[0].ID != "bd-b" {
-		t.Fatalf("got = %+v, want single bd-b matched Go-side after unbounded fetch", got)
+		t.Fatalf("got = %+v, want single bd-b matched Go-side after the id-bounded fetch", got)
+	}
+}
+
+// TestBdStoreListIDArgumentShapes pins how unusual ids reach bd: every id
+// rides in the one --id= argument, so an id beginning with "-" is never parsed
+// as a flag, and an id containing "," (which bd splits into two) still cuts
+// exactly Go-side against the caller's own ids.
+func TestBdStoreListIDArgumentShapes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ids     []string
+		rows    []string
+		wantArg string
+		want    []string
+	}{
+		{
+			name:    "leading dash",
+			ids:     []string{"-bd-x"},
+			rows:    []string{"-bd-x"},
+			wantArg: "--id=-bd-x",
+			want:    []string{"-bd-x"},
+		},
+		{
+			name:    "embedded comma",
+			ids:     []string{"bd-a,bd-b"},
+			rows:    []string{"bd-a", "bd-b"},
+			wantArg: "--id=bd-a,bd-b",
+			want:    nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &bdArgvRecorder{respond: func(args []string) ([]byte, error) {
+				if args[0] != "list" {
+					return nil, fmt.Errorf("unexpected bd %v", args)
+				}
+				rows := make([]string, 0, len(tc.rows))
+				for _, id := range tc.rows {
+					rows = append(rows, bdRowJSON(id, "open", false))
+				}
+				return []byte("[" + strings.Join(rows, ",") + "]"), nil
+			}}
+			s := beads.NewBdStore("/city", rec.run)
+			got, err := s.List(beads.ListQuery{IDs: tc.ids, Limit: 1})
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if ids := beadIDs(got); !slices.Equal(ids, tc.want) {
+				t.Fatalf("List = %v, want %v", ids, tc.want)
+			}
+			lists := rec.subcommand("list")
+			if len(lists) != 1 {
+				t.Fatalf("bd list calls = %q, want one", lists)
+			}
+			var idArgs []string
+			for _, a := range lists[0] {
+				if strings.HasPrefix(a, "--id") {
+					idArgs = append(idArgs, a)
+				}
+			}
+			if !slices.Equal(idArgs, []string{tc.wantArg}) {
+				t.Fatalf("bd list argv %q carries id arguments %q, want exactly [%s]", lists[0], idArgs, tc.wantArg)
+			}
+			if !strings.Contains(strings.Join(lists[0], " "), "--limit 0") {
+				t.Fatalf("bd list argv %q, want --limit 0", lists[0])
+			}
+		})
 	}
 }
 
@@ -6644,5 +6713,160 @@ func TestBdStoreClaimNonRefusalFailureStaysAnError(t *testing.T) {
 	_, ok, err := beads.NewBdStore("/city", runner).Claim("bd-42")
 	if err == nil || ok {
 		t.Fatalf("Claim = (ok=%v, err=%v), want an error for a failure that is not a claim refusal", ok, err)
+	}
+}
+
+// bdArgvRecorder is a CommandRunner that records every bd argv and answers
+// through respond. A two-tier List runs its two halves concurrently, so the
+// record is guarded.
+type bdArgvRecorder struct {
+	mu      sync.Mutex
+	calls   [][]string
+	respond func(args []string) ([]byte, error)
+}
+
+func (r *bdArgvRecorder) run(_, _ string, args ...string) ([]byte, error) {
+	r.mu.Lock()
+	r.calls = append(r.calls, append([]string(nil), args...))
+	r.mu.Unlock()
+	return r.respond(args)
+}
+
+// subcommand returns the recorded argvs whose subcommand is sub.
+func (r *bdArgvRecorder) subcommand(sub string) [][]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out [][]string
+	for _, c := range r.calls {
+		if len(c) > 0 && c[0] == sub {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// bdRowJSON renders one bd list/query row.
+func bdRowJSON(id, status string, ephemeral bool) string {
+	return fmt.Sprintf(`{"id":%q,"title":%q,"status":%q,"issue_type":"task","created_at":"2026-05-01T00:00:00Z","ephemeral":%t}`, id, id, status, ephemeral)
+}
+
+// TestBdStoreListBlankIDsReadNothingWithoutBd pins that an id read naming
+// only blank ids returns empty without running bd in every tier mode: bd
+// reads an empty --id as no filter, so sending one would read the whole set.
+func TestBdStoreListBlankIDsReadNothingWithoutBd(t *testing.T) {
+	for _, tier := range []struct {
+		name string
+		mode beads.TierMode
+	}{
+		{"issues", beads.TierIssues},
+		{"both", beads.TierBoth},
+		{"wisps", beads.TierWisps},
+	} {
+		t.Run(tier.name, func(t *testing.T) {
+			runner := func(_, name string, args ...string) ([]byte, error) {
+				t.Errorf("List ran %s %q, want no bd call for blank ids", name, args)
+				return nil, fmt.Errorf("unexpected bd call")
+			}
+			s := beads.NewBdStore("/city", runner)
+			got, err := s.List(beads.ListQuery{IDs: []string{"", "  "}, TierMode: tier.mode, IncludeClosed: true})
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if len(got) != 0 {
+				t.Fatalf("List = %+v, want empty", got)
+			}
+		})
+	}
+}
+
+// bdArgvIDFlags returns the values of every --id= argument in args.
+func bdArgvIDFlags(args []string) []string {
+	var out []string
+	for _, a := range args {
+		if v, ok := strings.CutPrefix(a, "--id="); ok {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// TestBdStoreListOpenTierBothIDReadKeepsEphemeralQueryLeg pins the listLive
+// shape: a TierBoth id read that does not include closed rows. bd list
+// without --all hides pinned rows that bd query returns, so the bd query leg
+// stays, and a row only it returns stays in the result. The bd list leg still
+// carries the ids.
+func TestBdStoreListOpenTierBothIDReadKeepsEphemeralQueryLeg(t *testing.T) {
+	rec := &bdArgvRecorder{respond: func(args []string) ([]byte, error) {
+		switch args[0] {
+		case "list":
+			return []byte(`[` + bdRowJSON("bd-a", "open", false) + `]`), nil
+		case "query":
+			return []byte(`[` + bdRowJSON("bd-w", "open", true) + `]`), nil
+		}
+		return nil, fmt.Errorf("unexpected bd %v", args)
+	}}
+	s := beads.NewBdStore("/city", rec.run)
+	got, err := s.List(beads.ListQuery{IDs: []string{"bd-w", "bd-a"}, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	ids := beadIDs(got)
+	slices.Sort(ids)
+	if !slices.Equal(ids, []string{"bd-a", "bd-w"}) {
+		t.Fatalf("List = %v, want [bd-a bd-w]: the query leg's ephemeral row must stay", ids)
+	}
+	lists := rec.subcommand("list")
+	if len(lists) != 1 || !slices.Equal(bdArgvIDFlags(lists[0]), []string{"bd-a,bd-w"}) {
+		t.Fatalf("bd list calls = %q, want one carrying --id=bd-a,bd-w", lists)
+	}
+	if queries := rec.subcommand("query"); len(queries) != 1 {
+		t.Fatalf("bd query calls = %q, want the ephemeral leg to run once", queries)
+	}
+}
+
+// TestBdStoreListIDReadQueryLegByShape pins which two-tier id reads keep the
+// ephemeral bd query leg. A closed-inclusive read sending --include-templates
+// gets every row from bd list --id= and skips it; a TierBoth message read
+// sends no --include-templates, so bd list hides template rows bd query
+// returns, and it keeps the leg.
+func TestBdStoreListIDReadQueryLegByShape(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		query     beads.ListQuery
+		wantQuery bool
+	}{
+		{"wisps tier closed status", beads.ListQuery{IDs: []string{"bd-a"}, TierMode: beads.TierWisps, Status: "closed"}, false},
+		{"both tiers include closed", beads.ListQuery{IDs: []string{"bd-a"}, TierMode: beads.TierBoth, IncludeClosed: true}, false},
+		{"both tiers closed message", beads.ListQuery{IDs: []string{"bd-a"}, TierMode: beads.TierBoth, Status: "closed", Type: "message"}, true},
+		{"wisps tier open", beads.ListQuery{IDs: []string{"bd-a"}, TierMode: beads.TierWisps}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &bdArgvRecorder{respond: func(args []string) ([]byte, error) {
+				switch args[0] {
+				case "list":
+					return []byte(`[` + bdRowJSON("bd-a", "closed", true) + `]`), nil
+				case "query":
+					return []byte(`[]`), nil
+				}
+				return nil, fmt.Errorf("unexpected bd %v", args)
+			}}
+			s := beads.NewBdStore("/city", rec.run)
+			got, err := s.List(tc.query)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			// The fixture row is a closed ephemeral task, so every typeless
+			// closed-inclusive shape returns it.
+			if tc.query.IncludesClosed() && tc.query.Type == "" && (len(got) != 1 || got[0].ID != "bd-a") {
+				t.Fatalf("List = %v, want [bd-a]", beadIDs(got))
+			}
+			lists := rec.subcommand("list")
+			if len(lists) != 1 || !slices.Equal(bdArgvIDFlags(lists[0]), []string{"bd-a"}) {
+				t.Fatalf("bd list calls = %q, want one carrying --id=bd-a", lists)
+			}
+			if queries := rec.subcommand("query"); (len(queries) == 1) != tc.wantQuery || len(queries) > 1 {
+				t.Fatalf("bd query calls = %q, want query leg run = %v", queries, tc.wantQuery)
+			}
+		})
 	}
 }

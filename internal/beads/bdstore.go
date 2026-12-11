@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -3003,7 +3004,14 @@ func (s *BdStore) List(query ListQuery) ([]Bead, error) {
 
 // listByTier runs the query against bd. It is the body List wraps, so the
 // empty-result notice has exactly one place to sit across all three tier modes.
+//
+// An id read whose ids are all blank names no row, and returns empty without
+// running bd: bd reads an empty --id as no filter, so the read it would send
+// is the whole set.
 func (s *BdStore) listByTier(query ListQuery) ([]Bead, error) {
+	if len(query.IDs) > 0 && len(normalizeBdListIDs(query.IDs)) == 0 {
+		return []Bead{}, nil
+	}
 	switch query.TierMode {
 	case TierWisps:
 		return s.listWispsTier(query)
@@ -3162,6 +3170,13 @@ func (s *BdStore) listViaBDListFannedOutByAssignee(query ListQuery, assignees []
 // assignee fan-out above can combine several independently-predicated reads'
 // raw rows before a single applyListQuery pass runs over all of them,
 // instead of each read sorting and limiting on its own.
+//
+// An id read sends its ids as one --id= argument, at most bdListIDChunk ids
+// per bd list call, and returns the union of the chunks' rows (chunks are
+// disjoint, so no row repeats). A hard error on any chunk fails the whole
+// read with no rows, and the first chunk's partial-parse error is carried.
+// Several chunks are put back into bd's default listing order for a
+// SortDefault query, so a later Limit keeps the prefix one call would have.
 func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, error) {
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	limit := serverQuery.Limit
@@ -3209,10 +3224,45 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 	if query.SkipLabels && serverQuery.Label == "" && s.listSkipLabelsEnabled {
 		args = append(args, "--skip-labels")
 	}
+	ids := normalizeBdListIDs(serverQuery.IDs)
+	if len(ids) == 0 {
+		result, partial, err := s.runBdListRead(args)
+		if err != nil {
+			return nil, nil, fmt.Errorf("bd list: %w", err)
+		}
+		return result, partial, nil
+	}
+	chunks := slices.Collect(slices.Chunk(ids, bdListIDChunk))
+	var (
+		result  []Bead
+		partial *PartialResultError
+	)
+	for i, chunk := range chunks {
+		chunkArgs := append(slices.Clip(args), "--id="+strings.Join(chunk, ","))
+		rows, chunkPartial, err := s.runBdListRead(chunkArgs)
+		if err != nil {
+			if len(chunks) == 1 {
+				return nil, nil, fmt.Errorf("bd list: %w", err)
+			}
+			return nil, nil, fmt.Errorf("bd list (id chunk %d of %d): %w", i+1, len(chunks), err)
+		}
+		result = append(result, rows...)
+		if chunkPartial != nil && partial == nil {
+			partial = chunkPartial
+		}
+	}
+	if len(chunks) > 1 && query.Sort == SortDefault {
+		sortBeadsNativeListDefaultOrder(result)
+	}
+	return result, partial, nil
+}
 
+// runBdListRead runs one `bd list` argv and returns its rows, plus a
+// partial-parse error if parseIssuesTolerant dropped any.
+func (s *BdStore) runBdListRead(args []string) ([]Bead, *PartialResultError, error) {
 	out, err := s.runBDTransientRead(args...)
 	if err != nil {
-		return nil, nil, fmt.Errorf("bd list: %w", err)
+		return nil, nil, err
 	}
 	issues, parseErr := parseIssuesTolerant(extractJSON(out))
 	// Latched from what bd RETURNED, before applyListQuery: a store that
@@ -3228,6 +3278,28 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 		return result, &PartialResultError{Op: "bd list", Err: parseErr}, nil
 	}
 	return result, nil, nil
+}
+
+// bdListIDChunk is the most ids one `bd list --id=` argument carries. A bead
+// id fits bd's VARCHAR(255) id columns, so an ASCII id plus its comma is at
+// most 256 bytes, and "--id=" plus 500 of them is at most 128,005 bytes: under
+// Linux's 131,072-byte MAX_ARG_STRLEN limit on one argv string, which would
+// otherwise refuse the exec outright.
+const bdListIDChunk = 500
+
+// normalizeBdListIDs returns ids as one `bd list --id=` value wants them:
+// each trimmed, blanks dropped, deduplicated and sorted, so the argv is
+// deterministic. An empty result means the query names no id bd can filter
+// on; bd reads an empty --id as no filter at all.
+func normalizeBdListIDs(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // bdListSortArgs returns the bd list ordering flags for a bounded read. bd
@@ -3264,9 +3336,10 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if serverQuery.SeekAfter != nil {
 		return true
 	}
-	// IDs is a Go-side-only residual filter (see ListQuery.Matches): bd list
-	// has no --id flag, so a bd-side limit could truncate before the
-	// matching IDs are even fetched.
+	// An id read is bounded by its id set (fetchViaBDList sends it as --id=),
+	// so a bd-side limit saves nothing. It would also cut before the Go-side
+	// id match (ListQuery.Matches) that keeps the result exact when bd returns
+	// a superset, and before rows from several id chunks are unioned.
 	if len(serverQuery.IDs) > 0 {
 		return true
 	}
@@ -3327,8 +3400,16 @@ type tierPairResult struct {
 // own bd subprocess, so read one after the other a two-tier List costs every
 // caller two bd round trips in series instead of one (ga-3js1ayv). Both halves
 // call the store's CommandRunner, so the two reads can run it concurrently.
+//
+// When bdListAnswersEphemeralTier(listQ) holds, the bd list half already
+// returns every row the bd query half could, so only bd list runs and the
+// ephemeral half stays empty.
 func (s *BdStore) listTierPair(listQ, ephemeralQ ListQuery) tierPairResult {
 	var r tierPairResult
+	if bdListAnswersEphemeralTier(listQ) {
+		r.list, r.listErr = s.listViaBDList(listQ)
+		return r
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -3339,9 +3420,28 @@ func (s *BdStore) listTierPair(listQ, ephemeralQ ListQuery) tierPairResult {
 	return r
 }
 
+// bdListAnswersEphemeralTier reports whether a two-tier read's bd list half,
+// on its own, returns every row its `bd query "ephemeral=true AND …" --all`
+// half could. That holds for a closed-inclusive id read that sends
+// --include-templates: its argv (--all --include-infra --include-gates
+// --include-templates --id=…) lifts every default suppression the query leg
+// does not apply (the closed and pinned status filters, and the template,
+// gate, infra-type and wisps-plane suppressions), and bd applies the same id
+// set to its issues and wisps tables alike. The rows keep bd's own ephemeral
+// and no_history flags, and applyListQuery makes the same Go-side cut either
+// way.
+func bdListAnswersEphemeralTier(q ListQuery) bool {
+	return len(normalizeBdListIDs(q.IDs)) > 0 && q.IncludesClosed() && bdListShouldIncludeTemplates(q)
+}
+
 // listEphemeral reads only ephemeral rows using `bd query "ephemeral=true AND
-// <filters>"`. The installed bd list surface does not expose ephemeral rows, so
-// TierWisps and TierBoth must union this path with bd list results.
+// <filters>"`. bd list returns ephemeral rows too (BdStore always sends
+// --include-infra), but under its default suppressions: without --all it hides
+// pinned rows, and without --include-templates (a TierBoth message read) it
+// hides template rows, where bd query hides neither. TierWisps and TierBoth
+// therefore union this path with bd list results, except for the
+// closed-inclusive id reads bdListAnswersEphemeralTier names, whose bd list
+// read lifts every one of those suppressions.
 func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	clauses := []string{"ephemeral=true"}
