@@ -838,6 +838,7 @@ printf '[]'
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BD_BIN", "")
 	t.Setenv("CLAIM_OWNER", ownerPath)
 	setFenceClaimEnv(t, cityDir, sessionID, "live-token")
 	t.Setenv("BEADS_ACTOR", "worker-1")
