@@ -294,9 +294,11 @@ func (c *CachingStore) announceUnannouncedCloses() {
 // claimCloseLocked decides whether a write that is about to announce id's close
 // owns that bead.closed, and must be called before the write installs its row.
 // It owns it when it cancels a close a read queued but has not drained yet, or
-// when the cached row it replaces is not closed. A cached row that is already
-// closed and not queued was announced by whoever installed it, so the write
-// does not announce again. With no cached row, or one held only silently
+// when the row close accounting held for id (closeBaselineLocked: the cached
+// row, or the eviction baseline a rejected conditional write left behind) is
+// not closed. A held row that is already closed and not queued was announced
+// by whoever installed it, so the write does not announce again. With no
+// cached row and no baseline, or a row held only silently
 // (heldSilentlyLocked), uncachedOwns decides: a write that itself closed the
 // bead owns its close; one that merely refreshed an uncached row does not.
 // Even a write that closed the bead declines when closed, the row it is
@@ -312,12 +314,14 @@ func (c *CachingStore) announceUnannouncedCloses() {
 // would see it close and announce the close this write announces. So a fenced
 // claim drops that row, as evictForConditionalClose does: the dirty mark keeps
 // readers on the backing, and a read that finds no held row announces nothing.
+// A granted claim consumes what it held — the fenced row, and the eviction
+// baseline — so no later pass announces this close again.
 // Caller must hold c.mu in write mode.
 func (c *CachingStore) claimCloseLocked(id string, closed *Bead, uncachedOwns, fenced bool) bool {
 	if c.dropQueuedCloseLocked(id) {
 		return true
 	}
-	previous, held := c.beads[id]
+	previous, held := c.closeBaselineLocked(id)
 	if !held || c.heldSilentlyLocked(id, previous) {
 		if !uncachedOwns {
 			return false
@@ -331,6 +335,7 @@ func (c *CachingStore) claimCloseLocked(id string, closed *Bead, uncachedOwns, f
 		delete(c.beads, id)
 		delete(c.deps, id)
 	}
+	delete(c.evictedOpen, id)
 	return true
 }
 

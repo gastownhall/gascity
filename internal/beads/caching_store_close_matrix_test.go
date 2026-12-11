@@ -960,3 +960,39 @@ func TestCloseMatrixRejectedConditionalWriteOnOpenRow(t *testing.T) {
 	settleCloseMatrix(t, cs)
 	assertOneBeadClosed(t, rec, seed.ID)
 }
+
+// TestCloseMatrixOwnCloseAfterRejectedConditionalWrite: after a rejected
+// conditional write evicts the open row (which stays open in the backing),
+// this same cache closes it. The eviction baseline counts as the held open
+// row, so every writer — CloseAll, which refuses closes of rows it had not
+// cached, included — claims and announces its close exactly once, alone or
+// raced by a reader that could observe the close first
+// (gastownhall/gascity#5370).
+func TestCloseMatrixOwnCloseAfterRejectedConditionalWrite(t *testing.T) {
+	t.Parallel()
+	racers := append([]closeMatrixRacer{{"Unraced", func(*testing.T, *CachingStore, string) {}}}, closeMatrixRacers()...)
+	for _, w := range closeMatrixWriters() {
+		for _, r := range racers {
+			t.Run(fmt.Sprintf("%s/%s", w.name, r.name), func(t *testing.T) {
+				t.Parallel()
+				backing, cs, rec, _, seed := newCloseMatrixClockCache(t, nil)
+				updated, err := cs.UpdateIfAssignment(seed.ID, "open", "someone-else", UpdateOpts{Metadata: StringMap{"gc.note": "value"}})
+				if err != nil {
+					t.Fatalf("UpdateIfAssignment: %v", err)
+				}
+				if updated {
+					t.Fatal("UpdateIfAssignment with a foreign expected assignee updated, want the guard refused")
+				}
+				backing.afterWrite = func() { r.read(t, cs, seed.ID) }
+				if err := w.close(cs, seed.ID); err != nil {
+					t.Fatalf("close %s: %v", w.name, err)
+				}
+				if backing.afterWrite != nil {
+					t.Fatal("the racing reader never ran; the race is vacuous")
+				}
+				settleCloseMatrix(t, cs)
+				assertOneBeadClosed(t, rec, seed.ID)
+			})
+		}
+	}
+}
