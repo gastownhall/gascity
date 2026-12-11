@@ -1254,6 +1254,34 @@ func TestResolveProviderChainArgsAppendAffectsResolvedArgs(t *testing.T) {
 	}
 }
 
+// TestResolveProviderAgentArgsPreservesProviderArgsAppend verifies that
+// when a provider has args_append and an agent sets explicit args, the
+// provider's args_append is still applied to the final resolved args.
+// Regression test for issue where provider args_append was dropped when an
+// agent set its own args.
+func TestResolveProviderAgentArgsPreservesProviderArgsAppend(t *testing.T) {
+	custom := map[string]ProviderSpec{
+		"claude": {
+			Base:       basePtr("builtin:claude"),
+			ArgsAppend: []string{"--restricted", "--strict-mcp-config", "--tools", "Read,Edit,Write,Glob,Grep"},
+		},
+	}
+	agent := &Agent{
+		Name:     "pilot",
+		Provider: "claude",
+		Args:     []string{"chat", "--no-interactive"},
+	}
+	resolved, err := ResolveProvider(agent, nil, custom, lookPathAll)
+	if err != nil {
+		t.Fatalf("ResolveProvider: %v", err)
+	}
+	// The agent's Args should be used, and the provider's ArgsAppend should be appended
+	want := []string{"chat", "--no-interactive", "--restricted", "--strict-mcp-config", "--tools", "Read,Edit,Write,Glob,Grep"}
+	if !reflect.DeepEqual(resolved.Args, want) {
+		t.Fatalf("Args = %v, want %v", resolved.Args, want)
+	}
+}
+
 func TestResolveProviderChainLeafArgsOverrideInheritedCodexDefaults(t *testing.T) {
 	b := "builtin:codex"
 	city := map[string]ProviderSpec{
