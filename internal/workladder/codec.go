@@ -377,7 +377,8 @@ type StartedClaim struct {
 	// Resident marks a claim whose Key.Store is the store it resides in, as
 	// the hook proved it, the way every reader keys it; an unmarked claim's
 	// store is the work leg the hook ran in, unproven: an older hook's entry,
-	// or an adoption whose residence the hook could not prove
+	// an adoption whose residence the hook could not prove, or a claim of an
+	// id the leg's prefix routes send to another scope
 	// (internal/session.WorkStartedEntry).
 	Resident bool
 }

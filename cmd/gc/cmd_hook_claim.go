@@ -398,6 +398,12 @@ type hookClaimOps struct {
 	// the class route took resides in the binding instead: the cells' key for
 	// a claim is hookStartedKeyFor's, never this alone.
 	StoreRef func(dir string) string
+	// LegRoutesOut reports whether bd, run in the work leg at dir, can serve
+	// beadID from another scope's store, through the routes.jsonl prefix
+	// route it follows when the id is not in the leg's own store
+	// (claimLegRoutesOutAt). A claim or readback of such an id proves no
+	// residence in the leg (hookStartedKeyFor).
+	LegRoutesOut func(dir, beadID string) bool
 	// EmitWorkStartedUnrecorded publishes work.started_unrecorded when a
 	// claim is delivered without its work_started record. Best-effort.
 	EmitWorkStartedUnrecorded func(sessionID, template, beadID string, cause error)
@@ -772,6 +778,9 @@ func (ops *hookClaimOps) applyDefaults() {
 	}
 	if ops.StoreRef == nil {
 		ops.StoreRef = hookClaimStoreRefForDir
+	}
+	if ops.LegRoutesOut == nil {
+		ops.LegRoutesOut = hookClaimLegRoutesOutForDir
 	}
 	if ops.EmitWorkStartedUnrecorded == nil {
 		ops.EmitWorkStartedUnrecorded = emitWorkStartedUnrecorded
@@ -1936,20 +1945,27 @@ func forgetHookWorkStarted(opts hookClaimOptions, ops hookClaimOps, key hookStar
 // instead only for a bead the route proved the binding holds, which it
 // memoizes (the case above). A city that relocates nothing has no other store
 // a bead its leg serves could live in. All of these are proven residences
-// (Resident). The claim and the readback are the leg's on the assumption that
-// bd resolves the bead in the leg's own store: on a local miss bd falls back
-// to the store a routes.jsonl prefix route names, a fallback the routes
-// gascity writes never select (writeAllRoutes spells a bare prefix; bd matches
-// an id's hyphenated one), and to its contributor auto-routing, which gc turns
-// off for every bd it runs (applyBdContributorRoutingOptOut).
+// (Resident) only because bd resolves the bead in the leg's own store, which
+// the claim and the readback run against. bd reads that store first and
+// consults routes.jsonl only when the id is not there. An id that selects the
+// leg's own route ".", which bd skips, or no route at all, then stays not
+// found, so a claim or readback that succeeded found it in the leg.
+// Contributor auto-routing stays off for every bd gc runs
+// (applyBdContributorRoutingOptOut). An id that selects another scope's route
+// (LegRoutesOut: another scope's id in a federated leg's work query) is
+// claimed and read back in that scope's store whenever the leg lacks it, and
+// bd's answer does not say which store served it. So the leg is no proven
+// residence for such an id, whatever the verdict.
 //
 // An adoption on a city that relocates classes (a class route, or one that
 // degraded) whose readback found it in no store (hookAdoptionUnverified: the
 // read failed, or the leg did not hold the bead and no route found it in the
-// binding) keeps the leg's spelling, unproven. Its entry is written unmarked,
-// as the older hook wrote every entry, so the readers match it by bead at its
-// generation (session.WorkStartedEntry.NamesAt) instead of trusting a store
-// nobody proved.
+// binding) keeps the leg's spelling, unproven, and so does a claim or
+// adoption of an id the leg's routes can serve from another scope. Each such
+// entry is written unmarked, as the older hook wrote every entry, so the
+// readers match it by bead at its generation
+// (session.WorkStartedEntry.NamesAt) instead of trusting a store nobody
+// proved.
 func hookStartedKeyFor(ops hookClaimOps, dir, beadID string, verdict hookAdoptionVerdict) hookStartedKey {
 	beadID = strings.TrimSpace(beadID)
 	if route := ops.ClassRoute; route != nil && route.knownResident(beadID) {
@@ -1959,7 +1975,8 @@ func hookStartedKeyFor(ops hookClaimOps, dir, beadID string, verdict hookAdoptio
 	ref := ops.StoreRef(dir)
 	proven := verdict == hookClaimMinted || verdict == hookAdoptionOwned
 	relocates := ops.ClassRoute != nil || ops.ClassesRelocated
-	return hookStartedKey{Store: ref, Bead: beadID, Resident: ref != "" && (proven || !relocates)}
+	routedOut := ops.LegRoutesOut != nil && ops.LegRoutesOut(dir, beadID)
+	return hookStartedKey{Store: ref, Bead: beadID, Resident: ref != "" && !routedOut && (proven || !relocates)}
 }
 
 // writeHookClaimNoWork writes the single drain result for a hook that claimed

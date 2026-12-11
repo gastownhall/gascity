@@ -927,10 +927,11 @@ if [ "$do_gc" = true ] && [ -d "$data_dir" ]; then
     case "$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')" in information_schema|mysql|dolt_cluster|performance_schema|sys|__gc_probe) continue ;; esac
     [ -n "$db_filter" ] && [ "$name" != "$db_filter" ] && continue
     beads_dir=""
-    # Find the .beads directory for this database.
+    # Find the .beads directory for this database: a routes file naming its
+    # prefix bare ("app", as older gc wrote it) or in bd's spelling ("app-").
     while IFS= read -r route_file; do
       [ -f "$route_file" ] || continue
-      if grep -q "\"$name\"" "$route_file" 2>/dev/null; then
+      if grep -qF -e "\"$name\"" -e "\"$name-\"" "$route_file" 2>/dev/null; then
         beads_dir="$(dirname "$route_file")"
         break
       fi
