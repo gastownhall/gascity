@@ -218,6 +218,32 @@ func (e *escalationEnv) escalations() []events.Event {
 	return out
 }
 
+// forcedEscalations are the escalation events of a row the pass forced, or
+// tried to: every outcome but the report of a seat it would not force because
+// it still owns work (drainAckEscalationHeldWork). A seat holding work must
+// produce none of them.
+func (e *escalationEnv) forcedEscalations() []events.Event {
+	var out []events.Event
+	for _, ev := range e.escalations() {
+		if !strings.Contains(ev.Message, drainAckEscalationHeldWork) {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// heldWorkReports are the escalation events that report a seat left alone
+// because it still owns work.
+func (e *escalationEnv) heldWorkReports() []events.Event {
+	var out []events.Event
+	for _, ev := range e.escalations() {
+		if strings.Contains(ev.Message, drainAckEscalationHeldWork) {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
 // terminatedPIDs returns the PIDs actually force-terminated, in call order. A
 // session can produce several scan hits — its pane root plus anything that
 // merely inherited GC_SESSION_ID — so WHICH pid was signaled is the assertion
@@ -420,11 +446,16 @@ func TestEscalationNeverTerminatesSeatHoldingAliasClaimedWork(t *testing.T) {
 
 			e.finalize()
 
-			if n := len(e.escalations()); n != 0 {
-				t.Errorf("escalations = %d, want 0 — escalated over a live agent holding work claimed as %q", n, tc.assignee)
+			if n := len(e.forcedEscalations()); n != 0 {
+				t.Errorf("forced escalations = %d, want 0 — escalated over a live agent holding work claimed as %q", n, tc.assignee)
 			}
 			if e.terminateCalls() != 0 {
 				t.Errorf("force-terminated a live agent that still held work claimed as %q (7g §3.5)", tc.assignee)
+			}
+			// The seat is past its bound and will not be forced: that is said
+			// once, as the escalation's outcome, never left to the journal.
+			if n := len(e.heldWorkReports()); n != 1 {
+				t.Errorf("held-work reports = %d, want 1 — a wedged seat this pass will not force reaches nobody", n)
 			}
 			if got := e.status(); got == "closed" {
 				t.Errorf("closed over work claimed as %q", tc.assignee)
@@ -1073,8 +1104,8 @@ func TestEscalationKillGateReadsTheSeatLiveNotTheTickRead(t *testing.T) {
 		[]sessionpkg.Info{e.info()}, nil, newDrainTracker(), tracker, e.clk, e.rec, e.out)
 	tracker.wait(10 * time.Second)
 
-	if e.terminateCalls() != 0 || len(e.escalations()) != 0 {
-		t.Fatalf("force-terminated (%d) or escalated (%d) over work claimed since the tick's read", e.terminateCalls(), len(e.escalations()))
+	if e.terminateCalls() != 0 || len(e.forcedEscalations()) != 0 {
+		t.Fatalf("force-terminated (%d) or escalated (%d) over work claimed since the tick's read", e.terminateCalls(), len(e.forcedEscalations()))
 	}
 }
 
@@ -1111,8 +1142,8 @@ func TestEscalationKeepsALegacySlotAliasOwnClaim(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.finalize()
-			if e.terminateCalls() != 0 || len(e.escalations()) != 0 {
-				t.Fatalf("force-terminated (%d) or escalated (%d) an agent holding its own claim under %q", e.terminateCalls(), len(e.escalations()), assignee)
+			if e.terminateCalls() != 0 || len(e.forcedEscalations()) != 0 {
+				t.Fatalf("force-terminated (%d) or escalated (%d) an agent holding its own claim under %q", e.terminateCalls(), len(e.forcedEscalations()), assignee)
 			}
 		})
 	}

@@ -42,10 +42,12 @@ package main
 // That guard is load-bearing, and it was doing TWO jobs. Replacing it needs both.
 //
 // Session-level authorization: the bead must be in the drain-ack stop-pending
-// wedge state, its drain bound must have elapsed, it must hold no assigned work,
-// nobody may be attached and the pane must have been quiet, the runtime's
-// GC_INSTANCE_TOKEN must still match the incarnation we parked, and the attempt
-// must be durably paced.
+// wedge state, its drain bound must have elapsed, it must hold no assigned work
+// (a claim its own drain-ack gave up, held on it only until this stop, is not
+// work it holds: sessionHasOpenAssignedWorkForEscalation), nobody may be
+// attached and the pane must have been quiet, the runtime's GC_INSTANCE_TOKEN
+// must still match the incarnation we parked, and the attempt must be durably
+// paced.
 //
 // PER-PROCESS attribution, which is the half that is easy to miss: none of the
 // above says WHICH process to signal. GC_SESSION_ID and GC_CITY_PATH are
@@ -65,6 +67,25 @@ package main
 // re-killing" and catastrophic for "close the bead"), and closing while a live
 // pane holds the runtime name frees the bead without freeing the name, so the
 // pool's next create fails the same way.
+//
+// It does not release a claim either. A claim the seat's drain-ack gave up
+// stays assigned to the seat until that same fresh observation finds the
+// runtime gone (releaseHeldForStop, in the finalize): a stop this pass could
+// not land moves no work to another session.
+//
+// # A row it cannot force is still reported
+//
+// The force here is local: a process-table scan and signals by pid. A runtime
+// on another host has no process here to find, so for it the pass adds nothing
+// to the stop it re-issues, and says so in its outcome (no_process_table, or
+// nothing_attributable for a pack whose boxes share the host). The same holds
+// for a seat that still owns assigned work, which the pass refuses to force:
+// that refusal is an outcome too (holds_assigned_work), raised at the
+// escalation's pace instead of written to the journal alone. Every outcome is
+// one session.drain_stop_escalated event, which is how a stop that will not
+// land reaches someone: an order can mail on it. Nothing in this pass asks a
+// provider to end a box by other means than its own stop; the runtime
+// protocol has no such operation for a box whose agent still runs.
 //
 // # The identity set is the whole ballgame
 //
@@ -126,6 +147,13 @@ var drainAckDetectSubreapers = pidutil.DetectSubreapers
 // drainAckEscalationLabel prefixes this pass's journal lines so a terminal kill
 // is greppable next to the reminder lines that preceded it.
 const drainAckEscalationLabel = "drain-escalation"
+
+// drainAckEscalationHeldWork is the outcome of an escalation that was due and
+// applied no force because the seat still owns assigned work: the stop is
+// outstanding and this pass will not end it. It rides the event beside the
+// kill path's outcomes (recordDrainAckEscalation), so a wedged row is counted
+// whether or not this pass may force it.
+const drainAckEscalationHeldWork = "holds_assigned_work"
 
 // Pacing and bounds.
 const (
@@ -194,8 +222,26 @@ func drainAckAssigneeIdentities(info sessionpkg.Info, cfg *config.City) []string
 // wedged exactly as it is today, while under-refusing ends a live agent's turn.
 // Erring toward "this session still holds work" is the only safe direction in
 // front of a kill.
+//
+// One more exclusion is this gate's own: a claim the seat's own drain-ack gave
+// up, which stays assigned to it only until its runtime stops
+// (gc.release_on_stop names the seat; holdDrainAckClaimsForStop). The seat
+// said it holds nothing and that the claim never started, so the claim is
+// not work in flight, and it is exactly what the stop this pass forces would
+// free. Counting it would refuse every agent-acked seat that acked while
+// holding a claim: the rows this pass exists for, which it reached before the
+// ack held its claims, because the ack then released them on the spot. A
+// held claim the seat's started records name since the ack is its work again
+// and refuses like any other (releaseSeat.gaveUp: the rule the release at the
+// stop applies, and the one the execution backstop reads for the same seat).
 func sessionHasOpenAssignedWorkForEscalation(sw *SeatWork, info sessionpkg.Info) (bool, error) {
-	return seatHasWorkForCloseGate(sw, refuseScope(info, sw.Legs().cfg))
+	seat := releaseSeatOfInfo(info)
+	return sw.has(seatWorkQuery{
+		scope:    refuseScope(info, sw.Legs().cfg),
+		statuses: seatWorkStatuses,
+		keep:     notOwnDrainStep,
+		only:     func(b beads.Bead) bool { return !seat.gaveUp(b) },
+	})
 }
 
 // drainAckEscalationDue reports whether a wedged row has exceeded its bound, and
@@ -325,10 +371,24 @@ func drainAckEscalationQuietHold(sp runtime.Provider, name string, now time.Time
 // assigned-work fan-out, which is the only expensive probe and therefore last.
 // That order is load-bearing, not cosmetic. A row can be held indefinitely — an
 // operator attached to investigate is the documented incident response, and an
-// unreadable activity signal holds by design — and a held row is never paced,
-// because pacing is only written once a row is about to be forced. Refusing it
-// before the fan-out is what keeps that permanent hold from re-paying the
-// expensive probe on every reconcile tick forever.
+// unreadable activity signal holds by design — and a row those holds refuse is
+// never paced, because pacing is only written once a row is about to be forced
+// or reported. Refusing it before the fan-out is what keeps that permanent hold
+// from re-paying the expensive probe on every reconcile tick forever.
+//
+// The assigned-work gate is the one refusal that is reported: a row that is
+// due, quiet and unattended, and still owns work, gets no force and one event
+// an interval (drainAckEscalationHeldWork). Its pacing is the escalation's
+// own, so the gates in front of it answer the ticks in between.
+//
+// That shared pace has a price, taken on purpose. A seat whose last work goes
+// away just after a report is not forced on the next tick: the force waits
+// until the report's interval has passed, up to
+// drainAckEscalationRetryInterval, with the ordinary stop still re-issued on
+// every tick in between. A marker of the report's own would end that wait
+// and bring back what the shared one removes: the cross-store probe on every
+// tick for as long as a row that holds work stays wedged, which on a runtime
+// whose stop cannot land is for good.
 func escalateWedgedDrainAckStopPending(
 	cityPath string,
 	cfg *config.City,
@@ -417,7 +477,22 @@ func escalateWedgedDrainAckStopPending(
 		return false
 	}
 	if hasAssignedWork {
-		fmt.Fprintf(stderr, "%s: %s still holds assigned work; not escalating\n", drainAckEscalationLabel, name) //nolint:errcheck
+		// No force over work the seat still owns. The stop is past its bound
+		// all the same, and before this report a row refused here was silent
+		// for as long as it lasted: the journal line below each tick, no event,
+		// nobody told. On a runtime whose stop cannot land that is for good.
+		// So the refusal is reported as an outcome like any other, at the
+		// escalation's own pace, which also keeps the cross-store probe above
+		// to one read an interval for a row that holds work (and makes a force
+		// wait out that interval too: the function comment says why). The
+		// caller still queues the ordinary stop: nothing was started here.
+		attempt, paced := recordDrainAckEscalationAttempt(store, bead, now)
+		if !paced {
+			fmt.Fprintf(stderr, "%s: %s still holds assigned work; not escalating (and the report could not be paced, so none was raised)\n", drainAckEscalationLabel, name) //nolint:errcheck
+			return false
+		}
+		fmt.Fprintf(stderr, "%s: %s still holds assigned work; not escalating (reported, attempt %d, %s)\n", drainAckEscalationLabel, name, attempt, reason) //nolint:errcheck
+		recordDrainAckEscalation(cfg, info, name, reason, drainAckEscalationHeldWork, attempt, rec)
 		return false
 	}
 
@@ -794,12 +869,15 @@ func drainAckForceTerminationTargets(
 // it must never be silent: a rising rate of these is the signal that agents are
 // not exiting on drain-ack, and a silent backstop would mask exactly the
 // drain-ack tail it exists to survive.
-// It is recorded from the termination goroutine, at the point an OUTCOME is
-// known, never at decision time. A counter that increments on decisions cannot
-// answer the question this event exists for: an escalation that found nothing
-// attributable to kill is indistinguishable from one that freed the slot, and
-// "nothing was reachable to kill" is precisely the state the fleet needs to see.
-// outcome therefore rides in both the payload reason and the message.
+// It is recorded at the point an OUTCOME is known, never when an escalation is
+// merely decided: from the termination goroutine for a row the pass forces,
+// and on the tick for a row it refuses to force over assigned work, whose
+// refusal is its outcome (drainAckEscalationHeldWork). A counter that
+// increments on decisions cannot answer the question this event exists for: an
+// escalation that found nothing attributable to kill is indistinguishable from
+// one that freed the slot, and "nothing was reachable to kill" is precisely the
+// state the fleet needs to see. outcome therefore rides in both the payload
+// reason and the message.
 func recordDrainAckEscalation(cfg *config.City, info sessionpkg.Info, name, reason, outcome string, attempt int, rec events.Recorder) {
 	template := normalizedSessionTemplateInfo(info, cfg)
 	if template == "" {

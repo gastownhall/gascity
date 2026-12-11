@@ -137,9 +137,12 @@ type simProvider struct {
 	effect      string // the intent kind of the v2 effect now running (reconcile_sim_pending_test.go)
 	reason      string // its reason
 	nextStart   error  // the next Start's scripted outcome
-	starts      []simStart
-	kills       []simKill
-	cached      map[string]simRuntime // the runtimes at the last listing
+	// stopErr scripts, by name, a Stop that fails: it returns the error and
+	// stops nothing, as a remote runtime whose stop does not land.
+	stopErr map[string]error
+	starts  []simStart
+	kills   []simKill
+	cached  map[string]simRuntime // the runtimes at the last listing
 }
 
 // put places a runtime under name; drop removes it. Both run under mu.
@@ -328,6 +331,9 @@ func (p *simProvider) Stop(name string) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := p.stopErr[name]; err != nil {
+		return err
+	}
 	p.killLocked("Stop", name)
 	return nil
 }

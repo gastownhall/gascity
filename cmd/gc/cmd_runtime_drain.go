@@ -868,6 +868,14 @@ socket so the reconciler stops the session immediately rather than on
 its next patrol tick. Call this after the session has finished its
 current work in response to a drain signal.
 
+The ack gives up an in-progress claim the session still holds and never
+started. That claim stays assigned to the session, marked
+gc.release_on_stop, until the orchestrator has confirmed the session's
+runtime stopped. It is released then, and gc.released_from and
+gc.released_at record the move on the bead, so no other session takes
+the work while this one still runs. A session acking itself is refused
+while it holds a claim it started.
+
 Under the v2 session reconciler the ack is first written to the session
 row, bound to its current incarnation. A session acking itself must
 carry a GC_INSTANCE_TOKEN that matches the row; an operator acking a
@@ -922,6 +930,13 @@ func cmdRuntimeDrainAck(args []string, jsonOutput, operator bool, stdout, stderr
 type drainAckCaller struct {
 	operator         bool
 	sessionID, token string // the caller's GC_SESSION_ID and GC_INSTANCE_TOKEN
+	// holdForStop holds the claims the ack gives up on the seat until its
+	// runtime is confirmed stopped (holdDrainAckClaimsForStop). Both paths
+	// of the command set it: the legacy reconciler's finalize releases the
+	// claims (doRuntimeDrainAck), and so does the v2 reconciler's stop effect
+	// (runtimeDrainAck). Unset, the pass gives the claims back at once, which
+	// no command asks for while the seat may still run.
+	holdForStop bool
 }
 
 // names reports whether the caller's own environment names the session
@@ -944,12 +959,19 @@ func callerSessionIDFromEnv() string { return os.Getenv("GC_SESSION_ID") }
 const drainAckOwnOperator = "--operator acks another session from outside it, and the caller's GC_SESSION_ID or GC_INSTANCE_TOKEN names this one; nothing acknowledged"
 
 // runtimeDrainAck decides the city's mode once. A legacy city runs
-// doRuntimeDrainAck exactly as before E3. A v2 city keeps legacy's order and
-// binds the ack to the session row (CONTRACT v5.7 D5): the incarnation check,
-// which writes nothing; the held-claim release; the row CAS; then the env ack
-// and the poke. A refused check releases nothing. A CAS that loses after the
-// release exits non-zero with no row or env write; the claims it released
-// stay released, which is safe because they were unexecuted. envToken is the
+// doRuntimeDrainAck, which holds the claims the ack gives up on the seat until
+// the reconciler has confirmed its runtime stopped. A v2 city holds them the
+// same way, keeps the order, and binds the ack to the session row (CONTRACT
+// v5.7 D5): the incarnation check, which writes nothing; the claim pass, which
+// marks each claim the ack gives up for release at the stop
+// (gc.release_on_stop) and leaves it assigned; the row CAS; then the env ack
+// and the poke. The stop effect gives the marked claims back once it has
+// confirmed the seat's runtime stopped (releaseHeldClaims): a claim given
+// back at the ack would be open work another session could take while this
+// one still runs. A refused check marks nothing. A CAS that loses after the
+// pass exits non-zero with no row or env write; the claims it marked stay
+// assigned to the seat and marked, which changes nothing while no stop of
+// the seat is confirmed, and a re-run finds them marked. envToken is the
 // caller's GC_INSTANCE_TOKEN.
 func runtimeDrainAck(dops drainOps, target sessionRuntimeTarget, operator bool, envToken string, jsonOutput bool, stdout, stderr io.Writer) int {
 	caller := drainAckCaller{operator: operator, sessionID: drainAckCallerSessionID(), token: envToken}
@@ -965,13 +987,14 @@ func runtimeDrainAck(dops drainOps, target sessionRuntimeTarget, operator bool, 
 	if code != 0 {
 		return code
 	}
+	caller.holdForStop = true
 	if refusal := drainAckReleaseHeldClaims(target.cityPath, target.sessionName, caller, stderr); refusal != "" {
 		fmt.Fprintf(stderr, "gc runtime drain-ack: %s\n", refusal) //nolint:errcheck // best-effort stderr
 		return drainAckRefused
 	}
 	if commit != nil {
 		if err := commit(); err != nil {
-			fmt.Fprintf(stderr, "gc runtime drain-ack: held claims released; row ack not written, nothing acknowledged (safe to re-run): %v\n", err) //nolint:errcheck // best-effort stderr
+			fmt.Fprintf(stderr, "gc runtime drain-ack: held claims stay assigned, marked for the stop; row ack not written, nothing acknowledged (safe to re-run): %v\n", err) //nolint:errcheck // best-effort stderr
 			return drainAckRefused
 		}
 	}
@@ -1210,7 +1233,11 @@ var drainAckPokeController = enqueueController
 var drainAckReleaseHeldClaims = releaseUnexecutedClaimsForSession
 
 // releaseUnexecutedClaimsForSession resolves this city's residency-correct work
-// legs and gives back every in_progress claim the draining session still holds.
+// legs and, for a caller that holds for the stop (drainAckCaller.holdForStop,
+// which both paths of the command set), marks every in_progress claim the
+// draining session still holds for release once the session's runtime is
+// confirmed stopped, leaving it assigned until then. For any other caller it
+// gives each one back at once.
 //
 // A seat's own ack, and an --operator ack whose caller's environment names
 // the seat, is the seat saying it holds nothing. It is refused, with nothing
@@ -1309,7 +1336,11 @@ func releaseUnexecutedClaimsForSessionStore(
 	if caller.operator && caller.names(sessionBead) {
 		return drainAckOwnOperator
 	}
-	if held := releaseDrainAckClaims(legs, sessionBead, !caller.operator, drainAckReleaseBudget, stderr); len(held) > 0 {
+	pass := releaseDrainAckClaims
+	if caller.holdForStop {
+		pass = holdDrainAckClaimsForStop
+	}
+	if held := pass(legs, sessionBead, !caller.operator, drainAckReleaseBudget, stderr); len(held) > 0 {
 		return fmt.Sprintf("this session holds %s, which it started and has not finished: continue it (an operator acks from outside this session with --operator); nothing acknowledged", strings.Join(held, ", "))
 	}
 	return ""
@@ -1348,17 +1379,30 @@ func drainAckSeat(cityPath string, cfg *config.City, store beads.Store, rigStore
 // into a stall on the exact path a draining worker needs to be fast. Releasing
 // SOME claims and acking is strictly better than releasing all of them late:
 // whatever this budget leaves behind is the dead-assignee lane's to collect.
+// The command's pass marks the claims instead of releasing them
+// (holdDrainAckClaimsForStop), under the same budget: a claim it does not
+// reach carries no mark and stays on the stopped seat.
 const drainAckReleaseBudget = 15 * time.Second
 
-// doRuntimeDrainAck releases any unexecuted claim the session still holds, sets
-// the drain-ack flag, then pokes the controller so the reconciler observes the
-// drained state immediately instead of waiting for its next patrol tick.
+// doRuntimeDrainAck is the legacy path's drain-ack. It marks every unexecuted
+// claim the session still holds for release at its stop, sets the drain-ack
+// flag, then pokes the controller so the reconciler observes the drained state
+// immediately instead of waiting for its next patrol tick.
 //
-// The release runs BEFORE the ack, and the order is load-bearing: the ack is what
+// The claims are not given back here. The ack asks the controller to stop a
+// session that is still running, so a claim released now is open work another
+// session can take while this one lives: on a runtime whose stop does not land,
+// two sessions then hold the same work, and its files stay in the first one's
+// box. The mark (gc.release_on_stop) leaves each claim assigned, and the
+// reconciler's finalize releases it once the runtime is confirmed stopped
+// (releaseHeldForStop).
+//
+// The pass runs BEFORE the ack, and the order is load-bearing: the ack is what
 // tells the controller it may stop this session, so acknowledging first opens a
-// window in which the session dies still holding exactly the claim this release
-// exists to clear.
+// window in which the session dies holding a claim nothing has marked, which
+// the finalize would then keep on the stopped seat.
 func doRuntimeDrainAck(dops drainOps, cityPath, targetName, sn, sessionID string, caller drainAckCaller, jsonOutput bool, stdout, stderr io.Writer) int {
+	caller.holdForStop = true
 	if refusal := drainAckReleaseHeldClaims(cityPath, sn, caller, stderr); refusal != "" {
 		fmt.Fprintf(stderr, "gc runtime drain-ack: %s\n", refusal) //nolint:errcheck // best-effort stderr
 		return drainAckRefused
@@ -1442,7 +1486,7 @@ type persistedAckDrainOps struct {
 func (o persistedAckDrainOps) setDrainAck(sessionName string) error {
 	if err := o.drainOps.setDrainAck(sessionName); err != nil {
 		if errors.Is(err, errDrainAckFoundNoSession) {
-			return fmt.Errorf("drain ack did not land on session %q; held claims released, nothing acknowledged (safe to re-run): %w", sessionName, err)
+			return fmt.Errorf("drain ack did not land on session %q; held claims stay assigned, marked for release at its stop, nothing acknowledged (safe to re-run): %w", sessionName, err)
 		}
 		return err
 	}
@@ -1451,10 +1495,10 @@ func (o persistedAckDrainOps) setDrainAck(sessionName string) error {
 		if runtime.IsSessionGone(err) {
 			return nil
 		}
-		return fmt.Errorf("drain ack on session %q could not be verified and may still take effect; held claims released (safe to re-run): %w", sessionName, err)
+		return fmt.Errorf("drain ack on session %q could not be verified and may still take effect; held claims stay assigned, marked for release at its stop (safe to re-run): %w", sessionName, err)
 	}
 	if !acked {
-		return fmt.Errorf("drain ack did not persist on session %q: GC_DRAIN_ACK is unset after the write; held claims released, nothing acknowledged (safe to re-run)", sessionName)
+		return fmt.Errorf("drain ack did not persist on session %q: GC_DRAIN_ACK is unset after the write; held claims stay assigned, marked for release at its stop, nothing acknowledged (safe to re-run)", sessionName)
 	}
 	return nil
 }
@@ -1462,8 +1506,8 @@ func (o persistedAckDrainOps) setDrainAck(sessionName string) error {
 // drainAckRefused is runtimeDrainAck's status for a seat's own ack refused
 // because it holds started work (either mode), and for a v2 ack that the row
 // check or its CAS refused. Neither writes the row or the env ack; only a CAS
-// refusal follows the held-claim release. The process still exits 1; the
-// distinct value lets the hook tell a refusal from a failed ack.
+// refusal follows the claim pass, whose marks stay. The process still exits
+// 1; the distinct value lets the hook tell a refusal from a failed ack.
 const drainAckRefused = 2
 
 // drainAckCityMode reports whether the city at cityPath runs the v2 session
@@ -1534,7 +1578,7 @@ var controllerLatchedReconcilerMode = func(cityPath string, cfg *config.City) (r
 
 // checkDrainAckRowAt is the v2 ack's incarnation check (CONTRACT v5.7 D5),
 // before any side effect of the drain-ack. It writes nothing. On a match it
-// returns the row CAS to run after the held-claim release, or a nil commit
+// returns the row CAS to run after the claim pass, or a nil commit
 // when the store has no conditional writer (with a warning: v2 refuses to
 // boot on such a store, C0.7); otherwise drainAckRefused. The pane's token is
 // compared in process and never leaves it.

@@ -212,6 +212,16 @@ const (
 	// tick's answer is not the event's. Alert on the outcome, never on the
 	// event's presence.
 	//
+	// One outcome is raised without that authorization: holds_assigned_work,
+	// for a session that is due, quiet and unattended and still owns assigned
+	// work. It is never forced, and the event says so once an interval, so a
+	// stop that will not land is told to someone whether or not this pass may
+	// end it. On a runtime with no process on the controller's host, where
+	// the pass has no force to apply, no_process_table says the same of a
+	// session that owns none. A claim the session's own drain-ack gave up,
+	// which stays assigned to it until its runtime stops, is not work it
+	// owns.
+	//
 	// The BEAD IS NOT CLOSED HERE and the pool slot name is therefore not
 	// released by this pass, even when force did land: the close belongs to a
 	// later reconcile tick's own liveness observation, deliberately, because

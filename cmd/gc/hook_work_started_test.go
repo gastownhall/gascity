@@ -866,7 +866,9 @@ func TestRuntimeDrainAckRefusesASeatHoldingStartedWork(t *testing.T) {
 			if code != c.want || dops.acked["worker-1"] != (c.want == 0) || (got != nil) != c.passed {
 				t.Fatalf("code %d (want %d), acked %v, pass ran %v; stderr=%s", code, c.want, dops.acked["worker-1"], got != nil, stderr.String())
 			}
-			if got != nil && *got != (drainAckCaller{operator: c.operator, sessionID: c.callerID, token: "tok-7"}) {
+			// The target names no city, which is the legacy path: its pass holds
+			// the claims it gives up for the seat's stop.
+			if got != nil && *got != (drainAckCaller{operator: c.operator, sessionID: c.callerID, token: "tok-7", holdForStop: true}) {
 				t.Fatalf("the pass got caller %+v", *got)
 			}
 			if !c.passed && !strings.Contains(stderr.String(), "--operator acks another session from outside it") {

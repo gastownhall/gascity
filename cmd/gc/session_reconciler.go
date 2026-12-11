@@ -974,6 +974,11 @@ func finalizeDrainAckStoppedSession(
 			Payload:   api.SessionLifecyclePayloadJSON(info.ID, template, "drain acknowledged"),
 		})
 	}
+	// Every caller reaches here on a runtime it observed stopped. That is what
+	// the claims this seat's own drain-ack gave up were held for
+	// (gc.release_on_stop): they go back now, each with its move recorded on
+	// the bead, before the close gate reads what the seat still holds.
+	releaseHeldForStop(sw, info, clk.Now().UTC(), stderr)
 	hasAssignedWork, assignedErr := sessionHasOpenAssignedWorkForReachableStoreForCloseGate(sw, info)
 	if assignedErr != nil {
 		fmt.Fprintf(stderr, "session reconciler: checking assigned work for drain-acked %s: %v\n", name, assignedErr) //nolint:errcheck
