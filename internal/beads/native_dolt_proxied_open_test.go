@@ -569,8 +569,10 @@ func TestProxiedLibraryOpenWindowNamesNoServerEndpoint(t *testing.T) {
 	if seen == nil {
 		t.Fatal("the open seam never ran")
 	}
-	for _, key := range []string{"BEADS_DOLT_SERVER_MODE", "BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_PORT",
-		"BEADS_DOLT_SHARED_SERVER", "BD_ALLOW_MIGRATE", "BD_ALLOW_REMOTE_MIGRATE"} {
+	for _, key := range []string{
+		"BEADS_DOLT_SERVER_MODE", "BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_PORT",
+		"BEADS_DOLT_SHARED_SERVER", "BD_ALLOW_MIGRATE", "BD_ALLOW_REMOTE_MIGRATE",
+	} {
 		if got := seen[key]; got != "" {
 			t.Errorf("%s during the library-proxied open = %q, want unset: with server mode and a port the library "+
 				"plain-dials around bd's proxy, and an unlock would migrate a database bd owns", key, got)
