@@ -60,3 +60,8 @@ build or container run and honor the current operator resource floor. Clean only
 the fixture's labelled containers and images; never prune shared storage. Its
 target is manual, local and uncached; compile it with both build tags and
 `--@rules_go//go/config:pure=true` before running it in the image.
+
+PID1 bind mounts use fixture-owned temporary paths with private SELinux `:Z`
+labels. Copy the executable into each case's directory before mounting it
+read-only; mount the coordination directory writable. Keep label enforcement
+enabled and leave shared Bazel output labels untouched.
