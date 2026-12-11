@@ -151,6 +151,7 @@ go_test(
         "conversation_identity_test.go",
         "create_options_test.go",
         "create_test.go",
+        "create_unconfirmed_start_test.go",
         "decided_test.go",
         "deferred_submit_queue_test.go",
         "delivery_lookup_test.go",
