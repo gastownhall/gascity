@@ -70,10 +70,11 @@ func TestCachingStoreConditionalWriteQueuesTheCloseOfARowHeldOpen(t *testing.T) 
 }
 
 // A stale conditional write fails and evicts the held open row; the caller's
-// re-read installs the closed row over no cached row, and its retry evicts and
-// refetches it again. No install there saw the open row, so the close is left
-// to the ledger feed's refresh (silentCloses), which announces it once.
-func TestCachingStoreStaleConditionalRetryLeavesTheCloseToTheRefresh(t *testing.T) {
+// re-read installs the closed row over that evicted row, which the cache kept
+// as its close baseline, so the re-read announces the close. The retry evicts
+// and refetches the closed row again, and neither it, the ledger feed's
+// refresh nor a re-scan announces the close a second time.
+func TestCachingStoreStaleConditionalRetryAnnouncesTheCloseOnce(t *testing.T) {
 	t.Parallel()
 
 	backing := &casBackingStore{Store: NewMemStore()}
@@ -101,6 +102,40 @@ func TestCachingStoreStaleConditionalRetryLeavesTheCloseToTheRefresh(t *testing.
 	cache.ReconcileNowForTest()
 	if n := closedCount(rec.take(), id); n != 1 {
 		t.Errorf("bead.closed for %s = %d, want 1", id, n)
+	}
+}
+
+// The same stale conditional write on a store with no ledger feed: the
+// caller's re-read is the only read of the closed row, and it announces the
+// close once. The retry and a re-scan announce nothing more.
+func TestCachingStoreStaleConditionalWriteThenReadAnnouncesTheCloseWithoutAFeed(t *testing.T) {
+	t.Parallel()
+
+	backing := &casBackingStore{Store: NewMemStore()}
+	cache, rec := newReportCacheForTest(t, backing)
+	row := mustCreateCached(t, cache)
+	id := row.ID
+	rec.take()
+	if err := backing.Close(id); err != nil {
+		t.Fatalf("backing Close: %v", err)
+	}
+	err := cache.UpdateIfMatch(id, row.Revision, UpdateOpts{Metadata: map[string]string{"gc.note": "x"}})
+	if !IsPreconditionFailed(err) {
+		t.Fatalf("UpdateIfMatch on the stale revision = %v, want a precondition failure", err)
+	}
+	reread, err := cache.Get(id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if n := closedCount(rec.take(), id); n != 1 {
+		t.Errorf("bead.closed for %s after the re-read = %d, want 1", id, n)
+	}
+	if err := cache.UpdateIfMatch(id, reread.Revision, UpdateOpts{Metadata: map[string]string{"gc.note": "x"}}); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	cache.ReconcileNowForTest()
+	if n := closedCount(rec.take(), id); n != 0 {
+		t.Errorf("bead.closed for %s after the retry and re-scan = %d, want 0", id, n)
 	}
 }
 

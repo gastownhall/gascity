@@ -1056,8 +1056,11 @@ type absorbOpts struct {
 
 // absorbFreshLocked installs a fresh row for id per opts. It is the only code
 // that installs a cached row alongside clearing the row's tombstone/staleness
-// state. now is the caller's clock read for the whole pass; it is consulted
-// only by seqClearGuarded. Caller must hold c.mu in write mode.
+// state. With no held or evicted row, the close tracking compares the row
+// with id's close baseline (evictedOpen) unless the caller announced or
+// claimed its close; the install drops the baseline either way. now is the
+// caller's clock read for the whole pass; it is consulted only by
+// seqClearGuarded. Caller must hold c.mu in write mode.
 func (c *CachingStore) absorbFreshLocked(id string, bead Bead, now time.Time, opts absorbOpts) {
 	// A backing that declares complete rows makes a row without dependency
 	// fields a row without edges: its absence is an answer, not a gap.
@@ -1069,9 +1072,14 @@ func (c *CachingStore) absorbFreshLocked(id string, bead Bead, now time.Time, op
 	if !hadPrevious && opts.evicted != nil {
 		previous, hadPrevious = *opts.evicted, true
 	}
+	closePrevious, hadClosePrevious := previous, hadPrevious
+	if baseline, ok := c.evictedOpen[id]; ok && !hadPrevious && !opts.closeAnnounced && !opts.closeClaimed {
+		closePrevious, hadClosePrevious = baseline, true
+	}
+	delete(c.evictedOpen, id)
 	bead = c.absorbReadyProjectionLocked(id, bead, opts)
 	c.beads[id] = cloneBead(bead)
-	c.trackCloseTransitionLocked(id, previous, hadPrevious, bead, opts.closeAnnounced, opts.closeClaimed)
+	c.trackCloseTransitionLocked(id, closePrevious, hadClosePrevious, bead, opts.closeAnnounced, opts.closeClaimed)
 	c.trackReadUpdateLocked(id, previous, hadPrevious, bead, opts.announceRead)
 	switch opts.depsMode {
 	case depsExplicit:

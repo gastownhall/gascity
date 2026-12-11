@@ -865,6 +865,44 @@ func assertNoCloseBaselines(t *testing.T, cs *CachingStore) {
 	}
 }
 
+// closeMatrixReadRacers are the racers that read the row through the cache:
+// every one but the reconcile pass.
+func closeMatrixReadRacers() []closeMatrixRacer {
+	var reads []closeMatrixRacer
+	for _, r := range closeMatrixRacers() {
+		if r.name != "Reconcile" {
+			reads = append(reads, r)
+		}
+	}
+	return reads
+}
+
+// TestCloseMatrixExternalCloseThenRejectedConditionalWriteThenRead: after the
+// rejection evicted the open row, a read installs the closed row before any
+// reconcile pass. That install is the close of a row the cache held open, so
+// it is announced once, with no ledger feed. The settle runs with no clock
+// advance, so its passes stay inside the local-write hold and the count is
+// the read path's alone.
+func TestCloseMatrixExternalCloseThenRejectedConditionalWriteThenRead(t *testing.T) {
+	t.Parallel()
+	for _, rj := range closeMatrixRejections() {
+		for _, r := range closeMatrixReadRacers() {
+			t.Run(rj.name+"/"+r.name, func(t *testing.T) {
+				t.Parallel()
+				backing, cs, rec, seed, _ := newClockedCloseMatrixCache(t)
+				if err := backing.MemStore.Close(seed.ID); err != nil {
+					t.Fatalf("external close: %v", err)
+				}
+				rj.reject(t, cs, seed)
+				r.read(t, cs, seed.ID)
+				settleCloseMatrix(t, cs)
+				assertOneBeadClosed(t, rec, seed.ID)
+				assertNoCloseBaselines(t, cs)
+			})
+		}
+	}
+}
+
 // TestCloseMatrixRejectedConditionalWriteEdges pins the close baseline's
 // lifetime around the reported path: an external close followed by a
 // rejected UpdateIfAssignment.
