@@ -1040,7 +1040,7 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 	cursorFn := orders.CursorAcross(orderFrontDoorsForStores(storesForGate))
 	var eventHead uint64
 	if a.Trigger == "event" {
-		cursor, _, err := bdCursorAcrossStores(a.ScopedName(), nil, storesForGate...)
+		cursor, _, err := bdCursorAcrossStores(a.ScopedName(), m.ep, storesForGate...)
 		if err != nil {
 			logDispatchError(m.stderr, "gc: order dispatch: reading event cursor for %s: %v", a.ScopedName(), err)
 			return false
