@@ -356,10 +356,16 @@ type ChannelBinding struct {
 // NewChannelBinding returns a binding with no provider.
 func NewChannelBinding() *ChannelBinding { return &ChannelBinding{} }
 
-// Option binds the provider it is applied to and gives it hub.
+// Option gives the provider it is applied to hub. A provider that reads the
+// shared pod cache also becomes the one the hub's callbacks answer for; a
+// provider without it (a status or one-shot reader) only routes through the
+// hub and leaves the binding alone, so it can never unsync the gate.
 func (b *ChannelBinding) Option(hub *boxchannel.Hub) Option {
 	return func(p *Provider) {
 		WithChannelHub(hub)(p)
+		if p.informer == nil {
+			return
+		}
 		b.mu.Lock()
 		b.p = p
 		b.mu.Unlock()

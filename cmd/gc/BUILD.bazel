@@ -519,6 +519,7 @@ go_library(
         "json_output.go",
         "json_schema.go",
         "jsonl_archive_doctor_check.go",
+        "k8s_channel.go",
         "k8s_informer.go",
         "lane_pacing.go",
         "ledger_feed.go",
@@ -1031,6 +1032,7 @@ go_library(
         "@com_github_spf13_pflag//:pflag",
         "@com_github_steveyegge_beads//journalops",
         "@in_gopkg_yaml_v3//:yaml_v3",
+        "@io_opentelemetry_go_otel//:otel",
         "@org_golang_x_mod//semver",
         "@org_golang_x_term//:term",
     ] + select({
@@ -2008,6 +2010,7 @@ go_test(
         "jsonl_archive_doctor_check_test.go",
         "k8s_channel_config_test.go",
         "k8s_channel_lifetime_integration_test.go",
+        "k8s_channel_wiring_test.go",
         "k8s_informer_test.go",
         "k8s_session_identity_test.go",
         "kiro_agents_md_staging_drift_test.go",

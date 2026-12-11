@@ -2556,8 +2556,9 @@ func startOneCity(
 
 	// The city's K8s pod informer lives as long as the city: until its context
 	// ends, or until this function gives up before the city goroutine owns it.
-	adoptInformer, releaseInformer := leaseK8sPodInformer(true)
+	leaseCtx, adoptInformer, releaseInformer := leaseK8sPodInformerContext(true)
 	defer releaseInformer()
+	startK8sChannel(leaseCtx, cfg, cityName, path, stderr)
 
 	var sp runtime.Provider
 	spErr := runPostPrepareStep("creating_session_provider", func() error {

@@ -19,8 +19,18 @@ var enableK8sPodInformer = sessionk8s.EnablePodInformer
 // early return stops the informer. adopt ties the informer to ownerCtx, so it
 // ends with the owner.
 func leaseK8sPodInformer(enabled bool) (adopt func(ownerCtx context.Context), release func()) {
+	_, adopt, release = leaseK8sPodInformerContext(enabled)
+	return adopt, release
+}
+
+// leaseK8sPodInformerContext is leaseK8sPodInformer that also returns the
+// lease's context, which ends exactly when the informer does. Whatever else
+// must live as long as the lease (a city's runtime-channel hub) runs under it.
+// A lease that is not enabled returns a nil context: nothing is leased, so
+// nothing may be started under it.
+func leaseK8sPodInformerContext(enabled bool) (leaseCtx context.Context, adopt func(ownerCtx context.Context), release func()) {
 	if !enabled {
-		return func(context.Context) {}, func() {}
+		return nil, func(context.Context) {}, func() {}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	enableK8sPodInformer(ctx)
@@ -34,5 +44,5 @@ func leaseK8sPodInformer(enabled bool) (adopt func(ownerCtx context.Context), re
 			cancel()
 		}
 	}
-	return adopt, release
+	return ctx, adopt, release
 }

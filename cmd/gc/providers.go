@@ -1433,7 +1433,11 @@ func k8sProviderFromSession(cfg config.K8sConfig, cityName string) (runtime.Prov
 // pod identity, projections and city name passed to the K8s provider without
 // creating a cluster client.
 var newSeamBackedK8sProvider = func(podSecurity sessionk8s.PodSecurityConfig, secretEnv []runtime.K8sSecretEnv, secretMounts []runtime.K8sSecretMount, cityName string) (runtime.Provider, error) {
-	return sessionk8s.NewSeamBackedWithConfig(podSecurity, secretEnv, secretMounts, sessionk8s.WithCityName(cityName))
+	channel, err := k8sChannelProviderOptions(cityName)
+	if err != nil {
+		return nil, err
+	}
+	return sessionk8s.NewSeamBackedWithConfig(podSecurity, secretEnv, secretMounts, append([]sessionk8s.Option{sessionk8s.WithCityName(cityName)}, channel...)...)
 }
 
 func k8sSecretProjectionFromConfig(cfg config.K8sConfig) ([]runtime.K8sSecretEnv, []runtime.K8sSecretMount) {

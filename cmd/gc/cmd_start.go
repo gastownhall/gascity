@@ -1036,8 +1036,9 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 
 	// The controller outlives every provider it builds, so its pod informer
 	// lives until this function returns.
-	_, releaseInformer := leaseK8sPodInformer(controllerMode)
+	leaseCtx, _, releaseInformer := leaseK8sPodInformerContext(controllerMode)
 	defer releaseInformer()
+	startK8sChannel(leaseCtx, cfg, cityName, cityPath, stderr)
 	sp, err := newSessionProviderForCity(cfg, cityPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
