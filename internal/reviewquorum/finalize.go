@@ -10,7 +10,9 @@ import (
 // fields. It returns awaiting only for zero lane output, hard failure for
 // summary identity drift, lane contract violations, read-only mutations,
 // unknown verdict values, or explicit lane failures, transient blocked for
-// retryable lane failures, and pass/pass_with_findings otherwise.
+// retryable lane failures, and pass/pass_with_findings otherwise. A lane that
+// reports a failure or a blocked verdict still counts toward usage, and a lane
+// with an observed mutation hard-fails even if it reports a transient failure.
 func Finalize(subject, baseRef string, outputs []LaneOutput) Summary {
 	lanes := cloneLaneOutputs(outputs)
 	sortLaneOutputs(lanes)
@@ -59,6 +61,38 @@ func Finalize(subject, baseRef string, outputs []LaneOutput) Summary {
 		if len(laneFailures) > 0 {
 			continue
 		}
+		if strings.TrimSpace(lane.Summary) != "" {
+			laneSummaries = append(laneSummaries, fmt.Sprintf("%s: %s", lane.LaneID, strings.TrimSpace(lane.Summary)))
+		}
+		hardFailures, readOnlyMerged = accountFailedLane(&summary, lane, hardFailures, readOnlyMerged)
+		if lane.FailureClass != "" || lane.FailureReason != "" {
+			class, reason := ClassifyFailure(lane.FailureClass, lane.FailureReason)
+			if class != FailureClassNone {
+				if class == FailureClassTransient {
+					transientFailures = append(transientFailures, formatLaneFailure(lane.LaneID, reason))
+				} else {
+					hardFailures = append(hardFailures, formatLaneFailure(lane.LaneID, reason))
+				}
+				continue
+			}
+		}
+
+		verdict := normalizeToken(lane.Verdict)
+		switch verdict {
+		case VerdictBlocked:
+			class, reason := ClassifyFailure(lane.FailureClass, lane.FailureReason)
+			if class == FailureClassTransient {
+				transientFailures = append(transientFailures, formatLaneFailure(lane.LaneID, reason))
+			} else {
+				hardFailures = append(hardFailures, formatLaneFailure(lane.LaneID, reason))
+			}
+			continue
+		case VerdictPass, VerdictPassWithFindings, VerdictFail:
+		default:
+			hardFailures = append(hardFailures, formatLaneFailure(lane.LaneID, "unknown_verdict_value"))
+			continue
+		}
+
 		mergeLaneFindings(findingAccumulators, &findingOrder, lane)
 		summary.Evidence = append(summary.Evidence, cloneEvidence(lane.Evidence)...)
 		summary.Usage = addUsage(summary.Usage, lane.Usage)
@@ -74,35 +108,12 @@ func Finalize(subject, baseRef string, outputs []LaneOutput) Summary {
 			hardFailures = append(hardFailures, formatLaneFailure(lane.LaneID, reason))
 		}
 
-		if strings.TrimSpace(lane.Summary) != "" {
-			laneSummaries = append(laneSummaries, fmt.Sprintf("%s: %s", lane.LaneID, strings.TrimSpace(lane.Summary)))
-		}
-		if lane.FailureClass != "" || lane.FailureReason != "" {
-			class, reason := ClassifyFailure(lane.FailureClass, lane.FailureReason)
-			if class != FailureClassNone {
-				if class == FailureClassTransient {
-					transientFailures = append(transientFailures, formatLaneFailure(lane.LaneID, reason))
-				} else {
-					hardFailures = append(hardFailures, formatLaneFailure(lane.LaneID, reason))
-				}
-				continue
-			}
-		}
-		switch normalizeToken(lane.Verdict) {
+		switch verdict {
 		case VerdictPass:
 		case VerdictPassWithFindings:
 			summary.Verdict = VerdictPassWithFindings
 		case VerdictFail:
 			hardFailures = append(hardFailures, formatLaneFailure(lane.LaneID, "lane_failed"))
-		case VerdictBlocked:
-			class, reason := ClassifyFailure(lane.FailureClass, lane.FailureReason)
-			if class == FailureClassTransient {
-				transientFailures = append(transientFailures, formatLaneFailure(lane.LaneID, reason))
-			} else {
-				hardFailures = append(hardFailures, formatLaneFailure(lane.LaneID, reason))
-			}
-		default:
-			hardFailures = append(hardFailures, formatLaneFailure(lane.LaneID, "unknown_verdict_value"))
 		}
 	}
 
@@ -279,6 +290,34 @@ func appendUniqueStrings(values []string, additions ...string) []string {
 		values = append(values, addition)
 	}
 	return values
+}
+
+// accountFailedLane records usage and observed mutations for a lane that
+// reports a failure class/reason or a blocked verdict. Such lanes skip the
+// full read-only contract (missing proof is forgiven), but affirmative
+// mutation evidence still hard-fails the quorum.
+func accountFailedLane(summary *Summary, lane LaneOutput, hardFailures []string, readOnlyMerged bool) ([]string, bool) {
+	classifiedFailure := lane.FailureClass != "" && normalizeToken(lane.FailureClass) != FailureClassNone || lane.FailureReason != ""
+	if !classifiedFailure && normalizeToken(lane.Verdict) != VerdictBlocked {
+		return hardFailures, readOnlyMerged
+	}
+	summary.Usage = addUsage(summary.Usage, lane.Usage)
+	if !laneObservedMutation(lane) {
+		return hardFailures, readOnlyMerged
+	}
+	hardFailures = append(hardFailures, formatLaneFailure(lane.LaneID, "read_only_mutation_detected"))
+	if !readOnlyMerged {
+		summary.ReadOnlyEnforcement = cloneReadOnlyEnforcement(lane.ReadOnlyEnforcement)
+	} else {
+		summary.ReadOnlyEnforcement = mergeReadOnly(summary.ReadOnlyEnforcement, lane.ReadOnlyEnforcement)
+	}
+	return hardFailures, true
+}
+
+// laneObservedMutation reports affirmative mutation evidence; missing proof is not evidence.
+func laneObservedMutation(lane LaneOutput) bool {
+	ro := lane.ReadOnlyEnforcement
+	return len(lane.MutationsDelta.Changed) > 0 || (ro.Observed && ro.Enabled && !ro.Passed)
 }
 
 func readOnlyContractFailure(lane LaneOutput) string {
