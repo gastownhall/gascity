@@ -243,6 +243,9 @@ func TestPrimeUnreadMailInjectionUsesProvidedProviderWithoutOpeningCity(t *testi
 	if !strings.Contains(got, "review the result") {
 		t.Fatalf("injection = %q, want mail from the provided provider", got)
 	}
+	if !strings.Contains(got, "'gc mail inbox worker'") {
+		t.Fatalf("injection footer does not name the identity mailbox worker:\n%s", got)
+	}
 	if standalone := primeUnreadMailInjection(nil); standalone != "" {
 		t.Fatalf("standalone injection against a missing city = %q, want empty", standalone)
 	}
@@ -336,6 +339,11 @@ func TestSessionStartAutoHandoffUsesProvidedStoreWithoutOpeningCity(t *testing.T
 			t.Fatalf("injection = %q, want auto-handoff substring %q", injection.text, want)
 		}
 	}
+	// The session has no alias, so its mailbox address is its bead id; the
+	// footer must name that, not a bare command (gastownhall/gascity#9059).
+	if !strings.Contains(injection.text, "'gc mail inbox "+sessionInfo.ID+"'") {
+		t.Fatalf("auto-handoff injection footer does not name the session's bead-id mailbox:\n%s", injection.text)
+	}
 	if !ids[auto.ID] || ids[ordinary.ID] {
 		t.Fatalf("rendered IDs = %#v, want only auto-handoff %q", ids, auto.ID)
 	}
@@ -345,6 +353,9 @@ func TestSessionStartAutoHandoffUsesProvidedStoreWithoutOpeningCity(t *testing.T
 	ordinaryText := primeUnreadMailInjectionWithProvider(ids, provider)
 	if !strings.Contains(ordinaryText, ordinary.Body) || strings.Contains(ordinaryText, auto.Body) {
 		t.Fatalf("ordinary injection = %q, want ordinary mail without the rendered auto-handoff", ordinaryText)
+	}
+	if !strings.Contains(ordinaryText, "'gc mail inbox "+sessionInfo.ID+"'") {
+		t.Fatalf("ordinary injection footer does not name the session's bead-id mailbox:\n%s", ordinaryText)
 	}
 	if injection.afterDelivery == nil {
 		t.Fatal("afterDelivery = nil, want archive acknowledgement")

@@ -61,7 +61,16 @@ func primeHookContextSuffix(cityPath string, sessionStart *primeSessionStart, st
 		// and it excludes the auto-handoff messages already rendered above so a
 		// beadmail-backed ordinary provider does not double-render them.
 		if !startMail.ownSessionClosed {
-			mail.text += primeUnreadMailInjectionFromInbox(startMail.autoHandoffIDs, startMail.ordinaryProvider, startMail.inbox)
+			// The ordinary block names the session's own mailbox when one was
+			// resolved; otherwise the first identity candidate — the same "me"
+			// the union read below starts from. With GC_SESSION_ID unset the
+			// auto-handoff target resolves to human, which must NOT bleed into
+			// this footer (gastownhall/gascity#9059).
+			mailbox := startMail.ownMailbox
+			if mailbox == "" {
+				mailbox = defaultMailIdentity()
+			}
+			mail.text += primeUnreadMailInjectionFromInbox(startMail.autoHandoffIDs, startMail.ordinaryProvider, startMail.inbox, mailbox)
 		}
 	}
 	return primeHookContextInjection{text: step.contentFor(cityPath) + mail.text, afterDelivery: mail.afterDelivery}
@@ -76,6 +85,12 @@ type sessionStartMail struct {
 	autoHandoffIDs   map[string]bool
 	ordinaryProvider mail.Provider
 	inbox            *beadmail.Inbox
+	// ownMailbox is the session's own mailbox address (its alias, or its bead
+	// id when it has no alias), set exactly when a session target was
+	// resolved; the ordinary-mail block names it in its footer so the agent's
+	// bare tool shell lists the mailbox the block read
+	// (gastownhall/gascity#9059).
+	ownMailbox string
 	// ownSessionClosed is set when the hook's own session bead is closed:
 	// neither block surfaces mail (refuseClosedHookSession).
 	ownSessionClosed bool
@@ -109,13 +124,15 @@ func primeUnreadMailInjection(skip map[string]bool) string {
 // caller-supplied ordinary-mail provider. SessionStart passes the provider it
 // already built over its open stores; nil opens the configured city provider.
 func primeUnreadMailInjectionWithProvider(skip map[string]bool, mp mail.Provider) string {
-	return primeUnreadMailInjectionFromInbox(skip, mp, nil)
+	return primeUnreadMailInjectionFromInbox(skip, mp, nil, defaultMailIdentity())
 }
 
 // primeUnreadMailInjectionFromInbox is primeUnreadMailInjectionWithProvider
 // with the session's own inbox already read (nil when it was not); see
-// primeUnreadMailMessagesFromInbox.
-func primeUnreadMailInjectionFromInbox(skip map[string]bool, mp mail.Provider, inbox *beadmail.Inbox) string {
+// primeUnreadMailMessagesFromInbox. mailbox names the mailbox the block's
+// footer tells the agent to list — the session's own address for the
+// SessionStart path, the first identity candidate otherwise.
+func primeUnreadMailInjectionFromInbox(skip map[string]bool, mp mail.Provider, inbox *beadmail.Inbox, mailbox string) string {
 	messages := primeUnreadMailMessagesFromInbox(mp, inbox)
 	if len(skip) > 0 {
 		kept := make([]mail.Message, 0, len(messages))
@@ -129,7 +146,7 @@ func primeUnreadMailInjectionFromInbox(skip map[string]bool, mp mail.Provider, i
 	if len(messages) == 0 {
 		return ""
 	}
-	return formatInjectOutput(defaultMailIdentity(), messages)
+	return formatInjectOutput(mailbox, messages)
 }
 
 // primeUnreadMailMessages returns the current agent's unread ordinary mail via
@@ -271,6 +288,7 @@ func sessionStartMailInjection(store beads.Store, live *session.Info, cityPath s
 			return startMail
 		}
 		startMail.inbox = inbox
+		startMail.ownMailbox = target.display
 		messages = inbox.UnreadAutoHandoffs()
 	} else {
 		messages, err = mp.CheckAutoHandoffs(target.recipients)

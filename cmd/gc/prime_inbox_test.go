@@ -86,3 +86,29 @@ func TestSessionStartWithoutAProvenSessionServesNothingForAClosedSession(t *test
 		t.Fatalf("SessionStart for a closed session surfaced its alias's mail:\n%s\nstderr=%s", injection.text, stderr.String())
 	}
 }
+
+// TestPrimeHookMailFootersNameOwnMailbox covers gastownhall/gascity#9059 on
+// the SessionStart path: a recycled successor reads its mail from the hook
+// context, and both blocks (durable auto-handoff and ordinary unread mail)
+// must tell it which mailbox to list — an agent's tool shell has no
+// GC_SESSION_ID/GC_ALIAS, so a bare `gc mail inbox` opens the human mailbox.
+// The explicit count guards a careless golden regeneration from accepting a
+// regression.
+func TestPrimeHookMailFootersNameOwnMailbox(t *testing.T) {
+	f := newHookBudgetFixture(t)
+	f.autoHandoff(t)
+	f.sendMail(t, "status please")
+
+	var stderr bytes.Buffer
+	injection := primeHookContextSuffix(f.cityDir, nil, nil, true, primeHookContext{HookEventName: "SessionStart"}, &stderr, false)
+
+	if !strings.Contains(injection.text, "context cycle") || !strings.Contains(injection.text, "status please") {
+		t.Fatalf("SessionStart mail blocks missing auto-handoff or ordinary mail:\n%s\nstderr=%s", injection.text, stderr.String())
+	}
+	if got := strings.Count(injection.text, "'gc mail inbox "+hookBudgetIdentity+"'"); got != 2 {
+		t.Fatalf("mail footers name the session mailbox %d times, want 2 (auto-handoff block and ordinary block):\n%s", got, injection.text)
+	}
+	if strings.Contains(injection.text, "'gc mail inbox'") {
+		t.Fatalf("a bare 'gc mail inbox' footer survived:\n%s", injection.text)
+	}
+}
