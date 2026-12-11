@@ -293,6 +293,7 @@ go_test(
         "acp_permission_stream_test.go",
         "active_work_lookup_test.go",
         "actor_helpers_test.go",
+        "agent_action_shadowed_test.go",
         "agent_resolution_test.go",
         "apierr_guard_test.go",
         "apierr_roundtrip_test.go",
