@@ -29,6 +29,7 @@ var doctorCityStoreDependentNames = []string{
 	"hold-label-routed-to",
 	"pool-idle-routed-work",
 	"stuck-creating-sessions",
+	"unreachable-routed-work",
 	"v2-demand-migrations",
 	"v2-session-migration",
 	"exec-runtime-identity",

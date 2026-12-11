@@ -14,7 +14,17 @@ import (
 )
 
 type ciCriticalPathWorkflow struct {
-	Jobs map[string]ciCriticalPathJob `yaml:"jobs"`
+	Jobs     map[string]ciCriticalPathJob `yaml:"jobs"`
+	On       yaml.Node                    `yaml:"on"`
+	Env      map[string]string            `yaml:"env"`
+	Defaults ciCriticalPathDefaults       `yaml:"defaults"`
+}
+
+type ciCriticalPathDefaults struct {
+	Run struct {
+		WorkingDirectory string `yaml:"working-directory"`
+		Shell            string `yaml:"shell"`
+	} `yaml:"run"`
 }
 
 type ciCriticalPathJob struct {
@@ -26,6 +36,8 @@ type ciCriticalPathJob struct {
 	Steps           []ciCriticalPathStep      `yaml:"steps"`
 	Strategy        ciCriticalPathJobStrategy `yaml:"strategy"`
 	ContinueOnError bool                      `yaml:"continue-on-error"`
+	Env             map[string]string         `yaml:"env"`
+	Defaults        ciCriticalPathDefaults    `yaml:"defaults"`
 }
 
 type ciCriticalPathJobStrategy struct {
@@ -47,14 +59,16 @@ type ciCriticalPathMatrixEntry struct {
 type ciCriticalPathNeeds []string
 
 type ciCriticalPathStep struct {
-	Name            string            `yaml:"name"`
-	ID              string            `yaml:"id"`
-	If              string            `yaml:"if"`
-	Run             string            `yaml:"run"`
-	Uses            string            `yaml:"uses"`
-	ContinueOnError bool              `yaml:"continue-on-error"`
-	Env             map[string]string `yaml:"env"`
-	With            map[string]string `yaml:"with"`
+	Name             string            `yaml:"name"`
+	ID               string            `yaml:"id"`
+	If               string            `yaml:"if"`
+	Run              string            `yaml:"run"`
+	Uses             string            `yaml:"uses"`
+	ContinueOnError  bool              `yaml:"continue-on-error"`
+	Env              map[string]string `yaml:"env"`
+	With             map[string]string `yaml:"with"`
+	WorkingDirectory string            `yaml:"working-directory"`
+	Shell            string            `yaml:"shell"`
 }
 
 const cmdGCProcessExtraTestEnv = `GO_TEST_TIMING_FILE="$${GO_TEST_TIMING_FILE}" GO_TEST_TIMING_NAME="$${GO_TEST_TIMING_NAME}" GO_TEST_TIMING_VARIANT="$${GO_TEST_TIMING_VARIANT}" GO_TEST_RUNNER_LABEL="$${GO_TEST_RUNNER_LABEL}" GC_TEST_FAILURE_ARTIFACT_DIR="$${GC_TEST_FAILURE_ARTIFACT_DIR}" GITHUB_SHA="$${GITHUB_SHA}" GITHUB_WORKFLOW="$${GITHUB_WORKFLOW}" GITHUB_RUN_ID="$${GITHUB_RUN_ID}" GITHUB_RUN_ATTEMPT="$${GITHUB_RUN_ATTEMPT}" GITHUB_JOB="$${GITHUB_JOB}" RUNNER_NAME="$${RUNNER_NAME}" RUNNER_OS="$${RUNNER_OS}" RUNNER_ARCH="$${RUNNER_ARCH}"`
@@ -131,7 +145,7 @@ func TestProductMetricsTesthookProfileIsFocusedAndRequired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const owners = "TestProductMetricsTaggedBinaryProcessContracts|TestProductMetricsTesthookEndpointAcceptsOnlyLoopbackHTTPS|TestProductMetricsTaggedRunnerReadsInjectionOnlyAtInvocation|TestProductMetricsTesthookCAReadIsBounded|TestProductMetricsTaggedProcessFixtureIsEnabled|TestProductMetricsTestOnlyCensusEscapeIsNarrow"
+	const owners = "TestProductMetricsTaggedBinaryProcessContracts|TestProductMetricsTesthookEndpointAcceptsOnlyLoopbackHTTPS|TestProductMetricsTaggedRunnerReadsInjectionOnlyAtInvocation|TestProductMetricsTesthookCAReadIsBounded|TestProductMetricsTaggedProcessFixtureIsEnabled|TestProductMetricsTestOnlyCensusEscapeIsNarrow|TestProductMetricsControlPTYPeer"
 	focusedRecipe := regexp.MustCompile(`(?m)^test-productmetrics-testhook:\n\t([^\n]+)$`).FindStringSubmatch(string(makefile))
 	if len(focusedRecipe) != 2 {
 		t.Fatal("Makefile has no single-command test-productmetrics-testhook target")
@@ -413,11 +427,14 @@ func TestMacAcceptanceRetainsExternalBdContract(t *testing.T) {
 	}
 }
 
-// TestMacRegressionGateCentralizesTierRouting asserts the new centralized
+// TestMacRegressionGateCentralizesTierRouting asserts the centralized
 // `gate` job (ga-hd99jq D1 / ga-n7ef4e): it always runs (no `if:`, so an
-// all-skipped workflow run can no longer happen), computes one reason string
-// plus the three tier booleans other jobs key off of, and mirrors
-// review-formulas.yml's own paths-filter + decision-step shape.
+// all-skipped workflow run can no longer happen) and computes one reason
+// string plus the three tier booleans other jobs key off of. It branches on
+// schedule, workflow_dispatch (full/needs-mac/smoke), pull_request and
+// merge_group. A pull request is routed by its label and base branch,
+// whatever its diff, so the gate has no paths-filter step, and its decision
+// reads only the event payload, so the gate checks nothing out.
 func TestMacRegressionGateCentralizesTierRouting(t *testing.T) {
 	wf := readCriticalPathWorkflow(t, "mac-regression.yml")
 
@@ -448,50 +465,28 @@ func TestMacRegressionGateCentralizesTierRouting(t *testing.T) {
 		}
 	}
 
-	var filterStep, decideStep, checkoutStep ciCriticalPathStep
-	var hasFilter, hasDecide, hasCheckout bool
+	var decideStep ciCriticalPathStep
+	var hasDecide bool
 	for _, step := range gate.Steps {
 		if strings.HasPrefix(step.Uses, "actions/checkout@") {
-			checkoutStep, hasCheckout = step, true
+			t.Errorf("gate step %q checks out %q; the routing decision reads only the event payload", step.Name, step.With["ref"])
 		}
-		switch step.ID {
-		case "filter":
-			filterStep, hasFilter = step, true
-		case "gate":
+		if step.ID == "gate" {
 			decideStep, hasDecide = step, true
 		}
 	}
-	if !hasCheckout {
-		t.Fatal("gate job has no checkout step")
-	}
-	wantCheckoutWith := map[string]string{
-		"repository":          "${{ inputs.head_repo || github.repository }}",
-		"ref":                 "${{ inputs.head_sha || github.sha }}",
-		"persist-credentials": "false",
-	}
-	for name, want := range wantCheckoutWith {
-		if got := checkoutStep.With[name]; got != want {
-			t.Errorf("gate checkout with.%s = %q, want %q (every other mac-regression job pins the same head ref/repo and disables credential persistence; the gate job must not be the odd one out)", name, got, want)
-		}
-	}
-	if !hasFilter {
-		t.Fatal("gate job has no paths-filter step (id: filter)")
-	}
-	if !strings.Contains(filterStep.Uses, "dorny/paths-filter") {
-		t.Errorf("gate filter step uses = %q, want dorny/paths-filter (same tool review-formulas.yml uses)", filterStep.Uses)
-	}
-	// The filter's classification (docs-only or not) is pinned by
-	// TestMacRegressionGateClassifiesDocsOnlyDiffs.
 	if !hasDecide {
 		t.Fatal("gate job has no routing-decision step (id: gate)")
 	}
 
 	wantDecideEnv := map[string]string{
-		"EVENT_NAME":   "${{ github.event_name }}",
-		"SUITE_INPUT":  "${{ inputs.suite }}",
-		"PR_HEAD_REPO": "${{ github.event.pull_request.head.repo.full_name }}",
-		"PR_DRAFT":     "${{ github.event.pull_request.draft }}",
-		"NEEDS_LABEL":  "${{ contains(github.event.pull_request.labels.*.name, 'needs-mac') }}",
+		"EVENT_NAME":     "${{ github.event_name }}",
+		"SUITE_INPUT":    "${{ inputs.suite }}",
+		"PR_HEAD_REPO":   "${{ github.event.pull_request.head.repo.full_name }}",
+		"PR_DRAFT":       "${{ github.event.pull_request.draft }}",
+		"NEEDS_LABEL":    "${{ contains(github.event.pull_request.labels.*.name, 'needs-mac') }}",
+		"BASE_REF":       "${{ github.base_ref }}",
+		"DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
 	}
 	for name, want := range wantDecideEnv {
 		if got := decideStep.Env[name]; got != want {
@@ -511,6 +506,9 @@ func TestMacRegressionGateCentralizesTierRouting(t *testing.T) {
 		`"$PR_HEAD_REPO" != "${{ github.repository }}"`,
 		`"$PR_DRAFT" == "true"`,
 		`"$NEEDS_LABEL" == "true"`,
+		`"$BASE_REF" != "$DEFAULT_BRANCH"`,
+		`"$EVENT_NAME" == "merge_group"`,
+		`reason="merge_group: not a required check, no tier run"`,
 		`echo "run_smoke=$run_smoke"`,
 		`echo "run_full=$run_full"`,
 		`echo "run_review_formulas=$run_review_formulas"`,
@@ -680,7 +678,7 @@ func TestLintAndVetRunAsNogoInBazel(t *testing.T) {
 // rbe-west cannot run, allowing only the path-gated ones to skip.
 func TestCheckAndCIRequiredFanInTheGatingJobs(t *testing.T) {
 	wf := readCriticalPathWorkflow(t, "ci.yml")
-	gating := []string{"runner-policy", "changes", "credential-provider-windows", "pack-gate"}
+	gating := []string{"runner-policy", "changes", "credential-provider-windows", "pack-gate", "windows-lane", "windows-lane-test"}
 	for jobName, want := range map[string]struct {
 		name  string
 		needs []string
@@ -717,7 +715,8 @@ func TestCheckAndCIRequiredFanInTheGatingJobs(t *testing.T) {
 // TestCIWorkflowRunsNoBazelCoveredSuite: every build and test of this tree
 // runs under Bazel (bazel.yml's lanes, bazel-nightly.yml). ci.yml keeps
 // only the gating jobs rbe-west cannot run -- the Windows credential-provider
-// tests (no Windows workers) and the pack gate's live registry checks --
+// tests (no Windows workers), the Windows lane's cross-compiles and native
+// tests, and the pack gate's live registry checks --
 // plus routing and the two required fan-ins; advisory-probes.yml holds the
 // advisory live probes of upstream HEADs and their routing. A new job in
 // either needs a reason it cannot be a Bazel target.
@@ -727,6 +726,8 @@ func TestCIWorkflowRunsNoBazelCoveredSuite(t *testing.T) {
 			"runner-policy", "changes", // routing
 			"credential-provider-windows", // no Windows workers
 			"pack-gate",                   // live registry and pin provenance
+			"windows-lane",                // GOOS=windows/darwin cross-compiles; rbe-west builds Linux only
+			"windows-lane-test",           // no Windows workers
 			"check", "ci-required",        // required fan-ins
 		},
 		advisoryProbesWorkflowFile: {
@@ -755,9 +756,11 @@ func TestCIWorkflowRunsNoBazelCoveredSuite(t *testing.T) {
 			}
 		}
 	}
-	runner := readCriticalPathWorkflow(t, "ci.yml").Jobs["credential-provider-windows"].RunsOn
-	if runner != "${{ needs.runner-policy.outputs.runner_windows }}" {
-		t.Errorf("credential-provider-windows runs-on = %q, want runner_policy.py's Blacksmith Windows runner", runner)
+	ci := readCriticalPathWorkflow(t, "ci.yml")
+	for _, job := range []string{"credential-provider-windows", "windows-lane-test"} {
+		if runner := ci.Jobs[job].RunsOn; runner != "${{ needs.runner-policy.outputs.runner_windows }}" {
+			t.Errorf("%s runs-on = %q, want runner_policy.py's Blacksmith Windows runner", job, runner)
+		}
 	}
 }
 

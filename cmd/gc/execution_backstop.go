@@ -163,6 +163,10 @@ const (
 	// rather than drained.
 	executionHoldExecuting     = "executing"
 	executionHoldSnapshotError = "snapshot_error"
+	// executionHoldHeartbeat names a seat that called `gc runtime heartbeat`:
+	// its held_until is still in the future, so a silent pane is a declared
+	// long operation rather than a stalled claim.
+	executionHoldHeartbeat = "heartbeat"
 )
 
 // executionClaimNudgeLabel names the execution backstop in its log lines and
@@ -202,7 +206,7 @@ func nudgeStalledPoolExecution(
 	if sp == nil || cfg == nil || store == nil || snapshotPartial {
 		return // hot reconcile path: never panic on a half-built dependency
 	}
-	if sess, ok := store.(beads.SessionStore); ok && sess.Store == nil {
+	if beads.IsNilStore(store) {
 		return
 	}
 	runNudgeBackstop(sp, store, sessionBeads, nil, now, stdout, executionClaimNudgeLabel, poolExecutionBackstop{
@@ -337,9 +341,10 @@ func (p poolExecutionBackstop) governs(s beads.Bead) bool {
 
 // resolve reports an outstanding stall only when all of it holds: the session
 // holds exactly ONE in-progress claim under a current identity, and the runtime
-// says the session has been quiet for at least the grace window (quietHold). A
-// seat with execution evidence is held as executing instead whenever the
-// engine's next action would escalate it (escalatesNext); its nudges go out.
+// says the session has been quiet for at least the grace window (quietHold)
+// with no heartbeat hold in force (held_until). A seat with execution evidence
+// is held as executing instead whenever the engine's next action would
+// escalate it (escalatesNext); its nudges go out.
 //
 // Exactly one, because the pacing state names a single bead: a session juggling
 // several claims is demonstrably doing something, and picking one of them to
@@ -371,6 +376,15 @@ func (p poolExecutionBackstop) resolve(s beads.Bead, _ map[string]beads.Bead, se
 	if !started && (workStartedAtGen(s, claim) ||
 		executionLifecycleCandidate(claim, s) && p.executedSinceWake(s, claim.BeadID)) {
 		started = p.markStarted(&s, claim.BeadID)
+	}
+	// A seat that called `gc runtime heartbeat` declared a long silent
+	// operation, the same declaration that defers the reconciler's idle and
+	// max-age timers. Like every hold here it skips the tick and leaves the
+	// pacing state alone, so a hold that lapses with the seat still quiet
+	// resumes the escalation instead of restarting the grace window.
+	if sessionpkg.DecodeDisposition(s.Metadata).HeartbeatHeld(p.now) {
+		p.observeHold(p.store, &s, executionHoldHeartbeat, p.stdout)
+		return backstopTarget{}, backstopResolutionHold
 	}
 	if hold := p.quietHold(s, sessName); hold != "" {
 		p.observeHold(p.store, &s, hold, p.stdout)
@@ -514,14 +528,17 @@ func (p poolExecutionBackstop) state(s beads.Bead, target backstopTarget) (same 
 	return same, atoiOr0(s.Metadata[executionClaimNudgeCountKey]), parseRFC3339OrZero(s.Metadata[executionClaimNudgeAtKey])
 }
 
-// content is the agent's configured claim nudge. A seat whose stamp shows the
-// marker's claim started this incarnation gets the held-claim default when
-// none is configured (heldClaimNudgeFor: the started-rung text, which names
-// the claim and carries no --drain-ack, mc-ilr3b): its escalation is vetoed, so with nothing to
-// send it would wait at its prompt forever. A seat seen started on a pass whose stamp write failed gets no
-// default; escalatesNext holds it until the stamp lands. A started seat whose
-// template names no configured agent gets no default either, and is held as
-// executing, as in the stamp-failure case.
+// content is built-in claim text, never the agent's configured nudge. A seat
+// whose stamp shows the marker's claim started this incarnation gets the
+// held-claim text whatever its template configures (heldClaimNudgeFor: the
+// started-rung text, which names the claim and carries no --drain-ack,
+// mc-ilr3b): its escalation is vetoed, so with nothing to send it would wait at
+// its prompt forever. Any other seat gets the claim line, but only when its
+// template configures a nudge (claimNudgeFor): with none there is nothing to
+// send, and it escalates after the grace. A seat seen started on a pass whose
+// stamp write failed gets the unstarted case; escalatesNext holds it until the
+// stamp lands. A started seat whose template names no configured agent gets
+// no text, and is held as executing, as in the stamp-failure case.
 func (p poolExecutionBackstop) content(s beads.Bead) string {
 	if p.markedStarted(s, s.Metadata[executionClaimNudgeWorkKey]) {
 		return heldClaimNudgeFor(p.cfg, s, s.Metadata[executionClaimNudgeWorkKey])

@@ -292,6 +292,73 @@ func TestWorkLadderReleasesAnUnstartedClaim(t *testing.T) {
 	}
 }
 
+// gascity#8152. A one_shot agent's seat executes by running its process,
+// not by answering a prompt: process exit, crash recovery and idle_timeout
+// already own it, so the ladder must not govern it at all — same claim,
+// same quiet window as TestWorkLadderReleasesAnUnstartedClaim (which does
+// get nudged three times then released), but this seat's agent is
+// configured one_shot and must see none of it.
+func TestWorkLadderExcludesOneShotLifecycleSeat(t *testing.T) {
+	c := newLadderCity(t)
+	c.env.Cfg.Agents[0].Lifecycle = config.AgentLifecycleOneShot
+	id := c.claim("never started, one-shot script")
+	c.run(30*time.Minute, 30*time.Second, nil)
+	if len(c.nudgedAt) != 0 {
+		t.Fatalf("nudges at %v, want none: a one_shot seat is not the ladder's", c.nudgedAt)
+	}
+	b, _ := c.work.Get(id)
+	if b.Status != "in_progress" || b.Assignee != c.seat {
+		t.Fatalf("claim %q assignee %q, want untouched (still held by the seat)", b.Status, b.Assignee)
+	}
+	if rel := c.events(events.WorkReleased); len(rel) != 0 {
+		t.Fatalf("work.released = %+v, want none", rel)
+	}
+	if meta := c.row().Metadata[session.WorkLadderKey]; meta != "" {
+		t.Fatalf("work_ladder cell = %q, want unwritten: the row was never governed", meta)
+	}
+	if len(c.posted) != 0 {
+		t.Fatalf("posted %+v, want no recycles", c.posted)
+	}
+}
+
+// gascity#8152. A seat whose agent turns one_shot while its cell still
+// holds a pending release (a config change mid-release, or an older binary
+// that crashed after committing it) must not keep that release forever: the
+// hook would refuse the claim's start for good. The next pass drops it and
+// does nothing else — no nudge, no release, no recycle.
+func TestWorkLadderOneShotSeatDropsInheritedRelease(t *testing.T) {
+	c := newLadderCity(t)
+	id := c.claim("being released when the agent turned one_shot")
+	key := workladder.ClaimKey{Store: "city", Bead: id}
+	cell := workladder.Record{
+		V: 1, Gen: 7, Entries: []workladder.Entry{{Key: key, Kind: workladder.KindClaim, Rung: workladder.RungClaimed, Since: c.now, Attempts: 3, Last: c.now}},
+		Release: &workladder.ReleaseMark{Key: key, Gen: 7, At: c.now},
+	}
+	c.setRow(map[string]string{session.WorkLadderKey: workladder.EncodeLadder(cell)})
+	if !session.WorkLadderReleases(c.row().Metadata[session.WorkLadderKey], "", id) {
+		t.Fatal("the hook does not see the pending release")
+	}
+	c.env.Cfg.Agents[0].Lifecycle = config.AgentLifecycleOneShot
+	nudges, released, posted := len(c.nudgedAt), len(c.events(events.WorkReleased)), len(c.posted)
+	c.pass()
+	if session.WorkLadderReleases(c.row().Metadata[session.WorkLadderKey], "", id) {
+		t.Fatal("the pending release outlived the one_shot exclusion")
+	}
+	b, _ := c.work.Get(id)
+	if b.Status != "in_progress" || b.Assignee != c.seat {
+		t.Fatalf("claim %q assignee %q, want untouched (still held by the seat)", b.Status, b.Assignee)
+	}
+	if len(c.nudgedAt) != nudges {
+		t.Fatalf("nudges at %v, want none in the one_shot pass", c.nudgedAt)
+	}
+	if rel := c.events(events.WorkReleased); len(rel) != released {
+		t.Fatalf("work.released = %+v, want none in the one_shot pass", rel)
+	}
+	if len(c.posted) != posted {
+		t.Fatalf("posted %+v, want no recycles", c.posted)
+	}
+}
+
 // agentRaceStore is a session store whose first CAS on row runs agent first: the
 // agent's own write lands between the ladder's read and its CAS.
 type agentRaceStore struct {
@@ -699,15 +766,15 @@ func TestWorkLadderRecyclesAnUnclaimedTrigger(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.trigger = b.ID
-	c.env.Cfg.Agents[0].Nudge = "configured claim nudge"
+	c.env.Cfg.Agents[0].Nudge = idleClaimProcedureNudge
 	c.setRow(map[string]string{beadmeta.TriggerBeadIDMetadataKey: b.ID})
 	c.run(25*time.Minute, 30*time.Second, nil)
 	if len(c.nudgedAt) != 4 || len(c.posted) != 1 {
 		t.Fatalf("nudges %v, posted %+v; want three, then a recycle with the fourth", c.nudgedAt, c.posted)
 	}
 	for _, call := range c.sp.Calls {
-		if call.Method == "Nudge" && call.Message != "configured claim nudge" {
-			t.Fatalf("trigger nudge %q, want the configured one", call.Message)
+		if call.Method == "Nudge" && call.Message != defaultPoolClaimNudge {
+			t.Fatalf("trigger nudge %q, want the built-in claim line", call.Message)
 		}
 	}
 	// The never-claimed trigger is escalated once, with the second nudge
@@ -1031,7 +1098,7 @@ func TestWorkLadderSeeds(t *testing.T) {
 // The started text is built in: a configured nudge never replaces it.
 func TestWorkLadderStartedTextIsBuiltIn(t *testing.T) {
 	c := newLadderCity(t)
-	c.env.Cfg.Agents[0].Nudge = "configured: gc hook --claim --drain-ack --json"
+	c.env.Cfg.Agents[0].Nudge = idleClaimProcedureNudge
 	id := c.claim("started")
 	c.setRow(map[string]string{beadmeta.CurrentClaimBeadIDMetadataKey: id})
 	c.run(5*time.Minute, 30*time.Second, nil)
@@ -1042,6 +1109,46 @@ func TestWorkLadderStartedTextIsBuiltIn(t *testing.T) {
 	}
 	if len(c.nudgedAt) == 0 {
 		t.Fatal("no nudge")
+	}
+}
+
+// An unstarted claim's nudge is the built-in claim line, whatever the
+// agent's configured nudge says: that is startup text, which can be a work
+// procedure that never tells the seat to claim (issue #9196).
+func TestWorkLadderClaimedTextIsBuiltIn(t *testing.T) {
+	c := newLadderCity(t)
+	c.env.Cfg.Agents[0].Nudge = idleClaimProcedureNudge
+	c.claim("unstarted")
+	c.run(5*time.Minute, 30*time.Second, nil)
+	for _, call := range c.sp.Calls {
+		if call.Method == "Nudge" && call.Message != ladderClaimedNudge {
+			t.Fatalf("unstarted claim nudge %q, want the built-in claim line", call.Message)
+		}
+	}
+	if len(c.nudgedAt) == 0 {
+		t.Fatal("no nudge")
+	}
+}
+
+// Every ladder nudge's text is built in, chosen by its kind and rung alone:
+// a configured nudge never stands in for it (issue #9196).
+func TestLadderNudgeTextIsBuiltIn(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		n    workladder.Nudge
+		want string
+	}{
+		{"trigger", workladder.Nudge{Key: workladder.ClaimKey{Bead: "b-1"}, Kind: workladder.KindTrigger, Rung: workladder.RungAssigned}, defaultPoolClaimNudge},
+		{"continuation", workladder.Nudge{Key: workladder.ClaimKey{Bead: "b-1"}, Kind: workladder.KindContinuation, Rung: workladder.RungAssigned}, ladderClaimedNudge},
+		{"claim, claimed", workladder.Nudge{Key: workladder.ClaimKey{Bead: "b-1"}, Kind: workladder.KindClaim, Rung: workladder.RungClaimed}, ladderClaimedNudge},
+		{"claim, started", workladder.Nudge{Key: workladder.ClaimKey{Bead: "b-1"}, Kind: workladder.KindClaim, Rung: workladder.RungStarted}, fmt.Sprintf(ladderStartedNudge, "b-1")},
+		{"claim, escalated", workladder.Nudge{Key: workladder.ClaimKey{Bead: "b-1"}, Kind: workladder.KindClaim, Rung: workladder.RungEscalated}, fmt.Sprintf(ladderStartedNudge, "b-1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ladderNudgeText(tc.n); got != tc.want {
+				t.Fatalf("ladderNudgeText = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -1938,7 +2045,7 @@ func collapsedSingletonCfg() *config.City {
 		Workspace: config.Workspace{Name: "test-city"},
 		Agents: []config.Agent{{
 			Name: "poller", StartCommand: "true", MaxActiveSessions: intPtr(1), ScaleCheck: "printf 1",
-			Nudge: "configured claim nudge",
+			Nudge: idleClaimProcedureNudge,
 		}},
 		NamedSessions: []config.NamedSession{{Template: "poller", Mode: "on_demand"}},
 	}
@@ -2074,8 +2181,8 @@ func TestWorkLadderNudgesACollapsedSingletonSeat(t *testing.T) {
 		t.Fatalf("Nudge calls on collapsed seat %q = 0, want the ladder to nudge its unclaimed trigger", name)
 	}
 	for _, call := range sp.Calls {
-		if call.Method == "Nudge" && call.Message != "configured claim nudge" {
-			t.Fatalf("nudge %q, want the configured claim nudge", call.Message)
+		if call.Method == "Nudge" && call.Message != defaultPoolClaimNudge {
+			t.Fatalf("nudge %q, want the built-in claim line", call.Message)
 		}
 	}
 }

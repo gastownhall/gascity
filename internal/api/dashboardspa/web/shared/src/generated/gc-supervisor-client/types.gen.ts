@@ -126,6 +126,7 @@ export type AgentPatch = {
     ResumeCommand: string | null;
     Rig: string;
     ScaleCheck: string | null;
+    ScaleCheckAuthoritative: boolean | null;
     Scope: string | null;
     Session: string | null;
     SessionLive: Array<string> | null;
@@ -564,6 +565,33 @@ export type BoundEventPayload = {
     session_id: string;
 };
 
+export type BreakerStateChangedPayload = {
+    /**
+     * Open-state backoff chosen for this episode, in milliseconds.
+     */
+    backoff_ms?: number;
+    /**
+     * Consecutive transport-failure count at the change.
+     */
+    failures?: number;
+    /**
+     * Breaker state before the transition.
+     */
+    from: string;
+    /**
+     * Operation class, e.g. bd or session-start.
+     */
+    op_class: string;
+    /**
+     * Breaker scope: a store scope root path, or an endpoint key.
+     */
+    scope: string;
+    /**
+     * Breaker state after the transition.
+     */
+    to: string;
+};
+
 export type CityCreateRequest = {
     /**
      * Optional bootstrap profile.
@@ -780,6 +808,21 @@ export type ControlStalledPayload = {
     order_name?: string;
     root_bead_id?: string;
     store_path?: string;
+};
+
+export type ControllerTickCompletedPayload = {
+    /**
+     * Wall-clock duration of the completed tick, in milliseconds.
+     */
+    duration_ms: number;
+    /**
+     * Tick trigger phase: patrol, poke, control-dispatcher, etc.
+     */
+    phase: string;
+    /**
+     * True when the tick's duration reached the slow-tick threshold (a multiple of the configured patrol interval).
+     */
+    threshold_breach?: boolean;
 };
 
 export type ConversationFact = {
@@ -1327,6 +1370,25 @@ export type Dep = {
     type: string;
 };
 
+export type DoctorAlertPayload = {
+    /**
+     * Name of the doctor check that went red.
+     */
+    check: string;
+    /**
+     * City name the check evaluated, when scoped to a city.
+     */
+    city?: string;
+    /**
+     * Human-readable description of the red condition.
+     */
+    detail: string;
+    /**
+     * Optional subject identifier (scope, path) the alert concerns.
+     */
+    subject?: string;
+};
+
 export type ErrorDetail = {
     /**
      * Where the error occurred, e.g. 'body.items[3].tags' or 'path.thing-id'
@@ -1399,7 +1461,7 @@ export type EventEmitRequest = {
     type: string;
 };
 
-export type EventPayload = AdapterEventPayload | AgentClaimsPayload | BackendCredentialResolvedPayload | BeadClaimFailedPayload | BeadClaimLoopHeldPayload | BeadClaimRejectedPayload | BeadClaimReleasedPayload | BeadDeadAssigneeReopenedPayload | BeadEventPayload | BeadWorktreeReapSkippedPayload | BeadWorktreeReapedPayload | BlockedRecomputedPayload | BoundEventPayload | CityCreateSucceededPayload | CityLifecyclePayload | CityUnregisterSucceededPayload | ConditionalWritesDegradedPayload | ControlCheckUnlaunchablePayload | ControlDispatcherScopeGapPayload | ControlRootSettleFailedPayload | ControlStalledPayload | ExecutionClaimWindowExpiredPayload | ExecutionStepStalledPayload | FactRecordedPayload | GroupCreatedEventPayload | HookClaimReclaimedStalePayload | InboundEventPayload | MailEventPayload | MoleculeResolvedPayload | NoPayload | OpChangedPayload | OpsRecordingDegradedPayload | OrderInapplicablePayload | OrderSkippedPayload | OrderSuppressedPayload | OutboundChannelMismatchPayload | OutboundEventPayload | ProjectIdentityStampedPayload | Record | RequestAcceptedPayload | RequestFailedPayload | RigCreateSucceededPayload | RigProvisionProgressPayload | RotatedPayload | SessionConfigDriftDeferredPayload | SessionCreateSucceededPayload | SessionDemandClaimDivergencePayload | SessionDrainAckedWithAssignedWorkPayload | SessionLifecyclePayload | SessionMessageSucceededPayload | SessionPendingClearedPayload | SessionPendingPayload | SessionPoolSlotRetiredAtDrainDeadlinePayload | SessionProgramStatusShadowPayload | SessionResetStalledPayload | SessionStrandedClaimsPayload | SessionStrandedPayload | SessionSubmitSucceededPayload | SessionUnknownStatePayload | SessionWakeRefusedPayload | StorageBindingOutcomePayload | StorageRigPayload | StoreDiskCriticalPayload | StoreDiskWarnPayload | StoreMaintenanceDonePayload | StoreMaintenanceFailedPayload | SupervisorFsPressureSkippedTickPayload | SupervisorRequestPayload | SupervisorShutdownPayload | SupervisorStartedPayload | UnboundEventPayload | WebhookReceivedPayload | WebhookRejectedPayload | WorkLadderPayload | WorkRateLimitedPayload | WorkerOperationEventPayload;
+export type EventPayload = AdapterEventPayload | AgentClaimsPayload | BackendCredentialResolvedPayload | BeadClaimFailedPayload | BeadClaimLoopHeldPayload | BeadClaimRejectedPayload | BeadClaimReleasedPayload | BeadDeadAssigneeReopenedPayload | BeadEventPayload | BeadWorktreeReapSkippedPayload | BeadWorktreeReapedPayload | BlockedRecomputedPayload | BoundEventPayload | BreakerStateChangedPayload | CityCreateSucceededPayload | CityLifecyclePayload | CityUnregisterSucceededPayload | ConditionalWritesDegradedPayload | ControlCheckUnlaunchablePayload | ControlDispatcherScopeGapPayload | ControlRootSettleFailedPayload | ControlStalledPayload | ControllerTickCompletedPayload | DoctorAlertPayload | ExecutionClaimWindowExpiredPayload | ExecutionStepStalledPayload | FactRecordedPayload | GroupCreatedEventPayload | HookClaimReclaimedStalePayload | InboundEventPayload | MailEventPayload | MoleculeResolvedPayload | NoPayload | OpChangedPayload | OpsRecordingDegradedPayload | OrderInapplicablePayload | OrderSkippedPayload | OrderSuppressedPayload | OutboundChannelMismatchPayload | OutboundEventPayload | ProjectIdentityStampedPayload | Record | RequestAcceptedPayload | RequestFailedPayload | RigCreateSucceededPayload | RigProvisionProgressPayload | RotatedPayload | SessionClosedPayload | SessionConfigDriftDeferredPayload | SessionCreateSucceededPayload | SessionCreatedPayload | SessionDemandClaimDivergencePayload | SessionDrainAckedWithAssignedWorkPayload | SessionLifecyclePayload | SessionMessageSucceededPayload | SessionPendingClearedPayload | SessionPendingPayload | SessionPoolSlotRetiredAtDrainDeadlinePayload | SessionProgramStatusShadowPayload | SessionResetStalledPayload | SessionStrandedClaimsPayload | SessionStrandedPayload | SessionSubmitSucceededPayload | SessionUnknownStatePayload | SessionWakeRefusedPayload | StorageBindingOutcomePayload | StorageRigPayload | StoreDegradedPayload | StoreDiskCriticalPayload | StoreDiskWarnPayload | StoreMaintenanceDonePayload | StoreMaintenanceFailedPayload | StoreProbeFailedPayload | StoreRecoveredPayload | SupervisorFsPressureSkippedTickPayload | SupervisorRequestPayload | SupervisorShutdownPayload | SupervisorStartedPayload | UnboundEventPayload | WebhookReceivedPayload | WebhookRejectedPayload | WorkLadderPayload | WorkRateLimitedPayload | WorkerOperationEventPayload;
 
 export type EventRotateAnchor = {
     /**
@@ -2232,6 +2294,10 @@ export type ListBodySessionBindingRecord = {
 };
 
 export type ListBodySessionResponse = {
+    /**
+     * Errors from the active-work lookup that fills each session's active_bead, each naming its rig: the read that failed (timed out, canceled, errored or returned a partial result), the store whose cache was still refreshing its dirty rows when the lookup's time budget ran out, or the store left unread because earlier reads had spent that budget. Every session is still listed; partial and partial_errors report gaps in the list itself. A session whose active bead needed a store read at or after the failure carries none, since that store went unread.
+     */
+    active_work_errors?: Array<string> | null;
     /**
      * The list of items.
      */
@@ -3833,6 +3899,33 @@ export type SessionBindingRecord = {
     Status: BindingStatus;
 };
 
+export type SessionClosedPayload = {
+    /**
+     * The concrete agent identity the session ran as. Empty when the session records none.
+     */
+    agent_name?: string;
+    /**
+     * Session alias, when set.
+     */
+    alias?: string;
+    /**
+     * The close reason the session bead records (its close_reason), when it records one.
+     */
+    reason?: string;
+    /**
+     * Session bead ID.
+     */
+    session_id: string;
+    /**
+     * Session template, when known.
+     */
+    template?: string;
+    /**
+     * Session title.
+     */
+    title?: string;
+};
+
 export type SessionCommandStatusBody = {
     /**
      * The key the request was recorded under: the client's Idempotency-Key, or one the server minted when the request carried none. Retry with it to get this request's outcome instead of acting again.
@@ -3943,6 +4036,29 @@ export type SessionCreateSucceededPayload = {
      * Full session state as returned by GET /session/{id}. For session.create, this result is emitted only after the session has left creating and can accept normal metadata and lifecycle commands.
      */
     session: SessionResponse;
+};
+
+export type SessionCreatedPayload = {
+    /**
+     * The concrete agent identity the session runs as: the agent's qualified name or a pool slot such as rig/worker-1. Empty when the session records none.
+     */
+    agent_name?: string;
+    /**
+     * Session alias, when set.
+     */
+    alias?: string;
+    /**
+     * Session bead ID.
+     */
+    session_id: string;
+    /**
+     * Session template, when known.
+     */
+    template?: string;
+    /**
+     * Session title.
+     */
+    title?: string;
 };
 
 export type SessionDemandClaimDivergencePayload = {
@@ -6358,10 +6474,20 @@ export type StatusWorkCounts = {
 export type StorageBindingOutcomePayload = {
     binding: string;
     database: string;
+    held_different?: Array<string> | null;
+    held_different_count?: number;
     invariant: string;
     lost_cross_edges?: Array<string> | null;
     outcome: string;
+    presumed_reused?: Array<string> | null;
+    presumed_reused_count?: number;
     proven_beads: number;
+    recheck?: boolean;
+    retained?: Array<string> | null;
+    retained_count?: number;
+    serving?: boolean;
+    stranded?: Array<string> | null;
+    stranded_count?: number;
 };
 
 export type StorageRigPayload = {
@@ -6372,6 +6498,25 @@ export type StorageRigPayload = {
     gates?: number;
     outcome: string;
     rig: string;
+};
+
+export type StoreDegradedPayload = {
+    /**
+     * Degradation class: transport, backend, or write-rejection.
+     */
+    class: string;
+    /**
+     * Consecutive failed probe cycles at the trip.
+     */
+    consecutive_fails?: number;
+    /**
+     * Human-readable cause from the failing probe.
+     */
+    reason?: string;
+    /**
+     * Canonical scope root path whose store degraded.
+     */
+    scope: string;
 };
 
 export type StoreDiskCriticalPayload = {
@@ -6399,6 +6544,32 @@ export type StoreMaintenanceFailedPayload = {
     error_msg: string;
     snapshot_path?: string;
     stage: string;
+};
+
+export type StoreProbeFailedPayload = {
+    /**
+     * Which probe failed: routed (probe A) or backend (probe B).
+     */
+    probe: string;
+    /**
+     * Human-readable cause from the failing probe.
+     */
+    reason?: string;
+    /**
+     * Canonical scope root path of the failing probe.
+     */
+    scope: string;
+};
+
+export type StoreRecoveredPayload = {
+    /**
+     * Degradation class that recovered, if known.
+     */
+    class?: string;
+    /**
+     * Canonical scope root path whose store recovered.
+     */
+    scope: string;
 };
 
 export type StrandedClaim = {
@@ -6653,6 +6824,8 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeBeadsBlockedRecomputed) | ({
     type: 'beads.conditional_writes.degraded';
 } & TypedEventStreamEnvelopeBeadsConditionalWritesDegraded) | ({
+    type: 'breaker.state_changed';
+} & TypedEventStreamEnvelopeBreakerStateChanged) | ({
     type: 'city.created';
 } & TypedEventStreamEnvelopeCityCreated) | ({
     type: 'city.resumed';
@@ -6673,10 +6846,14 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeControllerStarted) | ({
     type: 'controller.stopped';
 } & TypedEventStreamEnvelopeControllerStopped) | ({
+    type: 'controller.tick_completed';
+} & TypedEventStreamEnvelopeControllerTickCompleted) | ({
     type: 'convoy.closed';
 } & TypedEventStreamEnvelopeConvoyClosed) | ({
     type: 'convoy.created';
 } & TypedEventStreamEnvelopeConvoyCreated) | ({
+    type: 'doctor.alert';
+} & TypedEventStreamEnvelopeDoctorAlert) | ({
     type: 'emergency.acked';
 } & TypedEventStreamEnvelopeEmergencyAcked) | ({
     type: 'emergency.signaled';
@@ -6779,6 +6956,8 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeRequestResultSessionSubmit) | ({
     type: 'rig.provision.progress';
 } & TypedEventStreamEnvelopeRigProvisionProgress) | ({
+    type: 'session.closed';
+} & TypedEventStreamEnvelopeSessionClosed) | ({
     type: 'session.cold_start_timeout';
 } & TypedEventStreamEnvelopeSessionColdStartTimeout) | ({
     type: 'session.config_drift_deferred';
@@ -6787,6 +6966,8 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeSessionConversationReset) | ({
     type: 'session.crashed';
 } & TypedEventStreamEnvelopeSessionCrashed) | ({
+    type: 'session.created';
+} & TypedEventStreamEnvelopeSessionCreated) | ({
     type: 'session.demand_claim_divergence';
 } & TypedEventStreamEnvelopeSessionDemandClaimDivergence) | ({
     type: 'session.drain_acked_with_assigned_work';
@@ -6839,6 +7020,8 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeStorageBindingGenesis) | ({
     type: 'storage.binding.not_configured';
 } & TypedEventStreamEnvelopeStorageBindingNotConfigured) | ({
+    type: 'storage.binding.stranded';
+} & TypedEventStreamEnvelopeStorageBindingStranded) | ({
     type: 'storage.binding.uncheckable';
 } & TypedEventStreamEnvelopeStorageBindingUncheckable) | ({
     type: 'storage.binding.unconverged';
@@ -6847,6 +7030,12 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeStorageRigImport) | ({
     type: 'storage.rig_residue';
 } & TypedEventStreamEnvelopeStorageRigResidue) | ({
+    type: 'store.degraded';
+} & TypedEventStreamEnvelopeStoreDegraded) | ({
+    type: 'store.probe_failed';
+} & TypedEventStreamEnvelopeStoreProbeFailed) | ({
+    type: 'store.recovered';
+} & TypedEventStreamEnvelopeStoreRecovered) | ({
     type: 'supervisor.fs_pressure.skipped_tick';
 } & TypedEventStreamEnvelopeSupervisorFsPressureSkippedTick) | ({
     type: 'supervisor.request';
@@ -7169,6 +7358,24 @@ export type TypedEventStreamEnvelopeBeadsConditionalWritesDegraded = {
 };
 
 /**
+ * TypedEventStreamEnvelope breaker.state_changed
+ */
+export type TypedEventStreamEnvelopeBreakerStateChanged = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: BreakerStateChangedPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'breaker.state_changed';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
  * TypedEventStreamEnvelope city.created
  */
 export type TypedEventStreamEnvelopeCityCreated = {
@@ -7349,6 +7556,24 @@ export type TypedEventStreamEnvelopeControllerStopped = {
 };
 
 /**
+ * TypedEventStreamEnvelope controller.tick_completed
+ */
+export type TypedEventStreamEnvelopeControllerTickCompleted = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: ControllerTickCompletedPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'controller.tick_completed';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
  * TypedEventStreamEnvelope convoy.closed
  */
 export type TypedEventStreamEnvelopeConvoyClosed = {
@@ -7399,6 +7624,24 @@ export type TypedEventStreamEnvelopeCustom = {
     subject?: string;
     ts: string;
     type: string;
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedEventStreamEnvelope doctor.alert
+ */
+export type TypedEventStreamEnvelopeDoctorAlert = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: DoctorAlertPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'doctor.alert';
     workflow?: WorkflowEventProjection;
 };
 
@@ -8321,6 +8564,24 @@ export type TypedEventStreamEnvelopeRigProvisionProgress = {
 };
 
 /**
+ * TypedEventStreamEnvelope session.closed
+ */
+export type TypedEventStreamEnvelopeSessionClosed = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: SessionClosedPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'session.closed';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
  * TypedEventStreamEnvelope session.cold_start_timeout
  */
 export type TypedEventStreamEnvelopeSessionColdStartTimeout = {
@@ -8389,6 +8650,24 @@ export type TypedEventStreamEnvelopeSessionCrashed = {
     subject?: string;
     ts: string;
     type: 'session.crashed';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedEventStreamEnvelope session.created
+ */
+export type TypedEventStreamEnvelopeSessionCreated = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: SessionCreatedPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'session.created';
     workflow?: WorkflowEventProjection;
 };
 
@@ -8861,6 +9140,24 @@ export type TypedEventStreamEnvelopeStorageBindingNotConfigured = {
 };
 
 /**
+ * TypedEventStreamEnvelope storage.binding.stranded
+ */
+export type TypedEventStreamEnvelopeStorageBindingStranded = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: StorageBindingOutcomePayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'storage.binding.stranded';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
  * TypedEventStreamEnvelope storage.binding.uncheckable
  */
 export type TypedEventStreamEnvelopeStorageBindingUncheckable = {
@@ -8929,6 +9226,60 @@ export type TypedEventStreamEnvelopeStorageRigResidue = {
     subject?: string;
     ts: string;
     type: 'storage.rig_residue';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedEventStreamEnvelope store.degraded
+ */
+export type TypedEventStreamEnvelopeStoreDegraded = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: StoreDegradedPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'store.degraded';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedEventStreamEnvelope store.probe_failed
+ */
+export type TypedEventStreamEnvelopeStoreProbeFailed = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: StoreProbeFailedPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'store.probe_failed';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedEventStreamEnvelope store.recovered
+ */
+export type TypedEventStreamEnvelopeStoreRecovered = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: StoreRecoveredPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'store.recovered';
     workflow?: WorkflowEventProjection;
 };
 
@@ -9240,6 +9591,8 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeBeadsBlockedRecomputed) | ({
     type: 'beads.conditional_writes.degraded';
 } & TypedTaggedEventStreamEnvelopeBeadsConditionalWritesDegraded) | ({
+    type: 'breaker.state_changed';
+} & TypedTaggedEventStreamEnvelopeBreakerStateChanged) | ({
     type: 'city.created';
 } & TypedTaggedEventStreamEnvelopeCityCreated) | ({
     type: 'city.resumed';
@@ -9260,10 +9613,14 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeControllerStarted) | ({
     type: 'controller.stopped';
 } & TypedTaggedEventStreamEnvelopeControllerStopped) | ({
+    type: 'controller.tick_completed';
+} & TypedTaggedEventStreamEnvelopeControllerTickCompleted) | ({
     type: 'convoy.closed';
 } & TypedTaggedEventStreamEnvelopeConvoyClosed) | ({
     type: 'convoy.created';
 } & TypedTaggedEventStreamEnvelopeConvoyCreated) | ({
+    type: 'doctor.alert';
+} & TypedTaggedEventStreamEnvelopeDoctorAlert) | ({
     type: 'emergency.acked';
 } & TypedTaggedEventStreamEnvelopeEmergencyAcked) | ({
     type: 'emergency.signaled';
@@ -9366,6 +9723,8 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeRequestResultSessionSubmit) | ({
     type: 'rig.provision.progress';
 } & TypedTaggedEventStreamEnvelopeRigProvisionProgress) | ({
+    type: 'session.closed';
+} & TypedTaggedEventStreamEnvelopeSessionClosed) | ({
     type: 'session.cold_start_timeout';
 } & TypedTaggedEventStreamEnvelopeSessionColdStartTimeout) | ({
     type: 'session.config_drift_deferred';
@@ -9374,6 +9733,8 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeSessionConversationReset) | ({
     type: 'session.crashed';
 } & TypedTaggedEventStreamEnvelopeSessionCrashed) | ({
+    type: 'session.created';
+} & TypedTaggedEventStreamEnvelopeSessionCreated) | ({
     type: 'session.demand_claim_divergence';
 } & TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence) | ({
     type: 'session.drain_acked_with_assigned_work';
@@ -9426,6 +9787,8 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeStorageBindingGenesis) | ({
     type: 'storage.binding.not_configured';
 } & TypedTaggedEventStreamEnvelopeStorageBindingNotConfigured) | ({
+    type: 'storage.binding.stranded';
+} & TypedTaggedEventStreamEnvelopeStorageBindingStranded) | ({
     type: 'storage.binding.uncheckable';
 } & TypedTaggedEventStreamEnvelopeStorageBindingUncheckable) | ({
     type: 'storage.binding.unconverged';
@@ -9434,6 +9797,12 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeStorageRigImport) | ({
     type: 'storage.rig_residue';
 } & TypedTaggedEventStreamEnvelopeStorageRigResidue) | ({
+    type: 'store.degraded';
+} & TypedTaggedEventStreamEnvelopeStoreDegraded) | ({
+    type: 'store.probe_failed';
+} & TypedTaggedEventStreamEnvelopeStoreProbeFailed) | ({
+    type: 'store.recovered';
+} & TypedTaggedEventStreamEnvelopeStoreRecovered) | ({
     type: 'supervisor.fs_pressure.skipped_tick';
 } & TypedTaggedEventStreamEnvelopeSupervisorFsPressureSkippedTick) | ({
     type: 'supervisor.request';
@@ -9772,6 +10141,25 @@ export type TypedTaggedEventStreamEnvelopeBeadsConditionalWritesDegraded = {
 };
 
 /**
+ * TypedTaggedEventStreamEnvelope breaker.state_changed
+ */
+export type TypedTaggedEventStreamEnvelopeBreakerStateChanged = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: BreakerStateChangedPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'breaker.state_changed';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
  * TypedTaggedEventStreamEnvelope city.created
  */
 export type TypedTaggedEventStreamEnvelopeCityCreated = {
@@ -9962,6 +10350,25 @@ export type TypedTaggedEventStreamEnvelopeControllerStopped = {
 };
 
 /**
+ * TypedTaggedEventStreamEnvelope controller.tick_completed
+ */
+export type TypedTaggedEventStreamEnvelopeControllerTickCompleted = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: ControllerTickCompletedPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'controller.tick_completed';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
  * TypedTaggedEventStreamEnvelope convoy.closed
  */
 export type TypedTaggedEventStreamEnvelopeConvoyClosed = {
@@ -10015,6 +10422,25 @@ export type TypedTaggedEventStreamEnvelopeCustom = {
     subject?: string;
     ts: string;
     type: string;
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedTaggedEventStreamEnvelope doctor.alert
+ */
+export type TypedTaggedEventStreamEnvelopeDoctorAlert = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: DoctorAlertPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'doctor.alert';
     workflow?: WorkflowEventProjection;
 };
 
@@ -10988,6 +11414,25 @@ export type TypedTaggedEventStreamEnvelopeRigProvisionProgress = {
 };
 
 /**
+ * TypedTaggedEventStreamEnvelope session.closed
+ */
+export type TypedTaggedEventStreamEnvelopeSessionClosed = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: SessionClosedPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'session.closed';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
  * TypedTaggedEventStreamEnvelope session.cold_start_timeout
  */
 export type TypedTaggedEventStreamEnvelopeSessionColdStartTimeout = {
@@ -11060,6 +11505,25 @@ export type TypedTaggedEventStreamEnvelopeSessionCrashed = {
     subject?: string;
     ts: string;
     type: 'session.crashed';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedTaggedEventStreamEnvelope session.created
+ */
+export type TypedTaggedEventStreamEnvelopeSessionCreated = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: SessionCreatedPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'session.created';
     workflow?: WorkflowEventProjection;
 };
 
@@ -11558,6 +12022,25 @@ export type TypedTaggedEventStreamEnvelopeStorageBindingNotConfigured = {
 };
 
 /**
+ * TypedTaggedEventStreamEnvelope storage.binding.stranded
+ */
+export type TypedTaggedEventStreamEnvelopeStorageBindingStranded = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: StorageBindingOutcomePayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'storage.binding.stranded';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
  * TypedTaggedEventStreamEnvelope storage.binding.uncheckable
  */
 export type TypedTaggedEventStreamEnvelopeStorageBindingUncheckable = {
@@ -11630,6 +12113,63 @@ export type TypedTaggedEventStreamEnvelopeStorageRigResidue = {
     subject?: string;
     ts: string;
     type: 'storage.rig_residue';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedTaggedEventStreamEnvelope store.degraded
+ */
+export type TypedTaggedEventStreamEnvelopeStoreDegraded = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: StoreDegradedPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'store.degraded';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedTaggedEventStreamEnvelope store.probe_failed
+ */
+export type TypedTaggedEventStreamEnvelopeStoreProbeFailed = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: StoreProbeFailedPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'store.probe_failed';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedTaggedEventStreamEnvelope store.recovered
+ */
+export type TypedTaggedEventStreamEnvelopeStoreRecovered = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: StoreRecoveredPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'store.recovered';
     workflow?: WorkflowEventProjection;
 };
 

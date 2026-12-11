@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -102,24 +103,16 @@ func workspacePinnedBdBinary(cityPath string) (string, error) {
 	if pinned != "" {
 		return pinned, nil
 	}
-	// This re-stats and re-parses the city.toml that
-	// workspacePinnedBdBinaryOptional already read, solely to re-answer whether
-	// workspace.env configured a PATH at all. The duplicate is deliberate: it
-	// keeps the optional resolver's contract to a single answer ("which bd is
-	// pinned") rather than returning an intermediate signal that exists only
-	// for this one strict caller. Both loads use the no-refresh loader, which
-	// omits the managed-provider-shim rewrite the full loader performs, so what
-	// repeats here is a parse and not a side effect.
-	if _, err := os.Stat(filepath.Join(cityPath, "city.toml")); errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	} else if err != nil {
-		return "", err
-	}
-	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+	// Re-ask the memoized root-file table, solely to re-answer whether
+	// workspace.env configured a PATH at all. The optional resolver's contract
+	// stays a single answer ("which bd is pinned") rather than returning an
+	// intermediate signal that exists only for this one strict caller. The
+	// second lookup is a stat plus a map clone, not a re-parse.
+	table, err := workspaceEnvTable(cityPath)
 	if err != nil {
 		return "", err
 	}
-	if _, configured := cfg.Workspace.Env["PATH"]; configured {
+	if _, configured := expandEnvMap(table)["PATH"]; configured {
 		return "", fmt.Errorf("workspace.env PATH is configured but contains no executable bd at an absolute path")
 	}
 	return "", nil
@@ -153,16 +146,17 @@ func workspacePinnedBdBinaryOptional(cityPath string) (string, error) {
 	} else if err != nil {
 		return "", err
 	}
-	// Resolving an executable is an environment-only operation. Use the
-	// no-refresh loader here: the full loader rewrites the generated managed
-	// provider shim as a config-load side effect, which can race an in-flight
-	// lifecycle operation and replace a caller's already-selected provider
-	// entrypoint.
-	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+	// Resolving an executable is an environment-only operation, and
+	// [workspace.env] lives in the root city.toml alone. Read that table
+	// directly: a composed load resolves imports and packs, takes the repo-cache
+	// lock, and would queue every bd call behind a `gc import install` clone
+	// (#7170). The table is memoized raw; expansion reads the process
+	// environment and so runs on every call.
+	table, err := workspaceEnvTable(cityPath)
 	if err != nil {
 		return "", err
 	}
-	env := expandEnvMap(cfg.Workspace.Env)
+	env := expandEnvMap(table)
 	if raw := strings.TrimSpace(env["BD_BIN"]); raw != "" {
 		if !filepath.IsAbs(raw) {
 			return "", fmt.Errorf("workspace.env BD_BIN must be an absolute executable path")
@@ -238,8 +232,10 @@ var errBdNotOnPath = errors.New("bd not found in PATH")
 
 // resolveBdBinaryForScope resolves the bd executable a scope's commands run.
 // The city scope and rigs that inherit its backend use the workspace pin so
-// every command speaks the same schema as the managed runtime. A rig that
-// explicitly overrides the city backend keeps the ambient lookup unless it
+// every command speaks the same schema as the managed runtime. A rig whose
+// metadata names the dolt backend but whose endpoint is inherited from the
+// city is served by the city's managed Dolt and so inherits the pin too. A rig
+// that explicitly overrides the city backend keeps the ambient lookup unless it
 // carries a complete storage binding of its own. An ambient miss is
 // errBdNotOnPath so callers can phrase their own remediation; a configured
 // but unresolvable pin is returned verbatim rather than masked as a missing
@@ -249,7 +245,8 @@ func resolveBdBinaryForScope(cityPath, scopeRoot string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	usesCityBackend := samePath(cityPath, scopeRoot) || !scopeOverridesCityBackend(cityPath, scopeRoot)
+	usesCityBackend := samePath(cityPath, scopeRoot) || !scopeOverridesCityBackend(cityPath, scopeRoot) ||
+		scopeInheritsCityDoltEndpoint(cityPath, scopeRoot)
 	if bound || usesCityBackend {
 		pinned, err := workspacePinnedBdBinary(cityPath)
 		if err != nil {
@@ -556,6 +553,108 @@ func canonicalScopeDoltTarget(cityPath, scopeRoot string) (contract.DoltConnecti
 		return contract.DoltConnectionTarget{}, true, err
 	}
 	return target, true, nil
+}
+
+// k8sSessionStoreIdentityEnv projects the canonical identity for one session's
+// selected store scope. It is called with the scope-specific backend env, never
+// from controller process env, so a rig worker cannot inherit the HQ identity.
+func k8sSessionStoreIdentityEnv(cityPath, scopeRoot string, cfg *config.City, backendEnv map[string]string) (map[string]string, error) {
+	scopeRoot = filepath.Clean(scopeRoot)
+	identity := map[string]string{
+		"GC_BEADS_PROJECT_ID": "",
+		"GC_BEADS_PREFIX":     "",
+		"GC_DOLT_DATABASE":    "",
+		"GC_STORE_ROOT":       scopeRoot,
+		"GC_STORE_SCOPE":      "rig",
+		"GC_BEADS_SCOPE_ROOT": scopeRoot,
+	}
+	if samePath(cityPath, scopeRoot) {
+		identity["GC_STORE_SCOPE"] = "city"
+	}
+
+	host := strings.TrimSpace(backendEnv["GC_DOLT_HOST"])
+	port := strings.TrimSpace(backendEnv["GC_DOLT_PORT"])
+	if host == "" {
+		host = strings.TrimSpace(backendEnv["BEADS_DOLT_SERVER_HOST"])
+	}
+	if port == "" {
+		port = strings.TrimSpace(backendEnv["BEADS_DOLT_SERVER_PORT"])
+	}
+	// A withheld managed-local target has no endpoint here but still projects a
+	// hosted endpoint into the pod, so it needs the same store identity.
+	managedLocal := strings.TrimSpace(backendEnv["GC_DOLT_MANAGED_LOCAL"]) == "1"
+	if host == "" && port == "" && !managedLocal {
+		return identity, nil
+	}
+	if host != "" && port == "" {
+		return nil, fmt.Errorf("hosted Dolt scope %q has a host without a port", scopeRoot)
+	}
+
+	metadataPath := scopeMetadataJSONPath(scopeRoot)
+	metadata, metadataOK, err := contract.LoadMetadataState(fsys.OSFS{}, metadataPath)
+	if err != nil {
+		return nil, fmt.Errorf("hosted Dolt scope %q metadata: %w", scopeRoot, err)
+	}
+	if !metadataOK || (metadata.Backend != "" && metadata.Backend != "dolt") {
+		return nil, fmt.Errorf("hosted Dolt endpoint for scope %q has no Dolt store metadata", scopeRoot)
+	}
+	projectID, projectOK, err := contract.ReadProjectIdentity(fsys.OSFS{}, scopeRoot)
+	if err != nil {
+		return nil, fmt.Errorf("hosted Dolt scope %q project identity: %w", scopeRoot, err)
+	}
+	if !projectOK {
+		return nil, fmt.Errorf("hosted Dolt scope %q is missing project identity at %q", scopeRoot, contract.ProjectIdentityPath(scopeRoot))
+	}
+	if metadataID, ok, err := readMetadataProjectID(metadataPath); err != nil {
+		return nil, fmt.Errorf("hosted Dolt scope %q metadata project identity: %w", scopeRoot, err)
+	} else if !ok {
+		// Pod startup requires this mirror; fail here with the repair, not by
+		// provisioning a pod that can never pass.
+		return nil, fmt.Errorf("hosted Dolt scope %q metadata %q is missing project_id; set it to %q", scopeRoot, metadataPath, projectID)
+	} else if metadataID != projectID {
+		return nil, fmt.Errorf("hosted Dolt scope %q has inconsistent project identity at %q: identity=%q metadata.json=%q", scopeRoot, contract.ProjectIdentityPath(scopeRoot), projectID, metadataID)
+	}
+	prefix := strings.TrimSpace(issuePrefixForScope(scopeRoot, cityPath, cfg))
+	if prefix == "" {
+		return nil, fmt.Errorf("hosted Dolt scope %q is missing its beads issue prefix", scopeRoot)
+	}
+	database, databaseOK, err := contract.ReadDoltDatabase(fsys.OSFS{}, metadataPath)
+	if err != nil {
+		return nil, fmt.Errorf("hosted Dolt scope %q database identity: %w", scopeRoot, err)
+	}
+	if !databaseOK || strings.TrimSpace(database) == "" {
+		return nil, fmt.Errorf("hosted Dolt scope %q is missing .beads/metadata.json dolt_database", scopeRoot)
+	}
+	target, err := contract.ResolveDoltConnectionTarget(fsys.OSFS{}, cityPath, scopeRoot)
+	if err != nil {
+		return nil, fmt.Errorf("hosted Dolt scope %q connection target: %w", scopeRoot, err)
+	}
+	if target.Database != database {
+		return nil, fmt.Errorf("hosted Dolt scope %q has inconsistent database identity: metadata=%q target=%q", scopeRoot, database, target.Database)
+	}
+	if strings.TrimSpace(target.Socket) != "" {
+		return nil, fmt.Errorf("hosted Dolt scope %q uses a socket binding that Kubernetes sessions cannot project", scopeRoot)
+	}
+
+	identity["GC_BEADS_PROJECT_ID"] = projectID
+	identity["GC_BEADS_PREFIX"] = prefix
+	identity["GC_DOLT_DATABASE"] = database
+	return identity, nil
+}
+
+func readMetadataProjectID(metadataPath string) (string, bool, error) {
+	data, err := os.ReadFile(metadataPath)
+	if err != nil {
+		return "", false, err
+	}
+	var metadata struct {
+		ProjectID string `json:"project_id"`
+	}
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		return "", false, err
+	}
+	projectID := strings.TrimSpace(metadata.ProjectID)
+	return projectID, projectID != "", nil
 }
 
 // canonicalScopeDoltProjectionAuthoritative reports whether canonical
@@ -1050,6 +1149,19 @@ func scopeBackendIsDoltlite(cityPath, scopeRoot string) bool {
 		cityUsesDoltliteBeadsBackend(cityPath)
 }
 
+// scopeInheritsCityDoltEndpoint reports whether a rig whose metadata names the
+// dolt backend still takes its endpoint from the city's managed Dolt, so its
+// metadata backend is a restatement of the city's rather than an override.
+func scopeInheritsCityDoltEndpoint(cityPath, scopeRoot string) bool {
+	meta, ok, err := contract.LoadMetadataState(fsys.OSFS{}, scopeMetadataJSONPath(scopeRoot))
+	if err != nil || !ok || strings.TrimSpace(meta.Backend) != "dolt" {
+		return false
+	}
+	resolved, err := contract.ResolveScopeConfigState(fsys.OSFS{}, cityPath, scopeRoot, "")
+	return err == nil && resolved.Kind == contract.ScopeConfigAuthoritative &&
+		resolved.State.EndpointOrigin == contract.EndpointOriginInheritedCity
+}
+
 func scopeOverridesCityBackend(cityPath, scopeRoot string) bool {
 	if samePath(cityPath, scopeRoot) {
 		return false
@@ -1479,7 +1591,7 @@ func resolvedRuntimeCityDoltTargetContext(ctx context.Context, cityPath string, 
 	if port := recoveredManagedDoltPort(); port != "" {
 		return contract.DoltConnectionTarget{Host: defaultManagedDoltHost, Port: port}, true, nil
 	}
-	if allowRecovery {
+	if allowRecovery && !cityDoltReadinessBelongsToBd(cityPath) {
 		if err := healthBeadsProviderContext(ctx, cityPath, false); err == nil {
 			resetRecoveryCache()
 			if port := recoveredManagedDoltPort(); port != "" {
@@ -2020,6 +2132,9 @@ func nativeDoltOpenEnvForScopeContext(ctx context.Context, cityPath string, cfg 
 	} else {
 		delete(env, beads.BDAllowRemoteMigrateEnvKey)
 	}
+	// bd's general migrate consent is never gc's to give, opt-in or not
+	// (PHASE3 P3-03, OD-P3-1); the open window unsets it as well.
+	delete(env, beads.BDAllowMigrateEnvKey)
 	return env, nil
 }
 
@@ -2060,7 +2175,7 @@ func nativeDoltOneShotOpenEnvForScopeContext(ctx context.Context, cityPath strin
 // that this pin accompanies).
 //
 // The key is load-bearing only while it stays in
-// beads.nativeDoltOpenEnvKeys: withNativeDoltOpenEnv projects exactly that
+// beads.nativeDoltOpenEnvKeys: the native open projects exactly that
 // allowlist into the process environment for the duration of an open, so a
 // key absent from it never reaches the library's os.Getenv and this cap
 // silently becomes a no-op.
@@ -2475,10 +2590,10 @@ func mirrorNativeDoltTLSEnv(env map[string]string, carryAmbientTLS bool) {
 	// projected map, which CityRuntimeEnvMapForRuntimeDir builds fresh without the
 	// ambient value. An explicit scoped value wins; otherwise mirror it from the
 	// ambient process env — the same signal bd reads. Read the ambient value
-	// through the native-open env guard, not a bare os.Getenv: withNativeDoltOpenEnv
-	// mutates BEADS_DOLT_SERVER_TLS under nativeDoltOpenEnvMu, so an unguarded read
-	// here could observe a concurrent cross-scope open's transient TLS rather than
-	// the true ambient value.
+	// through the native-open env guard, not a bare os.Getenv: a native open
+	// mutates BEADS_DOLT_SERVER_TLS inside its projection window, so an unguarded
+	// read here could observe a concurrent cross-scope open's transient TLS rather
+	// than the true ambient value.
 	if tls := strings.TrimSpace(env["BEADS_DOLT_SERVER_TLS"]); tls != "" {
 		env["BEADS_DOLT_SERVER_TLS"] = tls
 	} else if ambient := strings.TrimSpace(ambientNativeDoltOpenEnv("BEADS_DOLT_SERVER_TLS")); ambient != "" {
@@ -2575,7 +2690,11 @@ func mergeRuntimeEnv(environ []string, overrides map[string]string) []string {
 		out = append(out, key+"="+overrides[key])
 	}
 	out = preserveHostedBeadsCredentialEnv(out, environ, overrides)
-	return out
+	// Every env this builds is for a child gc runs for its own store,
+	// lifecycle or probe work, so it never carries bd's migrate consent
+	// (PHASE3 P3-03b): an operator's exported BD_ALLOW_MIGRATE must not let
+	// gc's first bd read migrate every store.
+	return beads.WithoutBDMigrateConsentEnv(out)
 }
 
 // hostedBeadsCredentialPassthroughKeys are env vars the bd provider needs to

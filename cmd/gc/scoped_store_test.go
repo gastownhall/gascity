@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/splittest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/processgroup/processgrouptest"
+	"github.com/gastownhall/gascity/internal/storeref"
 )
 
 func noopBdRunner() beads.CommandRunner {
@@ -305,6 +306,94 @@ func TestScopedStoreLikePreservesBeadPolicyWrapper(t *testing.T) {
 	if _, ok := inner.(*beads.BdStore); !ok {
 		t.Fatalf("scoped policy backing = %T, want *beads.BdStore", inner)
 	}
+}
+
+// TestControllerScopedStoreLikeReadsWorkHandlesAsTheirStores: the api's list
+// active-work lookup reads a store its cache cannot answer through the work
+// leg the controller's own Stores() epoch plans for the store's scope
+// (api.workLegByName), and a class handle hides the bd backing
+// scopedStoreLike rebuilds from. The leg hands the bind the cached city or
+// rig store under the handle, so the read still gets the ctx-bound clone the
+// raw store gets (ga-cdmx6x), built in the scope's own directory and, under
+// the split-strict gate, behind the gate's view; a leg over a store that is
+// not bd-backed gets none.
+func TestControllerScopedStoreLikeReadsWorkHandlesAsTheirStores(t *testing.T) {
+	cityDir := t.TempDir()
+	writeMinimalCityToml(t, cityDir)
+	rigDir := filepath.Join(cityDir, "rigs", "repo")
+	if err := os.MkdirAll(rigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cityStore := beads.NewCachingStoreForTest(beads.NewBdStore(cityDir, noopBdRunner()), nil)
+	rigStore := beads.NewCachingStoreForTest(beads.NewBdStore(rigDir, noopBdRunner()), nil)
+	cs := &controllerState{
+		cityName:      "demo",
+		cityPath:      cityDir,
+		cfg:           &config.City{Rigs: []config.Rig{{Name: "repo", Path: "rigs/repo"}, {Name: "mem", Path: "rigs/mem"}}},
+		cityBeadStore: cityStore,
+		beadStores:    map[string]beads.Store{"repo": rigStore, "mem": beads.NewMemStore()},
+	}
+	epochLeg := func(t *testing.T, scope storeref.StoreRef) storeref.TypedLeg {
+		t.Helper()
+		plan, err := cs.Stores().Plan(storeref.WorkFederation{Kind: storeref.WorkScope, Scope: scope})
+		if err != nil {
+			t.Fatalf("planning the %s work leg: %v", scope, err)
+		}
+		var leg storeref.TypedLeg
+		storeref.EachTypedLeg(plan, func(l storeref.TypedLeg) { leg = l })
+		return leg
+	}
+	for _, tc := range []struct {
+		name    string
+		scope   storeref.StoreRef
+		wantDir string
+	}{
+		{"city work leg", storeref.WorkRef, cityDir},
+		{"rig work leg", storeref.RigRef("repo"), rigDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			leg := epochLeg(t, tc.scope)
+			bound, cloned, err := cs.ScopedStoreLike(context.Background(), leg)
+			if err != nil || !cloned {
+				t.Fatalf("ScopedStoreLike = cloned %v, %v; want the ctx-bound clone", cloned, err)
+			}
+			if beads.SameStore(bound.Strict, leg.Strict) {
+				t.Fatalf("bound leg reads %s, the leg's own store; want the clone", beads.PhysicalStoreKey(bound.Strict))
+			}
+			// The store the leg hands the bind, cloned as ScopedStoreLike
+			// clones it: the bd clone in the scope's own directory, behind
+			// the gate's view under the split-strict gate.
+			var handed beads.Store
+			if _, err := storeref.BindLeg(leg, func(s beads.Store) (beads.Store, error) {
+				handed = s
+				return s, nil
+			}); err != nil {
+				t.Fatalf("BindLeg: %v", err)
+			}
+			scoped, err := scopedStoreLike(context.Background(), cityDir, cs.cfg, handed)
+			if err != nil || scoped == nil {
+				t.Fatalf("scopedStoreLike(%T) = %v, %v; want the ctx-bound clone", handed, scoped, err)
+			}
+			clone, _, viewed := splittest.ViewFront(scoped)
+			if wantViewed := splitStrictSeam != nil; viewed != wantViewed {
+				t.Fatalf("scopedStoreLike() = %T, behind the gate's view %v, want %v", scoped, viewed, wantViewed)
+			}
+			bs, ok := clone.(*beads.BdStore)
+			if !ok {
+				t.Fatalf("scopedStoreLike() = %T, want the *beads.BdStore clone", clone)
+			}
+			if got := bs.Dir(); got != tc.wantDir {
+				t.Errorf("clone Dir() = %q, want %q", got, tc.wantDir)
+			}
+		})
+	}
+	t.Run("leg over a store that is not bd-backed", func(t *testing.T) {
+		leg := epochLeg(t, storeref.RigRef("mem"))
+		bound, cloned, err := cs.ScopedStoreLike(context.Background(), leg)
+		if err != nil || cloned || !beads.SameStore(bound.Strict, leg.Strict) {
+			t.Fatalf("ScopedStoreLike over a MemStore = cloned %v, %v; want the leg unchanged", cloned, err)
+		}
+	})
 }
 
 func TestScopedStoreLikeHonorsCanceledResolutionContext(t *testing.T) {
@@ -615,5 +704,59 @@ func TestScopedStoreLikeRebuildsBehindTheGatesView(t *testing.T) {
 				t.Fatalf("policy=%v %s: clone policy-wrapped = %v", policy, name, wrapped)
 			}
 		}
+	}
+}
+
+// controllerStateWorkLeg is store as the one work leg of a city that holds
+// nothing else, as the API's status readers receive a plan's leg.
+func controllerStateWorkLeg(t *testing.T, store beads.Store) storeref.TypedLeg {
+	t.Helper()
+	st := storeref.NewStores(storeref.Topology{Work: storeref.Leg{Ref: storeref.WorkRef, Store: store}}, storeref.StoresOptions{})
+	plan, err := st.Plan(storeref.WorkFederation{Kind: storeref.WorkScope, Scope: storeref.WorkRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var leg storeref.TypedLeg
+	storeref.EachTypedLeg(plan, func(l storeref.TypedLeg) { leg = l })
+	return leg
+}
+
+// TestControllerStateScopedStoreLikeClonesABdBackedLegThroughItsHandle pins
+// the typed api.State.ScopedStoreLike (typed-stores T7e.2, R12): handed a plan
+// leg over a bd-backed store, it binds the leg to the ctx-bound clone and
+// reports it cloned. The bind reaches scopedStoreLike with the raw store the
+// plan leg holds, not the class handle the epoch hands out, which
+// bdStoreBacking answers "not bd" for, so the clone would silently turn off.
+// The bound leg keeps the leg's ref, role and gate role.
+func TestControllerStateScopedStoreLikeClonesABdBackedLegThroughItsHandle(t *testing.T) {
+	cityDir := t.TempDir()
+	writeMinimalCityToml(t, cityDir)
+	cs := &controllerState{cityPath: cityDir, cfg: &config.City{}}
+	existing := beads.NewBdStore(cityDir, noopBdRunner())
+	leg := controllerStateWorkLeg(t, existing)
+
+	if scoped, err := scopedStoreLike(context.Background(), cityDir, cs.cfg, beads.WorkStore{Store: existing}); err != nil || scoped != nil {
+		t.Fatalf("scopedStoreLike over the class handle = %v, %v; want (nil, nil), the R12 trap this method avoids", scoped, err)
+	}
+	bound, cloned, err := cs.ScopedStoreLike(context.Background(), leg)
+	if err != nil || !cloned {
+		t.Fatalf("ScopedStoreLike = cloned %v, %v; want the ctx-bound clone", cloned, err)
+	}
+	if beads.SameStore(bound.Strict, existing) || !strings.HasPrefix(beads.PhysicalStoreKey(bound.Strict), "*beads.BdStore:") {
+		t.Fatalf("bound leg reads %s, want a new bd store, not %s", beads.PhysicalStoreKey(bound.Strict), beads.PhysicalStoreKey(existing))
+	}
+	if bound.Ref != leg.Ref || bound.Role != leg.Role || bound.OnError != leg.OnError || bound.Reader.Role() != leg.Reader.Role() {
+		t.Fatalf("bound leg = %v/%v/%v/%v, want the leg's %v/%v/%v/%v", bound.Ref, bound.Role, bound.OnError, bound.Reader.Role(), leg.Ref, leg.Role, leg.OnError, leg.Reader.Role())
+	}
+
+	mem := controllerStateWorkLeg(t, beads.NewMemStore())
+	if got, cloned, err := cs.ScopedStoreLike(context.Background(), mem); err != nil || cloned || !beads.SameStore(got.Strict, mem.Strict) {
+		t.Fatalf("ScopedStoreLike over a MemStore = cloned %v, %v; want the leg unchanged", cloned, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got, cloned, err := cs.ScopedStoreLike(ctx, leg); !errors.Is(err, context.Canceled) || err.Error() != context.Canceled.Error() || cloned || !beads.IsNilStore(got.Strict) {
+		t.Fatalf("ScopedStoreLike under a canceled ctx = cloned %v, %v; want context.Canceled, unwrapped, and a zero leg", cloned, err)
 	}
 }

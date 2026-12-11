@@ -16,8 +16,9 @@ import (
 
 // On a split city `gc bd` is an ALLOWLIST. bd writes whatever it is told into
 // the work store, and a bead that lands there with an infrastructure class is
-// stranded: every later routed gc command refuses until the fleet is stopped
-// and the row repaired. gc bd forwards only the command paths in
+// stranded: no reader of its class sees it, and the city serves degraded and
+// says so (gc storage status exits 1, a storage.binding.stranded event, a
+// warning on every gc process) until the row is repaired. gc bd forwards only the command paths in
 // bdSplitAllowlist, each with a vetted flag set; anything else is refused with
 // a pointer to the gc-native command.
 //
@@ -305,6 +306,13 @@ var bdSplitRefusals = map[string]bdSplitRefusal{
 	"migrate-issues":    {"a hidden spelling of migrate issues, which is not vetted", bdSplitAltBulk},
 	"__gw-credential":   {"a hidden enterprise credential helper", bdSplitAltRequest},
 	"observer":          {"enterprise observer administration is not vetted", bdSplitAltRequest},
+
+	// bd 1.4.0's versioned-history read, `versions <id>`. The by-id door does
+	// not route it (bdByIDSubjectTable takes a verb only when every pinned
+	// inventory resolves it alike, and bd 1.3.x has no versions), so for a
+	// bead the binding holds bd would answer from the work store. It fails
+	// closed until it is vetted.
+	"versions": {"not vetted on split cities yet", bdSplitAltRequest},
 }
 
 // bdSplitRedirectFlags are the flags, on any command, that point bd at a
@@ -641,9 +649,16 @@ func (in bdClassGuardInput) pass() bdClassGuard { return bdClassGuard{args: in.b
 
 // bdClassFlipGuard is gc bd's split-city gate: the bd build check, the
 // allowlist, then the allowlisted command's judge. It runs after the by-id
-// door, which has already served or refused every binding resident. A
-// single-store city passes everything through unchanged (gc's own
-// --skip-infra on import is dropped).
+// door (maybeRouteBdByID), which has served or refused every binding resident
+// it probed: the subjects of a served verb, of a write mutation, of a by-id
+// read, or of a subject-table verb (bdByIDSubjectTable), and any
+// reserved-prefix id an argv outside that table addresses. It has NOT probed
+// a non-subject position of a table verb (comment text, a `dep remove`
+// target), nor a work-prefixed id in an argv none of those reduce to
+// subjects — a verb in no table, or a scan made ambiguous by a flag outside
+// the manifest — so such an argv can reach this gate naming a binding
+// resident, and this gate does not decide residence. A single-store city passes everything through unchanged (gc's
+// own --skip-infra on import is dropped).
 func bdClassFlipGuard(cfg *config.City, scopeRoot string, bdArgs []string, deps bdClassGuardDeps) bdClassGuard {
 	holds := workStoreClassHolds(cfg)
 	args, gcFlag := stripGCOwnFlags(bdArgs)

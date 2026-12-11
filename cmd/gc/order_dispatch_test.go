@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1668,6 +1669,115 @@ func TestOrderDispatchCooldownDispatchesWhenEventFallbackIsStale(t *testing.T) {
 
 	if all := trackingBeads(t, store, "order-run:test-order"); len(all) == 0 {
 		t.Fatal("expected dispatch (last order.fired is older than the interval), got no beads")
+	}
+}
+
+// rigCooldownEventFallbackOrders is the rig-scoped sibling of
+// cooldownEventFallbackOrders: ScopedName() is "db-health:rig:demo-repo", not
+// Name, so the event fallback only works if the dispatcher asks the event bus
+// for the scoped subject it recorded.
+func rigCooldownEventFallbackOrders() []orders.Order {
+	return []orders.Order{{
+		Name:         "db-health",
+		Trigger:      "cooldown",
+		Interval:     "24h",
+		Formula:      "mol-db-health",
+		Pool:         "polecat",
+		Rig:          "demo-repo",
+		FormulaLayer: sharedTestFormulaDir,
+	}}
+}
+
+// TestOrderDispatchRigCooldownHonoursEventFallbackAfterBeadPrune is the
+// rig-scoped half of the city-level fallback test above: the order.fired the
+// dispatcher records carries Subject: ScopedName(), and the fallback's exact
+// Subject match must hold the rig order's cooldown closed on it.
+func TestOrderDispatchRigCooldownHonoursEventFallbackAfterBeadPrune(t *testing.T) {
+	store := beads.NewMemStore() // no order-run:db-health:rig:demo-repo bead — pruned
+
+	ep := events.NewFake()
+	ep.Record(events.Event{
+		Type:    events.OrderFired,
+		Subject: "db-health:rig:demo-repo",
+		Ts:      time.Now().Add(-10 * time.Minute),
+	})
+
+	ad := buildOrderDispatcherFromList(rigCooldownEventFallbackOrders(), store, ep)
+	if ad == nil {
+		t.Fatal("expected non-nil dispatcher")
+	}
+
+	ad.dispatch(context.Background(), t.TempDir(), time.Now())
+	ad.drain(context.Background())
+
+	if all := trackingBeads(t, store, "order-run:db-health:rig:demo-repo"); len(all) != 0 {
+		t.Fatalf("expected no dispatch (event fallback should hold the rig order's cooldown), got %d bead(s)", len(all))
+	}
+}
+
+// TestOrderDispatchRigCooldownIgnoresOtherScopesEventFallback is the negative
+// half: a recent order.fired for the same order Name under a different scope —
+// the city-level "db-health" and another rig's "db-health:rig:other-repo" —
+// must not hold demo-repo's cooldown. Subject is an exact match, so only the
+// order's own scoped name can. It also keeps the held case above from passing
+// vacuously: the same pruned store and order dispatch when no matching event
+// exists.
+func TestOrderDispatchRigCooldownIgnoresOtherScopesEventFallback(t *testing.T) {
+	store := beads.NewMemStore() // no order-run:db-health:rig:demo-repo bead — pruned
+
+	ep := events.NewFake()
+	for _, subject := range []string{"db-health", "db-health:rig:other-repo"} {
+		ep.Record(events.Event{
+			Type:    events.OrderFired,
+			Subject: subject,
+			Ts:      time.Now().Add(-10 * time.Minute),
+		})
+	}
+
+	ad := buildOrderDispatcherFromList(rigCooldownEventFallbackOrders(), store, ep)
+	if ad == nil {
+		t.Fatal("expected non-nil dispatcher")
+	}
+
+	ad.dispatch(context.Background(), t.TempDir(), time.Now())
+	ad.drain(context.Background())
+
+	if all := trackingBeads(t, store, "order-run:db-health:rig:demo-repo"); len(all) == 0 {
+		t.Fatal("expected dispatch (the recent order.fired events belong to other scopes), got no beads")
+	}
+}
+
+// TestOrderDispatchCityCooldownIgnoresRigScopedEventFallback is the converse of
+// the rig-scoped negative test above: a city-level order has ScopedName() ==
+// Name, so an order.fired recorded for the same Name under a rig scope
+// ("db-health:rig:demo-repo") must not hold its cooldown closed. Subject is an
+// exact match, so the rig's event belongs to the rig's order alone. On a pruned
+// store a city order's own recent event holds its cooldown closed
+// (TestOrderDispatchCooldownHonoursEventFallbackAfterBeadPrune), so dispatching
+// here can only come from the Subject mismatch.
+func TestOrderDispatchCityCooldownIgnoresRigScopedEventFallback(t *testing.T) {
+	store := beads.NewMemStore() // no order-run:db-health bead — pruned
+
+	ep := events.NewFake()
+	ep.Record(events.Event{
+		Type:    events.OrderFired,
+		Subject: "db-health:rig:demo-repo",
+		Ts:      time.Now().Add(-10 * time.Minute),
+	})
+
+	cityOrders := rigCooldownEventFallbackOrders()
+	cityOrders[0].Rig = "" // the same order Name at city scope: ScopedName() == "db-health"
+
+	ad := buildOrderDispatcherFromList(cityOrders, store, ep)
+	if ad == nil {
+		t.Fatal("expected non-nil dispatcher")
+	}
+
+	ad.dispatch(context.Background(), t.TempDir(), time.Now())
+	ad.drain(context.Background())
+
+	if all := trackingBeads(t, store, "order-run:db-health"); len(all) == 0 {
+		t.Fatal("expected dispatch (the recent order.fired belongs to the rig-scoped order), got no beads")
 	}
 }
 
@@ -3785,10 +3895,14 @@ func TestShellExecRunnerKillsProcessGroupAfterWaitDelay(t *testing.T) {
 
 func TestShellExecRunnerReturnsPartialOutputOnTimeout(t *testing.T) {
 	workDir := t.TempDir()
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	timeout := 100 * time.Millisecond
+	if goruntime.GOOS == "windows" {
+		timeout = 5 * time.Second // PowerShell takes most of a second to start
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	output, err := shellExecRunner(ctx, "while :; do printf .; sleep 0.01; done", workDir, nil)
+	output, err := shellExecRunner(ctx, platformCommand("while :; do printf .; sleep 0.01; done", "while ($true) { [Console]::Out.Write('.'); Start-Sleep -Milliseconds 10 }"), workDir, nil)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("shellExecRunner() error = %v, want %v", err, context.DeadlineExceeded)
 	}
@@ -4312,6 +4426,642 @@ func TestOrderTrackingRetentionPolicyUsesConfiguredDeleteAfterClose(t *testing.T
 	}
 }
 
+type orderTrackingRetentionDeleteStore struct {
+	*beads.MemStore
+	deleteCalls int
+}
+
+func (s *orderTrackingRetentionDeleteStore) Delete(id string) error {
+	s.deleteCalls++
+	return s.MemStore.Delete(id)
+}
+
+type orderTrackingRetentionBatchStore struct {
+	*orderTrackingRetentionDeleteStore
+	batches [][]string
+}
+
+func (s *orderTrackingRetentionBatchStore) DeleteBatch(ids []string) error {
+	s.batches = append(s.batches, slices.Clone(ids))
+	for _, id := range ids {
+		if err := s.MemStore.Delete(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func newOrderTrackingRetentionDeleteStore(now time.Time, count int, openRoot string) *orderTrackingRetentionDeleteStore {
+	var seed []beads.Bead
+	for i := range count {
+		seed = append(seed, beads.Bead{
+			ID:        fmt.Sprintf("alpha-%02d", i),
+			Title:     "order:alpha",
+			Status:    "closed",
+			Type:      "task",
+			CreatedAt: now.Add(-48*time.Hour + time.Duration(i)*time.Minute),
+			Labels:    []string{"order-run:alpha", labelOrderTracking},
+			Ephemeral: i%2 == 0,
+		})
+	}
+	if openRoot != "" {
+		seed = append(seed, beads.Bead{
+			ID: "open-step", Title: "live step", Status: "open", Type: "task",
+			CreatedAt: now.Add(-48 * time.Hour), Ephemeral: true,
+			Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: openRoot},
+		})
+	}
+	return &orderTrackingRetentionDeleteStore{MemStore: beads.NewMemStoreFrom(100, seed, nil)}
+}
+
+func TestOrderTrackingRetentionDeletesExpiredRunsInOneBatch(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	store := &orderTrackingRetentionBatchStore{
+		orderTrackingRetentionDeleteStore: newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+12, ""),
+	}
+	deleted, _, err := sweepClosedOrderTrackingRetention(store, now, orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour}, nil, 0)
+	if err != nil || deleted != 12 {
+		t.Fatalf("sweep = (%d, %v), want (12, nil)", deleted, err)
+	}
+	if len(store.batches) != 1 || store.deleteCalls != 0 {
+		t.Fatalf("DeleteBatch calls = %d, Delete calls = %d, want 1 and 0", len(store.batches), store.deleteCalls)
+	}
+	var want []string
+	for i := 11; i >= 0; i-- {
+		want = append(want, fmt.Sprintf("alpha-%02d", i))
+	}
+	if !slices.Equal(store.batches[0], want) {
+		t.Fatalf("batch = %v, want %v", store.batches[0], want)
+	}
+	for i := range minClosedOrderTrackingRetained + 12 {
+		id := fmt.Sprintf("alpha-%02d", i)
+		_, err := store.Get(id)
+		if i < 12 && !errors.Is(err, beads.ErrNotFound) || i >= 12 && err != nil {
+			t.Fatalf("Get(%q) = %v, want only the latest ten retained", id, err)
+		}
+	}
+}
+
+// retentionKilledStore ends a sweep the way the order's timeout does: the
+// process stops in the middle of its stranding checks. It panics on the
+// membership read after checksLeft of them.
+type retentionKilledStore struct {
+	*orderTrackingRetentionBatchStore
+	checksLeft int
+}
+
+var errRetentionSweepKilled = errors.New("sweep killed")
+
+func (s *retentionKilledStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if _, membership := q.Metadata[beadmeta.RootBeadIDMetadataKey]; membership {
+		if s.checksLeft == 0 {
+			panic(errRetentionSweepKilled)
+		}
+		s.checksLeft--
+	}
+	return s.orderTrackingRetentionBatchStore.List(q)
+}
+
+// TestOrderTrackingRetentionDeletesAsItGoes is the progress rule for the
+// retention sweep: the expired runs are deleted a chunk at a time as their
+// stranding checks clear, not all at once after the last check. The sweep runs
+// as an exec order with a timeout; checking every expired run before deleting
+// any means a backlog too large to check inside that timeout is never reduced,
+// and every later run starts the same checks over while the backlog grows.
+func TestOrderTrackingRetentionDeletesAsItGoes(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	// A frozen sweep clock keeps every chunk to its count: on the real clock a
+	// stall of a minute under a loaded run would also close one by its span.
+	clock := now
+	withOrderTrackingRetentionClock(t, &clock)
+	policy := orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour}
+	expired := 2*orderTrackingRetentionDeleteChunk + 50
+
+	t.Run("a whole sweep deletes every expired run, a chunk at a time", func(t *testing.T) {
+		store := &orderTrackingRetentionBatchStore{
+			orderTrackingRetentionDeleteStore: newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+expired, ""),
+		}
+		deleted, cutShort, err := sweepClosedOrderTrackingRetention(store, now, policy, nil, 0)
+		if err != nil || deleted != expired || cutShort {
+			t.Fatalf("sweep = (%d, cut short %t, %v), want (%d, false, nil)", deleted, cutShort, err, expired)
+		}
+		var sizes []int
+		for _, batch := range store.batches {
+			sizes = append(sizes, len(batch))
+		}
+		if want := []int{orderTrackingRetentionDeleteChunk, orderTrackingRetentionDeleteChunk, 50}; !slices.Equal(sizes, want) {
+			t.Fatalf("delete batches = %v, want %v", sizes, want)
+		}
+		left, err := store.List(beads.ListQuery{Label: labelOrderTracking, IncludeClosed: true, TierMode: beads.TierBoth})
+		if err != nil || len(left) != minClosedOrderTrackingRetained {
+			t.Fatalf("%d tracking beads left (%v), want the %d latest", len(left), err, minClosedOrderTrackingRetained)
+		}
+	})
+
+	t.Run("a sweep cut off mid-check keeps what it already deleted", func(t *testing.T) {
+		store := &retentionKilledStore{
+			orderTrackingRetentionBatchStore: &orderTrackingRetentionBatchStore{
+				orderTrackingRetentionDeleteStore: newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+expired, ""),
+			},
+			// Two full chunks, each checked per run and again as a set, then
+			// part of the third.
+			checksLeft: 4*orderTrackingRetentionDeleteChunk + 30,
+		}
+		func() {
+			defer func() {
+				if err, _ := recover().(error); !errors.Is(err, errRetentionSweepKilled) {
+					t.Fatalf("the sweep ended with %v, want it cut off mid-check", err)
+				}
+			}()
+			_, _, _ = sweepClosedOrderTrackingRetention(store, now, policy, nil, 0)
+		}()
+		left, err := store.orderTrackingRetentionBatchStore.List(beads.ListQuery{Label: labelOrderTracking, IncludeClosed: true, TierMode: beads.TierBoth})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gone := minClosedOrderTrackingRetained + expired - len(left); gone != 2*orderTrackingRetentionDeleteChunk {
+			t.Fatalf("a sweep cut off after two chunks' checks deleted %d run(s), want %d: a backlog it cannot finish checking must still shrink", gone, 2*orderTrackingRetentionDeleteChunk)
+		}
+	})
+}
+
+// orderTrackingRetentionFailSecondBatchStore fails its second DeleteBatch
+// call and leaves the store otherwise untouched by it (the first chunk's
+// batch, and any chunk before the failing one, still goes through).
+type orderTrackingRetentionFailSecondBatchStore struct {
+	*orderTrackingRetentionBatchStore
+	calls int
+}
+
+func (s *orderTrackingRetentionFailSecondBatchStore) DeleteBatch(ids []string) error {
+	s.calls++
+	if s.calls == 2 {
+		return errOrderTrackingRetentionDelete
+	}
+	return s.orderTrackingRetentionBatchStore.DeleteBatch(ids)
+}
+
+// TestOrderTrackingRetentionChunkFailureKeepsEarlierChunks pins that a later
+// chunk's delete failure does not undo an earlier chunk's: the sweep reports
+// what it had already deleted, not 0. Before chunking, the single batch at
+// the end meant any failure reported (0, err) however much had actually
+// cleared its stranding checks; main (one delete at the end) still gives
+// (0, err) here, since nothing is chunked to survive the failure.
+func TestOrderTrackingRetentionChunkFailureKeepsEarlierChunks(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	// A frozen sweep clock keeps every chunk to its count (see
+	// TestOrderTrackingRetentionDeletesAsItGoes).
+	clock := now
+	withOrderTrackingRetentionClock(t, &clock)
+	expired := 2*orderTrackingRetentionDeleteChunk + 50
+	store := &orderTrackingRetentionFailSecondBatchStore{
+		orderTrackingRetentionBatchStore: &orderTrackingRetentionBatchStore{
+			orderTrackingRetentionDeleteStore: newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+expired, ""),
+		},
+	}
+	policy := orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour}
+	deleted, _, err := sweepClosedOrderTrackingRetention(store, now, policy, nil, 0)
+	if deleted != orderTrackingRetentionDeleteChunk || !errors.Is(err, errOrderTrackingRetentionDelete) {
+		t.Fatalf("sweep = (%d, %v), want (%d, %v)", deleted, err, orderTrackingRetentionDeleteChunk, errOrderTrackingRetentionDelete)
+	}
+	if store.calls != 2 {
+		t.Fatalf("DeleteBatch calls = %d, want 2 (the second call is the one that fails)", store.calls)
+	}
+}
+
+// orderTrackingRetentionFakeClockStore advances a shared clock by step every
+// time it is listed by gc.root_bead_id (the per-run and per-batch stranding
+// reads), so a test can stand in for a membership listing slow enough that
+// chunking by count alone would let one chunk's checks run past the sweep's
+// own timeout.
+type orderTrackingRetentionFakeClockStore struct {
+	*orderTrackingRetentionBatchStore
+	clock *time.Time
+	step  time.Duration
+}
+
+func (s *orderTrackingRetentionFakeClockStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if _, membership := q.Metadata[beadmeta.RootBeadIDMetadataKey]; membership {
+		*s.clock = s.clock.Add(s.step)
+	}
+	return s.orderTrackingRetentionBatchStore.List(q)
+}
+
+// withOrderTrackingRetentionClock points orderTrackingRetentionNow at clock
+// for the duration of a test, restoring it on cleanup.
+func withOrderTrackingRetentionClock(t *testing.T, clock *time.Time) {
+	t.Helper()
+	orig := orderTrackingRetentionNow
+	orderTrackingRetentionNow = func() time.Time { return *clock }
+	t.Cleanup(func() { orderTrackingRetentionNow = orig })
+}
+
+// TestOrderTrackingRetentionChunkSpanBoundsAChunk pins the wall-time half of
+// the chunk bound: a membership listing slow enough (about 25s here) fills a
+// chunk's time span well before it fills the chunk's count, so a chunk
+// bounded by count alone would stall — every chunk's checks would still run
+// past the sweep's own timeout before its first delete.
+func TestOrderTrackingRetentionChunkSpanBoundsAChunk(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	clock := now
+	withOrderTrackingRetentionClock(t, &clock)
+	store := &orderTrackingRetentionFakeClockStore{
+		orderTrackingRetentionBatchStore: &orderTrackingRetentionBatchStore{
+			orderTrackingRetentionDeleteStore: newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+7, ""),
+		},
+		clock: &clock,
+		step:  25 * time.Second,
+	}
+	policy := orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour}
+	deleted, cutShort, err := sweepClosedOrderTrackingRetention(store, now, policy, nil, 0)
+	if err != nil || deleted != 7 || cutShort {
+		t.Fatalf("sweep = (%d, cut short %t, %v), want (7, false, nil)", deleted, cutShort, err)
+	}
+	var sizes []int
+	for _, batch := range store.batches {
+		sizes = append(sizes, len(batch))
+	}
+	if want := []int{3, 3, 1}; !slices.Equal(sizes, want) {
+		t.Fatalf("delete batches = %v, want %v: each chunk's span fills before its count does", sizes, want)
+	}
+}
+
+// TestOrderTrackingRetentionStopsAtTheCheckBudget pins the check budget: the
+// sweep stops checking further candidates once checkUntil has passed,
+// reporting what it has deleted so far with a nil error — a budget stop is
+// not a failure — and that it was cut short, so the stop can be reported.
+func TestOrderTrackingRetentionStopsAtTheCheckBudget(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	clock := now
+	withOrderTrackingRetentionClock(t, &clock)
+	expired := 7
+	store := &orderTrackingRetentionFakeClockStore{
+		orderTrackingRetentionBatchStore: &orderTrackingRetentionBatchStore{
+			orderTrackingRetentionDeleteStore: newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+expired, ""),
+		},
+		clock: &clock,
+		step:  25 * time.Second,
+	}
+	policy := orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour, checkUntil: now.Add(160 * time.Second)}
+	deleted, cutShort, err := sweepClosedOrderTrackingRetention(store, now, policy, nil, 0)
+	if err != nil || deleted != 4 || !cutShort {
+		t.Fatalf("sweep = (%d, cut short %t, %v), want (4, true, nil)", deleted, cutShort, err)
+	}
+	left, err := store.List(beads.ListQuery{Label: labelOrderTracking, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := minClosedOrderTrackingRetained + expired - 4; len(left) != want {
+		t.Fatalf("%d tracking beads left, want %d (3 left unchecked past the budget)", len(left), want)
+	}
+}
+
+// orderTrackingRetentionListCountingStore counts List calls so a test can
+// assert a store was never read.
+type orderTrackingRetentionListCountingStore struct {
+	*orderTrackingRetentionBatchStore
+	listCalls int
+}
+
+func (s *orderTrackingRetentionListCountingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.listCalls++
+	return s.orderTrackingRetentionBatchStore.List(q)
+}
+
+// TestOrderTrackingRetentionBudgetSpansStores pins that the check budget is
+// shared across every store sweepClosedOrderTrackingRetentionAcrossStores
+// sweeps, not reset per store: once the budget is spent on the first store,
+// the second store is never listed at all, let alone checked. Both stores are
+// reported cut short, the one never reached included, and neither counts as
+// swept.
+func TestOrderTrackingRetentionBudgetSpansStores(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	clock := now
+	withOrderTrackingRetentionClock(t, &clock)
+	store1 := &orderTrackingRetentionFakeClockStore{
+		orderTrackingRetentionBatchStore: &orderTrackingRetentionBatchStore{
+			orderTrackingRetentionDeleteStore: newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+7, ""),
+		},
+		clock: &clock,
+		step:  25 * time.Second,
+	}
+	store2 := &orderTrackingRetentionListCountingStore{
+		orderTrackingRetentionBatchStore: &orderTrackingRetentionBatchStore{
+			orderTrackingRetentionDeleteStore: newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+5, ""),
+		},
+	}
+	policy := orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour, checkUntil: now.Add(80 * time.Second)}
+	result, err := sweepClosedOrderTrackingRetentionAcrossStores([]beads.Store{store1, store2}, now, policy, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store2.listCalls != 0 {
+		t.Fatalf("store2 was listed %d time(s), want 0: the budget spent on store1 must stop the sweep before store2's own read", store2.listCalls)
+	}
+	if want := []string{"store 1", "store 2"}; !slices.Equal(result.cutShort, want) || result.storesSwept != 0 {
+		t.Fatalf("cut short = %v, stores swept = %d, want %v and 0", result.cutShort, result.storesSwept, want)
+	}
+}
+
+// TestOrderTrackingRetentionPolicyForSweepSetsTheBudget pins that
+// orderTrackingRetentionPolicyForSweep is orderTrackingRetentionPolicyForConfig
+// plus a checkUntil of the given start plus a positive budget, not a clock
+// read inside the policy or the sweep, and that a zero budget sets no limit:
+// a sweep-tracking run without --check-budget runs to completion.
+func TestOrderTrackingRetentionPolicyForSweepSetsTheBudget(t *testing.T) {
+	start := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	policy := orderTrackingRetentionPolicyForSweep(nil, start, 3*time.Minute)
+	if want := start.Add(3 * time.Minute); !policy.checkUntil.Equal(want) {
+		t.Fatalf("checkUntil = %v, want %v", policy.checkUntil, want)
+	}
+	plain := orderTrackingRetentionPolicyForConfig(nil)
+	if policy.deleteAfterClose != plain.deleteAfterClose || policy.retainLast != plain.retainLast {
+		t.Fatalf("policy %+v does not otherwise match orderTrackingRetentionPolicyForConfig %+v", policy, plain)
+	}
+	if unbudgeted := orderTrackingRetentionPolicyForSweep(nil, start, 0); !unbudgeted.checkUntil.IsZero() {
+		t.Fatalf("checkUntil with no budget = %v, want zero (no limit)", unbudgeted.checkUntil)
+	}
+}
+
+// TestOrderTrackingRetentionBudgetStopBehindLiveRootsIsReported covers a
+// protected prefix. Expired runs that still own open steps are retained, and
+// every sweep checks them again first, newest first. Once checking them alone
+// spends the check budget, a budgeted sweep never reaches the deletable run
+// behind them. Every such sweep must report that it was cut short, never read
+// as a store fully swept, and a sweep without a budget (the manual command)
+// must still reach that run and delete it.
+func TestOrderTrackingRetentionBudgetStopBehindLiveRootsIsReported(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	clock := now
+	withOrderTrackingRetentionClock(t, &clock)
+	// The latest ten runs are retained by count. Of the nine expired ones
+	// behind them, alpha-01 to alpha-08 each own an open step; alpha-00, the
+	// oldest, is the only deletable run.
+	const liveRoots = 8
+	inner := newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+liveRoots+1, "")
+	var live []string
+	for i := 1; i <= liveRoots; i++ {
+		root := fmt.Sprintf("alpha-%02d", i)
+		step := beads.Bead{Title: "live step", Ephemeral: true, Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: root}}
+		if _, err := inner.Create(step); err != nil {
+			t.Fatalf("Create(step of %s): %v", root, err)
+		}
+		live = append(live, root)
+	}
+	store := &orderTrackingRetentionFakeClockStore{
+		orderTrackingRetentionBatchStore: &orderTrackingRetentionBatchStore{orderTrackingRetentionDeleteStore: inner},
+		clock:                            &clock,
+		step:                             25 * time.Second,
+	}
+	stores := []beads.Store{store}
+
+	// Checking the eight live runs takes 200s, past a 3-minute budget, on
+	// every run.
+	for run := 1; run <= 3; run++ {
+		policy := orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour, checkUntil: clock.Add(3 * time.Minute)}
+		result, err := sweepClosedOrderTrackingRetentionAcrossStores(stores, now, policy, nil, 0)
+		if err != nil {
+			t.Fatalf("budgeted sweep %d: %v", run, err)
+		}
+		if result.deleted != 0 || !slices.Equal(result.cutShort, []string{"store 1"}) || result.storesSwept != 0 {
+			t.Fatalf("budgeted sweep %d = %+v, want nothing deleted, store 1 reported cut short, and no store swept", run, result)
+		}
+	}
+
+	result, err := sweepClosedOrderTrackingRetentionAcrossStores(stores, now, orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour}, nil, 0)
+	if err != nil {
+		t.Fatalf("unbudgeted sweep: %v", err)
+	}
+	if result.deleted != 1 || len(result.cutShort) != 0 || result.storesSwept != 1 {
+		t.Fatalf("unbudgeted sweep = %+v, want alpha-00 deleted and the store swept", result)
+	}
+	if _, err := store.Get("alpha-00"); !errors.Is(err, beads.ErrNotFound) {
+		t.Fatalf("Get(alpha-00) = %v, want ErrNotFound", err)
+	}
+	for _, root := range live {
+		if _, err := store.Get(root); err != nil {
+			t.Fatalf("Get(%s) = %v: a run that owns an open step must survive", root, err)
+		}
+	}
+}
+
+func TestOrderTrackingRetentionBatchKeepsRunWithOpenStep(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	for _, bounded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bounded=%t", bounded), func(t *testing.T) {
+			store := &orderTrackingRetentionBatchStore{
+				orderTrackingRetentionDeleteStore: newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+3, "alpha-02"),
+			}
+			policy := orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour}
+			var deleted int
+			var err error
+			if bounded {
+				deleted, err = sweepClosedOrderTrackingRetentionBounded(store, now, policy, nil, 2)
+			} else {
+				deleted, _, err = sweepClosedOrderTrackingRetention(store, now, policy, nil, 0)
+			}
+			if err != nil || deleted != 2 {
+				t.Fatalf("sweep = (%d, %v), want (2, nil)", deleted, err)
+			}
+			for _, id := range []string{"alpha-02", "open-step"} {
+				if _, err := store.Get(id); err != nil {
+					t.Fatalf("Get(%q): %v", id, err)
+				}
+			}
+			for _, id := range []string{"alpha-00", "alpha-01"} {
+				if _, err := store.Get(id); !errors.Is(err, beads.ErrNotFound) {
+					t.Fatalf("Get(%q) = %v, want ErrNotFound", id, err)
+				}
+			}
+		})
+	}
+}
+
+func TestOrderTrackingRetentionBoundedBatchHonorsLimit(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	store := &orderTrackingRetentionBatchStore{
+		orderTrackingRetentionDeleteStore: newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+4, ""),
+	}
+	deleted, err := sweepClosedOrderTrackingRetentionBounded(store, now, orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour}, nil, 2)
+	if err != nil || deleted != 2 {
+		t.Fatalf("sweep = (%d, %v), want (2, nil)", deleted, err)
+	}
+	if len(store.batches) != 1 || store.deleteCalls != 0 {
+		t.Fatalf("DeleteBatch calls = %d, Delete calls = %d, want 1 and 0", len(store.batches), store.deleteCalls)
+	}
+	if want := []string{"alpha-03", "alpha-02"}; !slices.Equal(store.batches[0], want) {
+		t.Fatalf("batch = %v, want %v", store.batches[0], want)
+	}
+	for _, id := range []string{"alpha-00", "alpha-01", "alpha-04"} {
+		if _, err := store.Get(id); err != nil {
+			t.Fatalf("Get(%q): %v", id, err)
+		}
+	}
+}
+
+var errOrderTrackingRetentionDelete = errors.New("delete refused")
+
+type orderTrackingRetentionFailingBatchStore struct {
+	*orderTrackingRetentionDeleteStore
+}
+
+func (s *orderTrackingRetentionFailingBatchStore) DeleteBatch(ids []string) error {
+	if err := s.MemStore.Delete(ids[0]); err != nil {
+		return err
+	}
+	return errOrderTrackingRetentionDelete
+}
+
+type orderTrackingRetentionFailingDeleteStore struct {
+	*orderTrackingRetentionDeleteStore
+}
+
+func (s *orderTrackingRetentionFailingDeleteStore) Delete(string) error {
+	s.deleteCalls++
+	return errOrderTrackingRetentionDelete
+}
+
+func TestOrderTrackingRetentionBatchFailureCountsNothingDeleted(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	for _, bounded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bounded=%t", bounded), func(t *testing.T) {
+			store := &orderTrackingRetentionFailingBatchStore{
+				orderTrackingRetentionDeleteStore: newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+3, ""),
+			}
+			policy := orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour}
+			var deleted int
+			var err error
+			if bounded {
+				deleted, err = sweepClosedOrderTrackingRetentionBounded(store, now, policy, nil, 3)
+			} else {
+				deleted, _, err = sweepClosedOrderTrackingRetention(store, now, policy, nil, 0)
+			}
+			if deleted != 0 || !errors.Is(err, errOrderTrackingRetentionDelete) {
+				t.Fatalf("sweep = (%d, %v), want (0, %v)", deleted, err, errOrderTrackingRetentionDelete)
+			}
+			if want := "deleting 3 closed order-tracking beads"; !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q does not name the batch size, want %q", err, want)
+			}
+		})
+	}
+}
+
+func TestOrderTrackingRetentionFallbackStopsAtFirstDeleteFailure(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	for _, bounded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bounded=%t", bounded), func(t *testing.T) {
+			store := &orderTrackingRetentionFailingDeleteStore{
+				orderTrackingRetentionDeleteStore: newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+3, ""),
+			}
+			policy := orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour}
+			var deleted int
+			var err error
+			if bounded {
+				deleted, err = sweepClosedOrderTrackingRetentionBounded(store, now, policy, nil, 3)
+			} else {
+				deleted, _, err = sweepClosedOrderTrackingRetention(store, now, policy, nil, 0)
+			}
+			if deleted != 0 || !errors.Is(err, errOrderTrackingRetentionDelete) {
+				t.Fatalf("sweep = (%d, %v), want (0, %v)", deleted, err, errOrderTrackingRetentionDelete)
+			}
+			if store.deleteCalls != 1 {
+				t.Fatalf("Delete calls = %d, want 1 (the first failure stops the batch)", store.deleteCalls)
+			}
+		})
+	}
+}
+
+// orderTrackingRetentionLateStepStore seeds an open step under lateRoot right
+// after the first gc.root_bead_id query for it (the per-run screen), so only a
+// set-level re-check immediately before the batch delete can see it.
+type orderTrackingRetentionLateStepStore struct {
+	*orderTrackingRetentionBatchStore
+	lateRoot    string
+	rootQueries int
+}
+
+func (s *orderTrackingRetentionLateStepStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	got, err := s.MemStore.List(q)
+	if err != nil || q.Metadata[beadmeta.RootBeadIDMetadataKey] != s.lateRoot {
+		return got, err
+	}
+	s.rootQueries++
+	if s.rootQueries == 1 {
+		if _, cerr := s.Create(beads.Bead{
+			Title: "late step", Status: "open", Type: "task", Ephemeral: true,
+			Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: s.lateRoot},
+		}); cerr != nil {
+			return nil, cerr
+		}
+	}
+	return got, nil
+}
+
+func TestOrderTrackingRetentionBatchRechecksStrandsBeforeDelete(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	for _, bounded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bounded=%t", bounded), func(t *testing.T) {
+			store := &orderTrackingRetentionLateStepStore{
+				orderTrackingRetentionBatchStore: &orderTrackingRetentionBatchStore{
+					orderTrackingRetentionDeleteStore: newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+3, ""),
+				},
+				lateRoot: "alpha-00",
+			}
+			policy := orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour}
+			var deleted int
+			var err error
+			if bounded {
+				deleted, err = sweepClosedOrderTrackingRetentionBounded(store, now, policy, nil, 3)
+			} else {
+				deleted, _, err = sweepClosedOrderTrackingRetention(store, now, policy, nil, 0)
+			}
+			if deleted != 0 || !errors.Is(err, errWorkflowDeleteLiveDescendants) {
+				t.Fatalf("sweep = (%d, %v), want (0, %v)", deleted, err, errWorkflowDeleteLiveDescendants)
+			}
+			if store.rootQueries < 2 {
+				t.Fatalf("root-bead-id queries for %s = %d, want the per-run screen and the set-level re-check", store.lateRoot, store.rootQueries)
+			}
+			if len(store.batches) != 0 || store.deleteCalls != 0 {
+				t.Fatalf("DeleteBatch calls = %d, Delete calls = %d, want 0 and 0", len(store.batches), store.deleteCalls)
+			}
+			for i := range 3 {
+				id := fmt.Sprintf("alpha-%02d", i)
+				if _, err := store.Get(id); err != nil {
+					t.Fatalf("Get(%q): %v, want the expired run kept", id, err)
+				}
+			}
+		})
+	}
+}
+
+func TestOrderTrackingRetentionFallsBackWithoutBatchDeleter(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	for _, bounded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bounded=%t", bounded), func(t *testing.T) {
+			store := newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+2, "")
+			if _, ok := any(store).(beads.BatchDeleter); ok {
+				t.Fatal("fallback store unexpectedly implements BatchDeleter")
+			}
+			policy := orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour}
+			var deleted int
+			var err error
+			if bounded {
+				deleted, err = sweepClosedOrderTrackingRetentionBounded(store, now, policy, nil, 2)
+			} else {
+				deleted, _, err = sweepClosedOrderTrackingRetention(store, now, policy, nil, 0)
+			}
+			if err != nil || deleted != 2 || store.deleteCalls != 2 {
+				t.Fatalf("sweep = (%d, %v), Delete calls = %d, want (2, nil) and 2", deleted, err, store.deleteCalls)
+			}
+			for _, id := range []string{"alpha-00", "alpha-01"} {
+				if _, err := store.Get(id); !errors.Is(err, beads.ErrNotFound) {
+					t.Fatalf("Get(%q) = %v, want ErrNotFound", id, err)
+				}
+			}
+		})
+	}
+}
+
 func TestSweepClosedOrderTrackingRetentionKeepsLatestTenPerOrderAcrossTiers(t *testing.T) {
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
 	beadTime := now.Add(-48 * time.Hour)
@@ -4380,10 +5130,10 @@ func TestSweepClosedOrderTrackingRetentionKeepsLatestTenPerOrderAcrossTiers(t *t
 	)
 	store := beads.NewMemStoreFrom(100, seed, nil)
 
-	deleted, err := sweepClosedOrderTrackingRetention(store, now, orderTrackingRetentionPolicy{
+	deleted, _, err := sweepClosedOrderTrackingRetention(store, now, orderTrackingRetentionPolicy{
 		deleteAfterClose: 24 * time.Hour,
 		retainLast:       minClosedOrderTrackingRetained,
-	}, nil)
+	}, nil, 0)
 	if err != nil {
 		t.Fatalf("sweepClosedOrderTrackingRetention: %v", err)
 	}
@@ -4462,10 +5212,10 @@ func TestSweepClosedOrderTrackingRetentionRetainsRootsThatStillOwnOpenSteps(t *t
 		err     error
 	)
 	logOutput := captureWispGCLog(t, func() {
-		deleted, err = sweepClosedOrderTrackingRetention(store, now, orderTrackingRetentionPolicy{
+		deleted, _, err = sweepClosedOrderTrackingRetention(store, now, orderTrackingRetentionPolicy{
 			deleteAfterClose: 24 * time.Hour,
 			retainLast:       minClosedOrderTrackingRetained,
-		}, nil)
+		}, nil, 0)
 	})
 	if err != nil {
 		t.Fatalf("sweepClosedOrderTrackingRetention: %v", err)
@@ -4554,10 +5304,10 @@ func TestSweepClosedOrderTrackingRetentionPrunesLegacyUnscopedTracking(t *testin
 	}
 	store := beads.NewMemStoreFrom(100, seed, nil)
 
-	deleted, err := sweepClosedOrderTrackingRetention(store, now, orderTrackingRetentionPolicy{
+	deleted, _, err := sweepClosedOrderTrackingRetention(store, now, orderTrackingRetentionPolicy{
 		deleteAfterClose: 24 * time.Hour,
 		retainLast:       minClosedOrderTrackingRetained,
-	}, nil)
+	}, nil, 0)
 	if err != nil {
 		t.Fatalf("sweepClosedOrderTrackingRetention: %v", err)
 	}
@@ -4595,10 +5345,10 @@ func TestSweepClosedOrderTrackingRetentionRanksLatestByClosedReferenceTime(t *te
 	seed[0].UpdatedAt = now.Add(-25 * time.Hour)
 	store := beads.NewMemStoreFrom(100, seed, nil)
 
-	deleted, err := sweepClosedOrderTrackingRetention(store, now, orderTrackingRetentionPolicy{
+	deleted, _, err := sweepClosedOrderTrackingRetention(store, now, orderTrackingRetentionPolicy{
 		deleteAfterClose: 24 * time.Hour,
 		retainLast:       minClosedOrderTrackingRetained,
-	}, nil)
+	}, nil, 0)
 	if err != nil {
 		t.Fatalf("sweepClosedOrderTrackingRetention: %v", err)
 	}
@@ -4637,7 +5387,7 @@ func TestSweepClosedOrderTrackingRetentionAcrossStoresTracksSuccessfulStores(t *
 	result, err := sweepClosedOrderTrackingRetentionAcrossStores([]beads.Store{store}, now, orderTrackingRetentionPolicy{
 		deleteAfterClose: 24 * time.Hour,
 		retainLast:       minClosedOrderTrackingRetained,
-	}, nil)
+	}, nil, 0)
 	if err == nil {
 		t.Fatal("sweepClosedOrderTrackingRetentionAcrossStores err = nil, want delete failure")
 	}
@@ -4684,7 +5434,7 @@ func TestSweepClosedOrderTrackingRetentionDeletesForAnyConfiguredStorageTarget(t
 			}
 			store := beads.NewMemStoreFrom(100, seed, nil)
 
-			deleted, err := sweepClosedOrderTrackingRetention(store, now, policy, nil)
+			deleted, _, err := sweepClosedOrderTrackingRetention(store, now, policy, nil, 0)
 			if err != nil {
 				t.Fatalf("sweepClosedOrderTrackingRetention: %v", err)
 			}
@@ -6935,7 +7685,7 @@ func successfulExec(context.Context, string, string, []string) ([]byte, error) {
 
 // buildOrderDispatcherFromList builds a dispatcher from pre-scanned orders,
 // bypassing the filesystem scan. Returns nil if no auto-dispatchable orders.
-func buildOrderDispatcherFromList(aa []orders.Order, store beads.Store, ep events.Provider) orderDispatcher { //nolint:unparam // ep is nil in current tests but needed for event-gate tests
+func buildOrderDispatcherFromList(aa []orders.Order, store beads.Store, ep events.Provider) orderDispatcher { //nolint:unparam // ep is nil in most tests; the event-gate and event-fallback tests pass a provider
 	return buildOrderDispatcherFromListExec(aa, store, ep, nil, nil)
 }
 
@@ -7727,11 +8477,19 @@ func TestOrderDispatchConditionUsesScopedEnv(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cityDir, "scoped-marker"), []byte("ok\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	check := fmt.Sprintf(
-		`test "$GC_CITY_PATH" = '%s' && test "$GC_STORE_ROOT" = '%s' && test "$GC_STORE_SCOPE" = city && test "$(pwd -P)" = "$(cd '%s' && pwd -P)" && test -f scoped-marker`,
-		cityDir,
-		cityDir,
-		cityDir,
+	check := platformCommand(
+		fmt.Sprintf(
+			`test "$GC_CITY_PATH" = '%s' && test "$GC_STORE_ROOT" = '%s' && test "$GC_STORE_SCOPE" = city && test "$(pwd -P)" = "$(cd '%s' && pwd -P)" && test -f scoped-marker`,
+			cityDir,
+			cityDir,
+			cityDir,
+		),
+		fmt.Sprintf(
+			`if ($env:GC_CITY_PATH -eq %s -and $env:GC_STORE_ROOT -eq %s -and $env:GC_STORE_SCOPE -eq 'city' -and (Get-Location).ProviderPath -eq (Resolve-Path -LiteralPath %s).ProviderPath -and (Test-Path -LiteralPath 'scoped-marker' -PathType Leaf)) { exit 0 }; exit 1`,
+			psLiteral(cityDir),
+			psLiteral(cityDir),
+			psLiteral(cityDir),
+		),
 	)
 	ran := make(chan struct{}, 1)
 	fakeExec := func(_ context.Context, _, _ string, _ []string) ([]byte, error) {
@@ -7887,7 +8645,7 @@ func TestBuildOrderDispatcherCityPackLayers(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(sysOrderDir, "beads-health.toml"), `[order]
-exec = "scripts/beads-health.sh"
+exec = "scripts/beads-health"
 trigger = "cooldown"
 interval = "30s"
 `)
@@ -7898,7 +8656,7 @@ interval = "30s"
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(topoOrderDir, "wasteland-poll.toml"), `[order]
-exec = "scripts/wasteland-poll.sh"
+exec = "scripts/wasteland-poll"
 trigger = "cooldown"
 interval = "2m"
 `)
@@ -7949,7 +8707,7 @@ func TestBuildOrderDispatcherCityPackWithOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(sysOrderDir, "beads-health.toml"), `[order]
-exec = "scripts/beads-health.sh"
+exec = "scripts/beads-health"
 trigger = "cooldown"
 interval = "30s"
 `)
@@ -7959,7 +8717,7 @@ interval = "30s"
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(topoOrderDir, "wasteland-poll.toml"), `[order]
-exec = "scripts/wasteland-poll.sh"
+exec = "scripts/wasteland-poll"
 trigger = "cooldown"
 interval = "2m"
 `)
@@ -8021,7 +8779,7 @@ func TestBuildOrderDispatcherOverrideDisablesDropsFromDispatcher(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, sysOrdersDir+"/beads-health.toml", `[order]
-exec = "scripts/beads-health.sh"
+exec = "scripts/beads-health"
 trigger = "cooldown"
 interval = "30s"
 `)
@@ -8035,7 +8793,7 @@ interval = "30s"
 		t.Fatal(err)
 	}
 	writeFile(t, topoOrdersDir+"/wasteland-poll.toml", `[order]
-exec = "scripts/wasteland-poll.sh"
+exec = "scripts/wasteland-poll"
 trigger = "cooldown"
 interval = "2m"
 `)
@@ -8089,7 +8847,7 @@ func TestBuildOrderDispatcherOverrideNotFoundNonFatal(t *testing.T) {
 		}
 	}
 	writeFile(t, filepath.Join(sysOrderDir, "beads-health.toml"), `[order]
-exec = "scripts/beads-health.sh"
+exec = "scripts/beads-health"
 trigger = "cooldown"
 interval = "30s"
 `)

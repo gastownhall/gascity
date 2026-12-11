@@ -19,6 +19,8 @@ import (
 	"github.com/gastownhall/gascity/internal/execenv"
 	gitpkg "github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/reconcilekey"
+	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/sling"
 	"github.com/gastownhall/gascity/internal/sourceworkflow"
 	"github.com/gastownhall/gascity/internal/storeref"
@@ -114,7 +116,7 @@ func slingChildOutcomes(children []sling.SlingChildResult, storeRef string) []Sl
 			outcome.Conflict = &SlingChildConflict{
 				SourceBeadID:        c.SourceBeadID,
 				BlockingWorkflowIDs: append([]string{}, c.WorkflowIDs...),
-				Hint:                sourceWorkflowCleanupHint(c.SourceBeadID, storeRef),
+				Hint:                sourceWorkflowCleanupHint(c, storeRef),
 			}
 		}
 		out = append(out, outcome)
@@ -393,16 +395,25 @@ func slingStoreBeadID(body slingBody) string {
 	return strings.TrimSpace(body.Bead)
 }
 
-// sourceWorkflowCleanupHint renders the CLI command that clears the blocking
-// source workflow. Surfaced in the conflict response body so users can fix
-// the state without grepping docs.
-func sourceWorkflowCleanupHint(sourceBeadID, storeRef string) string {
-	args := []string{"gc workflow delete-source", sourceBeadID}
-	if storeRef = strings.TrimSpace(storeRef); storeRef != "" {
-		args = append(args, "--store-ref", storeRef)
+// sourceWorkflowCleanupHint renders the CLI commands that clear the blocking
+// source workflows, joined with "; ". Surfaced in the conflict response body so
+// users can fix the state without grepping docs. A convoy-tracked root carries
+// no gc.source_bead_id, so delete-source cannot see it and it needs `gc
+// workflow delete <root> --force` (the bare delete only previews).
+func sourceWorkflowCleanupHint(c *sourceworkflow.ConflictError, storeRef string) string {
+	var cmds []string
+	if c.HasSourceBeadRoots() {
+		args := []string{"gc", "workflow", "delete-source", c.SourceBeadID}
+		if storeRef = strings.TrimSpace(storeRef); storeRef != "" {
+			args = append(args, "--store-ref", storeRef)
+		}
+		args = append(args, "--apply")
+		cmds = append(cmds, shellquote.Join(args))
 	}
-	args = append(args, "--apply")
-	return strings.Join(args, " ")
+	for _, id := range c.ConvoyTrackedWorkflowIDs {
+		cmds = append(cmds, shellquote.Join([]string{"gc", "workflow", "delete", id, "--force"}))
+	}
+	return strings.Join(cmds, "; ")
 }
 
 // findSlingStore returns st's work store for sling operations and the scope
@@ -491,9 +502,9 @@ func (s *Server) slingStoreScopeForBead(beadID string) (rigName string, cityScop
 func (s *Server) sourceWorkflowStores() []sling.SourceWorkflowStore {
 	stores := make([]sling.SourceWorkflowStore, 0, len(s.state.BeadStores())+2)
 	cityStore := s.state.CityBeadStore()
-	if graphStore := relocatedGraphStore(s.state); graphStore != nil {
+	if graph, ok := relocatedGraphStore(s.state); ok {
 		stores = append(stores, sling.SourceWorkflowStore{
-			Store:    graphStore,
+			Store:    graph,
 			StoreRef: sourceworkflow.GraphStoreRef(s.state.CityName()),
 			Strict:   true,
 		})
@@ -523,9 +534,15 @@ func (s *Server) slingRunner() sling.SlingRunner {
 		return s.SlingRunnerFunc
 	}
 	return func(dir, command string, env map[string]string) (string, error) {
+		if reason := runtime.ShellCommandUnavailable(command); reason != "" {
+			return "", fmt.Errorf("sling query refused: %s", reason)
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "sh", "-c", command)
+		cmd, err := runtime.ShellCommandContext(ctx, command)
+		if err != nil {
+			return "", fmt.Errorf("running %q: %w", command, err)
+		}
 		if dir != "" {
 			cmd.Dir = dir
 		}
@@ -607,6 +624,13 @@ func (r apiBranchResolver) DefaultBranch(dir string) string {
 	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "origin/"))
 }
 
+func (r apiBranchResolver) BaseRefMissing(dir, ref string) bool {
+	if dir == "" {
+		dir = r.cityPath
+	}
+	return gitpkg.New(dir).BaseRefMissing(ref)
+}
+
 // apiNotifier implements sling.Notifier for the API context.
 type apiNotifier struct {
 	state State
@@ -654,6 +678,9 @@ func (r apiBeadRouter) Route(_ context.Context, req sling.RouteRequest) error {
 			runner := r.server.slingRunner()
 			if runner == nil {
 				return fmt.Errorf("custom sling_query requires a runner")
+			}
+			if err := sling.CheckSlingQueryBeadID(req.BeadID); err != nil {
+				return err
 			}
 			slingCmd, slingWarn := sling.BuildSlingCommandForAgent("sling_query", agentCfg.EffectiveSlingQuery(), req.BeadID, r.server.state.CityPath(), r.server.state.CityName(), agentCfg, cfg.Rigs)
 			if slingWarn != "" {

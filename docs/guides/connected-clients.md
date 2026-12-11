@@ -230,11 +230,12 @@ Sending a turn:
 
 | Inbound response | Meaning | What the client does |
 |---|---|---|
-| `404` with `code` `city-not-found` | The city is not running: it is starting, restarting, or stopped. | Wait until `GET /v0/cities` lists it with `running: true`, register the adapter again, then resend with the same `provider_message_id`. |
+| `503` with `Retry-After` and a `detail` starting `city_starting:` | The city is known and still starting. | Wait for `Retry-After`, or until `GET /v0/cities` lists the city with `running: true`; register the adapter again, then resend with the same `provider_message_id`. |
+| `404` with `code` `city-not-found` | The city is unknown, stopped, or failed to initialize. | Wait until `GET /v0/cities` lists it with `running: true`, register the adapter again, then resend with the same `provider_message_id`. |
 | No response (connection refused or dropped) | The supervisor is restarting, or the answer was lost. | Same as `city-not-found`. |
 | `401` / `403` | The write was refused: a missing or rejected write grant (`X-GC-City-Write`), a missing `X-GC-Request` header, or a read-only supervisor (one bound to a non-localhost address). | Fix the credential or configuration, then resend with the same `provider_message_id`. |
 | other `4xx` | The turn is malformed or its state is corrupt. | Drop it; retrying fails the same way. |
-| `5xx` | A store fault; the agent was not notified. A `503` with `detail` `external messaging not enabled` does not clear on its own: the city's bead store did not open, and an operator must repair it and restart the city. | Retry with the same `provider_message_id`. |
+| other `5xx` | A store fault; the agent was not notified. A `503` with `detail` `external messaging not enabled` does not clear on its own: the city's bead store did not open, and an operator must repair it and restart the city. | Retry with the same `provider_message_id`. |
 | `200`, no target | No binding or route matched. | Add a route or bind the conversation. |
 
 The city-scoped routes answer only while the city is running; see
@@ -420,9 +421,10 @@ func retry(what string, op func() error) error {
 }
 
 // retryable reports whether resending can succeed: the supervisor did not
-// answer, the city is not running, or a transient fault (5xx). Registering
-// answers city-not-found until the city runs, so retrying it doubles as the
-// readiness check.
+// answer, the city is not running, or a transient fault (5xx, which includes
+// the city_starting 503 of a city that is still starting). Registering
+// answers city-not-found or city_starting until the city runs, so retrying it
+// doubles as the readiness check.
 func retryable(err error) bool {
 	var apiErr *apiError
 	if errors.As(err, &apiErr) {
