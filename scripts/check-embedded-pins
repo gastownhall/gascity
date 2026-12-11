@@ -13,8 +13,13 @@ Checks:
   releases  deps.env BD_VERSION is the latest published (non-prerelease)
             gastownhall/beads release, and DOLT_VERSION is at least the Dolt
             version that beads release qualifies (scripts/ci/install-dolt.sh
-            at the tag). --bd-advisory (RC Gate) turns a newer beads release
-            into a warning and checks Dolt against the pinned bd instead.
+            at the tag). A latest release on a newer major.minor series than
+            BD_VERSION is a warning, and Dolt is checked against the pinned bd:
+            gc moves bd series in a minor release (bridge policy), so a new
+            beads minor must not turn main's nightly red. A newer patch on the
+            pinned series stays an error, also after a newer series ships. --bd-advisory (RC Gate) turns any
+            newer beads release into a warning and checks Dolt against the
+            pinned bd.
             beads measures each Dolt release before raising its pin (Dolt
             2.3.x regressed DOLT_RESET('--hard')), so DOLT_VERSION never falls
             below the qualified pin. It can sit above it: Gas City keeps its
@@ -23,7 +28,8 @@ Checks:
 The public gastown/gascity pack pins are checked against the registry by
 scripts/update-bundled-gastown-pack --check.
 
---latest-bd and --bd-qualified-dolt replace the GitHub lookups (offline tests).
+--latest-bd, --latest-bd-in-series and --bd-qualified-dolt replace the GitHub
+lookups (offline tests).
 """
 
 from __future__ import annotations
@@ -59,6 +65,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--skip-releases", action="store_true", help="skip the bd/dolt release checks")
     parser.add_argument("--skip-stale", action="store_true", help="skip the superseded-pin scan of examples and docs")
     parser.add_argument("--latest-bd", help="latest beads release tag (skips the GitHub lookup)")
+    parser.add_argument(
+        "--latest-bd-in-series",
+        help="latest beads release on BD_VERSION's major.minor series, when --latest-bd is a newer "
+        "series (skips the GitHub lookup)",
+    )
     parser.add_argument("--bd-qualified-dolt", help="Dolt version the beads release qualifies (skips the lookup)")
     parser.add_argument(
         "--bd-advisory",
@@ -79,7 +90,9 @@ def main() -> int:
     if not args.skip_stale:
         errors += check_stale(root)
     if not args.skip_releases:
-        errors += check_releases(root, args.latest_bd, args.bd_qualified_dolt, args.bd_advisory)
+        errors += check_releases(
+            root, args.latest_bd, args.bd_qualified_dolt, args.bd_advisory, args.latest_bd_in_series
+        )
     for error in errors:
         print(f"error: {error}", file=sys.stderr)
     if errors:
@@ -190,6 +203,22 @@ def latest_release_tag(repo: str) -> str:
     return json.loads(fetch(f"https://api.github.com/repos/{repo}/releases/latest"))["tag_name"]
 
 
+def latest_series_release_tag(repo: str, series: tuple[int, ...]) -> str | None:
+    """Newest published (non-draft, non-prerelease) release tag on a major.minor series."""
+    best: tuple[tuple[int, ...], str] | None = None
+    for page in range(1, 6):
+        releases = json.loads(fetch(f"https://api.github.com/repos/{repo}/releases?per_page=100&page={page}"))
+        for release in releases:
+            if release.get("draft") or release.get("prerelease"):
+                continue
+            version = release_version(release["tag_name"])
+            if version is not None and version[:2] == series[:2] and (best is None or version > best[0]):
+                best = (version, release["tag_name"])
+        if len(releases) < 100:
+            break
+    return best[1] if best else None
+
+
 def beads_qualified_dolt(tag: str) -> str:
     script = fetch(f"https://raw.githubusercontent.com/{BEADS_REPO}/{tag}/scripts/ci/install-dolt.sh").decode()
     match = re.search(r'^readonly version="([^"]+)"', script, re.M)
@@ -207,19 +236,42 @@ def release_version(value: str) -> tuple[int, ...] | None:
     return parts + (0,) * (3 - len(parts))
 
 
-def check_releases(root: Path, latest_bd: str | None, qualified_dolt: str | None, bd_advisory: bool) -> list[str]:
+def check_releases(
+    root: Path,
+    latest_bd: str | None,
+    qualified_dolt: str | None,
+    bd_advisory: bool,
+    latest_in_series: str | None = None,
+) -> list[str]:
     env = deps_env(root)
     bd = env.get("BD_VERSION", "")
     dolt = env.get("DOLT_VERSION", "")
     errors: list[str] = []
     online = qualified_dolt is None
+    offline_series = latest_bd is not None
     latest_bd = latest_bd or latest_release_tag(BEADS_REPO)
     qualifying_bd = latest_bd
     if bd != latest_bd:
         message = f"deps.env BD_VERSION={bd}, latest beads release is {latest_bd}"
+        pinned, latest = release_version(bd), release_version(latest_bd)
         if bd_advisory:
             print(f"::warning title=bd pin behind latest beads release::{message}")
             qualifying_bd = bd
+        elif pinned is not None and latest is not None and pinned[:2] < latest[:2]:
+            series = f"{pinned[0]}.{pinned[1]}"
+            print(
+                f"::warning title=bd pin on an older beads series::deps.env BD_VERSION={bd} is on the "
+                f"{series} series; beads {latest_bd} is out. gc moves bd series in a minor release "
+                f"(bridge policy), so this is advisory; Dolt is checked against the pinned {bd}"
+            )
+            qualifying_bd = bd
+            if latest_in_series is None and not offline_series:
+                latest_in_series = latest_series_release_tag(BEADS_REPO, pinned)
+            newest = release_version(latest_in_series) if latest_in_series else None
+            if newest is not None and newest > pinned:
+                errors.append(
+                    f"deps.env BD_VERSION={bd}, latest beads release on the {series} series is {latest_in_series}"
+                )
         else:
             errors.append(message)
     qualified_dolt = qualified_dolt or beads_qualified_dolt(qualifying_bd)

@@ -47,6 +47,7 @@ func (p Profile) String() string {
 type ProfileBackend interface {
 	Provider
 	AttachmentObserverWithError
+	BackgroundWorkObserver
 	BackgroundWorkStopper
 	DeadRuntimeSessionChecker
 	DialogProvider
@@ -101,6 +102,7 @@ func NewFakeProfile(p Profile, b ProfileBackend) Provider {
 		return tmuxProfile{
 			Provider:                      core,
 			AttachmentObserverWithError:   b,
+			BackgroundWorkObserver:        b,
 			BackgroundWorkStopper:         b,
 			DeadRuntimeSessionChecker:     b,
 			DialogProvider:                b,
@@ -146,7 +148,7 @@ func NewFakeProfile(p Profile, b ProfileBackend) Provider {
 	case ProfileHerdr:
 		return herdrProfile{core, b, b, b, b, b, localTranscriptTrait{}}
 	case ProfileK8s:
-		return k8sProfile{core, b, b, timed, sharedListingTrait{}}
+		return k8sProfile{core, b, b, b, timed, sharedListingTrait{}}
 	case ProfileExec, ProfileExecV2:
 		return execProfile{core, b, b, b, b, b, b, b, timed, probeBudgetTrait{}, execObserveTrait{core, b, p == ProfileExecV2}, execHostFSTrait{}}
 	case ProfileSSH:
@@ -244,6 +246,7 @@ type (
 	tmuxProfile struct {
 		Provider
 		AttachmentObserverWithError
+		BackgroundWorkObserver
 		BackgroundWorkStopper
 		DeadRuntimeSessionChecker
 		DialogProvider
@@ -325,6 +328,7 @@ type (
 		Provider
 		ListingAttestation
 		RelaunchProvider
+		LivenessObserverWithError
 		sleepTrait
 		sharedListingTrait
 	}
@@ -716,6 +720,18 @@ func (f FullFake) FreshActivity(name string) (time.Time, error) {
 		return at, nil
 	}
 	return f.Activity[name], nil
+}
+
+// HasBackgroundWork implements [BackgroundWorkObserver]: a running session has no
+// background work, and a session that is not running cannot be looked at.
+func (f FullFake) HasBackgroundWork(name string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Calls = append(f.Calls, Call{Method: "HasBackgroundWork", Name: name})
+	if _, running := f.sessions[name]; !running {
+		return false, fmt.Errorf("background work of %q: %w", name, ErrSessionNotFound)
+	}
+	return false, nil
 }
 
 // RuntimeInventory implements [InventoryProvider]: every running session,

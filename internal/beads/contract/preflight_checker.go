@@ -103,6 +103,20 @@ type PreflightChecker struct {
 	// caller that cannot supply this value still gets a correct, if partial,
 	// check on the main lane alone.
 	SchemaLatestIgnoredVersion int
+	// SchemaSeriesFloor is the lowest main-lane schema cursor of the linked
+	// beads library's release series (internal/beads.SchemaCursorSeriesFloor).
+	// AllowSchemaBehindMigrate consents only to a migration within that
+	// series: a database whose main cursor is below the floor fails the
+	// schema gate whatever the opt-in says (PHASE3 P3-03). Zero fails closed:
+	// the floor is taken to be the library's own ceiling, so an opt-in never
+	// crosses a series the caller did not state.
+	SchemaSeriesFloor int
+	// SchemaSeries is the linked beads library's release series as
+	// "major.minor" (internal/beads.SchemaCursorSeries). The opt-in is also
+	// inert when the bd that `bd context` reports is of an older series. Empty
+	// reads the series from the linked library's own version; when that is
+	// unconfirmable too, only the floor rule applies.
+	SchemaSeries string
 }
 
 // Check runs the beads backend preflight for scope and returns typed diagnostics.
@@ -157,7 +171,7 @@ func (c PreflightChecker) Check(scope string) (PreflightResult, error) {
 			c.checkBDContextAgreement(metadata, bdCtx, bdCtxErr),
 			c.checkDoltModeSafe(metadata, bdCtx, bdCtxErr),
 			c.checkIdentityMatch(scope, metadata),
-			c.checkSchemaCompat(scope),
+			c.checkSchemaCompat(scope, bdVersionForSchemaCompat(bdCtx, bdCtxErr)),
 			c.checkBDVersionHint(bdCtx, bdCtxErr),
 			c.checkContractShape(metadata),
 		}
@@ -419,8 +433,13 @@ func (c PreflightChecker) checkIdentityMatch(scope string, metadata preflightMet
 // can actually open. This is the eligibility gate for native-store
 // activation: its verdict (not checkBDVersionHint's) decides PASS/FAIL.
 //
-// beads' own rule (internal/storage/schema/schema.go, vendored at
-// github.com/steveyegge/beads@v1.3.4):
+// beads' own rule (internal/storage/schema/schema.go; the line numbers below
+// are github.com/steveyegge/beads@v1.3.4's). beads v1.4.0 adds a migrate
+// consent gate in front of all of it: MigrateUp (schema.go:973-983 there)
+// refuses a store whose main lane is behind, before any write, with a
+// *MigrateConsentError, unless BD_ALLOW_MIGRATE or BD_ALLOW_REMOTE_MIGRATE is
+// set in the process environment or the caller is `bd migrate schema`. A
+// fresh database and one at the latest version never consult it.
 //   - DB schema AHEAD of the linked library's LatestVersion() (or, on the
 //     ignored lane, LatestIgnoredVersion()) is always refused: CheckForwardDrift
 //     (schema.go:161, backed by checkSchemaSkew, schema.go:133) runs
@@ -471,27 +490,27 @@ func (c PreflightChecker) checkIdentityMatch(scope string, metadata preflightMet
 // to native-open's own handshake failure rather than a preflight-time guess.
 // Add checkWireCompat as a new named check alongside this one once beads S6
 // ships a probe surface.
-func (c PreflightChecker) checkSchemaCompat(scope string) PreflightCheckResult {
+func (c PreflightChecker) checkSchemaCompat(scope, bdVersion string) PreflightCheckResult {
 	details := PreflightDetails{}
 	if c.DatabaseSchemaCursors == nil {
 		return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckWarn, "database schema cursor reader is not configured", details)
 	}
 	cursors, ok, err := c.DatabaseSchemaCursors(scope)
 	if err != nil || !ok {
-		// Mirrors checkIdentityMatch's external-endpoint deferral exactly: the
-		// direct SQL cursor probe dials as plaintext root and cannot authenticate
-		// an externally hosted beads-gateway (EIA-as-username + TLS credential
+		// Mirrors checkIdentityMatch's external-endpoint deferral: the direct
+		// SQL cursor probe dials as plaintext root and cannot authenticate an
+		// externally hosted beads-gateway (EIA-as-username + TLS credential
 		// command only), so a probe failure there is routine, not evidence of a
 		// schema mismatch. For such an endpoint beads' own open-time gates are
 		// the authoritative check — CheckForwardDrift refuses forward schema
-		// skew unconditionally on every open, and a behind schema is gated
-		// behind the shared/remote migrate consent gate — so defer to native
-		// open rather than guessing here and degrading an otherwise-healthy
-		// external city to BdStore. A local endpoint, whose probe should have
-		// succeeded, still degrades so its genuine probe failure is not
-		// silently ignored.
+		// skew unconditionally on every open, and a behind schema meets the
+		// shared/remote migrate consent gate — so defer to native open rather
+		// than guessing here and degrading an otherwise-healthy external city
+		// to BdStore. A local endpoint, whose probe should have succeeded,
+		// still degrades so its genuine probe failure is not silently ignored.
+		// For an opted-in city the deferral WARNs (deferredSchemaCompat).
 		if c.DeferIdentityToNativeOpen != nil && c.DeferIdentityToNativeOpen(scope) {
-			return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckPass, "database schema deferred to native-open verification (external endpoint)", details)
+			return c.deferredSchemaCompat(scope, details)
 		}
 		// A probe failure is not evidence of a schema mismatch — only that the
 		// signal could not be read (e.g. the database is unreachable). Degrade
@@ -500,15 +519,89 @@ func (c PreflightChecker) checkSchemaCompat(scope string) PreflightCheckResult {
 	}
 	details.SchemaVersion = cursors.Main
 	allowBehind := c.AllowSchemaBehindMigrate != nil && c.AllowSchemaBehindMigrate(scope)
-	if result, failed := c.schemaLaneFailure("main", cursors.Main, c.schemaLatestVersion(), allowBehind, details); failed {
+	var optInRefused string
+	if allowBehind {
+		if optInRefused = c.crossSeriesRefusal(cursors.Main, bdVersion); optInRefused != "" {
+			allowBehind = false
+		}
+	}
+	if result, failed := c.schemaLaneFailure("main", cursors.Main, c.schemaLatestVersion(), allowBehind, optInRefused, details); failed {
 		return result
 	}
 	if cursors.IgnoredChecked {
-		if result, failed := c.schemaLaneFailure("ignored", cursors.Ignored, c.SchemaLatestIgnoredVersion, allowBehind, details); failed {
+		if result, failed := c.schemaLaneFailure("ignored", cursors.Ignored, c.SchemaLatestIgnoredVersion, allowBehind, optInRefused, details); failed {
 			return result
 		}
 	}
 	return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckPass, "database schema is compatible with the linked beads library", details)
+}
+
+// deferredSchemaCompat is checkSchemaCompat's verdict for an external endpoint
+// whose cursors the direct probe could not read. Beads' shared/remote migrate
+// consent gate guards a behind schema at native open only while gc withholds
+// that gate's consent. An opted-in city's open carries it
+// (BD_ALLOW_REMOTE_MIGRATE), and with the cursors unread neither series rule
+// (crossSeriesRefusal) could run, so a deferral PASS would let the linked
+// library migrate the database across a series unchecked (PHASE3 P3-03). For
+// an opted-in city the deferral therefore WARNs, which keeps the scope on
+// BdStore; otherwise it PASSes and native open decides.
+func (c PreflightChecker) deferredSchemaCompat(scope string, details PreflightDetails) PreflightCheckResult {
+	if c.AllowSchemaBehindMigrate != nil && c.AllowSchemaBehindMigrate(scope) {
+		return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckWarn, "database schema could not be read on this external endpoint, so beads.allow_schema_behind_migrate cannot be checked against the linked beads series, and gc does not hand the linked library migrate consent it could not check: turn the opt-in off to defer the schema to native-open verification, and migrate a behind database with `bd migrate schema` from a bd of the linked library's series", details)
+	}
+	return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckPass, "database schema deferred to native-open verification (external endpoint)", details)
+}
+
+// crossSeriesRefusal reports why AllowSchemaBehindMigrate cannot consent to
+// migrating a database whose main cursor is mainCursor, or "" when it can.
+// The opt-in never crosses a beads series (PHASE3 P3-03, OD-P3-1):
+//
+//   - a main cursor below the linked series' floor (SchemaSeriesFloor) would
+//     be migrated across a series, one-way, by the linked library;
+//   - a pinned bd of an older series than the library's (bdVersion, from
+//     `bd context`) would then refuse the store the library migrated.
+//
+// Either move is the operator's own `bd migrate schema`. An unknown bd
+// version leaves the floor rule alone to decide.
+func (c PreflightChecker) crossSeriesRefusal(mainCursor int, bdVersion string) string {
+	floor := c.SchemaSeriesFloor
+	if floor <= 0 {
+		floor = c.schemaLatestVersion()
+	}
+	if mainCursor < floor {
+		return fmt.Sprintf("its main-lane schema %d is below the linked beads series' floor %d, and beads.allow_schema_behind_migrate never migrates a database across a beads series", mainCursor, floor)
+	}
+	series := strings.TrimSpace(c.SchemaSeries)
+	if series == "" {
+		library := c.linkedBeadsLibrary()
+		if library.unconfirmableReason() != "" {
+			return ""
+		}
+		series = strings.TrimPrefix(semver.MajorMinor(canonicalSemver(library.Version)), "v")
+	}
+	bd := canonicalSemver(bdVersion)
+	lib := "v" + strings.TrimPrefix(series, "v")
+	if series == "" || !semver.IsValid(bd) || !semver.IsValid(lib) {
+		return ""
+	}
+	if semver.Compare(semver.MajorMinor(bd), semver.MajorMinor(lib)) < 0 {
+		return fmt.Sprintf("the pinned bd %s is of an older beads series than the linked library's %s, which would refuse the database once the library migrated it, so beads.allow_schema_behind_migrate does not apply", strings.TrimSpace(bdVersion), series)
+	}
+	return ""
+}
+
+// canonicalSemver prefixes a bare version with "v" for golang.org/x/mod/semver.
+func canonicalSemver(version string) string {
+	return "v" + strings.TrimPrefix(strings.TrimSpace(version), "v")
+}
+
+// bdVersionForSchemaCompat is the pinned bd's own semver as checkSchemaCompat
+// reads it: empty when bd context could not be read.
+func bdVersionForSchemaCompat(ctx PreflightBDContext, err error) string {
+	if err != nil {
+		return ""
+	}
+	return ctx.BDVersion
 }
 
 // schemaLaneFailure checks one schema lane (main or ignored) against its
@@ -516,7 +609,10 @@ func (c PreflightChecker) checkSchemaCompat(scope string) PreflightCheckResult {
 // the lane does not fail. ceiling<=0 means the lane has no configured ceiling
 // to gate against (e.g. SchemaLatestIgnoredVersion left at its zero value by
 // a caller that cannot supply it), in which case the lane is never checked.
-func (c PreflightChecker) schemaLaneFailure(lane string, current, ceiling int, allowBehind bool, details PreflightDetails) (PreflightCheckResult, bool) {
+//
+// optInRefused, when set, says why the city's opt-in does not apply to this
+// database (crossSeriesRefusal), and replaces the "needs an opt-in" remedy.
+func (c PreflightChecker) schemaLaneFailure(lane string, current, ceiling int, allowBehind bool, optInRefused string, details PreflightDetails) (PreflightCheckResult, bool) {
 	if ceiling <= 0 {
 		return PreflightCheckResult{}, false
 	}
@@ -525,6 +621,10 @@ func (c PreflightChecker) schemaLaneFailure(lane string, current, ceiling int, a
 	case current > ceiling:
 		return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckFail,
 			fmt.Sprintf("database %s-lane schema is version %d, ahead of the linked beads library's schema %d; the linked library cannot open this database (schema skew)", lane, current, ceiling),
+			details), true
+	case current < ceiling && !allowBehind && optInRefused != "":
+		return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckFail,
+			fmt.Sprintf("database %s-lane schema is version %d, behind the linked beads library's schema %d; %s: migrate it first (`bd migrate schema` from a bd of the linked library's series, once every client of the database runs one)", lane, current, ceiling, optInRefused),
 			details), true
 	case current < ceiling && !allowBehind:
 		return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckFail,
@@ -629,7 +729,7 @@ func newerSemverCompatibleBD(bdVersion, libraryVersion string) bool {
 // same-series pin move must re-prove the schema premise for its own pair.
 //
 // gascity's own pins do not currently produce that pairing (BD_VERSION and
-// BD_CURRENT_VERSION are both v1.3.4), so this widening is not load-bearing
+// BD_CURRENT_VERSION are both v1.4.0), so this widening is not load-bearing
 // for the current bump. It is kept so that an operator running a bd from
 // elsewhere in a series whose schema identity has been checked is not refused
 // a native store for a skew that pair does not carry.

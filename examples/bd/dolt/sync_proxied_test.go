@@ -1,3 +1,5 @@
+//go:build unix
+
 package dolt_test
 
 // `gc dolt sync` on a bd-owned proxied city. bd starts and owns every scope's

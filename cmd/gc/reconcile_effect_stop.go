@@ -389,6 +389,7 @@ func stopChoice(v txView, work finalizeWork, probeErr error) finalizeChoice {
 	if v.Alloc != nil && v.Alloc.Snapshot != nil {
 		if e := v.Alloc.Snapshot.Entries[v.It.Key]; e != nil && e.AssignedWork != nil {
 			f.AssignedBead = strings.TrimSpace(e.AssignedWork.BeadID)
+			f.AssignedWorkflowRoot = strings.TrimSpace(e.AssignedWork.WorkflowRoot)
 		}
 	}
 	switch {
