@@ -392,6 +392,11 @@ type memoryOrderDispatcher struct {
 	// carryInapplicableReportsFrom hands it across dispatcher rebuilds, and the
 	// controller's webhook adapter hands every per-delivery dispatcher the same set.
 	inapplicableReported *inapplicableReportSet
+	// discardedCursorReports holds the event orders and discarded run cursors
+	// (bdCursorAcrossStores) this dispatcher has already warned about, keyed
+	// by scoped name and discarded seq, so each is reported once per
+	// dispatcher rather than on every tick.
+	discardedCursorReports inapplicableReportSet
 	// poursWork memoizes, per scoped order, whether its formula compiles to a
 	// WORK-class molecule (a v1 poured recipe), whose run evidence then lives
 	// in the order's target work store rather than the graph binding. Guarded
@@ -1040,17 +1045,16 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 	cursorFn := orders.CursorAcross(orderFrontDoorsForStores(storesForGate))
 	var eventHead uint64
 	if a.Trigger == "event" {
-		cursor, _, err := bdCursorAcrossStores(a.ScopedName(), nil, storesForGate...)
+		runCursor, err := bdCursorAcrossStores(a.ScopedName(), m.ep, storesForGate...)
 		if err != nil {
 			logDispatchError(m.stderr, "gc: order dispatch: reading event cursor for %s: %v", a.ScopedName(), err)
 			return false
 		}
-		start, head, err := m.eventCheckStart(scoped, cursor)
-		if err != nil {
-			logDispatchError(m.stderr, "gc: order dispatch: reading event head for %s: %v", a.ScopedName(), err)
-			return false
+		if runCursor.Discarded > 0 && m.discardedCursorReports.claim(fmt.Sprintf("%s\x00%d", scoped, runCursor.Discarded)) {
+			logDispatchError(m.stderr, "gc: order dispatch: %s", runCursor.discardedWarning(scoped))
 		}
-		eventHead = head
+		eventHead = runCursor.Head
+		start := m.eventCheckStart(scoped, runCursor)
 		cursorFn = func(string) uint64 {
 			return start
 		}
@@ -1639,10 +1643,11 @@ func (m *memoryOrderDispatcher) carryLastRunCacheFrom(prev *memoryOrderDispatche
 	}
 }
 
-// inapplicableReportSet is the set of orders already reported as
-// inapplicable, keyed by scoped name and backend. Its zero value is ready to
-// use and it is safe for concurrent use, so dispatchers that each live for
-// less than a controller boot can share one.
+// inapplicableReportSet is a claim-once set of report keys: the orders
+// already reported as inapplicable, keyed by scoped name and backend, or the
+// discarded event cursors already warned about. Its zero value is ready to use
+// and it is safe for concurrent use, so dispatchers that each live for less
+// than a controller boot can share one.
 type inapplicableReportSet struct {
 	mu   sync.Mutex
 	seen map[string]struct{}
@@ -1701,36 +1706,35 @@ func (m *memoryOrderDispatcher) reportInapplicable(a orders.Order, target execSt
 	})
 }
 
-// eventCheckStart returns the seq an event order's trigger check reads past,
-// and the event head read before the check, which a check that matches
-// nothing has read through (advanceEventFloor).
+// eventCheckStart returns the seq an event order's trigger check reads past.
+// c.Head, read before the check, is what a check that matches nothing has
+// read through (advanceEventFloor).
 //
-// cursor is the order's run cursor, the seq:<n> its last run stamped. The
-// check starts at the larger of it and the order's floor, so it reads only
-// the events recorded since its previous check. Without the floor, an order on
-// an event that stays absent re-reads from its last run on every pass, and one
-// that has never run re-reads the whole event history, every archive included.
+// c.Cursor is the order's run cursor, the highest seq:<n> its runs stamped at
+// or below the head. The check starts at the larger of it and the order's
+// floor, so it reads only the events recorded since its previous check.
+// Without the floor, an order on an event that stays absent re-reads from its
+// last run on every pass, and one that has never run re-reads the whole event
+// history, every archive included.
 //
 // An order that has never run starts where the controller began watching it
 // (watchEventOrders), however many passes its first check waits: an event
 // recorded since then fires it, history recorded before then is not replayed.
-// Floors and starts are memory only. A controller restart forgets them, so an
-// order that has run resumes from its run cursor, catching up on events
-// recorded while no controller watched, and one that has not starts where the
-// new controller began watching.
-func (m *memoryOrderDispatcher) eventCheckStart(scoped string, cursor uint64) (start, head uint64, err error) {
+// An order whose every run cursor is above the head ran against an event log
+// that has since restarted, so it has run: it reads the restarted log from
+// its start. Floors and starts are memory only. A controller restart forgets
+// them, so an order that has run resumes from its run cursor, catching up on
+// events recorded while no controller watched, and one that has not starts
+// where the new controller began watching.
+func (m *memoryOrderDispatcher) eventCheckStart(scoped string, c eventOrderCursor) uint64 {
 	if m.ep == nil {
-		return cursor, 0, nil
-	}
-	head, err = m.ep.LatestSeq()
-	if err != nil {
-		return 0, 0, err
+		return c.Cursor
 	}
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
 	floor, seen := m.eventFloors[scoped]
-	if !seen && cursor == 0 {
-		floor = head
+	if !seen && !c.hasRun() {
+		floor = c.Head
 		if seed, watched := m.eventSeeds[scoped]; watched {
 			floor = seed
 		}
@@ -1739,7 +1743,7 @@ func (m *memoryOrderDispatcher) eventCheckStart(scoped string, cursor uint64) (s
 		}
 		m.eventFloors[scoped] = floor
 	}
-	return max(cursor, floor), head, nil
+	return max(c.Cursor, floor)
 }
 
 // watchEventOrders records the event head as the start of every event order

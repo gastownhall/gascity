@@ -2099,6 +2099,7 @@ go_test(
         "order_dispatch_work_class_test.go",
         "order_dynamic_integration_test.go",
         "order_enabled_filter_test.go",
+        "order_event_cursor_reset_test.go",
         "order_exec_escaped_groups_test.go",
         "order_gate_budget_test.go",
         "order_outcome_test.go",
