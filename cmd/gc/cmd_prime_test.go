@@ -224,6 +224,16 @@ func TestPrimeInjectMailContentSurfacesUnreadMailForPromptlessWake(t *testing.T)
 	if !strings.Contains(got, "please review the auth PR") {
 		t.Fatalf("prime mail injection missing the seeded message body:\n%s", got)
 	}
+	assertMailFooterNamesOnlyMailbox(t, "standalone prime injection", got, "mayor")
+
+	// The SessionStart hook itself, with no GC_SESSION_ID to resolve a session
+	// from, names the alias it read the mail for, not the human mailbox the
+	// empty-id auto-handoff target falls back to.
+	hook := primeHookContextSuffix(cityDir, nil, nil, true, primeHookContext{HookEventName: "SessionStart"}, io.Discard, false)
+	if !strings.Contains(hook.text, "please review the auth PR") {
+		t.Fatalf("SessionStart hook context missing the seeded message body:\n%s", hook.text)
+	}
+	assertMailFooterNamesOnlyMailbox(t, "SessionStart hook context", hook.text, "mayor")
 }
 
 // assertMailFooterNamesOnlyMailbox fails unless every 'gc mail inbox' command
