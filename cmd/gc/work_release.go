@@ -35,6 +35,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/sling"
 )
 
 // releaseWhy names the path a release runs for: its releasePolicies row.
@@ -57,7 +58,11 @@ type laneRule uint8
 const (
 	// laneDirect: demanded and claimable as released — gc.routed_to, or a
 	// fallback-eligible workflow root's run_target (else the fallback) — by a
-	// configured agent that runs generic sessions (CONTRACT C3 rule 2).
+	// configured agent that runs generic sessions (CONTRACT C3 rule 2). A
+	// taken-over input's run_target counts too (takenOverRunTarget): its
+	// launch cleared it, so it is a route a release stamped since, such as
+	// the workflow-held keep's (stampHeldInputRoute), and route recovery
+	// carries it into gc.routed_to once the claim is released.
 	laneDirect laneRule = iota
 	// laneCarried: laneDirect's routes, plus a plain bead's run_target or the
 	// fallback ReleaseWorkBead stamps on it, which route recovery carries into
@@ -141,7 +146,11 @@ const (
 	keptUnservedRoute = "unserved-route"
 	keptMoved         = "moved"
 	keptDetachedHeld  = "detached-held" // its gc.detached probe did not attest the runtime dead
-	failedBudget      = "budget"
+	// keptWorkflowHeld prefixes the keep of a pool-routed claim a live
+	// attached workflow holds; the holding root IDs follow it
+	// (workflowHeldWhy).
+	keptWorkflowHeld = "workflow-held"
+	failedBudget     = "budget"
 )
 
 // errReleaseNoConfig defers a release of the claims a seat holds: without the
@@ -268,14 +277,38 @@ type ReleaseOpts struct {
 	// released, and the outcome is Refused with those claims Kept. A seat's
 	// own drain-ack uses it: it must finish such work before it acks.
 	RefuseStarted bool
+	// Graph resolves the graph binding a root attached to a claim may be
+	// poured into; the workflow-held keep reads it, then the claim's own
+	// store. It runs once per release, and only when the keep probes a claim:
+	// resolving opens the city's class plane, which most releases never need.
+	// ReleaseClaims fills it from its legs (WorkLegs.graphBinding) when the
+	// caller leaves it nil; a nil or zero binding reads the claim's own store
+	// alone.
+	Graph func() beads.GraphStore
+}
+
+// onceGraph is resolve, run at most once; nil resolves the zero binding.
+func onceGraph(resolve func() beads.GraphStore) func() beads.GraphStore {
+	if resolve == nil {
+		return func() beads.GraphStore { return beads.GraphStore{} }
+	}
+	var (
+		once  sync.Once
+		graph beads.GraphStore
+	)
+	return func() beads.GraphStore {
+		once.Do(func() { graph = resolve() })
+		return graph
+	}
 }
 
 // ReleaseOutcome is what a release did with each claim.
 type ReleaseOutcome struct {
 	Released, Kept, Failed []seatWorkHit
-	Why                    map[string]string // by bead ID, for Kept and Failed
-	Route                  map[string]string // by bead ID, for a claim kept unserved: the route it would take
-	Refused                bool              // RefuseStarted refused the release: Kept are the started claims
+	Why                    map[string]string   // by bead ID, for Kept and Failed
+	Route                  map[string]string   // by bead ID, for a claim kept unserved: the route it would take
+	Holders                map[string][]string // by bead ID, for a claim kept workflow-held: its live holding roots
+	Refused                bool                // RefuseStarted refused the release: Kept are the started claims
 }
 
 // strandedClaim is one claim kept because no lane serves it.
@@ -335,6 +368,9 @@ func ReleaseClaims(sw *SeatWork, scope ReleaseScope, seat releaseSeat, why relea
 	if err != nil && p.startedKeeps {
 		return ReleaseOutcome{}, err
 	}
+	if opts.Graph == nil {
+		opts.Graph = sw.Legs().graphBinding
+	}
 	return releaseListed(claims, why, seat, sw.Legs().cfg, opts), err
 }
 
@@ -360,6 +396,7 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 	if p.seatRoute {
 		fallback = seat.fallback
 	}
+	graph := onceGraph(opts.Graph)
 	for _, c := range mine {
 		if p.startedNamedKeeps && seat.keepsStarted(c.bead) {
 			keep(c, keptStarted)
@@ -369,7 +406,8 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 			keep(c, keptNamedIdentity)
 			continue
 		}
-		if route, served := releaseRoute(cfg, c.bead, fallback, p.lane); !served {
+		route, served := releaseRoute(cfg, c.bead, fallback, p.lane)
+		if !served {
 			keep(c, keptUnservedRoute)
 			out.Route[c.bead.ID] = route
 			continue
@@ -379,7 +417,25 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 			out.Why[c.bead.ID] = failedBudget
 			continue
 		}
-		switch kept, err := releaseServed(c, workAssignmentForStore(beads.WorkStore{Store: c.store}), p, fallback); {
+		wa := beads.WorkStore{Store: c.store}
+		if roots, err := workflowHeldRoots(c.bead, route, wa, cfg, graph); err != nil {
+			out.Failed = append(out.Failed, c)
+			out.Why[c.bead.ID] = err.Error()
+			continue
+		} else if len(roots) > 0 {
+			if err := stampHeldInputRoute(c, route); err != nil {
+				out.Failed = append(out.Failed, c)
+				out.Why[c.bead.ID] = err.Error()
+				continue
+			}
+			keep(c, workflowHeldWhy(roots))
+			if out.Holders == nil {
+				out.Holders = map[string][]string{}
+			}
+			out.Holders[c.bead.ID] = roots
+			continue
+		}
+		switch kept, err := releaseServed(c, workAssignmentForStore(wa), p, fallback); {
 		case kept != "":
 			keep(c, kept)
 		case err != nil:
@@ -390,6 +446,115 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 		}
 	}
 	return out
+}
+
+// workflowHeldRoots returns the live attached roots that hold b, a claim the
+// release would route, as route, to an agent running generic ephemeral
+// sessions (a pool): released, such a claim reopens for a second pool session
+// while the workflow's steps still run against it, one unit of work driven
+// twice (#8707). route is the release's own (releaseRoute): the claim's
+// gc.routed_to, or, for a graph-launched input, whose gc.routed_to and
+// gc.run_target the launch cleared (restampWorkBeadRouting), the seat's route
+// a carried release gives it, which the keep then stamps as the input's
+// gc.run_target (stampHeldInputRoute). Only those claims are held, and only
+// by a non-terminal root (sling.LiveWorkflowHolders): once the last root
+// ends, the next release gives the claim back as before. That is the
+// dead-assignee sweep's, every tick, once the seat has closed: it reads a
+// graph-launched input's route from that stamp (takenOverRunTarget). A
+// workflow root or a workflow step (gc.root_bead_id) is never held, so a dead
+// holder's step and a routeless or named-session claim are released as they
+// were. Nor is a claim no launch stamped (carriesLaunchStamp): it is released
+// unprobed, so a release pays the probe's reads only for claims a launch
+// marked. graph resolves the binding the probe also reads. A probe that
+// cannot read the roots returns an error and the claim is not released.
+func workflowHeldRoots(b beads.Bead, route string, work beads.WorkStore, cfg *config.City, graph func() beads.GraphStore) ([]string, error) {
+	if work == (beads.WorkStore{}) || sling.IsAttachedRoot(b) || strings.TrimSpace(b.Metadata[beadmeta.RootBeadIDMetadataKey]) != "" || !carriesLaunchStamp(b) {
+		return nil, nil
+	}
+	if route == "" || !findAgentByTemplate(cfg, route).SupportsGenericEphemeralSessions() {
+		return nil, nil
+	}
+	holders, err := sling.LiveWorkflowHolders(b, sling.WorkflowHolderScope{Work: work, Graph: graph()})
+	if err != nil {
+		return nil, fmt.Errorf("%s: probing attached workflows: %w", keptWorkflowHeld, err)
+	}
+	return sling.BeadIDs(holders), nil
+}
+
+// carriesLaunchStamp reports whether a launch marked b as the bead it runs
+// on: a v1 attach stamps molecule_id, a graph launch from b as its source
+// stamps workflow_id, and every graph launch stamps the takeover marker
+// gc.execution_routed_to (restampWorkBeadRouting). A plain re-sling clears the
+// takeover marker (clearGraphTakeoverRoute), so a convoy-first input re-slung
+// that way carries no stamp and is released unprobed, as before #8707.
+func carriesLaunchStamp(b beads.Bead) bool {
+	for _, key := range []string{beadmeta.MoleculeIDMetadataKey, "workflow_id", beadmeta.ExecutionRoutedToMetadataKey} {
+		if strings.TrimSpace(b.Metadata[key]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// takenOverInput reports whether b is an input a graph launch took over: a
+// plain work bead (no gc.kind) outside any workflow (no gc.root_bead_id)
+// carrying the takeover marker gc.execution_routed_to and no gc.routed_to.
+// The launch cleared its gc.routed_to and gc.run_target
+// (restampWorkBeadRouting), so that the workflow's steps are its only demand.
+func takenOverInput(b beads.Bead) bool {
+	return strings.TrimSpace(b.Metadata[beadmeta.KindMetadataKey]) == "" &&
+		strings.TrimSpace(b.Metadata[beadmeta.RootBeadIDMetadataKey]) == "" &&
+		strings.TrimSpace(b.Metadata[beadmeta.ExecutionRoutedToMetadataKey]) != "" &&
+		strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey]) == ""
+}
+
+// takenOverRunTarget is the gc.run_target of a taken-over input
+// (takenOverInput), which a workflow-held keep stamps (stampHeldInputRoute),
+// or "" for any other bead. The dead-assignee sweep and the confirmed-orphan
+// release read no seat route, so it is the route they serve such a claim by
+// once its seat has closed: every tick they probe it again, and once its
+// last root ends they release it. Route recovery then carries the
+// gc.run_target into gc.routed_to (carriedPoolRoute), as after a carried
+// release.
+func takenOverRunTarget(b beads.Bead) string {
+	if !takenOverInput(b) {
+		return ""
+	}
+	return strings.TrimSpace(b.Metadata[beadmeta.RunTargetMetadataKey])
+}
+
+// stampHeldInputRoute stamps route, the route a release kept c workflow-held
+// under, as c's gc.run_target when c is a taken-over input with none
+// (takenOverInput): a carried release, which routes such a claim by its seat,
+// runs once per seat event, and once the seat has closed only that stamp lets
+// the dead-assignee sweep serve the claim (takenOverRunTarget). Status,
+// assignee and affinity stay as they were. The write is decided on the live
+// row, which must still be assigned as c was read and still carry no route,
+// and fenced on its revision (fencedClaimMeta). A write that fails is
+// returned, and the release reports the claim failed, not kept.
+func stampHeldInputRoute(c seatWorkHit, route string) error {
+	routeless := func(b beads.Bead) bool {
+		return takenOverInput(b) && strings.TrimSpace(b.Metadata[beadmeta.RunTargetMetadataKey]) == ""
+	}
+	if !routeless(c.bead) {
+		return nil
+	}
+	assignee := strings.TrimSpace(c.bead.Assignee)
+	err := fencedClaimMeta(c.store, c.bead.ID, func(live beads.Bead) map[string]string {
+		if live.Status == "closed" || strings.TrimSpace(live.Assignee) != assignee || !routeless(live) {
+			return nil
+		}
+		return map[string]string{beadmeta.RunTargetMetadataKey: route}
+	})
+	if err != nil {
+		return fmt.Errorf("%s: stamping release route %s on %s: %w", keptWorkflowHeld, route, c.bead.ID, err)
+	}
+	return nil
+}
+
+// workflowHeldWhy is the keep reason of a claim roots hold.
+func workflowHeldWhy(roots []string) string {
+	return keptWorkflowHeld + ": " + strings.Join(roots, ",")
 }
 
 // releaseServed gives back one claim a lane serves, as p says: why it was
@@ -434,6 +599,8 @@ func releaseRoute(cfg *config.City, b beads.Bead, fallback string, lane laneRule
 			route = firstNonEmpty(runTarget, fallback)
 		case kind == "" && lane == laneCarried:
 			route = firstNonEmpty(runTarget, fallback)
+		case kind == "":
+			route = takenOverRunTarget(b)
 		}
 	}
 	if route == "" {
