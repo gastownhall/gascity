@@ -223,6 +223,15 @@ func TestPrimeInjectMailContentSurfacesUnreadMailForPromptlessWake(t *testing.T)
 	if !strings.Contains(got, "please review the auth PR") {
 		t.Fatalf("prime mail injection missing the seeded message body:\n%s", got)
 	}
+	// gastownhall/gascity#9059: the footer must name the mailbox it read
+	// (GC_ALIAS here, with GC_SESSION_ID unset), never the bare command an
+	// agent's tool shell would resolve to the human mailbox.
+	if !strings.Contains(got, "'gc mail inbox mayor'") {
+		t.Fatalf("prime mail injection footer does not name the alias mailbox mayor:\n%s", got)
+	}
+	if strings.Contains(got, "gc mail inbox human") || strings.Contains(got, "'gc mail inbox'") {
+		t.Fatalf("prime mail injection footer names the wrong (or bare) mailbox:\n%s", got)
+	}
 }
 
 // SessionStart hands the ordinary-mail read the provider it already built, so

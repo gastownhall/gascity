@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -110,5 +113,45 @@ func TestPrimeHookMailFootersNameOwnMailbox(t *testing.T) {
 	}
 	if strings.Contains(injection.text, "'gc mail inbox'") {
 		t.Fatalf("a bare 'gc mail inbox' footer survived:\n%s", injection.text)
+	}
+}
+
+// TestPrimeHookMailFooterWithoutSessionNamesAliasIdentity covers
+// gastownhall/gascity#9059 for a SessionStart whose GC_SESSION_ID is unset:
+// the auto-handoff target then resolves to human (the resolver's empty-id
+// rule), but the ordinary-mail block must name the first identity candidate
+// (GC_ALIAS here) — never human, and never the bare command an agent's tool
+// shell would resolve to the human mailbox.
+func TestPrimeHookMailFooterWithoutSessionNamesAliasIdentity(t *testing.T) {
+	clearGCEnv(t)
+	cityDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"demo\"\n"), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+	t.Setenv("GC_CITY", cityDir)
+	t.Setenv("GC_CITY_PATH", cityDir)
+	t.Setenv("GC_ALIAS", "mayor")
+
+	mp, code := openCityMailProvider(io.Discard, "test seed")
+	if mp == nil {
+		t.Fatalf("openCityMailProvider returned nil (code=%d)", code)
+	}
+	if _, err := mp.Send("worker", "mayor", "PR ready", "please review the auth PR"); err != nil {
+		t.Fatalf("seed Send: %v", err)
+	}
+
+	var stderr bytes.Buffer
+	injection := primeHookContextSuffix(cityDir, nil, nil, true, primeHookContext{HookEventName: "SessionStart"}, &stderr, false)
+
+	if !strings.Contains(injection.text, "please review the auth PR") {
+		t.Fatalf("SessionStart ordinary-mail block missing the seeded message:\n%s\nstderr=%s", injection.text, stderr.String())
+	}
+	if !strings.Contains(injection.text, "'gc mail inbox mayor'") {
+		t.Fatalf("SessionStart mail footer does not name the alias mailbox mayor:\n%s", injection.text)
+	}
+	if strings.Contains(injection.text, "gc mail inbox human") || strings.Contains(injection.text, "'gc mail inbox'") {
+		t.Fatalf("SessionStart mail footer names the wrong (or bare) mailbox:\n%s", injection.text)
 	}
 }
