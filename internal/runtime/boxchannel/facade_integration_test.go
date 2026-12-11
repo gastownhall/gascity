@@ -179,7 +179,7 @@ func TestHubFacadeExecPreservesBytesAndNonzeroExit(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
 	defer cancel()
-	argv, input := []string{"sample", "quoted ' value\n--", "\x00\xff"}, []byte("stdin\x00\xff")
+	argv, input := []string{"sample", "quoted ' value\n--", "\x00雪", "\ufffd"}, []byte("stdin\x00\xff")
 	type outcome struct {
 		result ExecResult
 		err    error
@@ -249,63 +249,83 @@ func TestHubFacadeRelaunchWaitsForItsOwnDeclaration(t *testing.T) {
 }
 
 func TestHubFacadeExecRefusesInvalidPayloadBeforeWriting(t *testing.T) {
-	rig := newFacadeRig(t, nil)
-	_, message, _, _, _ := authFixture(t)
-	peer := rig.handshake(t, message)
-	rig.ready(t, message, peer)
-	canceled, cancel := context.WithCancel(t.Context())
-	cancel()
-	localCtx, cancelLocal := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
-	defer cancelLocal()
 	for _, tc := range []struct {
-		name  string
-		ctx   context.Context
-		argv  []string
-		stdin []byte
+		name     string
+		canceled bool
+		argv     []string
+		stdin    []byte
+		want     string
+		invalid  string
 	}{
-		{name: "nil argv", ctx: localCtx},
-		{name: "empty argv", ctx: localCtx, argv: []string{}},
-		{name: "canceled", ctx: canceled, argv: []string{"private-canceled-command"}},
-		{name: "serialized limit", ctx: localCtx, argv: []string{"private-oversized-command"}, stdin: bytes.Repeat([]byte{0x37}, maxControlBytes)},
+		{name: "nil argv", want: "non-empty argv"},
+		{name: "empty argv", argv: []string{}, want: "non-empty argv"},
+		{name: "canceled", canceled: true, argv: []string{"private-canceled-command"}},
+		{name: "serialized limit", argv: []string{"private-oversized-command"}, stdin: bytes.Repeat([]byte{0x37}, maxControlBytes), want: "1048576"},
+		{name: "invalid UTF-8 ff", argv: []string{"private-invalid-ff", "\xff"}, want: "valid UTF-8", invalid: "\xff"},
+		{name: "invalid UTF-8 continuation", argv: []string{"private-invalid-continuation", "\x80"}, want: "valid UTF-8", invalid: "\x80"},
+		{name: "invalid UTF-8 truncated", argv: []string{"private-invalid-truncated", "\xe2\x82"}, want: "valid UTF-8", invalid: "\xe2\x82"},
+		{name: "invalid UTF-8 overlong", argv: []string{"private-invalid-overlong", "\xc0\xaf"}, want: "valid UTF-8", invalid: "\xc0\xaf"},
+		{name: "invalid UTF-8 surrogate", argv: []string{"private-invalid-surrogate", "\xed\xa0\x80"}, want: "valid UTF-8", invalid: "\xed\xa0\x80"},
+		{name: "invalid UTF-8 argv zero", argv: []string{"\xff", "private-invalid-argv-zero"}, want: "valid UTF-8", invalid: "\xff"},
+		{name: "invalid UTF-8 last argv", argv: []string{"private-invalid-last", "valid", "\xff"}, want: "valid UTF-8", invalid: "\xff"},
+		{name: "empty command before invalid UTF-8", argv: []string{"", "private-empty-command", "\xff"}, want: "non-empty argv", invalid: "\xff"},
+		{name: "invalid UTF-8 before canceled", canceled: true, argv: []string{"private-invalid-canceled", "\xff"}, want: "valid UTF-8", invalid: "\xff"},
+		{name: "invalid UTF-8 before serialized limit", argv: []string{"private-invalid-oversized", strings.Repeat("\xff", maxControlBytes+1)}, want: "valid UTF-8", invalid: "\xff"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := rig.hub.Exec(tc.ctx, message.Session, message.LaunchID, tc.argv, tc.stdin)
+			t.Parallel()
+			rig := newFacadeRig(t, nil)
+			_, message, _, _, _ := authFixture(t)
+			peer := rig.handshake(t, message)
+			rig.ready(t, message, peer)
+			localCtx, cancelLocal := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
+			defer cancelLocal()
+			if tc.canceled {
+				cancelLocal()
+			}
+			_, err := rig.hub.Exec(localCtx, message.Session, message.LaunchID, tc.argv, tc.stdin)
 			if err == nil || strings.Contains(err.Error(), "private-") {
 				t.Fatalf("invalid local exec was accepted or leaked payload: %v", err)
 			}
-			if tc.name != "canceled" && tc.ctx.Err() != nil {
-				t.Fatal("invalid local call waited for a peer instead of being refused locally")
+			if tc.want != "" && !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("local refusal = %v; want %q", err, tc.want)
+			}
+			for _, octet := range []byte(tc.invalid) {
+				if strings.IndexByte(err.Error(), octet) >= 0 {
+					t.Error("local refusal leaked an invalid argv byte")
+				}
+			}
+			if !tc.canceled && localCtx.Err() != nil {
+				t.Error("invalid local call waited for a peer instead of being refused locally")
 			}
 			if tc.name == "canceled" && !errors.Is(err, context.Canceled) {
 				t.Errorf("already-canceled call = %v", err)
 			}
-			if tc.name == "serialized limit" && !strings.Contains(err.Error(), "1048576") {
-				t.Errorf("serialized-limit refusal omits the 1 MiB bound: %v", err)
+
+			ctx, stop := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
+			defer stop()
+			done := make(chan error, 1)
+			go func() {
+				_, err := rig.hub.Exec(ctx, message.Session, message.LaunchID, []string{"barrier"}, nil)
+				done <- err
+			}()
+			frame, err := readPeerControl(peer)
+			if err != nil || frame.Request == nil || !slices.Equal(frame.Request.Args.Argv, []string{"barrier"}) {
+				t.Fatalf("invalid local payload reached the wire before the barrier: %+v, %v", frame, err)
+			}
+			answer := response{ID: frame.Request.ID}
+			if err := writePeerControl(peer, controlFrame{Response: &answer}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal("local refusals poisoned the usable connection")
 			}
 		})
-	}
-	ctx, stop := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
-	defer stop()
-	done := make(chan error, 1)
-	go func() {
-		_, err := rig.hub.Exec(ctx, message.Session, message.LaunchID, []string{"barrier"}, nil)
-		done <- err
-	}()
-	frame, err := readPeerControl(peer)
-	if err != nil || frame.Request == nil || !slices.Equal(frame.Request.Args.Argv, []string{"barrier"}) {
-		t.Fatalf("invalid local payload reached the wire before the barrier: %+v, %v", frame, err)
-	}
-	answer := response{ID: frame.Request.ID}
-	if err := writePeerControl(peer, controlFrame{Response: &answer}); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-ctx.Done():
-		t.Fatal("local refusals poisoned the usable connection")
 	}
 }
 
