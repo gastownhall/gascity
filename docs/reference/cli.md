@@ -2551,6 +2551,21 @@ registry set and ignore the current directory. Prune is a dry run unless
 whose directory was modified more recently than N days ago, protecting
 in-flight installs from a race.
 
+Repeat --protect-lock to retain pins from additional packs.lock-format files,
+such as rollback locks selected by your pack. A missing or invalid protected
+lock refuses the whole pass. References are read under the cache lock.
+
+On Linux, one snapshot under the cache lock checks cwd, open descriptors and
+mapped files for processes the caller can inspect. Permission-denied processes
+owned by another UID are counted by UID in the JSON receipt; other inspection
+failures retain eligible clones. Root receives no other-UID exemption. Processes
+in other mount namespaces are outside this check. Other platforms retain eligible
+clones. A process can acquire a path after inspection; this is not a lease.
+
+--json emits a receipt with reference sources and each entry decision. Failed
+removals remain would-prune with removal_error set and return a nonzero status;
+freed_bytes counts successful removals (or eligible bytes in a dry run).
+
 ```
 gc import prune [flags]
 ```
@@ -2559,7 +2574,9 @@ gc import prune [flags]
 |------|------|---------|-------------|
 | `--all-cities` | bool |  | Reference every city in the supervisor registry, ignoring the current directory |
 | `--apply` | bool |  | Delete unreferenced clones (default: dry run) |
+| `--json` | bool |  | Print a JSON prune receipt |
 | `--keep-days` | int | `7` | Never prune unreferenced clones modified within this many days |
+| `--protect-lock` | stringArray |  | Keep pins from this packs.lock-format file (repeatable; missing or invalid files refuse pruning) |
 
 ## gc import remove
 
