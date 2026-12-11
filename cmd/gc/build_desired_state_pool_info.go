@@ -560,6 +560,21 @@ func nonExpandingPoolIdentityPatchInfo(cfgAgent *config.Agent, info session.Info
 	return nonExpandingPoolIdentityPatch{metadata: metadata, title: title, addLabels: addLabels, removeLabels: removeLabels, aliasNeedsUpdate: aliasNeedsUpdate}
 }
 
+// normalizationLockError is the error the singleton identity collapse returns
+// for a failed locked repair. The alias lock staying busy past the build's wait
+// budget is no failure: the collapse is a repair, not a prerequisite for the
+// tick, so it is reported on the build's stderr and dropped, leaving the row as
+// read for the next tick to retry.
+func normalizationLockError(bp *agentBuildParams, canonical, beadID string, err error) error {
+	if errors.Is(err, session.ErrSessionIdentifierBusy) {
+		if bp.stderr != nil {
+			fmt.Fprintf(bp.stderr, "buildDesiredState: pool %q: singleton pool identity normalization for bead %s stalled on a busy session identifier lock; retrying next tick: %v\n", canonical, beadID, err) //nolint:errcheck
+		}
+		return nil
+	}
+	return fmt.Errorf("normalizing singleton pool identity for bead %s to %q: %w", beadID, canonical, err)
+}
+
 // normalizeNonExpandingPoolSessionInfo is the session.Info sibling of
 // normalizeNonExpandingPoolSessionBead. It computes the byte-identical singleton
 // pool-identity collapse (agent_name/alias/pool_slot metadata, title, and
@@ -592,13 +607,13 @@ func normalizeNonExpandingPoolSessionInfo(
 		})
 	}
 	if patch.aliasNeedsUpdate {
-		if err := session.WithCitySessionAliasLock(bp.cityPath, canonical, func() error {
+		if err := boundedSessionIdentifierLocks(bp, bp.cityPath, []string{canonical}, func() error {
 			if err := session.EnsureAliasAvailableWithConfigForOwner(beads.SessionStore{Store: bp.beadStore}, bp.city, canonical, info.ID, canonical); err != nil {
 				return err
 			}
 			return apply()
 		}); err != nil {
-			return info, fmt.Errorf("normalizing singleton pool identity for bead %s to %q: %w", info.ID, canonical, err)
+			return info, normalizationLockError(bp, canonical, info.ID, err)
 		}
 	} else if err := apply(); err != nil {
 		return info, fmt.Errorf("normalizing singleton pool identity for bead %s to %q: %w", info.ID, canonical, err)
