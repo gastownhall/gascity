@@ -814,6 +814,13 @@ func closeMatrixRejections() []closeMatrixRejection {
 			ok, err := cs.UpdateIfAssignment(id, "open", "", UpdateOpts{Metadata: StringMap{"gc.note": "value"}})
 			return !ok, err
 		}},
+		{"UpdateIfMatch", nil, func(cs *CachingStore, id string, preCloseRevision int64) (bool, error) {
+			// The close bumped the backing revision, so the cached
+			// pre-close revision is stale: a precondition failure is the
+			// expected rejection.
+			err := cs.UpdateIfMatch(id, preCloseRevision, UpdateOpts{Metadata: StringMap{"gc.note": "value"}})
+			return IsPreconditionFailed(err), nil
+		}},
 	}
 }
 
