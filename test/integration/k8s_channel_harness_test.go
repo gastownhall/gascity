@@ -88,6 +88,13 @@ func TestKindChannelHarnessSwitchIsIsolatedAcrossAllAndStages(t *testing.T) {
 					if !dialConfirmed {
 						t.Error("pod-dial candidate was never checked from the lane")
 					}
+					// ga-dqg6t7tx F1: a gc CLI is a gc-binary process the census would count
+					// as a helper, so the counted smoke reaches the controller over its HTTP API.
+					for _, call := range calls {
+						if call.Tool == "gc" && len(call.Args) > 0 && (call.Args[0] == "sling" || (len(call.Args) > 1 && call.Args[0] == "bd" && call.Args[1] == "show")) {
+							t.Errorf("the counted channel smoke ran a gc CLI: gc %s", strings.Join(call.Args, " "))
+						}
+					}
 				}
 				for _, call := range kindChannelCalls(t, f) {
 					if call.Tool == "claude" || strings.Contains(strings.Join(call.Args, " "), "claude-credentials") {

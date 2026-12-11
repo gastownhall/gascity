@@ -4,8 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ga-b2duv677 extends the existing build_report fixture, not the channel wire.
@@ -399,7 +403,7 @@ func kindChannelEvidenceFixture() map[string]any {
 	}
 	return map[string]any{
 		"enabled": true, "run_id": "41", "sha": strings.Repeat("a", 40),
-		"image_config": "sha256:" + strings.Repeat("c", 64), "image_manifest": "sha256:" + strings.Repeat("d", 64),
+		"image_config": "sha256:" + strings.Repeat("c", 64), "image_manifest": "sha256:" + strings.Repeat("d", 64), "image_source": "inspect",
 		"commands": []any{map[string]any{"argv": []string{"bash", "contrib/k8s/kind/harness.sh", "all"}, "cwd": "/scratch/source 雪", "returncode": 0}},
 		"listener": map[string]any{
 			"listen": "192.0.2.19:41791", "endpoint": "wss://203.0.113.17:41791", "owner_pid": 501,
@@ -410,7 +414,7 @@ func kindChannelEvidenceFixture() map[string]any {
 		},
 		"probe":  map[string]any{"authenticated": true, "launch_secret": true, "hub_execs": 1},
 		"mhol":   map[string]any{"state": "not_run"},
-		"audit":  map[string]any{"jsonl": "", "returncode": 0, "complete": true, "user": "system:serviceaccount:gc:controller", "namespace": "gc", "start": "2026-01-01T00:00:00.000Z", "end": "2026-01-01T00:00:00.200Z", "block_kind": "steady"},
+		"audit":  map[string]any{"jsonl": "", "returncode": 0, "complete": true, "user": "system:serviceaccount:gc:controller", "user_source": "kubectl-auth-whoami", "namespace": "gc", "start": "2026-01-01T00:00:00.000Z", "end": "2026-01-01T00:00:00.200Z", "block_kind": "steady"},
 		"census": map[string]any{"cadence_ms": 100, "returncode": 0, "controller_pid": 501, "controller_start_ticks": "100", "samples": samples},
 	}
 }
@@ -461,4 +465,187 @@ func kindChannelJSONLines(t *testing.T, events []map[string]any) string {
 		out.WriteByte('\n')
 	}
 	return out.String()
+}
+
+// ga-dqg6t7tx round 1 (F1): the judge counts a helper only when it is the
+// controller's own binary. A non-gc child of the controller (a shell, sleep)
+// is retained in the raw samples but is not a provider-building helper.
+func TestKindChannelEvidenceOnlyGCBinaryProcessesMakeBlockDirty(t *testing.T) {
+	ch := kindChannelEvidenceFixture()
+	for _, row := range ch["census"].(map[string]any)["samples"].([]any) {
+		sample := row.(map[string]any)
+		bystander := kindChannelProcessFixture(601, "200", []string{"sleep", "1"})
+		bystander["ppid"] = 501
+		bystander["exe"] = "/usr/bin/sleep"
+		sample["processes"] = append(sample["processes"].([]any), bystander)
+	}
+	out := kindChannelReport(t, ch)
+	if out["cleanliness"] != "CLEAN" || out["controller_only_verdict"] != "pass" {
+		t.Errorf("a non-gc child of the controller made the block %v/%v, want CLEAN/pass", out["cleanliness"], out["controller_only_verdict"])
+	}
+	if raw := kindReportMap(t, out["census"])["samples"]; len(raw.([]any)) != 3 {
+		t.Error("the census dropped raw samples")
+	}
+}
+
+// ga-dqg6t7tx round 1 (F1): the sampler must see a gc process that is NOT a
+// descendant of the controller; only recording descendants reads it as clean.
+func TestKindChannelCensusSamplerRecordsGCProcessesOutsideTheControllerTree(t *testing.T) {
+	dir := t.TempDir()
+	sleepPath, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skipf("no sleep binary to copy: %v", err)
+	}
+	body, err := os.ReadFile(sleepPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gc := filepath.Join(dir, "gc")
+	if err := os.WriteFile(gc, body, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	start := func(name string, args ...string) *exec.Cmd {
+		cmd := exec.Command(name, args...)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+		return cmd
+	}
+	controller := start(gc, "30")
+	outsider := start(gc, "31") // same binary, not a child of the controller
+	out, env, stop := filepath.Join(dir, "census.jsonl"), filepath.Join(dir, "census.env"), filepath.Join(dir, "census.stop")
+	sampler := exec.Command("python3", "-I", filepath.Join(repoRoot(t), "contrib/k8s/kind/channel_census.py"),
+		"--root-pid", fmt.Sprint(controller.Process.Pid), "--cadence-ms", "50", "--out", out, "--env-file", env, "--stop-file", stop)
+	if err := sampler.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sampler.Process.Kill(); _ = sampler.Wait() })
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(readFileOrEmpty(out), fmt.Sprintf(`"pid": %d`, outsider.Process.Pid)) && !strings.Contains(readFileOrEmpty(out), fmt.Sprintf(`"pid":%d`, outsider.Process.Pid)) {
+		if time.Now().After(deadline) {
+			break
+		}
+		<-time.After(20 * time.Millisecond)
+	}
+	if err := os.WriteFile(stop, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := sampler.Wait(); err != nil {
+		t.Fatalf("sampler: %v", err)
+	}
+	text := readFileOrEmpty(out)
+	if !strings.Contains(text, fmt.Sprintf(`"pid": %d`, outsider.Process.Pid)) && !strings.Contains(text, fmt.Sprintf(`"pid":%d`, outsider.Process.Pid)) {
+		t.Errorf("the sampler never recorded gc process %d outside the controller tree:\n%s", outsider.Process.Pid, text)
+	}
+}
+
+func readFileOrEmpty(path string) string {
+	body, _ := os.ReadFile(path)
+	return string(body)
+}
+
+// ga-dqg6t7tx round 1 (F2): the judge compares against the architect's fixed
+// 50 ms itself. A record carrying another target can never pass, and the
+// report prints the target the verdict was judged against.
+func TestKindChannelEvidenceMholJudgesTheFixedTargetNotTheRecordedOne(t *testing.T) {
+	for _, target := range []float64{25, 100} {
+		t.Run(fmt.Sprint(target), func(t *testing.T) {
+			ch := kindChannelEvidenceFixture()
+			hol := kindChannelMholFixture()
+			hol["target_ms"] = target
+			ch["mhol"] = hol
+			summary := kindReportMap(t, kindChannelReport(t, ch)["mhol"])
+			if summary["state"] == "measured" || summary["target_verdict"] == "pass" {
+				t.Errorf("a record with target_ms %v was judged: %v", target, summary)
+			}
+		})
+	}
+	t.Run("report prints the target", func(t *testing.T) {
+		ch := kindChannelEvidenceFixture()
+		ch["mhol"] = kindChannelMholFixture()
+		text := kindChannelMarkdown(t, ch)
+		if !strings.Contains(text, "target 50 ms") {
+			t.Errorf("the job summary does not print the M-hol target:\n%s", text)
+		}
+	})
+}
+
+// ga-dqg6t7tx round 1 (F3): an audit identity that was not verified, or an
+// audit window in which only other identities were seen, cannot reach pass.
+func TestKindChannelEvidenceUnverifiedAuditIdentityCannotPass(t *testing.T) {
+	other := func(id string) map[string]any {
+		event := kindChannelAuditEvent(id, "list", "/api/v1/namespaces/gc/pods?labelSelector=gc-session", "ResponseComplete", ".050")
+		event["user"] = map[string]any{"username": "system:admin"}
+		return event
+	}
+	for _, name := range []string{"kubeconfig fallback", "missing source", "only other identities"} {
+		t.Run(name, func(t *testing.T) {
+			ch := kindChannelEvidenceFixture()
+			audit := ch["audit"].(map[string]any)
+			switch name {
+			case "kubeconfig fallback":
+				audit["user_source"] = "kubeconfig-user-name (unverified against the audit log)"
+			case "missing source":
+				delete(audit, "user_source")
+			case "only other identities":
+				audit["jsonl"] = kindChannelJSONLines(t, []map[string]any{other("o1")})
+			}
+			out := kindChannelReport(t, ch)
+			if out["state"] == "pass" || out["controller_only_verdict"] == "pass" {
+				t.Errorf("%s reached pass: state %v verdict %v", name, out["state"], out["controller_only_verdict"])
+			}
+		})
+	}
+	t.Run("report prints identity source and other identity count", func(t *testing.T) {
+		ch := kindChannelEvidenceFixture()
+		audit := ch["audit"].(map[string]any)
+		counted := kindChannelAuditEvent("c1", "list", "/api/v1/namespaces/gc/pods?labelSelector=gc-session", "ResponseComplete", ".050")
+		audit["jsonl"] = kindChannelJSONLines(t, []map[string]any{counted, other("o1")})
+		text := kindChannelMarkdown(t, ch)
+		for _, want := range []string{"other identity requests: 1", "source: kubectl-auth-whoami"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("the job summary lacks %q:\n%s", want, text)
+			}
+		}
+	})
+}
+
+// ga-dqg6t7tx round 1 (F4, m5): the image identity source and the probe's
+// measured-or-placeholder labels reach the report and its text.
+func TestKindChannelEvidenceReportsImageSourceAndProbeLabels(t *testing.T) {
+	ch := kindChannelEvidenceFixture()
+	fallback := "save-sha256 (the engine gave no digest; not a registry manifest digest)"
+	ch["image_source"] = fallback
+	probe := ch["probe"].(map[string]any)
+	probe["basis"] = "structural: fixture basis"
+	probe["hub_execs_source"] = "unmeasured: fixture placeholder"
+	out := kindChannelReport(t, ch)
+	if out["image_source"] != fallback {
+		t.Errorf("image_source = %v, want the save-sha256 fallback label kept", out["image_source"])
+	}
+	text := kindChannelMarkdown(t, ch)
+	for _, want := range []string{"image source: " + fallback, "structural: fixture basis", "unmeasured: fixture placeholder"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the job summary lacks %q:\n%s", want, text)
+		}
+	}
+	t.Run("missing image source", func(t *testing.T) {
+		ch := kindChannelEvidenceFixture()
+		delete(ch, "image_source")
+		if out := kindChannelReport(t, ch); out["state"] == "pass" {
+			t.Error("an image with no recorded source reached pass")
+		}
+	})
+}
+
+func kindChannelMarkdown(t *testing.T, channel map[string]any) string {
+	t.Helper()
+	got := kindChannelReportResult(t, channel)
+	if got.Error != "" {
+		t.Fatalf("valid channel fixture refused: %s", got.Error)
+	}
+	rendered := callKindReportFixture(t, "markdown", map[string]any{"report": got.Value})
+	text, _ := kindReportMap(t, rendered.Value)["text"].(string)
+	return text
 }
