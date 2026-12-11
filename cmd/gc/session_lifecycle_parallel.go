@@ -3792,6 +3792,9 @@ func commitStartResultTraced(
 	name := result.prepared.candidate.name()
 	tp := result.prepared.candidate.tp
 	restoreUnattemptedStartCircuitBreaker(result, sessFront, stderr)
+	if !startOutcomeDefersCommit(result.outcome) { // a deferred start has not ended
+		claimStallGuardFor(result.prepared.cfg.Env["GC_CITY_PATH"]).observeStart(info.Template, info.ID, result.err != nil && result.capacityRefused)
+	}
 	// A capacity refusal is checked first, ahead of every failure arm
 	// including the terminal-error classifier: the endpoint refused, so
 	// nothing about this session is terminal or crash-looping.

@@ -43,7 +43,12 @@ package main
 //     pass after pass, until a seat created since wakes, and the claim
 //     deadline then measures it. A probe that fails, or that has not woken
 //     within claimStallProbeGrace, doubles the hold, up to claimStallHoldMax,
-//     and raises the alert again in the same episode.
+//     and raises the alert again in the same episode. One exception: a probe
+//     that has not woken because its endpoint refused its starts for capacity
+//     (the start paths report each start's outcome, observeStart) has not
+//     failed. It is re-armed for another grace, with no new alert, while each
+//     grace brings a refusal, none of its starts ends any other way and no
+//     other seat of the template fails, for at most claimStallProbeRearmFor.
 //   - Resume: a claim by any counted seat of the template ends the episode,
 //     lifts the hold and records agent.claims_resumed.
 //
@@ -104,6 +109,10 @@ const (
 	// woken by then failed; one that woke and never reported (its work went
 	// away) is replaced by a fresh probe.
 	claimStallProbeGrace = 10 * time.Minute
+	// claimStallProbeRearmFor bounds how long after its admission a probe
+	// refused for capacity is re-armed. Past it the probe fails like any
+	// other, so refusals that never end still raise the alert again.
+	claimStallProbeRearmFor = 6 * time.Hour
 	// claimStallForgetAfter drops a seat the journal has said nothing about
 	// for this long.
 	claimStallForgetAfter = 6 * time.Hour
@@ -151,6 +160,16 @@ type claimStallEpisode struct {
 	until    time.Time // withheld until this time
 	probing  bool      // a probe was admitted and has not reported
 	probeAt  time.Time // when; only seats created since are its outcome
+	// starts is how each session's start attempts ended since the probe was
+	// admitted; only the probe's are read.
+	starts      map[string]claimStallStarts
+	otherFailed bool // a seat besides the probe failed since it was admitted
+}
+
+// claimStallStarts is how one session's start attempts ended.
+type claimStallStarts struct {
+	refused time.Time // the newest one its endpoint refused for capacity
+	other   bool      // one ended any other way
 }
 
 // claimStallGuard is one city's guard. Its methods are safe for concurrent
@@ -481,7 +500,11 @@ func (g *claimStallGuard) failedLocked(seat *claimStallSeat, at time.Time) []eve
 	if ep := t.stalled(); ep != nil {
 		ep.failures++
 		if !ep.probes(seat) {
-			return nil // a seat already running when the hold began; it neither lengthens the hold nor ends it
+			// A seat from before the probe neither lengthens the hold nor
+			// ends it, but its failure since the admission is one that is
+			// not a capacity refusal: the probe is not re-armed past it.
+			ep.otherFailed = ep.otherFailed || (ep.probing && at.After(ep.probeAt))
+			return nil
 		}
 		return g.probeFailedLocked(seat.template, ep, "failed to claim too", at)
 	}
@@ -599,6 +622,37 @@ func (g *claimStallGuard) claimedLocked(seat *claimStallSeat, claimedAt time.Tim
 	delete(t.episodes, t.provider)
 	fmt.Fprintf(g.stderr, "claims-stall guard: %s claims its work again on %s; its routed demand counts again\n", seat.template, claimStallProviderLabel(ep.provider)) //nolint:errcheck // best-effort stderr
 	return []events.Event{g.resumedEvent(seat.template, ep, events.AgentClaimsCauseClaimed, claimedAt)}
+}
+
+// observeStart folds how one start attempt of a session of template ended, as
+// the start path committed it: refused for capacity by its endpoint, which is
+// no failure of the session, or any other way. Only attempts made while the
+// template's probe is out matter. The start paths call it directly because no
+// event carries the typed outcome.
+func (g *claimStallGuard) observeStart(template, sessionID string, capacityRefused bool) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	t := g.templates[strings.TrimSpace(template)]
+	if t == nil {
+		return
+	}
+	ep := t.stalled()
+	if ep == nil || !ep.probing {
+		return
+	}
+	if ep.starts == nil {
+		ep.starts = map[string]claimStallStarts{}
+	}
+	s := ep.starts[sessionID]
+	if capacityRefused {
+		s.refused = g.now()
+	} else {
+		s.other = true
+	}
+	ep.starts[sessionID] = s
 }
 
 // claimStallHold is how long the holds-th hold of an episode lasts.
@@ -824,8 +878,9 @@ func (g *claimStallGuard) overdueLocked(now time.Time) []events.Event {
 // none again, while the claim deadline measures the probe: counting its bead
 // on would spawn a second seat once the probe's post-create protection
 // lapses. A probe that has not woken within claimStallProbeGrace failed (its
-// row never started); one that woke and never reported (its work went away)
-// is replaced by a fresh probe. Caller holds g.mu.
+// row never started), unless probeRefusedLocked: then the same probe gets
+// another grace. One that woke and never reported (its work went away) is
+// replaced by a fresh probe. Caller holds g.mu.
 func (g *claimStallGuard) admittedLocked(template string, ep *claimStallEpisode, now time.Time) (int, []events.Event) {
 	if ep.probing {
 		woke := g.probeWokeLocked(template, ep)
@@ -833,6 +888,11 @@ func (g *claimStallGuard) admittedLocked(template string, ep *claimStallEpisode,
 		case now.Before(ep.until) && woke:
 			return 0, nil
 		case now.Before(ep.until):
+			return 1, nil
+		case !woke && g.probeRefusedLocked(template, ep, now):
+			ep.until = now.Add(claimStallProbeGrace)
+			fmt.Fprintf(g.stderr, "claims-stall guard: the probe seat of %s on %s was refused for capacity; keeping it until %s\n", //nolint:errcheck // best-effort stderr
+				template, claimStallProviderLabel(ep.provider), ep.until.UTC().Format(time.RFC3339))
 			return 1, nil
 		case !woke:
 			return 0, g.probeFailedLocked(template, ep, fmt.Sprintf("did not start within %s", claimStallProbeGrace), now)
@@ -843,8 +903,33 @@ func (g *claimStallGuard) admittedLocked(template string, ep *claimStallEpisode,
 	ep.probing = true
 	ep.probeAt = now
 	ep.until = now.Add(claimStallProbeGrace)
+	ep.starts, ep.otherFailed = nil, false
 	fmt.Fprintf(g.stderr, "claims-stall guard: admitting one probe seat for %s on %s\n", template, claimStallProviderLabel(ep.provider)) //nolint:errcheck // best-effort stderr
 	return 1, nil
+}
+
+// probeRefusedLocked reports whether ep's probe, not woken at the end of its
+// grace, is to be re-armed: a start of it was refused for capacity within that
+// grace, none of its starts ended any other way, no other seat of template
+// failed since it was admitted, and that was less than claimStallProbeRearmFor
+// ago. Caller holds g.mu.
+func (g *claimStallGuard) probeRefusedLocked(template string, ep *claimStallEpisode, now time.Time) bool {
+	if ep.otherFailed || now.Sub(ep.probeAt) >= claimStallProbeRearmFor {
+		return false
+	}
+	grace := ep.until.Add(-claimStallProbeGrace) // when this grace began
+	refused := false
+	for id, s := range ep.starts {
+		seat := g.seats[id]
+		if seat == nil || seat.template != template || !ep.probes(seat) {
+			continue
+		}
+		if s.other {
+			return false
+		}
+		refused = refused || !s.refused.Before(grace)
+	}
+	return refused
 }
 
 // probeWokeLocked reports whether ep's probe has woken: a seat of template it
