@@ -1964,7 +1964,15 @@ source bead reuses the live workflow instead of duplicating it, and a
 conflicting live workflow from the same source is an error. A repeat
 cook still writes its --meta pairs to the workflow root it reuses, under
 the same lock, so the pairs of the last cook to take the lock are the
-ones that stay.
+ones that stay, gc.exclude_claimants aside.
+
+A --meta gc.exclude_claimants joins the claimant exclusions the cooked
+beads inherit (the formula root's, the attach bead's and, when a v1
+formula grafts onto a bead of a live workflow, that workflow root's)
+instead of replacing them, on every arm: the root and every bead the
+cook creates exclude all of those identities. A repeat cook joins its
+value with the live root's members; beads created under the root from
+then on inherit the union, and beads that already exist keep their own.
 
 On a city that serves the graph class from its own [storage] binding, most
 of --attach is NOT SUPPORTED YET, in city and rig scope alike, and refuses
@@ -2317,6 +2325,9 @@ claimed, adopted or pre-assigned by it, even when the bead is routed to its
 pool. The value is a comma-separated list of fully qualified identities,
 matched exactly against $GC_ALIAS, $GC_AGENT and the session's own
 identities, so an eligible session in the same pool claims the bead instead.
+The member "*" excludes every session, and the bead stores read a stored
+value that is not a string (an array, say) as "*", while a null names no one;
+no pool counts a bead that excludes every session as demand.
 --claim enforces this on every claim tier and again on the store's canonical
 readback, so a custom work_query cannot bypass it. The default work query
 also drops excluded beads before it picks one to serve, so an excluded bead

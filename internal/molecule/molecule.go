@@ -64,7 +64,9 @@ type Options struct {
 	// creation, after the formula's own root metadata so the caller's value
 	// wins. Sling uses it for server-owned facts about the launch (such as
 	// who initiated it) that must be present before any worker can claim
-	// the work.
+	// the work. gc.exclude_claimants is the exception: it joins the formula
+	// root's members instead of replacing them, and every bead Instantiate
+	// creates inherits the union.
 	RootMetadata map[string]string
 
 	nativeStepTopologyPrepared bool
@@ -244,6 +246,13 @@ type AttachOptions struct {
 	// Callers should always use IdempotencyKey together with ExpectedEpoch
 	// to ensure crash-recovery correctness.
 	ExpectedEpoch int
+
+	// RootMetadata is written onto the sub-DAG root bead atomically with its
+	// creation, as Options.RootMetadata is for Instantiate: a
+	// gc.exclude_claimants entry joins the members the root already carries,
+	// and every sub-DAG bead inherits the union. A duplicate Attach (an
+	// IdempotencyKey match) writes nothing.
+	RootMetadata map[string]string
 }
 
 // ErrEpochConflict is returned when AttachOptions.ExpectedEpoch does not match
@@ -273,7 +282,8 @@ type AttachResult struct {
 // Attach grafts a compiled recipe as a sub-DAG onto an existing workflow bead.
 // The attach bead gains a blocking dependency on the sub-DAG root, preventing
 // it from closing until the sub-DAG completes. All sub-DAG beads inherit the
-// parent workflow's gc.root_bead_id.
+// parent workflow's gc.root_bead_id, and the gc.exclude_claimants of the
+// attach bead and of that live workflow root, read when Attach runs.
 //
 // This is the core primitive for late-bound DAG expansion — any agent, script,
 // or workflow step can call it to expand a bead into a sub-workflow at runtime.
@@ -322,9 +332,17 @@ func Attach(ctx context.Context, store beads.MoleculeTarget, recipe *formula.Rec
 	// anything else (closed, or no longer resolvable) falls back to self-root,
 	// exactly like the no-chain case (ga-yov1rr). A live chain
 	// (gcg-wisp-y785sz) is unaffected: its root bead is never closed.
+	//
+	// The live root's claimant exclusions are read here too: its set can grow
+	// after the attach bead was created (a repeat cook's --meta union), and
+	// every bead created under the root carries at least the root's set.
+	liveRootExclusions := ""
 	if rootBeadID != attachBeadID {
-		if rootBead, err := store.Get(rootBeadID); err != nil || rootBead.Status == "closed" {
+		rootBead, err := store.Get(rootBeadID)
+		if err != nil || rootBead.Status == "closed" {
 			rootBeadID = attachBeadID
+		} else {
+			liveRootExclusions = rootBead.Metadata[beadmeta.ExcludeClaimantsMetadataKey]
 		}
 	}
 
@@ -382,6 +400,9 @@ func Attach(ctx context.Context, store beads.MoleculeTarget, recipe *formula.Rec
 			recipe.Steps[i].Metadata[beadmeta.RootStoreRefMetadataKey] = rootStoreRef
 		}
 	}
+	// Every attempt bead, the executable attempt root included, inherits the
+	// attach bead's claimant exclusions united with the live workflow root's.
+	inheritExclusions(recipe.Steps, beadmeta.UnionExcludedClaimants(parentBead.Metadata[beadmeta.ExcludeClaimantsMetadataKey], liveRootExclusions))
 
 	// Stamp idempotency key on the root step.
 	if opts.IdempotencyKey != "" && len(recipe.Steps) > 0 {
@@ -413,6 +434,7 @@ func Attach(ctx context.Context, store beads.MoleculeTarget, recipe *formula.Rec
 		PriorityOverride:           clonePriority(parentBead.Priority),
 		PreserveRootType:           true,
 		DeferAssignees:             fencedDeferred,
+		RootMetadata:               opts.RootMetadata,
 		nativeStepTopologyPrepared: true,
 		stampAttachRootID:          true,
 	})
@@ -876,6 +898,7 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 		recipe = recipeWithNativeStepDependencies(recipe)
 		opts.nativeStepTopologyPrepared = true
 	}
+	inheritExclusions(recipe.Steps, rootExclusions(recipe, opts.RootMetadata))
 	if !opts.DeferAssignees && IsGraphApplyEnabled() {
 		if applier, ok := beads.As[beads.GraphApplyStore](store); ok {
 			result, err := instantiateViaGraphApply(ctx, applier, recipe, opts)
@@ -1188,12 +1211,14 @@ func InstantiateFragment(ctx context.Context, store beads.MoleculeTarget, recipe
 		return nil, err
 	}
 	opts.nativeStepTopologyPrepared = true
+	root, err := store.Get(opts.RootID)
+	if err != nil {
+		return nil, fmt.Errorf("loading root bead %s: %w", opts.RootID, err)
+	}
+	// Every fragment bead inherits the workflow root's claimant exclusions.
+	inheritExclusions(recipe.Steps, root.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
 	priorityOverride := clonePriority(opts.PriorityOverride)
 	if priorityOverride == nil {
-		root, err := store.Get(opts.RootID)
-		if err != nil {
-			return nil, fmt.Errorf("loading root bead %s: %w", opts.RootID, err)
-		}
 		priorityOverride = clonePriority(root.Priority)
 	}
 	if IsGraphApplyEnabled() {
@@ -1630,6 +1655,8 @@ func stampFormulaVars(vars map[string]string, b *beads.Bead) {
 // withRootMetadata returns meta with every entry of rootMeta set on it,
 // allocating meta when it is nil. Both root-creation paths (per-bead create
 // and graph-apply) share it so Options.RootMetadata lands identically.
+// gc.exclude_claimants is united with the root's own members rather than
+// overwritten, so a caller's exclusion never drops a formula-authored one.
 func withRootMetadata(meta, rootMeta map[string]string) map[string]string {
 	if len(rootMeta) == 0 {
 		return meta
@@ -1638,6 +1665,12 @@ func withRootMetadata(meta, rootMeta map[string]string) map[string]string {
 		meta = make(map[string]string, len(rootMeta))
 	}
 	for k, v := range rootMeta {
+		if k == beadmeta.ExcludeClaimantsMetadataKey {
+			if union := beadmeta.UnionExcludedClaimants(meta[k], v); union != "" {
+				meta[k] = union
+			}
+			continue
+		}
 		meta[k] = v
 	}
 	return meta

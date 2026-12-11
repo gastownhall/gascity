@@ -16,6 +16,7 @@ import (
 	beadslib "github.com/steveyegge/beads"
 	"github.com/steveyegge/beads/issueops"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/execenv"
 )
 
@@ -3712,6 +3713,12 @@ func metadataMapFromNative(raw json.RawMessage) (map[string]string, error) {
 	}
 	metadata := make(map[string]string, len(values))
 	for k, v := range values {
+		if k == beadmeta.ExcludeClaimantsMetadataKey {
+			if text, ok := excludeClaimantsFromValue(v); ok {
+				metadata[k] = text
+			}
+			continue
+		}
 		text, err := metadataValueText(v)
 		if err != nil {
 			return nil, fmt.Errorf("marshaling metadata value %q: %w", k, err)

@@ -14,6 +14,34 @@ func TestExcludeClaimantsMetadataKeyPinned(t *testing.T) {
 	}
 }
 
+func TestExcludeEveryClaimantPinned(t *testing.T) {
+	if ExcludeEveryClaimant != "*" {
+		t.Fatalf("ExcludeEveryClaimant = %q, want %q", ExcludeEveryClaimant, "*")
+	}
+}
+
+func TestExcludesEveryClaimant(t *testing.T) {
+	cases := []struct {
+		name     string
+		metadata map[string]string
+		want     bool
+	}{
+		{"nil metadata", nil, false},
+		{"no key", map[string]string{"gc.routed_to": "myrig/review"}, false},
+		{"named identities only", map[string]string{ExcludeClaimantsMetadataKey: "myrig/review.one,myrig/review.two"}, false},
+		{"wildcard", map[string]string{ExcludeClaimantsMetadataKey: ExcludeEveryClaimant}, true},
+		{"wildcard among members", map[string]string{ExcludeClaimantsMetadataKey: "myrig/review.one, * ,"}, true},
+		{"star inside a member", map[string]string{ExcludeClaimantsMetadataKey: "myrig/review*"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ExcludesEveryClaimant(tc.metadata); got != tc.want {
+				t.Fatalf("ExcludesEveryClaimant(%v) = %v, want %v", tc.metadata, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestExcludedClaimants(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -52,11 +80,38 @@ func TestExcludesClaimant(t *testing.T) {
 		{"unlisted identity", md, []string{"myrig/review.three"}, false},
 		{"pool name is not a member", md, []string{"myrig/review"}, false},
 		{"case-sensitive like route identities", md, []string{"MyRig/Review.One"}, false},
+		{"wildcard excludes every identity", map[string]string{ExcludeClaimantsMetadataKey: ExcludeEveryClaimant}, []string{"myrig/review.three"}, true},
+		{"wildcard among members", map[string]string{ExcludeClaimantsMetadataKey: " myrig/review.one , * "}, []string{"myrig/review.three"}, true},
+		{"wildcard excludes the identity-free reader", map[string]string{ExcludeClaimantsMetadataKey: ExcludeEveryClaimant}, nil, true},
+		{"star inside a member is not the wildcard", map[string]string{ExcludeClaimantsMetadataKey: "myrig/review*"}, []string{"myrig/review.one"}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ExcludesClaimant(tc.metadata, tc.identities...); got != tc.want {
 				t.Fatalf("ExcludesClaimant(%v, %v) = %v, want %v", tc.metadata, tc.identities, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUnionExcludedClaimants(t *testing.T) {
+	cases := []struct {
+		name   string
+		values []string
+		want   string
+	}{
+		{"no inputs", nil, ""},
+		{"all empty", []string{"", " , ", "\t"}, ""},
+		{"one value sorted", []string{"bob,alice"}, "alice,bob"},
+		{"dedupe across inputs", []string{"alice", "bob", "carol, alice", "dave"}, "alice,bob,carol,dave"},
+		{"whitespace trimmed and empties dropped", []string{" alice ,, ", "\tbob\n,"}, "alice,bob"},
+		{"order independent", []string{"dave", "carol, alice", "bob", "alice"}, "alice,bob,carol,dave"},
+		{"wildcard carried", []string{"bob", ExcludeEveryClaimant}, "*,bob"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := UnionExcludedClaimants(tc.values...); got != tc.want {
+				t.Fatalf("UnionExcludedClaimants(%q) = %q, want %q", tc.values, got, tc.want)
 			}
 		})
 	}

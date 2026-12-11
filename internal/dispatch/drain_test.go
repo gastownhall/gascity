@@ -1609,6 +1609,109 @@ bond = "mol-voter"
 	}
 }
 
+// A drain's item workflows carry the run root's claimant exclusions, which
+// sling stamped at launch as the union of the input convoy's and every
+// member's, so each item excludes every member's claimants and not only its
+// own. Each item also adds its member's current set, which covers an
+// exclusion written after the launch. Both drain contexts behave alike.
+func TestDrainItemWorkflowInheritsRunAndMemberExclusions(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		metadata map[string]string
+		// rows is how many item roots the first pass materializes: a
+		// separate drain launches every item, a shared one only the first.
+		rows int
+	}{
+		{name: "separate", rows: 2},
+		{name: "shared", rows: 1, metadata: map[string]string{
+			"gc.drain_context":       "shared",
+			"gc.drain_member_access": "exclusive",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			formulatest.EnableV2ForTest(t)
+			dir := t.TempDir()
+			writeDrainItemFormula(t, dir)
+			store, drain := seedDrainWorkflow(t)
+			if len(tc.metadata) > 0 {
+				if err := store.SetMetadataBatch(drain.ID, tc.metadata); err != nil {
+					t.Fatalf("SetMetadataBatch(drain): %v", err)
+				}
+			}
+			rootID := drain.Metadata[beadmeta.RootBeadIDMetadataKey]
+			convoyID := mustGetBead(t, store, rootID).Metadata[beadmeta.InputConvoyIDMetadataKey]
+			members := drainInputMemberIDs(t, store, convoyID)
+			setDrainTestExclusion(t, store, convoyID, "alice")
+			setDrainTestExclusion(t, store, members[0], "bob")
+			stampRunRootExclusionsAsSling(t, store, rootID, convoyID)
+			setDrainTestExclusion(t, store, members[1], "carol")
+			want := map[string]string{members[0]: "alice,bob", members[1]: "alice,bob,carol"}
+
+			if _, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, drain.ID), ProcessOptions{Work: beadstest.Work(store), FormulaSearchPaths: []string{dir}}); err != nil {
+				t.Fatalf("ProcessControl(drain expand): %v", err)
+			}
+			all, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true, TierMode: beads.TierBoth})
+			if err != nil {
+				t.Fatalf("list beads: %v", err)
+			}
+			created := 0
+			for _, row := range mustDrainManifest(t, mustGetBead(t, store, drain.ID)).Rows {
+				if row.ItemRootID == "" {
+					continue
+				}
+				created++
+				wantExclusion, ok := want[row.MemberID]
+				if !ok {
+					t.Fatalf("manifest row names unexpected member %q", row.MemberID)
+				}
+				for _, b := range all {
+					if b.ID != row.ItemRootID && b.Metadata[beadmeta.RootBeadIDMetadataKey] != row.ItemRootID {
+						continue
+					}
+					if got := b.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != wantExclusion {
+						t.Errorf("item bead %s (%q) for member %s %s = %q, want %q",
+							b.ID, b.Title, row.MemberID, beadmeta.ExcludeClaimantsMetadataKey, got, wantExclusion)
+					}
+				}
+			}
+			if created != tc.rows {
+				t.Fatalf("drain %s materialized %d item roots, want %d", drain.ID, created, tc.rows)
+			}
+		})
+	}
+}
+
+// drainInputMemberIDs returns the two members convoyID tracks.
+func drainInputMemberIDs(t *testing.T, store *beads.MemStore, convoyID string) []string {
+	t.Helper()
+	members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: beadstest.Work(store)}, convoyID, false)
+	if err != nil {
+		t.Fatalf("convoy members: %v", err)
+	}
+	if len(members) != 2 {
+		t.Fatalf("convoy %s has %d members, want 2", convoyID, len(members))
+	}
+	return []string{members[0].ID, members[1].ID}
+}
+
+func setDrainTestExclusion(t *testing.T, store *beads.MemStore, id, value string) {
+	t.Helper()
+	if err := store.SetMetadata(id, beadmeta.ExcludeClaimantsMetadataKey, value); err != nil {
+		t.Fatalf("SetMetadata(%s %s): %v", id, beadmeta.ExcludeClaimantsMetadataKey, err)
+	}
+}
+
+// stampRunRootExclusionsAsSling writes onto the run root the exclusion set a
+// sling over convoyID stamps on the workflow root it launches.
+func stampRunRootExclusionsAsSling(t *testing.T, store *beads.MemStore, rootID, convoyID string) {
+	t.Helper()
+	recipe := &formula.Recipe{Steps: []formula.RecipeStep{{ID: "run", IsRoot: true}}}
+	if err := graphv2.StampInputExclusions(recipe, beadstest.Work(store), map[string]string{graphv2.ConvoyIDVar: convoyID}); err != nil {
+		t.Fatalf("StampInputExclusions(%s): %v", convoyID, err)
+	}
+	setDrainTestExclusion(t, store, rootID, recipe.Steps[0].Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+}
+
 func seedDrainWorkflow(t *testing.T) (*beads.MemStore, beads.Bead) {
 	t.Helper()
 	store := beads.NewMemStore()

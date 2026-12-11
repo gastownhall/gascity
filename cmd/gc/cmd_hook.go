@@ -96,6 +96,9 @@ claimed, adopted or pre-assigned by it, even when the bead is routed to its
 pool. The value is a comma-separated list of fully qualified identities,
 matched exactly against $GC_ALIAS, $GC_AGENT and the session's own
 identities, so an eligible session in the same pool claims the bead instead.
+The member "*" excludes every session, and the bead stores read a stored
+value that is not a string (an array, say) as "*", while a null names no one;
+no pool counts a bead that excludes every session as demand.
 --claim enforces this on every claim tier and again on the store's canonical
 readback, so a custom work_query cannot bypass it. The default work query
 also drops excluded beads before it picks one to serve, so an excluded bead

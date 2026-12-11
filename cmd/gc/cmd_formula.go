@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -686,7 +687,15 @@ source bead reuses the live workflow instead of duplicating it, and a
 conflicting live workflow from the same source is an error. A repeat
 cook still writes its --meta pairs to the workflow root it reuses, under
 the same lock, so the pairs of the last cook to take the lock are the
-ones that stay.
+ones that stay, gc.exclude_claimants aside.
+
+A --meta gc.exclude_claimants joins the claimant exclusions the cooked
+beads inherit (the formula root's, the attach bead's and, when a v1
+formula grafts onto a bead of a live workflow, that workflow root's)
+instead of replacing them, on every arm: the root and every bead the
+cook creates exclude all of those identities. A repeat cook joins its
+value with the live root's members; beads created under the root from
+then on inherit the union, and beads that already exist keep their own.
 
 On a city that serves the graph class from its own [storage] binding, most
 of --attach is NOT SUPPORTED YET, in city and rig scope alike, and refuses
@@ -945,11 +954,17 @@ city's work store, copy them into the binding with
 						if err != nil {
 							return fmt.Errorf("attach bead %s: %w", attach, err)
 						}
+						// The root carries the input convoy's claimant exclusions, the
+						// attach bead's among them, as a slung workflow's root does.
+						if err := graphv2.StampInputExclusions(recipe, storeWork, cookVars); err != nil {
+							return fmt.Errorf("stamp input exclusions: %w", err)
+						}
 						result, err = molecule.Instantiate(cmd.Context(), beads.GraphMolecule(beads.GraphStore{Store: placement}), recipe, molecule.Options{
 							Title:            title,
 							Vars:             cookVars,
 							IdempotencyKey:   graphRootKey,
 							PriorityOverride: cloneFormulaCookPriority(source.Priority),
+							RootMetadata:     formulaCookRootExclusion(rootMeta),
 						})
 						if err != nil {
 							if cleanupErr := closeFormulaCookFailedGraphV2Roots(store, recipe); cleanupErr != nil {
@@ -1033,6 +1048,7 @@ city's work store, copy them into the binding with
 					Title:          title,
 					Vars:           cookVars,
 					IdempotencyKey: graphRootKey,
+					RootMetadata:   formulaCookRootExclusion(rootMeta),
 				})
 				if err != nil {
 					return formulaCommandError(stderr, "gc formula cook: attach", jsonOutput, err)
@@ -1137,6 +1153,7 @@ city's work store, copy them into the binding with
 					Title:          title,
 					Vars:           cookVars,
 					IdempotencyKey: graphRootKey,
+					RootMetadata:   formulaCookRootExclusion(rootMeta),
 				})
 				if err != nil {
 					return formulaCommandError(stderr, "gc formula cook", jsonOutput, err)
@@ -1151,7 +1168,7 @@ city's work store, copy them into the binding with
 				// where it would read as a stranded infrastructure bead and stop
 				// boot. A v1 POURED molecule classifies as work and stays exactly
 				// where it always was.
-				opts := molecule.Options{Title: title, Vars: cookVars}
+				opts := molecule.Options{Title: title, Vars: cookVars, RootMetadata: formulaCookRootExclusion(rootMeta)}
 				var err error
 				var refused error
 				var target beads.MoleculeTarget
@@ -1245,11 +1262,39 @@ type formulaCookJSONResult struct {
 	IDMapping      map[string]string `json:"id_mapping,omitempty"`
 }
 
+// formulaCookRootExclusion returns the --meta gc.exclude_claimants pair as the
+// root metadata a cook materializes with, or nil when --meta names no
+// exclusion. molecule unites it with the formula root's members (and, on the
+// graph.v2 attach arm, the input's) and hands the union to every bead it
+// creates, atomically with their creation; written only by the --meta stamp
+// after the cook, it would reach the root alone.
+func formulaCookRootExclusion(meta map[string]string) map[string]string {
+	value, ok := meta[beadmeta.ExcludeClaimantsMetadataKey]
+	if !ok {
+		return nil
+	}
+	return map[string]string{beadmeta.ExcludeClaimantsMetadataKey: value}
+}
+
 // stampFormulaCookRootMetadata writes the --meta pairs onto the cooked root
-// through the store that holds it. An empty map writes nothing.
+// through the store that holds it. An empty map writes nothing. A
+// gc.exclude_claimants pair joins the members the root already carries (its
+// formula's, its input's, an earlier cook's) instead of replacing them, since
+// every bead created under the root later inherits the root's set.
 func stampFormulaCookRootMetadata(store beads.Store, rootID string, meta map[string]string) error {
 	if len(meta) == 0 {
 		return nil
+	}
+	key := beadmeta.ExcludeClaimantsMetadataKey
+	if value, ok := meta[key]; ok {
+		root, err := store.Get(rootID)
+		if err != nil {
+			return fmt.Errorf("reading root %s %s: %w", rootID, key, err)
+		}
+		if union := beadmeta.UnionExcludedClaimants(root.Metadata[key], value); union != "" {
+			meta = maps.Clone(meta)
+			meta[key] = union
+		}
 	}
 	if err := store.SetMetadataBatch(rootID, meta); err != nil {
 		return fmt.Errorf("setting root metadata on %s: %w", rootID, err)

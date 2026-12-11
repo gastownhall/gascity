@@ -218,6 +218,36 @@ func agreementRows() []agreementRow {
 			},
 			wantServable: false,
 		},
+		{
+			// The discriminating row for EXCLUSION. A gc.exclude_claimants
+			// holding beadmeta.ExcludeEveryClaimant (how the store read edges
+			// render a stored value that is not a string) is refused by every
+			// claim tier, whichever seat asks. Counting it would be permanent
+			// demand: the seat spawns, its hook reads empty, it drains, and the
+			// row is counted again.
+			name: "routed bead no claimant may take",
+			bead: beads.Bead{
+				ID: "a-17", Status: "open", Type: "task",
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey:         agreementTemplate,
+					beadmeta.ExcludeClaimantsMetadataKey: "rig/worker-1, " + beadmeta.ExcludeEveryClaimant,
+				},
+			},
+			wantServable: false,
+		},
+		{
+			// An exclusion naming seats is per claimant: another seat of the
+			// pool can claim the bead, so it is still demand.
+			name: "routed bead excluding one named seat",
+			bead: beads.Bead{
+				ID: "a-18", Status: "open", Type: "task",
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey:         agreementTemplate,
+					beadmeta.ExcludeClaimantsMetadataKey: "rig/worker-1",
+				},
+			},
+			wantServable: true,
+		},
 	}
 }
 
@@ -613,7 +643,14 @@ func workerIsServed(bead beads.Bead, matches func(beads.Bead) bool) bool {
 	if err != nil {
 		return false
 	}
-	return workQueryHasReadyWork(filterUnreadyHookCandidates(string(encoded), time.Now()))
+	if !workQueryHasReadyWork(filterUnreadyHookCandidates(string(encoded), time.Now())) {
+		return false
+	}
+	// Every claim tier then refuses a row whose gc.exclude_claimants excludes
+	// the claiming seat. Demand asks whether any seat of the pool is served,
+	// so the row is refused only when even a seat matching no named member is:
+	// a seat with no identity of its own.
+	return !hookClaimExcludesSession(bead, hookClaimOptions{})
 }
 
 // assertLegacyTierFilterUnchanged pins the jq program legacyWorkflowTierServes
