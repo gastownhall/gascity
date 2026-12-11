@@ -200,8 +200,9 @@ func (r *rowFacts) restart() (intent, bool) {
 
 // startIntent is a bringUp for the row, ranked oldest wake first
 // (START-009), unless a gate holds it, in legacy's order: failed-create, a
-// quarantine, the startup-health episode's quarantine (#46), a red provider
-// (unknown health fails open), and any hold the PreWake would refuse
+// quarantine, the startup-health episode's hold (#46; an explicit wake
+// recorded since its last failure releases it), a red provider (unknown
+// health fails open), and any hold the PreWake would refuse
 // (preWakeRefuses, CONTRACT v5.9u), so no start is admitted only to be
 // refused `held` pass after pass. A timed hold asks for a pass at its end. The
 // endpoint breaker is admission's (the intent's Endpoint). A committed row
@@ -237,9 +238,11 @@ func (r *rowFacts) startIntent(reason string) (intent, bool) {
 		return intent{Reason: decideStartQuarantine}, true
 	}
 	name := strings.TrimSpace(info.SessionName)
-	// StartHoldUntil is the later of the threshold quarantine and the
-	// per-failure retry backoff (sr-xf2xj), as legacy's start gate reads it.
-	if until := r.w.Episodes[startupHealthEpisodeKey(info, name)].StartHoldUntil(); now.Before(until) {
+	// The hold is the later of the threshold quarantine and the per-failure
+	// retry backoff (sr-xf2xj), which an explicit wake recorded since the
+	// episode's last failure releases (startupHoldUntil), as legacy's start
+	// gate reads it.
+	if until := startupHoldUntil(r.w.Episodes[startupHealthEpisodeKey(info, name)], info); now.Before(until) {
 		r.after(requeueUntil(now, until))
 		return intent{Reason: decideStartEpisode}, true
 	}

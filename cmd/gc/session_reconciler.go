@@ -4877,13 +4877,15 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					fmt.Fprintf(stderr, "session reconciler: mirroring startup-health episode for %s: %v\n", name, mirrorErr) //nolint:errcheck
 				}
 			}
-			// StartHoldUntil is the later of the threshold quarantine and the
-			// per-failure retry backoff. The mirror above stays gated on
-			// QuarantinedUntil alone: a sub-threshold backoff is the normal
-			// self-healing cadence and must not surface on the session row (or,
-			// through it, in gc doctor) as a crash-loop quarantine.
-			if hold := startupEpisode.StartHoldUntil(); !hold.IsZero() && clk.Now().Before(hold) {
-				continue // startup-health crash-loop protection (pending-create failures)
+			// The hold is the later of the threshold quarantine and the
+			// per-failure retry backoff, which an explicit wake recorded since
+			// the episode's last failure releases (startupHoldUntil). The mirror
+			// above stays gated on QuarantinedUntil alone: a sub-threshold
+			// backoff is the normal self-healing cadence and must not surface on
+			// the session row (or, through it, in gc doctor) as a crash-loop
+			// quarantine.
+			if hold := startupHoldUntil(startupEpisode, info); !hold.IsZero() && clk.Now().Before(hold) {
+				continue // startup-health crash-loop protection (pending-create failures, committed startup deaths)
 			}
 			// A start is in flight only while its holder lives: one a crashed
 			// controller left between PreWake and its commit is relaunched

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/events"
@@ -32,6 +33,26 @@ func startupBackoffUntil(consecutiveFailures int, now time.Time) time.Time {
 		}
 	}
 	return now.Add(hold)
+}
+
+// startupHoldUntil is the instant before which the startup-health episode ep
+// holds a start of the session info describes: ep.StartHoldUntil(), or zero
+// when info carries an explicit wake (`gc session wake`, the wake API, a
+// peer's wake) recorded after the episode's last failure. Such a wake
+// releases the hold until the episode records its next failure: the failure
+// of a launch it released is stamped no earlier than the request, so the hold
+// applies again although the failed start's PreWake undo restores the request
+// (preWakeRestoredKeys). A request whose time does not parse releases
+// nothing. Both reconcilers' start gates and the wake verdict
+// (wakeWillNotStart) read the hold through it, so a wake reports the start
+// the gates make.
+func startupHoldUntil(ep sessionpkg.StartupHealthEpisode, info sessionpkg.Info) time.Time {
+	if strings.TrimSpace(info.WakeRequest) == string(sessionpkg.WakeCauseExplicit) {
+		if requested, err := time.Parse(time.RFC3339, strings.TrimSpace(info.WakeRequestedAt)); err == nil && requested.After(ep.LastFailureAt) {
+			return time.Time{}
+		}
+	}
+	return ep.StartHoldUntil()
 }
 
 // emitStartupHealthAlert records the once-per-episode escalation for a session

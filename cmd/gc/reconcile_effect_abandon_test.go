@@ -1185,6 +1185,7 @@ func TestCommitStepRoutesFailures(t *testing.T) {
 // accrues it for a terminal error, and one that misses a rate-limit screen.
 func TestReadStartFailureAccrues(t *testing.T) {
 	boom := errors.New("boom")
+	died := fmt.Errorf("%w: session %q", runtime.ErrSessionDiedDuringStartup, "s-gc-1")
 	for _, c := range []struct {
 		name    string
 		f       startFailure
@@ -1199,6 +1200,10 @@ func TestReadStartFailureAccrues(t *testing.T) {
 		{"terminal", startFailure{cause: causeStartError, err: boom, pending: true, terminal: "model_not_found"}, "", false, false},
 		{"rate-limited", startFailure{cause: causeStartError, err: boom, pending: true, peek: true}, "Usage limit reached", false, true},
 		{"any other", startFailure{cause: causeStartError, err: boom}, "", false, false},
+		{"committed startup death", startFailure{cause: causeDiedDuringStartup, err: died, died: true}, "", true, false},
+		{"committed startup death, terminal", startFailure{cause: causeDiedDuringStartup, err: died, died: true, terminal: "model_not_found"}, "", false, false},
+		{"committed startup death, rate-limited", startFailure{cause: causeDiedDuringStartup, err: died, died: true, peek: true}, "Usage limit reached", false, true},
+		{"died name collision", startFailure{cause: causeAttribution, err: runtime.ErrSessionExists, died: true}, "", false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			m := beads.NewMemStore()
