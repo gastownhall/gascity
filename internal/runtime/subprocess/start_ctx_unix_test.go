@@ -707,3 +707,44 @@ func TestStartCanceledBeforeStagingStagesNothing(t *testing.T) {
 		t.Errorf("Start created %d process(es) under an already-canceled ctx", n)
 	}
 }
+
+// A Start that evicts an exited tracked session clears that incarnation's
+// identity sidecar before it can fail. The tracked entry stands for the window
+// in which reap has closed done but, finding the name reserved by this Start,
+// left the sidecar to it; the Start then fails before reseeding.
+// Kills: a reserveStart that drops the dead entry from p.procs without the
+// token-matched clear reap deferred to it.
+func TestFailedRestartClearsTheExitedIncarnationsSidecar(t *testing.T) {
+	p := newTestProvider(t)
+	rec := newRecordingStart(p)
+	rec.killAllAtCleanup(t)
+	fds := devNullFDs(t)
+	if err := p.SetMeta("again", "GC_INSTANCE_TOKEN", "old"); err != nil {
+		t.Fatalf("seeding the old incarnation's sidecar: %v", err)
+	}
+	cmd := exec.Command("true")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("running the old incarnation's command: %v", err)
+	}
+	done := make(chan struct{})
+	close(done)
+	reaped := make(chan struct{})
+	close(reaped)
+	p.mu.Lock()
+	p.procs["again"] = &sessionConn{cmd: cmd, done: done, reaped: reaped, token: "old"}
+	p.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := p.Start(ctx, "again", runtime.Config{Command: "sleep 300", Env: identityEnv})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start(canceled ctx) = %v, want an error wrapping context.Canceled", err)
+	}
+	if got, _ := p.GetMeta("again", "GC_INSTANCE_TOKEN"); got != "" {
+		t.Errorf("GC_INSTANCE_TOKEN after a failed restart = %q, want the exited incarnation's sidecar cleared", got)
+	}
+	if n := len(rec.started()); n != 0 {
+		t.Errorf("Start created %d process(es) under an already-canceled ctx", n)
+	}
+	requireNothingLeaked(t, p, "again", fds)
+}

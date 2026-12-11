@@ -333,9 +333,21 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		return abortBound(fmt.Errorf("starting session %q: %w", name, err))
 	}
 
-	// Re-check the name under the map guard: whatever the reservation kept out
-	// of p.procs, a live session there now means this Start lost.
+	return p.commitStart(ctx, name, sc, socketDir, euid, abortBound)
+}
+
+// commitStart records sc as name's session under the map guard and starts its
+// reaper. It re-checks ctx and the name under p.mu: a ctx canceled or expired
+// by the time the guard is taken, or a live session already holding name, makes
+// this Start lose, and abortBound (which takes p.mu itself) undoes it.
+func (p *Provider) commitStart(ctx context.Context, name string, sc *sessionConn, socketDir string, euid int, abortBound func(error) error) error {
 	p.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return abortBound(fmt.Errorf("starting session %q: %w", name, err))
+	}
+	// Whatever the reservation kept out of p.procs, a live session there now
+	// means this Start lost.
 	if existing, ok := p.procs[name]; ok && existing.alive() {
 		p.mu.Unlock()
 		return abortBound(fmt.Errorf("%w: session %q", runtime.ErrSessionExists, name))
@@ -389,12 +401,29 @@ func (p *Provider) reserveStart(name string) (release func(), err error) {
 			return nil, fmt.Errorf("stopping what the previous session %q left running: %w", name, processStopError(err))
 		}
 	}
+	p.evictExited(name, existing)
+	return release, nil
+}
+
+// evictExited drops existing, an exited tracked session, from p.procs and
+// clears its identity sidecar while that sidecar is still its incarnation's.
+// reap leaves the sidecar of a name reserved by a Start to that Start, and the
+// caller holds the reservation, so no Start of name in this provider can be
+// mid-seed; a sidecar another provider has reseeded carries a different token
+// and is left alone.
+func (p *Provider) evictExited(name string, existing *sessionConn) {
 	p.mu.Lock()
-	if p.procs[name] == existing {
+	evicted := p.procs[name] == existing
+	if evicted {
 		delete(p.procs, name)
 	}
 	p.mu.Unlock()
-	return release, nil
+	if !evicted {
+		return
+	}
+	if tok, err := p.GetMeta(name, "GC_INSTANCE_TOKEN"); err == nil && tok == existing.token {
+		p.clearSessionMeta(name)
+	}
 }
 
 // reapFailedStart kills the process group of a Start that cannot commit and
@@ -425,8 +454,9 @@ func reapFailedStart(cmd *exec.Cmd, pgid int, cause error) error {
 // so the runtime reads not alive before its identity sidecar is cleared.
 //
 // The sidecar is cleared only while it is still this incarnation's. A name this
-// provider now tracks for a newer incarnation, or has reserved for a Start that
-// is mid-seed, is left alone (that Start clears and reseeds the sidecar itself);
+// provider now tracks for a newer incarnation, or has reserved for a Start, is
+// left alone: that Start's reservation (reserveStart) clears it, token-matched,
+// when it evicts this session, or the Start reseeds it;
 // a sidecar another provider has reseeded carries a different token. The token
 // check is a read before the remove, so it narrows the cross-process race
 // rather than closing it.
