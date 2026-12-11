@@ -731,6 +731,7 @@ func renderProviderExplainText(w io.Writer, r config.ResolvedProvider, name stri
 
 	explainResolvedBool(w, "supports_hooks", r.SupportsHooks, r.Provenance.FieldLayer["supports_hooks"])
 	explainResolvedBool(w, "supports_acp", r.SupportsACP, r.Provenance.FieldLayer["supports_acp"])
+	explainResolvedBool(w, "requires_terminal", r.RequiresTerminal, r.Provenance.FieldLayer["requires_terminal"])
 	explainResolvedBool(w, "emits_permission_warning", r.EmitsPermissionWarning, r.Provenance.FieldLayer["emits_permission_warning"])
 	explainResolvedBoolPtr(w, "accept_startup_dialogs", r.AcceptStartupDialogs, r.Provenance.FieldLayer["accept_startup_dialogs"])
 
@@ -838,6 +839,7 @@ func renderProviderExplainJSON(r config.ResolvedProvider, name string, stdout, s
 			"title_model":              r.TitleModel,
 			"supports_hooks":           triStateFromProvenance("supports_hooks", r.SupportsHooks),
 			"supports_acp":             triStateFromProvenance("supports_acp", r.SupportsACP),
+			"requires_terminal":        triStateFromProvenance("requires_terminal", r.RequiresTerminal),
 			"emits_permission_warning": triStateFromProvenance("emits_permission_warning", r.EmitsPermissionWarning),
 			"accept_startup_dialogs":   r.AcceptStartupDialogs,
 			"env":                      r.Env,

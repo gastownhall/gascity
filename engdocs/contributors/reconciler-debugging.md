@@ -91,6 +91,14 @@ template trace. Look for a `reconciler.alert` of kind `worktree-refused`
 whose subject is the work bead in `.gc/events.jsonl`, or the matching
 `v2 planner: alert worktree-refused:` line on controller stderr.
 
+A template whose provider's session transport or launch cannot run on the
+city's session runtime (for example a provider with `requires_terminal` on
+the `subprocess` runtime) gets no session either. The planner traces it as
+`ineligible:transport-refused` with the refusal as the record's detail, and
+alerts once while the refusal lasts: a `reconciler.alert` of kind
+`transport-refused` whose subject is the template, and a
+`v2 planner: alert transport-refused:` line on controller stderr.
+
 ## Rig-Scoped Convergence Rollback
 
 Before rolling back a release that has created rig-scoped convergence loops,

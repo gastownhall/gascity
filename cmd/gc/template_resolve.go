@@ -214,6 +214,9 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 			return TemplateParams{}, fmt.Errorf("agent %q: session = \"acp\" but provider %q does not support ACP (set supports_acp = true on the provider)", qualifiedName, resolved.Name)
 		}
 	case "", config.SessionTransportTmux:
+		if err := p.launchRuntime().validateLaunchTerminal(resolved, sessionTransport); err != nil {
+			return TemplateParams{}, fmt.Errorf("agent %q: %w", qualifiedName, err)
+		}
 	default:
 		return TemplateParams{}, fmt.Errorf("agent %q: unknown session transport %q", qualifiedName, sessionTransport)
 	}

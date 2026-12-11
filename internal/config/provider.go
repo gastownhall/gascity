@@ -124,6 +124,12 @@ type ProviderSpec struct {
 	// SupportsHooks indicates the provider has an executable hook mechanism
 	// (settings.json, plugins, etc.) for lifecycle events.
 	SupportsHooks *bool `toml:"supports_hooks,omitempty"`
+	// RequiresTerminal declares that the provider's command-line launch (not
+	// its ACP form) is an interactive terminal UI. Such a provider is refused
+	// on a session runtime that starts sessions with no terminal (subprocess)
+	// unless the agent uses session = "acp". Unset inherits from the base
+	// provider (builtin codex sets it); false declares a headless launch.
+	RequiresTerminal *bool `toml:"requires_terminal,omitempty"`
 	// InstructionsFile is the filename the provider reads for project instructions
 	// (e.g., "CLAUDE.md", "AGENTS.md"). Empty defaults to "AGENTS.md".
 	InstructionsFile string `toml:"instructions_file,omitempty"`
@@ -259,6 +265,7 @@ type ResolvedProvider struct {
 	Env                    map[string]string
 	SupportsACP            bool
 	SupportsHooks          bool
+	RequiresTerminal       bool
 	InstructionsFile       string
 	ResumeFlag             string
 	ResumeStyle            string
@@ -527,6 +534,7 @@ func providerSpecFromWorker(spec workerbuiltin.BuiltinProviderSpec) ProviderSpec
 		PathCheck:              spec.PathCheck,
 		SupportsACP:            boolPtr(spec.SupportsACP),
 		SupportsHooks:          boolPtr(spec.SupportsHooks),
+		RequiresTerminal:       boolPtr(spec.RequiresTerminal),
 		InstructionsFile:       spec.InstructionsFile,
 		ResumeFlag:             spec.ResumeFlag,
 		ResumeStyle:            spec.ResumeStyle,

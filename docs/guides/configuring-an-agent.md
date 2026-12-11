@@ -299,6 +299,13 @@ headless), `k8s` (pods), `ssh:user@host` (a remote box over SSH), and
 — this is how sandbox / micro-VM runtime packs plug in). `GC_SESSION=ssh:user@host`
 or `GC_SESSION=exec:<runtime-pack>` selects one without editing `city.toml`.
 
+`subprocess` runs headless commands only: its sessions have no terminal or
+input, so gc refuses an agent whose provider launches an interactive terminal
+UI there (built-in `codex`, or any provider with `requires_terminal = true`).
+Run such an agent on `tmux`, use a provider that supports ACP with
+`session = "acp"`, or set `requires_terminal = false` on a provider whose
+command is headless.
+
 > An agent that never needs interactive attach can set `attach = false` to let gc
 > pick a lighter runtime (subprocess) where the city allows it.
 

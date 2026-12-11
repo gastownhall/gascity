@@ -157,6 +157,7 @@ func (p *planner) tracePass(e gatherEnv, now time.Time) passResult {
 	counts := passCountsOf(res, w.InFlight)
 	p.observeWorld(&w, a.Alerts, &counts)
 	p.observeWorktreeRefusals(a.Trace)
+	p.observeTransportRefusals(a.Trace)
 	p.observeIdentityHolds(&w, reasons)
 	return passResult{Next: next, Counts: counts}
 }

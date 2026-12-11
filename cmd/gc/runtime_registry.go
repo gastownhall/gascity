@@ -42,10 +42,15 @@ func buildRuntimeRegistry() *registry.Registry {
 	}
 	// Host capabilities each runtime guarantees (runtime.HostCapabilities).
 	// They key skill/MCP materialization (canStage1Materialize,
-	// isStage2EligibleSession): a runtime passes those gates by declaring
+	// isStage2EligibleSession) and launch validation
+	// (validateLaunchTerminal): a runtime passes those gates by declaring
 	// what it guarantees here, never by being named there.
-	hostFilesystem := registry.WithHostCapabilities(registry.StaticHostCapabilities(runtime.HostCapabilities{
+	//
+	// subprocess sessions run with no terminal attached: stdin is /dev/null
+	// and Nudge/SendKeys deliver nothing (internal/runtime/subprocess).
+	hostFilesystemNoTerminal := registry.WithHostCapabilities(registry.StaticHostCapabilities(runtime.HostCapabilities{
 		SharesHostFilesystem: true,
+		NoTerminal:           true,
 	}))
 	hostFilesystemAndPreStart := registry.WithHostCapabilities(registry.StaticHostCapabilities(runtime.HostCapabilities{
 		SharesHostFilesystem: true,
@@ -68,7 +73,7 @@ func buildRuntimeRegistry() *registry.Registry {
 			return sessionsubprocess.NewSeamBackedWithDir(providerStateDir("subprocess", cityPath)), nil
 		}
 		return sessionsubprocess.NewSeamBacked(), nil
-	}, hostFilesystem))
+	}, hostFilesystemNoTerminal))
 	must(r.Register("acp", func(_ string, sc config.SessionConfig, _, cityPath string) (runtime.Provider, error) {
 		cfg := acpProviderConfig(sc.ACP)
 		if cityPath != "" {

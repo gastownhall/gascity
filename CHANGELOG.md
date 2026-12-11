@@ -1092,6 +1092,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them (see Fixed). Correct or delete the entry, and check that the overrides
   below it, such as an `enabled = false`, still say what you want.
 
+- **gc refuses an agent whose provider launches an interactive terminal UI
+  on the `subprocess` session runtime (#6073).** A subprocess session has no
+  terminal or input (stdin is `/dev/null` and nudges deliver nothing), so
+  builtin `codex`, whose default launch is the Codex TUI, sat idle there
+  forever with no error. gc now refuses such an agent before it writes a
+  session: `gc session new`, a named session's materialization (`gc sling`
+  to it, `gc session wake`, `attach` or `pin`, `gc nudge`), and the
+  controller's pool and named creates. The refusal names the provider, the
+  runtime and the setting that chose it: `[session] provider`, or
+  `GC_SESSION`, which overrides it. Providers declare the need with the new
+  `requires_terminal` field, which builtin `codex` sets and every provider
+  based on it inherits. A city that runs such a provider headless on
+  subprocess, for example with `args` that run `codex exec`, must set
+  `requires_terminal = false` on that provider before upgrading, or its
+  agents get no sessions. An agent or `[workspace]` `start_command` already
+  clears the declaration, and an ACP session (`session = "acp"`) is never
+  refused. Under the v2 reconciler a refused template, for this or any other
+  session transport refusal, now alerts once per template and refusal while
+  it lasts: a `v2 planner: alert transport-refused: ...` line on controller
+  stderr naming the template and the refusal, a `reconciler.alert` event
+  whose subject is the template, and a `transport-refused` count in the
+  `reconcile.pass` record's `alerts`.
+
 ### Added
 
 - **`gc doctor` reports the city's bd against the supported bd range

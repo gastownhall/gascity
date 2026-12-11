@@ -49,6 +49,11 @@ const (
 	// worktree evidence it found unusable (C6.5(a)); no create effect ever
 	// sees the request, so this alert is all that reports the starved item.
 	alertWorktreeRefused = "worktree-refused"
+	// alertTransportRefused: the allocation refuses a template whose
+	// provider's session transport or launch cannot run on the city's
+	// session runtime (gateTransport); no create effect ever sees the
+	// template, so this alert is all that reports its starved demand.
+	alertTransportRefused = "transport-refused"
 )
 
 // healRefusalsBeforeAlert is how many backed-off refusals in a row an A6 heal
@@ -78,6 +83,9 @@ type passObserver struct {
 	claimedCut map[string]struct{}
 	// peekHeld is each held row's refusal count at its last peek-held alert.
 	peekHeld map[rowKey]int
+	// transportRefused is each template alerted for a refused session
+	// transport or launch, with the alert.
+	transportRefused map[string]string
 }
 
 // stopEscalationKey is one row incarnation's stop request.
@@ -282,6 +290,30 @@ func (p *planner) observeWorktreeRefusals(trace []allocTraceRecord) {
 		}
 	}
 	p.obs.worktreeRefused = refused
+}
+
+// observeTransportRefusals alerts once on each template the allocation
+// refused because its provider's session transport or launch cannot run on
+// the city's session runtime (gateTransport, with the refusal as the
+// record's Detail), for as long as the refusal lasts: a changed refusal
+// alerts again, and a template the pass no longer refuses is forgotten, so
+// a relapse alerts again.
+func (p *planner) observeTransportRefusals(trace []allocTraceRecord) {
+	refused := make(map[string]string)
+	for _, r := range trace {
+		if r.Reason != "ineligible:"+gateTransport {
+			continue
+		}
+		if _, seen := refused[r.Template]; seen {
+			continue
+		}
+		msg := fmt.Sprintf("template %q gets no session: %s", r.Template, r.Detail)
+		refused[r.Template] = msg
+		if p.obs.transportRefused[r.Template] != msg {
+			p.alert(alertTransportRefused, r.Template, msg)
+		}
+	}
+	p.obs.transportRefused = refused
 }
 
 // escalateStop is D6's stop-outstanding alert for row, whose signaled stop
