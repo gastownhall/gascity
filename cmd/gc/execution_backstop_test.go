@@ -2133,3 +2133,36 @@ func TestExecutionBackstopStillDrainsAnUnstartedSeatThatOnlyAnswersBriefly(t *te
 		t.Fatalf("final attempt count = %q, want the cap, never lowered", got)
 	}
 }
+
+// TestExecutionBackstopProgressNeverUnwindsAnEscalationLatch (ga-b4mvkw,
+// AC-5). Progress restarts a ladder in flight, never an escalation that
+// already fired: a seat whose latch holds for its incarnation shows no reset,
+// no further nudge, no second execution.step_stalled and no second drain
+// request, whatever its activity.
+func TestExecutionBackstopProgressNeverUnwindsAnEscalationLatch(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	driveToEscalation(t, f)
+	if len(f.drained) != 1 || f.stalledEvents() != 1 {
+		t.Fatalf("precondition: drains %v, step_stalled %d; want one each", f.drained, f.stalledEvents())
+	}
+
+	// The seat works past the reset span after its last nudge, then goes
+	// quiet again: the acting pass reaches the ladder with its latch set.
+	for _, worked := range []time.Duration{5 * time.Minute, workladder.DefaultProgressReset + time.Minute} {
+		f.now = f.now.Add(worked)
+		f.sp.SetActivity(f.sessName, f.now)
+		f.tick(t) // not_quiet: held
+	}
+	f.now = f.now.Add(idleClaimNudgeGrace + time.Second)
+	f.tick(t)
+
+	if got := strings.Count(f.stdout.String(), "restarting the nudge count"); got != 0 {
+		t.Fatalf("a latched escalation must not be unwound by progress; stdout=%s", f.stdout.String())
+	}
+	if got := f.nudgeCount(); got != idleClaimNudgeMaxAttempts {
+		t.Fatalf("delivered nudges after the latch = %d, want still the cap", got)
+	}
+	if len(f.drained) != 1 || f.stalledEvents() != 1 {
+		t.Fatalf("drains %v, step_stalled %d; want exactly the one escalation each", f.drained, f.stalledEvents())
+	}
+}
