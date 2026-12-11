@@ -61,7 +61,7 @@ func primeHookContextSuffix(cityPath string, sessionStart *primeSessionStart, st
 		// and it excludes the auto-handoff messages already rendered above so a
 		// beadmail-backed ordinary provider does not double-render them.
 		if !startMail.ownSessionClosed {
-			mail.text += primeUnreadMailInjectionFromInbox(startMail.autoHandoffIDs, startMail.ordinaryProvider, startMail.inbox)
+			mail.text += primeUnreadMailInjectionFromInbox(startMail.autoHandoffIDs, startMail.ordinaryProvider, startMail.inbox, defaultMailIdentity())
 		}
 	}
 	return primeHookContextInjection{text: step.contentFor(cityPath) + mail.text, afterDelivery: mail.afterDelivery}
@@ -109,13 +109,14 @@ func primeUnreadMailInjection(skip map[string]bool) string {
 // caller-supplied ordinary-mail provider. SessionStart passes the provider it
 // already built over its open stores; nil opens the configured city provider.
 func primeUnreadMailInjectionWithProvider(skip map[string]bool, mp mail.Provider) string {
-	return primeUnreadMailInjectionFromInbox(skip, mp, nil)
+	return primeUnreadMailInjectionFromInbox(skip, mp, nil, defaultMailIdentity())
 }
 
 // primeUnreadMailInjectionFromInbox is primeUnreadMailInjectionWithProvider
 // with the session's own inbox already read (nil when it was not); see
-// primeUnreadMailMessagesFromInbox.
-func primeUnreadMailInjectionFromInbox(skip map[string]bool, mp mail.Provider, inbox *beadmail.Inbox) string {
+// primeUnreadMailMessagesFromInbox. The block's footer names mailbox, the
+// mailbox `gc mail inbox` lists that mail from without the hook's environment.
+func primeUnreadMailInjectionFromInbox(skip map[string]bool, mp mail.Provider, inbox *beadmail.Inbox, mailbox string) string {
 	messages := primeUnreadMailMessagesFromInbox(mp, inbox)
 	if len(skip) > 0 {
 		kept := make([]mail.Message, 0, len(messages))
@@ -129,7 +130,7 @@ func primeUnreadMailInjectionFromInbox(skip map[string]bool, mp mail.Provider, i
 	if len(messages) == 0 {
 		return ""
 	}
-	return formatInjectOutput(messages)
+	return formatInjectOutput(mailbox, messages)
 }
 
 // primeUnreadMailMessages returns the current agent's unread ordinary mail via
@@ -289,7 +290,7 @@ func sessionStartMailInjection(store beads.Store, live *session.Info, cityPath s
 	inbox := startMail.inbox
 	startMail.autoHandoffIDs = ids
 	startMail.autoHandoff = primeHookContextInjection{
-		text: formatInjectOutput(messages),
+		text: formatInjectOutput(target.display, messages),
 		afterDelivery: func() {
 			// Unless the managing gc hook run would discard the delivered
 			// output before the archive finished (hook_deadline.go).

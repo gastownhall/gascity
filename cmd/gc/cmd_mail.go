@@ -811,7 +811,7 @@ func renderMailCheckFromAPI(cr api.CachedRead[api.MailListView], recipient strin
 	messages := cr.Body.Items
 	if inject {
 		if len(messages) > 0 {
-			_ = writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", formatInjectOutput(messages))
+			_ = writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", formatInjectOutput(recipient, messages))
 		}
 		return 0
 	}
@@ -957,7 +957,7 @@ func doMailCheckTargetWithFormat(mp mail.Provider, target resolvedMailTarget, in
 
 	if inject {
 		if len(messages) > 0 {
-			if err := writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", formatInjectOutput(messages)); err != nil {
+			if err := writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", formatInjectOutput(target.display, messages)); err != nil {
 				fmt.Fprintf(stderr, "gc mail check: writing hook output: %v\n", err) //nolint:errcheck // best-effort stderr
 				return 0
 			}
@@ -1081,18 +1081,35 @@ func selectMailInjectWindow(messages []mail.Message) []mail.Message {
 	return windowed
 }
 
-// formatInjectOutput formats messages as a <system-reminder> block for
-// injection into an agent's prompt via a UserPromptSubmit hook. It selects the
-// display window via selectMailInjectWindow so both inject render paths
-// (renderMailCheckFromAPI and doMailCheckTargetWithFormat) surface higher-
-// priority, then most-recent, unread mail first.
-func formatInjectOutput(messages []mail.Message) string {
+// mailInboxCommand is the `gc mail inbox` command that lists mailbox. Injected
+// mail blocks name the mailbox explicitly: the agent reading them runs commands
+// from a tool shell that need not carry GC_SESSION_ID, GC_ALIAS or GC_AGENT, and
+// a bare `gc mail inbox` there lists the human mailbox (#9059). The mailbox is
+// sanitized because a caller-supplied `gc mail check --inject <arg>` can reach
+// it unresolved, and an empty mailbox is human, as the target resolver reads it.
+func mailInboxCommand(mailbox string) string {
+	mailbox = strings.TrimSpace(extmsg.SanitizeForSystemReminder(mailbox))
+	if mailbox == "" {
+		mailbox = "human"
+	}
+	return "gc mail inbox " + mailbox
+}
+
+// formatInjectOutput formats messages, the unread mail of mailbox, as a
+// <system-reminder> block for injection into an agent's prompt via a
+// UserPromptSubmit hook. It selects the display window via
+// selectMailInjectWindow so both inject render paths (renderMailCheckFromAPI
+// and doMailCheckTargetWithFormat) surface higher-priority, then most-recent,
+// unread mail first. Every pointer to the full list names mailbox
+// (mailInboxCommand).
+func formatInjectOutput(mailbox string, messages []mail.Message) string {
+	inboxCommand := mailInboxCommand(mailbox)
 	windowed := selectMailInjectWindow(messages)
 	var sb strings.Builder
 	sb.WriteString("<system-reminder>\n")
 	fmt.Fprintf(&sb, "You have %d unread message(s).\n\n", len(messages))
 	if len(windowed) < len(messages) {
-		fmt.Fprintf(&sb, "Showing the %d most recent message(s) here; run 'gc mail inbox' for the full list.\n\n", len(windowed))
+		fmt.Fprintf(&sb, "Showing the %d most recent message(s) here; run '%s' for the full list.\n\n", len(windowed), inboxCommand)
 	}
 	for _, m := range windowed {
 		// Sanitize attacker-controllable fields (sender identity, subject,
@@ -1128,7 +1145,7 @@ func formatInjectOutput(messages []mail.Message) string {
 		}
 		sb.WriteByte('\n')
 	}
-	sb.WriteString("\nRun 'gc mail read <id>' for full details, or 'gc mail inbox' to see all.\n")
+	fmt.Fprintf(&sb, "\nRun 'gc mail read <id>' for full details, or '%s' to see all.\n", inboxCommand)
 	sb.WriteString("</system-reminder>\n")
 	return sb.String()
 }
