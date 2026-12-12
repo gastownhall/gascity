@@ -46,7 +46,7 @@ var nativeBdMirrorPins = map[nativeBdMirrorPart]string{
 	{"gc-beads-bd.sh", "release_fresh_beads_dir_anchor"}: "f4bc352834bccb297405d2727a934062a801b87153153dff1fdae3f56aef4995",
 	{"gc-beads-bd.sh", "ensure_beads_dir_permissions"}:   "62b6813ce3aff4faee5bf1a61c6e79ecec180e99e331c429fb6a68f312eeb7db",
 	{"gc-beads-bd.sh", "pin_proxied_shared_server_off"}:  "2b42f2d0971975e35f28f0db38d91c05e79da14e23a49a06be2a751a449c10d9",
-	{"gc-beads-bd.sh", "ensure_project_identity"}:        "ba3133c2c79a8715c81a7a4e7753b13c1171e03fd2b33d68ecbe87f8f9e16390",
+	{"gc-beads-bd.sh", "ensure_project_identity"}:        "b79b67baa816dcdc4e34eb46875039dce606ac3238b9db15cd0b4ebf9c1680bd",
 	{"gc-beads-bd.sh", "read_existing_dolt_database"}:    "d322998a0d849bd22a001b053fe49458596551e0a2bfcfd23fcd78c4089faaf1",
 	{"gc-beads-bd.sh", "resolve_gc_helper_bin"}:          "9bb68279cfb7e0f259557632d6b4a96084a7438a6f16ba414be044e374ee7142",
 	{"gc-beads-bd.sh", "require_executable_gc_bin"}:      "8626f21cd14de9691c4aa3070d4f6e9f5342a555ee10c7693e942d608fa83bd7",

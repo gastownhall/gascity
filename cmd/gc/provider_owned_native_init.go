@@ -174,6 +174,9 @@ func nativeBdReleaseFreshDirAnchor(dir string, owned, failed, canceled bool) {
 // Exempt on Windows: the arm of ensure_project_identity that runs when
 // GC_BEADS_PROVIDER_OWNED is not 1. This code runs only for a provider-owned
 // op, so the managed-Dolt endpoint forwarding is never reached.
+// Exempt on Windows: the "bootstrapped" argument. Only op_init passes it, over
+// a store it verified empty; op_provider_owned_init, which this mirrors, never
+// does, so --bootstrapped is never forwarded here.
 func nativeBdProjectIdentityPlan(dir, database string, env []string) (string, []string, []string) {
 	get := func(name string) string { return nativeBdEnvGet(env, name) }
 	bin := nativeBdGCHelperBin(get)
