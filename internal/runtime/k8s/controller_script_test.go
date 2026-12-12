@@ -261,7 +261,7 @@ func TestControllerScriptDeployRunsAsBakedGcagentUIDWithWritableHome(t *testing.
 
 func TestControllerScriptDeployPassesOptionalAgentPodIdentity(t *testing.T) {
 	clearDoltAndCityEnv(t)
-	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{
+	result := runControllerScriptDeployWithState(t, controllerScriptDeployOptions{
 		Env: map[string]string{
 			"GC_K8S_RUN_AS_USER":  "23456",
 			"GC_K8S_RUN_AS_GROUP": "0",
