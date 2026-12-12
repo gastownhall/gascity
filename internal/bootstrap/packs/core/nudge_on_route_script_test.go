@@ -3,11 +3,14 @@
 package core
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // nudgeOnRouteScriptPath is the on-disk copy of the nudge-on-route order's
@@ -25,6 +28,109 @@ var nudgeOnRouteEnvKeys = map[string]struct{}{
 	"GC_NUDGE_ON_ROUTE_LOOKBACK":  {},
 	"GC_NUDGE_ON_ROUTE_RETENTION": {},
 	"GC_NUDGE_ON_ROUTE_MESSAGE":   {},
+}
+
+func TestNudgeOnRouteUsesNonBlockingDelivery(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available; nudge-on-route.sh requires it")
+	}
+
+	cases := []struct {
+		name    string
+		members string
+		wantTo  string
+	}{
+		{name: "direct session", members: `{"sessions":[]}`, wantTo: "gascity/builder"},
+		{name: "pool member", members: `{"sessions":[{"name":"pool-1"}]}`, wantTo: "pool-1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			eventsPath := filepath.Join(dir, "events.jsonl")
+			event := `{"seq":1,"type":"bead.updated","actor":"gc","subject":"ga-routed","payload":{"bead":{"id":"ga-routed","status":"open","metadata":{"gc.routed_to":"gascity/builder"}}}}` + "\n"
+			if err := os.WriteFile(eventsPath, []byte(event), 0o644); err != nil {
+				t.Fatalf("write events: %v", err)
+			}
+
+			// A wait-idle nudge never returns while the target is busy. Bound
+			// the whole process group so a regression fails promptly without
+			// leaving the fake gc's sleeping child behind.
+			fake := `if [ "$1" = events ]; then cat "$FAKE_EVENTS_PATH"; exit 0; fi
+if [ "$1" = session ] && [ "$2" = list ]; then printf '%s\n' "$FAKE_SESSION_MEMBERS_JSON"; exit 0; fi
+if [ "$1" = session ] && [ "$2" = nudge ]; then
+    shift 2
+    delivery=""
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = --delivery ]; then
+            shift
+            delivery="${1:-}"
+            break
+        fi
+        shift
+    done
+    case "$delivery" in queue|immediate) exit 0 ;; esac
+    while :; do sleep 60; done
+fi
+echo "unexpected gc call: $*" >&2
+exit 1
+`
+			binDir, logPath := fakeGCBin(t, fake)
+			stateDir := filepath.Join(dir, "state")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", nudgeOnRouteScriptPath)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			cmd.Cancel = func() error {
+				if cmd.Process == nil {
+					return os.ErrProcessDone
+				}
+				err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				if err == syscall.ESRCH {
+					return os.ErrProcessDone
+				}
+				return err
+			}
+			inherited := os.Environ()
+			env := make([]string, 0, len(inherited)+4)
+			for _, entry := range inherited {
+				if key, _, ok := strings.Cut(entry, "="); ok {
+					if _, skip := nudgeOnRouteEnvKeys[key]; skip {
+						continue
+					}
+				}
+				env = append(env, entry)
+			}
+			env = append(env,
+				"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"FAKE_EVENTS_PATH="+eventsPath,
+				"FAKE_SESSION_MEMBERS_JSON="+tc.members,
+				"GC_PACK_STATE_DIR="+stateDir,
+			)
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
+			if ctx.Err() != nil {
+				t.Fatalf("nudge-on-route.sh waited for a busy session instead of returning: %v\n%s", ctx.Err(), out)
+			}
+			if err != nil {
+				t.Fatalf("nudge-on-route.sh failed: %v\n%s", err, out)
+			}
+
+			if got, logged := countNudges(t, logPath); got != 1 || countNudgesTo(t, logPath, tc.wantTo) != 1 {
+				t.Fatalf("nudges = %d (to %s = %d), want exactly 1 to %s; gc calls:\n%s",
+					got, tc.wantTo, countNudgesTo(t, logPath, tc.wantTo), tc.wantTo, logged)
+			} else if !strings.Contains(logged, "--delivery queue") && !strings.Contains(logged, "--delivery immediate") {
+				t.Fatalf("nudge did not request non-blocking delivery; gc calls:\n%s", logged)
+			}
+			seq, err := os.ReadFile(filepath.Join(stateDir, "nudge-on-route-seq"))
+			if err != nil {
+				t.Fatalf("read sequence mark: %v", err)
+			}
+			if got := strings.TrimSpace(string(seq)); got != "1" {
+				t.Fatalf("sequence mark = %q, want 1", got)
+			}
+		})
+	}
 }
 
 // TestNudgeOnRouteMatchesEveryBeadUpdatedShape pins the order against both
