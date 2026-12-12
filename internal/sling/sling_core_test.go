@@ -6,7 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -232,5 +234,175 @@ func TestDoSlingDefaultFormulaFallsBackToPlainRouteWhenMoleculeAttachedGraphV2Fo
 	}
 	if convoys[0].Status != "closed" {
 		t.Errorf("synthetic input convoy %s status = %q, want closed (fallback must close it, not leak it)", convoys[0].ID, convoys[0].Status)
+	}
+}
+
+// routedConflictFixture builds a store holding BL-1 routed to routedTo and the
+// deps DoSling needs to sling it at a single-session agent.
+func routedConflictFixture(routedTo, caller string) (config.Agent, SlingDeps, *beads.MemStore, *fakeBeadRouter) {
+	cfg := &config.City{Workspace: config.Workspace{Name: "test"}}
+	a := config.Agent{Name: "deacon", MaxActiveSessions: intPtr(1)}
+	store := beads.NewMemStoreFrom(0, []beads.Bead{{
+		ID:       "BL-1",
+		Title:    "BL-1",
+		Type:     "task",
+		Status:   "open",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: routedTo},
+	}}, nil)
+	router := &fakeBeadRouter{}
+	deps := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	deps.Router = router
+	deps.Store = beadstest.Work(store)
+	deps.CallerIdentity = caller
+	return a, deps, store, router
+}
+
+// TestDoSlingRefusesThirdPartyRoute pins the hard refusal: a bead whose
+// gc.routed_to names neither the target nor the caller is not re-routed
+// without --force, and the refusal happens before the router is called.
+func TestDoSlingRefusesThirdPartyRoute(t *testing.T) {
+	a, deps, store, router := routedConflictFixture("rig/polecat", "rig/reviewer")
+
+	_, err := DoSling(SlingOpts{Target: a, BeadOrFormula: "BL-1"}, deps, store)
+	if err == nil {
+		t.Fatal("expected DoSling to refuse a third-party gc.routed_to without --force")
+	}
+	if !strings.Contains(err.Error(), "--force") {
+		t.Errorf("error %q does not point at --force", err)
+	}
+	if len(router.routed) != 0 {
+		t.Fatalf("router called %d time(s), want 0: refusal must precede routing", len(router.routed))
+	}
+	got, getErr := store.Get("BL-1")
+	if getErr != nil {
+		t.Fatalf("store.Get: %v", getErr)
+	}
+	if got.Metadata[beadmeta.RoutedToMetadataKey] != "rig/polecat" {
+		t.Errorf("gc.routed_to = %q, want unchanged %q", got.Metadata[beadmeta.RoutedToMetadataKey], "rig/polecat")
+	}
+}
+
+// TestDoSlingRefusesConflictWithUnresolvedCaller pins the fail-closed rule: an
+// empty caller identity never matches a route, so it still hard-refuses.
+func TestDoSlingRefusesConflictWithUnresolvedCaller(t *testing.T) {
+	a, deps, store, router := routedConflictFixture("rig/polecat", "")
+
+	if _, err := DoSling(SlingOpts{Target: a, BeadOrFormula: "BL-1"}, deps, store); err == nil {
+		t.Fatal("expected DoSling to refuse when the caller identity is unresolved")
+	}
+	if len(router.routed) != 0 {
+		t.Fatalf("router called %d time(s), want 0", len(router.routed))
+	}
+}
+
+// TestDoSlingAllowsSelfDirectedReroute pins the fleet shape the refusal must
+// not break: a caller re-slinging a bead whose gc.routed_to still names the
+// caller itself (a reviewer handing work back to a builder).
+func TestDoSlingAllowsSelfDirectedReroute(t *testing.T) {
+	a, deps, store, router := routedConflictFixture("rig/reviewer", "rig/reviewer")
+
+	if _, err := DoSling(SlingOpts{Target: a, BeadOrFormula: "BL-1"}, deps, store); err != nil {
+		t.Fatalf("DoSling: %v", err)
+	}
+	if len(router.routed) != 1 {
+		t.Fatalf("router called %d time(s), want 1", len(router.routed))
+	}
+}
+
+// TestDoSlingForceOverridesThirdPartyRoute pins the --force escape hatch.
+func TestDoSlingForceOverridesThirdPartyRoute(t *testing.T) {
+	a, deps, store, router := routedConflictFixture("rig/polecat", "")
+
+	if _, err := DoSling(SlingOpts{Target: a, BeadOrFormula: "BL-1", Force: true}, deps, store); err != nil {
+		t.Fatalf("DoSling with Force: %v", err)
+	}
+	if len(router.routed) != 1 {
+		t.Fatalf("router called %d time(s), want 1", len(router.routed))
+	}
+}
+
+// assignRoutedBeadToTarget stamps BL-1's assignee as the sling target, the
+// stale-assignment shape where the assignee names the target while
+// gc.routed_to names someone else.
+func assignRoutedBeadToTarget(t *testing.T, store *beads.MemStore, a config.Agent) {
+	t.Helper()
+	assignee := a.QualifiedName()
+	if err := store.Update("BL-1", beads.UpdateOpts{Assignee: &assignee}); err != nil {
+		t.Fatalf("assigning BL-1 to the target: %v", err)
+	}
+}
+
+// TestDoSlingReroutesThirdPartyRouteWhenAssignedToTarget pins that a bead the
+// target already holds is re-routed, not refused, when gc.routed_to names
+// neither the target nor the caller: the target is not taking the bead from
+// anyone, and the stale route would otherwise strand it (#6943).
+func TestDoSlingReroutesThirdPartyRouteWhenAssignedToTarget(t *testing.T) {
+	for _, noConvoy := range []bool{false, true} {
+		name := "auto-convoy"
+		if noConvoy {
+			name = "no-convoy"
+		}
+		t.Run(name, func(t *testing.T) {
+			a, deps, store, router := routedConflictFixture("rig/third-party", "rig/caller")
+			assignRoutedBeadToTarget(t, store, a)
+
+			if _, err := DoSling(SlingOpts{Target: a, BeadOrFormula: "BL-1", NoConvoy: noConvoy}, deps, store); err != nil {
+				t.Fatalf("DoSling: %v", err)
+			}
+			if len(router.routed) != 1 {
+				t.Fatalf("router called %d time(s), want 1", len(router.routed))
+			}
+		})
+	}
+}
+
+// TestDoSlingReroutesWhenAssignedToTargetAndCallerUnresolved pins that an empty
+// caller identity does not turn the assigned-target re-route into a refusal:
+// only a bead the target does not already hold is refused for an unresolved
+// caller.
+func TestDoSlingReroutesWhenAssignedToTargetAndCallerUnresolved(t *testing.T) {
+	a, deps, store, router := routedConflictFixture("rig/third-party", "")
+	assignRoutedBeadToTarget(t, store, a)
+
+	if _, err := DoSling(SlingOpts{Target: a, BeadOrFormula: "BL-1"}, deps, store); err != nil {
+		t.Fatalf("DoSling: %v", err)
+	}
+	if len(router.routed) != 1 {
+		t.Fatalf("router called %d time(s), want 1", len(router.routed))
+	}
+}
+
+// TestDoSlingAllowsCallerRouteWhenAssignedToTarget pins that a route held by
+// the caller stays allowed on the assigned-target path.
+func TestDoSlingAllowsCallerRouteWhenAssignedToTarget(t *testing.T) {
+	a, deps, store, _ := routedConflictFixture("rig/caller", "rig/caller")
+	assignRoutedBeadToTarget(t, store, a)
+
+	if _, err := DoSling(SlingOpts{Target: a, BeadOrFormula: "BL-1"}, deps, store); err != nil {
+		t.Fatalf("DoSling: %v", err)
+	}
+}
+
+// TestDoSlingForceOverridesThirdPartyRouteWhenAssignedToTarget pins --force on
+// the assigned-target path.
+func TestDoSlingForceOverridesThirdPartyRouteWhenAssignedToTarget(t *testing.T) {
+	a, deps, store, _ := routedConflictFixture("rig/third-party", "rig/caller")
+	assignRoutedBeadToTarget(t, store, a)
+
+	if _, err := DoSling(SlingOpts{Target: a, BeadOrFormula: "BL-1", Force: true}, deps, store); err != nil {
+		t.Fatalf("DoSling with Force: %v", err)
+	}
+}
+
+// TestDoSlingDryRunNeverRefusesConflict pins that a dry run reports instead of
+// failing: the CLI renders the conflict in its preview.
+func TestDoSlingDryRunNeverRefusesConflict(t *testing.T) {
+	a, deps, store, router := routedConflictFixture("rig/polecat", "rig/reviewer")
+
+	if _, err := DoSling(SlingOpts{Target: a, BeadOrFormula: "BL-1", DryRun: true}, deps, store); err != nil {
+		t.Fatalf("DoSling dry run: %v", err)
+	}
+	if len(router.routed) != 0 {
+		t.Fatalf("dry run routed %d time(s), want 0", len(router.routed))
 	}
 }

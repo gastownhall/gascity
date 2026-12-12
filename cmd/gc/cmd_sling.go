@@ -148,7 +148,7 @@ Examples:
 	}
 	cmd.Flags().BoolVarP(&formula, "formula", "f", false, "treat argument as formula name")
 	cmd.Flags().BoolVar(&nudge, "nudge", false, "nudge target after routing")
-	cmd.Flags().BoolVar(&force, "force", false, "suppress warnings, allow cross-rig routing, allow formulas v2 workflow replacement, and for direct bead routes dispatch even if the bead does not resolve in the local store")
+	cmd.Flags().BoolVar(&force, "force", false, "suppress warnings, allow cross-rig routing, allow formulas v2 workflow replacement, re-route a bead whose gc.routed_to names another agent, and for direct bead routes dispatch even if the bead does not resolve in the local store")
 	cmd.Flags().StringVarP(&title, "title", "t", "", "wisp root bead title (with --formula or --on)")
 	cmd.Flags().StringArrayVar(&vars, "var", nil, "variable substitution for formula (key=value, repeatable)")
 	cmd.Flags().StringVar(&merge, "merge", "", "merge strategy: direct, mr, or local")
@@ -829,10 +829,13 @@ func canInferSlingDefaultTargetFromBead(cfg *config.City, beadOrFormula string) 
 	return looksLikeBeadID(beadOrFormula) || looksLikeConfiguredBeadID(cfg, beadOrFormula)
 }
 
-// populateSlingDepsCallbacks fills in the interface fields on SlingDeps.
+// populateSlingDepsCallbacks fills in the interface fields on SlingDeps and
+// resolves the caller identity from the session environment (empty when none
+// is set, which matches no gc.routed_to).
 // stderr receives the direct-session resolver's report of a named session it
 // materialized for the reconciler to start (cliDirectSessionResolver).
 func populateSlingDepsCallbacks(deps *slingDeps, stderr io.Writer) {
+	deps.CallerIdentity = defaultSessionDisplayIdentity()
 	deps.Resolver = cliAgentResolver{}
 	deps.Branches = cliBranchResolver{}
 	deps.Notify = &cliNotifier{}
@@ -2164,6 +2167,11 @@ func dryRunSingle(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, s
 				w("Idempotency:")
 				w("  Bead " + opts.BeadOrFormula + " is already routed to " + a.QualifiedName() + ".")
 				w("  Without --force, sling would skip routing (exit 0).")
+				w("")
+			} else if check.Conflict != nil {
+				w("Routing conflict:")
+				w("  " + check.Conflict.Error() + ".")
+				w("  Without --force, sling would refuse to route (exit 1).")
 				w("")
 			}
 			if check.RouteOnly && !opts.Force && !opts.Reassign {
