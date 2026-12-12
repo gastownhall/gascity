@@ -131,10 +131,16 @@ func tokenize(line string) []string {
 // joinQuotedRun returns fields[i] and i unchanged unless it opens a quote
 // that a later field within maxJoinFields closes, in which case it returns the
 // fields from i through the closing one joined with single spaces and the
-// index of the closing field. Unless afterFlag, a run containing the word "bd"
-// is left unjoined so the command inside it is still scanned.
+// index of the closing field. An inline flag value (--title="one two") is
+// joined the same way. A run that opens with a bd command ("bd ..." or
+// "gc bd ...") is never joined, so the command inside it is still scanned;
+// unless afterFlag, a run containing the word "bd" anywhere is likewise left
+// unjoined.
 func joinQuotedRun(fields []string, i int, afterFlag bool) (string, int) {
 	f := fields[i]
+	if eq := strings.Index(f, "="); strings.HasPrefix(f, "-") && eq >= 0 && (strings.HasPrefix(f[eq+1:], `"`) || strings.HasPrefix(f[eq+1:], "'")) {
+		return joinInlineQuotedValue(fields, i, eq)
+	}
 	if f == "" || (f[0] != '"' && f[0] != '\'') {
 		return f, i
 	}
@@ -142,7 +148,7 @@ func joinQuotedRun(fields []string, i int, afterFlag bool) (string, int) {
 	if len(f) > 1 && strings.HasSuffix(f, quote) {
 		return f, i // opens and closes within one field
 	}
-	if !afterFlag && strings.Trim(f, quote) == "bd" {
+	if opensBdCommand(fields, i, quote) {
 		return f, i
 	}
 	end := min(len(fields), i+maxJoinFields)
@@ -150,6 +156,34 @@ func joinQuotedRun(fields []string, i int, afterFlag bool) (string, int) {
 		if !afterFlag && strings.Trim(fields[k], quote) == "bd" {
 			return f, i
 		}
+		if strings.HasSuffix(fields[k], quote) {
+			return strings.Join(fields[i:k+1], " "), k
+		}
+	}
+	return f, i
+}
+
+// opensBdCommand reports whether the quoted run opening at fields[i] starts
+// with a bd command ("bd ..." or "gc bd ..."). Such a run is an example command
+// to scan, not a value, even right after a flag: tokenize cannot tell a
+// boolean flag ("echo -n") from one that takes a value.
+func opensBdCommand(fields []string, i int, quote string) bool {
+	word := strings.Trim(fields[i], quote)
+	return word == "bd" || (word == "gc" && i+1 < len(fields) && fields[i+1] == "bd")
+}
+
+// joinInlineQuotedValue joins an inline quoted flag value (--title="one two")
+// that spans several fields. eq is the index of the first "=" in fields[i],
+// and the quote is the character right after it. The value is always a flag
+// value, so no "bd" word stops the join.
+func joinInlineQuotedValue(fields []string, i, eq int) (string, int) {
+	f := fields[i]
+	quote := f[eq+1 : eq+2]
+	if len(f) > eq+2 && strings.HasSuffix(f, quote) {
+		return f, i // opens and closes within one field
+	}
+	end := min(len(fields), i+maxJoinFields)
+	for k := i + 1; k < end; k++ {
 		if strings.HasSuffix(fields[k], quote) {
 			return strings.Join(fields[i:k+1], " "), k
 		}

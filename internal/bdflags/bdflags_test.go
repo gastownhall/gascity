@@ -868,3 +868,33 @@ func TestTokenizeJoinLookaheadIsBounded(t *testing.T) {
 		t.Errorf("tokenize joined a short quoted title wrongly: %q", got)
 	}
 }
+
+// TestScanUnknownFlagsInlineQuotedValueAndQuotedCommandAfterBoolFlag covers two
+// joins: an inline quoted value (--title="one two") is one argument, so its
+// second word does not spend the positional budget and hide a later typo; and
+// a quoted run that opens with a bd command stays scannable even after a
+// boolean option such as "echo -n", while a title merely containing "bd"
+// after a value flag is still joined.
+func TestScanUnknownFlagsInlineQuotedValueAndQuotedCommandAfterBoolFlag(t *testing.T) {
+	cases := []struct {
+		line, sub, want string
+	}{
+		{`bd update abc --title="one two" --bogus`, "update", "--bogus"},
+		{`echo -n "bd list --bogus"`, "list", "--bogus"},
+		{`echo -n "gc bd list --bogus"`, "list", "--bogus"},
+	}
+	for _, tc := range cases {
+		findings := ScanUnknownFlags([]byte(tc.line))
+		if len(findings) != 1 || findings[0].Flag != tc.want || findings[0].Subcommand != tc.sub {
+			t.Errorf("ScanUnknownFlags(%q) = %v, want exactly one finding %s on %q", tc.line, findings, tc.want, tc.sub)
+		}
+	}
+	for _, line := range []string{
+		`bd update abc --title='one two' --json`,
+		`bd create "t" --title "fix bd list bug" --json`,
+	} {
+		if findings := ScanUnknownFlags([]byte(line)); len(findings) != 0 {
+			t.Errorf("ScanUnknownFlags(%q) = %v, want no findings", line, findings)
+		}
+	}
+}
