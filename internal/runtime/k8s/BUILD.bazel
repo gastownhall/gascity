@@ -58,6 +58,8 @@ go_test(
         "provider_stale_probe_test.go",
         "provider_test.go",
         "seams_test.go",
+        "secretenv_integration_test.go",
+        "secretenv_test.go",
         "session_script_test.go",
         "staging_test.go",
         "startup_dialogs_test.go",

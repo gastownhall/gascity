@@ -2179,6 +2179,7 @@ go_test(
         "prime_prompt_budget_test.go",
         "prime_session_key_capture_test.go",
         "prime_unmanaged_hook_guard_test.go",
+        "private_env_chain_test.go",
         "probe_template_test.go",
         "proc_environ_settled_test.go",
         "process_scan_error_log_test.go",

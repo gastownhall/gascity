@@ -2772,6 +2772,12 @@ resource = "fixed_sleep"
 calls = 1
 
 [[count]]
+path = "internal/runtime/k8s/secretenv_integration_test.go"
+resource = "subprocess"
+calls = 1
+tagged = true
+
+[[count]]
 path = "internal/runtime/k8s/session_script_test.go"
 resource = "subprocess"
 calls = 1

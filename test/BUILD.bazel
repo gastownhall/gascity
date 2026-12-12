@@ -42,6 +42,7 @@ test_suite(
         "//internal/runtime/acp:acp_test",
         "//internal/runtime/exec:exec_test",
         "//internal/runtime/herdr:herdr_test",
+        "//internal/runtime/k8s:k8s_test",
         "//internal/runtime/ssh:ssh_test",
         "//internal/runtime/subprocess:subprocess_test",
         "//internal/runtime/tmux:tmux_test",
