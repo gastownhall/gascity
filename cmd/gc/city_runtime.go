@@ -5444,6 +5444,9 @@ func (cr *CityRuntime) shutdown() {
 		// for a failed listing.
 		store, storeDropped := shutdownStoreAfterProbe(cr.sessionsBeadStore(), cr.stderr)
 		if storeDropped != nil {
+			// The recorded-sessions sweep reads the store, so it is unread
+			// here, as a failed sweep is: say so, and keep the server.
+			fmt.Fprintf(cr.stderr, "%s: shutdown could not read the city's recorded sessions, so sessions the runtime cannot list may still be running: %v\n", cr.logPrefix, storeDropped) //nolint:errcheck // best-effort stderr
 			sweepEnumerated = false
 		}
 		// A runtime that cannot enumerate its fleet (an exec pack whose list-running
