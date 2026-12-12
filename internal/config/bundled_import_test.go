@@ -433,6 +433,7 @@ func TestReleasedBundledPinsServeEmbeddedContent(t *testing.T) {
 		{"hotfix/1.5.1 274c1cfb70", "3dcfe0969e26aac651c5c65c0a5d73f2d8cc16c5"},
 		{"hotfix/1.5.1 40404c6cfd", "505dcdcbce087c7b29c6a6eeb4ca37fe646b5e42"},
 		{"v1.5.1", "2e643dc2eb5ff84d9853ecaa6961a87a8e4043ae"},
+		{"v1.5.2", "5618ef7125124542c1765d6cfe50dfcd975b126a"},
 	} {
 		if !IsBundledSourceAtCanonicalPin(coreSource, tc.commit) {
 			t.Errorf("%s's pin sha:%s is not canonical on this build: append it to SupersededBundledPackImportVersions", tc.release, tc.commit)

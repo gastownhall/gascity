@@ -76,6 +76,12 @@ func (f *fakeIdleTracker) setTimeoutForTemplate(template string, _ time.Duration
 // and its idle map is driven directly by tests.
 func (f *fakeIdleTracker) clearIdleAnchor(string) {}
 
+// progressIdleSince reports no content-idle run: the scripted fake tracks no
+// pane content.
+func (f *fakeIdleTracker) progressIdleSince(string, runtime.IdleSnapshotProvider, time.Time) (time.Time, bool) {
+	return time.Time{}, false
+}
+
 func (f *fakeIdleTracker) exemptTemplateFallbackForSession(sessionName string) {
 	if sessionName != "" {
 		f.exemptions[sessionName] = true
@@ -1643,6 +1649,30 @@ func TestFinalizeDrainAckStopPendingSessionsClosesStoppedPoolBeforeAllocation(t 
 	}
 }
 
+// TestFinalizeDrainAckStopPendingSessionsPrunesDrainedPoolSlotWorkerDir
+// (gascity#8093). The stop-pending pass closes a drain-acked, unnamed pool
+// seat and reclaims its clean, pushed worker_dir exactly once: a forced
+// removal from the rig root, as the pool-freeable close does.
+func TestFinalizeDrainAckStopPendingSessionsPrunesDrainedPoolSlotWorkerDir(t *testing.T) {
+	s := newDrainAckPruneSeat(t, nil)
+	store := beads.SessionStore{Store: s.env.store}
+
+	finalized := finalizeDrainAckStopPendingSessions(
+		s.fx.cityPath, s.env.cfg, s.env.sp, store, testSeatWork(s.fx.cityPath, s.env.cfg, store, nil), []sessionpkg.Info{s.env.sessionInfo(s.id)},
+		newFakeDrainOps(), s.env.dt, nil, s.env.clk, s.env.rec, &s.env.stderr,
+	)
+	if finalized != 1 {
+		t.Fatalf("finalized = %d, want 1", finalized)
+	}
+	if status, state := s.status(t); status != "closed" || state != "drained" {
+		t.Fatalf("status/state = %q/%q, want closed/drained", status, state)
+	}
+	if len(s.removes) != 1 || s.removes[0] != s.fx.workerDir || !s.rig.removedForce {
+		t.Fatalf("rig-root removals = %q (force %v), want exactly [%s] forced; stderr=%s",
+			s.removes, s.rig.removedForce, s.fx.workerDir, s.env.stderr.String())
+	}
+}
+
 // reparentSurvivorProvider models PR #4181's finalizer finding: at the
 // finalizer's first observation the runtime pane is still live, so the
 // stop-pending session is queued for async stop; the first kill then takes out
@@ -2383,6 +2413,57 @@ func TestReconcileSessionBeads_DrainAckDeferredAssignedWorkSuppressesEvent(t *te
 	if count != 0 {
 		t.Fatalf("%s events = %d, want 0 — an open bead deferred into the future is not claimable, so the seat drained correctly",
 			events.SessionDrainAckedWithAssignedWork, count)
+	}
+}
+
+// TestReconcileSessionBeads_DrainAckStatusBlockedAssignedWorkSuppressesEvent pins
+// the status-blocked half of the provably-non-claimable suppression: an OPEN
+// bead assigned to the seat whose bd status is "blocked" (read back as "open",
+// the raw status kept in SourceStatus) is excluded from the seat's ready query
+// whatever its dependencies, so the seat drained correctly and the event must
+// NOT fire. It carries no blocks edge, which is what made it settle as claimable
+// before.
+func TestReconcileSessionBeads_DrainAckStatusBlockedAssignedWorkSuppressesEvent(t *testing.T) {
+	count := drainAckAssignedWorkEventCount(t, func(t *testing.T, store beads.Store, sessionID string) {
+		work, err := store.Create(beads.Bead{Title: "parked phase", Type: "task", Status: "open", SourceStatus: "blocked", Assignee: sessionID})
+		if err != nil {
+			t.Fatalf("Create(work): %v", err)
+		}
+		// Guard the premise on a real read: the store must hand the recorded
+		// status back, or this test would quietly cover the unmarked shape.
+		readBack, err := store.Get(work.ID)
+		if err != nil {
+			t.Fatalf("Get(work): %v", err)
+		}
+		if readBack.SourceStatus != "blocked" {
+			t.Fatalf("work.SourceStatus = %q, want %q — this test is only meaningful when the store reports bd's blocked status", readBack.SourceStatus, "blocked")
+		}
+	})
+	if count != 0 {
+		t.Fatalf("%s events = %d, want 0 — an open row bd parked as blocked is not claimable whatever its dependencies, so the seat drained correctly",
+			events.SessionDrainAckedWithAssignedWork, count)
+	}
+}
+
+// TestOpenAssignedRowStatusBlockedMakesNoDependencyRead pins that the
+// status-blocked cause is proof and not a question: a dependency read that would
+// fail is never made, so the row suppresses without an error (the fail-closed
+// polarity of the unproven cause is unchanged, see
+// TestReconcileSessionBeads_DrainAckDepConfirmReadErrorNoFireAndLogsError), and
+// the same row without the recorded status still reads the dependencies.
+func TestOpenAssignedRowStatusBlockedMakesNoDependencyRead(t *testing.T) {
+	store := depListErrStore{Store: beads.NewMemStore(), err: errors.New("dependency read failed")}
+	now := time.Now()
+
+	parked := beads.Bead{ID: "wb-1", Status: "open", SourceStatus: "blocked", Type: "task"}
+	suppress, err := openAssignedRowProvablyNonClaimable(store, parked, now)
+	if err != nil || !suppress {
+		t.Fatalf("status-blocked row: suppress, err = %v, %v; want true, nil (no dependency read)", suppress, err)
+	}
+
+	unmarked := beads.Bead{ID: "wb-2", Status: "open", Type: "task"}
+	if _, err := openAssignedRowProvablyNonClaimable(store, unmarked, now); err == nil {
+		t.Fatal("unmarked row: err = nil, want the dependency read error (an unproven row still settles against dependencies)")
 	}
 }
 
@@ -15901,5 +15982,128 @@ func TestReconcileSessionBeads_AsleepGenericRigNamedSessionDriftRepair(t *testin
 	}
 	if got.Metadata["pending_create_claim"] != "" {
 		t.Fatalf("pending_create_claim = %q, want cleared after asleep config-drift repair", got.Metadata["pending_create_claim"])
+	}
+}
+
+// retainedNamedPane models tmux's remain-on-exit behavior: the name remains
+// occupied but IsRunning reports false. A normal Start recycles that corpse,
+// as tmux's ensureFreshSession does; a failing Start leaves it in place.
+type retainedNamedPane struct {
+	*runtime.Fake
+	name      string
+	corpse    atomic.Bool
+	starts    atomic.Int32
+	failStart bool
+	deadErr   error
+}
+
+func (p *retainedNamedPane) IsRunning(name string) bool {
+	return (name != p.name || !p.corpse.Load()) && p.Fake.IsRunning(name)
+}
+
+func (p *retainedNamedPane) ProcessAlive(name string, processes []string) bool {
+	return (name != p.name || !p.corpse.Load()) && p.Fake.ProcessAlive(name, processes)
+}
+
+func (p *retainedNamedPane) IsDeadRuntimeSession(name string) (bool, error) {
+	return name == p.name && p.corpse.Load(), p.deadErr
+}
+
+func (p *retainedNamedPane) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	p.starts.Add(1)
+	if p.failStart {
+		return errors.New("start refused")
+	}
+	if name == p.name && p.corpse.Load() {
+		if cfg.FreshOnly {
+			return runtime.ErrSessionExists
+		}
+		if err := p.Fake.Stop(name); err != nil {
+			return err
+		}
+		p.corpse.Store(false)
+	}
+	if err := p.Fake.Start(ctx, name, cfg); err != nil {
+		return err
+	}
+	return p.SetMeta(name, "GC_INSTANCE_TOKEN", cfg.Env["GC_INSTANCE_TOKEN"])
+}
+
+func (p *retainedNamedPane) Stop(name string) error {
+	if name == p.name {
+		p.corpse.Store(false)
+	}
+	return p.Fake.Stop(name)
+}
+
+func TestReconcileSessionBeads_AlwaysNamedDeadPane(t *testing.T) {
+	for _, failStart := range []bool{false, true} {
+		label := "recovers"
+		if failStart {
+			label = "start_fails"
+		}
+		t.Run(label, func(t *testing.T) {
+			env, identity, name := namedSessionEnv(t, "")
+			env.cfg.NamedSessions[0].Mode = "always"
+			env.desiredState[name] = TemplateParams{Command: "true", SessionName: name, TemplateName: "keeper", ConfiguredNamedIdentity: identity, ConfiguredNamedMode: "always"}
+			row := env.createSessionBead(name, "keeper")
+			env.setSessionMetadata(&row, map[string]string{
+				namedSessionMetadataKey: "true", namedSessionIdentityMetadata: identity,
+				namedSessionModeMetadata: "always", "state": "active",
+				"last_woke_at": env.clk.Now().Add(-time.Hour).Format(time.RFC3339),
+			})
+			p := &retainedNamedPane{Fake: runtime.NewFake(), name: name, failStart: failStart}
+			if err := p.Fake.Start(context.Background(), name, runtime.Config{Command: "true"}); err != nil {
+				t.Fatal(err)
+			}
+			p.corpse.Store(true)
+			if err := p.SetMeta(name, "GC_INSTANCE_TOKEN", row.Metadata["instance_token"]); err != nil {
+				t.Fatal(err)
+			}
+
+			for tick := 0; tick < 6; tick++ {
+				current, err := env.store.Get(row.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reconcileSessionBeadsAtPath(context.Background(), env.city, []beads.Bead{current}, env.desiredState,
+					configuredSessionNames(env.cfg, "", env.store), env.cfg, p, env.store, nil, nil, nil, nil,
+					env.dt, map[string]int{"keeper": 1}, false, nil, "", nil, env.clk, env.rec, 0, 0,
+					&env.stdout, &env.stderr, env.startOptions...)
+				env.clk.Advance(time.Minute)
+				if p.starts.Load() > 0 {
+					break
+				}
+			}
+			final, err := env.store.Get(row.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.starts.Load() == 0 {
+				t.Fatalf("no Start attempted after six ticks; state=%q stderr=%s", final.Metadata["state"], &env.stderr)
+			}
+			if final.Status != "open" {
+				t.Fatalf("status=%q, want open", final.Status)
+			}
+			if failStart {
+				if final.Metadata["state"] == "active" || final.Metadata["state"] == "awake" {
+					t.Fatalf("state=%q after failed Start over dead pane; stderr=%s", final.Metadata["state"], &env.stderr)
+				}
+				return
+			}
+			if p.corpse.Load() || !p.IsRunning(name) {
+				t.Fatalf("runtime was not replaced; stderr=%s", &env.stderr)
+			}
+			token, err := p.GetMeta(name, "GC_INSTANCE_TOKEN")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if token == "" || token != final.Metadata["instance_token"] {
+				t.Fatalf("runtime token=%q, row token=%q", token, final.Metadata["instance_token"])
+			}
+			if final.Metadata["state"] != "active" && final.Metadata["state"] != "awake" {
+				t.Fatalf("state=%q, want running; stderr=%s", final.Metadata["state"], &env.stderr)
+			}
+		})
 	}
 }

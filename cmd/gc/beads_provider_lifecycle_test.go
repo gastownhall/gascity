@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -7777,7 +7778,7 @@ case "$query" in
     fi
     exit 0
     ;;
-  'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''types.custom'\'', '\''molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step,startup-health-episode,op'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
+  'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''types.custom'\'', '\''molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step,startup-health-episode,op,stalled-bead-episode'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
     exit 0
     ;;
   'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''issue_prefix'\'', '\''gc'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
@@ -7937,7 +7938,7 @@ case "$query" in
     fi
     exit 0
     ;;
-  'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''types.custom'\'', '\''molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step,startup-health-episode,op'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
+  'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''types.custom'\'', '\''molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step,startup-health-episode,op,stalled-bead-episode'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
     exit 0
     ;;
   'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''issue_prefix'\'', '\''gc'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
@@ -8030,7 +8031,7 @@ case "$query" in
     fi
     exit 0
     ;;
-  'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''types.custom'\'', '\''molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step,startup-health-episode,op'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
+  'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''types.custom'\'', '\''molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step,startup-health-episode,op,stalled-bead-episode'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
     if [ ! -f %q ] || [ "$(cat %q)" -lt 3 ]; then
       echo "table not found: config" >&2
       exit 1
@@ -8151,7 +8152,7 @@ case "$query" in
     fi
     exit 0
     ;;
-  'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''types.custom'\'', '\''molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step,startup-health-episode,op'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
+  'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''types.custom'\'', '\''molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step,startup-health-episode,op,stalled-bead-episode'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
     count=0
     if [ -f %q ]; then
       count=$(cat %q)
@@ -8308,7 +8309,7 @@ case "$query" in
     fi
     exit 0
     ;;
-  'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''types.custom'\'', '\''molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step,startup-health-episode,op'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
+  'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''types.custom'\'', '\''molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step,startup-health-episode,op,stalled-bead-episode'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
     exit 0
     ;;
   'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''issue_prefix'\'', '\''gc'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
@@ -8956,23 +8957,44 @@ func TestGcBeadsBdInitNamesAnUnopenableInitLock(t *testing.T) {
 }
 
 // TestGcBeadsBdInitKeepsItsDefaultInitLockPerOSUser pins where init's lock
-// lives when GC_DOLT_INIT_LOCK_DIR is unset: in a directory of this OS user's
-// own under $TMPDIR, so a lock directory or file another user (or a sudo run)
-// created under the same $TMPDIR never stops this user's init. The init
-// creates the database and finds a schema in it, so its migration step takes
-// the lock.
+// lives when GC_DOLT_INIT_LOCK_DIR is unset: in /tmp/gc-beads-bd-init-locks-<uid>,
+// a directory of this OS user's own, so a lock directory or file another user
+// (or a sudo run) created never stops this user's init. $TMPDIR is deliberately
+// not consulted: every initializer of one store must find the same lock file
+// whatever its own environment, or one lock silently becomes two.
+//
+// The default is the real /tmp directory, which belongs to the host's own
+// initializers, so the test never stats, removes or renames anything in it: a
+// recording mkdir stub shows which directory init asked for, and the test then
+// only lets init create it and open hq.lock for append.
+//
+// The init creates the database and finds a schema in it, so its migration step
+// takes the lock.
 func TestGcBeadsBdInitKeepsItsDefaultInitLockPerOSUser(t *testing.T) {
 	h := newGcBeadsBdHealTest(t, true, 0, "database-absent", "init-done", "reset-done")
 	writeExecutable(t, filepath.Join(h.binDir, "flock"), "#!/bin/sh\nexit 0\n")
+	realMkdir, err := exec.LookPath("mkdir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkdirOperands := filepath.Join(t.TempDir(), "mkdir-operands")
+	writeExecutable(t, filepath.Join(h.binDir, "mkdir"), fmt.Sprintf(
+		"#!/bin/sh\nfor a in \"$@\"; do printf '%%s\\n' \"$a\" >>'%s'; done\nexec '%s' \"$@\"\n",
+		mkdirOperands, realMkdir))
 	tmp := t.TempDir()
 
 	out, err := h.runInit(t, "GC_DOLT_INIT_LOCK_DIR=", "TMPDIR="+tmp)
 	if err != nil {
 		t.Fatalf("gc-beads-bd init failed: %v\n%s", err, out)
 	}
-	lockFile := filepath.Join(tmp, fmt.Sprintf("gc-beads-bd-init-locks-%d", os.Geteuid()), "hq.lock")
-	if _, err := os.Stat(lockFile); err != nil {
-		t.Fatalf("expected init's lock at %s: %v\noutput:\n%s", lockFile, err, out)
+	wantDir := fmt.Sprintf("/tmp/gc-beads-bd-init-locks-%d", os.Geteuid())
+	operands := readGcBeadsBdHealTestLog(t, mkdirOperands)
+	if !slices.Contains(strings.Split(operands, "\n"), wantDir) {
+		t.Fatalf("expected init to create its lock directory %s; mkdir operands:\n%s\noutput:\n%s", wantDir, operands, out)
+	}
+	ignored := filepath.Join(tmp, fmt.Sprintf("gc-beads-bd-init-locks-%d", os.Geteuid()))
+	if _, err := os.Stat(ignored); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("init's lock directory followed $TMPDIR to %s (stat err = %v); it must not consult TMPDIR\noutput:\n%s", ignored, err, out)
 	}
 }
 
@@ -11345,6 +11367,18 @@ esac
 	shellConfigPath := filepath.Join(cityPath, ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
 	goConfig := readManagedDoltConfigForTest(t, goConfigPath)
 	shellConfig := readManagedDoltConfigForTest(t, shellConfigPath)
+	// secure_file_priv names the directory beside each config, so the two
+	// writers agree on its shape rather than its value.
+	for path, cfg := range map[string]managedDoltConfigForTest{goConfigPath: goConfig, shellConfigPath: shellConfig} {
+		parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := cfg.SystemVariables["secure_file_priv"], filepath.Join(parent, managedDoltSecureFileDirName, managedDoltSecureFileSubdirName); got != want {
+			t.Fatalf("%s secure_file_priv = %q, want %q", path, got, want)
+		}
+		delete(cfg.SystemVariables, "secure_file_priv")
+	}
 	if !reflect.DeepEqual(goConfig, shellConfig) {
 		t.Fatalf("managed config mismatch\nGo: %+v\nShell: %+v", goConfig, shellConfig)
 	}

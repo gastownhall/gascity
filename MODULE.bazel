@@ -265,7 +265,19 @@ go_deps.module_override(
 )
 go_deps.module_override(
     patch_strip = 1,
-    patches = ["//third_party/patches:beads_migrations.patch"],
+    patches = [
+        "//third_party/patches:beads_migrations.patch",
+        "//third_party/patches:beads_pure.patch",
+    ],
+    path = "github.com/steveyegge/beads",
+)
+
+# beads v1.4.0 ships its own Bazel BUILD files, which load @gazelle and other
+# apparent repo names not visible from go_deps extension repositories. Discard
+# them and let gazelle generate plain go_library rules, as for earlier beads.
+# go_repository cleans, regenerates, then applies the patches above.
+go_deps.gazelle_override(
+    build_file_generation = "clean",
     path = "github.com/steveyegge/beads",
 )
 
@@ -341,6 +353,21 @@ go_deps.module(
     path = "github.com/perimeterx/marshmallow",
     sum = "h1:a2LALqQ1BlHM8PZblsDdidgv1mWi1DgC2UmX50IvK2s=",
     version = "v1.1.5",
+)
+
+# marshmallow's requirements absent from gc's go.mod since beads v1.4.0 moved
+# go-openapi/swag past the release that pulled them in.
+go_deps.module(
+    indirect = True,
+    path = "github.com/mailru/easyjson",
+    sum = "h1:UGYAvKxe3sBsEDzO8ZeWOSlIQfWFlxbzLZe7hwFURr0=",
+    version = "v0.7.7",
+)
+go_deps.module(
+    indirect = True,
+    path = "github.com/josharian/intern",
+    sum = "h1:vlS4z54oSdjm0bgjRigI+G1HpF+tI+9rE5LLzOg8HmY=",
+    version = "v1.0.0",
 )
 go_deps.module(
     indirect = True,
@@ -421,21 +448,13 @@ use_repo(go_deps, "com_github_microsoft_go_winio")
 # and install-dolt-archive.sh; shas are release-pinned.
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
+# deps.env BD_VERSION and BD_CURRENT_VERSION (v1.4.0, the beads release gc
+# links): the "current" cell of the bd CLI contract and the bd the
+# integration and acceptance targets put first on PATH.
 http_archive(
-    name = "bd_bin_v1_3_4",
-    urls = ["https://github.com/gastownhall/beads/releases/download/v1.3.4/beads_1.3.4_linux_amd64.tar.gz"],
-    sha256 = "175c26904bde3ff9168d2282ff6b56f17b17f60c22fa5acb3dacc9fb3465303a",
-    build_file_content = """
-exports_files(["bd"])
-""",
-)
-
-# deps.env BD_PREV_VERSION, the minimum-supported bd: the "previous" cell of
-# the bd CLI contract (//test/acceptance:bd_cli_contract_prev_test).
-http_archive(
-    name = "bd_bin_v1_3_0",
-    urls = ["https://github.com/gastownhall/beads/releases/download/v1.3.0/beads_1.3.0_linux_amd64.tar.gz"],
-    sha256 = "2f92b904ecf35b607e44dc5c39229173af69c54f1183e8d709f1773540cdcf3b",
+    name = "bd_bin_v1_4_0",
+    urls = ["https://github.com/gastownhall/beads/releases/download/v1.4.0/beads_1.4.0_linux_amd64.tar.gz"],
+    sha256 = "aa15ed0645ad56ccccfb152d636c88877a3b8715c5c0c4a517da72dab0b81c5d",
     build_file_content = """
 exports_files(["bd"])
 """,
