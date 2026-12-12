@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 // Command gc-osc7501 is gc's OSC 7501 (Program Status Protocol) companion. It
 // ships next to gc and is pure Go, so one is small enough to run per agent
 // pane.

@@ -732,6 +732,9 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 	if err := ValidateGitHubPRMonitors(root); err != nil {
 		return nil, nil, err
 	}
+	if err := ValidateK8sSecretProjection(root, path); err != nil {
+		return nil, nil, err
+	}
 
 	// Validate all duration strings in the fully-merged config.
 	prov.Warnings = append(prov.Warnings, ValidateDurations(root, path)...)
@@ -1324,6 +1327,9 @@ func mergeFragment(base, fragment *City, fragMeta toml.MetaData, fragPath string
 	}
 	if fragMeta.IsDefined("maintenance") {
 		base.Maintenance = fragment.Maintenance
+	}
+	if fragMeta.IsDefined("stalled_beads") {
+		base.StalledBeads = fragment.StalledBeads
 	}
 	if fragMeta.IsDefined("agent_defaults") || fragMeta.IsDefined("agents") {
 		mergeAgentDefaults(&base.AgentDefaults, fragment.AgentDefaults, fragPath, prov)

@@ -308,6 +308,94 @@ func TestScopedStoreLikePreservesBeadPolicyWrapper(t *testing.T) {
 	}
 }
 
+// TestControllerScopedStoreLikeReadsWorkHandlesAsTheirStores: the api's list
+// active-work lookup reads a store its cache cannot answer through the work
+// leg the controller's own Stores() epoch plans for the store's scope
+// (api.workLegByName), and a class handle hides the bd backing
+// scopedStoreLike rebuilds from. The leg hands the bind the cached city or
+// rig store under the handle, so the read still gets the ctx-bound clone the
+// raw store gets (ga-cdmx6x), built in the scope's own directory and, under
+// the split-strict gate, behind the gate's view; a leg over a store that is
+// not bd-backed gets none.
+func TestControllerScopedStoreLikeReadsWorkHandlesAsTheirStores(t *testing.T) {
+	cityDir := t.TempDir()
+	writeMinimalCityToml(t, cityDir)
+	rigDir := filepath.Join(cityDir, "rigs", "repo")
+	if err := os.MkdirAll(rigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cityStore := beads.NewCachingStoreForTest(beads.NewBdStore(cityDir, noopBdRunner()), nil)
+	rigStore := beads.NewCachingStoreForTest(beads.NewBdStore(rigDir, noopBdRunner()), nil)
+	cs := &controllerState{
+		cityName:      "demo",
+		cityPath:      cityDir,
+		cfg:           &config.City{Rigs: []config.Rig{{Name: "repo", Path: "rigs/repo"}, {Name: "mem", Path: "rigs/mem"}}},
+		cityBeadStore: cityStore,
+		beadStores:    map[string]beads.Store{"repo": rigStore, "mem": beads.NewMemStore()},
+	}
+	epochLeg := func(t *testing.T, scope storeref.StoreRef) storeref.TypedLeg {
+		t.Helper()
+		plan, err := cs.Stores().Plan(storeref.WorkFederation{Kind: storeref.WorkScope, Scope: scope})
+		if err != nil {
+			t.Fatalf("planning the %s work leg: %v", scope, err)
+		}
+		var leg storeref.TypedLeg
+		storeref.EachTypedLeg(plan, func(l storeref.TypedLeg) { leg = l })
+		return leg
+	}
+	for _, tc := range []struct {
+		name    string
+		scope   storeref.StoreRef
+		wantDir string
+	}{
+		{"city work leg", storeref.WorkRef, cityDir},
+		{"rig work leg", storeref.RigRef("repo"), rigDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			leg := epochLeg(t, tc.scope)
+			bound, cloned, err := cs.ScopedStoreLike(context.Background(), leg)
+			if err != nil || !cloned {
+				t.Fatalf("ScopedStoreLike = cloned %v, %v; want the ctx-bound clone", cloned, err)
+			}
+			if beads.SameStore(bound.Strict, leg.Strict) {
+				t.Fatalf("bound leg reads %s, the leg's own store; want the clone", beads.PhysicalStoreKey(bound.Strict))
+			}
+			// The store the leg hands the bind, cloned as ScopedStoreLike
+			// clones it: the bd clone in the scope's own directory, behind
+			// the gate's view under the split-strict gate.
+			var handed beads.Store
+			if _, err := storeref.BindLeg(leg, func(s beads.Store) (beads.Store, error) {
+				handed = s
+				return s, nil
+			}); err != nil {
+				t.Fatalf("BindLeg: %v", err)
+			}
+			scoped, err := scopedStoreLike(context.Background(), cityDir, cs.cfg, handed)
+			if err != nil || scoped == nil {
+				t.Fatalf("scopedStoreLike(%T) = %v, %v; want the ctx-bound clone", handed, scoped, err)
+			}
+			clone, _, viewed := splittest.ViewFront(scoped)
+			if wantViewed := splitStrictSeam != nil; viewed != wantViewed {
+				t.Fatalf("scopedStoreLike() = %T, behind the gate's view %v, want %v", scoped, viewed, wantViewed)
+			}
+			bs, ok := clone.(*beads.BdStore)
+			if !ok {
+				t.Fatalf("scopedStoreLike() = %T, want the *beads.BdStore clone", clone)
+			}
+			if got := bs.Dir(); got != tc.wantDir {
+				t.Errorf("clone Dir() = %q, want %q", got, tc.wantDir)
+			}
+		})
+	}
+	t.Run("leg over a store that is not bd-backed", func(t *testing.T) {
+		leg := epochLeg(t, storeref.RigRef("mem"))
+		bound, cloned, err := cs.ScopedStoreLike(context.Background(), leg)
+		if err != nil || cloned || !beads.SameStore(bound.Strict, leg.Strict) {
+			t.Fatalf("ScopedStoreLike over a MemStore = cloned %v, %v; want the leg unchanged", cloned, err)
+		}
+	})
+}
+
 func TestScopedStoreLikeHonorsCanceledResolutionContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

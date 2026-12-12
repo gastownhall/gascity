@@ -27,8 +27,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/gastownhall/gascity/internal/coordclass"
 )
 
@@ -351,6 +349,28 @@ func checkMarkerWorkStoreIdentity(markerPath string, marker []byte, current work
 	return nil
 }
 
+// containmentFileStat is the file metadata a containment stamp is made of,
+// read by the per-platform statContainmentFile
+// (storage_containment_stamp_unix.go, storage_containment_stamp_windows.go).
+// Dev and Ino identify the file: st_dev and st_ino on unix, the volume serial
+// number and file index on Windows. MtimeNs and CtimeNs are nanoseconds since
+// the Unix epoch: the last-write and the status-change (Windows: ChangeTime)
+// times.
+type containmentFileStat struct {
+	Dev, Ino               uint64
+	Size, MtimeNs, CtimeNs int64
+}
+
+// formatContainmentStamp renders st as a stamp: (dev, ino, size, mtime_ns,
+// ctime_ns) when changeSensitive; just (dev, ino) otherwise.
+func formatContainmentStamp(st containmentFileStat, changeSensitive bool) string {
+	if !changeSensitive {
+		return fmt.Sprintf("dev=%d;ino=%d", st.Dev, st.Ino)
+	}
+	return fmt.Sprintf("dev=%d;ino=%d;size=%d;mtime_ns=%d;ctime_ns=%d",
+		st.Dev, st.Ino, st.Size, st.MtimeNs, st.CtimeNs)
+}
+
 // containmentBasisStamp fingerprints path's metadata: (dev, ino, size,
 // mtime_ns, ctime_ns) when changeSensitive; just (dev, ino) otherwise, for
 // the database file, which this exists to catch a RESTORE of, not an
@@ -360,24 +380,23 @@ func checkMarkerWorkStoreIdentity(markerPath string, marker []byte, current work
 // transition through "absent" is real information, not a race this glosses
 // over.
 //
-// x/sys/unix, not os.Stat, the way statBdBinary (bd_inventory_trust.go)
-// reads a binary's identity: gc ships for linux and darwin only
-// (.goreleaser.yml), and cmd/gc is in none of .github/windows-lane's
-// allowlists, so there is no inode-less platform to fall back for, and
-// none is kept.
+// The stat is per platform (statContainmentFile): (dev, ino) is st_dev and
+// st_ino on unix, the volume serial number and file index on Windows. The
+// change-sensitive form adds size and the last-write and status-change
+// times, which is what catches an in-place rewrite that keeps the inode; the
+// database form leaves them out because an ordinary write moves them without
+// changing what the lease vouches for. A stamp is compared only with a stamp
+// from the same host (a controller and a command, over the controller
+// socket), never across platforms.
 func containmentBasisStamp(path string, changeSensitive bool) (string, error) {
-	var st unix.Stat_t
-	if err := unix.Stat(path, &st); err != nil {
+	st, err := statContainmentFile(path)
+	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "absent", nil
 		}
 		return "", err
 	}
-	if !changeSensitive {
-		return fmt.Sprintf("dev=%d;ino=%d", uint64(st.Dev), st.Ino), nil //nolint:unconvert // Darwin's field is signed int32.
-	}
-	return fmt.Sprintf("dev=%d;ino=%d;size=%d;mtime_ns=%d;ctime_ns=%d",
-		uint64(st.Dev), st.Ino, st.Size, st.Mtim.Nano(), st.Ctim.Nano()), nil //nolint:unconvert // Darwin's field is signed int32.
+	return formatContainmentStamp(st, changeSensitive), nil
 }
 
 // classifierBasisNonce makes the classifier basis of a build with no

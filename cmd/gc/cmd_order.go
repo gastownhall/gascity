@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -286,10 +287,12 @@ func (b orderHistoryBounds) cutoff(now time.Time) (time.Time, bool) {
 
 func newOrderSweepTrackingCmd(stdout, stderr io.Writer) *cobra.Command {
 	staleAfter := defaultOrderTrackingSweepStaleAfter
+	var checkBudget time.Duration
 	includeWisps := false
 	dryRun := false
 	quiet := false
 	confirm := false
+	maxDelete := 0
 	cmd := &cobra.Command{
 		Use:   "sweep-tracking [order ...]",
 		Short: "Close stale and prune closed order-tracking beads",
@@ -300,8 +303,22 @@ older than --stale-after so a fresh in-flight order is not interrupted.
 Closed order-tracking history is deleted after
 [beads.policies.order_tracking].delete_after_close, defaulting to 7d, while
 always retaining at least the latest 10 closed tracking beads per order.
-The manual command runs to completion; controller startup and watchdog sweeps
-use bounded cleanup to avoid spending an unbounded tick on stale work.
+Expired history is deleted a chunk at a time as it clears its checks, so a
+run cut off part way keeps what it already deleted. Without --check-budget
+the command runs to completion; controller startup and watchdog sweeps use
+bounded cleanup to avoid spending an unbounded tick on stale work.
+
+--check-budget bounds how long the retention checks run, for a run that has
+to end inside a timeout; the packaged order-tracking-sweep order sets it.
+Once the budget is spent the command stops checking, deletes what already
+cleared, names on stderr each store it did not finish, and exits 0. Run as
+an exec order, it also declares the run partial (GC_ORDER_OUTCOME_FILE), so
+the run is recorded as order.skipped with outcome partial rather than as a
+plain success. The rest of the backlog waits for the next run.
+
+--max-delete caps how many closed tracking beads one run deletes; the run
+then exits 0 and the next run continues with what is left. The cap counts
+deletions only; it does not bound how long a run takes.
 
 Use --include-wisps for operator recovery of abandoned order-run wisp
 subtrees whose open descendants are also older than --stale-after. Pass one
@@ -314,7 +331,11 @@ proceed. This guard prevents accidental mass-deletes without an explicit
 operator acknowledgement.`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
-			if cmdOrderSweepTrackingWithOptions(staleAfter, includeWisps, dryRun, quiet, confirm, args, stdout, stderr) != 0 {
+			if maxDelete < 0 {
+				fmt.Fprintln(stderr, "gc order sweep-tracking: --max-delete must not be negative") //nolint:errcheck // best-effort stderr
+				return errExit
+			}
+			if cmdOrderSweepTrackingWithOptions(staleAfter, checkBudget, includeWisps, dryRun, quiet, confirm, maxDelete, args, stdout, stderr) != 0 {
 				return errExit
 			}
 			return nil
@@ -322,6 +343,7 @@ operator acknowledgement.`,
 		ValidArgsFunction: completeOrderNames,
 	}
 	cmd.Flags().DurationVar(&staleAfter, "stale-after", defaultOrderTrackingSweepStaleAfter, "minimum age for an open tracking bead to be closed")
+	cmd.Flags().DurationVar(&checkBudget, "check-budget", 0, "stop the retention checks after this long and report the run as partial (0 = no limit)")
 	cmd.Flags().BoolVar(&includeWisps, "include-wisps", false, "also close stale order-run wisp subtrees with open descendants")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "report stale order-tracking and order wisp beads without closing them")
 	cmd.Flags().BoolVar(&quiet, "quiet", false, "suppress success output")
@@ -330,6 +352,7 @@ operator acknowledgement.`,
 	// construction time, which would make docs/reference/cli.md regenerate
 	// differently depending on the generator's environment.
 	cmd.Flags().BoolVar(&confirm, "confirm", false, fmt.Sprintf("confirm bulk deletion when eligible count > GC_BULK_DELETE_CONFIRM_THRESHOLD (default %d)", defaultBulkDeleteConfirmThreshold))
+	cmd.Flags().IntVar(&maxDelete, "max-delete", 0, "delete at most this many closed order-tracking beads in this run (0 = no limit)")
 	return cmd
 }
 
@@ -1391,19 +1414,24 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 				return last, err
 			}
 			cursorFn := orders.CursorAcross(frontDoors)
+			eventCursorStale := false
 			if a.Trigger == "event" {
-				cursor, err := bdCursorAcrossStores(a.ScopedName(), rawOrderStores(typedStores)...)
+				cursor, stale, err := bdCursorAcrossStores(a.ScopedName(), ep, rawOrderStores(typedStores)...)
 				if err != nil {
 					fmt.Fprintf(stderr, "gc order check: reading event cursor for %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
 					return 1
 				}
-				start, err := orders.CheckEventStart(ep, cursor)
-				if err != nil {
-					fmt.Fprintf(stderr, "gc order check: %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
-					return 1
-				}
-				cursorFn = func(string) uint64 {
-					return start
+				if stale {
+					eventCursorStale = true
+				} else {
+					start, err := orders.CheckEventStart(ep, cursor)
+					if err != nil {
+						fmt.Fprintf(stderr, "gc order check: %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
+						return 1
+					}
+					cursorFn = func(string) uint64 {
+						return start
+					}
 				}
 			}
 			triggerOpts, err := orderTriggerOptions(cityPath, cfg, a)
@@ -1411,7 +1439,12 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 				fmt.Fprintf(stderr, "gc order check: %v\n", err) //nolint:errcheck // best-effort stderr
 				return 1
 			}
-			check := orders.CheckTriggerWithOptions(a, now, lastRunFn, ep, cursorFn, triggerOpts)
+			var check orders.TriggerResult
+			if eventCursorStale {
+				check = orders.TriggerResult{Due: false, Reason: "event: every run-record seq is above the event log head (log reset?); holding"}
+			} else {
+				check = orders.CheckTriggerWithOptions(a, now, lastRunFn, ep, cursorFn, triggerOpts)
+			}
 			if lastRunErr != nil {
 				fmt.Fprintf(stderr, "gc order check: reading last run for %s: %v\n", a.ScopedName(), lastRunErr) //nolint:errcheck // best-effort stderr
 				return 1
@@ -1487,19 +1520,24 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 			return last, err
 		}
 		cursorFn := orders.CursorAcross(frontDoors)
+		eventCursorStale := false
 		if a.Trigger == "event" {
-			cursor, err := bdCursorAcrossStores(a.ScopedName(), rawOrderStores(typedStores)...)
+			cursor, stale, err := bdCursorAcrossStores(a.ScopedName(), ep, rawOrderStores(typedStores)...)
 			if err != nil {
 				fmt.Fprintf(stderr, "gc order check: reading event cursor for %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
 				return 1
 			}
-			start, err := orders.CheckEventStart(ep, cursor)
-			if err != nil {
-				fmt.Fprintf(stderr, "gc order check: %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
-				return 1
-			}
-			cursorFn = func(string) uint64 {
-				return start
+			if stale {
+				eventCursorStale = true
+			} else {
+				start, err := orders.CheckEventStart(ep, cursor)
+				if err != nil {
+					fmt.Fprintf(stderr, "gc order check: %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
+					return 1
+				}
+				cursorFn = func(string) uint64 {
+					return start
+				}
 			}
 		}
 		triggerOpts, err := orderTriggerOptions(cityPath, cfg, a)
@@ -1507,7 +1545,12 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 			fmt.Fprintf(stderr, "gc order check: %v\n", err) //nolint:errcheck // best-effort stderr
 			return 1
 		}
-		result := orders.CheckTriggerWithOptions(a, now, lastRunFn, ep, cursorFn, triggerOpts)
+		var result orders.TriggerResult
+		if eventCursorStale {
+			result = orders.TriggerResult{Due: false, Reason: "event: every run-record seq is above the event log head (log reset?); holding"}
+		} else {
+			result = orders.CheckTriggerWithOptions(a, now, lastRunFn, ep, cursorFn, triggerOpts)
+		}
 		if lastRunErr != nil {
 			fmt.Fprintf(stderr, "gc order check: reading last run for %s: %v\n", a.ScopedName(), lastRunErr) //nolint:errcheck // best-effort stderr
 			return 1
@@ -1939,9 +1982,23 @@ func bulkDeleteConfirmThreshold() int {
 	return defaultBulkDeleteConfirmThreshold
 }
 
-func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dryRun, quiet, confirm bool, orderNames []string, stdout, stderr io.Writer) int {
+// validateOrderSweepTrackingDurations checks sweep-tracking's duration flags:
+// --stale-after must be positive, and --check-budget must not be negative.
+func validateOrderSweepTrackingDurations(staleAfter, checkBudget time.Duration) error {
 	if staleAfter <= 0 {
-		fmt.Fprintln(stderr, "gc order sweep-tracking: --stale-after must be positive") //nolint:errcheck // best-effort stderr
+		return errors.New("--stale-after must be positive")
+	}
+	if checkBudget < 0 {
+		return errors.New("--check-budget must not be negative")
+	}
+	return nil
+}
+
+// cmdOrderSweepTrackingWithOptions runs gc order sweep-tracking. maxDelete
+// caps the closed-history deletions of one run; <= 0 means no cap.
+func cmdOrderSweepTrackingWithOptions(staleAfter, checkBudget time.Duration, includeWisps, dryRun, quiet, confirm bool, maxDelete int, orderNames []string, stdout, stderr io.Writer) int {
+	if err := validateOrderSweepTrackingDurations(staleAfter, checkBudget); err != nil {
+		fmt.Fprintf(stderr, "gc order sweep-tracking: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
 	cityPath, err := resolveCity()
@@ -1977,14 +2034,23 @@ func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dr
 		return 1
 	}
 	now := time.Now()
+	// The check budget counts from here, so it covers stale-close and the
+	// confirm count as well as the retention checks, on the retention sweep's
+	// own wall clock: the one it checks the budget against.
+	checkStart := orderTrackingRetentionNow()
 	var result orderTrackingSweepResult
 	var sweepErr error
 	var retentionResult orderTrackingRetentionSweepResult
 	var retentionErr error
-	// Set when the bulk-delete confirm gate blocks the retention sweep. By that
-	// point stale-close has already run, so normal reporting still happens and
-	// the non-zero exit is deferred to the end of the function.
-	confirmGateBlocked := false
+	// Set when the retention half has to fail the command: the bulk-delete
+	// confirm gate held the deletes back, or a sweep the check budget cut
+	// short could not be declared to the order runner. By that point
+	// stale-close has already run, so normal reporting still happens and the
+	// non-zero exit is deferred to the end of the function.
+	retentionFailed := false
+	// Set when --max-delete stopped the retention sweep with eligible beads
+	// still left; the next run continues from them.
+	retentionCapped := false
 	if dryRun {
 		result, sweepErr = sweepStaleOrderTrackingAcrossStoresDryRun(stores, wispStore, now, staleAfter, onlyOrders, includeWisps)
 	} else {
@@ -1998,7 +2064,7 @@ func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dr
 		// Fail-closed: a store read error blocks deletion rather than proceeding
 		// unguarded — a degraded store is exactly when accidental mass deletion
 		// is most dangerous.
-		retentionPolicy := orderTrackingRetentionPolicyForConfig(cfg)
+		retentionPolicy := orderTrackingRetentionPolicyForSweep(cfg, checkStart, checkBudget)
 		eligible, countErr := countClosedOrderTrackingRetentionEligible(stores, now, retentionPolicy, onlyOrders)
 		threshold := bulkDeleteConfirmThreshold()
 		switch {
@@ -2006,15 +2072,19 @@ func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dr
 			fmt.Fprintf(stderr, //nolint:errcheck // best-effort stderr
 				"gc order sweep-tracking: cannot count eligible beads for confirm gate: %v — aborting to avoid unguarded bulk delete\n",
 				countErr)
-			confirmGateBlocked = true
+			retentionFailed = true
 		case eligible > threshold && !confirm:
 			fmt.Fprintf(stderr, //nolint:errcheck // best-effort stderr
 				"gc order sweep-tracking: %d beads would be deleted — rerun with --confirm to proceed (GC_BULK_DELETE_CONFIRM_THRESHOLD=%d)\n",
 				eligible, threshold)
-			confirmGateBlocked = true
+			retentionFailed = true
 		default:
-			retentionResult, retentionErr = sweepClosedOrderTrackingRetentionAcrossStores(stores, now, retentionPolicy, onlyOrders)
+			retentionResult, retentionErr = sweepClosedOrderTrackingRetentionAcrossStores(stores, now, retentionPolicy, onlyOrders, maxDelete)
 			result.trackingDeleted = retentionResult.deleted
+			retentionFailed = !reportOrderTrackingRetentionCutShort(retentionResult, stderr)
+			if maxDelete > 0 && retentionResult.deleted >= maxDelete && eligible > retentionResult.deleted {
+				retentionCapped = true
+			}
 		}
 	}
 	if err := errors.Join(openErr, sweepErr, retentionErr); err != nil {
@@ -2030,6 +2100,9 @@ func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dr
 	if !quiet {
 		verb := "closed"
 		deletedClause := fmt.Sprintf(", deleted %d closed order-tracking bead(s)", result.trackingDeleted)
+		if retentionCapped {
+			deletedClause += fmt.Sprintf(" (stopped at --max-delete %d; the rest is left for the next run)", maxDelete)
+		}
 		if dryRun {
 			verb = "would close"
 			deletedClause = ""
@@ -2040,7 +2113,7 @@ func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dr
 			fmt.Fprintf(stdout, "%s %d stale order-tracking bead(s)%s\n", verb, result.trackingClosed, deletedClause) //nolint:errcheck // best-effort stdout
 		}
 	}
-	if confirmGateBlocked {
+	if retentionFailed {
 		return 1
 	}
 	return 0
@@ -2051,6 +2124,39 @@ func orderTrackingSweepErrorIsFatal(result orderTrackingSweepResult, retentionRe
 		return true
 	}
 	return retentionErr != nil && retentionResult.storesSwept == 0
+}
+
+// orderTrackingRetentionCutShortReason is the outcome-declaration reason each
+// store a budget-stopped retention sweep did not finish carries.
+const orderTrackingRetentionCutShortReason = "check budget spent before every expired closed run was checked"
+
+// reportOrderTrackingRetentionCutShort reports a retention sweep the check
+// budget cut short: a line on stderr naming each store it did not finish and,
+// when the command runs as an exec order, a partial outcome declaration. An
+// exec order's output is kept only when it exits non-zero, so without the
+// declaration a backlog that never catches up would be recorded as a plain
+// success on every run. It returns false, having said why on stderr, when the
+// declaration could not be written: the command must then exit non-zero.
+func reportOrderTrackingRetentionCutShort(result orderTrackingRetentionSweepResult, stderr io.Writer) bool {
+	if len(result.cutShort) == 0 {
+		return true
+	}
+	fmt.Fprintf(stderr, "gc order sweep-tracking: the check budget ran out before every expired closed order-tracking bead was checked in %s (%d deleted); the rest wait for the next run\n", //nolint:errcheck // best-effort stderr
+		strings.Join(result.cutShort, ", "), result.deleted)
+	scopes := make([]orders.ExecOutcomeScope, 0, len(result.cutShort))
+	for _, label := range result.cutShort {
+		scopes = append(scopes, orders.ExecOutcomeScope{Scope: label, Reason: orderTrackingRetentionCutShortReason})
+	}
+	err := declareOrderOutcome(orders.ExecOutcome{
+		Outcome: orders.ExecOutcomePartial,
+		Reason:  fmt.Sprintf("order-tracking retention stopped at its check budget with %d closed bead(s) deleted", result.deleted),
+		Scopes:  scopes,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "gc order sweep-tracking: %v\n", err) //nolint:errcheck // best-effort stderr
+		return false
+	}
+	return true
 }
 
 func orderTrackingSweepRequiredTargetKeysForOrders(cityPath string, cfg *config.City, onlyOrders map[string]struct{}) (map[string][]string, error) {
@@ -2152,10 +2258,11 @@ func findOrder(aa []orders.Order, name, rig string) (orders.Order, bool) {
 // when a same-second burst exceeds the cap.
 const bdCursorRecentRunsLimit = 256
 
-func bdCursor(store beads.Store, orderName string) (uint64, error) {
-	// One leg of bdCursorAcrossStores: run records live in the orders binding
-	// and, for v1 poured order-run roots (work class), on the work legs, so a
-	// leg that holds none of them is expected to miss.
+// bdCursor returns the order's run-record seq cursor in one store. With a
+// nil head it is the plain max seq (main's behavior). With a head, a seq above
+// the event log's head is stale (#8567): it is ignored, and sawStale reports
+// it. sawValid reports a seq at or below head.
+func bdCursor(store beads.Store, orderName string, head *uint64) (uint64, bool, bool, error) {
 	var beadList []beads.Bead
 	err := beads.FederatedRead(func() (err error) {
 		beadList, err = store.List(beads.ListQuery{
@@ -2179,7 +2286,7 @@ func bdCursor(store beads.Store, orderName string) (uint64, error) {
 	})
 	if err != nil {
 		if len(beadList) == 0 {
-			return 0, fmt.Errorf("listing event cursor beads for order %q: %w", orderName, err)
+			return 0, false, false, fmt.Errorf("listing event cursor beads for order %q: %w", orderName, err)
 		}
 		orderLogf("gc order: event cursor lookup partially failed for %s: %v", orderName, err)
 	}
@@ -2192,24 +2299,69 @@ func bdCursor(store beads.Store, orderName string) (uint64, error) {
 			labelSets = append(labelSets, b.Labels)
 		}
 	}
-	return orders.MaxSeqFromLabels(labelSets), nil
+	if head == nil {
+		return orders.MaxSeqFromLabels(labelSets), true, false, nil
+	}
+	var cursor uint64
+	var sawStale, sawValid bool
+	for _, labels := range labelSets {
+		for _, l := range labels {
+			if !strings.HasPrefix(l, "seq:") {
+				continue
+			}
+			n, perr := strconv.ParseUint(l[4:], 10, 64)
+			if perr != nil {
+				continue
+			}
+			if n > *head {
+				sawStale = true
+				continue
+			}
+			sawValid = true
+			if n > cursor {
+				cursor = n
+			}
+		}
+	}
+	return cursor, sawValid, sawStale, nil
 }
 
-func bdCursorAcrossStores(orderName string, stores ...beads.Store) (uint64, error) {
-	var maxSeq uint64
+// bdCursorAcrossStores is the max run-record seq across stores. With ep set,
+// each seq above the event log's head is stale (#8567, PR #8605 review) and
+// ignored, so the cursor is the largest seq at or below head. When every seq
+// label is above head, no cursor can be trusted: stale is true and the caller
+// holds the check. The cursor is not clamped to head in that case, because a
+// head-clamp is redone from the same stale labels on every tick and skips
+// events recorded between ticks. With ep nil, the result is the plain max.
+func bdCursorAcrossStores(orderName string, ep events.Provider, stores ...beads.Store) (cursor uint64, stale bool, err error) {
+	var head *uint64
+	if ep != nil {
+		h, herr := ep.LatestSeq()
+		if herr != nil {
+			return 0, false, fmt.Errorf("reading event head for order %q: %w", orderName, herr)
+		}
+		head = &h
+	}
+	var sawStale, sawValid bool
 	for i, store := range stores {
 		if store == nil {
 			continue
 		}
-		seq, err := bdCursor(store, orderName)
+		seq, valid, staleHere, err := bdCursor(store, orderName, head)
 		if err != nil {
-			return 0, fmt.Errorf("store %d: %w", i, err)
+			return 0, false, fmt.Errorf("store %d: %w", i, err)
 		}
-		if seq > maxSeq {
-			maxSeq = seq
+		sawValid = sawValid || valid
+		sawStale = sawStale || staleHere
+		if seq > cursor {
+			cursor = seq
 		}
 	}
-	return maxSeq, nil
+	if head != nil && !sawValid && sawStale {
+		orderLogf("gc order: event cursor for %s: every run record seq is above the event log head (seq:%d); holding the check until a run records a seq at or below head (#8567)", orderName, *head)
+		return 0, true, nil
+	}
+	return cursor, false, nil
 }
 
 // --- gc order sweep-nudge-mail ---
@@ -2228,8 +2380,10 @@ func newOrderSweepNudgeMailCmd(stdout, stderr io.Writer) *cobra.Command {
 Nudge beads that are past --nudge-ttl and not in the live nudge queue are
 closed. Read mail beads past --mail-ttl are closed. Closing unread mail is
 opt-in: when --unread-mail-ttl (or [mail] unread_retention_ttl) is set, unread
-mail beads past it are also closed, so mail nobody ever reads ages out instead
-of accumulating forever. A budget cap of ` + fmt.Sprintf("%d", nudgeMailSweepCloseBudget) + ` closes
+mail beads past it are also closed, so mail nobody ever reads stops showing as
+open. Closing is not deleting: a swept bead stays in the store, addressable by
+ID, until a purge reclaims it (the reaper order's closed-wisp purge on bd 1.3.1
+or newer; the opt-in wisp GC mail arm also reclaims read mail). A budget cap of ` + fmt.Sprintf("%d", nudgeMailSweepCloseBudget) + ` closes
 per invocation prevents runaway sweeps under load.
 
 Use --dry-run to log what would be closed without making any changes.
@@ -2245,8 +2399,8 @@ The controller watchdog also runs this sweep automatically every 5 minutes.`,
 		},
 	}
 	cmd.Flags().DurationVar(&nudgeTTL, "nudge-ttl", nudgeMailSweepDefaultNudgeTTL, "min age before a delivered nudge bead is GC'd")
-	cmd.Flags().DurationVar(&mailTTL, "mail-ttl", nudgeMailSweepDefaultMailTTL, "min age before a read mail bead is GC'd; 0 disables the mail-close phase (default: cfg.Mail.RetentionTTL when set, else "+nudgeMailSweepDefaultMailTTL.String()+")")
-	cmd.Flags().DurationVar(&unreadMailTTL, "unread-mail-ttl", nudgeMailSweepDefaultUnreadMailTTL, "min age before an unread mail bead is GC'd; 0 disables (default: cfg.Mail.UnreadRetentionTTL when set, else disabled)")
+	cmd.Flags().DurationVar(&mailTTL, "mail-ttl", nudgeMailSweepDefaultMailTTL, "min age before a read mail bead is closed; 0 disables the mail-close phase (default: cfg.Mail.RetentionTTL when set, else "+nudgeMailSweepDefaultMailTTL.String()+")")
+	cmd.Flags().DurationVar(&unreadMailTTL, "unread-mail-ttl", nudgeMailSweepDefaultUnreadMailTTL, "min age before an unread mail bead is closed; 0 disables (default: cfg.Mail.UnreadRetentionTTL when set, else disabled)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "log what would be closed; make no changes")
 	cmd.Flags().BoolVar(&quiet, "quiet", false, "suppress success output")
 	return cmd

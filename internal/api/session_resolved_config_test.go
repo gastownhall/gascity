@@ -1,6 +1,7 @@
 package api
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,59 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
+
+func TestResolvedSessionConfigForProviderStampsProviderFamilyMetadata(t *testing.T) {
+	alias := &config.ResolvedProvider{Name: "claude-max", BuiltinAncestor: "claude", Command: "/bin/echo"}
+	cases := []struct {
+		name           string
+		resolved       *config.ResolvedProvider
+		incoming, want map[string]string
+	}{
+		{"alias_over_nil", alias, nil, map[string]string{"provider_kind": "claude", "builtin_ancestor": "claude"}},
+		{"alias_keeps_incoming", alias, map[string]string{"session_origin": "manual"}, map[string]string{"session_origin": "manual", "provider_kind": "claude", "builtin_ancestor": "claude"}},
+		{"non_claude_alias", &config.ResolvedProvider{Name: "codex-fast", BuiltinAncestor: "codex", Command: "/bin/echo"}, nil, map[string]string{"provider_kind": "codex", "builtin_ancestor": "codex"}},
+		{"conflicting_incoming_loses", alias, map[string]string{"provider_kind": "gemini", "builtin_ancestor": "gemini"}, map[string]string{"provider_kind": "claude", "builtin_ancestor": "claude"}},
+		{"plain_nil_stays_nil", &config.ResolvedProvider{Name: "claude", Command: "/bin/echo"}, nil, nil},
+		{"ancestor_equals_name", &config.ResolvedProvider{Name: "codex", BuiltinAncestor: "codex", Command: "/bin/echo"}, map[string]string{"session_origin": "manual"}, map[string]string{"session_origin": "manual"}},
+		{"plain_never_clears_incoming", &config.ResolvedProvider{Name: "claude", Command: "/bin/echo"}, map[string]string{"provider_kind": "gemini"}, map[string]string{"provider_kind": "gemini"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := maps.Clone(tc.incoming)
+			cfg, err := resolvedSessionConfigForProvider("/tmp/test-city", nil, runtime.ProgramStatusOff, "worker", "", "", "Worker", "", tc.incoming, tc.resolved, "", "/tmp/workdir", nil)
+			if err != nil {
+				t.Fatalf("resolvedSessionConfigForProvider: %v", err)
+			}
+			if !maps.Equal(cfg.Metadata, tc.want) {
+				t.Errorf("Metadata = %v, want exactly %v", cfg.Metadata, tc.want)
+			}
+			if (cfg.Metadata == nil) != (tc.want == nil) {
+				t.Errorf("Metadata nil = %v, want %v", cfg.Metadata == nil, tc.want == nil)
+			}
+			if !maps.Equal(tc.incoming, before) {
+				t.Errorf("caller metadata mutated: got %v, before %v", tc.incoming, before)
+			}
+		})
+	}
+}
+
+func TestResolvedSessionConfigForProviderStampsFamilyOnACPWithoutDroppingMCPMetadata(t *testing.T) {
+	metadata := map[string]string{"session_origin": "named", "agent_name": "myrig/worker-adhoc-123"}
+	cfg, err := resolvedSessionConfigForProvider("/tmp/test-city", nil, runtime.ProgramStatusOff, "worker", "", "myrig/worker", "Worker", "acp", metadata, &config.ResolvedProvider{Name: "claude-max", BuiltinAncestor: "claude", Command: "/bin/echo"}, "", "/tmp/workdir", []runtime.MCPServerConfig{{Name: "filesystem", Command: "/bin/mcp", Args: []string{"--stdio"}}})
+	if err != nil {
+		t.Fatalf("resolvedSessionConfigForProvider: %v", err)
+	}
+	for key, want := range map[string]string{"provider_kind": "claude", "builtin_ancestor": "claude", session.MCPIdentityMetadataKey: "myrig/worker-adhoc-123"} {
+		if got := cfg.Metadata[key]; got != want {
+			t.Errorf("Metadata[%s] = %q, want %q", key, got, want)
+		}
+	}
+	for _, key := range []string{"provider_kind", "builtin_ancestor"} {
+		if _, ok := metadata[key]; ok {
+			t.Errorf("caller metadata gained stamp key %q", key)
+		}
+	}
+}
 
 func TestResolvedSessionConfigForProviderBuildsNormalizedConfig(t *testing.T) {
 	t.Setenv("API_SESSION_WORKSPACE_VALUE", "expanded-workspace-value")

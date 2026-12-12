@@ -86,7 +86,7 @@ func sqliteSnapshotSourceDSN(path string) string {
 	query.Add("_pragma", "foreign_keys(1)")
 	query.Add("_pragma", "mmap_size(0)")
 	query.Set("mode", sqliteStoreDSNReadOnlyMode)
-	return (&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String()
+	return sqliteFileURI(path, query)
 }
 
 func syncFile(path string) error {
@@ -286,7 +286,7 @@ func withImmutableSQLite(path string, fn func(*sql.DB) error) error {
 	query := url.Values{}
 	query.Set("mode", "ro")
 	query.Set("immutable", "1")
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String())
+	db, err := sql.Open("sqlite", sqliteFileURI(path, query))
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", path, err)
 	}
