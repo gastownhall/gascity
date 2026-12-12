@@ -1169,6 +1169,25 @@ check the free space first:
 git -C "$ARCHIVE" -c pack.windowMemory=64m -c pack.threads=1 gc
 ```
 
+### Leftover export temp files
+
+Each run writes its work files into one scratch directory,
+`<archive>/.jsonl-export.tmp.XXXXXX`, and removes it when the run exits,
+including on `TERM`, `INT` and `HUP`. A run that is killed outright (`SIGKILL`,
+a power loss) leaves the directory behind, and the next run removes any such
+directory older than 60 minutes. A directory that holds a path Git tracks is
+kept whole, and the run prints one line naming it. Older versions wrote their
+temp files inside each scope directory; the next run also deletes any
+untracked `*/export.jsonl.tmp.*`, `*/issues.jsonl.tmp.*` and
+`*/.~export.jsonl.tmp.*` it finds in a scope directory (never inside a
+`.jsonl-export.tmp.*` run directory). If an old snapshot already committed such a
+file, remove it by hand:
+
+```bash
+git -C <archive> rm '*/export.jsonl.tmp.*'
+git -C <archive> commit -m "remove committed export temp files"
+```
+
 ### Enabling off-box backup
 
 Pick a repository that only this host will push to (the archive contains

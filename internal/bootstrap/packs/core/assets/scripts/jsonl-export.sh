@@ -963,6 +963,94 @@ discard_staged_archive_outputs() {
     done
 }
 
+# EXPORT_RUN_DIR is this run's scratch directory, a depth-1 child of the
+# archive: every export temp lives inside it, so a run that is killed leaves
+# one directory the next run sweeps, never a file inside a scope that a
+# snapshot could commit. It stays empty until mktemp succeeds.
+EXPORT_RUN_DIR=""
+EXPORT_RUN_DIR_PREFIX=".jsonl-export.tmp."
+# A run directory younger than this is left alone: its owner may still be
+# running.
+STALE_RUN_DIR_MINUTES=60
+
+# remove_export_run_dir removes this run's scratch directory, once. Best
+# effort: a failure prints one line naming the directory and never changes the
+# exit status, and the pointer is cleared first so nothing retries.
+remove_export_run_dir() {
+    local dir="$EXPORT_RUN_DIR"
+
+    [ -n "$dir" ] || return 0
+    EXPORT_RUN_DIR=""
+    if ! rm -rf "$dir"; then
+        echo "jsonl-export: could not remove the temporary directory $dir" >&2
+    fi
+    return 0
+}
+
+# on_script_exit runs on every exit, including the TERM, INT and HUP traps
+# below. The outcome record is written exactly once, here.
+on_script_exit() {
+    local rc=$?
+
+    remove_export_run_dir
+    order_outcome_write
+    exit "$rc"
+}
+
+# sweep_stale_run_dirs removes run directories an earlier run left behind. A
+# directory is removed whole or kept whole: if the index holds any path under
+# it, or the index cannot be read, the directory stays and one line names it.
+sweep_stale_run_dirs() {
+    local list="$EXPORT_RUN_DIR/stale-dirs.list"
+    local entry name tracked
+
+    # Through a file, not process substitution: bash 3.2 (macOS) rejects
+    # <(...) in POSIX mode.
+    if ! find "$ARCHIVE_REPO" -mindepth 1 -maxdepth 1 -type d -name "${EXPORT_RUN_DIR_PREFIX}*" -mmin "+$STALE_RUN_DIR_MINUTES" -print0 >"$list" 2>/dev/null; then
+        echo "jsonl-export: skipping the stale temporary directory sweep: the archive could not be listed" >&2
+        return 0
+    fi
+    while IFS= read -r -d '' entry; do
+        name="${entry##*/}"
+        [ "$entry" != "$EXPORT_RUN_DIR" ] || continue
+        if ! tracked=$(git -C "$ARCHIVE_REPO" ls-files -z -- ":(literal)$name" | tr '\0' '\n'); then
+            echo "jsonl-export: keeping stale temporary directory $entry: its paths could not be checked against the index" >&2
+            continue
+        fi
+        if [ -n "$tracked" ]; then
+            echo "jsonl-export: keeping stale temporary directory $entry: it holds tracked paths" >&2
+            continue
+        fi
+        if ! rm -rf "$entry"; then
+            echo "jsonl-export: could not remove the stale temporary directory $entry" >&2
+        fi
+    done <"$list"
+}
+
+# sweep_legacy_scope_temps removes the untracked temp files that runs before
+# the run directory left inside scope directories. Only untracked regular
+# files at depth 2 are removed (ignored ones included, hence no
+# --exclude-standard); tracked files, symlinks and everything else stay.
+sweep_legacy_scope_temps() {
+    local list="$EXPORT_RUN_DIR/legacy-temps.list"
+    local path
+
+    if ! git -C "$ARCHIVE_REPO" ls-files -z --others -- \
+        ':(glob)*/export.jsonl.tmp.*' ':(glob)*/issues.jsonl.tmp.*' ':(glob)*/.~export.jsonl.tmp.*' \
+        >"$list"; then
+        echo "jsonl-export: skipping the legacy temp sweep: the archive's untracked files could not be listed" >&2
+        return 0
+    fi
+    while IFS= read -r -d '' path; do
+        # The globs also match inside run directories; those belong to the run
+        # (live) or to sweep_stale_run_dirs (stale), never to this sweep.
+        case "$path" in "$EXPORT_RUN_DIR_PREFIX"*) continue ;; esac
+        if [ -f "$ARCHIVE_REPO/$path" ] && [ ! -L "$ARCHIVE_REPO/$path" ]; then
+            rm -f "$ARCHIVE_REPO/$path" || echo "jsonl-export: could not remove the legacy temp file $path" >&2
+        fi
+    done <"$list"
+}
+
 # State file for tracking consecutive push failures.
 STATE_FILE="$PACK_STATE_DIR/jsonl-export-state.json"
 LEGACY_PACK_STATE_FILE="$LEGACY_PACK_STATE_DIR/jsonl-export-state.json"
@@ -1182,24 +1270,24 @@ export_scope() {
     mkdir -p "$db_dir"
 
     # Step 1: gc bd export of the whole scope (read-only; one consistent snapshot).
-    raw_tmp=$(mktemp "$db_dir/export.jsonl.tmp.XXXXXX")
+    raw_tmp=$(mktemp "$EXPORT_RUN_DIR/export.jsonl.tmp.XXXXXX")
     if ! out=$(scope_bd export --all -o "$raw_tmp" 2>&1); then
         echo "jsonl-export: gc bd export failed for $SCOPE_LABEL ($DB): $out" >&2
-        rm -f "$raw_tmp"
         discard_failed_db_outputs "$DB"
         return 1
     fi
 
     # Step 2: keep the archived records (see select_archived_records). A
     # malformed export fails the scope so it cannot become the new baseline.
-    filtered_tmp=$(mktemp "$db_dir/issues.jsonl.tmp.XXXXXX")
+    filtered_tmp=$(mktemp "$EXPORT_RUN_DIR/issues.jsonl.tmp.XXXXXX")
     if ! select_archived_records "$SCRUB" <"$raw_tmp" >"$filtered_tmp"; then
         echo "jsonl-export: gc bd export for $SCOPE_LABEL ($DB) is not valid JSONL" >&2
-        rm -f "$raw_tmp" "$filtered_tmp"
         discard_failed_db_outputs "$DB"
         return 1
     fi
-    rm -f "$raw_tmp"
+    # The run directory goes away with the run; empty the raw export now so
+    # a run over many scopes does not hold every one on disk.
+    : >"$raw_tmp" || true
     mv -f "$filtered_tmp" "$db_dir/issues.jsonl"
 
     # The flat <db>.jsonl mirrors the per-db snapshot for readers of the
@@ -1223,7 +1311,18 @@ else
     echo "jsonl-export: gc rig list failed; exporting the city scope only" >&2
     order_outcome_scope_skipped "rigs" "rig list unavailable"
 fi
-trap order_outcome_write EXIT
+trap on_script_exit EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
+
+if ! EXPORT_RUN_DIR=$(mktemp -d "$ARCHIVE_REPO/${EXPORT_RUN_DIR_PREFIX}XXXXXX"); then
+    EXPORT_RUN_DIR=""
+    echo "jsonl-export: could not create a temporary directory under $ARCHIVE_REPO" >&2
+    exit 1
+fi
+sweep_stale_run_dirs
+sweep_legacy_scope_temps
 
 VISITED_DBS=""
 while IFS= read -r SCOPE_SPEC; do
@@ -1305,6 +1404,10 @@ $SCOPE_DB
 done <<EOF
 $SCOPE_SPECS
 EOF
+
+# Every temp is done with: leave nothing in the archive for the commit and the
+# maintenance that follow (a run killed there must not strand the directory).
+remove_export_run_dir
 
 EXPORTED_DBS=$((TOTAL_DBS - FAILED_DB_COUNT - NOT_ARCHIVED_COUNT))
 if [ "$TOTAL_DBS" -eq 0 ]; then
