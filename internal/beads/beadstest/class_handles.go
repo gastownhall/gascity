@@ -142,6 +142,7 @@ var capabilityProbes = []capabilityProbe{
 	readProbe[beads.CacheStatsReporter]("CacheStatsReporter"),
 	readProbe[beads.CacheLivenessReporter]("CacheLivenessReporter"),
 	readProbe[beads.CachedLister]("CachedLister"),
+	readProbe[beads.RefreshingCachedLister]("RefreshingCachedLister"),
 }
 
 // RunClassHandleCapabilityConformance checks, for a store from newStore, that

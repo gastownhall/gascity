@@ -918,6 +918,37 @@ name = "mayor"
 	}
 }
 
+func TestParseSessionK8sPodIdentity(t *testing.T) {
+	data := []byte(`
+[workspace]
+name = "test-city"
+
+[session]
+provider = "k8s"
+
+[session.k8s]
+run_as_user = 23456
+run_as_group = 0
+fs_group = 34567
+
+[[agent]]
+name = "worker"
+`)
+	cfg, err := Parse(data)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.Session.K8s.RunAsUser == nil || *cfg.Session.K8s.RunAsUser != 23456 {
+		t.Errorf("Session.K8s.RunAsUser = %v, want 23456", cfg.Session.K8s.RunAsUser)
+	}
+	if cfg.Session.K8s.RunAsGroup == nil || *cfg.Session.K8s.RunAsGroup != 0 {
+		t.Errorf("Session.K8s.RunAsGroup = %v, want 0", cfg.Session.K8s.RunAsGroup)
+	}
+	if cfg.Session.K8s.FSGroup == nil || *cfg.Session.K8s.FSGroup != 34567 {
+		t.Errorf("Session.K8s.FSGroup = %v, want 34567", cfg.Session.K8s.FSGroup)
+	}
+}
+
 func TestParseNoSessionSection(t *testing.T) {
 	data := []byte(`
 [workspace]
@@ -7237,6 +7268,42 @@ func TestInjectImplicitAgents_ConfiguredOnly(t *testing.T) {
 		}
 		if a.MaxActiveSessions != nil {
 			t.Errorf("agent[%d].MaxActiveSessions = %v, want nil", i, a.MaxActiveSessions)
+		}
+	}
+}
+
+func TestInjectImplicitAgents_NoPromptTemplateWhenCoreComposed(t *testing.T) {
+	// Implicit agents carry no prompt_template, so gc prime selects their
+	// builtin worker prompt by formula_v2 like any agent without one. The
+	// fixture MUST compose core: without it the field was already empty and
+	// the assertion could not fail.
+	coreDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(coreDir, "pack.toml"), []byte("[pack]\nname = \"core\"\nschema = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &City{
+		PackDirs: []string{coreDir},
+		Providers: map[string]ProviderSpec{
+			"claude": {},
+			"codex":  {},
+		},
+		Rigs: []Rig{{Name: "frontend", Path: "/tmp/frontend"}},
+	}
+	if cfg.PackDirByName("core") == "" {
+		t.Fatal("fixture does not compose the core pack")
+	}
+	InjectImplicitAgents(cfg)
+
+	// 2 city-scoped + 2 rig-scoped provider agents.
+	if len(cfg.Agents) != 4 {
+		t.Fatalf("got %d agents, want 4", len(cfg.Agents))
+	}
+	for _, a := range cfg.Agents {
+		if !a.Implicit {
+			t.Errorf("agent %s/%s: Implicit = false, want true", a.Dir, a.Name)
+		}
+		if a.PromptTemplate != "" {
+			t.Errorf("agent %s/%s: PromptTemplate = %q, want empty", a.Dir, a.Name, a.PromptTemplate)
 		}
 	}
 }

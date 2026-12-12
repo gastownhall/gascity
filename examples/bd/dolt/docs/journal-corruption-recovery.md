@@ -74,6 +74,19 @@ a path outside it that does not exist yet, where the corrupt store is kept. Unde
 not exist yet), as `<dbname>.<timestamp>`, the store sits with the ones automatic recovery
 preserves, and the `dolt-corrupt-aside` doctor check reports it until you remove it.
 
+**Keep every damaged store outside `<data_dir>`.** The managed Dolt server treats every
+directory under `<data_dir>` as a database, so a damaged store left there, even renamed
+(`<dbname>.broken`, `<dbname>.damaged-<timestamp>`), is loaded on the next start. The server
+dies and the watchdog restarts it: a crash loop that never mentions the stray directory.
+Its signature is this line in the Dolt log (`gc dolt logs`):
+
+```text
+root hash doesn't exist: <hash>
+```
+
+If the server is already crash-looping on it, stop the city (Step 3), move the stray
+directory out of `<data_dir>` to a `<somewhere-safe>` path, and start again.
+
 ---
 
 ## When to Use
@@ -99,7 +112,7 @@ Do **not** use this runbook for:
 # 1. Confirm server is down and identify the corrupt database
 gc dolt status 2>&1 || true
 gc dolt logs 2>&1 | tail -20
-ls -lh <data_dir>
+ls -lh <data_dir>    # every directory here is served as a database: no stray damaged copies
 
 # 2. Locate the corrupt journal files
 ls -lh <data_dir>/<dbname>/.dolt/noms/*.journal
@@ -134,7 +147,7 @@ ls -l <archive>/<sql_name>/issues.jsonl   # stop and escalate if it is missing
 mv <data_dir>/<dbname> <somewhere-safe>
 cd /path/to/city
 # for a rig scope, add --rig <rig> to each gc bd command below
-gc bd init --reinit-local -p <prefix> --skip-hooks --skip-agents
+gc bd init --recreate-missing -p <prefix> --skip-hooks --skip-agents
 gc bd import <archive>/<sql_name>/issues.jsonl
 # if the import fails, stop before the backup lines and Step 5: move the
 #          re-created <data_dir>/<dbname> aside too, move <somewhere-safe>
@@ -146,6 +159,8 @@ gc bd backup init <backup_url>
 
 ```bash
 # 5. Start the city and verify
+#    (after a restore, gc start prints a `bd schema:` notice instead of migrating;
+#    run gc bd migrate schema — see "Step 4 (after a fresh clone)")
 gc start
 gc dolt status
 gc doctor
@@ -329,9 +344,8 @@ Run it after Step 3, from the city directory, and only for a database with no us
 backup. For a rig scope, add `--rig <rig>` to every `gc bd` command below.
 
 On a **split-store city**, stop here and escalate, before you move the store: `gc bd`
-refuses `--reinit-local` there, and the one re-create flag it admits, `--recreate-missing`,
-is not in the pinned bd. This runbook has no tested split-city rebuild for a bd that has it
-(see "gc bd on split cities" in `docs/runbooks/split-storage-classes.md`).
+refuses `--reinit-local` there, and this runbook has no tested split-city rebuild with the
+one re-create flag it admits, `--recreate-missing`, which the pinned bd now has (see "gc bd on split cities" in `docs/runbooks/split-storage-classes.md`).
 
 ```bash
 # SPLIT-STORE CITY: stop here, before the move (see above)
@@ -343,7 +357,7 @@ mv <data_dir>/<dbname> <somewhere-safe>
 
 # Re-create only this scope's database, empty, under the scope's own identity
 cd /path/to/city
-gc bd init --reinit-local -p <prefix> --skip-hooks --skip-agents
+gc bd init --recreate-missing -p <prefix> --skip-hooks --skip-agents
 
 # Import the scope's last JSONL export (bd export format)
 gc bd import <archive>/<sql_name>/issues.jsonl
@@ -358,15 +372,15 @@ gc bd backup init <backup_url>
 gc bd list --status in_progress --json | jq '.[] | {id, title, status}'
 ```
 
-- `--reinit-local` is how the pinned bd release (v1.3.4) re-creates the database of a scope
-  that is already initialized; a plain `gc bd init` refuses. It acts on this scope's
-  database only (`dolt_database` in `.beads/metadata.json`) and keeps the project id that
-  file records, which `gc start` checks against `.beads/identity.toml`. Run it only after
-  the move above: against a database that still exists it is bd's destructive reinit.
-  A bd whose `bd init --help` lists `--recreate-missing` refuses `--reinit-local` for a
-  missing database; pass `--recreate-missing` in its place there. No release through the
-  pinned one has that flag, but a build from newer beads source can, whatever version it
-  reports, so check the help before the move.
+- `--recreate-missing` is how the pinned bd release (v1.4.0) re-creates the database
+  of a scope that is already initialized once that database is gone; a plain `gc bd init`
+  refuses, and so does `--reinit-local`, which on this release re-initializes local
+  `.beads/` data only and does not authorize recreating a missing server-mode database.
+  It acts on this scope's database only (`dolt_database` in `.beads/metadata.json`) and
+  keeps the project id that file records, which `gc start` checks against
+  `.beads/identity.toml`. Run it only after the move above. A bd through v1.3.4 has no
+  `--recreate-missing` and re-creates the database with `--reinit-local` in its place;
+  check `bd init --help` before the move.
 - `<prefix>` is the scope's issue prefix as `gc rig list --json` shows it (the city scope
   is the entry with `"hq": true`). Without `-p`, bd names the prefix after the directory;
   without `--skip-hooks --skip-agents`, it writes hooks and agent instruction files into
@@ -391,6 +405,41 @@ gc bd list --status in_progress --json | jq '.[] | {id, title, status}'
 > strand them in the work store. It names the rows by class. Re-run it with
 > `--skip-infra` to import the work rows only. The binding already holds the
 > live infrastructure state, so those rows are left out, not restored over it.
+
+---
+
+## Step 4 (after a fresh clone): Recreate the Clone-Local Tables
+
+A store that came from `dolt clone`, `dolt backup restore` or a re-clone lacks the
+clone-local tables bd keeps out of Dolt history (they are dolt-ignored). bd's ordinary open
+does not recreate them. The symptom is `table not found: leases` from `gc bd list`, and the
+supervisor cannot load session beads.
+
+`bd migrate schema` recreates the tables. `gc start` runs it only on a database it creates
+itself. A restored or re-cloned database already exists, so `gc start` leaves its schema
+alone. Instead it prints a `bd schema: <scope> database "<db>" ... is at schema ...` notice
+that names the command to run (`gc bd --city <city> [--rig <rig>] migrate schema`), and
+`gc doctor --check bd-schema` lists the same gap. After any restore or clone, run
+`gc bd migrate schema` once per scope.
+
+bd older than 1.0.5 has no `bd migrate schema`: the command does not exist there. Upgrade bd
+to 1.0.5 or newer, then run the commands below.
+
+```bash
+# Run this after gc start, while the managed server is up. If the city is still
+# stopped, bring the server up with gc dolt restart: gc dolt start cannot find a
+# stopped server's port.
+gc bd migrate schema            # city scope
+gc bd --rig <rig> migrate schema   # a rig scope, one per rig
+```
+
+`Schema already at v<N>` is the expected output when the tables are already there. It is not
+an error.
+
+If bd refuses with `refusing to migrate a remote-backed database`, stop. Migrating a
+remote-backed database changes shared state, and from bd 1.3.0 it also promotes the schema of a
+database on a shared server, which can lock out an older bd. The person who owns the remote
+decides which clone is the single migrator. Do not add `--force` to get past the refusal.
 
 ---
 
@@ -429,6 +478,9 @@ gc dolt compact
 - [ ] The corrupt store under `corrupt-aside/` (or `<somewhere-safe>`) is kept until the
       restored database is confirmed, then removed (the `dolt-corrupt-aside` doctor check
       reports it until then)
+- [ ] No damaged store, renamed or not, remains under `<data_dir>`
+- [ ] `gc bd list` runs without `table not found: leases` (otherwise see "Step 4 (after a
+      fresh clone)")
 - [ ] Open in-progress beads reviewed and state corrected if import was used
 - [ ] Root cause of journal growth identified (missing compaction schedule? high write volume?)
 - [ ] `gc dolt compact` scheduled or an order configured to prevent recurrence

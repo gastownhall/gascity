@@ -2886,8 +2886,54 @@ func TestMailMarkUnreadSuccess(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("doMailMarkUnread = %d, want 0; stderr: %s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "Marked gc-1 as unread") {
+	// The single-id output is unchanged by the list fix: an exact snapshot of the line.
+	if got := stdout.String(); got != "Marked gc-1 as unread\n" {
 		t.Errorf("stdout = %q, want confirmation", stdout.String())
+	}
+}
+
+// TestMailMarkUnreadList covers mark-unread taking ids like mark-read: separate or one unsplit
+// "$IDS" argument each marked, a bad id named with the rest marked, --json silent on failure.
+func TestMailMarkUnreadList(t *testing.T) {
+	for _, tt := range []struct {
+		args       []string
+		jsonOut    bool
+		wantCode   int
+		wantOut    []string
+		wantUnread int
+	}{
+		{[]string{"gc-1 gc-2", "gc-missing", "gc-3"}, false, 1, []string{"Marked gc-1 as unread", "Marked gc-2 as unread", "Marked gc-3 as unread"}, 3},
+		{[]string{"gc-1 gc-2 gc-3"}, true, 0, []string{`"ids":["gc-1","gc-2","gc-3"],"count":3`}, 3},
+		{[]string{"gc-1"}, true, 0, []string{`"id":"gc-1","ids":["gc-1"],"count":1`}, 1},
+		{[]string{"gc-1", "gc-missing", "gc-2 gc-3"}, true, 1, nil, 3},
+	} {
+		mp := newTestBeadMail(beads.NewMemStore())
+		for _, body := range []string{"one", "two", "three"} {
+			if _, err := mp.Send("human", "mayor", "", body); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if code := doMailMarkRead(mp, events.Discard, []string{"gc-1 gc-2 gc-3"}, io.Discard, io.Discard); code != 0 {
+			t.Fatalf("doMailMarkRead = %d, want 0", code)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := doMailMarkUnreadJSON(mp, events.Discard, tt.args, tt.jsonOut, &stdout, &stderr); code != tt.wantCode {
+			t.Fatalf("doMailMarkUnreadJSON(%q) = %d, want %d; stderr: %s", tt.args, code, tt.wantCode, stderr.String())
+		}
+		for _, want := range tt.wantOut {
+			if !strings.Contains(stdout.String(), want) {
+				t.Errorf("doMailMarkUnreadJSON(%q) stdout = %q, want %s", tt.args, stdout.String(), want)
+			}
+		}
+		if tt.wantOut == nil && stdout.Len() != 0 {
+			t.Errorf("doMailMarkUnreadJSON(%q) stdout = %q, want no JSON on a partial failure", tt.args, stdout.String())
+		}
+		if tt.wantCode == 1 && !strings.Contains(stderr.String(), "gc mail mark-unread gc-missing:") {
+			t.Errorf("doMailMarkUnreadJSON(%q) stderr = %q, want the failing id named", tt.args, stderr.String())
+		}
+		if _, unread, err := mp.Count("mayor"); err != nil || unread != tt.wantUnread {
+			t.Errorf("doMailMarkUnreadJSON(%q): Count(mayor) unread = %d, err = %v; want %d", tt.args, unread, err, tt.wantUnread)
+		}
 	}
 }
 

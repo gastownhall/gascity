@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,9 +14,11 @@ import (
 // The "Mac regression summary" check is meant to become a required check on
 // main. These tests pin what that needs from mac-regression.yml: the summary
 // fails closed on every tier the gate selected, no tier hides a failure, the
-// integration tiers run whether or not the smoke tier passed, every non-docs
-// pull request runs the smoke tier, and the check reports on merge-queue
-// entries.
+// integration tiers run whether or not the smoke tier passed, the check
+// reports on the head of a pull request into a branch the trigger lists on
+// every event type the PR evidence watchdog observes, and it reports on
+// merge-queue entries. They also pin where runtime Mac coverage comes from:
+// the gate's routing of each trigger and the nightly schedule.
 
 // ghNotCancelled is the step condition that runs unless the run was
 // canceled, in GitHub Actions' spelling.
@@ -67,41 +70,49 @@ func runMacGateStep(t *testing.T, env map[string]string) map[string]string {
 	return got
 }
 
-func TestMacRegressionGateRunsSmokeOnEveryNonDocsPullRequest(t *testing.T) {
-	sameRepoPR := map[string]string{
+// The gate routes each trigger to its tiers. A same-repository, non-draft
+// pull request carrying the needs-mac label runs smoke and full at each new
+// head. Without the label, a pull request into the default branch (main) runs
+// no tier and reports "Not run": the nightly schedule covers main. A pull
+// request into any other branch the trigger lists (hotfix/**, release/**)
+// runs the smoke tier, because the schedule runs on the default branch only.
+// Fork and draft pull requests run no tier here.
+func TestMacRegressionGateRoutesEachTrigger(t *testing.T) {
+	labeledPR := map[string]string{
 		"EVENT_NAME":     "pull_request",
 		"PR_HEAD_REPO":   "gastownhall/gascity",
 		"PR_DRAFT":       "false",
-		"NEEDS_LABEL":    "false",
-		"FILTER_OUTCOME": "success",
-		"CODE_CHANGED":   "true",
+		"NEEDS_LABEL":    "true",
+		"BASE_REF":       "main",
+		"DEFAULT_BRANCH": "main",
 	}
 	with := func(over map[string]string) map[string]string {
-		env := map[string]string{}
-		for k, v := range sameRepoPR {
-			env[k] = v
-		}
-		for k, v := range over {
-			env[k] = v
-		}
+		env := maps.Clone(labeledPR)
+		maps.Copy(env, over)
 		return env
 	}
+	const hotfix, release = "hotfix/v1.5.2-bd140", "release/v1.6"
 	cases := []struct {
 		name                  string
 		env                   map[string]string
 		smoke, full, formulas string
 		reason                string
 	}{
-		{name: "code change", env: sameRepoPR, smoke: "true", full: "false", formulas: "false"},
-		{name: "docs-only change", env: with(map[string]string{"CODE_CHANGED": "false"}), smoke: "false", full: "false", formulas: "false", reason: "docs-only"},
-		{name: "diff not classified", env: with(map[string]string{"FILTER_OUTCOME": "failure", "CODE_CHANGED": ""}), smoke: "true", full: "false", formulas: "false"},
-		{name: "needs-mac label", env: with(map[string]string{"NEEDS_LABEL": "true", "CODE_CHANGED": "false"}), smoke: "true", full: "true", formulas: "false"},
-		{name: "draft", env: with(map[string]string{"PR_DRAFT": "true"}), smoke: "false", full: "false", formulas: "false", reason: "draft"},
-		{name: "fork", env: with(map[string]string{"PR_HEAD_REPO": "someone/gascity"}), smoke: "false", full: "false", formulas: "false", reason: "fork"},
+		{name: "pull request into main with needs-mac", env: labeledPR, smoke: "true", full: "true", formulas: "false", reason: "needs-mac"},
+		{name: "pull request into main without needs-mac", env: with(map[string]string{"NEEDS_LABEL": "false"}), smoke: "false", full: "false", formulas: "false", reason: "nightly"},
+		{name: "pull request into a hotfix branch without needs-mac", env: with(map[string]string{"NEEDS_LABEL": "false", "BASE_REF": hotfix}), smoke: "true", full: "false", formulas: "false", reason: hotfix},
+		{name: "pull request into a release branch without needs-mac", env: with(map[string]string{"NEEDS_LABEL": "false", "BASE_REF": release}), smoke: "true", full: "false", formulas: "false", reason: release},
+		{name: "pull request into a hotfix branch with needs-mac", env: with(map[string]string{"BASE_REF": hotfix}), smoke: "true", full: "true", formulas: "false", reason: "needs-mac"},
+		{name: "draft pull request with needs-mac", env: with(map[string]string{"PR_DRAFT": "true"}), smoke: "false", full: "false", formulas: "false", reason: "draft"},
+		{name: "draft pull request into a hotfix branch", env: with(map[string]string{"PR_DRAFT": "true", "NEEDS_LABEL": "false", "BASE_REF": hotfix}), smoke: "false", full: "false", formulas: "false", reason: "draft"},
+		{name: "fork pull request with needs-mac", env: with(map[string]string{"PR_HEAD_REPO": "someone/gascity"}), smoke: "false", full: "false", formulas: "false", reason: "fork"},
+		{name: "fork pull request into a hotfix branch", env: with(map[string]string{"PR_HEAD_REPO": "someone/gascity", "NEEDS_LABEL": "false", "BASE_REF": hotfix}), smoke: "false", full: "false", formulas: "false", reason: "fork"},
 		{name: "merge group", env: map[string]string{"EVENT_NAME": "merge_group"}, smoke: "false", full: "false", formulas: "false", reason: "merge_group"},
 		{name: "nightly", env: map[string]string{"EVENT_NAME": "schedule"}, smoke: "true", full: "true", formulas: "true"},
 		{name: "dispatch full", env: map[string]string{"EVENT_NAME": "workflow_dispatch", "SUITE_INPUT": "full"}, smoke: "true", full: "true", formulas: "true"},
 		{name: "dispatch needs-mac", env: map[string]string{"EVENT_NAME": "workflow_dispatch", "SUITE_INPUT": "needs-mac"}, smoke: "true", full: "true", formulas: "false"},
+		{name: "dispatch smoke", env: map[string]string{"EVENT_NAME": "workflow_dispatch", "SUITE_INPUT": "smoke"}, smoke: "true", full: "false", formulas: "false"},
+		{name: "no trigger matched", env: map[string]string{"EVENT_NAME": "push"}, smoke: "false", full: "false", formulas: "false", reason: "no trigger matched"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -113,32 +124,6 @@ func TestMacRegressionGateRunsSmokeOnEveryNonDocsPullRequest(t *testing.T) {
 				t.Errorf("gate reason = %q, want it to mention %q", got["reason"], tc.reason)
 			}
 		})
-	}
-}
-
-// The gate classifies a pull request's diff as docs-only or not; anything
-// outside the docs trees (and the root's markdown files) runs the smoke tier.
-func TestMacRegressionGateClassifiesDocsOnlyDiffs(t *testing.T) {
-	filter := macRegressionStep(t, "gate", "filter")
-	if got := filter.With["predicate-quantifier"]; got != "every" {
-		t.Errorf("gate filter predicate-quantifier = %q, want every (a file is code only when it matches every pattern)", got)
-	}
-	var filters map[string][]string
-	if err := yaml.Unmarshal([]byte(filter.With["filters"]), &filters); err != nil {
-		t.Fatalf("gate filters: %v", err)
-	}
-	want := []string{"**", "!docs/**", "!engdocs/**", "!*.md"}
-	if got := filters["code"]; !slices.Equal(got, want) {
-		t.Errorf("gate code filter = %q, want %q", got, want)
-	}
-	decide := macRegressionStep(t, "gate", "gate")
-	for name, want := range map[string]string{
-		"FILTER_OUTCOME": "${{ steps.filter.outcome }}",
-		"CODE_CHANGED":   "${{ steps.filter.outputs.code }}",
-	} {
-		if got := decide.Env[name]; got != want {
-			t.Errorf("gate decision env %s = %q, want %q", name, got, want)
-		}
 	}
 }
 
@@ -229,7 +214,7 @@ func TestMacRegressionTiersDoNotMaskFailures(t *testing.T) {
 			t.Errorf("%s is continue-on-error", name)
 		}
 		for _, step := range job.Steps {
-			if step.ContinueOnError && (name != "gate" || step.ID != "filter") {
+			if step.ContinueOnError {
 				t.Errorf("%s step %q is continue-on-error", name, step.Name)
 			}
 		}
@@ -307,6 +292,81 @@ func TestMacRegressionReportsOnMergeGroup(t *testing.T) {
 	// summary then reports failure on the PR head.
 	if !strings.Contains(wf.Concurrency.Group, "github.event_name") {
 		t.Errorf("concurrency group %q does not separate events", wf.Concurrency.Group)
+	}
+}
+
+// workflowTrigger decodes one trigger from a workflow's on: block into dst.
+func workflowTrigger(t *testing.T, file, event string, dst any) {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join(repoRoot(t), ".github", "workflows", file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wf struct {
+		On map[string]yaml.Node `yaml:"on"`
+	}
+	if err := yaml.Unmarshal(body, &wf); err != nil {
+		t.Fatalf("%s: %v", file, err)
+	}
+	node, ok := wf.On[event]
+	if !ok {
+		t.Fatalf("%s has no on.%s trigger", file, event)
+	}
+	if err := node.Decode(dst); err != nil {
+		t.Fatalf("%s on.%s: %v", file, event, err)
+	}
+}
+
+// workflowTriggerTypes returns the activity types a workflow lists for one
+// of its triggers.
+func workflowTriggerTypes(t *testing.T, file, event string) []string {
+	t.Helper()
+	var trigger struct {
+		Types []string `yaml:"types"`
+	}
+	workflowTrigger(t, file, event, &trigger)
+	return trigger.Types
+}
+
+// The nightly schedule is the only automatic Mac run for a change that
+// reaches main through a pull request without needs-mac: the gate runs no
+// tier for that pull request (TestMacRegressionGateRoutesEachTrigger).
+func TestMacRegressionRunsNightly(t *testing.T) {
+	var schedule []struct {
+		Cron string `yaml:"cron"`
+	}
+	workflowTrigger(t, "mac-regression.yml", "schedule", &schedule)
+	crons := 0
+	for _, entry := range schedule {
+		if strings.TrimSpace(entry.Cron) != "" {
+			crons++
+		}
+	}
+	if crons == 0 {
+		t.Errorf("mac-regression.yml on.schedule = %+v, want at least one cron entry", schedule)
+	}
+}
+
+// The PR evidence watchdog fails a pull request carrying needs-mac unless
+// "Mac regression summary" succeeds on the PR head, on every event type it
+// observes (scripts/prwatchdog). Only this workflow's pull_request run
+// reports that check on the PR head: the run that adding the label
+// dispatches is created on the base branch, so its checks land on the base
+// branch's commit. The pull_request trigger therefore lists every activity
+// type the watchdog's trigger lists, which also lets the gate test a
+// same-repository labeled pull request at each new head. This compares
+// activity types only: the watchdog observes pull requests into every branch,
+// this trigger only those into the branches it lists.
+func TestMacRegressionTriggersOnEveryWatchdogEventType(t *testing.T) {
+	watchdog := workflowTriggerTypes(t, "pr-evidence-watchdog.yml", "pull_request_target")
+	if len(watchdog) == 0 {
+		t.Fatal("pr-evidence-watchdog.yml lists no pull_request_target types; nothing to compare")
+	}
+	mac := workflowTriggerTypes(t, "mac-regression.yml", "pull_request")
+	for _, typ := range watchdog {
+		if !slices.Contains(mac, typ) {
+			t.Errorf("mac-regression.yml on.pull_request.types = %v, missing %q: the PR evidence watchdog reads the Mac summary on the PR head on %q", mac, typ, typ)
+		}
 	}
 }
 

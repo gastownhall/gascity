@@ -9,6 +9,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/beadstall"
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -17,8 +18,8 @@ import (
 // architecture B), each spelling the generic API must take for one: a session
 // row, typed, crash-damaged (no type, the session label) or a typed bead
 // carrying the label; a startup-health episode; a convergence root; an
-// operation-journal op or fact row (type op); and a type spelled in another
-// case or with space around it.
+// operation-journal op or fact row (type op); a stalled-bead episode; and a
+// type spelled in another case or with space around it.
 var ownedRows = []struct {
 	name   string
 	typ    string
@@ -35,6 +36,8 @@ var ownedRows = []struct {
 	{"operation-journal op row", "op", []string{"gc:op", "gc:op-conv:gc-7"}, map[string]string{"gc.op.status": "submitted", "gc.op.open": "gc-7"}},
 	{"operation-journal fact row", "op", []string{"gc:fact", "gc:fact-conv:gc-7"}, nil},
 	{"op row spelled ' OP '", " OP ", []string{"gc:op"}, nil},
+	{"stalled-bead episode", beadstall.EpisodeBeadType, nil, map[string]string{"stalled_bead_id": "gc-target"}},
+	{"episode spelled ' Stalled-Bead-Episode '", " Stalled-Bead-Episode ", nil, nil},
 }
 
 // coordinationRows are the coordination-owned rows (coordclass.
@@ -182,6 +185,8 @@ func TestGenericAPINeverMakesAControllerOwnedRow(t *testing.T) {
 		{"create a ' Startup-Health-Episode '", "POST", `{"title":"e","type":" Startup-Health-Episode "}`, "body.type"},
 		{"create a convergence root", "POST", `{"title":"c","type":"convergence"}`, "body.type"},
 		{"create a 'Convergence' root", "POST", `{"title":"c","type":"Convergence"}`, "body.type"},
+		{"create a stalled-bead episode", "POST", `{"title":"e","type":"stalled-bead-episode"}`, "body.type"},
+		{"retype a task to ' Stalled-Bead-Episode '", "PATCH", `{"type":" Stalled-Bead-Episode "}`, "body.type"},
 		{"create an op row", "POST", `{"title":"o","type":"op","labels":["gc:op"]}`, "body.type"},
 		{"retype a task to ' Op '", "PATCH", `{"type":" Op "}`, "body.type"},
 		{"retype a task to a session", "PATCH", `{"type":"session"}`, "body.type"},
@@ -465,6 +470,18 @@ func TestGenericAPIRefusalNamesTheOwner(t *testing.T) {
 		body := rec.Body.String()
 		if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(body, "is "+c.kind+",") || !strings.Contains(body, c.owner) {
 			t.Fatalf("%s %v: %d %s, want 422 naming %q and %q", c.typ, c.labels, rec.Code, body, c.kind, c.owner)
+		}
+	}
+}
+
+// TestOwnerOfNamesTheStalledBeadAlarm: a refused write to a stalled-bead
+// episode, in any spelling of its type, names the stalled-bead alarm as its
+// owner, not the session label or bd.
+func TestOwnerOfNamesTheStalledBeadAlarm(t *testing.T) {
+	for _, typ := range []string{beadstall.EpisodeBeadType, " Stalled-Bead-Episode "} {
+		kind, owner := ownerOf(beads.Bead{Type: typ})
+		if kind != "stalled-bead episode" || !strings.Contains(owner, "stalled-bead alarm") {
+			t.Errorf("ownerOf(type %q) = (%q, %q), want the stalled-bead episode owned by the stalled-bead alarm", typ, kind, owner)
 		}
 	}
 }
