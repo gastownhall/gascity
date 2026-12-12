@@ -615,6 +615,12 @@ func CompleteDrainPatch(now time.Time, reason string, freshWake bool) MetadataPa
 	return patch
 }
 
+// RestartPendingPatch records a request for a controller-owned fresh restart
+// without changing the identity or lifecycle of the still-running incarnation.
+func RestartPendingPatch() MetadataPatch {
+	return MetadataPatch{"restart_requested": "true", "continuation_reset_pending": "true"}
+}
+
 // RestartRequestPatch records a controller handoff to a fresh provider
 // conversation. It intentionally clears only the fields that force the next
 // wake onto a first-start path; started_live_hash/live_hash remain intact until
