@@ -167,6 +167,9 @@ func TestPrivateEnvExecConsumersRoundTripAndLeaveNoFile(t *testing.T) {
 	f := newPrivateShell4b(t, privateLaunchMode4b{prebaked: true})
 	seen := map[string]bool{}
 	for _, call := range f.calls {
+		if call.method != "execInPod" {
+			continue
+		}
 		consumer := privateConsumer4b(call)
 		if consumer == "initial" || consumer == "credential-free" {
 			continue
