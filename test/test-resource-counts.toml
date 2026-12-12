@@ -2934,6 +2934,11 @@ resource = "fixed_sleep"
 calls = 1
 
 [[count]]
+path = "internal/runtime/subprocess/start_ctx_unix_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
 path = "internal/runtime/subprocess/subprocess_private_unix_test.go"
 resource = "fixed_sleep"
 calls = 2
