@@ -415,6 +415,15 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		return fmt.Errorf("initializing scoped beads in pod for session %q: %w", name, err)
 	}
 
+	// The private environment (credentials and the incarnation token, kept out
+	// of the Pod spec) is delivered once, after the last exec that reads it and
+	// before the first launch gate opens, so the entrypoint finds it when it
+	// reads it. A pod that cannot carry it is removed, not handed work.
+	if err := deliverPrivateEnv(ctx, p.ops, podName, cfg); err != nil {
+		cleanup("private environment delivery failed")
+		return fmt.Errorf("delivering the private environment to pod %q for session %q: %w; the pod was removed rather than run without it", podName, name, err)
+	}
+
 	if !p.prebaked {
 		if _, err := p.ops.execInPod(ctx, podName, "agent",
 			[]string{"touch", "/workspace/.gc-workspace-ready"}, nil); err != nil {
@@ -516,8 +525,7 @@ func (p *Provider) runPodPostLaunchSetup(ctx context.Context, podName string, cf
 		if cmd == "" {
 			continue
 		}
-		_, _ = p.ops.execInPod(ctx, podName, "agent",
-			[]string{"sh", "-c", cmd}, nil)
+		_ = execWithPrivateEnv(ctx, p.ops, podName, cfg, []string{"sh", "-c", cmd}, nil)
 	}
 
 	// Run session_setup_script.
@@ -526,8 +534,7 @@ func (p *Provider) runPodPostLaunchSetup(ctx context.Context, podName string, cf
 		if err != nil {
 			fmt.Fprintf(p.stderr, "gc: warning: reading session_setup_script %q for %s: %v\n", cfg.SessionSetupScript, podName, err) //nolint:errcheck
 		} else {
-			_, _ = p.ops.execInPod(ctx, podName, "agent",
-				[]string{"sh"}, strings.NewReader(string(script)))
+			_ = execWithPrivateEnv(ctx, p.ops, podName, cfg, []string{"sh"}, strings.NewReader(string(script)))
 		}
 	}
 }
@@ -948,6 +955,15 @@ func (p *Provider) getPodIdentityMeta(ctx context.Context, name, key string) (st
 	output, err := p.ops.execInPod(ctx, pod.Name, "agent",
 		[]string{"tmux", "show-environment", "-t", tmuxSession, key}, nil)
 	if err != nil {
+		// tmux ran and reported the variable unset in the session environment
+		// (exit 1): the key is empty there. A credential kept out of the Pod
+		// spec (the incarnation token) lives in tmux's global environment, not
+		// the session's, so a merely delivered value reads empty here. Only a
+		// failure to run the command at all is unavailable.
+		var exited interface{ Exited() bool }
+		if errors.As(err, &exited) && exited.Exited() {
+			return "", nil
+		}
 		return "", fmt.Errorf("reading k8s session %q metadata %s: tmux environment: %w: %w", name, key, runtime.ErrRuntimeUnavailable, err)
 	}
 	output = strings.TrimSpace(output)
@@ -1776,8 +1792,9 @@ func initBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime
 			`json.dump(m,open('.beads/metadata.json','w'),indent=2)"`,
 		storeRootB64, projectIDB64, prefixB64, databaseB64, doltHostB64, doltPortB64, patchB64,
 	)
-	_, err = ops.execInPod(ctx, podName, "agent", []string{"sh", "-c", initCmd}, nil)
-	return err
+	// bd reads the Dolt credentials from the private environment, so the
+	// verifier is a private-stdin consumer like the session setup commands.
+	return execWithPrivateEnv(ctx, ops, podName, cfg, []string{"sh", "-c", initCmd}, nil)
 }
 
 // verifyBeadsInPod confirms that canonical tracked .beads files are already

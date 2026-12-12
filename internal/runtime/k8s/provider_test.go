@@ -1423,7 +1423,7 @@ func TestBuildPodEnvRemapsVars(t *testing.T) {
 	}
 	// Canonical Dolt connection vars should remain present, and local/controller
 	// endpoints should be reprojected to the in-cluster managed service target.
-	for _, key := range []string{"GC_DOLT_HOST", "GC_DOLT_PORT", "BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_PORT", "GC_DOLT_USER", "GC_DOLT_PASSWORD", "BEADS_DOLT_SERVER_USER", "BEADS_DOLT_PASSWORD"} {
+	for _, key := range []string{"GC_DOLT_HOST", "GC_DOLT_PORT", "BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_PORT"} {
 		if _, exists := envMap[key]; !exists {
 			t.Errorf("connection var %s should be preserved in agent pods", key)
 		}
@@ -1441,17 +1441,28 @@ func TestBuildPodEnvRemapsVars(t *testing.T) {
 		t.Errorf("BEADS_DOLT_SERVER_PORT = %q, want %q", envMap["BEADS_DOLT_SERVER_PORT"], podManagedDoltPort)
 	}
 
-	// Mail vars should be passed through to agent pods.
-	if envMap["GC_MAIL"] != "exec:mail" {
-		t.Errorf("GC_MAIL = %q, want exec:mail", envMap["GC_MAIL"])
+	// Credentials, mail and custom vars are private: they are not Pod-spec
+	// entries (a Pod spec is readable by anyone who can read pods) and reach the
+	// agent over exec stdin instead (secretenv.go).
+	private, err := privateEnvFromConfig(runtime.Config{Env: cfgEnv})
+	if err != nil {
+		t.Fatalf("privateEnvFromConfig: %v", err)
 	}
-	if envMap["GC_MCP_MAIL_URL"] != "http://localhost:8765" {
-		t.Errorf("GC_MCP_MAIL_URL = %q, want http://localhost:8765", envMap["GC_MCP_MAIL_URL"])
-	}
-
-	// Custom vars should be preserved.
-	if envMap["CUSTOM_VAR"] != "preserved" {
-		t.Errorf("CUSTOM_VAR = %q, want preserved", envMap["CUSTOM_VAR"])
+	for key, want := range map[string]string{
+		"GC_DOLT_USER":           "admin",
+		"GC_DOLT_PASSWORD":       "secret",
+		"BEADS_DOLT_SERVER_USER": "admin",
+		"BEADS_DOLT_PASSWORD":    "secret",
+		"GC_MAIL":                "exec:mail",
+		"GC_MCP_MAIL_URL":        "http://localhost:8765",
+		"CUSTOM_VAR":             "preserved",
+	} {
+		if _, exists := envMap[key]; exists {
+			t.Errorf("private var %s must not be a Pod-spec entry", key)
+		}
+		if private[key] != want {
+			t.Errorf("private set %s = %q, want %q", key, private[key], want)
+		}
 	}
 
 	// GC_TMUX_SESSION should be added.

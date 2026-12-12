@@ -21,6 +21,35 @@ standalone use intact, but reject it when any UID, GID, or `fsGroup` is
 explicitly configured through TOML or `GC_K8S_*` environment overrides. Do not
 describe those Pods as Restricted-compatible.
 
+## Private environment stays out of the Pod spec
+
+A Pod spec is the argv analog: anyone who can read pods can read every literal
+env value in it. `secretenv.go` applies `runtime.ArgvSecretEnvValue` to the
+forwarded environment and keeps what it selects (credentials, the incarnation
+token, any non-allow-listed key with a value) out of the Pod manifest and out of
+every exec argv. Requirement: RUNTIME-CONTRACT-025.
+
+- **Delivery.** `Start` delivers the private set once over `kubectl exec` stdin,
+  after the hosted verifier and before the first launch gate opens, in staged and
+  prebaked Pods. There is no gate of its own: add none, and keep the delivery the
+  last exec before the first gate touch. The launcher reads the file after the
+  last gate and before `pre_start`, as data, and removes it. A failed delivery is
+  one attempt, then cleanup and an error wrapping the cause.
+- **Consumers.** A `kubectl exec` child inherits only the Pod-spec environment.
+  A command that needs a private value (today the hosted verifier and
+  `session_setup` commands and script, at start and relaunch) goes through
+  `execWithPrivateEnv`, which puts the payload on its stdin. Every other exec
+  stays credential-free; do not add a consumer without a test that names it.
+- **Classification.** The Pod env and the private set partition the same
+  forwarded map (`podEnvSkipped`, `podEnvIsPrivate`). Keys that must stay literal
+  are an exact-name table in `secretenv.go` (`podSpecEnvKeep`); extend it only
+  together with a test, and never widen `runtime/envsecret.go` for this adapter.
+- **`LINUX_USERNAME`.** `su -` clears the environment, so the payload is read
+  inside the login shell and `pre_start` runs there, as that user.
+- **Token.** The delivered incarnation token lives in tmux's global environment.
+  Relaunch respawns with it and does not adopt a newer mint, and `GetMeta`'s
+  session-scoped read answers empty for a value that was only delivered.
+
 ## Pod informer (controller only)
 
 Five session-pod reads are served from one shared, namespaced pod informer

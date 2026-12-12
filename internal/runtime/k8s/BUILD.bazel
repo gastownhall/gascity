@@ -11,6 +11,7 @@ go_library(
         "pod.go",
         "provider.go",
         "seams.go",
+        "secretenv.go",
         "staging.go",
         "startup_dialogs.go",
     ],
