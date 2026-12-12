@@ -447,7 +447,7 @@ func TestProgramStatusLifecycleOpsFenceReads(t *testing.T) {
 	programStatusReadTimeout = testutil.ExecRaceTimeout
 	t.Cleanup(func() { programStatusReadTimeout = oldRead })
 	for name, ctor := range opsConstructors {
-		for _, op := range []string{"start", "failed-start", "stop", "failed-stop", "relaunch", "separable-start", "fresh-start", "fresh-provision"} {
+		for _, op := range []string{"start", "failed-start", "stop", "failed-stop", "relaunch", "launch", "failed-launch", "separable-start", "fresh-start", "fresh-provision"} {
 			if op == "separable-start" && name == "raw" {
 				continue
 			} // Raw Start is welded.
@@ -455,7 +455,9 @@ func TestProgramStatusLifecycleOpsFenceReads(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/%s/late=%v", name, op, late), func(t *testing.T) {
 					caps := `"program-status","report-attachment","observe.v1"`
 					separable := op == "relaunch" || op == "separable-start" || op == "fresh-provision"
-					if separable {
+					if op == "launch" || op == "failed-launch" {
+						caps += `,"proc.provision","proc.launch","carrier.ops"`
+					} else if separable {
 						caps += `,"proc.provision","proc.exec"`
 					}
 					pk := newOpsPack(t, caps)
@@ -473,6 +475,8 @@ func TestProgramStatusLifecycleOpsFenceReads(t *testing.T) {
 						body += `exit 1`
 					}
 					switch op {
+					case "launch", "failed-launch":
+						pk.put(t, "launch.body", `cat >/dev/null; `+body)
 					case "relaunch", "separable-start":
 						pk.put(t, "provision.body", `cat >/dev/null; echo true > "$D/running"`)
 						pk.put(t, "exec.body", `cmd=$(cat); case "$cmd" in *has-session*) exit 1 ;; *new-session*|*respawn-pane*) `+body+` ;; esac`)
@@ -506,7 +510,7 @@ func TestProgramStatusLifecycleOpsFenceReads(t *testing.T) {
 						switch {
 						case stop:
 							opDone <- p.Stop("s")
-						case op == "relaunch":
+						case op == "relaunch" || op == "launch" || op == "failed-launch":
 							opDone <- p.(runtime.RelaunchProvider).Relaunch(t.Context(), "s", cfg)
 						default:
 							opDone <- p.Start(t.Context(), "s", cfg)

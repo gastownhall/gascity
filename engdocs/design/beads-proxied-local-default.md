@@ -27,17 +27,17 @@ and only from a city that is itself provider-owned (see below).
 
 ### bd version floor
 
-Every **fresh** provider-owned init needs bd ≥ 1.3.0 — the default one as much
-as a selector-driven one, because both journal a pending ownership record and
-`checkHardDependencies` raises the floor whenever one exists
-(`bdFreshProviderMinVersion`). On an older bd, `gc init` refuses typed before
-touching the store: `missing required dependencies: bd (found vX, need
-v1.3.0+)`. There is no silent fallback to the legacy path. The legacy
-`--dolt-host` alias used without `--beads-transport`/`--beads-target` journals
-no ownership record, and the general init floor (`bdMinVersion`, also 1.3.0)
-applies to it. `beads.bd_compatibility` in `city.toml` is a different knob: it
-selects which bd CLI *semantics* gc relies on at runtime and does not lower or
-raise this init floor.
+Every **fresh** provider-owned init needs bd ≥ 1.4.0 — the default one as much
+as a selector-driven one. Since the beads 1.4 link every init that uses bd,
+the legacy `--dolt-host` alias included, is held to one supported range,
+bd ≥ 1.4.0 and < 1.5.0 (`bdMinVersion`, `bdFreshProviderMinVersion` and
+`bdSupportedMaxExclusive`, `cmd/gc/bd_version_range.go`), judged on the bd the
+city pins. On a bd outside it, `gc init` refuses typed before touching the
+store: `missing required dependencies: bd (found v1.3.4; this gc supports bd
+>= 1.4.0 and < 1.5.0)`. There is no silent fallback to the legacy path.
+`beads.bd_compatibility` in `city.toml` is a different knob: it selects which
+bd CLI *semantics* gc relies on at runtime and does not lower or raise this
+init floor.
 
 ### External targets
 
@@ -198,6 +198,10 @@ periodic read would keep a suspended scope warm for good.
   - Every cache pauses its reconcile (`beads.WithReconcileGate`).
   - A config change made while it is quiescent is applied on the first tick
     after resume.
+  - The per-session `gc nudge poll` sidecars (the legacy nudge_dispatcher)
+    exit before their next store read once the suspension has stopped their
+    session, because each read would restart the pair the controller retired.
+    Their queued nudges wait for the resume.
 - **Retire on suspend, converging on live state.** Once a suspended scope's
   sessions have been drained, and none of the controller's off-tick store work
   (autoclose runs, completion facts, the async session starts and drain-ack
@@ -297,7 +301,18 @@ never-idle proxy (a pool held across an idle exit is pinned to a dead
 generation), so with a finite timeout a `GC_BEADS_PROXIED_NATIVE=1`
 controller's long-lived handles read through bd, with verdict
 `idle_policy_finite`. Short-lived opens (a CLI command, doctor) are still
-served natively.
+served natively. A proxy whose `proxy.pid` carries bd 1.4's `control_proto`
+marker serves its data port to bd's BDPROXY1 handshake alone, so the lane
+declines every open on it, short- or long-lived, from the record and before
+any dial, with the terminal verdict `data_auth_required`; reads take the bd
+front door. The linked beads library's own proxied arm (`OpenBestAvailable` on
+a proxied-server workspace) speaks that handshake, but the lane does not take
+it. That open replays bd's dolt-ignored schema lane
+(`ignored_schema_migrations`) without consulting it, and gc's cursor gate
+cannot read across the handshake to run first. The arm also starts a missing
+proxy from the first `bd` on gc's `PATH`, not the city's pinned bd. Serving
+these proxies natively needs a cursor read that runs before the open and
+migrates nothing.
 
 Readiness is a single `bd ping`, with no outer retry loop: bd's provider open
 already waits up to 15s for the proxy endpoint and then up to 30s for the Dolt

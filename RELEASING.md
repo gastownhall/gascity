@@ -42,7 +42,7 @@ checks for a passing run. It is also the only workflow that checks the bundled
 pack pin (`BundledPackImportVersion`) against the content the release embeds.
 
 The RC Release workflow creates the annotated RC tag if needed, builds
-GoReleaser archives for linux/darwin × amd64/arm64, and creates a GitHub
+GoReleaser archives for linux/darwin × amd64/arm64 (tar.gz) and windows × amd64/arm64 (zip; gc.exe and gc-write-mint.exe), and creates a GitHub
 **draft prerelease** with generated GoReleaser notes and downloadable assets.
 It does not update the Homebrew tap, create attestations, or mark the release
 latest.
@@ -153,7 +153,7 @@ runs, in order:
 
 1. **Reject `replace` directives in `go.mod`** — they break `go install ...@latest` and bottle builds in homebrew-core.
 2. **`make check-version-tag`** — asserts the tag is a clean `vMAJOR.MINOR.PATCH` with no pre-release suffix. RC/beta tags are handled by `rc-release.yml` instead.
-3. **GoReleaser** — builds binaries for linux/darwin × amd64/arm64 and creates the GitHub Release with grouped changelog (`feat:` → Features, `fix:` → Bug Fixes, others → Others).
+3. **GoReleaser** — builds binaries for linux/darwin × amd64/arm64 (tar.gz) and windows × amd64/arm64 (zip; gc.exe and gc-write-mint.exe only) and creates the GitHub Release with grouped changelog (`feat:` → Features, `fix:` → Bug Fixes, others → Others).
 4. **Release attestations** — downloads the published checksum manifest, uploads an SPDX SBOM asset, and creates GitHub artifact attestations for the release archives.
 5. **Homebrew tap update** — downloads the published checksums and writes an asset-based formula to `gastownhall/homebrew-gascity`.
 
@@ -189,6 +189,22 @@ The formula is in `Homebrew/homebrew-core`, and BrewTestBot bumps it automatical
 4. `brew upgrade gascity` picks up the new version worldwide.
 
 Manual `brew bump-formula-pr` is refused for autobump formulae. If the bot stalls, check `https://github.com/Homebrew/homebrew-core/pulls?q=gascity` for stuck PRs.
+
+## Bridge releases (bd series moves)
+
+Homebrew `depends_on "beads"` cannot carry a version constraint, in the tap or
+in homebrew-core, so gc cannot hold bd back on a Homebrew install. When beads
+ships a release series that changes the store format, cut a bridge release on
+the current hotfix line first (v1.5.2 for bd 1.4: works with both the old and
+the new bd series and never migrates a store), and tag the new beads series
+only after that gc is merged and bottled in homebrew-core. The bridge's
+release notes carry the upgrade procedure, and the tap formula's `caveats`
+point at it.
+
+A bridge is a hotfix-line release like any other, so after its tag, bring it
+to `main` as two pull requests: its `CHANGELOG.md` section, copied
+byte-for-byte from the tag, and its bundled-pack pins
+([Re-pin the bundled packs](#re-pin-the-bundled-packs)).
 
 ## Files Updated During a Release
 
