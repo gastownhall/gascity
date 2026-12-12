@@ -75,34 +75,55 @@ CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
 # sync_creds compares local Claude credentials with the K8s secret and
 # updates the secret if they differ. Called during deploy and available
 # as a standalone operation.
-sync_creds() {
+#
+# The Secret carries an access-only copy of .credentials.json: the host's
+# refresh tokens (claudeAiOauth and every mcpOAuth entry) never leave the host (see
+# contrib/k8s/README-credentials.md). Unusable local credentials fail the sync
+# and leave the Secret as it was. The body is a subshell so its temp directory
+# is removed on every exit path.
+sync_creds() (
   local cred_file="$CLAUDE_DIR/.credentials.json"
   if [ ! -f "$cred_file" ]; then
     echo "sync-creds: no local credentials at $cred_file" >&2
     return 0
   fi
 
-  # Build --from-file args from available credential files.
-  local args=()
-  for f in .credentials.json settings.json .claude.json; do
+  local tmp
+  tmp=$(umask 077 && mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+
+  # Access-only copy of exactly one JSON document; empty output (exit 4 under -e) means no usable access token.
+  if ! jq -s -e 'if length == 1 and (.[0] | type == "object") and (.[0].claudeAiOauth.accessToken | type == "string" and length > 0) then .[0] | del(.. | objects | .refreshToken) else empty end' \
+      "$cred_file" >"$tmp/.credentials.json" 2>/dev/null; then
+    echo "sync-creds: $cred_file has no usable claudeAiOauth.accessToken; Secret left unchanged" >&2
+    return 1
+  fi
+
+  # Build --from-file args: the access-only credentials plus the other config files as-is.
+  local args=(--from-file=".credentials.json=$tmp/.credentials.json")
+  local f
+  for f in settings.json .claude.json; do
     [ -f "$CLAUDE_DIR/$f" ] && args+=(--from-file="$f=$CLAUDE_DIR/$f")
   done
 
-  # Compare local token with K8s secret token.
-  local local_token k8s_token
-  local_token=$(jq -r '.claudeAiOauth.accessToken // ""' "$cred_file" 2>/dev/null)
-  k8s_token=$("${KUBECTL[@]}" get secret claude-credentials \
+  # In sync when the K8s secret's credentials equal the access-only copy. A
+  # secret that still holds a refresh token differs, so it is rewritten.
+  local local_json k8s_json
+  local_json=$(jq -S -c . "$tmp/.credentials.json")
+  k8s_json=$("${KUBECTL[@]}" get secret claude-credentials \
     -o jsonpath='{.data.\.credentials\.json}' 2>/dev/null | base64 -d 2>/dev/null | \
-    jq -r '.claudeAiOauth.accessToken // ""' 2>/dev/null) || true
+    jq -S -c . 2>/dev/null) || true
 
-  if [ "$local_token" = "$k8s_token" ] && [ -n "$local_token" ]; then
+  if [ "$local_json" = "$k8s_json" ]; then
     return 0  # Already in sync.
   fi
 
   echo "Syncing Claude credentials to K8s secret..."
-  "${KUBECTL[@]}" create secret generic claude-credentials \
-    "${args[@]}" --dry-run=client -o yaml | "${KUBECTL[@]}" apply -f - >/dev/null
-}
+  local manifest
+  manifest=$("${KUBECTL[@]}" create secret generic claude-credentials \
+    "${args[@]}" --dry-run=client -o yaml)
+  printf '%s\n' "$manifest" | "${KUBECTL[@]}" apply -f - >/dev/null
+)
 
 # derive_prefix replicates config.DeriveBeadsPrefix in bash.
 # Algorithm: strip -py/-go suffix, split on hyphens.

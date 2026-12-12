@@ -1352,6 +1352,9 @@ docker-controller: check-docker
 ## Usage: make k8s-secret CLAUDE_CONFIG_SRC=~/.claude [GC_K8S_NAMESPACE=gc]
 ## Source dir must contain .credentials.json (required) and optionally
 ## .claude.json (onboarding state) and settings.json.
+## The Secret carries an access-only copy of .credentials.json:
+## every refreshToken (claudeAiOauth and each mcpOAuth entry) stays on the host (see contrib/k8s/README-credentials.md).
+## An unusable .credentials.json fails the target and leaves the Secret as it was.
 k8s-secret:
 	@if [ -z "$${CLAUDE_CONFIG_SRC:-}" ]; then \
 		echo "Usage: make k8s-secret CLAUDE_CONFIG_SRC=<path-to-claude-config-dir>" >&2; \
@@ -1364,12 +1367,21 @@ k8s-secret:
 		echo "Error: $$src/.credentials.json not found." >&2; \
 		exit 1; \
 	fi; \
-	args="--from-file=.credentials.json=$$src/.credentials.json"; \
+	command -v jq >/dev/null 2>&1 || { echo "Error: jq is required to prepare the credentials Secret." >&2; exit 1; }; \
+	tmp=$$(umask 077 && mktemp -d) || exit 1; \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; \
+	if ! jq -s -e 'if length == 1 and (.[0] | type == "object") and (.[0].claudeAiOauth.accessToken | type == "string" and length > 0) then .[0] | del(.. | objects | .refreshToken) else empty end' \
+		"$$src/.credentials.json" >"$$tmp/.credentials.json" 2>/dev/null; then \
+		echo "Error: $$src/.credentials.json has no usable claudeAiOauth.accessToken; Secret left unchanged." >&2; \
+		exit 1; \
+	fi; \
+	args="--from-file=.credentials.json=$$tmp/.credentials.json"; \
 	[ -f "$$src/.claude.json" ] && args="$$args --from-file=.claude.json=$$src/.claude.json"; \
 	[ -f "$$src/settings.json" ] && args="$$args --from-file=settings.json=$$src/settings.json"; \
-	kubectl -n "$$ns" delete secret claude-credentials --ignore-not-found >/dev/null 2>&1; \
-	kubectl -n "$$ns" create secret generic claude-credentials $$args; \
-	echo "Secret 'claude-credentials' created in namespace '$$ns'"
+	manifest=$$(kubectl -n "$$ns" create secret generic claude-credentials $$args --dry-run=client -o yaml) || exit 1; \
+	printf '%s\n' "$$manifest" | kubectl -n "$$ns" apply -f - >/dev/null || exit 1; \
+	echo "Secret 'claude-credentials' applied in namespace '$$ns'"
 
 ## help: show this help
 help:
