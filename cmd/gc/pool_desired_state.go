@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -31,6 +32,10 @@ type SessionRequest struct {
 	WorkPack      string // pack route key from the work bead, when known
 	WorkWorkspace string // explicit pack workspace route key from the work bead, when known
 	WorkStoreRef  string // city or rig:<name> store reference for WorkBeadID when known
+	// WorkBindingResident reports that WorkBeadID was read from a relocated
+	// class binding: WorkStoreRef is then the city key the binding is grouped
+	// under, and the row's owner is its gc.root_store_ref.
+	WorkBindingResident bool
 	// WorktreeSpec is the single-owner evidence published by the provisioner.
 	// When present, the pool path verifies it before publishing work_dir on a
 	// session bead; a mismatch fails the whole atomic metadata update.
@@ -50,6 +55,29 @@ type SessionRequest struct {
 	// pool's floor spawn cannot be starved by a warm pool's large elastic
 	// demand (follow-up to #2893).
 	FloorGuarantee bool
+	// Parked marks a resume request for a seat parked on pre-assigned
+	// blocked work (parkedSeats): it keeps the seat selected, so it sleeps
+	// rather than draining as an orphan, but takes no cap headroom and is
+	// not pool demand (PoolDesiredCounts) until its pin is ready.
+	Parked bool
+	// ParkedContinuation marks a resume request of a parked seat, or of one
+	// waking from its park, for its pre-assigned work (parkVerdict.Continues):
+	// the wake resumes the seat's conversation, so its binding keeps the
+	// seat's recorded work dir, as a live continuation's does
+	// (computePoolTriggerBindingPatch), while that dir can host the resume
+	// (parkedWorkDirUsable).
+	ParkedContinuation bool
+	// NameOnly marks a request whose work bead only names a seat that a
+	// custom scale_check count places (scaleCheckDemand.NameOnly). When
+	// realization refuses that work's worktree evidence, the seat starts
+	// unnamed in the pool's own directory (unnamedPoolRequest) rather than
+	// leaving the pool a seat short of its count (nameOnlyFallback).
+	NameOnly bool
+	// NameRefused marks that unnamed request (unnamedPoolRequest). Its work
+	// dir is the pool's own directory (poolTriggerWorkDir), so a reused seat
+	// that is not alive moves there rather than start in the directory its
+	// last binding recorded (poolSeatBindingPatch).
+	NameRefused bool
 }
 
 func beadPriority(b beads.Bead) int {
@@ -84,16 +112,15 @@ func beadPriorityRank(p int) int {
 var legacyWorkDirNoticeSeen sync.Map // work bead ID -> struct{}
 
 // worktreeSpecForBead reconstructs the exact single-owner verification input
-// from metadata published after gc worktree ensure succeeds. A work_dir with
-// incomplete or conflicting evidence is an error, never permission to launch
-// a session into an unverified directory.
+// from metadata published after gc worktree ensure succeeds. When the bead
+// carries ownership evidence, a work_dir with incomplete evidence or with
+// disagreeing gc.work_dir and work_dir spellings is an error, never permission
+// to launch a session into an unverified directory. A bead with no ownership
+// evidence, or only gc.work_branch, is treated as unmanaged (nil, nil) even
+// when its two work_dir spellings disagree.
 func worktreeSpecForBead(bead beads.Bead, storeRef string) (*worktree.Spec, error) {
 	canonicalPath := strings.TrimSpace(bead.Metadata[beadmeta.WorkDirMetadataKey])
 	legacyPath := strings.TrimSpace(bead.Metadata[beadmeta.LegacyWorkDirMetadataKey])
-	if canonicalPath != "" && legacyPath != "" && canonicalPath != legacyPath {
-		return nil, fmt.Errorf("work bead %s has conflicting %s=%q and %s=%q",
-			bead.ID, beadmeta.WorkDirMetadataKey, canonicalPath, beadmeta.LegacyWorkDirMetadataKey, legacyPath)
-	}
 	path := canonicalPath
 	pathKey := beadmeta.WorkDirMetadataKey
 	if path == "" {
@@ -126,6 +153,27 @@ func worktreeSpecForBead(bead beads.Bead, storeRef string) (*worktree.Spec, erro
 			present = append(present, item.key)
 		}
 	}
+	if canonicalPath != "" && legacyPath != "" && canonicalPath != legacyPath {
+		unpublished := len(missing) == len(values) ||
+			(len(present) == 1 && present[0] == beadmeta.WorkBranchMetadataKey)
+		if !unpublished {
+			return nil, fmt.Errorf("work bead %s has conflicting %s=%q and %s=%q",
+				bead.ID, beadmeta.WorkDirMetadataKey, canonicalPath, beadmeta.LegacyWorkDirMetadataKey, legacyPath)
+		}
+		// Two disagreeing paths are only two competing ownership claims when
+		// the bead published ownership evidence. Without it (none of the nine
+		// keys, or only the hook claim's gc.work_branch stamp) both are
+		// observability stamps: a non-pool session's stampRunSessionIdentity
+		// rewrites gc.work_dir to its own cwd and leaves the creator's
+		// work_dir in place. Treat the bead as unmanaged, as the shapes below
+		// are, instead of failing closed on every tick when it routes back to
+		// a pool.
+		if _, dup := legacyWorkDirNoticeSeen.LoadOrStore(bead.ID, struct{}{}); !dup {
+			log.Printf("worktreeSpecForBead: work bead %s has conflicting %s=%q and %s=%q with no worktree ownership metadata; treating as unmanaged",
+				bead.ID, beadmeta.WorkDirMetadataKey, canonicalPath, beadmeta.LegacyWorkDirMetadataKey, legacyPath)
+		}
+		return nil, nil
+	}
 	if len(missing) == len(values) {
 		// A bead carrying work_dir without any ownership evidence is not
 		// incomplete evidence -- it never claimed to publish any. Recipe steps
@@ -156,7 +204,7 @@ func worktreeSpecForBead(bead beads.Bead, storeRef string) (*worktree.Spec, erro
 	}
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("work bead %s has %s=%q but is missing %s",
-			bead.ID, beadmeta.WorkDirMetadataKey, path, missing[0])
+			bead.ID, pathKey, path, missing[0])
 	}
 	// The bead's own gc.root_store_ref is the canonical spelling
 	// ("city:<name>", "rig:<name>") and is what the creating side recorded in
@@ -170,7 +218,7 @@ func worktreeSpecForBead(bead beads.Bead, storeRef string) (*worktree.Spec, erro
 		resolvedStoreRef = strings.TrimSpace(storeRef)
 	}
 	if resolvedStoreRef == "" {
-		return nil, fmt.Errorf("work bead %s has %s=%q but no store reference", bead.ID, beadmeta.WorkDirMetadataKey, path)
+		return nil, fmt.Errorf("work bead %s has %s=%q but no store reference", bead.ID, pathKey, path)
 	}
 	return &worktree.Spec{
 		RepoDir:    strings.TrimSpace(bead.Metadata[beadmeta.WorktreeRepoMetadataKey]),
@@ -206,7 +254,15 @@ func PoolDesiredCounts(states []PoolDesiredState) map[string]int {
 	}
 	counts := make(map[string]int, len(states))
 	for _, state := range states {
-		counts[state.Template] = len(state.Requests)
+		n := 0
+		for _, request := range state.Requests {
+			if !request.Parked {
+				n++
+			}
+		}
+		if n > 0 {
+			counts[state.Template] = n
+		}
 	}
 	return counts
 }
@@ -276,20 +332,6 @@ func ComputePoolDesiredStatesWithDemandTraced(
 	return computePoolDesiredStates(cfg, assignedWorkBeads, sessionInfos, scaleCheckCounts, scaleCheckDemand, trace)
 }
 
-// ComputePoolDesiredStatesWithDemandTracedAt computes traced pool demand at a
-// caller-supplied decision time while preserving per-work demand provenance.
-func ComputePoolDesiredStatesWithDemandTracedAt(
-	cfg *config.City,
-	assignedWorkBeads []beads.Bead,
-	sessionInfos []sessionpkg.Info,
-	scaleCheckCounts map[string]int,
-	scaleCheckDemand map[string]scaleCheckDemand,
-	decisionTime time.Time,
-	trace *sessionReconcilerTraceCycle,
-) []PoolDesiredState {
-	return computePoolDesiredStatesAt(cfg, assignedWorkBeads, sessionInfos, scaleCheckCounts, scaleCheckDemand, decisionTime, trace)
-}
-
 func computePoolDesiredStates(
 	cfg *config.City,
 	assignedWorkBeads []beads.Bead,
@@ -308,6 +350,31 @@ func computePoolDesiredStatesAt(
 	scaleCheckCounts map[string]int,
 	scaleCheckDemand map[string]scaleCheckDemand,
 	decisionTime time.Time,
+	trace *sessionReconcilerTraceCycle,
+) []PoolDesiredState {
+	return computePoolDesiredStatesParkedAt(cfg, assignedWorkBeads, nil, sessionInfos, scaleCheckCounts, scaleCheckDemand, decisionTime, nil, trace)
+}
+
+// computePoolDesiredStatesParkedAt is computePoolDesiredStatesAt with the
+// pass's parked seats (parkSeats): a parked seat's resume request is marked
+// Parked, accepted outside the nested caps (it takes no headroom from
+// anything, floors included) and left out of the pool's demand count. A seat
+// is parked here only when every request it makes is an open pin.
+//
+// ready is the store-scoped wake-demand readiness of assignedWorkBeads,
+// index-aligned (readyAssignedFlagsForBeads). A nil slice means the caller
+// already supplied actionable work. A non-nil slice is authoritative: an open
+// bead whose flag is false or missing is not proven ready, so it cannot plan a
+// clean session for a wake_mode="fresh" agent's asleep assignee.
+func computePoolDesiredStatesParkedAt(
+	cfg *config.City,
+	assignedWorkBeads []beads.Bead,
+	ready []bool,
+	sessionInfos []sessionpkg.Info,
+	scaleCheckCounts map[string]int,
+	scaleCheckDemand map[string]scaleCheckDemand,
+	decisionTime time.Time,
+	parked parkedSeats,
 	trace *sessionReconcilerTraceCycle,
 ) []PoolDesiredState {
 	// Build reverse lookup: any identifier → session bead ID.
@@ -356,6 +423,9 @@ func computePoolDesiredStatesAt(
 	// routing does not depend on the agent, so it is resolved once and the
 	// beads bucketed by the template they route to, in order (A3).
 	routedWork := make(map[string][]int)
+	// unparkable are the seats holding work that is not an open pin: never
+	// parked, whatever the verdict says.
+	unparkable := make(map[string]bool)
 	for i, wb := range assignedWorkBeads {
 		routedTo := routedToOrLegacyWorkflowTarget(wb)
 		if wb.Status != "in_progress" && wb.Status != "open" {
@@ -380,6 +450,9 @@ func computePoolDesiredStatesAt(
 			}
 		}
 		routedWork[routedTo] = append(routedWork[routedTo], i)
+		if wb.Status != "open" && sessionBeadID != "" {
+			unparkable[sessionBeadID] = true
+		}
 	}
 
 	for i := range cfg.Agents {
@@ -417,6 +490,15 @@ func computePoolDesiredStatesAt(
 				// agents with unset or wake_mode="resume" are unaffected.
 				// (gastownhall/gascity#4849)
 				if agent.EffectiveWakeMode() == "fresh" && asleepSessionBeadIDs[sessionBeadID] {
+					// Open work without a store-scoped readiness proof (a
+					// blocked continuation step, say) is not demand: a clean
+					// session could not claim it and would drain and respawn
+					// every tick. Skip before reserving the template's wake
+					// slot so a later ready bead can still take it.
+					// (gastownhall/gascity#8172)
+					if wb.Status == "open" && ready != nil && (w >= len(ready) || !ready[w]) {
+						continue
+					}
 					if _, ok := wakeRequestedTemplates[template]; ok {
 						continue
 					}
@@ -444,15 +526,17 @@ func computePoolDesiredStatesAt(
 					continue
 				}
 				resumeRequests = append(resumeRequests, SessionRequest{
-					Template:       template,
-					BeadPriority:   beadPriorityRank(beadPriority(wb)),
-					Tier:           "resume",
-					SessionBeadID:  sessionBeadID,
-					WorkBeadID:     wb.ID,
-					WorkBeadTitle:  strings.TrimSpace(wb.Title),
-					WorkPack:       strings.TrimSpace(wb.Metadata[beadmeta.PackMetadataKey]),
-					WorkWorkspace:  strings.TrimSpace(wb.Metadata[beadmeta.PackWorkspaceMetadataKey]),
-					BrainParentSID: strings.TrimSpace(wb.Metadata[beadmeta.BrainParentSIDMetadataKey]),
+					Template:           template,
+					BeadPriority:       beadPriorityRank(beadPriority(wb)),
+					Tier:               "resume",
+					SessionBeadID:      sessionBeadID,
+					WorkBeadID:         wb.ID,
+					WorkBeadTitle:      strings.TrimSpace(wb.Title),
+					WorkPack:           strings.TrimSpace(wb.Metadata[beadmeta.PackMetadataKey]),
+					WorkWorkspace:      strings.TrimSpace(wb.Metadata[beadmeta.PackWorkspaceMetadataKey]),
+					BrainParentSID:     strings.TrimSpace(wb.Metadata[beadmeta.BrainParentSIDMetadataKey]),
+					Parked:             parked.parked(sessionBeadID) && !unparkable[sessionBeadID],
+					ParkedContinuation: parked.continues(sessionBeadID) && !unparkable[sessionBeadID],
 				})
 				continue
 			}
@@ -504,6 +588,9 @@ func computePoolDesiredStatesAt(
 			resumeSessionBeadIDs[req.SessionBeadID] = struct{}{}
 		}
 	}
+	// A parked seat's requests stand outside the caps: they are accepted
+	// after them, and count toward no limit or floor.
+	resumeRequests, parkedRequests := splitParkedRequests(resumeRequests)
 	protectedNewRequests, inFlightNewRequests := poolNewDemandRequests(cfg, sessionInfos, resumeSessionBeadIDs, decisionTime)
 	sessionInfoByID := make(map[string]sessionpkg.Info, len(sessionInfos))
 	for _, info := range sessionInfos {
@@ -602,56 +689,53 @@ func computePoolDesiredStatesAt(
 			usage.accept(req, limits)
 		}
 		for j := 0; j < newCount-reusedCount; j++ {
-			workBeadID := ""
-			workBeadTitle := ""
-			workPack := ""
-			workWorkspace := ""
-			workStoreRef := ""
-			workParentSID := ""
-			var worktreeSpec *worktree.Spec
-			worktreeError := ""
+			req := SessionRequest{Template: template, Tier: "new"}
 			if len(residualWorkBeadIDs) > j {
-				workBeadID = residualWorkBeadIDs[j]
-				if demand.Titles != nil {
-					workBeadTitle = strings.TrimSpace(demand.Titles[workBeadID])
-				}
-				if demand.Packs != nil {
-					workPack = strings.TrimSpace(demand.Packs[workBeadID])
-				}
-				if demand.Workspaces != nil {
-					workWorkspace = strings.TrimSpace(demand.Workspaces[workBeadID])
-				}
-				if demand.StoreRefs != nil {
-					workStoreRef = strings.TrimSpace(demand.StoreRefs[workBeadID])
-				}
-				if demand.ParentSIDs != nil {
-					workParentSID = strings.TrimSpace(demand.ParentSIDs[workBeadID])
-				}
-				if demand.WorktreeSpecs != nil {
-					worktreeSpec = demand.WorktreeSpecs[workBeadID]
-				}
-				if demand.WorktreeErrors != nil {
-					worktreeError = strings.TrimSpace(demand.WorktreeErrors[workBeadID])
-				}
-			}
-			req := SessionRequest{
-				Template:       template,
-				Tier:           "new",
-				WorkBeadID:     workBeadID,
-				WorkBeadTitle:  workBeadTitle,
-				WorkPack:       workPack,
-				WorkWorkspace:  workWorkspace,
-				WorkStoreRef:   workStoreRef,
-				BrainParentSID: workParentSID,
-				WorktreeSpec:   worktreeSpec,
-				WorktreeError:  worktreeError,
+				req = requestWithScaleDemandProvenance(req, demand, residualWorkBeadIDs[j])
 			}
 			allRequests = append(allRequests, req)
 			usage.accept(req, limits)
 		}
 	}
 
-	return applyNestedCaps(cfg, allRequests, aliasHeldTemplates, trace)
+	return withParkedRequests(applyNestedCaps(cfg, allRequests, aliasHeldTemplates, trace), parkedRequests)
+}
+
+// splitParkedRequests separates a parked seat's requests from the counted
+// ones, keeping each side's order.
+func splitParkedRequests(requests []SessionRequest) (counted, parked []SessionRequest) {
+	for _, req := range requests {
+		if req.Parked {
+			parked = append(parked, req)
+		} else {
+			counted = append(counted, req)
+		}
+	}
+	return counted, parked
+}
+
+// withParkedRequests adds each parked seat's first request to its template's
+// accepted state, one per seat, after the caps: it selects the seat (the
+// realize binds it like a resume) without being counted by them.
+func withParkedRequests(states []PoolDesiredState, parked []SessionRequest) []PoolDesiredState {
+	if len(parked) == 0 {
+		return states
+	}
+	seen := make(map[string]bool, len(parked))
+	for _, req := range parked {
+		if seen[req.SessionBeadID] {
+			continue
+		}
+		seen[req.SessionBeadID] = true
+		i := slices.IndexFunc(states, func(s PoolDesiredState) bool { return s.Template == req.Template })
+		if i < 0 {
+			states = append(states, PoolDesiredState{Template: req.Template})
+			i = len(states) - 1
+		}
+		states[i].Requests = append(states[i].Requests, req)
+	}
+	sort.Slice(states, func(i, j int) bool { return states[i].Template < states[j].Template })
+	return states
 }
 
 func concreteNestedCapRequests(
@@ -727,6 +811,7 @@ func requestWithScaleDemandProvenance(request SessionRequest, demand scaleCheckD
 	request.WorkPack = strings.TrimSpace(demand.Packs[workBeadID])
 	request.WorkWorkspace = strings.TrimSpace(demand.Workspaces[workBeadID])
 	request.WorkStoreRef = strings.TrimSpace(demand.StoreRefs[workBeadID])
+	request.WorkBindingResident = demand.BindingResident[workBeadID]
 	request.BrainParentSID = strings.TrimSpace(demand.ParentSIDs[workBeadID])
 	// Worktree evidence is per-bead like every field above it. Carrying the
 	// previous bead's spec into a rebound request would hand the session a
@@ -739,6 +824,20 @@ func requestWithScaleDemandProvenance(request SessionRequest, demand scaleCheckD
 	if demand.WorktreeErrors != nil {
 		request.WorktreeError = strings.TrimSpace(demand.WorktreeErrors[workBeadID])
 	}
+	request.NameOnly = demand.NameOnly
+	return request
+}
+
+// unnamedPoolRequest is request without the work it names, the fields
+// requestWithScaleDemandProvenance sets, marked NameRefused: the request a
+// warm custom scale_check pool's seat made before its work was named, which
+// starts the seat in the pool's own directory and moves a reused seat that is
+// not alive there.
+func unnamedPoolRequest(request SessionRequest) SessionRequest {
+	request.WorkBeadID, request.WorkBeadTitle, request.WorkPack, request.WorkWorkspace = "", "", "", ""
+	request.WorkStoreRef, request.WorkBindingResident, request.BrainParentSID = "", false, ""
+	request.WorktreeSpec, request.WorktreeError, request.NameOnly = nil, "", false
+	request.NameRefused = true
 	return request
 }
 

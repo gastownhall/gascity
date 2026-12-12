@@ -48,6 +48,22 @@ func NativeLaneExpectation() *BeadsStoreExpectation {
 	}
 }
 
+// BdOnlyNativeLaneExpectation is the beads-store payload with
+// GC_BEADS_PROXIED_NATIVE on for a proxied scope whose proxy serves its data
+// port to bd alone. beads v1.4.0 opens every data connection with its BDPROXY1
+// handshake (beads#7885) and marks proxy.pid with control_proto, and the lane
+// declines such a proxy from the record, before any dial, with
+// data_auth_required: the bd front door under the unchanged proxied_provider
+// gate, with the verdict on the account. Admission refused before it pinned a
+// generation, so the account carries no endpoint, evidence or idle policy to
+// assert.
+func BdOnlyNativeLaneExpectation() *BeadsStoreExpectation {
+	return &BeadsStoreExpectation{
+		Store: "BdStore", PreflightGate: "proxied_provider", RequireProxiedAccount: true,
+		Verdict: "data_auth_required",
+	}
+}
+
 // The init topology matrix.
 //
 // Gas City supports more than one way to bring a beads scope up, and the
@@ -220,6 +236,12 @@ type BeadsTopology struct {
 	// one non-proxied shape opts in anyway, as the fence that says the flag
 	// changes nothing off its own lane.
 	CityStoreNativeLane *BeadsStoreExpectation
+	// CityStoreNativeLaneBdOnly replaces CityStoreNativeLane when the city's
+	// proxy serves its data port to bd alone (a bd from beads v1.4.0 on,
+	// whose proxy.pid carries control_proto; see BdOnlyNativeLaneExpectation).
+	// Nil for a shape with no bd proxy, whose flag-on expectation does not
+	// depend on one.
+	CityStoreNativeLaneBdOnly *BeadsStoreExpectation
 
 	// DoctorGaps names checks this shape fails for a reason that predates this
 	// work and is not this feature's to fix. Every entry needs a comment saying
@@ -395,8 +417,11 @@ func BeadsTopologies() []BeadsTopology {
 		Store: "BdStore", PreflightGate: "proxied_provider", RefuseProxiedAccount: true,
 	}
 	// And with the flag on: what the native lane does with a scope gc
-	// initialized at the default idle timeout (NativeLaneExpectation).
+	// initialized at the default idle timeout (NativeLaneExpectation), and
+	// what it does instead when the scope's proxy serves its data port to bd
+	// alone (BdOnlyNativeLaneExpectation).
 	proxiedNativeStore := NativeLaneExpectation()
+	proxiedBdOnlyStore := BdOnlyNativeLaneExpectation()
 	proxiedLocalScope := ScopeShape{
 		DoltMode: "proxied-server", Sidecar: true, IdleTimeout: DefaultSidecarIdleTimeout(),
 		Journaled: true, Proxies: 1, Servers: 1, Owner: OwnerProvider,
@@ -439,13 +464,14 @@ func BeadsTopologies() []BeadsTopology {
 	directExternalDoctorGaps := []string{"order-firing-current"}
 	return []BeadsTopology{
 		{
-			Name:                "M1-proxied-local",
-			Doc:                 "the default: no selector at all, bd owns a proxy and its Dolt child",
-			City:                proxiedLocalScope,
-			Rig:                 proxiedLocalScope,
-			CityStore:           proxiedProviderStore,
-			CityStoreNativeLane: proxiedNativeStore,
-			InitArgs:            func(*ExternalDolt) []string { return nil },
+			Name:                      "M1-proxied-local",
+			Doc:                       "the default: no selector at all, bd owns a proxy and its Dolt child",
+			City:                      proxiedLocalScope,
+			Rig:                       proxiedLocalScope,
+			CityStore:                 proxiedProviderStore,
+			CityStoreNativeLane:       proxiedNativeStore,
+			CityStoreNativeLaneBdOnly: proxiedBdOnlyStore,
+			InitArgs:                  func(*ExternalDolt) []string { return nil },
 		},
 		{
 			Name:                     "M2-direct-local",
@@ -521,8 +547,9 @@ func BeadsTopologies() []BeadsTopology {
 			//
 			// City-scoped, and only the city: the rig of this shape used to
 			// declare the same pair and nothing read it (council C-F6).
-			CityStore:           proxiedProviderStore,
-			CityStoreNativeLane: proxiedNativeStore,
+			CityStore:                 proxiedProviderStore,
+			CityStoreNativeLane:       proxiedNativeStore,
+			CityStoreNativeLaneBdOnly: proxiedBdOnlyStore,
 			InitArgs: func(up *ExternalDolt) []string {
 				return []string{
 					"--beads-transport", "proxied", "--beads-target", "external",
@@ -593,15 +620,16 @@ func BeadsTopologies() []BeadsTopology {
 			InitArgs: func(*ExternalDolt) []string { return nil },
 		},
 		{
-			Name:                "M7-deferred-init",
-			Doc:                 "GC_DOLT=skip: init records the intent and creates nothing; start finishes the store",
-			Env:                 map[string]string{"GC_DOLT": "skip"},
-			Deferred:            true,
-			City:                proxiedLocalScope,
-			Rig:                 proxiedLocalScope,
-			CityStore:           proxiedProviderStore,
-			CityStoreNativeLane: proxiedNativeStore,
-			InitArgs:            func(*ExternalDolt) []string { return nil },
+			Name:                      "M7-deferred-init",
+			Doc:                       "GC_DOLT=skip: init records the intent and creates nothing; start finishes the store",
+			Env:                       map[string]string{"GC_DOLT": "skip"},
+			Deferred:                  true,
+			City:                      proxiedLocalScope,
+			Rig:                       proxiedLocalScope,
+			CityStore:                 proxiedProviderStore,
+			CityStoreNativeLane:       proxiedNativeStore,
+			CityStoreNativeLaneBdOnly: proxiedBdOnlyStore,
+			InitArgs:                  func(*ExternalDolt) []string { return nil },
 		},
 	}
 }
@@ -766,6 +794,11 @@ func LegacyInitEnv(env *Env) *Env {
 // real Dolt-backed bd store instead of the file store, and this run's bd and
 // dolt ahead of any host copies but behind the hermetic provider doubles, which
 // must stay first.
+//
+// It keeps base's bd mode: on an Env that runs the real bd (NewEnv's default)
+// gc runs bdPath itself, ahead of the wrapper; on a wrapped Env
+// (WithWrappedBD, WithHostHome) gc finds the wrapper first. StartTopology's
+// shapes run the wrapper (topologyRunEnv).
 func TopologyEnv(t *testing.T, base *Env, root, bdPath, doltPath string) *Env {
 	t.Helper()
 	linkDir := filepath.Join(root, "bin")
@@ -777,11 +810,15 @@ func TopologyEnv(t *testing.T, base *Env, root, bdPath, doltPath string) *Env {
 	// baseline is the flag-off lane, and an operator running the matrix with
 	// GC_BEADS_PROXIED_NATIVE exported would otherwise measure the other lane
 	// against flag-off expectations and read the result as a regression.
-	return env.With("PATH", strings.Join(path, string(os.PathListSeparator))).
+	env.With("PATH", strings.Join(path, string(os.PathListSeparator))).
 		With("GC_BEADS", "bd").
 		Without("GC_DOLT").
 		Without("GC_BEADS_BACKEND").
 		Without(EnvProxiedNative)
+	if env.RunsRealBD() {
+		env.WithRealBD(bdPath)
+	}
+	return env
 }
 
 // NativeLaneEnv is r's environment with the proxied-native flag on.
@@ -793,23 +830,36 @@ func (r *TopologyRun) NativeLaneEnv() *Env {
 	return r.Env.Clone().With(EnvProxiedNative, "1")
 }
 
-// StartTopology builds one shape: its root, its environment, its upstream if it
-// has one, and the `gc init` that brings the city up. It registers the cleanup
-// that proves nothing survived.
-func StartTopology(t *testing.T, base *Env, topo BeadsTopology, bdPath, doltPath string) *TopologyRun {
+// topologyRunEnv is the environment one topology shape runs under: TopologyEnv
+// on the tool-home wrapper (WithWrappedBD), with the shape's own variables.
+//
+// Every shape is a single-store city, and the matrix's rig add recovers a
+// proved lost backend port only from the dolt logs the wrapper prints after a
+// failed bd init (RigAddRecovery): gc rig add removes the rig's new .beads on
+// the way out, and a real bd prints nothing. A shape that runs a split city
+// needs the real bd (WithRealBD), which gives that recovery up.
+func topologyRunEnv(t *testing.T, base *Env, root string, topo BeadsTopology, bdPath, doltPath string) *Env {
 	t.Helper()
-	root := TempDir(t)
-	env := TopologyEnv(t, base, root, bdPath, doltPath)
+	env := TopologyEnv(t, base, root, bdPath, doltPath).WithWrappedBD()
 	for k, v := range topo.Env {
 		env.With(k, v)
 	}
-
 	if topo.LegacyInit {
 		// The whole shape, not just the legacy init: every scope this shape
 		// creates goes through gc's bd pack against a gc-managed server, and
 		// `gc rig add` runs under the binary being tested. See LegacyInitEnv.
 		env = LegacyInitEnv(env)
 	}
+	return env
+}
+
+// StartTopology builds one shape: its root, its environment, its upstream if it
+// has one, and the `gc init` that brings the city up. It registers the cleanup
+// that proves nothing survived.
+func StartTopology(t *testing.T, base *Env, topo BeadsTopology, bdPath, doltPath string) *TopologyRun {
+	t.Helper()
+	root := TempDir(t)
+	env := topologyRunEnv(t, base, root, topo, bdPath, doltPath)
 
 	run := &TopologyRun{Topology: topo, Env: env, Root: root}
 	if topo.LegacyInit {
@@ -891,7 +941,9 @@ func (r *TopologyRun) initCity(t *testing.T) {
 	if legacy := r.LegacyGCPath; legacy != "" {
 		out, err = r.runBinary(legacy, "", args...)
 	} else {
-		out, err = RunGC(r.Env, "", args...)
+		// Every shape is a single-store city (topologyRunEnv); the gc under
+		// test would otherwise write a born-split one.
+		out, err = RunGC(r.Env, "", append([]string{args[0], "--storage=single"}, args[1:]...)...)
 	}
 	if err != nil {
 		t.Fatalf("gc init for %s: %v\n%s", r.Topology.Name, err, out)

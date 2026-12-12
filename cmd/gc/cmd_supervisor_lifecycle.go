@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -31,6 +32,7 @@ import (
 	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/searchpath"
 	"github.com/gastownhall/gascity/internal/supervisor"
+	"github.com/gastownhall/gascity/internal/tailfile"
 	"github.com/spf13/cobra"
 )
 
@@ -155,9 +157,9 @@ var (
 	supervisorProcReadDir                               = os.ReadDir
 	supervisorProcReadFile                              = os.ReadFile
 	supervisorParentPID                                 = pidutil.ParentPID
-	supervisorGetpgid                                   = syscall.Getpgid
-	supervisorGetpgrp                                   = syscall.Getpgrp
-	supervisorKill                                      = syscall.Kill
+	supervisorGetpgid                                   = platformGetpgid
+	supervisorGetpgrp                                   = platformGetpgrp
+	supervisorKill                                      = platformKill
 	supervisorProcessGroupPollPeriod                    = 20 * time.Millisecond
 	supervisorRuntimeGOOS                               = goruntime.GOOS
 	supervisorWorkspaceServiceCleanupWarnings io.Writer = os.Stderr
@@ -629,8 +631,33 @@ func doSupervisorRun(stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc supervisor run: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	warnSupervisorIsInit(stderr)
 	defaultSupervisorBeadsActor()
 	return runSupervisorFunc(stdout, stderr)
+}
+
+// supervisorGetpid is os.Getpid; tests replace it to exercise the PID 1
+// warning without running as init.
+var supervisorGetpid = os.Getpid
+
+// supervisorInitWarning is the line warnSupervisorIsInit writes.
+const supervisorInitWarning = "gc supervisor run: warning: running as PID 1. " +
+	"gc does not reap orphaned child processes, so bd and dolt processes whose parent exits " +
+	"stay as zombies until the process limit stops gc from forking. " +
+	"Run gc under an init that reaps them, such as `tini -- gc supervisor run` or `docker run --init`."
+
+// warnSupervisorIsInit writes supervisorInitWarning when this process is
+// PID 1, as when `gc supervisor run` is a container's entrypoint with no
+// init. Orphans reparent to PID 1, and gc never waits on processes it did
+// not start, so each one stays a zombie and holds a PID until the cgroup or
+// ulimit cap is reached (#4308). contrib/k8s/Dockerfile.controller runs gc
+// under tini for this reason; the warning makes a hand-built image that
+// skips the init visible at startup instead of hours later.
+func warnSupervisorIsInit(stderr io.Writer) {
+	if supervisorGetpid() != 1 {
+		return
+	}
+	fmt.Fprintln(stderr, supervisorInitWarning) //nolint:errcheck // best-effort stderr
 }
 
 // defaultSupervisorBeadsActor sets BEADS_ACTOR=controller in this
@@ -723,6 +750,9 @@ func startBareSupervisor(stdout, stderr io.Writer, jsonOut, joinRunning bool) in
 		if handled, code := startSupervisorViaInstalledLaunchd(supervisorStartLaunchdPlistPath(), gcPath, stdout, stderr, jsonOut); handled {
 			return code
 		}
+	}
+	if refuseForkedSupervisorTmuxSocketDirMove(supervisorRuntimeGOOS, stderr) {
+		return 1
 	}
 
 	logPath := supervisorLogPath()
@@ -943,6 +973,11 @@ func supervisorLogTail(path string, n int) string {
 // runtime (ga-s434i0) — a bare `gc supervisor run` with no session of its own
 // then becomes a kill target the next time that session bead pre-starts.
 //
+// Nor may it inherit the pane's demand-spawn keys
+// (processenv.DemandSpawnEnvKeys): they describe that pane's spawn, and a
+// supervisor carrying them starts a tmux server that holds them for every
+// session it later starts.
+//
 // With GC_SUPERVISOR_OMIT_PROVIDER_CREDS=1 in the parent environment the
 // child also drops every provider-credential variable, the same opt-out the
 // launchd plist and systemd unit honor (#6966).
@@ -965,7 +1000,7 @@ func supervisorForkEnv(parent []string) []string {
 		if strings.HasPrefix(kv, "GC_SESSION_ID=") || strings.HasPrefix(kv, hookDeadlineEnv+"=") {
 			continue
 		}
-		if key, _, ok := strings.Cut(kv, "="); ok && omitProviderCreds && isProviderCredentialEnv(key) {
+		if key, _, ok := strings.Cut(kv, "="); ok && (processenv.IsDemandSpawnEnv(key) || (omitProviderCreds && isProviderCredentialEnv(key))) {
 			continue
 		}
 		if strings.HasPrefix(kv, supervisorPreserveSessionsOnSignalEnv+"=") {
@@ -1116,16 +1151,31 @@ func ensureSupervisorRunning(stdout, stderr io.Writer) int {
 		return 1
 	}
 	if msg, blocked := platformSupervisorHomeOverrideError(); blocked {
+		// The override only blocks installing or starting a platform unit;
+		// a supervisor that is already running needs neither.
+		if supervisorAliveHook() != 0 {
+			return 0
+		}
 		if !supervisorIsolatedHome() {
 			fmt.Fprintf(stderr, "gc supervisor start: %s\n", msg) //nolint:errcheck // best-effort stderr
 			return 1
 		}
 		// An isolated run gets a bare supervisor: a platform unit would
 		// run under the real HOME, not the one this run isolates.
+		return startBareSupervisor(stdout, stderr, false, true)
+	}
+	// Where there is no service manager to install into, go straight to the
+	// supported lifecycle rather than attempting an install whose only
+	// possible outcome is the unsupported error. This keeps the same order the
+	// install path uses: an already-running supervisor satisfies the request,
+	// and only its absence is worth starting one for. Starting unconditionally
+	// would report "supervisor already running" as a failure of a call whose
+	// contract is merely that a supervisor is running when it returns.
+	if !supervisorServiceManagerAvailable() {
 		if supervisorAliveHook() != 0 {
 			return 0
 		}
-		return startBareSupervisor(stdout, stderr, false, true)
+		return doSupervisorStart(stdout, stderr)
 	}
 	// Always regenerate the service file so upgrades pick up template
 	// changes (e.g. PATH captured from the user's shell).
@@ -1368,6 +1418,10 @@ func waitForSupervisorReady(stderr io.Writer) int {
 // never been registered. It reports command failures only; confirming
 // the service actually went away is verifySupervisorServiceStopped's
 // job, because launchd drops the job only once the process has exited.
+// unloadSupervisorService stops the platform service. On a platform with no
+// service manager it has nothing to stop and says so by returning nil: the
+// supervisor there is a plain process the control endpoint already stopped,
+// and reporting an error would turn the supported lifecycle into a failure.
 func unloadSupervisorService() error {
 	var errs []error
 	switch goruntime.GOOS {
@@ -1549,16 +1603,10 @@ func doSupervisorLogs(numLines int, follow bool, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, supervisorLogsTeeDisabledWarning(goruntime.GOOS, logPath, numLines, follow)) //nolint:errcheck // best-effort stderr
 	}
 
-	args := []string{"-n", fmt.Sprintf("%d", numLines)}
-	if follow {
-		args = append(args, "-f")
-	}
-	args = append(args, logPath)
-
-	cmd := exec.Command("tail", args...)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
+	err := tailfile.Tail(context.Background(), logPath, numLines, follow, stdout, func() {
+		fmt.Fprintf(stderr, "gc supervisor logs: %s: file truncated\n", logPath) //nolint:errcheck // best-effort stderr
+	})
+	if err != nil {
 		fmt.Fprintf(stderr, "gc supervisor logs: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -1610,16 +1658,7 @@ func doSupervisorInstall(stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc supervisor install: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-
-	switch goruntime.GOOS {
-	case "darwin":
-		return installSupervisorLaunchd(data, stdout, stderr)
-	case "linux":
-		return installSupervisorSystemd(data, stdout, stderr)
-	default:
-		fmt.Fprintf(stderr, "gc supervisor install: not supported on %s\n", goruntime.GOOS) //nolint:errcheck // best-effort stderr
-		return 1
-	}
+	return installSupervisorService(goruntime.GOOS, data, stdout, stderr)
 }
 
 func newSupervisorUninstallCmd(stdout, stderr io.Writer) *cobra.Command {
@@ -1641,6 +1680,13 @@ preserved sessions, then retry uninstall.`,
 	}
 }
 
+// supervisorUninstallHomeGuard is the HOME-override check doSupervisorUninstall
+// applies. It is a var so a test that must reach the uninstall under a
+// throwaway HOME can stand it down: service unit paths derive only from $HOME,
+// so pinning the real HOME there would let the test remove the operator's real
+// unit.
+var supervisorUninstallHomeGuard = platformSupervisorHomeOverrideError
+
 func doSupervisorUninstall(stdout, stderr io.Writer) int {
 	delegation, delegated, derr := supervisorSystemdDelegation()
 	if derr != nil {
@@ -1652,6 +1698,13 @@ func doSupervisorUninstall(stdout, stderr io.Writer) int {
 		// unit after delegating), so warn rather than refuse: only
 		// gc-owned service files are touched, never the delegated unit.
 		fmt.Fprintf(stderr, "gc supervisor uninstall: warning: %s is set (delegated to unit %q); uninstall removes only gc's own service files and does not touch the delegated unit\n", supervisorSystemdUnitEnv, delegation.Unit) //nolint:errcheck // best-effort stderr
+	}
+	// Under an overridden HOME the unit paths resolve somewhere the service
+	// manager never looks, so uninstall would find nothing, report success, and
+	// leave the real unit installed. Refuse, as install and start do.
+	if msg, blocked := supervisorUninstallHomeGuard(); blocked {
+		fmt.Fprintf(stderr, "gc supervisor uninstall: %s\n", msg) //nolint:errcheck // best-effort stderr
+		return 1
 	}
 	data, err := buildSupervisorServiceData()
 	if err != nil {
@@ -1665,7 +1718,7 @@ func doSupervisorUninstall(stdout, stderr io.Writer) int {
 	case "linux":
 		return uninstallSupervisorSystemd(data, stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "gc supervisor uninstall: not supported on %s\n", goruntime.GOOS) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "gc supervisor uninstall: %v\n", newSupervisorServiceManagerUnsupportedError("gc supervisor uninstall")) //nolint:errcheck // best-effort stderr
 		return 1
 	}
 }
@@ -1714,6 +1767,10 @@ func buildSupervisorServiceData() (*supervisorServiceData, error) {
 	if supervisor.UsesIsolatedGCHomeOverride() {
 		xdgRuntimeDir = ""
 	}
+	extraEnv, err := withRecordedTmuxTmpdir(supervisorServiceExtraEnv())
+	if err != nil {
+		return nil, err
+	}
 	return &supervisorServiceData{
 		GCPath:            gcPath,
 		LogPath:           supervisorLogPath(),
@@ -1722,7 +1779,7 @@ func buildSupervisorServiceData() (*supervisorServiceData, error) {
 		LaunchdLabel:      supervisorLaunchdLabel(),
 		SafeName:          sanitizeServiceName(filepath.Base(home)),
 		Path:              searchpath.ExpandPath(homeDir, goruntime.GOOS, os.Getenv("PATH")),
-		ExtraEnv:          supervisorServiceExtraEnv(),
+		ExtraEnv:          extraEnv,
 		PortInUseExitCode: supervisorExitCodePortInUse,
 	}, nil
 }
@@ -1798,6 +1855,11 @@ var supervisorServiceEnvNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // passthroughEnv (cmd_start.go) to decide which non-GC_-prefixed vars reach
 // every spawned agent session — one list, not two that have to be kept in
 // sync by hand.
+//
+// GC_BD_VERSION_GUARD (bdVersionGuardEnv) is here because the supervisor's
+// bd range check (supervisorCheckBDRange) reads the override from its own
+// environment: `GC_BD_VERSION_GUARD=warn gc start` must reach the service
+// file, and units written by gc 1.5.2 carry it already.
 var supervisorServiceEnvKeys = map[string]bool{
 	// beads' pooled per-I/O deadline overrides (#1861 rationale, like the
 	// GC_DOLT_* keys). The supervisor's in-process store opens honor ONLY the
@@ -1818,6 +1880,7 @@ var supervisorServiceEnvKeys = map[string]bool{
 	"CLAUDE_CODE_OAUTH_TOKEN":                  true,
 	"CLAUDE_CODE_SUBAGENT_MODEL":               true,
 	"CLAUDE_CONFIG_DIR":                        true,
+	bdVersionGuardEnv:                          true,
 	"GC_DOLT_LOGLEVEL":                         true,
 	"GC_DOLT_PASSWORD":                         true,
 	"GC_DOLT_USER":                             true,
@@ -1830,6 +1893,7 @@ var supervisorServiceEnvKeys = map[string]bool{
 	"LC_CTYPE":                                 true,
 	"LOGNAME":                                  true,
 	"SHELL":                                    true,
+	"TMUX_TMPDIR":                              true,
 	"USER":                                     true,
 	"XDG_CONFIG_HOME":                          true,
 	"XDG_STATE_HOME":                           true,
@@ -2263,12 +2327,19 @@ type plistValue struct {
 }
 
 func launchdSupervisorHome(data []byte) (string, bool) {
+	gcHome, ok := launchdPlistEnvValue(data, "GC_HOME")
+	if !ok || gcHome == "" {
+		return "", false
+	}
+	return filepath.Clean(gcHome), true
+}
+
+// launchdPlistEnvValue is the value the plist data holds sets key to in its
+// EnvironmentVariables, and whether it sets key there.
+func launchdPlistEnvValue(data []byte, key string) (string, bool) {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	for {
 		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			return "", false
-		}
 		if err != nil {
 			return "", false
 		}
@@ -2280,15 +2351,8 @@ func launchdSupervisorHome(data []byte) (string, bool) {
 		if err != nil {
 			return "", false
 		}
-		env, ok := root["EnvironmentVariables"]
-		if !ok || env.dict == nil {
-			return "", false
-		}
-		gcHome, ok := env.dict["GC_HOME"]
-		if !ok || gcHome.text == "" {
-			return "", false
-		}
-		return filepath.Clean(gcHome.text), true
+		value, ok := root["EnvironmentVariables"].dict[key]
+		return value.text, ok
 	}
 }
 
@@ -2362,17 +2426,28 @@ func skipXMLElement(dec *xml.Decoder) error {
 }
 
 func systemdSupervisorHome(data []byte) (string, bool) {
+	gcHome, ok := systemdUnitEnvValue(data, "GC_HOME")
+	if !ok {
+		return "", false
+	}
+	return filepath.Clean(gcHome), true
+}
+
+// systemdUnitEnvValue is the value the first Environment= line of the unit
+// data holds sets key to, unquoted as gc writes it (systemdEnv), and whether
+// a line sets key.
+func systemdUnitEnvValue(data []byte, key string) (string, bool) {
+	prefix := "Environment=" + key + "="
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "Environment=GC_HOME=") {
+		value, ok := strings.CutPrefix(strings.TrimSpace(scanner.Text()), prefix)
+		if !ok {
 			continue
 		}
-		value := strings.TrimPrefix(line, "Environment=GC_HOME=")
 		if unquoted, err := strconv.Unquote(value); err == nil {
-			return filepath.Clean(unquoted), true
+			return unquoted, true
 		}
-		return filepath.Clean(value), true
+		return value, true
 	}
 	return "", false
 }

@@ -38,10 +38,7 @@ files, and verifying the result.
   swapping; budget at least **2× the current `.dolt/` size** in free space
   on the same filesystem.
 - **Final Dolt 2.6.0 or newer.** This matches the floor enforced by Gas
-  City's managed Dolt tooling. Releases before 1.86.2 also have the upstream
-  GC/writer deadlock fixed in dolthub/dolt commit `ccf7bde206`, which can hang
-  `dolt_backup sync` under heavy write load. Check with
-  `dolt version`.
+  City's managed Dolt tooling. Check with `dolt version`.
 - **Always pass `--archive-level=0` to `dolt gc`.** Dolt 2.3.3 through 2.5.1
   default to a SimpleArchive that duplicates its zstd dictionaries once an
   archive holds more than 256 of them, and each duplicate pins about 137 KB of
@@ -106,8 +103,9 @@ the underlying reason (see **Compact Quarantine Reasons** below) before
 reclaiming. Like the offline `dolt gc --archive-level=0` procedure above,
 it writes classic table files. Unlike that procedure,
 `--gc-only` runs against the live managed server and does not require stopping
-the city — though quiescing writers still makes the GC faster and more
-thorough.
+the city, but it skips any database with a connected session (see the live-session
+gate in `gc dolt compact --help`), so quiesce writers first; `--force` overrides
+the skip.
 
 ### A full GC canceled at the read timeout
 
@@ -139,10 +137,10 @@ every retry hits the same ceiling until the ceiling moves; when it said the
 timeout did not end the GC, the marker still retries, but moving
 `read_timeout_millis` is not the remedy. `--gc-only` writes no marker, so rerun
 it after raising the ceiling. Raise the value in `city.toml` past the longest GC
-you have seen; the GC's run time in the compactor's line is the floor. Releases
-through v1.4.2 ship `15000`, the value in the example above; v1.5.0 and later
-default to `120000`, so `120000` is the right first value for a city still on
-`15000`. A city already at `120000` needs a larger number.
+you have seen; the GC's run time in the compactor's line is the floor. The
+default is `120000`; a city created by an older release can still carry
+`15000`, the value in the example above, so `120000` is the right first value
+for such a city. A city already at `120000` needs a larger number.
 
 ```toml
 [dolt]
@@ -256,19 +254,41 @@ Markers left by runs from before this guard existed:
   reports the database as diverged until you reconcile it. Either re-clone
   from the remote, or push the flattened history during an announced window
   (see below).
-- **`compact-pending-push/<database>`**: the marker is held untouched, and
-  nothing is force-pushed. Compact reports it on stderr, emits a
+- **`compact-pending-push/<database>`**: when the marker's remote is still
+  configured, the marker is held untouched, and
+  nothing is force-pushed. (A marker whose remote was removed is reported as
+  unsatisfiable instead; see below.) Compact reports it on stderr, emits a
   `dolt.compact.quarantine` event of type `compact-pending-push-held`, and
   mails the compactor alert recipient (`GC_DOLT_COMPACT_ALERT_TO`, default
   `mayor`). Reminders follow the same cadence as quarantine alerts. Reconcile
   it the same way as a pending-GC marker.
 
+A `compact-pending-push` marker whose remote has since been removed can never
+be retried, whether or not the database still has other remotes. Compact stops
+treating it as a stale-marker or held alert and reports it once, as a `dolt.compact.quarantine` event of type
+`compact-pending-push-unsatisfiable` plus one mail. The event repeats every
+run; the mail does not. The marker is left untouched and the database stays
+blocked. Restore the remote, or clear the marker after you reconcile the
+database by hand.
+
 > **Warning:** re-cloning from the remote discards every commit made to the
 > local database since the flatten. Those writes exist only locally. Before
-> you re-clone, take a copy of `.dolt`. Then export the local changes with
+> you re-clone, take a copy of `.dolt`, and keep that copy
+> outside the Dolt data directory: the managed server treats every directory
+> under it as a database, so a stray damaged copy crash-loops the server.
+> Then export the local changes with
 > `dolt diff <flatten-commit> HEAD`, where `<flatten-commit>` is the latest
 > `compaction: flatten history` commit, and re-apply them after the re-clone.
 > The `compacted_from_head` commit itself is gone after the full GC.
+
+A re-cloned database lacks bd's clone-local tables. `gc start` does not
+migrate an existing database; it prints a `bd schema:` notice naming the
+command to run. With the server running, run `gc bd migrate schema` (until you
+do, `gc bd list` reports `table not found: leases`). bd refuses to migrate a
+remote-backed database on its own; if it does, ask whoever owns the remote
+which clone migrates. The
+[journal corruption runbook](https://github.com/gastownhall/gascity/blob/main/examples/bd/dolt/docs/journal-corruption-recovery.md)
+covers the full sequence.
 
 To flatten a database that has a remote, first announce a compaction window to
 every clone of that history. Then run:
@@ -356,7 +376,7 @@ connects.
 
 | How a city reaches the database | What its compactor does |
 |---|---|
-| Its own bd-owned proxied store (the default for cities created by Gas City 1.5 and later) | Nothing: `gc dolt compact` prints `dolt lifecycle is owned by bd for proxied scopes; nothing to do` |
+| Its own bd-owned proxied store (the default for new cities) | Nothing: `gc dolt compact` prints `dolt lifecycle is owned by bd for proxied scopes; nothing to do` |
 | Its own Gas City–managed server, written only by this city | Flattens commits after the watermark, then runs a full GC |
 | Its own managed server or a loopback external endpoint, and other cities write to the same database (shared host, SSH tunnel, port forward) | Flattens **every** city's commits after the watermark into one commit |
 | An external endpoint on a non-loopback host (a remote or cloud-hosted Dolt server) | Nothing: no flatten, no GC, no watermark |
@@ -456,7 +476,7 @@ squash with a generational GC only, which reclaims little or no disk space.
    - **That city's bd-owned proxied store**: start nothing. bd starts the
      proxy and its Dolt server on the first `gc bd` command in step 4. Do not
      run `gc dolt start`, which only prints the proxied no-op line, or
-     `bd dolt start`, which bd 1.3.1 and later refuse in proxied mode.
+     `bd dolt start`, which bd refuses in proxied mode.
    - **A server no city manages** (a shared host or a cloud-hosted Dolt
      server): `gc stop` did not stop it. If it is down, start it with whatever
      runs it. Do not run `gc dolt start`; it does not start that server.
@@ -544,7 +564,8 @@ If GC finishes but the size barely moves, the chunks are nearly all live
 
 `gc dolt compact` writes exact reason strings into
 `.gc/runtime/packs/dolt/compact-quarantine/<database>` when it detects
-possible writer interference before full GC. Operator dashboards and runbooks
+possible writer interference before full GC, or when a database it rewrote
+stops being served. Operator dashboards and runbooks
 should treat these strings as the current vocabulary:
 
 | Reason | Meaning |
@@ -562,6 +583,7 @@ should treat these strings as the current vocabulary:
 | `post-flatten value hash probe returned empty value` | The database hash query returned an empty value after flatten. |
 | `post-flatten value hash changed with row-count increase` | The database hash changed after at least one stable-table row-count gain. *(auto-clearable — see below)* |
 | `post-flatten value hash changed without row-count increase` | The database hash changed without a row-count gain. *(auto-clearable — see below)* |
+| `live database unavailable after compaction` | After a flatten or GC, the database's data-dir entry was gone or the server no longer served it with a resolvable HEAD. *(never auto-cleared — see below)* |
 
 Four of these reasons are known writer-race false positives and are
 **auto-clearable**. On its next scheduled run, `gc dolt compact`'s flatten
@@ -574,11 +596,33 @@ full GC in the same cycle. Any probe failure, deleted or modified row, drift
 outside the proved set, or any other reason keeps the marker and blocks GC.
 You do not need to clear these by hand — check the compactor log first.
 
+When flatten verify sees a concurrent writer (HEAD moved across the flatten
+window), those table-hash reasons are not written. Compact defers full GC to
+the next run instead. That includes a busy database that both appends rows
+(row-count gain plus hash drift on one table) and updates rows (same-count
+hash drift on another) during the window, provided `DOLT_DIFF` proves the
+same-count tables only gained rows relative to the preflight commit. Mixed
+append-plus-update without a proven writer, or with a same-count table whose
+diff shows modified or deleted rows, still quarantines.
+
 Quarantine markers also carry structured evidence. New markers include the
-database name, the preflight/flatten/post-verify HEADs, preflight and
-postflight database value hashes when available, `integrity_table_drift` for
-table-level row/hash mismatches, `database_value_hash_drift` for aggregate hash
-drift, and `decision=preserve_marker_manual_review_required`.
+database name, the preflight/flatten/post-verify HEADs, the
+`flatten_preflight_ref` evidence branch (`__gc_compact_preflight_<database>`),
+preflight and postflight database value hashes when available,
+`integrity_table_drift` for table-level row/hash mismatches,
+`database_value_hash_drift` for aggregate hash drift, and
+`decision=preserve_marker_manual_review_required`.
+
+Flatten rewrites history: the preflight commit is no longer on HEAD, and
+managed auto-GC can collect it before anyone reviews the marker. Compact pins
+that commit to `flatten_preflight_ref` **before** the reset and keeps the
+branch if it quarantines. Use the branch, not the raw hash, for
+`DOLT_DIFF_STAT` / `DOLT_DIFF`. If the marker has no `flatten_preflight_ref`
+and the recorded preflight hash is not resolvable (`target commit not found`),
+row preservation cannot be proven — **leave the marker in place**. The
+race-class auto-clear proves preservation from the same branch, and compact
+drops the branch itself once preservation is proven (auto-clear, or the next
+flatten whose integrity check passes), so full GC can reclaim the old history.
 
 Alert-cadence bookkeeping is deliberately separate from that evidence. The
 compactor stores `seen_count`, `notify_count`, and last-notified fields under
@@ -586,6 +630,30 @@ compactor stores `seen_count`, `notify_count`, and last-notified fields under
 checks must not rewrite the quarantine marker. The sidecar is operational
 state, not integrity evidence. A changed reason or a replacement marker alerts
 immediately, while an unchanged marker follows the bounded reminder cadence.
+
+A `live database unavailable after compaction` marker means the rewrite may
+have left the server without the database. It records `live_gate_steps` (the
+rewrites that ran), `live_gate_failed_step`, `live_gate_failure`,
+`live_gate_probe_failure` (the server's answer to the served-HEAD probe),
+`live_gate_data_dir_entry` with its `_before` and `_after` states, and
+`live_gate_pre_compaction_head`. Compact writes no new pending-GC marker for
+that database (a pending-GC retry keeps the marker it retried) and ends the
+run with exit 1 without touching another database; its last line lists the
+selected databases it did not reach. To recover:
+
+1. If `<data_dir>/<database>/.dolt` is gone, restore the database from the
+   safety backup. If it is still on disk, restart the server
+   (`gc dolt restart`) instead: a restore from backup discards every write
+   since that backup.
+2. Verify the HEAD resolves, with
+   `gc dolt sql -q "USE <database>; SELECT HASHOF('HEAD')"`, and that bead
+   data is healthy, with `gc bd list --rig <rig> --limit 1`. Compare the HEAD
+   with `live_gate_pre_compaction_head` to tell whether the flatten landed.
+3. Remove the quarantine marker, and any pending-GC or pending-push marker
+   under `.gc/runtime/packs/dolt/` that predates the restore.
+4. Preview the next run with
+   `gc dolt compact --dry-run --only-db <database>` before letting scheduled
+   compaction touch it again.
 
 Safe marker-clear procedure:
 
@@ -597,8 +665,10 @@ Safe marker-clear procedure:
    `bd list --limit 1` in that rig or `gc bd list --rig <rig> --limit 1`.
 4. Read the marker and retain it if the HEAD/hash/table evidence is incomplete
    or points at row loss. For table drift, compare the recorded HEADs with
-   `DOLT_DIFF` / `DOLT_DIFF_STAT`; only clear when the diff proves preflight
-   rows are still reachable and no unexpected table disappeared.
+   `DOLT_DIFF` / `DOLT_DIFF_STAT` against `flatten_preflight_ref` (fall back
+   to `flatten_preflight_head` only if that commit is still resolvable); only
+   clear when the diff proves preflight rows are still reachable and no
+   unexpected table disappeared.
 5. When the evidence proves no data loss, remove only that database's marker:
    `rm .gc/runtime/packs/dolt/compact-quarantine/<database>`.
 6. Retry reclaim with `gc dolt compact --gc-only --only-db <database>`. If the
@@ -611,6 +681,10 @@ path also refuses, except for the four auto-clearable reasons above, which it
 may clear on its own after proving content preservation. The refusal output
 repeats the marker path, reason, key evidence fields, and the clear/retry
 command so operators have the next action without opening this runbook first.
+
+Separately, `gc dolt compact` skips `CALL DOLT_GC` on a database that has live
+sessions connected, or whose session probe fails. The log names the database and
+the next run retries; `--force` runs the GC anyway.
 
 ## When to Escalate
 

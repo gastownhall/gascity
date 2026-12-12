@@ -18,6 +18,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -27,6 +28,7 @@ import (
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/agent"
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/convergence"
@@ -162,6 +164,17 @@ type TemplateParams struct {
 	// (templateParamsForSession). Nil for ACP templates and providers
 	// without ACP support.
 	ACPLaunch *TemplateACPLaunch
+	// ProgramStatusArm is the OSC 7501 capture arm for the template's
+	// resolved transport (config.ProgramStatusLaunchFor): the provider's
+	// declaration, armed by the leaf only under its live switch. It stays out of Hints:
+	// templateParamsToConfig applies it, with ProgramStatusEnv, only to a
+	// launch whose transport is not ACP, so a session kept on its ACP launch
+	// (templateParamsForSession) starts disarmed.
+	ProgramStatusArm runtime.ProgramStatusArm
+	// ProgramStatusEnv is the declared provider's forced session env that goes
+	// with ProgramStatusArm, already expanded. It stays out of Env, so an ACP
+	// launch keeps the value Env resolved for any key it names.
+	ProgramStatusEnv map[string]string
 }
 
 // TemplateACPLaunch is the ACP launch command and session/new MCP server set
@@ -317,7 +330,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		}
 	}
 	if sessionBeadID == "" && p.beadStore != nil {
-		if all, err := session.ExactMetadataSessionCandidates(p.beadStore, false, map[string]string{"session_name": sessName}); err == nil {
+		if all, err := session.ExactMetadataSessionCandidates(beads.SessionStore{Store: p.beadStore}, false, map[string]string{"session_name": sessName}); err == nil {
 			for _, b := range all {
 				if !session.IsSessionBeadOrRepairable(b) || b.Status == "closed" {
 					continue
@@ -374,18 +387,81 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		agentEnv["GC_BIN"] = exe
 	}
-	sessionBackendEnv, err := sessionBackendEnvWithError(p.cityPath, rigRoot, p.rigs)
+	storeScopeRoot := agentScopeRoot(cfgAgent, p.cityPath, p.rigs)
+	sessionRigRoot := rigRoot
+	// Any session that can land in a pod needs the store identity pods verify.
+	podSession := sessionProviderUsesK8sPods(effectiveSessionProvider(cfgAgent.Session, p.sessionProvider)) ||
+		(strings.TrimSpace(cfgAgent.Session) == "" && sessionProviderUsesK8sPods(strings.TrimSpace(os.Getenv("GC_SESSION"))))
+	if podSession {
+		if samePath(storeScopeRoot, p.cityPath) {
+			sessionRigRoot = ""
+		} else {
+			sessionRigRoot = storeScopeRoot
+		}
+	}
+	sessionBackendEnv, err := sessionBackendEnvWithError(p.cityPath, sessionRigRoot, p.rigs)
 	if err != nil {
 		return TemplateParams{}, fmt.Errorf("agent %q: building session backend env: %w", qualifiedName, err)
 	}
 	for key, value := range sessionBackendEnv {
 		agentEnv[key] = value
 	}
+	if podSession {
+		storeIdentityEnv, err := k8sSessionStoreIdentityEnv(p.cityPath, storeScopeRoot, p.city, sessionBackendEnv)
+		if err != nil {
+			return TemplateParams{}, fmt.Errorf("agent %q: resolving Kubernetes store identity: %w", qualifiedName, err)
+		}
+		for key, value := range storeIdentityEnv {
+			agentEnv[key] = value
+		}
+
+		cityBackendEnv := sessionBackendEnv
+		if !samePath(storeScopeRoot, p.cityPath) {
+			cityBackendEnv, err = sessionBackendEnvWithError(p.cityPath, "", p.rigs)
+			if err != nil {
+				return TemplateParams{}, fmt.Errorf("agent %q: building City session backend env: %w", qualifiedName, err)
+			}
+		}
+		cityIdentityEnv, err := k8sSessionStoreIdentityEnv(p.cityPath, p.cityPath, p.city, cityBackendEnv)
+		if err != nil {
+			return TemplateParams{}, fmt.Errorf("agent %q: resolving Kubernetes City store identity: %w", qualifiedName, err)
+		}
+		for _, key := range []string{"GC_BEADS_PROJECT_ID", "GC_BEADS_PREFIX", "GC_DOLT_DATABASE", "GC_STORE_ROOT", "GC_STORE_SCOPE"} {
+			agentEnv["GC_K8S_CITY_"+strings.TrimPrefix(key, "GC_")] = cityIdentityEnv[key]
+		}
+		cityHost := strings.TrimSpace(cityBackendEnv["GC_DOLT_HOST"])
+		cityPort := strings.TrimSpace(cityBackendEnv["GC_DOLT_PORT"])
+		if cityHost == "" {
+			cityHost = strings.TrimSpace(cityBackendEnv["BEADS_DOLT_SERVER_HOST"])
+		}
+		if cityPort == "" {
+			cityPort = strings.TrimSpace(cityBackendEnv["BEADS_DOLT_SERVER_PORT"])
+		}
+		agentEnv["GC_K8S_CITY_DOLT_HOST"] = cityHost
+		agentEnv["GC_K8S_CITY_DOLT_PORT"] = cityPort
+		agentEnv["GC_K8S_CITY_DOLT_MANAGED_LOCAL"] = strings.TrimSpace(cityBackendEnv["GC_DOLT_MANAGED_LOCAL"])
+	}
 	if rigName != "" {
 		agentEnv["GC_RIG"] = rigName
 		agentEnv["GC_RIG_ROOT"] = rigRoot
 		agentEnv["BEADS_DIR"] = filepath.Join(rigRoot, ".beads")
 		agentEnv["GC_BEADS_SCOPE_ROOT"] = rigRoot
+	}
+	if podSession {
+		agentEnv["GC_BEADS_SCOPE_ROOT"] = storeScopeRoot
+		agentEnv["GC_STORE_ROOT"] = storeScopeRoot
+		agentEnv["BEADS_DIR"] = filepath.Join(storeScopeRoot, ".beads")
+	}
+	// An agent's own env BEADS_DIR replaces the generated value. Every bd gc
+	// routes to a store (gc bd, the stores gc opens) pins BEADS_DIR to that
+	// store; any other bd in the session inherits this value, including raw
+	// bd that gc runs or renders there unrouted (agent-script bd actions
+	// outside cross-store routing, prompt work-query placeholders rendered as
+	// raw bd). From bd 1.3.1 on, a BEADS_DIR that names no store leaves raw bd
+	// with no store; older bd falls back to the store it finds from its
+	// working directory.
+	if beadsDir, ok := cfgAgent.Env["BEADS_DIR"]; ok {
+		agentEnv["BEADS_DIR"] = processenv.ExpandSessionEnvValue(beadsDir)
 	}
 
 	// configDir is the directory agent config-relative paths (pre-start
@@ -415,8 +491,9 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	// context, so the default-branch probe — up to three git subprocesses when
 	// the rig records no default_branch — is only worth running when there is a
 	// prompt template to render.
+	promptTemplate := startupPromptTemplate(p.city, cfgAgent)
 	defaultBranch := ""
-	if cfgAgent.PromptTemplate != "" {
+	if promptTemplate != "" {
 		defaultBranch = p.defaultBranch(rigName, workDir)
 	}
 	topo := config.QueryTopology{}
@@ -440,7 +517,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	// on a city with configured rigs and asks no storage route. SlingQuery is
 	// not a discovery reader and keeps the raw topology.
 	promptTopo := promptQueryTopology(topo, cfgAgent, p.rigs)
-	prompt = renderPrompt(p.fs, p.cityPath, p.cityName, cfgAgent.PromptTemplate, PromptContext{
+	promptRes := renderPromptWithMeta(p.fs, p.cityPath, p.cityName, promptTemplate, PromptContext{
 		CityRoot:                p.cityPath,
 		AgentName:               qualifiedName,
 		TemplateName:            cfgAgent.Name,
@@ -462,6 +539,15 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		ConfigDir:               configDir,
 		Env:                     cfgAgent.Env,
 	}, p.sessionTemplate, p.stderr, packDirs, fragments, p.beadStore)
+	// A template that was read but failed to parse or execute comes back as
+	// its raw {{...}} text; shipping that as a live startup prompt is worse
+	// than not starting the agent. A template that cannot be read keeps the
+	// beacon-only fallback (the warning is already on stderr).
+	var readErr *promptTemplateReadError
+	if promptRes.Err != nil && !errors.As(promptRes.Err, &readErr) {
+		return TemplateParams{}, fmt.Errorf("rendering prompt_template %q: %w", promptTemplate, promptRes.Err)
+	}
+	prompt = promptRes.Text
 	hasHooks := config.AgentHasHooks(cfgAgent, p.workspace, resolved.Name, p.providers)
 	suppressStartupPrompt := suppressStartupPromptForAgent(cfgAgent)
 	// The prime instruction tells a non-hook agent to go fetch its context.
@@ -472,6 +558,10 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	includePrimeInstruction := !hasHooks && prompt == ""
 	beacon := runtime.FormatBeaconAt(p.cityName, qualifiedName, includePrimeInstruction, p.beaconTime)
 	prompt = composeStartupPrompt(beacon, prompt, suppressStartupPrompt)
+
+	// The session runtime as the skill/MCP materialization gates read it
+	// (steps 9b, 11b, 11c).
+	materializationRT := materializationRuntimeFor(p.city, p.cityName, p.cityPath, p.sessionProvider)
 
 	// Step 9b: Append the assigned-skills appendix when the agent
 	// has a vendor sink, hasn't opted out, AND the runtime actually
@@ -500,8 +590,8 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		if _, ok := materialize.VendorSink(provider); ok {
 			scopeRoot := agentScopeRoot(cfgAgent, p.cityPath, p.rigs)
 			canonWorkDir := canonicaliseFilePath(workDir, p.cityPath)
-			stage1Delivers := canStage1Materialize(p.sessionProvider, cfgAgent) && canonWorkDir == scopeRoot
-			stage2Delivers := isStage2EligibleSession(p.sessionProvider, cfgAgent)
+			stage1Delivers := canStage1Materialize(materializationRT, cfgAgent) && canonWorkDir == scopeRoot
+			stage2Delivers := isStage2EligibleSession(materializationRT, cfgAgent)
 			if stage1Delivers || stage2Delivers {
 				var agentCat materialize.AgentCatalog
 				if cfgAgent.SkillsDir != "" {
@@ -593,6 +683,14 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 			env[k] = v
 		}
 	}
+	// Step 10c: program status (OSC 7501). The arm is the provider's
+	// switch-independent declaration (empty for ACP or an undeclared
+	// provider), which the leaf arms only under its live switch, so a cached
+	// resolution follows a flip either way; the forced env is empty unless the
+	// switch is shadow or on. The arm and the forced env stay out of hints and env:
+	// templateParamsToConfig applies them to a launch whose transport is not
+	// ACP, so a session kept on its ACP launch starts disarmed with this env.
+	programStatusArm, programStatusEnv := config.ProgramStatusLaunchFor(p.city, resolved, sessionTransport)
 	// Managed agents are Gas City-owned recursive execution environments. Set
 	// the GC-only opt-out after configurable layers so child gc commands cannot
 	// re-enable product metrics; Beads telemetry remains independent.
@@ -653,7 +751,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	// Stage-2 ineligible runtimes (subprocess/acp/k8s/hybrid/...) get
 	// neither — the materializer cannot reach them, so spurious
 	// fingerprint drift would cause pointless drain-restart cycles.
-	if isStage2EligibleSession(p.sessionProvider, cfgAgent) {
+	if isStage2EligibleSession(materializationRT, cfgAgent) {
 		scopeRoot := agentScopeRoot(cfgAgent, p.cityPath, p.rigs)
 		canonWorkDir := canonicaliseFilePath(workDir, p.cityPath)
 		wsProvider := ""
@@ -746,8 +844,8 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		)
 	}
 	if mcpProjection.Provider != "" && len(mcpProjection.Servers) > 0 {
-		stage1Delivers := canStage1Materialize(p.sessionProvider, cfgAgent) && canonWorkDir == scopeRoot
-		stage2Delivers := isStage2EligibleSession(p.sessionProvider, cfgAgent) && canonWorkDir != scopeRoot
+		stage1Delivers := canStage1Materialize(materializationRT, cfgAgent) && canonWorkDir == scopeRoot
+		stage2Delivers := isStage2EligibleSession(materializationRT, cfgAgent) && canonWorkDir != scopeRoot
 		switch {
 		case stage1Delivers || stage2Delivers:
 			fpExtra = mergeMCPFingerprintEntry(fpExtra, mcpProjection)
@@ -792,6 +890,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		Lifecycle:              runtime.Lifecycle(resolved.Lifecycle),
 		ReadyPromptPrefix:      resolved.ReadyPromptPrefix,
 		ReadyDelayMs:           resolved.ReadyDelayMs,
+		NotReadyMarkers:        resolved.NotReadyMarkers,
 		ProcessNames:           resolved.ProcessNames,
 		EmitsPermissionWarning: resolved.EmitsPermissionWarning,
 		AcceptStartupDialogs:   acceptStartupDialogs,
@@ -830,6 +929,8 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		HookEnabled:      hasHooks,
 		MCPServers:       mcpServers,
 		ACPLaunch:        acpLaunch,
+		ProgramStatusArm: programStatusArm,
+		ProgramStatusEnv: expandEnvMap(programStatusEnv),
 	}
 	params.SessionOverride = cfgAgent.Session
 	params.EffectiveSessionProvider = effectiveSessionProvider(cfgAgent.Session, p.sessionProvider)
@@ -996,6 +1097,8 @@ func templateParamsToConfigWithDelivery(tp TemplateParams) (runtime.Config, prom
 	cfg.OperatorEnv = maps.Clone(tp.OperatorEnv)
 	if tp.IsACP {
 		cfg.MCPServers = tp.MCPServers
+	} else {
+		applyTemplateProgramStatus(&cfg, tp)
 	}
 	cfg.WorkDir = tp.WorkDir
 	cfg.FingerprintExtra = tp.FPExtra
@@ -1014,6 +1117,25 @@ func templateParamsToConfigWithDelivery(tp TemplateParams) (runtime.Config, prom
 	cfg.MouseOn = tp.Hints.MouseOn || templateParamsSessionOrigin(tp) == "manual"
 	applyT3BridgeRuntimeConfig(tp, cfg.Env)
 	return cfg, plan.Delivery, nil
+}
+
+// applyTemplateProgramStatus applies a template's OSC 7501 program status to a
+// launch whose transport is not ACP: the capture arm, and the forced env
+// written over the template env. resolveTemplate's managed pins (the
+// usage-metrics opt-out and the controller-only keys) stay the last writers.
+// The forced env never reaches OperatorEnv, so it stays off the launch
+// fingerprint.
+func applyTemplateProgramStatus(cfg *runtime.Config, tp TemplateParams) {
+	cfg.ProgramStatus = tp.ProgramStatusArm
+	if len(tp.ProgramStatusEnv) == 0 {
+		return
+	}
+	if cfg.Env == nil {
+		cfg.Env = make(map[string]string, len(tp.ProgramStatusEnv))
+	}
+	maps.Copy(cfg.Env, tp.ProgramStatusEnv)
+	cfg.Env[execenv.UsageMetricsDisableEnv] = execenv.UsageMetricsDisableValue
+	maps.Copy(cfg.Env, processenv.ControllerOnlyEnvOverlay())
 }
 
 // logOversizedPromptDelivery emits the one structured launch-log record
@@ -1046,3 +1168,9 @@ func prependStartupPromptToNudge(prompt, nudge string) string {
 }
 
 const startupPromptNudgeSeparator = "\n\n---\n\n"
+
+// sessionProviderUsesK8sPods reports whether a session provider can run sessions
+// in generated Kubernetes pods.
+func sessionProviderUsesK8sPods(provider string) bool {
+	return provider == "k8s" || provider == "hybrid"
+}

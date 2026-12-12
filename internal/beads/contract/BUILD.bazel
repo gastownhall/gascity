@@ -14,6 +14,7 @@ go_library(
         "mode.go",
         "preflight.go",
         "preflight_checker.go",
+        "provider_owned_server_windows.go",
         "remote_backends.go",
         "shared_server.go",
     ],
@@ -55,6 +56,7 @@ go_test(
         "mode_test.go",
         "preflight_bdcontext_skip_test.go",
         "preflight_checker_test.go",
+        "preflight_series_floor_test.go",
         "preflight_test.go",
         "remote_backends_test.go",
         "shared_server_test.go",
@@ -66,11 +68,16 @@ go_test(
     ) + [
         "//:go.mod",
         "//:repo_go_srcs",
+        "@com_github_steveyegge_beads//cmd/bd:migrate_dolt_mode_src",
     ],
     embed = [":contract"],
+    env = {
+        "GC_TEST_BEADS_MIGRATE_DOLT_MODE_SRC": "$(rootpath @com_github_steveyegge_beads//cmd/bd:migrate_dolt_mode_src)",
+    },
     deps = [
         "//internal/bazeltest",
         "//internal/fsys",
+        "//internal/platform/livefile",
         "//internal/testenv",
         "@com_github_steveyegge_beads//backend",
         "@in_gopkg_yaml_v3//:yaml_v3",

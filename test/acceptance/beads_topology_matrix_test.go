@@ -18,12 +18,21 @@
 package acceptance_test
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"net"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
+	"github.com/gastownhall/gascity/internal/fsys"
 	helpers "github.com/gastownhall/gascity/test/acceptance/helpers"
+	"github.com/go-sql-driver/mysql"
 )
 
 func TestBeadsInitTopologyMatrix(t *testing.T) {
@@ -46,6 +55,9 @@ func TestBeadsInitTopologyMatrix(t *testing.T) {
 			t.Run("init-shape", func(t *testing.T) {
 				helpers.AssertScopeShape(t, cityRoot, cityRoot, topo.City, topo.Name+" city")
 				helpers.AssertJournalState(t, cityRoot, "city", topo.City, topo.Name+" city")
+				if topo.Name == "M1-proxied-local" {
+					assertProjectIdentityConverged(t, run, cityRoot)
+				}
 			})
 		} else {
 			// A deferred shape has no store until `gc start` makes one, so
@@ -151,6 +163,116 @@ func TestBeadsInitTopologyMatrix(t *testing.T) {
 			assertStopRetiresTheScope(t, run, rigDir)
 		})
 	})
+}
+
+// assertProjectIdentityConverged proves the real provider-owned M1 init wrote
+// one project identity to the canonical file, bd metadata, and its live Dolt
+// database. The proxy root and generation come from the same contract gc uses.
+//
+// A proxy whose data port only bd can use (beads v1.4.0 on: the BDPROXY1
+// hello, beads#7885, proved by proxiedDataPortBdOnly) is one gc's reconcile
+// never dials (#9957): init leaves every identity layer to bd and reports
+// "database layer not reconciled". There the row holds that contract instead:
+// bd's metadata carries the id, a canonical file, if any, agrees with it, and
+// the database id, read through bd (`gc bd sql`) rather than a plain MySQL
+// session the port would not answer, is the same id.
+func assertProjectIdentityConverged(t *testing.T, run *helpers.TopologyRun, scopeRoot string) {
+	t.Helper()
+	env := run.Env
+	// ProviderRoot follows bd's process-environment contract. Match the
+	// environment that initialized this topology so host BEADS_* overrides
+	// cannot redirect the assertion to a different proxy root.
+	for _, key := range []string{
+		proxyendpoint.RootPathEnv,
+		proxyendpoint.DoltDataDirEnv,
+		proxyendpoint.SharedServerModeEnv,
+		proxyendpoint.SharedServerDirEnv,
+	} {
+		t.Setenv(key, env.Get(key))
+	}
+	if root, err := proxyendpoint.ProviderRoot(scopeRoot); err == nil && proxiedDataPortBdOnly(t, root, "M1 city") {
+		assertProjectIdentityLeftToBd(t, run, scopeRoot)
+		return
+	}
+	identityPath := contract.ProjectIdentityPath(scopeRoot)
+	if _, err := os.Stat(identityPath); err != nil {
+		t.Fatalf("canonical project identity file %s: %v", identityPath, err)
+	}
+	identityID, identityOK, err := contract.ReadProjectIdentity(fsys.OSFS{}, scopeRoot)
+	if err != nil || !identityOK {
+		t.Fatalf("read canonical project identity: present=%v err=%v", identityOK, err)
+	}
+	metadataID := readScopeProjectID(t, scopeRoot)
+	if metadataID == "" || metadataID != identityID {
+		t.Fatalf("project identity metadata=%q canonical=%q, want one non-empty id", metadataID, identityID)
+	}
+
+	databaseName := readScopeDoltDatabase(t, scopeRoot)
+	if databaseName == "" {
+		t.Fatal("provider-owned metadata has no Dolt database name")
+	}
+	root, err := proxyendpoint.ProviderRoot(scopeRoot)
+	if err != nil {
+		t.Fatalf("resolve M1 proxy root: %v", err)
+	}
+	endpoint := proxyendpoint.Inspect(root, proxyendpoint.DefaultProcessTable())
+	if !endpoint.Verdict.Live() {
+		t.Fatalf("M1 proxy endpoint %s is not live: %s (%v)", root, endpoint.Verdict, endpoint.Err)
+	}
+	dsnConfig := mysql.Config{
+		User:                 "root",
+		Net:                  "tcp",
+		Addr:                 net.JoinHostPort(proxyendpoint.Host, strconv.Itoa(endpoint.Record.Port)),
+		DBName:               databaseName,
+		AllowNativePasswords: true,
+		Timeout:              10 * time.Second,
+		ReadTimeout:          10 * time.Second,
+	}
+	dsn := dsnConfig.FormatDSN()
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatalf("open M1 Dolt identity reader: %v", err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var databaseID string
+	if err := db.QueryRowContext(ctx, "SELECT value FROM metadata WHERE `key` = '_project_id'").Scan(&databaseID); err != nil {
+		t.Fatalf("read M1 database project identity: %v", err)
+	}
+	if databaseID != identityID {
+		t.Fatalf("project identity database=%q metadata=%q canonical=%q, want all three to agree", databaseID, metadataID, identityID)
+	}
+}
+
+// assertProjectIdentityLeftToBd is assertProjectIdentityConverged's row for a
+// proxy only bd can use (see there).
+func assertProjectIdentityLeftToBd(t *testing.T, run *helpers.TopologyRun, scopeRoot string) {
+	t.Helper()
+	metadataID := readScopeProjectID(t, scopeRoot)
+	if metadataID == "" {
+		t.Fatal("bd's metadata.json carries no project id after a provider-owned M1 init")
+	}
+	identityID, identityOK, err := contract.ReadProjectIdentity(fsys.OSFS{}, scopeRoot)
+	if err != nil {
+		t.Fatalf("read canonical project identity: %v", err)
+	}
+	if identityOK && identityID != metadataID {
+		t.Fatalf("project identity canonical=%q metadata=%q, want them to agree when the file exists", identityID, metadataID)
+	}
+	out, err := run.City.GCStdout("bd", "sql", "--json", "SELECT value FROM metadata WHERE `key` = '_project_id'")
+	if err != nil {
+		t.Fatalf("gc bd sql (database project identity): %v\n%s", err, out)
+	}
+	var rows []map[string]any
+	start := strings.Index(out, "[")
+	if start < 0 || json.Unmarshal([]byte(out[start:]), &rows) != nil || len(rows) != 1 {
+		t.Fatalf("gc bd sql returned no single metadata row:\n%s", out)
+	}
+	if databaseID, _ := rows[0]["value"].(string); databaseID != metadataID {
+		t.Fatalf("project identity database=%q metadata=%q, want one id", databaseID, metadataID)
+	}
+	t.Logf("M1 city: identity left to bd behind a bd-only proxy port (canonical file present=%v); database and metadata agree on %q", identityOK, metadataID)
 }
 
 // runStorelessShape is the list a front door that creates no bead store can
@@ -293,15 +415,26 @@ func assertTopologyDoctor(t *testing.T, run *helpers.TopologyRun, allowedFailure
 // says less there: what that shape contributes is that turning the flag on
 // changes nothing off its own lane, which is a claim about the first assertion
 // and not about the second.
+//
+// A shape whose city proxy serves its data port to bd alone (a bd from beads
+// v1.4.0 on, proved by proxiedDataPortBdOnly from the record and the port) is
+// held to CityStoreNativeLaneBdOnly instead: the lane cannot serve that proxy,
+// and the pair is then BdStore twice, the flag-on one carrying the verdict.
 func assertTopologyNativeLane(t *testing.T, run *helpers.TopologyRun) {
 	t.Helper()
 	topo := run.Topology
 	lane := run.NativeLaneEnv()
 
+	want := *topo.CityStoreNativeLane
+	if topo.CityStoreNativeLaneBdOnly != nil &&
+		proxiedDataPortBdOnly(t, proxiedScopeProxyRoot(t, run.City.Dir), topo.Name+" city") {
+		want = *topo.CityStoreNativeLaneBdOnly
+	}
+
 	out, _ := helpers.RunGC(lane, run.City.Dir, "doctor", "--json", "--check-timeout", topologyDoctorCheckTimeout)
 	var report doctorReport
 	lastJSONLine(t, out, &report)
-	assertTopologyBeadsStore(t, report, *topo.CityStoreNativeLane, topo.Name+" city, flag on")
+	assertTopologyBeadsStore(t, report, want, topo.Name+" city, flag on")
 
 	out, _ = run.City.GC("doctor", "--json", "--check-timeout", topologyDoctorCheckTimeout)
 	var offReport doctorReport

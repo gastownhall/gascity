@@ -672,3 +672,54 @@ func TestBdStorePurgeEnvGatesLegacyOTELOnPathBd(t *testing.T) {
 		})
 	}
 }
+
+// TestExecEnvForNeverCarriesMigrateConsent pins the bd store runner's choke
+// point (PHASE3 P3-03b, OD-P3-1 (c)): BD_ALLOW_MIGRATE and
+// BD_ALLOW_REMOTE_MIGRATE are bd's consent to a one-way schema migration of an
+// existing database, so a bd child gc runs for its own store work never
+// carries either, whether it was inherited from the operator's shell or named
+// in the overrides, and whatever the child is (bd itself, or a shell that runs
+// bd).
+func TestExecEnvForNeverCarriesMigrateConsent(t *testing.T) {
+	base := []string{"PATH=/usr/bin", "BD_ALLOW_MIGRATE=1", "BD_ALLOW_REMOTE_MIGRATE=true"}
+	overrides := map[string]string{"BEADS_DIR": "/x/.beads", "BD_ALLOW_MIGRATE": "1", "BD_ALLOW_REMOTE_MIGRATE": "1"}
+	for _, name := range []string{"bd", "sh"} {
+		got := execEnvFor(name, base, overrides, otelProbeUnused(t))
+		for _, key := range []string{"BD_ALLOW_MIGRATE", "BD_ALLOW_REMOTE_MIGRATE"} {
+			if v := envValues(got, key); len(v) != 0 {
+				t.Errorf("execEnvFor(%q) carries %s=%v, want it absent", name, key, v)
+			}
+		}
+		if v := envValues(got, "BEADS_DIR"); len(v) != 1 || v[0] != "/x/.beads" {
+			t.Errorf("execEnvFor(%q) BEADS_DIR = %v, want the override kept", name, v)
+		}
+	}
+}
+
+// TestExecCommandRunnerChildNeverSeesAmbientMigrateConsent runs a real child
+// through the runner with both variables exported in the process env.
+func TestExecCommandRunnerChildNeverSeesAmbientMigrateConsent(t *testing.T) {
+	t.Setenv("BD_ALLOW_MIGRATE", "1")
+	t.Setenv("BD_ALLOW_REMOTE_MIGRATE", "1")
+	for name, runner := range map[string]CommandRunner{
+		"with env":                ExecCommandRunnerWithEnv(map[string]string{"GC_TEST_MARKER": "1"}),
+		"without ambient beads":   ExecCommandRunnerWithEnvWithoutAmbientBeads(nil),
+		"context-bound":           ExecCommandRunnerWithEnvContext(context.Background(), nil),
+		"context, without beads":  ExecCommandRunnerWithEnvContextWithoutAmbientBeads(context.Background(), nil),
+		"exact env carrying them": ExecCommandRunnerWithExactEnvContext(context.Background(), map[string]string{"PATH": os.Getenv("PATH"), "BD_ALLOW_MIGRATE": "1", "BD_ALLOW_REMOTE_MIGRATE": "1"}),
+	} {
+		out, err := runner(t.TempDir(), "sh", "-c", "env")
+		if err != nil {
+			t.Fatalf("%s: running env: %v\n%s", name, err, out)
+		}
+		env := strings.Split(string(out), "\n")
+		if len(envValues(env, "PATH")) == 0 {
+			t.Fatalf("%s: child env has no PATH; the probe did not see the child's env:\n%s", name, out)
+		}
+		for _, key := range []string{"BD_ALLOW_MIGRATE", "BD_ALLOW_REMOTE_MIGRATE"} {
+			if v := envValues(env, key); len(v) != 0 {
+				t.Errorf("%s: child env carries %s=%v, want it absent", name, key, v)
+			}
+		}
+	}
+}

@@ -16,10 +16,14 @@ import (
 
 // integrationPackagesShards: //test:integration_packages' test targets and
 // each one's shard_count (1 when unsharded), i.e. the integration-packages
-// lane's test actions, one per target shard. aquery-verified (79 TestRunner
+// lane's test actions, one per target shard. aquery-verified (86 TestRunner
 // actions) with beads_test at 11 shards (gascity #8083), plus
 // //test/conversationlane's six targets (OJ-12x, split by its
-// INTEGRATION_SOLO_TESTS on 2026-10-24); recompute with
+// INTEGRATION_SOLO_TESTS on 2026-10-24) and //test/dolttest:dolttest_test;
+// beads_test then went 11->16 and tmux_test 3->6 (95 actions, owner
+// decision 2026-11-21, see integrationPackagesTwoWaveExceptionPinned), and
+// //internal/beads/proxyendpoint and //internal/doctor joined (97 actions);
+// recompute with
 //
 //	T=$(bazel query 'tests(//test:integration_packages)' | paste -sd+ | sed 's/+/ + /g')
 //	bazel aquery --define=gotags=integration "mnemonic(\"TestRunner\", $T)" --output=text |
@@ -31,6 +35,7 @@ import (
 // against the suite and, where this test's tree carries the package's
 // BUILD.bazel, against its shard_count.
 var integrationPackagesShards = map[string]int{
+	"//cmd/gc-osc7501:gc-osc7501_test":                           1,
 	"//cmd/gc-write-mint:gc-write-mint_test":                     1,
 	"//cmd/gc:gc_test":                                           24,
 	"//examples/bd/dolt:dolt_test":                               6,
@@ -38,8 +43,10 @@ var integrationPackagesShards = map[string]int{
 	"//internal/api:api_test":                                    6,
 	"//internal/bdflags:bdflags_test":                            1,
 	"//internal/beads/exec:exec_test":                            1,
-	"//internal/beads:beads_test":                                11,
+	"//internal/beads:beads_test":                                16,
+	"//internal/beads/proxyendpoint:proxyendpoint_test":          1,
 	"//internal/credentialprovider:credentialprovider_test":      1,
+	"//internal/doctor:doctor_test":                              1,
 	"//internal/orders:orders_test":                              1,
 	"//internal/processgroup:processgroup_test":                  1,
 	"//internal/runtime/acp:acp_test":                            1,
@@ -47,12 +54,13 @@ var integrationPackagesShards = map[string]int{
 	"//internal/runtime/herdr:herdr_test":                        1,
 	"//internal/runtime/ssh:ssh_test":                            1,
 	"//internal/runtime/subprocess:subprocess_test":              1,
-	"//internal/runtime/tmux:tmux_test":                          3,
+	"//internal/runtime/tmux:tmux_test":                          6,
 	"//internal/session:session_test":                            1,
 	"//internal/storebinding/beadsworkspace:beadsworkspace_test": 1,
 	"//internal/storebinding:storebinding_test":                  1,
 	"//test/containerhost:containerhost_test":                    1,
 	"//test/dashport:dashport_test":                              1,
+	"//test/dolttest:dolttest_test":                              1,
 	"//cmd/gc:gc_bd_runtime_custom_types_heal_test":              1,
 	"//cmd/gc:gc_managed_beads_native_cli_test":                  1,
 	"//cmd/gc:gc_managed_bd_rig_hard_kill_test":                  1,
@@ -231,7 +239,7 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // first scheduling wave. Farm owner maintainer-city-c3's before/after found
 // no lane gain and a farm guard regression (OSS queue-wait p95 8.9s->22.9s),
 // so #7795 was reverted and the lane is back to running in two waves under
-// the inherited --jobs=64. 85 test actions (aquery-verified, see
+// the inherited --jobs=64. 86 test actions (aquery-verified, see
 // integrationPackagesShards above) is accepted as a known, pinned exception
 // so the budget check still catches further growth. If the count grows
 // above this pin, that is this lane asking for a bigger second-wave tail,
@@ -241,7 +249,28 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // 2026-10-24 for //test/conversationlane's split: its one 395-450 s action,
 // the lane's last from #8147 on, became six that run side by side (the
 // longest about 200 s), so its five new actions shorten the lane's tail.
-const integrationPackagesTwoWaveExceptionPinned = 85
+// Raised to 86 on 2026-10-31 for //cmd/gc-osc7501:gc-osc7501_test (the
+// OSC 7501 companion against a scratch tmux, about 4 s), which runs inside
+// the second wave without lengthening its tail.
+// Raised to 87 for //test/dolttest:dolttest_test (one
+// unsharded action that runs in about a second locally, 3 s under host load),
+// which adds a slot to the second wave but nothing to the lane's tail.
+// Raised to 95 on 2026-12-04 for resharding //internal/runtime/tmux:tmux_test
+// 3->6 and //internal/beads:beads_test 11->16 (owner decision 2026-11-21,
+// ci-short-timers-design.md section 4): their slowest shards, 130/138 s and
+// 107/146 s p50/p90 on rbe-west, were the lane's floor after the
+// timer-bound conversationlane targets. Like the conversationlane split,
+// the eight new actions are those two targets' own work cut finer, so each
+// shard is shorter and whichever of them lands in the second wave costs
+// less tail, not more. This is a split, not more concurrency: --jobs stays
+// 64, so the farm's per-lane load does not grow.
+// Raised by 2 for //internal/beads/proxyendpoint:proxyendpoint_test and
+// //internal/doctor:doctor_test, which joined the lane with their fake
+// BDPROXY1 listener tests (forward-port of #9882): two unsharded actions of
+// about 3 s and 16 s on rbe-west, inside the second wave and shorter than
+// its tail.
+// Together with the 2026-12-04 resharding above, the pin is 95 + 2 = 97.
+const integrationPackagesTwoWaveExceptionPinned = 97
 
 // checkIntegrationPackagesJobsBudget reports whether total (the lane's test
 // action count) is acceptable against effective (its --jobs). total may

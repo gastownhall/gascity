@@ -1,6 +1,7 @@
 package api
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,59 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
+
+func TestResolvedSessionConfigForProviderStampsProviderFamilyMetadata(t *testing.T) {
+	alias := &config.ResolvedProvider{Name: "claude-max", BuiltinAncestor: "claude", Command: "/bin/echo"}
+	cases := []struct {
+		name           string
+		resolved       *config.ResolvedProvider
+		incoming, want map[string]string
+	}{
+		{"alias_over_nil", alias, nil, map[string]string{"provider_kind": "claude", "builtin_ancestor": "claude"}},
+		{"alias_keeps_incoming", alias, map[string]string{"session_origin": "manual"}, map[string]string{"session_origin": "manual", "provider_kind": "claude", "builtin_ancestor": "claude"}},
+		{"non_claude_alias", &config.ResolvedProvider{Name: "codex-fast", BuiltinAncestor: "codex", Command: "/bin/echo"}, nil, map[string]string{"provider_kind": "codex", "builtin_ancestor": "codex"}},
+		{"conflicting_incoming_loses", alias, map[string]string{"provider_kind": "gemini", "builtin_ancestor": "gemini"}, map[string]string{"provider_kind": "claude", "builtin_ancestor": "claude"}},
+		{"plain_nil_stays_nil", &config.ResolvedProvider{Name: "claude", Command: "/bin/echo"}, nil, nil},
+		{"ancestor_equals_name", &config.ResolvedProvider{Name: "codex", BuiltinAncestor: "codex", Command: "/bin/echo"}, map[string]string{"session_origin": "manual"}, map[string]string{"session_origin": "manual"}},
+		{"plain_never_clears_incoming", &config.ResolvedProvider{Name: "claude", Command: "/bin/echo"}, map[string]string{"provider_kind": "gemini"}, map[string]string{"provider_kind": "gemini"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := maps.Clone(tc.incoming)
+			cfg, err := resolvedSessionConfigForProvider("/tmp/test-city", nil, runtime.ProgramStatusOff, "worker", "", "", "Worker", "", tc.incoming, tc.resolved, "", "/tmp/workdir", nil)
+			if err != nil {
+				t.Fatalf("resolvedSessionConfigForProvider: %v", err)
+			}
+			if !maps.Equal(cfg.Metadata, tc.want) {
+				t.Errorf("Metadata = %v, want exactly %v", cfg.Metadata, tc.want)
+			}
+			if (cfg.Metadata == nil) != (tc.want == nil) {
+				t.Errorf("Metadata nil = %v, want %v", cfg.Metadata == nil, tc.want == nil)
+			}
+			if !maps.Equal(tc.incoming, before) {
+				t.Errorf("caller metadata mutated: got %v, before %v", tc.incoming, before)
+			}
+		})
+	}
+}
+
+func TestResolvedSessionConfigForProviderStampsFamilyOnACPWithoutDroppingMCPMetadata(t *testing.T) {
+	metadata := map[string]string{"session_origin": "named", "agent_name": "myrig/worker-adhoc-123"}
+	cfg, err := resolvedSessionConfigForProvider("/tmp/test-city", nil, runtime.ProgramStatusOff, "worker", "", "myrig/worker", "Worker", "acp", metadata, &config.ResolvedProvider{Name: "claude-max", BuiltinAncestor: "claude", Command: "/bin/echo"}, "", "/tmp/workdir", []runtime.MCPServerConfig{{Name: "filesystem", Command: "/bin/mcp", Args: []string{"--stdio"}}})
+	if err != nil {
+		t.Fatalf("resolvedSessionConfigForProvider: %v", err)
+	}
+	for key, want := range map[string]string{"provider_kind": "claude", "builtin_ancestor": "claude", session.MCPIdentityMetadataKey: "myrig/worker-adhoc-123"} {
+		if got := cfg.Metadata[key]; got != want {
+			t.Errorf("Metadata[%s] = %q, want %q", key, got, want)
+		}
+	}
+	for _, key := range []string{"provider_kind", "builtin_ancestor"} {
+		if _, ok := metadata[key]; ok {
+			t.Errorf("caller metadata gained stamp key %q", key)
+		}
+	}
+}
 
 func TestResolvedSessionConfigForProviderBuildsNormalizedConfig(t *testing.T) {
 	t.Setenv("API_SESSION_WORKSPACE_VALUE", "expanded-workspace-value")
@@ -38,6 +92,7 @@ func TestResolvedSessionConfigForProviderBuildsNormalizedConfig(t *testing.T) {
 		Command:                "/bin/echo",
 		ReadyPromptPrefix:      "stub-ready>",
 		ReadyDelayMs:           250,
+		NotReadyMarkers:        []string{"stub-not-ready"},
 		ProcessNames:           []string{"echo"},
 		EmitsPermissionWarning: true,
 		Env:                    env,
@@ -50,6 +105,7 @@ func TestResolvedSessionConfigForProviderBuildsNormalizedConfig(t *testing.T) {
 	cfg, err := resolvedSessionConfigForProvider(
 		"/tmp/test-city",
 		workspaceEnv,
+		runtime.ProgramStatusOff,
 		"worker",
 		"worker-named",
 		"myrig/worker",
@@ -79,6 +135,9 @@ func TestResolvedSessionConfigForProviderBuildsNormalizedConfig(t *testing.T) {
 	}
 	if got, want := cfg.Runtime.Hints.ReadyPromptPrefix, "stub-ready>"; got != want {
 		t.Fatalf("Runtime.Hints.ReadyPromptPrefix = %q, want %q", got, want)
+	}
+	if got, want := strings.Join(cfg.Runtime.Hints.NotReadyMarkers, ","), "stub-not-ready"; got != want {
+		t.Fatalf("Runtime.Hints.NotReadyMarkers = %q, want %q", got, want)
 	}
 	if len(cfg.Runtime.Hints.MCPServers) != 1 {
 		t.Fatalf("Runtime.Hints.MCPServers len = %d, want 1", len(cfg.Runtime.Hints.MCPServers))
@@ -158,6 +217,7 @@ func TestResolvedSessionConfigForProviderPinsControllerTokenEmpty(t *testing.T) 
 	cfg, err := resolvedSessionConfigForProvider(
 		"/tmp/test-city",
 		workspaceEnv,
+		runtime.ProgramStatusOff,
 		"worker",
 		"",
 		"myrig/worker",
@@ -202,10 +262,50 @@ func TestResolvedSessionConfigForProviderPinsControllerTokenEmpty(t *testing.T) 
 	}
 }
 
+// A controller started from an agent's pane carries that pane's demand-spawn
+// keys. An API-created session is not demand-spawned and must not inherit
+// them: each is withheld (present and empty), never omitted, because an
+// omitted key is an inherited key (gastownhall/gascity#5738).
+func TestResolvedSessionConfigForProviderWithholdsInheritedDemandSpawnEnv(t *testing.T) {
+	keys := []string{"GC_SPAWN_ORIGIN", "GC_TRIGGER_BEAD_ID", "GC_TRIGGER_WORK_BEAD_ID", "GC_TRIGGER_BEAD_STORE_REF", "GC_TRIGGER_WORK_STORE_REF"}
+	for _, key := range keys {
+		t.Setenv(key, "ga-foreign")
+	}
+	cfg, err := resolvedSessionConfigForProvider(
+		"/tmp/test-city",
+		nil,
+		runtime.ProgramStatusOff,
+		"worker",
+		"",
+		"myrig/worker",
+		"Worker",
+		"",
+		nil,
+		&config.ResolvedProvider{Name: "stub", Command: "/bin/echo"},
+		"",
+		"/tmp/workdir",
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("resolvedSessionConfigForProvider: %v", err)
+	}
+	for name, env := range map[string]map[string]string{
+		"Runtime.SessionEnv": cfg.Runtime.SessionEnv,
+		"Runtime.Hints.Env":  cfg.Runtime.Hints.Env,
+	} {
+		for _, key := range keys {
+			if val, ok := env[key]; !ok || val != "" {
+				t.Errorf("%s[%s] = (%q, present=%v), want (\"\", true) so the session cannot inherit the controller's copy", name, key, val, ok)
+			}
+		}
+	}
+}
+
 func TestResolvedSessionConfigForProviderRejectsNilProvider(t *testing.T) {
 	if _, err := resolvedSessionConfigForProvider(
 		"/tmp/test-city",
 		nil,
+		runtime.ProgramStatusOff,
 		"worker",
 		"",
 		"myrig/worker",
@@ -229,7 +329,7 @@ func TestSessionCreateHintsSeedsRuntimeEnv(t *testing.T) {
 		"GC_CITY":              "/tmp/test-city",
 	}
 
-	hints := sessionCreateHints(&config.ResolvedProvider{Name: "stub"}, sessionEnv, nil)
+	hints := sessionCreateHints(&config.ResolvedProvider{Name: "stub"}, sessionEnv, nil, runtime.ProgramStatusArm{})
 
 	for key, want := range sessionEnv {
 		if got := hints.Env[key]; got != want {
@@ -248,7 +348,7 @@ func TestSessionCreateHintsSeedsRuntimeEnv(t *testing.T) {
 // resolve MouseOn from cmd/gc/template_resolve.go and are unaffected (guarded
 // separately in template_resolve_prompt_test.go).
 func TestSessionCreateHintsEnablesMouse(t *testing.T) {
-	hints := sessionCreateHints(&config.ResolvedProvider{Name: "stub"}, nil, nil)
+	hints := sessionCreateHints(&config.ResolvedProvider{Name: "stub"}, nil, nil, runtime.ProgramStatusArm{})
 	if !hints.MouseOn {
 		t.Error("sessionCreateHints().MouseOn = false, want true (interactive wheel→scrollback, ga-c4w)")
 	}
@@ -263,10 +363,10 @@ func TestSessionCreateHintsEnablesMouse(t *testing.T) {
 // only the interactive case and let the unconditional MouseOn=true default leak
 // mouse-on onto resumed pool agents (ga-g7go).
 func TestSessionResumeHintsEnablesMouse(t *testing.T) {
-	if hints := sessionResumeHints(&config.ResolvedProvider{Name: "stub"}, "", nil, nil, true); !hints.MouseOn {
+	if hints := sessionResumeHints(&config.ResolvedProvider{Name: "stub"}, "", nil, nil, true, runtime.ProgramStatusArm{}); !hints.MouseOn {
 		t.Error("sessionResumeHints(interactive=true).MouseOn = false, want true (interactive wheel survives resume, ga-c4w)")
 	}
-	if hints := sessionResumeHints(&config.ResolvedProvider{Name: "stub"}, "", nil, nil, false); hints.MouseOn {
+	if hints := sessionResumeHints(&config.ResolvedProvider{Name: "stub"}, "", nil, nil, false, runtime.ProgramStatusArm{}); hints.MouseOn {
 		t.Error("sessionResumeHints(interactive=false).MouseOn = true, want false (polled pool agent stays mouse-off, ga-g7go)")
 	}
 }
@@ -290,6 +390,7 @@ func TestResolvedSessionConfigForProviderSeedsCityRuntimeEnv(t *testing.T) {
 	cfg, err := resolvedSessionConfigForProvider(
 		cityPath,
 		nil,
+		runtime.ProgramStatusOff,
 		"worker",
 		"",
 		"myrig/worker",
@@ -380,6 +481,7 @@ func TestResolvedSessionConfigForProviderCityAnchorsBeatConflictingProviderEnv(t
 	cfg, err := resolvedSessionConfigForProvider(
 		cityPath,
 		nil,
+		runtime.ProgramStatusOff,
 		"worker",
 		"",
 		"myrig/worker",
@@ -513,6 +615,7 @@ func TestResolvedSessionConfigForProviderSkipsStoredMCPMetadataForTmuxTransport(
 	cfg, err := resolvedSessionConfigForProvider(
 		"/tmp/test-city",
 		nil,
+		runtime.ProgramStatusOff,
 		"worker",
 		"",
 		"myrig/worker",
