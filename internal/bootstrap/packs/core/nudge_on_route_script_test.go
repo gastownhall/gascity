@@ -3,14 +3,11 @@
 package core
 
 import (
-	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
-	"time"
 )
 
 // nudgeOnRouteScriptPath is the on-disk copy of the nudge-on-route order's
@@ -52,9 +49,6 @@ func TestNudgeOnRouteUsesNonBlockingDelivery(t *testing.T) {
 				t.Fatalf("write events: %v", err)
 			}
 
-			// A wait-idle nudge never returns while the target is busy. Bound
-			// the whole process group so a regression fails promptly without
-			// leaving the fake gc's sleeping child behind.
 			fake := `if [ "$1" = events ]; then cat "$FAKE_EVENTS_PATH"; exit 0; fi
 if [ "$1" = session ] && [ "$2" = list ]; then printf '%s\n' "$FAKE_SESSION_MEMBERS_JSON"; exit 0; fi
 if [ "$1" = session ] && [ "$2" = nudge ]; then
@@ -69,7 +63,8 @@ if [ "$1" = session ] && [ "$2" = nudge ]; then
         shift
     done
     case "$delivery" in queue|immediate) exit 0 ;; esac
-    while :; do sleep 60; done
+    echo "would wait for idle" >&2
+    exit 75
 fi
 echo "unexpected gc call: $*" >&2
 exit 1
@@ -77,41 +72,12 @@ exit 1
 			binDir, logPath := fakeGCBin(t, fake)
 			stateDir := filepath.Join(dir, "state")
 
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, "bash", nudgeOnRouteScriptPath)
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-			cmd.Cancel = func() error {
-				if cmd.Process == nil {
-					return os.ErrProcessDone
-				}
-				err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				if err == syscall.ESRCH {
-					return os.ErrProcessDone
-				}
-				return err
-			}
-			inherited := os.Environ()
-			env := make([]string, 0, len(inherited)+4)
-			for _, entry := range inherited {
-				if key, _, ok := strings.Cut(entry, "="); ok {
-					if _, skip := nudgeOnRouteEnvKeys[key]; skip {
-						continue
-					}
-				}
-				env = append(env, entry)
-			}
-			env = append(env,
-				"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
-				"FAKE_EVENTS_PATH="+eventsPath,
-				"FAKE_SESSION_MEMBERS_JSON="+tc.members,
-				"GC_PACK_STATE_DIR="+stateDir,
-			)
-			cmd.Env = env
-			out, err := cmd.CombinedOutput()
-			if ctx.Err() != nil {
-				t.Fatalf("nudge-on-route.sh waited for a busy session instead of returning: %v\n%s", ctx.Err(), out)
-			}
+			out, err := runPackScript(t, nudgeOnRouteScriptPath, binDir, nudgeOnRouteEnvKeys,
+				[]string{
+					"FAKE_EVENTS_PATH=" + eventsPath,
+					"FAKE_SESSION_MEMBERS_JSON=" + tc.members,
+					"GC_PACK_STATE_DIR=" + stateDir,
+				})
 			if err != nil {
 				t.Fatalf("nudge-on-route.sh failed: %v\n%s", err, out)
 			}
@@ -119,8 +85,8 @@ exit 1
 			if got, logged := countNudges(t, logPath); got != 1 || countNudgesTo(t, logPath, tc.wantTo) != 1 {
 				t.Fatalf("nudges = %d (to %s = %d), want exactly 1 to %s; gc calls:\n%s",
 					got, tc.wantTo, countNudgesTo(t, logPath, tc.wantTo), tc.wantTo, logged)
-			} else if !strings.Contains(logged, "--delivery queue") && !strings.Contains(logged, "--delivery immediate") {
-				t.Fatalf("nudge did not request non-blocking delivery; gc calls:\n%s", logged)
+			} else if !strings.Contains(logged, " --delivery queue") {
+				t.Fatalf("nudge did not request queue delivery; gc calls:\n%s", logged)
 			}
 			seq, err := os.ReadFile(filepath.Join(stateDir, "nudge-on-route-seq"))
 			if err != nil {
