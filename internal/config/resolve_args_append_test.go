@@ -164,3 +164,64 @@ func TestResolveProviderWorkspaceStartCommandIgnoresArgsAppend(t *testing.T) {
 		t.Errorf("Command = %q, Args = %v, want my-launcher with nil Args", rp.Command, rp.Args)
 	}
 }
+
+// A child provider's args masks every args_append it inherits (the same rule
+// acpOmittedArgs applies), so the retained ArgsAppend must agree with Args and
+// an agent args override must not resurrect the masked parent entries.
+func TestResolveProviderChildArgsMaskParentArgsAppend(t *testing.T) {
+	providers := map[string]ProviderSpec{
+		"parent": {Base: basePtr("builtin:codex"), ArgsAppend: argsAppendBespoke},
+		"child": {
+			Base:       basePtr("provider:parent"),
+			Args:       []string{"--child"},
+			ArgsAppend: []string{"--child-append"},
+		},
+	}
+
+	t.Run("no agent args", func(t *testing.T) {
+		rp, err := ResolveProvider(&Agent{Name: "scout", Provider: "child"}, nil, providers, lookPathAll)
+		if err != nil {
+			t.Fatalf("ResolveProvider: %v", err)
+		}
+		if slices.Contains(rp.Args, "model_context_window=1000000") {
+			t.Errorf("Args = %v carries the masked parent args_append", rp.Args)
+		}
+		if len(rp.Args) == 0 || rp.Args[len(rp.Args)-1] != "--child-append" {
+			t.Errorf("Args = %v, want it to end with --child-append", rp.Args)
+		}
+		if want := []string{"--child-append"}; !slices.Equal(rp.ArgsAppend, want) {
+			t.Errorf("ArgsAppend = %v, want %v", rp.ArgsAppend, want)
+		}
+	})
+
+	t.Run("agent args override", func(t *testing.T) {
+		agent := &Agent{Name: "scout", Provider: "child", Args: []string{"--agent-flag"}}
+		rp, err := ResolveProvider(agent, nil, providers, lookPathAll)
+		if err != nil {
+			t.Fatalf("ResolveProvider: %v", err)
+		}
+		if want := []string{"--agent-flag", "--child-append"}; !slices.Equal(rp.Args, want) {
+			t.Errorf("Args = %v, want %v", rp.Args, want)
+		}
+	})
+}
+
+// A child that sets args but no args_append masks the parent's args_append
+// entirely: nothing is retained to re-fold.
+func TestResolveProviderChildArgsWithoutAppendDropsParentArgsAppend(t *testing.T) {
+	providers := map[string]ProviderSpec{
+		"parent": {Base: basePtr("builtin:codex"), ArgsAppend: argsAppendBespoke},
+		"child":  {Base: basePtr("provider:parent"), Args: []string{"--child"}},
+	}
+	agent := &Agent{Name: "scout", Provider: "child", Args: []string{"--agent-flag"}}
+	rp, err := ResolveProvider(agent, nil, providers, lookPathAll)
+	if err != nil {
+		t.Fatalf("ResolveProvider: %v", err)
+	}
+	if len(rp.ArgsAppend) != 0 {
+		t.Errorf("ArgsAppend = %v, want empty", rp.ArgsAppend)
+	}
+	if want := []string{"--agent-flag"}; !slices.Equal(rp.Args, want) {
+		t.Errorf("Args = %v, want %v", rp.Args, want)
+	}
+}

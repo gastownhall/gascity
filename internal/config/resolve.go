@@ -341,9 +341,12 @@ func MergeProviderOverBuiltin(base, city ProviderSpec) ProviderSpec {
 	// Slice fields: replace entirely when non-nil.
 	if city.Args != nil {
 		result.Args = city.Args
+		// A more specific args masks every inherited args_append (see
+		// acpOmittedArgs); the retained list must agree with Args.
+		result.ArgsAppend = nil
 	}
 	if city.ArgsAppend != nil {
-		result.ArgsAppend = append(append([]string(nil), base.ArgsAppend...), city.ArgsAppend...)
+		result.ArgsAppend = append(append([]string(nil), result.ArgsAppend...), city.ArgsAppend...)
 		result.Args = append(append([]string(nil), result.Args...), city.ArgsAppend...)
 	}
 	if city.ProcessNames != nil {

@@ -107,3 +107,40 @@ func TestProviderArgsAppendDoctorCheckSkipsUnloadableConfig(t *testing.T) {
 		t.Fatalf("status = %v message=%q, want OK and skipped", r.Status, r.Message)
 	}
 }
+
+// A child provider whose args masks a parent's args_append is a valid config:
+// the masked entries are not retained, so the check must stay quiet.
+func TestProviderArgsAppendDoctorCheckPassesWhenChildArgsMaskParentAppend(t *testing.T) {
+	cityDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(`[workspace]
+name = "t"
+provider = "child"
+
+[providers.parent]
+base = "builtin:codex"
+args_append = ["-c", "model_context_window=1000000"]
+
+[providers.child]
+base = "provider:parent"
+args = ["--child"]
+args_append = ["--child-append"]
+
+[[agent]]
+name = "scout"
+provider = "child"
+
+[[agent]]
+name = "ranger"
+provider = "child"
+args = ["--agent-flag"]
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := newProviderArgsAppendDoctorCheck(cityDir).Run(&doctor.CheckContext{CityPath: cityDir})
+	if r.Status != doctor.StatusOK {
+		t.Fatalf("status = %v, want OK; message=%q details=%v", r.Status, r.Message, r.Details)
+	}
+	if strings.Contains(r.Message, "skipped") {
+		t.Fatalf("message = %q, want the check to run, not skip", r.Message)
+	}
+}

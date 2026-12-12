@@ -8,8 +8,10 @@ import (
 )
 
 // providerArgsAppendDoctorCheck warns when a resolved agent launch drops a
-// provider args_append entry: every entry the provider contributes must
-// reach the agent's final Args.
+// provider args_append entry: every entry the resolved provider chain retains
+// must reach the agent's final Args. A loss points at provider layering (a
+// later provider layer or patch replacing args_append without the entries
+// reaching args).
 type providerArgsAppendDoctorCheck struct {
 	cityPath string
 }
@@ -55,7 +57,7 @@ func (c *providerArgsAppendDoctorCheck) Run(_ *doctor.CheckContext) *doctor.Chec
 	r.Status = doctor.StatusWarning
 	r.Message = fmt.Sprintf("%d agent(s) lose provider args_append entries", len(details))
 	r.Details = details
-	r.FixHint = "the agent's args replace the provider's args; add the missing entries to the agent's args, or drop them from the provider's args_append"
+	r.FixHint = "a resolved launch lost provider args_append entries; check provider layering (a later provider layer or patch may have replaced args_append without the entries reaching args)"
 	return r
 }
 
