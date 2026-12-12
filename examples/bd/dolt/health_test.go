@@ -824,6 +824,14 @@ exec %q "$@"
 // sql-server.
 func reachableServerEnv(t *testing.T, root, cityPath string) []string {
 	t.Helper()
+	return liveServerEnv(t, root, cityPath, "#!/bin/sh\nexit 0\n")
+}
+
+// liveServerEnv is reachableServerEnv with the fake dolt's script supplied
+// by the caller: the process and port probes still see a live server, and
+// doltScript decides whether its SQL queries succeed.
+func liveServerEnv(t *testing.T, root, cityPath, doltScript string) []string {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -841,7 +849,7 @@ if [ "$1" = "-z" ] && [ "$host" = "127.0.0.1" ] && [ "$probe_port" = "`+port+`" 
 fi
 exit 1
 `)
-	writeExecutable(t, filepath.Join(fakeBin, "dolt"), "#!/bin/sh\nexit 0\n")
+	writeExecutable(t, filepath.Join(fakeBin, "dolt"), doltScript)
 
 	return append(filteredEnv("GC_CITY_PATH", "GC_PACK_DIR", "GC_DOLT_HOST", "GC_DOLT_PORT", "GC_DOLT_USER", "GC_DOLT_PASSWORD", "GC_HEALTH_SKIP_ZOMBIE_SCAN", "PATH"),
 		"GC_CITY_PATH="+cityPath,
@@ -854,6 +862,68 @@ exit 1
 		"PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		lsofEnv,
 	)
+}
+
+// TestHealthScriptHumanServerLineFollowsQueryProbe covers gascity#9574: a
+// managed server whose process and port are alive but which rejects every
+// query must not be reported as "running ... latency 0ms". The human line
+// and exit code follow the SELECT 1 probe, and the dolt-health order
+// (health --json | health-check) fails on the same fixture.
+func TestHealthScriptHumanServerLineFollowsQueryProbe(t *testing.T) {
+	root := repoRoot(t)
+	tests := []struct {
+		name       string
+		doltScript string
+		wantLine   string
+		wantExit   int
+	}{
+		{
+			name:       "server rejects every query",
+			doltScript: "#!/bin/sh\necho 'invalid connection' >&2\nexit 1\n",
+			wantLine:   "Server: running but not answering queries (",
+			wantExit:   1,
+		},
+		{
+			name:       "server answers queries",
+			doltScript: "#!/bin/sh\nexit 0\n",
+			wantLine:   "Server: running (",
+			wantExit:   0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := liveServerEnv(t, root, t.TempDir(), tt.doltScript)
+
+			out, err := newHealthScriptCmd(root, env).CombinedOutput()
+			if code := exitCode(t, err); code != tt.wantExit {
+				t.Fatalf("health exit = %d, want %d\n%s", code, tt.wantExit, out)
+			}
+			if !strings.Contains(string(out), tt.wantLine) {
+				t.Fatalf("health output missing %q:\n%s", tt.wantLine, out)
+			}
+
+			pipeline := exec.Command("sh", "-c", //nolint:gosec // fixed pack script paths
+				"sh "+filepath.Join(root, healthScript)+" --json | sh "+filepath.Join(root, "commands/health-check/run.sh"))
+			pipeline.Env = env
+			out, err = pipeline.CombinedOutput()
+			if code := exitCode(t, err); code != tt.wantExit {
+				t.Fatalf("dolt-health order exit = %d, want %d\n%s", code, tt.wantExit, out)
+			}
+		})
+	}
+}
+
+// exitCode returns the exit status carried by err from exec.Cmd.
+func exitCode(t *testing.T, err error) int {
+	t.Helper()
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("command did not run: %v", err)
+	}
+	return exitErr.ExitCode()
 }
 
 // newHealthScriptCmd builds an *exec.Cmd for invoking health.sh with the
