@@ -197,6 +197,18 @@ func privateEnvChown(user string, present bool) string {
 	return "chown -R " + shellquote.Quote(user) + " " + privateEnvDir + "; "
 }
 
+// privateEnvLaunchCommands returns the entrypoint fragments for the private
+// payload: the read the launcher runs right after the last launch gate, and the
+// handover to the dynamic user (empty unless one is requested). Both are empty
+// when nothing is kept out of the Pod spec.
+func privateEnvLaunchCommands(cfg runtime.Config, linuxUsername string) (importCmd, chownCmd string, err error) {
+	private, err := privateEnvFromConfig(cfg)
+	if err != nil || len(private) == 0 {
+		return "", "", err
+	}
+	return privateEnvImportFromFile(), privateEnvChown(linuxUsername, linuxUsername != ""), nil
+}
+
 // privateEnvDeliveryArgv stages a payload read from stdin. umask 077 makes the
 // directory 0700 and the file 0600; mkdir without -p fails closed if the
 // directory already exists.

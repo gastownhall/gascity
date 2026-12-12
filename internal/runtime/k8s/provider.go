@@ -409,19 +409,9 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 
 	// The selected scope's hosted identity must be initialized and verified
 	// before the entrypoint can run pre_start or start tmux.
-	podWorkDir := projectedPodWorkDir(cfg)
-	if err := initBeadsInPod(ctx, p.ops, podName, cfg, podWorkDir, p.managedServiceHost, p.managedServicePort); err != nil {
-		cleanup("scoped beads initialization failed")
-		return fmt.Errorf("initializing scoped beads in pod for session %q: %w", name, err)
-	}
-
-	// The private environment (credentials and the incarnation token, kept out
-	// of the Pod spec) is delivered once, after the last exec that reads it and
-	// before the first launch gate opens, so the entrypoint finds it when it
-	// reads it. A pod that cannot carry it is removed, not handed work.
-	if err := deliverPrivateEnv(ctx, p.ops, podName, cfg); err != nil {
-		cleanup("private environment delivery failed")
-		return fmt.Errorf("delivering the private environment to pod %q for session %q: %w; the pod was removed rather than run without it", podName, name, err)
+	if reason, err := p.prepareLaunchExecs(ctx, podName, name, cfg); err != nil {
+		cleanup(reason)
+		return err
 	}
 
 	if !p.prebaked {
@@ -507,6 +497,22 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	}
 
 	return nil
+}
+
+// prepareLaunchExecs runs the pod's exec steps that must finish before the
+// first launch gate opens, in order: the hosted verifier, then the one-time
+// delivery of the private environment (credentials and the incarnation token,
+// kept out of the Pod spec), after the last exec that reads it, so the
+// entrypoint finds it when it reads it. On failure it returns the cleanup
+// reason with the error; the caller removes the pod rather than hand it work.
+func (p *Provider) prepareLaunchExecs(ctx context.Context, podName, name string, cfg runtime.Config) (string, error) {
+	if err := initBeadsInPod(ctx, p.ops, podName, cfg, projectedPodWorkDir(cfg), p.managedServiceHost, p.managedServicePort); err != nil {
+		return "scoped beads initialization failed", fmt.Errorf("initializing scoped beads in pod for session %q: %w", name, err)
+	}
+	if err := deliverPrivateEnv(ctx, p.ops, podName, cfg); err != nil {
+		return "private environment delivery failed", fmt.Errorf("delivering the private environment to pod %q for session %q: %w; the pod was removed rather than run without it", podName, name, err)
+	}
+	return "", nil
 }
 
 // runPodPostLaunchSetup enables pane logging and runs session_setup and

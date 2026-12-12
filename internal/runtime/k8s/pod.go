@@ -436,6 +436,25 @@ func validateProjectedHostedStoreIdentity(cfgEnv map[string]string, prefix, mana
 // entrypoint once the controller has verified its store.
 const storeReadyMarkerAnnotation = "gc-store-ready-marker"
 
+// linuxUserSetupCommand is the root-side entrypoint prefix that creates the
+// LINUX_USERNAME account, grants it sudo, hands it the working directory and
+// points HOME at its home. It is empty when no user is requested.
+func linuxUserSetupCommand(linuxUsername, podWorkDir string) string {
+	if linuxUsername == "" {
+		return ""
+	}
+	return fmt.Sprintf(
+		`id "%s" >/dev/null 2>&1 || useradd -m -s /bin/bash "%s"; `+
+			`echo "%s ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/"%s" && chmod 0440 /etc/sudoers.d/"%s"; `+
+			`mkdir -p "%s" && chown -R "%s" "%s"; `+
+			`export HOME="/home/%s"; `,
+		linuxUsername, linuxUsername,
+		linuxUsername, linuxUsername, linuxUsername,
+		podWorkDir, linuxUsername, podWorkDir,
+		linuxUsername,
+	)
+}
+
 // buildPod creates a pod manifest compatible with gc-session-k8s.
 // Same labels, annotations, container names, volumes, and tmux-inside-pod
 // pattern so mixed-mode migration works.
@@ -496,19 +515,7 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	if linuxUsername != "" && hasConfiguredPodIdentity(p.podSecurity) {
 		return nil, fmt.Errorf("LINUX_USERNAME cannot be combined with explicit Kubernetes pod identity (session.k8s.run_as_user/run_as_group/fs_group or GC_K8S_RUN_AS_USER/GC_K8S_RUN_AS_GROUP/GC_K8S_FS_GROUP)")
 	}
-	var userSetup string
-	if linuxUsername != "" {
-		userSetup = fmt.Sprintf(
-			`id "%s" >/dev/null 2>&1 || useradd -m -s /bin/bash "%s"; `+
-				`echo "%s ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/"%s" && chmod 0440 /etc/sudoers.d/"%s"; `+
-				`mkdir -p "%s" && chown -R "%s" "%s"; `+
-				`export HOME="/home/%s"; `,
-			linuxUsername, linuxUsername,
-			linuxUsername, linuxUsername, linuxUsername,
-			podWorkDir, linuxUsername, podWorkDir,
-			linuxUsername,
-		)
-	}
+	userSetup := linuxUserSetupCommand(linuxUsername, podWorkDir)
 	credCopy := podCredCopy(cfg)
 	wsWait := ""
 	storeReadyMarker := ""
@@ -545,14 +552,9 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	// before pre_start, so pre_start keeps the credentials it has always had.
 	// credCopy and userSetup run earlier and depend on no private key
 	// (podSpecEnvKeep).
-	private, err := privateEnvFromConfig(cfg)
+	importPrivate, chownPrivate, err := privateEnvLaunchCommands(cfg, linuxUsername)
 	if err != nil {
 		return nil, err
-	}
-	hasPrivate := len(private) > 0
-	importPrivate := ""
-	if hasPrivate {
-		importPrivate = privateEnvImportFromFile()
 	}
 
 	// The launch script stays static; the command arrives in bounded positional
@@ -567,7 +569,7 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 		// the private payload (handed to the user once the account exists),
 		// re-enters the working directory and runs pre_start there, as that
 		// user.
-		entrypointPrefix = userSetup + credCopy + wsWait + privateEnvChown(linuxUsername, hasPrivate) + enterWorkDir
+		entrypointPrefix = userSetup + credCopy + wsWait + chownPrivate + enterWorkDir
 		suPrologue = suRemoteStageExports(p.cityName, ctrlCity) + importPrivate +
 			"cd " + shellquote.Quote(podWorkDir) + " && " + preStartCmds
 	}
