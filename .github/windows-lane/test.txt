@@ -1,3 +1,4 @@
 ./internal/credentialprovider
 ./internal/genshell/...
+./internal/platform/livefile
 ./internal/processgroup

@@ -20,6 +20,7 @@ go_library(
 go_test(
     name = "runtimecapability_test",
     srcs = [
+        "runner_onfirstop_unix_test.go",
         "runner_test.go",
         "testenv_import_test.go",
     ],

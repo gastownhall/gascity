@@ -18,6 +18,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -386,18 +387,70 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		agentEnv["GC_BIN"] = exe
 	}
-	sessionBackendEnv, err := sessionBackendEnvWithError(p.cityPath, rigRoot, p.rigs)
+	storeScopeRoot := agentScopeRoot(cfgAgent, p.cityPath, p.rigs)
+	sessionRigRoot := rigRoot
+	// Any session that can land in a pod needs the store identity pods verify.
+	podSession := sessionProviderUsesK8sPods(effectiveSessionProvider(cfgAgent.Session, p.sessionProvider)) ||
+		(strings.TrimSpace(cfgAgent.Session) == "" && sessionProviderUsesK8sPods(strings.TrimSpace(os.Getenv("GC_SESSION"))))
+	if podSession {
+		if samePath(storeScopeRoot, p.cityPath) {
+			sessionRigRoot = ""
+		} else {
+			sessionRigRoot = storeScopeRoot
+		}
+	}
+	sessionBackendEnv, err := sessionBackendEnvWithError(p.cityPath, sessionRigRoot, p.rigs)
 	if err != nil {
 		return TemplateParams{}, fmt.Errorf("agent %q: building session backend env: %w", qualifiedName, err)
 	}
 	for key, value := range sessionBackendEnv {
 		agentEnv[key] = value
 	}
+	if podSession {
+		storeIdentityEnv, err := k8sSessionStoreIdentityEnv(p.cityPath, storeScopeRoot, p.city, sessionBackendEnv)
+		if err != nil {
+			return TemplateParams{}, fmt.Errorf("agent %q: resolving Kubernetes store identity: %w", qualifiedName, err)
+		}
+		for key, value := range storeIdentityEnv {
+			agentEnv[key] = value
+		}
+
+		cityBackendEnv := sessionBackendEnv
+		if !samePath(storeScopeRoot, p.cityPath) {
+			cityBackendEnv, err = sessionBackendEnvWithError(p.cityPath, "", p.rigs)
+			if err != nil {
+				return TemplateParams{}, fmt.Errorf("agent %q: building City session backend env: %w", qualifiedName, err)
+			}
+		}
+		cityIdentityEnv, err := k8sSessionStoreIdentityEnv(p.cityPath, p.cityPath, p.city, cityBackendEnv)
+		if err != nil {
+			return TemplateParams{}, fmt.Errorf("agent %q: resolving Kubernetes City store identity: %w", qualifiedName, err)
+		}
+		for _, key := range []string{"GC_BEADS_PROJECT_ID", "GC_BEADS_PREFIX", "GC_DOLT_DATABASE", "GC_STORE_ROOT", "GC_STORE_SCOPE"} {
+			agentEnv["GC_K8S_CITY_"+strings.TrimPrefix(key, "GC_")] = cityIdentityEnv[key]
+		}
+		cityHost := strings.TrimSpace(cityBackendEnv["GC_DOLT_HOST"])
+		cityPort := strings.TrimSpace(cityBackendEnv["GC_DOLT_PORT"])
+		if cityHost == "" {
+			cityHost = strings.TrimSpace(cityBackendEnv["BEADS_DOLT_SERVER_HOST"])
+		}
+		if cityPort == "" {
+			cityPort = strings.TrimSpace(cityBackendEnv["BEADS_DOLT_SERVER_PORT"])
+		}
+		agentEnv["GC_K8S_CITY_DOLT_HOST"] = cityHost
+		agentEnv["GC_K8S_CITY_DOLT_PORT"] = cityPort
+		agentEnv["GC_K8S_CITY_DOLT_MANAGED_LOCAL"] = strings.TrimSpace(cityBackendEnv["GC_DOLT_MANAGED_LOCAL"])
+	}
 	if rigName != "" {
 		agentEnv["GC_RIG"] = rigName
 		agentEnv["GC_RIG_ROOT"] = rigRoot
 		agentEnv["BEADS_DIR"] = filepath.Join(rigRoot, ".beads")
 		agentEnv["GC_BEADS_SCOPE_ROOT"] = rigRoot
+	}
+	if podSession {
+		agentEnv["GC_BEADS_SCOPE_ROOT"] = storeScopeRoot
+		agentEnv["GC_STORE_ROOT"] = storeScopeRoot
+		agentEnv["BEADS_DIR"] = filepath.Join(storeScopeRoot, ".beads")
 	}
 	// An agent's own env BEADS_DIR replaces the generated value. Every bd gc
 	// routes to a store (gc bd, the stores gc opens) pins BEADS_DIR to that
@@ -464,7 +517,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	// on a city with configured rigs and asks no storage route. SlingQuery is
 	// not a discovery reader and keeps the raw topology.
 	promptTopo := promptQueryTopology(topo, cfgAgent, p.rigs)
-	prompt = renderPrompt(p.fs, p.cityPath, p.cityName, promptTemplate, PromptContext{
+	promptRes := renderPromptWithMeta(p.fs, p.cityPath, p.cityName, promptTemplate, PromptContext{
 		CityRoot:                p.cityPath,
 		AgentName:               qualifiedName,
 		TemplateName:            cfgAgent.Name,
@@ -486,6 +539,15 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		ConfigDir:               configDir,
 		Env:                     cfgAgent.Env,
 	}, p.sessionTemplate, p.stderr, packDirs, fragments, p.beadStore)
+	// A template that was read but failed to parse or execute comes back as
+	// its raw {{...}} text; shipping that as a live startup prompt is worse
+	// than not starting the agent. A template that cannot be read keeps the
+	// beacon-only fallback (the warning is already on stderr).
+	var readErr *promptTemplateReadError
+	if promptRes.Err != nil && !errors.As(promptRes.Err, &readErr) {
+		return TemplateParams{}, fmt.Errorf("rendering prompt_template %q: %w", promptTemplate, promptRes.Err)
+	}
+	prompt = promptRes.Text
 	hasHooks := config.AgentHasHooks(cfgAgent, p.workspace, resolved.Name, p.providers)
 	suppressStartupPrompt := suppressStartupPromptForAgent(cfgAgent)
 	// The prime instruction tells a non-hook agent to go fetch its context.
@@ -1106,3 +1168,9 @@ func prependStartupPromptToNudge(prompt, nudge string) string {
 }
 
 const startupPromptNudgeSeparator = "\n\n---\n\n"
+
+// sessionProviderUsesK8sPods reports whether a session provider can run sessions
+// in generated Kubernetes pods.
+func sessionProviderUsesK8sPods(provider string) bool {
+	return provider == "k8s" || provider == "hybrid"
+}
