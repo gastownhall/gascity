@@ -81,6 +81,11 @@ const (
 
 var hookClaimMutationTimeout = 10 * time.Second
 
+// hookClaimClock is the clock a `gc hook --claim` invocation reads its claim
+// window from: the start it stamps (cmdHookWithOptions) and the default
+// hookClaimOps.Now. A seam so tests can stall the invocation on a fake clock.
+var hookClaimClock = time.Now
+
 // hookClaimWindowDefault bounds how long after a `gc hook --claim` invocation
 // began a claim mutation may still run. Past it, the turn that invoked the
 // command is assumed gone and the claim would be born into nothing.
@@ -342,9 +347,10 @@ type hookClaimOps struct {
 	// InvokedAt is when this `gc hook --claim` invocation began, and ClaimWindow
 	// is how long after it a claim mutation may still run. Together they are the
 	// turn-binding fence: a claim reaching a CAS past InvokedAt+ClaimWindow has
-	// outlived the turn that asked for it. applyDefaults fills both, once per
-	// invocation, so every federated leg shares ONE window rather than getting a
-	// fresh one each time the loop copies the ops.
+	// outlived the turn that asked for it. `gc hook --claim` stamps InvokedAt when
+	// the command starts (hookCity.claimOps); applyDefaults fills whichever is
+	// still zero, once per invocation, so every federated leg shares ONE window
+	// rather than getting a fresh one each time the loop copies the ops.
 	InvokedAt   time.Time
 	ClaimWindow time.Duration
 	// ClassRoute is the relocated coordination-class binding these seams
@@ -771,7 +777,7 @@ func (ops *hookClaimOps) applyDefaults() {
 		ops.EmitWorkStartedUnrecorded = emitWorkStartedUnrecorded
 	}
 	if ops.Now == nil {
-		ops.Now = time.Now
+		ops.Now = hookClaimClock
 	}
 	if ops.Sleep == nil {
 		ops.Sleep = time.Sleep
@@ -2696,8 +2702,9 @@ func hookClaimLifecycleCandidate(bead beads.Bead, opts hookClaimOptions) bool {
 // either key and only from the claiming session's own checkout, which is the one
 // case where the bead has named no workspace for the branch to come from. A bead
 // that records a checkout keeps it, even an unusable one, because overwriting the
-// canonical key while the legacy key disagrees is a state worktreeSpecForBead
-// refuses outright.
+// canonical key while the legacy key disagrees is a state the patch must not
+// create: worktreeSpecForBead refuses it outright whenever the bead carries
+// ownership evidence.
 //
 // gc.claimed_at (OBS-001) is differently shaped from all of those: it is
 // WRITE-ONCE, stamped only when absent from the bead's current metadata and never
@@ -2736,7 +2743,9 @@ func hookClaimIdentityPatch(bead beads.Bead, opts hookClaimOptions, ops hookClai
 	// and stamping the session dir there would write a canonical gc.work_dir while
 	// the legacy key keeps the store path. worktreeSpecForBead
 	// (pool_desired_state.go) treats a canonical/legacy disagreement as a hard
-	// error, so that write would starve the bead of a session rather than help it;
+	// error when the bead carries ownership evidence, so that write would starve
+	// such a bead of a session rather than help it, and it is still a state this
+	// patch must not create for any bead;
 	// workDirStampWouldClobberEvidence (pool_slot_workdir.go) refuses the same
 	// manufactured conflict on the reconciler side for the same reason. A bead that
 	// recorded the store under both keys is therefore left alone: it is stamped with

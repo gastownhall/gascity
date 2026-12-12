@@ -58,6 +58,10 @@ func TestCarriedSessionLegs(t *testing.T) {
 		{name: "k8s secret projection change", old: composed, oldName: "k8s", newName: "k8s", newCfg: city(func(c *config.City) {
 			c.Session.K8s.SecretEnv = []config.K8sSecretEnv{{Name: "SERVICE_TOKEN", Secret: "service-auth", Key: "token"}}
 		}), want: sessionLegs{acp: acp}},
+		{name: "k8s pod identity change", old: composed, oldName: "k8s", newName: "k8s", newCfg: city(func(c *config.City) {
+			uid := int64(23456)
+			c.Session.K8s.RunAsUser = &uid
+		}), want: sessionLegs{acp: acp}},
 		{name: "ACP config change", old: composed, oldName: "tmux", newName: "tmux", newCfg: city(func(c *config.City) { c.Session.ACP.StopGrace = "9s" }), want: sessionLegs{base: base}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

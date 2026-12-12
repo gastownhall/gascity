@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -136,40 +137,45 @@ func TestConversationLaneTargetsRunEachTestOnce(t *testing.T) {
 		t.Errorf("conversationlane_test must skip exactly INTEGRATION_SOLO_TESTS and INTEGRATION_SOLO_SPLIT_TESTS in the integration build, and nothing in the unit build:\nwant\n%s", wantArgs)
 	}
 
-	wantVariants := `[go_variant_test(
-    name = name,
-    size = "large",
-    args = ["-test.run=^(%s)$$" % tests],
-    tags = ["manual"],
-    test = ":conversationlane_test",
-) for name, tests in INTEGRATION_SOLO_TESTS.items()]
-
-[go_variant_test(
-    name = name,
-    size = "large",
-    args = ["-test.run=^%s$$/^%s$$" % (test, subtest)] if subtest else [
-        "-test.run=^%s$$" % test,
-        "-test.skip=^%s$$/^(%s)$$" % (
-            test,
-            "|".join([s for s in parts.values() if s]),
-        ),
+	wantVariants := `SOLO_ARGS = dict(
+    [
+        (
+            name,
+            ["-test.run=^(%s)$$" % tests],
+        )
+        for name, tests in INTEGRATION_SOLO_TESTS.items()
+    ] + [
+        (
+            name,
+            ["-test.run=^%s$$/^%s$$" % (test, subtest)] if subtest else [
+                "-test.run=^%s$$" % test,
+                "-test.skip=^%s$$/^(%s)$$" % (
+                    test,
+                    "|".join([s for s in parts.values() if s]),
+                ),
+            ],
+        )
+        for test, parts in INTEGRATION_SOLO_SPLIT_TESTS.items()
+        for name, subtest in parts.items()
     ],
+)
+`
+	wantSoloTargets := `[go_variant_test(
+    name = name,
+    size = "large",
+    args = args,
     tags = ["manual"],
     test = ":conversationlane_test",
-) for test, parts in INTEGRATION_SOLO_SPLIT_TESTS.items() for name, subtest in parts.items()]
+) for name, args in SOLO_ARGS.items()]
 
 test_suite(
     name = "conversationlane_integration_solo_tests",
     tags = ["manual"],
-    tests = [":" + name for name in INTEGRATION_SOLO_TESTS] + [
-        ":" + name
-        for parts in INTEGRATION_SOLO_SPLIT_TESTS.values()
-        for name in parts
-    ],
+    tests = [":" + name for name in SOLO_ARGS],
 )
 `
-	if !strings.Contains(build, wantVariants) {
-		t.Errorf("%s/BUILD.bazel must run each INTEGRATION_SOLO_TESTS entry and each INTEGRATION_SOLO_SPLIT_TESTS part in a manual target, all named by :conversationlane_integration_solo_tests:\nwant\n%s", pkg, wantVariants)
+	if !strings.Contains(build, wantVariants) || !strings.Contains(build, wantSoloTargets) {
+		t.Errorf("%s/BUILD.bazel must run each INTEGRATION_SOLO_TESTS entry and each INTEGRATION_SOLO_SPLIT_TESTS part in a manual target (its flags in SOLO_ARGS), all named by :conversationlane_integration_solo_tests:\nwant\n%s\n%s", pkg, wantVariants, wantSoloTargets)
 	}
 
 	suite := readRepoFile(t, root, "test/BUILD.bazel")
@@ -202,4 +208,100 @@ func conversationLaneTableEntries(t *testing.T, table, body, indent string) [][]
 		out = append(out, m)
 	}
 	return out
+}
+
+// conversationLaneRealtimeTwinTargets: the integration-build targets whose
+// tests wait out the controller's lane lease (opjournal.DefaultLeaseTTL plus
+// skew), the ones a later change may run with a shortened lease on pull
+// requests (ci-short-timers design; the owner's 2026-11-21 decision keeps
+// X12 at real time on pull requests, so it has no twin). Each has a nightly
+// twin that runs the same tests at the production lease.
+var conversationLaneRealtimeTwinTargets = []string{
+	"conversationlane_x2_host_sqlite_test",
+	"conversationlane_x2_host_test",
+	"conversationlane_x8_ladder_test",
+}
+
+// conversationLaneRealtimeSuite: the suite bazel.yml's
+// integration-packages-realtime lane runs.
+const conversationLaneRealtimeSuite = "conversationlane_realtime_tests"
+
+// TestConversationLaneRealtimeTwins guards test/conversationlane/BUILD.bazel's
+// REALTIME_TWINS:
+//
+//   - exactly the lease-bound targets have a twin, named <target>
+//     with _test replaced by _realtime_test;
+//   - a twin runs its target's SOLO_ARGS (the same tests, by the same flags)
+//     in the same binary, sets no env (no timer knob a pull-request target
+//     may set reaches it) and is manual;
+//   - :conversationlane_realtime_tests names every twin, is manual, and its
+//     name does not end in tools/bazel/integration_suite.py's solo-suite
+//     suffix: that script adds every suite so named to
+//     //test:integration_packages, which would run the twins on every pull
+//     request as well, doubling the lane's longest actions;
+//   - //test:integration_packages names neither the suite nor a twin.
+func TestConversationLaneRealtimeTwins(t *testing.T) {
+	root := repoRoot(t)
+	const pkg = "test/conversationlane"
+	build := readRepoFile(t, root, pkg+"/BUILD.bazel")
+
+	table := regexp.MustCompile(`(?ms)^REALTIME_TWINS = \{\n(.*?)^\}`).FindStringSubmatch(build)
+	if table == nil {
+		t.Fatalf("%s/BUILD.bazel has no REALTIME_TWINS dict", pkg)
+	}
+	twins := map[string]string{} // target -> twin
+	for _, m := range conversationLaneTableEntries(t, "REALTIME_TWINS", table[1], "    ") {
+		twin, target := m[1], m[2]
+		if want := strings.TrimSuffix(target, "_test") + "_realtime_test"; twin != want {
+			t.Errorf("REALTIME_TWINS names %s's twin %s, want %s", target, twin, want)
+		}
+		if _, dup := twins[target]; dup {
+			t.Errorf("REALTIME_TWINS has two twins of %s", target)
+		}
+		twins[target] = twin
+	}
+	if got := slices.Sorted(maps.Keys(twins)); !slices.Equal(got, conversationLaneRealtimeTwinTargets) {
+		t.Errorf("REALTIME_TWINS twins %v, want exactly %v (the lease-bound targets; X12 stays real-time on pull requests)", got, conversationLaneRealtimeTwinTargets)
+	}
+
+	wantTwins := `[go_variant_test(
+    name = name,
+    size = "large",
+    args = SOLO_ARGS[target],
+    tags = ["manual"],
+    test = ":conversationlane_test",
+) for name, target in REALTIME_TWINS.items()]
+
+test_suite(
+    name = "` + conversationLaneRealtimeSuite + `",
+    tags = ["manual"],
+    tests = [":" + name for name in REALTIME_TWINS],
+)
+`
+	if !strings.Contains(build, wantTwins) {
+		t.Errorf("%s/BUILD.bazel must run each REALTIME_TWINS twin as its target's SOLO_ARGS with no env, manual, all named by :%s:\nwant\n%s", pkg, conversationLaneRealtimeSuite, wantTwins)
+	}
+
+	// integration_suite.py's own pattern for the suites it pulls into
+	// //test:integration_packages.
+	script := readRepoFile(t, root, "tools/bazel/integration_suite.py")
+	suffix := regexp.MustCompile(`SOLO_SUITE_NAME_RE = re\.compile\(r'.*?\[\^"\]\+(_[a-z_]+)\)"'`).FindStringSubmatch(script)
+	if suffix == nil || suffix[1] != "_integration_solo_tests" {
+		t.Fatalf("tools/bazel/integration_suite.py's SOLO_SUITE_NAME_RE no longer reads as the _integration_solo_tests suffix (%v); update this test", suffix)
+	}
+	if strings.HasSuffix(conversationLaneRealtimeSuite, suffix[1]) {
+		t.Errorf("the realtime suite %s ends in %s: integration_suite.py would add it to //test:integration_packages and run the twins on every pull request", conversationLaneRealtimeSuite, suffix[1])
+	}
+	for _, m := range regexp.MustCompile(`(?m)^test_suite\(\n    name = "([^"]+)"`).FindAllStringSubmatch(build, -1) {
+		if strings.HasSuffix(m[1], suffix[1]) && m[1] != "conversationlane_integration_solo_tests" {
+			t.Errorf("%s/BUILD.bazel defines suite %s, which integration_suite.py adds to //test:integration_packages", pkg, m[1])
+		}
+	}
+
+	suite := readRepoFile(t, root, "test/BUILD.bazel")
+	for _, name := range append(slices.Collect(maps.Values(twins)), conversationLaneRealtimeSuite) {
+		if strings.Contains(suite, "//"+pkg+":"+name+`"`) {
+			t.Errorf("//test:integration_packages names //%s:%s; the realtime twins run nightly only, in the integration-packages-realtime lane", pkg, name)
+		}
+	}
 }

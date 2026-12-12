@@ -1044,4 +1044,12 @@ func TestGoTestObservableRetentionSourceGuard(t *testing.T) { // T17
 	if !regexp.MustCompile(`-maxdepth[[:space:]]+1[[:space:]]+-type[[:space:]]+f[[:space:]]+-mmin`).MatchString(text) {
 		t.Error("prune must select only direct regular files by modification age")
 	}
+	// Concurrent wrappers share the owned directory (T14). Without this flag,
+	// a log another run prunes after this find has read its name but before
+	// it stats it is reported as "No such file or directory" and fails the
+	// housekeeping. Only a ptrace-delayed find shows that window every time,
+	// so the flag is pinned here.
+	if !regexp.MustCompile(`find[[:space:]]+"\$log_dir"[[:space:]]+-ignore_readdir_race[[:space:]]`).MatchString(text) {
+		t.Error("prune find must pass -ignore_readdir_race so a log a concurrent wrapper already removed counts as gone, not as a housekeeping failure")
+	}
 }

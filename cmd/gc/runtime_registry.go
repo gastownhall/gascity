@@ -238,14 +238,38 @@ func k8sSecretProjectionChanged(oldCfg, newCfg *config.City, name string) bool {
 		!slices.Equal(oldCfg.Session.K8s.SecretMounts, newCfg.Session.K8s.SecretMounts)
 }
 
+// k8sPodIdentityChanged reports whether a reload changes the pod identity
+// (run_as_user, run_as_group, fs_group) a k8s or hybrid provider captured at
+// construction.
+func k8sPodIdentityChanged(oldCfg, newCfg *config.City, name string) bool {
+	if oldCfg == nil || newCfg == nil || (name != "k8s" && name != "hybrid") {
+		return false
+	}
+	oldK8s, newK8s := oldCfg.Session.K8s, newCfg.Session.K8s
+	return !int64PtrEqual(oldK8s.RunAsUser, newK8s.RunAsUser) ||
+		!int64PtrEqual(oldK8s.RunAsGroup, newK8s.RunAsGroup) ||
+		!int64PtrEqual(oldK8s.FSGroup, newK8s.FSGroup)
+}
+
+// int64PtrEqual reports whether two optional values are both unset or both
+// set to the same value.
+func int64PtrEqual(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 // sessionProviderRebuildNeeded reports whether a reload must rebuild the
 // session provider for reasons other than an ACP composition flip: the
 // selection name changed, the pack runtime declaration behind it changed, or
-// the k8s Secret projections a k8s or hybrid provider captured changed.
+// the k8s Secret projections or pod identity a k8s or hybrid provider
+// captured changed.
 func sessionProviderRebuildNeeded(oldCfg, newCfg *config.City, oldName, newName string) bool {
 	return oldName != newName ||
 		packRuntimeDeclarationChanged(oldCfg, newCfg, newName) ||
-		k8sSecretProjectionChanged(oldCfg, newCfg, newName)
+		k8sSecretProjectionChanged(oldCfg, newCfg, newName) ||
+		k8sPodIdentityChanged(oldCfg, newCfg, newName)
 }
 
 // providerSwapSummaryFor describes a session provider swap for the reload
@@ -260,6 +284,8 @@ func providerSwapSummaryFor(oldCfg, newCfg *config.City, oldName, newName string
 		return fmt.Sprintf("%s ACP composition changed", displayProviderName(newName))
 	case k8sSecretProjectionChanged(oldCfg, newCfg, newName):
 		return fmt.Sprintf("%s secret projection changed", displayProviderName(newName))
+	case k8sPodIdentityChanged(oldCfg, newCfg, newName):
+		return fmt.Sprintf("%s pod identity changed", displayProviderName(newName))
 	default:
 		return fmt.Sprintf("%s runtime declaration changed", displayProviderName(newName))
 	}
