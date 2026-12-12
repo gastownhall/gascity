@@ -454,23 +454,13 @@ push() {
 
 # ---------------------------------------------------------------- deploy contrib/k8s
 deploy() {
-  # WORKAROUND(apply-order): `kubectl apply -f contrib/k8s/` applies files in
-  # lexical order, namespaced objects before namespace.yaml; apply it first.
-  if wa_on apply-order; then
-    bounded "$T_APPLY" kubectl apply -f "$GASCITY_SRC/contrib/k8s/namespace.yaml" >/dev/null
-  fi
   bounded "$T_APPLY" kubectl apply -f "$GASCITY_SRC/contrib/k8s/" >"$LOGS/apply.log" 2>&1 || { cat "$LOGS/apply.log" >&2; die "apply contrib/k8s"; }
   made "namespace $NAMESPACE"
-  # WORKAROUND(mcp-mail-nonnumeric-user): Dockerfile.mail sets USER mcp-mail (name),
-  # the Deployment sets runAsNonRoot without runAsUser -> CreateContainerConfigError.
-  # Image comes from the harness registry (the manifest names gc-mcp-mail:latest).
-  if wa_on mcp-mail-nonnumeric-user; then
+  # WORKAROUND(mcp-mail-image-unpublished): the manifest names gc-mcp-mail:latest,
+  # which nothing publishes; run the image this harness built and loaded or pushed.
+  if wa_on mcp-mail-image-unpublished; then
     local mailimg="gc-mcp-mail:$RUN_TAG"; wa_quiet pullalways && mailimg="$REG/gc-mcp-mail:$RUN_TAG"
-    bounded "$T_APPLY" kubectl -n "$NAMESPACE" patch deployment mcp-mail --type=json -p "[
-      {\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/image\",\"value\":\"$mailimg\"},
-      {\"op\":\"add\",\"path\":\"/spec/template/spec/securityContext/runAsUser\",\"value\":999},
-      {\"op\":\"add\",\"path\":\"/spec/template/spec/securityContext/runAsGroup\",\"value\":999},
-      {\"op\":\"add\",\"path\":\"/spec/template/spec/securityContext/fsGroup\",\"value\":999}]" >/dev/null
+    bounded "$T_APPLY" kubectl -n "$NAMESPACE" set image deployment/mcp-mail "mcp-mail=$mailimg" >/dev/null
   fi
   bounded "$T_ROLLOUT" kubectl -n "$NAMESPACE" rollout status statefulset/dolt --timeout=240s >/dev/null
   bounded "$T_ROLLOUT" kubectl -n "$NAMESPACE" rollout status deployment/mcp-mail --timeout=240s >/dev/null

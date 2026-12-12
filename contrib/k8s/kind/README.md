@@ -73,7 +73,7 @@ refuses a harness and inventory that disagree. The report counts them per
 mode, and never calls one "verified needed" without a removal experiment:
 
 ```bash
-HARNESS_WORKAROUNDS_OFF=apply-order bash contrib/k8s/kind/harness.sh all
+HARNESS_WORKAROUNDS_OFF=mcp-mail-image-unpublished bash contrib/k8s/kind/harness.sh all
 ```
 
 A run that still passes with a block off, and that reached the block, is the
