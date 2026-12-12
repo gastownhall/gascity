@@ -401,6 +401,8 @@ func TestK8sCredentialProducersRejectInvalidInputWithoutReplacingSecret(t *testi
 			{"refresh-only", fmt.Sprintf(`{"claudeAiOauth":{"refreshToken":%q}}`, credentialRefreshSentinel)},
 			{"empty-access", `{"claudeAiOauth":{"accessToken":""}}`},
 			{"numeric-access", `{"claudeAiOauth":{"accessToken":123}}`},
+			{"two-documents", `{"claudeAiOauth":{"accessToken":"a1"}}{"claudeAiOauth":{"accessToken":"a2"}}`},
+			{"trailing-object", `{"claudeAiOauth":{"accessToken":"a1"}}{}`},
 		} {
 			t.Run(path+"/"+tc.name, func(t *testing.T) {
 				f := newCredentialFixture12(t)

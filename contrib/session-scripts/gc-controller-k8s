@@ -92,8 +92,8 @@ sync_creds() (
   tmp=$(umask 077 && mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
 
-  # Access-only copy; empty output (exit 4 under -e) means no usable access token.
-  if ! jq -e 'if (.claudeAiOauth.accessToken | type == "string" and length > 0) then del(.. | .refreshToken?) else empty end' \
+  # Access-only copy of exactly one JSON document; empty output (exit 4 under -e) means no usable access token.
+  if ! jq -s -e 'if length == 1 and (.[0] | type == "object") and (.[0].claudeAiOauth.accessToken | type == "string" and length > 0) then .[0] | del(.. | objects | .refreshToken) else empty end' \
       "$cred_file" >"$tmp/.credentials.json" 2>/dev/null; then
     echo "sync-creds: $cred_file has no usable claudeAiOauth.accessToken; Secret left unchanged" >&2
     return 1
