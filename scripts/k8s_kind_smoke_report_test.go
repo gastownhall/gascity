@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -101,6 +102,37 @@ func TestKindSmokePortedInventoryBindsMarkersToDefectOwners(t *testing.T) {
 	}
 	if inventory.Schema != "gascity.k8s-kind-smoke.workaround-inventory/v1" {
 		t.Error("ported inventory lost the agreed schema")
+	}
+}
+
+// TestKindSmokeHarnessOnlyReferencesContribK8sPathsThatExist keeps the lane
+// from drifting behind a rename in contrib/k8s: a path the harness applies,
+// builds or copies that is gone from the tree ends the run at that stage, and
+// nothing else in the unit tier would notice (the lane itself is advisory).
+func TestKindSmokeHarnessOnlyReferencesContribK8sPathsThatExist(t *testing.T) {
+	root := repoRoot(t)
+	source, err := os.ReadFile(filepath.Join(root, "contrib/k8s/kind/harness.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pathRef := regexp.MustCompile(`contrib/k8s(?:/[A-Za-z0-9._-]+)*`)
+	seen := map[string]bool{}
+	for _, line := range strings.Split(string(source), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		for _, ref := range pathRef.FindAllString(line, -1) {
+			if seen[ref] {
+				continue
+			}
+			seen[ref] = true
+			if _, err := os.Stat(filepath.Join(root, ref)); err != nil {
+				t.Errorf("harness.sh references %s, which does not exist in the tree: %v", ref, err)
+			}
+		}
+	}
+	if len(seen) == 0 {
+		t.Fatal("found no contrib/k8s path in harness.sh; the scan matched nothing")
 	}
 }
 
