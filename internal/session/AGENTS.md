@@ -83,6 +83,13 @@ evidence from tests, source, an issue, or a commit.
 - Do not make ordinary config names or `template:<name>` values act like live
   session targets.
 
+## Fresh restart handoff
+
+A fresh-mode reassignment records a pending restart before stopping its runtime.
+Only a successful stop may rotate its session key and mark it asleep. A default
+or follow-up submit to a non-running session with a pending restart queues for
+the controller's next incarnation instead of starting it.
+
 ## Startup Fencing Pitfalls
 
 - `Store.Tx` groups rollback writes but cannot read, so it does not fence a

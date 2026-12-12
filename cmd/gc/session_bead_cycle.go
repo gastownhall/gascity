@@ -194,8 +194,8 @@ func freshAnchorCycleSkippable(terminal bool, assignee string, err error, identi
 // snapshot (write-returns-Info).
 //
 // The teardown path mirrors the agent-initiated restart handoff
-// (`gc runtime request-restart`): kill the process, reset the named-session
-// circuit breaker (a cycle is deliberate, not a crash — accumulated breaker
+// (`gc runtime request-restart`): record the restart request, kill the process,
+// reset the named-session circuit breaker (a cycle is deliberate, not a crash — accumulated breaker
 // state must not block the post-cycle wake), optionally rotate session_key
 // for providers that accept --session-id, then apply RestartRequestPatch so
 // the next wake observes firstStart=true and uses the fresh-wake
@@ -205,8 +205,8 @@ func freshAnchorCycleSkippable(terminal bool, assignee string, err error, identi
 // A cycle that ran records a session.draining event on rec naming the session
 // and carrying the previous and new bead ids, so the kill is attributable from
 // `gc events` without reading the supervisor log. Every early return (no store,
-// no new bead, failed kill, failed breaker reset, failed handoff write) records
-// nothing. A nil rec is allowed and records nothing.
+// no new bead, failed request write, failed kill, failed breaker reset, or
+// failed handoff write) records nothing. A nil rec is allowed and records nothing.
 func cycleAliveSessionForFreshReassign(
 	cityPath string,
 	rec events.Recorder,
@@ -231,6 +231,14 @@ func cycleAliveSessionForFreshReassign(
 		return false, nil
 	}
 	prevBeadID := strings.TrimSpace(info.CurrentlyProcessingBeadID)
+	// Make the restart visible before the runtime disappears. If the stop or
+	// handoff fails, the controller can still process this restart request.
+	if err := sessionFrontDoor(store).ApplyPatch(info.ID, sessionpkg.RestartPendingPatch()); err != nil {
+		if stderr != nil {
+			fmt.Fprintf(stderr, "session reconciler: recording fresh-cycle restart request for %s: %v\n", name, err) //nolint:errcheck
+		}
+		return false, nil
+	}
 	if err := controllerKillSessionRow(cityPath, store, sp, cfg, info); err != nil {
 		if stderr != nil {
 			fmt.Fprintf(stderr, "session reconciler: stopping fresh-cycle %s: %v\n", name, err) //nolint:errcheck
