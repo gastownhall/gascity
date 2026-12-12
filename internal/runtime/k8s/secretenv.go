@@ -56,14 +56,11 @@ var podEnvSkipKeys = map[string]bool{
 	"CLAUDE_CONFIG_DIR":        true,
 }
 
-// podEnvSkipPrefix marks the city-scope identity keys gc init consumes; they
-// never reach the pod either.
-const podEnvSkipPrefix = "GC_K8S_CITY_"
-
 // podEnvSkipped reports whether a forwarded key is controller-only: neither a
-// Pod-spec entry nor a private one.
+// Pod-spec entry nor a private one. Keys with the GC_K8S_CITY_ prefix are the
+// city-scope identity keys gc init consumes; they never reach the pod either.
 func podEnvSkipped(key string) bool {
-	return podEnvSkipKeys[key] || strings.HasPrefix(key, podEnvSkipPrefix)
+	return podEnvSkipKeys[key] || strings.HasPrefix(key, "GC_K8S_CITY_")
 }
 
 // podSpecEnvKeep names forwarded keys that stay literal Pod-spec entries on
