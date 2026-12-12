@@ -52,29 +52,12 @@
       "removal_condition": "per engine: build every image through make targets with that engine, probe bead closes"
     },
     {
-      "id": "apply-order",
+      "id": "mcp-mail-image-unpublished",
       "source": "harness-marker",
       "stage": "deploy",
-      "defect": "kubectl apply -f contrib/k8s/ applies namespaced objects before namespace.yaml (lexical order)",
-      "defect_on_main": "contrib/k8s/*.yaml file names (namespace.yaml sorts after dolt-*, mcp-mail-*, controller-rbac.yaml)",
+      "defect": "the mcp-mail Deployment names gc-mcp-mail:latest, an image nothing builds or publishes (no make target builds it)",
+      "defect_on_main": "contrib/k8s/mcp-mail-deployment.yaml:41; no docker-mail make target",
       "owner_beads": [
-        "ga-61pa5gih.7 (F5a; open, ready-to-build)"
-      ],
-      "modes": {
-        "probe": "applied",
-        "claude": "applied"
-      },
-      "necessity_evidence": "journal 23:24 first apply FAIL, re-run succeeds",
-      "removal_condition": "after ga-61pa5gih.7: single kubectl apply -f contrib/k8s/ on an empty cluster succeeds first time, probe bead closes"
-    },
-    {
-      "id": "mcp-mail-nonnumeric-user",
-      "source": "harness-marker",
-      "stage": "deploy",
-      "defect": "Dockerfile.mail sets USER mcp-mail (a name); the Deployment sets runAsNonRoot without runAsUser, so CreateContainerConfigError; the manifest also names an image nothing publishes",
-      "defect_on_main": "contrib/k8s/Dockerfile.mail:108; contrib/k8s/mcp-mail-deployment.yaml:32",
-      "owner_beads": [
-        "ga-61pa5gih.7 (F5b)",
         "ga-2dd6hj4q (image target)"
       ],
       "modes": {
@@ -84,8 +67,8 @@
       "mode_notes": {
         "probe": "applied (mcp-mail rollout is waited on even though the probe sends no mail)"
       },
-      "necessity_evidence": "journal 23:31",
-      "removal_condition": "after ga-61pa5gih.7: drop the securityContext patch (keep only the image override until the image is published), mcp-mail rolls out, probe bead closes"
+      "necessity_evidence": "the Makefile has no target that builds gc-mcp-mail and no registry publishes it, so only the image the harness builds can start; the numeric-USER and apply-order defects this id once covered are fixed in the manifests (ga-61pa5gih.7, live run ga-1yqgzlcf)",
+      "removal_condition": "after ga-2dd6hj4q: the manifest names an image a make target builds or a registry publishes; drop the image override, mcp-mail rolls out, probe bead closes"
     },
     {
       "id": "split-brain",
