@@ -1855,6 +1855,11 @@ var supervisorServiceEnvNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // passthroughEnv (cmd_start.go) to decide which non-GC_-prefixed vars reach
 // every spawned agent session — one list, not two that have to be kept in
 // sync by hand.
+//
+// GC_BD_VERSION_GUARD (bdVersionGuardEnv) is here because the supervisor's
+// bd range check (supervisorCheckBDRange) reads the override from its own
+// environment: `GC_BD_VERSION_GUARD=warn gc start` must reach the service
+// file, and units written by gc 1.5.2 carry it already.
 var supervisorServiceEnvKeys = map[string]bool{
 	// beads' pooled per-I/O deadline overrides (#1861 rationale, like the
 	// GC_DOLT_* keys). The supervisor's in-process store opens honor ONLY the
@@ -1875,6 +1880,7 @@ var supervisorServiceEnvKeys = map[string]bool{
 	"CLAUDE_CODE_OAUTH_TOKEN":                  true,
 	"CLAUDE_CODE_SUBAGENT_MODEL":               true,
 	"CLAUDE_CONFIG_DIR":                        true,
+	bdVersionGuardEnv:                          true,
 	"GC_DOLT_LOGLEVEL":                         true,
 	"GC_DOLT_PASSWORD":                         true,
 	"GC_DOLT_USER":                             true,

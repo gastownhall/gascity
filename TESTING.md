@@ -175,6 +175,119 @@ come from pinned data deps, not the host: a go_test passes their
 `internal/testenv`), and Bazel-built helper binaries by `$(rootpath)` in an
 env var the test reads with `bazeltest.DataPath` instead of `go build`.
 
+### Darwin compile and lint check
+
+A Go file that build constraints keep out of a Linux build (`_darwin.go`,
+`//go:build !linux`) is neither compiled nor linted by the unit lane, so a
+change can be green there and break the macOS tier. One test target closes
+that gap on Linux:
+
+```bash
+bazel test --config=ci //tools/darwincheck:darwin_check_test
+```
+
+It runs in the unit lane with the rest of `bazel test //...`. The test body is
+`exit 0`; the check happens while Bazel builds its inputs. Every first-party
+`go_library`, `go_binary` and `go_test` is built for `darwin_arm64` in rules_go's
+pure mode (no cgo, as the release build) and never linked, and the nogo
+validation of each compile (the type check plus every analyzer `tools/nogo`
+bundles) runs on the darwin file set. `go_darwin_check_test`
+(`tools/bazel/rules/go_darwin_check.bzl`) applies that configuration to its
+deps only, so the Linux build of the same targets is untouched and shares its
+cache with everything else.
+
+**Reading a red result.** A failure shows up as
+`//tools/darwincheck:darwin_check_test FAILED TO BUILD`, never as a test
+failure, and the build log above it names the file and line, for example
+`internal/hostboot/hostboot_darwin.go:21:24: unnecessary conversion (unconvert)`
+(an analyzer finding, from a `Validating nogo output for //pkg:pkg` error) or
+`internal/runtime/acp/proctable.go:117:58: not enough arguments in call to
+proctable.ProcessEnvValue` (a type error in a darwin-only file's caller). Fix
+the file, or its caller, as for any Linux nogo finding; `//nolint:<linter>`
+works the same way. To rebuild only the failing package for darwin:
+`bazel build --platforms=@rules_go//go/toolchain:darwin_arm64
+--@rules_go//go/config:pure //internal/hostboot:hostboot` (no `--config=ci`:
+that config is defined for `test` only; the build still prints the nogo finding).
+
+**The target list is generated.** `tools/darwincheck/BUILD.bazel` is written by
+`tools/bazel/darwin_check.py` (run by `make bazel-sync`, which the "BUILD files
+in sync" CI job checks, so a new Go package joins the check without a hand
+edit; `python3 tools/bazel/darwin_check.py --check` reports drift without
+writing). Its deps are every `go_library`, `go_binary` and `go_test` that is
+visible to `//tools/darwincheck`; `REPO.bazel` makes every target without
+explicit visibility visible to that package. A target that sets its own
+restricted visibility is left out, and the generated file lists it in a
+comment, only when something listed already builds it (a binary's `*_lib`
+library, a nogo analyzer's test-only internals) or it is one of the
+`//cmd/gc` test variants `//cmd/gc:gc` covers. Any other restricted target
+makes the generator exit 1 naming it: add `//tools/darwincheck:__pkg__` to its
+visibility. Never list a `go_test_run`, `go_variant_test` or a sim-corpus
+target by hand; the rule fails at analysis when a dep contributes no nogo
+validation, so a target of another kind cannot sit in the list unchecked.
+
+**What it covers, and what it does not.** It catches compile errors (types,
+undefined names, wrong arity) and every nogo finding in the darwin file set of
+a package: the class of failure behind ga-47doqg. It does not run anything
+darwin, so runtime behavior stays with the Mac tier (`mac-regression.yml`,
+`mac-quality`, on `needs-mac` PRs). It does not cover code behind cgo on darwin
+(pure mode compiles the no-cgo variant), a failure that only appears when
+linking, or `darwin_amd64`: a file named `*_darwin_amd64.go` or behind a
+`//go:build` pairing darwin with `amd64` is never compiled by it. The
+`dashboardspa` package embeds its committed `dist/` copy on darwin
+(`dist_in_sync_test` keeps it identical to the Bazel-built bundle) because the
+Vite build does not run under a darwin target platform.
+
+**In `make lint`, not in `make lint-changed`.** `make lint` requests the darwin
+validations: with `time.Unix(tv.Sec,` changed to `time.Unix(int64(tv.Sec),` at
+`internal/hostboot/hostboot_darwin.go:21` it exits 2 with `unnecessary
+conversion (unconvert)`, and `bazel build --output_groups=nogo_fix
+//tools/darwincheck:darwin_check_test` fails the same way in seconds.
+`make lint-changed` does not: it builds `//<dir>:all` for the directory of each
+changed Go file, and no Go file lives in `tools/darwincheck/`, so a change that
+touches only a darwin file is not seen by it. For such a change run `make lint`,
+`bazel test //tools/darwincheck:darwin_check_test`, or the unit lane (`make
+test`, the pre-push hook). The darwin check is the Linux-hosted substitute for
+the macOS job's golangci-lint and `go vet`, not a replacement for them, so `.golangci.yml` and `tools/nogo/config.json` still
+have to be kept in step with each other as before. When you reproduce a
+golangci-lint result for a darwin file by hand
+(`GOOS=darwin GOARCH=arm64 golangci-lint run ./...`), give it a fresh cache,
+`GOLANGCI_LINT_CACHE=$(mktemp -d)`: it replays stale cached results and a
+cold run over the whole tree takes tens of minutes, which is why this check
+runs nogo in Bazel instead.
+
+**Beads and cgo.** `github.com/steveyegge/beads`' root library depends on its
+`embeddeddolt` package, whose cgo dependencies cannot cross-compile without a
+darwin C toolchain. `third_party/patches/beads_pure.patch` (listed in
+`MODULE.bazel`'s beads `go_deps.module_override`) makes that one dep a `select`
+on rules_go's `pure` flag, dropped in pure mode and kept everywhere else, so
+Linux builds are unchanged. A beads bump that moves the patched lines makes the
+patch fail to apply, which fails the whole Bazel build of the bump PR at
+repository fetch; that is intended (Bazel tolerates a moved hunk and a changed outer context line,
+but not a removed `-` line that no longer exists, which is what a bump that
+touches the `embeddeddolt` dep does), and the fix is to regenerate the patch:
+
+```bash
+# 1. Find the unpatched root BUILD.bazel gazelle generates for the new beads
+#    (it is under the repository's external directory after a fetch):
+d=$(bazel info output_base)/external/gazelle++go_deps+com_github_steveyegge_beads
+mkdir -p /tmp/beads-pure/a /tmp/beads-pure/b
+# 2. a/ is that file with the beads_pure.patch hunks reverted (or the file as
+#    fetched when the patch fails to apply), b/ the same file with:
+#    - a `config_setting(name = "pure_go", flag_values =
+#      {"@io_bazel_rules_go//go/config:pure": "true"})` above `go_library(name = "beads")`;
+#    - "//internal/storage/embeddeddolt" removed from that library's deps and
+#      added back as `+ select({":pure_go": [], "//conditions:default":
+#      ["//internal/storage/embeddeddolt"]})`.
+cp "$d/BUILD.bazel" /tmp/beads-pure/a/BUILD.bazel   # then edit b/BUILD.bazel
+(cd /tmp/beads-pure && diff -u a/BUILD.bazel b/BUILD.bazel) \
+  | sed -e '1s/\t.*//' -e '2s/\t.*//' > third_party/patches/beads_pure.patch
+```
+
+Inside beads' own repository the flag is `@io_bazel_rules_go//go/config:pure`;
+from this module it is `@rules_go//go/config:pure`. A `config_setting` on a
+flag needs `flag_values`, and `REPO.bazel`'s `default_visibility` reaches only
+targets that set no `visibility` of their own.
+
 ### Nightly fresh test run
 
 `bazel-nightly.yml` passes `fresh-test-results: true` to every `bazel.yml`
@@ -200,9 +313,38 @@ Run the same thing locally with:
 bazel test //... --config=fresh
 ```
 
-The nightly run also adds `//test/acceptance:acceptance_realtime_tests` to
-the acceptance lane: the timer-bound acceptance rows at their real timers,
-which PR and push runs shorten (next section).
+### Real-timer lanes
+
+Two lanes run timer-bound tests at their real timers, beside the lanes that
+run the same tests on every pull request:
+
+| Lane | Runs | What PR runs do instead |
+|---|---|---|
+| `acceptance-realtime` | `//test/acceptance:acceptance_realtime_tests` (`REALTIME_TESTS`) | shorten the quiescence window and the proxy idle timeout (next section) |
+| `integration-packages-realtime` | `//test/conversationlane:conversationlane_realtime_tests` (`REALTIME_TWINS`) | run the same X2 host (both store arms) and X8 targets, at the same 2-minute controller lane lease for now |
+
+`bazel.yml` starts both on the nightly schedule (`bazel-nightly.yml`), on
+every dispatch, RC Gate's included, and on fresh runs, in every execution
+mode. They never start on a pull request, merge group or push, and they are
+never path-gated. They gate like any other lane, so a red one fails the
+nightly, a dispatch and RC Gate. On the nightly, the `realtime-alert` job
+opens, or comments on, the open `realtime-nightly` issue. The issue names the
+red lanes and links the commits since the last green nightly. Check that
+issue before you debug a red dispatch.
+
+The conversation-lane twins run their targets' exact flags (`SOLO_ARGS` in
+`test/conversationlane/BUILD.bazel`) with no extra env. The suite's name must
+not end in `_integration_solo_tests`: `tools/bazel/integration_suite.py` adds
+every suite with that suffix to `//test:integration_packages`, and the twins
+would then run on every pull request.
+`scripts/conversationlane_targets_test.go` keeps the suite name off that
+suffix. To run a lane on a branch, or by hand:
+
+```bash
+gh workflow run bazel.yml --ref <branch>
+bazel test --config=ci --config=acceptance //test/acceptance:acceptance_realtime_tests
+bazel test --config=ci --config=integration-packages //test/conversationlane:conversationlane_realtime_tests
+```
 
 ### Test-only timer hooks
 
@@ -231,7 +373,8 @@ whether the hook is active or ignored, and the quiescence rows fail unless gc
 reports it active. They also fail unless the `gc` on their PATH, the one exec
 orders and pack scripts run, is the binary under test, and whenever an order
 they run fails. `test/acceptance/BUILD.bazel` sets both variables
-(`SOLO_ENV`); its `REALTIME_TESTS` run the same rows with neither, nightly.
+(`SOLO_ENV`); its `REALTIME_TESTS` run the same rows with neither, in the
+`acceptance-realtime` lane (Real-timer lanes, above).
 
 ### Lane failpoints
 
@@ -518,7 +661,8 @@ executed tests. Pass one `PHASE=FILE` per invocation; `--json-out PATH`
 writes the machine-readable report (schema 1), `--allow-missing` shows an
 absent file as "no BEP file" instead of failing, and `--top N` sizes the
 slowest list. In CI, each `bazel.yml` lane (unit, acceptance,
-integration-packages, integration-smoke, integration) uploads its BEP file, redacted to the fields the report reads
+integration-packages, integration-smoke, integration, split-strict,
+acceptance-realtime, integration-packages-realtime) uploads its BEP file, redacted to the fields the report reads
 (`internal/testpolicy/bepsummary/redact.jq`: a raw BEP file holds the
 expanded command line, including `--remote_executor`), and the
 `bazel / test cache report` job reports them in one table in its job
@@ -1788,7 +1932,9 @@ all-source audit while staying outside untagged and Small debt.
 | Medium owner | `internal/runtime/exec` package `exec` | TestMain: tmux | ga-cp3hwi | runtime exec TestMain is the checked Medium owner that confines the exec op's tmux clients to a private socket root; TestMain points the binary at a private TMUX_TMPDIR and drops TMUX/TMUX_PANE before any test runs, so the tmux commands the exec provider sends over a host-run exec op never reach the developer's tmux server; TestExecOpTmuxClientsCannotReachTheHostServer guards it | P0.4c-tmux | 2026-12-31 |
 | Medium owner | `internal/runtime/herdr` package `herdr` | TestServerAliveDetectsLiveServer: net_listen | ga-cp3hwi | herdr live-server liveness regression is a checked Medium stream-listener owner; the Unix stream listener is confined to TestServerAliveDetectsLiveServer and closed by test cleanup | P0.4c-listener | 2026-12-31 |
 | Medium owner | `internal/runtime/herdr` package `herdr` | TestServerAliveRejectsStaleSocket: net_listen | ga-cp3hwi | herdr stale-socket liveness regression is a checked Medium stream-listener owner; the Unix stream listener is confined to TestServerAliveRejectsStaleSocket and closed before liveness detection | P0.4c-listener | 2026-12-31 |
+| Medium owner | `internal/runtime/k8s` package `k8s` | TestCredCopyAndClaudeConfigDirShareOneValue: subprocess | ga-dwj6o3el | credential copy and the adapter config pin share one destination through the emitted shell; one lexical CommandContext executes the generated entrypoint with private fake tools and owned path remapping; cp only records its destination and base64/su stop before launcher writes, with no live Secret or inherited environment | retain the real shell expansion boundary across default, dynamic, explicit and numeric-user HOME shapes | 2026-12-31 |
 | Medium owner | `internal/runtime/k8s` package `k8s` | TestDynamicUserWrapperPreservesCommand: subprocess | ga-cp3hwi | Kubernetes launch-command transport regression is a checked Medium subprocess owner; the /bin/sh executions are confined to TestDynamicUserWrapperPreservesCommand; test-owned su and tmux scripts receive a private PATH and temporary files, so a real shell verifies the decoded command reaches tmux as one argument | P0.4b | 2026-12-31 |
+| Medium owner | `internal/runtime/k8s` package `k8s` | TestPodClaudeTrustBeforeLaunch: subprocess | ga-61pa5gih.6 | pod trust preparation is a checked Medium shell and provider-state composition owner; only TestPodClaudeTrustBeforeLaunch starts shells; test-owned provider and tmux doubles observe actual work directories in private HOME, config and mount paths, with no real provider or Kubernetes process | retained shell/provider-state boundary | 2026-12-31 |
 | Medium owner | `internal/runtime/tmux` package `tmux` | TestMain: environment, tmux | ga-cp3hwi | runtime tmux TestMain is the checked Medium owner for isolated tmux process and socket cleanup; only declared environment and tmux calls lexically inside TestMain leave Small debt | P0.4c-tmux | 2026-12-31 |
 | Medium owner | `internal/session/sessiontest` package `sessiontest_test` | TestNoCityRefusalWithoutTheGateExits: subprocess | ga-cp3hwi | the no-city gate's unarmed self-test is a checked Medium subprocess owner; the probe process is confined to TestNoCityRefusalWithoutTheGateExits, which re-execs the test binary on its own probe: a refusal in a binary that does not run the gate exits that binary, so only a real child run shows it failing before its test can pass | P0.4b | 2026-12-31 |
 | Medium owner | `internal/session` package `session` | TestNoCityGateFailsTheRun: subprocess | ga-cp3hwi | the no-city gate's self-test is a checked Medium subprocess owner; the probe processes are confined to TestNoCityGateFailsTheRun, which re-execs the test binary on its own probe: the gate decides the exit code of a whole test binary after its last test, so only a real child run shows an undeclared refusal failing a run whose tests all pass | P0.4b | 2026-12-31 |
@@ -1804,6 +1950,8 @@ all-source audit while staying outside untagged and Small debt.
 | Medium owner | `scripts` package `scripts_test` | TestGoModVerifyCacheDetectsTamperedModules: subprocess | ga-cp3hwi | the CI Go module cache verification proof is a checked Medium subprocess owner; the go and bash subprocesses are confined to TestGoModVerifyCacheDetectsTamperedModules, which exists to run .github/scripts/go-mod-download-retry.sh and .github/scripts/go-mod-verify-cache.sh with the real go command against a file:// module proxy and an isolated module cache, then tamper with the cached zip: the claim under test is the go command's own trust of a cached .ziphash, so only the real go command can prove the verify step catches what it accepts | P0.4b | 2026-12-31 |
 | Medium owner | `scripts` package `scripts_test` | TestMakeInstallOapiCodegenRetriesTransientGoInstallFailure: subprocess | ga-6hg5mi | the install-oapi-codegen retry proof is a checked Medium subprocess owner; the make subprocess is confined to TestMakeInstallOapiCodegenRetriesTransientGoInstallFailure, which exists to exercise the install-oapi-codegen recipe end to end: a Make recipe is shell, so only a real make run against a PATH-injected fake go can prove the retry and fail-closed paths | P0.4b | 2026-12-31 |
 | Medium owner | `scripts` package `scripts_test` | TestProviderOverridesAndSuiteContractsCrossMakeIsolation: subprocess | ga-cp3hwi | Make/provider and suite-contract proof is a checked Medium owner; the six isolated Make invocations are confined to TestProviderOverridesAndSuiteContractsCrossMakeIsolation | P0.1 | 2026-12-31 |
+| Medium owner | `scripts` package `scripts_test` | TestWindowsCompileJobDiscoversAllPackagesAndPropagatesFailures: subprocess | ga-c6388sbg | the checked-in Windows compile job selects complete module package sets and propagates compiler failures; one lexical CommandContext runs the actual job shell in an owned module fixture with a private recording Go CLI double, synthetic inputs, bounded execution and no compiler/network/credential access | retain the real shell selection and exit-status boundary; real Windows Actions proof remains separate | 2026-12-31 |
+| Medium owner | `scripts` package `scripts_test` | TestWindowsRequiredAggregatesRejectNonSuccess: subprocess | ga-c6388sbg | the actual required aggregate scripts fail closed on every non-success Windows result; one lexical CommandContext executes each checked-in aggregate script with owned summary paths, synthetic NEEDS_JSON, a private environment and a bounded deadline; no live Actions or repository setting is changed | retain execution of the exact source aggregate rather than duplicating its decision algorithm | 2026-12-31 |
 | Medium owner | `tools/nogo/nolinttest` package `nolinttest_test` | TestNolintNeverSuppressesStoreclass: subprocess | ga-cp3hwi | the storeclass nolint-suppression proof is a checked Medium subprocess owner; the nogo subprocess per case is confined to TestNolintNeverSuppressesStoreclass, which exists to run the Bazel-built nogo binary over a fixture under every nolint spelling and placement: nolint handling lives in rules_go's patched nogo driver, not in the storeclass analyzer, so only a real nogo run can prove that no directive suppresses a storeclass finding | P0.4b | 2026-12-31 |
 | Small debt ratchet | `cmd/gc` untagged test source | cwd | ga-cp3hwi | untagged Small cmd/gc cwd call/file totals cannot grow; reductions are banked by regenerating test/test-resource-counts.toml; non-Medium lexical owners restore or eliminate every cwd mutation | D5/D6 | 2026-12-31 |
 | Small debt ratchet | `cmd/gc` untagged test source | environment | ga-cp3hwi | untagged Small cmd/gc environment call/file totals cannot grow; reductions are banked by regenerating test/test-resource-counts.toml; non-Medium lexical owners restore or eliminate every process-environment mutation | D5/D6/E6 | 2026-12-31 |
@@ -1886,6 +2034,19 @@ merge conflict:
 A ledger that still carries a leftover per-row count from before policy version
 3 fails to parse with a message naming the key. Delete the key and regenerate;
 the count it held now lives in the counts file.
+
+Every pull request gets a census growth report, produced by
+`scripts/census-growth.go` from the base and head copies of the counts file and
+`test/test-resources.toml` and written to the job summary (same-repo pull
+requests also get one updatable comment). For each counted policy row it shows
+the aggregate and Small calls and files before and after, then the changed
+records, and labels a decrease matched by an equal increase of the same resource
+elsewhere as moved. **GROWTH** means a figure increased or a record was added;
+**POLICY-ROW** means any policy row was added, removed or changed, including
+`expires` and `owner_bead`, which the counts do not cover. The workflow is
+report-only: it never fails a run for growth and decides nothing. To make it blocking, add
+`--enforce` to the command in `.github/workflows/census-growth.yml`; a maintainer
+then clears a flagged pull request with the `ledger-growth-approved` label.
 
 ## Five test categories, clear boundaries
 
@@ -2046,7 +2207,7 @@ golangci-lint; staticcheck findings are suppressed by check name
 | --- | --- |
 | `make lint` (= `make vet`) | `bazel build --keep_going --output_groups=nogo_fix //...`: every package's nogo analysis, no linking. |
 | `make lint-changed` | The same for the Bazel packages of changed Go files (`LINT_CHANGED_SCOPE=staged\|tracked\|worktree`); pre-commit uses `staged`. |
-| `make lint-golangci`, `make vet-go` | golangci-lint and `go vet` outside Bazel, for the macOS quality job (darwin-only files the Linux nogo build does not compile). |
+| `make lint-golangci`, `make vet-go` | golangci-lint and `go vet` outside Bazel, for the macOS quality job. The Linux nogo build does not compile darwin-only files; `//tools/darwincheck:darwin_check_test` ("Darwin compile and lint check" above) does, in the unit lane, so these two are the macOS job's own whole-tree pass. |
 
 `tools/nogo/config.json` scopes the analyzers the way golangci-lint saw the
 tree (no external repos, generated `_gen.go` files, testdata) and carries the
@@ -2054,6 +2215,21 @@ path/text exclusions from `.golangci.yml`; keep the two in step while the
 macOS job still runs golangci-lint. `unused` and `unparam` report only from
 compile units that include test files, because golangci-lint analyzes a tested
 package together with its tests; see `tools/nogo/analyzers/internal/testunit`.
+
+The analyzer modules in `tools/nogo/go.mod` equal what the golangci-lint
+release pinned in the Makefile (`GOLANGCI_LINT_VERSION`) compiles in. The
+bundle record `tools/nogo/golangci-lint-bundle.txt` lists those versions,
+including gofumpt's, which `MODULE.bazel` pins. It is generated, never edited
+by hand, and covers the pinned version only. `TestAnalyzerPinsMatchGolangciLintBundle`
+(`tools/nogo/bundle_test.go`) reads the record, the Makefile, `go.mod` and
+`MODULE.bazel` offline and fails on every disagreement, naming the file to
+edit; there is no waiver list. When Renovate or a person bumps
+`GOLANGCI_LINT_VERSION`, run `scripts/nogo-bundle-record.sh` to rewrite the
+record and print the `go mod edit` and `MODULE.bazel` edits it implies, apply
+them (then `go mod tidy` in `tools/nogo`), and fix what the newer analyzers
+now report. A reviewer re-derives the record online with
+`scripts/nogo-bundle-record.sh --check`. That script needs the network, so run
+it by hand and never under `bazel test`.
 
 `make test-ci-policy` runs the focused lint-placement and formatting-scope
 contracts. A self-binding test in the CI policy package rejects any Makefile
@@ -2301,6 +2477,76 @@ migration used to fit inside it. It reproduces without gc — `bd init --server`
 against a fresh database takes ~30s and reaches the current schema,
 `bd init --server --force` against an empty one is pinned at ~5.5s and does
 not.
+
+#### Observable test logs
+
+`scripts/go-test-observable` runs `go test -json` and writes the raw JSON event
+stream to a log, so a gate can read named `PASS` events after a green run and a
+failure keeps its full output for diagnosis. This applies to the Go-native
+wrapper and the `make` targets that call it (`make test-go`, `make test-mac`,
+`make test-cmd-gc-process`); the Bazel test engine does not necessarily go
+through it. The wrapper always prints `observable go test: log=<path>` on
+stderr before running tests (housekeeping messages may come before it), so the
+path of the log it wrote is always recorded.
+
+Who owns the log decides who may delete it:
+
+| Run | Log path | Owner | Lifetime |
+|---|---|---|---|
+| Default (no `OBSERVABLE_TEST_LOG`) | `${TMPDIR:-/var/tmp}/gascity-observable-logs-<uid>/gascity-<name>.jsonl.XXXXXX` | The wrapper | Pruned once older than 72 hours |
+| `OBSERVABLE_TEST_LOG=<path>` | `<path>` | The caller | Never removed by the wrapper |
+
+The default directory is private to the user: the wrapper creates it with mode
+`0700`, tightens an existing one, and uses it only if it is a real directory
+(not a symlink) owned by the current user. If it cannot establish that
+directory it warns, writes the log directly under the scratch root, and prunes
+nothing.
+
+**The 72 hour floor.** A wrapper-owned log is kept at least 72 hours (4320
+minutes) after its last write. This is the wrapper's own pruning policy; if
+`TMPDIR` points at a directory with independent cleanup (such as a daily `/tmp`
+sweep), that cleanup can remove logs sooner. Pruning is opportunistic: it runs at the start
+of a later wrapper invocation, before the new log is allocated, and removes
+only regular files directly inside the wrapper's own directory that are older
+than the floor. It is not a scheduled job, so a log in an idle directory
+stays until the next wrapper run, and nothing outside that directory is ever
+touched. When it removes anything it prints
+`observable go test: pruned <N> expired log(s) older than 72h from <dir>`. Every
+housekeeping step is advisory: a failure is a warning and never changes the
+exit status of `go test`.
+
+**An explicit `OBSERVABLE_TEST_LOG` is caller-owned.** The wrapper deletes the
+file once, at the start of that run, and writes the new stream in its place, so
+a second run to the same path overwrites the first. It never creates the
+file's directory and never removes the file afterward. A run with an explicit
+path still prunes the default directory when that directory already exists and is
+usable (see above).
+The wrapper prints
+`observable go test: log-retention: caller-owned, never removed by the wrapper`
+for these runs and
+`observable go test: log-retention: wrapper-owned, pruned after 72h (set OBSERVABLE_TEST_LOG to keep a log)`
+for default ones. A run that falls back to the scratch root prints no
+retention note.
+
+**Keeping a log.** Give each run you want to keep its own path, in a directory
+you own and outside `gascity-observable-logs-<uid>`:
+
+```bash
+mkdir -p "$HOME/test-evidence"
+OBSERVABLE_TEST_LOG="$HOME/test-evidence/cmd-gc-$(date -u +%Y%m%dT%H%M%SZ).jsonl" \
+  make test-cmd-gc-process
+```
+
+A log from a default run can also be copied out (`cp -f <path> <your-path>`)
+within the 72 hours. Delete only logs you named yourself; the files in the
+wrapper's directory are the wrapper's to prune.
+
+**Gate records embed derived evidence.** A reviewer or deployer record states
+the counts and the named test results it read (for example, which `PASS`
+events it found and how many tests ran), not only a log path. A scratch path is
+a locator that is valid for the retention window; read the log in the same
+gate session that produced it, and do not rely on the path as the durable
+record.
 
 #### Resource isolation via gascity-test.slice
 

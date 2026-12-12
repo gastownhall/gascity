@@ -6,7 +6,7 @@ version = 1
 [[count]]
 path = ".github/workflows/ci.yml"
 resource = "test_target"
-calls = 6
+calls = 8
 
 [[count]]
 path = ".github/workflows/fork-verify.yml"
@@ -197,9 +197,39 @@ resource = "subprocess"
 calls = 2
 
 [[count]]
+path = "cmd/gc/city_store_quiesce_regression_windows_test.go"
+resource = "fixed_sleep"
+calls = 2
+tagged = true
+
+[[count]]
+path = "cmd/gc/city_store_quiesce_regression_windows_test.go"
+resource = "subprocess"
+calls = 1
+tagged = true
+
+[[count]]
+path = "cmd/gc/city_store_quiesce_windows_test.go"
+resource = "fixed_sleep"
+calls = 1
+tagged = true
+
+[[count]]
+path = "cmd/gc/city_store_quiesce_windows_test.go"
+resource = "subprocess"
+calls = 1
+tagged = true
+
+[[count]]
 path = "cmd/gc/cityinit_impl_test.go"
 resource = "slow_process_gate"
 calls = 1
+
+[[count]]
+path = "cmd/gc/claimed_work_refresh_windows_test.go"
+resource = "fixed_sleep"
+calls = 3
+tagged = true
 
 [[count]]
 path = "cmd/gc/cmd_analyze_reliability_test.go"
@@ -471,7 +501,7 @@ calls = 2
 [[count]]
 path = "cmd/gc/cmd_rig_test.go"
 resource = "http_test_server"
-calls = 6
+calls = 7
 
 [[count]]
 path = "cmd/gc/cmd_rig_test.go"
@@ -1066,6 +1096,12 @@ calls = 1
 tagged = true
 
 [[count]]
+path = "cmd/gc/native_store_direct_windows_test.go"
+resource = "subprocess"
+calls = 1
+tagged = true
+
+[[count]]
 path = "cmd/gc/nudge_dispatcher_test.go"
 resource = "fixed_sleep"
 calls = 2
@@ -1187,6 +1223,12 @@ calls = 2
 path = "cmd/gc/proc_environ_settled_test.go"
 resource = "subprocess"
 calls = 1
+
+[[count]]
+path = "cmd/gc/process_sweep_ancestor_linux_test.go"
+resource = "subprocess"
+calls = 1
+tagged = true
 
 [[count]]
 path = "cmd/gc/productmetrics_child_env_test.go"
@@ -1445,6 +1487,11 @@ calls = 1
 path = "cmd/gc/supervisor_systemd_delegate_test.go"
 resource = "http_test_server"
 calls = 3
+
+[[count]]
+path = "cmd/gc/supervisor_systemd_delegate_test.go"
+resource = "subprocess"
+calls = 1
 
 [[count]]
 path = "cmd/gc/supervisor_tmux_sockets_test.go"
@@ -1742,7 +1789,7 @@ tagged = true
 [[count]]
 path = "examples/gastown/maintenance_scripts_test.go"
 resource = "subprocess"
-calls = 91
+calls = 92
 
 [[count]]
 path = "examples/gastown/tmux_theme_script_test.go"
@@ -1763,6 +1810,11 @@ calls = 1
 [[count]]
 path = "internal/api/branch_resolver_test.go"
 resource = "subprocess"
+calls = 1
+
+[[count]]
+path = "internal/api/city_starting_test.go"
+resource = "http_test_server"
 calls = 1
 
 [[count]]
@@ -2422,6 +2474,12 @@ resource = "subprocess"
 calls = 2
 
 [[count]]
+path = "internal/pidutil/subreaper_linux_test.go"
+resource = "subprocess"
+calls = 2
+tagged = true
+
+[[count]]
 path = "internal/pidutil/testcmd_unix_test.go"
 resource = "subprocess"
 calls = 2
@@ -2464,7 +2522,7 @@ tagged = true
 [[count]]
 path = "internal/productmetrics/control_unix_test.go"
 resource = "fixed_sleep"
-calls = 1
+calls = 2
 
 [[count]]
 path = "internal/productmetrics/marker_protocol_unix_test.go"
@@ -2537,6 +2595,12 @@ calls = 1
 path = "internal/runtime/acp/lifecycle_lock_open_windows_test.go"
 resource = "subprocess"
 calls = 1
+tagged = true
+
+[[count]]
+path = "internal/runtime/acp/proctable_linux_test.go"
+resource = "subprocess"
+calls = 2
 tagged = true
 
 [[count]]
@@ -2685,7 +2749,19 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/runtime/k8s/hostenv_credentials_test.go"
+resource = "subprocess"
+calls = 1
+medium = 1
+
+[[count]]
 path = "internal/runtime/k8s/pod_prompt_test.go"
+resource = "subprocess"
+calls = 1
+medium = 1
+
+[[count]]
+path = "internal/runtime/k8s/pod_trust_test.go"
 resource = "subprocess"
 calls = 1
 medium = 1
@@ -2773,9 +2849,14 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/runtime/runtimecapability/runner_onfirstop_unix_test.go"
+resource = "listener_helper"
+calls = 1
+
+[[count]]
 path = "internal/runtime/runtimecapability/runner_test.go"
 resource = "listener_helper"
-calls = 2
+calls = 1
 
 [[count]]
 path = "internal/runtime/runtimecontract/runner_test.go"
@@ -3300,6 +3381,12 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "scripts/ci_windows_compile_test.go"
+resource = "subprocess"
+calls = 2
+medium = 2
+
+[[count]]
 path = "scripts/docker_session_protocol_test.go"
 resource = "subprocess"
 calls = 1
@@ -3543,7 +3630,7 @@ tagged = true
 [[count]]
 path = "test/acceptance/tier_b/split_storage_migrated_formula_test.go"
 resource = "subprocess"
-calls = 7
+calls = 8
 tagged = true
 
 [[count]]

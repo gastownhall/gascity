@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
 )
@@ -446,7 +447,7 @@ func TestCreateRefusesBeforeScanningWhileAnElevatedSessionCouldSurvive(t *testin
 	writeElevatedRecord(t, city, pastElevatedStart(time.Now().Add(-time.Hour)))
 	stubElevation(t, testIntegrityMedium, []proctable.ProcessRecord{{PID: 4242, Name: "claude.exe"}})
 	sp := &orphanScanProvider{Fake: runtime.NewFake()}
-	mgr := NewManagerWithOptions(beads.NewMemStore(), sp, WithCityPath(city))
+	mgr := NewManagerWithOptions(beadstest.Sessions(beads.NewMemStore()), sp, WithCityPath(city))
 
 	if err := createElevationTestSession(mgr, city); err == nil || !strings.Contains(err.Error(), "elevated") {
 		t.Fatalf("CreateSession = %v, want the elevated-session refusal", err)
@@ -461,7 +462,7 @@ func TestCreateFromAnElevatedGCRecordsTheStart(t *testing.T) {
 	city := t.TempDir()
 	stubElevation(t, testIntegrityHigh, nil)
 	sp := &orphanScanProvider{Fake: runtime.NewFake()}
-	mgr := NewManagerWithOptions(beads.NewMemStore(), sp, WithCityPath(city))
+	mgr := NewManagerWithOptions(beadstest.Sessions(beads.NewMemStore()), sp, WithCityPath(city))
 
 	if err := createElevationTestSession(mgr, city); err != nil {
 		t.Fatalf("CreateSession: %v", err)
@@ -483,7 +484,7 @@ func TestTheElevationFenceCoversAProviderThatCannotScan(t *testing.T) {
 	city := t.TempDir()
 	stub := stubElevation(t, testIntegrityHigh, nil)
 	create := func() error {
-		return createElevationTestSession(NewManagerWithOptions(beads.NewMemStore(), scanlessProvider{runtime.NewFake()}, WithCityPath(city)), city)
+		return createElevationTestSession(NewManagerWithOptions(beadstest.Sessions(beads.NewMemStore()), scanlessProvider{runtime.NewFake()}, WithCityPath(city)), city)
 	}
 
 	if err := create(); err != nil {

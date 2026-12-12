@@ -130,7 +130,11 @@ func preflight(opts SlingOpts, deps SlingDeps, querier BeadQuerier) (SlingResult
 		}
 	}
 	if shouldValidateBuiltInRouteStoreReachable(opts, deps) {
-		if err := validateBuiltInRouteStoreReachable(deps, opts.BeadOrFormula, a); err != nil {
+		routedID := opts.BeadOrFormula
+		if opts.InlineText {
+			routedID = NewBeadPreviewID
+		}
+		if err := validateBuiltInRouteStoreReachable(deps, routedID, a); err != nil {
 			return result, fmt.Errorf("%w", err)
 		}
 	}
@@ -1194,6 +1198,7 @@ func validateBuiltInRouteStoreReachable(deps SlingDeps, beadID string, a config.
 	}
 	return &CrossStoreRouteError{
 		BeadID:            beadID,
+		NewBead:           beadID == NewBeadPreviewID,
 		StoreRef:          deps.StoreRef,
 		Target:            a.QualifiedName(),
 		ReachableStoreRef: agentutil.AgentReachableStoreLabel(&a, deps.CityPath, deps.CityName, deps.Cfg),
@@ -2135,9 +2140,14 @@ func checkLegacySourceWorkflowConflict(deps SlingDeps, beadID, formulaName strin
 			return fmt.Errorf("list convoy-tracked live workflows for %s: %w", beadID, err)
 		}
 	}
+	// A root found only here carries no gc.source_bead_id, so `gc workflow
+	// delete-source` cannot clear it; the conflict records which roots those
+	// are so the hint names a remedy that works for each.
+	var convoyTracked []string
 	for _, root := range convoyRoots {
 		if !slices.Contains(ids, root.ID) {
 			ids = append(ids, root.ID)
+			convoyTracked = append(convoyTracked, root.ID)
 		}
 	}
 
@@ -2145,9 +2155,11 @@ func checkLegacySourceWorkflowConflict(deps SlingDeps, beadID, formulaName strin
 		return nil
 	}
 	slices.Sort(ids)
+	slices.Sort(convoyTracked)
 	return &sourceworkflow.ConflictError{
-		SourceBeadID: beadID,
-		WorkflowIDs:  ids,
+		SourceBeadID:             beadID,
+		WorkflowIDs:              ids,
+		ConvoyTrackedWorkflowIDs: convoyTracked,
 	}
 }
 

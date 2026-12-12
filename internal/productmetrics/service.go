@@ -193,6 +193,7 @@ type serviceDependencies struct {
 	storageHooks                storageTestHooks
 	disableUploaderWait         time.Duration
 	disableStateWait            time.Duration
+	disableFinalStateWait       time.Duration // post-uploader state-lock bound; zero = the initial bound
 	disableCleanupBudget        spoolWorkBudget
 	beforeDisableUploaderLock   func()
 	controlCloseError           func(controlCloseTarget) error

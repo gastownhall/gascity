@@ -406,7 +406,7 @@ remove them.
 | `status/human-review-required` | Opt-out from auto-merge; waits for a co-maintainer |
 | `needs-architectural-review` | Permanent hold pending architectural review; blocks auto-merge |
 | `status/needs-bugflow` | Bugflow investigation requested on an issue |
-| `needs-mac`, `needs-review-formulas` | Run optional CI lanes on this PR (`needs-mac` adds the full Mac tier; the Mac smoke tier runs on every non-docs PR) |
+| `needs-mac`, `needs-review-formulas` | Run optional CI lanes on this PR. On a non-draft PR from a branch of this repository, `needs-mac` runs the Mac smoke and full tiers on each new head. Without the label, that PR runs the Mac smoke tier when it targets a `hotfix/**` or `release/**` branch, and no Mac tier when it targets `main` (the nightly schedule runs them there). On a fork PR, `needs-mac` runs both tiers once, when the label is added, and only for a trusted author |
 
 ## Questions
 
