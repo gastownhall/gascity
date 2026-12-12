@@ -9,6 +9,8 @@ go_test(
         "embedded_pack_test.go",
         "exampledir_test.go",
         "gastown_test.go",
+        "jsonl_archive_retain_helpers_test.go",
+        "jsonl_archive_retain_plan_test.go",
         "main_test.go",
         "maintenance_bd_integration_test.go",
         "maintenance_installed_layout_test.go",
