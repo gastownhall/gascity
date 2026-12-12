@@ -5334,7 +5334,7 @@ func (cr *CityRuntime) recordPreservedShutdownTrace() {
 // reads the store no further. The refusal itself is printed by
 // markCityStopSessionSleepReason.
 func shutdownStoreAfterProbe(store beads.SessionStore, stderr io.Writer) (beads.SessionStore, error) {
-	if markCityStopSessionSleepReason(sessionFrontDoor(store.Store), stderr) {
+	if markCityStopSessionSleepReason(sessionpkg.NewStore(store), stderr) {
 		return store, nil
 	}
 	fmt.Fprintln(stderr, "gc stop: bead store unavailable, stopping sessions without bead bookkeeping (session sleep reasons are not recorded)") //nolint:errcheck // best-effort warning
