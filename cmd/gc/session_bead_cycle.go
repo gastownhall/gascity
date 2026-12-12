@@ -233,10 +233,14 @@ func cycleAliveSessionForFreshReassign(
 	prevBeadID := strings.TrimSpace(info.CurrentlyProcessingBeadID)
 	// Make the restart visible before the runtime disappears. If the stop or
 	// handoff fails, the controller can still process this restart request.
-	if err := sessionFrontDoor(store).ApplyPatch(info.ID, sessionpkg.RestartPendingPatch()); err != nil {
+	res, err := sessionFrontDoor(store).Commit(sessionpkg.Decide(info, sessionpkg.FactsLegacyKill), sessionpkg.RestartPendingPatch())
+	if err != nil {
 		if stderr != nil {
 			fmt.Fprintf(stderr, "session reconciler: recording fresh-cycle restart request for %s: %v\n", name, err) //nolint:errcheck
 		}
+		return false, nil
+	}
+	if res != sessionpkg.CommitLanded {
 		return false, nil
 	}
 	if err := controllerKillSessionRow(cityPath, store, sp, cfg, info); err != nil {

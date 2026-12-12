@@ -1011,6 +1011,44 @@ func TestFreshCycleRecordsPendingRestartBeforeStop(t *testing.T) {
 	}
 }
 
+func TestFreshCycleDoesNotStopWhenRestartCommitDoesNotLand(t *testing.T) {
+	env, row, name, rec := newFreshCycleEventEnv(t)
+	info := sessionInfoFromBead(row)
+	const movedHold = "2026-12-12T19:00:00Z"
+	if err := env.store.SetMetadata(row.ID, "held_until", movedHold); err != nil {
+		t.Fatalf("moving the kill premise: %v", err)
+	}
+
+	var stderr strings.Builder
+	ran, fold := cycleAliveSessionForFreshReassign(env.city, rec, info, env.desiredState[name], env.sp,
+		env.store, env.cfg, nil, name, "wb-new", "", time.Now(), nil, &stderr, nil)
+	if ran || fold != nil {
+		t.Fatalf("ran = %v, fold = %v, want false, nil; stderr = %s", ran, fold, &stderr)
+	}
+	if !env.sp.IsRunning(name) {
+		t.Fatal("fresh-cycle stopped the session after its restart commit did not land")
+	}
+	got, err := env.store.Get(row.ID)
+	if err != nil {
+		t.Fatalf("reading session after refused commit: %v", err)
+	}
+	if got.Metadata["held_until"] != movedHold {
+		t.Fatalf("held_until = %q, want moved value %q", got.Metadata["held_until"], movedHold)
+	}
+	for _, key := range []string{"restart_requested", "continuation_reset_pending"} {
+		if got.Metadata[key] == "true" {
+			t.Errorf("%s = true after the restart commit did not land", key)
+		}
+	}
+	evs, err := rec.List(events.Filter{Type: events.SessionDraining})
+	if err != nil {
+		t.Fatalf("listing events: %v", err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("session.draining events = %+v, want none when the restart commit does not land", evs)
+	}
+}
+
 // TestCycleAliveSessionForFreshReassign_EarlyReturnsEmitNoEvent pins the
 // failure half of ga-uci1jl at the function level: each early return before
 // the cycle completes leaves the event stream silent and reports not-ran.
