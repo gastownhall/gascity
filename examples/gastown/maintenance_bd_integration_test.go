@@ -358,12 +358,12 @@ func waitProcessExit(pid int, bound time.Duration) bool {
 // The failed init leaves .beads behind with that port recorded, and bd init
 // then refuses the scope, so a retry has to start from a clean .beads.
 //
-// bd v1.4.0 words that miss three ways, and the signature is their common
+// bd v1.4.0 words the miss in three ways, and the signature is their common
 // prefix: "timeout waiting for proxy to become ready on ...", "timeout waiting
 // for proxy on ...; safe child kill failed: ..." and "hard timeout waiting for
 // proxy on ...; safe child kill failed: ...". In the last two bd's own kill of
-// the stalled child failed too (a disk stall does that); the reset below
-// SIGKILLs the scope's processes, so the retry still starts clean.
+// the stalled child failed as well; the reset below SIGKILLs the scope's
+// processes, so the retry still starts from a clean scope.
 const bdProxyStartTimeout = "timeout waiting for proxy "
 
 // retryOnBdProxyStartTimeout runs init once more, after reset, when the first
@@ -403,8 +403,7 @@ func TestRetryOnBdProxyStartTimeoutRetriesOnlyKnownSignature(t *testing.T) {
 		}
 	})
 	// bd v1.4.0 has three wordings for the same missed proxy start. The last two
-	// carry bd's own failed kill of the stalled child (the C3 of ga-1g1tynmw hit
-	// the first of them); the stalled child is what the reset SIGKILLs.
+	// carry bd's own failed kill of the stalled child, which the reset SIGKILLs.
 	for name, wording := range map[string]string{
 		"safe child kill failed": "Error: failed to open uow provider: uow: get proxy endpoint: " +
 			"timeout waiting for proxy on its OS-assigned port; safe child kill failed: timeout (5s) waiting for pid 324",
