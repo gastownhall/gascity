@@ -102,8 +102,11 @@ var metaCapabilityEnv = map[string]bool{
 func ArgvSafeEnvKey(key string) bool { return envArgvSafe[key] }
 
 // MetaCapabilityEnvKey reports whether the named variable is a capability
-// value kept out of argv that GetMeta must still read.
-func MetaCapabilityEnvKey(string) bool { return false }
+// value kept out of argv that GetMeta must still read. A provider whose
+// delivery lands such a value outside the per-session scope (the k8s adapter
+// stages it in tmux's global environment) uses it to decide which identity keys
+// need the wider read. See [metaCapabilityEnv].
+func MetaCapabilityEnvKey(key string) bool { return metaCapabilityEnv[key] }
 
 // MetaSeedableEnvKey reports whether the named variable may be seeded into a
 // provider's meta sidecar, which is a private on-disk store rather than argv.

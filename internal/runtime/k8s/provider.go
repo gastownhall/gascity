@@ -908,8 +908,9 @@ func (p *Provider) SetMeta(name, key, value string) error {
 }
 
 // GetMeta retrieves a metadata value from the tmux environment. Identity
-// keys (isPodIdentityKey) are read from the serving pod's spec first, with
-// that pod's tmux environment as the fallback (getPodIdentityMeta).
+// keys (isPodIdentityKey) are read from the serving pod's spec first, then
+// that pod's tmux session environment, then (the capability token key only)
+// tmux's global environment (getPodIdentityMeta).
 func (p *Provider) GetMeta(name, key string) (string, error) {
 	ctx := context.Background()
 	if isPodIdentityKey(key) {
@@ -936,10 +937,16 @@ func (p *Provider) GetMeta(name, key string) (string, error) {
 }
 
 // getPodIdentityMeta reads an identity key for the serving pod. A non-empty
-// value in the agent container's spec env wins. Otherwise the same pod's tmux
-// environment answers, which carries values stamped after launch by SetMeta
-// (adoption, stampAdoptedRuntime). A failed tmux read is unavailable, not
-// empty, so attribution reads unknown rather than foreign.
+// value in the agent container's spec env wins, with no exec. Otherwise the
+// same pod's tmux environment answers: the session scope first, which carries
+// values stamped after launch by SetMeta (adoption, stampAdoptedRuntime), and,
+// for a capability key only (runtime.MetaCapabilityEnvKey), tmux's global
+// scope when the session has no entry at all. The incarnation token is
+// delivered there and never reaches the Pod spec. A session entry, even an
+// empty one or a "-KEY" removal marker, is the answer and is not looked past.
+// Only tmux's own "unknown variable" reply is an absent entry; any other
+// failed read is unavailable, not empty, so attribution reads unknown rather
+// than foreign.
 func (p *Provider) getPodIdentityMeta(ctx context.Context, name, key string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, livenessObservationTimeout)
 	defer cancel()
@@ -958,28 +965,49 @@ func (p *Provider) getPodIdentityMeta(ctx context.Context, name, key string) (st
 	if found && value != "" {
 		return value, nil
 	}
-	output, err := p.ops.execInPod(ctx, pod.Name, "agent",
-		[]string{"tmux", "show-environment", "-t", tmuxSession, key}, nil)
+	value, noEntry, err := p.tmuxIdentityRead(ctx, pod.Name, key, "-t", tmuxSession)
 	if err != nil {
-		// tmux ran and reported the variable unset in the session environment
-		// (exit 1): the key is empty there. A credential kept out of the Pod
-		// spec (the incarnation token) lives in tmux's global environment, not
-		// the session's, so a merely delivered value reads empty here. Only a
-		// failure to run the command at all is unavailable.
-		var exited interface{ Exited() bool }
-		if errors.As(err, &exited) && exited.Exited() {
-			return "", nil
-		}
 		return "", fmt.Errorf("reading k8s session %q metadata %s: tmux environment: %w: %w", name, key, runtime.ErrRuntimeUnavailable, err)
+	}
+	if !noEntry {
+		return value, nil
+	}
+	if !runtime.MetaCapabilityEnvKey(key) {
+		return "", fmt.Errorf("reading k8s session %q metadata %s: tmux environment: %w: no session entry", name, key, runtime.ErrRuntimeUnavailable)
+	}
+	value, noEntry, err = p.tmuxIdentityRead(ctx, pod.Name, key, "-g")
+	if err != nil {
+		return "", fmt.Errorf("reading k8s session %q metadata %s: tmux global environment: %w: %w", name, key, runtime.ErrRuntimeUnavailable, err)
+	}
+	if noEntry {
+		return "", nil // both scopes say unset
+	}
+	return value, nil
+}
+
+// tmuxIdentityRead runs one `tmux show-environment` read on pod's agent
+// container, scoped by scope ("-t <session>" or "-g"). noEntry is true only
+// when tmux ran and answered "unknown variable" with an exit status; every
+// other failure is returned as err. A set value, an empty value and a "-KEY"
+// removal marker are answers (noEntry false): the marker reads empty.
+func (p *Provider) tmuxIdentityRead(ctx context.Context, pod, key string, scope ...string) (value string, noEntry bool, err error) {
+	argv := append([]string{"tmux", "show-environment"}, scope...)
+	output, err := p.ops.execInPod(ctx, pod, "agent", append(argv, key), nil)
+	if err != nil {
+		var exited execerr.ExitError
+		if errors.As(err, &exited) && exited.Exited() && strings.Contains(err.Error(), "unknown variable") {
+			return "", true, nil
+		}
+		return "", false, err
 	}
 	output = strings.TrimSpace(output)
 	if strings.HasPrefix(output, "-") {
-		return "", nil
+		return "", false, nil
 	}
 	if _, val, ok := strings.Cut(output, "="); ok {
-		return val, nil
+		return val, false, nil
 	}
-	return "", nil
+	return "", false, nil
 }
 
 // podSpecIdentityValue returns key's literal value in pod's agent container
@@ -1004,7 +1032,9 @@ func podSpecIdentityValue(pod *corev1.Pod, key string) (string, bool, error) {
 }
 
 // isPodIdentityKey reports the identity keys read from the pod spec, with the
-// tmux environment as the fallback for values SetMeta stamped after launch.
+// tmux session environment as the fallback for values SetMeta stamped after
+// launch and, for the capability token key, tmux's global environment, where a
+// credential kept out of the Pod spec is delivered.
 func isPodIdentityKey(key string) bool {
 	switch key {
 	case "GC_SESSION_ID", "GC_INSTANCE_TOKEN", "GC_RUNTIME_EPOCH":

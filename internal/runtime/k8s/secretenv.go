@@ -144,6 +144,9 @@ func privateEnvFromConfig(cfg runtime.Config) (map[string]string, error) {
 		if !privateEnvName.MatchString(key) {
 			return nil, fmt.Errorf("private environment variable name %q is not a valid shell identifier", key)
 		}
+		if privateEnvLoopVars[key] {
+			return nil, fmt.Errorf("private environment variable name %q is reserved by the import loop", key)
+		}
 		private[key] = value
 	}
 	return private, nil
@@ -167,24 +170,37 @@ func encodePrivateEnv(private map[string]string) string {
 	return out.String()
 }
 
-// privateEnvImportLoop is the shell loop that reads a payload from its stdin
+// privateEnvLoopVars are the shell variables the import loop keeps its own state
+// in. A forwarded name spelled like one would be skipped or unset by the loop's
+// bookkeeping, so such a name is refused rather than lost silently.
+var privateEnvLoopVars = map[string]bool{"gc_l": true, "gc_k": true, "gc_v": true, "gc_s": true}
+
+// privateEnvImportLoopFor is the shell loop that reads a payload from its stdin
 // and exports every entry the shell does not already define: Pod-spec entries,
 // secretKeyRef projections and the entrypoint's own exports keep their
 // precedence. The loop stops at the terminator or end of input. Values are
 // decoded into variables and exported, never evaluated; the only eval is of a
 // name that privateEnvFromConfig validated as an identifier. The trailing `x`
-// keeps trailing newlines through command substitution.
-const privateEnvImportLoop = `while IFS= read -r gc_l && [ "$gc_l" != ` + privateEnvTerminator + ` ]; do ` +
-	`gc_k=${gc_l%%=*}; gc_v=$(printf '%s' "${gc_l#*=}" | base64 -d && printf x) || exit 1; ` +
-	`eval "gc_s=\${$gc_k+x}"; ` +
-	`[ "$gc_s" = x ] || export "$gc_k=${gc_v%x}"; ` +
-	`done; unset gc_l gc_k gc_v gc_s; `
+// keeps trailing newlines through command substitution. fail is the shell
+// command run when an entry does not decode.
+func privateEnvImportLoopFor(fail string) string {
+	return `while IFS= read -r gc_l && [ "$gc_l" != ` + privateEnvTerminator + ` ]; do ` +
+		`gc_k=${gc_l%%=*}; gc_v=$(printf '%s' "${gc_l#*=}" | base64 -d && printf x) || ` + fail + `; ` +
+		`eval "gc_s=\${$gc_k+x}"; ` +
+		`[ "$gc_s" = x ] || export "$gc_k=${gc_v%x}"; ` +
+		`done; unset gc_l gc_k gc_v gc_s; `
+}
+
+// privateEnvImportLoop is the loop for a payload on stdin, where a failed
+// decode just exits: nothing was staged on disk.
+var privateEnvImportLoop = privateEnvImportLoopFor("exit 1")
 
 // privateEnvImportFromFile is the launcher's read of the staged payload: import
 // it, then remove the whole directory whether or not the launch that follows
-// succeeds. A missing file is tolerated by the shell.
+// succeeds, which includes an entry that does not decode. A missing file is
+// tolerated by the shell.
 func privateEnvImportFromFile() string {
-	return "{ " + privateEnvImportLoop + "} < " + privateEnvFile + "; rm -rf " + privateEnvDir + "; "
+	return "{ " + privateEnvImportLoopFor("{ rm -rf "+privateEnvDir+"; exit 1; }") + "} < " + privateEnvFile + "; rm -rf " + privateEnvDir + "; "
 }
 
 // privateEnvChown hands the staged payload to the dynamic user once the
