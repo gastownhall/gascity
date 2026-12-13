@@ -611,6 +611,9 @@ func TestAgentBaseImageUpgradesPatchedOSPackages(t *testing.T) {
 	for _, pkg := range []string{
 		// apt set, CVE-2026-109518, fixed in 2.8.4ubuntu0.1.
 		"apt", "libapt-pkg6.0t64",
+		// glibc set, CVE-2026-136270 (privilege escalation in AT_SECURE
+		// programs; the image installs setuid sudo), fixed in 2.39-0ubuntu8.13.
+		"libc6", "libc-bin",
 	} {
 		if !strings.Contains(upgrade, "\n    "+pkg+" \\") {
 			t.Errorf("contrib/k8s/Dockerfile.base --only-upgrade list missing %q", pkg)
@@ -675,6 +678,10 @@ func TestRebuiltToolsForcePatchedXModules(t *testing.T) {
 		// Dolt v1.18.0), which CVE-2026-63209 affects; GO-2026-6865 affects every
 		// version below 1.20.2.
 		"github.com/klauspost/compress": "COMPRESS_VERSION",
+		// The pinned gh source selects go-openapi/swag/yamlutils v0.26.0, which
+		// CVE-2026-85280 (uncontrolled resource consumption parsing YAML) affects;
+		// v0.27.1 is fixed.
+		"github.com/go-openapi/swag/yamlutils": "SWAG_YAMLUTILS_VERSION",
 	}
 	doltModules := map[string]string{
 		"golang.org/x/crypto":           "XCRYPTO_VERSION",
