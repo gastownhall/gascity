@@ -1276,7 +1276,8 @@ func TestEmitDueComputeFactsSettlesClosedIntervalOfLabelessSession(t *testing.T)
 		t.Fatalf("precondition: want a closed type-only session bead, got type=%q labels=%v err=%v", b.Type, b.Labels, err)
 	}
 
-	cr, sinkPath := newClosedUsageRuntime(t, env.store, codexRoot)
+	rec := &opRecordingStore{Store: env.store}
+	cr, sinkPath := newClosedUsageRuntime(t, rec, codexRoot)
 	cr.emitDueComputeFacts(context.Background(), nil, false)
 
 	if got := rawSinkFactCount(t, sinkPath, usage.KindCompute); got != 1 {
@@ -1291,9 +1292,62 @@ func TestEmitDueComputeFactsSettlesClosedIntervalOfLabelessSession(t *testing.T)
 			t.Fatalf("%s = %q after settling, want cleared", key, v)
 		}
 	}
+	// Lift the 30s closed-list floor so the second pass really re-lists the
+	// marked rows instead of returning before it reaches the store.
+	cr.nextClosedUsageListAt.Store(0)
 	cr.emitDueComputeFacts(context.Background(), nil, false)
+	closedLists := 0
+	for _, op := range rec.recorded() {
+		if strings.HasPrefix(op, "List ") && strings.Contains(op, "metadata="+session.MetadataKeyUsageClosePending) {
+			closedLists++
+		}
+	}
+	if closedLists != 2 {
+		t.Fatalf("closed-usage lists = %d, want 2 (one per pass); ops: %v", closedLists, rec.recorded())
+	}
 	if n := rawSinkFactCount(t, sinkPath, usage.KindCompute); n != 1 {
 		t.Fatalf("compute facts after a second pass = %d, want 1 (no double billing)", n)
+	}
+}
+
+// TestEmitDueComputeFactsSkipsMarkedNonSessionRow pins the closed lane's
+// identity guard: the label-free closed listing can return a marked row that
+// is not a session bead, and the lane must skip it untouched, recording no
+// compute fact and leaving its markers as they are.
+func TestEmitDueComputeFactsSkipsMarkedNonSessionRow(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	t1 := time.Now().UTC().Truncate(time.Second)
+	t0 := t1.Add(-10 * time.Minute)
+	b, err := env.store.Create(beads.Bead{Title: "not a session", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.SetMetadataBatch(b.ID, map[string]string{
+		session.MetadataKeyUsageClosePending: "true",
+		session.MetadataKeyUsageClosedAt:     t1.Format(time.RFC3339Nano),
+		"awake_started_at":                   t0.Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.Close(b.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	cr, sinkPath := newClosedUsageRuntime(t, env.store, t.TempDir())
+	cr.emitDueComputeFacts(context.Background(), nil, false)
+
+	if got := rawSinkFactCount(t, sinkPath, usage.KindCompute); got != 0 {
+		t.Fatalf("compute facts recorded = %d, want 0 for a non-session row", got)
+	}
+	got, err := env.store.Get(b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := got.Metadata[session.MetadataKeyUsageClosePending]; v != "true" {
+		t.Fatalf("%s = %q, want \"true\" (row skipped untouched)", session.MetadataKeyUsageClosePending, v)
+	}
+	if v := got.Metadata[usageComputeEmittedAtKey]; v != "" {
+		t.Fatalf("%s = %q, want empty (row skipped untouched)", usageComputeEmittedAtKey, v)
 	}
 }
 
