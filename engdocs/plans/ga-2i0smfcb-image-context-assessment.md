@@ -7,10 +7,14 @@ Architect parts 1-3 normalized SHA256:
 Accepted owning-invariant clarification (option N), normalized SHA256:
 13d4aba5baa7fa9e054270afe68679c907b87f11afc0660d47a4f9e1055582a1.
 
-Status: the source-only assessment is accepted by PM. The P3 implementation
-proposal below is UNFUNDED and NOT ADMITTED. The mayor funded only the assessment
-(gcg-30898177). No needs-tests/ready-to-build implementation bead or execution
-handoff is created before a separate funding decision.
+Status: mayor FUNDED one bounded P3 test-first scope in gcg-30988289 under
+plan b608b1b066a892797ffd28144459324ceb84aec2 and the accepted ruling. The ONE
+implementation child is ga-04c5vhln (needs-tests), validator then the SAME
+child's builder. Mayor gcg-30993409 corrected the machinery wording and
+authorized normal ancestry-derived operator classification, unchanged P3 and
+scope, no new exemption label, override or provenance edit. Route/claimability
+receipts are recorded live on the beads after handoff. Funding and admission
+do not establish execution, passing implementation or landing.
 
 ## Finding and authority
 
@@ -39,7 +43,7 @@ a root through code-trusted pack configuration.
 | D4-2 | Accept the proposed compatibility cost: links outside every named root, including external formula/pack layouts, become absent with a diagnostic. Existing flags can explicitly name an additional root, or the pack can live under the city. No new flag/surface. |
 | D4-3 | No secret-name-list growth or heuristic name coverage in this proposal. Existing exclusions remain first and silent. |
 | D4-4 | P4 ga-3igyp0ec was DECLINED/closed by mayor (gcg-30971905): no current city/rig root is a link according to the mayor inspection. Reopen fresh for a symlinked root or observed empty context; first consider refusal rather than following/widening reads. Excluded here. |
-| D4-5 | Recommend P3. Mayor decides funding; PM acceptance of the design does not authorize a fix. |
+| D4-5 | Mayor funded ONE P3 scope (gcg-30988289) and corrected the class condition (gcg-30993409): normal ancestry-derived operator admission, unchanged P3, no new label/budget override. |
 
 The architect's union policy preserves city-to-rig and rig-to-city formula-link
 shapes that a per-root policy would break. A link's final regular-file target
@@ -47,11 +51,12 @@ decides; explicit roots are canonicalized once per assembly, while the walk root
 stays lexical. Directory links, broken links, loop errors and existing
 exclusions keep their behavior.
 
-## Concrete future scope, only if funded
+## Funded test-first scope
 
-One test-first bead would cover the entire bounded change through validator and
-then builder. It would inherit discovered-from ga-2i0smfcb and the full accepted
-ruling, with no second ready-to-build successor for the same scope.
+ONE test-first bead ga-04c5vhln covers the entire bounded change through
+validator and then the SAME bead's builder. It carries discovered-from
+ga-2i0smfcb and the complete accepted ruling/clarification, independently
+hash-verified, with no second ready-to-build successor for the same scope.
 
 Proposed files: internal/buildimage/context.go and context_test.go; that
 package's BUILD.bazel through synchronization; cmd/gc/cmd_build_image.go for the
@@ -155,11 +160,23 @@ schema/flag/interface/export. No public issue/comment or exposure claim.
 
 ## Handoff and exit
 
-ga-2i0smfcb remains OPEN and returns to needs-mayor/mayor for the bounded P3
-funding decision after the committed-plan check. No PM passive claim is retained.
-If funded, PM issues one same-bead test-first implementation scope with the full
-accepted ruling and exact gates. If declined, record the named rationale and
-reopening triggers; no speculative implementation is filed.
+Funding and admission are separate. The child ga-04c5vhln retains needs-tests
+and the full scope; validator authors RED, then hands this SAME child to builder.
+No separate ready-to-build successor is created. Scope cannot grow beyond the
+eight paths without PM review and mayor review if cost/risk changes.
+
+A read-only future-build preview at 2026-12-13T03:44:20Z logged class=operator,
+dry-run=1, origin=operator-ask(ga-7h8vbxl4:mayor). The genuine chain is child ->
+ga-2i0smfcb -> ga-0iw2cqij -> ga-7h8vbxl4. Mayor gcg-30993409 accepted that
+normal result and withdrew the machinery restriction; no ancestor label,
+creator, edge, priority, budget environment or class override is changed.
+No dry-run is treated as a workflow, wake, claimability or execution result.
+The actual validator route and target-query claimability require independent
+readbacks after sling; their timestamped receipts live on the beads.
+
+ga-2i0smfcb remains OPEN as an unclaimed/unrouted parent-record because this
+child is its implementation vehicle. No passive PM claim is retained; actual
+landing and verified acceptance, not a build/review close, ends the chain.
 
 P4 ga-3igyp0ec is a separate declined record, not a prerequisite. This assessment
 or any later D4 work never blocks ga-0iw2cqij, primary ga-cc5ut2kr, overlay
