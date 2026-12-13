@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1235,4 +1236,655 @@ func TestStageFilesLeavesStoreFilesToWorkDirAndNonHostedScopes(t *testing.T) {
 	if _, ok := ops.files["/workspace/rigs/team/.beads/metadata.json"]; ok {
 		t.Error("staged store files for a session with no hosted identity")
 	}
+}
+
+// containmentSentinel is synthetic; fixtures never read an operator-owned path.
+const containmentSentinel = "SYNTHETIC-OUTSIDE-ga-cc5ut2kr"
+
+func containmentWrite(t *testing.T, name, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(name), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, []byte(content), 0o640); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func containmentLink(t *testing.T, target, name string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(name), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, name); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func containmentTree(t *testing.T) (string, string) {
+	t.Helper()
+	base := t.TempDir()
+	root, outside := filepath.Join(base, "repo"), filepath.Join(base, "repo-secret")
+	containmentWrite(t, filepath.Join(root, "keep.txt"), "retained")
+	containmentWrite(t, filepath.Join(outside, "secret.txt"), containmentSentinel)
+	return root, outside
+}
+
+// Directory keys end in "/" so the exact expected entry set also pins entry types.
+func assertContainedArchive(t *testing.T, archive []byte, root string, want map[string]string) {
+	t.Helper()
+	if bytes.Contains(archive, []byte(containmentSentinel)) {
+		t.Error("archive contains synthetic outside bytes")
+	}
+	got := make(map[string]string)
+	tr := tar.NewReader(bytes.NewReader(archive))
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("reading archive: %v", err)
+		}
+		assertContainmentHeader(t, h)
+		key := filepath.ToSlash(h.Name)
+		if h.Typeflag == tar.TypeDir {
+			key += "/"
+		}
+		if _, expected := want[key]; expected {
+			info, err := os.Stat(filepath.Join(root, filepath.FromSlash(h.Name)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.Mode&0o777 != int64(info.Mode().Perm()) {
+				t.Errorf("entry %q mode = %o, want source mode %o", h.Name, h.Mode, info.Mode().Perm())
+			}
+		}
+		if _, duplicate := got[key]; duplicate {
+			t.Errorf("duplicate archive entry %q", key)
+		}
+		body, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got[key] = string(body)
+	}
+	if len(got) != len(want) {
+		t.Errorf("archive entry count = %d, want %d; got %v", len(got), len(want), got)
+	}
+	for name, body := range want {
+		if actual, ok := got[name]; !ok || actual != body {
+			t.Errorf("entry %q = (%q, %v), want %q present", name, actual, ok, body)
+		}
+	}
+	for name := range got {
+		if _, ok := want[name]; !ok {
+			t.Errorf("unexpected archive entry %q", name)
+		}
+	}
+}
+
+func assertContainmentHeader(t *testing.T, h *tar.Header) {
+	t.Helper()
+	if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeDir {
+		t.Errorf("entry %q has type %d, want regular or directory", h.Name, h.Typeflag)
+	}
+	if h.Linkname != "" || h.Uid != 0 || h.Gid != 0 || h.Uname != "" || h.Gname != "" {
+		t.Errorf("entry %q has link/ownership metadata: %+v", h.Name, h)
+	}
+	if filepath.IsAbs(h.Name) || slices.Contains(strings.Split(filepath.ToSlash(h.Name), "/"), "..") {
+		t.Errorf("unsafe archive entry name %q", h.Name)
+	}
+}
+
+func TestTarDirContainment(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		files    map[string]string
+		links    map[string]string
+		want     map[string]string
+		skipRel  string
+		rootLink bool
+	}{
+		{
+			name: "T1_relative_in_tree_file", files: map[string]string{"target.txt": "inside"},
+			links: map[string]string{"link": "target.txt"},
+			want:  map[string]string{"keep.txt": "retained", "target.txt": "inside", "link": "inside"},
+		},
+		{
+			name: "T2_absolute_in_tree_file", files: map[string]string{"target.txt": "inside"},
+			links: map[string]string{"link": "@ROOT@/target.txt"},
+			want:  map[string]string{"keep.txt": "retained", "target.txt": "inside", "link": "inside"},
+		},
+		{
+			name: "T3_absolute_escape", links: map[string]string{"escape": "@OUTSIDE@/secret.txt"},
+			want: map[string]string{"keep.txt": "retained"},
+		},
+		{
+			name: "T4_relative_escape", links: map[string]string{"nested/escape": "../../repo-secret/secret.txt"},
+			want: map[string]string{"keep.txt": "retained", "nested/": ""},
+		},
+		{
+			name: "T5_escaping_chain", links: map[string]string{"a": "b", "b": "@OUTSIDE@/secret.txt"},
+			want: map[string]string{"keep.txt": "retained"},
+		},
+		{
+			name: "T5b_leaves_then_returns_inside", files: map[string]string{"target.txt": "inside"},
+			links: map[string]string{"link": "@OUTSIDE@/return"},
+			want:  map[string]string{"keep.txt": "retained", "target.txt": "inside", "link": "inside"},
+		},
+		{
+			name: "T6_repository_shaped_escape",
+			links: map[string]string{
+				".git/info/escape":          "../../../repo-secret/secret.txt",
+				"src/vendor/docs/readme.md": "../../../../repo-secret/secret.txt",
+			},
+			want: map[string]string{
+				"keep.txt": "retained", ".git/": "", ".git/info/": "",
+				"src/": "", "src/vendor/": "", "src/vendor/docs/": "",
+			},
+		},
+		{
+			name: "T7_in_tree_directory_link", files: map[string]string{"dir/sub/file": "inside"},
+			links: map[string]string{"alias": "dir", "root-alias": "."},
+			want: map[string]string{
+				"keep.txt": "retained", "dir/": "", "dir/sub/": "", "dir/sub/file": "inside",
+				"alias/": "", "root-alias/": "",
+			},
+		},
+		{
+			name: "T8_outside_directory_link", links: map[string]string{"escape": "@OUTSIDE@"},
+			want: map[string]string{"keep.txt": "retained"},
+		},
+		{
+			name:  "T9_broken_links",
+			links: map[string]string{"broken": "../repo-secret/missing", "a": "b", "b": "missing"},
+			want:  map[string]string{"keep.txt": "retained"},
+		},
+		{
+			name: "T10_looping_links", links: map[string]string{"a": "b", "b": "a"},
+			want: map[string]string{"keep.txt": "retained"},
+		},
+		{
+			name: "T11_ordinary_files",
+			files: map[string]string{
+				"empty": "", "unicode-雪": "雪", "block-511": strings.Repeat("a", 511),
+				"block-512": strings.Repeat("b", 512), "block-513": strings.Repeat("c", 513),
+			},
+			want: map[string]string{
+				"keep.txt": "retained", "empty": "", "unicode-雪": "雪", "block-511": strings.Repeat("a", 511),
+				"block-512": strings.Repeat("b", 512), "block-513": strings.Repeat("c", 513),
+			},
+		},
+		{
+			name: "T12_shared_prefix_sibling", links: map[string]string{"escape": "@OUTSIDE@/secret.txt"},
+			want: map[string]string{"keep.txt": "retained"},
+		},
+		{
+			name: "T13_leading_dot_names", files: map[string]string{"..hidden": "inside"},
+			links: map[string]string{"..hidden-link": "..hidden"},
+			want:  map[string]string{"keep.txt": "retained", "..hidden": "inside", "..hidden-link": "inside"},
+		},
+		{
+			name: "T14_symlinked_configured_root", rootLink: true, files: map[string]string{"target.txt": "inside"},
+			links: map[string]string{"link": "target.txt", "escape": "@OUTSIDE@/secret.txt"},
+			want:  map[string]string{"keep.txt": "retained", "target.txt": "inside", "link": "inside"},
+		},
+		{
+			name: "T15_link_at_skipRel", skipRel: "omit",
+			links: map[string]string{"omit": "@OUTSIDE@/secret.txt"},
+			want:  map[string]string{"keep.txt": "retained"},
+		},
+		{
+			name: "T15_link_into_skipped_subtree", skipRel: "skip",
+			files: map[string]string{"skip/data": "inside", "skip-more/data": "sibling"},
+			links: map[string]string{"kept-link": "skip/data"},
+			want: map[string]string{
+				"keep.txt": "retained", "kept-link": "inside", "skip-more/": "", "skip-more/data": "sibling",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, outside := containmentTree(t)
+			for name, content := range tc.files {
+				containmentWrite(t, filepath.Join(root, filepath.FromSlash(name)), content)
+			}
+			containmentLink(t, filepath.Join(root, "target.txt"), filepath.Join(outside, "return"))
+			for name, target := range tc.links {
+				target = strings.ReplaceAll(target, "@ROOT@", filepath.ToSlash(root))
+				target = strings.ReplaceAll(target, "@OUTSIDE@", filepath.ToSlash(outside))
+				containmentLink(t, filepath.FromSlash(target), filepath.Join(root, filepath.FromSlash(name)))
+			}
+			configuredRoot := root
+			if tc.rootLink {
+				configuredRoot = filepath.Join(filepath.Dir(root), "configured")
+				containmentLink(t, root, configuredRoot)
+			}
+			var archive bytes.Buffer
+			if err := tarDirSkippingWithWalkComplete(configuredRoot, tc.skipRel, &archive, nil); err != nil {
+				t.Fatalf("tar directory: %v", err)
+			}
+			assertContainedArchive(t, archive.Bytes(), root, tc.want)
+		})
+	}
+}
+
+func TestTarDirContainmentEmptyAndMissingRoot(t *testing.T) {
+	t.Run("empty", func(t *testing.T) {
+		var archive bytes.Buffer
+		root := t.TempDir()
+		if err := tarDir(root, &archive); err != nil {
+			t.Fatal(err)
+		}
+		assertContainedArchive(t, archive.Bytes(), root, map[string]string{})
+	})
+	t.Run("missing", func(t *testing.T) {
+		var archive bytes.Buffer
+		completed := false
+		err := tarDirWithWalkComplete(filepath.Join(t.TempDir(), "absent"), &archive, func() { completed = true })
+		if !os.IsNotExist(err) || completed || archive.Len() != 0 {
+			t.Fatalf("missing root: error=%v completed=%v bytes=%d", err, completed, archive.Len())
+		}
+	})
+}
+
+// containmentStageOps retains complete upload bytes as well as extracted files.
+type containmentStageOps struct {
+	*capturingStageOps
+	archives [][]byte
+	commands [][]string
+}
+
+func newContainmentStageOps() *containmentStageOps {
+	return &containmentStageOps{capturingStageOps: newCapturingStageOps()}
+}
+
+func (o *containmentStageOps) execInPod(ctx context.Context, pod, container string, cmd []string, stdin io.Reader) (string, error) {
+	o.commands = append(o.commands, slices.Clone(cmd))
+	if stdin != nil {
+		data, err := io.ReadAll(stdin)
+		if err != nil {
+			return "", err
+		}
+		o.archives = append(o.archives, data)
+		stdin = bytes.NewReader(data)
+	}
+	return o.capturingStageOps.execInPod(ctx, pod, container, cmd, stdin)
+}
+
+func assertNoOutsideStaged(t *testing.T, ops *containmentStageOps) {
+	t.Helper()
+	if len(ops.archives) == 0 {
+		t.Fatal("fixture did not upload an archive")
+	}
+	for _, data := range ops.archives {
+		if bytes.Contains(data, []byte(containmentSentinel)) {
+			t.Error("pod tar stdin contains outside bytes")
+		}
+	}
+	for name, data := range ops.files {
+		if strings.Contains(data, containmentSentinel) {
+			t.Errorf("staged file %q contains outside bytes", name)
+		}
+	}
+}
+
+func assertContainmentWarnings(t *testing.T, warnings, root, outside string, entries []string) {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(warnings, "\n"), "\n")
+	if len(entries) == 0 {
+		if warnings != "" {
+			t.Errorf("warnings = %q, want none", warnings)
+		}
+		return
+	}
+	if len(lines) != len(entries) {
+		t.Errorf("warning line count = %d, want %d: %q", len(lines), len(entries), warnings)
+	}
+	if strings.Contains(warnings, outside) || strings.Contains(warnings, containmentSentinel) {
+		t.Errorf("warning disclosed target path or contents: %q", warnings)
+	}
+	reason := ""
+	for _, entry := range entries {
+		quoted := strconv.Quote(entry)
+		found := false
+		for _, line := range lines {
+			if !strings.Contains(line, quoted) {
+				continue
+			}
+			found = true
+			if !strings.HasPrefix(line, "gc: warning:") || !strings.Contains(line, root) {
+				t.Errorf("warning lacks prefix/configured root: %q", line)
+			}
+			// Normalize names to compare the fixed diagnostic without choosing its wording.
+			normalized := strings.ReplaceAll(line, quoted, "<entry>")
+			fixed := strings.ReplaceAll(strings.ReplaceAll(strings.TrimPrefix(line, "gc: warning:"), quoted, ""), root, "")
+			if strings.Trim(fixed, " \t:\",()") == "" {
+				t.Errorf("warning lacks a reason: %q", line)
+			}
+			if reason != "" && normalized != reason {
+				t.Errorf("warning reason varies with entry: %q versus %q", normalized, reason)
+			}
+			reason = normalized
+		}
+		if !found {
+			t.Errorf("warning lacks safely quoted relative name %q: %q", entry, warnings)
+		}
+	}
+}
+
+func TestStageFilesContainmentWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		entries  []string
+		rootLink bool
+		relative bool
+	}{
+		{name: "T3_absolute_escape", entries: []string{"escape"}},
+		{name: "T4_relative_escape", entries: []string{"escape"}, relative: true},
+		{name: "T14_configured_root", entries: []string{"escape"}, rootLink: true},
+		{name: "T21_quoted_entries", entries: []string{"line\nbreak", "tab\tname", "control-\x01-雪"}},
+		{name: "T9_T10_broken_and_looping"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, outside := containmentTree(t)
+			target := filepath.Join(outside, "secret.txt")
+			if tc.relative {
+				var err error
+				target, err = filepath.Rel(root, target)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, name := range tc.entries {
+				containmentLink(t, target, filepath.Join(root, name))
+			}
+			containmentLink(t, "../repo-secret/missing", filepath.Join(root, "broken"))
+			containmentLink(t, "loop-b", filepath.Join(root, "loop-a"))
+			containmentLink(t, "loop-a", filepath.Join(root, "loop-b"))
+			configuredRoot := root
+			if tc.rootLink {
+				configuredRoot = filepath.Join(filepath.Dir(root), "configured")
+				containmentLink(t, root, configuredRoot)
+			}
+			var warnings bytes.Buffer
+			ops := newContainmentStageOps()
+			if _, err := stageFiles(context.Background(), ops, "gc-containment", runtime.Config{WorkDir: configuredRoot}, "", &warnings); err != nil {
+				t.Fatal(err)
+			}
+			assertNoOutsideStaged(t, ops)
+			if ops.files["/workspace/keep.txt"] != "retained" {
+				t.Error("ordinary workdir file was not staged")
+			}
+			assertContainmentWarnings(t, warnings.String(), configuredRoot, outside, tc.entries)
+			if strings.Contains(warnings.String(), target) || strings.Contains(warnings.String(), strconv.Quote(target)) {
+				t.Error("warning disclosed the symlink's target string")
+			}
+		})
+	}
+}
+
+func TestSeedExistingInstructionsContainment(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		outside bool
+	}{
+		{name: "T16_outside", outside: true},
+		{name: "T16_in_tree"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, outside := containmentTree(t)
+			target := filepath.Join(root, "CLAUDE.md")
+			containmentWrite(t, target, "project instructions")
+			if tc.outside {
+				target = filepath.Join(outside, "secret.txt")
+			}
+			containmentLink(t, target, filepath.Join(root, "AGENTS.md"))
+			stage := t.TempDir()
+			var warnings bytes.Buffer
+			seedExistingInstructions(root, stage, &warnings)
+			data, err := os.ReadFile(filepath.Join(stage, "AGENTS.md"))
+			if tc.outside {
+				if !os.IsNotExist(err) {
+					t.Errorf("outside instruction seed exists: error=%v data=%q", err, data)
+				}
+				assertContainmentWarnings(t, warnings.String(), root, outside, []string{"AGENTS.md"})
+			} else {
+				if err != nil || string(data) != "project instructions" {
+					t.Errorf("in-tree seed = %q, error=%v", data, err)
+				}
+				assertContainmentWarnings(t, warnings.String(), root, outside, nil)
+			}
+		})
+	}
+	t.Run("empty_and_missing", func(t *testing.T) {
+		stage := t.TempDir()
+		var warnings bytes.Buffer
+		seedExistingInstructions("", stage, &warnings)
+		seedExistingInstructions(t.TempDir(), stage, &warnings)
+		entries, err := os.ReadDir(stage)
+		if err != nil || len(entries) != 0 || warnings.Len() != 0 {
+			t.Fatalf("absent instructions: entries=%v error=%v warnings=%q", entries, err, warnings.String())
+		}
+	})
+}
+
+func TestStageFilesConfinesInstructionSeed(t *testing.T) {
+	root, outside := containmentTree(t)
+	containmentLink(t, filepath.Join(outside, "secret.txt"), filepath.Join(root, "AGENTS.md"))
+	var warnings bytes.Buffer
+	ops := newContainmentStageOps()
+	if _, err := stageFiles(context.Background(), ops, "gc-seed", runtime.Config{
+		WorkDir: root, OverlayDir: t.TempDir(), ProviderName: "claude",
+	}, "", &warnings); err != nil {
+		t.Fatal(err)
+	}
+	if len(ops.archives) != 2 {
+		t.Fatalf("uploads = %d, want workdir and seeded overlay", len(ops.archives))
+	}
+	assertNoOutsideStaged(t, ops)
+	if ops.files["/workspace/keep.txt"] != "retained" {
+		t.Error("ordinary file missing")
+	}
+	if _, exists := ops.files["/workspace/AGENTS.md"]; exists {
+		t.Error("outside AGENTS.md was staged")
+	}
+	// The workdir walk and the independent instruction seed each diagnose their skip.
+	assertContainmentWarnings(t, warnings.String(), root, outside, []string{"AGENTS.md", "AGENTS.md"})
+}
+
+func TestStageFilesConfinesCopyFilesDirectory(t *testing.T) {
+	root, outside := containmentTree(t)
+	containmentLink(t, filepath.Join(outside, "secret.txt"), filepath.Join(root, "escape"))
+	var warnings bytes.Buffer
+	ops := newContainmentStageOps()
+	if _, err := stageFiles(context.Background(), ops, "gc-copy", runtime.Config{
+		CopyFiles: []runtime.CopyEntry{{Src: root, RelDst: "data"}},
+	}, "", &warnings); err != nil {
+		t.Fatal(err)
+	}
+	assertNoOutsideStaged(t, ops)
+	if ops.files["/workspace/data/keep.txt"] != "retained" {
+		t.Error("directory copy_files lost ordinary content")
+	}
+	if _, exists := ops.files["/workspace/data/escape"]; exists {
+		t.Error("directory copy_files included escape")
+	}
+	assertContainmentWarnings(t, warnings.String(), root, outside, []string{"escape"})
+}
+
+func TestStageFilesAllowsExplicitSingleFileLink(t *testing.T) {
+	root, outside := containmentTree(t)
+	src := filepath.Join(root, "explicit.txt")
+	containmentLink(t, filepath.Join(outside, "secret.txt"), src)
+	var warnings bytes.Buffer
+	ops := newContainmentStageOps()
+	if _, err := stageFiles(context.Background(), ops, "gc-explicit", runtime.Config{
+		CopyFiles: []runtime.CopyEntry{{Src: src, RelDst: "data/explicit.txt"}},
+	}, "", &warnings); err != nil {
+		t.Fatal(err)
+	}
+	if ops.files["/workspace/data/explicit.txt"] != containmentSentinel {
+		t.Error("explicitly authorized single-file link was not copied")
+	}
+	if warnings.Len() != 0 {
+		t.Errorf("explicit source warning = %q", warnings.String())
+	}
+}
+
+func TestStageFilesCompletesAfterContainmentSkip(t *testing.T) {
+	for _, nilWarn := range []bool{false, true} {
+		name := "T22_warning_writer"
+		if nilWarn {
+			name = "T22_nil_writer"
+		}
+		t.Run(name, func(t *testing.T) {
+			root, outside := containmentTree(t)
+			containmentLink(t, filepath.Join(outside, "secret.txt"), filepath.Join(root, "escape"))
+			var warnings bytes.Buffer
+			var warn io.Writer = &warnings
+			if nilWarn {
+				warn = nil
+			}
+			ops := newContainmentStageOps()
+			staged, err := stageFiles(context.Background(), ops, "gc-skip", runtime.Config{WorkDir: root}, "", warn)
+			if err != nil || !staged {
+				t.Fatalf("stageFiles = (%v, %v), want (true, nil)", staged, err)
+			}
+			if !slices.ContainsFunc(ops.commands, func(cmd []string) bool {
+				return slices.Equal(cmd, []string{"touch", "/workspace/.gc-ready"})
+			}) {
+				t.Error("successful containment skip did not release init container")
+			}
+			if ops.files["/workspace/keep.txt"] != "retained" {
+				t.Error("successful containment skip lost ordinary content")
+			}
+			assertNoOutsideStaged(t, ops)
+			if !nilWarn {
+				assertContainmentWarnings(t, warnings.String(), root, outside, []string{"escape"})
+			}
+		})
+	}
+}
+
+// The swap runs synchronously on first.txt's payload, after Walk listed a/b but
+// before it Lstats second.txt. No scheduling or production injection hook is needed.
+func containmentSwap(t *testing.T, root, outside string) (string, func() error, *bool) {
+	t.Helper()
+	payload := strings.Repeat("F", 512)
+	dir := filepath.Join(root, "a", "b")
+	containmentWrite(t, filepath.Join(dir, "first.txt"), payload)
+	containmentWrite(t, filepath.Join(dir, "second.txt"), "inside second")
+	containmentWrite(t, filepath.Join(outside, "second.txt"), containmentSentinel)
+	swapped := false
+	swap := func() error {
+		if err := os.Rename(dir, filepath.Join(filepath.Dir(root), "saved-b")); err != nil {
+			return err
+		}
+		if err := os.Symlink(outside, dir); err != nil {
+			return err
+		}
+		swapped = true
+		return nil
+	}
+	return payload, swap, &swapped
+}
+
+func assertFailedContainmentStream(t *testing.T, archive []byte, swapped bool) {
+	t.Helper()
+	if !swapped {
+		t.Fatal("fixture did not swap the ancestor during the walk")
+	}
+	if bytes.Contains(archive, []byte(containmentSentinel)) {
+		t.Error("partial stream contains outside payload")
+	}
+	tr := tar.NewReader(bytes.NewReader(archive))
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			break // A failed producer may leave an incomplete tar.
+		}
+		if filepath.ToSlash(h.Name) == "a/b/second.txt" {
+			t.Error("partial stream contains swapped-entry header (must open before header)")
+		}
+	}
+	// The preceding three directory/file headers and 512-byte payload are
+	// followed by no trailer on failure. An early successful trailer is unsafe too.
+	if len(archive) != 4*512 {
+		t.Errorf("partial stream length = %d, want 2048 bytes without second header or trailer", len(archive))
+	}
+}
+
+func TestTarDirRejectsAncestorSwap(t *testing.T) {
+	root, outside := containmentTree(t)
+	// The race has an exact partial-stream expectation; omit the unrelated fixture sibling.
+	if err := os.Remove(filepath.Join(root, "keep.txt")); err != nil {
+		t.Fatal(err)
+	}
+	payload, swap, swapped := containmentSwap(t, root, outside)
+	var archive bytes.Buffer
+	w := stagingWriteFunc(func(p []byte) (int, error) {
+		n, err := archive.Write(p)
+		if err == nil && !*swapped && bytes.Equal(p, []byte(payload)) {
+			err = swap()
+		}
+		return n, err
+	})
+	err := tarDir(root, w)
+	if err == nil {
+		t.Error("tarDir succeeded after an ancestor was swapped outside")
+	}
+	assertFailedContainmentStream(t, archive.Bytes(), *swapped)
+}
+
+func TestStageFilesRejectsAncestorSwap(t *testing.T) {
+	root, outside := containmentTree(t)
+	if err := os.Remove(filepath.Join(root, "keep.txt")); err != nil {
+		t.Fatal(err)
+	}
+	payload, swap, swapped := containmentSwap(t, root, outside)
+	var archive bytes.Buffer
+	ops := &streamStageOps{onTarStdin: func(_ context.Context, stdin io.Reader) error {
+		tr := tar.NewReader(io.TeeReader(stdin, &archive))
+		for {
+			h, err := tr.Next()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
+				return err
+			}
+			// Reading one byte proves the producer opened first.txt and began
+			// its payload write; it remains blocked until we read the rest.
+			var firstByte []byte
+			if filepath.ToSlash(h.Name) == "a/b/first.txt" && !*swapped {
+				firstByte = make([]byte, 1)
+				if _, err := io.ReadFull(tr, firstByte); err != nil {
+					return err
+				}
+				if err := swap(); err != nil {
+					return err
+				}
+			}
+			body, err := io.ReadAll(tr)
+			if err != nil {
+				return err
+			}
+			if filepath.ToSlash(h.Name) == "a/b/first.txt" && string(append(firstByte, body...)) != payload {
+				return errors.New("unexpected first payload in ancestor-swap fixture")
+			}
+		}
+	}}
+	var warnings bytes.Buffer
+	_, err := stageFiles(context.Background(), ops, "gc-race", runtime.Config{WorkDir: root}, "", &warnings)
+	if err == nil {
+		t.Error("stageFiles succeeded after an ancestor was swapped outside")
+	}
+	if ops.ran("touch", "/workspace/.gc-ready") {
+		t.Error("stageFiles released readiness after a confined-open failure")
+	}
+	if strings.Contains(warnings.String(), containmentSentinel) || strings.Contains(warnings.String(), outside) {
+		t.Error("failed staging warning disclosed outside data")
+	}
+	assertFailedContainmentStream(t, archive.Bytes(), *swapped)
 }

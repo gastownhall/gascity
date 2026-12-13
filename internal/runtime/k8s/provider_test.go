@@ -4092,3 +4092,115 @@ func TestStartFailsWhenPodBeadsInitFails(t *testing.T) {
 		})
 	}
 }
+
+// The city-template assertion uses Start so the existing provider stderr is
+// observable before the builder threads that writer through initCityInPod.
+func TestCityTemplateConfinesPackEntries(t *testing.T) {
+	root, outside := containmentTree(t)
+	rel := filepath.Join(".gc", "cache", "packs", "pack", "escape")
+	containmentLink(t, filepath.Join(outside, "secret.txt"), filepath.Join(root, rel))
+	containmentWrite(t, filepath.Join(root, ".gc", "cache", "packs", "pack", "keep.md"), "pack content")
+	fake := newFakeK8sOps()
+	fake.execFunc = func(_ string, cmd []string) (string, error) {
+		if len(cmd) == 6 && cmd[5] == archiveExtractAck {
+			return archiveExtractAck, nil
+		}
+		return "", nil
+	}
+	p := newProviderWithOps(fake)
+	var warnings strings.Builder
+	p.stderr = &warnings
+	if err := p.Start(context.Background(), "gc-containment-city", runtime.Config{
+		Command: "echo ready", WorkDir: root, Env: sessionEnv(root),
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	cityUploads := 0
+	for _, call := range fake.calls {
+		if call.stdin != "" && strings.Contains(call.stdin, containmentSentinel) {
+			t.Error("provider tar stdin contains outside bytes")
+		}
+		if len(call.cmd) == 6 && call.cmd[4] == "/tmp/city-src" && call.cmd[5] == archiveExtractAck {
+			cityUploads++
+			assertContainedArchive(t, []byte(call.stdin), root, map[string]string{
+				"keep.txt": "retained", ".gc/": "", ".gc/cache/": "",
+				".gc/cache/packs/": "", ".gc/cache/packs/pack/": "",
+				".gc/cache/packs/pack/keep.md": "pack content",
+			})
+		}
+	}
+	if cityUploads != 1 || podCityInitArgs(t, fake) == nil {
+		t.Fatalf("city uploads=%d, want one upload and a city init", cityUploads)
+	}
+	assertContainmentWarnings(t, warnings.String(), root, outside, []string{rel})
+}
+
+func TestCopyToConfinesDirectoryAndReportsWarning(t *testing.T) {
+	root, outside := containmentTree(t)
+	containmentLink(t, filepath.Join(outside, "secret.txt"), filepath.Join(root, "escape"))
+	fake := newFakeK8sOps()
+	name := "gc-containment-copy"
+	fake.pods[name] = &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"gc-session": SanitizeLabel(name)}},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	fake.execFunc = func(_ string, cmd []string) (string, error) {
+		if len(cmd) == 6 && cmd[5] == archiveExtractAck {
+			return archiveExtractAck, nil
+		}
+		return "", nil
+	}
+	p := newProviderWithOps(fake)
+	var warnings strings.Builder
+	p.stderr = &warnings
+	if err := p.CopyTo(name, root, "data"); err != nil {
+		t.Fatal(err)
+	}
+	uploads := 0
+	for _, call := range fake.calls {
+		if len(call.cmd) == 6 && call.cmd[5] == archiveExtractAck {
+			uploads++
+			assertContainedArchive(t, []byte(call.stdin), root, map[string]string{"keep.txt": "retained"})
+		}
+	}
+	if uploads != 1 {
+		t.Fatalf("uploads = %d, want one directory copy", uploads)
+	}
+	assertContainmentWarnings(t, warnings.String(), root, outside, []string{"escape"})
+}
+
+func TestStartCleansUpAfterStagingFailure(t *testing.T) {
+	root, _ := containmentTree(t)
+	stageErr := errors.New("synthetic tar extraction failure")
+	fake := newFakeK8sOps()
+	fake.execFunc = func(_ string, cmd []string) (string, error) {
+		if len(cmd) == 6 && cmd[5] == archiveExtractAck {
+			return "", stageErr
+		}
+		return "", nil
+	}
+	p := newProviderWithOps(initRunningOps{fake})
+	name := "gc-containment-failure"
+	err := p.Start(context.Background(), name, runtime.Config{Command: "echo ready", WorkDir: root})
+	if !errors.Is(err, stageErr) || !strings.Contains(err.Error(), "staging files for session") {
+		t.Fatalf("Start error = %v, want wrapped staging failure", err)
+	}
+	if _, exists := fake.pods[name]; exists {
+		t.Error("staging failure left the created pod running")
+	}
+	uploaded, deleted := false, false
+	for _, call := range fake.calls {
+		if call.method == "deletePod" && call.pod == name {
+			deleted = true
+		}
+		if len(call.cmd) == 6 && call.cmd[5] == archiveExtractAck && call.stdin != "" {
+			uploaded = true
+		}
+		if len(call.cmd) == 2 && call.cmd[0] == "touch" && call.cmd[1] == "/workspace/.gc-ready" {
+			t.Error("readiness was released after staging failure")
+		}
+	}
+	if !uploaded || !deleted {
+		t.Errorf("real archive upload=%v cleanup delete=%v, want both", uploaded, deleted)
+	}
+}
