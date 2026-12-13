@@ -1888,3 +1888,60 @@ func TestStageFilesRejectsAncestorSwap(t *testing.T) {
 	}
 	assertFailedContainmentStream(t, archive.Bytes(), *swapped)
 }
+
+// TestStageFilesContainmentDiagnosticsByCase pins the diagnostic half of the
+// T5, T6, T8 and T12 cases through the real staging pipeline. TestTarDirContainment
+// runs the same trees with no warning writer, and the os.Root-confined read
+// withholds outside bytes whatever the classifier decides, so a classifier that
+// calls every link inside (or compares by string prefix) leaves those archives
+// unchanged and differs only in the diagnostic: these cases are the ones that
+// go red for it, one warning per escaping entry and none for ordinary files.
+func TestStageFilesContainmentDiagnosticsByCase(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		links   map[string]string
+		entries []string
+	}{
+		{
+			name:    "T5_escaping_chain",
+			links:   map[string]string{"a": "b", "b": "@OUTSIDE@/secret.txt"},
+			entries: []string{"a", "b"},
+		},
+		{
+			name: "T6_repository_shaped_escape",
+			links: map[string]string{
+				".git/info/escape":          "../../../repo-secret/secret.txt",
+				"src/vendor/docs/readme.md": "../../../../repo-secret/secret.txt",
+			},
+			entries: []string{".git/info/escape", "src/vendor/docs/readme.md"},
+		},
+		{
+			name:    "T8_outside_directory_link",
+			links:   map[string]string{"escape": "@OUTSIDE@"},
+			entries: []string{"escape"},
+		},
+		{
+			name:    "T12_shared_prefix_sibling",
+			links:   map[string]string{"escape": "@OUTSIDE@/secret.txt"},
+			entries: []string{"escape"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, outside := containmentTree(t)
+			for name, target := range tc.links {
+				target = strings.ReplaceAll(target, "@OUTSIDE@", filepath.ToSlash(outside))
+				containmentLink(t, filepath.FromSlash(target), filepath.Join(root, filepath.FromSlash(name)))
+			}
+			var warnings bytes.Buffer
+			ops := newContainmentStageOps()
+			if _, err := stageFiles(context.Background(), ops, "gc-containment", runtime.Config{WorkDir: root}, "", &warnings); err != nil {
+				t.Fatal(err)
+			}
+			assertNoOutsideStaged(t, ops)
+			if ops.files["/workspace/keep.txt"] != "retained" {
+				t.Error("ordinary workdir file was not staged")
+			}
+			assertContainmentWarnings(t, warnings.String(), root, outside, tc.entries)
+		})
+	}
+}
