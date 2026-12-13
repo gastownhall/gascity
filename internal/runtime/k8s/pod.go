@@ -1,13 +1,16 @@
 package k8s
 
 import (
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -40,6 +43,28 @@ const (
 	// agentLaunchFileWrite writes the decoded $CMD to a launcher script in the
 	// launching user's home directory and leaves its path in $f.
 	agentLaunchFileWrite = `f="${HOME:-/tmp}/.gc-agent-launch.sh" && printf 'exec %s\n' "$CMD" > "$f" && chmod 0700 "$f"`
+
+	// agentLaunchFileWriteTrusted is agentLaunchFileWrite with claudeTrustPrep
+	// written ahead of the exec, so the launcher marks its own working
+	// directory trusted immediately before it starts the provider.
+	agentLaunchFileWriteTrusted = `f="${HOME:-/tmp}/.gc-agent-launch.sh" && printf '%s\nexec %s\n' '` + claudeTrustPrep + `' "$CMD" > "$f" && chmod 0700 "$f"`
+
+	// claudeTrustPrep records the current directory as trusted in Claude's
+	// state file, so the first-run trust dialog (whose default answer exits the
+	// session) never appears for the pod work directory. It runs inside the
+	// launcher, so it sees the provider's own user, HOME, CLAUDE_CONFIG_DIR and
+	// working directory, and it also covers a respawn. Claude keeps its state
+	// in $CLAUDE_CONFIG_DIR/.claude.json, or in $HOME/.claude.json (beside the
+	// .claude directory, not inside it) when that variable is unset, as it is
+	// under su -, which clears the container environment. Only the entry for
+	// the current directory is set; the rest of the file keeps its content and
+	// mode.
+	// The text holds no single quote, so it can sit inside a single-quoted
+	// printf argument. A failure warns and still launches the provider.
+	claudeTrustPrep = `d="${CLAUDE_CONFIG_DIR:-$HOME}"; s="$d/.claude.json"; ` +
+		`mkdir -p "$d" && { [ -s "$s" ] || (umask 077; echo "{}" > "$s"); } && t=$(mktemp "$d/.claude.json.XXXXXX") && ` +
+		`jq --arg p "$PWD" ".projects[\$p].hasTrustDialogAccepted = true" "$s" > "$t" && ` +
+		`{ chmod --reference="$s" "$t"; mv -f "$t" "$s"; } || { rm -f "$t"; echo "gc: could not pre-trust $PWD in $s" >&2; }`
 )
 
 func controllerCityPath(cfgEnv map[string]string) string {
@@ -65,13 +90,58 @@ func remapControllerPathToPod(val, ctrlCity string) string {
 	return val
 }
 
+func remapRigRootToPod(val, ctrlCity string) string {
+	val = strings.TrimSpace(val)
+	ctrlCity = strings.TrimSpace(ctrlCity)
+	if val == "" || ctrlCity == "" {
+		return val
+	}
+	if !filepath.IsAbs(ctrlCity) {
+		if abs, err := filepath.Abs(ctrlCity); err == nil {
+			ctrlCity = abs
+		}
+	}
+	if !filepath.IsAbs(val) {
+		val = filepath.Join(ctrlCity, val)
+	}
+	val, err := filepath.Abs(val)
+	if err != nil {
+		return val
+	}
+	ctrlCity = filepath.Clean(ctrlCity)
+	val = filepath.Clean(val)
+	rel, err := filepath.Rel(ctrlCity, val)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return val
+	}
+	return filepath.Clean(filepath.Join(podWorkspaceRoot, rel))
+}
+
 // projectedPodWorkDir maps the controller-side WorkDir onto its pod-side path.
 // For a pool or workflow worker this is a per-bead directory
 // (<rig>/<beadID>-<slug>) that does not exist until the entrypoint creates it.
 func projectedPodWorkDir(cfg runtime.Config) string {
+	return projectedPodWorkDirForCity(controllerCityPath(cfg.Env), cfg.WorkDir)
+}
+
+func projectedPodWorkDirForCity(ctrlCity, workDir string) string {
 	podWorkDir := podWorkspaceRoot
-	ctrlCity := controllerCityPath(cfg.Env)
-	if rel, ok := relativeCityWorkDir(ctrlCity, cfg.WorkDir); ok {
+	ctrlCity = strings.TrimSpace(ctrlCity)
+	if ctrlCity == "" || workDir == "" {
+		return podWorkDir
+	}
+	cityRoot, err := filepath.Abs(ctrlCity)
+	if err != nil {
+		return podWorkDir
+	}
+	if !filepath.IsAbs(workDir) {
+		workDir = filepath.Join(cityRoot, workDir)
+	}
+	workDir, err = filepath.Abs(workDir)
+	if err != nil {
+		return podWorkDir
+	}
+	if rel, ok := relativeCityWorkDir(cityRoot, workDir); ok {
 		podWorkDir = path.Join(podWorkspaceRoot, filepath.ToSlash(rel))
 	}
 	return podWorkDir
@@ -137,6 +207,10 @@ func agentCommandShellArgs(script string, cfg runtime.Config) []string {
 // record it writes before respawn. tmuxCommand is a fixed command selected by
 // the caller.
 func buildAgentLaunchCommand(cfg runtime.Config, tmuxCommand string, keepAlive bool, suExports string) string {
+	launchFileWrite := agentLaunchFileWrite
+	if podPreTrustsClaude(cfg) {
+		launchFileWrite = agentLaunchFileWriteTrusted
+	}
 	keepAliveSuffix := ""
 	if keepAlive {
 		keepAliveSuffix = " && sleep infinity"
@@ -145,7 +219,7 @@ func buildAgentLaunchCommand(cfg runtime.Config, tmuxCommand string, keepAlive b
 	if user := cfg.Env["LINUX_USERNAME"]; user != "" {
 		userScript := fmt.Sprintf(
 			`%sCMD=$(base64 -d) && %s && cd %s && %s "sh $f"%s`,
-			suExports, agentLaunchFileWrite, shellquote.Quote(projectedPodWorkDir(cfg)), tmuxCommand, keepAliveSuffix,
+			suExports, launchFileWrite, shellquote.Quote(projectedPodWorkDir(cfg)), tmuxCommand, keepAliveSuffix,
 		)
 		return fmt.Sprintf(
 			`printf '%%s' "$@" | su - %s -c %s`,
@@ -155,8 +229,37 @@ func buildAgentLaunchCommand(cfg runtime.Config, tmuxCommand string, keepAlive b
 
 	return fmt.Sprintf(
 		`CMD=$(printf '%%s' "$@" | base64 -d) && %s && %s "sh $f"%s`,
-		agentLaunchFileWrite, tmuxCommand, keepAliveSuffix,
+		launchFileWrite, tmuxCommand, keepAliveSuffix,
 	)
+}
+
+// podPreTrustsClaude reports whether the launcher should pre-trust the pod
+// work directory in Claude's state file: the command is Claude (by resolved
+// provider or executable name) and startup dialog handling is not opted out.
+func podPreTrustsClaude(cfg runtime.Config) bool {
+	if !runtime.ShouldAcceptStartupDialogs(cfg) {
+		return false
+	}
+	if cfg.ProviderName == "claude" {
+		return true
+	}
+	args := shellquote.Split(cfg.Command)
+	return len(args) > 0 && filepath.Base(args[0]) == "claude"
+}
+
+// podCredCopy is the entrypoint step that seeds the pinned CLAUDE_CONFIG_DIR
+// from the mounted credentials, so the copy and the pin agree for any HOME. For
+// a dynamic user the copy runs as root, so when the launcher pre-trusts the work
+// directory it also hands the directory to that user, who must be able to write
+// Claude's state file there.
+func podCredCopy(cfg runtime.Config) string {
+	user := cfg.Env["LINUX_USERNAME"]
+	claudeDir := shellquote.Quote(claudeConfigDir(user))
+	script := fmt.Sprintf(`mkdir -p %s && cp -rL /tmp/claude-secret/. %s/ 2>/dev/null; git config --global --add safe.directory '*' 2>/dev/null; `, claudeDir, claudeDir)
+	if user != "" && podPreTrustsClaude(cfg) {
+		script += fmt.Sprintf(`chown -R %s %s; `, shellquote.Quote(user), claudeDir)
+	}
+	return script
 }
 
 // buildRespawnCommand builds the in-pod shell argv that respawns the agent in
@@ -291,6 +394,45 @@ func projectedPodDoltEnv(cfgEnv map[string]string, managedHost, managedPort stri
 	return projected, nil
 }
 
+// validateProjectedHostedStoreIdentity fails before pod creation when a
+// projected hosted endpoint lacks the exact identity for its store scope.
+// prefix is empty for the selected store and "GC_K8S_CITY_" for gc init.
+func validateProjectedHostedStoreIdentity(cfgEnv map[string]string, prefix, managedHost, managedPort string) (map[string]string, error) {
+	hostKey, portKey := "GC_DOLT_HOST", "GC_DOLT_PORT"
+	managedLocalKey := "GC_DOLT_MANAGED_LOCAL"
+	projectKey, issuePrefixKey, databaseKey, rootKey := "GC_BEADS_PROJECT_ID", "GC_BEADS_PREFIX", "GC_DOLT_DATABASE", "GC_STORE_ROOT"
+	if prefix != "" {
+		hostKey, portKey = prefix+"DOLT_HOST", prefix+"DOLT_PORT"
+		managedLocalKey = prefix + "DOLT_MANAGED_LOCAL"
+		projectKey, issuePrefixKey, databaseKey, rootKey = prefix+"BEADS_PROJECT_ID", prefix+"BEADS_PREFIX", prefix+"DOLT_DATABASE", prefix+"STORE_ROOT"
+	}
+	projected, err := projectedPodDoltEnv(map[string]string{
+		"GC_DOLT_HOST":          cfgEnv[hostKey],
+		"GC_DOLT_PORT":          cfgEnv[portKey],
+		"GC_DOLT_MANAGED_LOCAL": cfgEnv[managedLocalKey],
+	}, managedHost, managedPort)
+	if err != nil {
+		return nil, err
+	}
+	if len(projected) == 0 {
+		return projected, nil
+	}
+	for _, key := range []string{projectKey, issuePrefixKey, databaseKey, rootKey} {
+		if strings.TrimSpace(cfgEnv[key]) == "" {
+			return nil, fmt.Errorf("hosted Dolt session is missing scoped store identity %s", key)
+		}
+	}
+	port, err := strconv.Atoi(projected["GC_DOLT_PORT"])
+	if err != nil || port < 1 || port > 65535 {
+		return nil, fmt.Errorf("invalid projected GC_DOLT_PORT %q", projected["GC_DOLT_PORT"])
+	}
+	return projected, nil
+}
+
+// storeReadyMarkerAnnotation names the path that releases a prebaked pod's
+// entrypoint once the controller has verified its store.
+const storeReadyMarkerAnnotation = "gc-store-ready-marker"
+
 // buildPod creates a pod manifest compatible with gc-session-k8s.
 // Same labels, annotations, container names, volumes, and tmux-inside-pod
 // pattern so mixed-mode migration works.
@@ -313,6 +455,23 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	// Controller resolves dirs relative to its city path; pods use /workspace.
 	podWorkDir := projectedPodWorkDir(cfg)
 	ctrlCity := controllerCityPath(cfg.Env)
+	if _, err := resolvePodHostedDoltIdentity(cfg.Env, "", p.managedServiceHost, p.managedServicePort); err != nil {
+		return nil, fmt.Errorf("scoped store identity: %w", err)
+	}
+	if !p.prebaked {
+		if _, err := resolvePodHostedDoltIdentity(cfg.Env, "GC_K8S_CITY_", p.managedServiceHost, p.managedServicePort); err != nil {
+			return nil, fmt.Errorf("city store identity: %w", err)
+		}
+	}
+
+	rigProjectionMarker := ""
+	if strings.TrimSpace(cfg.Env["GC_RIG"]) != "" {
+		var nonce [16]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return nil, fmt.Errorf("creating rig projection readiness marker: %w", err)
+		}
+		rigProjectionMarker = "/tmp/gc-rig-projection-ready-" + hex.EncodeToString(nonce[:])
+	}
 
 	// Pod entrypoint: wait for workspace ready → pre_start → tmux → keepalive.
 	// Each pre_start command is base64-encoded and decoded at runtime to prevent
@@ -331,6 +490,9 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	// as root (see securityContext below), creates the user, sets up workspace
 	// ownership, then drops privileges via su for the tmux session.
 	linuxUsername := cfg.Env["LINUX_USERNAME"]
+	if linuxUsername != "" && hasConfiguredPodIdentity(p.podSecurity) {
+		return nil, fmt.Errorf("LINUX_USERNAME cannot be combined with explicit Kubernetes pod identity (session.k8s.run_as_user/run_as_group/fs_group or GC_K8S_RUN_AS_USER/GC_K8S_RUN_AS_GROUP/GC_K8S_FS_GROUP)")
+	}
 	var userSetup string
 	if linuxUsername != "" {
 		userSetup = fmt.Sprintf(
@@ -344,13 +506,23 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 			linuxUsername,
 		)
 	}
-	// Copy credentials into the pinned CLAUDE_CONFIG_DIR itself, not $HOME/.claude,
-	// so the copy and the pin agree for any HOME.
-	claudeDir := shellquote.Quote(claudeConfigDir(linuxUsername))
-	credCopy := fmt.Sprintf(`mkdir -p %s && cp -rL /tmp/claude-secret/. %s/ 2>/dev/null; git config --global --add safe.directory '*' 2>/dev/null; `, claudeDir, claudeDir)
+	credCopy := podCredCopy(cfg)
 	wsWait := ""
+	storeReadyMarker := ""
 	if !p.prebaked {
 		wsWait = `while [ ! -f /workspace/.gc-workspace-ready ]; do sleep 0.5; done; `
+	} else {
+		// A prebaked image brings its own workspace, so hold the entrypoint on a
+		// launch-specific path the image cannot already contain.
+		var nonce [16]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return nil, fmt.Errorf("creating store readiness marker: %w", err)
+		}
+		storeReadyMarker = "/tmp/gc-store-ready-" + hex.EncodeToString(nonce[:])
+		wsWait = fmt.Sprintf("while [ ! -f %s ]; do sleep 0.5; done; ", shellquote.Quote(storeReadyMarker))
+	}
+	if rigProjectionMarker != "" {
+		wsWait += fmt.Sprintf("while [ ! -f %s ]; do sleep 0.5; done; ", shellquote.Quote(rigProjectionMarker))
 	}
 
 	// The pod spec's WorkingDir names the workspace root, because the kubelet
@@ -395,6 +567,9 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	// environment and the launch re-exports them), can run storage genesis
 	// before the on-disk record exists.
 	env = append(env, remoteStageEnv(p.cityName, controllerCityPath(cfg.Env))...)
+	if rigProjectionMarker != "" {
+		env = append(env, corev1.EnvVar{Name: "GC_RIG_PROJECTION_MARKER", Value: rigProjectionMarker})
+	}
 
 	// Build volume mounts for the main container.
 	// When prebaked, skip the ws EmptyDir — it would shadow baked image content.
@@ -450,6 +625,10 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 		return nil, err
 	}
 
+	annotations := map[string]string{"gc-session-name": name}
+	if storeReadyMarker != "" {
+		annotations[storeReadyMarkerAnnotation] = storeReadyMarker
+	}
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podName,
@@ -459,11 +638,10 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 				"gc-session": label,
 				"gc-agent":   agentLabel,
 			},
-			Annotations: map[string]string{
-				"gc-session-name": name,
-			},
+			Annotations: annotations,
 		},
 		Spec: corev1.PodSpec{
+			SecurityContext:    agentPodSecurityContext(p.podSecurity, linuxUsername == ""),
 			ServiceAccountName: p.serviceAccount,
 			RestartPolicy:      corev1.RestartPolicyNever,
 			Containers: []corev1.Container{{
@@ -515,6 +693,7 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 			ImagePullPolicy: corev1.PullIfNotPresent,
 			Command:         []string{"sh", "-c", "while [ ! -f /workspace/.gc-ready ]; do sleep 0.5; done"},
 			VolumeMounts:    initVolMounts,
+			SecurityContext: stageSecurityContext(linuxUsername),
 		}}
 	}
 
@@ -535,18 +714,74 @@ func cloneTolerations(in []corev1.Toleration) []corev1.Toleration {
 	return out
 }
 
-// agentSecurityContext returns a container security context.
-// When a dynamic linux username is configured, the container starts as root
-// (UID 0) so it can create the user at runtime before dropping privileges.
-// When no dynamic user is set, returns nil (uses Dockerfile default: gcagent).
+// agentSecurityContext returns a container security context. The normal path
+// runs as the image's numeric non-root fallback or an optional pod identity
+// and satisfies Restricted Pod Security. The legacy LINUX_USERNAME path still
+// starts as root so it can create the account and hand off to su.
 func agentSecurityContext(linuxUsername string) *corev1.SecurityContext {
 	if linuxUsername == "" {
-		return nil
+		return restrictedAgentSecurityContext()
 	}
 	var rootUID int64
 	return &corev1.SecurityContext{
 		RunAsUser: &rootUID,
 	}
+}
+
+// stageSecurityContext returns the staging init container's security context.
+// The normal path is Restricted-compatible; the legacy LINUX_USERNAME path
+// leaves it unset so the image's own user applies, as before.
+func stageSecurityContext(linuxUsername string) *corev1.SecurityContext {
+	if linuxUsername != "" {
+		return nil
+	}
+	return restrictedAgentSecurityContext()
+}
+
+func restrictedAgentSecurityContext() *corev1.SecurityContext {
+	return &corev1.SecurityContext{
+		RunAsNonRoot:             boolPtr(true),
+		AllowPrivilegeEscalation: boolPtr(false),
+		Capabilities: &corev1.Capabilities{
+			Drop: []corev1.Capability{"ALL"},
+		},
+	}
+}
+
+func agentPodSecurityContext(config PodSecurityConfig, restricted bool) *corev1.PodSecurityContext {
+	security := &corev1.PodSecurityContext{
+		RunAsUser:  cloneInt64Ptr(config.RunAsUser),
+		RunAsGroup: cloneInt64Ptr(config.RunAsGroup),
+		FSGroup:    cloneInt64Ptr(config.FSGroup),
+		SeccompProfile: &corev1.SeccompProfile{
+			Type: corev1.SeccompProfileTypeRuntimeDefault,
+		},
+	}
+	if restricted {
+		security.RunAsNonRoot = boolPtr(true)
+		// The image's HOME and prebaked workspace are group-writable by GID 0.
+		// Keep an explicitly requested nonzero primary GID while adding GID 0
+		// as a supplementary group so those image paths remain writable.
+		if config.RunAsGroup != nil && *config.RunAsGroup != 0 {
+			security.SupplementalGroups = []int64{0}
+		}
+	}
+	if !restricted && security.RunAsUser == nil && security.RunAsGroup == nil && security.FSGroup == nil {
+		return nil
+	}
+	return security
+}
+
+func hasConfiguredPodIdentity(config PodSecurityConfig) bool {
+	return config.RunAsUser != nil || config.RunAsGroup != nil || config.FSGroup != nil
+}
+
+func cloneInt64Ptr(value *int64) *int64 {
+	if value == nil {
+		return nil
+	}
+	cloned := *value
+	return &cloned
 }
 
 // buildPodEnv creates the env var list for the agent container.
@@ -562,16 +797,26 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 	// GC_DOLT_MANAGED_LOCAL marks a controller-local target, which
 	// projectedPodDoltEnv rewrites to the in-cluster service.
 	skip := map[string]bool{
-		"GC_BEADS":               true,
-		"GC_SESSION":             true,
-		"GC_EVENTS":              true,
-		"GC_K8S_DOLT_HOST":       true,
-		"GC_K8S_DOLT_PORT":       true,
-		"GC_DOLT_HOST":           true,
-		"GC_DOLT_PORT":           true,
-		"GC_DOLT_MANAGED_LOCAL":  true,
-		"BEADS_DOLT_SERVER_HOST": true,
-		"BEADS_DOLT_SERVER_PORT": true,
+		"GC_BEADS":                 true,
+		"GC_RIG_PROJECTION_MARKER": true,
+		"GC_SESSION":               true,
+		"GC_EVENTS":                true,
+		"GC_K8S_DOLT_HOST":         true,
+		"GC_K8S_DOLT_PORT":         true,
+		"GC_DOLT_HOST":             true,
+		"GC_DOLT_PORT":             true,
+		"GC_DOLT_MANAGED_LOCAL":    true,
+		"BEADS_DOLT_SERVER_HOST":   true,
+		"BEADS_DOLT_SERVER_PORT":   true,
+		// cfgEnv carries the controller's own CLAUDE_CONFIG_DIR through
+		// ProviderProcessPassthroughEnv. That is a host path, so it must never
+		// reach the pod; the pod default is declared below.
+		"CLAUDE_CONFIG_DIR": true,
+	}
+	for key := range cfgEnv {
+		if strings.HasPrefix(key, "GC_K8S_CITY_") {
+			skip[key] = true
+		}
 	}
 
 	ctrlCity := controllerCityPath(cfgEnv)
@@ -594,7 +839,9 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 			val = podRuntimeDir
 		case "GC_CONTROL_DISPATCHER_TRACE_DEFAULT", "GC_PACK_STATE_DIR":
 			val = projectControllerRuntimePathToPod(val, ctrlCity, ctrlRuntimeDir, podRuntimeDir)
-		case "GC_STORE_ROOT", "GC_BEADS_SCOPE_ROOT", "GC_RIG_ROOT", "BEADS_DIR", "GT_ROOT", "GC_PACK_DIR":
+		case "GC_RIG_ROOT":
+			val = remapRigRootToPod(val, ctrlCity)
+		case "GC_STORE_ROOT", "GC_BEADS_SCOPE_ROOT", "BEADS_DIR", "GT_ROOT", "GC_PACK_DIR":
 			val = remapControllerPathToPod(val, ctrlCity)
 		}
 		env = append(env, corev1.EnvVar{Name: k, Value: val})
@@ -618,6 +865,7 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 
 	// CLAUDE_CONFIG_DIR: use dynamic username home if LINUX_USERNAME is set,
 	// otherwise fall back to the baked-in gcagent user.
+	// This is the pod's only declaration: the cfgEnv value is skipped above.
 	env = append(env, corev1.EnvVar{Name: "CLAUDE_CONFIG_DIR", Value: claudeConfigDir(cfgEnv["LINUX_USERNAME"])})
 
 	if len(secretEnv) == 0 {
@@ -672,6 +920,18 @@ func validateSecretProjection(secretEnv []runtime.K8sSecretEnv, secretMounts []r
 		seenMount[projection.MountPath] = struct{}{}
 	}
 	return nil
+}
+
+func podEnvValue(pod *corev1.Pod, name string) string {
+	if pod == nil || len(pod.Spec.Containers) == 0 {
+		return ""
+	}
+	for _, env := range pod.Spec.Containers[0].Env {
+		if env.Name == name {
+			return env.Value
+		}
+	}
+	return ""
 }
 
 // needsStaging returns true if the session config requires file staging

@@ -117,9 +117,16 @@ func TestConditionEnvEnvironReportsRelativeGCHomeResolutionError(t *testing.T) {
 	}
 	controllerDir := t.TempDir()
 	t.Chdir(controllerDir)
-	t.Setenv("GC_HOME", filepath.Join("relative", "gc-home"))
+	gcHome := filepath.Join("relative", "gc-home")
+	t.Setenv("GC_HOME", gcHome)
 	if err := os.Remove(controllerDir); err != nil {
 		t.Fatalf("remove controller directory: %v", err)
+	}
+	// The error under test needs a working directory that no longer
+	// resolves. Linux reports the removed directory as an error; macOS
+	// still resolves it, so a relative GC_HOME resolves there too.
+	if resolved, err := filepath.Abs(gcHome); err == nil {
+		t.Skipf("%s still resolves relative paths after the working directory is removed (GC_HOME %q resolved to %q), so GC_HOME resolution cannot fail here", runtime.GOOS, gcHome, resolved)
 	}
 
 	result := RunCondition(context.Background(), "/script-must-not-run", ConditionEnv{}, time.Second, 0)

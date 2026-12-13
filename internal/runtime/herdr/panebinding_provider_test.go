@@ -259,6 +259,14 @@ tab_list)
   fi ;;
 tab_create)
   printf '%s' '{"result":{"tab":{"tab_id":"t1"},"root_pane":{"pane_id":"%5"}}}' ;;
+pane_get)
+  if [ -e "$STATE/pane_no_tab" ]; then
+    printf '%s' '{"result":{"pane":{"pane_id":"'"$3"'","workspace_id":"w1"}}}'
+  else
+    printf '%s' '{"result":{"pane":{"pane_id":"'"$3"'","tab_id":"t1","workspace_id":"w1"}}}'
+  fi ;;
+tab_focus)
+  printf '%s' '{"result":{"tab":{"tab_id":"'"$3"'","focused":true}}}' ;;
 pane_read)
   # Startup-dialog screens (startup_dialogs_test.go): the trust dialog holds
   # until an enter lands; trust_stuck pins the cursor on "No, exit" and

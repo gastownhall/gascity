@@ -39,24 +39,33 @@ var nativeBdMirrorPins = map[nativeBdMirrorPart]string{
 	{"gc-beads-bd.sh", "provider_owned_scope_shares_city_proxy_root"}: "56592e07ee0200bead1ea8137aba5157f1d11e09529ab937ef18212522a6ae8b",
 
 	// R1 init and dispatch.
+	{"gc-beads-bd.sh", "main dispatch"}:                  "ddd8e37dc463a1d287e23eda51091361e8849ac077c9264b708928a4c851cb8c",
+	{"gc-beads-bd.sh", "op_provider_owned_init"}:         "37f53711fda703df9f2b75c19f463e2ab80aebf7286e002bbbe29ccebe85ca3d",
+	{"gc-beads-bd.sh", "require_proxied_idle_timeout"}:   "1967c10a9c4a3e84160421f359db39554fda82b9e2e34e2f32afc7cd942c3502",
+	{"gc-beads-bd.sh", "anchor_fresh_beads_dir"}:         "b59c29f8cdcfaee928a96290581fac932a652bc9f3b6770e5245ed8ee509a153",
+	{"gc-beads-bd.sh", "release_fresh_beads_dir_anchor"}: "f4bc352834bccb297405d2727a934062a801b87153153dff1fdae3f56aef4995",
+	{"gc-beads-bd.sh", "ensure_beads_dir_permissions"}:   "62b6813ce3aff4faee5bf1a61c6e79ecec180e99e331c429fb6a68f312eeb7db",
+	{"gc-beads-bd.sh", "pin_proxied_shared_server_off"}:  "2b42f2d0971975e35f28f0db38d91c05e79da14e23a49a06be2a751a449c10d9",
+	{"gc-beads-bd.sh", "ensure_project_identity"}:        "ba3133c2c79a8715c81a7a4e7753b13c1171e03fd2b33d68ecbe87f8f9e16390",
+	{"gc-beads-bd.sh", "read_existing_dolt_database"}:    "d322998a0d849bd22a001b053fe49458596551e0a2bfcfd23fcd78c4089faaf1",
+	{"gc-beads-bd.sh", "resolve_gc_helper_bin"}:          "9bb68279cfb7e0f259557632d6b4a96084a7438a6f16ba414be044e374ee7142",
+	{"gc-beads-bd.sh", "require_executable_gc_bin"}:      "8626f21cd14de9691c4aa3070d4f6e9f5342a555ee10c7693e942d608fa83bd7",
 
 	// R2 config reads and run-bd.
+	{"gc-beads-bd.sh", "beads_config_value"}:            "0e3ae0f80b722e8f047f132a4b1d376247d81cdcd22391c3b7b9f53f30888606",
+	{"gc-beads-bd.sh", "scope_is_proxied"}:              "8512dfb07563fc3c58b3bdaeb1522fa691e7e59fac97151ac92b8278b11f538d",
+	{"gc-beads-bd.sh", "provider_owned_scope_is_local"}: "694e1518a0438ada4f89815736cfdd9ad4a2672bb9a780d2b066793ea6951e4e",
+	{"gc-beads-bd.sh", "scope_pins_shared_server_off"}:  "d7eedba7eaf43b2d4da5657f3bb46ba4eea51b88d1ec0003f59aeca11e5f01d8",
+	{"gc-beads-bd.sh", "run_provider_owned_bd"}:         "6f3b2caa13a84552e570e3edd995526e9a456f31eedee5bafc7f9acde60a72cb",
 
 	// R3 recover.
-}
-
-var nativeBdMirrorPending = map[nativeBdMirrorPart]string{
-	// R1 init and dispatch.
-	{"gc-beads-bd.sh", "main dispatch"}:          "native dispatch exemptions await reconciliation",
-	{"gc-beads-bd.sh", "op_provider_owned_init"}: "provider-owned provisioning awaits reconciliation",
-
-	// R2 config reads and run-bd.
-	{"gc-beads-bd.sh", "provider_owned_scope_is_local"}: "config reads await reconciliation",
-	{"gc-beads-bd.sh", "run_provider_owned_bd"}:         "shared-server pinning awaits reconciliation",
-	{"gc-beads-bd.sh", "scope_is_proxied"}:              "config reads await reconciliation",
-
-	// R3 recover.
-	{"gc-beads-bd.sh", "op_provider_owned_lifecycle"}: "fsync-stall handling awaits reconciliation",
+	{"dolt-fsync-stall.sh", "fsync_stall_env_ms"}:                      "17df755e6da33fb0150c53a594b598970ff4bf06f9a2461ddcd3ac7cdecb0951",
+	{"dolt-fsync-stall.sh", "fsync_stall_gc_bin"}:                      "7418bef386fc19b2a5cf448dfb4c042b4dce6850fc968846953803211369f97f",
+	{"dolt-fsync-stall.sh", "load_fsync_probe_from_gc"}:                "11fae8dcf507f132c5c3287666eccdef355ed257494a520eb2759856dca790d3",
+	{"dolt-fsync-stall.sh", "recovery_should_skip_due_to_fsync_stall"}: "ef8fadb60ad9e1dd8a661a4539f01a28417a2eb41530b69bcef18b8126f126ae",
+	{"gc-beads-bd.sh", "provider_owned_data_root"}:                     "1afe60d8955c16826a44145a11d8e938b0df62ec13dd0ac13cb2a025cdbd585d",
+	{"gc-beads-bd.sh", "provider_owned_recover_retire"}:                "01a3d4b0c2c97bce2ebb70d4f36000ded1c7037e3afc27f4bb1355766d5da132",
+	{"gc-beads-bd.sh", "op_provider_owned_lifecycle"}:                  "753b4261fcb52613ccf6895b366b94b1e6ead1902ad45ebaf9159ad1c8f4a4f4",
 }
 
 // nativeBdMirrorMarker is a strict marker line: the whole comment, one space
@@ -217,7 +226,7 @@ func TestNativeBdProviderMirrorsTheScript(t *testing.T) {
 		if count == 0 {
 			t.Fatal("no non-test provider_owned_native_*.go files in test data")
 		}
-		for _, problem := range checkMirrorPins(scripts, source.String(), nativeBdMirrorPins, nativeBdMirrorPending) {
+		for _, problem := range checkMirrorPins(scripts, source.String(), nativeBdMirrorPins, nil) {
 			t.Error(problem)
 		}
 	})
@@ -424,4 +433,31 @@ func newNativeBdMirrorFixture() nativeBdMirrorFixture {
 
 func nativeBdMirrorDigest(text string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(text)))
+}
+
+// TestNativeBdRecoverMarksTheWindowsExemptParts pins the two recover parts the
+// Windows native form deliberately does not follow: each is marked and pinned,
+// and an "Exempt on Windows:" line sits directly under its marker, where a
+// later change to the script's part asks for the exemption to be decided again.
+func TestNativeBdRecoverMarksTheWindowsExemptParts(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(repoRootForLint(t), "cmd", "gc", "provider_owned_native_recover.go"))
+	if err != nil {
+		t.Fatalf("read recover twin: %v", err)
+	}
+	lines := strings.Split(string(data), "\n")
+	for _, name := range []string{"fsync_stall_gc_bin", "load_fsync_probe_from_gc"} {
+		part := nativeBdMirrorPart{"dolt-fsync-stall.sh", name}
+		if _, ok := nativeBdMirrorPins[part]; !ok {
+			t.Errorf("%s %s: no pinned row in nativeBdMirrorPins", part.script, part.name)
+		}
+		marker := "// mirrors: " + part.script + " " + part.name
+		at := slices.Index(lines, marker)
+		if at < 0 {
+			t.Errorf("%s: no marker line in provider_owned_native_recover.go", marker)
+			continue
+		}
+		if at+1 >= len(lines) || !strings.HasPrefix(lines[at+1], "// Exempt on Windows:") {
+			t.Errorf("%s: the line directly under the marker must start with %q", marker, "// Exempt on Windows:")
+		}
+	}
 }

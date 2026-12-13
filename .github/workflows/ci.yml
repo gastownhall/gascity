@@ -200,14 +200,16 @@ jobs:
           if-no-files-found: error
 
   # The Windows lane: rbe-west builds for Linux only, so these GOOS
-  # cross-compiles run here. Each list under .github/windows-lane/ is an
-  # allowlist of packages that pass; a package joins it in the PR that makes
-  # it pass, and from then on cannot regress. test-build.txt is shorter than
-  # build.txt because it also compiles test files; -exec /bin/true links the
-  # test binaries without running them. Vet stays nogo in the Bazel build.
-  # The darwin steps are the macOS compile proof for every package. The native
-  # Windows jobs (windows-lane-test and credential-provider-windows) keep their
-  # raw -v logs as artifacts named by PR head SHA: the deploy gate reads a
+  # cross-compiles run here. The Windows steps build the whole module
+  # (./...) and compile and link every package's tests, with no package
+  # list to maintain: a new package, or a Windows-only compile error in an
+  # existing one, fails this job and so Check and CI / required. -exec
+  # /bin/true links the test binaries without running them. Vet stays nogo
+  # in the Bazel build. The darwin steps are the macOS compile proof for
+  # every package. Only the native tests are selected by a list
+  # (.github/windows-lane/test.txt, below). The native Windows jobs
+  # (windows-lane-test and credential-provider-windows) keep their raw -v
+  # logs as artifacts named by PR head SHA: the deploy gate reads a
   # Windows-only owned test's result by name from them.
   windows-lane:
     name: Windows lane / cross-compile
@@ -222,10 +224,10 @@ jobs:
           go-version-file: go.mod
           cache: false
       - uses: ./.github/actions/go-mod-download
-      - name: Build the Windows allowlist
-        run: GOOS=windows go build $(cat .github/windows-lane/build.txt)
-      - name: Compile the Windows allowlist's tests
-        run: GOOS=windows go test -count=1 -vet=off -run '^$' -exec /bin/true $(cat .github/windows-lane/test-build.txt)
+      - name: Build every package for Windows
+        run: GOOS=windows go build ./...
+      - name: Compile every package's tests for Windows
+        run: GOOS=windows go test -count=1 -vet=off -run '^$' -exec /bin/true ./...
       - name: Build the nogo analyzers and their tests for Windows
         working-directory: tools/nogo
         run: GOOS=windows go build ./analyzers/... && GOOS=windows go test -count=1 -vet=off -run '^$' -exec /bin/true ./analyzers/...
@@ -236,16 +238,37 @@ jobs:
   # A package joins the list once its tests pass on Windows, and a test that
   # only builds on Windows needs its package here. The run prints every test's
   # result (-v) and keeps the complete raw text in windows-native.log, headed by
-  # the PR head SHA, GITHUB_SHA, the go version and GOFLAGS. The upload below
+  # the PR head SHA, GITHUB_SHA, the go version, GOFLAGS and the cgo mode
+  # (cgo=0: the job runs in the mode that ships). The upload below
   # retains that file under a name carrying the PR head SHA: the deploy gate
   # accounts a Windows-only owned test by name from this log (ga-1gujgibq), and
   # a package "ok" line is not that result.
+  #
+  # A package whose whole test set cannot pass on Windows yet but that owns
+  # Windows-only tests (files that build on windows/amd64 and not on linux/amd64
+  # under default tags) is listed in .github/windows-lane/test-windows-only.txt
+  # instead of test.txt, and the two lists never share a package. The "Test the
+  # Windows-only list" step runs just those tests, by anchored -run pattern, and
+  # appends their -v output to the same raw log; scripts/windows-only-tests
+  # derives the names from source and then requires a top-level `--- PASS:` line
+  # for each of them (a SKIP, a FAIL or a missing line fails the job). An empty
+  # list runs nothing and the step says so in the raw log. A package
+  # leaves the transitional list for test.txt in the PR that makes its whole
+  # test set pass natively (ga-1gujgibq).
   windows-lane-test:
     name: Windows lane / native tests
     needs:
       - runner-policy
     runs-on: ${{ needs.runner-policy.outputs.runner_windows }}
     timeout-minutes: 30
+    env:
+      # Release builds and the cross lane are cgo off, but this runner has a
+      # C compiler, so cgo would default on and internal/beads would pull
+      # embedded Dolt and go-icu-regex, which needs ICU headers the runner
+      # lacks. Test in the mode that ships. Do not add -race to this job
+      # (race needs cgo); revisit if a release build ever turns cgo on for
+      # Windows (ga-c9fooii1).
+      CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
@@ -259,8 +282,31 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           $log = 'windows-native.log'
-          "head=$env:PR_HEAD_SHA merge=$env:GITHUB_SHA go=$(go version) GOFLAGS=$env:GOFLAGS" | Set-Content $log
+          "head=$env:PR_HEAD_SHA merge=$env:GITHUB_SHA go=$(go version) GOFLAGS=$env:GOFLAGS cgo=$(go env CGO_ENABLED)" | Set-Content $log
           go test -v -count=1 @(Get-Content .github/windows-lane/test.txt) 2>&1 | Tee-Object -FilePath $log -Append
+      - name: Test the Windows-only list
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $log = 'windows-native.log'
+          $selections = @(go run ./scripts/windows-only-tests select --list .github/windows-lane/test-windows-only.txt)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($selections.Count -eq 0) {
+            'windows-only-tests: the Windows-only list is empty; nothing to run' | Tee-Object -FilePath $log -Append
+          }
+          foreach ($selection in $selections) {
+            $package, $regex = $selection -split "`t", 2
+            go test -v -count=1 -run $regex $package 2>&1 | Tee-Object -FilePath $log -Append
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            go run ./scripts/windows-only-tests verify --list .github/windows-lane/test-windows-only.txt --package $package --log $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Test Claude prompt suffix through the Windows launch shell
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          go test -v -count=1 -run '^TestClaudeSystemPromptFileSuffixSurvivesTheLaunchShell$' ./internal/runtime/herdr 2>&1 | Tee-Object -FilePath windows-native.log -Append
+          exit $LASTEXITCODE
       - name: Retain the native Windows test log
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -346,8 +392,11 @@ jobs:
           # credential-provider-windows and pack-gate are path-gated: a
           # skipped result means the change does not touch their paths.
           allow_skipped = {"credential-provider-windows", "pack-gate"}
+          # The Windows jobs must appear in the needs snapshot: a missing
+          # entry is a failure, not a pass.
+          required = {"windows-lane", "windows-lane-test"}
           needs = json.loads(os.environ["NEEDS_JSON"])
-          failed = {}
+          failed = {job: "missing" for job in sorted(required - needs.keys())}
           for job, meta in sorted(needs.items()):
               result = meta.get("result", "unknown")
               if result == "success":
@@ -396,8 +445,11 @@ jobs:
           # credential-provider-windows and pack-gate are path-gated: a
           # skipped result means the change does not touch their paths.
           allow_skipped = {"credential-provider-windows", "pack-gate"}
+          # The Windows jobs must appear in the needs snapshot: a missing
+          # entry is a failure, not a pass.
+          required = {"windows-lane", "windows-lane-test"}
           needs = json.loads(os.environ["NEEDS_JSON"])
-          failed = {}
+          failed = {job: "missing" for job in sorted(required - needs.keys())}
           for job, meta in sorted(needs.items()):
               result = meta.get("result", "unknown")
               if result == "success":
