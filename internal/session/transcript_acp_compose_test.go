@@ -15,13 +15,13 @@ import (
 	"github.com/gastownhall/gascity/internal/testutil"
 )
 
-// acpWithoutProcessScan is the real ACP provider reporting that it cannot scan
-// the process table, which is true of ACP in production: its agents are
-// children of the provider, not discoverable host processes. The embedded
-// provider still runs the agent and writes the capture; only the scan
-// capability answer changes. The native Windows scanner refuses to run
-// unelevated, which would otherwise fail every Start for a reason that has
-// nothing to do with transcript discovery.
+// acpWithoutProcessScan is the real ACP provider with only its process-table
+// scan capability hidden: a test-only override, not production behavior (the
+// production ACP provider does scan, see internal/runtime/acp/proctable.go).
+// The embedded provider still runs the agent, writes the capture, nudges and
+// stops; only CanScanProcessTable changes. Without it the pre-start orphan
+// scan would hit the native Windows scanner, which refuses to run unelevated,
+// and fail every Start for a reason unrelated to transcript discovery.
 type acpWithoutProcessScan struct{ *acp.Provider }
 
 // CanScanProcessTable implements [runtime.ConditionalProcessTableScanner].
