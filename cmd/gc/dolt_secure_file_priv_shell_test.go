@@ -87,6 +87,16 @@ func shellConfigFixture(t *testing.T, below string) string {
 	return configFile
 }
 
+// removeShellConfigWriterOutput removes the config an earlier run of the writer
+// left, so a run that wrongly succeeds fails its own leaf rather than every
+// later leaf that shares the fixture.
+func removeShellConfigWriterOutput(t *testing.T, configFile string) {
+	t.Helper()
+	if err := os.Remove(configFile); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+}
+
 // wantShellConfigWriterRefusal fails unless the writer refused for ancestor
 // and wrote no config.
 func wantShellConfigWriterRefusal(t *testing.T, out string, status int, configFile, ancestor string) {
@@ -151,8 +161,9 @@ type shellACLMark int
 const (
 	// shellACLMarkAsLs keeps the mode string as ls prints it.
 	shellACLMarkAsLs shellACLMark = iota
-	// shellACLMarkAdded appends a "+", whether or not the directory carries an
-	// ACL.
+	// shellACLMarkAdded prints a "+" after the mode bits, whether or not the
+	// directory carries an ACL. Like GNU ls it puts the "+" where an SELinux
+	// "." would be, never after it.
 	shellACLMarkAdded
 	// shellACLMarkHidden drops the "+", as BusyBox ls marks no ACL.
 	shellACLMarkHidden
@@ -180,7 +191,7 @@ func shellOwnedOnlySetupACL(own string, privateGID int, mark shellACLMark, getfa
 	markOwn := ""
 	switch mark {
 	case shellACLMarkAdded:
-		markOwn = `if (path == own) mode = mode "+"; `
+		markOwn = `if (path == own) { sub(/[.+]$/, "", mode); mode = mode "+" } `
 	case shellACLMarkHidden:
 		markOwn = `if (path == own) sub(/\+$/, "", mode); `
 	}
@@ -325,6 +336,7 @@ func TestGcBeadsBdShellConfigWriterUserPrivateGroupAncestor(t *testing.T) {
 			{name: "the filesystem has no POSIX ACLs", mark: shellACLMarkAsLs, getfattr: shellGetfattrUnsupported, note: uncheckedNote + ": " + projects + ": system.posix_acl_access: Operation not supported"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				removeShellConfigWriterOutput(t, configFile)
 				out, status := runShellConfigWriter(t, configFile, dataDir, shellOwnedOnlySetupACL(projects, gid, tc.mark, tc.getfattr))
 				wantShellConfigWriterRefusal(t, out, status, configFile, projects)
 				if !strings.Contains(out, tc.note) {
@@ -333,6 +345,7 @@ func TestGcBeadsBdShellConfigWriterUserPrivateGroupAncestor(t *testing.T) {
 			})
 		}
 
+		removeShellConfigWriterOutput(t, configFile)
 		out, status = runShellConfigWriter(t, configFile, dataDir, shellOwnedOnlySetup(projects, gid))
 		wantShellConfigWriterConfined(t, out, status, configFile)
 	})
@@ -364,11 +377,13 @@ func TestGcBeadsBdShellConfigWriterUserPrivateGroupAncestor(t *testing.T) {
 			{name: "getfattr is missing", setup: shellOwnedOnlySetupACL(home, gid, shellACLMarkAsLs, shellGetfattrMissing)},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				removeShellConfigWriterOutput(t, configFile)
 				out, status := runShellConfigWriter(t, configFile, dataDir, tc.setup)
 				wantShellConfigWriterRefusal(t, out, status, configFile, shared)
 			})
 		}
 
+		removeShellConfigWriterOutput(t, configFile)
 		out, status := runShellConfigWriter(t, configFile, dataDir, shellOwnedOnlySetup(home, gid))
 		wantShellConfigWriterConfined(t, out, status, configFile)
 	})
