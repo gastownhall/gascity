@@ -216,8 +216,10 @@ gc agent resume <name> [flags]
 Suspend an agent by setting suspended=true in its durable config.
 
 Suspended agents are skipped by the reconciler — their sessions are not
-started or restarted. Existing sessions continue running but won't be
-replaced if they exit. Use "gc agent resume" to restore.
+started or restarted. The reconciler drains a live session unless it
+still holds open assigned work, and while suspended "gc hook --claim"
+claims nothing: it answers with a drain instead. Use "gc agent resume"
+to restore.
 
 ```
 gc agent suspend <name> [flags]
@@ -2644,7 +2646,7 @@ gc init --template gascity --default-provider claude \
 | `--adopt-store` | bool |  | initialize even though the directory already holds a .gc/store binding (a previous city's infrastructure state); without it gc init refuses |
 | `--allow-supervisor-mismatch` | bool |  | register the city even when the running supervisor is a different gc installation than this binary |
 | `--beads-target` | string |  | beads target selector: local or external (or GC_BEADS_TARGET); give with --beads-transport. Default local. external requires --dolt-host, --dolt-port and --dolt-database (or GC_DOLT_HOST/GC_DOLT_PORT/GC_DOLT_DATABASE); bd resolves the project_id itself, so --dolt-project-id is not needed with a selector |
-| `--beads-transport` | string |  | beads transport selector: direct or proxied (or GC_BEADS_TRANSPORT); give with --beads-target. Default proxied: bd owns the Dolt process, any bd read restarts it, and gc stop stops it. direct is the escape hatch and is also bd-owned (bd init --server), not the legacy gc-managed server. Every init requires bd &gt;= 1.3.0, selector or not, including the legacy --dolt-host alias |
+| `--beads-transport` | string |  | beads transport selector: direct or proxied (or GC_BEADS_TRANSPORT); give with --beads-target. Default proxied: bd owns the Dolt process, any bd read restarts it, and gc stop stops it. direct is the escape hatch and is also bd-owned (bd init --server), not the legacy gc-managed server. Every init that uses bd requires bd &gt;= 1.4.0 and &lt; 1.5.0, selector or not, including the legacy --dolt-host alias |
 | `--bootstrap-profile` | string |  | bootstrap profile to apply for hosted/container defaults |
 | `--default-provider` | string |  | default readiness-aware provider to select from --providers |
 | `--dolt-database` | string |  | hosted beads project database, e.g. bd_prj_… (or GC_DOLT_DATABASE); required with --dolt-host |
@@ -2741,7 +2743,7 @@ gc mail
 | [gc mail delete](#gc-mail-delete) | Delete one or more messages (closes the beads) |
 | [gc mail inbox](#gc-mail-inbox) | List unread messages (defaults to your inbox) |
 | [gc mail mark-read](#gc-mail-mark-read) | Mark one or more messages as read |
-| [gc mail mark-unread](#gc-mail-mark-unread) | Mark a message as unread |
+| [gc mail mark-unread](#gc-mail-mark-unread) | Mark one or more messages as unread |
 | [gc mail peek](#gc-mail-peek) | Show a message without marking it as read |
 | [gc mail read](#gc-mail-read) | Read a message and mark it as read |
 | [gc mail reply](#gc-mail-reply) | Reply to a message |
@@ -2863,10 +2865,10 @@ gc mail mark-read <id>... [flags]
 
 ## gc mail mark-unread
 
-Mark a message as unread. The message will appear again in inbox results.
+Mark one or more messages as unread, taking IDs like mark-read. They will appear again in inbox results.
 
 ```
-gc mail mark-unread <id> [flags]
+gc mail mark-unread <id>... [flags]
 ```
 
 | Flag | Type | Default | Description |
@@ -3321,8 +3323,10 @@ Close stale delivered nudge beads and read mail beads.
 Nudge beads that are past --nudge-ttl and not in the live nudge queue are
 closed. Read mail beads past --mail-ttl are closed. Closing unread mail is
 opt-in: when --unread-mail-ttl (or [mail] unread_retention_ttl) is set, unread
-mail beads past it are also closed, so mail nobody ever reads ages out instead
-of accumulating forever. A budget cap of 50 closes
+mail beads past it are also closed, so mail nobody ever reads stops showing as
+open. Closing is not deleting: a swept bead stays in the store, addressable by
+ID, until a purge reclaims it (the reaper order's closed-wisp purge on bd 1.3.1
+or newer; the opt-in wisp GC mail arm also reclaims read mail). A budget cap of 50 closes
 per invocation prevents runaway sweeps under load.
 
 Use --dry-run to log what would be closed without making any changes.
@@ -3335,10 +3339,10 @@ gc order sweep-nudge-mail [flags]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--dry-run` | bool |  | log what would be closed; make no changes |
-| `--mail-ttl` | duration | `1h0m0s` | min age before a read mail bead is GC'd; 0 disables the mail-close phase (default: cfg.Mail.RetentionTTL when set, else 1h0m0s) |
+| `--mail-ttl` | duration | `1h0m0s` | min age before a read mail bead is closed; 0 disables the mail-close phase (default: cfg.Mail.RetentionTTL when set, else 1h0m0s) |
 | `--nudge-ttl` | duration | `10m0s` | min age before a delivered nudge bead is GC'd |
 | `--quiet` | bool |  | suppress success output |
-| `--unread-mail-ttl` | duration | `0s` | min age before an unread mail bead is GC'd; 0 disables (default: cfg.Mail.UnreadRetentionTTL when set, else disabled) |
+| `--unread-mail-ttl` | duration | `0s` | min age before an unread mail bead is closed; 0 disables (default: cfg.Mail.UnreadRetentionTTL when set, else disabled) |
 
 ## gc order sweep-tracking
 
@@ -3349,8 +3353,22 @@ older than --stale-after so a fresh in-flight order is not interrupted.
 Closed order-tracking history is deleted after
 [beads.policies.order_tracking].delete_after_close, defaulting to 7d, while
 always retaining at least the latest 10 closed tracking beads per order.
-The manual command runs to completion; controller startup and watchdog sweeps
-use bounded cleanup to avoid spending an unbounded tick on stale work.
+Expired history is deleted a chunk at a time as it clears its checks, so a
+run cut off part way keeps what it already deleted. Without --check-budget
+the command runs to completion; controller startup and watchdog sweeps use
+bounded cleanup to avoid spending an unbounded tick on stale work.
+
+--check-budget bounds how long the retention checks run, for a run that has
+to end inside a timeout; the packaged order-tracking-sweep order sets it.
+Once the budget is spent the command stops checking, deletes what already
+cleared, names on stderr each store it did not finish, and exits 0. Run as
+an exec order, it also declares the run partial (GC_ORDER_OUTCOME_FILE), so
+the run is recorded as order.skipped with outcome partial rather than as a
+plain success. The rest of the backlog waits for the next run.
+
+--max-delete caps how many closed tracking beads one run deletes; the run
+then exits 0 and the next run continues with what is left. The cap counts
+deletions only; it does not bound how long a run takes.
 
 Use --include-wisps for operator recovery of abandoned order-run wisp
 subtrees whose open descendants are also older than --stale-after. Pass one
@@ -3368,9 +3386,11 @@ gc order sweep-tracking [order ...] [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--check-budget` | duration | `0s` | stop the retention checks after this long and report the run as partial (0 = no limit) |
 | `--confirm` | bool |  | confirm bulk deletion when eligible count &gt; GC_BULK_DELETE_CONFIRM_THRESHOLD (default 20) |
 | `--dry-run` | bool |  | report stale order-tracking and order wisp beads without closing them |
 | `--include-wisps` | bool |  | also close stale order-run wisp subtrees with open descendants |
+| `--max-delete` | int |  | delete at most this many closed order-tracking beads in this run (0 = no limit) |
 | `--quiet` | bool |  | suppress success output |
 | `--stale-after` | duration | `10m0s` | minimum age for an open tracking bead to be closed |
 
@@ -4695,7 +4715,10 @@ gc session
 
 Attach to a running session or resume a suspended one.
 
-If the session is active with a live tmux session, reattaches.
+If the session is active with a live runtime session, reattaches: in
+tmux that is the tmux session; on the herdr provider it focuses the
+session's tab and opens herdr's full UI on this terminal, so mouse
+select, copy and link clicks work.
 If the session is not running while the city's controller runs,
 asks the controller to start it (as "gc session wake" does), waits
 up to --wait-timeout for it to run, then attaches; the runtime is
@@ -4704,7 +4727,7 @@ start it (its agent, rig or city is suspended, for one), attach
 exits non-zero with the reason. A session no configured agent runs
 (a provider session) is one the controller never starts, so it is
 resumed here. With no controller running, a suspended session or
-one whose tmux session died is resumed here using the provider's
+one whose runtime session died is resumed here using the provider's
 resume mechanism (if supported) or restarted.
 
 With --no-start, attach only to a running session: a session that
@@ -5110,8 +5133,13 @@ gc session submit mayor "stop and do this instead" --intent interrupt_now
 
 ## gc session suspend
 
-Suspend an active session by stopping its runtime process.
-The session bead persists and can be resumed later.
+Suspend an active session. The session bead persists and can be resumed later.
+
+When a controller manages the city, suspend records an operator hold and
+returns without waiting: the controller stops the runtime process when it
+drains the hold, so the runtime can still be running when the command exits.
+A "gc session wake" before that stop cancels the suspend and the runtime keeps
+running. Without a controller, suspend stops the runtime process itself.
 
 Accepts a session ID (e.g., gc-42) or session alias (e.g., mayor).
 

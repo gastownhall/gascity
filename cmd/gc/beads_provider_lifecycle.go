@@ -925,9 +925,15 @@ func readDeferredManagedDoltDatabase(path, fallback string) string {
 	return fallback
 }
 
+// defaultScopeDoltDatabase is the database name a scope gets when its
+// metadata.json carries no stamp. A city minted an id at init gets
+// city_<id>; every other city scope keeps the legacy "hq".
 func defaultScopeDoltDatabase(cityPath, dir, prefix string) string {
 	if samePath(cityPath, dir) {
-		return "hq"
+		if id := readCityDoltDatabaseID(cityPath); id != "" {
+			return sanitizeDoltDatabaseName("city_" + id)
+		}
+		return legacySharedDoltDatabase
 	}
 	return sanitizeDoltDatabaseName(prefix)
 }
@@ -2167,7 +2173,7 @@ func initBeadsForDirWithExecutor(cityPath, dir, prefix, doltDatabase string, exe
 				return err
 			}
 			if strings.TrimSpace(cityPath) == "" {
-				baseEnv = os.Environ()
+				baseEnv = beads.WithoutBDMigrateConsentEnv(os.Environ())
 			}
 			env := overlayEnvEntries(baseEnv, map[string]string{
 				"BEADS_DIR": filepath.Join(dir, ".beads"),
