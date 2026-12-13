@@ -60,3 +60,23 @@ or a completeness claim lists directly.
   the reason once to the provider's stderr writer.
 - The `gc-session` label is set unconditionally in `buildPod` and has been since
   `pod.go` was created (`0bea5715ed3`); the informer's label scope relies on it.
+
+## Staged directory walks are confined to their root
+
+Every directory walk that fills a pod (workdir, city template, directory
+`copy_files`, `CopyTo`, the overlay temp dir) archives only content that
+resolves inside the canonical form of that walk's configured root. The
+operator naming a root authorizes following it once; a link found beneath it
+is never authority.
+
+- A link whose final target is inside the root is archived as a regular entry
+  carrying the target's content, never as a tar link entry.
+- A link whose target is outside is skipped and logged by relative name only,
+  never by target path or content. Broken and looping links are skipped
+  silently.
+- File bytes are read through `os.Root` on the canonical root, and the tar
+  header is written only after the open succeeds.
+- An explicit single-file source is followed because the operator named that
+  file.
+- Out of scope: provider overlay sources (dereferenced by `internal/overlay`
+  before the walk) and scoped-store file names.

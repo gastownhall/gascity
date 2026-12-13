@@ -93,7 +93,7 @@ func TestTarDirSkippingExactSubtree(t *testing.T) {
 	}
 
 	var archive bytes.Buffer
-	if err := tarDirSkippingWithWalkComplete(city, filepath.Join("rigs", "team"), &archive, nil); err != nil {
+	if err := tarDirSkippingWithWalkComplete(city, filepath.Join("rigs", "team"), &archive, nil, nil); err != nil {
 		t.Fatalf("tarDirSkippingWithWalkComplete: %v", err)
 	}
 	var entries []string
@@ -590,7 +590,7 @@ func TestInitCityInPodSkipsSuccessfullyStagedNestedWorkDir(t *testing.T) {
 	}
 
 	cityOps := newCapturingStageOps()
-	if err := initCityInPod(context.Background(), cityOps, "pod", city, skipRel, nil); err != nil {
+	if err := initCityInPod(context.Background(), cityOps, "pod", city, skipRel, nil, nil); err != nil {
 		t.Fatalf("initCityInPod: %v", err)
 	}
 	for _, skipped := range []string{"/tmp/city-src/rigs/team/active.txt", "/tmp/city-src/rigs/team/nested/task.txt"} {
@@ -631,7 +631,7 @@ func TestInitCityInPodKeepsUnstagedWorkDirInTemplate(t *testing.T) {
 	}
 
 	cityOps := newCapturingStageOps()
-	if err := initCityInPod(context.Background(), cityOps, "pod", city, skipRel, nil); err != nil {
+	if err := initCityInPod(context.Background(), cityOps, "pod", city, skipRel, nil, nil); err != nil {
 		t.Fatalf("initCityInPod: %v", err)
 	}
 	if got := cityOps.files["/tmp/city-src/rigs/team"]; got != "unstaged workdir" {
@@ -925,7 +925,7 @@ func TestCopyDirToPodStreamsArchiveToExec(t *testing.T) {
 		}
 	}}
 
-	if err := copyDirToPod(context.Background(), ops, "pod", "stage", src, "/dst"); err != nil {
+	if err := copyDirToPod(context.Background(), ops, "pod", "stage", src, "/dst", nil); err != nil {
 		t.Fatalf("copyDirToPod: %v", err)
 	}
 	for name, want := range map[string]int{"big0": 1 << 20, "big3": 1 << 20, "sub/small.txt": 5} {
@@ -940,7 +940,7 @@ func TestCopyDirToPodPreservesArchiveContents(t *testing.T) {
 	writeLargeTree(t, src)
 	ops := newCapturingStageOps()
 
-	if err := copyDirToPod(context.Background(), ops, "pod", "stage", src, "/dst"); err != nil {
+	if err := copyDirToPod(context.Background(), ops, "pod", "stage", src, "/dst", nil); err != nil {
 		t.Fatalf("copyDirToPod: %v", err)
 	}
 	want, err := os.ReadFile(filepath.Join(src, "big2"))
@@ -960,7 +960,7 @@ func TestCopyDirToPodExecFailureBeforeReadingReleasesProducer(t *testing.T) {
 
 	var err error
 	runWithin(t, "copyDirToPod", func() {
-		err = copyDirToPod(context.Background(), ops, "pod", "stage", src, "/dst")
+		err = copyDirToPod(context.Background(), ops, "pod", "stage", src, "/dst", nil)
 	})
 	if !errors.Is(err, execErr) {
 		t.Fatalf("copyDirToPod error = %v, want %v", err, execErr)
@@ -980,7 +980,7 @@ func TestCopyDirToPodExecFailureMidStreamReleasesProducer(t *testing.T) {
 
 	var err error
 	runWithin(t, "copyDirToPod", func() {
-		err = copyDirToPod(context.Background(), ops, "pod", "stage", src, "/dst")
+		err = copyDirToPod(context.Background(), ops, "pod", "stage", src, "/dst", nil)
 	})
 	if !errors.Is(err, execErr) {
 		t.Fatalf("copyDirToPod error = %v, want %v", err, execErr)
@@ -1003,7 +1003,7 @@ func TestCopyDirToPodCancellationReleasesProducer(t *testing.T) {
 
 	var err error
 	runWithin(t, "copyDirToPod", func() {
-		err = copyDirToPod(ctx, ops, "pod", "stage", src, "/dst")
+		err = copyDirToPod(ctx, ops, "pod", "stage", src, "/dst", nil)
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("copyDirToPod error = %v, want context.Canceled", err)
@@ -1051,7 +1051,7 @@ func TestCopyDirToPodShortSuccessfulExecIsIncomplete(t *testing.T) {
 		_, err := io.ReadFull(stdin, make([]byte, 64*1024))
 		return err // an exec that returns success after reading only part of stdin
 	}}
-	if err := copyDirToPod(context.Background(), ops, "pod", "stage", src, "/dst"); !errors.Is(err, errArchiveIncomplete) {
+	if err := copyDirToPod(context.Background(), ops, "pod", "stage", src, "/dst", nil); !errors.Is(err, errArchiveIncomplete) {
 		t.Fatalf("copyDirToPod error = %v, want incomplete archive", err)
 	}
 }
@@ -1068,7 +1068,7 @@ func TestCopyDirToPodRequiresPodAcknowledgement(t *testing.T) {
 		},
 		omitAck: true,
 	}
-	if err := copyDirToPod(context.Background(), ops, "pod", "stage", src, "/dst"); err == nil || !strings.Contains(err.Error(), "did not acknowledge") {
+	if err := copyDirToPod(context.Background(), ops, "pod", "stage", src, "/dst", nil); err == nil || !strings.Contains(err.Error(), "did not acknowledge") {
 		t.Fatalf("copyDirToPod error = %v, want missing pod acknowledgement", err)
 	}
 }
@@ -1084,7 +1084,7 @@ func TestCopyDirToPodAcceptsFirstTarTrailerBlock(t *testing.T) {
 		_, err := io.CopyN(io.Discard, stdin, 3*512)
 		return err
 	}}
-	if err := copyDirToPod(context.Background(), ops, "pod", "stage", src, "/dst"); err != nil {
+	if err := copyDirToPod(context.Background(), ops, "pod", "stage", src, "/dst", nil); err != nil {
 		t.Fatalf("copyDirToPod: %v", err)
 	}
 }
@@ -1461,7 +1461,7 @@ func TestTarDirContainment(t *testing.T) {
 				containmentLink(t, root, configuredRoot)
 			}
 			var archive bytes.Buffer
-			if err := tarDirSkippingWithWalkComplete(configuredRoot, tc.skipRel, &archive, nil); err != nil {
+			if err := tarDirSkippingWithWalkComplete(configuredRoot, tc.skipRel, &archive, nil, nil); err != nil {
 				t.Fatalf("tar directory: %v", err)
 			}
 			assertContainedArchive(t, archive.Bytes(), root, tc.want)
