@@ -226,12 +226,12 @@ becoming more useful as models improve — it becomes LESS useful instead.
 - `cobra` for CLI, `github.com/BurntSushi/toml` for config
 - Atomic file writes: temp file → `os.Rename`
 - No panics in library code — return errors
+- Windows `gc init`/`gc start` require symlinks;
+  give Developer Mode/elevation guidance, never copy.
 - Error messages include context: `fmt.Errorf("adding rig %q: %w", name, err)`
 - Don't swallow errors: no silently filled-in defaults, masked decode
   failures, or ignored timeouts.
 - Comments describe current behavior; don't narrate removed functionality.
-- Role names never appear in Go code. If you're writing `if role == "mayor"`,
-  it's a design error.
 - **Tmux safety:** Never run bare `tmux kill-server` as cleanup. Never kill the
   default tmux server. If tmux cleanup is required, target only the known
   city/test socket explicitly with `tmux -L <socket> ...`, or prefer `gc stop`

@@ -251,7 +251,7 @@ check.
 | Tool | Min version | macOS | Linux |
 |------|-------------|-------|-------|
 | dolt | 2.6.0 or newer | `brew install dolt` | [releases](https://github.com/dolthub/dolt/releases) |
-| bd | 1.3.0 | [releases](https://github.com/gastownhall/beads/releases) | [releases](https://github.com/gastownhall/beads/releases) |
+| bd | >= 1.4.0, < 1.5.0 | [releases](https://github.com/gastownhall/beads/releases) | [releases](https://github.com/gastownhall/beads/releases) |
 | flock | -- | `brew install flock` | `apt install util-linux` |
 
 ### Optional for GitHub gates
@@ -296,25 +296,33 @@ Upgrade via Homebrew (`brew upgrade dolt`) or download a newer release from
 
 ## `bd` Version Too Old
 
-Gas City requires `bd` 1.3.0 or newer. `gc init` and `gc start` refuse an
-older `bd` with `bd (found vX, need v1.3.0+)`, and `gc doctor`'s `check-bd`
-check reports `bd X is too old (need >= 1.3.0)`.
+Gas City requires `bd` >= 1.4.0 and < 1.5.0, the bd series whose beads
+library it links. `gc init` and `gc start` judge the bd the city runs (its
+`workspace.env` `BD_BIN` or `PATH` pin, else `bd` on `PATH`) and refuse one
+outside that range:
 
-1.3.0 is the first tested release with the `bd update --if-assignee
---if-status` conditional release, which Gas City uses to release a stale
-work assignment without clobbering a concurrent re-claim. A `bd` without
-those flags gets a typed "conditional assignment release unsupported" error,
-and Gas City releases no stale assignment through it: work orphaned by a dead
-session stays assigned to that session until you upgrade `bd`. A 1.2.x version
-number is not enough: bd 1.2.0 and 1.2.1 were accidental, untested releases,
-and bd 1.2.2 re-released the 1.1.2 code without the flags. Check your
-version:
+```text
+bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.5.0)
+```
+
+Below 1.4.0, install a bd 1.4.x release. Back up each store with the bd you
+have now first: bd 1.4 refuses `bd export` and `bd backup` on a store bd 1.3
+left behind. After the upgrade, `gc start` and `gc doctor` list each store that
+needs `bd migrate schema`, which is one-way. At 1.5.0 or above, install a bd
+1.4.x release, or a Gas City release that supports bd 1.5. A prerelease counts
+as its release (`1.4.0-rc.4` is accepted, `1.5.0-rc.1` is refused), and a bd
+whose version is not a release version (`dev`) is allowed with a warning.
+
+To run an unsupported bd anyway, set `GC_BD_VERSION_GUARD=warn` (exactly that
+value) in gc's environment: gc then warns instead of refusing. `gc doctor`'s
+`check-bd` check reports a bd below 1.4.0 as `bd X is too old (need >=
+1.4.0)`. Check your version:
 
 ```bash
 bd version
 ```
 
-Upgrade via Homebrew (`brew upgrade beads`) or download a newer release from
+Upgrade via Homebrew (`brew upgrade beads`) or download a release from
 [gastownhall/beads/releases](https://github.com/gastownhall/beads/releases).
 
 ## `gc init` Created a Single-Store City

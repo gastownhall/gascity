@@ -371,6 +371,17 @@ migration_target = "P0.4b"
 expires = "2026-12-31"
 
 [[medium]]
+package_dir = "internal/runtime/k8s"
+package_name = "k8s"
+owner = "TestPodClaudeTrustBeforeLaunch"
+resources = ["subprocess"]
+owner_bead = "ga-61pa5gih.6"
+invariant = "pod trust preparation is a checked Medium shell and provider-state composition owner"
+resource_owner = "only TestPodClaudeTrustBeforeLaunch starts shells; test-owned provider and tmux doubles observe actual work directories in private HOME, config and mount paths, with no real provider or Kubernetes process"
+migration_target = "retained shell/provider-state boundary"
+expires = "2026-12-31"
+
+[[medium]]
 package_dir = "internal/runtime/tmux"
 package_name = "tmux"
 owner = "TestMain"
@@ -533,6 +544,28 @@ owner_bead = "ga-cp3hwi"
 invariant = "Make/provider and suite-contract proof is a checked Medium owner"
 resource_owner = "the six isolated Make invocations are confined to TestProviderOverridesAndSuiteContractsCrossMakeIsolation"
 migration_target = "P0.1"
+expires = "2026-12-31"
+
+[[medium]]
+package_dir = "scripts"
+package_name = "scripts_test"
+owner = "TestWindowsCompileJobDiscoversAllPackagesAndPropagatesFailures"
+resources = ["subprocess"]
+owner_bead = "ga-c6388sbg"
+invariant = "the checked-in Windows compile job selects complete module package sets and propagates compiler failures"
+resource_owner = "one lexical CommandContext runs the actual job shell in an owned module fixture with a private recording Go CLI double, synthetic inputs, bounded execution and no compiler/network/credential access"
+migration_target = "retain the real shell selection and exit-status boundary; real Windows Actions proof remains separate"
+expires = "2026-12-31"
+
+[[medium]]
+package_dir = "scripts"
+package_name = "scripts_test"
+owner = "TestWindowsRequiredAggregatesRejectNonSuccess"
+resources = ["subprocess"]
+owner_bead = "ga-c6388sbg"
+invariant = "the actual required aggregate scripts fail closed on every non-success Windows result"
+resource_owner = "one lexical CommandContext executes each checked-in aggregate script with owned summary paths, synthetic NEEDS_JSON, a private environment and a bounded deadline; no live Actions or repository setting is changed"
+migration_target = "retain execution of the exact source aggregate rather than duplicating its decision algorithm"
 expires = "2026-12-31"
 
 [[medium]]

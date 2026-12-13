@@ -28,6 +28,12 @@ var ErrSessionExists = errors.New("session already exists")
 // Callers should back off and retry rather than treating it as a failure.
 var ErrSessionInitializing = errors.New("session is initializing")
 
+// ErrExistingSessionInitializing is the narrower form of ErrSessionInitializing
+// returned when Start found infrastructure that already existed before the
+// attempt (for example, a young Kubernetes pod). Callers that minted identity
+// before Start can use it to restore the identity still carried by that pod.
+var ErrExistingSessionInitializing = errors.New("existing session is initializing")
+
 // ErrInteractionUnsupported reports that a provider does not implement the
 // structured pending/respond interaction capability for the requested session.
 var ErrInteractionUnsupported = errors.New("session interaction is unsupported")
@@ -1175,6 +1181,18 @@ func TurnInterruptModeFor(p Provider, name string) TurnInterruptMode {
 // already stopped; only the caller's context ending is an error.
 type BackgroundWorkStopper interface {
 	StopBackgroundWork(ctx context.Context, name string) error
+}
+
+// BackgroundWorkObserver is an optional extension for runtimes that can report
+// whether a session's agent has work running outside its turn: the shells a
+// Claude Code turn left running in the background, or a Codex turn's background
+// terminals. Such an agent is idle for input, so WaitForIdle succeeds, but
+// stopping its session kills that work. The idle sleep asks it after a
+// successful idle proof and does not drain while it reports work.
+// HasBackgroundWork returns [ErrInteractionUnsupported] for sessions whose
+// provider it cannot read this from.
+type BackgroundWorkObserver interface {
+	HasBackgroundWork(name string) (bool, error)
 }
 
 // RelaunchProvider is an optional extension for runtimes that can re-launch the

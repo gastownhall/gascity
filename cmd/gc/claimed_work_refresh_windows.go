@@ -408,7 +408,19 @@ func refreshClaimedWorkIDs(store beads.LiveReader, ids []string, timeout time.Du
 	}
 }
 
+type claimedWorkIDRefresher interface {
+	RefreshIDs(ids []string) ([]beads.Bead, error)
+}
+
+// RefreshIDs preserves targeted cache refresh through the policy read layer.
+func (r beadPolicyLiveReader) RefreshIDs(ids []string) ([]beads.Bead, error) {
+	return readClaimedWorkIDsTargeted(r.LiveReader, ids)
+}
+
 func readClaimedWorkIDsTargeted(store beads.LiveReader, ids []string) ([]beads.Bead, error) {
+	if refresher, ok := store.(claimedWorkIDRefresher); ok {
+		return refresher.RefreshIDs(ids)
+	}
 	rows := make([]beads.Bead, 0, len(ids))
 	for _, id := range ids {
 		row, err := store.Get(id)
