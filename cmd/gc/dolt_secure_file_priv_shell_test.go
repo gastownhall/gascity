@@ -204,6 +204,43 @@ func fileGroupForTest(t *testing.T, path string) int {
 	return int(stat.Gid)
 }
 
+// TestShellOwnedOnlySetupACLMarksLikeLs pins the harness's ls fake to what GNU
+// ls prints, on any host: ls -l puts one character after the mode bits, "." for
+// an SELinux security context, "+" for an ACL (which wins over "."), nothing for
+// neither. A fake that appended its "+" after SELinux's "." would print
+// "drwxrwxr-x.+", which the walk does not read as an ACL, so it would accept a
+// directory the test means it to refuse.
+func TestShellOwnedOnlySetupACLMarksLikeLs(t *testing.T) {
+	const own = "/srv/city/projects"
+	for _, tc := range []struct {
+		name string
+		mark shellACLMark
+		ls   string // the mode string the stubbed ls prints for own
+		want string // the mode string the walk reads
+	}{
+		{name: "as ls, plain", mark: shellACLMarkAsLs, ls: "drwxrwxr-x", want: "drwxrwxr-x"},
+		{name: "as ls, SELinux context", mark: shellACLMarkAsLs, ls: "drwxrwxr-x.", want: "drwxrwxr-x."},
+		{name: "added, plain", mark: shellACLMarkAdded, ls: "drwxrwxr-x", want: "drwxrwxr-x+"},
+		{name: "added, SELinux context", mark: shellACLMarkAdded, ls: "drwxrwxr-x.", want: "drwxrwxr-x+"},
+		{name: "added, ACL already marked", mark: shellACLMarkAdded, ls: "drwxrwxr-x+", want: "drwxrwxr-x+"},
+		{name: "hidden, ACL marked", mark: shellACLMarkHidden, ls: "drwxrwxr-x+", want: "drwxrwxr-x"},
+		{name: "hidden, SELinux context", mark: shellACLMarkHidden, ls: "drwxrwxr-x.", want: "drwxrwxr-x."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := fmt.Sprintf("ls() { printf '%%s 2 1000 1000 4096 Jan  1 00:00 %%s\\n' %s \"$3\"; }\n%s\nmanaged_dolt_dir_stat %s\n",
+				shellquote.Quote(tc.ls), shellOwnedOnlySetupACL(own, 1000, tc.mark, shellGetfattrNoACL), shellquote.Quote(own))
+			path := filepath.Join(t.TempDir(), "ls-mark-harness.sh")
+			if err := os.WriteFile(path, []byte(harness), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out := strings.TrimSpace(string(runShHarness(t, path, "managed_dolt_dir_stat", sanitizedBaseEnv())))
+			if want := tc.want + " 1000 1000"; out != want {
+				t.Fatalf("managed_dolt_dir_stat = %q, want %q", out, want)
+			}
+		})
+	}
+}
+
 func TestGcBeadsBdShellConfigWriterRefusesLooseAncestor(t *testing.T) {
 	for _, tc := range []struct {
 		name string
