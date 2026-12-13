@@ -162,6 +162,25 @@ func TestMetaCapabilityKeysAreNotArgvSafe(t *testing.T) {
 	}
 }
 
+func TestMetaCapabilityEnvKey(t *testing.T) {
+	// The exported predicate is the one place a provider learns which key is a
+	// capability: GC_INSTANCE_TOKEN and nothing else. Identifiers that argv
+	// carries (GC_SESSION_ID, both epochs) and arbitrary names are not.
+	if !MetaCapabilityEnvKey("GC_INSTANCE_TOKEN") {
+		t.Error("GC_INSTANCE_TOKEN must be a capability key")
+	}
+	for key := range metaCapabilityEnv {
+		if !MetaCapabilityEnvKey(key) {
+			t.Errorf("%s is in metaCapabilityEnv but the predicate refuses it", key)
+		}
+	}
+	for _, key := range []string{"GC_SESSION_ID", "GC_RUNTIME_EPOCH", "GC_CONTINUATION_EPOCH", "GC_AGENT", "LANG", "SOME_OTHER_KEY", ""} {
+		if MetaCapabilityEnvKey(key) {
+			t.Errorf("MetaCapabilityEnvKey(%q) = true, want false", key)
+		}
+	}
+}
+
 func keysOf(m map[string]string) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {

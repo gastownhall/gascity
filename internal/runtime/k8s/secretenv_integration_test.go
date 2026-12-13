@@ -7,6 +7,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -19,6 +21,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	execerr "k8s.io/client-go/util/exec"
+
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/testutil"
 )
@@ -28,14 +32,18 @@ import (
 // tmux server, credentials, host home, or user-management command is involved.
 func TestPrivateEnvLauncherSemantics(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		dynamicUser bool
-		failLaunch  bool
+		name           string
+		dynamicUser    bool
+		failLaunch     bool
+		corruptPayload bool
 	}{
 		{name: "image-user"},
 		{name: "image-user-launch-fails", failLaunch: true},
 		{name: "dynamic-user", dynamicUser: true},
 		{name: "dynamic-user-launch-fails", dynamicUser: true, failLaunch: true},
+		// The import's own failure exit (a value that does not decode) must
+		// still remove the staged file and its directory.
+		{name: "image-user-import-fails", failLaunch: true, corruptPayload: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newPrivateShell4b(t, privateLaunchMode4b{dynamicUser: tc.dynamicUser})
@@ -55,6 +63,13 @@ func TestPrivateEnvLauncherSemantics(t *testing.T) {
 					}
 				}
 			}
+			if tc.corruptPayload {
+				for _, file := range files {
+					if err := os.WriteFile(file, []byte("PRIVATE_TEST_CORRUPT=@@@not-base64@@@\n.\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			f.releaseGates(t)
 			env := maps.Clone(f.env)
 			if tc.failLaunch {
@@ -64,10 +79,12 @@ func TestPrivateEnvLauncherSemantics(t *testing.T) {
 			if (err != nil) != tc.failLaunch {
 				t.Fatalf("launcher error = %v, want failure %t", err, tc.failLaunch)
 			}
-			f.assertEnvironment(t, "pre")
-			f.assertEnvironment(t, "tmux")
-			if !tc.failLaunch {
-				f.assertEnvironment(t, "agent")
+			if !tc.corruptPayload {
+				f.assertEnvironment(t, "pre")
+				f.assertEnvironment(t, "tmux")
+				if !tc.failLaunch {
+					f.assertEnvironment(t, "agent")
+				}
 			}
 			for _, file := range files {
 				if _, err := os.Stat(file); !os.IsNotExist(err) {
@@ -113,7 +130,9 @@ if op == "set-environment":
 if op == "show-environment":
     values = read(global_file if "-g" in sys.argv else session_file)
     key = sys.argv[-1]
-    if key not in values: sys.exit(1)
+    if key not in values:
+        print("unknown variable: "+key, file=sys.stderr)
+        sys.exit(1)
     print(key+"="+values[key])
     sys.exit(0)
 if op not in ("new-session", "respawn-pane"): sys.exit(83)
@@ -219,8 +238,15 @@ func TestPrivateEnvGlobalTokenAndRespawn(t *testing.T) {
 		t.Fatal("tmux global token digest differs from the mint")
 	}
 	f.provider.ops = &privateReadbackOps4b{privateOps4b: f.ops, fixture: f, t: t}
-	if got, err := f.provider.GetMeta("private-session", "GC_INSTANCE_TOKEN"); err != nil || got != "" {
-		t.Fatal("delivery alone must not populate tmux SESSION metadata")
+	// The token is delivered to tmux's global environment only, and the
+	// provider's identity read answers it from there. The digest is compared;
+	// the value is never printed.
+	got, err := f.provider.GetMeta("private-session", "GC_INSTANCE_TOKEN")
+	if err != nil {
+		t.Fatalf("provider identity read of the delivered token: %v", err)
+	}
+	if sha256.Sum256([]byte(got)) != mintHash {
+		t.Fatal("provider identity read digest differs from the mint")
 	}
 	// Session state must be observed separately; a double that aliases
 	// global and session state would falsely pass the old readback claim.
@@ -250,7 +276,9 @@ type privateReadbackOps4b struct {
 	t       *testing.T
 }
 
-func (o *privateReadbackOps4b) execInPod(_ context.Context, _, _ string, argv []string, stdin io.Reader) (string, error) {
+// execInPod reports a failed run the way realK8sOps.execInPod does: the exec's
+// trimmed output text wrapped around an exit-status error, with empty stdout.
+func (o *privateReadbackOps4b) execInPod(_ context.Context, pod, _ string, argv []string, stdin io.Reader) (string, error) {
 	var body []byte
 	if stdin != nil {
 		var err error
@@ -259,7 +287,15 @@ func (o *privateReadbackOps4b) execInPod(_ context.Context, _, _ string, argv []
 			return "", err
 		}
 	}
-	return o.fixture.runCapture(o.t, argv, string(body), o.fixture.env)
+	out, err := o.fixture.runCapture(o.t, argv, string(body), o.fixture.env)
+	if err == nil {
+		return out, nil
+	}
+	var exited *exec.ExitError
+	if errors.As(err, &exited) {
+		return "", fmt.Errorf("exec in pod %s: %s: %w", pod, strings.TrimSpace(out), execerr.CodeExitError{Err: err, Code: exited.ExitCode()})
+	}
+	return "", fmt.Errorf("exec in pod %s: %w", pod, err)
 }
 
 type privateShell4b struct {
@@ -616,5 +652,23 @@ func TestPrivateTmuxDoubleSeparatesGlobalAndSession(t *testing.T) {
 	session, err := f.runCapture(t, []string{cmd, "show-environment", "-t", "main", "GC_INSTANCE_TOKEN"}, "", f.env)
 	if err != nil || strings.TrimSpace(session) != "GC_INSTANCE_TOKEN=synthetic-session-token" {
 		t.Fatal("double did not preserve independent session state")
+	}
+	// A miss answers as real tmux does: exit 1 and "unknown variable: KEY", on
+	// both the session read and the global read.
+	for _, miss := range []struct {
+		scope []string
+		key   string
+	}{
+		{[]string{"-t", "main"}, "SYNTHETIC_SESSION_ONLY_MISS"},
+		{[]string{"-g"}, "SYNTHETIC_NEVER_SET_KEY"},
+	} {
+		out, err := f.runCapture(t, append([]string{cmd, "show-environment"}, append(miss.scope, miss.key)...), "", f.env)
+		var exited *exec.ExitError
+		if !errors.As(err, &exited) || exited.ExitCode() != 1 {
+			t.Fatalf("a %v miss did not exit 1: %v", miss.scope, err)
+		}
+		if !strings.Contains(out, "unknown variable: "+miss.key) {
+			t.Fatalf("a %v miss printed %q, want the unknown-variable text", miss.scope, out)
+		}
 	}
 }

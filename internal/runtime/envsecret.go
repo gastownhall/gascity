@@ -101,6 +101,10 @@ var metaCapabilityEnv = map[string]bool{
 // may appear in a process argument vector. See [envArgvSafe].
 func ArgvSafeEnvKey(key string) bool { return envArgvSafe[key] }
 
+// MetaCapabilityEnvKey reports whether the named variable is a capability
+// value kept out of argv that GetMeta must still read.
+func MetaCapabilityEnvKey(string) bool { return false }
+
 // MetaSeedableEnvKey reports whether the named variable may be seeded into a
 // provider's meta sidecar, which is a private on-disk store rather than argv.
 //

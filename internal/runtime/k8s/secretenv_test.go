@@ -407,6 +407,28 @@ func TestStartFailsClosedWhenPrivateEnvCannotBeDelivered(t *testing.T) {
 	}
 }
 
+// The import loop keeps its own state in gc_l, gc_k, gc_v and gc_s, so a
+// forwarded name spelled like one would be silently skipped or unset. Each is
+// refused, and the error names the key and never the value.
+func TestPrivateEnvRejectsImportLoopVariableNames(t *testing.T) {
+	for _, name := range []string{"gc_l", "gc_k", "gc_v", "gc_s"} {
+		t.Run(name, func(t *testing.T) {
+			const secret = "synthetic-import-loop-sentinel"
+			cfg := runtime.Config{Env: map[string]string{name: secret}}
+			private, err := privateEnvFromConfig(cfg)
+			if err == nil || private != nil {
+				t.Fatalf("privateEnvFromConfig = (%v, %v), want an error and no set", private, err)
+			}
+			if !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), secret) {
+				t.Errorf("error %q must name the key and never the value", err)
+			}
+			if _, _, err := privateEnvLaunchCommands(cfg, ""); err == nil {
+				t.Error("the launcher must fail closed on a reserved name")
+			}
+		})
+	}
+}
+
 func TestPrivateEnvEmptySetPreservesStartup(t *testing.T) {
 	for _, prebaked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("prebaked=%t", prebaked), func(t *testing.T) {
