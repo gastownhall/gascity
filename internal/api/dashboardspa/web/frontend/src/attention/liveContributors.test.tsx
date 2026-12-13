@@ -427,7 +427,7 @@ describe('useLiveAttentionContributors', () => {
       decisionsError: CITY_STARTING_DETAIL,
       escalationsError: CITY_STARTING_DETAIL,
     });
-    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(20);
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(25);
   });
 
   it('recovers after a starting-city 503 gap longer than 250ms', async () => {
@@ -445,14 +445,14 @@ describe('useLiveAttentionContributors', () => {
 
     const pending = fetchBeadsAttention('captured-city', testOperator.decisionLabel);
     await vi.advanceTimersByTimeAsync(749);
-    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(8);
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(10);
     await vi.advanceTimersByTimeAsync(1);
     const facts = await pending;
 
     expect(facts).toMatchObject({ items: [], decisions: [], escalations: [] });
     expect(facts.cityUnavailable).toBeUndefined();
     expect(facts.error).toBeUndefined();
-    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(12);
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(15);
   });
 
   it('does not retry a 503 whose detail is not city_starting even with the same problem code', async () => {
@@ -469,7 +469,7 @@ describe('useLiveAttentionContributors', () => {
 
     expect(facts.cityUnavailable).toBeUndefined();
     expect(facts.error).toBe('external messaging not enabled');
-    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(4);
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(5);
   });
 
   it('revalidates an exhausted starting-city 503 gap until the city recovers', async () => {
@@ -489,7 +489,7 @@ describe('useLiveAttentionContributors', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3_750);
     });
-    expect(composeAttention(result.current).byDomain.beads.items).toHaveLength(3);
+    expect(composeAttention(result.current).byDomain.beads.items).toHaveLength(4);
 
     cityAvailable = true;
     await act(async () => {
@@ -497,7 +497,7 @@ describe('useLiveAttentionContributors', () => {
     });
 
     expect(composeAttention(result.current).byDomain.beads.items).toEqual([]);
-    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(24);
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(30);
   });
 
   it('uses the typed problem code instead of matching legacy-looking prose', async () => {
