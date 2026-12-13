@@ -24,7 +24,7 @@ test evidence remain historical artifacts.
 | B2 `ga-b73hj5y6` | Closed as superseded/abandoned, 2026-12-13T00:40:17Z | Validator retires its specific unstarted wrapper `ga-5jvbl3xm`; no tests or builder handoff. |
 | Deploy `ga-1rm21d6z` | Closed by mayor as superseded after B2 | Keep its historical review/deploy references. |
 | A1 `ga-02og30hs` | Retained against current main | PM qualifies the harness and procedure; direct operator authorization precedes execution on this same bead. |
-| CH-1/CH-2 `ga-6rgmgmrm` | Funded P3 characterization scope; admission classification pending | Mayor resolves the machinery-budget condition before builder admission; no production change. |
+| CH-1/CH-2 `ga-6rgmgmrm` | Funded P3 characterization scope; parked with mayor | Normal operator classification stands; mayor returns it after the three named deferred P2 fixes dispatch. |
 
 B2 was closed before notifying mayor that the old deploy could be
 superseded. A1's two obsolete `blocks` edges to B1 and B2 were removed under
@@ -155,8 +155,9 @@ the authorized run's start. No host runtime action was taken for this plan.
 
 ## Funded characterization
 
-Mayor funded P3 scope `ga-6rgmgmrm` in `gcg-30848001` and `gcg-30852097`,
-requiring the ordinary weekly machinery budget with no bypass. It is one
+Mayor funded P3 scope `ga-6rgmgmrm` in `gcg-30848001` and `gcg-30852097`.
+Its normal operator classification stands under `gcg-30855169`; mayor
+withdrew the conflicting machinery condition and controls its release. It is one
 characterization-only build, with no forced-RED predecessor or production
 change. CH-1 covers a workdir strictly below an in-city store root, present
 and absent on the controller, with normal identity env. It proves the three
@@ -184,19 +185,18 @@ hidden by a deletion in the diff output. Judge
 measurement, not its exit status. Never edit
 `engdocs/complexity-baseline.json` in this scope.
 
-The admission shim currently classifies descendants of this mayor-created
-`operator-ask` parent as operator work, which skips that weekly budget.
-This conflicts with the explicit machinery condition. The scope keeps its
-honest `discovered-from` link and is open, unassigned, `needs-mayor`, routed
-to mayor pending a supported disposition (`gcg-30854145`). No parent-label,
-budget, ancestry or policy override was applied. After the decision, route
-this same scope to builder through normal admission. It is not queued for
-builder and no admission has been claimed. CH is not a new A1 prerequisite.
+The scope keeps its honest `discovered-from` link and is open, unassigned,
+`needs-mayor`, routed to mayor. No parent-label, budget, ancestry or policy
+override was applied. Mayor holds it until `ga-356hxr16`, `ga-bsiutr5c` and
+`ga-8nfk5jc9` have been dispatched, to preserve the deferred P2 fixes'
+priority. PM takes no action on it until mayor hands it back, then routes
+this same scope through normal admission. It is not queued for builder and
+no admission has been claimed. CH is not a new A1 prerequisite.
 
 ## Remaining decisions and exclusions
 
-Mayor resolves CH's admission classification and presents the prepared A1
-procedure for operator qualification and exact-run authorization, then
+Mayor controls CH's named release and presents the prepared A1 procedure
+for operator qualification and exact-run authorization, then
 relays the plan reduction to the operator.
 The parent stays open, unassigned and `parent-record`; no passive PM claim
 or runtime completion is recorded. Validator's workflow retirement and
