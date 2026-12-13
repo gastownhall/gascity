@@ -357,7 +357,14 @@ func waitProcessExit(pid int, bound time.Duration) bool {
 // no release yet), or a disk stall held the backend's boot past the deadline.
 // The failed init leaves .beads behind with that port recorded, and bd init
 // then refuses the scope, so a retry has to start from a clean .beads.
-const bdProxyStartTimeout = "timeout waiting for proxy to become ready on its OS-assigned port"
+//
+// bd v1.4.0 words that miss three ways, and the signature is their common
+// prefix: "timeout waiting for proxy to become ready on ...", "timeout waiting
+// for proxy on ...; safe child kill failed: ..." and "hard timeout waiting for
+// proxy on ...; safe child kill failed: ...". In the last two bd's own kill of
+// the stalled child failed too (a disk stall does that); the reset below
+// SIGKILLs the scope's processes, so the retry still starts clean.
+const bdProxyStartTimeout = "timeout waiting for proxy "
 
 // retryOnBdProxyStartTimeout runs init once more, after reset, when the first
 // attempt failed with bdProxyStartTimeout. Any other failure is returned as is.
