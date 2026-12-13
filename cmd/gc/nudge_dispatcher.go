@@ -329,10 +329,6 @@ func nudgeTargetMayClaimPerSnapshot(queue nudgeQueueHandle, target nudgeTarget, 
 	return err != nil || would
 }
 
-// logNudgeDispatchSkip emits a single GC_DEBUG-gated line documenting one
-// silently-skipped target from the dispatchAllQueuedNudges loop. w may be
-// nil, in which case this is a no-op (callers that don't have a debug sink,
-// e.g. most existing tests, pass nil).
 // requestDispatcherNudgeWake records an explicit wake request on the session
 // bead of a dormant target that has a due queued nudge, never over an
 // operator's hold. It writes nothing for a target without a session bead or
@@ -350,6 +346,10 @@ func requestDispatcherNudgeWake(target nudgeTarget, sessFront *sessionpkg.Store,
 	return nil
 }
 
+// logNudgeDispatchSkip emits a single GC_DEBUG-gated line documenting one
+// silently-skipped target from the dispatchAllQueuedNudges loop. w may be
+// nil, in which case this is a no-op (callers that don't have a debug sink,
+// e.g. most existing tests, pass nil).
 func logNudgeDispatchSkip(w io.Writer, reason, agent, session, detail string) {
 	if w == nil {
 		return
