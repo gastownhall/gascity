@@ -47,6 +47,7 @@ func (p Profile) String() string {
 type ProfileBackend interface {
 	Provider
 	AttachmentObserverWithError
+	BackgroundWorkObserver
 	BackgroundWorkStopper
 	DeadRuntimeSessionChecker
 	DialogProvider
@@ -55,6 +56,7 @@ type ProfileBackend interface {
 	FencedInteractionProvider
 	FreshActivityProvider
 	FreshLivenessObserver
+	HeldFileProvider
 	IdleSnapshotProvider
 	IdleWaitProvider
 	ImmediateNudgeProvider
@@ -100,6 +102,7 @@ func NewFakeProfile(p Profile, b ProfileBackend) Provider {
 		return tmuxProfile{
 			Provider:                      core,
 			AttachmentObserverWithError:   b,
+			BackgroundWorkObserver:        b,
 			BackgroundWorkStopper:         b,
 			DeadRuntimeSessionChecker:     b,
 			DialogProvider:                b,
@@ -108,6 +111,7 @@ func NewFakeProfile(p Profile, b ProfileBackend) Provider {
 			FencedInteractionProvider:     b,
 			FreshActivityProvider:         b,
 			FreshLivenessObserver:         b,
+			HeldFileProvider:              b,
 			IdleSnapshotProvider:          b,
 			IdleWaitProvider:              b,
 			ImmediateNudgeProvider:        b,
@@ -144,9 +148,9 @@ func NewFakeProfile(p Profile, b ProfileBackend) Provider {
 	case ProfileHerdr:
 		return herdrProfile{core, b, b, b, b, b, localTranscriptTrait{}}
 	case ProfileK8s:
-		return k8sProfile{core, b, b, timed, sharedListingTrait{}}
+		return k8sProfile{core, b, b, b, timed, sharedListingTrait{}}
 	case ProfileExec, ProfileExecV2:
-		return execProfile{core, b, b, b, b, b, timed, probeBudgetTrait{}, execObserveTrait{core, b, p == ProfileExecV2}}
+		return execProfile{core, b, b, b, b, b, b, b, timed, probeBudgetTrait{}, execObserveTrait{core, b, p == ProfileExecV2}, execHostFSTrait{}}
 	case ProfileSSH:
 		return sshProfile{core, b, b, b, timed}
 	case ProfileT3Bridge:
@@ -168,6 +172,11 @@ type (
 	// localTranscriptTrait is tmux's, acp's, subprocess's and herdr's: the
 	// agent runs on this host.
 	localTranscriptTrait struct{}
+	// execHostFSTrait is exec's local-transcript answer and its
+	// process-table scanner, both of which its pack's handshake decides
+	// (fs.host with locality local): the profiled pack declares neither, so
+	// its transcripts are not local and it cannot scan.
+	execHostFSTrait struct{}
 )
 
 func (t sleepTrait) SleepCapability(string) SessionSleepCapability { return t.c }
@@ -181,6 +190,27 @@ func (t probeBudgetTrait) IdleProbeBudget() time.Duration { return t.d }
 func (freshTrait) LivenessReadsFresh() bool { return true }
 
 func (localTranscriptTrait) LocalTranscripts() bool { return true }
+
+func (execHostFSTrait) LocalTranscripts() bool { return false }
+
+// CanScanProcessTable is the profiled pack's answer: it does not share the
+// host, so [AsProcessTableScanner] reads it as having no scanner.
+func (execHostFSTrait) CanScanProcessTable() bool { return false }
+
+// FindRuntimesBySessionID finds nothing, as exec's scanner does for a pack
+// that cannot scan.
+func (execHostFSTrait) FindRuntimesBySessionID(string) ([]LiveRuntime, error) { return nil, nil }
+
+// FencesTmuxSubtrees is the profiled pack's answer: it declares proc.exec
+// without carrier.ops, so its agent runs in its box's tmux and its scan
+// would not fence. It cannot scan, so no composite reads the answer.
+func (execHostFSTrait) FencesTmuxSubtrees() bool { return false }
+
+// TerminateRuntime refuses, as exec's scanner does for a pack that cannot
+// scan.
+func (execHostFSTrait) TerminateRuntime(r LiveRuntime) error {
+	return fmt.Errorf("exec profile: refusing to terminate PID %d for session %s: the pack's boxes do not share this host", r.PID, r.SessionID)
+}
 
 func (sidecarTrait) LocalIdentitySidecar() bool { return true }
 
@@ -216,6 +246,7 @@ type (
 	tmuxProfile struct {
 		Provider
 		AttachmentObserverWithError
+		BackgroundWorkObserver
 		BackgroundWorkStopper
 		DeadRuntimeSessionChecker
 		DialogProvider
@@ -224,6 +255,7 @@ type (
 		FencedInteractionProvider
 		FreshActivityProvider
 		FreshLivenessObserver
+		HeldFileProvider
 		IdleSnapshotProvider
 		IdleWaitProvider
 		ImmediateNudgeProvider
@@ -296,6 +328,7 @@ type (
 		Provider
 		ListingAttestation
 		RelaunchProvider
+		LivenessObserverWithError
 		sleepTrait
 		sharedListingTrait
 	}
@@ -306,9 +339,12 @@ type (
 		FencedInputProvider
 		IdleWaitProvider
 		RelaunchProvider
+		ServerLifecycleProvider
+		StartupNudgeHandbackProvider
 		sleepTrait
 		probeBudgetTrait
 		execObserveTrait
+		execHostFSTrait
 	}
 	sshProfile struct {
 		Provider
@@ -651,6 +687,21 @@ func (f FullFake) TurnRunning(name string) (bool, error) {
 	return f.ScreenTurnRunning[name], nil
 }
 
+// HeldFiles implements [HeldFileProvider]: a running session's
+// [Fake.HeldOpen]; a read fails as [Fake.HeldOpenErrors] says, and a session
+// that is not running cannot be read.
+func (f FullFake) HeldFiles(name string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, running := f.sessions[name]; !running {
+		return nil, fmt.Errorf("held files of %q: %w", name, ErrSessionNotFound)
+	}
+	if err := f.HeldOpenErrors[name]; err != nil {
+		return nil, err
+	}
+	return slices.Clone(f.HeldOpen[name]), nil
+}
+
 // FreshActivity implements [FreshActivityProvider]: a running session's
 // [Fake.PaneActivity], else its Activity; a read fails as
 // [Fake.PaneActivityErrors] says, and a session that is not running cannot be
@@ -669,6 +720,18 @@ func (f FullFake) FreshActivity(name string) (time.Time, error) {
 		return at, nil
 	}
 	return f.Activity[name], nil
+}
+
+// HasBackgroundWork implements [BackgroundWorkObserver]: a running session has no
+// background work, and a session that is not running cannot be looked at.
+func (f FullFake) HasBackgroundWork(name string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Calls = append(f.Calls, Call{Method: "HasBackgroundWork", Name: name})
+	if _, running := f.sessions[name]; !running {
+		return false, fmt.Errorf("background work of %q: %w", name, ErrSessionNotFound)
+	}
+	return false, nil
 }
 
 // RuntimeInventory implements [InventoryProvider]: every running session,
@@ -706,9 +769,29 @@ func (f FullFake) ConfigureServer() error {
 	return nil
 }
 
-// TeardownServer implements [ServerLifecycleProvider].
+// TeardownServer implements [ServerLifecycleProvider]: every session ends
+// with the server, as a real server's do, but one whose Stop is configured
+// to fail or to leave it running, which the teardown reports as a survivor.
+// A broken fake cannot reach its server.
 func (f FullFake) TeardownServer() error {
-	f.record("TeardownServer", "")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Calls = append(f.Calls, Call{Method: "TeardownServer"})
+	if f.broken {
+		return fmt.Errorf("teardown server: %w", ErrRuntimeUnavailable)
+	}
+	var survivors []string
+	for name := range f.sessions {
+		if f.StopErrors[name] != nil || f.StopLeavesRunning[name] {
+			survivors = append(survivors, name)
+			continue
+		}
+		delete(f.sessions, name)
+	}
+	if len(survivors) > 0 {
+		slices.Sort(survivors)
+		return fmt.Errorf("teardown server: session(s) %v may survive", survivors)
+	}
 	return nil
 }
 

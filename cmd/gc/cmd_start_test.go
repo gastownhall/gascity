@@ -2169,6 +2169,10 @@ func TestDoStart_FlagValidationRunsBeforeDriftCheck(t *testing.T) {
 // real child that way and asks it what it actually sees. Deleting the key
 // instead of pinning it empty passes every assertion on the map and fails here,
 // which is how the leak shipped.
+//
+// The child is this test binary re-executed into maybeRunControllerTokenChildSpy
+// rather than a shell one-liner: the leak is platform-neutral, so the check has
+// to run everywhere the CLI runs, not only where a POSIX shell exists.
 func TestPassthroughEnvWithholdsControllerTokenFromChildProcess(t *testing.T) {
 	const token = "super-secret-controller-token"
 	t.Setenv(convergence.TokenEnvVar, token)
@@ -2179,11 +2183,21 @@ func TestPassthroughEnvWithholdsControllerTokenFromChildProcess(t *testing.T) {
 		env = append(env, k+"="+v)
 	}
 
-	cmd := exec.Command("/bin/sh", "-c", `printf %s "[${`+convergence.TokenEnvVar+`-ABSENT}]"`)
-	cmd.Env = env
-	out, err := cmd.Output()
+	exe, err := os.Executable()
 	if err != nil {
-		t.Fatalf("running child: %v", err)
+		t.Fatalf("locating test binary: %v", err)
+	}
+	record := filepath.Join(t.TempDir(), "child-view")
+	cmd := exec.Command(exe)
+	env = append(env, controllerTokenChildSpyPath+"="+record)
+	cmd.Env = env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("running child: %v\n%s", err, out)
+	}
+
+	out, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatalf("reading child view of %s: %v", convergence.TokenEnvVar, err)
 	}
 
 	if got := string(out); got != "[]" {
@@ -2262,5 +2276,38 @@ func TestStartStandaloneBuildsSessionProviderFromResolvedCityConfig(t *testing.T
 	}
 	if gotCityPath != cityPath {
 		t.Errorf("city path = %q, want %q", gotCityPath, cityPath)
+	}
+}
+
+// The idle tracker carries the progress-stall content anchor, so a city that
+// sets only a stall timeout still gets one (ga-4m00q9q3).
+func TestBuildIdleTracker_StallTimeoutOnlyBuildsTracker(t *testing.T) {
+	tests := []struct {
+		name    string
+		session config.SessionConfig
+		wantNil bool
+	}{
+		{name: "progress stall timeout", session: config.SessionConfig{ProgressStallTimeout: "30m"}},
+		{name: "claim holder stall timeout", session: config.SessionConfig{ClaimHolderStallTimeout: "20m"}},
+		{name: "no stall timeout", wantNil: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "test-city"},
+				Session:   tt.session,
+				Agents:    []config.Agent{{Name: "worker", StartCommand: "true"}},
+			}
+			it := buildIdleTracker(cfg, "test-city", "", runtime.NewFake())
+			if tt.wantNil {
+				if it != nil {
+					t.Fatalf("buildIdleTracker = %#v, want nil with no idle or stall timeout", it)
+				}
+				return
+			}
+			if _, ok := it.(*memoryIdleTracker); !ok {
+				t.Fatalf("buildIdleTracker = %#v, want a *memoryIdleTracker", it)
+			}
+		})
 	}
 }

@@ -296,6 +296,8 @@ type City struct {
 	Doctor DoctorConfig `toml:"doctor,omitempty"`
 	// Maintenance configures periodic store-maintenance loops.
 	Maintenance MaintenanceConfig `toml:"maintenance,omitempty"`
+	// StalledBeads configures the stalled in_progress bead alarm.
+	StalledBeads StalledBeadsConfig `toml:"stalled_beads,omitempty"`
 	// Services declares workspace-owned HTTP services mounted on the
 	// controller edge under /svc/{name}.
 	Services []Service `toml:"service,omitempty"`
@@ -835,6 +837,9 @@ type AgentOverride struct {
 	// ScaleCheck overrides the shell command whose output reports new
 	// unassigned session demand for bead-backed reconciliation.
 	ScaleCheck *string `toml:"scale_check,omitempty"`
+	// ScaleCheckAuthoritative overrides whether this pool's ScaleCheck is the
+	// last word on new demand, its zeros included. See Agent.
+	ScaleCheckAuthoritative *bool `toml:"scale_check_authoritative,omitempty"`
 	// OptionDefaults adds or overrides provider option defaults for this agent.
 	// Keys are option keys, values are choice values. Merges additively
 	// (override keys win over existing agent keys).
@@ -869,6 +874,10 @@ type Import struct {
 	// Version is an optional semver constraint for git-backed imports (e.g.,
 	// "^1.2"). Empty for local paths. "sha:<hex>" pins a specific commit.
 	Version string `toml:"version,omitempty"`
+	// AgentsExclude removes named agent templates from this import edge.
+	// Selectors are matched against each agent's local name before the import
+	// binding is applied; other imported resources remain visible.
+	AgentsExclude []string `toml:"agents_exclude,omitempty"`
 	// Export is a compatibility-only loader knob retained for older
 	// configs. It is intentionally omitted from generated public schemas.
 	Export bool `toml:"export,omitempty" jsonschema:"-"`
@@ -914,12 +923,15 @@ func (imp *Import) ImportIsTransitive() bool {
 
 // HasDefaultOptionSemantics reports whether the import carries the
 // default option semantics: not exported, transitive resolution enabled,
-// and shadow handling empty or "warn". This is the option half of the
+// shadow handling empty or "warn", and no agent narrowing. This is the option half of the
 // reuse policy composition applies when deciding whether an existing
 // same-source binding can stand in for a converted legacy include
 // (existingDefaultImportBindingForSource); the doctor migration's
 // same-source dedup shares it so the two policies cannot drift.
 func (imp *Import) HasDefaultOptionSemantics() bool {
+	if len(imp.AgentsExclude) > 0 {
+		return false
+	}
 	if imp.Export {
 		return false
 	}
@@ -1189,6 +1201,12 @@ type PackCommandEntry struct {
 	// Script is the path to the script (relative to pack dir).
 	// Supports Go text/template variables: {{.CityRoot}}, {{.ConfigDir}}, etc.
 	Script string `toml:"script" jsonschema:"required"`
+	// NativeHelp opts the command into delegated help: when true,
+	// gc <pack> <command> --help runs the script with exactly "--help" and
+	// shows its stdout, instead of rendering Description and LongDescription.
+	// Set it only when the script's own --help is a safe, side-effect-free
+	// query that exits 0. Default false keeps the static rendering.
+	NativeHelp bool `toml:"native_help,omitempty"`
 }
 
 // PackGlobal defines commands a pack applies to all agents in scope.
@@ -1481,6 +1499,22 @@ type BeadsConfig struct {
 	// value through internal/rollout.Flags.AllowSchemaBehindMigrate, never
 	// this field directly.
 	AllowSchemaBehindMigrate *bool `toml:"allow_schema_behind_migrate,omitempty" jsonschema:"default=false"`
+	// MigrateCommand is the command gc's notices name for migrating an existing
+	// bd database whose schema is behind the beads library linked into gc (gc
+	// start, gc reload and gc doctor's bd-schema check). gc never runs it:
+	// migrating an existing database is the operator's consent. It is a
+	// one-line Go text/template rendered per database with the fields
+	// {{.City}}, {{.Rig}}, {{.ScopeDir}}, {{.BeadsDir}}, {{.Database}},
+	// {{.Host}}, {{.Port}}, {{.Socket}} and {{.Bd}}, and a shq function that
+	// quotes a value for a POSIX shell. Set it when the city's pinned bd is not
+	// the binary to migrate with, so the notice names the migrator the operator
+	// trusts. Its bd must migrate to the schema of the bd the city pins and no
+	// further: the pinned bd refuses a database migrated past its own schema.
+	// Empty uses gc's default: gc bd ... migrate schema, or the pinned bd with
+	// BEADS_DIR in a city whose gc bd refuses migrate. A template that does not
+	// parse, or that does not render a single line for sample databases, fails
+	// config load.
+	MigrateCommand string `toml:"migrate_command,omitempty"`
 	// ProxiedIdleTimeout is how long a bd-owned proxied scope's proxy and Dolt
 	// child stay up with no connections before bd retires them; the next bd
 	// command restarts them. Go duration; "0" means never. A finite value
@@ -1519,6 +1553,137 @@ type BeadsConfig struct {
 	// Policy names are interpreted by higher-level systems; unknown names are
 	// preserved so packs can stage future policy classes without breaking load.
 	Policies map[string]BeadPolicyConfig `toml:"policies,omitempty"`
+	// Resilience configures the transport circuit breaker that guards bd
+	// subprocess and store operations ([beads.resilience]).
+	Resilience BeadsResilienceConfig `toml:"resilience,omitempty"`
+}
+
+// BeadsResilienceConfig holds circuit breaker settings for transport-class
+// bead store failures. The breaker trips a (scope, opClass) circuit after
+// ConsecutiveFailures consecutive transport failures, backs off with full
+// jitter between OpenBase and OpenMax, and admits one recovery probe per
+// HalfOpenInterval. Disabling it restores pre-breaker behavior (every
+// operation dials the store).
+type BeadsResilienceConfig struct {
+	// Enabled toggles the breaker. Defaults to true.
+	Enabled *bool `toml:"enabled,omitempty" jsonschema:"default=true"`
+	// ConsecutiveFailures is how many consecutive transport-class failures
+	// trip the breaker. Defaults to 3.
+	ConsecutiveFailures int `toml:"consecutive_failures,omitempty" jsonschema:"default=3"`
+	// OpenBase is the initial open-state backoff cap as a duration string.
+	// Defaults to "1s".
+	OpenBase string `toml:"open_base,omitempty" jsonschema:"default=1s"`
+	// OpenMax caps the open-state backoff as a duration string. Defaults
+	// to "60s".
+	OpenMax string `toml:"open_max,omitempty" jsonschema:"default=60s"`
+	// HalfOpenInterval is the minimum spacing between recovery probes
+	// while half-open, as a duration string. Defaults to "15s".
+	HalfOpenInterval string `toml:"half_open_interval,omitempty" jsonschema:"default=15s"`
+	// MaxInflightPerScope bounds concurrent bd subprocesses per scope. The
+	// admission semaphore blocks the (n+1)th bd call for a scope until one
+	// in flight returns, capping the subprocess amplifier (plan item 1.9).
+	// Defaults to 4. Non-positive disables the per-scope cap.
+	MaxInflightPerScope int `toml:"max_inflight_per_scope,omitempty" jsonschema:"default=4"`
+	// MaxInflightGlobal bounds concurrent bd subprocesses across all scopes
+	// in the city. Defaults to 16. Non-positive disables the global cap.
+	MaxInflightGlobal int `toml:"max_inflight_global,omitempty" jsonschema:"default=16"`
+	// MaxAdmissionWait bounds how long the admission semaphore waits for a
+	// free slot before failing fast, as a duration string. When the caps are
+	// saturated by bd subprocesses wedged on a backend transport timeout, a
+	// bounded wait prevents reconcile fan-out from blocking the controller
+	// tick indefinitely: an admission that cannot be granted within this
+	// window fails like an open breaker (typed ErrStoreUnavailable, zero
+	// subprocesses). Defaults to "30s". A non-positive value (e.g. "0s")
+	// restores the pre-bound behavior of blocking forever.
+	MaxAdmissionWait string `toml:"max_admission_wait,omitempty" jsonschema:"default=30s"`
+}
+
+// EnabledOrDefault reports whether the breaker is enabled (default true).
+func (r BeadsResilienceConfig) EnabledOrDefault() bool {
+	return r.Enabled == nil || *r.Enabled
+}
+
+// ConsecutiveFailuresOrDefault returns the trip threshold, falling back to
+// 3 when unset or non-positive.
+func (r BeadsResilienceConfig) ConsecutiveFailuresOrDefault() int {
+	if r.ConsecutiveFailures > 0 {
+		return r.ConsecutiveFailures
+	}
+	return 3
+}
+
+// OpenBaseOrDefault returns the parsed OpenBase, falling back to 1s when
+// unset, unparseable, or non-positive. Invalid values surface as warnings
+// from ValidateDurations at load time.
+func (r BeadsResilienceConfig) OpenBaseOrDefault() time.Duration {
+	return positiveDurationOrDefault(r.OpenBase, time.Second)
+}
+
+// OpenMaxOrDefault returns the parsed OpenMax, falling back to 60s when
+// unset, unparseable, or non-positive.
+func (r BeadsResilienceConfig) OpenMaxOrDefault() time.Duration {
+	return positiveDurationOrDefault(r.OpenMax, 60*time.Second)
+}
+
+// HalfOpenIntervalOrDefault returns the parsed HalfOpenInterval, falling
+// back to 15s when unset, unparseable, or non-positive.
+func (r BeadsResilienceConfig) HalfOpenIntervalOrDefault() time.Duration {
+	return positiveDurationOrDefault(r.HalfOpenInterval, 15*time.Second)
+}
+
+// MaxInflightPerScopeOrDefault returns the per-scope bd admission limit,
+// falling back to 4 when unset. A negative value disables the cap (returns
+// 0); an explicit 0 also disables it.
+func (r BeadsResilienceConfig) MaxInflightPerScopeOrDefault() int {
+	if r.MaxInflightPerScope < 0 {
+		return 0
+	}
+	if r.MaxInflightPerScope == 0 {
+		return 4
+	}
+	return r.MaxInflightPerScope
+}
+
+// MaxInflightGlobalOrDefault returns the global bd admission limit, falling
+// back to 16 when unset. A negative value disables the cap (returns 0); an
+// explicit 0 also disables it.
+func (r BeadsResilienceConfig) MaxInflightGlobalOrDefault() int {
+	if r.MaxInflightGlobal < 0 {
+		return 0
+	}
+	if r.MaxInflightGlobal == 0 {
+		return 16
+	}
+	return r.MaxInflightGlobal
+}
+
+// MaxAdmissionWaitOrDefault returns the parsed MaxAdmissionWait, falling
+// back to 30s when unset or unparseable. A non-positive value (e.g. "0s" or
+// a negative duration) is preserved verbatim to mean "block forever",
+// disabling the bounded-wait fail-fast. Unparseable values surface as
+// warnings from ValidateDurations at load time.
+func (r BeadsResilienceConfig) MaxAdmissionWaitOrDefault() time.Duration {
+	if r.MaxAdmissionWait == "" {
+		return 30 * time.Second
+	}
+	v, err := time.ParseDuration(r.MaxAdmissionWait)
+	if err != nil {
+		return 30 * time.Second
+	}
+	return v
+}
+
+// positiveDurationOrDefault parses value as a Go duration, returning def
+// when value is empty, unparseable, or non-positive.
+func positiveDurationOrDefault(value string, def time.Duration) time.Duration {
+	if value == "" {
+		return def
+	}
+	v, err := time.ParseDuration(value)
+	if err != nil || v <= 0 {
+		return def
+	}
+	return v
 }
 
 // EventHooksEnabled reports whether bead event hooks should be installed.
@@ -1715,7 +1880,9 @@ type SessionConfig struct {
 	// Provider selects the session backend: "fake", "fail", "subprocess",
 	// "acp", "exec:<script>", "k8s", or "" (default: tmux).
 	Provider string `toml:"provider,omitempty"`
-	// K8s holds Kubernetes-specific settings for the native K8s provider.
+	// K8s holds Kubernetes-specific settings for the native K8s provider. Pods
+	// never inherit the controller's own HOME, PATH, USER, LOGNAME, XDG_*,
+	// GC_HOME or GC_BIN; set one for pods in [workspace.env] or [agent.env].
 	K8s K8sConfig `toml:"k8s,omitempty"`
 	// ACP holds settings for the ACP (Agent Client Protocol) session provider.
 	ACP ACPSessionConfig `toml:"acp,omitempty"`
@@ -1774,6 +1941,11 @@ type SessionConfig struct {
 	// deprecated and ignored under the v2 reconciler, whose work ladder
 	// replaces it.
 	ClaimHolderStallTimeout string `toml:"claim_holder_stall_timeout,omitempty"`
+	// EscalationTo is the mail address that receives one escalation per
+	// continuous stall episode (the stalled in_progress bead alarm). Optional:
+	// when empty the alarm is log-only and nothing is sent. It is never
+	// defaulted to a role.
+	EscalationTo string `toml:"escalation_to,omitempty"`
 	// Socket specifies the tmux socket name for per-city isolation.
 	// When set, tmux commands connect to a dedicated server: "tmux -L
 	// <socket>" normally, or "tmux -S <path>" with the path pinned from
@@ -1824,6 +1996,12 @@ func durationFloorOr(raw string, def, floor time.Duration) time.Duration {
 		return floor
 	}
 	return d
+}
+
+// EscalationRecipient returns the configured escalation address with
+// surrounding whitespace removed, or "" when unset (log-only mode).
+func (s *SessionConfig) EscalationRecipient() string {
+	return strings.TrimSpace(s.EscalationTo)
 }
 
 // SetupTimeoutDuration returns the setup timeout as a time.Duration.
@@ -1989,7 +2167,9 @@ func (a *ACPSessionConfig) OutputBufferLinesOrDefault() int {
 	return a.OutputBufferLines
 }
 
-// K8sConfig holds native K8s session provider settings.
+// K8sConfig holds native K8s session provider settings; identity fields
+// run_as_user, run_as_group, and fs_group cannot be combined with LINUX_USERNAME,
+// including through GC_K8S_* environment overrides.
 // Env vars (GC_K8S_*) override TOML values.
 type K8sConfig struct {
 	// Namespace is the K8s namespace for agent pods. Default: "gc".
@@ -1998,6 +2178,19 @@ type K8sConfig struct {
 	Image string `toml:"image,omitempty"`
 	// Context is the kubectl/kubeconfig context. Default: current.
 	Context string `toml:"context,omitempty"`
+	// RunAsUser is an optional numeric UID for generated agent pods. When unset,
+	// Kubernetes admission may assign a UID; otherwise the image's numeric
+	// non-root fallback is used. Gas City does not allocate UIDs.
+	RunAsUser *int64 `toml:"run_as_user,omitempty"`
+	// RunAsGroup is an optional primary GID for generated agent pods. When unset,
+	// the image or cluster policy supplies the group identity. For a nonzero
+	// value, generated pods also join supplementary group 0 so image-layer HOME
+	// and prebaked workspace paths remain writable without changing the primary
+	// GID.
+	RunAsGroup *int64 `toml:"run_as_group,omitempty"`
+	// FSGroup is an optional supplemental filesystem GID. It lets kubelet make
+	// mounted workspace volumes writable by the pod's non-root identity.
+	FSGroup *int64 `toml:"fs_group,omitempty"`
 	// CPURequest is the pod CPU request. Default: "500m".
 	CPURequest string `toml:"cpu_request,omitempty" jsonschema:"default=500m"`
 	// MemRequest is the pod memory request. Default: "1Gi".
@@ -2009,6 +2202,25 @@ type K8sConfig struct {
 	// Prebaked skips init container staging and EmptyDir volumes when true.
 	// Use with images built by `gc build-image` that have city content baked in.
 	Prebaked bool `toml:"prebaked,omitempty"`
+	// SecretEnv projects Kubernetes Secret keys into named container env vars.
+	// A non-empty list replaces the default GITHUB_TOKEN projection.
+	SecretEnv []K8sSecretEnv `toml:"secret_env,omitempty"`
+	// SecretMounts mounts Kubernetes Secrets read-only into the agent container.
+	// A non-empty list replaces the default claude-credentials mount.
+	SecretMounts []K8sSecretMount `toml:"secret_mounts,omitempty"`
+}
+
+// K8sSecretEnv describes a Secret key projected into a container environment variable.
+type K8sSecretEnv struct {
+	Name   string `toml:"name" jsonschema:"required"`
+	Secret string `toml:"secret" jsonschema:"required"`
+	Key    string `toml:"key" jsonschema:"required"`
+}
+
+// K8sSecretMount describes a Secret mounted read-only into an agent container.
+type K8sSecretMount struct {
+	Secret    string `toml:"secret" jsonschema:"required"`
+	MountPath string `toml:"mount_path" jsonschema:"required"`
 }
 
 // MailConfig holds mail provider settings.
@@ -2024,7 +2236,10 @@ type MailConfig struct {
 	RetentionTTL string `toml:"retention_ttl,omitempty"`
 	// UnreadRetentionTTL is how long a never-read mail bead stays open before
 	// the nudge-mail sweep closes it. Empty or "0" disables the unread-mail
-	// phase; it is opt-in so unread mail is never closed by default.
+	// phase; it is opt-in so unread mail is never closed by default. Closing is
+	// not reclaiming: a closed unread mail bead stays in the store, addressable
+	// by ID, and is reclaimed only by the reaper's closed-wisp purge on bd 1.3.1
+	// or newer; on an older bd it is retained indefinitely.
 	UnreadRetentionTTL string `toml:"unread_retention_ttl,omitempty"`
 }
 
@@ -2528,6 +2743,20 @@ func (c OrdersConfig) MaxTimeoutDuration() time.Duration {
 	return durationOr(c.MaxTimeout, 0)
 }
 
+// DefaultMaxOrderDispatchesPerTick is the per-pass dispatch budget used when
+// orders.max_dispatches_per_tick is unset or not positive.
+const DefaultMaxOrderDispatchesPerTick = 4
+
+// EffectiveMaxDispatchesPerTick returns the per-pass dispatch budget the order
+// dispatcher runs with: MaxDispatchesPerTick when positive, else
+// DefaultMaxOrderDispatchesPerTick.
+func (c OrdersConfig) EffectiveMaxDispatchesPerTick() int {
+	if c.MaxDispatchesPerTick != nil && *c.MaxDispatchesPerTick > 0 {
+		return *c.MaxDispatchesPerTick
+	}
+	return DefaultMaxOrderDispatchesPerTick
+}
+
 // DefaultAPIPort is the default TCP port for the API server.
 const DefaultAPIPort = 9443
 
@@ -2708,7 +2937,7 @@ type DoctorConfig struct {
 	// the operator runs `gc doctor --fix`. Actual removal still
 	// requires --fix; this flag does not auto-prune. Safety is
 	// enforced by mechanical checks (no uncommitted changes, no
-	// unpushed commits, no stashes) — never by role identity.
+	// unpushed commits) — never by role identity.
 	NestedWorktreePrune bool `toml:"nested_worktree_prune,omitempty" jsonschema:"default=false"`
 
 	// Checks holds city-local inline doctor checks declared via
@@ -2847,6 +3076,83 @@ func (d DoltMaintenance) IntervalOrDefault() time.Duration {
 // when unset or unparseable.
 func (d DoltMaintenance) GCTimeoutOrDefault() time.Duration {
 	return durationOr(d.GCTimeout, 10*time.Minute)
+}
+
+// StalledBeadsConfig configures the stalled in_progress bead alarm: how long
+// an in_progress bead may sit without its updated_at advancing before it is
+// stalled. The recipient of the alarm is [session].escalation_to.
+type StalledBeadsConfig struct {
+	// Thresholds maps a priority label ("P0", "P1", ...) to the stall
+	// threshold for in_progress beads of that priority. Duration strings
+	// (e.g., "90m"). Entries override the built-in defaults of P0=2h, P1=6h,
+	// P2=24h and P3=72h. Labels run P0 through P4, and one priority may be
+	// named once: "P1" together with "p1", or "P7", is rejected.
+	Thresholds map[string]string `toml:"thresholds,omitempty"`
+	// FallbackThreshold is the stall threshold for a bead whose priority has
+	// no entry (unset, or P4 and below). Duration string. Defaults to "24h".
+	FallbackThreshold string `toml:"fallback_threshold,omitempty" jsonschema:"default=24h"`
+}
+
+var stalledBeadPriorityKey = regexp.MustCompile(`^[Pp]([0-9]+)$`)
+
+// stalledBeadMaxPriority is the lowest priority a [stalled_beads] threshold
+// key may name; bead priorities run P0 through P4.
+const stalledBeadMaxPriority = 4
+
+// Overrides parses the configured thresholds into per-priority durations and
+// the fallback duration (0 when unset). An unknown priority label or a
+// duration that does not parse as positive, a priority above P4, or two keys
+// that name the same priority ("P1" and "p1") is an error naming the
+// offending key; ValidateDurations reports the same errors at load time.
+func (c StalledBeadsConfig) Overrides() (map[int]time.Duration, time.Duration, error) {
+	parse := func(field, raw string) (time.Duration, error) {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return 0, fmt.Errorf("[stalled_beads] %s = %q is not a valid duration: %w", field, raw, err)
+		}
+		if d <= 0 {
+			return 0, fmt.Errorf("[stalled_beads] %s = %q must be a positive duration", field, raw)
+		}
+		return d, nil
+	}
+	keys := make([]string, 0, len(c.Thresholds))
+	for k := range c.Thresholds {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	byPriority := make(map[int]time.Duration, len(keys))
+	keyFor := make(map[int]string, len(keys))
+	for _, k := range keys {
+		m := stalledBeadPriorityKey.FindStringSubmatch(k)
+		if m == nil {
+			return nil, 0, fmt.Errorf("[stalled_beads] thresholds key %q is not a priority label such as \"P0\"", k)
+		}
+		priority, err := strconv.Atoi(m[1])
+		if err != nil {
+			return nil, 0, fmt.Errorf("[stalled_beads] thresholds key %q: %w", k, err)
+		}
+		if priority > stalledBeadMaxPriority {
+			return nil, 0, fmt.Errorf("[stalled_beads] thresholds key %q names a priority above P%d", k, stalledBeadMaxPriority)
+		}
+		if first, dup := keyFor[priority]; dup {
+			return nil, 0, fmt.Errorf("[stalled_beads] thresholds key %q duplicates key %q: both name P%d", k, first, priority)
+		}
+		keyFor[priority] = k
+		d, err := parse("thresholds."+k, c.Thresholds[k])
+		if err != nil {
+			return nil, 0, err
+		}
+		byPriority[priority] = d
+	}
+	var fallback time.Duration
+	if c.FallbackThreshold != "" {
+		d, err := parse("fallback_threshold", c.FallbackThreshold)
+		if err != nil {
+			return nil, 0, err
+		}
+		fallback = d
+	}
+	return byPriority, fallback, nil
 }
 
 // DaemonConfig holds controller daemon settings.
@@ -3705,7 +4011,9 @@ type Agent struct {
 	Suspended bool `toml:"suspended,omitempty"`
 	// PreStart is a list of shell commands run before session creation.
 	// Commands run on the target filesystem: locally for tmux, inside the
-	// pod/container for exec providers. Template variables same as session_setup.
+	// pod/container for exec providers, and on gc's host for an exec runtime
+	// whose handshake declares fs.host with locality local. Template variables
+	// same as session_setup.
 	// On failure, the last 4 KiB of the command's stdout/stderr is included
 	// in the error and may appear in controller and reconciler logs; avoid
 	// set -x or echoing secrets in setup commands.
@@ -3718,13 +4026,13 @@ type Agent struct {
 	// prefixed with "//" resolve against the city root.
 	PromptTemplate string `toml:"prompt_template,omitempty"`
 	// Nudge is text typed into the agent's session after startup.
-	// Used for CLI agents that don't accept command-line prompts. For a known
-	// pool session whose trigger remains unclaimed after the 90-second recovery
-	// grace period, an empty or whitespace-only Nudge does not opt out: it sends
-	// "Run gc hook --claim --drain-ack --json now; if it returns work, execute
-	// it immediately." This fallback applies only to the initial stalled-claim
-	// recovery; continuation-claim recovery remains configured-only. Unknown
-	// templates receive no fallback.
+	// Used for CLI agents that don't accept command-line prompts. Claim
+	// recovery never re-sends it: when a pool session's work stays unclaimed
+	// or unstarted past the 90-second recovery grace period, the controller
+	// sends its own built-in "gc hook --claim" instruction instead, whatever
+	// Nudge says. The legacy continuation-claim and unstarted-claim backstops
+	// still nudge only agents whose Nudge is non-empty; an empty or
+	// whitespace-only Nudge leaves those two silent.
 	Nudge string `toml:"nudge,omitempty"`
 	// Session overrides the session transport for this agent.
 	// "" (default) uses the city-level session provider (typically tmux).
@@ -3790,6 +4098,28 @@ type Agent struct {
 	// session_setup (Agent, AgentBase, Rig, RigRoot, CityRoot, CityName,
 	// DefaultBranch) before running the command.
 	ScaleCheck string `toml:"scale_check,omitempty"`
+	// ScaleCheckAuthoritative makes this pool's ScaleCheck the last word on
+	// new demand, its zeros included.
+	//
+	// By default a cold pool with a custom ScaleCheck is ALSO probed by gc's
+	// own Ready()/gc.routed_to count, merged with max(). That default exists
+	// for a real case: a rig-scoped check cannot see work routed to it that
+	// lives in the city store, so without the probe such a pool would never
+	// wake (TestBuildDesiredState_ScaleFromZero_CrossRig). But max() means a
+	// custom check can never answer "no demand" while cold — max(0,1) is 1 —
+	// so a pool whose check deliberately withholds demand is re-woken every
+	// tick, finds the work its own check already judged unactionable, and
+	// drains. Measured in production: 43 spawn/drain cycles in
+	// 40 minutes, one Claude cold start every ~30s, for as long as a review
+	// was outstanding.
+	//
+	// Set this only when the check reads the same store the routed work lives
+	// in — then the probe can discover nothing the check has not already
+	// weighed, and its disagreement is pure churn. A check that FAILS is
+	// still not a zero: it stays partial and falls through to the probe
+	// exactly as without this flag, so it adds no new way to strand routed
+	// work.
+	ScaleCheckAuthoritative bool `toml:"scale_check_authoritative,omitempty"`
 	// DrainTimeout is the maximum time to wait for a session to finish its
 	// current work before force-killing it during scale-down. Duration string
 	// (e.g., "5m", "30m", "1h"). Defaults to "5m".
@@ -4218,7 +4548,9 @@ type agentKey struct{ dir, name string }
 
 // InjectImplicitAgents adds implicit agent entries for configured providers
 // that lack an explicit [[agent]] entry, enabling auto-materialization of
-// sling targets without requiring manual agent declarations.
+// sling targets without requiring manual agent declarations. Implicit agents
+// carry no prompt_template: gc prime selects their builtin worker prompt as it
+// does for any agent without one.
 func InjectImplicitAgents(cfg *City) {
 	// Build set of existing agent keys (dir, name).
 	existing := make(map[agentKey]bool, len(cfg.Agents))
@@ -4235,15 +4567,6 @@ func InjectImplicitAgents(cfg *City) {
 	// then any custom providers in sorted order.
 	providers := configuredProviderOrder(configured)
 
-	// Implicit agents default to the core pack's pool-worker prompt when
-	// the core pack is composed (it resolves from the user-global cache,
-	// so the path is absolute). Without core the template stays empty and
-	// prompt rendering falls back to the embedded baseline.
-	promptTemplate := ""
-	if coreDir := cfg.PackDirByName("core"); coreDir != "" {
-		promptTemplate = filepath.Join(coreDir, "assets", "prompts", "pool-worker.template.md")
-	}
-
 	slingFormula := cfg.AgentDefaults.DefaultSlingFormula
 	if slingFormula == "" {
 		slingFormula = "mol-do-work"
@@ -4257,7 +4580,6 @@ func InjectImplicitAgents(cfg *City) {
 		cfg.Agents = append(cfg.Agents, Agent{
 			Name:                name,
 			Provider:            name,
-			PromptTemplate:      promptTemplate,
 			DefaultSlingFormula: &slingFormula,
 			Implicit:            true,
 		})
@@ -4273,7 +4595,6 @@ func InjectImplicitAgents(cfg *City) {
 				Name:                name,
 				Dir:                 rig.Name,
 				Provider:            name,
-				PromptTemplate:      promptTemplate,
 				DefaultSlingFormula: &slingFormula,
 				Implicit:            true,
 			})
@@ -5233,7 +5554,8 @@ func Parse(data []byte) (*City, error) {
 }
 
 // validateBeadsModes rejects an out-of-enum value in any [beads] mode field
-// (conditional_writes, guarded_release, native_transport, ledger_feed). Parse runs it on
+// (conditional_writes, guarded_release, native_transport, ledger_feed), and a
+// migrate_command template that does not render. Parse runs it on
 // its single layer and LoadWithIncludesOptions runs it again on the composed
 // root, because a fragment may supply any of these fields; one shared list
 // keeps the two load paths from drifting when a field is added.
@@ -5247,7 +5569,10 @@ func validateBeadsModes(b BeadsConfig) error {
 	if err := validateNativeTransport(b.NativeTransport); err != nil {
 		return err
 	}
-	return validateLedgerFeed(b.LedgerFeed)
+	if err := validateLedgerFeed(b.LedgerFeed); err != nil {
+		return err
+	}
+	return validateBeadsMigrateCommand(b.MigrateCommand)
 }
 
 // validateConditionalWrites rejects an out-of-enum beads.conditional_writes
