@@ -1822,6 +1822,7 @@ go_test(
         "dolt_mode_configstate_test.go",
         "dolt_port_live_test.go",
         "dolt_preflight_cleanup_test.go",
+        "dolt_process_inspection_locale_test.go",
         "dolt_process_inspection_test.go",
         "dolt_project_id_apply_test.go",
         "dolt_project_id_decide_test.go",

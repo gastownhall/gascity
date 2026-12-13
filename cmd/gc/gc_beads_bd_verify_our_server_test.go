@@ -57,10 +57,7 @@ func hostHasUTF8Locale() bool {
 // TestVerifyOurServerRecognizesItsServerWhateverTheLocale covers the
 // --config match in verify_our_server. ps renders a non-ASCII byte in a
 // command line by locale: under C or an unset LANG, macOS prints "é" as
-// "M-CM-)" and procps as "?". The script used to compare that output with
-// the config path as written, so for a city path with a non-ASCII byte it
-// took its own running server for a foreign one under a C locale, and
-// start, stop and the health checks then treated it as an imposter. The
+// "M-CM-)" and procps as "?". For a city path with a non-ASCII byte, the
 // server must be recognized under every locale, and a server started with
 // another config must still be refused.
 func TestVerifyOurServerRecognizesItsServerWhateverTheLocale(t *testing.T) {
@@ -77,7 +74,7 @@ func TestVerifyOurServerRecognizesItsServerWhateverTheLocale(t *testing.T) {
 		t.Fatalf("read script: %v", err)
 	}
 	var fnSrc strings.Builder
-	for _, name := range []string{"canonical_dir", "same_dir_path", "ps_args_utf8", "verify_our_server"} {
+	for _, name := range []string{"canonical_dir", "same_dir_path", "ps_utf8", "ps_args_utf8", "verify_our_server"} {
 		fnSrc.WriteString(extractShellFunction(t, string(scriptBytes), name))
 		fnSrc.WriteString("\n")
 	}
@@ -122,5 +119,64 @@ func TestVerifyOurServerRecognizesItsServerWhateverTheLocale(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestFindDoltPIDFindsItsServerByPSWhateverTheLocale covers find_dolt_pid's
+// ps fallback, reached when there is no PID file and nothing holds the port
+// yet. It greps ps output for the server's --config, so for a city path with
+// a non-ASCII byte the server must be found under every locale, and a server
+// started with another config must not be.
+func TestFindDoltPIDFindsItsServerByPSWhateverTheLocale(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("ps"); err != nil {
+		t.Skip("ps not available")
+	}
+	if !hostHasUTF8Locale() {
+		t.Skip("no UTF-8 locale on this host to read ps output under")
+	}
+
+	scriptBytes, err := os.ReadFile(gcBinGuardScriptPath(t))
+	if err != nil {
+		t.Fatalf("read script: %v", err)
+	}
+	harness := strings.Join([]string{
+		"find_port_holder() { :; }",
+		extractShellFunction(t, string(scriptBytes), "ps_utf8"),
+		extractShellFunction(t, string(scriptBytes), "find_dolt_pid"),
+		"find_dolt_pid",
+	}, "\n") + "\n"
+
+	dir := filepath.Join(t.TempDir(), "café")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ourConfig := filepath.Join(dir, "dolt-config.yaml")
+	ours := startVerifyOurServerFake(t, dir, ourConfig)
+	startVerifyOurServerFake(t, dir, filepath.Join(dir, "other-config.yaml"))
+
+	for _, loc := range []struct {
+		name string
+		env  []string
+	}{
+		{"LC_ALL=C", []string{"LC_ALL=C"}},
+		{"LANG unset", nil},
+		{"LANG=C.UTF-8", []string{"LANG=C.UTF-8"}},
+	} {
+		t.Run(loc.name, func(t *testing.T) {
+			env := append([]string{
+				"PATH=" + os.Getenv("PATH"),
+				"CONFIG_FILE=" + ourConfig,
+				"DATA_DIR=" + filepath.Join(dir, "data"),
+				"PID_FILE=" + filepath.Join(dir, "dolt.pid"),
+			}, loc.env...)
+			stdout, stderr, runErr := runGCBeadsBdCommand(t, env, "sh", "-c", harness)
+			if runErr != nil {
+				t.Fatalf("find_dolt_pid: %v\nstderr:\n%s", runErr, stderr)
+			}
+			if got := strings.TrimSpace(stdout); got != strconv.Itoa(ours) {
+				t.Fatalf("find_dolt_pid = %q, want %d (the server started with --config %s)\nstderr:\n%s", got, ours, ourConfig, stderr)
+			}
+		})
 	}
 }
