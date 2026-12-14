@@ -46,6 +46,7 @@ go_test(
         "proxy_process_reap_test.go",
         "proxy_process_test.go",
         "publication_test.go",
+        "reload_port_test.go",
         "testenv_import_test.go",
         "validate_test.go",
     ],
