@@ -68,6 +68,7 @@ go_library(
         "runtime_lease_boot_darwin.go",
         "runtime_lease_boot_linux.go",
         "runtime_lease_boot_other.go",
+        "runtime_lease_boot_windows.go",
         "runtime_lease_unix.go",
         "runtime_lease_windows.go",
         "sleep_reason.go",
