@@ -198,30 +198,50 @@ func TestSimNamedSpecAbsentWithLiveWorkIsHeld(t *testing.T) {
 	s.noViolations(t)
 }
 
-// A removed configured named session ends with its identity free: neither its
-// alias nor its session name is held by an open row, a same-name config added
-// back starts under that identity, and the work assigned to it can be given to
-// another session (legacy's RetireNamedSessionPatch archive frees all three).
-func TestSimRemovedNamedSessionFreesItsIdentity(t *testing.T) {
-	// The work is routed to the pool, which still serves it: a claim whose
-	// route no agent serves stays on the row under legacy's retire as well
-	// (keptUnservedRoute), so it is no test of the row's end.
-	work := beads.Bead{ID: "gw-gc-7", Title: "work", Type: "task", Status: "open", Assignee: "gc-7", Metadata: map[string]string{"gc.routed_to": "worker"}}
-	s := goneSim(t, true, work)
-	s.setSpecs(false, false)
-	for range 3 {
-		s.patrol()
-	}
+// heldIdentity lists the open rows that still hold goneName's alias or its
+// session name: a row an archive or a close frees holds neither.
+func (s *sim) heldIdentity() []string {
 	name := config.NamedSessionRuntimeName("test-city", s.cfg.Workspace, goneName)
+	var held []string
 	for id, b := range s.snapshot() {
 		if b.Type != session.BeadType || b.Status == "closed" && b.Metadata["archived_at"] == "" {
 			continue
 		}
 		if b.Metadata["alias"] == goneName || b.Metadata["session_name"] == name {
-			t.Errorf("%s still holds alias %q / session name %q after its spec was removed (status %s, %v)", id, b.Metadata["alias"], b.Metadata["session_name"], b.Status, b.Metadata)
+			held = append(held, id)
 		}
 	}
-	if w := s.snapshot()[simCityLeg+"/gw-gc-7"]; w.Assignee == "gc-7" || w.Assignee == goneName {
+	return held
+}
+
+// restartedUnderItsName reports that a session was created under the named
+// session's runtime name: the identity a same-name config added back takes.
+func (s *sim) restartedUnderItsName() bool {
+	name := config.NamedSessionRuntimeName("test-city", s.cfg.Workspace, goneName)
+	for _, st := range s.sp.starts {
+		if st.Name == name && st.Created {
+			return true
+		}
+	}
+	return false
+}
+
+// removedNamedEndsWithItsIdentityFree removes the configured named session
+// from a run over gc-7 (the agent too, or kept), lets the controller settle,
+// and checks the row's end: no open row holds its alias or session name, the
+// work assigned to it can be given to another session (legacy's
+// RetireNamedSessionPatch archive frees all three), and a same-name config
+// added back starts under that identity.
+func removedNamedEndsWithItsIdentityFree(t *testing.T, s *sim, keepAgent bool) {
+	t.Helper()
+	s.setSpecs(keepAgent, false)
+	for range 6 {
+		s.patrol()
+	}
+	if held := s.heldIdentity(); len(held) > 0 {
+		t.Errorf("%v still hold alias %q after the named session was removed (row gc-7 %s, %v)", held, goneName, s.goneRow().Status, s.goneRow().Metadata)
+	}
+	if w, ok := s.snapshot()[simCityLeg+"/gw-gc-7"]; ok && (w.Assignee == "gc-7" || w.Assignee == goneName) {
 		t.Errorf("work gw-gc-7 is %s assigned to %q (routed to %q), want it reassignable; row gc-7 is %s", w.Status, w.Assignee, w.Metadata["gc.routed_to"], s.goneRow().Status)
 	}
 
@@ -229,14 +249,40 @@ func TestSimRemovedNamedSessionFreesItsIdentity(t *testing.T) {
 	for range 4 {
 		s.patrol()
 	}
-	started := false
-	for _, st := range s.sp.starts {
-		if st.Name == name && st.Created {
-			started = true
-		}
-	}
-	if !started {
-		t.Errorf("starts %+v: the re-added %q was not started under its runtime name %q", s.sp.starts, goneName, name)
+	if !s.restartedUnderItsName() {
+		t.Errorf("starts %+v: the re-added %q was not started under its runtime name", s.sp.starts, goneName)
 	}
 	s.noViolations(t)
+}
+
+// servedPoolWork is work assigned to gc-7 and routed to the pool, which still
+// serves it: a claim whose route no agent serves stays on the row under
+// legacy's retire as well (keptUnservedRoute), so it is no test of the row's
+// end.
+func servedPoolWork() beads.Bead {
+	return beads.Bead{ID: "gw-gc-7", Title: "work", Type: "task", Status: "open", Assignee: "gc-7", Metadata: map[string]string{"gc.routed_to": "worker"}}
+}
+
+// A removed configured named session whose agent is gone with it ends with
+// its identity free.
+func TestSimRemovedNamedSessionFreesItsIdentity(t *testing.T) {
+	removedNamedEndsWithItsIdentityFree(t, goneSim(t, true, servedPoolWork()), false)
+}
+
+// The [[named_session]] entry removed while its agent stays configured ends
+// a LIVE row the same way: legacy's retire needs only the entry gone
+// (retireRemovedConfiguredNamedSessionBead).
+func TestSimRemovedNamedEntryWithAgentKeptFreesLiveRow(t *testing.T) {
+	removedNamedEndsWithItsIdentityFree(t, goneSim(t, false), true)
+}
+
+// ... and a DEAD row.
+func TestSimRemovedNamedEntryWithAgentKeptFreesDeadRow(t *testing.T) {
+	removedNamedEndsWithItsIdentityFree(t, goneSim(t, true), true)
+}
+
+// ... and a dead row holding work a served pool can take, which a retire
+// releases to that pool.
+func TestSimRemovedNamedEntryWithAgentKeptReleasesWork(t *testing.T) {
+	removedNamedEndsWithItsIdentityFree(t, goneSim(t, true, servedPoolWork()), true)
 }
