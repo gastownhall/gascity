@@ -64,6 +64,13 @@ func Finalize(subject, baseRef string, outputs []LaneOutput) Summary {
 		if strings.TrimSpace(lane.Summary) != "" {
 			laneSummaries = append(laneSummaries, fmt.Sprintf("%s: %s", lane.LaneID, strings.TrimSpace(lane.Summary)))
 		}
+		verdict := normalizeToken(lane.Verdict)
+		switch verdict {
+		case VerdictPass, VerdictPassWithFindings, VerdictFail, VerdictBlocked:
+		default:
+			hardFailures = append(hardFailures, formatLaneFailure(lane.LaneID, "unknown_verdict_value"))
+			continue
+		}
 		hardFailures, readOnlyMerged = accountFailedLane(&summary, lane, hardFailures, readOnlyMerged)
 		if lane.FailureClass != "" || lane.FailureReason != "" {
 			class, reason := ClassifyFailure(lane.FailureClass, lane.FailureReason)
@@ -77,19 +84,13 @@ func Finalize(subject, baseRef string, outputs []LaneOutput) Summary {
 			}
 		}
 
-		verdict := normalizeToken(lane.Verdict)
-		switch verdict {
-		case VerdictBlocked:
+		if verdict == VerdictBlocked {
 			class, reason := ClassifyFailure(lane.FailureClass, lane.FailureReason)
 			if class == FailureClassTransient {
 				transientFailures = append(transientFailures, formatLaneFailure(lane.LaneID, reason))
 			} else {
 				hardFailures = append(hardFailures, formatLaneFailure(lane.LaneID, reason))
 			}
-			continue
-		case VerdictPass, VerdictPassWithFindings, VerdictFail:
-		default:
-			hardFailures = append(hardFailures, formatLaneFailure(lane.LaneID, "unknown_verdict_value"))
 			continue
 		}
 
@@ -297,7 +298,8 @@ func appendUniqueStrings(values []string, additions ...string) []string {
 // full read-only contract (missing proof is forgiven), but affirmative
 // mutation evidence still hard-fails the quorum.
 func accountFailedLane(summary *Summary, lane LaneOutput, hardFailures []string, readOnlyMerged bool) ([]string, bool) {
-	classifiedFailure := lane.FailureClass != "" && normalizeToken(lane.FailureClass) != FailureClassNone || lane.FailureReason != ""
+	class, _ := ClassifyFailure(lane.FailureClass, lane.FailureReason)
+	classifiedFailure := (lane.FailureClass != "" || lane.FailureReason != "") && class != FailureClassNone
 	if !classifiedFailure && normalizeToken(lane.Verdict) != VerdictBlocked {
 		return hardFailures, readOnlyMerged
 	}

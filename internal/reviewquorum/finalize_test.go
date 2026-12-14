@@ -1105,3 +1105,48 @@ func TestFinalizeKeepsLaneMutationsOutOfSummaryDelta(t *testing.T) {
 		t.Fatalf("primary lane MutationsDelta = %+v, want %+v", got.Lanes[0].MutationsDelta, want)
 	}
 }
+
+func TestFinalizeUnknownVerdictWithTransientMetadataHardFails(t *testing.T) {
+	got := finalize([]LaneOutput{
+		{
+			LaneID:        lanePrimary,
+			Verdict:       "approve",
+			FailureClass:  FailureClassTransient,
+			FailureReason: "provider_timeout",
+			Usage:         &Usage{TotalTokens: 7},
+		},
+	})
+
+	if got.Verdict != VerdictFail {
+		t.Fatalf("Verdict = %q, want %q", got.Verdict, VerdictFail)
+	}
+	if got.FailureClass != FailureClassHard {
+		t.Fatalf("FailureClass = %q, want hard", got.FailureClass)
+	}
+	if !strings.Contains(got.FailureReason, "unknown_verdict_value") {
+		t.Fatalf("FailureReason = %q, want unknown_verdict_value", got.FailureReason)
+	}
+	if got.Usage != nil {
+		t.Fatalf("Usage = %#v, want nil from unknown-verdict lane", got.Usage)
+	}
+}
+
+func TestFinalizeWhitespaceFailureReasonDoesNotDoubleCountUsage(t *testing.T) {
+	got := finalize([]LaneOutput{
+		{
+			LaneID:              lanePrimary,
+			Verdict:             VerdictPass,
+			FailureClass:        FailureClassNone,
+			FailureReason:       "  ",
+			ReadOnlyEnforcement: ReadOnlyEnforcement{Observed: true, Enabled: true, Passed: true},
+			Usage:               &Usage{TotalTokens: 7},
+		},
+	})
+
+	if got.Verdict != VerdictPass {
+		t.Fatalf("Verdict = %q, want %q (reason %q)", got.Verdict, VerdictPass, got.FailureReason)
+	}
+	if got.Usage == nil || got.Usage.TotalTokens != 7 {
+		t.Fatalf("Usage = %#v, want TotalTokens 7", got.Usage)
+	}
+}
