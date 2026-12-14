@@ -8,6 +8,8 @@ Usage: install-br-archive.sh VERSION [--cache]
 Downloads a br release tarball, verifies its pinned SHA-256, and installs br.
 Use --cache on self-hosted runners to install under RUNNER_TOOL_CACHE/HOME
 and add that bin directory to GITHUB_PATH.
+BR_INSTALL_OS (linux|darwin) and BR_INSTALL_ARCH (amd64|arm64) install br for
+another platform; such a binary is never run or added to GITHUB_PATH.
 USAGE
 }
 
@@ -35,23 +37,34 @@ while (($#)); do
   shift
 done
 
-case "$(uname -s)" in
-  Darwin) os=darwin ;;
-  Linux) os=linux ;;
-  *)
-    echo "Unsupported OS: $(uname -s)" >&2
-    exit 1
-    ;;
-esac
+normalize_os() {
+  case "$1" in
+    Darwin|darwin) echo darwin ;;
+    Linux|linux) echo linux ;;
+    *) return 1 ;;
+  esac
+}
 
-case "$(uname -m)" in
-  arm64|aarch64) arch=arm64 ;;
-  x86_64|amd64) arch=amd64 ;;
-  *)
-    echo "Unsupported architecture: $(uname -m)" >&2
-    exit 1
-    ;;
-esac
+normalize_arch() {
+  case "$1" in
+    arm64|aarch64) echo arm64 ;;
+    x86_64|amd64) echo amd64 ;;
+    *) return 1 ;;
+  esac
+}
+
+if ! os="$(normalize_os "${BR_INSTALL_OS:-$(uname -s)}")"; then
+  echo "Unsupported OS: ${BR_INSTALL_OS:-$(uname -s)}" >&2
+  exit 1
+fi
+if ! arch="$(normalize_arch "${BR_INSTALL_ARCH:-$(uname -m)}")"; then
+  echo "Unsupported architecture: ${BR_INSTALL_ARCH:-$(uname -m)}" >&2
+  exit 1
+fi
+native=false
+if [[ "$os" == "$(normalize_os "$(uname -s)" || true)" && "$arch" == "$(normalize_arch "$(uname -m)" || true)" ]]; then
+  native=true
+fi
 
 version_no_v="${version#v}"
 tag="v${version_no_v}"
@@ -76,7 +89,7 @@ github_release_asset_sha() {
   if [[ -n "${GITHUB_TOKEN:-}" ]]; then
     auth_header=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
   fi
-  curl -fsSL "${auth_header[@]}" \
+  curl -fsSL ${auth_header[@]+"${auth_header[@]}"} \
     -H "Accept: application/vnd.github+json" \
     "https://api.github.com/repos/${owner_repo}/releases/tags/${release_tag}" \
     | jq -r --arg asset "$asset" '.assets[] | select(.name == $asset) | .digest // empty' \
@@ -131,7 +144,10 @@ else
 fi
 
 target="${bin_dir}/br"
-if [[ -x "$target" ]]; then
+# A br already at a plain target is reused only for the host's own platform:
+# for another platform nothing here can check what it is. The --cache
+# directory is named for the platform, so it is reused either way.
+if [[ -x "$target" ]] && { $native || $use_cache; }; then
   echo "Reusing cached br ${tag} at ${target}"
 else
   tmp="$(mktemp -d)"
@@ -161,8 +177,11 @@ else
   fi
 fi
 
-if $use_cache && [[ -n "${GITHUB_PATH:-}" ]]; then
+# A binary for another platform cannot run here.
+if $native && $use_cache && [[ -n "${GITHUB_PATH:-}" ]]; then
   echo "$bin_dir" >> "$GITHUB_PATH"
 fi
 
-"$target" --version
+if $native; then
+  "$target" --version
+fi
