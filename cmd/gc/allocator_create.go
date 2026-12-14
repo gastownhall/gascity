@@ -364,7 +364,7 @@ func (x *createEffects) view(pass *createPass, token string) poolCreateView {
 		suspendedRigPaths: pass.suspendedRigPaths,
 		planning:          pass.planning,
 		validateTransport: func(cfgAgent *config.Agent, qualifiedName string) error {
-			return validateAgentSessionTransport(&cfg.Workspace, cfg.Providers, x.host.lookPath, pass.sp, cfgAgent, qualifiedName)
+			return validateAgentSessionTransport(cityLaunchRuntime(cfg, x.host.cityName, x.host.cityPath), &cfg.Workspace, cfg.Providers, x.host.lookPath, pass.sp, cfgAgent, qualifiedName)
 		},
 		tmuxAlias: func(cfgAgent *config.Agent) (string, error) {
 			return resolveTmuxAliasForAgentIn(x.host.cityPath, x.host.cityName, cfg.Rigs, cfgAgent)

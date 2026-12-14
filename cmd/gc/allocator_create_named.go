@@ -66,7 +66,7 @@ func (x *createEffects) createNamed(ctx context.Context, pass *createPass, p cre
 			plan.Identity, plan.SessionName, plan.Template, plan.Mode)
 	}
 	prog.stage = createStagePrepare
-	if err := validateAgentSessionTransport(&cfg.Workspace, cfg.Providers, x.host.lookPath, pass.sp, spec.Agent, plan.Identity); err != nil {
+	if err := validateAgentSessionTransport(cityLaunchRuntime(cfg, x.host.cityName, x.host.cityPath), &cfg.Workspace, cfg.Providers, x.host.lookPath, pass.sp, spec.Agent, plan.Identity); err != nil {
 		return session.Info{}, err
 	}
 	prog.stage = createStageResolve

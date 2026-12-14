@@ -181,8 +181,15 @@ type agentBuildParams struct {
 	// sessionProvider is cfg.Session.Provider (the city-level session
 	// runtime selector: "" / "tmux" / "subprocess" / "acp" / "k8s" /
 	// etc.). Used by the skill materialization integration to decide
-	// stage-2 eligibility.
+	// stage-2 eligibility, and, with GC_SESSION over it, by launch
+	// validation (launchRuntime).
 	sessionProvider string
+}
+
+// launchRuntime is the session runtime the build's agents launch on: the
+// city-level [session] provider, or GC_SESSION when it overrides that.
+func (p *agentBuildParams) launchRuntime() sessionLaunchRuntime {
+	return newSessionLaunchRuntime(p.city, p.cityName, p.cityPath, p.sessionProvider)
 }
 
 // hasCompleteSessionSnapshot reports whether a store-backed build has a

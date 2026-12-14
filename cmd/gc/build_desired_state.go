@@ -8334,13 +8334,16 @@ func validateAgentSessionTransportForBuild(bp *agentBuildParams, cfgAgent *confi
 	if bp == nil {
 		return nil
 	}
-	return validateAgentSessionTransport(bp.workspace, bp.providers, bp.lookPath, bp.sp, cfgAgent, qualifiedName)
+	return validateAgentSessionTransport(bp.launchRuntime(), bp.workspace, bp.providers, bp.lookPath, bp.sp, cfgAgent, qualifiedName)
 }
 
 // validateAgentSessionTransport checks that sp can carry the session
-// transport cfgAgent's provider resolves to. It reads sp's transport
-// capabilities only; it never probes a runtime.
+// transport cfgAgent's provider resolves to, and that the launch it resolves
+// to can run on the city's session runtime rt. It reads sp's transport
+// capabilities and rt's declared host capabilities only; it never probes a
+// runtime.
 func validateAgentSessionTransport(
+	rt sessionLaunchRuntime,
 	workspace *config.Workspace,
 	providers map[string]config.ProviderSpec,
 	lookPath config.LookPathFunc,
@@ -8366,6 +8369,9 @@ func validateAgentSessionTransport(
 	}
 	transport := config.ResolveSessionCreateTransport(cfgAgent.Session, resolved)
 	if err := validateResolvedSessionTransport(resolved, transport, sp); err != nil {
+		return fmt.Errorf("agent %q: %w", qualifiedName, err)
+	}
+	if err := rt.validateLaunchTerminal(resolved, transport); err != nil {
 		return fmt.Errorf("agent %q: %w", qualifiedName, err)
 	}
 	return nil

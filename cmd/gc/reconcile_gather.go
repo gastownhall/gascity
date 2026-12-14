@@ -609,9 +609,10 @@ func (m *gatherMemo) refresh(e gatherEnv, env *reconcileEnv, now time.Time, rows
 	if newGen {
 		m.gen, m.sleep = env.Gen, make(map[sleepMemoKey]resolvedSessionSleepPolicy)
 		m.transport = make(map[string]string)
+		launchRT := cityLaunchRuntime(env.Cfg, e.CityName, e.CityPath)
 		for i := range env.Cfg.Agents {
 			a := &env.Cfg.Agents[i]
-			if err := validateAgentSessionTransport(&env.Cfg.Workspace, env.Cfg.Providers, e.LookPath, env.SP, a, a.QualifiedName()); err != nil {
+			if err := validateAgentSessionTransport(launchRT, &env.Cfg.Workspace, env.Cfg.Providers, e.LookPath, env.SP, a, a.QualifiedName()); err != nil {
 				m.transport[a.QualifiedName()] = err.Error()
 			}
 		}

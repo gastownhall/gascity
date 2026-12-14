@@ -460,7 +460,7 @@ func (p *decidePass) realizePools() {
 		}
 		qualifiedName := cfgAgent.QualifiedName()
 		if why := p.in.TransportRefused[qualifiedName]; why != "" {
-			p.refuse(qualifiedName, "", rowKey{}, gateTransport)
+			p.refuseTransport(qualifiedName, "", why)
 			continue
 		}
 		bp := p.realizeParams(cfgAgent, state.Requests)
@@ -693,7 +693,7 @@ func (p *decidePass) planNamed() {
 		spec := p.named.specs[identity]
 		template := namedSessionBackingTemplate(spec)
 		if why := p.in.TransportRefused[spec.Agent.QualifiedName()]; why != "" {
-			p.refuse(template, identity, rowKey{}, gateTransport)
+			p.refuseTransport(template, identity, why)
 			continue
 		}
 		if canonical, ok := session.FindCanonicalNamedSessionInfo(candidates, spec); ok {
@@ -908,6 +908,16 @@ func (p *decidePass) bindings() {
 // refuse traces a refused plan or skipped selection; it consumes nothing.
 func (p *decidePass) refuse(template, instance string, k rowKey, cause string) {
 	p.trace = append(p.trace, allocTraceRecord{Template: template, Instance: instance, Key: k, Reason: "ineligible:" + cause})
+}
+
+// refuseTransport traces a template refused because its provider's session
+// transport or launch cannot run on the city's session runtime, with why,
+// the gather memo's refusal, as the record's detail. No create effect ever
+// sees such a template, so the record is all that reports it
+// (observeTransportRefusals).
+func (p *decidePass) refuseTransport(template, instance, why string) {
+	p.refuse(template, instance, rowKey{}, gateTransport)
+	p.trace[len(p.trace)-1].Detail = why
 }
 
 // refuseWork traces a request refused because the pass found its worktree

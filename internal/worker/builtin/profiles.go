@@ -53,6 +53,7 @@ type BuiltinProviderSpec struct {
 	PathCheck              string
 	SupportsACP            bool
 	SupportsHooks          bool
+	RequiresTerminal       bool // default (non-ACP) launch is an interactive terminal UI
 	InstructionsFile       string
 	ResumeFlag             string
 	ResumeStyle            string
@@ -340,6 +341,9 @@ var builtinProviderSpecs = map[string]BuiltinProviderSpec{
 	"codex": {
 		DisplayName: "Codex CLI",
 		Command:     "codex",
+		// The default launch is the interactive Codex TUI: it cannot run on
+		// a session runtime that gives sessions no terminal.
+		RequiresTerminal: true,
 		// OpenAI serving-env binding (Codex reads these for a custom endpoint +
 		// API key). Codex auth is the API key; no separate auth-token var.
 		UpstreamBaseURLEnv: "OPENAI_BASE_URL",

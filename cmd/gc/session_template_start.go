@@ -124,7 +124,7 @@ func materializeSessionForTemplateWithOptions(
 		if err != nil {
 			return "", err
 		}
-		if err := validateSessionTransportAt(cityPath, resolved, sessionTransport, sp); err != nil {
+		if err := validateSessionTransportAt(cityLaunchRuntime(cfg, cityName, cityPath), cityPath, resolved, sessionTransport, sp); err != nil {
 			return "", err
 		}
 		sessionCommand, err := resolvedSessionCommand(cityPath, resolved, nil, sessionTransport)
@@ -294,14 +294,14 @@ func materializeSessionForAgentConfig(cityPath string, cfg *config.City, store b
 	if err != nil {
 		return "", err
 	}
-	if err := validateSessionTransportAt(cityPath, resolved, sessionTransport, sp); err != nil {
+	cityName := config.EffectiveCityName(cfg, filepath.Base(cityPath))
+	if err := validateSessionTransportAt(cityLaunchRuntime(cfg, cityName, cityPath), cityPath, resolved, sessionTransport, sp); err != nil {
 		return "", err
 	}
 	sessionCommand, err := resolvedSessionCommand(cityPath, resolved, nil, sessionTransport)
 	if err != nil {
 		return "", err
 	}
-	cityName := config.EffectiveCityName(cfg, filepath.Base(cityPath))
 	explicitName, err := sessionExplicitNameForNewSession(cityPath, cityName, cfg.Rigs, agentCfg, "")
 	if err != nil {
 		return "", err

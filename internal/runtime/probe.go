@@ -20,7 +20,8 @@ const (
 // Unlike [ProviderCapabilities], which a constructed provider reports, these
 // are declared where the runtime's selection name is registered
 // (internal/runtime/registry), so config-time decisions — skill and MCP
-// materialization — can read them without constructing a provider.
+// materialization, and launch validation — can read them without
+// constructing a provider.
 type HostCapabilities struct {
 	// SharesHostFilesystem is true when session processes run on the
 	// controller's host as the controller's user and read its filesystem at
@@ -31,6 +32,11 @@ type HostCapabilities struct {
 	// PreStart commands on the controller host before launching the agent,
 	// failing the start when one fails.
 	RunsHostPreStart bool
+	// NoTerminal is true when the runtime guarantees its sessions start with
+	// no controlling terminal and no input channel (stdin /dev/null,
+	// Nudge/SendKeys deliver nothing), so a launch that needs an interactive
+	// terminal can never make progress.
+	NoTerminal bool
 }
 
 // ProviderCapabilities describes what a runtime provider can report.

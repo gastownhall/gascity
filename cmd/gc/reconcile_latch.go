@@ -114,12 +114,21 @@ func v2SessionRuntimeName(cfg *config.City, lookupEnv func(string) (string, bool
 // v2SessionRuntimeRawName is v2SessionRuntimeName untrimmed, as
 // effectiveProviderName hands it to the runtime registry.
 func v2SessionRuntimeRawName(cfg *config.City, lookupEnv func(string) (string, bool)) string {
+	name, _ := sessionRuntimeSelection(cfg.Session.Provider, lookupEnv)
+	return name
+}
+
+// sessionRuntimeSelection is the session runtime selection name a city's
+// session provider is built from, untrimmed: GC_SESSION when lookupEnv sets
+// it (a nil lookupEnv has none), else configured, the city's [session]
+// provider. fromEnv reports that GC_SESSION chose the name.
+func sessionRuntimeSelection(configured string, lookupEnv func(string) (string, bool)) (name string, fromEnv bool) {
 	if lookupEnv != nil {
 		if v, ok := lookupEnv("GC_SESSION"); ok && v != "" {
-			return v
+			return v, true
 		}
 	}
-	return cfg.Session.Provider
+	return configured, false
 }
 
 // v2SessionRuntimeRefusal refuses a session provider name outside the
