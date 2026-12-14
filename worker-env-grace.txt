@@ -1,10 +1,10 @@
 # rbe-west worker-env grace record (gascity tools/rbe/worker-env-grace; TESTING.md "Grace window for Go re-pins").
-# beads may pin sha256:1c13f58eb37a36d4961b8db0e37825d1ddc39ebce86a33bd58b50abb495bfd98 until 2026-11-12T18:51:33Z; rbe-west serves it until 2026-11-12T19:51:33Z.
+# beads may pin sha256:54ea5bdd4c5c8a43f1cb376bd2f5888749e198a398cd8893006d48d8a4c48e72 until 2026-12-14T05:34:00Z; rbe-west serves it until 2026-12-14T06:34:00Z.
 version 1
-pin sha256:54ea5bdd4c5c8a43f1cb376bd2f5888749e198a398cd8893006d48d8a4c48e72
-sha 28f93a2385a1911d6c16c22799bc274ae030368a
-previous sha256:1c13f58eb37a36d4961b8db0e37825d1ddc39ebce86a33bd58b50abb495bfd98
-go 1.27.3
-since 1794502293
-until 1794509493
-serve-until 1794513093
+pin sha256:8c348277dff9e5cb0c48da6cfc98b8541b51a718499e5fd562ce9cf9e89fa021
+sha d6876ef4550697526cc8b1ec487bc883068f6dba
+previous sha256:54ea5bdd4c5c8a43f1cb376bd2f5888749e198a398cd8893006d48d8a4c48e72
+go 1.27.4
+since 1797219240
+until 1797226440
+serve-until 1797230040
