@@ -36,16 +36,16 @@ import (
 // (controllerState.beadsQuiescent).
 
 // suspendedScopeRetirements remembers which suspended scopes' pairs this
-// controller already stopped in the current suspension episode, so a scope is
-// stopped once per suspension rather than on every tick. An episode is named
+// controller already stopped and whether it reported a restart. An episode is named
 // by the suspension state's write time: any suspend or resume starts a new one,
 // even one no tick observed in between, and the next tick stops every
 // still-suspended scope again (`bd dolt stop` on a stopped scope exits 0). It
 // is in-memory only: a restarted controller stops a still-suspended scope
 // again, which is equally harmless.
 type suspendedScopeRetirements struct {
-	mu      sync.Mutex
-	retired map[string]time.Time
+	mu       sync.Mutex
+	retired  map[string]time.Time
+	reported map[string]time.Time
 }
 
 func (r *suspendedScopeRetirements) done(root string, epoch time.Time) bool {
@@ -64,6 +64,23 @@ func (r *suspendedScopeRetirements) mark(root string, epoch time.Time) {
 	r.retired[normalizePathForCompare(root)] = epoch
 }
 
+func (r *suspendedScopeRetirements) firstRestart(root string, epoch time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := normalizePathForCompare(root)
+	if stopped, ok := r.retired[key]; !ok || !stopped.Equal(epoch) {
+		return false
+	}
+	if reported, ok := r.reported[key]; ok && reported.Equal(epoch) {
+		return false
+	}
+	if r.reported == nil {
+		r.reported = make(map[string]time.Time)
+	}
+	r.reported[key] = epoch
+	return true
+}
+
 // forgetResumed drops every scope that is no longer suspended.
 func (r *suspendedScopeRetirements) forgetResumed(suspended beadsScopeSuspension) {
 	r.mu.Lock()
@@ -71,6 +88,7 @@ func (r *suspendedScopeRetirements) forgetResumed(suspended beadsScopeSuspension
 	for root := range r.retired {
 		if !suspended.Suspended(root) {
 			delete(r.retired, root)
+			delete(r.reported, root)
 		}
 	}
 }
@@ -258,7 +276,7 @@ func (cr *CityRuntime) retireSuspendedScopes(ctx context.Context, suspended bead
 		case !proxied && cr.retiredScopes.done(root, suspended.epoch):
 			continue
 		}
-		cr.stopStillSuspendedScope(ctx, root, suspended.City())
+		cr.stopStillSuspendedScope(ctx, root, suspended.City(), proxied)
 	}
 }
 
@@ -279,7 +297,7 @@ var errScopeNotSuspended = errors.New("scope is no longer suspended")
 // tick tries again. city says whether the caller retires the city's scopes
 // (enterBeadsQuiescenceIfDue) or only rigs suspended in their own right
 // (tickRetireSuspendedRigScopes).
-func (cr *CityRuntime) stopStillSuspendedScope(ctx context.Context, root string, city bool) {
+func (cr *CityRuntime) stopStillSuspendedScope(ctx context.Context, root string, city, proxied bool) {
 	release := func() {}
 	// A closure, so it releases the fence the re-check takes; deferred, so a
 	// panic in the stop, which safeTick recovers, releases it too.
@@ -292,6 +310,9 @@ func (cr *CityRuntime) stopStillSuspendedScope(ctx context.Context, root string,
 			return err
 		}
 		release, checked, epoch = fenced, true, now.epoch
+		if proxied && cr.retiredScopes.firstRestart(root, epoch) {
+			fmt.Fprintf(cr.stderr, "a read restarted the bd proxy for suspended scope %s, stopping it again\n", root) //nolint:errcheck // best-effort stderr
+		}
 		return nil
 	})
 	switch {
@@ -302,6 +323,9 @@ func (cr *CityRuntime) stopStillSuspendedScope(ctx context.Context, root string,
 		return
 	case err != nil:
 		fmt.Fprintf(cr.stderr, "suspended scope %s: stopping its bd proxy: %v\n", root, err) //nolint:errcheck // best-effort stderr
+		if proxied {
+			return // a failed stop does not prove a later restart
+		}
 	}
 	cr.retiredScopes.mark(root, epoch)
 }
