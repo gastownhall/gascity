@@ -45,7 +45,9 @@ every exec argv. Requirement: RUNTIME-CONTRACT-025.
   are an exact-name table in `secretenv.go` (`podSpecEnvKeep`); extend it only
   together with a test, and never widen `runtime/envsecret.go` for this adapter.
 - **`LINUX_USERNAME`.** `su -` clears the environment, so the payload is read
-  inside the login shell and `pre_start` runs there, as that user.
+  inside the login shell and `pre_start` runs there, as that user. An entry
+  already defined keeps precedence over the payload only when it is defined
+  inside that login shell: Pod-spec entries do not survive `su -`.
 - **Token.** The delivered incarnation token lives in tmux's global environment,
   never in the Pod spec. Relaunch respawns with it and does not adopt a newer
   mint. `GetMeta` reads an identity key from the serving pod's spec, then the
@@ -53,7 +55,9 @@ every exec argv. Requirement: RUNTIME-CONTRACT-025.
   global environment: a session value shadows the global one, a session removal
   marker reads empty and is not looked past, and an empty answer means both
   environments report the key unset. Any other failed tmux read is
-  `runtime.ErrRuntimeUnavailable`, never empty.
+  `runtime.ErrRuntimeUnavailable`, never empty. Under `LINUX_USERNAME` tmux
+  runs as that user, so these reads run through `su - <user>` to reach its
+  server, not root's.
 
 ## Pod informer (controller only)
 

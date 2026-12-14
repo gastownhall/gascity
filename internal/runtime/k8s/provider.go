@@ -946,7 +946,8 @@ func (p *Provider) GetMeta(name, key string) (string, error) {
 // empty one or a "-KEY" removal marker, is the answer and is not looked past.
 // Only tmux's own "unknown variable" reply is an absent entry; any other
 // failed read is unavailable, not empty, so attribution reads unknown rather
-// than foreign.
+// than foreign. Under LINUX_USERNAME the reads go to the dynamic user's tmux
+// server (through `su - <user>`), which is the one the entrypoint started.
 func (p *Provider) getPodIdentityMeta(ctx context.Context, name, key string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, livenessObservationTimeout)
 	defer cancel()
@@ -965,7 +966,8 @@ func (p *Provider) getPodIdentityMeta(ctx context.Context, name, key string) (st
 	if found && value != "" {
 		return value, nil
 	}
-	value, noEntry, err := p.tmuxIdentityRead(ctx, pod.Name, key, "-t", tmuxSession)
+	user := podEnvValue(pod, "LINUX_USERNAME")
+	value, noEntry, err := p.tmuxIdentityRead(ctx, pod.Name, user, key, "-t", tmuxSession)
 	if err != nil {
 		return "", fmt.Errorf("reading k8s session %q metadata %s: tmux environment: %w: %w", name, key, runtime.ErrRuntimeUnavailable, err)
 	}
@@ -975,7 +977,7 @@ func (p *Provider) getPodIdentityMeta(ctx context.Context, name, key string) (st
 	if !runtime.MetaCapabilityEnvKey(key) {
 		return "", fmt.Errorf("reading k8s session %q metadata %s: tmux environment: %w: no session entry", name, key, runtime.ErrRuntimeUnavailable)
 	}
-	value, noEntry, err = p.tmuxIdentityRead(ctx, pod.Name, key, "-g")
+	value, noEntry, err = p.tmuxIdentityRead(ctx, pod.Name, user, key, "-g")
 	if err != nil {
 		return "", fmt.Errorf("reading k8s session %q metadata %s: tmux global environment: %w: %w", name, key, runtime.ErrRuntimeUnavailable, err)
 	}
@@ -989,10 +991,12 @@ func (p *Provider) getPodIdentityMeta(ctx context.Context, name, key string) (st
 // container, scoped by scope ("-t <session>" or "-g"). noEntry is true only
 // when tmux ran and answered "unknown variable" with an exit status; every
 // other failure is returned as err. A set value, an empty value and a "-KEY"
-// removal marker are answers (noEntry false): the marker reads empty.
-func (p *Provider) tmuxIdentityRead(ctx context.Context, pod, key string, scope ...string) (value string, noEntry bool, err error) {
-	argv := append([]string{"tmux", "show-environment"}, scope...)
-	output, err := p.ops.execInPod(ctx, pod, "agent", append(argv, key), nil)
+// removal marker are answers (noEntry false): the marker reads empty. A
+// non-empty user (LINUX_USERNAME) runs the read as that user through
+// `su - <user> -c`, so it reaches the tmux server the entrypoint started as
+// that user rather than root's; su passes tmux's exit status and stderr through.
+func (p *Provider) tmuxIdentityRead(ctx context.Context, pod, user, key string, scope ...string) (value string, noEntry bool, err error) {
+	output, err := p.ops.execInPod(ctx, pod, "agent", tmuxIdentityReadArgv(user, key, scope), nil)
 	if err != nil {
 		var exited execerr.ExitError
 		if errors.As(err, &exited) && exited.Exited() && strings.Contains(err.Error(), "unknown variable") {
@@ -1008,6 +1012,22 @@ func (p *Provider) tmuxIdentityRead(ctx context.Context, pod, key string, scope 
 		return val, false, nil
 	}
 	return "", false, nil
+}
+
+// tmuxIdentityReadArgv returns the `tmux show-environment` argv for one
+// identity read: bare when user is empty, otherwise wrapped in
+// `su - <user> -c` with every argument shell-quoted.
+func tmuxIdentityReadArgv(user, key string, scope []string) []string {
+	if user == "" {
+		argv := append([]string{"tmux", "show-environment"}, scope...)
+		return append(argv, key)
+	}
+	script := shellquote.Quote("tmux") + " show-environment"
+	for _, arg := range scope {
+		script += " " + shellquote.Quote(arg)
+	}
+	script += " " + shellquote.Quote(key)
+	return []string{"su", "-", user, "-c", script}
 }
 
 // podSpecIdentityValue returns key's literal value in pod's agent container

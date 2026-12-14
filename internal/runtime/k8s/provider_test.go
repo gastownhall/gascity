@@ -483,6 +483,62 @@ func TestGetMetaIdentityFallsBackToTmuxGlobalEnvironment(t *testing.T) {
 	}
 }
 
+// Under LINUX_USERNAME the entrypoint starts tmux as that user, so its server
+// listens on the user's socket, not root's. The identity reads must reach that
+// server through `su - <user>`, never a bare root tmux.
+func TestGetMetaIdentityReadsTheDynamicUsersTmux(t *testing.T) {
+	const key = "GC_INSTANCE_TOKEN"
+	const user = "private-agent"
+	suRead := func(scope ...string) []string {
+		script := "'tmux' show-environment"
+		for _, arg := range scope {
+			script += " '" + arg + "'"
+		}
+		return []string{"su", "-", user, "-c", script + " '" + key + "'"}
+	}
+	newProvider := func() (*fakeK8sOps, *Provider) {
+		fake, p := newIdentityReadProvider()
+		fake.pods["worker"].Spec.Containers[0].Env = []corev1.EnvVar{{Name: "LINUX_USERNAME", Value: user}}
+		return fake, p
+	}
+	assertSuWrapped := func(t *testing.T, fake *fakeK8sOps, want int) {
+		t.Helper()
+		calls := identityExecCalls(fake)
+		if len(calls) != want {
+			t.Fatalf("exec calls = %d, want %d", len(calls), want)
+		}
+		for _, call := range calls {
+			if !slices.Equal(call.cmd[:min(4, len(call.cmd))], []string{"su", "-", user, "-c"}) {
+				t.Errorf("exec %v does not start with su - %s -c", call.cmd, user)
+			}
+			if len(call.cmd) > 0 && call.cmd[0] == "tmux" {
+				t.Errorf("exec %v used a bare root tmux", call.cmd)
+			}
+		}
+	}
+
+	t.Run("global fallback", func(t *testing.T) {
+		fake, p := newProvider()
+		fake.setExecResult("worker", suRead("-t", tmuxSession), "", identityNoEntry(key))
+		fake.setExecResult("worker", suRead("-g"), key+"=global-sentinel\n", nil)
+		got, err := p.GetMeta("worker", key)
+		if err != nil || got != "global-sentinel" {
+			t.Fatalf("GetMeta(%s) = (%q, %v), want the dynamic user's global value", key, got, err)
+		}
+		assertSuWrapped(t, fake, 2)
+	})
+
+	t.Run("no server is unavailable", func(t *testing.T) {
+		fake, p := newProvider()
+		fake.setExecResult("worker", suRead("-t", tmuxSession), "", identityTmuxExit(1, "no server running on /tmp/tmux-1000/default"))
+		got, err := p.GetMeta("worker", key)
+		if !errors.Is(err, runtime.ErrRuntimeUnavailable) || got != "" {
+			t.Fatalf("GetMeta = (%q, %v), want (\"\", ErrRuntimeUnavailable)", got, err)
+		}
+		assertSuWrapped(t, fake, 1)
+	})
+}
+
 func TestGetMetaIdentitySessionValueShadowsGlobal(t *testing.T) {
 	const key = "GC_INSTANCE_TOKEN"
 	for _, tc := range []struct{ name, session, want string }{
