@@ -1967,6 +1967,59 @@ type initFailRecord struct {
 	configMod time.Time // mtime of city.toml at last failure
 	lastError string    // last error message for user-facing feedback
 	dirAbsent int       // consecutive failures where the city directory is gone
+	// bd is the city's bd binary (cityBDBinary) at the last failure. A
+	// changed bd (a `brew upgrade beads`, a downgrade, a replaced pinned
+	// binary, or bd appearing or disappearing) clears any backoff,
+	// structural included: the failure may have been bd's.
+	bd supervisorBDState
+}
+
+// supervisorBDRead is how the supervisor's look at a city's bd ended.
+type supervisorBDRead int
+
+const (
+	// supervisorBDUnrecorded is a record no bd was looked at for; it never
+	// counts as a change.
+	supervisorBDUnrecorded supervisorBDRead = iota
+	// supervisorBDFound is a bd found and identified.
+	supervisorBDFound
+	// supervisorBDMissing is no bd found (not on PATH, or the pin is gone).
+	supervisorBDMissing
+	// supervisorBDUnreadable is a bd found but not identified.
+	supervisorBDUnreadable
+)
+
+// supervisorBDState is the city's bd binary as the init backoff sees it:
+// bdBinaryID (bdVersionFingerprint) when it was identified, else only how
+// the look ended and the path found. Error text is never part of it, so a bd
+// that stays missing or unreadable is the same state on every look and
+// never resets the backoff.
+type supervisorBDState struct {
+	read supervisorBDRead
+	path string     // the bd found; empty when missing
+	id   bdBinaryID // set when read == supervisorBDFound
+}
+
+// supervisorBDFingerprint identifies the bd binary a city runs
+// (cityBDBinary) for the init backoff, through currentBDBinaryFingerprint.
+func supervisorBDFingerprint(cityPath string) supervisorBDState {
+	path, id, err := currentBDBinaryFingerprint(cityBDBinary(cityPath))
+	switch {
+	case errors.Is(err, errBDNotFound):
+		return supervisorBDState{read: supervisorBDMissing}
+	case err != nil:
+		return supervisorBDState{read: supervisorBDUnreadable, path: path}
+	}
+	return supervisorBDState{read: supervisorBDFound, path: path, id: id}
+}
+
+// initFailureBDChanged reports whether the city's bd binary differs from the
+// one recorded at its last init failure. An unrecorded state is not a change.
+func initFailureBDChanged(cityPath string, recorded supervisorBDState) bool {
+	if recorded.read == supervisorBDUnrecorded {
+		return false
+	}
+	return supervisorBDFingerprint(cityPath) != recorded
 }
 
 const staleCityDirAbsentThreshold = 3
@@ -1981,11 +2034,13 @@ const structuralInitFailureBackoff = time.Hour
 // isStructuralInitFailureMessage reports whether msg indicates an init
 // failure that no amount of retrying -- or editing city.toml -- can ever
 // resolve, e.g. a bd schema-version gate ("database is at vN, binary
-// knows up to vM"), which requires an out-of-band bd binary upgrade.
+// knows up to vM"), which requires an out-of-band bd binary upgrade, or an
+// out-of-range bd (supervisorCheckBDRange), which only installing or pinning
+// another bd (or GC_BD_VERSION_GUARD=warn) fixes.
 // Mirrors runtime.IsSessionGone's message-substring classification style
 // for external-subprocess errors with no typed sentinel available.
 func isStructuralInitFailureMessage(msg string) bool {
-	return strings.Contains(msg, "schema version mismatch")
+	return strings.Contains(msg, "schema version mismatch") || isBDOutOfRangeMessage(msg)
 }
 
 // initFailureBackoffDelay computes the retry backoff for the count-th
@@ -2286,10 +2341,21 @@ func startOneCity(
 	})
 	if skipInit {
 		// Check if config was modified since last failure.
-		if info, err := os.Stat(tomlPath); err != nil || !info.ModTime().After(ifr.configMod) {
+		configChanged := false
+		if info, err := os.Stat(tomlPath); err == nil && info.ModTime().After(ifr.configMod) {
+			configChanged = true
+		}
+		// A changed bd binary may have been the failure, or its fix (a bd
+		// upgrade past a schema gate, a repaired pin), so the city retries
+		// now, whatever the failure's class.
+		bdChanged := !configChanged && initFailureBDChanged(path, ifr.bd)
+		if !configChanged && !bdChanged {
 			return
 		}
-		// Config changed — reset backoff and retry.
+		if bdChanged {
+			fmt.Fprintf(stderr, "gc supervisor: city '%s': bd binary changed since the last init failure; retrying now\n", name) //nolint:errcheck
+		}
+		// Config or bd changed — reset backoff and retry.
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			_ map[string]cityInitProgress,
@@ -2323,6 +2389,7 @@ func startOneCity(
 		if info, stErr := os.Stat(tomlPath); stErr == nil {
 			configMod = info.ModTime()
 		}
+		bd := supervisorBDFingerprint(path)
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			initStatus map[string]cityInitProgress,
@@ -2341,9 +2408,13 @@ func startOneCity(
 			ifrec.backoff = time.Now().Add(delay)
 			ifrec.configMod = configMod
 			ifrec.lastError = msg
-			if isStructuralInitFailureMessage(msg) {
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix), next check in %s\n", cityName, delay) //nolint:errcheck
-			} else {
+			ifrec.bd = bd
+			switch {
+			case isBDOutOfRangeMessage(msg):
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: the city's bd is outside the supported range; install or pin a supported bd, or set %s in the supervisor's environment, next check in %s\n", cityName, bdVersionGuardOverrideText(), delay) //nolint:errcheck
+			case isStructuralInitFailureMessage(msg):
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix; a changed bd binary retries at once), next check in %s\n", cityName, delay) //nolint:errcheck
+			default:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': init failure #%d, next retry in %s\n", cityName, ifrec.count, delay) //nolint:errcheck
 			}
 		})
@@ -3055,6 +3126,11 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 	}
 	if err := workspacesvc.ValidateRuntimeSupport(cfg.Services); err != nil {
 		return fmt.Errorf("validate services: %w", err)
+	}
+
+	// The bd version range, before anything runs bd (PHASE3 P3-08).
+	if err := supervisorCheckBDRange(cityPath, cityName, stderr); err != nil {
+		return err
 	}
 
 	// Refresh builtin packs after config validation so commands and managed

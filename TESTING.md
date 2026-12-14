@@ -313,9 +313,38 @@ Run the same thing locally with:
 bazel test //... --config=fresh
 ```
 
-The nightly run also adds `//test/acceptance:acceptance_realtime_tests` to
-the acceptance lane: the timer-bound acceptance rows at their real timers,
-which PR and push runs shorten (next section).
+### Real-timer lanes
+
+Two lanes run timer-bound tests at their real timers, beside the lanes that
+run the same tests on every pull request:
+
+| Lane | Runs | What PR runs do instead |
+|---|---|---|
+| `acceptance-realtime` | `//test/acceptance:acceptance_realtime_tests` (`REALTIME_TESTS`) | shorten the quiescence window and the proxy idle timeout (next section) |
+| `integration-packages-realtime` | `//test/conversationlane:conversationlane_realtime_tests` (`REALTIME_TWINS`) | run the same X2 host (both store arms) and X8 targets, at the same 2-minute controller lane lease for now |
+
+`bazel.yml` starts both on the nightly schedule (`bazel-nightly.yml`), on
+every dispatch, RC Gate's included, and on fresh runs, in every execution
+mode. They never start on a pull request, merge group or push, and they are
+never path-gated. They gate like any other lane, so a red one fails the
+nightly, a dispatch and RC Gate. On the nightly, the `realtime-alert` job
+opens, or comments on, the open `realtime-nightly` issue. The issue names the
+red lanes and links the commits since the last green nightly. Check that
+issue before you debug a red dispatch.
+
+The conversation-lane twins run their targets' exact flags (`SOLO_ARGS` in
+`test/conversationlane/BUILD.bazel`) with no extra env. The suite's name must
+not end in `_integration_solo_tests`: `tools/bazel/integration_suite.py` adds
+every suite with that suffix to `//test:integration_packages`, and the twins
+would then run on every pull request.
+`scripts/conversationlane_targets_test.go` keeps the suite name off that
+suffix. To run a lane on a branch, or by hand:
+
+```bash
+gh workflow run bazel.yml --ref <branch>
+bazel test --config=ci --config=acceptance //test/acceptance:acceptance_realtime_tests
+bazel test --config=ci --config=integration-packages //test/conversationlane:conversationlane_realtime_tests
+```
 
 ### Test-only timer hooks
 
@@ -344,7 +373,8 @@ whether the hook is active or ignored, and the quiescence rows fail unless gc
 reports it active. They also fail unless the `gc` on their PATH, the one exec
 orders and pack scripts run, is the binary under test, and whenever an order
 they run fails. `test/acceptance/BUILD.bazel` sets both variables
-(`SOLO_ENV`); its `REALTIME_TESTS` run the same rows with neither, nightly.
+(`SOLO_ENV`); its `REALTIME_TESTS` run the same rows with neither, in the
+`acceptance-realtime` lane (Real-timer lanes, above).
 
 ### Lane failpoints
 
@@ -631,7 +661,8 @@ executed tests. Pass one `PHASE=FILE` per invocation; `--json-out PATH`
 writes the machine-readable report (schema 1), `--allow-missing` shows an
 absent file as "no BEP file" instead of failing, and `--top N` sizes the
 slowest list. In CI, each `bazel.yml` lane (unit, acceptance,
-integration-packages, integration-smoke, integration) uploads its BEP file, redacted to the fields the report reads
+integration-packages, integration-smoke, integration, split-strict,
+acceptance-realtime, integration-packages-realtime) uploads its BEP file, redacted to the fields the report reads
 (`internal/testpolicy/bepsummary/redact.jq`: a raw BEP file holds the
 expanded command line, including `--remote_executor`), and the
 `bazel / test cache report` job reports them in one table in its job
@@ -2446,6 +2477,76 @@ migration used to fit inside it. It reproduces without gc — `bd init --server`
 against a fresh database takes ~30s and reaches the current schema,
 `bd init --server --force` against an empty one is pinned at ~5.5s and does
 not.
+
+#### Observable test logs
+
+`scripts/go-test-observable` runs `go test -json` and writes the raw JSON event
+stream to a log, so a gate can read named `PASS` events after a green run and a
+failure keeps its full output for diagnosis. This applies to the Go-native
+wrapper and the `make` targets that call it (`make test-go`, `make test-mac`,
+`make test-cmd-gc-process`); the Bazel test engine does not necessarily go
+through it. The wrapper always prints `observable go test: log=<path>` on
+stderr before running tests (housekeeping messages may come before it), so the
+path of the log it wrote is always recorded.
+
+Who owns the log decides who may delete it:
+
+| Run | Log path | Owner | Lifetime |
+|---|---|---|---|
+| Default (no `OBSERVABLE_TEST_LOG`) | `${TMPDIR:-/var/tmp}/gascity-observable-logs-<uid>/gascity-<name>.jsonl.XXXXXX` | The wrapper | Pruned once older than 72 hours |
+| `OBSERVABLE_TEST_LOG=<path>` | `<path>` | The caller | Never removed by the wrapper |
+
+The default directory is private to the user: the wrapper creates it with mode
+`0700`, tightens an existing one, and uses it only if it is a real directory
+(not a symlink) owned by the current user. If it cannot establish that
+directory it warns, writes the log directly under the scratch root, and prunes
+nothing.
+
+**The 72 hour floor.** A wrapper-owned log is kept at least 72 hours (4320
+minutes) after its last write. This is the wrapper's own pruning policy; if
+`TMPDIR` points at a directory with independent cleanup (such as a daily `/tmp`
+sweep), that cleanup can remove logs sooner. Pruning is opportunistic: it runs at the start
+of a later wrapper invocation, before the new log is allocated, and removes
+only regular files directly inside the wrapper's own directory that are older
+than the floor. It is not a scheduled job, so a log in an idle directory
+stays until the next wrapper run, and nothing outside that directory is ever
+touched. When it removes anything it prints
+`observable go test: pruned <N> expired log(s) older than 72h from <dir>`. Every
+housekeeping step is advisory: a failure is a warning and never changes the
+exit status of `go test`.
+
+**An explicit `OBSERVABLE_TEST_LOG` is caller-owned.** The wrapper deletes the
+file once, at the start of that run, and writes the new stream in its place, so
+a second run to the same path overwrites the first. It never creates the
+file's directory and never removes the file afterward. A run with an explicit
+path still prunes the default directory when that directory already exists and is
+usable (see above).
+The wrapper prints
+`observable go test: log-retention: caller-owned, never removed by the wrapper`
+for these runs and
+`observable go test: log-retention: wrapper-owned, pruned after 72h (set OBSERVABLE_TEST_LOG to keep a log)`
+for default ones. A run that falls back to the scratch root prints no
+retention note.
+
+**Keeping a log.** Give each run you want to keep its own path, in a directory
+you own and outside `gascity-observable-logs-<uid>`:
+
+```bash
+mkdir -p "$HOME/test-evidence"
+OBSERVABLE_TEST_LOG="$HOME/test-evidence/cmd-gc-$(date -u +%Y%m%dT%H%M%SZ).jsonl" \
+  make test-cmd-gc-process
+```
+
+A log from a default run can also be copied out (`cp -f <path> <your-path>`)
+within the 72 hours. Delete only logs you named yourself; the files in the
+wrapper's directory are the wrapper's to prune.
+
+**Gate records embed derived evidence.** A reviewer or deployer record states
+the counts and the named test results it read (for example, which `PASS`
+events it found and how many tests ran), not only a log path. A scratch path is
+a locator that is valid for the retention window; read the log in the same
+gate session that produced it, and do not rely on the path as the durable
+record.
 
 #### Resource isolation via gascity-test.slice
 

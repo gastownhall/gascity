@@ -15,10 +15,16 @@ import (
 
 // patchedGoFloor is the oldest Go release that carries the standard-library fixes
 // the module vulnerability scan requires. Go 1.27.3 ships the net/http defect
-// GO-2026-6859, which the Go module vulnerabilities check reports on every pull
-// request until the toolchain reaches 1.27.4. Raise it with each stdlib advisory;
+// GO-2026-6859 and Go 1.27.4 the advisories GO-2026-7037, 7038, 7039, 7049, 7051
+// and 7052, which the Go module vulnerabilities check reports on every pull
+// request until the toolchain reaches 1.27.5. Raise it with each stdlib advisory;
 // never lower it.
-const patchedGoFloor = "1.27.4"
+const patchedGoFloor = "1.27.5"
+
+// patchedXNetFloor is the oldest golang.org/x/net release that carries the fix
+// for GO-2026-7051 (x/net/idna). Raise it with each x/net advisory; never lower
+// it.
+const patchedXNetFloor = "v0.64.0"
 
 var goDirectiveRE = regexp.MustCompile(`(?m)^go (\d+\.\d+\.\d+)$`)
 
@@ -36,7 +42,17 @@ func goDirective(t *testing.T, rel string) string {
 func TestGoModGoDirectiveIsAtPatchedFloor(t *testing.T) {
 	have := goDirective(t, "go.mod")
 	if !semverAtLeast(parseModuleSemver(t, have), parseModuleSemver(t, patchedGoFloor)) {
-		t.Errorf("go.mod declares go %s, below the patched floor %s (GO-2026-6859); move every Go pin with it: MODULE.bazel go_sdk, gazelle.go.work, tools/nogo/go.mod, the golang images in contrib/k8s, go_repository_tools.bzl _PINS and tools/rbe/worker-env.txt", have, patchedGoFloor)
+		t.Errorf("go.mod declares go %s, below the patched floor %s (GO-2026-7037 and its siblings); move every Go pin with it: MODULE.bazel go_sdk, gazelle.go.work, tools/nogo/go.mod, the golang images in contrib/k8s, go_repository_tools.bzl _PINS and tools/rbe/worker-env.txt", have, patchedGoFloor)
+	}
+}
+
+func TestGoModXNetIsAtPatchedFloor(t *testing.T) {
+	m := regexp.MustCompile(`(?m)^\s*golang\.org/x/net (v\d+\.\d+\.\d+)\b`).FindStringSubmatch(readFile(t, repoRoot(t), "go.mod"))
+	if m == nil {
+		t.Fatal("go.mod does not require golang.org/x/net at a tagged release")
+	}
+	if !semverAtLeast(parseModuleSemver(t, m[1]), parseModuleSemver(t, patchedXNetFloor)) {
+		t.Errorf("go.mod requires golang.org/x/net %s, below the patched floor %s (GO-2026-7051)", m[1], patchedXNetFloor)
 	}
 }
 
