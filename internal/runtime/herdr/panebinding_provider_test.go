@@ -233,6 +233,7 @@ agent_prompt)
     printf '%s' '{"result":{"type":"agent_prompted"}}'
   fi ;;
 pane_run)
+  case "$4" in "unset HISTFILE"*) exit 0 ;; esac
   : > "$STATE/busy"
   printf '%s' "$4" | sed -e 's|^exec /bin/sh -c ||' -e "s/^'//" -e "s/'\$//" > "$STATE/rawcmd"
   exit 0 ;;
@@ -259,6 +260,14 @@ tab_list)
   fi ;;
 tab_create)
   printf '%s' '{"result":{"tab":{"tab_id":"t1"},"root_pane":{"pane_id":"%5"}}}' ;;
+pane_get)
+  if [ -e "$STATE/pane_no_tab" ]; then
+    printf '%s' '{"result":{"pane":{"pane_id":"'"$3"'","workspace_id":"w1"}}}'
+  else
+    printf '%s' '{"result":{"pane":{"pane_id":"'"$3"'","tab_id":"t1","workspace_id":"w1"}}}'
+  fi ;;
+tab_focus)
+  printf '%s' '{"result":{"tab":{"tab_id":"'"$3"'","focused":true}}}' ;;
 pane_read)
   # Startup-dialog screens (startup_dialogs_test.go): the trust dialog holds
   # until an enter lands; trust_stuck pins the cursor on "No, exit" and
@@ -743,4 +752,17 @@ func TestListRunningSkipsGonePanes(t *testing.T) {
 	if err != nil || len(got) != 0 {
 		t.Fatalf("ListRunning = %v, %v; want empty", got, err)
 	}
+}
+
+// Restoration precedes launch; every other pane input remains significant.
+func callsWithoutRestoration(calls string) string {
+	var kept []string
+	for _, line := range strings.Split(calls, "\n") {
+		fields := strings.SplitN(line, " ", 4)
+		if len(fields) == 4 && fields[0] == "pane" && fields[1] == "run" && strings.HasPrefix(fields[3], "unset HISTFILE") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
 }
