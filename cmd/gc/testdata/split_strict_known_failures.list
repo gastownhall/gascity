@@ -195,8 +195,10 @@ TestOrderTrackingRetentionWatchdog_PrunesWhenBackupFresh	fails under the gate: G
 TestOrderTrackingSweepWatchdogAllowsSweepOrderToCleanStaleTracking	fails under the gate: sweep tracking status = open, want closed before dispatch
 TestOrderTrackingSweepWatchdogClosesAllStaleTracking	fails under the gate: sweep tracking status = open, want closed
 TestOrderTrackingSweepWatchdogClosesRigStoreSweepTracking	fails under the gate: rig sweep tracking status = open, want closed
+TestOrderTrackingSweepWatchdogClosesTrackingOfAFinishedDispatch	fails under the gate: tracking bead gc-1 of the finished dispatch = "open" after the watchdog pass, want closed: like its TestOrderTrackingSweepWatchdog* siblings, the fixture hands its bare MemStore in as standaloneCityStore, so the watchdog reads it through the gate's work view, which hides order-tracking rows, and closes none
 TestOrderTrackingSweepWatchdogFallsBackToConfiguredRigStore	fails under the gate: city sweep tracking status = open, want closed
 TestOrderTrackingSweepWatchdogFirstPassReleasesAParkedRigTrackingBead	fails under the gate: parked rig tracking status after the watchdog's first pass = "blocked", want closed
+TestOrderTrackingSweepWatchdogInFlightSkipDoesNotSpendCloseBudget	fails under the gate: abandoned tracking bead gc-5 = "open" after the watchdog pass, want closed: like its TestOrderTrackingSweepWatchdog* siblings, the fixture hands its bare MemStore in as standaloneCityStore, so the watchdog reads it through the gate's work view, which hides order-tracking rows, and closes none
 TestOrderTrackingSweepWatchdogReleasesTheSweepOrdersOwnParkedTrackingBead	fails under the gate: parked tracking status after the pass at +10m0s = "deferred", want closed
 TestOrderTrackingSweepWatchdogRetriesAnIncompleteNotClosedPass	fails under the gate: parked rig tracking status after the next pass = "blocked", want closed
 TestOrderTrackingSweepWatchdogSeesBeadsWrittenBehindTheCache	fails under the gate: stale tracking gc-1 (order:nudge-on-route) status = open, want closed
