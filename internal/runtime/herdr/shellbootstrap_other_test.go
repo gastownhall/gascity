@@ -3,6 +3,7 @@
 package herdr
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -177,8 +178,11 @@ func bootstrapProcess(t *testing.T, env map[string]string, program string, args 
 	bootstrapProcessReader(t, env, program, args, strings.NewReader(input))
 }
 
-// The variadic descriptor parameter is the planned S3 scaffold.
-func bootstrapProcessReader(t *testing.T, env map[string]string, program string, args []string, stdin io.Reader, _ ...*os.File) {
+// bootstrapProcessReader runs the fixture process with stdin from stdin. Each
+// extra file becomes the child's descriptor 3, 4, ... in order. The helper owns
+// them: the parent's copies are closed right after Start, on every path, so the
+// child holds the only write end and its exit is observable as EOF.
+func bootstrapProcessReader(t *testing.T, env map[string]string, program string, args []string, stdin io.Reader, extra ...*os.File) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -187,27 +191,81 @@ func bootstrapProcessReader(t *testing.T, env map[string]string, program string,
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 	cmd.Stdin = stdin
-	out, err := cmd.CombinedOutput()
+	cmd.ExtraFiles = extra
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err := cmd.Start()
+	for _, f := range extra {
+		if closeErr := f.Close(); closeErr != nil {
+			t.Errorf("closing parent descriptor %s: %v", f.Name(), closeErr)
+		}
+	}
+	if err == nil {
+		err = cmd.Wait()
+	}
 	if err != nil {
-		t.Fatalf("fixture process %s: %v; output %s", program, err, out)
+		t.Fatalf("fixture process %s: %v; output %s", program, err, out.String())
 	}
 }
 
-// bootstrapTypeLines is the planned S1 scaffold for the delivery contract.
-//
-//nolint:unparam // The accepted RED scaffold returns nil until the builder implements the error contract.
-func bootstrapTypeLines(_ context.Context, w io.Writer, head []string, _ func(context.Context) error, tail []string) error {
-	for _, lines := range [][]string{head, tail} {
-		for _, line := range lines {
-			_, _ = io.WriteString(w, line+"\n")
+// bootstrapTypeLines types head, waits for ready, then types tail, one Write
+// per line. The readiness wait sits between the two halves because a dash that
+// has already buffered the lines after an `exec` loses them; it is skipped when
+// there is no tail to protect. Delivery stops at the first failure.
+func bootstrapTypeLines(ctx context.Context, w io.Writer, head []string, ready func(context.Context) error, tail []string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("typing bootstrap lines: %w", err)
+	}
+	if err := bootstrapWriteLines(w, head); err != nil {
+		return fmt.Errorf("typing head line: %w", err)
+	}
+	if len(tail) == 0 {
+		return nil
+	}
+	if err := ready(ctx); err != nil {
+		return fmt.Errorf("waiting for the exec'd shell: %w", err)
+	}
+	if err := bootstrapWriteLines(w, tail); err != nil {
+		return fmt.Errorf("typing tail line: %w", err)
+	}
+	return nil
+}
+
+func bootstrapWriteLines(w io.Writer, lines []string) error {
+	for _, line := range lines {
+		if _, err := io.WriteString(w, line+"\n"); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// bootstrapAwaitReady is the planned S2 scaffold for the descriptor contract.
-func bootstrapAwaitReady(_ context.Context, _ *os.File) error {
-	return nil
+// bootstrapAwaitReady returns once the exec'd shell has written one byte to
+// ready. It does not wait for EOF: the shell keeps the descriptor open. EOF
+// before a byte means the shell exited without signaling. ctx releases the
+// blocked read through a read deadline, so no timer or poll is involved.
+func bootstrapAwaitReady(ctx context.Context, ready *os.File) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("waiting for readiness byte: %w", err)
+	}
+	stop := context.AfterFunc(ctx, func() {
+		if err := ready.SetReadDeadline(time.Unix(1, 0)); err != nil {
+			_ = ready.Close()
+		}
+	})
+	defer stop()
+	var b [1]byte
+	n, err := ready.Read(b[:])
+	if n == 1 {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("waiting for readiness byte: %w", ctxErr)
+	}
+	if errors.Is(err, io.EOF) {
+		return fmt.Errorf("exec'd shell exited before signaling readiness: %w", err)
+	}
+	return fmt.Errorf("reading readiness byte: %w", err)
 }
 
 type bootstrapLineRecorder struct {
@@ -545,23 +603,41 @@ func TestBootstrapProcessDescriptor(t *testing.T) {
 	})
 }
 
-// bootstrapTypeSlowly types lines into a shell's piped stdin one at a time,
-// like keystrokes on a tty. A dash that has already read the whole script into
-// its buffer loses the lines that follow an `exec`; typing them after a pause
-// lets the exec'd shell read them, as it does on a pane's tty.
-func bootstrapTypeSlowly(t *testing.T, env map[string]string, program string, args, lines []string) {
+// bootstrapTypeAfterExec types head into a shell's piped stdin, waits until the
+// exec'd shell reports readiness on descriptor 3, then types tail, like
+// keystrokes on a tty. A dash that has already read the whole script into its
+// buffer loses the lines that follow an `exec`; the readiness byte (published
+// by the fixture tool just before it execs the shell) replaces a fixed pause.
+func bootstrapTypeAfterExec(t *testing.T, env map[string]string, program string, args, head, tail []string) {
 	t.Helper()
-	reader, writer := io.Pipe()
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.ExecRaceTimeout)
+	readyReader, readyWriter, err := os.Pipe()
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	stdinReader, stdinWriter := io.Pipe()
+	sent := make(chan error, 1)
 	go func() {
-		for _, line := range lines {
-			if _, err := io.WriteString(writer, line+"\n"); err != nil {
-				return
-			}
-			<-time.After(400 * time.Millisecond)
-		}
-		_ = writer.Close()
+		err := bootstrapTypeLines(ctx, stdinWriter, head, func(ctx context.Context) error {
+			return bootstrapAwaitReady(ctx, readyReader)
+		}, tail)
+		_ = stdinWriter.CloseWithError(err)
+		sent <- err
 	}()
-	bootstrapProcessReader(t, env, program, args, reader)
+	defer func() {
+		cancel()
+		_ = stdinReader.Close()
+		if err := <-sent; err != nil {
+			t.Errorf("typing bootstrap lines: %v", err)
+		}
+		if err := readyReader.Close(); err != nil {
+			t.Errorf("closing readiness descriptor: %v", err)
+		}
+	}()
+	env = maps.Clone(env)
+	env["GC_F5_READY_FD"] = "3"
+	bootstrapProcessReader(t, env, program, args, stdinReader, readyWriter)
 }
 
 type bootstrapFixture struct {
@@ -1058,8 +1134,9 @@ func TestAgentLaunchRestoresShell(t *testing.T) {
 		_, state := bootstrapPlacement(t, nil, false, "")
 		pane := bootstrapPaneEnv(t, server, fakeCalls(t, state))
 		output := filepath.Join(f.home, "bare-env")
-		lines := append(bootstrapTypedLines(fakeCalls(t, state)), "/usr/bin/env > "+shellquote.Quote(output), "exit")
-		bootstrapTypeSlowly(t, pane, "/bin/sh", []string{"-i"}, lines)
+		head := bootstrapTypedLines(fakeCalls(t, state))
+		tail := []string{"/usr/bin/env > " + shellquote.Quote(output), "exit"}
+		bootstrapTypeAfterExec(t, pane, "/bin/sh", []string{"-i"}, head, tail)
 		env := bootstrapEnvMap(bootstrapRead(t, output))
 		bootstrapAssertClean(t, env)
 		if env["SHELL"] != f.tool || env["GC_F5_TOOL_SELECTED"] != "yes" {
