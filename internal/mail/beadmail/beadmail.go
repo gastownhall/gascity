@@ -309,9 +309,17 @@ func (p *Provider) SendHandoff(intent mail.HandoffIntent) (mail.Message, bool, e
 // unresolvable, or resolves to a different session (an alias colliding with
 // another session's session_name) would widen delivery to that other mailbox,
 // so the caller's recipient -- typically the unique session ID -- is kept.
+//
+// A recipient that already is the resolved display address has nothing to
+// normalize, so the uniqueness probe (three store reads) is skipped: the
+// answer is the caller's recipient either way.
 func (p *Provider) handoffRecipient(intent mail.HandoffIntent, resolvedFrom, senderSessionID string) string {
-	if resolvedFrom == "" || strings.TrimSpace(intent.To) != strings.TrimSpace(intent.From) {
+	to := strings.TrimSpace(intent.To)
+	if resolvedFrom == "" || to != strings.TrimSpace(intent.From) {
 		return intent.To
+	}
+	if to == resolvedFrom {
+		return resolvedFrom
 	}
 	if !p.addressNamesSession(resolvedFrom, senderSessionID) {
 		return intent.To
