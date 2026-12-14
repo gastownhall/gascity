@@ -1395,8 +1395,9 @@ func (endpointRefusal) Is(target error) bool { return target == errEndpointRefus
 
 func (r endpointRefusal) Unwrap() error { return r.error }
 
-// startServer launches the headless herdr server for this session (detached)
-// and waits for it to accept connections. Idempotent — no-op if already live.
+// startServer launches the headless herdr server for this session, detached
+// from gc as the leader of its own Unix session (serverSysProcAttr), and waits
+// for it to accept connections. Idempotent — no-op if already live.
 // An endpoint the connect refuses fails it at once, launched or not.
 //
 // It refuses a relative socket path before dialing, unlinking or launching
@@ -1435,10 +1436,11 @@ func (c *client) startServer() error {
 	// stranded ephemeral pool spawns in $HOME (unprimed, re-prompted for trust).
 	// Empty cityRoot (city-less construction) leaves cwd inherited, as before.
 	cmd.Dir = c.cityRoot
+	cmd.SysProcAttr = serverSysProcAttr()
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("herdr server start: %w", err)
 	}
-	_ = cmd.Process.Release() // detach; herdr owns the daemon lifetime
+	_ = cmd.Process.Release() // drop gc's handle; herdr owns the server's lifetime
 	for i := 0; i < 40; i++ {
 		alive, err := c.probeServer()
 		if err != nil {
