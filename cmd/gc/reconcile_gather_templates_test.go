@@ -260,7 +260,7 @@ func TestTemplateMemoKeyCoversResolverReads(t *testing.T) {
 		"ID": true, "Template": true, "CommonName": true, "SessionNameMetadata": true, "SessionNameExplicit": true,
 		"AgentName": true, "Alias": true, "SessionOrigin": true, "ManualSessionMetadata": true, "PoolSlot": true,
 		"ConfiguredNamedIdentity": true, "ConfiguredNamedSession": true, "PoolManaged": true, "DependencyOnly": true,
-		"TriggerBeadID": true, "TriggerBeadStoreRef": true, "Pack": true, "Closed": true,
+		"WorkScoped": true, "TriggerBeadID": true, "TriggerBeadStoreRef": true, "Pack": true, "Closed": true,
 	}
 	c.cfg.Agents = append(c.cfg.Agents,
 		config.Agent{Name: "solo", StartCommand: "true", MaxActiveSessions: intPtr(1)},

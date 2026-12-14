@@ -1092,6 +1092,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them (see Fixed). Correct or delete the entry, and check that the overrides
   below it, such as an `enabled = false`, still say what you want.
 
+- **An API agent session on a multi-session agent now ends when its work
+  does.** `POST /v0/city/{cityName}/sessions`, and the legacy
+  `POST /v0/sessions`, with `kind: agent` create a work-scoped session
+  (`work_scoped=true`) on every agent except a single-session one
+  (`max_active_sessions = 1` with no namepool). It keeps
+  `session_origin=ephemeral` instead of turning `manual` on the controller's
+  first tick, so it can claim work routed to its agent (#5009, #6095). The
+  controller keeps it while in_progress work, or ready open work, is assigned
+  to it by session ID, session name or alias, and for five minutes after it
+  last woke. After that the controller drains it, interrupting any turn in
+  progress, then stops and closes it (#6794). Its initial `message` is not
+  work. Before, such a session ran until a client closed it. Like a pool
+  seat, it follows the agent's `mouse_mode` instead of turning tmux mouse mode
+  on, on a provider's implicit agent it gets the worker startup prompt that a
+  provider chat goes without, and, when it has no alias, work assigned to it
+  records its session bead ID as the assignee, not its session name. To keep
+  an agent session after its work is done, pin it
+  (`POST /v0/city/{cityName}/session/{id}/pin` or `gc session pin`): the
+  controller keeps a pinned session, and wakes it when it sleeps, until it is
+  unpinned, then reclaims it as above. Unlike the manual session such a create
+  made before, a work-scoped session, pinned or not, does not keep its
+  conversation through a lost process: after a crash, a dead pane or a host
+  reboot the controller closes it or starts it again in a new conversation.
+  `gc session new` creates a manual agent session instead, and a provider
+  session (`kind: provider`) is a manual chat as before. Sessions an earlier
+  build created were already
+  rewritten to `session_origin=manual` and are not reclaimed: close the idle
+  ones with `gc session close <id>`.
+
 ### Added
 
 - **`gc doctor` reports the city's bd against the supported bd range

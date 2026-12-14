@@ -2039,3 +2039,59 @@ func TestSessionExitFactsInfo(t *testing.T) {
 		t.Errorf("DecideSessionExit(dead recent-woke) = %v, want ExitRapidCrash", got)
 	}
 }
+
+// workScopedAdhocBead is an API-created agent row of a multi-session
+// template: ephemeral origin, the work_scoped marker, an adhoc explicit
+// name, and no pool markers (issue #6794's leaked population).
+func workScopedAdhocBead(marked bool) beads.Bead {
+	meta := map[string]string{
+		"template":       "worker",
+		"session_origin": "ephemeral",
+		"session_name":   "test-city--worker-adhoc-4f0a21b3c9",
+		"agent_name":     "worker-adhoc-4f0a21b3c9",
+		"state":          "active",
+	}
+	if marked {
+		meta["work_scoped"] = "true"
+	}
+	return beads.Bead{
+		ID:       "ga-wscoped",
+		Type:     session.BeadType,
+		Title:    "worker adhoc",
+		Labels:   []string{session.LabelSession, "template:worker"},
+		Metadata: meta,
+	}
+}
+
+// TestWorkScopedMarkerKeepsRowNonManual kills the #6794 reclassification: a
+// marked adhoc row of a multi-session template is NOT legacy-manual, while
+// the same shape unmarked (a pre-backfill row) still is, on both the bead
+// and the Info form.
+func TestWorkScopedMarkerKeepsRowNonManual(t *testing.T) {
+	agent := &config.Agent{Name: "worker", StartCommand: "true", MaxActiveSessions: intPtr(3)}
+	for _, tc := range []struct {
+		name   string
+		marked bool
+		want   bool
+	}{
+		{name: "marked row is not legacy-manual", marked: true, want: false},
+		{name: "unmarked pre-backfill row stays legacy-manual", marked: false, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := workScopedAdhocBead(tc.marked)
+			if got := isLegacyManualSessionBeadForAgent(b, agent); got != tc.want {
+				t.Fatalf("isLegacyManualSessionBeadForAgent = %v, want %v", got, tc.want)
+			}
+			info := sessionInfoFromBead(b)
+			if got := isLegacyManualSessionInfoForAgent(info, agent); got != tc.want {
+				t.Fatalf("isLegacyManualSessionInfoForAgent = %v, want %v", got, tc.want)
+			}
+			if got := isManualSessionBeadForAgent(b, agent); got != tc.want {
+				t.Fatalf("isManualSessionBeadForAgent = %v, want %v", got, tc.want)
+			}
+			if got := isManualSessionInfoForAgent(info, agent); got != tc.want {
+				t.Fatalf("isManualSessionInfoForAgent = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

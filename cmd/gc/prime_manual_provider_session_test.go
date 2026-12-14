@@ -333,3 +333,89 @@ func TestBuildDesiredState_ClientProviderChatResumedForRoutedWorkLaunchesWithout
 		})
 	}
 }
+
+// workScopedAdhocInfo is an API-created adhoc session row of a multi-session
+// configured agent (issue #6794): ephemeral origin, the work_scoped marker, its
+// own generated identity, no pool markers.
+func workScopedAdhocInfo(marked bool) session.Info {
+	info := session.Info{
+		ID: "gc-adhoc", Template: "worker", AgentName: "worker-adhoc-4f0a21b3c9",
+		SessionNameMetadata: "gastown--worker-adhoc-4f0a21b3c9",
+		Alias:               "worker-adhoc-4f0a21b3c9",
+		SessionOrigin:       "ephemeral",
+	}
+	if marked {
+		info.WorkScoped = true
+	}
+	return info
+}
+
+// workScopedCity loads a city with one multi-session configured agent and the
+// build params the controller resolves session templates under.
+func workScopedCity(t *testing.T) (*config.City, *agentBuildParams) {
+	t.Helper()
+	cityDir := writePrimeCity(t, implicitProviderCityTOML+`
+[[agent]]
+name = "worker"
+provider = "claude"
+max_active_sessions = 3
+`, map[string]string{})
+	cfg, err := loadCityConfig(cityDir, io.Discard)
+	if err != nil {
+		t.Fatalf("loadCityConfig: %v", err)
+	}
+	return cfg, newAgentBuildParams("gastown", cityDir, cfg, runtime.NewFake(), testBeaconTime, nil, io.Discard)
+}
+
+// TestResolveDiscoveredSessionTemplate_WorkScopedRowKeepsOwnIdentity pins the
+// identity half of issue #6794's fix: a marked row resolves the discovered
+// template under its OWN persisted identity — the same alias, instance name
+// and work dir the same row would resolve under as a manual session — while
+// staying non-manual (ephemeral origin, no manual keep). At base the
+// non-manual path canonicalizes the row onto the template's base identity
+// and clears its alias, so a marked row drifts onto the base agent's
+// identity every tick.
+func TestResolveDiscoveredSessionTemplate_WorkScopedRowKeepsOwnIdentity(t *testing.T) {
+	cfg, bp := workScopedCity(t)
+	agent := findAgentByTemplate(cfg, "worker")
+	if agent == nil || !agent.SupportsMultipleSessions() {
+		t.Fatalf("worker agent = %+v, want a multi-session configured agent", agent)
+	}
+
+	got, err := resolveDiscoveredSessionTemplate(bp, cfg, agent, workScopedAdhocInfo(true))
+	if err != nil {
+		t.Fatalf("resolveDiscoveredSessionTemplate(marked): %v", err)
+	}
+	if got.ManualSession {
+		t.Fatalf("a work-scoped row resolved as manual; it must keep origin ephemeral (got %+v)", got)
+	}
+	if templateParamsSessionOrigin(got) != "ephemeral" {
+		t.Fatalf("marked row origin = %q, want ephemeral", templateParamsSessionOrigin(got))
+	}
+
+	// Oracle: the same row classified manual keeps its own identity, and a
+	// work-scoped row must resolve to exactly that identity.
+	manualInfo := workScopedAdhocInfo(false)
+	manualInfo.SessionOrigin = "manual"
+	want, err := resolveDiscoveredSessionTemplate(bp, cfg, agent, manualInfo)
+	if err != nil {
+		t.Fatalf("resolveDiscoveredSessionTemplate(manual oracle): %v", err)
+	}
+	for _, field := range []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"Alias", got.Alias, want.Alias},
+		{"InstanceName", got.InstanceName, want.InstanceName},
+		{"WorkDir", got.WorkDir, want.WorkDir},
+		{"SessionName", got.SessionName, want.SessionName},
+	} {
+		if field.got != field.want {
+			t.Errorf("marked row %s = %q, want its own identity %q (the manual resolution of the same row)", field.name, field.got, field.want)
+		}
+	}
+	if got.Alias == "" {
+		t.Errorf("marked row lost its alias; its own adhoc identity must survive controller sync")
+	}
+}

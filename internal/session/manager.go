@@ -147,7 +147,10 @@ type Info struct {
 	PoolSlot                string // pool_slot (raw; pool helpers parse it)
 	PoolManaged             bool   // pool_managed == "true"
 	SessionOrigin           string // session_origin (raw; resolved origin is a method)
-	DependencyOnly          bool   // dependency_only == "true"
+	// WorkScoped is work_scoped == "true": a create-time marker of a row made
+	// to do routed work (WorkScopedCreateMetadata), never backfilled.
+	WorkScoped     bool // work_scoped == "true"
+	DependencyOnly bool // dependency_only == "true"
 	// DependencyOnlyMetadata is the RAW dependency_only metadata, verbatim and
 	// UNTRIMMED. The pin-awake wake-reason display path (cmd/gc) compares it
 	// exactly (== "true") WITHOUT trimming, a distinction the trimmed

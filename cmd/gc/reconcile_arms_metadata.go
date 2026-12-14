@@ -129,7 +129,9 @@ func desiredRowIdentity(cfg *config.City, tp TemplateParams, info session.Info, 
 		id.Meta["template"] = qualified
 	}
 	set(id.Meta, "session_origin", origin, info.SessionOrigin)
-	if managedPool && !info.PoolManaged {
+	// A work-scoped row is ephemeral but never a pool seat: it keeps no
+	// pool_managed stamp, which would make it count against the pool.
+	if managedPool && !info.PoolManaged && !info.WorkScoped {
 		id.Meta[poolManagedMetadataKey] = boolMetadata(true)
 	}
 	if named {
@@ -149,7 +151,9 @@ func desiredRowIdentity(cfg *config.City, tp TemplateParams, info session.Info, 
 	case id.ManagedPool:
 		id.Owner = alias
 	}
-	if info.PoolSlot == "" {
+	// A work-scoped row keeps no slot either: a client alias with a numeric
+	// suffix (worker-7) is not a pool seat (legacy's sync skips it alike).
+	if info.PoolSlot == "" && !info.WorkScoped {
 		slotKeys := id.Meta
 		if id.AliasWork && id.ManagedPool {
 			slotKeys = id.Guarded

@@ -169,7 +169,7 @@ func (s *Server) acceptSessionCreate(ctx context.Context, input *SessionCreateIn
 		return nil, apierr.Internal.Msg(err.Error())
 	}
 	extraMeta := sessionTemplateOverridesMetadata(body.Options, body.Message)
-	extraMeta = agentSessionCreateMetadata(extraMeta, workDirQualifiedName)
+	extraMeta = agentSessionCreateMetadata(extraMeta, workDirQualifiedName, &agentCfg)
 	// The client's keys land with the create, before the controller can see
 	// the row.
 	extraMeta = withClientMetadata(extraMeta, body.Metadata)

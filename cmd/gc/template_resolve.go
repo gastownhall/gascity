@@ -136,6 +136,11 @@ type TemplateParams struct {
 	// (for example via `gc session new`). These sessions stay desired without
 	// inflating poolDesired for config-managed slots.
 	ManualSession bool
+	// WorkScoped marks the entry of a discovered work-scoped row
+	// (session.WorkScopedMetadataKey). Like a manual entry it retains that
+	// row and is never a create request: syncSessionBeads creates no row for
+	// it when its fresh read finds the row closed.
+	WorkScoped bool
 	// PoolSlot is the 1-based slot number within the pool. Set during
 	// buildDesiredState for pool instances so syncSessionBeads can stamp
 	// pool_slot metadata without reverse-engineering the slot from the name

@@ -64,6 +64,7 @@ func infoFromPersistedBeadFrozen(b beads.Bead) Info {
 		PoolSlot:                b.Metadata["pool_slot"],
 		PoolManaged:             strings.TrimSpace(b.Metadata["pool_managed"]) == "true",
 		SessionOrigin:           b.Metadata["session_origin"],
+		WorkScoped:              strings.TrimSpace(b.Metadata[WorkScopedMetadataKey]) == "true",
 		DependencyOnly:          strings.TrimSpace(b.Metadata["dependency_only"]) == "true",
 		DependencyOnlyMetadata:  b.Metadata["dependency_only"],
 		ManualSession:           strings.TrimSpace(b.Metadata["manual_session"]) == "true",
@@ -319,7 +320,7 @@ func TestInfoCodecFieldsDisjoint(t *testing.T) {
 	// the disjointness assertion — the exact invariant this test exists to prove.
 	sentinelFor := func(key string) string {
 		switch key {
-		case NamedSessionMetadataKey, "pool_managed", "dependency_only",
+		case NamedSessionMetadataKey, "pool_managed", WorkScopedMetadataKey, "dependency_only",
 			"manual_session", "session_drainable", "pending_create_claim":
 			return "true"
 		case MetadataLastNudgeDeliveredAt:

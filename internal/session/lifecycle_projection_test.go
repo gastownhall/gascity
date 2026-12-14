@@ -1113,6 +1113,10 @@ func TestPreserveConversationOnRuntimeLoss(t *testing.T) {
 		{"manual never started", Info{SessionOrigin: "manual", SessionKey: "allocated"}, false},
 		{"manual missing key", Info{SessionOrigin: "manual", StartedConfigHash: "config"}, false},
 		{"pool started", Info{SessionOrigin: "pool", SessionKey: "native", StartedConfigHash: "config"}, false},
+		// A pin keeps a work-scoped session awake, not its conversation
+		// (SESSION-RECON-025).
+		{"work-scoped started", Info{SessionOrigin: "ephemeral", WorkScoped: true, SessionKey: "native", StartedConfigHash: "config"}, false},
+		{"pinned work-scoped started", Info{SessionOrigin: "ephemeral", WorkScoped: true, PinAwake: "true", SessionKey: "native", StartedConfigHash: "config"}, false},
 		{"named always", Info{ConfiguredNamedSession: true, ConfiguredNamedMode: "always"}, true},
 		{"named on demand", Info{ConfiguredNamedSession: true, ConfiguredNamedMode: "on-demand", SessionKey: "native", StartedConfigHash: "config"}, false},
 	}
@@ -1120,6 +1124,9 @@ func TestPreserveConversationOnRuntimeLoss(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := PreserveConversationOnRuntimeLoss(tt.info); got != tt.want {
 				t.Fatalf("preserve = %v, want %v", got, tt.want)
+			}
+			if tt.info.WorkScoped && HasStartedManualConversation(tt.info) {
+				t.Fatalf("a work-scoped row reads as a committed manual conversation")
 			}
 		})
 	}

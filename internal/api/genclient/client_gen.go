@@ -5530,10 +5530,10 @@ type SessionCreateBody struct {
 	// Async Create session asynchronously (agent only).
 	Async *bool `json:"async,omitempty"`
 
-	// Kind Session target kind: agent or provider.
+	// Kind Session target kind: agent or provider. A provider session is a manual chat that runs until a client closes it. An agent session is work-scoped on every agent except a single-session one (max_active_sessions = 1 with no namepool): the controller reclaims it once it holds no work, unless it is pinned (see the operation description).
 	Kind *string `json:"kind,omitempty"`
 
-	// Message Initial message to send to the session.
+	// Message Initial message to send to the session. It is not work: it does not keep a work-scoped agent session from being reclaimed.
 	Message *string `json:"message,omitempty"`
 
 	// Metadata External client metadata: real_world_app_* keys only (any other key is refused with 422). The generic bead API never writes a session row.
