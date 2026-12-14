@@ -222,10 +222,10 @@ func detachedOrphanRoutesForLeg(store, routeStore beads.Store, ownSessions bool)
 // anything was pushed. The predicate cannot tell finished work from a
 // claim that went nowhere, so it must not treat the residue as a reason to
 // re-route. What it does honor is a park: a bd status other than open (as far as
-// the caller's read can see one: Live.Get folds it into open), and a dispatch
-// hold label (hold:mayor, hold:external; beadmeta.HasDispatchHold). A park
-// recorded only in a note is not honored. The predicate is a pure function
-// of one bead's fields.
+// the caller's read can see one: Live.Get folds it into open), and a
+// serve-exclusion label — a dispatch hold (hold:mayor, hold:external) or a
+// decision label (beadmeta.HasServeExcludeLabel). A park recorded only in a note
+// is not honored. The predicate is a pure function of one bead's fields.
 //
 // This sweep's novel domain is exactly work that carries *no* self-declared
 // route: a bead that still has gc.run_target is recovered earlier in the same
@@ -239,11 +239,12 @@ func isDetachedHandoffOrphanCandidate(b beads.Bead) bool {
 	if strings.TrimSpace(b.Assignee) != "" {
 		return false // still assigned — releaseOrphanedPoolAssignments covers this path
 	}
-	if beadmeta.HasDispatchHold(b.Labels) {
+	if beadmeta.HasServeExcludeLabel(b.Labels) {
 		// Parked, not detached: whoever parked it cleared the route because the
 		// next actor is not the pool that worked it. Restoring a route decides
-		// what to DO with the bead, which a hold answers (DispatchHoldLabels);
-		// once the hold lifts the bead is a candidate again.
+		// what to DO with the bead, which a dispatch hold or a decision label
+		// answers (beadmeta.ServeExcludeLabels); once the park lifts the bead is
+		// a candidate again.
 		return false
 	}
 	if strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey]) != "" {

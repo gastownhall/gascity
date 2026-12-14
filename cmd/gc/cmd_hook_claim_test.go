@@ -518,7 +518,7 @@ func TestDoHookClaimSkipsBudgetDeferredStaleAssigneeCandidate(t *testing.T) {
 //
 // The case and padded variants pin the trimmed, case-insensitive comparison
 // that keeps this seam agreeing with the hook-serve filter
-// (isHeldHookCandidate); the lookalike sibling pins the other direction —
+// (isNonWorkHookCandidate); the lookalike sibling pins the other direction —
 // hold-ish labels that are not a canonical value are ordinary work and must
 // still be pre-assigned.
 func TestPreassignHookContinuationGroupSkipsHeldSiblings(t *testing.T) {

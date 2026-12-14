@@ -162,20 +162,38 @@ func bdReadyIncludeEphemeralArg(includeEphemeralReady bool) string {
 // labelMatchCondsJQ renders the jq boolean expression that tests whether the
 // label currently in scope (`.`) is one of labels, e.g.
 // `. == "hold:mayor" or . == "human"`.
+//
+// The decision label is matched with its `needs-decision:<question>` prefix too,
+// case-insensitively, mirroring beadmeta.HasDecisionLabel: jq filters can
+// express the prefix the bd-side --exclude-label flag cannot, so the jq tiers
+// refuse exactly what the hook's serve filter refuses. The bd-flag tiers get the
+// same guarantee from excludeDecisionLabelFilterScript, which re-applies this
+// comparison after their read.
 func labelMatchCondsJQ(labels []string) string {
 	conds := make([]string, len(labels))
 	for i, label := range labels {
+		if label == beadmeta.DecisionLabel {
+			conds[i] = decisionLabelMatchJQ
+			continue
+		}
 		conds[i] = `. == "` + label + `"`
 	}
 	return strings.Join(conds, " or ")
 }
 
-// holdLabelMatchCondsJQ is labelMatchCondsJQ over the
-// beadmeta.DispatchHoldLabels values, e.g.
-// `. == "hold:mayor" or . == "hold:external"`. Shared by every jq-based hold
-// filter so the label set is spelled exactly once.
-func holdLabelMatchCondsJQ() string {
-	return labelMatchCondsJQ(beadmeta.DispatchHoldLabels)
+// decisionLabelMatchJQ tests the label in scope (`.`) for beadmeta.DecisionLabel:
+// the bare value or the `needs-decision:` prefix, trimmed and case-folded with
+// ascii_downcase, like beadmeta.HasDecisionLabel.
+const decisionLabelMatchJQ = `((. | tostring | gsub("^\\s+|\\s+$"; "") | ascii_downcase) == "` + beadmeta.DecisionLabel + `"` +
+	` or ((. | tostring | gsub("^\\s+|\\s+$"; "") | ascii_downcase) | startswith("` + beadmeta.DecisionLabel + `:")))`
+
+// serveExcludeLabelMatchCondsJQ is labelMatchCondsJQ over the
+// beadmeta.ServeExcludeLabels values, e.g.
+// `. == "hold:mayor" or . == "hold:external" or . == "needs-decision"`.
+// Shared by every jq-based serve filter so the label set is spelled exactly
+// once.
+func serveExcludeLabelMatchCondsJQ() string {
+	return labelMatchCondsJQ(beadmeta.ServeExcludeLabels)
 }
 
 // excludeLabelsJQClause returns a jq select(...) clause dropping beads that
@@ -187,13 +205,14 @@ func excludeLabelsJQClause(labels []string) string {
 	return ` | select(([ (.labels // [])[] | select(` + labelMatchCondsJQ(labels) + `) ] | length) == 0)`
 }
 
-// excludeHoldLabelsJQClause is excludeLabelsJQClause over the
-// beadmeta.DispatchHoldLabels values alone, for the assignee-scoped probes (the
-// in_progress ones and the bd-1.0.4 assigned-ready wisp probe): they must drop
-// a held bead and nothing else, so they never take the pool-demand serve rules'
-// wider label set.
-func excludeHoldLabelsJQClause() string {
-	return excludeLabelsJQClause(beadmeta.DispatchHoldLabels)
+// excludeServeLabelsJQClause is excludeLabelsJQClause over the
+// beadmeta.ServeExcludeLabels values (the dispatch holds and the decision
+// label), for the assignee-scoped serve probes (the in_progress ones and the
+// bd-1.0.4 assigned-ready wisp probe): they drop a bead the hook's serve filter
+// refuses, so it can neither be served nor shadow an unservable row behind it.
+// They never take the pool-demand serve rules' wider label set (human).
+func excludeServeLabelsJQClause() string {
+	return excludeLabelsJQClause(beadmeta.ServeExcludeLabels)
 }
 
 // mailMessageBeadType is the issue_type every mail bead carries
@@ -212,15 +231,15 @@ func excludeMailMessagesJQClause() string {
 	return ` | select(((.issue_type // .type // "") | tostring | gsub("^\\s+|\\s+$"; "") | ascii_downcase) != "` + mailMessageBeadType + `")`
 }
 
-// heldLabelCountJQ counts how many beadmeta.DispatchHoldLabels values the FIRST
-// row of a work-query result carries. The in_progress serve gate reads it off
-// the candidate row it already holds, so the hold check costs no extra bd call.
-// `.[0].labels // []` absorbs both an absent row and bd's null-valued labels
-// field; a non-JSON payload makes jq fail and the gate falls back to 0, which is
-// the fail-open behavior TestInProgressTierServesUnparseableHeldCandidateFailOpen
-// pins.
-func heldLabelCountJQ() string {
-	return `[ (.[0].labels // [])[] | select(` + holdLabelMatchCondsJQ() + `) ] | length`
+// serveExcludedLabelCountJQ counts how many beadmeta.ServeExcludeLabels values
+// the FIRST row of a work-query result carries. The in_progress serve gate reads
+// it off the candidate row it already holds, so the serve check costs no extra
+// bd call. `.[0].labels // []` absorbs both an absent row and bd's null-valued
+// labels field; a non-JSON payload makes jq fail and the gate falls back to 0,
+// which is the fail-open behavior
+// TestInProgressTierServesUnparseableHeldCandidateFailOpen pins.
+func serveExcludedLabelCountJQ() string {
+	return `[ (.[0].labels // [])[] | select(` + serveExcludeLabelMatchCondsJQ() + `) ] | length`
 }
 
 // openBlockerCountJQ counts the blockers in a blocked_by array that are not
@@ -276,6 +295,30 @@ func excludeClaimantsFilterScript(shellVar string) string {
 		`fi; `
 }
 
+// excludeDecisionLabelFilterScript drops, in place, the rows of the JSON array
+// in shellVar that carry a decision label (beadmeta.DecisionLabel) in a spelling
+// the bd-side --exclude-label flag cannot express: the `needs-decision:<question>`
+// prefix form and a case variant. The generated flags already exclude the bare
+// value, so this is the post-read half of the same serve exclusion for the bd
+// readers (the jq tiers get it from labelMatchCondsJQ).
+//
+// It runs right after a tier's read and BEFORE the tier serves or exits, so a
+// decision-parked head falls through to the work behind it instead of being
+// served, refused by `gc hook --claim`, and served again on the next tick. Like
+// excludeClaimantsFilterScript it rewrites the variable only when a row was
+// dropped (an unaffected payload stays byte-identical) and leaves an unparseable
+// payload alone: fail-open, and the hook's decode still decides. An empty read
+// costs no jq process.
+func excludeDecisionLabelFilterScript(shellVar string) string {
+	pred := `any((.labels // [])[]; ` + decisionLabelMatchJQ + `)`
+	filter := `if type == "array" and any(.[]; ` + pred + `) then [.[] | select((` + pred + `) | not)] else empty end`
+	v := `"$` + shellVar + `"`
+	return `if [ -n ` + v + ` ] && [ ` + v + ` != "[]" ]; then ` +
+		`gc_undecided=$(printf "%s" ` + v + ` | jq -c ` + shellquote.Quote(filter) + ` 2>/dev/null); ` +
+		`[ -n "$gc_undecided" ] && ` + shellVar + `="$gc_undecided"; ` +
+		`fi; `
+}
+
 // PoolDemandServeRules names, in Go, exactly what the generated Tier-3
 // pool-demand query will and will not serve a worker for a template.
 //
@@ -296,8 +339,9 @@ type PoolDemandServeRules struct {
 	// ExcludeTypes mirrors --exclude-type: issue types the tier never serves.
 	ExcludeTypes []string
 	// ExcludeLabels mirrors the repeated --exclude-label flags: the dispatch
-	// holds, and bd's native human label, that a worker is deliberately
-	// forbidden to claim through.
+	// holds (beadmeta.DispatchHoldLabels), the decision label
+	// (beadmeta.DecisionLabel), and bd's native human label, that a worker is
+	// deliberately forbidden to claim through.
 	ExcludeLabels []string
 }
 
@@ -308,7 +352,7 @@ func PoolDemandServeRulesForQuery() PoolDemandServeRules {
 	return PoolDemandServeRules{
 		RequireUnassigned: true,
 		ExcludeTypes:      []string{"epic"},
-		ExcludeLabels:     append(append([]string(nil), beadmeta.DispatchHoldLabels...), beadmeta.HumanLabel),
+		ExcludeLabels:     append(append([]string(nil), beadmeta.ServeExcludeLabels...), beadmeta.HumanLabel),
 	}
 }
 
@@ -524,17 +568,20 @@ func poolDemandFirstRowFunctionScript(topo QueryTopology) string {
 		`r=$(` + routedReadyTierCommand(topo) + `)` + workQueryReadFailure(reader) + `; ` +
 		`gc_routed_window="$r"; ` +
 		excludeClaimantsFilterScript("r") +
+		excludeDecisionLabelFilterScript("r") +
 		// A full window that filtered to nothing may still have allowed work
 		// past it, so re-read the queue unbounded. Only this case pays for it.
 		`if [ "$r" = "[]" ] && [ "$gc_routed_window" != "[]" ] && ` +
 		`[ "$(printf "%s" "$gc_routed_window" | jq length 2>/dev/null)" = "` + strconv.Itoa(RoutedReadyClaimWindow) + `" ]; then ` +
 		`r=$(` + bdReadyPoolDemandShell("--limit=0", topo) + `)` + workQueryReadFailure(reader) + `; ` +
 		excludeClaimantsFilterScript("r") +
+		excludeDecisionLabelFilterScript("r") +
 		`fi; ` +
 		preferExecutablePoolDemandScript() +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit=20", topo) + `)` + workQueryReadFailure(reader) + `; ` +
 		excludeClaimantsFilterScript("legacy_candidates") +
+		excludeDecisionLabelFilterScript("legacy_candidates") +
 		`r=$(printf "%s" "$legacy_candidates" | ` + poolDemandMigrationFilterJQ(1) + ` 2>/dev/null); ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		legacyEphemeralPoolDemandFromSnapshotShell("legacy_ephemeral_candidates", 20, topo) +
@@ -732,9 +779,10 @@ func standardAssignedInProgressWorkQueryScriptDeferringGraphAnchor(topo QueryTop
 // the accumulation this tier exists to stop. A single-store `bd list` answers
 // for one store, and `gc hook` runs it once per store, so there one store's
 // blocked row never costs another store its read. The federated form reads the
-// candidates window instead, with the dispatch holds excluded and the answer
-// ended at its first unblocked row (`gc ready --until-unblocked`), and keeps
-// its first servable row (servableInProgressRowsScript).
+// candidates window instead, with the dispatch holds and the decision label
+// excluded and the answer ended at its first unblocked row
+// (`gc ready --until-unblocked`), and keeps its first servable row
+// (servableInProgressRowsScript).
 //
 // The cut keeps the window from widening the read's failure. The reader fails a
 // read whose rows' blockers it cannot resolve, so a window read whole failed on
@@ -745,7 +793,7 @@ func standardAssignedInProgressWorkQueryScriptDeferringGraphAnchor(topo QueryTop
 // fails the query, as the one-row read did.
 func assignedInProgressTierCommand(shellVar string, topo QueryTopology) string {
 	if topo.FederatedReady {
-		return assignedInProgressRead(shellVar, topo, excludeLabelArgs(beadmeta.DispatchHoldLabels)+" --until-unblocked", inProgressCandidatesLimit) +
+		return assignedInProgressRead(shellVar, topo, excludeLabelArgs(beadmeta.ServeExcludeLabels)+" --until-unblocked", inProgressCandidatesLimit) +
 			servableInProgressRowsScript(1)
 	}
 	return assignedInProgressRead(shellVar, topo, "", 1)
@@ -778,10 +826,10 @@ const inProgressCandidatesLimit = 20
 // It reads each row the way the gate reads a federated row: the carried
 // blocked_by, where an open blocker skips the row (the reader attaches the field
 // to every row with a blocking edge, so a row without it has none), and the
-// dispatch hold labels. On the tier's own read the reader has already excluded
-// the holds and ended the answer at its first unblocked row, so the row kept is
-// that one; on the candidates read behind a graph anchor every servable row is
-// kept. It runs before the gate, not instead of it: the row it keeps still goes
+// serve-exclusion labels (beadmeta.ServeExcludeLabels). On the tier's own read
+// the reader has already excluded them and ended the answer at its first
+// unblocked row, so the row kept is that one; on the candidates read behind a
+// graph anchor every servable row is kept. It runs before the gate, not instead of it: the row it keeps still goes
 // through inProgressBlockedByEnrichmentScript, which falls back to `bd show`
 // for a row that carries no blocked_by.
 //
@@ -795,7 +843,7 @@ const inProgressCandidatesLimit = 20
 // row becomes "[]", so the tier falls through to the ready tiers, as it did when
 // its one row was blocked.
 func servableInProgressRowsScript(limit int) string {
-	filter := `[.[] | select(((.blocked_by // []) | ` + openBlockerCountJQ + `) == 0)` + excludeHoldLabelsJQClause() + excludeMailMessagesJQClause() + `]`
+	filter := `[.[] | select(((.blocked_by // []) | ` + openBlockerCountJQ + `) == 0)` + excludeServeLabelsJQClause() + excludeMailMessagesJQClause() + `]`
 	if limit > 0 {
 		filter += ` | .[:` + strconv.Itoa(limit) + `]`
 	}
@@ -860,13 +908,13 @@ func standardAssignedInProgressWorkQueryScript(topo QueryTopology) string {
 // any non-closed blocker counts.
 //
 // When checkHold is true, the same serve gate also skips a candidate parked
-// on a canonical dispatch hold (beadmeta.DispatchHoldLabels), read off the
-// candidate row this tier already holds — no extra bd call (gas-kg6). A held
-// bead has no blocking dependency, so the blocked_by gate alone let it
+// on a dispatch hold or a decision label (beadmeta.ServeExcludeLabels), read
+// off the candidate row this tier already holds — no extra bd call (gas-kg6).
+// Such a bead has no blocking dependency, so the blocked_by gate alone let it
 // through and the tier re-served it on every tick; because the tier
 // short-circuits with `exit 0`, that also starved the ready tiers below it,
 // and a worker that correctly parked its bead could never reach its own
-// ready queue. The hold dimension is the same defect class as the dependency
+// ready queue. The label dimension is the same defect class as the dependency
 // dimension above, so it shares the same fall-through.
 //
 // Scope (ga-5736js): the hold check is the WORK-SERVING decision only, and it
@@ -965,7 +1013,7 @@ func inProgressBlockedByEnrichmentScriptWithServeAction(federated bool, checkHol
 	holdCheck := ""
 	holdCond := ""
 	if checkHold {
-		holdCheck = `nheld=$(printf "%s" "` + v + `" | jq -r ` + shellquote.Quote(heldLabelCountJQ()) + ` 2>/dev/null); ` +
+		holdCheck = `nheld=$(printf "%s" "` + v + `" | jq -r ` + shellquote.Quote(serveExcludedLabelCountJQ()) + ` 2>/dev/null); ` +
 			`[ -z "$nheld" ] && nheld=0; `
 		holdCond = ` && [ "$nheld" = "0" ]`
 	}
@@ -990,20 +1038,26 @@ func inProgressBlockedByEnrichmentScriptWithServeAction(federated bool, checkHol
 // pre-assigned tier, and the tier a graph step assigned to this worker arrives
 // on. It is one of the four ready reads the federation swap covers.
 //
-// The read excludes beadmeta.DispatchHoldLabels (never the human label) before
-// its --limit=1. Its callers serve the first row and exit the query, so a held
-// row it returned would be stripped by the hook's held-candidate filter and
-// starve every tier below (#8010); filtering ahead of the limit also keeps a
-// held head from hiding an unheld assignment for the same identity. On bd-1.0.4
+// The read excludes beadmeta.ServeExcludeLabels (the dispatch holds and the
+// decision label, never the human label) before its --limit=1. Its callers
+// serve the first row and exit the query, so a held or decision-parked row it
+// returned would be stripped by the hook's held-candidate filter and starve
+// every tier below (#8010); filtering ahead of the limit also keeps such a head
+// from hiding an unheld assignment for the same identity. On bd-1.0.4
 // the wisp probe behind it (ephemeralAssignedReadyProbeScript) filters the same
 // way.
 func assignedReadyTierCommand(shellVar string, topo QueryTopology) string {
 	reader := readyReaderCommand(topo.FederatedReady)
 	return `r=$(` + reader + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) +
-		` --assignee="$` + shellVar + `"` + excludeLabelArgs(beadmeta.DispatchHoldLabels) +
+		` --assignee="$` + shellVar + `"` + excludeLabelArgs(beadmeta.ServeExcludeLabels) +
 		` --json --limit=1)` +
 		workQueryReadFailure(reader) + `; ` +
-		excludeClaimantsFilterScript("r")
+		excludeClaimantsFilterScript("r") +
+		// The bd flag excludes the bare decision label; this drops the
+		// `needs-decision:<question>` spellings it cannot express, so such a
+		// head falls through to the tiers below instead of being served and
+		// refused by the hook (#8010).
+		excludeDecisionLabelFilterScript("r")
 }
 
 func standardAssignedReadyWorkQueryScript(topo QueryTopology) string {
@@ -1068,8 +1122,8 @@ func legacyControlAssignedReadyWorkQueryScript(topo QueryTopology) string {
 
 // ephemeralAssignedInProgressProbeScript is the ephemeral-store sibling of the
 // `bd list --status in_progress` crash-recovery query, in the same tier-1 slot.
-// It excludes candidates parked on a canonical dispatch hold
-// (beadmeta.DispatchHoldLabels) inside its own jq selection, the equivalent
+// It excludes candidates parked on a dispatch hold or a decision label
+// (beadmeta.ServeExcludeLabels) inside its own jq selection, the equivalent
 // fall-through to the bd-list tier's nheld serve gate (gas-kg6, #5114 review):
 // without it a held ephemeral bead exited the script as the sole candidate, the
 // Go-side filter then stripped it, and the hook reported no_work while ready
@@ -1089,7 +1143,7 @@ func legacyControlAssignedReadyWorkQueryScript(topo QueryTopology) string {
 // re-served on every hook tick (ga-qjozkw).
 func ephemeralAssignedInProgressProbeScript(shellVar string, topo QueryTopology) string {
 	_ = topo
-	filter := `[.[] | select((.assignee // "") == $id)` + excludeHoldLabelsJQClause() + excludeMailMessagesJQClause() + excludeClaimantsJQClause() + `] | .[:1]`
+	filter := `[.[] | select((.assignee // "") == $id)` + excludeServeLabelsJQClause() + excludeMailMessagesJQClause() + excludeClaimantsJQClause() + `] | .[:1]`
 	// federated=false: this row comes from `bd query`, which never carries a
 	// resolved blocked_by, so the carried-lookup branch would only ever fall
 	// through to bd show — skip straight to it. checkHold=false: the filter
@@ -1107,7 +1161,7 @@ func ephemeralAssignedInProgressProbeScript(shellVar string, topo QueryTopology)
 
 func ephemeralAssignedInProgressProbeScriptDeferringGraphAnchor(shellVar string, topo QueryTopology) string {
 	_ = topo
-	baseFilter := `[.[] | select((.assignee // "") == $id)` + excludeHoldLabelsJQClause() + excludeMailMessagesJQClause() + excludeClaimantsJQClause() + `]`
+	baseFilter := `[.[] | select((.assignee // "") == $id)` + excludeServeLabelsJQClause() + excludeMailMessagesJQClause() + excludeClaimantsJQClause() + `]`
 	return ephemeralStatusSnapshotShell("gc_open_ephemeral_in_progress", "in_progress") +
 		`r=$(printf "%s" "$gc_open_ephemeral_in_progress" | jq --arg id "$` + shellVar + `" ` + shellquote.Quote(baseFilter+` | .[:1]`) + ` 2>/dev/null); ` +
 		`if [ -n "$r" ] && [ "$r" != "[]" ]; then ` +
@@ -1131,11 +1185,11 @@ func ephemeralAssignedInProgressProbeScriptDeferringGraphAnchor(shellVar string,
 //
 // It is the wisp half of the assigned-ready tier: like assignedReadyTierCommand
 // ahead of it, it serves its first row and exits the query. So it drops
-// beadmeta.DispatchHoldLabels (never the human label) inside its jq selection,
-// before the `.[:1]` cut. A held wisp it served would be stripped by the hook's
-// held-candidate filter and starve every tier below it (#8010), and filtering
-// ahead of the cut keeps a held wisp from hiding an unheld one assigned to the
-// same identity.
+// beadmeta.ServeExcludeLabels (never the human label) inside its jq selection,
+// before the `.[:1]` cut. A held or decision-parked wisp it served would be
+// stripped by the hook's held-candidate filter and starve every tier below it
+// (#8010), and filtering ahead of the cut keeps it from hiding an unheld one
+// assigned to the same identity.
 //
 // It tries the fast dependency_count == 0 candidate first, then falls back to
 // a dependency_count > 0 candidate enriched via a real bd show --json call,
@@ -1145,7 +1199,7 @@ func ephemeralAssignedReadyProbeScript(shellVar string, topo QueryTopology) stri
 	if topo.includeEphemeralReady() {
 		return ""
 	}
-	selector := `select((.assignee // "") == $id)` + excludeHoldLabelsJQClause() + excludeClaimantsJQClause()
+	selector := `select((.assignee // "") == $id)` + excludeServeLabelsJQClause() + excludeClaimantsJQClause()
 	fastFilter := legacyEphemeralReadyFilterJQ(selector, 1, false)
 	slowFilter := ephemeralReadyDependencyCandidateFilterJQ(selector, 1, false)
 	return ephemeralStatusSnapshotShell("open_ephemeral", "open") +
@@ -1222,6 +1276,7 @@ func assignedGraphWorkflowAnchorReadyFunctionScript(topo QueryTopology) string {
 		`[ -z "$graph_anchor_id" ] && return 1; ` +
 		`r=$(` + readyCommand + `)` + workQueryReadFailure(reader) + `; ` +
 		excludeClaimantsFilterScript("r") +
+		excludeDecisionLabelFilterScript("r") +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`return 1; ` +
 		`}; `
@@ -1327,9 +1382,9 @@ func (a *Agent) effectiveQuery(kind queryKind, topo QueryTopology) string {
 // work_query in their agent config; that custom query is returned unchanged
 // above.
 //
-// The assigned-ready tier skips dispatch-held rows (never the human label),
-// in its ready read and in its bd-1.0.4 wisp probe alike, so a held assignment
-// is neither served nor able to mask other work.
+// The assigned-ready tier skips dispatch-held and decision-parked rows (never
+// the human label), in its ready read and in its bd-1.0.4 wisp probe alike, so
+// such an assignment is neither served nor able to mask other work.
 //
 // Mail (issue_type=message) is withheld from every tier: it is read, never
 // claimed (#4419). bd's ready path and `bd list` omit it natively, the

@@ -25,6 +25,49 @@ func TestDispatchHoldLabelsMatchCanonicalHoldValues(t *testing.T) {
 	}
 }
 
+func TestHasDecisionLabel(t *testing.T) {
+	cases := []struct {
+		name   string
+		labels []string
+		want   bool
+	}{
+		{"nil", nil, false},
+		{"unrelated", []string{"needs-mayor", "needs-decision-adjacent", "mpr-human-hold"}, false},
+		{"bare", []string{"lane:show", DecisionLabel}, true},
+		{"question variant", []string{"lane:show", "needs-decision:pick-a-machine"}, true},
+		{"space trimmed", []string{"  needs-decision "}, true},
+		{"case folded", []string{"Needs-Decision:PICK"}, true},
+		{"dispatch hold is not a decision", DispatchHoldLabels, false},
+		{"empty suffix is not a prefix match", []string{"needs-decision-"}, false},
+	}
+	for _, tc := range cases {
+		if got := HasDecisionLabel(tc.labels); got != tc.want {
+			t.Errorf("%s: HasDecisionLabel(%q) = %v, want %v", tc.name, tc.labels, got, tc.want)
+		}
+	}
+}
+
+func TestHasServeExcludeLabel(t *testing.T) {
+	cases := []struct {
+		name   string
+		labels []string
+		want   bool
+	}{
+		{"nil", nil, false},
+		{"ordinary lane work", []string{"lane:show", "route:pi"}, false},
+		{"hold mayor", []string{HoldMayorLabel}, true},
+		{"hold external folded", []string{"  Hold:External "}, true},
+		{"decision", []string{DecisionLabel}, true},
+		{"decision question", []string{"needs-decision:pick"}, true},
+		{"human is not serve-excluded here", []string{HumanLabel}, false},
+	}
+	for _, tc := range cases {
+		if got := HasServeExcludeLabel(tc.labels); got != tc.want {
+			t.Errorf("%s: HasServeExcludeLabel(%q) = %v, want %v", tc.name, tc.labels, got, tc.want)
+		}
+	}
+}
+
 func TestHasDispatchHold(t *testing.T) {
 	cases := []struct {
 		name   string

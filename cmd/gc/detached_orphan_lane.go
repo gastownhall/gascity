@@ -56,9 +56,10 @@ package main
 //
 // The sweep therefore re-routes only a bead nobody parked. The park vocabulary
 // it honors is a bd status other than open (blocked, deferred, review,
-// testing) and a dispatch hold label (hold:mayor, hold:external;
-// beadmeta.HasDispatchHold). A park recorded only in a note or a label of a
-// pack's own is not honored: the sweep cannot read it, and the bead looks
+// testing) and a serve-exclusion label — a dispatch hold (hold:mayor,
+// hold:external) or a decision label (needs-decision;
+// beadmeta.HasServeExcludeLabel). A park recorded only in a note or a label of
+// a pack's own is not honored: the sweep cannot read it, and the bead looks
 // detached. One gap is known: the backstop's scan and a multi-candidate delta
 // re-read filter on the raw bd status, but a single-candidate delta re-read goes
 // through Live.Get, which folds a bd status into open, so that path sees the hold
