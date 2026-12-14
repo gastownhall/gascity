@@ -160,6 +160,66 @@ func (s *Server) humaHandleConvoyList(ctx context.Context, input *ConvoyListInpu
 	}, nil
 }
 
+// Only GET and DELETE accept graph workflows. Check is a background
+// reader and must leave suspended rigs cold, even for a routed id.
+type convoyLookupMode int
+
+const (
+	convoyEdit convoyLookupMode = iota
+	convoyGet
+	convoyDelete
+	convoyCheck
+)
+
+type convoyLookup struct {
+	store beads.WorkStore
+	bead  beads.Bead
+	graph bool
+}
+
+func (s *Server) resolveConvoy(st storeref.Stores, id string, mode convoyLookupMode) (convoyLookup, error) {
+	axis := apiWorkAxis{state: s.state, st: st}
+	if mode == convoyCheck {
+		axis.skip = s.loadCacheColdRigs()
+	}
+	owner, b, err := axis.lookup(id)
+	missing := errors.Is(err, beads.ErrNotFound)
+	if err != nil && !missing {
+		// A failed legacy probe wraps the store error with its ref. Convoy
+		// responses carry the original detail. A resolved owner's own Get
+		// already returned that detail, even if the store wrapped it.
+		if cause := errors.Unwrap(err); axis.unrouted && owner.Ref() == "" && cause != nil {
+			err = cause
+		}
+		return convoyLookup{}, apierr.Internal.Msg(err.Error())
+	}
+	// Preserve the graph probe's binding precedence, relic retirement and
+	// legacy alias order, without walking every store for a plain convoy.
+	if (mode == convoyGet || mode == convoyDelete) && (missing || isGraphConvoyBead(b)) && isGraphConvoyID(s, id) {
+		return convoyLookup{graph: true}, nil
+	}
+	if missing {
+		return convoyLookup{}, apierr.ConvoyNotFound.Msg("convoy " + id + " not found")
+	}
+	if b.Type != "convoy" {
+		problem := apierr.InvalidRequest
+		if mode == convoyGet {
+			problem = apierr.ConvoyNotFound
+		}
+		return convoyLookup{}, problem.Msg("bead " + id + " is not a convoy")
+	}
+	// Membership and writes require the epoch's typed work handle. Never
+	// substitute the city store for a row resolved to a class binding.
+	store := st.Work()
+	if rig, ok := storeref.ScopeRigContext(owner.Ref()); ok && rig != "" {
+		store, _ = st.Rig(rig)
+	}
+	if !beads.SameStore(store, owner) {
+		return convoyLookup{}, apierr.Internal.Msg("convoy " + id + " has no work store")
+	}
+	return convoyLookup{store: store, bead: b}, nil
+}
+
 // humaHandleConvoyGet is the Huma-typed handler for GET /v0/convoy/{id}.
 func (s *Server) humaHandleConvoyGet(_ context.Context, input *ConvoyGetInput) (*IndexOutput[convoyGetResponse], error) {
 	index := s.latestIndex()
@@ -170,8 +230,13 @@ func (s *Server) humaHandleConvoyGet(_ context.Context, input *ConvoyGetInput) (
 		return nil, err
 	}
 
+	conv, err := s.resolveConvoy(st, id, convoyGet)
+	if err != nil {
+		return nil, err
+	}
+
 	// Formula-compiled convoy (graph workflow): build the full DAG snapshot.
-	if isGraphConvoyID(s, id) {
+	if conv.graph {
 		snapshot, err := s.buildWorkflowSnapshot(id, "", "", index)
 		if err != nil {
 			if errors.Is(err, errWorkflowNotFound) {
@@ -188,49 +253,35 @@ func (s *Server) humaHandleConvoyGet(_ context.Context, input *ConvoyGetInput) (
 		}, nil
 	}
 
-	stores := workStoresByName(st, s.state.CityName())
-	for _, rigName := range sortedWorkStoreNames(stores) {
-		store := stores[rigName]
-		b, err := store.Get(id)
-		if err != nil {
-			if errors.Is(err, beads.ErrNotFound) {
-				continue
-			}
-			return nil, apierr.Internal.Msg(err.Error())
-		}
-		if b.Type != "convoy" {
-			return nil, apierr.ConvoyNotFound.Msg("bead " + id + " is not a convoy")
-		}
+	store := conv.store
 
-		children, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: store}, id, true)
-		if err != nil {
-			return nil, apierr.Internal.Msg(err.Error())
-		}
-		if children == nil {
-			children = []beads.Bead{}
-		}
-
-		total := len(children)
-		closed := 0
-		for _, c := range children {
-			if convoycore.IsTerminalStatus(c.Status) {
-				closed++
-			}
-		}
-
-		freshness := cacheAgeSeconds(st.Work())
-		return &IndexOutput[convoyGetResponse]{
-			Index:        index,
-			CacheAgeS:    freshness.ageS,
-			CacheRefresh: freshness.refresh,
-			Body: convoyGetResponse{
-				Convoy:   &b,
-				Children: children,
-				Progress: &convoyProgress{Total: total, Closed: closed},
-			},
-		}, nil
+	children, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: store}, id, true)
+	if err != nil {
+		return nil, apierr.Internal.Msg(err.Error())
 	}
-	return nil, apierr.ConvoyNotFound.Msg("convoy " + id + " not found")
+	if children == nil {
+		children = []beads.Bead{}
+	}
+
+	total := len(children)
+	closed := 0
+	for _, c := range children {
+		if convoycore.IsTerminalStatus(c.Status) {
+			closed++
+		}
+	}
+
+	freshness := cacheAgeSeconds(st.Work())
+	return &IndexOutput[convoyGetResponse]{
+		Index:        index,
+		CacheAgeS:    freshness.ageS,
+		CacheRefresh: freshness.refresh,
+		Body: convoyGetResponse{
+			Convoy:   &conv.bead,
+			Children: children,
+			Progress: &convoyProgress{Total: total, Closed: closed},
+		},
+	}, nil
 }
 
 // humaHandleConvoyCreate is the Huma-typed handler for POST /v0/convoys.
@@ -298,116 +349,96 @@ func (s *Server) humaHandleConvoyCreate(_ context.Context, input *ConvoyCreateIn
 // previously-applied links so the convoy never ends up half-added.
 func (s *Server) humaHandleConvoyAdd(_ context.Context, input *ConvoyAddInput) (*OKResponse, error) {
 	id := input.ID
-	stores := workStoresByName(s.state.Stores(), s.state.CityName())
-	for _, rigName := range sortedWorkStoreNames(stores) {
-		store := stores[rigName]
-		b, err := store.Get(id)
-		if err != nil {
-			if errors.Is(err, beads.ErrNotFound) {
-				continue
-			}
-			return nil, apierr.Internal.Msg(err.Error())
-		}
-		if b.Type != "convoy" {
-			return nil, apierr.InvalidRequest.Msg("bead " + id + " is not a convoy")
-		}
-		// Pre-validate all items exist, and none is controller-owned, before
-		// linking.
-		for i, itemID := range input.Body.Items {
-			item, err := store.Get(itemID)
-			if err != nil {
-				return nil, storeError(err)
-			}
-			if err := refuseOwned(itemID, "tracks in a convoy", fmt.Sprintf("body.items[%d]", i), item); err != nil {
-				return nil, err
-			}
-		}
-		applied := make([]string, 0, len(input.Body.Items))
-		for _, itemID := range input.Body.Items {
-			if err := convoycore.TrackItemIn(convoycore.MemberClasses{Convoy: store}, id, itemID); err != nil {
-				rollbackConvoyTracks(store, id, applied, "convoy.add")
-				return nil, apierr.Internal.Msg("failed to link item " + itemID + ": " + err.Error())
-			}
-			applied = append(applied, itemID)
-		}
-		resp := &OKResponse{}
-		resp.Body.Status = "updated"
-		return resp, nil
+	conv, err := s.resolveConvoy(s.state.Stores(), id, convoyEdit)
+	if err != nil {
+		return nil, err
 	}
-	return nil, apierr.ConvoyNotFound.Msg("convoy " + id + " not found")
+	store := conv.store
+	// Pre-validate all items exist, and none is controller-owned, before
+	// linking.
+	for i, itemID := range input.Body.Items {
+		item, err := store.Get(itemID)
+		if err != nil {
+			return nil, storeError(err)
+		}
+		if err := refuseOwned(itemID, "tracks in a convoy", fmt.Sprintf("body.items[%d]", i), item); err != nil {
+			return nil, err
+		}
+	}
+	applied := make([]string, 0, len(input.Body.Items))
+	for _, itemID := range input.Body.Items {
+		if err := convoycore.TrackItemIn(convoycore.MemberClasses{Convoy: store}, id, itemID); err != nil {
+			rollbackConvoyTracks(store, id, applied, "convoy.add")
+			return nil, apierr.Internal.Msg("failed to link item " + itemID + ": " + err.Error())
+		}
+		applied = append(applied, itemID)
+	}
+	resp := &OKResponse{}
+	resp.Body.Status = "updated"
+	return resp, nil
 }
 
 // humaHandleConvoyRemove is the Huma-typed handler for POST /v0/convoy/{id}/remove.
 func (s *Server) humaHandleConvoyRemove(_ context.Context, input *ConvoyRemoveInput) (*OKResponse, error) {
 	id := input.ID
-	stores := workStoresByName(s.state.Stores(), s.state.CityName())
-	for _, rigName := range sortedWorkStoreNames(stores) {
-		store := stores[rigName]
-		b, err := store.Get(id)
-		if err != nil {
-			if errors.Is(err, beads.ErrNotFound) {
-				continue
-			}
-			return nil, apierr.Internal.Msg(err.Error())
-		}
-		if b.Type != "convoy" {
-			return nil, apierr.InvalidRequest.Msg("bead " + id + " is not a convoy")
-		}
-		// Pre-validate all items exist and belong to this convoy via either
-		// legacy parent-child membership or the current tracks dependency.
-		snapshots := make(map[string]convoyMembershipSnapshot, len(input.Body.Items))
-		for i, itemID := range input.Body.Items {
-			item, gerr := store.Get(itemID)
-			if gerr != nil {
-				if errors.Is(gerr, beads.ErrNotFound) {
-					return nil, apierr.BeadNotFound.Msg("item " + itemID + " not found")
-				}
-				return nil, apierr.Internal.Msg(gerr.Error())
-			}
-			if err := refuseOwned(itemID, "untracks from a convoy", fmt.Sprintf("body.items[%d]", i), item); err != nil {
-				return nil, err
-			}
-			hadTrack, terr := convoycore.HasTrack(store, id, itemID)
-			if terr != nil {
-				return nil, apierr.Internal.Msg(terr.Error())
-			}
-			if item.ParentID != id && !hadTrack {
-				return nil, apierr.InvalidRequest.Msg("item " + itemID + " does not belong to convoy " + id)
-			}
-			snapshots[itemID] = convoyMembershipSnapshot{
-				ParentID: item.ParentID,
-				HadTrack: hadTrack,
-			}
-		}
-
-		applied := make([]string, 0, len(input.Body.Items))
-		empty := ""
-		for _, itemID := range input.Body.Items {
-			snapshot := snapshots[itemID]
-			if snapshot.HadTrack {
-				if err := convoycore.UntrackItem(store, id, itemID); err != nil {
-					rollbackConvoyMembershipRemoval(store, id, applied, snapshots, "convoy.remove")
-					return nil, apierr.Internal.Msg("failed to unlink item " + itemID + ": " + err.Error())
-				}
-			}
-			if snapshot.ParentID == id {
-				if err := store.Update(itemID, beads.UpdateOpts{ParentID: &empty}); err != nil {
-					if snapshot.HadTrack {
-						if trackErr := convoycore.TrackItemIn(convoycore.MemberClasses{Convoy: store}, id, itemID); trackErr != nil {
-							log.Printf("gc api: convoy.remove rollback failed for current item %s tracks dep: %v", itemID, trackErr)
-						}
-					}
-					rollbackConvoyMembershipRemoval(store, id, applied, snapshots, "convoy.remove")
-					return nil, apierr.Internal.Msg("failed to unlink item " + itemID + ": " + err.Error())
-				}
-			}
-			applied = append(applied, itemID)
-		}
-		resp := &OKResponse{}
-		resp.Body.Status = "updated"
-		return resp, nil
+	conv, err := s.resolveConvoy(s.state.Stores(), id, convoyEdit)
+	if err != nil {
+		return nil, err
 	}
-	return nil, apierr.ConvoyNotFound.Msg("convoy " + id + " not found")
+	store := conv.store
+	// Pre-validate all items exist and belong to this convoy via either
+	// legacy parent-child membership or the current tracks dependency.
+	snapshots := make(map[string]convoyMembershipSnapshot, len(input.Body.Items))
+	for i, itemID := range input.Body.Items {
+		item, gerr := store.Get(itemID)
+		if gerr != nil {
+			if errors.Is(gerr, beads.ErrNotFound) {
+				return nil, apierr.BeadNotFound.Msg("item " + itemID + " not found")
+			}
+			return nil, apierr.Internal.Msg(gerr.Error())
+		}
+		if err := refuseOwned(itemID, "untracks from a convoy", fmt.Sprintf("body.items[%d]", i), item); err != nil {
+			return nil, err
+		}
+		hadTrack, terr := convoycore.HasTrack(store, id, itemID)
+		if terr != nil {
+			return nil, apierr.Internal.Msg(terr.Error())
+		}
+		if item.ParentID != id && !hadTrack {
+			return nil, apierr.InvalidRequest.Msg("item " + itemID + " does not belong to convoy " + id)
+		}
+		snapshots[itemID] = convoyMembershipSnapshot{
+			ParentID: item.ParentID,
+			HadTrack: hadTrack,
+		}
+	}
+
+	applied := make([]string, 0, len(input.Body.Items))
+	empty := ""
+	for _, itemID := range input.Body.Items {
+		snapshot := snapshots[itemID]
+		if snapshot.HadTrack {
+			if err := convoycore.UntrackItem(store, id, itemID); err != nil {
+				rollbackConvoyMembershipRemoval(store, id, applied, snapshots, "convoy.remove")
+				return nil, apierr.Internal.Msg("failed to unlink item " + itemID + ": " + err.Error())
+			}
+		}
+		if snapshot.ParentID == id {
+			if err := store.Update(itemID, beads.UpdateOpts{ParentID: &empty}); err != nil {
+				if snapshot.HadTrack {
+					if trackErr := convoycore.TrackItemIn(convoycore.MemberClasses{Convoy: store}, id, itemID); trackErr != nil {
+						log.Printf("gc api: convoy.remove rollback failed for current item %s tracks dep: %v", itemID, trackErr)
+					}
+				}
+				rollbackConvoyMembershipRemoval(store, id, applied, snapshots, "convoy.remove")
+				return nil, apierr.Internal.Msg("failed to unlink item " + itemID + ": " + err.Error())
+			}
+		}
+		applied = append(applied, itemID)
+	}
+	resp := &OKResponse{}
+	resp.Body.Status = "updated"
+	return resp, nil
 }
 
 func rollbackConvoyTracks(store beads.WorkStore, convoyID string, applied []string, op string) {
@@ -456,34 +487,23 @@ func (s *Server) humaHandleConvoyCheck(_ context.Context, input *ConvoyCheckInpu
 		return nil, err
 	}
 
-	// The suspension frame of humaHandleConvoyList.
-	stores := warmWorkStoresByName(st, s.state.CityName(), s.loadCacheColdRigs())
-	for _, rigName := range sortedWorkStoreNames(stores) {
-		store := stores[rigName]
-		b, err := store.Get(id)
-		if err != nil {
-			if errors.Is(err, beads.ErrNotFound) {
-				continue
-			}
-			return nil, apierr.Internal.Msg(err.Error())
-		}
-		if b.Type != "convoy" {
-			return nil, apierr.InvalidRequest.Msg("bead " + id + " is not a convoy")
-		}
-
-		children, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: store}, id, true)
-		if err != nil {
-			return nil, apierr.Internal.Msg(err.Error())
-		}
-		freshness := cacheAgeSeconds(st.Work())
-		return &IndexOutput[convoyCheckResponse]{
-			Index:        index,
-			CacheAgeS:    freshness.ageS,
-			CacheRefresh: freshness.refresh,
-			Body:         convoyCheckFromMembers(id, children),
-		}, nil
+	conv, err := s.resolveConvoy(st, id, convoyCheck)
+	if err != nil {
+		return nil, err
 	}
-	return nil, apierr.ConvoyNotFound.Msg("convoy " + id + " not found")
+	store := conv.store
+
+	children, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: store}, id, true)
+	if err != nil {
+		return nil, apierr.Internal.Msg(err.Error())
+	}
+	freshness := cacheAgeSeconds(st.Work())
+	return &IndexOutput[convoyCheckResponse]{
+		Index:        index,
+		CacheAgeS:    freshness.ageS,
+		CacheRefresh: freshness.refresh,
+		Body:         convoyCheckFromMembers(id, children),
+	}, nil
 }
 
 // convoyCheckFromMembers is the /convoy/{id}/check answer for convoy id with
@@ -510,61 +530,36 @@ func convoyCheckFromMembers(id string, members []beads.Bead) convoyCheckResponse
 // humaHandleConvoyClose is the Huma-typed handler for POST /v0/convoy/{id}/close.
 func (s *Server) humaHandleConvoyClose(_ context.Context, input *ConvoyCloseInput) (*OKResponse, error) {
 	id := input.ID
-	stores := workStoresByName(s.state.Stores(), s.state.CityName())
-
-	for _, rigName := range sortedWorkStoreNames(stores) {
-		store := stores[rigName]
-		b, err := store.Get(id)
-		if err != nil {
-			if errors.Is(err, beads.ErrNotFound) {
-				continue
-			}
-			return nil, apierr.Internal.Msg(err.Error())
-		}
-		if b.Type != "convoy" {
-			return nil, apierr.InvalidRequest.Msg("bead " + id + " is not a convoy")
-		}
-		if err := store.Close(id); err != nil {
-			return nil, apierr.Internal.Msg(err.Error())
-		}
-		resp := &OKResponse{}
-		resp.Body.Status = "closed"
-		return resp, nil
+	conv, err := s.resolveConvoy(s.state.Stores(), id, convoyEdit)
+	if err != nil {
+		return nil, err
 	}
-	return nil, apierr.ConvoyNotFound.Msg("convoy " + id + " not found")
+
+	return closeWorkConvoy(conv.store, id)
 }
 
 // humaHandleConvoyDelete is the Huma-typed handler for DELETE /v0/convoy/{id}.
 func (s *Server) humaHandleConvoyDelete(_ context.Context, input *ConvoyDeleteInput) (*OKResponse, error) {
 	id := input.ID
 
-	// Formula-compiled convoy (graph workflow): delegate to the workflow
-	// delete logic which tears down the full DAG.
-	if isGraphConvoyID(s, id) {
+	conv, err := s.resolveConvoy(s.state.Stores(), id, convoyDelete)
+	if err != nil {
+		return nil, err
+	}
+	if conv.graph {
 		return s.humaDeleteWorkflow(id)
 	}
 
-	stores := workStoresByName(s.state.Stores(), s.state.CityName())
-	for _, rigName := range sortedWorkStoreNames(stores) {
-		store := stores[rigName]
-		b, err := store.Get(id)
-		if err != nil {
-			if errors.Is(err, beads.ErrNotFound) {
-				continue
-			}
-			return nil, apierr.Internal.Msg(err.Error())
-		}
-		if b.Type != "convoy" {
-			return nil, apierr.InvalidRequest.Msg("bead " + id + " is not a convoy")
-		}
-		if err := store.Close(id); err != nil {
-			return nil, apierr.Internal.Msg(err.Error())
-		}
-		resp := &OKResponse{}
-		resp.Body.Status = "closed"
-		return resp, nil
+	return closeWorkConvoy(conv.store, id)
+}
+
+func closeWorkConvoy(store beads.WorkStore, id string) (*OKResponse, error) {
+	if err := store.Close(id); err != nil {
+		return nil, apierr.Internal.Msg(err.Error())
 	}
-	return nil, apierr.ConvoyNotFound.Msg("convoy " + id + " not found")
+	resp := &OKResponse{}
+	resp.Body.Status = "closed"
+	return resp, nil
 }
 
 // humaDeleteWorkflow handles workflow convoy deletion through the Huma handler.
