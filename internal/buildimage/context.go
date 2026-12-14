@@ -169,36 +169,56 @@ func copyDirFiltered(src, dst string, stderr io.Writer) error {
 		}
 
 		if info.Mode()&os.ModeSymlink != 0 {
-			resolvedPath, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				if os.IsNotExist(err) {
-					return nil // broken symlink, skip
-				}
-				return fmt.Errorf("resolving symlink %q: %w", path, err)
-			}
-			resolved, err := os.Stat(resolvedPath)
-			if err != nil {
-				if os.IsNotExist(err) {
-					return nil // broken symlink, skip
-				}
-				return fmt.Errorf("stat resolved symlink %q -> %q: %w", path, resolvedPath, err)
-			}
-			if resolved.IsDir() {
-				fmt.Fprintf(stderr, "skipping symlinked directory %s -> %s in build context\n", path, resolvedPath) //nolint:errcheck // best-effort diagnostic
-				return nil
-			}
-			resolvedRel, err := filepath.Rel(src, resolvedPath)
-			if err != nil {
-				return fmt.Errorf("rel resolved symlink %q -> %q: %w", path, resolvedPath, err)
-			}
-			if excludedPath(resolvedRel) || excludedResolvedPath(resolvedRel) {
-				return nil
-			}
-			return copyFile(resolvedPath, target, resolved.Mode())
+			return copySymlink(src, path, target, stderr)
 		}
 
 		return copyFile(path, target, info.Mode())
 	})
+}
+
+// copySymlink handles the symlink at path found while copying the tree rooted
+// at src. A file link is dereferenced and copied to target with the resolved
+// file's mode, unless the resolved target is excluded or linkModeSkip rejects
+// its mode (a diagnostic naming the link is written to stderr). A directory
+// link is skipped with a diagnostic. A broken link is skipped; other
+// resolution errors are returned.
+func copySymlink(src, path, target string, stderr io.Writer) error {
+	resolvedPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil // broken symlink, skip
+		}
+		return fmt.Errorf("resolving symlink %q: %w", path, err)
+	}
+	resolved, err := os.Stat(resolvedPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil // broken symlink, skip
+		}
+		return fmt.Errorf("stat resolved symlink %q -> %q: %w", path, resolvedPath, err)
+	}
+	if resolved.IsDir() {
+		fmt.Fprintf(stderr, "skipping symlinked directory %s -> %s in build context\n", path, resolvedPath) //nolint:errcheck // best-effort diagnostic
+		return nil
+	}
+	resolvedRel, err := filepath.Rel(src, resolvedPath)
+	if err != nil {
+		return fmt.Errorf("rel resolved symlink %q -> %q: %w", path, resolvedPath, err)
+	}
+	if excludedPath(resolvedRel) || excludedResolvedPath(resolvedRel) {
+		return nil
+	}
+	if reason := linkModeSkip(resolved.Mode()); reason != "" {
+		fmt.Fprintf(stderr, "skipping symlinked file %s: %s\n", path, reason) //nolint:errcheck // best-effort diagnostic
+		return nil
+	}
+	return copyFile(resolvedPath, target, resolved.Mode())
+}
+
+// linkModeSkip returns the reason a file link whose resolved target has the
+// given mode is not copied, or "" when it is copied. Every mode is copied.
+func linkModeSkip(os.FileMode) string {
+	return ""
 }
 
 func excludedResolvedPath(rel string) bool {
