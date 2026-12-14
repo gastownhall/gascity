@@ -241,6 +241,10 @@ var bdArgName = regexp.MustCompile(`(?i)^(bd|bd[a-z]*(path|bin|binary)|real_?bd[
 // argv they are given: requireBD, runBD, bdRun, bdRunWithEnv, ...
 var bdWrapperName = regexp.MustCompile(`(?i)^((require|run|must)bd|bdrun)(with[a-z]*)?$`)
 
+// scriptWriterName matches the test helpers that write an executable shell
+// script and return its path: writeTestScript, writeNamedTestScript, ...
+var scriptWriterName = regexp.MustCompile(`(?i)^write\w*script$`)
+
 // dirParamName matches the parameter names a directory travels under:
 // dir, wsDir, workspace, rigDir, root, cwd.
 var dirParamName = regexp.MustCompile(`(?i)(dir|workspace|^ws|root|cwd)$`)
@@ -259,7 +263,7 @@ type fnFacts struct {
 	gitLit       bool   // has a "git" string literal (exec.Command("git", ...))
 	gitDirLit    bool   // has a ".git" string literal
 	headLit      bool   // has a "HEAD" string literal
-	fakeBD       bool   // names a fake* identifier: the bd under test is a stub
+	fakeBD       bool   // names a fake* identifier, or binds the bd name from a script writer: the bd under test is a stub
 	calls        map[string]bool
 }
 
@@ -409,6 +413,10 @@ func scanFunc(fd *ast.FuncDecl) *fnFacts {
 			if strings.HasPrefix(strings.ToLower(n.Name), "fake") {
 				facts.fakeBD = true
 			}
+		case *ast.AssignStmt:
+			if bindsStubBD(n) {
+				facts.fakeBD = true
+			}
 		case *ast.CompositeLit:
 			if len(n.Elts) > 0 {
 				if lit, ok := n.Elts[0].(*ast.BasicLit); ok && lit.Kind == token.STRING && lit.Value == `"init"` {
@@ -455,6 +463,32 @@ func scanFunc(fd *ast.FuncDecl) *fnFacts {
 		facts.bounded = true
 	}
 	return facts
+}
+
+// bindsStubBD reports whether an assignment binds a bd-looking name from a
+// script-writing helper (bdPath := writeNamedTestScript(...)): the bd the test
+// runs is a stub script it wrote, not the real binary. A bd name bound any
+// other way, or a script written for some other tool, is not a stub bd.
+func bindsStubBD(as *ast.AssignStmt) bool {
+	for i, lhs := range as.Lhs {
+		id, ok := lhs.(*ast.Ident)
+		if !ok || !bdArgName.MatchString(id.Name) {
+			continue
+		}
+		var rhs ast.Expr
+		switch {
+		case len(as.Rhs) == len(as.Lhs):
+			rhs = as.Rhs[i]
+		case len(as.Rhs) == 1:
+			rhs = as.Rhs[0]
+		default:
+			continue
+		}
+		if call, ok := rhs.(*ast.CallExpr); ok && scriptWriterName.MatchString(calleeName(call.Fun)) {
+			return true
+		}
+	}
+	return false
 }
 
 // calleeName is the called function's bare name: f for f(), x.f for x.f().
