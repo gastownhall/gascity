@@ -2741,8 +2741,7 @@ func codexInitialPrompt(cfg runtime.Config) (string, bool) {
 	if cfg.PromptSuffix == "" || cfg.Nudge == "" {
 		return cfg.PromptSuffix, false
 	}
-	command := shellquote.Split(cfg.Command)
-	if len(command) == 0 || filepath.Base(command[0]) != "codex" {
+	if cfg.ProviderName != "codex" {
 		return cfg.PromptSuffix, false
 	}
 	prime := shellquote.Split(cfg.PromptSuffix)

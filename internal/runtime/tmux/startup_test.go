@@ -3154,6 +3154,7 @@ func TestEnsureFreshSession_CodexEmbedsNudgeInPrompt(t *testing.T) {
 	cfg := runtime.Config{
 		WorkDir:      "/proj",
 		Command:      "codex --model gpt-5.6-terra",
+		ProviderName: "codex",
 		PromptSuffix: shellquote.Quote("ROLE PRIME"),
 		Nudge:        "CLAIM WORK",
 	}
@@ -3172,6 +3173,7 @@ func TestDoStartSession_CodexEmbeddedNudgeIsNotSentAgain(t *testing.T) {
 	ops := &fakeStartOps{hasSessionResult: true}
 	cfg := runtime.Config{
 		Command:      "codex --model gpt-5.6-terra",
+		ProviderName: "codex",
 		PromptSuffix: shellquote.Quote("ROLE PRIME"),
 		Nudge:        "CLAIM WORK",
 	}
@@ -3199,6 +3201,62 @@ func TestDoStartSession_NonCodexKeepsSeparateNudge(t *testing.T) {
 	if got, want := sends[0].command, "CLAIM WORK"; got != want {
 		t.Fatalf("separate startup nudge = %q, want %q", got, want)
 	}
+}
+
+func TestCodexStartupUsesResolvedProvider(t *testing.T) {
+	cfg := runtime.Config{Command: "wrapper --agent custom", ProviderName: "codex", PromptSuffix: shellquote.Quote("ROLE PRIME"), Nudge: "CLAIM WORK"}
+	ops := &fakeStartOps{hasSessionResult: true}
+	if err := doStartSession(context.Background(), ops, "test", cfg, DefaultConfig().SetupTimeout); err != nil {
+		t.Fatal(err)
+	}
+	if containsMethod(ops.callMethods(), "sendKeys") || containsMethod(ops.callMethods(), "recordUnconfirmedNudge") {
+		t.Fatalf("folded nudge entered delivery ladder: %v", ops.callMethods())
+	}
+	command, _, err := buildLaunchCommand("test", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := shellquote.Split(command)
+	if got := args[len(args)-1]; got != "ROLE PRIME\n\nCLAIM WORK" {
+		t.Fatalf("prompt = %q", got)
+	}
+}
+
+func TestCodexCommandWithOtherProviderKeepsSeparateNudge(t *testing.T) {
+	cfg := runtime.Config{Command: "codex", ProviderName: "other", PromptSuffix: shellquote.Quote("ROLE"), Nudge: "WORK"}
+	ops := &fakeStartOps{hasSessionResult: true}
+	if err := doStartSession(context.Background(), ops, "test", cfg, DefaultConfig().SetupTimeout); err != nil {
+		t.Fatal(err)
+	}
+	callsByMethod(t, ops, "sendKeys", 1)
+}
+
+func TestCodexStartupLongFoldedPromptUsesFile(t *testing.T) {
+	prime := strings.Repeat("x", maxInlinePromptLen)
+	cfg := runtime.Config{WorkDir: t.TempDir(), Command: "wrapper", ProviderName: "codex", PromptSuffix: shellquote.Quote(prime), Nudge: "claim's work"}
+	_, path, err := buildLaunchCommand("test", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path == "" {
+		t.Fatal("folded prompt did not use a file")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(data), prime+"\n\nclaim's work"; got != want {
+		t.Fatalf("file contents = %q, want %q", got, want)
+	}
+}
+
+func TestCodexResumeKeepsSeparateNudge(t *testing.T) {
+	cfg := runtime.Config{Command: "wrapper resume", ProviderName: "codex", Nudge: "CLAIM WORK"}
+	ops := &fakeStartOps{hasSessionResult: true}
+	if err := doStartSession(context.Background(), ops, "test", cfg, DefaultConfig().SetupTimeout); err != nil {
+		t.Fatal(err)
+	}
+	callsByMethod(t, ops, "sendKeys", 1)
 }
 
 // TestEnsureFreshSession_PromptSuffixWithFlagPrefix verifies that when
