@@ -216,3 +216,52 @@ func TestSendHandoffSelfAddressedDedupFindsLegacyRawIDMarker(t *testing.T) {
 		t.Fatalf("suppressed send returned %s, want the legacy marker %s", got.ID, legacy.ID)
 	}
 }
+
+// TestSelfHandoffDoesNotNormalizeOntoACollidingAddress proves the recipient
+// is normalized only when the sender's display address uniquely names the
+// sender's own session. Session A's alias "sky" is session B's session_name,
+// so the display address "sky" would put A's self-handoff marker in B's
+// mailbox; the handoff must keep A's unique session ID as the assignee.
+func TestSelfHandoffDoesNotNormalizeOntoACollidingAddress(t *testing.T) {
+	store, p, current := newSuccessionFixture(t)
+	a := current()
+	b := createSessionBead(t, store, map[string]string{"alias": "elsewhere", "session_name": "sky"}, false)
+
+	msg, suppressed, err := p.SendHandoff(mail.HandoffIntent{
+		From:        a.ID,
+		To:          a.ID,
+		Subject:     "context cycle",
+		ThreadID:    "thread-deadbeef",
+		DedupKey:    "precompact:" + a.ID,
+		ExtraLabels: []string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel},
+	})
+	if err != nil || suppressed {
+		t.Fatalf("SendHandoff = suppressed %v, err %v; want created", suppressed, err)
+	}
+
+	stored, err := store.MemStore.Get(msg.ID)
+	if err != nil {
+		t.Fatalf("Get %s: %v", msg.ID, err)
+	}
+	if stored.Assignee != a.ID {
+		t.Fatalf("self-handoff Assignee = %q, want the sender's unique session ID %q", stored.Assignee, a.ID)
+	}
+
+	for _, selector := range []string{b, "elsewhere"} {
+		got, err := p.Inbox(selector)
+		if err != nil {
+			t.Fatalf("Inbox(%q): %v", selector, err)
+		}
+		if len(got) != 0 {
+			t.Errorf("Inbox(%q) = %d message(s), want 0; a self-handoff marker leaked into the colliding session's mailbox", selector, len(got))
+		}
+	}
+
+	own, err := p.Inbox(a.ID)
+	if err != nil {
+		t.Fatalf("Inbox(%q): %v", a.ID, err)
+	}
+	if len(own) != 1 || own[0].ID != msg.ID {
+		t.Errorf("Inbox(%q) = %d message(s), want exactly the marker %s", a.ID, len(own), msg.ID)
+	}
+}

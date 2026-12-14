@@ -267,7 +267,7 @@ func (p *Provider) SendHandoff(intent mail.HandoffIntent) (mail.Message, bool, e
 	if err != nil {
 		return mail.Message{}, false, fmt.Errorf("beadmail handoff: %w", err)
 	}
-	to := handoffRecipient(intent, from)
+	to := p.handoffRecipient(intent, from, metadata[fromSessionIDMetadataKey])
 	dedupKey := strings.TrimSpace(intent.DedupKey)
 	if dedupKey != "" {
 		existing, suppressed, err := p.findLiveDuplicate(to, dedupKey, true)
@@ -302,13 +302,31 @@ func (p *Provider) SendHandoff(intent mail.HandoffIntent) (mail.Message, bool, e
 // raw session ID and resolves to its session_name. Carrying the resolved sender
 // form to the recipient keeps the stored row naming one session once, so no
 // consumer comparing sender against recipient reads a self-addressed marker as
-// agent-to-agent mail (ga-28neu4). Delivery and the dedup probe are unaffected
-// either way: both renderings are in the session's own recipient route set.
-func handoffRecipient(intent mail.HandoffIntent, resolvedFrom string) string {
-	if resolvedFrom != "" && strings.TrimSpace(intent.To) == strings.TrimSpace(intent.From) {
-		return resolvedFrom
+// agent-to-agent mail (ga-28neu4).
+//
+// The recipient is normalized only when the resolved display address uniquely
+// names the sender's live session. A display address that is ambiguous,
+// unresolvable, or resolves to a different session (an alias colliding with
+// another session's session_name) would widen delivery to that other mailbox,
+// so the caller's recipient -- typically the unique session ID -- is kept.
+func (p *Provider) handoffRecipient(intent mail.HandoffIntent, resolvedFrom, senderSessionID string) string {
+	if resolvedFrom == "" || strings.TrimSpace(intent.To) != strings.TrimSpace(intent.From) {
+		return intent.To
 	}
-	return intent.To
+	if !p.addressNamesSession(resolvedFrom, senderSessionID) {
+		return intent.To
+	}
+	return resolvedFrom
+}
+
+// addressNamesSession reports whether address resolves, as a mailbox address,
+// to exactly the live session sessionID.
+func (p *Provider) addressNamesSession(address, sessionID string) bool {
+	if sessionID == "" || p.sessions == nil {
+		return false
+	}
+	info, err := p.sessions.ResolveMailboxAddress(address, false)
+	return err == nil && info.ID == sessionID
 }
 
 // createMessageBead is the single confined edge where a mail message becomes a
