@@ -5,6 +5,7 @@ package herdr
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/shellquote"
@@ -70,7 +71,11 @@ func ambientBootstrapEnv() map[string]string {
 // restoreShellLine is the line typed into a neutral pane before its agent
 // launches: it drops the pane's history file and exports SHELL then ENV, each
 // taken from cfgEnv when present there (even empty), else from ambient. A value
-// holding a line break or NUL is refused with an error naming only the key.
+// holding a control character (Unicode category Cc: a line break, NUL, tab,
+// escape or any other C0, DEL or C1 control) is refused with an error naming
+// only the key. The line is typed, so the pane's tty and the shell's line
+// editor see it before the shell parses the quotes, and a control character in
+// a value could edit it.
 func restoreShellLine(cfgEnv, ambient map[string]string) (string, error) {
 	line := "unset HISTFILE"
 	for _, key := range []string{"SHELL", "ENV"} {
@@ -81,8 +86,8 @@ func restoreShellLine(cfgEnv, ambient map[string]string) (string, error) {
 		if !ok {
 			continue
 		}
-		if strings.ContainsAny(value, "\n\r\x00") {
-			return "", fmt.Errorf("%s holds a line break or NUL and cannot be typed into a pane", key)
+		if strings.ContainsFunc(value, unicode.IsControl) {
+			return "", fmt.Errorf("%s holds a control character and cannot be typed into a pane", key)
 		}
 		line += "; export " + key + "=" + shellquote.Quote(value)
 	}

@@ -185,7 +185,7 @@ Before an agent launches, gc types one restoration line into its pane:
 unset HISTFILE; export SHELL='/usr/bin/zsh'; export ENV='/home/me/.shrc'
 ```
 
-The values come from the agent's configured environment, else from the environment gc itself runs in. A session whose pane shell is the session also runs `exec` on that shell. The line is visible in the pane's scrollback, so it carries `SHELL` and `ENV` only, never a secret. A value containing a line break or NUL stops the start.
+The values come from the agent's configured environment, else from the environment gc itself runs in. A session whose pane shell is the session also runs `exec` on that shell. The line is visible in the pane's scrollback, so it carries `SHELL` and `ENV` only, never a secret. A value containing a control character (a line break, NUL, tab, escape or any other Unicode control) stops the start, because the pane's terminal would edit the typed line. The error names the variable and never prints the value.
 
 - **Running servers keep their old environment.** A server started before this change still loads the operator's shell until it is replaced, which stops every agent in its session.
 - **herdr's `terminal.default_shell` setting overrides `SHELL`.** If you set it, panes use that shell regardless.
