@@ -88,6 +88,7 @@ go_darwin_check_test(
         "//internal/beads/exec:exec_test",
         "//internal/beads/ledgerfeed:ledgerfeed",
         "//internal/beads/ledgerfeed:ledgerfeed_test",
+        "//internal/beads/migrateconsent:migrateconsent_test",
         "//internal/beads/proxyendpoint/proxyendpointtest:proxyendpointtest",
         "//internal/beads/proxyendpoint:proxyendpoint",
         "//internal/beads/proxyendpoint:proxyendpoint_test",
