@@ -393,8 +393,8 @@ func twinTakenCandidate(t *testing.T, taken int, source func() (int, int, error)
 // refuses the blocker's plain bind but admits that SO_REUSEADDR bind. That is
 // how another test action's port hold looks on an executor that shares the
 // loopback port space (ga-bds6lca0), so the source plants one on the first
-// number it hands out. A twin some socket already holds needs no plant: it is
-// the same condition.
+// number it hands out. A number whose twin someone else already holds is set
+// aside, so the planted twin is always one this test owns.
 func TestTwinTakenCandidateTakesTheTwinItself(t *testing.T) {
 	if !loopbackV6Usable(t) {
 		t.Skip("[::1] is not usable on this host")
@@ -403,20 +403,29 @@ func TestTwinTakenCandidateTakesTheTwinItself(t *testing.T) {
 	t.Cleanup(func() { closeFDs(foreign) })
 	planted := 0
 	source := func() (int, int, error) {
-		fd, port, err := v4Candidate()
-		if err != nil || planted != 0 {
-			return fd, port, err
+		if planted != 0 {
+			return v4Candidate()
 		}
-		planted = port
-		twin, _, err := rawBind(syscall.AF_INET6, port, true)
-		switch {
-		case err == nil:
-			foreign = append(foreign, twin)
-		case !errors.Is(err, syscall.EADDRINUSE):
-			_ = syscall.Close(fd)
-			return -1, 0, err
+		for try := 0; try < holdLoopbackPortTries; try++ {
+			fd, port, err := v4Candidate()
+			if err != nil {
+				return fd, port, err
+			}
+			twin, _, err := rawBind(syscall.AF_INET6, port, true)
+			switch {
+			case err == nil:
+				foreign = append(foreign, twin)
+				planted = port
+				return fd, port, nil
+			case errors.Is(err, syscall.EADDRINUSE):
+				foreign = append(foreign, fd) // keep the number out of bind(0) until cleanup
+			default:
+				_ = syscall.Close(fd)
+				return -1, 0, err
+			}
 		}
-		return fd, port, nil
+		t.Fatalf("could not plant a foreign [::1] twin in %d tries", holdLoopbackPortTries)
+		return -1, 0, nil
 	}
 	fd, port, err := twinTakenCandidate(t, 1, source)()
 	if err != nil {
