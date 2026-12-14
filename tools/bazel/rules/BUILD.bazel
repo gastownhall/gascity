@@ -27,7 +27,7 @@ py_test(
         "//contrib:mayor-chat/package-lock.json",
         "//contrib/openclaw-bridge:package-lock.json",
         "//contrib/openclaw-bridge:pnpm-lock.yaml",
-        "//internal/api/dashboardspa/web:package-lock.json",
+        "//internal/api/dashboardspa/web:bazel_repo_srcs",
         "//internal/api/dashboardspa/web:pnpm-lock.yaml",
     ],
     imports = ["."],
