@@ -44,7 +44,9 @@ type BdBackupSizeCheck struct {
 // NewBdBackupSizeCheck creates a size check against managed
 // <scope>/.beads/backup/ directories.
 func NewBdBackupSizeCheck(cityPath string) *BdBackupSizeCheck {
-	return &BdBackupSizeCheck{cityPath: cityPath, measureDir: duDirBytes}
+	// Use logical byte summation rather than `du -sk` (st_blocks*512), which
+	// reports bogus multi-billion-GB sizes on WSL drvfs/9p NTFS mounts.
+	return &BdBackupSizeCheck{cityPath: cityPath, measureDir: boundedSumDirBytes}
 }
 
 // NewBdBackupSizeCheckForConfig creates a size check using preloaded city
@@ -52,7 +54,7 @@ func NewBdBackupSizeCheck(cityPath string) *BdBackupSizeCheck {
 func NewBdBackupSizeCheckForConfig(cityPath string, cfg *config.City, cfgErr error) *BdBackupSizeCheck {
 	return &BdBackupSizeCheck{
 		cityPath:   cityPath,
-		measureDir: duDirBytes,
+		measureDir: boundedSumDirBytes,
 		scopeRoots: managedDoltScopeRootsForConfig(cityPath, cfg, cfgErr),
 	}
 }
@@ -67,7 +69,7 @@ func (c *BdBackupSizeCheck) Run(_ *CheckContext) *CheckResult {
 
 	measure := c.measureDir
 	if measure == nil {
-		measure = duDirBytes
+		measure = boundedSumDirBytes
 	}
 
 	var (

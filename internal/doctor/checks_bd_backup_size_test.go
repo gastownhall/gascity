@@ -209,3 +209,23 @@ func TestBdBackupSizeCheck_Name(t *testing.T) {
 		t.Errorf("Name() = %q, want %q", got, want)
 	}
 }
+
+func TestBdBackupSizeCheckDefaultMeasureUsesLogicalBytes(t *testing.T) {
+	cityDir := t.TempDir()
+	backupDir := filepath.Join(cityDir, ".beads", "backup")
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(backupDir, "manifest.json"), make([]byte, 107), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	c := NewBdBackupSizeCheck(cityDir)
+	res := c.Run(&CheckContext{CityPath: cityDir})
+	if res.Status != StatusOK {
+		t.Fatalf("Status = %v, want %v (msg=%q)", res.Status, StatusOK, res.Message)
+	}
+	if !strings.Contains(res.Message, "0.00 GB") {
+		t.Fatalf("Message = %q, want 0.00 GB", res.Message)
+	}
+}
