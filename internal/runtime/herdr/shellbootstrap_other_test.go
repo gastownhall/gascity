@@ -20,6 +20,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/shellquote"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 func TestNeutralBootstrapEnv(t *testing.T) {
@@ -176,7 +177,8 @@ func bootstrapProcess(t *testing.T, env map[string]string, program string, args 
 	bootstrapProcessReader(t, env, program, args, strings.NewReader(input))
 }
 
-func bootstrapProcessReader(t *testing.T, env map[string]string, program string, args []string, stdin io.Reader) {
+// The variadic descriptor parameter is the planned S3 scaffold.
+func bootstrapProcessReader(t *testing.T, env map[string]string, program string, args []string, stdin io.Reader, _ ...*os.File) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -189,6 +191,358 @@ func bootstrapProcessReader(t *testing.T, env map[string]string, program string,
 	if err != nil {
 		t.Fatalf("fixture process %s: %v; output %s", program, err, out)
 	}
+}
+
+// bootstrapTypeLines is the planned S1 scaffold for the delivery contract.
+//
+//nolint:unparam // The accepted RED scaffold returns nil until the builder implements the error contract.
+func bootstrapTypeLines(_ context.Context, w io.Writer, head []string, _ func(context.Context) error, tail []string) error {
+	for _, lines := range [][]string{head, tail} {
+		for _, line := range lines {
+			_, _ = io.WriteString(w, line+"\n")
+		}
+	}
+	return nil
+}
+
+// bootstrapAwaitReady is the planned S2 scaffold for the descriptor contract.
+func bootstrapAwaitReady(_ context.Context, _ *os.File) error {
+	return nil
+}
+
+type bootstrapLineRecorder struct {
+	writes []string
+}
+
+func (w *bootstrapLineRecorder) Write(p []byte) (int, error) {
+	w.writes = append(w.writes, string(p))
+	return len(p), nil
+}
+
+func TestBootstrapTypeLines(t *testing.T) {
+	t.Run("T1_ready_runs_between_head_and_tail", func(t *testing.T) {
+		var sink bootstrapLineRecorder
+		var atReady []string
+		calls := 0
+		ready := func(context.Context) error {
+			calls++
+			atReady = slices.Clone(sink.writes)
+			return nil
+		}
+		if err := bootstrapTypeLines(t.Context(), &sink, []string{"a"}, ready, []string{"b", "c"}); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 1 {
+			t.Fatalf("readiness calls = %d, want 1", calls)
+		}
+		if !slices.Equal(atReady, []string{"a\n"}) {
+			t.Errorf("writes at readiness = %q, want head only", atReady)
+		}
+		if !slices.Equal(sink.writes, []string{"a\n", "b\n", "c\n"}) {
+			t.Errorf("line writes = %q, want one unchanged line per write", sink.writes)
+		}
+	})
+	t.Run("T2_tail_waits_for_ready", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), testutil.ExecRaceTimeout)
+		var sink strings.Builder
+		reached, release, exited := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		done := make(chan error, 1)
+		ready := func(ctx context.Context) error {
+			close(reached)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		go func() {
+			defer close(exited)
+			done <- bootstrapTypeLines(ctx, &sink, []string{"head"}, ready, []string{"tail"})
+		}()
+		defer func() {
+			cancel()
+			<-exited
+		}()
+		select {
+		case <-reached:
+		case err := <-done:
+			t.Fatalf("sender completed without waiting for readiness: %v", err)
+		case <-ctx.Done():
+			t.Fatal("sender never reached readiness")
+		}
+		if got := sink.String(); got != "head\n" {
+			t.Errorf("bytes while readiness is withheld = %q, want head only", got)
+		}
+		close(release)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("sender did not finish after readiness")
+		}
+		if got := sink.String(); got != "head\ntail\n" {
+			t.Errorf("completed stream = %q", got)
+		}
+	})
+	t.Run("T3_ready_error_stops_delivery", func(t *testing.T) {
+		var sink strings.Builder
+		refused := errors.New("fixture readiness refused")
+		err := bootstrapTypeLines(t.Context(), &sink, []string{"head"}, func(context.Context) error {
+			return refused
+		}, []string{"tail"})
+		if !errors.Is(err, refused) {
+			t.Errorf("delivery error = %v, want readiness cause", err)
+		}
+		if got := sink.String(); got != "head\n" {
+			t.Errorf("bytes after readiness error = %q, want head only", got)
+		}
+	})
+	t.Run("T4_cancellation_stops_delivery", func(t *testing.T) {
+		t.Run("already_canceled", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			var sink strings.Builder
+			calls := 0
+			err := bootstrapTypeLines(ctx, &sink, []string{"head"}, func(context.Context) error {
+				calls++
+				return nil
+			}, []string{"tail"})
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("delivery error = %v, want cancellation", err)
+			}
+			if got := sink.String(); got != "" {
+				t.Errorf("canceled delivery wrote %q", got)
+			}
+			if calls != 0 {
+				t.Errorf("canceled delivery called readiness %d times", calls)
+			}
+		})
+		t.Run("canceled_at_ready", func(t *testing.T) {
+			bound, stop := context.WithTimeout(t.Context(), testutil.ExecRaceTimeout)
+			defer stop()
+			ctx, cancel := context.WithCancel(bound)
+			var sink strings.Builder
+			reached, exited := make(chan struct{}), make(chan struct{})
+			done := make(chan error, 1)
+			ready := func(ctx context.Context) error {
+				close(reached)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			go func() {
+				defer close(exited)
+				done <- bootstrapTypeLines(ctx, &sink, []string{"head"}, ready, []string{"tail"})
+			}()
+			defer func() {
+				cancel()
+				<-exited
+			}()
+			select {
+			case <-reached:
+				cancel()
+			case err := <-done:
+				t.Fatalf("sender completed without reaching readiness: %v", err)
+			case <-bound.Done():
+				t.Fatal("sender never reached readiness")
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("delivery error = %v, want cancellation", err)
+				}
+			case <-bound.Done():
+				t.Fatal("sender did not finish after cancellation")
+			}
+			if got := sink.String(); got != "head\n" {
+				t.Errorf("bytes after cancellation = %q, want head only", got)
+			}
+		})
+	})
+	t.Run("T5_write_errors_surface", func(t *testing.T) {
+		t.Run("head", func(t *testing.T) {
+			reader, writer := io.Pipe()
+			defer func() { _ = writer.Close() }()
+			if err := reader.Close(); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			var attempts bootstrapLineRecorder
+			err := bootstrapTypeLines(t.Context(), io.MultiWriter(&attempts, writer), []string{"head"}, func(context.Context) error {
+				calls++
+				return nil
+			}, []string{"tail"})
+			if !errors.Is(err, io.ErrClosedPipe) {
+				t.Errorf("delivery error = %v, want closed pipe", err)
+			}
+			if calls != 0 {
+				t.Errorf("readiness called %d times after head write failure", calls)
+			}
+			if !slices.Equal(attempts.writes, []string{"head\n"}) {
+				t.Errorf("writes attempted after head failure = %q", attempts.writes)
+			}
+		})
+		t.Run("tail", func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "typed-lines")
+			file, err := os.Create(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = file.Close() }()
+			var attempts bootstrapLineRecorder
+			err = bootstrapTypeLines(t.Context(), io.MultiWriter(&attempts, file), []string{"head"}, func(context.Context) error {
+				return file.Close()
+			}, []string{"tail", "must not follow"})
+			if !errors.Is(err, os.ErrClosed) {
+				t.Errorf("delivery error = %v, want closed output", err)
+			}
+			if got := bootstrapRead(t, path); got != "head\n" {
+				t.Errorf("bytes after tail write failure = %q, want head only", got)
+			}
+			if !slices.Equal(attempts.writes, []string{"head\n", "tail\n"}) {
+				t.Errorf("writes attempted after tail failure = %q", attempts.writes)
+			}
+		})
+	})
+	t.Run("T6_nothing_to_protect", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			head []string
+			want string
+		}{
+			{name: "empty"},
+			{name: "head_only", head: []string{"", "雪 'quoted' $literal"}, want: "\n雪 'quoted' $literal\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var sink strings.Builder
+				calls := 0
+				err := bootstrapTypeLines(t.Context(), &sink, tc.head, func(context.Context) error {
+					calls++
+					return nil
+				}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if calls != 0 {
+					t.Errorf("readiness calls = %d without a tail", calls)
+				}
+				if got := sink.String(); got != tc.want {
+					t.Errorf("stream = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+}
+
+// bootstrapReadyResult bounds the observation and joins the reader on failure.
+func bootstrapReadyResult(ctx context.Context, t *testing.T, reader *os.File) error {
+	t.Helper()
+	bound, cancel := context.WithTimeout(t.Context(), testutil.ExecRaceTimeout)
+	defer cancel()
+	done, exited := make(chan error, 1), make(chan struct{})
+	go func() {
+		defer close(exited)
+		done <- bootstrapAwaitReady(ctx, reader)
+	}()
+	defer func() {
+		_ = reader.Close()
+		<-exited
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-bound.Done():
+		t.Fatal("readiness observation did not finish within its bound")
+		return nil
+	}
+}
+
+func TestBootstrapAwaitReady(t *testing.T) {
+	t.Run("A1_byte_signals_ready", func(t *testing.T) {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = writer.Close() }()
+		defer func() { _ = reader.Close() }()
+		if _, err := writer.Write([]byte("r")); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), testutil.ExecRaceTimeout)
+		defer cancel()
+		if err := bootstrapReadyResult(ctx, t, reader); err != nil {
+			t.Fatalf("one byte with the writer still open did not signal readiness: %v", err)
+		}
+	})
+	t.Run("A2_eof_before_byte_is_an_error", func(t *testing.T) {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = reader.Close() }()
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), testutil.ExecRaceTimeout)
+		defer cancel()
+		err = bootstrapReadyResult(ctx, t, reader)
+		if err == nil {
+			t.Fatal("EOF before a readiness byte was accepted")
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("EOF was reported as a context error: %v", err)
+		}
+	})
+	t.Run("A3_ctx_ends_the_wait", func(t *testing.T) {
+		for _, name := range []string{"canceled", "deadline"} {
+			t.Run(name, func(t *testing.T) {
+				reader, writer, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = reader.Close() }()
+				defer func() { _ = writer.Close() }()
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				want := context.Canceled
+				if name == "deadline" {
+					ctx, cancel = context.WithDeadline(t.Context(), time.Unix(1, 0))
+					defer cancel()
+					want = context.DeadlineExceeded
+				}
+				if err := bootstrapReadyResult(ctx, t, reader); !errors.Is(err, want) {
+					t.Errorf("readiness error = %v, want %v", err, want)
+				}
+			})
+		}
+	})
+}
+
+func TestBootstrapProcessDescriptor(t *testing.T) {
+	t.Run("P1_helper_owns_and_delivers_descriptor", func(t *testing.T) {
+		f := newBootstrapFixture(t)
+		env := maps.Clone(f.env())
+		env["GC_F5_READY_FD"] = "3"
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = reader.Close() }()
+		defer func() { _ = writer.Close() }()
+		bootstrapProcessReader(t, env, f.tool, nil, strings.NewReader(""), writer)
+		if err := writer.Close(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("parent descriptor close = %v, want helper to have closed it", err)
+		}
+		got, err := io.ReadAll(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "r" {
+			t.Errorf("inherited descriptor bytes = %q, want r", got)
+		}
+	})
 }
 
 // bootstrapTypeSlowly types lines into a shell's piped stdin one at a time,
@@ -244,7 +598,7 @@ func newBootstrapFixture(t *testing.T) bootstrapFixture {
 		write(filepath.Join(f.home, name), f.histories[name])
 	}
 	f.tool = filepath.Join(f.home, "tool shell's path")
-	write(f.tool, "#!/bin/sh\nexport GC_F5_TOOL_SELECTED=yes\nexec /bin/sh \"$@\"\n")
+	write(f.tool, "#!/bin/sh\nexport GC_F5_TOOL_SELECTED=yes\nif [ -n \"${GC_F5_READY_FD:-}\" ]; then printf r >&\"$GC_F5_READY_FD\"; fi\nexec /bin/sh \"$@\"\n")
 	f.agent = filepath.Join(f.home, "fixture-agent")
 	filter := "^(SHELL|ENV|HISTFILE|PATH|GC_F5_[^=]*|GC_AGENT|GC_CITY|GC_SESSION_ID|HERDR_PANE_ID)="
 	toolCommand := "/usr/bin/env | /usr/bin/grep -E " + shellquote.Quote(filter) + " | /usr/bin/sort > \"$GC_F5_OUT/tool-env\""
