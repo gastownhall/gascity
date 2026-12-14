@@ -182,12 +182,12 @@ func TestWriteAuthMiddleware_RejectsReadAudienceGrant(t *testing.T) {
 	}
 }
 
-// v1 scope boundary: read-auth gates only the typed /v0/city/{name} reads.
-// Supervisor-scope reads, the aggregate event feed, the dashboard host /api/*
-// plane (a parallel per-city read surface), static, and the /svc/ pass-through
-// all fall through ungated in v1 — pinned here so the boundary is explicit and a
-// future narrowing/widening of the grammar is caught. Gating /api/* and
-// /v0/events is tracked follow-up under the supervisor-scope grant.
+// Scope boundary: read-auth gates only the per-city reads under /v0/city/{name}
+// and /api/city/{name}. Supervisor-scope reads, the aggregate event feed, the
+// dashboard plane's host-level /api routes, static, and the /svc/ pass-through
+// fall through ungated — pinned here so the boundary is explicit and a future
+// narrowing/widening of the grammar is caught. Gating /v0/events is tracked
+// follow-up under the supervisor-scope grant.
 func TestReadAuthMiddleware_PassesThroughNonCityPaths(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	pub, _ := mustKeypair(t)
@@ -195,10 +195,11 @@ func TestReadAuthMiddleware_PassesThroughNonCityPaths(t *testing.T) {
 		"/v0/cities",
 		"/health",
 		"/openapi.json",
-		"/v0/events",                       // supervisor-scope aggregate feed (deferred)
-		"/v0/events/stream",                // supervisor-scope aggregate SSE (deferred)
-		"/api/city/acme/supervisor-status", // dashboard host plane per-city read (deferred)
-		"/api/city/acme/runs/r-1/detail",   // dashboard host plane per-city read (deferred)
+		"/v0/events",        // supervisor-scope aggregate feed (deferred)
+		"/v0/events/stream", // supervisor-scope aggregate SSE (deferred)
+		"/api/health",       // dashboard host-level route
+		"/api/git/commits",  // dashboard host-level route
+		"/api/city/",        // no city name
 		"/v0/city/acme/svc/foo",
 		"/v0/city/acme/", // empty sub-resource
 		"/v0/city",

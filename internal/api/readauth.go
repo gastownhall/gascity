@@ -15,27 +15,31 @@ import (
 // Read-auth gates per-city reads on a signed, single-use, request-bound grant
 // when a verifying key is configured. It is the read-side twin of write-auth: it
 // covers every GET/HEAD to an already-registered city on the typed per-city API
-// (the routes under /v0/city/{cityName}), so a deployment can require an
-// authenticated grant to read a city's beads, mail, sessions, and agent
-// transcripts rather than trusting network position. It is opt-in hardening: with
-// no key configured the middleware is not installed and reads follow the prior
-// behavior; with a key configured it is fail-closed — every city-scoped read must
-// present a valid grant minted by the configured trusted authority.
+// (the routes under /v0/city/{cityName}) and on the dashboard host plane's
+// per-city routes (under /api/city/{cityName}), so a deployment can require an
+// authenticated grant to read a city's beads, mail, sessions, agent transcripts,
+// and dashboard run views rather than trusting network position. It is opt-in
+// hardening: with no key configured the middleware is not installed and reads
+// follow the prior behavior; with a key configured it is fail-closed — every
+// city-scoped read must present a valid grant minted by the configured trusted
+// authority.
 //
-// Scope boundary: this covers ONLY the typed /v0/city/{cityName} read routes. It
-// deliberately does NOT gate the supervisor-scope aggregate event feed
-// (/v0/events, /v0/events/stream — which multiplex per-city events across all
-// running cities) nor the default-on dashboard host plane (/api/*, including its
-// /api/city/{cityName}/* per-city samplers, run detail/diff, and config reads),
-// which expose per-city data on the same listener. Those surfaces are covered by
-// the grant-minting authority/edge when it fronts the whole listener; gating them
-// in-process is follow-up work under the supervisor-scope grant. See the
-// ReadAuthVerifyKey config doc for the operator guidance.
+// Scope boundary: this covers ONLY those per-city routes. It deliberately does
+// NOT gate the supervisor-scope aggregate event feed (/v0/events,
+// /v0/events/stream — which multiplex per-city events across all running
+// cities) nor the dashboard host plane's host-level routes outside /api/city/
+// (health, builds, git commits), which are served on the same listener. Those
+// surfaces are covered by the grant-minting authority/edge when it fronts the
+// whole listener; gating them in-process is follow-up work under the
+// supervisor-scope grant. See the ReadAuthVerifyKey config doc for the operator
+// guidance.
 //
 // The bundled first-party callers (the gc API client and dashboard SPA) mint no
-// grant, so enabling the gate turns their direct /v0/city reads away with a clear
-// 401; an authority-fronted deployment supplies grants out of band rather than
-// minting them in this process.
+// grant, so enabling the gate turns their direct /v0/city and /api/city reads
+// away with a clear 401; an authority-fronted deployment supplies grants out of
+// band rather than minting them in this process. The dashboard plane's own
+// self-reads of /v0 go through the in-process loopback transport, which this
+// gate does not wrap.
 const (
 	readAuthHeader   = "X-GC-City-Read"
 	readAuthAudience = "gc-city-read"
@@ -71,7 +75,7 @@ func readAuthMiddleware(v *citywriteauth.Verifier, next http.Handler) http.Handl
 			next.ServeHTTP(w, r)
 			return
 		}
-		city, ok := cityScopedObjectPath(r.URL.Path)
+		city, ok := cityScopedReadPath(r.URL.Path)
 		if !ok {
 			next.ServeHTTP(w, r)
 			return
@@ -104,6 +108,21 @@ func readAuthMiddleware(v *citywriteauth.Verifier, next http.Handler) http.Handl
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// cityScopedReadPath returns the city a read targets on the typed per-city API
+// (/v0/city/{cityName}/...) or on the dashboard host plane's per-city routes
+// (/api/city/{cityName}/...).
+func cityScopedReadPath(path string) (string, bool) {
+	if city, ok := cityScopedObjectPath(path); ok {
+		return city, true
+	}
+	rest, ok := strings.CutPrefix(path, "/api/city/")
+	if !ok {
+		return "", false
+	}
+	city, _, _ := strings.Cut(rest, "/")
+	return city, city != ""
 }
 
 // Pre-serialized RFC 9457 problem responses for the read-auth gate. Like the

@@ -15,14 +15,14 @@ import (
 //
 // Those self-reads intentionally bypass the read-auth gate. The gate exists to
 // stop city reads from network position; a self-read is the supervisor reading
-// its own state to serve the /api/* plane, which is itself documented as
-// outside the read-auth gate (an authority fronting the whole listener protects
-// /api/* — and the self-read is behind that same boundary). Routing the
-// self-read back through the network listener would instead hand it a read-auth
-// 401 whenever read-auth is enabled, silently degrading the dashboard health and
-// run views. Dispatching against the inner handler keeps the self-read on the
-// same typed handlers without the edge middleware (auth, host allow-listing,
-// CORS) that only applies to external callers.
+// its own state for the plane's per-city samplers and run views. The plane
+// serves those only under /api/city/{name}/*, where read-auth, when enabled,
+// already requires the caller's grant. Routing the self-read back through the
+// network listener would instead hand it a read-auth 401 whenever read-auth is
+// enabled, silently degrading the dashboard health and run views. Dispatching
+// against the inner handler keeps the self-read on the same typed handlers
+// without the edge middleware (auth, host allow-listing, CORS) that only
+// applies to external callers.
 func (sm *SupervisorMux) LoopbackTransport() http.RoundTripper {
 	return loopbackTransport{h: http.HandlerFunc(sm.ServeHTTP)}
 }

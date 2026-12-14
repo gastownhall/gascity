@@ -485,6 +485,7 @@ go_test(
         "principal_test.go",
         "program_status_test.go",
         "read_model_no_get_test.go",
+        "readauth_dashboard_test.go",
         "readauth_test.go",
         "relic_census_state_test.go",
         "request_id_test.go",
