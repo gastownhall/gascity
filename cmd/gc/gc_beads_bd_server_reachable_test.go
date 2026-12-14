@@ -31,6 +31,7 @@ func TestServerReachableReflectsDoltExit(t *testing.T) {
 	}
 	src := string(scriptBytes)
 	serverSQL := extractShellFunction(t, src, "server_sql")
+	doltClient := extractShellFunction(t, src, "dolt_client")
 	serverReachable := extractShellFunction(t, src, "server_reachable")
 
 	cases := []struct {
@@ -50,6 +51,7 @@ func TestServerReachableReflectsDoltExit(t *testing.T) {
 			// connect_host is overridden so the test exercises only the
 			// reachability decision, not host resolution.
 			script := "connect_host() { printf '127.0.0.1'; }\n" +
+				doltClient + "\n" +
 				serverSQL + "\n" +
 				serverReachable + "\n" +
 				"server_reachable\n"
@@ -61,10 +63,10 @@ func TestServerReachableReflectsDoltExit(t *testing.T) {
 				"DOLT_USER=root",
 				"DOLT_PASSWORD=",
 			)
-			runErr := cmd.Run()
+			output, runErr := cmd.CombinedOutput()
 			gotOK := runErr == nil
 			if gotOK != tc.wantOK {
-				t.Fatalf("server_reachable ok=%v, want %v (fake dolt exit %d)", gotOK, tc.wantOK, tc.doltExit)
+				t.Fatalf("server_reachable ok=%v, want %v (fake dolt exit %d); command error: %v; output:\n%s", gotOK, tc.wantOK, tc.doltExit, runErr, output)
 			}
 		})
 	}

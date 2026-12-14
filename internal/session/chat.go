@@ -892,9 +892,7 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 	// its calls stop once the lease lapses or moves.
 	lease, release, err := m.leaseRuntime(ctx, by, id, sessName, 0)
 	if err != nil {
-		if unroute != nil {
-			unroute()
-		}
+		releaseRoute(unroute)
 		return err
 	}
 	defer release()
@@ -926,9 +924,7 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 		err = fmt.Errorf("%w: %s", ErrSessionStopping, id)
 	}
 	if err != nil {
-		if unroute != nil {
-			unroute()
-		}
+		releaseRoute(unroute)
 		return err
 	}
 	b = fresh
@@ -949,9 +945,7 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 	// minted over a runtime that may be live.
 	upAndAlive, err := m.leasedLiveness(id, sessName, hints.ProcessNames)
 	if err != nil {
-		if unroute != nil {
-			unroute()
-		}
+		releaseRoute(unroute)
 		return err
 	}
 
@@ -982,16 +976,12 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 		// alongside its replacement" scenario. No fresh-create to roll back,
 		// so unroute and propagate before Start.
 		if orphanErr := m.killExistingOrphans(ctx, id); orphanErr != nil {
-			if unroute != nil {
-				unroute()
-			}
+			releaseRoute(unroute)
 			return fmt.Errorf("pre-start orphan cleanup: %w", orphanErr)
 		}
 		minted, err := m.mintStart(ctx, lease, by.Kind, &b, strings.TrimSpace(b.Metadata["continuation_reset_pending"]) != "")
 		if err != nil {
-			if unroute != nil {
-				unroute()
-			}
+			releaseRoute(unroute)
 			return err
 		}
 		inc, provisional = &minted, true
@@ -1012,18 +1002,20 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 					// to strip, so a relaunch would repeat this failure
 					// verbatim. Propagate the original start error rather than
 					// reporting a start that never happened.
-					if unroute != nil {
-						unroute()
-					}
+					releaseRoute(unroute)
 					return startFailure(resumeCommand, b.Metadata, err)
 				}
 				started = retried
-			case errors.Is(err, runtime.ErrSessionExists) && m.sp.IsRunning(sessName):
+			case errors.Is(err, runtime.ErrSessionExists):
 				// The runtime came up past the fresh read (a start that took
 				// no lease, or a resume of ours that returned before
-				// confirming it: the canceled stale-key wait below). The
-				// resume converged on it: the mint is withdrawn, and active
-				// state is persisted below with the binding of that runtime.
+				// confirming it: the canceled stale-key wait below). When a
+				// fresh read finds it running, the resume converged on it: the
+				// mint is withdrawn, and active state is persisted below with
+				// the binding of that runtime.
+				if convErr := m.convergedOnRunning(err, sessName, unroute, resumeCommand, b.Metadata); convErr != nil {
+					return convErr
+				}
 				if !m.unmintStart(*inc, &b) {
 					provisional = false
 					// The route stays: the runtime it routes to is up.
@@ -1031,9 +1023,7 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 				}
 				inc, provisional, converged = nil, false, true
 			default:
-				if unroute != nil {
-					unroute()
-				}
+				releaseRoute(unroute)
 				return startFailure(resumeCommand, b.Metadata, err)
 			}
 		} else {
@@ -1057,12 +1047,16 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 			// sees the suspended-state bead, reads the runtime up, and
 			// persists "active" with the runtime's binding. The mint stands:
 			// the process launched carries it, and so does its first turn.
-			if unroute != nil {
-				unroute()
-			}
+			releaseRoute(unroute)
 			return err
 		}
-		if !m.sp.IsRunning(sessName) {
+		// An unreadable runtime may be up: a fresh retry would clear its
+		// resume identity and start a second one. The next attempt converges.
+		up, upErr := m.runningOrUnroute(sessName, unroute)
+		if upErr != nil {
+			return upErr
+		}
+		if !up {
 			retried, err := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, nil, unroute, lease, inc, &turn)
 			if err != nil {
 				return err
@@ -1169,8 +1163,98 @@ func (m *Manager) ensureDeliverable(ctx context.Context, by Actor, id string, b 
 // cache: the tmux state cache can show a crashed agent alive for seconds,
 // and a crash never invalidates it (mc-48az4). Alive is by processNames;
 // with none (and none the runtime published) a running pane reads alive.
+//
+// A composite in front of the backend (hybrid) routes by name and does not
+// claim the fresh read for a leaf that may not have it, so its own read
+// answers from the leaf's cache. The fresh read is the leaf's, when the leaf
+// serving the name has it. A leaf the composite cannot vouch for (auto before
+// SeedRoutes) that reads not running is also asked of the composite, whose
+// read covers its other backend.
 func (m *Manager) freshLiveness(sessName string, processNames []string) (runtime.Liveness, error) {
-	return runtime.ObserveLivenessSince(m.sp, sessName, processNames, time.Now())
+	now := time.Now()
+	leaf, labels, known := runtime.ResolveBackend(m.sp, sessName)
+	if _, fresh := leaf.(runtime.FreshLivenessObserver); !fresh || len(labels) == 0 {
+		return runtime.ObserveLivenessSince(m.sp, sessName, processNames, now)
+	}
+	live, err := runtime.ObserveLivenessSince(leaf, sessName, processNames, now)
+	if err != nil || live.Running || known {
+		return live, err
+	}
+	if other, otherErr := runtime.ObserveLivenessSince(m.sp, sessName, processNames, now); otherErr != nil || other.Running {
+		return other, otherErr
+	}
+	return live, nil
+}
+
+// runtimeRunning reports whether sessName's runtime is running, for a start
+// path to decide whether it is up. A provider's IsRunning can answer false
+// for a live runtime (tmux's state cache), so a false is confirmed by a fresh
+// read (freshLiveness). A fresh read that fails returns its error, wrapping
+// [runtime.ErrRuntimeUnavailable] when the runtime could not be read: an
+// unreadable runtime is neither running nor absent, and the caller must not
+// start, scan for orphans or reset resume state on it. Only Running counts: a
+// corpse is not running and still reaches Start.
+//
+// Only a provider that can read fresh has a cached false to confirm: for any
+// other the IsRunning false stands and no liveness read is taken, since a
+// start path must not add a read to a provider that never had one.
+func (m *Manager) runtimeRunning(sessName string) (bool, error) {
+	if m.sp.IsRunning(sessName) {
+		return true, nil
+	}
+	leaf, _, _ := runtime.ResolveBackend(m.sp, sessName)
+	_, leafFresh := leaf.(runtime.FreshLivenessObserver)
+	_, topFresh := m.sp.(runtime.FreshLivenessObserver)
+	if !leafFresh && !topFresh {
+		return false, nil
+	}
+	live, err := m.freshLiveness(sessName, nil)
+	if err != nil {
+		return false, fmt.Errorf("confirming %q is not running: %w", sessName, err)
+	}
+	return live.Running, nil
+}
+
+// releaseRoute releases the ACP route a start path holds, when it holds one
+// (unroute is nil for a provider that is not routed).
+func releaseRoute(unroute func()) {
+	if unroute != nil {
+		unroute()
+	}
+}
+
+// runningOrUnroute is runtimeRunning for a start path that holds an ACP route:
+// when the runtime cannot be read it releases the route before returning the
+// error, since the caller abandons the start.
+func (m *Manager) runningOrUnroute(sessName string, unroute func()) (bool, error) {
+	running, err := m.runtimeRunning(sessName)
+	if err != nil && unroute != nil {
+		unroute()
+	}
+	return running, err
+}
+
+// convergedOnRunning handles a failed Start (startErr) and returns nil only
+// when the start converged: Start refused because sessName's runtime already
+// exists and is running, as when another caller resumed it first. Otherwise it
+// releases the ACP route and returns the error to surface: startErr labeled
+// by startFailure for cmd and meta (a failed resume or a failed start) or, when
+// the runtime cannot be read, that error also matching the read's failure.
+func (m *Manager) convergedOnRunning(startErr error, sessName string, unroute func(), cmd string, meta map[string]string) error {
+	var err error
+	if errors.Is(startErr, runtime.ErrSessionExists) {
+		var running bool
+		if running, err = m.runtimeRunning(sessName); err == nil && running {
+			return nil
+		}
+	}
+	if unroute != nil {
+		unroute()
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", startFailure(cmd, meta, startErr), err)
+	}
+	return startFailure(cmd, meta, startErr)
 }
 
 // leasedLiveness is the fresh read (freshLiveness) a start of row id decides
@@ -1195,7 +1279,24 @@ func (m *Manager) liveAgent(sessName string, processNames []string) bool {
 	return err == nil && live.Running && live.Alive
 }
 
-func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id string, inc Incarnation, b beads.Bead, sessName, resumeCommand string, hints runtime.Config) error {
+// StartRuntimeWitness is the session layer's evidence for how a runtime-only
+// start resolved. A caller can distinguish its own Provider.Start attempt
+// from an IsRunning reuse without inferring that fact from provider metadata.
+type StartRuntimeWitness uint8
+
+const (
+	// StartRuntimeWitnessUnknown means the start returned before its reuse or
+	// provider-start decision was made.
+	StartRuntimeWitnessUnknown StartRuntimeWitness = iota
+	// StartRuntimeWitnessReused means the locked running check found a runtime
+	// and Provider.Start was not called.
+	StartRuntimeWitnessReused
+	// StartRuntimeWitnessProviderStart means Provider.Start was attempted,
+	// whether or not the provider returned an error.
+	StartRuntimeWitnessProviderStart
+)
+
+func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id string, inc Incarnation, b beads.Bead, sessName, resumeCommand string, hints runtime.Config, witness *StartRuntimeWitness) error {
 	// It runs under its caller's lease (by.Lease) and takes none: without
 	// one it refuses rather than start outside the lease.
 	if by.Lease == nil {
@@ -1213,7 +1314,12 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id str
 	}
 	transport, _ := m.transportForBead(b, sessName)
 	unroute := m.routeACPIfNeeded(b.Metadata["provider"], transport, sessName)
-	if m.sp.IsRunning(sessName) {
+	running, runErr := m.runningOrUnroute(sessName, unroute)
+	if runErr != nil {
+		return runErr
+	}
+	if running {
+		*witness = StartRuntimeWitnessReused
 		return nil
 	}
 	if resumeCommand == "" {
@@ -1252,11 +1358,10 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id str
 	// work bead. This is the reconciler respawn bridge on a stable/reused bead
 	// ID. No fresh-create to roll back, so unroute and propagate before Start.
 	if orphanErr := m.killExistingOrphans(ctx, id); orphanErr != nil {
-		if unroute != nil {
-			unroute()
-		}
+		releaseRoute(unroute)
 		return fmt.Errorf("pre-start orphan cleanup: %w", orphanErr)
 	}
+	*witness = StartRuntimeWitnessProviderStart
 	if err := m.sp.Start(ctx, sessName, cfg); err != nil {
 		switch {
 		// A capacity refusal says nothing about the resume key; it takes the
@@ -1269,18 +1374,17 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id str
 			if !retried {
 				// The recovery declined: nothing to strip, so a relaunch would
 				// repeat this failure verbatim. Propagate the original error.
-				if unroute != nil {
-					unroute()
-				}
+				releaseRoute(unroute)
 				return startFailure(resumeCommand, b.Metadata, err)
 			}
 			started = retried
-		case errors.Is(err, runtime.ErrSessionExists) && m.sp.IsRunning(sessName):
+		case errors.Is(err, runtime.ErrSessionExists):
+			if convErr := m.convergedOnRunning(err, sessName, unroute, resumeCommand, b.Metadata); convErr != nil {
+				return convErr
+			}
 			return err
 		default:
-			if unroute != nil {
-				unroute()
-			}
+			releaseRoute(unroute)
 			return startFailure(resumeCommand, b.Metadata, err)
 		}
 	} else {
@@ -1289,12 +1393,14 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id str
 	}
 	if started && b.Metadata["session_key"] != "" {
 		if err := m.staleKeyDetectionWaiter(ctx, sessName); err != nil {
-			if unroute != nil {
-				unroute()
-			}
+			releaseRoute(unroute)
 			return err
 		}
-		if !m.sp.IsRunning(sessName) {
+		up, upErr := m.runningOrUnroute(sessName, unroute)
+		if upErr != nil {
+			return upErr
+		}
+		if !up {
 			if _, err := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, nil, unroute, nil, nil, &turn); err != nil {
 				return err
 			}
@@ -1714,16 +1820,28 @@ func (m *Manager) Start(ctx context.Context, by Actor, id, resumeCommand string,
 // incarnation the caller's PreWake minted under that lease
 // (MintIncarnation).
 func (m *Manager) StartRuntimeOnly(ctx context.Context, by Actor, id string, inc Incarnation, resumeCommand string, hints runtime.Config) error {
+	_, err := m.StartRuntimeOnlyWithWitness(ctx, by, id, inc, resumeCommand, hints)
+	return err
+}
+
+// StartRuntimeOnlyWithWitness is StartRuntimeOnly and reports how its
+// session-layer start decision resolved. Reused means the locked IsRunning
+// check found an existing runtime and Provider.Start was not called;
+// ProviderStart means Provider.Start was attempted, even if it returned an
+// error. Unknown means the method returned before either decision.
+func (m *Manager) StartRuntimeOnlyWithWitness(ctx context.Context, by Actor, id string, inc Incarnation, resumeCommand string, hints runtime.Config) (StartRuntimeWitness, error) {
+	witness := StartRuntimeWitnessUnknown
 	if err := m.checkStarter(by); err != nil {
-		return err
+		return witness, err
 	}
-	return withSessionMutationLock(id, func() error {
+	err := withSessionMutationLock(id, func() error {
 		b, sessName, err := m.sessionBead(id)
 		if err != nil {
 			return err
 		}
-		return m.ensureRunningRuntimeOnly(ctx, by, id, inc, b, sessName, resumeCommand, hints)
+		return m.ensureRunningRuntimeOnly(ctx, by, id, inc, b, sessName, resumeCommand, hints, &witness)
 	})
+	return witness, err
 }
 
 // Send starts or resumes the session as its actor may, then nudges the
@@ -2222,14 +2340,34 @@ func (m *Manager) TranscriptPath(id string, searchPaths []string) (string, error
 // session key) from a transcript that simply has not been written yet use this
 // instead of TranscriptPath, whose empty path is overloaded across all three.
 func (m *Manager) TranscriptPathClassified(id string, searchPaths []string) (string, TranscriptLookup, error) {
+	return m.transcriptPathClassified(id, searchPaths, false)
+}
+
+// TranscriptPathClaudeLayout resolves the session's transcript by the Claude
+// layout alone: the session key, then the work-directory slug under the Claude
+// projects roots in searchPaths. It never reads the Codex or Pi session trees,
+// whatever provider the session bead records, so its cost does not grow with
+// the number of rollouts on disk. A caller that parses only Claude-format
+// records (the kill guard) uses it so a session with no Claude transcript
+// reports TranscriptAbsent instead of paying for a walk that cannot help.
+func (m *Manager) TranscriptPathClaudeLayout(id string, searchPaths []string) (string, TranscriptLookup, error) {
+	return m.transcriptPathClassified(id, searchPaths, true)
+}
+
+// transcriptPathClassified implements TranscriptPathClassified. With
+// claudeLayout set, every discovery step looks as a Claude session would,
+// while the same-workdir ambiguity check still uses the recorded provider.
+func (m *Manager) transcriptPathClassified(id string, searchPaths []string, claudeLayout bool) (string, TranscriptLookup, error) {
 	b, _, err := m.loadSessionBead(id, true)
 	if err != nil {
 		return "", TranscriptAbsent, err
 	}
 	workDir := b.Metadata["work_dir"]
 	if workDir == "" {
-		if path := m.acpCaptureTranscriptPath(b); path != "" {
-			return path, TranscriptFound, nil
+		if !claudeLayout {
+			if path := m.acpCaptureTranscriptPath(b); path != "" {
+				return path, TranscriptFound, nil
+			}
 		}
 		return "", TranscriptNoWorkDir, nil
 	}
@@ -2237,17 +2375,23 @@ func (m *Manager) TranscriptPathClassified(id string, searchPaths []string) (str
 	if provider == "" {
 		provider = strings.TrimSpace(b.Metadata["provider"])
 	}
+	discoverAs := provider
+	if claudeLayout {
+		discoverAs = "claude"
+	}
 	if len(searchPaths) == 0 {
 		searchPaths = sessionlog.DefaultSearchPaths()
 	}
-	if path := workertranscript.DiscoverKeyedPath(searchPaths, provider, workDir, b.Metadata["session_key"]); path != "" {
+	if path := workertranscript.DiscoverKeyedPath(searchPaths, discoverAs, workDir, b.Metadata["session_key"]); path != "" {
 		return path, TranscriptFound, nil
 	}
 	// An ACP session's transcript is the capture gc wrote itself. A keyed
 	// native transcript (above) still wins; the workdir fallbacks below could
 	// return an unrelated provider's file.
-	if path := m.acpCaptureTranscriptPath(b); path != "" {
-		return path, TranscriptFound, nil
+	if !claudeLayout {
+		if path := m.acpCaptureTranscriptPath(b); path != "" {
+			return path, TranscriptFound, nil
+		}
 	}
 	// zcode carries no session_key — no session-id flag, no hook plugin — so
 	// the keyed lookup above can never hit for it and the ambiguity guard below
@@ -2256,7 +2400,7 @@ func (m *Manager) TranscriptPathClassified(id string, searchPaths []string) (str
 	// seats can share a name and epoch), and its continuation epoch.
 	if path := workertranscript.DiscoverScopedPath(
 		searchPaths,
-		provider,
+		discoverAs,
 		workDir,
 		b.Metadata["session_name"],
 		b.ID,
@@ -2285,14 +2429,14 @@ func (m *Manager) TranscriptPathClassified(id string, searchPaths []string) (str
 		for _, s := range sameWorkDirSessions {
 			sameWorkDirInfos = append(sameWorkDirInfos, infoFromPersistedBead(s))
 		}
-		if path := ResolveCodexTranscriptBySessionOrder(searchPaths, provider, workDir, b.ID, sameWorkDirInfos); path != "" {
+		if path := ResolveCodexTranscriptBySessionOrder(searchPaths, discoverAs, workDir, b.ID, sameWorkDirInfos); path != "" {
 			return path, TranscriptFound, nil
 		}
 		// Without a stable session key, multiple sessions sharing the same
 		// workdir cannot be mapped safely to a single transcript.
 		return "", TranscriptAmbiguous, nil
 	}
-	if path := workertranscript.DiscoverPath(searchPaths, provider, workDir, b.Metadata["session_key"]); path != "" {
+	if path := workertranscript.DiscoverPath(searchPaths, discoverAs, workDir, b.Metadata["session_key"]); path != "" {
 		return path, TranscriptFound, nil
 	}
 	return "", TranscriptAbsent, nil
