@@ -57,6 +57,7 @@ go_test(
         "//internal/config",
         "//internal/execenv",
         "//internal/pidutil",
+        "//internal/platform/filelock",
         "//internal/processgroup",
         "//internal/runtime",
         "//internal/supervisor",

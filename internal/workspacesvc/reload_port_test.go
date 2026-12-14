@@ -1,9 +1,6 @@
 package workspacesvc
 
 import (
-	"errors"
-	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,11 +10,14 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
-// TestReloadPortHelper records each launch before binding the optional fixed
-// port, then serves the manager's Unix socket using the standard helper.
+// TestReloadPortHelper records each launch, takes the optional exclusive lock
+// that stands in for a fixed port, then serves as the standard helper does.
+// Like a bound port, the lock is refused while another process holds it and is
+// released when its holder exits.
 func TestReloadPortHelper(t *testing.T) {
 	var args []string
 	for i, arg := range os.Args {
@@ -46,36 +46,28 @@ func TestReloadPortHelper(t *testing.T) {
 		t.Fatal("deliberate construction failure")
 	}
 	if args[0] != "" {
-		ln, err := net.Listen("tcp", args[0])
+		port, err := os.OpenFile(args[0], os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
-			t.Fatalf("listen fixed port: %v", err)
+			t.Fatal(err)
 		}
-		defer ln.Close() //nolint:errcheck // test helper cleanup
+		defer port.Close() //nolint:errcheck // test helper cleanup
+		lock, err := filelock.Acquire(port, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true})
+		if err != nil {
+			t.Fatalf("take fixed port: %v", err)
+		}
+		defer lock.Release() //nolint:errcheck // test helper cleanup
 	}
-	socketPath := os.Getenv("GC_SERVICE_SOCKET")
-	ln, err := net.Listen("unix", socketPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close() //nolint:errcheck // test helper cleanup
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "%s %s", r.Method, r.URL.Path) //nolint:errcheck // test helper
-	})
-	if err := http.Serve(ln, mux); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		t.Fatal(err)
-	}
+	TestProxyProcessHelper(t)
 }
 
 type reloadAttemptCase struct {
-	oldPort, newPort, mode string
-	old, wantReady         bool
-	wantAttempts           int
+	mode                      string
+	old, fixedPort, wantReady bool
+	wantAttempts              int
 }
 
 func TestReloadFixedPortReplacement(t *testing.T) {
-	testReloadAttempts(t, reloadAttemptCase{old: true, oldPort: "fixed", newPort: "fixed", wantReady: true, wantAttempts: 2})
+	testReloadAttempts(t, reloadAttemptCase{old: true, fixedPort: true, wantReady: true, wantAttempts: 2})
 }
 
 func TestReloadReplacementFailureRetriesOnce(t *testing.T) {
@@ -98,25 +90,16 @@ func testReloadAttempts(t *testing.T, tc reloadAttemptCase) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	dir := t.TempDir()
+	count := filepath.Join(dir, "starts")
+	port := ""
+	if tc.fixedPort {
+		port = filepath.Join(dir, "port")
 	}
-	addr := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
+	command := func(mode string) []string {
+		return []string{exe, "-test.run=^TestReloadPortHelper$", "--", port, count, mode}
 	}
-	port := func(value string) string {
-		if value == "fixed" {
-			return addr
-		}
-		return ""
-	}
-	count := filepath.Join(t.TempDir(), "starts")
-	command := func(address, mode string) []string {
-		return []string{exe, "-test.run=^TestReloadPortHelper$", "--", port(address), count, mode}
-	}
-	svc := config.Service{Name: "bridge", Kind: "proxy_process", Process: config.ServiceProcessConfig{Command: command(tc.oldPort, "old"), HealthPath: "/healthz"}}
+	svc := config.Service{Name: "bridge", Kind: "proxy_process", Process: config.ServiceProcessConfig{Command: command("old"), HealthPath: "/healthz"}}
 	rt := &testRuntime{cityPath: t.TempDir(), cityName: "test-city", cfg: &config.City{}, sp: runtime.NewFake(), store: beads.NewMemStore()}
 	mgr := NewManager(rt)
 	t.Cleanup(func() {
@@ -139,7 +122,7 @@ func testReloadAttempts(t *testing.T, tc reloadAttemptCase) {
 			t.Fatal(err)
 		}
 	}
-	svc.Process.Command = command(tc.newPort, tc.mode)
+	svc.Process.Command = command(tc.mode)
 	rt.cfg.Services = []config.Service{svc}
 	if err := mgr.Reload(); err != nil {
 		t.Fatal(err)
