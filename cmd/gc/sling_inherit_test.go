@@ -13,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
+	"github.com/gastownhall/gascity/internal/sling"
 )
 
 // slingInheritEnv returns a getenv over vars, the env seam inheritSlingInitiator
@@ -852,7 +853,7 @@ func TestSlingSourceWorkflowViewsStillOpenSuspended(t *testing.T) {
 	_, _, err := openSourceWorkflowStoresWithProvider(cfg, city, "", func(string) string { return "bd" }, func(dir string) (beads.Store, error) {
 		opened = append(opened, dir)
 		return beads.NewMemStore(), nil
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -862,4 +863,24 @@ func TestSlingSourceWorkflowViewsStillOpenSuspended(t *testing.T) {
 		}
 	}
 	t.Fatalf("source-workflow stores opened %v, missing %s", opened, parked)
+}
+
+// TestInheritSlingInitiator_PassesCallerRig proves the caller's own rig reaches
+// the claim-store opener as the caller rig, so a session in a suspended rig
+// still has that rig's claims read.
+func TestInheritSlingInitiator_PassesCallerRig(t *testing.T) {
+	var gotRig, gotClaim string
+	claimStores := func(callerRig, currentClaim string) ([]sling.SourceWorkflowStore, []sourceWorkflowStoreSkip, []string, error) {
+		gotRig, gotClaim = callerRig, currentClaim
+		return nil, nil, nil, nil
+	}
+	var stderr bytes.Buffer
+	env := slingInheritEnv(map[string]string{"GC_SESSION_NAME": "parked/worker", "GC_RIG": "parked"})
+	inheritSlingInitiator(&slingOpts{BeadOrFormula: "fo-work"}, claimStores, env, &stderr)
+	if gotRig != "parked" || gotClaim != "" {
+		t.Fatalf("claim stores opened for rig %q and claim %q, want rig \"parked\" and no claim", gotRig, gotClaim)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", stderr.String())
+	}
 }

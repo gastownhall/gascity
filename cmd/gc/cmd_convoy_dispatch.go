@@ -3654,10 +3654,14 @@ func openSourceWorkflowStores(cfg *config.City, cityPath, beadID string) ([]conv
 func openSourceWorkflowStoresWith(cfg *config.City, cityPath, beadID string, openStore func(string) (beads.Store, error)) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
 	return openSourceWorkflowStoresWithProvider(cfg, cityPath, beadID, func(scopeRoot string) string {
 		return rawBeadsProviderForScope(scopeRoot, cityPath)
-	}, openStore)
+	}, openStore, nil)
 }
 
-func openSourceWorkflowStoresWithProvider(cfg *config.City, cityPath, beadID string, providerForScope func(string) string, openStore func(string) (beads.Store, error), excluded ...map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
+// openSourceWorkflowStoresWithProvider opens every candidate source-workflow
+// store and lists each one that did not open as a skip. A store whose
+// normalized root is in closedRoots is never opened and is not a skip: the
+// caller left it out on purpose (openSlingClaimViews). Nil opens them all.
+func openSourceWorkflowStoresWithProvider(cfg *config.City, cityPath, beadID string, providerForScope func(string) string, openStore func(string) (beads.Store, error), closedRoots map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
 	candidates := convoyStoreCandidatesWithProvider(cfg, cityPath, beadID, providerForScope)
 	var (
 		stores   = make([]convoyStoreView, 0, len(candidates))
@@ -3665,7 +3669,7 @@ func openSourceWorkflowStoresWithProvider(cfg *config.City, cityPath, beadID str
 		firstErr error
 	)
 	for _, dir := range candidates {
-		if len(excluded) > 0 && len(excluded[0][normalizePathForCompare(dir)]) > 0 {
+		if len(closedRoots[normalizePathForCompare(dir)]) > 0 {
 			continue
 		}
 		store, err := openStore(dir)

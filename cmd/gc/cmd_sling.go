@@ -574,13 +574,14 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 	// openSourceWorkflowViews opens every candidate source-workflow store
 	// through its authoritative provider. It tolerates a store that fails to
 	// open: the views that opened come back, and each store that did not is
-	// listed as a skip for its caller to judge.
-	openSourceWorkflowViews := func(excluded map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
+	// listed as a skip for its caller to judge. Only the claim stores pass
+	// closedRoots; the singleton scan reads every store.
+	openSourceWorkflowViews := func(closedRoots map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
 		return openSourceWorkflowStoresWithProvider(cfg, cityPath, "", func(scopeRoot string) string {
 			return authoritativeBeadsProviderForScope(scopeRoot, cityPath)
 		}, func(dir string) (beads.Store, error) {
 			return openAuthoritativeStoreAtForCity(dir, cityPath)
-		}, excluded)
+		}, closedRoots)
 	}
 	var eventRecorder events.Recorder
 	if !dryRun {

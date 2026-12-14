@@ -5216,7 +5216,7 @@ func TestSlingSourceWorkflowStoreCandidatesUseAuthoritativeProviders(t *testing.
 	}, func(dir string) (beads.Store, error) {
 		providers[dir] = authoritativeBeadsProviderForScope(dir, cityPath)
 		return beads.NewMemStore(), nil
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("openSourceWorkflowStoresWith: %v", err)
 	}
