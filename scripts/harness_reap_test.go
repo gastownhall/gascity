@@ -392,12 +392,15 @@ func sigQuitCaught(t *testing.T, pid int) (caught, ignored, known bool) {
 // that job control learns died from an uncaught signal, never for a clean
 // exit — which is why the case asserts on that message as well as on SigCgt.
 func TestGoTestShardTrapsQuitInsteadOfCoreDumping(t *testing.T) {
-	// Force RLIMIT_CORE=0 for the fixture processes this test spawns so a
-	// pre-fix run cannot leave a real core file or a coredumpctl entry
-	// behind — the very artifact this bug exists to drive to zero. Bash's
-	// job-control death report (asserted below) reflects signal disposition
-	// independently of whether a core was actually written, so this does not
-	// weaken the assertion.
+	// Force RLIMIT_CORE=0 for the fixture processes this test spawns. With a
+	// pipe core_pattern (systemd-coredump here) the kernel ignores
+	// RLIMIT_CORE, so a QUIT death still leaves a coredumpctl record; the
+	// fixture body traps QUIT, so no fixture process dies of it. The limit
+	// still matters for a pre-fix job leader, which can die of QUIT and dump
+	// core on a host whose core_pattern is a plain file. Bash's job-control
+	// death report (asserted below) reflects signal disposition independently
+	// of whether a core was actually written, so this does not weaken the
+	// assertion.
 	var oldRlimit syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_CORE, &oldRlimit); err != nil {
 		t.Fatalf("get RLIMIT_CORE: %v", err)
@@ -433,13 +436,24 @@ func TestGoTestShardTrapsQuitInsteadOfCoreDumping(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pidFile := filepath.Join(t.TempDir(), "descendant.pid")
 
-			// A plain sleeping descendant is enough to resolve the job's
-			// process group (it inherits jobPgid; nothing in this chain calls
-			// setpgid) and to show whether the supervised job is reaped or
-			// orphaned afterward.
+			// The body traps QUIT itself, so no fixture process dies of the
+			// signal: a bash /bin/sh discards a group QUIT that lands before
+			// the trap exists, and the unfixed shape then never exits. The pid
+			// is written only after the sleeper exists, so the test cannot
+			// signal the group in the gap between the pid and the fork. The
+			// hold (quitHoldSeconds) keeps the body alive past the pid write,
+			// so the test's QUIT always lands in the window that ga-2g2c6xnl
+			// lost it in. A plain sleeping descendant is enough to resolve the
+			// job's process group (it inherits jobPgid; nothing in this chain
+			// calls setpgid) and to show whether the supervised job is reaped
+			// or orphaned afterward.
 			fixture := newReapFixture(t, fmt.Sprintf(`
-    echo $$ > %q; sleep %d & wait $!; sleep %d
-`, pidFile, quitHoldSeconds, fixtureLifetimeSeconds))
+    trap 'exit 131' QUIT
+    sleep %d &
+    echo $$ > %q
+    sleep %d & wait $!
+    wait
+`, fixtureLifetimeSeconds, pidFile, quitHoldSeconds))
 
 			cmd := fixture.start(t)
 			descendant := waitForPIDFile(t, pidFile)
