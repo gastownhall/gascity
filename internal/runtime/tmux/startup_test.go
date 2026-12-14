@@ -3250,6 +3250,20 @@ func TestCodexStartupLongFoldedPromptUsesFile(t *testing.T) {
 	}
 }
 
+// A one-shot launch never delivers its startup nudge (finishLaunch returns
+// before that step), so folding must not add it to the command line either.
+func TestCodexOneShotLaunchLeavesPromptUnchanged(t *testing.T) {
+	cfg := runtime.Config{Command: "codex exec", ProviderName: "codex", Lifecycle: runtime.LifecycleOneShot, PromptSuffix: shellquote.Quote("ROLE PRIME"), Nudge: "CLAIM WORK"}
+	command, _, err := buildLaunchCommand("test", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := shellquote.Split(command)
+	if got, want := args[len(args)-1], "ROLE PRIME"; got != want {
+		t.Fatalf("one-shot prompt = %q, want %q", got, want)
+	}
+}
+
 func TestCodexResumeKeepsSeparateNudge(t *testing.T) {
 	cfg := runtime.Config{Command: "wrapper resume", ProviderName: "codex", Nudge: "CLAIM WORK"}
 	ops := &fakeStartOps{hasSessionResult: true}

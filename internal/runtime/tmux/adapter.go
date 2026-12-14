@@ -2736,9 +2736,10 @@ func buildLaunchCommand(name string, cfg runtime.Config) (fullCommand, promptFil
 // tmux keystrokes immediately after process launch can interrupt that turn while
 // MCP servers are still starting, leaving only the short nudge in the durable
 // transcript. One argv turn makes the behavioral prime and first task atomic.
-// Other providers retain the established separate-nudge behavior.
+// Other providers retain the established separate-nudge behavior. A one-shot
+// launch never delivers its nudge (see finishLaunch), so nothing is folded.
 func codexInitialPrompt(cfg runtime.Config) (string, bool) {
-	if cfg.PromptSuffix == "" || cfg.Nudge == "" {
+	if cfg.PromptSuffix == "" || cfg.Nudge == "" || cfg.Lifecycle == runtime.LifecycleOneShot {
 		return cfg.PromptSuffix, false
 	}
 	if cfg.ProviderName != "codex" {
