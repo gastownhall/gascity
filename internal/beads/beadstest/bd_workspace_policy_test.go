@@ -180,6 +180,42 @@ func TestA(t *testing.T) {
 }`,
 		},
 		{
+			name: "a bd written as a test script is a stub, not the real bd",
+			src: header + `func TestA(t *testing.T) {
+	scope := t.TempDir()
+	bdPath := writeNamedTestScript(t, "owned-bd.sh", "#!/bin/sh\n")
+	wantBDArgs := []string{"init", "--server", scope}
+	runOp(t, "BD_BIN="+bdPath, wantBDArgs)
+}`,
+		},
+		{
+			name: "a stub bd through the plain script writer is exempt",
+			src: header + `func TestA(t *testing.T) {
+	dir := t.TempDir()
+	bdBinary := writeTestScript(t, "bd", 0, "")
+	runExternal(t, dir, bdBinary, "init")
+}`,
+		},
+		{
+			name: "a stub gc script does not exempt a real bd init",
+			src: header + `func TestA(t *testing.T) {
+	scope := t.TempDir()
+	gcPath := writeNamedTestScript(t, "gc-helper.sh", "#!/bin/sh\n")
+	runExternal(t, scope, gcPath, "version")
+	runExternal(t, scope, bdPath, "init", "-p", "ct")
+}`,
+			want: []string{"a_test.go: TestA"},
+		},
+		{
+			name: "a real bd path reassigned from the environment is still flagged",
+			src: header + `func TestA(t *testing.T) {
+	scope := t.TempDir()
+	bdPath := os.Getenv("BD_BIN")
+	runExternal(t, scope, bdPath, "init", "-p", "ct")
+}`,
+			want: []string{"a_test.go: TestA"},
+		},
+		{
 			name: "a temp dir with no bd init is not flagged",
 			src: header + `func TestA(t *testing.T) {
 	dir := t.TempDir()
