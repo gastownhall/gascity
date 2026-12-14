@@ -1813,6 +1813,11 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/api/city_starting_test.go"
+resource = "http_test_server"
+calls = 1
+
+[[count]]
 path = "internal/api/client_extmsg_test.go"
 resource = "http_test_server"
 calls = 3
@@ -3625,7 +3630,7 @@ tagged = true
 [[count]]
 path = "test/acceptance/tier_b/split_storage_migrated_formula_test.go"
 resource = "subprocess"
-calls = 7
+calls = 8
 tagged = true
 
 [[count]]
