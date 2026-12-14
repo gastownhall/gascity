@@ -1207,3 +1207,73 @@ func TestRouteRecoveryDeltaLeavesALoneParkedCandidateUnrouted(t *testing.T) {
 		})
 	}
 }
+
+// singleStoreRoutePlan resolves the RoutedWork plan of a city that relocates no
+// class: the one store is both the work ledger and the only leg.
+func singleStoreRoutePlan(t *testing.T, store beads.Store) storeref.ResolvedPlan {
+	t.Helper()
+	topo := assembleResidencyTopology(&config.City{}, store, nil, nil, nil)
+	plan, err := storeref.Plan(storeref.RoutedWork{}, topo)
+	if err != nil {
+		t.Fatalf("Plan(RoutedWork): %v", err)
+	}
+	return plan
+}
+
+// blockedSingleIDFixture is one bead the backing bd store may hold as blocked.
+// Every read that returns a beads.Bead decodes it as "open" (mapBdStatus); a Get
+// keeps bd's raw status in SourceStatus, and bd's raw --status=open filter, which
+// only a Live List reaches, excludes it. parked says whether the bead is the
+// blocked one: true is a blocked bead, false is the control, a bead that really
+// is open.
+//
+// The single-id path must read the bead with a Get: a Live List that names ids
+// is a full open-ledger scan on a bd-backed store (ga-d8kyodgq), so the store
+// fails the test t on one.
+func blockedSingleIDFixture(t *testing.T, seed beads.Bead, parked bool) (collapsedBlockedStatusStore, *countingRouteStore) {
+	t.Helper()
+	backing := &countingRouteStore{Store: beads.NewMemStoreFrom(0, []beads.Bead{seed}, nil)}
+	store := collapsedBlockedStatusStore{Store: backing}
+	store.onLiveIDList = func(q beads.ListQuery) {
+		t.Errorf("a single-id re-read took a Live List for %v: a full open-ledger scan on a bd-backed store, where a Get is one row", q.IDs)
+	}
+	if parked {
+		store.getSourceStatus = "blocked"
+	} else {
+		store.liveSnapshot = []beads.Bead{seed}
+	}
+	return store, backing
+}
+
+// TestRouteRecoveryLedgerCandidatePassSkipsBlockedSingleCandidate is gc-4zb
+// through the single-id door (ga-o4ij4km): the ledger-delta pass re-reads a
+// one-id batch with Live.Get, which decodes a bd-blocked bead as "open", where a
+// batch of two or more goes through the Live List that bd filters on the raw
+// status. A journal that names exactly one blocked bead must not get
+// gc.routed_to re-stamped onto it, which is the write the blocked-routed-reaper
+// clears on every patrol.
+func TestRouteRecoveryLedgerCandidatePassSkipsBlockedSingleCandidate(t *testing.T) {
+	// Control: the same bead really is open, so the lane repairs it. Without this
+	// the assertion below would pass on a lane that never repairs a single
+	// candidate.
+	openStore, openBacking := blockedSingleIDFixture(t, unroutedWorkBead("T-1"), false)
+	report := newRouteRecoveryLane().ledgerCandidatePass(singleStoreRoutePlan(t, openStore), []string{"T-1"})
+	if report.restored != 1 {
+		t.Fatalf("control: restored %d (err=%v), want 1 for a bead that is open", report.restored, report.err)
+	}
+	if got := mustRoutedTo(t, openBacking, "T-1"); got != routeRecoveryTestPool {
+		t.Fatalf("control: T-1 gc.routed_to = %q, want %q", got, routeRecoveryTestPool)
+	}
+
+	blockedStore, blockedBacking := blockedSingleIDFixture(t, unroutedWorkBead("T-1"), true)
+	report = newRouteRecoveryLane().ledgerCandidatePass(singleStoreRoutePlan(t, blockedStore), []string{"T-1"})
+	if report.restored != 0 {
+		t.Errorf("restored %d, want 0: the single-id ledger-delta path re-admitted a blocked bead", report.restored)
+	}
+	if blockedBacking.writes != 0 {
+		t.Errorf("issued %d write(s) onto a blocked bead, want 0", blockedBacking.writes)
+	}
+	if got := mustRoutedTo(t, blockedBacking, "T-1"); got != "" {
+		t.Errorf("blocked T-1 gc.routed_to = %q, want empty", got)
+	}
+}

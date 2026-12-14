@@ -325,17 +325,39 @@ func mustRoutedTo(t *testing.T, store beads.Store, id string) string {
 //
 // A Live query bypasses the cache and reaches bd, which filters on the raw
 // status, so the blocked bead is correctly absent from liveSnapshot.
+//
+// A Get is the one read that keeps the raw status: bd's decode folds it into
+// Status "open" and records what bd held in Bead.SourceStatus. getSourceStatus
+// is that recorded value, stamped on every Get result; when empty, Get delegates
+// to the embedded Store unchanged.
 type collapsedBlockedStatusStore struct {
 	beads.Store
-	cachedSnapshot []beads.Bead // non-Live: blocked rows present, collapsed to "open"
-	liveSnapshot   []beads.Bead // Live: bd filtered the raw status server-side
+	cachedSnapshot  []beads.Bead // non-Live: blocked rows present, collapsed to "open"
+	liveSnapshot    []beads.Bead // Live: bd filtered the raw status server-side
+	getSourceStatus string       // Get: the raw status bd held, folded into Status "open"
+	// onLiveIDList, when set, is called for every Live List that names ids: the
+	// read that costs a full open-ledger scan on a bd-backed store.
+	onLiveIDList func(beads.ListQuery)
 }
 
 func (s collapsedBlockedStatusStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	if q.Live {
+		if s.onLiveIDList != nil && len(q.IDs) > 0 {
+			s.onLiveIDList(q)
+		}
 		return append([]beads.Bead(nil), s.liveSnapshot...), nil
 	}
 	return append([]beads.Bead(nil), s.cachedSnapshot...), nil
+}
+
+func (s collapsedBlockedStatusStore) Get(id string) (beads.Bead, error) {
+	b, err := s.Store.Get(id)
+	if err != nil || s.getSourceStatus == "" {
+		return b, err
+	}
+	b.Status = "open"
+	b.SourceStatus = s.getSourceStatus
+	return b, nil
 }
 
 // TestRouteRecoveryBackstopLegSkipsBlockedBead covers gc-4zb: restore must not
