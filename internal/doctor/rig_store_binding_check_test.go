@@ -86,3 +86,25 @@ func TestRigStoreBindingCheckStillFiresOnAResolvableUnreachableEndpoint(t *testi
 		t.Fatalf("status = %d, want Error; msg = %s", r.Status, r.Message)
 	}
 }
+
+// TestRigStoreBindingCheckNonDoltRigIsNotApplicable pins the non-Dolt guard,
+// mirroring TestRigDoltServerCheck_NonDoltRigIsNotApplicable: a rig whose own
+// scope is bound to a non-Dolt backend has no Dolt database to look for, so the
+// check answers OK "not applicable" the way its sibling does and never reaches
+// endpoint resolution, where the stand-down message would be wrong for the
+// scope and a live Dolt city endpoint would turn it into a false ERROR.
+func TestRigStoreBindingCheckNonDoltRigIsNotApplicable(t *testing.T) {
+	clearInheritedBeadsEnv(t)
+	cityDir := setupCity(t, "[workspace]\nname = \"test\"\n\n[beads]\nprovider = \"bd\"\n")
+	writeNonDoltScopeMetadata(t, cityDir)
+	rigDir := filepath.Join(cityDir, "rigs", "demo")
+	writeNonDoltScopeMetadata(t, rigDir)
+
+	r := NewRigStoreBindingCheck(cityDir, config.Rig{Name: "demo", Path: rigDir}, false).Run(&CheckContext{})
+	if r.Status != StatusOK {
+		t.Fatalf("status = %d, want OK (not applicable); msg = %s", r.Status, r.Message)
+	}
+	if !strings.Contains(r.Message, "not applicable") || !strings.Contains(r.Message, "example-non-dolt") {
+		t.Fatalf("message = %q, want a not-applicable answer naming the rig's backend", r.Message)
+	}
+}

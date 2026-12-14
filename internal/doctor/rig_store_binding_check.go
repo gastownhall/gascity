@@ -87,6 +87,10 @@ func (c *RigStoreBindingCheck) Run(_ *CheckContext) *CheckResult {
 		return r
 	}
 
+	if backend, ok := scopeNonDoltBackend(rigPath); ok {
+		return nonDoltScopeResult(c.Name(), backend)
+	}
+
 	if pending := pendingScopeInitResult(c.Name(), c.cityPath, rigPath); pending != nil {
 		return pending
 	}

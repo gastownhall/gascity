@@ -269,3 +269,30 @@ func TestRigStoreBindingCheck_HealthyStorePasses(t *testing.T) {
 		t.Fatalf("status = %v, want OK; msg = %s", r.Status, r.Message)
 	}
 }
+
+// TestRigStoreBindingCheck_NonDoltRigUnderLiveDoltCityIsNotApplicable pins the
+// topology the non-Dolt guard exists for: the city resolves to a live Dolt
+// endpoint that holds no database for the rig, and the rig's own scope is
+// bound to a non-Dolt backend. RigDoltServerCheck answers OK "not applicable"
+// there; this check must too, not report the rig's database missing from the
+// endpoint with a hint to create one for a scope that does not use Dolt.
+func TestRigStoreBindingCheck_NonDoltRigUnderLiveDoltCityIsNotApplicable(t *testing.T) {
+	cityDir := t.TempDir()
+	rigDir := filepath.Join(cityDir, "demo")
+	fs := fsys.OSFS{}
+	port := startDoctorTestDoltServer(t)
+
+	writeInheritedRigFixture(t, fs, cityDir, rigDir, "de", "demo", "127.0.0.1", port)
+	writeNonDoltScopeMetadata(t, rigDir)
+
+	r := NewRigStoreBindingCheck(cityDir, config.Rig{Name: "demo", Path: rigDir}, false).Run(&CheckContext{})
+	if r.Status != StatusOK {
+		t.Fatalf("status = %v, want OK (not applicable); msg = %s", r.Status, r.Message)
+	}
+	if !strings.Contains(r.Message, "not applicable") {
+		t.Fatalf("message = %q, want a not-applicable answer", r.Message)
+	}
+	if r.FixHint != "" {
+		t.Fatalf("fix hint = %q, want none for a rig that does not use Dolt", r.FixHint)
+	}
+}
