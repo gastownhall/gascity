@@ -30,6 +30,20 @@ func converged(t *testing.T, live []string, rows ...beads.Bead) *sim {
 	return s
 }
 
+// convergedNamed is converged over a config that holds the [[named_session]]
+// entry the rows' configured_named_identity names: a named row whose entry is
+// gone is retired, not held (PAR-NAMEDGONE).
+func convergedNamed(t *testing.T, live []string, ns config.NamedSession, rows ...beads.Bead) *sim {
+	t.Helper()
+	s := scripted(t, live, rows...)
+	s.addNamedSession(ns)
+	s.settle()
+	s.advance(simPatrol)
+	s.settle()
+	s.settle()
+	return s
+}
+
 // ask writes kv to the city row gc-1 as an outside writer, and lets the
 // cache see it.
 func (s *sim) ask(kv ...string) {
@@ -136,14 +150,20 @@ func TestSimRestartRequestedLeavesHeldRows(t *testing.T) {
 		meta  []string
 		asked []string
 		clear bool // the marker is consumed
+		named bool // the config holds the row's [[named_session]] entry
 	}{
-		{"a pinned named row, a collateral request", []string{"configured_named_session", "true", "configured_named_identity", "worker", "pin_awake", "true"}, []string{"restart_requested", "true"}, true},
-		{"suspended by an operator", []string{"state", "suspended", "sleep_intent", "user-hold"}, restartAsked, false},
-		{"kill-fenced", []string{"state", "asleep", "state_reason", session.KillPendingReason, "sleep_reason", string(session.SleepReasonKilled), "slept_at", rowAt(0)}, restartAsked, false},
+		{"a pinned named row, a collateral request", []string{"configured_named_session", "true", "configured_named_identity", "worker", "pin_awake", "true"}, []string{"restart_requested", "true"}, true, true},
+		{"suspended by an operator", []string{"state", "suspended", "sleep_intent", "user-hold"}, restartAsked, false, false},
+		{"kill-fenced", []string{"state", "asleep", "state_reason", session.KillPendingReason, "sleep_reason", string(session.SleepReasonKilled), "slept_at", rowAt(0)}, restartAsked, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			meta := append([]string{"instance_token", "tok-1", "session_key", "k-1", "last_woke_at", rowAt(-time.Hour)}, tc.meta...)
-			s := converged(t, []string{"gc-1"}, poolRow("gc-1", "worker", 1, "active", meta...), gc1Work())
+			var s *sim
+			if tc.named {
+				s = convergedNamed(t, []string{"gc-1"}, config.NamedSession{Template: "worker", Mode: "on_demand"}, poolRow("gc-1", "worker", 1, "active", meta...), gc1Work())
+			} else {
+				s = converged(t, []string{"gc-1"}, poolRow("gc-1", "worker", 1, "active", meta...), gc1Work())
+			}
 			s.ask(tc.asked...)
 			s.settle()
 			s.settle()
@@ -372,8 +392,9 @@ func TestSimRuntimeRestartMarkerRestartsALiveRow(t *testing.T) {
 // explicit reset on the row, is not killed, and the marker is cleared, so
 // a later unpin over the same runtime restarts nothing.
 func TestSimRuntimeRestartMarkerSparesAPinnedRow(t *testing.T) {
-	s := converged(t, []string{"gc-1"}, poolRow("gc-1", "worker", 1, "active", "instance_token", "tok-1", "session_key", "k-1", "last_woke_at", rowAt(-time.Hour),
-		"configured_named_session", "true", "configured_named_identity", "worker", "pin_awake", "true"), gc1Work())
+	s := convergedNamed(t, []string{"gc-1"}, config.NamedSession{Template: "worker", Mode: "on_demand"},
+		poolRow("gc-1", "worker", 1, "active", "instance_token", "tok-1", "session_key", "k-1", "last_woke_at", rowAt(-time.Hour),
+			"configured_named_session", "true", "configured_named_identity", "worker", "pin_awake", "true"), gc1Work())
 	if err := newDrainOps(s.sp).setRestartRequested("s-gc-1"); err != nil {
 		t.Fatal(err)
 	}

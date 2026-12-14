@@ -828,7 +828,7 @@ func (p *decidePass) overlay() {
 		k := p.byID[info.ID]
 		v := classifyOverlaySession(p.in.CityPath, p.cfg, p.desired, info, p.in.SuspendedRigPaths,
 			p.merged.PoolScaleCheckPartial, p.merged.NamedScaleCheckPartial, p.in.Now)
-		if !v.include || p.selected[k] != nil {
+		if !v.include || p.selected[k] != nil || p.namedEntryRemoved(info) {
 			continue
 		}
 		ref := desiredConfigRef{ConfigRev: p.in.ConfigRev, AgentTemplate: v.agent.QualifiedName()}
@@ -858,6 +858,24 @@ func (p *decidePass) overlay() {
 			ConfiguredNamedIdentity: ref.NamedIdentity,
 		}
 	}
+}
+
+// namedEntryRemoved reports a configured named row whose [[named_session]]
+// entry has left the config, whatever became of its agent: legacy retires
+// such a row on that alone (retireRemovedConfiguredNamedSessionBead). The
+// overlay leaves it out of the desired set, so it is orphaned as the row of a
+// removed agent is: the confirm window holds a live one through a transient
+// collapse, then it drains and closes, freeing its alias and session name and
+// releasing its work (PAR-NAMEDGONE). An identity two configured entries
+// claim as a bare leaf resolves to neither (gastownhall/gascity#5957) and is
+// kept, as legacy keeps it out of the retire path.
+func (p *decidePass) namedEntryRemoved(info session.Info) bool {
+	if p.cfg == nil || !isNamedSessionInfo(info) {
+		return false
+	}
+	identity := namedSessionIdentityInfo(info)
+	return identity != "" && config.FindNamedSession(p.cfg, identity) == nil &&
+		len(config.NamedSessionBareCandidates(p.cfg, identity)) < 2
 }
 
 // needsNormalize reports a canonical singleton row whose stored identity is

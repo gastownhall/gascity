@@ -118,7 +118,10 @@ func armClose(r *rowFacts) (intent, bool) {
 		// close frees what the archive frees (the row stops holding its alias
 		// and session_name, so a same-name config added back starts under
 		// that identity), and its work is released through the same route
-		// (TestSimRemovedNamedSessionFreesItsIdentity, PAR-NAMEDGONE).
+		// (TestSimRemovedNamedSessionFreesItsIdentity, PAR-NAMEDGONE). The
+		// overlay leaves a named row whose entry is gone out of the desired
+		// set whether its agent is kept or removed (namedEntryRemoved), so
+		// both reach this close (TestSimRemovedNamedEntryWithAgentKept*).
 		orphaned := e.DrainReason == drainOrphaned || !r.w.CitySuspended && !isNamedSessionInfo(info)
 		it.Reason, it.Patch = decideCloseOrphan, session.ClosePatch(now, e.DrainReason)
 		it.Closing = closeSpec{Kind: closeOrphan, Orphaned: orphaned, Template: e.Template}

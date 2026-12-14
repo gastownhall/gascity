@@ -74,6 +74,15 @@ func (s *sim) setSpecs(agent, named bool) {
 	s.envNow = &reconcileEnv{Gen: s.envNow.Gen + 1, Cfg: next, SP: s.envNow.SP}
 }
 
+// addNamedSession makes the next pass read the config with one more
+// configured named session.
+func (s *sim) addNamedSession(ns config.NamedSession) {
+	next := cloneSimCity(s.cfg)
+	next.NamedSessions = append(next.NamedSessions, ns)
+	s.cfg = next
+	s.envNow = &reconcileEnv{Gen: s.envNow.Gen + 1, Cfg: next, SP: s.envNow.SP}
+}
+
 // patrol is one controller pass: the clock moves a patrol, the pass runs and
 // its effects run out.
 func (s *sim) patrol() {
