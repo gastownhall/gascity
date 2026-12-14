@@ -3657,7 +3657,7 @@ func openSourceWorkflowStoresWith(cfg *config.City, cityPath, beadID string, ope
 	}, openStore)
 }
 
-func openSourceWorkflowStoresWithProvider(cfg *config.City, cityPath, beadID string, providerForScope func(string) string, openStore func(string) (beads.Store, error)) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
+func openSourceWorkflowStoresWithProvider(cfg *config.City, cityPath, beadID string, providerForScope func(string) string, openStore func(string) (beads.Store, error), excluded ...map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
 	candidates := convoyStoreCandidatesWithProvider(cfg, cityPath, beadID, providerForScope)
 	var (
 		stores   = make([]convoyStoreView, 0, len(candidates))
@@ -3665,6 +3665,9 @@ func openSourceWorkflowStoresWithProvider(cfg *config.City, cityPath, beadID str
 		firstErr error
 	)
 	for _, dir := range candidates {
+		if len(excluded) > 0 && len(excluded[0][normalizePathForCompare(dir)]) > 0 {
+			continue
+		}
 		store, err := openStore(dir)
 		if err != nil {
 			wrapped := fmt.Errorf("opening source workflow store %s: %w", dir, err)

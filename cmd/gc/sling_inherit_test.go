@@ -11,6 +11,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/config"
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
 )
 
@@ -629,14 +630,13 @@ func inheritCityStoresFixture(t *testing.T) (cityDir, rigDir string, claimStores
 		t.Fatalf("loadSlingCityConfig: %v", err)
 	}
 	resolveRigPaths(cityDir, cfg.Rigs)
-	openViews := func() ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
+	return cityDir, rigDir, slingClaimStoresFor(cfg, cityDir, loadedCityName(cfg, cityDir), "", func(excluded map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
 		return openSourceWorkflowStoresWithProvider(cfg, cityDir, "", func(scopeRoot string) string {
 			return authoritativeBeadsProviderForScope(scopeRoot, cityDir)
 		}, func(dir string) (beads.Store, error) {
 			return openAuthoritativeStoreAtForCity(dir, cityDir)
-		})
-	}
-	return cityDir, rigDir, slingClaimStoresFor(cfg, cityDir, loadedCityName(cfg, cityDir), openViews)
+		}, excluded)
+	})
 }
 
 // TestInheritSlingInitiator_CityStores drives the production claim-store wiring
@@ -727,4 +727,139 @@ func TestInheritSlingInitiator_UnopenedClaimStoreStampsNothing(t *testing.T) {
 	if n := strings.Count(stderr.String(), "\n"); n != 1 {
 		t.Fatalf("stderr has %d lines, want a single warning line: %q", n, stderr.String())
 	}
+}
+
+func TestSlingClaimViewsSuspended(t *testing.T) {
+	city, active, _ := inheritCityStoresFixture(t)
+	parked := filepath.Join(city, "parked")
+	cfg := &config.City{Rigs: []config.Rig{
+		{Name: "foundations", Path: active, Prefix: "fo"},
+		{Name: "parked", Path: parked, Prefix: "pk", Suspended: true},
+	}}
+	for _, tc := range []struct {
+		name, callerRig, target, current string
+		shared, wantParked               bool
+	}{
+		{name: "unrelated"},
+		{name: "caller", callerRig: "parked", wantParked: true},
+		{name: "target", target: parked, wantParked: true},
+		{name: "current claim", current: "pk-claim", wantParked: true},
+		{name: "shared with awake rig", shared: true, wantParked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := *cfg
+			local.Rigs = append([]config.Rig(nil), cfg.Rigs...)
+			if tc.shared {
+				local.Rigs = append(local.Rigs, config.Rig{Name: "awake", Path: parked, Prefix: "aw"})
+			}
+			var opened []string
+			provider := func(string) string { return "bd" }
+			opener := func(dir string) (beads.Store, error) { //nolint:unparam // matches the store opener contract
+				opened = append(opened, dir)
+				return beads.NewMemStore(), nil
+			}
+			_, skips, _, err := openSlingClaimViews(&local, city, tc.target, tc.callerRig, tc.current, func(excluded map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
+				return openSourceWorkflowStoresWithProvider(&local, city, "", provider, opener, excluded)
+			})
+			if err != nil || len(skips) != 0 {
+				t.Fatalf("open: skips=%v err=%v", skips, err)
+			}
+			found := false
+			for _, dir := range opened {
+				if samePath(dir, parked) {
+					found = true
+				}
+			}
+			if found != tc.wantParked {
+				t.Fatalf("opened %v; parked=%v, want %v", opened, found, tc.wantParked)
+			}
+		})
+	}
+}
+
+func TestSlingClaimViewsInheritance(t *testing.T) {
+	city, active, _ := inheritCityStoresFixture(t)
+	parked := filepath.Join(city, "parked")
+	cfg := &config.City{Rigs: []config.Rig{
+		{Name: "foundations", Path: active, Prefix: "fo"},
+		{Name: "parked", Path: parked, Prefix: "pk", Suspended: true},
+	}}
+	for _, tc := range []struct {
+		name, target, caller, current        string
+		parkedClaim, missingRoot, failActive bool
+		want, warning                        string
+	}{
+		{name: "active claim", want: "alice"},
+		{name: "caller claim", caller: "parked", parkedClaim: true, want: "alice"},
+		{name: "target claim", target: parked, parkedClaim: true, want: "alice"},
+		{name: "current claim", current: "pk-claim", parkedClaim: true, want: "alice"},
+		{name: "active store failure", failActive: true, warning: "did not open"},
+		{name: "root in suspended rig", missingRoot: true, warning: "suspended rigs were not read: parked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores := map[string]beads.Store{city: beads.NewMemStore(), active: beads.NewMemStoreFrom(1000, nil, nil), parked: beads.NewMemStoreFrom(2000, nil, nil)}
+			claimStore := stores[active]
+			if tc.parkedClaim {
+				claimStore = stores[parked]
+			}
+			rootStore := claimStore
+			if tc.missingRoot {
+				rootStore = stores[parked]
+			}
+			root := inheritRootWithInitiator(t, rootStore, "alice")
+			inheritClaimFor(t, claimStore, "worker", beadmeta.RootBeadIDMetadataKey, root.ID, nil)
+			var opened []string
+			provider := func(string) string { return "bd" }
+			opener := func(dir string) (beads.Store, error) {
+				opened = append(opened, dir)
+				if tc.failActive && samePath(dir, active) {
+					return nil, errors.New("offline")
+				}
+				return stores[dir], nil
+			}
+			views, skips, omitted, err := openSlingClaimViews(cfg, city, tc.target, tc.caller, tc.current, func(excluded map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
+				return openSourceWorkflowStoresWithProvider(cfg, city, "", provider, opener, excluded)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := slingInheritSources{identities: []string{"worker"}, suspendedRigs: omitted}
+			for _, view := range views {
+				src.stores = append(src.stores, view.store)
+			}
+			var stderr bytes.Buffer
+			var got string
+			if len(skips) > 0 {
+				warnSlingInitiatorNotInherited(&stderr, slingClaimStoreSkipsReason(skips))
+			} else {
+				got = resolveInheritedInitiator(src, &stderr)
+			}
+			if got != tc.want || (tc.warning == "" && stderr.Len() != 0) || (tc.warning != "" && !strings.Contains(stderr.String(), tc.warning)) {
+				t.Fatalf("got %q, stderr %q, opened %v; want %q warning %q", got, stderr.String(), opened, tc.want, tc.warning)
+			}
+		})
+	}
+}
+
+func TestSlingSourceWorkflowViewsStillOpenSuspended(t *testing.T) {
+	city, active, _ := inheritCityStoresFixture(t)
+	parked := filepath.Join(city, "parked")
+	cfg := &config.City{Rigs: []config.Rig{
+		{Name: "foundations", Path: active},
+		{Name: "parked", Path: parked, Suspended: true},
+	}}
+	var opened []string
+	_, _, err := openSourceWorkflowStoresWithProvider(cfg, city, "", func(string) string { return "bd" }, func(dir string) (beads.Store, error) {
+		opened = append(opened, dir)
+		return beads.NewMemStore(), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range opened {
+		if samePath(dir, parked) {
+			return
+		}
+	}
+	t.Fatalf("source-workflow stores opened %v, missing %s", opened, parked)
 }

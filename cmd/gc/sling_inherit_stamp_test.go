@@ -55,9 +55,9 @@ func inheritInSession(t *testing.T, opts *slingOpts, deps slingDeps, want string
 	t.Helper()
 	var stderr bytes.Buffer
 	env := slingInheritEnv(map[string]string{"GC_SESSION_NAME": inheritStampCaller})
-	claimStores := func() ([]sling.SourceWorkflowStore, []sourceWorkflowStoreSkip, error) {
+	claimStores := func(_, _ string) ([]sling.SourceWorkflowStore, []sourceWorkflowStoreSkip, []string, error) {
 		stores, err := deps.SourceWorkflowStores()
-		return stores, nil, err
+		return stores, nil, nil, err
 	}
 	inheritSlingInitiator(opts, claimStores, env, &stderr)
 	if opts.Initiator != want || stderr.Len() != 0 {

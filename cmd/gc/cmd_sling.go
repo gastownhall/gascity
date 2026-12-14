@@ -575,12 +575,12 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 	// through its authoritative provider. It tolerates a store that fails to
 	// open: the views that opened come back, and each store that did not is
 	// listed as a skip for its caller to judge.
-	openSourceWorkflowViews := func() ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
+	openSourceWorkflowViews := func(excluded map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
 		return openSourceWorkflowStoresWithProvider(cfg, cityPath, "", func(scopeRoot string) string {
 			return authoritativeBeadsProviderForScope(scopeRoot, cityPath)
 		}, func(dir string) (beads.Store, error) {
 			return openAuthoritativeStoreAtForCity(dir, cityPath)
-		})
+		}, excluded)
 	}
 	var eventRecorder events.Recorder
 	if !dryRun {
@@ -617,7 +617,7 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 		ExecutionWorkStore: executionEmitStore(store, cityPath),
 		StoreRef:           storeRef,
 		SourceWorkflowStores: func() ([]sling.SourceWorkflowStore, error) {
-			stores, skips, err := openSourceWorkflowViews()
+			stores, skips, err := openSourceWorkflowViews(nil)
 			unscannedSkips, selectedRecovered := unscannedSourceWorkflowStoreSkips(cfg, cityPath, storeRef, skips)
 			if err != nil && !selectedRecovered {
 				return nil, err
@@ -644,7 +644,7 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 		},
 	}
 
-	inheritSlingInitiator(&opts, slingClaimStoresFor(cfg, cityPath, cityName, openSourceWorkflowViews), os.Getenv, stderr)
+	inheritSlingInitiator(&opts, slingClaimStoresFor(cfg, cityPath, cityName, storeDir, openSourceWorkflowViews), os.Getenv, stderr)
 	nudge := func(a *config.Agent, beadID string, stdout, stderr io.Writer) {
 		doSlingNudge(a, cityName, cityPath, cfg, sp, store, beadID, stdout, stderr)
 	}
