@@ -171,6 +171,166 @@ func TestBareShellLine(t *testing.T) {
 }
 
 // Every Tier P shell is real and bounded, with this single subprocess site.
+// shellLineBuilders are the two builders of the typed restoration line;
+// bareShellLine adds the exec of a non-empty SHELL.
+var shellLineBuilders = []struct {
+	name  string
+	build func(cfgEnv, ambient map[string]string) (string, error)
+	bare  bool
+}{
+	{"restoreShellLine", restoreShellLine, false},
+	{"bareShellLine", bareShellLine, true},
+}
+
+// controlCodePoints lists the 65 Unicode Cc code points as explicit ranges.
+// It is deliberately not built with unicode.IsControl, so the oracle does not
+// share the production predicate.
+func controlCodePoints() []rune {
+	var points []rune
+	for r := rune(0x00); r <= 0x1F; r++ {
+		points = append(points, r)
+	}
+	for r := rune(0x7F); r <= 0x9F; r++ {
+		points = append(points, r)
+	}
+	return points
+}
+
+func TestShellLineRefusesControlCharacters(t *testing.T) {
+	points := controlCodePoints()
+	if len(points) != 65 {
+		t.Fatalf("control code points = %d, want 65", len(points))
+	}
+	const marker = "zQmarkQz"
+	refuses := func(t *testing.T, build func(cfgEnv, ambient map[string]string) (string, error), key, ctl, value string, fromAmbient bool) {
+		t.Helper()
+		other := "ENV"
+		if key == "ENV" {
+			other = "SHELL"
+		}
+		cfg, ambient := map[string]string{}, map[string]string{}
+		source := cfg
+		if fromAmbient {
+			source = ambient
+		}
+		source[other] = "/clean/other"
+		source[key] = value
+		line, err := build(cfg, ambient)
+		if err == nil || line != "" {
+			t.Errorf("%s=%q (ambient=%v): line = %q, err = %v; want refusal and no line", key, value, fromAmbient, line, err)
+			return
+		}
+		for _, leak := range []string{value, marker, ctl} {
+			if strings.Contains(err.Error(), leak) {
+				t.Errorf("%s=%q: error %q leaks %q", key, value, err, leak)
+			}
+		}
+		if !strings.Contains(err.Error(), key) {
+			t.Errorf("%s=%q: error %q does not name the key", key, value, err)
+		}
+	}
+	for _, b := range shellLineBuilders {
+		for _, r := range points {
+			t.Run(fmt.Sprintf("%s/%U", b.name, r), func(t *testing.T) {
+				c := string(r)
+				for _, value := range []string{c + "/p/" + marker, "/p/" + marker + c + "/q", "/p/" + marker + c} {
+					for _, key := range []string{"SHELL", "ENV"} {
+						for _, fromAmbient := range []bool{false, true} {
+							refuses(t, b.build, key, c, value, fromAmbient)
+						}
+					}
+				}
+			})
+		}
+		t.Run(b.name+"/extra rows", func(t *testing.T) {
+			for _, value := range []string{"/a\x15echo EXEC-$((6*7)) #", "/o'\x15brien"} {
+				refuses(t, b.build, "SHELL", "\x15", value, false)
+				refuses(t, b.build, "ENV", "\x15", value, true)
+			}
+		})
+	}
+}
+
+func TestShellLineAcceptsNonControlText(t *testing.T) {
+	var printable strings.Builder
+	for r := rune(0x20); r <= 0x7E; r++ {
+		printable.WriteRune(r)
+	}
+	for _, tc := range []struct{ name, value string }{
+		{"printable ASCII 0x20-0x7E", printable.String()},
+		{"U+00E9 accented Latin", "/caf\u00e9/sh"},
+		{"CJK U+65E5 U+672C U+8A9E", "/\u65e5\u672c\u8a9e/sh"},
+		{"non-BMP U+1F600", "/emoji\U0001F600/sh"},
+		{"ZWJ sequence U+1F469 U+200D U+1F4BB", "/\U0001F469\u200d\U0001F4BB/sh"},
+		{"U+00A0 NBSP, first after C1", "/a\u00a0b"},
+		{"U+00A1", "/a\u00a1b"},
+		// Unchanged from main and not examined: no safety claim is made for either.
+		{"lone invalid byte 0xFF, unchanged from main", "/a\xffb"},
+		{"lone invalid byte 0x9B, unchanged from main", "/a\x9bb"},
+	} {
+		for _, b := range shellLineBuilders {
+			t.Run(b.name+"/"+tc.name, func(t *testing.T) {
+				want := "unset HISTFILE; export SHELL=" + shellquote.Quote(tc.value)
+				if b.bare {
+					want += "; exec " + shellquote.Quote(tc.value)
+				}
+				if got, err := b.build(map[string]string{"SHELL": tc.value}, nil); err != nil || got != want {
+					t.Errorf("SHELL line = %q, %v; want %q", got, err, want)
+				}
+				wantENV := "unset HISTFILE; export ENV=" + shellquote.Quote(tc.value)
+				if got, err := b.build(nil, map[string]string{"ENV": tc.value}); err != nil || got != wantENV {
+					t.Errorf("ENV line = %q, %v; want %q", got, err, wantENV)
+				}
+			})
+		}
+	}
+}
+
+func TestShellLineControlCharacterPrecedence(t *testing.T) {
+	const bad, clean = "/bad\x15sh", "/clean/sh"
+	for _, tc := range []struct {
+		name           string
+		cfg, ambient   map[string]string
+		errKey         string
+		want, wantBare string
+	}{
+		{
+			"clean cfg SHELL shadows control-character ambient SHELL",
+			map[string]string{"SHELL": clean},
+			map[string]string{"SHELL": bad},
+			"", "unset HISTFILE; export SHELL='/clean/sh'", "unset HISTFILE; export SHELL='/clean/sh'; exec '/clean/sh'",
+		},
+		{"control-character cfg SHELL does not fall through to clean ambient", map[string]string{"SHELL": bad}, map[string]string{"SHELL": clean}, "SHELL", "", ""},
+		{
+			"empty cfg SHELL shadows control-character ambient SHELL",
+			map[string]string{"SHELL": ""},
+			map[string]string{"SHELL": bad},
+			"", "unset HISTFILE; export SHELL=''", "unset HISTFILE; export SHELL=''",
+		},
+		{"clean SHELL and control-character ENV names ENV", map[string]string{"SHELL": clean, "ENV": "/bad\x1brc"}, nil, "ENV", "", ""},
+		{"control-character SHELL and ENV names SHELL", map[string]string{"SHELL": bad, "ENV": "/bad\x1brc"}, nil, "SHELL", "", ""},
+	} {
+		for _, b := range shellLineBuilders {
+			t.Run(b.name+"/"+tc.name, func(t *testing.T) {
+				line, err := b.build(tc.cfg, tc.ambient)
+				want := tc.want
+				if b.bare {
+					want = tc.wantBare
+				}
+				if tc.errKey == "" {
+					if err != nil || line != want {
+						t.Errorf("line = %q, %v; want %q", line, err, want)
+					}
+					return
+				}
+				if err == nil || line != "" || !strings.Contains(err.Error(), tc.errKey) {
+					t.Errorf("line = %q, %v; want refusal naming %s and no line", line, err, tc.errKey)
+				}
+			})
+		}
+	}
+}
+
 func bootstrapProcess(t *testing.T, env map[string]string, program string, args []string, input string) {
 	t.Helper()
 	bootstrapProcessReader(t, env, program, args, strings.NewReader(input))
@@ -774,4 +934,51 @@ func TestAgentLaunchRestoresShell(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestAgentLaunchRefusesControlCharacterShellEnv(t *testing.T) {
+	const marker = "zQmarkQz"
+	for _, path := range []struct{ name, command string }{
+		{"kind_path", "codex --quiet"},
+		{"raw_path", "/opt/gc/bin/codex-wrapper --quiet"},
+		{"bare_shell", ""},
+	} {
+		for _, tc := range []struct {
+			name, key string
+			cfg       map[string]string // runtime.Config.Env
+			ambient   map[string]string // set with t.Setenv; NUL cannot be set this way
+		}{
+			{"cfg SHELL with U+0015", "SHELL", map[string]string{"SHELL": "/a\x15" + marker}, nil},
+			{"ambient ENV with U+001B", "ENV", nil, map[string]string{"ENV": "/a\x1b" + marker}},
+			{"cfg ENV with NUL", "ENV", map[string]string{"ENV": "/a\x00" + marker}, nil},
+		} {
+			t.Run(path.name+"/"+tc.name, func(t *testing.T) {
+				t.Setenv("SHELL", "/fixture/my shell")
+				t.Setenv("ENV", "/fixture/rc")
+				for key, value := range tc.ambient {
+					t.Setenv(key, value)
+				}
+				p, state := newFakeHerdrProvider(t)
+				listenHerdrSocket(t, p)
+				err := p.Start(t.Context(), "gastown__worker", runtime.Config{Command: path.command, Env: tc.cfg})
+				if err == nil {
+					t.Fatalf("Start succeeded with a control character in %s", tc.key)
+				}
+				for _, want := range []string{"restoring shell environment:", tc.key} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q does not contain %q", err, want)
+					}
+				}
+				if strings.Contains(err.Error(), marker) {
+					t.Errorf("error %q leaks the value", err)
+				}
+				calls := fakeCalls(t, state)
+				for _, typed := range []string{"unset HISTFILE", "agent start ", "exec /bin/sh -c "} {
+					if strings.Contains(calls, typed) {
+						t.Errorf("herdr was sent %q after the refusal:\n%s", typed, calls)
+					}
+				}
+			})
+		}
+	}
 }
