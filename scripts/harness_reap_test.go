@@ -30,6 +30,14 @@ import (
 // never mask a real reap failure, and short enough to self-clear.
 const fixtureLifetimeSeconds = 300
 
+// quitHoldSeconds is how long the QUIT fixture's run body stays in a plain
+// `wait` right after it publishes its pid. The hold begins right after the pid
+// write, so the test's QUIT always lands in the window that ga-2g2c6xnl lost
+// it in. A trapped QUIT ends the hold at once, so a passing run pays nothing.
+// It must comfortably exceed the test's latency from reading the pid to
+// sending the signal.
+const quitHoldSeconds = 10
+
 // pidFileWait is how long waitForPIDFile waits for a scripted run body to
 // record its pid. It is a constant, not a parameter, because every caller
 // wants the same generous bound (nogo's unparam rejects a parameter that never
@@ -430,9 +438,8 @@ func TestGoTestShardTrapsQuitInsteadOfCoreDumping(t *testing.T) {
 			// setpgid) and to show whether the supervised job is reaped or
 			// orphaned afterward.
 			fixture := newReapFixture(t, fmt.Sprintf(`
-    echo $$ > %q
-    sleep %d
-`, pidFile, fixtureLifetimeSeconds))
+    echo $$ > %q; sleep %d & wait $!; sleep %d
+`, pidFile, quitHoldSeconds, fixtureLifetimeSeconds))
 
 			cmd := fixture.start(t)
 			descendant := waitForPIDFile(t, pidFile)
