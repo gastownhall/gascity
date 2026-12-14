@@ -210,6 +210,37 @@ func TestSingleStoreWorkQueryFailsWhenOneTierFails(t *testing.T) {
 	}
 }
 
+// fakeBDListRejectsEphemeralFlag answers every read with an empty array except
+// the crash-recovery `bd list --status in_progress`, which it rejects the way a
+// bd older than v1.3.1 rejects an unknown flag: bd-1.0.5 semantics ask that
+// read for the wisp plane with --include-ephemeral, which those builds do not
+// take on `bd list`.
+const fakeBDListRejectsEphemeralFlag = `#!/bin/sh
+case "$1" in
+  list)
+    case "$*" in
+      *--include-ephemeral*) printf 'Error: unknown flag: --include-ephemeral\n' >&2; exit 1 ;;
+      *) printf '[]' ;;
+    esac
+    ;;
+  *) printf '[]' ;;
+esac
+`
+
+// TestBD105WorkQueryFailsWhenBDRejectsTheEphemeralFlag pins the bd version
+// floor: on a bd-1.0.5 city whose bd cannot take --include-ephemeral on
+// `bd list`, the work query must fail loudly, naming the crash-recovery read,
+// instead of missing the session's claims and answering "[]" with exit 0 —
+// byte-for-byte the answer an idle queue gives.
+func TestBD105WorkQueryFailsWhenBDRejectsTheEphemeralFlag(t *testing.T) {
+	a := &Agent{Name: "worker"}
+	res := runGeneratedQueryWithBD(t, a.EffectiveWorkQueryFor(singleStoreTopology()), workerSessionEnv(), fakeGCReadyFails, fakeBDListRejectsEphemeralFlag)
+	assertQueryFailedLoudly(t, res, "gc work query: bd list --status in_progress failed")
+	if !strings.Contains(res.stderr, "unknown flag: --include-ephemeral") {
+		t.Errorf("work_query stderr = %q, want bd's own diagnostic passed through", res.stderr)
+	}
+}
+
 // fakeBDQueryUnparseable answers the bd-1.0.4 ephemeral `bd query` scan with
 // output that is not JSON, and every other read with an empty array.
 const fakeBDQueryUnparseable = `#!/bin/sh

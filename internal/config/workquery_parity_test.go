@@ -276,6 +276,61 @@ func TestOnDeathOnBootFlagBlind(t *testing.T) {
 	}
 }
 
+// TestBD104QueriesNeverAskForWispPlane pins that without bd-1.0.5
+// compatibility no generated query asks bd for the wisp plane: the
+// crash-recovery read spans it only under bd-1.0.5, like every ready read, and
+// an explicit "bd-1.0.4" generates the same bytes as an unset value.
+func TestBD104QueriesNeverAskForWispPlane(t *testing.T) {
+	bd104 := QueryTopology{Beads: BeadsConfig{BDCompatibility: BeadsBDCompatibility104}}
+	for _, shape := range parityAgentShapes() {
+		for _, v := range parityVariants() {
+			unset := v.forTopo(shape.agent, QueryTopology{})
+			explicit := v.forTopo(shape.agent, bd104)
+			if explicit != unset {
+				t.Errorf("%s/%s: bd-1.0.4 command differs from the unset one\n bd-1.0.4=%q\n    unset=%q", shape.name, v.name, explicit, unset)
+			}
+			if strings.Contains(unset, "--include-ephemeral") {
+				t.Errorf("%s/%s: bd-1.0.4 command asks for the wisp plane: %q", shape.name, v.name, unset)
+			}
+		}
+	}
+}
+
+// TestFederatedInProgressReadOmitsWispPlaneFlag pins that the federated
+// crash-recovery read never carries the bd-1.0.5 plane flag: `gc ready` already
+// lists both storage tiers, so the flag belongs to the single-store reader the
+// swap replaces, and the federated command stays what it was under either
+// compatibility: the bd-1.0.4 and bd-1.0.5 federated reads are byte-identical.
+func TestFederatedInProgressReadOmitsWispPlaneFlag(t *testing.T) {
+	bd104Federated := QueryTopology{FederatedReady: true}
+	for _, shellVar := range []string{"id", "cand"} {
+		for name, pair := range map[string][2]string{
+			"tier":       {assignedInProgressTierCommand(shellVar, bd104Federated), assignedInProgressTierCommand(shellVar, federatedTopology())},
+			"candidates": {assignedInProgressCandidatesTierCommand(shellVar, bd104Federated), assignedInProgressCandidatesTierCommand(shellVar, federatedTopology())},
+		} {
+			if pair[0] != pair[1] {
+				t.Errorf("federated %s read for $%s changed under bd-1.0.5 compatibility\n bd104=%q\n bd105=%q", name, shellVar, pair[0], pair[1])
+			}
+		}
+	}
+	for _, beads := range []BeadsConfig{{}, {BDCompatibility: BeadsBDCompatibility105}} {
+		topo := QueryTopology{Beads: beads, FederatedReady: true}
+		for _, shellVar := range []string{"id", "cand"} {
+			for name, got := range map[string]string{
+				"tier":       assignedInProgressTierCommand(shellVar, topo),
+				"candidates": assignedInProgressCandidatesTierCommand(shellVar, topo),
+			} {
+				if !strings.HasPrefix(got, `r=$(`+gcReadyCommand+` --status in_progress --assignee="$`+shellVar+`"`) {
+					t.Errorf("compat %q federated %s read for $%s does not start with the bare federated reader: %q", beads.BDCompatibility, name, shellVar, got)
+				}
+				if strings.Contains(got, "--include-ephemeral") {
+					t.Errorf("compat %q federated %s read for $%s carries the plane flag: %q", beads.BDCompatibility, name, shellVar, got)
+				}
+			}
+		}
+	}
+}
+
 // TestQueryKindsWithoutAReadyReadAreTopologyBlind states, as an assertion
 // rather than as prose, exactly which generated commands the federation swap
 // does NOT reach — and therefore what a split city still runs single-store.
@@ -374,7 +429,12 @@ func singleStoreReadCount(command string) int {
 // the enrichment evolves: a change INSIDE the enrichment renormalizes away (it
 // is by definition part of the sanctioned difference), while any change outside
 // the two generators still fails, which is the property this test exists for.
-func renormalizeFederatedCommand(federated string) string {
+//
+// single is the single-store topology the federated command is compared
+// against. The crash-recovery read's plane flag belongs to the reader the swap
+// replaces, so each in_progress fragment maps back onto the one generated for
+// single, not onto a fixed topology.
+func renormalizeFederatedCommand(federated string, single QueryTopology) string {
 	// The generated script is embedded in the final command by shellquote.Join,
 	// which wraps it in single quotes and rewrites every inner ' as '\''. The
 	// fragments below are generated raw, so they must be escaped the same way to
@@ -389,13 +449,16 @@ func renormalizeFederatedCommand(federated string) string {
 	federated = replaceFragment(federated,
 		inProgressBlockedByEnrichmentScriptDeferringGraphAnchor(true, true),
 		inProgressBlockedByEnrichmentScriptDeferringGraphAnchor(false, true))
+	single.FederatedReady = false
+	fed := single
+	fed.FederatedReady = true
 	for _, shellVar := range []string{"id", "cand"} {
 		federated = replaceFragment(federated,
-			assignedInProgressTierCommand(shellVar, QueryTopology{FederatedReady: true}),
-			assignedInProgressTierCommand(shellVar, QueryTopology{}))
+			assignedInProgressTierCommand(shellVar, fed),
+			assignedInProgressTierCommand(shellVar, single))
 		federated = replaceFragment(federated,
-			assignedInProgressCandidatesTierCommand(shellVar, QueryTopology{FederatedReady: true}),
-			assignedInProgressCandidatesTierCommand(shellVar, QueryTopology{}))
+			assignedInProgressCandidatesTierCommand(shellVar, fed),
+			assignedInProgressCandidatesTierCommand(shellVar, single))
 	}
 	// Both topologies fail a read the same way; only the reader the failure
 	// clause names differs.
@@ -413,7 +476,8 @@ func TestFederatedSwapChangesOnlyTheReader(t *testing.T) {
 				continue
 			}
 			bd105 := BeadsConfig{BDCompatibility: BeadsBDCompatibility105}
-			single := v.forTopo(shape.agent, QueryTopology{Beads: bd105})
+			singleTopo := QueryTopology{Beads: bd105}
+			single := v.forTopo(shape.agent, singleTopo)
 			federated := v.forTopo(shape.agent, QueryTopology{Beads: bd105, FederatedReady: true})
 			if n := singleStoreReadCount(single); n == 0 {
 				t.Fatalf("%s/%s: single-store command contains no read to swap", shape.name, v.name)
@@ -429,7 +493,7 @@ func TestFederatedSwapChangesOnlyTheReader(t *testing.T) {
 			// Everything outside the reader words, their failure handling, and the
 			// crash-recovery presence key must be untouched. Normalizing the
 			// federated form back onto the single-store one is what proves it.
-			if renormalized := renormalizeFederatedCommand(federated); renormalized != single {
+			if renormalized := renormalizeFederatedCommand(federated, singleTopo); renormalized != single {
 				t.Errorf("%s/%s: the federated command differs from the single-store one by more than the reader, its failure clause, and the crash-recovery presence key\n federated(normalized)=%q\n      single-store=%q", shape.name, v.name, renormalized, single)
 			}
 		}

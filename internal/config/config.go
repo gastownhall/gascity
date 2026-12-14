@@ -1471,7 +1471,10 @@ type BeadsConfig struct {
 	// BDCompatibility selects the bd CLI semantics Gas City may rely on.
 	// Empty defaults to "bd-1.0.4", which keeps claimable work history-backed
 	// and avoids bd ready/list flags that are unavailable or incomplete in bd
-	// 1.0.4.
+	// 1.0.4. "bd-1.0.5" needs a bd whose `bd list` takes --include-ephemeral
+	// (bd v1.3.1 or newer): its work queries pass that flag to find claims on
+	// bd's wisp plane, so gc start refuses, and gc doctor reports, a bd whose
+	// `bd list --help` does not declare it.
 	BDCompatibility string `toml:"bd_compatibility,omitempty" jsonschema:"enum=bd-1.0.4,enum=bd-1.0.5"`
 	// ConditionalWrites selects the bead-write discipline: "off" (legacy,
 	// byte-identical), "auto" (compare-and-swap where the store is capable,
@@ -1696,7 +1699,10 @@ const (
 	// BeadsBDCompatibility104 preserves behavior supported by installed bd
 	// 1.0.4, where ready filtering is reliable only for history-backed rows.
 	BeadsBDCompatibility104 = "bd-1.0.4"
-	// BeadsBDCompatibility105 opts into bd 1.0.5 CLI/storage semantics.
+	// BeadsBDCompatibility105 opts into bd 1.0.5 CLI/storage semantics. Its
+	// work queries also pass --include-ephemeral to `bd list`, which OSS bd
+	// first takes in v1.3.1, one release above gc's minimum supported bd, so
+	// this mode needs a bd whose `bd list` takes that flag.
 	BeadsBDCompatibility105 = "bd-1.0.5"
 )
 
@@ -1805,7 +1811,9 @@ func (b BeadsConfig) UsesBD105CLISemantics() bool {
 }
 
 // UsesBD105ReadySemantics reports whether generated bd ready commands may use
-// flags whose complete filter semantics require bd 1.0.5 or newer.
+// flags whose complete filter semantics require bd 1.0.5 or newer. The
+// generated single-store `bd list --status in_progress` read then passes
+// --include-ephemeral as well, which `bd list` first takes in bd v1.3.1.
 func (b BeadsConfig) UsesBD105ReadySemantics() bool {
 	return b.UsesBD105CLISemantics()
 }
