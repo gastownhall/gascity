@@ -6,6 +6,9 @@ description: Gas City 1.5.2 lets you keep Beads 1.3.x or migrate to 1.4.x when y
 <Warning>
 Beads 1.4 changes the store format from schema v66 to v74. **The only way
 back is a backup taken before Beads 1.4 or the new Dolt opens the store.**
+Even `gc status` can open a store and change files without migrating it.
+If 1.4 has already opened a store, switching the binary back to 1.3
+alone may fail. Keep the original backup.
 Restoring it loses later writes. Never use `bd` 1.3 or Gas City 1.5.1 or
 earlier on a migrated store. An old `bd` can still write to it.
 </Warning>

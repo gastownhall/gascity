@@ -22,24 +22,33 @@ follow the run in the dashboard.
 Two agents write a script and its test in parallel. A third runs both and
 reports the result. One signed-in coding CLI is enough.
 
-> **Agents asked to “set this up”** from a GitHub link or inside a clone,
-> follow [Get it running](#get-it-running) below. Use Homebrew and an
-> already signed-in provider. Skip cloning and building from source.
-> Verify the sample commit and end your reply with the `Dashboard:` line
-> exactly as printed (or the fallback link in step 5). Leave the city running.
-> If a store needs migration, stop and show the operator the upgrade guide.
+**Agents asked to “set this up”** from a GitHub link or a clone should
+follow [Get it running](#get-it-running) through the sample run in step 5.
+Use Homebrew and skip the source build.
 
-> **Already running a city?** [Gas City 1.5.2](https://github.com/gastownhall/gascity/releases/tag/v1.5.2)
-> works with Beads 1.3.x and 1.4.x. Homebrew can upgrade Beads and Dolt
-> together. [Stop and back up every store](https://docs.gascity.com/getting-started/upgrading)
-> before `brew upgrade`. The migration is one-way.
+**Upgrading?** [Gas City 1.5.2](https://github.com/gastownhall/gascity/releases/tag/v1.5.2)
+works with Beads 1.3.x and 1.4.x. [Stop and back up every store](https://docs.gascity.com/getting-started/upgrading)
+before `brew upgrade`. Homebrew can upgrade Beads and Dolt together.
 
 ## Get it running
 
-One agent will commit `hello.sh` in a sample repository using the released CLI.
-You'll need macOS or Linux, [Homebrew](https://brew.sh), Git, and a coding
-agent CLI you've signed into (Claude Code, Codex, or Gemini). The agent
-uses your account and may incur charges. Use fresh directories for both
+**Setup includes the end-to-end check in step 5.** Run one local task
+with your signed-in coding CLI. It uses your account and may incur charges.
+Setup is complete when the run closes and Git shows the committed `hello.sh`.
+Agents doing setup should leave the city running and end their reply with
+the exact `Dashboard:` line from `gc sling` or the fallback link in step 5.
+
+**Existing city?** Before `gc status` or `gc start`, check `bd version`
+outside the city. Find rig paths in `.gc/site.toml`. Check the city and
+each rig for `.beads/.local_version`. This records a CLI version and
+cannot confirm the schema. If `bd` is 1.4 and a file says 1.3, stop and
+report the affected paths and possible migration. Even status checks
+can change store files. Follow the
+[upgrade guide](https://docs.gascity.com/getting-started/upgrading).
+Never migrate a store as part of setup.
+
+For a new city, use macOS or Linux, [Homebrew](https://brew.sh), Git and
+a signed-in CLI (Claude Code, Codex or Gemini). Use fresh directories for
 `~/my-city` and `~/hello-world`. If either exists, pick unused names and
 substitute them throughout, including in the sling target and run URL.
 
@@ -107,23 +116,25 @@ default dashboard address.
 Dashboard: http://127.0.0.1:8372/city/my-city/runs/gcg-1025
 ```
 
-Use your workflow ID in place of `gcg-1025`. Check progress from the city
-directory. When the run is `closed`, verify the commit in Git.
-If the run fails or the script is missing, report that with the run link.
+Use your workflow ID in place of `gcg-1025`. Check progress every 15 seconds.
+If the run is still open after a minute, check for the final step below.
+When the run is `closed`, verify the commit in Git.
 
 ```bash
 cd ~/my-city && gc bd show gcg-1025 --json | jq -er '.[0].status'
 git -C ~/hello-world show HEAD:hello.sh
 ```
 
-On 1.5.2, if only **Finalize workflow** stays open after the agent
-finishes, find the ready final step for your run. If this prints one ID,
-run `gc convoy control <that-step-ID>` and check progress again.
+On 1.5.2, **Finalize workflow** can stay open after the agent finishes.
+If this query prints one ID, run `gc convoy control <that-step-ID>` and
+check progress again. If it prints nothing, the agent may still be working.
 
 ```bash
 gc ready --json --metadata-field gc.root_bead_id=gcg-1025 \
   --metadata-field gc.kind=workflow-finalize | jq -r '.[].id'
 ```
+
+If the run fails or the script is missing, report that with the run link.
 
 Use this same city to [run the three-agent formula](https://docs.gascity.com/getting-started/quickstart#4-run-the-team)
 or continue with [Tutorial 01](https://docs.gascity.com/tutorials/01-cities-and-rigs#looking-inside).
