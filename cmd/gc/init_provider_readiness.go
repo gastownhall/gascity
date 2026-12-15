@@ -651,12 +651,18 @@ var initRunDoltConfigGet = func(ctx context.Context, key string) (string, error)
 	return value, nil
 }
 
-// initRunVersion runs "<binary> version" and returns the first line.
-// Tests can override this.
-var initRunVersion = func(binary string) (string, error) {
+// initRunVersion runs "<binary> version", with flags after the verb, and
+// returns the first line. The bd version policy reads bd through it
+// (bdVersionRun), so a stub here answers every version probe gc init and
+// gc start run. Tests can override this.
+var initRunVersion = runVersionProbe
+
+// runVersionProbe runs "<binary> version", with flags after the verb, under
+// the init probes' retry budget and returns the first line of its output.
+func runVersionProbe(binary string, flags ...string) (string, error) {
 	var out []byte
 	err := runInitProbeWithRetry(context.Background(), binary+" version", func(ctx context.Context) error {
-		cmd := initRunVersionCommandContext(ctx, binary, "version")
+		cmd := initRunVersionCommandContext(ctx, binary, append([]string{"version"}, flags...)...)
 		cmd.WaitDelay = initProbeWaitDelay
 		var runErr error
 		out, runErr = cmd.Output()
@@ -672,16 +678,21 @@ var initRunVersion = func(binary string) (string, error) {
 // Minimum versions for beads-provider binaries.
 const (
 	doltMinVersion = doltversion.ManagedMin // sql-server features used by gc-beads-bd
-	// bdMinVersion is the minimum supported bd (deps.env BD_PREV_VERSION). It
-	// is 1.3.0 because BdStore.ReleaseIfCurrent needs bd's --if-assignee /
-	// --if-status preconditions and has no path without them; 1.3.0 is the
-	// first tested release carrying them (bd 1.2.2 re-released 1.1.2).
-	// It may not drop below beads.BdConditionalReleaseMinVersion.
-	bdMinVersion = "1.3.0"
+	// bdMinVersion is the bottom of the supported bd range
+	// (bd_version_range.go, bdSupportedMin) for every scope, and the
+	// minimum-supported bd deps.env BD_PREV_VERSION pins. It is 1.4.0, the
+	// series gc links (go.mod's beads): a bd 1.3.x cannot read a store the
+	// linked library migrated, and bd 1.4 refuses a store bd 1.3 left behind
+	// until `bd migrate schema`. It may not drop below
+	// beads.BdConditionalReleaseMinVersion (1.3.0, the first tested release
+	// with --if-assignee/--if-status). The range's ceiling is
+	// bdSupportedMaxExclusive.
+	bdMinVersion = "1.4.0"
 	// Fresh provider-owned scopes use bd's persisted ownership and transport
-	// contract, introduced with the 1.3 release candidate. It equals the init
-	// floor today; it stays a separate anchor so it can move independently.
-	bdFreshProviderMinVersion = "1.3.0"
+	// contract, introduced with the 1.3 release. It equals bdMinVersion,
+	// which every scope already requires; it stays a separate anchor
+	// (scripts/bd_version_pin_test.go) so it can move independently.
+	bdFreshProviderMinVersion = "1.4.0"
 )
 
 // checkHardDependencies verifies that all required binaries are available
@@ -704,19 +715,22 @@ const (
 func checkHardDependencies(cityPath string) []missingDep {
 	type dep struct {
 		name        string
+		executable  string // looked up instead of name when set
 		installHint string
-		minVersion  string      // empty = no version check
-		condition   func() bool // if non-nil, only checked when true
-		available   func() bool // if non-nil, custom availability probe
+		minVersion  string // empty = no version check
+		// versionCheck, if non-nil, replaces the minVersion check and
+		// returns the dependency's refusal, or nil when it may run.
+		versionCheck func() *missingDep
+		condition    func() bool // if non-nil, only checked when true
+		available    func() bool // if non-nil, custom availability probe
 	}
 
 	needsBd := initNeedsBdTooling(cityPath)
-	bdRequiredVersion := bdMinVersion
-	if pending, err := providerScopeOwnershipHasInitializingEntry(cityPath); err != nil || pending {
-		// A corrupt journal must not silently lower the dependency floor to
-		// legacy compatibility. Normal ownership admission will surface the
-		// journal error before lifecycle work begins.
-		bdRequiredVersion = bdFreshProviderMinVersion
+	// The bd the city's stores run: its workspace pin, else bd on PATH. A
+	// city that uses no bd never resolves or runs one.
+	bdBinary := "bd"
+	if needsBd {
+		bdBinary = cityBDBinary(cityPath)
 	}
 	selectionCfg, selectionCfgOK := initSessionSelectionConfig(cityPath)
 	runtimes := sessionRuntimeNamesFromConfig(selectionCfg, selectionCfgOK)
@@ -748,10 +762,14 @@ func checkHardDependencies(cityPath string) []missingDep {
 			condition:   func() bool { return needsBd },
 		},
 		{
-			name:        "bd",
-			installHint: "https://github.com/gastownhall/beads/releases",
-			minVersion:  bdRequiredVersion,
-			condition:   func() bool { return needsBd },
+			// Judged against the supported range (bd_version_range.go): one
+			// read per bd binary, a GC_BD_VERSION_GUARD=warn override and an
+			// unreadable or unparsed version allowed with a warning.
+			name:         "bd",
+			executable:   bdBinary,
+			installHint:  "https://github.com/gastownhall/beads/releases",
+			versionCheck: func() *missingDep { return bdRangeDependency(bdBinary) },
+			condition:    func() bool { return needsBd },
 		},
 		{
 			// Having the binary is not the same as being able to run a server
@@ -804,11 +822,21 @@ func checkHardDependencies(cityPath string) []missingDep {
 			}
 			continue
 		}
-		if _, err := initLookPath(d.name); err != nil {
+		executable := d.name
+		if d.executable != "" {
+			executable = d.executable
+		}
+		if _, err := initLookPath(executable); err != nil {
 			missing = append(missing, missingDep{
 				name:        d.name,
 				installHint: unavailableBackendHint(d.name, d.installHint),
 			})
+			continue
+		}
+		if d.versionCheck != nil {
+			if refusal := d.versionCheck(); refusal != nil {
+				missing = append(missing, *refusal)
+			}
 			continue
 		}
 		if d.minVersion != "" {
@@ -821,6 +849,21 @@ func checkHardDependencies(cityPath string) []missingDep {
 		}
 	}
 	return missing
+}
+
+// bdRangeDependency judges the bd executable binary ("bd" from PATH, or the
+// city's absolute pin) against the supported bd range and returns its
+// refusal, "bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.5.0)"
+// with the remedy for that side of the range, or nil when bd may run.
+func bdRangeDependency(binary string) *missingDep {
+	var refusal *bdOutOfRangeError
+	if !errors.As(judgeBDVersion(binary, bdVersionGuardWarn), &refusal) {
+		return nil
+	}
+	return &missingDep{
+		name:        bdUnsupportedMessage(refusal.Verdict),
+		installHint: bdOutOfRangeFixHint(refusal.Verdict, refusal.Binary),
+	}
 }
 
 // initSessionSelectionConfig loads the config that decides this city's

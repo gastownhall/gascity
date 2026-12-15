@@ -179,11 +179,11 @@ func (p *Provider) start(ctx context.Context, name string, cfg runtime.Config) e
 	if err := p.RemoveMeta(name, metaStartupUnconfirmed); err != nil {
 		fmt.Fprintf(os.Stderr, "herdr: clearing prior-life startup marker for %q failed: %v\n", name, err) //nolint:errcheck // best-effort diagnostic
 	}
-	startupText, err := p.prepareStartupTurn(name, &spec, startupDeliveryText(cfg))
+	startupText, err := p.prepareStartupTurn(name, &spec, cfg.ProviderName, startupDeliveryText(cfg))
 	if err != nil {
 		return err
 	}
-	info, adopted, err := p.launchCommand(ctx, name, spec, info)
+	info, adopted, err := p.launchCommand(ctx, name, spec, info, cfg.Env)
 	if err != nil {
 		return fmt.Errorf("herdr: start %q: %w", name, err)
 	}
@@ -233,7 +233,7 @@ func (p *Provider) startGuard(ctx context.Context, name string) error {
 // dies with the command. On agent_name_taken (a concurrent Start won the
 // name), adopt the live holder or reap a stale one and retry once — never
 // loop placement, which is the pane/PTY/process storm.
-func (p *Provider) launchCommand(ctx context.Context, name string, spec launchSpec, placed agentInfo) (info agentInfo, adopted bool, err error) {
+func (p *Provider) launchCommand(ctx context.Context, name string, spec launchSpec, placed agentInfo, cfgEnv map[string]string) (info agentInfo, adopted bool, err error) {
 	info, paneID := placed, placed.PaneID
 	switch {
 	case spec.Kind != "":
@@ -242,6 +242,9 @@ func (p *Provider) launchCommand(ctx context.Context, name string, spec launchSp
 		// (agent_pane_busy otherwise), so wait for the prompt, then retry a
 		// residual busy rejection briefly.
 		p.waitPaneShellReady(ctx, paneID)
+		if err = p.restoreShell(ctx, paneID, restoreShellLine, cfgEnv); err != nil {
+			return info, false, err
+		}
 		for attempt := 0; ; attempt++ {
 			info, adopted, err = p.startAgentAdopting(ctx, name, spec.Kind, paneID, spec.Args)
 			if err == nil || herdrCodeAnyShape(err) != "agent_pane_busy" || attempt >= paneBusyRetries {
@@ -263,11 +266,32 @@ func (p *Provider) launchCommand(ctx context.Context, name string, spec launchSp
 			_ = p.c.tabClose(ctx, placed.TabID)
 		}
 	case spec.Raw != "":
+		if err = p.restoreShell(ctx, paneID, restoreShellLine, cfgEnv); err != nil {
+			return info, false, err
+		}
 		err = p.launchRaw(ctx, paneID, spec.Raw)
 	default:
-		// Empty command: the pane's own shell is the session.
+		// Empty command: the pane's own shell is the session, so restore the
+		// agent's shell environment and exec its shell.
+		err = p.restoreShell(ctx, paneID, bareShellLine, cfgEnv)
 	}
 	return info, adopted, err
+}
+
+// restoreShell types the line build makes for the agent's SHELL and ENV into
+// the neutral pane (see shellbootstrap_other.go). An empty line types nothing.
+func (p *Provider) restoreShell(ctx context.Context, paneID string, build func(cfgEnv, ambient map[string]string) (string, error), cfgEnv map[string]string) error {
+	line, err := build(cfgEnv, ambientBootstrapEnv())
+	if err != nil {
+		return fmt.Errorf("restoring shell environment: %w", err)
+	}
+	if line == "" {
+		return nil
+	}
+	if err := p.c.paneRunCommand(ctx, paneID, line); err != nil {
+		return fmt.Errorf("restoring shell environment: %w", err)
+	}
+	return nil
 }
 
 // launchedPane is a fresh launch as Start's post-launch steps see it.
@@ -387,9 +411,10 @@ func (p *Provider) launchOrchestration(ctx context.Context, name string, cfg run
 	// would only trigger a respawn storm; record the strand durably instead
 	// so it is machine-visible and countable. For a warm-bind slot, the
 	// event-based claim nudge (startPreparedStartCandidate's warm-reuse
-	// branch) also re-delivers on the next reconcile tick; for every other
-	// path nudgeStalledPoolClaims remains the reconcile-tick backstop of
-	// last resort.
+	// branch) also re-delivers on the next reconcile tick. For a pool slot
+	// nudgeStalledPoolClaims is one reconcile-tick backstop among several:
+	// the execution backstop covers a claim that never becomes execution, and
+	// a named session is outside nudgeStalledPoolClaims entirely.
 	if err := p.c.deliverStartupTurn(ctx, launch.paneID, startupText, launch.mode, cfg.NotReadyMarkers, cfg.ReadyPromptPrefix); err != nil {
 		p.recordStartupDeliveryUnconfirmed(name, launch.paneID, idleOutcome, err)
 	}
@@ -513,7 +538,10 @@ func hasSessionSetup(cfg runtime.Config) bool {
 // nudge (e.g. an oversight tick). Deliver the prime first (the behavioral prompt)
 // then the nudge (the first task): returning only the nudge left such sessions
 // unprimed, because the prime was dropped and GC_STARTUP_PROMPT_DELIVERED=1 also
-// suppresses the SessionStart hook's fallback copy of the prime. A pool slot has
+// suppresses the SessionStart hook's fallback copy of the prime. That flag
+// means a startup delivery was configured or attempted for this incarnation,
+// not confirmed receipt; primed_at on the session bead is the durable
+// confirmation. A pool slot has
 // no prime, so its claim nudge is returned byte-for-byte unchanged. Returns ""
 // when there is nothing to deliver (deterministic workers, suppressed prompt).
 func startupDeliveryText(cfg runtime.Config) string {

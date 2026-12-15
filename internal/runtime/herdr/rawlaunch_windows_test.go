@@ -4,6 +4,7 @@ package herdr
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -216,4 +217,62 @@ func TestWaitPaneLaunchedIgnoresAnUnrelatedInterpreter(t *testing.T) {
 	if took := time.Since(started); took >= 5*time.Second {
 		t.Fatalf("the wait took %s after the launch's interpreter started", took)
 	}
+}
+
+func assertRawLaunchCommand(t *testing.T, state, _ string, want string) {
+	t.Helper()
+	assertTypedLaunchRuns(t, state, want)
+}
+
+func TestClaudeSystemPromptFileSuffixSurvivesTheLaunchShell(t *testing.T) {
+	// Require a real installed interpreter; no shim or optional skip.
+	_ = herdrTestPowerShells(t)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"with space", "O'Neil", "O‘Neil", "O’Neil", "O‚Neil", "O‛Neil", "& ; $ ( ) { } ,", `C:\Users\O'Neil’s Files\session\startup-prompt.md`} {
+		t.Run(name, func(t *testing.T) {
+			path := name
+			if !filepath.IsAbs(path) {
+				dir := filepath.Join(t.TempDir(), name)
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				path = filepath.Join(dir, "startup-prompt.md")
+			}
+			cmd, err := runtime.ShellCommandContext(t.Context(), withSystemPromptFile("& "+runtime.ShellQuote(self), path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd.Env = append(os.Environ(), argvEchoEnv+"=1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := cmd.Output()
+			var argv []string
+			if err != nil {
+				t.Fatalf("PowerShell: %v; stdout %q", err, out)
+			}
+			if err := json.Unmarshal(out, &argv); err != nil {
+				t.Fatalf("argv echo %q: %v", out, err)
+			}
+			if len(argv) != 2 || argv[0] != "--append-system-prompt-file" || argv[1] != path {
+				t.Fatalf("PowerShell argv = %q, want [flag, %q]", argv, path)
+			}
+		})
+	}
+	t.Run("Start wrapper with apostrophe metadata", func(t *testing.T) {
+		p, state := newFakeHerdrProvider(t)
+		p.metaDir = filepath.Join(t.TempDir(), "O'Neil’s Files")
+		listenHerdrSocket(t, p)
+		const name = "gastown__worker"
+		if err := p.Start(t.Context(), name, runtime.Config{Command: "claude-rotate --effort medium", ProviderName: "claude", Nudge: "first\nsecond"}); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(p.metaDir, sanitize(name), "startup-prompt.md")
+		// Independent PowerShell literal rule, including all typographic quotes.
+		quoted := "'" + strings.NewReplacer("'", "''", "‘", "‘‘", "’", "’’", "‚", "‚‚", "‛", "‛‛").Replace(path) + "'"
+		assertTypedLaunchRuns(t, state, "claude-rotate --effort medium --append-system-prompt-file "+quoted)
+	})
 }

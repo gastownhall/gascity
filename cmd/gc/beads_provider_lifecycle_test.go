@@ -11367,6 +11367,18 @@ esac
 	shellConfigPath := filepath.Join(cityPath, ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
 	goConfig := readManagedDoltConfigForTest(t, goConfigPath)
 	shellConfig := readManagedDoltConfigForTest(t, shellConfigPath)
+	// secure_file_priv names the directory beside each config, so the two
+	// writers agree on its shape rather than its value.
+	for path, cfg := range map[string]managedDoltConfigForTest{goConfigPath: goConfig, shellConfigPath: shellConfig} {
+		parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := cfg.SystemVariables["secure_file_priv"], filepath.Join(parent, managedDoltSecureFileDirName, managedDoltSecureFileSubdirName); got != want {
+			t.Fatalf("%s secure_file_priv = %q, want %q", path, got, want)
+		}
+		delete(cfg.SystemVariables, "secure_file_priv")
+	}
 	if !reflect.DeepEqual(goConfig, shellConfig) {
 		t.Fatalf("managed config mismatch\nGo: %+v\nShell: %+v", goConfig, shellConfig)
 	}
