@@ -277,3 +277,14 @@ func TestCloseRead_WorkStoreRule(t *testing.T) {
 		t.Fatal("an uncached bd work store got a lister: mc-3ixn3.19/.20 is a residual, not a live read")
 	}
 }
+
+// The tick census must see an assignment that has not reached its cache: the
+// awake-work guard uses the census to decide which stores to probe live.
+func TestSeatWorkAwakeGuardSeesUncachedAssignment(t *testing.T) {
+	c := newCloseReadCity(t)
+	createWork(t, c.backing.Store, "in_progress", c.seat.ID, nil)
+	c.sw = testSeatWork(c.path, c.cfg, c.sessions, c.rigs)
+	if has, err := sessionHasAwakeAssignedWorkForReachableStore(c.sw, c.seat); err != nil || !has {
+		t.Fatalf("live assigned work must keep the seat awake: has=%v err=%v", has, err)
+	}
+}
