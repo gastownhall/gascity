@@ -282,7 +282,8 @@ func seatWorkIndexes(info sessionpkg.Info, byAssignee map[string][]int) []int {
 // work and every item is open, not started by the seat (its claim and wake
 // stamps, its work_started cell, its execution_claim_started stamp; an
 // unreadable cell reads every claim started) and not deferred (continues),
-// and whether none of it is ready either (parked). A deferred bead is no pool
+// and whether none of it is ready either (parked). A deferred bead, whether
+// bd-deferred or held by a future gc.budget_deferred_until stamp, is no pool
 // demand (filterAssignedWorkBeadsForPoolDemandAt), so no request would keep
 // the seat selected: it closes as today.
 func parkedWorkShape(info sessionpkg.Info, work []beads.Bead, ready []bool, idx []int, now time.Time) (continues, parked bool) {
@@ -306,9 +307,10 @@ func parkedWorkShape(info sessionpkg.Info, work []beads.Bead, ready []bool, idx 
 }
 
 // parkableItem reports whether one of a seat's work beads may be parked on:
-// open, not started by the seat, not deferred.
+// open, not started by the seat, not deferred (bd's deferral or a future
+// gc.budget_deferred_until stamp, as demandRowDeferredAt reads it).
 func parkableItem(b beads.Bead, seat releaseSeat, now time.Time) bool {
-	return strings.TrimSpace(b.Status) == "open" && !seat.started[strings.TrimSpace(b.ID)] && !beads.IsDeferred(b, now)
+	return strings.TrimSpace(b.Status) == "open" && !seat.started[strings.TrimSpace(b.ID)] && !demandRowDeferredAt(b, now)
 }
 
 // parkCountsAsWork is the work a seat can hold: no session bead and no mail,

@@ -820,7 +820,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// pre-rewrite legacy routes and miss the canonical cold pool, because
 		// an explicit-handle CachingStore returns its memoized pre-write live
 		// snapshot as the authoritative demand read.
-		demandReadyCache := newTracedReadyDemandCache(pass, demandReadPointDemand).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
+		demandReadyCache := newTracedReadyDemandCache(pass, demandReadPointDemand).withDecisionTime(poolDecisionTime).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
 		recordDemandSubPhase(trace, "demand_snapshot.collect_unassigned_routed", subPhaseStart, map[string]any{
 			"beads": len(unassignedRoutedBeads),
 		})
@@ -2519,6 +2519,10 @@ func defaultScaleCheckCountsAndDemand(cfg *config.City, targets []defaultScaleCh
 	// and "city" groups and would double the template's demand. With the city
 	// probe no longer cold-gated, that double-count would be a persistent
 	// warm condition rather than a one-tick wake overshoot, so dedup by ID.
+	// One clock for the whole pass: every row is judged at the pass's decision
+	// time, so a gc.budget_deferred_until hold is read at the same instant for
+	// every group and template.
+	now := cache.demandReads().Now()
 	for _, group := range groupOrder {
 		key := group.storeKey
 		// Ready()/CachedReady() iteration surfaces actionable work
@@ -2539,7 +2543,7 @@ func defaultScaleCheckCountsAndDemand(cfg *config.City, targets []defaultScaleCh
 			// A routed epic, a bead on a dispatch hold, or a slot-suffixed route
 			// is not capacity demand — it is a seat that spawns, reads empty and
 			// drains, every tick, forever. See demand_serve_predicate.go.
-			template, servable := demandServableForTemplates(cfg, b, group.templates)
+			template, servable := demandServableForTemplates(cfg, b, group.templates, now)
 			if !servable {
 				continue
 			}
@@ -3330,6 +3334,10 @@ type readyDemandCache struct {
 	cached map[beads.Store]*readyDemandEntry
 	// reads answers the snapshot fetches; nil is legacyDemandReads.
 	reads demandReads
+	// decisionTime is the pass clock the legacy builder pins
+	// (withDecisionTime); it is read only when reads is nil, since a v2 pass
+	// carries its own clock in its reads. Zero is the wall clock.
+	decisionTime time.Time
 	// pass and point label the store reads of the one read point this cache
 	// serves (recordDemandStoreRead). A nil pass records nothing.
 	pass  *demandPassTrace
@@ -3375,6 +3383,18 @@ func (c *readyDemandCache) withCrossStoreGate(cityPath string, cfg *config.City,
 		return c
 	}
 	return c.withGateLegs(crossStoreGateLegs(cityPath, cfg, cityStore, rigStores, suspendedRigPaths))
+}
+
+// withDecisionTime pins the pass clock a legacy-reads cache answers through
+// demandReads().Now(), so the demand collector and the pass's other
+// time-dependent verdicts share one instant, and returns the cache. A nil cache
+// stays nil; a cache with v2 reads keeps the v2 pass clock.
+func (c *readyDemandCache) withDecisionTime(t time.Time) *readyDemandCache {
+	if c == nil {
+		return c
+	}
+	c.decisionTime = t
+	return c
 }
 
 // withGateLegs arms the cache with legs, a split city's gate legs, and returns

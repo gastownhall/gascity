@@ -351,7 +351,7 @@ func TestDemandCountsExactlyTheClaimableRows(t *testing.T) {
 			// is asserted over the POST-rewrite row.
 			bead := postCanonicalizeBead(cfg, row.bead)
 
-			_, counted := demandServableForTemplates(cfg, bead, templates)
+			_, counted := demandServableForTemplates(cfg, bead, templates, demandAgreementNow)
 			if counted != row.wantServable {
 				t.Errorf("counted by demand = %v, want %v", counted, row.wantServable)
 			}
@@ -418,7 +418,7 @@ func TestDemandCountsControlRowsOnlyForTheirScopeDispatcher(t *testing.T) {
 			if tt.nilCfg {
 				cfg = nil
 			}
-			got, ok := demandServableForTemplates(cfg, tt.bead, templates)
+			got, ok := demandServableForTemplates(cfg, tt.bead, templates, demandAgreementNow)
 			if want := tt.wantTemplate != ""; ok != want || got != tt.wantTemplate {
 				t.Fatalf("demandServableForTemplates = (%q, %v), want (%q, %v)", got, ok, tt.wantTemplate, want)
 			}
@@ -656,7 +656,7 @@ func TestGoPredicateAndGeneratedQueryAgreeRowByRow(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			bead := postCanonicalizeBead(cfg, row.bead)
 
-			_, counted := demandServableForTemplates(cfg, bead, templates)
+			_, counted := demandServableForTemplates(cfg, bead, templates, demandAgreementNow)
 			served := workerIsServed(bead, matches) || legacyWorkflowTierServes(bead, legacyMatches)
 
 			if counted != served {
@@ -897,3 +897,8 @@ func TestBdStatusBlockedRowClassifiesAsStatusBlocked(t *testing.T) {
 		t.Fatalf("classifyDemandRowClaimability(bd blocked row) = %q, want %q", cause, demandRowStatusBlocked)
 	}
 }
+
+// demandAgreementNow is the fixed pass clock the agreement tests judge rows at:
+// none of their rows carries a budget stamp, so any instant gives the same
+// verdict, and a fixed one keeps the test off the wall clock.
+var demandAgreementNow = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
