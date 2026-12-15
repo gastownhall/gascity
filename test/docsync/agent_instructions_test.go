@@ -51,9 +51,16 @@ func TestAgentSetupFromReadme(t *testing.T) {
 		t.Fatal("missing README Get it running section")
 	}
 	setup, _, _ := strings.Cut(rest, "\n## ")
-	for _, cue := range []string{"set this up", "(#get-it-running)", "Dashboard:"} {
+	for _, cue := range []string{"set this up", "(#get-it-running)"} {
 		if !strings.Contains(intro, cue) {
 			t.Errorf("README agent handoff missing %q", cue)
+		}
+	}
+	// Agents in a clone often extract only this section, skipping the intro.
+	handoff, _, _ := strings.Cut(setup, "```")
+	for _, cue := range []string{"step 5", "hello.sh", "Dashboard:", "migration"} {
+		if !strings.Contains(handoff, cue) {
+			t.Errorf("README Get it running needs %q before its first command", cue)
 		}
 	}
 	for _, cue := range []string{"hello-world/codex", "hello-world/gemini", "Attached workflow", "/city/my-city/runs/"} {
