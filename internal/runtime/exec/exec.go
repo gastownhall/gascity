@@ -343,8 +343,9 @@ func (e *opExitError) Unwrap() error { return e.err }
 // or provision op's name collision maps to [runtime.ErrSessionExists], so
 // gc's non-fresh start paths read a provision refused because the name is
 // taken as a collision; a start-op [runtime.ExitCodeTempFail] is an endpoint
-// capacity refusal ([runtime.CapacityError]); everything else is base
-// unchanged.
+// capacity refusal ([runtime.CapacityError]); a start-op
+// [runtime.ExitCodeStartPostponed] postpones only that session
+// ([runtime.StartPostponedError]); everything else is base unchanged.
 func classifyExecExit(op string, code int, msg string, strict bool, base error) error {
 	switch {
 	case code == 2 && strict:
@@ -355,6 +356,8 @@ func classifyExecExit(op string, code int, msg string, strict bool, base error) 
 		return fmt.Errorf("%w: %w", runtime.ErrSessionExists, base)
 	case op == "start" && code == runtime.ExitCodeTempFail:
 		return &runtime.CapacityError{ExitCode: code, Source: runtime.CapacitySourceExitStatus, Err: base}
+	case op == "start" && code == runtime.ExitCodeStartPostponed:
+		return &runtime.StartPostponedError{ExitCode: code, Err: base}
 	default:
 		return base
 	}

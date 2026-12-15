@@ -168,13 +168,14 @@ func TestNewSessionArmsOnCommandFilePath(t *testing.T) {
 	}
 	want := tmuxCommandLines([][]string{
 		{"new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-arm", "-c", "/work", "-e", "ANTHROPIC_AUTH_TOKEN=" + testSecret, "-e", "GC_RIG=rig-a", "codex"},
+		{"set-option", "-t", "=gc-arm:", "remain-on-exit", "on"},
 		{"set-option", "-p", "-F", "-t", "=gc-arm:", programTapOption, r + ".#{pane_id}"},
 		{"pipe-pane", "-O", "-t", "=gc-arm:", wantTapCommand(r, "codex")},
 	})
 	if line != want {
 		t.Fatalf("staged line\n got %q\nwant %q", line, want)
 	}
-	if strings.Count(line, " ; ") != 2 {
+	if strings.Count(line, " ; ") != 3 {
 		t.Fatalf("separators are not bare: %q", line)
 	}
 	if got := callsContaining(rec.calls, "pipe-pane"); len(got) != 0 {
@@ -200,6 +201,7 @@ func TestNewSessionArmsOnArgvPath(t *testing.T) {
 	r := strings.TrimSuffix(create[i+1], ".#{pane_id}")
 	want := append([]string{"-u"}, tmuxArgvList([][]string{
 		{"new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-argv", "-e", "GC_RIG=r", "codex"},
+		{"set-option", "-t", "=gc-argv:", "remain-on-exit", "on"},
 		{"set-option", "-p", "-F", "-t", "=gc-argv:", programTapOption, r + ".#{pane_id}"},
 		{"pipe-pane", "-O", "-t", "=gc-argv:", wantTapCommand(r, "")},
 	})...)
@@ -325,9 +327,9 @@ func TestRespawnFailureIsReturned(t *testing.T) {
 }
 
 // An undeclared provider is never armed: its create reaches tmux without any
-// capture command, and its respawn runs only the removal of a capture an
-// armed incarnation left bound to the pane (while the switch is off,
-// disarmIfArmedCommands).
+// capture command (new-session and its remain-on-exit only), and its respawn
+// runs only the removal of a capture an armed incarnation left bound to the
+// pane (while the switch is off, disarmIfArmedCommands).
 func TestUndeclaredProviderIsNeverArmed(t *testing.T) {
 	for _, arm := range []runtime.ProgramStatusArm{{}, {App: "codex", Relay: true}} {
 		tm, rec, _, probes := captureTestTmux(t)
@@ -350,8 +352,8 @@ func TestUndeclaredProviderIsNeverArmed(t *testing.T) {
 			}
 		}
 		for _, line := range rec.staged {
-			if strings.Contains(line, " ; ") || strings.Contains(line, "@gc_ps") {
-				t.Fatalf("arm %+v: staged a list: %q", arm, line)
+			if strings.Count(line, " ; ") != 1 || !strings.HasSuffix(line, " ; 'set-option' '-t' '=gc-undeclared:' 'remain-on-exit' 'on'") || strings.Contains(line, "@gc_ps") {
+				t.Fatalf("arm %+v: staged more than the unarmed create list: %q", arm, line)
 			}
 		}
 		want := append([]string{"-u"}, tmuxArgvList([][]string{
@@ -377,9 +379,10 @@ func offDisarmLine(target string) string {
 }
 
 // With the switch off every runtime.Config carries the zero arm (the config
-// derivation's tests pin that), and the tmux command lines are today's: a
-// create's byte for byte, and a respawn's respawn-pane, which the respawn
-// follows only with the removal of a capture bound to the pane
+// derivation's tests pin that), and the tmux command lines are those of an
+// unarmed start: a create's (new-session and its remain-on-exit) byte for
+// byte, and a respawn's respawn-pane, which the respawn follows only with the
+// removal of a capture bound to the pane
 // (TestRespawnUnderSwitchOffRemovesOnlyABoundCapture).
 func TestSwitchOffIsByteIdentical(t *testing.T) {
 	tm, rec, _, probes := captureTestTmux(t)
@@ -394,11 +397,11 @@ func TestSwitchOffIsByteIdentical(t *testing.T) {
 	if err := ops.respawnAgent("%4", "/work", "codex", nil); err != nil {
 		t.Fatal(err)
 	}
-	wantLine := `'new-session' '-d' '-P' '-F' '#{pane_id}' '-s' 'gc-off' '-c' '/work' '-e' 'ANTHROPIC_AUTH_TOKEN=` + testSecret + `' 'codex'`
+	wantLine := `'new-session' '-d' '-P' '-F' '#{pane_id}' '-s' 'gc-off' '-c' '/work' '-e' 'ANTHROPIC_AUTH_TOKEN=` + testSecret + `' 'codex' ; 'set-option' '-t' '=gc-off:' 'remain-on-exit' 'on'`
 	if len(rec.staged) != 1 || rec.staged[0] != wantLine {
 		t.Fatalf("staged %q, want exactly %q", rec.staged, wantLine)
 	}
-	wantArgv := []string{"-u", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-off2", "-c", "/work", "-e", "GC_RIG=r", "codex"}
+	wantArgv := []string{"-u", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-off2", "-c", "/work", "-e", "GC_RIG=r", "codex", ";", "set-option", "-t", "=gc-off2:", "remain-on-exit", "on"}
 	wantRespawn := []string{"-u", "respawn-pane", "-k", "-t", "%4", "-c", "/work", "codex", ";"}
 	var sawArgv, sawRespawn bool
 	for _, c := range rec.calls {
@@ -529,6 +532,7 @@ func TestRelayDeclaredWithoutCompanionRelayStartsUnwrapped(t *testing.T) {
 			r := strings.TrimSuffix(create[i+1], ".#{pane_id}")
 			wantCreate := append([]string{"-u"}, tmuxArgvList([][]string{
 				{"new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-norelay", "-c", "/w", "-e", "GC_RIG=r", "claude --x"},
+				{"set-option", "-t", "=gc-norelay:", "remain-on-exit", "on"},
 				{"set-option", "-p", "-F", "-t", "=gc-norelay:", programTapOption, r + ".#{pane_id}"},
 				{"pipe-pane", "-O", "-t", "=gc-norelay:", wantTapCommand(r, "claude-code")},
 			})...)
@@ -950,9 +954,9 @@ func TestLiveSwitchOffArmsNothingWhateverTheArm(t *testing.T) {
 			if err := tm.newSessionWithCommandAndEnv("gc-stale-arm", "/w", "claude", nil, arm); err != nil {
 				t.Fatal(err)
 			}
-			wantCreate := []string{"-u", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-stale-arm", "-c", "/w", "claude"}
+			wantCreate := []string{"-u", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-stale-arm", "-c", "/w", "claude", ";", "set-option", "-t", "=gc-stale-arm:", "remain-on-exit", "on"}
 			if !slices.ContainsFunc(rec.calls, func(c []string) bool { return slices.Equal(c, wantCreate) }) {
-				t.Fatalf("create under switch off is not today's argv %q: %q", wantCreate, rec.calls)
+				t.Fatalf("create under switch off is not the unarmed argv %q: %q", wantCreate, rec.calls)
 			}
 			if len(rec.staged) != 0 {
 				t.Fatalf("create under switch off staged a list: %q", rec.staged)
@@ -1010,6 +1014,7 @@ func TestLiveSwitchOnArmsTheNextStart(t *testing.T) {
 			r := strings.TrimSuffix(create[i+1], ".#{pane_id}")
 			want := append([]string{"-u"}, tmuxArgvList([][]string{
 				{"new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-after", "-c", "/w", "exec " + relayed},
+				{"set-option", "-t", "=gc-after:", "remain-on-exit", "on"},
 				{"set-option", "-p", "-F", "-t", "=gc-after:", programTapOption, r + ".#{pane_id}"},
 				{"pipe-pane", "-O", "-t", "=gc-after:", wantTapCommand(r, "claude-code")},
 			})...)

@@ -57,6 +57,16 @@ func (f *fakeExecutor) executeCtx(_ context.Context, args []string) (string, err
 	return f.execute(args)
 }
 
+// createArgv is a create invocation's new-session command: its argv up to the
+// first bare ";", where the create list goes on to remain-on-exit
+// (remainOnExitCommand).
+func createArgv(call []string) []string {
+	if i := slices.Index(call, ";"); i >= 0 {
+		return call[:i]
+	}
+	return call
+}
+
 func TestNewSessionWithCommandAndEnvClearsEmptyVars(t *testing.T) {
 	exec := &fakeExecutor{}
 	tm := NewTmux()
@@ -74,7 +84,7 @@ func TestNewSessionWithCommandAndEnvClearsEmptyVars(t *testing.T) {
 		t.Fatal("no tmux calls recorded")
 	}
 
-	args := exec.calls[0]
+	args := createArgv(exec.calls[0])
 	joined := strings.Join(args, "\x00")
 	if !strings.Contains(joined, "\x00-e\x00LANG=en_US.UTF-8\x00") {
 		t.Fatalf("new-session args missing LANG -e flag: %v", args)
@@ -107,7 +117,7 @@ func TestNewSessionWithCommandAndEnvUnsetsControllerToken(t *testing.T) {
 		t.Fatal("no tmux calls recorded")
 	}
 
-	args := exec.calls[0]
+	args := createArgv(exec.calls[0])
 	joined := strings.Join(args, "\x00")
 	if strings.Contains(joined, "\x00-e\x00GC_CONTROLLER_TOKEN=") {
 		t.Fatalf("new-session exported GC_CONTROLLER_TOKEN with -e instead of unsetting it: %v", args)

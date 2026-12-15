@@ -2043,6 +2043,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	}
 	capacityGuard := reconcileOpts.capacityGuard
 	deferralMemo := reconcileOpts.deferralMemo
+	postponeMemo := reconcileOpts.postponeMemo
 	effectiveStartOptions := startOptions
 	if !storeQueryPartial && reconcileOpts.workDirResolver == nil && len(assignedWorkBeads) > 0 {
 		effectiveStartOptions = append(append([]startExecutionOption(nil), startOptions...), withTaskWorkDirResolver(newAssignedTaskWorkDirResolver(cityPath, assignedWorkBeads)))
@@ -4940,6 +4941,19 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					}
 					continue // skip startCandidates; wake budget is NOT consumed
 				}
+			}
+			// Start-postponement gate: the session's own launch command
+			// postponed its last start, and its backoff has not elapsed.
+			// Skip before the endpoint gate, so the session spends no wake
+			// budget, takes no endpoint ticket and is not counted as
+			// endpoint-deferred demand.
+			if retryAt := postponeMemo.until(target.info.ID); clk.Now().Before(retryAt) {
+				if trace != nil {
+					trace.RecordDecision(TraceSiteReconcilerWakeDecision, TraceReasonStartPostponed, TraceOutcomeDeferredByStartPostponement, target.tp.TemplateName, name, traceRecordPayload{
+						"retry_at": retryAt.UTC().Format(time.RFC3339),
+					})
+				}
+				continue
 			}
 			// Endpoint capacity gate: while the serving endpoint refuses
 			// starts and no probe is due, skip without writing or spending

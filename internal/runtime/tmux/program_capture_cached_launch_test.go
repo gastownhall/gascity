@@ -69,9 +69,9 @@ func TestArmResolvedUnderOffArmsNothingWhileOff(t *testing.T) {
 	if err := tm.newSessionWithCommandAndEnv("gc-cached", "/w", "claude", nil, arm); err != nil {
 		t.Fatal(err)
 	}
-	wantCreate := []string{"-u", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-cached", "-c", "/w", "claude"}
+	wantCreate := []string{"-u", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "gc-cached", "-c", "/w", "claude", ";", "set-option", "-t", "=gc-cached:", "remain-on-exit", "on"}
 	if !slices.ContainsFunc(rec.calls, func(c []string) bool { return slices.Equal(c, wantCreate) }) {
-		t.Fatalf("create under switch off is not today's argv %q: %q", wantCreate, rec.calls)
+		t.Fatalf("create under switch off is not the unarmed argv %q: %q", wantCreate, rec.calls)
 	}
 	if got := callsContaining(rec.calls, programstatus.CompanionName); len(got) != 0 || len(rec.staged) != 0 {
 		t.Fatalf("create under switch off armed: calls %q staged %q", got, rec.staged)

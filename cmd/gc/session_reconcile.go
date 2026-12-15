@@ -829,8 +829,8 @@ type resumeFailure struct {
 	refused bool
 	// counted: the failure is resume-shaped, a resume launch whose provider
 	// process died (a startup death or a rapid crash); it counts toward
-	// maxResumeFailuresBeforeReset. A capacity refusal, a deadline, a name
-	// collision and a spawn error are not.
+	// maxResumeFailuresBeforeReset. A capacity refusal, a start
+	// postponement, a deadline, a name collision and a spawn error are not.
 	counted bool
 }
 
@@ -839,7 +839,7 @@ type resumeFailure struct {
 // startup; err, its error, which a startup death's last pane output rides
 // in; pane, the dead pane's screen when one was read.
 func startResumeFailure(resumed, died bool, sessionKey string, err error, pane string) resumeFailure {
-	if !resumed || err == nil || runtime.IsProviderCapacity(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, runtime.ErrSessionExists) {
+	if !resumed || err == nil || runtime.IsDeclaredStartRefusal(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, runtime.ErrSessionExists) {
 		return resumeFailure{}
 	}
 	return resumeFailure{

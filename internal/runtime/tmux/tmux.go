@@ -990,6 +990,10 @@ func (t *Tmux) markSessionEnvRemoved(session string, keys []string) error {
 // reach the command line: the whole new-session command is staged through a
 // private file instead — see [Tmux.runNewSession]. The session environment tmux
 // ends up holding is identical either way.
+//
+// The session keeps its pane when the command exits (remain-on-exit), set in
+// the same tmux command list as new-session, so a command that exits at once
+// still leaves its exit status to read.
 func (t *Tmux) NewSessionWithCommandAndEnv(name, workDir, command string, env map[string]string) error {
 	return t.newSessionWithCommandAndEnv(name, workDir, command, env, runtime.ProgramStatusArm{})
 }
@@ -997,11 +1001,13 @@ func (t *Tmux) NewSessionWithCommandAndEnv(name, workDir, command string, env ma
 // newSessionWithCommandAndEnv is NewSessionWithCommandAndEnv arming the
 // session's program-status capture as arm declares (see program_capture.go).
 // The zero arm, and an arm the capability gate refuses, create exactly as
-// NewSessionWithCommandAndEnv always has. An armed create runs one command
-// list: new-session, then the pane's nonce and tap. When a later command of
-// that list fails the session still exists (its pane id was printed): it is
-// marked, fenced and has its credentials withheld as any other, the arm
-// failure is logged, and create succeeds; heal re-arms the pane.
+// NewSessionWithCommandAndEnv does. Every create runs one command list:
+// new-session, then remain-on-exit for the new session (remainOnExitCommand),
+// then, when armed, the pane's nonce and tap. When a later command of that
+// list fails the session still exists (its pane id was printed): it is
+// marked, fenced and has its credentials withheld as any other, the failure
+// is logged, and create succeeds; Start sets remain-on-exit again and heal
+// re-arms the pane.
 func (t *Tmux) newSessionWithCommandAndEnv(name, workDir, command string, env map[string]string, arm runtime.ProgramStatusArm) error {
 	if err := validateSessionName(name); err != nil {
 		return err
@@ -1044,7 +1050,7 @@ func (t *Tmux) newSessionWithCommandAndEnv(name, workDir, command string, env ma
 	command = plan.execPaneRoot(command)
 	// Add the command as the last argument
 	args = append(args, t.wrapPaneCommand(command))
-	cmds := [][]string{args}
+	cmds := [][]string{args, remainOnExitCommand(name)}
 	if plan != nil {
 		cmds = append(cmds, plan.armCommands(paneTarget(name), false)...)
 	}
@@ -1052,10 +1058,10 @@ func (t *Tmux) newSessionWithCommandAndEnv(name, workDir, command string, env ma
 	t.programArms.noteArmed(plan)
 	if err != nil {
 		created := firstLine(outputBeforeError(err))
-		if plan == nil || !wellFormedTmuxID(created, '%') {
+		if !wellFormedTmuxID(created, '%') {
 			return err
 		}
-		_, _ = fmt.Fprintf(captureWarningOut, "warning: session %q: arming program-status capture: %v\n", name, err)
+		_, _ = fmt.Fprintf(captureWarningOut, "warning: session %q: setting remain-on-exit or arming program-status capture: %v\n", name, err)
 		pane = created
 	}
 	t.markAgentPane(name, pane)
@@ -6707,6 +6713,16 @@ func (t *Tmux) ClearHistory(pane string) error {
 	}
 	_, err = t.run("clear-history", "-t", target)
 	return err
+}
+
+// remainOnExitCommand is the command turning remain-on-exit on for session
+// name's window. A create runs it in its own command list, right after
+// new-session: tmux runs the whole list before it reaps any pane, so a launch
+// command that exits at once (a launcher's exit 81 or 75) still leaves its
+// dead pane and exit status for the start to read (startupDeadSessionError),
+// where a separate set-option would find the session already gone.
+func remainOnExitCommand(name string) []string {
+	return []string{"set-option", "-t", paneTarget(name), "remain-on-exit", "on"}
 }
 
 // SetRemainOnExit controls whether a pane stays around after its process exits.

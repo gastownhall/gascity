@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -116,5 +117,103 @@ func TestCapacityErrorIsNotServerDegraded(t *testing.T) {
 	}
 	if errors.Is(err, ErrServerDegraded) {
 		t.Fatalf("error = %v matches ErrServerDegraded; the failed start would not be cleaned up", err)
+	}
+}
+
+// A launcher that exits 81 during startup postpones only its own session.
+// The error is a typed postponement that still is the startup death it has
+// always been, never capacity, and a signal-ended pane never postpones.
+func TestStartupDeadSessionError_Exit81IsPostponed(t *testing.T) {
+	ops := deadPaneOps("waiting for the workspace lease", "81", "")
+
+	err := startupDeadSessionError(ops, "worker")
+
+	if !runtime.IsStartPostponed(err) || runtime.IsProviderCapacity(err) {
+		t.Fatalf("error = %v, want a postponement that is not capacity", err)
+	}
+	var postponed *runtime.StartPostponedError
+	if !errors.As(err, &postponed) || postponed.ExitCode != runtime.ExitCodeStartPostponed {
+		t.Fatalf("StartPostponedError = %+v, want ExitCode 81", postponed)
+	}
+	if !errors.Is(err, runtime.ErrSessionDiedDuringStartup) {
+		t.Fatalf("error = %v, want it to remain ErrSessionDiedDuringStartup", err)
+	}
+	if !strings.Contains(err.Error(), "waiting for the workspace lease") {
+		t.Fatalf("error = %v, want the pane diagnostic preserved", err)
+	}
+	if countCalls(ops, "recordStartCrash") != 1 {
+		t.Fatalf("calls = %+v, want one durable crash record", ops.calls)
+	}
+
+	signaled := startupDeadSessionError(deadPaneOps("killed", "81", "15"), "worker")
+	if runtime.IsStartPostponed(signaled) || !errors.Is(signaled, runtime.ErrSessionDiedDuringStartup) {
+		t.Fatalf("signaled error = %v, want a plain startup death", signaled)
+	}
+}
+
+// Kills remain-on-exit left to a later tmux call: tmux reaps a pane whose
+// command exits at once (a launcher's exit 81 or 75) before any later call
+// lands, and with the pane goes the exit status the start classifies. So the
+// create's own command list turns remain-on-exit on, right after new-session
+// and ahead of any capture arm, on the argv path and the command-file path.
+func TestNewSessionSetsRemainOnExitInTheCreateList(t *testing.T) {
+	remain := []string{"set-option", "-t", "=gc-hold:", "remain-on-exit", "on"}
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		mode runtime.ProgramStatusMode
+	}{
+		{"argv", map[string]string{"GC_RIG": "r"}, runtime.ProgramStatusOff},
+		{"command file", map[string]string{testSecretKey: testSecret}, runtime.ProgramStatusOff},
+		{"armed", map[string]string{"GC_RIG": "r"}, runtime.ProgramStatusOn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm, rec, _, _ := captureTestTmux(t)
+			tm.cfg.ProgramStatus = tc.mode
+			rec.outs = []string{"%1"}
+			if err := tm.newSessionWithCommandAndEnv("gc-hold", "/w", "launcher", tc.env, runtime.ProgramStatusArm{Capture: true}); err != nil {
+				t.Fatal(err)
+			}
+			if len(rec.staged) == 1 {
+				lines := strings.Split(rec.staged[0], " ; ")
+				if len(lines) != 2 || !strings.HasPrefix(lines[0], "'new-session' ") || lines[1] != tmuxCommandLine(remain) {
+					t.Fatalf("staged create %q, want new-session then remain-on-exit", rec.staged[0])
+				}
+				return
+			}
+			create := rec.calls[0]
+			i := slices.Index(create, ";")
+			if i < 0 || !slices.Contains(create[:i], "new-session") || len(create) < i+1+len(remain) || !slices.Equal(create[i+1:i+1+len(remain)], remain) {
+				t.Fatalf("create %q, want remain-on-exit right after new-session", create)
+			}
+			rest := create[i+1+len(remain):]
+			if armed := slices.Contains(rest, programTapOption); armed != (tc.mode == runtime.ProgramStatusOn) || (!armed && len(rest) != 0) {
+				t.Fatalf("create %q: after remain-on-exit %q, want the capture arm under on and nothing under off", create, rest)
+			}
+		})
+	}
+}
+
+// A create list whose remain-on-exit fails after new-session printed the new
+// pane leaves the session created: the create succeeds, the session is marked
+// like any other and the failure is logged (Start sets remain-on-exit again).
+func TestNewSessionRemainOnExitFailureStillCreates(t *testing.T) {
+	tm, rec, warnings, _ := captureTestTmux(t)
+	tm.cfg.ProgramStatus = runtime.ProgramStatusOff
+	rec.errs = []error{&tmuxOutputError{Stdout: "%9", Err: errors.New("tmux set-option: no such window")}}
+
+	if err := tm.NewSessionWithCommandAndEnv("gc-hold", "", "launcher", map[string]string{"GC_RIG": "r"}); err != nil {
+		t.Fatalf("create = %v, want nil: the session exists", err)
+	}
+
+	marked := false
+	for _, c := range rec.calls[1:] {
+		marked = marked || strings.Contains(strings.Join(c, " "), "set-option -p -F -t %9 "+agentPaneOption)
+	}
+	if !marked {
+		t.Fatalf("the created pane was not marked: %q", rec.calls)
+	}
+	if !strings.Contains(warnings.String(), "gc-hold") || !strings.Contains(warnings.String(), "no such window") {
+		t.Fatalf("the failed remain-on-exit was not logged: %q", warnings.String())
 	}
 }
