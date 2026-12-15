@@ -678,8 +678,8 @@ func (p *Provider) Interrupt(name string) error {
 // never register a name; herdr ≥0.7.4 clears names on occupant change — a
 // name-only check re-Starts live sessions every tick: the spawn storm). An
 // exited agent whose pane idles at a shell prompt is NOT running, so
-// restarts still happen. A failed read reads false: callers that must tell
-// that from absence use ObserveLivenessWithError.
+// restarts still happen.
+// A failed read flattens to false; ObserveLivenessWithError tells it from absence.
 func (p *Provider) IsRunning(name string) bool {
 	_, running, err := resolveBinding(p.lookupOps(context.Background(), name))
 	return err == nil && running
@@ -703,6 +703,7 @@ func (p *Provider) IsAttached(_ string) bool { return false }
 // and drives an endless respawn loop. So: check the cheap foreground list
 // first, then fall back to a host process-table walk from the pane's shell
 // and foreground PIDs to catch a wanted name living deeper in the tree.
+// A failed read flattens to false; ObserveLivenessWithError tells it from absence.
 func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 	ctx := context.Background()
 	pane, state, err := classifyBinding(p.lookupOps(ctx, name))
@@ -1024,6 +1025,7 @@ func (p *Provider) Peek(name string, lines int) (string, error) {
 // bound gc session (foreign/manual agents) are appended under their
 // registered names. A registry entry with no registered name is a pane herdr
 // detected an agent in, not a session, and is never listed.
+// A failed per-name read flattens to omission; see ObserveLivenessWithError.
 func (p *Provider) ListRunning(prefix string) ([]string, error) {
 	ctx := context.Background()
 	agents, err := p.c.listAgents(ctx)
