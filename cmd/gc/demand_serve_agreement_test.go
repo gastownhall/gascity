@@ -902,3 +902,40 @@ func TestBdStatusBlockedRowClassifiesAsStatusBlocked(t *testing.T) {
 // none of their rows carries a budget stamp, so any instant gives the same
 // verdict, and a fixed one keeps the test off the wall clock.
 var demandAgreementNow = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+// TestDemandGateTrustsReadyForOrdinaryDeferral pins the stamp-term-only rule of
+// the demand gate: demandServableForTemplates holds a row for a strictly-future
+// gc.budget_deferred_until and never re-tests defer_until, because bd's ready set
+// already excludes a bd-deferred row, and a second test at the pass clock could
+// only drop a row bd calls ready when the two clocks are skewed. Here the pass
+// clock is years behind the store's: defer_until lies after the pass clock and
+// before the store's own clock, so the store returns the row as ready. The raw
+// classifier path reads both deferral axes (demandRowDeferredAt), so the same row
+// is deferred there, and a strictly-future budget stamp still holds a ready row.
+func TestDemandGateTrustsReadyForOrdinaryDeferral(t *testing.T) {
+	passClock := time.Date(2019, 6, 12, 12, 0, 0, 0, time.UTC)
+	deferUntil := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	row := func() beads.Bead {
+		return beads.Bead{ID: "deferred-work", Type: "task", Status: "open", DeferUntil: &deferUntil, Metadata: map[string]string{
+			beadmeta.RoutedToMetadataKey: agreementTemplate,
+		}}
+	}
+
+	t.Run("a defer_until the store has passed still counts", func(t *testing.T) {
+		if !budgetStampDemand(t, row(), passClock) {
+			t.Fatal("a row the store returns as ready was dropped from demand by re-testing defer_until at the pass clock")
+		}
+	})
+	t.Run("the classifier reads both deferral axes", func(t *testing.T) {
+		if got := classifyDemandRowClaimability(row(), passClock); got != demandRowDeferred {
+			t.Fatalf("classifyDemandRowClaimability at the pass clock = %q, want %q", got, demandRowDeferred)
+		}
+	})
+	t.Run("a future budget stamp still holds the row", func(t *testing.T) {
+		b := row()
+		b.Metadata[beadmeta.BudgetDeferredUntilMetadataKey] = passClock.Add(time.Hour).Format(time.RFC3339)
+		if budgetStampDemand(t, b, passClock) {
+			t.Fatal("a row held by a strictly-future gc.budget_deferred_until counted as demand")
+		}
+	})
+}
