@@ -47,6 +47,9 @@ import (
 // tests can shrink it to pin the backpressure-coalescing contract.
 var sessionEventChanBuffer = 256
 
+// sessionEventProofTimeout bounds each Raw ownership proof; tests can shrink it.
+var sessionEventProofTimeout = sessionEventOpTimeout
+
 const (
 	// sessionEventMinBackoff..MaxBackoff bound the reconnect backoff after a
 	// transport failure; a cycle that stayed healthy for
