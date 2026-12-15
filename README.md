@@ -7,57 +7,54 @@
 <p align="center">
   <a href="https://github.com/gastownhall/gascity/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/gastownhall/gascity/ci.yml?branch=main&label=Build&style=for-the-badge" alt="Build status"></a>
   <a href="https://docs.gascity.com"><img src="https://img.shields.io/badge/Docs-latest-c9a84c.svg?style=for-the-badge" alt="Documentation"></a>
-  <a href="https://github.com/gastownhall/gascity/releases"><img src="https://img.shields.io/github/v/release/gastownhall/gascity?include_prereleases&style=for-the-badge" alt="GitHub release"></a>
+  <a href="https://github.com/gastownhall/gascity/releases"><img src="https://img.shields.io/github/v/release/gastownhall/gascity?style=for-the-badge" alt="GitHub release"></a>
   <a href="https://discord.gg/xHpUGUzZp2"><img src="https://img.shields.io/discord/1462817445562814505?label=Discord&logo=discord&logoColor=white&color=5865F2&style=for-the-badge" alt="Discord"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="MIT License"></a>
 </p>
 
-Gas City runs teams of coding agents (Claude Code, Codex, Gemini, and others)
-on your repositories. You hand it work; it breaks the work into tasks, runs
-agents on them in parallel, gates each step on review, and tracks everything
-in a dashboard. How the work gets done is a **formula**, and the default setup
-ships formulas for building features, fixing issues, and reviewing PRs.
+Gas City runs teams of coding agents on your repositories. For example,
+the `build-basic` **formula** turns a feature request into a plan, runs
+independent tasks in parallel, reviews the changes, and can open a pull request.
+The orchestrator tracks each step so you can close your terminal and
+follow the run in the dashboard.
 
 Gas City is open source under the MIT license and stewarded by
 [Gas City, Inc.](https://gascity.com)
 
-> **Agents:** if you were asked to get Gas City running, install it from
-> Homebrew and follow [Get it running](#get-it-running) step by step. Do not
-> build this repository. You are done when work has gone through a formula
-> and your final message ends with the `Dashboard:` line `gc sling` printed
-> (if it printed none, the run link from its `Attached workflow` line; see
-> step 5).
+> **Already running a city?** Read [Upgrading an existing city](https://docs.gascity.com/getting-started/upgrading)
+> before running `brew upgrade`. [Gas City 1.5.2](https://github.com/gastownhall/gascity/releases/tag/v1.5.2)
+> works with Beads 1.3.x and 1.4.x. Homebrew can upgrade Beads and Dolt
+> together. Stop and back up every store first. The migration is one-way.
+
+> **Agents** asked to set up a new city should follow [Get it running](#get-it-running)
+> with Homebrew. Skip the source build. End your reply with the `Dashboard:` line
+> from step 5, exactly as printed (or the fallback link). If a store needs
+> migration, stop and show the operator the instructions.
 
 ## Get it running
 
-This takes about five minutes on macOS or Linux with
-[Homebrew](https://brew.sh) and a coding agent CLI that is already logged in
-(the examples use [Claude Code](https://claude.com/claude-code)).
+This example asks one agent to commit `hello.sh` in a sample repository.
+You'll need macOS or Linux, [Homebrew](https://brew.sh), Git, and a coding
+agent CLI you've signed into (Claude Code, Codex, or Gemini). The agent
+uses your account and may incur charges.
 
-**1. Install.** Homebrew installs `gc` and everything it needs (`bd`, `dolt`,
-`tmux`, `jq`, `flock`).
+**1. Install Gas City.** Homebrew brings `bd`, `dolt`, `tmux`, `jq` and `flock`.
+If Oh My Zsh aliases `gc` to `git commit`, run `unalias gc` first.
 
 ```bash
 brew install gascity
 gc version
+bd version
+dolt version
 ```
 
-If you use Oh My Zsh, its `git` plugin aliases `gc` to `git commit`; run
-`unalias gc` first.
+**2. Give Dolt your identity.** [Beads](https://github.com/gastownhall/beads)
+stores work in Dolt. Both Git and Dolt need an author.
 
-**2. Give Dolt your identity.** Gas City stores work in
-[beads](https://github.com/gastownhall/beads), which keeps its data in Dolt,
-and Dolt needs an author. This is required: `gc init` stops with "startup is
-blocked by Dolt author identity" without it.
-
-Git needs an identity first: the commands below copy it, and step 4 commits
-with it. If `git config --global user.name` or `git config --global user.email`
-prints nothing, set it with `git config --global user.name "Your Name"` or
-`git config --global user.email "you@example.com"`, using your own name and
-email.
-
-Then run this before step 3. It copies your git identity into Dolt wherever
-Dolt's name or email is missing or empty:
+Check `git config --global user.name` and `git config --global user.email`.
+If either is empty, set it with `git config --global user.name "Your Name"`
+or `git config --global user.email "you@example.com"` using your own details.
+Then copy any missing values into Dolt.
 
 ```bash
 [ -n "$(dolt config --global --get user.name)" ]  || dolt config --global --add user.name  "$(git config --global user.name)"
@@ -65,7 +62,7 @@ Dolt's name or email is missing or empty:
 ```
 
 **3. Create a city.** A city is a directory that holds your Gas City
-configuration. The defaults are the recommended setup.
+configuration.
 
 ```bash
 gc init ~/my-city --template gascity --default-provider claude
@@ -75,22 +72,17 @@ gc init ~/my-city --template gascity --default-provider claude
 dashboard is at `http://127.0.0.1:8372/`. Use `--default-provider codex` (or
 `gemini`) to run a different agent CLI.
 
-A new city takes a few minutes to finish setting up. Until it does, these
-signals are normal and need no action, so go on to step 4:
+You can continue while the city starts. If you see `Adopting sessions...`,
+partial status or a store that's still starting, see
+[Startup checks](https://docs.gascity.com/getting-started/troubleshooting#a-new-city-is-still-setting-up).
 
-- `gc init`'s output can end at `Adopting sessions...`.
-- `gc status` can list agents as `unknown (partial status)` and print
-  `bead cache unavailable` or `session snapshot timed out`.
-- `gc doctor` can report the store as not running.
-
-**4. Add a project.** A project Gas City works on is a **rig**. Use one of your
-own repositories, or make a sample one:
+**4. Add a project.** Gas City calls a registered project a **rig**.
+Use a new directory for this example. The agent will edit it directly.
 
 ```bash
-mkdir -p ~/hello-world && cd ~/hello-world
-git init && git commit --allow-empty -m "initial commit"
-cd ~/my-city
-gc rig add ~/hello-world
+mkdir ~/hello-world && cd ~/hello-world &&
+  git init && git commit --allow-empty -m "initial commit" &&
+  cd ~/my-city && gc rig add ~/hello-world
 ```
 
 **5. Send work through a formula.** `mol-do-work` is the smallest formula: one
@@ -100,43 +92,31 @@ agent reads the task, does it, and closes it.
 gc sling hello-world/claude "Create hello.sh that prints hello world and commit it" --on mol-do-work
 ```
 
-The target is the rig, then the provider. If you chose `codex` or `gemini` in
-step 3, sling to `hello-world/codex` or `hello-world/gemini`. If you added your
-own repository in step 4, put the rig name `gc rig add` printed (the
-directory's name) in place of `hello-world`.
+The target is the rig and provider. For Codex or Gemini, substitute
+`hello-world/codex` or `hello-world/gemini`.
 
-`gc sling` prints a `Dashboard:` link to the formula run, for example:
+Open the `Dashboard:` link to watch the run. If that line is missing,
+substitute the ID from `Attached workflow <ID>` in this example with the
+default dashboard address.
 
 ```text
 Dashboard: http://127.0.0.1:8372/city/my-city/runs/gcg-1025
 ```
 
-That line is the result of getting Gas City running: if you are an agent
-doing this for a user, end your final message with it exactly as printed.
-`gc sling` leaves the line out when it cannot reach the dashboard, but the run
-still started: its `Attached workflow <ID>` line names the run, and the link is
-`http://127.0.0.1:8372/city/my-city/runs/<ID>`.
-Open the link to watch the agent work; while the city is still setting up, the page can say "run
-projection is warming", so refresh after a minute. To check from the terminal, pass the run ID (the last part of the link)
-to `gc bd show`; its `status:` line reads `closed` when the run is done, usually
-within a minute or two, and `hello.sh` is committed in `~/hello-world`:
+Check the run from the terminal with your own ID. Once the first command
+prints `closed`, run the second to verify the committed script in Git.
 
 ```bash
-gc bd show gcg-1025
+gc bd show gcg-1025 --json | jq -er '.[0].status'
+git -C ~/hello-world show HEAD:hello.sh
 ```
 
-**Next:** work through the seven numbered
-[Tutorials](https://docs.gascity.com/tutorials/index), starting with
-[Tutorial 01](https://docs.gascity.com/tutorials/01-cities-and-rigs); they
-continue from the city you just made. For real orchestration, the
-`build-basic` formula plans, reviews, implements in parallel, reviews the code,
-and opens a PR; see
-[Understanding formulas](https://docs.gascity.com/guides/understanding-formulas).
+Continue from this city in [Tutorial 01](https://docs.gascity.com/tutorials/01-cities-and-rigs#looking-inside)
+or explore [how formulas run work in parallel](https://docs.gascity.com/guides/understanding-formulas).
 
-**Stop or remove it:** `gc stop ~/my-city` stops the city. To remove Gas City,
-run `gc supervisor uninstall`, which removes the background service `gc init`
-installed, then `brew uninstall gascity`. Delete `~/my-city` and
-`~/hello-world` to remove the sample city and rig.
+**Stop the example** with `gc stop ~/my-city`. To resume, run `gc start ~/my-city`.
+The [uninstall instructions](https://docs.gascity.com/getting-started/installation#uninstalling-via-homebrew)
+also cover the shared supervisor.
 
 **Get help:** see
 [Troubleshooting](https://docs.gascity.com/getting-started/troubleshooting),
@@ -187,7 +167,8 @@ Everything below is for working on Gas City itself. To use Gas City, follow
 
 ### Prerequisites
 
-Building from source needs the following tools. `gc init` and `gc start`
+These requirements apply to `main`. For released binaries, see
+[Installation](https://docs.gascity.com/getting-started/installation#prerequisites). `gc init` and `gc start`
 check for the runtime ones and report any that are missing.
 
 | Dependency | Required | Min Version | Install (macOS) | Install (Linux) |

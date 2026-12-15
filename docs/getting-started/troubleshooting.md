@@ -3,11 +3,13 @@ title: Troubleshooting
 description: Common installation and setup issues and how to fix them.
 ---
 
-<Note>
-If `gc init` or `gc start` fails after install, use the
-[`gc start` failure walkthrough](/troubleshooting/gc-start-walkthrough) to
-match the final `FATAL:` line to the likely cause and resolution.
-</Note>
+| What happened | Start here |
+|---|---|
+| `gc init` says `no configured coding agents found` | [Install and sign in to a coding agent](/getting-started/installation#prerequisites) and put its command on `PATH`. |
+| `gc` opens Git | [Remove the shell alias](#oh-my-zsh-git-plugin-hides-gc). |
+| `gc start` reports a schema mismatch or `store needs bd >= 1.4` | [Check the upgrade steps](/getting-started/upgrading) before running another Beads command. |
+| The city is starting but looks empty | [Check startup progress](#a-new-city-is-still-setting-up). |
+| `gc start` ends with `FATAL:` | [Match the failure to its cause](/troubleshooting/gc-start-walkthrough). |
 
 ## Startup is blocked by Dolt author identity
 
@@ -248,11 +250,9 @@ check.
 
 ### Required for the default beads provider (`bd`)
 
-| Tool | Min version | macOS | Linux |
-|------|-------------|-------|-------|
-| dolt | 2.6.0 or newer | `brew install dolt` | [releases](https://github.com/dolthub/dolt/releases) |
-| bd | >= 1.4.0, < 1.5.0 | [releases](https://github.com/gastownhall/beads/releases) | [releases](https://github.com/gastownhall/beads/releases) |
-| flock | -- | `brew install flock` | `apt install util-linux` |
+Use the [version table](/getting-started/installation#prerequisites) to
+match `bd` and Dolt to your Gas City build. The provider also needs `flock`
+(`brew install flock` on macOS or `apt install util-linux` on Linux).
 
 ### Optional for GitHub gates
 
@@ -282,57 +282,42 @@ durable versioned storage and is recommended for real work.
 
 ## Dolt Version Too Old
 
-Gas City requires a final Dolt 2.6.0 or newer. Older and pre-release builds
-are below the managed bd/Dolt compatibility floor: 2.6.0 is the first Dolt
-built with a Go toolchain that distrusts the compromised eMudhra CA
-intermediates. Check your version:
-
-```bash
-dolt version
-```
-
-Upgrade via Homebrew (`brew upgrade dolt`) or download a newer release from
-[dolthub/dolt/releases](https://github.com/dolthub/dolt/releases).
+Run `dolt version`. Beads 1.4 needs a final Dolt 2.6.0 or newer on both
+the client and the server. Gas City 1.5.2 with Beads 1.3 still accepts
+Dolt 2.1.0 or newer. [Stop and back up](/getting-started/upgrading#stop-the-city-and-back-it-up)
+before upgrading Dolt. Restart any external server on the new version too.
 
 ## `bd` Version Too Old
 
-Gas City requires `bd` >= 1.4.0 and < 1.5.0, the bd series whose beads
-library it links. `gc init` and `gc start` judge the bd the city runs (its
-`workspace.env` `BD_BIN` or `PATH` pin, else `bd` on `PATH`) and refuse one
-outside that range:
+Run `gc version` and `bd version`. Gas City 1.5.2 accepts Beads 1.3.x and
+1.4.x. A build from `main` requires 1.4.x and can report this error:
 
 ```text
 bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.5.0)
 ```
 
-Below 1.4.0, install a bd 1.4.x release. Back up each store with the bd you
-have now first: bd 1.4 refuses `bd export` and `bd backup` on a store bd 1.3
-left behind. After the upgrade, `gc start` and `gc doctor` list each store that
-needs `bd migrate schema`, which is one-way. At 1.5.0 or above, install a bd
-1.4.x release, or a Gas City release that supports bd 1.5. A prerelease counts
-as its release (`1.4.0-rc.4` is accepted, `1.5.0-rc.1` is refused), and a bd
-whose version is not a release version (`dev`) is allowed with a warning.
+- **Unexpected version?** Check `which -a bd`, `BD_BIN` and any `BD_BIN` or
+  `PATH` in `[workspace.env]`. Run `gc doctor` in the city and look for
+  `bd-version-range`. Prereleases count as their release, so `1.5.0-rc.1`
+  is outside both ranges.
+- **Upgrading from 1.3?** [Back up before installing 1.4](/getting-started/upgrading).
+  Beads 1.4 refuses even `bd export` and `bd backup` on an unmigrated store.
+- **Already migrated?** Install a supported `bd` 1.4.x everywhere that
+  uses the store. An old client can damage a migrated database.
 
-To run an unsupported bd anyway, set `GC_BD_VERSION_GUARD=warn` (exactly that
-value) in gc's environment: gc then warns instead of refusing. `gc doctor`'s
-`check-bd` check reports a bd below 1.4.0 as `bd X is too old (need >=
-1.4.0)`. Check your version:
-
-```bash
-bd version
-```
-
-Upgrade via Homebrew (`brew upgrade beads`) or download a release from
-[gastownhall/beads/releases](https://github.com/gastownhall/beads/releases).
+`GC_BD_VERSION_GUARD=warn` turns a version refusal into a warning. It
+doesn't fix a schema mismatch or make an unsupported combination safe.
 
 ## `gc init` Created a Single-Store City
 
-A new city is born split unless something keeps it single-store, and `gc init`
-prints the reason on stderr. The HTTP city create follows the same rules.
+Gas City 1.5.2 defaults to a single store. Run `gc storage status` to
+check your layout. On `main`, `gc init` defaults to split storage and
+prints the reason on stderr if it creates a single store instead. The HTTP
+city create follows the same rules on `main`.
 
 | Notice names | Why | To get the split |
 |---|---|---|
-| bd older than v1.3.2, or a bd tree that matches no pinned inventory | A split city's `gc bd` runs only a bd whose command tree gc pins | Upgrade bd, put the real binary (not a shim or wrapper script) on `PATH`, then split with `gc storage migrate` |
+| Unrecognized bd command tree | A split city's `gc bd` runs only a bd whose command tree gc pins | Upgrade bd, put the real binary (not a shim or wrapper script) on `PATH`, then split with `gc storage migrate` |
 | a session runtime that runs sessions on remote hosts | A split city's remote sessions refuse mail, nudges, sessions, orders and workflows until worker-site transport exists | Keep the city single-store for now |
 | a bead prefix, derived from the city name, in the reserved namespace (`gas-city-ops` derives `gco`) | A split city's infrastructure store mints its ids under `gcg`, `gcm`, `gcs`, `gco`, `gcn` and `gcnq`, so the city's own beads cannot use one | Init the city under another name, or with a non-reserved prefix: `gc init --prefix gops ~/gas-city-ops` |
 
@@ -770,8 +755,8 @@ process environment at all:
 ```toml
 [workspace.env]
 MY_CUSTOM_VAR = "/path/to/thing"
-# or, to read it from whatever the supervisor's own environment holds:
-MY_CUSTOM_VAR = "$MY_CUSTOM_VAR"
+# To use the supervisor's value instead, replace the line above with
+# MY_CUSTOM_VAR = "$MY_CUSTOM_VAR"
 ```
 
 ## Store Initialization Fails on an Init Lock or a Migration That Never Settles
@@ -848,7 +833,7 @@ export GC_DOLT_INIT_LOCK_TIMEOUT_MS=120000
 
 then rerun the command that failed. When the supervisor runs init, the variable
 has to be in the supervisor's own environment: see
-[A Custom Environment Variable Doesn't Reach Agent Sessions](#a-custom-environment-variable-doesnt-reach-agent-sessions)
+[A Custom Environment Variable Doesn't Reach Agent Sessions](#a-custom-environment-variable-doesn’t-reach-agent-sessions)
 for setting it there and keeping it across a restart with `GC_SUPERVISOR_ENV`
 and `gc supervisor install`.
 

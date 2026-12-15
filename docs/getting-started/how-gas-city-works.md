@@ -72,15 +72,16 @@ disposable; the work they did survives them, because work lives in beads.
 ### Bead
 
 A **bead** is *what* the work is — one unit with an ID, title, status, and type,
-moving `open` → `in_progress` → `closed`. Beads are also the universal store:
-tasks, inter-agent mail, running sessions, and convoys are all beads that differ
-only by `type`. A new city keeps them in two stores: the **work ledger** holds
-the work people and agents reason about (tasks, bugs, convoys), and a local
-infrastructure store under `.gc/store` holds what the city runs on (sessions,
-mail, workflow steps, order runs, queued nudges). `gc` commands read both; raw
-`bd` reads the work ledger. A city created before this split, or kept
-single-store, holds everything in its work ledger; `gc storage status` shows
-which kind a city is. A **convoy** is a container bead
+moving `open` → `in_progress` → `closed`. Tasks, mail, sessions and convoys
+are all beads. Run `gc storage status` to see where your city keeps them.
+
+- **Single store** (the 1.5.2 default). All beads live in the work ledger.
+- **Split storage** (the default for new local cities on `main`). The work
+  ledger holds tasks, bugs and convoys. A local SQLite store under `.gc/store`
+  holds sessions, mail, workflow steps, order runs and queued nudges.
+  Gas City reads both stores. Raw `bd` reads only the work ledger.
+
+A **convoy** is a container bead
 that groups related work so you track a batch as a unit. **Dependencies** are
 blocking `needs` edges: a bead with an open blocker is invisible to agents until
 that blocker closes — which is how ordering happens with no central scheduler.

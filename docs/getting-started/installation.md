@@ -3,73 +3,59 @@ title: Installation
 description: Install Gas City from Homebrew, a release tarball, or source.
 ---
 
+<Warning>
+Already have a city? Follow [Upgrading an existing city](/getting-started/upgrading)
+before changing your tools. Homebrew can upgrade Beads and Dolt alongside
+Gas City. Back up every store before running the upgrade.
+</Warning>
+
 ## Which method should I use?
 
-| Method | Best for | Installs deps? | Auto-upgrades? |
-|--------|----------|----------------|----------------|
-| [Homebrew](#homebrew-recommended) | macOS / Linux daily use | Yes (runtime deps) | `brew upgrade` |
-| [Direct download](#direct-download) | CI, containers, air-gapped hosts | No | Manual |
-| [Source build](#build-from-source) | Contributors, bleeding-edge | No | Manual |
-
-**Most users should use Homebrew.** It installs all runtime dependencies
-automatically and keeps `gc` on your PATH. Choose direct download when you
-cannot use Homebrew (CI images, Docker layers, machines without package
-managers). Choose source when you need unreleased changes or plan to contribute.
+| Method | Choose it for | Dependencies |
+|---|---|---|
+| [Homebrew](#homebrew-recommended) | A first install on macOS or Linux | Installs Beads, Dolt, tmux, jq and flock |
+| [Direct download](#direct-download) | A specific release, CI or a container | Install separately |
+| [Source build](#build-from-source) | Contributing or trying unreleased changes | Install separately |
 
 ## Prerequisites
 
-Gas City requires a small set of runtime tools. Homebrew installs all of them
-for you; the other methods require manual installation.
+To run the [Quickstart](/getting-started/quickstart), install and sign in to
+a coding agent CLI such as Claude Code, Codex or Gemini. Check that its
+command (`claude`, `codex` or `gemini`) is on your `PATH`.
+
+For a new city, use Beads (`bd`) 1.4.x and a final Dolt 2.6.0 or newer.
+For an existing city, match the tools to your Gas City build.
+
+| Gas City | Supported Beads | Minimum Dolt |
+|---|---|---|
+| [1.5.2](https://github.com/gastownhall/gascity/releases/tag/v1.5.2) | 1.3.x | 2.1.0 |
+| 1.5.2 | 1.4.x | 2.6.0 |
+| Current `main` (source) | 1.4.x | 2.6.0 |
+
+These versions apply to the default Dolt-backed provider. For manual installs,
+check the following tools too.
 
 | Tool | Required | Min version | macOS | Linux | Notes |
 |------|----------|-------------|-------|-------|-------|
 | tmux | Yes | — | `brew install tmux` | `apt install tmux` | Session management |
 | jq | Yes | — | `brew install jq` | `apt install jq` | JSON processing |
-| git | Yes | — | (built-in) | (built-in) | Version control |
-| dolt | Yes | 2.6.0 or newer | `brew install dolt` | [releases](https://github.com/dolthub/dolt/releases) | Beads data plane |
-| bd (Beads CLI) | Yes | >= 1.4.0, < 1.5.0 | `brew install beads` | [releases](https://github.com/gastownhall/beads/releases) | Issue tracking |
+| git | Yes | — | `brew install git` | `apt install git` | Version control |
+| pgrep | Yes | — | Included | `apt install procps` | Process lookup |
+| lsof | Yes | — | Included | `apt install lsof` | Open files |
+| dolt | Yes | See table | `brew install dolt` | [releases](https://github.com/dolthub/dolt/releases) | Work storage |
+| bd | Yes | See table | `brew install beads` | [releases](https://github.com/gastownhall/beads/releases) | Beads CLI |
 | flock | Yes | — | `brew install flock` | (built-in via util-linux) | File locking |
 | gh | Optional | — | `brew install gh` | [cli.github.com](https://cli.github.com/) | GitHub gate checks |
 | Go 1.27.5+ | Source only | 1.27.5 | `brew install go` | [golang.org](https://go.dev/dl/) | Compiler |
 | make | Source only | — | (built-in) | `apt install make` (or `build-essential`) | Drives `make install` |
 
-Use a final Dolt 2.6.0 or newer. Gas City's managed Dolt checks reject older
-and pre-release builds because they are below the managed bd/Dolt compatibility
-floor: 2.6.0 is the first Dolt built with a Go toolchain that distrusts the
-compromised eMudhra CA intermediates.
-
-`brew install gascity` installs a current `bd` along with `gc`. With another
-install method, install the latest
-[Beads release](https://github.com/gastownhall/beads/releases).
-
-A new city's `gc bd` runs only a bd whose command tree gc pins: bd 1.3.2,
-1.3.3, 1.3.4 or 1.4.0, or the pinned Enterprise 1.3.0 build. Put the real `bd` binary
-on `PATH`, not a mise or asdf shim or a wrapper script. With bd 1.3.0 or 1.3.1,
-or a bd gc cannot check, `gc init` creates the city single-store and prints how
-to split it after you upgrade bd. `gc init --from` does the same with an
-example that carries the split in its `city.toml`, and refuses one that
-declares part of it in an include fragment, as `examples/storage` does; see
-[`gc init` Created a Single-Store City](/getting-started/troubleshooting#gc-init-created-a-single-store-city).
-
-An upgrade that moves an existing shared database to a newer Beads schema needs
-every client of that database upgraded together and a one-time `bd migrate
-schema`; see [Upgrading an existing city](/getting-started/upgrading). Fresh
-workspaces start at the current schema.
+For split storage, put the actual `bd` binary on `PATH`. Gas City verifies
+its commands and flags. A wrapper or version-manager shim can prevent that
+check. See [Single-store cities](/getting-started/troubleshooting#gc-init-created-a-single-store-city).
 
 ## Homebrew (recommended)
 
-```bash
-brew install gascity
-```
-
-This installs the latest `gc` release and its runtime dependencies (beads,
-dolt, tmux, jq, and flock). Gas City is in homebrew-core, so no tap is needed.
-
-Verify the installation:
-
-```bash
-gc version
-```
+Gas City is in homebrew-core. No tap is needed.
 
 <Warning>
 If you use Oh My Zsh with the `git` plugin, `gc` may already be an alias for
@@ -80,29 +66,27 @@ a persistent fix, add `unalias gc 2>/dev/null` or
 `~/.oh-my-zsh/custom/gascity.zsh`.
 </Warning>
 
-### Upgrading via Homebrew
-
 ```bash
-brew update
-brew upgrade gascity
+brew install gascity
+gc version
+bd version
+dolt version
 ```
 
-The `gascity` formula depends on `beads`, so this upgrades `bd` too.
+### Upgrading via Homebrew
 
-After upgrading, run `gc start` for each city. When the supervisor is still
-running the old binary, `gc start` restarts it on the new one, and it
-regenerates the supervisor's service file on each invocation, so a
-`brew upgrade` followed by `gc start` always picks up template changes.
-
-An upgrade that changes the Beads version can also need a backup and a
-one-time database migration. Before upgrading a city you rely on, follow
-[Upgrading an existing city](/getting-started/upgrading).
+Use the [upgrade guide](/getting-started/upgrading) to decide whether to
+pin Beads or schedule a migration. Even `brew upgrade gascity` can change
+the database tools.
 
 ### Uninstalling via Homebrew
 
+The supervisor is shared. Uninstall it only when you're done with all the
+cities it manages. Stop each city first.
+
 ```bash
-gc stop <city-path>                        # stop running city first
-gc supervisor uninstall                    # remove the background supervisor service
+gc stop ~/my-city
+gc supervisor uninstall
 brew uninstall gascity
 ```
 
@@ -119,9 +103,11 @@ Release tarballs are published for every tagged version. Supported platforms:
 
 ### Download and install
 
+Run these commands in an empty directory. This example pins the
+[1.5.2 release](https://github.com/gastownhall/gascity/releases/tag/v1.5.2).
+
 ```bash
-# The latest release (or set a version from https://github.com/gastownhall/gascity/releases)
-VERSION=$(curl -fsSL https://api.github.com/repos/gastownhall/gascity/releases/latest | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p')
+VERSION=1.5.2
 
 # Detect platform
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
@@ -131,15 +117,8 @@ case "$ARCH" in
   aarch64|arm64)  ARCH=arm64 ;;
 esac
 
-# Download and extract
-curl -fsSLO "https://github.com/gastownhall/gascity/releases/download/v${VERSION}/gascity_${VERSION}_${OS}_${ARCH}.tar.gz"
-tar -xzf "gascity_${VERSION}_${OS}_${ARCH}.tar.gz"
-
-# Move to a directory on your PATH
-sudo install -m 755 gc /usr/local/bin/gc
-
-# Verify
-gc version
+ARCHIVE="gascity_${VERSION}_${OS}_${ARCH}.tar.gz"
+curl -fsSLO "https://github.com/gastownhall/gascity/releases/download/v${VERSION}/${ARCHIVE}"
 ```
 
 ### Verify release artifacts
@@ -148,7 +127,6 @@ Homebrew verifies release checksums from the formula automatically. For direct
 downloads, verify the archive before installing it:
 
 ```bash
-ARCHIVE="gascity_${VERSION}_${OS}_${ARCH}.tar.gz"
 CHECKSUMS="gascity_${VERSION}_checksums.txt"
 
 curl -fsSLO "https://github.com/gastownhall/gascity/releases/download/v${VERSION}/${CHECKSUMS}"
@@ -169,6 +147,15 @@ have the GitHub CLI installed, verify the downloaded archive against the
 gh attestation verify "${ARCHIVE}" --repo gastownhall/gascity
 ```
 
+Once the checksum passes, extract and install the binary in a directory
+on your `PATH`.
+
+```bash
+tar -xzf "${ARCHIVE}" gc &&
+  sudo install -m 755 gc /usr/local/bin/gc &&
+  gc version
+```
+
 Each release also includes an SPDX SBOM asset:
 
 ```bash
@@ -177,19 +164,14 @@ curl -fsSLO "https://github.com/gastownhall/gascity/releases/download/v${VERSION
 
 ### Upgrading a direct-download install
 
-Repeat the download steps above with the new version number. The `gc` binary is
-a single static file — overwriting it is safe. Install the matching `bd` as
-well, and see [Upgrading an existing city](/getting-started/upgrading) for the
-backup and Beads migration steps.
-
-<Tip>
-You still need to install the [prerequisites](#prerequisites) separately when
-using direct download. Homebrew handles this automatically.
-</Tip>
+To upgrade Gas City alone, repeat the download and verification steps.
+Check `gc version` to confirm which binary your shell found. Consult the
+[upgrade guide](/getting-started/upgrading) before changing Beads or Dolt.
 
 ## Build from source
 
-Requires `make` and Go 1.27.5+ (pinned in `go.mod` as 1.27.5).
+Building `main` requires `make`, Go 1.27.5+ and ICU development headers
+(`brew install icu4c` on macOS or `apt install libicu-dev` on Linux).
 
 ```bash
 git clone https://github.com/gastownhall/gascity.git

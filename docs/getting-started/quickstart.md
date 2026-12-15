@@ -3,15 +3,10 @@ title: Quickstart
 description: Create a city, add a rig, and send work through a formula in a few minutes.
 ---
 
-<Note>
-This guide assumes you have already installed Gas City and its
-prerequisites. If you haven't, start with the
-[Installation](/getting-started/installation) page.
-</Note>
-
-You need `gc` (`brew install gascity` brings `bd`, `dolt`, `tmux`, `jq`, and
-`flock` with it) and a coding agent CLI that is already logged in. The examples
-use Claude Code.
+You'll ask a coding agent to create and commit `hello.sh` in a new Git
+repository, then check the commit. Start with [Gas City installed](/getting-started/installation)
+and a coding agent CLI signed in. The example uses Claude Code. Codex and
+Gemini work too. The agent uses your account and may incur charges.
 
 <Tip>
 Oh My Zsh's `git` plugin defines a `gc` alias for `git commit --verbose`. If
@@ -50,23 +45,18 @@ starts the orchestrator in the background. The defaults are the recommended
 setup; use `--default-provider codex` (or `gemini`) for a different agent CLI.
 The dashboard is at `http://127.0.0.1:8372/`.
 
-A new city takes a few minutes to finish setting up. Until it does, these
-signals are normal and need no action:
-
-- `gc init`'s output can end at `Adopting sessions...`.
-- `gc status` can list agents as `unknown (partial status)` and print
-  `bead cache unavailable` or `session snapshot timed out`.
-- `gc doctor` can report the store as not running.
-- A dashboard run page can say "run projection is warming"; refresh it after a
-  minute.
+Continue while the city starts. If `gc status` shows partial results or the
+dashboard says "run projection is warming", give it a minute. For persistent
+warnings see [A new city is still setting up](/getting-started/troubleshooting#a-new-city-is-still-setting-up).
 
 ## 3. Add a Rig
 
+Start with a new directory. This formula edits the repository directly.
+
 ```bash
-mkdir -p ~/hello-world && cd ~/hello-world
-git init && git commit --allow-empty -m "initial commit"
-cd ~/my-city
-gc rig add ~/hello-world
+mkdir ~/hello-world && cd ~/hello-world &&
+  git init && git commit --allow-empty -m "initial commit" &&
+  cd ~/my-city && gc rig add ~/hello-world
 ```
 
 A rig is a project directory registered with the city. It gets its own beads
@@ -89,28 +79,31 @@ link to the run:
 Dashboard: http://127.0.0.1:8372/city/my-city/runs/gcg-1025
 ```
 
-That line is the result of getting Gas City running. An agent doing this setup
-for you should end its final message with it exactly as printed. `gc sling`
-leaves the line out when it cannot reach the dashboard, but the run still
-started: its `Attached workflow <ID>` line names the run, and the link is
-`http://127.0.0.1:8372/city/my-city/runs/<ID>`.
+If `gc sling` can't reach the dashboard, look for `Attached workflow <ID>`.
+With the default settings, the run is at
+`http://127.0.0.1:8372/city/my-city/runs/<ID>`. An agent doing setup for you
+should return the run link as the last line of its reply.
 
 ## 5. Watch It Finish
 
-Open the link, or pass the run ID (the last part of the link) to `gc bd show`.
-Its `status:` line reads `closed` when the run is done, usually within a minute
-or two, and `hello.sh` is committed in `~/hello-world`:
+Open the link or check the run in the terminal. Use the workflow ID from
+your output in place of `gcg-1025`. The ID on the `Created` line identifies
+the task.
 
 ```bash
-gc bd show gcg-1025
+gc bd show gcg-1025 --json | jq -er '.[0].status'
 ```
 
-This is the smallest formula: one bead, one agent. Gas City's real power is
-orchestration -- a **formula** (the method for getting a job done) that the
-**orchestrator** runs as a graph: decomposing the work into beads, fanning the
-ready ones out to many agents at once, gating each step on its dependencies,
-retrying failures, and driving the whole thing to completion outside your
-session. See [Formulas](/tutorials/05-formulas) and
-[Orders](/tutorials/07-orders), which trigger formulas on a schedule or event.
-For a fuller walkthrough of cities and rigs, continue to
-[Tutorial 01](/tutorials/01-cities-and-rigs).
+When the run is `closed`, check the result. You should see the contents of a
+script that prints `hello world`. If the file is missing, inspect the run's
+steps in the dashboard before sending the task again.
+
+```bash
+git -C ~/hello-world show HEAD:hello.sh
+```
+
+Continue with [Tutorial 01](/tutorials/01-cities-and-rigs#looking-inside)
+using this city. To see how the orchestrator runs independent steps in
+parallel, jump to [Formulas](/tutorials/05-formulas).
+
+To pause here, run `gc stop ~/my-city`. Resume with `gc start ~/my-city`.
