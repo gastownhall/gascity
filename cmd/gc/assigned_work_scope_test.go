@@ -111,7 +111,7 @@ func TestFilterAssignedWorkBeadsForPoolDemandAtDropsBudgetHeldBead(t *testing.T)
 			if tc.absent {
 				delete(b.Metadata, beadmeta.BudgetDeferredUntilMetadataKey)
 			}
-			got := filterAssignedWorkBeadsForPoolDemandAt(budgetDemandConfig(), "", nil, nil,
+			got, _ := filterAssignedWorkBeadsForPoolDemandAt(budgetDemandConfig(), "", nil, nil,
 				[]beads.Bead{b}, []string{""}, budgetStampNow())
 			if kept := len(got) == 1 && got[0].ID == b.ID; kept != !tc.held {
 				t.Fatalf("assigned demand=%v, want kept=%v for stamp %q", assignedWorkIDs(got), !tc.held, tc.stamp)
@@ -135,7 +135,7 @@ func TestFilterAssignedWorkBudgetStampControlsIdentityWake(t *testing.T) {
 			b.Assignee = "worker"
 			unblocked := false
 			b.IsBlocked = &unblocked
-			filtered := filterAssignedWorkBeadsForPoolDemand(cfg, "", nil, nil, []beads.Bead{b}, []string{""})
+			filtered, _ := filterAssignedWorkBeadsForPoolDemand(cfg, "", nil, nil, []beads.Bead{b}, []string{""})
 			var requests []SessionRequest
 			for _, desired := range ComputePoolDesiredStates(cfg, filtered, nil, nil) {
 				requests = append(requests, desired.Requests...)
