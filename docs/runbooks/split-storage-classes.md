@@ -8,15 +8,19 @@ epics, bugs, and convoys people and agents actually reason about. The other
 five are **infrastructure**: the execution graph, session lifecycle, messaging,
 orders, and the nudge queue. By default all six live in the work ledger.
 
-They do not have to. `[storage]` in `city.toml` assigns each class to a named
-binding, and this build serves one split: work stays on the work ledger, and
-the five infrastructure classes move to a single SQLite bead engine. On a
-production-scale city that measured **130–250× lower latency for
-infrastructure-class reads** than serving them from the work ledger, because
-those reads stop competing with the work ledger's own traffic.
+Split storage keeps work in the ledger and moves the five infrastructure
+classes to a local SQLite database. This keeps session and messaging traffic
+from competing with work queries. On one production-scale city, reads of
+infrastructure beads were 130–250× faster.
 
-This runbook is the whole cutover. It is short because the design is: swap the
-config, run one command, start the city.
+Run `gc storage status` first. Split storage is optional on Gas City 1.5.2.
+New local cities on `main` default to split storage. If yours is already
+split, there is nothing to move.
+
+This runbook covers the current `main` build. On 1.5.2, use the
+[runbook for that release](https://github.com/gastownhall/gascity/blob/v1.5.2/docs/runbooks/split-storage-classes.md).
+For a Beads version change, follow [Upgrading an existing city](/getting-started/upgrading)
+separately.
 
 ## Before you start
 

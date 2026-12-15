@@ -36,7 +36,7 @@ $ cat city.toml
 [workspace]
 provider = "claude"
 
-... # content elided
+# ... yours also has [providers] and [defaults.rig.imports] tables
 
 [[rigs]]
 name = "my-project"
@@ -73,19 +73,22 @@ Total: 11 issues (11 open, 0 in progress)
 Status: ○ open  ◐ in_progress  ● blocked  ✓ closed  ❄ deferred
 ```
 
-The seven `pancakes` beads come from cooking the formula in
-[Tutorial 05](/tutorials/05-formulas): a root bead (`mc-79s`), one bead per
-step, and the `Finalize workflow` control step the v2 compiler appends. Each is
-an independent top-level bead with its own ID; ordering lives in dependency
-edges (below). The leading glyph is status, followed by ID, priority (`P2`),
-and title. Pass `--flat` for a single-level list, `--all` to include closed
-beads. Your inventory will differ — `Refactor auth module`, `Sprint 42`, and
-`Update API docs` are created later on this page. The shape is what matters.
+The leading glyph is status, followed by ID, priority (`P2`), and title. Pass
+`--flat` for a single-level list, `--all` to include closed beads. Your
+inventory will differ — these three are created later on this page, and yours
+also holds any work from earlier tutorials. The shape is what matters.
+
+If your list includes workflow or session beads, run `gc storage status`.
+Gas City 1.5.2 keeps all beads in the work ledger by default. A
+[split city](/getting-started/how-gas-city-works#bead) keeps infrastructure
+beads in SQLite instead. Raw `bd` reads only the work ledger. Use
+`gc bd show` with the ID printed by Gas City to inspect a workflow in either
+layout.
 
 Every bead has:
 
-- **ID** — prefixed with two letters from the city or rig name (`mc-194` for
-  "my-city", `ma-12` for a rig "my-app")
+- **ID** — a prefix and a unique suffix, such as `mc-194`. The examples use
+  `gcg-` for workflow and session beads in a split city.
 - **Title** — human-readable name
 - **Status** — `open`, `in_progress`, `blocked`, `deferred`, or `closed`
 - **Type** — what kind of bead it is
@@ -179,13 +182,23 @@ and the mayor's session bead.
 
 The bead store is the execution state of the whole system — every running
 session, message in flight, and formula step is a bead with a status. To know
-what the city is doing right now, query the store:
+what the city is doing right now, query them. List sessions in either storage layout with `gc`:
 
 ```shell
 ~/my-city
 $ bd list --status in_progress --flat
 ◐ mc-io4 [P2] [session] - mayor
 ```
+
+You'll see one per session in your city (the mayor, the control dispatcher,
+any pool workers), each with its own ID.
+
+A session bead's status stays `open` while the session exists; whether it is
+running, asleep, or suspended lives in the bead's metadata, which
+`gc session list` reads to show each session's state. Task beads are the ones
+that move to `in_progress` when an agent claims them, so
+`bd list --status in_progress --flat` shows the work that agents are doing
+right now.
 
 Because work lives in the store rather than in memory, agent sessions are
 disposable. If an agent dies its beads stay open; when it restarts, its hooks
@@ -236,6 +249,21 @@ Internally, metadata drives session tracking (`session_name`, `alias`), routing
 (`gc.routed_to`), merge strategies, and formula references. Attach anything you
 like without touching the title or description; `--unset-metadata <key>` removes
 one.
+
+### Inspect work with Beads 1.4
+
+On a 1.4 work ledger, count the tasks assigned a reviewer in metadata
+and read just the three most recent comments on a task. Use your own task
+ID. Gas City 1.5.2 can reject newer flags through `gc bd`, so run `bd`
+directly in the workspace.
+
+```bash
+bd count --metadata-field reviewer=sky
+bd show mc-a4l --comments-tail 3
+```
+
+To rename a label across the whole work ledger, use `bd label rename frontend ui`.
+That changes every matching issue, including the ones outside this tutorial.
 
 ## Dependencies
 
@@ -436,7 +464,8 @@ Configure the backend in `city.toml`:
 provider = "file"    # or "bd" (default)
 ```
 
-For most users, the default works fine and you don't need to think about it.
+That backend holds the work ledger. To give infrastructure its own SQLite
+store, see [Storage classes](/runbooks/split-storage-classes).
 
 ---
 
@@ -474,9 +503,6 @@ $ bd close mc-a4l
 
 The `Sprint 42` entry under `BLOCKS` is the convoy's incoming `tracks` edge —
 grouping, not a blocker.
-
-Beads are the ground truth of the city's running state. Sessions, mail, and
-convoys are beads; a formula materializes its work as beads when run.
 
 ## What's next
 

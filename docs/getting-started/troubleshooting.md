@@ -3,11 +3,13 @@ title: Troubleshooting
 description: Common installation and setup issues and how to fix them.
 ---
 
-<Note>
-If `gc start` fails after install, use the
-[`gc start` failure walkthrough](/troubleshooting/gc-start-walkthrough) to
-match the final `FATAL:` line to the likely cause and resolution.
-</Note>
+| What happened | Start here |
+|---|---|
+| `gc init` says `no configured coding agents found` | [Install and sign in to a coding agent](/getting-started/installation#prerequisites) and put its command on `PATH`. |
+| `gc` opens Git | [Remove the shell alias](#oh-my-zsh-git-plugin-hides-gc). |
+| `gc start` reports a schema mismatch or `store needs bd >= 1.4` | [Check the upgrade steps](/getting-started/upgrading) before running another Beads command. |
+| The city is starting but looks empty | [Check startup progress](#a-new-city-is-still-setting-up). |
+| `gc start` ends with `FATAL:` | [Match the failure to its cause](/troubleshooting/gc-start-walkthrough). |
 
 ## Run the Built-in Doctor
 
@@ -215,11 +217,9 @@ check.
 
 ### Required for the default beads provider (`bd`)
 
-| Tool | Min version | macOS | Linux |
-|------|-------------|-------|-------|
-| dolt | 2.1.0 or newer; 2.6.0 or newer with bd 1.4 | `brew install dolt` | [releases](https://github.com/dolthub/dolt/releases) |
-| bd | 1.3.0 minimum, below 1.5.0 | [releases](https://github.com/gastownhall/beads/releases) | [releases](https://github.com/gastownhall/beads/releases) |
-| flock | -- | `brew install flock` | `apt install util-linux` |
+Use the [version table](/getting-started/installation#prerequisites) to
+match `bd` and Dolt to your Gas City build. The provider also needs `flock`
+(`brew install flock` on macOS or `apt install util-linux` on Linux).
 
 ### Optional for GitHub gates
 
@@ -249,34 +249,105 @@ durable versioned storage and is recommended for real work.
 
 ## Dolt Version Too Old
 
-Gas City requires a final Dolt 2.1.0 or newer, or 2.6.0 or newer with bd 1.4.
-Older and pre-release builds are below the managed bd/Dolt compatibility
-floor; releases before 1.86.2 can also miss the upstream GC/writer deadlock
-fix in dolthub/dolt commit `ccf7bde206`, which can hang `dolt_backup sync`
-under heavy write load. Check your version:
-
-```bash
-dolt version
-```
-
-Upgrade via Homebrew (`brew upgrade dolt`) or download a newer release from
-[dolthub/dolt/releases](https://github.com/dolthub/dolt/releases).
+Run `dolt version`. Beads 1.4 needs a final Dolt 2.6.0 or newer on both
+the client and the server. Gas City 1.5.2 with Beads 1.3 still accepts
+Dolt 2.1.0 or newer. [Stop and back up](/getting-started/upgrading#stop-the-city-and-back-it-up)
+before upgrading Dolt. Restart any external server on the new version too.
 
 ## `bd` Version Too Old
 
-Gas City requires `bd` 1.3.0 or newer and below 1.5.0. `gc init` and
-`gc start` refuse a bd outside that range, and `gc doctor` reports it as the
-`bd-version-range` error. Check your version:
+Run `gc version` and `bd version`. Gas City 1.5.2 accepts Beads 1.3.x and
+1.4.x. A build from `main` requires 1.4.x and can report this error:
 
-```bash
-bd version
+```text
+bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.5.0)
 ```
 
-For the tested bd, download `bd` for your platform from the
-[v1.3.2 release assets](https://github.com/gastownhall/beads/releases/tag/v1.3.2).
-`brew upgrade beads` installs bd 1.4 once beads ships it, and moving a city to
-bd 1.4 is a one-way store migration: follow
-[Beads 1.4](/getting-started/installation#beads-14) instead.
+- **Unexpected version?** Check `which -a bd`, `BD_BIN` and any `BD_BIN` or
+  `PATH` in `[workspace.env]`. Run `gc doctor` in the city and look for
+  `bd-version-range`. Prereleases count as their release, so `1.5.0-rc.1`
+  is outside both ranges.
+- **Upgrading from 1.3?** [Back up before installing 1.4](/getting-started/upgrading).
+  Beads 1.4 refuses even `bd export` and `bd backup` on an unmigrated store.
+- **Already migrated?** Install a supported `bd` 1.4.x everywhere that
+  uses the store. An old client can damage a migrated database.
+
+`GC_BD_VERSION_GUARD=warn` turns a version refusal into a warning. It
+doesn't fix a schema mismatch or make an unsupported combination safe.
+
+## `gc init` Created a Single-Store City
+
+Gas City 1.5.2 defaults to a single store. Run `gc storage status` to
+check your layout. On `main`, `gc init` defaults to split storage and
+prints the reason on stderr if it creates a single store instead. The HTTP
+city create follows the same rules on `main`.
+
+| Notice names | Why | To get the split |
+|---|---|---|
+| Unrecognized bd command tree | A split city's `gc bd` runs only a bd whose command tree gc pins | Upgrade bd, put the real binary (not a shim or wrapper script) on `PATH`, then split with `gc storage migrate` |
+| a session runtime that runs sessions on remote hosts | A split city's remote sessions refuse mail, nudges, sessions, orders and workflows until worker-site transport exists | Keep the city single-store for now |
+| a bead prefix, derived from the city name, in the reserved namespace (`gas-city-ops` derives `gco`) | A split city's infrastructure store mints its ids under `gcg`, `gcm`, `gcs`, `gco`, `gcn` and `gcnq`, so the city's own beads cannot use one | Init the city under another name, or with a non-reserved prefix: `gc init --prefix gops ~/gas-city-ops` |
+
+`gc init --from` applies the bd and session-runtime rules to a source that
+carries the split, as the shipped examples do: the copy leaves the source's
+`[storage]` out and prints the same notice. A copy can leave out only the
+`[storage]` of the source's `city.toml`, so where those rules apply to a source
+that declares part of it in an include fragment, as `examples/storage` does,
+`gc init --from` refuses the copy instead and copies nothing. Run it where a
+split city is served, or copy the source, remove `[storage]` and every
+`[storage.*]` table from its `city.toml` and include fragments, and run
+`gc init --from` on that copy. A reserved name is not judged here:
+`gc init --from` refuses a copy that keeps the split under such a name (next
+section).
+
+`gc init --storage=single` creates a single-store city on purpose and prints
+nothing. `--storage` is refused with `gc init --from`. To keep a copied city
+single-store on purpose, make the copy without starting it, take the whole
+`[storage]` section out of its `city.toml` and of any include fragment that
+declares part of it (`[storage]` and every `[storage.*]` table under it), then
+start it:
+
+```bash
+gc init --from examples/gastown --no-start ~/my-city
+# delete [storage] and every [storage.*] table from ~/my-city/city.toml
+cd ~/my-city && gc start
+```
+
+Without `--no-start`, `gc init --from` starts the city split. Once it has
+served its infrastructure classes from `.gc/store`, a city with the section
+taken out refuses to start until you remove `.gc/storage-served-binding.json`,
+which abandons everything that store holds; read
+[Rolling back](/runbooks/split-storage-classes#rolling-back) first. To split a
+single-store city later, see
+[Move a City's Infrastructure Classes onto Their Own Store](/runbooks/split-storage-classes).
+
+## `gc init` or `gc rig add` Refuses a Reserved Bead Prefix
+
+A split city reserves the bead prefixes `gcg`, `gcm`, `gcs`, `gco`, `gcn` and
+`gcnq` for its infrastructure store, so a split city whose work beads would
+use one is refused before anything is written. A prefix derives from a name's
+initials: the city name `gas-city-ops` derives `gco`, and a rig directory
+named `graphql-code-generator` derives `gcg`.
+
+A plain `gc init` whose city name derives a reserved prefix starts the city
+single-store instead (previous section). These are refused:
+
+| Command | Fix |
+|---|---|
+| `gc init --prefix gcm ~/bright-lights`, a reserved prefix you pass | Pass a non-reserved prefix: `gc init --prefix bl ~/bright-lights` |
+| `gc init --storage=split ~/gas-city-ops` | Pass a non-reserved prefix: `gc init --storage=split --prefix gops ~/gas-city-ops` |
+| `gc init --file` of a split config, or `gc init --from` of a split source whose copy keeps the split, into a name that derives a reserved prefix | `--prefix` is refused with both; give the city another name: `gc init --from examples/gastown --name city-ops ~/gas-city-ops` |
+| `gc rig add` on a split city, for a rig whose prefix is reserved | Give the rig a prefix of its own: `gc rig add --prefix gqlgen ~/src/graphql-code-generator`, or the `prefix` field of an HTTP rig create |
+
+## `gc bd` Refuses a Command on a Split City
+
+On a split city, `gc bd` forwards only the commands and flags it has vetted,
+and only to a bd whose command tree matches a pinned inventory. A refusal
+names the command and the `gc` alternative; nothing is written. `gc bd ready`
+is refused on purpose: use `gc ready`, which also reads the infrastructure
+store. `gc doctor`'s `bd-command-inventory` check shows why a bd binary does
+not match. The full list is in
+[gc bd on split cities](/runbooks/split-storage-classes#gc-bd-on-split-cities).
 
 ## Native Store Falls Back Because Hooks Are Installed
 
@@ -445,6 +516,131 @@ Apply the change by regenerating the service file:
 ```bash
 gc service restart     # restarts the launchd/systemd service
 ```
+
+## A Custom Environment Variable Doesn't Reach Agent Sessions
+
+Symptom: a non-`GC_`-prefixed variable you've exported and confirmed is set
+(e.g. in your shell, `~/.bash_env`, or a systemd/launchd unit) never shows up
+inside a spawned agent session's environment, even though `gc supervisor
+run` itself can see it.
+
+Cause: `passthroughEnv` only forwards a variable into a session if it is
+either `GC_`-prefixed, part of the small fixed provider/locale/XDG set, or
+named in `GC_SUPERVISOR_ENV` — the same opt-in `gc supervisor install` uses to
+widen the persisted service-file env (see above). Everything else is dropped
+silently, by design: an unbounded sweep of the calling environment would leak
+whatever secrets happen to be sitting in the supervisor's process, into every
+agent session.
+
+Fix: name the variable in `GC_SUPERVISOR_ENV` in the environment the
+supervisor daemon itself runs with, then restart it so the daemon process
+picks up both the opt-in list and the variable's value:
+
+```bash
+export GC_SUPERVISOR_ENV=GC_SUPERVISOR_ENV,MY_CUSTOM_VAR   # the list names itself so it survives restarts; comma or space separated
+export MY_CUSTOM_VAR=/path/to/thing
+gc supervisor install   # regenerates the service file with both persisted
+gc supervisor stop && gc supervisor start   # restart the supervisor so it inherits them
+```
+
+Sessions that are already running keep their old environment; restart them to
+receive a newly forwarded variable.
+
+`GC_SUPERVISOR_ENV` itself needs to be present in the supervisor daemon's own
+environment for this to survive a later restart — it is not automatically
+persisted into the generated service file the way `PATH`/`GC_HOME` are. If
+you rely on a managed service file, either list `GC_SUPERVISOR_ENV` among its
+own opted-in names (`GC_SUPERVISOR_ENV=GC_SUPERVISOR_ENV,MY_CUSTOM_VAR`) or
+set it directly in the unit's `Environment=` lines.
+
+For a value that's the same on every city, `[workspace.env]` in `city.toml` is
+usually simpler than an opt-in — it doesn't depend on the supervisor's own
+process environment at all:
+
+```toml
+[workspace.env]
+MY_CUSTOM_VAR = "/path/to/thing"
+# To use the supervisor's value instead, replace the line above with
+# MY_CUSTOM_VAR = "$MY_CUSTOM_VAR"
+```
+
+## Store Initialization Fails on an Init Lock or a Migration That Never Settles
+
+Symptom: initializing a store with the built-in `bd` provider stops with one
+of these errors:
+
+```text
+could not open init lock for database '<db>' (<lock file>): <error>; set GC_DOLT_INIT_LOCK_DIR to a directory this user can write to.
+```
+
+```text
+could not acquire init lock for database '<db>' (<lock file>) within <N>s; a concurrent initializer may be stuck. inspect the store with 'bd dolt status' before retrying, or raise GC_DOLT_INIT_LOCK_TIMEOUT_MS.
+```
+
+```text
+database '<db>' has a schema_migrations cursor in progress but it never settled; refusing to force-reinitialize (data-safety).
+```
+
+Cause: initializers of one database coordinate through a per-database lock
+file. A schema migration holds it shared, so migrations can overlap. A
+destructive step (resetting an interrupted bootstrap or forcing a reinit) holds
+it exclusive, so a reset never lands on another initializer's migration in
+flight. Three settings govern that, and each error points at one:
+
+| Variable | Default | What it controls |
+|---|---|---|
+| `GC_DOLT_INIT_LOCK_DIR` | `/tmp/gc-beads-bd-init-locks-<uid>` | The directory holding the lock files. The default is one directory per OS user. It does not depend on the city path or on `TMPDIR`, so every initializer of a database finds the same file. |
+| `GC_DOLT_INIT_LOCK_TIMEOUT_MS` | `60000` | How long init waits for a lock another initializer holds before it gives up with an error. |
+| `GC_DOLT_SCHEMA_SETTLE_TIMEOUT_MS` | `120000` | The longest init waits between observed advances of a mid-migration database's `schema_migrations` cursor. |
+
+- The first error means this OS user cannot create the lock directory or file,
+  for example because another user or a `sudo` run created it.
+- The second means another initializer has held the lock past the wait budget.
+- The third means the database was left partway through a migration. The wait
+  is progress-based: every observed advance of the cursor resets the cap, so a
+  migration that keeps advancing is waited out in full. A migration that stops
+  advancing is given up on sooner, after 8 consecutive reads that show no
+  advance. A read that fails counts as one of those. With the default backoff
+  that takes a few seconds. The cap bounds the wait only when the reads
+  themselves are slow enough to reach it first.
+
+Fix: inspect the store before changing anything. From the affected city or rig
+directory:
+
+```bash
+bd dolt status
+```
+
+If a concurrent initializer is still working, let it finish and rerun the
+command. Then, by error:
+
+- **Could not open the lock:** make the directory named in the error writable by
+  the user running init, or set `GC_DOLT_INIT_LOCK_DIR` to a directory that user
+  can write to. Initializers of one database that run as different OS users
+  share a lock only when every one of them names the same directory they can
+  all write to. Initializers that see different `/tmp` directories, such as a
+  service with a private `/tmp`, share no lock at all.
+- **Could not acquire the lock:** raise `GC_DOLT_INIT_LOCK_TIMEOUT_MS` only when
+  `bd dolt status` shows the other initializer is making progress.
+- **Cursor never settled:** raising `GC_DOLT_SCHEMA_SETTLE_TIMEOUT_MS` does not
+  help a migration that has stopped advancing. Inspect the stalled migration
+  with `bd dolt status`.
+
+Do not delete lock files, and do not point initializers of one database at
+different lock directories: either one removes the exclusion the lock provides.
+
+These settings apply to the built-in `bd` provider's init only. Set them in the
+environment of the process that runs init:
+
+```bash
+export GC_DOLT_INIT_LOCK_TIMEOUT_MS=120000
+```
+
+then rerun the command that failed. When the supervisor runs init, the variable
+has to be in the supervisor's own environment: see
+[A Custom Environment Variable Doesn't Reach Agent Sessions](#a-custom-environment-variable-doesn’t-reach-agent-sessions)
+for setting it there and keeping it across a restart with `GC_SUPERVISOR_ENV`
+and `gc supervisor install`.
 
 ## Supervisor Log Written Twice (journald + supervisor.log)
 

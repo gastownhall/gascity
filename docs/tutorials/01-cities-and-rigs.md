@@ -6,30 +6,12 @@ description: Create a city, add a project as a rig, and sling your first work to
 
 ## Setup
 
-Install at least one CLI coding agent (Gas City calls these "providers") and
-put it on the PATH. Gas City supports many, including Claude Code (`claude`),
-Codex (`codex`), Gemini (`gemini`), Grok Build (`grok`), OpenCode (`opencode`),
-Groq (`groq`), and Cerebras (`cerebras`). Configure each with its token or API
-key so it can run — the more the merrier.
+Already finished the [Quickstart](/getting-started/quickstart)? Keep
+`~/my-city` running and skip to [Looking inside](#looking-inside).
 
-Then install the Gas City CLI and put it on the PATH:
-
-```shell
-~
-$ brew install gascity
-...
-
-~
-$ gc version
-1.1.1
-```
-
-> NOTE: the gascity installation is a great way to get the right dependencies in
-> place, but may not be enough to keep up with the changes we're making on the
-> way to 1.0. Best practice right now is to build your own `gc` binary from HEAD
-> on the `main` branch of [the gascity
-> repo](https://github.com/gastownhall/gascity) to get the latest and greatest
-> bits before running these tutorials.
+Otherwise, [install Gas City](/getting-started/installation), sign in to a
+coding agent CLI, and [set up Git and Dolt identities](/getting-started/quickstart#1-give-dolt-your-identity).
+The examples use Claude Code. You can also use Codex or Gemini.
 
 New to the vocabulary? Read [How Gas City Works](/getting-started/how-gas-city-works) first — the
 canonical model for the six primitives (Agent, Bead, Formula, Rig, Pack, Event)
@@ -69,7 +51,8 @@ Agent: 1
 [3/8] Writing default prompts
 [4/8] Writing pack.toml
 [5/8] Writing city configuration
-Created gascity config (Level 1) in "my-city".
+Welcome to Gas City!
+Initialized city "my-city" with default provider "claude".
 [6/8] Checking provider readiness
 [7/8] Registering city with supervisor
 Registered city 'my-city' (/Users/csells/my-city)
@@ -164,7 +147,12 @@ mode = "always"
 The `[workspace]` section in `city.toml` sets shared runtime defaults such as
 the provider. The `[providers.claude]` table registers your chosen provider
 against the builtin `claude` preset. The `[defaults.rig.imports]` table lists
-packs that every rig you add imports automatically. The v2 formula compiler is
+packs that every rig you add imports automatically. A `[storage]` section is
+optional in Gas City 1.5.2. If yours has one, `gc storage status` shows which
+beads live in the work ledger and which live in local SQLite. See
+[How Gas City Works](/getting-started/how-gas-city-works#bead).
+
+The v2 formula compiler is
 on by default, so nothing is written for it (you'll meet formulas in
 [Tutorial 05](/tutorials/05-formulas)). The `[imports]` entries
 in `pack.toml` are explicit pack composition, not hidden load-time behavior.
