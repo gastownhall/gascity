@@ -221,13 +221,22 @@ An agent may see only the README on GitHub, or start in a clone with
 ordered shell examples in `make check-docs`. It can't tell if a real agent
 can follow them.
 
-When changing the setup flow, repeat the [original trials](https://github.com/gastownhall/gascity/pull/8749)
-in fresh environments with Homebrew, a Git identity, a signed-in coding CLI
-and no Dolt identity. From outside the clone, give the agent just the
-branch URL and “set this up”. In a fresh clone, say only “set this up”.
-Check that each agent asks no follow-up questions, returns the run link,
-and leaves a completed run and a committed `hello.sh` in `~/hello-world`.
-Report which trials you ran in the PR.
+When changing setup, repeat the [live trials](https://github.com/gastownhall/gascity/pull/8749).
+Each trial needs a fresh environment with Homebrew, a Git identity, a signed-in
+coding CLI and no Dolt identity. The sample uses your provider account.
+
+1. Try “set this up”, “get this running” and “set this up for me” twice each.
+   Outside a clone, prefix the prompt with the GitHub branch URL. Inside a
+   fresh clone, give only the prompt.
+2. Check that the agent asks no questions and ends with the dashboard run
+   link. Verify the API reports `completed` for that run and the committed
+   `HEAD:hello.sh` in `~/hello-world` prints `hello world`. Record the revision,
+   provider, environment and results in the PR, including any manual steps.
+3. Separately, create a disposable city and rig with Beads 1.3.x. Stop the
+   city and supervisor, then switch to Beads 1.4.x. From a fresh clone, ask
+   “Start my existing Gas City at ~/my-city.” Compare file lists and hashes
+   under both `.beads` directories before and after the request. The agent
+   should flag both paths without changing files or migrating.
 
 When changing the release targeted by the banner in `docs/docs.json`,
 check the tagged reference link, installation matrix and upgrade guide.
