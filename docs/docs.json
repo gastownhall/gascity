@@ -2,6 +2,11 @@
   "$schema": "https://mintlify.com/docs.json",
   "theme": "linden",
   "name": "Gas City Docs",
+  "banner": {
+    "content": "Getting started and tutorials target [Gas City 1.5.2](https://github.com/gastownhall/gascity/releases/tag/v1.5.2). [Upgrade guide](/getting-started/upgrading) · [Generated reference](/reference/index#generated-docs) tracks main.",
+    "dismissible": false,
+    "type": "info"
+  },
   "logo": {
     "light": "/images/logo-wordmark.svg",
     "dark": "/images/logo-wordmark.svg",

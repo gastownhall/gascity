@@ -9,7 +9,32 @@ description: Common installation and setup issues and how to fix them.
 | `gc` opens Git | [Remove the shell alias](#oh-my-zsh-git-plugin-hides-gc). |
 | `gc start` reports a schema mismatch or `store needs bd >= 1.4` | [Check the upgrade steps](/getting-started/upgrading) before running another Beads command. |
 | The city is starting but looks empty | [Check startup progress](#a-new-city-is-still-setting-up). |
+| The agents finished but the run is still open | [Check the final step](#finalize-workflow-is-stuck). |
 | `gc start` ends with `FATAL:` | [Match the failure to its cause](/troubleshooting/gc-start-walkthrough). |
+
+## Finalize workflow is stuck
+
+On Gas City 1.5.2, a [known issue with proxied Dolt stores](https://github.com/gastownhall/gascity/issues/7358)
+can leave **Finalize workflow** waiting after all the agents finish.
+Use the workflow ID from your dashboard link in place of `gcg-1025`.
+
+```bash
+cd ~/my-city
+gc ready --json --metadata-field gc.root_bead_id=gcg-1025 \
+  --metadata-field gc.kind=workflow-finalize | jq -r '.[].id'
+```
+
+If this prints exactly one ID, ask the orchestrator to process that step.
+Replace `gcg-1029` with the **step ID** you just found.
+
+```bash
+gc convoy control gcg-1029
+gc bd show gcg-1025 --json | jq -er '.[0].status'
+```
+
+On success you'll see `action=workflow-pass` and `closed`. If the query
+returns no ID, check the dashboard for unfinished work or a run that
+already closed. Don't close the workflow by hand.
 
 ## Startup is blocked by Dolt author identity
 

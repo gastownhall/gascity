@@ -1,12 +1,16 @@
 ---
 title: Quickstart
-description: Create a city, add a rig, and send work through a formula in a few minutes.
+description: Run three agents with one coding CLI and watch them work in the dashboard.
 ---
 
-You'll ask a coding agent to create and commit `hello.sh` in a new Git
-repository, then check the commit. Start with [Gas City installed](/getting-started/installation)
-and a coding agent CLI signed in. The example uses Claude Code. Codex and
-Gemini work too. The agent uses your account and may incur charges.
+Two agents work in the same sample repository. One writes a greeting script
+while the other writes its test. A third agent waits for both, runs the test
+and saves a report.
+
+Start with [Gas City installed](/getting-started/installation), Python 3 and
+one signed-in coding CLI. All three agents use your account and may incur
+charges. If you followed the README, [run the team](#4-run-the-team) in the
+same city and rig.
 
 <Tip>
 Oh My Zsh's `git` plugin defines a `gc` alias for `git commit --verbose`. If
@@ -20,36 +24,37 @@ See [Troubleshooting](/getting-started/troubleshooting#oh-my-zsh-git-plugin-hide
 Gas City stores work as beads in Dolt, and Dolt needs an author. `gc init`
 stops with "startup is blocked by Dolt author identity" without one.
 
-Git needs an identity first: the commands below copy it, and step 3 commits
-with it. If `git config --global user.name` or `git config --global user.email`
+Git needs an identity for the initial commit in step 3.
+If `git config --global user.name` or `git config --global user.email`
 prints nothing, set it with `git config --global user.name "Your Name"` or
 `git config --global user.email "you@example.com"`, using your own name and
 email.
 
-Then copy your git identity into Dolt wherever Dolt's name or email is missing
-or empty:
+Copy your Git identity into Dolt wherever Dolt's name or email is missing
+or empty.
 
 ```bash
 [ -n "$(dolt config --global --get user.name)" ]  || dolt config --global --add user.name  "$(git config --global user.name)"
 [ -n "$(dolt config --global --get user.email)" ] || dolt config --global --add user.email "$(git config --global user.email)"
 ```
 
-## 2. Create a City
+## 2. Create a city
+
+Use the provider you're signed into. For Codex or Gemini, replace `claude`
+with `codex` or `gemini`.
 
 ```bash
 gc init ~/my-city --template gascity --default-provider claude
 ```
 
-`gc init` bootstraps the city directory, registers it with the supervisor, and
-starts the orchestrator in the background. The defaults are the recommended
-setup; use `--default-provider codex` (or `gemini`) for a different agent CLI.
-The dashboard is at `http://127.0.0.1:8372/`.
+`gc init` creates the city directory, registers it with the supervisor and
+starts the orchestrator. The dashboard is at `http://127.0.0.1:8372/`.
 
 Continue while the city starts. If `gc status` shows partial results or the
 dashboard says "run projection is warming", give it a minute. For persistent
 warnings see [A new city is still setting up](/getting-started/troubleshooting#a-new-city-is-still-setting-up).
 
-## 3. Add a Rig
+## 3. Add a rig
 
 Start with a new directory. This formula edits the repository directly.
 
@@ -59,51 +64,82 @@ mkdir ~/hello-world && cd ~/hello-world &&
   cd ~/my-city && gc rig add ~/hello-world
 ```
 
-A rig is a project directory registered with the city. It gets its own beads
-database, hook installation, and routing context.
+A **rig** is a project registered with the city. Check that `gc rig add`
+succeeded before continuing.
 
-## 4. Send Work Through a Formula
+## 4. Run the team
+
+Paste this block to create and launch `hello-team`. If you chose Codex or
+Gemini, change the last line to target `hello-world/codex` or
+`hello-world/gemini`. The `gascity` template supplies all three roles.
 
 ```bash
-gc sling hello-world/claude "Create hello.sh that prints hello world and commit it" --on mol-do-work
+cd ~/my-city
+mkdir -p formulas
+cat > formulas/hello-team.toml <<'TOML'
+formula = "hello-team"
+description = "Build and test a greeting together"
+
+[requires]
+formula_compiler = ">=2.0.0"
+
+[[steps]]
+id = "build"
+title = "Write greet.sh"
+description = "Write only greet.sh. Running sh greet.sh Ada must print Hello, Ada! followed by a newline. Do not commit."
+metadata = { "gc.run_target" = "gc.implementation-worker" }
+
+[[steps]]
+id = "test"
+title = "Write a black-box test"
+description = "Write only test-greet.sh. It must run sh greet.sh Ada and check for exactly Hello, Ada! Exit nonzero on failure. Do not run it yet or commit."
+metadata = { "gc.run_target" = "gc.design-test-risk-reviewer" }
+
+[[steps]]
+id = "verify"
+title = "Run the test and report the result"
+needs = ["build", "test"]
+description = "Run sh test-greet.sh and check sh greet.sh Ada yourself. Write the commands, output, and PASS or FAIL to RESULT.md. Leave both scripts untouched."
+metadata = { "gc.run_target" = "gc.implementation-reviewer" }
+TOML
+gc sling hello-world/claude hello-team --formula
 ```
 
-The target is the rig, then the provider: if you chose `codex` or `gemini` in
-step 2, sling to `hello-world/codex` or `hello-world/gemini`.
+Each `gc.run_target` picks a different agent. The first two steps can run
+at the same time because neither depends on the other. The reviewer's
+`needs = ["build", "test"]` makes it wait for both. To reuse this pattern,
+change the descriptions and keep the file names consistent across steps.
 
-`gc sling` creates a bead for the task and runs the `mol-do-work` formula on
-it: one agent reads the task, does it, and closes it. It prints a `Dashboard:`
-link to the run:
+## 5. Check the result
+
+Open the `Dashboard:` link printed by `gc sling`. If it's missing, take the
+ID from `Started workflow <ID>` and substitute it in the default URL.
 
 ```text
 Dashboard: http://127.0.0.1:8372/city/my-city/runs/gcg-1025
 ```
 
-If `gc sling` can't reach the dashboard, look for `Attached workflow <ID>`.
-With the default settings, the run is at
-`http://127.0.0.1:8372/city/my-city/runs/<ID>`. An agent doing setup for you
-should return the run link as the last line of its reply.
+Watch `build` and `test` finish before `verify` starts. Gas City adds a
+final step to close the run. If only that step stays open, see
+[Finalize workflow is stuck](/getting-started/troubleshooting#finalize-workflow-is-stuck).
 
-## 5. Watch It Finish
-
-Open the link or check the run in the terminal. Use the workflow ID from
-your output in place of `gcg-1025`. The ID on the `Created` line identifies
-the task.
+Read the report and check the result yourself. Review the generated scripts
+before running them.
 
 ```bash
-gc bd show gcg-1025 --json | jq -er '.[0].status'
+cd ~/hello-world
+cat RESULT.md
+cat greet.sh test-greet.sh
 ```
-
-When the run is `closed`, check the result. You should see the contents of a
-script that prints `hello world`. If the file is missing, inspect the run's
-steps in the dashboard before sending the task again.
 
 ```bash
-git -C ~/hello-world show HEAD:hello.sh
+sh test-greet.sh && sh greet.sh Ada
 ```
 
-Continue with [Tutorial 01](/tutorials/01-cities-and-rigs#looking-inside)
-using this city. To see how the orchestrator runs independent steps in
-parallel, jump to [Formulas](/tutorials/05-formulas).
+Expect a passing test and `Hello, Ada!`. A completed run means the reviewer
+finished, even if it reported a failure. If the result differs, compare
+`RESULT.md` with the two scripts.
 
-To pause here, run `gc stop ~/my-city`. Resume with `gc start ~/my-city`.
+Explore the [city and rig](/tutorials/01-cities-and-rigs#looking-inside)
+or [write your own formula](/tutorials/05-formulas). To pause, run
+`gc stop ~/my-city`. Resume with `gc start ~/my-city`.

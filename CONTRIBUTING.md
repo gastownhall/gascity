@@ -203,7 +203,7 @@ For the capability boundary, use the
 The docs tree is now Mintlify-based.
 
 - Config lives in `docs/docs.json`
-- Preview locally with `cd docs && ./mint.sh dev`
+- Preview locally from the repo root with `./mint.sh dev`
 - Run docs checks with `make check-docs`
 
 When updating docs:
@@ -213,6 +213,26 @@ When updating docs:
 - Archive docs keep historical notes out of the main onboarding path
 - Updating `GastownCity()`'s `Imports` or `DefaultRigImports` map requires
   updating the auto-import table in `engdocs/design/packv2/migration.mdx`
+
+### Keep the README setup self-contained
+
+An agent may see only the README on GitHub, or start in a clone with
+`AGENTS.md`. `TestAgentSetupFromReadme` checks both entry points and the
+ordered shell examples in `make check-docs`. It can't tell if a real agent
+can follow them.
+
+When changing the setup flow, repeat the [original trials](https://github.com/gastownhall/gascity/pull/8749)
+in fresh environments with Homebrew, a Git identity, a signed-in coding CLI
+and no Dolt identity. From outside the clone, give the agent just the
+branch URL and “set this up”. In a fresh clone, say only “set this up”.
+Check that each agent asks no follow-up questions, returns the run link,
+and leaves a completed run and a committed `hello.sh` in `~/hello-world`.
+Report which trials you ran in the PR.
+
+When changing the release targeted by the banner in `docs/docs.json`,
+check the tagged reference link, installation matrix and upgrade guide.
+Run the README and Quickstart against the released binary and verify the
+review starts only after both independent steps finish.
 
 ### Docs link conventions
 
