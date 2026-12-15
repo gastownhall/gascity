@@ -157,6 +157,7 @@ go_test(
         "beads_cli_contract_port_file_test.go",
         "beads_cli_contract_test.go",
         "beads_health_test.go",
+        "beads_managed_shared_server_test.go",
         "beads_migrate_proxied_test.go",
         "beads_proxied_default_test.go",
         "beads_proxied_idle_timeout_test.go",
@@ -222,7 +223,7 @@ go_test(
     # rules_go assigns tests round-robin in source order; the lane is as slow
     # as its slowest shard. scripts/acceptance_shards_test.go keeps the tests
     # in heavy_tests.txt in separate shards.
-    shard_count = 18,
+    shard_count = 19,
     deps = [
         "//internal/beads",
         "//internal/beads/beadstest",
