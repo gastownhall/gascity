@@ -207,21 +207,32 @@ func (p *Provider) start(ctx context.Context, name string, cfg runtime.Config) e
 }
 
 // startGuard refuses a Start whose session already runs in its bound pane
-// (runtime.ErrSessionExists) and defers one whose pane root's identity cannot
-// be read (an error wrapping runtime.ErrRuntimeUnavailable and
-// errRootIdentityUnknown): placing a new pane over a session that might be
-// live is the one thing a Start must not do on a guess. Everything else
-// proceeds, including a pane whose root is not the bound incarnation — a
-// restored shell holds nothing to preserve, and ensurePlacement replaces it.
+// (runtime.ErrSessionExists) and defers one whose session cannot be read (see
+// readFailure): placing a new pane over a session that might be live is the one
+// thing a Start must not do on a guess, so an unreadable answer refuses before
+// any side effect. Everything else proceeds, including a pane whose root is not
+// the bound incarnation: a restored shell holds nothing to preserve, and
+// ensurePlacement replaces it.
 func (p *Provider) startGuard(ctx context.Context, name string) error {
 	_, state, err := classifyBinding(p.lookupOps(ctx, name))
 	switch {
-	case errors.Is(err, errRootIdentityUnknown):
-		return fmt.Errorf("herdr: start %q: %w: %w", name, runtime.ErrRuntimeUnavailable, err)
-	case err == nil && state == bindingLive:
+	case err != nil:
+		return p.readFailure(ctx, name, err)
+	case state == bindingLive:
 		return runtime.ErrSessionExists
 	}
 	return nil
+}
+
+// readFailure classifies a failed herdr read of a session. Nil means absent:
+// the server's socket is missing or refuses a connect. Anything else is
+// unknown, an error wrapping runtime.ErrRuntimeUnavailable and the cause. An
+// unreadable root identity is always unknown: the server answered.
+func (p *Provider) readFailure(ctx context.Context, name string, err error) error {
+	if !errors.Is(err, errRootIdentityUnknown) && p.c.serverEndpointAbsent(ctx) {
+		return nil
+	}
+	return fmt.Errorf("herdr: reading %q: %w: %w", name, runtime.ErrRuntimeUnavailable, err)
 }
 
 // launchCommand runs the session's command in its placed pane and returns
@@ -667,7 +678,8 @@ func (p *Provider) Interrupt(name string) error {
 // never register a name; herdr ≥0.7.4 clears names on occupant change — a
 // name-only check re-Starts live sessions every tick: the spawn storm). An
 // exited agent whose pane idles at a shell prompt is NOT running, so
-// restarts still happen.
+// restarts still happen. A failed read reads false: callers that must tell
+// that from absence use ObserveLivenessWithError.
 func (p *Provider) IsRunning(name string) bool {
 	_, running, err := resolveBinding(p.lookupOps(context.Background(), name))
 	return err == nil && running
@@ -885,7 +897,7 @@ func processTreeAlive(shellPID int, fg []proc, processNames []string, sessionID 
 	return proctable.DescendantAlive(records, unread, processNames)
 }
 
-// ObserveLiveness reports session presence (Running) and agent-process
+// ObserveLivenessWithError reports session presence (Running) and agent-process
 // liveness (Alive) in one `agent get` pass, derived from herdr's own agent
 // registry and status — the herdr analog of the tmux provider's
 // ObserveLiveness. This is the LivenessObserver fast-path that
@@ -907,9 +919,13 @@ func processTreeAlive(shellPID int, fg []proc, processNames []string, sessionID 
 // keeps a live orchestrator classified alive. ProcessAlive is retained
 // unchanged for the non-observer call sites (doctor) and the caffeinate-wrapper
 // case; processNames is unused here because herdr's status supersedes it.
-func (p *Provider) ObserveLiveness(name string, _ []string) runtime.Liveness {
+//
+// A failed read is not an absence: the result is running, confirmed absent
+// (zero Liveness, nil error), or unknown (zero Liveness and an error wrapping
+// runtime.ErrRuntimeUnavailable; see readFailure). It claims no freshness.
+func (p *Provider) ObserveLivenessWithError(name string, _ []string) (runtime.Liveness, error) {
 	if strings.TrimSpace(name) == "" {
-		return runtime.Liveness{}
+		return runtime.Liveness{}, nil
 	}
 	ctx := context.Background()
 	info, present, err := p.c.getAgent(ctx, herdrAgentName(name))
@@ -921,12 +937,25 @@ func (p *Provider) ObserveLiveness(name string, _ []string) runtime.Liveness {
 		// agent_status is readable; report alive, matching
 		// agentAliveFromStatus's fail-safe direction. A confirmed-gone pane
 		// clears the stale binding; a transport failure clears nothing and
-		// falls through to not-running (as a failed name query already does).
-		if _, running, perr := resolveBinding(p.lookupOps(ctx, name)); perr == nil && running {
-			return runtime.Liveness{Running: true, Alive: true}
+		// falls through to unknown (see readFailure).
+		_, running, perr := resolveBinding(p.lookupOps(ctx, name))
+		if perr == nil && running {
+			return runtime.Liveness{Running: true, Alive: true}, nil
 		}
+		err = perr
 	}
-	return livenessFromAgent(info, present, err)
+	live := livenessFromAgent(info, present, err)
+	if err != nil {
+		return live, p.readFailure(ctx, name, err)
+	}
+	return live, nil
+}
+
+// ObserveLiveness is ObserveLivenessWithError minus the error: unknown reads
+// as not running.
+func (p *Provider) ObserveLiveness(name string, processNames []string) runtime.Liveness {
+	live, _ := p.ObserveLivenessWithError(name, processNames)
+	return live
 }
 
 // livenessFromAgent folds a herdr `agent get` result into a Liveness verdict.
