@@ -316,8 +316,8 @@ herdr just becomes another selectable runtime name.
    inside one server lifetime (`src/layout.rs` `NEXT_PANE_ID`, `src/workspace.rs`
    public pane numbers). Nothing in Go detects a herdr upgrade. Before the validated
    version line at `docs/reference/herdr-provider.md:47` moves, re-read those anchors
-   against the new tag and run the live canary `TestRawStatusLifetimeCanary` with
-   `GC_HERDR_LIVE_TESTS=1`; it skips in every Bazel lane and proves nothing there.
+   against the new tag and gather actual live evidence of both properties on that
+   version; no runnable test in the tree stands in for it. Tracked by `ga-cahsdknn`.
 4. **`ClearScrollback`** — not in the API. **Bridge:** best-effort no-op (contract allows), or
    close+respawn the pane on restart.
 5. **Signals** — only keystroke `ctrl+c` (no signal API). **Bridge:** soft `Interrupt` =

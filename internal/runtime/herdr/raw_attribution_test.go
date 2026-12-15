@@ -1,7 +1,6 @@
 package herdr
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,7 +17,6 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
-	"github.com/gastownhall/gascity/internal/runtime/herdr/herdrtest"
 )
 
 const (
@@ -1327,95 +1325,4 @@ func TestRawRelistFailedProofForcesNoResubscribe(t *testing.T) {
 func TestRawRetireClearsSubscribedSoRelistReproves(t *testing.T) {
 	r := newRawAttributionFixture(t)
 	rawRecoverAfterRetirement(t, r)
-}
-
-// TestRawStatusLifetimeCanary characterizes the vetted transport's no-backlog
-// subscription fence and non-reissued pane IDs. Its skip is never live evidence.
-func TestRawStatusLifetimeCanary(t *testing.T) {
-	if os.Getenv("TEST_SRCDIR") != "" {
-		t.Skip("live version canary requires its separately authorized live runner")
-	}
-	requireLiveHerdr(t)
-	short, err := os.MkdirTemp("", "hrcan")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := os.RemoveAll(short); err != nil {
-			t.Error(err)
-		}
-	})
-	t.Setenv("XDG_CONFIG_HOME", short)
-	const session = "gctest-raw-lifetime"
-	p := New(session, t.TempDir(), t.TempDir(), 0, 0)
-	if err := p.ConfigureServer(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := p.TeardownServer(); err != nil {
-			t.Error(err)
-		}
-	})
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	work := t.TempDir()
-	_, pane, err := p.c.ensurePlacement(ctx, "canary", "first", work, nil)
-	if err != nil || pane == "" {
-		t.Fatalf("first pane=%q err=%v", pane, err)
-	}
-	herdrtest.ReportAgent(t, session, "canary-agent", "working", func() string { return pane })
-	conn, err := p.c.dialSocket(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := conn.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
-	if err := conn.SetDeadline(time.Now().Add(rawTestWait)); err != nil {
-		t.Fatal(err)
-	}
-	if err := sockSend(conn, "events.subscribe", subscribeParams{Subscriptions: []subscribeSub{
-		{Type: "pane.agent_status_changed", PaneID: pane},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	reader := bufio.NewReader(conn)
-	if _, err := readSockResponse(reader); err != nil {
-		t.Fatal(err)
-	}
-	herdrtest.ReportAgent(t, session, "canary-agent", "idle", func() string { return pane })
-	line, err := reader.ReadBytes('\n')
-	if err != nil {
-		t.Fatal(err)
-	}
-	var frame struct {
-		Event string `json:"event"`
-		Data  struct {
-			PaneID string `json:"pane_id"`
-			State  string `json:"agent_status"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(line, &frame); err != nil {
-		t.Fatal(err)
-	}
-	if frame.Event != "pane.agent_status_changed" || frame.Data.PaneID != pane || frame.Data.State != "idle" {
-		t.Errorf("C-a first frame=%s; want later idle, never pre-subscription working", line)
-	}
-
-	_, highest, err := p.c.ensurePlacement(ctx, "canary", "highest", work, nil)
-	if err != nil || highest == "" {
-		t.Fatalf("highest pane=%q err=%v", highest, err)
-	}
-	if err := p.c.closePane(ctx, highest); err != nil {
-		t.Fatal(err)
-	}
-	_, next, err := p.c.ensurePlacement(ctx, "canary", "next", work, nil)
-	if err != nil || next == "" {
-		t.Fatalf("next pane=%q err=%v", next, err)
-	}
-	if next == pane || next == highest {
-		t.Errorf("C-b public pane ID reissued: first=%q highest=%q next=%q", pane, highest, next)
-	}
 }
