@@ -142,7 +142,7 @@ func TestSeatWorkSkipsMessagesBeforeLiveRecheck(t *testing.T) {
 		}
 		counted := &countingGetStore{Store: mem}
 		sw := newSeatWork(workLegsFromCensus(t.TempDir(), nil, cityWorkLeg{store: counted}, nil))
-		sw.load()
+		sw.once.Do(sw.load)
 		if err := mem.Close(task.ID); err != nil {
 			t.Fatal(err)
 		}
