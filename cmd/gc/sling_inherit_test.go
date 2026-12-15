@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
 	"github.com/gastownhall/gascity/internal/sling"
+	"github.com/gastownhall/gascity/internal/sourceworkflow"
 )
 
 // slingInheritEnv returns a getenv over vars, the env seam inheritSlingInitiator
@@ -842,6 +845,9 @@ func TestSlingClaimViewsInheritance(t *testing.T) {
 	}
 }
 
+// TestSlingSourceWorkflowViewsStillOpenSuspended pins the provider contract:
+// a nil closedRoots set opens every candidate, including a suspended rig.
+// The sling scan does not pass nil; openSlingSingletonViews does.
 func TestSlingSourceWorkflowViewsStillOpenSuspended(t *testing.T) {
 	city, active, _ := inheritCityStoresFixture(t)
 	parked := filepath.Join(city, "parked")
@@ -883,4 +889,172 @@ func TestInheritSlingInitiator_PassesCallerRig(t *testing.T) {
 	if stderr.Len() != 0 {
 		t.Fatalf("stderr = %q, want empty", stderr.String())
 	}
+}
+
+// singletonScanCity is a city whose parked rig is suspended and whose other
+// rig stays awake. other is a second suspended rig that cannot hold this
+// sling's source-workflow root.
+func singletonScanCity(t *testing.T) (city, active, parked, other string, cfg *config.City) {
+	t.Helper()
+	city, active, _ = inheritCityStoresFixture(t)
+	parked = filepath.Join(city, "parked")
+	other = filepath.Join(city, "other")
+	cfg = &config.City{Rigs: []config.Rig{
+		{Name: "foundations", Path: active, Prefix: "fo"},
+		{Name: "parked", Path: parked, Prefix: "pk", Suspended: true},
+		{Name: "other", Path: other, Prefix: "ot", Suspended: true},
+	}}
+	return city, active, parked, other, cfg
+}
+
+func singletonOpen(cfg *config.City, city, storeDir, sourceID string, target config.Agent, stores map[string]beads.Store) (opened []string, views []convoyStoreView, err error) {
+	views, skips, err := openSlingSingletonViews(cfg, city, storeDir, sourceID, target, func(excluded map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
+		return openSourceWorkflowStoresWithProvider(cfg, city, "", func(string) string { return "bd" }, func(dir string) (beads.Store, error) {
+			opened = append(opened, dir)
+			for path, st := range stores {
+				if samePath(path, dir) {
+					return st, nil
+				}
+			}
+			return beads.NewMemStore(), nil
+		}, excluded)
+	})
+	if err != nil {
+		return opened, nil, err
+	}
+	if len(skips) != 0 {
+		return opened, nil, fmt.Errorf("skips = %v", skips)
+	}
+	return opened, views, nil
+}
+
+func pathOpened(opened []string, dir string) bool {
+	for _, got := range opened {
+		if samePath(got, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+func putSingletonRoot(t *testing.T, store beads.Store, id, sourceID, sourceStoreRef string) {
+	t.Helper()
+	// MemStore.Create mints its own id unless HonorExplicitIDs is set, and it
+	// always stores status open. LiveFor still returns that root.
+	if mem, ok := store.(*beads.MemStore); ok {
+		mem.HonorExplicitIDs = true
+	}
+	if _, err := store.Create(beads.Bead{
+		ID:     id,
+		Title:  id,
+		Type:   "task",
+		Status: "in_progress",
+		Metadata: map[string]string{
+			"gc.kind":                                "workflow",
+			"gc.source_bead_id":                      sourceID,
+			sourceworkflow.SourceStoreRefMetadataKey: sourceStoreRef,
+		},
+	}); err != nil {
+		t.Fatalf("Create(%s): %v", id, err)
+	}
+}
+
+// TestSlingSingletonViewsSkipUnrelatedSuspended: a suspended rig that is
+// neither the scope store, the source bead's rig, nor the target agent's rig
+// is not opened. Each of those three is opened even while suspended.
+func TestSlingSingletonViewsSkipUnrelatedSuspended(t *testing.T) {
+	city, active, parked, other, cfg := singletonScanCity(t)
+	awake := config.Agent{Name: "worker", Dir: "foundations"}
+	for _, tc := range []struct {
+		name, storeDir, sourceID string
+		target                   config.Agent
+		wantParked               bool
+	}{
+		{name: "unrelated", storeDir: active, sourceID: "fo-work", target: awake},
+		{name: "source rig", storeDir: active, sourceID: "pk-work", target: awake, wantParked: true},
+		{name: "scope store", storeDir: parked, sourceID: "fo-work", target: awake, wantParked: true},
+		{name: "target rig", storeDir: active, sourceID: "fo-work", target: config.Agent{Name: "worker", Dir: "parked"}, wantParked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opened, _, err := singletonOpen(cfg, city, tc.storeDir, tc.sourceID, tc.target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pathOpened(opened, other) {
+				t.Fatalf("opened %v, want %s left closed", opened, other)
+			}
+			if pathOpened(opened, parked) != tc.wantParked {
+				t.Fatalf("opened %v; parked opened=%v, want %v", opened, pathOpened(opened, parked), tc.wantParked)
+			}
+			if !pathOpened(opened, active) || !pathOpened(opened, city) {
+				t.Fatalf("opened %v, want the city and the awake rig", opened)
+			}
+		})
+	}
+}
+
+// TestSlingSingletonScanFindsInProgressRoot: the stores the scan does open
+// still surface an in-progress root, including a root that lives in a
+// suspended rig the scan kept. A root that exists only in a suspended rig
+// the scan skipped stays unseen because that store is not opened.
+func TestSlingSingletonScanFindsInProgressRoot(t *testing.T) {
+	city, active, parked, other, cfg := singletonScanCity(t)
+	activeStore := beads.NewMemStore()
+	parkedStore := beads.NewMemStore()
+	otherStore := beads.NewMemStore()
+	stores := map[string]beads.Store{city: beads.NewMemStore(), active: activeStore, parked: parkedStore, other: otherStore}
+	awake := config.Agent{Name: "worker", Dir: "foundations"}
+
+	t.Run("awake store", func(t *testing.T) {
+		const beadID = "fo-work"
+		selected := workflowStoreRefForDir(active, city, "city", cfg)
+		putSingletonRoot(t, activeStore, "wf-awake", beadID, selected)
+		putSingletonRoot(t, otherStore, "wf-other", beadID, selected)
+		opened, views, err := singletonOpen(cfg, city, active, beadID, awake, stores)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pathOpened(opened, other) {
+			t.Fatalf("opened %v, want %s left closed", opened, other)
+		}
+		ids := singletonRootIDs(t, views, city, cfg, beadID, selected)
+		if !slices.Contains(ids, "wf-awake") || slices.Contains(ids, "wf-other") {
+			t.Fatalf("roots = %v, want wf-awake and not wf-other", ids)
+		}
+	})
+
+	t.Run("suspended source rig", func(t *testing.T) {
+		const beadID = "pk-work"
+		selected := workflowStoreRefForDir(parked, city, "city", cfg)
+		putSingletonRoot(t, parkedStore, "wf-parked", beadID, selected)
+		opened, views, err := singletonOpen(cfg, city, parked, beadID, awake, stores)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !pathOpened(opened, parked) {
+			t.Fatalf("opened %v, want the suspended source rig", opened)
+		}
+		if pathOpened(opened, other) {
+			t.Fatalf("opened %v, want %s left closed", opened, other)
+		}
+		ids := singletonRootIDs(t, views, city, cfg, beadID, selected)
+		if !slices.Contains(ids, "wf-parked") {
+			t.Fatalf("roots = %v, want wf-parked", ids)
+		}
+	})
+}
+
+func singletonRootIDs(t *testing.T, views []convoyStoreView, city string, cfg *config.City, beadID, selected string) []string {
+	t.Helper()
+	var ids []string
+	for _, view := range views {
+		roots, err := sourceworkflow.ListLiveRoots(beadstest.GraphMolecule(view.store), beadID, selected, workflowStoreRefForDir(view.path, city, "city", cfg))
+		if err != nil {
+			t.Fatalf("ListLiveRoots(%s): %v", view.path, err)
+		}
+		for _, root := range roots {
+			ids = append(ids, root.ID)
+		}
+	}
+	return ids
 }

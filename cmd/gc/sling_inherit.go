@@ -52,7 +52,7 @@ type slingInheritSources struct {
 type slingClaimStores func(callerRig, currentClaim string) (stores []sling.SourceWorkflowStore, skipped []sourceWorkflowStoreSkip, suspended []string, err error)
 
 // slingClaimStoresFor opens only claim stores. The source-workflow singleton
-// scan uses the same opener without the exclusion set.
+// scan uses openSlingSingletonViews, which has its own exclusion set.
 func slingClaimStoresFor(cfg *config.City, cityPath, cityName, storeDir string, openViews func(map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error)) slingClaimStores {
 	return func(callerRig, currentClaim string) ([]sling.SourceWorkflowStore, []sourceWorkflowStoreSkip, []string, error) {
 		views, skipped, suspended, err := openSlingClaimViews(cfg, cityPath, storeDir, callerRig, currentClaim, openViews)
@@ -88,6 +88,32 @@ func openSlingClaimViews(cfg *config.City, cityPath, storeDir, callerRig, curren
 	sort.Strings(omitted)
 	views, skipped, err := openViews(asleep)
 	return views, skipped, omitted, err
+}
+
+// openSlingSingletonViews opens the stores the source-workflow singleton scan
+// reads. A live root for this sling is created in the city's graph binding,
+// which sourceWorkflowStoresFromViews federates in and which is not a rig
+// directory, or in the scope store: the source bead's rig when the id names
+// one, otherwise the target agent's rig. A suspended rig stays open when it
+// is that scope store, the source bead's rig, or the target agent's rig, so
+// a rig suspended with a run in flight still answers. Every other suspended
+// rig stays closed. Opening it would restart a provider the controller
+// retired, and that store cannot hold a root for this sling. An awake rig
+// that shares a store root keeps the store visible.
+func openSlingSingletonViews(cfg *config.City, cityPath, storeDir, sourceBeadID string, target config.Agent, openViews func(map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error)) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
+	asleep := suspendedRigStoreRoots(cfg, cityPath)
+	keep := func(dir string) {
+		if strings.TrimSpace(dir) == "" {
+			return
+		}
+		delete(asleep, normalizePathForCompare(resolveStoreScopeRoot(cityPath, dir)))
+	}
+	keep(storeDir)
+	if sourceBeadID != "" && !looksLikeInlineText(cfg, sourceBeadID) {
+		keep(rigDirForBead(cfg, sourceBeadID))
+	}
+	keep(rigDirForAgent(cfg, target))
+	return openViews(asleep)
 }
 
 // inheritSlingInitiator gives a local `gc sling` run from inside a session the
