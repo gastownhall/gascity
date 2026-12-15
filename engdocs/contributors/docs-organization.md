@@ -8,10 +8,29 @@ description: How docs/ is structured, named, registered, generated, and gated �
 architecture, design, and contributor guides — and is never published.
 Normative **user-facing** specifications (pack and formula specs) live under
 `docs/reference/specs/` and ship to readers; **internal** architecture
-invariants and subsystem docs live under `engdocs/architecture/`. There is no
-repo-root `specs/` tree. This page covers `docs/`: which section a page
-belongs in, how to name it, how to register it, which pages are generated,
-and which gates must stay green.
+invariants and subsystem docs live under `engdocs/architecture/`. The
+[release documentation plan](../plans/release-documentation.md) links to
+the earlier quality plan under `specs/plans/`. This guide covers page
+placement, naming, registration, generation and checks.
+
+## Release and setup conventions
+
+The banner in `docs/docs.json` names the release targeted by Getting
+Started and the tutorials. Generated reference pages track `main`, so the
+[reference overview](../../docs/reference/index.md) links to the tagged
+sources. Check the [installation matrix](../../docs/getting-started/installation.md)
+when changing the banner.
+
+An agent handed a GitHub URL can see just the README. An agent inside the
+clone also has `AGENTS.md`. Both start with the same self-contained setup
+and verify a committed file. The [Quickstart](../../docs/getting-started/quickstart.md)
+reuses that city and rig to demonstrate parallel steps and a dependent review.
+`TestAgentSetupFromReadme` in `test/docsync/agent_instructions_test.go` checks
+the instructions. The [live trials](../../CONTRIBUTING.md#keep-the-readme-setup-self-contained)
+check whether an agent can follow them.
+
+Mintlify publishes `llms.txt` for agent discovery. Keep the contextual
+menu off to avoid duplicate actions on every page.
 
 ## Section Taxonomy
 
@@ -100,6 +119,11 @@ markdown — edit the Go source and regenerate:
 
 Notes:
 
+- The [autofix workflow](../../.github/workflows/docs-autofix.yml) consumes
+  a generated patch from Bazel. Its privileged job runs trusted code only.
+  [Path validation](../../scripts/docs-autofix-push.sh) restricts changes to
+  generated files. Same-repository PRs can receive a commit, while fork PRs
+  receive an apply recipe.
 - `.githooks/pre-commit` regenerates and stages all of these on any staged
   Go change, so a clean commit cannot leave them stale. Freshness tests
   back it up: `TestSchemaFreshness` and `TestCLIDocsFreshness` (docs
