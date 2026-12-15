@@ -21,7 +21,8 @@ Gas City. Back up every store before running the upgrade.
 
 To run the [Quickstart](/getting-started/quickstart), install and sign in to
 a coding agent CLI such as Claude Code, Codex or Gemini. Check that its
-command (`claude`, `codex` or `gemini`) is on your `PATH`.
+command (`claude`, `codex` or `gemini`) and `python3` are on your `PATH`.
+The Quickstart agents use Python 3 to claim their tasks.
 
 For a new city, use Beads (`bd`) 1.4.x and a final Dolt 2.6.0 or newer.
 For an existing city, match the tools to your Gas City build.

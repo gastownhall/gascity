@@ -9,9 +9,10 @@ these pages are for looking things up.
 
 ## Generated Docs
 
-Regenerated from code by `go run ./cmd/genschema` and `go run ./cmd/genspec`
-(the pre-commit hook keeps them in sync) — edit the Go sources, never these
-pages.
+These pages follow `main` and can include unreleased commands, flags and
+defaults. Run `gc version` to check your installation. For a release build,
+use `gc <command> --help` or browse the
+[1.5.2 reference on GitHub](https://github.com/gastownhall/gascity/tree/v1.5.2/docs/reference).
 
 | Page | Covers |
 |---|---|

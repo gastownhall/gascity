@@ -9,7 +9,65 @@ description: Common installation and setup issues and how to fix them.
 | `gc` opens Git | [Remove the shell alias](#oh-my-zsh-git-plugin-hides-gc). |
 | `gc start` reports a schema mismatch or `store needs bd >= 1.4` | [Check the upgrade steps](/getting-started/upgrading) before running another Beads command. |
 | The city is starting but looks empty | [Check startup progress](#a-new-city-is-still-setting-up). |
+| The agents finished but the run is still open | [Check the final step](#finalize-workflow-is-stuck). |
 | `gc start` ends with `FATAL:` | [Match the failure to its cause](/troubleshooting/gc-start-walkthrough). |
+
+## Finalize workflow is stuck
+
+On Gas City 1.5.2, a [known issue with proxied Dolt stores](https://github.com/gastownhall/gascity/issues/7358)
+can leave **Finalize workflow** waiting after all the agents finish.
+Use the workflow ID from your dashboard link in place of `gcg-1025`.
+
+```bash
+cd ~/my-city
+gc ready --json --metadata-field gc.root_bead_id=gcg-1025 \
+  --metadata-field gc.kind=workflow-finalize | jq -r '.[].id'
+```
+
+If this prints exactly one ID, ask the orchestrator to process that step.
+Replace `gcg-1029` with the **step ID** you just found.
+
+```bash
+gc convoy control gcg-1029
+gc bd show gcg-1025 --json | jq -er '.[0].status'
+```
+
+On success you'll see `action=workflow-pass` and `closed`. If the query
+returns no ID, check the dashboard for unfinished work or a run that
+already closed. Don't close the workflow by hand.
+
+## Startup is blocked by Dolt author identity
+
+`gc init` and `gc start` stop with "startup is blocked by Dolt author identity"
+when Dolt's author name or email is missing or empty. The fix copies your git
+identity, so git needs one first: if `git config --global user.name` or
+`git config --global user.email` prints nothing, set it with
+`git config --global user.name "Your Name"` or
+`git config --global user.email "you@example.com"`, using your own name and
+email.
+
+Then copy your git identity into Dolt wherever Dolt's name or email is missing
+or empty, and run `gc start` in the city:
+
+```bash
+[ -n "$(dolt config --global --get user.name)" ]  || dolt config --global --add user.name  "$(git config --global user.name)"
+[ -n "$(dolt config --global --get user.email)" ] || dolt config --global --add user.email "$(git config --global user.email)"
+gc start
+```
+
+## A new city is still setting up
+
+A new city takes a few minutes to finish setting up after `gc init`. Until it
+does, these signals are normal and need no action:
+
+- `gc init`'s output can end at `Adopting sessions...`.
+- `gc status` can list agents as `unknown (partial status)` and print
+  `bead cache unavailable` or `session snapshot timed out`.
+- `gc doctor` can report the store as not running.
+- A dashboard run page can say "run projection is warming"; refresh it after a
+  minute.
+
+If any of these persist after ten minutes, run `gc doctor`.
 
 ## Run the Built-in Doctor
 

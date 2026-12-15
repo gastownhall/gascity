@@ -25,7 +25,27 @@ The target is a maintainable integration branch whose useful changes can
 track upstream easily and whose fork-specific behavior is isolated behind
 small, obvious ownership boundaries.
 
-When working here, assume three codebases matter:
+| When you touch | Read first |
+|---|---|
+| "Set this up", run or try Gas City | README "Get it running" (no build) |
+| `internal/api/`, `internal/events/`, `internal/extmsg/`, CLI code that constructs events or calls the API client, the OpenAPI spec, or the dashboard | `internal/api/AGENTS.md` |
+| `internal/config/` (agent or rig config fields) | `internal/config/AGENTS.md` |
+| `internal/runtime/k8s/` | `internal/runtime/k8s/AGENTS.md` |
+| `internal/session/` | `internal/session/AGENTS.md` |
+| `internal/sessionlog/` | `internal/sessionlog/AGENTS.md` |
+| `internal/runtime/acp/` | `internal/runtime/acp/AGENTS.md` |
+| Session creation or lifecycle from `cmd/gc` or `internal/api` | `internal/worker/AGENTS.md` |
+| `internal/cliauth/`, `gc login`, `gc whoami` | `internal/cliauth/AGENTS.md` |
+| `scripts/`, test runners, or git hooks | `scripts/AGENTS.md` |
+| Any test | `TESTING.md` |
+| Anything under `docs/` | `.claude/skills/gascity-docs/SKILL.md` |
+| New SDK surface or a new primitive | `engdocs/contributors/primitive-test.md` |
+| A controller or session reconciler incident | `engdocs/contributors/reconciler-debugging.md` (use `gc trace`) |
+| Worktree isolation or worker cleanup | `engdocs/archive/backlogs/worktree-roadmap.md` (lifecycle and cleanup-bug lessons) |
+| A `release-gates/*.md` deploy gate | `engdocs/contributors/release-gate-criteria-conventions.md` |
+| Bazel builds | `engdocs/bazel-quickstart.md` |
+| Where a package lives | `engdocs/contributors/codebase-map.md`, then `go doc` |
+| What is planned | `ROADMAP.md` |
 
 - **This repo** (`/data/projects/gascity`): the Gas City SDK and the fork
   integration layer.
