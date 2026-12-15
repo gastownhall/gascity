@@ -1,9 +1,12 @@
 # Plan 0001 — Docs quality improvements
 
-**Status:** Active as of 2026-12-15. Items 1, 2 and the implementation of
-5 merged in [#4148](https://github.com/gastownhall/gascity/pull/4148).
+**Status:** Active as of 2026-12-15. Items 1 and 2 shipped in
+[#4148](https://github.com/gastownhall/gascity/pull/4148). Items 3, 4,
+verification of 5, item 6 and the vocabulary comparison remain open.
 See the [release documentation plan](../../engdocs/plans/release-documentation.md)
-for the 1.5.2 upgrade, agent setup and team Quickstart work on #10052.
+for the 1.5.2 upgrade, agent setup and team Quickstart on
+[unmerged PR #10052](https://github.com/gastownhall/gascity/pull/10052).
+
 **Source:** fresh comparative assessment of the Gas City docs vs the beads docs
 (2026-07-10). The gaps below were validated against the live corpus; the
 back-ported items come from beads' docs machinery.
@@ -63,8 +66,9 @@ The [agent index](https://docs.gascity.com/llms.txt) is live. The
 
 ### 3. Dashboard screenshot pass (needs Chris in the loop)
 
-[The dashboard page](../../docs/getting-started/dashboard.md) still has
-no screenshots. Run the dashboard against a live city, capture the main views,
+[The cockpit](../architecture/city-cockpit.md) shipped. The
+[dashboard page](../../docs/getting-started/dashboard.md) still has no
+screenshots. Run the dashboard against a live city, capture the main views,
 embed annotated screenshots. Per the docs skill, images cannot be reviewed in a
 text diff — capture, show Chris each one, commit only on approval.
 
@@ -74,10 +78,12 @@ text diff — capture, show Chris each one, commit only on approval.
 ### 4. Troubleshooting expansion (ongoing)
 
 The [diagnosis index](../../docs/troubleshooting/index.md) covers failed
-startup, Dolt bloat and backup cleanup. Check gaps in the first two themes
-below before adding pages. Session loops, duplicate dispatch and idle work
-still lack dedicated walkthroughs. The 1.5.2 finalization fix covers one
-specific symptom.
+startup, Dolt bloat and backup cleanup. The [endpoint runbook](../../docs/runbooks/managed-city-endpoints.md)
+also covers connection recovery. Check for gaps around `issue_prefix` on
+first boot and idle CPU use before adding pages. Session loops, duplicate
+dispatch and idle work still lack dedicated walkthroughs. #10052 covers
+two narrower 1.5.2 symptoms, [refused step notes](../../docs/getting-started/troubleshooting.md#a-workflow-step-refuses-notes)
+and [stalled finalization](../../docs/getting-started/troubleshooting.md#finalize-workflow-is-stuck).
 
 Adopt beads' pattern-coded runbook shape. The issue tracker was mined
 (2026-07-10, most-discussed issues) and five recurring failure themes fell
@@ -109,8 +115,10 @@ existing walkthrough shape (symptom → confirm → cause → fix → verify).
 The [workflow](../../.github/workflows/docs-autofix.yml) and
 [allowlist](../../scripts/docs-autofix-push.sh) shipped. #4148 records
 lint and a deliberate drift test. [#9488](https://github.com/gastownhall/gascity/pull/9488)
-shows the fork comment. Link a stale same-repository PR where the bot
-pushed a valid regeneration commit and the checks ran again.
+shows the [fork comment](https://github.com/gastownhall/gascity/pull/9488#issuecomment-7144268468).
+The bot's same-repository path still needs evidence. Link the failing
+Bazel run, the bot's regeneration commit and the checks on that new SHA.
+A successful workflow with no patch to apply does not exercise the push.
 
 Beads' `.github/workflows/docs-autofix.yml` pushes the regenerated-docs commit
 to a stale same-repo PR instead of just failing CI. Port the pattern for this
