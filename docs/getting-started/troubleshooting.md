@@ -9,8 +9,23 @@ description: Common installation and setup issues and how to fix them.
 | `gc` opens Git | [Remove the shell alias](#oh-my-zsh-git-plugin-hides-gc). |
 | `gc start` reports a schema mismatch or `store needs bd >= 1.4` | [Check the upgrade steps](/getting-started/upgrading) before running another Beads command. |
 | The city is starting but looks empty | [Check startup progress](#a-new-city-is-still-setting-up). |
+| `mol-do-work` stops with an error about `--notes` | [Check the workflow step](#a-workflow-step-refuses-notes). |
 | The agents finished but the run is still open | [Check the final step](#finalize-workflow-is-stuck). |
 | `gc start` ends with `FATAL:` | [Match the failure to its cause](/troubleshooting/gc-start-walkthrough). |
+
+## A workflow step refuses notes
+
+Gas City 1.5.2 can reject `--notes` with “has no representation in the
+class store contract” when a city keeps workflow steps in SQLite and work
+in Dolt. The sample script may already be committed while the
+`mol-do-work` agent is still trying to close its work or drain step.
+
+If the agent reports this error, ask it to retry its failed **step**
+update without `--notes` and its value, keeping the outcome and status.
+Leave notes on the original work bead. Let the agent finish the rest of
+the formula, including `gc runtime drain-ack` after the drain step closes.
+Don't mark the run successful by hand. [The fix on main](https://github.com/gastownhall/gascity/pull/8136)
+removes the unsupported flag from both step updates.
 
 ## Finalize workflow is stuck
 
