@@ -15,8 +15,8 @@ var bdCreateDefaultPriorityVerbs = map[string]bool{
 
 // bdCreateDefaultPriorityArgs returns bdArgs with "--priority <n>" inserted
 // directly after the verb when priority is set, the verb is a single-bead
-// create, and the verb's arguments give no priority of their own. It reports
-// whether it inserted. The input slice is never modified.
+// create, and the command gives no priority of its own. It reports whether it
+// inserted. The input slice is never modified.
 //
 // bd hard-codes the default priority of an unranked bead and offers no
 // config key or environment variable for it, so a city that wants another
@@ -32,6 +32,12 @@ var bdCreateDefaultPriorityVerbs = map[string]bool{
 //   - --file, -f and --graph file their beads from a document that sets its
 //     own priorities, and bd rejects single-issue flags beside --graph; any
 //     single-dash argument containing f (-fx.md, a cluster) counts as -f.
+//   - --help and -h file nothing, so nothing is inserted.
+//   - bd hands a create flag written before the verb (--priority=1 create) to
+//     create, so the tokens before the verb are read too. The verb is located
+//     only past known root flags and "=" tokens, so a create flag there always
+//     carries its value after "=", and only its name is read: a root flag's
+//     value (-C=/tmp) says nothing about priority.
 //   - Arguments after "--" are positional and are not read.
 func bdCreateDefaultPriorityArgs(bdArgs []string, priority *int) ([]string, bool) {
 	if priority == nil {
@@ -41,20 +47,32 @@ func bdCreateDefaultPriorityArgs(bdArgs []string, priority *int) ([]string, bool
 	if !ok || !bdCreateDefaultPriorityVerbs[verb] {
 		return bdArgs, false
 	}
+	at := len(bdArgs) - len(verbArgs)
+	for _, arg := range bdArgs[:at-1] {
+		name, _, _ := strings.Cut(arg, "=")
+		if bdCreateArgBlocksDefaultPriority(name) {
+			return bdArgs, false
+		}
+	}
 	for _, arg := range verbArgs {
 		if arg == "--" {
 			break
 		}
-		if bdCreateArgGivesPriority(arg) || bdCreateArgReadsFile(arg) {
+		if bdCreateArgBlocksDefaultPriority(arg) {
 			return bdArgs, false
 		}
 	}
-	at := len(bdArgs) - len(verbArgs)
 	out := make([]string, 0, len(bdArgs)+2)
 	out = append(out, bdArgs[:at]...)
 	out = append(out, "--priority", strconv.Itoa(*priority))
 	out = append(out, bdArgs[at:]...)
 	return out, true
+}
+
+// bdCreateArgBlocksDefaultPriority reports whether one argument of a create
+// rules out inserting the default priority.
+func bdCreateArgBlocksDefaultPriority(arg string) bool {
+	return arg == "--help" || arg == "-h" || bdCreateArgGivesPriority(arg) || bdCreateArgReadsFile(arg)
 }
 
 // bdCreateArgGivesPriority reports whether one argument of a create states a

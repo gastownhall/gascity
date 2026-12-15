@@ -1148,7 +1148,7 @@
           "type": "integer",
           "maximum": 4,
           "minimum": 0,
-          "description": "CreateDefaultPriority is the priority, 0 to 4, that gc bd create (and\nits aliases new and q) files a bead at when the command gives no -p or\n--priority. Unset (the default) leaves the command untouched, so bd's\nown default applies. gc bd inserts it only for a single-bead create:\nnever with --file or --graph, and never for update or any other verb.\nAny other value fails config load."
+          "description": "CreateDefaultPriority is the priority, 0 to 4, that gc bd create (or\nits alias new, or quick capture q) files a bead at when the command gives\nno -p or --priority. Unset (the default) leaves the command untouched, so bd's\nown default applies. gc bd inserts it only for a single-bead create:\nnever with --file or --graph, and never for update or any other verb.\nAny other value fails config load."
         },
         "policies": {
           "additionalProperties": {

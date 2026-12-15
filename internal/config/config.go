@@ -1549,9 +1549,9 @@ type BeadsConfig struct {
 	// them. A reload that changes ledger_feed rebuilds the controller's
 	// stores.
 	LedgerFeed string `toml:"ledger_feed,omitempty" jsonschema:"default=off,enum=off,enum=auto"`
-	// CreateDefaultPriority is the priority, 0 to 4, that gc bd create (and
-	// its aliases new and q) files a bead at when the command gives no -p or
-	// --priority. Unset (the default) leaves the command untouched, so bd's
+	// CreateDefaultPriority is the priority, 0 to 4, that gc bd create (or
+	// its alias new, or quick capture q) files a bead at when the command gives
+	// no -p or --priority. Unset (the default) leaves the command untouched, so bd's
 	// own default applies. gc bd inserts it only for a single-bead create:
 	// never with --file or --graph, and never for update or any other verb.
 	// Any other value fails config load.

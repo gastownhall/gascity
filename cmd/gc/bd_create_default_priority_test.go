@@ -41,6 +41,18 @@ func TestBdCreateDefaultPriorityArgs(t *testing.T) {
 		{"--graph", []string{"create", "--graph", "g.json"}, nil},
 		{"--graph=", []string{"create", "--graph=g.json"}, nil},
 
+		{"--priority= before verb", []string{"--priority=1", "create", "t"}, nil},
+		{"-p= before verb", []string{"-p=1", "create", "t"}, nil},
+		{"--file= before verb", []string{"--file=x.md", "create"}, nil},
+		{"-f= before verb", []string{"-f=x.md", "create"}, nil},
+		{"--graph= before verb", []string{"--graph=g.json", "create"}, nil},
+		{"p and f in a value before verb", []string{"-C=/tmp/proj-f", "create", "t"}, []string{"-C=/tmp/proj-f", "create", "--priority", "3", "t"}},
+
+		{"--help", []string{"create", "--help"}, nil},
+		{"-h", []string{"create", "t", "-h"}, nil},
+		{"q --help", []string{"q", "--help"}, nil},
+		{"--help before verb", []string{"--help", "create"}, nil},
+
 		{"update", []string{"update", "x", "--title", "y"}, nil},
 		{"list", []string{"list"}, nil},
 		{"show", []string{"show", "x"}, nil},
