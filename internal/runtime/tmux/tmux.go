@@ -4200,7 +4200,22 @@ const midSessionDialogSettleDelay = 500 * time.Millisecond
 //
 // target is the nudge's resolved agent pane (agentInputTarget).
 func (t *Tmux) dismissMidSessionDialogBeforeNudge(ctx context.Context, target string) bool {
-	dismissed, err := runtime.DismissMidSessionDialogs(
+	dismissed, err := t.dismissMidSessionDialogOn(ctx, target)
+	if err != nil {
+		return false
+	}
+	return dismissed
+}
+
+// dismissMidSessionDialogOn peeks target's visible screen once and, when a
+// known mid-session dialog is its active bottom block, sends that dialog's
+// keys (runtime.DismissMidSessionDialogs). ctx carries a fenced operation's
+// guard to the send-keys; the dismissal itself runs under
+// context.Background() so a canceled caller never splits a dialog's key
+// sequence, leaving a stray "1" without its Enter. The caller holds the
+// session's nudge lock.
+func (t *Tmux) dismissMidSessionDialogOn(ctx context.Context, target string) (bool, error) {
+	return runtime.DismissMidSessionDialogs(
 		context.Background(),
 		func() (string, error) { return t.CaptureVisiblePane(target) },
 		func(keys ...string) error {
@@ -4212,39 +4227,64 @@ func (t *Tmux) dismissMidSessionDialogBeforeNudge(ctx context.Context, target st
 			return nil
 		},
 	)
-	if err != nil {
-		return false
-	}
-	return dismissed
 }
 
 // dismissMidSessionDialogBeforeIdleWait takes nudgeSession's step 0 ahead of
 // Provider.nudge's idle wait. A blocking mid-session dialog does not close by
 // itself, and the session-limit chooser, a numbered menu, never reads idle
 // (isMenuCursorRow), so a nudge that waited first would run out its whole
-// window before step 0 cleared the dialog. Its first look takes no lock: with
-// no dialog on screen there is nothing to clear, and the idle wait must not
+// window before step 0 cleared the dialog. Best-effort, as step 0 is: a failed
+// look, a lock timeout or an unresolved pane skips it
+// (dismissMidSessionDialogLocked).
+func (t *Tmux) dismissMidSessionDialogBeforeIdleWait(ctx context.Context, session string) {
+	_, _ = t.dismissMidSessionDialogLocked(ctx, session)
+}
+
+// midSessionDialogShowing reports whether a known blocking mid-session dialog
+// is the active bottom block of session's agent pane, by one look at its
+// visible screen. It sends nothing and takes no lock.
+func (t *Tmux) midSessionDialogShowing(session string) (bool, error) {
+	target, err := t.agentInputTarget(session)
+	if err != nil {
+		return false, err
+	}
+	screen, err := t.CaptureVisiblePane(target)
+	if err != nil {
+		return false, err
+	}
+	return runtime.MidSessionDialogShowing(screen), nil
+}
+
+// dismissMidSessionDialogLocked clears a blocking mid-session dialog on
+// session's agent pane under the session's nudge lock, for a caller that is
+// not already delivering a nudge. Its first look takes no lock: with no
+// dialog on screen there is nothing to clear, and a nudge's idle wait must not
 // queue behind another nudge's delivery, since each wait is judged on the
 // record as it decides. A dialog on screen takes the nudge lock, held through
 // the settle delay, and the dismissal peeks again under it, so a concurrent
 // nudge finds the dialog gone and never types its own dismissal keys into the
-// prompt. Best-effort, as step 0 is: a failed look, a lock timeout or an
-// unresolved pane skips it.
-func (t *Tmux) dismissMidSessionDialogBeforeIdleWait(ctx context.Context, session string) {
+// prompt. It reports whether it sent a dialog's keys; an error is a failed
+// pane resolution, look, lock or send.
+func (t *Tmux) dismissMidSessionDialogLocked(ctx context.Context, session string) (bool, error) {
+	if showing, err := t.midSessionDialogShowing(session); err != nil || !showing {
+		return false, err
+	}
 	target, err := t.agentInputTarget(session)
 	if err != nil {
-		return
-	}
-	if screen, err := t.CaptureVisiblePane(target); err != nil || !runtime.MidSessionDialogShowing(screen) {
-		return
+		return false, err
 	}
 	if !acquireNudgeLock(session, t.cfg.NudgeLockTimeout) {
-		return
+		return false, fmt.Errorf("nudge lock timeout for session %q: previous nudge may be hung", session)
 	}
 	defer releaseNudgeLock(session)
-	if t.dismissMidSessionDialogBeforeNudge(ctx, target) {
+	dismissed, err := t.dismissMidSessionDialogOn(ctx, target)
+	if err != nil {
+		return false, err
+	}
+	if dismissed {
 		time.Sleep(midSessionDialogSettleDelay)
 	}
+	return dismissed, nil
 }
 
 // DismissModelSwitchModalIfPresent clears a mid-session Codex/GPT model-switch

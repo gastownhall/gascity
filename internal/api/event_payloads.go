@@ -917,6 +917,7 @@ func init() {
 	events.RegisterPayload(events.SessionConfigDriftDeferred, SessionConfigDriftDeferredPayload{})
 	events.RegisterPayload(events.SessionWakeRefused, SessionWakeRefusedPayload{})
 	events.RegisterPayload(events.SessionResetStalled, events.SessionResetStalledPayload{})
+	events.RegisterPayload(events.SessionDialogDismissed, SessionLifecyclePayload{})
 	events.RegisterPayload(events.SessionWorkQueryFailed, SessionLifecyclePayload{})
 	events.RegisterPayload(events.SessionDrainFenceUnavailable, SessionLifecyclePayload{})
 	events.RegisterPayload(events.WorkStartedUnrecorded, SessionLifecyclePayload{})

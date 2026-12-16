@@ -345,3 +345,123 @@ func TestNudgeConcurrentNudgesDismissChooserOnce(t *testing.T) {
 		}
 	})
 }
+
+// DismissMidSessionDialog clears a blocking mid-session dialog outside any
+// nudge: a session parked on the session-limit chooser gets the chooser's own
+// keys, "1" "Enter" (Stop and wait), never the startup chain's Down+Enter,
+// which would select Upgrade on this menu.
+func TestProviderDismissMidSessionDialogClearsSessionLimitChooser(t *testing.T) {
+	const session = "claude-chooser-reconciler-dismiss"
+	t.Cleanup(func() { sessionNudgeLocks.Delete(session) })
+	synctest.Test(t, func(t *testing.T) {
+		claude := newFakeClaudePane("")
+		claude.sessionName = session
+		pane := &chooserOverClaudePane{fakeClaudePane: claude, chooser: claudeSessionLimitMenu}
+		tm := NewTmux()
+		tm.exec = pane
+
+		dismissed, err := (&Provider{tm: tm}).DismissMidSessionDialog(context.Background(), session)
+		if err != nil {
+			t.Fatalf("DismissMidSessionDialog: %v", err)
+		}
+		if !dismissed {
+			t.Fatal("dismissed = false, want true for a live session-limit chooser")
+		}
+		if keys := pane.chooserKeys(); !slices.Equal(keys, []string{"1", "Enter"}) {
+			t.Fatalf("keys sent to the chooser = %q, want [1 Enter] (Stop and wait)", keys)
+		}
+		if n := claude.keyCount("Down"); n != 0 {
+			t.Fatalf("%d Down key(s) reached the pane, want none", n)
+		}
+	})
+}
+
+// With no known dialog on screen DismissMidSessionDialog sends nothing and
+// reports nothing dismissed, so a working or idle pane is never keyed.
+func TestProviderDismissMidSessionDialogNoDialogSendsNoKeys(t *testing.T) {
+	const session = "claude-idle-reconciler-dismiss"
+	t.Cleanup(func() { sessionNudgeLocks.Delete(session) })
+	ex := &dialogThenSilentExecutor{pane: "● Done.\n❯ "}
+	tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+
+	dismissed, err := (&Provider{tm: tm}).DismissMidSessionDialog(context.Background(), session)
+	if err != nil {
+		t.Fatalf("DismissMidSessionDialog: %v", err)
+	}
+	if dismissed {
+		t.Fatal("dismissed = true on an idle prompt, want false")
+	}
+	for _, c := range ex.calls {
+		if slices.Contains(c, "send-keys") {
+			t.Fatalf("send-keys %v on a pane with no dialog, want none", c)
+		}
+	}
+}
+
+// A dismissal outside a nudge takes the nudge lock, as the dismissal ahead of
+// a nudge's idle wait does: while a nudge holds it, DismissMidSessionDialog
+// waits, and gives up with an error after NudgeLockTimeout instead of typing
+// into a pane a nudge is delivering to.
+func TestProviderDismissMidSessionDialogWaitsForNudgeLock(t *testing.T) {
+	const session = "claude-chooser-locked"
+	t.Cleanup(func() { sessionNudgeLocks.Delete(session) })
+	synctest.Test(t, func(t *testing.T) {
+		claude := newFakeClaudePane("")
+		claude.sessionName = session
+		pane := &chooserOverClaudePane{fakeClaudePane: claude, chooser: claudeSessionLimitMenu}
+		tm := NewTmux()
+		tm.exec = pane
+		if !acquireNudgeLock(session, time.Second) {
+			t.Fatal("acquireNudgeLock")
+		}
+		defer releaseNudgeLock(session)
+
+		dismissed, err := (&Provider{tm: tm}).DismissMidSessionDialog(context.Background(), session)
+		if err == nil || !strings.Contains(err.Error(), "nudge lock timeout") {
+			t.Fatalf("err = %v, want a nudge lock timeout", err)
+		}
+		if dismissed {
+			t.Fatal("dismissed = true without the nudge lock, want false")
+		}
+		if keys := pane.chooserKeys(); len(keys) != 0 {
+			t.Fatalf("keys sent to the chooser without the lock = %q, want none", keys)
+		}
+	})
+}
+
+// A dismissal and a nudge that reach a chooser-parked session together clear
+// it once: whichever takes the nudge lock second peeks again under it and
+// finds the chooser gone, so no second "1" "Enter" reaches the composer,
+// where Enter would submit the "1" as a turn.
+// Kills: a DismissMidSessionDialog that skips the nudge lock or the re-peek.
+func TestProviderDismissMidSessionDialogRacingNudgeDismissesOnce(t *testing.T) {
+	const session = "claude-chooser-dismiss-vs-nudge"
+	t.Cleanup(func() { sessionNudgeLocks.Delete(session) })
+	synctest.Test(t, func(t *testing.T) {
+		claude := newFakeClaudePane("")
+		claude.header = []string{"● Done."}
+		claude.sessionName = session
+		pane := &chooserOverClaudePane{fakeClaudePane: claude, chooser: claudeSessionLimitMenu}
+		tm := NewTmux()
+		tm.exec = pane
+		p := &Provider{tm: tm}
+
+		nudged := make(chan error, 1)
+		pane.onFirstPeek = func() {
+			go func() { nudged <- p.Nudge(session, runtime.TextContent("work")) }()
+			synctest.Wait()
+		}
+		if _, err := p.DismissMidSessionDialog(context.Background(), session); err != nil {
+			t.Fatalf("DismissMidSessionDialog: %v", err)
+		}
+		if err := <-nudged; err != nil && !errors.Is(err, ErrNudgeSubmitDeliveredUnobserved) {
+			t.Fatalf("Nudge: %v", err)
+		}
+		if keys := pane.chooserKeys(); !slices.Equal(keys, []string{"1", "Enter"}) {
+			t.Errorf("keys sent to the chooser = %q, want [1 Enter]", keys)
+		}
+		if n := claude.keyCount("1"); n != 0 {
+			t.Errorf("%d dismissal key(s) %q reached the composer, want none", n, "1")
+		}
+	})
+}
