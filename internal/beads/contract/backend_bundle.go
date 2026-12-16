@@ -37,11 +37,18 @@ import (
 // manages its runtime. A workspace served by the linked beads library through
 // an opaque storage binding needs none of that and is not listed: gc withholds
 // the whole projected namespace for it and never learns the name.
+//
+// HTTPBackend ("http", written by `bd connect`) is served on this release line
+// through the external bd CLI only — the linked library has no http client —
+// so gc implements exactly three things for it: it routes every store open to
+// the bd subprocess store, projects no Dolt endpoint (bd reads its own
+// .beads/http_target.json), and manages no runtime (there is no local server).
 func compiledBackendNames() []BackendName {
 	return []BackendName{
 		UnsetBackend,
 		"dolt",
 		"doltlite",
+		HTTPBackend,
 	}
 }
 

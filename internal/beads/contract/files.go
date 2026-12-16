@@ -480,6 +480,18 @@ func ReadMetadataBackend(fs fsys.FS, path string) (string, bool, error) {
 	return "", false, nil
 }
 
+// ScopeSelectsHTTPBackend reports whether scopeRoot's own .beads/metadata.json
+// names the http backend (`bd connect`). It answers from the scope's own file
+// only: an http workspace is never inherited, because bd resolves the remote
+// target from the sidecar beside that file.
+func ScopeSelectsHTTPBackend(fs fsys.FS, scopeRoot string) bool {
+	if strings.TrimSpace(scopeRoot) == "" {
+		return false
+	}
+	backend, ok, err := ReadMetadataBackend(fs, filepath.Join(scopeRoot, ".beads", "metadata.json"))
+	return err == nil && ok && IsHTTPBackend(backend)
+}
+
 // LoadMetadataState parses .beads/metadata.json at path and returns the
 // canonical MetadataState if the file exists and validates.
 //
