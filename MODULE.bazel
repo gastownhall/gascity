@@ -30,6 +30,8 @@ bazel_dep(name = "toolchains_llvm", version = "1.11.0")
 
 # Loaded by @llvm_dist_linux_x86_64's BUILD file (toolchains_llvm's template).
 bazel_dep(name = "rules_cc", version = "0.2.17")
+# Explicit for the Darwin-only ICU config_setting injected into go_deps.
+bazel_dep(name = "platforms", version = "1.1.0")
 
 # sh_test / py_test for the repo's shell guards and CI-policy unit tests
 # (Bazel 9 has no native shell or Python rules). Same versions the rest of
@@ -250,6 +252,18 @@ override_repo(
 
 go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps")
 go_deps.from_file(go_work = "//:gazelle.go.work")
+
+# Darwin has no Linux sysroot. Supply ICU from one discovered local prefix
+# as declared cgo inputs, rather than relying on ambient compiler flags.
+# The dependency is selected only for non-pure Darwin builds.
+darwin_icu = use_repo_rule("//third_party/cc_toolchain:darwin_icu.bzl", "darwin_icu")
+darwin_icu(name = "darwin_icu")
+inject_repo(go_deps, "darwin_icu", "platforms")
+go_deps.module_override(
+    patch_strip = 1,
+    patches = ["//third_party/patches:go_icu_regex_darwin.patch"],
+    path = "github.com/dolthub/go-icu-regex",
+)
 
 # External repos that ship WORKSPACE-era BUILD files referencing apparent
 # repo names (@rules_go, @protobuf, @npm, @rules_pkg) which are not visible
