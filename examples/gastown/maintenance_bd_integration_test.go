@@ -5,7 +5,6 @@ package gastown_test
 import (
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/testutil"
+	"github.com/gastownhall/gascity/test/dolttest"
 )
 
 // These tests drive the shipped maintenance orders against REAL bd scopes of
@@ -25,10 +25,12 @@ import (
 // for a proxied scope, select bd's proxied route. The orders themselves never
 // learn which topology they are on.
 //
-// bd comes from GC_TEST_BD_BIN or PATH (CI pins v1.3.0). Steps that need a bd
-// newer than the pin skip with the reason when bd lacks them:
+// bd comes from GC_TEST_BD_BIN or PATH; the integration build pins the bd in
+// deps.env (BD_VERSION, the installable default; BD_PREV_VERSION is the
+// supported floor). Steps that need a bd newer than the floor skip with the
+// reason when bd lacks them:
 //   - the reaper's Step 3 needs `bd purge --wisps-plane --limit` (the beads
-//     purge hotfix);
+//     purge hotfix, bd 1.3.1 or newer);
 //   - backing up a proxied scope needs proxied `bd backup` (beads PR 6879).
 // Fixtures live in t.TempDir with an isolated HOME and never touch port 3307.
 
@@ -204,47 +206,32 @@ func (c *bdTopologyCity) ensureServer(t *testing.T) int {
 	if c.serverPt != 0 {
 		return c.serverPt
 	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	_ = l.Close()
 	dataDir := filepath.Join(c.root, "server-data")
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("dolt", "sql-server", "--host", "127.0.0.1", "--port", strconv.Itoa(port), "--data-dir", dataDir)
-	cmd.Dir = dataDir
-	cmd.Env = c.env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	logFile, err := os.Create(filepath.Join(c.root, "server.log"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd.Stdout, cmd.Stderr = logFile, logFile
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start dolt sql-server: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-		_, _ = cmd.Process.Wait()
-		_ = logFile.Close()
+	srv := dolttest.StartSQLServer(t, dolttest.SQLServerSpec{
+		Dolt: "dolt",
+		Args: func(port int) []string {
+			return []string{"sql-server", "--host", "127.0.0.1", "--port", strconv.Itoa(port), "--data-dir", dataDir}
+		},
+		Dir:         dataDir,
+		Env:         c.env,
+		LogPath:     filepath.Join(c.root, "server.log"),
+		SysProcAttr: &syscall.SysProcAttr{Setpgid: true},
 	})
-	deadline := time.Now().Add(60 * time.Second)
-	for {
-		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
-		if err == nil {
-			_ = conn.Close()
-			break
+	t.Cleanup(func() {
+		// The server leads its own process group; take the group down with it,
+		// unless the process is already gone and its pid may belong to another.
+		select {
+		case <-srv.Exited:
+		default:
+			_ = syscall.Kill(-srv.PID, syscall.SIGTERM)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("dolt sql-server did not listen on %d", port)
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	c.serverPt = port
-	return port
+		srv.Stop()
+	})
+	c.serverPt = srv.Port
+	return srv.Port
 }
 
 // writeRouter installs the `gc` router for the scopes known so far.
@@ -806,5 +793,64 @@ func TestReaperOwnerProtectionOnRealBd(t *testing.T) {
 	}
 	if strings.Contains(string(calls), "ESCALATION") && strings.Contains(string(calls), ids["heldOverBlocked"]) {
 		t.Fatalf("a held wisp was escalated:\n%s", calls)
+	}
+}
+
+// TestReaperStep3ReclaimsRetentionSweptMessageWisps pins the swept-mail
+// contract on real bd: mail retention sweeps close message beads and never
+// delete them, and a closed message wisp is reclaimed by the reaper's Step 3
+// closed-wisp purge once it is older than GC_REAPER_PURGE_AGE, whichever
+// close reason the sweep stamped. Step 3 is the only reclaim path for an
+// unread-swept message (the wisp GC mail arm selects only mail.read=true
+// beads), so this is the test that fails if a bd or a reaper change leaves
+// unread-swept mail retained forever on a bd that supports the purge.
+//
+// It skips on a bd that cannot purge the wisps plane in bounded batches (bd
+// 1.3.0 and builds between), where the reaper reports bd-purge-unsupported
+// and swept mail is retained indefinitely.
+func TestReaperStep3ReclaimsRetentionSweptMessageWisps(t *testing.T) {
+	bd := requireRealBd(t)
+	c := newBdTopologyCity(t, bd)
+	if !c.bdSupportsPurgeWispsPlane(t) {
+		t.Skip("bd purge lacks --wisps-plane/--limit (needs the beads purge hotfix, bd 1.3.1 or newer); the reaper reports bd-purge-unsupported on this bd")
+	}
+	city := c.addScope(t, "", "sweptdb", "sw", true)
+
+	// The close reasons are the literals of beadmail.RetentionSweepCloseReason
+	// and beadmail.UnreadRetentionSweepCloseReason; this package cannot import
+	// them without a production dependency, and the reaper never reads them,
+	// so Step 3 must reclaim a closed message whatever the reason says.
+	const (
+		readSweepReason   = "mail gc-swept: read mail bead past gc retention window"
+		unreadSweepReason = "mail gc-swept: unread mail bead past gc retention window"
+	)
+	ids := map[string]string{}
+	create := func(key string, args ...string) {
+		ids[key] = strings.TrimSpace(c.bdIn(t, city, append([]string{"create", "--silent", "-t", "message", "--ephemeral"}, args...)...))
+	}
+	create("unreadOld", "unread mail swept long ago", "--metadata", `{"mail.read":"false"}`)
+	create("readOld", "read mail swept long ago", "-l", "read", "--metadata", `{"mail.read":"true"}`)
+	create("unreadYoung", "unread mail swept just now", "--metadata", `{"mail.read":"false"}`)
+	c.bdIn(t, city, "close", ids["unreadOld"], ids["unreadYoung"], "--force", "--reason", unreadSweepReason)
+	c.bdIn(t, city, "close", ids["readOld"], "--force", "--reason", readSweepReason)
+	// Age two of the closed messages past the default 168h purge age; the
+	// third stays inside it.
+	c.bdIn(t, city, "sql", fmt.Sprintf(
+		"UPDATE wisps SET created_at = DATE_SUB(NOW(), INTERVAL 500 HOUR), updated_at = DATE_SUB(NOW(), INTERVAL 400 HOUR), closed_at = DATE_SUB(NOW(), INTERVAL 400 HOUR) WHERE id IN ('%s', '%s')",
+		ids["unreadOld"], ids["readOld"]))
+	for _, key := range []string{"unreadOld", "readOld", "unreadYoung"} {
+		if got := c.status(t, city, ids[key]); got != "closed" {
+			t.Fatalf("seeded %s %s = %s, want closed (a retention sweep closes, it never deletes)", key, ids[key], got)
+		}
+	}
+
+	out, outcome := c.runOrder(t, coreScriptPath("reaper.sh"))
+	for _, key := range []string{"unreadOld", "readOld"} {
+		if got := c.status(t, city, ids[key]); got != "gone" {
+			t.Fatalf("%s %s = %s after the reaper; Step 3 must reclaim a closed message wisp older than the purge age\n%s\n%s", key, ids[key], got, out, outcome)
+		}
+	}
+	if got := c.status(t, city, ids["unreadYoung"]); got != "closed" {
+		t.Fatalf("unreadYoung %s = %s after the reaper; a message closed inside the purge age must stay closed and addressable\n%s\n%s", ids["unreadYoung"], got, out, outcome)
 	}
 }

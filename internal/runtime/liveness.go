@@ -214,23 +214,46 @@ func observeBounded(ctx context.Context, timeout time.Duration, observe func() (
 	boundedCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	type observation struct {
-		liveness Liveness
-		err      error
-	}
 	results := make(chan observation, 1)
 	go func() {
 		liveness, err := observe()
 		results <- observation{liveness: liveness, err: err}
 	}()
 
+	return awaitObservation(boundedCtx, results)
+}
+
+// observation is one provider answer on its way from the observing goroutine
+// to the caller.
+type observation struct {
+	liveness Liveness
+	err      error
+}
+
+// classifyObservation turns a provider answer into the tri-state result: an
+// error wrapping ErrRuntimeUnavailable is incomplete with the provider's own
+// Liveness preserved; any other answer is complete.
+func classifyObservation(obs observation) (Liveness, ObservationStatus, error) {
+	if obs.err != nil && errors.Is(obs.err, ErrRuntimeUnavailable) {
+		return obs.liveness, ObservationIncomplete, obs.err
+	}
+	return obs.liveness, ObservationComplete, obs.err
+}
+
+// awaitObservation waits for the provider's answer or for ctx to end. When
+// both are ready Go's select picks at random, so after ctx ends it reads
+// results once more without blocking: an answer that is already waiting is
+// honored, and only a missing one yields the context error.
+func awaitObservation(ctx context.Context, results <-chan observation) (Liveness, ObservationStatus, error) {
 	select {
 	case obs := <-results:
-		if obs.err != nil && errors.Is(obs.err, ErrRuntimeUnavailable) {
-			return obs.liveness, ObservationIncomplete, obs.err
+		return classifyObservation(obs)
+	case <-ctx.Done():
+		select {
+		case obs := <-results:
+			return classifyObservation(obs)
+		default:
+			return Liveness{}, ObservationIncomplete, ctx.Err()
 		}
-		return obs.liveness, ObservationComplete, obs.err
-	case <-boundedCtx.Done():
-		return Liveness{}, ObservationIncomplete, boundedCtx.Err()
 	}
 }
