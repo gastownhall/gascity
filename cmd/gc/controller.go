@@ -526,6 +526,10 @@ func handleReloadSocketCmd(conn net.Conn, payload string, ch chan reloadRequest)
 	writeJSONLine(conn, finalReply)
 }
 
+// convergeReplyTimeout bounds how long handleConvergeSocketCmd waits for the
+// event loop to reply to an enqueued convergence request. Tests override it.
+var convergeReplyTimeout = 60 * time.Second
+
 // handleConvergeSocketCmd parses a convergence JSON request, enqueues it
 // to the event loop, and writes the reply back to the connection.
 func handleConvergeSocketCmd(conn net.Conn, payload string, ch chan convergenceRequest) {
@@ -535,6 +539,7 @@ func handleConvergeSocketCmd(conn net.Conn, payload string, ch chan convergenceR
 		return
 	}
 	req.replyCh = make(chan convergenceReply, 1)
+	req.canceled = &atomic.Bool{}
 	// Send to event loop with a timeout to prevent hanging if the loop is stuck.
 	select {
 	case ch <- req:
@@ -546,7 +551,12 @@ func handleConvergeSocketCmd(conn net.Conn, payload string, ch chan convergenceR
 	select {
 	case reply := <-req.replyCh:
 		writeJSONLine(conn, reply)
-	case <-time.After(60 * time.Second):
+	case <-time.After(convergeReplyTimeout):
+		// Mark the request abandoned so the event loop skips it instead of
+		// running it behind this caller's back once its tick ends — the
+		// enqueued copy shares this pointer, so the Store is visible to
+		// whichever goroutine dequeues it (gastownhall/gascity#8387).
+		req.canceled.Store(true)
 		writeJSONLine(conn, convergenceReply{Error: "controller did not respond in time"})
 	}
 }
@@ -911,19 +921,37 @@ func watchConfigTargets(targets []config.WatchTarget, debounceDelay time.Duratio
 	}
 }
 
+// ignoredConfigWatchDirs are directory names that never carry configuration
+// and are skipped at any depth, both when registering recursive watches
+// (configWatchRegistrar.addPath) and when classifying events.
+//
+// .gc and .beads are runtime state. .git, node_modules and __pycache__ are
+// the ecosystem trees every other pack-tree walk already skips
+// (config.isIgnoredPackRuntimePath, the cmd_lint walk): watching them
+// registers thousands of descriptors that carry no config, and — because a
+// watch event marks the config dirty — turns an ordinary commit, fetch or
+// dependency install inside a watched repo into a full config reload plus a
+// watcher restart. gastownhall/gascity#2954 removed node_modules from pack
+// content hashing (#3063); the watch walk kept descending into it.
+var ignoredConfigWatchDirs = map[string]struct{}{
+	".gc":          {},
+	".beads":       {},
+	".git":         {},
+	"node_modules": {},
+	"__pycache__":  {},
+}
+
 func shouldIgnoreConfigWatchEvent(path string) bool {
 	clean := filepath.Clean(path)
 	if clean == "" || clean == "." {
 		return false
 	}
-	sepGC := string(filepath.Separator) + ".gc"
-	sepBeads := string(filepath.Separator) + ".beads"
-	return clean == ".gc" ||
-		clean == ".beads" ||
-		strings.HasSuffix(clean, sepGC) ||
-		strings.HasSuffix(clean, sepBeads) ||
-		strings.Contains(clean, sepGC+string(filepath.Separator)) ||
-		strings.Contains(clean, sepBeads+string(filepath.Separator))
+	for _, part := range strings.Split(filepath.ToSlash(clean), "/") {
+		if _, ok := ignoredConfigWatchDirs[part]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // reloadResult holds the result of a config reload attempt.
