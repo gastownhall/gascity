@@ -29,6 +29,11 @@ const (
 	promptQueryFederationTemplateStartName = "watcher"
 )
 
+// promptQuerySetupTimeout bounds each lifecycle command (gc init, gc rig add)
+// of setUpPromptQueryFederationCity: the product's own wait budget plus margin
+// for process start and teardown.
+const promptQuerySetupTimeout = config.DefaultStartReadyTimeout + 2*time.Minute
+
 // setUpPromptQueryFederationCity creates a real-dolt city with one rig and a
 // schema-2 (city-scoped) watcher agent whose prompt template prints the
 // WorkQuery and AssignedInProgressQuery placeholders between sentinels.
@@ -41,7 +46,7 @@ func setUpPromptQueryFederationCity(t *testing.T) (cityDir, rigDir, qualifiedNam
 	registerIntegrationDoltSQLServerCleanup(t, cityDir)
 
 	out, err := retryOnDoltDirtyTableMigrationRace(func() (string, error) {
-		return runGCDoltWithEnv(env, "", "init",
+		return runCommand("", env, promptQuerySetupTimeout, gcBinary, "init",
 			"--skip-provider-readiness",
 			"--providers", "codex",
 			"--default-provider", "codex",
@@ -64,7 +69,7 @@ func setUpPromptQueryFederationCity(t *testing.T) (cityDir, rigDir, qualifiedNam
 		t.Fatalf("creating rig dir: %v", err)
 	}
 	out, err = retryOnDoltDirtyTableMigrationRace(func() (string, error) {
-		return gcDolt(cityDir, "rig", "add", rigDir)
+		return gcDoltWithTimeout(cityDir, promptQuerySetupTimeout, "rig", "add", rigDir)
 	})
 	if err != nil {
 		t.Fatalf("gc rig add failed: %v\noutput: %s", err, out)
