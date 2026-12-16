@@ -78,16 +78,11 @@ var parityLegacyOnly = []parityLegacyRow{
 		Disposition: legacyOnlyOpen, Owner: "ga-48o9dqp",
 	},
 	{
-		ID: "PAR-PINS", Legacy: []string{"newWarmClaimTriggerResolver"},
-		Witness:     []string{"newWarmClaimTriggerResolver"},
-		V2Status:    "v2 pool launch does not resolve trigger-bead opt_* pins from a rig store",
-		Disposition: legacyOnlyOpen, Owner: "ga-ampl0ro",
-	},
-	{
 		ID: "PAR-WARMNUDGE", Legacy: []string{"deliverWarmBindClaimNudge"},
 		Witness:     []string{"deliverWarmBindClaimNudge", "markWarmBindBinding"},
-		V2Status:    "v2 never delivers the warm-bind claim nudge, so a warm seat bound to a trigger bead is not told to claim it",
-		Disposition: legacyOnlyOpen, Owner: "ga-ampl0ro",
+		V2Status:    "v2 never delivers the warm-bind claim nudge; the work ladder nudges the same trigger after its 90s grace",
+		Disposition: legacyOnlyAccepted,
+		Reason:      "the v2 work ladder (on unless [daemon] work_ladder is off; OD7's policy) nudges a pool-managed seat's own open, unclaimed trigger bead with the agent's configured claim nudge, else the pool default, 90s after its lane first reads it, the same grace as legacy's claim backstop (idleClaimNudgeGrace), then at 3m backing off to a 60m cap; v2's already-running start is a no-op; with work_ladder off the lane runs legacy's backstops, whose first nudge has the same grace; residual: a warm seat bound to a trigger bead hears about it at the first ladder nudge (90s after the lane first reads the binding, plus up to one lane interval) instead of on the bind tick, and the join from the allocator's output for a freshly warm-bound slot to the lane is pinned only by lane tests (cmd/gc/work_ladder_lane_test.go), not by a v2 simulation",
 	},
 	{
 		ID: "PAR-WAKEREF", Legacy: []string{"emitSessionWakeRefused"},
@@ -120,7 +115,19 @@ var parityLegacyOnly = []parityLegacyRow{
 		Witness:     []string{"escalateWedgedDrainAckStopPending", "terminateDrainAckRuntimeByProcessTable", "queueDrainAckForcedTermination", "AsProcessTableScanner"},
 		V2Status:    "v2 only alerts through escalateStop (session.drain_stop_escalated at 30 minutes, then every 15) and never kills the runtime",
 		Disposition: legacyOnlyAccepted,
-		Reason:      "ga-zwddym6 builds no force path; residual: a drain-acked seat whose runtime survives its stop stays parked holding its pool slot name until an operator acts, the one accepted row that can strand a pool seat; the open question on CONTRACT section 12.2 item 1 stays with the operator or pm",
+		Reason:      "ga-zwddym6 builds no force path; residual: a drain-acked seat whose runtime survives its stop stays parked holding its pool slot name until an operator acts, one of two accepted rows that can strand a pool seat (PAR-DRAINREMIND is the other); the open question on CONTRACT section 12.2 item 1 stays with the operator or pm",
+	},
+	{
+		ID: "PAR-DRAINREMIND", Legacy: []string{"remindStopPendingDrain", "maybeRemindDrainingSession"},
+		Witness: []string{
+			"remindStopPendingDrain", "maybeRemindDrainingSession", "writeDrainReminderMarker",
+			"settleLastDrainReminder", "noteDrainReminderHold", "drainReminderNoticePurpose", "drainRemindersSpent",
+			"drainReminderCountKey", "drainReminderFailedKey", "drainReminderSettledKey",
+			"drainReminderAtKey", "drainReminderDrainKey", "drainReminderHoldKey",
+		},
+		V2Status:    "v2 reminds no agent of an outstanding stop: planner.escalateStop alerts the operator (session.drain_stop_escalated) and nothing is sent to the seat",
+		Disposition: legacyOnlyAccepted,
+		Reason:      "the reminder is informational and stops nothing, and v2's answer is D6's alert; residual: a pane whose environment did not survive a restart acks as nobody and is never asked to ack by its session id, so its drain stays outstanding until an operator acts, the same stranded pool seat exposure as PAR-FORCEKILL for a drain nobody acked, and it rides the open question on CONTRACT section 12.2 item 1 rather than opening a second one; a v2 force path must carry the reminder gate with it, because legacy escalates a drain nobody acked only after drainRemindersSpent, and this row trips when a v2 file names that function",
 	},
 }
 
@@ -486,7 +493,7 @@ var legacyEventCover = map[string]string{
 	"SessionWakeRefused":                    "ledger:PAR-WAKEREF",
 	"SessionPoolSlotRetiredAtDrainDeadline": "ledger:PAR-DRAINDL",
 	"ProviderHealthGateAlert":               "ledger:PAR-PROVHEALTH",
-	"SessionResetStalled":                   "ruling-pending:ga-a8dp0uk8: awaiting the per-item ruling on session.reset_stalled",
+	"SessionResetStalled":                   "accepted: CONTRACT v5 section 12.2 item 14 (owner ruling 2, 2026-10-06): the stall eviction is the v2 start recycle's (A12/S5, kept_owners SESS-085 to SESS-090); v2 never emits session.reset_stalled; parityAccepted entry §12.2#14 reset-stalled-not-emitted and its differential fixture pin it",
 }
 
 // eventEmission is what one file's literals say.

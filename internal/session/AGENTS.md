@@ -260,3 +260,5 @@ build otherwise:
   (`TestLegacyPassEventsHaveACounterpart`). The scan reads `events.Event`
   literals, not events whose Type travels through a variable, and classifies by
   file, so a helper shared with other callers is not reachability-analyzed.
+
+- **Label a site by who runs it.** `op` is a site reached from a loop that runs whatever `[daemon] session_reconciler` says: the CLI, the API, the worker boundary, the session Manager and the controller's maintenance phases. A helper that the legacy pass and the v2 pass each call from their own arm keeps its `legacy` site and gains a `v2` site on the function whose body builds the patch. A `cmd/gc` helper takes both labels, and for a `session`-package helper you label the v2 function that calls it. A v2 `Clears` site never counts as a v2 writer. `missingSites` checks only that a labelled function is declared in its file, so cite the call path in the pull request.

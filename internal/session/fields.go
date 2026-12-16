@@ -53,7 +53,8 @@ var classInPremise = map[FieldClass]bool{
 }
 
 // Mode is who runs a site. ModeOperator is the CLI, the API, the worker
-// boundary and the session Manager, which run under either controller.
+// boundary, the session Manager and the controller's maintenance phases
+// (beadReconcileMaintenancePhases), which run under either controller.
 type Mode uint8
 
 // The modes.
@@ -570,7 +571,7 @@ var registry = slices.Concat([]Field{
 	same(ClassAdvisory, false, sleepPolicy, "requested_sleep_after_idle", "effective_sleep_after_idle", "sleep_policy_source",
 		"sleep_capability", "sleep_policy_adjustment_reason", "config_wake_suppressed"),
 	same(ClassAdvisory, false, sites(legacy(srcReconciler, "mirrorStartupHealthEpisodeMetadata"), Site{Mode: ModeV2, File: "cmd/gc/reconcile_arms_metadata.go"}.pending("ga-73fsd2f", "the v2 mirror of the startup-health episode, with PAR-PROVHEALTH")), "startup_health_active_count", "startup_health_active_kind"),
-	same(ClassAdvisory, false, sites(legacy("cmd/gc/warm_bind_nudge.go", "markWarmBindBinding"), Site{Mode: ModeV2, File: "cmd/gc/reconcile_effect_launch.go"}.pending("ga-ampl0ro", "PAR-WARMNUDGE: v2 delivers the warm-bind claim nudge once per trigger bead")), "warm_bind_nudged_for_trigger"),
+	same(ClassAdvisory, false, sites(legacy("cmd/gc/warm_bind_nudge.go", "markWarmBindBinding")), "warm_bind_nudged_for_trigger"),
 	same(ClassAdvisory, false, sites(legacy("cmd/gc/warm_bind_nudge.go", "markWarmBindBinding"), legacy("cmd/gc/warm_bind_nudge.go", "withdrawWarmBindNotice")),
 		"warm_bind_notice_trigger"),
 	// The runtime lease (L1). Legacy writes it too, so no key is new.
