@@ -9,22 +9,38 @@ before changing your tools. Homebrew can upgrade Beads and Dolt alongside
 Gas City. Back up every store before running the upgrade.
 </Warning>
 
+## Homebrew (recommended)
+
+For a first install on macOS or Linux, [Homebrew](https://brew.sh) installs
+Gas City, Beads, Dolt, tmux, jq and flock together. If Oh My Zsh uses `gc`
+for `git commit`, run `unalias gc` first or [remove the alias permanently](/getting-started/troubleshooting#oh-my-zsh-git-plugin-hides-gc).
+
+```bash
+brew install gascity
+gc version
+bd version
+dolt version
+```
+
+With Git, Python 3 and a signed-in coding CLI (Claude Code, Codex or Gemini),
+you're ready to [run a three-agent team](/getting-started/quickstart).
+
 ## Which method should I use?
 
-| Method | Choose it for | Dependencies |
-|---|---|---|
-| [Homebrew](#homebrew-recommended) | A first install on macOS or Linux | Installs Beads, Dolt, tmux, jq and flock |
-| [Direct download](#direct-download) | A specific release, CI or a container | Install separately |
-| [Source build](#build-from-source) | Contributing or trying unreleased changes | Install separately |
+- Use [Homebrew](#homebrew-recommended) for the current release.
+- [Download a release](#direct-download) to pin a version or install in a container.
+- [Build from source](#build-from-source) to contribute or try unreleased changes.
 
 ## Prerequisites
 
-To run the [Quickstart](/getting-started/quickstart), install and sign in to
-a coding agent CLI such as Claude Code, Codex or Gemini. Check that its
-command (`claude`, `codex` or `gemini`) and `python3` are on your `PATH`.
-The Quickstart agents use Python 3 to claim their tasks.
+For the [Quickstart](/getting-started/quickstart), install and sign in to
+one coding CLI. Choose [Claude Code](https://code.claude.com/docs/en/quickstart)
+(`claude`), [Codex](https://developers.openai.com/codex/cli/) (`codex`) or
+[Gemini CLI](https://geminicli.com/docs/get-started/installation/) (`gemini`).
+Run its command in your terminal to check that you can start a session.
+Agents also need `python3` on your `PATH` to claim tasks.
 
-For a new city, use Beads (`bd`) 1.4.x and a final Dolt 2.6.0 or newer.
+For a new city, use Beads (`bd`) 1.4.x and a stable Dolt release (2.6.0 or newer).
 For an existing city, match the tools to your Gas City build.
 
 | Gas City | Supported Beads | Minimum Dolt |
@@ -53,43 +69,6 @@ check the following tools too.
 For split storage, put the actual `bd` binary on `PATH`. Gas City verifies
 its commands and flags. A wrapper or version-manager shim can prevent that
 check. See [Single-store cities](/getting-started/troubleshooting#gc-init-created-a-single-store-city).
-
-## Homebrew (recommended)
-
-Gas City is in homebrew-core. No tap is needed.
-
-<Warning>
-If you use Oh My Zsh with the `git` plugin, `gc` may already be an alias for
-`git commit --verbose`. Run `command gc version` once to bypass the alias. For
-a persistent fix, add `unalias gc 2>/dev/null` or
-`zstyle ':omz:plugins:git' aliases no 'gc'` after Oh My Zsh loads in
-`~/.zshrc`, or put that line in a file such as
-`~/.oh-my-zsh/custom/gascity.zsh`.
-</Warning>
-
-```bash
-brew install gascity
-gc version
-bd version
-dolt version
-```
-
-### Upgrading via Homebrew
-
-Use the [upgrade guide](/getting-started/upgrading) to decide whether to
-pin Beads or schedule a migration. Even `brew upgrade gascity` can change
-the database tools.
-
-### Uninstalling via Homebrew
-
-The supervisor is shared. Uninstall it only when you're done with all the
-cities it manages. Stop each city first.
-
-```bash
-gc stop ~/my-city
-gc supervisor uninstall
-brew uninstall gascity
-```
 
 ## Direct download
 
@@ -204,21 +183,23 @@ To change Gas City itself (tests, lint, docs preview), follow
 
 ## Verify your installation
 
-Regardless of install method, confirm everything is working:
+Run `gc version`, `bd version` and `dolt version`. Compare the results
+with the [version table](#prerequisites), then
+[run your first team](/getting-started/quickstart).
+
+## Upgrading via Homebrew
+
+Even `brew upgrade gascity` can update Beads and Dolt. Follow the
+[upgrade guide](/getting-started/upgrading) to back up your stores and
+decide whether to pin Beads or migrate.
+
+## Uninstalling via Homebrew
+
+One supervisor serves all your cities. Stop each city first. Uninstall the
+supervisor only when you're done with all of them.
 
 ```bash
-gc version          # prints the installed version
+gc stop ~/my-city
+gc supervisor uninstall
+brew uninstall gascity
 ```
-
-If that runs `git commit` instead of Gas City, your shell has a `gc` alias.
-Use `command gc version` for this check and see
-[Troubleshooting](/getting-started/troubleshooting#oh-my-zsh-git-plugin-hides-gc)
-for the permanent fix.
-
-Next, follow the [Quickstart](/getting-started/quickstart) to create your
-first city and send work through a formula.
-
-Gas City ships a JSONL archive that snapshots every bead database for
-disaster recovery. By default it runs in local-only mode and keeps commits
-on this host. To enable off-box backup, see
-[JSONL archive push failures](/getting-started/troubleshooting#jsonl-archive-push-failures).
