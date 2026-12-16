@@ -151,8 +151,8 @@ Violating any fails the build. Details live in the linked files.
 - **Agent config field sync.** A new `config.Agent` field is wired in every
   copy and merge site (`TestAgentFieldSync` and siblings;
   `internal/config/AGENTS.md`).
-- **Legacy session-pass parity.** Every legacy session-pass step names its
-  v2 counterpart (`internal/session/AGENTS.md`).
+- **Session-pass parity.** Each legacy step names its v2 twin
+  (`internal/session/AGENTS.md`).
 
 **Session-first (completed `dd90ac0a` on Mar 8 2026).** The former Agent
 Protocol primitive was removed; responsibilities moved to
