@@ -1626,8 +1626,6 @@ esac
 	}
 }
 
-// A script that reports why a bead was closed (bd's close_reason field) has
-// that reason read onto the bead (gastownhall/gascity#2663).
 // TestListWithHasMetadataKeyDoesNotForwardLimitBeforeClientFilter pins that a
 // HasMetadataKey query keeps its Limit off the script argv: the key filter runs
 // Go-side after the script returns, so a script-side --limit would cut rows
@@ -1713,6 +1711,8 @@ esac
 	}
 }
 
+// A script that reports why a bead was closed (bd's close_reason field) has
+// that reason read onto the bead (gastownhall/gascity#2663).
 func TestGetReadsCloseReason(t *testing.T) {
 	dir := t.TempDir()
 	script := writeScript(t, dir, `
