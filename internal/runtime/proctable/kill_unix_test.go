@@ -274,3 +274,79 @@ func TestKillByPIDIdentityRefusesRecycledPID(t *testing.T) {
 		}
 	})
 }
+
+// Kills: a confirmation that reads only the group LEADER. A runtime's root leads
+// its process group, and the group signal reaches every member, but a member can
+// outlive the leader: the leader exits on SIGTERM and is reaped while another
+// member is still inside its own SIGTERM handler. KillByPIDIdentity must not
+// report the runtime dead while an original member of that group is still
+// runnable.
+//
+// The leader and the member are built explicitly in one process group (no
+// `sh -c` wrapper deciding who leads). The member answers SIGTERM only after a
+// delay of several poll ticks, so the leader is confirmed dead first.
+func TestKillByPIDIdentityWaitsForOriginalGroupMembers(t *testing.T) {
+	leader := exec.Command("sleep", "60")
+	leader.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := leader.Start(); err != nil {
+		t.Fatalf("start group leader: %v", err)
+	}
+	leaderPID := leader.Process.Pid
+	leaderReaped := make(chan struct{})
+	go func() {
+		_ = leader.Wait()
+		close(leaderReaped)
+	}()
+	t.Cleanup(func() {
+		_ = leader.Process.Kill()
+		<-leaderReaped
+	})
+
+	member := exec.Command("sh", "-c",
+		`trap 'sleep 0.3; exit 0' TERM; echo ready; while :; do sleep 60 & wait $!; done`)
+	member.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: leaderPID}
+	ready, err := member.StdoutPipe()
+	if err != nil {
+		t.Fatalf("member stdout: %v", err)
+	}
+	if err := member.Start(); err != nil {
+		t.Fatalf("start group member: %v", err)
+	}
+	memberPID := member.Process.Pid
+	memberReaped := make(chan struct{})
+	reaping := false
+	t.Cleanup(func() {
+		_ = syscall.Kill(memberPID, syscall.SIGKILL)
+		if !reaping {
+			_ = member.Wait()
+			return
+		}
+		<-memberReaped
+	})
+	// The member prints its readiness line only after its SIGTERM trap is
+	// installed: signaling earlier would just kill it.
+	var line string
+	if _, err := fmt.Fscanln(ready, &line); err != nil || line != "ready" {
+		t.Fatalf("member readiness line = %q, %v", line, err)
+	}
+	reaping = true
+	go func() {
+		_ = member.Wait()
+		close(memberReaped)
+	}()
+
+	if pgid, err := syscall.Getpgid(memberPID); err != nil || pgid != leaderPID {
+		t.Fatalf("member pgid = %d, %v; want leader's group %d", pgid, err, leaderPID)
+	}
+	identity, err := ProcessIdentity(leaderPID)
+	if err != nil {
+		t.Fatalf("ProcessIdentity(leader): %v", err)
+	}
+
+	if err := KillByPIDIdentity(leaderPID, identity); err != nil {
+		t.Fatalf("KillByPIDIdentity(leader) = %v, want nil", err)
+	}
+	if pidutil.Alive(memberPID) {
+		t.Fatalf("KillByPIDIdentity returned nil while group member %d of the killed group was still runnable", memberPID)
+	}
+}
