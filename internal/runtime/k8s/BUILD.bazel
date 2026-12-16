@@ -47,6 +47,7 @@ go_test(
         "beads_script_test.go",
         "controller_script_test.go",
         "exec_provider_test.go",
+        "fake_exec_test.go",
         "hostenv_credentials_test.go",
         "hostenv_test.go",
         "informer_test.go",
