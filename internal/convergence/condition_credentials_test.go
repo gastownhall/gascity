@@ -88,3 +88,43 @@ func TestConditionEnvOmitsMissingBeadsCredentialsFile(t *testing.T) {
 		t.Fatalf("BEADS_CREDENTIALS_FILE = %q, want absent when no credentials file exists", got)
 	}
 }
+
+// An http store (`bd connect`) authenticates through bd's http credential
+// ladder. A gate runs with HOME=<city>, so every rung the operator configured
+// must cross the sandbox explicitly: the static token and the token command as
+// set, the credentials file as the resolved path above, and the CA bundle.
+func TestConditionEnvCarriesHTTPCredentialLadder(t *testing.T) {
+	want := writeFakeUserCredentials(t)
+	t.Setenv("BEADS_CREDENTIALS_FILE", "")
+	t.Setenv("BEADS_HTTP_TOKEN", "127.0.0.1:29391=s3cr3t")
+	t.Setenv("BEADS_HTTP_TOKEN_COMMAND", "127.0.0.1:29391=/opt/beads/token-helper")
+	t.Setenv("BEADS_HTTP_CA_FILE", "127.0.0.1=/etc/ssl/beads-ca.pem")
+
+	lookup := environLookup(t, ConditionEnv{BeadID: "bead-1", CityPath: "/city"})
+	for key, value := range map[string]string{
+		"BEADS_HTTP_TOKEN":         "127.0.0.1:29391=s3cr3t",
+		"BEADS_HTTP_TOKEN_COMMAND": "127.0.0.1:29391=/opt/beads/token-helper",
+		"BEADS_HTTP_CA_FILE":       "127.0.0.1=/etc/ssl/beads-ca.pem",
+		"BEADS_CREDENTIALS_FILE":   want,
+		"HOME":                     "/city",
+	} {
+		if got := lookup[key]; got != value {
+			t.Fatalf("%s = %q, want %q", key, got, value)
+		}
+	}
+}
+
+// Nothing is synthesized: rungs the operator did not set stay absent.
+func TestConditionEnvOmitsUnsetHTTPCredentialLadder(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("BEADS_CREDENTIALS_FILE", "")
+	for _, key := range []string{"BEADS_HTTP_TOKEN", "BEADS_HTTP_TOKEN_COMMAND", "BEADS_HTTP_CA_FILE"} {
+		t.Setenv(key, "")
+	}
+	lookup := environLookup(t, ConditionEnv{BeadID: "bead-1", CityPath: "/city"})
+	for _, key := range []string{"BEADS_HTTP_TOKEN", "BEADS_HTTP_TOKEN_COMMAND", "BEADS_HTTP_CA_FILE", "BEADS_CREDENTIALS_FILE"} {
+		if got, ok := lookup[key]; ok {
+			t.Fatalf("%s = %q, want absent when the operator set none", key, got)
+		}
+	}
+}
