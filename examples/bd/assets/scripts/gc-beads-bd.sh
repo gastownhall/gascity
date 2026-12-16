@@ -86,6 +86,13 @@
 
 set -e
 
+# bd's migrate consent never reaches this script's bd calls (PHASE3 P3-03b):
+# either variable, inherited from an operator's shell, would let any bd open
+# here migrate an existing database one-way for every client of it. The one
+# `bd migrate schema` below (finish_bd_schema_migrations) needs neither: the
+# verb is its own consent, given only for a database this init bootstraps.
+unset BD_ALLOW_MIGRATE BD_ALLOW_REMOTE_MIGRATE
+
 # --- Configuration ---
 
 # DOLT_PORT is set after derived paths are resolved (see allocate_port below).
@@ -2216,11 +2223,191 @@ graceful_stop_owned_pid() {
     wait_dolt_data_lock_free
 }
 
+# managed_dolt_user_private_gid prints the gid of the user-private group of
+# uid $1, read from the passwd database $2 and the group database $3: the
+# user's primary group, named after the user, whose only member is the user (no
+# other uid has it as its primary group, and no group entry for it lists anyone
+# else). It prints nothing when there is none, or when either file holds an
+# entry it cannot vouch for (a NIS +/- line, a malformed line). Twin of gc's
+# parseUserPrivateGroup; keep the two in step.
+managed_dolt_user_private_gid() {
+    awk -F: -v uid="$1" '
+        /^[ \t\r]*$/ || /^#/ { next }
+        /^[+-]/ { bad = 1; next }
+        FILENAME == ARGV[1] {
+            if (NF < 4 || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/) { bad = 1; next }
+            if ($3 + 0 == uid + 0 && !have_user) { have_user = 1; name = $1; gid = $4 + 0 }
+            accounts++; account_uid[accounts] = $3 + 0; account_gid[accounts] = $4 + 0
+            next
+        }
+        {
+            if (NF < 3 || $3 !~ /^[0-9]+$/) { bad = 1; next }
+            groups++; group_name[groups] = $1; group_gid[groups] = $3 + 0; group_members[groups] = $4
+        }
+        END {
+            if (bad || !have_user) exit
+            for (i = 1; i <= accounts; i++)
+                if (account_gid[i] == gid && account_uid[i] != uid + 0) exit
+            for (i = 1; i <= groups; i++) {
+                if (group_gid[i] != gid) continue
+                if (group_name[i] != name) exit
+                n = split(group_members[i], members, ",")
+                for (j = 1; j <= n; j++)
+                    if (members[j] != "" && members[j] != name) exit
+                found = 1
+            }
+            if (found) print gid
+        }' "$2" "$3"
+}
+
+# managed_dolt_dir_stat prints "<mode> <uid> <gid>" for directory $1: its mode
+# string, owner and group as ls -ldn shows them. It fails when ls fails or
+# prints anything else.
+managed_dolt_dir_stat() {
+    LC_ALL=C ls -ldn -- "$1" 2>/dev/null | awk '
+        NR == 1 && $1 ~ /^.[-r][-w][-xsS][-r][-w][-xsS][-r][-w][-xtT]/ && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+            print $1, $3, $4; shown = 1
+        }
+        END { exit !shown }'
+}
+
+# managed_dolt_mode_private succeeds when mode string $1 (ls -l form) lets no
+# user but the owner enter the directory: no search permission for other, and
+# none for group unless $2 is non-empty (the group permission counts as the
+# owner's own).
+managed_dolt_mode_private() {
+    case $1 in
+        ?????????[xt]*) return 1 ;;
+    esac
+    case $1 in
+        ??????[xs]*) [ -n "$2" ] ;;
+        *) return 0 ;;
+    esac
+}
+
+# managed_dolt_mode_loose succeeds when mode string $1 (ls -l form) lets another
+# user replace the directory's entries: no sticky bit, and writable by other,
+# or by group unless $2 is non-empty (the group permission counts as the
+# owner's own).
+managed_dolt_mode_loose() {
+    case $1 in
+        ?????????[tT]*) return 1 ;;
+    esac
+    case $1 in
+        ????????w*) return 0 ;;
+        ?????w*) [ -z "$2" ] ;;
+        *) return 1 ;;
+    esac
+}
+
+# managed_dolt_dir_access_acl reports whether directory $1, not following a
+# final symlink, carries a POSIX access ACL (Linux's system.posix_acl_access),
+# read with getfattr from the attr package. It prints "none" only when getfattr
+# reports no such attribute, "present" when it reads one, and otherwise
+# "unknown: " and why it cannot tell: getfattr is missing, the filesystem does
+# not support POSIX ACLs, or getfattr fails another way. Twin of gc's
+# fileHasAccessACL.
+managed_dolt_dir_access_acl() {
+    local out
+    if out=$(LC_ALL=C getfattr -h -n system.posix_acl_access -- "$1" 2>&1); then
+        echo present
+        return 0
+    fi
+    case $out in
+        *': system.posix_acl_access: No such attribute') echo none ;;
+        *) printf 'unknown: %s\n' "${out:-getfattr failed without a message}" ;;
+    esac
+}
+
+# verify_managed_dolt_secure_file_ancestors dies when an ancestor of directory
+# $1 (absolute, symlinks resolved) lets another user replace the subtree that
+# holds it: one writable by others without the sticky bit. It walks from / down
+# and stops, accepted, at the first ancestor private to the current user (one it
+# owns that no other user can enter). Group permission counts as the user's own
+# on the user's directories in its user-private group that carry no POSIX
+# access ACL, so the 0775 directories and 0750 home of a user-private-group
+# layout pass. Under an ACL the group permission bits are the ACL mask, the
+# most that any user or group the ACL names may get. Only getfattr's "no such
+# attribute" shows that a directory has no ACL (managed_dolt_dir_access_acl):
+# where getfattr is missing or cannot read the ACL, as on a filesystem without
+# POSIX ACL support, group permission does not count, as in gc. A "+" that
+# ls -l prints after the mode bits, its mark for an ACL, denies the exception
+# before getfattr runs. GNU ls also prints it for a directory whose only ACL is
+# a default ACL, which grants nothing on the directory itself: this walk denies
+# such a directory the group exception that gc's grants, so it is stricter
+# there, never looser. Twin of gc's verifyManagedDoltSecureFileAncestors; keep
+# the two in step.
+verify_managed_dolt_secure_file_ancestors() {
+    local dir uid private_gid path rest stat mode owner group user_group group_note acl
+    dir=$1
+    uid=$(id -u) || die "failed to read the current uid"
+    private_gid=$(managed_dolt_user_private_gid "$uid" /etc/passwd /etc/group 2>/dev/null) || private_gid=
+    path=/
+    rest=${dir#/}
+    while :; do
+        stat=$(managed_dolt_dir_stat "$path") || die "failed to inspect secure_file_priv ancestor $path"
+        mode=${stat%% *}
+        stat=${stat#* }
+        owner=${stat%% *}
+        group=${stat#* }
+        user_group=
+        group_note=
+        if [ "$owner" = "$uid" ]; then
+            if [ -z "$private_gid" ] || [ "$group" != "$private_gid" ]; then
+                group_note="; its group (gid $group) is not your user-private group${private_gid:+ (gid $private_gid)}"
+            else
+                case $mode in
+                    ??????????+*) acl=present ;;
+                    *) acl=$(managed_dolt_dir_access_acl "$path") ;;
+                esac
+                case $acl in
+                    none) user_group=1 ;;
+                    present) group_note="; its group (gid $group) is your user-private group, but it carries a POSIX ACL, which can give other users that group permission" ;;
+                    *) group_note="; its group (gid $group) is your user-private group, but gc-beads-bd could not check it for a POSIX ACL: ${acl#"unknown: "}" ;;
+                esac
+            fi
+        fi
+        if [ "$owner" = "$uid" ] && managed_dolt_mode_private "$mode" "$user_group"; then
+            return 0
+        fi
+        if managed_dolt_mode_loose "$mode" "$user_group"; then
+            case $mode in
+                ????????w*) group_note= ;;
+            esac
+            die "refusing secure_file_priv directory $dir: ancestor $path is writable by group or other without the sticky bit (mode $mode)$group_note; remove that write permission (chmod go-w $path) or make a directory above it private to you (chmod 700)"
+        fi
+        case $rest in
+            */*) ;;
+            *) return 0 ;;
+        esac
+        path=${path%/}/${rest%%/*}
+        rest=${rest#*/}
+    done
+}
+
+# prepare_managed_dolt_private_dir creates directory $1 (mode 0700) unless it
+# exists, and dies unless it is a real directory, not a symlink, owned by the
+# current user; a looser mode is tightened to 0700. Twin of gc's
+# prepareManagedDoltPrivateDir.
+prepare_managed_dolt_private_dir() {
+    if [ -L "$1" ]; then
+        die "refusing secure_file_priv directory $1: it is a symlink"
+    fi
+    if [ ! -e "$1" ]; then
+        mkdir -m 700 "$1" || die "failed to create secure_file_priv directory $1"
+    fi
+    if [ -L "$1" ] || [ ! -d "$1" ]; then
+        die "refusing secure_file_priv directory $1: not a directory"
+    fi
+    [ -O "$1" ] || die "refusing secure_file_priv directory $1: not owned by the current user"
+    chmod 700 "$1" || die "failed to restrict secure_file_priv directory $1 to 0700"
+}
+
 # write_config_yaml generates a managed dolt-config.yaml with timeouts and GC settings.
 # Overwritten on each server start. Without read/write timeouts, CLOSE_WAIT connections
 # accumulate and the server enters unrecoverable read-only mode.
 write_config_yaml() {
-    local archive_level auto_gc_enabled auto_gc_sysvar gc_bin raw_wait_timeout wait_timeout_line max_connections read_timeout_millis write_timeout_millis
+    local archive_level auto_gc_enabled auto_gc_sysvar gc_bin raw_wait_timeout wait_timeout_line max_connections read_timeout_millis write_timeout_millis secure_file_root secure_file_dir data_dir_resolved secure_file_priv_yaml
     # Surface the resolved managed-server bind. Since the default flipped from
     # 0.0.0.0 to loopback, an operator who relied on the old wildcard bind would
     # otherwise see a bare connection-refused; this line names the bind host and
@@ -2299,6 +2486,29 @@ write_config_yaml() {
             fi
             ;;
     esac
+    # Fallback twin of gc's prepareManagedDoltSecureFileDir: confine SQL file
+    # access (LOAD_FILE, LOAD DATA INFILE, SELECT ... INTO OUTFILE/DUMPFILE)
+    # to dolt-sql-files/files beside the config, failing closed unless both
+    # are real 0700 directories owned by this user and no ancestor lets
+    # another user replace them. secure_file_priv names the child, not
+    # dolt-sql-files itself, because Dolt matches OUTFILE/DUMPFILE/INFILE
+    # paths by string prefix: every path with the child's prefix stays inside
+    # the private parent.
+    secure_file_root="$(cd "$(dirname "$CONFIG_FILE")" && pwd -P)/dolt-sql-files" ||
+        die "failed to resolve secure_file_priv directory for $CONFIG_FILE"
+    data_dir_resolved=$DATA_DIR
+    if [ -d "$DATA_DIR" ]; then
+        data_dir_resolved=$(cd "$DATA_DIR" && pwd -P) || die "failed to resolve Dolt data_dir $DATA_DIR"
+    fi
+    case "$secure_file_root/" in
+        "${data_dir_resolved%/}"/*) die "refusing secure_file_priv directory $secure_file_root: it is inside the Dolt data_dir $DATA_DIR" ;;
+    esac
+    prepare_managed_dolt_private_dir "$secure_file_root"
+    verify_managed_dolt_secure_file_ancestors "$secure_file_root"
+    secure_file_dir=$secure_file_root/files
+    prepare_managed_dolt_private_dir "$secure_file_dir"
+    # YAML double-quoted scalar, with $ doubled for Dolt's ${VAR} interpolation.
+    secure_file_priv_yaml=$(printf '%s' "$secure_file_dir" | sed -e 's/[\\"]/\\&/g' -e 's/\$/$$/g')
     local tmp
     tmp=$(mktemp "$CONFIG_FILE.tmp.XXXXXX")
     cat > "$tmp" <<YAML
@@ -2349,6 +2559,7 @@ system_variables:
   dolt_stats_gc_enabled: "OFF"
   dolt_stats_memory_only: "ON"
   dolt_stats_paused: "ON"
+  secure_file_priv: "$secure_file_priv_yaml"
 $wait_timeout_line
 YAML
     mv "$tmp" "$CONFIG_FILE"
@@ -2681,7 +2892,7 @@ launch_dolt_sql_server_detached() {
 }
 
 load_start_managed_from_gc() {
-    local gc_bin host output key value status parsed=false
+    local gc_bin host output key value status parsed=false err_file
     host=$(connect_host)
     gc_bin=$(resolve_gc_helper_bin)
     GC_START_MANAGED_USED="false"
@@ -2689,10 +2900,19 @@ load_start_managed_from_gc() {
     GC_START_PID=""
     GC_START_PORT="$DOLT_PORT"
     GC_START_ADDRESS_IN_USE="false"
+    GC_START_HELPER_ERROR=""
     [ -n "$gc_bin" ] || return 1
     GC_START_MANAGED_USED="true"
-    output=$("$gc_bin" dolt-state start-managed --city "$GC_CITY_PATH" --host "$DOLT_HOST" --port "$DOLT_PORT" --user "$DOLT_USER" --log-level "$DOLT_LOGLEVEL" --timeout-ms 30000 9>&- </dev/null 2>/dev/null)
+    # The helper's stderr carries its reason for a failed start, such as a
+    # refusal that comes before the server log is opened; the caller's error
+    # repeats it. Stdout stays the report parsed below.
+    err_file=$(mktemp "${TMPDIR:-/tmp}/gc-dolt-start-managed.XXXXXX") || err_file=/dev/null
+    output=$("$gc_bin" dolt-state start-managed --city "$GC_CITY_PATH" --host "$DOLT_HOST" --port "$DOLT_PORT" --user "$DOLT_USER" --log-level "$DOLT_LOGLEVEL" --timeout-ms 30000 9>&- </dev/null 2>"$err_file")
     status=$?
+    if [ "$err_file" != /dev/null ]; then
+        GC_START_HELPER_ERROR=$(cat "$err_file" 2>/dev/null || true)
+        rm -f "$err_file"
+    fi
     while IFS="$(printf '	')" read -r key value; do
         case "$key" in
             ready)
@@ -2833,7 +3053,7 @@ EOF
 }
 
 load_recover_managed_from_gc() {
-    local gc_bin output key value status parsed=false
+    local gc_bin output key value status parsed=false err_file
     gc_bin=$(resolve_gc_helper_bin)
     GC_RECOVER_MANAGED_USED="false"
     GC_RECOVER_DIAGNOSED_READ_ONLY="false"
@@ -2844,10 +3064,18 @@ load_recover_managed_from_gc() {
     GC_RECOVER_PORT="$DOLT_PORT"
     GC_RECOVER_HEALTHY="false"
     GC_RECOVER_RESTARTED="false"
+    GC_RECOVER_HELPER_ERROR=""
     [ -n "$gc_bin" ] || return 1
     GC_RECOVER_MANAGED_USED="true"
-    output=$("$gc_bin" dolt-state recover-managed --city "$GC_CITY_PATH" --host "$DOLT_HOST" --port "$DOLT_PORT" --user "$DOLT_USER" --log-level "$DOLT_LOGLEVEL" --timeout-ms 30000 </dev/null 2>/dev/null)
+    # As in load_start_managed_from_gc: the helper's stderr is the reason the
+    # caller reports for a failed recovery.
+    err_file=$(mktemp "${TMPDIR:-/tmp}/gc-dolt-recover-managed.XXXXXX") || err_file=/dev/null
+    output=$("$gc_bin" dolt-state recover-managed --city "$GC_CITY_PATH" --host "$DOLT_HOST" --port "$DOLT_PORT" --user "$DOLT_USER" --log-level "$DOLT_LOGLEVEL" --timeout-ms 30000 </dev/null 2>"$err_file")
     status=$?
+    if [ "$err_file" != /dev/null ]; then
+        GC_RECOVER_HELPER_ERROR=$(cat "$err_file" 2>/dev/null || true)
+        rm -f "$err_file"
+    fi
     while IFS="$(printf '	')" read -r key value; do
         case "$key" in
             diagnosed_read_only)
@@ -3888,7 +4116,7 @@ op_start() {
             DOLT_PORT="$GC_START_PORT"
             rm -f "$PID_FILE"
             save_state 0 false
-            die "dolt server could not start via gc helper (check $LOG_FILE)"
+            die "dolt server could not start via gc helper (check $LOG_FILE)${GC_START_HELPER_ERROR:+: $GC_START_HELPER_ERROR}"
         fi
         break
     done
@@ -5205,7 +5433,7 @@ op_recover() {
             echo "detected read-only dolt server — restarting" >&2
         fi
         DOLT_PORT="$GC_RECOVER_PORT"
-        die "dolt recovery via gc helper failed"
+        die "dolt recovery via gc helper failed${GC_RECOVER_HELPER_ERROR:+: $GC_RECOVER_HELPER_ERROR}"
     fi
 
     # Diagnose: check for read-only before stopping.
