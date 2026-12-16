@@ -51,6 +51,25 @@ ingress checks. Test-only preparation is not a green implementation or a
 shipping artifact. Preserve actual RED commit/branch/bundle evidence locally;
 normal failing-test commit/publication policy still applies.
 
+RED execution is limited to the focused `//internal/runtime/k8s:k8s_test`
+target with filter `^TestDoltNetworkPolicy$`, sharding disabled and named
+verbose output, through the normal `isolated-test-run.sh --rbe` path with
+`--config=remote-exec --noremote_local_fallback --config=ci`. Verify actual
+remote execution. No full local `make check` or `//...` preflight belongs to
+this RED phase. A remote/source/toolchain/admission refusal stops and returns
+the exact evidence to PM; it cannot count as an assertion failure or authorize
+local fallback, a repin or a policy change.
+
+Mayor execution ruling `gcg-34111489` voids the validator's interrupted full
+local run across the December 16 host freeze. It provides neither RED, GREEN
+nor baseline evidence. Its owner must confirm the old driver/actions ended
+before a fresh run and preserve the logs as VOID. Broader package, nogo,
+`make check`, mutation, review and deploy checks below remain required for
+GREEN and later stages, using the normal remote path. A future full local
+run additionally requires at least 45 GiB available on `/` and unexhausted
+swap under that ruling, plus every stricter ordinary admission/floor; this
+plan grants no present local-run permission or host/cgroup change.
+
 After real RED, validator returns this same open bead and its exact local
 RED commit/branch/bundle evidence to PM with `needs-pm`, removing `needs-tests`,
 using a normal raw `gc sling gascity/pm` with `--no-formula --nudge`, verified
