@@ -58,6 +58,14 @@
 #     evidence-only, until G3 (bazel-nightly.yml; off every push since
 #     rbe-ci-cost-latency-study.md recommendation 5: evidence-only, so its
 #     wall time on every push bought nothing);
+#   - acceptance-realtime and integration-packages-realtime run the
+#     timer-bound tests at their real timers (test/acceptance/BUILD.bazel
+#     REALTIME_TESTS, test/conversationlane/BUILD.bazel REALTIME_TWINS): on
+#     the nightly schedule, on every dispatch (RC Gate included, which asks
+#     for no fresh results) and on fresh runs, in every mode, and gate;
+#     never on a pull request, merge group or push, and never path-gated.
+#     A red one on the nightly opens (or comments on) the realtime-nightly
+#     issue (the realtime-alert job);
 #   - fork and Dependabot PRs ask rbe-west's mint (mode fork-ro/fork-rw);
 #     closed, refused or unreachable, the run takes mode cache: lanes execute
 #     on the runner with lookups in the anonymous read-only cache. A lane
@@ -337,16 +345,11 @@ jobs:
           # runs this step with) keeps the backslash of an escaped brace in a
           # ${var/pat/rep} replacement.
           fresh=""
-          realtime=""
           if [ "$FRESH" = "true" ]; then
             fresh=" --config=fresh"
-            # Plus the timer-bound acceptance tests at their real timers
-            # (test/acceptance/BUILD.bazel REALTIME_TESTS): PR and push runs
-            # shorten their quiescence window and idle timeout.
-            realtime=" //test/acceptance:acceptance_realtime_tests"
           fi
           unit='{"lane":"unit","cmd":"test --config=ci --keep_going //...'"$fresh"'"}'
-          acceptance='{"lane":"acceptance","cmd":"test --config=ci --config=acceptance --keep_going //test/acceptance:acceptance_test //test/acceptance:acceptance_solo_tests'"$realtime$fresh"'"}'
+          acceptance='{"lane":"acceptance","cmd":"test --config=ci --config=acceptance --keep_going //test/acceptance:acceptance_test //test/acceptance:acceptance_solo_tests'"$fresh"'"}'
           # Evidence-only until G3: agent-flow tests depend on ambient
           # agent-template resolution (product-side fix, D13).
           integration='{"lane":"integration","cmd":"test --config=ci --config=integration --keep_going //test/integration:integration_test'"$fresh"'","evidence-only":true}'
@@ -368,6 +371,13 @@ jobs:
           # testdata/split_strict_baseline.tsv does not list, and its TESTS
           # check a test failing that split_strict_known_failures.list does not.
           splitstrict='{"lane":"split-strict","cmd":"test --config=ci --keep_going //cmd/gc:gc_split_strict_test //internal/api:api_split_strict_test'"$fresh"'"}'
+          # Gating. The timer-bound tests at their real timers: the acceptance
+          # rows PR and push runs shorten (test/acceptance/BUILD.bazel
+          # REALTIME_TESTS), and the twins of the conversation-lane targets
+          # that wait out the controller's lane lease
+          # (test/conversationlane/BUILD.bazel REALTIME_TWINS).
+          acceptancert='{"lane":"acceptance-realtime","cmd":"test --config=ci --config=acceptance --keep_going //test/acceptance:acceptance_realtime_tests'"$fresh"'"}'
+          packagesrt='{"lane":"integration-packages-realtime","cmd":"test --config=ci --config=integration-packages --keep_going //test/conversationlane:conversationlane_realtime_tests'"$fresh"'"}'
           # Every mode tests: the gate (the required check) fails a run that
           # started no lane. Acceptance and integration-packages run on the
           # fork pool too (mode fork-ro, instance oss-fork, loopback only):
@@ -383,6 +393,23 @@ jobs:
           # gate it in a merge queue instead of moving it back onto push
           # (follow-up, not built here).
           case "$EVENT" in workflow_dispatch|schedule) lanes+=",$integration" ;; esac
+          # The real-timer lanes: the nightly schedule, every dispatch (RC
+          # Gate's included: it asks for no fresh results, and a release
+          # candidate must still run the real timers) and every fresh run, in
+          # every mode. Never fresh alone: fresh-on-drift (bazel-nightly.yml)
+          # would make that weekly. Never a pull request, merge group or push
+          # (those never ask for fresh results; a pull request or merge group
+          # is refused it here regardless, so a fork run still mints at most 4
+          # rbe-fork certificates), and no path-gating
+          # (scripts/bazel_multilane_test.go
+          # TestBazelRealtimeLanesStartOnScheduleDispatchOrFresh).
+          realtime=false
+          case "$EVENT" in
+            workflow_dispatch|schedule) realtime=true ;;
+            pull_request|merge_group) ;;
+            *) if [ "$FRESH" = "true" ]; then realtime=true; fi ;;
+          esac
+          if [ "$realtime" = true ]; then lanes+=",$acceptancert,$packagesrt"; fi
           # Nightly (schedule), dispatches, pull requests that touch the
           # storage paths, and merge groups whose entry does (the Split-strict
           # paths step judges both the same way: ga-splitstrict-mergegroup-
@@ -598,7 +625,7 @@ jobs:
       # Where this lane executes here instead, install them, or those tests
       # would skip ("tmux not installed") rather than run.
       - name: Host tools for locally run integration tests
-        if: (matrix.lane == 'integration-packages' || matrix.lane == 'integration-smoke') && (needs.rbe.outputs.mode == 'cache' || needs.rbe.outputs.mode == 'local' || steps.bazel-fallback.outcome == 'success')
+        if: (matrix.lane == 'integration-packages' || matrix.lane == 'integration-packages-realtime' || matrix.lane == 'integration-smoke') && (needs.rbe.outputs.mode == 'cache' || needs.rbe.outputs.mode == 'local' || steps.bazel-fallback.outcome == 'success')
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq tmux lsof openssh-client
@@ -1132,6 +1159,80 @@ jobs:
             gh issue create -R "$GITHUB_REPOSITORY" --label split-strict-nightly --title "$title" --body "$body"
           fi
 
+  # A red nightly realtime lane (acceptance-realtime,
+  # integration-packages-realtime: the timer-bound tests at their real
+  # timers, which no pull request, merge group or push runs) opens (or
+  # comments on) the open realtime-nightly issue, with the commits since the
+  # last green nightly, so a bug only a real window shows reaches the issue
+  # list as well as the nightly run's status. Schedule only: a dispatch is
+  # someone already looking (RC Gate fails on the lanes itself), and a merge
+  # group never runs these lanes. It matches the legs by their job names,
+  # which end "bazel / <lane>" bare and under bazel-nightly.yml's call alike
+  # (scripts/ci_merge_queue_test.go TestRealtimeAlertMatchesTheRealtimeLanes);
+  # the Lanes step starts both lanes on every scheduled run, in every mode,
+  # so one missing from the lane list is red too.
+  realtime-alert:
+    name: bazel / realtime alert
+    needs: [rbe, lane]
+    if: ${{ !cancelled() && github.event_name == 'schedule' && needs.rbe.result == 'success' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      actions: read # this run's jobs, for the realtime lanes' conclusions; the last green nightly
+      issues: write # the realtime-nightly alert issue
+    steps:
+      - name: Alert (realtime-nightly issue)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SERVER_URL: ${{ github.server_url }}
+          HEAD_SHA: ${{ github.sha }}
+          LANES: ${{ needs.rbe.outputs.lanes }}
+        run: |
+          set -euo pipefail
+          red=""
+          for lane in acceptance-realtime integration-packages-realtime; do
+            if jq -e --arg lane "$lane" 'any(.[]; .lane == $lane)' <<<"$LANES" >/dev/null; then
+              conclusion=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" \
+                --jq ".jobs[] | select(.name | endswith(\"bazel / $lane\")) | .conclusion" | head -n1)
+              [ -n "$conclusion" ] || conclusion="missing (the lane did not report)"
+            else
+              conclusion="not started (the Lanes step left it out of a scheduled run)"
+            fi
+            echo "$lane lane: $conclusion" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$conclusion" != success ]; then
+              red+="- $lane: $conclusion"$'\n'
+            fi
+          done
+          [ -n "$red" ] || exit 0
+          # The commits since the last green nightly (best effort).
+          since="no earlier green nightly found"
+          prev=$(gh run list -R "$GITHUB_REPOSITORY" --workflow bazel-nightly.yml --branch main --event schedule \
+            --status success --limit 1 --json headSha --jq '.[0].headSha // empty' 2>/dev/null || true)
+          if [[ "$prev" =~ ^[0-9a-f]{40}$ ]]; then
+            since="$SERVER_URL/$GITHUB_REPOSITORY/compare/$prev...$HEAD_SHA"
+          fi
+          title="realtime: a nightly real-timer lane is red on main"
+          body="The nightly real-timer lanes run the timer-bound tests at their real timers: //test/acceptance:acceptance_realtime_tests (acceptance-realtime) and //test/conversationlane:conversationlane_realtime_tests (integration-packages-realtime). No pull request, merge group or push runs them, so a pull request's green checks say nothing about them. Red on $RUN_URL:
+
+          $red
+          Changes since the last green nightly: $since
+
+          Open the run's red lane and its test logs (artifact bazel-<lane>-testlogs). Reproduce with bazel test --config=ci --config=acceptance //test/acceptance:acceptance_realtime_tests or bazel test --config=ci --config=integration-packages //test/conversationlane:conversationlane_realtime_tests, or on a branch with gh workflow run bazel.yml --ref <branch> (a dispatch runs both lanes). A failure here and not in the same test's pull-request target is a bug only the real timers show (TESTING.md, Real-timer lanes). While it stays red, every dispatch of bazel.yml, RC Gate's included, fails on it."
+          gh label create realtime-nightly -R "$GITHUB_REPOSITORY" --color B60205 \
+            --description "A nightly real-timer lane is red on main" 2>/dev/null || true
+          n=$(gh issue list -R "$GITHUB_REPOSITORY" --label realtime-nightly --state open --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then
+            gh issue comment "$n" -R "$GITHUB_REPOSITORY" --body "Again on $RUN_URL:
+
+          $red
+          Changes since the last green nightly: $since"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --label realtime-nightly --title "$title" --body "$body"
+          fi
+
   # Nightly check of the remote repo contents cache (ga-vnycm2.26, design
   # R1/R2). A cached repository tree is trusted by every reader, and nothing
   # on the reader checks it against what its rule produces. So, from
@@ -1230,8 +1331,9 @@ jobs:
   # (scripts/bazel-bep-summary.go, internal/testpolicy/bepsummary), one phase
   # per lane: cached (local / remote / disk) vs executed (remote / local)
   # test targets, failures, flakes and action-level runner counts. A lane
-  # this run did not start, or one that wrote no BEP file, shows as "no BEP
-  # file". Reporting only: not in the gate's needs, and a parse failure marks
+  # this run did not start (on a pull request: integration, the realtime
+  # lanes, and split-strict unless the change touches its paths), or one that
+  # wrote no BEP file, shows as "no BEP file". Reporting only: not in the gate's needs, and a parse failure marks
   # the report step, never the job.
   bep-summary:
     name: bazel / test cache report
@@ -1277,7 +1379,9 @@ jobs:
             integration-packages="$dir/bazel-bep-integration-packages-$ATTEMPT/bazel-bep.json" \
             integration-smoke="$dir/bazel-bep-integration-smoke-$ATTEMPT/bazel-bep.json" \
             integration="$dir/bazel-bep-integration-$ATTEMPT/bazel-bep.json" \
-            split-strict="$dir/bazel-bep-split-strict-$ATTEMPT/bazel-bep.json" >> "$GITHUB_STEP_SUMMARY"
+            split-strict="$dir/bazel-bep-split-strict-$ATTEMPT/bazel-bep.json" \
+            acceptance-realtime="$dir/bazel-bep-acceptance-realtime-$ATTEMPT/bazel-bep.json" \
+            integration-packages-realtime="$dir/bazel-bep-integration-packages-realtime-$ATTEMPT/bazel-bep.json" >> "$GITHUB_STEP_SUMMARY"
       # rbe-ci-cost-latency-study.md recommendation 4: keeps #7241's
       # acceptance re-shard gain and would have caught a slowest-shard
       # straggler like beads' server-Dolt storage tier (4.3-4.5 min behind
@@ -1295,6 +1399,8 @@ jobs:
             "$dir/bazel-bep-integration-smoke-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-integration-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-split-strict-${{ github.run_attempt }}/bazel-bep.json" \
+            "$dir/bazel-bep-acceptance-realtime-${{ github.run_attempt }}/bazel-bep.json" \
+            "$dir/bazel-bep-integration-packages-realtime-${{ github.run_attempt }}/bazel-bep.json" \
             --allow-missing >> "$GITHUB_STEP_SUMMARY"
       - name: Upload bazel test cache report
         if: always()
