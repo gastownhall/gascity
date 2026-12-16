@@ -280,6 +280,12 @@ func scopeStoreIsExternallyBound(cityPath, scopeRoot string) (bool, error) {
 	if err != nil || completeBinding {
 		return completeBinding, err
 	}
+	// An http workspace (`bd connect`) is served by a remote bd serve. Only the
+	// scope's own metadata binds it: bd resolves the target from the sidecar
+	// beside that file, so an http city is never inherited by a rig.
+	if scopeSelectsHTTPBackend(scopeRoot) {
+		return true, nil
+	}
 	if samePath(cityPath, scopeRoot) || scopeOverridesCityBackend(cityPath, scopeRoot) {
 		return false, nil
 	}
@@ -1025,6 +1031,12 @@ func configSelectsHostedBeadsCredentialProvider(cfg *config.City) bool {
 // (true, err) on a known backend that failed to project; caller MUST
 // surface this error rather than retrying.
 func applyCanonicalScopeBackendEnv(env map[string]string, cityPath, scopeRoot string) (bool, error) {
+	// An http scope (`bd connect`) carries no config.yaml for the resolver to
+	// find authoritative; its own metadata is the whole binding.
+	if scopeSelectsHTTPBackend(scopeRoot) {
+		applyHTTPBackendEnv(env)
+		return true, nil
+	}
 	resolved, err := contract.ResolveScopeConfigState(fsys.OSFS{}, cityPath, scopeRoot, "")
 	if err != nil {
 		return false, err
@@ -1109,6 +1121,14 @@ func unprojectableBackendError(backend, scopeRoot string) error {
 // environment. Returns (false, nil) when the city names a backend the caller's
 // Dolt path handles.
 func applyCityStorageBindingEnv(env map[string]string, cityPath string) (bool, error) {
+	// An http city (`bd connect`) has no config.yaml for the resolver below to
+	// find authoritative; its own metadata is the whole binding. Checked before
+	// the opaque-binding arm, which would withhold the credential ladder bd
+	// needs for it.
+	if scopeSelectsHTTPBackend(cityPath) {
+		applyHTTPBackendEnv(env)
+		return true, nil
+	}
 	if completeBinding, err := applyCompleteNonDoltStorageBindingEnv(env, cityPath, cityPath); err != nil {
 		return true, err
 	} else if completeBinding {
