@@ -821,6 +821,21 @@ func suppressStartupPromptForAgent(cfgAgent *config.Agent) bool {
 }
 
 func sessionBackendEnvWithError(cityPath, rigRoot string, rigs []config.Rig) (map[string]string, error) {
+	env, err := sessionScopeBackendEnvWithError(cityPath, rigRoot, rigs)
+	// A session whose own scope is not http can still reach an http scope of
+	// the same city (a city agent working an http rig's beads through gc bd or
+	// gc hook). The gc it runs re-projects from its own environment, so carry
+	// the operator's http credential inputs whenever the city has one. An
+	// http scope's own arm has already projected them.
+	if env != nil && cityHasHTTPScope(cityPath, rigs) {
+		projectHTTPBackendCredentialEnv(env)
+	}
+	return env, err
+}
+
+// sessionScopeBackendEnvWithError builds the backend env for the session's own
+// bead scope (the city when rigRoot is empty).
+func sessionScopeBackendEnvWithError(cityPath, rigRoot string, rigs []config.Rig) (map[string]string, error) {
 	env := map[string]string{
 		// Suppress bd's built-in Dolt auto-start. The gc controller manages
 		// the server; bd's CLI auto-start launches rogue servers from the

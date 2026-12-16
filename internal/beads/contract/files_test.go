@@ -1587,7 +1587,7 @@ func TestLoadMetadataStateRejectFixtures(t *testing.T) {
 		{
 			name:            "E2 unknown backend",
 			fixture:         "reject_unknown_backend.json",
-			wantErrContains: `unsupported backend "postgress" (supported: dolt, doltlite)`,
+			wantErrContains: `unsupported backend "postgress" (supported: dolt, doltlite, http)`,
 		},
 	}
 	for _, tc := range cases {

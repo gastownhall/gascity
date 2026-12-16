@@ -15,6 +15,16 @@ import "strings"
 // this constant honest against the pinned module.
 const MigrateDoltModeJournalFile = "dolt-mode-migration.json"
 
+// HTTPBackend is the metadata backend `bd connect` writes for a workspace
+// attached to a remote bd serve (a Beads Cloud project). On this release line
+// gc serves it only through the bd CLI.
+const HTTPBackend BackendName = "http"
+
+// IsHTTPBackend reports whether backend names a bd-served http workspace.
+func IsHTTPBackend(backend string) bool {
+	return strings.EqualFold(strings.TrimSpace(backend), string(HTTPBackend))
+}
+
 // IsDoltBackend reports whether backend uses Gas City's Dolt contract.
 func IsDoltBackend(backend string) bool {
 	backend = strings.ToLower(strings.TrimSpace(backend))

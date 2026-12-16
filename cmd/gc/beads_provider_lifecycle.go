@@ -231,7 +231,9 @@ func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer)
 		if err != nil {
 			return err
 		}
-		skipLocalDolt = skipLocalDolt || completeBinding
+		// An http city (`bd connect`) is served by a remote bd serve: there is
+		// no local Dolt to start, publish or adopt.
+		skipLocalDolt = skipLocalDolt || completeBinding || scopeSelectsHTTPBackend(cityPath)
 	}
 	switch {
 	case skipLocalDolt:
@@ -715,6 +717,11 @@ func providerOwnedScopeCustomTypesEnv(cityPath, dir string) (map[string]string, 
 	}
 	env["BEADS_DIR"] = filepath.Join(dir, ".beads")
 	applyExportSuppressionEnv(env)
+	if scopeSelectsHTTPBackend(dir) {
+		// The city projection does not describe a scope bd serves over http
+		// (a rig can be http under a Dolt city): project the scope's own.
+		applyHTTPBackendEnv(env)
+	}
 	return env, nil
 }
 
@@ -910,6 +917,13 @@ func initAndHookDir(cityPath, dir, prefix string) error {
 	if skipsManagedDolt, err := scopeSkipsManagedDoltForInit(cityPath, dir); err != nil {
 		return err
 	} else if skipsManagedDolt {
+		if scopeSelectsHTTPBackend(dir) {
+			// A hosted project validates issue types server-side and starts with
+			// none of gc's: register them through bd, as provider-owned scopes
+			// do, or convoy and molecule creation answer 400. Best-effort; the
+			// failure names `gc doctor --fix`.
+			registerProviderOwnedScopeCustomTypes(cityPath, dir)
+		}
 		if err := installBeadHooks(dir, cityPath); err != nil {
 			return fmt.Errorf("install hooks at %s: %w", dir, err)
 		}
@@ -964,6 +978,12 @@ func scopeSkipsManagedDoltForInit(cityPath, dir string) (bool, error) {
 	if completeBinding, err := scopeHasCompleteStorageBinding(path); err != nil {
 		return false, err
 	} else if completeBinding {
+		return true, nil
+	}
+	// An http workspace is bd's, bound by `bd connect`. `bd init` in it would
+	// silently disconnect it, and canonicalizing its metadata or config.yaml
+	// would re-home it onto a local Dolt store.
+	if scopeSelectsHTTPBackend(dir) {
 		return true, nil
 	}
 	if !cityUsesBdStoreContract(cityPath) {
@@ -1658,7 +1678,7 @@ func ensureBeadsProvider(cityPath string) error {
 	if cityUsesBdStoreContract(cityPath) {
 		if completeBinding, err := scopeHasCompleteStorageBinding(scopeMetadataJSONPath(cityPath)); err != nil {
 			return err
-		} else if completeBinding {
+		} else if completeBinding || scopeSelectsHTTPBackend(cityPath) {
 			return nil
 		}
 	}
@@ -2229,7 +2249,7 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 	if cityUsesBdStoreContract(cityPath) {
 		if completeBinding, err := scopeHasCompleteStorageBinding(scopeMetadataJSONPath(cityPath)); err != nil {
 			return err
-		} else if completeBinding {
+		} else if completeBinding || scopeSelectsHTTPBackend(cityPath) {
 			return nil
 		}
 	}
@@ -3020,7 +3040,8 @@ func syncConfiguredDoltPortFiles(cityPath string, cityDolt config.DoltConfig, ci
 		if err != nil {
 			return fmt.Errorf("classifying city backend: %w", err)
 		}
-		cityHasCompleteStorageBinding = completeBinding
+		// An http city carries no Dolt config.yaml or port mirror of gc's.
+		cityHasCompleteStorageBinding = completeBinding || scopeSelectsHTTPBackend(cityPath)
 	}
 	anyRigUsesBd := false
 	for _, rig := range rigs {
@@ -3090,7 +3111,7 @@ func syncConfiguredDoltPortFiles(cityPath string, cityDolt config.DoltConfig, ci
 		if err != nil {
 			return err
 		}
-		if rigHasCompleteStorageBinding {
+		if rigHasCompleteStorageBinding || scopeSelectsHTTPBackend(rig.Path) {
 			continue
 		}
 		rigState, err := syncDesiredRigDoltConfigState(cityPath, rig, cityState)

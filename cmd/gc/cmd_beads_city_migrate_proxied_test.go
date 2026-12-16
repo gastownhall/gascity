@@ -261,6 +261,68 @@ func TestMigrateProxiedRefusesTypedScopes(t *testing.T) {
 	}
 }
 
+// The metadata loader admits http (`bd connect`) on this line, so it no longer
+// stands between an http scope and the migratable arm. The classifier must
+// refuse it before any write: there is no data dir to `dolt init` and no binding
+// for bd to flip, and a workspace converted with `bd connect --force` still
+// carries the dolt_mode it had, which reads as migratable or already migrated.
+func TestMigrateProxiedRefusesHTTPScopes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		meta map[string]any
+	}{
+		{name: "bd connect", meta: map[string]any{"database": "beads.db", "backend": "http"}},
+		{name: "converted server scope", meta: map[string]any{"database": "dolt", "backend": "http", "dolt_mode": "server", "dolt_database": "hq"}},
+		{name: "converted proxied scope", meta: map[string]any{"database": "dolt", "backend": "http", "dolt_mode": "proxied-server", "dolt_database": "hq"}},
+	} {
+		for _, dryRun := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/dry-run=%v", tc.name, dryRun), func(t *testing.T) {
+				city, _ := newLegacyManagedCityFixture(t)
+				writeScopeMetadataRaw(t, city, tc.meta)
+				stubMigrateProxiedBd(t, func(_, scopeRoot string, args ...string) ([]byte, error) {
+					t.Fatalf("an http scope must not reach bd: %s %v", scopeRoot, args)
+					return nil, nil
+				})
+				runDoltInitDataDir = func(dataDir string) ([]byte, error) {
+					t.Fatalf("dolt init ran inside an http scope: %s", dataDir)
+					return nil, nil
+				}
+				before := map[string][]byte{}
+				for _, name := range []string{"metadata.json", "config.yaml"} {
+					data, err := os.ReadFile(filepath.Join(city, ".beads", name))
+					if err != nil {
+						t.Fatal(err)
+					}
+					before[name] = data
+				}
+
+				var stdout, stderr bytes.Buffer
+				if code := doBeadsCityMigrateProxied(city, migrateProxiedOptions{JSON: true, DryRun: dryRun}, &stdout, &stderr); code != 1 {
+					t.Fatalf("doBeadsCityMigrateProxied() = %d, want 1\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
+				}
+				report := decodeMigrateProxiedReport(t, stdout.String())
+				if report.Failed != 1 || report.Scopes[0].Status != migrateProxiedStatusFailed ||
+					!strings.Contains(report.Scopes[0].Error, `backend "http"`) ||
+					!strings.Contains(report.Scopes[0].Error, contract.BackendNotOpenedGuarantee) {
+					t.Fatalf("report = %+v, want the city refused by backend name with the not-opened guarantee", report)
+				}
+				for name, want := range before {
+					got, err := os.ReadFile(filepath.Join(city, ".beads", name))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(got, want) {
+						t.Fatalf(".beads/%s rewritten for an http scope:\n got %s\nwant %s", name, got, want)
+					}
+				}
+				if _, err := os.Stat(filepath.Join(city, ".beads", "dolt", ".dolt")); !os.IsNotExist(err) {
+					t.Fatalf(".beads/dolt/.dolt created for an http scope (stat err = %v)", err)
+				}
+			})
+		}
+	}
+}
+
 func TestMigrateProxiedRefusesExternalEndpointScope(t *testing.T) {
 	city, _ := newLegacyManagedCityFixture(t)
 	if err := ensureCanonicalScopeConfig(fsys.OSFS{}, city, contract.ConfigState{

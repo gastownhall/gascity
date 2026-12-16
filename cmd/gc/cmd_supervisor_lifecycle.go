@@ -1436,6 +1436,14 @@ var supervisorServiceEnvKeys = map[string]bool{
 	"USER":                                     true,
 	"XDG_CONFIG_HOME":                          true,
 	"XDG_STATE_HOME":                           true,
+
+	// bd's http credential ladder for a `bd connect` (Beads Cloud) store, as
+	// the operator configured it (see httpBackendCredentialEnvKeys). The unit
+	// file is written 0600 (supervisorServiceFileMode).
+	"BEADS_CREDENTIALS_FILE":   true,
+	"BEADS_HTTP_CA_FILE":       true,
+	"BEADS_HTTP_TOKEN":         true,
+	"BEADS_HTTP_TOKEN_COMMAND": true,
 }
 
 var supervisorServiceFixedEnvKeys = map[string]bool{

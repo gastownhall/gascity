@@ -604,12 +604,17 @@ func classifyMigrateProxiedScope(cityPath string, scope migrateProxiedScope) (mi
 	// `database` instead (cmd/gc/cmd_bd_store_bridge.go). Asking only about
 	// `backend` let that shape reach the migratable arm, where an empty
 	// dolt_mode reads as the pre-dolt_mode legacy direct server.
-	//
-	// Anything that is neither is refused one frame earlier, by the metadata
-	// loader above: it admits dolt and doltlite and names the backend it
-	// rejected, so there is nothing left here for a third arm to catch.
 	if strings.EqualFold(backend, "doltlite") || strings.EqualFold(strings.TrimSpace(metadata.Database), "doltlite") {
 		return migrateProxiedClassification{}, fmt.Errorf("%s is a doltlite scope; the embedded engine has no server topology to migrate", scope.Label)
+	}
+	// The metadata loader above refuses only backends this build does not
+	// register, and it registers http (`bd connect`): bd serves that scope
+	// remotely, so there is no data dir to `dolt init`, no server binding for
+	// bd to flip and no config.yaml of gc's to rewrite. A converted workspace
+	// keeps its old dolt_mode, which would otherwise read as migratable or as
+	// already migrated, so refuse every non-Dolt backend here, before any write.
+	if !contract.IsDoltBackend(backend) {
+		return migrateProxiedClassification{}, fmt.Errorf("%s selects backend %q, which has no local Dolt server topology to migrate; %s", scope.Label, backend, contract.BackendNotOpenedGuarantee)
 	}
 	mode := strings.ToLower(strings.TrimSpace(metadata.DoltMode))
 	switch mode {
