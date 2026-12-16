@@ -431,6 +431,11 @@ var schemaScopeProxied = scopeUsesProxiedDoltMode
 // schemaMigrationScopeEligible reports whether scopeRoot holds a bd store gc
 // uses. A variable so tests can build scopes without a provider fixture.
 var schemaMigrationScopeEligible = func(cityPath, scopeRoot string) bool {
+	// An http scope (`bd connect`) has no local schema: the remote bd serve
+	// owns it, and no `bd migrate` may ever be suggested against it.
+	if scopeSelectsHTTPBackend(scopeRoot) {
+		return false
+	}
 	return scopeUsesManagedBdStoreContract(cityPath, scopeRoot) && scopeUsesBdStoreContract(scopeRoot)
 }
 

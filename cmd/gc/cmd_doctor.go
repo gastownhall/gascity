@@ -646,7 +646,7 @@ func doDoctor(opts doctorOpts, stdout, stderr io.Writer) int {
 		}
 	}
 	skipRigDoltChecks := gcDoltSkip()
-	skipCityDoltCheck := skipRigDoltChecks || (!scopeUsesManagedBdStoreContract(cityPath, cityPath) && !workspaceNeedsCityDoltCheck(cityPath, cfg))
+	skipCityDoltCheck := skipRigDoltChecks || scopeSelectsHTTPBackend(cityPath) || (!scopeUsesManagedBdStoreContract(cityPath, cityPath) && !workspaceNeedsCityDoltCheck(cityPath, cfg))
 	skipManagedDoltCheck := managedDoltOpsCheckSkip(cityPath, cfg, cfgErr)
 	// Resolve the rollout-gate snapshot for the doctor section from the on-disk
 	// config plus THIS doctor process's env (Resolve's default LookupEnv); a
