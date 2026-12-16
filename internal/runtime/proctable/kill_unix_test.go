@@ -5,6 +5,7 @@ package proctable
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"slices"
@@ -275,35 +276,33 @@ func TestKillByPIDIdentityRefusesRecycledPID(t *testing.T) {
 	})
 }
 
-// Kills: a confirmation that reads only the group LEADER. A runtime's root leads
-// its process group, and the group signal reaches every member, but a member can
-// outlive the leader: the leader exits on SIGTERM and is reaped while another
-// member is still inside its own SIGTERM handler. KillByPIDIdentity must not
-// report the runtime dead while an original member of that group is still
-// runnable.
-//
-// The leader and the member are built explicitly in one process group (no
-// `sh -c` wrapper deciding who leads). The member answers SIGTERM only after a
-// delay of several poll ticks, so the leader is confirmed dead first.
-func TestKillByPIDIdentityWaitsForOriginalGroupMembers(t *testing.T) {
+// startOriginalGroup builds the shape a runtime's group has once its leader
+// exits: an explicit leader (`sleep 60`, leading a process group of its own) and
+// one member (`sh -c memberScript`) joined to that group, with no `sh -c`
+// wrapper deciding who leads. It returns once the member has printed "ready",
+// which memberScript must do only after installing its SIGTERM disposition:
+// signaling earlier would just kill it. The harness reaps the leader, as the
+// Provider's monitor reaps a runtime's root, and leaderReaped closes when it
+// has; the member stays unreaped until cleanup, which kills the whole group.
+func startOriginalGroup(t *testing.T, memberScript string) (leaderPID, memberPID int, leaderReaped <-chan struct{}) {
+	t.Helper()
 	leader := exec.Command("sleep", "60")
 	leader.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := leader.Start(); err != nil {
 		t.Fatalf("start group leader: %v", err)
 	}
-	leaderPID := leader.Process.Pid
-	leaderReaped := make(chan struct{})
+	leaderPID = leader.Process.Pid
+	reaped := make(chan struct{})
 	go func() {
 		_ = leader.Wait()
-		close(leaderReaped)
+		close(reaped)
 	}()
 	t.Cleanup(func() {
 		_ = leader.Process.Kill()
-		<-leaderReaped
+		<-reaped
 	})
 
-	member := exec.Command("sh", "-c",
-		`trap 'sleep 0.3; exit 0' TERM; echo ready; while true; do sleep 60 & wait $!; done`)
+	member := exec.Command("sh", "-c", memberScript)
 	member.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: leaderPID}
 	ready, err := member.StdoutPipe()
 	if err != nil {
@@ -312,32 +311,37 @@ func TestKillByPIDIdentityWaitsForOriginalGroupMembers(t *testing.T) {
 	if err := member.Start(); err != nil {
 		t.Fatalf("start group member: %v", err)
 	}
-	memberPID := member.Process.Pid
-	memberReaped := make(chan struct{})
-	reaping := false
+	memberPID = member.Process.Pid
+	// The member is reaped only here, so even after it dies its zombie keeps the
+	// group number reserved: this group SIGKILL, which also takes the member's
+	// own children, cannot reach an unrelated group that reused the number.
 	t.Cleanup(func() {
-		_ = syscall.Kill(memberPID, syscall.SIGKILL)
-		if !reaping {
-			_ = member.Wait()
-			return
-		}
-		<-memberReaped
+		_ = syscall.Kill(-leaderPID, syscall.SIGKILL)
+		_ = member.Wait()
 	})
-	// The member prints its readiness line only after its SIGTERM trap is
-	// installed: signaling earlier would just kill it.
 	var line string
 	if _, err := fmt.Fscanln(ready, &line); err != nil || line != "ready" {
 		t.Fatalf("member readiness line = %q, %v", line, err)
 	}
-	reaping = true
-	go func() {
-		_ = member.Wait()
-		close(memberReaped)
-	}()
 
 	if pgid, err := syscall.Getpgid(memberPID); err != nil || pgid != leaderPID {
 		t.Fatalf("member pgid = %d, %v; want leader's group %d", pgid, err, leaderPID)
 	}
+	return leaderPID, memberPID, reaped
+}
+
+// Kills: a confirmation that reads only the group LEADER. A runtime's root leads
+// its process group, and the group signal reaches every member, but a member can
+// outlive the leader: the leader exits on SIGTERM and is reaped while another
+// member is still inside its own SIGTERM handler. KillByPIDIdentity must not
+// report the runtime dead while an original member of that group is still
+// runnable.
+//
+// The member answers SIGTERM only after a delay of several poll ticks, so the
+// leader is confirmed dead first.
+func TestKillByPIDIdentityWaitsForOriginalGroupMembers(t *testing.T) {
+	leaderPID, memberPID, _ := startOriginalGroup(t,
+		`trap 'sleep 0.3; exit 0' TERM; echo ready; while true; do sleep 60 & wait $!; done`)
 	identity, err := ProcessIdentity(leaderPID)
 	if err != nil {
 		t.Fatalf("ProcessIdentity(leader): %v", err)
@@ -348,5 +352,138 @@ func TestKillByPIDIdentityWaitsForOriginalGroupMembers(t *testing.T) {
 	}
 	if pidutil.Alive(memberPID) {
 		t.Fatalf("KillByPIDIdentity returned nil while group member %d of the killed group was still runnable", memberPID)
+	}
+}
+
+// Kills: escalation reaches a group member that ignores SIGTERM. The leader exits
+// on SIGTERM and is reaped, so a leader-only confirmation would report the
+// runtime dead at once; the member is not dead, so the kill must hold out for the
+// stop grace, send the group SIGKILL, and return nil only once the member is
+// gone. The grace is a value the test feeds the code under test; the member never
+// exits by itself, so nothing here depends on how long the kill takes.
+func TestKillByPIDEscalatesToTheGroupForAMemberThatIgnoresSIGTERM(t *testing.T) {
+	leaderPID, memberPID, _ := startOriginalGroup(t,
+		`trap '' TERM; echo ready; while true; do sleep 60 & wait $!; done`)
+	termLive, runLive := killLivenessFuncsForPID(leaderPID)
+	var sent []syscall.Signal
+	kill := func(pid int, sig syscall.Signal) error {
+		sent = append(sent, sig)
+		return syscall.Kill(pid, sig)
+	}
+
+	if err := killByPID(leaderPID, kill, termLive, runLive, 300*time.Millisecond, 10*time.Second); err != nil {
+		t.Fatalf("killByPID = %v, want nil once the group is SIGKILLed", err)
+	}
+	if want := []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL}; !slices.Equal(sent, want) {
+		t.Errorf("signals sent = %v, want %v: the member ignores SIGTERM, so the group SIGKILL must follow", sent, want)
+	}
+	if pidutil.Alive(memberPID) {
+		t.Errorf("killByPID returned nil while group member %d was still runnable", memberPID)
+	}
+}
+
+// Kills: an original member that survives SIGKILL is not confirmed dead, even
+// when the leader is long gone. The signals are swallowed so the member provably
+// survives both waves, and the first probe runs while the leader is live, as
+// KillByPID's does, so the group is captured before the leader is killed.
+func TestKillByPIDReportsAGroupMemberThatSurvivesSIGKILL(t *testing.T) {
+	leaderPID, memberPID, leaderReaped := startOriginalGroup(t,
+		`trap '' TERM; echo ready; while true; do sleep 60 & wait $!; done`)
+	termLive, runLive := killLivenessFuncsForPID(leaderPID)
+	if !termLive(leaderPID) {
+		t.Fatal("termLive(leader) = false while the leader is live")
+	}
+	if err := syscall.Kill(leaderPID, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill leader: %v", err)
+	}
+	<-leaderReaped
+
+	var sent []syscall.Signal
+	swallow := func(_ int, sig syscall.Signal) error {
+		sent = append(sent, sig)
+		return nil
+	}
+	err := killByPID(leaderPID, swallow, termLive, runLive, 50*time.Millisecond, 100*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "not confirmed dead") {
+		t.Fatalf("killByPID = %v, want a not-confirmed-dead error while member %d is runnable", err, memberPID)
+	}
+	if want := []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL}; !slices.Equal(sent, want) {
+		t.Errorf("signals sent = %v, want %v", sent, want)
+	}
+}
+
+// Kills: the facts that keep the group confirmation from waiting on, or aiming
+// the SIGKILL wave at, the wrong process. A captured member reads as live only
+// while it is the process that was captured (same start identity), is runnable,
+// and still has the leader's PID as its group. Once the leader is gone, the
+// leader's PID names a group only while a member is in it: a member that has
+// left the group, or whose PID now belongs to another process, must read as
+// gone, or the kill would keep waiting on it and then signal a group number it
+// no longer holds.
+func TestOriginalGroupMemberLiveIsBoundToIdentityAndGroup(t *testing.T) {
+	self := os.Getpid()
+	identity, err := ProcessIdentity(self)
+	if err != nil {
+		t.Fatalf("ProcessIdentity(self): %v", err)
+	}
+	group, err := syscall.Getpgid(self)
+	if err != nil {
+		t.Fatalf("Getpgid(self): %v", err)
+	}
+	// The test process stands in for the member: it is runnable and has a start
+	// identity and a group, with no child to start, signal or wait for.
+	for _, tc := range []struct {
+		name   string
+		leader int
+		member ProcessRecord
+		want   bool
+	}{
+		{name: "same process still in the leaders group", leader: group, member: ProcessRecord{PID: self, StartTime: identity}, want: true},
+		{name: "member left the leaders group", leader: group + 1, member: ProcessRecord{PID: self, StartTime: identity}},
+		{name: "pid now belongs to another process", leader: group, member: ProcessRecord{PID: self, StartTime: identity + "-recycled"}},
+		{name: "member is gone", leader: group, member: ProcessRecord{PID: math.MaxInt32, StartTime: identity}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &originalGroup{leader: tc.leader}
+			if got := g.memberLive(tc.member); got != tc.want {
+				t.Errorf("memberLive(%+v) with leader %d = %v, want %v", tc.member, tc.leader, got, tc.want)
+			}
+		})
+	}
+}
+
+// Kills: the group is asked only about its own leader, and answers from the
+// members captured while the leader was live. Another PID, a recycled one
+// included, is never answered from the group, and a group whose captured
+// members are all gone has nothing left to wait for.
+func TestOriginalGroupAnyLiveAnswersOnlyForTheLeader(t *testing.T) {
+	self := os.Getpid()
+	identity, err := ProcessIdentity(self)
+	if err != nil {
+		t.Fatalf("ProcessIdentity(self): %v", err)
+	}
+	group, err := syscall.Getpgid(self)
+	if err != nil {
+		t.Fatalf("Getpgid(self): %v", err)
+	}
+	live := ProcessRecord{PID: self, StartTime: identity}
+	gone := ProcessRecord{PID: math.MaxInt32, StartTime: identity}
+
+	// captured is set so the probe reads the members given here instead of
+	// taking a process-table snapshot of its own.
+	withLive := &originalGroup{leader: group, captured: true, members: []ProcessRecord{gone, live}}
+	if !withLive.anyLive(group) {
+		t.Error("anyLive(leader) = false while a captured member is still runnable in the group")
+	}
+	if withLive.anyLive(group + 1) {
+		t.Error("anyLive answered for a PID that is not the leader: a recycled PID would read as the target")
+	}
+	allGone := &originalGroup{leader: group, captured: true, members: []ProcessRecord{gone}}
+	if allGone.anyLive(group) {
+		t.Error("anyLive(leader) = true with every captured member gone")
+	}
+	noMembers := &originalGroup{leader: group, captured: true}
+	if noMembers.anyLive(group) {
+		t.Error("anyLive(leader) = true with no captured members: only the leader itself is confirmed then")
 	}
 }
