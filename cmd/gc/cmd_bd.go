@@ -842,6 +842,18 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// recorded, so bd's assignee check passes without --force.
 	cmd.Env = ownClaimCloseEnv(cmd.Env, bdArgs, guardBeads, os.Getenv)
 
+	// On an http scope (`bd connect`) the hosted gateway stamps every write's
+	// actor, so a session's claim, heartbeat and close of its own bead are
+	// served from the holder the row records, and bd's other server claims
+	// are refused (bd_hosted_session_verbs.go, D38). Every guard above has
+	// already run on bdArgs; a rewritten close only adds the force and the
+	// revision fence.
+	hosted := bdHostedSessionVerb(bdArgs, bdHostedSessionDepsForScope(target.ScopeRoot, bdPath, cmd.Env), stdout, stderr)
+	if hosted.served {
+		return hosted.code
+	}
+	cmd.Args = append([]string{cmd.Args[0]}, hosted.args...)
+
 	// bd refuses `show --watch` in proxied-server mode, the default transport
 	// for a new city, and bd cannot call back into gc. gc serves the watch
 	// itself there by polling plain `bd show` reads at bd's own interval. It
@@ -869,7 +881,7 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 			traceExit = -1
 		}
 	}
-	beads.TraceBDCall("go:gc-bd-passthrough", target.ScopeRoot, bdArgs, traceStart, traceExit, runErr)
+	beads.TraceBDCall("go:gc-bd-passthrough", target.ScopeRoot, cmd.Args[1:], traceStart, traceExit, runErr)
 
 	if runErr != nil {
 		if traceExit > 0 {

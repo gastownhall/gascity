@@ -21,6 +21,10 @@ import (
 //     (F-A/F-B/F-C run here, so a claim added here inherits the turn binding).
 //   - cmd_bd_by_id.go: the `gc bd update <id> --claim` verb an agent runs for
 //     itself, in its own turn.
+//   - bd_hosted_session_verbs.go: the same `gc bd update <id> --claim` verb on
+//     an http scope (`bd connect`), where the claim is the guarded assignment
+//     (D38) so the agent's session stays the holder; it claims only for the
+//     calling session, in its own turn.
 //   - cmd_agent_script.go: the deterministic non-LLM executor, which claims and
 //     then immediately executes the work in the same process — it has no turn to
 //     outlive, which is why the hook fences do not apply to it.
@@ -59,6 +63,7 @@ var claimCASAllowedFiles = map[string]bool{
 	"class_store_emit.go":       true,
 	"bead_policy_store.go":      true,
 	"hook_claim_bead_events.go": true,
+	"bd_hosted_session_verbs.go": true,
 }
 
 // claimCASMarkers are the two shapes a claim compare-and-swap takes in this
