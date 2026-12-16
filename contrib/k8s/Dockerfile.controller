@@ -10,30 +10,103 @@
 # The gc-agent image must be built first:
 #   docker build -f contrib/k8s/Dockerfile.agent -t gc-agent:latest .
 
+# kubectl release this image builds, with the pins that tie it to one source tree:
+# the SHA-256 of kubernetes-src.tar.gz and the commit the tag points at. The build
+# date is that commit's time, a constant, so the build is deterministic.
+ARG KUBECTL_VERSION=v1.38.0
+ARG KUBECTL_SOURCE_SHA256=82f1b8950c8847204fac4c523b61b984fc5bb564fd0cec2c58e7674587c5fd26
+ARG KUBECTL_GIT_COMMIT=bc998a1c03da86cbfa27d4904077a94ac827033f
+ARG KUBECTL_BUILD_DATE=2026-12-16T13:24:43Z
+# The one module forced forward in the kubectl build; it equals Dockerfile.base's
+# XNET_VERSION so the image carries a single x/net version.
+ARG XNET_VERSION=0.64.0
 # Local build-layer image produced by Dockerfile.agent, not a registry pull.
 ARG BASE=gc-agent:latest
+
+# kubectl is built here from the official kubernetes-src.tar.gz, not installed from
+# a release binary: no kubectl release links x/net v0.64.0 (GO-2026-7051 and
+# GO-2026-7052 are fixed there), so this stage builds the pinned release with that
+# one module raised and nothing else changed. It uses the same digest-pinned Go
+# image as the go-toolchain stage of Dockerfile.base. The binary is therefore
+# repo-built and NOT upstream-signed, and it stamps gitTreeState=archive so it
+# stays distinguishable from an upstream kubectl. The x/net override retires when a
+# stable kubectl release links x/net v0.64.0 or newer; the build fails while the
+# source's own x/net is not strictly lower than the override, so a stale override
+# cannot silently downgrade the tree.
+#
+# Supported API servers: kubectl 1.38 supports control planes 1.37-1.39 (one minor
+# either way). 1.39 applies once it ships; control planes older than 1.37 are not
+# supported.
+FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS kubectl-builder
+ARG KUBECTL_VERSION
+ARG KUBECTL_SOURCE_SHA256
+ARG KUBECTL_GIT_COMMIT
+ARG KUBECTL_BUILD_DATE
+ARG XNET_VERSION
+
+# GOTOOLCHAIN=local keeps the toolchain the image pins; GOWORK=off drops the source
+# tree's go.work. The checksum database stays enabled for every download.
+ENV GOTOOLCHAIN=local \
+    GOWORK=off \
+    CGO_ENABLED=0 \
+    GOOS=linux \
+    GOARCH=amd64
+
+RUN mkdir -p /src/kubernetes /out \
+    && curl -fsSL --retry 3 \
+       "https://dl.k8s.io/release/${KUBECTL_VERSION}/kubernetes-src.tar.gz" \
+       -o /tmp/kubernetes-src.tar.gz \
+    && echo "${KUBECTL_SOURCE_SHA256}  /tmp/kubernetes-src.tar.gz" | sha256sum --check --strict \
+    && tar -xzf /tmp/kubernetes-src.tar.gz -C /src/kubernetes \
+    && rm -f /tmp/kubernetes-src.tar.gz
+
+WORKDIR /src/kubernetes
+RUN grep -Fq "KUBE_GIT_COMMIT='${KUBECTL_GIT_COMMIT}'" hack/lib/version.sh \
+    && pristine="$(awk '$1 == "golang.org/x/net" && $2 ~ /^v/ { print $2; exit }' go.mod)" \
+    && test -n "${pristine}" \
+    && test "${pristine}" != "v${XNET_VERSION}" \
+    && test "$(printf '%s\n%s\n' "${pristine}" "v${XNET_VERSION}" | sort -V | head -n 1)" = "${pristine}" \
+    && go get "golang.org/x/net@v${XNET_VERSION}" \
+    && grep -Fqx "golang.org/x/net v0.64.0 h1:53ifrhEzp+ONK30skBCpjs0ucZyn/eIpWUhqQQjrFNM=" go.sum \
+    && grep -Fqx "golang.org/x/net v0.64.0/go.mod h1:gOcQcV4PHo2QhD63hJ2d6hB5KrznRWNqYXmFsfIVSWc=" go.sum \
+    && grep -Fqx "golang.org/x/crypto v0.60.0 h1:ZZMKc4TJTB73XU6H3cfAlI5bOWTnn47DUwAop52Vv/I=" go.sum \
+    && grep -Fqx "golang.org/x/crypto v0.60.0/go.mod h1:NhOHI5RBk/SM9yMD4GtHS6kNo+dnvAWYDXffMinM6+U=" go.sum
+
+RUN go build -mod=mod -trimpath \
+    -tags selinux,notest,kustomize_disable_go_plugin_support,grpcnotrace \
+    -ldflags "all=\
+ -X k8s.io/client-go/pkg/version.buildDate=${KUBECTL_BUILD_DATE} \
+ -X k8s.io/client-go/pkg/version.gitCommit=${KUBECTL_GIT_COMMIT} \
+ -X k8s.io/client-go/pkg/version.gitTreeState=archive \
+ -X k8s.io/client-go/pkg/version.gitVersion=${KUBECTL_VERSION} \
+ -X k8s.io/client-go/pkg/version.gitMajor=1 \
+ -X k8s.io/client-go/pkg/version.gitMinor=38 \
+ -X k8s.io/component-base/version.buildDate=${KUBECTL_BUILD_DATE} \
+ -X k8s.io/component-base/version.gitCommit=${KUBECTL_GIT_COMMIT} \
+ -X k8s.io/component-base/version.gitTreeState=archive \
+ -X k8s.io/component-base/version.gitVersion=${KUBECTL_VERSION} \
+ -X k8s.io/component-base/version.gitMajor=1 \
+ -X k8s.io/component-base/version.gitMinor=38 \
+ -s -w" \
+    -o /out/kubectl ./cmd/kubectl
+
+# The produced binary must embed what was asked for: the pinned toolchain, the forced
+# x/net and the kubectl main package, and it must report the pinned release and commit.
+RUN go version -m /out/kubectl | tr '\t' ' ' | grep -Fq "go1.27.5" \
+    && go version -m /out/kubectl | tr '\t' ' ' | grep -Fq "dep golang.org/x/net v${XNET_VERSION} " \
+    && go version -m /out/kubectl | tr '\t' ' ' | grep -Fq "path k8s.io/kubernetes/cmd/kubectl" \
+    && /out/kubectl version --client -o json | grep -Fq "\"gitVersion\": \"${KUBECTL_VERSION}\"" \
+    && /out/kubectl version --client -o json | grep -Fq "\"gitCommit\": \"${KUBECTL_GIT_COMMIT}\"" \
+    && /out/kubectl version --client -o json | grep -Fq "\"goVersion\": \"go1.27.5\""
+
 FROM ${BASE}
 
 # Controller installs to /usr/local/bin — need root.
 USER root
 
-# kubectl for agent attach and beads/events exec providers.
-# v1.37.2 is the newest stable release (Go 1.26.10, x/net v0.57.0, x/text v0.40.0).
-# The 1.37 line ships x/net >= 0.57.0, which CVE-2026-39821 needs; v1.37.2 is
-# pinned because it is the newest stable release and also ships Go 1.26.10.
-# v1.36.6 ships x/net v0.56.0 and fails the container scan on it.
-# No stable kubectl release is built with x/net >= 0.62.0 or x/text >= 0.41.0
-# yet, so the findings that need them keep waivers in .trivyignore.yaml.
-ARG KUBECTL_VERSION=v1.37.2
-RUN curl -fsSL \
-    "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
-    -o /tmp/kubectl \
-    && curl -fsSL \
-       "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256" \
-       -o /tmp/kubectl.sha256 \
-    && echo "$(cat /tmp/kubectl.sha256)  /tmp/kubectl" | sha256sum -c - \
-    && install -m 0755 /tmp/kubectl /usr/local/bin/kubectl \
-    && rm -f /tmp/kubectl /tmp/kubectl.sha256
+# kubectl for agent attach and beads/events exec providers, built by the
+# kubectl-builder stage above; only the binary is copied here.
+COPY --from=kubectl-builder --chown=root:root --chmod=0755 /out/kubectl /usr/local/bin/kubectl
 
 # K8s provider scripts (beads, events). Session provider is now native
 # (compiled into gc binary as GC_SESSION=k8s).
