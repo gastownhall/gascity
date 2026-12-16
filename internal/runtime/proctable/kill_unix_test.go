@@ -303,7 +303,7 @@ func TestKillByPIDIdentityWaitsForOriginalGroupMembers(t *testing.T) {
 	})
 
 	member := exec.Command("sh", "-c",
-		`trap 'sleep 0.3; exit 0' TERM; echo ready; while :; do sleep 60 & wait $!; done`)
+		`trap 'sleep 0.3; exit 0' TERM; echo ready; while true; do sleep 60 & wait $!; done`)
 	member.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: leaderPID}
 	ready, err := member.StdoutPipe()
 	if err != nil {
