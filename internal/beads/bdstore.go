@@ -491,6 +491,11 @@ type BdStore struct {
 	inlineDeps inlineDependencyProjection
 
 	localStrings *localSidecar // clone-local data; see Store.SetLocalString
+
+	// beadsDir is the BEADS_DIR the runner pins bd to, when the caller knows
+	// it (WithBdStoreBeadsDir). ClaimFor reads the backend from it, since the
+	// directory a claim runs in may hold no .beads of its own.
+	beadsDir string
 }
 
 const (
