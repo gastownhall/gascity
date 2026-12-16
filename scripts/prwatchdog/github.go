@@ -57,6 +57,18 @@ type checkRun struct {
 	StartedAt  string `json:"started_at"`
 }
 
+type checkSuitesResponse struct {
+	CheckSuites []checkSuite `json:"check_suites"`
+}
+
+type checkSuite struct {
+	Conclusion           string `json:"conclusion"`
+	LatestCheckRunsCount int    `json:"latest_check_runs_count"`
+	App                  struct {
+		Slug string `json:"slug"`
+	} `json:"app"`
+}
+
 // FetchCheckRuns returns every tracked check run on headSHA, paging until a
 // short page.
 func (f *GitHubFetcher) FetchCheckRuns(ctx context.Context, headSHA string) ([]CheckRun, error) {
@@ -91,9 +103,42 @@ func (f *GitHubFetcher) FetchCheckRuns(ctx context.Context, headSHA string) ([]C
 }
 
 // FetchAwaitingApproval reports whether headSHA has a GitHub Actions check
-// suite held for maintainer approval.
-func (f *GitHubFetcher) FetchAwaitingApproval(_ context.Context, _ string) (bool, error) {
-	return false, nil
+// suite held for a maintainer's approval: concluded action_required with no
+// check runs. A fork PR's workflows wait this way, and the wait creates no
+// check run, so FetchCheckRuns cannot see it. It pages the suites until a
+// short page.
+func (f *GitHubFetcher) FetchAwaitingApproval(ctx context.Context, headSHA string) (bool, error) {
+	for pageNum := 1; ; pageNum++ {
+		page, err := f.fetchSuitesPage(ctx, headSHA, pageNum)
+		if err != nil {
+			return false, fmt.Errorf("fetching check suites: %w", err)
+		}
+		for _, s := range page.CheckSuites {
+			if s.App.Slug == "github-actions" && s.Conclusion == "action_required" && s.LatestCheckRunsCount == 0 {
+				return true, nil
+			}
+		}
+		if len(page.CheckSuites) < 100 {
+			return false, nil
+		}
+	}
+}
+
+func (f *GitHubFetcher) fetchSuitesPage(ctx context.Context, headSHA string, pageNum int) (checkSuitesResponse, error) {
+	q := url.Values{}
+	q.Set("per_page", "100")
+	q.Set("page", strconv.Itoa(pageNum))
+	reqURL := fmt.Sprintf("%s/repos/%s/commits/%s/check-suites?%s", f.APIBase, f.Repo, headSHA, q.Encode())
+
+	body, err := doGitHub(ctx, f.HTTPClient, http.MethodGet, reqURL, f.Token)
+	if err != nil {
+		return checkSuitesResponse{}, err
+	}
+	var page checkSuitesResponse
+	if err := json.Unmarshal(body, &page); err != nil {
+		return checkSuitesResponse{}, fmt.Errorf("decoding response: %w", err)
+	}
+	return page, nil
 }
 
 func (f *GitHubFetcher) fetchPage(ctx context.Context, headSHA string, pageNum int) (checkRunsResponse, error) {
