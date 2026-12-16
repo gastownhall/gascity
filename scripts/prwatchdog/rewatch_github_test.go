@@ -231,3 +231,39 @@ func TestBenignRefusal_IsATableNotProse(t *testing.T) {
 		}
 	}
 }
+
+// TestRewatch_HeadAwaitingApprovalIsANoOpWithoutASuiteLookup pins how Rewatch
+// meets a head whose workflows wait for a maintainer's approval (the state
+// Watch looks up through FetchAwaitingApproval): such a head has no check
+// runs, so the evidence does not pass and nothing is re-run, and Rewatch never
+// spends a request on the check-suite lookup that only Watch's verdict needs.
+func TestRewatch_HeadAwaitingApprovalIsANoOpWithoutASuiteLookup(t *testing.T) {
+	var suiteRequests, posts int
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			posts++
+			w.WriteHeader(http.StatusCreated)
+		case strings.HasSuffix(r.URL.Path, "/check-suites"):
+			suiteRequests++
+			_, _ = fmt.Fprint(w, `{"check_suites":[`+fmt.Sprintf(suiteAwaiting, 1)+`]}`)
+		case strings.HasSuffix(r.URL.Path, "/check-runs"):
+			_, _ = fmt.Fprint(w, `{"total_count":0,"check_runs":[]}`)
+		case strings.HasSuffix(r.URL.Path, "/runs"):
+			_, _ = fmt.Fprint(w, `{"total_count":1,"workflow_runs":[{"id":900,"run_attempt":1,"status":"completed","conclusion":"failure","created_at":"2026-10-27T12:00:00Z"}]}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	})
+
+	res, err := Rewatch(context.Background(), newTestAPI(h), RewatchRequest{HeadSHA: rewatchSHA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Decision != DecisionNoOp || !strings.HasPrefix(res.Reason, "evidence still does not pass") {
+		t.Fatalf("decision = %q, reason = %q; want a no-op because the evidence does not pass", res.Decision, res.Reason)
+	}
+	if suiteRequests != 0 || posts != 0 {
+		t.Fatalf("check-suite requests = %d, re-run POSTs = %d; want 0 and 0", suiteRequests, posts)
+	}
+}
