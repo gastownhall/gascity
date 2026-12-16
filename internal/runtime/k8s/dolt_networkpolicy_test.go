@@ -104,8 +104,8 @@ func TestDoltNetworkPolicy(t *testing.T) {
 	t.Run("peers", func(t *testing.T) {
 		policy := readDoltPolicy(t)
 		peers := doltPolicyPeers(t, policy)
-		if len(peers) != 2 {
-			t.Fatalf("from peers = %d, want exactly 2 nonempty pod-only selectors", len(peers))
+		if len(peers) != 3 {
+			t.Fatalf("from peers = %d, want exactly 3 nonempty pod-only selectors", len(peers))
 		}
 		seen := make(map[string]int)
 		for i, peer := range peers {
@@ -114,14 +114,16 @@ func TestDoltNetworkPolicy(t *testing.T) {
 				continue
 			}
 			selector := peer.PodSelector
-			app := selector.MatchLabels["app"]
-			if len(selector.MatchLabels) != 1 || len(selector.MatchExpressions) != 0 || (app != "gc-agent" && app != "gc-controller") {
-				t.Errorf("peer %d selector = %#v, want only app: gc-agent or app: gc-controller", i, selector)
+			if len(selector.MatchLabels) != 1 || len(selector.MatchExpressions) != 0 {
+				t.Errorf("peer %d selector = %#v, want exactly one matchLabels entry and no matchExpressions", i, selector)
 			}
-			seen[app]++
+			for key, value := range selector.MatchLabels {
+				seen[key+"="+value]++
+			}
 		}
-		if !reflect.DeepEqual(seen, map[string]int{"gc-agent": 1, "gc-controller": 1}) {
-			t.Errorf("source selectors = %v, want one agent and one controller alternative", seen)
+		want := map[string]int{"app=gc-agent": 1, "app=gc-controller": 1, "gc/component=beads-runner": 1}
+		if !reflect.DeepEqual(seen, want) {
+			t.Errorf("source selectors = %v, want exactly %v", seen, want)
 		}
 	})
 
@@ -139,11 +141,14 @@ func TestDoltNetworkPolicy(t *testing.T) {
 		runnerScript := doltPolicyReadFile(t, "beads-scripts/gc-beads-k8s")
 		runnerLabelObject := regexp.MustCompile(`(?s)metadata:\s*\{[^}]*labels:\s*(\{[^}]*\})`).FindSubmatch(runnerScript)
 		if len(runnerLabelObject) != 2 {
-			t.Fatal("legacy runner pod template labels not found")
+			t.Fatal("beads runner pod template labels not found")
 		}
 		var runnerLabels map[string]string
 		if err := json.Unmarshal(runnerLabelObject[1], &runnerLabels); err != nil {
-			t.Fatalf("decode legacy runner pod labels: %v", err)
+			t.Fatalf("decode beads runner pod labels: %v", err)
+		}
+		if runnerLabels["gc/component"] != "beads-runner" {
+			t.Fatalf("beads-scripts/gc-beads-k8s pod template no longer pins gc/component: beads-runner: labels %v", runnerLabels)
 		}
 		for _, tc := range []struct {
 			name   string
@@ -153,7 +158,8 @@ func TestDoltNetworkPolicy(t *testing.T) {
 			{"agent", agent.Labels, 1},
 			{"controller", map[string]string{"app": string(controllerLabel[1])}, 1},
 			{"mcp-mail", mail.Spec.Template.Labels, 0},
-			{"legacy-runner", runnerLabels, 0},
+			{"beads-runner", runnerLabels, 1},
+			{"managed-by-only", map[string]string{"app.kubernetes.io/managed-by": "gascity"}, 0},
 			{"unlabelled", nil, 0},
 			{"unrelated", map[string]string{"app": "maintenance"}, 0},
 			{"object-metadata-only", map[string]string{"app.kubernetes.io/part-of": "gas-city"}, 0},

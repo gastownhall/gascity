@@ -1,10 +1,14 @@
-# Admits only gc agent and controller pods to the in-cluster Dolt (TCP 3307).
+# Admits only the gc agent, gc controller and gc-beads-k8s runner pods to the
+# in-cluster Dolt (TCP 3307). Agents connect to Dolt directly. The controller's
+# exec-provider calls run inside the beads runner pod, so the runner is the
+# peer that actually dials Dolt for them. The runner has no credential path to
+# Dolt, so its peer goes when the server gains accounts and the runner can no
+# longer connect.
 #
 # This narrows which pods the network lets reach Dolt; it does not isolate it.
 # It has no effect on a cluster whose CNI does not enforce NetworkPolicy, and
-# any pod creator in namespace gc can carry either label below.
-# Other pods, including the legacy gc-beads-k8s runner, lose access once it is
-# enforced.
+# any pod creator in namespace gc can carry any allowed label.
+# Once it is enforced, other pods lose access.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -27,6 +31,9 @@ spec:
     - podSelector:
         matchLabels:
           app: gc-controller
+    - podSelector:
+        matchLabels:
+          gc/component: beads-runner
     ports:
     - protocol: TCP
       port: 3307
