@@ -243,8 +243,10 @@ type multiLaneWorkflow struct {
 	Jobs        map[string]multiLaneJob
 }
 
-// gascityRequiredChecks: the main ruleset's and branch protection's required
-// check names (2026-10-06). Two jobs with one of these names would let
+// gascityRequiredChecks: the required check names of main's classic branch
+// protection. They are a subset of ciUnionRequiredChecks
+// (ci_required_checks_union_test.go), which adds the storeclass gate that
+// ruleset 14017226 requires. Two jobs with one of these names would let
 // either satisfy it.
 var gascityRequiredChecks = []string{
 	"Check",
@@ -266,19 +268,23 @@ var multiLaneCommands = map[string]string{
 	"integration-packages": "test --config=ci --config=integration-packages --keep_going //test:integration_packages",
 	"integration-smoke":    "test --config=ci --config=integration --keep_going //test/integration:integration_smoke_test",
 	"split-strict":         "test --config=ci --keep_going //cmd/gc:gc_split_strict_test //internal/api:api_split_strict_test",
+	// The timer-bound tests at their real timers (test/acceptance/BUILD.bazel
+	// REALTIME_TESTS, test/conversationlane/BUILD.bazel REALTIME_TWINS):
+	// nightly, dispatches (RC Gate included) and fresh runs only.
+	"acceptance-realtime":           "test --config=ci --config=acceptance --keep_going //test/acceptance:acceptance_realtime_tests",
+	"integration-packages-realtime": "test --config=ci --config=integration-packages --keep_going //test/conversationlane:conversationlane_realtime_tests",
 }
+
+// multiLaneRealtimeLanes: the lanes that run the timer-bound tests at their
+// real timers. They start on the nightly schedule, on every dispatch (RC
+// Gate's included) and on every fresh run, in every mode, and never on a
+// pull request, merge group or push: those run the same tests (shortened,
+// where a target shortens them) in their own lanes.
+var multiLaneRealtimeLanes = []string{"acceptance-realtime", "integration-packages-realtime"}
 
 // multiLaneEvidenceOnly are the lanes whose failure never fails the run:
 // integration until G3. The split-strict projection gate gates (ga-ylpbsy.94).
 var multiLaneEvidenceOnly = map[string]bool{"integration": true}
-
-// multiLaneFreshTargets are the targets the nightly fresh run adds to a lane
-// before --config=fresh: the timer-bound acceptance tests at their real
-// timers (test/acceptance/BUILD.bazel REALTIME_TESTS), which PR and push runs
-// shorten.
-var multiLaneFreshTargets = map[string]string{
-	"acceptance": " //test/acceptance:acceptance_realtime_tests",
-}
 
 const (
 	// The lane job starts only for a non-empty lane list (an empty matrix is
@@ -341,7 +347,9 @@ func TestBazelMultiLaneWorkflowTriggersAndPermissions(t *testing.T) {
 		"rrc-verify":  {"contents": "read", "issues": "write"},   // the rrc-verify alert issue (bazel_rrc_test.go)
 		// The nightly split-strict alert: this run's jobs, and its issue.
 		"split-strict-alert": {"actions": "read", "issues": "write"},
-		"gate":               nil, // the top-level contents: read
+		// The nightly realtime alert: the same two (ci_merge_queue_test.go).
+		"realtime-alert": {"actions": "read", "issues": "write"},
+		"gate":           nil, // the top-level contents: read
 	}
 	if len(wf.Jobs) != len(wantJobs) {
 		t.Errorf("%s has %d jobs, want %d (%v)", bazelMultiLaneWorkflow, len(wf.Jobs), len(wantJobs), wantJobs)
@@ -445,12 +453,13 @@ var (
 // wantMultiLanes: the lanes each (event, mode) starts, in order, for a pull
 // request or merge group that does not touch the split-strict storage paths.
 func wantMultiLanes(event, mode string) []string {
-	return wantMultiLanesPaths(event, mode, "false")
+	return wantMultiLanesPaths(event, mode, "false", "false")
 }
 
 // wantMultiLanesPaths is wantMultiLanes with the Split-strict paths step's
-// answer for a pull request or merge group ("" off every other event).
-func wantMultiLanesPaths(event, mode, splitPaths string) []string {
+// answer for a pull request or merge group ("" off every other event) and
+// fresh-test-results ("true" or "false").
+func wantMultiLanesPaths(event, mode, splitPaths, fresh string) []string {
 	// Every mode tests (the gate fails a run with no lane). Acceptance and
 	// the gating integration lanes run in every mode, the fork pool's
 	// (fork-ro: no network) included: gc init no longer clones gascity-packs
@@ -460,6 +469,9 @@ func wantMultiLanesPaths(event, mode, splitPaths string) []string {
 	// G3; off every push (rbe-ci-cost-latency-study.md recommendation 5).
 	if event == "workflow_dispatch" || event == "schedule" {
 		lanes = append(lanes, "integration")
+	}
+	if multiLaneRealtimeStarts(event, fresh) {
+		lanes = append(lanes, multiLaneRealtimeLanes...)
 	}
 	// The split-strict gate runs remotely only (no fork certificate, no
 	// local re-execution of two whole suites): nightly, on dispatch, on pull
@@ -517,7 +529,7 @@ func TestBazelMultiLaneLaneList(t *testing.T) {
 					if said := strings.Contains(summary, "split-strict: not run (mode "+mode+")"); said != wantNotRun {
 						t.Errorf("event %s, mode %s, fresh %s, paths %s: step summary says split-strict did not run: %v, want %v\n%s", event, mode, fresh, splitPaths, said, wantNotRun, summary)
 					}
-					want := wantMultiLanesPaths(event, mode, splitPaths)
+					want := wantMultiLanesPaths(event, mode, splitPaths, fresh)
 					var entries []map[string]any
 					if err := json.Unmarshal([]byte(raw), &entries); err != nil {
 						t.Errorf("event %s, mode %s, fresh %s: lanes %q is not a JSON array of objects: %v", event, mode, fresh, raw, err)
@@ -529,7 +541,7 @@ func TestBazelMultiLaneLaneList(t *testing.T) {
 						got = append(got, name)
 						wantCmd := multiLaneCommands[name]
 						if fresh == "true" {
-							wantCmd += multiLaneFreshTargets[name] + " --config=fresh"
+							wantCmd += " --config=fresh"
 						}
 						if cmd, _ := entry["cmd"].(string); cmd != wantCmd {
 							t.Errorf("event %s, mode %s, fresh %s: lane %s cmd %q, want %q", event, mode, fresh, name, cmd, wantCmd)
@@ -562,6 +574,83 @@ func TestBazelMultiLaneLaneList(t *testing.T) {
 			t.Errorf("Lanes step accepted mode %s: %s", mode, out)
 		}
 	}
+}
+
+// TestBazelRealtimeLanesStartOnScheduleDispatchOrFresh guards the
+// real-timer coverage: the real-timer acceptance twins once ran only under
+// fresh-test-results, which fresh-on-drift makes weekly and RC Gate (a
+// dispatch that asks for no fresh results) never sets, so a release
+// candidate ran no test at its real timers. The realtime lanes must start
+// on the nightly schedule and on every dispatch whatever fresh says, in
+// every mode, and gate (RC Gate blocks on them); never on a pull request or
+// merge group, and on a push only when fresh is asked for, which a push
+// never does.
+func TestBazelRealtimeLanesStartOnScheduleDispatchOrFresh(t *testing.T) {
+	wf := readMultiLaneWorkflow(t)
+	step := multiLaneRBEStep(t, wf, "lanes")
+	for _, event := range multiLaneEvents {
+		for _, mode := range multiLaneModes {
+			for _, fresh := range []string{"false", "true", ""} {
+				raw, _, out, err := multiLaneLanesFull(t, step.Run, event, mode, fresh, "")
+				if err != nil {
+					t.Errorf("Lanes step (event %s, mode %s, fresh %q) failed: %v\n%s", event, mode, fresh, err, out)
+					continue
+				}
+				var entries []map[string]any
+				if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+					t.Fatalf("event %s, mode %s, fresh %q: lanes %q: %v", event, mode, fresh, raw, err)
+				}
+				started := map[string]map[string]any{}
+				for _, e := range entries {
+					started[fmt.Sprint(e["lane"])] = e
+				}
+				want := multiLaneRealtimeStarts(event, fresh)
+				// Never fresh alone: the schedule and every dispatch start them
+				// whatever fresh says.
+				if (event == "schedule" || event == "workflow_dispatch") && !want {
+					t.Fatalf("multiLaneRealtimeStarts(%s, %q) is false", event, fresh)
+				}
+				for _, lane := range multiLaneRealtimeLanes {
+					e, ok := started[lane]
+					if ok != want {
+						t.Errorf("event %s, mode %s, fresh %q: realtime lane %s started %v, want %v (schedule, dispatch or fresh)", event, mode, fresh, lane, ok, want)
+						continue
+					}
+					if ok && e["evidence-only"] != nil {
+						t.Errorf("event %s, mode %s, fresh %q: realtime lane %s is evidence-only; it gates, so a red one fails RC Gate", event, mode, fresh, lane)
+					}
+				}
+				// The acceptance lane no longer carries the real-timer twins:
+				// they run once, in acceptance-realtime.
+				if cmd := fmt.Sprint(started["acceptance"]["cmd"]); strings.Contains(cmd, "realtime") {
+					t.Errorf("event %s, mode %s, fresh %q: the acceptance lane runs %q; the real-timer twins belong to acceptance-realtime alone", event, mode, fresh, cmd)
+				}
+			}
+		}
+	}
+	for lane, suite := range map[string]string{
+		"acceptance-realtime":           "//test/acceptance:acceptance_realtime_tests",
+		"integration-packages-realtime": "//test/conversationlane:conversationlane_realtime_tests",
+	} {
+		if !strings.HasSuffix(multiLaneCommands[lane], " "+suite) {
+			t.Errorf("lane %s runs %q, want it to end in %s", lane, multiLaneCommands[lane], suite)
+		}
+	}
+}
+
+// multiLaneRealtimeStarts: whether the real-timer lanes start, in every
+// mode: on the nightly schedule, on every dispatch (RC Gate's included) and
+// on a fresh run, but never on a pull request or merge group, even one that
+// claimed fresh results (none can: fresh-test-results is a dispatch and call
+// input), so a fork run still mints at most multiLaneForkCertificates.
+func multiLaneRealtimeStarts(event, fresh string) bool {
+	switch event {
+	case "schedule", "workflow_dispatch":
+		return true
+	case "pull_request", "merge_group":
+		return false
+	}
+	return fresh == "true"
 }
 
 // multiLaneLaneNames: every lane any (event, mode) starts.

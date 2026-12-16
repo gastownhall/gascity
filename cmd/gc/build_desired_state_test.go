@@ -14805,11 +14805,11 @@ func TestPoolFairShareUsesEligibleCreates(t *testing.T) {
 					}
 					desired := map[string]TemplateParams{}
 					poolSessionCreateFairShareCounter.Store(0)
-					inputs := make([]poolRealizeInput, len(states))
+					inputs := make([]poolRealizeTarget, len(states))
 					for i := range states {
-						inputs[i] = poolRealizeInput{agent: &cfg.Agents[i], state: states[i]}
+						inputs[i] = poolRealizeTarget{cfgAgent: &cfg.Agents[i], state: states[i]}
 					}
-					stats := realizePoolDesiredSessionInputsAt(bp, inputs, time.Now().UTC(), desired, &stderr)
+					stats := realizeFairShareTargetsAt(bp, inputs, time.Now().UTC(), desired, &stderr)
 					if stats.creates != limit || stats.createErrors != 0 {
 						t.Fatalf("stats=%+v, want %d successful fresh attempts; stderr=%s", stats, limit, stderr.String())
 					}
@@ -14869,10 +14869,10 @@ func TestPoolFairShareReconsidersDeferredAfterRefund(t *testing.T) {
 				var stderr bytes.Buffer
 				bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, &stderr)
 				bp.sessionBeads = &sessionBeadSnapshot{}
-				inputs := []poolRealizeInput{}
+				inputs := []poolRealizeTarget{}
 				for i := range cfg.Agents {
 					name := cfg.Agents[i].Name
-					inputs = append(inputs, poolRealizeInput{agent: &cfg.Agents[i], state: PoolDesiredState{Template: name, Requests: []SessionRequest{{Template: name, Tier: "new"}}}})
+					inputs = append(inputs, poolRealizeTarget{cfgAgent: &cfg.Agents[i], state: PoolDesiredState{Template: name, Requests: []SessionRequest{{Template: name, Tier: "new"}}}})
 				}
 				seed := uint64(0)
 				if reverse {
@@ -14880,7 +14880,7 @@ func TestPoolFairShareReconsidersDeferredAfterRefund(t *testing.T) {
 				}
 				poolSessionCreateFairShareCounter.Store(seed)
 				desired := map[string]TemplateParams{}
-				stats := realizePoolDesiredSessionInputsAt(bp, inputs, time.Now().UTC(), desired, &stderr)
+				stats := realizeFairShareTargetsAt(bp, inputs, time.Now().UTC(), desired, &stderr)
 				want := "zulu"
 				if reverse {
 					want = "alpha"
@@ -14999,14 +14999,14 @@ func TestPoolFairShareRetainsAmbiguousCreateCapacity(t *testing.T) {
 			var stderr bytes.Buffer
 			bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, &stderr)
 			bp.sessionBeads = &sessionBeadSnapshot{}
-			inputs := []poolRealizeInput{}
+			inputs := []poolRealizeTarget{}
 			for i := range cfg.Agents {
 				name := cfg.Agents[i].Name
-				inputs = append(inputs, poolRealizeInput{agent: &cfg.Agents[i], state: PoolDesiredState{Template: name, Requests: []SessionRequest{{Template: name, Tier: "new"}}}})
+				inputs = append(inputs, poolRealizeTarget{cfgAgent: &cfg.Agents[i], state: PoolDesiredState{Template: name, Requests: []SessionRequest{{Template: name, Tier: "new"}}}})
 			}
 			poolSessionCreateFairShareCounter.Store(1) // later zulu wins; earlier alpha defers
 			desired := map[string]TemplateParams{}
-			stats := realizePoolDesiredSessionInputsAt(bp, inputs, time.Now().UTC(), desired, &stderr)
+			stats := realizeFairShareTargetsAt(bp, inputs, time.Now().UTC(), desired, &stderr)
 			if stats.creates != 1 || stats.createErrors != 1 || store.attempts["zulu"] != 1 || store.attempts["alpha"] != 0 {
 				t.Fatalf("stats=%+v attempts=%v stderr=%s", stats, store.attempts, stderr.String())
 			}
@@ -15048,15 +15048,15 @@ func TestPoolFairShareReconsidersAfterLockedCensusRefusal(t *testing.T) {
 	var stderr bytes.Buffer
 	bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, &stderr)
 	bp.sessionBeads = &sessionBeadSnapshot{}
-	inputs := []poolRealizeInput{}
+	inputs := []poolRealizeTarget{}
 	for i := range cfg.Agents {
 		name := cfg.Agents[i].Name
-		inputs = append(inputs, poolRealizeInput{agent: &cfg.Agents[i], state: PoolDesiredState{Template: name, Requests: []SessionRequest{{Template: name, Tier: "new"}}}})
+		inputs = append(inputs, poolRealizeTarget{cfgAgent: &cfg.Agents[i], state: PoolDesiredState{Template: name, Requests: []SessionRequest{{Template: name, Tier: "new"}}}})
 	}
 	store.failLockedCensus = true
 	poolSessionCreateFairShareCounter.Store(1)
 	desired := map[string]TemplateParams{}
-	stats := realizePoolDesiredSessionInputsAt(bp, inputs, time.Now().UTC(), desired, &stderr)
+	stats := realizeFairShareTargetsAt(bp, inputs, time.Now().UTC(), desired, &stderr)
 	if stats.creates != 2 || stats.createErrors != 1 || store.attempts["zulu"] != 0 || store.attempts["alpha"] != 1 || len(desired) != 1 {
 		t.Fatalf("stats=%+v attempts=%v desired=%v stderr=%s", stats, store.attempts, desired, stderr.String())
 	}
@@ -15109,18 +15109,18 @@ func TestPoolFairSharePreservesFloorElasticAndRotation(t *testing.T) {
 			if tc.partial {
 				bp.poolScaleCheckPartialTemplates = map[string]bool{"pool0": true}
 			}
-			inputs := []poolRealizeInput{}
+			inputs := []poolRealizeTarget{}
 			for i := range cfg.Agents {
 				name := cfg.Agents[i].Name
 				state := PoolDesiredState{Template: name}
 				for j := 0; j < 3; j++ {
 					state.Requests = append(state.Requests, SessionRequest{Template: name, Tier: "new", FloorGuarantee: tc.floor && i < 5 && j == 0})
 				}
-				inputs = append(inputs, poolRealizeInput{agent: &cfg.Agents[i], state: state})
+				inputs = append(inputs, poolRealizeTarget{cfgAgent: &cfg.Agents[i], state: state})
 			}
 			poolSessionCreateFairShareCounter.Store(tc.seed)
 			desired := map[string]TemplateParams{}
-			stats := realizePoolDesiredSessionInputsAt(bp, inputs, time.Now().UTC(), desired, &stderr)
+			stats := realizeFairShareTargetsAt(bp, inputs, time.Now().UTC(), desired, &stderr)
 			got := map[string]int{}
 			ids := map[string]bool{}
 			for _, tp := range desired {
@@ -15271,5 +15271,52 @@ func TestPoolFairShareExhaustedBudgetPreservesSeatFallback(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// realizeFairShareTargetsAt uses the production allocation before realization.
+func realizeFairShareTargetsAt(bp *agentBuildParams, targets []poolRealizeTarget, now time.Time, desired map[string]TemplateParams, stderr io.Writer) poolRealizeStats {
+	states := make([]PoolDesiredState, 0, len(targets))
+	for _, target := range targets {
+		states = append(states, target.state)
+	}
+	bp.configurePoolSessionCreateFairShare(states)
+	return realizePoolsDesiredSessionsAt(bp, targets, now, desired, stderr)
+}
+
+// A suspended rig contributes no reservation, even when its configured floor
+// is larger than the global create cap. Eligible cold demand fills that cap.
+func TestBuildDesiredStateFairShareSkipsSuspendedRigReservations(t *testing.T) {
+	cityPath := t.TempDir()
+	livePath := filepath.Join(cityPath, "rigs", "live")
+	parkedPath := filepath.Join(cityPath, "rigs", "parked")
+	for _, path := range []string{livePath, parkedPath} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Daemon:    config.DaemonConfig{MaxWakesPerTick: intPtr(4)},
+		Rigs:      []config.Rig{{Name: "live", Path: livePath}, {Name: "parked", Path: parkedPath, Suspended: true}},
+		Agents: []config.Agent{
+			{Name: "cold", Dir: "live", StartCommand: "true", ScaleCheck: printCountCommand(4), MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(10)},
+			{Name: "floor", Dir: "parked", StartCommand: "true", MinActiveSessions: intPtr(5), MaxActiveSessions: intPtr(10)},
+		},
+	}
+	store := beads.NewMemStore()
+	var stderr bytes.Buffer
+	poolSessionCreateFairShareCounter.Store(0)
+	result := buildDesiredStateWithSessionBeads("test-city", cityPath, time.Now().UTC(), cfg, runtime.NewFake(), store, map[string]beads.Store{"live": beads.NewMemStore(), "parked": beads.NewMemStore()}, newSessionBeadSnapshot(nil), nil, &stderr)
+	counts := map[string]int{}
+	for _, tp := range result.State {
+		counts[tp.TemplateName]++
+	}
+	if counts["live/cold"] != 4 || counts["parked/floor"] != 0 {
+		t.Fatalf("counts=%v want four live cold sessions and no suspended sessions; stderr=%s", counts, stderr.String())
+	}
+	rows, err := store.List(beads.ListQuery{Type: sessionBeadType, IncludeClosed: true})
+	if err != nil || len(rows) != 4 {
+		t.Fatalf("rows=%v err=%v, want exactly four durable creates", rows, err)
 	}
 }
