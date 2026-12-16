@@ -9,9 +9,47 @@ description: Common installation and setup issues and how to fix them.
 | `gc` opens Git | [Remove the shell alias](#oh-my-zsh-git-plugin-hides-gc). |
 | `gc start` reports a schema mismatch or `store needs bd >= 1.4` | [Check the upgrade steps](/getting-started/upgrading) before running another Beads command. |
 | The city is starting but looks empty | [Check startup progress](#a-new-city-is-still-setting-up). |
+| The Quickstart writers keep reporting `CLAIM_REJECTED` and `Issue ... not found` | [Check the roles pack](#the-writers-keep-reporting-issue-not-found). |
 | `mol-do-work` stops with an error about `--notes` | [Check the workflow step](#a-workflow-step-refuses-notes). |
 | The agents finished but the run is still open | [Check the final step](#finalize-workflow-is-stuck). |
 | `gc start` ends with `FATAL:` | [Match the failure to its cause](/troubleshooting/gc-start-walkthrough). |
+
+## The writers keep reporting Issue not found
+
+In a split city, Gas City 1.5.2 can show both Quickstart writers as
+`RUNNING` even though neither writes a file. The bundled Gas City pack
+0.1.6 asks them to read their steps with `bd show`. That looks in Dolt,
+but the steps live in SQLite.
+
+From the sample city, check where the steps live and which pack you use.
+
+```bash
+cd ~/my-city && gc storage status
+grep 3b3b89f2 city.toml pack.toml
+```
+
+Use the steps below **only for the disposable Quickstart city** if
+`graph` points to `infra` and the old version appears in both files. The default
+single-store setup on 1.5.2 can skip this fix.
+
+Stop the city and update the Gas City pack and its roles together to
+[0.1.7](https://github.com/gastownhall/gascity-packs/tree/5bf643ca55bd20f080994cc31414ee4596015a0c/gascity).
+This downloads the new pack from GitHub. The command keeps a copy of
+each original file with the suffix `.before-017`.
+
+```bash
+old=3b3b89f2011e06d84459aa7bea1552382f13930a
+new=5bf643ca55bd20f080994cc31414ee4596015a0c
+cd ~/my-city && gc stop ~/my-city &&
+  sed -i.before-017 "s/$old/$new/g" city.toml pack.toml &&
+  gc import upgrade && gc import check &&
+  gc start ~/my-city
+```
+
+`gc import upgrade` updates `packs.lock`. Restarting alone leaves the old
+instructions in place. Look for `Import state OK`. If you already launched
+the team, reopen the original dashboard link. Otherwise,
+[run the team](/getting-started/quickstart#4-run-the-team).
 
 ## A workflow step refuses notes
 

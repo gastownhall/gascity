@@ -19,8 +19,13 @@ Select your city in the header, then open **Runs** and choose a run.
 The [Quickstart](/getting-started/quickstart) uses `my-city` and the
 `hello-team` formula.
 
-If `verify` is waiting, look at `build` and `test`. Both steps must finish
-before the reviewer starts. If the reviewer has finished and only
+The **Formula Graph** shows five entries for this three-agent example.
+The first, `hello-team`, tracks the whole run. The next three use the
+titles from the formula. Select a step to inspect its session.
+
+If **Run the test and report the result** is pending, check **Write
+greet.sh** and **Write a black-box test**. Both must finish before the
+reviewer starts. If the reviewer has finished and only
 **Finalize workflow** remains open, [check the final step](/getting-started/troubleshooting#finalize-workflow-is-stuck).
 
 ## What it shows
