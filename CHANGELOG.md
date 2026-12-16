@@ -1092,6 +1092,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them (see Fixed). Correct or delete the entry, and check that the overrides
   below it, such as an `enabled = false`, still say what you want.
 
+- **A Kubernetes agent image whose `USER` is a name now fails to start until
+  you rebuild it or set `run_as_user`.** Agent pods now run with
+  `runAsNonRoot`, and Kubernetes cannot check a named user against it, so a
+  pod from an image that ends in `USER gcagent` (any older Gas City agent
+  image does) stays in `CreateContainerConfigError` and never starts. Before
+  you upgrade, either rebuild the image with a numeric `USER` (`gc build-image`
+  now writes `USER 1001:0`), or set `run_as_user` under `[session.k8s]` (or
+  `GC_K8S_RUN_AS_USER`) to the image's UID. `run_as_group` and `fs_group` are
+  new beside it, for clusters that require specific non-root UIDs, GIDs and
+  filesystem groups. `LINUX_USERNAME` still works for a deployment that allows
+  root initialization, but pod creation now refuses it together with
+  `run_as_user`, `run_as_group` or `fs_group` (or their `GC_K8S_*`
+  overrides) (#7568; thanks @chris-sanders).
+
 ### Added
 
 - **`gc doctor` reports the city's bd against the supported bd range
@@ -1388,15 +1402,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   running turn is not steered; it waits for that boundary and is reported
   queued (`queued: true`).
 
-- **Go toolchain 1.27.4.** The `go.mod` floor, the Bazel `go_sdk`, the nogo
-  analyzers' module and the `contrib/k8s` Go build images move to Go 1.27.4,
-  the first release that fixes the `net/http` advisory GO-2026-6859 (Go
-  1.27.3 left the Go module vulnerabilities check red on every pull
-  request). Dolt 2.6.0 and beads `main` build with Go 1.27.3 or newer.
-  Building from source now needs Go 1.27.4 or newer. The rbe-west worker host moves with it: its
+- **Go toolchain 1.27.5 and `golang.org/x/net` v0.64.0.** The `go.mod` floor,
+  the Bazel `go_sdk`, the nogo analyzers' module and the `contrib/k8s` Go
+  build images move to Go 1.27.5, the first release that fixes the Go
+  standard-library advisories GO-2026-7037, GO-2026-7038, GO-2026-7039,
+  GO-2026-7049, GO-2026-7051 and GO-2026-7052 (Go 1.27.4 left the Go module
+  vulnerabilities check red on every pull request, and GO-2026-7051 stays
+  reachable through `golang.org/x/net/idna` until x/net is at v0.64.0, which
+  also moves `golang.org/x/crypto` to v0.60.0 and clears GO-2026-5932). Dolt
+  2.6.0 and beads `main` build with Go 1.27.3 or newer. Building from source
+  now needs Go 1.27.5 or newer. The rbe-west worker host moves with it: its
   workers install `go.mod`'s Go and, from rbe-worker `80d70774`, Dolt 2.6.0.
   Contributors: a golangci-lint built with Go 1.26 refuses this module, which
-  breaks the pre-commit formatter. Rebuild it with Go 1.27.4:
+  breaks the pre-commit formatter. Rebuild it with Go 1.27.5:
   `rm "$(go env GOPATH)/bin/golangci-lint" && make install-tools`.
 
 - **`gc init` pins the gastown pack to registry release 0.1.13 and the
