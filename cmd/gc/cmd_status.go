@@ -347,7 +347,7 @@ func doRigStatusWithStoreAndSnapshot(
 			target := statusObservationTargetForIdentity(statusSnapshot, cityName, identity, sessionTemplate)
 			obs := observeSessionTargetWithWarning("gc rig status", cityPath, store, sp, cfg, target, stderr)
 			suspended := rigStatusAgentSuspended(a.Suspended, rigSuspended, obs, target)
-			status := agentStatusLineWithPartial(obs.Running, dops, target.runtimeSessionName, suspended, statusProviderPartial(sp))
+			status := agentStatusLineWithPartial(obs.Running, dops, target.runtimeSessionName, suspended, statusProviderPartialForName(sp, target.runtimeSessionName))
 			fmt.Fprintf(stdout, "    %-12s%s\n", identity, status) //nolint:errcheck // best-effort stdout
 		}
 	}

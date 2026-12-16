@@ -21,7 +21,15 @@ var (
 type statusProvider struct {
 	base     runtime.Provider
 	warnOnce sync.Once
-	partial  atomic.Bool
+	// partial is set by any incomplete runtime read on this provider.
+	partial atomic.Bool
+	// unattributed is set when an incomplete read cannot be tied to one
+	// session (a prefix ListRunning, or a probe with no name). Every row is
+	// then unknown, exactly as when only the city-wide flag existed.
+	unattributed atomic.Bool
+	// partialNames holds the session names whose own probe or observation
+	// was incomplete, so a renderer can mark only those rows unknown.
+	partialNames sync.Map // map[string]struct{}
 }
 
 var (
@@ -35,10 +43,41 @@ func statusProviderPartial(sp any) bool {
 	return ok && p.partial.Load()
 }
 
-func markStatusProviderPartial(sp any) {
-	if p, ok := sp.(*statusProvider); ok {
-		p.partial.Store(true)
+// statusProviderPartialForName reports whether the runtime state of the named
+// session is unknown: its own probe or observation was incomplete, or an
+// incomplete read could not be attributed to any single session. Unlike
+// statusProviderPartial (city-wide), it lets a renderer tell a row whose probe
+// timed out from an unrelated row that was observed not running.
+func statusProviderPartialForName(sp any, name string) bool {
+	p, ok := sp.(*statusProvider)
+	if !ok {
+		return false
 	}
+	if p.unattributed.Load() {
+		return true
+	}
+	if name == "" {
+		return false
+	}
+	_, found := p.partialNames.Load(name)
+	return found
+}
+
+// markStatusProviderPartialForName records an incomplete read of the named
+// session. An empty name marks every session unknown.
+func markStatusProviderPartialForName(sp any, name string) {
+	if p, ok := sp.(*statusProvider); ok {
+		p.markPartial(name)
+	}
+}
+
+func (p *statusProvider) markPartial(name string) {
+	p.partial.Store(true)
+	if name == "" {
+		p.unattributed.Store(true)
+		return
+	}
+	p.partialNames.Store(name, struct{}{})
 }
 
 func (p *statusProvider) StatusPartial() bool {
@@ -52,7 +91,9 @@ func newBoundedStatusProvider(base runtime.Provider) runtime.Provider {
 	return &statusProvider{base: base}
 }
 
-func boundedStatusCall[T any](p *statusProvider, fallback T, fn func() T) T {
+// boundedStatusCall runs fn against statusProviderCallTimeout. On timeout it
+// returns fallback and marks name partial; an empty name marks every session.
+func boundedStatusCall[T any](p *statusProvider, name string, fallback T, fn func() T) T {
 	if statusProviderCallTimeout <= 0 {
 		return fn()
 	}
@@ -64,7 +105,7 @@ func boundedStatusCall[T any](p *statusProvider, fallback T, fn func() T) T {
 	case result := <-resultCh:
 		return result
 	case <-time.After(statusProviderCallTimeout):
-		p.partial.Store(true)
+		p.markPartial(name)
 		p.warnOnce.Do(statusProviderTimeoutWarning)
 		return fallback
 	}
@@ -83,13 +124,13 @@ func (p *statusProvider) Interrupt(name string) error {
 }
 
 func (p *statusProvider) IsRunning(name string) bool {
-	return boundedStatusCall(p, false, func() bool {
+	return boundedStatusCall(p, name, false, func() bool {
 		return p.base.IsRunning(name)
 	})
 }
 
 func (p *statusProvider) IsAttached(name string) bool {
-	return boundedStatusCall(p, false, func() bool {
+	return boundedStatusCall(p, name, false, func() bool {
 		return p.base.IsAttached(name)
 	})
 }
@@ -102,7 +143,7 @@ func (p *statusProvider) IsAttachedWithError(name string) (bool, error) {
 		err      error
 	}
 	fallbackErr := fmt.Errorf("%w: status attachment probe timed out", runtime.ErrRuntimeUnavailable)
-	got := boundedStatusCall(p, result{err: fallbackErr}, func() result {
+	got := boundedStatusCall(p, name, result{err: fallbackErr}, func() result {
 		attached, err := runtime.IsAttachedWithError(p.base, name)
 		return result{attached: attached, err: err}
 	})
@@ -114,13 +155,13 @@ func (p *statusProvider) Attach(name string) error {
 }
 
 func (p *statusProvider) ProcessAlive(name string, processNames []string) bool {
-	return boundedStatusCall(p, false, func() bool {
+	return boundedStatusCall(p, name, false, func() bool {
 		return p.base.ProcessAlive(name, processNames)
 	})
 }
 
 func (p *statusProvider) ObserveLiveness(name string, processNames []string) runtime.Liveness {
-	return boundedStatusCall(p, runtime.Liveness{}, func() runtime.Liveness {
+	return boundedStatusCall(p, name, runtime.Liveness{}, func() runtime.Liveness {
 		return runtime.ObserveLiveness(p.base, name, processNames)
 	})
 }
@@ -131,7 +172,7 @@ func (p *statusProvider) ObserveLivenessWithError(name string, processNames []st
 		err         error
 	}
 	fallbackErr := fmt.Errorf("%w: status liveness probe timed out", runtime.ErrRuntimeUnavailable)
-	got := boundedStatusCall(p, result{err: fallbackErr}, func() result {
+	got := boundedStatusCall(p, name, result{err: fallbackErr}, func() result {
 		observation, err := runtime.ObserveLivenessWithError(p.base, name, processNames)
 		return result{observation: observation, err: err}
 	})
@@ -147,7 +188,7 @@ func (p *statusProvider) SetMeta(name, key, value string) error {
 }
 
 func (p *statusProvider) GetMeta(name, key string) (string, error) {
-	result := boundedStatusCall(p, struct {
+	result := boundedStatusCall(p, name, struct {
 		value string
 		err   error
 	}{}, func() struct {
@@ -168,7 +209,7 @@ func (p *statusProvider) RemoveMeta(name, key string) error {
 }
 
 func (p *statusProvider) Peek(name string, lines int) (string, error) {
-	result := boundedStatusCall(p, struct {
+	result := boundedStatusCall(p, name, struct {
 		value string
 		err   error
 	}{}, func() struct {
@@ -185,7 +226,9 @@ func (p *statusProvider) Peek(name string, lines int) (string, error) {
 }
 
 func (p *statusProvider) ListRunning(prefix string) ([]string, error) {
-	result := boundedStatusCall(p, struct {
+	// A prefix listing spans many sessions, so a timeout here leaves every
+	// session's state unknown.
+	result := boundedStatusCall(p, "", struct {
 		value []string
 		err   error
 	}{}, func() struct {
@@ -208,7 +251,7 @@ func (p *statusProvider) RouteACP(name string) {
 }
 
 func (p *statusProvider) GetLastActivity(name string) (time.Time, error) {
-	result := boundedStatusCall(p, struct {
+	result := boundedStatusCall(p, name, struct {
 		value time.Time
 		err   error
 	}{}, func() struct {
@@ -259,7 +302,7 @@ func (p *statusProvider) Pending(name string) (*runtime.PendingInteraction, erro
 	if !ok {
 		return nil, nil
 	}
-	result := boundedStatusCall(p, struct {
+	result := boundedStatusCall(p, name, struct {
 		value *runtime.PendingInteraction
 		err   error
 	}{}, func() struct {
