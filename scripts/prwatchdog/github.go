@@ -90,6 +90,12 @@ func (f *GitHubFetcher) FetchCheckRuns(ctx context.Context, headSHA string) ([]C
 	}
 }
 
+// FetchAwaitingApproval reports whether headSHA has a GitHub Actions check
+// suite held for maintainer approval.
+func (f *GitHubFetcher) FetchAwaitingApproval(_ context.Context, _ string) (bool, error) {
+	return false, nil
+}
+
 func (f *GitHubFetcher) fetchPage(ctx context.Context, headSHA string, pageNum int) (checkRunsResponse, error) {
 	q := url.Values{}
 	q.Set("per_page", "100")

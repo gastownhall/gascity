@@ -115,7 +115,7 @@ repository root, prefer the same `/tree/<ref>/<path>` URL a browser can open:
 ```toml
 [imports.gastown]
 source = "https://github.com/gastownhall/gascity-packs/tree/main/gastown"
-version = "sha:66c672b5ed00af143158b4eac960523c56b977ee"
+version = "sha:66897e7132c9d1160509ee47dd1b935bbd3b9664"
 ```
 
 Do not write registry handles such as `main:gastown` into `pack.toml`. Registry
@@ -160,7 +160,7 @@ schema = 2
 
 [imports.gastown]
 source = "https://github.com/gastownhall/gascity-packs/tree/main/gastown"
-version = "sha:66c672b5ed00af143158b4eac960523c56b977ee"
+version = "sha:66897e7132c9d1160509ee47dd1b935bbd3b9664"
 
 [imports.review]
 source = "./assets/code-review"
@@ -178,7 +178,7 @@ default_sling_target = "backend/gastown.polecat"
 
 [defaults.rig.imports.gastown]
 source = "https://github.com/gastownhall/gascity-packs/tree/main/gastown"
-version = "sha:66c672b5ed00af143158b4eac960523c56b977ee"
+version = "sha:66897e7132c9d1160509ee47dd1b935bbd3b9664"
 ```
 
 Machine-local rig paths are site bindings managed by `gc`:
@@ -198,7 +198,7 @@ name = "backend"
 
 [rigs.imports.gastown]
 source = "https://github.com/gastownhall/gascity-packs/tree/main/gastown"
-version = "sha:66c672b5ed00af143158b4eac960523c56b977ee"
+version = "sha:66897e7132c9d1160509ee47dd1b935bbd3b9664"
 
 [rigs.imports.review]
 source = "./assets/code-review"
@@ -213,6 +213,83 @@ cities), and `gc doctor --fix` repairs
 missing or stale entries. The former `maintenance` pack no longer exists; its
 housekeeping orders ship in the bundled `core` pack. See
 [System Packs](/reference/system-packs) for details.
+
+## Composing Packs and Work
+
+When you need domain-specific behavior, extend an existing pack instead of
+copying it. Import the base pack, add your own agents and formulas next to it,
+then patch only the imported definitions that need local policy.
+
+```toml
+[pack]
+name = "backend-delivery"
+schema = 2
+
+[imports.gastown]
+source = "../gastown"
+
+[[patches.agent]]
+name = "gastown.polecat"
+default_sling_formula = "backend-implementation"
+
+[patches.agent.env]
+BACKEND_TEST_TARGET = "./..."
+```
+
+Put the new behavior in this pack's conventional directories:
+
+```text
+backend-delivery/
+├── pack.toml
+├── formulas/
+│   └── backend-implementation.toml
+├── template-fragments/
+│   └── backend-standards.template.md
+└── agents/
+    └── reviewer/
+        └── prompt.template.md
+```
+
+This keeps the imported pack upgradeable. Use unique formula and agent names for
+new behavior; use [patches](#customizing-imported-agents) when you
+intentionally want to change an imported definition.
+
+Work composition follows the same rule: choose the smallest grouping that has a
+single lifecycle.
+
+- Use one convoy when the work shares the same owner, target branch, merge
+  policy, and landing decision.
+- Use separate convoys when different teams, target branches, release gates, or
+  owners can finish independently.
+- Link separate convoys or beads with `related` or `tracks` dependencies when
+  you need visibility without blocking.
+- Use a `blocks` dependency only when downstream work must not become ready
+  until upstream work closes.
+
+```bash
+gc convoy create backend-api --owned --target integration/backend-api
+gc convoy create backend-docs --owned --target integration/backend-docs
+bd dep add <docs-convoy-or-bead> <api-convoy-or-bead> --type related
+```
+
+For the formula itself, choose the contract by how its steps are worked. A v1
+formula is worked end to end by the one agent it is slung to. A v2 formula
+gives each step its own bead, so steps can route to different agents or pools
+and be reviewed, recovered, and watched independently. See
+[Choosing a Compiler Contract](/guides/understanding-formulas#choosing-a-compiler-contract).
+
+If upstream work changes after a workflow already ran, clean up the old workflow
+for the source bead, reopen the source, and sling it again:
+
+```bash
+gc convoy delete-source <source-bead-id> --apply
+gc convoy reopen-source <source-bead-id>
+gc sling <target-agent> <source-bead-id> --on <formula>
+```
+
+Use `--store-ref city:<name>` or `--store-ref rig:<name>` with
+`delete-source` and `reopen-source` when the source bead is not uniquely
+resolvable from the current directory.
 
 ## Named Sessions
 

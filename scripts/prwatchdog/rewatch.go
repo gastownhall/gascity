@@ -59,9 +59,12 @@ type PullRequest struct {
 	Labels  []string
 }
 
-// RewatchAPI is everything Rewatch reads from or writes to GitHub.
+// RewatchAPI is everything Rewatch reads from or writes to GitHub. It names
+// FetchCheckRuns alone, not Fetcher: Rewatch re-runs only when the check runs
+// already pass, and a head whose workflows await approval has none, so it never
+// needs the check-suite lookup that Watch makes.
 type RewatchAPI interface {
-	Fetcher
+	FetchCheckRuns(ctx context.Context, headSHA string) ([]CheckRun, error)
 	ListWatchdogRuns(ctx context.Context, headSHA string) ([]WorkflowRun, error)
 	ListOpenPullRequests(ctx context.Context, page int) ([]PullRequest, error)
 	Rerun(ctx context.Context, runID int64) error

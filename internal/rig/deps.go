@@ -39,6 +39,14 @@ type Deps struct {
 	// Cfg is the city config the caller loaded for edit.
 	Cfg *config.City
 
+	// BeforeMkdir, when non-nil, runs immediately before Provision creates an
+	// absent rig directory; a non-nil error aborts the add before anything is
+	// created. It is not called when the path already exists. The HTTP rig-create
+	// path wires city-root containment here so the check sits as close to the
+	// MkdirAll as the layering allows (narrowing the check-to-create window, not
+	// closing it); the local CLI leaves it nil and registers rigs anywhere.
+	BeforeMkdir func(rigPath string) error
+
 	// InitStore initializes the rig's bead store (cmd/gc initDirIfReady). It
 	// returns deferred=true when live init is punted to the controller/startup.
 	// Required.
@@ -100,6 +108,14 @@ type Deps struct {
 	// PrepareAdopt readies provider state for --adopt (cmd/gc
 	// prepareRigAdoptProviderState). nil = skip; only consulted when req.Adopt.
 	PrepareAdopt func(cityPath, rigPath string) error
+	// ReadStorePrefix returns the issue prefix the bd store at rigPath records
+	// in its own config table (cmd/gc readAdoptedStoreIssuePrefix). bd keeps a
+	// store's prefix there and leaves .beads/config.yaml a commented template,
+	// so --adopt asks the store when config.yaml records none. It is consulted
+	// only on --adopt, only when config.yaml has no prefix and
+	// .beads/metadata.json exists. ("", nil) means the store records none. nil =
+	// config.yaml is the only source.
+	ReadStorePrefix func(rigPath string) (string, error)
 	// StoreContract reports whether the city uses the bd store contract (cmd/gc
 	// cityUsesBdStoreContract). It is a func, not a bool, because InitStore can
 	// seed provider state mid-flow and the flow re-evaluates it after init. nil =

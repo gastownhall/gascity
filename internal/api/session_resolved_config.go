@@ -12,6 +12,7 @@ import (
 func resolvedSessionConfigForProvider(
 	cityPath string,
 	workspaceEnv map[string]string,
+	programStatus runtime.ProgramStatusMode,
 	alias, explicitName, template, title, transport string,
 	metadata map[string]string,
 	resolved *config.ResolvedProvider,
@@ -32,13 +33,25 @@ func resolvedSessionConfigForProvider(
 			return worker.ResolvedSessionConfig{}, err
 		}
 	}
+	// Stamp the resolved family the way named create does, so the manager
+	// derives GC_PROVIDER from it. The overlay clones and never writes the
+	// caller's map.
+	stamp := map[string]string{}
+	if family := apiResolvedProviderFamilyMetadata(resolved); family != "" {
+		stamp["provider_kind"] = family
+	}
+	if resolved.BuiltinAncestor != "" && resolved.BuiltinAncestor != resolved.Name {
+		stamp["builtin_ancestor"] = resolved.BuiltinAncestor
+	}
+	metadata = withClientMetadata(metadata, stamp)
 	// Use the ACP-specific command when the session uses ACP transport,
 	// falling back to the default command for tmux sessions.
 	resolvedCommand := resolved.CommandString()
 	if transport == "acp" {
 		resolvedCommand = resolved.ACPCommandString()
 	}
-	sessionEnv := cityAnchoredSessionEnv(cityPath, workspaceEnv, resolved.Env)
+	programStatusArm, providerEnv := sessionProgramStatus(programStatus, resolved, transport)
+	sessionEnv := cityAnchoredSessionEnv(cityPath, workspaceEnv, providerEnv)
 	return worker.NormalizeResolvedSessionConfig(worker.ResolvedSessionConfig{
 		Alias:        alias,
 		ExplicitName: explicitName,
@@ -57,7 +70,7 @@ func resolvedSessionConfigForProvider(
 				ResumeCommand: resolved.ResumeCommand,
 				SessionIDFlag: resolved.SessionIDFlag,
 			},
-			Hints: sessionCreateHints(resolved, sessionEnv, mcpServers),
+			Hints: withOperatorEnv(sessionCreateHints(resolved, sessionEnv, mcpServers, programStatusArm), workspaceEnv, resolved),
 		},
 	})
 }

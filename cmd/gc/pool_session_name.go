@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -57,6 +59,20 @@ func sessionBeadAssigneeIdentities(sb beads.Bead) []string {
 // loops (the classifier-equivalence oracle guards their agreement).
 func sessionBeadAssigneeIdentitiesInfo(i session.Info) []string {
 	return session.AssigneeIdentities(i)
+}
+
+// sessionBeadAssigneeIdentitiesForConfigInfo is sessionBeadAssigneeIdentitiesInfo
+// plus the one form a session row's own metadata cannot carry: its named
+// session's runtime name when a requalification renamed the row in place and
+// it kept the bare form's runtime name (requalifiedSpecRuntimeNameInfo). A
+// claim under that name is the renamed row's, as it is a born-qualified row's
+// by its session_name.
+func sessionBeadAssigneeIdentitiesForConfigInfo(i session.Info, cfg *config.City) []string {
+	identities := sessionBeadAssigneeIdentitiesInfo(i)
+	if name := requalifiedSpecRuntimeNameInfo(i, cfg, config.EffectiveCityName(cfg, "")); name != "" {
+		identities = append(identities, name)
+	}
+	return identities
 }
 
 type releasedPoolAssignment struct {
@@ -266,16 +282,31 @@ func releaseOrphanedPoolAssignments(
 		if info.Closed {
 			continue
 		}
-		for _, id := range sessionBeadAssigneeIdentitiesInfo(info) {
+		for _, id := range sessionBeadAssigneeIdentitiesForConfigInfo(info, cfg) {
 			legacyOpenIdentifiers[id] = struct{}{}
 		}
 	}
+
+	var currentBeadClaimRefs []string
+	if storeRefAware {
+		currentBeadClaimRefs = assignedWorkClaimRefs(cityPath, cfg, store)
+	}
+	currentBeads := makeCurrentBeadReporters(cityPath, cfg, currentBeadClaimRefs, openSessionInfos, storeRefAware)
+	currentBeadKeepCount := 0
 
 	var released []releasedPoolAssignment
 	claimGate := newForeignClaimGate(cfg, sessionStore)
 	defer claimGate.log()
 	for i, wb := range assignedWorkBeads {
 		if wb.Status != "open" && wb.Status != "in_progress" {
+			continue
+		}
+		// A bead carrying bd's human label waits on a person. Route-scoped
+		// dispatch serves it to no worker (config.PoolDemandServeRulesForQuery),
+		// so no pool lane takes it back, and its holder may be a person, whom
+		// no session answers to: a missing session is no evidence that the
+		// claim is dead. Releasing it would only wipe the claim.
+		if beadmeta.HasHumanLabel(wb.Labels) {
 			continue
 		}
 		workStoreRef := ""
@@ -331,6 +362,19 @@ func releaseOrphanedPoolAssignments(
 			// openSessionInfos snapshot while that probe issues a live
 			// per-assignee store listing.
 			if liveEphemeralSessionForTemplate(openSessionInfos, cfg, cityPath, agentCfg, assignee, template, workStoreRef, storeRefAware) {
+				continue
+			}
+			// A replacement pool session can run work whose claim still names
+			// its drained predecessor: it continued the work without
+			// re-claiming, so no assignee spelling maps to it (#6362). Its own
+			// currently_processing_bead_id is then the only evidence that the
+			// work is alive, and holders accepts that evidence only from rows
+			// that can be running the work (see currentBeadReporters). The
+			// gate only retains: it rewrites neither the claim nor the session
+			// row.
+			if holders := currentBeads.holders(wb, agentCfg, workStoreRef, storeRefAware); len(holders) > 0 {
+				currentBeadKeepCount++
+				keepLog.log(wb.ID, assignee, currentBeadKeepReason(holders))
 				continue
 			}
 			// The liveness question, behind the foreign-claim gate:
@@ -395,17 +439,18 @@ func releaseOrphanedPoolAssignments(
 	}
 	if recordPhase != nil {
 		recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.release_orphaned_pool_assignments.release_sweep", sweepStart, map[string]any{
-			"memoized_count": memoizedProbeCount,
-			"fallback_count": fallbackProbeCount,
-			"probe_ms":       probeElapsed.Milliseconds(),
+			"memoized_count":          memoizedProbeCount,
+			"fallback_count":          fallbackProbeCount,
+			"probe_ms":                probeElapsed.Milliseconds(),
+			"current_bead_keep_count": currentBeadKeepCount,
 		})
 	}
 	return released
 }
 
 // deadAssigneeKeepLog is the last logged keep reason by bead, so a claim the
-// sweep keeps every tick (a detached probe alive, an unserved route) logs
-// once per reason, not per tick. Its owner (the controller, the v2 lane)
+// sweep keeps every tick (one its detached probe holds, an unserved route)
+// logs once per reason, not per tick. Its owner (the controller, the v2 lane)
 // keeps it across ticks; a nil log logs every keep.
 type deadAssigneeKeepLog struct {
 	mu   sync.Mutex
@@ -528,40 +573,36 @@ func assignedWorkOwnerStore(cfg *config.City, cityStore beads.Store, rigStores m
 	return storeForPoolAssignment(cfg, cityStore, rigStores, wb)
 }
 
+// detachedProbeAllowsOrphanRelease reports whether the orphaned work bead may
+// be released and whether its gc.detached probe must then be cleared. Work
+// with a probe is released only when the probe attests its runtime dead; a
+// probe that observed nothing (error or timeout) holds the work, tick after
+// tick, until an observation decides it. The orphan releases, the stranded
+// repair and the stranded diagnostic all decide by it, so work held here is
+// neither released nor listed stranded. The hold log is rate-throttled per
+// bead so a namespace that stays unobservable cannot flood the controller log.
 func detachedProbeAllowsOrphanRelease(wb beads.Bead) (bool, bool) {
 	spec := strings.TrimSpace(wb.Metadata[detachedProbeMetadataKey])
 	if spec == "" {
-		clearDetachedProbeErrorCount(wb.ID)
+		// An operator clearing gc.detached ends any hold, so a later hold
+		// on this bead logs at once.
+		forgetDetachedProbeHold(wb.ID)
 		return true, false
 	}
 
 	result := probeDetachedWork(context.Background(), spec)
 	switch result.Status {
 	case detachedProbeAlive:
-		clearDetachedProbeErrorCount(wb.ID)
-		log.Printf("releaseOrphanedPoolAssignments: skipping release: detached probe alive for %s: %s", wb.ID, spec)
+		forgetDetachedProbeHold(wb.ID)
+		log.Printf("detached work %s: holding its claim: detached probe alive: %s", wb.ID, spec)
 		return false, false
 	case detachedProbeDead:
-		clearDetachedProbeErrorCount(wb.ID)
-		log.Printf("releaseOrphanedPoolAssignments: releasing %s: detached probe dead: %s", wb.ID, spec)
-		return true, true
-	case detachedProbeError, detachedProbeTimeout:
-		count := incrementDetachedProbeErrorCount(wb.ID)
-		if count < detachedProbeErrorThreshold {
-			log.Printf("releaseOrphanedPoolAssignments: detached probe %s for %s: %v (error %d/%d)", result.Status, wb.ID, result.Err, count, detachedProbeErrorThreshold)
-			return false, false
-		}
-		clearDetachedProbeErrorCount(wb.ID)
-		log.Printf("releaseOrphanedPoolAssignments: releasing %s: detached probe %s after %d errors: %v", wb.ID, result.Status, count, result.Err)
+		forgetDetachedProbeHold(wb.ID)
+		log.Printf("detached work %s: detached probe dead: %s", wb.ID, spec)
 		return true, true
 	default:
-		count := incrementDetachedProbeErrorCount(wb.ID)
-		if count < detachedProbeErrorThreshold {
-			log.Printf("releaseOrphanedPoolAssignments: detached probe unknown result for %s: %q (error %d/%d)", wb.ID, result.Status, count, detachedProbeErrorThreshold)
-			return false, false
-		}
-		clearDetachedProbeErrorCount(wb.ID)
-		return true, true
+		logDetachedProbeHold(wb.ID, "detached work %s: holding its claim: detached probe %s: %s: %v", wb.ID, result.Status, spec, result.Err)
+		return false, false
 	}
 }
 
@@ -603,13 +644,129 @@ func makeOpenSessionStoreRefIndex(cityPath string, cfg *config.City, leading bea
 		// identities (WI-5 W4 — the boundary projection this loop used to carry
 		// moved to the snapshot's load edge).
 		storeRefs := openSessionReachableStoreRefInfo(cityPath, cfg, claimRefs, info)
-		for _, id := range sessionBeadAssigneeIdentitiesInfo(info) {
+		for _, id := range sessionBeadAssigneeIdentitiesForConfigInfo(info, cfg) {
 			for _, storeRef := range storeRefs {
 				addOpenSessionStoreRef(index, id, storeRef)
 			}
 		}
 	}
 	return index
+}
+
+// currentBeadReporters indexes the open rows whose
+// currently_processing_bead_id can be evidence that the bead is running:
+// awake ephemeral pool sessions of an agent that resolves, keyed by the bead
+// each one reports. The dead-assignee sweep consults it (holders) only after
+// every assignee-identity gate has missed.
+//
+// The pointer is weak evidence. Every writer stamps work whose assignee
+// matched the row on that tick, and nothing clears it: it changes only when
+// the row is anchored to other assigned work. So a row whose bead was handed
+// to another session keeps naming it, and once that session dies the claim
+// looks exactly like #6362: an awake row names a bead claimed by a closed row.
+// The filters admit the pointer only where #6362 can happen:
+//
+//   - awake rows only: a row in any other state (asleep, drained, draining,
+//     creating, suspended, quarantined) keeps its last pointer without
+//     running it;
+//   - ephemeral pool sessions only: a named session claims under its alias
+//     or configured named identity, which its replacement answers to, so the
+//     identity gates already keep the work a replacement continues, and a
+//     manual session has no replacement. Both are long-lived, so their stale
+//     pointers would hold a handed-off claim indefinitely.
+//     isEphemeralSessionInfoForAgent alone does not exclude a legacy manual
+//     row (session_origin=ephemeral with no pool marker), so the manual test
+//     is isManualSessionInfoForAgent, the pairing poolSlotRetireOwnsSeat uses;
+//   - a row whose agent does not resolve counts for nothing, although the
+//     identity index lets such a row match every store;
+//   - holders adds the per-claim filters: in_progress work, the work's own
+//     routed agent, and a store the row reaches.
+//
+// One case remains, because it cannot be told apart from #6362: an awake pool
+// session hands its bead to another session of the same agent, which dies
+// holding it. The first session still reports the bead, so while it has no
+// assigned work of its own the sweep keeps the dead claim. The keep lasts
+// until that session leaves the awake state or is anchored to other work,
+// which restamps its pointer
+// (TestReleaseOrphanedPoolAssignments_HandedOffPointerKeepsUntilTheRowMovesOn).
+// Every keep is logged, once per reason when the caller passes a keep log.
+// Only a caller that passes a phase recorder, the legacy controller tick,
+// also counts keeps (current_bead_keep_count); under the v2 reconciler and
+// gc start the log is the only record.
+type currentBeadReporters map[string][]currentBeadReporter
+
+// currentBeadReporter is one row of currentBeadReporters.
+type currentBeadReporter struct {
+	rowID string
+	// agent is the qualified name of the agent the row resolves to.
+	agent string
+	// storeRefs are the store refs the row reaches
+	// (openSessionReachableStoreRefInfo), nil when the sweep is not store-ref
+	// aware.
+	storeRefs []string
+}
+
+// makeCurrentBeadReporters builds currentBeadReporters from the sweep's open
+// session snapshot. claimRefs is the city-level assignedWorkClaimRefs answer,
+// read only when storeRefAware.
+func makeCurrentBeadReporters(cityPath string, cfg *config.City, claimRefs []string, openSessionInfos []session.Info, storeRefAware bool) currentBeadReporters {
+	reporters := make(currentBeadReporters)
+	for _, info := range openSessionInfos {
+		bead := strings.TrimSpace(info.CurrentlyProcessingBeadID)
+		if bead == "" || !openSessionInfoIsAwake(info) {
+			continue
+		}
+		agentCfg := sessionAgentConfigInfo(cfg, info)
+		if agentCfg == nil || !isEphemeralSessionInfoForAgent(info, agentCfg) || isManualSessionInfoForAgent(info, agentCfg) {
+			continue
+		}
+		reporter := currentBeadReporter{rowID: info.ID, agent: agentCfg.QualifiedName()}
+		if storeRefAware {
+			reporter.storeRefs = openSessionReachableStoreRefInfo(cityPath, cfg, claimRefs, info)
+		}
+		reporters[bead] = append(reporters[bead], reporter)
+	}
+	return reporters
+}
+
+// holders returns, sorted, the rows that can be running wb: the rows
+// reporting it that belong to agentCfg, the agent wb is routed to, and reach
+// workStoreRef, the store the sweep read wb from. A pointer is a bare bead
+// ID, so the store test keeps it from vouching for a same-ID bead in a store
+// the row cannot reach, and a cross-store row reaches every store, as its
+// assignee identities do. Only in_progress work has a holder: a session runs
+// work it claimed, and an open bead left on a dead assignee (the #2793
+// graph.v2 step shape) is no session's current work.
+func (r currentBeadReporters) holders(wb beads.Bead, agentCfg *config.Agent, workStoreRef string, storeRefAware bool) []string {
+	if agentCfg == nil || wb.Status != "in_progress" {
+		return nil
+	}
+	agent := agentCfg.QualifiedName()
+	var rows []string
+	for _, reporter := range r[wb.ID] {
+		if reporter.agent != agent {
+			continue
+		}
+		if storeRefAware && !slices.Contains(reporter.storeRefs, crossStoreOpenSessionStoreRef) && !slices.Contains(reporter.storeRefs, workStoreRef) {
+			continue
+		}
+		rows = append(rows, reporter.rowID)
+	}
+	slices.Sort(rows)
+	return rows
+}
+
+// currentBeadKeepReason is the keep-log reason for a claim holders kept. The
+// rows arrive sorted, so the reason stays stable across ticks and the
+// deduplicating keep log records a long keep once.
+func currentBeadKeepReason(holders []string) string {
+	return fmt.Sprintf("awake pool session %s reports it as %s", strings.Join(holders, ", "), session.CurrentBeadIDKey)
+}
+
+// openSessionInfoIsAwake reports whether a row's lifecycle projects to awake:
+// a stored "active" or "awake" state on a row that is not closed.
+func openSessionInfoIsAwake(info session.Info) bool {
+	return session.ProjectLifecycle(session.LifecycleInputFromInfo(info)).BaseState == session.BaseStateActive
 }
 
 func addOpenSessionStoreRef(index map[string]map[string]struct{}, identifier, storeRef string) {
@@ -702,18 +859,22 @@ func isCanonicalWorkflowRoot(wb beads.Bead) bool {
 //
 //  1. beads.ConditionalAssignmentReleaser.ReleaseIfCurrent when the store
 //     offers it for this snapshot shape (in_progress with a non-empty assignee
-//     — the verb's contract) AND the bead carries no active continuation-group
-//     routing vector (see beadHasActiveContinuationGroup). On BdStore this
-//     runs bd's conditional-release verb (`bd update --if-assignee
-//     --if-status`); a bd without it answers ErrConditionalReleaseUnsupported
-//     and the release falls through to 2.
+//     — the verb's contract), the bead carries no active continuation-group
+//     routing vector (see beadHasActiveContinuationGroup), AND the release
+//     clears no dead gc.detached probe. On BdStore this runs bd's
+//     conditional-release verb (`bd update --if-assignee --if-status`); a bd
+//     without it answers ErrConditionalReleaseUnsupported and the release
+//     falls through to 2.
 //  2. Otherwise releasePoolAssignmentWithRecheck: status, assignee and the
-//     affinity metadata as one write fenced on the snapshot's (status,
-//     assignee), so a claim landing after the snapshot is never clobbered.
-//     Because the one write also clears the affinity metadata, it is the
-//     correct path for continuation-group beads: the group is never exposed on
-//     an open, unassigned bead. A store that cannot fence the write is refused
-//     and logged rather than written blind.
+//     metadata as one write fenced on the snapshot's (status, assignee), so a
+//     claim landing after the snapshot is never clobbered. Because the one
+//     write also clears the metadata, it is the correct path for
+//     continuation-group beads, whose group is never exposed on an open,
+//     unassigned bead, and for a dead gc.detached, which a failed second
+//     write would leave on the reopened bead: its next claim would inherit
+//     the dead probe, and once that probe's socket is gone, hold for good. A
+//     store that cannot fence the write is refused and logged rather than
+//     written blind.
 func releaseOrphanedPoolAssignment(store beads.Store, wb beads.Bead, clearDetached bool) bool {
 	if store == nil || strings.TrimSpace(wb.ID) == "" {
 		return false
@@ -732,16 +893,18 @@ func releaseOrphanedPoolAssignment(store beads.Store, wb beads.Bead, clearDetach
 		}
 		return released
 	}
-	// On the legacy path, continuation-group beads bypass ReleaseIfCurrent: it swaps
-	// only status/assignee, so clearing the group would need a second write, and
-	// that gap would expose the routing vector on a claimable bead. The fenced
-	// fallback clears status, assignee, and affinity metadata in one write.
-	if !beadHasActiveContinuationGroup(wb) {
+	// On the legacy path, ReleaseIfCurrent swaps only status/assignee, so the
+	// metadata clear rides a second write. A continuation-group bead and a
+	// dead gc.detached bypass it: a group left in that gap is exposed on a
+	// claimable bead, and a probe left by a failed second write rides into the
+	// next claim. The fenced fallback clears status, assignee, and metadata in
+	// one write.
+	if !beadHasActiveContinuationGroup(wb) && !clearDetached {
 		if released, handled := releasePoolAssignmentIfCurrent(store, wb); handled {
 			if !released {
 				return false
 			}
-			clearReleasedPoolAssignmentMetadata(store, wb.ID, clearDetached)
+			clearReleasedPoolAssignmentMetadata(store, wb.ID)
 			return true
 		}
 	}
@@ -805,17 +968,15 @@ func releasePoolAssignmentIfCurrent(store beads.Store, wb beads.Bead) (released,
 	return released, true
 }
 
-// clearReleasedPoolAssignmentMetadata clears session-affinity (and optionally
-// detached-probe) metadata after a successful conditional release. The clear
-// rides a separate metadata-only write because ReleaseIfCurrent only swaps
-// status/assignee. A failure here does not undo the release: stale affinity
-// keys are overwritten on the next assignment, and detached-probe metadata is
-// only consulted for release candidates, which an open unassigned bead is not.
-func clearReleasedPoolAssignmentMetadata(store beads.Store, id string, clearDetached bool) {
+// clearReleasedPoolAssignmentMetadata clears session-affinity metadata after a
+// successful conditional release. The clear rides a separate metadata-only
+// write because ReleaseIfCurrent only swaps status/assignee. A failure here
+// does not undo the release: stale affinity keys are overwritten on the next
+// assignment. Metadata a failed clear must not leave behind (a continuation
+// group, a dead gc.detached) never reaches this write: such releases take
+// releasePoolAssignmentWithRecheck.
+func clearReleasedPoolAssignmentMetadata(store beads.Store, id string) {
 	metadata := clearedSessionAffinityMetadata()
-	if clearDetached {
-		metadata[detachedProbeMetadataKey] = ""
-	}
 	if err := store.Update(id, beads.UpdateOpts{Metadata: metadata}); err != nil {
 		log.Printf("releaseOrphanedPoolAssignments: clearing metadata after releasing %s: %v", id, err)
 	}
@@ -824,17 +985,18 @@ func clearReleasedPoolAssignmentMetadata(store beads.Store, id string, clearDeta
 // releasePoolAssignmentWithRecheck is the release for snapshots
 // ReleaseIfCurrent cannot take: open-status strands (#2793), assignee-less
 // in_progress recovery, continuation-group beads (beadHasActiveContinuationGroup),
-// and stores without the verb. It writes status, assignee and the affinity
-// metadata as ONE write fenced on the snapshot's (status, assignee)
-// (releaseAssignmentFenced): bd's guarded update on BdStore, otherwise an
-// UpdateIfMatch on a live re-read's revision. A claim that lands after the
-// snapshot fails the fence and is kept; the next sweep decides again.
+// releases that clear a dead gc.detached, and stores without the verb. It
+// writes status, assignee and the metadata as ONE write fenced on the
+// snapshot's (status, assignee) (releaseAssignmentFenced): bd's guarded update
+// on BdStore, otherwise an UpdateIfMatch on a live re-read's revision. A claim
+// that lands after the snapshot fails the fence and is kept; the next sweep
+// decides again.
 //
 // A store that can fence neither way (a bd without --if-status/--if-assignee,
 // a legacy SQLite layout, the exec store) is refused and logged, never released
 // by an unconditional write: a clobbered claim reads back empty and leaves no
-// trace. Such a bead stays assigned until its snapshot fits ReleaseIfCurrent or
-// the store can fence.
+// trace. Such a bead stays assigned until the store can fence or, for a release
+// that need not be one write, its snapshot fits ReleaseIfCurrent.
 func releasePoolAssignmentWithRecheck(store beads.Store, wb beads.Bead, clearDetached bool) bool {
 	opts := beads.UpdateOpts{
 		Assignee: stringPtr(""),
