@@ -463,6 +463,7 @@ var eventFileClass = map[string]string{
 	"rig_import.go":                         fileOutside,
 	"rig_import_census.go":                  fileOutside,
 	"runtime_ownerless_reap.go":             fileOutside,
+	"session_bead_cycle.go":                 fileLegacy, // sole caller is the legacy pass (session_reconciler.go); v2's counterpart is reconcile_arms_fresh_cycle.go
 	"session_lifecycle_parallel.go":         fileOutside,
 	"session_list_events.go":                fileOutside,
 	"session_pool_drain_deadline.go":        fileLegacy,
