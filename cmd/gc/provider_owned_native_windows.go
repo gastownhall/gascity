@@ -279,6 +279,14 @@ func (p *nativeBdProvider) runBd(dir string, stdout, stderr io.Writer, args ...s
 	if env.get("GC_BEADS_PROVIDER_INIT") != "1" || env.get("GC_BEADS_TARGET") == "local" {
 		env = env.without(providerOwnedBdScrubbedEnv...)
 	}
+	host, port := env.get("GC_BEADS_PING_DOLT_HOST"), env.get("GC_BEADS_PING_DOLT_PORT")
+	env = env.without("GC_BEADS_PING_DOLT_HOST", "GC_BEADS_PING_DOLT_PORT")
+	if env.get("GC_BEADS_TRANSPORT") == "direct" && host != "" && port != "" && len(args) == 1 && args[0] == "ping" {
+		// Keep the operator password bound to the validated endpoint.
+		env = env.with("BEADS_DOLT_SERVER_HOST", host).with("BEADS_DOLT_SERVER_PORT", port)
+		env = env.with("BEADS_DOLT_SERVER_SOCKET", "").with("BEADS_DOLT_AUTO_START", "0")
+		env = env.with("BEADS_DOLT_SHARED_SERVER", "0").with("BD_DOLT_SHARED_SERVER", "false")
+	}
 	if env.get("GC_BEADS_TRANSPORT") == "proxied" {
 		env = env.with("BEADS_DOLT_PROXIED_SERVER", "1")
 	} else {
