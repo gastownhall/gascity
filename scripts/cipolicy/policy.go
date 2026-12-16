@@ -450,8 +450,16 @@ const (
 	// job, nightly-summary: ubuntu-latest, timeout-minutes 5, `if: always()`,
 	// needs every other Nightly job, one python3 step fed by a dedicated
 	// needs.<job>.result env var per dependency that fails closed on anything
-	// but "success"; no new trigger, permission or secret.
-	expectedNightlyExecutionHash = "adfd68dfb5d2c4285bb6cf2ecf5a81ea1446fa54e2bf2a39aa5dd4e4581153cf"
+	// but "success"; no new trigger, permission or secret. Then (PHASE3 P3-09:
+	// the split-storage rc1 half runs on the bd that release shipped with) the
+	// tier-b job gains one step after the v1.5.0-rc1 tag fetch:
+	// `.github/scripts/install-bd-archive.sh v1.3.1` into
+	// $RUNNER_TEMP/bd-split-rc1 (BD_INSTALL_BIN_DIR), exporting
+	// GC_ACCEPTANCE_SPLIT_RC1_BD_BIN through GITHUB_ENV for the split-storage
+	// upgrade scenario's v1.5.0-rc1 half; no new job, trigger, permission or
+	// secret. Then Beads v1.3.4 -> v1.4.0 (PHASE3 P3-04, the beads v1.4.0
+	// link): the workflow BD_VERSION env value only.
+	expectedNightlyExecutionHash = "2d0aef164869595783c5d3baaed0017c58b44492a81564e7875aa1d0bc507912"
 	// Setup action: reviewed delta (Go module fetch resilience) is setup-go
 	// `cache: false` and one step right after it,
 	// `uses: ./.github/actions/go-mod-download`. Then the claude-version

@@ -867,13 +867,17 @@ const (
 // its legacy BD_OTEL_* telemetry names translated (translateBdLegacyOTELEnv),
 // so inherited and override-supplied names are treated alike;
 // readsStandardOTEL is consulted only when there is something to translate.
-// Non-bd commands (e.g. direct dolt queries) pass through untouched.
+// Non-bd commands (e.g. direct dolt queries) are otherwise passed through
+// untouched.
+//
+// Whatever the child, its env never carries bd's migrate consent
+// (WithoutBDMigrateConsentEnv): a script this runner starts runs bd too.
 func execEnvFor(name string, baseEnv []string, overrides map[string]string, readsStandardOTEL func() bool) []string {
 	if name != "bd" {
-		return mergeEnv(baseEnv, overrides)
+		return WithoutBDMigrateConsentEnv(mergeEnv(baseEnv, overrides))
 	}
 	baseEnv = append(envWithout(baseEnv, bdAutoBackupOptOutEnvKey), bdAutoBackupOptOutEnvKey+"=false")
-	return translateBdLegacyOTELEnv(mergeEnv(baseEnv, overrides), readsStandardOTEL)
+	return WithoutBDMigrateConsentEnv(translateBdLegacyOTELEnv(mergeEnv(baseEnv, overrides), readsStandardOTEL))
 }
 
 // translateBdLegacyOTELEnv rewrites the legacy BD_OTEL_METRICS_URL /

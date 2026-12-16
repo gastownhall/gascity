@@ -125,7 +125,10 @@ func withNativeDoltOpenEnvAndCredentialCommand(ctx context.Context, env map[stri
 // BEADS_ namespace and project the selected keys as one indivisible
 // environment transition.
 // BDAllowRemoteMigrateEnvKey is projected from env as well, so the linked
-// library sees it only when the caller decided it.
+// library sees it only when the caller decided it. BDAllowMigrateEnvKey is
+// projected from no env at all, so it is unset for every open whatever env
+// carries: gc never gives it (nativeDoltOpenEnvForScopeContext also drops it
+// from the env it builds).
 func withNativeDoltOpenEnvAndCredentialCommandLocked(env map[string]string, credentialCommand string) (func(), error) {
 	restoreScoped, err := withProjectedOpenEnvLocked(nativeDoltOpenEnvKeys, env, credentialCommand)
 	if err != nil {
@@ -136,7 +139,14 @@ func withNativeDoltOpenEnvAndCredentialCommandLocked(env map[string]string, cred
 		restoreScoped()
 		return nil, err
 	}
+	restoreAllowMigrate, err := withProjectedOpenEnvLocked(bdAllowMigrateOpenEnvKeys, nil, "")
+	if err != nil {
+		restoreRemoteMigrate()
+		restoreScoped()
+		return nil, err
+	}
 	return func() {
+		restoreAllowMigrate()
 		restoreRemoteMigrate()
 		restoreScoped()
 	}, nil
@@ -151,10 +161,26 @@ func withNativeDoltOpenEnvAndCredentialCommandLocked(env map[string]string, cred
 // The proxied lane decides this key itself (proxiedOnlyOpenEnvKeys).
 const BDAllowRemoteMigrateEnvKey = "BD_ALLOW_REMOTE_MIGRATE"
 
+// BDAllowMigrateEnvKey is bd's general consent to a one-way schema migration
+// of an existing database: with beads 1.4 the linked library's MigrateUp
+// reads it, and BDAllowRemoteMigrateEnvKey, from the process environment
+// before it migrates anything. gc never consents on an operator's behalf
+// (PHASE3 P3-03, OD-P3-1), so a direct native open always runs with it unset,
+// whatever the ambient environment or the caller's open env carries
+// (bdAllowMigrateOpenEnvKeys).
+const BDAllowMigrateEnvKey = "BD_ALLOW_MIGRATE"
+
 // bdRemoteMigrateOpenEnvKeys is the projection list for
-// BDAllowRemoteMigrateEnvKey. It stays out of nativeDoltOpenEnvKeys, which
-// lists the BEADS_ keys a direct open decides.
+// BDAllowRemoteMigrateEnvKey. A listed key the caller's env omits is UNSET for
+// the open window, so an ambient value never reaches the linked library. It
+// stays out of nativeDoltOpenEnvKeys, which lists the BEADS_ keys a direct
+// open decides.
 var bdRemoteMigrateOpenEnvKeys = []string{BDAllowRemoteMigrateEnvKey}
+
+// bdAllowMigrateOpenEnvKeys lists BDAllowMigrateEnvKey, which a direct open
+// projects from no env at all: it is UNSET for every open window, so neither
+// an ambient value nor a caller's env hands the linked library consent.
+var bdAllowMigrateOpenEnvKeys = []string{BDAllowMigrateEnvKey}
 
 // withProjectedOpenEnvLocked is the projection itself, parameterised by the key
 // list it decides.
@@ -316,7 +342,8 @@ func openNativeStorageWithoutAmbientEnvWithCredentialCommand(ctx context.Context
 // naming another database, another directory, or a credential command must not
 // be able to re-point it. Passing an empty scoped environment is not enough:
 // that clears only the variables gc itself projects. BDAllowRemoteMigrateEnvKey
-// is withheld too, so an inherited unlock never migrates the workspace.
+// and BDAllowMigrateEnvKey are withheld too, so an inherited unlock never
+// migrates the workspace.
 func OpenNativeDoltStoreAtWithoutAmbientEnv(ctx context.Context, scopeRoot string, opts ...NativeDoltStoreOption) (*NativeDoltStore, error) {
 	return newNativeDoltStoreAtWithoutAmbientEnv(ctx, scopeRoot, "", opts...)
 }
