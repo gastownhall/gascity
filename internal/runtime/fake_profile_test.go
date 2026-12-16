@@ -31,6 +31,7 @@ import (
 // interfaces, by name. TestOptionalInterfacesAreListed keeps it complete.
 var optionalInterfaces = map[string]reflect.Type{
 	"AttachmentObserverWithError":     reflect.TypeFor[runtime.AttachmentObserverWithError](),
+	"BackgroundWorkObserver":          reflect.TypeFor[runtime.BackgroundWorkObserver](),
 	"BackgroundWorkStopper":           reflect.TypeFor[runtime.BackgroundWorkStopper](),
 	"BackendListingProvider":          reflect.TypeFor[runtime.BackendListingProvider](),
 	"BackendsProvider":                reflect.TypeFor[runtime.BackendsProvider](),
@@ -43,6 +44,7 @@ var optionalInterfaces = map[string]reflect.Type{
 	"FencedInputProvider":             reflect.TypeFor[runtime.FencedInputProvider](),
 	"FencedInteractionProvider":       reflect.TypeFor[runtime.FencedInteractionProvider](),
 	"FreshActivityProvider":           reflect.TypeFor[runtime.FreshActivityProvider](),
+	"HeldFileProvider":                reflect.TypeFor[runtime.HeldFileProvider](),
 	"FreshLivenessObserver":           reflect.TypeFor[runtime.FreshLivenessObserver](),
 	"IdentityObserver":                reflect.TypeFor[runtime.IdentityObserver](),
 	"IdentitySidecarProvider":         reflect.TypeFor[runtime.IdentitySidecarProvider](),
@@ -53,7 +55,10 @@ var optionalInterfaces = map[string]reflect.Type{
 	"InputClearProvider":              reflect.TypeFor[runtime.InputClearProvider](),
 	"InteractionProvider":             reflect.TypeFor[runtime.InteractionProvider](),
 	"InterruptBoundaryWaitProvider":   reflect.TypeFor[runtime.InterruptBoundaryWaitProvider](),
+	"InterruptNoteProvider":           reflect.TypeFor[runtime.InterruptNoteProvider](),
 	"InterruptedTurnResetProvider":    reflect.TypeFor[runtime.InterruptedTurnResetProvider](),
+	"InventoryGate":                   reflect.TypeFor[runtime.InventoryGate](),
+	"InventoryLister":                 reflect.TypeFor[runtime.InventoryLister](),
 	"InventoryProvider":               reflect.TypeFor[runtime.InventoryProvider](),
 	"KeyedNudgeProvider":              reflect.TypeFor[runtime.KeyedNudgeProvider](),
 	"ListingAttestation":              reflect.TypeFor[runtime.ListingAttestation](),
@@ -62,6 +67,7 @@ var optionalInterfaces = map[string]reflect.Type{
 	"LivenessObserverWithError":       reflect.TypeFor[runtime.LivenessObserverWithError](),
 	"ProcessTableScanner":             reflect.TypeFor[runtime.ProcessTableScanner](),
 	"ProgramCaptureHealer":            reflect.TypeFor[runtime.ProgramCaptureHealer](),
+	"ProgramStatusHoldProvider":       reflect.TypeFor[runtime.ProgramStatusHoldProvider](),
 	"ProgramStatusProvider":           reflect.TypeFor[runtime.ProgramStatusProvider](),
 	"ProgramStatusShadowProvider":     reflect.TypeFor[runtime.ProgramStatusShadowProvider](),
 	"RelaunchProvider":                reflect.TypeFor[runtime.RelaunchProvider](),
@@ -72,8 +78,11 @@ var optionalInterfaces = map[string]reflect.Type{
 	"SessionEventProvider":            reflect.TypeFor[runtime.SessionEventProvider](),
 	"SessionObjectKiller":             reflect.TypeFor[runtime.SessionObjectKiller](),
 	"SessionRosterProvider":           reflect.TypeFor[runtime.SessionRosterProvider](),
+	"SharedListing":                   reflect.TypeFor[runtime.SharedListing](),
 	"SleepCapabilityProvider":         reflect.TypeFor[runtime.SleepCapabilityProvider](),
+	"StartupNudgeHandbackProvider":    reflect.TypeFor[runtime.StartupNudgeHandbackProvider](),
 	"SteerCapabilityProvider":         reflect.TypeFor[runtime.SteerCapabilityProvider](),
+	"TmuxSubtreeFence":                reflect.TypeFor[runtime.TmuxSubtreeFence](),
 	"TransportCapabilityProvider":     reflect.TypeFor[runtime.TransportCapabilityProvider](),
 	"TurnEventProvider":               reflect.TypeFor[runtime.TurnEventProvider](),
 	"TurnFenceProvider":               reflect.TypeFor[runtime.TurnFenceProvider](),
@@ -206,7 +215,8 @@ func execV2Pack(t *testing.T) string {
 // answer from a fixed trait (sleep capability, fresh reads, an identity
 // sidecar, a transport, an idle-proof budget, a turn-interrupt mode, input
 // fencing, response fencing, local transcripts, a steer mode, observable
-// identity, v2 readiness), or no backend checked.
+// identity, v2 readiness, an available inventory, an attested listing, a
+// process-table scan), or no backend checked.
 func TestFakeProfilesMatchTheirBackends(t *testing.T) {
 	backends := productionBackends(t)
 	for p := runtime.ProfileTmux; p <= runtime.ProfileExecV2; p++ {
@@ -231,7 +241,7 @@ func TestFakeProfilesMatchTheirBackends(t *testing.T) {
 // traits are p's answers to the optional interfaces that report a backend's
 // fixed traits, "-" for one it does not implement.
 func traits(p runtime.Provider) string {
-	out := []string{"-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-"}
+	out := []string{"-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-"}
 	if s, ok := p.(runtime.SleepCapabilityProvider); ok {
 		out[0] = string(s.SleepCapability("s"))
 	}
@@ -268,6 +278,15 @@ func traits(p runtime.Provider) string {
 	if f, ok := p.(runtime.V2ReadinessReporter); ok {
 		missing, err := f.V2Readiness()
 		out[11] = fmt.Sprintf("%v/%v", missing, err)
+	}
+	if f, ok := p.(runtime.InventoryGate); ok {
+		out[12] = strconv.FormatBool(f.InventoryAvailable())
+	}
+	if f, ok := p.(runtime.ListingAttestation); ok {
+		out[13] = strconv.FormatBool(f.ListRunningComplete())
+	}
+	if f, ok := p.(runtime.ConditionalProcessTableScanner); ok {
+		out[14] = strconv.FormatBool(f.CanScanProcessTable())
 	}
 	return strings.Join(out, " ")
 }
@@ -650,6 +669,79 @@ func (b *profileBackgroundStopSpy) StopBackgroundWork(ctx context.Context, name 
 	return b.result
 }
 
+// A profiled tmux must reach the backend's background-work observation and
+// pass its answer back.
+func TestTmuxProfileForwardsBackgroundWorkObservation(t *testing.T) {
+	for _, tc := range []struct {
+		session string
+		hasWork bool
+		result  error
+	}{
+		{session: "s-true", hasWork: true, result: nil},
+		{session: "s-false", hasWork: false, result: nil},
+		{session: "s-unsupported", hasWork: false, result: runtime.ErrInteractionUnsupported},
+		{session: "s-unavailable", hasWork: false, result: runtime.ErrRuntimeUnavailable},
+	} {
+		b := &profileBackgroundWorkSpy{FullFake: runtime.FullFake{Fake: runtime.NewFake()}, hasWork: tc.hasWork, result: tc.result}
+		p := runtime.NewFakeProfile(runtime.ProfileTmux, b)
+		obs, ok := p.(runtime.BackgroundWorkObserver)
+		if !ok {
+			t.Fatal("tmux profile lacks BackgroundWorkObserver")
+		}
+		got, err := obs.HasBackgroundWork(tc.session)
+		if !errors.Is(err, tc.result) {
+			t.Fatalf("HasBackgroundWork error = %v, want %v", err, tc.result)
+		}
+		if got != tc.hasWork {
+			t.Fatalf("HasBackgroundWork = %v, want %v", got, tc.hasWork)
+		}
+		if b.calls != 1 || b.name != tc.session {
+			t.Fatalf("HasBackgroundWork did not forward session: %+v", b)
+		}
+	}
+}
+
+type profileBackgroundWorkSpy struct {
+	runtime.FullFake
+	name    string
+	hasWork bool
+	result  error
+	calls   int
+}
+
+func (b *profileBackgroundWorkSpy) HasBackgroundWork(name string) (bool, error) {
+	b.name = name
+	b.calls++
+	return b.hasWork, b.result
+}
+
+// Kills a FullFake whose default background-work observation does not report
+// no work for a live session, fails to wrap ErrSessionNotFound for a missing
+// one, or does not record the calls.
+func TestFullFakeHasBackgroundWorkDefault(t *testing.T) {
+	f := runtime.NewFake()
+	b := runtime.FullFake{Fake: f}
+	if err := f.Start(t.Context(), "live", runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	if hasWork, err := b.HasBackgroundWork("live"); hasWork || err != nil {
+		t.Fatalf("HasBackgroundWork(live) = %v, %v; want false, nil", hasWork, err)
+	}
+	if hasWork, err := b.HasBackgroundWork("missing"); hasWork || !errors.Is(err, runtime.ErrSessionNotFound) {
+		t.Fatalf("HasBackgroundWork(missing) = %v, %v; want false, wrapped ErrSessionNotFound", hasWork, err)
+	}
+	var gotCalls []string
+	for _, c := range f.SnapshotCalls() {
+		if c.Method == "HasBackgroundWork" {
+			gotCalls = append(gotCalls, c.Method+" "+c.Name)
+		}
+	}
+	wantCalls := []string{"HasBackgroundWork live", "HasBackgroundWork missing"}
+	if !slices.Equal(gotCalls, wantCalls) {
+		t.Fatalf("calls = %q, want %q", gotCalls, wantCalls)
+	}
+}
+
 // corpseBackend is a full fake whose liveness read reports corpses.
 type corpseBackend struct {
 	runtime.FullFake
@@ -691,5 +783,36 @@ func TestExecV2ProfileObservesACorpsesIdentity(t *testing.T) {
 	}
 	if _, err := runtime.NewFakeProfile(runtime.ProfileExec, b).(runtime.IdentityObserver).ObserveIdentity("dead"); !errors.Is(err, runtime.ErrRuntimeUnavailable) {
 		t.Errorf("exec profile, not v2-ready: %v, want ErrRuntimeUnavailable", err)
+	}
+}
+
+// gatedInventory is a full fake whose inventory is gated as available.
+type gatedInventory struct {
+	runtime.FullFake
+	available bool
+}
+
+func (g gatedInventory) InventoryAvailable() bool { return g.available }
+
+// Kills an InventoryFor that offers an inventory its provider gated off
+// (a script that is not v2-ready), or withholds an ungated one (tmux).
+func TestInventoryFor(t *testing.T) {
+	full := runtime.FullFake{Fake: runtime.NewFake()}
+	for name, tc := range map[string]struct {
+		p    runtime.Provider
+		want bool
+	}{
+		"no inventory":    {runtime.NewFake(), false},
+		"ungated":         {full, true},
+		"gated off":       {gatedInventory{full, false}, false},
+		"gated on":        {gatedInventory{full, true}, true},
+		"exec profile":    {runtime.NewFakeProfile(runtime.ProfileExec, full), false},
+		"exec v2 profile": {runtime.NewFakeProfile(runtime.ProfileExecV2, full), true},
+		"tmux profile":    {runtime.NewFakeProfile(runtime.ProfileTmux, full), true},
+		"nil":             {nil, false},
+	} {
+		if inv, ok := runtime.InventoryFor(tc.p); ok != tc.want || ok != (inv != nil) {
+			t.Errorf("%s: InventoryFor = %v, %v; want %v", name, inv, ok, tc.want)
+		}
 	}
 }

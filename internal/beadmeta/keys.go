@@ -48,19 +48,37 @@ const (
 	// AwaitingHumanMetadataKey, on a claimed work bead, names the session
 	// (its ID) whose claim asked a person and is waiting on their decision:
 	// an approval asked by mail. While the key names the seat holding the
-	// claim (AwaitsHuman), the work ladder only nudges it, an hour after the
-	// ask and hourly after that: it never recycles or releases it, and raises
-	// none of the escalations its pacing would (started_recycled,
-	// started_unanswered, release_unfinished). A nudge the seat cannot take
-	// still counts toward nudge_refused, and a release already in flight that
-	// raced the claim's start still raises release_raced_start. The asking
-	// agent writes it with its request and clears it when it works the step
-	// again: the wait ends in a turn of the seat (or when the claim closes),
-	// and the hourly nudge is what takes up an answer whose turn died before
-	// it could clear the key. It names its seat, not the step: a claim
-	// released and taken by another seat is that seat's work, whatever the
-	// key still says, and no dispatch path reads it.
-	AwaitingHumanMetadataKey  = "gc.awaiting_human"
+	// claim (AwaitsHuman), the work ladder never recycles or releases it, and
+	// raises none of the escalations its pacing would (started_recycled,
+	// started_unanswered, release_unfinished). While the seat's own turns
+	// show the newest ended turn completed, it nudges the claim only a day
+	// after the ask or after its last nudge, however long the person takes:
+	// that takes up an answer that started no turn of the seat (a reply that
+	// asks for none, a wake that failed). Any other reading (a turn open, the
+	// newest turn failed, canceled or ended with no status, no turn) or none
+	// keeps it nudged an hour after the ask or after its last nudge, at once
+	// when that is already past, so a turn the answer started that died is
+	// redriven. A nudge the seat cannot take still counts toward
+	// nudge_refused, and a release already in flight that raced the claim's
+	// start still raises release_raced_start. The asking agent writes it with
+	// its request and clears it when it works the step again: the wait ends
+	// in a turn of the seat (or when the claim closes), and those nudges are
+	// what take up an answer whose turn died, or never started, before it
+	// could clear the key. It names its seat, not the step: a claim released
+	// and taken by another seat is that seat's work, whatever the key still
+	// says, and no dispatch path reads it.
+	AwaitingHumanMetadataKey = "gc.awaiting_human"
+	// BackoffCountMetadataKey, BackoffLastSetMetadataKey and
+	// BackoffUntilMetadataKey are the wake-backoff metadata an external actor
+	// writes on a work bead it is blocked on, out of band (the controller never
+	// writes them): the backoff's streak count, the RFC3339 instant it was last
+	// set (the anchor the controller's external-update invalidation measures
+	// from), and the RFC3339 deadline before which that one bead does not wake
+	// its assignee. The controller only reads them
+	// (applyWakeBackoffMetadata, cmd/gc/compute_awake_backoff.go).
+	BackoffCountMetadataKey   = "gc.backoff_count"
+	BackoffLastSetMetadataKey = "gc.backoff_last_set"
+	BackoffUntilMetadataKey   = "gc.backoff_until"
 	BondMetadataKey           = "gc.bond"
 	BondVarsMetadataKey       = "gc.bond_vars"
 	BoundStepIDMetadataKey    = "gc.bound_step_id"
@@ -212,6 +230,7 @@ const (
 	DrainUnprojectedBlockersMetadataKey  = "gc.drain_unprojected_blockers"
 	DurationMsMetadataKey                = "gc.duration_ms"
 	DynamicFragmentMetadataKey           = "gc.dynamic_fragment"
+	ExcludeClaimantsMetadataKey          = "gc.exclude_claimants"
 	ExclusiveDrainReservationMetadataKey = "gc.exclusive_drain_reservation"
 	ExecutionRigContextMetadataKey       = "gc.execution_rig_context"
 	ExecutionRoutedToMetadataKey         = "gc.execution_routed_to"
@@ -376,12 +395,31 @@ const (
 	// resumed attempt can tell a row it wrote from content the destination
 	// already owned.
 	InfraMigratedFromMetadataKey = "gc.infra_migrated_from"
-	// MigratedCrossEdgesMetadataKey records, on a bead the rig importer moved
-	// into the city binding, the cross-boundary edges it did not copy: a JSON
-	// list of {dir, type, other, other_status_at_import, payload, action}. No
-	// cross-store edge is ever written, so this keeps the history readable;
-	// the rig's retained-source backup is authoritative for a reverse.
+	// InfraReversedFromMetadataKey stamps a bead the reverse migration (`gc
+	// storage migrate --to-work` or --to-rigs) copied out of a binding back
+	// into a work or rig store, with the binding and the run, so a resumed
+	// reverse can tell a row it wrote from one the store already held, and
+	// --abort-reverse removes exactly those rows.
+	InfraReversedFromMetadataKey = "gc.infra_reversed_from"
+	// MigratedCrossEdgesMetadataKey records, on a bead, the cross-boundary
+	// edges a writer dropped rather than write across stores: a JSON list of
+	// {dir, type, other, other_status_at_import, payload, action}. No
+	// cross-store edge is ever written, so this keeps the history readable.
+	// The rig importer records it on a bead it moved into the city binding,
+	// where the rig's retained-source backup is authoritative for a reverse.
+	// `gc doctor --fix` records it on a work row whose malformed "<type>:<id>"
+	// blocks literal it removed because only the binding holds <id>; there
+	// the entry, payload included, is the only trace of that edge.
 	MigratedCrossEdgesMetadataKey = "gc.migrated_cross_edges"
+	// MigratedParkedHoldMetadataKey records, on a bead a storage migration
+	// carried into a class binding, the hold bd parked it with in its
+	// source store and the binding cannot record (an undated deferral, or a
+	// status such as blocked, pinned or hooked): a JSON object
+	// {status, defer_until}. The binding holds such a bead with a defer_until
+	// far in the future instead, so it stays out of every ready view, and
+	// the reverse migration (`gc storage migrate --to-work`) restores the
+	// recorded status and defer_until from it.
+	MigratedParkedHoldMetadataKey = "gc.migrated_parked_hold"
 	// TriggerBeadStoreRefMetadataKey records the store ref of the bead named by
 	// TriggerBeadIDMetadataKey. Like that key it is controller demand
 	// bookkeeping and never reaches the session's shell.
@@ -390,6 +428,7 @@ const (
 	WorkBranchMetadataKey          = "gc.work_branch"
 	WorkCommitMetadataKey          = "gc.work_commit"
 	WorkDirMetadataKey             = "gc.work_dir"
+	WorkDirReleasedAtMetadataKey   = "gc.work_dir_released_at"
 	WorkOutcomeMetadataKey         = "gc.work_outcome"
 	WorkVerificationMetadataKey    = "gc.work_verification"
 	WorktreeBaseRefMetadataKey     = "gc.worktree_base_ref"
@@ -410,6 +449,11 @@ const (
 	// through any route, an explicit RoutedToMetadataKey included — see
 	// workflowTopologyIsNonExecutable in cmd/gc (#5900).
 	WorkflowExpandedMetadataKey = "gc.workflow_expanded"
+	// HandoffBeadIDMetadataKey is the optional successor pointer a closer may
+	// stamp alongside WorkOutcomeMetadataKey = "blocked": the bead that now
+	// carries the blocked work. It is read-only information (`gc graph` shows
+	// it next to the blocker); nothing rewires dependents from it.
+	HandoffBeadIDMetadataKey = "gc.handoff_bead_id"
 )
 
 // InitiatorMetadataKey records who launched a piece of work: the key id (kid)
@@ -417,10 +461,24 @@ const (
 // routed bead or a generic bead. The kid names the key that signed the grant,
 // so it identifies a person only when each principal signs with a key of
 // their own, and the same launcher's work carries a new value after a key
-// rotation. It is server-owned. The generic bead API refuses a client-supplied
-// value, and nothing is stamped when the request carried no verified
-// principal.
+// rotation. On the API it is server-owned: the generic bead API refuses a
+// client-supplied value, and a request with no verified principal stamps
+// nothing. Two writers copy a value instead of verifying a grant. The drain
+// dispatcher copies its run root's value onto each item workflow root it
+// instantiates, so that copy is as trustworthy as the run root's. A local
+// `gc sling` run from inside a session stamps the initiator of the work that
+// session has claimed (cmd/gc sling_inherit.go). Such a value is only as
+// trustworthy as the stamp it was copied from and the session identity in the
+// caller's environment, and nothing on the bead tells it apart from a
+// grant-verified one.
 const InitiatorMetadataKey = "gc.initiator"
+
+// OwnerNamespaceMetadataKey is the creation stamp a rig with federation =
+// "rig" writes on every row created through its guarded store: the rig's
+// identity namespace ("<rig>/" under the actor fold). It marks a gc-created row
+// that carries no owner identity as the creating city's. Only that store
+// writes it.
+const OwnerNamespaceMetadataKey = "gc.owner_namespace"
 
 // Work-record metadata keys (ADR-0009). These bind a work bead to its claim
 // and its outcome so observability/eval can answer "what work was done, by
@@ -440,9 +498,19 @@ const InitiatorMetadataKey = "gc.initiator"
 //     (not a bare "gc.commit") to avoid collision with future commit concepts.
 //   - WorkVerificationMetadataKey ("gc.work_verification") — the verification
 //     record (gate result, "manual", or a link) backing a shipped outcome.
+//   - HandoffBeadIDMetadataKey ("gc.handoff_bead_id") — optional; on a
+//     "blocked" close, the successor bead carrying the work. Never required by
+//     the close gate and never acted on automatically: dependents stay wired to
+//     the blocked bead until an agent re-points them.
 //
 // The set of valid WorkOutcomeMetadataKey values and the "shipped requires a
 // commit on the branch" rule live with the close gate in cmd/gc.
+
+// WorkDirReleasedAtMetadataKey ("gc.work_dir_released_at") is a best-effort
+// RFC3339 timestamp stamped onto a workflow root by workflow-finalize when the
+// workflow's outcome is Pass and the root carries WorkDirMetadataKey. It is a
+// voluntary end-of-use hint for the borrow-veto reaper scan, never
+// authoritative on its own — a write failure here must not abort finalize.
 
 // FormulaVarPrefix is the dynamic key prefix under which formula-supplied
 // variables are written as gc.var.<name>. The suffix is open-world (a
@@ -523,8 +591,8 @@ const (
 	MoleculeIDMetadataKey = "molecule_id"
 
 	// MoleculeFailedMetadataKey marks the beads of a partially-instantiated
-	// molecule as failed (value "true"). Written best-effort by
-	// internal/molecule markFailed on instantiation error paths; read by
+	// molecule as failed (value "true"). Written by internal/molecule
+	// markFailed on instantiation error paths; read by
 	// dispatch/sling/cmd/gc to skip or close failed roots.
 	MoleculeFailedMetadataKey = "molecule_failed"
 
@@ -580,6 +648,9 @@ var KnownMetadataKeys = []string{
 	AttemptLogMetadataKey,
 	AttemptMetadataKey,
 	AwaitingHumanMetadataKey,
+	BackoffCountMetadataKey,
+	BackoffLastSetMetadataKey,
+	BackoffUntilMetadataKey,
 	BondMetadataKey,
 	BondVarsMetadataKey,
 	BoundStepIDMetadataKey,
@@ -643,6 +714,7 @@ var KnownMetadataKeys = []string{
 	DrainUnprojectedBlockersMetadataKey,
 	DurationMsMetadataKey,
 	DynamicFragmentMetadataKey,
+	ExcludeClaimantsMetadataKey,
 	ExclusiveDrainReservationMetadataKey,
 	ExecutionRigContextMetadataKey,
 	ExecutionRoutedToMetadataKey,
@@ -665,6 +737,7 @@ var KnownMetadataKeys = []string{
 	GateTypeMetadataKey,
 	GCExemptMetadataKey,
 	Graphv2RootKeyMetadataKey,
+	HandoffBeadIDMetadataKey,
 	IdempotencyKeyMetadataKey,
 	InitiatorMetadataKey,
 	InputConvoyIDMetadataKey,
@@ -689,6 +762,7 @@ var KnownMetadataKeys = []string{
 	OutcomeMetadataKey,
 	OutputJSONMetadataKey,
 	OutputJSONRequiredMetadataKey,
+	OwnerNamespaceMetadataKey,
 	ParentBeadIDMetadataKey,
 	ParentConvoyIDMetadataKey,
 	PartialFragmentMetadataKey,
@@ -747,12 +821,15 @@ var KnownMetadataKeys = []string{
 	TerminalMetadataKey,
 	TriggerBeadIDMetadataKey,
 	InfraMigratedFromMetadataKey,
+	InfraReversedFromMetadataKey,
 	MigratedCrossEdgesMetadataKey,
+	MigratedParkedHoldMetadataKey,
 	TriggerBeadStoreRefMetadataKey,
 	TruncatedMetadataKey,
 	WorkBranchMetadataKey,
 	WorkCommitMetadataKey,
 	WorkDirMetadataKey,
+	WorkDirReleasedAtMetadataKey,
 	WorkOutcomeMetadataKey,
 	WorkVerificationMetadataKey,
 	WorktreeBaseRefMetadataKey,
@@ -774,6 +851,34 @@ var KnownMetadataPrefixes = []string{
 	FormulaVarPrefix,
 	IdemPrefix,
 }
+
+// WorktreeOwnershipEvidenceKeys are the eight worktree-ownership keys a
+// provisioner publishes onto a bead after `gc worktree ensure` succeeds. With
+// a work dir (WorkDirMetadataKey or LegacyWorkDirMetadataKey) and
+// WorkBranchMetadataKey they are the complete evidence the controller turns
+// into the verified spec it starts that bead's session in. Their presence is
+// what makes a bead's work dir a managed worktree rather than a plain
+// directory.
+var WorktreeOwnershipEvidenceKeys = []string{
+	WorktreeRepoMetadataKey,
+	WorktreeRootMetadataKey,
+	WorktreeBaseRefMetadataKey,
+	WorktreeBaseSHAMetadataKey,
+	WorktreeCreatorMetadataKey,
+	WorktreeOwnerMetadataKey,
+	WorktreeGenerationMetadataKey,
+	WorktreeLifecycleMetadataKey,
+}
+
+// ManagedWorktreeEvidenceKeys are every key of a bead's managed-worktree
+// evidence: the work dir pair, the branch and the eight ownership keys. The
+// evidence binds that one bead (the worktree's provenance names it), so a
+// bead cloned from it must not inherit any of them.
+var ManagedWorktreeEvidenceKeys = append([]string{
+	WorkDirMetadataKey,
+	LegacyWorkDirMetadataKey,
+	WorkBranchMetadataKey,
+}, WorktreeOwnershipEvidenceKeys...)
 
 // SessionAffinityMetadataKeys are the metadata keys that pin a work bead to a
 // particular live session through continuation-group routing. They must be
