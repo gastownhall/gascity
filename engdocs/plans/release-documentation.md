@@ -1,6 +1,6 @@
 # Release documentation and first run
 
-Status: Active on 2026-12-15. [PR #10052](https://github.com/gastownhall/gascity/pull/10052)
+Status: Active on 2026-12-16. [PR #10052](https://github.com/gastownhall/gascity/pull/10052)
 includes the [tested README](https://github.com/gastownhall/gascity/blob/0d34c36c7/README.md).
 The comparison is with `main` at
 `fddac02db` and the [1.5.2 release](https://github.com/gastownhall/gascity/releases/tag/v1.5.2).
@@ -42,6 +42,33 @@ read the version markers, flagged both the city and rig as potentially
 incompatible and stopped. All 82 files under the two `.beads` directories
 had identical paths and SHA-256 hashes before and after.
 
+## Live Quickstart on 1.5.2
+
+On December 16, Claude Code ran the [Quickstart](../../docs/getting-started/quickstart.md)
+at `ebf466d9a` in two isolated Linux cities. Homebrew installed Gas City
+1.5.2, Beads 1.4.0 and Dolt 2.8.4. Both cities used the same split storage
+and detached supervisor setup as the README trials.
+
+In the first city, both writers showed `RUNNING` but produced no files.
+Pack 0.1.6 used `bd show` for a step in SQLite. The same ID resolved
+through `gc bd show`. Changing the two TOML files and restarting left
+`packs.lock` on 0.1.6. After the [pack update](../../docs/getting-started/troubleshooting.md#the-writers-keep-reporting-issue-not-found)
+with `gc import upgrade`, both writers and the reviewer finished the
+original run without a second launch.
+
+The second city used pack 0.1.7 before adding the rig. Times are UTC
+from the event log. Both runs used the same project.
+
+| Run | Writers started | Last writer closed | Review started | Completed |
+|---|---|---|---|---|
+| `gcg-1025`, greet Ada | 05:50:20, 05:50:20 | 05:51:43 | 05:51:53 | 05:52:40 |
+| `gcg-2049`, add a default greeting | 05:53:18, 05:53:19 | 05:56:38 | 05:56:50 | 05:58:41 |
+
+All three runs needed the [final step recovery](../../docs/getting-started/troubleshooting.md#finalize-workflow-is-stuck).
+Each API response then showed `completed`. The reports said `PASS`.
+Running the tests and scripts independently confirmed `Hello, Ada!` and,
+after the edit, `Hello, world!` with no argument.
+
 ## Remaining work
 
 1. **Review, merge and check publication.** On 2026-12-15 the live
@@ -50,10 +77,8 @@ had identical paths and SHA-256 hashes before and after.
    backup warning precedes Homebrew commands, the 1.4 migration is explicit,
    the banner links work, and the [live Quickstart](https://docs.gascity.com/getting-started/quickstart)
    and [agent index](https://docs.gascity.com/llms.txt) describe the team.
-2. **Run the published path with a real provider.** Start with Homebrew
-   and a signed-in CLI. Follow the Quickstart and Tutorials 01-07 on the
-   release. Check the two independent steps, review, report and actual test
-   result. Record any recovery needed. The [RC manifests](../../test/acceptance/tutorial_goldens/manifests_test.go)
+2. **Walk through Tutorials 01-07 with a real provider.** Use the release
+   and record any recovery needed. The [RC manifests](../../test/acceptance/tutorial_goldens/manifests_test.go)
    were updated for #8749 in [#8912](https://github.com/gastownhall/gascity/pull/8912).
    They cover tutorials separately from the README and Quickstart.
 3. **Check the next release before removing the workarounds.**
