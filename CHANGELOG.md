@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-12-16
+
 Gas City 1.5.3 is a hotfix release on the 1.5.2 line. It fixes the five
 vulnerabilities that govulncheck reports for 1.5.2, and it lets a city use a
 Beads Cloud project, attached with `bd connect`, through bd 1.4.0 or newer:
