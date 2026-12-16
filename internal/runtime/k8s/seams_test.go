@@ -179,7 +179,7 @@ func TestSeamsK8sStageAndTeardown(t *testing.T) {
 
 	// Stage on an absent session no-ops (CopyTo returns nil when no pod).
 	ghost := &k8sPlace{p: p, name: "ghost"}
-	if err := ghost.Stage(ctx, []runtime.CopyEntry{{Src: "/nope", RelDst: "x"}}); err != nil {
+	if err := ghost.Stage(ctx, []runtime.CopyEntry{{Src: absentHostPath(t, "nope"), RelDst: "x"}}); err != nil {
 		t.Fatalf("Stage(no pod) = %v; want nil (best-effort)", err)
 	}
 

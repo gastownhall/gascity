@@ -3,6 +3,7 @@ package k8s
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -315,12 +316,13 @@ func newDialogProvider(pane *fakePane) *Provider {
 	return p
 }
 
-func dialogStartConfig() runtime.Config {
+func dialogStartConfig(t *testing.T) runtime.Config {
+	t.Helper()
 	return runtime.Config{
 		Command:      "claude --settings .gc/settings.json",
 		ProcessNames: []string{"claude"},
 		Nudge:        startupNudge,
-		Env:          map[string]string{"GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_CITY": absentHostPath(t, "city")},
 	}
 }
 
@@ -371,7 +373,7 @@ func TestStartupDialogsStartAcceptsBeforeLivenessAndNudge(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				pane := &fakePane{dialogOpen: true, cursorOnTrust: true}
 				p := newDialogProvider(pane)
-				cfg := dialogStartConfig()
+				cfg := dialogStartConfig(t)
 				mutate(&cfg)
 
 				if err := p.Start(context.Background(), "gc-test-agent", cfg); err != nil {
@@ -396,7 +398,7 @@ func TestStartupDialogsStartAcceptsWithoutNudge(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pane := &fakePane{dialogOpen: true, cursorOnTrust: true}
 		p := newDialogProvider(pane)
-		cfg := dialogStartConfig()
+		cfg := dialogStartConfig(t)
 		cfg.Nudge = ""
 
 		if err := p.Start(context.Background(), "gc-test-agent", cfg); err != nil {
@@ -418,7 +420,7 @@ func TestStartupDialogsStartDelayedDialog(t *testing.T) {
 		pane := &fakePane{dialogOpen: true, cursorOnTrust: true, blankFrames: 4}
 		p := newDialogProvider(pane)
 
-		if err := p.Start(context.Background(), "gc-test-agent", dialogStartConfig()); err != nil {
+		if err := p.Start(context.Background(), "gc-test-agent", dialogStartConfig(t)); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
 		assertAcceptedBeforeNudge(t, pane)
@@ -432,7 +434,7 @@ func TestStartupDialogsStartBlankPaneEnds(t *testing.T) {
 		pane := &fakePane{blankFrames: 1 << 30}
 		p := newDialogProvider(pane)
 
-		if err := p.Start(context.Background(), "gc-test-agent", dialogStartConfig()); err != nil {
+		if err := p.Start(context.Background(), "gc-test-agent", dialogStartConfig(t)); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
 		if pane.count("capture") < 2 {
@@ -497,7 +499,7 @@ func TestStartupDialogsRelaunchClearsHistoryAndAcceptsDelayedDialog(t *testing.T
 				pane := &fakePane{dialogOpen: true, cursorOnTrust: true, blankFrames: blank, history: oldTurnPrompt}
 				p := newWarmDialogProvider(pane)
 
-				if err := p.Relaunch(context.Background(), "s", dialogStartConfig()); err != nil {
+				if err := p.Relaunch(context.Background(), "s", dialogStartConfig(t)); err != nil {
 					t.Fatalf("Relaunch: %v", err)
 				}
 				cleared := pane.index("clear-history")
@@ -551,7 +553,7 @@ func TestStartupDialogsSkippedWhenNotEnabled(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					pane := &fakePane{history: oldTurnPrompt}
 					p := newDialogProvider(pane)
-					cfg := dialogStartConfig()
+					cfg := dialogStartConfig(t)
 					mutate(&cfg)
 
 					if err := op(p, cfg); err != nil {
@@ -612,9 +614,9 @@ func TestStartupDialogsCancellation(t *testing.T) {
 				var err error
 				if tc.relaunch {
 					addRunningPod(fake, "gc-test-agent", "gc-test-agent")
-					err = p.Relaunch(ctx, "gc-test-agent", dialogStartConfig())
+					err = p.Relaunch(ctx, "gc-test-agent", dialogStartConfig(t))
 				} else {
-					err = p.Start(ctx, "gc-test-agent", dialogStartConfig())
+					err = p.Start(ctx, "gc-test-agent", dialogStartConfig(t))
 				}
 				if !errors.Is(err, want) {
 					t.Fatalf("error = %v, want %v", err, want)
@@ -676,9 +678,9 @@ func TestStartupDialogsTransportFailuresAreBestEffort(t *testing.T) {
 				var err error
 				if tc.relaunch {
 					addRunningPod(p.ops.(*fakeK8sOps), "gc-test-agent", "gc-test-agent")
-					err = p.Relaunch(context.Background(), "gc-test-agent", dialogStartConfig())
+					err = p.Relaunch(context.Background(), "gc-test-agent", dialogStartConfig(t))
 				} else {
-					err = p.Start(context.Background(), "gc-test-agent", dialogStartConfig())
+					err = p.Start(context.Background(), "gc-test-agent", dialogStartConfig(t))
 				}
 				if err != nil {
 					t.Fatalf("a best-effort %s failure failed the operation: %v", tc.failOn, err)
@@ -715,13 +717,13 @@ func TestStartupDialogsTransportFailuresAreBestEffort(t *testing.T) {
 // warning names it, and the initial nudge is withheld so its Enter cannot
 // answer the dialog.
 func TestStartupDialogsTrustSelection(t *testing.T) {
-	ops := map[string]func(*Provider) error{
-		"start": func(p *Provider) error {
-			return p.Start(context.Background(), "gc-test-agent", dialogStartConfig())
+	ops := map[string]func(*testing.T, *Provider) error{
+		"start": func(t *testing.T, p *Provider) error {
+			return p.Start(context.Background(), "gc-test-agent", dialogStartConfig(t))
 		},
-		"relaunch": func(p *Provider) error {
+		"relaunch": func(t *testing.T, p *Provider) error {
 			addRunningPod(p.ops.(*fakeK8sOps), "gc-test-agent", "gc-test-agent")
-			return p.Relaunch(context.Background(), "gc-test-agent", dialogStartConfig())
+			return p.Relaunch(context.Background(), "gc-test-agent", dialogStartConfig(t))
 		},
 	}
 	for opName, op := range ops {
@@ -730,7 +732,7 @@ func TestStartupDialogsTrustSelection(t *testing.T) {
 				pane := &fakePane{dialogOpen: true}
 				p := newDialogProvider(pane)
 
-				if err := op(p); err != nil {
+				if err := op(t, p); err != nil {
 					t.Fatalf("%s: %v", opName, err)
 				}
 				if move, accept := pane.index("move"), pane.index("accept"); move < 0 || move > accept {
@@ -746,7 +748,7 @@ func TestStartupDialogsTrustSelection(t *testing.T) {
 				var stderr strings.Builder
 				p.stderr = &stderr
 
-				if err := op(p); err != nil {
+				if err := op(t, p); err != nil {
 					t.Fatalf("%s failed a live session left on an unconfirmed dialog: %v", opName, err)
 				}
 				if pane.count("move") == 0 {
@@ -785,9 +787,10 @@ var dialogOps = map[string]func(context.Context, *Provider, runtime.Config) erro
 
 // worktreeDialogConfig runs the agent in a linked worktree of the rig's
 // repository, which the pod names /workspace/rig/ga-1-fix.
-func worktreeDialogConfig() runtime.Config {
-	cfg := dialogStartConfig()
-	cfg.WorkDir = "/workspace/rig/ga-1-fix"
+func worktreeDialogConfig(t *testing.T) runtime.Config {
+	t.Helper()
+	cfg := dialogStartConfig(t)
+	cfg.WorkDir = filepath.Join(cfg.Env["GC_CITY"], "rig", "ga-1-fix")
 	return cfg
 }
 
@@ -807,7 +810,7 @@ func TestStartupDialogsExternalImportsInPodRepositoryAccepted(t *testing.T) {
 				p := newDialogProvider(pane)
 				p.prebaked = true // no host files to stage for the rig work dir
 
-				if err := op(context.Background(), p, worktreeDialogConfig()); err != nil {
+				if err := op(context.Background(), p, worktreeDialogConfig(t)); err != nil {
 					t.Fatalf("%s: %v", opName, err)
 				}
 				if want := []string{"/workspace/rig/ga-1-fix"}; !slices.Equal(pane.gitDirs, want) {
@@ -849,7 +852,7 @@ func TestStartupDialogsExternalImportsLeftForHumanWithholdNudge(t *testing.T) {
 					var stderr strings.Builder
 					p.stderr = &stderr
 
-					if err := op(context.Background(), p, worktreeDialogConfig()); err != nil {
+					if err := op(context.Background(), p, worktreeDialogConfig(t)); err != nil {
 						t.Fatalf("%s failed a live session left on the imports modal: %v", opName, err)
 					}
 					if pane.index("accept") < 0 {
@@ -908,7 +911,7 @@ func TestStartupDialogsDeadSessionReportedWithinSettle(t *testing.T) {
 					}
 
 					began := time.Now()
-					err := op(ctx, p, dialogStartConfig())
+					err := op(ctx, p, dialogStartConfig(t))
 					if !errors.Is(err, runtime.ErrSessionDiedDuringStartup) {
 						t.Fatalf("error = %v, want ErrSessionDiedDuringStartup", err)
 					}
@@ -938,7 +941,7 @@ func TestStartupDialogsTransportBlipRetried(t *testing.T) {
 				pane := &fakePane{dialogOpen: true, cursorOnTrust: true, captureBlips: 1}
 				p := newDialogProvider(pane)
 
-				if err := op(context.Background(), p, dialogStartConfig()); err != nil {
+				if err := op(context.Background(), p, dialogStartConfig(t)); err != nil {
 					t.Fatalf("%s: %v", opName, err)
 				}
 				assertAcceptedBeforeNudge(t, pane)
@@ -961,7 +964,7 @@ func TestStartupDialogsCleanPassClearsRecord(t *testing.T) {
 		}
 		p := newDialogProvider(pane)
 
-		if err := dialogOps["relaunch"](context.Background(), p, dialogStartConfig()); err != nil {
+		if err := dialogOps["relaunch"](context.Background(), p, dialogStartConfig(t)); err != nil {
 			t.Fatalf("Relaunch: %v", err)
 		}
 		assertAcceptedBeforeNudge(t, pane)
@@ -994,7 +997,7 @@ func TestStartupDialogsReadyScreenQuotingDialogWordingGetsNudge(t *testing.T) {
 					}
 					p := newDialogProvider(pane)
 
-					if err := op(context.Background(), p, dialogStartConfig()); err != nil {
+					if err := op(context.Background(), p, dialogStartConfig(t)); err != nil {
 						t.Fatalf("%s: %v", opName, err)
 					}
 					accept, nudge := pane.index("accept"), pane.index("nudge-text")
@@ -1050,7 +1053,7 @@ func TestStartupDialogsScreenReadAfterPass(t *testing.T) {
 					p := newDialogProvider(pane)
 					p.prebaked = true
 
-					if err := op(context.Background(), p, worktreeDialogConfig()); err != nil {
+					if err := op(context.Background(), p, worktreeDialogConfig(t)); err != nil {
 						t.Fatalf("%s: %v", opName, err)
 					}
 					if pane.index("accept") < 0 {
