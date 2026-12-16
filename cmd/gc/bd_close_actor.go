@@ -33,15 +33,11 @@ func closeActorForOwnClaim(bdArgs []string, targets map[string]beads.Bead, geten
 	if !isClose {
 		return ""
 	}
-	sessionID := strings.TrimSpace(getenv("GC_SESSION_ID"))
-	if sessionID == "" {
+	own := sessionOwnIdentities(getenv, effectiveActor)
+	if own == nil {
 		return "" // not running as a session
 	}
 	effectiveActor = strings.TrimSpace(effectiveActor)
-	own := map[string]bool{sessionID: true}
-	if effectiveActor != "" {
-		own[effectiveActor] = true
-	}
 	actor := ""
 	for _, id := range ids {
 		bead, ok := targets[id]

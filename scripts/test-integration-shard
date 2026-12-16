@@ -122,6 +122,8 @@ cmd_gc_integration_tests=(
   TestBlockedRepairOnRealBdRestoresOverBlockedWork
   TestCapstoneIntegrationRealMinter
   TestControllerDiscoversAddedCronOrderWithoutRestart
+  TestD38StampingHopGcBdVerbsServeTheSessionsOwnBead
+  TestD38StampingHopHookClaimKeepsEachAgentAsHolder
   TestManagedBdRigProviderStoreRecoversAfterHardKillPortRebind
   TestManagedBeadsNativeCLICompatibility
   TestPhase2WorkerCoreRealTransportProof
