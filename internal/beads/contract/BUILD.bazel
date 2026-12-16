@@ -48,6 +48,7 @@ go_test(
         "files_custom_types_test.go",
         "files_embedded_config_test.go",
         "files_test.go",
+        "http_backend_test.go",
         "id_resolution_test.go",
         "identity_test.go",
         "init_intent_test.go",
