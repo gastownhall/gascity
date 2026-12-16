@@ -23,8 +23,15 @@ const (
 	hermeticCCToolchains   = `register_toolchains("@llvm_toolchain//:all")`
 	hermeticCCSysrootLabel = "@cc_sysroot_noble_amd64//:sysroot"
 	hermeticCCLLVMLabel    = "@llvm_dist_linux_x86_64//:BUILD.bazel"
-	// Every other host's stock LLVM release (toolchains_llvm's sha256 table).
+	// Every other host's sha256-pinned stock LLVM release.
 	hermeticCCHostLLVMLabel = "@llvm_dist_host//:BUILD.bazel"
+	// Only Apple Silicon needs the SDK 27 TAPI fix; Linux keeps its slice.
+	hermeticCCLLVMVersions = `LLVM_VERSIONS = {
+    "": LLVM_VERSION,
+    "darwin-aarch64": "23.1.3",
+}`
+	hermeticCCDarwinArchive = "LLVM-23.1.3-macOS-ARM64.tar.xz"
+	hermeticCCDarwinSHA256  = "3dcfd88aec10be204a24037bcb0dc0ad777882e9dbe8ac60e2639060d8a794b1"
 )
 
 var (
@@ -68,6 +75,8 @@ func checkHermeticCCModule(module string) []error {
 	for _, want := range []string{
 		`bazel_dep(name = "toolchains_llvm", `,
 		hermeticCCToolchains,
+		`LLVM_VERSION = "22.1.8"`,
+		hermeticCCLLVMVersions,
 	} {
 		if !strings.Contains(module, want) {
 			errs = append(errs, errors.New(hermeticCCModuleFile+" must contain "+want))
@@ -98,10 +107,20 @@ func checkHermeticCCModule(module string) []error {
 	}
 	if dist, err := moduleCall(module, "llvm_host_dist", `name = "llvm_dist_host"`); err != nil {
 		errs = append(errs, err)
-	} else if !strings.Contains(dist, "llvm_version = LLVM_VERSION,") || !strings.Contains(dist, `llvm_versions = {"": LLVM_VERSION},`) {
-		// The bare `llvm` rule reads llvm_versions (llvm_toolchain's macro
-		// fills it in from llvm_version; use_repo_rule does not).
-		errs = append(errs, errors.New("llvm_host_dist must set llvm_version and llvm_versions to LLVM_VERSION, whose per-host sha256 toolchains_llvm pins"))
+	} else {
+		// A scalar llvm_version takes precedence over the bare rule's map.
+		if !strings.Contains(dist, "llvm_versions = LLVM_VERSIONS,") || regexp.MustCompile(`(?m)^\s*llvm_version\s*=`).MatchString(dist) {
+			errs = append(errs, errors.New("llvm_host_dist must use only llvm_versions = LLVM_VERSIONS"))
+		}
+		pins := regexp.MustCompile(`(?s)extra_llvm_distributions = \{(.*?)\}`).FindStringSubmatch(dist)
+		if pins == nil || len(quotedPairs(pins[1])) != 1 || quotedPairs(pins[1])[hermeticCCDarwinArchive] != hermeticCCDarwinSHA256 {
+			errs = append(errs, errors.New("llvm_host_dist must pin the Darwin ARM64 LLVM 23.1.3 xz archive by sha256"))
+		}
+	}
+	if config, err := moduleCall(module, "llvm.toolchain", `name = "llvm_toolchain"`); err != nil {
+		errs = append(errs, err)
+	} else if !strings.Contains(config, "llvm_versions = LLVM_VERSIONS,") || regexp.MustCompile(`(?m)^\s*llvm_version\s*=`).MatchString(config) {
+		errs = append(errs, errors.New("llvm.toolchain must use the same LLVM_VERSIONS map as llvm_host_dist, without a scalar llvm_version"))
 	}
 
 	if dist, err := moduleCall(module, "llvm_dist", `name = "llvm_dist_linux_x86_64"`); err != nil {
@@ -266,10 +285,20 @@ llvm_dist(
     sha256 = "` + sum + `",
 )
 
+LLVM_VERSION = "22.1.8"
+` + hermeticCCLLVMVersions + `
+
 llvm_host_dist(
     name = "llvm_dist_host",
-    llvm_version = LLVM_VERSION,
-    llvm_versions = {"": LLVM_VERSION},
+    extra_llvm_distributions = {
+        "` + hermeticCCDarwinArchive + `": "` + hermeticCCDarwinSHA256 + `",
+    },
+    llvm_versions = LLVM_VERSIONS,
+)
+
+llvm.toolchain(
+    name = "llvm_toolchain",
+    llvm_versions = LLVM_VERSIONS,
 )
 
 llvm.toolchain_root(
@@ -300,8 +329,16 @@ llvm.sysroot(
 		"no other-host root":       strings.Replace(module, "label = \""+hermeticCCHostLLVMLabel+"\",", "", 1),
 		"other-host root scoped":   strings.Replace(module, "label = \""+hermeticCCHostLLVMLabel+"\",", "label = \""+hermeticCCHostLLVMLabel+"\",\n    targets = [\"darwin-aarch64\"],", 1),
 		"no other-host dist":       strings.Replace(module, "llvm_host_dist(", "other(", 1),
-		"other-host dist version":  strings.Replace(module, "llvm_version = LLVM_VERSION", `llvm_version = "17.0.6"`, 1),
-		"other-host dist versions": strings.Replace(module, `llvm_versions = {"": LLVM_VERSION},`, "", 1),
+		"other-host scalar":        strings.Replace(module, "llvm_host_dist(\n", "llvm_host_dist(\n    llvm_version = LLVM_VERSION,\n", 1),
+		"other-host dist versions": strings.Replace(module, "llvm_versions = LLVM_VERSIONS,", "", 1),
+		"config version mismatch":  strings.Replace(module, "llvm.toolchain(\n", "llvm.toolchain(\n    llvm_version = LLVM_VERSION,\n", 1),
+		"config missing map":       strings.Replace(module, "llvm.toolchain(\n    name = \"llvm_toolchain\",\n    llvm_versions = LLVM_VERSIONS,", "llvm.toolchain(\n    name = \"llvm_toolchain\",", 1),
+		"Linux version changed":    strings.Replace(module, `LLVM_VERSION = "22.1.8"`, `LLVM_VERSION = "23.1.3"`, 1),
+		"fallback version changed": strings.Replace(module, `"": LLVM_VERSION`, `"": "23.1.3"`, 1),
+		"missing Darwin override":  strings.Replace(module, `"darwin-aarch64": "23.1.3",`, "", 1),
+		"override affects Linux":   strings.Replace(module, `"darwin-aarch64": "23.1.3"`, `"linux-x86_64": "23.1.3"`, 1),
+		"wrong Darwin archive":     strings.Replace(module, hermeticCCDarwinArchive, "LLVM-23.1.2-macOS-ARM64.tar.xz", 1),
+		"unpinned Darwin archive":  strings.Replace(module, hermeticCCDarwinSHA256, "", 1),
 		"unpinned LLVM":            strings.Replace(module, `    sha256 = "`+sum+`",`+"\n)", "\n)", 1),
 		"moving mirror first":      strings.Replace(module, `"https://github.com/gastownhall/gascity/releases/download/toolchain-noble-debs-20261001/{sha256}.deb",`, `"https://archive.ubuntu.com/ubuntu/{path}",`, 1),
 		"no snapshot":              strings.Replace(module, `"https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/{path}",`, "", 1),
