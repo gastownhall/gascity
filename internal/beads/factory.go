@@ -49,6 +49,12 @@ const (
 	// force: only the bd CLI runs them.
 	BeadsGateBdHooks = nativeHooksGate
 
+	// BeadsGateHTTPBackend is the preflight gate recorded when a scope's
+	// metadata names the http backend (`bd connect`) and the build did not
+	// register the linked library's http client: bd serves the scope and the
+	// bd CLI front door is the intended, healthy outcome — never a degradation.
+	BeadsGateHTTPBackend = "http_backend"
+
 	storeNameBdStore         = BeadsStoreNameBdStore
 	storeNameFileStore       = BeadsStoreNameFileStore
 	storeNameExecStore       = BeadsStoreNameExecStore
@@ -426,6 +432,25 @@ func OpenStoreAtForCity(ctx context.Context, opts StoreOpenOptions) (StoreOpenRe
 		}
 		store, err := callStoreOpen("exec store", opts.OpenExecStore)
 		return opts.stampedResult(StoreOpenResult{Store: store, Diagnostic: BeadsDiagnostic{Store: storeNameExecStore}}, err)
+	}
+
+	// An http workspace has no library open unless the build registered the
+	// library's http client (then libraryExtensionBackend below serves it in
+	// process), so no preflight verdict can change the outcome (and preflight
+	// would only refuse the backend name). bd reads the scope's own
+	// http_target.json; the bd CLI store is the intended front door. Checked
+	// before every native gate so the gate a reader sees names the reason that
+	// actually decided.
+	if contract.ScopeSelectsHTTPBackend(fsys.OSFS{}, opts.ScopeRoot) && !contract.IsLibraryExtensionBackend(string(contract.HTTPBackend)) {
+		diag := BeadsDiagnostic{
+			Store:               storeNameBdStore,
+			NativeStoreEligible: false,
+			PreflightGate:       BeadsGateHTTPBackend,
+			PreflightReason:     `backend "http" is served by bd over HTTP; gc uses the bd CLI for it`,
+			ExpectedFallback:    true,
+		}
+		logExpectedBdFallback(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+		return opts.openBdFallback(provider, diag)
 	}
 
 	if forceNativeFallback() {
