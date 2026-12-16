@@ -741,9 +741,15 @@ func sweepSubprocessTestProcesses() {
 // once after the first kill because a reader killed mid-call can have just
 // respawned a proxy. It reads /proc/<pid>/environ, so it does nothing where
 // /proc is absent (macOS); entries it cannot read (other users, exited
-// processes) are skipped.
+// processes) are skipped. Owner pids are only meaningful in the scanner's own
+// PID namespace; processes in another namespace, or whose namespace can't be
+// read, are skipped.
 func sweepOwnerTaggedTestProcesses(reapOwner func(owner int) bool) {
 	self := os.Getpid()
+	selfNS, err := os.Readlink("/proc/self/ns/pid")
+	if err != nil {
+		return
+	}
 	for pass := 0; pass < 2; pass++ {
 		entries, err := os.ReadDir("/proc")
 		if err != nil {
@@ -752,7 +758,7 @@ func sweepOwnerTaggedTestProcesses(reapOwner func(owner int) bool) {
 		killSet := make(map[int]bool)
 		for _, entry := range entries {
 			pid, err := strconv.Atoi(entry.Name())
-			if err != nil || pid == self {
+			if err != nil || pid == self || !integrationSamePIDNamespace(entry.Name(), selfNS) {
 				continue
 			}
 			environ, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "environ"))
@@ -768,6 +774,13 @@ func sweepOwnerTaggedTestProcesses(reapOwner func(owner int) bool) {
 		}
 		terminateIntegrationPIDs(killSet)
 	}
+}
+
+// integrationSamePIDNamespace reports whether /proc/<pid>/ns/pid reads as
+// selfNS. An unreadable link reports false.
+func integrationSamePIDNamespace(pid string, selfNS string) bool {
+	ns, err := os.Readlink(filepath.Join("/proc", pid, "ns", "pid"))
+	return err == nil && ns == selfNS
 }
 
 // integrationOwnerPIDFromEnviron parses the owning test-run pid out of a
@@ -3240,9 +3253,11 @@ func TestIntegrationOwnerPIDFromEnviron(t *testing.T) {
 
 // TestSweepOwnerTaggedTestProcessesReapsOnlyChosenOwners runs the sweep against
 // real processes: one tagged with the pid of an exited helper (a dead run's
-// orphan) and one tagged with this test binary's pid. The dead-owner predicate
-// must reap the first and spare the second; the own-pid predicate (the post-
-// sweep) then reaps the second (ga-fld5rg).
+// orphan) and one tagged with the pid of a live helper. The dead-owner
+// predicate must reap the first and spare the second; a predicate choosing the
+// live helper's pid then reaps the second (ga-fld5rg). The live owner is a
+// dedicated helper rather than this test binary so the sweep never reaches the
+// processes other tests tagged with this binary's pid.
 func TestSweepOwnerTaggedTestProcessesReapsOnlyChosenOwners(t *testing.T) {
 	if _, err := os.Stat("/proc/self/environ"); err != nil {
 		t.Skipf("owner-tag sweep reads /proc/<pid>/environ: %v", err)
@@ -3294,20 +3309,60 @@ func TestSweepOwnerTaggedTestProcessesReapsOnlyChosenOwners(t *testing.T) {
 		}
 	}
 
+	helper := exec.Command("sleep", "300")
+	helper.Env = filterEnv(os.Environ(), managedDoltTestParentEnv)
+	if err := helper.Start(); err != nil {
+		t.Fatalf("start live-owner helper: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = helper.Process.Kill()
+		_ = helper.Wait()
+	})
+	liveOwner := helper.Process.Pid
+
 	_, deadDone := start(deadOwner)
-	_, liveDone := start(os.Getpid())
+	_, liveDone := start(liveOwner)
 
 	sweepOwnerTaggedTestProcesses(func(owner int) bool { return !integrationPIDAlive(owner) })
 	if !exitedWithin(deadDone) {
 		t.Fatalf("sleeper tagged with dead owner %d survived the dead-owner sweep", deadOwner)
 	}
 	if !stillRunning(liveDone) {
-		t.Fatal("sleeper tagged with this test binary's pid was reaped by the dead-owner sweep")
+		t.Fatal("sleeper tagged with the live helper's pid was reaped by the dead-owner sweep")
 	}
 
-	sweepOwnerTaggedTestProcesses(func(owner int) bool { return owner == os.Getpid() })
+	sweepOwnerTaggedTestProcesses(func(owner int) bool { return owner == liveOwner })
 	if !exitedWithin(liveDone) {
-		t.Fatal("sleeper tagged with this test binary's pid survived the own-pid sweep")
+		t.Fatal("sleeper tagged with the live helper's pid survived the live-owner sweep")
+	}
+}
+
+// TestIntegrationSamePIDNamespace pins the owner-tag sweep's namespace guard:
+// owner pids from another PID namespace, or from a process whose namespace
+// can't be read, must never be compared against this namespace's pids.
+func TestIntegrationSamePIDNamespace(t *testing.T) {
+	selfNS, err := os.Readlink("/proc/self/ns/pid")
+	if err != nil {
+		t.Skipf("namespace guard reads /proc/<pid>/ns/pid: %v", err)
+	}
+	pid := strconv.Itoa(os.Getpid())
+	tests := []struct {
+		name   string
+		pid    string
+		selfNS string
+		want   bool
+	}{
+		{"matching link", pid, selfNS, true},
+		{"different link", pid, "pid:[0]", false},
+		{"unreadable link", "999999999", selfNS, false},
+		{"self", "self", selfNS, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := integrationSamePIDNamespace(tt.pid, tt.selfNS); got != tt.want {
+				t.Fatalf("integrationSamePIDNamespace(%q, %q) = %v, want %v", tt.pid, tt.selfNS, got, tt.want)
+			}
+		})
 	}
 }
 
