@@ -184,6 +184,15 @@ func (ce ConditionEnv) Environ() []string {
 		"GC_DOLT_PORT",
 		"GC_DOLT_USER",
 		"GC_DOLT_PASSWORD",
+		// An http store (`bd connect`) authenticates through bd's http
+		// credential ladder: a host-scoped static token or token command, then
+		// the credentials file threaded above. They and the CA bundle path
+		// cross the sandbox as the operator set them; nothing is synthesized.
+		// The command runs with this sandbox's HOME, so it must not rely on
+		// "~" or $HOME.
+		"BEADS_HTTP_TOKEN",
+		"BEADS_HTTP_TOKEN_COMMAND",
+		"BEADS_HTTP_CA_FILE",
 	} {
 		if value := os.Getenv(key); value != "" {
 			env = append(env, key+"="+value)
