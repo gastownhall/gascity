@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -47,14 +48,14 @@ func stageFiles(ctx context.Context, ops k8sOps, podName string, cfg runtime.Con
 	workDirStaged := false
 	workDirIsCityRoot := ctrlCity != "" && filepath.Clean(cfg.WorkDir) == filepath.Clean(ctrlCity)
 	if cfg.WorkDir != "" && !workDirIsCityRoot {
-		copied, err := copyDirToPodInternal(ctx, ops, podName, "stage", cfg.WorkDir, podWorkDir, "")
+		copied, err := copyDirToPodInternal(ctx, ops, podName, "stage", cfg.WorkDir, podWorkDir, "", warn)
 		if err != nil {
 			return false, fmt.Errorf("staging workdir %s to %s: %w", cfg.WorkDir, podWorkDir, err)
 		}
 		workDirStaged = copied
 	}
 
-	if err := stageScopedStoreFiles(ctx, ops, podName, cfg, ctrlCity, podWorkDir); err != nil {
+	if err := stageScopedStoreFiles(ctx, ops, podName, cfg, ctrlCity, podWorkDir, warn); err != nil {
 		return false, err
 	}
 
@@ -68,7 +69,7 @@ func stageFiles(ctx context.Context, ops k8sOps, podName string, cfg runtime.Con
 		if entry.RelDst != "" {
 			dst = "/workspace/" + entry.RelDst
 		}
-		if err := copyToPod(ctx, ops, podName, "stage", entry.Src, dst); err != nil {
+		if err := copyToPod(ctx, ops, podName, "stage", entry.Src, dst, warn); err != nil {
 			return false, fmt.Errorf("staging copy_file %s → %s: %w", entry.Src, dst, err)
 		}
 	}
@@ -141,15 +142,22 @@ func stageProviderOverlaysToPod(ctx context.Context, ops k8sOps, podName string,
 			return err
 		}
 	}
-	if err := copyDirToPod(ctx, ops, podName, "stage", stageDir, podWorkDir); err != nil {
+	if err := copyDirToPod(ctx, ops, podName, "stage", stageDir, podWorkDir, warn); err != nil {
 		return fmt.Errorf("staging provider overlays: %w", err)
 	}
 	return nil
 }
 
+// seedExistingInstructions copies workDir's AGENTS.md into stageDir so a provider
+// overlay does not replace it. The file is classified against the canonical
+// workDir like a walk entry: a link whose final target is outside is skipped
+// with a warning, and an inside target is copied by its resolved in-root path.
 func seedExistingInstructions(workDir, stageDir string, warn io.Writer) {
 	if workDir == "" {
 		return
+	}
+	if warn == nil {
+		warn = io.Discard
 	}
 	src := filepath.Join(workDir, "AGENTS.md")
 	if _, err := os.Stat(src); os.IsNotExist(err) {
@@ -158,7 +166,23 @@ func seedExistingInstructions(workDir, stageDir string, warn io.Writer) {
 		fmt.Fprintf(warn, "gc: warning: checking existing AGENTS.md: %v\n", err) //nolint:errcheck
 		return
 	}
-	if err := runtime.StagePath(src, filepath.Join(stageDir, "AGENTS.md")); err != nil {
+	// canonical-path-exception: resolves the configured root once to the
+	// concrete directory the instruction file is classified against.
+	canon, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		fmt.Fprintf(warn, "gc: warning: checking existing AGENTS.md: %v\n", err) //nolint:errcheck
+		return
+	}
+	rel, class := classifyUnderRoot(canon, filepath.Join(canon, "AGENTS.md"))
+	switch class {
+	case linkEscapes:
+		warnEscapingLink(warn, workDir, "AGENTS.md")
+		return
+	case linkUnresolvable:
+		fmt.Fprintf(warn, "gc: warning: checking existing AGENTS.md: cannot resolve %q\n", "AGENTS.md") //nolint:errcheck
+		return
+	}
+	if err := runtime.StagePath(filepath.Join(canon, rel), filepath.Join(stageDir, "AGENTS.md")); err != nil {
 		fmt.Fprintf(warn, "gc: warning: preserving existing AGENTS.md: %v\n", err) //nolint:errcheck
 	}
 }
@@ -239,21 +263,22 @@ func waitForExecReady(ctx context.Context, ops k8sOps, podName string, timeout t
 }
 
 // copyDirToPod copies a local directory into the pod via tar-based exec.
-func copyDirToPod(ctx context.Context, ops k8sOps, podName, container, srcDir, dstDir string) error {
-	_, err := copyDirToPodInternal(ctx, ops, podName, container, srcDir, dstDir, "")
+func copyDirToPod(ctx context.Context, ops k8sOps, podName, container, srcDir, dstDir string, warn io.Writer) error {
+	_, err := copyDirToPodInternal(ctx, ops, podName, container, srcDir, dstDir, "", warn)
 	return err
 }
 
 // copyDirToPodSkipping copies a local directory into the pod while omitting the
 // exact normalized relative subtree skipRel from the streamed archive.
-func copyDirToPodSkipping(ctx context.Context, ops k8sOps, podName, container, srcDir, dstDir, skipRel string) error {
-	_, err := copyDirToPodInternal(ctx, ops, podName, container, srcDir, dstDir, skipRel)
+func copyDirToPodSkipping(ctx context.Context, ops k8sOps, podName, container, srcDir, dstDir, skipRel string, warn io.Writer) error {
+	_, err := copyDirToPodInternal(ctx, ops, podName, container, srcDir, dstDir, skipRel, warn)
 	return err
 }
 
 // copyDirToPodInternal reports copied=true only when srcDir was a directory
-// and the streamed copy was acknowledged by the pod.
-func copyDirToPodInternal(ctx context.Context, ops k8sOps, podName, container, srcDir, dstDir, skipRel string) (bool, error) {
+// and the streamed copy was acknowledged by the pod. warn receives one line per
+// link the walk skipped (see walkTarSkipping); nil discards them.
+func copyDirToPodInternal(ctx context.Context, ops k8sOps, podName, container, srcDir, dstDir, skipRel string, warn io.Writer) (bool, error) {
 	normalizedSkipRel, err := validateSkipRel(skipRel)
 	if err != nil {
 		return false, err
@@ -271,7 +296,7 @@ func copyDirToPodInternal(ctx context.Context, ops k8sOps, podName, container, s
 	// tar extractor so the archive is never held in memory.
 	err = streamArchive(
 		func(w io.Writer, entriesComplete func()) error {
-			if err := tarDirSkippingWithWalkComplete(srcDir, normalizedSkipRel, w, entriesComplete); err != nil {
+			if err := tarDirSkippingWithWalkComplete(srcDir, normalizedSkipRel, w, entriesComplete, warn); err != nil {
 				return fmt.Errorf("creating tar of %s: %w", srcDir, err)
 			}
 			return nil
@@ -358,12 +383,11 @@ func streamArchive(produce func(io.Writer, func()) error, consume func(io.Reader
 	return nil
 }
 
-// copyToPod copies a single file or directory to the pod.
 // stageScopedStoreFiles copies a hosted store's identity files into the pod when
 // they would not otherwise arrive. A session's work directory can sit outside its
 // store root, such as a managed worktree, and gc init never copies nested .beads
 // state, yet startup verifies these files at the store root.
-func stageScopedStoreFiles(ctx context.Context, ops k8sOps, podName string, cfg runtime.Config, ctrlCity, podWorkDir string) error {
+func stageScopedStoreFiles(ctx context.Context, ops k8sOps, podName string, cfg runtime.Config, ctrlCity, podWorkDir string, warn io.Writer) error {
 	storeRoot := strings.TrimSpace(cfg.Env["GC_STORE_ROOT"])
 	if storeRoot == "" || strings.TrimSpace(cfg.Env["GC_BEADS_PROJECT_ID"]) == "" {
 		return nil
@@ -378,21 +402,24 @@ func stageScopedStoreFiles(ctx context.Context, ops k8sOps, podName string, cfg 
 		contract.ProjectIdentityPath(""),
 		filepath.Join(".beads", "config.yaml"),
 	} {
-		if err := copyToPod(ctx, ops, podName, "stage", filepath.Join(storeRoot, rel), filepath.Join(podStoreRoot, rel)); err != nil {
+		if err := copyToPod(ctx, ops, podName, "stage", filepath.Join(storeRoot, rel), filepath.Join(podStoreRoot, rel), warn); err != nil {
 			return fmt.Errorf("staging store file %s: %w", rel, err)
 		}
 	}
 	return nil
 }
 
-func copyToPod(ctx context.Context, ops k8sOps, podName, container, src, dst string) error {
+// copyToPod copies a single file or directory to the pod. A directory is walked
+// confined to its root. A single file is followed because the operator named
+// that exact file.
+func copyToPod(ctx context.Context, ops k8sOps, podName, container, src, dst string, warn io.Writer) error {
 	info, err := os.Stat(src)
 	if err != nil {
 		return nil // skip silently if source doesn't exist
 	}
 
 	if info.IsDir() {
-		return copyDirToPod(ctx, ops, podName, container, src, dst)
+		return copyDirToPod(ctx, ops, podName, container, src, dst, warn)
 	}
 
 	// Single file: create parent dir, write via tar.
@@ -409,7 +436,9 @@ func copyToPod(ctx context.Context, ops k8sOps, podName, container, src, dst str
 	return err
 }
 
-// tarDir creates a tar archive of a directory's contents.
+// tarDir creates a tar archive of a directory's contents. Links that leave the
+// directory are skipped without a diagnostic; stageFiles callers get one through
+// copyDirToPod.
 //
 // The end-of-archive trailer is written only on success. Some tar extractors
 // also accept a stream with no trailer, so callers must check the producer error.
@@ -418,16 +447,16 @@ func tarDir(dir string, w io.Writer) error {
 }
 
 func tarDirWithWalkComplete(dir string, w io.Writer, onComplete func()) error {
-	return tarDirSkippingWithWalkComplete(dir, "", w, onComplete)
+	return tarDirSkippingWithWalkComplete(dir, "", w, onComplete, nil)
 }
 
-func tarDirSkippingWithWalkComplete(dir, skipRel string, w io.Writer, onComplete func()) error {
+func tarDirSkippingWithWalkComplete(dir, skipRel string, w io.Writer, onComplete func(), warn io.Writer) error {
 	normalizedSkipRel, err := validateSkipRel(skipRel)
 	if err != nil {
 		return err
 	}
 	tw := tar.NewWriter(w)
-	if err := walkTarSkipping(dir, tw, normalizedSkipRel); err != nil {
+	if err := walkTarSkipping(dir, tw, normalizedSkipRel, warn); err != nil {
 		return err
 	}
 	if onComplete != nil {
@@ -436,73 +465,171 @@ func tarDirSkippingWithWalkComplete(dir, skipRel string, w io.Writer, onComplete
 	return tw.Close()
 }
 
-func walkTarSkipping(dir string, tw *tar.Writer, skipRel string) error {
-	return filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
+// confinedWalk archives one directory tree whose configured root is dir. Only
+// content that resolves inside canon, the canonical form of dir, is archived.
+type confinedWalk struct {
+	dir     string // root as configured; named in diagnostics
+	canon   string // canonical form of dir; the containment boundary
+	root    *os.Root
+	tw      *tar.Writer
+	skipRel string
+	warn    io.Writer
+}
 
-		rel, err := filepath.Rel(dir, path)
-		if err != nil {
-			return err
-		}
-		if rel == "." {
-			return nil
-		}
-		if skipRel != "" && rel == skipRel {
-			if info.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
+// walkTarSkipping archives dir into tw, omitting the exact relative subtree
+// skipRel. The operator naming dir authorizes following it once when it is a
+// symlink; a link found beneath it is never authority. A link whose final
+// target is inside the canonical root is archived as a regular or directory
+// entry carrying the target's content. A link whose final target is outside
+// adds no entry and one warning line naming only dir and the relative entry.
+// Broken and looping links are skipped silently. File bytes are read through
+// an os.Root on the canonical root and each header is written only after its
+// file opened, so a tree mutated during the walk fails the walk instead of
+// archiving content from outside the root.
+func walkTarSkipping(dir string, tw *tar.Writer, skipRel string, warn io.Writer) error {
+	// canonical-path-exception: resolves the configured root once to the concrete
+	// directory the walk and its os.Root use; containment is judged against it.
+	canon, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(canon)
+	if err != nil {
+		return fmt.Errorf("opening staging root %s: %w", dir, err)
+	}
+	defer root.Close() //nolint:errcheck // read-only handle; nothing to flush
+	if warn == nil {
+		warn = io.Discard
+	}
+	w := &confinedWalk{dir: dir, canon: canon, root: root, tw: tw, skipRel: skipRel, warn: warn}
+	return filepath.Walk(canon, w.visit)
+}
 
-		// Dereference symlinks: use the resolved path for both stat and open
-		// to avoid TOCTOU issues if the symlink target changes.
-		if info.Mode()&os.ModeSymlink != 0 {
-			resolved, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				return nil // skip broken symlinks
-			}
-			info, err = os.Stat(resolved)
-			if err != nil {
-				return nil
-			}
-			path = resolved
-		}
-
-		// Skip sockets and other special file types unsupported by tar.
-		if info.Mode()&(os.ModeSocket|os.ModeNamedPipe|os.ModeDevice) != 0 {
-			return nil
-		}
-
-		header, err := tar.FileInfoHeader(info, "")
-		if err != nil {
-			return err
-		}
-		header.Name = rel
-		header.Uid = 0
-		header.Gid = 0
-		header.Uname = ""
-		header.Gname = ""
-
-		if err := tw.WriteHeader(header); err != nil {
-			return err
-		}
-
+func (w *confinedWalk) visit(path string, info os.FileInfo, err error) error {
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(w.canon, path)
+	if err != nil {
+		return err
+	}
+	if rel == "." {
+		return nil
+	}
+	if w.skipRel != "" && rel == w.skipRel {
 		if info.IsDir() {
+			return filepath.SkipDir
+		}
+		return nil
+	}
+
+	src := rel
+	if info.Mode()&os.ModeSymlink != 0 {
+		var ok bool
+		if src, info, ok = w.followLink(path, rel); !ok {
 			return nil
 		}
+	}
 
-		f, err := os.Open(path)
-		if err != nil {
+	// Skip sockets and other special file types unsupported by tar. This stays
+	// before the open: opening a FIFO blocks.
+	if info.Mode()&(os.ModeSocket|os.ModeNamedPipe|os.ModeDevice) != 0 {
+		return nil
+	}
+	return w.archive(src, rel, info)
+}
+
+// followLink resolves the link at path. It returns the root-relative concrete
+// path and the target's info only for a link whose final target is inside the
+// canonical root; an escaping link is reported and every other link is skipped
+// silently.
+func (w *confinedWalk) followLink(path, rel string) (string, os.FileInfo, bool) {
+	src, class := classifyUnderRoot(w.canon, path)
+	switch class {
+	case linkEscapes:
+		warnEscapingLink(w.warn, w.dir, rel)
+		return "", nil, false
+	case linkUnresolvable:
+		return "", nil, false
+	}
+	info, err := w.root.Stat(src)
+	if err != nil {
+		return "", nil, false
+	}
+	return src, info, true
+}
+
+// archive writes the entry for src (a path relative to the canonical root) as
+// rel. A file is opened through the Root before its header is written, and the
+// header comes from the opened handle.
+func (w *confinedWalk) archive(src, rel string, info os.FileInfo) error {
+	var f *os.File
+	if !info.IsDir() {
+		var err error
+		if f, err = w.root.Open(src); err != nil {
 			return err
 		}
 		defer func() { _ = f.Close() }()
-		// Limit copy to declared header size to avoid "write too long" if
-		// the file grew between stat and read (e.g., events.jsonl).
-		_, err = io.CopyN(tw, f, header.Size)
+		if info, err = f.Stat(); err != nil {
+			return err
+		}
+	}
+
+	header, err := tar.FileInfoHeader(info, "")
+	if err != nil {
 		return err
-	})
+	}
+	header.Name = rel
+	header.Uid = 0
+	header.Gid = 0
+	header.Uname = ""
+	header.Gname = ""
+
+	if err := w.tw.WriteHeader(header); err != nil {
+		return err
+	}
+	if f == nil {
+		return nil
+	}
+	// Limit copy to declared header size to avoid "write too long" if
+	// the file grew between stat and read (e.g., events.jsonl).
+	_, err = io.CopyN(w.tw, f, header.Size)
+	return err
+}
+
+// linkClass is where a path's final target lies relative to a canonical root.
+type linkClass int
+
+const (
+	linkInside       linkClass = iota // final target is the root or beneath it
+	linkEscapes                       // final target is outside the root
+	linkUnresolvable                  // broken or looping; no final target
+)
+
+// classifyUnderRoot resolves path to its final target and reports whether that
+// target lies inside canon, the canonical form of a configured root. For an
+// inside target it returns the target's path relative to canon. The caller
+// reads it through an os.Root on canon: this classification names the entry, the
+// Root confines the read.
+func classifyUnderRoot(canon, path string) (string, linkClass) {
+	// canonical-path-exception: resolves a link to the concrete path the caller
+	// then opens through an os.Root; containment is decided on the resolved
+	// strings below, so this call makes no race-safety claim.
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", linkUnresolvable
+	}
+	rel, err := filepath.Rel(canon, resolved)
+	if err != nil || pathutil.IsOutsideDir(rel) {
+		return "", linkEscapes
+	}
+	return rel, linkInside
+}
+
+// warnEscapingLink reports one skipped link by the configured root and its
+// %q-quoted relative name. It never names the link's target or content.
+func warnEscapingLink(warn io.Writer, root, rel string) {
+	fmt.Fprintf(warn, "gc: warning: staging %s: skipping %q: link target is outside the staged tree\n", root, rel) //nolint:errcheck
 }
 
 // tarFile creates a tar archive containing a single file.
