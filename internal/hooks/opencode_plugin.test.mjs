@@ -14,6 +14,7 @@
 import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -67,9 +68,9 @@ const plugins = [
 // makes (cmd/gc/session_target.go). GC_FAKE_PRIME_FAIL makes `prime --hook`
 // fail and GC_FAKE_PRIME_EMPTY makes it print nothing, as it does in a
 // suspended city; both are still logged. GC_FAKE_MAIL_FAIL makes `mail check`
-// fail. With GC_FAKE_RENDEZVOUS naming a directory, `nudge drain` and
-// `mail check` each wait up to 5s for the other to start and fail if it never
-// does, so calling them one after the other fails.
+// fail. With GC_FAKE_RENDEZVOUS naming a listening port, `nudge drain` and
+// `mail check` each wait up to 10s for the test to acknowledge both arrivals.
+// Neither can finish before the other starts, so serial reads fail.
 function writeFakeGc(dir) {
   const counter = path.join(dir, "drain-count");
   const drainLog = path.join(dir, "drain-log");
@@ -79,16 +80,27 @@ function writeFakeGc(dir) {
 printf '%s\\n' "$*" >> "${callLog}"
 rendezvous() {
   [ -n "\${GC_FAKE_RENDEZVOUS:-}" ] || return 0
-  : > "\${GC_FAKE_RENDEZVOUS}/$1"
-  waited=0
-  while [ ! -e "\${GC_FAKE_RENDEZVOUS}/$2" ]; do
-    waited=$((waited + 1))
-    if [ "$waited" -gt 50 ]; then
-      printf '%s\\n' "$1 ran without $2" >&2
-      exit 3
-    fi
-    sleep 0.1
-  done
+  "${process.execPath}" -e '
+    const net = require("node:net");
+    const [port, self, peer] = process.argv.slice(1);
+    const timer = setTimeout(() => {
+      console.error(self + " ran without " + peer);
+      process.exit(3);
+    }, 10000).unref();
+    const socket = net.createConnection({ host: "127.0.0.1", port: Number(port) }, () => {
+      socket.write(self + "\\n");
+    });
+    let reply = "";
+    socket.on("data", (data) => { reply += data; });
+    socket.on("end", () => {
+      clearTimeout(timer);
+      if (reply !== "ready\\n") process.exit(3);
+    });
+    socket.on("error", (err) => {
+      console.error(err.message);
+      process.exit(3);
+    });
+  ' "$GC_FAKE_RENDEZVOUS" "$1" "$2" || exit 3
 }
 case "$1 $2" in
   "prime --hook")
@@ -758,10 +770,43 @@ for (const plugin of plugins) {
       return output.system;
     }
 
-    it("runs nudge drain and mail check at the same time", async () => {
-      process.env.GC_FAKE_RENDEZVOUS = fs.mkdtempSync(path.join(tmp, "rendezvous-"));
+    it("runs nudge drain and mail check at the same time", async (t) => {
+      const sockets = new Set();
+      const arrivals = new Map();
+      // Hold the listening port through teardown. Acknowledgement is sent only
+      // after both real children arrive; filesystem notifications can be lost.
+      const server = net.createServer((socket) => {
+        sockets.add(socket);
+        let message = "";
+        socket.on("data", (data) => {
+          message += data;
+          if (!message.endsWith("\n")) return;
+          const name = message.trim();
+          assert.ok(name === "nudge" || name === "mail", message);
+          assert.ok(!arrivals.has(name), `duplicate arrival: ${name}`);
+          arrivals.set(name, socket);
+          if (arrivals.size === 2) {
+            for (const child of arrivals.values()) {
+              if (!child.destroyed && !child.writableEnded) child.end("ready\n");
+            }
+          }
+        });
+      });
+      t.after(async () => {
+        for (const socket of sockets) socket.destroy();
+        if (server.listening) await new Promise((resolve) => server.close(resolve));
+      });
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", () => {
+          server.off("error", reject);
+          resolve();
+        });
+      });
+      process.env.GC_FAKE_RENDEZVOUS = String(server.address().port);
       process.env.GC_FAKE_MAIL = MAIL;
       const system = await transform();
+      assert.deepEqual([...arrivals.keys()].sort(), ["mail", "nudge"]);
       assert.deepEqual(
         { volatile: system[1], warnings },
         { volatile: `${CLOCK_PREFIX}1 (epoch 1)\n\n${MAIL}`, warnings: [] },

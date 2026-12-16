@@ -157,6 +157,8 @@ type CityRuntime struct {
 	buildFn                 func(*config.City, runtime.Provider, beads.Store) DesiredStateResult
 	buildFnWithSessionBeads func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult
 
+	processScanState
+
 	dops                    drainOps
 	ct                      crashTracker
 	it                      idleTracker
@@ -261,6 +263,9 @@ type CityRuntime struct {
 	// they change (city_stores.go).
 	standaloneStores    storesEpochCache
 	standaloneRigStores map[string]beads.Store
+	// standaloneRigGen names standaloneRigStores for the store epoch:
+	// setStandaloneStores bumps it on every swap.
+	standaloneRigGen uint64
 
 	// storageRoutes is the opened non-work storage binding this process
 	// resolved once at boot, or nil for every city that authors no [storage]
@@ -563,6 +568,7 @@ func newCityRuntime(p CityRuntimeParams) (*CityRuntime, error) {
 	if err != nil {
 		return nil, err
 	}
+	warnDegradedServing(routes, p.Stderr, logPrefix)
 	// NOTE: the routes are NOT registered as this city's residency answer here.
 	// Construction happens before the supervisor knows whether it can take the
 	// controller lock, and a replacement that loses it would have repointed the
@@ -586,7 +592,7 @@ func newCityRuntime(p CityRuntimeParams) (*CityRuntime, error) {
 		configRev:               p.ConfigRev,
 		configDirty:             configDirty,
 		configDebounce:          p.ConfigDebounce,
-		reconcilerDrift:         reconcilerModeDrift{running: p.ReconcilerMode, lookupEnv: p.ReconcilerLookupEnv, fellBack: p.ReconcilerV2FellBack},
+		reconcilerDrift:         reconcilerModeDrift{running: p.ReconcilerMode, cityPath: p.CityPath, lookupEnv: p.ReconcilerLookupEnv, fellBack: p.ReconcilerV2FellBack},
 		cfg:                     p.Cfg,
 		sp:                      p.SP,
 		publishedRev:            p.ConfigRev,
@@ -711,6 +717,9 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	if v := os.Getenv("GC_SESSION"); v != "" {
 		lastProviderName = v
 	}
+	if lastProviderName == "" {
+		lastProviderName = sessionProviderRuntimeDefault
+	}
 
 	cityRoot := cr.cityPath
 	if cityRoot == "" && cr.tomlPath != "" {
@@ -737,6 +746,24 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	// after its import are named once, here, and never in a CLI process. A
 	// rig suspended now is censused when it resumes (censusResumedRigs).
 	cr.startRigResidueCensus(ctx)
+
+	// The verdict the boot gate already reached is this city's first
+	// containment lease: storage-verdict (controller.go) can answer it
+	// immediately, without waiting for the first recheck tick below. Route
+	// registration (registerResidencyRoutes) always runs before run() is
+	// called, so servedContainmentLease can already find these routes by
+	// the time this publishes. Boot itself carries no basis for a genesis
+	// city — recordInfraGenesis never calls confirmInfraContainment — so
+	// there is nothing to publish for one; its first recheck tick publishes
+	// instead (boot-check-design.md §4.6, "Genesis: the first tick
+	// publishes").
+	publishBootContainmentLease(cr.storageRoutes)
+
+	// The containment check the boot gate ran, again every
+	// strandRecheckInterval, read-only and report-only: a write that strands
+	// rows after boot becomes a storage.binding.stranded event.
+	stopStrandRecheck := cr.startStrandRecheck(ctx)
+	defer stopStrandRecheck()
 
 	// Record bead store health metric.
 	telemetry.RecordBeadStoreHealth(context.Background(), cr.cityName, cr.cityBeadStore() != nil)
@@ -1701,14 +1728,24 @@ func (cr *CityRuntime) tickLoadSessionSnapshot(p *tickPass) bool {
 // session is dead before loading demand so stale names cannot block
 // desired-state computation (#742).
 //
+// A cleanup that closed or reaped anything reloads the snapshot, as the stale
+// bead reap does: the demand build reads it, and a row closed here that is
+// still inside its post-create protection window would otherwise count as a
+// fresh session and mint a successor for a pool that has no demand.
+//
 // Session bead sync runs BEFORE reconciliation (one-tick state lag; see
 // run()). Post-reconcile sync was intentionally removed: the daemon's next
 // tick corrects bead state, and the pre-reconcile sync is sufficient for the
 // reconciler to read/write hashes during reconciliation.
 func (cr *CityRuntime) phaseCleanupDeadRuntimeSessionCorpses(p *tickPass) bool {
 	phaseStart := time.Now()
-	cleanupDeadRuntimeSessionCorpses(cr.cityPath, cr.sessionsBeadStore().Store, p.seatWork, p.sessionBeads, cr.sessionDrains, cr.sp, p.inv, clock.Real{}, cr.stderr)
+	cleaned := cleanupDeadRuntimeSessionCorpses(cr.cityPath, cr.sessionsBeadStore().Store, p.seatWork, p.sessionBeads, cr.sessionDrains, cr.sp, p.inv, clock.Real{}, cr.stderr)
 	p.recordPhase(TraceSiteControllerTickPhase, "cleanup_dead_runtime_session_corpses", phaseStart, p.inv.corpsePhaseFields())
+	if cleaned > 0 {
+		phaseStart = time.Now()
+		p.sessionBeads = cr.loadSessionBeadSnapshot()
+		p.recordPhase(TraceSiteSessionSnapshot, "load_session_snapshot.after_corpse_cleanup", phaseStart, traceSessionSnapshotFields(p.sessionBeads))
+	}
 	return false
 }
 
@@ -1838,7 +1875,8 @@ func (cr *CityRuntime) tickDemandDesiredStateAndSync(p *tickPass) bool {
 // replacement beads are visible.
 func (cr *CityRuntime) tickReapStaleExtmsgBindings(p *tickPass) bool {
 	phaseStart := time.Now()
-	reapStaleExtmsgBindings(p.ctx, cr.sessionsBeadStore(), time.Now(), cr.stderr)
+	stores := cr.cityStores()
+	reapStaleExtmsgBindings(p.ctx, stores.Mail(), stores.Sessions(), time.Now(), cr.stderr)
 	p.recordPhase(TraceSiteControllerTickPhase, "reap_stale_extmsg_bindings", phaseStart, nil)
 	return false
 }
@@ -1849,7 +1887,8 @@ func (cr *CityRuntime) tickReapStaleExtmsgBindings(p *tickPass) bool {
 // what converges binding-less participants the binding reaper never sees.
 func (cr *CityRuntime) tickReapStaleExtmsgParticipants(p *tickPass) bool {
 	phaseStart := time.Now()
-	reapStaleExtmsgParticipants(p.ctx, cr.sessionsBeadStore(), cr.stderr)
+	stores := cr.cityStores()
+	reapStaleExtmsgParticipants(p.ctx, stores.Mail(), stores.Sessions(), cr.stderr)
 	p.recordPhase(TraceSiteControllerTickPhase, "reap_stale_extmsg_participants", phaseStart, nil)
 	return false
 }
@@ -1919,7 +1958,8 @@ func (cr *CityRuntime) tickReconcileExecutionCompletions(p *tickPass) bool {
 // gets the sessions class only when it is relocated onto a SQLite infra
 // ledger; on an unsplit city it gets nothing and never touches the work store.
 func (cr *CityRuntime) tickWispGC(p *tickPass) bool {
-	if graphStore := cr.graphBeadStore(); cr.wg != nil && graphStore.Store != nil && cr.wg.shouldRun(time.Now()) {
+	stores := cr.cityStores()
+	if graphStore := stores.Graph(); cr.wg != nil && graphStore.Store != nil && cr.wg.shouldRun(time.Now()) {
 		phaseStart := time.Now()
 		// On a city that relocates the graph class, the attachment holders and
 		// the v1 poured molecule roots live on the work legs, not the binding
@@ -1929,7 +1969,13 @@ func (cr *CityRuntime) tickWispGC(p *tickPass) bool {
 		if _, relocated := graphClassBinding(cr.storageRoutes); relocated { // residency:allow — asks only whether the graph class is relocated; the legs come from the census plan (workLegs)
 			legs = cr.workLegs()
 		}
-		purged, gcErr := cr.wg.runGC(legs, graphStore, cr.infraSessionLedger(), cr.mailBeadStore(), time.Now())
+		// The pass's readers: the epoch's Molecule{Roots} plan over the
+		// census legs (graph alone when legs is nil).
+		roots := wispGCGraphRoots(stores, graphStore)
+		if legs != nil {
+			roots = legs.wispGCRoots(stores, graphStore)
+		}
+		purged, gcErr := cr.wg.runGC(roots, legs, graphStore, cr.infraSessionLedger(), cr.mailBeadStore(), time.Now())
 		payload := map[string]any{"purged": purged}
 		if legs != nil {
 			// The work arm runs on its own lane; the tick only wakes it and
@@ -2862,8 +2908,11 @@ func (cr *CityRuntime) reloadConfigTraced(
 	if v := os.Getenv("GC_SESSION"); v != "" {
 		newProviderName = v
 	}
+	if newProviderName == "" {
+		newProviderName = sessionProviderRuntimeDefault
+	}
 	compositionChanged := sessionTransportCompositionChanged(cr.cfg, nextCfg, newProviderName)
-	if newProviderName != *lastProviderName || packRuntimeDeclarationChanged(cr.cfg, nextCfg, newProviderName) || compositionChanged {
+	if sessionProviderRebuildNeeded(cr.cfg, nextCfg, *lastProviderName, newProviderName) || compositionChanged {
 		// Build through the transport resolver, not the bare registry, so a city
 		// that routes some sessions to ACP keeps its auto composition. Legs the
 		// swap leaves unchanged carry over, so their runtimes stay reachable
@@ -2900,6 +2949,13 @@ func (cr *CityRuntime) reloadConfigTraced(
 		if cityRuntimeReloadLifecycleRetryDelay > 0 {
 			time.Sleep(cityRuntimeReloadLifecycleRetryDelay)
 		}
+	}
+	// The lifecycle migrates only a database it is bootstrapping. Every other
+	// one whose schema differs from the linked beads library's goes back to
+	// the operator in the reply, with the command that migrates it, whether
+	// or not the lifecycle succeeded.
+	for _, notice := range bdSchemaNoticesFor(cityRoot, nextCfg) {
+		appendWarning(notice)
 	}
 	if lifecycleErr != nil {
 		err := fmt.Errorf("config reload: %w", lifecycleErr)
@@ -2970,7 +3026,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 			}
 			return reloadControlReply{Outcome: reloadOutcomeFailed, Error: err.Error(), Warnings: warnings}
 		}
-		resume, err := cr.beforeProviderSwap(ctx, nextCfg)
+		resume, err := cr.beforeProviderSwap(ctx, nextCfg, nextSp)
 		defer resume() // after the swap publishes, or the reload aborts
 		if err != nil {
 			return swapFailed(fmt.Errorf("provider swap: %w", err))
@@ -2999,13 +3055,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 		if rErr != nil {
 			return swapFailed(fmt.Errorf("provider swap: %w", rErr))
 		}
-		providerSwapSummary = fmt.Sprintf("%s → %s", displayProviderName(*lastProviderName), displayProviderName(pendingProviderName))
-		if pendingProviderName == *lastProviderName {
-			providerSwapSummary = fmt.Sprintf("%s runtime declaration changed", displayProviderName(pendingProviderName))
-			if compositionChanged {
-				providerSwapSummary = fmt.Sprintf("%s ACP composition changed", displayProviderName(pendingProviderName))
-			}
-		}
+		providerSwapSummary = providerSwapSummaryFor(cr.cfg, nextCfg, *lastProviderName, pendingProviderName, compositionChanged)
 		// Stop only what the new provider cannot reach, and write no row
 		// (CONTRACT P7, F2): the next pass reads those rows' runtimes gone and
 		// restarts or frees them as after any other death. A failed stop
@@ -3023,6 +3073,9 @@ func (cr *CityRuntime) reloadConfigTraced(
 	// accepts, so the tick loop never runs a config the API rejected. On
 	// rejection nothing below runs: the order dispatcher is neither staged
 	// nor installed, so the lane keeps the controller's generation.
+	// Scope the provider's process-table scan before the provider is
+	// published; the refresh reads the outgoing config, so it runs first.
+	cr.refreshProcessTableScan(nextSp, cr.cfg, nextCfg)
 	if !cr.publishRuntimeConfig(nextCfg, nextSp, nextDops, result.Revision) {
 		return rejectSuperseded("during runtime publication")
 	}
@@ -3452,13 +3505,13 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 	if poolDesired == nil {
 		phaseStart = time.Now()
 		openInfos := sessionBeads.OpenInfos()
-		poolWorkBeads := filterAssignedWorkBeadsForPoolDemand(cr.cfg, cr.cityPath, store, openInfos, assignedWorkBeads, assignedWorkStoreRefs)
+		poolWorkBeads, poolWorkRefs := filterAssignedWorkBeadsForPoolDemand(cr.cfg, cr.cityPath, store, openInfos, assignedWorkBeads, assignedWorkStoreRefs)
 		poolDecisionTime := time.Now()
 		parked = parkSeatsForResult(cr.cfg, openInfos, result, poolDecisionTime.UTC())
 		poolDesired = retainScaleCheckPartialPoolDesired(
 			cr.cfg,
 			PoolDesiredCounts(computePoolDesiredStatesParkedAt(
-				cr.cfg, poolWorkBeads, openInfos, result.ScaleCheckCounts, nil, poolDecisionTime, parked, trace)),
+				cr.cfg, poolWorkBeads, readyAssignedFlagsForBeads(result.ReadyAssigned, poolWorkBeads, poolWorkRefs), openInfos, result.ScaleCheckCounts, nil, poolDecisionTime, parked, trace)),
 			sessionBeads,
 			effectivePoolPartialRetentionTemplates(result),
 		)
@@ -4402,7 +4455,7 @@ func (cr *CityRuntime) controlDispatcherTick(ctx context.Context) {
 	filteredRows := filterReconcileRowsByName(updated, reconcileNames)
 	filteredSnap := newSessionBeadSnapshotFromReconcileRows(filteredRows)
 	openInfos := filterSessionInfosByName(updated, reconcileNames)
-	poolWorkBeads := filterAssignedWorkBeadsForPoolDemand(filteredCfg, cr.cityPath, cr.cityBeadStore(), openInfos, wfcResult.AssignedWorkBeads, wfcResult.AssignedWorkStoreRefs)
+	poolWorkBeads, poolWorkRefs := filterAssignedWorkBeadsForPoolDemand(filteredCfg, cr.cityPath, cr.cityBeadStore(), openInfos, wfcResult.AssignedWorkBeads, wfcResult.AssignedWorkStoreRefs)
 	poolDecisionTime := time.Now()
 	// The pass's park verdicts, decided once: the pool counts and the
 	// reconciler's hold read the same set.
@@ -4410,7 +4463,7 @@ func (cr *CityRuntime) controlDispatcherTick(ctx context.Context) {
 	poolDesired := retainScaleCheckPartialPoolDesired(
 		filteredCfg,
 		PoolDesiredCounts(computePoolDesiredStatesParkedAt(
-			filteredCfg, poolWorkBeads, openInfos, wfcResult.ScaleCheckCounts, nil, poolDecisionTime, parked, nil)),
+			filteredCfg, poolWorkBeads, readyAssignedFlagsForBeads(wfcResult.ReadyAssigned, poolWorkBeads, poolWorkRefs), openInfos, wfcResult.ScaleCheckCounts, nil, poolDecisionTime, parked, nil)),
 		filteredSnap,
 		effectivePoolPartialRetentionTemplates(wfcResult),
 	)
@@ -4637,6 +4690,7 @@ func (cr *CityRuntime) setStandaloneStores(city beads.Store, rigs map[string]bea
 	cr.serviceStateMu.Lock()
 	cr.standaloneCityStore = city
 	cr.standaloneRigStores = rigs
+	cr.standaloneRigGen++
 	cr.serviceStateMu.Unlock()
 }
 
@@ -4827,12 +4881,12 @@ func (cr *CityRuntime) loadDemandSnapshot(
 			openSessionInfos = sessionBeads.OpenInfos()
 		}
 		subPhaseStart := trace.demandNow()
-		poolWorkBeads := filterAssignedWorkBeadsForPoolDemand(cr.cfg, cr.cityPath, cr.cityBeadStore(), openSessionInfos, result.AssignedWorkBeads, result.AssignedWorkStoreRefs)
+		poolWorkBeads, poolWorkRefs := filterAssignedWorkBeadsForPoolDemand(cr.cfg, cr.cityPath, cr.cityBeadStore(), openSessionInfos, result.AssignedWorkBeads, result.AssignedWorkStoreRefs)
 		poolDecisionTime := time.Now()
 		result.PoolDesiredCounts = retainScaleCheckPartialPoolDesired(
 			cr.cfg,
 			PoolDesiredCounts(computePoolDesiredStatesParkedAt(
-				cr.cfg, poolWorkBeads, openSessionInfos, result.ScaleCheckCounts, nil, poolDecisionTime,
+				cr.cfg, poolWorkBeads, readyAssignedFlagsForBeads(result.ReadyAssigned, poolWorkBeads, poolWorkRefs), openSessionInfos, result.ScaleCheckCounts, nil, poolDecisionTime,
 				parkSeatsForResult(cr.cfg, openSessionInfos, result, poolDecisionTime.UTC()), trace)),
 			sessionBeads,
 			effectivePoolPartialRetentionTemplates(result),
@@ -5353,7 +5407,7 @@ func (cr *CityRuntime) shutdown() {
 		} else {
 			fmt.Fprintf(cr.stderr, "%s: orders lane still running; skipping order dispatcher drain\n", cr.logPrefix) //nolint:errcheck // best-effort stderr
 		}
-		running, listErr := cr.sp.ListRunning("")
+		running, attested, listErr := runtime.ListRunningWithAttestation(cr.sp, "")
 		if listErr != nil {
 			if runtime.IsPartialListError(listErr) {
 				fmt.Fprintf(cr.stderr, "%s: shutdown session listing partially failed; stopping %d visible agent(s): %v\n", cr.logPrefix, len(running), listErr) //nolint:errcheck // best-effort stderr
@@ -5398,9 +5452,9 @@ func (cr *CityRuntime) shutdown() {
 		// session beads. A runtime that lists slowly reaches the same overrun
 		// without the sweep.
 		var recorded []string
-		if cr.ownedCity.Load() && recordedSweepAllowed(cr.sp, listErr) {
+		if cr.ownedCity.Load() && recordedSweepAllowed(cr.sp, attested, listErr) {
 			var sweepErr error
-			recorded, sweepErr = storeRecordedRunningOutside(setOf(running), sessionFrontDoor(store.Store), cr.sp, "shutdown", cr.stderr)
+			recorded, sweepErr = storeRecordedRunningOutside(setOf(running), sessionFrontDoor(store.Store), cr.sp, attested, "shutdown", cr.stderr)
 			if sweepErr != nil {
 				fmt.Fprintf(cr.stderr, "%s: shutdown could not read the city's recorded sessions, so sessions the runtime cannot list may still be running: %v\n", cr.logPrefix, sweepErr) //nolint:errcheck // best-effort stderr
 				sweepEnumerated = false
@@ -5449,9 +5503,10 @@ func (cr *CityRuntime) shutdown() {
 // closed) sessions that skip does not hold and that the provider reports
 // running or cannot rule out. Stop paths stop only what the runtime lists;
 // for a provider whose ListRunning cannot see the fleet this is the city's
-// own record of what it started. A provider that attests its listing
-// complete (runtime.ListRunningAttested: tmux, k8s, subprocess, acp, a fully
-// attested composite) returns nothing: its list already is the fleet, and
+// own record of what it started. A listing that was attested complete
+// (attested, read around it by runtime.ListRunningWithAttestation: tmux,
+// k8s, subprocess, acp, a v2-ready exec pack, a fully attested composite)
+// returns nothing: its list already is the fleet, and
 // probing every row of an attested runtime whose list just failed (a wedged
 // tmux server) would add a timeout per row to a stop that must stay bounded.
 // Callers also skip the sweep when an unattested runtime's listing failed
@@ -5465,10 +5520,10 @@ func (cr *CityRuntime) shutdown() {
 // provider reports a failed probe (runtime.LivenessObserverWithError); on
 // one that does not (ssh, herdr), or an exec pack that is not v2-ready
 // (whose error-bearing read is its bool read with a nil error), a failed
-// probe reads as not running, and the row is passed over like a stopped one. A session recorded
-// creating is skipped: it is its start's to finish (shutdown waits for async
-// starts first, and a standalone stop reaps one whose start died with its
-// controller in stopInterruptedStartsForStop).
+// probe reads as not running, and the row is passed over like a stopped
+// one. A session recorded creating is skipped: it is its start's to finish
+// (shutdown waits for async starts first, and a standalone stop reaps one
+// whose start died with its controller in stopInterruptedStartsForStop).
 //
 // A store that cannot list the city's sessions returns its error and no
 // names: the sweep has not seen what the runtime cannot list, so the caller
@@ -5483,8 +5538,8 @@ func (cr *CityRuntime) shutdown() {
 // no stop-level probe reads these names again before their interrupt; the
 // worker boundary's own reads of each name (inside the interrupt and the
 // stop) remain.
-func storeRecordedRunningOutside(skip map[string]bool, sessFront *sessionpkg.Store, sp runtime.Provider, prefix string, stderr io.Writer) ([]string, error) {
-	found, _, err := storeRecordedSweep(skip, sessFront, sp, prefix, stderr)
+func storeRecordedRunningOutside(skip map[string]bool, sessFront *sessionpkg.Store, sp runtime.Provider, attested bool, prefix string, stderr io.Writer) ([]string, error) {
+	found, _, err := storeRecordedSweep(skip, sessFront, sp, attested, prefix, stderr)
 	return found, err
 }
 
@@ -5496,8 +5551,8 @@ func storeRecordedRunningOutside(skip map[string]bool, sessFront *sessionpkg.Sto
 // unknown state without claiming a graceful exit). The standalone stop
 // leaves it, reports it and is not confirmed, as doStopWithoutSuccess does
 // for a configured name it cannot observe.
-func storeRecordedSweep(skip map[string]bool, sessFront *sessionpkg.Store, sp runtime.Provider, prefix string, stderr io.Writer) (found, unknown []string, err error) {
-	if !sessFront.Backed() || sp == nil || runtime.ListRunningAttested(sp) {
+func storeRecordedSweep(skip map[string]bool, sessFront *sessionpkg.Store, sp runtime.Provider, attested bool, prefix string, stderr io.Writer) (found, unknown []string, err error) {
+	if !sessFront.Backed() || sp == nil || attested {
 		return nil, nil, nil
 	}
 	infos, err := sessFront.ListLabeledSessionInfosUnfiltered()
@@ -5529,8 +5584,9 @@ func storeRecordedSweep(skip map[string]bool, sessFront *sessionpkg.Store, sp ru
 }
 
 // recordedSweepAllowed reports whether a stop should sweep the city's
-// recorded sessions (storeRecordedRunningOutside), given the error of the
-// runtime listing the stop just made. The sweep is for a runtime whose
+// recorded sessions (storeRecordedRunningOutside), given the attestation
+// and the error of the runtime listing the stop just made (both from
+// runtime.ListRunningWithAttestation). The sweep is for a runtime whose
 // listing answers but cannot see its fleet (an exec pack answering
 // list-running with exit 2 reads as an empty, error-free inventory). A
 // runtime whose listing failed is unreachable: its per-name probes fail the
@@ -5541,8 +5597,8 @@ func storeRecordedSweep(skip map[string]bool, sessFront *sessionpkg.Store, sp ru
 // incomplete inventory, as it did before the sweep existed. A server that is
 // absent counts as a failed listing here too: sessions do not outlive their
 // server, so there is nothing for the sweep to find.
-func recordedSweepAllowed(sp runtime.Provider, listErr error) bool {
-	return sp != nil && !runtime.ListRunningAttested(sp) && listErr == nil
+func recordedSweepAllowed(sp runtime.Provider, attested bool, listErr error) bool {
+	return sp != nil && !attested && listErr == nil
 }
 
 func (cr *CityRuntime) preserveSessionsOnShutdown() {

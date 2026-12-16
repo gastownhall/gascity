@@ -4260,6 +4260,100 @@ func TestCityRuntimeBeadReconcileTick_IdleClaimNudgeFallsBackForBlankNudgeOnRepo
 	t.Logf("controller recovery delivered %q to running pool session %q; persisted attempt=%s", nudges[0].Message, nudges[0].Name, got.Metadata[idleClaimNudgeCountKey])
 }
 
+// A pool agent's nudge is its startup text, and it can be a work procedure
+// rather than a claim instruction. The claim backstop exists to make an idle
+// seat claim its routed trigger, so it sends its own claim line, never the
+// configured procedure (issue #9196).
+func TestCityRuntimeBeadReconcileTick_IdleClaimNudgeSendsTheClaimLineNotAProcedureNudge(t *testing.T) {
+	sp := runtime.NewFake()
+	if !sp.Capabilities().CanReportActivity {
+		t.Fatal("precondition: fake runtime must report activity for this un-gate test to be meaningful")
+	}
+	if err := sp.Start(context.Background(), "worker-bd-idle", runtime.Config{}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// The trigger lives in the store too: the backstop re-reads it live
+	// before delivery and nudges only while that read still shows it open.
+	trigger := workBead("w-idle", "worker", "", "open", 5)
+	store := beads.NewMemStoreFrom(0, []beads.Bead{trigger}, nil)
+	staleObs := time.Now().Add(-2 * idleClaimNudgeGrace).UTC().Format(time.RFC3339)
+	session, err := store.Create(beads.Bead{
+		Title:  "worker",
+		Type:   sessionBeadType,
+		Status: "open",
+		Labels: []string{sessionBeadLabel, "agent:worker"},
+		Metadata: map[string]string{
+			"session_name":                    "worker-bd-idle",
+			"template":                        "worker",
+			"agent_name":                      "worker",
+			"pool_slot":                       "1",
+			poolManagedMetadataKey:            boolMetadata(true),
+			"state":                           "awake",
+			"generation":                      "1",
+			beadmeta.TriggerBeadIDMetadataKey: "w-idle",
+			// Pre-seed the backstop marker so we are already past the observe
+			// grace on attempt 0: a single tick should nudge.
+			idleClaimNudgeTriggerKey: "w-idle",
+			idleClaimNudgeCountKey:   "0",
+			idleClaimNudgeAtKey:      staleObs,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create session bead: %v", err)
+	}
+
+	cr := &CityRuntime{
+		cityPath:            t.TempDir(),
+		cityName:            "maintainer-city",
+		cfg:                 &config.City{Agents: []config.Agent{{Name: "worker", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(5), Nudge: idleClaimProcedureNudge}}},
+		sp:                  sp,
+		standaloneCityStore: store,
+		sessionDrains:       newDrainTracker(),
+		rec:                 events.Discard,
+		stdout:              io.Discard,
+		stderr:              io.Discard,
+	}
+
+	result := DesiredStateResult{
+		State:            map[string]TemplateParams{},
+		ScaleCheckCounts: map[string]int{"worker": 0},
+		AssignedWorkBeads: []beads.Bead{
+			// Open + unassigned == unclaimed: the slot's trigger bead the warm pool
+			// worker never began. workBead sets gc.routed_to but leaves the assignee empty.
+			trigger,
+		},
+	}
+	cr.beadReconcileTick(context.Background(), newSeatWork(cr.workLegs()), result, cr.loadSessionBeadSnapshot(), nil, false)
+
+	got, err := store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("Get after tick: %v", err)
+	}
+	if got.Status == "closed" {
+		t.Fatalf("tick unexpectedly closed the idle pool session: %+v", got)
+	}
+	if c := got.Metadata[idleClaimNudgeCountKey]; c != "1" {
+		t.Fatalf("idle-claim nudge did not fire for a report-activity runtime: attempt count = %q, want 1", c)
+	}
+	var nudges []runtime.Call
+	for _, call := range sp.SnapshotCalls() {
+		if call.Method == "Nudge" {
+			nudges = append(nudges, call)
+		}
+	}
+	if len(nudges) != 1 {
+		t.Fatalf("runtime Nudge calls = %#v, want exactly one claim-line delivery", nudges)
+	}
+	if got, want := nudges[0].Message, defaultPoolClaimNudge; got != want {
+		t.Fatalf("claim backstop payload = %q, want the claim line %q", got, want)
+	}
+	if strings.Contains(nudges[0].Message, idleClaimProcedureNudge) {
+		t.Fatalf("claim backstop payload %q carries the configured procedure nudge", nudges[0].Message)
+	}
+	t.Logf("controller recovery delivered %q to running pool session %q; persisted attempt=%s", nudges[0].Message, nudges[0].Name, got.Metadata[idleClaimNudgeCountKey])
+}
+
 // A warm pool slot can finish its startup turn before work is routed. When the
 // next demand snapshot binds a ready, routed, unassigned bead as that slot's
 // trigger, the idle-claim backstop must see the bead even though it is absent
@@ -4721,7 +4815,7 @@ func (f fixedWispGC) shouldRun(time.Time) bool {
 	return true
 }
 
-func (f fixedWispGC) runGC(wispGCLegs, beads.GraphStore, beads.SessionStore, beads.MailStore, time.Time) (int, error) {
+func (f fixedWispGC) runGC(wispGCRoots, wispGCLegs, beads.GraphStore, beads.SessionStore, beads.MailStore, time.Time) (int, error) {
 	return f.purged, f.err
 }
 
@@ -5001,7 +5095,9 @@ func TestCityRuntimeTickRunsOnDeathWithCanonicalRigEnv(t *testing.T) {
 	}
 	prevPoolRunning := map[string]bool{}
 	for sessionName, info := range handlers {
-		info.Command = "printf '%s|%s|%s' \"${GC_DOLT_PORT:-}\" \"${GC_DOLT_USER:-}\" \"${GC_DOLT_PASSWORD:-}\" > " + outFile
+		info.Command = platformCommand(
+			"printf '%s|%s|%s' \"${GC_DOLT_PORT:-}\" \"${GC_DOLT_USER:-}\" \"${GC_DOLT_PASSWORD:-}\" > "+outFile,
+			"Set-Content -LiteralPath "+psLiteral(outFile)+" -NoNewline -Value ('{0}|{1}|{2}' -f $env:GC_DOLT_PORT, $env:GC_DOLT_USER, $env:GC_DOLT_PASSWORD)")
 		handlers[sessionName] = info
 		prevPoolRunning[sessionName] = true
 		break
@@ -8937,7 +9033,7 @@ func TestStopReadsUnlistedSessionsWithOneProbeEach(t *testing.T) {
 		}
 		all := map[string]int{"up-1": 1, "up-2": 1, "down": 1}
 
-		got, err := storeRecordedRunningOutside(nil, sessionFrontDoor(store), sp, "test", io.Discard)
+		got, err := storeRecordedRunningOutside(nil, sessionFrontDoor(store), sp, runtime.ListRunningAttested(sp), "test", io.Discard)
 		if err != nil {
 			t.Fatalf("storeRecordedRunningOutside: %v", err)
 		}
@@ -9232,7 +9328,7 @@ func TestStoreRecordedSweepProbesRowsTogether(t *testing.T) {
 	store := recordedStopTestStore(t, recorded...)
 	sp := newConcurrencyGaugeProvider(runtime.NewFake(), rows)
 
-	if got, err := storeRecordedRunningOutside(nil, sessionFrontDoor(store), sp, "shutdown", io.Discard); err != nil || len(got) != 0 {
+	if got, err := storeRecordedRunningOutside(nil, sessionFrontDoor(store), sp, runtime.ListRunningAttested(sp), "shutdown", io.Discard); err != nil || len(got) != 0 {
 		t.Errorf("storeRecordedRunningOutside = %v, %v, want none (no row is running)", got, err)
 	}
 	if got := sp.probes.Load(); got != int64(rows) {
@@ -9264,7 +9360,7 @@ func TestStoreRecordedSweepSkipsAnAttestedRuntimeWhoseListingOmitsRows(t *testin
 
 	t.Run("sweep", func(t *testing.T) {
 		sp := newProvider(t)
-		if got, err := storeRecordedRunningOutside(nil, sessionFrontDoor(recordedStopTestStore(t, rows...)), sp, "shutdown", io.Discard); err != nil || got != nil {
+		if got, err := storeRecordedRunningOutside(nil, sessionFrontDoor(recordedStopTestStore(t, rows...)), sp, runtime.ListRunningAttested(sp), "shutdown", io.Discard); err != nil || got != nil {
 			t.Errorf("storeRecordedRunningOutside = %v, %v, want nil on an attested runtime", got, err)
 		}
 		if got := sp.probes.Load(); got != 0 {
@@ -9585,5 +9681,35 @@ func TestCityRuntimeReloadWispGCFollowsEnablement(t *testing.T) {
 	}
 	if !cr.wg.shouldRun(lastRun.Add(time.Minute)) {
 		t.Fatal("newly enabled wisp GC not due on its first tick; want it due as at process start")
+	}
+}
+
+// Kills (PAR-EXEC MUST-1, shutdown): a shutdown that reads its listing's
+// attestation after the listing. The runtime's attestation turns on while
+// it lists (an exec pack whose handshake recovers mid-call), so its blind
+// listing would read as complete and the city's recorded sessions would
+// never be swept: probe-1 would outlive the stop.
+func TestCityRuntimeShutdownSweepsWhenAttestationTurnsOnDuringTheListing(t *testing.T) {
+	store := beads.NewMemStore()
+	if _, err := store.Create(beads.Bead{Title: "probe-1", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: map[string]string{"session_name": "probe-1", "template": "probe", "state": "active"}}); err != nil {
+		t.Fatal(err)
+	}
+	fake := runtime.NewFake()
+	if err := fake.Start(context.Background(), "probe-1", runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr lockedBuffer
+	cr := &CityRuntime{
+		cfg:                 &config.City{Workspace: config.Workspace{Name: "test-city"}, Daemon: config.DaemonConfig{ShutdownTimeout: "0s"}},
+		sp:                  newFlippingLeaf(fake),
+		rec:                 events.Discard,
+		standaloneCityStore: store,
+		stdout:              &stdout,
+		stderr:              &stderr,
+	}
+	markOwnedForTest(cr)
+	cr.shutdown()
+	if fake.IsRunning("probe-1") {
+		t.Fatalf("probe-1 survived the shutdown: the blind listing was read as attested; stderr = %q", stderr.String())
 	}
 }
