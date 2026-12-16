@@ -70,6 +70,9 @@ print `Hello, Ada!`.
 - `test` writes `test-greet.sh` in parallel.
 - `verify` waits for both files, runs the test and writes `RESULT.md`.
 
+If you enabled split storage on 1.5.2, [check the roles pack](/getting-started/troubleshooting#the-writers-keep-reporting-issue-not-found)
+before starting. Skip this check for a default 1.5.2 city.
+
 Paste the whole block to save and run `hello-team`. If you chose
 Codex or Gemini, change `hello-world/claude` on the last line to
 `hello-world/codex` or `hello-world/gemini`. The `gascity` template supplies
@@ -120,8 +123,12 @@ wait for both steps. Each `gc.run_target` names the agent for that step.
 ## 5. Check the result
 
 Open the [dashboard](/getting-started/dashboard) link printed by `gc sling`.
-Watch `build` and `test` finish before `verify` starts. A fourth step,
-**Finalize workflow**, closes the run. If only that step stays open,
+Under **Formula Graph**, look for **Write greet.sh** and **Write a black-box
+test**. Both can show `RUNNING` together. **Run the test and report the
+result** stays `PENDING` until both writers show `DONE`.
+
+If the page says `run projection is warming`, refresh after a minute.
+If all three agents show `DONE` but **Finalize workflow** stays `READY`,
 [finish the run](/getting-started/troubleshooting#finalize-workflow-is-stuck).
 
 <Accordion title="No dashboard link?">
@@ -163,8 +170,10 @@ overwrite your edits. Use the same provider as before.
 cd ~/my-city && gc sling hello-world/claude hello-team --formula
 ```
 
-When the run finishes, [check the report and scripts](#5-check-the-result)
-again. In `~/hello-world`, run `sh greet.sh` to see `Hello, world!`.
+Open the new dashboard link. The previous report stays in the project
+until the reviewer replaces it. Once the new run finishes, [check the
+report and scripts](#5-check-the-result) again. Look for both greetings
+in `RESULT.md`. In `~/hello-world`, run `sh greet.sh` to see `Hello, world!`.
 
 [Write your own formula](/tutorials/05-formulas) or [explore the city and rig](/tutorials/01-cities-and-rigs#looking-inside).
 To pause, run `gc stop ~/my-city`. Resume with `gc start ~/my-city`.
