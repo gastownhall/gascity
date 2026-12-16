@@ -2256,6 +2256,11 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/config/route_label_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
 path = "internal/config/workquery_ephemeral_blocked_test.go"
 resource = "subprocess"
 calls = 1

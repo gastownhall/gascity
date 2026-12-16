@@ -2920,6 +2920,8 @@ func (ov *AgentOverride) toAgentPatch() *AgentPatch {
 		MinActiveSessions:       ov.MinActiveSessions,
 		ScaleCheck:              ov.ScaleCheck,
 		ScaleCheckAuthoritative: ov.ScaleCheckAuthoritative,
+		RouteLabel:              ov.RouteLabel,
+		RouteLabelAny:           ov.RouteLabelAny,
 		OptionDefaults:          ov.OptionDefaults,
 	}
 }

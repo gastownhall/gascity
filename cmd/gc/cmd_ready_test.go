@@ -823,6 +823,7 @@ func TestReadyFiltersAreAppliedOverTheMergedSet(t *testing.T) {
 	held := mustCreateReadyBead(t, store, beads.Bead{Title: "held", Type: "task", Labels: []string{"hold:mayor"}})
 	epic := mustCreateReadyBead(t, store, beads.Bead{Title: "epic", Type: "epic"})
 	assigned := mustCreateReadyBead(t, store, beads.Bead{Title: "assigned", Type: "task"})
+	labeled := mustCreateReadyBead(t, store, beads.Bead{Title: "labeled", Type: "task", Labels: []string{"needs-review", "urgent"}})
 	owner := "worker-1"
 	if err := store.Update(assigned.ID, beads.UpdateOpts{Assignee: &owner}); err != nil {
 		t.Fatalf("assign %s: %v", assigned.ID, err)
@@ -833,10 +834,13 @@ func TestReadyFiltersAreAppliedOverTheMergedSet(t *testing.T) {
 		opts readywork.Query
 		want []string
 	}{
-		{"unassigned drops claimed work", readywork.Query{Unassigned: true}, []string{plain.ID, held.ID, epic.ID}},
+		{"unassigned drops claimed work", readywork.Query{Unassigned: true}, []string{plain.ID, held.ID, epic.ID, labeled.ID}},
 		{"assignee keeps only that identity", readywork.Query{Assignee: owner}, []string{assigned.ID}},
-		{"exclude-type drops epics", readywork.Query{ExcludeTypes: []string{"epic"}}, []string{plain.ID, held.ID, assigned.ID}},
-		{"exclude-label drops held work", readywork.Query{ExcludeLabels: []string{"hold:mayor"}}, []string{plain.ID, epic.ID, assigned.ID}},
+		{"exclude-type drops epics", readywork.Query{ExcludeTypes: []string{"epic"}}, []string{plain.ID, held.ID, assigned.ID, labeled.ID}},
+		{"exclude-label drops held work", readywork.Query{ExcludeLabels: []string{"hold:mayor"}}, []string{plain.ID, epic.ID, assigned.ID, labeled.ID}},
+		{"label keeps only work carrying every label", readywork.Query{Labels: []string{"needs-review", "urgent"}}, []string{labeled.ID}},
+		{"label drops work missing one label", readywork.Query{Labels: []string{"needs-review", "vip"}}, nil},
+		{"label-any keeps work carrying one label", readywork.Query{LabelsAny: []string{"vip", "hold:mayor", "urgent"}}, []string{held.ID, labeled.ID}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -848,7 +852,7 @@ func TestReadyFiltersAreAppliedOverTheMergedSet(t *testing.T) {
 			slices.Sort(got)
 			want := append([]string(nil), tt.want...)
 			slices.Sort(want)
-			if !reflect.DeepEqual(got, want) {
+			if !slices.Equal(got, want) {
 				t.Fatalf("%s: got %v, want %v", tt.name, got, want)
 			}
 		})
@@ -1079,10 +1083,10 @@ func runCmdReady(t *testing.T, opts readywork.Query) []readywork.ReadyBead {
 //
 // `gc bd ready` is refused on a split city and the only thing the refusal can
 // offer is `gc ready`. It used to offer it as "flag-compatible with `bd ready`",
-// which is false: `gc ready` registers ten flags and `bd ready` carries roughly
-// twenty-five, so `gc bd ready --label gcg-abc123` — an argv the refusal's own
+// which is false: `gc ready` registers about a dozen flags and `bd ready` carries roughly
+// twenty-five, so `gc bd ready --parent gcg-abc123` — an argv the refusal's own
 // test enumerates — is refused and its replacement answers `unknown flag:
-// --label`. Steering an operator into a dead end is the same failure as the
+// --parent`. Steering an operator into a dead end is the same failure as the
 // silent empty the guard exists for: a confident answer to a question that was
 // not asked.
 //

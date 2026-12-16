@@ -874,6 +874,8 @@ func TestDeepCopyAgentCoversAllFields(t *testing.T) {
 		ScaleCheck:                   "echo 3",
 		ScaleCheckAuthoritative:      true,
 		WorkQuery:                    "bd ready",
+		RouteLabel:                   []string{"route-a"},
+		RouteLabelAny:                []string{"route-b"},
 		SlingQuery:                   "bd update {}",
 		IdleTimeout:                  "15m",
 		MaxSessionAge:                "5h",

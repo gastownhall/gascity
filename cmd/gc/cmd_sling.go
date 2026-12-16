@@ -954,6 +954,11 @@ func (r cliBeadRouter) Route(_ context.Context, req sling.RouteRequest) error {
 	routedTo := req.Target
 	if r.deps.Cfg != nil {
 		routedTo = agentutil.NormalizePoolRouteTarget(r.deps.Cfg, req.Target)
+		if agentCfg, ok := findAgentByQualified(r.deps.Cfg, routedTo); ok {
+			if err := sling.StampClaimLabels(store, req.BeadID, agentCfg); err != nil {
+				return err
+			}
+		}
 	}
 	if err := store.SetMetadata(req.BeadID, beadmeta.RoutedToMetadataKey, routedTo); err != nil {
 		return fmt.Errorf("setting gc.routed_to on %s: %w", req.BeadID, err)

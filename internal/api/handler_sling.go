@@ -709,6 +709,14 @@ func (r apiBeadRouter) Route(_ context.Context, req sling.RouteRequest) error {
 	routedTo := req.Target
 	if cfg != nil {
 		routedTo = agentutil.NormalizePoolRouteTarget(cfg, req.Target)
+		if agentCfg, ok := findAgentByQualifiedTemplate(cfg, routedTo); ok {
+			if err := sling.StampClaimLabels(store, req.BeadID, agentCfg); err != nil {
+				if req.Force && errors.Is(err, beads.ErrNotFound) {
+					return nil
+				}
+				return err
+			}
+		}
 	}
 	if err := store.SetMetadata(req.BeadID, beadmeta.RoutedToMetadataKey, routedTo); err != nil {
 		if req.Force && errors.Is(err, beads.ErrNotFound) {

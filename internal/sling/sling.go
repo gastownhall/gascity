@@ -1023,6 +1023,22 @@ func IsCustomSlingQuery(a config.Agent) bool {
 	return normalizeSlingQuery(q) != normalizeSlingQuery(a.DefaultSlingQuery())
 }
 
+// StampClaimLabels adds to beadID the labels a's label-gated routed tier
+// requires (config.Agent.SlingClaimLabels), so built-in routing leaves the bead
+// claimable by the agent it routes to. Built-in routers call it before they
+// stamp gc.routed_to: a bead is never routed demand its target cannot claim.
+// It writes nothing for an agent that sets no route labels.
+func StampClaimLabels(store beads.Writer, beadID string, a config.Agent) error {
+	labels := a.SlingClaimLabels()
+	if len(labels) == 0 {
+		return nil
+	}
+	if err := store.Update(beadID, beads.UpdateOpts{Labels: labels}); err != nil {
+		return fmt.Errorf("stamping route labels %v on %s: %w", labels, beadID, err)
+	}
+	return nil
+}
+
 // BeadPriorityOverride reads the priority from an existing bead for use
 // as a priority override when creating child beads.
 func BeadPriorityOverride(store BeadQuerier, beadID string) *int {
