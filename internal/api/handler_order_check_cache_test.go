@@ -43,9 +43,9 @@ func orderCheckTestOrders() []orders.Order {
 // when any single endpoint fails, so both cities reported unreachable while
 // every other endpoint answered normally.
 func TestHandleOrderCheckCachesAcrossIndexChanges(t *testing.T) {
-	// A wide bucket puts every request in this test in the same bucket, which
-	// isolates "sequence churn must not bust the cache" from bucket-boundary
-	// timing. The floor is pinned off so the bucket lookup alone carries the
+	// A wide bucket and a fake cache clock put every request in this test in
+	// the same bucket, which isolates "sequence churn must not bust the cache"
+	// from bucket-boundary timing. The floor is pinned off so the bucket lookup alone carries the
 	// assertion.
 	oldTTL := timeBucketResponseCacheTTL
 	timeBucketResponseCacheTTL = time.Hour
@@ -60,7 +60,9 @@ func TestHandleOrderCheckCachesAcrossIndexChanges(t *testing.T) {
 	store := &countingStore{Store: beads.NewMemStore()}
 	state.stores["myrig"] = store
 	state.autos = orderCheckTestOrders()
-	h := newTestCityHandler(t, state)
+	srv := New(state)
+	clk := fakeResponseCacheClock(srv)
+	h := newTestCityHandlerWith(t, state, srv)
 
 	req := httptest.NewRequest(http.MethodGet, cityURL(state, "/orders/check"), nil)
 
@@ -74,6 +76,7 @@ func TestHandleOrderCheckCachesAcrossIndexChanges(t *testing.T) {
 		t.Fatalf("labeled List calls after the first build = 0, want the per-order history reads; the test is not exercising the fan-out it means to")
 	}
 
+	clk.Advance(time.Millisecond) // the zero floor misses a read of age 0, so only the bucket can hit
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -87,6 +90,7 @@ func TestHandleOrderCheckCachesAcrossIndexChanges(t *testing.T) {
 	// time-bucketed cache rather than forcing a rebuild.
 	for i := 0; i < 5; i++ {
 		state.eventProv.Record(events.Event{Type: events.BeadCreated, Actor: "human"})
+		clk.Advance(time.Millisecond)
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {

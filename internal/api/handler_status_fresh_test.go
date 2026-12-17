@@ -13,15 +13,26 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
+
+// cacheTestNow is the instant a test's fake response-cache clock starts at:
+// the middle of an hour, so no read in a test can cross an hour bucket.
+var cacheTestNow = time.Date(2026, 7, 8, 12, 30, 0, 0, time.UTC)
+
+// fakeResponseCacheClock gives srv a response-cache clock that stands at
+// cacheTestNow until the test advances it.
+func fakeResponseCacheClock(_ *Server) *clock.Fake {
+	return &clock.Fake{Time: cacheTestNow}
+}
 
 // pinStatusBucket lands every /status read of one test in a single time
 // bucket, keeps saved entries from expiring and turns the TTL floor off, so
 // any read that uses the response cache is a bucket hit on the entry the test
 // primed, even after the test stalls past responseCacheTTL's 2s.
-func pinStatusBucket(t *testing.T) {
+func pinStatusBucket(t *testing.T, srv *Server) *clock.Fake {
 	t.Helper()
 	oldTTL, oldFloor, oldEntryTTL := timeBucketResponseCacheTTL, statusResponseTTLFloor, responseCacheTTL
 	timeBucketResponseCacheTTL, statusResponseTTLFloor, responseCacheTTL = time.Hour, 0, time.Hour
@@ -30,6 +41,30 @@ func pinStatusBucket(t *testing.T) {
 		statusResponseTTLFloor = oldFloor
 		responseCacheTTL = oldEntryTTL
 	})
+	return fakeResponseCacheClock(srv)
+}
+
+// TestFakeResponseCacheClockStandsStillUntilAdvanced pins the contract every
+// converted cache test leans on: the server reads the fake clock, and that
+// clock moves only when the test advances it, so the wall clock cannot carry a
+// read across a bucket boundary.
+func TestFakeResponseCacheClockStandsStillUntilAdvanced(t *testing.T) {
+	for name, install := range map[string]func(*testing.T, *Server) *clock.Fake{
+		"fakeResponseCacheClock": func(_ *testing.T, srv *Server) *clock.Fake { return fakeResponseCacheClock(srv) },
+		"pinStatusBucket":        pinStatusBucket,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := New(newFakeState(t))
+			clk := install(t, srv)
+			if got := srv.responseCacheNow(); !got.Equal(cacheTestNow) {
+				t.Fatalf("responseCacheNow() = %v, want %v: the server does not read the fake clock", got, cacheTestNow)
+			}
+			clk.Advance(time.Millisecond)
+			if got, want := srv.responseCacheNow(), cacheTestNow.Add(time.Millisecond); !got.Equal(want) {
+				t.Errorf("responseCacheNow() after Advance(1ms) = %v, want %v", got, want)
+			}
+		})
+	}
 }
 
 // getStatusBody GETs path from state's city through h and decodes the body.
@@ -63,12 +98,11 @@ func savedStatusAt(t *testing.T, srv *Server, key string) time.Time {
 // a certain time-bucket hit, and its build replaces the saved body, so the
 // pollers that share it see the same city (ga-v1vyh8.17).
 func TestHandleStatusFreshBuildsInsteadOfServingTheSavedBody(t *testing.T) {
-	pinStatusBucket(t)
-
 	state := newFakeState(t)
 	store := &countingStore{Store: beads.NewMemStore()}
 	state.stores["myrig"] = store
 	srv := New(state)
+	clk := pinStatusBucket(t, srv)
 	h := newTestCityHandlerWith(t, state, srv)
 
 	primed, _ := getStatusBody(t, h, state, "/status")
@@ -85,6 +119,7 @@ func TestHandleStatusFreshBuildsInsteadOfServingTheSavedBody(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	clk.Advance(time.Millisecond) // the build below must save a newer entry than the primed one
 	fresh, rec := getStatusBody(t, h, state, "/status?fresh=true")
 	if fresh.Work.Open != 1 {
 		t.Errorf("fresh Work.Open = %d, want 1: the read must reflect the task created after the saved body", fresh.Work.Open)
@@ -103,6 +138,7 @@ func TestHandleStatusFreshBuildsInsteadOfServingTheSavedBody(t *testing.T) {
 	if got := savedStatusAt(t, srv, "status"); !got.After(primedAt) {
 		t.Errorf("saved entry storedAt = %v, want after the primed %v: the fresh read's build saves its body", got, primedAt)
 	}
+	clk.Advance(time.Millisecond)
 	again, _ := getStatusBody(t, h, state, "/status")
 	if again.Work.Open != 1 {
 		t.Errorf("plain read after fresh Work.Open = %d, want 1: pollers get the body the fresh read's build saved", again.Work.Open)
@@ -179,13 +215,13 @@ func awaitSignal(t *testing.T, ch <-chan struct{}, what string) {
 // the stalled one rather than stacking builds, and once the runtime answers
 // the builds save their bodies for the next read.
 func TestHandleStatusFreshAnswersWithTheSavedBodyWhenItsBuildOverruns(t *testing.T) {
-	pinStatusBucket(t)
 	shortenStatusFreshBuildWait(t, 10*time.Millisecond)
 
 	state := newFakeState(t)
 	store := &countingStore{Store: beads.NewMemStore()}
 	state.stores["myrig"] = store
 	srv := New(state)
+	clk := pinStatusBucket(t, srv)
 	h := newTestCityHandlerWith(t, state, srv)
 
 	_, rec := getStatusBody(t, h, state, "/status")
@@ -203,6 +239,7 @@ func TestHandleStatusFreshAnswersWithTheSavedBodyWhenItsBuildOverruns(t *testing
 	state.sessionProvider = newStalledRuntime(state.sp, release)
 
 	for read := 1; read <= 3; read++ {
+		clk.Advance(time.Millisecond)
 		rec, served := serveInBackground(h, freshStatusRequest(state))
 		awaitSignal(t, served, fmt.Sprintf("fresh read %d was held by its stalled build past statusFreshBuildWait", read))
 		if rec.Code != http.StatusOK {
@@ -231,10 +268,12 @@ func TestHandleStatusFreshAnswersWithTheSavedBodyWhenItsBuildOverruns(t *testing
 	if store.listCalls != 3 {
 		t.Errorf("List calls = %d, want 3: the primed build, the stalled one, and ONE build reads 2 and 3 queued behind it", store.listCalls)
 	}
+	clk.Advance(time.Millisecond)
 	saved, _ := getStatusBody(t, h, state, "/status")
 	if saved.Work.Open != 1 {
 		t.Errorf("plain read Work.Open = %d, want 1: the overrun builds save their bodies once the runtime answers", saved.Work.Open)
 	}
+	clk.Advance(time.Millisecond)
 	fresh, rec := getStatusBody(t, h, state, "/status?fresh=true")
 	if fresh.Work.Open != 1 || rec.Header().Get("X-GC-Cache-Refresh") == "rebuilding" {
 		t.Errorf("fresh read after the builds Work.Open = %d, X-GC-Cache-Refresh = %q; want 1, not rebuilding: a body built for the read", fresh.Work.Open, rec.Header().Get("X-GC-Cache-Refresh"))
@@ -288,7 +327,6 @@ func TestFreshStatusBuildQueuesBehindARunningBuild(t *testing.T) {
 // once its build overruns statusFreshBuildWait, so it waits for the build, as
 // a cold read does, and the build saves its body for later reads.
 func TestHandleStatusFreshWithNothingSavedWaitsForItsBuild(t *testing.T) {
-	pinStatusBucket(t)
 	shortenStatusFreshBuildWait(t, 0)
 
 	state := newFakeState(t)
@@ -298,6 +336,7 @@ func TestHandleStatusFreshWithNothingSavedWaitsForItsBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := New(state)
+	pinStatusBucket(t, srv)
 	h := newTestCityHandlerWith(t, state, srv)
 	release := make(chan struct{})
 	closeRelease := sync.OnceFunc(func() { close(release) })
@@ -341,11 +380,11 @@ func TestHandleStatusFreshWithNothingSavedWaitsForItsBuild(t *testing.T) {
 // answered 503 at once instead of holding the handler, and the build runs on
 // to save its body for the next read.
 func TestHandleStatusFreshReadEndsWithItsRequest(t *testing.T) {
-	pinStatusBucket(t)
 	shortenStatusFreshBuildWait(t, 0)
 
 	state := newFakeState(t)
 	srv := New(state)
+	pinStatusBucket(t, srv)
 	h := newTestCityHandlerWith(t, state, srv)
 	release := make(chan struct{})
 	closeRelease := sync.OnceFunc(func() { close(release) })
@@ -396,10 +435,9 @@ func TestHandleStatusFreshBuildPanicIsAServerError(t *testing.T) {
 // saved body's and not one that passes an event recorded during the build
 // (#7661).
 func TestHandleStatusFreshReportsTheIndexCapturedBeforeItsBuild(t *testing.T) {
-	pinStatusBucket(t)
-
 	state := newFakeState(t)
 	srv := New(state)
+	clk := pinStatusBucket(t, srv)
 	h := newTestCityHandlerWith(t, state, srv)
 
 	_, rec := getStatusBody(t, h, state, "/status")
@@ -416,6 +454,7 @@ func TestHandleStatusFreshReportsTheIndexCapturedBeforeItsBuild(t *testing.T) {
 	late := &lateEventProvider{Provider: state.sp, ep: ep}
 	state.sessionProvider = late
 
+	clk.Advance(time.Millisecond)
 	_, rec = getStatusBody(t, h, state, "/status?fresh=true")
 	if late.lateSeq == 0 {
 		t.Fatal("the mid-build event did not fire; the fresh read no longer asks the session provider")
@@ -440,19 +479,20 @@ func (p *isRunningCounter) IsRunning(name string) bool {
 // ?lite=true&fresh=true builds the lite body for the read and saves it as the
 // lite entry, leaving the full entry alone.
 func TestHandleStatusFreshLiteBuildsTheLiteBody(t *testing.T) {
-	pinStatusBucket(t)
-
 	state := newFakeState(t)
 	srv := New(state)
+	clk := pinStatusBucket(t, srv)
 	h := newTestCityHandlerWith(t, state, srv)
 
 	getStatusBody(t, h, state, "/status")
+	clk.Advance(time.Millisecond)
 	getStatusBody(t, h, state, "/status?lite=true")
 	fullAt := savedStatusAt(t, srv, "status")
 	liteAt := savedStatusAt(t, srv, "status?lite")
 
 	counter := &isRunningCounter{Provider: state.sp}
 	state.sessionProvider = counter
+	clk.Advance(time.Millisecond) // the build below must save a newer lite entry than the primed one
 	body, _ := getStatusBody(t, h, state, "/status?lite=true&fresh=true")
 	if counter.calls.Load() == 0 {
 		t.Error("the fresh lite read asked no session state: it was answered from the saved body, not built")
@@ -474,14 +514,15 @@ func TestHandleStatusFreshLiteBuildsTheLiteBody(t *testing.T) {
 
 // ?fresh=false is the default: the read is answered from the response cache.
 func TestHandleStatusFreshFalseKeepsTheCache(t *testing.T) {
-	pinStatusBucket(t)
-
 	state := newFakeState(t)
 	store := &countingStore{Store: beads.NewMemStore()}
 	state.stores["myrig"] = store
-	h := newTestCityHandler(t, state)
+	srv := New(state)
+	clk := pinStatusBucket(t, srv)
+	h := newTestCityHandlerWith(t, state, srv)
 
 	getStatusBody(t, h, state, "/status")
+	clk.Advance(time.Millisecond)
 	getStatusBody(t, h, state, "/status?fresh=false")
 	if store.listCalls != 1 {
 		t.Fatalf("List calls after ?fresh=false = %d, want 1 (a bucket hit)", store.listCalls)

@@ -141,7 +141,9 @@ func TestCachedListIndexDoesNotSkipChangesMissingFromBody(t *testing.T) {
 	fs := newFakeState(t)
 	ep := fs.eventProv.(*events.Fake)
 	ep.Record(events.Event{Type: events.BeadCreated, Actor: "test", Subject: "seed"})
-	h := newTestCityHandler(t, fs)
+	srv := New(fs)
+	fakeResponseCacheClock(srv) // both reads share the hour bucket: the clock never moves
+	h := newTestCityHandlerWith(t, fs, srv)
 
 	first := httptest.NewRecorder()
 	h.ServeHTTP(first, httptest.NewRequest("GET", cityURL(fs, "/beads")+"?all=true", nil))

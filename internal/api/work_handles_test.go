@@ -520,14 +520,15 @@ func TestStatusCachedBodiesReportTheWorkStoreCacheAge(t *testing.T) {
 		{name: "fresh read past its build", bucket: time.Nanosecond, fresh: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pinStatusBucket(t)
-			timeBucketResponseCacheTTL, statusResponseTTLFloor = tc.bucket, tc.floor
 			fs, work, _ := newWorkShapeState(t, workShape{split: true, cached: true})
 			t.Cleanup(SetLivenessClockForTest(&clock.Fake{Time: work.(*beads.CachingStore).Stats().LastFreshAt.Add(45 * time.Second)}))
 			srv := New(fs)
+			clk := pinStatusBucket(t, srv)
+			timeBucketResponseCacheTTL, statusResponseTTLFloor = tc.bucket, tc.floor
 			h := newTestCityHandlerWith(t, fs, srv)
 			cacheHeadersOf(t, h, fs, "/status") // builds and saves the body
 			srv.waitForBackground()
+			clk.Advance(time.Millisecond) // a later read: it misses the 1ns bucket and a zero floor
 
 			hdr := http.Header(nil)
 			if tc.fresh {

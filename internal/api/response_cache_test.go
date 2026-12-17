@@ -59,9 +59,9 @@ func (s *countingStore) ListByAssignee(assignee, status string, limit int) ([]be
 // event must NOT bust the /status cache within the TTL window — unlike the
 // index-keyed endpoints (see TestHandleOrdersFeedCachesUntilIndexChanges).
 func TestHandleStatusCachesAcrossIndexChanges(t *testing.T) {
-	// Pin a wide TTL so every request in this test lands in the same time
-	// bucket; this isolates the "index churn must not bust the cache" property
-	// from wall-clock bucket-boundary timing. The TTL-expiry/staleness bound is
+	// Pin a wide TTL and a fake cache clock so every request in this test lands
+	// in the same time bucket; this isolates the "index churn must not bust the
+	// cache" property from wall-clock bucket-boundary timing. The TTL-expiry/staleness bound is
 	// covered separately by TestHandleStatusCacheExpiresOnTTL. The TTL floor is
 	// pinned off so the bucket cache alone carries the assertion; the floor's
 	// own behavior is covered by
@@ -78,7 +78,9 @@ func TestHandleStatusCachesAcrossIndexChanges(t *testing.T) {
 	state := newFakeState(t)
 	store := &countingStore{Store: beads.NewMemStore()}
 	state.stores["myrig"] = store
-	h := newTestCityHandler(t, state)
+	srv := New(state)
+	clk := fakeResponseCacheClock(srv)
+	h := newTestCityHandlerWith(t, state, srv)
 
 	req := httptest.NewRequest(http.MethodGet, cityURL(state, "/status"), nil)
 	rec := httptest.NewRecorder()
@@ -91,6 +93,7 @@ func TestHandleStatusCachesAcrossIndexChanges(t *testing.T) {
 		t.Fatal("first status missing X-GC-Index")
 	}
 
+	clk.Advance(time.Millisecond) // the zero floor misses a read of age 0, so only the bucket can hit
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -104,6 +107,7 @@ func TestHandleStatusCachesAcrossIndexChanges(t *testing.T) {
 	// time-bucketed cache, not force a rebuild.
 	for i := 0; i < 5; i++ {
 		state.eventProv.Record(events.Event{Type: events.BeadCreated, Actor: "human"})
+		clk.Advance(time.Millisecond)
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
