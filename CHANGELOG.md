@@ -1092,6 +1092,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them (see Fixed). Correct or delete the entry, and check that the overrides
   below it, such as an `enabled = false`, still say what you want.
 
+- **A Kubernetes agent image whose `USER` is a name now fails to start until
+  you rebuild it or set `run_as_user`.** Agent pods now run with
+  `runAsNonRoot`, and Kubernetes cannot check a named user against it, so a
+  pod from an image that ends in `USER gcagent` (any older Gas City agent
+  image does) stays in `CreateContainerConfigError` and never starts. Before
+  you upgrade, either rebuild the image with a numeric `USER` (`gc build-image`
+  now writes `USER 1001:0`), or set `run_as_user` under `[session.k8s]` (or
+  `GC_K8S_RUN_AS_USER`) to the image's UID. `run_as_group` and `fs_group` are
+  new beside it, for clusters that require specific non-root UIDs, GIDs and
+  filesystem groups. `LINUX_USERNAME` still works for a deployment that allows
+  root initialization, but pod creation now refuses it together with
+  `run_as_user`, `run_as_group` or `fs_group` (or their `GC_K8S_*`
+  overrides) (#7568; thanks @chris-sanders).
+
 ### Added
 
 - **`gc doctor` reports the city's bd against the supported bd range
@@ -1388,15 +1402,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   running turn is not steered; it waits for that boundary and is reported
   queued (`queued: true`).
 
-- **Go toolchain 1.27.4.** The `go.mod` floor, the Bazel `go_sdk`, the nogo
-  analyzers' module and the `contrib/k8s` Go build images move to Go 1.27.4,
-  the first release that fixes the `net/http` advisory GO-2026-6859 (Go
-  1.27.3 left the Go module vulnerabilities check red on every pull
-  request). Dolt 2.6.0 and beads `main` build with Go 1.27.3 or newer.
-  Building from source now needs Go 1.27.4 or newer. The rbe-west worker host moves with it: its
+- **Go toolchain 1.27.5 and `golang.org/x/net` v0.64.0.** The `go.mod` floor,
+  the Bazel `go_sdk`, the nogo analyzers' module and the `contrib/k8s` Go
+  build images move to Go 1.27.5, the first release that fixes the Go
+  standard-library advisories GO-2026-7037, GO-2026-7038, GO-2026-7039,
+  GO-2026-7049, GO-2026-7051 and GO-2026-7052 (Go 1.27.4 left the Go module
+  vulnerabilities check red on every pull request, and GO-2026-7051 stays
+  reachable through `golang.org/x/net/idna` until x/net is at v0.64.0, which
+  also moves `golang.org/x/crypto` to v0.60.0 and clears GO-2026-5932). Dolt
+  2.6.0 and beads `main` build with Go 1.27.3 or newer. Building from source
+  now needs Go 1.27.5 or newer. The rbe-west worker host moves with it: its
   workers install `go.mod`'s Go and, from rbe-worker `80d70774`, Dolt 2.6.0.
   Contributors: a golangci-lint built with Go 1.26 refuses this module, which
-  breaks the pre-commit formatter. Rebuild it with Go 1.27.4:
+  breaks the pre-commit formatter. Rebuild it with Go 1.27.5:
   `rm "$(go env GOPATH)/bin/golangci-lint" && make install-tools`.
 
 - **`gc init` pins the gastown pack to registry release 0.1.13 and the
@@ -2301,6 +2319,102 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Suspending a session shortly after it woke keeps its conversation.** An
   operator, idle or `gc stop` suspend no longer counts as a rapid crash or
   churn that cleared `session_key`, so the next wake resumes. (thanks @csells)
+
+## [1.5.3] - 2026-12-16
+
+Gas City 1.5.3 is a hotfix release on the 1.5.2 line. It fixes the five
+vulnerabilities that govulncheck reports for 1.5.2, and it lets a city use a
+Beads Cloud project, attached with `bd connect`, through bd 1.4.0 or newer:
+**on prerelease projects only**, since claims on a project that stamps the
+actor are not supported yet. It still links the beads v1.3.2 library, and
+every 1.5.2 rule for bd 1.3.x and 1.4.x stores is unchanged.
+
+### Upgrading Notes
+
+- **From 1.5.2, upgrade gc and nothing else.** A city on Dolt starts as it
+  did on 1.5.2, with bd 1.3.x or bd 1.4.x, and no store changes. From 1.5.1
+  or earlier, follow the 1.5.2 notes: moving to bd 1.4 is a one-way store
+  migration that you run.
+- **The release archives are built with Go 1.26.12** (1.5.2: Go 1.26.11).
+  The k8s agent image (`contrib/k8s/Dockerfile.agent`) builds bd with Go
+  1.26.12 and golang.org/x/net 0.64.0, and the base image
+  (`contrib/k8s/Dockerfile.base`) builds its tools with Go 1.27.5: rebuild
+  both to pick up the fixes (#10064).
+
+### Added
+
+- **A city can use a Beads Cloud project through bd >= 1.4.0, on prerelease
+  projects only.** Attach the city folder to the project with bd 1.4's
+  `bd connect` (metadata backend `"http"`) before `gc init`; 1.5.2 refused
+  such a folder with `unsupported backend "http"`. gc never opens an http
+  scope in process, since the linked beads v1.3.2 library has no http
+  client: every store operation runs bd, which reads the project from the
+  scope's `.beads/http_target.json`. For an http scope gc starts no managed
+  Dolt, never runs `bd init` (it would disconnect the folder), writes no
+  `config.yaml` or Dolt port file and adds no `city.toml` keys. It registers
+  the city's custom bead types through bd, as a fresh project has none and
+  refuses convoys without them. The bd schema check skips http scopes, and
+  `gc start` and `gc doctor` skip the city's `dolt-server` check. A scope is
+  http only when its own `.beads/metadata.json` says so: a rig never
+  inherits its city's project. Claims on a project that stamps the actor
+  are not supported yet (see Known Issues) (#10065, #10067).
+- **gc passes your Beads Cloud credentials to bd for http scopes.** 1.5.2
+  stripped them, with every `*TOKEN*` and `*CREDENTIAL*` variable, from the
+  bd processes, agent sessions and gates it runs, so an authenticated
+  project answered 401. gc now carries bd's own credential settings from its
+  environment, in bd's order: `BEADS_HTTP_TOKEN`, only when you set it (gc
+  never makes, resolves or caches a token); `BEADS_HTTP_TOKEN_COMMAND`;
+  `BEADS_CREDENTIALS_FILE`, or, when that is unset, bd's default
+  `~/.config/beads/credentials` under gc's own HOME, as an absolute path,
+  if that file exists; and `BEADS_HTTP_CA_FILE`. They reach `gc bd`, the
+  controller's store operations, exec orders, agent sessions, the
+  supervisor's systemd or launchd unit and gate commands, and a value
+  already set for a process wins. Every session of a city with an http
+  scope gets them; a city without one gets none, and bd processes for Dolt
+  scopes still have every inherited token stripped. bd uses a `host=...`
+  value only for the host in the scope's `.beads/http_target.json` and
+  refuses one without a host; a host without a port covers every port.
+  Each bd process runs the token command afresh, so a rotated token needs
+  no restart. Gates run with `HOME` set to the city, so a token command
+  must use absolute paths (#10067).
+
+### Security
+
+- **Go 1.26.12 and golang.org/x/net 0.64.0 fix the five vulnerabilities
+  reachable from gc 1.5.2**: GO-2026-7052 and GO-2026-7051 (standard
+  library and x/net), and GO-2026-7049, GO-2026-7039 and GO-2026-7037
+  (standard library). All five were published on 2026-12-08, after 1.5.2's
+  release scan. x/crypto, x/mod, x/sync, x/sys, x/term, x/text, x/tools and
+  x/telemetry move with x/net; beads stays on v1.3.2 (#10064).
+- **Beads Cloud credentials reach agent sessions, the supervisor's unit
+  file (mode 0600) and gate commands.** Any agent of a city with an http
+  scope can run the token command, or read a `BEADS_HTTP_TOKEN` you set,
+  and act as the identity it names, which is inherent in agents running bd.
+  Prefer a token command that mints short-lived tokens with only the scopes
+  the city needs, or the credentials file, to a static `BEADS_HTTP_TOKEN`
+  (#10067).
+
+### Known Issues
+
+- **Beads Cloud: prerelease projects only.** On a project whose gateway
+  stamps the actor with the token's subject, as Beads Cloud production
+  does, gc's claims (`gc hook --claim`, an agent's `bd update --claim`) are
+  not supported yet. Use a prerelease project, where stamping is off.
+- **One city per Beads Cloud project, and one project per rig.** Two cities
+  on one project adopt each other's sessions. A rig does not inherit its
+  city's project: attach each rig's folder to its own project with
+  `bd connect`.
+- **Dolt orders still fire on an http city, and fail.** The Dolt pack's
+  orders do not apply to a hosted project; ignore their failures. Reaper,
+  jsonl-export and backup do not apply either, so nothing cleans up the
+  project's closed wisps, and gc cannot delete or sweep beads on it.
+- **gc does not check for bd >= 1.4.0 on an http scope.** bd 1.3.x cannot
+  open a `bd connect` folder: install bd 1.4.0 or newer.
+- **The bd CLI lane is chatty.** Every store operation is a bd process, and
+  each runs the token command once: an idle city makes several hundred
+  HTTP requests a minute to its project.
+- **Convoy autoclose can miss a bead closed with a raw `bd close` before
+  the controller saw it open.** This is not new in 1.5.3.
 
 ## [1.5.2] - 2026-12-10
 
