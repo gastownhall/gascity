@@ -9,6 +9,206 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading Notes
 
+- **gc links beads v1.4.0, and CI, the k8s agent image and the pinned
+  installer move to bd v1.4.0.** The linked library's schema is v74/31 (main
+  and ignored migration lanes), up from v66/26. A store a bd 1.3.x created or
+  last migrated stays at v66 until an operator runs `bd migrate schema` with
+  bd 1.4 (one-way; back up first with the bd you have now, since bd 1.4
+  refuses `bd export` and `bd backup` on an unmigrated store). gc does not
+  migrate it: the library refuses to open a behind store unless
+  `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE` is set in gc's own
+  environment, so do not export either where gc runs. The library also
+  refuses a server-mode open of any `dolt sql-server` older than 2.6.0,
+  including external servers gc does not manage: upgrade such a server to
+  Dolt 2.6.0 or newer and restart it. A gc-managed server started by an older
+  Dolt keeps running it until `gc stop` and `gc start`. A split city's
+  `gc bd` now also runs bd 1.4.0, and refuses bd 1.4's new `versions` command
+  there until it is vetted.
+
+- **`beads.allow_schema_behind_migrate` never migrates a database across a
+  beads series, and gc's own store opens never carry bd's
+  `BD_ALLOW_MIGRATE`.** The opt-in now lets gc's own store migrate only a
+  database already in the linked beads series (main schema cursor at or
+  above the series' first release, v74 for beads 1.4) and only while the
+  pinned bd is not of an older series; anything else fails the native-store
+  preflight and stays on bd, with the `bd migrate schema` an operator runs.
+  An opted-in scope on an external Dolt endpoint whose schema the preflight
+  cannot read (a TLS or credential-command gateway) stays on bd as well,
+  since the opt-in cannot be checked there; with the opt-in off, such a
+  scope opens natively as before and the library's own migrate gate decides.
+  With beads 1.4 linked, the library migrates a store whenever
+  `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE` is in gc's environment, so
+  gc's direct store opens now always run with `BD_ALLOW_MIGRATE` unset, as
+  they already did `BD_ALLOW_REMOTE_MIGRATE` outside the opt-in. As beads
+  advises, do not export either variable where gc runs. (PHASE3 P3-03)
+- **gc no longer migrates an existing bd database's schema; an operator
+  does.** `bd migrate schema` is bd's consent to a one-way schema change for
+  every client of a database (gastownhall/beads#5920 on a shared server,
+  gastownhall/beads#5764 for any existing database). The bd pack's init ran it
+  on every scope whose database already had a schema, on every `gc start` and
+  `gc reload`, so whenever the pinned bd was newer than a database, gc
+  consented on the operator's behalf and could lock out every older bd that
+  shares it. Init now runs it only on a database it is
+  bootstrapping: one this init created, or an interrupted bootstrap it has
+  just reset. Every other database keeps its schema, and init still reports
+  the scope ready instead of failing it. `gc start`, `gc reload` (as reply
+  warnings) and the new `bd-schema` check of `gc doctor` print a
+  `bd schema:` line for each database whose schema differs from the beads
+  library linked into gc, naming both schemas, what the pinned bd reports and
+  the command an operator runs once every client of the database is ready
+  (`gc bd --city <city> [--rig <rig>] migrate schema`, or the pinned bd with
+  `BEADS_DIR` pinned on a split city, whose `gc bd` refuses `migrate`). A rig
+  whose database the pinned bd then cannot open because of that difference is
+  left unserved, with a line in the city's log saying so, instead of failing
+  the whole start or reload; the city's own database still has to open. Upgrade bd, then migrate
+  each database yourself (see "Databases Gas City leaves to you" in "Upgrading
+  an Existing City"); `beads.allow_schema_behind_migrate = true` still lets
+  gc's own store migrate a database that is behind. A database whose
+  bootstrap an earlier init left clean but unfinished is no longer completed
+  on the next start; its `bd schema:` line names the command. Embedded scopes
+  are unaffected: init never ran the step on them, and bd decides whether
+  they migrate. gc measures against its linked beads library, which an OSS
+  city's pinned bd can differ from; a newer bd can refuse writes to a
+  database gc reports as current, and its own message names the schema it
+  needs.
+
+- **gc init and gc start refuse a bd outside >= 1.4.0, < 1.5.0.** gc now
+  links the beads 1.4 library, so the supported bd is the 1.4 series: a bd
+  1.3.x cannot serve a store the 1.4 library migrated, and gc has not been
+  qualified against bd 1.5. The check judges the bd the city's stores run (its
+  `workspace.env` `BD_BIN` or `PATH` pin, else `bd` on `PATH`), reads it once
+  per run, and refuses with `bd (found v1.3.4; this gc supports bd >= 1.4.0
+  and < 1.5.0)` and the remedy: below the range, install a bd 1.4.x release,
+  backing up each store with the bd you have now first (after the upgrade
+  `gc start` and `gc doctor` list each store that needs `bd migrate schema`,
+  which is one-way); at or above it, install a bd 1.4.x release or a Gas City
+  release that supports bd 1.5. A prerelease counts as its release, and a bd
+  whose version is not a release version (`dev`) is allowed with a warning.
+  The floor applies to every bd, bd-enterprise builds included (they report
+  1.3.4 and are refused like any other bd below the range). The same range
+  now also governs the supervisor's city start and `gc doctor`'s
+  `bd-version-range` check. `GC_BD_VERSION_GUARD=warn` (exactly that value, the v1.5.2 name) turns the
+  refusal into a warning. A city with no bd provider never runs bd. The bd
+  pack's `check-bd` doctor check and the minimum-supported bd
+  (`BD_PREV_VERSION`) move to 1.4.0 with it.
+
+- **New cities are born split.** `gc init` now writes a `[storage]` section
+  that keeps work in the work ledger and puts the five infrastructure classes
+  (graph, sessions, messaging, orders, nudges) in one SQLite store under
+  `.gc/store`, created on first start; nothing is migrated. Existing cities do
+  not change. For a new city:
+  - It runs conversation lanes and, unless a v2 gap is configured
+    (`depends_on`, `max_session_age`, `[chat_sessions] idle_timeout`, a
+    session provider other than tmux, acp or subprocess), the v2 session
+    reconciler.
+  - Its mail, session, workflow and order rows live in the infrastructure
+    store, with ids that start `gcg-`; queued nudges live there too, with ids
+    that start `gcnq-`. Work beads keep the city prefix.
+  - Raw `bd` shows only the work ledger. Use `gc session list`, `gc mail`,
+    `gc ready`, and `gc bd show` or `gc bd dep tree` on an infrastructure id
+    for the rest; `gc bd ready` refuses.
+  - `gc sling` routes work beads only. A v2 workflow that `gc formula cook`
+    creates lives in the infrastructure store, so `gc sling <target> <root>`
+    refuses it and names the launch to use instead: `gc sling <target>
+    <formula> --formula`, or `--on <formula>` against a work bead.
+  - Its bd must be one a split city's `gc bd` runs: bd 1.3.2, 1.3.3, 1.3.4 or
+    1.4.0, or the pinned Enterprise 1.3.0 build, reached directly rather than
+    through a shim or wrapper script. With OSS bd 1.3.0 or 1.3.1, or a bd gc
+    cannot match to a pinned command tree, `gc init` starts the city
+    single-store and says why.
+  - Its bead prefix may not be one its infrastructure store mints ids under
+    (`gcg`, `gcm`, `gcs`, `gco`, `gcn`, `gcnq`), and a name derives its
+    prefix from its initials (`gas-city-ops` derives `gco`). A plain
+    `gc init` starts a city whose name derives one single-store with a
+    notice; for a split city, pass a non-reserved `--prefix`. The HTTP city
+    create, which names a city after its directory and takes no prefix,
+    starts such a city single-store without a notice; for a split city,
+    create it in a directory with another name. A reserved `--prefix` is
+    refused, and so is `--storage=split` for such a name. A split source
+    given to `gc init --file`, or to `gc init --from` where the copy keeps
+    the split, is refused for such a name: pass another `--name`.
+    `gc rig add` refuses a rig whose prefix is reserved (the directory
+    `graphql-code-generator` derives `gcg`): pass `gc rig add --prefix`, or
+    the `prefix` field of an HTTP rig create.
+
+  How each path behaves:
+  - `gc init --storage=single` opts out; `--storage=split` asks for the split
+    explicitly. `gc init --json` reports `"storage": "split"` or `"single"`.
+  - A city with a remote session runtime (k8s, hybrid, `ssh:`, or an exec
+    runtime that does not declare `locality=local`) starts single-store with a
+    notice until worker-site transport exists; `--storage=split` is refused
+    there.
+  - `gc init --from` copies its source's `[storage]`, except where a plain
+    `gc init` would start the city single-store (the bd or remote-runtime cases
+    above): there the copy leaves the section out and prints the same notice.
+    It can leave out only the `[storage]` of the source's `city.toml`, so
+    there a source that declares part of it in an include fragment, as
+    `examples/storage` does, is refused instead, and nothing is copied.
+    A remote stage (`--remote-stage`, or a K8S pod) copies it as it is.
+    `gc init --file` copies its source's `[storage]` as it is. `--storage` and
+    `--prefix` are refused with either. To keep a copy single-store on
+    purpose, make it with `--no-start`, delete the whole `[storage]` section
+    from its `city.toml` and from any include fragment that declares part of
+    it (`[storage]` and every `[storage.*]` table), then run `gc start`.
+    Without `--no-start` the copy starts split, and once it has served its
+    infrastructure classes from `.gc/store`, taking the section out is a
+    rollback (`docs/runbooks/split-storage-classes.md`, "Rolling back").
+  - The `gastown`, `swarm` and `lifecycle` examples now carry the split;
+    `hyperscale` (k8s) stays single-store, and so does `t3bridge-gastown`:
+    the t3bridge runtime reads the beads behind a T3 thread's activity with
+    plain `bd`, which sees only a split city's work store, so keep a city on
+    that runtime single-store (`gc init --storage=single`). A city run in
+    place from one of the split example directories
+    (`gc start examples/gastown`) picks up the section with this release; if
+    it has run before, its next start refuses until it is migrated
+    (`gc storage migrate --from-work --fleet-stopped`) or the section is
+    removed.
+  - The HTTP city create shares `gc init`'s default, so API-created cities are
+    born split wherever a plain `gc init` would split them.
+
+  A pre-1.5 `gc` on an agent's `PATH` writes infrastructure rows into a
+  born-split city's work store; keep every `gc` a city's agents run current.
+  To split an existing city, see
+  `docs/runbooks/split-storage-classes.md`.
+- **A stranded split-store city serves degraded instead of refusing.** A
+  converged city whose work store holds infrastructure beads the binding
+  does not serve (for example ordinary work that a plain `bd create`
+  stamped with `gc.root_bead_id`) used to refuse every infrastructure class
+  in every `gc` process until it was repaired. It now serves degraded: the
+  stranded rows stay invisible to their class readers, every process prints
+  one `WARNING: serving degraded` line, `gc storage status` still exits 1
+  and prints `serving: degraded`, `gc doctor` reports an error, and the
+  controller publishes the new `storage.binding.stranded` event at boot and
+  from a read-only recheck every 10 minutes. A stranded id the binding holds
+  for a different bead, or retained copies of binding-owned beads (or an
+  unfinished clear) beside the strand, still refuse the city. Alerting that
+  relied on a refused boot must subscribe to `storage.binding.stranded`; the
+  `stranded` outcome no longer arrives as `storage.binding.unconverged`. A
+  boot gate's `storage.binding.*` event now carries `serving` (absent on
+  operator-command and recheck events, and on older events); recheck events
+  carry `recheck: true`.
+- **`gc storage recover-stranded` no longer carries work-shaped rows into the
+  binding by default.** A stranded row whose only class key is
+  `gc.root_bead_id` (no `gc.step_id`, no class-deciding type or label; typically
+  a task or bug) is listed apart with its in-place repair, `gc bd update <id>
+  --unset-metadata gc.root_bead_id`, and left in the work store; the command
+  exits 1 while any is left. Name one with `--move <id>` to copy it into the
+  binding as before. A row an older build's copy manifest lists by id alone
+  keeps its earlier handling whatever its metadata: a closed one is moved.
+- **`gc bd comment`, `comments`, `comments add` and the other by-id verbs
+  that fell through to bd now route through the binding check.** On a bead
+  the infrastructure binding holds they are refused with a routing message
+  (the binding stores no comments; record a note under a new metadata key
+  with `gc bd update <id> --set-metadata <new-key>=<text>`, never with
+  `--description`, which replaces the description) instead of bd's "no issue
+  found". For work-prefixed ids these verbs (`comment`, `comments`,
+  `comments add`, `note`, `assign`, `priority`, `promote`, `unclaim`,
+  `defer`, `undefer`, `dep remove` (source id only), `dep unrelate`,
+  `gate resolve`, `label add|remove|list|propagate`, `tag`, `state`,
+  `state list`, `history`, `children`) now read the binding first unless the
+  per-id census shows it holds no copy, and a failed binding read now fails
+  the command (exit 1) instead of running bd.
+
 - **Read commands print one JSON document whichever route serves them
   (#8453).** In 1.5.1 a supervisor-hosted city (the default shape, with no
   `[api]` port) read these commands locally, except `gc status`, which has
@@ -173,20 +373,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     is not read from the cache reports no age (0): `gc rig list`,
     `gc maintenance status`, and `gc status` and `gc rig status` on a
     suspended city; a stale-while-revalidate `/status` serve still reports
-    how long ago its response was built. In 1.5.1 (and since 1.3.0) the
-    supervisor always reported 0, so the `(cache age: ...)` footers printed
-    on stdout after human output (over 15 s on `gc session list`, over 30 s
-    on other API-served reads) can now appear on an idle city, and on reads
-    a suspended city serves from its cache.
+    how long ago its response was built. That serve still applies to other
+    clients, such as the dashboard; `gc status` and `gc rig status`
+    against this build get a saved response only when the build they wait
+    for runs past about 10 s (see the footer note below). In 1.5.1 (and
+    since 1.3.0) the supervisor reported the cache's age as 0, so the
+    `(cache age: ...)` footer printed only on `gc status` and
+    `gc rig status`, when a stale-while-revalidate `/status` serve (added
+    in 1.5.0) was more than 30 s old.
+  - **The `(cache age: ...)` footer moved to stderr and names its cause.**
+    It used to print on stdout after human output, over 15 s on
+    `gc session list` and over 30 s on other API-served reads, saying
+    "reconciler may be lagging". It now prints on stderr, and only once
+    the age passes twice the re-scan interval the server reports in
+    `X-GC-Cache-Refresh-Interval-S` (over 60, 120 or 240 s), so a healthy
+    idle city prints none on reads served from the cache. `gc status` and
+    `gc rig status` now ask the server to build the status for the read
+    (`?fresh=true`), so against a supervisor running this build they get a
+    saved response only when that build runs past about 10 s, and
+    otherwise print the footer only when the bead cache itself is behind.
+    A supervisor that predates the parameter ignores it and serves its
+    saved response. A stale-while-revalidate serve reports that response's
+    age in `_cache_age_s`, and since such a supervisor sends neither
+    `X-GC-Cache-Refresh` nor `X-GC-Cache-Refresh-Interval-S`, the footer
+    prints only past the 240 s fallback, without a cause. These two reads
+    now wait for a server build of the status, where they used to answer
+    in milliseconds with a saved response. #8801 removed the per-pool
+    runtime listing that was most of that build on large cities (about
+    11 s of a 676-pool city's 11–13 s); its hermetic benchmark of such a
+    city, at 1 ms per listing, builds `/status` in under 2 ms. The build
+    time on a production city since #8801 has not been measured. The wait
+    is bounded: a build not done within 10 s of the read, as on a runtime
+    that stops answering (tmux waits up to 30 s a call), finishes in the
+    background, and the read gets the saved response with its age; only a
+    supervisor with nothing saved yet makes the read wait for the build. A
+    read never takes a build that started before it: one that arrives
+    while a build runs waits for the build queued behind it, which every
+    read that arrives meanwhile shares, so concurrent and retried
+    `gc status` runs never stack builds. Each build saves its body, which
+    also refreshes the saved response the dashboard reads. The footer says
+    what the server reports bounds the age: the cache's re-scans are not
+    landing on schedule, they are paused while the city is suspended, they
+    are failing, or the answer is a saved `gc status` / `gc rig status`
+    response the server is rebuilding. Against a supervisor that reports
+    no interval it prints only past 240 s, without a cause. The 15 s
+    `gc session list` footer ("STATE may lag the runtime") is gone, and
+    `gc rig list` and `gc maintenance status`, whose output is not read
+    from the cache, print no footer. A script that read the footer from
+    stdout must read stderr instead; stdout now carries only the result,
+    byte-identical to the local route's.
   - **Restart the supervisor after you install this build**
     (`gc supervisor stop --wait`, then `gc start`). A supervisor still
     running an earlier gc serves the old rows: it ignores
     `gc session peek`'s new request option and keeps the old best-effort
-    preview, leaves out `session_id` on `gc rig status` rows and
-    `agent_name`, `transport`, `worker_dir` and wake reasons on session
-    rows, does not report convoy member IDs, still reads suspended rigs'
-    convoy stores, and reports a cache age of 0. Until it restarts:
-    a supervisor-hosted city's open-session listing reads the city's store
+    preview, ignores `gc status`'s and `gc rig status`'s fresh request and
+    answers them with its saved status response, leaves out `session_id` on
+    `gc rig status` rows and `agent_name`, `transport`, `worker_dir` and
+    wake reasons on session rows, does not report convoy member IDs, still
+    reads suspended rigs' convoy stores, and reports a cache age of 0
+    except on a stale-while-revalidate `/status` serve, which reports its
+    saved response's age. Until it restarts: a supervisor-hosted city's open-session listing reads the city's store
     directly (`route=fallback reason=session-list-predates-agent-name`
     under `GC_DEBUG`), without `running` or `_cache_age_s`; `gc convoy list`
     on a local city reads the stores directly
@@ -365,6 +611,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `gc doctor` reports as a warning per gate. `require`, which refuses a
     request it cannot record, stays opt-in.
 
+- **Beads (`bd`) v1.3.4 is the pinned and tested bd.** `deps.env`
+  (`BD_VERSION`, `BD_CURRENT_VERSION`, `BD_CURRENT_REF`), the go.mod library,
+  the CI workflows' `BD_VERSION` pins, the Bazel test bd (`bd_bin_v1_3_4`)
+  and the agent image move from bd v1.3.2 to
+  [v1.3.4](https://github.com/gastownhall/beads/releases/tag/v1.3.4), which
+  keeps the 1.3.0 schema (no new migration), so upgrading is a binary swap:
+  `brew upgrade beads`. The 1.3.0 floor is unchanged. bd v1.3.3 and later
+  change what some commands accept: `.beads/.env` keys outside the allowlist
+  (`BEADS_*`, `BD_*`, `GT_ROOT`, `DOLT_REMOTE_USER`, `DOLT_REMOTE_PASSWORD`)
+  are ignored with a warning on stderr; `mail.delegate` is read only from the
+  environment and user config; option-shaped remote URLs are refused;
+  `bd rules compact` previews unless given `--force`; and `bd delete` needs
+  full ids. v1.3.4 admits the `GT_ROOT` line `gc rig add` writes to a rig's
+  `.beads/.env`, so bd no longer prints `beads: ignoring GT_ROOT from
+  .beads/.env` there, as v1.3.3 did. gc embeds a bd 1.3.4 command inventory
+  beside the 1.3.2 one; bd 1.3.3 has the same command tree as 1.3.4, so a
+  split city admits 1.3.2, 1.3.3 and 1.3.4.
+
 - **Dolt 2.6.0 or newer is now required.** `gc init` and `gc start` readiness,
   `gc doctor`'s `dolt-version` check and the dolt pack's `check-dolt` doctor
   now refuse a final Dolt below 2.6.0 (the floor was 2.1.0) and still refuse
@@ -380,8 +644,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Dolt 2.6.0 is the pinned Dolt.** `deps.env`, the CI workflows'
   `DOLT_VERSION` pins (macOS regression, nightly, RC Gate, Ollama,
   fork-verify), the Bazel test Dolt (`dolt_bin_v2_6_0`), the agent base image
-  (`contrib/k8s/Dockerfile.base`, now built with Go 1.27.3, which Dolt 2.6.0
-  requires) and `contrib/k8s/dolt-statefulset.yaml` move from Dolt 2.2.0 to
+  (`contrib/k8s/Dockerfile.base`, now built with Go 1.27.4; Dolt 2.6.0 needs
+  Go 1.27.3 or newer) and `contrib/k8s/dolt-statefulset.yaml` move from Dolt 2.2.0 to
   2.6.0, the first Dolt release patched for the eMudhra CA distrust. Moving
   from 2.2.0 to 2.6.0 crosses several behaviour changes (release notes for
   [2.3.3](https://github.com/dolthub/dolt/releases/tag/v2.3.3),
@@ -404,7 +668,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Treat the upgrade as one-way: back up the data directory first; going back
   means restoring that backup, not reverting the image.
 
-- **gc is now built with Go 1.27.3.** On macOS and Windows, a set
+- **gc is now built with Go 1.27.4.** On macOS and Windows, a set
   `SSL_CERT_FILE` or `SSL_CERT_DIR` now replaces the system trust store
   (the keychain, the Windows certificate store) for gc's HTTPS connections,
   as it already did on Linux. If you export either variable for other tools
@@ -519,6 +783,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs `stop` to tear the box down unless the name was already in use. Wrapper authors: return 0 from `start` and
   `provision` on success. Exit 2 keeps meaning "unknown operation" for other
   undeclared operations.
+- **Never move a city that sets `[[rigs]] federation = "rig"` to an older
+  build.** Builds without the setting ignore the key with an unknown-field
+  warning and act on every row of the rig's bead store, including rows another
+  city that shares the store owns. Detach the rig first.
+
 - **Gas City now requires bd 1.3.0 or newer (was 1.0.4).** `gc init` and
   `gc start` refuse an older `bd` with `bd (found vX, need v1.3.0+)`, and the
   bd pack's `gc doctor` check `check-bd` now fails with `bd X is too old (need
@@ -823,8 +1092,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them (see Fixed). Correct or delete the entry, and check that the overrides
   below it, such as an `enabled = false`, still say what you want.
 
+- **A Kubernetes agent image whose `USER` is a name now fails to start until
+  you rebuild it or set `run_as_user`.** Agent pods now run with
+  `runAsNonRoot`, and Kubernetes cannot check a named user against it, so a
+  pod from an image that ends in `USER gcagent` (any older Gas City agent
+  image does) stays in `CreateContainerConfigError` and never starts. Before
+  you upgrade, either rebuild the image with a numeric `USER` (`gc build-image`
+  now writes `USER 1001:0`), or set `run_as_user` under `[session.k8s]` (or
+  `GC_K8S_RUN_AS_USER`) to the image's UID. `run_as_group` and `fs_group` are
+  new beside it, for clusters that require specific non-root UIDs, GIDs and
+  filesystem groups. `LINUX_USERNAME` still works for a deployment that allows
+  root initialization, but pod creation now refuses it together with
+  `run_as_user`, `run_as_group` or `fs_group` (or their `GC_K8S_*`
+  overrides) (#7568; thanks @chris-sanders).
+
 ### Added
 
+- **`gc doctor` reports the city's bd against the supported bd range
+  (`bd-version-range`).** For a city whose stores run bd, the check reads
+  the bd the city runs (its `[workspace.env]` `BD_BIN`/`PATH` pin, else bd on
+  PATH) and reports an ERROR when that version is outside the range this gc
+  supports, with the same message and fix `gc init` and `gc start` use; a
+  pinned bd's fix names the pin. `GC_BD_VERSION_GUARD=warn` (exactly that
+  value) turns the ERROR into a WARNING. A bd version that cannot be read or
+  parsed (a dev build) is a WARNING, since the range was not checked. gc
+  never installs or changes bd, so the check has no `--fix`.
+
+- **Config: `[beads] migrate_command` names the migrator in `bd schema:`
+  notices.** When a city's pinned bd is not the binary an operator migrates
+  with, `migrate_command` (a one-line Go template over the database's city,
+  rig, scope and `.beads` directories, database name, server address and
+  pinned bd, with `shq` for shell quoting) replaces the command that
+  `gc start`, `gc reload` and `gc doctor`'s `bd-schema` check print. gc never
+  runs it. A template that does not parse, or does not render a single line
+  for a sample city and rig database, fails config load. Every behind notice now also says
+  the migrator must move both migration lanes (main and ignored) and that
+  `gc doctor --check bd-schema` reads both afterwards. See "Databases Gas
+  City leaves to you" in "Upgrading an Existing City".
+- **Events: `session.created` and `session.closed`.** The city event
+  stream announces each session joining or leaving the open set, with
+  typed payloads (`SessionCreatedPayload`, `SessionClosedPayload`), so a
+  client can follow the session list without polling. See "Session List
+  Changes" in the API reference.
 - **API: optional fields so the CLI can print its local schema on the
   supervisor route (#8453).** All are optional, so existing clients are
   unaffected:
@@ -847,6 +1156,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     capture), a suspended or closed session is refused with `409` and the
     new problem type `urn:gascity:error:session-inactive`, and a failed peek
     fails the request. `peek=true` without it keeps the best-effort preview.
+
+- **API: `X-GC-Cache-Refresh-Interval-S` and `X-GC-Cache-Refresh` response
+  headers (#8453).** Every read that sends `X-GC-Cache-Age-S` also sends,
+  when its body is read from a primed bead cache, the cache's current
+  re-scan interval in seconds and what bounds the age: `scheduled` (the
+  cache re-scans its store every interval), `paused` (the server has paused
+  those re-scans while the city is suspended with no session running),
+  `failing` (the cache's last re-scan of its store failed; it retries with
+  backoff) or `rebuilding` (the body is a response the server saved
+  `X-GC-Cache-Age-S` seconds ago, served while it builds a fresh one). Both
+  are optional and declared in the OpenAPI spec; the interval is 0 and the
+  state is omitted when the body was not read from a primed cache, except
+  `rebuilding`: a saved `/status` response reports `rebuilding` whatever it
+  was built from, and its interval is then 0. The CLI uses them to decide
+  when to print its cache-age footer.
+
+- **API: `GET /v0/city/{cityName}/status` accepts `fresh` (#8453).** When
+  true, the server skips the response cache's time-bucket and TTL-floor
+  reuse and waits for a build of the body that starts no earlier than the
+  read: one the read starts, or, while another build of that view runs, the
+  one queued behind it, which every fresh read that arrives meanwhile
+  shares. A build not done within 10 s of the read finishes in the
+  background, and the read is answered with the saved body as a
+  stale-while-revalidate serve is (`X-GC-Cache-Refresh` is `rebuilding`
+  when that body is older than the bead cache); with no saved body the read
+  waits for the build. Every build saves its body for later readers.
+  Default false keeps stale-while-revalidate for pollers; the dashboard
+  does not send it. `gc status` and `gc rig status` send it. #8801 made the
+  build much cheaper on cities with many unlimited pools.
 
 - **The work ladder nudges a step only daily while its seat waits on a
   person, and hourly when the seat's turns say its answer's turn may have
@@ -926,6 +1264,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bounded rate and never blocks event recording. Unset, nothing changes. See
   the "Ship the Event Log" runbook.
 
+- **`[[rigs]] federation` and `namespace` declare a rig whose bead store
+  another city also attaches. They are validated but not enforced yet.**
+  `federation = "rig"` names the rig's namespace (`<rig>/`, compared under the
+  bead store's actor fold) as the only identities this city should act on in
+  the rig's store; `namespace = "exclusive"` declares that no other city
+  serves that namespace. Loading a city refuses an unknown value,
+  `"exclusive"` without `federation = "rig"`, a guarded rig name that is not
+  one segment, two rigs whose names fold to one namespace once case is also
+  ignored (for example `my-rig` and `My_Rig`), and either key in
+  `[[patches.rigs]]`. `gc start`, the supervisor, `gc reload`, `gc rig add`
+  and config edits also refuse a guarded rig that shares its directory, an
+  agent attached to it by path, an agent, pool slot, name-pool name or named
+  session elsewhere whose identity folds into its namespace, and a qualified
+  `default_sling_target` outside it; `gc config show --validate`, `gc doctor`
+  and the config validation API report the same as errors.
+  `gc rig list` shows both settings when they are not the default. This build
+  does **not** enforce the setting on the store: a guarded rig is not
+  protected. `gc start`, `gc reload`, `gc config show`, `gc doctor` and the
+  config validation API warn about each one, and `gc rig list` marks it "not
+  enforced by this build". A city that sets neither key is unchanged, except
+  that `gc config show --json` lists both fields, empty, on every rig.
 - **`[beads] proxied_idle_timeout` sets how long a bd-owned proxied scope's
   proxy and Dolt child stay up with no connections.** bd retires the pair
   after that much quiet and the next bd command restarts it. The value is a Go
@@ -957,7 +1316,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `_`, so a URL or path is never split. A binding that two `--include` flags
   claim for different packs fails the add.
 
+- **`control.stalled` now fires for a second disposition, `error_class`
+  `"pending"`, so a subscriber must branch on `error_class` before it treats
+  the event as terminal.** Through 1.5.1 the event carried one value,
+  `"semantic"`: a refusal the control dispatcher quarantined, which closes the
+  control bead and fails its order, so `order.failed` follows. It now also
+  fires with `"pending"` when a drift-pending wait (a rig removed from
+  `city.toml`, a city renamed mid-flight, or a sibling workflow store that
+  cannot be opened) outlasts its loudness horizon. A pending bead stays open
+  and keeps retrying, completes the moment the drift is healed, and emits no
+  `order.failed`. A subscriber that reads every `control.stalled` as "this
+  workflow is dead" now mistakes a healable wait for a dead one: treat only
+  `"semantic"` as terminal, and read `"pending"` as a wait that needs the
+  drift fixed, not the workflow restarted. A subscriber should also ignore an
+  `error_class` it does not know (#6528).
+
 ### Changed
+
+- **The supervisor refuses to start a city on an unsupported bd.** Before
+  anything runs bd, a supervised city whose stores run bd is checked against
+  the supported bd range (bd >= 1.3.0 and < 1.5.0), judging the bd the city
+  runs (its `[workspace.env]` `BD_BIN` or `PATH` pin, or `BD_BIN` in the
+  supervisor's environment, else bd on PATH). A bd outside the range fails
+  the city start with
+  `bd (found vX; this gc supports bd >= 1.3.0 and < 1.5.0); ...` and parks it
+  as a structural init failure (retried hourly, or when `city.toml`
+  changes), with a line naming `GC_BD_VERSION_GUARD=warn` as the override.
+  Exactly `GC_BD_VERSION_GUARD=warn` in the supervisor's environment turns
+  the refusal into one warning per bd binary; `gc start` and
+  `gc supervisor install` now copy it from the calling shell into the
+  launchd or systemd service file, as gc 1.5.2 did. A city whose stores do
+  not run bd (the `file` provider) never reads bd.
+- **Implicit provider agents' workers start with the core pack's builtin
+  worker prompt chosen by `formula_v2`: graph-worker by default, pool-worker
+  with `formula_v2 = false`.** The choice now holds at launch, on resume and
+  from `gc prime`; implicit agents used to be stamped with the pool-worker
+  prompt, whose bare `gc bd close <id>` fails retry-managed and abort-scope
+  steps and cost one cold session per step. Under the default a worker runs
+  one session across a workflow's steps. Under the default `formula_v2`,
+  `[workspace] global_fragments` and `[agent_defaults] append_fragments` no
+  longer reach implicit agents (graph-worker.md is plain markdown; explicit
+  prompt-less agents already do not receive them). `formula_v2 = false`
+  cities keep the pool-worker prompt, fragments included, at launch and
+  resume. A city that needs fragments on a provider worker declares an
+  explicit `[[agent]]` with a `prompt_template`.
 
 - **API: `GET /v0/city/{cityName}/orders/history` and
   `GET /v0/city/{cityName}/order/history/{bead_id}` report `created_at` with
@@ -1000,13 +1402,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   running turn is not steered; it waits for that boundary and is reported
   queued (`queued: true`).
 
-- **Go toolchain 1.27.3.** The `go.mod` floor, the Bazel `go_sdk`, the nogo
-  analyzers' module and the `contrib/k8s` Go build images move to Go 1.27.3,
-  the toolchain Dolt 2.6.0 and beads `main` build with. Building from source
-  now needs Go 1.27.3 or newer. The rbe-west worker host moves with it: its
+- **Go toolchain 1.27.5 and `golang.org/x/net` v0.64.0.** The `go.mod` floor,
+  the Bazel `go_sdk`, the nogo analyzers' module and the `contrib/k8s` Go
+  build images move to Go 1.27.5, the first release that fixes the Go
+  standard-library advisories GO-2026-7037, GO-2026-7038, GO-2026-7039,
+  GO-2026-7049, GO-2026-7051 and GO-2026-7052 (Go 1.27.4 left the Go module
+  vulnerabilities check red on every pull request, and GO-2026-7051 stays
+  reachable through `golang.org/x/net/idna` until x/net is at v0.64.0, which
+  also moves `golang.org/x/crypto` to v0.60.0 and clears GO-2026-5932). Dolt
+  2.6.0 and beads `main` build with Go 1.27.3 or newer. Building from source
+  now needs Go 1.27.5 or newer. The rbe-west worker host moves with it: its
   workers install `go.mod`'s Go and, from rbe-worker `80d70774`, Dolt 2.6.0.
   Contributors: a golangci-lint built with Go 1.26 refuses this module, which
-  breaks the pre-commit formatter. Rebuild it with Go 1.27.3:
+  breaks the pre-commit formatter. Rebuild it with Go 1.27.5:
   `rm "$(go env GOPATH)/bin/golangci-lint" && make install-tools`.
 
 - **`gc init` pins the gastown pack to registry release 0.1.13 and the
@@ -1103,6 +1511,163 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The supervisor retries a parked city as soon as its bd binary changes.**
+  A city whose init failed waited out its backoff even after the operator
+  replaced bd, and a structural failure (a bd schema gate) parked it for an
+  hour. The supervisor now remembers the city's bd binary (its workspace
+  pin, else `bd` on `PATH`) at each init failure; when the binary differs at
+  the next start attempt (upgraded, downgraded, replaced, installed or
+  removed), it clears the backoff, structural included, logs
+  `bd binary changed since the last init failure; retrying now` and retries
+  the city at once. A bd that stays missing or unreadable is no change.
+
+- **gc no longer opens a plain MySQL session on a bd 1.4 proxy's data port,
+  and the Dolt cleanup reaper keeps bd 1.4's Dolt child (forward-port of
+  #9882).** A bd 1.4 proxy accepts only bd's BDPROXY1 handshake there and
+  marks its `proxy.pid` with `control_proto`. For a marked proxy, the
+  `beads-store` doctor check now reports it as not probed instead of
+  stalling for the probe budget, and the proxied lane's guard tick never
+  re-reads cursors behind a marked record. Provider-owned project-identity
+  reconcile (`gc init` and new rigs on the proxied topology) no longer
+  dials a marked proxy either: it leaves the identity bd wrote at init in
+  place, says the database layer was not reconciled, and lets init finish
+  instead of timing out on every retry. The reaper now recognises a Dolt child launched from
+  `proxy-child.launch-config.yaml` beside a live bd proxy, as it already did
+  for `config.yaml` and `proxy-child.runtime-config.yaml`.
+- **The opt-in proxied native lane declines a bd 1.4 proxy cleanly.** With
+  `GC_BEADS_PROXIED_NATIVE=1`, or inside the `gc storage migrate` window
+  that forces the lane on, a proxy whose `proxy.pid` carries bd 1.4's
+  `control_proto` marker is now declined from the record, before any dial
+  and without a bd verb, with the terminal verdict `data_auth_required`, and
+  reads take the bd front door. The lane used to probe that data port anyway
+  and report the healthy proxy as `backend_unreachable`, a misleading
+  verdict that a long-lived open retried on every pass.
+- **gc's managed Dolt server confines SQL file access on main too (#9902).**
+  The `secure_file_priv` hardening that shipped in 1.5.2 is now on main:
+  the managed `dolt-config.yaml` (from both gc and the `gc-beads-bd.sh`
+  fallback) sets `secure_file_priv` to a verified private directory beside
+  the config, and a managed start fails closed when that directory cannot be
+  verified. See the 1.5.2 entry for the directory checks and remedies.
+- **`gc stop` stops asking a bead store that refused (#9903).** When no
+  controller serves the city and the store refuses the stop's first read
+  (bd 1.4 over stores still at the bd 1.3 schema, for example), `gc stop`
+  prints the refusal once, says it is stopping sessions without bead
+  bookkeeping, and stops the sessions the runtime reports without reading
+  the store again. It used to read the refusing store once per configured
+  agent and pool, each read through gc's bd transport also running a
+  provider health and recover cycle, and could run past five minutes. The
+  sweeps that need the store (recorded sessions an unattested runtime
+  cannot list, starts left creating) are still reported unread, so such a
+  stop finishes its work but is not confirmed.
+- **`gc hook --claim` no longer panics on Windows.** mvdan.cc/sh v3.13.1
+  translated the glob `*[![:space:]]*` in the generated work query into a
+  regexp with no closing bracket, so the work query's identity loop
+  panicked in `regexp.MustCompile`. mvdan.cc/sh is now v3.14.1, which fixes
+  bracket expressions holding character classes.
+- **`gc convoy create` ignored an explicit `--rig` (#8696).** The convoy
+  landed in the first issue's store, or in the city store when no issues
+  were given, so an empty convoy created with `--rig <rig>` could never
+  track that rig's beads: every later `gc convoy add` failed with
+  `bead not found`. The convoy now lands in the named rig's store. The
+  value is a rig name, matched as `gc bd` and `gc formula` match it. A
+  non-empty `--rig` that names no rig (including the city name and
+  path-looking values such as `./dir`, `dir/` or an absolute directory,
+  which convoy create used to accept by ignoring the flag), a rig with no
+  path binding, or an issue whose prefix routes to another store now
+  fails before anything is written. An empty `--rig` and runs without
+  `--rig` keep the old placement.
+
+- **Adopting or restarting with a bd store bound to a loopback Dolt server
+  gc does not run works.** A store `bd init --server --external` bound to a
+  dolt sql-server on `127.0.0.1`/`localhost`/`::1` was classified as gc's own
+  managed server by its host spelling alone: `gc rig add --adopt` ran gc's
+  init op over it and failed (`managed Dolt server unreachable while
+  inspecting existing store`), and in a city on that server the
+  `gc.endpoint_origin` stamp made every later `gc start` fail. A loopback
+  binding is now gc's only when its port is one gc's managed-Dolt runtime
+  record for the city names (`.gc/runtime/packs/dolt/dolt-state.json` or
+  `dolt-provider-state.json`); a record gc cannot parse is an error naming
+  the file. One rule still answers first: in a city gc has run Dolt for, a
+  store whose database already has a directory in the city's data dir
+  (`.beads/dolt/<database>`, which `gc rig remove` leaves in place) is gc's
+  whatever its port, so give a store you adopt from your own server a
+  database name gc does not keep there. The boot port sync (and the
+  publication and `gc rig add` paths that share it) no longer stamps
+  endpoint keys into, writes, or removes the port file of a bd-owned store,
+  hosted or loopback; and `gc doctor`'s `dolt-drift` check no longer reports
+  such a store's own port file as drift. Like every store gc does not serve,
+  such a store does not get gc's bead types on start: after adopting one,
+  run `gc doctor --fix --check custom-types:<rig>` once. A store an earlier
+  gc already stamped needs a one-time repair: restore its pre-adopt
+  `.beads/config.yaml` (or drop the `gc.*` keys adopt appended), then adopt
+  again.
+
+- **`gc bd release-if-current` exits 1 for a bead its store does not hold.**
+  It printed `skipped` with exit 0 whenever nothing was released, including
+  when the store it ran against held no such bead, and the core orphan-sweep
+  order reads `skipped` as "someone else holds it". The bead is now read back
+  from that store before the verdict: a bead the store does not hold exits 1,
+  as does a failed read-back, and a bead it holds under another assignee or
+  status still prints `skipped` with exit 0.
+
+- **`gc lint` no longer flags bd's hidden flag aliases as unknown.** The bd
+  flag tables now list `bd create`'s `--label`, `--body`, `-m`/`--message`
+  and `--description-file`, `bd update`'s `--body`, `-m`/`--message`,
+  `--description-file` and `--acceptance-criteria`, and `bd close`'s
+  `--resolution`, `-m`/`--message` and `--comment`, which bd accepts without
+  listing them in its help. A prompt or script using one of them no longer
+  gets an unknown-flag finding.
+- **`gc bd` passes bd's hidden flag aliases through.** `gc bd close` with
+  `-m`/`--message`, `--resolution` or `--comment`, and `gc bd update` with
+  `--body`, `-m`/`--message`, `--description-file` or
+  `--acceptance-criteria`, used to stop with "cannot safely verify bead IDs
+  (unrecognized flag ...)"; they now run. `gc bd create` reads the token
+  after a valueless `--description-file` as that flag's value, as bd does,
+  so a `--metadata` there is no longer checked as a flag of its own.
+- **`gc agent-script`'s `bd_claim` and `bd_update` fail when the city config
+  cannot be loaded.** They used to run the write in the agent's default
+  store, so a city-scoped agent's claim of a rig bead could land in the
+  wrong store. The action now fails with the load error and runs no `bd`.
+
+- **The orphan sweep protects malformed claim rows and keeps sweeping.** A
+  claim whose bead id or assignee contains a tab, newline or carriage return
+  is protected and named, never asked about or released, since it could
+  forge a row of its own. A scope whose in-progress listing cannot be read is
+  dropped for the pass (its claims kept) while the other scopes are still
+  swept; one unreadable listing used to empty the whole pass.
+- **The orphan sweep releases a dead pool session's claim in a rig.** Its
+  release named no store, and `gc bd release-if-current` picked one from its
+  arguments, trying the assignee too: a pool session's bead id carries the
+  city's prefix and exists in the city store, so the release of a rig bead
+  went there and was skipped. `gc bd release-if-current` now routes by the
+  bead alone, and the sweep names the rig (`--rig`) for a rig claim.
+
+- **The supervisor built `/status`, `/agents` and `/rigs` slowly on cities
+  with many unlimited pools (#8453).** Each unlimited pool listed the
+  runtime's sessions on its own, so on tmux every pool forked
+  `tmux list-sessions`: a 676-pool city paid 676 forks per `/status` build
+  (about 11 s of an 11-13 s build), 676 per `/agents` and 1,344 per
+  `/rigs`. Each request now lists the runtime once and answers every pool
+  from that listing; a failed or partial listing still falls back to one
+  listing per pool. In a benchmark shaped like that city, at 1 ms per
+  listing, a `/status` build drops from about 717 ms to under 2 ms and
+  `/agents` from 2.99 s to 2.25 s. A StoreHealth measurement whose
+  closed-history list fallback outlasts its 1 s read budget is also kept for
+  the store-health cache TTL (3 minutes) instead of being retried on every
+  full `/status` build, saving about 1 s per build on cities whose remote
+  bead backend cannot count closed history. Every other StoreHealth failure
+  is still retried on the next build, so a transient store error clears as
+  soon as the store recovers. The response bodies are unchanged.
+
+- **`gc status` and `gc rig status` showed the state the previous run saw
+  (#8453).** The supervisor answered `/status` from a response it had saved,
+  however old, and rebuilt it in the background for the next caller, so a
+  run more than about 3 s after the previous one printed that run's state,
+  often minutes old. Both commands now ask the server for a body built for
+  the read (`?fresh=true`), which it waits up to about 10 s for before
+  answering with the saved response and its age; the dashboard and other
+  pollers keep the saved response and its background refresh.
+
 - **The supervisor API route printed different JSON from the local route
   for the commands supervisor-hosted cities read through it (#8453).**
   `gc session list` printed a different document and dropped
@@ -1165,6 +1730,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   says so and records the run as partial (`order.skipped`) instead of reading
   the failure as no gates. Gates created before this change carry no stamp and
   stay unannounced; close or re-pour them.
+
+- **Split cities seat a released graph step on the next controller pass.**
+  On a city whose `[storage.classes]` serves the graph class from a
+  binding, the v2 reconciler read the binding's ready work only from the
+  external-reads lane's recording, which refreshes about every 20 seconds at
+  the 15-second patrol, so a step released by a blocker in the binding waited
+  for that recording before it got a seat. A step whose every blocker lives in
+  the binding's own namespace needs no other store, and the controller now
+  judges it from the binding's cache in the pass; a step with a blocker
+  anywhere else is still served from the gated recording.
 
 - **The core orphan-sweep order judges claims on graph steps in a
   split-storage city.** On a city whose `[storage.classes]` serves the graph
@@ -1671,11 +2246,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shows only when init fails. Init's migration steps also wait up to
   `GC_DOLT_INIT_LOCK_TIMEOUT_MS` for a concurrent initializer's reset or
   forced reinit to finish, and fail closed if it does not. That lock lives in
-  a per-user `gc-beads-bd-init-locks-<uid>` directory under `$TMPDIR` or
-  `/tmp` unless `GC_DOLT_INIT_LOCK_DIR` names another; where `flock` is
+  a per-user `gc-beads-bd-init-locks-<uid>` directory under `/tmp`, not
+  `$TMPDIR`, unless `GC_DOLT_INIT_LOCK_DIR` names another; where `flock` is
   installed, init fails naming the lock file when it cannot create it.
   Without `flock`, init refuses to reset an interrupted bootstrap and says
   how to install it (#5926).
+
+- **The controller no longer wakes an on-demand named session for a
+  deferred molecule or wisp root it cannot claim.** An assigned, open,
+  ephemeral/no-history/workflow molecule root counts as ready wake demand
+  (`appendOpenAssignedMoleculeWorkUnique`) so an on-demand session gets
+  woken for its actual next turn — but the check never looked at
+  `defer_until` or an indefinite defer, even though the hook
+  (`isFutureDeferredHookCandidate`) already refuses the same row while its
+  `defer_until` is in the future. The session woke, found nothing
+  claimable, and drained; the next pass counted the same root again. Deferring a molecule or wisp
+  root now actually pauses the session it would otherwise wake, the same
+  way deferring a plain task already does.
 
 - **`passthroughEnv` now honors `GC_SUPERVISOR_ENV` when deciding which
   non-`GC_`-prefixed variables reach a spawned agent session, not only which
@@ -1732,6 +2319,465 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Suspending a session shortly after it woke keeps its conversation.** An
   operator, idle or `gc stop` suspend no longer counts as a rapid crash or
   churn that cleared `session_key`, so the next wake resumes. (thanks @csells)
+
+## [1.5.3] - 2026-12-16
+
+Gas City 1.5.3 is a hotfix release on the 1.5.2 line. It fixes the five
+vulnerabilities that govulncheck reports for 1.5.2, and it lets a city use a
+Beads Cloud project, attached with `bd connect`, through bd 1.4.0 or newer:
+**on prerelease projects only**, since claims on a project that stamps the
+actor are not supported yet. It still links the beads v1.3.2 library, and
+every 1.5.2 rule for bd 1.3.x and 1.4.x stores is unchanged.
+
+### Upgrading Notes
+
+- **From 1.5.2, upgrade gc and nothing else.** A city on Dolt starts as it
+  did on 1.5.2, with bd 1.3.x or bd 1.4.x, and no store changes. From 1.5.1
+  or earlier, follow the 1.5.2 notes: moving to bd 1.4 is a one-way store
+  migration that you run.
+- **The release archives are built with Go 1.26.12** (1.5.2: Go 1.26.11).
+  The k8s agent image (`contrib/k8s/Dockerfile.agent`) builds bd with Go
+  1.26.12 and golang.org/x/net 0.64.0, and the base image
+  (`contrib/k8s/Dockerfile.base`) builds its tools with Go 1.27.5: rebuild
+  both to pick up the fixes (#10064).
+
+### Added
+
+- **A city can use a Beads Cloud project through bd >= 1.4.0, on prerelease
+  projects only.** Attach the city folder to the project with bd 1.4's
+  `bd connect` (metadata backend `"http"`) before `gc init`; 1.5.2 refused
+  such a folder with `unsupported backend "http"`. gc never opens an http
+  scope in process, since the linked beads v1.3.2 library has no http
+  client: every store operation runs bd, which reads the project from the
+  scope's `.beads/http_target.json`. For an http scope gc starts no managed
+  Dolt, never runs `bd init` (it would disconnect the folder), writes no
+  `config.yaml` or Dolt port file and adds no `city.toml` keys. It registers
+  the city's custom bead types through bd, as a fresh project has none and
+  refuses convoys without them. The bd schema check skips http scopes, and
+  `gc start` and `gc doctor` skip the city's `dolt-server` check. A scope is
+  http only when its own `.beads/metadata.json` says so: a rig never
+  inherits its city's project. Claims on a project that stamps the actor
+  are not supported yet (see Known Issues) (#10065, #10067).
+- **gc passes your Beads Cloud credentials to bd for http scopes.** 1.5.2
+  stripped them, with every `*TOKEN*` and `*CREDENTIAL*` variable, from the
+  bd processes, agent sessions and gates it runs, so an authenticated
+  project answered 401. gc now carries bd's own credential settings from its
+  environment, in bd's order: `BEADS_HTTP_TOKEN`, only when you set it (gc
+  never makes, resolves or caches a token); `BEADS_HTTP_TOKEN_COMMAND`;
+  `BEADS_CREDENTIALS_FILE`, or, when that is unset, bd's default
+  `~/.config/beads/credentials` under gc's own HOME, as an absolute path,
+  if that file exists; and `BEADS_HTTP_CA_FILE`. They reach `gc bd`, the
+  controller's store operations, exec orders, agent sessions, the
+  supervisor's systemd or launchd unit and gate commands, and a value
+  already set for a process wins. Every session of a city with an http
+  scope gets them; a city without one gets none, and bd processes for Dolt
+  scopes still have every inherited token stripped. bd uses a `host=...`
+  value only for the host in the scope's `.beads/http_target.json` and
+  refuses one without a host; a host without a port covers every port.
+  Each bd process runs the token command afresh, so a rotated token needs
+  no restart. Gates run with `HOME` set to the city, so a token command
+  must use absolute paths (#10067).
+
+### Security
+
+- **Go 1.26.12 and golang.org/x/net 0.64.0 fix the five vulnerabilities
+  reachable from gc 1.5.2**: GO-2026-7052 and GO-2026-7051 (standard
+  library and x/net), and GO-2026-7049, GO-2026-7039 and GO-2026-7037
+  (standard library). All five were published on 2026-12-08, after 1.5.2's
+  release scan. x/crypto, x/mod, x/sync, x/sys, x/term, x/text, x/tools and
+  x/telemetry move with x/net; beads stays on v1.3.2 (#10064).
+- **Beads Cloud credentials reach agent sessions, the supervisor's unit
+  file (mode 0600) and gate commands.** Any agent of a city with an http
+  scope can run the token command, or read a `BEADS_HTTP_TOKEN` you set,
+  and act as the identity it names, which is inherent in agents running bd.
+  Prefer a token command that mints short-lived tokens with only the scopes
+  the city needs, or the credentials file, to a static `BEADS_HTTP_TOKEN`
+  (#10067).
+
+### Known Issues
+
+- **Beads Cloud: prerelease projects only.** On a project whose gateway
+  stamps the actor with the token's subject, as Beads Cloud production
+  does, gc's claims (`gc hook --claim`, an agent's `bd update --claim`) are
+  not supported yet. Use a prerelease project, where stamping is off.
+- **One city per Beads Cloud project, and one project per rig.** Two cities
+  on one project adopt each other's sessions. A rig does not inherit its
+  city's project: attach each rig's folder to its own project with
+  `bd connect`.
+- **Dolt orders still fire on an http city, and fail.** The Dolt pack's
+  orders do not apply to a hosted project; ignore their failures. Reaper,
+  jsonl-export and backup do not apply either, so nothing cleans up the
+  project's closed wisps, and gc cannot delete or sweep beads on it.
+- **gc does not check for bd >= 1.4.0 on an http scope.** bd 1.3.x cannot
+  open a `bd connect` folder: install bd 1.4.0 or newer.
+- **The bd CLI lane is chatty.** Every store operation is a bd process, and
+  each runs the token command once: an idle city makes several hundred
+  HTTP requests a minute to its project.
+- **Convoy autoclose can miss a bead closed with a raw `bd close` before
+  the controller saw it open.** This is not new in 1.5.3.
+
+## [1.5.2] - 2026-12-10
+
+Gas City 1.5.2 is a bridge release on the 1.5.1 line. It keeps linking the
+beads v1.3.2 library and runs with **either bd 1.3.x or bd 1.4.x**. It never
+migrates a beads store itself. When bd 1.4 is installed and a store still has
+the bd 1.3 schema, gc refuses to start the city and prints the steps for every
+store; when bd 1.3.x is installed and a store was already migrated, gc
+refuses to start it too.
+
+### Upgrading Notes
+
+- **gc now requires bd >= 1.3.0 and < 1.5.0.** gc checks the bd the city
+  runs: the one pinned by `BD_BIN` or `PATH` in its `[workspace.env]`, or by
+  `BD_BIN` in gc's environment, else bd on PATH. `gc init` and `gc start`
+  refuse a bd outside that range with
+  `bd (found vX; this gc supports bd >= 1.3.0 and < 1.5.0)`. The supervisor
+  refuses to start the city with
+  `bd vX is not supported: this gc supports bd >= 1.3.0 and < 1.5.0; ...`,
+  names `GC_BD_VERSION_GUARD` in that line, and logs it as a structural init
+  failure. `gc doctor` reports it as the `bd-version-range` error. The floor
+  for an existing store rises from 1.0.4 to 1.3.0, so a city that 1.5.1
+  accepted on bd 1.0.4-1.2.x is refused until bd is upgraded. A prerelease
+  counts as its release (`1.5.0-rc.1` is refused, `1.4.0-rc.4` is
+  accepted). An unrecognized version (a `dev` build) is still allowed, with
+  a doctor warning. So is a bd whose `bd version` does not answer: gc reads
+  it once per run and bd binary and warns once that it skipped the bd
+  version range check and the beads store schema check. A supervisor that
+  refused a city on an unsupported bd retries as soon as the bd binary
+  changes (#9884, #9892, #9896, #9900).
+- **`GC_BD_VERSION_GUARD=warn` is the escape hatch for an unsupported bd.**
+  Only that exact value counts; any other value (`WARN`, ` warn`, `off`) is
+  ignored with one warning. It turns the bd range refusal of `gc init`,
+  `gc start` and the supervisor into a warning
+  (`gc: warning: bd v1.5.0 is outside the supported range ...; continuing
+  because GC_BD_VERSION_GUARD=warn`). The supervisor reads it from its own
+  environment: `gc start` and `gc supervisor install` copy it from the
+  calling shell into the launchd or systemd service file they write. It
+  skips nothing else: the Dolt >= 2.6.0 floor for bd >= 1.4 still applies,
+  gc still never opens a store natively with a newer bd series, and the
+  store schema check still runs, in both directions, and still refuses a
+  start. That combination is untested and unsupported (#9884, #9892, #9899,
+  #9900).
+- **Upgrading to bd 1.4 is a one-way store migration that you run.** bd 1.4
+  moves every beads store from the bd 1.3 schema (v66) to v74 and refuses
+  every read and write on a store until `bd migrate schema` has run in it.
+  Never use bd 1.3.x, or a Gas City release before 1.5.2, on a migrated
+  store: bd 1.3.x does not reliably refuse one (it reads and writes a
+  migrated proxied store), and going back means restoring the backup taken
+  before the upgrade. gc never runs the migration and never sets
+  `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE`; tests keep any shipped
+  code path from doing either, directly or indirectly (#9881, #9900). With
+  bd 1.4 installed, `gc start` checks the city and every rig store and, if
+  one is still at v66, prints the steps and exits 1 before registering the
+  city. `--dry-run` reads no stopped store: it prints the steps for the
+  stores it read, names each stopped store as not checked, and continues.
+  The procedure, in one sitting for every store of the city:
+  1. Upgrade gc to 1.5.2 first and keep bd 1.3.x and your Dolt until step 4.
+     `gc start <city>` restarts a supervisor that runs another gc build.
+     On Homebrew, `brew upgrade gascity` can also upgrade beads (to bd 1.4,
+     once Homebrew has it) and dolt: do steps 2 and 3 with the gc you have
+     before you run it, then continue at step 4.
+  2. Stop the city, as the first step gc prints: `gc stop <city>`, and for
+     a supervisor-managed city also `gc supervisor stop` (it stops every
+     city it manages), so the supervisor does not restart a store's Dolt
+     server during the copy. `gc stop` can leave running the Dolt server bd
+     runs for a `--beads-transport direct` store: run
+     `cd <store> && BEADS_DIR=<store>/.beads bd dolt stop` for each (bd's
+     "dolt server is not running" means it is already stopped), then check
+     that no `dolt sql-server` still runs for the city's stores.
+  3. Back up every store while the city is stopped: a cold copy, outside
+     `.beads/`, of each store's Dolt data directory. That is `.beads/dolt`
+     (`.beads/embeddeddolt` for an embedded store) unless the store's
+     `metadata.json` sets `dolt_data_dir` or bd runs with
+     `BEADS_DOLT_DATA_DIR` or in shared-server mode; a rig on the legacy
+     gc-managed Dolt server lives in the city's copy. Check that every
+     database is in the copy: it is the only way back to bd 1.3.x and
+     Dolt 2.2. Do not run `gc start`, even with `--dry-run`, before the copy
+     is done: it starts the city's stores.
+  4. Install bd 1.4 and Dolt 2.6.0 or newer.
+  5. `gc start <city>`. It refuses and prints one row per store with its
+     command, then four steps: stop the city (as in step 2), back up every
+     store listed, run each store's command, `gc start <city>`. Follow
+     them: the check ran bd 1.4 in every store, so the city has to be
+     stopped again, and the second backup can only undo a failed migration;
+     keep the step-3 copy as the way back to bd 1.3.x and Dolt 2.2. The
+     command printed for each store is
+     `cd <store> && BEADS_DIR=<store>/.beads bd migrate schema` for a
+     proxied, embedded or split-storage store, or
+     `cd <city> && gc bd --city <city> migrate schema` (for a rig,
+     `gc bd --city <city> --rig <name> migrate schema`) for a
+     `--beads-transport direct` store or one on the legacy gc-managed Dolt
+     server. Each names its store, so it migrates the store listed even
+     from a shell that exports `BEADS_DIR` or gc's city and rig variables,
+     as an agent's does. In a city that pins its bd, every printed command
+     runs the pin (`... BEADS_DIR=<store>/.beads <pin> migrate schema`); a
+     `gc bd` row that would run another bd puts the pin's directory first
+     (`cd <city> && PATH=<pin dir>:"$PATH" gc bd --city <city> --rig <name>
+     migrate schema`), or, for a pin PATH cannot select, carries a note on
+     running it. A store whose database syncs with a Dolt remote takes
+     `--force`, on ONE clone of that remote only. A gateway-owned schema is
+     migrated by the gateway's administrator.
+  6. `gc start <city>`.
+
+  If bd 1.4 is already installed, still follow every step, the gc upgrade in
+  step 1 included: the backup then postdates bd 1.4 and cannot take the
+  stores back to bd 1.3.x. Do not set `BD_IGNORE_SCHEMA_SKEW`,
+  `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE` to get past a refusal
+  (#9890, #9892, #9899).
+- **A store that is already migrated refuses to start under bd 1.3.x.**
+  `gc start` and `gc doctor` now read every store on bd 1.3.x cities too:
+  one read per store, `bd count --json`, or for a proxied store a `bd sql`
+  read of its schema cursor (about 0.7s for a small city). A store ahead of
+  bd 1.3 refuses the start, naming each such store:
+  `store needs bd >= 1.4; install bd 1.4.x (and Dolt >= 2.6.0) — gc 1.5.2
+  supports migrated stores` (in a city that pins its bd, the fix names the
+  pin). `gc doctor` reports it as a `beads-schema-migration` error. A
+  proxied store that bd 1.3.x cannot open because a newer bd already opened
+  it is reported the same way. The supervisor runs the same check before it
+  starts a bd 1.3.x city and re-checks such a city every 60 seconds (#9897,
+  #9899).
+- **Staying on bd 1.3.x means never running bd 1.4 against the city.** Do
+  not run bd 1.4, or `gc start` with bd 1.4 installed (its check runs bd 1.4
+  in every store), against a city you mean to keep on bd 1.3.x: bd 1.3.x may
+  refuse a store that any bd 1.4.x has opened. If that has happened,
+  restore each store from a backup taken before bd 1.4 first ran, in the
+  order gc prints: while bd 1.4 is still installed, `gc stop <city>` (and
+  `gc supervisor stop` for a supervisor-managed city) and, for each
+  `--beads-transport direct` store,
+  `cd <store> && BEADS_DIR=<store>/.beads bd dolt stop`; then install bd
+  1.3.x (or point the city's bd pin at it), restore every store, and
+  `gc start <city>`. A bd 1.3 cannot replace a proxy that bd 1.4 started
+  (#9899).
+- **With bd 1.4.x, every store goes through the bd CLI.** gc no longer
+  opens a direct-mode store natively while bd 1.4 is installed (the new
+  `bd_series` preflight gate), nor a store whose schema is ahead of the
+  linked beads v1.3.2 library (`schema_compat`), nor any store while
+  `BD_IGNORE_SCHEMA_SKEW` is set in gc's environment. A `bd version` that
+  fails for any reason other than no bd executable being found also keeps
+  the store on the bd CLI. A direct-mode city is slower on the bd CLI but
+  correct; proxied cities, the default since 1.5.0, already used it.
+  `gc doctor` reports the expected cases as `beads-store` OK
+  (`beads store on the bd CLI (expected: <reason>)`). A `beads-workspace`
+  storage binding, which has no bd fallback, refuses to open in these
+  cases: move it to the bd provider, or stay on bd 1.3.x (#9883, #9893).
+- **With bd 1.4.x, gc requires Dolt >= 2.6.0**, the floor bd 1.4 enforces
+  outside embedded mode (`dolt (found v2.2.0, need v2.6.0+)`). With bd
+  1.3.x the Dolt floor (2.1.0) is unchanged (#9884).
+- **Dolt 2.6.0 is the pinned Dolt.** `deps.env`, CI, the devcontainer, the
+  agent base image (`contrib/k8s/Dockerfile.base`, whose Dolt build stage
+  now uses Go 1.27, as Dolt 2.6.0 needs Go 1.27.3 or newer) and
+  `contrib/k8s/dolt-statefulset.yaml` move from Dolt 2.2.0 to 2.6.0, the
+  first Dolt release patched for the eMudhra CA distrust. bd 1.3.x keeps
+  working on it; `main` has run bd 1.3.x on Dolt 2.6.0 since late October
+  (bd 1.3.4 since November). `BD_VERSION` stays v1.3.2, so the k8s images
+  still ship bd 1.3.2. Treat the move from 2.2 to 2.6 as one-way: back up
+  each Dolt data directory (for `dolt-statefulset.yaml`, the data volume)
+  first, and roll back by restoring that backup, not by reinstalling an
+  older Dolt or reverting the image. A 2.6.0 server may migrate its on-disk
+  storage on first start, and an older Dolt reads some data that newer
+  releases write incorrectly. The releases in between change behaviour:
+  - 2.3.3: the default `sql_mode` is MySQL's strict default.
+  - 2.4.0: `INSERT ... ON DUPLICATE KEY UPDATE` needs the `UPDATE`
+    privilege, not only `INSERT`, and several error codes now match MySQL's.
+  - 2.5.0: a transaction or `dolt_commit()` can commit to several branches
+    at once, where it used to fail.
+  - 2.6.0: `dolt_merge()` walks the full commit graph, so merging
+    criss-cross histories can now report conflicts that 2.2.0 resolved
+    silently. Pull and push through a single remote are unaffected.
+
+  (#9885)
+- **gc's managed Dolt server refuses to start when gc cannot verify its
+  `dolt-sql-files` directory** (see Security). gc creates that directory
+  and its child `files` beside the managed `dolt-config.yaml` (by default
+  `.gc/runtime/packs/dolt/dolt-sql-files`) and checks them before every
+  managed start, whether from `gc start` or the supervisor. The start fails
+  with `refusing secure_file_priv directory <dir>: <reason>` when either
+  directory is a symlink or not a directory, is owned by another user or
+  lies inside the Dolt data directory, or when an ancestor is writable by
+  group or other without the sticky bit (`ancestor <ancestor> is writable
+  by group or other without the sticky bit (mode <mode>)`). Fix the path
+  the error names and start again. Ancestors below a directory private to
+  you are not checked. The check reads permission bits, not owners: an
+  ancestor that another user owns is not refused, and that user can still
+  rename what is in it, so keep the city below directories that you or root
+  own. Group write is accepted on your own directories whose group is your
+  user-private group: the group named after you, with you as its only
+  member, that Debian, Ubuntu and Fedora create for each user together with
+  umask 002. So the 0775 directories, and the 0750 home, of such a layout
+  pass. gc reads that group from `/etc/passwd` and `/etc/group` only, so a
+  group defined in LDAP or sssd does not count. Group permission does not
+  count on a directory with a POSIX ACL either (`ls -l` prints a `+` after
+  its mode): its group bits are then the ACL mask, which can extend to other
+  users. Nor does it count where gc cannot read the ACL: on every system but
+  Linux, and on filesystems without POSIX ACL support. gc-beads-bd's shell
+  writer reads the ACL with `getfattr` from the attr package, so where
+  `getfattr` is not installed, group permission does not count there either.
+  To clear an ancestor refusal, remove group and other write from the named
+  directory (`chmod go-w <ancestor>`), or make a directory above it that you
+  own private (`chmod 700 <dir>`). For a directory shared with a team on
+  purpose, set its sticky bit (`chmod +t <ancestor>`) instead: members keep
+  write access, but can no longer rename entries they do not own. That
+  protects the city only when you or root own the sticky directory, since
+  its owner can still rename anything in it (#9902, #9931).
+- **Homebrew cannot hold bd back for you.** The `gascity` formula's
+  `depends_on "beads"` carries no version, so `brew upgrade` moves bd to 1.4
+  as soon as Homebrew has it, whether or not gc is ready, and
+  `brew upgrade gascity` can upgrade beads and dolt along with gc. Run steps
+  2 and 3 above (stop the city, back up every store) before either command.
+  To stay on bd 1.3.x, run `brew pin beads` once gascity is on 1.5.2 and bd
+  is still on 1.3.x. While the pinned beads is older than Homebrew's,
+  `brew upgrade gascity` fails until you run `brew unpin beads`.
+- **Do not mix bd 1.3 and bd 1.4 clients on one store.** A bd 1.3 (an agent
+  shell with an old PATH, or the k8s agent image's bd 1.3.2) cannot use a
+  proxy that bd 1.4 started, and must never be used on a migrated store.
+  Upgrade every client of a store before you migrate it.
+
+### Added
+
+- **`gc doctor` check `bd-version-range`**: ERROR outside bd >= 1.3.0,
+  < 1.5.0; WARNING for an unrecognized version, a failed read or a
+  `GC_BD_VERSION_GUARD=warn` override; OK `bd 1.4.x (supported; uses the bd
+  CLI for all stores)` (#9884).
+- **`gc doctor` check `beads-schema-migration`**: ERROR when a store needs
+  `bd migrate schema` (the hint carries the steps) or is ahead of the bd the
+  city runs (bd 1.3.x and 1.4.x alike); OK when every store matches bd. It
+  never migrates (`--fix` does nothing) and never starts a store: a stopped
+  proxied store, or a store on the gc-managed Dolt server of a stopped city,
+  is reported `not checked` (#9890, #9897, #9899).
+- **`gc doctor` check `beads-native-standdown`**: WARNING while the running
+  controller has stood a scope down from its native store (see Fixed), with
+  the scope, the reason, the capabilities lost and the restart procedure
+  (#9893).
+- **City event `beads.schema.migration_pending`**: a supervisor-run city
+  whose store bd 1.4 refuses until `bd migrate schema` runs records it once
+  for each store bd refuses: when it enters that state, and again when bd
+  refuses the next store after a migration, not on every re-check. The
+  payload carries `db_schema`, `binary_schema`, the store's `scope` (`city`
+  or `rig/<name>`; empty when the failure names no store) and the `command`
+  `gc start` prints for that store, pinned-bd and `PATH=` forms included. A
+  failure that names no store, or a store gc no longer lists, gets the bare
+  migration verb (`bd migrate schema`, with `--force` for a store that syncs
+  with a Dolt remote; a city that pins its bd gets the pin's path in place
+  of `bd`), which names no store. So does a `gc bd` row that would run
+  another bd while PATH cannot select the city's pin, which `gc start`
+  prints with a note on running the pin. gc never runs it (#9892, #9901).
+- **Log event `beads.store.native_stood_down`**, recorded once per scope when
+  the controller stands a native store down. It is not in the API's known
+  event types (#9893).
+- **`gc doctor` `beads-store` payload field `control_proto`** for a bd 1.4
+  proxied store (#9882).
+
+### Changed
+
+- **The supervisor re-checks a city every 60 seconds while a store waits for
+  the operator**, a pending migration under bd 1.4 or a store ahead of bd
+  1.3.x, instead of parking it for an hour as a structural init failure, so
+  the city starts within a minute of the fix. It logs the pointer to
+  `gc start` / `gc doctor` once per transition. A store ahead of bd 1.4, or a
+  gateway-owned schema, stays structural (1h). Any change to the bd binary
+  (`brew upgrade beads`, a downgrade, a reinstall) clears any init backoff at
+  once (#9890, #9897).
+- **A hung `bd version` no longer stalls `gc start`.** gc reads it once per
+  run and bd binary, remembers a failed read for the unchanged binary (and
+  retries it after 10 minutes), warns once, and treats the bd like an
+  unrecognized one. Each store's schema read is stopped at a 60-second
+  deadline, long enough for a stopped store to start: bd is killed, and gc
+  starts no managed-Dolt recovery or retry for that read after it. A store
+  whose schema `gc start` could not read, one past the deadline included,
+  does not block the start: it prints a warning naming the store and the
+  failure, and `gc doctor` checks the store once the city is up. The
+  exception is a proxied store under bd 1.3.x, whose schema cursor gc must
+  read: `gc start` refuses until it can. `gc start` prints
+  `gc start: checking beads stores...` when the reads take more than 2
+  seconds (#9900).
+- **Dependencies:** Go 1.26.11, OpenTelemetry v1.47.0,
+  `klauspost/compress` v1.20.2, `golang.org/x/net` v0.62.0 and
+  `go-jose/v4` v4.1.6 (#9889, #9891).
+
+### Fixed
+
+- **`gc stop` no longer loops on a store bd refuses.** With bd 1.4 installed
+  and a store still at the bd 1.3 schema, `gc stop` asked the refusing store
+  again for every agent and pool, each refusal restarting the scope's Dolt
+  server, and a `--beads-transport direct` city's stop ran past five
+  minutes. When no controller is running, it now prints the refusal once
+  and then `gc stop: bead store unavailable, stopping sessions without bead
+  bookkeeping (session sleep reasons are not recorded)`, stops sessions from
+  the runtime's own inventory, and then retires the scopes' bd-owned Dolt
+  servers (#9903).
+- **`gc doctor` no longer stalls about 2s per live bd 1.4 proxied store.** bd
+  1.4's proxy data port accepts only bd's `BDPROXY1` handshake, and doctor
+  used to open a plain MySQL session to it, wait out its probe budget and
+  report `probe: "unknown"`. A bd 1.4 proxy is no longer probed; the
+  `beads-store` detail reads `bd 1.4 proxy: the data port accepts only bd's
+  BDPROXY1 handshake; not probed` (#9882).
+- **`gc dolt-cleanup` no longer treats bd's own Dolt child as an orphan.** It
+  recognized bd's child only by a `config.yaml` config file; bd 1.3.3+ and
+  1.4 launch it with `proxy-child.runtime-config.yaml` or
+  `proxy-child.launch-config.yaml`, so a live child could be reaped (#9882).
+- **A direct-mode city no longer half-works after bd moves to 1.4.** On 1.5.1
+  gc kept reading and writing a v66 store natively while bd 1.4 refused every
+  agent's call, and kept writing v66-shaped rows into a store migrated under
+  it. Now, when the controller sees the bd binary change to a newer series,
+  or a store's schema move ahead of the linked library, it fences the native
+  handles (in-flight operations finish, later ones fail without touching
+  storage), reopens the city and rig stores on the bd CLI, and does not go
+  back to the native store until both checks pass again. A schema-skew error
+  on a native read or reconnect is terminal, not retried. When no bd is
+  installed at all, a scope whose only failed checks need bd may still open
+  natively, but only when gc itself verified the store's identity and schema
+  over SQL; any other failed `bd version` read keeps it on the bd CLI
+  (#9893).
+
+### Security
+
+- **gc's managed Dolt server confines SQL file access.** Its
+  `secure_file_priv` now names `dolt-sql-files/files` beside the managed
+  `dolt-config.yaml` (both directories mode 0700), so `LOAD_FILE`,
+  `LOAD DATA INFILE` and `SELECT ... INTO OUTFILE`/`DUMPFILE` cannot reach
+  any path outside `dolt-sql-files`. (Dolt matches the paths of the last
+  three by string prefix, which is why the confinement directory sits inside
+  a private parent.) A running server picks it up at its next managed start,
+  and that start fails closed when gc cannot verify the directories (see
+  Upgrading Notes). gc-beads-bd's shell writer, which it uses when no gc
+  binary is available, applies the same checks and reads POSIX ACLs with
+  `getfattr` (#9902, #9931).
+
+### Known Issues
+
+- **A native store stood down mid-run loses native-only capabilities until
+  gc restarts.** Dependency edge-payload reads refuse (the bd CLI has no
+  equivalent); atomic conditional close and multi-write transactions run as
+  separate bd writes, as on proxied cities; counts fall back to list scans.
+  This applies to every direct-mode city that runs on the bd CLI under bd
+  1.4. The stand-down log and `beads-native-standdown` name them (#9893).
+- **Upgrading and migrating within one controller tick can still slip a
+  write past the stand-down.** `gc stop` before `bd migrate schema` is the
+  supported procedure; the stand-down bounds the damage when it is skipped.
+- **A `gc stop` that a running controller carries out can still ask a
+  refusing store again for each agent and pool.** The single-notice fix
+  above covers `gc stop` when no controller is running.
+- **`gc doctor` cannot tell whether a stopped city's stores need migrating.**
+  It reports them `not checked` rather than start them. `gc start` checks
+  them.
+- **`gc start`'s store check starts each stopped proxied store's bd proxy**,
+  even when it then refuses. With `--dry-run` the check reads no stopped
+  store, but the rest of the dry run still starts the city's stores. Under
+  bd 1.4 that counts as running bd 1.4 against the store (see "Staying on
+  bd 1.3.x").
+- **A restart of gc's managed Dolt server that bd's transport-error recovery
+  began during a store's schema read runs to completion before `gc start`
+  goes on**, even past the read's 60-second deadline. Its own timeout
+  bounds it at 2 minutes.
+- **`gc bd` rejects flags that only bd 1.4 has.** Its flag table comes from bd
+  1.3.2; run `bd` directly for those.
+- **Builds of `main` (edge, `brew install --HEAD`) from 2026-10-07 to
+  2026-11-18 ran `bd migrate schema` on every start and reload**, with
+  whatever bd was on PATH. A store such a build started with a bd 1.4
+  prerelease is already at v74 and needs bd 1.4.
+- **The 1.5.1 known issue about `gc doctor` marking a proxied store
+  `not checked: store not running` as passing when it cannot read the
+  proxy's process details is not fixed in 1.5.2.**
 
 ## [1.5.1] - 2026-10-24
 

@@ -305,8 +305,8 @@ func writeResolveError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) handleSessionList(w http.ResponseWriter, r *http.Request) {
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "no bead store configured")
 		return
 	}
@@ -354,26 +354,22 @@ func (s *Server) handleSessionList(w http.ResponseWriter, r *http.Request) {
 	keyedTranscriptPaths := session.ResolveKeyedTranscriptPaths(sessionTranscriptLookupCandidates(pageSessions), s.sessionLogPaths(), sessionTranscriptProviderFallback(cfg))
 	items := make([]sessionResponse, len(pageSessions))
 	hasDeferredQueue := strings.TrimSpace(s.state.CityPath()) != ""
+	activeWork := newActiveWorkLookup(r.Context())
 	for i, sess := range pageSessions {
 		items[i] = sessionResponseWithReason(sess, responseByID[sess.ID], cfg, s.state.SessionProvider(), hasDeferredQueue)
-		s.enrichSessionResponseWithKeyedPaths(&items[i], sess, cfg, s.runtimeSessionResponseHandle(sess), wantPeek, false, false, 0, keyedTranscriptPaths)
+		s.enrichSessionResponseWithKeyedPaths(&items[i], sess, cfg, s.runtimeSessionResponseHandle(sess), wantPeek, activeWork, false, 0, keyedTranscriptPaths)
 	}
 
-	if !pp.IsPaging {
-		writeJSON(w, http.StatusOK, listResponse{
+	// nextCursor stays empty unless the request pages.
+	writeJSON(w, http.StatusOK, ListBodySessionResponse{
+		ListBody: ListBody[sessionResponse]{
 			Items:         items,
 			Total:         total,
+			NextCursor:    nextCursor,
 			Partial:       len(partialErrors) > 0,
 			PartialErrors: partialErrors,
-		})
-		return
-	}
-	writeJSON(w, http.StatusOK, listResponse{
-		Items:         items,
-		Total:         total,
-		NextCursor:    nextCursor,
-		Partial:       len(partialErrors) > 0,
-		PartialErrors: partialErrors,
+		},
+		ActiveWorkErrors: activeWork.failures(),
 	})
 }
 
@@ -395,14 +391,14 @@ func sessionTranscriptProviderFallback(cfg *config.City) string {
 }
 
 func (s *Server) handleSessionGet(w http.ResponseWriter, r *http.Request) {
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "no bead store configured")
 		return
 	}
 	cfg := s.state.Config()
 
-	id, err := s.resolveSessionIDAllowClosedWithConfig(store.Store, r.PathValue("id"))
+	id, err := s.resolveSessionIDAllowClosedWithConfig(store, r.PathValue("id"))
 	if err != nil {
 		writeResolveError(w, err)
 		return
@@ -414,26 +410,26 @@ func (s *Server) handleSessionGet(w http.ResponseWriter, r *http.Request) {
 	}
 	wantPeek := r.URL.Query().Get("peek") == "true"
 	resp := sessionResponseWithReason(info, pr, cfg, s.state.SessionProvider(), strings.TrimSpace(s.state.CityPath()) != "")
-	handle, err := s.workerHandleForSession(store.Store, id)
+	handle, err := s.workerHandleForSession(store, id)
 	if err == nil {
-		s.enrichSessionResponse(&resp, info, cfg, handle, wantPeek, true, true, 0)
+		s.enrichSessionResponse(&resp, info, cfg, handle, wantPeek, nil, true, 0)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleSessionSuspend(w http.ResponseWriter, r *http.Request) {
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "no bead store configured")
 		return
 	}
 
-	id, err := s.resolveSessionIDMaterializingNamedWithContext(r.Context(), store.Store, r.PathValue("id"))
+	id, err := s.resolveSessionIDMaterializingNamedWithContext(r.Context(), store, r.PathValue("id"))
 	if err != nil {
 		writeResolveError(w, err)
 		return
 	}
-	handle, err := s.workerHandleForSession(store.Store, id)
+	handle, err := s.workerHandleForSession(store, id)
 	if err != nil {
 		writeSessionManagerError(w, err)
 		return
@@ -446,17 +442,17 @@ func (s *Server) handleSessionSuspend(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSessionClose(w http.ResponseWriter, r *http.Request) {
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "no bead store configured")
 		return
 	}
-	id, err := s.resolveSessionIDWithConfig(store.Store, r.PathValue("id"))
+	id, err := s.resolveSessionIDWithConfig(store, r.PathValue("id"))
 	if err != nil {
 		writeResolveError(w, err)
 		return
 	}
-	handle, err := s.workerHandleForSession(store.Store, id)
+	handle, err := s.workerHandleForSession(store, id)
 	if err != nil {
 		writeSessionManagerError(w, err)
 		return
@@ -474,7 +470,7 @@ func (s *Server) handleSessionClose(w http.ResponseWriter, r *http.Request) {
 
 	// Optional: permanently delete the bead after closing.
 	if r.URL.Query().Get("delete") == "true" {
-		if err := deleteSessionBeadAfterClose(store.Store, id); err != nil {
+		if err := deleteSessionBeadAfterClose(store, id); err != nil {
 			log.Printf("gc api: deleting bead after close %s: %v", id, err)
 			writeError(w, http.StatusInternalServerError, "internal", "closed but delete failed: "+err.Error())
 			return
@@ -484,7 +480,7 @@ func (s *Server) handleSessionClose(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-func deleteSessionBeadAfterClose(store beads.Store, id string) error {
+func deleteSessionBeadAfterClose(store beads.SessionStore, id string) error {
 	const maxAttempts = 5
 	var err error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -496,22 +492,12 @@ func deleteSessionBeadAfterClose(store beads.Store, id string) error {
 			log.Printf("gc api: deleting bead after close %s: already gone", id)
 			return nil
 		}
-		if !isRetryableStoreConflict(err) {
+		if !beads.IsRetryableConflict(err) || attempt == maxAttempts-1 {
 			return err
 		}
 		time.Sleep(time.Duration(attempt+1) * 25 * time.Millisecond)
 	}
 	return err
-}
-
-func isRetryableStoreConflict(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "Error 1213") ||
-		strings.Contains(msg, "40001") ||
-		strings.Contains(msg, "serialization failure")
 }
 
 func (s *Server) handleSessionPermissionMode(w http.ResponseWriter, r *http.Request) {
@@ -535,13 +521,13 @@ func (s *Server) handleSessionPermissionMode(w http.ResponseWriter, r *http.Requ
 
 // handleSessionWake clears hold and quarantine on a session.
 func (s *Server) handleSessionWake(w http.ResponseWriter, r *http.Request) {
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "no bead store configured")
 		return
 	}
 
-	id, err := s.resolveSessionIDMaterializingNamedWithContext(r.Context(), store.Store, r.PathValue("id"))
+	id, err := s.resolveSessionIDMaterializingNamedWithContext(r.Context(), store, r.PathValue("id"))
 	if err != nil {
 		writeResolveError(w, err)
 		return
@@ -587,13 +573,13 @@ func (s *Server) handleSessionWake(w http.ResponseWriter, r *http.Request) {
 
 // handleSessionRename updates a session's title.
 func (s *Server) handleSessionRename(w http.ResponseWriter, r *http.Request) {
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "no bead store configured")
 		return
 	}
 
-	id, err := s.resolveSessionIDWithConfig(store.Store, r.PathValue("id"))
+	id, err := s.resolveSessionIDWithConfig(store, r.PathValue("id"))
 	if err != nil {
 		writeResolveError(w, err)
 		return
@@ -629,7 +615,7 @@ func (s *Server) handleSessionRename(w http.ResponseWriter, r *http.Request) {
 		sessFront.RepairTypeBestEffort(id)
 	}
 
-	handle, err := s.workerHandleForSession(store.Store, id)
+	handle, err := s.workerHandleForSession(store, id)
 	if err != nil {
 		writeSessionManagerError(w, err)
 		return
@@ -657,16 +643,17 @@ const defaultSessionPeekLines = 5
 // enrichSessionResponse populates runtime fields on a session response:
 // running state, active bead, peek output, and model/context metadata.
 //
-// peekLines controls the line count for the preview when wantPeek is true.
+// activeWork is the list response's bounded active-work lookup; nil reads the
+// active bead live, for single-session views. peekLines controls the line count for the preview when wantPeek is true.
 // Zero means "use default" (defaultSessionPeekLines).
-func (s *Server) enrichSessionResponse(resp *sessionResponse, info session.Info, cfg *config.City, runtimeHandle any, wantPeek, liveActiveBead, allowWorkdirTranscriptDiscovery bool, peekLines int) {
-	s.enrichSessionResponseWithKeyedPaths(resp, info, cfg, runtimeHandle, wantPeek, liveActiveBead, allowWorkdirTranscriptDiscovery, peekLines, nil)
+func (s *Server) enrichSessionResponse(resp *sessionResponse, info session.Info, cfg *config.City, runtimeHandle any, wantPeek bool, activeWork *activeWorkLookup, allowWorkdirTranscriptDiscovery bool, peekLines int) {
+	s.enrichSessionResponseWithKeyedPaths(resp, info, cfg, runtimeHandle, wantPeek, activeWork, allowWorkdirTranscriptDiscovery, peekLines, nil)
 }
 
 // enrichSessionResponseWithKeyedPaths accepts an optional page-level map of
 // exact transcript paths. A non-nil map is authoritative, including misses,
 // so list callers can batch Codex discovery once instead of scanning per row.
-func (s *Server) enrichSessionResponseWithKeyedPaths(resp *sessionResponse, info session.Info, cfg *config.City, runtimeHandle any, wantPeek, liveActiveBead, allowWorkdirTranscriptDiscovery bool, peekLines int, keyedTranscriptPaths map[string]string) {
+func (s *Server) enrichSessionResponseWithKeyedPaths(resp *sessionResponse, info session.Info, cfg *config.City, runtimeHandle any, wantPeek bool, activeWork *activeWorkLookup, allowWorkdirTranscriptDiscovery bool, peekLines int, keyedTranscriptPaths map[string]string) {
 	if info.Closed || runtimeHandle == nil {
 		return
 	}
@@ -694,10 +681,10 @@ func (s *Server) enrichSessionResponseWithKeyedPaths(resp *sessionResponse, info
 	// A previous fix accidentally passed info.Alias as the first positional
 	// (rig) argument, which silently narrowed the search to a rig named after
 	// the alias — so alias-assigned work still disappeared from ActiveBead.
-	if liveActiveBead {
+	if activeWork == nil {
 		resp.ActiveBead = s.findLiveActiveBeadForAssignees("", info.ID, info.SessionName, info.Alias, info.Template)
 	} else {
-		resp.ActiveBead = s.findActiveBeadForAssignees("", info.ID, info.SessionName, info.Alias, info.Template)
+		resp.ActiveBead = s.findActiveBeadForAssignees(activeWork, "", info.ID, info.SessionName, info.Alias, info.Template)
 	}
 
 	// Peek preview (opt-in, only when running). peekLines=0 means "use
@@ -717,7 +704,9 @@ func (s *Server) enrichSessionResponseWithKeyedPaths(resp *sessionResponse, info
 
 	s.applySessionModelContext(resp, info, cfg, allowWorkdirTranscriptDiscovery, keyedTranscriptPaths)
 	if resp.Running {
-		ps := programStatusUnder(configuredProgramStatusMode(cfg), s.state.SessionProvider(), info.SessionName)
+		published, sp := configuredProgramStatusMode(cfg), s.state.SessionProvider()
+		ps := programStatusUnder(published, sp, info.SessionName)
+		shadowObservation(published, sp, ps, info.SessionName, info.ID, session.ProviderFamilyFromInfo(info, ""), resp.Activity)
 		obs := observeProgram(ps, resp.Activity)
 		resp.ProgramStatus, resp.Activity, resp.ActivitySource = obs.status, obs.activity, obs.activitySource
 	}
@@ -734,11 +723,11 @@ func (s *Server) sessionPeekHandle(runtimeHandle any, info session.Info) worker.
 	case sessionResponseHandle:
 		return v
 	case runtime.Provider:
-		store := s.state.SessionsBeadStore()
-		if store.Store == nil {
+		store := s.state.Stores().Sessions()
+		if store == (beads.SessionStore{}) {
 			return nil
 		}
-		resolved, err := s.workerHandleForSession(store.Store, info.ID)
+		resolved, err := s.workerHandleForSession(store, info.ID)
 		if err != nil {
 			return nil
 		}
@@ -758,7 +747,7 @@ func (s *Server) applySessionModelContext(resp *sessionResponse, info session.In
 	if abs, err := filepath.Abs(workDir); err == nil {
 		workDir = abs
 	}
-	factory, err := s.workerFactory(s.state.SessionsBeadStore().Store)
+	factory, err := s.workerFactory(s.state.Stores().Sessions())
 	if err != nil {
 		return
 	}
@@ -813,13 +802,13 @@ func (s *Server) resolveSessionTranscriptFile(info session.Info, workDir, transc
 
 // handleSessionPatch handles PATCH /v0/session/{id}. Title and alias are mutable.
 func (s *Server) handleSessionPatch(w http.ResponseWriter, r *http.Request) {
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "no bead store configured")
 		return
 	}
 
-	id, err := s.resolveSessionIDWithConfig(store.Store, r.PathValue("id"))
+	id, err := s.resolveSessionIDWithConfig(store, r.PathValue("id"))
 	if err != nil {
 		writeResolveError(w, err)
 		return
@@ -883,7 +872,7 @@ func (s *Server) handleSessionPatch(w http.ResponseWriter, r *http.Request) {
 		sessFront.RepairTypeBestEffort(id)
 	}
 
-	catalog, err := s.workerSessionCatalog(store.Store)
+	catalog, err := s.workerSessionCatalog(store)
 	if err != nil {
 		writeSessionManagerError(w, err)
 		return
