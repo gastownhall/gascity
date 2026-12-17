@@ -645,7 +645,10 @@ func usageConversationKey(meta map[string]string) string {
 	if key := strings.TrimSpace(meta["session_key"]); key != "" {
 		return key
 	}
-	return strings.TrimSpace(meta[session.MetadataKeyCopilotTranscript])
+	if session.CopilotTranscriptID(meta) != "" {
+		return strings.TrimSpace(meta[session.MetadataKeyCopilotTranscript])
+	}
+	return ""
 }
 
 // liveSweepMemoFor returns the session's memo for the given awake epoch and

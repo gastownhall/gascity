@@ -1,11 +1,13 @@
 package hooks
 
 import (
+	"bytes"
 	"encoding/json"
 	iofs "io/fs"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
+	"github.com/gastownhall/gascity/internal/overlay"
 )
 
 // TestOverlayProviderHookCommandsAppendPathAndUseGCBinVar expresses the
@@ -167,5 +169,50 @@ func extractAntigravityOverlayCommands(t *testing.T) map[string]string {
 		"antigravity gascity-prime":       get("gascity-prime"),
 		"antigravity gascity-nudge-drain": get("gascity-nudge-drain"),
 		"antigravity gascity-mail-check":  get("gascity-mail-check"),
+	}
+}
+
+func TestCopilotCaptureUpgradeOnlyExactStockDocument(t *testing.T) {
+	desired := overlay.AdaptSettingsForPlatform(".github/hooks/gascity.json", readOverlayFile(t, "overlay/per-provider/copilot/.github/hooks/gascity.json"))
+	desired, err := overlay.CanonicalJSON(desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := bytes.ReplaceAll(desired, []byte("GC_COPILOT_TRANSCRIPT_CAPTURE=1 "), nil)
+	legacy = bytes.ReplaceAll(legacy, []byte("$env:GC_COPILOT_TRANSCRIPT_CAPTURE = '1'; "), nil)
+	upgrade := overlayManagedNeedsUpgrade("copilot", ".github/hooks/gascity.json", desired)
+	if upgrade == nil {
+		t.Fatal("missing Copilot upgrade predicate")
+	}
+	if !upgrade(legacy) {
+		t.Fatal("exact previous stock document not upgraded")
+	}
+	if upgrade(desired) {
+		t.Fatal("current document needs no upgrade")
+	}
+	custom := bytes.Replace(legacy, []byte(`"timeoutSec": 30`), []byte(`"timeoutSec": 60`), 1)
+	if bytes.Equal(custom, legacy) {
+		t.Fatal("custom fixture unchanged")
+	}
+	if upgrade(custom) {
+		t.Fatal("custom hook document would be overwritten")
+	}
+	merged, err := overlay.MergeSettingsJSON(legacy, desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(merged, desired) {
+		t.Fatalf("stock merge did not replace legacy hooks in place: %s", merged)
+	}
+	again, err := overlay.MergeSettingsJSON(merged, desired)
+	if err != nil || !bytes.Equal(again, desired) {
+		t.Fatalf("stock merge not idempotent: %v", err)
+	}
+	merged, err = overlay.MergeSettingsJSON(custom, desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(merged, []byte(`"timeoutSec": 60`)) {
+		t.Fatal("custom hook was removed by merge")
 	}
 }

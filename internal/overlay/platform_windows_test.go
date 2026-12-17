@@ -19,6 +19,9 @@ const argvRecordEnv = "GC_OVERLAY_TEST_ARGV_RECORD"
 func TestMain(m *testing.M) {
 	if out := os.Getenv(argvRecordEnv); out != "" {
 		_ = os.WriteFile(out, []byte(strings.Join(os.Args[1:], "\n")), 0o644)
+		if err := os.WriteFile(out+".capture", []byte(os.Getenv("GC_COPILOT_TRANSCRIPT_CAPTURE")), 0o644); err != nil {
+			os.Exit(1)
+		}
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
@@ -74,11 +77,16 @@ func TestAdaptSettingsForPlatformGivesEveryBundledCopilotHookAPowerShellTwin(t *
 		if !bash[e.Bash] {
 			t.Errorf("bash command changed or added: %q", e.Bash)
 		}
-		args, ok := strings.CutPrefix(e.Bash, posixGCHookPrefix)
+		bashCommand := strings.Replace(e.Bash, "GC_COPILOT_TRANSCRIPT_CAPTURE=1 ", "", 1)
+		args, ok := strings.CutPrefix(bashCommand, posixGCHookPrefix)
 		if !ok {
 			t.Fatalf("bundled hook no longer starts with the gc prefix this adapter translates: %q", e.Bash)
 		}
-		if want := powerShellGCHookPrefix + args; e.PowerShell != want {
+		want := powerShellGCHookPrefix + args
+		if strings.Contains(e.Bash, "GC_COPILOT_TRANSCRIPT_CAPTURE=1 ") {
+			want = `$env:GC_COPILOT_TRANSCRIPT_CAPTURE = '1'; ` + want
+		}
+		if e.PowerShell != want {
 			t.Errorf("powershell twin for %q = %q, want %q", e.Bash, e.PowerShell, want)
 		}
 	}
@@ -170,7 +178,7 @@ func runHook(t *testing.T, shell, command string, env []string) []string {
 	t.Helper()
 	record := filepath.Join(t.TempDir(), "argv.txt")
 	cmd := exec.Command(shell, "-NoProfile", "-NonInteractive", "-Command", command)
-	cmd.Env = append(env, argvRecordEnv+"="+record)
+	cmd.Env = append(withoutEnv(env, "GC_COPILOT_TRANSCRIPT_CAPTURE"), argvRecordEnv+"="+record)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%s -Command %q: %v\n%s", filepath.Base(shell), command, err, out)
@@ -178,6 +186,17 @@ func runHook(t *testing.T, shell, command string, env []string) []string {
 	data, err := os.ReadFile(record)
 	if err != nil {
 		t.Fatalf("%s -Command %q started no gc (%v); output:\n%s", filepath.Base(shell), command, err, out)
+	}
+	capture, err := os.ReadFile(record + ".capture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCapture := ""
+	if strings.HasPrefix(command, `$env:GC_COPILOT_TRANSCRIPT_CAPTURE = '1'; `) {
+		wantCapture = "1"
+	}
+	if string(capture) != wantCapture {
+		t.Fatalf("capture marker = %q, want %q", capture, wantCapture)
 	}
 	if len(data) == 0 {
 		return nil
@@ -211,7 +230,8 @@ func TestCopilotPowerShellHooksRunGCWithTheBashArgv(t *testing.T) {
 	env := append(withoutEnv(os.Environ(), "GC_BIN"), "GC_BIN="+self)
 	for _, shell := range powerShells(t) {
 		for _, e := range copilotHookEntries(t, AdaptSettingsForPlatform(copilotHooksPath, bundledCopilotHooks(t))) {
-			want := posixArgv(strings.TrimPrefix(e.Bash, posixGCHookPrefix))
+			bashCommand := strings.Replace(e.Bash, "GC_COPILOT_TRANSCRIPT_CAPTURE=1 ", "", 1)
+			want := posixArgv(strings.TrimPrefix(bashCommand, posixGCHookPrefix))
 			if got := runHook(t, shell, e.PowerShell, env); strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 				t.Errorf("%s ran %q with argv %q, want %q", filepath.Base(shell), e.PowerShell, got, want)
 			}
@@ -291,4 +311,19 @@ func TestCopilotOverlayStagingWritesPowerShellTwins(t *testing.T) {
 		}
 		assertTwins(t, path)
 	})
+}
+
+func TestPowerShellGCHookOnlyTranslatesFixedCaptureMarker(t *testing.T) {
+	const prefix = `export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && `
+	for _, command := range []string{
+		`OTHER=1 "${GC_BIN:-gc}" prime --hook`,
+		`GC_COPILOT_TRANSCRIPT_CAPTURE=2 "${GC_BIN:-gc}" prime --hook`,
+		`GC_COPILOT_TRANSCRIPT_CAPTURE=1 "${GC_BIN:-gc}" mail check`,
+		`GC_COPILOT_TRANSCRIPT_CAPTURE=1 "${GC_BIN:-gc}" prime --hook; echo unsafe`,
+		`GC_COPILOT_TRANSCRIPT_CAPTURE=1 OTHER=1 "${GC_BIN:-gc}" prime --hook`,
+	} {
+		if got, ok := powerShellGCHook(prefix + command); ok {
+			t.Errorf("translated unsupported command %q as %q", command, got)
+		}
+	}
 }
