@@ -31,6 +31,13 @@ direct `session.Manager.CreateSession` call sites outside the worker boundary.
 
 ## Bounded observation
 
+A caller that already knows the session ID observes it through
+`Factory.ObserveSessionByID`. Runtime resolution and observation share one fresh
+session record, including its process-name hints. `Closed` is the persisted row's
+closure, independent of whether the runtime still runs.
+Nudge pollers use that fact to re-resolve a retired row; delivery handles retain
+their full construction and fresh claim, hold and generation checks.
+
 `worker.ObserveBounded` is how a caller waits on an observation (a handle read,
 a runtime probe, a metadata read) without waiting forever. The call under the
 wait can hang on a wedged tmux subprocess or a stalled store, and nothing
