@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -142,10 +143,10 @@ func (c *poolIdleRoutedWorkCheck) collect(ctx *doctor.CheckContext) (findings []
 			if ctx.Canceled() {
 				return findings, append(skipped, sc.label+" skipped: check abandoned at its timeout")
 			}
-			beadIDs, err := unclaimedRoutedWork(sc.store, template)
+			beadIDs, err := unclaimedRoutedWork(sc.store, template, ctx.Canceled)
 			if err != nil {
 				skipped = append(skipped, fmt.Sprintf("%s skipped: listing routed work for %s: %v", sc.label, template, err))
-				break
+				continue
 			}
 			if len(beadIDs) == 0 {
 				continue
@@ -235,14 +236,17 @@ func (c *poolIdleRoutedWorkCheck) collectIdleInstances(store beads.Store, pools 
 
 // unclaimedRoutedWork returns the sorted IDs of open, unassigned beads in store
 // routed to template — a targeted gc.routed_to metadata lookup, never a
-// full-store scan.
-func unclaimedRoutedWork(store beads.Store, template string) ([]string, error) {
+// full-store scan. canceled is polled before each candidate's dependency
+// reads so an abandoned check stops issuing store calls.
+func unclaimedRoutedWork(store beads.Store, template string, canceled func() bool) ([]string, error) {
 	// Live so bd's raw --status=open filter drops blocked/deferred rows
 	// before mapBdStatus collapses them into "open" and the check reports
 	// work the instance is correct to leave alone (same tradeoff as
 	// listOpenForControllerDemandLive). FederatedReadTier because a
-	// relocated class leg answers at exactly the tier asked.
-	items, err := beads.HandlesFor(store).Live.List(beads.ListQuery{
+	// relocated class leg answers at exactly the tier asked. Dependencies are
+	// checked separately because blocked work can still have status=open.
+	live := beads.HandlesFor(store).Live
+	items, err := live.List(beads.ListQuery{
 		Status:   "open",
 		TierMode: beads.FederatedReadTier,
 		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: template},
@@ -255,8 +259,72 @@ func unclaimedRoutedWork(store beads.Store, template string) ([]string, error) {
 		if strings.TrimSpace(b.Assignee) != "" || b.Status != "open" {
 			continue
 		}
+		if canceled != nil && canceled() {
+			return nil, errPoolIdleRoutedWorkAbandoned
+		}
+		blocked, err := waitsOnBlockingDependency(live, b.ID)
+		if err != nil {
+			return nil, fmt.Errorf("checking routed work %s: %w", b.ID, err)
+		}
+		if blocked {
+			continue
+		}
 		beadIDs = append(beadIDs, b.ID)
 	}
 	sort.Strings(beadIDs)
 	return beadIDs, nil
+}
+
+// errPoolIdleRoutedWorkAbandoned reports that the doctor runner abandoned the
+// check while it was still reading routed work.
+var errPoolIdleRoutedWorkAbandoned = errors.New("check abandoned at its timeout")
+
+// waitsOnBlockingDependency reports whether the bead still has a blocking
+// dependency (blocks, waits-for, conditional-blocks) whose target does not
+// satisfy it, which is the condition bd ready uses to withhold the bead from
+// every claimant. A failed dependency or blocker read is returned rather than
+// read as "not blocked": counting the bead would report work no instance can
+// claim.
+//
+// A waits-for edge is judged by its target's status alone. bd can open a
+// waits-for gate through its own state while the target is still open, and
+// its ready then offers the row (the gate-open row of
+// bdReadyDisagreementLedger in internal/beads/bdstore_inline_deps_internal_test.go).
+// That verdict lives in bd's is_blocked column, which only the cache's ready
+// projection fills; the Live rows this check reads do not carry it, so an
+// opened gate whose target is still open is read here as blocking.
+func waitsOnBlockingDependency(live beads.LiveReader, id string) (bool, error) {
+	deps, err := live.DepList(id, "down")
+	if err != nil {
+		return false, fmt.Errorf("listing dependencies: %w", err)
+	}
+	for _, dep := range deps {
+		if !beads.IsReadyBlockingDependencyType(dep.Type) || !bdJudgesBlockerLocally(id, dep.DependsOnID) {
+			continue
+		}
+		blocker, err := live.Get(dep.DependsOnID)
+		if err != nil {
+			return false, fmt.Errorf("resolving blocker %s: %w", dep.DependsOnID, err)
+		}
+		if !beads.DependencySatisfied(blocker.Status, beads.ReadinessWorkOutcome(blocker.Metadata)) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// bdJudgesBlockerLocally reports whether bd would let the edge from id to
+// dependsOnID block id. bd never blocks on a self-edge, an "external:" target,
+// or a target whose id prefix differs from the dependent's
+// (internal/beads/cross_store_refs.go); resolving such a target across stores
+// needs the split-city reader this check does not hold.
+func bdJudgesBlockerLocally(id, dependsOnID string) bool {
+	if dependsOnID == id {
+		return false
+	}
+	target, capability := beads.ExternalBlockerTarget(dependsOnID)
+	if capability || target != strings.TrimSpace(dependsOnID) {
+		return false
+	}
+	return beads.BdIDPrefix(target) == beads.BdIDPrefix(id)
 }

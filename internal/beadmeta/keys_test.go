@@ -80,6 +80,20 @@ func TestPinnedValues(t *testing.T) {
 	}
 }
 
+// TestHandoffBeadIDKeyDeclared: gc.handoff_bead_id is the optional successor
+// pointer a gc.work_outcome=blocked close may stamp. It is read by `gc graph`
+// and written by closers, so it belongs to the declared vocabulary rather than
+// staying a pack-private literal.
+func TestHandoffBeadIDKeyDeclared(t *testing.T) {
+	const key = "gc.handoff_bead_id"
+	for _, k := range KnownMetadataKeys {
+		if k == key {
+			return
+		}
+	}
+	t.Errorf("%q is not in KnownMetadataKeys", key)
+}
+
 // TestInitiatorKeyIsKnown pins the server-owned initiator key into the
 // declared vocabulary so the generic bead API's reservation and the drift guard
 // both see it.
