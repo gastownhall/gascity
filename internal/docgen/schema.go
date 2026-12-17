@@ -35,11 +35,23 @@ func ModuleRoot() (string, error) {
 
 // gitTrackedTopLevelDirs returns the set of top-level directory names known
 // to git at HEAD, scoped to root via cmd.Dir. The bool result reports
-// whether the lookup was usable at all; it is false when root is not a git
-// repository or the lookup otherwise fails, in which case callers should
-// fall back to walking every non-hidden directory instead of filtering.
+// whether the lookup was usable at all; it is false when root is not the top
+// level of a git repository or the lookup otherwise fails, in which case
+// callers should fall back to walking every non-hidden directory instead of
+// filtering.
+//
+// root must be the repository top level, not merely somewhere inside a
+// repository: git ls-tree lists only the cwd-relative subtree, so from an
+// untracked subdirectory (a Bazel runfiles tree under an execroot whose .git
+// points at a worktree) it exits 0 with no output. Treating that empty set as
+// usable would skip every directory and generate the schema and config
+// reference without any Go doc comments.
 func gitTrackedTopLevelDirs(root string) (map[string]bool, bool) {
-	if !git.New(root).IsRepo() {
+	prefix := exec.Command("git", "rev-parse", "--show-prefix")
+	prefix.Dir = root
+	prefix.Env = git.SanitizedEnv()
+	prefixOut, err := prefix.Output()
+	if err != nil || strings.TrimSpace(string(prefixOut)) != "" {
 		return nil, false
 	}
 	cmd := exec.Command("git", "ls-tree", "-d", "--name-only", "HEAD")

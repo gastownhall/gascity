@@ -11,7 +11,8 @@ import (
 // <root>/{config.yaml,proxy.pid,...}, where root defaults to
 // <scope>/.beads/dolt but follows BEADS_PROXIED_SERVER_ROOT_PATH or the
 // sidecar's root_path when either is set. The sql-server child is launched
-// with --config pointing at that config.yaml, and proxy.pid is the proxy's own
+// with --config pointing at a config in that root (config.yaml, or on newer bd
+// one of the proxy-child.*-config.yaml files), and proxy.pid is the proxy's own
 // liveness record.
 //
 // The layout, the record schema and the supervisor's argv shape are read by
@@ -39,6 +40,25 @@ const bdProxyConfigFileName = proxyendpoint.ConfigFileName
 // alone is never trusted.
 const bdProxyRuntimeConfigFileName = proxyendpoint.RuntimeConfigFileName
 
+// bdProxyLaunchConfigFileName is the --config every bd v1.4.0+ Dolt child
+// start attempt runs from (a private snapshot of config.yaml in the same
+// proxy root). It is held to the same live-proxy proof as config.yaml and the
+// runtime config: the file name alone is never trusted. A rule that knew only
+// the older names read a live bd 1.4 child as an ordinary sql-server and let
+// the reaper kill it through the test allowlist or a deleted working
+// directory.
+const bdProxyLaunchConfigFileName = proxyendpoint.LaunchConfigFileName
+
+// isBdProxyChildConfigName reports whether base is one of the --config names
+// bd launches its proxy's Dolt child with.
+func isBdProxyChildConfigName(base string) bool {
+	switch base {
+	case bdProxyConfigFileName, bdProxyRuntimeConfigFileName, bdProxyLaunchConfigFileName:
+		return true
+	}
+	return false
+}
+
 // bdProxyPIDAlive and bdProxyProcessArgv are the process-table reads that
 // decide whether a proxy.pid record still describes bd's proxy. Both are
 // injectable so reaper tests can drive every branch from a fabricated process
@@ -48,12 +68,12 @@ var (
 	bdProxyProcessArgv = pidutil.Cmdline
 )
 
-// bdOwnedProxyDoltConfig reports whether configPath is the sql-server config
-// of a bd proxy root whose proxy.pid names a live `bd db-proxy-child` for that
-// same root, and returns that proxy's PID. Such a record is proof that bd —
-// not gc — owns the sql-server child, so the reaper must never kill it. This
-// holds under
-// test temp directories too: a real-bd lifecycle test running in t.TempDir()
+// bdOwnedProxyDoltConfig reports whether configPath is a sql-server config (any
+// name isBdProxyChildConfigName accepts) in a bd proxy root whose proxy.pid
+// names a live `bd db-proxy-child` for that same root, and returns that
+// proxy's PID. Such a record is proof that bd — not gc — owns the sql-server
+// child, so the reaper must never kill it. This holds under test temp
+// directories too: a real-bd lifecycle test running in t.TempDir()
 // produces exactly this shape, and a concurrent cleanup used to reap it
 // through the test-config-path allowlist.
 //
@@ -98,6 +118,9 @@ var (
 // port-moved child under a test temp root fell through to the allowlist and
 // was reaped while its proxy was serving.
 //
+// bd v1.4.0 launches every start attempt from
+// <root>/proxy-child.launch-config.yaml instead, which gets the same proof.
+//
 // Uncovered: a config_path override that puts config.yaml somewhere other than
 // the proxy root — bd allows it, and gc then sees no proxy.pid sibling and
 // falls through to the ordinary rules.
@@ -105,7 +128,7 @@ func bdOwnedProxyDoltConfig(configPath string) (int, bool) {
 	if configPath == "" {
 		return 0, false
 	}
-	if base := filepath.Base(configPath); base != bdProxyConfigFileName && base != bdProxyRuntimeConfigFileName {
+	if !isBdProxyChildConfigName(filepath.Base(configPath)) {
 		return 0, false
 	}
 	root := filepath.Dir(filepath.Clean(configPath))
