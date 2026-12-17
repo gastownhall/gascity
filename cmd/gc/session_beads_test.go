@@ -7647,6 +7647,42 @@ func TestReapStaleSessionBeads_NeverStartedPendingCreateNotReapedInPendingWindow
 	}
 }
 
+func TestReapStaleSessionBeads_StartedPendingCreateKeepsRowWithinPendingGrace(t *testing.T) {
+	testCity := t.TempDir()
+	store := beads.NewMemStore()
+	sp := runtime.NewFake()
+	created, err := store.Create(beads.Bead{
+		Title:  "worker",
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel},
+		Metadata: map[string]string{
+			"session_name":         "worker-1",
+			"state":                "creating",
+			"pending_create_claim": "true",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	// The row is older than either grace window, but its latest start is
+	// three minutes old: past the claimless grace, within the pending grace.
+	now := created.CreatedAt.Add(10 * time.Minute)
+	startedWoke := now.Add(-3 * time.Minute).UTC().Format(time.RFC3339)
+	if err := store.SetMetadata(created.ID, "last_woke_at", startedWoke); err != nil {
+		t.Fatalf("SetMetadata(last_woke_at): %v", err)
+	}
+
+	var stderr bytes.Buffer
+	reapStaleSessionBeads(testCity, store, testSeatWork(testCity, nil, store, nil), sp, nil, nil, &clock.Fake{Time: now}, &stderr)
+	row, err := store.Get(created.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if row.Status != "open" {
+		t.Fatalf("started pending-create row at age 3m = %q, want open within the 5m grace\nstderr: %s", row.Status, stderr.String())
+	}
+}
+
 // TestReapStaleSessionBeads_StartedPendingCreateReapedPastPendingGrace pins the
 // other half of the gc-5tyf5 fix: a started pending-create bead (one that
 // reached preWakeCommit and recorded last_woke_at) stuck creating with a dead

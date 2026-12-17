@@ -264,8 +264,8 @@ func TestReapStaleSessionBeads_LatchProbesOnceAfterFirstUnknown(t *testing.T) {
 					t.Fatalf("row %s closed on an unanswered confirm", id)
 				}
 			}
-			if !strings.Contains(stderr.String(), "deferring") {
-				t.Fatalf("stderr lacks the deferral line:\n%s", stderr.String())
+			if got := strings.Count(stderr.String(), "deferring the remaining rows this pass"); got != 1 {
+				t.Fatalf("deferral lines across 3 unknown rows = %d, want exactly 1:\n%s", got, stderr.String())
 			}
 		})
 	}
