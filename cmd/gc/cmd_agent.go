@@ -491,7 +491,7 @@ have moved to "gc session" and "gc runtime".`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
 			if len(args) == 0 {
-				fmt.Fprintln(stderr, "gc agent: missing subcommand (add, list, suspend, resume)") //nolint:errcheck // best-effort stderr
+				fmt.Fprintln(stderr, "gc agent: missing subcommand (add, is-foreign, list, suspend, resume)") //nolint:errcheck // best-effort stderr
 			} else {
 				fmt.Fprintf(stderr, "gc agent: unknown subcommand %q\n", args[0]) //nolint:errcheck // best-effort stderr
 			}
@@ -500,6 +500,7 @@ have moved to "gc session" and "gc runtime".`,
 	}
 	cmd.AddCommand(
 		newAgentAddCmd(stdout, stderr),
+		newAgentIsForeignCmd(stdout, stderr),
 		newAgentListCmd(stdout, stderr),
 		newAgentResumeCmd(stdout, stderr),
 		newAgentSuspendCmd(stdout, stderr),
@@ -814,8 +815,10 @@ func newAgentSuspendCmd(stdout, stderr io.Writer) *cobra.Command {
 		Long: `Suspend an agent by setting suspended=true in its durable config.
 
 Suspended agents are skipped by the reconciler — their sessions are not
-started or restarted. Existing sessions continue running but won't be
-replaced if they exit. Use "gc agent resume" to restore.`,
+started or restarted. The reconciler drains a live session unless it
+still holds open assigned work, and while suspended "gc hook --claim"
+claims nothing: it answers with a drain instead. Use "gc agent resume"
+to restore.`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
 			if jsonOutput {
