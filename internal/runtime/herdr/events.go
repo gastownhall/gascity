@@ -37,15 +37,29 @@ import (
 //   - No frame carries a sequence number, so a dropped connection is an
 //     undetectable gap: every (re)connect emits SessionEventResync and the
 //     consumer reconciles from polled state.
-//   - The server replays a backlog of the session's recent events to every
-//     new subscription (observed live: the same pane_closed/agent_detected
-//     frames re-delivered after each resubscribe). Frames carry no ids or
-//     timestamps to filter the replay, so it is passed through; the
-//     interface contract makes events level-triggered hints.
+//   - Frames carry no ids, timestamps or terminal ids, so a frame cannot be
+//     dated or matched to a pane occupant from its own content.
+//
+// Vetted herdr 0.9.5 (commit 2ecf19a92fc3a7fff75b6ce3655ef04f4625ec01): an
+// events.subscribe never delivers a frame generated before the request was
+// accepted (event kinds start at the hub's sequence at request start, and the
+// docs say lifecycle subscriptions "do not replay events retained before that
+// point"), and a pane id is never reissued inside one server lifetime (a server
+// restart does reuse public ids, but it ends the connection and the hub). The
+// opposite held on 0.7.3, which re-delivered a backlog of recent
+// pane_closed/agent_detected frames to every new subscription, so these are
+// properties of the vetted version, not of herdr. Raw status attribution
+// (below) never rests on them alone: a Raw pane's status frame is attributed
+// only after a proof taken after the frame, and a Raw fill is opened only
+// before the subscription that carries it. herdr-provider-design.md records
+// the obligation to re-check both facts before the validated version moves.
 
 // sessionEventChanBuffer sizes the subscriber channel. A variable so unit
 // tests can shrink it to pin the backpressure-coalescing contract.
 var sessionEventChanBuffer = 256
+
+// sessionEventProofTimeout bounds each Raw ownership proof; tests can shrink it.
+var sessionEventProofTimeout = sessionEventOpTimeout
 
 const (
 	// sessionEventMinBackoff..MaxBackoff bound the reconnect backoff after a
@@ -108,7 +122,12 @@ func (p *Provider) SubscribeSessionEvents(ctx context.Context) (<-chan runtime.S
 // backoff. Failures are logged once per streak, not per retry.
 func (p *Provider) runSessionEventStream(ctx context.Context, ch chan runtime.SessionEvent) {
 	defer close(ch)
-	s := &sessionEventStream{c: p.c, ch: ch, boundNames: p.boundSessionNames}
+	s := &sessionEventStream{c: p.c, ch: ch, bound: p.boundSessions}
+	s.prove = func(name, pane string) bool {
+		pctx, cancel := context.WithTimeout(ctx, sessionEventProofTimeout)
+		defer cancel()
+		return p.proveBinding(pctx, name, pane)
+	}
 	backoff := sessionEventMinBackoff
 	for {
 		if ctx.Err() != nil {
@@ -147,10 +166,16 @@ func (p *Provider) runSessionEventStream(ctx context.Context, ch chan runtime.Se
 type sessionEventStream struct {
 	c  *client
 	ch chan runtime.SessionEvent
-	// boundNames lists the exact gc names of bound sessions. herdr's registry
-	// holds only their herdrAgentName forms, so attribution reverse-maps
-	// through it. Nil means no bound sessions.
-	boundNames func() []string
+	// bound reads one snapshot of the bound sessions. herdr's registry holds
+	// only their herdrAgentName forms, so named attribution reverse-maps
+	// through their names, and the Raw candidate stage reads the rest. Nil
+	// means no bound sessions.
+	bound func() []boundSession
+	// prove is the fresh, read-only ownership proof of a Raw candidate: it
+	// reports whether the named session still owns the pane. Each call is
+	// bounded by sessionEventProofTimeout. Nil proves nothing, so no Raw fill
+	// opens.
+	prove func(name, pane string) bool
 
 	// paneNames maps pane id → gc session name. Rebuilt at cycle start and
 	// merge-only within a cycle: entries are never deleted mid-cycle, so a
@@ -162,6 +187,14 @@ type sessionEventStream struct {
 	// resubscribe. Removals are lazy — herdr just never fires for a gone pane
 	// — so only additions cycle the connection.
 	subscribed map[string]bool
+	// fills maps pane id → gc session name for Raw panes herdr lists without a
+	// registry name. A fill is a proven candidate, not an attribution: it lets
+	// a status frame on the pane be proved, and each such frame is attributed
+	// only if a proof taken after the frame still holds. initialListing is the
+	// only writer, before the subscription that carries the pane's filter, so
+	// no frame is delivered for a pane whose fill has not been proved first.
+	// Nil means no fills.
+	fills map[string]string
 	// pendingResync records that events were dropped on a full channel; the
 	// loss is surfaced as a SessionEventResync once the consumer drains.
 	pendingResync bool
@@ -171,28 +204,9 @@ type sessionEventStream struct {
 // filter set, emit the leading resync, then translate frames until the
 // transport fails (err), the filter set must grow (resubscribe), or ctx ends.
 func (s *sessionEventStream) runCycle(ctx context.Context) (resubscribe bool, err error) {
-	agents, err := s.c.sockAgentList(ctx)
+	subs, err := s.initialListing(ctx)
 	if err != nil {
 		return false, err
-	}
-	s.paneNames = make(map[string]string, len(agents))
-	s.subscribed = make(map[string]bool, len(agents))
-	gcNames := s.sessionNamesByRegistry()
-	subs := []subscribeSub{
-		{Type: "pane.created"},
-		{Type: "pane.closed"},
-		{Type: "pane.exited"},
-		{Type: "pane.agent_detected"},
-	}
-	for _, a := range agents {
-		if a.PaneID == "" || a.Name == "" {
-			continue
-		}
-		s.paneNames[a.PaneID] = sessionNameFor(gcNames, a.Name)
-		if !s.subscribed[a.PaneID] {
-			s.subscribed[a.PaneID] = true
-			subs = append(subs, subscribeSub{Type: "pane.agent_status_changed", PaneID: a.PaneID})
-		}
 	}
 
 	// cctx scopes the connection and its reader goroutine to this cycle:
@@ -266,21 +280,11 @@ func (s *sessionEventStream) runCycle(ctx context.Context) (resubscribe bool, er
 		case <-relist.C:
 			relistArmed = false
 			s.tryPendingResync() // piggyback: a drained consumer gets its owed resync even in a quiet stream
-			agents, err := s.c.sockAgentList(ctx)
+			again, err := s.relistDecision(ctx)
 			if err != nil {
 				return false, err
 			}
-			gcNames := s.sessionNamesByRegistry()
-			for _, a := range agents {
-				if a.PaneID == "" || a.Name == "" {
-					continue
-				}
-				s.paneNames[a.PaneID] = sessionNameFor(gcNames, a.Name)
-				if !s.subscribed[a.PaneID] {
-					resubscribe = true
-				}
-			}
-			if resubscribe {
+			if again {
 				return true, nil
 			}
 		case line := <-lines:
@@ -292,13 +296,143 @@ func (s *sessionEventStream) runCycle(ctx context.Context) (resubscribe bool, er
 	}
 }
 
-// sessionNamesByRegistry snapshots the bound sessions' reverse map
-// (registryToSessionNames) for one agent listing.
-func (s *sessionEventStream) sessionNamesByRegistry() map[string]string {
-	if s.boundNames == nil {
-		return nil
+// bindingSnapshot reads the bound sessions once for one agent listing and
+// derives the registry reverse map from the same snapshot, so named and Raw
+// attribution cannot disagree about which sessions are bound.
+func (s *sessionEventStream) bindingSnapshot() (byRegistry map[string]string, bound []boundSession) {
+	if s.bound == nil {
+		return nil, nil
 	}
-	return registryToSessionNames(s.boundNames())
+	bound = s.bound()
+	names := make([]string, 0, len(bound))
+	for _, b := range bound {
+		names = append(names, b.name)
+	}
+	return registryToSessionNames(names), bound
+}
+
+// proveFill runs the bounded ownership proof of one Raw candidate.
+func (s *sessionEventStream) proveFill(f rawFill) bool {
+	return s.prove != nil && s.prove(f.session, f.pane)
+}
+
+// initialListing lists agents for a new cycle, rebuilds the pane maps and
+// returns the subscription filters. It is the only place a Raw fill opens:
+// each candidate is proved before it is written, and all of that happens
+// before the caller dials, so a fill never follows its own subscription.
+func (s *sessionEventStream) initialListing(ctx context.Context) ([]subscribeSub, error) {
+	agents, err := s.c.sockAgentList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.paneNames = make(map[string]string, len(agents))
+	s.subscribed = make(map[string]bool, len(agents))
+	s.fills = make(map[string]string)
+	gcNames, bound := s.bindingSnapshot()
+	subs := []subscribeSub{
+		{Type: "pane.created"},
+		{Type: "pane.closed"},
+		{Type: "pane.exited"},
+		{Type: "pane.agent_detected"},
+	}
+	for _, a := range agents {
+		if a.PaneID == "" || a.Name == "" {
+			continue
+		}
+		s.paneNames[a.PaneID] = sessionNameFor(gcNames, a.Name)
+		if !s.subscribed[a.PaneID] {
+			s.subscribed[a.PaneID] = true
+			subs = append(subs, subscribeSub{Type: "pane.agent_status_changed", PaneID: a.PaneID})
+		}
+	}
+	for _, f := range rawFillCandidates(agents, bound) {
+		if s.proveFill(f) {
+			s.fills[f.pane] = f.session
+			s.subscribed[f.pane] = true
+			subs = append(subs, subscribeSub{Type: "pane.agent_status_changed", PaneID: f.pane})
+		}
+	}
+	return subs, nil
+}
+
+// relistDecision re-lists agents on the relist timer, merges named panes into
+// paneNames, and reports whether the cycle must restart to widen its filters:
+// a named pane not yet subscribed, or a Raw candidate that proves and is not
+// subscribed. It decides only. It never opens a fill, because a fill written
+// here would follow its own subscription; the restarted cycle's
+// initialListing opens it under the fence. A candidate whose proof fails
+// forces nothing.
+func (s *sessionEventStream) relistDecision(ctx context.Context) (bool, error) {
+	agents, err := s.c.sockAgentList(ctx)
+	if err != nil {
+		return false, err
+	}
+	gcNames, bound := s.bindingSnapshot()
+	widen := false
+	for _, a := range agents {
+		if a.PaneID == "" || a.Name == "" {
+			continue
+		}
+		s.paneNames[a.PaneID] = sessionNameFor(gcNames, a.Name)
+		if !s.subscribed[a.PaneID] {
+			widen = true
+		}
+	}
+	if widen {
+		return true, nil
+	}
+	candidates := rawFillCandidates(agents, bound)
+	s.retireStaleFills(candidates)
+	for _, f := range candidates {
+		if !s.subscribed[f.pane] && s.proveFill(f) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// retireStaleFills retires every open fill the fresh candidate stage no longer
+// produces for the same session (the binding was cleared, rebound, contested
+// or named), so a changed binding stops attributing at the next relist. A
+// retired pane also leaves subscribed, which lets the same relist re-prove it
+// should it become a candidate again.
+func (s *sessionEventStream) retireStaleFills(candidates []rawFill) {
+	current := make(map[string]string, len(candidates))
+	for _, f := range candidates {
+		current[f.pane] = f.session
+	}
+	for pane, name := range s.fills {
+		if current[pane] != name {
+			s.retireFill(pane)
+		}
+	}
+}
+
+// attributeFill decides a status frame on a Raw fill. A pane with a named
+// paneNames entry is never a fill. For a fill, one fresh proof runs after the
+// frame was read: if the session still owns the pane the frame is the
+// session's; otherwise it stays unattributed and the fill is retired. Retiring
+// drops the fill and the pane's subscribed mark, so the relist that the true
+// return arms re-proves the pane and a new owner opens through a fresh cycle.
+// The terminal and detection frames of a fill never reach here: they stay
+// unattributed and cost no proof.
+func (s *sessionEventStream) attributeFill(ev *runtime.SessionEvent) (retired bool) {
+	name, ok := s.fills[ev.Ref]
+	if !ok || ev.Session != "" {
+		return false
+	}
+	if s.proveFill(rawFill{pane: ev.Ref, session: name}) {
+		ev.Session = name
+		return false
+	}
+	s.retireFill(ev.Ref)
+	return true
+}
+
+// retireFill drops a fill and the pane's subscribed mark.
+func (s *sessionEventStream) retireFill(pane string) {
+	delete(s.fills, pane)
+	delete(s.subscribed, pane)
 }
 
 // handleFrame translates one wire frame into a SessionEvent. It reports
@@ -350,6 +484,7 @@ func (s *sessionEventStream) handleFrame(line []byte) (relistHint bool) {
 		} else {
 			ev.Kind = runtime.SessionEventAgentStateChanged
 		}
+		relistHint = s.attributeFill(&ev)
 	case "pane_created":
 		// Filter-maintenance hint only (the payload nests the pane object and
 		// carries no agent mapping yet); consumers see the session once its
