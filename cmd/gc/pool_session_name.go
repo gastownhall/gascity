@@ -519,10 +519,12 @@ func (l *deadAssigneeKeepLog) log(id, assignee, why string) bool {
 // including the live re-read in liveWorkAssignmentStillReleasable — the tick
 // snapshot names candidates but never by itself justifies a release — with two
 // exceptions. The first is the deferred-open skip (isDeferredOpenWork), which
-// this site does not share: the seat-close guard counts deferred work as seat
-// work on NativeDoltStore, so skipping a deferred claim here would leave the
-// close guard refusing forever, the deadlock above. The second is the
-// foreign-claim gate, which this site does not consult: every
+// this site does not share: it is a per-tick read saving for the sweep, and
+// this tie-break runs once per confirmed orphan, so it keeps the base behavior
+// and lets the scoped live verification decide. Where a store's Live "open" is
+// raw open (BdStore, and NativeDoltStore since #7809), that verification drops
+// a parked claim anyway, and the seat-work gates count it as parked, not work.
+// The second is the foreign-claim gate, which this site does not consult: every
 // identifier it releases under is read off this city's own orphaned session
 // bead or derived from its roster for that bead, so it already carries the
 // provenance that gate looks for (see the package comment in

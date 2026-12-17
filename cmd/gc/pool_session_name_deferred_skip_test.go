@@ -292,11 +292,10 @@ func TestReleaseOrphanedPoolAssignments_DetachedProbeNotRunForSkippedOrRefusedWo
 }
 
 // TestReleaseConfirmedOrphanSessionWork_DeferredOpenWorkStillGoesThroughTheLiveCheck
-// pins the skip as sweep-only. The orphan-close tie-break (ga-jrnou) must still
-// release a deferred open claim held by the confirmed-dead seat, or the seat-close
-// guard (which counts deferred work as seat work on NativeDoltStore) stays a
-// permanent block. The claim therefore reaches the live verification, and that
-// verification is scoped to the seat's identifier.
+// pins the skip as sweep-only. The orphan-close tie-break (ga-jrnou) does not
+// share the sweep's deferred-open skip: it still sends a deferred open claim
+// held by the confirmed-dead seat through the live verification, scoped to the
+// seat's identifier, and on MemStore that verification releases it.
 func TestReleaseConfirmedOrphanSessionWork_DeferredOpenWorkStillGoesThroughTheLiveCheck(t *testing.T) {
 	cfg := bindingOrphanConfig(t)
 	work := bindingOrphanClaim()
