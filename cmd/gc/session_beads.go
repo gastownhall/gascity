@@ -3249,7 +3249,6 @@ func reapStaleSessionBeads(
 		if !ok {
 			continue
 		}
-		pendingCreate := info.PendingCreateClaim
 		// A never-started row held by its endpoint's capacity breaker, or by a
 		// start-gate deferral, is queued demand, not a phantom; the hold
 		// outlasts the lease windows below (endpointCapacityGuard.HoldsPendingCreate,
@@ -3257,31 +3256,8 @@ func reapStaleSessionBeads(
 		if strings.TrimSpace(info.LastWokeAt) == "" && holdsPendingCreate != nil && holdsPendingCreate(info) {
 			continue
 		}
-		// Never-started pending creates (pending_create_claim=true with no
-		// last_woke_at) have not reached preWakeCommit, so their start may
-		// still be in flight behind a busy pool start queue. Defer entirely to
-		// the reconciler's authoritative never-started lease
-		// (pendingCreateNeverStartedTimeout, 10m) rather than the shorter
-		// stalePendingCreateTimeout: reaping mid-start would close the bead out
-		// from under an active lease and let the reconciler spawn a replacement
-		// that double-binds the same tmux session name. Once that lease
-		// expires the phantom is still reaped (gc-5tyf5), just later.
-		if pendingCreate && strings.TrimSpace(info.LastWokeAt) == "" {
-			if !pendingCreateNeverStartedLeaseExpiredInfo(info, clk) {
-				continue
-			}
-		} else {
-			// Started (reached preWakeCommit) pending creates get the longer
-			// stalePendingCreateTimeout window because the reconciler may still
-			// be retrying their start or rollback; plain creating beads use the
-			// short staleCreatingStateTimeout.
-			grace := staleCreatingStateTimeout
-			if pendingCreate {
-				grace = stalePendingCreateTimeout
-			}
-			if now.Sub(startedAt) < grace {
-				continue
-			}
+		if !staleReapGraceElapsed(info, clk, now, startedAt) {
+			continue
 		}
 		// A live holder of the runtime lease is mid-start: its commit or
 		// rollback settles the row, not the reap (§12.5).
@@ -3299,17 +3275,8 @@ func reapStaleSessionBeads(
 		// A cached IsRunning=false is only a candidate: a fresh bounded read
 		// must find the runtime gone before the release below can stop it or the
 		// close below can run. Running or unanswered holds the row this pass.
-		switch confirm.confirm(cityPath, sp, sn) {
-		case runtimeRunning:
-			continue
-		case runtimeUnknown:
-			if !deferLogged {
-				deferLogged = true
-				fmt.Fprintf(stderr, "session reaper: liveness of %q (bead %s) could not be confirmed; deferring the remaining rows this pass\n", sn, info.ID) //nolint:errcheck
-			}
-			continue
-		}
-		if !releaseRowOwnedRuntimeLeased(cityPath, store, info, sp, stderr, standingRowRuntimeHold(dt, stderr, info.ID, now)) {
+		if !reapRuntimeConfirmedGone(cityPath, sp, confirm, &deferLogged, info, stderr) ||
+			!releaseRowOwnedRuntimeLeased(cityPath, store, info, sp, stderr, standingRowRuntimeHold(dt, stderr, info.ID, now)) {
 			continue
 		}
 		if closeSeat(store, sw, info, closeWhy{reason: "stale-session", gate: closeReleasing}, now.UTC(), stderr) {
@@ -3318,6 +3285,53 @@ func reapStaleSessionBeads(
 		}
 	}
 	return reaped
+}
+
+// staleReapGraceElapsed reports whether a creating row has outlived the grace
+// that protects its start, measured from startedAt.
+//
+// Never-started pending creates (pending_create_claim=true with no
+// last_woke_at) have not reached preWakeCommit, so their start may still be in
+// flight behind a busy pool start queue. They defer entirely to the
+// reconciler's authoritative never-started lease
+// (pendingCreateNeverStartedTimeout, 10m) rather than the shorter
+// stalePendingCreateTimeout: reaping mid-start would close the bead out from
+// under an active lease and let the reconciler spawn a replacement that
+// double-binds the same tmux session name. Once that lease expires the phantom
+// is still reaped (gc-5tyf5), just later.
+//
+// Started (reached preWakeCommit) pending creates get the longer
+// stalePendingCreateTimeout window because the reconciler may still be
+// retrying their start or rollback; plain creating beads use the short
+// staleCreatingStateTimeout.
+func staleReapGraceElapsed(info session.Info, clk clock.Clock, now, startedAt time.Time) bool {
+	if info.PendingCreateClaim && strings.TrimSpace(info.LastWokeAt) == "" {
+		return pendingCreateNeverStartedLeaseExpiredInfo(info, clk)
+	}
+	grace := staleCreatingStateTimeout
+	if info.PendingCreateClaim {
+		grace = stalePendingCreateTimeout
+	}
+	return now.Sub(startedAt) >= grace
+}
+
+// reapRuntimeConfirmedGone reports whether a fresh bounded read found the
+// runtime of info's session gone, the only reading that lets the reaper release
+// and close the row. A running runtime holds the row silently; an unanswered
+// read holds it too and logs once per pass through deferLogged, since the
+// latch in confirm answers every later row unknown without a probe.
+func reapRuntimeConfirmedGone(cityPath string, sp runtime.Provider, confirm *runtimeConfirm, deferLogged *bool, info session.Info, stderr io.Writer) bool {
+	sn := info.SessionNameMetadata
+	switch confirm.confirm(cityPath, sp, sn) {
+	case runtimeStopped:
+		return true
+	case runtimeUnknown:
+		if !*deferLogged {
+			*deferLogged = true
+			fmt.Fprintf(stderr, "session reaper: liveness of %q (bead %s) could not be confirmed; deferring the remaining rows this pass\n", sn, info.ID) //nolint:errcheck
+		}
+	}
+	return false
 }
 
 // reapableStateForPreBoot reports whether a session is in a state the pre-boot
