@@ -21,13 +21,18 @@ import (
 // keeps a new launch site from silently skipping the fuse.
 //
 // The scan is deliberately syntactic. A function counts as a bd launch when it
-// calls exec.Command or exec.CommandContext and mentions bd by the string
-// literal "bd" or by an identifier that spells bd as a word (bdPath, execBd,
-// customTypesBDCommand, BD_BIN). It must then call GuardBdLaunch somewhere in
-// its body. The scan cannot see that the call precedes the launch or that the
-// stamped env reaches it: the per-seam behavior tests own that. Launches whose
-// binary arrives under an unrelated name are covered by the required-sites
-// census below, not by the heuristic.
+// starts a subprocess and mentions bd by the string literal "bd" or by an
+// identifier that spells bd as a word (bdPath, execBd, customTypesBDCommand,
+// BD_BIN). It must then call GuardBdLaunch somewhere in its body. A subprocess
+// start is a call to exec.Command or exec.CommandContext, or to a name the
+// package binds to one at package level (var run = exec.CommandContext). A
+// function is a func declaration or a package-level var holding a func
+// literal (var run = func(...) { ... }), which is how the test seams are
+// written. The scan cannot see that the guard call precedes the launch or that
+// the stamped env reaches it: the per-seam behavior tests own that. Launches
+// whose binary arrives under an unrelated name (a bare bin, name or path
+// parameter) are covered by the required-sites census below, not by the
+// heuristic.
 
 // bdWord matches an identifier that spells bd as a word: a bd prefix, or
 // Bd/BD inside a camel-case name, followed by an uppercase letter, an
@@ -41,56 +46,134 @@ type bdLaunchFunc struct {
 	Guarded bool   // calls GuardBdLaunch
 }
 
-// scanLaunchFuncs returns the functions of file that call exec.Command or
-// exec.CommandContext.
-func scanLaunchFuncs(file *ast.File) []bdLaunchFunc {
-	var out []bdLaunchFunc
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil {
-			continue
-		}
-		var f bdLaunchFunc
-		f.Name = fn.Name.Name
-		if fn.Recv != nil && len(fn.Recv.List) == 1 {
-			t := fn.Recv.List[0].Type
-			if star, ok := t.(*ast.StarExpr); ok {
-				t = star.X
+// isExecStart reports whether call starts a subprocess: exec.Command,
+// exec.CommandContext, or a package-level name bound to one of them.
+func isExecStart(call *ast.CallExpr, aliases map[string]bool) bool {
+	switch fun := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		pkg, ok := fun.X.(*ast.Ident)
+		return ok && pkg.Name == "exec" && (fun.Sel.Name == "Command" || fun.Sel.Name == "CommandContext")
+	case *ast.Ident:
+		return aliases[fun.Name]
+	}
+	return false
+}
+
+// execStartExpr reports whether e is the exec.Command or exec.CommandContext
+// function value itself, not a call of it.
+func execStartExpr(e ast.Expr) bool {
+	sel, ok := e.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	return ok && pkg.Name == "exec" && (sel.Sel.Name == "Command" || sel.Sel.Name == "CommandContext")
+}
+
+// collectLaunchAliases returns the package-level names that files bind to
+// exec.Command or exec.CommandContext (var run = exec.CommandContext).
+func collectLaunchAliases(files ...*ast.File) map[string]bool {
+	out := map[string]bool{}
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.VAR {
+				continue
 			}
-			if id, ok := t.(*ast.Ident); ok {
-				f.Name = id.Name + "." + f.Name
+			for _, spec := range gen.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, v := range vs.Values {
+					if i < len(vs.Names) && execStartExpr(v) {
+						out[vs.Names[i].Name] = true
+					}
+				}
 			}
 		}
-		launches := false
-		ast.Inspect(fn, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.BasicLit:
-				if x.Kind == token.STRING && (x.Value == `"bd"` || x.Value == "`bd`") {
-					f.BdIsh = true
+	}
+	return out
+}
+
+// scanNode inspects one function body and reports what it does.
+func scanNode(name string, root ast.Node, aliases map[string]bool) (bdLaunchFunc, bool) {
+	f := bdLaunchFunc{Name: name}
+	launches := false
+	ast.Inspect(root, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.BasicLit:
+			if x.Kind == token.STRING && (x.Value == `"bd"` || x.Value == "`bd`") {
+				f.BdIsh = true
+			}
+		case *ast.Ident:
+			if bdWord.MatchString(x.Name) {
+				f.BdIsh = true
+			}
+		case *ast.CallExpr:
+			if isExecStart(x, aliases) {
+				launches = true
+			}
+			switch fun := x.Fun.(type) {
+			case *ast.SelectorExpr:
+				if fun.Sel.Name == "GuardBdLaunch" {
+					f.Guarded = true
 				}
 			case *ast.Ident:
-				if bdWord.MatchString(x.Name) {
-					f.BdIsh = true
+				if fun.Name == "GuardBdLaunch" {
+					f.Guarded = true
 				}
-			case *ast.CallExpr:
-				switch fun := x.Fun.(type) {
-				case *ast.SelectorExpr:
-					if pkg, ok := fun.X.(*ast.Ident); ok && pkg.Name == "exec" && (fun.Sel.Name == "Command" || fun.Sel.Name == "CommandContext") {
-						launches = true
+			}
+		}
+		return true
+	})
+	return f, launches
+}
+
+// scanLaunchFuncs returns the functions of file that start a subprocess:
+// func declarations and package-level vars holding a func literal. aliases
+// holds the package's names bound to exec.Command or exec.CommandContext
+// (collectLaunchAliases).
+func scanLaunchFuncs(file *ast.File, aliases map[string]bool) []bdLaunchFunc {
+	var out []bdLaunchFunc
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Body == nil {
+				continue
+			}
+			name := d.Name.Name
+			if d.Recv != nil && len(d.Recv.List) == 1 {
+				t := d.Recv.List[0].Type
+				if star, ok := t.(*ast.StarExpr); ok {
+					t = star.X
+				}
+				if id, ok := t.(*ast.Ident); ok {
+					name = id.Name + "." + name
+				}
+			}
+			if f, launches := scanNode(name, d, aliases); launches {
+				out = append(out, f)
+			}
+		case *ast.GenDecl:
+			if d.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, v := range vs.Values {
+					lit, ok := v.(*ast.FuncLit)
+					if !ok || i >= len(vs.Names) {
+						continue
 					}
-					if fun.Sel.Name == "GuardBdLaunch" {
-						f.Guarded = true
-					}
-				case *ast.Ident:
-					if fun.Name == "GuardBdLaunch" {
-						f.Guarded = true
+					if f, launches := scanNode(vs.Names[i].Name, lit, aliases); launches {
+						out = append(out, f)
 					}
 				}
 			}
-			return true
-		})
-		if launches {
-			out = append(out, f)
 		}
 	}
 	return out
@@ -113,8 +196,13 @@ var bdLaunchExemptions = map[string]bdLaunchExemption{}
 var requiredBdLaunchSites = []string{
 	"cmd/gc/bd_inventory_trust.go:bdGuardRead",
 	"cmd/gc/bd_inventory_trust.go:bdHelpRunnerFor",
+	"cmd/gc/bd_schema_gap.go:bdVersionLine",
+	"cmd/gc/cmd_agent_script.go:runAgentScriptCommandInStore",
 	"cmd/gc/cmd_bd.go:doBd",
 	"cmd/gc/cmd_bd_show_watch.go:bdWatchRunner.run",
+	"cmd/gc/init_provider_readiness.go:runVersionProbe",
+	"cmd/gc/provider_owned_native_windows.go:nativeBdProvider.ensureProjectIdentity",
+	"cmd/gc/provider_owned_native_windows.go:nativeBdProvider.runBd",
 	"internal/api/dashboardbff/exec.go:execRunner.run",
 	"internal/beads/bdstore.go:execCommandRunner",
 	"internal/beads/bdstore.go:execPurge",
@@ -169,17 +257,34 @@ func bdLaunchViolations(found map[string][]bdLaunchFunc, now time.Time) []string
 	return out
 }
 
-// scanSource scans in-memory source. The fixtures write CMD( for the
-// exec package's Command call so that no literal subprocess launch of bd
-// appears in this file: internal/beads/bdboundary greps test files for one.
+// scanSources scans in-memory sources as one package, the way the walk below
+// scans a directory, and returns the launch functions of all of them. The
+// fixtures write CMD( for the exec package's Command call so that no literal
+// subprocess launch of bd appears in this file: internal/beads/bdboundary
+// greps test files for one.
+func scanSources(t *testing.T, srcs ...string) []bdLaunchFunc {
+	t.Helper()
+	var files []*ast.File
+	for _, src := range srcs {
+		src = strings.ReplaceAll(src, "CMD(", "exec.Command(")
+		file, err := parser.ParseFile(token.NewFileSet(), "x.go", src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, file)
+	}
+	aliases := collectLaunchAliases(files...)
+	var out []bdLaunchFunc
+	for _, file := range files {
+		out = append(out, scanLaunchFuncs(file, aliases)...)
+	}
+	return out
+}
+
+// scanSource scans one in-memory source file.
 func scanSource(t *testing.T, src string) []bdLaunchFunc {
 	t.Helper()
-	src = strings.ReplaceAll(src, "CMD(", "exec.Command(")
-	file, err := parser.ParseFile(token.NewFileSet(), "x.go", src, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return scanLaunchFuncs(file)
+	return scanSources(t, src)
 }
 
 // TestBdLaunchSitesUseDepthGuard fails when a Go function launches a bd binary
@@ -187,6 +292,7 @@ func scanSource(t *testing.T, src string) []bdLaunchFunc {
 func TestBdLaunchSitesUseDepthGuard(t *testing.T) {
 	root := repoRoot(t)
 	found := map[string][]bdLaunchFunc{}
+	parsed := map[string]*ast.File{} // "rel/path.go" -> syntax
 	scanned := 0
 	for _, top := range []string{"cmd", "internal"} {
 		err := filepath.WalkDir(filepath.Join(root, top), func(path string, d fs.DirEntry, err error) error {
@@ -208,13 +314,21 @@ func TestBdLaunchSitesUseDepthGuard(t *testing.T) {
 			}
 			scanned++
 			rel, _ := filepath.Rel(root, path)
-			if funcs := scanLaunchFuncs(file); len(funcs) > 0 {
-				found[filepath.ToSlash(rel)] = funcs
-			}
+			parsed[filepath.ToSlash(rel)] = file
 			return nil
 		})
 		if err != nil {
 			t.Fatalf("walk %s: %v", top, err)
+		}
+	}
+	// A launch alias is package-wide: bind it in one file, call it in another.
+	byDir := map[string][]*ast.File{}
+	for rel, file := range parsed {
+		byDir[filepath.Dir(rel)] = append(byDir[filepath.Dir(rel)], file)
+	}
+	for rel, file := range parsed {
+		if funcs := scanLaunchFuncs(file, collectLaunchAliases(byDir[filepath.Dir(rel)]...)); len(funcs) > 0 {
+			found[rel] = funcs
 		}
 	}
 	// An empty or broken walk must not pass as "nothing launches bd".
@@ -270,6 +384,36 @@ type R struct{}
 func (r *R) run() { CMD("bd") }`)
 		if len(funcs) != 1 || funcs[0].Name != "R.run" {
 			t.Fatalf("got %+v, want one func named R.run", funcs)
+		}
+	})
+	t.Run("a package-level var holding a func literal is a function", func(t *testing.T) {
+		funcs := scanSource(t, `package p
+import "os/exec"
+var runBD = func(bin string) error { return CMD(bin, "bd").Run() }`)
+		if len(funcs) != 1 || funcs[0].Name != "runBD" || !funcs[0].BdIsh || funcs[0].Guarded {
+			t.Fatalf("got %+v, want one unguarded bd-ish func named runBD", funcs)
+		}
+	})
+	t.Run("a guarded package-level func literal is guarded", func(t *testing.T) {
+		funcs := scanSource(t, `package p
+import ("os/exec"; "x/beads")
+var runBD = func(bdPath string) error { env, _ := beads.GuardBdLaunch(bdPath, nil); c := CMD(bdPath); c.Env = env; return c.Run() }`)
+		if len(funcs) != 1 || !funcs[0].Guarded {
+			t.Fatalf("got %+v, want one guarded func", funcs)
+		}
+	})
+	t.Run("a launch through an alias bound in another file counts", func(t *testing.T) {
+		funcs := scanSources(t, `package p
+import "os/exec"
+var versionCommand = exec.CommandContext`, `package p
+func bdVersionLine(bdPath string) { versionCommand(nil, bdPath, "version").Output() }`)
+		if len(funcs) != 1 || funcs[0].Name != "bdVersionLine" || !funcs[0].BdIsh || funcs[0].Guarded {
+			t.Fatalf("got %+v, want one unguarded bd-ish func named bdVersionLine", funcs)
+		}
+	})
+	t.Run("an alias is not a launch until a function calls it", func(t *testing.T) {
+		if funcs := scanSource(t, "package p\nimport \"os/exec\"\nvar versionCommand = exec.CommandContext\nvar bdName = \"bd\""); len(funcs) != 0 {
+			t.Fatalf("got %+v, want none", funcs)
 		}
 	})
 	t.Run("a function that launches nothing is not listed", func(t *testing.T) {

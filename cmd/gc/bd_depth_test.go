@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -217,4 +218,113 @@ func TestBdGuardReadStampsAndRefuses(t *testing.T) {
 			t.Fatalf("bd ran at the bound: %q", got)
 		}
 	})
+}
+
+// writeVersionDepthStub writes a bd whose `version` answers with the depth it
+// was launched at, so the version probes can be checked for the stamp.
+func writeVersionDepthStub(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, "bd")
+	script := "#!/bin/sh\n" +
+		"case \"$1\" in version) echo \"bd version 1.4.0 depth=$GC_BD_DEPTH\"; exit 0 ;; esac\n" +
+		"printf '%s depth=%s\\n' \"$*\" \"$GC_BD_DEPTH\" >> \"$BD_DEPTH_LOG\"\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// The agent-script bd actions (bd_claim, bd_update) run bd through
+// runAgentScriptCommandInStore by the bare name "bd".
+func TestAgentScriptBdActionStampsAndRefuses(t *testing.T) {
+	setup := func(t *testing.T) (log string) {
+		t.Helper()
+		dir := t.TempDir()
+		writeVersionDepthStub(t, dir)
+		log = filepath.Join(t.TempDir(), "depth.log")
+		t.Setenv("BD_DEPTH_LOG", log)
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		return log
+	}
+	for _, withEnv := range []bool{false, true} {
+		name := "inherited env"
+		if withEnv {
+			name = "explicit store env"
+		}
+		t.Run(name, func(t *testing.T) {
+			run := func(t *testing.T, stderr *bytes.Buffer) error {
+				t.Helper()
+				var env []string
+				if withEnv {
+					env = os.Environ()
+				}
+				return runAgentScriptCommandInStore(io.Discard, stderr, "", env, "bd", "update", "demo-abc")
+			}
+			t.Run("stamps", func(t *testing.T) {
+				log := setup(t)
+				t.Setenv("GC_BD_DEPTH", "3")
+				var stderr bytes.Buffer
+				if err := run(t, &stderr); err != nil {
+					t.Fatalf("bd action at depth 3: %v; stderr=%q", err, stderr.String())
+				}
+				got := readDepthLog(t, log)
+				if len(got) != 1 || got[0] != "update demo-abc depth=4" {
+					t.Fatalf("bd calls = %q, want one `update demo-abc` at depth=4", got)
+				}
+			})
+			t.Run("refuses", func(t *testing.T) {
+				log := setup(t)
+				t.Setenv("GC_BD_DEPTH", "16")
+				var stderr bytes.Buffer
+				err := run(t, &stderr)
+				if err == nil || !strings.Contains(err.Error(), "GC_BD_DEPTH") {
+					t.Fatalf("bd action at depth 16 error = %v, want a refusal naming GC_BD_DEPTH", err)
+				}
+				if got := readDepthLog(t, log); len(got) != 0 {
+					t.Fatalf("bd ran at the bound: %q", got)
+				}
+			})
+		})
+	}
+	t.Run("a non-bd command is not stamped", func(t *testing.T) {
+		t.Setenv("GC_BD_DEPTH", "16")
+		if err := runAgentScriptCommandInStore(io.Discard, io.Discard, "", nil, "true"); err != nil {
+			t.Fatalf("a non-bd command at depth 16: %v, want it to run", err)
+		}
+	})
+}
+
+// `bd version` probes (the init and start dependency checks, the schema-gap
+// notice) are bd launches too: each stamps the depth and refuses at the bound.
+func TestBdVersionProbesStampAndRefuse(t *testing.T) {
+	probes := map[string]func(bd string) (string, error){
+		"runVersionProbe": func(bd string) (string, error) { return runVersionProbe(bd) },
+		"bdVersionLine": func(bd string) (string, error) {
+			line := bdVersionLine(bd)
+			if line == "" {
+				return "", errors.New("bdVersionLine returned no version line")
+			}
+			return line, nil
+		},
+	}
+	for name, probe := range probes {
+		t.Run(name, func(t *testing.T) {
+			t.Run("stamps", func(t *testing.T) {
+				bd := writeVersionDepthStub(t, t.TempDir())
+				t.Setenv("GC_BD_DEPTH", "3")
+				line, err := probe(bd)
+				if err != nil || !strings.HasSuffix(line, "depth=4") {
+					t.Fatalf("probe at depth 3 = %q, %v; want a line ending depth=4", line, err)
+				}
+			})
+			t.Run("refuses", func(t *testing.T) {
+				bd := writeVersionDepthStub(t, t.TempDir())
+				t.Setenv("GC_BD_DEPTH", "16")
+				line, err := probe(bd)
+				if err == nil {
+					t.Fatalf("probe at depth 16 = %q, want a refusal (bd must not run)", line)
+				}
+			})
+		})
+	}
 }
