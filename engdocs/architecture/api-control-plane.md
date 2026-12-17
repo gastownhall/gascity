@@ -111,10 +111,14 @@ types; the spec drives everything downstream.
 Per-city routes are available only after the supervisor resolver
 returns a running `State` for that city. During supervisor startup a
 city may appear in `GET /v0/cities` with `running=false` and a startup
-status such as `starting_agents`; `/v0/city/{cityName}/...` requests in
-that window return `404` with the typed not-found problem detail. The
-city list and lifecycle events are the readiness boundary for clients
-that need to issue per-city requests.
+status such as `starting_agents`. `cityUnavailableError`
+(`city_scope.go`) answers per-city requests in that window: a city the
+supervisor knows is starting gets `503` with `Retry-After: 5` and a
+`city_starting:` detail (`IsCityStartingDetail`); an unknown, stopped or
+`init_failed` city gets `404` with the typed `city-not-found` problem.
+The typed routes, the SSE routes and the `/svc/*` proxy all follow this
+split. The city list and lifecycle events are the readiness boundary for
+clients that need to issue per-city requests.
 
 ### The generated Go client
 

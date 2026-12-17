@@ -36,6 +36,7 @@ import (
 	"github.com/gastownhall/gascity/internal/sessionlog"
 	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/testutil"
+	"github.com/gastownhall/gascity/internal/worker"
 )
 
 type failingMetadataBatchStore struct {
@@ -815,13 +816,17 @@ func TestReconcileSessionBeads_StartsIndependentWaveInParallelBeforeDependentWav
 	}
 	sp.release("worker")
 
-	select {
-	case woken := <-done:
-		if woken != 3 {
-			t.Fatalf("woken = %d, want 3", woken)
+	var woken int
+	awaitCond(t, func() bool {
+		select {
+		case woken = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("reconcile did not finish")
+	}, "reconcile finishing")
+	if woken != 3 {
+		t.Fatalf("woken = %d, want 3", woken)
 	}
 
 	if sp.maxInFlight != 2 {
@@ -2953,11 +2958,7 @@ func TestCityRuntimeShutdownWaitsForTrackedAsyncStartsBeforeStopSnapshot(t *test
 	}
 
 	sp.release("worker")
-	select {
-	case <-shutdownDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("shutdown did not finish after the async start completed")
-	}
+	awaitClose(t, shutdownDone, "shutdown finishing after the async start completed")
 	select {
 	case <-sp.listCalled:
 	default:
@@ -3363,11 +3364,7 @@ func TestExecutePlannedStartsTraced_AsyncRequestsFollowUpAfterCommit(t *testing.
 	}
 
 	sp.release("worker")
-	select {
-	case <-followUp:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for async completion follow-up")
-	}
+	awaitClose(t, followUp, "async completion follow-up arriving")
 }
 
 func TestAllDependenciesAliveForTemplate_TreatsPendingCreateDependencyAsNotAlive(t *testing.T) {
@@ -4551,6 +4548,131 @@ func TestCommitAsyncStartResult_IgnoresCommandChangedDuringStartup(t *testing.T)
 	}
 	if got := updated.Metadata["command"]; got != "CUSTOM_VERSION=v2 report" {
 		t.Fatalf("command = %q, want current config preserved", got)
+	}
+}
+
+func TestCommitAsyncStartResult_UnansweredLivenessRestoresPriorIdentityAfterRefreshDrift(t *testing.T) {
+	store := beads.NewMemStore()
+	if err := beads.StampOpenedStore(store, "MemStore", gate.Auto, false, nil, nil); err != nil {
+		t.Fatalf("enabling conditional writes for async T1 restore: %v", err)
+	}
+	f := newLeaseStartFixture(t, store)
+	lease, release, err := tryRuntimeLease(store, f.city, "worker", f.cand.info.ID, sessionpkg.RuntimeLeaseTTL(0))
+	if err != nil {
+		t.Fatalf("taking runtime lease: %v", err)
+	}
+	defer release()
+	if err := store.SetMetadata(f.cand.info.ID, "command", "worker"); err != nil {
+		t.Fatal(err)
+	}
+	clk := &clock.Fake{Time: time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)}
+	before, persisted, err := sessionFrontDoor(store).GetPersistedResponse(f.cand.info.ID)
+	if err != nil {
+		t.Fatalf("loading pre-wake session: %v", err)
+	}
+	_, _, fold, err := preWakeCommit(before, sessionFrontDoor(store), clk)
+	if err != nil {
+		t.Fatalf("pre-waking session: %v", err)
+	}
+	attempted := before.ApplyPatch(fold)
+	undo := newPreWakeUndo(before, persisted.Metadata, fold)
+	undo.token = attempted.InstanceToken
+	if err := store.SetMetadata(f.cand.info.ID, "command", "worker-updated"); err != nil {
+		t.Fatal(err)
+	}
+	result := startResult{
+		prepared: preparedStart{
+			candidate:                 startCandidate{info: attempted, tp: f.cand.tp, lease: lease},
+			preWakeUndo:               undo,
+			preWakeLivenessUnanswered: true,
+		},
+		outcome:                             TraceOutcomeDeferred,
+		started:                             clk.Now(),
+		finished:                            clk.Now(),
+		restorePreWakeIdentity:              true,
+		restorePreWakeIdentityRequiresFence: true,
+		startBoundaryLivenessUnanswered:     true,
+		storeOnly:                           true,
+	}
+	sp := runtime.NewFake()
+
+	if commitAsyncStartResultWithContext(context.Background(), result, sp, store, clk, events.Discard, 0, ioDiscard{}, ioDiscard{}, nil) {
+		t.Fatal("unanswered-liveness result should not commit after command drift")
+	}
+	got := mustGetBead(t, store, f.cand.info.ID).Metadata
+	if got["generation"] != before.Generation || got["instance_token"] != before.InstanceToken || got["continuation_epoch"] != before.ContinuationEpoch {
+		t.Fatalf("async settle kept the attempted identity: %v, want prior fence (%q, %q, %q)", got, before.Generation, before.InstanceToken, before.ContinuationEpoch)
+	}
+	if got["last_woke_at"] != "" {
+		t.Fatalf("last_woke_at = %q, want the unanswered attempt's lease cleared", got["last_woke_at"])
+	}
+	if got["command"] != "worker-updated" {
+		t.Fatalf("command = %q, want the concurrent command update preserved", got["command"])
+	}
+	if calls := sp.SnapshotCalls(); len(calls) != 0 {
+		t.Fatalf("async settle touched the provider for an unanswered result: %#v", calls)
+	}
+}
+
+func TestCommitStartResult_IdentityRestoreRefusesMovedLease(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	enableConditionalWritesForStartTest(t, env)
+	candidate, bead, _ := identityPlannerCandidate(t, env, "active")
+	lease, release, err := tryRuntimeLease(env.store, env.city, candidate.name(), bead.ID, startRuntimeLeaseTTL(time.Minute, 0))
+	if err != nil {
+		t.Fatalf("taking runtime lease: %v", err)
+	}
+	defer release()
+
+	sessFront := sessionFrontDoor(env.store)
+	before, persisted, err := sessFront.GetPersistedResponse(bead.ID)
+	if err != nil {
+		t.Fatalf("loading pre-wake session: %v", err)
+	}
+	_, fold, err := preWakeCommitUnder(before, sessFront, env.clk, lease)
+	if err != nil {
+		t.Fatalf("pre-waking session under lease: %v", err)
+	}
+	attempted := before.ApplyPatch(fold)
+	undo := newPreWakeUndo(before, persisted.Metadata, fold)
+	undo.token = attempted.InstanceToken
+	candidate.info = attempted
+	candidate.lease = lease
+
+	if err := sessFront.ApplyPatch(bead.ID, sessionpkg.MetadataPatch{
+		sessionpkg.RuntimeLeaseHolderKey: "successor/1/nonce",
+		sessionpkg.RuntimeLeaseEpochKey:  "999",
+	}); err != nil {
+		t.Fatalf("moving runtime lease record: %v", err)
+	}
+	beforeRefusal := mustGetBead(t, env.store, bead.ID).Metadata
+	sp := runtime.NewFake()
+	result := startResult{
+		prepared: preparedStart{
+			candidate:                 candidate,
+			preWakeUndo:               undo,
+			preWakeLivenessUnanswered: true,
+		},
+		outcome:                             TraceOutcomeDeferred,
+		started:                             env.clk.Now(),
+		finished:                            env.clk.Now(),
+		restorePreWakeIdentity:              true,
+		restorePreWakeIdentityRequiresFence: true,
+		storeOnly:                           true,
+		provider:                            sp,
+	}
+	if verdict := commitStartResultTraced(result, sessFront, env.clk, events.Discard, 0, io.Discard, io.Discard, nil); verdict != startCommitFailed {
+		t.Fatalf("commit verdict = %v, want failed store-only deferral", verdict)
+	}
+	after := mustGetBead(t, env.store, bead.ID).Metadata
+	if !reflect.DeepEqual(after, beforeRefusal) {
+		t.Fatalf("moved-lease restore changed the successor's row:\nbefore: %#v\nafter:  %#v", beforeRefusal, after)
+	}
+	if after[sessionpkg.RuntimeLeaseHolderKey] != "successor/1/nonce" || after[sessionpkg.RuntimeLeaseEpochKey] != "999" {
+		t.Fatalf("runtime lease after refused restore = (%q, %q), want successor record", after[sessionpkg.RuntimeLeaseHolderKey], after[sessionpkg.RuntimeLeaseEpochKey])
+	}
+	if calls := sp.SnapshotCalls(); len(calls) != 0 {
+		t.Fatalf("moved-lease store-only restore touched provider: %#v", calls)
 	}
 }
 
@@ -5868,13 +5990,17 @@ func TestStopSessionsBounded_StopsDependentsBeforeDependencies(t *testing.T) {
 	}
 	sp.release("db")
 
-	select {
-	case stopped := <-done:
-		if stopped != 4 {
-			t.Fatalf("stopped = %d, want 4", stopped)
+	var stopped int
+	awaitCond(t, func() bool {
+		select {
+		case stopped = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("stopSessionsBounded did not finish")
+	}, "stopSessionsBounded finishing")
+	if stopped != 4 {
+		t.Fatalf("stopped = %d, want 4", stopped)
 	}
 }
 
@@ -5937,13 +6063,17 @@ func TestStopSessionsBounded_UsesSessionBeadTemplateForCustomSessionNames(t *tes
 	}
 	sp.release("custom-db")
 
-	select {
-	case stopped := <-done:
-		if stopped != 2 {
-			t.Fatalf("stopped = %d, want 2", stopped)
+	var stopped int
+	awaitCond(t, func() bool {
+		select {
+		case stopped = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("stopSessionsBounded did not finish")
+	}, "stopSessionsBounded finishing")
+	if stopped != 2 {
+		t.Fatalf("stopped = %d, want 2", stopped)
 	}
 }
 
@@ -6007,13 +6137,17 @@ func TestStopSessionsBounded_UsesLegacyAgentLabelTemplateForOrdering(t *testing.
 	}
 	sp.release("custom-db")
 
-	select {
-	case stopped := <-done:
-		if stopped != 2 {
-			t.Fatalf("stopped = %d, want 2", stopped)
+	var stopped int
+	awaitCond(t, func() bool {
+		select {
+		case stopped = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("stopSessionsBounded did not finish")
+	}, "stopSessionsBounded finishing")
+	if stopped != 2 {
+		t.Fatalf("stopped = %d, want 2", stopped)
 	}
 }
 
@@ -6041,13 +6175,17 @@ func TestInterruptSessionsBounded_BroadcastsAllTargets(t *testing.T) {
 		sp.releaseInterrupt(name)
 	}
 
-	select {
-	case interrupted := <-done:
-		if interrupted != 4 {
-			t.Fatalf("interrupted = %d, want 4", interrupted)
+	var interrupted int
+	awaitCond(t, func() bool {
+		select {
+		case interrupted = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("interruptSessionsBounded did not finish")
+	}, "interruptSessionsBounded finishing")
+	if interrupted != 4 {
+		t.Fatalf("interrupted = %d, want 4", interrupted)
 	}
 }
 
@@ -6334,13 +6472,17 @@ func TestStopTargetsBounded_FallsBackToSerialWhenTemplateUnresolved(t *testing.T
 	}
 	sp.release("custom")
 
-	select {
-	case stopped := <-done:
-		if stopped != 3 {
-			t.Fatalf("stopped = %d, want 3", stopped)
+	var stopped int
+	awaitCond(t, func() bool {
+		select {
+		case stopped = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("stopTargetsBounded did not finish")
+	}, "stopTargetsBounded finishing")
+	if stopped != 3 {
+		t.Fatalf("stopped = %d, want 3", stopped)
 	}
 
 	if !strings.Contains(stderr.String(), "falling back to serial stop order") {
@@ -6402,13 +6544,17 @@ func TestStopTargetsBounded_AllUnresolvedFallsBackToSerial(t *testing.T) {
 	}
 	sp.release("orphan-d")
 
-	select {
-	case stopped := <-done:
-		if stopped != 4 {
-			t.Fatalf("stopped = %d, want 4", stopped)
+	var stopped int
+	awaitCond(t, func() bool {
+		select {
+		case stopped = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("stopTargetsBounded did not finish")
+	}, "stopTargetsBounded finishing")
+	if stopped != 4 {
+		t.Fatalf("stopped = %d, want 4", stopped)
 	}
 
 	if sp.maxInFlight != 1 {
@@ -6658,13 +6804,17 @@ func TestInterruptTargetsBounded_BroadcastsAllTargetsConcurrently(t *testing.T) 
 		sp.releaseInterrupt(name)
 	}
 
-	select {
-	case sent := <-done:
-		if sent != len(targets) {
-			t.Fatalf("sent = %d, want %d", sent, len(targets))
+	var sent int
+	awaitCond(t, func() bool {
+		select {
+		case sent = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("interruptTargetsBounded did not finish")
+	}, "interruptTargetsBounded finishing")
+	if sent != len(targets) {
+		t.Fatalf("sent = %d, want %d", sent, len(targets))
 	}
 }
 
@@ -6693,13 +6843,17 @@ func TestInterruptTargetsBounded_RespectsInterruptCap(t *testing.T) {
 	second := sp.waitForInterrupts(t, 1)
 	sp.releaseInterrupt(second[0])
 
-	select {
-	case sent := <-done:
-		if sent != len(targets) {
-			t.Fatalf("sent = %d, want %d", sent, len(targets))
+	var sent int
+	awaitCond(t, func() bool {
+		select {
+		case sent = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("interruptTargetsBounded did not finish")
+	}, "interruptTargetsBounded finishing")
+	if sent != len(targets) {
+		t.Fatalf("sent = %d, want %d", sent, len(targets))
 	}
 }
 
@@ -7396,6 +7550,196 @@ func TestExecutePreparedStartWave_StaleSessionKeyDetectedWhenPaneSurvives(t *tes
 	}
 }
 
+// startCtxDieProvider starts the session, kills it at once unless keepAlive is
+// set, and hands the test the context Start ran under. With overrun set, Start
+// returns only after that context has ended, as a provider that ignores its
+// start deadline does.
+type startCtxDieProvider struct {
+	*runtime.Fake
+	keepAlive bool
+	overrun   bool
+	startCtx  chan context.Context
+}
+
+func (p *startCtxDieProvider) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	if err := p.Fake.Start(ctx, name, cfg); err != nil {
+		return err
+	}
+	if !p.keepAlive {
+		_ = p.Stop(name)
+	}
+	p.startCtx <- ctx
+	if p.overrun {
+		<-ctx.Done()
+	}
+	return nil
+}
+
+// TestExecutePreparedStartWave_PostStartLivenessOutlastsStartupTimeout pins
+// that the post-start liveness check gets its whole stability window even when
+// Start used most of startupTimeout. The window used to run on the start's
+// timeout context, so a Start that returned with less than the window left
+// skipped the check, and a session dead right after Start counted as started.
+// A session still alive after such a window counts as started: the window
+// running past startupTimeout is not a startup timeout.
+//
+// A Start that overran startupTimeout is a startup timeout whether or not its
+// session lived, so it skips the check: it fails with a deadline error at
+// once, and a pending create is not rolled back but records a wake failure
+// and stays open for the next attempt.
+func TestExecutePreparedStartWave_PostStartLivenessOutlastsStartupTimeout(t *testing.T) {
+	type gatedStart struct {
+		name string
+		info sessionpkg.Info
+		tp   TemplateParams
+		cfg  runtime.Config
+	}
+	cases := []gatedStart{{
+		name: "resumed with a session key",
+		info: sessionpkg.Info{ID: "gc-99", SessionName: "test-agent", SessionNameMetadata: "test-agent", SessionKey: "stale-key-abc", Template: "worker"},
+		tp:   TemplateParams{Command: "claude --resume stale-key-abc", SessionName: "test-agent", TemplateName: "worker"},
+		cfg:  runtime.Config{Command: "claude --resume stale-key-abc"},
+	}}
+	if initialMessageRidesStartupPrompt(true) {
+		cases = append(cases, gatedStart{
+			name: "ACP start with a startup prompt",
+			info: sessionpkg.Info{ID: "gc-98", SessionName: "test-agent", SessionNameMetadata: "test-agent", Template: "worker"},
+			tp:   TemplateParams{Command: "agent --acp", SessionName: "test-agent", TemplateName: "worker", IsACP: true},
+			cfg:  runtime.Config{Command: "agent --acp", Nudge: "startup prompt"},
+		})
+	}
+	for _, tc := range cases {
+		for _, overrun := range []bool{false, true} {
+			// Only the ACP startup-prompt gate skips the check after an
+			// overrun; a resumed session key is checked either way.
+			if overrun && !tc.tp.IsACP {
+				continue
+			}
+			for _, alive := range []bool{false, true} {
+				name := tc.name
+				if overrun {
+					name += ", Start overran startupTimeout"
+				}
+				if alive {
+					name += ", alive"
+				} else {
+					name += ", dead"
+				}
+				t.Run(name, func(t *testing.T) {
+					if overrun {
+						runOverranStartupTimeout(t, tc.info, tc.tp, tc.cfg, alive)
+						return
+					}
+					runPostStartLivenessOutlastsStartupTimeout(t, tc.info, tc.tp, tc.cfg, alive)
+				})
+			}
+		}
+	}
+}
+
+// runPostStartLivenessOutlastsStartupTimeout runs one gated start whose Start
+// returns inside startupTimeout and whose stability window ends after it.
+func runPostStartLivenessOutlastsStartupTimeout(t *testing.T, info sessionpkg.Info, tp TemplateParams, cfg runtime.Config, alive bool) {
+	sp := &startCtxDieProvider{Fake: runtime.NewFake(), keepAlive: alive, startCtx: make(chan context.Context, 1)}
+	// The window ends only after the start's timeout has passed;
+	// like waitForStartStability, it reports false when its own
+	// context ended first.
+	windowOutlastsStartupTimeout := func(ctx context.Context, _ string) bool {
+		var startCtx context.Context
+		select {
+		case startCtx = <-sp.startCtx:
+		case <-time.After(testutil.GoroutineRaceTimeout):
+			t.Error("timed out waiting for Start")
+			return false
+		}
+		select {
+		case <-startCtx.Done():
+		case <-time.After(testutil.GoroutineRaceTimeout):
+			t.Error("timed out waiting for the startup timeout")
+			return false
+		}
+		return ctx.Err() == nil
+	}
+	item := preparedStart{candidate: startCandidate{info: info, tp: tp}, cfg: cfg}
+
+	results := executePreparedStartWaveForCity(context.Background(), []preparedStart{item}, t.TempDir(), sp, nil, nil, 250*time.Millisecond, 1,
+		withStartStabilityWaiter(windowOutlastsStartupTimeout))
+	if len(results) != 1 {
+		t.Fatalf("results = %d, want 1", len(results))
+	}
+	r := results[0]
+	if alive {
+		if r.err != nil || r.outcome != TraceOutcomeSuccess || r.diedDuringStartup {
+			t.Fatalf("result = err %v, outcome %s, diedDuringStartup %v; want the live session started", r.err, r.outcome, r.diedDuringStartup)
+		}
+		return
+	}
+	if r.err == nil || !strings.Contains(r.err.Error(), "died during startup") || !r.diedDuringStartup {
+		t.Fatalf("result = err %v, outcome %s, diedDuringStartup %v; want the dead session reported as dying during startup", r.err, r.outcome, r.diedDuringStartup)
+	}
+}
+
+// runOverranStartupTimeout runs one gated start of a pending create whose
+// Start returns only after startupTimeout has passed, then commits the failure
+// as the reconciler does.
+func runOverranStartupTimeout(t *testing.T, info sessionpkg.Info, tp TemplateParams, cfg runtime.Config, alive bool) {
+	now := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
+	meta := map[string]string{
+		"session_name":              info.SessionName,
+		"template":                  info.Template,
+		"state":                     "creating",
+		"pending_create_claim":      "true",
+		"pending_create_started_at": now.Format(time.RFC3339),
+	}
+	if info.SessionKey != "" {
+		meta["session_key"] = info.SessionKey
+	}
+	store := beads.NewMemStore()
+	bead, err := store.Create(beads.Bead{Title: info.SessionName, Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: meta})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := sessiontest.SeedBead(t, bead)
+	if !pending.PendingCreateClaim || pending.SessionKey != info.SessionKey {
+		t.Fatalf("seeded info = pending %v, session key %q; want a pending create with session key %q", pending.PendingCreateClaim, pending.SessionKey, info.SessionKey)
+	}
+
+	sp := &startCtxDieProvider{Fake: runtime.NewFake(), keepAlive: alive, overrun: true, startCtx: make(chan context.Context, 1)}
+	var windows atomic.Int32
+	countWindow := func(context.Context, string) bool {
+		windows.Add(1)
+		return true
+	}
+	item := preparedStart{candidate: startCandidate{info: pending, tp: tp}, cfg: cfg}
+
+	results := executePreparedStartWaveForCity(context.Background(), []preparedStart{item}, t.TempDir(), sp, nil, nil, 50*time.Millisecond, 1,
+		withStartStabilityWaiter(countWindow))
+	if len(results) != 1 {
+		t.Fatalf("results = %d, want 1", len(results))
+	}
+	r := results[0]
+	if n := windows.Load(); n != 0 {
+		t.Errorf("stability window ran %d times, want none after a Start that overran startupTimeout", n)
+	}
+	if r.outcome != TraceOutcomeDeadlineExceeded || !errors.Is(r.err, context.DeadlineExceeded) || r.diedDuringStartup || r.rollbackPending {
+		t.Errorf("result = err %v, outcome %s, diedDuringStartup %v, rollbackPending %v; want a startup timeout that keeps the pending create",
+			r.err, r.outcome, r.diedDuringStartup, r.rollbackPending)
+	}
+	if r.err == nil {
+		t.Fatal("the overran start reported no error")
+	}
+
+	commitStartFailure(r, sessionFrontDoor(store), &clock.Fake{Time: now}, events.Discard, 0, io.Discard, nil)
+	after, err := store.Get(bead.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status == "closed" || after.Metadata["wake_attempts"] != "1" {
+		t.Fatalf("bead after commit = status %s, wake_attempts %q, close_reason %q; want it open with one wake failure for the next attempt",
+			after.Status, after.Metadata["wake_attempts"], after.Metadata["close_reason"])
+	}
+}
+
 func TestExecutePreparedStartWave_NoStaleCheckWithoutSessionKey(t *testing.T) {
 	city := t.TempDir()
 	sp := &dieAfterStartProvider{Fake: runtime.NewFake()}
@@ -7880,6 +8224,158 @@ func TestExecutePreparedStartWave_AlreadyRunningRejectsPendingCreateSessionIDMis
 	}
 	if !r.rollbackPending {
 		t.Fatal("rollbackPending = false, want true")
+	}
+}
+
+type existingSessionInitializingAfterDeadlineProvider struct {
+	*runtime.Fake
+	startCalls int
+}
+
+func (p *existingSessionInitializingAfterDeadlineProvider) Start(ctx context.Context, _ string, _ runtime.Config) error {
+	p.startCalls++
+	<-ctx.Done()
+	return runtime.ErrExistingSessionInitializing
+}
+
+// A start boundary that ended before Provider.Start must report an unanswered
+// observation and never start a runtime: the caller can no longer judge it.
+func TestStartPreparedStartCandidate_ExpiredBoundaryNeverReachesProviderStart(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		name               string
+		observation, start context.Context
+	}{
+		{name: "observation context ended", observation: canceled, start: context.Background()},
+		{name: "start context ended", observation: context.Background(), start: canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := runtime.NewFake()
+			item := preparedStart{
+				candidate: startCandidate{
+					info: sessionpkg.Info{ID: "gc-creating", SessionName: "test-agent", SessionNameMetadata: "test-agent", Template: "worker"},
+					tp:   TemplateParams{Command: "worker", SessionName: "test-agent", TemplateName: "worker"},
+				},
+				cfg: runtime.Config{Command: "worker"},
+			}
+			witness, err := startPreparedStartCandidate(tc.observation, tc.start, item, t.TempDir(), nil, sp, nil, &startPhaseTimings{}, nil, nil)
+			if !errors.Is(err, worker.ErrObservationUnanswered) || !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+				t.Fatalf("error = %v, want unanswered observation and unavailable runtime", err)
+			}
+			if witness != sessionpkg.StartRuntimeWitnessUnknown {
+				t.Fatalf("witness = %v, want unknown", witness)
+			}
+			if got := sp.CountCalls("Start", "test-agent"); got != 0 {
+				t.Fatalf("Provider.Start calls = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestRunPreparedStartCandidate_ForeignOtherEpochDefersAfterRestoringPreWakeIdentity(t *testing.T) {
+	sp := &existingSessionInitializingAfterDeadlineProvider{Fake: runtime.NewFake()}
+	for key, value := range map[string]string{
+		"GC_SESSION_ID":     "gc-creating",
+		"GC_INSTANCE_TOKEN": "tok-old",
+		"GC_RUNTIME_EPOCH":  "1",
+	} {
+		if err := sp.SetMeta("test-agent", key, value); err != nil {
+			t.Fatalf("SetMeta %s: %v", key, err)
+		}
+	}
+
+	item := preparedStart{
+		candidate: startCandidate{
+			info: sessionpkg.Info{
+				ID:                         "gc-creating",
+				SessionName:                "test-agent",
+				SessionNameMetadata:        "test-agent",
+				Template:                   "worker",
+				Generation:                 "2",
+				ContinuationEpoch:          "2",
+				InstanceToken:              "tok-new",
+				PendingCreateClaim:         true,
+				PendingCreateClaimMetadata: "true",
+			},
+			tp: TemplateParams{Command: "worker", SessionName: "test-agent", TemplateName: "worker"},
+		},
+		cfg: runtime.Config{Command: "worker"},
+		preWakeUndo: preWakeUndo{
+			before: map[string]string{
+				"generation":         "1",
+				"instance_token":     "tok-old",
+				"continuation_epoch": "1",
+			},
+			written: sessionpkg.MetadataPatch{"instance_token": "tok-new"},
+		},
+	}
+
+	got := runPreparedStartCandidate(context.Background(), item, t.TempDir(), sp, nil, nil, 20*time.Millisecond, immediateStartStabilityWaiter, nil, nil)
+	if sp.startCalls != 1 {
+		t.Fatalf("provider Start calls = %d, want 1", sp.startCalls)
+	}
+	if got.outcome != TraceOutcomeDeferred {
+		t.Fatalf("outcome = %q, want deferred for the live other-epoch runtime", got.outcome)
+	}
+	if got.err != nil {
+		t.Fatalf("deferred result error = %v, want nil", got.err)
+	}
+	if !got.restorePreWakeIdentity {
+		t.Fatal("restorePreWakeIdentity = false, want the prior runtime token to be recognized")
+	}
+	if got.rollbackPending {
+		t.Fatal("rollbackPending = true, want the other epoch's live runtime to keep the pending create")
+	}
+	if !errors.Is(got.unattributedErr, runtime.ErrExistingSessionInitializing) {
+		t.Fatalf("unattributedErr = %v, want the initializing start error retained for the lifecycle trace", got.unattributedErr)
+	}
+}
+
+func TestExecutePreparedStartWave_AlreadyRunningRejectsPendingCreateSameIDTokenMismatch(t *testing.T) {
+	sp := runtime.NewFake()
+	if err := sp.Start(context.Background(), "test-agent", runtime.Config{}); err != nil {
+		t.Fatalf("Start existing session: %v", err)
+	}
+	for key, value := range map[string]string{
+		"GC_SESSION_ID":     "gc-creating",
+		"GC_INSTANCE_TOKEN": "tok-old",
+		"GC_RUNTIME_EPOCH":  "2",
+	} {
+		if err := sp.SetMeta("test-agent", key, value); err != nil {
+			t.Fatalf("SetMeta %s: %v", key, err)
+		}
+	}
+	item := preparedStart{
+		candidate: startCandidate{
+			info: sessionpkg.Info{
+				ID:                         "gc-creating",
+				SessionName:                "test-agent",
+				SessionNameMetadata:        "test-agent",
+				Template:                   "worker",
+				Generation:                 "2",
+				InstanceToken:              "tok-new",
+				PendingCreateClaim:         true,
+				PendingCreateClaimMetadata: "true",
+			},
+			tp: TemplateParams{Command: "claude", SessionName: "test-agent", TemplateName: "worker"},
+		},
+		cfg: runtime.Config{Command: "claude"},
+	}
+
+	results := executePreparedStartWaveForCity(context.Background(), []preparedStart{item}, t.TempDir(), sp, nil, nil, 10*time.Second, 1)
+	if len(results) != 1 {
+		t.Fatalf("results = %d, want one", len(results))
+	}
+	got := results[0]
+	if !errors.Is(got.err, runtime.ErrSessionExists) {
+		t.Fatalf("result error = %v, want ErrSessionExists for the mismatched live incarnation", got.err)
+	}
+	if !got.rollbackPending {
+		t.Fatal("rollbackPending = false, want the create rejected without adopting the same-ID runtime")
+	}
+	if got.outcome != TraceOutcomeSessionExists {
+		t.Fatalf("outcome = %q, want session_exists", got.outcome)
 	}
 }
 
@@ -9606,5 +10102,117 @@ func TestPrepareStartCandidateForCity_SurvivingNamedTriggerLaunchesWithOnlyTheDe
 	}
 	if v := after.Metadata[beadmeta.TriggerBeadIDMetadataKey]; v != work.ID {
 		t.Errorf("durable trigger stamp = %q, want kept as %q", v, work.ID)
+	}
+}
+
+// budgetExhaustingStartProvider is a runtime whose Start outlives the start
+// budget: it waits for the start context to end, optionally cancels the
+// controller context first, and then reports a successful launch.
+type budgetExhaustingStartProvider struct {
+	*runtime.Fake
+	// cancelParent, when set, is called before Start waits, standing in for
+	// the controller canceling the start.
+	cancelParent context.CancelFunc
+}
+
+func (p *budgetExhaustingStartProvider) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	if p.cancelParent != nil {
+		p.cancelParent()
+	}
+	<-ctx.Done()
+	return p.Fake.Start(context.Background(), name, cfg)
+}
+
+// recordingStabilityWaiter records the context each stability wait received.
+type recordingStabilityWaiter struct {
+	mu     sync.Mutex
+	calls  int
+	ctxErr error
+	// after runs once the wait is recorded, before it reports.
+	after func(name string)
+}
+
+func (w *recordingStabilityWaiter) wait(ctx context.Context, name string) bool {
+	w.mu.Lock()
+	w.calls++
+	w.ctxErr = ctx.Err()
+	w.mu.Unlock()
+	if w.after != nil {
+		w.after(name)
+	}
+	return ctx.Err() == nil
+}
+
+func (w *recordingStabilityWaiter) snapshot() (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.calls, w.ctxErr
+}
+
+func runBudgetExhaustingStart(ctx context.Context, t *testing.T, sp *budgetExhaustingStartProvider, waiter *recordingStabilityWaiter) startResult {
+	t.Helper()
+	city := t.TempDir()
+	item, release := leasedStart(t, city, storelessPostStartItem(t.TempDir()))
+	defer release()
+	done := make(chan startResult, 1)
+	go func() {
+		done <- runPreparedStartCandidate(ctx, item, city, sp, nil, nil, 10*time.Millisecond, waiter.wait, immediateSessionStaleKeyDetectionWaiter, nil)
+	}()
+	select {
+	case result := <-done:
+		return result
+	case <-time.After(testutil.GoroutineRaceTimeout):
+		t.Fatal("runPreparedStartCandidate did not return after the start budget ran out")
+		return startResult{}
+	}
+}
+
+// A keyed fresh start whose provider.Start used up the whole startup budget
+// still runs the stale-resume-key liveness check: the stability wait runs on
+// the controller context, not the spent start context, so a session that died
+// right after launch is recorded as a startup death.
+func TestRunPreparedStartCandidateStabilityWaitSurvivesExhaustedStartupBudget(t *testing.T) {
+	sp := &budgetExhaustingStartProvider{Fake: runtime.NewFake()}
+	waiter := &recordingStabilityWaiter{
+		// The session dies during the stability window.
+		after: func(name string) { _ = sp.Stop(name) },
+	}
+
+	result := runBudgetExhaustingStart(context.Background(), t, sp, waiter)
+
+	calls, ctxErr := waiter.snapshot()
+	if calls != 1 {
+		t.Fatalf("stability waiter calls = %d, want 1 (the post-start liveness branch did not run)", calls)
+	}
+	if ctxErr != nil {
+		t.Fatalf("stability waiter ctx.Err() = %v, want a live context after the start budget ran out", ctxErr)
+	}
+	if !result.diedDuringStartup {
+		t.Fatalf("diedDuringStartup = false (outcome %q, err %v), want the post-start liveness check to record the death", result.outcome, result.err)
+	}
+	if result.err == nil || result.outcome == TraceOutcomeSuccess {
+		t.Fatalf("result = {outcome:%q err:%v}, want a failed start, not a success", result.outcome, result.err)
+	}
+}
+
+// A controller cancel still ends the stability wait: the waiter sees a done
+// context and the start returns instead of hanging.
+func TestRunPreparedStartCandidateStabilityWaitHonoursControllerCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sp := &budgetExhaustingStartProvider{Fake: runtime.NewFake(), cancelParent: cancel}
+	waiter := &recordingStabilityWaiter{}
+
+	result := runBudgetExhaustingStart(ctx, t, sp, waiter)
+
+	calls, ctxErr := waiter.snapshot()
+	if calls != 1 {
+		t.Fatalf("stability waiter calls = %d, want 1", calls)
+	}
+	if !errors.Is(ctxErr, context.Canceled) {
+		t.Fatalf("stability waiter ctx.Err() = %v, want context.Canceled from the controller", ctxErr)
+	}
+	if result.outcome == TraceOutcomeSuccess {
+		t.Fatalf("result = {outcome:%q err:%v}, want a canceled start, not a success", result.outcome, result.err)
 	}
 }

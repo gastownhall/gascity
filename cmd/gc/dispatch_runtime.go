@@ -36,7 +36,8 @@ func cliGraphrouteDeps(cityPath string) graphroute.Deps {
 // applyGraphRouting delegates to graphroute.ApplyGraphRouting with CLI
 // dependencies.
 func applyGraphRouting(recipe *formula.Recipe, a *config.Agent, routedTo string, vars map[string]string, scopeKind, scopeRef, storeRef string, store beads.Store, cityName, cityPath string, cfg *config.City) error {
-	return graphroute.ApplyGraphRouting(recipe, a, routedTo, vars, "", scopeKind, scopeRef, storeRef, store, cityName, cfg, cliGraphrouteDeps(cityPath))
+	// store is the caller's graph/scope store, not the sessions class: graphroute resolves session targets through it, as it always has (typed-store T9(d)).
+	return graphroute.ApplyGraphRouting(recipe, a, routedTo, vars, "", scopeKind, scopeRef, storeRef, beads.SessionStore{Store: store}, cityName, cfg, cliGraphrouteDeps(cityPath))
 }
 
 var (
@@ -815,6 +816,12 @@ func controlReadyRoutedDemandArgs() string {
 	return config.PoolDemandServeRulesForQuery().ShellArgs()
 }
 
+// workflowServeControlReadyQueryForBeads renders the control dispatcher's work
+// query. In production the text is a protocol marker answered in-process by
+// tryControlReadyScan (dispatch_control_ready.go) and never executed: the
+// emit_ready lines below are exercised only by tests that run the script
+// directly, and an external `bd ready` is blind to the gc.work_outcome=blocked
+// veto.
 func workflowServeControlReadyQueryForBeads(agentCfg config.Agent, beadsCfg config.BeadsConfig, controlSessionNames ...string) string {
 	target := strings.TrimSpace(agentCfg.QualifiedName())
 	if target == "" {
