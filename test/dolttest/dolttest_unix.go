@@ -4,6 +4,7 @@ package dolttest
 
 import (
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -58,6 +59,12 @@ func pidIsDoltSQLServer(pid int) bool {
 func platformPIDAlive(pid int) bool {
 	err := syscall.Kill(pid, 0)
 	return err == nil || err == syscall.EPERM
+}
+
+// detachSession starts cmd in a new session, out of this process's group, so a
+// group kill aimed at this process spares it.
+func detachSession(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 }
 
 func requestStop(pid int) {

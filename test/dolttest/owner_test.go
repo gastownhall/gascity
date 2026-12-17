@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -29,7 +28,7 @@ func newTestProcess(argv, env []string, setsid bool) *exec.Cmd {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = env
 	if setsid {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		detachSession(cmd)
 	}
 	return cmd
 }
@@ -141,7 +140,7 @@ func TestOwnerReaperReapsDetachedGrandchildWhenOwnerDies(t *testing.T) {
 				t.Fatalf("parsing owner helper report %q", line)
 			}
 			t.Cleanup(func() {
-				_ = syscall.Kill(grandchild, syscall.SIGKILL)
+				forceKill(grandchild)
 				_ = os.RemoveAll(runDir)
 			})
 			grandchildStart, err := pidutil.StartTime(grandchild)

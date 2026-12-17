@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/pidutil"
@@ -106,7 +105,7 @@ func startOwnerWatchdog(token string) error {
 	cmd.Stdin = r
 	// Setsid keeps the watchdog out of the test binary's process group and
 	// session, so the group kill that takes the run down spares it.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	detachSession(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = r.Close()
 		_ = w.Close()
@@ -197,7 +196,7 @@ func reapOwnedMatching(match func(owner string) bool) []ownedProcess {
 
 func terminateOwned(targets []ownedProcess) {
 	for _, p := range targets {
-		_ = syscall.Kill(p.pid, syscall.SIGTERM)
+		requestStop(p.pid)
 	}
 	deadline := time.Now().Add(ownerReapGrace)
 	for _, p := range targets {
@@ -206,7 +205,7 @@ func terminateOwned(targets []ownedProcess) {
 		}
 		// The identity check keeps a recycled pid from receiving SIGKILL.
 		if pidutil.AliveWithStartTime(p.pid, p.startTime) {
-			_ = syscall.Kill(p.pid, syscall.SIGKILL)
+			forceKill(p.pid)
 		}
 	}
 }
