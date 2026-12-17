@@ -42,6 +42,30 @@ package main
 // cost. The startup pass runs on the background lane instead, within one poll
 // interval of the feed being armed.
 //
+// # Claim residue is provenance, not evidence
+//
+// Both passes decide a bead is a detached orphan from fields a claim left
+// behind: gc.work_branch, gc.session_id and gc.session_name. Those say where a
+// claimer was and which session it ran in; they do not say the work was done.
+// The claim path (hookClaimIdentityPatch) stamps gc.work_branch, gc.session_id
+// and, when its env is present, gc.session_name; the controller
+// (stampRunSessionIdentity) additionally stamps gc.session_name on in-progress
+// assigned work. So a bead can carry all three having never been worked.
+// gc.work_branch in particular is the branch the claimer was on, not proof that
+// anything was pushed to it.
+//
+// The sweep therefore re-routes only a bead nobody parked. The park vocabulary
+// it honors is a bd status other than open (blocked, deferred, review,
+// testing) and a dispatch hold label (hold:mayor, hold:external;
+// beadmeta.HasDispatchHold). A park recorded only in a note or a label of a
+// pack's own is not honored: the sweep cannot read it, and the bead looks
+// detached. One gap is known: the backstop's scan and a multi-candidate delta
+// re-read filter on the raw bd status, but a single-candidate delta re-read goes
+// through Live.Get, which folds a bd status into open, so that path sees the hold
+// label and not the status (ga-o4ij4km). Every restore is logged per bead with
+// the route, the stamped session it came from and the lane, so a wrong one can
+// be traced to its residue.
+//
 // # Two things the pre-lane sweep could not reach, and now does
 //
 // The old sweep took the city store plus the rig store map. On a converged split
@@ -110,6 +134,20 @@ type detachedOrphanReport struct {
 	duration   time.Duration
 	partial    bool
 	err        error
+	// restores lists each bead this pass restored, with the stamped session its
+	// route was recovered from. The delta lane's operator log reads it; the
+	// backstop logs the same fields itself, per bead, as it writes.
+	restores []detachedOrphanRestore
+}
+
+// detachedOrphanRestore is one restored bead and where its route came from: the
+// route written and the gc.session_id / gc.session_name stamps on the bead that
+// named the session bead the route was read from.
+type detachedOrphanRestore struct {
+	beadID      string
+	route       string
+	sessionID   string
+	sessionName string
 }
 
 // fields renders the report for the reconciler trace. restored_count keeps its
@@ -140,6 +178,11 @@ func (r detachedOrphanReport) fields() map[string]any {
 // and the route-recovery lane do.
 type detachedOrphanLane struct {
 	mu sync.Mutex
+
+	// retiredRig reports whether a rig is proven relic-free on a split city
+	// (S4b), so its store holds no session bead to index. Nil keeps every
+	// rig's own sessions in the index.
+	retiredRig func(rig string) bool
 
 	// passMu admits ONE authoritative scan at a time. The scan outlives several
 	// poller ticks on a large city, and stacking scans would multiply the ledger
@@ -177,7 +220,11 @@ func newDetachedOrphanLane() *detachedOrphanLane {
 // a directly-constructed CityRuntime (every test, every one-shot) needs no
 // wiring.
 func (cr *CityRuntime) detachedOrphanLaneOf() *detachedOrphanLane {
-	cr.detachedOrphanOnce.Do(func() { cr.detachedOrphan = newDetachedOrphanLane() })
+	cr.detachedOrphanOnce.Do(func() {
+		lane := newDetachedOrphanLane()
+		lane.retiredRig = func(rig string) bool { return splitRigGraphRelicFree(cr.storageRoutes, rig) }
+		cr.detachedOrphan = lane
+	})
 	return cr.detachedOrphan
 }
 
@@ -301,16 +348,19 @@ func (l *detachedOrphanLane) pollEvery() time.Duration {
 // candidates first; a pass whose candidates were all claimed or closed since
 // their event never reads a session bead at all.
 //
-// The index comes from detachedOrphanRoutesFor — the same resolution the
+// The index comes from detachedOrphanRoutesForLeg — the same resolution the
 // convergence scan uses — so the two lanes cannot disagree about which session
 // bead answers for an orphan.
 type detachedOrphanRouteResolver struct {
 	store    beads.Store
 	sessions beads.Store
-	index    detachedOrphanRouteIndex
-	built    bool
-	reads    int
-	err      error
+	// sessionless marks a rig store proven relic-free (S4b): it holds no
+	// session bead, so only sessions is indexed.
+	sessionless bool
+	index       detachedOrphanRouteIndex
+	built       bool
+	reads       int
+	err         error
 }
 
 // route resolves a candidate's pool route, building the leg's index on first use.
@@ -318,13 +368,23 @@ func (r *detachedOrphanRouteResolver) route(sessionID, sessionName string) (stri
 	if !r.built {
 		r.built = true
 		var reads int
-		r.index, reads, r.err = detachedOrphanRoutesFor(r.store, r.sessions)
+		r.index, reads, r.err = detachedOrphanRoutesForLeg(r.store, r.sessions, !r.sessionless)
 		r.reads += reads
 	}
 	if r.err != nil {
 		return "", r.err
 	}
 	return r.index.route(sessionID, sessionName), nil
+}
+
+// rigRetired reports whether the plan leg labeled label is a rig store proven
+// relic-free.
+func (l *detachedOrphanLane) rigRetired(label string) bool {
+	if l == nil || l.retiredRig == nil {
+		return false
+	}
+	rig, ok := cutRigLegLabel(label)
+	return ok && l.retiredRig(rig)
 }
 
 // deltaPass repairs only the beads the journal named since the last pass.
@@ -345,7 +405,7 @@ func (l *detachedOrphanLane) deltaPass(plan storeref.ResolvedPlan, sessions bead
 		if err != nil {
 			return fmt.Errorf("re-reading %d detached-orphan candidate(s): %w", len(candidates), err)
 		}
-		resolver := &detachedOrphanRouteResolver{store: leg.store, sessions: sessions}
+		resolver := &detachedOrphanRouteResolver{store: leg.store, sessions: sessions, sessionless: l.rigRetired(leg.label)}
 		defer func() { report.legReads += resolver.reads }()
 		for _, row := range rows {
 			// The LIVE row decides, not the event snapshot: a claim atomically
@@ -363,6 +423,7 @@ func (l *detachedOrphanLane) deltaPass(plan storeref.ResolvedPlan, sessions bead
 			if outcome.restored {
 				repaired[row.ID] = struct{}{}
 				report.restored++
+				report.restores = append(report.restores, outcome.restore)
 			}
 		}
 		return nil
@@ -391,7 +452,7 @@ func (l *detachedOrphanLane) backstopPassOnPlane(plan storeref.ResolvedPlan, ses
 	var errs []error
 	partial, walkErr := walkPlaneLegs(plan, plane, func(leg planeLeg) error {
 		report.legs++
-		result, err := sweepDetachedHandoffOrphansWithRouteStore(leg.store, sessions)
+		result, err := sweepDetachedHandoffOrphansOnLeg(leg.store, sessions, !l.rigRetired(leg.label))
 		report.candidates += result.candidates
 		report.restored += result.restored
 		report.legReads += result.reads
@@ -409,6 +470,7 @@ func (l *detachedOrphanLane) backstopPassOnPlane(plan storeref.ResolvedPlan, ses
 // detachedOrphanRestoreOutcome is what one candidate's repair decided.
 type detachedOrphanRestoreOutcome struct {
 	restored bool
+	restore  detachedOrphanRestore
 	writes   int
 	err      error
 }
@@ -431,7 +493,11 @@ func restoreDetachedOrphanRoute(store beads.Store, live beads.Bead, resolver *de
 	if setErr := store.SetMetadata(live.ID, beadmeta.RoutedToMetadataKey, route); setErr != nil {
 		return detachedOrphanRestoreOutcome{writes: 1, err: fmt.Errorf("bead %s: restoring gc.routed_to=%q: %w", live.ID, route, setErr)}
 	}
-	return detachedOrphanRestoreOutcome{restored: true, writes: 1}
+	return detachedOrphanRestoreOutcome{
+		restored: true,
+		writes:   1,
+		restore:  detachedOrphanRestore{beadID: live.ID, route: route, sessionID: sessionID, sessionName: sessionName},
+	}
 }
 
 // detachedOrphanPlan resolves the work legs an orphan-repair pass reads.
@@ -552,5 +618,14 @@ func (cr *CityRuntime) logDetachedOrphanSweep(report detachedOrphanReport) {
 	}
 	if report.restored > 0 {
 		fmt.Fprintf(cr.stderr, "%s: detached handoff orphan sweep (%s): restored gc.routed_to on %d bead(s)\n", cr.logPrefix, report.lane, report.restored) //nolint:errcheck // best-effort stderr
+	}
+	// One line per restored bead, the same fields the backstop logs as it
+	// writes: a restore is a route the controller invented from claim residue, so
+	// the operator must be able to see which bead, which route and which stamp.
+	// The backstop's lines come from the leg that wrote them, so its report
+	// carries no restores and nothing is printed twice.
+	for _, r := range report.restores {
+		fmt.Fprintf(cr.stderr, "%s: detached handoff orphan sweep: restored gc.routed_to=%q on bead %s session_id=%q session_name=%q lane=%s\n", //nolint:errcheck // best-effort stderr
+			cr.logPrefix, r.route, r.beadID, r.sessionID, r.sessionName, report.lane)
 	}
 }
