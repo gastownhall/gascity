@@ -389,6 +389,11 @@ func TestReadsNotServedFromTheBeadCacheReportNoCacheAge(t *testing.T) {
 // the TTL floor, and the stale-while-revalidate serve, whose age is then how
 // long ago the body was built. A body built on the resumed city, which read
 // its stores, reports the cache's age on the same paths.
+//
+// The response cache runs on a fake clock too, so each case's two reads land
+// in the buckets it names whatever the wall clock does. On the wall clock the
+// time-bucket case's reads once straddled an hour boundary, missed the bucket
+// and were served as a stale rebuild (ga-820kb367).
 func TestCachedStatusOfASuspendedCityReportsNoCacheAge(t *testing.T) {
 	now := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
 	t.Cleanup(SetLivenessClockForTest(&clock.Fake{Time: now}))
@@ -421,10 +426,17 @@ func TestCachedStatusOfASuspendedCityReportsNoCacheAge(t *testing.T) {
 				state.cityBeadStore = stubLivenessReporter{Store: beads.NewMemStore(), live: true, lastFresh: now.Add(-45 * time.Second)}
 				setCitySuspendedForTest(t, state.cityPath, suspended)
 				srv := New(state)
+				// now is the first instant of its hour bucket.
+				cacheClock := &clock.Fake{Time: now}
+				srv.responseCacheClock = cacheClock
 				h := newTestCityHandlerWith(t, state, srv)
 
 				cacheAgeOf(t, h, state, "/status") // builds and caches the body
 				backdateSavedStatus(t, srv, tc.builtAgo)
+				// The second read comes 1 ms after the build: inside the hour
+				// bucket and the entry's 2 s TTL, past a 1 ns bucket, so only
+				// the time-bucket case is served from its bucket.
+				cacheClock.Advance(time.Millisecond)
 				hdr := cacheHeadersOf(t, h, state, "/status")
 				srv.waitForBackground()
 				age := cacheAgeIn(t, "/status", hdr)
@@ -433,7 +445,8 @@ func TestCachedStatusOfASuspendedCityReportsNoCacheAge(t *testing.T) {
 				if suspended {
 					want, wantRefresh = tc.suspendedAge, tc.suspendedRefresh
 				}
-				// The stale serve's age runs on the wall clock: compare whole seconds.
+				// The stale serve's age is builtAgo plus that 1 ms: compare
+				// whole seconds.
 				if math.Floor(age) != want {
 					t.Errorf("X-GC-Cache-Age-S = %v, want %v", age, want)
 				}
