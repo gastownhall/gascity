@@ -28,6 +28,12 @@ var ErrSessionExists = errors.New("session already exists")
 // Callers should back off and retry rather than treating it as a failure.
 var ErrSessionInitializing = errors.New("session is initializing")
 
+// ErrExistingSessionInitializing is the narrower form of ErrSessionInitializing
+// returned when Start found infrastructure that already existed before the
+// attempt (for example, a young Kubernetes pod). Callers that minted identity
+// before Start can use it to restore the identity still carried by that pod.
+var ErrExistingSessionInitializing = errors.New("existing session is initializing")
+
 // ErrInteractionUnsupported reports that a provider does not implement the
 // structured pending/respond interaction capability for the requested session.
 var ErrInteractionUnsupported = errors.New("session interaction is unsupported")
@@ -1177,6 +1183,18 @@ type BackgroundWorkStopper interface {
 	StopBackgroundWork(ctx context.Context, name string) error
 }
 
+// BackgroundWorkObserver is an optional extension for runtimes that can report
+// whether a session's agent has work running outside its turn: the shells a
+// Claude Code turn left running in the background, or a Codex turn's background
+// terminals. Such an agent is idle for input, so WaitForIdle succeeds, but
+// stopping its session kills that work. The idle sleep asks it after a
+// successful idle proof and does not drain while it reports work.
+// HasBackgroundWork returns [ErrInteractionUnsupported] for sessions whose
+// provider it cannot read this from.
+type BackgroundWorkObserver interface {
+	HasBackgroundWork(name string) (bool, error)
+}
+
 // RelaunchProvider is an optional extension for runtimes that can re-launch the
 // agent inside an already-provisioned (warm) box WITHOUT re-provisioning it — the
 // runtime/transport un-weld payoff. The reconciler calls Relaunch on a launch-only
@@ -1241,8 +1259,8 @@ type LiveRuntime struct {
 	// negative form cannot be made reliable: recognizing a reparent destination
 	// means knowing which pid is the child subreaper, and under a
 	// user@UID.service that is the `systemd --user` manager, which a caller can
-	// only DETECT (see pidutil.DetectUserSubreaperPID) by walking its OWN
-	// ancestry. When the caller's ancestry and the target's diverge — a
+	// only DETECT (see pidutil.DetectSubreapers) for its OWN orphans, by
+	// orphaning a probe. When the caller's ancestry and the target's diverge — a
 	// controller (re)started from an ssh shell or a system unit while the tmux
 	// server descends from the user manager — detection returns nothing and an
 	// orphan's large live ppid reads as a live owning parent.
@@ -1624,6 +1642,19 @@ type Config struct {
 	// fingerprint: capture is applied at the leaf, and arming or healing it
 	// never restarts the agent.
 	ProgramStatus ProgramStatusArm
+}
+
+// K8sSecretEnv projects a Kubernetes Secret key into a pod environment variable.
+type K8sSecretEnv struct {
+	Name   string
+	Secret string
+	Key    string
+}
+
+// K8sSecretMount projects a Kubernetes Secret into a pod filesystem path.
+type K8sSecretMount struct {
+	Secret    string
+	MountPath string
 }
 
 // OverlayProviderNames returns the effective provider overlay slots to stage for

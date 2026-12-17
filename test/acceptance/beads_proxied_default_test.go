@@ -28,6 +28,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 	helpers "github.com/gastownhall/gascity/test/acceptance/helpers"
+	"github.com/gastownhall/gascity/test/processfloor"
 )
 
 const proxiedTimingReportPath = "/data/tmp/gc-dolt-takeover/10-timing.md"
@@ -1477,31 +1478,6 @@ func assertProxiedNativePerfHeadroom(t *testing.T, label string, wall, target ti
 	}
 }
 
-// bestOfGCSide returns the smallest gc-side time over n samples of one
-// measurement.
-//
-// The minimum, not the mean: what is being measured is a fixed cost, and every
-// sample is that cost plus whatever else this shared box was doing during it.
-// The mean of a fixed cost plus one-sided noise is a measure of the noise. The
-// minimum is the closest any sample got to the quantity, and a regression that
-// really did add work to gc's side raises every sample, including the best one.
-//
-// Each sample returns its gc-side time already attributed. It used to return
-// (wall, child) and clamp a negative difference to zero here, and under an
-// upper bound zero passes: over-reported child time made the gate pass
-// whatever gc did (round3 review, completeness). A sample that cannot be
-// attributed now fails the row where it is measured (helpers.PassthroughGCSide).
-func bestOfGCSide(t *testing.T, n int, sample func() time.Duration) time.Duration {
-	t.Helper()
-	best := time.Duration(-1)
-	for i := 0; i < n; i++ {
-		if gcSide := sample(); best < 0 || gcSide < best {
-			best = gcSide
-		}
-	}
-	return best
-}
-
 // describeProxiedAccount renders the store open's own account of the proxied
 // lane for a failure message.
 func describeProxiedAccount(payload beadsStorePayloadDoc) string {
@@ -1535,6 +1511,14 @@ func describeEndpointAccount(payload beadsStorePayloadDoc) string {
 // from the flag-off one in exactly one variable: same city, same bd, same
 // recording shim, same GC_HOME — because a fork count is only evidence about
 // the flag if nothing else moved.
+//
+// A bd from beads v1.4.0 on serves its proxy's data port to bd alone (the
+// BDPROXY1 handshake, beads#7885), so the lane cannot serve it and declines it
+// from the proxy record with data_auth_required (proxiedDataPortBdOnly). There
+// the two rows that measure a served lane measure that refusal instead: the
+// flag costs nothing over the flag-off lane — no ping, no extra fork, the
+// verdict on the payload — and doctor reports the declined lane over a live
+// proxy.
 func runProxiedNativeLaneGates(t *testing.T, bdPath, doltPath string) {
 	t.Helper()
 	env, bdCalls := proxiedEnvRecordingBD(t, bdPath, doltPath)
@@ -1565,9 +1549,11 @@ func runProxiedNativeLaneGates(t *testing.T, bdPath, doltPath string) {
 	})
 	city.InitNoStart("claude")
 
+	var bdOnly bool
 	t.Run("precondition-gc-initialised", func(t *testing.T) {
 		assertProxiedScope(t, env, cityRoot, "the fork-gate city")
 		assertGCInitialisedProxiedPrecondition(t, env, cityRoot, "the fork-gate city")
+		bdOnly = proxiedDataPortBdOnly(t, proxiedScopeProxyRoot(t, cityRoot), "the fork-gate city")
 		// Quiescence, proved rather than assumed: with no command running,
 		// nothing may fork bd. This is the assumption every count below rests
 		// on, and it is the one that was silently false on a started city.
@@ -1609,10 +1595,10 @@ func runProxiedNativeLaneGates(t *testing.T, bdPath, doltPath string) {
 	t.Run("status-zero-forks", func(t *testing.T) {
 		bdCalls.Reset()
 		start := time.Now()
-		out, err := helpers.RunGC(lane, cityRoot, "status", "--json")
+		out, stderr, err := helpers.RunGCStreams(lane, cityRoot, "status", "--json")
 		wall := time.Since(start)
 		if err != nil {
-			t.Fatalf("gc status --json (flag on): %v\n%s", err, out)
+			t.Fatalf("gc status --json (flag on): %v\n%s%s", err, out, stderr)
 		}
 		forks, pings := bdCalls.Count(), bdCalls.Count("ping")
 		// Wall time is an artifact, not a gate. A threshold here would be a
@@ -1625,6 +1611,35 @@ func runProxiedNativeLaneGates(t *testing.T, bdPath, doltPath string) {
 			t.Errorf("gc status --json spent %d bd ping(s) on a healthy proxy, want 0:\n%s", pings, bdCalls.Describe())
 		}
 		assertProxiedNativePerfHeadroom(t, "gc status --json", wall, proxiedNativeStatusPerfTarget)
+		if bdOnly {
+			// The lane cannot serve a proxy whose data port only bd can use,
+			// so the snapshot takes the bd front door the flag-off lane takes,
+			// and the flag must cost nothing over it. Fork parity alone cannot
+			// tell a lane that declined from the record from one that dialed
+			// the port and sat out its probe budget (budget_exhausted costs the
+			// same forks two seconds later); the verdict on the payload can.
+			var status struct {
+				Beads *struct {
+					Store   string `json:"beads_store"`
+					Proxied *struct {
+						Verdict string `json:"verdict"`
+					} `json:"proxied"`
+				} `json:"beads"`
+			}
+			lastJSONLine(t, out, &status)
+			if status.Beads == nil || status.Beads.Proxied == nil || status.Beads.Proxied.Verdict != proxiedDataAuthVerdict {
+				t.Fatalf("gc status --json reported beads %s, want store BdStore with the lane's verdict %s on a proxy whose data port only bd can use",
+					strings.TrimSpace(out), proxiedDataAuthVerdict)
+			}
+			if status.Beads.Store != "BdStore" {
+				t.Errorf("gc status --json beads_store = %q, want BdStore once the lane declined", status.Beads.Store)
+			}
+			if forks != flagOffForks {
+				t.Fatalf("gc status --json forked bd %d time(s) with the flag on and %d with it off; a lane that declines from the proxy record costs nothing over the flag-off lane:\n%s",
+					forks, flagOffForks, bdCalls.Describe())
+			}
+			return
+		}
 		if forks != 0 {
 			t.Fatalf("gc status --json forked bd %d time(s) on a proxied city with the native lane on, want 0 — the session snapshot is two store.List calls (internal/session/list_all.go) and both must be served by the native leaf:\n%s",
 				forks, bdCalls.Describe())
@@ -1652,18 +1667,19 @@ func runProxiedNativeLaneGates(t *testing.T, bdPath, doltPath string) {
 	})
 
 	t.Run("bd-list-gc-side-budget", func(t *testing.T) {
-		// The floor first: what one gc process costs on THIS box before it has
-		// done anything at all.
+		// The floor beside the command: what one gc process costs on THIS box
+		// before it has done anything at all.
 		//
-		// Without it this row is not a gate, it is a thermometer. `gc --help`
-		// loads no city, opens no store and forks no bd; on the machine this was
-		// written on it takes 80-120ms of wall clock, which is already the whole
-		// budget. A raw "wall minus child <= 0.1s" assertion would therefore fail
-		// for a gc that did literally nothing, and pass on a faster box for a gc
-		// that had bolted a store open onto the passthrough. What PR2 owes is the
-		// MARGINAL cost: the config load, the scope resolution and the
-		// environment build gc performs for this command, over and above starting
-		// at all.
+		// Without it this row is not a gate, it is a thermometer. The floor
+		// (test/processfloor.Args, `gc ready --help`) starts gc exactly as
+		// `gc bd` starts it, loads no city, opens no store and forks no bd, and
+		// starting a gc process can already take the whole budget of wall clock
+		// on a loaded box. A raw "wall minus child <= 0.1s" assertion would
+		// therefore fail for a gc that did literally nothing, and pass on a
+		// faster box for a gc that had bolted a store open onto the passthrough.
+		// What PR2 owes is the MARGINAL cost: the config load, the scope
+		// resolution and the environment build gc performs for this command,
+		// over and above starting at all.
 		//
 		// Both numbers are reported. The raw one is the artifact the plan asks
 		// for; the marginal one is the gate. That is a deliberate departure from
@@ -1671,14 +1687,18 @@ func runProxiedNativeLaneGates(t *testing.T, bdPath, doltPath string) {
 		// 0.1s`, for the reason above, and it has a cost the raw line does not:
 		// two subtractions, each of which can go vacuous. Neither is allowed to
 		// (round3 review, completeness): a sample whose children cannot be
-		// attributed fails, and so does a floor that stopped being one — see
-		// helpers.PassthroughGCSide and helpers.MarginalOverFloor.
-		floor := bestOfGCSide(t, 5, func() time.Duration {
-			start := time.Now()
-			helpers.RunGC(lane, cityRoot, "--help") //nolint:errcheck // the exit status of --help is not the measurement
-			return time.Since(start)
-		})
-
+		// attributed fails, and a floor that stopped being one never passes —
+		// see helpers.PassthroughGCSide and helpers.MarginalOverFloor.
+		//
+		// The two are sampled in interleaved pairs, by a floor that starts like
+		// `gc bd`. A floor that runs the eager pack-command discovery `gc bd`
+		// skips (`gc --help` does), or that is sampled in a block of its own,
+		// reads above the gc side on a loaded box (gate tracker ga-97b2v9wd). A
+		// reading still inverted after helpers.FloorMeasurementMaxPairs pairs is
+		// reported inconclusive: helpers.MissingPrecondition skips it locally and
+		// fails it under GC_REQUIRE_ACCEPTANCE_TOOLING, so this host's failure to
+		// produce a floor is never counted as a pass, nor as a verdict on gc's
+		// side.
 		trace := helpers.NewBDTrace(t)
 		traced := lane.Clone().With(helpers.BDTraceEnv, trace.Path)
 		var (
@@ -1686,7 +1706,22 @@ func runProxiedNativeLaneGates(t *testing.T, bdPath, doltPath string) {
 			lastRecords int
 			describe    string
 		)
-		gcSide := bestOfGCSide(t, 5, func() time.Duration {
+		floorSample := func() time.Duration {
+			start := time.Now()
+			out, err := helpers.RunGC(lane, cityRoot, processfloor.Args()...)
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("process floor gc %q failed, so its time is not a bare gc start: %v\n%s", processfloor.Args(), err, out)
+			}
+			return elapsed
+		}
+		// Each gc-side sample returns its time already attributed. It used to
+		// return (wall, child) and clamp a negative difference to zero, and
+		// under an upper bound zero passes: over-reported child time made the
+		// gate pass whatever gc did (round3 review, completeness). A sample that
+		// cannot be attributed fails the row where it is measured
+		// (helpers.PassthroughGCSide).
+		gcSideSample := func() time.Duration {
 			trace.Reset()
 			bdCalls.Reset()
 			start := time.Now()
@@ -1708,22 +1743,24 @@ func runProxiedNativeLaneGates(t *testing.T, bdPath, doltPath string) {
 				t.Fatalf("gc bd list --json: %v\n%s", err, describe)
 			}
 			return sampleGCSide
-		})
+		}
 
-		marginal, err := helpers.MarginalOverFloor(gcSide, floor, proxiedNativeGCSideBudget)
-		if err != nil {
-			t.Fatalf("gc bd list --json, best of 5: %v", err)
+		m := helpers.MeasureMarginalOverFloor(proxiedNativeGCSideBudget, floorSample, gcSideSample)
+		if m.Inverted {
+			_, err := helpers.MarginalOverFloor(m.GCSide, m.Floor, proxiedNativeGCSideBudget)
+			helpers.MissingPrecondition(t, "INCONCLUSIVE, no verdict on gc's side of `gc bd list --json`: after %d interleaved pairs of gc %q and the traced command, %v",
+				m.Pairs, processfloor.Args(), err)
 		}
 		// The artifact: bd-bound and machine-bound, recorded so the delta is
 		// reproducible, never asserted. The 0.4s figure in the bead is a
 		// stretch target for a future in-process arm and is NOT a PR2 gate.
-		t.Logf("gc bd list --json, flag ON (best of 5): gc-side %s = process floor %s + marginal %s; last sample had %d traced call(s) totalling %s\n%s",
-			gcSide.Round(time.Millisecond), floor.Round(time.Millisecond), marginal.Round(time.Millisecond),
+		t.Logf("gc bd list --json, flag ON (best of %d): gc-side %s = process floor %s + marginal %s; last sample had %d traced call(s) totalling %s\n%s",
+			m.Pairs, m.GCSide.Round(time.Millisecond), m.Floor.Round(time.Millisecond), m.Marginal.Round(time.Millisecond),
 			lastRecords, lastChild.Round(time.Millisecond), describe)
-		if marginal > proxiedNativeGCSideBudget {
-			t.Errorf("marginal gc-side time for `gc bd list --json` = %s, want <= %s (best-of-5 gc-side %s minus this box's %s process floor)",
-				marginal.Round(time.Millisecond), proxiedNativeGCSideBudget,
-				gcSide.Round(time.Millisecond), floor.Round(time.Millisecond))
+		if m.Marginal > proxiedNativeGCSideBudget {
+			t.Errorf("marginal gc-side time for `gc bd list --json` = %s, want <= %s (best-of-%d gc-side %s minus this box's %s process floor)",
+				m.Marginal.Round(time.Millisecond), proxiedNativeGCSideBudget, m.Pairs,
+				m.GCSide.Round(time.Millisecond), m.Floor.Round(time.Millisecond))
 		}
 	})
 
@@ -1768,6 +1805,34 @@ func runProxiedNativeLaneGates(t *testing.T, bdPath, doltPath string) {
 		}
 		if offPayload.Proxied != nil {
 			t.Errorf("the flag-off lane published a proxied account it must not have: %s", describeProxiedAccount(offPayload))
+		}
+
+		if bdOnly {
+			// The lane declined the proxy because only bd can use its data
+			// port: the same bd front door and gate as the flag-off lane, the
+			// verdict on the account, and doctor's own endpoint account still
+			// reading the proxy as live, because the refusal is about the
+			// protocol and never about the proxy's health.
+			if payload.Store != "BdStore" || payload.PreflightGate != "proxied_provider" {
+				t.Fatalf("beads-store payload = store %q gate %q on a proxy whose data port only bd can use, want BdStore/proxied_provider — a declined lane takes the flag-off lane's front door.\n  message:  %s\n  proxied:  %s\n  endpoint: %s",
+					payload.Store, payload.PreflightGate, result.Message, describeProxiedAccount(payload), describeEndpointAccount(payload))
+			}
+			if payload.Proxied == nil || payload.Proxied.Verdict != proxiedDataAuthVerdict {
+				t.Fatalf("the flag-on lane's account is %s, want verdict %s: a lane that declined must say why", describeProxiedAccount(payload), proxiedDataAuthVerdict)
+			}
+			if payload.Proxied.Demoted {
+				t.Errorf("a lane that never served reports a demoted handle: %s", result.Message)
+			}
+			if e := payload.Endpoint; e == nil || e.Verdict != "live" || e.Evidence != proxiedLiveEvidence() || !strings.HasPrefix(e.IdlePolicy, "never") || e.Generation == "" {
+				t.Errorf("doctor's endpoint account is %s, want bd's live never-idle proxy proved on %s evidence", describeEndpointAccount(payload), proxiedLiveEvidence())
+			}
+			if !strings.Contains(result.Message, "verdict="+proxiedDataAuthVerdict) {
+				t.Errorf("beads-store message = %q, want it to name the verdict", result.Message)
+			}
+			if result.Status != "ok" {
+				t.Errorf("beads-store = %s for a declined lane; the bd front door is a supported store for a proxied scope: %s", result.Status, result.Message)
+			}
+			return
 		}
 
 		if payload.Store != "NativeDoltStore" {
