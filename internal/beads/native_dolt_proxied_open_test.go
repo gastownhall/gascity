@@ -16,10 +16,11 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint/proxyendpointtest"
 )
 
-// proxiedUnlockKeys are the five variables that must be UNSET inside the
-// proxied window: four bd unlocks that bypass the very migration and
+// proxiedUnlockKeys are the six variables that must be UNSET inside the
+// proxied window: five bd unlocks that bypass the very migration and
 // schema-skew gate admission runs, and the library's own test-mode relaxation.
 var proxiedUnlockKeys = []string{
+	"BD_ALLOW_MIGRATE",
 	"BD_ALLOW_REMOTE_MIGRATE",
 	"BD_IGNORE_SCHEMA_SKEW",
 	"BD_SMART_GATE",
