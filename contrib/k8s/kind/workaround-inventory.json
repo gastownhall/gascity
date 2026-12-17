@@ -1,0 +1,255 @@
+{
+  "schema": "gascity.k8s-kind-smoke.workaround-inventory/v1",
+  "description": "Derived, mode-aware inventory of the accommodations the kind smoke harness applies. Ids must equal exactly the WORKAROUND(<id>) markers in harness.sh (report.py refuses a mismatch). Mode status is \"applied\" (the harness runs the block in that mode) or \"not-exercised\" (that mode never reaches the path). A workaround counts as removed only when a run with it switched off (HARNESS_WORKAROUNDS_OFF) exercised the path and passed. Provenance: investigator inventory ga-cxsrr9yy, reconciled against gascity main 0d4388bcb77 on 2026-11-28.",
+  "entries": [
+    {
+      "id": "pullalways",
+      "source": "harness-marker",
+      "stage": "up (kind containerd registry patch + local registry), push",
+      "defect": "agent container hard-codes ImagePullPolicy: PullAlways, so kind-loaded images never start (ErrImagePull)",
+      "defect_on_main": "internal/runtime/k8s/pod.go:441 (0d4388bcb77)",
+      "owner_beads": [
+        "ga-aw9sje3p (open; plan ga-0rxe5040)"
+      ],
+      "modes": {
+        "probe": "applied",
+        "claude": "applied"
+      },
+      "necessity_evidence": "journal 23:35 coder pod ErrImagePull/ImagePullBackOff; FINDINGS audit 2",
+      "removal_condition": "after ga-aw9sje3p lands: serve the agent image by kind load only (no registry push of gc-agent), pull policy IfNotPresent from config, probe bead closes"
+    },
+    {
+      "id": "br-in-context",
+      "source": "harness-marker",
+      "stage": "build",
+      "defect": "Dockerfile.agent COPYs a br binary from the build context; no make target, doc or script provides it",
+      "defect_on_main": "contrib/k8s/Dockerfile.agent:89",
+      "owner_beads": [
+        "ga-61pa5gih.16 (filed by ga-cxsrr9yy, 2026-11-28; open, unrouted like its siblings)"
+      ],
+      "modes": {
+        "probe": "applied",
+        "claude": "applied"
+      },
+      "necessity_evidence": "journal 23:22",
+      "removal_condition": "after the image build provides br itself: drop the br install/copy, the agent image build still succeeds and the probe bead closes"
+    },
+    {
+      "id": "docker-only-make",
+      "source": "harness-marker",
+      "stage": "build",
+      "defect": "make docker-base/docker-agent/docker-controller require docker+buildx and kind-load into the current kind context; no make target builds gc-mcp-mail",
+      "defect_on_main": "Makefile:1325-1346 (check-docker; kind load docker-image); no docker-mail target",
+      "owner_beads": [
+        "ga-2dd6hj4q (mail make target; review ga-1gp1m6hr, not on main)",
+        "podman/buildx part: unfiled engine-support gap (FINDINGS 'Smaller frictions'); not needed for the docker CI lane"
+      ],
+      "modes": {
+        "probe": "applied",
+        "claude": "applied"
+      },
+      "necessity_evidence": "journal 23:23 (make targets docker+buildx only), 23:30 (kind load fails under podman)",
+      "removal_condition": "per engine: build every image through make targets with that engine, probe bead closes"
+    },
+    {
+      "id": "apply-order",
+      "source": "harness-marker",
+      "stage": "deploy",
+      "defect": "kubectl apply -f contrib/k8s/ applies namespaced objects before namespace.yaml (lexical order)",
+      "defect_on_main": "contrib/k8s/*.yaml file names (namespace.yaml sorts after dolt-*, mcp-mail-*, controller-rbac.yaml)",
+      "owner_beads": [
+        "ga-61pa5gih.7 (F5a; open, ready-to-build)"
+      ],
+      "modes": {
+        "probe": "applied",
+        "claude": "applied"
+      },
+      "necessity_evidence": "journal 23:24 first apply FAIL, re-run succeeds",
+      "removal_condition": "after ga-61pa5gih.7: single kubectl apply -f contrib/k8s/ on an empty cluster succeeds first time, probe bead closes"
+    },
+    {
+      "id": "mcp-mail-nonnumeric-user",
+      "source": "harness-marker",
+      "stage": "deploy",
+      "defect": "Dockerfile.mail sets USER mcp-mail (a name); the Deployment sets runAsNonRoot without runAsUser, so CreateContainerConfigError; the manifest also names an image nothing publishes",
+      "defect_on_main": "contrib/k8s/Dockerfile.mail:108; contrib/k8s/mcp-mail-deployment.yaml:32",
+      "owner_beads": [
+        "ga-61pa5gih.7 (F5b)",
+        "ga-2dd6hj4q (image target)"
+      ],
+      "modes": {
+        "probe": "applied",
+        "claude": "applied"
+      },
+      "mode_notes": {
+        "probe": "applied (mcp-mail rollout is waited on even though the probe sends no mail)"
+      },
+      "necessity_evidence": "journal 23:31",
+      "removal_condition": "after ga-61pa5gih.7: drop the securityContext patch (keep only the image override until the image is published), mcp-mail rolls out, probe bead closes"
+    },
+    {
+      "id": "split-brain",
+      "source": "harness-marker",
+      "stage": "city",
+      "defect": "a host controller with a host-managed Dolt hands pods dolt.gc.svc.cluster.local, a different ledger",
+      "defect_on_main": "mode-A topology; pods' Dolt endpoint remap (FINDINGS audit 5)",
+      "owner_beads": [
+        "no gascity bead; HQ gm-oq61pu.8 (pods' ledger path) is the plan item"
+      ],
+      "modes": {
+        "probe": "applied",
+        "claude": "applied"
+      },
+      "necessity_evidence": "journal 23:38 (host ledger has ca-e4d; in-cluster Dolt empty)",
+      "removal_condition": "after a ledger-path fix: init the host city with its own managed Dolt (no port-forward pin); the in-pod probe closes the bead the HOST slung, verified by host gc bd show"
+    },
+    {
+      "id": "env-leak",
+      "source": "harness-marker",
+      "stage": "city (agent env)",
+      "defect": "the controller's HOME/GC_HOME/PATH/XDG_* (and credentials, session tokens) are projected into pod env",
+      "defect_on_main": "internal/processenv/provider.go:200",
+      "owner_beads": [
+        "ga-61pa5gih.4 (F2; open)"
+      ],
+      "modes": {
+        "probe": "applied",
+        "claude": "applied"
+      },
+      "mode_notes": {
+        "probe": "applied (gc hook fails without GC_HOME pin)",
+        "claude": "applied (claude login also needs HOME)"
+      },
+      "necessity_evidence": "journal 23:37 (claude 'Select login method'), 23:49 (gc hook mkdir <host GC_HOME> denied)",
+      "removal_condition": "after ga-61pa5gih.4: drop HOME and GC_HOME from the probe agent env, probe bead closes"
+    },
+    {
+      "id": "pod-init-no-database",
+      "source": "harness-marker",
+      "stage": "city (agent env)",
+      "defect": "pods get GC_DOLT_HOST/PORT but no database, so in-pod gc init --from refuses the external target",
+      "defect_on_main": "cmd/gc/init_hosted_dolt.go:464 (with internal/runtime/k8s/provider.go projection)",
+      "owner_beads": [
+        "ga-61pa5gih.3 (F1; built, review ga-43w9deew open, not on main)"
+      ],
+      "modes": {
+        "probe": "applied",
+        "claude": "applied"
+      },
+      "necessity_evidence": "journal 23:37 in-pod init FAIL",
+      "removal_condition": "after ga-61pa5gih.3 lands: drop GC_DOLT_DATABASE and GC_BEADS_PROJECT_ID from the probe agent env, probe bead closes"
+    },
+    {
+      "id": "example-city",
+      "source": "harness-marker",
+      "stage": "city (init)",
+      "defect": "contrib/k8s/example-city.toml has no [providers.claude], an unknown isolation key and zero agents; gc init --file cannot be combined with --dolt-*",
+      "defect_on_main": "contrib/k8s/example-city.toml:28 (isolation), no agents wired; init flag exclusivity",
+      "owner_beads": [
+        "ga-4ccf48v7 (example keys + runnable agent; review ga-27y1srq7, not on main)",
+        "ga-9wlr4xcu (deploy guide: documented init path)",
+        "note: gc init --file excludes --dolt-* deliberately (cmd/gc/cmd_init.go:471-476); not a defect"
+      ],
+      "modes": {
+        "probe": "applied",
+        "claude": "applied"
+      },
+      "necessity_evidence": "journal 23:29, 23:33, 23:40",
+      "removal_condition": "after both fixes: gc init --file contrib/k8s/example-city.toml with the --dolt-* flags, add only the probe agent, probe bead closes"
+    },
+    {
+      "id": "split-remote-stage",
+      "source": "harness-marker",
+      "stage": "city (init)",
+      "defect": "with bd >= 1.3.2 a new city is split; a pod is a remote stage and gc hook/gc ready are refused until CN-2",
+      "defect_on_main": "cmd/gc/remote_stage.go:139; pinned BD_VERSION=v1.3.4 (deps.env:24)",
+      "owner_beads": [
+        "ga-61pa5gih.15 (F12; open, unrouted)"
+      ],
+      "modes": {
+        "probe": "applied",
+        "claude": "applied"
+      },
+      "necessity_evidence": "harness run 2 (probe bead open 300 s, gc hook refused in pod); the manual run never hit it (host bd forced single-store by accident)",
+      "removal_condition": "after ga-61pa5gih.15: gc init without --storage single, probe bead closes"
+    },
+    {
+      "id": "identity-mismatch",
+      "source": "harness-marker",
+      "stage": "city (start)",
+      "defect": "gc init --dolt-host on an empty server: identity.toml id differs from the UUID bd stamps on first start",
+      "defect_on_main": "cmd/gc/init_hosted_dolt.go + beads init on gc start",
+      "owner_beads": [
+        "ga-61pa5gih.11 (F9; open, needs-tests)"
+      ],
+      "modes": {
+        "probe": "applied",
+        "claude": "applied"
+      },
+      "necessity_evidence": "journal 23:41",
+      "removal_condition": "after ga-61pa5gih.11: no dry-run + identity.toml rewrite; gc start on the empty server succeeds, probe bead closes"
+    },
+    {
+      "id": "session-k8s-env",
+      "source": "harness-marker",
+      "stage": "city (controller env)",
+      "defect": "[session.k8s] in city.toml is ignored; the provider reads only GC_K8S_* env (audit 1)",
+      "defect_on_main": "no code reads SessionConfig.K8s (cmd/gc/runtime_registry.go factory)",
+      "owner_beads": [
+        "ga-bnaq8c7o (open)"
+      ],
+      "modes": {
+        "probe": "applied",
+        "claude": "applied"
+      },
+      "necessity_evidence": "FINDINGS audit 1 (code reading); manual run passed GC_K8S_IMAGE (journal 23:37)",
+      "removal_condition": "after ga-bnaq8c7o: set image and namespace only in [session.k8s], no GC_K8S_* env, probe bead closes. This is the RFC #9522 'only endpoint, namespace and image set' measure"
+    },
+    {
+      "id": "host-provider-readiness",
+      "source": "harness-marker",
+      "stage": "city (init)",
+      "defect": "gc init's provider-readiness gate demands Claude Code on the HOST for a city whose sessions run in pods",
+      "defect_on_main": "cmd/gc init provider readiness (FINDINGS smaller frictions; journal 00:33)",
+      "owner_beads": [
+        "unfiled: the harness inits BEFORE adding [session] k8s, so the init gate cannot know the provider runs in pods; whether the gate is wrong for a k8s-at-init city is unverified on 0d4388bcb77"
+      ],
+      "modes": {
+        "probe": "applied",
+        "claude": "applied"
+      },
+      "necessity_evidence": "journal 00:33 (mode B host init gate); harness PATH has no claude",
+      "removal_condition": "after a fix: gc init without --skip-provider-readiness on a host with no claude, probe bead closes"
+    },
+    {
+      "id": "claude-secret-refresh-token",
+      "source": "harness-marker",
+      "stage": "deploy",
+      "defect": "make k8s-secret and gc-controller-k8s sync_creds copy the refresh token into the cluster; README-credentials.md does not exist",
+      "defect_on_main": "Makefile k8s-secret; contrib/session-scripts/gc-controller-k8s",
+      "owner_beads": [
+        "ga-61pa5gih.12 (F10; open)"
+      ],
+      "modes": {
+        "probe": "not-exercised",
+        "claude": "applied"
+      },
+      "mode_notes": {
+        "probe": "not-exercised (probe mode creates no secret)"
+      },
+      "necessity_evidence": "journal 23:37 (safety, not a pass/fail blocker)",
+      "removal_condition": "after ga-61pa5gih.12: create the secret with the documented make target, verify the cluster copy holds no refresh token, claude bead closes"
+    }
+  ],
+  "mode_gaps": [
+    "claude mode: the harness secret's .claude.json has no projects trust entry, while the manual run's pre-trusted /workspace (journal 23:54). F4 (ga-61pa5gih.6) is therefore UNCOVERED in harness claude mode, which FINDINGS says was never run. Report claude mode as not-exercised, never as passing by inference.",
+    "probe mode: exercises no Claude login, trust, inference, mail, rig, or in-cluster controller (mode B, F3 ga-61pa5gih.5: cannot close a bead at all).",
+    "docker engine: the CI engine; docker-only-make and the docker registry path were written to kind's docker recipe but never run (FINDINGS 'For CI')."
+  ],
+  "out_of_scope_not_workarounds": [
+    "PID files: pf-dolt.pid, controller.pid and 'pid' records in created.list (lines 219, 288, 318-322) must be ported away (AGENTS.md: no status files); code scope item 7",
+    "gc start --foreground (hidden standalone flag; k8s is legacy-reconciler only, PAR-K8S): a dependency to report, not a workaround",
+    "NAMESPACE=gc is hard-coded by contrib/k8s manifests: the RFC measure cannot set a namespace until the manifests are parameterised; report as a measure gap",
+    "BD_DISABLE_METRICS=1, API port rewrite, dolt author identity: hygiene/isolation, not counted"
+  ]
+}
