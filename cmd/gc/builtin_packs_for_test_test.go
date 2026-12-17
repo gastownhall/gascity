@@ -79,14 +79,19 @@ func writeBuiltinImportsLock(t testing.TB, cityDir string, names ...string) {
 }
 
 // bundledGcBeadsBdScriptForTest returns the cache-resolved bundled bd
-// lifecycle script (the stable per-city shim's exec target) for tests that
-// assert on the script's content.
+// lifecycle script under the current gc home for tests that assert on the
+// script's content or the shim's exec target.
 func bundledGcBeadsBdScriptForTest(t testing.TB) string {
 	t.Helper()
-	target, err := bundledGcBeadsBdScriptTarget()
+	rel, err := bundledGcBeadsBdScriptRelPath()
 	if err != nil {
-		t.Fatalf("bundledGcBeadsBdScriptTarget: %v", err)
+		t.Fatalf("bundledGcBeadsBdScriptRelPath: %v", err)
 	}
+	gcHome := config.ImplicitGCHome()
+	if gcHome == "" {
+		t.Fatal("bundledGcBeadsBdScriptForTest: GC_HOME is empty")
+	}
+	target := filepath.Join(gcHome, filepath.FromSlash(rel))
 	if _, err := os.Stat(target); err != nil {
 		t.Fatalf("bundled gc-beads-bd script not cached: %v", err)
 	}

@@ -35,6 +35,17 @@ func TestSanitizedBaseEnv_StripsGCPrefixed(t *testing.T) {
 			t.Errorf("sanitizedBaseEnv leaked GC_* var: %q", kv)
 		}
 	}
+	want := "GC_HOME=" + os.Getenv("GC_HOME")
+	found := false
+	for _, kv := range env {
+		if kv == want {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("sanitizedBaseEnv did not forward the test GC_HOME %q", want)
+	}
 }
 
 func TestSanitizedBaseEnv_StripsBEADSPrefixed(t *testing.T) {
@@ -179,6 +190,17 @@ func TestSanitizedBaseEnv_MatchesExactlyGCAndBEADSPrefixes(t *testing.T) {
 			t.Errorf("sanitizedBaseEnv kept %q; both GC_* and BEADS_* must be filtered", kv)
 		}
 	}
+	want := "GC_HOME=" + os.Getenv("GC_HOME")
+	gcHomeFound := false
+	for _, kv := range env {
+		if kv == want {
+			gcHomeFound = true
+			break
+		}
+	}
+	if !gcHomeFound {
+		t.Errorf("sanitizedBaseEnv did not forward the test GC_HOME %q", want)
+	}
 
 	// Defensive: a var that merely contains "GC_" mid-name must pass through.
 	t.Setenv("HMM_GC_LIKE", "mid-token-not-a-prefix")
@@ -216,7 +238,54 @@ func TestSanitizedBaseEnv_AddsManagedDoltTestControl(t *testing.T) {
 func isSanitizedBaseEnvTestControl(kv string) bool {
 	return strings.HasPrefix(kv, managedDoltTestModeEnv+"=") ||
 		strings.HasPrefix(kv, managedDoltTestParentPIDEnv+"=") ||
-		strings.HasPrefix(kv, "GC_DOLT_INIT_LOCK_DIR=")
+		strings.HasPrefix(kv, "GC_DOLT_INIT_LOCK_DIR=") ||
+		strings.HasPrefix(kv, "GC_HOME=")
+}
+
+// sanitizedBaseEnv forwards GC_HOME when it is non-empty so the generated
+// gc-beads-bd shim resolves its target under the hermetic test gc home, and
+// leaves it absent when it is empty or whitespace-only.
+func TestSanitizedBaseEnv_ForwardsNonEmptyGCHomeOnly(t *testing.T) {
+	gcHomeEntries := func(env []string) []string {
+		var got []string
+		for _, kv := range env {
+			if v, ok := strings.CutPrefix(kv, "GC_HOME="); ok {
+				got = append(got, v)
+			}
+		}
+		return got
+	}
+
+	t.Run("non_empty_forwarded", func(t *testing.T) {
+		t.Setenv("GC_HOME", "/tmp/hermetic-gc-home")
+		got := gcHomeEntries(sanitizedBaseEnv())
+		if len(got) != 1 || got[0] != "/tmp/hermetic-gc-home" {
+			t.Fatalf("GC_HOME entries = %q, want exactly [/tmp/hermetic-gc-home]", got)
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{"empty", ""},
+		{"whitespace_only", "   "},
+	} {
+		t.Run(tc.name+"_absent", func(t *testing.T) {
+			t.Setenv("GC_HOME", tc.value)
+			if got := gcHomeEntries(sanitizedBaseEnv()); len(got) != 0 {
+				t.Fatalf("GC_HOME entries = %q, want none for %q", got, tc.value)
+			}
+		})
+	}
+
+	t.Run("extra_overrides_forwarded", func(t *testing.T) {
+		t.Setenv("GC_HOME", "/tmp/hermetic-gc-home")
+		got := gcHomeEntries(sanitizedBaseEnv("GC_HOME=/tmp/explicit-gc-home"))
+		if len(got) == 0 || got[len(got)-1] != "/tmp/explicit-gc-home" {
+			t.Fatalf("last GC_HOME entry = %q, want /tmp/explicit-gc-home", got)
+		}
+	})
 }
 
 // sanitizedBaseEnv strips GC_*, which would hand every init child the script's

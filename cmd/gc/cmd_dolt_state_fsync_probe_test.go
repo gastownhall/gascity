@@ -484,10 +484,7 @@ func TestGcBeadsBdRecoverIgnoresAStalePIDFileWhenNothingListens(t *testing.T) {
 // does, so this fails under any /bin/sh when the check trusts kill -0 alone.
 func TestFindDoltPIDTreatsANonPIDFileAsStale(t *testing.T) {
 	materializeBuiltinPacksForTest(t, t.TempDir())
-	target, err := bundledGcBeadsBdScriptTarget()
-	if err != nil {
-		t.Fatalf("resolving bundled gc-beads-bd.sh: %v", err)
-	}
+	target := bundledGcBeadsBdScriptForTest(t)
 	src, err := os.ReadFile(target)
 	if err != nil {
 		t.Fatalf("reading %s: %v", target, err)
@@ -581,10 +578,7 @@ func TestGcBeadsBdRecoverFsyncWarnThresholdFromEnv(t *testing.T) {
 // does not read it, so the helper is sourced and asked directly.
 func TestFsyncStallErrorThresholdFromEnv(t *testing.T) {
 	materializeBuiltinPacksForTest(t, t.TempDir())
-	target, err := bundledGcBeadsBdScriptTarget()
-	if err != nil {
-		t.Fatalf("resolving bundled gc-beads-bd.sh: %v", err)
-	}
+	target := bundledGcBeadsBdScriptForTest(t)
 	helper := filepath.Join(filepath.Dir(target), "dolt-fsync-stall.sh")
 
 	cases := map[string]string{
@@ -636,10 +630,7 @@ func TestGcBeadsBdRecoverENOSPCWinsOverFsyncStall(t *testing.T) {
 func TestMaterializedBdPackCarriesFsyncStallHelper(t *testing.T) {
 	cityPath := t.TempDir()
 	materializeBuiltinPacksForTest(t, cityPath)
-	target, err := bundledGcBeadsBdScriptTarget()
-	if err != nil {
-		t.Fatalf("resolving bundled gc-beads-bd.sh: %v", err)
-	}
+	target := bundledGcBeadsBdScriptForTest(t)
 	helper := filepath.Join(filepath.Dir(target), "dolt-fsync-stall.sh")
 	data, err := os.ReadFile(helper)
 	if err != nil {

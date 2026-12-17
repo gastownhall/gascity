@@ -847,9 +847,10 @@ func beadsProvider(cityPath string) string {
 
 // gcBeadsBdScriptPath returns the stable per-city gc-beads-bd entrypoint:
 // a generated shim under .gc/scripts that execs the bundled bd pack's
-// lifecycle script in the user-global repo cache. The shim path never
-// changes across binary upgrades, so session environments and provider
-// pins stay valid while the cache target moves with the binary content.
+// lifecycle script from the invoking process's gc home cache. The shim
+// path never changes across binary upgrades, so session environments and
+// provider pins stay valid while the cache target moves with the binary
+// content.
 func gcBeadsBdScriptPath(cityPath string) string {
 	return filepath.Join(cityPath, ".gc", "scripts", "gc-beads-bd.sh")
 }
