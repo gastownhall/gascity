@@ -48,7 +48,7 @@ var globalBoolFlags = map[string]bool{
 // compound bd subcommands, "parent child" ("mol pour"). The key set here
 // defines every subcommand this package knows about — see Known/Subcommands.
 //
-// Sourced from `bd <sub> --help` (bd 1.3.2, 2026-10-24, and bd 1.3.0
+// Sourced from `bd <sub> --help` (bd 1.3.4, 2026-11-04, and bd 1.3.0
 // Enterprise, 2026-10-26: TestBdFlagManifestCurrent passes against both).
 var valueFlagsBySub = map[string]map[string]bool{
 	"create": {
@@ -64,6 +64,11 @@ var valueFlagsBySub = map[string]map[string]bool{
 		"-s": true, "--status": true, "--storage-class": true, "--title": true,
 		"-t": true, "--type": true, "--waits-for": true,
 		"--waits-for-gate": true, "--wisp-type": true,
+		// Hidden aliases bd accepts without listing them in its help:
+		// --label for --labels; --body, -m/--message and --description-file
+		// for --description.
+		"--label": true, "--body": true, "-m": true, "--message": true,
+		"--description-file": true,
 	},
 	"update": {
 		"--acceptance": true, "--add-label": true, "--append-notes": true,
@@ -75,6 +80,11 @@ var valueFlagsBySub = map[string]map[string]bool{
 		"--session": true, "--set-labels": true, "--set-metadata": true,
 		"-s": true, "--status": true, "-t": true, "--type": true,
 		"--title": true, "--spec-id": true, "--unset-metadata": true,
+		// Hidden aliases bd accepts without listing them in its help: --body,
+		// -m/--message and --description-file for --description,
+		// --acceptance-criteria for --acceptance.
+		"--body": true, "-m": true, "--message": true,
+		"--description-file": true, "--acceptance-criteria": true,
 		// The compare-and-set guards. Pinned as well as discovered: help
 		// discovery swallows its own errors, so a bd that is missing, renamed
 		// or slow leaves the pinned table as the only answer, and these two
@@ -87,6 +97,9 @@ var valueFlagsBySub = map[string]map[string]bool{
 	"close": {
 		"-r": true, "--reason": true, "--reason-file": true, "--session": true,
 		"--if-revision": true,
+		// Hidden aliases bd accepts for --reason without listing them in its
+		// help.
+		"--resolution": true, "-m": true, "--message": true, "--comment": true,
 	},
 	"reopen": {
 		"-r": true, "--reason": true, "--if-revision": true,
@@ -132,6 +145,17 @@ var valueFlagsBySub = map[string]map[string]bool{
 		"--var": true,
 	},
 	"mol burn": {},
+	// The comment verbs, transcribed from the pinned inventories (identical
+	// in bd 1.3.4, 1.3.2 and 1.3.0 Enterprise;
+	// TestCommentFlagSetsMatchThePinnedInventories). The by-id door reads
+	// them to tell a subject from a flag value.
+	"comment": {
+		"--file": true,
+	},
+	"comments": {},
+	"comments add": {
+		"-a": true, "--author": true, "-f": true, "--file": true,
+	},
 	"gate check": {
 		"-l": true, "--limit": true, "-t": true, "--type": true,
 	},
@@ -150,7 +174,7 @@ var valueFlagsBySub = map[string]map[string]bool{
 // boolFlagsBySub holds each subcommand's boolean (no-value) flags beyond the
 // global set. Same keying convention as valueFlagsBySub.
 //
-// Sourced from `bd <sub> --help` (bd 1.3.2, 2026-10-24). A flag whose
+// Sourced from `bd <sub> --help` (bd 1.3.4, 2026-11-04). A flag whose
 // help renders as `string[="default"]` — cobra's NoOptDefVal — belongs here,
 // not in valueFlagsBySub: it never consumes the next argv token, so
 // `bd list --deps all` leaves "all" positional.
@@ -202,6 +226,13 @@ var boolFlagsBySub = map[string]map[string]bool{
 	"mol burn": {
 		"--dry-run": true, "--force": true,
 	},
+	"comment": {
+		"--stdin": true,
+	},
+	"comments": {
+		"--local-time": true,
+	},
+	"comments add": {},
 	"gate check": {
 		"--dry-run": true, "-e": true, "--escalate": true,
 	},
@@ -247,6 +278,45 @@ func Subcommands() []string {
 func Known(sub string) bool {
 	_, ok := valueFlagsBySub[sub]
 	return ok
+}
+
+// positionalCountBySub is the number of leading positional arguments each
+// subcommand accepts before only flags may follow, taken from each
+// subcommand's `bd <sub> --help` Usage line. Every manifest subcommand is
+// listed, even those that match the default, and
+// TestScanUnknownFlagsPositionalBudgetPerSubcommand pins each one's budget, so
+// adding a subcommand forces the decision there.
+//
+// Variadic [id...] subcommands (update, close, reopen, delete, show,
+// mol burn) are bounded at one id rather than left open-ended: the
+// scan reads prompt prose as well as commands, and an open budget lets the
+// words after "bd update" absorb everything up to an unrelated command's
+// flags. The known cost is that a real multi-id call ("bd close a b --reason
+// x") stops being flag-checked after its first id. dep list is the exception
+// at two, because its documented batch form names two ids ("bd dep list <id>
+// <id> --type=blocks").
+//
+// A quoted title and a $(...) substitution are handled before the budget (see
+// tokenize and scanInvocationFlags): the quoted run is one argument and the
+// substitution is not counted.
+var positionalCountBySub = map[string]int{
+	"create": 1, // [title]
+	"update": 1, "close": 1, "reopen": 1, "delete": 1, "show": 1,
+	"ready": 0, "list": 0,
+	"mol current": 1, "mol pour": 1, "mol wisp": 1, "mol burn": 1,
+	"gate check": 0, "gate list": 1,
+	"dep add": 2, "dep list": 2, "dep remove": 2,
+	"comment": 2, "comments": 1, "comments add": 2, // <id> [text...]; [issue-id]; [issue-id] [text...]
+}
+
+// PositionalCount returns how many leading bare (non-flag) arguments sub
+// accepts before only flags may follow. A subcommand outside the manifest
+// defaults to one, an issue id.
+func PositionalCount(sub string) int {
+	if n, ok := positionalCountBySub[sub]; ok {
+		return n
+	}
+	return 1
 }
 
 // ValueFlags returns the set of value-consuming flag names (long and short
@@ -419,7 +489,10 @@ func isValueToken(token string) bool {
 
 	// Type annotations that are not boolean.
 	switch t {
-	case "string", "stringArray", "stringSlice", "duration", "int", "int64", "uint", "uint64", "float64", "float32", "time.Duration", "path", "file", "type", "id", "ids", "args", "name", "keys", "value":
+	case "string", "stringArray", "stringSlice", "duration", "int", "int64", "uint", "uint64", "float64", "float32", "time.Duration", "path", "file", "type", "id", "ids", "args", "name", "keys", "value",
+		// pflag's repeatable and map types print a plural or compound word
+		// ("--add-label strings"); each takes a value.
+		"strings", "ints", "int32s", "int64s", "uints", "float32s", "float64s", "durations", "stringToString", "stringToInt", "stringToInt64":
 		return true
 	case "bool", "boolean":
 		return false

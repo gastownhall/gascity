@@ -56,7 +56,7 @@ func computeAwakeSetPreRefactor(input AwakeInput) map[string]AwakeDecision {
 		if !bead.ExplicitWake || bead.State == "closed" || bead.DependencyOnly {
 			continue
 		}
-		if agent, ok := agentsByName[bead.Template]; ok && !agent.Suspended {
+		if bead.ExplicitWakeStartable {
 			desired[bead.SessionName] = "explicit-wake"
 		}
 	}
@@ -113,12 +113,12 @@ func computeAwakeSetPreRefactor(input AwakeInput) map[string]AwakeDecision {
 			continue
 		}
 		active := collectActiveBeads(input.SessionBeads, template, input.Now)
-		filled := countAssignedScaleSlots(input.SessionBeads, input.WorkBeads, input.NamedSessions, template)
+		filled := countAssignedScaleSlots(input.SessionBeads, input.WorkBeads, input.NamedSessions, template, input.Now)
 		for _, bead := range active {
 			if filled >= count {
 				break
 			}
-			if sessionHasAssignedWork(input.WorkBeads, input.NamedSessions, bead) {
+			if sessionHasAssignedWork(input.WorkBeads, input.NamedSessions, bead, input.Now) {
 				continue
 			}
 			desired[bead.SessionName] = "scaled:demand"
@@ -129,7 +129,7 @@ func computeAwakeSetPreRefactor(input AwakeInput) map[string]AwakeDecision {
 			if filled >= count {
 				break
 			}
-			if sessionHasAssignedWork(input.WorkBeads, input.NamedSessions, bead) {
+			if sessionHasAssignedWork(input.WorkBeads, input.NamedSessions, bead, input.Now) {
 				continue
 			}
 			desired[bead.SessionName] = "scaled:creating"
@@ -186,7 +186,7 @@ func computeAwakeSetPreRefactor(input AwakeInput) map[string]AwakeDecision {
 		)
 		for _, wb := range input.WorkBeads {
 			assignee := strings.TrimSpace(wb.Assignee)
-			if assignee == "" || !workBeadHasAwakeDemand(wb) {
+			if assignee == "" || !workBeadHasAwakeDemand(wb, input.Now) {
 				continue
 			}
 			if !sessionAssigneeMatches(input.NamedSessions, bead, assignee) {
@@ -433,6 +433,7 @@ func buildDemandTargetsPreRefactor(
 	var defaultNamedScaleTargets []defaultScaleCheckTarget
 	coldWakeTemplates := map[string]bool{}
 	namedOnDemandTemplates := map[string]bool{}
+	nameOnlyTemplates := map[string]bool{}
 	type activeStore struct {
 		store beads.Store
 		ref   string
@@ -533,11 +534,16 @@ func buildDemandTargetsPreRefactor(
 			}
 			continue
 		}
-		if store != nil && isCold && !storeScopedControlDispatcher {
+		claimsGeneratedQuery := cfg.Agents[i].WorkQuery == ""
+		if store != nil && !storeScopedControlDispatcher && (isCold || claimsGeneratedQuery) {
 			for _, source := range activeStores {
 				defaultScaleTargets = append(defaultScaleTargets, defaultScaleCheckTarget{template: template, store: source.store, storeKey: source.ref})
 			}
-			coldWakeTemplates[template] = true
+			if isCold {
+				coldWakeTemplates[template] = true
+			} else {
+				nameOnlyTemplates[template] = true
+			}
 		}
 		env, err := controllerQueryRuntimeEnv(cityPath, cfg, &cfg.Agents[i])
 		if err != nil {
@@ -552,6 +558,7 @@ func buildDemandTargetsPreRefactor(
 		defaultNamedScaleTargets: defaultNamedScaleTargets,
 		coldWakeTemplates:        coldWakeTemplates,
 		namedOnDemandTemplates:   namedOnDemandTemplates,
+		nameOnlyTemplates:        nameOnlyTemplates,
 	}
 }
 
