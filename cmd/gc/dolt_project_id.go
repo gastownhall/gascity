@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 
 	gcapi "github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
 	"github.com/gastownhall/gascity/internal/doltpool"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -80,10 +82,26 @@ func newEnsureProjectIDCmd(stdout, stderr io.Writer) *cobra.Command {
 		Short:  "Ensure local metadata and the Dolt metadata table share a project identity",
 		Hidden: true,
 		Args:   cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			rec, closeRecorder := openProjectIdentityEventRecorder(cityPath, stderr)
 			defer closeRecorder()
-			report, err := ensureManagedDoltProjectIDWithRecorder(metadataPath, host, port, user, database, cityPath, rec)
+			target := contract.DoltConnectionTarget{
+				Host: host, Port: port, User: user, Database: database,
+			}
+			// An omitted --port means "resolve from the binding bd persisted";
+			// an explicitly empty --port still fails loudly as a missing port.
+			var (
+				report managedDoltProjectIDReport
+				err    error
+			)
+			if cmd.Flags().Changed("port") {
+				report, err = ensureManagedDoltProjectIDAtTarget(metadataPath, target, cityPath, rec)
+			} else {
+				report, err = ensureProviderOwnedProjectID(metadataPath, cityPath, database, user, proxyendpoint.DefaultProcessTable(), rec)
+				if err == nil && report.Source == projectIdentitySourceDataAuthRequired {
+					fmt.Fprintf(stderr, "gc dolt-state ensure-project-id: database layer not reconciled: %v\n", errProjectIdentityDataAuthRequired) //nolint:errcheck
+				}
+			}
 			if err != nil {
 				fmt.Fprintf(stderr, "gc dolt-state ensure-project-id: %v\n", err) //nolint:errcheck
 				return errExit
@@ -105,7 +123,6 @@ func newEnsureProjectIDCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&cityPath, "city", "", "city root (required for event emission)")
 	_ = cmd.MarkFlagRequired("city")
 	_ = cmd.MarkFlagRequired("metadata")
-	_ = cmd.MarkFlagRequired("port")
 	_ = cmd.MarkFlagRequired("database")
 	return cmd
 }
@@ -122,6 +139,12 @@ func openProjectIdentityEventRecorder(cityPath string, stderr io.Writer) (events
 }
 
 func ensureManagedDoltProjectIDWithRecorder(metadataPath, host, port, user, database string, cityPath string, rec events.Recorder) (managedDoltProjectIDReport, error) {
+	return ensureManagedDoltProjectIDAtTarget(metadataPath, contract.DoltConnectionTarget{
+		Host: host, Port: port, User: user, Database: database,
+	}, cityPath, rec)
+}
+
+func ensureManagedDoltProjectIDAtTarget(metadataPath string, target contract.DoltConnectionTarget, cityPath string, rec events.Recorder) (managedDoltProjectIDReport, error) {
 	metadataPath = strings.TrimSpace(metadataPath)
 	if metadataPath == "" {
 		return managedDoltProjectIDReport{}, fmt.Errorf("missing metadata path")
@@ -130,7 +153,12 @@ func ensureManagedDoltProjectIDWithRecorder(metadataPath, host, port, user, data
 	if err != nil {
 		return managedDoltProjectIDReport{}, err
 	}
-	database = strings.TrimSpace(database)
+	target.Database = strings.TrimSpace(target.Database)
+	target.Socket = strings.TrimSpace(target.Socket)
+	target.Host = strings.TrimSpace(target.Host)
+	target.Port = strings.TrimSpace(target.Port)
+	target.User = strings.TrimSpace(target.User)
+	database := target.Database
 	if database == "" {
 		return managedDoltProjectIDReport{}, fmt.Errorf("missing database")
 	}
@@ -148,7 +176,12 @@ func ensureManagedDoltProjectIDWithRecorder(metadataPath, host, port, user, data
 	metadataOK := metadataProjectID != ""
 
 	// Pooled handle owned by internal/doltpool; do not Close.
-	db, err := managedDoltOpenDatabase(host, port, user, database)
+	var db *sql.DB
+	if target.Socket != "" {
+		db, err = managedDoltOpenDatabaseSocket(target.Socket, target.User, database)
+	} else {
+		db, err = managedDoltOpenDatabase(target.Host, target.Port, target.User, database)
+	}
 	if err != nil {
 		return managedDoltProjectIDReport{}, err
 	}
@@ -169,6 +202,79 @@ func ensureManagedDoltProjectIDWithRecorder(metadataPath, host, port, user, data
 		return seedDatabaseProjectID(ctx, db, projectID)
 	}
 	return applyReconcileDecision(ctx, fs, scopeRoot, metadataPath, decision, cityPath, rec, seedL3)
+}
+
+// errProjectIdentityDataAuthRequired reports a provider-owned proxy whose
+// endpoint record carries bd's control_proto marker: its data port speaks
+// only bd's BDPROXY1 handshake, which gc cannot perform, so the reconcile
+// has no SQL endpoint it may dial (see proxyendpoint.Record.RequiresDataAuth).
+var errProjectIdentityDataAuthRequired = fmt.Errorf("provider-owned proxy data port requires bd's BDPROXY1 handshake: %w", proxyendpoint.ErrDataAuthRequired)
+
+// projectIdentitySourceDataAuthRequired is the report source when the
+// reconcile skipped every layer because the proxy's data port requires
+// BDPROXY1; bd owns the project identity it wrote at init.
+const projectIdentitySourceDataAuthRequired = "database_layer_not_reconciled"
+
+// ensureProviderOwnedProjectID resolves the SQL endpoint bd persisted for the
+// scope and reconciles the project identity against it. A proxy that requires
+// BDPROXY1 on its data port is never dialed: the result is a report with
+// Source projectIdentitySourceDataAuthRequired and no layer written.
+func ensureProviderOwnedProjectID(metadataPath, cityPath, database, user string, processTable proxyendpoint.ProcessTable, rec events.Recorder) (managedDoltProjectIDReport, error) {
+	target, err := resolveProviderOwnedProjectIdentityTargetWithProcessTable(metadataPath, cityPath, database, user, processTable)
+	if errors.Is(err, errProjectIdentityDataAuthRequired) {
+		return managedDoltProjectIDReport{Source: projectIdentitySourceDataAuthRequired, Layer: "none"}, nil
+	}
+	if err != nil {
+		return managedDoltProjectIDReport{}, err
+	}
+	return ensureManagedDoltProjectIDAtTarget(metadataPath, target, cityPath, rec)
+}
+
+func resolveProviderOwnedProjectIdentityTargetWithProcessTable(metadataPath, cityPath, database, user string, processTable proxyendpoint.ProcessTable) (contract.DoltConnectionTarget, error) {
+	scopeRoot, err := scopeRootFromMetadataPath(metadataPath)
+	if err != nil {
+		return contract.DoltConnectionTarget{}, err
+	}
+	target, err := contract.ResolveDoltConnectionTarget(fsys.OSFS{}, cityPath, scopeRoot)
+	if err != nil {
+		return contract.DoltConnectionTarget{}, fmt.Errorf("resolve provider-owned Dolt binding: %w", err)
+	}
+	if strings.EqualFold(strings.TrimSpace(target.DoltMode), "proxied-server") && target.Socket == "" && target.Port == "" {
+		target, err = resolveLocalProxiedProjectIdentityTarget(scopeRoot, target, processTable)
+		if err != nil {
+			return contract.DoltConnectionTarget{}, err
+		}
+	}
+	if target.Socket == "" && target.Port == "" {
+		return contract.DoltConnectionTarget{}, fmt.Errorf("provider-owned Dolt binding for %s has no SQL endpoint", scopeRoot)
+	}
+	target.Database = strings.TrimSpace(database)
+	if strings.TrimSpace(user) != "" {
+		target.User = strings.TrimSpace(user)
+	}
+	return target, nil
+}
+
+func resolveLocalProxiedProjectIdentityTarget(scopeRoot string, target contract.DoltConnectionTarget, processTable proxyendpoint.ProcessTable) (contract.DoltConnectionTarget, error) {
+	root, err := proxyendpoint.ProviderRoot(scopeRoot)
+	if err != nil {
+		return contract.DoltConnectionTarget{}, fmt.Errorf("resolve provider-owned proxy root for %s: %w", scopeRoot, err)
+	}
+	endpoint := proxyendpoint.Inspect(root, processTable)
+	if !endpoint.Verdict.Live() {
+		if endpoint.Err == nil {
+			return contract.DoltConnectionTarget{}, fmt.Errorf("provider-owned proxy endpoint %s is not live (%s)", root, endpoint.Verdict)
+		}
+		return contract.DoltConnectionTarget{}, fmt.Errorf("provider-owned proxy endpoint %s is not live (%s): %w", root, endpoint.Verdict, endpoint.Err)
+	}
+	if endpoint.Record.RequiresDataAuth() {
+		return contract.DoltConnectionTarget{}, fmt.Errorf("provider-owned proxy endpoint %s: %w", root, errProjectIdentityDataAuthRequired)
+	}
+	target.Host = proxyendpoint.Host
+	target.Port = strconv.Itoa(endpoint.Record.Port)
+	target.Socket = ""
+	target.External = false
+	return target, nil
 }
 
 func managedDoltProjectIDFields(report managedDoltProjectIDReport) []string {

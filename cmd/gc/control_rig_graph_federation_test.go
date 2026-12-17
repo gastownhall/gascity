@@ -16,11 +16,13 @@ import (
 
 // The rig arm of the control-class split.
 //
-// TestControlDispatchRigScopeStaysOnItsOwnStore pins the other half: a rig scope
-// keeps its own store, because `gc storage migrate` copies only the CITY work
-// store, so a rig has no frozen retained copies to be misled by. That reasoning
-// is sound and unchanged. What it did not cover is that a rig dispatcher's
-// control beads are not all rig-resident in the first place.
+// Under the S4 placement rule a rig dispatcher's PRIMARY graph ledger is the
+// city binding, like the city's: every tree minted since S4 is born there. Its
+// own store is a relic leg behind the binding while the rig may still hold
+// pre-S4 trees, and drops out once the rig is proven relic-free.
+//
+// The history below is why the binding was federated into rig scans at all,
+// before S4 made it primary.
 //
 // A workflow materializes its control beads into the ledger that owns the
 // graph class, and the class binding is CITY-keyed — one per city, regardless
@@ -38,15 +40,15 @@ import (
 // city — all 20 graph-class control beads carrying the rig's own id prefix were
 // absent from the rig store.
 //
-// The scope store stays the FIRST leg, so every id it holds resolves exactly
-// where it resolves today and the rig dispatchers already draining their own
-// ledgers are untouched.
+// Since S4 the binding is the FIRST leg and the rig store the second, so a twin
+// (an import's copy before its clear) resolves to the binding's row, as every
+// by-id read does.
 
 // rigFederationFixture stands up a split city with a rig scope, a fake `bd` on
 // PATH answering for the rig leg, and a memory-backed city graph binding.
 //
-// The fake bd is what makes the scope leg observable: the shell arm of the
-// fallback reads through it, so a bead in its payload can only have come from
+// The fake bd is what makes the scope leg observable: the scope's bd-backed
+// store reads through it, so a bead in its payload can only have come from
 // the scope leg, and a bead in the binding can only have come from the graph
 // leg. Without that separation a union test cannot tell a merged answer from a
 // single leg that happened to hold both.
@@ -75,12 +77,7 @@ func rigFederationFixture(t *testing.T, bdPayload string) (cityPath, rigPath str
 
 	// The payload is baked in, so the fake bd answers every invocation with the
 	// rig leg's ready set whatever flags the caller passed.
-	tmp := t.TempDir()
-	bdPath := filepath.Join(tmp, "bd")
-	if err := os.WriteFile(bdPath, []byte("#!/bin/sh\nprintf '%s' '"+bdPayload+"'\n"), 0o755); err != nil {
-		t.Fatalf("write fake bd: %v", err)
-	}
-	t.Setenv("PATH", tmp+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installFakeBdOnPath(t, "#!/bin/sh\nprintf '%s' '"+bdPayload+"'\n", map[string]nativeFakeBdReply{"": {Stdout: bdPayload}})
 	t.Setenv("GC_BEADS", "bd")
 
 	return cityPath, rigPath, beads.NewMemStore()
@@ -103,11 +100,11 @@ func containsID(items []beads.Bead, id string) bool {
 	return false
 }
 
-// TestControlReadyFallbackRigScopeFederatesTheCityGraphBinding is the readiness
+// TestControlReadyLegsRigScopeFederatesTheCityGraphBinding is the readiness
 // half: a rig-scoped scan must see the control beads a city-scoped molecule
 // routed to it, not just the ones its own rig minted.
-func TestControlReadyFallbackRigScopeFederatesTheCityGraphBinding(t *testing.T) {
-	cityPath, rigPath, binding := rigFederationFixture(t, `[{"id":"ga-rig-resident"}]`)
+func TestControlReadyLegsRigScopeFederatesTheCityGraphBinding(t *testing.T) {
+	cityPath, rigPath, binding := rigFederationFixture(t, `[{"id":"ga-rig-resident","status":"open","issue_type":"task"}]`)
 	routed, err := binding.Create(beads.Bead{Title: "check 1", Type: "task"})
 	if err != nil {
 		t.Fatalf("seed the binding: %v", err)
@@ -118,7 +115,7 @@ func TestControlReadyFallbackRigScopeFederatesTheCityGraphBinding(t *testing.T) 
 	// binding's bead the test below proves nothing: the id would be reachable
 	// through the scope leg and a union would be indistinguishable from today.
 	seedCLIStorageRoutes(t, cityPath, nil)
-	unsplit, err := controlReadyFallbackReady(rigPath, cityPath, nil, false)
+	unsplit, err := controlReadyLegsReady(rigPath, cityPath, nil)
 	if err != nil {
 		t.Fatalf("premise scan: %v", err)
 	}
@@ -131,7 +128,7 @@ func TestControlReadyFallbackRigScopeFederatesTheCityGraphBinding(t *testing.T) 
 	}
 
 	seedCLIStorageRoutes(t, cityPath, messagingSplitRoutes(binding))
-	got, err := controlReadyFallbackReady(rigPath, cityPath, nil, false)
+	got, err := controlReadyLegsReady(rigPath, cityPath, nil)
 	if err != nil {
 		t.Fatalf("federated scan: %v", err)
 	}
@@ -145,22 +142,22 @@ func TestControlReadyFallbackRigScopeFederatesTheCityGraphBinding(t *testing.T) 
 	}
 }
 
-// TestControlReadyFallbackCityScopeStillReadsOnlyTheBinding is the control that
+// TestControlReadyLegsCityScopeStillReadsOnlyTheBinding is the control that
 // keeps the city arm from being swept into the union.
 //
 // A city scope reads the binding INSTEAD of its own store, and that asymmetry is
 // load-bearing: `gc storage migrate` retains a frozen copy of every migrated
 // control bead in the work ledger, so unioning the two legs there would re-offer
 // ids the binding has already finished and the drain loop would never return.
-func TestControlReadyFallbackCityScopeStillReadsOnlyTheBinding(t *testing.T) {
-	cityPath, _, binding := rigFederationFixture(t, `[{"id":"ga-stale-retained-copy"}]`)
+func TestControlReadyLegsCityScopeStillReadsOnlyTheBinding(t *testing.T) {
+	cityPath, _, binding := rigFederationFixture(t, `[{"id":"ga-stale-retained-copy","status":"open","issue_type":"task"}]`)
 	live, err := binding.Create(beads.Bead{Title: "check 1", Type: "task"})
 	if err != nil {
 		t.Fatalf("seed the binding: %v", err)
 	}
 	seedCLIStorageRoutes(t, cityPath, messagingSplitRoutes(binding))
 
-	got, err := controlReadyFallbackReady(cityPath, cityPath, nil, false)
+	got, err := controlReadyLegsReady(cityPath, cityPath, nil)
 	if err != nil {
 		t.Fatalf("city-scoped scan: %v", err)
 	}
@@ -173,13 +170,13 @@ func TestControlReadyFallbackCityScopeStillReadsOnlyTheBinding(t *testing.T) {
 	}
 }
 
-// TestControlReadyFallbackSingleStoreRigScopeIsUnchanged pins the invisibility
+// TestControlReadyLegsSingleStoreRigScopeIsUnchanged pins the invisibility
 // rule: a city that relocates no class gets exactly the one leg it always had.
-func TestControlReadyFallbackSingleStoreRigScopeIsUnchanged(t *testing.T) {
-	cityPath, rigPath, _ := rigFederationFixture(t, `[{"id":"ga-only-leg"}]`)
+func TestControlReadyLegsSingleStoreRigScopeIsUnchanged(t *testing.T) {
+	cityPath, rigPath, _ := rigFederationFixture(t, `[{"id":"ga-only-leg","status":"open","issue_type":"task"}]`)
 	seedCLIStorageRoutes(t, cityPath, nil)
 
-	got, err := controlReadyFallbackReady(rigPath, cityPath, nil, false)
+	got, err := controlReadyLegsReady(rigPath, cityPath, nil)
 	if err != nil {
 		t.Fatalf("single-store scan: %v", err)
 	}
@@ -437,12 +434,12 @@ func TestControlBeadLedgerResolvesTheGraphLegWithoutMovingTheWorkLeg(t *testing.
 		t.Fatalf("premise failed: the binding also holds %s, so the leg-order assertion below is vacuous", local.ID)
 	}
 
-	gotStore, gotBead, federated, err := controlBeadLedger(cityPath, rigPath, cfg, rigStore, resident.ID)
+	gotStore, gotBead, relicLeg, err := controlBeadLedger(cityPath, rigPath, cfg, rigStore, resident.ID)
 	if err != nil {
 		t.Fatalf("controlBeadLedger for a binding-resident id: %v", err)
 	}
-	if !federated {
-		t.Errorf("controlBeadLedger for a binding-resident id reported the scope leg, want the federated binding leg")
+	if relicLeg {
+		t.Errorf("controlBeadLedger for a binding-resident id reported the relic leg, want the placement (binding) leg")
 	}
 	if gotBead.ID != resident.ID {
 		t.Errorf("resolved bead = %q, want %q", gotBead.ID, resident.ID)
@@ -462,35 +459,29 @@ func TestControlBeadLedgerResolvesTheGraphLegWithoutMovingTheWorkLeg(t *testing.
 		t.Errorf("the resolved graph leg wrote %s into the rig's own store, want the city graph binding", probe.ID)
 	}
 
-	gotStore, gotBead, federated, err = controlBeadLedger(cityPath, rigPath, cfg, rigStore, local.ID)
+	gotStore, gotBead, relicLeg, err = controlBeadLedger(cityPath, rigPath, cfg, rigStore, local.ID)
 	if err != nil {
-		t.Fatalf("controlBeadLedger for a rig-resident id: %v", err)
+		t.Fatalf("controlBeadLedger for a rig-resident (pre-S4) id: %v", err)
 	}
-	if federated {
-		t.Errorf("controlBeadLedger for a rig-resident id reported the federated binding leg, want the scope leg")
+	if !relicLeg {
+		t.Errorf("controlBeadLedger for a rig-resident id did not report the relic leg")
 	}
 	if gotStore != beads.Store(rigStore) {
-		t.Errorf("graph leg for a rig-resident id = %T, want the rig's own store; the scope store must stay the first leg", gotStore)
+		t.Errorf("graph leg for a rig-resident id = %T, want the rig's own store; a pre-S4 rig tree keeps dispatching where it lives until the rig is imported", gotStore)
 	}
 	if gotBead.ID != local.ID {
 		t.Errorf("resolved bead = %q, want %q", gotBead.ID, local.ID)
 	}
 }
 
-// TestControlDispatchRigScopePrefersItsOwnStore pins leg ORDER.
-//
-// The scope store is the first leg. On the live city the two ledgers hold
-// disjoint ids so order cannot change an answer, but that disjointness is a
-// property of today's migration scope (rig stores are never migration targets),
-// not an invariant anything enforces. Pinning the order means a future migration
-// that does produce a co-resident id degrades to "the rig's own copy wins" —
-// exactly what a rig dispatcher does today — rather than silently flipping every
-// rig-scoped dispatch onto the binding.
-func TestControlDispatchRigScopePrefersItsOwnStore(t *testing.T) {
+// TestControlDispatchRigScopeDispatchesAPreS4TreeInPlace pins the relic leg: a
+// tree a rig minted in its own store before S4 keeps dispatching there, and
+// nothing about it is written to the binding.
+func TestControlDispatchRigScopeDispatchesAPreS4TreeInPlace(t *testing.T) {
 	cityPath := t.TempDir()
 	rigPath := filepath.Join(cityPath, "rigs", "fixture")
 	rigStore := beads.NewMemStore()
-	binding := beads.NewMemStore()
+	binding := beads.NewMemStoreFrom(100, nil, nil)
 	seedCLIStorageRoutes(t, cityPath, messagingSplitRoutes(binding))
 
 	root, err := rigStore.Create(beads.Bead{
@@ -511,125 +502,158 @@ func TestControlDispatchRigScopePrefersItsOwnStore(t *testing.T) {
 	if err := runControlDispatcherWithStoreAndConfig(cityPath, rigPath, rigStore, control.ID, cfg, &stdout, &stderr); err != nil {
 		t.Fatalf("rig-scoped dispatch of a rig-resident control bead: %v", err)
 	}
-	if got := beadByID(t, rigStore, control.ID); got.Status != "closed" {
+	got := beadByID(t, rigStore, control.ID)
+	if got.Status != "closed" {
 		t.Errorf("rig control bead status = %q, want closed in the rig's own store", got.Status)
+	}
+	if outcome := got.Metadata[beadmeta.OutcomeMetadataKey]; outcome != beadmeta.OutcomeCanceled {
+		t.Errorf("gc.outcome = %q, want %q; the dispatcher did not read the root from the same (rig) store", outcome, beadmeta.OutcomeCanceled)
 	}
 	empty, err := binding.List(beads.ListQuery{AllowScan: true})
 	if err != nil {
 		t.Fatalf("list city binding: %v", err)
 	}
 	if len(empty) != 0 {
-		t.Errorf("city binding holds %d bead(s) after a rig-resident dispatch, want 0; "+
-			"the graph leg took precedence over the rig's own store", len(empty))
+		t.Errorf("city binding holds %d bead(s) after dispatching a rig-resident tree, want 0; the tree must stay co-resident", len(empty))
 	}
 }
 
-// TestControlGraphExtraLegRoutingRule is the routing rule itself, stated once
-// for every scope shape, so the cache leg and the fallback leg cannot drift
+// TestControlBeadLedgerRigScopeAsksTheBindingFirst pins leg ORDER: an id both
+// legs hold resolves to the binding's row.
+func TestControlBeadLedgerRigScopeAsksTheBindingFirst(t *testing.T) {
+	cityPath := t.TempDir()
+	rigPath := filepath.Join(cityPath, "rigs", "fixture")
+	rigStore := beads.NewMemStore()
+	binding := beads.NewMemStore()
+	seedCLIStorageRoutes(t, cityPath, messagingSplitRoutes(binding))
+	inRig, err := rigStore.Create(beads.Bead{Title: "rig copy", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inBinding, err := binding.Create(beads.Bead{Title: "binding copy", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inRig.ID != inBinding.ID {
+		t.Fatalf("premise failed: the two stores minted %s and %s, want one shared id", inRig.ID, inBinding.ID)
+	}
+	_, got, relicLeg, err := controlBeadLedger(cityPath, rigPath, nil, rigStore, inRig.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relicLeg || got.Title != "binding copy" {
+		t.Errorf("controlBeadLedger resolved %q (relic=%v), want the binding's copy", got.Title, relicLeg)
+	}
+}
+
+// TestControlGraphRelicLegRoutingRule is the routing rule itself, stated once
+// for every scope shape, so the scan's legs and the dispatch's ledger cannot drift
 // apart the way control dispatch and convergence did.
-func TestControlGraphExtraLegRoutingRule(t *testing.T) {
+func TestControlGraphRelicLegRoutingRule(t *testing.T) {
 	binding := beads.NewMemStore()
 
-	t.Run("split rig scope gains the binding as a second leg", func(t *testing.T) {
+	t.Run("split rig scope reads the binding, with its own store as a relic leg", func(t *testing.T) {
 		cityPath := t.TempDir()
 		seedCLIStorageRoutes(t, cityPath, messagingSplitRoutes(binding))
-		got, federated := controlGraphExtraLeg(cityPath, filepath.Join(cityPath, "rigs", "ra"))
-		if !federated || !sameStorePtr(got, binding) {
-			t.Errorf("controlGraphExtraLeg for a split rig scope = (%v, %v), want the city binding; "+
-				"the control beads a city molecule routes to this rig are unreachable without it", got, federated)
+		rigPath := filepath.Join(cityPath, "rigs", "ra")
+		if got, relocated := controlGraphBinding(cityPath, rigPath); !relocated || !sameStorePtr(got, binding) {
+			t.Errorf("controlGraphBinding for a split rig scope = (%v, %v), want the city binding as the primary leg", got, relocated)
+		}
+		if !controlGraphRelicLeg(cityPath, rigPath) {
+			t.Error("controlGraphRelicLeg for a split rig scope not proven relic-free = false, want the rig store kept as a relic leg")
 		}
 	})
 
-	t.Run("split city scope takes no extra leg", func(t *testing.T) {
+	t.Run("split city scope takes no relic leg", func(t *testing.T) {
 		cityPath := t.TempDir()
 		seedCLIStorageRoutes(t, cityPath, messagingSplitRoutes(binding))
-		if got, federated := controlGraphExtraLeg(cityPath, cityPath); federated {
-			t.Errorf("controlGraphExtraLeg for a split city scope = (%v, true), want no extra leg; "+
-				"the city reads the binding INSTEAD of its store, and unioning in the retained copies re-offers finished ids", got)
+		if controlGraphRelicLeg(cityPath, cityPath) {
+			t.Error("controlGraphRelicLeg for a split city scope = true; the city reads the binding INSTEAD of its store, and unioning in the retained copies re-offers finished ids")
 		}
 	})
 
-	t.Run("single-store rig scope takes no extra leg", func(t *testing.T) {
+	t.Run("single-store rig scope takes neither", func(t *testing.T) {
 		cityPath := t.TempDir()
 		seedCLIStorageRoutes(t, cityPath, nil)
-		if got, federated := controlGraphExtraLeg(cityPath, filepath.Join(cityPath, "rigs", "ra")); federated {
-			t.Errorf("controlGraphExtraLeg on a city that relocates nothing = (%v, true), want no extra leg; "+
-				"this whole change must be invisible to a city with no [storage] section", got)
+		rigPath := filepath.Join(cityPath, "rigs", "ra")
+		if got, relocated := controlGraphBinding(cityPath, rigPath); relocated {
+			t.Errorf("controlGraphBinding on a city that relocates nothing = (%v, true), want the rig's own store only", got)
+		}
+		if controlGraphRelicLeg(cityPath, rigPath) {
+			t.Error("controlGraphRelicLeg on a city that relocates nothing = true; this change must be invisible to a city with no [storage] section")
 		}
 	})
 }
 
-// TestControlGraphExtraLegSkipsARefusingBinding keeps a storage refusal from
-// being converted into a per-tick failure of the whole readiness scan.
+// TestControlRigScopeStaysOnItsStoreWhenTheBindingRefuses keeps a storage
+// refusal from being converted into a per-tick failure of every rig dispatcher.
 //
 // A refusal is this build's standing verdict about the CITY, not a fault in any
-// one read: it says the [storage] shape is one this binary cannot resolve, and a
-// refused city still serves work from its work ledger. Federating that verdict
-// in as a second leg would make every leg-fails-loud path in
-// controlReadyFallbackReady return it, so a rig dispatcher that reads its own
-// ledger perfectly well would stop scanning at all — a strictly worse outcome
-// than the pre-federation behavior on the same city.
-func TestControlGraphExtraLegSkipsARefusingBinding(t *testing.T) {
+// one read, and a refused city still serves work from its work ledger. Making
+// the refusing binding a rig's primary leg would make every rig scan fail on a
+// verdict about the city instead of reading the ledger it can reach.
+func TestControlRigScopeStaysOnItsStoreWhenTheBindingRefuses(t *testing.T) {
 	refusal := errors.New("unsupported [storage] shape")
 
-	t.Run("a refusing binding is not federated", func(t *testing.T) {
+	t.Run("a refusing binding is not a rig's leg", func(t *testing.T) {
 		cityPath := t.TempDir()
 		seedCLIStorageRoutes(t, cityPath, refusingStorageRoutes("infra", refusal))
-		if got, federated := controlGraphExtraLeg(cityPath, filepath.Join(cityPath, "rigs", "ra")); federated {
-			t.Errorf("controlGraphExtraLeg on a refused city = (%v, true), want no extra leg; "+
-				"every readiness scan on this rig now fails on a verdict about the city instead of reading the ledger it can reach", got)
+		rigPath := filepath.Join(cityPath, "rigs", "ra")
+		if got, relocated := controlGraphBinding(cityPath, rigPath); relocated {
+			t.Errorf("controlGraphBinding on a refused city = (%v, true), want the rig's own store", got)
+		}
+		rig := beads.NewMemStore()
+		if got := controlGraphStore(cityPath, rigPath, nil, rig); !sameStorePtr(got, rig) {
+			t.Error("controlGraphStore on a refused city did not keep the rig's own store")
+		}
+		if controlGraphRelicLeg(cityPath, rigPath) {
+			t.Error("controlGraphRelicLeg on a refused city = true; the rig store is the primary there, not a relic leg")
 		}
 	})
 
-	// The control. It must fail DIFFERENTLY: same call, same scope shape, a
-	// binding that is merely relocated rather than refused. Without it the
-	// negative above would also pass if controlGraphExtraLeg had simply stopped
-	// federating anything.
-	t.Run("control: a resolvable binding on the same shape still federates", func(t *testing.T) {
+	// The control: same call, same scope shape, a binding that is merely
+	// relocated rather than refused.
+	t.Run("control: a resolvable binding on the same shape is the primary leg", func(t *testing.T) {
 		cityPath := t.TempDir()
 		binding := beads.NewMemStore()
 		seedCLIStorageRoutes(t, cityPath, messagingSplitRoutes(binding))
-		got, federated := controlGraphExtraLeg(cityPath, filepath.Join(cityPath, "rigs", "ra"))
-		if !federated || !sameStorePtr(got, binding) {
-			t.Errorf("controlGraphExtraLeg for a resolvable split rig scope = (%v, %v), want the binding; "+
-				"the refusal skip above is vacuous if nothing federates", got, federated)
+		got, relocated := controlGraphBinding(cityPath, filepath.Join(cityPath, "rigs", "ra"))
+		if !relocated || !sameStorePtr(got, binding) {
+			t.Errorf("controlGraphBinding for a resolvable split rig scope = (%v, %v), want the binding", got, relocated)
 		}
 	})
 }
 
-// TestControlReadyLegSourcesRouteTheSameLegsAsTheFallback pins the two scan
-// arms to one routing rule.
+// TestControlReadyLegSourcesRouteByScopeShape pins the scan's routing rule.
 //
-// The serve loop reads the in-process legs on every tick; the shell fallback
-// runs only when the legs cannot be opened. So the in-process arm is the
-// production path, and the two agreeing about WHICH ledgers hold this scope's
-// queue is the whole safety property: a queue drawn from a different set of
-// stores than the dispatch mutates is exactly the divergence this defect was.
+// The serve loop reads these legs on every tick, so which ledgers hold this
+// scope's queue is the whole safety property: a queue drawn from a different set
+// of stores than the dispatch mutates is exactly the divergence this defect was.
 //
 // Asserted structurally — leg count and the binding's position — rather than by
-// comparing scan output, because only the two arms' ROUTING has to match.
-func TestControlReadyLegSourcesRouteTheSameLegsAsTheFallback(t *testing.T) {
-	t.Run("split rig scope reads its own store AND the binding", func(t *testing.T) {
+// comparing scan output, because only the ROUTING is under test here.
+func TestControlReadyLegSourcesRouteByScopeShape(t *testing.T) {
+	t.Run("split rig scope reads the binding AND, as a relic leg, its own store", func(t *testing.T) {
 		cityPath, rigPath, binding := rigFederationFixture(t, `[]`)
 		seedCLIStorageRoutes(t, cityPath, messagingSplitRoutes(binding))
 
 		sources, owned, err := controlReadyLegSources(rigPath, cityPath, nil)
 		if err != nil {
-			t.Fatalf("controlReadyCacheSources for a split rig scope: %v", err)
+			t.Fatalf("controlReadyLegSources for a split rig scope: %v", err)
 		}
 		if len(sources) != 2 {
-			t.Fatalf("cache sources for a split rig scope = %d leg(s), want 2; "+
-				"the in-process arm reads a narrower set than the fallback and the queue flips with which arm answers", len(sources))
+			t.Fatalf("leg sources for a split rig scope = %d leg(s), want 2; "+
+				"the scan reads a narrower set than the dispatch mutates", len(sources))
 		}
-		if sameStorePtr(sources[0], binding) {
-			t.Errorf("cache leg[0] is the binding, want the scope's own store first; leg order decides which copy wins on a co-resident id")
+		if !sameStorePtr(sources[0], binding) {
+			t.Errorf("leg[0] = %T, want the city graph binding first (the S4 placement store); leg order decides which copy wins on a co-resident id", sources[0])
 		}
-		if !sameStorePtr(sources[1], binding) {
-			t.Errorf("cache leg[1] = %T, want the city graph binding; the beads a city molecule routed to this rig stay unread on the in-process arm", sources[1])
+		if sameStorePtr(sources[1], binding) {
+			t.Errorf("leg[1] is the binding again, want the scope's own store as the relic leg")
 		}
 		// Only the scoped leg is owned; the process-shared binding must never be
 		// closed by the per-scan cleanup.
-		if len(owned) != 1 || !sameStorePtr(owned[0], sources[0]) {
+		if len(owned) != 1 || !sameStorePtr(owned[0], sources[1]) {
 			t.Errorf("owned = %d leg(s), want exactly the scope's own store; the shared binding must not be in owned", len(owned))
 		}
 		for _, o := range owned {
@@ -645,10 +669,10 @@ func TestControlReadyLegSourcesRouteTheSameLegsAsTheFallback(t *testing.T) {
 
 		sources, owned, err := controlReadyLegSources(cityPath, cityPath, nil)
 		if err != nil {
-			t.Fatalf("controlReadyCacheSources for a split city scope: %v", err)
+			t.Fatalf("controlReadyLegSources for a split city scope: %v", err)
 		}
 		if len(sources) != 1 || !sameStorePtr(sources[0], binding) {
-			t.Fatalf("cache sources for a split city scope = %d leg(s), want exactly the binding; "+
+			t.Fatalf("leg sources for a split city scope = %d leg(s), want exactly the binding; "+
 				"unioning the work store back in re-offers the frozen copies the migration retained", len(sources))
 		}
 		// A relocated city reads only the shared binding, which this call did not
@@ -664,10 +688,10 @@ func TestControlReadyLegSourcesRouteTheSameLegsAsTheFallback(t *testing.T) {
 
 		sources, owned, err := controlReadyLegSources(rigPath, cityPath, nil)
 		if err != nil {
-			t.Fatalf("controlReadyCacheSources for a single-store rig scope: %v", err)
+			t.Fatalf("controlReadyLegSources for a single-store rig scope: %v", err)
 		}
 		if len(sources) != 1 {
-			t.Fatalf("cache sources for a single-store rig scope = %d leg(s), want 1; "+
+			t.Fatalf("leg sources for a single-store rig scope = %d leg(s), want 1; "+
 				"a city with no [storage] section must take none of the federation", len(sources))
 		}
 		if sameStorePtr(sources[0], binding) {
@@ -711,9 +735,9 @@ func TestControlReadyLegsReadyRequiresEveryLeg(t *testing.T) {
 		installControlReadyLegSourcesFn(t, func(string, string, *config.City) ([]beads.Store, []beads.Store, error) {
 			return legs, nil, nil
 		})
-		if got, opened, err := controlReadyLegsReady(dir, dir, nil); err == nil || got != nil || !opened {
-			t.Errorf("%s: controlReadyLegsReady = (%d bead(s), opened %t, err %v), want an error and no beads; "+
-				"a partial union reads as a complete queue", order, len(got), opened, err)
+		if got, err := controlReadyLegsReady(dir, dir, nil); err == nil || got != nil {
+			t.Errorf("%s: controlReadyLegsReady = (%d bead(s), err %v), want an error and no beads; "+
+				"a partial union reads as a complete queue", order, len(got), err)
 		}
 	}
 
@@ -724,9 +748,9 @@ func TestControlReadyLegsReadyRequiresEveryLeg(t *testing.T) {
 	installControlReadyLegSourcesFn(t, func(string, string, *config.City) ([]beads.Store, []beads.Store, error) {
 		return []beads.Store{first, second}, nil, nil
 	})
-	got, opened, err := controlReadyLegsReady(dir, dir, nil)
-	if err != nil || !opened {
-		t.Fatalf("controlReadyLegsReady with every leg answering = opened %t, err %v", opened, err)
+	got, err := controlReadyLegsReady(dir, dir, nil)
+	if err != nil {
+		t.Fatalf("controlReadyLegsReady with every leg answering: %v", err)
 	}
 	if !containsID(got, firstID) || !containsID(got, secondID) {
 		t.Errorf("union = %v, want both %s and %s; one leg's beads were dropped", controlLegIDs(got), firstID, secondID)
@@ -736,7 +760,7 @@ func TestControlReadyLegsReadyRequiresEveryLeg(t *testing.T) {
 // TestControlReadyScanRigScopeFederatesTheBindingOnBothArms is the end-to-end
 // producer assertion, taken through the exact entry point the serve loop calls.
 //
-// The three fallback tests above call controlReadyFallbackReady directly, which
+// The three leg tests above call controlReadyLegsReady directly, which
 // leaves the production path — nextWorkflowServeBeads ->
 // tryControlReadyScan -> the per-leg Ready reads — unexercised for a
 // federated scope. This runs the real entry under both bd compatibility modes
