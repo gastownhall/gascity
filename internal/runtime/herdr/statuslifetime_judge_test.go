@@ -8,10 +8,6 @@ import (
 	"slices"
 )
 
-// statusFrameExcerpt bounds how much of an offending wire line a judge error
-// repeats, so a runaway frame cannot flood a lane packet.
-const statusFrameExcerpt = 512
-
 // checkStatusFrame judges one wire frame without discarding a read error.
 //
 // It returns nil only for exactly one JSON object (at most one trailing
@@ -28,7 +24,10 @@ func checkStatusFrame(pane, want string, line []byte, readErr error) error {
 	if readErr != nil {
 		return fmt.Errorf("no status frame for pane %q: read error: %w", pane, readErr)
 	}
-	excerpt := line[:min(len(line), statusFrameExcerpt)]
+	// Bound how much of an offending wire line an error repeats, so a runaway
+	// frame cannot flood a lane packet.
+	const excerptMax = 512
+	excerpt := line[:min(len(line), excerptMax)]
 	raw := bytes.TrimSuffix(line, []byte("\n"))
 	if bytes.Contains(raw, []byte("\n")) {
 		return fmt.Errorf("status frame is not exactly one line: %q", excerpt)
