@@ -17,17 +17,21 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 // This file is gc's native form of the provider-owned arm of the bundled
 // gc-beads-bd provider: examples/bd/assets/scripts/gc-beads-bd.sh from its
 // GC_BEADS_PROVIDER_OWNED=1 dispatch down. Windows cannot exec that POSIX
-// script, so on Windows this runs in its place. The script stays the
-// contract: each function names the one it mirrors, and a change to either
-// belongs in both. Parity with gc-beads-bd.sh is kept by hand and is known to
-// be incomplete: provider-owned provisioning parity, including the proxied
-// idle timeout, project identity, fresh-directory anchoring and shared-server
-// pinning, is tracked by ga-3sj6rd1a.
+// script, so on Windows this runs in its place. The script is the contract.
+// Each part of it that this file mirrors carries a marker comment of the form
+// "mirrors: <script file> <part>" on a line of its own, and
+// TestNativeBdProviderMirrorsTheScript, which runs on every platform, pins the
+// script text of every reconciled part. When a pinned part of the script
+// changes, that test fails. The fix is to make the twin follow the script, or
+// to add an "Exempt on Windows:" line directly under that part's marker saying
+// why the part does not apply here, and then to refresh the pin.
 
 // builtinProviderOwnedOp returns gc's native form of the bundled gc-beads-bd
 // provider when script is this city's entrypoint for it, and nil for any
@@ -52,6 +56,8 @@ func builtinProviderOwnedOp(script string, environ []string) func(context.Contex
 // A failure bd reports comes back as bd's own *exec.ExitError, exactly the
 // status the script would have exited with. A refusal the script makes before
 // any bd runs comes back as a nativeProviderExit carrying the script's status.
+//
+// mirrors: gc-beads-bd.sh main dispatch
 func runNativeBdProviderOwnedOp(ctx context.Context, environ []string, stderr io.Writer, args []string) error {
 	processes := &providerOpProcessSet{}
 	p := &nativeBdProvider{ctx: ctx, env: nativeEnv(environ), stderr: stderr, processes: processes}
@@ -71,6 +77,16 @@ func runNativeBdProviderOwnedOp(ctx context.Context, environ []string, stderr io
 	}
 	if p.env.get("GC_BEADS_PROVIDER_OWNED") != "1" {
 		return p.die("gc-beads-bd: only provider-owned operations run natively; the gc-managed Dolt lifecycle is unavailable on this platform")
+	}
+	bin, warning, err := nativeBdGCBinGuard(p.env.get("GC_BIN"), op, nativeBdExecutableFile)
+	if err != nil {
+		return p.die(err.Error())
+	}
+	if warning != "" {
+		fmt.Fprint(p.stderr, warning) //nolint:errcheck // best-effort diagnostics, as the script's printf
+	}
+	if bin != p.env.get("GC_BIN") {
+		p.env = p.env.with("GC_BIN", bin)
 	}
 	switch op {
 	case "init":
@@ -97,12 +113,15 @@ type nativeBdProvider struct {
 }
 
 // die mirrors the script's die.
+// mirrors: gc-beads-bd.sh die
 func (p *nativeBdProvider) die(msg string) error {
 	fmt.Fprintln(p.stderr, msg) //nolint:errcheck // best-effort diagnostics, as the script's echo
 	return nativeProviderExit(1)
 }
 
-// init mirrors op_provider_owned_init.
+// init mirrors op_provider_owned_init: the argv and its refusals, the anchor,
+// bd, and for a proxied scope the shared-server pin, then the project identity.
+// mirrors: gc-beads-bd.sh op_provider_owned_init
 func (p *nativeBdProvider) init(args []string) error {
 	arg := func(i int) string {
 		if i < len(args) {
@@ -111,59 +130,57 @@ func (p *nativeBdProvider) init(args []string) error {
 		return ""
 	}
 	dir, prefix, database := arg(0), arg(1), arg(2)
-	if dir == "" || prefix == "" {
-		return p.die("usage: gc-beads-bd init <dir> <prefix> [dolt_database]")
+	bdArgs, err := nativeBdInitArgv(dir, prefix, database, p.env.get)
+	if err != nil {
+		return p.die(err.Error())
 	}
-	transport, target := p.env.get("GC_BEADS_TRANSPORT"), p.env.get("GC_BEADS_TARGET")
-	var bdArgs []string
-	switch transport + ":" + target {
-	case "direct:local", "direct:external":
-		bdArgs = []string{"init", "--init-if-missing", "--quiet", "--server"}
-		if target == "external" {
-			bdArgs = append(bdArgs, "--external")
-			if socket := p.env.get("BEADS_DOLT_SERVER_SOCKET"); socket != "" {
-				bdArgs = append(bdArgs, "--server-socket", socket)
-			} else {
-				host, port := p.env.get("GC_DOLT_HOST"), p.env.get("GC_DOLT_PORT")
-				if host == "" || port == "" {
-					return p.die("direct-external init requires GC_DOLT_HOST and GC_DOLT_PORT")
-				}
-				bdArgs = append(bdArgs, "--server-host", host, "--server-port", port)
-			}
-		}
-	case "proxied:local", "proxied:external":
-		// The script requires GC_BEADS_PROXIED_IDLE_TIMEOUT
-		// (require_proxied_idle_timeout) and passes it through as
-		// --proxied-server-idle-timeout. This native port still pins 0 until
-		// ga-3sj6rd1a is done.
-		bdArgs = []string{"init", "--init-if-missing", "--quiet", "--proxied-server", "--proxied-server-idle-timeout", "0"}
-		if target == "external" {
-			if socket := p.env.get("GC_BEADS_PROXY_EXTERNAL_SOCKET"); socket != "" {
-				bdArgs = append(bdArgs, "--proxied-server-external-socket-path", socket)
-			} else {
-				host, port := p.env.get("GC_BEADS_PROXY_EXTERNAL_HOST"), p.env.get("GC_BEADS_PROXY_EXTERNAL_PORT")
-				if host == "" || port == "" {
-					return p.die("proxied-external init requires GC_BEADS_PROXY_EXTERNAL_HOST and GC_BEADS_PROXY_EXTERNAL_PORT")
-				}
-				bdArgs = append(bdArgs, "--proxied-server-external-host", host, "--proxied-server-external-port", port)
-			}
-		}
-	default:
-		return p.die(fmt.Sprintf("invalid provider-owned beads transport/target: %s/%s", transport, target))
+	anchored, err := nativeBdAnchorFreshDir(dir)
+	if err != nil {
+		return p.die(err.Error())
 	}
-	bdArgs = append(bdArgs, "-p", prefix, "--skip-hooks", "--skip-agents")
-	if database != "" {
-		bdArgs = append(bdArgs, "--database", database)
-	}
-	bdArgs = append(bdArgs, dir)
 	// The script's `GC_BEADS_PROVIDER_INIT=1 run_provider_owned_bd`: the marker
-	// belongs to this one bd run.
-	initRun := &nativeBdProvider{ctx: p.ctx, env: p.env.with("GC_BEADS_PROVIDER_INIT", "1"), stderr: p.stderr, processes: p.processes}
-	return initRun.runBd(dir, nil, p.stderr, bdArgs...)
+	// and, for a proxied scope, the shared-server pin belong to this one bd run.
+	initRun := &nativeBdProvider{ctx: p.ctx, env: nativeEnv(nativeBdInitRunEnv(p.env)), stderr: p.stderr, processes: p.processes}
+	if err := initRun.runBd(dir, nil, p.stderr, bdArgs...); err != nil {
+		nativeBdReleaseFreshDirAnchor(dir, anchored, true, p.ctx.Err() != nil)
+		return err
+	}
+	return p.ensureProjectIdentity(dir)
+}
+
+// ensureProjectIdentity mirrors ensure_project_identity: gc's own binary
+// reconciles the project identity bd persisted. A scope with no helper binary
+// or no recorded dolt_database has nothing to reconcile.
+// mirrors: gc-beads-bd.sh read_existing_dolt_database
+func (p *nativeBdProvider) ensureProjectIdentity(dir string) error {
+	database := readMetadataStringField(filepath.Join(dir, ".beads", "metadata.json"), "dolt_database")
+	bin, args, env := nativeBdProjectIdentityPlan(dir, database, p.env)
+	if bin == "" {
+		return nil
+	}
+	cmd := exec.CommandContext(p.ctx, bin, args...)
+	cmd.Env = env
+	cmd.Stderr = p.stderr
+	cmd.WaitDelay = 2 * time.Second
+	if err := p.processes.run(cmd); err != nil {
+		if p.ctx.Err() != nil {
+			return err
+		}
+		return p.die("failed to ensure project identity for " + dir)
+	}
+	return nil
+}
+
+// nativeBdExecutableFile is `[ -f path ] && [ -x path ]` as Windows decides it.
+func nativeBdExecutableFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && fsys.IsExecutable(info)
 }
 
 // lifecycle mirrors op_provider_owned_lifecycle.
+// mirrors: gc-beads-bd.sh op_provider_owned_lifecycle
 func (p *nativeBdProvider) lifecycle(op string) error {
+	// mirrors: gc-beads-bd.sh provider_owned_scope_dir
 	beadsDir := p.env.get("BEADS_DIR")
 	if beadsDir == "" {
 		return p.die("provider-owned beads operation requires BEADS_DIR")
@@ -188,7 +205,7 @@ func (p *nativeBdProvider) lifecycle(op string) error {
 			return p.runBd(dir, nil, p.stderr, "ping")
 		case "recover":
 			if local {
-				if err := p.retireLocalDolt(dir); err != nil {
+				if err := p.recoverRetire(dir, transport); err != nil {
 					return err
 				}
 			}
@@ -206,7 +223,7 @@ func (p *nativeBdProvider) lifecycle(op string) error {
 		case "recover":
 			if p.sharesCityProxyRoot(dir) {
 				fmt.Fprintf(p.stderr, "scope %s shares the city proxy root; recovering by ping only\n", dir) //nolint:errcheck // informational, as in the script
-			} else if err := p.retireLocalDolt(dir); err != nil {
+			} else if err := p.recoverRetire(dir, transport); err != nil {
 				return err
 			}
 			return p.runBd(dir, nil, p.stderr, "ping")
@@ -218,6 +235,7 @@ func (p *nativeBdProvider) lifecycle(op string) error {
 }
 
 // transport mirrors provider_owned_transport.
+// mirrors: gc-beads-bd.sh provider_owned_transport
 func (p *nativeBdProvider) transport(dir string) (string, error) {
 	switch transport := p.env.get("GC_BEADS_TRANSPORT"); transport {
 	case "direct", "proxied":
@@ -244,6 +262,8 @@ var providerOwnedBdScrubbedEnv = []string{
 // runBd mirrors run_provider_owned_bd: bd runs from the scope, against the
 // scope's store. Its standard output goes to stdout and its standard error to
 // stderr; a nil writer discards, as gc discards the script's standard output.
+//
+// mirrors: gc-beads-bd.sh run_provider_owned_bd
 func (p *nativeBdProvider) runBd(dir string, stdout, stderr io.Writer, args ...string) error {
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 		reason := "Not a directory"
@@ -264,6 +284,16 @@ func (p *nativeBdProvider) runBd(dir string, stdout, stderr io.Writer, args ...s
 	} else {
 		env = env.without("BEADS_DOLT_PROXIED_SERVER")
 	}
+	// scope_is_proxied runs after the selector above is set or cleared, so only
+	// the scope's persisted markers can make it true when transport is not
+	// proxied. The pin belongs to this one bd run, never to gc's own environment.
+	metadataProxy := env.get("GC_BEADS_TRANSPORT") != "proxied" && p.scopeIsProxiedWith(dir, false)
+	if nativeBdRunPinsSharedServerOff(filepath.Join(dir, ".beads", "config.yaml"), env.get("GC_BEADS_TRANSPORT"),
+		env.get("GC_BEADS_PROVIDER_INIT") == "1", metadataProxy) {
+		for _, pair := range pinProxiedSharedServerOff() {
+			env = env.with(pair[0], pair[1])
+		}
+	}
 	traceNativeBdArgv(env, dir, args)
 	bin, err := env.lookBd(dir)
 	if err != nil {
@@ -281,6 +311,8 @@ func (p *nativeBdProvider) runBd(dir string, stdout, stderr io.Writer, args ...s
 
 // retireLocalDolt mirrors provider_owned_retire_local_dolt. gc stop must be
 // re-runnable, so "there was nothing to stop" is success.
+//
+// mirrors: gc-beads-bd.sh provider_owned_retire_local_dolt
 func (p *nativeBdProvider) retireLocalDolt(dir string) error {
 	var out bytes.Buffer
 	err := p.runBd(dir, &out, &out, "dolt", "stop")
@@ -300,7 +332,22 @@ func (p *nativeBdProvider) retireLocalDolt(dir string) error {
 	return err
 }
 
+// recoverRetire mirrors provider_owned_recover_retire: the retire step of a
+// recover, skipped while the scope's data root has a stalled fsync. The probe
+// cannot run on Windows (internal/fsyncprobe has no detached worker here), so
+// the guard fails open with a warning and the retire goes ahead; the decision
+// itself is in the platform-neutral recoverRetire.
+func (p *nativeBdProvider) recoverRetire(dir, transport string) error {
+	proxyRoot := ""
+	if transport == "proxied" {
+		proxyRoot = providerOwnedProxyRoot(dir)
+	}
+	return recoverRetire(dir, transport, proxyRoot, p.env.get("GC_DOLT_FSYNC_WARN_MS"), fsyncProbeFunc, physicalDirectory,
+		func() error { return p.retireLocalDolt(dir) }, p.stderr)
+}
+
 // scopeBackendIsDolt mirrors scope_backend_is_dolt.
+// mirrors: gc-beads-bd.sh scope_backend_is_dolt
 func (p *nativeBdProvider) scopeBackendIsDolt(scope string) bool {
 	metadata := filepath.Join(scope, ".beads", "metadata.json")
 	if backend := normalizeDoltModeText(readMetadataStringField(metadata, "backend")); backend != "" {
@@ -326,69 +373,38 @@ func (p *nativeBdProvider) scopeBackendIsDolt(scope string) bool {
 	return false
 }
 
-var configDoltModeKey = regexp.MustCompile(`^[[:space:]]*dolt\.mode:[[:space:]]*`)
-
-// scopeIsProxied mirrors scope_is_proxied.
-func (p *nativeBdProvider) scopeIsProxied(scope string) bool {
-	if !p.scopeBackendIsDolt(scope) {
-		return false
-	}
-	metadata := filepath.Join(scope, ".beads", "metadata.json")
-	if mode := normalizeDoltModeText(readMetadataStringField(metadata, "dolt_mode")); mode != "" {
-		return mode == "proxied-server"
-	}
-	config := filepath.Join(scope, ".beads", "config.yaml")
-	if isRegularFile(config) {
-		if value, ok := firstLineAfter(config, configDoltModeKey); ok && normalizeDoltModeText(value) != "" {
-			return false
-		}
-	}
-	return p.env.get("BEADS_DOLT_PROXIED_SERVER") == "1"
-}
-
 var (
-	sidecarExternalKey     = regexp.MustCompile(`"external"[[:space:]]*:`)
-	metadataServerBinding  = regexp.MustCompile(`"dolt_server_(host|socket)"[[:space:]]*:[[:space:]]*"[^"]`)
-	originManagedCity      = regexp.MustCompile(`^[[:space:]]*gc\.endpoint_origin:[[:space:]]*managed_city[[:space:]]*$`)
-	originCityCanonical    = regexp.MustCompile(`^[[:space:]]*gc\.endpoint_origin:[[:space:]]*city_canonical[[:space:]]*$`)
-	originExplicit         = regexp.MustCompile(`^[[:space:]]*gc\.endpoint_origin:[[:space:]]*explicit[[:space:]]*$`)
-	doltAutoStartTrue      = regexp.MustCompile(`^[[:space:]]*dolt\.auto-start:[[:space:]]*true[[:space:]]*$`)
-	configDoltEndpointKeys = regexp.MustCompile(`^[[:space:]]*dolt\.(host|port|socket):`)
+	sidecarExternalKey    = regexp.MustCompile(`"external"[[:space:]]*:`)
+	metadataServerBinding = regexp.MustCompile(`"dolt_server_(host|socket)"[[:space:]]*:[[:space:]]*"[^"]`)
 )
 
-// scopeIsLocal mirrors provider_owned_scope_is_local.
+// scopeIsProxied reads what scope_is_proxied reads and lets
+// nativeBdScopeIsProxied decide, with the ambient proxy selector taken from
+// this provider's environment.
+func (p *nativeBdProvider) scopeIsProxied(scope string) bool {
+	return p.scopeIsProxiedWith(scope, p.env.get("BEADS_DOLT_PROXIED_SERVER") == "1")
+}
+
+// scopeIsProxiedWith is scopeIsProxied with the ambient selector given.
+func (p *nativeBdProvider) scopeIsProxiedWith(scope string, ambient bool) bool {
+	metadata := filepath.Join(scope, ".beads", "metadata.json")
+	return nativeBdScopeIsProxied(p.scopeBackendIsDolt(scope), readMetadataStringField(metadata, "dolt_mode"),
+		filepath.Join(scope, ".beads", "config.yaml"), ambient)
+}
+
+// scopeIsLocal reads what provider_owned_scope_is_local reads and lets
+// nativeBdScopeIsLocal decide.
 func (p *nativeBdProvider) scopeIsLocal(dir string) bool {
-	switch p.env.get("GC_BEADS_TARGET") {
-	case "local":
-		return true
-	case "external":
-		return false
-	}
-	config := filepath.Join(dir, ".beads", "config.yaml")
-	if !isRegularFile(config) {
-		return false
-	}
-	if p.scopeIsProxied(dir) {
-		sidecar := filepath.Join(dir, ".beads", "proxied_server_client_info.json")
-		return !(isRegularFile(sidecar) && fileHasLineMatching(sidecar, sidecarExternalKey))
-	}
-	metadata := filepath.Join(dir, ".beads", "metadata.json")
-	if isRegularFile(metadata) && fileHasLineMatching(metadata, metadataServerBinding) {
-		return false
-	}
-	if fileHasLineMatching(config, originManagedCity) {
-		return true
-	}
-	if fileHasLineMatching(config, originCityCanonical) {
-		return fileHasLineMatching(config, doltAutoStartTrue)
-	}
-	if fileHasLineMatching(config, originExplicit) || fileHasLineMatching(config, configDoltEndpointKeys) {
-		return false
-	}
-	return true
+	beads := filepath.Join(dir, ".beads")
+	sidecar := filepath.Join(beads, "proxied_server_client_info.json")
+	metadata := filepath.Join(beads, "metadata.json")
+	return nativeBdScopeIsLocal(p.env.get("GC_BEADS_TARGET"), filepath.Join(beads, "config.yaml"), p.scopeIsProxied(dir),
+		isRegularFile(sidecar) && fileHasLineMatching(sidecar, sidecarExternalKey),
+		isRegularFile(metadata) && fileHasLineMatching(metadata, metadataServerBinding))
 }
 
 // sharesCityProxyRoot mirrors provider_owned_scope_shares_city_proxy_root.
+// mirrors: gc-beads-bd.sh provider_owned_scope_shares_city_proxy_root
 func (p *nativeBdProvider) sharesCityProxyRoot(dir string) bool {
 	cityPath := p.env.get("GC_CITY_PATH")
 	if cityPath == "" {
@@ -414,6 +430,8 @@ func (p *nativeBdProvider) sharesCityProxyRoot(dir string) bool {
 // root_path as the JSON it is. bd writes the sidecar with encoding/json, so a
 // Windows root arrives with every backslash escaped, and the script's sed
 // would keep them doubled.
+//
+// mirrors: gc-beads-bd.sh provider_owned_proxy_root
 func providerOwnedProxyRoot(dir string) string {
 	sidecar := filepath.Join(dir, ".beads", "proxied_server_client_info.json")
 	if !isRegularFile(sidecar) {
@@ -463,6 +481,8 @@ func physicalDirectory(path string) (string, bool) {
 // readMetadataStringField mirrors read_metadata_string_field's jq branch,
 // `jq -r '.[$key] // empty'`: the top-level value, empty when it is missing,
 // null or false, and nothing at all for a file jq cannot parse.
+//
+// mirrors: gc-beads-bd.sh read_metadata_string_field
 func readMetadataStringField(path, key string) string {
 	if !isRegularFile(path) {
 		return ""
@@ -498,26 +518,6 @@ func readMetadataStringField(path, key string) string {
 	}
 }
 
-var yamlCommentTail = regexp.MustCompile(`[[:space:]]+#.*$`)
-
-// normalizeDoltModeText mirrors normalize_dolt_mode. sed works a line at a
-// time, trimming each line and dropping a " # comment" tail from it; command
-// substitution drops the trailing newlines; tr lowercases what is left.
-func normalizeDoltModeText(value string) string {
-	lines := strings.Split(value, "\n")
-	for i, line := range lines {
-		line = trimPOSIXSpace(line)
-		line = yamlCommentTail.ReplaceAllString(line, "")
-		lines[i] = trimPOSIXSpace(line)
-	}
-	return strings.ToLower(strings.TrimRight(strings.Join(lines, "\n"), "\n"))
-}
-
-// trimPOSIXSpace trims the characters of the POSIX [[:space:]] class.
-func trimPOSIXSpace(s string) string {
-	return strings.Trim(s, " \t\n\v\f\r")
-}
-
 // fileHasLineMatching is `grep -Eq pattern path`: grep matches one line at a
 // time, so a pattern never spans a line break.
 func fileHasLineMatching(path string, pattern *regexp.Regexp) bool {
@@ -533,33 +533,6 @@ func fileHasLineMatching(path string, pattern *regexp.Regexp) bool {
 	return false
 }
 
-// firstLineAfter is `sed -n 's/<prefix>//p' path | head -1`: what follows
-// prefix on the first line that starts with it.
-func firstLineAfter(path string, prefix *regexp.Regexp) (string, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", false
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if loc := prefix.FindStringIndex(line); loc != nil {
-			return line[loc[1]:], true
-		}
-	}
-	return "", false
-}
-
-// isRegularFile is `[ -f path ]`.
-func isRegularFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
-}
-
-// isDirectory is `[ -d path ]`.
-func isDirectory(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
-}
-
 // posixDirname is dirname(1), for which a trailing separator does not name an
 // empty last element.
 func posixDirname(path string) string {
@@ -573,6 +546,8 @@ func posixDirname(path string) string {
 // traceNativeBdArgv mirrors trace_bd_argv: one line-format record per bd run
 // when GC_BD_TRACE names a file and the JSONL trace has not claimed tracing.
 // The pid is gc's, since natively no script process exists.
+//
+// mirrors: gc-beads-bd.sh trace_bd_argv
 func traceNativeBdArgv(env nativeEnv, dir string, args []string) {
 	if env.get("GC_BD_TRACE_JSON") != "" {
 		return

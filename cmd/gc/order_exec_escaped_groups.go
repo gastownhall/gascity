@@ -42,6 +42,10 @@ var orderExecProcessSnapshot = proctable.SnapshotProcessTree
 //
 // The walk follows parent links, so it cannot reach a descendant that was
 // already orphaned (reparented away from the order's tree) before the cancel.
+//
+// On Windows a snapshot reports no process group (PGID 0), so no record is a
+// group leader and nothing is returned: the order's Job Object already owns
+// every descendant its cancel has to stop.
 func escapedOrderGroups(records []proctable.ProcessRecord, rootPID, orderPGID, ownPGID int, isCityInfrastructure func(pid int) bool) []int {
 	byPID := make(map[int]proctable.ProcessRecord, len(records))
 	children := make(map[int][]int, len(records))

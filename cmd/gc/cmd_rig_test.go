@@ -1252,6 +1252,57 @@ func TestDoRigListJSONShowsDefaultBranch(t *testing.T) {
 	t.Fatalf("rig my-frontend not found in JSON:\n%s", stdout.String())
 }
 
+func TestDoRigListJSONReportsSuspendedAt(t *testing.T) {
+	cityPath := t.TempDir()
+	rigPath := filepath.Join(t.TempDir(), "my-frontend")
+	if err := os.MkdirAll(rigPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cityToml := "[workspace]\nname = \"test-city\"\n\n[[agent]]\nname = \"mayor\"\n\n[[rigs]]\nname = \"my-frontend\"\npath = \"" + rigPath + "\"\n"
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(cityToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now().Add(-2 * time.Second).UTC()
+	if err := suspensionstate.SetRigSuspended(fsys.OSFS{}, cityPath, "my-frontend", boolPtr(true)); err != nil {
+		t.Fatal(err)
+	}
+	orig := rigListSessionProvider
+	rigListSessionProvider = func() (runtime.Provider, error) { return &fakeAdoptionProvider{}, nil }
+	t.Cleanup(func() { rigListSessionProvider = orig })
+
+	var stdout, stderr bytes.Buffer
+	if code := doRigList(fsys.OSFS{}, cityPath, true, &stdout, &stderr); code != 0 {
+		t.Fatalf("doRigList returned %d, stderr: %s", code, stderr.String())
+	}
+	var got struct {
+		Rigs []struct {
+			Name        string `json:"name"`
+			Suspended   bool   `json:"suspended"`
+			SuspendedAt string `json:"suspended_at"`
+		} `json:"rigs"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("decode rig list JSON: %v\n%s", err, stdout.String())
+	}
+	for _, rig := range got.Rigs {
+		if rig.Name != "my-frontend" {
+			continue
+		}
+		if !rig.Suspended {
+			t.Fatalf("suspended = false, want true:\n%s", stdout.String())
+		}
+		at, err := time.Parse(time.RFC3339, rig.SuspendedAt)
+		if err != nil {
+			t.Fatalf("suspended_at %q: %v", rig.SuspendedAt, err)
+		}
+		if at.Before(before) {
+			t.Fatalf("suspended_at %s is before the suspend call", rig.SuspendedAt)
+		}
+		return
+	}
+	t.Fatalf("rig my-frontend not found in JSON:\n%s", stdout.String())
+}
+
 // TestDoRigListJSONBuildsSessionProviderOnce guards against the rig-list --json
 // N+1: the running-status probe must build a single session provider and reuse
 // it across all rigs, not reconstruct one per rig.
@@ -3713,6 +3764,71 @@ func TestRouteRigList_APIJSONIncludesCacheAge(t *testing.T) {
 	if _, ok := fb["_cache_age_s"]; ok {
 		t.Errorf("_cache_age_s must be absent on fallback:\n%s", stdout.String())
 	}
+}
+
+// TestRouteRigList_APIJSONReportsSuspendedAt guards the controller-up route:
+// the backup order reads suspended_at from `gc rig list --json`, which goes
+// through the API whenever the controller is running.
+func TestRouteRigList_APIJSONReportsSuspendedAt(t *testing.T) {
+	t.Setenv("GC_DEBUG", "0")
+	cityPath := writeRigListTestCity(t)
+	before := time.Now().Add(-2 * time.Second).UTC()
+	if err := suspensionstate.SetRigSuspended(fsys.OSFS{}, cityPath, "frontend", boolPtr(true)); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/rigs") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("X-GC-Cache-Age-S", "2")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{
+				{"name": "frontend", "path": "/abs/frontend", "prefix": "fe", "suspended": true, "agent_count": 0, "running_count": 0},
+			},
+			"total": 1,
+		})
+	}))
+	defer srv.Close()
+	c := api.NewCityScopedClient(srv.URL, "test-city")
+
+	var stdout, stderr bytes.Buffer
+	if code := routeRigList(cityPath, c, "", true, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit = %d, stderr=%q", code, stderr.String())
+	}
+	var got struct {
+		CacheAgeS *float64 `json:"_cache_age_s"`
+		Rigs      []struct {
+			Name        string `json:"name"`
+			Suspended   bool   `json:"suspended"`
+			SuspendedAt string `json:"suspended_at"`
+		} `json:"rigs"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal stdout: %v\n%s", err, stdout.String())
+	}
+	if got.CacheAgeS == nil {
+		t.Fatalf("expected the API route (_cache_age_s present):\n%s", stdout.String())
+	}
+	for _, rig := range got.Rigs {
+		if rig.Name != "frontend" {
+			continue
+		}
+		if !rig.Suspended {
+			t.Fatalf("suspended = false, want true:\n%s", stdout.String())
+		}
+		at, err := time.Parse(time.RFC3339Nano, rig.SuspendedAt)
+		if err != nil {
+			t.Fatalf("suspended_at %q: %v\n%s", rig.SuspendedAt, err, stdout.String())
+		}
+		if at.Before(before) {
+			t.Fatalf("suspended_at %s is before the suspend call", rig.SuspendedAt)
+		}
+		return
+	}
+	t.Fatalf("rig frontend not found in JSON:\n%s", stdout.String())
 }
 
 func TestRouteRigList_APIJSONPreservesFallbackContract(t *testing.T) {

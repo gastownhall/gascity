@@ -506,7 +506,25 @@ func sqliteStoreDSNWithOptions(path, mode, txlock string) string {
 	if txlock != "" {
 		query.Set("_txlock", txlock)
 	}
+	return sqliteFileURI(path, query)
+}
+
+// sqliteFileURI renders a database path and its query as the file: URI SQLite
+// opens. A Windows drive-letter path (a letter, ':', then '\' or '/') gets a
+// leading "/" and forward slashes, so it renders as file:///C:/dir/db with an
+// empty authority; left bare, url.URL renders file://C:\dir\db and SQLite
+// refuses "C:" as an invalid uri authority. Any other path renders unchanged.
+// The decision is lexical, so it holds on every OS. UNC and \\?\ paths are
+// not handled. The path and the query are encoded independently.
+func sqliteFileURI(path string, query url.Values) string {
+	if len(path) >= 3 && isASCIILetter(path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/') {
+		path = "/" + strings.ReplaceAll(path, "\\", "/")
+	}
 	return (&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String()
+}
+
+func isASCIILetter(b byte) bool {
+	return 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
 }
 
 func (s *SQLiteStore) applySchema(ctx context.Context) error {
