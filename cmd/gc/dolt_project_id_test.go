@@ -4,17 +4,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/test/dolttest"
 )
@@ -221,6 +225,94 @@ func TestResolveProviderOwnedProjectIdentityTarget(t *testing.T) {
 		}
 		if target.Host != proxyendpoint.Host || target.Port != "45123" || target.Database != "hq" {
 			t.Fatalf("target = %+v, want canonical endpoint %s:45123/hq", target, proxyendpoint.Host)
+		}
+	})
+
+	t.Run("proxied local refuses a BDPROXY1-marked record without a TCP target", func(t *testing.T) {
+		clearProxyEnvironment(t)
+		scope, metadataPath := proxiedScope(t, "proxy-root")
+		root := filepath.Join(scope, ".beads", "proxy-root")
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		record := makeProxyRecord(t, root, 4247, 45128)
+		record.ControlProto = 1
+		writeProxyRecord(t, root, record)
+		target, err := resolveProviderOwnedProjectIdentityTargetWithProcessTable(
+			metadataPath, scope, "hq", "", processTable(record, true, proxyArgv(root), record.Birth),
+		)
+		if !errors.Is(err, errProjectIdentityDataAuthRequired) || !errors.Is(err, proxyendpoint.ErrDataAuthRequired) {
+			t.Fatalf("resolve marked proxy error = %v, want errProjectIdentityDataAuthRequired", err)
+		}
+		if target.Port != "" || target.Host != "" || target.Socket != "" {
+			t.Fatalf("target = %+v, want no SQL endpoint for a BDPROXY1-marked record", target)
+		}
+	})
+
+	t.Run("ensure never plain-dials a BDPROXY1-marked proxy port", func(t *testing.T) {
+		clearProxyEnvironment(t)
+		scope, metadataPath := proxiedScope(t, "proxy-root")
+		root := filepath.Join(scope, ".beads", "proxy-root")
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(metadataPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		listener := listenOnRandomPort(t)
+		var accepted atomic.Int32
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				accepted.Add(1)
+				_ = conn.Close()
+			}
+		}()
+		t.Cleanup(func() {
+			_ = listener.Close()
+			<-done
+		})
+		record := makeProxyRecord(t, root, 4248, listener.Addr().(*net.TCPAddr).Port)
+		record.ControlProto = 1
+		writeProxyRecord(t, root, record)
+
+		report, err := ensureProviderOwnedProjectID(
+			metadataPath, scope, "hq", "", processTable(record, true, proxyArgv(root), record.Birth), events.Discard,
+		)
+		if err != nil {
+			t.Fatalf("ensure on marked proxy: %v, want a non-fatal skip", err)
+		}
+		if report.Source != projectIdentitySourceDataAuthRequired || report.MetadataUpdated || report.DatabaseUpdated || report.IdentityFileUpdated {
+			t.Fatalf("report = %+v, want %s with no layer written", report, projectIdentitySourceDataAuthRequired)
+		}
+		if n := accepted.Load(); n != 0 {
+			t.Fatalf("BDPROXY1 port accepted %d plain connection(s), want 0", n)
+		}
+		after, err := os.ReadFile(metadataPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(after) != string(before) {
+			t.Fatalf("metadata.json changed on a skipped reconcile:\nbefore %s\nafter  %s", before, after)
+		}
+
+		// Control: the same listener behind an unmarked record is the SQL target.
+		record.ControlProto = 0
+		writeProxyRecord(t, root, record)
+		target, err := resolveProviderOwnedProjectIdentityTargetWithProcessTable(
+			metadataPath, scope, "hq", "", processTable(record, true, proxyArgv(root), record.Birth),
+		)
+		if err != nil {
+			t.Fatalf("resolve unmarked control: %v", err)
+		}
+		if target.Port != strconv.Itoa(listener.Addr().(*net.TCPAddr).Port) {
+			t.Fatalf("control target = %+v, want the listener port", target)
 		}
 	})
 
