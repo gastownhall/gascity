@@ -185,5 +185,8 @@ Full gc-build-reaper-precondition-before-publish.json retained: 18 lines; /var/t
 Full gc-build-reaper-precondition-before-runtime-lane.json retained: 18 lines; /var/tmp/gc-gate-ga-6r85rp6y-q_g5y9h5/gc-build-reaper-precondition-before-runtime-lane.json; SHA256 3e1357108b5f22677b0b72d4e368a157a58f70ec02c5c002b465d56749b818e6.
 Full Canonical execution receipt retained: 6245 lines; /var/tmp/gc-heavy-gate/runs/ga-6r85rp6y.c3/evidence/execution.json; SHA256 85273f5ce2b407f03c19fd2570c4d2c5a83043e38d7cca61141bcf51f9435ce2.
 
-prepush_suite: skipped
-prepush_suite_c3_evidence: /var/tmp/gc-heavy-gate/runs/ga-6r85rp6y.c3/evidence
+## Compared skip reason normalization
+
+COMPARE-NOTE the remote worker's account differs between the runs in 1 SKIP(s), read as the same reason because the account is the only difference (an account is rbe-, a letter and two digits, standing alone; the logs are not changed): TestInfraScopedManagedDoltPIDIdentityUnderRealSystemd (base rbe-a00, head rbe-a14)
+
+The raw logs were not changed. The ordinary pre-push hook will run: this additive checklist correction is a second record commit above the reviewed source,so the single-record-commit skip does not apply.
