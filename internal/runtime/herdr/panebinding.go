@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -252,6 +253,7 @@ type boundSession struct {
 	name string
 	pane string
 	tab  string
+	mode string
 }
 
 // boundSessions enumerates sessions with a live-looking sidecar binding, for
@@ -278,9 +280,79 @@ func (p *Provider) boundSessions() []boundSession {
 			continue
 		}
 		tab, _ := readMetaFile(filepath.Join(dir, sanitize(metaBoundTab)))
-		sessions = append(sessions, boundSession{name: name, pane: pane, tab: tab})
+		mode, _ := readMetaFile(filepath.Join(dir, sanitize(metaBoundMode)))
+		sessions = append(sessions, boundSession{name: name, pane: pane, tab: tab, mode: mode})
 	}
 	return sessions
+}
+
+// rawFill is one candidate attribution: the unnamed listing entry on pane is
+// the pane of the bound gc session. A candidate attributes nothing by itself;
+// callers prove it with ownedBinding first.
+type rawFill struct {
+	pane    string
+	session string
+}
+
+// rawFillCandidates is the pure candidate stage for Raw-launched sessions,
+// which herdr lists without a registry name. An unnamed listing entry becomes a
+// candidate for session S only when all of these hold:
+//   - S's sidecar launch mode is shell (agent mode registers a name, and an
+//     empty or unknown mode is a pre-upgrade binding);
+//   - the entry's pane id is non-empty, listed exactly once, and claimed by
+//     exactly one binding of any mode;
+//   - the sidecar tab and the listed tab do not both exist and differ;
+//   - no named entry holds herdrAgentName(S) (a registry name wins), and no
+//     other candidate folds to the same registry name.
+//
+// Candidates come back in listing order. Nothing here touches herdr or the
+// sidecar, so a caller proves each one before trusting it.
+func rawFillCandidates(agents []agentInfo, bound []boundSession) []rawFill {
+	claimants := make(map[string][]boundSession, len(bound))
+	for _, b := range bound {
+		claimants[b.pane] = append(claimants[b.pane], b)
+	}
+	listed := make(map[string]int, len(agents))
+	named := make(map[string]bool, len(agents))
+	for _, a := range agents {
+		listed[a.PaneID]++
+		if a.Name != "" {
+			named[a.Name] = true
+		}
+	}
+	var fills []rawFill
+	folded := make(map[string]int)
+	for _, a := range agents {
+		if a.Name != "" || a.PaneID == "" || listed[a.PaneID] != 1 || len(claimants[a.PaneID]) != 1 {
+			continue
+		}
+		b := claimants[a.PaneID][0]
+		key := herdrAgentName(b.name)
+		if b.mode != bindModeShell || named[key] || (b.tab != "" && a.TabID != "" && b.tab != a.TabID) {
+			continue
+		}
+		fills = append(fills, rawFill{pane: a.PaneID, session: b.name})
+		folded[key]++
+	}
+	return slices.DeleteFunc(fills, func(f rawFill) bool { return folded[herdrAgentName(f.session)] > 1 })
+}
+
+// ownedBinding reports whether the session behind ops still owns pane: its
+// sidecar names the pane, herdr still has the pane, and the pane's current
+// root is the process incarnation the binding was made for. Everything else
+// (another pane, a gone pane, a probe or identity error, a binding without a
+// usable identity, a different root) is false. It is a read: it never clears
+// the binding or closes the pane.
+func ownedBinding(ops paneLookupOps, pane string) bool {
+	if pane == "" || strings.TrimSpace(ops.boundPane()) != pane {
+		return false
+	}
+	probe, rootPID, err := ops.probePane(pane)
+	if err != nil || !probe.Exists {
+		return false
+	}
+	own, err := ops.ownership(rootPID)
+	return err == nil && own == rootOwned
 }
 
 // boundSessionNames preserves the older enumeration shape for callers that
@@ -412,6 +484,11 @@ func (p *Provider) lookupOps(ctx context.Context, name string) paneLookupOps {
 		reapPane:     func(paneID string) error { return p.closeExitedPane(ctx, paneID) },
 		clearBinding: func() { p.clearPaneBinding(name) },
 	}
+}
+
+// proveBinding is ownedBinding for the named session, bounded by ctx.
+func (p *Provider) proveBinding(ctx context.Context, name, pane string) bool {
+	return ownedBinding(p.lookupOps(ctx, name), pane)
 }
 
 // closeExitedPane closes an exited agent's leftover pane. A pane herdr answers
