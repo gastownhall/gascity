@@ -35,6 +35,11 @@ const HEALTH_ATTENTION_SUPERVISOR_TIMEOUT_MS = 2_500;
 const BEADS_ATTENTION_CITY_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000] as const;
 const BEADS_ATTENTION_CITY_REVALIDATE_DELAY_MS = 5_000;
 const CITY_NOT_FOUND_CODE = 'city-not-found';
+// Detail prefix of the supervisor's 503 for a city it knows is still starting
+// (internal/api/city_scope.go cityStartingDetailPrefix; keep the two in step).
+// Select on status AND prefix: other 503s (supervisor unavailable, external
+// messaging not enabled) share the service-unavailable code and must not retry.
+const CITY_STARTING_DETAIL_PREFIX = 'city_starting: ';
 
 export function useLiveAttentionContributors(
   operator: OperatorConfig,
@@ -212,11 +217,11 @@ export async function fetchBeadsAttention(
 }
 
 function isCityUnavailableRead(result: PromiseSettledResult<unknown>): boolean {
+  if (result.status !== 'rejected' || !(result.reason instanceof SupervisorApiError)) return false;
+  const { status, code, message } = result.reason;
   return (
-    result.status === 'rejected' &&
-    result.reason instanceof SupervisorApiError &&
-    result.reason.status === 404 &&
-    result.reason.code === CITY_NOT_FOUND_CODE
+    (status === 404 && code === CITY_NOT_FOUND_CODE) ||
+    (status === 503 && message.trimStart().startsWith(CITY_STARTING_DETAIL_PREFIX))
   );
 }
 

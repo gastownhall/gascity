@@ -139,6 +139,7 @@ go_test(
         "caching_store_reconcile_recovery_internal_test.go",
         "caching_store_reconcile_twopass_test.go",
         "caching_store_refresh_row_internal_test.go",
+        "caching_store_refreshing_list_test.go",
         "caching_store_runid_test.go",
         "caching_store_scan_fences_internal_test.go",
         "caching_store_scan_internal_test.go",
@@ -276,6 +277,7 @@ go_test(
         "native_transport_test.go",
         "parent_projection_wait_test.go",
         "proxied_admission_test.go",
+        "proxied_guard_tick_bdproxy1_test.go",
         "proxied_guard_tick_test.go",
         "proxied_incident_log_test.go",
         "proxied_store_conformance_test.go",
@@ -334,7 +336,7 @@ go_test(
         "@com_github_steveyegge_beads//internal/types:drift_srcs",
     ] + select({
         "//:gotags_integration": [
-            "@bd_bin_v1_3_4//:bd",
+            "@bd_bin_v1_4_0//:bd",
             "@dolt_bin_v2_6_0//:dolt-linux-amd64/bin/dolt",
         ],
         "//conditions:default": [],
@@ -344,15 +346,17 @@ go_test(
     # the pinned binaries first on PATH (internal/testenv).
     env = select({
         "//:gotags_integration": {
-            "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_3_4//:bd) $(rootpath @dolt_bin_v2_6_0//:dolt-linux-amd64/bin/dolt)",
+            "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_4_0//:bd) $(rootpath @dolt_bin_v2_6_0//:dolt-linux-amd64/bin/dolt)",
         },
         "//conditions:default": {},
     }),
-    # The integration build (//test:integration_packages) runs ~1700 tests for
-    # ~300 s on one worker; 11 shards bring each to under a minute. The guard
+    # The integration build (//test:integration_packages) runs ~2200 tests for
+    # ~420 s on one worker. At 11 shards the slowest ran 107/146 s p50/p90 on
+    # rbe-west; 16 cuts it by about a fifth (owner decision 2026-11-21; 12-15
+    # each stack more of the 10-30 s tests in one shard). The guard
     # scripts/integration_packages_shards_test.go keeps the tests in
     # heavy_tests.txt apart.
-    shard_count = 11,
+    shard_count = 16,
     deps = [
         "//internal/beadmeta",
         "//internal/beads/beadstest",
@@ -452,18 +456,18 @@ go_variant_test(
 
 # The ReleaseIfCurrent CAS contract against a real bd
 # (`make test-bd-conditional-release-contract`): beads_test built with
-# -tags integration, with deps.env BD_CURRENT_REF's bd (the v1.3.4 tag,
-# @bd_bin_v1_3_4) first on PATH (GC_TEST_TOOL_PATHS, internal/testenv).
+# -tags integration, with deps.env BD_CURRENT_REF's bd (the v1.4.0 tag,
+# @bd_bin_v1_4_0) first on PATH (GC_TEST_TOOL_PATHS, internal/testenv).
 # GC_REQUIRE_BD_CONDITIONAL_RELEASE=1 turns the row's capability skip into a
 # failure. The integration-packages lane also runs the row (without that
 # switch); this target is the strict cell, and runs for fork PRs too.
 go_variant_test(
     name = "bd_conditional_release_contract_test",
     args = ["-test.run=^TestBdStoreReleaseIfCurrentAgainstRealBd$$"],
-    data = ["@bd_bin_v1_3_4//:bd"],
+    data = ["@bd_bin_v1_4_0//:bd"],
     env = {
         "GC_REQUIRE_BD_CONDITIONAL_RELEASE": "1",
-        "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_3_4//:bd)",
+        "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_4_0//:bd)",
     },
     gotags = ["integration"],
     test = ":beads_test",
