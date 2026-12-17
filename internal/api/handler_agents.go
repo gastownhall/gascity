@@ -383,12 +383,15 @@ func rigTemplateInstance(cfg *config.City, name string) (template, rig string, o
 }
 
 // findActiveBeadForAssignees returns the ID of the first in_progress bead
-// assigned to the given identities using the cached active snapshot. If rig is
-// non-empty, only that rig's store is searched; otherwise all stores are
-// searched. A store only rigs suspended by effective state reach is never
-// searched (activeBeadSearchScope). Returns "" if no match.
-func (s *Server) findActiveBeadForAssignees(rig string, assignees ...string) string {
-	return s.findActiveBeadForAssigneesWithFreshness(rig, false, assignees...)
+// assigned to the given identities for a list row, reading each store's cache
+// first and, when the cache cannot answer, the store, under lookup's shared
+// budget (activeWorkLookup). If rig is non-empty, only that rig's store is
+// searched; otherwise all stores are searched. A store only rigs suspended by
+// effective state reach is never searched (activeBeadSearchScope). Returns ""
+// if no match, and when the search reaches a store its cache cannot answer
+// once lookup has failed.
+func (s *Server) findActiveBeadForAssignees(lookup *activeWorkLookup, rig string, assignees ...string) string {
+	return s.findActiveBeadForAssigneesWithFreshness(rig, lookup, assignees...)
 }
 
 // findLiveActiveBeadForAssignees returns the ID of the first in_progress bead
@@ -396,17 +399,23 @@ func (s *Server) findActiveBeadForAssignees(rig string, assignees ...string) str
 // lower-frequency detail views where external reassignment freshness matters.
 // A store only rigs suspended by effective state reach is never searched.
 func (s *Server) findLiveActiveBeadForAssignees(rig string, assignees ...string) string {
-	return s.findActiveBeadForAssigneesWithFreshness(rig, true, assignees...)
+	return s.findActiveBeadForAssigneesWithFreshness(rig, nil, assignees...)
 }
 
 // findActiveBeadForAssigneesWithFreshness returns the in_progress bead of the
 // highest-priority identity: identity order first, then store order, then
-// newest first within a store. Cached reads use a targeted ListQuery with
-// Limit=1 per identity and store, stopping at the first match; live reads go
-// through findLiveActiveBeadInStores. Both read only the stores
-// activeBeadSearchScope picks.
-func (s *Server) findActiveBeadForAssigneesWithFreshness(rig string, live bool, assignees ...string) string {
-	stores, rigNames := activeBeadSearchScope(s.state.BeadStores(), s.loadCacheColdRigs(), rig)
+// newest first within a store. A nil lookup reads live through
+// findLiveActiveBeadInStores. Otherwise each identity and store is read
+// through lookup.list with a targeted ListQuery with Limit=1, stopping at the
+// first match: from the store's cache when it answers, hit or authoritative
+// miss, a clean cache even once lookup's budget is spent, else from the store
+// under that budget. A failed read fails lookup and ends the search with no
+// match. Once lookup has failed, a store its cache cannot answer is not read
+// and ends the search the same way, so a lower-priority bead never stands in
+// for the unread one. Both read only the stores activeBeadSearchScope picks.
+func (s *Server) findActiveBeadForAssigneesWithFreshness(rig string, lookup *activeWorkLookup, assignees ...string) string {
+	st := s.state.Stores()
+	stores, rigNames := activeBeadSearchScope(workStoresByName(st, s.state.CityName()), s.loadCacheColdRigs(), rig)
 	seen := make(map[string]bool, len(assignees))
 	var unique []string
 	for _, assignee := range assignees {
@@ -417,7 +426,7 @@ func (s *Server) findActiveBeadForAssigneesWithFreshness(rig string, live bool, 
 		seen[assignee] = true
 		unique = append(unique, assignee)
 	}
-	if live {
+	if lookup == nil {
 		return findLiveActiveBeadInStores(stores, rigNames, unique)
 	}
 	for _, assignee := range unique {
@@ -428,18 +437,9 @@ func (s *Server) findActiveBeadForAssigneesWithFreshness(rig string, live bool, 
 				Limit:    1,
 				Sort:     beads.SortCreatedDesc,
 			}
-			if cached, ok := stores[rn].(cachedListStore); ok {
-				matches, cacheOK := cached.CachedList(query)
-				if cacheOK {
-					if len(matches) > 0 {
-						return matches[0].ID
-					}
-					continue
-				}
-			}
-			matches, err := stores[rn].List(query)
-			if err != nil {
-				continue
+			matches, ok := lookup.list(s.state, st, rn, stores[rn], query)
+			if !ok {
+				return ""
 			}
 			if len(matches) > 0 {
 				return matches[0].ID
@@ -453,9 +453,9 @@ func (s *Server) findActiveBeadForAssigneesWithFreshness(rig string, live bool, 
 // the names to read them through, in order. A rig suspended by effective
 // state (cold, cacheColdRigNames) has no cache, and a read of its store
 // restarts its retired proxy and Dolt, so its name is dropped before
-// sortedRigNames dedupes the stores; a store it shares with a rig that is not
-// suspended, as in legacy shared-file mode, stays reachable through that
-// alias. A lookup scoped to a rig reads that rig's store alone: a suspended
+// sortedWorkStoreNames dedupes the stores; a store it shares with a rig that
+// is not suspended, as in legacy shared-file mode, stays reachable through
+// that alias. A lookup scoped to a rig reads that rig's store alone: a suspended
 // rig's through such an alias, or nothing when the store has none, never the
 // other rigs' stores. An unscoped lookup, or one scoped to a rig that is not
 // suspended and has no store, reads every remaining store once.
@@ -463,17 +463,17 @@ func (s *Server) findActiveBeadForAssigneesWithFreshness(rig string, live bool, 
 // residency:allow — filters the caller's own rig map by effective suspension
 // and names the rigs to read it through; it opens no store and consults no
 // binding, namespace or leg order.
-func activeBeadSearchScope(all map[string]beads.Store, cold map[string]bool, rig string) (map[string]beads.Store, []string) {
-	stores := make(map[string]beads.Store, len(all))
+func activeBeadSearchScope(all map[string]beads.WorkStore, cold map[string]bool, rig string) (map[string]beads.WorkStore, []string) {
+	stores := make(map[string]beads.WorkStore, len(all))
 	for name, store := range all {
 		if !cold[name] {
 			stores[name] = store
 		}
 	}
 	if rig != "" && cold[rig] {
-		if shared := all[rig]; shared != nil {
-			for _, name := range sortedRigNames(stores) {
-				if stores[name] == shared {
+		if shared, ok := all[rig]; ok {
+			for _, name := range sortedWorkStoreNames(stores) {
+				if beads.SameStore(stores[name], shared) {
 					return stores, []string{name}
 				}
 			}
@@ -483,7 +483,7 @@ func activeBeadSearchScope(all map[string]beads.Store, cold map[string]bool, rig
 	if _, ok := stores[rig]; ok && rig != "" {
 		return stores, []string{rig}
 	}
-	return stores, sortedRigNames(stores)
+	return stores, sortedWorkStoreNames(stores)
 }
 
 // findLiveActiveBeadInStores makes one live List call per store for all
@@ -493,7 +493,7 @@ func activeBeadSearchScope(all map[string]beads.Store, cold map[string]bool, rig
 // identity, and SQLiteStore reads the store's whole in_progress set and
 // filters it client-side. Precedence matches the cached path. Reading stops
 // once the first identity has a match, since no later store can outrank it.
-func findLiveActiveBeadInStores(stores map[string]beads.Store, rigNames, identities []string) string {
+func findLiveActiveBeadInStores(stores map[string]beads.WorkStore, rigNames, identities []string) string {
 	if len(identities) == 0 {
 		return ""
 	}
@@ -520,7 +520,7 @@ func findLiveActiveBeadInStores(stores map[string]beads.Store, rigNames, identit
 // identities, newest first. A failed read is logged and skipped, but a partial
 // result keeps the rows that did decode: one unreadable bead must not hide the
 // session's own work.
-func liveActiveWork(store beads.Store, rig string, identities []string) []beads.Bead {
+func liveActiveWork(store beads.WorkStore, rig string, identities []string) []beads.Bead {
 	matches, err := store.List(beads.ListQuery{
 		Assignees: identities,
 		Status:    "in_progress",
@@ -683,7 +683,7 @@ func computeAgentState(suspended, quarantined, running bool, activeBead string, 
 // enrichSessionMeta populates model and context usage fields on the agent
 // response by reading the tail of the agent's session JSONL file.
 func (s *Server) enrichSessionMeta(resp *agentResponse, agentCfg config.Agent, qualifiedName string) {
-	factory, err := s.workerFactory(s.state.SessionsBeadStore().Store)
+	factory, err := s.workerFactory(s.state.Stores().Sessions())
 	if err != nil {
 		return
 	}

@@ -20,10 +20,10 @@ import (
 // agent-get). Split out of huma_handlers_sessions.go to isolate read-side
 // logic from mutations and streaming.
 
-func (s *Server) humaHandleSessionList(_ context.Context, input *SessionListInput) (*ListOutput[sessionResponse], error) {
+func (s *Server) humaHandleSessionList(ctx context.Context, input *SessionListInput) (*SessionListOutput, error) {
 	index := s.latestIndex()
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		return nil, apierr.ServiceUnavailable.Msg("no bead store configured")
 	}
 	// Validate the cursor before the read-model listing and per-session
@@ -82,22 +82,28 @@ func (s *Server) humaHandleSessionList(_ context.Context, input *SessionListInpu
 	}
 	keyedTranscriptPaths := session.ResolveKeyedTranscriptPaths(sessionTranscriptLookupCandidates(pageSessions), s.sessionLogPaths(), sessionTranscriptProviderFallback(cfg))
 	page := make([]sessionResponse, len(pageSessions))
+	activeWork := newActiveWorkLookup(ctx)
 	for j, sess := range pageSessions {
 		page[j] = sessionResponseWithReason(sess, responseByID[sess.ID], cfg, s.state.SessionProvider(), hasDeferredQueue)
-		s.enrichSessionResponseWithKeyedPaths(&page[j], sess, cfg, s.runtimeSessionResponseHandle(sess), wantPeek, false, false, 0, keyedTranscriptPaths)
+		s.enrichSessionResponseWithKeyedPaths(&page[j], sess, cfg, s.runtimeSessionResponseHandle(sess), wantPeek, activeWork, false, 0, keyedTranscriptPaths)
 	}
 	if input.WakeReasons {
 		s.setSessionListWakeReasons(page, pageSessions, listings)
 	}
-	return &ListOutput[sessionResponse]{
-		Index:     index,
-		CacheAgeS: cacheAgeSeconds(store.Store),
-		Body: ListBody[sessionResponse]{
-			Items:         page,
-			Total:         total,
-			NextCursor:    nextCursor,
-			Partial:       len(partialErrors) > 0,
-			PartialErrors: partialErrors,
+	freshness := cacheAgeSeconds(store)
+	return &SessionListOutput{
+		Index:        index,
+		CacheAgeS:    freshness.ageS,
+		CacheRefresh: freshness.refresh,
+		Body: ListBodySessionResponse{
+			ListBody: ListBody[sessionResponse]{
+				Items:         page,
+				Total:         total,
+				NextCursor:    nextCursor,
+				Partial:       len(partialErrors) > 0,
+				PartialErrors: partialErrors,
+			},
+			ActiveWorkErrors: activeWork.failures(),
 		},
 	}, nil
 }
@@ -138,9 +144,9 @@ func (s *Server) setSessionListWakeReasons(page []sessionResponse, pageSessions 
 // seat on every render) must never pay for a miss. With peek_strict the live-
 // session ladder runs instead, as for gc session peek's local path: a closed
 // session is found only by its exact bead id.
-func (s *Server) resolveSessionGetID(store beads.Store, input *SessionGetInput) (string, error) {
+func (s *Server) resolveSessionGetID(store beads.SessionStore, input *SessionGetInput) (string, error) {
 	if input.ExactID {
-		return session.ResolveSessionIDByExactID(beads.SessionStore{Store: store}, input.ID)
+		return session.ResolveSessionIDByExactID(store, input.ID)
 	}
 	if input.PeekStrict {
 		return s.resolveSessionIDWithConfig(store, input.ID)
@@ -152,16 +158,15 @@ func (s *Server) resolveSessionGetID(store beads.Store, input *SessionGetInput) 
 
 func (s *Server) humaHandleSessionGet(ctx context.Context, input *SessionGetInput) (*IndexOutput[sessionResponse], error) {
 	index := s.latestIndex()
-	store := s.state.SessionsBeadStore()
-	raw := store.Store
-	if raw == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		return nil, apierr.ServiceUnavailable.Msg("no bead store configured")
 	}
 	mgr := s.sessionManager(store)
 	cfg := s.state.Config()
 	sp := s.state.SessionProvider()
 
-	id, err := s.resolveSessionGetID(raw, input)
+	id, err := s.resolveSessionGetID(store, input)
 	if err != nil {
 		return nil, humaResolveError(err)
 	}
@@ -171,7 +176,7 @@ func (s *Server) humaHandleSessionGet(ctx context.Context, input *SessionGetInpu
 	}
 	var strictOutput string
 	if input.PeekStrict {
-		handle, handleErr := s.workerHandleForSession(raw, id)
+		handle, handleErr := s.workerHandleForSession(store, id)
 		if handleErr != nil {
 			return nil, humaSessionManagerError(fmt.Errorf("peeking session %s: %w", id, handleErr))
 		}
@@ -182,17 +187,19 @@ func (s *Server) humaHandleSessionGet(ctx context.Context, input *SessionGetInpu
 	}
 	wantPeek := input.Peek && !input.PeekStrict
 	resp := sessionResponseWithReason(info, pr, cfg, s.state.SessionProvider(), strings.TrimSpace(s.state.CityPath()) != "")
-	s.enrichSessionResponse(&resp, info, cfg, sp, wantPeek, true, true, input.PeekLines)
+	s.enrichSessionResponse(&resp, info, cfg, sp, wantPeek, nil, true, input.PeekLines)
 	if input.PeekStrict {
 		resp.LastOutput = strictOutput
 	}
 	if len(s.conversationLaneKinds()) > 0 {
 		resp.Turn = s.observedSessionTurn(id, info.Generation)
 	}
+	freshness := cacheAgeSeconds(store)
 	return &IndexOutput[sessionResponse]{
-		Index:     index,
-		CacheAgeS: cacheAgeSeconds(raw),
-		Body:      resp,
+		Index:        index,
+		CacheAgeS:    freshness.ageS,
+		CacheRefresh: freshness.refresh,
+		Body:         resp,
 	}, nil
 }
 
@@ -202,12 +209,12 @@ func (s *Server) humaHandleSessionGet(ctx context.Context, input *SessionGetInpu
 
 func (s *Server) humaHandleSessionTranscript(ctx context.Context, input *SessionTranscriptInput) (*IndexOutput[sessionTranscriptGetResponse], error) {
 	index := s.latestIndex()
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		return nil, apierr.ServiceUnavailable.Msg("no bead store configured")
 	}
 
-	id, err := s.resolveSessionIDAllowClosedWithConfig(store.Store, input.ID)
+	id, err := s.resolveSessionIDAllowClosedWithConfig(store, input.ID)
 	if err != nil {
 		return nil, humaResolveError(err)
 	}
@@ -242,7 +249,7 @@ func (s *Server) humaHandleSessionTranscript(ctx context.Context, input *Session
 		// entries, so default to 0 (sessionlog's "no pagination"
 		// sentinel) rather than 1 compaction.
 		tail, _ := input.Compactions()
-		handle, handleErr := s.workerHandleForSession(store.Store, id)
+		handle, handleErr := s.workerHandleForSession(store, id)
 		if handleErr != nil {
 			return nil, humaSessionManagerError(handleErr)
 		}
@@ -426,12 +433,12 @@ func (s *Server) structuredTranscriptFallback(index uint64, info session.Info, i
 
 func (s *Server) humaHandleSessionPending(_ context.Context, input *SessionIDInput) (*IndexOutput[sessionPendingResponse], error) {
 	index := s.latestIndex()
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		return nil, apierr.ServiceUnavailable.Msg("no bead store configured")
 	}
 
-	id, err := s.resolveSessionIDWithConfig(store.Store, input.ID)
+	id, err := s.resolveSessionIDWithConfig(store, input.ID)
 	if err != nil {
 		return nil, humaResolveError(err)
 	}
@@ -498,8 +505,8 @@ type cityPendingSnapshot struct {
 // decision. Pending() itself degrades gracefully (runtime-gone -> no pending),
 // so over-including a dormant empty-state bead is harmless.
 func (s *Server) probeCityPending() (cityPendingSnapshot, error) {
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		return cityPendingSnapshot{}, errNoSessionsStore
 	}
 	mgr := s.sessionManager(store)
@@ -556,8 +563,8 @@ var errNoSessionsStore = errors.New("no bead store configured")
 // rest.
 func (s *Server) humaHandleCityPending(_ context.Context, _ *CityPendingInput) (*ListOutput[cityPendingEntry], error) {
 	index := s.latestIndex()
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		return nil, apierr.ServiceUnavailable.Msg("no bead store configured")
 	}
 	snap, err := s.probeCityPending()
@@ -582,9 +589,11 @@ func (s *Server) humaHandleCityPending(_ context.Context, _ *CityPendingInput) (
 		})
 	}
 
+	freshness := cacheAgeSeconds(store)
 	return &ListOutput[cityPendingEntry]{
-		Index:     index,
-		CacheAgeS: cacheAgeSeconds(store.Store),
+		Index:        index,
+		CacheAgeS:    freshness.ageS,
+		CacheRefresh: freshness.refresh,
 		Body: ListBody[cityPendingEntry]{
 			Items:         entries,
 			Total:         len(entries),
@@ -600,12 +609,12 @@ func (s *Server) humaHandleCityPending(_ context.Context, _ *CityPendingInput) (
 
 func (s *Server) humaHandleSessionAgentList(_ context.Context, input *SessionIDInput) (*IndexOutput[sessionAgentListResponse], error) {
 	index := s.latestIndex()
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		return nil, apierr.ServiceUnavailable.Msg("no bead store configured")
 	}
 
-	id, err := s.resolveSessionIDAllowClosedWithConfig(store.Store, input.ID)
+	id, err := s.resolveSessionIDAllowClosedWithConfig(store, input.ID)
 	if err != nil {
 		return nil, humaResolveError(err)
 	}
@@ -642,12 +651,12 @@ func (s *Server) humaHandleSessionAgentList(_ context.Context, input *SessionIDI
 
 func (s *Server) humaHandleSessionAgentGet(_ context.Context, input *SessionAgentGetInput) (*IndexOutput[sessionAgentGetResponse], error) {
 	index := s.latestIndex()
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		return nil, apierr.ServiceUnavailable.Msg("no bead store configured")
 	}
 
-	id, err := s.resolveSessionIDAllowClosedWithConfig(store.Store, input.ID)
+	id, err := s.resolveSessionIDAllowClosedWithConfig(store, input.ID)
 	if err != nil {
 		return nil, humaResolveError(err)
 	}

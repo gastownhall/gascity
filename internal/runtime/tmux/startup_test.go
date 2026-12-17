@@ -35,10 +35,15 @@ type startCall struct {
 	processNames []string
 	rc           *RuntimeConfig
 	timeout      time.Duration
+	// ctxErr is the context's Err() when the call was made, so a test can
+	// prove a step ran on a live context.
+	ctxErr error
 	// exitStatus and exitSignal are the dead-pane facts recordStartCrash was
 	// handed, so a test can prove the artifact records what was classified.
 	exitStatus string
 	exitSignal string
+	// mouseOn is the value applyMouseMode was handed.
+	mouseOn bool
 }
 
 // fakeStartOps records calls with full arguments and simulates outcomes
@@ -73,6 +78,7 @@ type fakeStartOps struct {
 	hasSessionErr              error
 	setRemainOnExitErr         error
 	disableMouseAndActivityErr error
+	applyMouseModeErr          error
 	runSetupCommandErr         error
 	sendKeysErr                error
 	// sendKeysErrs, if non-empty, is consumed sequentially across calls
@@ -224,6 +230,11 @@ func (f *fakeStartOps) disableMouseAndActivity(name string) error {
 	return f.disableMouseAndActivityErr
 }
 
+func (f *fakeStartOps) applyMouseMode(name string, mouseOn bool) error {
+	f.calls = append(f.calls, startCall{method: "applyMouseMode", name: name, mouseOn: mouseOn})
+	return f.applyMouseModeErr
+}
+
 func (f *fakeStartOps) capturePane(name string, _ int) (string, error) {
 	f.calls = append(f.calls, startCall{method: "capturePane", name: name})
 	return f.capturePaneText, f.capturePaneErr
@@ -244,12 +255,13 @@ func (f *fakeStartOps) recordUnconfirmedNudge(name, _ string, _ error) string {
 	return f.recordUnconfirmedNudgePath
 }
 
-func (f *fakeStartOps) runSetupCommand(_ context.Context, cmd string, env map[string]string, timeout time.Duration) error {
+func (f *fakeStartOps) runSetupCommand(ctx context.Context, cmd string, env map[string]string, timeout time.Duration) error {
 	f.calls = append(f.calls, startCall{
 		method:  "runSetupCommand",
 		command: cmd,
 		env:     env,
 		timeout: timeout,
+		ctxErr:  ctx.Err(),
 	})
 	if f.runSetupCommandHook != nil {
 		f.runSetupCommandHook(cmd)
@@ -1053,6 +1065,31 @@ func TestDoStartSessionReturnsNudgeDeliveryError(t *testing.T) {
 		callsByMethod(t, ops, "recordUnconfirmedNudge", 1)
 	})
 
+	// An auth-dead pane cannot recover in-process: unlike an unconfirmed
+	// submit, this must fail the start rather than warn, so the session never
+	// comes up reported active on an account that cannot answer. It is not
+	// retried either — every resend would die on the same banner — and it
+	// leaves no unconfirmed-nudge artifact, because the start itself fails.
+	t.Run("auth failure is fatal and never retried", func(t *testing.T) {
+		ops := &fakeStartOps{
+			hasSessionResult: true,
+			sendKeysErr:      fmt.Errorf("%w: session %q", ErrNudgeSubmitAuthFailed, "test"),
+		}
+
+		cfg := runtime.Config{
+			Command: "claude",
+			Nudge:   "startup prompt",
+		}
+
+		err := doStartSession(context.Background(), ops, "test", cfg, DefaultConfig().SetupTimeout)
+		if !errors.Is(err, ErrNudgeSubmitAuthFailed) {
+			t.Fatalf("doStartSession = %v, want an ErrNudgeSubmitAuthFailed chain", err)
+		}
+
+		callsByMethod(t, ops, "sendKeys", 1)
+		callsByMethod(t, ops, "recordUnconfirmedNudge", 0)
+	})
+
 	// A startup turn (prompt_mode = "arg") that outlasts the ladder holds
 	// every attempt's interrupting submit, so the nudge was never delivered.
 	// The busy pane is that turn, not the nudge landing: the start must not
@@ -1554,6 +1591,152 @@ func TestDoStartSession_WarnsAfterExhaustingNudgeRetries(t *testing.T) {
 		t.Fatalf("doStartSession = %v, want nil: exhausting nudge retries must warn, not fail the start", err)
 	}
 	callsByMethod(t, ops, "sendKeys", 2)
+}
+
+// nudgeDeadlineCtx stays healthy until trip, then reports
+// context.DeadlineExceeded. Startup steps before the nudge must see a live
+// context; the deadline shows up only once the nudge itself has run.
+type nudgeDeadlineCtx struct {
+	context.Context
+	tripped bool
+}
+
+func (n *nudgeDeadlineCtx) Err() error {
+	if n.tripped {
+		return context.DeadlineExceeded
+	}
+	return n.Context.Err()
+}
+
+func (n *nudgeDeadlineCtx) Deadline() (time.Time, bool) {
+	if n.tripped {
+		return time.Now().Add(-time.Millisecond), true
+	}
+	return n.Context.Deadline()
+}
+
+func (n *nudgeDeadlineCtx) Done() <-chan struct{} {
+	if n.tripped {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	return n.Context.Done()
+}
+
+// TestDoStartSession_DeadlineAfterUnconfirmedNudgeKeepsLiveSession is the
+// load-gate failure of TestPhase2WorkerCoreRealTransportProof/claude/tmux-cli:
+// claude submit confirmation never sees a busy shell, the retry ladder's
+// pane polls do not watch ctx, and the parent deadline expires after the
+// nudge was already classified unconfirmed. That deadline must not fail a
+// session that is still alive — Provider.Start would tear it down. A
+// deadline with a dead session, and a real cancel, still fail the start.
+func TestDoStartSession_DeadlineAfterUnconfirmedNudgeKeepsLiveSession(t *testing.T) {
+	origBackoffs := startupNudgeRetryBackoffs
+	startupNudgeRetryBackoffs = []time.Duration{time.Millisecond}
+	defer func() { startupNudgeRetryBackoffs = origBackoffs }()
+
+	t.Run("live session", func(t *testing.T) {
+		ctx := &nudgeDeadlineCtx{Context: context.Background()}
+		ops := &fakeStartOps{
+			hasSessionResult: true,
+			sendKeysErr:      ErrNudgeSubmitUnconfirmed,
+			sendKeysHook: func() {
+				ctx.tripped = true
+			},
+		}
+		cfg := runtime.Config{
+			Command:     "claude",
+			Nudge:       "start working",
+			SessionLive: []string{"echo live"},
+		}
+
+		err := doStartSession(ctx, ops, "test", cfg, DefaultConfig().SetupTimeout)
+		if err != nil {
+			t.Fatalf("doStartSession = %v, want nil: a deadline during an unconfirmed startup nudge must not fail a live session", err)
+		}
+		callsByMethod(t, ops, "sendKeys", 1)
+		callsByMethod(t, ops, "recordUnconfirmedNudge", 1)
+		live := callsByMethod(t, ops, "runSetupCommand", 1)
+		if live[0].command != "echo live" {
+			t.Fatalf("session_live command = %q, want %q", live[0].command, "echo live")
+		}
+		if live[0].ctxErr != nil {
+			t.Fatalf("session_live ran on a context with Err() = %v, want a live context: the kept session must still get its session_live commands", live[0].ctxErr)
+		}
+	})
+
+	t.Run("dead session", func(t *testing.T) {
+		ctx := &nudgeDeadlineCtx{Context: context.Background()}
+		ops := &fakeStartOps{
+			hasSessionResult: true,
+			sendKeysErr:      ErrNudgeSubmitUnconfirmed,
+		}
+		ops.sendKeysHook = func() {
+			ctx.tripped = true
+			ops.hasSessionResult = false
+		}
+		cfg := runtime.Config{
+			Command:     "claude",
+			Nudge:       "start working",
+			SessionLive: []string{"echo live"},
+		}
+
+		err := doStartSession(ctx, ops, "test", cfg, DefaultConfig().SetupTimeout)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("doStartSession = %v, want context.DeadlineExceeded for a dead session", err)
+		}
+		callsByMethod(t, ops, "recordUnconfirmedNudge", 1)
+		callsByMethod(t, ops, "runSetupCommand", 0)
+	})
+
+	t.Run("dead pane", func(t *testing.T) {
+		ctx := &nudgeDeadlineCtx{Context: context.Background()}
+		running := true
+		ops := &fakeStartOps{
+			hasSessionResult:       true,
+			isSessionRunningResult: &running,
+			sendKeysErr:            ErrNudgeSubmitUnconfirmed,
+		}
+		ops.sendKeysHook = func() {
+			ctx.tripped = true
+			running = false
+		}
+		cfg := runtime.Config{
+			Command:     "claude",
+			Nudge:       "start working",
+			SessionLive: []string{"echo live"},
+		}
+
+		err := doStartSession(ctx, ops, "test", cfg, DefaultConfig().SetupTimeout)
+		if err == nil {
+			t.Fatal("doStartSession = nil, want an error: a deadline with a dead pane must not be forgiven")
+		}
+		if !errors.Is(err, runtime.ErrSessionDiedDuringStartup) {
+			t.Fatalf("doStartSession = %v, want runtime.ErrSessionDiedDuringStartup for a present session with a dead pane", err)
+		}
+		callsByMethod(t, ops, "recordUnconfirmedNudge", 1)
+		callsByMethod(t, ops, "runSetupCommand", 0)
+	})
+
+	t.Run("cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ops := &fakeStartOps{
+			hasSessionResult: true,
+			sendKeysErr:      ErrNudgeSubmitUnconfirmed,
+			sendKeysHook:     cancel,
+		}
+		cfg := runtime.Config{
+			Command: "claude",
+			Nudge:   "start working",
+		}
+
+		err := doStartSession(ctx, ops, "test", cfg, DefaultConfig().SetupTimeout)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("doStartSession = %v, want context.Canceled", err)
+		}
+	})
 }
 
 func TestDoStartSession_AcceptStartupDialogsOnly(t *testing.T) {
@@ -2573,6 +2756,7 @@ func TestDoRelaunchSession_RespawnsThenOrchestrates(t *testing.T) {
 	assertCallSequence(t, ops, []string{
 		"hasSession", // box must already exist
 		"respawnAgent",
+		"applyMouseMode",
 		"waitForCommand",
 		"acceptStartupDialogs",
 		"waitForReady",
@@ -2627,7 +2811,7 @@ func TestDoRelaunchSession_OneShotSkipsOrchestration(t *testing.T) {
 	if err := doRelaunchSession(context.Background(), ops, "sess", cfg, DefaultConfig().SetupTimeout); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	assertCallSequence(t, ops, []string{"hasSession", "respawnAgent"})
+	assertCallSequence(t, ops, []string{"hasSession", "respawnAgent", "applyMouseMode"})
 }
 
 // With no managed startup hints the relaunch is fire-and-forget after respawn.
@@ -2637,7 +2821,34 @@ func TestDoRelaunchSession_FireAndForget(t *testing.T) {
 	if err := doRelaunchSession(context.Background(), ops, "sess", runtime.Config{Command: "sleep 300"}, DefaultConfig().SetupTimeout); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	assertCallSequence(t, ops, []string{"hasSession", "respawnAgent"})
+	assertCallSequence(t, ops, []string{"hasSession", "respawnAgent", "applyMouseMode"})
+}
+
+// A relaunch reuses the box whose mouse options doStartSession set for the
+// old MouseOn, so it applies the new value after the respawn (ga-1rin4uzs).
+func TestDoRelaunchSession_AppliesMouseMode(t *testing.T) {
+	for _, mouseOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("MouseOn=%v", mouseOn), func(t *testing.T) {
+			ops := &fakeStartOps{hasSessionResult: true}
+			cfg := runtime.Config{Command: "sleep 300", MouseOn: mouseOn}
+			if err := doRelaunchSession(context.Background(), ops, "sess", cfg, DefaultConfig().SetupTimeout); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			assertCallSequence(t, ops, []string{"hasSession", "respawnAgent", "applyMouseMode"})
+			if got := callsByMethod(t, ops, "applyMouseMode", 1)[0]; got.name != "sess" || got.mouseOn != mouseOn {
+				t.Errorf("applyMouseMode(%q, %v), want (%q, %v)", got.name, got.mouseOn, "sess", mouseOn)
+			}
+		})
+	}
+}
+
+// Mouse options are best-effort, as in doStartSession: a failure to apply
+// them never fails the relaunch.
+func TestDoRelaunchSession_MouseModeFailureIsBestEffort(t *testing.T) {
+	ops := &fakeStartOps{hasSessionResult: true, applyMouseModeErr: errors.New("tmux: no server")}
+	if err := doRelaunchSession(context.Background(), ops, "sess", runtime.Config{Command: "sleep 300"}, DefaultConfig().SetupTimeout); err != nil {
+		t.Fatalf("doRelaunchSession = %v, want nil (mouse options are best-effort)", err)
+	}
 }
 
 // The relaunch reuses buildLaunchCommand, so a long prompt is respawned via the
@@ -3876,12 +4087,22 @@ func TestDoStartSession_DeadlineErrorNamesStage(t *testing.T) {
 			want: "running session_setup" + deadline,
 		},
 		{
-			name: "startup nudge",
+			name: "startup nudge with session gone",
+			arm: func(ops *fakeStartOps, expire func()) {
+				ops.hasSessionResult = true
+				ops.sendKeysHook = func() {
+					expire()
+					ops.hasSessionResult = false
+				}
+			},
+			want: "sending startup nudge" + deadline,
+		},
+		{
+			name: "startup nudge with session alive",
 			arm: func(ops *fakeStartOps, expire func()) {
 				ops.hasSessionResult = true
 				ops.sendKeysHook = expire
 			},
-			want: "sending startup nudge" + deadline,
 		},
 	})
 }
