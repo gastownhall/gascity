@@ -31,6 +31,7 @@ func TestMain(m *testing.M) {
 var bundledCopilotOverlay = filepath.Join("..", "bootstrap", "packs", "core", "overlay")
 
 type copilotHookEntry struct {
+	Event      string `json:"-"`
 	Bash       string `json:"bash"`
 	PowerShell string `json:"powershell"`
 }
@@ -44,8 +45,11 @@ func copilotHookEntries(t *testing.T, data []byte) []copilotHookEntry {
 		t.Fatalf("parsing copilot hooks: %v\n%s", err, data)
 	}
 	var out []copilotHookEntry
-	for _, entries := range doc.Hooks {
-		out = append(out, entries...)
+	for event, entries := range doc.Hooks {
+		for _, entry := range entries {
+			entry.Event = event
+			out = append(out, entry)
+		}
 	}
 	if len(out) == 0 {
 		t.Fatalf("no copilot hook entries in:\n%s", data)
@@ -60,6 +64,31 @@ func bundledCopilotHooks(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+// assertCopilotPowerShellTwin checks the complete command against test-owned
+// expectations and returns its arguments for the executable argv check.
+func assertCopilotPowerShellTwin(t *testing.T, e copilotHookEntry) string {
+	t.Helper()
+	const bashPrefix = `export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && "${GC_BIN:-gc}" `
+	const psPrefix = `$env:PATH = "$env:PATH;$HOME\go\bin;$HOME\.local\bin"; & $(if ($env:GC_BIN) { $env:GC_BIN } else { 'gc.exe' }) `
+	args, ok := strings.CutPrefix(e.Bash, bashPrefix)
+	wantPrefix := psPrefix
+	if e.Event == "sessionStart" {
+		const captureBash = `export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && GC_COPILOT_TRANSCRIPT_CAPTURE=1 "${GC_BIN:-gc}" prime --hook`
+		if e.Bash != captureBash {
+			t.Fatalf("sessionStart bash = %q, want %q", e.Bash, captureBash)
+		}
+		args, ok = "prime --hook", true
+		wantPrefix = `$env:GC_COPILOT_TRANSCRIPT_CAPTURE = '1'; ` + psPrefix
+	}
+	if !ok {
+		t.Fatalf("%s hook has an unexpected bash command: %q", e.Event, e.Bash)
+	}
+	if want := wantPrefix + args; e.PowerShell != want {
+		t.Errorf("%s powershell twin for %q = %q, want %q", e.Event, e.Bash, e.PowerShell, want)
+	}
+	return args
 }
 
 func TestAdaptSettingsForPlatformGivesEveryBundledCopilotHookAPowerShellTwin(t *testing.T) {
@@ -77,18 +106,7 @@ func TestAdaptSettingsForPlatformGivesEveryBundledCopilotHookAPowerShellTwin(t *
 		if !bash[e.Bash] {
 			t.Errorf("bash command changed or added: %q", e.Bash)
 		}
-		bashCommand := strings.Replace(e.Bash, "GC_COPILOT_TRANSCRIPT_CAPTURE=1 ", "", 1)
-		args, ok := strings.CutPrefix(bashCommand, posixGCHookPrefix)
-		if !ok {
-			t.Fatalf("bundled hook no longer starts with the gc prefix this adapter translates: %q", e.Bash)
-		}
-		want := powerShellGCHookPrefix + args
-		if strings.Contains(e.Bash, "GC_COPILOT_TRANSCRIPT_CAPTURE=1 ") {
-			want = `$env:GC_COPILOT_TRANSCRIPT_CAPTURE = '1'; ` + want
-		}
-		if e.PowerShell != want {
-			t.Errorf("powershell twin for %q = %q, want %q", e.Bash, e.PowerShell, want)
-		}
+		assertCopilotPowerShellTwin(t, e)
 	}
 }
 
@@ -230,8 +248,7 @@ func TestCopilotPowerShellHooksRunGCWithTheBashArgv(t *testing.T) {
 	env := append(withoutEnv(os.Environ(), "GC_BIN"), "GC_BIN="+self)
 	for _, shell := range powerShells(t) {
 		for _, e := range copilotHookEntries(t, AdaptSettingsForPlatform(copilotHooksPath, bundledCopilotHooks(t))) {
-			bashCommand := strings.Replace(e.Bash, "GC_COPILOT_TRANSCRIPT_CAPTURE=1 ", "", 1)
-			want := posixArgv(strings.TrimPrefix(bashCommand, posixGCHookPrefix))
+			want := posixArgv(assertCopilotPowerShellTwin(t, e))
 			if got := runHook(t, shell, e.PowerShell, env); strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 				t.Errorf("%s ran %q with argv %q, want %q", filepath.Base(shell), e.PowerShell, got, want)
 			}
@@ -276,9 +293,7 @@ func TestCopilotOverlayStagingWritesPowerShellTwins(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, e := range copilotHookEntries(t, data) {
-			if !strings.HasPrefix(e.PowerShell, powerShellGCHookPrefix) {
-				t.Errorf("staged hook %q has no powershell twin (got %q)", e.Bash, e.PowerShell)
-			}
+			assertCopilotPowerShellTwin(t, e)
 		}
 		return data
 	}
