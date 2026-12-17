@@ -221,7 +221,7 @@ func TestStartupDeliveryQuotedStallDoesNotAuthorizeEnter(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	calls := fakeCalls(t, state)
-	if strings.Contains(calls, "send-keys") || strings.Contains(calls, "pane run") {
+	if strings.Contains(calls, "send-keys") || strings.Contains(callsWithoutRestoration(calls), "pane run") {
 		t.Fatalf("diagnostic text authorized input to the pane:\n%s", calls)
 	}
 	if strings.Count(calls, "agent prompt") != 1 {

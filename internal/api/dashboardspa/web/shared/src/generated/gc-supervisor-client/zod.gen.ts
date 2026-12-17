@@ -3862,6 +3862,7 @@ export const zSessionResponse = z.object({
 });
 
 export const zListBodySessionResponse = z.object({
+    active_work_errors: z.array(z.string()).nullish(),
     items: z.array(zSessionResponse).nullable(),
     next_cursor: z.string().optional(),
     partial: z.boolean().optional(),
@@ -10421,7 +10422,8 @@ export const zGetV0CityByCityNameEventsQuery = z.object({
     limit: z.coerce.bigint().gte(BigInt(0)).lte(BigInt(1000)).optional().default(BigInt(100)),
     type: z.string().optional(),
     actor: z.string().optional(),
-    since: z.string().optional()
+    since: z.string().optional(),
+    after_seq: z.string().optional()
 });
 
 /**

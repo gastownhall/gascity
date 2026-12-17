@@ -69,9 +69,9 @@ func TestContainerCLIToolsRebuildWithPatchedGRPC(t *testing.T) {
 
 func TestAgentImageRebuildsBDAndGCWithPatchedGRPC(t *testing.T) {
 	const (
-		bdSourceRef    = "7ef2fd05eb0cd3bdbde051f93cfc14ccf270cdde"
-		bdSourceSHA256 = "fcf0e7a23c889b24a6c4cc0edb5053a602d3a410dc1fb0c6efaa5574c3118682"
-		bdBuild        = "7ef2fd05eb0"
+		bdSourceRef    = "98652e20e06d6e1f5d20c54533dd5640119f6bc2"
+		bdSourceSHA256 = "071eb3e07796c5b84f47337a5bc8201f045bc5d136c3f6ea041e5ddc91deb319"
+		bdBuild        = "98652e20e06"
 		bdBranch       = "HEAD"
 	)
 
@@ -611,6 +611,9 @@ func TestAgentBaseImageUpgradesPatchedOSPackages(t *testing.T) {
 	for _, pkg := range []string{
 		// apt set, CVE-2026-109518, fixed in 2.8.4ubuntu0.1.
 		"apt", "libapt-pkg6.0t64",
+		// glibc set, CVE-2026-136270 (privilege escalation in AT_SECURE
+		// programs; the image installs setuid sudo), fixed in 2.39-0ubuntu8.13.
+		"libc6", "libc-bin",
 	} {
 		if !strings.Contains(upgrade, "\n    "+pkg+" \\") {
 			t.Errorf("contrib/k8s/Dockerfile.base --only-upgrade list missing %q", pkg)
@@ -675,6 +678,10 @@ func TestRebuiltToolsForcePatchedXModules(t *testing.T) {
 		// Dolt v1.18.0), which CVE-2026-63209 affects; GO-2026-6865 affects every
 		// version below 1.20.2.
 		"github.com/klauspost/compress": "COMPRESS_VERSION",
+		// The pinned gh source selects go-openapi/swag/yamlutils v0.26.0, which
+		// CVE-2026-85280 (uncontrolled resource consumption parsing YAML) affects;
+		// v0.27.1 is fixed.
+		"github.com/go-openapi/swag/yamlutils": "SWAG_YAMLUTILS_VERSION",
 	}
 	doltModules := map[string]string{
 		"golang.org/x/crypto":           "XCRYPTO_VERSION",
@@ -872,7 +879,7 @@ func TestTrivyIgnoreRejectsPathPatternAndUnscopedWaivers(t *testing.T) {
 
 // TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools enforces that the rebuilt-from-
 // source tools (bd, dolt, gh) carry no waiver at all. They are rebuilt with the Go
-// 1.27.4 toolchain, which fixes every stdlib CVE listed, and Dockerfile.base forces
+// 1.27.5 toolchain, which fixes every stdlib CVE listed, and Dockerfile.base forces
 // x/crypto, x/net, x/text and thrift forward in the gh and Dolt builds the same way
 // it forces grpc, so a waiver on those paths would let the scan gate mask a regressed
 // rebuild instead of proving the fix holds. The surviving reviewed waivers are the
@@ -938,7 +945,7 @@ func TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools(t *testing.T) {
 	for _, v := range doc.Vulnerabilities {
 		for _, p := range v.Paths {
 			if stdlibCVEs[v.ID] && rebuiltPaths[p] {
-				t.Errorf("%s still waives rebuilt tool %q for a Go-stdlib CVE the 1.27.4 rebuild clears; drop the path so the scan proves the fix stays effective", v.ID, p)
+				t.Errorf("%s still waives rebuilt tool %q for a Go-stdlib CVE the 1.27.5 rebuild clears; drop the path so the scan proves the fix stays effective", v.ID, p)
 			}
 			if allowedPaths, ok := reviewedWaivers[v.ID]; ok && allowedPaths[p] {
 				if foundReviewed[v.ID] == nil {

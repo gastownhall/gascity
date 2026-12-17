@@ -8,15 +8,19 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime/herdr/herdrtest"
+	"github.com/gastownhall/gascity/internal/runtime/proctable"
 )
 
 // requireLiveHerdr gates this package's live journeys. The decision itself,
 // and the reasoning behind making the tier opt-in, live in
 // internal/runtime/herdr/herdrtest: the controller's own live journeys under
 // cmd/gc need the same gate, and one predicate cannot drift from itself.
+// Once the gate passes, live journeys read pane root identities from the real
+// process table, so root ownership is exercised against a real herdr.
 func requireLiveHerdr(t *testing.T) {
 	t.Helper()
 	herdrtest.RequireLive(t)
+	stubProcessIdentity(t, proctable.ProcessIdentity)
 }
 
 // herdrRegistryIsDetectionBased reports whether the installed herdr derives its

@@ -4978,13 +4978,16 @@ func useCancelableProviderLifecycleContext(t *testing.T) <-chan context.CancelFu
 
 func waitForProviderLifecycleCancel(t *testing.T, cancelCh <-chan context.CancelFunc) context.CancelFunc {
 	t.Helper()
-	select {
-	case cancel := <-cancelCh:
-		return cancel
-	case <-time.After(2 * time.Second):
-		t.Fatal("provider lifecycle context was not created")
-		return nil
-	}
+	var cancel context.CancelFunc
+	awaitCond(t, func() bool {
+		select {
+		case cancel = <-cancelCh:
+			return true
+		default:
+			return false
+		}
+	}, "provider lifecycle context creation")
+	return cancel
 }
 
 func waitForProviderTestChildPID(t *testing.T, path string) int {
@@ -11367,6 +11370,18 @@ esac
 	shellConfigPath := filepath.Join(cityPath, ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
 	goConfig := readManagedDoltConfigForTest(t, goConfigPath)
 	shellConfig := readManagedDoltConfigForTest(t, shellConfigPath)
+	// secure_file_priv names the directory beside each config, so the two
+	// writers agree on its shape rather than its value.
+	for path, cfg := range map[string]managedDoltConfigForTest{goConfigPath: goConfig, shellConfigPath: shellConfig} {
+		parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := cfg.SystemVariables["secure_file_priv"], filepath.Join(parent, managedDoltSecureFileDirName, managedDoltSecureFileSubdirName); got != want {
+			t.Fatalf("%s secure_file_priv = %q, want %q", path, got, want)
+		}
+		delete(cfg.SystemVariables, "secure_file_priv")
+	}
 	if !reflect.DeepEqual(goConfig, shellConfig) {
 		t.Fatalf("managed config mismatch\nGo: %+v\nShell: %+v", goConfig, shellConfig)
 	}
@@ -12892,12 +12907,7 @@ func TestAcquireProviderSemaphore_SerializesConcurrentOps(t *testing.T) {
 	// Release first — second should unblock.
 	release1()
 
-	select {
-	case <-acquired:
-		// Expected.
-	case <-time.After(2 * time.Second):
-		t.Fatal("second acquire did not unblock after release")
-	}
+	awaitClose(t, acquired, "second acquire unblocking after release")
 }
 
 func TestAcquireProviderSemaphore_IndependentCities(t *testing.T) {
@@ -12926,6 +12936,9 @@ func TestAcquireProviderSemaphore_IndependentCities(t *testing.T) {
 	case <-acquired:
 		// Expected — different cities are independent.
 	case <-time.After(2 * time.Second):
+		// Negative assertion: asserts acquire for an independent city does not
+		// block past 2s. hangBudget is the wrong tool here — widening this would
+		// let a real (but shorter-than-budget) blocking regression pass silently.
 		t.Fatal("acquire for different city blocked unexpectedly")
 	}
 }
