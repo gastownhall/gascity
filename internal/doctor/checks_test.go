@@ -1225,6 +1225,192 @@ func TestZombieSessionsCheck_SkipsNoProcessNames(t *testing.T) {
 	}
 }
 
+type doctorLivenessAnswer struct {
+	liveness runtime.Liveness
+	err      error
+}
+
+type doctorObservationProvider struct {
+	*runtime.Fake
+	answers map[string]doctorLivenessAnswer
+	reads   map[string][][]string
+}
+
+func (p *doctorObservationProvider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
+	p.reads[name] = append(p.reads[name], append([]string(nil), processNames...))
+	answer := p.answers[name]
+	return answer.liveness, answer.err
+}
+
+func newDoctorObservationProvider() *doctorObservationProvider {
+	return &doctorObservationProvider{Fake: runtime.NewFake(), answers: make(map[string]doctorLivenessAnswer), reads: make(map[string][][]string)}
+}
+
+func seedDoctorBoolZombie(t *testing.T, p *doctorObservationProvider, name string) {
+	t.Helper()
+	if err := p.Start(context.Background(), name, runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	p.Zombies[name] = true
+}
+
+func assertDoctorUnknownReport(t *testing.T, r *CheckResult, names ...string) {
+	t.Helper()
+	if r.Status != StatusWarning {
+		t.Errorf("unobservable sessions status = %v, want Warning; message=%q", r.Status, r.Message)
+	}
+	for _, name := range names {
+		if !strings.Contains(strings.Join(r.Details, "\n"), name) {
+			t.Errorf("unobservable session %q absent from Details %q", name, r.Details)
+		}
+	}
+	counts := strings.FieldsFunc(r.Message, func(r rune) bool { return r < '0' || r > '9' })
+	found := false
+	for _, count := range counts {
+		found = found || count == strconv.Itoa(len(names))
+	}
+	if !found || !strings.Contains(strings.ToLower(r.Message), "observ") {
+		t.Errorf("message %q must report %d sessions that could not be observed", r.Message, len(names))
+	}
+}
+
+// TestZombieSessionsCheck_UnknownLivenessIsNotAZombie keeps a partial running
+// reading with an error out of the confirmed-zombie classification.
+func TestZombieSessionsCheck_UnknownLivenessIsNotAZombie(t *testing.T) {
+	p := newDoctorObservationProvider()
+	seedDoctorBoolZombie(t, p, "worker")
+	p.answers["worker"] = doctorLivenessAnswer{liveness: runtime.Liveness{Running: true}, err: runtime.ErrRuntimeUnavailable}
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker", ProcessNames: []string{"agent-process"}}}}
+	r := NewZombieSessionsCheck(cfg, "test", "", p).Run(&CheckContext{})
+	assertDoctorUnknownReport(t, r, "worker")
+	if strings.Contains(strings.ToLower(r.Message), "1 zombie") {
+		t.Errorf("unknown liveness counted as a zombie: %q", r.Message)
+	}
+}
+
+// TestZombieSessionsCheck_FixSkipsUnknownLiveness never attempts a Stop for an
+// unanswered observation, including the liveness-only not-found error.
+func TestZombieSessionsCheck_FixSkipsUnknownLiveness(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"unavailable", fmt.Errorf("probe: %w", runtime.ErrRuntimeUnavailable)},
+		{"not found", fmt.Errorf("probe: %w", runtime.ErrSessionNotFound)},
+		{"ordinary error", errors.New("probe failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newDoctorObservationProvider()
+			seedDoctorBoolZombie(t, p, "worker")
+			p.answers["worker"] = doctorLivenessAnswer{liveness: runtime.Liveness{Running: true}, err: tc.err}
+			p.StopErrors["worker"] = errors.New("this stop must not be attempted")
+			cfg := &config.City{Agents: []config.Agent{{Name: "worker", ProcessNames: []string{"agent-process"}}}}
+			if err := NewZombieSessionsCheck(cfg, "test", "", p).Fix(&CheckContext{CityPath: t.TempDir()}); err != nil {
+				t.Errorf("Fix of unknown runtime = %v, want nil without inventing a Stop failure", err)
+			}
+			if got := p.CountCalls("Stop", "worker"); got != 0 {
+				t.Errorf("Stop calls on unknown runtime = %d, want 0", got)
+			}
+		})
+	}
+}
+
+// TestZombieSessionsCheck_AllUnknownIsNotOK rejects a false healthy report
+// when every boolean cache reads false and no typed observation answered.
+func TestZombieSessionsCheck_AllUnknownIsNotOK(t *testing.T) {
+	p := newDoctorObservationProvider()
+	p.answers["worker-a"] = doctorLivenessAnswer{err: runtime.ErrRuntimeUnavailable}
+	p.answers["worker-b"] = doctorLivenessAnswer{err: runtime.ErrSessionNotFound}
+	cfg := &config.City{Agents: []config.Agent{
+		{Name: "worker-a", ProcessNames: []string{"process-a"}},
+		{Name: "worker-b", ProcessNames: []string{"process-b"}},
+	}}
+	assertDoctorUnknownReport(t, NewZombieSessionsCheck(cfg, "test", "", p).Run(&CheckContext{}), "worker-a", "worker-b")
+}
+
+// TestZombieSessionsCheck_ObserverRunningNotAliveIsZombie retains confirmed
+// zombie reporting and repair.
+func TestZombieSessionsCheck_ObserverRunningNotAliveIsZombie(t *testing.T) {
+	p := newDoctorObservationProvider()
+	seedDoctorBoolZombie(t, p, "worker")
+	p.answers["worker"] = doctorLivenessAnswer{liveness: runtime.Liveness{Running: true}}
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker", ProcessNames: []string{"agent-process"}}}}
+	c := NewZombieSessionsCheck(cfg, "test", "", p)
+	r := c.Run(&CheckContext{})
+	if r.Status != StatusWarning || !strings.Contains(strings.Join(r.Details, "\n"), "worker") {
+		t.Errorf("confirmed zombie report = %+v, want named warning", r)
+	}
+	if err := c.Fix(&CheckContext{CityPath: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.CountCalls("Stop", "worker"); got != 1 {
+		t.Errorf("confirmed zombie Stop calls = %d, want 1", got)
+	}
+}
+
+// TestZombieSessionsCheck_ObserverAbsentIsNotZombie preserves the existing
+// healthy result for an answered absent runtime.
+func TestZombieSessionsCheck_ObserverAbsentIsNotZombie(t *testing.T) {
+	p := newDoctorObservationProvider()
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker", ProcessNames: []string{"agent-process"}}}}
+	c := NewZombieSessionsCheck(cfg, "test", "", p)
+	r := c.Run(&CheckContext{})
+	if r.Status != StatusOK || r.Message != "no zombie sessions" {
+		t.Errorf("confirmed absent report = %+v, want existing healthy no-zombie result", r)
+	}
+	if err := c.Fix(&CheckContext{CityPath: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.CountCalls("Stop", "worker"); got != 0 {
+		t.Errorf("confirmed absent Stop calls = %d, want 0", got)
+	}
+}
+
+// TestZombieSessionsCheck_MixedZombieAndUnknownReportsBoth repairs only the
+// confirmed zombie while retaining honest uncertainty in the report.
+func TestZombieSessionsCheck_MixedZombieAndUnknownReportsBoth(t *testing.T) {
+	p := newDoctorObservationProvider()
+	for _, name := range []string{"known", "unknown"} {
+		seedDoctorBoolZombie(t, p, name)
+	}
+	p.answers["known"] = doctorLivenessAnswer{liveness: runtime.Liveness{Running: true}}
+	p.answers["unknown"] = doctorLivenessAnswer{liveness: runtime.Liveness{Running: true}, err: runtime.ErrRuntimeUnavailable}
+	cfg := &config.City{Agents: []config.Agent{{Name: "known", ProcessNames: []string{"process-a"}}, {Name: "unknown", ProcessNames: []string{"process-b"}}}}
+	c := NewZombieSessionsCheck(cfg, "test", "", p)
+	r := c.Run(&CheckContext{})
+	assertDoctorUnknownReport(t, r, "unknown")
+	if !strings.Contains(strings.Join(r.Details, "\n"), "known") {
+		t.Errorf("known zombie absent from mixed report: %+v", r)
+	}
+	if err := c.Fix(&CheckContext{CityPath: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	if known, unknown := p.CountCalls("Stop", "known"), p.CountCalls("Stop", "unknown"); known != 1 || unknown != 0 {
+		t.Errorf("mixed repair Stop calls: known=%d unknown=%d, want 1 and 0", known, unknown)
+	}
+}
+
+// TestZombieSessionsCheck_ObserverUsesConfiguredProcessNames ensures Run and
+// Fix read the actual configured process set and skip ineligible agents.
+func TestZombieSessionsCheck_ObserverUsesConfiguredProcessNames(t *testing.T) {
+	p := newDoctorObservationProvider()
+	cfg := &config.City{Agents: []config.Agent{
+		{Name: "worker-a", ProcessNames: []string{"process-a", "helper-a"}},
+		{Name: "worker-b", ProcessNames: []string{"process-b"}},
+		{Name: "without-processes"},
+		{Name: "suspended", Suspended: true, ProcessNames: []string{"skipped"}},
+	}}
+	c := NewZombieSessionsCheck(cfg, "test", "", p)
+	c.Run(&CheckContext{})
+	if err := c.Fix(&CheckContext{CityPath: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][][]string{"worker-a": {{"process-a", "helper-a"}, {"process-a", "helper-a"}}, "worker-b": {{"process-b"}, {"process-b"}}}
+	if !reflect.DeepEqual(p.reads, want) {
+		t.Errorf("Run/Fix observer process names = %v, want %v", p.reads, want)
+	}
+}
+
 // --- OrphanSessionsCheck ---
 
 func TestOrphanSessionsCheck_NoOrphans(t *testing.T) {
