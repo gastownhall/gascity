@@ -45,8 +45,8 @@ func orderCheckTestOrders() []orders.Order {
 func TestHandleOrderCheckCachesAcrossIndexChanges(t *testing.T) {
 	// A wide bucket and a fake cache clock put every request in this test in
 	// the same bucket, which isolates "sequence churn must not bust the cache"
-	// from bucket-boundary timing. The floor is pinned off so the bucket lookup alone carries the
-	// assertion.
+	// from bucket-boundary timing. The floor is pinned off so the bucket
+	// lookup alone carries the assertion.
 	oldTTL := timeBucketResponseCacheTTL
 	timeBucketResponseCacheTTL = time.Hour
 	oldFloor := orderCheckResponseTTLFloor

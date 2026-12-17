@@ -61,10 +61,10 @@ func (s *countingStore) ListByAssignee(assignee, status string, limit int) ([]be
 func TestHandleStatusCachesAcrossIndexChanges(t *testing.T) {
 	// Pin a wide TTL and a fake cache clock so every request in this test lands
 	// in the same time bucket; this isolates the "index churn must not bust the
-	// cache" property from wall-clock bucket-boundary timing. The TTL-expiry/staleness bound is
-	// covered separately by TestHandleStatusCacheExpiresOnTTL. The TTL floor is
-	// pinned off so the bucket cache alone carries the assertion; the floor's
-	// own behavior is covered by
+	// cache" property from wall-clock bucket-boundary timing. The TTL-expiry/
+	// staleness bound is covered separately by TestHandleStatusCacheExpiresOnTTL.
+	// The TTL floor is pinned off so the bucket cache alone carries the
+	// assertion; the floor's own behavior is covered by
 	// TestHandleStatusServesRecentResponseDespiteIndexAdvance.
 	oldTTL := timeBucketResponseCacheTTL
 	timeBucketResponseCacheTTL = time.Hour
