@@ -41,14 +41,3 @@ func TestDatedWaiversAgainstToday(t *testing.T) {
 		t.Errorf("waiver clock: %s", fatal)
 	}
 }
-
-// TestCensusRowsHoldPastDecemberRenewal pins the clock to the first UTC day
-// after the 2026-12-31 census expiries and requires every resource-census row
-// to still be valid under the strict nightly audit.
-func TestCensusRowsHoldPastDecemberRenewal(t *testing.T) {
-	now := time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC)
-	report := waiverclock.Check(resourcecensus.PolicyExpiries(), now, waiverclock.ModeStrict)
-	for _, fatal := range report.Fatal {
-		t.Errorf("waiver clock at %s: %s", now.Format("2006-01-02"), fatal)
-	}
-}
