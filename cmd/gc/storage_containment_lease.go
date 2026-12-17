@@ -27,8 +27,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/gastownhall/gascity/internal/coordclass"
 )
 
@@ -117,13 +115,11 @@ type containmentLease struct {
 	TakenAt time.Time
 	// FreshMS is this lease's freshness budget in milliseconds, computed
 	// once at publish time from the recheck's interval (strandRecheckInterval
-	// — fixed in this slice, slice 2's to make adaptive) and its last check
-	// duration (design doc §4.3): min(10 min, 2×interval + last duration),
-	// which this slice's fixed interval collapses to the 10-minute cap
-	// regardless of the check duration (strandRecheckFreshCap's comment). It
-	// does not change between serves of the same lease, except that a
-	// transient recheck failure stretches it to the full ten-minute cap (Q3;
-	// extendLeaseOnTransientFailure).
+	// — adaptive, strandRecheckNextInterval) and the check's own duration d
+	// (design doc §4.3): min(10 min, 2×interval + d)
+	// (strandRecheckFreshness's comment). It does not change between
+	// serves of the same lease, except that a transient recheck failure
+	// stretches it to the full ten-minute cap (Q3; extendLeaseOnTransientFailure).
 	FreshMS int64
 	// RecheckFailing is true once a transient recheck failure has kept this
 	// verdict from being refreshed (Q3, design doc §5): the verdict below
@@ -136,6 +132,16 @@ type containmentLease struct {
 	// freshly published lease and moves on every later transient failure,
 	// while TakenAt keeps naming the last DEFINITIVE check.
 	LastAttemptAt time.Time
+	// RecheckFailureFromWorkStore is set alongside RecheckFailing, true
+	// only when the transient attempt that extended this lease
+	// (extendLeaseOnTransientFailure) failed reading the WORK STORE itself
+	// (infraMigrationReport.FaultFromWorkStore), as opposed to the binding
+	// or a local file. Slice 2's caller treats it as "this lease is not
+	// safe to trust while recheck_failing" (design doc carry-over 3): a
+	// transient fault anywhere else says nothing about the ledger the
+	// lease exists to avoid re-reading, but one reading the work store is
+	// a fault in that very read.
+	RecheckFailureFromWorkStore bool
 	// Basis is the containment basis captured for this verdict.
 	Basis containmentBasis
 	// Serving and ServesDegraded are infraMigrationReport.serving() and
@@ -168,24 +174,29 @@ type containmentLease struct {
 // serving, serves_degraded, recheck_failing and last_attempt_ms are all
 // part of v1: v does not bump for them.
 type containmentLeaseWire struct {
-	V              int                 `json:"v"`
-	PID            int                 `json:"pid"`
-	Binding        string              `json:"binding"`
-	Database       string              `json:"database"`
-	Outcome        string              `json:"outcome"`
-	Serving        bool                `json:"serving"`
-	ServesDegraded bool                `json:"serves_degraded"`
-	AgeMS          int64               `json:"age_ms"`
-	FreshMS        int64               `json:"fresh_ms"`
-	RecheckFailing bool                `json:"recheck_failing"`
-	LastAttemptMS  int64               `json:"last_attempt_ms"`
-	Basis          containmentBasis    `json:"basis"`
-	ProvenBeads    int                 `json:"proven_beads"`
-	LostCrossEdges []string            `json:"lost_cross_edges,omitempty"`
-	Stranded       []string            `json:"stranded,omitempty"`
-	PresumedReused []string            `json:"presumed_reused,omitempty"`
-	Declassifiable map[string][]string `json:"declassifiable,omitempty"`
-	Complete       bool                `json:"complete"`
+	V              int    `json:"v"`
+	PID            int    `json:"pid"`
+	Binding        string `json:"binding"`
+	Database       string `json:"database"`
+	Outcome        string `json:"outcome"`
+	Serving        bool   `json:"serving"`
+	ServesDegraded bool   `json:"serves_degraded"`
+	AgeMS          int64  `json:"age_ms"`
+	FreshMS        int64  `json:"fresh_ms"`
+	RecheckFailing bool   `json:"recheck_failing"`
+	LastAttemptMS  int64  `json:"last_attempt_ms"`
+	// RecheckFailingFromWorkStore mirrors containmentLease.RecheckFailureFromWorkStore
+	// (design doc carry-over 3). Meaningful only alongside RecheckFailing;
+	// the slice 2 caller refuses a recheck_failing lease carrying it rather
+	// than accept one within the 10-minute cap.
+	RecheckFailingFromWorkStore bool                `json:"recheck_failing_from_work_store,omitempty"`
+	Basis                       containmentBasis    `json:"basis"`
+	ProvenBeads                 int                 `json:"proven_beads"`
+	LostCrossEdges              []string            `json:"lost_cross_edges,omitempty"`
+	Stranded                    []string            `json:"stranded,omitempty"`
+	PresumedReused              []string            `json:"presumed_reused,omitempty"`
+	Declassifiable              map[string][]string `json:"declassifiable,omitempty"`
+	Complete                    bool                `json:"complete"`
 }
 
 // wire renders l as of now, using the controller's own clock for AgeMS and
@@ -193,24 +204,25 @@ type containmentLeaseWire struct {
 // ages, never a value frozen at publish time.
 func (l *containmentLease) wire(now time.Time) containmentLeaseWire {
 	return containmentLeaseWire{
-		V:              containmentLeaseProtocolVersion,
-		PID:            l.PID,
-		Binding:        l.Binding,
-		Database:       l.Database,
-		Outcome:        l.Outcome,
-		Serving:        l.Serving,
-		ServesDegraded: l.ServesDegraded,
-		AgeMS:          now.Sub(l.TakenAt).Milliseconds(),
-		FreshMS:        l.FreshMS,
-		RecheckFailing: l.RecheckFailing,
-		LastAttemptMS:  now.Sub(l.LastAttemptAt).Milliseconds(),
-		Basis:          l.Basis,
-		ProvenBeads:    l.ProvenBeads,
-		LostCrossEdges: l.LostCrossEdges,
-		Stranded:       l.Stranded,
-		PresumedReused: l.PresumedReused,
-		Declassifiable: l.Declassifiable,
-		Complete:       l.Complete,
+		V:                           containmentLeaseProtocolVersion,
+		PID:                         l.PID,
+		Binding:                     l.Binding,
+		Database:                    l.Database,
+		Outcome:                     l.Outcome,
+		Serving:                     l.Serving,
+		ServesDegraded:              l.ServesDegraded,
+		AgeMS:                       now.Sub(l.TakenAt).Milliseconds(),
+		FreshMS:                     l.FreshMS,
+		RecheckFailing:              l.RecheckFailing,
+		LastAttemptMS:               now.Sub(l.LastAttemptAt).Milliseconds(),
+		RecheckFailingFromWorkStore: l.RecheckFailureFromWorkStore,
+		Basis:                       l.Basis,
+		ProvenBeads:                 l.ProvenBeads,
+		LostCrossEdges:              l.LostCrossEdges,
+		Stranded:                    l.Stranded,
+		PresumedReused:              l.PresumedReused,
+		Declassifiable:              l.Declassifiable,
+		Complete:                    l.Complete,
 	}
 }
 
@@ -337,6 +349,28 @@ func checkMarkerWorkStoreIdentity(markerPath string, marker []byte, current work
 	return nil
 }
 
+// containmentFileStat is the file metadata a containment stamp is made of,
+// read by the per-platform statContainmentFile
+// (storage_containment_stamp_unix.go, storage_containment_stamp_windows.go).
+// Dev and Ino identify the file: st_dev and st_ino on unix, the volume serial
+// number and file index on Windows. MtimeNs and CtimeNs are nanoseconds since
+// the Unix epoch: the last-write and the status-change (Windows: ChangeTime)
+// times.
+type containmentFileStat struct {
+	Dev, Ino               uint64
+	Size, MtimeNs, CtimeNs int64
+}
+
+// formatContainmentStamp renders st as a stamp: (dev, ino, size, mtime_ns,
+// ctime_ns) when changeSensitive; just (dev, ino) otherwise.
+func formatContainmentStamp(st containmentFileStat, changeSensitive bool) string {
+	if !changeSensitive {
+		return fmt.Sprintf("dev=%d;ino=%d", st.Dev, st.Ino)
+	}
+	return fmt.Sprintf("dev=%d;ino=%d;size=%d;mtime_ns=%d;ctime_ns=%d",
+		st.Dev, st.Ino, st.Size, st.MtimeNs, st.CtimeNs)
+}
+
 // containmentBasisStamp fingerprints path's metadata: (dev, ino, size,
 // mtime_ns, ctime_ns) when changeSensitive; just (dev, ino) otherwise, for
 // the database file, which this exists to catch a RESTORE of, not an
@@ -346,24 +380,23 @@ func checkMarkerWorkStoreIdentity(markerPath string, marker []byte, current work
 // transition through "absent" is real information, not a race this glosses
 // over.
 //
-// x/sys/unix, not os.Stat, the way statBdBinary (bd_inventory_trust.go)
-// reads a binary's identity: gc ships for linux and darwin only
-// (.goreleaser.yml), and cmd/gc is in none of .github/windows-lane's
-// allowlists, so there is no inode-less platform to fall back for, and
-// none is kept.
+// The stat is per platform (statContainmentFile): (dev, ino) is st_dev and
+// st_ino on unix, the volume serial number and file index on Windows. The
+// change-sensitive form adds size and the last-write and status-change
+// times, which is what catches an in-place rewrite that keeps the inode; the
+// database form leaves them out because an ordinary write moves them without
+// changing what the lease vouches for. A stamp is compared only with a stamp
+// from the same host (a controller and a command, over the controller
+// socket), never across platforms.
 func containmentBasisStamp(path string, changeSensitive bool) (string, error) {
-	var st unix.Stat_t
-	if err := unix.Stat(path, &st); err != nil {
+	st, err := statContainmentFile(path)
+	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "absent", nil
 		}
 		return "", err
 	}
-	if !changeSensitive {
-		return fmt.Sprintf("dev=%d;ino=%d", uint64(st.Dev), st.Ino), nil //nolint:unconvert // Darwin's field is signed int32.
-	}
-	return fmt.Sprintf("dev=%d;ino=%d;size=%d;mtime_ns=%d;ctime_ns=%d",
-		uint64(st.Dev), st.Ino, st.Size, st.Mtim.Nano(), st.Ctim.Nano()), nil //nolint:unconvert // Darwin's field is signed int32.
+	return formatContainmentStamp(st, changeSensitive), nil
 }
 
 // classifierBasisNonce makes the classifier basis of a build with no

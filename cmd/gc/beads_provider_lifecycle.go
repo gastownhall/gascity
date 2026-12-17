@@ -95,6 +95,26 @@ func isBreakerOpenError(err error) bool {
 		strings.Contains(s, "server appears down, failing fast")
 }
 
+// isDataReadFailureError reports whether a provider health error is the data-read
+// probe's verdict (gc-beads-bd.sh health_data_read_gate) that a pre-existing
+// table cannot be read. Restarting the server cannot restore a lost chunk.
+func isDataReadFailureError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "dolt data read probe failed:")
+}
+
+// healthErrorSkipsRecover reports whether a provider health error must be
+// returned as-is instead of triggering recover:
+//   - an open bd circuit breaker means a recovery is already in flight (#2533
+//     clears the breaker on kill); recovering again would re-trip the breaker
+//     and re-desync the PID.
+//   - a data-read failure is not something recover can fix, and the helper's
+//     recovery path reports success without re-running the probe: recovering
+//     would replace the failure with a green health check on data that is
+//     still unreadable.
+func healthErrorSkipsRecover(err error) bool {
+	return isBreakerOpenError(err) || isDataReadFailureError(err)
+}
+
 func cityDoltConfigHasLifecycleFields(cfg config.DoltConfig) bool {
 	return cfg.Host != "" ||
 		cfg.Port != 0 ||
@@ -905,9 +925,15 @@ func readDeferredManagedDoltDatabase(path, fallback string) string {
 	return fallback
 }
 
+// defaultScopeDoltDatabase is the database name a scope gets when its
+// metadata.json carries no stamp. A city minted an id at init gets
+// city_<id>; every other city scope keeps the legacy "hq".
 func defaultScopeDoltDatabase(cityPath, dir, prefix string) string {
 	if samePath(cityPath, dir) {
-		return "hq"
+		if id := readCityDoltDatabaseID(cityPath); id != "" {
+			return sanitizeDoltDatabaseName("city_" + id)
+		}
+		return legacySharedDoltDatabase
 	}
 	return sanitizeDoltDatabaseName(prefix)
 }
@@ -1484,29 +1510,26 @@ func runProviderOwnedScopesLifecycleOpReportingFailures(parent context.Context, 
 		return nil, err
 	}
 	everyScope := providerOwnedOpVisitsEveryScope(op)
+	fan := providerFanOutFor(parent, op)
 	var failures []error
-	var failed []string
-	for _, scopeRoot := range scopes {
-		owned, err := scopeProviderOwned(cityPath, scopeRoot)
-		if err == nil && !owned {
+	var failed, notProbed []string
+	for _, scopeRoot := range fan.rotate(scopes) {
+		visit, err := visitProviderOwnedScope(parent, cityPath, scopeRoot, op, fan)
+		if visit == scopeDeferred {
+			notProbed = append(notProbed, scopeRoot)
 			continue
 		}
-		if err == nil && op == "health" && beadsScopeIdleRetired(scopeRoot) {
-			// The proxy retired on its idle timeout. That is healthy, and a
-			// ping would only restart it for another idle period.
+		if visit == scopeSkipped || err == nil {
 			continue
-		}
-		if err == nil {
-			err = runProviderOwnedScopeLifecycleOpContext(parent, cityPath, scopeRoot, op)
-			if err == nil {
-				continue
-			}
 		}
 		failed = append(failed, scopeRoot)
 		err = fmt.Errorf("provider-owned scope %q %s: %w", scopeRoot, op, err)
 		if !everyScope {
 			return failed, err
 		}
+		failures = append(failures, err)
+	}
+	if err := fan.recordSweep(notProbed); err != nil {
 		failures = append(failures, err)
 	}
 	return failed, errors.Join(failures...)
@@ -1527,16 +1550,18 @@ func runProviderOwnedScopeRootsLifecycleOp(parent context.Context, cityPath stri
 }
 
 // recoverUnhealthyProviderOwnedScopes recovers only the scopes whose health
-// failed and then re-checks only those. It returns the joined error of whatever
-// is still unhealthy.
+// failed, the scope that has waited longest since its last recover first, and
+// then re-checks only those that it recovered. Every started
+// recover, whether it failed or succeeded, gets its confirming probe. It
+// returns the joined error of whatever is still unhealthy, including a scope
+// whose recover failed or whose recovery was skipped by its cooldown or the
+// call's fan-out budget, and a sweep that left scopes unprobed.
 func recoverUnhealthyProviderOwnedScopes(ctx context.Context, cityPath string, unhealthy []string) error {
-	if len(unhealthy) == 0 {
-		return nil
-	}
-	if err := runProviderOwnedScopeRootsLifecycleOp(ctx, cityPath, unhealthy, "recover"); err != nil {
-		return err
-	}
-	return runProviderOwnedScopeRootsLifecycleOp(ctx, cityPath, unhealthy, "health")
+	fan := providerFanOutFor(ctx, "health")
+	started, skips, failures := startProviderOwnedRecovers(ctx, cityPath, unhealthy, fan)
+	confirmErr := runProviderOwnedScopeRootsLifecycleOp(ctx, cityPath, started, "health")
+	errs := append(append(failures, skips...), confirmErr, fan.incompleteErr())
+	return errors.Join(errs...)
 }
 
 // hasProviderOwnedRigScope reports whether any non-city scope op would visit
@@ -2148,7 +2173,7 @@ func initBeadsForDirWithExecutor(cityPath, dir, prefix, doltDatabase string, exe
 				return err
 			}
 			if strings.TrimSpace(cityPath) == "" {
-				baseEnv = os.Environ()
+				baseEnv = beads.WithoutBDMigrateConsentEnv(os.Environ())
 			}
 			env := overlayEnvEntries(baseEnv, map[string]string{
 				"BEADS_DIR": filepath.Join(dir, ".beads"),
@@ -2429,6 +2454,7 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ctx = withProviderFanOut(ctx, cityPath)
 	if owned, err := cityScopeProviderOwned(cityPath); err != nil {
 		return err
 	} else if owned {
@@ -2492,11 +2518,7 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 				if !owned {
 					return err
 				}
-				// Breaker-aware preflight: if the bd circuit breaker is
-				// open, a recovery is already in flight (#2533 clears the
-				// breaker on kill). Skip recover here so the next restart
-				// doesn't re-trip the breaker and re-desync the PID.
-				if isBreakerOpenError(err) {
+				if healthErrorSkipsRecover(err) {
 					return err
 				}
 				// Recover backoff: refuse a 2nd recover within

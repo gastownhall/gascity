@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
@@ -560,6 +561,56 @@ func TestBuildSupervisorServiceDataPersistsLogTeeViaSupervisorEnvOptIn(t *testin
 	}
 	if !strings.Contains(systemdContent, "Environment="+supervisorLogTeeEnv+`="0"`) {
 		t.Fatalf("systemd unit missing %s env:\n%s", supervisorLogTeeEnv, systemdContent)
+	}
+}
+
+// TestBuildSupervisorServiceDataPersistsBDVersionGuard pins the documented
+// escape hatch for an out-of-range bd: `GC_BD_VERSION_GUARD=warn gc start`
+// regenerates the service file, and the supervisor's own bd range check
+// (supervisorCheckBDRange) reads the override from that service environment.
+// Without the variable in the service file, the shell's override relaxed only
+// gc start's check while the supervisor refused the city. Units written by
+// gc 1.5.2 carry the key too, so a regenerated unit keeps it.
+func TestBuildSupervisorServiceDataPersistsBDVersionGuard(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	t.Setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+	t.Setenv("GC_SUPERVISOR_ENV", "")
+	t.Setenv(bdVersionGuardEnv, "warn")
+
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	if got := supervisorServiceEnvMap(data.ExtraEnv); got[bdVersionGuardEnv] != "warn" {
+		t.Fatalf("ExtraEnv[%s] = %q, want %q without a GC_SUPERVISOR_ENV opt-in (all env: %#v)", bdVersionGuardEnv, got[bdVersionGuardEnv], "warn", got)
+	}
+
+	launchdContent, err := renderSupervisorTemplate(supervisorLaunchdTemplate, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(launchdContent, "<key>"+bdVersionGuardEnv+"</key>") {
+		t.Fatalf("launchd plist missing %s env:\n%s", bdVersionGuardEnv, launchdContent)
+	}
+	systemdContent, err := renderSupervisorTemplate(supervisorSystemdTemplate, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(systemdContent, "Environment="+bdVersionGuardEnv+`="warn"`) {
+		t.Fatalf("systemd unit missing %s env:\n%s", bdVersionGuardEnv, systemdContent)
+	}
+
+	// Unset in the shell: the regenerated service file drops it, so a later
+	// plain `gc start` puts the supervisor back on the enforced range.
+	t.Setenv(bdVersionGuardEnv, "")
+	data, err = buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	if got, ok := supervisorServiceEnvMap(data.ExtraEnv)[bdVersionGuardEnv]; ok {
+		t.Fatalf("ExtraEnv[%s] = %q, want omitted when the shell does not set it", bdVersionGuardEnv, got)
 	}
 }
 
@@ -1175,6 +1226,7 @@ func TestSupervisorLaunchctlGetenvStripsDarwinOutputNewline(t *testing.T) {
 
 func TestBuildSupervisorServiceDataExpandsUserManagedPath(t *testing.T) {
 	homeDir := t.TempDir()
+	t.Cleanup(supervisor.SetAccountHomeForTest(homeDir))
 	nvmBin := filepath.Join(homeDir, ".nvm", "versions", "node", "v22.14.0", "bin")
 	if err := os.MkdirAll(nvmBin, 0o755); err != nil {
 		t.Fatalf("mkdir nvm bin: %v", err)
@@ -1193,6 +1245,29 @@ func TestBuildSupervisorServiceDataExpandsUserManagedPath(t *testing.T) {
 	}
 	if data.XDGRuntimeDir != "/tmp/gc-run" {
 		t.Fatalf("buildSupervisorServiceData XDGRuntimeDir = %q, want /tmp/gc-run", data.XDGRuntimeDir)
+	}
+}
+
+func TestSupervisorServiceNamesUseAccountDefaultAcrossLauncherHOME(t *testing.T) {
+	accountHome, xdg := t.TempDir(), t.TempDir()
+	t.Cleanup(supervisor.SetAccountHomeForTest(accountHome))
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GC_HOME", filepath.Join(accountHome, ".gc"))
+	t.Setenv("XDG_RUNTIME_DIR", xdg)
+	if supervisor.UsesIsolatedGCHomeOverride() {
+		t.Error("account-default GC_HOME must not be isolated under launcher HOME")
+	}
+	if got := supervisor.RuntimeDir(); got != filepath.Join(xdg, "gc") {
+		t.Errorf("RuntimeDir() = %q, want %q", got, filepath.Join(xdg, "gc"))
+	}
+	if got := supervisorServiceSuffix(); got != "" {
+		t.Errorf("supervisorServiceSuffix() = %q, want empty", got)
+	}
+	if got := supervisorSystemdServiceName(); got != defaultSupervisorSystemdUnit {
+		t.Errorf("supervisorSystemdServiceName() = %q, want %q", got, defaultSupervisorSystemdUnit)
+	}
+	if got := supervisorLaunchdLabel(); got != defaultSupervisorLaunchdLabel {
+		t.Errorf("supervisorLaunchdLabel() = %q, want %q", got, defaultSupervisorLaunchdLabel)
 	}
 }
 
@@ -1469,14 +1544,14 @@ func TestInstallSupervisorSystemdWarmRefreshGracefullySignalsMainPIDWhenUnitChan
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	data := &supervisorServiceData{
 		GCPath:        "/tmp/gc-new",
-		LogPath:       "/tmp/gc-home/supervisor.log",
-		GCHome:        "/tmp/gc-home",
+		LogPath:       filepath.Join(homeDir, ".gc", "supervisor.log"),
+		GCHome:        filepath.Join(homeDir, ".gc"),
 		XDGRuntimeDir: "/tmp/gc-run",
 		Path:          "/usr/local/bin:/usr/bin:/bin",
 	}
@@ -1496,8 +1571,8 @@ func TestInstallSupervisorSystemdWarmRefreshGracefullySignalsMainPIDWhenUnitChan
 		calls = append(calls, call)
 		return nil
 	}
-	supervisorSystemctlActive = func(service string) bool {
-		if service != "gascity-supervisor.service" {
+	supervisorSystemctlActive = func(name string) bool {
+		if name != service {
 			return false
 		}
 		for _, call := range calls {
@@ -1520,16 +1595,16 @@ func TestInstallSupervisorSystemdWarmRefreshGracefullySignalsMainPIDWhenUnitChan
 	joined := strings.Join(calls, "\n")
 	for _, want := range []string{
 		"--user daemon-reload",
-		"--user enable gascity-supervisor.service",
-		"--user kill --kill-who=main --signal=SIGTERM gascity-supervisor.service",
-		"--user reset-failed gascity-supervisor.service",
-		"--user start gascity-supervisor.service",
+		"--user enable " + service,
+		"--user kill --kill-who=main --signal=SIGTERM " + service,
+		"--user reset-failed " + service,
+		"--user start " + service,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("systemctl calls = %v, want %q", calls, want)
 		}
 	}
-	if strings.Contains(joined, "--user restart gascity-supervisor.service") {
+	if strings.Contains(joined, "--user restart "+service) {
 		t.Fatalf("systemctl calls = %v, should signal the old main PID before starting the refreshed unit", calls)
 	}
 	if strings.Contains(joined, "--signal=SIGKILL") {
@@ -1548,14 +1623,14 @@ func TestInstallSupervisorSystemdWarmRefreshRefusesActivePrePreserveSupervisor(t
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	data := &supervisorServiceData{
 		GCPath:        "/tmp/gc-new",
-		LogPath:       "/tmp/gc-home/supervisor.log",
-		GCHome:        "/tmp/gc-home",
+		LogPath:       filepath.Join(homeDir, ".gc", "supervisor.log"),
+		GCHome:        filepath.Join(homeDir, ".gc"),
 		XDGRuntimeDir: "/tmp/gc-run",
 		Path:          "/usr/local/bin:/usr/bin:/bin",
 	}
@@ -1575,8 +1650,8 @@ func TestInstallSupervisorSystemdWarmRefreshRefusesActivePrePreserveSupervisor(t
 		calls = append(calls, strings.Join(args, " "))
 		return nil
 	}
-	supervisorSystemctlActive = func(service string) bool {
-		return service == "gascity-supervisor.service"
+	supervisorSystemctlActive = func(name string) bool {
+		return name == service
 	}
 	// Bypass the systemd-user availability probe so it doesn't appear in
 	// the recorded call list; this test asserts no side-effecting
@@ -2109,14 +2184,14 @@ func TestInstallSupervisorSystemdStartsInactiveService(t *testing.T) {
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	data := &supervisorServiceData{
 		GCPath:        "/tmp/gc-new",
-		LogPath:       "/tmp/gc-home/supervisor.log",
-		GCHome:        "/tmp/gc-home",
+		LogPath:       filepath.Join(homeDir, ".gc", "supervisor.log"),
+		GCHome:        filepath.Join(homeDir, ".gc"),
 		XDGRuntimeDir: "/tmp/gc-run",
 		Path:          "/usr/local/bin:/usr/bin:/bin",
 	}
@@ -2141,10 +2216,10 @@ func TestInstallSupervisorSystemdStartsInactiveService(t *testing.T) {
 		t.Fatalf("installSupervisorSystemd code = %d, want 0; stderr=%q", code, stderr.String())
 	}
 	joined := strings.Join(calls, "\n")
-	if !strings.Contains(joined, "--user start gascity-supervisor.service") {
+	if !strings.Contains(joined, "--user start "+service) {
 		t.Fatalf("systemctl calls = %v, want start for inactive service", calls)
 	}
-	if strings.Contains(joined, "--user restart gascity-supervisor.service") {
+	if strings.Contains(joined, "--user restart "+service) {
 		t.Fatalf("systemctl calls = %v, should not restart inactive service", calls)
 	}
 }
@@ -4325,6 +4400,97 @@ func TestDoSupervisorInstallRejectsHomeOverrideEvenWhenIsolated(t *testing.T) {
 	}
 }
 
+// seedSupervisorServiceUnit writes a gc-owned platform unit at the path this
+// platform's uninstall would remove, derived from the current (test) HOME, and
+// returns that path.
+func seedSupervisorServiceUnit(t *testing.T) string {
+	t.Helper()
+	path := supervisorSystemdServicePath()
+	if goruntime.GOOS == "darwin" {
+		path = supervisorLaunchdPlistPath()
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("Environment=GC_HOME=\""+os.Getenv("GC_HOME")+"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// uninstall resolves the unit path from $HOME, so under an overridden HOME it
+// would look in the wrong place and report success while the real unit,
+// installed under the real HOME, stays enabled. It must refuse instead, and
+// must not reach the platform uninstall at all.
+func TestDoSupervisorUninstallRejectsHomeOverride(t *testing.T) {
+	requireHomeOverrideGuard(t)
+	lookup, err := user.LookupId(strconv.Itoa(os.Getuid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GC_HOME", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	unit := seedSupervisorServiceUnit(t)
+
+	var systemctlCalls, launchctlCalls []string
+	oldSystemctl, oldLaunchctl := supervisorSystemctlRun, supervisorLaunchctlRun
+	supervisorSystemctlRun = func(args ...string) error {
+		systemctlCalls = append(systemctlCalls, strings.Join(args, " "))
+		return nil
+	}
+	supervisorLaunchctlRun = func(args ...string) error {
+		launchctlCalls = append(launchctlCalls, strings.Join(args, " "))
+		return nil
+	}
+	t.Cleanup(func() {
+		supervisorSystemctlRun, supervisorLaunchctlRun = oldSystemctl, oldLaunchctl
+	})
+
+	var stdout, stderr bytes.Buffer
+	if code := doSupervisorUninstall(&stdout, &stderr); code != 1 {
+		t.Fatalf("doSupervisorUninstall code = %d, want 1; stderr=%q", code, stderr.String())
+	}
+	if !strings.HasPrefix(stderr.String(), "gc supervisor uninstall: ") {
+		t.Fatalf("stderr = %q, want a 'gc supervisor uninstall:' refusal", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "Keep HOME unchanged and use GC_HOME for isolated runs") {
+		t.Fatalf("stderr = %q, want HOME override guidance", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), lookup.HomeDir) {
+		t.Fatalf("stderr = %q, want current home %q", stderr.String(), lookup.HomeDir)
+	}
+	if len(systemctlCalls) != 0 || len(launchctlCalls) != 0 {
+		t.Fatalf("service manager reached under a HOME override: systemctl=%q launchctl=%q", systemctlCalls, launchctlCalls)
+	}
+	if _, err := os.Stat(unit); err != nil {
+		t.Fatalf("unit %q must survive a refused uninstall; stat err=%v", unit, err)
+	}
+}
+
+// The refusal comes after the delegated-mode warning, so a delegated operator
+// still sees why gc's own service files are left alone.
+func TestDoSupervisorUninstallHomeOverrideKeepsDelegationWarning(t *testing.T) {
+	requireHomeOverrideGuard(t)
+	if goruntime.GOOS != "linux" {
+		t.Skip("systemd delegation only applies on linux")
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GC_HOME", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	setDelegationEnvForTest(t, "gascity-prod.service", "")
+
+	var stdout, stderr bytes.Buffer
+	if code := doSupervisorUninstall(&stdout, &stderr); code != 1 {
+		t.Fatalf("doSupervisorUninstall code = %d, want 1; stderr=%q", code, stderr.String())
+	}
+	warning := strings.Index(stderr.String(), "does not touch the delegated unit")
+	refusal := strings.Index(stderr.String(), "Keep HOME unchanged and use GC_HOME for isolated runs")
+	if warning < 0 || refusal < 0 || warning > refusal {
+		t.Fatalf("stderr = %q, want the delegation warning, then the HOME override refusal", stderr.String())
+	}
+}
+
 // The opt-in requires an explicit GC_HOME: without one, supervisor state would
 // land in the throwaway HOME's default ~/.gc with nothing tying the run to an
 // isolated installation.
@@ -4581,13 +4747,17 @@ func TestRunSupervisorSIGTERMPreservesSessionsEndToEnd(t *testing.T) {
 	}
 	sigCh <- syscall.SIGTERM
 
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("runSupervisor code = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	var code int
+	awaitCond(t, func() bool {
+		select {
+		case code = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(15 * time.Second):
-		t.Fatalf("runSupervisor did not exit after SIGTERM; stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}, "runSupervisor exiting after SIGTERM")
+	if code != 0 {
+		t.Fatalf("runSupervisor code = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 	got := stdout.String()
 	for _, want := range []string{
@@ -5080,120 +5250,69 @@ func TestStopManagedCityDoesNotUseStartupOrDriftTimeouts(t *testing.T) {
 	assertSingleStopWithBenignNoise(t, ops)
 }
 
-// stampedWriter is a Writer that records when each line was written.
-type stampedWriter struct {
-	mu     sync.Mutex
-	buf    bytes.Buffer
-	lines  []stampedLine
-	onLine func(string) // called with each line as it is written
-}
-
-type stampedLine struct {
-	at   time.Time
-	text string
-}
-
-func (w *stampedWriter) Write(p []byte) (int, error) {
-	if w.onLine != nil {
-		w.onLine(string(p))
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.lines = append(w.lines, stampedLine{at: time.Now(), text: string(p)})
-	return w.buf.Write(p)
-}
-
-// at is when the first write containing sub landed; zero when none did.
-func (w *stampedWriter) at(sub string) time.Time {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	for _, l := range w.lines {
-		if strings.Contains(l.text, sub) {
-			return l.at
-		}
-	}
-	return time.Time{}
-}
-
-func (w *stampedWriter) String() string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.buf.String()
-}
-
-// hangingListProvider wraps a runtime.Provider but makes ListRunning block
-// forever. This simulates a session/beads dependency call inside
-// CityRuntime.shutdown that never returns (#5256) — ListRunning has no
-// context argument, so nothing can bound or cancel it from outside.
+// hangingListProvider holds ListRunning until the test releases it. This
+// simulates a dependency without a context that outlives the shutdown budget,
+// while allowing the shutdown goroutine to finish during test cleanup.
 type hangingListProvider struct {
 	runtime.Provider
+	entered *atomic.Bool
+	release <-chan struct{}
 }
 
-func (hangingListProvider) ListRunning(string) ([]string, error) {
-	select {}
+func (p hangingListProvider) ListRunning(string) ([]string, error) {
+	p.entered.Store(true)
+	<-p.release
+	return nil, nil
 }
 
 func TestStopManagedCityBoundsForcedShutdownWhenRuntimeHangs(t *testing.T) {
 	cityPath := t.TempDir()
-	logFile := filepath.Join(t.TempDir(), "ops.log")
-	script := writeSpyScript(t, logFile)
-	t.Setenv("GC_BEADS", "exec:"+script)
+	// Provider subprocess shutdown is covered by TestStopManagedCityForcesCleanupAfterTimeout.
+	// This proof owns the composition of the grace and forced-runtime timers.
+	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_BEADS_SCOPE_ROOT", cityPath)
 
-	closer := &closerSpy{}
-	forceStop := &atomic.Bool{}
-	mc := &managedCity{
-		name:   "bright-lights",
-		cancel: func() {},
-		done:   make(chan struct{}), // never closes: city never exits on its own
-		closer: closer,
-		cr: &CityRuntime{
-			cfg: &config.City{
-				Daemon: config.DaemonConfig{
-					ShutdownTimeout: "20ms",
+	synctest.Test(t, func(t *testing.T) {
+		entered := &atomic.Bool{}
+		release := make(chan struct{})
+		defer close(release)
+		closer := &closerSpy{}
+		forceStop := &atomic.Bool{}
+		mc := &managedCity{
+			name:   "bright-lights",
+			cancel: func() {},
+			done:   make(chan struct{}), // never closes: city never exits on its own
+			closer: closer,
+			cr: &CityRuntime{
+				cfg: &config.City{
+					Daemon: config.DaemonConfig{
+						ShutdownTimeout: "20ms",
+					},
 				},
+				sp: hangingListProvider{
+					Provider: runtime.NewFake(),
+					entered:  entered,
+					release:  release,
+				},
+				rec:               events.Discard,
+				stdout:            io.Discard,
+				stderr:            io.Discard,
+				forceStopShutdown: forceStop,
 			},
-			sp:                hangingListProvider{Provider: runtime.NewFake()},
-			rec:               events.Discard,
-			stdout:            io.Discard,
-			stderr:            io.Discard,
-			forceStopShutdown: forceStop,
-		},
-	}
-
-	// A sibling 100ms timer, armed as the forced phase begins (the grace's
-	// warning), fires as late as the forced wait's own timer on a loaded
-	// host: the forced phase is judged against it, not the wall clock.
-	var sibling atomic.Int64
-	stderr := &stampedWriter{onLine: func(line string) {
-		if strings.Contains(line, "after cancel") {
-			time.AfterFunc(100*time.Millisecond, func() { sibling.Store(time.Now().UnixNano()) })
 		}
-	}}
-	result := make(chan error, 1)
-	go func() {
-		result <- stopManagedCity(mc, cityPath, stderr)
-	}()
 
-	select {
-	case err := <-result:
+		var stderr bytes.Buffer
+		start := time.Now()
+		err := stopManagedCity(mc, cityPath, &stderr)
 		// ShutdownTimeout is 20ms, so the forced-stop timeout (5x) is
-		// 100ms, and with CityRuntime.shutdown hung the forced phase is
-		// one 100ms wait. A second full wait on the forced timeout, the
-		// regression this test guards against, ends it a further 100ms
-		// after the sibling timer. Timing the phase against that sibling
-		// leaves out timer lateness on a loaded host, and the bead
-		// provider's shutdown (an exec subprocess) after the phase.
-		forcedAt := stderr.at("after forced shutdown")
-		if stderr.at("after cancel").IsZero() || forcedAt.IsZero() {
-			t.Fatalf("stderr = %q, want the grace and forced-shutdown warnings", stderr.String())
+		// 100ms. Fake time must advance by exactly grace + forced, even
+		// though neither shutdown nor mc.done completes. Waiting the
+		// forced budget twice advances to 220ms and fails this assertion.
+		if elapsed := time.Since(start); elapsed != 120*time.Millisecond {
+			t.Fatalf("stopManagedCity advanced fake time by %s, want grace+forced = 120ms", elapsed)
 		}
-		siblingAt := time.Unix(0, sibling.Load())
-		if sibling.Load() == 0 {
-			siblingAt = time.Now() // not fired yet: the forced phase ended before it
-		}
-		if after := forcedAt.Sub(siblingAt); after >= 50*time.Millisecond {
-			t.Fatalf("the forced phase ended %s after one forced wait would have, want one forced wait (~100ms), not two (~200ms), even when CityRuntime.shutdown hangs", after)
+		if !entered.Load() {
+			t.Fatal("expected shutdown to reach the hanging runtime ListRunning call")
 		}
 		if err == nil {
 			t.Fatal("stopManagedCity err = nil, want non-nil because city never exited and shutdown hung")
@@ -5207,9 +5326,7 @@ func TestStopManagedCityBoundsForcedShutdownWhenRuntimeHangs(t *testing.T) {
 		if !closer.closed {
 			t.Fatal("expected closer to be closed even though CityRuntime.shutdown never returned")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("stopManagedCity did not return within 2s: forced shutdown is not bounded when CityRuntime.shutdown hangs (issue #5256)")
-	}
+	})
 }
 
 func TestCityRuntimeShutdownPreservesSessionsWhenRequested(t *testing.T) {
@@ -5506,11 +5623,7 @@ func TestSupervisorSignalLoopKeepsLateDestructiveEscalationUntilShutdownDone(t *
 	}, func() {}, io.Discard)
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case <-shutdownStarted:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for preserve shutdown request")
-	}
+	awaitClose(t, shutdownStarted, "preserve shutdown request")
 	sigCh <- syscall.SIGINT
 	defer close(done)
 
@@ -5537,13 +5650,17 @@ func TestSupervisorSignalLoopRecordsSignalAttribution(t *testing.T) {
 	}, func() {}, io.Discard)
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case mode := <-gotMode:
-		if mode != supervisorShutdownDestructive {
-			t.Fatalf("mode = %v, want destructive (SIGTERM without preserve env)", mode)
+	var mode supervisorShutdownMode
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-gotMode:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for shutdown request after SIGTERM")
+	}, "shutdown request after SIGTERM")
+	if mode != supervisorShutdownDestructive {
+		t.Fatalf("mode = %v, want destructive (SIGTERM without preserve env)", mode)
 	}
 	trigger := <-gotTrigger
 	if trigger.Source != "signal" {
@@ -5572,11 +5689,7 @@ func TestRequestSupervisorShutdownRecordsBreadcrumbAndEvent(t *testing.T) {
 	if !ctl.preservesSessions() {
 		t.Fatal("shutdown controller did not record preserve-sessions mode")
 	}
-	select {
-	case <-ctx.Done():
-	case <-time.After(time.Second):
-		t.Fatal("shutdown cancel was not called")
-	}
+	awaitClose(t, ctx.Done(), "shutdown cancel to be called")
 
 	if len(rec.Events) != 1 {
 		t.Fatalf("recorded events = %d, want 1", len(rec.Events))
@@ -5617,11 +5730,7 @@ func TestRequestSupervisorShutdownWithoutRecorderStillLogsAndCancels(t *testing.
 	if ctl.preservesSessions() {
 		t.Fatal("shutdown controller recorded preserve-sessions mode for destructive shutdown")
 	}
-	select {
-	case <-ctx.Done():
-	case <-time.After(time.Second):
-		t.Fatal("shutdown cancel was not called")
-	}
+	awaitClose(t, ctx.Done(), "shutdown cancel to be called")
 }
 
 // TestHandleSupervisorConnStopRecordsSocketAttribution ensures the
@@ -5648,13 +5757,17 @@ func TestHandleSupervisorConnStopRecordsSocketAttribution(t *testing.T) {
 	if _, err := client.Write([]byte("stop\n")); err != nil {
 		t.Fatalf("Write(stop): %v", err)
 	}
-	select {
-	case mode := <-gotMode:
-		if mode != supervisorShutdownDestructive {
-			t.Fatalf("mode = %v, want destructive (socket stop is always destructive)", mode)
+	var mode supervisorShutdownMode
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-gotMode:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for shutdown request after socket stop")
+	}, "shutdown request after socket stop")
+	if mode != supervisorShutdownDestructive {
+		t.Fatalf("mode = %v, want destructive (socket stop is always destructive)", mode)
 	}
 	trigger := <-gotTrigger
 	if trigger.Source != "socket_stop" {
@@ -5671,11 +5784,7 @@ func TestHandleSupervisorConnStopRecordsSocketAttribution(t *testing.T) {
 	if string(ack) != "ok\n" {
 		t.Fatalf("ack = %q, want %q", string(ack), "ok\n")
 	}
-	select {
-	case <-handlerDone:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for socket handler to exit")
-	}
+	awaitClose(t, handlerDone, "socket handler to exit")
 }
 
 func TestSupervisorShutdownModeNameHandlesKnownAndUnknownModes(t *testing.T) {
@@ -5766,13 +5875,17 @@ func TestSupervisorSignalLoopHardExitsOnSecondDestructiveSignal(t *testing.T) {
 	defer close(done)
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case mode := <-shutdowns:
-		if mode != supervisorShutdownDestructive {
-			t.Fatalf("first signal mode = %v, want destructive", mode)
+	var mode supervisorShutdownMode
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-shutdowns:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("first SIGTERM did not trigger requestShutdown")
+	}, "first SIGTERM to trigger requestShutdown")
+	if mode != supervisorShutdownDestructive {
+		t.Fatalf("first signal mode = %v, want destructive", mode)
 	}
 	select {
 	case code := <-hardExitCalls:
@@ -5781,13 +5894,17 @@ func TestSupervisorSignalLoopHardExitsOnSecondDestructiveSignal(t *testing.T) {
 	}
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case code := <-hardExitCalls:
-		if code != supervisorHardExitCodeRepeatedShutdown {
-			t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
+	var code int
+	awaitCond(t, func() bool {
+		select {
+		case code = <-hardExitCalls:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("second SIGTERM did not trigger hard exit")
+	}, "second SIGTERM to trigger hard exit")
+	if code != supervisorHardExitCodeRepeatedShutdown {
+		t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
 	}
 	select {
 	case mode := <-shutdowns:
@@ -5809,13 +5926,17 @@ func TestSupervisorSignalLoopHardExitsAfterSocketShutdownThenDestructiveSignal(t
 	defer close(done)
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case code := <-hardExitCalls:
-		if code != supervisorHardExitCodeRepeatedShutdown {
-			t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
+	var code int
+	awaitCond(t, func() bool {
+		select {
+		case code = <-hardExitCalls:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("SIGTERM after socket shutdown did not trigger hard exit")
+	}, "SIGTERM after socket shutdown to trigger hard exit")
+	if code != supervisorHardExitCodeRepeatedShutdown {
+		t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
 	}
 	select {
 	case mode := <-shutdowns:
@@ -5837,23 +5958,30 @@ func TestSupervisorSignalLoopHardExitsOnDestructiveAfterPreserveEscalation(t *te
 	defer close(done)
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case mode := <-shutdowns:
-		if mode != supervisorShutdownPreserveSessions {
-			t.Fatalf("first signal mode = %v, want preserve", mode)
+	var mode supervisorShutdownMode
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-shutdowns:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("first SIGTERM did not trigger requestShutdown")
+	}, "first SIGTERM to trigger requestShutdown")
+	if mode != supervisorShutdownPreserveSessions {
+		t.Fatalf("first signal mode = %v, want preserve", mode)
 	}
 
 	sigCh <- syscall.SIGINT
-	select {
-	case mode := <-shutdowns:
-		if mode != supervisorShutdownDestructive {
-			t.Fatalf("escalation mode = %v, want destructive", mode)
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-shutdowns:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("SIGINT escalation did not trigger requestShutdown")
+	}, "SIGINT escalation to trigger requestShutdown")
+	if mode != supervisorShutdownDestructive {
+		t.Fatalf("escalation mode = %v, want destructive", mode)
 	}
 	select {
 	case code := <-hardExitCalls:
@@ -5862,13 +5990,17 @@ func TestSupervisorSignalLoopHardExitsOnDestructiveAfterPreserveEscalation(t *te
 	}
 
 	sigCh <- syscall.SIGINT
-	select {
-	case code := <-hardExitCalls:
-		if code != supervisorHardExitCodeRepeatedShutdown {
-			t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
+	var code int
+	awaitCond(t, func() bool {
+		select {
+		case code = <-hardExitCalls:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("second destructive signal after escalation did not trigger hard exit")
+	}, "second destructive signal after escalation to trigger hard exit")
+	if code != supervisorHardExitCodeRepeatedShutdown {
+		t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
 	}
 }
 
@@ -5889,11 +6021,7 @@ func TestSupervisorSignalLoopSIGHUPDoesNotCountTowardHardExit(t *testing.T) {
 	sigCh <- syscall.SIGHUP
 	sigCh <- syscall.SIGHUP
 	for i := 0; i < 2; i++ {
-		select {
-		case <-reconciles:
-		case <-time.After(time.Second):
-			t.Fatalf("SIGHUP %d did not trigger reconcile", i+1)
-		}
+		awaitClose(t, reconciles, fmt.Sprintf("SIGHUP %d to trigger reconcile", i+1))
 	}
 	select {
 	case code := <-hardExitCalls:
@@ -5902,13 +6030,17 @@ func TestSupervisorSignalLoopSIGHUPDoesNotCountTowardHardExit(t *testing.T) {
 	}
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case mode := <-shutdowns:
-		if mode != supervisorShutdownDestructive {
-			t.Fatalf("SIGTERM after SIGHUPs mode = %v, want destructive", mode)
+	var mode supervisorShutdownMode
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-shutdowns:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("SIGTERM after SIGHUPs did not trigger requestShutdown")
+	}, "SIGTERM after SIGHUPs to trigger requestShutdown")
+	if mode != supervisorShutdownDestructive {
+		t.Fatalf("SIGTERM after SIGHUPs mode = %v, want destructive", mode)
 	}
 	select {
 	case code := <-hardExitCalls:
@@ -6683,9 +6815,9 @@ func TestInstallSupervisorSystemdRefreshesStaleTmpExecStart(t *testing.T) {
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	runningExe, err := os.Executable()
 	if err != nil {
@@ -6727,8 +6859,8 @@ func TestInstallSupervisorSystemdRefreshesStaleTmpExecStart(t *testing.T) {
 		calls = append(calls, call)
 		return nil
 	}
-	supervisorSystemctlActive = func(service string) bool {
-		if service != "gascity-supervisor.service" {
+	supervisorSystemctlActive = func(name string) bool {
+		if name != service {
 			return false
 		}
 		for _, call := range calls {
@@ -6763,8 +6895,8 @@ func TestInstallSupervisorSystemdRefreshesStaleTmpExecStart(t *testing.T) {
 	joined := strings.Join(calls, "\n")
 	for _, want := range []string{
 		"--user daemon-reload",
-		"--user kill --kill-who=main --signal=SIGTERM gascity-supervisor.service",
-		"--user start gascity-supervisor.service",
+		"--user kill --kill-who=main --signal=SIGTERM " + service,
+		"--user start " + service,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("systemctl calls = %v, want %q (warm-refresh path)", calls, want)
