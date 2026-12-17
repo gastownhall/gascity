@@ -788,8 +788,8 @@ func UsageReopenPatch(closedMeta map[string]string) MetadataPatch {
 		MetadataKeyUsageClosedAwakeStartedAt: start,
 		MetadataKeyUsageClosedSessionKey:     closedMeta["session_key"],
 	}
-	if transcript := closedMeta[MetadataKeyCopilotTranscript]; transcript != "" {
-		patch[MetadataKeyUsageClosedCopilotTranscript] = transcript
+	if CopilotTranscriptID(closedMeta) != "" {
+		patch[MetadataKeyUsageClosedCopilotTranscript] = closedMeta[MetadataKeyCopilotTranscript]
 	}
 	return patch
 }

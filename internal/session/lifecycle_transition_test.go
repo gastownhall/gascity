@@ -1109,6 +1109,22 @@ func TestUsageClosedIntervalKeepsCopilotTranscript(t *testing.T) {
 		t.Fatalf("interval without an identity read %q from the newer conversation", got)
 	}
 
+	// An earlier generation's identity is ineligible before close and must stay
+	// ineligible after reopen, even if the new interval captures a conversation.
+	stale := map[string]string{"awake_started_at": "2026-09-24T09:50:00Z", "generation": "2", "state": "active", MetadataKeyCopilotTranscript: "1:conv-earlier"}
+	if got := CopilotTranscriptID(stale); got != "" {
+		t.Fatalf("generation 2 read stale identity %q before close", got)
+	}
+	for k, v := range ClosePatch(closeAt, "drained") {
+		stale[k] = v
+	}
+	if got := UsageReopenPatch(stale)[MetadataKeyUsageClosedCopilotTranscript]; got != "" {
+		t.Fatalf("UsageReopenPatch kept stale Copilot identity %q", got)
+	}
+	if got := CopilotTranscriptID(UsageClosedIntervalMetadata(reopen(stale))); got != "" {
+		t.Fatalf("interval without a current-generation identity read %q after reopen", got)
+	}
+
 	// The row's next close ended its current interval and drops what the earlier
 	// reopen kept.
 	for k, v := range ClosePatch(closeAt.Add(time.Hour), "drained") {
