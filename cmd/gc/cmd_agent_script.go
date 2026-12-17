@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -771,6 +772,15 @@ func runAgentScriptCommandInStore(stdout, stderr io.Writer, dir string, env []st
 	}
 	if env != nil {
 		cmd.Env = workQueryEnvForDir(env, dir)
+	}
+	if name == "bd" {
+		// bd_claim and bd_update run bd by this name; the stamp counts the launch
+		// for the recursion fuse (beads.GuardBdLaunch).
+		guarded, err := beads.GuardBdLaunch(name, cmd.Env)
+		if err != nil {
+			return err
+		}
+		cmd.Env = guarded
 	}
 	if name == "gc" {
 		disableProductMetricsForChild(cmd)

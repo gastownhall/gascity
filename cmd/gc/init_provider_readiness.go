@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doltversion"
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -658,11 +659,18 @@ var initRunDoltConfigGet = func(ctx context.Context, key string) (string, error)
 var initRunVersion = runVersionProbe
 
 // runVersionProbe runs "<binary> version", with flags after the verb, under
-// the init probes' retry budget and returns the first line of its output.
+// the init probes' retry budget and returns the first line of its output. The
+// probe is shared by bd and the other dependencies, and every launch is counted
+// for the bd recursion fuse (beads.GuardBdLaunch): a refusal is final, not retried.
 func runVersionProbe(binary string, flags ...string) (string, error) {
 	var out []byte
 	err := runInitProbeWithRetry(context.Background(), binary+" version", func(ctx context.Context) error {
+		env, guardErr := beads.GuardBdLaunch(binary, nil)
+		if guardErr != nil {
+			return guardErr
+		}
 		cmd := initRunVersionCommandContext(ctx, binary, append([]string{"version"}, flags...)...)
+		cmd.Env = env
 		cmd.WaitDelay = initProbeWaitDelay
 		var runErr error
 		out, runErr = cmd.Output()

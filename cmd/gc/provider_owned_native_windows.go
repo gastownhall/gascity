@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/fsys"
 )
 
@@ -158,8 +159,14 @@ func (p *nativeBdProvider) ensureProjectIdentity(dir string) error {
 	if bin == "" {
 		return nil
 	}
+	// The helper is gc itself, which launches bd in turn; counting this launch
+	// keeps the recursion fuse's chain unbroken (beads.GuardBdLaunch).
+	guarded, err := beads.GuardBdLaunch(bin, env)
+	if err != nil {
+		return p.die(err.Error())
+	}
 	cmd := exec.CommandContext(p.ctx, bin, args...)
-	cmd.Env = env
+	cmd.Env = guarded
 	cmd.Stderr = p.stderr
 	cmd.WaitDelay = 2 * time.Second
 	if err := p.processes.run(cmd); err != nil {
@@ -300,9 +307,14 @@ func (p *nativeBdProvider) runBd(dir string, stdout, stderr io.Writer, args ...s
 		fmt.Fprintln(stderr, err) //nolint:errcheck // best-effort diagnostics, as the shell's
 		return nativeProviderExit(127)
 	}
+	guarded, err := beads.GuardBdLaunch(bin, env)
+	if err != nil {
+		fmt.Fprintln(stderr, err) //nolint:errcheck // best-effort diagnostics, as the shell's
+		return nativeProviderExit(1)
+	}
 	cmd := exec.CommandContext(p.ctx, bin, args...)
 	cmd.Dir = dir
-	cmd.Env = env
+	cmd.Env = guarded
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.WaitDelay = 2 * time.Second

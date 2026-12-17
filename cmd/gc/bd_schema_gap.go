@@ -368,7 +368,12 @@ func bdVersionLine(bdPath string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), initProbeAttemptTimeouts[0])
 	defer cancel()
+	env, err := beads.GuardBdLaunch(bdPath, nil)
+	if err != nil {
+		return ""
+	}
 	cmd := initRunVersionCommandContext(ctx, bdPath, "version")
+	cmd.Env = env
 	cmd.WaitDelay = initProbeWaitDelay
 	out, err := cmd.Output()
 	if err != nil {
