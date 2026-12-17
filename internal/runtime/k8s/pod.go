@@ -639,6 +639,10 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 				"gc-agent":   agentLabel,
 			},
 			Annotations: annotations,
+			// Point the owner at a stable object, not the controller pod, so
+			// session pods outlive a controller restart and are garbage
+			// collected when the owner is deleted. gc does not check it.
+			OwnerReferences: cloneOwnerReferences(p.ownerReferences),
 		},
 		Spec: corev1.PodSpec{
 			SecurityContext:    agentPodSecurityContext(p.podSecurity, linuxUsername == ""),
@@ -698,6 +702,17 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	}
 
 	return pod, nil
+}
+
+func cloneOwnerReferences(in []metav1.OwnerReference) []metav1.OwnerReference {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]metav1.OwnerReference, len(in))
+	for i := range in {
+		out[i] = *in[i].DeepCopy()
+	}
+	return out
 }
 
 func cloneTolerations(in []corev1.Toleration) []corev1.Toleration {

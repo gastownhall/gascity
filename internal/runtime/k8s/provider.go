@@ -16,6 +16,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -55,14 +56,15 @@ type Provider struct {
 	memRequest         string
 	cpuLimit           string
 	memLimit           string
-	serviceAccount     string              // pod service account name (GC_K8S_SERVICE_ACCOUNT)
-	prebaked           bool                // skip staging + init container for prebaked images
-	podSecurity        PodSecurityConfig   // optional pod-level UID/GID/fsGroup
-	cityName           string              // the controller's city name, for the pod's remote-stage record
-	nodeSelector       map[string]string   // GC_K8S_NODE_SELECTOR (JSON)
-	tolerations        []corev1.Toleration // GC_K8S_TOLERATIONS (JSON)
-	affinity           *corev1.Affinity    // GC_K8S_AFFINITY (JSON)
-	priorityClassName  string              // GC_K8S_PRIORITY_CLASS_NAME
+	serviceAccount     string                  // pod service account name (GC_K8S_SERVICE_ACCOUNT)
+	prebaked           bool                    // skip staging + init container for prebaked images
+	podSecurity        PodSecurityConfig       // optional pod-level UID/GID/fsGroup
+	cityName           string                  // the controller's city name, for the pod's remote-stage record
+	nodeSelector       map[string]string       // GC_K8S_NODE_SELECTOR (JSON)
+	tolerations        []corev1.Toleration     // GC_K8S_TOLERATIONS (JSON)
+	affinity           *corev1.Affinity        // GC_K8S_AFFINITY (JSON)
+	priorityClassName  string                  // GC_K8S_PRIORITY_CLASS_NAME
+	ownerReferences    []metav1.OwnerReference // GC_K8S_OWNER_REFERENCE (JSON), set on every session pod
 	secretEnv          []runtime.K8sSecretEnv
 	secretMounts       []runtime.K8sSecretMount
 	postStartSettle    time.Duration      // settle time before post-start liveness check
@@ -97,6 +99,7 @@ type schedulingFields struct {
 //   - GC_K8S_CPU_REQUEST, GC_K8S_MEM_REQUEST — resource requests
 //   - GC_K8S_CPU_LIMIT, GC_K8S_MEM_LIMIT — resource limits
 //   - GC_K8S_RUN_AS_USER, GC_K8S_RUN_AS_GROUP, GC_K8S_FS_GROUP — optional pod identity overrides
+//   - GC_K8S_OWNER_REFERENCE — optional JSON owner reference set on every session pod
 //
 // The in-cluster Dolt service alias defaults to the provider defaults
 // (dolt.gc.svc.cluster.local:3307). Pods receive projected GC_DOLT_* env;
@@ -143,6 +146,11 @@ func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecr
 		return nil, err
 	}
 
+	ownerReferences, err := parseOwnerReferenceEnv()
+	if err != nil {
+		return nil, err
+	}
+
 	ops := &realK8sOps{
 		clientset:  clientset,
 		restConfig: restConfig,
@@ -168,6 +176,7 @@ func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecr
 		tolerations:        scheduling.tolerations,
 		affinity:           scheduling.affinity,
 		priorityClassName:  scheduling.priorityClassName,
+		ownerReferences:    ownerReferences,
 		secretEnv:          append([]runtime.K8sSecretEnv(nil), secretEnv...),
 		secretMounts:       append([]runtime.K8sSecretMount(nil), secretMounts...),
 	}
@@ -243,6 +252,42 @@ func parseSchedulingEnv() (schedulingFields, error) {
 	}
 	scheduling.priorityClassName = os.Getenv("GC_K8S_PRIORITY_CLASS_NAME")
 	return scheduling, nil
+}
+
+// parseOwnerReferenceEnv reads GC_K8S_OWNER_REFERENCE, a JSON object with the
+// fields of a Kubernetes OwnerReference (apiVersion, kind, name, uid, and the
+// optional controller and blockOwnerDeletion). Unset returns nil, so pods carry
+// no owner. A set value must name a complete owner: the API server rejects an
+// incomplete reference at pod creation, so a bad value fails at provider
+// startup rather than on the first session.
+// The owner is not checked against the cluster: a reference to a missing owner,
+// a wrong uid, or a namespaced owner in another namespace is accepted at pod
+// creation, and the garbage collector then deletes the pod as an orphan.
+func parseOwnerReferenceEnv() ([]metav1.OwnerReference, error) {
+	v := os.Getenv("GC_K8S_OWNER_REFERENCE")
+	if v == "" {
+		return nil, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(v))
+	dec.DisallowUnknownFields()
+	var ref metav1.OwnerReference
+	if err := dec.Decode(&ref); err != nil {
+		return nil, fmt.Errorf("parsing GC_K8S_OWNER_REFERENCE: %w", err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("parsing GC_K8S_OWNER_REFERENCE: unexpected data after the JSON object")
+	}
+	for _, field := range []struct{ name, value string }{
+		{"apiVersion", ref.APIVersion},
+		{"kind", ref.Kind},
+		{"name", ref.Name},
+		{"uid", string(ref.UID)},
+	} {
+		if strings.TrimSpace(field.value) == "" {
+			return nil, fmt.Errorf("GC_K8S_OWNER_REFERENCE: %s is required and must not be empty", field.name)
+		}
+	}
+	return []metav1.OwnerReference{ref}, nil
 }
 
 // newProviderWithOps creates a provider with a custom k8sOps (for testing).

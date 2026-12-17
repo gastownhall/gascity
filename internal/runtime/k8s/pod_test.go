@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/shellquote"
@@ -211,6 +212,53 @@ func hasSecretVolume(pod *corev1.Pod, secret, mountPath string) bool {
 		}
 	}
 	return false
+}
+
+func TestBuildPod_OwnerReference(t *testing.T) {
+	p := newProviderWithOps(newFakeK8sOps())
+	yes := true
+	p.ownerReferences = []metav1.OwnerReference{{
+		APIVersion:         "apps/v1",
+		Kind:               "StatefulSet",
+		Name:               "gc-controller",
+		UID:                "u-1",
+		BlockOwnerDeletion: &yes,
+	}}
+	pod, err := buildPod("test-session", runtime.Config{Command: "/bin/bash"}, p)
+	if err != nil {
+		t.Fatalf("buildPod: %v", err)
+	}
+	if len(pod.OwnerReferences) != 1 {
+		t.Fatalf("len(OwnerReferences) = %d, want 1", len(pod.OwnerReferences))
+	}
+	got := pod.OwnerReferences[0]
+	if got.APIVersion != "apps/v1" || got.Kind != "StatefulSet" || got.Name != "gc-controller" || got.UID != "u-1" {
+		t.Errorf("OwnerReferences[0] = %+v", got)
+	}
+	if got.BlockOwnerDeletion == nil || !*got.BlockOwnerDeletion {
+		t.Errorf("BlockOwnerDeletion = %v, want true", got.BlockOwnerDeletion)
+	}
+	if got.Controller != nil {
+		t.Errorf("Controller = %v, want unset", got.Controller)
+	}
+
+	// The pod owns a copy: mutating it must not leak into the provider.
+	*got.BlockOwnerDeletion = false
+	pod.OwnerReferences[0].Name = "changed"
+	if p.ownerReferences[0].Name != "gc-controller" || !*p.ownerReferences[0].BlockOwnerDeletion {
+		t.Errorf("provider owner reference was mutated through the pod: %+v", p.ownerReferences[0])
+	}
+}
+
+func TestBuildPod_NoOwnerReference_NoBehaviorChange(t *testing.T) {
+	p := newProviderWithOps(newFakeK8sOps())
+	pod, err := buildPod("test-session", runtime.Config{Command: "/bin/bash"}, p)
+	if err != nil {
+		t.Fatalf("buildPod: %v", err)
+	}
+	if pod.OwnerReferences != nil {
+		t.Errorf("OwnerReferences = %#v, want nil when not set", pod.OwnerReferences)
+	}
 }
 
 func TestBuildPod_NoSchedulingFields_NoBehaviorChange(t *testing.T) {
