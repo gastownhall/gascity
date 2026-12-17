@@ -3683,6 +3683,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 	cr.recordReconcileTraceResults(trace, sessionBeads.OpenInfos(), recordPhase)
 	// Reconciliation folds its writes into this snapshot. On ordinary ticks both
 	// nudge consumers reuse it; delivery and claim checks remain live.
+	// Read-boundary rules for tick snapshots: cmd/gc/AGENTS.md.
 	dispatchSessionBeads := sessionBeads.openSnapshotForDispatch()
 	if bootReconcile {
 		// Startup preserves its legacy post-reconcile store read.

@@ -86,6 +86,17 @@ func TestCredCopyAndClaudeConfigDirShareOneValue(t *testing.T) {
 				if !strings.HasPrefix(expected, root+string(os.PathSeparator)) {
 					t.Fatal("Claude pin escaped the owned fixture; extend the remapping before execution")
 				}
+				// A prebaked entrypoint holds until the controller verifies the
+				// store and touches its marker. This test owns the credential
+				// copy after that gate, so release the gate as the controller does.
+				if marker := pod.Annotations[storeReadyMarkerAnnotation]; prebaked {
+					if marker == "" {
+						t.Fatal("prebaked pod carries no store-ready marker annotation")
+					}
+					if err := os.WriteFile(remap.Replace(marker), nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
 				env := []string{}
 				if imageHome != "" {
 					env = append(env, "HOME="+remap.Replace(imageHome))
