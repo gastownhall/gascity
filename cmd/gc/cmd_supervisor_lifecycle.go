@@ -631,8 +631,33 @@ func doSupervisorRun(stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc supervisor run: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	warnSupervisorIsInit(stderr)
 	defaultSupervisorBeadsActor()
 	return runSupervisorFunc(stdout, stderr)
+}
+
+// supervisorGetpid is os.Getpid; tests replace it to exercise the PID 1
+// warning without running as init.
+var supervisorGetpid = os.Getpid
+
+// supervisorInitWarning is the line warnSupervisorIsInit writes.
+const supervisorInitWarning = "gc supervisor run: warning: running as PID 1. " +
+	"gc does not reap orphaned child processes, so bd and dolt processes whose parent exits " +
+	"stay as zombies until the process limit stops gc from forking. " +
+	"Run gc under an init that reaps them, such as `tini -- gc supervisor run` or `docker run --init`."
+
+// warnSupervisorIsInit writes supervisorInitWarning when this process is
+// PID 1, as when `gc supervisor run` is a container's entrypoint with no
+// init. Orphans reparent to PID 1, and gc never waits on processes it did
+// not start, so each one stays a zombie and holds a PID until the cgroup or
+// ulimit cap is reached (#4308). contrib/k8s/Dockerfile.controller runs gc
+// under tini for this reason; the warning makes a hand-built image that
+// skips the init visible at startup instead of hours later.
+func warnSupervisorIsInit(stderr io.Writer) {
+	if supervisorGetpid() != 1 {
+		return
+	}
+	fmt.Fprintln(stderr, supervisorInitWarning) //nolint:errcheck // best-effort stderr
 }
 
 // defaultSupervisorBeadsActor sets BEADS_ACTOR=controller in this
@@ -1830,6 +1855,11 @@ var supervisorServiceEnvNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // passthroughEnv (cmd_start.go) to decide which non-GC_-prefixed vars reach
 // every spawned agent session — one list, not two that have to be kept in
 // sync by hand.
+//
+// GC_BD_VERSION_GUARD (bdVersionGuardEnv) is here because the supervisor's
+// bd range check (supervisorCheckBDRange) reads the override from its own
+// environment: `GC_BD_VERSION_GUARD=warn gc start` must reach the service
+// file, and units written by gc 1.5.2 carry it already.
 var supervisorServiceEnvKeys = map[string]bool{
 	// beads' pooled per-I/O deadline overrides (#1861 rationale, like the
 	// GC_DOLT_* keys). The supervisor's in-process store opens honor ONLY the
@@ -1850,6 +1880,7 @@ var supervisorServiceEnvKeys = map[string]bool{
 	"CLAUDE_CODE_OAUTH_TOKEN":                  true,
 	"CLAUDE_CODE_SUBAGENT_MODEL":               true,
 	"CLAUDE_CONFIG_DIR":                        true,
+	bdVersionGuardEnv:                          true,
 	"GC_DOLT_LOGLEVEL":                         true,
 	"GC_DOLT_PASSWORD":                         true,
 	"GC_DOLT_USER":                             true,
