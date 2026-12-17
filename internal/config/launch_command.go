@@ -45,7 +45,7 @@ func BuildProviderLaunchCommand(cityPath string, resolved *ResolvedProvider, opt
 		command = ReplaceSchemaFlags(command, resolved.OptionsSchema, mergedArgs)
 	}
 
-	return appendProviderSettings(cityPath, providerLaunchFamily(resolved), command), nil
+	return appendProviderSettings(cityPath, ProviderLaunchFamily(resolved), command), nil
 }
 
 // BuildProviderTemplateLaunchCommand composes the launch command an agent
@@ -60,7 +60,7 @@ func BuildProviderTemplateLaunchCommand(cityPath string, resolved *ResolvedProvi
 	if err != nil {
 		return ProviderLaunchCommand{}, err
 	}
-	return appendProviderSettings(cityPath, providerLaunchFamily(resolved), command), nil
+	return appendProviderSettings(cityPath, ProviderLaunchFamily(resolved), command), nil
 }
 
 // ProviderTemplateCommand composes an agent template's provider command
@@ -78,7 +78,7 @@ func ProviderTemplateCommand(resolved *ResolvedProvider, transport string, insta
 		return "", fmt.Errorf("unknown session transport %q", strings.TrimSpace(transport))
 	}
 	command := providerLaunchBaseCommand(resolved, transport)
-	if providerLaunchFamily(resolved) == "kimi" && installHooksIncludeFamily(installHooks, "kimi", providers) {
+	if ProviderLaunchFamily(resolved) == "kimi" && installHooksIncludeFamily(installHooks, "kimi", providers) {
 		command = appendKimiHookConfigArg(command)
 	}
 	// Append schema-derived default args (e.g., --dangerously-skip-permissions
@@ -248,15 +248,17 @@ func appendProviderSettings(cityPath, providerName, command string) ProviderLaun
 	}
 }
 
-func providerLaunchFamily(resolved *ResolvedProvider) string {
+// ProviderLaunchFamily is the provider family a resolved provider launches as:
+// its built-in ancestor, else its own name. Deprecated Kind is descriptive
+// metadata, not launch family. Runtimes that decide per family (herdr's
+// Claude-safe prompt delivery) read it from runtime.Config.ProviderName.
+func ProviderLaunchFamily(resolved *ResolvedProvider) string {
 	if resolved == nil {
 		return ""
 	}
 	if family := strings.TrimSpace(resolved.BuiltinAncestor); family != "" {
 		return family
 	}
-	// Keep launch composition aligned with resolvedProviderLaunchFamily in
-	// cmd/gc: deprecated Kind is descriptive metadata, not launch family.
 	return strings.TrimSpace(resolved.Name)
 }
 

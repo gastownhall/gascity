@@ -155,6 +155,7 @@ cmd_gc_integration_tests=(
   TestBlockedRepairOnRealBdRestoresOverBlockedWork
   TestCapstoneIntegrationRealMinter
   TestCityRestoreRoundTripsAManagedDoltSplitWithItsWisps
+  TestCmdGCIntegrationNudgeStatusPreservesAvailableStore
   TestControllerDiscoversAddedCronOrderWithoutRestart
   TestGcBdBurnAndWispGCJudgesReadRealBd
   TestGcBdBurnJudgeCoversAProxiedServerCascade

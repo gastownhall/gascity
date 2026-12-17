@@ -1,6 +1,8 @@
 package api
 
 import (
+	"fmt"
+
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/storeref"
 )
@@ -45,6 +47,24 @@ func cityWorkLeg(st storeref.Stores) (storeref.TypedLeg, bool) {
 	var leg storeref.TypedLeg
 	storeref.EachTypedLeg(plan, func(l storeref.TypedLeg) { leg = l })
 	return leg, true
+}
+
+// workLegByName is the one work leg a read scoped to name reads over the
+// epoch st (workScopeByName): the rig the epoch opened under name, else the
+// city's under its own name, planned as beadListFanOut plans a rig-scoped
+// GET /v0/beads. It fails when the epoch opened no work store under name.
+func workLegByName(st storeref.Stores, cityName, name string) (storeref.TypedLeg, error) {
+	scope, ok := workScopeByName(st, cityName, name)
+	if !ok {
+		return storeref.TypedLeg{}, fmt.Errorf("no work store is open under %q", name)
+	}
+	plan, err := st.Plan(storeref.WorkFederation{Kind: storeref.WorkScope, Scope: scope})
+	if err != nil {
+		return storeref.TypedLeg{}, fmt.Errorf("planning the read of %q: %w", name, err)
+	}
+	var leg storeref.TypedLeg
+	storeref.EachTypedLeg(plan, func(l storeref.TypedLeg) { leg = l })
+	return leg, nil
 }
 
 // coldRigRefs is the refs of the rigs st opened that cold names (the API's
