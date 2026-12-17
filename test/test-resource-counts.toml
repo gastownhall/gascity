@@ -6,7 +6,7 @@ version = 1
 [[count]]
 path = ".github/workflows/ci.yml"
 resource = "test_target"
-calls = 7
+calls = 8
 
 [[count]]
 path = ".github/workflows/fork-verify.yml"
@@ -1813,6 +1813,11 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/api/city_starting_test.go"
+resource = "http_test_server"
+calls = 1
+
+[[count]]
 path = "internal/api/client_extmsg_test.go"
 resource = "http_test_server"
 calls = 3
@@ -2723,6 +2728,16 @@ calls = 2
 tagged = true
 
 [[count]]
+path = "internal/runtime/herdr/shellbootstrap_other_test.go"
+resource = "net_listen"
+calls = 1
+
+[[count]]
+path = "internal/runtime/herdr/shellbootstrap_other_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
 path = "internal/runtime/herdr/staleserver_test.go"
 resource = "net_listen"
 calls = 2
@@ -3625,7 +3640,7 @@ tagged = true
 [[count]]
 path = "test/acceptance/tier_b/split_storage_migrated_formula_test.go"
 resource = "subprocess"
-calls = 7
+calls = 8
 tagged = true
 
 [[count]]

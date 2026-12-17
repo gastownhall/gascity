@@ -74,9 +74,12 @@ func freshCycleClearKey(f finalizeFacts) finalizeChoice {
 }
 
 // anchorFreshCycle sets the row's current bead to the new one in the
-// handoff, so the next pass's divergence check does not cycle it again.
+// handoff, so the next pass's divergence check does not cycle it again. The
+// workflow root is written even when empty, so a cycle onto standalone work
+// clears the previous molecule's root.
 func anchorFreshCycle(patch session.MetadataPatch, f finalizeFacts) {
 	if f.AssignedBead != "" {
 		patch[session.CurrentBeadIDKey] = f.AssignedBead
+		patch[session.CurrentWorkflowRootKey] = f.AssignedWorkflowRoot
 	}
 }
