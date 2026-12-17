@@ -175,7 +175,7 @@ func TestSessionFieldRegistryCatches(t *testing.T) {
 		{"no class", edit("state", func(f *Field) { f.Class = 0 }), "state: no class"},
 		{"no writer, no ruling", edit("slept_at", func(f *Field) { f.Writers = nil }), "slept_at: needs writers or a NoWriter ruling"},
 		{"per-tick premise key", edit("execution_claim_hold", func(f *Field) { f.Premise = true }), "per-tick key cannot be in the premise"},
-		{"pending with no bead", edit("wake_request", func(f *Field) { f.Clears[3].Pending = "" }), "names no pending bead"},
+		{"pending with no bead", edit("wake_request", func(f *Field) { f.Clears[4].Pending = "" }), "names no pending bead"},
 		{"legacy writer of a new key", edit(DrainAckAtKey, func(f *Field) { f.Writers[0].Mode = ModeLegacy }), "new key with a legacy writer"},
 		{"request with no v2 clear", edit("wake_request", func(f *Field) { f.Clears = f.Clears[:1] }), "wake_request: written under mode 2 with no consumer or clear point"},
 		{"request with no legacy consumer", edit("restart_requested", func(f *Field) { f.Readers = f.Readers[1:] }), "restart_requested: written under mode 1"},
@@ -191,7 +191,7 @@ func TestSessionFieldRegistryCatches(t *testing.T) {
 // premiseGolden is every key F2's premise compares. A change here is a
 // change to what every v2 fence refuses on.
 var premiseGolden = strings.Fields(`archived_at churn_count close_reason closed_at configured_named_identity continuation_reset_pending
-	continuity_eligible crash_count creation_complete_at current_claim_bead_id currently_processing_bead_id
+	continuity_eligible crash_count creation_complete_at current_claim_bead_id currently_processing_bead_id currently_processing_workflow_root
 	detached_at drain_ack_at drain_ack_incarnation drain_at drain_finalize drain_intent_at
 	drain_intent_incarnation drain_intent_reason generation held_until idle_respawn_attempts idle_respawn_bead_id
 	instance_token last_woke_at operator_drain pending_create_claim pending_create_started_at pin_awake

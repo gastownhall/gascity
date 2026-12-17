@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -322,11 +323,7 @@ func TestHandleReloadSocketCmdAsyncAccepted(t *testing.T) {
 	}
 
 	client.Close() //nolint:errcheck
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("reload socket handler did not exit")
-	}
+	awaitClose(t, done, "reload socket handler exiting after client close")
 }
 
 func TestHandleReloadSocketCmdPropagatesSoft(t *testing.T) {
@@ -355,11 +352,7 @@ func TestHandleReloadSocketCmdPropagatesSoft(t *testing.T) {
 	}
 
 	client.Close() //nolint:errcheck
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("reload socket handler did not exit")
-	}
+	awaitClose(t, done, "reload socket handler exiting after client close")
 }
 
 func TestHandleReloadSocketCmdAsyncIgnoresInvalidTimeout(t *testing.T) {
@@ -391,11 +384,7 @@ func TestHandleReloadSocketCmdAsyncIgnoresInvalidTimeout(t *testing.T) {
 	}
 
 	client.Close() //nolint:errcheck
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("reload socket handler did not exit")
-	}
+	awaitClose(t, done, "reload socket handler exiting after client close")
 }
 
 func TestHandleReloadSocketCmdSyncTimeout(t *testing.T) {
@@ -424,11 +413,7 @@ func TestHandleReloadSocketCmdSyncTimeout(t *testing.T) {
 	}
 
 	client.Close() //nolint:errcheck
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("reload socket handler did not exit")
-	}
+	awaitClose(t, done, "reload socket handler exiting after client close")
 }
 
 func TestHandleReloadSocketCmdBusyOnAcceptTimeout(t *testing.T) {
@@ -453,11 +438,7 @@ func TestHandleReloadSocketCmdBusyOnAcceptTimeout(t *testing.T) {
 	}
 
 	client.Close() //nolint:errcheck
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("reload socket handler did not exit")
-	}
+	awaitClose(t, done, "reload socket handler exiting after client close")
 	select {
 	case req := <-reloadReqCh:
 		t.Fatalf("unexpected queued reload request after busy reply: %+v", req)
@@ -494,11 +475,7 @@ func TestHandleReloadSocketCmdWaitsForAcceptedAfterHandoff(t *testing.T) {
 	}
 
 	client.Close() //nolint:errcheck
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("reload socket handler did not exit")
-	}
+	awaitClose(t, done, "reload socket handler exiting after client close")
 }
 
 func TestControllerReloadAcceptTimeoutDefault(t *testing.T) {
@@ -575,7 +552,10 @@ func TestSendReloadControlRequestNoChange(t *testing.T) {
 		tryStopController(dir, &bytes.Buffer{})
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(hangBudget):
+			// Best-effort: give up silently rather than fail the test; no
+			// awaitClose/awaitCond substitute preserves that silent-timeout
+			// semantic, so only the literal is upgraded to the shared budget.
 		}
 	})
 
@@ -623,12 +603,18 @@ func TestReloadConfigTracedRescansOrdersWhenConfigRevisionUnchanged(t *testing.T
 	}
 	cfg := result.Cfg
 	applyFeatureFlags(cfg)
+	// Boot the bead lifecycle as the supervisor does before a runtime exists:
+	// reload refuses a city whose store was never initialized.
+	if err := startBeadsLifecycle(dir, "test", cfg, io.Discard); err != nil {
+		t.Fatalf("boot bead lifecycle: %v", err)
+	}
 	var stdout, stderr bytes.Buffer
 	initialOrders, err := scanOrderSetSnapshotFS(fsys.OSFS{}, dir, cfg, &stderr, "test")
 	if err != nil {
 		t.Fatalf("initial order scan: %v", err)
 	}
 	cr := &CityRuntime{
+		bootCityStore:      recordCityStore(dir),
 		cityPath:           dir,
 		cityName:           "test",
 		configName:         "test",
@@ -777,7 +763,10 @@ func TestSendReloadControlRequestInvalidConfig(t *testing.T) {
 		tryStopController(dir, &bytes.Buffer{})
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(hangBudget):
+			// Best-effort: give up silently rather than fail the test; no
+			// awaitClose/awaitCond substitute preserves that silent-timeout
+			// semantic, so only the literal is upgraded to the shared budget.
 		}
 	})
 
@@ -943,20 +932,26 @@ func TestReloadConfigTracedRebuildsProviderWhenPackRuntimeCommandChanges(t *test
 	}
 	cfg := result.Cfg
 	applyFeatureFlags(cfg)
+	// Boot the bead lifecycle as the supervisor does before a runtime exists:
+	// reload refuses a city whose store was never initialized.
+	if err := startBeadsLifecycle(dir, "test", cfg, io.Discard); err != nil {
+		t.Fatalf("boot bead lifecycle: %v", err)
+	}
 	var stdout, stderr bytes.Buffer
 	cr := &CityRuntime{
-		cityPath:   dir,
-		cityName:   "test",
-		configName: "test",
-		tomlPath:   tomlPath,
-		configRev:  result.Revision,
-		cfg:        cfg,
-		sp:         runtime.NewFake(),
-		dops:       newDrainOps(runtime.NewFake()),
-		rec:        events.Discard,
-		stdout:     &stdout,
-		stderr:     &stderr,
-		logPrefix:  "gc test",
+		bootCityStore: recordCityStore(dir),
+		cityPath:      dir,
+		cityName:      "test",
+		configName:    "test",
+		tomlPath:      tomlPath,
+		configRev:     result.Revision,
+		cfg:           cfg,
+		sp:            runtime.NewFake(),
+		dops:          newDrainOps(runtime.NewFake()),
+		rec:           events.Discard,
+		stdout:        &stdout,
+		stderr:        &stderr,
+		logPrefix:     "gc test",
 	}
 	// The reload restarts the config watcher; stop it with the test.
 	t.Cleanup(cr.stopConfigWatcher)
