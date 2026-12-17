@@ -40,6 +40,10 @@ import (
 // type". A native-store city never noticed because its SQL path does not
 // validate.
 //
+// "stalled-bead-episode" (internal/beadstall.EpisodeBeadType) is included
+// because the stalled in_progress bead alarm records one per stalled bead, and
+// a bd store that validates types refuses both its write and its typed list.
+//
 // The list itself lives in internal/beads, beside the native store's typed
 // list pushdown that relies on every scope carrying it. This is a copy, so a
 // caller that appends to or edits it cannot change the pushdown's vocabulary.
@@ -341,7 +345,8 @@ func customTypesStoreEnv(ctx *CheckContext, dir string) ([]string, error) {
 	for key, value := range overrides {
 		out = append(out, key+"="+value)
 	}
-	return out, nil
+	// doctor's bd calls never carry bd's migrate consent (PHASE3 P3-03b).
+	return beads.WithoutBDMigrateConsentEnv(out), nil
 }
 
 // customTypesBDCommand builds a bd invocation for this store: the scrubbed

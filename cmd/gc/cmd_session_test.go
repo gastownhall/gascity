@@ -96,6 +96,21 @@ func TestFormatDuration(t *testing.T) {
 	}
 }
 
+// TestSessionAttachHelpNamesHerdrAttach pins that the attach help does not
+// describe every runtime as tmux: on herdr, attach focuses the session's tab
+// and opens herdr's full client.
+func TestSessionAttachHelpNamesHerdrAttach(t *testing.T) {
+	long := newSessionAttachCmd(io.Discard, io.Discard).Long
+	for _, want := range []string{"herdr", "full UI", "tab"} {
+		if !strings.Contains(long, want) {
+			t.Errorf("gc session attach help does not mention %q:\n%s", want, long)
+		}
+	}
+	if strings.Contains(long, "If the session is active with a live tmux session, reattaches.") {
+		t.Errorf("gc session attach help still describes attach as tmux-only:\n%s", long)
+	}
+}
+
 func TestSessionKillHelpDistinguishesProviderConversationContinuity(t *testing.T) {
 	long := newSessionKillCmd(io.Discard, io.Discard).Long
 	for _, want := range []string{
@@ -3090,7 +3105,7 @@ func TestDeliverMailNotifyRegisteredCitySupervisorDownRequestsWake(t *testing.T)
 		t.Fatalf("loadCityConfig: %v", err)
 	}
 	nudges := openNudgeBeadStore(cityDir)
-	target, err := resolveNudgeTargetInStore(cityDir, cfg, nudges, "mayor", false, nil)
+	target, err := resolveNudgeTargetInStore(cityDir, cfg, nudges, "mayor", false, false, nil)
 	if err != nil {
 		t.Fatalf("resolveNudgeTargetInStore: %v", err)
 	}
@@ -3117,11 +3132,7 @@ func asleepNamedSessionForTest(t *testing.T, cityDir string) string {
 		t.Fatalf("cmdSessionNew(--no-attach) = %d, want 0", code)
 	}
 	b := onlySessionBead(t, cityDir)
-	store, err := openCityStoreAt(cityDir)
-	if err != nil {
-		t.Fatalf("openCityStoreAt: %v", err)
-	}
-	if err := store.Update(b.ID, beads.UpdateOpts{Metadata: map[string]string{
+	if err := openCitySessionStoreForTest(t, cityDir).Update(b.ID, beads.UpdateOpts{Metadata: map[string]string{
 		"state":                     string(session.StateAsleep),
 		"pending_create_claim":      "",
 		"pending_create_started_at": "",
@@ -3349,12 +3360,39 @@ max_active_sessions = 4
 	}
 }
 
-func sessionBeads(t *testing.T, cityDir string) []beads.Bead {
+// openCityWorkStoreForTest opens cityDir's work store, failing the test on
+// error.
+func openCityWorkStoreForTest(t *testing.T, cityDir string) beads.Store {
 	t.Helper()
 	store, err := openCityStoreAt(cityDir)
 	if err != nil {
-		t.Fatalf("openCityStoreAt: %v", err)
+		t.Fatalf("openCityStoreAt(%q): %v", cityDir, err)
 	}
+	return store
+}
+
+// openCitySessionStoreForTest opens cityDir's store routed to the
+// session-class store, as the CLI's session commands do (cliSessionStore).
+// On a single-store city that is the city store; under the split-strict gate
+// it is the class view that holds session rows, which the work view
+// openCityStoreAt returns hides. A fixture that seeds, reads or stamps a
+// session row goes through it, so it reads the row where production put it.
+func openCitySessionStoreForTest(t *testing.T, cityDir string) beads.Store {
+	t.Helper()
+	return cliSessionStore(openCityWorkStoreForTest(t, cityDir), nil, cityDir)
+}
+
+// openCityMailStoreForTest is openCitySessionStoreForTest for the messaging
+// class (cliMailStore): the store the CLI's mail and handoff commands write
+// mail beads to.
+func openCityMailStoreForTest(t *testing.T, cityDir string) beads.Store {
+	t.Helper()
+	return cliMailStore(openCityWorkStoreForTest(t, cityDir), nil, cityDir).Store
+}
+
+func sessionBeads(t *testing.T, cityDir string) []beads.Bead {
+	t.Helper()
+	store := openCitySessionStoreForTest(t, cityDir)
 	all, err := store.ListByLabel(session.LabelSession, 0)
 	if err != nil {
 		t.Fatalf("ListByLabel(session): %v", err)
@@ -4019,12 +4057,12 @@ func TestRouteSessionList_APIJSONIncludesCacheAge(t *testing.T) {
 	}
 }
 
-func TestRouteSessionList_StaleBannerOver30s(t *testing.T) {
+func TestRouteSessionList_CacheAgeFooterOnStderr(t *testing.T) {
 	t.Setenv("GC_DEBUG", "0")
 	cityPath := writeSessionListTestCity(t)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("X-GC-Cache-Age-S", "45")
+		setBehindCacheHeaders(w)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"items": []map[string]any{
@@ -4051,9 +4089,7 @@ func TestRouteSessionList_StaleBannerOver30s(t *testing.T) {
 	if code := routeSessionList(cityPath, "", "", c, "", false, &stdout, &stderr); code != 0 {
 		t.Fatalf("exit = %d, stderr=%q", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "cache age: 45s") {
-		t.Errorf("stale banner missing from human output:\n%s", stdout.String())
-	}
+	assertCacheAgeFooterOnStderr(t, stdout.String(), stderr.String())
 }
 
 // okSessionPeekHandler serves a single-session GET response with a last-
