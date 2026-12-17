@@ -66,7 +66,11 @@ func transcriptProvider(info Info) string {
 // capture, when set, is the ACP JSON-RPC transcript the manager wrote. It
 // outranks workdir discovery and a keyless start, and loses to a keyed native
 // transcript. The store pin passes nil: it has no city to read a capture from.
-func transcriptLadder(info Info, siblings func() ([]Info, error), searchPaths []string, capture func() string) (string, TranscriptLookup, error) {
+//
+// With claudeLayout set, every discovery step looks as a Claude session would
+// (so the Codex and Pi trees are never read), while the same-workdir sibling
+// set is still gathered by the caller under the recorded provider.
+func transcriptLadder(info Info, claudeLayout bool, siblings func() ([]Info, error), searchPaths []string, capture func() string) (string, TranscriptLookup, error) {
 	// The raw work_dir mirror is what same-workdir sibling matching compares
 	// against, so lookups use it verbatim; only the emptiness test is trimmed.
 	workDir := info.WorkDir
@@ -77,6 +81,9 @@ func transcriptLadder(info Info, siblings func() ([]Info, error), searchPaths []
 		return "", TranscriptNoWorkDir, nil
 	}
 	provider := transcriptProvider(info)
+	if claudeLayout {
+		provider = "claude"
+	}
 	if len(searchPaths) == 0 {
 		searchPaths = sessionlog.DefaultSearchPaths()
 	}
@@ -153,7 +160,7 @@ func (s *Store) ResolveTranscriptPin(id string, searchPaths []string) (string, e
 	if pinned := PinnedTranscriptPath(info); pinned != "" {
 		return pinned, nil
 	}
-	path, _, err := transcriptLadder(info, func() ([]Info, error) {
+	path, _, err := transcriptLadder(info, false, func() ([]Info, error) {
 		return s.liveSameWorkDirSessions(info)
 	}, searchPaths, nil)
 	if err != nil {
