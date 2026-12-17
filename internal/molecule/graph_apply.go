@@ -324,10 +324,12 @@ func buildRecipeApplyPlan(recipe *formula.Recipe, opts Options) (*beads.GraphApp
 		}
 	}
 
-	// Connect non-root steps to the root via a non-blocking dependency so
-	// bd delete --cascade from the root still discovers all workflow beads
-	// through the dependency graph without making the workflow root a
-	// readiness blocker for finalizers and teardown work.
+	// Connect non-root steps to the root via a non-blocking "tracks"
+	// dependency, so the workflow's beads stay reachable from the root in
+	// the dependency graph without making the root a readiness blocker for
+	// finalizers and teardown work. Since beads 1.4.0, bd delete --cascade
+	// follows only parent-child edges, so it no longer reaches steps through
+	// these edges; gc's own workflow cleanup deletes explicit ids.
 	if graphWorkflow && rootKey != "" {
 		singleStep := graphWorkflowIsSingleStep(plan.Nodes, rootKey)
 		for _, node := range plan.Nodes {
@@ -541,8 +543,9 @@ func buildFragmentApplyPlan(store beads.MoleculeTarget, recipe *formula.Fragment
 	}
 
 	// Connect fragment steps to the root via a non-blocking dependency so
-	// cascade deletion from the root still discovers them through the
-	// dependency graph without introducing artificial blockers.
+	// they stay reachable from the root in the dependency graph without
+	// introducing artificial blockers (bd delete --cascade follows only
+	// parent-child edges since beads 1.4.0).
 	if opts.RootID != "" {
 		for _, node := range plan.Nodes {
 			if graphApplyPlanHasEdgeFromKeyToTarget(plan.Edges, node.Key, "", opts.RootID) {
