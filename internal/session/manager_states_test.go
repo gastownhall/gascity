@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"strings"
 	"testing"
@@ -527,5 +528,168 @@ func TestCanonicalLifecycleState(t *testing.T) {
 				t.Errorf("canonicalLifecycleState(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+// suspendLivenessProvider keeps the bool cache empty while independently
+// answering the existing error-bearing observer and recording cleanup order.
+type suspendLivenessProvider struct {
+	*runtime.Fake
+	liveness runtime.Liveness
+	err      error
+	calls    []string
+}
+
+func (p *suspendLivenessProvider) ObserveLivenessWithError(string, []string) (runtime.Liveness, error) {
+	p.calls = append(p.calls, "observe")
+	return p.liveness, p.err
+}
+
+func (p *suspendLivenessProvider) Stop(name string) error {
+	p.calls = append(p.calls, "stop")
+	return p.Fake.Stop(name)
+}
+
+func runSuspendObservation(t *testing.T, sp runtime.Provider, kind ActorKind, soft bool) (beads.Bead, beads.Bead, error) {
+	t.Helper()
+	store := beads.NewMemStore()
+	before := wakeRow(t, store)
+	const woke = "2026-12-17T12:00:00Z"
+	if err := store.SetMetadata(before.ID, "last_woke_at", woke); err != nil {
+		t.Fatal(err)
+	}
+	before.Metadata["last_woke_at"] = woke
+	m := newTestManager(t, store, sp)
+	err := m.Suspend(context.Background(), testActor(m, kind), before.ID, soft)
+	after, readErr := store.Get(before.ID)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	return before, after, err
+}
+
+func assertSuspendObservationRollback(t *testing.T, before, after beads.Bead) {
+	t.Helper()
+	want, got := map[string]string{}, map[string]string{}
+	for _, key := range []string{"state", "last_woke_at", "held_until", "sleep_intent", "suspended_at", "slept_at", "sleep_reason", "wake_request", "wake_requested_at"} {
+		want[key], got[key] = before.Metadata[key], after.Metadata[key]
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("failed suspend changed lifecycle/hold/wake fields: got %v, want %v", got, want)
+	}
+}
+
+func suspendObservationErrors() []struct {
+	name string
+	err  error
+} {
+	return []struct {
+		name string
+		err  error
+	}{
+		{"unavailable", fmt.Errorf("liveness read: %w", runtime.ErrRuntimeUnavailable)},
+		{"session not found", fmt.Errorf("liveness read: %w", runtime.ErrSessionNotFound)},
+		{"other error", errors.New("liveness read failed")},
+		{"deadline", context.DeadlineExceeded},
+	}
+}
+
+// TestSuspendRuntimeObservation_UnknownStopFailureIsNotSwallowed requires an
+// unanswered observation to preserve the Stop failure and its rollback.
+func TestSuspendRuntimeObservation_UnknownStopFailureIsNotSwallowed(t *testing.T) {
+	for _, in := range suspendIntents {
+		for _, observation := range suspendObservationErrors() {
+			t.Run(in.name+"/"+observation.name, func(t *testing.T) {
+				stopErr := errors.New("runtime refused cleanup")
+				fake := runtime.NewFake()
+				fake.StopErrors["s-wake"] = stopErr
+				sp := &suspendLivenessProvider{Fake: fake, err: observation.err}
+				before, after, err := runSuspendObservation(t, sp, in.kind, in.soft)
+				if err == nil || !strings.Contains(err.Error(), "stopping runtime session") {
+					t.Errorf("Suspend = %v, want stopping runtime session error on unknown liveness", err)
+				}
+				if !errors.Is(err, stopErr) {
+					t.Errorf("Suspend = %v, want wrapped Stop failure %v", err, stopErr)
+				}
+				assertSuspendObservationRollback(t, before, after)
+			})
+		}
+	}
+}
+
+// TestSuspendRuntimeObservation_ObserverRunningStopFailureSurfaces exercises a
+// typed running reading that contradicts the provider's false bool cache.
+func TestSuspendRuntimeObservation_ObserverRunningStopFailureSurfaces(t *testing.T) {
+	for _, in := range suspendIntents {
+		t.Run(in.name, func(t *testing.T) {
+			stopErr := errors.New("runtime refused cleanup")
+			fake := runtime.NewFake()
+			fake.StopErrors["s-wake"] = stopErr
+			sp := &suspendLivenessProvider{Fake: fake, liveness: runtime.Liveness{Running: true, Alive: true}}
+			before, after, err := runSuspendObservation(t, sp, in.kind, in.soft)
+			if err == nil || !strings.Contains(err.Error(), "stopping runtime session") {
+				t.Errorf("Suspend = %v, want stopping runtime session error for typed running", err)
+			}
+			if !errors.Is(err, stopErr) {
+				t.Errorf("Suspend = %v, want wrapped Stop failure %v", err, stopErr)
+			}
+			assertSuspendObservationRollback(t, before, after)
+		})
+	}
+}
+
+// TestSuspendRuntimeObservation_UnknownStopSuccessStillSuspends keeps cleanup
+// available when observation failed but the Stop itself succeeds.
+func TestSuspendRuntimeObservation_UnknownStopSuccessStillSuspends(t *testing.T) {
+	for _, in := range suspendIntents {
+		for _, observation := range suspendObservationErrors() {
+			t.Run(in.name+"/"+observation.name, func(t *testing.T) {
+				sp := &suspendLivenessProvider{Fake: runtime.NewFake(), err: observation.err}
+				_, after, err := runSuspendObservation(t, sp, in.kind, in.soft)
+				if err != nil {
+					t.Fatalf("Suspend after successful Stop = %v, want nil", err)
+				}
+				if after.Metadata["state"] != string(StateSuspended) || after.Metadata["last_woke_at"] != "" {
+					t.Errorf("state=%q last_woke_at=%q, want suspended with cleared wake stamp", after.Metadata["state"], after.Metadata["last_woke_at"])
+				}
+				if got := sp.CountCalls("Stop", "s-wake"); got != 1 {
+					t.Errorf("Stop calls = %d, want 1", got)
+				}
+			})
+		}
+	}
+}
+
+// TestSuspendRuntimeObservation_ObserverAbsentStopFailureSuppressed retains
+// best-effort cleanup when an answered typed reading confirms absence.
+func TestSuspendRuntimeObservation_ObserverAbsentStopFailureSuppressed(t *testing.T) {
+	for _, in := range suspendIntents {
+		t.Run(in.name, func(t *testing.T) {
+			fake := runtime.NewFake()
+			fake.StopErrors["s-wake"] = errors.New("cleanup unavailable")
+			sp := &suspendLivenessProvider{Fake: fake}
+			_, after, err := runSuspendObservation(t, sp, in.kind, in.soft)
+			if err != nil {
+				t.Fatalf("Suspend of confirmed absent runtime = %v, want nil", err)
+			}
+			if after.Metadata["state"] != string(StateSuspended) || after.Metadata["last_woke_at"] != "" {
+				t.Errorf("state=%q last_woke_at=%q, want suspended with cleared wake stamp", after.Metadata["state"], after.Metadata["last_woke_at"])
+			}
+			if got := sp.CountCalls("Stop", "s-wake"); got != 1 {
+				t.Errorf("Stop calls = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// TestSuspendRuntimeObservation_LivenessIsObservedBeforeStop pins the ordering
+// of the reading used to decide whether a cleanup failure may be suppressed.
+func TestSuspendRuntimeObservation_LivenessIsObservedBeforeStop(t *testing.T) {
+	sp := &suspendLivenessProvider{Fake: runtime.NewFake()}
+	if _, _, err := runSuspendObservation(t, sp, ActorOperator, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(sp.calls, ","); got != "observe,stop" {
+		t.Errorf("suspend runtime calls = %q, want observe,stop", got)
 	}
 }
