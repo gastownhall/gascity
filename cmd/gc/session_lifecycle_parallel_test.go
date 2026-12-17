@@ -3441,14 +3441,14 @@ func TestDependencySessionStartInFlightIgnoresClosedMetadataMatches(t *testing.T
 		t.Fatalf("close session bead: %v", err)
 	}
 
-	if dependencySessionStartInFlight(store, "db", &config.City{}, clock.Real{}) {
+	if dependencySessionStartInFlight(store, "db", &config.City{}, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard)) {
 		t.Fatal("closed failed-create bead should not count as an in-flight dependency start")
 	}
 }
 
 func TestDependencySessionStartInFlightFailsClosedOnSessionListError(t *testing.T) {
 	store := &listErrorStore{Store: beads.NewMemStore()}
-	if !dependencySessionStartInFlight(store, "db", &config.City{}, clock.Real{}) {
+	if !dependencySessionStartInFlight(store, "db", &config.City{}, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard)) {
 		t.Fatal("session list errors should block dependent starts until the store recovers")
 	}
 }
@@ -7025,7 +7025,7 @@ func TestCandidateWaveOrder_FallsBackToSerialOnCycle(t *testing.T) {
 		},
 	}
 
-	waves, ok := candidateWaveOrder(candidates, cfg, map[string]TemplateParams{}, runtime.NewFake(), "city", nil, clock.Real{})
+	waves, ok := candidateWaveOrder(candidates, cfg, map[string]TemplateParams{}, runtime.NewFake(), "city", nil, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 	if ok {
 		t.Fatal("expected serial fallback for cycle")
 	}
@@ -7091,7 +7091,7 @@ func TestCandidateWaveOrder_UsesLegacyAgentLabelTemplate(t *testing.T) {
 		},
 	}
 
-	waves, ok := candidateWaveOrder(candidates, cfg, map[string]TemplateParams{}, runtime.NewFake(), "city", store, clock.Real{})
+	waves, ok := candidateWaveOrder(candidates, cfg, map[string]TemplateParams{}, runtime.NewFake(), "city", store, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 	if !ok {
 		t.Fatal("unexpected serial fallback")
 	}
