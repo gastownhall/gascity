@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/featureflags"
 	"github.com/gastownhall/gascity/internal/rollout"
@@ -113,6 +114,13 @@ type Server struct {
 	responseCacheMu      sync.Mutex
 	responseCacheEntries map[string]responseCacheEntry
 
+	// responseCacheClock is the clock the response cache runs on (see
+	// responseCacheNow). Nil runs it on the wall clock. Tests set a
+	// clock.Fake so reads they mean to land in one time bucket cannot
+	// straddle a boundary of the wall clock, and a stalled test cannot age an
+	// entry out.
+	responseCacheClock clock.Clock
+
 	// responseCacheCfg and responseCacheCfgGen (guarded by responseCacheMu)
 	// track the config snapshot config-derived cache entries were built
 	// from. See configGeneration in response_cache.go.
@@ -125,12 +133,20 @@ type Server struct {
 	// beginResponseRefresh / endResponseRefresh in response_cache.go.
 	responseRefreshing map[string]bool
 
+	// statusBuilds holds each /status view's running and queued build by
+	// response-cache key, guarded by responseCacheMu: the builds a
+	// stale-while-revalidate serve starts and ?fresh=true reads wait on. See
+	// statusBuildSlot in handler_status.go.
+	statusBuilds map[string]*statusBuildSlot
+
 	// storeHealth caches the on-disk size walk and maintenance-log read
 	// for /v0/status's StoreHealth block. Refreshed on expiry; missing
 	// store directories produce a zero-value entry so repeated requests
-	// don't re-walk a fresh city between maintenance runs.
+	// don't re-walk a fresh city between maintenance runs. storeHealthErr
+	// holds only a memoized retained-row list overrun (cachedStoreHealth).
 	storeHealthMu       sync.Mutex
 	storeHealthEntry    *StatusStoreHealth
+	storeHealthErr      error
 	storeHealthExpires  time.Time
 	storeHealthComputer func(ctx context.Context) (*StatusStoreHealth, error)
 	storeHealthFlight   singleflight.Group
