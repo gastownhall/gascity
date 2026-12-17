@@ -22,16 +22,26 @@ import (
 // the middle of an hour, so no read in a test can cross an hour bucket.
 var cacheTestNow = time.Date(2026, 7, 8, 12, 30, 0, 0, time.UTC)
 
-// fakeResponseCacheClock gives srv a response-cache clock that stands at
-// cacheTestNow until the test advances it.
-func fakeResponseCacheClock(_ *Server) *clock.Fake {
-	return &clock.Fake{Time: cacheTestNow}
+// fakeResponseCacheClock installs on srv a response-cache clock that stands at
+// cacheTestNow until the test advances it, and returns it. The cache then
+// ignores the wall clock, so a test that runs across an hour boundary still
+// reads every body in one bucket. A frozen clock also gives a saved body an
+// age of zero, which a TTL floor of zero still serves, so a test that pins a
+// floor to zero advances the clock before each read that must miss, and before
+// any read that must build a body saved later than the last one.
+func fakeResponseCacheClock(srv *Server) *clock.Fake {
+	clk := &clock.Fake{Time: cacheTestNow}
+	srv.responseCacheClock = clk
+	return clk
 }
 
 // pinStatusBucket lands every /status read of one test in a single time
 // bucket, keeps saved entries from expiring and turns the TTL floor off, so
 // any read that uses the response cache is a bucket hit on the entry the test
-// primed, even after the test stalls past responseCacheTTL's 2s.
+// primed, even after the test stalls past responseCacheTTL's 2s. It also
+// installs a frozen response-cache clock on srv (fakeResponseCacheClock) and
+// returns it: call it right after New, before the first read, and advance the
+// clock where a read must miss.
 func pinStatusBucket(t *testing.T, srv *Server) *clock.Fake {
 	t.Helper()
 	oldTTL, oldFloor, oldEntryTTL := timeBucketResponseCacheTTL, statusResponseTTLFloor, responseCacheTTL
