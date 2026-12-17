@@ -6,7 +6,7 @@ version = 1
 [[count]]
 path = ".github/workflows/ci.yml"
 resource = "test_target"
-calls = 7
+calls = 8
 
 [[count]]
 path = ".github/workflows/fork-verify.yml"
@@ -501,7 +501,7 @@ calls = 2
 [[count]]
 path = "cmd/gc/cmd_rig_test.go"
 resource = "http_test_server"
-calls = 6
+calls = 7
 
 [[count]]
 path = "cmd/gc/cmd_rig_test.go"
@@ -1489,6 +1489,11 @@ resource = "http_test_server"
 calls = 3
 
 [[count]]
+path = "cmd/gc/supervisor_systemd_delegate_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
 path = "cmd/gc/supervisor_tmux_sockets_test.go"
 resource = "net_listen"
 calls = 1
@@ -1784,7 +1789,7 @@ tagged = true
 [[count]]
 path = "examples/gastown/maintenance_scripts_test.go"
 resource = "subprocess"
-calls = 91
+calls = 92
 
 [[count]]
 path = "examples/gastown/tmux_theme_script_test.go"
@@ -1805,6 +1810,11 @@ calls = 1
 [[count]]
 path = "internal/api/branch_resolver_test.go"
 resource = "subprocess"
+calls = 1
+
+[[count]]
+path = "internal/api/city_starting_test.go"
+resource = "http_test_server"
 calls = 1
 
 [[count]]
@@ -2718,6 +2728,16 @@ calls = 2
 tagged = true
 
 [[count]]
+path = "internal/runtime/herdr/shellbootstrap_other_test.go"
+resource = "net_listen"
+calls = 1
+
+[[count]]
+path = "internal/runtime/herdr/shellbootstrap_other_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
 path = "internal/runtime/herdr/staleserver_test.go"
 resource = "net_listen"
 calls = 2
@@ -2746,6 +2766,12 @@ medium = 1
 
 [[count]]
 path = "internal/runtime/k8s/pod_prompt_test.go"
+resource = "subprocess"
+calls = 1
+medium = 1
+
+[[count]]
+path = "internal/runtime/k8s/pod_trust_test.go"
 resource = "subprocess"
 calls = 1
 medium = 1
@@ -3614,7 +3640,7 @@ tagged = true
 [[count]]
 path = "test/acceptance/tier_b/split_storage_migrated_formula_test.go"
 resource = "subprocess"
-calls = 7
+calls = 8
 tagged = true
 
 [[count]]

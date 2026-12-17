@@ -1000,10 +1000,14 @@ func finalizeDrainAckStoppedSession(
 			recordStopped(true)
 			// Pool worktrees are transient by design — reclaim disk when the
 			// session bead is retired, same as the stranded-repair and
-			// pool-freeable close paths below. Skipped under safety gates
+			// pool-freeable close paths below. Only unnamed pool seats: a named
+			// or non-pool session's worker_dir is a persistent agent home the
+			// git safety gates alone would not keep. Skipped under safety gates
 			// (uncommitted, unpushed) and overridable via
 			// cfg.Daemon.AutoPruneWorkerDir (gascity#8093).
-			pruneAgentHomeWorktreeIfSafeInfo(info, cityPath, cfg, stderr)
+			if isPoolManagedSessionInfo(info) && !isNamedSessionInfo(info) {
+				pruneAgentHomeWorktreeIfSafeInfo(info, cityPath, cfg, stderr)
+			}
 			// write-returns-Info (Step 6d): the caller's snapshot fold is ApplyPatch(the
 			// ClosePatch) + MarkClosed (closed:true). The raw session.Status="closed"
 			// mirror is deleted — the caller's MarkClosed fold is the sole same-tick
@@ -4951,7 +4955,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					"should_wake": shouldWake,
 				})
 			}
-			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, stderr); fold != nil {
+			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, stderr); fold != nil {
 				tick.apply(target.info.ID, fold)
 			}
 			// Capture-at-append: the recordCurrentBeadIDOnWake fold above lands on
@@ -5040,7 +5044,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					if freshAnchorCycleSkippable(terminal, anchorAssignee, anchorErr, sessionAssignmentIdentifiersForConfigInfo(info, cfg)) {
 						continue
 					}
-					if ran, fold := cycleAliveSessionForFreshReassign(cityPath, rec, infoByID[target.info.ID], target.tp, sp, store, cfg, cb, name, decision.AssignedWorkBeadID, clk.Now(), stdout, stderr, trace); ran {
+					if ran, fold := cycleAliveSessionForFreshReassign(cityPath, rec, infoByID[target.info.ID], target.tp, sp, store, cfg, cb, name, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, clk.Now(), stdout, stderr, trace); ran {
 						if fold != nil {
 							tick.apply(target.info.ID, fold)
 						}
@@ -5063,7 +5067,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// stale sibling bead instead of the session's actual current
 			// assignment (Finding 4/#3835 review). Idempotent —
 			// recordCurrentBeadIDOnWake no-ops when the bead ID is unchanged.
-			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, stderr); fold != nil {
+			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, stderr); fold != nil {
 				tick.apply(target.info.ID, fold)
 			}
 			beganIdleRespawn, idleRespawnFold, observationErr := beginIdleRespawnDrainIfIdle(info, eval, dt, sp, sessFront, clk)
@@ -7279,7 +7283,8 @@ func launchIdleProbes(
 		}
 		go func(beadID, sessionName string, probe *idleProbeState) {
 			idle := runtime.ShadowIdleProof(ctx, sp, sessionName, func(ctx context.Context) bool {
-				return wp.WaitForIdle(ctx, sessionName, idleSleepProbeTimeoutFor(sp, sessionName)) == nil
+				return wp.WaitForIdle(ctx, sessionName, idleSleepProbeTimeoutFor(sp, sessionName)) == nil &&
+					!idleProofHeldByBackgroundWork(sp, sessionName)
 			})
 			dt.finishIdleProbe(beadID, probe, idle, clk.Now().UTC())
 		}(target.info.ID, name, probe)
