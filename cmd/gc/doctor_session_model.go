@@ -25,6 +25,11 @@ func (c *sessionModelDoctorCheck) CanFix() bool { return false }
 
 func (c *sessionModelDoctorCheck) Fix(_ *doctor.CheckContext) error { return nil }
 
+// Run inspects work ownership separately from message beads: mail assignees
+// are delivery recipients and may name historical sessions, so message beads
+// are skipped. A known session alias or alias history is resolved before an
+// owner token is treated as a missing bead ID, and a load failure from either
+// coordination-class store is reported rather than ignored.
 func (c *sessionModelDoctorCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 	r := &doctor.CheckResult{Name: c.Name(), Status: doctor.StatusOK, Message: "session ownership is consistent"}
 	if c == nil || c.newStore == nil {

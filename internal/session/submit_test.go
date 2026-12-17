@@ -2730,3 +2730,89 @@ func TestEnsureSessionSubmitPollerRefusesOnUnidentifiablePID(t *testing.T) {
 		t.Fatalf("pidfile = %q, want original %q left in place", data, original)
 	}
 }
+
+// keylessExitFake's runtime exits during the boundary wait; unread fails a fresh liveness read of it stopped.
+type keylessExitFake struct {
+	*runtime.Fake
+	unread bool
+}
+
+func (p keylessExitFake) WaitForInterruptBoundary(_ context.Context, name string, _ time.Time, _ time.Duration) error {
+	return errors.Join(p.Stop(name), runtime.ErrSessionNotFound)
+}
+
+func (p keylessExitFake) ObserveLivenessSince(name string, processNames []string, _ time.Time) (runtime.Liveness, error) {
+	if p.unread && !p.IsRunning(name) {
+		return runtime.Liveness{}, runtime.ErrRuntimeUnavailable
+	}
+	return runtime.ObserveLivenessWithError(p.Fake, name, processNames)
+}
+
+// TestSubmitInterruptNowKeepsRunningKeylessPoolWorker pins interrupt_now on a pool worker with no stored
+// session key (#9608): an idle or boundary timeout leaves it running unless a fresh read shows it gone.
+// Keyed workers restart; the other rows deliver as before.
+func TestSubmitInterruptNowKeepsRunningKeylessPoolWorker(t *testing.T) {
+	const msg = "apply this correction"
+	for _, tt := range []struct {
+		name, provider, key                   string
+		idleErr, boundaryErr                  error
+		stopped, pendingRestart, exit, unread bool
+		want                                  string
+	}{
+		{name: "running", provider: "codex-workers", want: `stops=0 starts=[] deliveries=1 queued=false refused=false running=true`},
+		{name: "idle_timeout", provider: "codex", idleErr: context.DeadlineExceeded, want: `stops=0 starts=[] deliveries=0 queued=false refused=true running=true`},
+		{name: "boundary_timeout", provider: "codex-workers", boundaryErr: context.DeadlineExceeded, want: `stops=0 starts=[] deliveries=0 queued=false refused=true running=true`},
+		{name: "idle_timeout_keyed", provider: "codex", key: "k1", idleErr: context.DeadlineExceeded, want: `stops=1 starts=["codex resume k1"] deliveries=0 queued=false refused=false running=true`},
+		{name: "boundary_timeout_keyed", provider: "codex-workers", key: "k1", boundaryErr: context.DeadlineExceeded, want: `stops=1 starts=["codex resume k1"] deliveries=1 queued=false refused=false running=true`},
+		{name: "boundary_exit", provider: "codex-workers", exit: true, want: `stops=2 starts=["codex"] deliveries=1 queued=false refused=false running=true`},
+		{name: "boundary_exit_unread", provider: "codex-workers", exit: true, unread: true, want: `stops=1 starts=[] deliveries=0 queued=false refused=true running=false`},
+		{name: "missing_runtime", provider: "codex-workers", stopped: true, want: `stops=0 starts=["codex"] deliveries=1 queued=false refused=false running=true`},
+		{name: "pending_restart", provider: "codex-workers", pendingRestart: true, want: `stops=0 starts=[] deliveries=1 queued=false refused=false running=true`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store, sp := beads.NewMemStore(), runtime.NewFake()
+			mgr := newTestManager(t, store, sp)
+			info, err := mgr.CreateSession(context.Background(), CreateOptions{
+				Template: "worker", Command: "codex", WorkDir: t.TempDir(), Provider: tt.provider, Resume: ProviderResume{ResumeFlag: "resume", ResumeStyle: "subcommand"},
+				ExtraMeta: map[string]string{"session_origin": "manual", "pool_managed": "true", "builtin_ancestor": "codex"},
+			})
+			if err == nil && tt.key != "" {
+				err = mgr.PersistSessionKey(info.ID, tt.key)
+				info.SessionKey = tt.key
+			}
+			if err == nil && tt.stopped {
+				err = sp.Stop(info.SessionName)
+			}
+			if err == nil && tt.pendingRestart {
+				err = store.SetMetadata(info.ID, "restart_requested", "true")
+			}
+			if err != nil {
+				t.Fatalf("setup: %v", err)
+			}
+			if tt.idleErr != nil {
+				sp.WaitForIdleErrors[info.SessionName] = tt.idleErr
+			}
+			sp.InterruptBoundaryErrors[info.SessionName] = tt.boundaryErr
+			if tt.exit {
+				mgr.sp = keylessExitFake{sp, tt.unread}
+			}
+			sp.Calls = nil
+			outcome, err := mgr.Submit(context.Background(), testActor(mgr, ActorOperator), info.ID, msg, BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir}, SubmitIntentInterruptNow)
+			stops, deliveries, starts := 0, 0, []string{}
+			for _, c := range sp.Calls {
+				switch {
+				case c.Method == "Stop":
+					stops++
+				case c.Method == "Start":
+					starts = append(starts, c.Config.Command)
+				case (c.Method == "Nudge" || c.Method == "NudgeNow") && c.Message == msg:
+					deliveries++
+				}
+			}
+			got := fmt.Sprintf("stops=%d starts=%q deliveries=%d queued=%t refused=%t running=%t", stops, starts, deliveries, outcome.Queued, errors.Is(err, ErrInterruptOutcomeUnknown), sp.IsRunning(info.SessionName))
+			if got != tt.want {
+				t.Errorf("got  %s (err %v)\nwant %s", got, err, tt.want)
+			}
+		})
+	}
+}
