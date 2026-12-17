@@ -53,7 +53,9 @@ func startWorkspaceServiceSentinel(t *testing.T, gcHome, cityPath, serviceName s
 		}
 		select {
 		case <-waitCh:
-		case <-time.After(time.Second):
+		case <-time.After(hangBudget):
+			// Best-effort: log and let cleanup continue rather than fail the
+			// test; awaitClose would fail here instead of just logging.
 			t.Logf("workspace-service sentinel pgid %d did not exit before cleanup timeout", pgid)
 		}
 	})
@@ -125,7 +127,9 @@ func TestInstallSupervisorSystemdWarmRefreshStopsWorkspaceServicesBeforeStart(t 
 		}
 		select {
 		case <-waitCh:
-		case <-time.After(time.Second):
+		case <-time.After(hangBudget):
+			// Best-effort: log and let cleanup continue rather than fail the
+			// test; awaitClose would fail here instead of just logging.
 			t.Logf("workspace-service sentinel pgid %d did not exit before cleanup timeout", pgid)
 		}
 	})
