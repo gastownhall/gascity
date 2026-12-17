@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/test/processfloor"
 )
 
 func TestFirstRootCommandMatchesPersistentScopeGrammar(t *testing.T) {
@@ -88,6 +90,8 @@ func TestRootCommandOptionsSkipPackDiscoveryForBuiltinCommands(t *testing.T) {
 		{name: "scoped mail", args: []string{"--city", "/tmp/city", "mail", "check", "--inject"}, skip: true},
 		{name: "session start prime hook", args: []string{"prime", "--hook", "--hook-format", "codex"}, skip: true},
 		{name: "scoped prime", args: []string{"--city", "/tmp/city", "prime", "worker"}, skip: true},
+		{name: "work query ready read", args: []string{"ready", "--assignee=x", "--json", "--limit=1"}, skip: true},
+		{name: "scoped ready", args: []string{"--city", "/tmp/city", "ready", "--status", "in_progress"}, skip: true},
 		{name: "ordinary", args: []string{"status"}},
 		{name: "metrics is city value", args: []string{"--city", "metrics", "status"}},
 		{name: "bd is city value", args: []string{"--city", "bd", "status"}},
@@ -100,6 +104,7 @@ func TestRootCommandOptionsSkipPackDiscoveryForBuiltinCommands(t *testing.T) {
 		{name: "bd after unknown flag", args: []string{"--unknown", "bd"}},
 		{name: "mail after unknown flag", args: []string{"--unknown", "mail"}},
 		{name: "prime is rig value", args: []string{"--rig=x", "--rig", "prime", "status"}},
+		{name: "ready is city value", args: []string{"--city", "ready", "status"}},
 	}
 
 	for _, test := range tests {
@@ -116,6 +121,33 @@ func TestRootCommandOptionsSkipPackDiscoveryForBuiltinCommands(t *testing.T) {
 				t.Fatalf("root options args = %q, want %q", options.invocationArgs, test.args)
 			}
 		})
+	}
+}
+
+// TestAcceptanceProcessFloorTakesGCBDsDiscoveryBranch pins the process floor
+// the native-lane acceptance budget subtracts (test/processfloor.Args, used by
+// test/acceptance/beads_proxied_default_test.go's bd-list-gc-side-budget) to
+// the startup path of the command it is subtracted from.
+//
+// The row reads `gc bd list --json`'s marginal cost as its gc side minus a
+// floor: one gc process that starts and does nothing else. Eager pack-command
+// discovery loads the city config and the pack tree before the command runs,
+// and `gc bd` skips it (rootCommandSkipsPackDiscovery). A floor that does not
+// skip it carries city-config loading the gc side never does, and on a loaded
+// box that work alone puts the floor more than the whole budget above the gc
+// side (gate tracker ga-97b2v9wd).
+func TestAcceptanceProcessFloorTakesGCBDsDiscoveryBranch(t *testing.T) {
+	t.Parallel()
+
+	floorArgs := processfloor.Args()
+	measuredArgs := []string{"bd", "list", "--json"}
+	floor := rootCommandOptionsForArgs(floorArgs)
+	measured := rootCommandOptionsForArgs(measuredArgs)
+	if floor.discoverPackCommands != measured.discoverPackCommands ||
+		floor.eagerPackCommandDiscovery != measured.eagerPackCommandDiscovery {
+		t.Fatalf("the acceptance process floor gc %q runs pack discovery=%t (eager=%t), but the gc side it is subtracted from, gc %q, runs discovery=%t (eager=%t): the floor must take the measured command's discovery branch, or it measures city-config loading the gc side never does",
+			floorArgs, floor.discoverPackCommands, floor.eagerPackCommandDiscovery,
+			measuredArgs, measured.discoverPackCommands, measured.eagerPackCommandDiscovery)
 	}
 }
 

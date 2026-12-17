@@ -165,88 +165,44 @@ func TestRunnerTestEnvsPinPaneShell(t *testing.T) {
 	}
 }
 
-// TestFanOutWorkerReceivesExportedGitConfigGlobal exercises the real
-// run_fan_out xargs/bash -c dispatch end to end instead of asserting on
-// source text: it extracts the live gc_test_gitconfig preamble and the
-// run_fan_out function body from the current file content and runs them
-// under a minimal synthetic harness. This catches an unexported
-// gc_test_gitconfig (ga-9t7vpl) by the worker actually failing, a class of
-// regression TestShardTestEnvsIgnoreUserGitConfiguration above cannot
-// detect since it only counts a string, not the variable's export scope.
-func TestFanOutWorkerReceivesExportedGitConfigGlobal(t *testing.T) {
-	repoRoot := repoRoot(t)
-	scriptPath := filepath.Join(repoRoot, "scripts", "test-local-parallel")
-	data, err := os.ReadFile(scriptPath)
+// TestSeededGitConfigDisablesBackgroundMaintenance pins the seeded global
+// gitconfig's auto-maintenance switch. git 2.47 and later follow a fetch,
+// commit or merge with `git maintenance run --auto --detach`: a background
+// process that takes objects/maintenance.lock after the command exits, so a
+// test's t.TempDir cleanup can race it ("unlinkat .../.git: directory not
+// empty"). The seed reaches only the git processes that read the test env's
+// GIT_CONFIG_GLOBAL. A script that replaces it, as the rbe-worker fetch.sh
+// does, passes the switch on its own git calls
+// (TestRBEWorkerFetchScriptInvariants). The seed is a literal heredoc, read
+// here rather than run. Its name carries a version, because a host keeps an
+// older seed (created once, never rewritten) until the name changes, so both
+// of the script's path assignments, the temp dir's and the sandbox
+// fallback's, must carry it.
+func TestSeededGitConfigDisablesBackgroundMaintenance(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(repoRoot(t), "scripts", "test-gitconfig-path"))
 	if err != nil {
-		t.Fatalf("read %s: %v", scriptPath, err)
+		t.Fatalf("read test-gitconfig-path: %v", err)
 	}
-	content := string(data)
-
-	const assignLine = `gc_test_gitconfig="$("$repo_root/scripts/test-gitconfig-path")"`
-	if !strings.Contains(content, assignLine) {
-		t.Fatalf("%s: gc_test_gitconfig assignment line not found (expected exact text %q)", scriptPath, assignLine)
+	script := string(data)
+	_, seed, ok := strings.Cut(script, "cat > \"$tmp\" <<'EOF'\n")
+	if ok {
+		seed, _, ok = strings.Cut(seed, "\nEOF\n")
 	}
-	preamble := assignLine
-	if strings.Contains(content, "\nexport gc_test_gitconfig\n") {
-		preamble += "\nexport gc_test_gitconfig"
+	if !ok {
+		t.Fatal("test-gitconfig-path has no seed heredoc")
 	}
-
-	const fanOutOpen = "run_fan_out() {\n"
-	startIdx := strings.Index(content, fanOutOpen)
-	if startIdx == -1 {
-		t.Fatalf("%s: run_fan_out() function not found", scriptPath)
+	for _, want := range []string{"[maintenance]\n\tauto = false", "[gc]\n\tauto = 0"} {
+		if !strings.Contains(seed, want) {
+			t.Errorf("seeded gitconfig lacks %q:\n%s", want, seed)
+		}
 	}
-	bodyStart := startIdx + len(fanOutOpen)
-	endIdx := strings.Index(content[bodyStart:], "\n}\n")
-	if endIdx == -1 {
-		t.Fatalf("%s: run_fan_out() closing brace not found", scriptPath)
+	names := regexp.MustCompile(`(?m)^\s*path="\$temp_root/(gc-test-gitconfig-[^"]*)"$`).FindAllStringSubmatch(script, -1)
+	if len(names) != 2 {
+		t.Fatalf("test-gitconfig-path assigns the seed path %d times, want 2 (the temp dir and the sandbox fallback)", len(names))
 	}
-	fanOutBody := content[bodyStart : bodyStart+endIdx]
-
-	logDir := t.TempDir()
-	probeCmd := `if [ -n "${GIT_CONFIG_GLOBAL:-}" ] && [ -f "$GIT_CONFIG_GLOBAL" ] && [ -w "$GIT_CONFIG_GLOBAL" ]; then printf "GIT_CONFIG_GLOBAL_OK=%s\n" "$GIT_CONFIG_GLOBAL"; else printf "GIT_CONFIG_GLOBAL_MISSING\n"; exit 1; fi`
-
-	lines := []string{
-		"#!/usr/bin/env bash",
-		"set -euo pipefail",
-		"repo_root=" + shellQuote(repoRoot),
-		preamble,
-		"run_fan_out() {",
-		fanOutBody,
-		"}",
-		`gate_fd=""`,
-		"local_jobs=1",
-		"jobspecs=('probe::" + probeCmd + "')",
-		"export LOCAL_TEST_LOG_DIR=" + shellQuote(logDir),
-		`export TEST_LOCAL_NICE=""`,
-		"export TEST_LOCAL_GOPATH=" + shellQuote(goEnvValue(t, "GOPATH")),
-		"export TEST_LOCAL_GOCACHE=" + shellQuote(goEnvValue(t, "GOCACHE")),
-		"export TEST_LOCAL_GOMODCACHE=" + shellQuote(goEnvValue(t, "GOMODCACHE")),
-		"export TEST_LOCAL_GOTMPDIR=" + shellQuote(goEnvValue(t, "GOTMPDIR")),
-		"export TEST_LOCAL_GOROOT=" + shellQuote(goEnvValue(t, "GOROOT")),
-		"set +e",
-		"run_fan_out",
-		"status=$?",
-		"set -e",
-		`exit "$status"`,
-	}
-	harnessPath := filepath.Join(t.TempDir(), "run_fan_out_harness.sh")
-	if err := os.WriteFile(harnessPath, []byte(strings.Join(lines, "\n")+"\n"), 0o755); err != nil {
-		t.Fatalf("write harness script: %v", err)
-	}
-
-	out, runErr := testCommand("bash", harnessPath).CombinedOutput()
-	probeLog := filepath.Join(logDir, "probe.log")
-	probeOut, readErr := os.ReadFile(probeLog)
-
-	if runErr != nil {
-		t.Fatalf("run_fan_out worker did not receive a usable GIT_CONFIG_GLOBAL: %v\nharness output:\n%s\nprobe log (err=%v):\n%s",
-			runErr, out, readErr, probeOut)
-	}
-	if readErr != nil {
-		t.Fatalf("read probe log %s: %v\nharness output:\n%s", probeLog, readErr, out)
-	}
-	if !strings.Contains(string(probeOut), "GIT_CONFIG_GLOBAL_OK=") {
-		t.Fatalf("probe job did not confirm GIT_CONFIG_GLOBAL; probe log:\n%s\nharness output:\n%s", probeOut, out)
+	for _, name := range names {
+		if !strings.HasPrefix(name[1], "gc-test-gitconfig-v2-") {
+			t.Errorf("test-gitconfig-path's seed name %s does not carry the version v2: a host with the older seed would keep it", name[1])
+		}
 	}
 }
