@@ -115,6 +115,7 @@ go_test(
         "provider_live_other_test.go",
         "provider_live_test.go",
         "provider_live_windows_test.go",
+        "raw_attribution_test.go",
         "rawlaunch_other_test.go",
         "rawlaunch_windows_test.go",
         "redaction_test.go",
