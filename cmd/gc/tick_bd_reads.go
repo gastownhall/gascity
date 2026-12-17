@@ -10,6 +10,11 @@ import (
 // to the same stores, rather than attributing process-wide deltas to one city.
 // The caller on each count identifies where those read attempts originated.
 // It observes the runner boundary, so native/cache hits cost zero bd reads.
+// Counts are bd runner read attempts in the tick's store interval, grouped by
+// directory, caller and operation; they are call counts, not subprocess leader
+// counts. Overlapping intervals may observe the same call, cache/native reads
+// and writes are excluded, and a tick skipped by the filesystem-pressure gate
+// records no phase summary.
 func (cr *CityRuntime) traceTickBDReads(trace *sessionReconcilerTraceCycle) func(bool) {
 	if trace == nil {
 		return func(bool) {}
