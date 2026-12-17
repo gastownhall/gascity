@@ -81,6 +81,7 @@ func TestRawStatusLifetimeLiveHerdr(t *testing.T) {
 		defer func() { _ = witness.Close() }()
 		herdrtest.ReportAgent(t, session, "canary-agent", "working", func() string { return first })
 		line, readErr := readStatusFrame(witness, witnessReader)
+		t.Logf("C-a witness frame: len=%d first512=%q readErr=%v", len(line), line[:min(len(line), 512)], readErr)
 		if err := checkStatusFrame(first, "working", line, readErr); err != nil {
 			t.Fatalf("pre-subscription working witness: %v", err)
 		}
@@ -89,6 +90,7 @@ func TestRawStatusLifetimeLiveHerdr(t *testing.T) {
 		defer func() { _ = subject.Close() }()
 		herdrtest.ReportAgent(t, session, "canary-agent", "idle", func() string { return first })
 		line, readErr = readStatusFrame(subject, subjectReader)
+		t.Logf("C-a subject frame: len=%d first512=%q readErr=%v", len(line), line[:min(len(line), 512)], readErr)
 		if err := checkStatusFrame(first, "idle", line, readErr); err != nil {
 			t.Fatalf("first subject frame after acknowledgement: %v", err)
 		}
