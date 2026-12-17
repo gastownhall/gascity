@@ -9,6 +9,8 @@
 #    cp contrib/k8s/pack.toml my-k8s-city/pack.toml
 #    cp -r contrib/k8s/agents my-k8s-city/agents
 #    gc init --from my-k8s-city --no-start <city-path>   # --no-start: start it later, per the mode below
+#    # Add --skip-provider-readiness to gc init when Claude Code is not installed
+#    # on this host: the agents run only in pods.
 #    gc doctor --fix --city <city-path>   # pins the builtin core and bd pack imports
 #
 # Two deployment modes:
