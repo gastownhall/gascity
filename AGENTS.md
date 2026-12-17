@@ -234,8 +234,9 @@ becoming more useful as models improve — it becomes LESS useful instead.
 - Comments describe current behavior; don't narrate removed functionality.
 - Every Go launch of a bd binary goes through `beads.GuardBdLaunch` right before
   the `exec.Command*` line and uses the env it returns; it is the recursion fuse
-  (`GC_BD_DEPTH`, bound `MaxBdDepth`), and `internal/testenv`'s launch-guard lint
-  fails an unguarded bd launch.
+  (`GC_BD_DEPTH`, bound `MaxBdDepth`). `internal/testenv`'s launch-guard lint fails
+  an unguarded launch that names bd, and any site in its `requiredBdLaunchSites`
+  (a bare `bin` or `name`): add a new such launch there.
 - **Tmux safety:** Never run bare `tmux kill-server` as cleanup. Never kill the
   default tmux server. If tmux cleanup is required, target only the known
   city/test socket explicitly with `tmux -L <socket> ...`, or prefer `gc stop`
