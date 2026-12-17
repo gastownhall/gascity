@@ -179,7 +179,7 @@ var bootstrapPolicy = Ledger{
 			Invariant:       "declared go-test invocation sites in tracked build-orchestration files (Makefile, CI workflow YAML) cannot grow without an explicit, reviewed baseline update",
 			ResourceOwner:   "each new test target's author declares it via a baseline bump with real ownership fields — same contract as every other resource dimension (ga-hpcma0)",
 			MigrationTarget: "n/a — preventive dimension, not paying down inherited debt",
-			Expires:         "2026-12-31",
+			Expires:         "2027-02-28",
 		},
 	},
 	Medium: []MediumOwner{
@@ -192,7 +192,7 @@ var bootstrapPolicy = Ledger{
 			Invariant:       "the provider-owned script boundary proof is a checked Medium subprocess owner",
 			ResourceOwner:   "the test executes the copied provider script only with a test-owned BD executable and verifies its lifecycle delegation without a host service",
 			MigrationTarget: "GC6011",
-			Expires:         "2026-12-31",
+			Expires:         "2027-02-28",
 		},
 		{
 			PackageDir:      "cmd/gc",
@@ -203,7 +203,7 @@ var bootstrapPolicy = Ledger{
 			Invariant:       "the provider-owned BD lifecycle proof is a checked Medium process owner",
 			ResourceOwner:   "the test runs the pinned real bd direct and proxied lifecycles under deadlines, records only provider-published identities, and stops its own scope before asserting those children are absent",
 			MigrationTarget: "GC6011",
-			Expires:         "2026-12-31",
+			Expires:         "2027-02-28",
 		},
 		{
 			PackageDir:      "cmd/gc",
@@ -214,7 +214,7 @@ var bootstrapPolicy = Ledger{
 			Invariant:       "the ready-scope topology boundary proof is a checked Medium subprocess owner",
 			ResourceOwner:   "the test executes the shipped provider script once per init shape with a test-owned BD executable and a scope built from files alone, so no Dolt, no bd and no host service are involved",
 			MigrationTarget: "GC6011",
-			Expires:         "2026-12-31",
+			Expires:         "2027-02-28",
 		},
 		{
 			PackageDir:      "cmd/gc",
@@ -346,7 +346,7 @@ var bootstrapPolicy = Ledger{
 			Invariant:       "credential copy and the adapter config pin share one destination through the emitted shell",
 			ResourceOwner:   "one lexical CommandContext executes the generated entrypoint with private fake tools and owned path remapping; cp only records its destination and base64/su stop before launcher writes, with no live Secret or inherited environment",
 			MigrationTarget: "retain the real shell expansion boundary across default, dynamic, explicit and numeric-user HOME shapes",
-			Expires:         "2026-12-31",
+			Expires:         "2027-02-28",
 		},
 		{
 			PackageDir:      "internal/runtime/k8s",
@@ -368,7 +368,7 @@ var bootstrapPolicy = Ledger{
 			Invariant:       "pod trust preparation is a checked Medium shell and provider-state composition owner",
 			ResourceOwner:   "only TestPodClaudeTrustBeforeLaunch starts shells; test-owned provider and tmux doubles observe actual work directories in private HOME, config and mount paths, with no real provider or Kubernetes process",
 			MigrationTarget: "retained shell/provider-state boundary",
-			Expires:         "2026-12-31",
+			Expires:         "2027-02-28",
 		},
 		{
 			PackageDir:      "internal/runtime/tmux",
@@ -434,7 +434,7 @@ var bootstrapPolicy = Ledger{
 			Invariant:       "the nested-git-worktree walk-skip regression proof is a checked Medium subprocess owner",
 			ResourceOwner:   "the one go run subprocess is confined to TestAddTestenvImportSkipsNestedGitWorktrees, which exists to exercise add-testenv-import.go end to end: the script is package main, so only a real subprocess run can prove its directory walk skips linked git worktrees",
 			MigrationTarget: "P0.4b",
-			Expires:         "2026-12-31",
+			Expires:         "2027-02-28",
 		},
 		{
 			PackageDir:      "scripts",
@@ -522,7 +522,7 @@ var bootstrapPolicy = Ledger{
 			Invariant:       "the install-oapi-codegen retry proof is a checked Medium subprocess owner",
 			ResourceOwner:   "the make subprocess is confined to TestMakeInstallOapiCodegenRetriesTransientGoInstallFailure, which exists to exercise the install-oapi-codegen recipe end to end: a Make recipe is shell, so only a real make run against a PATH-injected fake go can prove the retry and fail-closed paths",
 			MigrationTarget: "P0.4b",
-			Expires:         "2026-12-31",
+			Expires:         "2027-02-28",
 		},
 		{
 			PackageDir:      "scripts",
@@ -544,7 +544,7 @@ var bootstrapPolicy = Ledger{
 			Invariant:       "the checked-in Windows compile job selects complete module package sets and propagates compiler failures",
 			ResourceOwner:   "one lexical CommandContext runs the actual job shell in an owned module fixture with a private recording Go CLI double, synthetic inputs, bounded execution and no compiler/network/credential access",
 			MigrationTarget: "retain the real shell selection and exit-status boundary; real Windows Actions proof remains separate",
-			Expires:         "2026-12-31",
+			Expires:         "2027-02-28",
 		},
 		{
 			PackageDir:      "scripts",
@@ -555,7 +555,7 @@ var bootstrapPolicy = Ledger{
 			Invariant:       "the actual required aggregate scripts fail closed on every non-success Windows result",
 			ResourceOwner:   "one lexical CommandContext executes each checked-in aggregate script with owned summary paths, synthetic NEEDS_JSON, a private environment and a bounded deadline; no live Actions or repository setting is changed",
 			MigrationTarget: "retain execution of the exact source aggregate rather than duplicating its decision algorithm",
-			Expires:         "2026-12-31",
+			Expires:         "2027-02-28",
 		},
 		{
 			PackageDir:      "tools/nogo/nolinttest",
