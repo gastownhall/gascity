@@ -136,6 +136,7 @@ func ValidateDurations(cfg *City, source string) []string {
 	check("[daemon]", "wisp_gc_interval", cfg.Daemon.WispGCInterval)
 	check("[daemon]", "wisp_ttl", cfg.Daemon.WispTTL)
 	check("[daemon]", "drift_drain_timeout", cfg.Daemon.DriftDrainTimeout)
+	checkPositive("[daemon]", "drift_deferral_escalate_after", cfg.Daemon.DriftDeferralEscalateAfter)
 	check("[daemon]", "start_ready_timeout", cfg.Daemon.StartReadyTimeout)
 	check("[daemon]", "dolt_stop_timeout", cfg.Daemon.DoltStopTimeout)
 	check("[daemon]", "dolt_start_address_in_use_retry_window", cfg.Daemon.DoltStartAddressInUseRetryWindow)
@@ -171,6 +172,12 @@ func ValidateDurations(cfg *City, source string) []string {
 		}
 	}
 
+	// Beads resilience (circuit breaker) durations.
+	check("[beads.resilience]", "open_base", cfg.Beads.Resilience.OpenBase)
+	check("[beads.resilience]", "open_max", cfg.Beads.Resilience.OpenMax)
+	check("[beads.resilience]", "half_open_interval", cfg.Beads.Resilience.HalfOpenInterval)
+	check("[beads.resilience]", "max_admission_wait", cfg.Beads.Resilience.MaxAdmissionWait)
+
 	// Chat sessions config durations.
 	check("[chat_sessions]", "idle_timeout", cfg.ChatSessions.IdleTimeout)
 	check("[chat_sessions]", "grace_period", cfg.ChatSessions.GracePeriod)
@@ -178,6 +185,11 @@ func ValidateDurations(cfg *City, source string) []string {
 	// Maintenance (dolt) config durations.
 	check("[maintenance.dolt]", "interval", cfg.Maintenance.Dolt.Interval)
 	check("[maintenance.dolt]", "gc_timeout", cfg.Maintenance.Dolt.GCTimeout)
+
+	// Stalled-bead alarm thresholds.
+	if _, _, err := cfg.StalledBeads.Overrides(); err != nil {
+		warnings = append(warnings, fmt.Sprintf("%s: %v", source, err))
+	}
 
 	// Session sleep config durations.
 	checkSleep("[session_sleep]", "interactive_resume", cfg.SessionSleep.InteractiveResume)
@@ -271,11 +283,18 @@ func ValidateNonNegativeDurations(cfg *City, source string) error {
 }
 
 // ValidateEventsRotation returns non-fatal warnings for risky but intentional
-// events rotation settings.
+// events rotation settings, and for an [events.mirror] that gc will skip.
 func ValidateEventsRotation(cfg *City) []string {
 	if cfg == nil {
 		return nil
 	}
+	if problem := cfg.Events.Mirror.Problem(); problem != "" {
+		return append([]string{"events.mirror: warning: " + problem + "; the events mirror is disabled"}, validateEventsRotationRetainAge(cfg)...)
+	}
+	return validateEventsRotationRetainAge(cfg)
+}
+
+func validateEventsRotationRetainAge(cfg *City) []string {
 	raw := cfg.Events.Rotation.ArchiveRetainAge
 	if raw == "" {
 		return nil

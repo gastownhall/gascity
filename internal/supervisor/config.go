@@ -3,7 +3,9 @@ package supervisor
 import (
 	"fmt"
 	"os"
+	osuser "os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -49,7 +51,9 @@ type Section struct {
 	// every mutating request to an already-registered city (the per-city routes
 	// under /v0/city/{cityName}); city registry creation (POST /v0/city) stays
 	// on the supervisor-registry guards. See config.APIConfig for the key format
-	// and full semantics.
+	// and full semantics. `gc supervisor reload` (or SIGHUP) re-reads
+	// WriteAuthVerifyKey and swaps the verifying keys without a restart; it
+	// cannot turn write-auth on or off, and GC_CITY_WRITE_PUBKEY blocks it.
 	WriteAuthVerifyKey string `toml:"write_auth_verify_key,omitempty"`
 	WriteAuthRequired  bool   `toml:"write_auth_required,omitempty"`
 	// WriteAuthAllowUnverified acknowledges a non-loopback bind with
@@ -60,7 +64,9 @@ type Section struct {
 	// ReadAuthVerifyKey / ReadAuthRequired require a signed read grant on every
 	// read (GET/HEAD) of an already-registered city (the per-city routes under
 	// /v0/city/{cityName}); supervisor-scope reads (/v0/cities, /health) stay
-	// open. See config.APIConfig for the key format and full semantics.
+	// open. See config.APIConfig for the key format and full semantics. Both
+	// are read only at startup: `gc supervisor reload` swaps write-auth keys
+	// but leaves the read-auth keys as they were.
 	ReadAuthVerifyKey string `toml:"read_auth_verify_key,omitempty"`
 	ReadAuthRequired  bool   `toml:"read_auth_required,omitempty"`
 }
@@ -256,13 +262,47 @@ func builtinDefaultHome() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("gc-home-%d", os.Getpid()))
 }
 
-// UsesIsolatedGCHomeOverride reports whether GC_HOME points away from the builtin ~/.gc default.
+// accountHomeLookup resolves this process's account home directory from the
+// account database (passwd), not from $HOME. It is a package variable so tests
+// can pin the account; production code never reassigns it.
+var accountHomeLookup = func() (string, error) {
+	account, err := osuser.LookupId(strconv.Itoa(os.Getuid()))
+	if err != nil {
+		return "", err
+	}
+	return account.HomeDir, nil
+}
+
+// SetAccountHomeForTest pins the account home directory that
+// UsesIsolatedGCHomeOverride compares GC_HOME against and returns a function
+// that restores the previous lookup. Tests that call it must not run in
+// parallel and should defer the restore through t.Cleanup.
+func SetAccountHomeForTest(home string) (restore func()) {
+	prev := accountHomeLookup
+	accountHomeLookup = func() (string, error) { return home, nil }
+	return func() { accountHomeLookup = prev }
+}
+
+// accountDefaultHome returns the account's ~/.gc, read from the account
+// database rather than $HOME: a launcher that overrides HOME must still see the
+// same default home as the supervisor. When the account cannot be resolved, or
+// its home is blank, it returns builtinDefaultHome, the $HOME-derived default.
+func accountDefaultHome() string {
+	if home, err := accountHomeLookup(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".gc")
+	}
+	return builtinDefaultHome()
+}
+
+// UsesIsolatedGCHomeOverride reports whether GC_HOME names something other
+// than this account's default ~/.gc, whatever HOME the caller was launched
+// with. An unset or blank GC_HOME is never an override.
 func UsesIsolatedGCHomeOverride() bool {
 	gcHome := strings.TrimSpace(os.Getenv("GC_HOME"))
 	if gcHome == "" {
 		return false
 	}
-	return pathutil.NormalizePathForCompare(gcHome) != pathutil.NormalizePathForCompare(builtinDefaultHome())
+	return pathutil.NormalizePathForCompare(gcHome) != pathutil.NormalizePathForCompare(accountDefaultHome())
 }
 
 // RuntimeDir returns the directory for ephemeral runtime files (lock,
