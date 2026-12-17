@@ -624,9 +624,26 @@ func stopCityWithoutControllerForStop(cityPath string, cfg *config.City, force b
 	// session-name lookups, session-runtime stop, orphan cleanup), so route the
 	// whole flow through the session coordination-class store for relocation-safety.
 	sessStore := cliSessionStore(store, cfg, cityPath)
-	markCityStopSessionSleepReason(sessionFrontDoor(sessStore), stderr)
+	// storeDropped is set when the store refused the stop's first read
+	// (v1.5.2 #9903). Every bead lookup below is bookkeeping a stop can do
+	// without: session names fall back to the legacy derivation and the
+	// orphan sweep stops whatever the runtime reports. Every further read of a
+	// refusing store repeats the refusal and, through gc's bd transport, a
+	// provider health and recover cycle that restarts the scope's Dolt. A bd
+	// 1.4 binary over stores still at the bd 1.3 schema refused once per
+	// configured agent and pool and kept gc stop running past five minutes.
+	// Dropping the store must not confirm the stop, though: the sweeps that
+	// read it (recorded sessions, starts left creating) are reported unread
+	// below, as they are when they fail on their own. Nor may the session
+	// provider read it again (sessionProviderForStop).
+	var storeDropped error
+	if !markCityStopSessionSleepReason(sessionFrontDoor(sessStore), stderr) {
+		fmt.Fprintln(stderr, "gc stop: bead store unavailable, stopping sessions without bead bookkeeping (session sleep reasons are not recorded)") //nolint:errcheck // best-effort warning
+		storeDropped = errBeadStoreDroppedForStop
+		sessStore = nil
+	}
 
-	sp, err := sessionProviderForStopCity(cfg, cityPath)
+	sp, err := sessionProviderForStop(cfg, cityPath, storeDropped != nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc stop: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -690,7 +707,13 @@ func stopCityWithoutControllerForStop(cityPath string, cfg *config.City, force b
 				skip[strings.TrimSpace(name)] = true
 			}
 			var found []string
-			found, recordedUnknown, recordedUnread = storeRecordedSweep(skip, sessionFrontDoor(sessStore), sp, attested, "gc stop", stderr)
+			// A dropped store reads as unbacked, so the sweep itself would
+			// answer nothing and no error: report it unread instead.
+			if storeDropped != nil {
+				recordedUnread = storeDropped
+			} else {
+				found, recordedUnknown, recordedUnread = storeRecordedSweep(skip, sessionFrontDoor(sessStore), sp, attested, "gc stop", stderr)
+			}
 			recorded = slices.DeleteFunc(found, func(sn string) bool { return slices.Contains(recordedUnknown, sn) })
 			if extendCap != nil && len(recorded) > 0 {
 				extendCap(stopCapExtensionForRecorded(cfg, len(recorded), !stopTargetsAllResolved(recorded, cfg, sessStore)))
@@ -712,6 +735,12 @@ func stopCityWithoutControllerForStop(cityPath string, cfg *config.City, force b
 	// would kill it under its starter) and in desired (so the orphan sweep
 	// does not stop it either).
 	inFlight, creatingLeft := stopInterruptedStartsForStop(cityPath, sessionFrontDoor(sessStore), sp, unreachable, stdout, stderr)
+	if storeDropped != nil {
+		// As with a failed listing in stopInterruptedStartsForStop, which a
+		// dropped (unbacked) store never reaches.
+		fmt.Fprintf(stderr, "gc stop: could not check for sessions left creating by an interrupted start, so they may still be running: %v\n", storeDropped) //nolint:errcheck // best-effort stderr
+		creatingLeft = true
+	}
 	if len(inFlight) > 0 {
 		sessionNames = slices.DeleteFunc(sessionNames, func(sn string) bool { return inFlight[strings.TrimSpace(sn)] })
 		for sn := range inFlight {
@@ -901,19 +930,41 @@ func stopInterruptedStartsForStop(cityPath string, sessFront *session.Store, sp 
 // from. A variable so tests can prove the already-stopped path never opens it.
 var openCityStoreForStop = openCityStoreAt
 
-// sessionProviderForStopProbe builds the session provider
-// cityAlreadyStoppedForStop lists the runtime through. A variable so tests can
-// substitute a fake runtime.
+// sessionProviderForStopProbe builds the session provider gc stop uses where it
+// must not read the bead store: cityAlreadyStoppedForStop and the stop's
+// confirmations list the runtime through it, and gc stop's own stop of a city
+// stops sessions through it once the store refused its first read
+// (sessionProviderForStop). A variable so tests can substitute a fake runtime.
 var sessionProviderForStopProbe = newStopProbeSessionProvider
 
 // newStopProbeSessionProvider is the city's session provider without the
 // session-bead snapshot sessionProviderForStopCity loads to seed ACP routes.
 // Listing what is running needs no routes: the composite provider lists every
-// backend. Loading the snapshot would read the store, which is the one thing
-// the already-stopped check must not do.
+// backend. Nor does stopping: for a name it has no route for, it tries the
+// other backend too. Loading the snapshot would read the store, which is the
+// one thing the already-stopped check must not do, and which a store that
+// refused the stop's first read would only refuse again.
 func newStopProbeSessionProvider(cfg *config.City, cityPath string) (runtime.Provider, error) {
 	ctx := sessionProviderContextForCity(cfg, cityPath, os.Getenv("GC_SESSION"))
 	sp, err := newSessionProviderFromContext(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	return sp, nil
+}
+
+// sessionProviderForStop builds the session provider gc stop's own stop of a
+// city stops sessions through. Once the bead store refused the stop's first
+// read (storeDropped), that is the probe provider: the city's provider loads a
+// session-bead snapshot, which opens the store through its own opener and
+// lists the city's sessions again, only to be refused again. A refused
+// snapshot load yields the probe's provider anyway, its ACP routes taken from
+// the configuration alone.
+func sessionProviderForStop(cfg *config.City, cityPath string, storeDropped bool) (runtime.Provider, error) {
+	if storeDropped {
+		return sessionProviderForStopProbe(cfg, cityPath)
+	}
+	sp, err := sessionProviderForStopCity(cfg, cityPath)
 	if err != nil {
 		return nil, err
 	}
@@ -1055,9 +1106,19 @@ func cityStopMark(info session.Info, _ session.PersistedResponse) session.Metada
 	return session.MetadataPatch{"sleep_reason": string(session.SleepReasonCityStop)}
 }
 
-func markCityStopSessionSleepReason(sessFront *session.Store, stderr io.Writer) {
-	markSessionsCityStop(sessFront, nil, "gc stop", stderr)
+// markCityStopSessionSleepReason records city-stop as the sleep reason of
+// every active session bead. It reports whether the store answered the session
+// listing: false means the listing failed and nothing was marked. It prints
+// only that error; whether the stop goes on without the store is the caller's
+// decision.
+func markCityStopSessionSleepReason(sessFront *session.Store, stderr io.Writer) bool {
+	return markSessionsCityStop(sessFront, nil, "gc stop", stderr)
 }
+
+// errBeadStoreDroppedForStop is what the standalone stop reports for the
+// store reads it skipped after the store refused its first read. The refusal
+// itself was printed once, by markCityStopSessionSleepReason.
+var errBeadStoreDroppedForStop = errors.New("the bead store refused the stop's first read (see the marking error above)")
 
 // markSessionsCityStop stamps sleep_reason=city-stop on the active sessions
 // that carry no sleep reason, or only on those named in names when names is
@@ -1067,10 +1128,11 @@ func markCityStopSessionSleepReason(sessFront *session.Store, stderr io.Writer) 
 // row and fenced on its revision (UpdateMetadataFenced), so an operator's
 // suspend or another sleep that lands after the listing is never written
 // over: the floor revival does not honor a user hold. logPrefix opens the
-// warning lines.
-func markSessionsCityStop(sessFront *session.Store, names map[string]bool, logPrefix string, stderr io.Writer) {
+// warning lines. It reports whether the store answered the session listing
+// (true when there was nothing to list).
+func markSessionsCityStop(sessFront *session.Store, names map[string]bool, logPrefix string, stderr io.Writer) bool {
 	if !sessFront.Backed() || names != nil && len(names) == 0 {
-		return
+		return true
 	}
 	// The label-only, closed-excluded lister reads each row's classifier through
 	// the typed twin (sessionMetadataStateInfo) and the Info.SleepReason mirror.
@@ -1081,7 +1143,7 @@ func markSessionsCityStop(sessFront *session.Store, names map[string]bool, logPr
 	sessions, err := sessFront.ListLabeledSessionInfosUnfiltered()
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: marking sessions: %v\n", logPrefix, err) //nolint:errcheck // best-effort warning
-		return
+		return false
 	}
 	for _, info := range sessions {
 		if !session.IsSessionBeadOrRepairableInfo(info) || sessionMetadataStateInfo(info) != "active" || names != nil && !names[strings.TrimSpace(info.SessionName)] {
@@ -1094,6 +1156,7 @@ func markSessionsCityStop(sessFront *session.Store, names map[string]bool, logPr
 			fmt.Fprintf(stderr, "%s: marking session %s: %v\n", logPrefix, info.ID, err) //nolint:errcheck // best-effort warning
 		}
 	}
+	return true
 }
 
 func stopCityManagedBeadsProviderAfterSuccessfulStop(cityPath string, stderr io.Writer) bool {

@@ -500,27 +500,23 @@ func TestReadManagedDoltTestWatchdogPIDTimeoutUnblocksReaderAfterClose(t *testin
 		done <- err
 	}()
 
-	select {
-	case <-reader.started:
-	case <-time.After(time.Second):
-		t.Fatal("reader did not start")
-	}
+	awaitClose(t, reader.started, "reader to start")
 
-	select {
-	case err := <-done:
-		if err == nil || !strings.Contains(err.Error(), "timed out") {
-			t.Fatalf("readManagedDoltTestWatchdogPID error = %v, want timeout", err)
+	var err error
+	awaitCond(t, func() bool {
+		select {
+		case err = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("readManagedDoltTestWatchdogPID did not time out")
+	}, "readManagedDoltTestWatchdogPID to time out")
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("readManagedDoltTestWatchdogPID error = %v, want timeout", err)
 	}
 
 	reader.Close()
-	select {
-	case <-reader.done:
-	case <-time.After(time.Second):
-		t.Fatal("watchdog PID reader goroutine stayed blocked after close")
-	}
+	awaitClose(t, reader.done, "watchdog PID reader goroutine to unblock after close")
 }
 
 func TestManagedDoltTestModeEnabledHonorsEnv(t *testing.T) {
