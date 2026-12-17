@@ -41,8 +41,7 @@ func newLiveWorkflowRoot(t *testing.T, store beads.Store, sourceBeadID, sourceSt
 func TestListSourceWorkflowRootsKeepsStrictStoreFailureFatal(t *testing.T) {
 	scanErr := errors.New("graph binding unreachable")
 	var warnings []string
-	deps := SlingDeps{
-		Store:    beads.NewMemStore(),
+	deps := withStore(SlingDeps{
 		StoreRef: "city:test",
 		SourceWorkflowStores: func() ([]SourceWorkflowStore, error) {
 			return []SourceWorkflowStore{
@@ -57,7 +56,7 @@ func TestListSourceWorkflowRootsKeepsStrictStoreFailureFatal(t *testing.T) {
 		SourceWorkflowStoreScanWarning: func(storeRef string, _ error) {
 			warnings = append(warnings, storeRef)
 		},
-	}
+	}, beads.NewMemStore())
 
 	_, err := listSourceWorkflowRoots(deps, "mc-source")
 	if !errors.Is(err, scanErr) {
@@ -80,8 +79,7 @@ func TestListSourceWorkflowRootsStillToleratesNonStrictLegFailure(t *testing.T) 
 	root := newLiveWorkflowRoot(t, graphStore, "mc-source", "city:test")
 
 	var warnings []string
-	deps := SlingDeps{
-		Store:    sourceStore,
+	deps := withStore(SlingDeps{
 		StoreRef: "city:test",
 		SourceWorkflowStores: func() ([]SourceWorkflowStore, error) {
 			return []SourceWorkflowStore{
@@ -96,7 +94,7 @@ func TestListSourceWorkflowRootsStillToleratesNonStrictLegFailure(t *testing.T) 
 		SourceWorkflowStoreScanWarning: func(storeRef string, _ error) {
 			warnings = append(warnings, storeRef)
 		},
-	}
+	}, sourceStore)
 
 	err := checkLegacySourceWorkflowConflict(deps, "mc-source", "", false)
 	var conflictErr *sourceworkflow.ConflictError
@@ -111,6 +109,28 @@ func TestListSourceWorkflowRootsStillToleratesNonStrictLegFailure(t *testing.T) 
 	}
 }
 
+// TestCheckLegacySourceWorkflowConflictLeavesSourceBeadRootsUnmarked is the
+// other half of ga-x9hgdu: a root that carries gc.source_bead_id is one
+// `gc workflow delete-source` clears, so it must not be reported as
+// convoy-tracked, or the hint would send the user to the wrong command.
+func TestCheckLegacySourceWorkflowConflictLeavesSourceBeadRootsUnmarked(t *testing.T) {
+	store := beads.NewMemStore()
+	root := newLiveWorkflowRoot(t, store, "mc-source", "city:test")
+
+	deps := withStore(SlingDeps{StoreRef: "city:test"}, store)
+	err := checkLegacySourceWorkflowConflict(deps, "mc-source", "", false)
+	var conflictErr *sourceworkflow.ConflictError
+	if !errors.As(err, &conflictErr) {
+		t.Fatalf("checkLegacySourceWorkflowConflict error = %v, want ConflictError", err)
+	}
+	if !slices.Equal(conflictErr.WorkflowIDs, []string{root.ID}) {
+		t.Fatalf("WorkflowIDs = %v, want [%s]", conflictErr.WorkflowIDs, root.ID)
+	}
+	if len(conflictErr.ConvoyTrackedWorkflowIDs) != 0 {
+		t.Fatalf("ConvoyTrackedWorkflowIDs = %v, want none for a source-bead-linked root", conflictErr.ConvoyTrackedWorkflowIDs)
+	}
+}
+
 // TestListSourceWorkflowRootsNamesOneRootOnceAcrossOverlappingLegs is decision
 // (4). Two legs can reach one physical root — a converged city's work ledger
 // still holds the frozen copy the storage migration retained under the id the
@@ -120,8 +140,7 @@ func TestListSourceWorkflowRootsNamesOneRootOnceAcrossOverlappingLegs(t *testing
 	store := beads.NewMemStore()
 	root := newLiveWorkflowRoot(t, store, "mc-source", "city:test")
 
-	deps := SlingDeps{
-		Store:    store,
+	deps := withStore(SlingDeps{
 		StoreRef: "city:test",
 		SourceWorkflowStores: func() ([]SourceWorkflowStore, error) {
 			return []SourceWorkflowStore{
@@ -130,7 +149,7 @@ func TestListSourceWorkflowRootsNamesOneRootOnceAcrossOverlappingLegs(t *testing
 			}, nil
 		},
 		SourceWorkflowStoreScanWarning: func(string, error) {},
-	}
+	}, store)
 
 	err := checkLegacySourceWorkflowConflict(deps, "mc-source", "", false)
 	var conflictErr *sourceworkflow.ConflictError

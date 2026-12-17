@@ -1,11 +1,10 @@
-//go:build integration || dolt_integration
+//go:build (integration || dolt_integration) && unix
 
 package gastown_test
 
 import (
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +13,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/testutil"
+	"github.com/gastownhall/gascity/test/dolttest"
 )
 
 // These tests drive the shipped maintenance orders against REAL bd scopes of
@@ -23,10 +25,12 @@ import (
 // for a proxied scope, select bd's proxied route. The orders themselves never
 // learn which topology they are on.
 //
-// bd comes from GC_TEST_BD_BIN or PATH (CI pins v1.3.0). Steps that need a bd
-// newer than the pin skip with the reason when bd lacks them:
+// bd comes from GC_TEST_BD_BIN or PATH; the integration build pins the bd in
+// deps.env (BD_VERSION, the installable default; BD_PREV_VERSION is the
+// supported floor). Steps that need a bd newer than the floor skip with the
+// reason when bd lacks them:
 //   - the reaper's Step 3 needs `bd purge --wisps-plane --limit` (the beads
-//     purge hotfix);
+//     purge hotfix, bd 1.3.1 or newer);
 //   - backing up a proxied scope needs proxied `bd backup` (beads PR 6879).
 // Fixtures live in t.TempDir with an isolated HOME and never touch port 3307.
 
@@ -83,6 +87,9 @@ func newBdTopologyCity(t *testing.T, bd string) *bdTopologyCity {
 			t.Fatal(err)
 		}
 	}
+	if err := testutil.SeedDoltGlobalConfig(home); err != nil {
+		t.Fatal(err)
+	}
 	for _, entry := range os.Environ() {
 		key := entry[:strings.IndexByte(entry, '=')]
 		if strings.HasPrefix(key, "BEADS_") || strings.HasPrefix(key, "BD_") || strings.HasPrefix(key, "GC_") ||
@@ -108,6 +115,12 @@ func newBdTopologyCity(t *testing.T, bd string) *bdTopologyCity {
 		"DOLT_ESCALATE_SCRIPT="+filepath.Join(c.binDir, "escalate.sh"),
 		"GC_CALL_LOG="+c.gcLog,
 	)
+	// Every HTTPS request a child makes goes to a normally unroutable proxy. A
+	// proxied scope's `bd init` probes `dolt version`, whose update check is a
+	// network call unless HOME's dolt config disables it; on a healthy network
+	// that call returns in 0.2 s and hides a missing config, so on most hosts
+	// the slow network is reproduced instead of waited for.
+	c.env = append(c.env, testutil.UnroutableHTTPSProxyEnv()...)
 	writeExecutable(t, filepath.Join(c.binDir, "escalate.sh"), "#!/bin/sh\nprintf 'ESCALATION %s\\n' \"$*\" >> \""+c.gcLog+"\"\n")
 	t.Cleanup(c.stopProcesses)
 	return c
@@ -193,47 +206,32 @@ func (c *bdTopologyCity) ensureServer(t *testing.T) int {
 	if c.serverPt != 0 {
 		return c.serverPt
 	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	_ = l.Close()
 	dataDir := filepath.Join(c.root, "server-data")
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("dolt", "sql-server", "--host", "127.0.0.1", "--port", strconv.Itoa(port), "--data-dir", dataDir)
-	cmd.Dir = dataDir
-	cmd.Env = c.env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	logFile, err := os.Create(filepath.Join(c.root, "server.log"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd.Stdout, cmd.Stderr = logFile, logFile
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start dolt sql-server: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-		_, _ = cmd.Process.Wait()
-		_ = logFile.Close()
+	srv := dolttest.StartSQLServer(t, dolttest.SQLServerSpec{
+		Dolt: "dolt",
+		Args: func(port int) []string {
+			return []string{"sql-server", "--host", "127.0.0.1", "--port", strconv.Itoa(port), "--data-dir", dataDir}
+		},
+		Dir:         dataDir,
+		Env:         c.env,
+		LogPath:     filepath.Join(c.root, "server.log"),
+		SysProcAttr: &syscall.SysProcAttr{Setpgid: true},
 	})
-	deadline := time.Now().Add(60 * time.Second)
-	for {
-		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
-		if err == nil {
-			_ = conn.Close()
-			break
+	t.Cleanup(func() {
+		// The server leads its own process group; take the group down with it,
+		// unless the process is already gone and its pid may belong to another.
+		select {
+		case <-srv.Exited:
+		default:
+			_ = syscall.Kill(-srv.PID, syscall.SIGTERM)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("dolt sql-server did not listen on %d", port)
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	c.serverPt = port
-	return port
+		srv.Stop()
+	})
+	c.serverPt = srv.Port
+	return srv.Port
 }
 
 // writeRouter installs the `gc` router for the scopes known so far.
@@ -289,8 +287,12 @@ func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
 }
 
-// stopProcesses kills the bd proxies and Dolt children this fixture's proxied
-// scopes started, found through their own pidfiles.
+// stopProcesses stops the bd proxies and Dolt children this fixture's proxied
+// scopes started, found through their own pidfiles, and waits for each to
+// exit. It runs before t.TempDir's removal (cleanups run last-in, first-out),
+// so no process may outlive it: a Dolt still shutting down writes into
+// .beads/dolt/.dolt/noms while the removal walks it, and the removal fails
+// with "directory not empty" (ga-urgs30).
 func (c *bdTopologyCity) stopProcesses() {
 	for _, s := range c.scopes {
 		if s.proxied {
@@ -300,9 +302,12 @@ func (c *bdTopologyCity) stopProcesses() {
 }
 
 // signalScopeProcesses signals the processes a proxied scope's pid records
-// name: the proxy (proxy.pid) and its dolt backend (proxy-child.pid).
+// name, its dolt backend (proxy-child.pid) and then the proxy (proxy.pid),
+// and waits for each to exit before the next: a proxy signaled first shuts
+// its backend down itself, which can take it many seconds. A process still
+// alive after scopeProcessExitWait is killed.
 func (c *bdTopologyCity) signalScopeProcesses(s bdTopologyScope, sig syscall.Signal) {
-	for _, name := range []string{"proxy.pid", "proxy-child.pid"} {
+	for _, name := range []string{"proxy-child.pid", "proxy.pid"} {
 		data, err := os.ReadFile(filepath.Join(s.dir, ".beads", "dolt", name))
 		if err != nil {
 			continue
@@ -313,8 +318,35 @@ func (c *bdTopologyCity) signalScopeProcesses(s bdTopologyScope, sig syscall.Sig
 		if json.Unmarshal(data, &rec) != nil || rec.PID <= 1 {
 			continue
 		}
-		_ = syscall.Kill(rec.PID, sig)
+		if syscall.Kill(rec.PID, sig) != nil {
+			continue
+		}
+		if !waitProcessExit(rec.PID, scopeProcessExitWait) {
+			c.t.Logf("%s %d did not exit within %s of %s; killing it", name, rec.PID, scopeProcessExitWait, sig)
+			_ = syscall.Kill(rec.PID, syscall.SIGKILL)
+			_ = waitProcessExit(rec.PID, scopeProcessExitWait)
+		}
 	}
+}
+
+// scopeProcessExitWait bounds the wait for a signaled scope process to exit.
+const scopeProcessExitWait = 30 * time.Second
+
+// waitProcessExit polls until pid no longer exists, for at most bound, and
+// reports whether it exited. The processes are bd's daemons, not this test's
+// children, so there is no Wait to call; once their parent has exited they
+// are reaped by init, and kill(pid, 0) then fails.
+func waitProcessExit(pid int, bound time.Duration) bool {
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.Now().Add(bound)
+	for syscall.Kill(pid, 0) == nil {
+		if time.Now().After(deadline) {
+			return false
+		}
+		<-tick.C
+	}
+	return true
 }
 
 // bdProxyStartTimeout is how bd reports a proxied first start that missed its
@@ -460,6 +492,27 @@ func (c *bdTopologyCity) seedScope(t *testing.T, s bdTopologyScope) map[string]s
 	return ids
 }
 
+// seedSessionPruneCandidates adds two closed beads the reaper's session prune
+// selects with its default gm-* pattern, one in each table bd prune reads: a
+// durable issue and a no-history bead, which bd stores in the wisps table.
+// Both closed 100h ago: past a GC_REAPER_SESSION_PURGE_AGE of 48h, and inside
+// the 168h wisp purge age, so Step 3 leaves the no-history row to Step 6.
+func (c *bdTopologyCity) seedSessionPruneCandidates(t *testing.T, s bdTopologyScope) {
+	t.Helper()
+	c.bdIn(t, s, "create", "--silent", "--id", "gm-prd1", "--force", "-t", "task", "closed durable gm bead")
+	c.bdIn(t, s, "create", "--silent", "--id", "gm-pnh1", "--force", "--no-history", "-t", "task", "closed no-history gm bead")
+	c.bdIn(t, s, "close", "gm-prd1", "gm-pnh1", "--force", "--reason", "seed")
+	if got := c.sqlValue(t, s, "SELECT COUNT(*) FROM wisps WHERE id = 'gm-pnh1'"); got != "1" {
+		t.Fatalf("bd did not store the no-history bead in the wisps table (rows: %s)", got)
+	}
+	for _, table := range []string{"issues", "wisps"} {
+		c.bdIn(t, s, "sql", fmt.Sprintf("UPDATE %s SET closed_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 100 HOUR) WHERE id IN ('gm-prd1', 'gm-pnh1')", table))
+	}
+	if !s.proxied {
+		c.bdIn(t, s, "dolt", "commit", "-m", "seed session prune candidates")
+	}
+}
+
 func (c *bdTopologyCity) status(t *testing.T, s bdTopologyScope, id string) string {
 	t.Helper()
 	return c.sqlValue(t, s, fmt.Sprintf(
@@ -510,13 +563,21 @@ func checkMaintenanceOrdersOnRealBdTopology(t *testing.T, cityProx bool, rigProx
 	for _, rig := range rigs {
 		seeds[rig.name] = c.seedScope(t, rig)
 	}
+	c.seedSessionPruneCandidates(t, city)
 
 	// Reaper. Each workflow-root census starts at its second root, so the
 	// start lookup and the wrapped page run through real bd too.
-	out, outcome := c.runOrder(t, coreScriptPath("reaper.sh"), "GC_REAPER_WORKFLOW_ROOT_CENSUS_START=1")
+	out, outcome := c.runOrder(t, coreScriptPath("reaper.sh"), "GC_REAPER_WORKFLOW_ROOT_CENSUS_START=1", "GC_REAPER_SESSION_PURGE_AGE=48h")
 	scopes := 1 + len(rigs)
 	if want := fmt.Sprintf("workflow_roots:%d, workflow_root_census:%d/%d,", scopes, 3*scopes, 3*scopes); !strings.Contains(out, want) {
 		t.Errorf("reaper summary does not report a complete workflow-root census (%s):\n%s", want, out)
+	}
+	// Step 6 counts the session prune's candidates through real bd before it
+	// checks the backup (#6284). The count finds the seeded candidates, so
+	// the backup gate decides; no backup has run yet, so it holds the prune.
+	if strings.Contains(out, "session prune: nothing to prune") ||
+		!(strings.Contains(outcome, "session prune skipped: no fresh backup") || strings.Contains(outcome, "session prune skipped: bd-backup-unsupported")) {
+		t.Errorf("reaper did not find the session prune's candidates through bd and hold the prune at its backup gate:\n%s\noutcome: %s", out, outcome)
 	}
 	for _, s := range append([]bdTopologyScope{city}, rigs...) {
 		ids := seeds[s.name]
@@ -732,5 +793,64 @@ func TestReaperOwnerProtectionOnRealBd(t *testing.T) {
 	}
 	if strings.Contains(string(calls), "ESCALATION") && strings.Contains(string(calls), ids["heldOverBlocked"]) {
 		t.Fatalf("a held wisp was escalated:\n%s", calls)
+	}
+}
+
+// TestReaperStep3ReclaimsRetentionSweptMessageWisps pins the swept-mail
+// contract on real bd: mail retention sweeps close message beads and never
+// delete them, and a closed message wisp is reclaimed by the reaper's Step 3
+// closed-wisp purge once it is older than GC_REAPER_PURGE_AGE, whichever
+// close reason the sweep stamped. Step 3 is the only reclaim path for an
+// unread-swept message (the wisp GC mail arm selects only mail.read=true
+// beads), so this is the test that fails if a bd or a reaper change leaves
+// unread-swept mail retained forever on a bd that supports the purge.
+//
+// It skips on a bd that cannot purge the wisps plane in bounded batches (bd
+// 1.3.0 and builds between), where the reaper reports bd-purge-unsupported
+// and swept mail is retained indefinitely.
+func TestReaperStep3ReclaimsRetentionSweptMessageWisps(t *testing.T) {
+	bd := requireRealBd(t)
+	c := newBdTopologyCity(t, bd)
+	if !c.bdSupportsPurgeWispsPlane(t) {
+		t.Skip("bd purge lacks --wisps-plane/--limit (needs the beads purge hotfix, bd 1.3.1 or newer); the reaper reports bd-purge-unsupported on this bd")
+	}
+	city := c.addScope(t, "", "sweptdb", "sw", true)
+
+	// The close reasons are the literals of beadmail.RetentionSweepCloseReason
+	// and beadmail.UnreadRetentionSweepCloseReason; this package cannot import
+	// them without a production dependency, and the reaper never reads them,
+	// so Step 3 must reclaim a closed message whatever the reason says.
+	const (
+		readSweepReason   = "mail gc-swept: read mail bead past gc retention window"
+		unreadSweepReason = "mail gc-swept: unread mail bead past gc retention window"
+	)
+	ids := map[string]string{}
+	create := func(key string, args ...string) {
+		ids[key] = strings.TrimSpace(c.bdIn(t, city, append([]string{"create", "--silent", "-t", "message", "--ephemeral"}, args...)...))
+	}
+	create("unreadOld", "unread mail swept long ago", "--metadata", `{"mail.read":"false"}`)
+	create("readOld", "read mail swept long ago", "-l", "read", "--metadata", `{"mail.read":"true"}`)
+	create("unreadYoung", "unread mail swept just now", "--metadata", `{"mail.read":"false"}`)
+	c.bdIn(t, city, "close", ids["unreadOld"], ids["unreadYoung"], "--force", "--reason", unreadSweepReason)
+	c.bdIn(t, city, "close", ids["readOld"], "--force", "--reason", readSweepReason)
+	// Age two of the closed messages past the default 168h purge age; the
+	// third stays inside it.
+	c.bdIn(t, city, "sql", fmt.Sprintf(
+		"UPDATE wisps SET created_at = DATE_SUB(NOW(), INTERVAL 500 HOUR), updated_at = DATE_SUB(NOW(), INTERVAL 400 HOUR), closed_at = DATE_SUB(NOW(), INTERVAL 400 HOUR) WHERE id IN ('%s', '%s')",
+		ids["unreadOld"], ids["readOld"]))
+	for _, key := range []string{"unreadOld", "readOld", "unreadYoung"} {
+		if got := c.status(t, city, ids[key]); got != "closed" {
+			t.Fatalf("seeded %s %s = %s, want closed (a retention sweep closes, it never deletes)", key, ids[key], got)
+		}
+	}
+
+	out, outcome := c.runOrder(t, coreScriptPath("reaper.sh"))
+	for _, key := range []string{"unreadOld", "readOld"} {
+		if got := c.status(t, city, ids[key]); got != "gone" {
+			t.Fatalf("%s %s = %s after the reaper; Step 3 must reclaim a closed message wisp older than the purge age\n%s\n%s", key, ids[key], got, out, outcome)
+		}
+	}
+	if got := c.status(t, city, ids["unreadYoung"]); got != "closed" {
+		t.Fatalf("unreadYoung %s = %s after the reaper; a message closed inside the purge age must stay closed and addressable\n%s\n%s", ids["unreadYoung"], got, out, outcome)
 	}
 }

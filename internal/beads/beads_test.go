@@ -74,6 +74,7 @@ func TestIsReadyExcludedType(t *testing.T) {
 		{"rig", true},
 		{"startup-health-episode", true}, // bookkeeping record; never actionable Ready work (ga-o04bfr.1.1)
 		{"op", true},                     // conversation operation journal rows (internal/opjournal)
+		{"stalled-bead-episode", true},   // stall bookkeeping record (internal/beadstall)
 		{"task", false},
 		{"wisp", false},
 		{"", false},
@@ -99,8 +100,10 @@ func TestHasReadyExcludedLabel(t *testing.T) {
 		{"legacy order tracking", []string{"order-tracking"}, true},
 		{"op journal op row", []string{"gc:op", "gc:op-conv:gc-7"}, true},       // internal/opjournal
 		{"op journal fact row", []string{"gc:fact", "gc:fact-conv:gc-7"}, true}, // internal/opjournal
+		{"op journal runtime row", []string{"gc:rt", "gc:rt-conv:gc-7"}, true},  // internal/opjournal
 		{"op conversation label alone", []string{"gc:op-conv:gc-7"}, false},
 		{"fact conversation label alone", []string{"gc:fact-conv:gc-7"}, false},
+		{"runtime conversation label alone", []string{"gc:rt-conv:gc-7"}, false},
 		{"unrelated label", []string{"priority:high"}, false},
 		{"no labels", nil, false},
 		{"case-sensitive", []string{"GC:OP"}, false},
