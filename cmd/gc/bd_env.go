@@ -289,6 +289,11 @@ func scopeStoreIsExternallyBound(cityPath, scopeRoot string) (bool, error) {
 	if samePath(cityPath, scopeRoot) || scopeOverridesCityBackend(cityPath, scopeRoot) {
 		return false, nil
 	}
+	// An http city gc serves through the bd CLI binds only its own scope: bd
+	// reads the target from the sidecar beside each scope's metadata.
+	if scopeSelectsHTTPBackend(cityPath) {
+		return false, nil
+	}
 	inherited, err := scopeHasCompleteStorageBinding(scopeMetadataJSONPath(cityPath))
 	return err == nil && inherited, nil
 }
