@@ -316,7 +316,7 @@ func doRigAddWithResult(fs fsys.FS, cityPath, rigPath string, includes []string,
 	// that call (and announces it); the CLI mirrors it so the adopt-only
 	// post-provision steps (bead hooks) run too (gastownhall/gascity#10101
 	// item 2).
-	adopted := adopt || rig.RigPathSelectsHTTPBackend(fs, rigPath)
+	adopted := adopt || rig.PathSelectsHTTPBackend(fs, rigPath)
 	tomlPath := filepath.Join(cityPath, "city.toml")
 	cfg, err := loadCityConfigForEditFS(fs, tomlPath)
 	if err != nil {

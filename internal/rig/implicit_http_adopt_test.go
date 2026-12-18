@@ -14,11 +14,10 @@ import (
 // initialize, so `gc rig add` adopts it without --adopt. A Dolt folder still
 // needs the explicit flag.
 
-// writeConnectedStore lays down what `bd connect` (bd 1.4.0) writes into a
-// folder: metadata.json selecting http and the http_target.json sidecar. The
-// optional prefix writes a config.yaml issue prefix, which bd connect itself
-// never does.
-func writeConnectedStore(t *testing.T, dir, prefix string) {
+// writeConnectedStore lays down exactly what `bd connect` (bd 1.4.0) writes
+// into a folder: metadata.json selecting http and the http_target.json
+// sidecar, and no config.yaml.
+func writeConnectedStore(t *testing.T, dir string) {
 	t.Helper()
 	beads := filepath.Join(dir, ".beads")
 	if err := os.MkdirAll(beads, 0o755); err != nil {
@@ -29,11 +28,6 @@ func writeConnectedStore(t *testing.T, dir, prefix string) {
 	}
 	if err := os.WriteFile(filepath.Join(beads, "http_target.json"), []byte(`{"url":"https://beads.example.test/v0/projects/p1"}`), 0o644); err != nil {
 		t.Fatal(err)
-	}
-	if prefix != "" {
-		if err := os.WriteFile(filepath.Join(beads, "config.yaml"), []byte("issue_prefix: "+prefix+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
 	}
 }
 
@@ -62,9 +56,9 @@ func implicitAdoptDeps(t *testing.T) (Deps, *[]ProvisionStep, *int) {
 func TestProvisionAdoptsHTTPConnectedFolderWithoutAdoptFlag(t *testing.T) {
 	deps, steps, inits := implicitAdoptDeps(t)
 	deps.ReadStorePrefix = func(string) (string, error) { return "cloud", nil }
-	deps.AdoptReadsStorePrefix = func(p string) bool { return RigPathSelectsHTTPBackend(deps.FS, p) }
+	deps.AdoptReadsStorePrefix = func(p string) bool { return PathSelectsHTTPBackend(deps.FS, p) }
 	rigPath := t.TempDir()
-	writeConnectedStore(t, rigPath, "")
+	writeConnectedStore(t, rigPath)
 
 	// No --adopt, no config.yaml, no --prefix: the #10101 verification shape.
 	r, res, err := Provision(deps, ProvisionRequest{Name: "app", Path: rigPath})
@@ -111,20 +105,20 @@ func TestProvisionStillRefusesDoltStoreWithoutAdoptFlag(t *testing.T) {
 	}
 }
 
-func TestRigPathSelectsHTTPBackend(t *testing.T) {
+func TestPathSelectsHTTPBackend(t *testing.T) {
 	deps, _, _ := implicitAdoptDeps(t)
 	connected := t.TempDir()
-	writeConnectedStore(t, connected, "")
+	writeConnectedStore(t, connected)
 	dolt := t.TempDir()
 	writePartialStore(t, dolt)
 
-	if !RigPathSelectsHTTPBackend(deps.FS, connected) {
+	if !PathSelectsHTTPBackend(deps.FS, connected) {
 		t.Fatal("a bd-connected folder must select http")
 	}
-	if RigPathSelectsHTTPBackend(deps.FS, dolt) {
+	if PathSelectsHTTPBackend(deps.FS, dolt) {
 		t.Fatal("a Dolt folder must not select http")
 	}
-	if RigPathSelectsHTTPBackend(deps.FS, t.TempDir()) {
+	if PathSelectsHTTPBackend(deps.FS, t.TempDir()) {
 		t.Fatal("a folder without .beads must not select http")
 	}
 }

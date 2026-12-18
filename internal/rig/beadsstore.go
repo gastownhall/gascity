@@ -102,10 +102,10 @@ func adoptablePrefix(rigPath, prefix string, inConfigYAML bool) adoptedStorePref
 		rigPath, prefix, where, "bd rename-prefix "+lower, rigPath, alsoConfigYAML)}
 }
 
-// RigPathSelectsHTTPBackend reports whether rigPath's own .beads/metadata.json
+// PathSelectsHTTPBackend reports whether rigPath's own .beads/metadata.json
 // selects the http backend, i.e. `bd connect` attached the folder to a remote
 // project. Such a store has nothing local to initialize, so `gc rig add`
 // adopts it without --adopt (gastownhall/gascity#10101 item 2).
-func RigPathSelectsHTTPBackend(fs fsys.FS, rigPath string) bool {
+func PathSelectsHTTPBackend(fs fsys.FS, rigPath string) bool {
 	return contract.ScopeSelectsHTTPBackend(fs, rigPath)
 }

@@ -83,7 +83,7 @@ func Provision(deps Deps, req ProvisionRequest) (config.Rig, ProvisionResult, er
 	// is adopted without --adopt (gastownhall/gascity#10101 item 2). A Dolt
 	// store still needs the explicit flag.
 	implicitHTTPAdopt := false
-	if !req.Adopt && rigPathExists && RigPathSelectsHTTPBackend(fs, rigPath) {
+	if !req.Adopt && rigPathExists && PathSelectsHTTPBackend(fs, rigPath) {
 		req.Adopt = true
 		implicitHTTPAdopt = true
 	}
