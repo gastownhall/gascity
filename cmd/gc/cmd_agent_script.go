@@ -775,8 +775,9 @@ func runAgentScriptCommandInStore(stdout, stderr io.Writer, dir string, env []st
 	}
 	if name == "bd" {
 		// bd_claim and bd_update run bd by this name; the stamp counts the launch
-		// for the recursion fuse (beads.GuardBdLaunch).
-		guarded, err := beads.GuardBdLaunch(name, cmd.Env)
+		// for the recursion fuse (beads.GuardBdLaunch), which names the resolved
+		// binary (cmd.Path) in a refusal.
+		guarded, err := beads.GuardBdLaunch(cmd.Path, cmd.Env)
 		if err != nil {
 			return err
 		}
