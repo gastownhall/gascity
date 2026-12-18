@@ -814,6 +814,17 @@ func checkHardDependencies(cityPath string) []missingDep {
 				continue
 			}
 			ver, ok, reason := depVersionInRange(d.name, line, d.minVersion, d.maxVersionExclusive)
+			if ver != "" && ok && d.name == "bd" {
+				// An http scope raises the floor to bdHTTPMinVersion; any
+				// other city takes the range check alone.
+				if v := classifyBDVersionLine(line); bdRefusedForHTTPScope(v, cityPath) {
+					if bdVersionGuardWarnOnly() {
+						bdVersionGuardWarn(bdHTTPFloorWarning(v, bdBinary))
+						continue
+					}
+					missing = append(missing, missingDep{name: bdHTTPFloorRefusal(v, bdBinary)})
+				}
+			}
 			if ver == "" || ok {
 				continue
 			}
