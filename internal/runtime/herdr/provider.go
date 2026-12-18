@@ -924,6 +924,7 @@ func processTreeAlive(shellPID int, fg []proc, processNames []string, sessionID 
 // A failed read is not an absence: the result is running, confirmed absent
 // (zero Liveness, nil error), or unknown (zero Liveness and an error wrapping
 // runtime.ErrRuntimeUnavailable; see readFailure). It claims no freshness.
+// processNames is ignored: Alive comes from herdr's agent status, which the inventory lane's probeProcesses also reads.
 func (p *Provider) ObserveLivenessWithError(name string, _ []string) (runtime.Liveness, error) {
 	if strings.TrimSpace(name) == "" {
 		return runtime.Liveness{}, nil
