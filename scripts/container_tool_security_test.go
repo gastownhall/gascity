@@ -1040,7 +1040,8 @@ func staleKubectlWaiverStatements(pin string, doc trivyIgnoreDoc) []string {
 const kubectlPinFloor = "v1.38.0"
 
 // TestKubectlPinClearsCVE202639821 holds the kubectl pin at or above the
-// selected minimum release, built with x/net >= 0.57.0, and keeps
+// selected minimum release, built with Go 1.27.5, x/net >= 0.63.0 and
+// x/text >= 0.44.0, and keeps
 // CVE-2026-39821 out of the kubectl waivers: the finding has a fix, so the way
 // to clear it is the pin, never a waiver.
 func TestKubectlPinClearsCVE202639821(t *testing.T) {
@@ -1056,7 +1057,7 @@ func TestKubectlPinClearsCVE202639821(t *testing.T) {
 		t.Fatal("contrib/k8s/Dockerfile.controller has no ARG KUBECTL_VERSION=; the kubectl pin moved and this guard must follow it")
 	}
 	if !semverAtLeast(parseModuleSemver(t, pin), parseModuleSemver(t, kubectlPinFloor)) {
-		t.Errorf("contrib/k8s/Dockerfile.controller pins kubectl %s, below %s, the selected minimum release (built with golang.org/x/net >= 0.57.0 and Go 1.26.10); older releases carry CVE-2026-39821 (HIGH) and the container scan fails gc-controller on it", pin, kubectlPinFloor)
+		t.Errorf("contrib/k8s/Dockerfile.controller pins kubectl %s, below %s, the selected minimum release (built with Go 1.27.5, golang.org/x/net >= 0.63.0 and golang.org/x/text >= 0.44.0); older releases carry CVE-2026-39821 (HIGH) and the container scan fails gc-controller on it", pin, kubectlPinFloor)
 	}
 
 	var doc trivyIgnoreDoc
