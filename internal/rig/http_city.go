@@ -28,17 +28,19 @@ func httpCityRigWarning(fs fsys.FS, cityPath, rigPath, name string) string {
 	}
 	return fmt.Sprintf("warning: %s, but %s is not connected, so rig %q gets a local Dolt store. "+
 		"A rig does not inherit its city's project: each rig needs its own Beads Cloud project. "+
-		"To put this rig on Beads Cloud, create a project for it and connect the folder before adding it:\n"+
-		"  cd %s && bd connect <rig-project-url>\n"+
+		"To move this rig onto Beads Cloud, create a project for it, then:\n"+
+		"  gc rig remove %s\n"+
+		"  cd %s && bd connect --force <rig-project-url>\n"+
 		"  gc rig add %s\n"+
-		"(remove a rig already added with a local store first: gc rig remove %s)",
-		city, rigPath, name, rigPath, rigPath, name)
+		"(--force because this add leaves a local store in %s; next time, run bd connect in the folder before gc rig add)",
+		city, rigPath, name, name, rigPath, rigPath, filepath.Join(rigPath, ".beads"))
 }
 
 // httpScopeTargetURL reads the server URL `bd connect` recorded in the
-// scope's .beads/http_target.json, with any userinfo stripped so a credential
-// typed into the URL is never echoed. Returns "" when the sidecar is missing
-// or unreadable; the warning does not depend on it.
+// scope's .beads/http_target.json and returns only its scheme, host and path:
+// userinfo, query and fragment are dropped so a credential typed into the URL
+// is never echoed. Returns "" when the sidecar is missing or unreadable, or
+// the URL is not http(s); the warning does not depend on it.
 func httpScopeTargetURL(fs fsys.FS, scopeRoot string) string {
 	data, err := fs.ReadFile(filepath.Join(scopeRoot, ".beads", "http_target.json"))
 	if err != nil {
@@ -55,9 +57,9 @@ func httpScopeTargetURL(fs fsys.FS, scopeRoot string) string {
 		return ""
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return ""
 	}
-	u.User = nil
-	return u.String()
+	clean := url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}
+	return clean.String()
 }

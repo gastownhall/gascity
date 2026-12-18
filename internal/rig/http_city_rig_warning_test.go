@@ -57,7 +57,7 @@ func findHTTPCityWarning(steps []ProvisionStep) (ProvisionStep, bool) {
 func TestProvisionWarnsUnconnectedRigUnderHTTPCity(t *testing.T) {
 	cityPath := t.TempDir()
 	// userinfo in a recorded URL must never be echoed.
-	writeHTTPScope(t, cityPath, "https://tok:secret@beads.example.test/v0/projects/city1")
+	writeHTTPScope(t, cityPath, "https://tok:secret@beads.example.test/v0/projects/city1?token=qsecret#fragsecret")
 	deps, steps := httpCityWarningDeps(t, cityPath)
 	rigPath := t.TempDir()
 
@@ -71,8 +71,9 @@ func TestProvisionWarnsUnconnectedRigUnderHTTPCity(t *testing.T) {
 	}
 	for _, want := range []string{
 		"its own Beads Cloud project",
-		"cd " + rigPath + " && bd connect <rig-project-url>",
-		"gc rig add " + rigPath,
+		"gc rig remove app\n",
+		"cd " + rigPath + " && bd connect --force <rig-project-url>\n",
+		"gc rig add " + rigPath + "\n",
 		"https://beads.example.test/v0/projects/city1",
 		"local Dolt store",
 	} {
@@ -80,8 +81,10 @@ func TestProvisionWarnsUnconnectedRigUnderHTTPCity(t *testing.T) {
 			t.Errorf("warning missing %q:\n%s", want, step.Detail)
 		}
 	}
-	if strings.Contains(step.Detail, "secret") {
-		t.Fatalf("warning leaked URL userinfo:\n%s", step.Detail)
+	for _, leak := range []string{"secret", "?", "#"} {
+		if strings.Contains(step.Detail, leak) {
+			t.Fatalf("warning leaked URL userinfo, query or fragment (%q):\n%s", leak, step.Detail)
+		}
 	}
 	found := false
 	for _, w := range res.Warnings {
@@ -149,7 +152,54 @@ func TestProvisionHTTPCityWarningWithoutTargetURL(t *testing.T) {
 		t.Fatalf("Provision: %v", err)
 	}
 	step, ok := findHTTPCityWarning(*steps)
-	if !ok || !strings.Contains(step.Detail, "bd connect <rig-project-url>") {
+	if !ok || !strings.Contains(step.Detail, "bd connect --force <rig-project-url>") {
 		t.Fatalf("steps = %+v, want the warning even without a readable city URL", *steps)
 	}
+}
+
+func TestHTTPScopeTargetURLKeepsOnlyHTTPSchemeHostPath(t *testing.T) {
+	deps, _ := httpCityWarningDeps(t, t.TempDir())
+	for raw, want := range map[string]string{
+		"https://u:p@beads.example.test/v0/p1?k=v#f": "https://beads.example.test/v0/p1",
+		"http://127.0.0.1:8080":                      "http://127.0.0.1:8080",
+		"file:///etc/passwd":                         "",
+		"javascript://host/x":                        "",
+		"ftp://beads.example.test/p":                 "",
+		"not a url":                                  "",
+	} {
+		dir := t.TempDir()
+		writeHTTPScope(t, dir, raw)
+		if got := httpScopeTargetURL(deps.FS, dir); got != want {
+			t.Errorf("httpScopeTargetURL(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+// A re-add of a rig that is already registered never warns: the operator has
+// already been told, and a re-add creates no new store.
+func TestProvisionNoHTTPCityWarningOnReAdd(t *testing.T) {
+	cityPath := t.TempDir()
+	writeHTTPScope(t, cityPath, "https://beads.example.test/v0/projects/city1")
+	deps, steps := httpCityWarningDeps(t, cityPath)
+	rigPath := t.TempDir()
+	deps.Cfg = &config.City{Rigs: []config.Rig{{Name: "app", Path: rigPath, Prefix: "ap"}}}
+
+	if _, _, err := Provision(deps, ProvisionRequest{Name: "app", Path: rigPath}); err != nil {
+		t.Fatalf("Provision re-add: %v", err)
+	}
+	if _, ok := findHTTPCityWarning(*steps); ok {
+		t.Fatalf("a re-add must not warn: %+v", *steps)
+	}
+	if _, ok := findStepNamed(*steps, "banner", "Re-initializing rig 'app'"); !ok {
+		t.Fatalf("steps = %+v, want the re-add path", *steps)
+	}
+}
+
+func findStepNamed(steps []ProvisionStep, name, detail string) (ProvisionStep, bool) {
+	for _, s := range steps {
+		if s.Name == name && strings.Contains(s.Detail, detail) {
+			return s, true
+		}
+	}
+	return ProvisionStep{}, false
 }
