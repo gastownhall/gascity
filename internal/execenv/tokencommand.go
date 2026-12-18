@@ -119,8 +119,11 @@ func TokenCommandReferencesHome(value string) bool {
 //     and an operator variable must not silently redirect or reconfigure
 //     the bd that runs the command;
 //   - secret-named variables, by execenv.IsSensitiveKey and by a secret-shaped
-//     name segment (tokenCommandSecretSegments: BEADS_CLOUD_KEY,
-//     BEADS_CLIENT_PASS, ...). gc strips secrets from every inherited child
+//     name segment, compared upper-cased: one that contains KEY, PASS, CRED,
+//     SECRET, TOKEN, JWT, BEARER, AUTH, SESSION or COOKIE
+//     (tokenCommandSecretSubstrings: BEADS_CLOUD_KEY, BEADS_APIKEY,
+//     BEADS_CREDS, BEADS_cloud_key), or is exactly PW, PIN, OTP, PRIV,
+//     PRIVATE, ... (tokenCommandSecretSegments). gc strips secrets from every inherited child
 //     environment and does not reopen that door implicitly; a command should
 //     read a secret from a 0600 file by absolute path instead.
 //
@@ -142,10 +145,17 @@ var (
 		"BEADS_PRIME_TIMEOUT": true, "BEADS_PRODUCTION_PORT": true,
 		"BEADS_SKIP_IDENTITY_CHECK": true, "BEADS_TIP_SEED": true,
 	}
+	// tokenCommandSecretSubstrings refuse a name any of whose upper-cased
+	// segments CONTAINS one of them (BEADS_APIKEY, BEADS_CREDS, BEADS_JWT).
+	tokenCommandSecretSubstrings = []string{
+		"KEY", "PASS", "CRED", "SECRET", "TOKEN", "JWT", "BEARER", "AUTH",
+		"SESSION", "COOKIE",
+	}
+	// tokenCommandSecretSegments refuse a name with one of these exact
+	// upper-cased segments; they are too short to match as substrings.
 	tokenCommandSecretSegments = map[string]bool{
-		"KEY": true, "KEYS": true, "PASS": true, "PASSWD": true, "PWD": true,
-		"PASSPHRASE": true, "SESSION": true, "PAT": true, "AUTH": true,
-		"COOKIE": true, "CERT": true, "SIGNATURE": true,
+		"PW": true, "PWD": true, "PIN": true, "OTP": true, "PRIV": true,
+		"PRIVATE": true, "PAT": true, "CERT": true, "SIGNATURE": true,
 	}
 )
 
@@ -168,9 +178,14 @@ func TokenCommandForwardable(name string) bool {
 			return false
 		}
 	}
-	for _, segment := range strings.Split(name, "_") {
+	for _, segment := range strings.Split(strings.ToUpper(name), "_") {
 		if tokenCommandSecretSegments[segment] {
 			return false
+		}
+		for _, secret := range tokenCommandSecretSubstrings {
+			if strings.Contains(segment, secret) {
+				return false
+			}
 		}
 	}
 	return true

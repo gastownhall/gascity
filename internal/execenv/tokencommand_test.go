@@ -67,16 +67,29 @@ func TestTokenCommandForwardable(t *testing.T) {
 		"BEADS_CLOUD_API_KEY": false, // IsSensitiveKey
 		"BEADS_CLIENT_SECRET": false,
 		"BEADS_SESSION":       false,
-		"HTTPS_PROXY":         false, // not BEADS_*
-		"https_proxy":         false,
-		"NODE_OPTIONS":        false,
-		"MY_AUDIENCE":         false,
-		"HOME":                false, // pinned separately, never forwarded as-is
-		"PATH":                false,
-		"IFS":                 false,
-		"BASH_ENV":            false,
-		"LD_PRELOAD":          false,
-		"GC_CITY":             false,
+		// Upper-cased, substring segment matching (#10117 delta review).
+		"BEADS_CREDS":          false,
+		"BEADS_cloud_key":      false,
+		"BEADS_Cloud_Pass":     false,
+		"BEADS_JWT":            false,
+		"BEADS_APIKEY":         false,
+		"BEADS_BEARER":         false,
+		"BEADS_PW":             false,
+		"BEADS_CLOUD_PIN":      false,
+		"BEADS_OTP":            false,
+		"BEADS_PRIVATE_DATA":   false,
+		"BEADS_CLOUD_AUDIENCE": true,
+		"BEADS_CLOUD_URL":      true,
+		"HTTPS_PROXY":          false, // not BEADS_*
+		"https_proxy":          false,
+		"NODE_OPTIONS":         false,
+		"MY_AUDIENCE":          false,
+		"HOME":                 false, // pinned separately, never forwarded as-is
+		"PATH":                 false,
+		"IFS":                  false,
+		"BASH_ENV":             false,
+		"LD_PRELOAD":           false,
+		"GC_CITY":              false,
 		// bd v1.4.0's own keys: credential, command, redirect, output, Dolt.
 		"BEADS_DIR":                     false,
 		"BEADS_DB":                      false,
