@@ -699,6 +699,7 @@ go_test(
         "bd_env_proxied_test.go",
         "bd_env_test.go",
         "bd_gc_binary_pin_test.go",
+        "bd_hosted_own_close_stamping_test.go",
         "bd_hosted_session_verbs_dobd_test.go",
         "bd_hosted_session_verbs_test.go",
         "bd_mistyped_metadata_test.go",

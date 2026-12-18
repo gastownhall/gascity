@@ -77,6 +77,15 @@ esac
 // argv log and the state directory.
 func hostedPassthroughCity(t *testing.T, status, assignee string) (logPath, stateDir string) {
 	t.Helper()
+	return hostedFakeBdCity(t, hostedPassthroughFakeBd, map[string]string{"status": status, "assignee": assignee})
+}
+
+// hostedFakeBdCity is a `bd connect`ed city whose bd on PATH is script, with
+// @LOG@ and @STATE@ replaced by the argv log and a state directory seeded
+// from state (one file per entry). It returns the log and the state
+// directory.
+func hostedFakeBdCity(t *testing.T, script string, state map[string]string) (logPath, stateDir string) {
+	t.Helper()
 	clearInheritedBeadsEnv(t)
 	origCityFlag, origRigFlag, origProbe := cityFlag, rigFlag, bdBeadExists
 	t.Cleanup(func() { cityFlag, rigFlag, bdBeadExists = origCityFlag, origRigFlag, origProbe })
@@ -98,11 +107,11 @@ func hostedPassthroughCity(t *testing.T, status, assignee string) (logPath, stat
 	binDir := t.TempDir()
 	stateDir = t.TempDir()
 	logPath = filepath.Join(binDir, "log")
-	script := strings.NewReplacer("@LOG@", logPath, "@STATE@", stateDir).Replace(hostedPassthroughFakeBd)
+	script = strings.NewReplacer("@LOG@", logPath, "@STATE@", stateDir).Replace(script)
 	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte(script), 0o755); err != nil { //nolint:gosec // test fixture must be executable
 		t.Fatal(err)
 	}
-	for name, value := range map[string]string{"status": status, "assignee": assignee} {
+	for name, value := range state {
 		if err := os.WriteFile(filepath.Join(stateDir, name), []byte(value), 0o644); err != nil {
 			t.Fatal(err)
 		}

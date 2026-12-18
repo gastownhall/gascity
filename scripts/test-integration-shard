@@ -124,6 +124,7 @@ cmd_gc_integration_tests=(
   TestControllerDiscoversAddedCronOrderWithoutRestart
   TestD38StampingHopGcBdVerbsServeTheSessionsOwnBead
   TestD38StampingHopHookClaimKeepsEachAgentAsHolder
+  TestD38StampingHopSessionClosesItsOwnGuardedClaim
   TestManagedBdRigProviderStoreRecoversAfterHardKillPortRebind
   TestManagedBeadsNativeCLICompatibility
   TestPhase2WorkerCoreRealTransportProof

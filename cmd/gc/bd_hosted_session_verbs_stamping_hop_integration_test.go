@@ -167,3 +167,63 @@ func TestD38StampingHopGcBdVerbsServeTheSessionsOwnBead(t *testing.T) {
 		t.Fatalf("%s = %s/%q after the refusals, want open and unassigned", next, status, assignee)
 	}
 }
+
+// TestD38StampingHopSessionClosesItsOwnGuardedClaim is the #10101 item 1
+// pre-release check on the wire: through a hop that stamps the top-level
+// actor with the token's subject and forwards patch.assignee untouched (the
+// gateway's StampOn, beads-team-server internal/v0gw/stamp.go), a session
+// claims with `gc hook --claim` and closes its own bead with `gc bd close`.
+// The claim write reaches bd serve attributed to the subject with the session
+// in patch.assignee; the close lands, keeps the session as the holder, and is
+// attributed to the subject too.
+func TestD38StampingHopSessionClosesItsOwnGuardedClaim(t *testing.T) {
+	bdPath := beadstest.RequireStampingHopTools(t, os.Getenv("GC_TEST_BD_BIN"))
+	hop := beadstest.StartStampingHop(t, bdPath)
+	dir := hop.ClientDir()
+	id := hop.Create("own close")
+	before := len(hop.Writes())
+
+	claimed, ok, err := hookClaimWithBdStore(context.Background(), dir, d38HopEnv(hop, hostedAgentA), id, hostedAgentA)
+	if err != nil || !ok || claimed.Assignee != hostedAgentA {
+		t.Fatalf("A's hook claim of %s = (%+v, %v, %v), want won by %s", id, claimed, ok, err, hostedAgentA)
+	}
+	var claimWrites int
+	for _, w := range hop.Writes()[before:] {
+		assignee, carried := w.PatchAssignee()
+		if !carried {
+			continue
+		}
+		claimWrites++
+		if assignee != hostedAgentA || w.Member("actor") != beadstest.StampingHopSubject {
+			t.Fatalf("claim write %s reached bd serve as actor=%q patch.assignee=%q, want actor=%s patch.assignee=%s",
+				w.Route, w.Member("actor"), assignee, beadstest.StampingHopSubject, hostedAgentA)
+		}
+	}
+	if claimWrites == 0 {
+		t.Fatalf("no write carried patch.assignee to bd serve; writes: %+v", hop.Writes()[before:])
+	}
+
+	deps := bdHostedSessionDepsForScope(dir, bdPath, d38HopEnv(hop, hostedAgentA))
+	deps.getenv = hostedA.getenv
+	var stdout, stderr bytes.Buffer
+	result := bdHostedSessionVerb([]string{"close", id, "--reason", "Done: shipped"}, deps, &stdout, &stderr)
+	if result.served || len(result.args) < 3 || result.args[1] != "--force" || !strings.HasPrefix(result.args[2], "--if-revision=") {
+		t.Fatalf("A's close = %+v (stderr %q), want the forced, fenced own close", result, stderr.String())
+	}
+	beforeClose := len(hop.Writes())
+	if _, errOut, code := hop.Bd(hostedAgentA, result.args...); code != 0 {
+		t.Fatalf("A's own close: exit %d: %s", code, errOut)
+	}
+	if status, assignee := hop.Row(id); status != "closed" || assignee != hostedAgentA {
+		t.Fatalf("%s = %s/%q, want closed with holder %s", id, status, assignee, hostedAgentA)
+	}
+	closeWrites := hop.Writes()[beforeClose:]
+	if len(closeWrites) == 0 {
+		t.Fatal("the close sent no stamped write")
+	}
+	for _, w := range closeWrites {
+		if w.Member("actor") != beadstest.StampingHopSubject {
+			t.Fatalf("close write %s reached bd serve as actor=%q, want %s", w.Route, w.Member("actor"), beadstest.StampingHopSubject)
+		}
+	}
+}
