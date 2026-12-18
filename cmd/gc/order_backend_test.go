@@ -243,23 +243,50 @@ func TestOrderListReportsInapplicableOrders(t *testing.T) {
 		t.Fatalf("doOrderListJSON = %d", code)
 	}
 	var payload struct {
-		Orders []struct {
-			Name            string   `json:"name"`
-			RequiresBackend []string `json:"requires_backend"`
-			Inapplicable    string   `json:"inapplicable"`
-		} `json:"orders"`
+		Orders []map[string]any `json:"orders"`
 	}
 	if err := json.Unmarshal(js.Bytes(), &payload); err != nil {
 		t.Fatalf("decode: %v\n%s", err, js.String())
 	}
 	got := map[string]string{}
 	for _, o := range payload.Orders {
-		got[o.Name] = o.Inapplicable
-		if o.Name == "dolt-only" && strings.Join(o.RequiresBackend, ",") != "dolt" {
-			t.Fatalf("requires_backend = %v, want [dolt]", o.RequiresBackend)
+		name, _ := o["name"].(string)
+		inapplicable, _ := o["inapplicable"].(string)
+		got[name] = inapplicable
+		// v1.5.4: requires_backend is not emitted, so a Dolt city's JSON stays
+		// byte-identical to v1.5.3's.
+		if _, ok := o["requires_backend"]; ok {
+			t.Fatalf("order %q JSON carries requires_backend: %v", name, o)
 		}
 	}
 	if got["dolt-only"] != "backend http" || got["anywhere"] != "" {
 		t.Fatalf("inapplicable = %v, want dolt-only=backend http, anywhere empty", got)
+	}
+}
+
+// v1.5.4 keeps gc order list/show --json byte-identical on a Dolt city: an
+// order that declares requires_backend carries neither requires_backend nor
+// inapplicable.
+func TestOrderJSONOnDoltCityCarriesNoBackendKeys(t *testing.T) {
+	cityPath := orderBackendTestCity(t, `{"database":"dolt","backend":"dolt","dolt_database":"hq"}`)
+	cfg := &config.City{}
+	aa := []orders.Order{
+		{Name: "dolt-only", Trigger: "cooldown", Interval: "1m", Exec: "true", RequiresBackend: []string{"dolt"}},
+		{Name: "sql-reader", Trigger: "cooldown", Interval: "1m", Exec: "true", RequiresBackend: []string{"dolt", "doltlite", "postgres"}},
+	}
+	var list bytes.Buffer
+	if code := doOrderListJSON(cityPath, cfg, aa, &list); code != 0 {
+		t.Fatalf("doOrderListJSON = %d", code)
+	}
+	var show, showErr bytes.Buffer
+	if code := doOrderShowJSON(cityPath, cfg, aa, "dolt-only", "", &show, &showErr); code != 0 {
+		t.Fatalf("doOrderShowJSON = %d: %s", code, showErr.String())
+	}
+	for label, out := range map[string]string{"list": list.String(), "show": show.String()} {
+		for _, key := range []string{`"requires_backend"`, `"inapplicable"`} {
+			if strings.Contains(out, key) {
+				t.Fatalf("gc order %s --json on a Dolt city carries %s:\n%s", label, key, out)
+			}
+		}
 	}
 }

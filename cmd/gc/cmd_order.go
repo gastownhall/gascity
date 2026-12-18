@@ -552,8 +552,6 @@ type orderJSON struct {
 	Source       string            `json:"source,omitempty"`
 	FormulaLayer string            `json:"formula_layer,omitempty"`
 	Env          map[string]string `json:"env,omitempty"`
-	// RequiresBackend is the order's requires_backend declaration.
-	RequiresBackend []string `json:"requires_backend,omitempty"`
 	// Inapplicable is set ("backend <name>") when the order's scope uses a
 	// backend its requires_backend rules out: the dispatcher does not run it
 	// there.
@@ -639,8 +637,6 @@ func orderToJSON(a orders.Order) orderJSON {
 		Source:       a.Source,
 		FormulaLayer: a.FormulaLayer,
 		Env:          a.Env,
-
-		RequiresBackend: a.RequiresBackend,
 	}
 }
 
