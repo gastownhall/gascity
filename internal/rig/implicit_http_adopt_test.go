@@ -115,9 +115,9 @@ func TestProvisionStillRefusesDoltStoreWithoutAdoptFlag(t *testing.T) {
 	}
 }
 
-func hasStep(steps []ProvisionStep, name string) bool {
+func hasImplicitAdoptStep(steps []ProvisionStep) bool {
 	for _, s := range steps {
-		if s.Name == name {
+		if s.Name == "implicit-adopt" {
 			return true
 		}
 	}
@@ -135,7 +135,7 @@ func TestProvisionAPIAddNeverImplicitlyAdopts(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "already contains a beads store; use --adopt to register it") {
 		t.Fatalf("err = %v, want the --adopt refusal for an API add", err)
 	}
-	if hasStep(*steps, "implicit-adopt") || res.Adopted {
+	if hasImplicitAdoptStep(*steps) || res.Adopted {
 		t.Fatalf("an API add implicitly adopted: %+v", *steps)
 	}
 }
@@ -157,7 +157,7 @@ func TestProvisionNeverImplicitlyAdoptsAClonedFolder(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "already contains a beads store") {
 		t.Fatalf("err = %v, want the store refusal for a cloned connected folder", err)
 	}
-	if hasStep(*steps, "implicit-adopt") {
+	if hasImplicitAdoptStep(*steps) {
 		t.Fatalf("a cloned folder was implicitly adopted: %+v", *steps)
 	}
 }
@@ -175,7 +175,7 @@ func TestProvisionHTTPMetadataWithoutSidecarIsNotAdopted(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "already contains a beads store") {
 		t.Fatalf("err = %v, want the store refusal without http_target.json", err)
 	}
-	if hasStep(*steps, "implicit-adopt") {
+	if hasImplicitAdoptStep(*steps) {
 		t.Fatalf("metadata alone was implicitly adopted: %+v", *steps)
 	}
 }
@@ -195,7 +195,7 @@ func TestProvisionReAddIsNotImplicitlyAdopted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-add: %v", err)
 	}
-	if hasStep(*steps, "implicit-adopt") || res.Adopted {
+	if hasImplicitAdoptStep(*steps) || res.Adopted {
 		t.Fatalf("a re-add was implicitly adopted: %+v", *steps)
 	}
 }
