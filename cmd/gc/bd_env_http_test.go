@@ -19,6 +19,8 @@ func writeHTTPScopeMetadata(t *testing.T, scope string) {
 // requireHTTPBackendEnv asserts the shape of the http arm: no forced backend
 // (bd reads metadata.json and the sidecar itself) and every projected Dolt key
 // present but empty, so a tmux session drops values inherited from the server.
+// BEADS_CREDENTIALS_FILE is also an input to bd's http credential ladder, which
+// the arm carries (bd_env_http_credentials_test.go), so it is not checked here.
 func requireHTTPBackendEnv(t *testing.T, env map[string]string) {
 	t.Helper()
 	for _, key := range projectedBeadsBackendEnvKeys {
@@ -27,6 +29,12 @@ func requireHTTPBackendEnv(t *testing.T, env map[string]string) {
 		}
 	}
 	for _, key := range projectedDoltEnvKeys {
+		if containsString(httpBackendCredentialEnvKeys, key) {
+			if _, ok := env[key]; !ok {
+				t.Fatalf("%s absent; want it present (projected or explicitly empty)", key)
+			}
+			continue
+		}
 		v, ok := env[key]
 		if !ok {
 			t.Fatalf("%s absent; want an explicit empty so a session drops a stale value", key)

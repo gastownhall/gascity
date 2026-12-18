@@ -53,11 +53,16 @@ func setExecProjectedBackendEnvEmpty(env map[string]string) {
 // path (setExecProjectedBackendEnvEmpty) deliberately keeps the original key
 // set so it never blanks an ambient credential command for providers that skip
 // the copy.
+//
+// The http credential inputs (httpBackendCredentialEnvKeys) are carried the
+// same way: only the http arm puts them in a source map, so the copy is a
+// no-op for every other backend.
 func execProjectedBackendCopyKeys() []string {
-	return append(execProjectedBackendEnvKeys(),
+	keys := append(execProjectedBackendEnvKeys(),
 		"BEADS_DOLT_CREDENTIAL_COMMAND",
 		registryCredentialProviderEnv,
 	)
+	return append(keys, httpBackendCredentialEnvKeys...)
 }
 
 func copyExecProjectedBackendEnv(dst, src map[string]string) {
