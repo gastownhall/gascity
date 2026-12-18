@@ -571,8 +571,8 @@ city() {
   fi
   GCX_CAP=$T_QUERY gcx dolt config --global --add user.name gc-k8s-harness >/dev/null 2>&1 || true
   GCX_CAP=$T_QUERY gcx dolt config --global --add user.email gc-k8s-harness@example.com >/dev/null 2>&1 || true
-  # WORKAROUND(example-city, contrib/k8s/example-city.toml): the example city has no
-  # [providers.claude], an unknown isolation key and no agents, and `gc init --file`
+  # WORKAROUND(example-city, contrib/k8s/example-city.toml): `gc init --file` copies
+  # only city.toml (not the pack.toml and agents/ the example's root pack needs) and
   # cannot be combined with --dolt-*; init minimal and add the [session] it documents.
   # WORKAROUND(split-remote-stage, cmd/gc/cmd_init.go): with bd >= 1.3.2 a new city is
   # split (sessions, mail, orders, workflows in SQLite under .gc/store). gc init only
