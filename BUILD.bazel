@@ -293,6 +293,7 @@ go_library(
 # Repo-root metadata consumed as runfiles by repo-lint tests (//scripts,
 # //scripts/cipolicy, //scripts/prwatchdog, //test/qualification, ...).
 exports_files([
+    ".bazelignore",
     ".bazelrc",
     ".bazelversion",
     "MODULE.bazel",
@@ -311,6 +312,7 @@ exports_files([
 filegroup(
     name = "repo_meta",
     srcs = [
+        ":.bazelignore",
         ":.gitignore",
         ":.golangci.yml",
         ":.trivyignore.yaml",
