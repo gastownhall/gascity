@@ -28,11 +28,14 @@ import (
 // agent sessions, exec orders, gates and the supervisor unit:
 //
 //   - BEADS_HTTP_TOKEN: a static, host-scoped bearer ("host[:port]=token").
-//     Passed through only when the operator set it; gc never synthesizes,
-//     resolves or caches one.
+//     Passed through only when the operator set it. The one exception is a
+//     controller's own bd children, which get the controller's cached
+//     token-command bearer here when the operator set none
+//     (bd_http_token_reuse.go).
 //   - BEADS_HTTP_TOKEN_COMMAND: a host-scoped helper ("host[:port]=command").
 //     bd runs it once per process, so a rotated token reaches the next bd
-//     process with no gc restart.
+//     process with no gc restart. A controller runs it for its own bd
+//     children and reuses the result until near its expiry.
 //   - BEADS_CREDENTIALS_FILE: bd's [host:port]-keyed credentials file. When
 //     the operator names none, gc projects bd's default file resolved against
 //     its own HOME (see httpBackendCredentialsFile), so a child whose HOME
