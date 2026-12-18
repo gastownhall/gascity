@@ -41,7 +41,9 @@ func (c *startupHealthEpisodesCheck) Fix(_ *doctor.CheckContext) error { return 
 // malformed episode (no session name recorded) is reported on its own since
 // it cannot be attributed to a session. ep.LastDetail is deliberately never
 // copied into the result: provider error text can carry secrets (tokens,
-// credentials) and must stay out of Message/Details/FixHint.
+// credentials) and must stay out of Message/Details/FixHint. An over-threshold
+// episode that is dormant (see startupHealthEpisodeDormant) is a WARN; any
+// active or malformed episode makes the check an ERROR.
 func (c *startupHealthEpisodesCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 	store, err := c.newStore(c.cityPath)
 	if err != nil {
@@ -59,25 +61,57 @@ func (c *startupHealthEpisodesCheck) Run(_ *doctor.CheckContext) *doctor.CheckRe
 	}
 
 	now := time.Now()
-	var details []string
+	var active, dormant []string
 	for _, ep := range episodes {
 		if ep.SessionName == "" {
-			details = append(details, fmt.Sprintf("malformed startup-health episode: missing session name (consecutive=%d)", ep.ConsecutiveCount))
+			active = append(active, fmt.Sprintf("malformed startup-health episode: missing session name (consecutive=%d)", ep.ConsecutiveCount))
 			continue
 		}
 		activelyQuarantined := !ep.QuarantinedUntil.IsZero() && ep.QuarantinedUntil.After(now)
-		if ep.ConsecutiveCount >= defaultMaxWakeAttempts || activelyQuarantined {
-			details = append(details, formatStartupHealthEpisodeDetail(ep))
+		if ep.ConsecutiveCount < defaultMaxWakeAttempts && !activelyQuarantined {
+			continue
+		}
+		if startupHealthEpisodeDormant(ep, now) {
+			dormant = append(dormant, formatStartupHealthEpisodeDetail(ep))
+		} else {
+			active = append(active, formatStartupHealthEpisodeDetail(ep))
 		}
 	}
-	if len(details) == 0 {
+	if len(active) == 0 && len(dormant) == 0 {
 		return okCheck(c.Name(), "no active startup-health episodes")
 	}
+	if len(active) == 0 {
+		sort.Strings(dormant)
+		return warnCheck(c.Name(),
+			fmt.Sprintf("%d dormant startup-health episode(s): the hold is over and no start has been attempted since", len(dormant)),
+			"nothing is holding these sessions and no start has failed within the last hour; the episode clears automatically on the session's next successful start.",
+			dormant)
+	}
+	details := make([]string, 0, len(active)+len(dormant))
+	details = append(details, active...)
+	details = append(details, dormant...)
 	sort.Strings(details)
 	return errorCheck(c.Name(),
 		fmt.Sprintf("%d startup-health episode issue(s) found", len(details)),
 		"investigate the affected session's provider start failures; a malformed episode's bead metadata needs manual repair. The episode clears automatically on the session's next successful start.",
 		details)
+}
+
+// startupHealthDormantAfter is how long an episode's last failure must lie in
+// the past, with no hold in force, before the episode counts as dormant.
+const startupHealthDormantAfter = time.Hour
+
+// startupHealthEpisodeDormant reports whether an over-threshold episode is
+// stale rather than live: no hold is in force (StartHoldUntil, the later of
+// the quarantine and the retry backoff, is not after now) and the last
+// failure is more than startupHealthDormantAfter old, so nothing has tried
+// to start the session since. An episode with no recorded last failure cannot
+// be shown dormant and stays active.
+func startupHealthEpisodeDormant(ep session.StartupHealthEpisode, now time.Time) bool {
+	if ep.LastFailureAt.IsZero() || ep.StartHoldUntil().After(now) {
+		return false
+	}
+	return now.Sub(ep.LastFailureAt) > startupHealthDormantAfter
 }
 
 // formatStartupHealthEpisodeDetail renders one episode's diagnostic fields.
