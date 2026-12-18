@@ -437,7 +437,10 @@ func bdCommandIsReadOnly(args []string) bool {
 			if arg == "--" {
 				break
 			}
-			if name, _, _ := strings.Cut(arg, "="); name == "--claim" {
+			// Recognizes the claim flag only to refuse a retry; it never
+			// builds one (TestClaimCASStaysOnTheWorkerPullPath).
+			name, _, _ := strings.Cut(arg, "=")
+			if flag, long := strings.CutPrefix(name, "--"); long && flag == "claim" {
 				return false
 			}
 		}
