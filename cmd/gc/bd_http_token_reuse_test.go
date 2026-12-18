@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -456,5 +458,36 @@ func TestEnableControllerHTTPTokenReuseIsScopedToTheController(t *testing.T) {
 	release2()
 	if controllerHTTPTokens.Load() != nil {
 		t.Fatal("still enabled after the last controller released it")
+	}
+}
+
+// The real minter runs the operator's command through sh in gc's own
+// environment, and the controller runs it once for many children.
+func TestControllerHTTPTokenReuseRealCommandRunsOnce(t *testing.T) {
+	dir := t.TempDir()
+	counter := filepath.Join(dir, "mints")
+	t.Setenv("GC_TEST_TOKEN_SUFFIX", "from-gc-env")
+	command := fmt.Sprintf(`echo x >> %q; printf '{"access_token":"tok-%%s","expires_in":90}' "$GC_TEST_TOKEN_SUFFIX"`, counter)
+	broker := newHTTPTokenBroker(runHTTPTokenCommand, time.Now)
+	prev := controllerHTTPTokens.Swap(broker)
+	t.Cleanup(func() { controllerHTTPTokens.Store(prev) })
+
+	rec := &recordingBdBuild{}
+	env := map[string]string{"BEADS_HTTP_TOKEN_COMMAND": "beads.example.com=" + command}
+	runner := withControllerHTTPToken(context.Background(), env, rec.build)
+	for i := 0; i < 10; i++ {
+		if _, err := runner(dir, "bd", "list"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := os.ReadFile(counter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(data), "x"); got != 1 {
+		t.Fatalf("token command ran %d times for 10 children, want 1", got)
+	}
+	if got := rec.envs[9]["BEADS_HTTP_TOKEN"]; got != "beads.example.com=tok-from-gc-env" {
+		t.Fatalf("BEADS_HTTP_TOKEN = %q", got)
 	}
 }
