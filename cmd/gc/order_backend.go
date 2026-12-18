@@ -72,10 +72,21 @@ func orderInapplicableBackend(cityPath string, cfg *config.City, a orders.Order)
 		return "", false
 	}
 	backend := orderScopeBackendFn(cityPath, target.ScopeRoot)
-	if a.AppliesToBackend(backend) {
+	if !orderSkippedOnBackend(a, backend) {
 		return "", false
 	}
 	return backend, true
+}
+
+// orderSkippedOnBackend reports whether order a is inapplicable on a scope
+// whose store uses backend.
+//
+// v1.5.4 hotfix scope (gastownhall/gascity#10101 item 6a): main skips an order
+// on every backend its requires_backend does not name (#8037). The hotfix line
+// skips it only on an http scope, so a Dolt, doltlite, postgres or other city
+// dispatches, lists, checks and runs every order exactly as v1.5.3 did.
+func orderSkippedOnBackend(a orders.Order, backend string) bool {
+	return backend == "http" && !a.AppliesToBackend(backend)
 }
 
 // orderInapplicableLabel is how gc order list and gc doctor show an order

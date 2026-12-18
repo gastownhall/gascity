@@ -453,8 +453,10 @@ requires_backend = ["dolt"]
 
 The values are `dolt`, `doltlite`, `postgres` and `http`; any other value, or an
 empty list, fails validation. Omit the key and the order runs on every backend.
-For a scope whose store uses a backend the order does not name, gc never
-dispatches it. The controller logs it once per boot on its stderr,
+For an http scope (`bd connect`) when the order does not name `http`, gc never
+dispatches it. In the 1.5.x line, only http scopes apply this gate. A scope that
+uses any other backend runs every order as before, even one whose
+`requires_backend` does not name that backend. The controller logs it once per boot on its stderr,
 and `gc order list` and `gc doctor` show the order as
 `inapplicable (backend http)`. `gc order check` shows it as inapplicable and
 never due, a webhook that targets it is rejected, and `gc order run` refuses it

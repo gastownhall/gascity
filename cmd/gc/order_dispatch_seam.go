@@ -47,7 +47,7 @@ func (m *memoryOrderDispatcher) Dispatch(ctx context.Context, req orderdispatch.
 	// An order its scope's backend rules out is refused here exactly as the
 	// tick loop skips it: before any store is opened or bead written.
 	if a.RequiresBackend != nil {
-		if backend := orderScopeBackendFn(m.cityPath, target.ScopeRoot); !a.AppliesToBackend(backend) {
+		if backend := orderScopeBackendFn(m.cityPath, target.ScopeRoot); orderSkippedOnBackend(a, backend) {
 			m.reportInapplicable(a, target, backend)
 			return orderdispatch.DispatchResult{ScopedName: scoped, Rejected: true, Reason: orderInapplicableReason(a, backend)}, nil
 		}

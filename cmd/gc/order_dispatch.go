@@ -700,7 +700,7 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 				backend = orderScopeBackendFn(cityPath, target.ScopeRoot)
 				scopeBackends[target.ScopeRoot] = backend
 			}
-			if !a.AppliesToBackend(backend) {
+			if orderSkippedOnBackend(a, backend) {
 				m.reportInapplicable(a, target, backend)
 				continue
 			}
