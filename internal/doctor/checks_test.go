@@ -4495,3 +4495,32 @@ func TestDoltServerChecks_OnlyHTTPIsNotApplicable(t *testing.T) {
 		}
 	}
 }
+
+// TestRigDoltServerCheck_HTTPRigWithLeftoverExplicitEndpointIsNotApplicable is
+// the false failure v1.5.3 reports (gastownhall/gascity#10101): an http rig
+// whose config.yaml still records an explicit Dolt endpoint (left behind by
+// `bd connect --force` over a Dolt rig) was dialed at that endpoint and
+// failed "dolt server not reachable". bd serves the rig over http, so the
+// check is not applicable.
+func TestRigDoltServerCheck_HTTPRigWithLeftoverExplicitEndpointIsNotApplicable(t *testing.T) {
+	cityDir := setupCity(t, "[workspace]\nname = \"test\"\n\n[beads]\nprovider = \"bd\"\n")
+	writeScopeMetadata(t, cityDir, `{"database":"dolt","backend":"dolt","dolt_mode":"embedded","dolt_database":"hq"}`)
+	rigDir := filepath.Join(cityDir, "rigs", "httprig")
+	writeNonDoltScopeMetadata(t, rigDir)
+	if err := os.WriteFile(filepath.Join(rigDir, ".beads", "config.yaml"),
+		[]byte("issue_prefix: hr\ngc.endpoint_origin: explicit\ndolt.host: 127.0.0.1\ndolt.port: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewRigDoltServerCheck(cityDir, config.Rig{Name: "httprig", Path: rigDir}, false).Run(&CheckContext{})
+	if r.Status != StatusOK || !strings.Contains(r.Message, "not applicable") {
+		t.Fatalf("rig dolt-server on an http rig with a leftover explicit endpoint = (%d, %q), want OK not applicable", r.Status, r.Message)
+	}
+
+	// The same rig as Dolt is still dialed at that endpoint (v1.5.3's answer).
+	writeScopeMetadata(t, rigDir, `{"database":"dolt","backend":"dolt","dolt_database":"hr"}`)
+	r = NewRigDoltServerCheck(cityDir, config.Rig{Name: "httprig", Path: rigDir}, false).Run(&CheckContext{})
+	if strings.Contains(r.Message, "not applicable") {
+		t.Fatalf("Dolt rig with an explicit endpoint answered %q; it must keep its dial", r.Message)
+	}
+}
