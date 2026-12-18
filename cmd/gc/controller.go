@@ -1309,10 +1309,6 @@ func runController(
 		defer lock.Close() //nolint:errcheck // best-effort cleanup
 	}
 
-	// This process is now a controller: its own bd children of an http scope
-	// share one token per (host, command) (bd_http_token_reuse.go).
-	defer enableControllerHTTPTokenReuse()()
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

@@ -794,9 +794,9 @@ func beadsCommandRunnerForHostedCity(cityPath string, env map[string]string) (be
 		return nil, err
 	}
 	if selected {
-		return withControllerHTTPToken(context.Background(), env, beadsExecCommandRunnerWithEnvWithoutAmbientBeads), nil
+		return withHTTPTokenReuse(context.Background(), env, beadsExecCommandRunnerWithEnvWithoutAmbientBeads), nil
 	}
-	return withControllerHTTPToken(context.Background(), env, beadsExecCommandRunnerWithEnv), nil
+	return withHTTPTokenReuse(context.Background(), env, beadsExecCommandRunnerWithEnv), nil
 }
 
 // beadsCommandRunnerForHostedCityContext is beadsCommandRunnerForHostedCity
@@ -813,11 +813,11 @@ func beadsCommandRunnerForHostedCityContext(ctx context.Context, cityPath string
 		return nil, err
 	}
 	if selected {
-		return withControllerHTTPToken(ctx, env, func(env map[string]string) beads.CommandRunner {
+		return withHTTPTokenReuse(ctx, env, func(env map[string]string) beads.CommandRunner {
 			return beadsExecCommandRunnerWithEnvContextWithoutAmbientBeads(ctx, env)
 		}), nil
 	}
-	return withControllerHTTPToken(ctx, env, func(env map[string]string) beads.CommandRunner {
+	return withHTTPTokenReuse(ctx, env, func(env map[string]string) beads.CommandRunner {
 		return beadsExecCommandRunnerWithEnvContext(ctx, env)
 	}), nil
 }

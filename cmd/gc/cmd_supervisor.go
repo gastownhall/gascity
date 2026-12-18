@@ -1398,9 +1398,6 @@ func runSupervisor(stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc supervisor: %v\n", err) //nolint:errcheck
 		return 1
 	}
-	// The supervisor hosts every city's controller: their bd children of an
-	// http scope share one token per (host, command) (bd_http_token_reuse.go).
-	defer enableControllerHTTPTokenReuse()()
 	defer lock.Close() //nolint:errcheck
 	// Always tee to ~/.gc/supervisor.log so `gc supervisor logs` works
 	// regardless of how the supervisor was invoked. We skip the tee when

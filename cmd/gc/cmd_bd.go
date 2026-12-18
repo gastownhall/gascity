@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -690,6 +691,10 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	if actor := closeActorForOwnClaim(bdArgs, guardBeads, os.Getenv, hookClaimEnvValue(cmd.Env, "BEADS_ACTOR")); actor != "" {
 		cmd.Env = withEnvValue(cmd.Env, "BEADS_ACTOR", actor)
 	}
+	// An http scope's bd reuses the token this process already minted for the
+	// store reads above, instead of running the token command again
+	// (bd_http_token_reuse.go). Only bd's own environment carries it.
+	cmd.Env = httpTokenEnvForBdCommand(context.Background(), cmd.Dir, cmd.Env)
 
 	// bd refuses `show --watch` in proxied-server mode, the default transport
 	// for a new city, and bd cannot call back into gc. gc serves the watch
