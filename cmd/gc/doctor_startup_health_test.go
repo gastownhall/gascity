@@ -64,7 +64,7 @@ func TestStartupHealthEpisodesCheckBelowThresholdIsOK(t *testing.T) {
 func TestStartupHealthEpisodesCheckAtThresholdIsError(t *testing.T) {
 	cityDir := t.TempDir()
 	mem := beads.NewMemStore()
-	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second) // recent: a stale fixed date would read as dormant
 	seedStartupHealthEpisode(t, mem, session.StartupHealthEpisode{
 		SessionName:      "chaos-worker-2",
 		ConsecutiveCount: 5,
@@ -176,7 +176,7 @@ func TestStartupHealthEpisodesCheckActiveQuarantineBelowThresholdIsError(t *test
 func TestStartupHealthEpisodesCheckRendersRequiredFields(t *testing.T) {
 	cityDir := t.TempDir()
 	mem := beads.NewMemStore()
-	now := time.Date(2026, 9, 5, 8, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second) // recent: a stale fixed date would read as dormant
 	first := now.Add(-30 * time.Minute)
 	last := now
 	quarantinedUntil := now.Add(10 * time.Minute)
@@ -388,5 +388,148 @@ func TestStartupHealthEpisodesCheckReportsTheEffectiveHoldNotJustTheQuarantine(t
 	if !strings.Contains(details, "held_until="+backoffUntil.Format(time.RFC3339)) {
 		t.Errorf("Details must report the effective hold (backoff, %s), not just the quarantine:\n%s",
 			backoffUntil.Format(time.RFC3339), details)
+	}
+}
+
+// runStartupHealthEpisodesCheck seeds the episodes into one store and runs the
+// check against it.
+func runStartupHealthEpisodesCheck(t *testing.T, eps ...session.StartupHealthEpisode) *doctor.CheckResult {
+	t.Helper()
+	mem := beads.NewMemStore()
+	for _, ep := range eps {
+		seedStartupHealthEpisode(t, mem, ep)
+	}
+	return newStartupHealthEpisodesCheck(&config.City{}, t.TempDir(), func(_ string) (beads.Store, error) {
+		return mem, nil
+	}).Run(&doctor.CheckContext{})
+}
+
+// TestStartupHealthEpisodesCheckDormantEpisodeIsWarning pins that an episode
+// whose hold is over and whose last failure is more than an hour old is
+// reported as a WARN, not a blocking ERROR: nothing is holding the session
+// and nothing has tried to start it since, so the episode is stale state that
+// clears on the next successful start, not a start that keeps failing.
+func TestStartupHealthEpisodesCheckDormantEpisodeIsWarning(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	const secret = "sk-dormant-secret"
+	result := runStartupHealthEpisodesCheck(t, session.StartupHealthEpisode{
+		SessionName:      "dormant-worker",
+		ConsecutiveCount: 6,
+		Kind:             session.FailureKind("startup_death"),
+		FirstFailureAt:   now.Add(-5 * time.Hour),
+		LastFailureAt:    now.Add(-3 * time.Hour),
+		QuarantinedUntil: now.Add(-170 * time.Minute),
+		LastDetail:       "auth failed: token " + secret,
+	})
+
+	if result.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want warning (hold over, last failure older than 1h): %#v", result.Status, result)
+	}
+	details := strings.Join(result.Details, "\n")
+	if !strings.Contains(details, "dormant-worker") || !strings.Contains(details, "startup_death") {
+		t.Errorf("Details must still name the dormant session and its kind:\n%s", details)
+	}
+	if !strings.Contains(result.Message, "dormant") {
+		t.Errorf("Message must say the episodes are dormant: %q", result.Message)
+	}
+	if !strings.Contains(result.FixHint, "next successful start") {
+		t.Errorf("FixHint must say the episode clears on the next successful start: %q", result.FixHint)
+	}
+	if strings.Contains(result.Message+result.FixHint+details, secret) {
+		t.Errorf("a dormant warning leaks LastDetail: %#v", result)
+	}
+}
+
+// TestStartupHealthEpisodesCheckActivelyQuarantinedOldFailureIsError pins that
+// a hold still in force keeps the episode ACTIVE however old the last failure.
+func TestStartupHealthEpisodesCheckActivelyQuarantinedOldFailureIsError(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	result := runStartupHealthEpisodesCheck(t, session.StartupHealthEpisode{
+		SessionName:      "held-worker",
+		ConsecutiveCount: 6,
+		LastFailureAt:    now.Add(-3 * time.Hour),
+		QuarantinedUntil: now.Add(10 * time.Minute),
+	})
+
+	if result.Status != doctor.StatusError {
+		t.Fatalf("status = %v, want error (quarantine still in force): %#v", result.Status, result)
+	}
+}
+
+// TestStartupHealthEpisodesCheckRetryBackoffStillHoldsIsError pins that the
+// dormancy test reads the EFFECTIVE hold (StartHoldUntil), not the quarantine
+// alone: an expired quarantine under a live backoff is still held.
+func TestStartupHealthEpisodesCheckRetryBackoffStillHoldsIsError(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	result := runStartupHealthEpisodesCheck(t, session.StartupHealthEpisode{
+		SessionName:      "backoff-worker",
+		ConsecutiveCount: 8,
+		LastFailureAt:    now.Add(-3 * time.Hour),
+		QuarantinedUntil: now.Add(-2 * time.Hour),
+		BackoffUntil:     now.Add(10 * time.Minute),
+	})
+
+	if result.Status != doctor.StatusError {
+		t.Fatalf("status = %v, want error (retry backoff still holds starts): %#v", result.Status, result)
+	}
+}
+
+// TestStartupHealthEpisodesCheckHoldOverButRecentFailureIsError pins the one
+// hour threshold: a hold that has just ended, after a failure within the hour,
+// is a session that may fail again on its next start, so it stays an ERROR.
+func TestStartupHealthEpisodesCheckHoldOverButRecentFailureIsError(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	result := runStartupHealthEpisodesCheck(t, session.StartupHealthEpisode{
+		SessionName:      "recent-worker",
+		ConsecutiveCount: 6,
+		LastFailureAt:    now.Add(-30 * time.Minute),
+		QuarantinedUntil: now.Add(-10 * time.Minute),
+	})
+
+	if result.Status != doctor.StatusError {
+		t.Fatalf("status = %v, want error (last failure within the hour): %#v", result.Status, result)
+	}
+}
+
+// TestStartupHealthEpisodesCheckUnknownLastFailureIsError pins that an episode
+// with no recorded last failure cannot be proven dormant, so it stays an ERROR.
+func TestStartupHealthEpisodesCheckUnknownLastFailureIsError(t *testing.T) {
+	result := runStartupHealthEpisodesCheck(t, session.StartupHealthEpisode{
+		SessionName:      "untimed-worker",
+		ConsecutiveCount: 6,
+	})
+
+	if result.Status != doctor.StatusError {
+		t.Fatalf("status = %v, want error (no last-failure time, so dormancy is unproven): %#v", result.Status, result)
+	}
+}
+
+// TestStartupHealthEpisodesCheckDormantAndActiveMixedIsError pins that one
+// active episode keeps the whole check an ERROR and that the dormant one is
+// still listed beside it.
+func TestStartupHealthEpisodesCheckDormantAndActiveMixedIsError(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	result := runStartupHealthEpisodesCheck(t,
+		session.StartupHealthEpisode{
+			SessionName:      "dormant-worker",
+			ConsecutiveCount: 6,
+			LastFailureAt:    now.Add(-3 * time.Hour),
+			QuarantinedUntil: now.Add(-170 * time.Minute),
+		},
+		session.StartupHealthEpisode{
+			SessionName:      "active-worker",
+			ConsecutiveCount: 6,
+			LastFailureAt:    now.Add(-time.Minute),
+			QuarantinedUntil: now.Add(4 * time.Minute),
+		})
+
+	if result.Status != doctor.StatusError {
+		t.Fatalf("status = %v, want error (one active episode): %#v", result.Status, result)
+	}
+	details := strings.Join(result.Details, "\n")
+	for _, want := range []string{"dormant-worker", "active-worker"} {
+		if !strings.Contains(details, want) {
+			t.Errorf("Details missing %q:\n%s", want, details)
+		}
 	}
 }
