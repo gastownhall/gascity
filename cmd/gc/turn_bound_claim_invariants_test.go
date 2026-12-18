@@ -56,13 +56,13 @@ import (
 // Adding a file here is a design decision about pull semantics; make it
 // deliberately.
 var claimCASAllowedFiles = map[string]bool{
-	"cmd_hook_claim.go":         true,
-	"claim_class_route.go":      true,
-	"cmd_bd_by_id.go":           true,
-	"cmd_agent_script.go":       true,
-	"class_store_emit.go":       true,
-	"bead_policy_store.go":      true,
-	"hook_claim_bead_events.go": true,
+	"cmd_hook_claim.go":          true,
+	"claim_class_route.go":       true,
+	"cmd_bd_by_id.go":            true,
+	"cmd_agent_script.go":        true,
+	"class_store_emit.go":        true,
+	"bead_policy_store.go":       true,
+	"hook_claim_bead_events.go":  true,
 	"bd_hosted_session_verbs.go": true,
 }
 
