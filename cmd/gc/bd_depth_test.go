@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/beads"
 )
 
 // The recursion fuse (ga-kihcmff, incident ga-2t6u9dy) at the cmd/gc seams
@@ -237,14 +239,14 @@ func writeVersionDepthStub(t *testing.T, dir string) string {
 // The agent-script bd actions (bd_claim, bd_update) run bd through
 // runAgentScriptCommandInStore by the bare name "bd".
 func TestAgentScriptBdActionStampsAndRefuses(t *testing.T) {
-	setup := func(t *testing.T) (log string) {
+	setup := func(t *testing.T) (log, bd string) {
 		t.Helper()
 		dir := t.TempDir()
-		writeVersionDepthStub(t, dir)
+		bd = writeVersionDepthStub(t, dir)
 		log = filepath.Join(t.TempDir(), "depth.log")
 		t.Setenv("BD_DEPTH_LOG", log)
 		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-		return log
+		return log, bd
 	}
 	for _, withEnv := range []bool{false, true} {
 		name := "inherited env"
@@ -261,7 +263,7 @@ func TestAgentScriptBdActionStampsAndRefuses(t *testing.T) {
 				return runAgentScriptCommandInStore(io.Discard, stderr, "", env, "bd", "update", "demo-abc")
 			}
 			t.Run("stamps", func(t *testing.T) {
-				log := setup(t)
+				log, _ := setup(t)
 				t.Setenv("GC_BD_DEPTH", "3")
 				var stderr bytes.Buffer
 				if err := run(t, &stderr); err != nil {
@@ -273,12 +275,16 @@ func TestAgentScriptBdActionStampsAndRefuses(t *testing.T) {
 				}
 			})
 			t.Run("refuses", func(t *testing.T) {
-				log := setup(t)
+				log, bd := setup(t)
 				t.Setenv("GC_BD_DEPTH", "16")
 				var stderr bytes.Buffer
 				err := run(t, &stderr)
 				if err == nil || !strings.Contains(err.Error(), "GC_BD_DEPTH") {
 					t.Fatalf("bd action at depth 16 error = %v, want a refusal naming GC_BD_DEPTH", err)
+				}
+				var depthErr *beads.BdDepthError
+				if !errors.As(err, &depthErr) || depthErr.BdPath != bd {
+					t.Fatalf("bd action refusal = %v, want a BdDepthError naming the resolved stub %q, not the bare name", err, bd)
 				}
 				if got := readDepthLog(t, log); len(got) != 0 {
 					t.Fatalf("bd ran at the bound: %q", got)
