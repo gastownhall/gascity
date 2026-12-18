@@ -306,12 +306,11 @@ echo '[]'
 
 func revokeToken(t *testing.T, dir, token string) {
 	t.Helper()
-	f, err := os.OpenFile(filepath.Join(dir, "revoked"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
+	path := filepath.Join(dir, "revoked")
+	existing, _ := os.ReadFile(path)
+	if err := os.WriteFile(path, append(existing, []byte(token+"\n")...), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close() //nolint:errcheck
-	fmt.Fprintln(f, token) //nolint:errcheck
 }
 
 func fakeBdRuns(t *testing.T, dir string) int {
