@@ -50,7 +50,7 @@ func TestOpenStoreAtForCityHTTPBackendRoutesToBdCLI(t *testing.T) {
 		t.Fatalf("Store = %T, want the bd CLI store", result.Store)
 	}
 	d := result.Diagnostic
-	if d.Store != BeadsStoreNameBdStore || d.NativeStoreEligible || d.PreflightGate != BeadsGateHTTPBackend || !d.ExpectedFallback {
-		t.Fatalf("diagnostic = %+v, want BdStore, not native-eligible, gate %q, expected fallback", d, BeadsGateHTTPBackend)
+	if d.Store != BeadsStoreNameBdStore || d.NativeStoreEligible || d.PreflightGate != BeadsGateHTTPBackend {
+		t.Fatalf("diagnostic = %+v, want BdStore, not native-eligible, gate %q", d, BeadsGateHTTPBackend)
 	}
 }

@@ -447,9 +447,8 @@ func OpenStoreAtForCity(ctx context.Context, opts StoreOpenOptions) (StoreOpenRe
 			NativeStoreEligible: false,
 			PreflightGate:       BeadsGateHTTPBackend,
 			PreflightReason:     `backend "http" is served by bd over HTTP; gc uses the bd CLI for it`,
-			ExpectedFallback:    true,
 		}
-		logExpectedBdFallback(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+		logNativeUnavailable(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
 		return opts.openBdFallback(provider, diag)
 	}
 
@@ -971,6 +970,12 @@ func logNativeUnavailable(logger *slog.Logger, scope, gateName, reason string) {
 		// store-open, spamming WARN on routine commands like `gc session attach`.
 		// Log at DEBUG instead (still visible with -v); genuine backend
 		// disagreements remain surfaced by `gc doctor`'s preflight diagnostic.
+		logger.Debug(nativeUnavailableMessage, args...)
+		return
+	}
+	if gateName == BeadsGateHTTPBackend {
+		// The intended front door for a `bd connect` scope, not a degraded
+		// store: it fires on every open of an http scope.
 		logger.Debug(nativeUnavailableMessage, args...)
 		return
 	}
