@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	osuser "os/user"
 	"path/filepath"
 	"reflect"
 	goruntime "runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -808,7 +810,6 @@ func TestEnsureSupervisorRunningStartsNoBareSupervisorOverAnUnreadableServiceEnv
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GC_HOME", t.TempDir())
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	t.Setenv(supervisorIsolatedHomeEnv, "")
 	t.Setenv(supervisorSystemdUnitEnv, "")
 
 	var stdout, stderr bytes.Buffer
@@ -823,5 +824,87 @@ func TestEnsureSupervisorRunningStartsNoBareSupervisorOverAnUnreadableServiceEnv
 	stderr.Reset()
 	if code := supervisorInstallFallback(1, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "gc supervisor start:") {
 		t.Fatalf("fallback after another install failure = %d, stderr=%q; want the start outside the service, stopped by the HOME guard", code, stderr.String())
+	}
+}
+
+// requireHomeOverrideGuard skips unless the platform HOME guard applies here.
+func requireHomeOverrideGuard(t *testing.T) {
+	t.Helper()
+	if goruntime.GOOS != "linux" && goruntime.GOOS != "darwin" {
+		t.Skip("platform supervisor home override guard only applies on linux/darwin")
+	}
+	lookup, err := osuser.LookupId(strconv.Itoa(os.Getuid()))
+	if err != nil || strings.TrimSpace(lookup.HomeDir) == "" {
+		t.Skip("user lookup home unavailable")
+	}
+}
+
+// A service file that holds only what gc rendered (no env an operator added)
+// regenerates to exactly the bytes the template renders from the env sources,
+// as it did before installed env was carried: carrying is a no-op for it.
+func TestInstallSupervisorServiceWithoutOperatorEnvRendersTemplateBytes(t *testing.T) {
+	extra := []supervisorServiceEnvVar{
+		{Name: "ANTHROPIC_API_KEY", Value: "sk-ant-fixture"},
+		{Name: execenv.UsageMetricsDisableEnv, Value: "1"},
+	}
+	for _, tc := range []struct {
+		name     string
+		template string
+		fixture  func(t *testing.T) string
+		install  func(data *supervisorServiceData, stdout, stderr *bytes.Buffer) int
+	}{
+		{
+			name:     "launchd",
+			template: supervisorLaunchdTemplate,
+			fixture: func(t *testing.T) string {
+				path, _ := supervisorEnvCarryLaunchdFixture(t, 0)
+				return path
+			},
+			install: func(data *supervisorServiceData, stdout, stderr *bytes.Buffer) int {
+				return installSupervisorLaunchd(data, stdout, stderr)
+			},
+		},
+		{
+			name:     "systemd",
+			template: supervisorSystemdTemplate,
+			fixture: func(t *testing.T) string {
+				path, _ := supervisorEnvCarrySystemdFixture(t, false)
+				return path
+			},
+			install: func(data *supervisorServiceData, stdout, stderr *bytes.Buffer) int {
+				return installSupervisorSystemd(data, stdout, stderr)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := tc.fixture(t)
+			data := supervisorEnvCarryServiceData(extra...)
+			// The installed file is gc's own render from older sources: a
+			// different PATH and a provider key no source supplies now.
+			stale := *data
+			stale.Path = "/opt/old/bin:/usr/bin"
+			stale.ExtraEnv = append(append([]supervisorServiceEnvVar(nil), extra...), supervisorServiceEnvVar{Name: "OPENAI_API_KEY", Value: "sk-old"})
+			sortSupervisorServiceEnv(stale.ExtraEnv)
+			installed, err := renderSupervisorTemplate(tc.template, &stale)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeSupervisorEnvCarryFile(t, path, []byte(installed))
+			want, err := renderSupervisorTemplate(tc.template, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			if code := tc.install(data, &stdout, &stderr); code != 0 {
+				t.Fatalf("install code = %d; stderr=%q", code, stderr.String())
+			}
+			if got := string(readSupervisorEnvCarryFile(t, path)); got != want {
+				t.Fatalf("regenerated %s differs from the template render of the env sources:\n--- got\n%s\n--- want\n%s", tc.name, got, want)
+			}
+			if strings.Contains(stderr.String(), "kept") {
+				t.Fatalf("stderr = %q, want no kept keys for a file without operator env", stderr.String())
+			}
+		})
 	}
 }
