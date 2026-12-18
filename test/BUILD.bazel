@@ -32,6 +32,7 @@ test_suite(
         "//examples/gastown:gastown_test",
         "//internal/api:api_test",
         "//internal/bdflags:bdflags_test",
+        "//internal/beads/beadstest:beadstest_test",
         "//internal/beads/exec:exec_test",
         "//internal/beads/proxyendpoint:proxyendpoint_test",
         "//internal/beads:beads_test",
