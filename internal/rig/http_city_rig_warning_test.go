@@ -43,9 +43,11 @@ func httpCityWarningDeps(t *testing.T, cityPath string) (Deps, *[]ProvisionStep)
 	return deps, &steps
 }
 
-func findStep(steps []ProvisionStep, name string) (ProvisionStep, bool) {
+const httpCityWarningStep = "http-city-rig-not-connected"
+
+func findHTTPCityWarning(steps []ProvisionStep) (ProvisionStep, bool) {
 	for _, s := range steps {
-		if s.Name == name {
+		if s.Name == httpCityWarningStep {
 			return s, true
 		}
 	}
@@ -63,7 +65,7 @@ func TestProvisionWarnsUnconnectedRigUnderHTTPCity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Provision: %v", err)
 	}
-	step, ok := findStep(*steps, "http-city-rig-not-connected")
+	step, ok := findHTTPCityWarning(*steps)
 	if !ok || !step.Warn {
 		t.Fatalf("steps = %+v, want a http-city-rig-not-connected warning", *steps)
 	}
@@ -92,10 +94,10 @@ func TestProvisionWarnsUnconnectedRigUnderHTTPCity(t *testing.T) {
 	}
 	// The warning precedes the store init, so the operator sees it before
 	// the local store appears.
-	var warnIdx, initIdx = -1, -1
+	warnIdx, initIdx := -1, -1
 	for i, s := range *steps {
 		switch s.Name {
-		case "http-city-rig-not-connected":
+		case httpCityWarningStep:
 			warnIdx = i
 		case "beads-init":
 			initIdx = i
@@ -114,7 +116,7 @@ func TestProvisionNoHTTPCityWarningForDoltCity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Provision: %v", err)
 	}
-	if _, ok := findStep(*steps, "http-city-rig-not-connected"); ok {
+	if _, ok := findHTTPCityWarning(*steps); ok {
 		t.Fatalf("a Dolt city must not warn: %+v", *steps)
 	}
 	if len(res.Warnings) != 0 {
@@ -133,7 +135,7 @@ func TestProvisionNoHTTPCityWarningForConnectedRig(t *testing.T) {
 	}
 
 	_, _, _ = Provision(deps, ProvisionRequest{Name: "app", Path: rigPath, Prefix: "rig", Adopt: true})
-	if _, ok := findStep(*steps, "http-city-rig-not-connected"); ok {
+	if _, ok := findHTTPCityWarning(*steps); ok {
 		t.Fatalf("a connected rig must not warn: %+v", *steps)
 	}
 }
@@ -146,7 +148,7 @@ func TestProvisionHTTPCityWarningWithoutTargetURL(t *testing.T) {
 	if _, _, err := Provision(deps, ProvisionRequest{Name: "app", Path: t.TempDir()}); err != nil {
 		t.Fatalf("Provision: %v", err)
 	}
-	step, ok := findStep(*steps, "http-city-rig-not-connected")
+	step, ok := findHTTPCityWarning(*steps)
 	if !ok || !strings.Contains(step.Detail, "bd connect <rig-project-url>") {
 		t.Fatalf("steps = %+v, want the warning even without a readable city URL", *steps)
 	}
