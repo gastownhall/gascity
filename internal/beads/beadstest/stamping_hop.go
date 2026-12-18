@@ -49,6 +49,40 @@ type StampingHop struct {
 
 	mu         sync.Mutex
 	overridden []string
+	writes     []StampedWrite
+}
+
+// StampedWrite is one stamped request as the hop forwarded it to bd serve:
+// its route and its body after stamping, decoded one level deep.
+type StampedWrite struct {
+	Route string
+	Body  map[string]json.RawMessage
+}
+
+// Member decodes the body member name into a string ("" when absent or not
+// a string).
+func (w StampedWrite) Member(name string) string {
+	var value string
+	_ = json.Unmarshal(w.Body[name], &value)
+	return value
+}
+
+// PatchAssignee is the nested `patch.assignee` the write carried to bd serve,
+// and whether it carried one.
+func (w StampedWrite) PatchAssignee() (string, bool) {
+	var patch map[string]json.RawMessage
+	if json.Unmarshal(w.Body["patch"], &patch) != nil {
+		return "", false
+	}
+	raw, ok := patch["assignee"]
+	if !ok {
+		return "", false
+	}
+	var value string
+	if json.Unmarshal(raw, &value) != nil {
+		return "", false
+	}
+	return value, true
 }
 
 // StampingHopSubject is the verified subject of the developer token every
@@ -253,6 +287,13 @@ func (h *StampingHop) Row(id string) (status, assignee string) {
 	return rows[0].Status, rows[0].Assignee
 }
 
+// Writes returns every stamped request the hop forwarded, in order.
+func (h *StampingHop) Writes() []StampedWrite {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]StampedWrite(nil), h.writes...)
+}
+
 // Overrides returns the caller-sent principals the hop overwrote, in order:
 // "<route> <member>: <caller value>".
 func (h *StampingHop) Overrides() []string {
@@ -311,6 +352,9 @@ func (h *StampingHop) stamp(r *http.Request, subject string) error {
 			}
 			body[member], _ = json.Marshal(subject)
 			data, _ = json.Marshal(body)
+			h.mu.Lock()
+			h.writes = append(h.writes, StampedWrite{Route: r.URL.Path, Body: body})
+			h.mu.Unlock()
 		}
 	}
 	r.Body = io.NopCloser(bytes.NewReader(data))
