@@ -770,6 +770,13 @@ func providerOwnedScopeCustomTypesEnv(cityPath, dir string) (map[string]string, 
 		// The city projection does not describe a scope bd serves over http
 		// (a rig can be http under a Dolt city): project the scope's own.
 		applyHTTPBackendEnv(env)
+	} else if contract.ScopeSelectsHTTPBackend(fsys.OSFS{}, dir) {
+		// The library-registered http lane: the scope's own opaque binding,
+		// for the same reason.
+		if _, err := applyCompleteNonDoltStorageBindingEnv(env, cityPath, dir); err != nil {
+			return nil, err
+		}
+		env["BEADS_DIR"] = filepath.Join(dir, ".beads")
 	}
 	return env, nil
 }
@@ -1062,11 +1069,13 @@ func initAndHookDirResolvingDatabase(cityPath, dir, prefix string, bootStore *ci
 	if skipsManagedDolt, err := scopeSkipsManagedDoltForInit(cityPath, dir); err != nil {
 		return err
 	} else if skipsManagedDolt {
-		if scopeSelectsHTTPBackend(dir) {
+		if contract.ScopeSelectsHTTPBackend(fsys.OSFS{}, dir) {
 			// A hosted project validates issue types server-side and starts with
 			// none of gc's: register them through bd, as provider-owned scopes
-			// do, or convoy and molecule creation answer 400. Best-effort; the
-			// failure names `gc doctor --fix`.
+			// do, or convoy and molecule creation answer 400 (#10096). That
+			// holds on both http lanes: the bd CLI one, and a build that
+			// registers the library's http client. Best-effort; the failure
+			// names `gc doctor --fix`.
 			registerProviderOwnedScopeCustomTypes(cityPath, dir)
 		}
 		if err := installBeadHooks(dir, cityPath); err != nil {

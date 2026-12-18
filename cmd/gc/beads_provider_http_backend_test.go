@@ -207,3 +207,31 @@ func TestProviderOwnedCustomTypesEnvProjectsHTTPForAnHTTPScope(t *testing.T) {
 		t.Fatalf("BEADS_DIR = %q, want %q", got, want)
 	}
 }
+
+// #10096: a build that registers the linked library's http client serves the
+// scope in process (an opaque storage binding), but the hosted project still
+// starts with none of gc's custom types. initAndHookDir must register them on
+// that lane too, through the scope's own binding env, and still never run
+// `bd init`.
+func TestInitAndHookDirLibraryHTTPScopeRegistersCustomTypes(t *testing.T) {
+	registerLibraryBackendForTest(t, "http")
+	city, bdLog := writeConnectedHTTPCity(t, "")
+
+	if err := initAndHookDir(city, city, "gc"); err != nil {
+		t.Fatalf("initAndHookDir(library http city): %v", err)
+	}
+
+	calls := readBdCalls(t, bdLog)
+	joined := strings.Join(calls, "\n")
+	for _, want := range []string{"config get --json types.custom", "types --json", "config set types.custom "} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("bd calls = %q, want one containing %q", calls, want)
+		}
+	}
+	for _, call := range calls {
+		if strings.HasPrefix(call, "init") || strings.Contains(call, " init ") {
+			t.Fatalf("bd init ran in a connected folder: %q", call)
+		}
+	}
+	requireConnectedFolderUntouched(t, city)
+}
