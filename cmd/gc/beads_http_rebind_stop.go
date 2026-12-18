@@ -1,14 +1,18 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
+	"github.com/gastownhall/gascity/internal/pathutil"
 )
 
 // A scope whose backend changed from dolt to http under gc (#10101 item 9).
@@ -28,6 +32,12 @@ import (
 // its record, so one signal retires the pair. It never escalates to SIGKILL:
 // a killed proxy leaves its Dolt child behind, which is the orphan this exists
 // to prevent. A scope with no live proxy is already stopped.
+//
+// Containment: the proxy root is derived from the scope's metadata.json, which
+// a repo can carry (dolt_data_dir, or a symlinked .beads/dolt). gc signals only
+// a proxy whose root resolves, symlinks included, inside the scope's own
+// .beads directory, so an http scope can never steer gc stop at another
+// city's or rig's proxy.
 //
 // Every branch here is gated on the scope's own metadata naming http, so a
 // Dolt scope's stop is unchanged.
@@ -50,11 +60,49 @@ func httpRebindScopeHasBdProxyRecord(scopeRoot string) bool {
 		return false
 	}
 	root, err := proxyendpoint.ProviderRoot(scopeRoot)
-	if err != nil || root == "" {
+	if err != nil || root == "" || !httpRebindProxyRootContained(scopeRoot, root) {
 		return false
 	}
 	_, err = os.Stat(proxyendpoint.PIDPath(root))
 	return err == nil
+}
+
+// httpRebindProxyRootContained reports whether root resolves (symlinks
+// included) inside scopeRoot/.beads: only such a proxy is the scope's own.
+func httpRebindProxyRootContained(scopeRoot, root string) bool {
+	return pathutil.PathWithin(filepath.Join(scopeRoot, ".beads"), root)
+}
+
+// warnHTTPRebindDirectDoltServer warns when an http scope with no bd proxy
+// record still names a Dolt server in its metadata.json (dolt_mode "server",
+// or a dolt_server_host/port left by bd connect --force). gc keeps no record
+// of a server bd started directly, so it cannot verify or stop one; the
+// operator has to check by hand. A proxied-server leftover is not warned: with
+// its proxy record gone, bd's proxy has already stopped its Dolt child.
+func warnHTTPRebindDirectDoltServer(scopeRoot string) {
+	data, err := os.ReadFile(scopeMetadataJSONPath(scopeRoot))
+	if err != nil {
+		return
+	}
+	var meta struct {
+		DoltMode string `json:"dolt_mode"`
+		Host     string `json:"dolt_server_host"`
+		Port     int    `json:"dolt_server_port"`
+	}
+	if json.Unmarshal(data, &meta) != nil {
+		return
+	}
+	mode := strings.TrimSpace(meta.DoltMode)
+	if mode != "server" && strings.TrimSpace(meta.Host) == "" && meta.Port <= 0 {
+		return
+	}
+	where := "its recorded port"
+	if meta.Port > 0 {
+		where = fmt.Sprintf("port %d", meta.Port)
+	}
+	_, _ = fmt.Fprintf(httpRebindStopSink,
+		"gc: warning: %s now selects the http backend, but its .beads/metadata.json still names a Dolt server from its former binding; gc keeps no record of a Dolt server bd started directly and cannot verify or stop it. If one is still listening on %s, stop that dolt sql-server process by hand, then remove the stale dolt_* fields from .beads/metadata.json\n",
+		scopeRoot, where)
 }
 
 // stopHTTPRebindScopeBdProxy retires the bd proxy (and with it the Dolt child)
@@ -65,6 +113,7 @@ func stopHTTPRebindScopeBdProxy(cityPath, scopeRoot string) error {
 		return fmt.Errorf("resolve the former Dolt proxy root of http scope %q: %w", scopeRoot, err)
 	}
 	if root == "" {
+		warnHTTPRebindDirectDoltServer(scopeRoot)
 		return nil
 	}
 	if !samePath(scopeRoot, cityPath) {
@@ -74,9 +123,16 @@ func stopHTTPRebindScopeBdProxy(cityPath, scopeRoot string) error {
 			return nil
 		}
 	}
+	if !httpRebindProxyRootContained(scopeRoot, root) {
+		_, _ = fmt.Fprintf(httpRebindStopSink,
+			"gc: %s: its metadata names a former Dolt proxy root %s outside the scope's .beads; leaving that proxy alone\n",
+			scopeRoot, root)
+		return nil
+	}
 	record, err := proxyendpoint.ReadOwnership(root)
 	if err != nil {
 		if errors.Is(err, proxyendpoint.ErrNoProxy) {
+			warnHTTPRebindDirectDoltServer(scopeRoot)
 			return nil
 		}
 		return fmt.Errorf("read the former Dolt proxy record of http scope %q: %w", scopeRoot, err)
