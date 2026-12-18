@@ -61,9 +61,13 @@ func beadsCommandRunnerWithContextForHostedCity(ctx context.Context, cityPath st
 		return nil, err
 	}
 	if selected {
-		return beads.ExecCommandRunnerWithEnvContextWithoutAmbientBeads(ctx, env), nil
+		return withControllerHTTPToken(ctx, env, func(env map[string]string) beads.CommandRunner {
+			return beads.ExecCommandRunnerWithEnvContextWithoutAmbientBeads(ctx, env)
+		}), nil
 	}
-	return beads.ExecCommandRunnerWithEnvContext(ctx, env), nil
+	return withControllerHTTPToken(ctx, env, func(env map[string]string) beads.CommandRunner {
+		return beads.ExecCommandRunnerWithEnvContext(ctx, env)
+	}), nil
 }
 
 // bdStoreBacking unwraps store through any CachingStore/beadPolicyStore

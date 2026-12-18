@@ -61,6 +61,9 @@ type recorderInstruments struct {
 	mailOpsTotal    metric.Int64Counter
 	drainTotal      metric.Int64Counter
 
+	// beadsHTTPTokenMintTotal counts the controller's http token mints.
+	beadsHTTPTokenMintTotal metric.Int64Counter
+
 	// Gauges (1)
 	beadStoreHealthy metric.Int64Gauge
 
@@ -131,6 +134,9 @@ func initInstruments() {
 		)
 		inst.supervisorTotal, _ = m.Int64Counter("gc.supervisor.lifecycle.total",
 			metric.WithDescription("Total supervisor lifecycle events"),
+		)
+		inst.beadsHTTPTokenMintTotal, _ = m.Int64Counter("gc.beads.http_token.mints.total",
+			metric.WithDescription("Total BEADS_HTTP_TOKEN_COMMAND runs by the controller for its own bd children"),
 		)
 		inst.bdTotal, _ = m.Int64Counter("gc.bd.calls.total",
 			metric.WithDescription("Total bd CLI command invocations"),
@@ -429,6 +435,19 @@ func RecordControllerLifecycle(ctx context.Context, event string) {
 	)
 	emit(ctx, "controller.lifecycle", otellog.SeverityInfo,
 		attribute.String("event", event),
+	)
+}
+
+// RecordBeadsHTTPTokenMint records one controller run of an http scope's
+// token command (metrics + log event). outcome is "ok" or "error". It never
+// carries the command, host or token.
+func RecordBeadsHTTPTokenMint(ctx context.Context, outcome string) {
+	initInstruments()
+	inst.beadsHTTPTokenMintTotal.Add(ctx, 1,
+		metric.WithAttributes(attribute.String("outcome", outcome)),
+	)
+	emit(ctx, "beads.http_token.mint", otellog.SeverityInfo,
+		attribute.String("outcome", outcome),
 	)
 }
 

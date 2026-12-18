@@ -794,9 +794,9 @@ func beadsCommandRunnerForHostedCity(cityPath string, env map[string]string) (be
 		return nil, err
 	}
 	if selected {
-		return beadsExecCommandRunnerWithEnvWithoutAmbientBeads(env), nil
+		return withControllerHTTPToken(context.Background(), env, beadsExecCommandRunnerWithEnvWithoutAmbientBeads), nil
 	}
-	return beadsExecCommandRunnerWithEnv(env), nil
+	return withControllerHTTPToken(context.Background(), env, beadsExecCommandRunnerWithEnv), nil
 }
 
 // beadsCommandRunnerForHostedCityContext is beadsCommandRunnerForHostedCity
@@ -813,9 +813,13 @@ func beadsCommandRunnerForHostedCityContext(ctx context.Context, cityPath string
 		return nil, err
 	}
 	if selected {
-		return beadsExecCommandRunnerWithEnvContextWithoutAmbientBeads(ctx, env), nil
+		return withControllerHTTPToken(ctx, env, func(env map[string]string) beads.CommandRunner {
+			return beadsExecCommandRunnerWithEnvContextWithoutAmbientBeads(ctx, env)
+		}), nil
 	}
-	return beadsExecCommandRunnerWithEnvContext(ctx, env), nil
+	return withControllerHTTPToken(ctx, env, func(env map[string]string) beads.CommandRunner {
+		return beadsExecCommandRunnerWithEnvContext(ctx, env)
+	}), nil
 }
 
 // withholdAmbientHostedBeadsEnv pins every ambient BEADS_* key absent from an
