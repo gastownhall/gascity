@@ -3423,7 +3423,8 @@ func TestRigAddRollbackRestoresThroughCityTomlSymlink(t *testing.T) {
 }
 
 // installAdoptPrefixFakeBd puts a fake `bd` first on PATH that records its
-// argv, working directory and BEADS_DIR (one per line) to the returned log and
+// argv, working directory, BEADS_DIR, BEADS_HTTP_TOKEN and
+// BEADS_DOLT_SERVER_PORT ("unset" when absent) (one per line) to the returned log and
 // answers `config get --json issue_prefix` with prefix "hv". exitCode != 0
 // makes it fail instead.
 func installAdoptPrefixFakeBd(t *testing.T, exitCode int) string {
@@ -3435,6 +3436,8 @@ func installAdoptPrefixFakeBd(t *testing.T, exitCode int) string {
   echo "argv=$*"
   echo "cwd=$(pwd -P)"
   echo "beads_dir=$BEADS_DIR"
+  echo "http_token=$BEADS_HTTP_TOKEN"
+  echo "dolt_port=${BEADS_DOLT_SERVER_PORT-unset}"
 } >> %q
 if [ %d -ne 0 ]; then
   echo "bd: no beads database found" >&2
@@ -3489,6 +3492,12 @@ func TestReadAdoptedStoreIssuePrefixAsksBdForAnHTTPStore(t *testing.T) {
 	rigPath := filepath.Join(t.TempDir(), "webapp")
 	writeAdoptPrefixStore(t, rigPath, adoptHTTPMetadata)
 	logPath := installAdoptPrefixFakeBd(t, 0)
+	// The operator's http bearer must reach bd, and an ambient Dolt endpoint
+	// must not: the read goes through the http projection, not the Dolt one.
+	const bearer = "beads.example.test=tok-adopt"
+	t.Setenv("BEADS_HTTP_TOKEN", bearer)
+	t.Setenv("BEADS_DOLT_SERVER_PORT", "3307")
+	t.Setenv("BEADS_DOLT_SERVER_HOST", "127.0.0.1")
 
 	prefix, err := readAdoptedStoreIssuePrefix(cityPath, rigPath)
 	if err != nil {
@@ -3506,6 +3515,8 @@ func TestReadAdoptedStoreIssuePrefixAsksBdForAnHTTPStore(t *testing.T) {
 		"argv=config get --json issue_prefix\n",
 		"cwd=" + resolvedRig + "\n",
 		"beads_dir=" + filepath.Join(rigPath, ".beads") + "\n",
+		"http_token=" + bearer + "\n",
+		"dolt_port=\n",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("bd invocation log missing %q:\n%s", want, got)
