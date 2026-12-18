@@ -1245,6 +1245,33 @@ func doctorScopeHasFileStoreMarker(scopePath string) bool {
 	return err == nil && !info.IsDir()
 }
 
+// scopeNonDoltBackend reports the backend a scope's .beads/metadata.json names
+// when the scope is served over http (bd connect), so a Dolt-only check can
+// answer "not applicable" instead of dialing a server that does not exist.
+//
+// v1.5.4 backport of #7822 (gastownhall/gascity#10101): main answers for every
+// backend contract.IsDoltBackend rejects; the hotfix line answers only for
+// http, so every other scope (Dolt in any spelling, doltlite, postgres, or a
+// name this build does not know) keeps v1.5.3's dial byte-identical. Metadata
+// that names nothing, or cannot be read, stays with the Dolt checks.
+func scopeNonDoltBackend(scopeRoot string) (string, bool) {
+	backend, named, err := contract.ReadMetadataBackend(fsys.OSFS{}, filepath.Join(scopeRoot, ".beads", "metadata.json"))
+	if err != nil || !named || !contract.IsHTTPBackend(backend) {
+		return "", false
+	}
+	return backend, true
+}
+
+// nonDoltScopeResult is the not-applicable answer for a Dolt-server check on a
+// scope bound to a non-Dolt backend.
+func nonDoltScopeResult(name, backend string) *CheckResult {
+	return &CheckResult{
+		Name:    name,
+		Status:  StatusOK,
+		Message: fmt.Sprintf("not applicable (beads backend %q is not Dolt)", backend),
+	}
+}
+
 // DoltServerCheck verifies the dolt server is running and reachable.
 type DoltServerCheck struct {
 	cityPath string
@@ -1272,6 +1299,9 @@ func (c *DoltServerCheck) Run(_ *CheckContext) *CheckResult {
 		r.Status = StatusOK
 		r.Message = "not required (bd backend=doltlite)"
 		return r
+	}
+	if backend, ok := scopeNonDoltBackend(c.cityPath); ok {
+		return nonDoltScopeResult(c.Name(), backend)
 	}
 	if pending := pendingScopeInitResult(c.Name(), c.cityPath, c.cityPath); pending != nil {
 		return pending
@@ -1341,6 +1371,9 @@ func (c *RigDoltServerCheck) Run(_ *CheckContext) *CheckResult {
 		r.Status = StatusOK
 		r.Message = "not required (bd backend=doltlite)"
 		return r
+	}
+	if backend, ok := scopeNonDoltBackend(rigPath); ok {
+		return nonDoltScopeResult(c.Name(), backend)
 	}
 	if pending := pendingScopeInitResult(c.Name(), c.cityPath, rigPath); pending != nil {
 		return pending
