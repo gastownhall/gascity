@@ -14,7 +14,7 @@ import (
 )
 
 // fakeBdProxy is a fabricated process table holding one bd proxy supervisor.
-// Signalling it with SIGTERM ends it, the way bd's proxy exits (and takes its
+// Signaling it with SIGTERM ends it, the way bd's proxy exits (and takes its
 // Dolt child down) on SIGTERM.
 type fakeBdProxy struct {
 	pid     int
@@ -40,7 +40,7 @@ func installFakeBdProxy(t *testing.T, proxy *fakeBdProxy) *bytes.Buffer {
 	}
 	httpRebindSignal = func(pid int, sig syscall.Signal) error {
 		if proxy == nil || pid != proxy.pid {
-			t.Fatalf("signalled pid %d, which is not bd's proxy", pid)
+			t.Fatalf("signaled pid %d, which is not bd's proxy", pid)
 		}
 		proxy.signals = append(proxy.signals, sig)
 		if sig == syscall.SIGTERM {
@@ -157,7 +157,7 @@ func TestStopOfAnHTTPRigWithNoLiveProxyIsACleanNoOp(t *testing.T) {
 				t.Fatalf("stop: %v", err)
 			}
 			if proxy != nil && len(proxy.signals) != 0 {
-				t.Fatalf("signalled a process that is not this rig's bd proxy: %v", proxy.signals)
+				t.Fatalf("signaled a process that is not this rig's bd proxy: %v", proxy.signals)
 			}
 		})
 	}
@@ -172,7 +172,7 @@ func TestStopOfAnHTTPRigReportsAProxyThatWillNotExit(t *testing.T) {
 	writeBdProxyRecord(t, root, 4245)
 	proxy := &fakeBdProxy{pid: 4245, alive: true, argv: []string{"bd", "db-proxy-child", "--root", root}}
 	installFakeBdProxy(t, proxy)
-	httpRebindSignal = func(pid int, sig syscall.Signal) error {
+	httpRebindSignal = func(_ int, sig syscall.Signal) error {
 		proxy.signals = append(proxy.signals, sig)
 		return nil // ignores the signal
 	}

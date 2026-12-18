@@ -35,7 +35,7 @@ import (
 // httpRebindSignal, httpRebindStopTimeout and httpRebindStopSink are
 // injectable so tests drive every branch from a fabricated process table.
 var (
-	httpRebindSignal                = func(pid int, sig syscall.Signal) error { return syscall.Kill(pid, sig) }
+	httpRebindSignal                = syscall.Kill
 	httpRebindStopTimeout           = 30 * time.Second
 	httpRebindStopSink    io.Writer = os.Stderr
 )
