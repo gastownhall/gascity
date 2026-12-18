@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/doltauth"
+	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/gchome"
 	"github.com/gastownhall/gascity/internal/pathutil"
 )
@@ -188,18 +190,62 @@ func (ce ConditionEnv) Environ() []string {
 		// credential ladder: a host-scoped static token or token command, then
 		// the credentials file threaded above. They and the CA bundle path
 		// cross the sandbox as the operator set them; nothing is synthesized.
-		// The command runs with this sandbox's HOME, so it must not rely on
-		// "~" or $HOME.
+		// The token command is handled below (tokenCommandEnv).
 		"BEADS_HTTP_TOKEN",
-		"BEADS_HTTP_TOKEN_COMMAND",
 		"BEADS_HTTP_CA_FILE",
 	} {
 		if value := os.Getenv(key); value != "" {
 			env = append(env, key+"="+value)
 		}
 	}
+	env = append(env, tokenCommandEnv(env, home)...)
 
 	return env
+}
+
+// tokenCommandEnv carries the operator's BEADS_HTTP_TOKEN_COMMAND across the
+// sandbox together with what bd's `sh -c` of it needs (#10101 item 7):
+//
+//   - the variables the command references, by name, from the controller's
+//     own environment (execenv.TokenCommandForwardedEnv: never a loader or
+//     shell control, a gc/bd-owned key, or a secret-named variable), unless
+//     the sandbox already sets the key;
+//   - the controller's real HOME, pinned for the command alone
+//     (execenv.PinTokenCommandHome) when the command text reads $HOME or ~
+//     and the sandbox HOME differs, so the guide's recipe resolves the
+//     operator's file while the gate script itself still sees HOME=<city>.
+//     A command that names no HOME crosses byte-identical; a helper program
+//     that reads HOME internally is not detected (gc doctor's
+//     http-token-command check and the guide ask for absolute paths).
+//
+// Nothing is added when the operator set no command.
+func tokenCommandEnv(env []string, sandboxHome string) []string {
+	value := os.Getenv("BEADS_HTTP_TOKEN_COMMAND")
+	if value == "" {
+		return nil
+	}
+	present := make(map[string]bool, len(env))
+	for _, entry := range env {
+		if key, _, ok := strings.Cut(entry, "="); ok {
+			present[key] = true
+		}
+	}
+	forwarded := execenv.TokenCommandForwardedEnv(value, os.Getenv)
+	keys := make([]string, 0, len(forwarded))
+	for key := range forwarded {
+		if !present[key] {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys)+1)
+	for _, key := range keys {
+		out = append(out, key+"="+forwarded[key])
+	}
+	if realHome := os.Getenv("HOME"); realHome != "" && realHome != sandboxHome && execenv.TokenCommandReferencesHome(value) {
+		value = execenv.PinTokenCommandHome(value, realHome)
+	}
+	return append(out, "BEADS_HTTP_TOKEN_COMMAND="+value)
 }
 
 // containedIn reports whether absPath is the same as or nested under root.

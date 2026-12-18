@@ -8,6 +8,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doltauth"
+	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/fsys"
 )
 
@@ -116,6 +117,48 @@ func projectHTTPBackendCredentialEnv(env map[string]string) {
 			env[key] = ambient
 		}
 	}
+	projectHTTPTokenCommandVarsEnv(env)
+}
+
+// projectHTTPTokenCommandVarsEnv carries the variables the projected
+// BEADS_HTTP_TOKEN_COMMAND references (the Beads Cloud recipe's
+// $BEADS_CLOUD_SCOPES) from gc's own environment into env, so every whitelist
+// copy of env (exec orders, provider processes, the session env) hands bd's
+// `sh -c` of the command what it reads (#10101 item 7). A non-empty value
+// already in env wins; loader and shell controls, gc/bd-owned keys and
+// secret-named variables are never forwarded (execenv.TokenCommandForwardable).
+// HOME is not forwarded: these children run with gc's own HOME, and a gate,
+// whose HOME differs, pins it on the command (convergence.ConditionEnv).
+func projectHTTPTokenCommandVarsEnv(env map[string]string) {
+	command := env["BEADS_HTTP_TOKEN_COMMAND"]
+	if strings.TrimSpace(command) == "" {
+		return
+	}
+	for key, value := range execenv.TokenCommandForwardedEnv(command, ambientNativeDoltOpenEnv) {
+		if strings.TrimSpace(env[key]) == "" {
+			env[key] = value
+		}
+	}
+}
+
+// httpTokenCommandVarKeys returns the forwardable variables src's
+// BEADS_HTTP_TOKEN_COMMAND references that src carries, for the whitelist
+// copies of a projected env.
+func httpTokenCommandVarKeys(src map[string]string) []string {
+	command := src["BEADS_HTTP_TOKEN_COMMAND"]
+	if strings.TrimSpace(command) == "" {
+		return nil
+	}
+	var keys []string
+	for _, key := range execenv.TokenCommandReferencedVars(command) {
+		if !execenv.TokenCommandForwardable(key) {
+			continue
+		}
+		if _, ok := src[key]; ok {
+			keys = append(keys, key)
+		}
+	}
+	return keys
 }
 
 // httpBackendCredentialsFile returns the absolute credentials file a bd child

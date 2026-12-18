@@ -471,6 +471,11 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	// (gc -> bd.real -> dolt) that operators routinely misread as CPU saturation.
 	// Advisory + read-only (/proc/stat); no config needed.
 	register(newForkRateCheck())
+	// The operator's BEADS_HTTP_TOKEN_COMMAND is evaluated inside gc's
+	// children; lint what gc cannot forward or pin for it (#10101 item 7).
+	if cfgErr == nil && cfg != nil && cityHasHTTPScope(cityPath, cfg.Rigs) {
+		register(&httpTokenCommandCheck{})
+	}
 	// Managed Dolt ops checks (PR 3). Size + config drift are only
 	// meaningful when the workspace uses the managed bd/Dolt backend; rigs
 	// can inherit the city-managed server even when the city itself is not a
