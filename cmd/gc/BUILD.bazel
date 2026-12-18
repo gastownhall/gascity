@@ -1236,6 +1236,7 @@ go_test(
         "bd_gc_binary_windows_test.go",
         "bd_hosted_own_close_stamping_test.go",
         "bd_hosted_session_verbs_dobd_test.go",
+        "bd_hosted_session_verbs_stamping_hop_integration_test.go",
         "bd_hosted_session_verbs_test.go",
         "bd_inventory_trust_round5_test.go",
         "bd_inventory_trust_test.go",
