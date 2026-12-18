@@ -54,11 +54,20 @@ forwards.
 ## Claiming and updating
 
 ```
-gc bd update <id> --claim                 # Claim a bead (sets assignee + in_progress) — races in a multi-agent city; prefer `gc hook --claim` there
+gc bd update <id> --claim                 # Claim one bead (sets assignee + in_progress); fails if another agent holds it
 gc bd update <id> --status in_progress    # Update status
 gc bd update <id> --add-label <key>=<value>  # Add/update labels
 gc bd update <id> --append-notes "progress..."  # Append a note (does not replace existing notes)
 ```
+
+`gc bd update <id> --claim` is safe to repeat for a bead you already hold, but
+it never takes a bead over: it fails when another agent holds the bead. On a
+hosted city (a bead store attached with `bd connect`) it is the guarded claim
+`gc hook --claim` uses, which wins only an open bead that is unassigned or
+slung to this session. Treat a failed claim as "held by someone else" and do
+not work that bead. To pick up routed work — always on a hosted city, and in
+any multi-agent city — prefer `gc hook --claim`, which finds and claims one
+item in a single step.
 
 ## Closing work
 
