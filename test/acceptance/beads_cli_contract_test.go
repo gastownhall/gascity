@@ -854,8 +854,9 @@ func TestBdWorkflow(t *testing.T) {
 	// (here a session's chair name) is refused; a close under the assignee's
 	// exact identity passes without --force. The fence guards a live claim
 	// only: from bd 1.4.1 (gastownhall/beads#8752) an assignee on a bead that
-	// is not in_progress is a name, not a claim, and does not fence a close. gc bd's own-claim close relies on exactly this: it switches
-	// BEADS_ACTOR to the claim's session bead id and nothing else (#6324).
+	// is not in_progress is a name, not a claim, and does not fence a close.
+	// gc bd's own-claim close relies on exactly this: it switches BEADS_ACTOR
+	// to the claim's session bead id and nothing else (#6324).
 	// Every bd from v1.3.0 has the guard, but the minimum-supported pin
 	// (BD_PREV_VERSION in deps.env) and v1.2.2 predate it and close under any
 	// actor, so only the refusal is version-gated; the own-identity close is
