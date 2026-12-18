@@ -11,12 +11,12 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
-	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/beads/beadstest/stampinghop"
 )
 
 // D38 stamping-hop e2e: a real bd (GC_TEST_BD_BIN, 1.4.x) attached by
 // `bd connect` to a real bd serve behind a hop that applies the Beads Cloud
-// gateway's actor stamping (beadstest.StampingHop). Two agents of one city
+// gateway's actor stamping (stampinghop.StampingHop). Two agents of one city
 // share the developer's token, as they do on Beads Cloud.
 //
 //	GC_TEST_BD_BIN=/path/to/bd-1.4.0 go test -tags integration ./internal/beads -run D38StampingHop
@@ -28,7 +28,7 @@ const (
 
 // d38HopStore is agent's BdStore on the hop's client workspace: its bd runs
 // as agent (BEADS_ACTOR) with the developer's token, as a session's does.
-func d38HopStore(hop *beadstest.StampingHop, agent string) *beads.BdStore {
+func d38HopStore(hop *stampinghop.StampingHop, agent string) *beads.BdStore {
 	return beads.NewBdStore(hop.ClientDir(), beads.ExecCommandRunnerWithExactEnvContext(context.Background(), hop.EnvMap(agent)))
 }
 
@@ -36,14 +36,14 @@ func d38HopStore(hop *beadstest.StampingHop, agent string) *beads.BdStore {
 // really stamps, so bd's own claim (1.5.2's Claim, `bd update --claim`) stores
 // the developer's subject as the holder, not the agent.
 func TestD38StampingHopServerClaimStoresTheSubject(t *testing.T) {
-	hop := beadstest.StartStampingHop(t, beadstest.RequireStampingHopTools(t, os.Getenv("GC_TEST_BD_BIN")))
+	hop := stampinghop.StartStampingHop(t, stampinghop.RequireStampingHopTools(t, os.Getenv("GC_TEST_BD_BIN")))
 	id := hop.Create("control")
 
 	if _, _, err := d38HopStore(hop, d38AgentA).Claim(id); err != nil {
 		t.Fatalf("Claim: %v", err)
 	}
-	if status, assignee := hop.Row(id); status != "in_progress" || assignee != beadstest.StampingHopSubject {
-		t.Fatalf("%s after bd's own claim = %s/%q, want in_progress held by the stamped subject %q (the D38 hazard)", id, status, assignee, beadstest.StampingHopSubject)
+	if status, assignee := hop.Row(id); status != "in_progress" || assignee != stampinghop.StampingHopSubject {
+		t.Fatalf("%s after bd's own claim = %s/%q, want in_progress held by the stamped subject %q (the D38 hazard)", id, status, assignee, stampinghop.StampingHopSubject)
 	}
 	if len(hop.Overrides()) == 0 {
 		t.Fatal("the hop overrode no actor; it is not stamping")
@@ -55,7 +55,7 @@ func TestD38StampingHopServerClaimStoresTheSubject(t *testing.T) {
 // the second agent, accepts the holder's re-claim, serves a slung bead to its
 // assignee only, and lets exactly one of two racing agents win.
 func TestD38StampingHopGuardedClaimKeepsEachAgentAsHolder(t *testing.T) {
-	hop := beadstest.StartStampingHop(t, beadstest.RequireStampingHopTools(t, os.Getenv("GC_TEST_BD_BIN")))
+	hop := stampinghop.StartStampingHop(t, stampinghop.RequireStampingHopTools(t, os.Getenv("GC_TEST_BD_BIN")))
 	storeA, storeB := d38HopStore(hop, d38AgentA), d38HopStore(hop, d38AgentB)
 
 	t.Run("two agents, one bead", func(t *testing.T) {
@@ -177,8 +177,8 @@ func TestD38StampingHopGuardedClaimKeepsEachAgentAsHolder(t *testing.T) {
 // claim, `bd update <id> --claim --json` as the store's BEADS_ACTOR, and the
 // row carries what bd's own claim writes.
 func TestD38LocalDoltClaimForIsBdsClaim(t *testing.T) {
-	bd := beadstest.RequireStampingHopTools(t, os.Getenv("GC_TEST_BD_BIN"))
-	dir, env := beadstest.LocalBdWorkspace(t, bd)
+	bd := stampinghop.RequireStampingHopTools(t, os.Getenv("GC_TEST_BD_BIN"))
+	dir, env := stampinghop.LocalBdWorkspace(t, bd)
 	env["BEADS_ACTOR"] = d38AgentA
 	exec := beads.ExecCommandRunnerWithExactEnvContext(context.Background(), env)
 	var calls [][]string
