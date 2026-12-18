@@ -160,9 +160,14 @@ func TestBDVersionRangeDoctorCheckHTTPFloor(t *testing.T) {
 		wantMsg    string
 		wantFix    string
 	}{
-		{name: "http bd 1.3.4 error", http: true, line: "bd version 1.3.4", wantStatus: doctor.StatusError,
-			wantMsg: "bd v1.3.4 is not supported: this gc supports bd >= 1.4.0 on an http (bd connect) scope",
-			wantFix: "install a bd 1.4.x release (brew install beads pins the current release)"},
+		{
+			name:       "http bd 1.3.4 error",
+			http:       true,
+			line:       "bd version 1.3.4",
+			wantStatus: doctor.StatusError,
+			wantMsg:    "bd v1.3.4 is not supported: this gc supports bd >= 1.4.0 on an http (bd connect) scope",
+			wantFix:    "install a bd 1.4.x release (brew install beads pins the current release)",
+		},
 		{name: "http bd 1.4.0 ok", http: true, line: "bd version 1.4.0", wantStatus: doctor.StatusOK, wantMsg: "bd 1.4.0 (supported; uses the bd CLI for all stores)"},
 		{name: "local bd 1.3.4 ok", line: "bd version 1.3.4", wantStatus: doctor.StatusOK, wantMsg: "bd 1.3.4 (supported)"},
 	} {
