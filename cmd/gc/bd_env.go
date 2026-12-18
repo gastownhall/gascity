@@ -2658,7 +2658,10 @@ func projectGitHubTokenExecEnv(env map[string]string) {
 // key. Without this, FilterInherited drops the credential command (and the
 // STS token URL) and gc-spawned bd cannot reach a hosted beads-gateway.
 func preserveHostedBeadsCredentialEnv(out, environ []string, overrides map[string]string) []string {
-	for _, key := range hostedBeadsCredentialPassthroughKeys {
+	// The http token reuse kill switch is not a credential, but its name
+	// carries a TOKEN marker, so it rides the same explicit passthrough: a gc
+	// process an exec order or hook starts must see it too.
+	for _, key := range append(append([]string(nil), hostedBeadsCredentialPassthroughKeys...), httpTokenReuseSwitch) {
 		if _, ok := overrides[key]; ok {
 			continue
 		}

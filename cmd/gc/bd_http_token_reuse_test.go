@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -746,6 +747,15 @@ func TestBdCommandIsReadOnly(t *testing.T) {
 		"label add x y":                   false,
 		"label list x":                    true,
 		"--json mol pour formula --var x": false,
+		"ready --claim":                   false,
+		"ready --json --claim":            false,
+		"ready --claim=true --json":       false,
+		"--actor show update x":           false,
+		"-C list close x":                 false,
+		"--actor bob show x":              true,
+		"--unknown-flag show x":           false,
+		"dep --json add a b":              false,
+		"config --json get x":             false,
 	}
 	for args, want := range cases {
 		if got := bdCommandIsReadOnly(strings.Fields(args)); got != want {
@@ -809,5 +819,222 @@ func TestRegisterCustomTypesSharesOneHTTPToken(t *testing.T) {
 	}
 	if got := minter.count(); got != 1 {
 		t.Fatalf("mints = %d, want 1 for the whole registration", got)
+	}
+}
+
+// The hosted-provider branch of each funnel (a city whose storage binding
+// selects the beads-workspace credential provider) carries the reuse too.
+func TestHostedProviderRunnerFunnelsCarryHTTPToken(t *testing.T) {
+	resetHostedCredentialProbeCache()
+	t.Cleanup(resetHostedCredentialProbeCache)
+	hostedCity := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hostedCity, "city.toml"), []byte(hostedBeadsCityTOML("https://beads.example", "gasworks", false)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if selected, err := citySelectsHostedBeadsCredentialProvider(hostedCity); err != nil || !selected {
+		t.Fatalf("hosted city not selected: selected=%v err=%v", selected, err)
+	}
+	scope := makeHTTPScope(t, "https://beads.example.com")
+	seen := filepath.Join(t.TempDir(), "seen")
+	fake := filepath.Join(t.TempDir(), "fakebd")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\necho \"${BEADS_HTTP_TOKEN#*=}\" >> '"+seen+"'\necho '[]'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	minter := &fakeHTTPTokenMinter{outputs: []string{`{"access_token":"tok","expires_in":90}`}}
+	installTestHTTPTokenBroker(t, minter, newTestClock())
+	envFor := func() map[string]string {
+		env := httpScopeChildEnv(scope)
+		env["BD_BIN"] = fake
+		return env
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r1, err := beadsCommandRunnerForHostedCity(hostedCity, envFor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := beadsCommandRunnerForHostedCityContext(ctx, hostedCity, envFor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3, err := beadsCommandRunnerWithContextForHostedCity(ctx, hostedCity, envFor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range []beads.CommandRunner{r1, r2, r3} {
+		if _, err := r(scope, "bd", "list"); err != nil {
+			t.Fatalf("funnel %d: %v", i+1, err)
+		}
+	}
+	if minter.count() != 1 {
+		t.Fatalf("mints = %d, want 1", minter.count())
+	}
+	data, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Fields(string(data)); len(got) != 3 || got[0] != "tok" || got[1] != "tok" || got[2] != "tok" {
+		t.Fatalf("hosted funnel children saw %d tokens (%v), want the cached one from all three", len(got), got)
+	}
+}
+
+// The passthrough's command env is complete: a static BEADS_HTTP_TOKEN in
+// gc's own environment that the command env does not carry does not veto
+// the reuse (bd never sees it).
+func TestHTTPTokenEnvForBdCommandIgnoresAmbientStaticTokenItDoesNotCarry(t *testing.T) {
+	scope := makeHTTPScope(t, "https://beads.example.com")
+	minter := &fakeHTTPTokenMinter{outputs: []string{"tok"}}
+	installTestHTTPTokenBroker(t, minter, newTestClock())
+	t.Setenv("BEADS_HTTP_TOKEN", "beads.example.com=ambient-static")
+	environ := []string{"BEADS_DIR=" + filepath.Join(scope, ".beads"), "BEADS_HTTP_TOKEN_COMMAND=beads.example.com=mint"}
+
+	got := httpTokenEnvForBdCommand(context.Background(), scope, environ)
+	if !containsString(got, "BEADS_HTTP_TOKEN=beads.example.com=tok") {
+		t.Fatalf("passthrough env lacks the cached token (mints=%d)", minter.count())
+	}
+}
+
+// connectedHTTPCityForDoBd is an http city whose bd records, per call, its
+// first argument and the bearer it was handed.
+func connectedHTTPCityForDoBd(t *testing.T) (city, seen string) {
+	t.Helper()
+	city, _ = writeConnectedHTTPCity(t, "")
+	seen = filepath.Join(t.TempDir(), "seen")
+	script := "#!/bin/sh\necho \"$1 tok=${BEADS_HTTP_TOKEN#*=}\" >> '" + seen + "'\necho '[]'\n"
+	binDir := t.TempDir()
+	for _, path := range []string{filepath.Join(binDir, "bd"), filepath.Join(city, "bd-stub")} {
+		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GC_CITY_PATH", city)
+	t.Setenv("BEADS_HTTP_TOKEN_COMMAND", "127.0.0.1=mint-token")
+	origCityFlag, origRigFlag := cityFlag, rigFlag
+	t.Cleanup(func() { cityFlag, rigFlag = origCityFlag, origRigFlag })
+	cityFlag, rigFlag = "", ""
+	return city, seen
+}
+
+func readSeenLines(t *testing.T, seen string) []string {
+	t.Helper()
+	data, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSpace(string(data)), "\n")
+}
+
+// `gc bd` on an http scope hands its bd the cached token.
+func TestDoBdPassthroughCarriesHTTPToken(t *testing.T) {
+	_, seen := connectedHTTPCityForDoBd(t)
+	minter := &fakeHTTPTokenMinter{outputs: []string{`{"access_token":"tok-gcbd","expires_in":90}`}}
+	installTestHTTPTokenBroker(t, minter, newTestClock())
+
+	var stdout, stderr bytes.Buffer
+	if code := doBd([]string{"list", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("doBd list = %d; stderr=%q", code, stderr.String())
+	}
+	lines := readSeenLines(t, seen)
+	if last := lines[len(lines)-1]; last != "list tok=tok-gcbd" {
+		t.Fatalf("passthrough bd ran as %q, want list with the cached token", last)
+	}
+	if minter.count() != 1 {
+		t.Fatalf("mints = %d, want 1", minter.count())
+	}
+}
+
+// `gc bd show <id> --watch` outlives a cached token and bd 1.4 cannot refresh
+// a fixed one, so it keeps the token command and gets no token.
+func TestDoBdWatchKeepsTheTokenCommand(t *testing.T) {
+	_, seen := connectedHTTPCityForDoBd(t)
+	minter := &fakeHTTPTokenMinter{outputs: []string{`{"access_token":"tok-gcbd","expires_in":90}`}}
+	installTestHTTPTokenBroker(t, minter, newTestClock())
+
+	var stdout, stderr bytes.Buffer
+	if code := doBd([]string{"show", "demo-1", "--watch"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("doBd show --watch = %d; stderr=%q", code, stderr.String())
+	}
+	lines := readSeenLines(t, seen)
+	if last := lines[len(lines)-1]; last != "show tok=" {
+		t.Fatalf("watch bd ran as %q, want show with no token", last)
+	}
+	if minter.count() != 0 {
+		t.Fatalf("mints = %d, want 0 for a watch", minter.count())
+	}
+}
+
+func TestBdArgsRequestWatch(t *testing.T) {
+	cases := map[string]bool{
+		"show x --watch":        true,
+		"show x -w":             true,
+		"--json show x --watch": true,
+		"show --watch=true x":   true,
+		"list --watch":          true,
+		"show x --watch=false":  false,
+		"show x":                false,
+		"show -- --watch":       false,
+		"update x --claim":      false,
+	}
+	for args, want := range cases {
+		if got := bdArgsRequestWatch(strings.Fields(args)); got != want {
+			t.Errorf("bdArgsRequestWatch(%q) = %v, want %v", args, got, want)
+		}
+	}
+}
+
+// GC_BEADS_HTTP_TOKEN_REUSE carries a TOKEN marker, so FilterInherited would
+// strip it. A gc process an exec order or hook starts must still see it.
+func TestHTTPTokenReuseSwitchReachesExecOrderChildren(t *testing.T) {
+	t.Setenv(httpTokenReuseSwitch, "off")
+	out, err := shellExecRunner(context.Background(), `printf '%s' "${GC_BEADS_HTTP_TOKEN_REUSE-unset}"`, t.TempDir(), []string{"GC_ORDER_PROBE=1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "off" {
+		t.Fatalf("exec-order child saw GC_BEADS_HTTP_TOKEN_REUSE=%q, want off", out)
+	}
+	if !containsString(mergeRuntimeEnv(os.Environ(), map[string]string{"GC_CITY": "/c"}), "GC_BEADS_HTTP_TOKEN_REUSE=off") {
+		t.Fatal("mergeRuntimeEnv dropped the switch")
+	}
+	if !containsString(mergeRuntimeEnv(os.Environ(), map[string]string{httpTokenReuseSwitch: "on"}), "GC_BEADS_HTTP_TOKEN_REUSE=on") {
+		t.Fatal("an explicit override of the switch did not win")
+	}
+}
+
+func TestHTTPTokenReuseSwitchReachesSessionEnv(t *testing.T) {
+	city, _ := writeConnectedHTTPCity(t, "")
+	t.Setenv(httpTokenReuseSwitch, "")
+	env, err := sessionBackendEnvWithError(city, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := env[httpTokenReuseSwitch]; ok {
+		t.Fatalf("session env has the switch %q though the operator set none", env[httpTokenReuseSwitch])
+	}
+	t.Setenv(httpTokenReuseSwitch, "off")
+	env, err = sessionBackendEnvWithError(city, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env[httpTokenReuseSwitch] != "off" {
+		t.Fatalf("session env switch = %q, want off", env[httpTokenReuseSwitch])
+	}
+}
+
+func TestSupervisorUnitKeepsHTTPTokenReuseSwitch(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	t.Setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+	t.Setenv("GC_SUPERVISOR_ENV", "")
+	t.Setenv(httpTokenReuseSwitch, "off")
+
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	if got := supervisorServiceEnvMap(data.ExtraEnv)[httpTokenReuseSwitch]; got != "off" {
+		t.Fatalf("unit env %s = %q, want off without a GC_SUPERVISOR_ENV opt-in", httpTokenReuseSwitch, got)
 	}
 }

@@ -693,8 +693,12 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	}
 	// An http scope's bd reuses the token this process already minted for the
 	// store reads above, instead of running the token command again
-	// (bd_http_token_reuse.go). Only bd's own environment carries it.
-	cmd.Env = httpTokenEnvForBdCommand(context.Background(), cmd.Dir, cmd.Env)
+	// (bd_http_token_reuse.go). Only bd's own environment carries it. A
+	// --watch outlives the cached token and bd 1.4 cannot refresh a fixed
+	// one, so it keeps the token command.
+	if !bdArgsRequestWatch(bdArgs) {
+		cmd.Env = httpTokenEnvForBdCommand(context.Background(), cmd.Dir, cmd.Env)
+	}
 
 	// bd refuses `show --watch` in proxied-server mode, the default transport
 	// for a new city, and bd cannot call back into gc. gc serves the watch

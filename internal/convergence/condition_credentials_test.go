@@ -128,3 +128,16 @@ func TestConditionEnvOmitsUnsetHTTPCredentialLadder(t *testing.T) {
 		}
 	}
 }
+
+// gc's http token reuse kill switch carries a TOKEN marker; a gc the gate runs
+// must still see it, and it stays absent when the operator set none.
+func TestConditionEnvCarriesHTTPTokenReuseSwitch(t *testing.T) {
+	t.Setenv("GC_BEADS_HTTP_TOKEN_REUSE", "")
+	if got, ok := environLookup(t, ConditionEnv{BeadID: "bead-1", CityPath: "/city"})["GC_BEADS_HTTP_TOKEN_REUSE"]; ok {
+		t.Fatalf("GC_BEADS_HTTP_TOKEN_REUSE = %q, want absent", got)
+	}
+	t.Setenv("GC_BEADS_HTTP_TOKEN_REUSE", "off")
+	if got := environLookup(t, ConditionEnv{BeadID: "bead-1", CityPath: "/city"})["GC_BEADS_HTTP_TOKEN_REUSE"]; got != "off" {
+		t.Fatalf("GC_BEADS_HTTP_TOKEN_REUSE = %q, want off", got)
+	}
+}

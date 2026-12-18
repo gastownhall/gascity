@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,7 +45,10 @@ import (
 // Applies only when all of these hold for the child, else the child runs
 // exactly as in 1.5.3:
 //   - the child is bd, and reuse is not switched off
-//     (GC_BEADS_HTTP_TOKEN_REUSE=off);
+//     (GC_BEADS_HTTP_TOKEN_REUSE=off; carried explicitly into the gc
+//     processes exec orders, hooks, sessions and gates start, and kept by a
+//     generated supervisor unit; see projectHTTPTokenReuseSwitch);
+//   - it is not a `gc bd ... --watch`, which outlives the cached token;
 //   - its scope (BEADS_DIR, else <dir>/.beads) selects the http backend;
 //   - no static BEADS_HTTP_TOKEN is in its env map or gc's environment;
 //   - BEADS_HTTP_TOKEN_COMMAND is a well-formed host[:port]=command whose
@@ -416,28 +420,66 @@ var bdReadOnlyCommands = map[string]bool{
 }
 
 // bdCommandIsReadOnly reports whether args name a read-only bd subcommand.
+// The verb is found past bd's global flags (bdRelocatedClassVerb), so a global
+// flag's value is never read as the verb; an unrecognized flag before the verb
+// makes the command a write. A compound verb's second word must follow it
+// directly. `ready --claim` claims the work it lists, so it is a write.
 func bdCommandIsReadOnly(args []string) bool {
-	var words []string
+	verb, rest, ok := bdRelocatedClassVerb(args)
+	if !ok {
+		return false
+	}
+	switch verb {
+	case "dep", "gate", "config", "label":
+		return len(rest) > 0 && bdReadOnlyCommands[verb+" "+rest[0]]
+	case "ready":
+		for _, arg := range rest {
+			if arg == "--" {
+				break
+			}
+			if name, _, _ := strings.Cut(arg, "="); name == "--claim" {
+				return false
+			}
+		}
+	}
+	return bdReadOnlyCommands[verb]
+}
+
+// bdArgsRequestWatch reports whether a bd command asks to keep running and
+// re-read (--watch / -w). Such a command outlives a cached token, which bd
+// 1.4 cannot refresh when it arrives as a fixed BEADS_HTTP_TOKEN, so it keeps
+// the token command and refreshes on its own.
+func bdArgsRequestWatch(args []string) bool {
 	for _, arg := range args {
-		if strings.HasPrefix(arg, "-") {
+		if arg == "--" {
+			return false
+		}
+		name, value, hasValue := strings.Cut(arg, "=")
+		if name != "--watch" && name != "-w" {
 			continue
 		}
-		words = append(words, arg)
-		if len(words) == 2 {
-			break
+		if !hasValue {
+			return true
+		}
+		if on, err := strconv.ParseBool(value); err != nil || on {
+			return true
 		}
 	}
-	if len(words) == 0 {
-		return false
+	return false
+}
+
+// projectHTTPTokenReuseSwitch carries the operator's GC_BEADS_HTTP_TOKEN_REUSE
+// from gc's own environment into env when env sets none. The name contains
+// TOKEN, so execenv.FilterInherited strips it from every child that does not
+// carry it explicitly, and a gc process an order, session or gate starts would
+// keep minting with the switch off.
+func projectHTTPTokenReuseSwitch(env map[string]string) {
+	if env == nil || strings.TrimSpace(env[httpTokenReuseSwitch]) != "" {
+		return
 	}
-	if len(words) == 2 && bdReadOnlyCommands[words[0]+" "+words[1]] {
-		return true
+	if value := strings.TrimSpace(os.Getenv(httpTokenReuseSwitch)); value != "" {
+		env[httpTokenReuseSwitch] = value
 	}
-	switch words[0] {
-	case "dep", "gate", "config", "label":
-		return false
-	}
-	return bdReadOnlyCommands[words[0]]
 }
 
 // withHTTPTokenReuse returns build(env), extended so each bd child of an http

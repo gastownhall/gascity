@@ -497,6 +497,27 @@ Scope and caveats:
   defaults, so a hand-edited unit at gc's service path stays journal-only
   only on hosts where gc never manages the unit.
 
+## Turning Off Beads Cloud Token Reuse
+
+For a Beads Cloud store (`bd connect`) with `BEADS_HTTP_TOKEN_COMMAND`, each gc
+process runs the token command itself and gives the token to the bd processes
+it starts (1.5.4). To go back to the 1.5.3 behavior, where every bd runs the
+command, set `GC_BEADS_HTTP_TOKEN_REUSE=off`.
+
+The switch reaches the gc processes that orders, hooks, agent sessions and
+gates start. It takes effect in the supervisor only when the supervisor's own
+environment has it. Generated service files keep it, so export it and
+regenerate the unit:
+
+```bash
+export GC_BEADS_HTTP_TOKEN_REUSE=off
+gc supervisor install    # or gc start; both rewrite the service file
+```
+
+You can also put `GC_BEADS_HTTP_TOKEN_REUSE=off` in `~/.gc/secrets.env` (see
+above) so the value survives a regeneration from a shell that lacks it. To turn
+the reuse back on, remove the value from both places and regenerate the unit.
+
 ## Delegating the Supervisor Lifecycle to an Operator-Managed systemd Unit
 
 By default `gc` owns the supervisor lifecycle: `gc start` installs and

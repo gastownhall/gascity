@@ -1444,6 +1444,11 @@ var supervisorServiceEnvKeys = map[string]bool{
 	"BEADS_HTTP_CA_FILE":       true,
 	"BEADS_HTTP_TOKEN":         true,
 	"BEADS_HTTP_TOKEN_COMMAND": true,
+
+	// The http token reuse kill switch (bd_http_token_reuse.go): set it
+	// when running `gc start` (or `gc supervisor install`) and the
+	// regenerated unit keeps it.
+	httpTokenReuseSwitch: true,
 }
 
 var supervisorServiceFixedEnvKeys = map[string]bool{
