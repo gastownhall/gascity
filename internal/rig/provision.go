@@ -113,6 +113,11 @@ func Provision(deps Deps, req ProvisionRequest) (config.Rig, ProvisionResult, er
 
 	// Step 12: banner + warn lines.
 	emitRigBannerAndWarnings(deps, req, plan, includes, hasGit, rigPath, resolvedDefaultBranch, defaultBranchOverride, defaultBranchRemote, emit)
+	if !plan.reAdd {
+		if warning := httpCityRigWarning(fs, cityPath, rigPath, req.Name); warning != "" {
+			emit(ProvisionStep{Name: "http-city-rig-not-connected", Detail: warning, Warn: true})
+		}
+	}
 
 	// Step 13: beads-store init. Record whether the rig already had a .beads/
 	// first: init is the step that writes into the rig directory, and a failure
