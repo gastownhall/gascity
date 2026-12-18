@@ -151,6 +151,14 @@ type ProvisionRequest struct {
 	// and has no remote/API surface: a rig registered through the control plane
 	// must live somewhere that survives a controller replacement.
 	AllowEphemeralPath bool
+	// AdoptBdConnected lets a fresh add of a folder `bd connect` attached to a
+	// remote project (metadata.json "backend": "http" plus the gitignored
+	// .beads/http_target.json sidecar bd connect writes on this machine) adopt
+	// it without Adopt (gastownhall/gascity#10101 item 2). Only the local CLI
+	// sets it: an API add, and above all a folder the API just cloned, never
+	// adopts a store it did not ask for, since a cloned repo could carry a
+	// committed sidecar naming any server.
+	AdoptBdConnected bool
 }
 
 // ProvisionResult carries the structured outcome the caller renders (CLI
@@ -159,6 +167,8 @@ type ProvisionRequest struct {
 type ProvisionResult struct {
 	// Deferred reports that bead-store init was punted to the controller.
 	Deferred bool
+	// Adopted mirrors ProvisionContext.Adopted.
+	Adopted bool
 	// Warnings holds warn-and-continue messages (non-fatal steps).
 	Warnings []string
 	// Steps is the ordered progress trace (also delivered live via Deps.OnStep).
@@ -183,6 +193,10 @@ type ProvisionContext struct {
 	RigPath  string
 	Rig      config.Rig
 	Deferred bool
+	// Adopted reports that the add registered an existing store rather than
+	// initializing one: an explicit Adopt, or the implicit adopt of a
+	// bd-connected folder (ProvisionRequest.AdoptBdConnected).
+	Adopted bool
 	// Cfg is the post-write effective config (nextCfg). Treat it as
 	// read-only-except-Rigs: it is a shallow copy of the caller's config (or, on
 	// a plain re-add, the caller's config itself), so mutating a nested field

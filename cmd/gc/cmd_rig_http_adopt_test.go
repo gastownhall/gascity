@@ -34,6 +34,18 @@ func TestDoRigAddAdoptsBdConnectedFolderWithoutAdoptFlag(t *testing.T) {
 		}
 	}
 
+	// A stale gc-managed bead event hook: the adopt-only post-provision step
+	// (installBeadHooks) removes it, so its absence proves the CLI saw the
+	// implicit adopt Provision reported.
+	hooksDir := filepath.Join(beads, "hooks")
+	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staleHook := filepath.Join(hooksDir, "on_create")
+	if err := os.WriteFile(staleHook, []byte("#!/bin/sh\n# Installed by gc\n\"$GC_BIN\" event emit bead.created\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	orig := rigAdoptStorePrefix
 	t.Cleanup(func() { rigAdoptStorePrefix = orig })
 	asked := 0
@@ -67,6 +79,9 @@ func TestDoRigAddAdoptsBdConnectedFolderWithoutAdoptFlag(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(beads, "http_target.json")); err != nil {
 		t.Fatalf("connected store must be left in place: %v", err)
+	}
+	if _, err := os.Stat(staleHook); !os.IsNotExist(err) {
+		t.Fatalf("the adopt-only bead hook step did not run for the implicit adopt (stat err = %v)", err)
 	}
 	if _, err := os.Stat(filepath.Join(beads, "dolt")); !os.IsNotExist(err) {
 		t.Fatalf("no local Dolt store may be created in a connected folder (stat err = %v)", err)

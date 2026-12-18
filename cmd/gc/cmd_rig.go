@@ -312,11 +312,6 @@ func doRigAddWithResult(fs fsys.FS, cityPath, rigPath string, includes []string,
 		fmt.Fprintf(stderr, "gc rig add: %v\n", err) //nolint:errcheck // best-effort stderr
 		return config.Rig{}, 1
 	}
-	// A bd-connected (http) folder is adopted without --adopt. Provision makes
-	// that call (and announces it); the CLI mirrors it so the adopt-only
-	// post-provision steps (bead hooks) run too (gastownhall/gascity#10101
-	// item 2).
-	adopted := adopt || rig.PathSelectsHTTPBackend(fs, rigPath)
 	tomlPath := filepath.Join(cityPath, "city.toml")
 	cfg, err := loadCityConfigForEditFS(fs, tomlPath)
 	if err != nil {
@@ -359,7 +354,7 @@ func doRigAddWithResult(fs fsys.FS, cityPath, rigPath string, includes []string,
 		StoreContract:         cityUsesBdStoreContract,
 		DoltSkip:              gcDoltSkip,
 		PostProvision: func(pc rig.ProvisionContext) error {
-			if adopted {
+			if pc.Adopted {
 				if err := installBeadHooks(rigPath, cityPath); err != nil {
 					fmt.Fprintf(stderr, "gc rig add: installing bead hooks: %v\n", err) //nolint:errcheck // best-effort stderr
 				}
@@ -417,6 +412,9 @@ func doRigAddWithResult(fs fsys.FS, cityPath, rigPath string, includes []string,
 		StartSuspended:     startSuspended,
 		Adopt:              adopt,
 		AllowEphemeralPath: addOpts.allowEphemeralPath,
+		// The local CLI adopts a folder bd connect attached on this machine
+		// without --adopt (gastownhall/gascity#10101 item 2); API adds never do.
+		AdoptBdConnected: true,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "gc rig add: %v\n", err) //nolint:errcheck // best-effort stderr

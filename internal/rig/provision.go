@@ -78,12 +78,13 @@ func Provision(deps Deps, req ProvisionRequest) (config.Rig, ProvisionResult, er
 		return config.Rig{}, result, err
 	}
 
-	// Step 2.6: a folder `bd connect` attached to a remote project
-	// (.beads/metadata.json "backend": "http") has nothing to initialize, so it
-	// is adopted without --adopt (gastownhall/gascity#10101 item 2). A Dolt
-	// store still needs the explicit flag.
+	// Step 2.6: a folder `bd connect` attached to a remote project has nothing
+	// to initialize, so a fresh CLI add adopts it without --adopt
+	// (gastownhall/gascity#10101 item 2). A Dolt store, a re-add, and every API
+	// add (including a folder it just cloned) keep the explicit flag.
 	implicitHTTPAdopt := false
-	if !req.Adopt && rigPathExists && PathSelectsHTTPBackend(fs, rigPath) {
+	if req.AdoptBdConnected && !req.Adopt && rigPathExists && strings.TrimSpace(req.GitURL) == "" &&
+		!rigNameRegistered(cfg, req.Name) && PathIsBdConnected(fs, rigPath) {
 		req.Adopt = true
 		implicitHTTPAdopt = true
 	}
@@ -185,7 +186,8 @@ func Provision(deps Deps, req ProvisionRequest) (config.Rig, ProvisionResult, er
 	// Step 17: caller-specific side effects (CLI hooks/formulas/.env/reload).
 	// Its error does not roll back — the disk writes are committed — but it is
 	// captured so an API caller can surface a failed mutateAndPoke.
-	result.PostProvisionErr = runRigPostProvision(deps, resultRig, deferred, plan.nextCfg, rigPath)
+	result.Adopted = req.Adopt
+	result.PostProvisionErr = runRigPostProvision(deps, resultRig, deferred, req.Adopt, plan.nextCfg, rigPath)
 
 	emitRigDone(req, plan.reAdd, emit)
 
@@ -751,7 +753,7 @@ func resolveResultRig(cfg *config.City, req ProvisionRequest, resolvedDefaultBra
 // their error verbatim (nil when no PostProvision is injected). The error does
 // not trigger rollback — the disk writes are already committed — so the caller
 // captures it in ProvisionResult.PostProvisionErr.
-func runRigPostProvision(deps Deps, resultRig config.Rig, deferred bool, nextCfg *config.City, rigPath string) error {
+func runRigPostProvision(deps Deps, resultRig config.Rig, deferred, adopted bool, nextCfg *config.City, rigPath string) error {
 	if deps.PostProvision == nil {
 		return nil
 	}
@@ -759,6 +761,7 @@ func runRigPostProvision(deps Deps, resultRig config.Rig, deferred bool, nextCfg
 		RigPath:  rigPath,
 		Rig:      resultRig,
 		Deferred: deferred,
+		Adopted:  adopted,
 		Cfg:      nextCfg,
 	})
 }

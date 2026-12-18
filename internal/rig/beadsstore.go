@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 )
 
@@ -102,10 +103,30 @@ func adoptablePrefix(rigPath, prefix string, inConfigYAML bool) adoptedStorePref
 		rigPath, prefix, where, "bd rename-prefix "+lower, rigPath, alsoConfigYAML)}
 }
 
-// PathSelectsHTTPBackend reports whether rigPath's own .beads/metadata.json
-// selects the http backend, i.e. `bd connect` attached the folder to a remote
-// project. Such a store has nothing local to initialize, so `gc rig add`
-// adopts it without --adopt (gastownhall/gascity#10101 item 2).
-func PathSelectsHTTPBackend(fs fsys.FS, rigPath string) bool {
-	return contract.ScopeSelectsHTTPBackend(fs, rigPath)
+// PathIsBdConnected reports whether `bd connect` attached rigPath to a remote
+// project on this machine: its own .beads/metadata.json selects the http
+// backend AND the .beads/http_target.json sidecar bd connect writes (and
+// gitignores) is present. Metadata alone, e.g. committed to a repo without
+// the sidecar, is not enough. Such a store has nothing local to initialize,
+// so `gc rig add` adopts it without --adopt (gastownhall/gascity#10101 item 2).
+func PathIsBdConnected(fs fsys.FS, rigPath string) bool {
+	if !contract.ScopeSelectsHTTPBackend(fs, rigPath) {
+		return false
+	}
+	fi, err := fs.Stat(filepath.Join(rigPath, ".beads", "http_target.json"))
+	return err == nil && !fi.IsDir()
+}
+
+// rigNameRegistered reports whether cfg already registers a rig named name,
+// i.e. the add is a re-add (or a name conflict Provision reports later).
+func rigNameRegistered(cfg *config.City, name string) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, r := range cfg.Rigs {
+		if r.Name == name {
+			return true
+		}
+	}
+	return false
 }
