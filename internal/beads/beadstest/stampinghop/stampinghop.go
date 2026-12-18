@@ -1,6 +1,9 @@
 //go:build integration
 
-package beadstest
+// Package stampinghop is the D38 stamping-hop harness for integration tests.
+// It sits outside beadstest so that package, which has no integration tests of
+// its own, stays out of the integration lane.
+package stampinghop
 
 import (
 	"bufio"

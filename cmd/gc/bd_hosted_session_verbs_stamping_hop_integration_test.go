@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
-	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/beads/beadstest/stampinghop"
 )
 
 // D38 stamping-hop e2e for cmd/gc: a real bd (GC_TEST_BD_BIN, 1.4.x) attached
@@ -24,7 +24,7 @@ import (
 
 // d38HopEnv is the environment of agent's bd children: the hop's client env
 // with the bd under test pinned and BEADS_ACTOR set.
-func d38HopEnv(hop *beadstest.StampingHop, actor string) []string {
+func d38HopEnv(hop *stampinghop.StampingHop, actor string) []string {
 	env := hop.Env()
 	for key, value := range hop.EnvMap(actor) {
 		if key == "BD_BIN" || key == "BEADS_ACTOR" {
@@ -39,7 +39,7 @@ func d38HopEnv(hop *beadstest.StampingHop, actor string) []string {
 // claim keeps the agent as the holder, a second agent's claim is lost, and the
 // holder's re-claim wins.
 func TestD38StampingHopHookClaimKeepsEachAgentAsHolder(t *testing.T) {
-	hop := beadstest.StartStampingHop(t, beadstest.RequireStampingHopTools(t, os.Getenv("GC_TEST_BD_BIN")))
+	hop := stampinghop.StartStampingHop(t, stampinghop.RequireStampingHopTools(t, os.Getenv("GC_TEST_BD_BIN")))
 	ctx := context.Background()
 	dir := hop.ClientDir()
 	first, second := hop.Create("hook one"), hop.Create("hook two")
@@ -71,8 +71,8 @@ func TestD38StampingHopHookClaimKeepsEachAgentAsHolder(t *testing.T) {
 // bd's own unforced close is refused under stamping, another agent's close is
 // left to bd and refused, and a stale fence writes nothing.
 func TestD38StampingHopGcBdVerbsServeTheSessionsOwnBead(t *testing.T) {
-	bdPath := beadstest.RequireStampingHopTools(t, os.Getenv("GC_TEST_BD_BIN"))
-	hop := beadstest.StartStampingHop(t, bdPath)
+	bdPath := stampinghop.RequireStampingHopTools(t, os.Getenv("GC_TEST_BD_BIN"))
+	hop := stampinghop.StartStampingHop(t, bdPath)
 	dir := hop.ClientDir()
 	if !scopeSelectsHTTPBackend(dir) {
 		t.Fatal("the hop's client workspace is not an http scope")
@@ -177,8 +177,8 @@ func TestD38StampingHopGcBdVerbsServeTheSessionsOwnBead(t *testing.T) {
 // in patch.assignee; the close lands, keeps the session as the holder, and is
 // attributed to the subject too.
 func TestD38StampingHopSessionClosesItsOwnGuardedClaim(t *testing.T) {
-	bdPath := beadstest.RequireStampingHopTools(t, os.Getenv("GC_TEST_BD_BIN"))
-	hop := beadstest.StartStampingHop(t, bdPath)
+	bdPath := stampinghop.RequireStampingHopTools(t, os.Getenv("GC_TEST_BD_BIN"))
+	hop := stampinghop.StartStampingHop(t, bdPath)
 	dir := hop.ClientDir()
 	id := hop.Create("own close")
 	before := len(hop.Writes())
@@ -194,9 +194,9 @@ func TestD38StampingHopSessionClosesItsOwnGuardedClaim(t *testing.T) {
 			continue
 		}
 		claimWrites++
-		if assignee != hostedAgentA || w.Member("actor") != beadstest.StampingHopSubject {
+		if assignee != hostedAgentA || w.Member("actor") != stampinghop.StampingHopSubject {
 			t.Fatalf("claim write %s reached bd serve as actor=%q patch.assignee=%q, want actor=%s patch.assignee=%s",
-				w.Route, w.Member("actor"), assignee, beadstest.StampingHopSubject, hostedAgentA)
+				w.Route, w.Member("actor"), assignee, stampinghop.StampingHopSubject, hostedAgentA)
 		}
 	}
 	if claimWrites == 0 {
@@ -222,8 +222,8 @@ func TestD38StampingHopSessionClosesItsOwnGuardedClaim(t *testing.T) {
 		t.Fatal("the close sent no stamped write")
 	}
 	for _, w := range closeWrites {
-		if w.Member("actor") != beadstest.StampingHopSubject {
-			t.Fatalf("close write %s reached bd serve as actor=%q, want %s", w.Route, w.Member("actor"), beadstest.StampingHopSubject)
+		if w.Member("actor") != stampinghop.StampingHopSubject {
+			t.Fatalf("close write %s reached bd serve as actor=%q, want %s", w.Route, w.Member("actor"), stampinghop.StampingHopSubject)
 		}
 	}
 }

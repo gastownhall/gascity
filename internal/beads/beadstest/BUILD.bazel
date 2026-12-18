@@ -28,7 +28,6 @@ go_library(
         "pinned_module.go",
         "ready_parity_conformance.go",
         "recording_store.go",
-        "stamping_hop.go",
         "tempdir_guard.go",
         "wire_model.go",
     ],
@@ -38,7 +37,6 @@ go_library(
         "//internal/beadmeta",
         "//internal/beads",
         "//internal/testpolicy/waiverclock",
-        "//internal/testutil",
     ],
 )
 

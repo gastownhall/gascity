@@ -2918,6 +2918,7 @@ go_test(
         "//internal/beadmeta",
         "//internal/beads",
         "//internal/beads/beadstest",
+        "//internal/beads/beadstest/stampinghop",
         "//internal/beads/contract",
         "//internal/beads/exec",
         "//internal/beads/ledgerfeed",

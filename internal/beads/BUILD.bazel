@@ -364,6 +364,7 @@ go_test(
     deps = [
         "//internal/beadmeta",
         "//internal/beads/beadstest",
+        "//internal/beads/beadstest/stampinghop",
         "//internal/beads/contract",
         "//internal/beads/ledgerfeed",
         "//internal/beads/proxyendpoint",
