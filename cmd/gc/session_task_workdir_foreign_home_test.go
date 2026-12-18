@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/session/sessiontest"
 )
 
@@ -161,10 +163,13 @@ func (f *foreignHomeFixture) launchLive(t *testing.T) *preparedStart {
 }
 
 // launchSnapshot prepares the candidate through the snapshot resolver built
-// over tasks.
+// over tasks, with the open session rows as the reconciler tick and the v2
+// start effect give it.
 func (f *foreignHomeFixture) launchSnapshot(t *testing.T, tasks ...beads.Bead) *preparedStart {
 	t.Helper()
-	resolver := newAssignedTaskWorkDirResolver(f.cityPath, tasks)
+	resolver := newAssignedTaskWorkDirResolver(f.cityPath, tasks, withTaskWorkDirHomes(func() []sessionpkg.Info {
+		return openSessionHomes(loadOpenSessionInfos(f.store))
+	}))
 	prepared, _, err := buildPreparedStartWithWorkDirResolver(f.candidate(t), f.cityPath, f.cfg, f.store, resolver, dispatchOptionSources{})
 	if err != nil {
 		t.Fatalf("buildPreparedStartWithWorkDirResolver: %v", err)
@@ -332,8 +337,10 @@ func TestPrepareStartCandidate_Control_PerBeadWorktreeStillRedirects(t *testing.
 // in the builder slot: worktreeSpecForBead never yields the builder slot for
 // this bead. Before PM's claim both keys named the builder slot with no
 // ownership evidence (unmanaged: nil spec, so the binding uses the PM's
-// configured dir); after the re-stamp the keys conflict and it errors (the
-// request is refused).
+// configured dir); after the re-stamp the keys disagree, but with only the
+// hook claim's gc.work_branch published they are two observability stamps, not
+// two ownership claims, so the bead is still unmanaged (#8573) and the binding
+// still has no builder-slot spec to follow.
 func TestWorktreeSpecForBead_Control_PoolBindingCannotChooseBuilderSlot(t *testing.T) {
 	builder := "/city/.gc/worktrees/beads/builder"
 	pm := "/city/.gc/worktrees/beads/pm"
@@ -350,7 +357,174 @@ func TestWorktreeSpecForBead_Control_PoolBindingCannotChooseBuilderSlot(t *testi
 		beadmeta.WorkDirMetadataKey:       pm,
 		beadmeta.WorkBranchMetadataKey:    "pm/be-7j3yps-valve-slot",
 	}}
-	if spec, err := worktreeSpecForBead(after, "rig:beads"); err == nil || spec != nil {
-		t.Fatalf("after re-stamp: spec=%+v err=%v, want a conflicting-keys error", spec, err)
+	if spec, err := worktreeSpecForBead(after, "rig:beads"); err != nil || spec != nil {
+		t.Fatalf("after re-stamp: spec=%+v err=%v, want nil spec (unmanaged) and no error", spec, err)
+	}
+}
+
+// usePoolCandidate swaps the fixture's candidate for worker-1, one instance of
+// a pool template, and returns its own directory. With perInstance each
+// instance configures a dir of its own (.gc/worktrees/beads/worker-N);
+// otherwise every instance shares .gc/worktrees/beads/shared.
+func (f *foreignHomeFixture) usePoolCandidate(t *testing.T, perInstance bool) string {
+	t.Helper()
+	workDir, own := ".gc/worktrees/{{.Rig}}/shared", "shared"
+	if perInstance {
+		workDir, own = ".gc/worktrees/{{.Rig}}/{{.AgentBase}}", "worker-1"
+	}
+	f.cfg.Agents = append(f.cfg.Agents, config.Agent{
+		Name: "worker", Dir: "beads", WorkDir: workDir,
+		MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(3),
+	})
+	ownDir := f.mkdir(t, filepath.Join(f.cityPath, ".gc", "worktrees", "beads", own))
+	session, err := f.store.Create(beads.Bead{
+		Title:  "beads/worker-1",
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel, "agent:beads/worker"},
+		Metadata: map[string]string{
+			"template":                  "beads/worker",
+			"session_name":              "beads--worker-1",
+			"alias":                     "beads/worker-1",
+			"work_dir":                  ownDir,
+			beadmeta.WorkDirMetadataKey: ownDir,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.session = session
+	f.tp = TemplateParams{TemplateName: "beads/worker", SessionName: "beads--worker-1", WorkDir: ownDir}
+	return ownDir
+}
+
+// Guard (b) holds for a sibling of the candidate's own template: a pool
+// instance's open session bead records that instance's home, and a claimed
+// work bead's legacy work_dir naming it must not put this instance in it. The
+// sibling's configured dir is among the candidate's own template's instance
+// dirs, but only the candidate's own dir is its own.
+func TestPrepareStartCandidate_SameTemplateOpenSiblingHomeDoesNotRedirectTaskWorkDir(t *testing.T) {
+	for _, key := range []string{"work_dir", beadmeta.WorkDirMetadataKey} {
+		t.Run(key, func(t *testing.T) {
+			f, _ := newForeignHomeFixture(t, func(_ *foreignHomeFixture) map[string]string { return nil })
+			ownDir := f.usePoolCandidate(t, true)
+			siblingDir := f.mkdir(t, filepath.Join(f.cityPath, ".gc", "worktrees", "beads", "worker-2"))
+			f.addSessionBead(t, "beads/worker", "beads--worker-2", map[string]string{key: siblingDir})
+			task := f.assignTask(t, "be-sibling", "beads/worker", foreignHomeMeta(siblingDir, ownDir))
+			if got := f.launchLive(t).cfg.WorkDir; got != ownDir {
+				t.Errorf("live lookup: worker-1 launches in %q, want its own dir %q (%q is the home of the open sibling worker-2)", got, ownDir, siblingDir)
+			}
+			if got := f.launchSnapshot(t, task).cfg.WorkDir; got != ownDir {
+				t.Errorf("snapshot: worker-1 launches in %q, want its own dir %q (%q is the home of the open sibling worker-2)", got, ownDir, siblingDir)
+			}
+		})
+	}
+}
+
+// Control: a pool whose instances share one dir keeps working. The open
+// sibling records the shared dir, but it is the candidate's own dir too, so a
+// work bead naming it is accepted.
+func TestPrepareStartCandidate_Control_PoolSharedDirStaysAcceptedThroughOwnDir(t *testing.T) {
+	f, _ := newForeignHomeFixture(t, func(_ *foreignHomeFixture) map[string]string { return nil })
+	shared := f.usePoolCandidate(t, false)
+	f.addSessionBead(t, "beads/worker", "beads--worker-2", map[string]string{"work_dir": shared, beadmeta.WorkDirMetadataKey: shared})
+	task := f.assignTask(t, "be-shared", "beads/worker", foreignHomeMeta(shared, shared))
+	if got := f.launchLive(t).cfg.WorkDir; got != shared {
+		t.Errorf("live lookup: WorkDir = %q, want the pool's shared dir %q", got, shared)
+	}
+	if got := f.launchSnapshot(t, task).cfg.WorkDir; got != shared {
+		t.Errorf("snapshot: WorkDir = %q, want the pool's shared dir %q", got, shared)
+	}
+}
+
+// The rejection is logged with what an operator needs to find the bead: the
+// session, the bead, the rejected dir and whose home it is. Both resolvers.
+func TestPrepareStartCandidate_ForeignHomeRejectionIsLogged(t *testing.T) {
+	cases := []struct {
+		name   string
+		launch func(t *testing.T, f *foreignHomeFixture, task beads.Bead)
+	}{
+		{"live", func(t *testing.T, f *foreignHomeFixture, _ beads.Bead) { f.launchLive(t) }},
+		{"snapshot", func(t *testing.T, f *foreignHomeFixture, task beads.Bead) { f.launchSnapshot(t, task) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, task := newForeignHomeFixture(t, func(f *foreignHomeFixture) map[string]string {
+				return foreignHomeMeta(f.builderDir, f.pmDir)
+			})
+			out := captureCmdOrderLogs(t, func() { tc.launch(t, f, task) })
+			for _, want := range []string{"beads--pm", "bead " + strconv.Quote(task.ID), f.builderDir, strconv.Quote("agent beads/builder")} {
+				if !strings.Contains(out, want) {
+					t.Errorf("rejection log lacks %q:\n%s", want, out)
+				}
+			}
+		})
+	}
+}
+
+// An accepted per-bead worktree that differs from the session row's dir is
+// noted at info with session, bead and row -> launch. Both resolvers.
+func TestPrepareStartCandidate_PerBeadWorktreeOverrideIsLogged(t *testing.T) {
+	cases := []struct {
+		name   string
+		launch func(t *testing.T, f *foreignHomeFixture, task beads.Bead)
+	}{
+		{"live", func(t *testing.T, f *foreignHomeFixture, _ beads.Bead) { f.launchLive(t) }},
+		{"snapshot", func(t *testing.T, f *foreignHomeFixture, task beads.Bead) { f.launchSnapshot(t, task) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var perBead string
+			f, task := newForeignHomeFixture(t, func(f *foreignHomeFixture) map[string]string {
+				perBead = f.mkdir(t, filepath.Join(f.cityPath, "rigs", "beads", "worktrees", "be-ce3oxm"))
+				return map[string]string{beadmeta.LegacyWorkDirMetadataKey: perBead}
+			})
+			out := captureCmdOrderLogs(t, func() { tc.launch(t, f, task) })
+			for _, want := range []string{"beads--pm", "bead " + strconv.Quote(task.ID), strconv.Quote(f.pmDir) + " -> " + strconv.Quote(perBead)} {
+				if !strings.Contains(out, want) {
+					t.Errorf("override log lacks %q:\n%s", want, out)
+				}
+			}
+		})
+	}
+}
+
+// An agent whose work_dir cannot be resolved is no home the guard can name,
+// so the guard fails open for it, and says which agent and why.
+func TestPrepareStartCandidate_UnresolvableAgentWorkDirIsLoggedAndFailsOpen(t *testing.T) {
+	var perBead string
+	f, _ := newForeignHomeFixture(t, func(f *foreignHomeFixture) map[string]string {
+		perBead = f.mkdir(t, filepath.Join(f.cityPath, "rigs", "beads", "worktrees", "be-ce3oxm"))
+		return map[string]string{beadmeta.LegacyWorkDirMetadataKey: perBead}
+	})
+	f.cfg.Agents = append(f.cfg.Agents, config.Agent{
+		Name: "broken", Dir: "beads", WorkDir: "{{.NoSuchField}}",
+		MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(1),
+	})
+	var got string
+	out := captureCmdOrderLogs(t, func() { got = f.launchLive(t).cfg.WorkDir })
+	if got != perBead {
+		t.Errorf("WorkDir = %q, want per-bead worktree %q: an unresolvable agent work_dir must not stall the start", got, perBead)
+	}
+	if !strings.Contains(out, "beads/broken") || !strings.Contains(out, "NoSuchField") {
+		t.Errorf("log names neither the agent nor the resolution error:\n%s", out)
+	}
+}
+
+// An agent with no work_dir launches in the shared rig root, which is no
+// private home: a work bead naming that dir is not rejected.
+func TestPrepareStartCandidate_AgentWithoutWorkDirIsNoForeignHome(t *testing.T) {
+	var rigRoot string
+	f, task := newForeignHomeFixture(t, func(f *foreignHomeFixture) map[string]string {
+		rigRoot = f.mkdir(t, filepath.Join(f.cityPath, "rigs", "beads"))
+		return map[string]string{beadmeta.LegacyWorkDirMetadataKey: rigRoot}
+	})
+	f.cfg.Agents = append(f.cfg.Agents, config.Agent{
+		Name: "scribe", Dir: "beads", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(1),
+	})
+	if got := f.launchLive(t).cfg.WorkDir; got != rigRoot {
+		t.Errorf("live lookup: WorkDir = %q, want the rig root %q", got, rigRoot)
+	}
+	if got := f.launchSnapshot(t, task).cfg.WorkDir; got != rigRoot {
+		t.Errorf("snapshot: WorkDir = %q, want the rig root %q", got, rigRoot)
 	}
 }
