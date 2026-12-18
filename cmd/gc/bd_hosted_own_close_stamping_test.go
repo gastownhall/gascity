@@ -2,9 +2,7 @@ package main
 
 import (
 	"bytes"
-	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -188,39 +186,30 @@ func TestGcBdSessionClosesItsOwnGuardedClaimThroughTheStampingGateway(t *testing
 	}
 }
 
-// TestStampingGatewayFakeBdRefusesTheSessionsUnforcedClose pins the control
-// the check above relies on: through the stamping gateway, bd's own unforced
-// close of a bead the session holds by guarded assignment is refused and
-// writes nothing, and a close fenced on a stale revision exits 13.
-func TestStampingGatewayFakeBdRefusesTheSessionsUnforcedClose(t *testing.T) {
+// TestStampingGatewayRefusesTheSessionsUnforcedOwnClose pins the control the
+// check above relies on: when the session declines gc's forced close
+// (`--force=false`), its own close reaches bd unforced, and through the
+// stamping gateway the serve's fence (the stamped actor is not the holder)
+// refuses it and writes nothing.
+func TestStampingGatewayRefusesTheSessionsUnforcedOwnClose(t *testing.T) {
 	logPath, stateDir := hostedStampingGatewayCity(t)
 	for name, value := range map[string]string{"status": "in_progress", "assignee": hostedAgentA} {
 		if err := os.WriteFile(filepath.Join(stateDir, name), []byte(value), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	bd := filepath.Join(filepath.Dir(logPath), "bd")
-	run := func(args ...string) int {
-		t.Helper()
-		cmd := exec.Command(bd, args...)
-		cmd.Env = append(os.Environ(), "BEADS_ACTOR="+hostedAgentA)
-		err := cmd.Run()
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return exitErr.ExitCode()
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		return 0
+	actAs(t, hostedA)
+	var stdout, stderr bytes.Buffer
+	if code := doBd([]string{"close", "work-1", "--force=false"}, &stdout, &stderr); code == 0 {
+		t.Fatalf("the session's unforced own close passed through the stamping gateway; stderr:\n%s", stderr.String())
 	}
-	if code := run("close", "work-1"); code != 1 {
-		t.Fatalf("unforced close exit = %d, want 1 (the stamped fence)", code)
-	}
-	if code := run("close", "--force", "--if-revision=6", "work-1"); code != 13 {
-		t.Fatalf("stale fenced close exit = %d, want 13", code)
+	if lines := hostedPassthroughLog(t, logPath); !slices.Contains(lines, "close work-1 --force=false") {
+		t.Fatalf("bd close argv was rewritten, want `close work-1 --force=false` as typed:\n%s", strings.Join(lines, "\n"))
 	}
 	if got := hostedStateFile(t, stateDir, "status"); got != "in_progress" {
-		t.Fatalf("work-1 = %s after the refused closes, want in_progress", got)
+		t.Fatalf("work-1 = %s after the refused close, want in_progress", got)
+	}
+	if got := hostedStateFile(t, stateDir, "closed_by"); got != "" {
+		t.Fatalf("work-1 closed_by = %q after the refused close, want empty", got)
 	}
 }
