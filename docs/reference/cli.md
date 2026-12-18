@@ -3699,6 +3699,8 @@ Use --adopt to register a directory that already has a fully initialized
 http store (bd connect), the rig takes the store's own issue prefix, from
 .beads/config.yaml or, when that records none, from the store; --prefix, if
 given, must match.
+A directory that "bd connect" attached to a remote project (metadata.json
+"backend": "http") is adopted without --adopt.
 For managed-Dolt rigs, runs an idempotent config sync (registers types.custom
 and other config into the DB, never destructively reinitializes). The git repo
 check remains informational.

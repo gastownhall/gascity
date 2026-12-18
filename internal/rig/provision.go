@@ -78,6 +78,16 @@ func Provision(deps Deps, req ProvisionRequest) (config.Rig, ProvisionResult, er
 		return config.Rig{}, result, err
 	}
 
+	// Step 2.6: a folder `bd connect` attached to a remote project
+	// (.beads/metadata.json "backend": "http") has nothing to initialize, so it
+	// is adopted without --adopt (gastownhall/gascity#10101 item 2). A Dolt
+	// store still needs the explicit flag.
+	implicitHTTPAdopt := false
+	if !req.Adopt && rigPathExists && RigPathSelectsHTTPBackend(fs, rigPath) {
+		req.Adopt = true
+		implicitHTTPAdopt = true
+	}
+
 	// Step 3: detect git and resolve the default branch.
 	hasGit, defaultBranchOverride, resolvedDefaultBranch, defaultBranchRemote := resolveGitDefaultBranch(deps, req, rigPath)
 
@@ -113,6 +123,9 @@ func Provision(deps Deps, req ProvisionRequest) (config.Rig, ProvisionResult, er
 
 	// Step 12: banner + warn lines.
 	emitRigBannerAndWarnings(deps, req, plan, includes, hasGit, rigPath, resolvedDefaultBranch, defaultBranchOverride, defaultBranchRemote, emit)
+	if implicitHTTPAdopt {
+		emit(ProvisionStep{Name: "implicit-adopt", Detail: "  Detected a bd connect (http) store; adopting it without --adopt"})
+	}
 
 	// Step 13: beads-store init. Record whether the rig already had a .beads/
 	// first: init is the step that writes into the rig directory, and a failure

@@ -110,6 +110,8 @@ Use --adopt to register a directory that already has a fully initialized
 http store (bd connect), the rig takes the store's own issue prefix, from
 .beads/config.yaml or, when that records none, from the store; --prefix, if
 given, must match.
+A directory that "bd connect" attached to a remote project (metadata.json
+"backend": "http") is adopted without --adopt.
 For managed-Dolt rigs, runs an idempotent config sync (registers types.custom
 and other config into the DB, never destructively reinitializes). The git repo
 check remains informational.`,
@@ -310,6 +312,11 @@ func doRigAddWithResult(fs fsys.FS, cityPath, rigPath string, includes []string,
 		fmt.Fprintf(stderr, "gc rig add: %v\n", err) //nolint:errcheck // best-effort stderr
 		return config.Rig{}, 1
 	}
+	// A bd-connected (http) folder is adopted without --adopt. Provision makes
+	// that call (and announces it); the CLI mirrors it so the adopt-only
+	// post-provision steps (bead hooks) run too (gastownhall/gascity#10101
+	// item 2).
+	adopted := adopt || rig.RigPathSelectsHTTPBackend(fs, rigPath)
 	tomlPath := filepath.Join(cityPath, "city.toml")
 	cfg, err := loadCityConfigForEditFS(fs, tomlPath)
 	if err != nil {
@@ -352,7 +359,7 @@ func doRigAddWithResult(fs fsys.FS, cityPath, rigPath string, includes []string,
 		StoreContract:         cityUsesBdStoreContract,
 		DoltSkip:              gcDoltSkip,
 		PostProvision: func(pc rig.ProvisionContext) error {
-			if adopt {
+			if adopted {
 				if err := installBeadHooks(rigPath, cityPath); err != nil {
 					fmt.Fprintf(stderr, "gc rig add: installing bead hooks: %v\n", err) //nolint:errcheck // best-effort stderr
 				}
