@@ -23,6 +23,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // StampingHop is a real bd serve, on a real Dolt server, behind a hop that
@@ -137,7 +139,7 @@ func StartStampingHop(t *testing.T, bd string) *StampingHop {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(home, ".dolt", "config_global.json"), []byte(`{"user.name":"d38 hop","user.email":"d38-hop@example.invalid","metrics.disabled":"true","versioncheck.disabled":"true"}`), 0o644); err != nil {
+	if err := testutil.SeedDoltGlobalConfig(home); err != nil {
 		t.Fatal(err)
 	}
 	gitConfig := filepath.Join(home, ".gitconfig")
@@ -454,7 +456,7 @@ func LocalBdWorkspace(t *testing.T, bd string) (dir string, env map[string]strin
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(home, ".dolt", "config_global.json"), []byte(`{"user.name":"d38 local","user.email":"d38-local@example.invalid","metrics.disabled":"true","versioncheck.disabled":"true"}`), 0o644); err != nil {
+	if err := testutil.SeedDoltGlobalConfig(home); err != nil {
 		t.Fatal(err)
 	}
 	gitConfig := filepath.Join(home, ".gitconfig")
