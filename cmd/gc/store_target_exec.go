@@ -66,7 +66,7 @@ func execProjectedBackendCopyKeys() []string {
 }
 
 func copyExecProjectedBackendEnv(dst, src map[string]string) {
-	for _, key := range append(execProjectedBackendCopyKeys(), httpTokenCommandVarKeys(src)...) {
+	for _, key := range execProjectedBackendCopyKeys() {
 		if value, ok := src[key]; ok {
 			dst[key] = value
 		}

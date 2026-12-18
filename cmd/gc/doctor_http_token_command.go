@@ -17,10 +17,12 @@ var httpTokenCommandAlwaysPresent = map[string]bool{"PATH": true, "TMPDIR": true
 // city with an http scope (#10101 item 7). bd evaluates the command with
 // `sh -c` inside gc's children; gc forwards the variables it references
 // (execenv.TokenCommandForwardable) and pins the operator's HOME for it in a
-// gate, whose own HOME is the city. The check warns about what that cannot
-// cover: a referenced variable gc does not forward (a secret-named,
-// loader/shell or gc/bd-owned name) or does not have, and a $HOME or ~ when gc
-// itself has no HOME to pin. It never prints the command or any value.
+// gate, whose own HOME is the city. Forwarding is an allow-list of
+// operator-chosen, non-secret BEADS_* names, so the check warns about every
+// other variable the command references (HTTPS_PROXY, a secret-named or
+// bd-owned BEADS_* name, ...), about a forwardable one gc does not have, and
+// about a $HOME or ~ when gc itself has no HOME to pin. It never prints the
+// command or any value.
 type httpTokenCommandCheck struct{}
 
 func (c *httpTokenCommandCheck) Name() string { return "http-token-command" }
@@ -41,7 +43,7 @@ func (c *httpTokenCommandCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult 
 		switch {
 		case name == "HOME" || httpTokenCommandAlwaysPresent[name]:
 		case !execenv.TokenCommandForwardable(name):
-			problems = append(problems, fmt.Sprintf("$%s is not forwarded to bd children, sessions or gates (secret-named, or a variable gc controls)", name))
+			problems = append(problems, fmt.Sprintf("$%s is not forwarded to the supervisor unit or gates (gc forwards only non-secret, operator-chosen BEADS_* names)", name))
 		case os.Getenv(name) == "":
 			problems = append(problems, fmt.Sprintf("$%s is unset in gc's environment, so the command sees it empty", name))
 		}

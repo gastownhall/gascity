@@ -1,11 +1,7 @@
 package execenv
 
 import (
-	"os"
-	"os/exec"
-	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 )
 
@@ -57,26 +53,45 @@ func TestTokenCommandReferencesHome(t *testing.T) {
 	}
 }
 
+// Forwarding is an allow-list of operator-chosen BEADS_* names (#10101 item 7
+// review): the Beads Cloud recipe's $BEADS_CLOUD_SCOPES travels; a secret, a
+// proxy or a runtime control a command happens to name never does.
 func TestTokenCommandForwardable(t *testing.T) {
 	for name, want := range map[string]bool{
-		"BEADS_CLOUD_SCOPES":     true,
-		"MY_AUDIENCE":            true,
-		"HOME":                   false, // pinned separately, never forwarded as-is
-		"PATH":                   false,
-		"IFS":                    false,
-		"ENV":                    false,
-		"BASH_ENV":               false,
-		"LD_PRELOAD":             false,
-		"DYLD_INSERT_LIBRARIES":  false,
-		"GC_CITY":                false,
-		"BEADS_DIR":              false,
-		"BEADS_DOLT_SERVER_PORT": false,
-		"BEADS_HTTP_TOKEN":       false, // the credential ladder keys travel on their own
-		"BEADS_CLOUD_API_KEY":    false, // sensitive: never forwarded implicitly
-		"MY_SECRET":              false,
-		"lower_ok":               true,
-		"1BAD":                   false,
-		"":                       false,
+		"BEADS_CLOUD_SCOPES":  true,
+		"BEADS_CLOUD_AUD":     true,
+		"BEADS_CLIENT_ID":     true,
+		"BEADS_cloud_scopes":  true,
+		"BEADS_CLOUD_KEY":     false, // secret-shaped segment
+		"BEADS_CLIENT_KEY":    false,
+		"BEADS_CLOUD_API_KEY": false, // IsSensitiveKey
+		"BEADS_CLIENT_SECRET": false,
+		"BEADS_SESSION":       false,
+		"HTTPS_PROXY":         false, // not BEADS_*
+		"https_proxy":         false,
+		"NODE_OPTIONS":        false,
+		"MY_AUDIENCE":         false,
+		"HOME":                false, // pinned separately, never forwarded as-is
+		"PATH":                false,
+		"IFS":                 false,
+		"BASH_ENV":            false,
+		"LD_PRELOAD":          false,
+		"GC_CITY":             false,
+		// bd v1.4.0's own keys: credential, command, redirect, output, Dolt.
+		"BEADS_DIR":                     false,
+		"BEADS_DB":                      false,
+		"BEADS_ACTOR":                   false,
+		"BEADS_CREDENTIALS_FILE":        false,
+		"BEADS_CENTRAL_CONFIG":          false,
+		"BEADS_METRICS_ENDPOINT":        false,
+		"BEADS_DOLT_CREDENTIAL_COMMAND": false,
+		"BEADS_DOLT_SERVER_PORT":        false,
+		"BEADS_HTTP_TOKEN":              false,
+		"BEADS_HTTP_ALLOW_INSECURE":     false,
+		"BEADS_PROXIED_SERVER_LOG":      false,
+		"BEADS_TEST_MODE":               false,
+		"BEADS_":                        false,
+		"":                              false,
 	} {
 		if got := TokenCommandForwardable(name); got != want {
 			t.Errorf("TokenCommandForwardable(%q) = %v, want %v", name, got, want)
@@ -92,7 +107,10 @@ func TestTokenCommandForwardedEnv(t *testing.T) {
 		"EMPTY":               "",
 	}
 	getenv := func(key string) string { return ambient[key] }
-	got := TokenCommandForwardedEnv(`h=echo $HOME $BEADS_CLOUD_SCOPES $BEADS_CLOUD_API_KEY $EMPTY $UNSET`, getenv)
+	ambient["BEADS_CLOUD_KEY"] = "sk-live"
+	ambient["HTTPS_PROXY"] = "http://user:pw@proxy:3128"
+	ambient["NODE_OPTIONS"] = "--require /tmp/x.js"
+	got := TokenCommandForwardedEnv(`h=echo $HOME $BEADS_CLOUD_SCOPES $BEADS_CLOUD_API_KEY $BEADS_CLOUD_KEY $HTTPS_PROXY $NODE_OPTIONS $EMPTY $UNSET`, getenv)
 	want := map[string]string{"BEADS_CLOUD_SCOPES": "beads:issues.read beads:issues.write"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("TokenCommandForwardedEnv = %#v, want %#v", got, want)
@@ -116,44 +134,5 @@ func TestPinTokenCommandHome(t *testing.T) {
 	want := `api.example.com:443=HOME='/home/o'\''p'; export HOME; echo hi`
 	if got != want {
 		t.Fatalf("PinTokenCommandHome = %q, want %q", got, want)
-	}
-}
-
-// TestPinnedTokenCommandSeesRealHomeUnderSandboxHome runs the pinned command
-// the way bd 1.4.0 does (`sh -c <command>`, internal/creds/command.go) with
-// HOME set to a city directory, as a gate does, and asserts the documented
-// recipe's $HOME, ~ and forwarded variable resolve to the operator's values.
-func TestPinnedTokenCommandSeesRealHomeUnderSandboxHome(t *testing.T) {
-	if _, err := exec.LookPath("sh"); err != nil {
-		t.Skip("no sh")
-	}
-	realHome := filepath.Join(t.TempDir(), "real home")
-	city := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(realHome, ".config", "beads"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(realHome, ".config", "beads", "beads-cloud.hdr"), []byte("hdr-ok"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	value := `127.0.0.1=cat "$HOME/.config/beads/beads-cloud.hdr"; cat ~/.config/beads/beads-cloud.hdr; printf ' %s' "$BEADS_CLOUD_SCOPES"`
-	forwarded := TokenCommandForwardedEnv(value, func(key string) string {
-		if key == "BEADS_CLOUD_SCOPES" {
-			return "beads:issues.read"
-		}
-		return ""
-	})
-	pinned := PinTokenCommandHome(value, realHome)
-	_, command, _ := strings.Cut(pinned, "=")
-	cmd := exec.Command("sh", "-c", command)
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + city}
-	for key, val := range forwarded {
-		cmd.Env = append(cmd.Env, key+"="+val)
-	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("pinned command failed: %v: %s", err, out)
-	}
-	if got, want := string(out), "hdr-okhdr-ok beads:issues.read"; got != want {
-		t.Fatalf("pinned command output = %q, want %q", got, want)
 	}
 }

@@ -14,10 +14,9 @@ import (
 // environments (gates, the supervisor unit, projected exec envs) carry neither
 // by default, and a gate runs with HOME=<city>. The helpers below let gc:
 //
-//   - forward the variables a command references, by name, from gc's own
-//     environment (TokenCommandForwardedEnv), excluding anything that steers
-//     execution or that gc owns (TokenCommandForwardable), and excluding
-//     secret-named variables, which gc never forwards implicitly;
+//   - forward the operator-chosen BEADS_* variables a command references, by
+//     name, from gc's own environment (TokenCommandForwardedEnv, an allow-list:
+//     TokenCommandForwardable), never a bd-owned or secret-named one;
 //   - pin the operator's real HOME for the command alone where a child's HOME
 //     differs (PinTokenCommandHome). The pin is a shell assignment prefixed to
 //     the command text inside the same environment variable, so it reaches
@@ -106,41 +105,71 @@ func TokenCommandReferencesHome(value string) bool {
 	return false
 }
 
-// tokenCommandBlockedPrefixes and tokenCommandBlockedNames are variables gc
-// never forwards on a token command's behalf: loader and shell controls that
-// would change what runs, and the namespaces gc projects itself (its own GC_*
-// state and the bd backend/credential keys), which must keep the value gc
-// chose for the child. HOME is handled by PinTokenCommandHome instead.
+// Forwarding is an allow-list. gc forwards a referenced variable only when it
+// is an operator-chosen BEADS_* name: the documented Beads Cloud recipe's
+// $BEADS_CLOUD_SCOPES is the case this exists for. Every other name a command
+// references (HTTPS_PROXY, NODE_OPTIONS, an operator's AWS_* or curl config
+// variable, ...) is never forwarded; gc doctor's http-token-command check
+// names each one so the operator can make the command literal instead.
+//
+// Within BEADS_*, gc still refuses:
+//   - the names bd v1.4.0 itself reads (tokenCommandBdOwnedNames and
+//     tokenCommandBdOwnedPrefixes): its own credential, command, redirect,
+//     output and Dolt/http keys must keep the value gc chose for the child,
+//     and an operator variable must not silently redirect or reconfigure
+//     the bd that runs the command;
+//   - secret-named variables, by execenv.IsSensitiveKey and by a secret-shaped
+//     name segment (tokenCommandSecretSegments: BEADS_CLOUD_KEY,
+//     BEADS_CLIENT_PASS, ...). gc strips secrets from every inherited child
+//     environment and does not reopen that door implicitly; a command should
+//     read a secret from a 0600 file by absolute path instead.
+//
+// HOME is handled by PinTokenCommandHome, never forwarded.
 var (
-	tokenCommandBlockedPrefixes = []string{"LD_", "DYLD_", "GC_", "BEADS_DOLT_", "BEADS_HTTP_", "BD_"}
-	tokenCommandBlockedNames    = map[string]bool{
-		"HOME": true, "PATH": true, "IFS": true, "ENV": true, "BASH_ENV": true,
-		"CDPATH": true, "SHELLOPTS": true, "BASHOPTS": true, "PS4": true,
-		"PWD": true, "OLDPWD": true, "TMPDIR": true, "SHELL": true, "USER": true,
-		"LOGNAME": true, "BEADS_DIR": true, "BEADS_ACTOR": true,
-		"BEADS_CREDENTIALS_FILE": true,
+	tokenCommandBdOwnedPrefixes = []string{
+		"BEADS_DOLT_", "BEADS_HTTP_", "BEADS_TEST_", "BEADS_PROXIED_",
+		"BEADS_BENCH_", "BEADS_MEM_", "BEADS_MIGRATION_", "BEADS_GATE_",
+		"BEADS_COMPACT_", "BEADS_SHARED_", "BEADS_SERVE_",
+	}
+	tokenCommandBdOwnedNames = map[string]bool{
+		"BEADS_ACTOR": true, "BEADS_ALLOW_INSECURE_CA_FILE_PERMISSIONS": true,
+		"BEADS_CEILING_DIRECTORIES": true, "BEADS_CENTRAL_CONFIG": true,
+		"BEADS_CLI_TRANSFER_TIMEOUT": true, "BEADS_CREDENTIALS_FILE": true,
+		"BEADS_DB": true, "BEADS_DIR": true, "BEADS_FSCK_TIMEOUT": true,
+		"BEADS_IDENTITY": true, "BEADS_INIT_GATE_TIMEOUT": true,
+		"BEADS_MAIL_DELEGATE": true, "BEADS_MAX_ROWS": true,
+		"BEADS_METRICS_ENDPOINT": true, "BEADS_NODE_ID": true,
+		"BEADS_PRIME_TIMEOUT": true, "BEADS_PRODUCTION_PORT": true,
+		"BEADS_SKIP_IDENTITY_CHECK": true, "BEADS_TIP_SEED": true,
+	}
+	tokenCommandSecretSegments = map[string]bool{
+		"KEY": true, "KEYS": true, "PASS": true, "PASSWD": true, "PWD": true,
+		"PASSPHRASE": true, "SESSION": true, "PAT": true, "AUTH": true,
+		"COOKIE": true, "CERT": true, "SIGNATURE": true,
 	}
 )
 
 // TokenCommandForwardable reports whether gc may forward the variable name
-// because a token command references it. Secret-named variables
-// (IsSensitiveKey) are refused: gc strips those from every inherited child
-// environment and does not reopen that door implicitly; a command should read
-// a secret from a file by absolute path instead.
+// because a token command references it (see the allow-list rules above).
 func TokenCommandForwardable(name string) bool {
-	if name == "" || !isTokenCommandNameByte(name[0], true) {
+	if !strings.HasPrefix(name, "BEADS_") || len(name) == len("BEADS_") {
 		return false
 	}
-	for i := 1; i < len(name); i++ {
-		if !isTokenCommandNameByte(name[i], false) {
+	for i := 0; i < len(name); i++ {
+		if !isTokenCommandNameByte(name[i], i == 0) {
 			return false
 		}
 	}
-	if tokenCommandBlockedNames[name] || IsSensitiveKey(name) {
+	if tokenCommandBdOwnedNames[name] || IsSensitiveKey(name) {
 		return false
 	}
-	for _, prefix := range tokenCommandBlockedPrefixes {
+	for _, prefix := range tokenCommandBdOwnedPrefixes {
 		if strings.HasPrefix(name, prefix) {
+			return false
+		}
+	}
+	for _, segment := range strings.Split(name, "_") {
+		if tokenCommandSecretSegments[segment] {
 			return false
 		}
 	}

@@ -1528,10 +1528,10 @@ func supervisorServiceExtraEnv() []supervisorServiceEnvVar {
 	// the service's environment, so persist the variables it references (the
 	// Beads Cloud recipe's $BEADS_CLOUD_SCOPES) from the calling shell too;
 	// without them an installed supervisor's token request goes out with an
-	// empty scope (#10101 item 7). Only forwardable names
-	// (execenv.TokenCommandForwardable: never a loader or shell control, a
-	// gc/bd-owned key or a secret-named variable), only values the shell set,
-	// and never over a value an earlier tier chose.
+	// empty scope (#10101 item 7). Only allow-listed names
+	// (execenv.TokenCommandForwardable: operator-chosen BEADS_* names, never a
+	// bd-owned or secret-named one), only values the shell set, and never over
+	// a value an earlier tier chose.
 	for key, val := range execenv.TokenCommandForwardedEnv(env["BEADS_HTTP_TOKEN_COMMAND"], os.Getenv) {
 		if _, ok := env[key]; ok || supervisorServiceFixedEnvKeys[key] || !supervisorServiceEnvNameRE.MatchString(key) {
 			continue

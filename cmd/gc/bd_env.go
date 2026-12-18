@@ -2282,7 +2282,6 @@ func cityRuntimeProcessEnvWithError(cityPath string) ([]string, error) {
 		// the ambient hosted-gateway TLS=1 and forces TLS against a plaintext local
 		// Dolt server.
 		keys = append(keys, "BEADS_DOLT_AUTO_START", "BEADS_DOLT_SERVER_TLS")
-		keys = append(keys, httpTokenCommandVarKeys(source)...)
 		for _, key := range keys {
 			if value, ok := source[key]; ok {
 				overrides[key] = value

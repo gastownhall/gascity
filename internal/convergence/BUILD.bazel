@@ -30,6 +30,7 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/beads",
+        "//internal/beads/contract",
         "//internal/citylayout",
         "//internal/doltauth",
         "//internal/execenv",

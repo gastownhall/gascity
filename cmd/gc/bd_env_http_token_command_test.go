@@ -103,6 +103,25 @@ func TestBuildSupervisorServiceDataPersistsTokenCommandVariables(t *testing.T) {
 		t.Fatalf("ExtraEnv[BEADS_CLOUD_SCOPES] = %q, want %q", got["BEADS_CLOUD_SCOPES"], testCloudScopes)
 	}
 
+	// Referenced, but outside the allow-list: never persisted into the unit.
+	t.Setenv("BEADS_HTTP_TOKEN_COMMAND", `127.0.0.1=curl -u "id:$BEADS_CLOUD_KEY" -x "$HTTPS_PROXY" --data-urlencode "scope=$BEADS_CLOUD_SCOPES" https://x; node $NODE_OPTIONS t.js`)
+	t.Setenv("BEADS_CLOUD_KEY", "sk-live-xyz")
+	t.Setenv("HTTPS_PROXY", "http://user:pw@proxy:3128")
+	t.Setenv("NODE_OPTIONS", "--require /tmp/x.js")
+	data, err = buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	got = supervisorServiceEnvMap(data.ExtraEnv)
+	for _, key := range []string{"BEADS_CLOUD_KEY", "HTTPS_PROXY", "NODE_OPTIONS"} {
+		if _, ok := got[key]; ok {
+			t.Errorf("ExtraEnv persisted %s, which is outside the token-command allow-list", key)
+		}
+	}
+	if got["BEADS_CLOUD_SCOPES"] != testCloudScopes {
+		t.Fatalf("ExtraEnv[BEADS_CLOUD_SCOPES] = %q, want %q", got["BEADS_CLOUD_SCOPES"], testCloudScopes)
+	}
+
 	// Not referenced by the command: not persisted.
 	t.Setenv("BEADS_HTTP_TOKEN_COMMAND", "127.0.0.1=/opt/helper")
 	data, err = buildSupervisorServiceData()
