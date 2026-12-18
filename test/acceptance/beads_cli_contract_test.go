@@ -833,9 +833,12 @@ func TestBdWorkflow(t *testing.T) {
 	// 3. Add a dependency: step depends on root.
 	requireBD(t, dir, "dep", "add", stepID, rootID, "--type", "blocks")
 
-	// 4. Update step with routing metadata.
+	// 4. Update step with routing metadata and claim it for polecat-1: an
+	// in_progress status plus an assignee is a live claim, which is what
+	// bd's close fence guards (step 6).
 	requireBD(t, dir, "update", "--json", stepID,
 		"--set-metadata", "gc.routed_to=polecat-1",
+		"--status", "in_progress",
 		"--assignee", "polecat-1")
 
 	// 5. Verify dep list returns the dependency.
@@ -844,12 +847,14 @@ func TestBdWorkflow(t *testing.T) {
 		t.Fatalf("dep list does not contain root id %s:\n%s", rootID, depOut)
 	}
 
-	// 6. Close the root (unassigned), then the step. The step was assigned to
-	// polecat-1 above, so bd's cross-actor close-authority guard
-	// (gastownhall/beads#3734) compares that assignee with the actor as
-	// strings. A close under another actor (here a session's chair name) is
-	// refused; a close under the assignee's exact identity passes without
-	// --force. gc bd's own-claim close relies on exactly this: it switches
+	// 6. Close the root (unassigned), then the step. The step is a live claim
+	// held by polecat-1 (in_progress with an assignee, step 4), so bd's
+	// cross-actor close-authority guard (gastownhall/beads#3734) compares
+	// that assignee with the actor as strings. A close under another actor
+	// (here a session's chair name) is refused; a close under the assignee's
+	// exact identity passes without --force. The fence guards a live claim
+	// only: from bd 1.4.1 (gastownhall/beads#8752) an assignee on a bead that
+	// is not in_progress is a name, not a claim, and does not fence a close. gc bd's own-claim close relies on exactly this: it switches
 	// BEADS_ACTOR to the claim's session bead id and nothing else (#6324).
 	// Every bd from v1.3.0 has the guard, but the minimum-supported pin
 	// (BD_PREV_VERSION in deps.env) and v1.2.2 predate it and close under any
