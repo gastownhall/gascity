@@ -27,7 +27,7 @@ A Pod spec is the argv analog: anyone who can read pods can read every literal
 env value in it. `secretenv.go` applies `runtime.ArgvSecretEnvValue` to the
 forwarded environment and keeps what it selects (credentials, the incarnation
 token, any non-allow-listed key with a value) out of the Pod manifest and out of
-every exec argv. Requirement: RUNTIME-CONTRACT-025.
+every exec argv. Requirement: RUNTIME-CONTRACT-026.
 
 - **Delivery.** `Start` delivers the private set once over `kubectl exec` stdin,
   after the hosted verifier and before the first launch gate opens, in staged and
