@@ -47,6 +47,11 @@ func controllerQueryRuntimeEnv(cityPath string, cfg *config.City, agentCfg *conf
 	for key, value := range source {
 		env[key] = value
 	}
+	// Work queries, scale checks and pool hooks run gc/bd children that can
+	// reach an http scope of the city from a non-http one (cross-store
+	// routing), so they carry the operator's http credential inputs whenever
+	// the city has one, as sessions and exec orders do.
+	projectCityHTTPCredentialEnv(env, cityPath, cfg)
 	return env, nil
 }
 
