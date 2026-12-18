@@ -306,24 +306,35 @@ var _ AssignmentGuardedUpdater = (*BdStore)(nil)
 // first attempt may have committed, and a replay could release a same-assignee
 // reclaim that landed in between.
 func (s *BdStore) UpdateIfAssignment(id, expectedStatus, expectedAssignee string, opts UpdateOpts) (bool, error) {
+	_, landed, err := s.updateIfAssignment(id, expectedStatus, expectedAssignee, opts)
+	return landed, err
+}
+
+// updateIfAssignment is UpdateIfAssignment that also returns, for a write that
+// landed, the post-write bead bd printed (bdUpdateArgs passes --json, and `bd
+// update --json` prints the rows it wrote). The bead is zero when that output
+// does not parse or names another bead, so a caller that needs the row reads
+// it back instead of trusting a guess. The guarded claim (ClaimFor) uses the
+// row so a failed read after a committed claim cannot read as a lost one.
+func (s *BdStore) updateIfAssignment(id, expectedStatus, expectedAssignee string, opts UpdateOpts) (Bead, bool, error) {
 	if err := validateConditionalUpdateOpts(opts, false); err != nil {
-		return false, fmt.Errorf("bd update-if-assignment %s: %w", id, err)
+		return Bead{}, false, fmt.Errorf("bd update-if-assignment %s: %w", id, err)
 	}
 	expectedStatus = strings.TrimSpace(expectedStatus)
 	if expectedStatus == "" {
-		return false, fmt.Errorf("bd update-if-assignment %s: an expected status is required", id)
+		return Bead{}, false, fmt.Errorf("bd update-if-assignment %s: an expected status is required", id)
 	}
 	if err := s.guardRelocatedClassIDs("update-if-assignment "+id, id); err != nil {
-		return false, err
+		return Bead{}, false, err
 	}
 	if s.conditionalReleaseUnsupported() {
-		return false, ErrConditionalWriteUnsupported
+		return Bead{}, false, ErrConditionalWriteUnsupported
 	}
 	if collision := s.releaseIDCollision(id); collision != nil {
-		return false, collision
+		return Bead{}, false, collision
 	}
 	if err := bdSplitSafeUpdate(opts); err != nil {
-		return false, err
+		return Bead{}, false, err
 	}
 	args := append(bdUpdateArgs(id, opts),
 		"--if-status", expectedStatus,
@@ -331,18 +342,22 @@ func (s *BdStore) UpdateIfAssignment(id, expectedStatus, expectedAssignee string
 	)
 	out, runErr := s.runBDTransientReleaseOutput(args...)
 	if runErr == nil {
-		return true, nil
+		written, err := parseBDMutationBead("bd update-if-assignment", out)
+		if err != nil || written.ID != id {
+			return Bead{}, true, nil
+		}
+		return written, true, nil
 	}
 	if bdExitCode(runErr) == bdCASPreconditionExitCode {
-		return false, nil
+		return Bead{}, false, nil
 	}
 	detail := strings.TrimSpace(string(out)) + " " + runErr.Error()
 	if isBdUnknownFlagError(detail, "--if-assignee") || isBdUnknownFlagError(detail, "--if-status") {
 		s.latchConditionalReleaseUnsupported()
-		return false, ErrConditionalWriteUnsupported
+		return Bead{}, false, ErrConditionalWriteUnsupported
 	}
 	if isBdIssueNotFound(runErr) {
-		return false, nil
+		return Bead{}, false, nil
 	}
-	return false, fmt.Errorf("bd update-if-assignment %s: %w", id, runErr)
+	return Bead{}, false, fmt.Errorf("bd update-if-assignment %s: %w", id, runErr)
 }

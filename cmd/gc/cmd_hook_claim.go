@@ -2554,10 +2554,19 @@ func hookInputDoneWithBdStore(ctx context.Context, dir string, env []string, can
 	return workflowInputDone(ctx, beads.WorkStore{Store: hookClaimBdStoreContext(ctx, dir, env, "")}, candidate, identityCandidates, prove)
 }
 
+// hookClaimWithBdStore claims beadID for assignee through the work store's bd.
+//
+// It claims with BdStore.ClaimFor, not Claim: on a scope bd serves over http
+// (`bd connect`; a Beads Cloud project behind the hosted gateway) `bd update
+// --claim` would store the developer's verified subject as the holder of
+// every agent's claim, which hookClaimThroughStore then reads as lost after it
+// has committed, stranding each candidate the hook tries (D38). ClaimFor
+// claims there by guarded assignment, which keeps the session as the holder;
+// on every other scope it is Claim, byte for byte.
 func hookClaimWithBdStore(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
 	store := hookClaimBdStoreContext(ctx, dir, env, assignee)
 	return hookClaimThroughStore(beadID, assignee,
-		func() (beads.Bead, bool, error) { return store.Claim(beadID) },
+		func() (beads.Bead, bool, error) { return store.ClaimFor(beadID, assignee) },
 		store.Get)
 }
 
@@ -4345,8 +4354,21 @@ func hookClaimBdStore(dir string, env []string, actor string) *beads.BdStore {
 // hookClaimBdStoreContext is hookClaimBdStore with its bd commands bound to ctx,
 // so a best-effort claim-time write cannot outlast the caller's deadline even if
 // the underlying bd update stalls.
+//
+// The store is told the BEADS_DIR its bd children run with, so ClaimFor judges
+// the backend of the workspace bd opens, not of the work directory the claim
+// runs in (which may hold no .beads of its own).
 func hookClaimBdStoreContext(ctx context.Context, dir string, env []string, actor string) *beads.BdStore {
-	return beads.NewBdStore(dir, hookClaimCommandRunnerWithEnvContext(ctx, hookClaimEnvMap(env, dir, actor)))
+	envMap := hookClaimEnvMap(env, dir, actor)
+	var opts []beads.BdStoreOption
+	if beadsDir := strings.TrimSpace(envMap["BEADS_DIR"]); beadsDir != "" {
+		if !filepath.IsAbs(beadsDir) {
+			// bd reads a relative BEADS_DIR against the directory it runs in.
+			beadsDir = filepath.Join(dir, beadsDir)
+		}
+		opts = append(opts, beads.WithBdStoreBeadsDir(beadsDir))
+	}
+	return beads.NewBdStore(dir, hookClaimCommandRunnerWithEnvContext(ctx, envMap), opts...)
 }
 
 // hookClaimEnvMap projects the query environment into the exact environment the
