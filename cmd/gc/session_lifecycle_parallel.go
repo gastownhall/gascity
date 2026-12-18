@@ -1909,22 +1909,26 @@ func resolvePreparedTaskWorkDir(
 			}
 		}
 	}
-	guard := newTaskWorkDirGuard(cityPath, cfg, openSessionHomes(loadOpenSessionInfos(store)), candidate)
+	// The snapshot resolver applies the foreign-home guard itself (both
+	// producers give it the open session rows); a dir it returns is admitted.
 	if workDirResolver != nil {
 		if workDir := workDirResolver(candidate, cfg); workDir != "" {
-			// A snapshot resolver built without a home store cannot see
-			// session homes; this guard has the store, so it backstops it.
-			owner := guard.foreignOwner(workDir)
-			if owner == "" {
-				return workDir
-			}
-			log.Printf("session %q: ignoring snapshot work_dir %q: it is the home of %s", guardSessionLabel(candidate), workDir, owner)
+			return workDir
 		}
 	}
 	if store == nil {
 		return ""
 	}
-	return resolveGuardedTaskWorkDir(cityPath, store.List, store.Get, guard, taskWorkDirAssignees(candidate, cfg)...)
+	// Built on first use: a start with no assigned work_dir never lists the
+	// open sessions.
+	var guard *taskWorkDirGuard
+	guardFor := func() *taskWorkDirGuard {
+		if guard == nil {
+			guard = newTaskWorkDirGuard(cityPath, cfg, openSessionHomes(loadOpenSessionInfos(store)), candidate)
+		}
+		return guard
+	}
+	return resolveGuardedTaskWorkDir(cityPath, store.List, store.Get, guardFor, taskWorkDirAssignees(candidate, cfg)...)
 }
 
 // generatedPreStartPrefixes are the exact command prefixes

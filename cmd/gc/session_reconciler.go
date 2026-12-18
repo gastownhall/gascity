@@ -7364,14 +7364,15 @@ func resolveTaskWorkDir(cityPath string, store beads.Store, assignees ...string)
 }
 
 // resolveGuardedTaskWorkDir is resolveTaskWorkDir reading through list and
-// get, and skipping a task bead whose work_dir guard names as another
-// session's home: resolution goes on to the next assigned bead. A nil guard
-// admits every directory.
+// get, and skipping a task bead whose work_dir the guard names as another
+// session's home: resolution goes on to the next assigned bead. guardFor is
+// called only once a task bead names a dir; a nil guardFor admits every
+// directory.
 func resolveGuardedTaskWorkDir(
 	cityPath string,
 	list func(beads.ListQuery) ([]beads.Bead, error),
 	get func(string) (beads.Bead, error),
-	guard *taskWorkDirGuard,
+	guardFor func() *taskWorkDirGuard,
 	assignees ...string,
 ) string {
 	seen := make(map[string]bool, len(assignees))
@@ -7392,7 +7393,11 @@ func resolveGuardedTaskWorkDir(
 			continue
 		}
 		for _, b := range assigned {
-			if workDir := resolveTaskBeadWorkDir(cityPath, get, b); workDir != "" && guard.admit(b.ID, workDir) {
+			workDir := resolveTaskBeadWorkDir(cityPath, get, b)
+			if workDir == "" {
+				continue
+			}
+			if guardFor == nil || guardFor().admit(b.ID, workDir) {
 				return workDir
 			}
 		}

@@ -24,8 +24,12 @@ const maxGuardedPoolSlots = 1024
 // A directory is foreign when it is (a) the configured work_dir of an agent
 // other than the candidate's own template, counting every pool instance name,
 // or (b) the work_dir or gc.work_dir of an open session bead other than the
-// candidate's. The candidate's own configured and recorded directories are
-// never foreign.
+// candidate's, whatever its template: an open sibling instance of the
+// candidate's own pool is as foreign as another agent's session. The
+// candidate's own directories are never foreign: its session row's, and the
+// one its template resolved for it (TemplateParams.WorkDir). A pool whose
+// instances share one directory therefore stays accepted through that
+// directory.
 type taskWorkDirGuard struct {
 	cityPath string
 	session  string
@@ -43,20 +47,16 @@ func newTaskWorkDirGuard(cityPath string, cfg *config.City, sessions []sessionpk
 		rowDir:   cleanHomeDir(cityPath, preparedStartSessionWorkDir(candidate.info)),
 		homes:    make(map[string]string),
 	}
-	own := map[string]bool{}
-	for _, dir := range []string{candidate.info.WorkDir, candidate.info.WorkDirCanonical} {
-		if dir = cleanHomeDir(cityPath, dir); dir != "" {
-			own[dir] = true
-		}
-	}
 	ownTemplate := ""
 	if cfg != nil {
 		ownTemplate = candidate.logicalTemplate(cfg)
 	}
-	g.addAgentHomes(cfg, ownTemplate, own)
+	g.addAgentHomes(cfg, ownTemplate)
 	g.addSessionHomes(sessions, candidate.info.ID)
-	for dir := range own {
-		delete(g.homes, dir)
+	for _, dir := range []string{candidate.info.WorkDir, candidate.info.WorkDirCanonical, candidate.tp.WorkDir} {
+		if dir = cleanHomeDir(cityPath, dir); dir != "" {
+			delete(g.homes, dir)
+		}
 	}
 	return g
 }
@@ -79,9 +79,11 @@ func cleanHomeDir(cityPath, dir string) string {
 }
 
 // addAgentHomes records each configured agent's work_dir (and each pool
-// instance's) as a home owned by that agent. Agents of the candidate's own
-// template are not foreign: their directories go to own instead.
-func (g *taskWorkDirGuard) addAgentHomes(cfg *config.City, ownTemplate string, own map[string]bool) {
+// instance's) as a home owned by that agent. The candidate's own template is
+// skipped: its configured dirs name its sibling instances too, and a sibling
+// is foreign only once it has an open session bead, which addSessionHomes
+// records. The candidate's own dir is exempted by the caller.
+func (g *taskWorkDirGuard) addAgentHomes(cfg *config.City, ownTemplate string) {
 	if cfg == nil {
 		return
 	}
@@ -93,18 +95,18 @@ func (g *taskWorkDirGuard) addAgentHomes(cfg *config.City, ownTemplate string, o
 		if strings.TrimSpace(a.WorkDir) == "" {
 			continue
 		}
-		isOwn := ownTemplate != "" && a.QualifiedName() == ownTemplate
+		if ownTemplate != "" && a.QualifiedName() == ownTemplate {
+			continue
+		}
 		for _, qualified := range agentHomeNames(a) {
 			wd, err := resolveConfiguredWorkDirPathUnvalidated(g.cityPath, cityName, qualified, a, cfg.Rigs)
 			if err != nil {
+				// Fail open: a home the guard cannot resolve is one it cannot
+				// name, and a start must not stall on it.
+				log.Printf("task work_dir guard: agent %q: resolving its work_dir: %v; not guarding its home", qualified, err)
 				continue
 			}
-			dir := cleanHomeDir(g.cityPath, wd)
-			switch {
-			case dir == "":
-			case isOwn:
-				own[dir] = true
-			default:
+			if dir := cleanHomeDir(g.cityPath, wd); dir != "" {
 				g.homes[dir] = "agent " + qualified
 			}
 		}
@@ -177,11 +179,11 @@ func (g *taskWorkDirGuard) admit(beadID, dir string) bool {
 		return true
 	}
 	if owner := g.foreignOwner(dir); owner != "" {
-		log.Printf("session %q: ignoring work_dir %q of bead %s: it is the home of %s", g.session, dir, beadID, owner)
+		log.Printf("session %q: ignoring work_dir %q of bead %q: it is the home of %q", g.session, dir, beadID, owner)
 		return false
 	}
 	if clean := cleanHomeDir(g.cityPath, dir); clean != g.rowDir {
-		log.Printf("session %q: bead %s overrides launch dir %q -> %q", g.session, beadID, g.rowDir, clean)
+		log.Printf("session %q: bead %q overrides launch dir %q -> %q", g.session, beadID, g.rowDir, clean)
 	}
 	return true
 }
