@@ -99,7 +99,7 @@ calls = 2
 [[count]]
 path = "cmd/gc/beads_provider_lifecycle_test.go"
 resource = "environment"
-calls = 14
+calls = 15
 
 [[count]]
 path = "cmd/gc/beads_provider_lifecycle_test.go"
