@@ -291,7 +291,7 @@ func TestMCPMailImageBuildsPatchedGit(t *testing.T) {
 		t.Errorf("%s must pin ARG GIT_SHA256=%s for git %s", path, wantSHA, version)
 	}
 	for _, want := range []string{
-		`"https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.gz"`,
+		`"https://cdn.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.gz"`,
 		`echo "${GIT_SHA256}  /tmp/git.tar.gz" | sha256sum -c -`,
 		"NO_RUST=YesPlease",
 		"sysconfdir=/etc",

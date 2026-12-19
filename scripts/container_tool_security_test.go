@@ -584,6 +584,9 @@ func TestMCPMailImageUpgradesPatchedOSPackages(t *testing.T) {
 		// gzip CVE-2026-41992; libpcre2-8-0 CVE-2026-86145 and CVE-2026-89161;
 		// libsqlite3-0 CVE-2026-11822 and CVE-2026-11824.
 		"gzip", "libpcre2-8-0", "libsqlite3-0",
+		// shadow set, CVE-2026-150246, fixed in 1:4.17.5-0+deb13u1. Trivy reports
+		// login.defs and passwd as separate binary packages of the shadow source.
+		"login.defs", "passwd",
 		// apt set, CVE-2026-109518, fixed in 3.0.4.
 		"apt", "libapt-pkg7.0",
 		// zlib CVE-2026-76844 and CVE-2026-85091, fixed in 1:1.3.dfsg+really1.3.1-1+deb13u1.
@@ -736,6 +739,173 @@ func TestRebuiltToolsForcePatchedXModules(t *testing.T) {
 	}
 }
 
+// requireAllSubstrings reports every want that text lacks, naming the file.
+func requireAllSubstrings(t *testing.T, name, text string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(text, want) {
+			t.Errorf("%s must contain %q", name, want)
+		}
+	}
+}
+
+// requireNoSubstrings reports every banned string that text carries.
+func requireNoSubstrings(t *testing.T, name, text, why string, banned ...string) {
+	t.Helper()
+	for _, b := range banned {
+		if strings.Contains(text, b) {
+			t.Errorf("%s must not contain %q: %s", name, b, why)
+		}
+	}
+}
+
+// requireOrder fails unless first appears in text and second appears after it.
+func requireOrder(t *testing.T, name, text, first, second string) {
+	t.Helper()
+	i, j := strings.Index(text, first), strings.Index(text, second)
+	if i < 0 || j < 0 || i > j {
+		t.Errorf("%s must contain %q ahead of %q", name, first, second)
+	}
+}
+
+// dockerfileArgValue returns, for Dockerfile.controller, the value of the one `ARG <name>=value` line that
+// precedes the first FROM, or fails when it is absent, repeated, or declared later.
+func dockerfileArgValue(t *testing.T, dockerfile, name string) string {
+	const file = "contrib/k8s/Dockerfile.controller"
+	t.Helper()
+	prefix := "ARG " + name + "="
+	var values []string
+	for _, line := range strings.Split(dockerfile, "\n") {
+		if v, ok := strings.CutPrefix(line, prefix); ok {
+			values = append(values, strings.TrimSpace(v))
+		}
+	}
+	if len(values) != 1 {
+		t.Fatalf("%s must declare %q exactly once with a value (a value-less `ARG %s` re-declares it inside a stage); found %q", file, prefix, name, values)
+	}
+	if strings.Index(dockerfile, prefix) > strings.Index(dockerfile, "\nFROM ") {
+		t.Fatalf("%s must declare %q ahead of its first FROM so the builder stage and the final stage share one value", file, prefix)
+	}
+	return values[0]
+}
+
+// TestKubectlIsBuiltFromChecksumPinnedSource guards the controller's kubectl build
+// (Dockerfile.controller). The upstream kubectl binary embeds an x/net that Trivy
+// flags and that no stable release clears, so the image builds kubectl from the
+// official source tarball with x/net forced to the version Dockerfile.base uses.
+// Each assertion below pins one thing a quiet edit could undo: the source checksum,
+// the tag-to-commit tie, the toolchain digest, the upward-only override, the absence
+// of any sumdb bypass and the proof that the produced binary embeds what was asked.
+func TestKubectlIsBuiltFromChecksumPinnedSource(t *testing.T) {
+	root := repoRoot(t)
+	const file = "contrib/k8s/Dockerfile.controller"
+	ctl := readFile(t, root, file)
+	base := readFile(t, root, "contrib/k8s/Dockerfile.base")
+
+	sha := dockerfileArgValue(t, ctl, "KUBECTL_SOURCE_SHA256")
+	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(sha) {
+		t.Errorf("%s KUBECTL_SOURCE_SHA256 = %q, want a 64-hex sha256", file, sha)
+	}
+	commit := dockerfileArgValue(t, ctl, "KUBECTL_GIT_COMMIT")
+	if !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(commit) {
+		t.Errorf("%s KUBECTL_GIT_COMMIT = %q, want a 40-hex commit", file, commit)
+	}
+	dockerfileArgValue(t, ctl, "KUBECTL_VERSION")
+
+	// The override is the one x/net version Dockerfile.base already forces, and it is
+	// at or above the version that fixes GO-2026-7051 / GO-2026-7052.
+	xnet := dockerfileArgValue(t, ctl, "XNET_VERSION")
+	if want := "ARG XNET_VERSION=" + xnet + "\n"; !strings.Contains(base, want) {
+		t.Errorf("%s XNET_VERSION=%s must equal Dockerfile.base's XNET_VERSION; %q is missing from it", file, xnet, want)
+	}
+	if !semverAtLeast(parseModuleSemver(t, "v"+xnet), parseModuleSemver(t, "v0.64.0")) {
+		t.Errorf("%s forces x/net v%s, below v0.64.0 where GO-2026-7051 / GO-2026-7052 are fixed", file, xnet)
+	}
+
+	// The builder stage uses the very image Dockerfile.base builds gh and Dolt with.
+	m := regexp.MustCompile(`(?m)^FROM (golang:(\d+\.\d+\.\d+)-\S+@sha256:[0-9a-f]{64}) AS go-toolchain$`).FindStringSubmatch(base)
+	if m == nil {
+		t.Fatal("contrib/k8s/Dockerfile.base has no digest-pinned `FROM golang:... AS go-toolchain` to share")
+	}
+	requireAllSubstrings(t, file, ctl, "FROM "+m[1]+" AS kubectl-builder\n", "GOTOOLCHAIN=local")
+	requireNoSubstrings(t, file, ctl, "a second or floating Go pin", "FROM golang:latest")
+	goVersion := "go" + m[2]
+
+	// Source fetch: checksum verified before extraction, no pipe from curl into tar.
+	requireAllSubstrings(t, file, ctl,
+		`"https://dl.k8s.io/release/${KUBECTL_VERSION}/kubernetes-src.tar.gz"`,
+		`echo "${KUBECTL_SOURCE_SHA256}  /tmp/kubernetes-src.tar.gz" | sha256sum --check --strict`,
+		"hack/lib/version.sh", "KUBE_GIT_COMMIT")
+	requireOrder(t, file, ctl, "sha256sum --check --strict", "tar -xzf")
+	requireNoSubstrings(t, file, ctl, "the tarball is verified on disk before it is extracted", "| tar")
+
+	// The downgrade hazard: go get of an older x/net on a newer tree rewrites go.mod
+	// and drops staging requirements, so the build must compare first and fail.
+	requireOrder(t, file, ctl, "sort -V", `go get "golang.org/x/net@v${XNET_VERSION}"`)
+	requireAllSubstrings(t, file, ctl,
+		"golang.org/x/net v0.64.0 h1:53ifrhEzp+ONK30skBCpjs0ucZyn/eIpWUhqQQjrFNM=",
+		"golang.org/x/net v0.64.0/go.mod h1:gOcQcV4PHo2QhD63hJ2d6hB5KrznRWNqYXmFsfIVSWc=",
+		"golang.org/x/crypto v0.60.0 h1:ZZMKc4TJTB73XU6H3cfAlI5bOWTnn47DUwAop52Vv/I=",
+		"golang.org/x/crypto v0.60.0/go.mod h1:NhOHI5RBk/SM9yMD4GtHS6kNo+dnvAWYDXffMinM6+U=")
+	requireNoSubstrings(t, file, ctl, "the checksum database stays on", "GONOSUMDB", "GONOSUMCHECK",
+		"GOPRIVATE", "GOINSECURE", "GOSUMDB=off", "-insecure", "GOFLAGS=")
+
+	// Build recipe and the proof that the produced binary embeds what was asked for.
+	requireAllSubstrings(t, file, ctl,
+		"GOWORK=off", "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64",
+		"go build -mod=mod -trimpath",
+		"-tags selinux,notest,kustomize_disable_go_plugin_support,grpcnotrace",
+		"./cmd/kubectl",
+		`go version -m /out/kubectl | tr '\t' ' ' | grep -Fq "`+goVersion+`"`,
+		`go version -m /out/kubectl | tr '\t' ' ' | grep -Fq "dep golang.org/x/net v${XNET_VERSION} "`,
+		`go version -m /out/kubectl | tr '\t' ' ' | grep -Fq "path k8s.io/kubernetes/cmd/kubectl"`,
+		"/out/kubectl version --client -o json")
+	_, afterVersion, _ := strings.Cut(ctl, "/out/kubectl version --client -o json")
+	requireAllSubstrings(t, file+" after the version check", afterVersion, `\"gitVersion\": \"${KUBECTL_VERSION}\"`,
+		`\"gitCommit\": \"${KUBECTL_GIT_COMMIT}\"`, `\"goVersion\": \"`+goVersion+`\"`)
+	requireStampedVersionFlags(t, file, ctl)
+
+	// Only the binary reaches the final image.
+	final := ctl[strings.LastIndex(ctl, "\nFROM ${BASE}"):]
+	requireAllSubstrings(t, file, final, "COPY --from=kubectl-builder ", "--chown=root:root --chmod=0755 /out/kubectl /usr/local/bin/kubectl")
+	requireNoSubstrings(t, file, final, "the tarball, source tree and Go caches stay in the builder stage",
+		"kubernetes-src", "/src/", "GOCACHE", "dl.k8s.io")
+}
+
+// requireStampedVersionFlags checks the -X set that stamps both version packages the
+// way upstream's hack/lib/version.sh does, with a constant build date and a tree
+// state that keeps the repo-built binary distinguishable from an upstream one.
+func requireStampedVersionFlags(t *testing.T, file, ctl string) {
+	t.Helper()
+	for _, pkg := range []string{"k8s.io/client-go/pkg/version", "k8s.io/component-base/version"} {
+		for _, field := range []string{"buildDate", "gitCommit", "gitTreeState", "gitVersion", "gitMajor", "gitMinor"} {
+			requireAllSubstrings(t, file, ctl, "-X "+pkg+"."+field+"=")
+		}
+	}
+	requireAllSubstrings(t, file, ctl,
+		"version.gitCommit=${KUBECTL_GIT_COMMIT}", "version.gitVersion=${KUBECTL_VERSION}",
+		"version.gitTreeState=archive", "version.gitMajor=1", "version.gitMinor=38")
+	requireNoSubstrings(t, file, ctl, "the build date is the pinned tag-commit time and the tree state is not forged",
+		"$(date", "gitTreeState=clean")
+}
+
+// TestKubectlSourceBuildDisclosesTheSupportedRange keeps the facts a reader of
+// Dockerfile.controller and the Trivy policy needs: the API-server range the
+// client supports, that the binary is repo-built and not upstream-signed, and that
+// the policy carries no kubectl waiver.
+func TestKubectlSourceBuildDisclosesTheSupportedRange(t *testing.T) {
+	root := repoRoot(t)
+	ctl := readFile(t, root, "contrib/k8s/Dockerfile.controller")
+	ignore := readFile(t, root, ".trivyignore.yaml")
+
+	requireAllSubstrings(t, "contrib/k8s/Dockerfile.controller", ctl,
+		"1.37-1.39", "NOT upstream-signed", "x/net")
+	requireNoSubstrings(t, "contrib/k8s/Dockerfile.controller", ctl, "the comment describes the current build only",
+		"upstream-signed prebuilt", "installs rather than rebuilds")
+	requireNoSubstrings(t, ".trivyignore.yaml", ignore, "kubectl is rebuilt from source and unwaivable; the header describes that",
+		"upstream-signed prebuilt", "usr/local/bin/kubectl")
+}
+
 // trivyIgnoreDoc is the shape of .trivyignore.yaml the guards below read. purls
 // is decoded because Trivy honors a purl-scoped waiver in every image, path or
 // no path: an entry naming only `purls: ["pkg:golang/github.com/apache/thrift"]`
@@ -878,15 +1048,13 @@ func TestTrivyIgnoreRejectsPathPatternAndUnscopedWaivers(t *testing.T) {
 }
 
 // TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools enforces that the rebuilt-from-
-// source tools (bd, dolt, gh) carry no waiver at all. They are rebuilt with the Go
-// 1.27.5 toolchain, which fixes every stdlib CVE listed, and Dockerfile.base forces
-// x/crypto, x/net, x/text and thrift forward in the gh and Dolt builds the same way
-// it forces grpc, so a waiver on those paths would let the scan gate mask a regressed
-// rebuild instead of proving the fix holds. The surviving reviewed waivers are the
-// three kubectl entries the v1.36.6 pin does not clear (CVE-2026-78669, the
-// owner-approved CVE-2026-56851 and CVE-2026-78661); kubectl is an upstream-signed
-// prebuilt this repo installs rather than builds, so nothing here can move its
-// dependencies, and a kubectl waiver outside that reviewed set fails here too.
+// source tools (bd, dolt, gh, kubectl) carry no waiver at all. They are rebuilt with
+// the Go 1.27.5 toolchain, which fixes every stdlib CVE listed, and Dockerfile.base
+// forces x/crypto, x/net, x/text and thrift forward in the gh and Dolt builds the same
+// way it forces grpc (Dockerfile.controller forces x/net in the kubectl build), so a
+// waiver on those paths would let the scan gate mask a regressed rebuild instead of
+// proving the fix holds. No reviewed waiver survives, so the set is empty and any
+// entry on a rebuilt path fails here.
 // gc's module waivers are enforced separately by
 // TestTrivyIgnoreDropsGCModuleWaiversPastThreshold.
 func TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools(t *testing.T) {
@@ -904,9 +1072,10 @@ func TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools(t *testing.T) {
 	}
 
 	rebuiltPaths := map[string]bool{
-		"usr/local/bin/bd":   true,
-		"usr/local/bin/dolt": true,
-		"usr/bin/gh":         true,
+		"usr/local/bin/bd":      true,
+		"usr/local/bin/dolt":    true,
+		"usr/bin/gh":            true,
+		"usr/local/bin/kubectl": true,
 	}
 	stdlibCVEs := map[string]bool{
 		"CVE-2026-33811": true, "CVE-2026-33814": true, "CVE-2026-39820": true,
@@ -926,20 +1095,10 @@ func TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools(t *testing.T) {
 	// is gone entirely: Dockerfile.agent forced bd's thrift to 0.24.0 first, and
 	// Dockerfile.base's own THRIFT_VERSION has now followed for the Dolt rebuild, so
 	// no rebuilt path is waived for it and a regression below 0.24.0 fails the scan.
-	// Nothing rebuilt from source is waived here any more; only kubectl is, and
-	// kubectl is a prebuilt.
-	reviewedWaivers := map[string]map[string]bool{
-		// No kubectl release ships x/net >= 0.60.0 yet.
-		"CVE-2026-78669": {"usr/local/bin/kubectl": true},
-		// Owner-approved 2026-10-25 (code-scanning alert #481): no kubectl release
-		// ships x/text >= 0.41.0 yet. The statement in .trivyignore.yaml carries the
-		// reasoning.
-		"CVE-2026-56851": {"usr/local/bin/kubectl": true},
-		// Owner-approved 2026-11-06: no kubectl release ships x/net >= 0.62.0 yet,
-		// and the x/net/html parser it fixes is not compiled into kubectl. The
-		// statement in .trivyignore.yaml carries the reasoning.
-		"CVE-2026-78661": {"usr/local/bin/kubectl": true},
-	}
+	// Nothing rebuilt from source is waived here, kubectl included: Dockerfile.controller
+	// builds it from the official source with x/net forced forward, so the set is empty
+	// and any waiver on a rebuilt path fails below.
+	reviewedWaivers := map[string]map[string]bool{}
 	foundReviewed := map[string]map[string]bool{}
 
 	for _, v := range doc.Vulnerabilities {
@@ -955,10 +1114,7 @@ func TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools(t *testing.T) {
 				continue
 			}
 			if rebuiltPaths[p] {
-				t.Errorf("%s waives rebuilt tool %q; Dockerfile.base forces the patched modules into the gh and Dolt builds and Dockerfile.agent forces bd's grpc, thrift and x/net forward, so move the module forward in that build instead of waiving the path", v.ID, p)
-			}
-			if p == "usr/local/bin/kubectl" {
-				t.Errorf("%s waives kubectl but is not a reviewed kubectl waiver; check the finding against the pinned binary and add it to reviewedWaivers with its reasoning, or move the pin past it", v.ID)
+				t.Errorf("%s waives rebuilt tool %q; Dockerfile.base forces the patched modules into the gh and Dolt builds, Dockerfile.agent forces bd's grpc, thrift and x/net forward and Dockerfile.controller forces kubectl's x/net forward, so move the module forward in that build instead of waiving the path", v.ID, p)
 			}
 		}
 	}
@@ -1035,9 +1191,11 @@ func staleKubectlWaiverStatements(pin string, doc trivyIgnoreDoc) []string {
 // whose build info records golang.org/x/net >= 0.57.0 (the fix for
 // CVE-2026-39821, HIGH, golang.org/x/net/idna) and Go 1.26.10. Earlier 1.37
 // patches also carry x/net 0.57.0, but this floor stays at v1.37.2 on purpose.
-// kubectl is an upstream-signed prebuilt, so the module versions inside it
-// cannot be changed here: only the pin can move. v1.36.6 records x/net v0.56.0
-// and is flagged; v1.37.2 records v0.57.0 and is not.
+// Dockerfile.controller builds kubectl from the official source and forces x/net
+// forward, which is not the pin's job: the pin selects the source release, and
+// the floor keeps it from regressing to one whose own x/net the build would have
+// to override. v1.36.6 records x/net v0.56.0 and is flagged; v1.37.2 records
+// v0.57.0 and is not.
 const kubectlPinFloor = "v1.37.2"
 
 // TestKubectlPinClearsCVE202639821 holds the kubectl pin at or above the
