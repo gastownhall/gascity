@@ -1549,6 +1549,13 @@ type BeadsConfig struct {
 	// them. A reload that changes ledger_feed rebuilds the controller's
 	// stores.
 	LedgerFeed string `toml:"ledger_feed,omitempty" jsonschema:"default=off,enum=off,enum=auto"`
+	// CreateDefaultPriority is the priority, 0 to 4, that gc bd create (or
+	// its alias new, or quick capture q) files a bead at when the command gives
+	// no -p or --priority. Unset (the default) leaves the command untouched, so bd's
+	// own default applies. gc bd inserts it only for a single-bead create:
+	// never with --file or --graph, and never for update or any other verb.
+	// Any other value fails config load.
+	CreateDefaultPriority *int `toml:"create_default_priority,omitempty" jsonschema:"minimum=0,maximum=4"`
 	// Policies defines per-bead-use storage and garbage-collection defaults.
 	// Policy names are interpreted by higher-level systems; unknown names are
 	// preserved so packs can stage future policy classes without breaking load.
@@ -5554,8 +5561,9 @@ func Parse(data []byte) (*City, error) {
 }
 
 // validateBeadsModes rejects an out-of-enum value in any [beads] mode field
-// (conditional_writes, guarded_release, native_transport, ledger_feed), and a
-// migrate_command template that does not render. Parse runs it on
+// (conditional_writes, guarded_release, native_transport, ledger_feed), a
+// create_default_priority outside 0 to 4, and a migrate_command template that
+// does not render. Parse runs it on
 // its single layer and LoadWithIncludesOptions runs it again on the composed
 // root, because a fragment may supply any of these fields; one shared list
 // keeps the two load paths from drifting when a field is added.
@@ -5570,6 +5578,9 @@ func validateBeadsModes(b BeadsConfig) error {
 		return err
 	}
 	if err := validateLedgerFeed(b.LedgerFeed); err != nil {
+		return err
+	}
+	if err := validateCreateDefaultPriority(b.CreateDefaultPriority); err != nil {
 		return err
 	}
 	return validateBeadsMigrateCommand(b.MigrateCommand)
@@ -5644,6 +5655,17 @@ func validateLedgerFeed(raw string) error {
 		return fmt.Errorf("beads.ledger_feed: invalid mode %q: want one of off, auto", raw)
 	}
 	return nil
+}
+
+// validateCreateDefaultPriority rejects a beads.create_default_priority
+// outside bd's priority range, 0 to 4, at load time: bd would refuse every
+// create the passthrough rewrote with it. Unset (nil) is valid and leaves
+// gc bd create untouched.
+func validateCreateDefaultPriority(p *int) error {
+	if p == nil || (*p >= 0 && *p <= 4) {
+		return nil
+	}
+	return fmt.Errorf("beads.create_default_priority: invalid value %d: want 0 to 4", *p)
 }
 
 // FormulaV2Enabled reports the effective formula-v2 setting. It is ENABLED by
