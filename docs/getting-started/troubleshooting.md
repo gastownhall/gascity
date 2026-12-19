@@ -504,10 +504,13 @@ process runs the token command itself and gives the token to the bd processes
 it starts (1.5.4). To go back to the 1.5.3 behavior, where every bd runs the
 command, set `GC_BEADS_HTTP_TOKEN_REUSE=off`.
 
-The switch reaches the gc processes that orders, hooks, agent sessions and
-gates start. It takes effect in the supervisor only when the supervisor's own
-environment has it. Generated service files keep it, so export it and
-regenerate the unit:
+The switch reaches the gc processes that orders (including their condition
+checks), hooks, API slings, agent sessions and gates start. A workspace or agent
+`[env]` value of `GC_BEADS_HTTP_TOKEN_REUSE` overrides the supervisor's own for
+that agent's sessions, and an `[order.env]` value overrides it for that order.
+
+It takes effect in the supervisor only when the supervisor's own environment
+has it. Generated service files keep it, so export it and regenerate the unit:
 
 ```bash
 export GC_BEADS_HTTP_TOKEN_REUSE=off
@@ -515,8 +518,20 @@ gc supervisor install    # or gc start; both rewrite the service file
 ```
 
 You can also put `GC_BEADS_HTTP_TOKEN_REUSE=off` in `~/.gc/secrets.env` (see
-above) so the value survives a regeneration from a shell that lacks it. To turn
-the reuse back on, remove the value from both places and regenerate the unit.
+above) so the value survives a regeneration from a shell that lacks it. This key
+is on the supervisor's persist list, so it needs no `GC_SUPERVISOR_ENV` opt-in.
+To turn the reuse back on, remove the value from both places and regenerate the
+unit.
+
+If the supervisor runs under your own systemd unit (`GC_SUPERVISOR_SYSTEMD_UNIT`,
+see the next section), gc does not write that unit: add
+`Environment=GC_BEADS_HTTP_TOKEN_REUSE=off` to it yourself and restart it.
+
+Agent sessions that are already running keep the environment they started with.
+The switch is not part of a session's config fingerprint, so a supervisor
+restart or config reload does not restart them. Restart them to pick it up:
+`gc session reset <session>` for one session, `gc rig restart <rig>` for a rig's
+agents, or `gc restart` for the whole city.
 
 ## Delegating the Supervisor Lifecycle to an Operator-Managed systemd Unit
 

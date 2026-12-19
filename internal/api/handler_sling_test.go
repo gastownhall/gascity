@@ -1436,3 +1436,29 @@ func TestSlingFailsWhenGraphBindingScanFails(t *testing.T) {
 		t.Fatalf("source workflow_id = %q, want a refused launch to leave source metadata untouched", reloaded.Metadata["workflow_id"])
 	}
 }
+
+// gc's http token reuse kill switch carries a TOKEN marker, which MergeMap
+// strips; a gc the API sling command runs must still see it, and an explicit
+// value in the sling env wins.
+func TestSlingRunnerCarriesHTTPTokenReuseSwitch(t *testing.T) {
+	t.Setenv("GC_BEADS_HTTP_TOKEN_REUSE", "off")
+	run := (&Server{}).slingRunner()
+	out, err := run(t.TempDir(), `printf '%s' "${GC_BEADS_HTTP_TOKEN_REUSE-unset}"`, map[string]string{"GC_SLING_PROBE": "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "off" {
+		t.Fatalf("sling command saw GC_BEADS_HTTP_TOKEN_REUSE=%q, want off", out)
+	}
+	out, err = run(t.TempDir(), `printf '%s' "${GC_BEADS_HTTP_TOKEN_REUSE-unset}"`, map[string]string{"GC_BEADS_HTTP_TOKEN_REUSE": "on"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "on" {
+		t.Fatalf("sling command saw GC_BEADS_HTTP_TOKEN_REUSE=%q, want the explicit on", out)
+	}
+	t.Setenv("GC_BEADS_HTTP_TOKEN_REUSE", "")
+	if out, err = run(t.TempDir(), `printf '%s' "${GC_BEADS_HTTP_TOKEN_REUSE-unset}"`, nil); err != nil || out != "unset" {
+		t.Fatalf("sling command saw %q (err %v), want unset when the operator set none", out, err)
+	}
+}

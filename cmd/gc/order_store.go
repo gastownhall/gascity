@@ -226,6 +226,10 @@ func orderExecEnvWithError(cityPath string, cfg *config.City, target execStoreTa
 	// `gh` calls authenticate. Projected before the [order.env] loop below so an
 	// order can still scope its own GH_TOKEN; see projectGitHubTokenExecEnv.
 	projectGitHubTokenExecEnv(env)
+	// The http token reuse kill switch reaches the exec script and the
+	// condition check (whose runner filters inherited TOKEN-named keys) the
+	// same way, and an [order.env] value below still wins.
+	projectHTTPTokenReuseSwitch(env)
 	// Order-supplied [order.env] entries take effect last so they can tune
 	// non-controller thresholds (e.g. raising GC_DOCTOR_LATENCY_WARN_S for a
 	// noisy city) without editing the order's shell scripts or the parent

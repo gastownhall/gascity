@@ -46,7 +46,8 @@ import (
 // exactly as in 1.5.3:
 //   - the child is bd, and reuse is not switched off
 //     (GC_BEADS_HTTP_TOKEN_REUSE=off; carried explicitly into the gc
-//     processes exec orders, hooks, sessions and gates start, and kept by a
+//     processes exec orders, condition checks, hooks, API slings and gates
+//     start, reaching sessions through passthroughEnv, and kept by a
 //     generated supervisor unit; see projectHTTPTokenReuseSwitch);
 //   - it is not a `gc bd ... --watch`, which outlives the cached token;
 //   - its scope (BEADS_DIR, else <dir>/.beads) selects the http backend;
@@ -421,8 +422,9 @@ var bdReadOnlyCommands = map[string]bool{
 
 // bdCommandIsReadOnly reports whether args name a read-only bd subcommand.
 // The verb is found past bd's global flags (bdRelocatedClassVerb), so a global
-// flag's value is never read as the verb; an unrecognized flag before the verb
-// makes the command a write. A compound verb's second word must follow it
+// flag's value is never read as the verb. An unrecognized bare flag before the
+// verb (one with no =value, whose value it cannot tell from the verb) makes the
+// command a write; an unrecognized --flag=value is stepped over. A compound verb's second word must follow it
 // directly. `ready --claim` claims the work it lists, so it is a write.
 func bdCommandIsReadOnly(args []string) bool {
 	verb, rest, ok := bdRelocatedClassVerb(args)
@@ -449,22 +451,27 @@ func bdCommandIsReadOnly(args []string) bool {
 }
 
 // bdArgsRequestWatch reports whether a bd command asks to keep running and
-// re-read (--watch / -w). Such a command outlives a cached token, which bd
-// 1.4 cannot refresh when it arrives as a fixed BEADS_HTTP_TOKEN, so it keeps
-// the token command and refreshes on its own.
+// re-read: --watch, -w (alone or in a bundle of shorthands such as -rw), or
+// --follow (`bd events tail --follow`, a long poll). Such a command outlives a
+// cached token, which bd 1.4 cannot refresh when it arrives as a fixed
+// BEADS_HTTP_TOKEN, so it keeps the token command and refreshes on its own.
+// Over-matching only costs the reuse, so any single-dash token holding a w
+// counts.
 func bdArgsRequestWatch(args []string) bool {
 	for _, arg := range args {
 		if arg == "--" {
 			return false
 		}
 		name, value, hasValue := strings.Cut(arg, "=")
-		if name != "--watch" && name != "-w" {
-			continue
-		}
-		if !hasValue {
-			return true
-		}
-		if on, err := strconv.ParseBool(value); err != nil || on {
+		switch {
+		case name == "--watch" || name == "--follow" || name == "-w":
+			if !hasValue {
+				return true
+			}
+			if on, err := strconv.ParseBool(value); err != nil || on {
+				return true
+			}
+		case len(arg) > 1 && arg[0] == '-' && arg[1] != '-' && strings.ContainsRune(arg[1:], 'w'):
 			return true
 		}
 	}
@@ -474,8 +481,10 @@ func bdArgsRequestWatch(args []string) bool {
 // projectHTTPTokenReuseSwitch carries the operator's GC_BEADS_HTTP_TOKEN_REUSE
 // from gc's own environment into env when env sets none. The name contains
 // TOKEN, so execenv.FilterInherited strips it from every child that does not
-// carry it explicitly, and a gc process an order, session or gate starts would
-// keep minting with the switch off.
+// carry it explicitly, and a gc process an order or its condition check starts
+// would keep minting with the switch off. An explicit value in env wins.
+// Agent sessions need no projection: passthroughEnv carries every GC_* key at
+// the lowest layer, so a workspace or agent [env] value overrides it.
 func projectHTTPTokenReuseSwitch(env map[string]string) {
 	if env == nil || strings.TrimSpace(env[httpTokenReuseSwitch]) != "" {
 		return

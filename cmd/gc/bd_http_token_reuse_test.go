@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,9 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/orders"
 )
 
 // fakeHTTPTokenMinter stands in for the operator's token command.
@@ -964,17 +968,45 @@ func TestDoBdWatchKeepsTheTokenCommand(t *testing.T) {
 	}
 }
 
+// `gc bd events tail --follow` is a long poll and gets no fixed token either.
+func TestDoBdFollowKeepsTheTokenCommand(t *testing.T) {
+	seen := connectedHTTPCityForDoBd(t)
+	minter := &fakeHTTPTokenMinter{outputs: []string{`{"access_token":"tok-gcbd","expires_in":90}`}}
+	installTestHTTPTokenBroker(t, minter, newTestClock())
+
+	var stdout, stderr bytes.Buffer
+	if code := doBd([]string{"events", "tail", "--follow"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("doBd events tail --follow = %d; stderr=%q", code, stderr.String())
+	}
+	lines := readSeenLines(t, seen)
+	if last := lines[len(lines)-1]; last != "events tok=" {
+		t.Fatalf("follow bd ran as %q, want events with no token", last)
+	}
+	if minter.count() != 0 {
+		t.Fatalf("mints = %d, want 0 for a follow", minter.count())
+	}
+}
+
 func TestBdArgsRequestWatch(t *testing.T) {
 	cases := map[string]bool{
-		"show x --watch":        true,
-		"show x -w":             true,
-		"--json show x --watch": true,
-		"show --watch=true x":   true,
-		"list --watch":          true,
-		"show x --watch=false":  false,
-		"show x":                false,
-		"show -- --watch":       false,
-		"update x --claim":      false,
+		"show x --watch":         true,
+		"show x -w":              true,
+		"--json show x --watch":  true,
+		"show --watch=true x":    true,
+		"list --watch":           true,
+		"show x --watch=false":   false,
+		"show x":                 false,
+		"show -- --watch":        false,
+		"update x --claim":       false,
+		"events tail --follow":   true,
+		"events tail --follow=1": true,
+		"list -rw":               true,
+		"list -wr":               true,
+		"show x -qw":             true,
+		"--json list -vw":        true,
+		"-w=false show x":        false,
+		"show x -q":              false,
+		"list --wide":            false,
 	}
 	for args, want := range cases {
 		if got := bdArgsRequestWatch(strings.Fields(args)); got != want {
@@ -1002,23 +1034,119 @@ func TestHTTPTokenReuseSwitchReachesExecOrderChildren(t *testing.T) {
 	}
 }
 
+// resolveHTTPCitySessionEnv resolves an agent session's env in an http city.
+func resolveHTTPCitySessionEnv(t *testing.T, city string, agentEnv map[string]string) map[string]string {
+	t.Helper()
+	params := &agentBuildParams{
+		cityName:   "city",
+		cityPath:   city,
+		workspace:  &config.Workspace{Provider: "test"},
+		providers:  map[string]config.ProviderSpec{"test": {Command: "echo", PromptMode: "none"}},
+		lookPath:   func(string) (string, error) { return "/bin/echo", nil },
+		fs:         fsys.OSFS{},
+		beaconTime: time.Unix(0, 0),
+		beadNames:  make(map[string]string),
+		stderr:     io.Discard,
+	}
+	agent := &config.Agent{Name: "runner", Env: agentEnv}
+	tp, err := resolveTemplate(params, agent, agent.QualifiedName(), nil)
+	if err != nil {
+		t.Fatalf("resolveTemplate: %v", err)
+	}
+	return tp.Env
+}
+
+// A session's gc honors the switch: it arrives through passthroughEnv, the
+// lowest layer, so an operator's [env] value still wins.
 func TestHTTPTokenReuseSwitchReachesSessionEnv(t *testing.T) {
-	city, _ := writeConnectedHTTPCity(t, "")
-	t.Setenv(httpTokenReuseSwitch, "")
-	env, err := sessionBackendEnvWithError(city, "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := env[httpTokenReuseSwitch]; ok {
-		t.Fatalf("session env has the switch %q though the operator set none", env[httpTokenReuseSwitch])
-	}
+	t.Run("ambient", func(t *testing.T) {
+		city, _ := writeConnectedHTTPCity(t, "")
+		t.Setenv(httpTokenReuseSwitch, "")
+		if value, ok := resolveHTTPCitySessionEnv(t, city, nil)[httpTokenReuseSwitch]; ok && value != "" {
+			t.Fatalf("session env switch = %q though the operator set none", value)
+		}
+		t.Setenv(httpTokenReuseSwitch, "off")
+		env := resolveHTTPCitySessionEnv(t, city, nil)
+		if env[httpTokenReuseSwitch] != "off" {
+			t.Fatalf("session env switch = %q, want off", env[httpTokenReuseSwitch])
+		}
+	})
+	t.Run("agent env wins", func(t *testing.T) {
+		city, _ := writeConnectedHTTPCity(t, "")
+		t.Setenv(httpTokenReuseSwitch, "off")
+		env := resolveHTTPCitySessionEnv(t, city, map[string]string{httpTokenReuseSwitch: "on"})
+		if env[httpTokenReuseSwitch] != "on" {
+			t.Fatalf("session env switch = %q, want the agent's on", env[httpTokenReuseSwitch])
+		}
+	})
+}
+
+// The backend env layer, which sits above the operator's [env], never sets
+// the switch, for a Dolt city or an http one.
+func TestSessionBackendEnvNeverProjectsHTTPTokenReuseSwitch(t *testing.T) {
+	t.Run("dolt", func(t *testing.T) {
+		city, _ := proxiedEnvTestCity(t)
+		t.Setenv(httpTokenReuseSwitch, "off")
+		env, _ := sessionBackendEnvWithError(city, "", nil)
+		if value, ok := env[httpTokenReuseSwitch]; ok {
+			t.Fatalf("dolt session backend env has the switch %q", value)
+		}
+	})
+	t.Run("http", func(t *testing.T) {
+		city, _ := writeConnectedHTTPCity(t, "")
+		t.Setenv(httpTokenReuseSwitch, "off")
+		env, err := sessionBackendEnvWithError(city, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if value, ok := env[httpTokenReuseSwitch]; ok {
+			t.Fatalf("http session backend env has the switch %q; it would override the operator's [env]", value)
+		}
+	})
+}
+
+func TestProjectHTTPTokenReuseSwitchKeepsAnExplicitValue(t *testing.T) {
 	t.Setenv(httpTokenReuseSwitch, "off")
-	env, err = sessionBackendEnvWithError(city, "", nil)
-	if err != nil {
-		t.Fatal(err)
+	env := map[string]string{httpTokenReuseSwitch: "on"}
+	projectHTTPTokenReuseSwitch(env)
+	if env[httpTokenReuseSwitch] != "on" {
+		t.Fatalf("switch = %q, want the explicit on", env[httpTokenReuseSwitch])
 	}
+	env = map[string]string{}
+	projectHTTPTokenReuseSwitch(env)
 	if env[httpTokenReuseSwitch] != "off" {
-		t.Fatalf("session env switch = %q, want off", env[httpTokenReuseSwitch])
+		t.Fatalf("switch = %q, want the ambient off", env[httpTokenReuseSwitch])
+	}
+}
+
+// An order's condition check runs through a runner that filters inherited
+// TOKEN-named keys; the switch still reaches it, and [order.env] wins.
+func TestOrderConditionCheckSeesHTTPTokenReuseSwitch(t *testing.T) {
+	isolateHTTPCredentialEnv(t)
+	setOperatorHTTPCredentialEnv(t)
+	t.Setenv("GC_BEADS", "bd")
+	t.Setenv(httpTokenReuseSwitch, "off")
+	city := t.TempDir()
+	writeHTTPScopeMetadata(t, city)
+	target := execStoreTarget{ScopeRoot: city, ScopeKind: "city", Prefix: "gc"}
+	check := func(a orders.Order) orders.TriggerResult {
+		t.Helper()
+		opts, err := orderTriggerOptionsForTarget(city, &config.City{}, target, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return orders.CheckTriggerWithOptions(a, time.Now(), nil, nil, nil, opts)
+	}
+	if res := check(orders.Order{Name: "probe", Trigger: "condition", Check: `test "${GC_BEADS_HTTP_TOKEN_REUSE-unset}" = off`}); !res.Due {
+		t.Fatalf("condition check did not see the switch off: %q", res.Reason)
+	}
+	explicit := orders.Order{
+		Name: "probe", Trigger: "condition",
+		Check: `test "${GC_BEADS_HTTP_TOKEN_REUSE-unset}" = on`,
+		Env:   map[string]string{httpTokenReuseSwitch: "on"},
+	}
+	if res := check(explicit); !res.Due {
+		t.Fatalf("[order.env] did not win over the ambient switch: %q", res.Reason)
 	}
 }
 

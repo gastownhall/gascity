@@ -829,7 +829,6 @@ func sessionBackendEnvWithError(cityPath, rigRoot string, rigs []config.Rig) (ma
 	// http scope's own arm has already projected them.
 	if env != nil && cityHasHTTPScope(cityPath, rigs) {
 		projectHTTPBackendCredentialEnv(env)
-		projectHTTPTokenReuseSwitch(env)
 	}
 	return env, err
 }
