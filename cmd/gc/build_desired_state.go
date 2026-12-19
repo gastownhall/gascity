@@ -884,7 +884,11 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			fmt.Fprintf(stderr, "buildDesiredState: pool %q trigger bead %s: %v (naming no seat for it)\n", refused.Template, refused.WorkBeadID, refused.err()) //nolint:errcheck
 		}
 		subPhaseStart = trace.demandNow()
-		poolWorkBeads, poolWorkRefs := filterAssignedWorkBeadsForPoolDemand(cfg, cityPath, store, sessionBeads.OpenInfos(), assignedWorkBeads, assignedWorkStoreRefs)
+		// The pass clock, not the wall clock: the collector, parked-seat check
+		// and this filter judge a gc.budget_deferred_until hold at one instant,
+		// as the v2 allocator does.
+		poolWorkBeads, poolWorkRefs := filterAssignedWorkBeadsForPoolDemandAt(cfg, cityPath, poolDemandClaimRefs(cfg, assignedWorkBeads, assignedWorkStoreRefs, func() []string { return assignedWorkRelocatedClaimRefs(cityPath, cfg, store) }),
+			sessionBeads.OpenInfos(), assignedWorkBeads, assignedWorkStoreRefs, poolDecisionTime.UTC())
 		bp.assignedWorkBeads = poolWorkBeads
 		bp.poolScaleCheckPartialTemplates = poolScaleCheckPartialTemplates
 		bp.providerHealthSnapshot = loadProviderHealthSnapshot(cityPath)
@@ -978,7 +982,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	// canonical bead or direct assigned work.
 	subPhaseStart = trace.demandNow()
 	namedMaterialized := 0
-	named := computeNamedSessionDemand(cityName, cityPath, cfg, store, bp.sessionBeads, suspendedRigPaths, namedDefaultDemand, assignedWorkBeads, assignedWorkStoreRefs, readyAssigned, scaleCheckCounts, stderr)
+	named := computeNamedSessionDemand(cityName, cityPath, cfg, store, bp.sessionBeads, suspendedRigPaths, namedDefaultDemand, assignedWorkBeads, assignedWorkStoreRefs, readyAssigned, scaleCheckCounts, poolDecisionTime.UTC(), stderr)
 	for identity, spec := range named.specs {
 		canonicalInfo, hasCanonical := findCanonicalNamedSessionInfo(bp.sessionBeads, spec)
 		if !hasCanonical {
@@ -1095,7 +1099,8 @@ type namedSessionDemand struct {
 
 // computeNamedSessionDemand derives named-session demand from the demand
 // pass's collected work and scale-check counts. sessionBeads holds the open
-// rows a named session's canonical row is looked up in.
+// rows a named session's canonical row is looked up in. now is the pass clock
+// an open assignment's gc.budget_deferred_until hold is judged at.
 func computeNamedSessionDemand(
 	cityName, cityPath string,
 	cfg *config.City,
@@ -1107,13 +1112,14 @@ func computeNamedSessionDemand(
 	assignedWorkStoreRefs []string,
 	readyAssigned map[storeScopedBeadKey]bool,
 	scaleCheckCounts map[string]int,
+	now time.Time,
 	stderr io.Writer,
 ) namedSessionDemand {
 	claimRefs := func() []string { return assignedWorkRelocatedClaimRefs(cityPath, cfg, store) }
 	canonical := func(spec namedSessionSpec) (session.Info, bool) {
 		return findCanonicalNamedSessionInfo(sessionBeads, spec)
 	}
-	return computeNamedSessionDemandOn(cityName, cityPath, cfg, claimRefs, canonical, suspendedRigPaths, namedDefaultDemand, assignedWorkBeads, assignedWorkStoreRefs, readyAssigned, scaleCheckCounts, stderr)
+	return computeNamedSessionDemandOn(cityName, cityPath, cfg, claimRefs, canonical, suspendedRigPaths, namedDefaultDemand, assignedWorkBeads, assignedWorkStoreRefs, readyAssigned, scaleCheckCounts, now, stderr)
 }
 
 // computeNamedSessionDemandOn is computeNamedSessionDemand with the claim-ref
@@ -1121,6 +1127,7 @@ func computeNamedSessionDemand(
 // to match and a named spec to match it, as before, and canonical only for a
 // claim under a requalified session's bare leaf (namedBareClaimOwner). The v2
 // allocator passes refs it resolved outside its pure pass and its own rows.
+// now is the pass clock namedOpenWorkWakeReady judges budget holds at.
 func computeNamedSessionDemandOn(
 	cityName, cityPath string,
 	cfg *config.City,
@@ -1132,6 +1139,7 @@ func computeNamedSessionDemandOn(
 	assignedWorkStoreRefs []string,
 	readyAssigned map[storeScopedBeadKey]bool,
 	scaleCheckCounts map[string]int,
+	now time.Time,
 	stderr io.Writer,
 ) namedSessionDemand {
 	namedSpecs := make(map[string]namedSessionSpec)
@@ -1190,11 +1198,7 @@ func computeNamedSessionDemandOn(
 			switch wb.Status {
 			case "in_progress":
 			case "open":
-				ref := ""
-				if i < len(assignedWorkStoreRefs) {
-					ref = assignedWorkStoreRefs[i]
-				}
-				if !readyAssigned[storeScopedBeadKey{StoreRef: ref, ID: wb.ID}] {
+				if !namedOpenWorkWakeReady(wb, i, assignedWorkStoreRefs, readyAssigned, now) {
 					continue
 				}
 			default:
@@ -1252,6 +1256,38 @@ func computeNamedSessionDemandOn(
 		workBeadID:   namedWorkBeadID,
 		routedDemand: namedRoutedDemand,
 	}
+}
+
+// poolDemandClaimRefs runs resolve (assignedWorkRelocatedClaimRefs) for the
+// claim refs the legacy pass hands filterAssignedWorkBeadsForPoolDemandAt,
+// under the same guards as filterAssignedWorkBeadsForPoolDemand: with no
+// assigned work, no store refs or no config the filter passes the rows
+// through, so no topology is read.
+func poolDemandClaimRefs(cfg *config.City, assignedWorkBeads []beads.Bead, assignedWorkStoreRefs []string, resolve func() []string) []string {
+	if len(assignedWorkBeads) == 0 || len(assignedWorkStoreRefs) == 0 || cfg == nil {
+		return nil
+	}
+	return resolve()
+}
+
+// namedOpenWorkWakeReady reports whether the OPEN assigned bead at index i of
+// the assigned-work snapshot is named wake demand at the pass clock now: it
+// passed the store's readiness gate (readyAssigned) and is not held by a
+// strictly-future gc.budget_deferred_until stamp. The stamp test is
+// hookCandidateBudgetDeferred, the predicate the claim hook skips the row by,
+// so a budget-held assignment no longer wakes an on-demand named session whose
+// hook would drain past it. The bead stays in the snapshot (orphan release,
+// pool accounting and recovery still see the assignment); in_progress work
+// never reaches this check, so claimed ownership keeps its demand.
+func namedOpenWorkWakeReady(wb beads.Bead, i int, storeRefs []string, readyAssigned map[storeScopedBeadKey]bool, now time.Time) bool {
+	ref := ""
+	if i < len(storeRefs) {
+		ref = storeRefs[i]
+	}
+	if !readyAssigned[storeScopedBeadKey{StoreRef: ref, ID: wb.ID}] {
+		return false
+	}
+	return !hookCandidateBudgetDeferred(wb, now)
 }
 
 // demandTargets is what the demand pass's agent loop builds from config: the
