@@ -119,6 +119,7 @@ go_test(
         "sessionlog_claude_error_test.go",
         "sessionlog_pagination_test.go",
         "start_command_equiv_test.go",
+        "start_env_finalizer_test.go",
         "structured_tool_test.go",
         "structured_wire_test.go",
         "subagent_guard_adapter_test.go",
