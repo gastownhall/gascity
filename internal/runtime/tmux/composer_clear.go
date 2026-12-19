@@ -134,6 +134,10 @@ func readClaudeInput(lines []string) (claudeInput, bool) {
 // reverse-video run followed by anything else, or longer than one cell, is the
 // cursor on or after typed text, or highlighted text, and stays.
 //
+// Red text is dropped the same way, a single reverse-video cell directly
+// before it included: that cell is Claude's cursor repainted over the first
+// character of the stray text, and read alone it would be a one-letter draft.
+//
 // Basic red (SGR 31) is the color Bun, the runtime Claude Code ships on, writes
 // its own errors in, straight to the terminal: a response whose gzip body will
 // not decompress prints "Decompression error: ZlibError" at the cursor, which
@@ -159,10 +163,8 @@ func stripDimText(line string) string {
 	for i := 0; i < len(line); {
 		if line[i] != 0x1b {
 			switch {
-			case attrs.dim:
+			case attrs.dim || attrs.red:
 				settle(true)
-			case attrs.red:
-				settle(false)
 			case attrs.reverse:
 				cursor.WriteByte(line[i])
 			default:
@@ -209,13 +211,23 @@ type sgrAttrs struct {
 	red     bool // foreground SGR 31, cleared by 39 or any other foreground
 }
 
-// apply returns a after the SGR parameters params; an empty list resets.
+// apply returns a after the SGR parameters params; an empty list resets. A
+// part in the ITU colon form ("38:2::255:0:0", "4:3") carries its operands
+// inside it: it is classified by the number before its first colon, and its
+// sub-parameters are never read on their own. Only a colon-form foreground
+// (38:) changes the tracked attributes, clearing red.
 func (a sgrAttrs) apply(params string) sgrAttrs {
 	if params == "" {
 		return sgrAttrs{}
 	}
 	parts := strings.Split(params, ";")
 	for k := 0; k < len(parts); k++ {
+		if lead, _, colon := strings.Cut(parts[k], ":"); colon {
+			if lead == "38" {
+				a.red = false
+			}
+			continue
+		}
 		switch parts[k] {
 		case "", "0":
 			a = sgrAttrs{}
