@@ -227,15 +227,20 @@ func TestACPSeamForwardsLivenessObserver(t *testing.T) {
 // Kills: an over-long socket path, where nothing can be bound and the dial
 // fails with EINVAL, read as unknown. That left a dead long-named session
 // unrestarted and a stale socket entry keeping the listing partial for good.
-// The real dial is used; no listener is bound.
+// The hashed path moves to the short fallback directory when the provider
+// directory is this long, so the over-long path left to probe is the legacy
+// name-based one. The real dial is used; no listener is bound.
 func TestACPOverlongSocketPathIsAbsent(t *testing.T) {
 	dir := filepath.Join(shortTempDir(t), strings.Repeat("d", 110))
 	p := NewProviderWithDir(dir, Config{})
+	t.Cleanup(func() { _ = os.RemoveAll(p.fallbackDir()) })
 	const name = "worker"
-	if len(p.sockPath(name)) < len(syscall.RawSockaddrUnix{}.Path) {
-		t.Fatalf("socket path %q is not over-long", p.sockPath(name))
+	if len(p.legacySockPath(name)) < len(syscall.RawSockaddrUnix{}.Path) {
+		t.Fatalf("legacy socket path %q is not over-long", p.legacySockPath(name))
 	}
-	addSocketEntry(t, p, name)
+	if err := os.WriteFile(p.legacySockPath(name), nil, 0o600); err != nil {
+		t.Fatalf("WriteFile legacy socket entry: %v", err)
+	}
 
 	if got, err := p.ObserveLivenessWithError(name, nil); err != nil || got.Running {
 		t.Errorf("ObserveLivenessWithError = %+v, %v; want absent, nil", got, err)
