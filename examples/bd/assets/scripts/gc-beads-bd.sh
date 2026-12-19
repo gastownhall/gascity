@@ -1936,6 +1936,28 @@ find_port_holder() {
     run_lsof -nP -t -iTCP:"$DOLT_PORT" -sTCP:LISTEN 2>/dev/null | head -1
 }
 
+# ps_args_utf8 prints the command line ps reports for a PID, read under a
+# UTF-8 locale. ps renders a non-ASCII byte by the locale's character set:
+# under C or an unset LANG, macOS prints "é" as "M-CM-)" and procps as "?",
+# so the output no longer matches a path as written. The first UTF-8 locale
+# the host lists is used; with none, ps runs under the caller's locale.
+ps_args_utf8() {
+    local loc utf8_loc=""
+    for loc in $(locale -a 2>/dev/null); do
+        case "$loc" in
+            C.UTF-8|C.utf8|en_US.UTF-8|en_US.utf8)
+                utf8_loc="$loc"
+                break
+                ;;
+        esac
+    done
+    if [ -n "$utf8_loc" ]; then
+        LC_ALL="$utf8_loc" ps -p "$1" -o args= 2>/dev/null
+    else
+        ps -p "$1" -o args= 2>/dev/null
+    fi
+}
+
 # verify_our_server checks if a PID belongs to our server (matching data-dir).
 # Returns 0 if ours, 1 if imposter or unknown.
 verify_our_server() {
@@ -1951,7 +1973,7 @@ verify_our_server() {
 
     # Layer 2: Process args from ps — check --config or --data-dir.
     local proc_args
-    proc_args=$(ps -p "$pid" -o args= 2>/dev/null) || return 1
+    proc_args=$(ps_args_utf8 "$pid") || return 1
     case "$proc_args" in
         *"--config $CONFIG_FILE"*|*"--config=$CONFIG_FILE"*)
             return 0
