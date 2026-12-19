@@ -13,6 +13,22 @@ export interface CallInfo {
   chars: number;
 }
 
+/**
+ * The spoken text first, then the structured content serialized as text. The
+ * MCP spec says a tool that returns structured content SHOULD also return it as
+ * text, for clients that read only `content`: without it, a text-only client
+ * never sees the ids, offsets, cursors or lists the spoken text refers to.
+ */
+export function toContent(r: {
+  text: string;
+  structured: Record<string, unknown>;
+}): { type: "text"; text: string }[] {
+  const structured = Object.keys(r.structured ?? {}).length
+    ? [{ type: "text" as const, text: JSON.stringify(r.structured) }]
+    : [];
+  return [{ type: "text", text: r.text }, ...structured];
+}
+
 /** A server exposing every tool to one caller. */
 export function createMcpServer(
   deps: Deps,
@@ -38,7 +54,7 @@ export function createMcpServer(
           const r = await t.handler(args ?? {});
           onCall?.({ tool: t.name, args, ok: true, ms: Date.now() - t0, chars: r.text.length });
           return {
-            content: [{ type: "text" as const, text: r.text }],
+            content: toContent(r),
             structuredContent: r.structured,
           };
         } catch (e) {

@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { describe, expect, it } from "vitest";
-import { createMcpServer, type CallInfo } from "../src/server.js";
+import { createMcpServer, toContent, type CallInfo } from "../src/server.js";
 import * as F from "./fixtures.js";
 import { fakeDeps } from "./fixtures.js";
 
@@ -38,11 +38,27 @@ describe("MCP server", () => {
       });
     }
     const r = await client.callTool({ name: "city_status", arguments: {} });
-    expect(r.content).toEqual([{ type: "text", text: expect.stringMatching(/23 of 40 agents/) }]);
+    expect(r.content).toEqual([
+      { type: "text", text: expect.stringMatching(/23 of 40 agents/) },
+      { type: "text", text: JSON.stringify(r.structuredContent) },
+    ]);
     expect(r.structuredContent).toMatchObject({ name: "demo-city" });
     expect(seen).toMatchObject([{ tool: "city_status", ok: true }]);
     expect(calls.every((c) => c.method === "GET")).toBe(true);
     await client.close();
+  });
+
+  it("a text-only client can read the structured content: it follows the spoken text as JSON", async () => {
+    const { client } = await connect({ "/status": F.status, "/usage": F.usage });
+    const r = await client.callTool({ name: "city_status", arguments: {} });
+    const texts = (r.content as { type: string; text: string }[]).map((c) => c.text);
+    expect(texts).toHaveLength(2);
+    expect(JSON.parse(texts[1])).toEqual(r.structuredContent);
+    await client.close();
+  });
+
+  it("toContent adds no second block when there is no structured content", () => {
+    expect(toContent({ text: "hi", structured: {} })).toEqual([{ type: "text", text: "hi" }]);
   });
 
   it("validates arguments against the tool schema before the handler runs", async () => {
@@ -110,6 +126,7 @@ describe("stdio entry point (dist/main.js)", () => {
       const r = await client.callTool({ name: "city_status", arguments: {} });
       expect(r.content).toEqual([
         { type: "text", text: expect.stringMatching(/^demo-city: 23 of 40 agents running/) },
+        { type: "text", text: JSON.stringify(r.structuredContent) },
       ]);
     } finally {
       await client.close();
