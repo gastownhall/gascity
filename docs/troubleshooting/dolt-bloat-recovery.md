@@ -470,9 +470,9 @@ squash with a generational GC only, which reclaims little or no disk space.
    step 4. How depends on who runs it:
 
    - **That city's Gas City–managed server**: `gc stop` stopped it, and
-     `gc bd` does not start it. Run `gc dolt restart` in that city;
-     `gc dolt start` cannot find a stopped server's port. Do not run
-     `gc start` before step 6: it also restarts the city's agents and orders.
+     `gc bd` does not start it. Run `gc dolt restart` in that city. Do not
+     run `gc start` before step 6: it also restarts the city's agents and
+     orders.
    - **That city's bd-owned proxied store**: start nothing. bd starts the
      proxy and its Dolt server on the first `gc bd` command in step 4. Do not
      run `gc dolt start`, which only prints the proxied no-op line, or
