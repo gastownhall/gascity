@@ -15,6 +15,12 @@ This package runs on your machine over **stdio**: the client starts
 listener and no authentication, because whoever can start the process can
 already reach the loopback API it reads.
 
+It speaks both MCP protocol revisions a client may open with: 2025-11-25
+(`initialize`) and 2026-07-28 (`server/discover`), with the same tools and
+answers in both. Every result carries a short spoken text and, when the tool
+has any, its structured content, both as `structuredContent` and as a second
+text block of JSON for clients that read only `content`.
+
 ## Run it
 
 Requires Node.js 22 or newer and a running city (`gc start`).

@@ -4,6 +4,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { describe, expect, it } from "vitest";
 import { createMcpServer, toContent, type CallInfo } from "../src/server.js";
 import * as F from "./fixtures.js";
@@ -67,6 +68,41 @@ describe("MCP server", () => {
     expect(r.isError).toBe(true);
     expect(calls).toHaveLength(0);
     await client.close();
+  });
+});
+
+describe("both MCP handshakes", () => {
+  // 2025-11-25 clients open with `initialize`; 2026-07-28 clients use `server/discover`
+  // with a per-request `_meta` envelope. Both must see the same tools and answers.
+  async function connectAs(mode: "legacy" | { pin: string }) {
+    const f = fakeDeps({ "/status": F.status, "/usage": F.usage });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    // The same entry main.ts uses, over an in-memory transport instead of the process's stdio.
+    serveStdio(() => createMcpServer(f.deps), { transport: serverSide });
+    const client = new Client(
+      { name: "test", version: "0" },
+      typeof mode === "string" ? {} : { versionNegotiation: { mode } },
+    );
+    await client.connect(clientSide);
+    return client;
+  }
+
+  it("negotiates 2025-11-25 and 2026-07-28, with the same tools and answers", async () => {
+    const legacy = await connectAs("legacy");
+    const modern = await connectAs({ pin: "2026-07-28" });
+    try {
+      expect(legacy.getNegotiatedProtocolVersion()).toBe("2025-11-25");
+      expect(modern.getNegotiatedProtocolVersion()).toBe("2026-07-28");
+      expect((await modern.listTools()).tools).toEqual((await legacy.listTools()).tools);
+      const [a, b] = await Promise.all(
+        [legacy, modern].map((c) => c.callTool({ name: "city_status", arguments: {} })),
+      );
+      expect(b.content).toEqual(a.content);
+      expect(b.structuredContent).toEqual(a.structuredContent);
+    } finally {
+      await legacy.close();
+      await modern.close();
+    }
   });
 });
 
