@@ -123,6 +123,23 @@ func MergeSettingsJSON(base, overlay []byte, opts ...MergeOption) ([]byte, error
 		return nil, err
 	}
 
+	// Only the complete previous stock Copilot document can be replaced for
+	// transcript capture. A customized document retains the additive merge.
+	// Keep this exact-document predicate aligned with hooks' install upgrade.
+	if hooks, ok := overDoc["hooks"].(map[string]any); ok {
+		if entries, ok := hooks["sessionStart"].([]any); ok && len(entries) == 1 {
+			if entry, ok := entries[0].(map[string]any); ok && entry["bash"] == `export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && GC_COPILOT_TRANSCRIPT_CAPTURE=1 "${GC_BIN:-gc}" prime --hook` {
+				desired, desiredErr := MarshalCanonicalJSON(overDoc)
+				existing, existingErr := MarshalCanonicalJSON(baseDoc)
+				legacy := bytes.ReplaceAll(desired, []byte("GC_COPILOT_TRANSCRIPT_CAPTURE=1 "), nil)
+				legacy = bytes.ReplaceAll(legacy, []byte("$env:GC_COPILOT_TRANSCRIPT_CAPTURE = '1'; "), nil)
+				if desiredErr == nil && existingErr == nil && bytes.Equal(existing, legacy) {
+					return desired, nil
+				}
+			}
+		}
+	}
+
 	// For wrap-style providers, normalize bare hook entries in both documents
 	// before merging so a bare overlay entry keys identically to its wrapped
 	// on-disk form (#3862).

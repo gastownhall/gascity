@@ -1,11 +1,13 @@
 package hooks
 
 import (
+	"bytes"
 	"encoding/json"
 	iofs "io/fs"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
+	"github.com/gastownhall/gascity/internal/overlay"
 )
 
 // TestOverlayProviderHookCommandsAppendPathAndUseGCBinVar expresses the
@@ -30,7 +32,7 @@ func TestOverlayProviderHookCommandsAppendPathAndUseGCBinVar(t *testing.T) {
 
 	copilotGot := extractCopilotOverlayCommands(t)
 	copilotWant := map[string]string{
-		"copilot sessionStart":                     `export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && "${GC_BIN:-gc}" prime --hook`,
+		"copilot sessionStart":                     `export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && GC_COPILOT_TRANSCRIPT_CAPTURE=1 "${GC_BIN:-gc}" prime --hook`,
 		"copilot preCompact":                       `export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && "${GC_BIN:-gc}" handoff --auto "context cycle"`,
 		"copilot userPromptSubmitted[nudge drain]": `export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && "${GC_BIN:-gc}" hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject`,
 		"copilot userPromptSubmitted[mail check]":  `export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && "${GC_BIN:-gc}" hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject`,
@@ -167,5 +169,93 @@ func extractAntigravityOverlayCommands(t *testing.T) map[string]string {
 		"antigravity gascity-prime":       get("gascity-prime"),
 		"antigravity gascity-nudge-drain": get("gascity-nudge-drain"),
 		"antigravity gascity-mail-check":  get("gascity-mail-check"),
+	}
+}
+
+func TestCopilotCaptureUpgradeOnlyExactStockDocument(t *testing.T) {
+	desired := overlay.AdaptSettingsForPlatform(".github/hooks/gascity.json", readOverlayFile(t, "overlay/per-provider/copilot/.github/hooks/gascity.json"))
+	desired, err := overlay.CanonicalJSON(desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := bytes.ReplaceAll(desired, []byte("GC_COPILOT_TRANSCRIPT_CAPTURE=1 "), nil)
+	legacy = bytes.ReplaceAll(legacy, []byte("$env:GC_COPILOT_TRANSCRIPT_CAPTURE = '1'; "), nil)
+	upgrade := overlayManagedNeedsUpgrade("copilot", ".github/hooks/gascity.json", desired)
+	if upgrade == nil {
+		t.Fatal("missing Copilot upgrade predicate")
+	}
+	if !upgrade(legacy) {
+		t.Fatal("exact previous stock document not upgraded")
+	}
+	if upgrade(desired) {
+		t.Fatal("current document needs no upgrade")
+	}
+	type copilotHook struct {
+		Type       string `json:"type"`
+		Bash       string `json:"bash"`
+		Powershell string `json:"powershell,omitempty"`
+		TimeoutSec int    `json:"timeoutSec"`
+	}
+	type copilotDocument struct {
+		Version int                      `json:"version"`
+		Hooks   map[string][]copilotHook `json:"hooks"`
+	}
+	var customDocument, desiredDocument copilotDocument
+	if err := json.Unmarshal(legacy, &customDocument); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(desired, &desiredDocument); err != nil {
+		t.Fatal(err)
+	}
+	if len(customDocument.Hooks["sessionStart"]) != 1 || len(desiredDocument.Hooks["sessionStart"]) != 1 {
+		t.Fatal("expected one stock sessionStart hook")
+	}
+	customDocument.Hooks["sessionStart"][0].TimeoutSec = 60
+	customHook := customDocument.Hooks["sessionStart"][0]
+	desiredHook := desiredDocument.Hooks["sessionStart"][0]
+	if customHook.Bash == desiredHook.Bash {
+		t.Fatal("expected distinct legacy and capture-enabled sessionStart commands")
+	}
+	custom, err := json.Marshal(customDocument)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if upgrade(custom) {
+		t.Fatal("custom hook document would be overwritten")
+	}
+	merged, err := overlay.MergeSettingsJSON(legacy, desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(merged, desired) {
+		t.Fatalf("stock merge did not replace legacy hooks in place: %s", merged)
+	}
+	again, err := overlay.MergeSettingsJSON(merged, desired)
+	if err != nil || !bytes.Equal(again, desired) {
+		t.Fatalf("stock merge not idempotent: %v", err)
+	}
+	merged, err = overlay.MergeSettingsJSON(custom, desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mergedDocument copilotDocument
+	if err := json.Unmarshal(merged, &mergedDocument); err != nil {
+		t.Fatal(err)
+	}
+	entries := mergedDocument.Hooks["sessionStart"]
+	if len(entries) != 2 {
+		t.Fatalf("expected custom and capture-enabled sessionStart hooks, got %v", entries)
+	}
+	var foundCustom, foundDesired bool
+	for _, entry := range entries {
+		foundCustom = foundCustom || entry == customHook
+		foundDesired = foundDesired || entry == desiredHook
+	}
+	if !foundCustom || !foundDesired {
+		t.Fatalf("merge must preserve the custom hook and the exact capture-enabled command: %v", entries)
+	}
+	again, err = overlay.MergeSettingsJSON(merged, desired)
+	if err != nil || !bytes.Equal(again, merged) {
+		t.Fatalf("custom merge not idempotent: %v", err)
 	}
 }

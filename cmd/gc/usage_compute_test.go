@@ -1819,6 +1819,7 @@ func TestEmitDueComputeFactsSettlesClosedIntervalAfterTheRowStartsAgain(t *testi
 			for _, key := range []string{
 				session.MetadataKeyUsageClosePending, session.MetadataKeyUsageClosedAt,
 				session.MetadataKeyUsageClosedAwakeStartedAt, session.MetadataKeyUsageClosedSessionKey,
+				session.MetadataKeyUsageClosedCopilotTranscript,
 			} {
 				if v := got.Metadata[key]; v != "" {
 					t.Fatalf("%s = %q after settling, want cleared", key, v)
@@ -1946,5 +1947,47 @@ func TestEmitDueComputeFactsSettlesClosedClaudeIntervalByKey(t *testing.T) {
 				t.Fatalf("usage_close_pending = %q, want settled=%t", pending, c.settled)
 			}
 		})
+	}
+}
+
+// A live-sweep memo caches a transcript path, so its conversation key must
+// change with the conversation: the provider key where a row has one, a Copilot
+// row's per-incarnation identity where it has not.
+func TestUsageConversationKey(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		meta map[string]string
+		want string
+	}{
+		{"provider key", map[string]string{"session_key": " key-1 "}, "key-1"},
+		{"provider key wins", map[string]string{"session_key": "key-1", session.MetadataKeyCopilotTranscript: "2:conv-a"}, "key-1"},
+		{"copilot identity", map[string]string{"generation": "2", session.MetadataKeyCopilotTranscript: "2:conv-a"}, "2:conv-a"},
+		{"later copilot incarnation", map[string]string{"generation": "3", session.MetadataKeyCopilotTranscript: "3:conv-b"}, "3:conv-b"},
+		{"stale copilot generation", map[string]string{"generation": "3", session.MetadataKeyCopilotTranscript: "2:conv-a"}, ""},
+		{"missing copilot generation", map[string]string{session.MetadataKeyCopilotTranscript: "2:conv-a"}, ""},
+		{"same conversation new generation", map[string]string{"generation": "3", session.MetadataKeyCopilotTranscript: "3:conv-a"}, "3:conv-a"},
+		{"neither", map[string]string{}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := usageConversationKey(tc.meta); got != tc.want {
+				t.Fatalf("usageConversationKey = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Advancing a generation before replacing its transcript must evict a cached
+// path even when the awake epoch and conversation ID otherwise stay the same.
+func TestUsageConversationKeyInvalidatesStaleMemo(t *testing.T) {
+	cr := &CityRuntime{}
+	meta := map[string]string{"generation": "2", session.MetadataKeyCopilotTranscript: "2:conv-a"}
+	cr.storeLiveSweepMemo("seat", liveSweepMemo{awakeStart: "awake", sessionKey: usageConversationKey(meta), path: "stale.jsonl"})
+	meta["generation"] = "3"
+	if got := cr.liveSweepMemoFor("seat", "awake", usageConversationKey(meta)); got.path != "" {
+		t.Fatalf("stale generation reused memo path %q", got.path)
+	}
+	meta[session.MetadataKeyCopilotTranscript] = "3:conv-a"
+	if got := cr.liveSweepMemoFor("seat", "awake", usageConversationKey(meta)); got.path != "" {
+		t.Fatalf("new generation reused memo path %q", got.path)
 	}
 }
