@@ -348,6 +348,26 @@ func TestResolveInheritedInitiator(t *testing.T) {
 			wantNoStderr: true,
 		},
 		{
+			// A hand-off (`gc bd update <bead> --status=open
+			// --assignee=<other>`) leaves the bead's gc.session_id and the
+			// session's pointer as they were. The session's identities can miss
+			// the form its own claim carries (a pool seat's), so the assignee is
+			// not judged, and the handed-off claim still counts.
+			name: "a current claim handed on to another identity still inherits",
+			build: func(t *testing.T, work, _ beads.Store) string {
+				root := inheritRootWithInitiator(t, work, "dave")
+				c := inheritClaimFor(t, work, "rig/reviewer", beadmeta.RootBeadIDMetadataKey, root.ID,
+					map[string]string{beadmeta.SessionIDMetadataKey: session})
+				open := "open"
+				if err := work.Update(c.ID, beads.UpdateOpts{Status: &open}); err != nil {
+					t.Fatalf("Update(%s): %v", c.ID, err)
+				}
+				return c.ID
+			},
+			want:         "dave",
+			wantNoStderr: true,
+		},
+		{
 			name: "claims assigned to the session name and alias count",
 			build: func(t *testing.T, work, _ beads.Store) string {
 				root := inheritRootWithInitiator(t, work, "erin")
