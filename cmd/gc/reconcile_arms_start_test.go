@@ -18,10 +18,13 @@ import (
 // Wake or whose runtime is not gone or dead, and a start under unknown
 // liveness (GUAR-053): each gate holds in legacy's order, a timed one asks
 // for a pass at its end, and a passing row gets one bringUp at its endpoint,
-// ranked by its last wake.
+// ranked by its last wake. An explicit wake recorded since the episode's last
+// failure releases the episode's hold; one its failure followed, or one with
+// no time, does not.
 func TestDecideRowStartGates(t *testing.T) {
 	woke := gatherNow.Add(-time.Hour).Format(time.RFC3339)
 	soon := gatherNow.Add(time.Minute)
+	failed := gatherNow.Add(-2 * time.Minute)
 	for _, tc := range []struct {
 		name     string
 		liveness rowLiveness
@@ -29,6 +32,7 @@ func TestDecideRowStartGates(t *testing.T) {
 		meta     []string
 		episode  time.Time // the startup-health episode's quarantine end
 		backoff  time.Time // the startup-health episode's retry backoff end
+		failed   time.Time // the startup-health episode's last failure
 		health   map[string]bool
 		want     string
 		wantKind string
@@ -44,6 +48,9 @@ func TestDecideRowStartGates(t *testing.T) {
 		{name: "a pending backoff-only episode holds the start", liveness: livenessGone, desired: desireWake, backoff: soon, want: decideStartEpisode, next: soon},
 		{name: "an expired backoff-only episode starts", liveness: livenessGone, desired: desireWake, backoff: gatherNow.Add(-time.Second), want: decideStart, wantKind: intentStart},
 		{name: "a backoff later than the episode quarantine holds to the backoff", liveness: livenessGone, desired: desireWake, episode: soon, backoff: soon.Add(time.Hour), want: decideStartEpisode, next: soon.Add(time.Hour)},
+		{name: "an explicit wake since the episode's last failure releases its hold", liveness: livenessGone, desired: desireWake, meta: []string{"wake_request", "explicit", "wake_requested_at", failed.Add(time.Second).Format(time.RFC3339)}, episode: soon, backoff: soon.Add(time.Hour), failed: failed, want: decideStart, wantKind: intentStart},
+		{name: "an explicit wake the episode's last failure followed holds", liveness: livenessGone, desired: desireWake, meta: []string{"wake_request", "explicit", "wake_requested_at", failed.Format(time.RFC3339)}, backoff: soon, failed: failed, want: decideStartEpisode, next: soon},
+		{name: "an explicit wake with no time holds", liveness: livenessGone, desired: desireWake, meta: []string{"wake_request", "explicit"}, backoff: soon, failed: failed, want: decideStartEpisode, next: soon},
 		{name: "SESS-610 a red provider", liveness: livenessGone, desired: desireWake, health: map[string]bool{"claude": false}, want: decideStartProviderRed},
 		{name: "GUAR-034 unknown health fails open", liveness: livenessGone, desired: desireWake, health: map[string]bool{}, want: decideStart, wantKind: intentStart},
 		{name: "a green provider starts", liveness: livenessGone, desired: desireWake, health: map[string]bool{"claude": true}, want: decideStart, wantKind: intentStart},
@@ -60,7 +67,7 @@ func TestDecideRowStartGates(t *testing.T) {
 			e.Endpoint = "provider:claude"
 			info := c.w.Census.Rows[c.k].Info
 			if !tc.episode.IsZero() || !tc.backoff.IsZero() {
-				c.w.Episodes = map[string]session.StartupHealthEpisode{startupHealthEpisodeKey(info, "s-heal"): {QuarantinedUntil: tc.episode, BackoffUntil: tc.backoff}}
+				c.w.Episodes = map[string]session.StartupHealthEpisode{startupHealthEpisodeKey(info, "s-heal"): {QuarantinedUntil: tc.episode, BackoffUntil: tc.backoff, LastFailureAt: tc.failed}}
 			}
 			if tc.health != nil {
 				c.w.ProviderHealth = &providerHealthSnapshot{present: true, entries: tc.health}

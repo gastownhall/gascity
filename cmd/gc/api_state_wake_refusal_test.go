@@ -26,7 +26,10 @@ import (
 // keep-awake work, so the latch still refuses. Kills each arm, a false refusal
 // for a session the controller starts, and a will_start claimed for a seat
 // waiting on demand. An open respawn circuit refuses only under legacy, the
-// one reconciler that reads it: under v2 it is stale state.
+// one reconciler that reads it: under v2 it is stale state. A startup-health
+// episode refuses until its hold, its quarantine or its retry backoff alone,
+// ends, unless the recorded wake came after its last failure: both
+// reconcilers' start gates let that wake's launch through (startupHoldUntil).
 func TestWakeStartRefusal(t *testing.T) {
 	now := time.Now().UTC()
 	earlier, later := now.Add(-time.Hour).Format(time.RFC3339), now.Format(time.RFC3339)
@@ -34,7 +37,7 @@ func TestWakeStartRefusal(t *testing.T) {
 		agent     config.Agent
 		rigs      []config.Rig
 		info      sessionpkg.Info
-		episode   bool
+		episode   *sessionpkg.StartupHealthEpisode // the session's startup-health episode, saved under its name
 		work      bool
 		heldWork  string // status of assigned work parked on hold:external; "" for none
 		v2        bool   // the controller latched v2
@@ -79,7 +82,21 @@ func TestWakeStartRefusal(t *testing.T) {
 		"suspended agent": {agent: config.Agent{Name: "worker", Suspended: true}, info: sessionpkg.Info{Template: "worker"}, want: "is suspended"},
 		"startup quarantine": {
 			agent: config.Agent{Name: "worker"}, info: sessionpkg.Info{Template: "worker", SessionNameMetadata: "worker"},
-			episode: true, want: "startup-health quarantine",
+			episode: &sessionpkg.StartupHealthEpisode{QuarantinedUntil: now.Add(time.Hour)}, want: "startup-health quarantine",
+		},
+		"startup retry backoff": {
+			agent: config.Agent{Name: "worker"}, info: sessionpkg.Info{Template: "worker", SessionNameMetadata: "worker"},
+			episode: &sessionpkg.StartupHealthEpisode{BackoffUntil: now.Add(time.Hour), LastFailureAt: now.Add(-time.Hour)}, want: "startup-health retry backoff",
+		},
+		"startup hold the recorded wake releases": {
+			agent:   config.Agent{Name: "worker"},
+			info:    sessionpkg.Info{Template: "worker", SessionNameMetadata: "worker", WakeRequest: "explicit", WakeRequestedAt: later},
+			episode: &sessionpkg.StartupHealthEpisode{QuarantinedUntil: now.Add(time.Hour), BackoffUntil: now.Add(time.Hour), LastFailureAt: now.Add(-time.Hour)},
+		},
+		"startup hold a failure since the recorded wake keeps": {
+			agent:   config.Agent{Name: "worker"},
+			info:    sessionpkg.Info{Template: "worker", SessionNameMetadata: "worker", WakeRequest: "explicit", WakeRequestedAt: earlier},
+			episode: &sessionpkg.StartupHealthEpisode{QuarantinedUntil: now.Add(time.Hour), LastFailureAt: now}, want: "startup-health quarantine",
 		},
 		"abandoned create":      {agent: config.Agent{Name: "worker"}, info: sessionpkg.Info{Template: "worker", MetadataState: "creating"}, want: "create never completed"},
 		"non-interactive latch": {agent: config.Agent{Name: "worker", SleepAfterIdle: "1m", Attach: boolPtr(false)}, info: sessionpkg.Info{Template: "worker", SessionNameMetadata: "worker", SleepReason: "idle"}},
@@ -131,10 +148,10 @@ func TestWakeStartRefusal(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if tc.episode {
-				if err := sessionpkg.NewStore(beads.SessionStore{Store: store}).SaveStartupHealthEpisode(sessionpkg.StartupHealthEpisode{
-					SessionName: "worker", QuarantinedUntil: time.Now().Add(time.Hour),
-				}); err != nil {
+			if tc.episode != nil {
+				ep := *tc.episode
+				ep.SessionName = "worker"
+				if err := sessionpkg.NewStore(beads.SessionStore{Store: store}).SaveStartupHealthEpisode(ep); err != nil {
 					t.Fatal(err)
 				}
 			}
