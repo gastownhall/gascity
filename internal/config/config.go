@@ -2679,6 +2679,14 @@ type OrdersConfig struct {
 	// and at cold start, before any tracking bead exists, neither gate holds
 	// a simultaneously-due set back.
 	MaxDispatchesPerTick *int `toml:"max_dispatches_per_tick,omitempty"`
+	// StrictPoolRouteVisibility makes the controller fail a pool order whose
+	// formula root is a molecule container (not Ready-visible work) when the
+	// target pool scales from zero (min_active_sessions = 0). Such a pool
+	// never wakes for the wisp, so instead of logging a warning and leaving
+	// the work stranded, the dispatch records order.failed and marks the
+	// tracking bead wisp-failed. Pools with a session floor keep the warning
+	// only. Default false: the warning is logged and dispatch continues.
+	StrictPoolRouteVisibility bool `toml:"strict_pool_route_visibility,omitempty"`
 	// Overrides apply per-order field overrides after scanning.
 	// Each override targets an order by name and optionally by rig.
 	Overrides []OrderOverride `toml:"overrides,omitempty"`
