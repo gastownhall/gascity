@@ -193,6 +193,9 @@ func (ce ConditionEnv) Environ() []string {
 		"BEADS_HTTP_TOKEN",
 		"BEADS_HTTP_TOKEN_COMMAND",
 		"BEADS_HTTP_CA_FILE",
+		// gc's http token reuse kill switch: a gc the gate runs must honor
+		// it too. Its name carries TOKEN, so nothing else carries it.
+		"GC_BEADS_HTTP_TOKEN_REUSE",
 	} {
 		if value := os.Getenv(key); value != "" {
 			env = append(env, key+"="+value)

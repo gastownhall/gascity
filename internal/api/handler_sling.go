@@ -490,8 +490,21 @@ func (s *Server) slingRunner() sling.SlingRunner {
 
 // mergeEnvForSling merges extra env vars into the current process env.
 func mergeEnvForSling(extra map[string]string) []string {
-	return execenv.MergeMap(os.Environ(), extra)
+	out := execenv.MergeMap(os.Environ(), extra)
+	// gc's http token reuse kill switch is not a secret, but its name
+	// carries TOKEN, so MergeMap strips it; a gc the sling command runs must
+	// still honor it. An explicit value in extra wins.
+	if _, explicit := extra[httpTokenReuseSwitchEnv]; !explicit {
+		if value := os.Getenv(httpTokenReuseSwitchEnv); value != "" {
+			out = append(out, httpTokenReuseSwitchEnv+"="+value)
+		}
+	}
+	return out
 }
+
+// httpTokenReuseSwitchEnv is gc's http token reuse kill switch
+// (cmd/gc/bd_http_token_reuse.go).
+const httpTokenReuseSwitchEnv = "GC_BEADS_HTTP_TOKEN_REUSE"
 
 // apiAgentResolver implements sling.AgentResolver for the API context.
 // Mirrors the CLI's rig-context behavior for bare agent names while still

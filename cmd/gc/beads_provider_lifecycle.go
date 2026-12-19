@@ -664,7 +664,8 @@ func registerProviderOwnedScopeCustomTypes(cityPath, dir string) {
 		log.Printf("gc: custom bead types not registered for %s: %v%s", dir, err, hint)
 		return
 	}
-	run := beads.ExecCommandRunnerWithEnv(env)
+	// Its three or four bd calls share one http token (bd_http_token_reuse.go).
+	run := withHTTPTokenReuse(context.Background(), env, beads.ExecCommandRunnerWithEnv)
 
 	out, err := run(dir, "bd", "config", "get", "--json", "types.custom")
 	if err != nil {

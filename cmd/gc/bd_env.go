@@ -794,9 +794,9 @@ func beadsCommandRunnerForHostedCity(cityPath string, env map[string]string) (be
 		return nil, err
 	}
 	if selected {
-		return beadsExecCommandRunnerWithEnvWithoutAmbientBeads(env), nil
+		return withHTTPTokenReuse(context.Background(), env, beadsExecCommandRunnerWithEnvWithoutAmbientBeads), nil
 	}
-	return beadsExecCommandRunnerWithEnv(env), nil
+	return withHTTPTokenReuse(context.Background(), env, beadsExecCommandRunnerWithEnv), nil
 }
 
 // beadsCommandRunnerForHostedCityContext is beadsCommandRunnerForHostedCity
@@ -813,9 +813,13 @@ func beadsCommandRunnerForHostedCityContext(ctx context.Context, cityPath string
 		return nil, err
 	}
 	if selected {
-		return beadsExecCommandRunnerWithEnvContextWithoutAmbientBeads(ctx, env), nil
+		return withHTTPTokenReuse(ctx, env, func(env map[string]string) beads.CommandRunner {
+			return beadsExecCommandRunnerWithEnvContextWithoutAmbientBeads(ctx, env)
+		}), nil
 	}
-	return beadsExecCommandRunnerWithEnvContext(ctx, env), nil
+	return withHTTPTokenReuse(ctx, env, func(env map[string]string) beads.CommandRunner {
+		return beadsExecCommandRunnerWithEnvContext(ctx, env)
+	}), nil
 }
 
 // withholdAmbientHostedBeadsEnv pins every ambient BEADS_* key absent from an
@@ -2654,7 +2658,10 @@ func projectGitHubTokenExecEnv(env map[string]string) {
 // key. Without this, FilterInherited drops the credential command (and the
 // STS token URL) and gc-spawned bd cannot reach a hosted beads-gateway.
 func preserveHostedBeadsCredentialEnv(out, environ []string, overrides map[string]string) []string {
-	for _, key := range hostedBeadsCredentialPassthroughKeys {
+	// The http token reuse kill switch is not a credential, but its name
+	// carries a TOKEN marker, so it rides the same explicit passthrough: a gc
+	// process an exec order or hook starts must see it too.
+	for _, key := range append(append([]string(nil), hostedBeadsCredentialPassthroughKeys...), httpTokenReuseSwitch) {
 		if _, ok := overrides[key]; ok {
 			continue
 		}
