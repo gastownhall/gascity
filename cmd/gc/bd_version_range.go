@@ -41,6 +41,12 @@ const (
 	bdVersionGuardEnv = "GC_BD_VERSION_GUARD"
 
 	bdOutOfRangeInstallHint = "install a bd 1.3.x or 1.4.x release (brew install beads pins the current release), or upgrade Gas City"
+
+	// bdHTTPMinVersion is the floor for a city whose city or rig scope is an
+	// http scope (`bd connect`: .beads/metadata.json backend "http"): bd 1.3.x
+	// has no http backend. Every other city keeps bdSupportedMin.
+	bdHTTPMinVersion  = "1.4.0"
+	bdHTTPInstallHint = "install a bd 1.4.x release (brew install beads pins the current release)"
 )
 
 // bdVersionVerdict classifies one `bd version` line against the supported
@@ -108,6 +114,45 @@ func bdReleaseCore(canonical string) string {
 // newer).
 func bdNeedsDolt26(v bdVersionVerdict) bool {
 	return v.Parsed && semver.Compare(bdReleaseCore(semver.Canonical("v"+v.Version)), "v1.4.0") >= 0
+}
+
+// bdBelowHTTPFloor reports whether a parsed bd is older than bdHTTPMinVersion.
+// A prerelease counts as its release.
+func bdBelowHTTPFloor(v bdVersionVerdict) bool {
+	return v.Parsed && semver.Compare(bdReleaseCore(semver.Canonical("v"+v.Version)), "v"+bdHTTPMinVersion) < 0
+}
+
+// bdRefusedForHTTPScope reports whether an in-range bd is still too old for
+// cityPath because one of its scopes is an http scope. The scopes are read
+// only for a bd below bdHTTPMinVersion.
+func bdRefusedForHTTPScope(v bdVersionVerdict, cityPath string) bool {
+	return v.Supported() && bdBelowHTTPFloor(v) && cityUsesHTTPScope(cityPath)
+}
+
+// bdHTTPFloorMessage explains a bd too old for an http scope; pinnedAt is
+// bdPinnedAt's suffix for a warning, or empty.
+func bdHTTPFloorMessage(v bdVersionVerdict, pinnedAt string) string {
+	return fmt.Sprintf("bd v%s%s is not supported: this gc supports bd >= %s on an http (bd connect) scope", v.Version, pinnedAt, bdHTTPMinVersion)
+}
+
+// bdHTTPFloorFixHint is the remedy for a bd too old for an http scope.
+func bdHTTPFloorFixHint(binary string) string {
+	if !filepath.IsAbs(binary) {
+		return bdHTTPInstallHint
+	}
+	return bdPinnedFix(binary, "a bd 1.4.x release")
+}
+
+// bdHTTPFloorRefusal is the one-line refusal of a bd too old for an http
+// scope. It carries bdOutOfRangeMarker, so the supervisor classifies it as a
+// range refusal.
+func bdHTTPFloorRefusal(v bdVersionVerdict, binary string) string {
+	return bdHTTPFloorMessage(v, "") + "; " + bdHTTPFloorFixHint(binary)
+}
+
+// bdHTTPFloorWarning is the GC_BD_VERSION_GUARD=warn form of the refusal.
+func bdHTTPFloorWarning(v bdVersionVerdict, binary string) string {
+	return fmt.Sprintf("%s; continuing because %s", bdHTTPFloorMessage(v, bdPinnedAt(binary)), bdVersionGuardOverrideText())
 }
 
 // bdSupportedRangeText is the human statement of the supported range.
@@ -464,7 +509,16 @@ func newBDVersionRangeDoctorCheck(cityPath string) doctor.Check {
 		if err != nil {
 			return doctor.BDVersionRangeReport{}, err
 		}
-		return bdVersionRangeDoctorReport(v, binary), nil
+		rep := bdVersionRangeDoctorReport(v, binary)
+		if bdRefusedForHTTPScope(v, cityPath) {
+			rep.Supported = false
+			rep.Message = bdHTTPFloorMessage(v, "")
+			rep.FixHint = bdHTTPFloorFixHint(binary)
+			if bdVersionGuardWarnOnly() {
+				rep.GuardOverride = bdVersionGuardOverrideText()
+			}
+		}
+		return rep, nil
 	})
 }
 
@@ -503,6 +557,13 @@ func supervisorCheckBDRange(cityPath, cityName string, stderr io.Writer) error {
 			fmt.Fprintf(stderr, "gc supervisor: city '%s': warning: %s\n", cityName, bdVersionUnreadableMessage(err)) //nolint:errcheck // best-effort stderr
 		}
 		return nil
+	}
+	if bdRefusedForHTTPScope(v, cityPath) {
+		if bdVersionGuardWarnOnly() {
+			fmt.Fprintf(stderr, "gc supervisor: city '%s': warning: %s\n", cityName, bdHTTPFloorWarning(v, binary)) //nolint:errcheck // best-effort stderr
+			return nil
+		}
+		return errors.New(bdHTTPFloorRefusal(v, binary))
 	}
 	if !v.Parsed || v.Supported() {
 		return nil

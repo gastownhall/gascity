@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `gc init`, `gc start`, the supervisor and `gc doctor` refuse a bd older
+  than 1.4.0 when the city or one of its rigs is an http scope (attached
+  with `bd connect`), with one line naming bd 1.4.0 and how to install it.
+  bd 1.3.x has no http backend. A Dolt or local city is unchanged: it still
+  accepts bd >= 1.3.0 and < 1.5.0. `GC_BD_VERSION_GUARD=warn` downgrades the
+  refusal to a warning, as it does for the supported range (#10101).
+
 ## [1.5.3] - 2026-12-16
 
 Gas City 1.5.3 is a hotfix release on the 1.5.2 line. It fixes the five

@@ -159,3 +159,14 @@ func cityHasHTTPScope(cityPath string, rigs []config.Rig) bool {
 	}
 	return false
 }
+
+// cityUsesHTTPScope reports whether cityPath's city scope, or one of the rigs
+// its root city.toml declares, is an http scope. A city.toml that cannot be
+// read leaves the city scope alone to judge.
+func cityUsesHTTPScope(cityPath string) bool {
+	var rigs []config.Rig
+	if cfg, ok := initConfigForBdTooling(cityPath); ok {
+		rigs = cfg.Rigs
+	}
+	return cityHasHTTPScope(cityPath, rigs)
+}
