@@ -109,9 +109,9 @@ func TestBuiltinClaudeCommandString(t *testing.T) {
 	if cs != "claude" {
 		t.Errorf("CommandString() = %q, want %q", cs, "claude")
 	}
-	// Default args should produce the permission flag and effort flag.
+	// Default args should produce the permission flag; effort has no default.
 	defaultArgs := rp.ResolveDefaultArgs()
-	wantArgs := []string{"--dangerously-skip-permissions", "--effort", "max"}
+	wantArgs := []string{"--dangerously-skip-permissions"}
 	if len(defaultArgs) != len(wantArgs) {
 		t.Errorf("ResolveDefaultArgs() = %v, want %v", defaultArgs, wantArgs)
 	} else {
@@ -970,7 +970,7 @@ func TestProviderSessionCreateTransportBuiltinGolden(t *testing.T) {
 		"antigravity": {"", "agy --dangerously-skip-permissions"},
 		"auggie":      {"", "auggie --allow-indexing"},
 		"cerebras":    {"acp", "opencode acp --model cerebras/gpt-oss-120b"},
-		"claude":      {"", "claude --dangerously-skip-permissions --effort max"},
+		"claude":      {"", "claude --dangerously-skip-permissions"},
 		"codex":       {"", "codex --dangerously-bypass-approvals-and-sandbox"},
 		"copilot":     {"", "copilot --yolo --no-ask-user"},
 		"cursor":      {"", "cursor-agent -f --trust"},

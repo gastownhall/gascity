@@ -68,7 +68,7 @@ bearer-token gateways).
 provider        = "claude"
 option_defaults = { model = "sonnet", effort = "high" }
 # model:  opus · sonnet · haiku · opus-4-7 · fable-5
-# effort: low · medium · high · xhigh · max (builtin default: max)
+# effort: low · medium · high · xhigh · max (no builtin default; runs on your own Claude Code settings)
 ```
 
 ```toml

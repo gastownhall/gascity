@@ -619,9 +619,10 @@ func TestResolveDefaultArgs_ClaudeSchema(t *testing.T) {
 
 	args := rp.ResolveDefaultArgs()
 
-	// Claude effective defaults: permission_mode=unrestricted, effort=max (from OptionDefaults).
-	// Should produce --dangerously-skip-permissions --effort max.
-	wantArgs := []string{"--dangerously-skip-permissions", "--effort", "max"}
+	// Claude effective defaults: permission_mode=unrestricted only; effort has
+	// no default, so the user's own claude settings choose the tier.
+	// Should produce --dangerously-skip-permissions.
+	wantArgs := []string{"--dangerously-skip-permissions"}
 	if len(args) != len(wantArgs) {
 		t.Fatalf("got args=%v, want %v", args, wantArgs)
 	}
