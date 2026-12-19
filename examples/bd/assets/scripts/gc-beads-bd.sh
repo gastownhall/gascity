@@ -427,22 +427,36 @@ path_under_data_dir() {
     return 1
 }
 
-# dolt_client runs a dolt CLI command against the managed server without
-# putting a configured password on argv (world-readable /proc/<pid>/cmdline).
-# A non-empty password travels only in DOLT_CLI_PASSWORD, scoped to this one
-# dolt process. An empty password is also passed as an explicit empty
-# --password, which discloses nothing and masks a dolt `default` CLI profile
-# that stores a password. Mirrors cmd/gc/dolt_sql_health.go runManagedDoltSQLContext.
-# Do not call dolt_client with an assignment prefix: in POSIX sh an assignment
-# before a function call can persist in the calling shell.
-# Usage: dolt_client <host> <dolt args after --no-tls...>
+# dolt_client runs one dolt command, the arguments after $1, as a client of the
+# dolt server on $1:$DOLT_PORT logged in as $DOLT_USER, and returns dolt's exit
+# status, or 1 when it cannot create the private directory described below.
+# Every dolt SQL client call in this script goes through it.
+#
+# The password never goes in argv (world-readable /proc/<pid>/cmdline): it
+# travels only in a DOLT_CLI_PASSWORD set for this one call (owner-only
+# /proc/<pid>/environ), so the script's own DOLT_CLI_PASSWORD, which dolt
+# sql-server also reads, stays as inherited. dolt reads that variable only when
+# argv has no --password, and a `default` dolt CLI profile that stores a
+# password injects its own --password first. So an empty password is passed as
+# an explicit empty --password, which discloses nothing and masks the profile,
+# as cmd/gc/dolt_sql_health.go runManagedDoltSQLContext does. A configured
+# password runs dolt with DOLT_ROOT_PATH at a new private directory instead:
+# dolt keeps its CLI profiles in the global config under DOLT_ROOT_PATH, so no
+# profile applies there. DOLT_DISABLE_EVENT_FLUSH keeps dolt from forking a
+# detached `dolt send-metrics` that would still use the directory after it is
+# removed.
 dolt_client() {
-    _dc_host="$1"; shift
+    local host="$1" root status=0
+    shift
     if [ -z "${DOLT_PASSWORD:-}" ]; then
-        DOLT_CLI_PASSWORD="" dolt --host "$_dc_host" --port "$DOLT_PORT" --user "$DOLT_USER" --password "" --no-tls "$@"
-    else
-        DOLT_CLI_PASSWORD="$DOLT_PASSWORD" dolt --host "$_dc_host" --port "$DOLT_PORT" --user "$DOLT_USER" --no-tls "$@"
+        DOLT_CLI_PASSWORD="" dolt --host "$host" --port "$DOLT_PORT" --user "$DOLT_USER" --password "" --no-tls "$@"
+        return
     fi
+    root=$(mktemp -d "${TMPDIR:-/tmp}/gc-dolt-client.XXXXXX") || return 1
+    DOLT_ROOT_PATH="$root" DOLT_DISABLE_EVENT_FLUSH=1 DOLT_CLI_PASSWORD="$DOLT_PASSWORD" \
+        dolt --host "$host" --port "$DOLT_PORT" --user "$DOLT_USER" --no-tls "$@" || status=$?
+    rm -rf "$root"
+    return "$status"
 }
 
 # do_query_probe runs a read-only information_schema query against the dolt server.
