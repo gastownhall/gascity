@@ -2240,6 +2240,11 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/bootstrap/packs/core/reaper_deleted_count_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
 path = "internal/builtinpacks/filemode_windows_test.go"
 resource = "subprocess"
 calls = 1
