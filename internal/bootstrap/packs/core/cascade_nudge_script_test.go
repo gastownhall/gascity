@@ -617,6 +617,10 @@ func TestCascadeNudgeSkipsADependentStillBlocked(t *testing.T) {
 		"another work bead closed blocked with gc.outcome=pass": `[{"id":"ga-blk","status":"closed"},{"id":"ga-other","status":"closed","metadata":{"gc.work_outcome":"blocked","gc.outcome":"pass"}}]`,
 		"another formula step closed blocked that failed":       `[{"id":"ga-blk","status":"closed"},{"id":"ga-other","status":"closed","metadata":{"gc.work_outcome":"blocked","gc.step_ref":"mol.step","gc.outcome":"fail"}}]`,
 		"the closing blocker closed blocked":                    `[{"id":"ga-blk","status":"closed","metadata":{"gc.work_outcome":"blocked"}}]`,
+		// A scope body closed out of band, with no gc.outcome verdict yet,
+		// holds its dependents until its scope records one (#6223).
+		"the closing blocker a scope body closed without a verdict": `[{"id":"ga-blk","status":"closed","metadata":{"gc.kind":"scope","gc.scope_role":"body"}}]`,
+		"another blocker a scope body closed without a verdict":     `[{"id":"ga-blk","status":"closed"},{"id":"ga-other","status":"closed","metadata":{"gc.kind":"scope","gc.scope_role":"body","gc.outcome":" "}}]`,
 		// A row this read cannot judge proves nothing, but an open one
 		// beside it still holds the dependent.
 		"an open blocker beside an external one": `[{"id":"ga-blk","status":"closed"},{"id":"gb-ext","status":"","external":true},{"id":"ga-other","status":"open"}]`,
@@ -650,6 +654,7 @@ func TestCascadeNudgeNudgesOnTheLastBlockersClose(t *testing.T) {
 		// does not gate readiness (beads.ReadinessWorkOutcome).
 		"the other blocker a formula step closed blocked that passed":   `printf '%s\n' '[{"id":"ga-blk","status":"closed"},{"id":"ga-other","status":"closed","metadata":{"gc.work_outcome":"blocked","gc.step_ref":"mol.step","gc.outcome":"pass"}}]'`,
 		"the closing blocker a formula step closed blocked that passed": `printf '%s\n' '[{"id":"ga-blk","status":"closed","metadata":{"gc.work_outcome":"blocked","gc.step_ref":"mol.step","gc.outcome":"pass"}}]'`,
+		"the closing blocker a scope body closed with its verdict":      `printf '%s\n' '[{"id":"ga-blk","status":"closed","metadata":{"gc.kind":"scope","gc.scope_role":"body","gc.outcome":"fail"}}]'`,
 		"the closing blocker read before its close":                     `printf '%s\n' '[{"id":"ga-blk","status":"open"}]'`,
 		"no blocker listed": `printf '%s\n' '[]'`,
 		// A row this read cannot judge proves nothing: a blocker outside the

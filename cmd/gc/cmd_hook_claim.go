@@ -490,8 +490,9 @@ type hookClaimResult struct {
 	// instead of a healthy "no_work", so an operational write failure (store
 	// contention or a controller-socket flap in the read→write window) — or an
 	// assigned candidate this store cannot resolve at all, the split-city
-	// see-but-cannot-claim shape — is not laundered into an idle signal.
-	// Meaningless on a terminal result.
+	// see-but-cannot-claim shape, or a candidate withheld because its
+	// blocker could not be read (hookClaimWithheldByClosedBlocker) — is not
+	// laundered into an idle signal. Meaningless on a terminal result.
 	claimsErrored bool
 	// left is the claimable work a NON-terminal result's fresh-claim tier left
 	// to a session in another directory (hookClaimSeatLeaves). The caller names
@@ -985,6 +986,10 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		if hookClaimWorkflowStop(ctx, candidate, claimActor, opts, ops, dir, stderr) {
 			continue
 		}
+		if withheld, readFailed := hookClaimWithheldByClosedBlocker(ctx, candidate, claimActor, opts, ops, dir, stderr); withheld {
+			claimsErrored = claimsErrored || readFailed
+			continue
+		}
 		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, claimActor)
 		// The straddle fence asks when the CAS landed; stamp it before the
 		// re-stamp and the workflow re-check below spend any more store time.
@@ -1188,6 +1193,13 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		// failed or canceled root stays ready. This gate is what keeps it from
 		// minting a new obligation.
 		if hookClaimWorkflowStop(ctx, candidate, opts.Assignee, opts, ops, dir, stderr) {
+			continue
+		}
+		// Nor does bd ready know gc's readiness rule for a closed blocker: a
+		// scope body closed without its verdict satisfies the edge for bd but
+		// not for gc. This gate keeps such a dependent unclaimed until it does.
+		if withheld, readFailed := hookClaimWithheldByClosedBlocker(ctx, candidate, opts.Assignee, opts, ops, dir, stderr); withheld {
+			claimsErrored = claimsErrored || readFailed
 			continue
 		}
 		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, opts.Assignee)
@@ -1400,6 +1412,70 @@ func hookClaimWorkflowStop(ctx context.Context, candidate beads.Bead, actor stri
 	}
 	fmt.Fprintf(stderr, "gc hook --claim: closed %s as %s: %s\n", candidate.ID, stop.Outcome(), reason) //nolint:errcheck
 	return true
+}
+
+// hookClaimWithheldByClosedBlocker is the claim-time readiness gate. It reports
+// whether a closed blocker of candidate still withholds it under gc's readiness
+// rule (beads.DependencySatisfied over beads.ReadinessWorkOutcome), a rule a
+// work query that reads `bd ready` cannot apply: bd counts every closed blocker
+// as satisfied. gc does not count a scope body closed out of band without its
+// gc.outcome verdict, whose scope is still running (#6223), nor a closed step
+// that recorded gc.work_outcome=blocked. Claiming such a candidate would run a
+// dependent ahead of the work it waits on: the teardown that removes the
+// worktree its scope's members are still using.
+//
+// Like BdStore.Ready's own veto (filterReadyByWorkOutcome), it narrows the
+// reader's answer rather than recomputing it: only a blocker that IS closed is
+// judged, because the reader already offered the row past every blocker it
+// counts open. The edges are the ready-blocking dependencies the work query's
+// row carries inline (bd projects them onto every ready row), so a row without
+// them costs no read. The blockers are read through the candidate's store
+// (ops.WorkflowStore).
+//
+// A blocker that store reports absent (beads.ErrNotFound, which a store raises
+// only for a confirmed absence) withholds nothing and is skipped silently: it
+// lives in another store, whose reader applied the veto before offering the
+// row (a split city's federated `gc ready`), or it was deleted since. Any other
+// read error leaves the blocker unjudged, and an unjudged blocker may be a
+// scope body still awaiting its verdict, so it withholds the candidate, the way
+// filterReadyByWorkOutcome fails on a blocker it cannot fetch. The error is
+// named on stderr and readFailed is set, so the caller's drain reports
+// claims_errored rather than idle. A withheld candidate is skipped and left
+// open, never closed: it becomes claimable once its blocker settles, or once a
+// later poll can read it.
+func hookClaimWithheldByClosedBlocker(ctx context.Context, candidate beads.Bead, actor string, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) (withheld, readFailed bool) {
+	var blockerIDs []string
+	for _, dep := range candidate.Dependencies {
+		id := strings.TrimSpace(dep.DependsOnID)
+		if !beads.IsReadyBlockingDependencyType(dep.Type) || id == "" || id == candidate.ID || slices.Contains(blockerIDs, id) {
+			continue
+		}
+		blockerIDs = append(blockerIDs, id)
+	}
+	if len(blockerIDs) == 0 || ops.WorkflowStore == nil {
+		return false, false
+	}
+	store := ops.WorkflowStore(ctx, dir, opts.Env, candidate.ID, actor)
+	for _, id := range blockerIDs {
+		blocker, err := store.Get(id)
+		if errors.Is(err, beads.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "gc hook --claim: not claiming %s yet: reading its blocker %s failed: %v\n", candidate.ID, id, err) //nolint:errcheck
+			return true, true
+		}
+		if blocker.Status != "closed" || beads.DependencySatisfied(blocker.Status, beads.ReadinessWorkOutcome(blocker.Metadata)) {
+			continue
+		}
+		why := "closed with " + beadmeta.WorkOutcomeMetadataKey + "=" + beadmeta.WorkOutcomeBlocked
+		if beadmeta.ScopeBodyAwaitingVerdict(blocker.Metadata) {
+			why = "a scope body closed without a " + beadmeta.OutcomeMetadataKey + " verdict"
+		}
+		fmt.Fprintf(stderr, "gc hook --claim: not claiming %s yet: its blocker %s is %s\n", candidate.ID, id, why) //nolint:errcheck
+		return true, false
+	}
+	return false, false
 }
 
 // hookClaimStoppedAdoption runs the stop gate over a bead offered for
@@ -1965,8 +2041,9 @@ func hookStartedKeyFor(ops hookClaimOps, dir, beadID string, verdict hookAdoptio
 // writeHookClaimNoWork writes the single drain result for a hook that claimed
 // nothing. The reason is "no_work" for a genuinely idle store; it is
 // "claims_errored" when claimsErrored is set — ready work existed but every
-// eligible claim mutation errored — so an operational write failure stays
-// distinguishable from idle even though both still drain and reclaim next tick.
+// eligible candidate's claim mutation errored or a failed blocker read
+// withheld it — so an operational failure stays distinguishable from idle even
+// though both still drain and reclaim next tick.
 //
 // dir is the store context the diagnostics classification reads through; it is
 // used ONLY after the drain has been written. See recordDemandClaimDivergence:
