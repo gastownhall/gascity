@@ -149,8 +149,8 @@ func TestWarmBindSkipsWaitBehindPending(t *testing.T) {
 	sp.WaitForIdleErrors["slot-1"] = nil
 	sp.SetPendingInteraction("slot-1", pendingCallerApproval)
 
-	if nudgeWarmBindSlot(context.Background(), sp, "slot-1", "work-a", "claim work-a") {
-		t.Fatal("nudgeWarmBindSlot = true, want the tick skipped behind the pending prompt")
+	if got := nudgeWarmBindSlot(context.Background(), sp, "slot-1", "work-a", "claim work-a"); got != warmBindNoticeRetry {
+		t.Fatalf("nudgeWarmBindSlot = %v, want the tick skipped behind the pending prompt", got)
 	}
 	if got := sp.CountCalls("WaitForIdle", "slot-1"); got != 0 {
 		t.Fatalf("WaitForIdle calls = %d, want none behind the pending prompt", got)
@@ -160,8 +160,8 @@ func TestWarmBindSkipsWaitBehindPending(t *testing.T) {
 	}
 
 	sp.SetPendingInteraction("slot-1", nil)
-	if !nudgeWarmBindSlot(context.Background(), sp, "slot-1", "work-a", "claim work-a") {
-		t.Fatal("nudgeWarmBindSlot = false, want the slot nudged once the prompt is answered")
+	if got := nudgeWarmBindSlot(context.Background(), sp, "slot-1", "work-a", "claim work-a"); got != warmBindNoticeDirect {
+		t.Fatalf("nudgeWarmBindSlot = %v, want the slot nudged once the prompt is answered", got)
 	}
 }
 

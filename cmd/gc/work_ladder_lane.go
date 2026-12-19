@@ -947,9 +947,10 @@ func recycleReason(r workladder.Recycle) string {
 
 // nudge delivers n (§6.6) through today's call, after its attempt landed
 // (write-ahead). A delivery error counts the attempt, but one that says the
-// runtime is unavailable, or that the seat is at a prompt only a human can
-// answer (a permission prompt), is re-counted as paused: neither is the
-// agent ignoring its work. One the runtime deferred, typing nothing, because
+// runtime is unavailable, that the seat is at a prompt only a human can
+// answer (a permission prompt), or that its runtime has no input channel
+// (runtime.ErrNudgeUnsupported), is re-counted as paused: none is the agent
+// ignoring its work. One the runtime deferred, typing nothing, because
 // a turn is running (runtime.ErrSessionBusy) is re-counted as paused too,
 // with no refusal counted: the seat is working. A delivery the runtime proved but whose turn it
 // never saw start (runtime.ErrNudgeDeliveredUnobserved) reached the seat,
@@ -975,7 +976,8 @@ func (p *ladderPass) nudge(row beads.Bead, n workladder.Nudge, gen int64) {
 		case n.Paused:
 		case errors.Is(err, runtime.ErrSessionBusy):
 			p.deferred(row.ID, n)
-		case (errors.Is(err, runtime.ErrRuntimeUnavailable) || errors.Is(err, runtime.ErrPendingInteraction)) && p.refused(row.ID, n):
+		case (errors.Is(err, runtime.ErrRuntimeUnavailable) || errors.Is(err, runtime.ErrPendingInteraction) ||
+			errors.Is(err, runtime.ErrNudgeUnsupported)) && p.refused(row.ID, n):
 			p.event(events.WorkEscalated, row, n.Key, gen, workLadderEventFields{Reason: workladder.AlertNudgeRefused})
 		}
 		return

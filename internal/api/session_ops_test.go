@@ -1933,6 +1933,7 @@ func TestMessageOpOutcomesMapBothWays(t *testing.T) {
 		{"delivered", false, nil, opjournal.ArmSucceeded, "", legacyop.ViaLegacyDelivered, "", ""},
 		{"queued", true, nil, opjournal.ArmSucceeded, "", legacyop.ViaLegacyQueued, "", ""},
 		{"interrupt unsupported", false, fmt.Errorf("x: %w", session.ErrTurnInterruptUnsupported), opjournal.ArmFailed, opjournal.ReasonUnsupported, "", turnInterruptUnsupportedCode, turnInterruptUnsupportedCode},
+		{"no input channel", false, fmt.Errorf("x: %w", runtime.ErrNudgeUnsupported), opjournal.ArmFailed, opjournal.ReasonInputUnsupported, "", messageDeliveryUnsupportedCode, messageDeliveryUnsupportedCode},
 		{"closed", false, fmt.Errorf("x: %w", session.ErrSessionClosed), opjournal.ArmSkipped, opjournal.ReasonConversationClosed, "", "resolve_failed", "resolve_failed"},
 		{"gone", false, fmt.Errorf("x: %w", session.ErrSessionNotFound), opjournal.ArmFailed, opjournal.ReasonSessionGone, "", "resolve_failed", "resolve_failed"},
 		{"runtime gone", false, fmt.Errorf("x: %w", runtime.ErrSessionNotFound), opjournal.ArmFailed, opjournal.ReasonSessionGone, "", "resolve_failed", "resolve_failed"},

@@ -748,7 +748,7 @@ func failedQueuedNudge(item queuedNudge, cause error, now time.Time) (queuedNudg
 	item.LastError = cause.Error()
 	item.ClaimedAt = time.Time{}
 	item.LeaseUntil = time.Time{}
-	if errors.Is(cause, errNudgeSessionFenceMismatch) {
+	if storebinding.NudgeFailureIsPermanent(cause) {
 		item.DeadAt = now.UTC()
 		return item, true
 	}

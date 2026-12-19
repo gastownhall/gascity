@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -38,8 +39,8 @@ func TestSubprocessFencedInputChecksTheLiveProcess(t *testing.T) {
 	}
 	ctx := context.Background()
 	fence := startFenced(t, p, "sp-fenced", fenceEnv("2", "tok"))
-	if err := p.NudgeFenced(ctx, "sp-fenced", runtime.TextContent("hi"), runtime.FencedNudge{Fence: fence}); err != nil {
-		t.Fatalf("NudgeFenced under the session's fence: %v", err)
+	if err := p.NudgeFenced(ctx, "sp-fenced", runtime.TextContent("hi"), runtime.FencedNudge{Fence: fence}); !errors.Is(err, runtime.ErrNudgeUnsupported) {
+		t.Fatalf("NudgeFenced under the session's fence = %v, want runtime.ErrNudgeUnsupported: a subprocess has no input channel", err)
 	}
 	if err := p.SendKeysFenced(ctx, "sp-fenced", fence, "Enter"); err != nil {
 		t.Fatalf("SendKeysFenced under the session's fence: %v", err)
@@ -100,6 +101,37 @@ func TestSubprocessRespawnBetweenCheckAndSendIsRefused(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if !p.IsRunning("sp-respawn") {
 		t.Fatal("the respawned incarnation received the stale interrupt")
+	}
+}
+
+// A seam-backed subprocess with a running child takes no nudge, fenced or
+// not: each answers runtime.ErrNudgeUnsupported, which no caller reads as
+// delivered. The fence is still checked first, so a stale fence is a miss.
+func TestSeamBackedNudgeToARunningChildIsUnsupported(t *testing.T) {
+	sp := NewSeamBackedWithDir(filepath.Join(shortTempDir(t), "socks"))
+	ctx := context.Background()
+	env := fenceEnv("2", "tok")
+	if err := sp.Start(ctx, "sp-seam", runtime.Config{Command: "exec sleep 600", Env: env}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = sp.Stop("sp-seam") })
+	if !sp.IsRunning("sp-seam") {
+		t.Fatal("IsRunning = false after Start")
+	}
+	fence, _ := runtime.InputFenceFromEnv(env)
+	stale := fence
+	stale.Token = "stale"
+
+	unfenced := sp.Nudge("sp-seam", runtime.TextContent("hi"))
+	_, fenced := runtime.NudgeWithReceipt(runtime.WithInputFence(ctx, fence), sp, "sp-seam", runtime.TextContent("hi"), false)
+	for label, err := range map[string]error{"unfenced": unfenced, "fenced": fenced} {
+		if !errors.Is(err, runtime.ErrNudgeUnsupported) || runtime.NudgeDelivered(err) {
+			t.Errorf("%s nudge = %v, want runtime.ErrNudgeUnsupported, not delivered", label, err)
+		}
+	}
+	_, err := runtime.NudgeWithReceipt(runtime.WithInputFence(ctx, stale), sp, "sp-seam", runtime.TextContent("hi"), false)
+	if !errors.Is(err, runtime.ErrFenceMismatch) || errors.Is(err, runtime.ErrNudgeUnsupported) {
+		t.Errorf("nudge under a stale fence = %v, want the fence miss", err)
 	}
 }
 

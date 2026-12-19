@@ -647,7 +647,7 @@ func (q *beadsNudgeQueue) ReleaseClaims(ids []string, notBefore time.Time) error
 // dead-lettered. A requeued item is not reported: the caller's dead-letter
 // handling must not fire for work that is about to be redelivered.
 //
-// A permanent cause ([ErrNudgeSessionFenceMismatch]) dead-letters on the first
+// A permanent cause ([NudgeFailureIsPermanent]) dead-letters on the first
 // failure; everything else retries until the attempt ceiling. A definitive
 // rejection ([ErrNudgeDeliveryRejected]) delivered nothing, so it also clears
 // the item's delivery batch: the next claim pins it under a new key. An item already
@@ -657,7 +657,7 @@ func (q *beadsNudgeQueue) RecordFailure(ids []string, cause error, now time.Time
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	permanent := errors.Is(cause, ErrNudgeSessionFenceMismatch)
+	permanent := NudgeFailureIsPermanent(cause)
 	rejected := errors.Is(cause, ErrNudgeDeliveryRejected)
 	var deadLettered []nudgequeue.Item
 	for _, id := range nudgeQueueUniqueIDs(ids) {

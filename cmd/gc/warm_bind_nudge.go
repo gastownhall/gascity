@@ -196,7 +196,8 @@ func deliverWarmBindClaimNudge(ctx context.Context, sp runtime.Provider, store b
 	case warmBindNoticeRetry:
 		return
 	case warmBindNoticeDirect:
-		if !nudgeWarmBindSlot(ctx, sp, name, triggerID, claimText) {
+		result = nudgeWarmBindSlot(ctx, sp, name, triggerID, claimText)
+		if result == warmBindNoticeRetry {
 			return
 		}
 	}
@@ -241,22 +242,24 @@ func markWarmBindBinding(store beads.Store, session *beads.Bead, triggerID strin
 	return true
 }
 
-// warmBindNoticeResult is what warmBindNotice did with a binding's claim
-// nudge.
+// warmBindNoticeResult is what warmBindNotice, or nudgeWarmBindSlot for a
+// slot no lane serves, did with a binding's claim nudge.
 type warmBindNoticeResult int
 
 const (
 	// warmBindNoticeDirect: no lane can type into the slot; nudge it
-	// directly. Nothing was written.
+	// directly. Nothing was written. From nudgeWarmBindSlot: delivered.
 	warmBindNoticeDirect warmBindNoticeResult = iota
 	// warmBindNoticeProposed: the notice op stands; stamp the marker.
 	warmBindNoticeProposed
 	// warmBindNoticeSpent: the notice was refused, or failed
-	// plannerNoticeMaxFailures times in a row; stamp the marker, and the
-	// claim backstop owns re-delivery.
+	// plannerNoticeMaxFailures times in a row, or the slot's runtime has no
+	// input channel; stamp the marker, and the claim backstop owns
+	// re-delivery.
 	warmBindNoticeSpent
-	// warmBindNoticeRetry: the notice failed, or another warm-bind notice is
-	// in flight; leave the marker unset so a later tick retries.
+	// warmBindNoticeRetry: the notice or the direct nudge failed, or another
+	// warm-bind notice is in flight; leave the marker unset so a later tick
+	// retries.
 	warmBindNoticeRetry
 )
 
@@ -348,27 +351,35 @@ func warmBindNoticeEpisode(i int) string {
 // nudgeWarmBindSlot types the claim nudge into the slot directly, after
 // waiting for its idle input prompt so it never injects mid-turn: a warm slot
 // with unclaimed work is normally already idle (the wait returns at once);
-// the bound only bites on a slot still finishing prior work. It reports
-// whether the nudge was delivered (runtime.NudgeDelivered: a delivery whose
-// turn start went unobserved counts). On failure (a TUI race, a transient) the
-// marker stays unset so a later tick retries; the unclaimed gate keeps that
-// retry safe (a claimed bead stops matching), and manual re-nudge remains the
-// final escape hatch, as it was at the poller's give-up. A slot waiting on a
-// pending interaction (a permission prompt or a question, which the nudge
-// would answer) is skipped this tick before any wait: the prompt gives no
-// idle boundary, and a later tick nudges the slot once it is answered.
-func nudgeWarmBindSlot(ctx context.Context, sp runtime.Provider, name, triggerID, claimText string) bool {
+// the bound only bites on a slot still finishing prior work. It returns
+// warmBindNoticeDirect when the nudge was delivered (runtime.NudgeDelivered: a
+// delivery whose turn start went unobserved counts). On failure (a TUI race, a
+// transient) it returns warmBindNoticeRetry, so the marker stays unset and a
+// later tick retries; the unclaimed gate keeps that retry safe (a claimed bead
+// stops matching), and manual re-nudge remains the final escape hatch, as it
+// was at the poller's give-up. A runtime with no input channel
+// (runtime.ErrNudgeUnsupported) would fail every tick the same way, so it
+// returns warmBindNoticeSpent: the binding is given up on once. A slot
+// waiting on a pending interaction (a permission prompt or a question, which
+// the nudge would answer) is skipped this tick before any wait: the prompt
+// gives no idle boundary, and a later tick nudges the slot once it is
+// answered.
+func nudgeWarmBindSlot(ctx context.Context, sp runtime.Provider, name, triggerID, claimText string) warmBindNoticeResult {
 	if pendingInteractionBlocked(sp, name) {
-		return false
+		return warmBindNoticeRetry
 	}
 	if waiter, ok := sp.(runtime.IdleWaitProvider); ok {
 		_ = waiter.WaitForIdle(ctx, name, warmBindNudgeIdleTimeout)
 	}
-	if err := sp.Nudge(name, runtime.TextContent(claimText)); !runtime.NudgeDelivered(err) {
-		log.Printf("warm-bind claim nudge: %s failed for trigger %s: %v", name, triggerID, err)
-		return false
+	err := sp.Nudge(name, runtime.TextContent(claimText))
+	if runtime.NudgeDelivered(err) {
+		return warmBindNoticeDirect
 	}
-	return true
+	log.Printf("warm-bind claim nudge: %s failed for trigger %s: %v", name, triggerID, err)
+	if errors.Is(err, runtime.ErrNudgeUnsupported) {
+		return warmBindNoticeSpent
+	}
+	return warmBindNoticeRetry
 }
 
 // warmBindNoticePurpose names the warm-bind claim nudge as a planner notice.
