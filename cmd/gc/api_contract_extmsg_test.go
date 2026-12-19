@@ -10,9 +10,9 @@ import (
 )
 
 // contractExtmsgFamily covers external messaging: adapter registry, a
-// conversation binding to a session, groups and participants, normalized
-// inbound into the transcript, outbound, and teardown — each mutation
-// checked on its read path.
+// conversation binding to a session, groups and participants, the publish
+// targets they grant, normalized inbound into the transcript, outbound, and
+// teardown — each mutation checked on its read path.
 func contractExtmsgFamily(t *testing.T, h *contractHarness) {
 	c, ctx, city := h.client, h.ctx, contractCityName
 	sess := h.createAgentSession(t, "contract extmsg")
@@ -50,6 +50,11 @@ func contractExtmsgFamily(t *testing.T, h *contractHarness) {
 	joined, err := c.PostV0CityByCityNameExtmsgParticipantsWithResponse(ctx, city, &genclient.PostV0CityByCityNameExtmsgParticipantsParams{XGCRequest: contractCSRF},
 		genclient.PostV0CityByCityNameExtmsgParticipantsJSONRequestBody{GroupId: groupID, Handle: "contract", SessionId: sess.Id})
 	expectStatus(t, "upsert participant", joined, err, http.StatusOK)
+	targets, err := c.GetV0CityByCityNameExtmsgPublishTargetsWithResponse(ctx, city, &genclient.GetV0CityByCityNameExtmsgPublishTargetsParams{SessionId: sess.Id})
+	expectStatus(t, "list publish targets", targets, err, http.StatusOK)
+	if !strings.Contains(string(targets.Body), conv.ConversationId) {
+		t.Fatalf("publish targets for %s missing %s: %s", sess.Id, conv.ConversationId, targets.Body)
+	}
 
 	inbound, err := c.PostV0CityByCityNameExtmsgInboundWithResponse(ctx, city, &genclient.PostV0CityByCityNameExtmsgInboundParams{XGCRequest: contractCSRF},
 		genclient.PostV0CityByCityNameExtmsgInboundJSONRequestBody{Message: &genclient.ExternalInboundMessage{

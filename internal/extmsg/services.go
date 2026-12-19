@@ -38,6 +38,7 @@ func NewServicesWithSessionDirectory(messaging beads.MailStore, sessions session
 func newServicesWithSessionDirectory(store beads.MailStore, sessions session.AddressDirectory, opts ...BindingServiceOption) Services {
 	locks := sharedBindingLockPool(store)
 	transcript := newTranscriptService(store, locks)
+	transcript.sessions = sessions
 	delivery := newDeliveryContextService(store, locks, transcript)
 	return Services{
 		Bindings:   newBindingServiceWithSessionDirectory(store, sessions, delivery, transcript, locks, opts...),
