@@ -30,6 +30,8 @@ bazel_dep(name = "toolchains_llvm", version = "1.11.0")
 
 # Loaded by @llvm_dist_linux_x86_64's BUILD file (toolchains_llvm's template).
 bazel_dep(name = "rules_cc", version = "0.2.17")
+# Explicit for the Darwin-only ICU config_setting injected into go_deps.
+bazel_dep(name = "platforms", version = "1.1.0")
 
 # sh_test / py_test for the repo's shell guards and CI-policy unit tests
 # (Bazel 9 has no native shell or Python rules). Same versions the rest of
@@ -113,6 +115,13 @@ deb_sysroot(
 
 LLVM_VERSION = "22.1.8"
 
+# LLVM 23.1.3's bundled Darwin linker understands SDK 27's arm64e.x1 TAPI
+# stubs. Keep Linux and the other hosts on their existing release.
+LLVM_VERSIONS = {
+    "": LLVM_VERSION,
+    "darwin-aarch64": "23.1.3",
+}
+
 llvm_dist = use_repo_rule("//third_party/cc_toolchain:llvm_dist.bzl", "llvm_dist")
 
 llvm_dist(
@@ -165,26 +174,26 @@ llvm_dist(
     urls = ["https://github.com/gastownhall/gascity/releases/download/toolchain-llvm-22.1.8-slice-1/LLVM-22.1.8-Linux-X64-slice.tar.zst"],
 )
 
-# Every other host (macOS arm64, Linux arm64) runs toolchains_llvm's stock
-# LLVM_VERSION release for its platform, pinned by sha256 in toolchains_llvm's
-# distribution table and fetched only there. Once any toolchain_root is set,
-# toolchains_llvm creates no stock distribution of its own and fails every
-# build on a host no root covers. Not hermetic there: no sysroot, so cgo
-# uses the host's headers and libraries (ICU included), as before.
+# Every other host (macOS arm64, Linux arm64) runs a stock LLVM release for
+# its platform, pinned by sha256 and fetched only there. Once any
+# toolchain_root is set, toolchains_llvm creates no stock distribution of
+# its own and fails every build on a host no root covers. Without a sysroot,
+# cgo relies on host headers and libraries.
 llvm_host_dist = use_repo_rule("@toolchains_llvm//toolchain:rules.bzl", "llvm")
 
 llvm_host_dist(
     name = "llvm_dist_host",
-    llvm_version = LLVM_VERSION,
-    # The bare rule reads the per-host dict; llvm_toolchain's macro would
-    # fill it in from llvm_version.
-    llvm_versions = {"": LLVM_VERSION},
+    # toolchains_llvm 1.11.0's distribution table predates this release.
+    extra_llvm_distributions = {
+        "LLVM-23.1.3-macOS-ARM64.tar.xz": "3dcfd88aec10be204a24037bcb0dc0ad777882e9dbe8ac60e2639060d8a794b1",
+    },
+    llvm_versions = LLVM_VERSIONS,
 )
 
 llvm = use_extension("@toolchains_llvm//toolchain/extensions:llvm.bzl", "llvm")
 llvm.toolchain(
     name = "llvm_toolchain",
-    llvm_version = LLVM_VERSION,
+    llvm_versions = LLVM_VERSIONS,
     # The sysroot's libstdc++, linked dynamically as host-gcc builds did:
     # ICU's libraries are built against it.
     stdlib = {"linux-x86_64": "dynamic-stdc++"},
@@ -243,6 +252,18 @@ override_repo(
 
 go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps")
 go_deps.from_file(go_work = "//:gazelle.go.work")
+
+# Darwin has no Linux sysroot. Supply ICU from one discovered local prefix
+# as declared cgo inputs, rather than relying on ambient compiler flags.
+# The dependency is selected only for non-pure Darwin builds.
+darwin_icu = use_repo_rule("//third_party/cc_toolchain:darwin_icu.bzl", "darwin_icu")
+darwin_icu(name = "darwin_icu")
+inject_repo(go_deps, "darwin_icu", "platforms")
+go_deps.module_override(
+    patch_strip = 1,
+    patches = ["//third_party/patches:go_icu_regex_darwin.patch"],
+    path = "github.com/dolthub/go-icu-regex",
+)
 
 # External repos that ship WORKSPACE-era BUILD files referencing apparent
 # repo names (@rules_go, @protobuf, @npm, @rules_pkg) which are not visible

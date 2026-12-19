@@ -1,0 +1,25 @@
+--- a/internal/icu/BUILD.bazel
++++ b/internal/icu/BUILD.bazel
+@@ -1,4 +1,10 @@
+ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+-
++
++config_setting(
++    name = "darwin_cgo",
++    constraint_values = ["@platforms//os:macos"],
++    flag_values = {"@io_bazel_rules_go//go/config:pure": "false"},
++)
++
+ go_library(
+     name = "icu",
+@@ -9,6 +15,10 @@
+         "icu.go",
+     ],
+     cgo = True,
++    cdeps = select({
++        ":darwin_cgo": ["@darwin_icu//:icu"],
++        "//conditions:default": [],
++    }),
+     clinkopts = select({
+         "@io_bazel_rules_go//go/platform:aix": [
+             "-licui18n -licuuc -licudata",
