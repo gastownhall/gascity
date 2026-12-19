@@ -26,6 +26,50 @@ scope from a bead ID prefix, `GC_RIG`, or an enclosing rig/worktree. Use
 <rig-name> ...` when a rig is required. Use `gc rig list` to find configured
 rig names and paths.
 
+## Rig-Local Custom Workers
+
+Custom workers that combine `start_command`, `work_query`, and `work_dir`
+must read the bead store that holds their routed work. A common failure looks
+like "No routed work found" even though a bead has `gc.routed_to=<worker>`:
+the query reads a single store through raw bd, and the bead lives in a
+different store (the city store instead of the rig store, or the reverse).
+
+Raw `bd` reads exactly one store: the one `BEADS_DIR` names, otherwise the one
+it discovers from the working directory. For an agent with `dir = "<rig>"`,
+Gas City sets `GC_RIG`, `GC_RIG_ROOT`, and `BEADS_DIR=<rig-root>/.beads` in
+the session environment, and `gc hook` runs `work_query` from the rig root
+with the rig store's environment, whatever `work_dir` is. The query reads the
+wrong store when the agent has no rig `dir`, when its `env` overrides
+`BEADS_DIR`, when `start_command` runs `bd` outside that environment, or when
+the work was created in another store (for example, slung from the city).
+
+Read routed work by route with `gc ready`, which reads the city store and
+every rig store, so the answer does not depend on where the bead was created:
+
+```toml
+[[agent]]
+name = "custom-worker"
+dir = "frontend"
+work_dir = ".gc/worktrees/{{.Rig}}/{{.AgentBase}}"
+start_command = "scripts/custom-worker.sh"
+work_query = "gc ready --metadata-field gc.routed_to={{.Rig}}/{{.AgentBase}} --unassigned --json --limit=1"
+```
+
+If a script started by `start_command` reads or updates beads itself, route
+it through `gc bd --rig <rig-name> ...` rather than relying on raw `bd` and its
+working directory.
+
+When debugging a custom worker lane:
+
+- run `gc rig list` to confirm the rig name, path, and prefix
+- run `gc bd show <bead-id>` to check the bead's `gc.routed_to`; the bead ID
+  prefix tells you which store it lives in
+- run `gc hook <agent>` to execute the agent's `work_query` the way the
+  worker will
+- run `gc config show --validate` to lint `work_query` shapes
+- keep a custom `sling_query` stamping the same `gc.routed_to` value that
+  `work_query` selects on
+
 ## Convention
 
 The canonical location for rigs is `<city-root>/rigs/<rig-name>`. Always
