@@ -265,14 +265,15 @@ func (s effectSpec) runs() bool { return s.body != nil || len(s.sections) > 0 }
 // needs are a kind's locks, fresh reads and CAS budget. Every read implies
 // the name lock, as does a Call.
 type needs struct {
-	NameLock  bool      // held across every section
-	Runtime   bool      // the runtime read fresh each attempt
-	Legs      fenceLegs // legAttach (L3), legPending (L4) on the routed leaf; legWork (L5) live
-	Idle      bool      // the agent proved idle on the routed leaf
-	Activity  bool      // the agent's activity read on the routed leaf (a named drift restart's deferral, the idle stop's proof)
-	Content   bool      // the agent's pane read idle or not on the routed leaf (the content-clock idle stop's proof)
-	Escalates bool      // a C8.5 escalation class: L3 escalates on a terminal-no-report leaf
-	Attempts  int       // CAS rounds per section, each deciding again; 0 is 3
+	NameLock       bool      // held across every section
+	Runtime        bool      // the runtime read fresh each attempt
+	Legs           fenceLegs // legAttach (L3), legPending (L4) on the routed leaf; legWork (L5) live
+	Idle           bool      // the agent proved idle on the routed leaf
+	Activity       bool      // the agent's activity read on the routed leaf (a named drift restart's deferral, the idle stop's proof)
+	Content        bool      // the agent's pane read idle or not on the routed leaf (the content-clock idle stop's proof)
+	BackgroundWork bool      // provider-reported background work on the routed leaf
+	Escalates      bool      // a C8.5 escalation class: L3 escalates on a terminal-no-report leaf
+	Attempts       int       // CAS rounds per section, each deciding again; 0 is 3
 	// Lease takes the row's runtime lease record, not the name's flock
 	// alone: an effect that creates, destroys or restarts a runtime, or that
 	// writes the incarnation or the commit. Every section with a Call needs
@@ -474,6 +475,7 @@ type txFence struct {
 	Idle            bool // proved idle: WaitForIdle, then no activity since the pass
 	Activity        *activityRead
 	Content         contentState // the pane's fresh snapshot (needs.Content)
+	BackgroundWork  bool         // a successful provider report of running background work
 	// IdleShadow is the record's side of the idle sleep the effect decides
 	// (needs.IdleShadow), begun before the legs are read; nil, recording
 	// nothing, unless the routed leaf is shadowing.
