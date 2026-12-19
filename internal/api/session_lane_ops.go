@@ -1635,9 +1635,10 @@ func (s *Server) answerLaneMessage(store beads.SessionStore, st *opjournal.Store
 		return asyncAcceptedBody{}, err
 	}
 	s.pokeConversationLane(op.Conversation)
+	settle := laneSubmitSettle
 	go func() {
 		defer finish()
-		s.emitLaneMessageResult(store, op, req.operation)
+		s.emitLaneMessageResult(store, op, req.operation, settle)
 	}()
 	return asyncAcceptedBody{Status: "accepted", RequestID: op.ID, EventCursor: cursor, IdempotencyKey: key, Op: conversationOpWire(op)}, nil
 }
@@ -1666,7 +1667,8 @@ func (s *Server) logLaneCancel(id, why string, res opjournal.CancelResult, err e
 	return err == nil && res == opjournal.CancelClosed
 }
 
-// emitLaneMessageResult waits laneSubmitSettle for lane message op op and
+// emitLaneMessageResult waits settle (laneSubmitSettle, read when the
+// request was accepted) for lane message op op and
 // emits its request's terminal event for operation: the result, queued
 // false, once it closed succeeded; request.failed once it closed otherwise;
 // the result, queued true, while it is still open, saying whether the
@@ -1679,8 +1681,8 @@ func (s *Server) logLaneCancel(id, why string, res opjournal.CancelResult, err e
 // nothing would leave the client waiting on its request_id. Its later
 // fate, a close the read missed included, is op.changed's
 // (laneSubmitSettle).
-func (s *Server) emitLaneMessageResult(store beads.SessionStore, op opjournal.Op, operation string) {
-	ctx, cancel := context.WithTimeout(context.Background(), laneSubmitSettle)
+func (s *Server) emitLaneMessageResult(store beads.SessionStore, op opjournal.Op, operation string, settle time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), settle)
 	defer cancel()
 	cur, err := s.awaitLaneOp(ctx, op.Conversation, op.ID)
 	if err != nil {
