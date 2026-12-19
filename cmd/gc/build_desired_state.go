@@ -1288,6 +1288,36 @@ type probeEnvFunc func(cityPath string, cfg *config.City, agent *config.Agent) (
 // normalized template identity (normalizeAgentTemplateIdentity).
 type livePoolSessions map[string]int
 
+// liveNamedSelfClaimant reports whether agent backs a configured named
+// session that is live and can claim the agent's routed pool work itself.
+// A named session admits routed work only when its alias (the named identity)
+// equals the pool-demand target (namedSelfTargetAdmit in internal/config): the
+// agent's PoolName if set, else its qualified name. A named session whose
+// identity differs from that target cannot claim the routed bead, so it never
+// suppresses pool demand: the pool slot is the bead's only claimant. Liveness
+// is poolSessionIsLiveInfo: an asleep or drained resident still needs pool
+// demand to wake it.
+func liveNamedSelfClaimant(cfg *config.City, cityName string, agent *config.Agent, infos []session.Info) bool {
+	target := agent.QualifiedName()
+	if agent.PoolName != "" {
+		target = agent.PoolName
+	}
+	for j := range cfg.NamedSessions {
+		named := &cfg.NamedSessions[j]
+		if named.TemplateQualifiedName() != agent.QualifiedName() || named.QualifiedName() != target {
+			continue
+		}
+		spec, ok := findNamedSessionSpec(cfg, cityName, named.QualifiedName())
+		if !ok {
+			continue
+		}
+		if info, ok := session.FindCanonicalNamedSessionInfo(infos, spec); ok && poolSessionIsLiveInfo(info) {
+			return true
+		}
+	}
+	return false
+}
+
 // livePoolSessionsByIdentity counts infos' live pool sessions once, by
 // normalized template identity, so each agent's count is one lookup rather
 // than a walk of every session that normalizes each (which scans every agent:
@@ -1486,8 +1516,15 @@ func buildDemandTargets(
 				// singleton (namedWorkReady covers only direct Assignee beads, not
 				// gc.routed_to). Leave defaultNamedScaleTargets unchanged for both modes
 				// (partial-query retention).
+				//
+				// residentLive: when the on_demand named session that claims this
+				// template's routed work is already live, it serves gc.routed_to
+				// work itself (namedSelfTargetAdmit), so pool demand would only
+				// spawn a {name}-N duplicate beside it. Only an asleep or absent
+				// resident needs the one pool slot that wakes it.
+				residentLive := namedSessionMode != "always" && liveNamedSelfClaimant(cfg, cityName, &cfg.Agents[i], allOpenSessionInfos)
 				own := ownTargets(ownTarget, storeScopedControlDispatcher)
-				if namedSessionMode != "always" {
+				if namedSessionMode != "always" && !residentLive {
 					defaultScaleTargets = append(defaultScaleTargets, own...)
 					namedOnDemandTemplates[template] = true
 				}
@@ -1507,7 +1544,7 @@ func buildDemandTargets(
 				// mirrors these probes only for partial-query retention bookkeeping.
 				if !storeScopedControlDispatcher && ownTarget.storeKey != "city" && ownTarget.store != nil && ownTarget.err == nil && ownTarget.store != store {
 					city := cityTargets(template)
-					if namedSessionMode != "always" {
+					if namedSessionMode != "always" && !residentLive {
 						defaultScaleTargets = append(defaultScaleTargets, city...)
 					}
 					defaultNamedScaleTargets = append(defaultNamedScaleTargets, city...)
