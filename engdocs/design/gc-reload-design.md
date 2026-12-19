@@ -79,6 +79,26 @@ warnings:
 - stderr prints one line per warning as
   `gc reload: warning: ...`
 
+When the applied config changes an agent's resolved
+`max_active_sessions` (including a change inherited from a rig or
+workspace bound), the `applied` message gains one line per changed
+agent after the main success line, sorted by qualified name:
+
+```
+Config reloaded: ... (rev <short>)
+pool <qualified-name>: max_active_sessions <old> → <new>
+```
+
+`unlimited` stands for no bound. Agents added or removed by the reload
+are not listed. When a change is a real decrease to a finite bound
+(a lower number, or unlimited to finite) and the session bead store
+shows more open sessions for that agent than the new bound, the reply
+also carries a drain warning. The decrease applies by attrition:
+excess sessions are not stopped, and the reconciler does not replace
+them when they finish. The warning is best-effort: when the session
+bead store is unavailable it is omitted rather than estimated from
+provider process names.
+
 Rationale for exit codes:
 
 - `gc reload` keeps the existing `gc` CLI convention of `0` for success
