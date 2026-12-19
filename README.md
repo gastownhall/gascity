@@ -126,11 +126,11 @@ git -C ~/hello-world show HEAD:hello.sh
 ```
 
 On 1.5.4, **Finalize workflow** can stay open after the agent finishes.
-If this query prints one ID, run `gc convoy control <that-step-ID>` and
+If this query prints one ID, run `gc convoy control <that-step-ID>` in `~/my-city` and
 check progress again. If it prints nothing, the agent may still be working.
 
 ```bash
-gc ready --json --metadata-field gc.root_bead_id=gcg-1025 \
+cd ~/my-city && gc ready --json --metadata-field gc.root_bead_id=gcg-1025 \
   --metadata-field gc.kind=workflow-finalize | jq -r '.[].id'
 ```
 
