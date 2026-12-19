@@ -14,7 +14,7 @@ session comes in two flavors:
 | **Always-on** | Kept alive so you can chat anytime | `[[named_session]] mode="always"` in the local pack |
 
 A pack might give these flavors its own role names, but those are pack
-configuration, not Gas City concepts. The underlying primitive is the session.
+configuration. A session is a running instance of an agent.
 
 This tutorial continues from the city the last two left off with: `pack.toml`
 and `city.toml` at the root, plus the reviewer Tutorial 02 added under
@@ -39,7 +39,7 @@ $ cat city.toml
 [workspace]
 provider = "claude"
 
-# ... yours also has [providers], [defaults.rig.imports] and [storage] tables
+# ... yours also has [providers] and [defaults.rig.imports] tables
 
 [[rigs]]
 name = "hello-world"   # from the Quickstart

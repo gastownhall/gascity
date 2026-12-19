@@ -6,44 +6,12 @@ description: Create a city, add a project as a rig, and sling your first work to
 
 ## Setup
 
-Install at least one CLI coding agent (Gas City calls these "providers") and
-put it on the PATH. Gas City supports many, including Claude Code (`claude`),
-Codex (`codex`), Gemini (`gemini`), Grok Build (`grok`), OpenCode (`opencode`),
-Groq (`groq`), and Cerebras (`cerebras`). Configure each with its token or API
-key so it can run — the more the merrier.
+Already finished the [Quickstart](/getting-started/quickstart)? Keep
+`~/my-city` running and skip to [Looking inside](#looking-inside).
 
-Then install the Gas City CLI from Homebrew, which brings everything it needs
-with it:
-
-```shell
-~
-$ brew install gascity
-...
-
-~
-$ gc version
-```
-
-Gas City stores work in Dolt, which needs an author identity before a city can
-start. Git needs an identity first: the commands below copy it, and you commit
-with git when you add a rig. If `git config --global user.name` or
-`git config --global user.email` prints nothing, set it with
-`git config --global user.name "Your Name"` or
-`git config --global user.email "you@example.com"`, using your own name and
-email. Then copy your git identity into Dolt wherever Dolt's name or email is
-missing or empty:
-
-```shell
-~
-$ [ -n "$(dolt config --global --get user.name)" ]  || dolt config --global --add user.name  "$(git config --global user.name)"
-$ [ -n "$(dolt config --global --get user.email)" ] || dolt config --global --add user.email "$(git config --global user.email)"
-```
-
-<Tip>
-If you followed the [Quickstart](/getting-started/quickstart), you have done
-all of this and already have `~/my-city`. Skip the `gc init` command below and
-continue from [Looking inside](#looking-inside).
-</Tip>
+Otherwise, [install Gas City](/getting-started/installation), sign in to a
+coding agent CLI, and [set up Git and Dolt identities](/getting-started/quickstart#1-give-dolt-your-identity).
+The examples use Claude Code. You can also use Codex or Gemini.
 
 New to the vocabulary? Read [How Gas City Works](/getting-started/how-gas-city-works) first — the
 canonical model for the six primitives (Agent, Bead, Formula, Rig, Pack, Event)
@@ -68,7 +36,8 @@ $ gc init ~/my-city --template gascity --default-provider claude
 [3/8] Writing default prompts
 [4/8] Writing pack.toml
 [5/8] Writing city configuration
-Created gascity config (Level 1) in "my-city".
+Welcome to Gas City!
+Initialized city "my-city" with default provider "claude".
 [6/8] Checking provider readiness
 [7/8] Registering city with supervisor
 Registered city 'my-city' (/Users/you/my-city)
@@ -131,19 +100,6 @@ ready_delay_ms = 0
 source = "https://github.com/gastownhall/gascity-packs/tree/main/gascity/roles"
 version = "sha:<pinned commit>"
 
-[storage]
-[storage.classes]               # where each kind of state lives
-work = "work"
-graph = "infra"
-sessions = "infra"
-messaging = "infra"
-orders = "infra"
-nudges = "infra"
-[storage.bindings]
-[storage.bindings.infra]
-provider = "sqlite-beads"
-path = ".gc/store"
-
 # [mail]                        # commented-out mail retention settings follow
 # ...
 ```
@@ -174,10 +130,12 @@ mode = "always"
 The `[workspace]` section in `city.toml` sets shared runtime defaults such as
 the provider. The `[providers.claude]` table registers your chosen provider
 against the builtin `claude` preset. The `[defaults.rig.imports]` table lists
-packs that every rig you add imports automatically. The `[storage]` section
-keeps your work in the city's bead store and puts everything the city runs on
-(sessions, mail, workflow steps, orders, and queued nudges) in a separate local
-store under `.gc/store`, created the first time the city starts. The v2 formula compiler is
+packs that every rig you add imports automatically. A `[storage]` section is
+optional in Gas City 1.5.2. If yours has one, `gc storage status` shows which
+beads live in the work ledger and which live in local SQLite. See
+[How Gas City Works](/getting-started/how-gas-city-works#bead).
+
+The v2 formula compiler is
 on by default, so nothing is written for it (you'll meet formulas in
 [Tutorial 05](/tutorials/05-formulas)). The `[imports]` entries
 in `pack.toml` are explicit pack composition, not hidden load-time behavior.
