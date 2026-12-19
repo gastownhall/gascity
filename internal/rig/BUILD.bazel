@@ -32,6 +32,7 @@ go_test(
         "clone_seam_test.go",
         "imports_test.go",
         "path_durability_test.go",
+        "provision_adopt_store_prefix_test.go",
         "provision_branch_source_test.go",
         "rig_test.go",
         "rollback_beads_store_test.go",
