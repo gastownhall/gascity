@@ -30,7 +30,7 @@ describe("MCP server", () => {
     );
     expect(client.getInstructions()).toMatch(/read-only/);
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(13);
+    expect(tools).toHaveLength(14);
     for (const t of tools) {
       expect(t.annotations, t.name).toMatchObject({
         readOnlyHint: true,

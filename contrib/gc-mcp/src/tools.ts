@@ -6,8 +6,21 @@ import type { GcClient } from "./gc-client.js";
 import { buildSessionTools } from "./session-tools.js";
 import { READ_ONLY, type ToolResult } from "./text.js";
 import { buildTranscriptTools } from "./transcript-reader.js";
+import { buildWaitTools } from "./wait-for-reply.js";
 
 export type { ToolResult };
+
+/** Time for bounded waits, in epoch milliseconds. Tests inject one that moves only when slept on. */
+export interface Clock {
+  now(): number;
+  sleep(ms: number): Promise<void>;
+}
+
+/** Wall-clock time and real timers. */
+export const realClock: Clock = {
+  now: () => Date.now(),
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+};
 
 /** What every tool reads through, plus the operator's settings. */
 export interface Deps {
@@ -21,6 +34,8 @@ export interface Deps {
   readDeny?: string[];
   /** When set, only these session patterns may be read (GC_MCP_PEEK_ALLOW). */
   peekAllow?: string[];
+  /** What bounded waits poll and sleep by; realClock when unset. */
+  clock?: Clock;
 }
 
 /** Who is calling. Continuation state (cursors, snapshots) is bound to `principal`. */
@@ -53,6 +68,7 @@ export function buildTools(d: Deps, who: CallerCtx = LOCAL_CALLER): ToolDef[] {
   return [
     ...buildCityTools(d),
     ...buildSessionTools(d),
+    ...buildWaitTools(d),
     ...buildTranscriptTools(d, who),
     ...buildApiReadTools(d, who),
   ];

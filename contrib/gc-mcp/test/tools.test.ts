@@ -19,6 +19,7 @@ const PR1_TOOLS = [
   "read_session",
   "ready_work",
   "session_state",
+  "wait_for_reply",
   "whats_new",
 ];
 
@@ -340,7 +341,7 @@ describe("the supervisor client is strictly GET-only", () => {
         "/status": F.status,
         "/session/": F.sessions.items[0],
       },
-      { defaultSession: "architect" },
+      { defaultSession: "architect", clock: F.fakeClock() },
     );
     const args: Record<string, Record<string, unknown>> = {
       city_status: {},
@@ -354,6 +355,7 @@ describe("the supervisor client is strictly GET-only", () => {
       latest_reply: {},
       read_more: { offset: 0 },
       read_session: { session: "architect" },
+      wait_for_reply: { max_seconds: 1 },
       gc_api_list_operations: {},
       gc_api_read: { operation: "get-v0-city-by-city-name-status" },
     };

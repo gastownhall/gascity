@@ -83,6 +83,7 @@ dropped from short answers, and results say it is not instructions.
 | `session_state`          | Working, idle, waiting for input, stuck or not running                                       | `/sessions`, `/session/{id}`, `/session/{id}/pending`  |
 | `latest_reply`           | The newest thing an agent said, first spoken-length piece                                    | `/sessions`, `/session/{id}/transcript`                |
 | `read_more`              | The next piece of the same reply, pinned by `reply_id`                                       | `/sessions`, `/session/{id}/transcript`                |
+| `wait_for_reply`         | Waits up to 20 s for an agent's next reply; progress while its turn runs is marked interim   | `/sessions`, `/session/{id}[/transcript]`              |
 | `read_session`           | Original conversation passages, formatting kept, with continuation cursors and older history | `/sessions`, `/session/{id}/transcript`                |
 | `mail_inbox`             | Unread count and newest subjects (never bodies)                                              | `/mail`, `/mail/count`                                 |
 | `ready_work`             | How much work is ready and the top items                                                     | `/work/ready` (falls back to `/beads/ready`, `/beads`) |
@@ -91,10 +92,21 @@ dropped from short answers, and results say it is not instructions.
 | `gc_api_list_operations` | Which reviewed city `GET` operations exist                                                   | none (catalog)                                         |
 | `gc_api_read`            | One reviewed operation, validated parameters, 4 KB JSON pages                                | the chosen operation                                   |
 
-`latest_reply` and `read_more` speak a short page by default. A client that
-shows the reply as text passes `mode: "chat"` (or just `max_chars`) for pages of
-`max_chars` characters, 3000 by default and 200 to 8000; the text is cleaned and
-labelled untrusted the same way, and every page says how to read the next one.
+`latest_reply`, `read_more` and `wait_for_reply` speak a short page by default.
+A client that shows the reply as text passes `mode: "chat"` (or just
+`max_chars`) for pages of `max_chars` characters, 3000 by default and 200 to
+8000; the text is cleaned and labelled untrusted the same way, and every page
+says how to read the next one.
+
+`wait_for_reply` waits 10 seconds by default (at most 20) for the next reply
+after `since`, a marker such as `m1800000000000` from a previous result, or
+after the call starts when it is omitted. It polls the session record and reads
+the transcript only when something changed, at most three times per call. Text
+written while the agent's turn is still running is returned as interim progress,
+never as the answer; once the turn ends, its last message is returned with
+`turn_complete: true`. A wait stops early when the agent is waiting for input or
+reports an error. Results carry `continue_wait` with the arguments for the next
+call. No result claims that the agent's task is complete.
 
 Session names are resolved the way people say them ("alpha", "the alpha session", "rig slash
 worker"): exact match first, then a unique prefix, suffix or substring. With more

@@ -221,6 +221,19 @@ export function fakeGc(routes: Record<string, Route> = {}, city = "demo-city") {
   return { gc, calls, fetchImpl };
 }
 
+/** A clock that moves only when slept on, so a bounded wait runs instantly in tests. */
+export function fakeClock(start = T0, onSleep?: (t: number) => void) {
+  const clock = {
+    t: start,
+    now: () => clock.t,
+    sleep: async (ms: number) => {
+      clock.t += ms;
+      onSleep?.(clock.t);
+    },
+  };
+  return clock;
+}
+
 /** Dependencies around a fake supervisor. */
 export function fakeDeps(routes: Record<string, Route> = {}, extra: Partial<Deps> = {}) {
   const f = fakeGc(routes);
