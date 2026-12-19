@@ -59,7 +59,9 @@ func (p *Provider) runLaunchOp(ctx context.Context, name string, cfg runtime.Con
 		return err
 	}
 	saved := p.clearInputFence(ctx, name)
-	if _, err := p.runWithContext(ctx, p.startTimeout, data, launchOp, name); err != nil {
+	_, err = p.runWithContext(ctx, p.startTimeout, data, launchOp, name)
+	p.forgetProgramStatus(name)
+	if err != nil {
 		p.restoreInputFence(context.WithoutCancel(ctx), name, saved)
 		return fmt.Errorf("exec provider: launching agent in %q: %w", name, err)
 	}
