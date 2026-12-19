@@ -56,6 +56,7 @@ go_test(
         "pod_prompt_test.go",
         "pod_test.go",
         "pod_trust_test.go",
+        "provider_deadline_test.go",
         "provider_stale_probe_test.go",
         "provider_test.go",
         "seams_test.go",
