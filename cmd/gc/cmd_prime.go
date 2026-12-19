@@ -53,12 +53,16 @@ type primeHookInput struct {
 	SessionID      string `json:"session_id"`
 	ConversationID string `json:"conversation_id"`
 	HookEventName  string `json:"hook_event_name"`
+	Cwd            string `json:"cwd"`
 }
 
 type primeHookContext struct {
 	Source            string
 	HookEventName     string
 	ProviderSessionID string
+	// Cwd is the provider-attested working directory from the hook payload,
+	// empty when the payload carries none.
+	Cwd string
 }
 
 // newPrimeCmd creates the "gc prime [agent-name]" command.
@@ -316,6 +320,15 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 		// prompt still gets it.
 		if len(args) == 0 && !hookHasManagedIdentity() {
 			writePrimePromptWithFormat(stdout, "", "", "", hookMode, hookFormat, false, "", nil)
+			return 0, nil
+		}
+		// A managed identity is not proof that this process is that identity:
+		// a provider daemon shared across sessions can hand one agent's GC_*
+		// environment to another agent's session (#5682). When the
+		// provider-attested cwd and the identity's GC_DIR fall in different
+		// scopes, withhold every identity-bound effect, before any of them runs.
+		if notice, refused := checkPrimeHookIdentity(hookContext.Cwd, agentName, stderr); refused {
+			writePrimePromptWithFormat(stdout, "", "", notice, hookMode, hookFormat, false, "", nil)
 			return 0, nil
 		}
 	}
@@ -822,6 +835,7 @@ func readPrimeHookContext() primeHookContext {
 		if providerSessionID != "" {
 			ctx.ProviderSessionID = providerSessionID
 		}
+		ctx.Cwd = strings.TrimSpace(input.Cwd)
 	}
 	return ctx
 }
