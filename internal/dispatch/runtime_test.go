@@ -644,6 +644,106 @@ func TestProcessScopeCheckSubjectSkipsCrossRootDrainGate(t *testing.T) {
 	}
 }
 
+// TestProcessScopeCheckDefersWhileOtherBlockerOpen verifies that a scope-check
+// control defers with ErrControlPending while any non-subject blocker (such as an
+// external hold bead added before or after the subject dep) remains open, and
+// closes with the expected outcome once that blocker closes.
+func TestProcessScopeCheckDefersWhileOtherBlockerOpen(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		holdFirst bool
+		outcome   string
+		retrySubj bool
+		wantAct   string
+	}{
+		{name: "pass hold second", holdFirst: false, outcome: "pass", wantAct: "scope-pass"},
+		{name: "pass hold first", holdFirst: true, outcome: "pass", wantAct: "scope-pass"},
+		{name: "fail hold second", holdFirst: false, outcome: "fail", wantAct: "scope-fail"},
+		{name: "retry attempt hold second", holdFirst: false, outcome: "pass", retrySubj: true, wantAct: "scope-pass"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			store := beads.NewMemStore()
+			body := mustCreateWorkflowBead(t, store, beads.Bead{
+				Title: "body",
+				Type:  "task",
+				Metadata: map[string]string{
+					"gc.kind":         "scope",
+					"gc.scope_role":   "body",
+					"gc.root_bead_id": "wf-1",
+					"gc.step_ref":     "demo.body",
+				},
+			})
+			subjMeta := map[string]string{
+				"gc.root_bead_id": "wf-1",
+				"gc.scope_ref":    "body",
+				"gc.scope_role":   "member",
+				"gc.outcome":      tc.outcome,
+			}
+			if tc.retrySubj {
+				subjMeta["gc.logical_bead_id"] = "logical-1"
+				subjMeta["gc.attempt"] = "1"
+			}
+			subject := mustCreateWorkflowBead(t, store, beads.Bead{
+				Title:    "M",
+				Type:     "task",
+				Status:   "closed",
+				Metadata: subjMeta,
+			})
+			hold := mustCreateWorkflowBead(t, store, beads.Bead{
+				Title: "external hold",
+				Type:  "task",
+			})
+			control := mustCreateWorkflowBead(t, store, beads.Bead{
+				Title: "Finalize scope for M",
+				Type:  "task",
+				Metadata: map[string]string{
+					"gc.kind":         "scope-check",
+					"gc.root_bead_id": "wf-1",
+					"gc.scope_ref":    "body",
+					"gc.scope_role":   "control",
+				},
+			})
+
+			if tc.holdFirst {
+				mustDepAdd(t, store, control.ID, hold.ID, "blocks")
+				mustDepAdd(t, store, control.ID, subject.ID, "blocks")
+			} else {
+				mustDepAdd(t, store, control.ID, subject.ID, "blocks")
+				mustDepAdd(t, store, control.ID, hold.ID, "blocks")
+			}
+			mustDepAdd(t, store, body.ID, control.ID, "blocks")
+
+			if _, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, control.ID), ProcessOptions{Work: beadstest.Work(store)}); !errors.Is(err, ErrControlPending) {
+				t.Fatalf("ProcessControl while hold open = %v, want ErrControlPending", err)
+			}
+			if got := mustGetBead(t, store, control.ID); got.Status != "open" {
+				t.Fatalf("control status = %q while hold open, want open", got.Status)
+			}
+			if got := mustGetBead(t, store, body.ID); got.Status != "open" {
+				t.Fatalf("body status = %q while hold open, want open", got.Status)
+			}
+
+			if err := store.Close(hold.ID); err != nil {
+				t.Fatalf("close hold: %v", err)
+			}
+			res, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, control.ID), ProcessOptions{Work: beadstest.Work(store)})
+			if err != nil {
+				t.Fatalf("ProcessControl after hold closed: %v", err)
+			}
+			if !res.Processed || res.Action != tc.wantAct {
+				t.Fatalf("ProcessControl result = %+v, want action %s", res, tc.wantAct)
+			}
+			if got := mustGetBead(t, store, body.ID).Metadata["gc.outcome"]; got != tc.outcome {
+				t.Fatalf("body outcome = %q, want %q", got, tc.outcome)
+			}
+		})
+	}
+}
+
 // TestResolveBlockingSubjectIDSkipsCrossRootDrainGate pins the same rule for
 // the ralph and retry controls: the subject is the first blocker in the
 // control's own root, not a predecessor drain item's root listed before it.
