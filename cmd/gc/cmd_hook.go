@@ -677,13 +677,20 @@ func hookDiscoveryVisibility(city *hookCity, cityName string, a *config.Agent, i
 // whenever the claim door would have no fenced row: no session id or token, a
 // row that is not claim-eligible, or a read that failed. A failed read is named
 // on stderr, because the listing then includes work the claim door may leave
-// to another session. A session the controller started as named or manual
-// (GC_SESSION_ORIGIN) is never a pool seat, so its row is not read: plain
-// `gc hook` runs on every status-line refresh.
+// to another session. A session the controller started as named
+// (GC_SESSION_ORIGIN) never gets the seat checks, so its row is not read:
+// plain `gc hook` runs on every status-line refresh. Neither is a manual
+// session's, unless it runs with GC_CLAIMS_ROUTED_WORK=true, tested exactly as
+// the origin gate tests it: the gate admits that session to its agent's routed
+// pool work, and the claim door's seat (hookClaimSeatWorkDir) covers it.
 func hookDiscoveryPoolSeat(front sessionFrontGetter, cityPath, cityName string, rigs []config.Rig, a *config.Agent, stderr io.Writer) hookPoolSeat {
 	switch strings.TrimSpace(os.Getenv("GC_SESSION_ORIGIN")) {
-	case "named", "manual":
+	case "named":
 		return hookPoolSeat{}
+	case "manual":
+		if os.Getenv(session.ClaimsRoutedWorkEnv) != "true" {
+			return hookPoolSeat{}
+		}
 	}
 	sessionID := strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
 	token := strings.TrimSpace(os.Getenv("GC_INSTANCE_TOKEN"))
@@ -1441,8 +1448,9 @@ func workQueryEnvForDir(env []string, dir string) []string {
 type hookVisibility struct {
 	Identities   []string
 	RouteTargets []string
-	// PoolSeat returns where the controller placed this pool session
-	// (hookDiscoveryPoolSeat), or the zero hookPoolSeat for any other
+	// PoolSeat returns where the controller placed this pool session, or
+	// where a session the claims_routed_work marker admits to routed work
+	// runs (hookDiscoveryPoolSeat), or the zero hookPoolSeat for any other
 	// claimant. Nil or the zero value turns the seat checks of the claim door
 	// (hookClaimSeatLeaves) off. It is called only for an unassigned candidate.
 	PoolSeat func() hookPoolSeat

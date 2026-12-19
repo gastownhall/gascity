@@ -11107,3 +11107,222 @@ func findClosedNamedSessionBeadForSessionName(store beads.Store, identity, sessi
 	bead, ok, _ := session.FindClosedNamedSessionBeadForSessionName(beadstest.Sessions(store), identity, sessionName)
 	return bead, ok
 }
+
+// apiCreatedAgentSessionFixture is a multi-session configured agent and the
+// session row its configured-agent (kind=agent) API create persists: an adhoc
+// agent_name, session_origin=ephemeral and no pool markers (#5009). A rigName
+// scopes the agent to that rig.
+type apiCreatedAgentSessionFixture struct {
+	cfg         *config.City
+	template    string
+	agentName   string
+	sessionName string
+}
+
+func newAPICreatedAgentSessionFixture(t *testing.T, rigName string) apiCreatedAgentSessionFixture {
+	t.Helper()
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Agents: []config.Agent{{
+			Name:         "worker",
+			Dir:          rigName,
+			StartCommand: "true",
+			WorkQuery:    "printf ''",
+		}},
+	}
+	fx := apiCreatedAgentSessionFixture{
+		cfg:         cfg,
+		template:    "worker",
+		agentName:   "worker-adhoc-a9a54b3960",
+		sessionName: "test-city--worker-adhoc-a9a54b3960",
+	}
+	if rigName != "" {
+		cfg.Rigs = []config.Rig{{Name: rigName, Path: t.TempDir()}}
+		fx.template = rigName + "/worker"
+		fx.agentName = rigName + "/worker-adhoc-a9a54b3960"
+	}
+	return fx
+}
+
+// seed creates the API-shaped row; extra metadata overrides the defaults.
+func (fx apiCreatedAgentSessionFixture) seed(t *testing.T, store beads.Store, extra map[string]string) beads.Bead {
+	t.Helper()
+	meta := map[string]string{
+		"template":       fx.template,
+		"session_name":   fx.sessionName,
+		"agent_name":     fx.agentName,
+		"alias":          "",
+		"state":          "active",
+		"session_origin": "ephemeral",
+	}
+	maps.Copy(meta, extra)
+	b, err := store.Create(beads.Bead{
+		Title:    "api worker",
+		Type:     sessionBeadType,
+		Labels:   []string{sessionBeadLabel, "template:" + fx.template},
+		Metadata: meta,
+	})
+	if err != nil {
+		t.Fatalf("creating API-shaped session bead: %v", err)
+	}
+	return b
+}
+
+// tick runs one controller pass over the row: the desired-state build and the
+// session bead sync (the legacy identity refresh). It returns the desired
+// entry for the row's session name and the re-read row.
+func (fx apiCreatedAgentSessionFixture) tick(t *testing.T, cityPath string, store beads.Store, id string) (TemplateParams, bool, beads.Bead) {
+	t.Helper()
+	var stderr bytes.Buffer
+	ds := buildDesiredState("test-city", cityPath, time.Now().UTC(), fx.cfg, runtime.NewFake(), store, &stderr)
+	clk := &clock.Fake{Time: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	syncSessionBeads(cityPath, store, ds.State, runtime.NewFake(), configuredSessionNames(fx.cfg, "", store), fx.cfg, clk, &stderr, false)
+	got, err := store.Get(id)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", id, err)
+	}
+	tp, ok := ds.State[fx.sessionName]
+	return tp, ok, got
+}
+
+// TestSyncSessionBeads_APICreatedAgentSessionStaysManualAndClaimsRoutedWork is
+// #5009's reconciler seam: a configured-agent API create persists an adhoc row
+// with session_origin=ephemeral and claims_routed_work=true. A controller pass
+// reclassifies the origin to manual, as for any pool-marker-free row on a
+// multi-session template, so the session stays manual capacity outside pool
+// ownership: it never gains pool_managed or pool_slot (SESSION-RECON-015). The
+// row keeps the marker, so its start env carries GC_CLAIMS_ROUTED_WORK=true,
+// which the work query's origin gate admits to routed pool demand. The fixed
+// point holds over consecutive ticks.
+func TestSyncSessionBeads_APICreatedAgentSessionStaysManualAndClaimsRoutedWork(t *testing.T) {
+	for _, rig := range []string{"", "background-agents"} {
+		t.Run("rig="+rig, func(t *testing.T) {
+			fx := newAPICreatedAgentSessionFixture(t, rig)
+			cityPath := t.TempDir()
+			store := beads.NewMemStore()
+			b := fx.seed(t, store, map[string]string{session.ClaimsRoutedWorkMetadataKey: "true"})
+			for pass := 1; pass <= 2; pass++ {
+				tp, desired, got := fx.tick(t, cityPath, store, b.ID)
+				if !desired {
+					t.Fatalf("pass %d: API-created session %q missing from desired state", pass, fx.sessionName)
+				}
+				if tp.InstanceName != fx.agentName && tp.InstanceName != "" {
+					t.Fatalf("pass %d: desired InstanceName = %q, want adhoc identity %q", pass, tp.InstanceName, fx.agentName)
+				}
+				if got.Metadata["agent_name"] != fx.agentName {
+					t.Fatalf("pass %d: agent_name = %q, want adhoc identity %q", pass, got.Metadata["agent_name"], fx.agentName)
+				}
+				if origin := got.Metadata["session_origin"]; origin != "manual" {
+					t.Fatalf("pass %d: session_origin=%s after sync tick, want manual", pass, origin)
+				}
+				if marker := got.Metadata[session.ClaimsRoutedWorkMetadataKey]; marker != "true" {
+					t.Fatalf("pass %d: %s = %q after sync tick, want the create's true", pass, session.ClaimsRoutedWorkMetadataKey, marker)
+				}
+				if got.Metadata["pool_managed"] != "" || got.Metadata["pool_slot"] != "" {
+					t.Fatalf("pass %d: API row gained pool markers pool_managed=%q pool_slot=%q", pass, got.Metadata["pool_managed"], got.Metadata["pool_slot"])
+				}
+				env := session.RuntimeEnvWithSessionContext(sessionInfoFromBead(got), session.DefaultGeneration, session.DefaultContinuationEpoch, "")
+				if env["GC_SESSION_ORIGIN"] != "manual" || env[session.ClaimsRoutedWorkEnv] != "true" {
+					t.Fatalf("pass %d: start env GC_SESSION_ORIGIN=%q %s=%q, want manual and true", pass, env["GC_SESSION_ORIGIN"], session.ClaimsRoutedWorkEnv, env[session.ClaimsRoutedWorkEnv])
+				}
+			}
+		})
+	}
+}
+
+// TestSyncSessionBeads_UnmarkedAPIShapedRowClaimsNoRoutedWork pins the legacy
+// boundary of SESSION-RECON-015: a row of the API-created shape (adhoc
+// agent_name, session_origin=ephemeral, no pool markers, multi-session
+// template) without claims_routed_work=true is a legacy user-created row. The
+// controller rewrites its origin to manual, as it did before the marker
+// existed, and its start env carries GC_CLAIMS_ROUTED_WORK empty, so the work
+// query's origin gate keeps it out of routed work. A marker other than "true"
+// counts as no marker.
+func TestSyncSessionBeads_UnmarkedAPIShapedRowClaimsNoRoutedWork(t *testing.T) {
+	for _, rig := range []string{"", "background-agents"} {
+		for _, tc := range []struct {
+			name  string
+			extra map[string]string
+		}{
+			{name: "no marker"},
+			{name: "marker false", extra: map[string]string{session.ClaimsRoutedWorkMetadataKey: "false"}},
+			{name: "marker empty", extra: map[string]string{session.ClaimsRoutedWorkMetadataKey: ""}},
+		} {
+			t.Run("rig="+rig+"/"+tc.name, func(t *testing.T) {
+				fx := newAPICreatedAgentSessionFixture(t, rig)
+				store := beads.NewMemStore()
+				b := fx.seed(t, store, tc.extra)
+				_, desired, got := fx.tick(t, t.TempDir(), store, b.ID)
+				if !desired {
+					t.Fatalf("legacy row %q missing from desired state", fx.sessionName)
+				}
+				if origin := got.Metadata["session_origin"]; origin != "manual" {
+					t.Fatalf("session_origin=%s after sync tick, want manual (legacy rewrite)", origin)
+				}
+				if got.Metadata["pool_managed"] != "" || got.Metadata["pool_slot"] != "" {
+					t.Fatalf("legacy row gained pool markers pool_managed=%q pool_slot=%q", got.Metadata["pool_managed"], got.Metadata["pool_slot"])
+				}
+				env := session.RuntimeEnvWithSessionContext(sessionInfoFromBead(got), session.DefaultGeneration, session.DefaultContinuationEpoch, "")
+				if claims, ok := env[session.ClaimsRoutedWorkEnv]; !ok || claims != "" {
+					t.Fatalf("start env %s = %q (set %v), want set and empty", session.ClaimsRoutedWorkEnv, claims, ok)
+				}
+			})
+		}
+	}
+}
+
+// TestReconcileSessionBeads_APICreatedAgentSeatStaysManualCapacity pins what
+// the routed-work marker must not change (SESSION-RECON-015): after a
+// controller pass, a configured-agent API seat is manual capacity, never a
+// disposable pool seat. With no pool demand and a clock past the post-create
+// protection, an idle running seat is not drained and an idle asleep seat is
+// not closed, and the seat is not pool-managed.
+func TestReconcileSessionBeads_APICreatedAgentSeatStaysManualCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		meta    map[string]string
+		running bool
+	}{
+		{name: "idle running seat is not drained", meta: map[string]string{"state": "active"}, running: true},
+		{name: "idle asleep seat is not closed", meta: map[string]string{"state": "asleep", "sleep_reason": "idle", "slept_at": "2026-11-28T11:00:00Z"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newReconcilerTestEnv(t)
+			fx := newAPICreatedAgentSessionFixture(t, "")
+			env.cfg = fx.cfg
+			meta := maps.Clone(tc.meta)
+			meta[session.ClaimsRoutedWorkMetadataKey] = "true"
+			b := fx.seed(t, env.store, meta)
+			_, desired, synced := fx.tick(t, env.city, env.store, b.ID)
+			if !desired {
+				t.Fatalf("API seat %q missing from desired state", fx.sessionName)
+			}
+			info := sessionInfoFromBead(synced)
+			if isPoolManagedSessionInfo(info) || !isManualSessionInfo(info) {
+				t.Errorf("synced API seat (origin %q): pool-managed=%v manual=%v, want manual capacity", info.SessionOrigin, isPoolManagedSessionInfo(info), isManualSessionInfo(info))
+			}
+			if tc.running {
+				if err := env.sp.Start(context.Background(), fx.sessionName, runtime.Config{Command: "true"}); err != nil {
+					t.Fatalf("starting the seat's runtime: %v", err)
+				}
+			}
+			env.desiredState = buildDesiredState("test-city", env.city, env.clk.Now(), fx.cfg, env.sp, env.store, &env.stderr).State
+			env.clk.Time = time.Now().UTC().Add(postCreateProtectionTimeout + time.Hour)
+			env.reconcileWithPoolDesired([]beads.Bead{synced}, map[string]int{})
+
+			got, err := env.store.Get(b.ID)
+			if err != nil {
+				t.Fatalf("Get(%s): %v", b.ID, err)
+			}
+			if got.Status == "closed" {
+				t.Fatalf("API seat closed with no pool demand: close_reason %q; stdout:\n%s", got.Metadata["close_reason"], env.stdout.String())
+			}
+			if ds := env.dt.get(b.ID); ds != nil {
+				t.Fatalf("API seat draining with no pool demand (%+v); stdout:\n%s", *ds, env.stdout.String())
+			}
+			if tc.running && !env.sp.IsRunning(fx.sessionName) {
+				t.Fatalf("API seat runtime stopped with no pool demand; stdout:\n%s", env.stdout.String())
+			}
+		})
+	}
+}
