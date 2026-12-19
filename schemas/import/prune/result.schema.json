@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gc import prune --json result",
+  "description": "A lock-consistent prune receipt. Failed passes emit ok:false and an error alongside any partial receipt, using the shared failure schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "ok",
+    "cache_root",
+    "reference_sources",
+    "keep_days",
+    "mode",
+    "entries",
+    "freed_bytes",
+    "uninspected_processes"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1"
+    },
+    "ok": {
+      "const": true
+    },
+    "cache_root": {
+      "type": "string"
+    },
+    "reference_sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "protected"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "city_root": {
+            "type": "string"
+          },
+          "protected": {
+            "type": "boolean"
+          },
+          "missing": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "keep_days": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "dry-run",
+        "applied"
+      ]
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "path",
+          "bytes",
+          "mtime",
+          "referenced",
+          "decision",
+          "cause"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mtime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "referenced": {
+            "type": "boolean"
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "kept-referenced",
+              "kept-protected-lock",
+              "kept-age",
+              "kept-in-use",
+              "kept-inspection-incomplete",
+              "pruned",
+              "would-prune"
+            ]
+          },
+          "cause": {
+            "type": "string"
+          },
+          "removal_error": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "freed_bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "uninspected_processes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "count",
+        "uids"
+      ],
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "uids": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "uniqueItems": true
+        }
+      }
+    }
+  }
+}
