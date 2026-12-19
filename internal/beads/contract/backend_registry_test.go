@@ -168,7 +168,10 @@ func TestCompiledBackendBundleCarriesOnlyTheBackendsGCImplements(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RegisteredBackends() error = %v, want nil", err)
 	}
-	if want := []string{"dolt", "doltlite"}; !reflect.DeepEqual(names, want) {
+	// http is a bd-CLI-served backend (`bd connect`, #10095): gc reads its
+	// metadata, projects its (credential-only) environment, and manages no
+	// runtime for it.
+	if want := []string{"dolt", "doltlite", "http"}; !reflect.DeepEqual(names, want) {
 		t.Fatalf("RegisteredBackends() = %v, want %v", names, want)
 	}
 	if err := RecognizeBackend("postgres"); !errors.Is(err, ErrUnknownBackend) {

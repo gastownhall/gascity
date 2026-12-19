@@ -70,6 +70,31 @@ func TestBeadsStoreCheck_ProxiedProviderGateIsOK(t *testing.T) {
 	}
 }
 
+// TestBeadsStoreCheck_HTTPBackendGateIsOK: a `bd connect` scope served
+// through the bd CLI is the intended selection (#10095), not a degraded
+// native-store fallback.
+func TestBeadsStoreCheck_HTTPBackendGateIsOK(t *testing.T) {
+	dir := setupCity(t, "[workspace]\nname = \"test\"\n\n[beads]\nprovider = \"file\"\n")
+	spy := &spyPingStore{pingFunc: func() error { return nil }}
+	c := NewBeadsStoreCheck(dir, func(_ string) (beads.StoreOpenResult, error) {
+		return beads.StoreOpenResult{
+			Store: spy,
+			Diagnostic: beads.BeadsDiagnostic{
+				Store:           beads.BeadsStoreNameBdStore,
+				PreflightGate:   beads.BeadsGateHTTPBackend,
+				PreflightReason: `backend "http" is served by bd over HTTP; gc uses the bd CLI for it`,
+			},
+		}, nil
+	})
+	r := c.Run(&CheckContext{})
+	if r.Status != StatusOK {
+		t.Fatalf("status = %d, want OK; msg = %s", r.Status, r.Message)
+	}
+	if !strings.Contains(r.Message, "bd CLI") || r.FixHint != "" {
+		t.Fatalf("result = %+v, want an OK naming the bd CLI with no fix hint", r)
+	}
+}
+
 // TestBeadsStoreCheck_UnknownGateStillWarns pins that R3 narrows only the
 // proxied gate; every other fallback keeps its repair warning.
 func TestBeadsStoreCheck_UnknownGateStillWarns(t *testing.T) {
