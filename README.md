@@ -6,8 +6,8 @@
 
 <p align="center">
   <a href="https://github.com/gastownhall/gascity/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/gastownhall/gascity/ci.yml?branch=main&label=Build&style=for-the-badge" alt="Build status"></a>
-  <a href="https://docs.gascity.com"><img src="https://img.shields.io/badge/Docs-latest-c9a84c.svg?style=for-the-badge" alt="Documentation"></a>
-  <a href="https://github.com/gastownhall/gascity/releases"><img src="https://img.shields.io/github/v/release/gastownhall/gascity?style=for-the-badge" alt="GitHub release"></a>
+  <a href="https://docs.gascityhall.com"><img src="https://img.shields.io/badge/Docs-latest-c9a84c.svg?style=for-the-badge" alt="Documentation"></a>
+  <a href="https://github.com/gastownhall/gascity/releases"><img src="https://img.shields.io/github/v/release/gastownhall/gascity?include_prereleases&style=for-the-badge" alt="GitHub release"></a>
   <a href="https://discord.gg/xHpUGUzZp2"><img src="https://img.shields.io/discord/1462817445562814505?label=Discord&logo=discord&logoColor=white&color=5865F2&style=for-the-badge" alt="Discord"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="MIT License"></a>
 </p>
@@ -18,7 +18,7 @@ independent tasks in parallel, reviews the changes, and can open a pull request.
 The orchestrator tracks each step so you can close your terminal and
 follow the run in the dashboard.
 
-**[Try a three-agent formula](https://docs.gascity.com/getting-started/quickstart)**.
+**[Try a three-agent formula](docs/getting-started/quickstart.md)**.
 Two agents write a script and its test in parallel. A third runs both and
 reports the result. One signed-in coding CLI is enough.
 
@@ -26,8 +26,8 @@ reports the result. One signed-in coding CLI is enough.
 follow [Get it running](#get-it-running) through the sample run in step 5.
 Use Homebrew and skip the source build.
 
-**Upgrading?** [Gas City 1.5.2](https://github.com/gastownhall/gascity/releases/tag/v1.5.2)
-works with Beads 1.3.x and 1.4.x. [Stop and back up every store](https://docs.gascity.com/getting-started/upgrading)
+**Upgrading?** [Gas City 1.5.4](https://github.com/gastownhall/gascity/releases/tag/v1.5.4)
+works with Beads 1.3.x and 1.4.x. [Stop and back up every store](docs/getting-started/upgrading.md)
 before `brew upgrade`. Homebrew can upgrade Beads and Dolt together.
 
 ## Get it running
@@ -44,7 +44,7 @@ each rig for `.beads/.local_version`. This records a CLI version and
 cannot confirm the schema. If `bd` is 1.4 and a file says 1.3, stop and
 report the affected paths and possible migration. Even status checks
 can change store files. Follow the
-[upgrade guide](https://docs.gascity.com/getting-started/upgrading).
+[upgrade guide](docs/getting-started/upgrading.md).
 Never migrate a store as part of setup.
 
 For a new city, use macOS or Linux, [Homebrew](https://brew.sh), Git and
@@ -89,7 +89,7 @@ dashboard is at `http://127.0.0.1:8372/`.
 Continue to step 4 even if startup ends at `Adopting sessions...`.
 For the first few minutes, `gc status` may show partial results or
 `gc doctor` may report a stopped store. If that persists, see
-[Startup checks](https://docs.gascity.com/getting-started/troubleshooting#a-new-city-is-still-setting-up).
+[Startup checks](docs/getting-started/troubleshooting.md#a-new-city-is-still-setting-up).
 
 **4. Add a project.** Gas City calls a registered project a **rig**.
 The agent will edit it directly. Continue only if `gc rig add` succeeds.
@@ -125,7 +125,7 @@ cd ~/my-city && gc bd show gcg-1025 --json | jq -er '.[0].status'
 git -C ~/hello-world show HEAD:hello.sh
 ```
 
-On 1.5.2, **Finalize workflow** can stay open after the agent finishes.
+On 1.5.4, **Finalize workflow** can stay open after the agent finishes.
 If this query prints one ID, run `gc convoy control <that-step-ID>` and
 check progress again. If it prints nothing, the agent may still be working.
 
@@ -136,49 +136,17 @@ gc ready --json --metadata-field gc.root_bead_id=gcg-1025 \
 
 If the run fails or the script is missing, report that with the run link.
 
-Use this same city to [run the three-agent formula](https://docs.gascity.com/getting-started/quickstart#4-run-the-team)
-or continue with [Tutorial 01](https://docs.gascity.com/tutorials/01-cities-and-rigs#looking-inside).
+Use this same city to [run the three-agent formula](docs/getting-started/quickstart.md#4-run-the-team)
+or continue with [Tutorial 01](docs/tutorials/01-cities-and-rigs.md#looking-inside).
 
 **Stop the example** with `gc stop ~/my-city`. To resume, run `gc start ~/my-city`.
-The [uninstall instructions](https://docs.gascity.com/getting-started/installation#uninstalling-via-homebrew)
+The [uninstall instructions](docs/getting-started/installation.md#uninstalling-via-homebrew)
 also cover the shared supervisor.
 
 **Get help:** see
-[Troubleshooting](https://docs.gascity.com/getting-started/troubleshooting),
+[Troubleshooting](docs/getting-started/troubleshooting.md),
 ask on [Discord](https://discord.gg/xHpUGUzZp2), or open a
 [GitHub issue](https://github.com/gastownhall/gascity/issues).
-
-## What You Get
-
-Gas City is open source under the MIT license and stewarded by
-[Gas City, Inc.](https://gascity.com).
-
-- An orchestrator that runs formulas as graphs: it breaks a job into beads,
-  fans the ready ones out to many agents at once, gates each step on its
-  dependencies and reviews, retries failures, and finishes outside your session
-- Work that survives crashes, tracked as beads in a versioned store
-- A dashboard for watching runs, agents, and beads live
-- Orders that run formulas on a schedule or in response to events
-- Packs that package agents, formulas, and orders for reuse across cities
-- Any mix of coding agents (Claude Code, Codex, Gemini, and more) and runtimes
-  (tmux, subprocess, ACP, Kubernetes)
-
-## Coming from Gas Town?
-
-Read [Coming from Gas Town?](https://docs.gascity.com/getting-started/coming-from-gastown). It
-maps Town roles, commands, plugins, convoys, and directory habits onto Gas
-City's primitive-first model.
-
-## Documentation
-
-📖 **Read the docs online: [docs.gascity.com](https://docs.gascity.com)**
-
-- [Installation](https://docs.gascity.com/getting-started/installation)
-- [Quickstart](https://docs.gascity.com/getting-started/quickstart)
-- [How Gas City Works](https://docs.gascity.com/getting-started/how-gas-city-works)
-- [Tutorials](https://docs.gascity.com/tutorials/index): seven numbered
-  lessons, from cities and rigs through formulas, beads, and orders
-- [Reference](https://docs.gascity.com/reference/index)
 
 ## Sponsors
 
@@ -209,9 +177,8 @@ See the full install guide at [docs/getting-started/installation.md](docs/gettin
 
 ### Prerequisites
 
-These requirements apply to `main`. For released binaries, see
-[Installation](https://docs.gascity.com/getting-started/installation#prerequisites). `gc init` and `gc start`
-check for the runtime ones and report any that are missing.
+Gas City requires the following tools on your system. `gc init` and
+`gc start` check for these automatically and report any that are missing.
 
 | Dependency | Required | Min Version | Install (macOS) | Install (Linux) |
 |------------|----------|-------------|-----------------|-----------------|

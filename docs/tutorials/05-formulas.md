@@ -198,12 +198,15 @@ Slung mc-79s → worker
 ```
 
 `Created: 7` is the root plus your five steps plus the finalize step, each with
-its own bead ID. The `gcg-` IDs here are from a split city. In a
-single-store city, expect the work ledger's prefix instead. Use the IDs
-your command prints ([Tutorial 06](/tutorials/06-beads) explains storage).
-Nothing routes a cooked workflow, and `gc sling` won't
-route one by hand: it routes work beads, the tasks you and your agents reason
-about. To run a formula, sling it as shown above.
+its own bead ID. Slinging the cooked root routes it like any other bead — and
+because that's a plain bead sling, you get an auto-convoy tracking it (the
+`--formula` path doesn't create one).
+
+Cook in the scope where the work belongs. Running `gc formula cook` inside a rig
+directory creates the beads in that rig's store (`mp-` prefixes for
+`my-project`), and `gc sling` refuses to route a rig's bead to an agent that
+reads a different store. We cooked in the city, so the city-scoped `worker` can
+take it.
 
 ## Variables
 

@@ -70,8 +70,8 @@ print `Hello, Ada!`.
 - `test` writes `test-greet.sh` in parallel.
 - `verify` waits for both files, runs the test and writes `RESULT.md`.
 
-If you enabled split storage on 1.5.2, [check the roles pack](/getting-started/troubleshooting#the-writers-keep-reporting-issue-not-found)
-before starting. Skip this check for a default 1.5.2 city.
+If you enabled split storage on 1.5.4, [check the roles pack](/getting-started/troubleshooting#the-writers-keep-reporting-issue-not-found)
+before starting. Skip this check for a default 1.5.4 city.
 
 Paste the whole block to save and run `hello-team`. If you chose
 Codex or Gemini, change `hello-world/claude` on the last line to

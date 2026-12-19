@@ -41,13 +41,13 @@ Run its command in your terminal to check that you can start a session.
 Agents also need `python3` on your `PATH` to claim tasks.
 
 For a new city, use Beads (`bd`) 1.4.x and a stable Dolt release (2.6.0 or newer).
+A city or rig attached to Beads Cloud with `bd connect` needs `bd` 1.4.0 or newer.
 For an existing city, match the tools to your Gas City build.
 
 | Gas City | Supported Beads | Minimum Dolt |
 |---|---|---|
-| [1.5.2](https://github.com/gastownhall/gascity/releases/tag/v1.5.2) | 1.3.x | 2.1.0 |
-| 1.5.2 | 1.4.x | 2.6.0 |
-| Current `main` (source) | 1.4.x | 2.6.0 |
+| [1.5.4](https://github.com/gastownhall/gascity/releases/tag/v1.5.4) | 1.3.x | 2.1.0 |
+| 1.5.4 | 1.4.x | 2.6.0 |
 
 These versions apply to the default Dolt-backed provider. For manual installs,
 check the following tools too.
@@ -63,12 +63,8 @@ check the following tools too.
 | bd | Yes | See table | `brew install beads` | [releases](https://github.com/gastownhall/beads/releases) | Beads CLI |
 | flock | Yes | — | `brew install flock` | (built-in via util-linux) | File locking |
 | gh | Optional | — | `brew install gh` | [cli.github.com](https://cli.github.com/) | GitHub gate checks |
-| Go 1.26+ | Source only | 1.26 | `brew install go` | [golang.org](https://go.dev/dl/) | Compiler |
+| Go 1.26.12+ | Source only | 1.26.12 | `brew install go` | [golang.org](https://go.dev/dl/) | Compiler |
 | make | Source only | — | (built-in) | `apt install make` (or `build-essential`) | Drives `make install` |
-
-For split storage, put the actual `bd` binary on `PATH`. Gas City verifies
-its commands and flags. A wrapper or version-manager shim can prevent that
-check. See [Single-store cities](/getting-started/troubleshooting#gc-init-created-a-single-store-city).
 
 ## Direct download
 
@@ -84,10 +80,10 @@ Release tarballs are published for every tagged version. Supported platforms:
 ### Download and install
 
 Run these commands in an empty directory. This example pins the
-[1.5.2 release](https://github.com/gastownhall/gascity/releases/tag/v1.5.2).
+[1.5.4 release](https://github.com/gastownhall/gascity/releases/tag/v1.5.4).
 
 ```bash
-VERSION=1.5.2
+VERSION=1.5.4
 
 # Detect platform
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
@@ -150,12 +146,13 @@ Check `gc version` to confirm which binary your shell found. Consult the
 
 ## Build from source
 
-Building `main` requires `make`, Go 1.27.5+ and ICU development headers
+Building this release requires `make`, Go 1.26.12+ and ICU development headers
 (`brew install icu4c` on macOS or `apt install libicu-dev` on Linux).
 
 ```bash
 git clone https://github.com/gastownhall/gascity.git
 cd gascity
+git checkout v1.5.4   # omit to build main
 make install        # builds and installs to $(GOPATH)/bin/gc
 gc version
 ```

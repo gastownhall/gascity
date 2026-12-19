@@ -54,8 +54,8 @@ record survives. Check the repository for partial edits before retrying.
 Gas City also uses beads for mail, sessions and **convoys** (groups of
 related work). Run `gc storage status` in your city to see where they live.
 
-- **Single store** (the 1.5.2 default). All beads live in the work ledger.
-- **Split storage** (the default for new local cities on `main`). The work
+- **Single store** (the default). All beads live in the work ledger.
+- **Split storage** (optional). The work
   ledger holds tasks, bugs and convoys. A local SQLite store under `.gc/store`
   holds sessions, mail, workflow steps, order runs and queued nudges.
   Gas City reads both stores. Raw `bd` reads only the work ledger.

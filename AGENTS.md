@@ -8,7 +8,8 @@ provides only infrastructure. The core principle: **ZERO hardcoded roles.**
 The SDK has no built-in Mayor, Deacon, Polecat, or any other role. If a
 line of Go references a specific role name, it's a bug.
 
-Packs can implement Gas Town, Ralph or Claude Code Agent Teams.
+You can build Gas Town in Gas City, or Ralph, or Claude Code Agent Teams,
+or any other orchestration pack — via specific configurations.
 
 **Why Gas City exists:** Gas Town proved multi-agent orchestration works,
 but all its roles are hardwired in Go code. Steve realized the way work is
@@ -16,7 +17,12 @@ expressed — as beads composed into formulas — was powerful enough to abstrac
 roles into configuration. Gas City extracts that insight into an SDK where Gas
 Town becomes one configuration among many.
 
-Read the rules beside the code before changing it.
+## Running Gas City instead of changing it
+
+- Asked to "set this up", run or try Gas City: follow README "Get it running" through step 5 (no build).
+- Asked to start an existing city: read README "Existing city" before opening any store.
+
+## Current integration mission
 
 This fork is integrating **Gas City + T3 Code + a DoltLite-backed beads
 store**. The target is not a permanent divergence from upstream Gas City.
@@ -24,28 +30,7 @@ The target is a maintainable integration branch whose useful changes can
 track upstream easily and whose fork-specific behavior is isolated behind
 small, obvious ownership boundaries.
 
-| When you touch | Read first |
-|---|---|
-| "Set this up", run or try | README "Get it running" through step 5 (no build) |
-| Start an existing city | README "Existing city" before opening stores |
-| `internal/api/`, `internal/events/`, `internal/extmsg/`, CLI code that constructs events or calls the API client, the OpenAPI spec, or the dashboard | `internal/api/AGENTS.md` |
-| `internal/config/` (agent or rig config fields) | `internal/config/AGENTS.md` |
-| `internal/runtime/k8s/` | `internal/runtime/k8s/AGENTS.md` |
-| `internal/session/` | `internal/session/AGENTS.md` |
-| `internal/sessionlog/` | `internal/sessionlog/AGENTS.md` |
-| `internal/runtime/acp/` | `internal/runtime/acp/AGENTS.md` |
-| Session creation or lifecycle from `cmd/gc` or `internal/api` | `internal/worker/AGENTS.md` |
-| `internal/cliauth/`, `gc login`, `gc whoami` | `internal/cliauth/AGENTS.md` |
-| `scripts/`, test runners, or git hooks | `scripts/AGENTS.md` |
-| Any test | `TESTING.md` |
-| Anything under `docs/` | `.claude/skills/gascity-docs/SKILL.md` |
-| New SDK surface or a new primitive | `engdocs/contributors/primitive-test.md` |
-| A controller or session reconciler incident | `engdocs/contributors/reconciler-debugging.md` (use `gc trace`) |
-| Worktree isolation or worker cleanup | `engdocs/archive/backlogs/worktree-roadmap.md` (lifecycle and cleanup-bug lessons) |
-| A `release-gates/*.md` deploy gate | `engdocs/contributors/release-gate-criteria-conventions.md` |
-| Bazel builds | `engdocs/bazel-quickstart.md` |
-| Where a package lives | `engdocs/contributors/codebase-map.md`, then `go doc` |
-| What is planned | `ROADMAP.md` |
+When working here, assume three codebases matter:
 
 - **This repo** (`/data/projects/gascity`): the Gas City SDK and the fork
   integration layer.

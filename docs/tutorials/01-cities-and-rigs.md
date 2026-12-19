@@ -148,7 +148,7 @@ The `[workspace]` section in `city.toml` sets shared runtime defaults such as
 the provider. The `[providers.claude]` table registers your chosen provider
 against the builtin `claude` preset. The `[defaults.rig.imports]` table lists
 packs that every rig you add imports automatically. A `[storage]` section is
-optional in Gas City 1.5.2. If yours has one, `gc storage status` shows which
+optional in Gas City 1.5.4. If yours has one, `gc storage status` shows which
 beads live in the work ledger and which live in local SQLite. See
 [How Gas City Works](/getting-started/how-gas-city-works#bead).
 

@@ -13,12 +13,10 @@ classes to a local SQLite database. This keeps session and messaging traffic
 from competing with work queries. On one production-scale city, reads of
 infrastructure beads were 130–250× faster.
 
-Run `gc storage status` first. Split storage is optional on Gas City 1.5.2.
-New local cities on `main` default to split storage. If yours is already
-split, there is nothing to move.
+Run `gc storage status` first. Split storage is optional on Gas City 1.5.4,
+and new cities start single-store. If yours is already split, there is
+nothing to move.
 
-This runbook covers the current `main` build. On 1.5.2, use the
-[runbook for that release](https://github.com/gastownhall/gascity/blob/v1.5.2/docs/runbooks/split-storage-classes.md).
 For a Beads version change, follow [Upgrading an existing city](/getting-started/upgrading)
 separately.
 

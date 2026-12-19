@@ -81,8 +81,7 @@ Gas City–managed server.
 A schema change affects every client sharing a database. An older client
 can still write to a migrated store and damage it. Before changing Beads,
 follow [Upgrading an existing city](/getting-started/upgrading). Gas City
-1.5.2 prints per-store migration commands on startup. Builds from `main`
-also support [custom migration commands](/getting-started/upgrading#name-the-migrator-you-trust).
+1.5.4 prints per-store migration commands on startup.
 
 ## Doctor Repair And Migration
 

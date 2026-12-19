@@ -1,12 +1,6 @@
 # 0002 — City Cockpit Overview
 
-Status: Finished in Gas City. Archived 2026-12-15.
-
-[The dashboard](https://github.com/gastownhall/gascity/pull/4261) and
-[the counts-only endpoint](https://github.com/gastownhall/gascity/pull/4267)
-shipped in July. The [current design](../../architecture/city-cockpit.md)
-records the embedded dashboard's API calls and tests. The dashboard screenshot
-pass remains a separate [docs task](../0001-docs-quality-improvements.md#3-dashboard-screenshot-pass-needs-chris-in-the-loop).
+Status: implemented · 2026-07-14
 
 ## Intent
 

@@ -3,7 +3,7 @@
   "theme": "linden",
   "name": "Gas City Docs",
   "banner": {
-    "content": "Getting started & tutorials use [1.5.2](https://github.com/gastownhall/gascity/releases/tag/v1.5.2) · [Upgrade](/getting-started/upgrading) · [Generated docs (main)](/reference/index#generated-docs)",
+    "content": "Getting started & tutorials use [1.5.4](https://github.com/gastownhall/gascity/releases/tag/v1.5.4) · [Upgrade](/getting-started/upgrading)",
     "dismissible": false,
     "type": "info"
   },
@@ -159,7 +159,8 @@
           "getting-started/how-gas-city-works",
           "getting-started/coming-from-gastown",
           "getting-started/faq",
-          "getting-started/troubleshooting"
+          "getting-started/troubleshooting",
+          "getting-started/upgrading"
         ]
       },
       {
