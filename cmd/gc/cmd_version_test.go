@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"runtime/debug"
+	"strings"
 	"testing"
 )
 
@@ -158,5 +160,25 @@ func TestResolveBuildMetadataDirtinessFollowsCommitIdentity(t *testing.T) {
 				t.Fatalf("commit = %q, want %q", commit, tt.want)
 			}
 		})
+	}
+}
+
+func TestRootVersionFlag(t *testing.T) {
+	origVersion, origCommit, origDate := version, commit, date
+	version, commit, date = "1.5.1", "abc1234", "2026-12-12T00:00:00Z"
+	t.Cleanup(func() {
+		version, commit, date = origVersion, origCommit, origDate
+	})
+
+	var stdout, stderr bytes.Buffer
+	root := newRootCmd(&stdout, &stderr)
+	root.SetArgs([]string{"--version"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("gc --version failed: %v (stderr=%q)", err, stderr.String())
+	}
+	got := strings.TrimSpace(stdout.String())
+	want := "gc version 1.5.1 (commit: abc1234, built: 2026-12-12T00:00:00Z)"
+	if got != want {
+		t.Fatalf("gc --version stdout = %q, want %q", got, want)
 	}
 }
