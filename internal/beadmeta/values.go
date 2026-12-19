@@ -23,6 +23,8 @@ const (
 	KindScopeCheck       = "scope-check"
 	KindWorkflowFinalize = "workflow-finalize"
 
+	KindReviewQuorumFinalize = "review-quorum-finalize"
+
 	// Structural graph-node kinds: compiled into graphs, never dispatched as
 	// control beads (the dispatch switch hard-errors on them).
 	KindScope    = "scope"

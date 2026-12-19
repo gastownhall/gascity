@@ -202,10 +202,11 @@ like mol-polecat-commit, mol-polecat-report, or mol-polecat-work instead.
 Reads a pre-rendered meta-prompt from disk, generates an agent prompt
 template, and writes it to a destination path.
 
-**mol-review-quorum** — Graph-first review quorum scaffold. Fans out two
-read-only reviewer lanes (lane IDs, providers, models, and dispatch
-targets supplied by formula variables), then routes a synthesis agent to
-combine their durable structured outputs.
+**mol-review-quorum** — One-pass quorum with two independent read-only
+review lanes. Supply full `base_ref` and `head_ref` commit IDs, the complete
+changed path set in `review_paths`, and each lane's identity and target.
+The controller writes coverage, verdict, and verified findings on the
+synthesis step. Human approval uses that result as evidence.
 
 **mol-scoped-work** — Graph-first worktree lifecycle; the built-in v2
 workflow prototype. Models work as an explicit DAG with a durable `body`

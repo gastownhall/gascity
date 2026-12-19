@@ -298,15 +298,30 @@ const (
 	RequiredArtifactMetadataKey         = "gc.required_artifact"
 	RequiredArtifactsMetadataKey        = "gc.required_artifacts"
 	ReviewGateMetadataKey               = "gc.review_gate"
-	RetryAttemptMetadataKey             = "gc.retry_attempt" // see attempt.go
-	RetryCountMetadataKey               = "gc.retry_count"
-	RetryFromMetadataKey                = "gc.retry_from"
-	RetrySessionRecycledMetadataKey     = "gc.retry_session_recycled"
-	RetryStateMetadataKey               = "gc.retry_state"
-	RigRootMetadataKey                  = "gc.rig_root"
-	RootBeadIDMetadataKey               = "gc.root_bead_id"
-	RootSettleFailedAtMetadataKey       = "gc.root_settle_failed_at"
-	RootSettleFailedMetadataKey         = "gc.root_settle_failed"
+
+	// The core review quorum stamps the requested scope and lane identities
+	// on its controller step and the lane ID on each retry-managed review.
+	ReviewQuorumBaseRefMetadataKey         = "gc.review_quorum_base_ref"
+	ReviewQuorumHeadRefMetadataKey         = "gc.review_quorum_head_ref"
+	ReviewQuorumLaneMetadataKey            = "gc.review_quorum_lane"
+	ReviewQuorumLaneOneIDMetadataKey       = "gc.review_quorum_lane_one_id"
+	ReviewQuorumLaneOneModelMetadataKey    = "gc.review_quorum_lane_one_model"
+	ReviewQuorumLaneOneProviderMetadataKey = "gc.review_quorum_lane_one_provider"
+	ReviewQuorumLaneTwoIDMetadataKey       = "gc.review_quorum_lane_two_id"
+	ReviewQuorumLaneTwoModelMetadataKey    = "gc.review_quorum_lane_two_model"
+	ReviewQuorumLaneTwoProviderMetadataKey = "gc.review_quorum_lane_two_provider"
+	ReviewQuorumPathsMetadataKey           = "gc.review_quorum_paths"
+	ReviewQuorumSubjectMetadataKey         = "gc.review_quorum_subject"
+
+	RetryAttemptMetadataKey         = "gc.retry_attempt" // see attempt.go
+	RetryCountMetadataKey           = "gc.retry_count"
+	RetryFromMetadataKey            = "gc.retry_from"
+	RetrySessionRecycledMetadataKey = "gc.retry_session_recycled"
+	RetryStateMetadataKey           = "gc.retry_state"
+	RigRootMetadataKey              = "gc.rig_root"
+	RootBeadIDMetadataKey           = "gc.root_bead_id"
+	RootSettleFailedAtMetadataKey   = "gc.root_settle_failed_at"
+	RootSettleFailedMetadataKey     = "gc.root_settle_failed"
 	// RootStoreRefMetadataKey records the SCOPE a graph tree runs in:
 	// city:<name> or rig:<name>. It is never a location. On a split city every
 	// graph bead lives in the city binding whatever its scope (the S4
@@ -776,6 +791,17 @@ var KnownMetadataKeys = []string{
 	RequiredArtifactMetadataKey,
 	RequiredArtifactsMetadataKey,
 	ReviewGateMetadataKey,
+	ReviewQuorumBaseRefMetadataKey,
+	ReviewQuorumHeadRefMetadataKey,
+	ReviewQuorumLaneMetadataKey,
+	ReviewQuorumLaneOneIDMetadataKey,
+	ReviewQuorumLaneOneModelMetadataKey,
+	ReviewQuorumLaneOneProviderMetadataKey,
+	ReviewQuorumLaneTwoIDMetadataKey,
+	ReviewQuorumLaneTwoModelMetadataKey,
+	ReviewQuorumLaneTwoProviderMetadataKey,
+	ReviewQuorumPathsMetadataKey,
+	ReviewQuorumSubjectMetadataKey,
 	RetryAttemptMetadataKey,
 	RetryCountMetadataKey,
 	RetryFromMetadataKey,

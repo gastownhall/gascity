@@ -66,32 +66,22 @@ Store.MolCook / Store.MolCookOn
 
 ### Review Quorum Formula
 
-`internal/bootstrap/packs/core/formulas/mol-review-quorum.toml` is a Gas
-City-owned review quorum formula scaffold. It declares
-`formula_compiler = ">=2.0.0"`, not a separate lifecycle controller. The graph
-has exactly two reviewer lanes, with lane IDs, providers, models, and dispatch
-targets supplied by formula variables, followed by a configured synthesis step.
+`internal/bootstrap/packs/core/formulas/mol-review-quorum.toml` declares
+`formula_compiler = ">=2.0.0"` and dispatches two independent read-only
+review lanes. Instantiate it with full commit IDs in `base_ref` and
+`head_ref` and the complete changed path set as a JSON array in
+`review_paths`. The lane variables configure each ID, provider family,
+model, and dispatch target. Select targets with read-only repository access.
 
-The reviewer lane identity and runtime binding are intentionally configured in
-one obvious place: formula vars. `lane_one_id`, `lane_one_provider`,
-`lane_one_model`, `lane_one_target`, `lane_two_id`, `lane_two_provider`,
-`lane_two_model`, and `lane_two_target` are required when the formula is
-instantiated. The synthesis dispatch target is configured separately through
-`synthesis_target`. Each reviewer lane has `[steps.retry] max_attempts = 3` and
-`on_exhausted = "soft_fail"` so transient provider exhaustion degrades quorum
-coverage instead of failing the whole formula. The synthesis step is hard-fail
-because it is responsible for persisting the final durable state.
+Each lane has a three-attempt retry budget for transient execution failures.
+Soft failure at retry exhaustion lets synthesis run and record incomplete
+coverage. The lane publishes the reviewed scope, identity, verdict, findings,
+evidence, usage, and read-only report in `gc.output_json` on its attempt.
 
-Reviewer output is structured for future automation. Lanes must write
-`lane_id`, `provider`, `model`, `verdict`, `summary`, `findings_count`,
-`findings`, `evidence`, `usage`, `read_only_enforcement`, `mutations_delta`,
-`failure_class`, and `failure_reason`; synthesis preserves lane provenance and
-writes a
-`review-quorum.summary.v1` output. `internal/reviewquorum` defines the durable
-Go contract and finalizer, but the current formula synthesis step is
-agent-executed and does not call `reviewquorum.Finalize` directly. Future
-`dx-review summarize` compatibility can consume that state, but `dx-review` is
-not the lifecycle owner.
+The controller uses `reviewquorum.FinalizeReview` to validate both outputs
+and publish the durable `review-quorum.summary.v1` result on the synthesis
+step. The result retains verified findings with lane provenance. Incomplete
+coverage blocks the workflow. Human approval remains a separate gate.
 The summary `findings_count` is deduplicated, top-level `mutations_delta` is
 reserved for synthesis-created changes, and reviewer mutation deltas stay under
 the corresponding lane. Go finalizer lane failures use
@@ -193,7 +183,7 @@ Closed wisps are purged by the controller's wisp GC in
 | `internal/beads/memstore.go` | Simplified in-memory molecule creation |
 | `internal/beads/filestore.go` | Persistent wrapper over `MemStore` |
 | `internal/convergence/formula.go` | Convergence-specific formula validation |
-| `internal/bootstrap/packs/core/formulas/mol-review-quorum.toml` | Core two-lane review quorum formula scaffold |
+| `internal/bootstrap/packs/core/formulas/mol-review-quorum.toml` | Core one-pass review quorum formula |
 
 ## Configuration
 
