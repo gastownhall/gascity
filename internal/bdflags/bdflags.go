@@ -45,8 +45,9 @@ var globalBoolFlags = map[string]bool{
 
 // valueFlagsBySub holds each subcommand's value-consuming flags (beyond the
 // global set), keyed by subcommand: a single word ("update") or, for
-// compound bd subcommands, "parent child" ("mol pour"). The key set here
-// defines every subcommand this package knows about — see Known/Subcommands.
+// compound bd subcommands, all command words joined by spaces ("mol pour" or
+// "mol wisp gc"). The key set here defines every subcommand this package knows
+// about — see Known/Subcommands.
 //
 // Sourced from `bd <sub> --help` (bd 1.3.4, 2026-11-04, and bd 1.3.0
 // Enterprise, 2026-10-26: TestBdFlagManifestCurrent passes against both).
@@ -144,6 +145,14 @@ var valueFlagsBySub = map[string]map[string]bool{
 	"mol wisp": {
 		"--var": true,
 	},
+	// gc is a command nested below "mol wisp", transcribed from the pinned
+	// inventories (identical in bd 1.3.4, 1.3.2 and 1.3.0 Enterprise;
+	// TestNestedFlagSetsMatchThePinnedInventories). Discovery can read them
+	// from `bd mol wisp gc --help` but falls back to this table when bd is
+	// unavailable, so they stay pinned here.
+	"mol wisp gc": {
+		"--age": true, "--exclude-type": true,
+	},
 	"mol burn": {},
 	// The comment verbs, transcribed from the pinned inventories (identical
 	// in bd 1.3.4, 1.3.2 and 1.3.0 Enterprise;
@@ -222,6 +231,9 @@ var boolFlagsBySub = map[string]map[string]bool{
 	},
 	"mol wisp": {
 		"--dry-run": true, "--root-only": true,
+	},
+	"mol wisp gc": {
+		"--all": true, "--closed": true, "--dry-run": true, "-f": true, "--force": true,
 	},
 	"mol burn": {
 		"--dry-run": true, "--force": true,
