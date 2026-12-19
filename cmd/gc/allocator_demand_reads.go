@@ -60,6 +60,10 @@ type demandReads interface {
 	// ClosedNamedIndex is the city store's closed named-session index
 	// (readyAssignedWorkAssignees). It reads closed history.
 	ClosedNamedIndex(store beads.Store) (session.ClosedNamedSessionBeadIndex, error)
+	// Now is the pass clock: the one instant every time-dependent demand
+	// verdict of this pass is judged at (a future gc.budget_deferred_until
+	// hold, for one). A pass that carries no clock answers the wall clock.
+	Now() time.Time
 }
 
 // demandReadsOrLegacy treats a nil reads as legacy.
@@ -75,7 +79,10 @@ func (c *readyDemandCache) demandReads() demandReads {
 	if c == nil {
 		return legacyDemandReads{}
 	}
-	return demandReadsOrLegacy(c.reads)
+	if c.reads == nil {
+		return legacyDemandReads{now: c.decisionTime}
+	}
+	return c.reads
 }
 
 // newReadyDemandCacheWithReads is newReadyDemandCache for a pass that reads
@@ -87,7 +94,17 @@ func newReadyDemandCacheWithReads(reads demandReads) *readyDemandCache {
 }
 
 // legacyDemandReads is the legacy reconciler's demand reads, call for call.
-type legacyDemandReads struct{}
+// now is the pass clock the legacy builder pins through
+// readyDemandCache.withDecisionTime; zero means the wall clock.
+type legacyDemandReads struct{ now time.Time }
+
+// Now returns the pinned pass clock, or the wall clock when none is pinned.
+func (r legacyDemandReads) Now() time.Time {
+	if r.now.IsZero() {
+		return time.Now()
+	}
+	return r.now
+}
 
 func (legacyDemandReads) RawOpen(store beads.Store) ([]beads.Bead, error) {
 	return listOpenForControllerDemandLive(store)
@@ -188,6 +205,9 @@ func newV2DemandReads(now time.Time, rec *externalReadsRecording) *v2DemandReads
 		memo: make(map[demandLegRead]*readyDemandEntry),
 	}
 }
+
+// Now returns the instant newV2DemandReads was built at: the v2 pass clock.
+func (r *v2DemandReads) Now() time.Time { return r.now }
 
 func (r *v2DemandReads) RawOpen(store beads.Store) ([]beads.Bead, error) {
 	cache, exact := demandLegCache(store)

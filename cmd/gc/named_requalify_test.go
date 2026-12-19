@@ -793,7 +793,7 @@ func requalifyNamedDemand(t *testing.T, cfg *config.City, rows ...beads.Bead) ma
 	work := []beads.Bead{{ID: "w-1", Title: "hon gate", Type: "task", Status: "in_progress", Assignee: requalifyBare}}
 	var stderr bytes.Buffer
 	return computeNamedSessionDemand(cfg.EffectiveCityName(), t.TempDir(), cfg, nil, newSessionBeadSnapshot(rows),
-		nil, nil, work, nil, nil, nil, &stderr).workReady
+		nil, nil, work, nil, nil, nil, time.Now().UTC(), &stderr).workReady
 }
 
 // A claim under the bare leaf is named demand only through the row that owns

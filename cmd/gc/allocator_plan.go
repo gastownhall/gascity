@@ -130,7 +130,7 @@ func (p *decidePass) demand() {
 	}
 	p.named = computeNamedSessionDemandOn(p.in.CityName, p.in.CityPath, p.cfg, func() []string { return refs }, canonical,
 		p.in.SuspendedRigPaths, p.in.Demand.NamedDefault, p.in.Demand.AssignedWork, p.in.Demand.AssignedStoreRefs,
-		p.in.Demand.ReadyAssigned, p.merged.ScaleCheckCounts, io.Discard)
+		p.in.Demand.ReadyAssigned, p.merged.ScaleCheckCounts, p.in.Now.UTC(), io.Discard)
 }
 
 // traceClaimedDemand names each template's default-probe rows gather dropped
