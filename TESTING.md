@@ -150,7 +150,8 @@ package and for any selection step that fails. A changed package without a
 BUILD file fails the run until `make bazel-sync` writes one.
 `make check-affected AFFECTED_ACTION=plan` prints the selection without
 running it. The selector is `scripts/affected-preflight`.
-`GO_TEST_BUDGET` (default `15m`) bounds the `go test` step, and a clone
+`GO_TEST_BUDGET` bounds the `go test` step (the fan-out's per-package budget,
+`20m` by default; set `GO_TEST_TIMEOUT` to change it), and a clone
 without an `origin/HEAD` symref should pass `AFFECTED_BASE=origin/main`.
 
 `//go:build integration` tests outside `test/integration` run in the
@@ -2148,6 +2149,16 @@ inherits Go's 10m. Raise it on a slow or heavily shared host:
 ```bash
 GO_TEST_TIMEOUT=30m make test-fast-parallel
 ```
+
+The unsharded sweeps, `make test-go` (behind `make check-go`) and
+`make test-mac`, read the same default through
+`scripts/go-test-budget` and take the same override
+(`GO_TEST_TIMEOUT=30m make test-go`). They used to carry their own 15m:
+`cmd/gc` crossed it on a loaded host with every test passing, and
+the gate could only report a red with no failing test to name. When a
+package does hit its budget, `scripts/go-test-observable` prints the test
+binary's own "running tests" header and the count of top-level tests that
+started but never finished, ahead of the goroutine dump.
 
 For one package, shard top-level Go tests directly:
 
