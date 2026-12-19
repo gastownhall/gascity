@@ -2828,7 +2828,7 @@ calls = 1
 [[count]]
 path = "internal/runtime/proctable/kill_unix_test.go"
 resource = "subprocess"
-calls = 2
+calls = 4
 
 [[count]]
 path = "internal/runtime/proctable/kill_windows_test.go"
