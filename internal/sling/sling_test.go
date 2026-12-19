@@ -3432,7 +3432,7 @@ func TestSourceWorkflowLaunchRollbackRestoresSourceRouting(t *testing.T) {
 	deps = withStore(deps, store)
 	a := config.Agent{Name: "polecat", MaxActiveSessions: intPtr(5)}
 
-	_, err = withSourceWorkflowLaunchLock(context.Background(), deps, source.ID, false, func() (pendingSourceWorkflowLaunch, error) {
+	_, err = withSourceWorkflowLaunchLock(context.Background(), deps, source.ID, "", false, func() (pendingSourceWorkflowLaunch, error) {
 		return pendingGraphWorkflowLaunch(root.ID, source.ID, source.ID, "", a, "batch", "graph-work", deps), nil
 	})
 	if err == nil || !strings.Contains(err.Error(), "not visible") {
@@ -3697,10 +3697,10 @@ func TestRollbackGraphV2ReplacementLaunchRestoresReplacedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = rollbackGraphV2ReplacementLaunch(beadstest.Graph(store), replacement.ID, graphV2ReplacementSnapshot{
+	err = rollbackGraphV2ReplacementLaunch(beadstest.Graph(store), "BL-1", replacement.ID, graphV2ReplacementSnapshot{
 		rootID:    replaced.ID,
 		snapshots: snapshots,
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("rollbackGraphV2ReplacementLaunch: %v", err)
 	}
@@ -4008,13 +4008,8 @@ func TestSlingAttachGraphFormulaConvoyFirstNoExistingRootProceeds(t *testing.T) 
 // --force as the override for exactly this ConflictError, so the guard added
 // for #5420 must not become the one conflict class --force cannot clear.
 //
-// Note what --force does here today: it launches a SECOND live root beside
-// the first rather than superseding it. That is unchanged pre-existing
-// behavior on this path -- snapshotGraphV2ReplacementRoot keys the
-// replacement on RootKey(inputConvoyID, ...), and a bare-bead `--on` mints a
-// fresh synthetic input convoy per launch, so the prior root is never the
-// replacement candidate. Making --force supersede instead is filed as
-// follow-up, not attempted here.
+// --force supersedes the prior root rather than launching beside it
+// (TestWorkflowForceReplacement pins the retirement, #8707).
 func TestSlingAttachGraphFormulaForceRelaunchesDespiteLiveConvoyTrackedRoot(t *testing.T) {
 	deps := graphV2ConvoyFirstSlingTestConfig(t)
 	source, err := deps.Store.Create(beads.Bead{ID: "BL-42", Title: "work", Type: "task", Status: "open"})
