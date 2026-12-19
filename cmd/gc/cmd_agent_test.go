@@ -376,7 +376,7 @@ schema = 2
 	}
 	output := err.Error()
 	for _, want := range []string{
-		"unsupported PackV1 [[agent]] tables",
+		"unsupported PackV1 [[agent]] table for \"worker\"",
 		"unsupported PackV1 [packs] entries",
 		"unsupported PackV1 workspace.includes",
 		"unsupported PackV1 workspace.default_rig_includes",
