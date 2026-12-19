@@ -5327,6 +5327,20 @@ func (cr *CityRuntime) recordPreservedShutdownTrace() {
 	})
 }
 
+// shutdownStoreAfterProbe makes the shutdown's first session-store read, the
+// same probe the standalone stop makes. It reports whether the store answered
+// the session listing. When the store refused, it prints one notice and
+// returns an empty store with errBeadStoreDroppedForStop, so the shutdown
+// reads the store no further. The refusal itself is printed by
+// markCityStopSessionSleepReason.
+func shutdownStoreAfterProbe(store beads.SessionStore, stderr io.Writer) (beads.SessionStore, error) {
+	if markCityStopSessionSleepReason(sessionpkg.NewStore(store), stderr) {
+		return store, nil
+	}
+	fmt.Fprintln(stderr, "gc stop: bead store unavailable, stopping sessions without bead bookkeeping (session sleep reasons are not recorded)") //nolint:errcheck // best-effort warning
+	return beads.SessionStore{}, errBeadStoreDroppedForStop
+}
+
 // shutdown performs graceful two-pass agent shutdown for this city.
 // Safe to call multiple times (e.g., from both panic recovery and
 // normal shutdown) — only the first call takes effect.
@@ -5423,7 +5437,18 @@ func (cr *CityRuntime) shutdown() {
 		// as not-enumerated too: we did not see the whole fleet, so we must
 		// not kill-server on the strength of a subset.
 		sweepEnumerated := listErr == nil
-		store := cr.sessionsBeadStore()
+		// The first store read is the probe: a store that refuses it is dropped,
+		// so the sweeps and the per-name stops below do not each repeat the
+		// refusal and its provider health and recover cycle. A dropped store
+		// cannot list the fleet, so the shutdown keeps the server, as it does
+		// for a failed listing.
+		store, storeDropped := shutdownStoreAfterProbe(cr.sessionsBeadStore(), cr.stderr)
+		if storeDropped != nil {
+			// The recorded-sessions sweep reads the store, so it is unread
+			// here, as a failed sweep is: say so, and keep the server.
+			fmt.Fprintf(cr.stderr, "%s: shutdown could not read the city's recorded sessions, so sessions the runtime cannot list may still be running: %v\n", cr.logPrefix, storeDropped) //nolint:errcheck // best-effort stderr
+			sweepEnumerated = false
+		}
 		// A runtime that cannot enumerate its fleet (an exec pack whose list-running
 		// is unsupported answers an empty inventory) would otherwise leave every
 		// session this city started running past the stop. Also stop the city's
@@ -5452,7 +5477,7 @@ func (cr *CityRuntime) shutdown() {
 		// session beads. A runtime that lists slowly reaches the same overrun
 		// without the sweep.
 		var recorded []string
-		if cr.ownedCity.Load() && recordedSweepAllowed(cr.sp, attested, listErr) {
+		if cr.ownedCity.Load() && storeDropped == nil && recordedSweepAllowed(cr.sp, attested, listErr) {
 			var sweepErr error
 			recorded, sweepErr = storeRecordedRunningOutside(setOf(running), sessionFrontDoor(store.Store), cr.sp, attested, "shutdown", cr.stderr)
 			if sweepErr != nil {
@@ -5461,7 +5486,6 @@ func (cr *CityRuntime) shutdown() {
 			}
 			running = append(running, recorded...)
 		}
-		markCityStopSessionSleepReason(sessionFrontDoor(store.Store), cr.stderr)
 		gracefulStopAllWithForceSignal(running, setOf(recorded), cr.sp, gracefulTimeout, cr.rec, cr.cfg, store, cr.stdout, cr.stderr, cr.forceStopRequested)
 		if !asyncStartsDrained && cr.forceStopRequested() {
 			lateRunning, lateListErr := cr.sp.ListRunning("")
@@ -5474,7 +5498,9 @@ func (cr *CityRuntime) shutdown() {
 				}
 			}
 			if len(lateRunning) > 0 {
-				markCityStopSessionSleepReason(sessionFrontDoor(store.Store), cr.stderr)
+				if storeDropped == nil {
+					markCityStopSessionSleepReason(sessionFrontDoor(store.Store), cr.stderr)
+				}
 				gracefulStopAllWithForceSignal(lateRunning, nil, cr.sp, 0, cr.rec, cr.cfg, store, cr.stdout, cr.stderr, cr.forceStopRequested)
 			}
 		}
