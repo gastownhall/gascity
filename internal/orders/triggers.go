@@ -577,12 +577,46 @@ func MaxSeqFromLabels(labelSets [][]string) uint64 {
 	var maxSeq uint64
 	for _, labels := range labelSets {
 		for _, l := range labels {
-			if strings.HasPrefix(l, "seq:") {
-				if n, err := strconv.ParseUint(l[4:], 10, 64); err == nil && n > maxSeq {
-					maxSeq = n
-				}
+			if n, ok := parseSeqLabel(l); ok && n > maxSeq {
+				maxSeq = n
 			}
 		}
 	}
 	return maxSeq
+}
+
+// MaxSeqAtOrBelow reduces the seq:<N> labels of run records against the event
+// log head: cursor is the highest seq at or below head, discarded the highest
+// seq above it (0 when none is). A seq above the head was stamped against an
+// event log that has since restarted below it, so it marks a run but bounds
+// nothing in the current log. Labels that are not a valid seq are ignored, as
+// in MaxSeqFromLabels.
+func MaxSeqAtOrBelow(labelSets [][]string, head uint64) (cursor, discarded uint64) {
+	for _, labels := range labelSets {
+		for _, l := range labels {
+			n, ok := parseSeqLabel(l)
+			if !ok {
+				continue
+			}
+			if n > head {
+				discarded = max(discarded, n)
+			} else {
+				cursor = max(cursor, n)
+			}
+		}
+	}
+	return cursor, discarded
+}
+
+// parseSeqLabel returns the event seq a seq:<N> label carries.
+func parseSeqLabel(label string) (uint64, bool) {
+	rest, ok := strings.CutPrefix(label, "seq:")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(rest, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }

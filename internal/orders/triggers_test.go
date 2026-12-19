@@ -1005,6 +1005,37 @@ func TestMaxSeqFromLabelsEmpty(t *testing.T) {
 	}
 }
 
+// TestMaxSeqAtOrBelow pins the head-bounded reduction of run cursors: a seq
+// above the event head is reported as discarded, never as the cursor.
+func TestMaxSeqAtOrBelow(t *testing.T) {
+	tests := []struct {
+		name          string
+		labels        [][]string
+		head          uint64
+		wantCursor    uint64
+		wantDiscarded uint64
+	}{
+		{name: "nil", labels: nil, head: 5},
+		{name: "all at or below head", labels: [][]string{{"seq:2"}, {"seq:4", "order:x"}}, head: 5, wantCursor: 4},
+		{name: "equal to head is kept", labels: [][]string{{"seq:5"}}, head: 5, wantCursor: 5},
+		{name: "all above head", labels: [][]string{{"seq:999999"}, {"seq:6"}}, head: 5, wantDiscarded: 999999},
+		{name: "mixed", labels: [][]string{{"seq:3"}, {"seq:999999"}}, head: 5, wantCursor: 3, wantDiscarded: 999999},
+		{name: "zero head discards every positive seq", labels: [][]string{{"seq:1"}, {"seq:0"}}, head: 0, wantDiscarded: 1},
+		{name: "invalid values are ignored", labels: [][]string{{"seq:", "seq:-1", "seq:x", "seq:18446744073709551616", "sequence:3", "seq:2"}}, head: 5, wantCursor: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cursor, discarded := MaxSeqAtOrBelow(tt.labels, tt.head)
+			if cursor != tt.wantCursor || discarded != tt.wantDiscarded {
+				t.Fatalf("MaxSeqAtOrBelow(head %d) = (%d, %d), want (%d, %d)", tt.head, cursor, discarded, tt.wantCursor, tt.wantDiscarded)
+			}
+			if got, want := MaxSeqFromLabels(tt.labels), max(tt.wantCursor, tt.wantDiscarded); got != want {
+				t.Fatalf("MaxSeqFromLabels = %d, want the unbounded max %d", got, want)
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Cron time-zone handling (fix/cron-catchup-single-location; follow-up to the
 // #2721 catch-up scan).
