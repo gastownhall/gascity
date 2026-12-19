@@ -28,7 +28,7 @@ func TestDoltProcessArgsReadANonASCIIPathWhateverTheLocale(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := filepath.Join(dir, "dolt-config.yaml")
-	pid := startVerifyOurServerFake(t, dir, config)
+	pid := startVerifyOurServerFake(t, config)
 
 	for _, loc := range []struct{ name, key, value string }{
 		{"LC_ALL=C", "LC_ALL", "C"},

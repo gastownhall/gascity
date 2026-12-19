@@ -8,50 +8,32 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/pidutil"
 )
 
 // startVerifyOurServerFake starts a stand-in dolt sql-server whose command
-// line reads "<dir>/dolt sql-server --config <config>", like the server
+// line reads "dolt sql-server --config <config>", like the server
 // gc-beads-bd.sh launches, and stops it when the test ends.
-func startVerifyOurServerFake(t *testing.T, dir, config string) int {
+func startVerifyOurServerFake(t *testing.T, config string) int {
 	t.Helper()
-	fakeDolt := filepath.Join(dir, "dolt")
-	if _, err := os.Stat(fakeDolt); err != nil {
-		writeExecutable(t, fakeDolt, "#!/bin/sh\ntrap 'exit 0' TERM\nwhile :; do sleep 0.1; done\n")
-	}
-	cmd := exec.Command(fakeDolt, "sql-server", "--config", config)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start fake dolt: %v", err)
-	}
-	done := make(chan struct{})
-	go func() {
-		_ = cmd.Wait()
-		close(done)
-	}()
+	cmd := launchFakeDoltSQLServer(t, config, fakeDoltSQLServerShape{})
 	t.Cleanup(func() {
 		_ = cmd.Process.Kill()
-		<-done
+		_ = cmd.Wait()
 	})
 	return cmd.Process.Pid
 }
 
-// hostHasUTF8Locale reports whether `locale -a` lists a UTF-8 locale the
-// script knows to read ps output under.
+// hostHasUTF8Locale reports whether the host has one of the UTF-8 locales ps
+// output is read under. pidutil.UseUTF8Locale and the script's ps_utf8 know
+// the same four names, and UseUTF8Locale leaves cmd.Env nil when the host has
+// none of them.
 func hostHasUTF8Locale() bool {
-	out, err := exec.Command("locale", "-a").Output()
-	if err != nil {
-		return false
-	}
-	for _, loc := range strings.Fields(string(out)) {
-		switch loc {
-		case "C.UTF-8", "C.utf8", "en_US.UTF-8", "en_US.utf8":
-			return true
-		}
-	}
-	return false
+	var cmd exec.Cmd
+	pidutil.UseUTF8Locale(&cmd)
+	return cmd.Env != nil
 }
 
 // TestVerifyOurServerRecognizesItsServerWhateverTheLocale covers the
@@ -87,8 +69,8 @@ func TestVerifyOurServerRecognizesItsServerWhateverTheLocale(t *testing.T) {
 		t.Fatal(err)
 	}
 	ourConfig := filepath.Join(dir, "dolt-config.yaml")
-	ours := startVerifyOurServerFake(t, dir, ourConfig)
-	foreign := startVerifyOurServerFake(t, dir, filepath.Join(dir, "other-config.yaml"))
+	ours := startVerifyOurServerFake(t, ourConfig)
+	foreign := startVerifyOurServerFake(t, filepath.Join(dir, "other-config.yaml"))
 
 	locales := []struct {
 		name string
@@ -152,8 +134,8 @@ func TestFindDoltPIDFindsItsServerByPSWhateverTheLocale(t *testing.T) {
 		t.Fatal(err)
 	}
 	ourConfig := filepath.Join(dir, "dolt-config.yaml")
-	ours := startVerifyOurServerFake(t, dir, ourConfig)
-	startVerifyOurServerFake(t, dir, filepath.Join(dir, "other-config.yaml"))
+	ours := startVerifyOurServerFake(t, ourConfig)
+	startVerifyOurServerFake(t, filepath.Join(dir, "other-config.yaml"))
 
 	for _, loc := range []struct {
 		name string

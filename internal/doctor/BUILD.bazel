@@ -181,6 +181,7 @@ go_test(
         "//internal/git",
         "//internal/orders",
         "//internal/pathutil",
+        "//internal/pidutil",
         "//internal/platform/filelock",
         "//internal/runtime",
         "//internal/runtime/programstatus",
