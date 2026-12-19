@@ -81,6 +81,10 @@ type releasePolicy struct {
 	// detached holds a claim carrying gc.detached until its probe attests the
 	// runtime dead (detachedProbeAllowsOrphanRelease).
 	detached bool
+	// keepsPins keeps an assigned claim its formula pinned to the seat, unless
+	// it is on a dispatch hold (seatBound): the path releases from a seat that
+	// stays open while it holds work, and the seat resumes the claim.
+	keepsPins bool
 }
 
 var (
@@ -121,16 +125,29 @@ var (
 //     closed or archived: a claim they kept would stay assigned to a seat
 //     that is gone, and only the dead-assignee sweep would probe it again,
 //     on a pool route alone;
+//   - drain-ack and the work ladder release from a seat that stays open
+//     while it holds work: each keeps an assigned claim its formula pinned
+//     to the seat (seatBound) after the checks above, writing nothing to it,
+//     and the seat resumes it with its siblings and its context. A pinned
+//     claim on a dispatch hold is not seat-bound: drain-ack gives it back as
+//     it does a held started claim, and the ladder leaves held work alone.
+//     Every other path gives a pinned claim back like any claim, its group
+//     and affinity cleared, since no seat is left to resume it: the killed
+//     seat's release runs only for a seat holding no started work, which B1
+//     closes and replaces (a kept pin would hold its slot asleep, unbounded),
+//     and the cascade, the stranded repair, both orphan releases, the
+//     retired-session sweep and the execution-stalled stop end the seat, so
+//     the work returns to the pool (SESS-082, parkedWorkMaxHold);
 //   - every release clears the gc.detached of the claim it gives back, in
 //     the same write (releaseServed), so no reopened claim carries a probe.
 var releasePolicies = map[releaseWhy]releasePolicy{
 	releaseKilledSeat:     {statuses: openOrStarted, startedKeeps: true, lane: laneDirect, seatRoute: true},
-	releaseDrainAck:       {statuses: startedOnly, startedNamedKeeps: true, lane: laneCarried, seatRoute: true},
+	releaseDrainAck:       {statuses: startedOnly, startedNamedKeeps: true, lane: laneCarried, seatRoute: true, keepsPins: true},
 	releaseCloseCascade:   {statuses: openOrStarted, lane: laneCarried, seatRoute: true},
 	releaseStrandedRepair: {statuses: openOrStarted, lane: laneCarried, seatRoute: true, detached: true},
 	releaseOrphan:         {statuses: openOrStarted, lane: laneDirect, pool: true, detached: true},
 	releaseRetired:        {statuses: openOrStarted, lane: laneCarried, seatRoute: true},
-	releaseLadder:         {statuses: startedOnly, lane: laneCarried, seatRoute: true},
+	releaseLadder:         {statuses: startedOnly, lane: laneCarried, seatRoute: true, keepsPins: true},
 	releaseStalled:        {statuses: openOrStarted, lane: laneCarried, seatRoute: true},
 }
 
@@ -141,6 +158,7 @@ const (
 	keptUnservedRoute = "unserved-route"
 	keptMoved         = "moved"
 	keptDetachedHeld  = "detached-held" // its gc.detached probe did not attest the runtime dead
+	keptSeatBound     = "seat-bound"    // its formula pinned it to a seat the path leaves open (keepsPins)
 	failedBudget      = "budget"
 )
 
@@ -400,7 +418,11 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 // its probe attests the runtime dead. Every release clears the claim's
 // gc.detached in its one write: a probe left on the reopened bead would ride
 // into the claim's next assignment, where once its socket is gone it holds
-// the work for good.
+// the work for good. Under p.keepsPins the seat stays open, and an assigned
+// claim its formula pinned to it (beadmeta.IsContinuationPinned) is kept
+// seat-bound unless it is on a dispatch hold (seatBound): released, it would
+// lose its group and affinity and move without its siblings or the seat's
+// context. A path that ends the seat gives the claim back like any other.
 func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback string) (string, error) {
 	if p.pool && !liveWorkAssignmentStillReleasable(c.store, c.bead.ID, c.bead.Status, strings.TrimSpace(c.bead.Assignee)) {
 		return keptMoved, nil
@@ -409,6 +431,9 @@ func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback s
 		if allowed, _ := detachedProbeAllowsOrphanRelease(c.bead); !allowed {
 			return keptDetachedHeld, nil
 		}
+	}
+	if p.keepsPins && seatBound(c.bead) {
+		return keptSeatBound, nil
 	}
 	clearDetached := strings.TrimSpace(c.bead.Metadata[detachedProbeMetadataKey]) != ""
 	if p.pool {
@@ -421,6 +446,14 @@ func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback s
 		return "", wa.ReleaseDetachedWorkBead(c.bead, fallback)
 	}
 	return "", wa.ReleaseWorkBead(c.bead, fallback)
+}
+
+// seatBound reports an assigned claim its formula pinned to its seat, unless
+// it is on a dispatch hold (hold:mayor, hold:external): drain-ack gives a held
+// claim back whatever pins it, as it does whatever names it
+// (releaseSeat.keepsStarted, gas-kg6).
+func seatBound(b beads.Bead) bool {
+	return strings.TrimSpace(b.Assignee) != "" && beadmeta.IsContinuationPinned(b.Metadata) && !beadmeta.HasDispatchHold(b.Labels)
 }
 
 // releaseRoute is the lane a released claim is demanded and claimed through,

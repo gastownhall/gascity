@@ -1105,7 +1105,8 @@ func parityFixtures() []parityFixture {
 	}
 	// cityCapOne is the worker city capped at one session city-wide, with
 	// further agents; readyPinBehind is gc-1's ready P3 pin (its blocker gb-1
-	// closed) behind gc-2's claimed P2 work, routed to live.
+	// closed), in the shape a continuation group pins to its seat (group,
+	// required affinity, root), behind gc-2's claimed P2 work, routed to live.
 	cityCapOne := func(agents ...string) func() *config.City {
 		return func() *config.City {
 			cfg := workerCity(3)
@@ -1120,7 +1121,7 @@ func parityFixtures() []parityFixture {
 		return []parityRow{
 			{ID: "gw-2", Title: "gw-2", Type: "task", Status: "in_progress", Assignee: "gc-2", Priority: intPtr(2), Metadata: map[string]string{"gc.routed_to": live}},
 			{ID: "gb-1", Title: "gb-1", Type: "task", Status: "closed"},
-			{ID: "gp-1", Title: "gp-1", Type: "task", Status: "open", Assignee: "gc-1", Priority: intPtr(3), Metadata: map[string]string{"gc.routed_to": "worker"}},
+			{ID: "gp-1", Title: "gp-1", Type: "task", Status: "open", Assignee: "gc-1", Priority: intPtr(3), Metadata: pinnedClaimMeta("worker")},
 		}
 	}
 	drifted := runtime.FingerprintVersion + ":drifted"

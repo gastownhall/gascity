@@ -28,12 +28,12 @@ import (
 func TestReleasePoliciesTable(t *testing.T) {
 	want := map[releaseWhy]releasePolicy{
 		releaseKilledSeat:     {statuses: []string{"open", "in_progress"}, startedKeeps: true, lane: laneDirect, seatRoute: true},
-		releaseDrainAck:       {statuses: []string{"in_progress"}, startedNamedKeeps: true, lane: laneCarried, seatRoute: true},
+		releaseDrainAck:       {statuses: []string{"in_progress"}, startedNamedKeeps: true, lane: laneCarried, seatRoute: true, keepsPins: true},
 		releaseCloseCascade:   {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true},
 		releaseStrandedRepair: {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true, detached: true},
 		releaseOrphan:         {statuses: []string{"open", "in_progress"}, lane: laneDirect, pool: true, detached: true},
 		releaseRetired:        {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true},
-		releaseLadder:         {statuses: []string{"in_progress"}, lane: laneCarried, seatRoute: true},
+		releaseLadder:         {statuses: []string{"in_progress"}, lane: laneCarried, seatRoute: true, keepsPins: true},
 		releaseStalled:        {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true},
 	}
 	if !reflect.DeepEqual(releasePolicies, want) {
@@ -414,12 +414,13 @@ func TestReleaseClaimsStopsAtItsDeadline(t *testing.T) {
 	}
 }
 
-// Only a claim kept for want of a lane is stranded: started or moved claims
-// are not (M10).
+// Only a claim kept for want of a lane is stranded: started, moved,
+// detached-held or seat-bound claims are not (M10). A seat-bound claim stays
+// on a seat that stays open, which resumes it.
 func TestUnservedIsOnlyTheUnservedRoute(t *testing.T) {
 	out := ReleaseOutcome{
-		Kept:  []seatWorkHit{{bead: beads.Bead{ID: "a"}}, {bead: beads.Bead{ID: "b"}}, {bead: beads.Bead{ID: "c"}}},
-		Why:   map[string]string{"a": keptStarted, "b": keptMoved, "c": keptUnservedRoute},
+		Kept:  []seatWorkHit{{bead: beads.Bead{ID: "a"}}, {bead: beads.Bead{ID: "b"}}, {bead: beads.Bead{ID: "c"}}, {bead: beads.Bead{ID: "d"}}, {bead: beads.Bead{ID: "e"}}},
+		Why:   map[string]string{"a": keptStarted, "b": keptMoved, "c": keptUnservedRoute, "d": keptSeatBound, "e": keptDetachedHeld},
 		Route: map[string]string{"c": "nowhere/lane"},
 	}
 	if got := out.Unserved(); !reflect.DeepEqual(got, []strandedClaim{{id: "c", route: "nowhere/lane", reason: keptUnservedRoute}}) {

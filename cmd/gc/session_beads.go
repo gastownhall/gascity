@@ -1306,14 +1306,18 @@ func unclaimWorkAssignedToRetiredSessionBeadVia(
 
 // releaseDrainAckClaims gives back every in_progress WORK bead this session
 // still holds when it acknowledges drain, except the claims it keeps as the
-// seat's started work (releaseDrainAck's policy, PHASE1-2 §6.5).
+// seat's started work (releaseDrainAck's policy, PHASE1-2 §6.5) and the
+// claims a formula pinned to the seat, on no dispatch hold (seatBound), which
+// the seat resumes once the assigned-work wake restarts it; a close that ends
+// the seat gives them back (releasePolicies).
 //
 // Drain-ack means "I am done and I hold nothing." A session that reaches it
 // still holding an in_progress claim its started records do not name never
 // executed that claim — the correct worker contract orders drain-ack strictly
-// after `gc bd close` — so the claim is parked work no one will run. Releasing it here makes "a session ends its last
-// turn holding an unexecuted claim" structurally unrepresentable at the one place
-// every ephemeral worker already terminates.
+// after `gc bd close`. Unless its formula pinned it to the seat, the claim is
+// parked work no one will run, and releasing it here makes "a session ends its
+// last turn holding an unexecuted claim" structurally unrepresentable at the
+// one place every ephemeral worker already terminates.
 //
 // It differs from unclaimWorkAssignedToRetiredSessionBead in exactly one way,
 // and the difference is load-bearing: only in_progress is swept. Continuation
