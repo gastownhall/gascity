@@ -587,28 +587,78 @@ should treat these strings as the current vocabulary:
 
 Four of these reasons are known writer-race false positives and are
 **auto-clearable**. On its next scheduled run, `gc dolt compact`'s flatten
-path re-proves content preservation with a fresh
-`DOLT_DIFF_STAT(<marker flatten_preflight_head>, <current HEAD>)`: every
-drifted table must report `rows_deleted=0` and `rows_modified=0`, and the
-drift must stay confined to that proved set. On success compact removes the
-marker, emits the usual alert and event, and continues through flatten and
-full GC in the same cycle. Any probe failure, deleted or modified row, drift
-outside the proved set, or any other reason keeps the marker and blocks GC.
-You do not need to clear these by hand — check the compactor log first.
+path re-proves that the quarantined flatten preserved every row and every
+table's schema. It checks the flatten window the marker recorded, from a base
+commit P to `flatten_head`. The marker's `flatten_pre_reset_head` decides P:
+
+| `flatten_pre_reset_head` | P |
+|--------------------------|---|
+| Empty, or equal to `flatten_preflight_head` | The preflight commit, read from `flatten_preflight_ref` when the marker names that branch |
+| Different, and descends from `flatten_preflight_head` (a writer committed before the reset) | The pre-reset commit, read from `flatten_pre_reset_ref` when the marker names that branch |
+| Different, and not proven to descend from it | None: no auto-clear |
+
+The clear also needs all of these:
+
+- `flatten_head` is still an ancestor of the current HEAD;
+- `DOLT_DIFF_STAT(<P>, <flatten_head>)` is empty, or every table in it
+  reports `rows_deleted=0` and `rows_modified=0`;
+- `DOLT_SCHEMA_DIFF(<P>, <flatten_head>)` shows no table that existed at P
+  dropped, renamed, or altered. A dropped index or constraint keeps every row,
+  so only the schema diff shows it. A table created inside the window passes;
+- when P is the pre-reset commit, `flatten_head` brings back no row and no
+  table that writer deleted, proven as for a writer-race defer (below).
+
+Commits made after `flatten_head` are later writer traffic, so updates there
+no longer block the clear. On success compact removes the marker, emits the
+usual alert and event, and continues through flatten and full GC in the same
+cycle. Any failed check or probe keeps the marker, blocks GC, and the
+`cannot auto-clear` line names the check that failed. It reports an ancestry
+probe that failed, for example on a commit auto-GC collected, apart from one
+that proved the commits unrelated. A marker written before compact recorded
+`flatten_head` keeps the older proof:
+`DOLT_DIFF_STAT(<flatten_preflight_head>, <current HEAD>)` must show only
+content-preserved, verified tables. You do not need to clear these by hand —
+check the compactor log first.
 
 When flatten verify sees a concurrent writer (HEAD moved across the flatten
 window), those table-hash reasons are not written. Compact defers full GC to
-the next run instead. That includes a busy database that both appends rows
-(row-count gain plus hash drift on one table) and updates rows (same-count
-hash drift on another) during the window, provided `DOLT_DIFF` proves the
-same-count tables only gained rows relative to the preflight commit. Mixed
-append-plus-update without a proven writer, or with a same-count table whose
-diff shows modified or deleted rows, still quarantines.
+the next run instead. For same-count hash drift, alone or mixed with a table
+that gained rows (a busy database that both updates and appends), compact
+first proves the flatten window for every drifted table:
+`DOLT_DIFF(<P>, <flatten_head>)` must show no removed or modified row and
+`DOLT_SCHEMA_DIFF(<P>, <flatten_head>)` no schema change, with P chosen as in
+the table above. A writer that committed an update before the reset is
+therefore compared against its own values, not against the preflight
+snapshot. When P is that pre-reset commit, compact also proves the flatten
+kept every change that writer committed, for each table
+`DOLT_DIFF_SUMMARY(<preflight commit>, <P>)` names, skipping a
+`dolt_ignore`'d table a force-heal inlined:
+
+- a table the writer changed gets the same row and schema proof from P,
+  because one the flatten reverted to its preflight value shows no drift. The
+  summary also names a table whose only change is its schema, such as an
+  added index, which `DOLT_DIFF_STAT` omits;
+- from P, a row the writer deleted and the flatten put back reads as a new
+  row, so each table must count as many `rows_deleted` in
+  `DOLT_DIFF_STAT(<preflight commit>, <flatten_head>)` as in
+  `DOLT_DIFF_STAT(<preflight commit>, <P>)`;
+- a table the writer dropped or renamed away must still be absent at
+  `flatten_head`.
+
+A failed proof, a failed table listing, or a pre-reset HEAD not proven to
+descend from the preflight HEAD still quarantines, and the log names the
+table or check that failed.
+Same-count hash drift with a stable HEAD (no proven writer)
+quarantines whatever the diff shows. Row-count gain with hash drift and no
+same-count drift defers on the proven writer alone, without a diff, so only
+the mixed case diffs its gained tables.
 
 Quarantine markers also carry structured evidence. New markers include the
-database name, the preflight/flatten/post-verify HEADs, the
+database name, the preflight/pre-reset/flatten/post-verify HEADs, the
 `flatten_preflight_ref` evidence branch (`__gc_compact_preflight_<database>`),
-preflight and postflight database value hashes when available,
+the `flatten_pre_reset_ref` evidence branch
+(`__gc_compact_prereset_<database>`) when a writer moved HEAD before the
+reset, preflight and postflight database value hashes when available,
 `integrity_table_drift` for table-level row/hash mismatches,
 `database_value_hash_drift` for aggregate hash drift, and
 `decision=preserve_marker_manual_review_required`.
@@ -616,13 +666,18 @@ preflight and postflight database value hashes when available,
 Flatten rewrites history: the preflight commit is no longer on HEAD, and
 managed auto-GC can collect it before anyone reviews the marker. Compact pins
 that commit to `flatten_preflight_ref` **before** the reset and keeps the
-branch if it quarantines. Use the branch, not the raw hash, for
-`DOLT_DIFF_STAT` / `DOLT_DIFF`. If the marker has no `flatten_preflight_ref`
-and the recorded preflight hash is not resolvable (`target commit not found`),
-row preservation cannot be proven — **leave the marker in place**. The
-race-class auto-clear proves preservation from the same branch, and compact
-drops the branch itself once preservation is proven (auto-clear, or the next
-flatten whose integrity check passes), so full GC can reclaim the old history.
+branch if it quarantines. When a writer moved HEAD before the reset, the
+pre-reset commit is orphaned the same way, so compact pins it to
+`flatten_pre_reset_ref` right after the flatten. Each flatten first points
+that branch at its own preflight commit, so a branch an earlier deferred run
+left on its pre-reset commit stops holding that run's history. Use the
+branches, not the raw hashes, for `DOLT_DIFF_STAT` / `DOLT_DIFF`. If the
+marker names no branch for a commit and its recorded hash is not resolvable
+(`target commit not found`), row preservation cannot be proven — **leave the
+marker in place**. The race-class auto-clear proves preservation from the
+same branches, and compact drops both branches itself once preservation is
+proven (auto-clear, or the next flatten whose integrity check passes), so
+full GC can reclaim the old history.
 
 Alert-cadence bookkeeping is deliberately separate from that evidence. The
 compactor stores `seen_count`, `notify_count`, and last-notified fields under
@@ -664,11 +719,16 @@ Safe marker-clear procedure:
 3. Confirm bead queries are healthy for the affected store, for example
    `bd list --limit 1` in that rig or `gc bd list --rig <rig> --limit 1`.
 4. Read the marker and retain it if the HEAD/hash/table evidence is incomplete
-   or points at row loss. For table drift, compare the recorded HEADs with
-   `DOLT_DIFF` / `DOLT_DIFF_STAT` against `flatten_preflight_ref` (fall back
-   to `flatten_preflight_head` only if that commit is still resolvable); only
-   clear when the diff proves preflight rows are still reachable and no
-   unexpected table disappeared.
+   or points at row loss. For table drift, diff the flatten window from P, as
+   described above, to the marker's `flatten_head`. Read P from its branch,
+   `flatten_pre_reset_ref` or `flatten_preflight_ref`. The raw
+   `flatten_pre_reset_head` and `flatten_preflight_head` hashes stop resolving
+   once auto-GC collects a commit no branch pins. List every changed row with
+   `SELECT * FROM DOLT_DIFF('<P>', '<flatten_head>', '<table>') WHERE diff_type <> 'added'`
+   and every schema change with
+   `SELECT * FROM DOLT_SCHEMA_DIFF('<P>', '<flatten_head>')`. Only clear when
+   every row and schema change they return matches a known writer's change
+   and no unexpected table disappeared.
 5. When the evidence proves no data loss, remove only that database's marker:
    `rm .gc/runtime/packs/dolt/compact-quarantine/<database>`.
 6. Retry reclaim with `gc dolt compact --gc-only --only-db <database>`. If the
