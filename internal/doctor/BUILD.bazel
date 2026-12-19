@@ -119,6 +119,7 @@ go_test(
         "checks_formula_requirements_test.go",
         "checks_instructions_file_test.go",
         "checks_legacy_suspended_test.go",
+        "checks_managed_dolt_cmdline_unix_test.go",
         "checks_named_session_test.go",
         "checks_nudge_unconfirmed_test.go",
         "checks_order_dispatch_floor_test.go",

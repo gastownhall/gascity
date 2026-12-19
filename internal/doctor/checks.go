@@ -2162,7 +2162,9 @@ func managedDoltDoctorProcCmdline(pid int) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
+	cmd := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "args=")
+	pidutil.UseUTF8Locale(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}

@@ -415,7 +415,9 @@ func psCmdline(pid int) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), psTimeout())
 	defer cancel()
 
-	out, err := exec.CommandContext(ctx, "ps", "-ww", "-o", "args=", "-p", strconv.Itoa(pid)).Output()
+	cmd := exec.CommandContext(ctx, "ps", "-ww", "-o", "args=", "-p", strconv.Itoa(pid))
+	UseUTF8Locale(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("reading argv for pid %d via ps: %w", pid, err)
 	}
