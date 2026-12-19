@@ -4365,3 +4365,162 @@ func TestDoltVersionCheck_CanFixFalse(t *testing.T) {
 		t.Error("CanFix() = true, want false")
 	}
 }
+
+// nonDoltScopeMetadata is the metadata.json an http scope carries: a backend
+// selection only (`bd connect` pins the server in a per-user sidecar). On the
+// v1.5.4 hotfix line http is the only non-Dolt backend the dolt-server checks
+// answer "not applicable" for.
+const nonDoltScopeMetadata = `{"database":"beads.db","backend":"http"}`
+
+func writeNonDoltScopeMetadata(t *testing.T, scopeRoot string) {
+	t.Helper()
+	writeScopeMetadata(t, scopeRoot, nonDoltScopeMetadata)
+}
+
+func writeScopeMetadata(t *testing.T, scopeRoot, metadata string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(scopeRoot, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scopeRoot, ".beads", "metadata.json"), []byte(metadata), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDoltServerChecks_EveryDoltSpellingKeepsTheDial pins the not-applicable
+// gate to contract.IsDoltBackend, the predicate the store factory and the
+// provider lifecycle route on. A proxied scope spelled "bd" or "Dolt" is still
+// served by Dolt, so both dolt-server checks must answer it exactly as they
+// answer the canonical "dolt" — never "not applicable", which would report OK
+// over an outage of the server that scope really uses.
+func TestDoltServerChecks_EveryDoltSpellingKeepsTheDial(t *testing.T) {
+	cityDir := setupCity(t, "[workspace]\nname = \"test\"\n\n[beads]\nprovider = \"bd\"\n")
+	rigDir := filepath.Join(cityDir, "rigs", "demo")
+	checks := []Check{
+		NewDoltServerCheck(cityDir, false),
+		NewRigDoltServerCheck(cityDir, config.Rig{Name: "demo", Path: rigDir}, false),
+	}
+	answers := func(backend string) []*CheckResult {
+		metadata := fmt.Sprintf(`{"database":"beads.db","backend":%q,"dolt_mode":"proxied-server"}`, backend)
+		writeScopeMetadata(t, cityDir, metadata)
+		writeScopeMetadata(t, rigDir, metadata)
+		results := make([]*CheckResult, 0, len(checks))
+		for _, check := range checks {
+			results = append(results, check.Run(&CheckContext{}))
+		}
+		return results
+	}
+
+	canonical := answers("dolt")
+	for _, spelling := range []string{"bd", "Dolt", "DOLT"} {
+		for i, got := range answers(spelling) {
+			want := canonical[i]
+			if strings.Contains(got.Message, "not applicable") {
+				t.Errorf("%s on backend %q answered %q; the factory routes that spelling to Dolt", got.Name, spelling, got.Message)
+				continue
+			}
+			if got.Status != want.Status || got.Message != want.Message {
+				t.Errorf("%s on backend %q = (%d, %q), want the canonical dolt answer (%d, %q)", got.Name, spelling, got.Status, got.Message, want.Status, want.Message)
+			}
+		}
+	}
+}
+
+// TestDoltServerCheck_NonDoltCityIsNotApplicable pins the MC shadow finding F3:
+// a city whose scope is bound to a non-Dolt backend has no Dolt server and no
+// dolt-state.json, so the dolt-server check must answer N/A rather than FAIL
+// with "read dolt runtime state".
+func TestDoltServerCheck_NonDoltCityIsNotApplicable(t *testing.T) {
+	dir := setupCity(t, "[workspace]\nname = \"test\"\n\n[beads]\nprovider = \"bd\"\n")
+	writeNonDoltScopeMetadata(t, dir)
+
+	r := NewDoltServerCheck(dir, false).Run(&CheckContext{})
+	if r.Status != StatusOK {
+		t.Fatalf("status = %d, want OK (not applicable); msg = %s", r.Status, r.Message)
+	}
+	if !strings.Contains(r.Message, "not applicable") || !strings.Contains(r.Message, `"http"`) {
+		t.Fatalf("message = %q, want a not-applicable answer naming the scope's backend", r.Message)
+	}
+}
+
+// TestRigDoltServerCheck_NonDoltRigIsNotApplicable is the rig twin: a rig
+// bound to the same non-Dolt backend has no Dolt endpoint to dial.
+func TestRigDoltServerCheck_NonDoltRigIsNotApplicable(t *testing.T) {
+	cityDir := setupCity(t, "[workspace]\nname = \"test\"\n\n[beads]\nprovider = \"bd\"\n")
+	writeNonDoltScopeMetadata(t, cityDir)
+	rigDir := filepath.Join(cityDir, "rigs", "demo")
+	writeNonDoltScopeMetadata(t, rigDir)
+
+	r := NewRigDoltServerCheck(cityDir, config.Rig{Name: "demo", Path: rigDir}, false).Run(&CheckContext{})
+	if r.Status != StatusOK {
+		t.Fatalf("status = %d, want OK (not applicable); msg = %s", r.Status, r.Message)
+	}
+	if !strings.Contains(r.Message, "not applicable") {
+		t.Fatalf("message = %q, want a not-applicable answer", r.Message)
+	}
+}
+
+// TestDoltServerChecks_OnlyHTTPIsNotApplicable pins the v1.5.4 hotfix scope
+// (gastownhall/gascity#10101): a non-Dolt backend other than http keeps
+// v1.5.3's answer on both checks: never "not applicable".
+func TestDoltServerChecks_OnlyHTTPIsNotApplicable(t *testing.T) {
+	cityDir := setupCity(t, "[workspace]\nname = \"test\"\n\n[beads]\nprovider = \"bd\"\n")
+	rigDir := filepath.Join(cityDir, "rigs", "demo")
+	checks := []Check{
+		NewDoltServerCheck(cityDir, false),
+		NewRigDoltServerCheck(cityDir, config.Rig{Name: "demo", Path: rigDir}, false),
+	}
+	answers := func(backend string) []*CheckResult {
+		metadata := fmt.Sprintf(`{"database":"beads.db","backend":%q}`, backend)
+		writeScopeMetadata(t, cityDir, metadata)
+		writeScopeMetadata(t, rigDir, metadata)
+		results := make([]*CheckResult, 0, len(checks))
+		for _, check := range checks {
+			results = append(results, check.Run(&CheckContext{}))
+		}
+		return results
+	}
+
+	// v1.5.3 dialed (or reported) these scopes; they must not become N/A.
+	for _, backend := range []string{"postgres", "example-non-dolt"} {
+		for _, got := range answers(backend) {
+			if strings.Contains(got.Message, "not applicable") {
+				t.Errorf("%s on backend %q answered %q; only http is not applicable on v1.5.4", got.Name, backend, got.Message)
+			}
+		}
+	}
+	for i, got := range answers("http") {
+		if got.Status != StatusOK || !strings.Contains(got.Message, "not applicable") {
+			t.Errorf("check %d on backend http = (%d, %q), want OK not applicable", i, got.Status, got.Message)
+		}
+	}
+}
+
+// TestRigDoltServerCheck_HTTPRigWithLeftoverExplicitEndpointIsNotApplicable is
+// the false failure v1.5.3 reports (gastownhall/gascity#10101): an http rig
+// whose config.yaml still records an explicit Dolt endpoint (left behind by
+// `bd connect --force` over a Dolt rig) was dialed at that endpoint and
+// failed "dolt server not reachable". bd serves the rig over http, so the
+// check is not applicable.
+func TestRigDoltServerCheck_HTTPRigWithLeftoverExplicitEndpointIsNotApplicable(t *testing.T) {
+	cityDir := setupCity(t, "[workspace]\nname = \"test\"\n\n[beads]\nprovider = \"bd\"\n")
+	writeScopeMetadata(t, cityDir, `{"database":"dolt","backend":"dolt","dolt_mode":"embedded","dolt_database":"hq"}`)
+	rigDir := filepath.Join(cityDir, "rigs", "httprig")
+	writeNonDoltScopeMetadata(t, rigDir)
+	if err := os.WriteFile(filepath.Join(rigDir, ".beads", "config.yaml"),
+		[]byte("issue_prefix: hr\ngc.endpoint_origin: explicit\ndolt.host: 127.0.0.1\ndolt.port: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewRigDoltServerCheck(cityDir, config.Rig{Name: "httprig", Path: rigDir}, false).Run(&CheckContext{})
+	if r.Status != StatusOK || !strings.Contains(r.Message, "not applicable") {
+		t.Fatalf("rig dolt-server on an http rig with a leftover explicit endpoint = (%d, %q), want OK not applicable", r.Status, r.Message)
+	}
+
+	// The same rig as Dolt is still dialed at that endpoint (v1.5.3's answer).
+	writeScopeMetadata(t, rigDir, `{"database":"dolt","backend":"dolt","dolt_database":"hr"}`)
+	r = NewRigDoltServerCheck(cityDir, config.Rig{Name: "httprig", Path: rigDir}, false).Run(&CheckContext{})
+	if strings.Contains(r.Message, "not applicable") {
+		t.Fatalf("Dolt rig with an explicit endpoint answered %q; it must keep its dial", r.Message)
+	}
+}
