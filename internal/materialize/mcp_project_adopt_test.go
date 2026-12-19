@@ -88,12 +88,13 @@ func TestApplyMCPProjectionRefusesToAdoptAFileWithServersGCDoesNotManage(t *test
 // definition with the catalog's, so gc leaves the file alone.
 func TestApplyMCPProjectionRefusesToReplaceAServerTheFileDefinesDifferently(t *testing.T) {
 	redefined := map[string]string{
-		MCPProviderClaude:   `{"mcpServers":{"notes":{"command":"team-notes","env":{"TOKEN":"${NOTES_TOKEN}"}}}}`,
-		MCPProviderCodex:    "[mcp_servers.notes]\ncommand = \"team-notes\"\n",
-		MCPProviderGemini:   `{"mcpServers":{"notes":{"command":"uvx","args":["--from","team-notes"]}}}`,
-		MCPProviderOpenCode: `{"mcp":{"notes":{"type":"local","command":["uvx"],"enabled":false}}}`,
-		MCPProviderMimoCode: `{"mcp":{"notes":{"type":"remote","url":"https://notes.example.test"}}}`,
-		MCPProviderCursor:   `{"mcpServers":{"notes":{"command":"uvx","env":{"DEBUG":""}}}}`,
+		MCPProviderClaude:      `{"mcpServers":{"notes":{"command":"team-notes","env":{"TOKEN":"${NOTES_TOKEN}"}}}}`,
+		MCPProviderCodex:       "[mcp_servers.notes]\ncommand = \"team-notes\"\n",
+		MCPProviderGemini:      `{"mcpServers":{"notes":{"command":"uvx","args":["--from","team-notes"]}}}`,
+		MCPProviderOpenCode:    `{"mcp":{"notes":{"type":"local","command":["uvx"],"enabled":false}}}`,
+		MCPProviderMimoCode:    `{"mcp":{"notes":{"type":"remote","url":"https://notes.example.test"}}}`,
+		MCPProviderCursor:      `{"mcpServers":{"notes":{"command":"uvx","env":{"DEBUG":""}}}}`,
+		MCPProviderAntigravity: `{"mcpServers":{"notes":{"command":"uvx","args":["team-notes"]}}}`,
 	}
 	for provider, content := range redefined {
 		t.Run(provider, func(t *testing.T) {
@@ -290,6 +291,8 @@ func TestApplyMCPProjectionAdoptsWhenNothingUnmanagedWouldBeLost(t *testing.T) {
 		"claude stdio type explicit": {MCPProviderClaude, `{"mcpServers":{"notes":{"type":"stdio","command":"uvx"}}}`},
 		"cursor stdio type explicit": {MCPProviderCursor, `{"mcpServers":{"notes":{"type":"stdio","command":"uvx"}}}`},
 		"codex enabled explicit":     {MCPProviderCodex, "[mcp_servers.notes]\ncommand = \"uvx\"\nenabled = true\n"},
+		"antigravity settings only":  {MCPProviderAntigravity, `{"theme":"dark"}`},
+		"antigravity same server":    {MCPProviderAntigravity, `{"mcpServers":{"notes":{"command":"uvx"}}}`},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
