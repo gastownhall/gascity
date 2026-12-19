@@ -92,6 +92,10 @@ type Provenance struct {
 
 	sourceContents   map[string][]byte
 	revisionSnapshot *revisionSnapshot
+	// siteBinding is the .gc/site.toml content the loader applied. Revision
+	// hashes it instead of re-reading the file, so a binding written after
+	// the load cannot be stamped onto a config that lacks it.
+	siteBinding *siteBindingInput
 }
 
 // LoadOptions controls optional config-loading behavior.
@@ -709,10 +713,13 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 	// layers have been applied so runtime consumers can trust the values.
 	NormalizeSessionSleepFields(root)
 
-	siteBindingWarnings, err := ApplySiteBindings(fs, cityRoot, root)
+	// The applied site binding is a revision input, not a prefetch, so it is
+	// recorded even when the caller skips the revision snapshot.
+	siteBindingWarnings, siteBinding, err := applySiteBindings(fs, cityRoot, root, false)
 	if err != nil {
 		return nil, nil, err
 	}
+	prov.siteBinding = &siteBinding
 	prov.Warnings = append(prov.Warnings, siteBindingWarnings...)
 
 	// Inline scope="rig" named sessions are generic declarations until the
