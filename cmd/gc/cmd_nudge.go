@@ -1546,6 +1546,20 @@ func deliverSessionNudgeLegacy(target nudgeTarget, store beads.Store, sp runtime
 	if queueManagedWake {
 		return queueManagedSessionNudgeWake(target, store, message, stderr)
 	}
+	// A suspended agent, or one allowed zero active sessions, cannot be woken
+	// by the controller (managedNudgeWakeSkipReason names it above). The live
+	// leg below would START the stopped session from this process, bypassing
+	// the controller's ownership of starts, so queue the nudge and leave the
+	// session asleep for the controller. A running session keeps live delivery.
+	if store != nil && (target.agent.Suspended || (target.agent.MaxActiveSessions != nil && *target.agent.MaxActiveSessions == 0)) {
+		obs, err := nudgeObserveTarget(target, sessStore, sp)
+		if err != nil {
+			return sessionNudgeResult{}, err
+		}
+		if !obs.Running {
+			return queueSessionNudgeWithWorker(target, store, sp, message, "")
+		}
+	}
 	// Never type into a pending permission prompt (#2892): its highlighted
 	// "❯ 1. Yes" reads as an idle composer, and the nudge's Enter would
 	// approve the tool call. wait-idle already means "deliver at a safe
@@ -1899,6 +1913,10 @@ func managedNudgeWakeSkipReason(target nudgeTarget, backed bool) string {
 		return "the target resolved to no session bead id"
 	case strings.TrimSpace(target.cityPath) == "":
 		return "the target resolved to no city"
+	case target.agent.Suspended:
+		return fmt.Sprintf("the target agent %q is suspended", target.agent.Name)
+	case target.agent.MaxActiveSessions != nil && *target.agent.MaxActiveSessions == 0:
+		return fmt.Sprintf("the target agent %q allows zero active sessions", target.agent.Name)
 	case !nudgeCityUsesManagedReconciler(target.cityPath):
 		return fmt.Sprintf("no controller or supervisor was detected for %s", target.cityPath)
 	default:
