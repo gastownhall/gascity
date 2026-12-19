@@ -156,6 +156,7 @@ func TestRuntimeLeaseExcludesSharersAndKeepsTheEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first TryRuntimeLease: %v", err)
 	}
+	t.Cleanup(first.Release) // idempotent; frees the flock on an early Fatalf (Windows blocks TempDir removal)
 	if !first.Fenced() || first.Epoch() != 1 || !first.Expires().Equal(leaseT0.Add(leaseTTL)) || !first.SafeUntil().Equal(leaseT0.Add(leaseTTL-RuntimeLeaseSkewAllowance)) {
 		t.Fatalf("first lease fenced=%v epoch=%d expires=%v", first.Fenced(), first.Epoch(), first.Expires())
 	}
@@ -178,6 +179,7 @@ func TestRuntimeLeaseExcludesSharersAndKeepsTheEpoch(t *testing.T) {
 	if err != nil || second.Epoch() != 2 {
 		t.Fatalf("after release: %v, epoch %v", err, second)
 	}
+	t.Cleanup(second.Release)
 	second.Release()
 }
 
@@ -695,6 +697,9 @@ func TestRuntimeLeaseReadsPastTheCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Registered after the lease's t.TempDir, so it runs first (LIFO): an open
+	// flock handle blocks that directory's removal on Windows.
+	t.Cleanup(stale.Release)
 	watched, cancel, err := stale.Watch(context.Background(), 10*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
@@ -1260,6 +1265,7 @@ func TestRuntimeLeaseAbandon(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(l.Abandon) // no-op once the test abandons; frees the flock on an early Fatalf
 	watched, cancel, err := l.Watch(context.Background(), time.Hour)
 	if err != nil {
 		t.Fatal(err)

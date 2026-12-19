@@ -15,29 +15,17 @@ import (
 	"github.com/gastownhall/gascity/internal/testutil"
 )
 
-// composeFakeACPAgent is a minimal ACP agent: it answers the handshake and
-// replies to each prompt with two message chunks and an end_turn response.
-const composeFakeACPAgent = `exec python3 -u -c '
-import sys, json
-def send(msg):
-    print(json.dumps(msg), flush=True)
-for line in sys.stdin:
-    try:
-        msg = json.loads(line)
-    except Exception:
-        continue
-    method, mid = msg.get("method", ""), msg.get("id")
-    if method == "initialize":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
-    elif method == "session/new":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "compose-1"}})
-    elif method == "session/prompt":
-        text = "".join(b.get("text", "") for b in msg["params"]["prompt"])
-        for part in ("echo: ", text):
-            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "compose-1",
-                  "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m-" + str(mid), "content": {"type": "text", "text": part}}}})
-        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
-'`
+// acpWithoutProcessScan is the real ACP provider with only its process-table
+// scan capability hidden: a test-only override, not production behavior (the
+// production ACP provider does scan, see internal/runtime/acp/proctable.go).
+// The embedded provider still runs the agent, writes the capture, nudges and
+// stops; only CanScanProcessTable changes. Without it the pre-start orphan
+// scan would hit the native Windows scanner, which refuses to run unelevated,
+// and fail every Start for a reason unrelated to transcript discovery.
+type acpWithoutProcessScan struct{ *acp.Provider }
+
+// CanScanProcessTable implements [runtime.ConditionalProcessTableScanner].
+func (acpWithoutProcessScan) CanScanProcessTable() bool { return false }
 
 // TestACPCaptureComposesWithTranscriptDiscovery proves the three pieces line
 // up: the ACP provider writes its capture where session discovery looks for
@@ -50,7 +38,7 @@ func TestACPCaptureComposesWithTranscriptDiscovery(t *testing.T) {
 		OutputBufferLines: 100,
 		TranscriptRoot:    citylayout.ACPTranscriptsDir(city),
 	})
-	mgr := NewManagerWithOptions(beadstest.Sessions(beads.NewMemStore()), sp, WithCityPath(city))
+	mgr := NewManagerWithOptions(beadstest.Sessions(beads.NewMemStore()), acpWithoutProcessScan{sp}, WithCityPath(city))
 	info, err := mgr.CreateSession(context.Background(), CreateOptions{
 		Template:  "helper",
 		Command:   composeFakeACPAgent,

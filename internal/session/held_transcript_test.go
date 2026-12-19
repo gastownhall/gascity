@@ -5,8 +5,6 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/gastownhall/gascity/internal/sessionlog"
 )
 
 // heldCodexInfo is a keyed Codex session whose rollout starts at startedAt.
@@ -30,7 +28,7 @@ func TestResolveHeldTranscriptPath(t *testing.T) {
 		key   = "019e9966-aaaa-7000-8000-26a2dd7e15b3"
 		other = "019e9966-bbbb-7000-8000-26a2dd7e15b3"
 	)
-	workDir := "/data/projects/held-codex"
+	workDir := filepath.Join(t.TempDir(), "held-codex")
 	startedAt := time.Date(2026, 11, 8, 9, 30, 0, 0, time.UTC)
 
 	t.Run("the held rollout of the key", func(t *testing.T) {
@@ -50,7 +48,7 @@ func TestResolveHeldTranscriptPath(t *testing.T) {
 	})
 	t.Run("a rollout named for the key in another work directory", func(t *testing.T) {
 		home := filepath.Join(t.TempDir(), "sessions")
-		elsewhere := writeCodexRolloutForAnchor(t, home, "/data/projects/elsewhere", key, startedAt)
+		elsewhere := writeCodexRolloutForAnchor(t, home, filepath.Join(t.TempDir(), "elsewhere"), key, startedAt)
 		if got := ResolveHeldTranscriptPath(heldCodexInfo(workDir, key, startedAt), []string{elsewhere}, ""); got != "" {
 			t.Fatalf("ResolveHeldTranscriptPath = %q, want none: the keyed lookup's own rule refuses it", got)
 		}
@@ -80,9 +78,9 @@ func TestResolveHeldTranscriptPath(t *testing.T) {
 // The held lookup is the provider's own keyed lookup, not a Codex rule: a
 // generic keyed transcript held open outside the search roots resolves too.
 func TestResolveHeldTranscriptPathUsesTheProvidersKeyedLookup(t *testing.T) {
-	workDir := "/data/projects/held-claude"
+	workDir := filepath.Join(t.TempDir(), "held-claude")
 	const key = "019e9966-eeee-7000-8000-26a2dd7e15b3"
-	slugDir := filepath.Join(t.TempDir(), "projects", sessionlog.ProjectSlug(workDir))
+	slugDir := filepath.Join(t.TempDir(), "projects", claudeFixtureSlug(workDir))
 	if err := os.MkdirAll(slugDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
