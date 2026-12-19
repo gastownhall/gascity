@@ -605,13 +605,18 @@ func TestIdleSeparatedPromptsStaySeparate(t *testing.T) {
 	h := newHarness(t, nil)
 	s := h.start()
 	s.waitForTurns(0)
-	// A loaded runner can hold the adapter off the CPU for longer than the
-	// idle gap this test relies on: freeze it across the gap to say so.
+	// A loaded runner can hold the adapter off the CPU for longer than any
+	// fixed idle gap: starve it for one, and still require the prompts apart.
 	s.freeze()
 	s.send("first prompt")
 	time.Sleep(2500 * time.Millisecond)
-	s.send("second prompt")
 	s.thaw()
+	// The second prompt goes in only once the first turn has finished: that is
+	// the adapter being idle, whatever the clock says. Sent on a timer instead,
+	// it lands inside the first prompt's burst on a slow runner and is rightly
+	// coalesced into it.
+	s.waitForTurns(1)
+	s.send("second prompt")
 	s.waitForTurns(2)
 	if _, code := s.closeAndWait(); code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
@@ -1399,17 +1404,22 @@ func TestFiveConsecutiveFailuresBailWithoutMarker(t *testing.T) {
 func TestInterruptMidTurnContinuesTheLoop(t *testing.T) {
 	t.Parallel()
 
-	h := newHarness(t, map[string]string{"STUB_SLEEP": "5", "STUB_SID": "sess_int"})
+	// STUB_SLEEP is only a ceiling here: the turn is held open until the
+	// interrupt kills it, so how late the interrupt arrives cannot let the turn
+	// finish on its own and turn the test into a race against the stub.
+	h := newHarness(t, map[string]string{"STUB_SLEEP": "60", "STUB_SID": "sess_int"})
 	s := h.start()
 	s.waitForTurns(0)
-	// A loaded runner can delay the turn's start past the point this test
-	// assumes it is in flight: freeze the adapter across that point to say so.
+	// A loaded runner can delay the turn's start by seconds: starve the adapter
+	// across the moment a fixed delay would have interrupted, and still
+	// interrupt only a turn that is in flight.
 	s.freeze()
 	s.send("slow turn")
-	time.Sleep(3 * time.Second) // inside the stub's sleep
-	s.signal(syscall.SIGINT)
+	time.Sleep(3 * time.Second)
 	s.thaw()
-	time.Sleep(2 * time.Second)
+	s.waitForOutput("zcode-repl turn in flight", adapterWaitBudget)
+	s.signal(syscall.SIGINT)
+	s.waitForFailures(1)
 
 	if !s.alive() {
 		t.Fatalf("adapter exited on SIGINT; it must absorb it:\n%s", s.output())
