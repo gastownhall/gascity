@@ -1321,6 +1321,15 @@ func runProviderOwnedScopesLifecycleOpReportingFailures(parent context.Context, 
 	var failures []error
 	var failed []string
 	for _, scopeRoot := range scopes {
+		if providerOwnedOpRetires(op) && scopeSelectsHTTPBackend(scopeRoot) {
+			// bd refuses every Dolt verb on an http workspace, so a scope
+			// rebound from dolt to http is retired from gc's records.
+			if err := stopHTTPRebindScopeBdProxy(cityPath, scopeRoot); err != nil {
+				failed = append(failed, scopeRoot)
+				failures = append(failures, fmt.Errorf("provider-owned scope %q %s: %w", scopeRoot, op, err))
+			}
+			continue
+		}
 		owned, err := scopeProviderOwned(cityPath, scopeRoot)
 		if err == nil && !owned {
 			continue
@@ -1382,6 +1391,9 @@ func hasProviderOwnedRigScope(cityPath, op string) (bool, error) {
 	for _, root := range roots {
 		if samePath(root, cityPath) {
 			continue
+		}
+		if providerOwnedOpRetires(op) && httpRebindScopeHasBdProxyRecord(root) {
+			return true, nil
 		}
 		owned, err := scopeProviderOwned(cityPath, root)
 		if err != nil {
