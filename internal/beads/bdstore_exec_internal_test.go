@@ -21,8 +21,9 @@ import (
 )
 
 // TestExecCommandRunnerTimesOut verifies the runner returns a "timed
-// out" error when the command exceeds bdCommandTimeout. No race: we
-// only check the error path, not what the child did.
+// out" error when the command exceeds bdCommandTimeout, and that the error
+// wraps ErrBDCommandTimeout: the per-command deadline is the one a read must
+// not retry. No race: we only check the error path, not what the child did.
 func TestExecCommandRunnerTimesOut(t *testing.T) {
 	if _, err := exec.LookPath("sleep"); err != nil {
 		t.Skip("sleep unavailable")
@@ -38,6 +39,12 @@ func TestExecCommandRunnerTimesOut(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "timed out after") {
 		t.Fatalf("error = %v, want timeout", err)
+	}
+	if !errors.Is(err, ErrBDCommandTimeout) {
+		t.Fatalf("error = %v, want it to wrap ErrBDCommandTimeout so reads do not retry it", err)
+	}
+	if !IsTimeoutError(err) {
+		t.Fatalf("IsTimeoutError(%v) = false, want true", err)
 	}
 }
 
@@ -94,6 +101,15 @@ func TestExecCommandRunnerWithEnvContextTimeoutReportsCallerDeadline(t *testing.
 	}
 	if perCommand := bdCommandTimeout.String(); strings.Contains(msg, perCommand) {
 		t.Fatalf("timeout error = %q, must not report the %s per-command timeout when the caller deadline won", msg, perCommand)
+	}
+	if !strings.HasPrefix(msg, "timed out after ") {
+		t.Fatalf("timeout error = %q, want the %q prefix the substring classifiers match", msg, "timed out after ")
+	}
+	if !errors.Is(err, ErrBDCommandTimeout) {
+		t.Fatalf("timeout error = %v, want it to wrap ErrBDCommandTimeout so reads do not retry it", err)
+	}
+	if !IsTimeoutError(err) {
+		t.Fatalf("IsTimeoutError(%v) = false, want true", err)
 	}
 }
 

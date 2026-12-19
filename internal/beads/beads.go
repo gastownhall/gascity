@@ -122,6 +122,14 @@ var ErrClaimUnsupported = errors.New("claim unsupported")
 // and "into empty database".
 var ErrBDSilentFallback = errors.New("bd silent fallback to on-disk auto-import")
 
+// ErrBDCommandTimeout reports that a bd command was killed at its per-command
+// or caller deadline. The exec runner wraps it into its "timed out after ..."
+// error so callers can tell our own deadline apart from timeout text that bd
+// itself printed. BdStore does not retry a read that failed this way: the
+// server stayed silent for the whole budget, and the caller's next tick is the
+// retry.
+var ErrBDCommandTimeout = errors.New("bd command timed out")
+
 // Bead is a single unit of work in Gas City. Everything is a bead: tasks,
 // mail, molecules, convoys.
 type Bead struct {
