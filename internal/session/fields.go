@@ -53,7 +53,8 @@ var classInPremise = map[FieldClass]bool{
 }
 
 // Mode is who runs a site. ModeOperator is the CLI, the API, the worker
-// boundary and the session Manager, which run under either controller.
+// boundary, the session Manager and the controller's maintenance phases
+// (beadReconcileMaintenancePhases), which run under either controller.
 type Mode uint8
 
 // The modes.
@@ -202,7 +203,11 @@ var (
 	// v2SleepIntentClear is A20's clear of a woken row's leftover
 	// idle-stop-pending mark (SESS-616).
 	v2SleepIntentClear = v2("cmd/gc/reconcile_arms_drain.go", "armDrainBegin")
-	v2StartAccrual     = Site{Mode: ModeV2, File: "cmd/gc/reconcile_effect_start.go"}.pending("mc-7je1h",
+	// v2NamedGone is the v2 retire of a removed configured named session, unbuilt
+	// until ga-48o9dqp.
+	v2NamedGone = Site{Mode: ModeV2, File: "cmd/gc/reconcile_arms_close.go"}.pending("ga-48o9dqp",
+		"PAR-NAMEDGONE: v2 retires a removed configured named session bead")
+	v2StartAccrual = Site{Mode: ModeV2, File: "cmd/gc/reconcile_effect_start.go"}.pending("mc-7je1h",
 		"S3/S5 accrue a failed start (SESS-537)")
 	opCreate = op(srcManager, "Manager.createBeadOnly")
 	// opConsumeHold is an operator's resume consuming a user hold (#7424's
@@ -264,7 +269,8 @@ var fields = withObserved(with(with(with(with(with(with(with(registry, false, v2
 	"pending_create_claim", "pending_create_started_at", PrimedAtMetadataKey, PrimingAttemptedAtMetadataKey, PromptHashMetadataKey,
 	"sleep_reason", "started_config_hash", "started_live_hash", "startup_dialog_verified", "state", "state_reason", "synced_at",
 	"churn_count", "held_until", "quarantined_until", "sleep_intent", "wait_hold", "wake_attempts", "wake_refused_event_at",
-	beadmeta.BoundStepIDMetadataKey, "startup_kickoff_state", "startup_kickoff_started_at", "startup_kickoff_attempts", "startup_kickoff_last_nudge_at"))
+	beadmeta.BoundStepIDMetadataKey, "startup_kickoff_state", "startup_kickoff_started_at", "startup_kickoff_attempts", "startup_kickoff_last_nudge_at",
+	MetadataKeyUsageClosedAwakeStartedAt, MetadataKeyUsageClosedSessionKey))
 
 // fieldIndex finds an entry by exact key, familyIndex the open-world ones.
 var fieldIndex, familyIndex = func() (map[string]int, []int) {
@@ -328,14 +334,15 @@ var registry = slices.Concat([]Field{
 	{Key: "state_reason", Class: ClassLifecycle, Writers: sites(legacyCommit, op("internal/session/kill_fence.go", "KillPendingPatch"))},
 	{Key: "sleep_reason", Class: ClassLifecycle, Writers: sites(legacy(srcTransition, "SleepPatch"), v2(srcHeals, "asleepHealPatch"), v2Accrual), Clears: sites(waitHold)},
 	{Key: "slept_at", Class: ClassLifecycle, Writers: sites(legacy(srcTransition, "SleepPatch"),
-		op("internal/session/kill_fence.go", "KillPendingPatch"))},
+		op("internal/session/kill_fence.go", "KillPendingPatch"),
+		v2("cmd/gc/reconcile_finalize.go", "finalizePatch"), v2("cmd/gc/reconcile_effect_stop.go", "idleFinish"), v2Accrual)},
 	{Key: "last_woke_at", Class: ClassLifecycle, Writers: sites(legacyPreWake, v2PreWake, opMint, opUnmint)},
 	{Key: "drain_at", Class: ClassLifecycle, Writers: sites(legacy(srcReconciler, "markDrainAckStopPending"), v2("cmd/gc/reconcile_effect_stop.go", "dormantChoice"))},
 	{Key: "pending_create_claim", Class: ClassLifecycle, Writers: sites(legacy(srcPoolNames, "createPoolSessionBeadWithIdentifiers")), Clears: sites(v2(srcHeals, "armClaimClear"))},
 	{Key: "pending_create_started_at", Class: ClassLifecycle, Writers: sites(legacyPreWake), Clears: sites(v2(srcHeals, "armClaimClear"))},
 	{Key: "creation_complete_at", Class: ClassLifecycle, Writers: sites(legacyCommit)},
-	{Key: "archived_at", Class: ClassLifecycle, Writers: sites(legacy(srcTransition, "RetireNamedSessionPatch"), op(srcWaitStore, "Store.wakeSessionFromBead"))},
-	{Key: "continuity_eligible", Class: ClassLifecycle, Writers: sites(legacy(srcTransition, "RetireNamedSessionPatch"), op(srcWaitStore, "Store.wakeSessionFromBead"))},
+	{Key: "archived_at", Class: ClassLifecycle, Writers: sites(legacy(srcTransition, "RetireNamedSessionPatch"), v2NamedGone, op(srcWaitStore, "Store.wakeSessionFromBead"))},
+	{Key: "continuity_eligible", Class: ClassLifecycle, Writers: sites(legacy(srcTransition, "RetireNamedSessionPatch"), v2NamedGone, op(srcWaitStore, "Store.wakeSessionFromBead"))},
 	{Key: "close_reason", Class: ClassLifecycle, Writers: sites(legacy(srcTransition, "ClosePatch"))},
 	{Key: "closed_at", Class: ClassLifecycle, Writers: sites(legacy(srcTransition, "ClosePatch"))},
 
@@ -383,7 +390,7 @@ var registry = slices.Concat([]Field{
 	// for a later rapid crash's resume backstop (mc-bm1af).
 	{Key: "resume_launch", Class: ClassMarker, Writers: sites(legacy(srcLifecycle, "startCommitPatch"), v2(srcLifecycle, "startCommitPatch")), Readers: sites(legacy(srcReconcile, "checkStability"), v2Accrual), Clears: resumeRunClears},
 	{Key: "detached_at", Class: ClassMarker, Writers: sites(legacy(srcSleep, "reconcileDetachedAtInfo"), v2(srcHeals, "armDetachedAt")), Clears: sites(legacyPreWake)},
-	{Key: "stranded_event_emitted_at", Class: ClassMarker, Writers: sites(legacy(srcReconciler, "emitSessionStrandedDiagnostic")), Clears: sites(v2(srcHeals, "armStrandedClear"))},
+	{Key: "stranded_event_emitted_at", Class: ClassMarker, Writers: sites(legacy(srcReconciler, "emitSessionStrandedDiagnostic"), v2("cmd/gc/reconcile_effect_close.go", "closeWorkStep")), Clears: sites(v2(srcHeals, "armStrandedClear"))},
 	// D2's idle latch: A20's idle begin writes it in its CAS (C6a2); v2
 	// reads it through configWakeSuppressedInfo.
 	{Key: "sleep_policy_fingerprint", Class: ClassMarker, Writers: sites(sleepPolicy[0], v2("cmd/gc/reconcile_arms_drain.go", "armDrainBegin")), Readers: sites(v2(srcSleep, "configWakeSuppressedInfoWithError"))},
@@ -420,6 +427,7 @@ var registry = slices.Concat([]Field{
 		v2(srcTransition, "ConfigDriftRestartPatch"),
 		op(srcManager, "Manager.RequestFreshRestart"),
 		opUnmint,
+		v2("cmd/gc/reconcile_arms_lifecycle.go", "restartHandoff"),
 	), Clears: sites(
 		opMint,
 		legacy(srcTransition, "ContinuationResetWakePatch"),
@@ -429,7 +437,7 @@ var registry = slices.Concat([]Field{
 		op("internal/session/lifecycle_exits.go", "ConversationResetPatch"),
 		legacy("cmd/gc/session_reconcile.go", "healStatePatchWithRollbackInfo"),
 	)},
-	{Key: "drain_finalize", Class: ClassMarker, Writers: sites(legacy("cmd/gc/session_pool_drain_deadline.go", "retirePoolSlotAtDrainDeadline"))},
+	{Key: "drain_finalize", Class: ClassMarker, Writers: sites(legacy("cmd/gc/session_pool_drain_deadline.go", "retirePoolSlotAtDrainDeadline"), Site{Mode: ModeV2, File: "cmd/gc/reconcile_arms_drain.go"}.pending("ga-8epipf3", "PAR-DRAINDL: v2 retires a pool seat past its drain deadline, or the bead shows the v2 sim already does"))},
 	{Key: "startup_dialog_verified", Class: ClassMarker, Writers: sites(op("internal/session/chat.go", "Manager.markStartupDialogsVerifiedLocked"))},
 	{Key: "unknown_state_first_seen", Class: ClassMarker, Writers: sites(legacy(srcReconciler, "emitSessionUnknownStateDiagnostic")), Clears: sites(v2("cmd/gc/reconcile_session_decide.go", "timerHealPatch"))},
 	{Key: "unknown_state_value", Class: ClassMarker, Writers: sites(legacy(srcReconciler, "emitSessionUnknownStateDiagnostic")), Clears: sites(v2("cmd/gc/reconcile_session_decide.go", "timerHealPatch"))},
@@ -459,9 +467,9 @@ var registry = slices.Concat([]Field{
 	{Key: "real_world_app_project_id", Class: ClassLaunchConfig, Writers: sites(op("internal/api/handler_session_create.go", "Server.persistSessionMeta"))},
 	{Key: beadmeta.OptionMetadataPrefix, Family: true, Class: ClassLaunchConfig, Writers: sites(op(srcManager, "Manager.UpdateTemplateOverrides"))},
 	{Key: beadmeta.LabelRevisionMetadataKey, Class: ClassAdvisory, NewKey: true, NoWriter: "written by internal/beads' native Dolt label CAS (LL1), outside the census dirs; a version stamp no decision reads"},
-	{Key: beadmeta.InfraMigratedFromMetadataKey, Class: ClassAdvisory, Writers: sites(legacy("cmd/gc/infra_class_migrate.go", "infraMigrationRow"))},
+	{Key: beadmeta.InfraMigratedFromMetadataKey, Class: ClassAdvisory, Writers: sites(op("cmd/gc/infra_class_migrate.go", "infraMigrationRow"))},
 	// Usage compute attributes a row by its run chain (beadmeta's runIDChainKeys).
-	{Key: beadmeta.MoleculeIDMetadataKey, Class: ClassAdvisory, NoWriter: "no session-row writer: work beads carry it; usage compute reads a row's run chain", Readers: sites(legacy("cmd/gc/usage_compute.go", "emitComputeFactForBead"))},
+	{Key: beadmeta.MoleculeIDMetadataKey, Class: ClassAdvisory, NoWriter: "no session-row writer: work beads carry it; usage compute reads a row's run chain", Readers: sites(op("cmd/gc/usage_compute.go", "emitComputeFactForBead"))},
 	// External clients' open-world family; gc itself writes only the project id.
 	{Key: "real_world_app_", Family: true, Class: ClassLaunchConfig, NoWriter: "external clients stamp real_world_app_* keys; the API exposes them, and the worker reads real_world_app_session_kind", Readers: sites(op("internal/worker/factory.go", "Factory.sessionFromRecord"))},
 	{Key: "mc_session_kind", Class: ClassAdvisory, NoWriter: "retired: legacy provider sessions carry it; nothing reads or writes it now"},
@@ -482,10 +490,11 @@ var registry = slices.Concat([]Field{
 		beadmeta.BoundStepIDMetadataKey),
 	same(ClassLaunchConfig, false, sites(legacy(srcBeads, "stampResolvedProviderSessionMetadata")), "provider", "provider_kind", "builtin_ancestor"),
 	same(ClassAssignmentIdentity, false, sites(legacy(srcBeads, "syncDesiredPoolSlots")), "pool_slot", "pool_managed"),
-	same(ClassLaunchConfig, false, sites(legacy(srcTransition, "RetireNamedSessionPatch")), "retired_named_identity"),
-	same(ClassLaunchConfig, false, sites(legacy("internal/session/mcp_metadata.go", "WithStoredMCPMetadata")),
+	same(ClassLaunchConfig, false, sites(legacy(srcTransition, "RetireNamedSessionPatch"), v2NamedGone), "retired_named_identity"),
+	same(ClassLaunchConfig, false, sites(op("internal/session/mcp_metadata.go", "WithStoredMCPMetadata"),
+		legacy(srcLifecycle, "startCommitMCPPatch"), v2(srcLifecycle, "startCommitMCPPatch")),
 		MCPIdentityMetadataKey, MCPServersSnapshotMetadataKey),
-	same(ClassLaunchConfig, false, sites(legacy("cmd/gc/build_desired_state.go", "computePoolTriggerBindingPatch")), beadmeta.TriggerBeadIDMetadataKey,
+	same(ClassLaunchConfig, false, sites(legacy("cmd/gc/build_desired_state.go", "computePoolTriggerBindingPatch"), v2("cmd/gc/reconcile_effect_launch.go", "foldPreWake")), beadmeta.TriggerBeadIDMetadataKey,
 		beadmeta.TriggerBeadStoreRefMetadataKey, beadmeta.BrainParentSIDMetadataKey, beadmeta.PackMetadataKey, beadmeta.PackWorkspaceMetadataKey),
 	same(ClassLaunchConfig, false, sites(op("internal/worker/handle_construct.go", "applyCanonicalProfileIdentityMetadata")), "worker_profile_provider_family",
 		"worker_profile_transport_class", "worker_profile_behavior_version", "worker_profile_transcript_adapter_version",
@@ -500,7 +509,7 @@ var registry = slices.Concat([]Field{
 		"session_circuit_reset_generation"),
 	same(ClassAdvisory, true, sites(legacy("cmd/gc/session_circuit_breaker.go", "sessionCircuitBreaker.metadataLocked")), "session_circuit_last_restart",
 		"session_circuit_last_progress", "session_circuit_last_observed", "session_circuit_progress_signature"),
-	same(ClassMarker, false, sites(legacy(srcReconcile, "providerTerminalErrorPatch")), "provider_terminal_error",
+	same(ClassMarker, false, sites(legacy(srcReconcile, "providerTerminalErrorPatch"), v2(srcAbandon, "abandonStep")), "provider_terminal_error",
 		"provider_terminal_error_at", "session_health", "session_health_reason", "session_drainable"),
 	same(ClassMarker, false, sites(legacy(srcReconciler, "emitSessionWakeRefused")), "wake_refused_event_at"),
 	same(ClassMarker, false, sites(legacy(srcReconciler, "beginIdleRespawnDrainIfIdle"), v2("cmd/gc/reconcile_arms_drain.go", "rowFacts.idleRespawnBegin")), "idle_respawn_bead_id"),
@@ -534,23 +543,24 @@ var registry = slices.Concat([]Field{
 		"pool_alias_conflict_count", "pool_alias_conflict_at"),
 	same(ClassAdvisory, false, sites(op("internal/session/waits.go", "StampWaitLookupCapMetadata")),
 		"wait_lookup_capped_at", "wait_lookup_capped_label", "wait_lookup_capped_limit", "wait_lookup_capped_source"),
-	same(ClassAdvisory, false, sites(legacyCommit), "awake_started_at", PrimedAtMetadataKey, PromptHashMetadataKey),
+	same(ClassAdvisory, false, sites(legacyCommit, v2(srcLifecycle, "startCommitPatch")), "awake_started_at", PrimedAtMetadataKey, PromptHashMetadataKey),
 	// The thread a runtime hosts the session in (runtime.SessionBinding):
 	// recorded at each confirmed start (create, resume, pending-create
 	// recovery), read by no decision.
-	same(ClassAdvisory, false, sites(legacyCommit, op(srcManager, "Manager.confirmStartedRuntimeMetadata"), opRestartConfirm, op("internal/session/resume_user_hold.go", "Manager.consumeUserHold")),
+	same(ClassAdvisory, false, sites(legacyCommit, op(srcManager, "Manager.confirmStartedRuntimeMetadata"), opRestartConfirm, op("internal/session/resume_user_hold.go", "Manager.consumeUserHold"), v2(srcLifecycle, "startCommitPatch")),
 		MetadataRuntimeThreadID, MetadataRuntimeProjectID),
 	same(ClassAdvisory, false, sites(legacy("cmd/gc/session_wake.go", "freshWakeResetPriorValues")), PrimingAttemptedAtMetadataKey),
 	same(ClassAdvisory, false, sites(legacyCreate), "synced_at", "startup_kickoff_state", "startup_kickoff_started_at", "startup_kickoff_attempts"),
 	same(ClassAdvisory, false, sites(legacy(srcBeads, "startupKickoffReopenMetadata")), "startup_kickoff_last_nudge_at"),
 	same(ClassAdvisory, false, sites(op("cmd/gc/cmd_nudge.go", "stampLastNudgeDeliveredAt")), MetadataLastNudgeDeliveredAt),
-	same(ClassAdvisory, false, sites(legacy("cmd/gc/usage_compute.go", "emitComputeFactForBead"), legacy("cmd/gc/usage_compute.go", "CityRuntime.settleClosedInterval")), "usage_compute_emitted_at"),
-	same(ClassAdvisory, false, sites(legacy("cmd/gc/usage_compute.go", "CityRuntime.emitDueComputeFacts"), legacy("cmd/gc/usage_compute.go", "CityRuntime.settleClosedInterval")), "usage_model_swept_at"),
+	same(ClassAdvisory, false, sites(op("cmd/gc/usage_compute.go", "emitComputeFactForBead"), op("cmd/gc/usage_compute.go", "CityRuntime.settleClosedInterval")), "usage_compute_emitted_at"),
+	same(ClassAdvisory, false, sites(op("cmd/gc/usage_compute.go", "CityRuntime.emitDueComputeFacts"), op("cmd/gc/usage_compute.go", "CityRuntime.settleClosedInterval")), "usage_model_swept_at"),
 	same(ClassAdvisory, false, sites(op(srcManager, "Manager.PersistInvocationUsageCursor")), "invocation_usage_cursor"),
-	same(ClassAdvisory, false, sites(legacy(srcTransition, "ClosePatch"), op(srcManager, "Manager.CloseDetailed"), legacy("cmd/gc/usage_compute.go", "CityRuntime.settleClosedInterval")),
+	same(ClassAdvisory, false, sites(legacy(srcTransition, "ClosePatch"), op(srcManager, "Manager.CloseDetailed"), op("cmd/gc/usage_compute.go", "CityRuntime.settleClosedInterval"),
+		v2("cmd/gc/reconcile_arms_close.go", "armClose")),
 		MetadataKeyUsageClosePending, MetadataKeyUsageClosedAt),
 	same(ClassAdvisory, false, sites(legacy(srcTransition, "ClosePatch"), op(srcManager, "Manager.CloseDetailed"), legacy(srcBeads, "reopenNamedSessionBatch"),
-		legacy("cmd/gc/usage_compute.go", "CityRuntime.settleClosedInterval")),
+		op("cmd/gc/usage_compute.go", "CityRuntime.settleClosedInterval"), v2("cmd/gc/reconcile_arms_close.go", "armClose")),
 		MetadataKeyUsageClosedAwakeStartedAt, MetadataKeyUsageClosedSessionKey),
 	same(ClassAdvisory, false, sites(legacy(srcReconciler, "recordNamedSessionConfigDriftDeferredAt"), legacy(srcReconciler, "recordConfigDriftHeldWorkEpisode"),
 		legacy("cmd/gc/config_drift_episode.go", "driftEpisodePatch"), v2("cmd/gc/reconcile_arms_drift.go", "rowFacts.driftHeldWork")), "config_drift_deferred_at", "config_drift_deferred_key"),
@@ -560,12 +570,12 @@ var registry = slices.Concat([]Field{
 		"attached_config_drift_deferred_key"),
 	same(ClassAdvisory, false, sleepPolicy, "requested_sleep_after_idle", "effective_sleep_after_idle", "sleep_policy_source",
 		"sleep_capability", "sleep_policy_adjustment_reason", "config_wake_suppressed"),
-	same(ClassAdvisory, false, sites(legacy(srcReconciler, "mirrorStartupHealthEpisodeMetadata")), "startup_health_active_count", "startup_health_active_kind"),
+	same(ClassAdvisory, false, sites(legacy(srcReconciler, "mirrorStartupHealthEpisodeMetadata"), Site{Mode: ModeV2, File: "cmd/gc/reconcile_arms_metadata.go"}.pending("ga-73fsd2f", "the v2 mirror of the startup-health episode, with PAR-PROVHEALTH")), "startup_health_active_count", "startup_health_active_kind"),
 	same(ClassAdvisory, false, sites(legacy("cmd/gc/warm_bind_nudge.go", "markWarmBindBinding")), "warm_bind_nudged_for_trigger"),
 	same(ClassAdvisory, false, sites(legacy("cmd/gc/warm_bind_nudge.go", "markWarmBindBinding"), legacy("cmd/gc/warm_bind_nudge.go", "withdrawWarmBindNotice")),
 		"warm_bind_notice_trigger"),
 	// The runtime lease (L1). Legacy writes it too, so no key is new.
-	same(ClassLease, false, sites(leaseAcquire, v2("cmd/gc/reconcile_fenced_store.go", "fencedWriter.closeRow")),
+	same(ClassLease, false, sites(leaseAcquire, v2("cmd/gc/reconcile_fenced_store.go", "fencedWriter.closeRow"), v2("cmd/gc/reconcile_effect_tx.go", "tx.takeRecord")),
 		RuntimeLeaseHolderKey, RuntimeLeaseExpiresKey, RuntimeLeaseTTLKey, RuntimeLeaseFlockKey),
-	same(ClassLease, false, sites(leaseAcquire), RuntimeLeaseEpochKey),
+	same(ClassLease, false, sites(leaseAcquire, v2("cmd/gc/reconcile_effect_tx.go", "tx.takeRecord")), RuntimeLeaseEpochKey),
 )
