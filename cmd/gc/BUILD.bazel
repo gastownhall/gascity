@@ -1922,6 +1922,7 @@ go_test(
         "guarded_batch_discovery_test.go",
         "hangbudget_helpers_test.go",
         "hangbudget_test.go",
+        "herdr_observation_uncertainty_test.go",
         "hook_budget_born_split_test.go",
         "hook_budget_test.go",
         "hook_city_test.go",
