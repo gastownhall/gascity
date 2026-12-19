@@ -729,7 +729,7 @@ them; they are documented to prevent silent surprise.
 ### Contract selection
 
 v1 is the default contract. The host's formula compiler capability is
-`2.0.0` when `[daemon] formula_v2` is enabled (the default) and `1.0.0`
+`2.1.0` when `[daemon] formula_v2` is enabled (the default) and `1.0.0`
 when it is disabled; a formula compiles under v1 whenever no declared
 constraint rejects capability 1.0.0.
 
