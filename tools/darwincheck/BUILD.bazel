@@ -18,6 +18,7 @@ load("//tools/bazel/rules:go_darwin_check.bzl", "go_darwin_check_test")
 #   //internal/runtime/acp/testdata/fakeacp:fakeacp_lib
 #   //internal/runtime/runtimetest/osc7501emitter:osc7501emitter_lib
 #   //internal/worker/fakecmd:fakecmd_lib
+#   //scripts/prwatchdog/cmd/rewatch:rewatch_lib
 #   //scripts/prwatchdog/cmd/watchdog:watchdog_lib
 #   //scripts/windows-only-tests:windows-only-tests_lib
 #   //test/conversationlane/fakeclaude:fakeclaude_lib
@@ -463,6 +464,8 @@ go_darwin_check_test(
         "//pkg/eventexport:eventexport_test",
         "//scripts/cipolicy:cipolicy",
         "//scripts/cipolicy:cipolicy_test",
+        "//scripts/prwatchdog/cmd/rewatch:rewatch",
+        "//scripts/prwatchdog/cmd/rewatch:rewatch_test",
         "//scripts/prwatchdog/cmd/watchdog:watchdog",
         "//scripts/prwatchdog/cmd/watchdog:watchdog_test",
         "//scripts/prwatchdog:prwatchdog",
