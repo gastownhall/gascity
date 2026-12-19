@@ -1653,6 +1653,7 @@ func TestPendingCreateLeaseEnd(t *testing.T) {
 		{"never started", []string{"pending_create_started_at", ts(-time.Minute)}, allocNow.Add(-time.Minute + pendingCreateNeverStartedTimeout + time.Second)},
 		{"started, in flight ends later", []string{"pending_create_started_at", ts(-30 * time.Second), "last_woke_at", ts(-10 * time.Second)}, allocNow.Add(-10*time.Second + startup + staleKeyDetectDelay + 5*time.Second)},
 		{"started, the fresh attempt ends later", []string{"pending_create_started_at", ts(time.Minute), "last_woke_at", ts(-time.Hour)}, allocNow.Add(time.Minute + staleCreatingStateTimeout)},
+		{"started, last_woke_at unparseable", []string{"pending_create_started_at", ts(-30 * time.Second), "last_woke_at", "not-a-timestamp"}, allocNow.Add(-30*time.Second + staleCreatingStateTimeout)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			row := poolRow("gc-1", "worker", 1, "creating", append([]string{"instance_token", "tok", "pending_create_claim", "true"}, c.meta...)...)
