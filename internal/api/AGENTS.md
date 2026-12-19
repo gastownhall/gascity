@@ -84,6 +84,20 @@ a sanctioned bypass of the worker boundary. Do not add others; see
   `npm run preview -- --host 127.0.0.1 --port <port>` from
   `internal/api/dashboardspa/web/frontend` after `make dashboard-build-npm`
 
+## Convoy and event reads
+
+Use the bead by-id resolver for convoy ids. GET and DELETE probe graph
+workflows only on a miss or a graph workflow row. An explicit convoy request
+can reach its suspended owner, but the background check must skip suspended
+rigs. Route before excluding cold stores so a suspended owner's id cannot
+fall through to an unrelated store.
+
+Workflow event projection is optional. Look up a routed subject at its
+owner. For an unrouted subject, require a unique match among warm stores,
+including rigs retired from graph reads. Skip suspended rigs for subject,
+root hint and root scan alike, and still deliver the original event. Other
+workflow readers retain their own suspension policy.
+
 ## Fresh active-work lookup
 
 Batch a session's assignee aliases into one live `List` call per bead store,

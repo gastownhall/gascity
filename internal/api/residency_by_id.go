@@ -65,32 +65,55 @@ func (s *Server) resolveBeadOwner(id string) (beads.ResidentStore, beads.Bead, e
 // resolveBeadOwnerIn is resolveBeadOwner over one epoch st, for a request that
 // reads its other stores from st too (the work-record close gate).
 func (s *Server) resolveBeadOwnerIn(st storeref.Stores, id string) (beads.ResidentStore, beads.Bead, error) {
-	if strings.TrimSpace(id) == "" {
-		// The router never dispatches a by-id handler with an empty path
-		// segment, so this is unreachable in practice. It answers "absent"
-		// rather than surfacing the resolver's malformed-intent error because
-		// that is what the pre-resolver candidate scan produced, and a defensive
-		// branch is a poor place to change a status code.
-		return beads.ResidentStore{}, beads.Bead{}, apierr.BeadNotFound.Msg("bead " + id + " not found")
-	}
-	plan, err := storeref.Plan(storeref.ByID{ID: id, WorkAxis: apiWorkAxis{s: s, st: st}}, st.Topology())
+	axis := apiWorkAxis{state: s.state, st: st}
+	owner, b, err := axis.lookup(id)
 	if err != nil {
-		return beads.ResidentStore{}, beads.Bead{}, apierr.Internal.Msg(err.Error())
+		return beads.ResidentStore{}, beads.Bead{}, beadOwnerError(id, err)
+	}
+	return owner, b, nil
+}
+
+// lookup returns the owner's row without translating errors to a particular
+// endpoint's wire contract. A probe that answered already paid for the Get.
+func (a *apiWorkAxis) lookup(id string) (beads.ResidentStore, beads.Bead, error) {
+	if strings.TrimSpace(id) == "" {
+		return beads.ResidentStore{}, beads.Bead{}, beads.ErrNotFound
+	}
+	a.unrouted = false
+	topo := a.st.Topology()
+	plan, err := storeref.Plan(storeref.ByID{ID: id, WorkAxis: a}, topo)
+	if err != nil {
+		return beads.ResidentStore{}, beads.Bead{}, err
+	}
+	if a.unrouted && a.eventSubject {
+		return beads.ResidentStore{}, beads.Bead{}, beads.ErrNotFound
+	}
+	if a.skip != nil || a.eventSubject {
+		// Route against the full epoch first. Removing a suspended owner's
+		// prefix before routing would turn its id into an unrelated scan.
+		warm := plan.Legs[:0]
+		for _, l := range plan.Legs {
+			// A worker serving no relocated classes still projects local
+			// work. Never skip an authoritative or proven-resident binding.
+			if a.eventSubject && topo.Refused != nil && l.OnError == storeref.PolicyRefusalTolerated {
+				continue
+			}
+			name, _ := storeref.ScopeRigContext(string(l.Leg.Ref))
+			if !l.Leg.Suspended && !a.skip[name] {
+				warm = append(warm, l)
+			}
+		}
+		if len(warm) == 0 {
+			return beads.ResidentStore{}, beads.Bead{}, beads.ErrNotFound
+		}
+		plan.Legs = warm
 	}
 	owner, err := storeref.ResolveOwnerRow(plan, id)
-	if err != nil {
-		return beads.ResidentStore{}, beads.Bead{}, beadOwnerError(id, err)
-	}
-	if owner.Read {
-		// A probe answered, and its read is the read this handler needed. Doing
-		// it again would double every by-id operation against the binding.
-		return owner.Resident, owner.Bead, nil
+	if err != nil || owner.Read {
+		return owner.Resident, owner.Bead, err
 	}
 	b, err := owner.Resident.Get(id)
-	if err != nil {
-		return beads.ResidentStore{}, beads.Bead{}, beadOwnerError(id, err)
-	}
-	return owner.Resident, b, nil
+	return owner.Resident, b, err
 }
 
 // apiWorkAxis is this plane's by-id work-axis router, declared to the resolver.
@@ -105,8 +128,13 @@ func (s *Server) resolveBeadOwnerIn(st storeref.Stores, id string) (beads.Reside
 // It routes over st, the epoch the plan is planned over, so every ref it
 // answers names a leg of that plan's topology.
 type apiWorkAxis struct {
-	s  *Server
-	st storeref.Stores
+	state State
+	st    storeref.Stores
+	// An event requires a route: on an unrouted id the caller checks
+	// uniqueness across the workflow legs instead of taking the first hit.
+	eventSubject bool
+	unrouted     bool
+	skip         map[string]bool // non-nil for readers that must leave suspended rigs cold
 }
 
 // WorkLegsForID returns the work legs that can hold id, by ref, in this
@@ -117,15 +145,22 @@ type apiWorkAxis struct {
 // This is the pre-resolver candidate list. It is stated as refs, which the
 // resolver maps to the epoch's legs, so a partial answer, a failure and a
 // persisted census row can all name which store they came from.
-func (a apiWorkAxis) WorkLegsForID(id string) []storeref.StoreRef {
+func (a *apiWorkAxis) WorkLegsForID(id string) []storeref.StoreRef {
 	loaded := loadedWorkLegs(a.st)
-	if ref, ok := resolveLegByConfiguredIDPrefix(id, configuredPrefixRoutes(a.s.state.Config(), loaded)); ok {
+	if ref, ok := resolveLegByConfiguredIDPrefix(id, configuredPrefixRoutes(a.state.Config(), loaded)); ok {
 		return []storeref.StoreRef{ref}
 	}
 	if prefix := beadPrefix(id); prefix != "" {
-		if ref, ok := a.s.resolveRefByPrefix(prefix, loaded); ok {
+		if ref, ok := resolveRefByPrefix(a.state, prefix, loaded); ok {
 			return []storeref.StoreRef{ref}
 		}
+	}
+	a.unrouted = true
+	if a.eventSubject {
+		return nil // the workflow scan checks uniqueness on its own legs
+	}
+	for name := range a.skip {
+		delete(loaded, storeref.RigRef(name))
 	}
 	return unroutedWorkRefs(loaded)
 }

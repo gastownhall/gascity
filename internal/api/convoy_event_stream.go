@@ -443,12 +443,18 @@ func workflowEventBeadFromSubject(state State, subjectID string) (beads.Bead, bo
 		return beads.Bead{}, false
 	}
 
+	st := state.Stores()
+	axis := apiWorkAxis{state: state, st: st, eventSubject: true}
+	_, subject, err := axis.lookup(subjectID)
+	if !axis.unrouted {
+		return subject, err == nil
+	}
+
+	// A legacy id without a route must still be unique. A relic-free rig
+	// can hold the subject as work even though it holds no graph roots.
+	legs, _ := workflowLegs(st, state.CityName(), workflowLegQuery{includeRetiredRigs: true, skipSuspendedRigs: true})
 	matches := make([]beads.Bead, 0, 2)
-	// Every rig leg, retired or not: the subject may be rig WORK, which a
-	// relic-free rig still holds (S4b retires its leg only for graph rows).
-	for _, info := range workflowStoresIncludingRetiredRigs(state) {
-		// A residence probe over every workflowStores leg, in its plan role;
-		// only the owner hits.
+	for _, info := range legs {
 		bead, err := info.leg.Reader.Get(subjectID)
 		if err == nil {
 			matches = append(matches, bead)
@@ -479,7 +485,7 @@ func workflowEventRoot(state State, bead beads.Bead) (workflowStoreInfo, beads.B
 	// Both probes name one store each and read it strictly, as they always
 	// have; the scan after them is the federation's.
 	st := state.Stores() // one epoch for the legs and the hint's lookup
-	legs, _ := workflowLegs(st, state.CityName(), workflowLegQuery{keepRigNamedLikeCity: true})
+	legs, _ := workflowLegs(st, state.CityName(), workflowLegQuery{keepRigNamedLikeCity: true, skipSuspendedRigs: true})
 	if info, ok := workflowGraphLeg(legs); ok {
 		if root, ok := workflowRootInStore(info.leg.Strict, rootID); ok {
 			return info, root, true

@@ -583,7 +583,8 @@ func t7dEventBead(id, rootID, hint string) beads.Bead {
 }
 
 // t7dOps is every converted reader, on ids and refs covering each leg.
-func t7dOps(city string) []t7dOp {
+func t7dOps(shape t7dShape) []t7dOp {
+	city := shape.cityName()
 	var ops []t7dOp
 	ops = append(ops,
 		t7dOp{
@@ -626,8 +627,14 @@ func t7dOps(city string) []t7dOp {
 			live:   func(_ *testing.T, fx t7dFixture) string { return fmt.Sprint(isGraphConvoyID(New(fx.state), id)) },
 		})
 		ops = append(ops, t7dOp{
-			name: "workflowEventBeadFromSubject " + id,
+			// Event projection routes known subjects and omits suspended rigs.
+			// Only be5-wf lives solely in the suspended store in this corpus.
+			name:        "workflowEventBeadFromSubject " + id,
+			resultsOnly: true,
 			frozen: func(_ *testing.T, fx t7dFixture) string {
+				if shape.suspendBeta && id == "be5-wf" {
+					return fmt.Sprint(false, " ", t7dJSON(beads.Bead{}, nil))
+				}
 				b, ok := frozenWorkflowEventBeadFromSubject(fx.state, id)
 				return fmt.Sprint(ok, " ", t7dJSON(b, nil))
 			},
@@ -642,6 +649,9 @@ func t7dOps(city string) []t7dOp {
 			op := t7dOp{
 				name: "workflowEventRoot " + root + " hint=" + hint,
 				frozen: func(_ *testing.T, fx t7dFixture) string {
+					if shape.suspendBeta && root == "be5-wf" {
+						return "- "
+					}
 					info, b, ok := frozenWorkflowEventRoot(fx.state, t7dEventBead("evt", root, hint))
 					return fx.t7dInfo(info, ok) + " " + b.ID
 				},
@@ -655,7 +665,8 @@ func t7dOps(city string) []t7dOp {
 			// lookup resolved it to the orders binding where one is apart from
 			// the city store and probed it once more; the legs name no orders
 			// leg, so the live lookup skips it. Same answer, one read fewer.
-			op.resultsOnly = strings.HasPrefix(hint, "orders:")
+			// Both the event hint and the fallback scan skip suspended beta.
+			op.resultsOnly = shape.suspendBeta || strings.HasPrefix(hint, "orders:")
 			ops = append(ops, op)
 		}
 	}
@@ -825,7 +836,7 @@ func TestWorkflowLegsMatchTheFrozenReaders(t *testing.T) {
 				shape := t7dShapes[shapeName]
 				t.Run(shapeName, func(t *testing.T) {
 					fixture := shape.fixtures(t)
-					for _, op := range t7dOps(shape.cityName()) {
+					for _, op := range t7dOps(shape) {
 						ffx, lfx := fixture(), fixture()
 						want, got := t7dCanonical(op.frozen(t, ffx)), t7dCanonical(op.live(t, lfx))
 						skipLog := false
