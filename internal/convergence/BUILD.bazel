@@ -30,8 +30,10 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/beads",
+        "//internal/beads/contract",
         "//internal/citylayout",
         "//internal/doltauth",
+        "//internal/execenv",
         "//internal/fsys",
         "//internal/gchome",
         "//internal/pathutil",
@@ -47,6 +49,7 @@ go_test(
         "childstats_test.go",
         "condition_credentials_test.go",
         "condition_test.go",
+        "condition_token_command_test.go",
         "create_test.go",
         "depfilter_test.go",
         "evaluate_test.go",

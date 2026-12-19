@@ -8,6 +8,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doltauth"
+	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/fsys"
 )
 
@@ -114,6 +115,30 @@ func projectHTTPBackendCredentialEnv(env map[string]string) {
 		}
 		if ambient := strings.TrimSpace(ambientNativeDoltOpenEnv(key)); ambient != "" {
 			env[key] = ambient
+		}
+	}
+	projectHTTPTokenCommandVarsEnv(env)
+}
+
+// projectHTTPTokenCommandVarsEnv carries the variables the projected
+// BEADS_HTTP_TOKEN_COMMAND references (the Beads Cloud recipe's
+// $BEADS_CLOUD_SCOPES) from gc's own environment into env, so a child whose
+// environment is built from env alone (an agent session, whose tmux env does
+// not inherit gc's) hands bd's `sh -c` of the command what it reads (#10101
+// item 7). Children that merge gc's inherited environment (exec stores,
+// provider processes) already carry these names: forwarding admits only
+// non-secret BEADS_* names (execenv.TokenCommandForwardable), which
+// execenv.FilterInherited never strips. A non-empty value already in env wins.
+// HOME is not forwarded: these children run with gc's own HOME, and a gate,
+// whose HOME differs, pins it on the command (convergence.ConditionEnv).
+func projectHTTPTokenCommandVarsEnv(env map[string]string) {
+	command := env["BEADS_HTTP_TOKEN_COMMAND"]
+	if strings.TrimSpace(command) == "" {
+		return
+	}
+	for key, value := range execenv.TokenCommandForwardedEnv(command, ambientNativeDoltOpenEnv) {
+		if strings.TrimSpace(env[key]) == "" {
+			env[key] = value
 		}
 	}
 }

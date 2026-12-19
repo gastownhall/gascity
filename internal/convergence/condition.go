@@ -7,13 +7,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/doltauth"
+	"github.com/gastownhall/gascity/internal/execenv"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/gchome"
 	"github.com/gastownhall/gascity/internal/pathutil"
 )
@@ -188,18 +192,72 @@ func (ce ConditionEnv) Environ() []string {
 		// credential ladder: a host-scoped static token or token command, then
 		// the credentials file threaded above. They and the CA bundle path
 		// cross the sandbox as the operator set them; nothing is synthesized.
-		// The command runs with this sandbox's HOME, so it must not rely on
-		// "~" or $HOME.
+		// The token command is handled below (tokenCommandEnv).
 		"BEADS_HTTP_TOKEN",
-		"BEADS_HTTP_TOKEN_COMMAND",
 		"BEADS_HTTP_CA_FILE",
 	} {
 		if value := os.Getenv(key); value != "" {
 			env = append(env, key+"="+value)
 		}
 	}
+	env = append(env, tokenCommandEnv(ce.CityPath, storePath, home)...)
 
 	return env
+}
+
+// tokenCommandEnv carries the operator's BEADS_HTTP_TOKEN_COMMAND across the
+// sandbox. On 1.5.3 it crossed as the operator set it; it still does, unless
+// the gate belongs to an http scope (#10101 item 7): the city's own scope or
+// the gate's store scope selects the http backend (`bd connect`). Then it
+// also carries what bd's `sh -c` of the command needs:
+//
+//   - the operator-chosen BEADS_* variables the command references, by name,
+//     from the controller's own environment (execenv.TokenCommandForwardedEnv,
+//     an allow-list that never admits a bd-owned or secret-named key, so no
+//     key this sandbox sets itself can be overridden);
+//   - the controller's real HOME, pinned for the command alone
+//     (execenv.PinTokenCommandHome) when the command text reads $HOME or ~
+//     and the sandbox HOME differs, so the guide's recipe resolves the
+//     operator's file while the gate script itself still sees HOME=<city>.
+//     A command that names no HOME crosses byte-identical; a helper program
+//     that reads HOME internally is not detected (gc doctor's
+//     http-token-command check and the guide ask for absolute paths).
+//
+// A Dolt-only city's gates are unchanged. Nothing is added when the operator
+// set no command.
+func tokenCommandEnv(cityPath, storePath, sandboxHome string) []string {
+	value := os.Getenv("BEADS_HTTP_TOKEN_COMMAND")
+	if value == "" {
+		return nil
+	}
+	if !gateScopeSelectsHTTP(cityPath, storePath) {
+		return []string{"BEADS_HTTP_TOKEN_COMMAND=" + value}
+	}
+	forwarded := execenv.TokenCommandForwardedEnv(value, os.Getenv)
+	keys := make([]string, 0, len(forwarded))
+	for key := range forwarded {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys)+1)
+	for _, key := range keys {
+		out = append(out, key+"="+forwarded[key])
+	}
+	if realHome := os.Getenv("HOME"); realHome != "" && realHome != sandboxHome && execenv.TokenCommandReferencesHome(value) {
+		value = execenv.PinTokenCommandHome(value, realHome)
+	}
+	return append(out, "BEADS_HTTP_TOKEN_COMMAND="+value)
+}
+
+// gateScopeSelectsHTTP reports whether the gate's city scope or its store
+// scope is an http scope (its own .beads/metadata.json names the backend).
+func gateScopeSelectsHTTP(cityPath, storePath string) bool {
+	for _, root := range []string{cityPath, storePath} {
+		if root != "" && contract.ScopeSelectsHTTPBackend(fsys.OSFS{}, root) {
+			return true
+		}
+	}
+	return false
 }
 
 // containedIn reports whether absPath is the same as or nested under root.
