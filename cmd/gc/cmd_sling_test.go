@@ -10107,17 +10107,17 @@ func TestSlingDryRunBatchJSONCountsAlreadyRoutedChildAsIdempotent(t *testing.T) 
 // The JSON dry run of a convoy must carry the per-child check's warnings for a
 // child the batch would route, as the live batch does: a child routed to the
 // target but assigned elsewhere is routed with a warning. A child the batch
-// skips adds none, and --force, which skips the check, adds none either.
+// skips adds none, even when its check has a warning (BL-3, closed since the
+// listing), and --force, which skips the check, adds none either.
 func TestSlingDryRunBatchJSONReportsChildCheckWarnings(t *testing.T) {
 	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
 	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
-	const want = `warning: bead BL-1 routed to "mayor" but assigned to "worker-1"`
 	for _, tc := range []struct {
-		name     string
-		force    bool
-		wantWarn bool
+		name  string
+		force bool
+		want  []string
 	}{
-		{name: "routed child warns", wantWarn: true},
+		{name: "routed child warns", want: []string{`warning: bead BL-1 routed to "mayor" but assigned to "worker-1"`}},
 		{name: "force skips the check", force: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -10126,11 +10126,15 @@ func TestSlingDryRunBatchJSONReportsChildCheckWarnings(t *testing.T) {
 			children := []beads.Bead{
 				{ID: "BL-1", Status: "open", ParentID: "CVY-1", Assignee: "worker-1", Metadata: map[string]string{"gc.routed_to": "mayor"}},
 				{ID: "BL-2", Status: "open", ParentID: "CVY-1", Metadata: map[string]string{"gc.routed_to": "mayor"}},
+				{ID: "BL-3", Status: "open", ParentID: "CVY-1", Assignee: "worker-1", Metadata: map[string]string{"gc.routed_to": "mayor"}},
 			}
 			q.childrenOf["CVY-1"] = children
 			for _, c := range children {
 				q.beadsByID[c.ID] = c
 			}
+			closed := q.beadsByID["BL-3"]
+			closed.Status = "closed"
+			q.beadsByID["BL-3"] = closed
 
 			runner := newFakeRunner()
 			deps, _, _ := testDeps(cfg, runtime.NewFake(), runner.run)
@@ -10152,17 +10156,8 @@ func TestSlingDryRunBatchJSONReportsChildCheckWarnings(t *testing.T) {
 			if !got.DryRun {
 				t.Fatalf("want a dry-run result; got %s", jsonStdout.String())
 			}
-			var assigned []string
-			for _, w := range got.Warnings {
-				if strings.Contains(w, "but assigned to") {
-					assigned = append(assigned, w)
-				}
-			}
-			switch {
-			case tc.wantWarn && (len(assigned) != 1 || assigned[0] != want):
-				t.Errorf("warnings = %q, want exactly one %q", got.Warnings, want)
-			case !tc.wantWarn && len(assigned) != 0:
-				t.Errorf("warnings = %q, want no assignment warning", got.Warnings)
+			if !slices.Equal(got.Warnings, tc.want) {
+				t.Errorf("warnings = %q, want %q", got.Warnings, tc.want)
 			}
 			if len(runner.calls) != 0 {
 				t.Errorf("dry run executed commands: %v", runner.calls)
