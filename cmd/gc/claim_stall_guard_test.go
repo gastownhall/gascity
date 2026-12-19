@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -1246,5 +1247,240 @@ func TestClaimStallLegacyPassKeepsTheProbeDesired(t *testing.T) {
 	}
 	if _, ok := ds.State[name]; !ok {
 		t.Fatalf("desired %v with the probe awake, want the probe %s", desiredNames(ds), name)
+	}
+}
+
+// heldProbe is the stalling template with its probe's row created: three
+// seats tripped the stall, its hold ran out and a demand pass admitted the
+// probe.
+func (h *claimStallHarness) heldProbe() stallSeat {
+	h.t.Helper()
+	h.demand[stallTemplate] = []string{"step-1", "step-2", "step-3", "step-4"}
+	for _, trigger := range []string{"step-1", "step-2", "step-3"} {
+		h.overdueSeat(trigger)
+	}
+	h.advance(claimStallHoldBase)
+	h.pass(stallTemplate)
+	return h.spawn(stallTemplate, "step-1")
+}
+
+// refuse is a start of s that its endpoint refused for capacity.
+func (h *claimStallHarness) refuse(s stallSeat) { h.guard.observeStart(s.template, s.id, true) }
+
+// graceEnds is the demand pass at the end of the probe's grace.
+func (h *claimStallHarness) graceEnds() []string {
+	h.t.Helper()
+	h.advance(claimStallProbeGrace)
+	return h.pass(stallTemplate)
+}
+
+// wantReArmed requires the probe's bead still counted and no alert since the
+// trip.
+func (h *claimStallHarness) wantReArmed(got []string) {
+	h.t.Helper()
+	if !reflect.DeepEqual(got, []string{"step-1"}) || len(h.stalls()) != 1 {
+		h.t.Fatalf("demand %v, stalls %d: want the probe re-armed with no new alert", got, len(h.stalls()))
+	}
+}
+
+// wantDoubled requires the probe failed: a second alert holding twice the
+// first hold from now.
+func (h *claimStallHarness) wantDoubled() {
+	h.t.Helper()
+	stalls := h.stalls()
+	if len(stalls) != 2 {
+		h.t.Fatalf("stalls = %d, want the probe failed and alerted", len(stalls))
+	}
+	p := stallPayload(h.t, stalls[1])
+	if p.Cause != events.AgentClaimsCauseProbe || p.Until == nil || p.Until.Sub(h.now) != 2*claimStallHoldBase {
+		h.t.Fatalf("payload %+v, want a failed probe holding %v from %v", p, 2*claimStallHoldBase, h.now)
+	}
+	if got := h.pass(stallTemplate); len(got) != 0 {
+		h.t.Fatalf("demand %v after the probe failed, want all withheld", got)
+	}
+}
+
+// A probe whose starts were all refused for capacity has not failed: its
+// endpoint said "not now". It is re-armed for another grace, again and again
+// while the refusals go on, with no doubled hold and no new alert, and once
+// the endpoint lets it in it wakes, claims and ends the stall.
+func TestClaimStallGuardReArmsAProbeRefusedForCapacity(t *testing.T) {
+	h := newClaimStallHarness(t)
+	probe := h.heldProbe()
+	for range 3 {
+		h.refuse(probe)
+		h.wantReArmed(h.graceEnds())
+	}
+	h.wake(probe)
+	if got := h.pass(stallTemplate); len(got) != 0 {
+		t.Fatalf("demand %v with the probe awake, want none", got)
+	}
+	h.claim(probe)
+	if len(h.ofType(events.AgentClaimsResumed)) != 1 || len(h.pass(stallTemplate)) != 4 {
+		t.Fatalf("alerts %+v, want the re-armed probe's claim to end the stall", h.alerts)
+	}
+}
+
+// Only capacity refusals re-arm a probe. A start that ends any other way, a
+// wake that never claims and a failed create each double the hold, whatever
+// refusals came before.
+func TestClaimStallGuardAReArmedProbeStillFailsAnyOtherWay(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail func(h *claimStallHarness, probe stallSeat)
+	}{
+		{"a start that ended another way among the refusals", func(h *claimStallHarness, probe stallSeat) {
+			h.refuse(probe)
+			h.guard.observeStart(probe.template, probe.id, false)
+			h.refuse(probe)
+			h.graceEnds()
+		}},
+		{"a start that only ended another way", func(h *claimStallHarness, probe stallSeat) {
+			h.guard.observeStart(probe.template, probe.id, false)
+			h.graceEnds()
+		}},
+		{"a wake that never claims", func(h *claimStallHarness, probe stallSeat) {
+			h.wake(probe)
+			h.pass(stallTemplate)
+			h.advance(claimStallDeadline)
+			h.pass(stallTemplate)
+		}},
+		{"a failed create", func(h *claimStallHarness, probe stallSeat) {
+			h.refuse(probe)
+			h.close(probe, "failed-create", time.Time{})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newClaimStallHarness(t)
+			probe := h.heldProbe()
+			h.refuse(probe)
+			h.wantReArmed(h.graceEnds())
+			tc.fail(h, probe)
+			h.wantDoubled()
+		})
+	}
+}
+
+// Re-arming is bounded: each grace needs a refusal of the probe's own, no
+// other seat of the template may have failed since the probe was admitted,
+// and past claimStallProbeRearmFor the probe fails however it was refused.
+func TestClaimStallGuardReArmingIsBounded(t *testing.T) {
+	t.Run("a grace with no refusal", func(t *testing.T) {
+		h := newClaimStallHarness(t)
+		probe := h.heldProbe()
+		h.refuse(probe)
+		h.wantReArmed(h.graceEnds())
+		h.graceEnds()
+		h.wantDoubled()
+	})
+	t.Run("a refusal of a session that is not the probe", func(t *testing.T) {
+		h := newClaimStallHarness(t)
+		probe := h.heldProbe()
+		h.refuse(probe)
+		h.wantReArmed(h.graceEnds())
+		h.guard.observeStart(stallTemplate, "gcg-session-1", true) // a seat from before the stall
+		h.graceEnds()
+		h.wantDoubled()
+	})
+	t.Run("another seat of the template failed", func(t *testing.T) {
+		h := newClaimStallHarness(t)
+		h.demand[stallTemplate] = []string{"step-1", "step-2", "step-3", "step-4"}
+		for _, trigger := range []string{"step-1", "step-2", "step-3"} {
+			h.overdueSeat(trigger)
+		}
+		older := h.spawn(stallTemplate, "step-4")
+		h.advance(claimStallHoldBase)
+		h.pass(stallTemplate)
+		probe := h.spawn(stallTemplate, "step-1")
+		h.refuse(probe)
+		h.wantReArmed(h.graceEnds())
+		h.refuse(probe)
+		h.close(older, "failed-create", time.Time{})
+		h.graceEnds()
+		h.wantDoubled()
+	})
+	t.Run("refusals that outlast the bound", func(t *testing.T) {
+		h := newClaimStallHarness(t)
+		probe := h.heldProbe()
+		for range int(claimStallProbeRearmFor/claimStallProbeGrace) - 1 {
+			h.refuse(probe)
+			h.wantReArmed(h.graceEnds())
+		}
+		h.refuse(probe)
+		h.graceEnds()
+		h.wantDoubled()
+	})
+}
+
+// admittedStartProbe is a stall on template whose probe the next demand pass
+// has admitted, its row sessionID fed to the guard, registered for cityPath
+// where the start paths find it. graceEnds runs the demand pass at the end of
+// the probe's grace and reports how much of the demand it counts.
+func admittedStartProbe(t *testing.T, cityPath string, cfg *config.City, template, sessionID string) (h *claimStallHarness, graceEnds func() int) {
+	t.Helper()
+	at := time.Now()
+	h = heldClaimStall(t, cityPath, cfg, template, []string{"step-1"}, func() time.Time { return at })
+	h.pass(template)
+	h.now = at
+	h.seatEvent(events.BeadCreated, sessionID, template, at, map[string]string{beadmeta.TriggerBeadIDMetadataKey: "step-1", "state": "start-pending"})
+	return h, func() int {
+		at = at.Add(claimStallProbeGrace)
+		return len(h.pass(template))
+	}
+}
+
+// The legacy start path tells the guard how a probe's start ended: a capacity
+// refusal re-arms the probe, any other failure doubles the hold.
+func TestClaimStallLegacyStartOutcomeReachesTheProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		startErr error
+		counted  int
+		stalls   int
+	}{
+		{"refused for capacity", capacityRefusal("s", ""), 1, 1},
+		{"failed", errors.New("boom"), 0, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newCapacityEnv(t, true, "s")
+			cityPath := t.TempDir()
+			c := e.pendingCreate(t, "s", "e", nil)
+			c.tp.Env = map[string]string{"GC_CITY_PATH": cityPath}
+			e.desiredState["s"] = c.tp
+			h, graceEnds := admittedStartProbe(t, cityPath, e.cfg, "s", c.info.ID)
+			e.sp.StartErrors["s"] = tc.startErr
+
+			e.start(context.Background(), c)
+
+			if got := graceEnds(); got != tc.counted || len(h.stalls()) != tc.stalls {
+				t.Fatalf("counted %d, stalls %d, want %d and %d; log:\n%s", got, len(h.stalls()), tc.counted, tc.stalls, e.log.String())
+			}
+		})
+	}
+}
+
+// The v2 start effect tells the guard the same.
+func TestClaimStallV2StartOutcomeReachesTheProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		startErr error
+		counted  int
+		stalls   int
+	}{
+		{"refused for capacity", capacityRefusal("s-gc-1", ""), 1, 1},
+		{"failed", errors.New("boom"), 0, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k, _ := launchKit(t, "asleep")
+			k.p.held.start.capacity, k.it.Endpoint = newEndpointCapacityGuard(time.Now), capacityTestEndpoint
+			h, graceEnds := admittedStartProbe(t, k.p.World.CityPath, k.p.World.Env.Cfg, "worker", k.it.Key.ID)
+			k.sp.nextStart = tc.startErr
+
+			s := k.runKind()
+
+			if got := graceEnds(); got != tc.counted || len(h.stalls()) != tc.stalls {
+				t.Fatalf("counted %d, stalls %d, want %d and %d; settlement %+v", got, len(h.stalls()), tc.counted, tc.stalls, s)
+			}
+		})
 	}
 }
