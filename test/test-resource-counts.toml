@@ -3572,6 +3572,11 @@ calls = 2
 tagged = true
 
 [[count]]
+path = "test/acceptance/helpers/gc_cost_test.go"
+resource = "subprocess"
+calls = 4
+
+[[count]]
 path = "test/acceptance/helpers/recording_bd_test.go"
 resource = "subprocess"
 calls = 1
