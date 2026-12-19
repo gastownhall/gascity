@@ -91,7 +91,8 @@ func TestSubcommandsListsAllKnownKeys(t *testing.T) {
 	want := []string{
 		"close", "comment", "comments", "comments add", "create", "delete", "dep add", "dep list", "dep remove",
 		"gate check", "gate list", "list", "mol burn", "mol current",
-		"mol pour", "mol wisp", "ready", "reopen", "show", "update",
+		"mol pour", "mol wisp", "mol wisp gc", "mol wisp list", "ready", "reopen",
+		"show", "update",
 	}
 	got := Subcommands()
 	sort.Strings(got)
@@ -642,6 +643,7 @@ var positionalBudgets = map[string]int{
 	"update": 1, "close": 1, "reopen": 1, "delete": 1, "show": 1, // [id...]
 	"ready": 0, "list": 0, // flags only
 	"mol current": 1, "mol pour": 1, "mol wisp": 1, "mol burn": 1,
+	"mol wisp gc": 0, "mol wisp list": 0, // flags only
 	"gate check": 0, "gate list": 1,
 	"dep add": 2, "dep list": 2, "dep remove": 2,
 	"comment": 2, "comments": 1, "comments add": 2, // <id> [text...]; [issue-id]; [issue-id] [text...]
