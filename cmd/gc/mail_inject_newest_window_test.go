@@ -27,7 +27,7 @@ func TestInjectPreviewSurfacesNewestUnread(t *testing.T) {
 		},
 	}
 
-	out := formatInjectOutput(messages)
+	out := formatInjectOutput("human", messages)
 
 	if !strings.Contains(out, "urgent-new") {
 		t.Errorf("newest unread message not surfaced in inject preview.\n"+
@@ -53,7 +53,7 @@ func TestInjectPreviewPriorityStillOutranksRecency(t *testing.T) {
 		{ID: "new-4", From: "human", Subject: "chatter", Body: "b", CreatedAt: base.AddDate(0, 0, 13)},
 	}
 
-	out := formatInjectOutput(messages)
+	out := formatInjectOutput("human", messages)
 
 	if !strings.Contains(out, "important-old") {
 		t.Errorf("priority>0 message dropped from inject window in favor of newer priority-0 mail.\nGot:\n%s", out)
