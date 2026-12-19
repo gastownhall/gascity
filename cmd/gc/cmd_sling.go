@@ -571,16 +571,18 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 		}
 	}
 	sourceWorkflowScanWarnings := make(map[string]struct{})
-	// openSourceWorkflowViews opens every candidate source-workflow store
-	// through its authoritative provider. It tolerates a store that fails to
-	// open: the views that opened come back, and each store that did not is
-	// listed as a skip for its caller to judge.
-	openSourceWorkflowViews := func() ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
+	// openSourceWorkflowViews opens candidate source-workflow stores through
+	// the authoritative provider. It tolerates a store that fails to open:
+	// the views that opened come back, and each store that did not is listed
+	// as a skip for its caller to judge. closedRoots are left unopened on
+	// purpose. Claim reads and the singleton scan each pass the suspended
+	// rigs that cannot hold what they are reading.
+	openSourceWorkflowViews := func(closedRoots map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
 		return openSourceWorkflowStoresWithProvider(cfg, cityPath, "", func(scopeRoot string) string {
 			return authoritativeBeadsProviderForScope(scopeRoot, cityPath)
 		}, func(dir string) (beads.Store, error) {
 			return openAuthoritativeStoreAtForCity(dir, cityPath)
-		})
+		}, closedRoots)
 	}
 	var eventRecorder events.Recorder
 	if !dryRun {
@@ -617,7 +619,11 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 		ExecutionWorkStore: executionEmitStore(store, cityPath),
 		StoreRef:           storeRef,
 		SourceWorkflowStores: func() ([]sling.SourceWorkflowStore, error) {
-			stores, skips, err := openSourceWorkflowViews()
+			sourceID := beadOrFormula
+			if isFormula {
+				sourceID = ""
+			}
+			stores, skips, err := openSlingSingletonViews(cfg, cityPath, storeDir, sourceID, a, openSourceWorkflowViews)
 			unscannedSkips, selectedRecovered := unscannedSourceWorkflowStoreSkips(cfg, cityPath, storeRef, skips)
 			if err != nil && !selectedRecovered {
 				return nil, err
@@ -644,7 +650,7 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 		},
 	}
 
-	inheritSlingInitiator(&opts, slingClaimStoresFor(cfg, cityPath, cityName, openSourceWorkflowViews), os.Getenv, stderr)
+	inheritSlingInitiator(&opts, slingClaimStoresFor(cfg, cityPath, cityName, storeDir, openSourceWorkflowViews), os.Getenv, stderr)
 	nudge := func(a *config.Agent, beadID string, stdout, stderr io.Writer) {
 		doSlingNudge(a, cityName, cityPath, cfg, sp, store, beadID, stdout, stderr)
 	}
