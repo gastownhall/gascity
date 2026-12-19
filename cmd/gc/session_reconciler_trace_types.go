@@ -120,6 +120,7 @@ const (
 	TraceSiteLifecycleDrainAdvance          TraceSiteCode = "lifecycle.drain.advance"
 	TraceSiteSupervisorFSPressure           TraceSiteCode = "supervisor.fs_pressure"
 	TraceSiteTraceControl                   TraceSiteCode = "trace.control"
+	TraceSiteBeadsLifecycle                 TraceSiteCode = "beads_lifecycle"
 
 	TraceSiteReconcilerPreserveConfiguredNamed   TraceSiteCode = "reconciler.session.preserve_configured_named"
 	TraceSiteReconcilerPendingCreatePreserved    TraceSiteCode = "reconciler.session.pending_create_preserved"
