@@ -193,31 +193,42 @@ func TestBdStoreReleaseIfCurrentAgainstRealBd(t *testing.T) {
 	// resolver prefix-matches instead, and it evaluates the CAS preconditions
 	// against whatever it resolved — so an id one character short of a held bead
 	// releases that bead and reports success. This leg drives the real resolver.
+	//
+	// The leg runs in a scope of its own, where the held bead is the only bead.
+	// bd resolves an abbreviation only when exactly one id starts with it, and it
+	// refuses an ambiguous one without resolving anything, which leaves this cell
+	// undrivable. In the shared scope the truncated id is ambiguous in about 1 run
+	// in 700. That happens when the first bead's hash starts with the same two
+	// characters ("tst-9s" matched tst-9sg and tst-9sq, ga-5wi30ie). It also
+	// happens when the held hash starts with "wi", because bd matches an
+	// abbreviation against a wisp's whole "wisp-<hash>" suffix ("tst-wi" matched
+	// tst-wid and tst-wisp-6pc, ga-0kh3gvgy).
 	t.Run("a non-exact id refuses instead of releasing a different bead", func(t *testing.T) {
-		held, err := store.Create(beads.Bead{Title: "collision target", Type: "task"})
+		isolated, _ := newConditionalIntegrationBdStore(t)
+		held, err := isolated.Create(beads.Bead{Title: "collision target", Type: "task"})
 		if err != nil {
 			t.Fatalf("Create: %v", err)
 		}
-		if err := store.Update(held.ID, beads.UpdateOpts{
+		if err := isolated.Update(held.ID, beads.UpdateOpts{
 			Status:   strPtr("in_progress"),
 			Assignee: strPtr("worker-1"),
 		}); err != nil {
 			t.Fatalf("Update to in_progress: %v", err)
 		}
 		truncated := held.ID[:len(held.ID)-1]
-		if _, getErr := store.Get(truncated); !errors.Is(getErr, beads.ErrIDCollision) {
+		if _, getErr := isolated.Get(truncated); !errors.Is(getErr, beads.ErrIDCollision) {
 			conditionalReleaseUnprovable(t, "bd did not prefix-resolve %q to another bead (Get: %v); "+
 				"the collision cell is not drivable here", truncated, getErr)
 		}
 
-		released, err := store.ReleaseIfCurrent(truncated, "worker-1")
+		released, err := isolated.ReleaseIfCurrent(truncated, "worker-1")
 		if !errors.Is(err, beads.ErrIDCollision) {
 			t.Fatalf("ReleaseIfCurrent(%q) = released=%v err=%v, want a refusal wrapping ErrIDCollision", truncated, released, err)
 		}
 		if released {
 			t.Fatal("released = true for an id that resolved to a different bead")
 		}
-		got, err := store.Get(held.ID)
+		got, err := isolated.Get(held.ID)
 		if err != nil {
 			t.Fatalf("Get(%s): %v", held.ID, err)
 		}
