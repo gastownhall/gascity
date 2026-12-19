@@ -13188,6 +13188,7 @@ func TestVerifyManagedDoltDatabaseExistsAfterInitCatalogMatch(t *testing.T) {
 	t.Cleanup(func() { managedDoltListUserDatabasesAfterInit = originalListDatabases })
 
 	cityPath := setupBdContractCityForTest(t)
+	writeMinimalCityToml(t, cityPath)
 	stop := publishRejectingManagedDoltRuntimeForTest(t, cityPath)
 	defer stop()
 
@@ -13214,6 +13215,7 @@ func TestVerifyManagedDoltDatabaseExistsAfterInitUsesProviderStateWhenPublishedS
 	t.Cleanup(func() { managedDoltListUserDatabasesAfterInit = originalListDatabases })
 
 	cityPath := setupBdContractCityForTest(t)
+	writeMinimalCityToml(t, cityPath)
 	port := writeReachableProviderManagedDoltState(t, cityPath)
 
 	called := false
@@ -13242,6 +13244,7 @@ func TestVerifyManagedDoltDatabaseExistsAfterInitCatalogMiss(t *testing.T) {
 	t.Cleanup(func() { managedDoltListUserDatabasesAfterInit = originalListDatabases })
 
 	cityPath := setupBdContractCityForTest(t)
+	writeMinimalCityToml(t, cityPath)
 	stop := publishRejectingManagedDoltRuntimeForTest(t, cityPath)
 	defer stop()
 

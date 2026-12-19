@@ -411,3 +411,107 @@ func TestParseSmokeCount(t *testing.T) {
 		})
 	}
 }
+
+// TestInitBeadsForDirWithExecutorExplicitRigSkipsManagedDirtyTableCommit pins
+// that a dirty-tables refusal from a scope on an explicit Dolt endpoint is
+// handed back to the operator, wrapped with that endpoint and database,
+// instead of being "repaired" by a commit against the city's managed server
+// followed by a futile re-init. A rig that inherits the managed endpoint keeps
+// the commit-and-retry recovery.
+func TestInitBeadsForDirWithExecutorExplicitRigSkipsManagedDirtyTableCommit(t *testing.T) {
+	tests := []struct {
+		name         string
+		fixture      scopeInitEndpointFixture
+		wantEndpoint string
+	}{
+		{
+			name: "explicit rig config",
+			fixture: scopeInitEndpointFixture{
+				cityToml:   scopeInitEndpointRigToml,
+				cityConfig: scopeInitEndpointManagedCityConfig,
+				rigConfig:  scopeInitEndpointExplicitRigConfig,
+			},
+			wantEndpoint: "explicit-rig-db.example.test:4406",
+		},
+		{
+			name: "legacy rig with host and port",
+			fixture: scopeInitEndpointFixture{
+				cityToml:   scopeInitEndpointRigToml + "dolt_host = \"legacy-rig-db.example.test\"\ndolt_port = \"4408\"\n",
+				cityConfig: scopeInitEndpointManagedCityConfig,
+			},
+			wantEndpoint: "legacy-rig-db.example.test:4408",
+		},
+		{
+			name: "inherited rig of managed city",
+			fixture: scopeInitEndpointFixture{
+				cityToml:   scopeInitEndpointRigToml,
+				cityConfig: scopeInitEndpointManagedCityConfig,
+				rigConfig:  scopeInitEndpointInheritedManagedRigConfig,
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cityDir, rigDir := writeScopeInitEndpointFixture(t, tc.fixture)
+			// An existing direct-server city, as in the managed recovery test,
+			// so every row takes the direct canonical init branch.
+			if err := os.WriteFile(filepath.Join(cityDir, ".beads", "metadata.json"), []byte(`{"backend":"dolt","dolt_mode":"server"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			script := filepath.Join(t.TempDir(), "gc-beads-bd")
+			if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GC_BEADS", "exec:"+script)
+			t.Setenv("GC_BEADS_SCOPE_ROOT", cityDir)
+
+			var commits int
+			stubCommitDirtyScopeTables(t, func(_, _ string) (bool, error) {
+				commits++
+				return true, nil
+			})
+
+			stopAfterRecovery := errors.New("stop after recovery")
+			var calls int
+			var database string
+			execute := func(_ string, _ []string, args ...string) error {
+				calls++
+				if len(args) > 3 {
+					database = args[3]
+				}
+				if calls == 1 {
+					return errors.New(bdDirtyTablesErrText)
+				}
+				return stopAfterRecovery
+			}
+
+			err := initBeadsForDirWithExecutor(cityDir, rigDir, "ap", "", execute)
+			if database == "" {
+				t.Fatalf("init args carried no database; calls = %d, err = %v", calls, err)
+			}
+			if tc.wantEndpoint == "" {
+				if !errors.Is(err, stopAfterRecovery) {
+					t.Fatalf("initBeadsForDirWithExecutor error = %v, want %v", err, stopAfterRecovery)
+				}
+				if calls != 2 || commits != 1 {
+					t.Fatalf("bd init attempts = %d, commits = %d; want 2 and 1 (managed commit-and-retry)", calls, commits)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), bdDirtyTablesErrText) {
+				t.Fatalf("initBeadsForDirWithExecutor error = %v, want it to wrap bd's dirty-tables refusal", err)
+			}
+			if commits != 0 {
+				t.Fatalf("managed dirty-table commits = %d, want 0 for an explicit endpoint", commits)
+			}
+			if calls != 1 {
+				t.Fatalf("bd init attempts = %d, want 1 (no re-init)", calls)
+			}
+			for _, want := range []string{"init " + rigDir, "Dolt endpoint " + tc.wantEndpoint + " is not gc-managed", fmt.Sprintf("database %q", database)} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("initBeadsForDirWithExecutor error = %v, want it to contain %q", err, want)
+				}
+			}
+		})
+	}
+}
