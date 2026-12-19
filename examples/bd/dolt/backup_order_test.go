@@ -4,6 +4,7 @@ package dolt_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -180,6 +181,31 @@ func mustRunBackupOrder(t *testing.T, binDir, cityPath string, extraEnv ...strin
 	return out
 }
 
+// mustRunBackupOrderFailing runs a backup in which at least one database fails
+// to sync. mol-dog-backup.sh exits 1 in that case, so the run must fail with
+// exit status 1; any other outcome is still fatal.
+func mustRunBackupOrderFailing(t *testing.T, binDir, cityPath string, extraEnv ...string) string {
+	t.Helper()
+	out, err := runBackupOrder(t, binDir, cityPath, extraEnv...)
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("mol-dog-backup.sh with a failing sync: want exit status 1, got %v\n%s", err, out)
+	}
+	return out
+}
+
+// runBackupOrderForRecovery runs a backup whose sync fails only when failUntil
+// is not "0". A clean run must exit 0; a failing run must exit 1.
+func runBackupOrderForRecovery(t *testing.T, binDir, cityPath string, extraEnv ...string) string {
+	t.Helper()
+	for _, kv := range extraEnv {
+		if kv == "FAKE_SYNC_FAIL_UNTIL=0" {
+			return mustRunBackupOrder(t, binDir, cityPath, extraEnv...)
+		}
+	}
+	return mustRunBackupOrderFailing(t, binDir, cityPath, extraEnv...)
+}
+
 type backupOutcome struct {
 	Outcome string `json:"outcome"`
 	Reason  string `json:"reason"`
@@ -285,7 +311,7 @@ func TestBackupOrderCountsFailedDestinationRegistration(t *testing.T) {
 	gc := writeBackupFakeGC(t, binDir)
 	outcomeFile := filepath.Join(t.TempDir(), "outcome.json")
 
-	out := mustRunBackupOrder(t, binDir, cityPath,
+	out := mustRunBackupOrderFailing(t, binDir, cityPath,
 		`FAKE_RIG_LIST_JSON={"rigs":[{"name":"archive","hq":false}]}`,
 		"FAKE_SCOPE_DBS=city=prod rig:archive=archive",
 		"FAKE_CONFIGURED_DBS=prod",
@@ -315,7 +341,7 @@ func TestBackupOrderEscalatesFailedSyncWithDiagnostic(t *testing.T) {
 	binDir := t.TempDir()
 	gc := writeBackupFakeGC(t, binDir)
 
-	out := mustRunBackupOrder(t, binDir, cityPath,
+	out := mustRunBackupOrderFailing(t, binDir, cityPath,
 		"FAKE_CONFIGURED_DBS=prod",
 		"FAKE_SYNC_FAIL_UNTIL=99",
 		"GC_DOLT_BACKUP_SYNC_ATTEMPTS=2",
@@ -343,7 +369,7 @@ func TestBackupOrderEscalatesFirstSyncFailureWithCredentialsRedacted(t *testing.
 	binDir := t.TempDir()
 	gc := writeBackupFakeGC(t, binDir)
 
-	out := mustRunBackupOrder(t, binDir, cityPath,
+	out := mustRunBackupOrderFailing(t, binDir, cityPath,
 		"FAKE_CONFIGURED_DBS=prod",
 		"FAKE_SYNC_FAIL_UNTIL=99",
 		"GC_DOLT_BACKUP_SYNC_ATTEMPTS=2",
@@ -385,8 +411,8 @@ func TestBackupOrderRaisesUnchangedSyncFailureAsOneIncident(t *testing.T) {
 	failing := []string{"FAKE_CONFIGURED_DBS=prod", "FAKE_SYNC_FAIL_UNTIL=99", "GC_DOLT_BACKUP_SYNC_ATTEMPTS=1"}
 	const notified = "mail send human -s Dolt backup: 1/1 databases failed to sync [MEDIUM]"
 
-	mustRunBackupOrder(t, binDir, cityPath, failing...)
-	mustRunBackupOrder(t, binDir, cityPath, failing...)
+	mustRunBackupOrderFailing(t, binDir, cityPath, failing...)
+	mustRunBackupOrderFailing(t, binDir, cityPath, failing...)
 	if got := strings.Count(gc.log(t), notified); got != 1 {
 		t.Fatalf("an unchanged sync failure notified %d times over two runs, want 1:\n%s", got, gc.log(t))
 	}
@@ -398,7 +424,7 @@ func TestBackupOrderRaisesUnchangedSyncFailureAsOneIncident(t *testing.T) {
 		t.Fatalf("incident state files = %v, want one incident for the sync failure", states)
 	}
 
-	mustRunBackupOrder(t, binDir, cityPath, append(failing, "FAKE_SYNC_STDERR=Error: backup sync failed: remote rejected the push")...)
+	mustRunBackupOrderFailing(t, binDir, cityPath, append(failing, "FAKE_SYNC_STDERR=Error: backup sync failed: remote rejected the push")...)
 	if got := strings.Count(gc.log(t), notified); got != 2 {
 		t.Fatalf("a changed sync failure notified %d times in total, want a second notification:\n%s", got, gc.log(t))
 	}
@@ -417,7 +443,7 @@ func TestBackupOrderAlertsWhenASyncFailureReturnsAfterRecovery(t *testing.T) {
 	// fails every later run and 0 lets the next one succeed.
 	run := func(failUntil string) {
 		t.Helper()
-		mustRunBackupOrder(t, binDir, cityPath,
+		runBackupOrderForRecovery(t, binDir, cityPath,
 			"FAKE_CONFIGURED_DBS=prod", "GC_DOLT_BACKUP_SYNC_ATTEMPTS=1", "FAKE_SYNC_FAIL_UNTIL="+failUntil)
 	}
 
@@ -520,7 +546,7 @@ func TestBackupOrderAlertsThroughAnEscalateOverrideThatPredatesIncidentKeys(t *t
 			writeBackupFakeGC(t, binDir)
 			script, log, env := writeEscalateOverride(t, tc.refusal, escalateDelivers)
 
-			out := mustRunBackupOrder(t, binDir, cityPath, failingSyncRun(env...)...)
+			out := mustRunBackupOrderFailing(t, binDir, cityPath, failingSyncRun(env...)...)
 
 			want := "CALL --subject --message --incident-key --fingerprint\n" +
 				"CALL --subject --message\n" +
@@ -573,7 +599,7 @@ func TestBackupOrderDoesNotResendWhenAnEscalateOverrideFailsToSend(t *testing.T)
 	writeBackupFakeGC(t, binDir)
 	_, log, env := writeEscalateOverride(t, escalateSkipsUnknown, escalateSendFails)
 
-	out := mustRunBackupOrder(t, binDir, cityPath, failingSyncRun(env...)...)
+	out := mustRunBackupOrderFailing(t, binDir, cityPath, failingSyncRun(env...)...)
 
 	if got, want := readEscalateLog(t, log), "CALL --subject --message --incident-key --fingerprint\n"; got != want {
 		t.Fatalf("override calls:\n%s\nwant the one keyed call:\n%s", got, want)
@@ -595,7 +621,7 @@ func TestBackupOrderNeverResendsThroughTheCoreEscalateScript(t *testing.T) {
 	binDir := t.TempDir()
 	gc := writeBackupFakeGC(t, binDir)
 
-	out := mustRunBackupOrder(t, binDir, cityPath, failingSyncRun("FAKE_MAIL_EXIT=2")...)
+	out := mustRunBackupOrderFailing(t, binDir, cityPath, failingSyncRun("FAKE_MAIL_EXIT=2")...)
 
 	if got := strings.Count(gc.log(t), "gc mail send "); got != 1 {
 		t.Fatalf("%d mail sends, want the one failed keyed escalation:\n%s", got, gc.log(t))
@@ -632,7 +658,7 @@ func TestBackupOrderRedactsEveryCredentialShape(t *testing.T) {
 			binDir := t.TempDir()
 			gc := writeBackupFakeGC(t, binDir)
 
-			out := mustRunBackupOrder(t, binDir, cityPath,
+			out := mustRunBackupOrderFailing(t, binDir, cityPath,
 				"FAKE_CONFIGURED_DBS=prod",
 				"FAKE_SYNC_FAIL_UNTIL=99",
 				"GC_DOLT_BACKUP_SYNC_ATTEMPTS=1",
@@ -658,7 +684,7 @@ func TestBackupOrderRedactsEveryFailureDiagnostic(t *testing.T) {
 	binDir := t.TempDir()
 	gc := writeBackupFakeGC(t, binDir)
 
-	out := mustRunBackupOrder(t, binDir, cityPath,
+	out := mustRunBackupOrderFailing(t, binDir, cityPath,
 		`FAKE_RIG_LIST_JSON={"rigs":[{"name":"api","hq":false},{"name":"archive","hq":false}]}`,
 		"FAKE_SCOPE_DBS=city=prod rig:api=apidb rig:archive=archive",
 		"FAKE_STATUS_FAIL_DBS=prod",
@@ -736,7 +762,7 @@ func TestBackupOrderUnreachableScopeIsFailedAndDeclared(t *testing.T) {
 	gc := writeBackupFakeGC(t, binDir)
 	outcomeFile := filepath.Join(t.TempDir(), "outcome.json")
 
-	out := mustRunBackupOrder(t, binDir, cityPath,
+	out := mustRunBackupOrderFailing(t, binDir, cityPath,
 		`FAKE_RIG_LIST_JSON={"rigs":[{"name":"api","hq":false}]}`,
 		"FAKE_SCOPE_DBS=city=prod rig:api=apidb",
 		"FAKE_CONFIGURED_DBS=prod apidb",
