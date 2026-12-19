@@ -1000,10 +1000,14 @@ func finalizeDrainAckStoppedSession(
 			recordStopped(true)
 			// Pool worktrees are transient by design — reclaim disk when the
 			// session bead is retired, same as the stranded-repair and
-			// pool-freeable close paths below. Skipped under safety gates
+			// pool-freeable close paths below. Only unnamed pool seats: a named
+			// or non-pool session's worker_dir is a persistent agent home the
+			// git safety gates alone would not keep. Skipped under safety gates
 			// (uncommitted, unpushed) and overridable via
 			// cfg.Daemon.AutoPruneWorkerDir (gascity#8093).
-			pruneAgentHomeWorktreeIfSafeInfo(info, cityPath, cfg, stderr)
+			if isPoolManagedSessionInfo(info) && !isNamedSessionInfo(info) {
+				pruneAgentHomeWorktreeIfSafeInfo(info, cityPath, cfg, stderr)
+			}
 			// write-returns-Info (Step 6d): the caller's snapshot fold is ApplyPatch(the
 			// ClosePatch) + MarkClosed (closed:true). The raw session.Status="closed"
 			// mirror is deleted — the caller's MarkClosed fold is the sole same-tick
@@ -1384,7 +1388,7 @@ func allDependenciesAliveForTemplate(
 	cityName string,
 	store beads.Store,
 ) bool {
-	return allDependenciesAliveForTemplateWithClock(template, cfg, desiredState, sp, cityName, store, clock.Real{})
+	return allDependenciesAliveForTemplateWithClock(template, cfg, desiredState, sp, cityName, store, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 }
 
 func allDependenciesAliveForTemplateWithClock(
@@ -1395,6 +1399,7 @@ func allDependenciesAliveForTemplateWithClock(
 	cityName string,
 	store beads.Store,
 	clk clock.Clock,
+	pass *dependencyProbePass,
 ) bool {
 	cfgAgent := findAgentByTemplate(cfg, template)
 	if cfgAgent == nil || len(cfgAgent.DependsOn) == 0 {
@@ -1405,7 +1410,7 @@ func allDependenciesAliveForTemplateWithClock(
 		if depCfg == nil {
 			continue // dependency not in config — skip
 		}
-		if !dependencyTemplateAlive(dep, cfg, desiredState, sp, cityName, store, clk) {
+		if !dependencyTemplateAlive(dep, cfg, desiredState, sp, cityName, store, clk, pass) {
 			return false
 		}
 	}
@@ -1423,7 +1428,7 @@ func allDependenciesAlive(
 	cityName string,
 	store beads.Store,
 ) bool {
-	return allDependenciesAliveForTemplateWithClock(normalizedSessionTemplate(session, cfg), cfg, desiredState, sp, cityName, store, clock.Real{})
+	return allDependenciesAliveForTemplateWithClock(normalizedSessionTemplate(session, cfg), cfg, desiredState, sp, cityName, store, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 }
 
 // pendingCreateSessionStillLeasedInfo reports whether a session bead's pending
@@ -4951,7 +4956,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					"should_wake": shouldWake,
 				})
 			}
-			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, stderr); fold != nil {
+			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, stderr); fold != nil {
 				tick.apply(target.info.ID, fold)
 			}
 			// Capture-at-append: the recordCurrentBeadIDOnWake fold above lands on
@@ -5040,7 +5045,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					if freshAnchorCycleSkippable(terminal, anchorAssignee, anchorErr, sessionAssignmentIdentifiersForConfigInfo(info, cfg)) {
 						continue
 					}
-					if ran, fold := cycleAliveSessionForFreshReassign(cityPath, rec, infoByID[target.info.ID], target.tp, sp, store, cfg, cb, name, decision.AssignedWorkBeadID, clk.Now(), stdout, stderr, trace); ran {
+					if ran, fold := cycleAliveSessionForFreshReassign(cityPath, rec, infoByID[target.info.ID], target.tp, sp, store, cfg, cb, name, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, clk.Now(), stdout, stderr, trace); ran {
 						if fold != nil {
 							tick.apply(target.info.ID, fold)
 						}
@@ -5063,7 +5068,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// stale sibling bead instead of the session's actual current
 			// assignment (Finding 4/#3835 review). Idempotent —
 			// recordCurrentBeadIDOnWake no-ops when the bead ID is unchanged.
-			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, stderr); fold != nil {
+			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, stderr); fold != nil {
 				tick.apply(target.info.ID, fold)
 			}
 			beganIdleRespawn, idleRespawnFold, observationErr := beginIdleRespawnDrainIfIdle(info, eval, dt, sp, sessFront, clk)
@@ -7540,8 +7545,9 @@ func reachableClaimedWorkProbe(sw *SeatWork) claimedWorkProbe {
 // launch keeps the provider defaults. It never influences what the session
 // claims. Values are validated per key against the provider OptionsSchema;
 // invalid values are skipped. The two reads match different identity sets on
-// purpose: the session-store read uses taskWorkDirAssignees (including the bare
-// template and a transient pool-slot alias), the cross-leg probe the drain
+// purpose: the session-store read uses taskWorkDirAssignees (including a transient
+// pool-slot alias and the bare template, which a concrete pool session of a
+// named session's template leaves out), the cross-leg probe the drain
 // gates' sessionAssignmentIdentifiersForConfigInfo (excluding both). Keep the
 // session-store read first: the probe alone misses a claim held under those.
 func resolveDispatchOptionOverrides(candidate startCandidate, cityPath string, cfg *config.City, store beads.Store, rp *config.ResolvedProvider, sources dispatchOptionSources) map[string]string {

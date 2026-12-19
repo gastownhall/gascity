@@ -73,6 +73,20 @@ func TestFreshCycleFinishes(t *testing.T) {
 	}
 }
 
+// TestFreshCycleAnchorsWorkflowRoot: the handoff anchors the new bead's
+// workflow root with it, and clears the previous root (key present, empty)
+// when the new work is standalone, so the next pass compares the right roots.
+func TestFreshCycleAnchorsWorkflowRoot(t *testing.T) {
+	for _, tc := range []struct{ name, root string }{{"molecule step", "root-B"}, {"standalone", ""}} {
+		f := finalizeFacts{Now: censusNow, CloseIfUnassigned: true, AssignedBead: "gw-new", AssignedWorkflowRoot: tc.root}
+		for name, c := range map[string]finalizeChoice{"mint": freshCycleMintKey(f), "clear": freshCycleClearKey(f)} {
+			if got, ok := c.Patch[session.CurrentWorkflowRootKey]; !ok || got != tc.root {
+				t.Fatalf("%s/%s: %s = %q (%t), want %q written", tc.name, name, session.CurrentWorkflowRootKey, got, ok, tc.root)
+			}
+		}
+	}
+}
+
 // freshSim is a converged sim city whose live pool row gc-1, in fresh wake
 // mode and awake since two hours ago, processes gw-old, while gc-1 is now
 // assigned gw-new (open, unclaimed).
