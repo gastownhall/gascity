@@ -1207,6 +1207,41 @@ func TestWorkflowSQLCandidatesForWorkflowIDResolveBeadPrefixViaRoutes(t *testing
 	}
 }
 
+func TestWorkflowSQLCandidatesForWorkflowIDResolvesBdSpelledRoutes(t *testing.T) {
+	state := newFakeState(t)
+	state.cityName = "bright-lights"
+	state.cityPath = t.TempDir()
+	state.cityBeadStore = beads.NewMemStore()
+	state.cfg.Rigs = []config.Rig{
+		{Name: "alpha", Path: "rigs/alpha"},
+		{Name: "beta", Path: "rigs/beta"},
+	}
+	state.stores = map[string]beads.Store{
+		"alpha": beads.NewMemStore(),
+		"beta":  beads.NewMemStore(),
+	}
+
+	alphaPath := filepath.Join(state.cityPath, "rigs/alpha")
+	if err := os.MkdirAll(filepath.Join(alphaPath, ".beads"), 0o700); err != nil {
+		t.Fatalf("MkdirAll(alpha .beads): %v", err)
+	}
+	routes := `{"prefix":"ga-","path":"."}` + "\n" + `{"prefix":"gb-","path":"../beta"}`
+	if err := os.WriteFile(filepath.Join(alphaPath, ".beads", "routes.jsonl"), []byte(routes), 0o644); err != nil {
+		t.Fatalf("WriteFile(routes.jsonl): %v", err)
+	}
+
+	candidates := workflowSQLCandidatesForWorkflowID(state, "ga-abcd", "", "")
+	if len(candidates) != 1 {
+		t.Fatalf("len(candidates) = %d, want 1", len(candidates))
+	}
+	if candidates[0].info.ref != "rig:alpha" {
+		t.Fatalf("candidate.ref = %q, want rig:alpha", candidates[0].info.ref)
+	}
+	if candidates[0].path != alphaPath {
+		t.Fatalf("candidate.path = %q, want %q", candidates[0].path, alphaPath)
+	}
+}
+
 func TestWorkflowSQLCandidatesForWorkflowIDUsesConfiguredHyphenatedPrefix(t *testing.T) {
 	state := newFakeState(t)
 	state.cityName = "bright-lights"
