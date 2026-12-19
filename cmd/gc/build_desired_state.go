@@ -3986,10 +3986,10 @@ func classifyOverlaySession(
 	// exact session bead. Pool-managed capacity not selected there should
 	// not be recovered merely because it is pending or creating.
 	_, sessionAlreadyDesired := desired[sn]
-	// Skip held beads — the reconciler's wakeReasons handles held_until,
-	// but we still need the bead in desired state so the reconciler
-	// doesn't classify it as orphaned. Only skip if we can't resolve
-	// the template.
+	// A held bead's held_until is the reconciler's wakeReasons' to honor.
+	// A held pool seat the pool pass did not select is not kept desired
+	// here; the orphaned drain's heartbeat keep (heartbeatKeepsUndesiredSeat)
+	// holds a heartbeat-held one. Only skip if we can't resolve the template.
 	template := resolvedSessionTemplateInfo(info, cfg)
 	if template == "" {
 		return overlayVerdict{}
