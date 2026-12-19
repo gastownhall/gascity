@@ -90,7 +90,7 @@ func managedDoltLifecycleOwned(cityPath string) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if completeBinding {
+		if completeBinding || scopeSelectsHTTPBackend(cityPath) {
 			return false, nil
 		}
 		// Same reason, one shape further out: a bd-owned direct-external city
@@ -248,7 +248,7 @@ func clearManagedDoltRuntimeStateUnlessBound(cityPath string) error {
 		if err != nil {
 			return err
 		}
-		if completeBinding {
+		if completeBinding || scopeSelectsHTTPBackend(cityPath) {
 			return nil
 		}
 	}
