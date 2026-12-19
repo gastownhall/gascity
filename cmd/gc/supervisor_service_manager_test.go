@@ -110,7 +110,7 @@ func TestEnsureSupervisorRunningAcceptsALiveSupervisorWithoutAServiceManager(t *
 // and macOS CI too.
 func TestInstallSupervisorServiceRefusesUnsupportedGOOSWithTypedMessage(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	if code := installSupervisorService("freebsd", &supervisorServiceData{}, &stdout, &stderr); code == 0 {
+	if code := installSupervisorService("freebsd", supervisorRefreshPolicy{}, &supervisorServiceData{}, &stdout, &stderr); code == 0 {
 		t.Fatalf("installSupervisorService(freebsd) = 0, want nonzero; stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 	got := stderr.String()
