@@ -7545,8 +7545,9 @@ func reachableClaimedWorkProbe(sw *SeatWork) claimedWorkProbe {
 // launch keeps the provider defaults. It never influences what the session
 // claims. Values are validated per key against the provider OptionsSchema;
 // invalid values are skipped. The two reads match different identity sets on
-// purpose: the session-store read uses taskWorkDirAssignees (including the bare
-// template and a transient pool-slot alias), the cross-leg probe the drain
+// purpose: the session-store read uses taskWorkDirAssignees (including a transient
+// pool-slot alias and the bare template, which a concrete pool session of a
+// named session's template leaves out), the cross-leg probe the drain
 // gates' sessionAssignmentIdentifiersForConfigInfo (excluding both). Keep the
 // session-store read first: the probe alone misses a claim held under those.
 func resolveDispatchOptionOverrides(candidate startCandidate, cityPath string, cfg *config.City, store beads.Store, rp *config.ResolvedProvider, sources dispatchOptionSources) map[string]string {

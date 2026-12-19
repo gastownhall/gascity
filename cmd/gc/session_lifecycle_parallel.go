@@ -1971,16 +1971,25 @@ func retargetPreStartWorkDir(preStart []string, oldWorkDir, newWorkDir string) [
 	return retargeted
 }
 
+// taskWorkDirAssignees lists the assignee identities whose in-progress work
+// names the candidate's launch directory. The bare logical template is one of
+// them, except for a concrete pool session of a template that also backs a
+// configured named session: that bare name is the named session's identity, so
+// its claim would hand the named session's directory to every pool instance.
 func taskWorkDirAssignees(candidate startCandidate, cfg *config.City) []string {
 	if strings.TrimSpace(candidate.info.ID) == "" {
 		return nil
 	}
-	return []string{
+	assignees := []string{
 		candidate.info.ID,
 		candidate.name(),
 		strings.TrimSpace(candidate.info.Alias),
-		candidate.logicalTemplate(cfg),
 	}
+	template := candidate.logicalTemplate(cfg)
+	if isPoolManagedSessionInfo(candidate.info) && !isNamedSessionInfo(candidate.info) && config.FindNamedSession(cfg, template) != nil {
+		return assignees
+	}
+	return append(assignees, template)
 }
 
 // The longest serial observation chain after the provider's startup budget is
