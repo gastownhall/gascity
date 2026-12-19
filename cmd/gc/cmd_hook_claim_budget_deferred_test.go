@@ -103,10 +103,10 @@ func TestClaimFirstReadyHookAssignmentSkipsFutureBudgetDeferredCandidate(t *test
 	opts := hookClaimOptions{IdentityCandidates: []string{"worker"}}
 	ops := hookClaimOps{
 		Now: func() time.Time { return hookClaimBudgetDeferredTestNow },
-		Claim: func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
 			t.Fatalf("Claim must not be called on a future-budget-deferred candidate, got %s", beadID)
 			return beads.Bead{}, false, nil
-		},
+		}),
 	}
 	var stdout, stderr bytes.Buffer
 	result := claimFirstReadyHookAssignment(candidates, opts, ops, t.TempDir(), &stdout, &stderr)
@@ -131,10 +131,10 @@ func TestClaimFirstEligibleHookCandidateSkipsFutureBudgetDeferredCandidate(t *te
 	opts := hookClaimOptions{RouteTargets: []string{"worker"}}
 	ops := hookClaimOps{
 		Now: func() time.Time { return hookClaimBudgetDeferredTestNow },
-		Claim: func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
 			t.Fatalf("Claim must not be called on a future-budget-deferred candidate, got %s", beadID)
 			return beads.Bead{}, false, nil
-		},
+		}),
 	}
 	var stdout, stderr bytes.Buffer
 	result := claimFirstEligibleHookCandidate(candidates, opts, ops, t.TempDir(), &stdout, &stderr)

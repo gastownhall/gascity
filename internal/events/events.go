@@ -26,9 +26,12 @@ const (
 	BeadUpdated             = "bead.updated"
 	BeadWorktreeReaped      = "bead.worktree.reaped"
 	BeadWorktreeReapSkipped = "bead.worktree.reap_skipped"
-	// BeadClaimRejected fires when a worker attempts to claim a work bead that
-	// is already live-claimed by a different worker — the claim is rejected as
-	// an idempotent no-op rather than fanning out a second concurrent claim.
+	// BeadClaimRejected fires when a worker's claim of a work bead is refused
+	// because the bead moved after the worker read it: a different worker
+	// already live-claimed it, or no worker holds it but its step, route,
+	// status or claim generation changed (the payload's existing_claimant is
+	// then empty). The claim is rejected as a no-op rather than fanning out a
+	// second concurrent claim.
 	// Turns the otherwise-silent lost-claim race (RCA gc-typpc: one bead, four
 	// concurrent polecat claims) into an observable signal. ADR-0009.
 	BeadClaimRejected = "bead.claim_rejected"

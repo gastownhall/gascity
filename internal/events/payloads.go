@@ -69,10 +69,13 @@ type BeadWorktreeReapSkippedPayload struct {
 func (BeadWorktreeReapSkippedPayload) IsEventPayload() {}
 
 // BeadClaimRejectedPayload is the typed payload for bead.claim_rejected events
-// (ADR-0009). Emitted when AttemptedClaimant tries to claim BeadID while it is
-// already live-claimed by ExistingClaimant; the second claim is rejected as an
-// idempotent no-op. The payload makes the lost-claim race observable for
-// eval/audit (RCA gc-typpc: one bead concurrently claimed by four workers).
+// (ADR-0009). Emitted when AttemptedClaimant's claim of BeadID is refused
+// because the bead moved after AttemptedClaimant read it; the claim is rejected
+// as a no-op. ExistingClaimant is the bead's assignee as the refusal re-read it:
+// the worker already holding the claim, or empty when no worker holds it and
+// the bead's step, route, status or claim generation moved instead. The payload
+// makes the lost-claim race observable for eval/audit (RCA gc-typpc: one bead
+// concurrently claimed by four workers).
 type BeadClaimRejectedPayload struct {
 	BeadID            string `json:"bead_id"`
 	ExistingClaimant  string `json:"existing_claimant"`

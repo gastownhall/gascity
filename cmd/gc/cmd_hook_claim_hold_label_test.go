@@ -58,10 +58,10 @@ func TestHookClaimDoesNotServeHeldExistingAssignment(t *testing.T) {
 			}
 			ops := hookClaimOps{
 				Runner: runner,
-				Claim: func(_ context.Context, _ string, _ []string, id, _ string) (beads.Bead, bool, error) {
+				Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, id, _ string) (beads.Bead, bool, error) {
 					t.Fatalf("store.Claim called for held bead %q; a parked hold must never reach the claim mutation", id)
 					return beads.Bead{}, false, nil
-				},
+				}),
 			}
 			var stdout, stderr bytes.Buffer
 			doHookClaim("bd ready --json", "/tmp/work", holdTestClaimOptions(), ops, &stdout, &stderr)
@@ -99,13 +99,13 @@ func TestHookClaimSkipsHeldAssignmentAndClaimsReadyWork(t *testing.T) {
 	claimedID := ""
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
 			if id == heldID {
 				t.Fatalf("store.Claim called for held bead %q; want the ready bead %q", id, readyID)
 			}
 			claimedID = id
 			return beads.Bead{ID: id, Status: "in_progress", Assignee: assignee, Type: "task"}, true, nil
-		},
+		}),
 	}
 	var stdout, stderr bytes.Buffer
 	doHookClaim("bd ready --json", "/tmp/work", holdTestClaimOptions(), ops, &stdout, &stderr)
@@ -133,10 +133,10 @@ func TestHookClaimDoesNotPromoteHeldReadyAssignment(t *testing.T) {
 	}
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, id, _ string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, id, _ string) (beads.Bead, bool, error) {
 			t.Fatalf("store.Claim promoted held ready assignment %q; a parked hold must not be promoted", id)
 			return beads.Bead{}, false, nil
-		},
+		}),
 	}
 	var stdout, stderr bytes.Buffer
 	doHookClaim("bd ready --json", "/tmp/work", holdTestClaimOptions(), ops, &stdout, &stderr)

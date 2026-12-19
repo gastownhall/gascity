@@ -404,10 +404,10 @@ type reclaimingBinding struct {
 	err   error
 }
 
-func (s *reclaimingBinding) Claim(id, assignee string) (beads.Bead, bool, error) {
-	return s.Store.(interface {
-		Claim(id, assignee string) (beads.Bead, bool, error)
-	}).Claim(id, assignee)
+// ConditionalWriterHandle exposes the wrapped store's revision-fenced writes,
+// which the class route's door requires of every binding it claims through.
+func (s *reclaimingBinding) ConditionalWriterHandle() (beads.ConditionalWriter, bool) {
+	return beads.ConditionalWriterFor(s.Store)
 }
 
 func (s *reclaimingBinding) ReclaimStale(id string) (bool, string, error) {

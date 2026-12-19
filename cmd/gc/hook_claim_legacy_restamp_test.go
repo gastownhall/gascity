@@ -36,9 +36,9 @@ func legacyHeldBeadHookCityWithRestamp(t *testing.T, beadID, legacyAssignee stri
 
 // legacyAssignedBeadHookCity is the shared fixture. status is the bead's
 // initial status: "in_progress" exercises adoption, "open" the ready-assignment
-// tier, whose `update --claim` the fake bd honors like bd's idempotent claim
-// (it lands only while the stored assignee is empty or equals BEADS_ACTOR, and
-// moves the bead to in_progress).
+// tier, whose generation-fenced claim (`update --json <id> ... --if-revision N`)
+// the fake bd honors like bd: it lands only at the revision bd show served, moves
+// the bead to the written status and assignee, and bumps the revision.
 func legacyAssignedBeadHookCity(t *testing.T, beadID, legacyAssignee, status string, restampWorks bool) (cityDir, ownerPath string) {
 	t.Helper()
 	cityDir = t.TempDir()
@@ -61,6 +61,10 @@ work_query = "printf '[{\"id\":\"%s\",\"status\":\"%s\",\"assignee\":\"%s\",\"me
 	stateDir := t.TempDir()
 	ownerPath = filepath.Join(stateDir, "owner")
 	statusPath := filepath.Join(stateDir, "status")
+	revisionPath := filepath.Join(stateDir, "revision")
+	if err := os.WriteFile(revisionPath, []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(ownerPath, []byte(legacyAssignee), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -74,9 +78,11 @@ work_query = "printf '[{\"id\":\"%s\",\"status\":\"%s\",\"assignee\":\"%s\",\"me
 	script := fmt.Sprintf(`#!/bin/sh
 owner=$(cat %[1]q)
 status=$(cat %[2]q)
+revision=$(cat %[5]q)
+[ "$2" = "--help" ] && { printf 'Flags:\n      --if-revision int\n'; exit 0; }
 case "$1" in
 show)
-  printf '[{"id":"%[3]s","status":"%%s","assignee":"%%s"}]' "$status" "$owner"
+  printf '[{"id":"%[3]s","status":"%%s","assignee":"%%s","revision":%%s,"metadata":{"gc.routed_to":"builder"}}]' "$status" "$owner" "$revision"
   exit 0 ;;
 close)
   if [ "$BEADS_ACTOR" != "$owner" ]; then
@@ -87,23 +93,25 @@ close)
   printf '[{"id":"%[3]s","status":"closed"}]'
   exit 0 ;;
 update)
-  ifassignee=""; to=""; prev=""; claim=""
+  ifassignee=""; ifrevision=""; to=""; tostatus=""; prev=""
   for arg in "$@"; do
     case "$prev" in
       --if-assignee) ifassignee="$arg" ;;
+      --if-revision) ifrevision="$arg" ;;
       --assignee) to="$arg" ;;
+      --status) tostatus="$arg" ;;
     esac
-    [ "$arg" = "--claim" ] && claim=1
     prev="$arg"
   done
-  if [ -n "$claim" ]; then
-    if [ -n "$owner" ] && [ "$owner" != "$BEADS_ACTOR" ]; then
-      echo "Error claiming %[3]s: already claimed by $owner" >&2
-      exit 1
+  if [ -n "$ifrevision" ]; then
+    if [ "$ifrevision" != "$revision" ]; then
+      echo '{"error":"revision mismatch","code":"precondition_failed"}'
+      exit 13
     fi
-    printf '%%s' "$BEADS_ACTOR" > %[1]q
-    printf 'in_progress' > %[2]q
-    printf '[{"id":"%[3]s","status":"in_progress","assignee":"%%s"}]' "$BEADS_ACTOR"
+    printf '%%s' "$to" > %[1]q
+    printf '%%s' "$tostatus" > %[2]q
+    printf '%%s' "$((revision + 1))" > %[5]q
+    printf '[{"id":"%[3]s","status":"%%s","assignee":"%%s","revision":%%s,"metadata":{"gc.routed_to":"builder"}}]' "$tostatus" "$to" "$((revision + 1))"
     exit 0
   fi
   if [ -n "$ifassignee" ]; then
@@ -116,12 +124,13 @@ update)
       exit 13
     fi
     printf '%%s' "$to" > %[1]q
+    printf '%%s' "$((revision + 1))" > %[5]q
   fi
   printf '[]'
   exit 0 ;;
 esac
 printf '[]'
-`, ownerPath, statusPath, beadID, restampFails)
+`, ownerPath, statusPath, beadID, restampFails, revisionPath)
 	if err := os.WriteFile(filepath.Join(fakeBin, "bd"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -408,10 +417,10 @@ func TestDoHookClaimReadyAssignmentLostRestampMovesToNextCandidate(t *testing.T)
 	var attempts, restamps []string
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			attempts = append(attempts, beadID)
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		},
+		}),
 		RestampAdopted: func(_ context.Context, _ string, _ []string, beadID, from, to string) (bool, error) {
 			restamps = append(restamps, beadID+":"+from+">"+to)
 			return false, nil // lost CAS
