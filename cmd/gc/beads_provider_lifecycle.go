@@ -2149,11 +2149,12 @@ func initBeadsForDirWithExecutor(cityPath, dir, prefix, doltDatabase string, exe
 					}
 				}
 				// beads refuses to migrate tables with an uncommitted working
-				// set and prescribes a remedy that hits the same refusal. We
-				// created this database, so clear it here instead of handing
-				// the operator that circular advice.
+				// set and prescribes a remedy that hits the same refusal. A
+				// re-run lets the provider heal an interrupted bootstrap it
+				// owns and finish the migration; gc itself writes nothing to
+				// the database (see beads_provider_dirty_tables.go).
 				if isBdInitDirtyTablesError(err) {
-					if recoverErr := recoverBdInitFromDirtyTables(cityPath, canonicalDoltDatabase, err, reinit); recoverErr != nil {
+					if recoverErr := recoverBdInitFromDirtyTables(canonicalDoltDatabase, err, reinit); recoverErr != nil {
 						// A re-init that reports the scope is already
 						// initialized succeeded, exactly as it does on the
 						// first attempt above.
