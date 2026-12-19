@@ -981,6 +981,9 @@ func mergeEnv(environ []string, overrides map[string]string) []string {
 // (booleans, numbers) by coercing them to their string representation.
 // This prevents bd CLI's type-inference from breaking metadata deserialization
 // (e.g., bd stores "true" as JSON boolean true, "42" as JSON number 42).
+// gc.exclude_claimants is the one key not coerced to its text: a value that is
+// not a string reads as beadmeta.ExcludeEveryClaimant and a null as no value
+// (excludeClaimantsFromJSON).
 type StringMap map[string]string
 
 // UnmarshalJSON implements json.Unmarshaler for StringMap.
@@ -991,6 +994,12 @@ func (m *StringMap) UnmarshalJSON(data []byte) error {
 	}
 	result := make(map[string]string, len(raw))
 	for k, v := range raw {
+		if k == beadmeta.ExcludeClaimantsMetadataKey {
+			if text, ok := excludeClaimantsFromJSON(v); ok {
+				result[k] = text
+			}
+			continue
+		}
 		var s string
 		if err := json.Unmarshal(v, &s); err == nil {
 			result[k] = s

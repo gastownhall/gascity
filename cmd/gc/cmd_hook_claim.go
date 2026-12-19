@@ -4392,9 +4392,12 @@ type hookClaimSkip struct {
 // Non-string *metadata* values are already tolerated one layer down:
 // beads.Bead.Metadata is a StringMap that coerces them to their JSON text form,
 // so a nested-object or boolean metadata value decodes fine and is never
-// skipped. The per-element split guards the batch against type errors OUTSIDE
-// metadata (e.g. a numeric "status"), which that coercion does not repair and
-// which would otherwise fail the whole-slice unmarshal and drop every bead.
+// skipped. A gc.exclude_claimants that is not a string decodes as
+// beadmeta.ExcludeEveryClaimant instead, so every claim tier's exclusion check
+// passes that bead over. The per-element split guards the batch against type
+// errors OUTSIDE metadata (e.g. a numeric "status"), which that coercion does
+// not repair and which would otherwise fail the whole-slice unmarshal and drop
+// every bead.
 func decodeHookClaimBeads(output string) ([]beads.Bead, []hookClaimSkip, error) {
 	output = strings.TrimSpace(output)
 	if output == "" {
