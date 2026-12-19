@@ -120,9 +120,10 @@ if [ "$LAST_SEQ" -gt 0 ] && [ "$MIN_SEQ" -gt $((LAST_SEQ + 1)) ]; then
     echo "nudge-on-route: events $((LAST_SEQ + 1))..$((MIN_SEQ - 1)) were not read (outside WINDOW or truncated walk); routings in that range are skipped" >&2
 fi
 
-# Reduce to unique "<bead_id>\t<routed_to>" pairs from events newer than the
-# previous run's high-water seq. Only events that actually carry a non-empty
-# gc.routed_to target are considered. The bead payload is read as
+# Reduce to unique "<seq>\t<bead_id>\t<routed_to>" rows from events newer
+# than the previous run's high-water seq, oldest first, keeping each
+# (bead, routed_to) pair's first event. Only events that actually carry a
+# non-empty gc.routed_to target are considered. The bead payload is read as
 # (.payload.bead // .payload): the API envelope wraps the bead under
 # .payload.bead while the `gc events` local fallback emits the bead fields
 # directly under .payload (#5968) — same normalization as the sibling
@@ -134,20 +135,27 @@ PAIRS="$(printf '%s\n' "$EVENTS" \
         | (.payload.bead // .payload) as $b
         | select($b.metadata."gc.routed_to" != null
                  and $b.metadata."gc.routed_to" != "")
-        | [$b.id, $b.metadata."gc.routed_to"] | @tsv' 2>/dev/null \
-    | sort -u)" || PAIRS=""
+        | [(.seq // 0), $b.id, $b.metadata."gc.routed_to"] | @tsv' 2>/dev/null \
+    | sort -s -t "$(printf '\t')" -k1,1n \
+    | awk -F '\t' '!seen[$2 "|" $3]++')" || PAIRS=""
 
-# Advance the high-water mark to the newest event seen, regardless of type,
-# so the next run starts exactly where this one stopped. Unconditional: a
-# nudge that fails is usually a pool with no live member yet (its spawn
-# primes it), so holding the mark back for it would stall every later
-# routing behind it; a routing that still matters re-emits bead.updated as
-# the reconciler refreshes it and is picked up then.
+# Seq mark persisted so far; advance_seq only ever moves it forward.
+CUR_SEQ="$LAST_SEQ"
+
+# Advance the persisted high-water mark to $1 (default: the newest event
+# seen, regardless of type), so the next run starts exactly where this one
+# stopped. Unconditional on nudge outcome: a nudge that fails is usually a
+# pool with no live member yet (its spawn primes it), so holding the mark
+# back for it would stall every later routing behind it; a routing that
+# still matters re-emits bead.updated as the reconciler refreshes it and is
+# picked up then. Atomic temp+rename.
 advance_seq() {
-    [ "$HEAD_SEQ" -gt "$LAST_SEQ" ] || return 0
+    _to="${1:-$HEAD_SEQ}"
+    [ "$_to" -gt "$CUR_SEQ" ] || return 0
     _tmp="$(mktemp "$PACK_STATE_DIR/.nudge-on-route-seq.XXXXXX")"
-    printf '%s\n' "$HEAD_SEQ" > "$_tmp"
+    printf '%s\n' "$_to" > "$_tmp"
     mv -f "$_tmp" "$SEQ_FILE"
+    CUR_SEQ="$_to"
 }
 if [ -z "$PAIRS" ]; then
     advance_seq
@@ -159,35 +167,44 @@ fi
 STATE="$(cat "$STATE_FILE" 2>/dev/null || true)"
 echo "$STATE" | jq -e 'type == "object"' >/dev/null 2>&1 || STATE='{}'
 
+# Prune entries older than RETENTION so the state file stays bounded, then
+# write the state atomically (temp file in the same dir, then rename). A
+# failed prune keeps the unpruned state.
+RETENTION_S="$(duration_to_seconds "$RETENTION")"
+save_state() {
+    if _pruned="$(echo "$STATE" | jq --argjson keep "$RETENTION_S" \
+        'with_entries(select((now - (.value | fromdateiso8601)) <= $keep))' 2>/dev/null)"; then
+        STATE="$_pruned"
+    fi
+    _tmp="$(mktemp "$PACK_STATE_DIR/.nudge-on-route-state.XXXXXX")"
+    printf '%s\n' "$STATE" > "$_tmp"
+    mv -f "$_tmp" "$STATE_FILE"
+}
+
+# Progress is persisted per routing, oldest first: the dedup state, then the
+# seq mark up to that routing's event. A run killed by the order timeout (a
+# slow `gc session nudge` under host load) therefore costs only its
+# unfinished tail; the next run resumes after the last completed routing and
+# does not re-nudge anything already nudged.
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 NUDGED=0
-while IFS="$(printf '\t')" read -r bead_id routed_to; do
+while IFS="$(printf '\t')" read -r seq bead_id routed_to; do
     if [ -z "$bead_id" ] || [ -z "$routed_to" ]; then continue; fi
     key="$bead_id|$routed_to"
     if echo "$STATE" | jq -e --arg k "$key" 'has($k)' >/dev/null 2>&1; then
         # Already nudged. Refresh last-seen so this still-active routing is
         # not pruned and re-nudged while it keeps re-emitting.
         STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
-        continue
-    fi
-    if nudge_routed_target "$routed_to"; then
+    elif nudge_routed_target "$routed_to"; then
         STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
         NUDGED=$((NUDGED + 1))
     fi
+    save_state
+    case "$seq" in ''|*[!0-9]*) ;; *) advance_seq "$seq" ;; esac
 done <<EOF
 $PAIRS
 EOF
 advance_seq
-
-# Prune entries older than RETENTION so the state file stays bounded.
-RETENTION_S="$(duration_to_seconds "$RETENTION")"
-STATE="$(echo "$STATE" | jq --argjson keep "$RETENTION_S" \
-    'with_entries(select((now - (.value | fromdateiso8601)) <= $keep))')" || true
-
-# Atomic write: temp file in the same dir, then rename.
-TMP="$(mktemp "$PACK_STATE_DIR/.nudge-on-route-state.XXXXXX")"
-printf '%s\n' "$STATE" > "$TMP"
-mv -f "$TMP" "$STATE_FILE"
 
 if [ "$NUDGED" -gt 0 ]; then
     echo "nudge-on-route: nudged $NUDGED newly-routed bead(s)"
