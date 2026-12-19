@@ -4529,10 +4529,11 @@ func releaseExcludedHookClaim(claimed beads.Bead, opts hookClaimOptions, ops hoo
 // encoding (/ -> --, . -> __) alongside the canonical slash-qualified form.
 // gc.routed_to is always written in canonical form, but comparison
 // candidates built from a runtime session name (sessionForQuery) are
-// dash-encoded, so the two spellings must compare equal. This is the single
-// route-spelling matcher shared by the claim path (hookClaimMatchesRoute)
-// and the display path (hookCandidateVisible) per ga-1xaqgo.2 - do not fork
-// a second one.
+// dash-encoded, so the two spellings must compare equal. It is
+// agent.RouteIdentitiesEqual, the single route-spelling matcher: the claim
+// path (hookClaimMatchesRoute) and the display path (hookCandidateVisible)
+// share it per ga-1xaqgo.2, and so does the dispatcher's root-holder pin -
+// do not fork a second one.
 //
 // This comparison is deliberately case-SENSITIVE: config accepts
 // case-differing spellings (e.g. "builder" and "Builder") as two distinct
@@ -4550,10 +4551,7 @@ func releaseExcludedHookClaim(claimed beads.Bead, opts hookClaimOptions, ops hoo
 // bypass that migration instead of triggering it (see
 // TestCanonicalizeLegacyBoundUnassignedRoutedWorkCanonicalWorkerClaims).
 func hookRouteIdentitiesEqual(a, b string) bool {
-	if a == b {
-		return true
-	}
-	return agent.UnsanitizeQualifiedNameFromSession(a) == agent.UnsanitizeQualifiedNameFromSession(b)
+	return agent.RouteIdentitiesEqual(a, b)
 }
 
 // workflowRunTargetFallbackEligible reports whether candidate is a
