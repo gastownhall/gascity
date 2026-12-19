@@ -2358,7 +2358,7 @@ func bdCursorAcrossStores(orderName string, ep events.Provider, stores ...beads.
 		}
 	}
 	if head != nil && !sawValid && sawStale {
-		orderLogf("gc order: event cursor for %s: every run record seq is above the event log head (seq:%d); holding the check until a run records a seq at or below head (#8567)", orderName, *head)
+		orderLogf("gc order: event cursor for %s: every run record seq is above the event log head (seq:%d); no valid cursor (#8567)", orderName, *head)
 		return 0, true, nil
 	}
 	return cursor, false, nil
