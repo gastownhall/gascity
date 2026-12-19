@@ -17,15 +17,13 @@ import (
 // the sessions and graph class stores must be a kind that fences and whose
 // list reads carry revisions. Store-state refusals (the boot census) are not
 // config: they stay hard boot refusals, which doctor reports ahead of time.
+// Each fallback is a legacy hold's Reason (legacyHolds).
 func v2DefaultFallbacks(cfg *config.City, cityPath string, lookupEnv func(string) (string, bool)) []string {
 	var out []string
-	for _, r := range v2LatchRefusals(cfg, cityPath, lookupEnv) {
-		out = append(out, r.String())
+	for _, h := range legacyHolds(cfg, cityPath, lookupEnv) {
+		out = append(out, h.Reason)
 	}
-	if reason := v2DefaultConditionalWritesFallback(cfg, lookupEnv); reason != "" {
-		out = append(out, reason)
-	}
-	return append(out, v2DefaultStoreKindFallbacks(cfg)...)
+	return out
 }
 
 // v2DefaultConditionalWritesFallback is the fallback when conditional writes

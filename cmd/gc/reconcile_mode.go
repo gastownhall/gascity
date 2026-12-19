@@ -285,53 +285,30 @@ func (*sessionReconcilerDoctorCheck) Fix(_ *doctor.CheckContext) error { return 
 
 // Run implements doctor.Check: an error for any value the controller latch
 // refuses (unknown, or an explicit v2 while inadmissible); a warning for an
-// alias, for an unset key that falls back to legacy (naming every reason),
-// and for a v2 city that sets a key v2 ignores (v2IgnoredSettings); OK
-// otherwise. The message names the resolved mode and why: set explicitly, the
-// v2 default, or the legacy fallback. Resolution comes from the latch itself,
-// so doctor and controller start never disagree. Under every mode it also
-// lists, as Details, the v2 refusals the config would hit, a dry run of an
-// explicit v2; under v2, the last pass's age when the controller answers; and
-// each class store's C0.7 capabilities. C0.7 makes a latched v2 whose boot it
-// would refuse an error.
+// alias (whose fix drops the key when nothing needs legacy), for an unset
+// key that falls back to legacy (naming every reason), for a "legacy" pin
+// that nothing needs (legacy is deprecated; legacyNeed), and for a v2 city
+// that sets a key v2 ignores (v2IgnoredSettings); OK otherwise. The message
+// names the resolved mode and why: set explicitly, the v2 default, or the
+// legacy fallback. Resolution comes from the latch itself, so doctor and
+// controller start never disagree. When the city resolves legacy (a pin, an
+// alias, the unset-key fallback, or a refused value) it lists, as Details,
+// each legacy hold (legacyHolds) by ID, and for a pin or an alias no hold
+// needs, the store state a v2 boot would refuse (legacyStoreRefusal); under
+// v2, the last pass's age when the controller answers; and each class
+// store's C0.7 capabilities. C0.7 makes a latched v2 whose boot it would
+// refuse an error.
 func (c *sessionReconcilerDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult {
 	r := &doctor.CheckResult{Name: c.Name()}
-	raw := c.cfg.Daemon.SessionReconciler
-	_, alias, _ := c.cfg.Daemon.SessionReconcilerMode()
 	res, err := resolveReconcilerMode(c.cfg, cityPathOf(ctx), c.lookupEnv)
 	mode := res.Mode
-	switch {
-	case err != nil:
+	if err != nil {
 		mode = reconcilerLegacy
-		r.Status = doctor.StatusError
-		r.Message = err.Error() + "; the controller refuses to start"
-		r.FixHint = `set session_reconciler = "legacy" to run the legacy reconciler`
-	case alias:
-		r.Status = doctor.StatusWarning
-		r.Message = fmt.Sprintf("[daemon] session_reconciler = %q is a deprecated alias for legacy; session reconciler: %s", raw, res)
-		r.FixHint = `set session_reconciler = "legacy"`
-	case res.Reason == reconcilerFallbackLegacy:
-		r.Status = doctor.StatusWarning
-		r.Message = "session reconciler: " + res.String()
-		r.FixHint = reconcilerFallbackHint
-	default:
-		r.Status = doctor.StatusOK
-		r.Message = "session reconciler: " + res.String()
 	}
-	// The O6 safety net's finding: the last default-v2 boot fell back to
-	// legacy over a refusal (reconcile_boot_fallback.go). The controller
-	// then runs legacy, so the exec opt-in and fence findings below, which
-	// are about running v2, are not made, and no later finding replaces the
-	// repair hint.
-	fellBack := false
-	if err == nil && res.Reason == reconcilerDefaultV2 && ctx != nil && ctx.CityPath != "" {
-		if rec, ok := readReconcilerV2FallbackRecord(ctx.CityPath); ok {
-			fellBack = true
-			r.Status = doctor.StatusWarning
-			r.Message += fmt.Sprintf("; the last boot (%s) FELL BACK TO LEGACY because v2 would refuse it: %s", rec.At, rec.Refusal)
-			r.FixHint = `repair what the refusal names so the default v2 boots, or set session_reconciler = "legacy" to keep legacy`
-		}
-	}
+	caps, capsErr := c.readCapabilities()
+	need := c.readLegacyNeed(cityPathOf(ctx), res, err, caps)
+	c.reportResolution(r, res, err, need)
+	fellBack := reportV2BootFallback(r, cityPathOf(ctx), res, err)
 	if ignored := v2IgnoredSettings(c.cfg); mode == reconcilerV2 && len(ignored) > 0 {
 		r.Status = doctor.StatusWarning
 		r.Message += "; " + strings.Join(ignored, "; ")
@@ -350,25 +327,103 @@ func (c *sessionReconcilerDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.Che
 			r.FixHint = firstHint(r.FixHint, hint)
 		}
 	}
-	for _, refusal := range v2LatchRefusals(c.cfg, cityPathOf(ctx), c.lookupEnv) {
-		r.Details = append(r.Details, "v2 would refuse: "+refusal.String())
-	}
-	if mode == reconcilerV2 && ctx != nil && ctx.CityPath != "" && c.queryPass != nil {
-		if st, qerr := c.queryPass(ctx.CityPath); qerr == nil && st.Passes > 0 {
-			r.Details = append(r.Details, fmt.Sprintf("v2 last pass record: %s ago (%d passes)", time.Duration(st.LastPassAgeMS)*time.Millisecond, st.Passes))
-		}
-	}
-	c.reportCapabilities(r, mode)
+	r.Details = append(r.Details, need.details()...)
+	c.reportLastPass(r, cityPathOf(ctx), mode)
+	c.reportCapabilities(r, mode, caps, capsErr)
 	return r
 }
 
+// readCapabilities reads C0.7's capabilities of the sessions and graph class
+// stores when the store checks run (capabilities is set): nil, nil
+// otherwise.
+func (c *sessionReconcilerDoctorCheck) readCapabilities() ([]v2StoreCapability, error) {
+	if c.capabilities == nil {
+		return nil, nil
+	}
+	return c.capabilities()
+}
+
+// readLegacyNeed reads what the resolution needs legacy for: nothing for v2;
+// for any other, the config's holds, and for a pin or an alias that none
+// needs, the store state a v2 boot would refuse, from caps (C0.7) and the O6
+// fallback record (legacyStoreRefusal). err is the resolution's refusal: a
+// refused value runs nothing, so it lists the holds but is no pin.
+func (c *sessionReconcilerDoctorCheck) readLegacyNeed(cityPath string, res reconcilerResolution, err error, caps []v2StoreCapability) legacyNeed {
+	if err == nil && res.Mode == reconcilerV2 {
+		return legacyNeed{}
+	}
+	n := legacyNeed{explicit: err == nil && res.Reason == reconcilerExplicit, holds: legacyHolds(c.cfg, cityPath, c.lookupEnv)}
+	if n.explicit && len(n.holds) == 0 {
+		n.storeRefusal = legacyStoreRefusal(cityPath, caps)
+	}
+	return n
+}
+
+// reportResolution sets r's status, message and fix from the resolution
+// alone: an error for a refused value, a warning for an alias, for the
+// unset-key fallback and for a pin nothing needs (need), else OK.
+func (c *sessionReconcilerDoctorCheck) reportResolution(r *doctor.CheckResult, res reconcilerResolution, err error, need legacyNeed) {
+	_, alias, _ := c.cfg.Daemon.SessionReconcilerMode()
+	switch {
+	case err != nil:
+		r.Status = doctor.StatusError
+		r.Message = err.Error() + "; the controller refuses to start"
+		r.FixHint = `set session_reconciler = "legacy" to run the legacy reconciler`
+	case alias:
+		r.Status = doctor.StatusWarning
+		r.Message = fmt.Sprintf("[daemon] session_reconciler = %q is a deprecated alias for legacy; session reconciler: %s", c.cfg.Daemon.SessionReconciler, res)
+		r.FixHint = need.aliasFix()
+	case res.Reason == reconcilerFallbackLegacy:
+		r.Status = doctor.StatusWarning
+		r.Message = "session reconciler: " + res.String()
+		r.FixHint = reconcilerFallbackHint
+	case need.unneeded():
+		r.Status = doctor.StatusWarning
+		r.Message = "session reconciler: " + res.String() + "; " + legacyPinDeprecatedNote
+		r.FixHint = legacyPinDeprecatedHint
+	default:
+		r.Status = doctor.StatusOK
+		r.Message = "session reconciler: " + res.String()
+	}
+}
+
+// reportV2BootFallback is the O6 safety net's finding: the last default-v2
+// boot fell back to legacy over a refusal (reconcile_boot_fallback.go). It
+// reports whether it made the finding. The controller then runs legacy, so
+// the exec opt-in and fence findings, which are about running v2, are not
+// made, and no later finding replaces the repair hint.
+func reportV2BootFallback(r *doctor.CheckResult, cityPath string, res reconcilerResolution, err error) bool {
+	if err != nil || res.Reason != reconcilerDefaultV2 || cityPath == "" {
+		return false
+	}
+	rec, ok := readReconcilerV2FallbackRecord(cityPath)
+	if !ok {
+		return false
+	}
+	r.Status = doctor.StatusWarning
+	r.Message += fmt.Sprintf("; the last boot (%s) FELL BACK TO LEGACY because v2 would refuse it: %s", rec.At, rec.Refusal)
+	r.FixHint = `repair what the refusal names so the default v2 boots, or set session_reconciler = "legacy" to keep legacy`
+	return true
+}
+
+// reportLastPass adds a v2 controller's last pass to r's details, when the
+// city runs v2 and its controller answers with one (queryPass).
+func (c *sessionReconcilerDoctorCheck) reportLastPass(r *doctor.CheckResult, cityPath string, mode reconcilerMode) {
+	if mode != reconcilerV2 || cityPath == "" || c.queryPass == nil {
+		return
+	}
+	if st, err := c.queryPass(cityPath); err == nil && st.Passes > 0 {
+		r.Details = append(r.Details, fmt.Sprintf("v2 last pass record: %s ago (%d passes)", time.Duration(st.LastPassAgeMS)*time.Millisecond, st.Passes))
+	}
+}
+
 // reportCapabilities adds each class store's C0.7 capabilities to r, and
-// makes r an error when mode is v2 and C0.7 would refuse its boot.
-func (c *sessionReconcilerDoctorCheck) reportCapabilities(r *doctor.CheckResult, mode reconcilerMode) {
+// makes r an error when mode is v2 and C0.7 would refuse its boot. caps and
+// err are readCapabilities' read.
+func (c *sessionReconcilerDoctorCheck) reportCapabilities(r *doctor.CheckResult, mode reconcilerMode, caps []v2StoreCapability, err error) {
 	if c.capabilities == nil {
 		return
 	}
-	caps, err := c.capabilities()
 	if err != nil {
 		r.Details = append(r.Details, "C0.7: not checked: "+err.Error())
 		return
