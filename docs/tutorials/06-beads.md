@@ -36,7 +36,7 @@ $ cat city.toml
 [workspace]
 provider = "claude"
 
-... # content elided
+# ... yours also has [providers] and [defaults.rig.imports] tables
 
 [[rigs]]
 name = "my-project"
@@ -81,6 +81,13 @@ edges (below). The leading glyph is status, followed by ID, priority (`P2`),
 and title. Pass `--flat` for a single-level list, `--all` to include closed
 beads. Your inventory will differ — `Refactor auth module`, `Sprint 42`, and
 `Update API docs` are created later on this page. The shape is what matters.
+
+Gas City 1.5.4 keeps all beads in the work ledger by default, so `bd list`
+also shows the workflow and the mayor's session bead. Run `gc storage status`
+to check your city. A [split city](/getting-started/how-gas-city-works#bead)
+keeps infrastructure beads in SQLite instead, and raw `bd` reads only the work
+ledger. Use `gc bd show` with the ID printed by Gas City to inspect a workflow
+in either layout.
 
 Every bead has:
 
@@ -236,6 +243,21 @@ Internally, metadata drives session tracking (`session_name`, `alias`), routing
 (`gc.routed_to`), merge strategies, and formula references. Attach anything you
 like without touching the title or description; `--unset-metadata <key>` removes
 one.
+
+### Inspect work with Beads 1.4
+
+On a 1.4 work ledger, count the tasks assigned a reviewer in metadata
+and read just the three most recent comments on a task. Use your own task
+ID. Gas City 1.5.4 can reject newer flags through `gc bd`, so run `bd`
+directly in the workspace.
+
+```bash
+bd count --metadata-field reviewer=sky
+bd show mc-a4l --comments-tail 3
+```
+
+To rename a label across the whole work ledger, use `bd label rename frontend ui`.
+That changes every matching issue, including the ones outside this tutorial.
 
 ## Dependencies
 
@@ -436,7 +458,8 @@ Configure the backend in `city.toml`:
 provider = "file"    # or "bd" (default)
 ```
 
-For most users, the default works fine and you don't need to think about it.
+That backend holds the work ledger. To give infrastructure its own SQLite
+store, see [Storage classes](/runbooks/split-storage-classes).
 
 ---
 
@@ -474,9 +497,6 @@ $ bd close mc-a4l
 
 The `Sprint 42` entry under `BLOCKS` is the convoy's incoming `tracks` edge —
 grouping, not a blocker.
-
-Beads are the ground truth of the city's running state. Sessions, mail, and
-convoys are beads; a formula materializes its work as beads when run.
 
 ## What's next
 

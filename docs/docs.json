@@ -2,6 +2,11 @@
   "$schema": "https://mintlify.com/docs.json",
   "theme": "linden",
   "name": "Gas City Docs",
+  "banner": {
+    "content": "Getting started & tutorials use [1.5.4](https://github.com/gastownhall/gascity/releases/tag/v1.5.4) · [Upgrade](/getting-started/upgrading)",
+    "dismissible": false,
+    "type": "info"
+  },
   "logo": {
     "light": "/images/logo-wordmark.svg",
     "dark": "/images/logo-wordmark.svg",
@@ -154,7 +159,8 @@
           "getting-started/how-gas-city-works",
           "getting-started/coming-from-gastown",
           "getting-started/faq",
-          "getting-started/troubleshooting"
+          "getting-started/troubleshooting",
+          "getting-started/upgrading"
         ]
       },
       {

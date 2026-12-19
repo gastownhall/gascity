@@ -16,8 +16,6 @@ var tutorialPageManifests = []pageManifest{
 	{
 		path: "docs/tutorials/01-cities-and-rigs.md",
 		commands: []string{
-			"brew install gascity",
-			"gc version",
 			"gc init ~/my-city",
 			"gc cities",
 			"gc init ~/my-city --default-provider claude",

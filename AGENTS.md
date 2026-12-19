@@ -17,6 +17,11 @@ expressed — as beads composed into formulas — was powerful enough to abstrac
 roles into configuration. Gas City extracts that insight into an SDK where Gas
 Town becomes one configuration among many.
 
+## Running Gas City instead of changing it
+
+- Asked to "set this up", run or try Gas City: follow README "Get it running" through step 5 (no build).
+- Asked to start an existing city: read README "Existing city" before opening any store.
+
 ## Current integration mission
 
 This fork is integrating **Gas City + T3 Code + a DoltLite-backed beads

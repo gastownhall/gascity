@@ -1,135 +1,105 @@
 ---
 title: How Gas City Works
-description: The orientation for Gas City — how it orchestrates fleets of agents, and the six primitives that compose into that orchestration.
+description: Follow three agents through one job and see how Gas City decides which step can start next.
 ---
 
-Gas City **orchestrates fleets of coding agents** through real engineering work.
-You write a **formula** — a method for how a job gets done — and the
-**orchestrator** runs it as a graph: it decomposes the job into beads, fans the
-ready ones out to as many agents as the work allows, holds each step back until
-its dependencies close, retries what fails, drains convoys in parallel, and
-drives the whole graph to completion *outside your session*.
-[Orders](/tutorials/07-orders) trigger formulas on a schedule or an event;
-health patrol keeps the fleet alive. **This orchestration is the point.**
+Suppose you ask one agent to write a greeting script and another to test
+it. Can they start together? Yes, if you tell both what the command
+should do. In the [Quickstart](/getting-started/quickstart), both know
+that `sh greet.sh Ada` should print `Hello, Ada!`.
 
-What makes it a *platform* and not one fixed orchestrator: the orchestrator hardcodes
-**zero roles** — no built-in "manager" or "reviewer." Every role is
-configuration supplied through a **Pack**, and the whole orchestration is
-composed from six primitives, so the same engine becomes Gas Town, Ralph, or
-whatever you configure.
+A third agent needs both files to run the test. The **formula** for this
+job, `hello-team`, puts one rule on the review step.
 
-## The machinery underneath
+```toml
+needs = ["build", "test"]
+```
 
-Three pieces of role-agnostic plumbing run the primitives, and you configure no
-role around any of them.
-
-| Machinery | What it does |
-| --- | --- |
-| **Orchestrator** | runs formulas, drives each bead graph forward, and reconciles live agents against what your config declares |
-| **Bead store** | durable work — every unit of work is a bead that survives an agent crash, so the orchestrator always has ground truth to resume from |
-| **Event bus** | fires activity outward so humans and agents can watch what's happening |
-
-None of this machinery knows what your agents do. It's the substrate the six
-primitives sit on. Notice the shape of the loop: the orchestrator acts on
-sessions — spawning, stopping, restarting them — but reads their progress from
-the bead store and event bus rather than being called back directly. The loop
-closes through shared state, which is why work survives a crash on either side.
+If the test writer finishes first, the reviewer waits. When the script
+is ready too, Gas City's **orchestrator** can start the review. You can
+close your terminal in the meantime. The orchestrator keeps running and
+you can follow the job in the [dashboard](/getting-started/dashboard).
 
 ## The six primitives
 
-| Primitive | Role | Is | Key idea |
-| --- | --- | --- | --- |
-| **Agent** | WHO | a configured worker — name, provider, prompt template, scope | pure configuration, so define as many as you like; the platform assumes none exists |
-| **Bead** | WHAT | one unit of work — ID, title, status, type | the universal substrate: tasks, mail, sessions, convoys are all beads differing only by `type` |
-| **Formula** | HOW | a reusable, written-down method applied over work | applying it *produces* work: a formula materializes as beads that outlive the file and any session |
-| **Rig** | WHERE | an external project (usually a git repo) registered with the city | each rig gets its own bead namespace and agent scope |
-| **Pack** | CONFIGURES | the unit of configuration — declares agents, formulas, orders | the City *is* a pack: the one rooted at this deployment |
-| **Event** | OBSERVE | an outbound notification fired by activity | *fired, not polled*; humans and agents both watch the stream |
+These are the building blocks you'll see in any Gas City setup.
+
+| Building block | What it tells you | In the Quickstart |
+| --- | --- | --- |
+| [Agent](#agent) | Who does the work | A writer, a test writer and a reviewer |
+| [Bead](#bead) | What to track | The task to write `greet.sh` and its status |
+| [Formula](#formula) | How the tasks fit together | `hello-team` lets two steps run in parallel |
+| [Rig](#rig) | Where files change | The `hello-world` repository |
+| [Pack](#pack) | Where the team is defined | The city template supplies the roles |
+| [Event](#event) | What happened | A step closed |
 
 ![The six primitives and how they relate: Packs declare agents, formulas, and orders; a Formula operates over a convoy of Beads, fanning work out to Agents that execute in a Rig; Events are fired so humans and agents can observe.](/diagrams/excalidraw-rendered/primitives.svg)
 
-**Packs** declare the agents, formulas, and orders; the local pack is your
-**City**, which can pull in shared packs through imports. A **Formula** operates
-over a convoy of **Beads**, fanning work out to **Agents** that execute in a
-**Rig**; an **Order** automates *when* a formula runs; and **Events** fire so
-humans and agents can observe the whole thing.
-
 ### Agent
 
-An **agent** is *who* does the work — a worker a pack defines as a prompt plus a
-scope and a provider. The prompt template is its entire behavioral spec; because
-the platform has no hardcoded roles, a "reviewer" or a "planner" is nothing more
-than the prompt you wrote for it. When an agent is *running* it is a **session** —
-a live process the platform can start, stop, prompt, and observe. The engine backing
-that session is its **provider**; when the orchestrator restarts, it *adopts* the
-live sessions it finds — creating a session bead for each — rather than respawning
-them. A single agent can be scaled into a **pool** of identical workers sharing one
-queue: each tick the orchestrator runs the agent's `scale_check` query to measure
-demand and sizes the pool to it — up to `max_active_sessions`, never below a
-`min_active_sessions` floor — retiring sessions that fall idle. Sessions are
-disposable; the work they did survives them, because work lives in beads.
+An **agent** is a role you configure. Its prompt tells it what to do,
+its scope tells it where to work, and its **provider** runs the coding
+tool. All three roles in the example can use one Claude Code login.
+
+A **session** is a running instance of an agent. A **pool** lets several
+sessions share a queue. Gas City can adjust the number of sessions as
+demand changes, within limits you set. See [Configuring an agent](/guides/configuring-an-agent).
 
 ### Bead
 
-A **bead** is *what* the work is — one unit with an ID, title, status, and type,
-moving `open` → `in_progress` → `closed`. Beads are also the universal store:
-tasks, inter-agent mail, running sessions, and convoys are all beads that differ
-only by `type`, sharing one query interface. A **convoy** is a container bead
-that groups related work so you track a batch as a unit. **Dependencies** are
-blocking `needs` edges: a bead with an open blocker is invisible to agents until
-that blocker closes — which is how ordering happens with no central scheduler.
-Because work persists in beads, the system converges: if an agent dies, its beads
-stay open and a fresh agent picks up the same work.
+A **bead** is a record with an ID, title, status and type. A task usually
+moves from `open` to `in_progress` to `closed`. If a session ends, the
+record survives. Check the repository for partial edits before retrying.
+
+Gas City also uses beads for mail, sessions and **convoys** (groups of
+related work). Run `gc storage status` in your city to see where they live.
+
+- **Single store** (the default). All beads live in the work ledger.
+- **Split storage** (optional). The work
+  ledger holds tasks, bugs and convoys. A local SQLite store under `.gc/store`
+  holds sessions, mail, workflow steps, order runs and queued nudges.
+  Gas City reads both stores. Raw `bd` reads only the work ledger.
 
 ### Formula
 
-A **formula** is *how* a job gets done — a reusable, written-down method, a TOML
-file of steps and their dependencies. Applying it compiles the steps into a graph
-and materializes them as beads; from that moment a **run** is independent of the
-file and of any session. The orchestrator drives the run outside your session,
-fanning ready steps out to many agents at once and gating each on its
-dependencies. **Sling** (`gc sling`) is the dispatch op that creates *and* routes
-in one motion. An **Order** automates *when* a formula runs, pairing a trigger
-(cooldown, cron, condition, event, or manual) with the formula to fire — no human
-runs a verb. **Health patrol** is one kind of order: each tick the orchestrator
-evaluates due triggers and fires them.
+A **formula** is a reusable recipe in a TOML file. A **run** is one
+execution of that recipe. When you start `hello-team` with `gc sling`,
+Gas City turns its steps into beads and routes each ready step to its
+assigned agent. Editing the formula changes future runs.
+
+An **order** starts a formula on a schedule or in response to a trigger,
+such as an event. For example, you could schedule a nightly review.
+See [Tutorial 07](/tutorials/07-orders).
 
 ### Rig
 
-A **rig** is *where* the work happens — an external project, usually a git repo,
-registered with the city with `gc rig add <path>`. A rig carries a repo, its own
-**bead namespace**, and an **agent scope**. Its directory can live anywhere on
-disk, inside or outside the city. Isolation is by bead-ID prefix, not a separate
-database: the city and all its rigs share one underlying store, and reads and
-writes are filtered to the current scope's prefix. Work slung in one rig stays
-logically isolated from the others, and rig-scoped agents are instantiated once
-per rig.
+A **rig** is a project you register with `gc rig add <path>`. It usually
+points to a Git repository. The Quickstart keeps the formula in
+`~/my-city/formulas/` and the scripts and report in `~/hello-world/`.
+That separation lets you use the same recipe on a different project.
 
 ### Pack
 
-A **pack** is what *configures* the system — a directory with a `pack.toml` that
-declares agents, formulas, and orders, plus the support files they need. The
-local (root) pack is your **City**: the pack rooted at the city directory, where
-the city keeps its own definitions alongside its deployment settings. **Imports**
-are named dependencies on shared packs; an imported pack's agents, formulas, and
-orders read exactly like locally declared ones, so a city reuses behavior defined
-elsewhere without copying files. The same engine becomes a different orchestrator
-purely by swapping which packs it loads.
+A **pack** bundles configuration you can share, including agents,
+formulas, orders and prompt templates. Your **city** is the local pack.
+You can define a formula there and use agents from an imported pack.
+That's how you can change the team without changing Gas City itself.
 
 ### Event
 
-An **event** is how you *observe* what's happening — an immutable, append-only
-record fired by city activity, not something the other primitives consume. Every
-event carries a monotonically increasing sequence number, so a watcher can replay
-the stream from any point. Beads
-fire `bead.created` / `bead.closed`, sessions fire `session.woke` /
-`session.crashed`, convoys fire `convoy.created` / `convoy.closed`, and orders
-fire `order.fired` / `order.completed`. Humans watch the stream with `bd show
---watch`, the `gc events --follow` CLI, or the dashboard; agents and bd hooks
-observe and emit too. Events also close the automation loop: an event-triggered
-order *reads* the stream to decide when its formula runs — so the same
-notifications humans watch can drive the fleet, with no specific agent role
-required.
+An **event** records something that happened, such as a session starting
+or a bead closing. Run `gc events --follow` in your city to watch events
+as they happen. Press Ctrl+C to stop watching. The run continues.
+
+## The machinery underneath
+
+The orchestrator checks which steps are ready and starts agents to work
+on them. The **bead store** keeps the current state of the work. The
+**event bus** tells observers when something changes.
+
+If the reviewer is waiting, check the status of `build` and `test` in
+the dashboard. If the run has finished, read `RESULT.md` in the rig to
+see whether the test passed.
 
 ## Where to go next
 

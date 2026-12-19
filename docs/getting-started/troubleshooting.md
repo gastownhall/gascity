@@ -3,11 +3,124 @@ title: Troubleshooting
 description: Common installation and setup issues and how to fix them.
 ---
 
-<Note>
-If `gc start` fails after install, use the
-[`gc start` failure walkthrough](/troubleshooting/gc-start-walkthrough) to
-match the final `FATAL:` line to the likely cause and resolution.
-</Note>
+| What happened | Start here |
+|---|---|
+| `gc init` says `no configured coding agents found` | [Install and sign in to a coding agent](/getting-started/installation#prerequisites) and put its command on `PATH`. |
+| `gc` opens Git | [Remove the shell alias](#oh-my-zsh-git-plugin-hides-gc). |
+| `gc start` reports a schema mismatch or `store needs bd >= 1.4` | [Check the upgrade steps](/getting-started/upgrading) before running another Beads command. |
+| The city is starting but looks empty | [Check startup progress](#a-new-city-is-still-setting-up). |
+| The Quickstart writers keep reporting `CLAIM_REJECTED` and `Issue ... not found` | [Check the roles pack](#the-writers-keep-reporting-issue-not-found). |
+| `mol-do-work` stops with an error about `--notes` | [Check the workflow step](#a-workflow-step-refuses-notes). |
+| The agents finished but the run is still open | [Check the final step](#finalize-workflow-is-stuck). |
+| `gc start` ends with `FATAL:` | [Match the failure to its cause](/troubleshooting/gc-start-walkthrough). |
+
+## The writers keep reporting Issue not found
+
+In a split city, Gas City 1.5.4 can show both Quickstart writers as
+`RUNNING` even though neither writes a file. The bundled Gas City pack
+0.1.6 asks them to read their steps with `bd show`. That looks in Dolt,
+but the steps live in SQLite.
+
+From the sample city, check where the steps live and which pack you use.
+
+```bash
+cd ~/my-city && gc storage status
+grep 3b3b89f2 city.toml pack.toml
+```
+
+Use the steps below **only for the disposable Quickstart city** if
+`graph` points to `infra` and the old version appears in both files. The default
+single-store setup on 1.5.4 can skip this fix.
+
+Stop the city and update the Gas City pack and its roles together to
+[0.1.7](https://github.com/gastownhall/gascity-packs/tree/5bf643ca55bd20f080994cc31414ee4596015a0c/gascity).
+This downloads the new pack from GitHub. The command keeps a copy of
+each original file with the suffix `.before-017`.
+
+```bash
+old=3b3b89f2011e06d84459aa7bea1552382f13930a
+new=5bf643ca55bd20f080994cc31414ee4596015a0c
+cd ~/my-city && gc stop ~/my-city &&
+  sed -i.before-017 "s/$old/$new/g" city.toml pack.toml &&
+  gc import upgrade && gc import check &&
+  gc start ~/my-city
+```
+
+`gc import upgrade` updates `packs.lock`. Restarting alone leaves the old
+instructions in place. Look for `Import state OK`. If you already launched
+the team, reopen the original dashboard link. Otherwise,
+[run the team](/getting-started/quickstart#4-run-the-team).
+
+## A workflow step refuses notes
+
+Gas City 1.5.4 can reject `--notes` with “has no representation in the
+class store contract” when a city keeps workflow steps in SQLite and work
+in Dolt. The sample script may already be committed while the
+`mol-do-work` agent is still trying to close its work or drain step.
+
+If the agent reports this error, ask it to retry its failed **step**
+update without `--notes` and its value, keeping the outcome and status.
+Leave notes on the original work bead. Let the agent finish the rest of
+the formula, including `gc runtime drain-ack` after the drain step closes.
+Don't mark the run successful by hand. [The fix on main](https://github.com/gastownhall/gascity/pull/8136)
+removes the unsupported flag from both step updates.
+
+## Finalize workflow is stuck
+
+On Gas City 1.5.4, a [known issue with proxied Dolt stores](https://github.com/gastownhall/gascity/issues/7358)
+can leave **Finalize workflow** waiting after all the agents finish.
+Use the workflow ID from your dashboard link in place of `gcg-1025`.
+
+```bash
+cd ~/my-city
+gc ready --json --metadata-field gc.root_bead_id=gcg-1025 \
+  --metadata-field gc.kind=workflow-finalize | jq -r '.[].id'
+```
+
+If this prints exactly one ID, ask the orchestrator to process that step.
+Replace `gcg-1029` with the **step ID** you just found.
+
+```bash
+gc convoy control gcg-1029
+gc bd show gcg-1025 --json | jq -er '.[0].status'
+```
+
+On success you'll see `action=workflow-pass` and `closed`. If the query
+returns no ID, check the dashboard for unfinished work or a run that
+already closed. Don't close the workflow by hand.
+
+## Startup is blocked by Dolt author identity
+
+`gc init` and `gc start` stop with "startup is blocked by Dolt author identity"
+when Dolt's author name or email is missing or empty. The fix copies your git
+identity, so git needs one first: if `git config --global user.name` or
+`git config --global user.email` prints nothing, set it with
+`git config --global user.name "Your Name"` or
+`git config --global user.email "you@example.com"`, using your own name and
+email.
+
+Then copy your git identity into Dolt wherever Dolt's name or email is missing
+or empty, and run `gc start` in the city:
+
+```bash
+[ -n "$(dolt config --global --get user.name)" ]  || dolt config --global --add user.name  "$(git config --global user.name)"
+[ -n "$(dolt config --global --get user.email)" ] || dolt config --global --add user.email "$(git config --global user.email)"
+gc start
+```
+
+## A new city is still setting up
+
+A new city takes a few minutes to finish setting up after `gc init`. Until it
+does, these signals are normal and need no action:
+
+- `gc init`'s output can end at `Adopting sessions...`.
+- `gc status` can list agents as `unknown  (partial status)` and print
+  `bead cache unavailable` or `session snapshot timed out`.
+- `gc doctor` can report the store as not running.
+- A dashboard run page can say "This run may still be being recorded" or
+  "Loading formula run."; refresh it after a minute.
+
+If any of these persist after ten minutes, run `gc doctor`.
 
 ## Run the Built-in Doctor
 
@@ -249,34 +362,36 @@ durable versioned storage and is recommended for real work.
 
 ## Dolt Version Too Old
 
-Gas City requires a final Dolt 2.1.0 or newer, or 2.6.0 or newer with bd 1.4.
-Older and pre-release builds are below the managed bd/Dolt compatibility
-floor; releases before 1.86.2 can also miss the upstream GC/writer deadlock
-fix in dolthub/dolt commit `ccf7bde206`, which can hang `dolt_backup sync`
-under heavy write load. Check your version:
-
-```bash
-dolt version
-```
-
-Upgrade via Homebrew (`brew upgrade dolt`) or download a newer release from
-[dolthub/dolt/releases](https://github.com/dolthub/dolt/releases).
+Run `dolt version`. Beads 1.4 needs a final Dolt 2.6.0 or newer on both
+the client and the server. Gas City 1.5.4 with Beads 1.3 still accepts
+Dolt 2.1.0 or newer. [Stop and back up](/getting-started/upgrading#stop-the-city-and-back-it-up)
+before upgrading Dolt. Restart any external server on the new version too.
 
 ## `bd` Version Too Old
 
-Gas City requires `bd` 1.3.0 or newer and below 1.5.0. `gc init` and
-`gc start` refuse a bd outside that range, and `gc doctor` reports it as the
-`bd-version-range` error. Check your version:
+Run `gc version` and `bd version`. Gas City 1.5.4 accepts Beads 1.3.x and
+1.4.x (`bd` 1.3.0 or newer and below 1.5.0). `gc init` and `gc start`
+refuse a `bd` outside that range, and `gc doctor` reports it as the
+`bd-version-range` error:
 
-```bash
-bd version
+```text
+bd (found v1.2.4; this gc supports bd >= 1.3.0 and < 1.5.0)
 ```
 
-For the tested bd, download `bd` for your platform from the
-[v1.3.2 release assets](https://github.com/gastownhall/beads/releases/tag/v1.3.2).
-`brew upgrade beads` installs bd 1.4 once beads ships it, and moving a city to
-bd 1.4 is a one-way store migration: follow
-[Beads 1.4](/getting-started/installation#beads-14) instead.
+A city or rig attached to Beads Cloud with `bd connect` needs a `bd` 1.4.x release (1.4.0 or newer, below 1.5.0):
+`bd` 1.3.x cannot open a `bd connect` folder.
+
+- **Unexpected version?** Check `which -a bd`, `BD_BIN` and any `BD_BIN` or
+  `PATH` in `[workspace.env]`. Run `gc doctor` in the city and look for
+  `bd-version-range`. Prereleases count as their release, so `1.5.0-rc.1`
+  is outside the range.
+- **Upgrading from 1.3?** [Back up before installing 1.4](/getting-started/upgrading).
+  Beads 1.4 refuses even `bd export` and `bd backup` on an unmigrated store.
+- **Already migrated?** Install a supported `bd` 1.4.x everywhere that
+  uses the store. An old client can damage a migrated database.
+
+`GC_BD_VERSION_GUARD=warn` turns a version refusal into a warning. It
+doesn't fix a schema mismatch or make an unsupported combination safe.
 
 ## Native Store Falls Back Because Hooks Are Installed
 

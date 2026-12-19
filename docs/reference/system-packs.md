@@ -3,8 +3,6 @@ title: Builtin Packs
 description: Built-in packs bundled with gc and composed via pinned imports.
 ---
 
-# Builtin Packs
-
 Gas City ships with a small set of built-in packs. These packs are embedded
 in the `gc` binary and served from the user-global pack cache under
 `$GC_HOME/cache/repos/` (default `~/.gc/cache/repos/`). Nothing is
@@ -74,6 +72,17 @@ utility workers define their own -- for example, the `gastown` pack owns the
 `dog` utility pool and the `mol-shutdown-dance` formula, and the `dolt` pack
 ships its own separate `dog` agent for Dolt maintenance formulas.
 
+## bd Pack
+
+The bundled `bd` pack initializes the default Dolt-backed work ledger.
+Beads owns the Dolt process in new cities. Older cities can still use a
+Gas City–managed server.
+
+A schema change affects every client sharing a database. An older client
+can still write to a migrated store and damage it. Before changing Beads,
+follow [Upgrading an existing city](/getting-started/upgrading). Gas City
+1.5.4 prints per-store migration commands on startup.
+
 ## Doctor Repair And Migration
 
 `gc doctor` includes a fixable check named `builtin-pack-imports`. It flags
@@ -112,7 +121,7 @@ Some commands show the artifacts after the builtin packs are loaded:
 | Command | What it reveals |
 |---|---|
 | `gc skill list` | Skills contributed by loaded packs, including `core.gc-*` skills. |
-| `gc formula list` | Available formulas, including formulas from builtin packs. See the [Formula Specification](/reference/specs/formula-spec-v2#11-file-naming-and-layers). |
+| `gc formula list` | Available formulas, including formulas from builtin packs. See the [Formula Specification](/reference/specs/formula-spec-v2#1-1-file-naming-and-layers). |
 | `gc order list` | Available orders, including orders from builtin packs. See [Tutorial 07 - Orders](/tutorials/07-orders). |
 
 `gc pack registry ...` commands discover public registry entries. They do not
