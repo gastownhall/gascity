@@ -460,7 +460,7 @@ func liveParkedWork(work []strandedAssignedWork, readErr error, seat releaseSeat
 				return false, fmt.Errorf("reading %s's ready work: %w", p.assignee, err)
 			}
 			for _, r := range ready {
-				if assignedOpenWorkHeld(r) || !parkCountsAsWork(r) {
+				if assignedOpenWorkUnservable(r) || !parkCountsAsWork(r) {
 					continue
 				}
 				if slices.ContainsFunc(work, func(item strandedAssignedWork) bool { return item.store == p.store && item.bead.ID == r.ID }) {

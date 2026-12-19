@@ -128,3 +128,23 @@ func TestValidLabel(t *testing.T) {
 		}
 	}
 }
+
+// TestMoleculeFailedIsExactEquality pins the rule every dispatch reader of
+// MoleculeFailedMetadataKey shares: exact equality with "true", the only value
+// markFailed writes. The jq twins (control-ready scan, pool-demand count-form,
+// work_query tiers) compare exactly, so the Go side must not trim or fold.
+func TestMoleculeFailedIsExactEquality(t *testing.T) {
+	for value, want := range map[string]bool{
+		"true":   true,
+		"":       false,
+		"false":  false,
+		"TRUE":   false,
+		" true":  false,
+		"true ":  false,
+		" true ": false,
+	} {
+		if got := MoleculeFailed(value); got != want {
+			t.Errorf("MoleculeFailed(%q) = %v, want %v", value, got, want)
+		}
+	}
+}

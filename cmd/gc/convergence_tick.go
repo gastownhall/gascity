@@ -362,10 +362,7 @@ func (cr *CityRuntime) convergenceTickScope(ctx context.Context, scope *converge
 					cr.logPrefix, scope.logSuffix(), beadID, rErr)
 				continue
 			}
-			if len(report.Details) > 0 && report.Details[0].Error != nil {
-				fmt.Fprintf(cr.stderr, "%s: convergence%s: reconcile(%s): %v\n", //nolint:errcheck
-					cr.logPrefix, scope.logSuffix(), beadID, report.Details[0].Error)
-			}
+			cr.logReconcileErrors(scope, report)
 			continue
 		}
 		if wispInfo.Status != "closed" {
@@ -665,6 +662,7 @@ func (cr *CityRuntime) convergenceStartupReconcileScope(ctx context.Context, sco
 			fmt.Fprintf(cr.stdout, "Convergence recovery%s: %d scanned, %d recovered, %d errors\n", //nolint:errcheck
 				scope.logSuffix(), report.Scanned, report.Recovered, report.Errors)
 		}
+		cr.logReconcileErrors(scope, report)
 	}
 
 	// Populate the active index after reconciliation so it reflects
@@ -677,6 +675,19 @@ func (cr *CityRuntime) convergenceStartupReconcileScope(ctx context.Context, sco
 		return
 	}
 	scope.needsStartupReconcile = false
+}
+
+// logReconcileErrors writes each bead's reconcile error to stderr. An error can
+// follow a recovery that took effect: a loop held in waiting_manual after its
+// pour failed returns a *convergence.SlingFailureError, and no later pass
+// reports that cause again.
+func (cr *CityRuntime) logReconcileErrors(scope *convergenceScope, report convergence.ReconcileReport) {
+	for _, d := range report.Details {
+		if d.Error != nil {
+			fmt.Fprintf(cr.stderr, "%s: convergence%s: reconcile(%s): %v\n", //nolint:errcheck
+				cr.logPrefix, scope.logSuffix(), d.BeadID, d.Error)
+		}
+	}
 }
 
 // sendConvergenceRequest sends a request through the controller socket and

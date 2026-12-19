@@ -1785,8 +1785,8 @@ func workQueryHasReadyWork(output string) bool {
 // filterUnreadyHookCandidates strips beads from work_query output that fail
 // bd ready semantics: bd's deferred status (dated or not) or a future
 // defer_until, any open blocking dep in the row's blocked_by array, the row's
-// own is_blocked / status=="blocked" marker, or a canonical dispatch hold
-// label. The work_query is expected to gate these, but defensive filtering
+// own is_blocked / status=="blocked" marker, a canonical dispatch hold
+// label, or an open step of a partially-instantiated workflow. The work_query is expected to gate these, but defensive filtering
 // here prevents a single broken query from cascading into agent action on a
 // bead it cannot progress.
 // Pure function over JSON; takes time.Time so tests stay deterministic.
@@ -1822,6 +1822,9 @@ func filterUnreadyHookCandidates(output string, now time.Time) string {
 			continue
 		}
 		if isHeldHookCandidate(obj) {
+			continue
+		}
+		if isFailedPartialMoleculeHookCandidate(obj) {
 			continue
 		}
 		// Keep assigned workflow anchors available for continuation, but never
@@ -2027,6 +2030,24 @@ func isHeldHookCandidate(item map[string]any) bool {
 	// answer with the same function, so they cannot drift from what the hook
 	// actually refuses to serve.
 	return beadmeta.HasDispatchHold(labels)
+}
+
+// isFailedPartialMoleculeHookCandidate reports whether item is an OPEN bead of
+// a workflow whose instantiation aborted partway (beadmeta.MoleculeFailed).
+// markFailed clears the gc.instantiating fence when it stamps the mark, so
+// without this check every hook path (plain, --claim, cross-store) would
+// serve steps that can never complete. An in_progress failed bead belongs to
+// its claimant and stays visible to it. Non-object metadata fails open.
+func isFailedPartialMoleculeHookCandidate(item map[string]any) bool {
+	if status, _ := item["status"].(string); status != "open" {
+		return false
+	}
+	metadata, ok := item["metadata"].(map[string]any)
+	if !ok {
+		return false
+	}
+	value, _ := metadata[beadmeta.MoleculeFailedMetadataKey].(string)
+	return beadmeta.MoleculeFailed(value)
 }
 
 // isClosedHookCandidate reports whether item is a closed bead. Defense-in-depth

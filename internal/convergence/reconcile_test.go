@@ -3,6 +3,7 @@ package convergence
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -748,6 +749,168 @@ func TestReconcile_Active_EmptyActiveWisp_AdoptsExisting(t *testing.T) {
 	meta, _ := store.GetMetadata("root-1")
 	if meta[FieldActiveWisp] != "wisp-2" {
 		t.Errorf("active_wisp = %q, want %q", meta[FieldActiveWisp], "wisp-2")
+	}
+}
+
+// TestReconcile_Active_MissingActiveWisp_PourFailureHoldsInWaitingManual pins
+// the reconcile path's sling-failure hold. The controller tick reconciles an
+// active loop whose active wisp is gone on every pass. The idempotency lookup
+// never adopts a molecule_failed root, so a loop left active after a pour that
+// failed partway would pour again, and leave another failed root under the
+// key, on every tick. It holds in waiting_manual (sling_failure) instead and
+// returns the pour's cause in a *SlingFailureError. The hold leaves the state
+// the wisp-close path leaves: active_wisp cleared, iteration at the completed
+// count. So the next pass re-emits the hold's waiting_manual event under the
+// same ID and pours nothing.
+func TestReconcile_Active_MissingActiveWisp_PourFailureHoldsInWaitingManual(t *testing.T) {
+	rec, store, emitter := setupReconciler(t)
+
+	store.addBead("root-1", "in_progress", "", "", map[string]string{
+		FieldState: StateActive,
+		// A trigger advance records the in-flight iteration; the hold resets
+		// it to the completed count.
+		FieldIteration:         "2",
+		FieldMaxIterations:     "5",
+		FieldFormula:           "test-formula",
+		FieldTarget:            "test-agent",
+		FieldGateMode:          GateModeManual,
+		FieldActiveWisp:        "wisp-iter-2",
+		FieldLastProcessedWisp: "wisp-iter-1",
+	})
+	store.addBead("wisp-iter-1", "closed", "root-1", IdempotencyKey("root-1", 1), nil)
+
+	pours := 0
+	pourErr := errors.New(`step "work": metadata gc.routed_to contains unresolved variable(s) {{rig}}`)
+	store.PourWispFunc = func(_, _, _ string, _ map[string]string, _ string) (string, error) {
+		pours++
+		return "", pourErr
+	}
+
+	report, err := rec.ReconcileBeads(context.Background(), []string{"root-1"})
+	if err != nil {
+		t.Fatalf("ReconcileBeads: %v", err)
+	}
+	var hold *SlingFailureError
+	if d := report.Details[0]; !errors.As(d.Error, &hold) || hold.Iteration != 2 || !errors.Is(d.Error, pourErr) {
+		t.Fatalf("detail = %+v, want a *SlingFailureError for iteration 2 carrying the pour's cause", d)
+	}
+
+	meta, _ := store.GetMetadata("root-1")
+	for field, want := range map[string]string{
+		FieldState:             StateWaitingManual,
+		FieldWaitingReason:     WaitSlingFailure,
+		FieldActiveWisp:        "",
+		FieldIteration:         "1",
+		FieldLastProcessedWisp: "wisp-iter-1",
+	} {
+		if meta[field] != want {
+			t.Errorf("%s = %q, want %q", field, meta[field], want)
+		}
+	}
+
+	if len(emitter.events) != 1 || emitter.events[0].Type != EventWaitingManual {
+		t.Fatalf("events = %+v, want exactly one %s event", emitter.events, EventWaitingManual)
+	}
+	held := emitter.events[0]
+	if want := EventIDWaitingManual("root-1", 1); held.EventID != want {
+		t.Errorf("event_id = %q, want %q", held.EventID, want)
+	}
+	var payload WaitingManualPayload
+	if err := json.Unmarshal(held.Payload, &payload); err != nil {
+		t.Fatalf("unmarshal waiting_manual payload: %v", err)
+	}
+	if payload.Reason != WaitSlingFailure || payload.Iteration != 1 || payload.WispID != "wisp-iter-1" || payload.GateMode != GateModeManual {
+		t.Errorf("payload = %+v, want reason %q, iteration 1, wisp_id wisp-iter-1, gate_mode %q", payload, WaitSlingFailure, GateModeManual)
+	}
+
+	report, err = rec.ReconcileBeads(context.Background(), []string{"root-1"})
+	if err != nil || report.Details[0].Error != nil {
+		t.Fatalf("second pass: err = %v, detail = %+v", err, report.Details[0])
+	}
+	if len(emitter.events) != 2 || emitter.events[1].EventID != held.EventID {
+		t.Errorf("events = %+v, want the second pass to re-emit %q", emitter.events, held.EventID)
+	}
+	if pours != 1 {
+		t.Errorf("pours = %d, want 1: a held loop must not pour again until the operator retries", pours)
+	}
+}
+
+// TestReconcile_Active_PourFailureHoldCommitFails reports both errors when the
+// hold itself cannot be written: the loop is not held, so the error is not a
+// *SlingFailureError, and no waiting_manual event announces a hold that did
+// not happen.
+func TestReconcile_Active_PourFailureHoldCommitFails(t *testing.T) {
+	rec, store, emitter := setupReconciler(t)
+
+	store.addBead("root-1", "in_progress", "", "", map[string]string{
+		FieldState:      StateActive,
+		FieldActiveWisp: "",
+		FieldFormula:    "test-formula",
+	})
+	store.addBead("wisp-1", "closed", "root-1", IdempotencyKey("root-1", 1), nil)
+	pourErr := errors.New("compiling formula: no such formula")
+	store.PourWispFunc = func(_, _, _ string, _ map[string]string, _ string) (string, error) {
+		return "", pourErr
+	}
+	writeErr := errors.New("store unavailable")
+	store.SetMetadataErrFunc = func(key string) error {
+		if key == FieldState {
+			return writeErr
+		}
+		return nil
+	}
+
+	report, err := rec.ReconcileBeads(context.Background(), []string{"root-1"})
+	if err != nil {
+		t.Fatalf("ReconcileBeads: %v", err)
+	}
+	d := report.Details[0]
+	var hold *SlingFailureError
+	if errors.As(d.Error, &hold) {
+		t.Errorf("detail error = %v, want a plain error: the hold was not written", d.Error)
+	}
+	if !errors.Is(d.Error, pourErr) || !errors.Is(d.Error, writeErr) {
+		t.Errorf("detail error = %v, want it to carry the pour error and the failed write", d.Error)
+	}
+	if len(emitter.events) != 0 {
+		t.Errorf("events = %+v, want none", emitter.events)
+	}
+	if meta, _ := store.GetMetadata("root-1"); meta[FieldState] != StateActive {
+		t.Errorf("state = %q, want %q", meta[FieldState], StateActive)
+	}
+}
+
+// TestReconcile_Active_PourErrorAdoptsLiveWispUnderKey keeps the crash-safe
+// half of the reconcile path's pour fallback: a pour that reports an error
+// after it wrote a live wisp under the key adopts that wisp, and the loop
+// stays active on it.
+func TestReconcile_Active_PourErrorAdoptsLiveWispUnderKey(t *testing.T) {
+	rec, store, emitter := setupReconciler(t)
+
+	store.addBead("root-1", "in_progress", "", "", map[string]string{
+		FieldState:      StateActive,
+		FieldActiveWisp: "",
+		FieldFormula:    "test-formula",
+	})
+	store.addBead("wisp-1", "closed", "root-1", IdempotencyKey("root-1", 1), nil)
+	store.PourWispFunc = func(parentID, _, idempotencyKey string, _ map[string]string, _ string) (string, error) {
+		store.addBead("wisp-live", "open", parentID, idempotencyKey, nil)
+		return "", errors.New("reading back created wisp: connection reset")
+	}
+
+	report, err := rec.ReconcileBeads(context.Background(), []string{"root-1"})
+	if err != nil {
+		t.Fatalf("ReconcileBeads: %v", err)
+	}
+	if d := report.Details[0]; d.Error != nil || d.Action != ActionPouredWisp {
+		t.Fatalf("detail = %+v, want action %q and no error", d, ActionPouredWisp)
+	}
+	meta, _ := store.GetMetadata("root-1")
+	if meta[FieldState] != StateActive || meta[FieldActiveWisp] != "wisp-live" {
+		t.Errorf("state = %q, active_wisp = %q, want %q and wisp-live", meta[FieldState], meta[FieldActiveWisp], StateActive)
+	}
+	if len(emitter.events) != 0 {
+		t.Errorf("events = %+v, want none: the loop did not hold", emitter.events)
 	}
 }
 

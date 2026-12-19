@@ -3,6 +3,7 @@ package convergence
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -341,5 +342,150 @@ func TestHandleWispClosed_TriggerGatesIteration(t *testing.T) {
 	}
 	if payload.Action != string(ActionWaitingTrigger) {
 		t.Errorf("event action = %q, want %q", payload.Action, ActionWaitingTrigger)
+	}
+}
+
+// TestHandleTrigger_PourFailureHoldsInWaitingManual pins the trigger path's
+// sling-failure hold. The idempotency lookup never adopts a molecule_failed
+// root, so after a pour fails partway there is nothing under the key to
+// adopt; a loop left in waiting_trigger would pour again, and leave another
+// failed root behind, on every tick its trigger passes. The loop holds in
+// waiting_manual (sling_failure) instead, as the wisp-close path does, and
+// waits for the operator. The iteration before the failed pour was already
+// recorded when the loop entered waiting_trigger, so the hold emits only the
+// waiting_manual event and leaves the last_processed_wisp marker as it was.
+// The held state records only the reason, so HandleTrigger returns the pour's
+// cause in a *SlingFailureError for the controller to log.
+func TestHandleTrigger_PourFailureHoldsInWaitingManual(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		extraMeta     map[string]string
+		closedWisp    string // closed iteration-1 wisp, when the loop has one
+		lookupErr     bool   // the post-failure idempotency lookup fails too
+		wantIteration int
+	}{
+		{name: "entry-gated first iteration", wantIteration: 0},
+		{
+			name: "iteration gate after iteration 1",
+			extraMeta: map[string]string{
+				FieldIteration:         "1",
+				FieldLastProcessedWisp: "wisp-iter-1",
+			},
+			closedWisp:    "wisp-iter-1",
+			wantIteration: 1,
+		},
+		{name: "idempotency lookup fails too", lookupErr: true, wantIteration: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, store, emitter := setupTriggerHandler(t, writeTriggerScript(t, 0), tc.extraMeta)
+			if tc.closedWisp != "" {
+				store.addBead(tc.closedWisp, "closed", "root-1", IdempotencyKey("root-1", 1), nil)
+			}
+			pours := 0
+			pourErr := errors.New(`step "work": metadata gc.routed_to contains unresolved variable(s) {{rig}}`)
+			store.PourWispFunc = func(_, _, _ string, _ map[string]string, _ string) (string, error) {
+				pours++
+				return "", pourErr
+			}
+			lookupErr := errors.New("listing children: connection reset")
+			if tc.lookupErr {
+				store.FindByIdempotencyKeyFunc = func(string) (string, bool, error) {
+					return "", false, lookupErr
+				}
+			}
+
+			result, err := handler.HandleTrigger(context.Background(), "root-1")
+			var hold *SlingFailureError
+			if !errors.As(err, &hold) {
+				t.Fatalf("HandleTrigger error = %v, want a *SlingFailureError carrying the pour's cause", err)
+			}
+			if hold.Iteration != tc.wantIteration+1 || !errors.Is(err, pourErr) {
+				t.Errorf("SlingFailureError = %+v, want iteration %d wrapping %q", hold, tc.wantIteration+1, pourErr)
+			}
+			if tc.lookupErr && !errors.Is(err, lookupErr) {
+				t.Errorf("error = %v, want it to carry the failed lookup %q too", err, lookupErr)
+			}
+			if result.Action != ActionWaitingManual || result.WaitingReason != WaitSlingFailure {
+				t.Fatalf("result = %+v, want action %q with reason %q", result, ActionWaitingManual, WaitSlingFailure)
+			}
+			if result.Iteration != tc.wantIteration {
+				t.Errorf("Iteration = %d, want %d (the last iteration the loop completed)", result.Iteration, tc.wantIteration)
+			}
+
+			meta, _ := store.GetMetadata("root-1")
+			if meta[FieldState] != StateWaitingManual {
+				t.Errorf("state = %q, want %q", meta[FieldState], StateWaitingManual)
+			}
+			if meta[FieldWaitingReason] != WaitSlingFailure {
+				t.Errorf("waiting_reason = %q, want %q", meta[FieldWaitingReason], WaitSlingFailure)
+			}
+			if meta[FieldActiveWisp] != "" {
+				t.Errorf("active_wisp = %q, want empty (nothing was poured)", meta[FieldActiveWisp])
+			}
+			if meta[FieldLastProcessedWisp] != tc.closedWisp {
+				t.Errorf("last_processed_wisp = %q, want %q (the hold processes no wisp)", meta[FieldLastProcessedWisp], tc.closedWisp)
+			}
+			if meta[FieldIteration] != EncodeInt(tc.wantIteration) {
+				t.Errorf("iteration = %q, want %q (the completed count)", meta[FieldIteration], EncodeInt(tc.wantIteration))
+			}
+
+			if len(emitter.events) != 1 {
+				t.Fatalf("events = %+v, want exactly one %s event", emitter.events, EventWaitingManual)
+			}
+			ev := emitter.events[0]
+			if ev.Type != EventWaitingManual {
+				t.Fatalf("event type = %q, want %q (the completed iteration was recorded when the loop entered waiting_trigger)", ev.Type, EventWaitingManual)
+			}
+			if want := EventIDWaitingManual("root-1", tc.wantIteration); ev.EventID != want {
+				t.Errorf("event_id = %q, want %q", ev.EventID, want)
+			}
+			var payload WaitingManualPayload
+			if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+				t.Fatalf("unmarshal waiting_manual payload: %v", err)
+			}
+			if payload.Reason != WaitSlingFailure || payload.Iteration != tc.wantIteration || payload.WispID != tc.closedWisp {
+				t.Errorf("payload = %+v, want reason %q, iteration %d, wisp_id %q", payload, WaitSlingFailure, tc.wantIteration, tc.closedWisp)
+			}
+			if payload.GateMode != GateModeCondition {
+				t.Errorf("payload gate_mode = %q, want %q", payload.GateMode, GateModeCondition)
+			}
+
+			again, err := handler.HandleTrigger(context.Background(), "root-1")
+			if err != nil {
+				t.Fatalf("second HandleTrigger: %v", err)
+			}
+			if again.Action != ActionSkipped {
+				t.Errorf("second HandleTrigger action = %q, want %q", again.Action, ActionSkipped)
+			}
+			if pours != 1 {
+				t.Errorf("pours = %d, want 1: a loop whose pour failed must not pour again until the operator retries", pours)
+			}
+		})
+	}
+}
+
+// TestHandleTrigger_PourErrorAdoptsLiveWispUnderKey keeps the crash-safe half
+// of the pour fallback: when the pour reports an error but a live wisp for the
+// key exists, the loop adopts it and goes active instead of holding.
+func TestHandleTrigger_PourErrorAdoptsLiveWispUnderKey(t *testing.T) {
+	handler, store, _ := setupTriggerHandler(t, writeTriggerScript(t, 0), nil)
+	store.PourWispFunc = func(parentID, _, idempotencyKey string, _ map[string]string, _ string) (string, error) {
+		store.addBead("wisp-live", "open", parentID, idempotencyKey, nil)
+		return "", fmt.Errorf("reading back created wisp: connection reset")
+	}
+
+	result, err := handler.HandleTrigger(context.Background(), "root-1")
+	if err != nil {
+		t.Fatalf("HandleTrigger: %v", err)
+	}
+	if result.Action != ActionIterate || result.NextWispID != "wisp-live" {
+		t.Fatalf("result = %+v, want action %q adopting wisp-live", result, ActionIterate)
+	}
+	meta, _ := store.GetMetadata("root-1")
+	if meta[FieldState] != StateActive || meta[FieldActiveWisp] != "wisp-live" {
+		t.Errorf("state = %q, active_wisp = %q, want %q and wisp-live", meta[FieldState], meta[FieldActiveWisp], StateActive)
+	}
+	if meta[FieldWaitingReason] != "" {
+		t.Errorf("waiting_reason = %q, want empty", meta[FieldWaitingReason])
 	}
 }
