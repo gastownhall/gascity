@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"os"
 	"os/exec"
@@ -448,11 +449,7 @@ func (s *Server) buildSessionResume(info session.Info) (string, runtime.Config, 
 		return "", runtime.Config{}, err
 	}
 	resolvedInfo := info
-	if command, err := s.resolvedSessionRuntimeCommand(resolved, transport, info.Command, metadata); err == nil {
-		resolvedInfo.Command = command
-	} else {
-		resolvedInfo.Command = fallbackSessionRuntimeCommand(resolved, transport, info.Command, info.Provider)
-	}
+	resolvedInfo.Command = s.sessionRuntimeCommandOrFallback(info, resolved, transport, metadata)
 	resumeCommand := resolved.ResumeCommand
 	if overrides, err := session.ParseTemplateOverrides(metadata); err == nil {
 		if command, err := config.BuildProviderResumeCommand(resolved, overrides); err == nil && strings.TrimSpace(command) != "" {
@@ -508,6 +505,19 @@ func configuredSessionRuntimeCommand(resolved *config.ResolvedProvider, transpor
 func fallbackSessionRuntimeCommand(resolved *config.ResolvedProvider, transport, storedCommand, fallbackProvider string) string {
 	resolvedCommand := configuredSessionRuntimeCommand(resolved, transport)
 	return firstNonEmptyString(storedCommand, resolvedCommand, fallbackProvider, resolved.Name)
+}
+
+// sessionRuntimeCommandOrFallback resolves the launch command for info from the
+// resolved provider, transport, and session metadata. When resolution fails, it
+// logs a warning naming the session and the error, then returns the fallback
+// command chosen by fallbackSessionRuntimeCommand.
+func (s *Server) sessionRuntimeCommandOrFallback(info session.Info, resolved *config.ResolvedProvider, transport string, metadata map[string]string) string {
+	command, err := s.resolvedSessionRuntimeCommand(resolved, transport, info.Command, metadata)
+	if err == nil {
+		return command
+	}
+	log.Printf("api: session %s: WARNING: unhonored template option pin (%v); using fallback launch command", info.ID, err)
+	return fallbackSessionRuntimeCommand(resolved, transport, info.Command, info.Provider)
 }
 
 func shouldPreserveStoredRuntimeCommand(storedCommand, resolvedCommand string) bool {
@@ -573,10 +583,7 @@ func (s *Server) resolveWorkerSessionRuntimeWithMetadata(info session.Info, _ st
 	if err != nil {
 		return nil, err
 	}
-	command, err := s.resolvedSessionRuntimeCommand(resolved, transport, info.Command, metadata)
-	if err != nil {
-		command = fallbackSessionRuntimeCommand(resolved, transport, info.Command, info.Provider)
-	}
+	command := s.sessionRuntimeCommandOrFallback(info, resolved, transport, metadata)
 	resumeCommand := firstNonEmptyString(resolved.ResumeCommand, info.ResumeCommand)
 	if overrides, err := session.ParseTemplateOverrides(metadata); err == nil {
 		if command, err := config.BuildProviderResumeCommand(resolved, overrides); err == nil && strings.TrimSpace(command) != "" {
