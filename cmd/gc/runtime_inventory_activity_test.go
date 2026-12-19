@@ -215,27 +215,49 @@ func (l *contentLeaf) SnapshotIdle(name string) (bool, error) {
 	return idle, l.err[name]
 }
 
-// Kills a content read that lies or overreaches (C7a-1, ga-07mi8): the lane
-// reads only the wanted, enriched names on a leaf that can snapshot them;
-// idle, busy, indeterminate and an error read as such, a panicking read is
-// an error, and a read past the bound stays unread.
+// Kills a content read that lies or overreaches (C7a-1, ga-07mi8;
+// ga-3795tj): the lane reads only the wanted, enriched names on a leaf that
+// can snapshot them, and the turn of those wanted by protocol on a leaf
+// with no pane; idle, busy, indeterminate and an error read as such, a turn
+// in progress as busy and none as indeterminate, a panicking read is an
+// error, and a read past the bound stays unread.
 func TestReadContents(t *testing.T) {
 	leaf := &contentLeaf{Fake: runtime.NewFake(), idle: map[string]bool{"idle": true, "busy": false}, err: map[string]error{"unsure": runtime.ErrIdleIndeterminate, "gone": errors.New("no pane")}, block: map[string]bool{"slow": true}, done: make(chan struct{})}
 	t.Cleanup(func() { close(leaf.done) })
-	names := []string{"idle", "busy", "unsure", "gone", "boom", "unwanted", "plain"}
+	turnFake := runtime.NewFake()
+	turnFake.TurnScripts = map[string][]string{"turning": {"turn-1"}, "between": {""}}
+	turnFake.TurnReadErrors = map[string][]error{"lost": {runtime.ErrRuntimeUnavailable}}
+	protocol := runtime.NewFakeProfile(runtime.ProfileT3Bridge, runtime.FullFake{Fake: turnFake})
+	paneAndTurns := runtime.NewFake() // a leaf with a pane that also reports its turn
+	if err := paneAndTurns.Start(context.Background(), "both", runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	paneAndTurns.TurnScripts = map[string][]string{"both": {"turn-1"}}
+	names := []string{"idle", "busy", "unsure", "gone", "boom", "unwanted", "plain", "turning", "between", "lost", "unasked", "both"}
 	attrs, hosts := map[string]InventoryAttrs{}, map[string]runtime.Provider{}
 	for _, n := range names {
 		attrs[n], hosts[n] = InventoryAttrs{}, leaf
 	}
 	hosts["plain"] = runtime.NewFake() // no snapshot
-	want := map[string]bool{"idle": true, "busy": true, "unsure": true, "gone": true, "boom": true, "plain": true, "unlisted": true}
-	if n := readContents(context.Background(), attrs, hosts, want, 2); n != 5 {
-		t.Errorf("reads %d, want the five wanted, enriched snapshot names", n)
+	for _, n := range []string{"turning", "between", "lost", "unasked"} {
+		hosts[n] = protocol
 	}
-	for n, st := range map[string]contentState{"idle": contentIdle, "busy": contentBusy, "unsure": contentIndeterminate, "gone": contentError, "boom": contentError, "unwanted": contentUnread, "plain": contentUnread} {
+	hosts["both"] = runtime.NewFakeProfile(runtime.ProfileACP, runtime.FullFake{Fake: paneAndTurns})
+	want := map[string]bool{"idle": true, "busy": true, "unsure": true, "gone": true, "boom": true, "plain": true, "unlisted": true, "turning": true, "between": true, "lost": true, "unasked": true, "both": true}
+	turns := map[string]bool{"turning": true, "between": true, "lost": true, "plain": true, "both": true}
+	if n := readContents(context.Background(), attrs, hosts, want, turns, 2); n != 9 {
+		t.Errorf("reads %d, want the six wanted, enriched snapshot names and the three turns", n)
+	}
+	for n, st := range map[string]contentState{
+		"idle": contentIdle, "busy": contentBusy, "unsure": contentIndeterminate, "gone": contentError, "boom": contentError, "unwanted": contentUnread, "plain": contentUnread,
+		"turning": contentBusy, "between": contentIndeterminate, "lost": contentError, "unasked": contentUnread, "both": contentIdle,
+	} {
 		if attrs[n].Content != st {
 			t.Errorf("%s: content %d, want %d", n, attrs[n].Content, st)
 		}
+	}
+	if got := paneAndTurns.CountCalls("ObserveTurn", "both"); got != 0 {
+		t.Errorf("a leaf with a pane read by protocol %d times; want its snapshot alone", got)
 	}
 	if _, ok := attrs["unlisted"]; ok {
 		t.Fatal("an unlisted name was read into the attrs")
@@ -247,7 +269,7 @@ func TestReadContents(t *testing.T) {
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		readContents(ctx, slow, map[string]runtime.Provider{"slow": leaf}, map[string]bool{"slow": true}, 1)
+		readContents(ctx, slow, map[string]runtime.Provider{"slow": leaf}, map[string]bool{"slow": true}, nil, 1)
 	}()
 	select { // the read respects its context: it returns at the bound, the hung snapshot abandoned
 	case <-returned:
@@ -305,6 +327,10 @@ func TestObservationCarriesContent(t *testing.T) {
 	c.WantContent(map[string]bool{"s": true})
 	if !c.contentWanted()["s"] {
 		t.Fatal("WantContent not kept")
+	}
+	c.WantTurns(map[string]bool{"t": true})
+	if !c.turnsWanted()["t"] || c.contentWanted()["t"] {
+		t.Fatal("WantTurns not kept apart from WantContent")
 	}
 	snap := c.publish(censusNow, map[string]InventoryAttrs{"s": {Content: contentIdle}}, completeBackend("tmux", "s"))
 	if obs, _ := snap.Observation("s", censusNow, observeMaxAge); obs.Content != contentIdle {

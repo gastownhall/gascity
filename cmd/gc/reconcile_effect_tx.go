@@ -288,6 +288,9 @@ type needs struct {
 	// non-interactive idle begin, the idle-timeout stop), recorded under the
 	// program-status shadow switch beside the record (proved_idle).
 	IdleShadow bool
+	// FreshBoundary reads the fresh cycle's turn boundary on the routed leaf
+	// (readFreshCycleBoundary) into txFence.FreshBoundary.
+	FreshBoundary bool
 }
 
 func (s effectSpec) needsOf(w *World, it intent) needs {
@@ -478,6 +481,9 @@ type txFence struct {
 	// (needs.IdleShadow), begun before the legs are read; nil, recording
 	// nothing, unless the routed leaf is shadowing.
 	IdleShadow *runtime.ShadowIdleSample
+	// FreshBoundary is the fresh cycle's boundary read (needs.FreshBoundary);
+	// nil when not asked for.
+	FreshBoundary *freshBoundaryReading
 }
 
 // workHeld reports L5 holding: work read on the seat, or a read that failed
@@ -568,6 +574,9 @@ type effectFacts struct {
 	// which the planner remembers so neither A12 nor the start's recycle
 	// classifies a pair twice (v5 S5, X10).
 	Classified *classifiedRuntime
+	// FreshCycleForced is a forced fresh cycle the stop verb performed,
+	// which the planner logs and traces (ga-3795tj).
+	FreshCycleForced *freshCycleForcedStop
 }
 
 // classifiedRuntime is a row's dead runtime, by its runtime token, and the
@@ -593,7 +602,7 @@ type notedRuntime struct {
 }
 
 func (f effectFacts) empty() bool {
-	return len(f.Events) == 0 && f.Transition == nil && f.Work == nil && f.Noted == nil && f.Quarantined == "" && f.AliasOwed == nil && f.Stopped == nil && f.Classified == nil && f.IdleKilled == ""
+	return len(f.Events) == 0 && f.Transition == nil && f.Work == nil && f.Noted == nil && f.Quarantined == "" && f.AliasOwed == nil && f.Stopped == nil && f.Classified == nil && f.IdleKilled == "" && f.FreshCycleForced == nil
 }
 
 func (f *effectFacts) merge(g effectFacts) {
@@ -606,6 +615,7 @@ func (f *effectFacts) merge(g effectFacts) {
 	f.Stopped = cmp.Or(g.Stopped, f.Stopped)
 	f.Classified = cmp.Or(g.Classified, f.Classified)
 	f.IdleKilled = cmp.Or(g.IdleKilled, f.IdleKilled)
+	f.FreshCycleForced = cmp.Or(g.FreshCycleForced, f.FreshCycleForced)
 }
 
 // Transaction causes. A refusal backs the row off (P4).
@@ -1007,7 +1017,7 @@ func (t *tx) read(ctx context.Context, sec section) (settlement, bool) {
 			t.fresh = notedRuntime{}
 		}
 	}
-	if t.needs.Legs != 0 || t.needs.Idle {
+	if t.needs.Legs != 0 || t.needs.Idle || t.needs.FreshBoundary {
 		if cause := t.readFence(ctx); cause != "" {
 			return refused(cause), false
 		}

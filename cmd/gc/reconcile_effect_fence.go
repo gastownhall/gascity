@@ -35,7 +35,7 @@ func (t *tx) readFence(ctx context.Context) string {
 	if t.view.RT != nil {
 		leaf = t.view.RT.leaf // the leaf the runtime read used
 	}
-	if leaf == nil && (t.needs.Legs&(legAttach|legPending) != 0 || t.needs.Idle || t.needs.Activity || t.needs.Content) { // L5 alone needs no route
+	if leaf == nil && (t.needs.Legs&(legAttach|legPending) != 0 || t.needs.Idle || t.needs.Activity || t.needs.Content || t.needs.FreshBoundary) { // L5 alone needs no route
 		var known bool
 		if leaf, _, known = runtime.ResolveBackend(t.p.Runtime, t.name); t.p.Runtime == nil || !known || leaf == nil {
 			return causeRouteUnknown
@@ -95,6 +95,10 @@ func readLegs(ctx context.Context, leaf runtime.Provider, name string, n needs, 
 		if snap, ok := leaf.(runtime.IdleSnapshotProvider); ok {
 			f.Content = boundedContent(ctx, snap, name)
 		}
+	}
+	if n.FreshBoundary {
+		b := readFreshCycleBoundary(ctx, leaf, name)
+		f.FreshBoundary = &b
 	}
 	return f
 }

@@ -4121,8 +4121,11 @@ type Agent struct {
 	// work.
 	ScaleCheckAuthoritative bool `toml:"scale_check_authoritative,omitempty"`
 	// DrainTimeout is the maximum time to wait for a session to finish its
-	// current work before force-killing it during scale-down. Duration string
-	// (e.g., "5m", "30m", "1h"). Defaults to "5m".
+	// current work before force-killing it during scale-down. It also bounds
+	// how long a wake_mode = "fresh" session's restart onto a reassigned bead
+	// waits for the session's turn to end: past it, the controller restarts
+	// the session even mid-turn. Duration string (e.g., "5m", "30m", "1h").
+	// Defaults to "5m".
 	DrainTimeout string `toml:"drain_timeout,omitempty" jsonschema:"default=5m"`
 	// OnBoot is a shell command template run once at controller startup for
 	// this agent. If it contains Go template placeholders, gc expands them

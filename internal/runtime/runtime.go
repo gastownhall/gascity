@@ -1188,9 +1188,14 @@ type BackgroundWorkStopper interface {
 // Claude Code turn left running in the background, or a Codex turn's background
 // terminals. Such an agent is idle for input, so WaitForIdle succeeds, but
 // stopping its session kills that work. The idle sleep asks it after a
-// successful idle proof and does not drain while it reports work.
-// HasBackgroundWork returns [ErrInteractionUnsupported] for sessions whose
-// provider it cannot read this from.
+// successful idle proof and does not drain while it reports work; a fresh
+// cycle's turn boundary read takes it beside the pane's idle snapshot and holds
+// the cycle while it reports work. It only reads: no keys reach the session.
+//
+// HasBackgroundWork returns an error wrapping [ErrIdleIndeterminate] when the
+// screen does not show where the provider reports such work, and
+// [ErrInteractionUnsupported] for sessions whose provider it cannot read this
+// from.
 type BackgroundWorkObserver interface {
 	HasBackgroundWork(name string) (bool, error)
 }

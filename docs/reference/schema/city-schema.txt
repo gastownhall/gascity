@@ -226,7 +226,7 @@
         },
         "drain_timeout": {
           "type": "string",
-          "description": "DrainTimeout is the maximum time to wait for a session to finish its\ncurrent work before force-killing it during scale-down. Duration string\n(e.g., \"5m\", \"30m\", \"1h\"). Defaults to \"5m\".",
+          "description": "DrainTimeout is the maximum time to wait for a session to finish its\ncurrent work before force-killing it during scale-down. It also bounds\nhow long a wake_mode = \"fresh\" session's restart onto a reassigned bead\nwaits for the session's turn to end: past it, the controller restarts\nthe session even mid-turn. Duration string (e.g., \"5m\", \"30m\", \"1h\").\nDefaults to \"5m\".",
           "default": "5m"
         },
         "on_boot": {

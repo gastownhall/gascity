@@ -107,6 +107,9 @@ type World struct {
 	// the defer streaks (SESS-575), the content clock's fires (ga-07mi8),
 	// and the rows' lifecycle settings.
 	Idle *idlePass
+	// FreshCycle is each row's held fresh cycle, from planner memory
+	// (freshCycleMemory), which its arm forces past the row's bound.
+	FreshCycle map[rowKey]freshCycleEpisode
 
 	CitySuspended     bool
 	SuspendedRigPaths map[string]bool
