@@ -705,7 +705,15 @@ func verifyExternalDoltEndpoint(state contract.ConfigState, databaseScopeRoot, a
 		return err
 	}
 
+	// The account the endpoint is verified as is the one gc will connect as: an
+	// explicit one (--user, or the dolt.user already recorded), else the one
+	// GC_DOLT_USER names, which doltauth gives every other gc connection, else
+	// root. The password source stays canonical-only, see
+	// canonicalValidationPassword.
 	user := strings.TrimSpace(state.DoltUser)
+	if user == "" {
+		user = strings.TrimSpace(os.Getenv("GC_DOLT_USER"))
+	}
 	if user == "" {
 		user = "root"
 	}

@@ -45,6 +45,10 @@ type providerScopeEndpoint struct {
 	Host     string `json:"host,omitempty"`
 	Port     string `json:"port,omitempty"`
 	Database string `json:"database,omitempty"`
+	// User is the Dolt account the init was given for this upstream. It rides
+	// with a complete endpoint and is optional: an older journal has none, and
+	// an older reader ignores it.
+	User string `json:"user,omitempty"`
 }
 
 type providerScopeOwnershipEntry struct {
@@ -107,8 +111,10 @@ func normalizeProviderScopeEndpoint(endpoint providerScopeEndpoint) providerScop
 	endpoint.Host = strings.TrimSpace(endpoint.Host)
 	endpoint.Port = strings.TrimSpace(endpoint.Port)
 	endpoint.Database = strings.TrimSpace(endpoint.Database)
+	endpoint.User = strings.TrimSpace(endpoint.User)
 	if endpoint.Host == "" || endpoint.Port == "" {
-		endpoint.Host, endpoint.Port = "", ""
+		// An account belongs to the upstream it was given for.
+		endpoint.Host, endpoint.Port, endpoint.User = "", "", ""
 	}
 	return endpoint
 }

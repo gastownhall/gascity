@@ -22,6 +22,7 @@ import (
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
+	"github.com/gastownhall/gascity/internal/doltauth"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/pidutil"
 )
@@ -1473,18 +1474,19 @@ func runProviderOwnedScopeLifecycleOpGuarded(parent context.Context, cityPath, s
 		env = removeEnvKey(env, key)
 	}
 	if entry.State == providerScopeInitializing {
-		env = overlayEnvEntries(env, map[string]string{
+		env = overlayProviderOpEnv(env, map[string]string{
 			"GC_BEADS_TRANSPORT": entry.Intent.Transport,
 			"GC_BEADS_TARGET":    entry.Intent.Target,
 		})
 		if entry.Intent.Transport == "proxied" {
-			env = overlayEnvEntries(env, map[string]string{"BEADS_DOLT_PROXIED_SERVER": "1"})
+			env = overlayProviderOpEnv(env, map[string]string{"BEADS_DOLT_PROXIED_SERVER": "1"})
 		}
 	}
-	env = overlayEnvEntries(env, map[string]string{
+	env = overlayProviderOpEnv(env, map[string]string{
 		"BEADS_DIR":               filepath.Join(scopeRoot, ".beads"),
 		"GC_BEADS_PROVIDER_OWNED": "1",
 	})
+	env = withResolvedDirectExternalDoltAuth(env, cityPath, scopeRoot)
 	return runProviderOwnedOpStrict(parent, timeout, strings.TrimPrefix(provider, "exec:"), env, op)
 }
 
@@ -1633,7 +1635,10 @@ func runProviderOwnedScopeInit(cityPath, dir, prefix, script string) (bool, erro
 		if err != nil {
 			return false, err
 		}
-		env = overlayEnvEntries(env, overrides)
+		env = overlayProviderOpEnv(env, overrides)
+		// A fresh rig is initialized against the city's upstream, as the
+		// city's account.
+		env = withResolvedDirectExternalDoltAuth(env, cityPath, cityPath)
 	}
 	if err := validatePendingProviderEndpoint(cityPath, dir, entry.Intent, env); err != nil {
 		return false, err
@@ -1646,9 +1651,9 @@ func runProviderOwnedScopeInit(cityPath, dir, prefix, script string) (bool, erro
 		overrides["GC_BEADS_TRANSPORT"] = entry.Intent.Transport
 		overrides["GC_BEADS_TARGET"] = entry.Intent.Target
 	}
-	env = overlayEnvEntries(env, overrides)
+	env = overlayProviderOpEnv(env, overrides)
 	if entry.State == providerScopeInitializing && entry.Intent.Transport == "proxied" {
-		env = overlayEnvEntries(env, map[string]string{"BEADS_DOLT_PROXIED_SERVER": "1"})
+		env = overlayProviderOpEnv(env, map[string]string{"BEADS_DOLT_PROXIED_SERVER": "1"})
 	}
 	args := []string{"init", dir, prefix}
 	database := ""
@@ -3802,6 +3807,75 @@ func providerLifecycleProcessEnvForScopeInitWithError(cityPath, scopeRoot, provi
 	return env, nil
 }
 
+// providerOpDoltAuthKeys are the Dolt credential keys gc resolves for a scope
+// and hands a provider op. They carry PASSWORD or CREDENTIAL, so
+// execenv.FilterInherited drops them from any env it filters.
+var providerOpDoltAuthKeys = []string{"GC_DOLT_PASSWORD", "BEADS_DOLT_PASSWORD", "BEADS_CREDENTIALS_FILE"}
+
+// overlayProviderOpEnv is overlayEnvEntries for the env of a provider op that
+// gc has just built. That env holds credentials gc itself resolved for the
+// scope, and overlayEnvEntries would filter them out again as if they were
+// inherited: bd reads the password only as BEADS_DOLT_PASSWORD, and a scope
+// that is not initialized yet has no .beads/.env to supply it. Only the Dolt
+// credential keys survive, and an override still replaces them; every other
+// sensitive key is filtered as before, and agent sessions are not affected.
+func overlayProviderOpEnv(environ []string, overrides map[string]string) []string {
+	current := runtimeEnvEntriesToMap(environ)
+	kept := make(map[string]string, len(providerOpDoltAuthKeys))
+	for _, key := range providerOpDoltAuthKeys {
+		if _, overridden := overrides[key]; overridden {
+			continue
+		}
+		if value := strings.TrimSpace(current[key]); value != "" {
+			kept[key] = value
+		}
+	}
+	out := overlayEnvEntries(environ, overrides)
+	for _, key := range providerOpDoltAuthKeys {
+		if value, ok := kept[key]; ok {
+			out = removeEnvKey(out, key)
+			out = append(out, key+"="+value)
+		}
+	}
+	return out
+}
+
+// withResolvedDirectExternalDoltAuth adds the Dolt account and credentials gc
+// resolves for a scope bound to a direct external server to a provider op's env:
+// the user bd recorded for it, and the password from GC_DOLT_PASSWORD, the
+// scope's .beads/.env, or the credentials files, in doltauth's order. The
+// supervisor's own env was filtered of the password, and bd reads it only as
+// BEADS_DOLT_PASSWORD.
+//
+// A scope that is not bound to a direct external server (a managed local Dolt,
+// a proxied scope, a scope whose binding does not resolve yet) is left exactly
+// as it was: there is no account to hand over, and the op surfaces its own
+// connection failure.
+func withResolvedDirectExternalDoltAuth(env []string, cityPath, scopeRoot string) []string {
+	target, err := contract.ResolveDoltConnectionTarget(fsys.OSFS{}, cityPath, scopeRoot)
+	if err != nil || !target.External || strings.EqualFold(strings.TrimSpace(target.DoltMode), "proxied-server") {
+		return env
+	}
+	port, _ := strconv.Atoi(strings.TrimSpace(target.Port))
+	auth := doltauth.Resolve(doltauth.AuthScopeRoot(cityPath, scopeRoot, target), strings.TrimSpace(target.User), strings.TrimSpace(target.Host), port)
+	overrides := map[string]string{}
+	if auth.User != "" {
+		overrides["GC_DOLT_USER"] = auth.User
+		overrides["BEADS_DOLT_SERVER_USER"] = auth.User
+	}
+	if auth.Password != "" {
+		overrides["GC_DOLT_PASSWORD"] = auth.Password
+		overrides["BEADS_DOLT_PASSWORD"] = auth.Password
+	}
+	if auth.CredentialsFileOverride != "" {
+		overrides["BEADS_CREDENTIALS_FILE"] = auth.CredentialsFileOverride
+	}
+	if len(overrides) == 0 {
+		return env
+	}
+	return overlayProviderOpEnv(env, overrides)
+}
+
 // withProxiedInitIdleTimeout adds the idle timeout gc resolved for scopeRoot
 // to the env of a provider `init` op; the script's proxied init arms refuse to
 // run without it rather than fall back to an idle policy nobody configured.
@@ -3815,7 +3889,7 @@ func withProxiedInitIdleTimeout(env []string, cityPath, scopeRoot, provider stri
 	if err != nil {
 		return nil, err
 	}
-	return overlayEnvEntries(env, map[string]string{config.ProxiedIdleTimeoutEnv: idle.BdFlagValue()}), nil
+	return overlayProviderOpEnv(env, map[string]string{config.ProxiedIdleTimeoutEnv: idle.BdFlagValue()}), nil
 }
 
 func providerLifecycleIndependentScopeInitEnv(cityPath, scopeRoot string, env []string) []string {
@@ -3873,6 +3947,9 @@ func providerLifecycleProcessEnvFromBase(cityPath, provider string, env []string
 		envMap["GC_BEADS_TARGET"] = entry.Intent.Target
 		if entry.Intent.Target == "external" {
 			applyPendingProviderExternalEndpoint(cityPath, entry.Intent, envMap)
+			if entry.Intent.Transport == "direct" {
+				applyPendingProviderDoltAuth(cityPath, envMap)
+			}
 		}
 		if entry.Intent.Transport == "proxied" {
 			applyProxiedDoltEnv(envMap)
@@ -4037,6 +4114,10 @@ func providerLifecycleProcessEnvFromBase(cityPath, provider string, env []string
 func applyPendingProviderExternalEndpoint(cityPath string, intent providerScopeIntent, env map[string]string) {
 	host, port := "", ""
 	socket := ""
+	// user is the Dolt account given for the upstream that host and port end up
+	// naming. It travels with the endpoint it was given for: a retry that
+	// corrects the upstream through the environment does not inherit it.
+	user := ""
 	// A selector registration is the active init process's one-shot binding.
 	// It predates any provider metadata, so it must outrank the legacy city
 	// config cache which can still contain a prior [dolt] endpoint.
@@ -4044,6 +4125,7 @@ func applyPendingProviderExternalEndpoint(cityPath string, intent providerScopeI
 		if opts, ok := value.(hostedDoltInitOptions); ok && strings.EqualFold(strings.TrimSpace(opts.Target), "external") {
 			host = strings.TrimSpace(opts.Host)
 			port = strings.TrimSpace(opts.Port)
+			user = strings.TrimSpace(opts.User)
 		}
 	}
 	if host == "" || port == "" {
@@ -4065,7 +4147,7 @@ func applyPendingProviderExternalEndpoint(cityPath string, intent providerScopeI
 		// input so an operator can still correct a wrong upstream, and above
 		// the legacy city cache because it names this scope specifically.
 		if journaled := pendingProviderScopeEndpoint(cityPath, cityPath); journaled.Host != "" && journaled.Port != "" {
-			host, port = journaled.Host, journaled.Port
+			host, port, user = journaled.Host, journaled.Port, journaled.User
 		}
 	}
 	if socket == "" && (host == "" || port == "") {
@@ -4122,6 +4204,28 @@ func applyPendingProviderExternalEndpoint(cityPath string, intent providerScopeI
 	env["GC_DOLT_PORT"] = port
 	env["BEADS_DOLT_SERVER_HOST"] = host
 	env["BEADS_DOLT_SERVER_PORT"] = port
+	// The account follows doltauth's order: an environment that already names
+	// one wins, and only then the account recorded for this upstream. With
+	// neither, nothing is written, so an ambient BEADS_DOLT_SERVER_USER stays.
+	if user != "" && strings.TrimSpace(env["GC_DOLT_USER"]) == "" {
+		env["GC_DOLT_USER"] = user
+		env["BEADS_DOLT_SERVER_USER"] = user
+	}
+}
+
+// applyPendingProviderDoltAuth gives a pending direct-external init the
+// credentials gc resolves for the scope. The process env reaching here has been
+// through the secret filter, so the password the operator exported (or the
+// credentials file holds) is gone, and bd reads it only as BEADS_DOLT_PASSWORD.
+// The resolution follows doltauth's order and takes the account
+// applyPendingProviderExternalEndpoint recorded as its fallback, so an
+// environment that names one still wins. Only these Dolt keys come back; no
+// other secret does.
+func applyPendingProviderDoltAuth(cityPath string, env map[string]string) {
+	applyResolvedDoltAuthEnv(env, cityPath, strings.TrimSpace(env["GC_DOLT_USER"]))
+	if pass := strings.TrimSpace(env["GC_DOLT_PASSWORD"]); pass != "" {
+		env["BEADS_DOLT_PASSWORD"] = pass
+	}
 }
 
 func runtimeEnvEntriesToMap(environ []string) map[string]string {
