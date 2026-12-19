@@ -379,6 +379,27 @@ func (s *session) signal(sig syscall.Signal) {
 	}
 }
 
+// freeze stops the adapter's whole process group, the way a runner starved of
+// CPU stops it: bytes written meanwhile queue in the pipe, signals queue as
+// pending, and nothing the adapter does is observable until thaw. Starvation
+// is the one condition under which a test's wall-clock assumptions ("by now
+// the adapter has read the line", "by now the turn has started") break, so a
+// test that claims to hold under load has to produce it on purpose.
+func (s *session) freeze() {
+	s.t.Helper()
+	if err := syscall.Kill(-s.cmd.Process.Pid, syscall.SIGSTOP); err != nil {
+		s.t.Fatalf("freeze adapter: %v\nadapter output so far:\n%s", err, s.output())
+	}
+}
+
+// thaw resumes an adapter stopped by freeze.
+func (s *session) thaw() {
+	s.t.Helper()
+	if err := syscall.Kill(-s.cmd.Process.Pid, syscall.SIGCONT); err != nil {
+		s.t.Fatalf("thaw adapter: %v\nadapter output so far:\n%s", err, s.output())
+	}
+}
+
 // adapterWaitBudget bounds every lifecycle wait in this suite. Generous on
 // purpose: it is a deadlock guard, not a timing assertion, and a loaded machine
 // must not turn a slow turn into a failure.
@@ -583,9 +604,14 @@ func TestIdleSeparatedPromptsStaySeparate(t *testing.T) {
 
 	h := newHarness(t, nil)
 	s := h.start()
+	s.waitForTurns(0)
+	// A loaded runner can hold the adapter off the CPU for longer than the
+	// idle gap this test relies on: freeze it across the gap to say so.
+	s.freeze()
 	s.send("first prompt")
 	time.Sleep(2500 * time.Millisecond)
 	s.send("second prompt")
+	s.thaw()
 	s.waitForTurns(2)
 	if _, code := s.closeAndWait(); code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
@@ -1375,9 +1401,14 @@ func TestInterruptMidTurnContinuesTheLoop(t *testing.T) {
 
 	h := newHarness(t, map[string]string{"STUB_SLEEP": "5", "STUB_SID": "sess_int"})
 	s := h.start()
+	s.waitForTurns(0)
+	// A loaded runner can delay the turn's start past the point this test
+	// assumes it is in flight: freeze the adapter across that point to say so.
+	s.freeze()
 	s.send("slow turn")
 	time.Sleep(3 * time.Second) // inside the stub's sleep
 	s.signal(syscall.SIGINT)
+	s.thaw()
 	time.Sleep(2 * time.Second)
 
 	if !s.alive() {
