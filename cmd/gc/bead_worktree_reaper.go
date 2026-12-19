@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/pathutil"
+	"github.com/gastownhall/gascity/internal/scaffold"
 	"github.com/gastownhall/gascity/internal/sling"
 	"github.com/gastownhall/gascity/internal/workdir"
 )
@@ -307,9 +308,11 @@ func reapClosedBeadWorktrees(
 			// it as a clean answer would fail open.
 			if reason == "" {
 				wg := git.New(worktreePath)
-				hasUncommitted := wg.HasUncommittedWork()
+				hasUncommitted, uncommittedErr := worktreeHasUnsalvagedWork(wg, worktreePath)
 				hasUnreachable, unreachableErr := wg.HasUnreachableCommitsResult()
 				switch {
+				case uncommittedErr != nil:
+					reason = fmt.Sprintf("git probe failed (failing closed): %v", uncommittedErr)
 				case unreachableErr != nil:
 					reason = fmt.Sprintf("git probe failed (failing closed): %v", unreachableErr)
 				case hasUncommitted || hasUnreachable:
@@ -476,6 +479,26 @@ func computeWorktreeAge(worktreePath string) (age time.Duration, ok bool) {
 		return 0, false
 	}
 	return time.Since(info.ModTime()), true
+}
+
+// worktreeHasUnsalvagedWork reports whether the worktree holds uncommitted
+// changes that are not gc's own injected scaffolding.
+//
+// A bare "git status --porcelain is non-empty" check cannot answer this: gc
+// writes provider-native MCP config, materialized skill symlinks, and a
+// ".gitignore" block into every worktree it creates, so the porcelain output
+// is never empty and the gate refuses forever (gas-wr8). Subtracting the
+// paths gc can prove it owns restores the signal the gate was written to
+// carry — real uncommitted work is about to be destroyed.
+//
+// A probe error returns true: an errored probe proves nothing, and treating
+// it as a clean answer would fail open.
+func worktreeHasUnsalvagedWork(wg *git.Git, worktreePath string) (bool, error) {
+	porcelain, err := wg.StatusPorcelainUntrimmed()
+	if err != nil {
+		return true, err
+	}
+	return scaffold.HasRealWork(worktreePath, porcelain, wg.ShowAtHead, gcWrittenGitignoreEntries()), nil
 }
 
 // scanBorrowVetoReferences issues one batched beads.Store.List query and
