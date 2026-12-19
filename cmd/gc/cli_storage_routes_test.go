@@ -8,10 +8,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/coordclass"
+	"github.com/gastownhall/gascity/internal/storebinding"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // resetCLIStorageRoutes gives a test the process-scoped funnel in its start
@@ -352,5 +357,97 @@ func TestCLIStorageRoutesOpenTheBindingOncePerProcess(t *testing.T) {
 	}
 	if *registries != 2 {
 		t.Errorf("the funnel constructed %d provider registr(ies) across a close, want 2", *registries)
+	}
+}
+
+// TestCloseCLIStorageRoutesLeavesAnInFlightResolutionItsOwnClose is the exit
+// path of a command that abandoned a read stalled inside the funnel's
+// resolution (gc convoy status past its bound). The close must not wait for a
+// resolution that may never return, and the routes that resolution opens when
+// it does return must still be closed, not leaked: its resolver closes them
+// before its caller gets them.
+func TestCloseCLIStorageRoutesLeavesAnInFlightResolutionItsOwnClose(t *testing.T) {
+	cityPath, _ := migratedOneShotCLICity(t)
+	captureCLIStorageStderr(t)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	unstall := sync.OnceFunc(func() { close(release) })
+	var gate sync.Once
+	prev := newStorageRegistryForPlan
+	newStorageRegistryForPlan = func() (*storebinding.ProviderRegistry, error) {
+		gate.Do(func() { close(entered); <-release })
+		return prev()
+	}
+	var inFlight *storageRoutes
+	resolved := make(chan struct{})
+	go func() {
+		defer close(resolved)
+		inFlight = cliStorageRoutes(cityPath)
+	}()
+	t.Cleanup(func() {
+		unstall()
+		<-resolved
+		newStorageRegistryForPlan = prev
+	})
+	select {
+	case <-entered:
+	case <-time.After(testutil.GoroutineRaceTimeout):
+		t.Fatal("the resolution never reached the binding open")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- closeCLIStorageRoutes() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("closing the one-shot routes: %v", err)
+		}
+	case <-time.After(testutil.GoroutineRaceTimeout):
+		t.Fatal("closeCLIStorageRoutes waited for a resolution still in flight; a command that abandoned a stalled read could not exit")
+	}
+
+	unstall()
+	<-resolved
+	sessions, relocated := inFlight.storeFor(coordclass.ClassSessions)
+	if !relocated {
+		t.Fatal("precondition: the converged city's resolution relocates sessions")
+	}
+	if _, err := sessions.Create(beads.Bead{Title: "riley", Type: "session"}); !errors.Is(err, beads.ErrStoreClosed) {
+		t.Errorf("a write through the routes the in-flight resolution opened = %v, want ErrStoreClosed: the close that detached them left them open", err)
+	}
+	if cliStorageRoutesResolved(cityPath) {
+		t.Error("the slot the close detached is back in the memo")
+	}
+	fresh, _ := cliStorageRoutes(cityPath).storeFor(coordclass.ClassSessions)
+	if _, err := fresh.Create(beads.Bead{Title: "riley", Type: "session"}); err != nil {
+		t.Fatalf("the resolution after the close does not serve a write: %v", err)
+	}
+}
+
+// TestAResolverThatFindsItsSlotDetachedResolvesNothing is the interleaving
+// where the resolver that created a slot enters its Once after a close has
+// detached the slot but before the close runs the Once itself. A resolution
+// there would make the close wait for it, and it may never return, so the
+// resolver marks the slot abandoned and its caller resolves on a fresh one.
+func TestAResolverThatFindsItsSlotDetachedResolvesNothing(t *testing.T) {
+	cityPath, _ := migratedOneShotCLICity(t)
+	captureCLIStorageStderr(t)
+
+	entry := cliStorageRoutesEntryFor(filepath.Clean(cityPath))
+	if entry.detach() {
+		t.Fatal("precondition: a slot no resolver has entered has no resolution in flight")
+	}
+	entry.resolve(cityPath)
+	if resolved := entry.routes != nil; !entry.abandoned || resolved {
+		t.Fatalf("a resolver that entered a detached slot left abandoned=%v resolved=%v, want an abandoned slot that resolved nothing", entry.abandoned, resolved)
+	}
+
+	sessions, relocated := cliStorageRoutes(cityPath).storeFor(coordclass.ClassSessions)
+	if !relocated {
+		t.Fatal("the caller that found the abandoned slot did not resolve the converged city's routes")
+	}
+	if _, err := sessions.Create(beads.Bead{Title: "riley", Type: "session"}); err != nil {
+		t.Fatalf("the routes resolved past the abandoned slot do not serve a write: %v", err)
 	}
 }
