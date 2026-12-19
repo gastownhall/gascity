@@ -3,7 +3,7 @@
 // listener and no authentication: whoever can start this process can already
 // reach the loopback supervisor API it reads. Logs go to stderr; stdout carries
 // only MCP messages.
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { createDeps, loadCoreConfig } from "./config.js";
 import { createMcpServer } from "./server.js";
 

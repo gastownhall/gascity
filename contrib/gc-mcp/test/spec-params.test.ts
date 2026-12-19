@@ -1,6 +1,5 @@
 import fs from "node:fs";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { describe, expect, it } from "vitest";
 import { SPEC_PARAMS } from "../src/read-catalog.js";
 import { deriveState } from "../src/session-tools.js";

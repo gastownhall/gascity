@@ -23,10 +23,11 @@
     "start": "node dist/main.js"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/server": "2.6.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
     "@types/node": "24.19.4",
     "openapi-typescript": "7.13.0",
     "prettier": "3.10.2",

@@ -1,5 +1,6 @@
 // Builds the MCP server: every tool registered with its schema and annotations.
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer } from "@modelcontextprotocol/server";
+import { z } from "zod";
 import { INSTRUCTIONS } from "./instructions.js";
 import { buildTools, type CallerCtx, type Deps } from "./tools.js";
 
@@ -28,7 +29,7 @@ export function createMcpServer(
       {
         title: t.title,
         description: t.description,
-        inputSchema: t.inputShape,
+        inputSchema: z.object(t.inputShape),
         annotations: t.annotations,
       },
       async (args: Record<string, unknown>) => {
