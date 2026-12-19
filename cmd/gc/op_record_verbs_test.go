@@ -613,6 +613,71 @@ func TestSessionResetOpRecordsARestartFresh(t *testing.T) {
 	validateJSONAgainstResultSchema(t, []string{"session", "reset"}, stdout.Bytes())
 }
 
+// TestSessionResetOpSucceedsWhenTheBreakerClearFails pins #5973 on the op
+// journal: the breaker clear is best-effort, so its failure warns and the op
+// closes on the reset's own outcome, not failed with the clear error, and no
+// failure envelope follows the reset result.
+func TestSessionResetOpSucceedsWhenTheBreakerClearFails(t *testing.T) {
+	h := newCLIOpHarness(t, map[string]string{"GC_OPS_LIFECYCLE": "auto"})
+	c := newCLIOpCity(t, h, nil)
+	ctl := startCLIOpController(t, c.dir)
+	ctl.failBreakerReset.Store(true)
+	var stdout, stderr bytes.Buffer
+	if code := cmdSessionReset([]string{killPokeSessionIdentity}, "", &stdout, &stderr, true); code != 0 {
+		t.Fatalf("reset = %d, want 0 (the breaker clear is best-effort); stderr=%s", code, stderr.String())
+	}
+	if got := ctl.breakerResets.Load(); got != 1 {
+		t.Fatalf("breaker resets = %d, want 1", got)
+	}
+	op := cliOpOnly(t, h.opStore)
+	cliOpWantOutcome(t, op, opjournal.ArmSucceeded, "", legacyop.ViaLegacy)
+	validateJSONAgainstResultSchema(t, []string{"session", "reset"}, stdout.Bytes())
+	if m := cliOpJSON(t, stdout.Bytes()); m["mode"] != "restart" || m["op_id"] != op.ID {
+		t.Fatalf("reset JSON %v, want a restart under op %s", m, op.ID)
+	}
+	if got := stderr.String(); !strings.Contains(got, "warning: clearing session circuit breaker") {
+		t.Fatalf("stderr = %q, want the breaker-clear warning", got)
+	}
+	if got := stderr.String(); strings.Contains(got, "gc session reset: op ") {
+		t.Fatalf("stderr = %q, want no op failure line", got)
+	}
+	if got := c.row(t).Metadata["restart_requested"]; got != "true" {
+		t.Fatalf("restart_requested = %q, want true", got)
+	}
+}
+
+// TestSessionResetOpRollbackSucceedsWhenTheBreakerClearFails: a failed breaker
+// clear does not stop the rescue of a stuck pending create either; the op
+// closes via the rollback.
+func TestSessionResetOpRollbackSucceedsWhenTheBreakerClearFails(t *testing.T) {
+	h := newCLIOpHarness(t, map[string]string{"GC_OPS_LIFECYCLE": "auto"})
+	now := time.Now().UTC()
+	c := newCLIOpCity(t, h, map[string]string{
+		"state":                     "creating",
+		"generation":                "3",
+		"instance_token":            "tok-stuck",
+		"pending_create_claim":      "true",
+		"pending_create_started_at": now.Add(-2 * time.Hour).Format(time.RFC3339),
+		"last_woke_at":              now.Add(-time.Hour).Format(time.RFC3339),
+	})
+	if err := c.sp.Stop(c.name); err != nil {
+		t.Fatalf("stopping fake runtime: %v", err)
+	}
+	ctl := startCLIOpController(t, c.dir)
+	ctl.failBreakerReset.Store(true)
+	var stdout, stderr bytes.Buffer
+	if code := cmdSessionReset([]string{c.bead.ID}, "", &stdout, &stderr, true); code != 0 {
+		t.Fatalf("reset = %d, want 0 (the breaker clear is best-effort); stderr=%s", code, stderr.String())
+	}
+	cliOpWantOutcome(t, cliOpOnly(t, h.opStore), opjournal.ArmSucceeded, "", legacyop.ViaLegacyRollback)
+	if m := cliOpJSON(t, stdout.Bytes()); m["mode"] != "rollback" {
+		t.Fatalf("reset JSON %v, want a rollback", m)
+	}
+	if got := stderr.String(); !strings.Contains(got, "warning: clearing session circuit breaker") {
+		t.Fatalf("stderr = %q, want the breaker-clear warning", got)
+	}
+}
+
 // A reset that rolled back closes its op via the rollback. It released the
 // session's alias, so the run named by that alias says a same-key rerun
 // replays it only by the session's ID, and one by the ID replays the rollback.
