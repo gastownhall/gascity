@@ -3088,14 +3088,17 @@ func submitAndConfirm(sendSubmit func(attempt int) error, wake func(), busy func
 	// own polls confirm, while a busy or failed one leaves the pane needing
 	// an idle reading first.
 	watch := busyTransition{busy: busy}
-	baselineBusy, _ := watch.observe()
+	baselineBusy, baselineErr := busy()
+	if baselineErr == nil && !baselineBusy {
+		watch.seenIdle = true
+	}
 
 	var lastErr error
 	for send := 0; send < submitEnterMaxSends; send++ {
 		var resend bool
 		if send == 0 {
 			// An interrupting submit is never sent into a running turn.
-			resend = mayResend == nil || !baselineBusy
+			resend = mayResend == nil || (baselineErr == nil && !baselineBusy)
 		} else {
 			isBusy, confirmed := watch.observe()
 			if confirmed {
