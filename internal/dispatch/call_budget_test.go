@@ -491,12 +491,15 @@ var (
 		"workflow-finalize/workflow-pass@call-budget.workflow-finalize": {reads: 12, writes: 3},
 	}
 	controlCallBudgetsFail = map[string]callBudget{
-		"retry/hard-fail@setup":                                         {reads: 8, writes: 5},
-		"scope-check/scope-fail@setup":                                  {reads: 8, writes: 3},
-		"retry/hard-fail@report":                                        {reads: 2, writes: 1},
-		"retry/retry@cleanup-worktree":                                  {reads: 8, writes: 5},
-		"retry/pass@cleanup-worktree":                                   {reads: 3, writes: 1},
-		"workflow-finalize/workflow-fail@call-budget.workflow-finalize": {reads: 10, writes: 3},
+		"retry/hard-fail@setup":        {reads: 8, writes: 5},
+		"scope-check/scope-fail@setup": {reads: 8, writes: 3},
+		// +1 read: the DepList up that checks for downstream to skip (#5869).
+		"retry/hard-fail@report":       {reads: 3, writes: 1},
+		"retry/retry@cleanup-worktree": {reads: 8, writes: 5},
+		"retry/pass@cleanup-worktree":  {reads: 3, writes: 1},
+		// +1 read: the root members the finalize reads to wait out a
+		// hard-failed retry control that has not closed yet (#5869).
+		"workflow-finalize/workflow-fail@call-budget.workflow-finalize": {reads: 11, writes: 3},
 	}
 	controlCallBudgetsRetry = map[string]callBudget{
 		"retry/pass@setup":                                              {reads: 2, writes: 1},

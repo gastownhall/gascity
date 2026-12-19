@@ -944,6 +944,17 @@ The control bead keeps the original step ID (kind `retry`); attempts are
   `gc.outcome = pass` with `gc.final_disposition = soft_fail` so
   downstream work continues with degraded coverage.
 
+A retry outside any scope that ends `hard_fail` (a hard attempt or an
+exhausted budget) fails its workflow. Before the control closes, the
+orchestrator closes every not-yet-closed step downstream of it with
+`gc.outcome = skipped` and a `close_reason` naming the upstream hard
+failure, so no dependent runs on a failed step. Steps that do not depend
+on the retry keep running until the workflow settles: `workflow-finalize`
+waits only on sink steps (§2), so once those close it closes any step
+still open as skipped, even one an agent is still working on. Teardown
+work is never skipped. A retry inside a scope fails through its scope's
+`abort_scope` instead (§3.5).
+
 `retry` must not be combined with `check`, `loop`, `on_complete`, `gate`,
 `expand`, or `children`.
 
@@ -1104,7 +1115,10 @@ orchestrator aggregates the outcomes of its blockers into a single
 pass/fail, closes the workflow root with that outcome (root first, so a
 crash retries finalization), closes generated spec sidecars, and — on pass
 only — propagates closure across the `gc.source_bead_id` chain. Failures
-intentionally leave parent source beads open for investigation.
+intentionally leave parent source beads open for investigation. An
+unscoped retry that closed `hard_fail` (§3.2) fails the root even when it
+is not one of finalize's blockers, and finalize waits while such a retry
+has recorded its `hard_fail` but not yet closed.
 
 **Teardown is post-settlement.** Teardown work
 (`gc.scope_role = "teardown"`) is the one part of a workflow that outlives
