@@ -1583,9 +1583,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not tell a clean reload from a degraded one. The result now has an
   optional `warnings` array of strings, verbatim and in encounter order,
   omitted when there are none (`schemas/reload/result.schema.json`).
-  `schema_version` stays `"1"`, stderr stays empty in JSON mode, and the
-  failed, busy and timeout outcomes and `gc supervisor reload` are
-  unchanged. A consumer must ignore keys it does not know.
+  `schema_version` stays `"1"`, the controller's warnings no longer go to
+  stderr in JSON mode (stage-1 MCP skip notices may still print to stderr
+  after the document), and the failed, busy and timeout outcomes and
+  `gc supervisor reload` are unchanged. A consumer must ignore keys it does not know.
 
 - **Adopting or restarting with a bd store bound to a loopback Dolt server
   gc does not run works.** A store `bd init --server --external` bound to a
