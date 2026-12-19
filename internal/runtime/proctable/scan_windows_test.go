@@ -5,6 +5,7 @@ package proctable
 import (
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -274,5 +275,21 @@ func TestIsTableScanRootRejectsInfrastructureAndEnvelopedChildren(t *testing.T) 
 		if got := isTableScanRoot(table, table.byPID[tc.pid]); got != tc.want {
 			t.Errorf("isTableScanRoot(PID %d) = %v, want %v", tc.pid, got, tc.want)
 		}
+	}
+}
+
+// A test-spawned gc on Windows must refuse the unscoped orphan scan too: the
+// subprocess runtime calls ScanBySessionIDForExecutables directly, and
+// windowsScanGuard cannot see a spawned binary.
+func TestScanBySessionIDForExecutables_RefusesEmptyIDWhenTestSpawned(t *testing.T) {
+	restore := allowLiveWindowsScanForTesting()
+	defer restore()
+	t.Setenv(TestSpawnedEnv, "1")
+	_, err := ScanBySessionIDForExecutables("", nil)
+	if err == nil {
+		t.Fatal("ScanBySessionIDForExecutables(\"\", nil) allowed the live orphan scan in a test-spawned binary")
+	}
+	if !strings.Contains(err.Error(), TestSpawnedEnv) {
+		t.Fatalf("ScanBySessionIDForExecutables(\"\", nil) error = %v, want it to name %s", err, TestSpawnedEnv)
 	}
 }
