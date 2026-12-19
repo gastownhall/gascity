@@ -54,10 +54,33 @@ SMOKE_AGENT="${SMOKE_AGENT:-probe}"                    # probe | claude
 SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-300}"                  # seconds for the slung bead to close
 INJECT_FAILURE="${INJECT_FAILURE:-none}"               # none | smoke | before-report
 HARNESS_WORKAROUNDS_OFF="${HARNESS_WORKAROUNDS_OFF:-}" # comma-separated inventory ids
+HOST_OS="$(uname -s | tr 'A-Z' 'a-z')"
+case "$(uname -m)" in
+  x86_64|amd64) HOST_ARCH=amd64 ;;
+  arm64|aarch64) HOST_ARCH=arm64 ;;
+  *) HOST_ARCH="$(uname -m)" ;;
+esac
+# The pinned SHA-256s below belong to the default KIND_VERSION/KUBECTL_VERSION;
+# set KIND_SHA256/KUBECTL_SHA256 alongside a different version.
+case "$HOST_OS-$HOST_ARCH" in
+  linux-amd64)
+    kind_sum=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+    kubectl_sum=9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c ;;
+  linux-arm64)
+    kind_sum=20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2
+    kubectl_sum=da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f ;;
+  darwin-amd64)
+    kind_sum=5a99f26f57246dc9319dd294803313197a0f34d33c525b3ea8b655db5916ece0
+    kubectl_sum=82db1bc2b466e9f46ed36d609d8c10523a425664e6e648a666df252b9502fe9e ;;
+  darwin-arm64)
+    kind_sum=0c8c7dbe5e23594a198b786c4bc13dacc101fa6196b0cb0b23a1ca44e61f4b4f
+    kubectl_sum=7ac1234e7731e902e5ab2153e2ed29bbe7abddd7b0be5ffd94afb7df47da8f27 ;;
+  *) kind_sum=""; kubectl_sum="" ;;
+esac
 KIND_VERSION="${KIND_VERSION:-v0.33.0}"
-KIND_SHA256="${KIND_SHA256:-aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d}"   # kind-linux-amd64
+KIND_SHA256="${KIND_SHA256:-$kind_sum}"
 KUBECTL_VERSION="${KUBECTL_VERSION:-v1.37.3}"
-KUBECTL_SHA256="${KUBECTL_SHA256:-9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c}" # linux/amd64
+KUBECTL_SHA256="${KUBECTL_SHA256:-$kubectl_sum}"
 NODE_IMAGE="${NODE_IMAGE:-kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5}"
 SKIP_BUILD="${SKIP_BUILD:-0}"                          # 1 = images gc-agent-base etc. already built locally
 # The local registry the nodes pull from, pinned by the index digest of registry:2.
@@ -83,6 +106,7 @@ fi
 ENGINE="${ENGINE:-$KIND_EXPERIMENTAL_PROVIDER}"         # podman | docker, for builds/push
 
 BIN="$HARNESS_STATE/bin"; LOGS="$HARNESS_STATE/logs"; RUN="$HARNESS_STATE/run"
+HOST_TOOLS="$HARNESS_STATE/host-tools"                  # macOS only: links to tmux, flock, lsof
 CREATED="$HARNESS_STATE/created.list"                   # what down may remove
 export KUBECONFIG="$RUN/kubeconfig"
 export PATH="$BIN:$PATH"
@@ -101,19 +125,40 @@ OWNED=0
 log()  { printf '%s [harness] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die()  { log "FAIL: $*"; exit 1; }
 
+# The harness runs on Linux (GNU userland) and macOS (BSD userland).
+owner_and_mode() { stat -c '%u %a' "$1" 2>/dev/null || stat -f '%u %Lp' "$1"; }
+# GNU and uutils coreutils sha256sum check with --status; macOS's has no --status.
+coreutils_sha256sum() { case "$(sha256sum --version 2>/dev/null)" in *coreutils*) return 0 ;; esac; return 1; }
+# Bracket ranges follow the locale's collation in bash 3.2, so the hex digits
+# are listed; uppercase digests are accepted, as sha256sum -c accepts them.
+sha256_matches() { # file sum
+  local sum h
+  sum=$(printf '%s' "$2" | LC_ALL=C tr ABCDEF abcdef)
+  case "$sum" in ''|*[!0123456789abcdef]*) return 1 ;; esac
+  [ "${#sum}" = 64 ] || return 1
+  if coreutils_sha256sum; then echo "$sum  $1" | sha256sum -c --status
+  else h=$(shasum -a 256 "$1") || return 1; [ "${h%% *}" = "$sum" ]; fi
+}
+sha256_record() {
+  if coreutils_sha256sum; then sha256sum "$1"; else shasum -a 256 "$1"; fi
+}
+sed_inplace() { sed -i.bak "$1" "$2" && rm -f "$2.bak"; }
+
 # secure_state makes sure the state dir holds this user's tools, kubeconfig and
 # credentials and nobody else's: it is created private (0700), and an existing
 # one is refused when it is a symlink, owned by someone else, or writable by
 # group or other.
 secure_state() {
-  local d="$HARNESS_STATE" mode
+  local d="$HARNESS_STATE" owner mode
   [ ! -L "$d" ] || die "state dir $d is a symlink; refusing to put a kubeconfig behind it"
   if [ ! -e "$d" ]; then
     mkdir -p "$(dirname "$d")" && mkdir -m 0700 "$d" || die "cannot create state dir $d"
   fi
   [ -d "$d" ] || die "state dir $d is not a directory"
-  [ "$(stat -c %u "$d")" = "$(id -u)" ] || die "state dir $d is owned by another user"
-  mode=$(stat -c %a "$d")
+  read -r owner mode < <(owner_and_mode "$d") || die "cannot stat state dir $d"
+  case "$owner" in ''|*[!0123456789]*) die "cannot stat state dir $d" ;; esac
+  case "$mode" in ''|*[!01234567]*) die "cannot stat state dir $d" ;; esac
+  [ "$owner" = "$(id -u)" ] || die "state dir $d is owned by another user"
   if [ $(( 8#$mode & 8#022 )) -ne 0 ]; then
     die "state dir $d is writable by group or others (mode $mode); chmod go-w it or choose another HARNESS_STATE"
   fi
@@ -177,7 +222,13 @@ made() { printf '%s\n' "$*" >> "$CREATED"; }            # record a thing this ru
 was_made() { grep -qxF "$*" "$CREATED" 2>/dev/null; }
 # nap sleeps in real time with a shell builtin: polls must not depend on a
 # sleep binary, and deadlines use $SECONDS, not the date command.
-nap() { read -rt "$1" <> <(:) 2>/dev/null || true; }
+nap() {
+  if { : <> <(:); } 2>/dev/null; then read -rt "$1" <> <(:) 2>/dev/null || true; return; fi
+  # macOS cannot open a process substitution read-write; a FIFO opened
+  # read-write never reaches EOF either, so read waits out its timeout.
+  [ -p "$RUN/nap.fifo" ] || mkfifo "$RUN/nap.fifo" 2>/dev/null || true
+  read -rt "$1" <> "$RUN/nap.fifo" 2>/dev/null || true
+}
 
 # redact masks credential-looking values in diagnostics before they leave the
 # state dir: NAME=value pairs whose name mentions a token or secret, JSON and
@@ -224,11 +275,30 @@ gcx() {
   if wa_quiet session-k8s-env; then
     extra=(GC_K8S_IMAGE="$image" GC_K8S_NAMESPACE="$NAMESPACE")
   fi
+  [ "$HOST_OS" != darwin ] || [ -d "$HOST_TOOLS" ] || link_host_tools
   env -i HOME="$GCUSERHOME" USER="${USER:-ci}" LANG=C.UTF-8 TERM=xterm-256color \
-    PATH="$GASCITY_SRC:$BIN:/usr/local/bin:/usr/bin:/bin" \
+    PATH="$GASCITY_SRC:$BIN:/usr/local/bin:/usr/bin:/bin$(gcx_host_tools_path)" \
     GC_HOME="$GCHOME" KUBECONFIG="$KUBECONFIG" GC_DISABLE_USAGE_METRICS=1 \
-    "${extra[@]}" timeout --foreground --kill-after=5 "$secs" "$@"
+    ${extra[@]+"${extra[@]}"} timeout --foreground --kill-after=5 "$secs" "$@"
 }
+# On macOS, tools gcx needs (gc init's tmux, flock, lsof and jq, and timeout)
+# may live outside gcx's fixed PATH: in Homebrew, or lsof in /usr/sbin.
+# link_host_tools links exactly those tools into HOST_TOOLS, which gcx appends
+# after the system directories; no other host directory reaches gcx, and Linux
+# hosts keep gcx's PATH as it was.
+link_host_tools() {
+  [ "$HOST_OS" = darwin ] || return 0
+  local t p
+  rm -rf "$HOST_TOOLS" && mkdir -p "$HOST_TOOLS" || die "cannot create $HOST_TOOLS"
+  for t in tmux flock lsof jq timeout; do
+    p=$(command -v "$t" 2>/dev/null) || { [ "$t" != lsof ] || [ ! -x /usr/sbin/lsof ] || p=/usr/sbin/lsof; }
+    case "$p" in
+      /*) ln -s "$p" "$HOST_TOOLS/$t" ;;
+      *) die "missing $t, which gc needs on the host (brew install $t)" ;;
+    esac
+  done
+}
+gcx_host_tools_path() { [ "$HOST_OS" != darwin ] || printf ':%s' "$HOST_TOOLS"; }
 # GCX_CAP=<seconds> in front of a gcx call caps it (default T_GC); 0 leaves it
 # unbounded, for the long-lived controller that down stops.
 gcx_secs() {
@@ -257,11 +327,12 @@ record_version() { printf '%s\t%s\n' "$1" "$2" >> "$RUN/versions.tsv"; }
 # ---------------------------------------------------------------- tools
 need_tool() { # name url sha256
   local name=$1 url=$2 sum=$3
-  if [ -x "$BIN/$name" ] && echo "$sum  $BIN/$name" | sha256sum -c --status; then return; fi
+  [ -n "$sum" ] || die "no pinned sha256 for $name on $HOST_OS-$HOST_ARCH; set $(printf %s "$name" | tr a-z A-Z)_SHA256"
+  if [ -x "$BIN/$name" ] && sha256_matches "$BIN/$name" "$sum"; then return; fi
   command -v curl >/dev/null || die "missing curl (needed to install $name)"
   log "installing $name from $url"
   bounded "$T_INSTALL" curl -fsSL --retry 3 --connect-timeout 20 --max-time 180 -o "$BIN/$name.tmp" "$url" || die "downloading $name failed"
-  echo "$sum  $BIN/$name.tmp" | sha256sum -c --status || die "$name sha256 mismatch"
+  sha256_matches "$BIN/$name.tmp" "$sum" || die "$name sha256 mismatch"
   chmod 0755 "$BIN/$name.tmp"; mv -f "$BIN/$name.tmp" "$BIN/$name"
 }
 # pinned_tool installs bd or dolt with the repo's checksum-pinned installer and
@@ -270,7 +341,7 @@ need_tool() { # name url sha256
 # kept only while that record verifies; anything else is replaced, never trusted.
 pinned_tool() { # name installer-script version
   local name=$1 script=$2 version=$3 var
-  if [ -x "$BIN/$name" ] && [ -s "$BIN/$name.sha256" ] && ( cd "$BIN" && sha256sum -c --status "$name.sha256" ) >/dev/null 2>&1; then
+  if [ -x "$BIN/$name" ] && [ -s "$BIN/$name.sha256" ] && sha256_matches "$BIN/$name" "$(cut -d ' ' -f 1 "$BIN/$name.sha256")"; then
     return
   fi
   [ ! -e "$BIN/$name" ] || log "$name under $BIN has no checksum record that verifies; reinstalling it"
@@ -279,15 +350,24 @@ pinned_tool() { # name installer-script version
   ( cd "$GASCITY_SRC" && export "$var=$BIN" && bounded "$T_INSTALL" ".github/scripts/$script" "$version" ) >"$LOGS/install-$name.log" 2>&1 \
     || { cat "$LOGS/install-$name.log" >&2; die "installing $name"; }
   [ -x "$BIN/$name" ] || die "$name is not installed under $BIN"
-  ( cd "$BIN" && sha256sum "$name" > "$name.sha256" ) || die "cannot record the checksum of $name"
+  ( cd "$BIN" && sha256_record "$name" > "$name.sha256" ) || die "cannot record the checksum of $name"
 }
 tools() {
   [ "${TOOLS_READY:-0}" = 1 ] && return
   TOOLS_READY=1
-  need_tool kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64" "$KIND_SHA256"
-  need_tool kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" "$KUBECTL_SHA256"
+  need_tool kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-${HOST_OS}-${HOST_ARCH}" "$KIND_SHA256"
+  need_tool kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/${HOST_OS}/${HOST_ARCH}/kubectl" "$KUBECTL_SHA256"
   for t in python3 git "$ENGINE"; do command -v "$t" >/dev/null || die "missing $t"; done
   command -v timeout >/dev/null || die "missing timeout (coreutils); every long command here is bounded with it"
+  link_host_tools
+  # The images get Linux gc and br for the host's architecture, so the engine
+  # must build for that architecture too.
+  if [ "$HOST_OS" != linux ]; then
+    case "${DOCKER_DEFAULT_PLATFORM:-linux/$HOST_ARCH}" in
+      "linux/$HOST_ARCH"|"linux/$HOST_ARCH/"*) ;;
+      *) die "DOCKER_DEFAULT_PLATFORM=$DOCKER_DEFAULT_PLATFORM; unset it, the images are built for linux/$HOST_ARCH" ;;
+    esac
+  fi
   # gc on the host controller needs the pinned bd and dolt; install them with the
   # repo's own CI installers (checksum-pinned) so the run does not depend on
   # whatever happens to be on the caller's PATH. A bd or dolt already under
@@ -398,12 +478,58 @@ build() {
   # Steps are chained with && on purpose: errexit is suspended inside a subshell
   # on the left of ||, so a failed base build would otherwise fall through.
   ( cd "$GASCITY_SRC" && . ./deps.env &&
-    bounded "$T_BUILD" env CGO_ENABLED=0 go build -o gc ./cmd/gc &&
-    # WORKAROUND(br-in-context): Dockerfile.agent COPYs a br binary from the build
-    # context; install the pinned one the way container-scan.yml does.
-    { ! wa_on br-in-context || [ -x br ] || { BR_INSTALL_BIN_DIR="$BIN" bounded "$T_INSTALL" .github/scripts/install-br-archive.sh "$BR_VERSION" >/dev/null && cp -f "$BIN/br" br; }; } &&
-    build_images ) || brc=$?
+    if [ "$HOST_OS" = linux ]; then
+      bounded "$T_BUILD" env CGO_ENABLED=0 go build -o gc ./cmd/gc &&
+      # WORKAROUND(br-in-context): Dockerfile.agent COPYs a br binary from the build
+      # context; install the pinned one the way container-scan.yml does.
+      { ! wa_on br-in-context || [ -x br ] || { BR_INSTALL_BIN_DIR="$BIN" bounded "$T_INSTALL" .github/scripts/install-br-archive.sh "$BR_VERSION" >/dev/null && cp -f "$BIN/br" br; }; } &&
+      build_images
+    else
+      cross_build_images
+    fi ) || brc=$?
   [ "$brc" = 0 ] || die "image build failed (rc=$brc); see $LOGS/build-*.log"
+}
+
+# cross_build_images builds the images on a non-Linux host (macOS). The images
+# take gc and br from the build context, so for the build those are Linux
+# binaries for the host's architecture (the engine's Linux VM runs it natively).
+# The host's own gc is built first and set aside with any br in the checkout;
+# both are moved back afterwards, also on failure, timeout or interrupt, and a
+# set-aside pair an interrupted run left behind is moved back first. Runs in
+# build's subshell, inside $GASCITY_SRC, so its traps end with that subshell.
+cross_build_images() {
+  local rc=0 stash="$HARNESS_STATE/host-bins" brdir="$BIN/br-$BR_VERSION-linux-$HOST_ARCH"
+  [ ! -d "$stash" ] || restore_host_bins "$stash" || return 1
+  log "cross-building linux/$HOST_ARCH gc and br for the images on a $HOST_OS/$HOST_ARCH host"
+  bounded "$T_BUILD" env CGO_ENABLED=0 go build -o gc ./cmd/gc || return
+  mkdir -p "$stash" || return 1
+  if [ -e br ] || [ -L br ]; then mv -f br "$stash/br" || { restore_host_bins "$stash"; return 1; }; fi
+  mv -f gc "$stash/gc" || { restore_host_bins "$stash"; return 1; }
+  trap 'restore_host_bins "$stash"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  bounded "$T_BUILD" env CGO_ENABLED=0 GOOS=linux GOARCH="$HOST_ARCH" go build -o gc ./cmd/gc &&
+    { ! wa_on br-in-context || { stage_linux_br "$brdir" && cp -f "$brdir/br" br; }; } &&
+    build_images || rc=$?
+  trap - EXIT INT TERM
+  restore_host_bins "$stash" || { [ "$rc" != 0 ] || rc=1; }
+  return "$rc"
+}
+# restore_host_bins undoes cross_build_images' set-aside. A set-aside gc means
+# the checkout may hold the Linux gc and br, which are removed first.
+restore_host_bins() { # stash
+  if [ -e "$1/gc" ]; then rm -f gc br && mv -f "$1/gc" gc || return 1; fi
+  if [ -e "$1/br" ] || [ -L "$1/br" ]; then rm -f br && mv -f "$1/br" br || return 1; fi
+  rmdir "$1"
+}
+# stage_linux_br installs the pinned Linux br under a directory named for its
+# version and architecture, and reuses it only while its recorded hash verifies.
+stage_linux_br() { # dir
+  local d="$1"
+  if [ -x "$d/br" ] && [ -s "$d/br.sha256" ] && sha256_matches "$d/br" "$(cut -d ' ' -f 1 "$d/br.sha256")"; then return 0; fi
+  rm -rf "$d" && mkdir -p "$d" &&
+    BR_INSTALL_BIN_DIR="$d" BR_INSTALL_OS=linux BR_INSTALL_ARCH="$HOST_ARCH" bounded "$T_INSTALL" .github/scripts/install-br-archive.sh "$BR_VERSION" >/dev/null &&
+    ( cd "$d" && sha256_record br > br.sha256 )
 }
 
 # tag_run_images gives images that exist under their :latest names (built by make,
@@ -445,7 +571,7 @@ push() {
     if wa_on pullalways; then
       bounded "$T_QUERY" "$ENGINE" tag "${img}:$RUN_TAG" "$REG/${img}:$RUN_TAG"
       made "image $REG/${img}:$RUN_TAG"
-      bounded "$T_PUSH" "$ENGINE" push "${tlsflag[@]}" "$REG/${img}:$RUN_TAG" >/dev/null
+      bounded "$T_PUSH" "$ENGINE" push ${tlsflag[@]+"${tlsflag[@]}"} "$REG/${img}:$RUN_TAG" >/dev/null
     else
       bounded "$T_PUSH" kind load docker-image "${img}:$RUN_TAG" --name "$HARNESS_NAME" >/dev/null
     fi
@@ -589,12 +715,12 @@ city() {
   fi
   if wa_on split-remote-stage; then init_args+=(--storage single); fi
   if wa_on host-provider-readiness; then init_args+=(--skip-provider-readiness); fi
-  GCX_CAP=$T_GC gcx gc init "${init_args[@]}" "${dolt_args[@]}" --no-start "$CITY" >"$LOGS/city-init.log" 2>&1 \
+  GCX_CAP=$T_GC gcx gc init "${init_args[@]}" ${dolt_args[@]+"${dolt_args[@]}"} --no-start "$CITY" >"$LOGS/city-init.log" 2>&1 \
     || { cat "$LOGS/city-init.log" >&2; die "gc init"; }
   made "city $CITY"
   printf '\n[session]\nprovider = "k8s"\n[session.k8s]\nnamespace = "%s"\n' "$NAMESPACE" >> "$CITY/city.toml"
   wa_on session-k8s-env || true
-  sed -i "s/^port = 9443$/port = ${API_PORT}/" "$CITY/city.toml"
+  sed_inplace "s/^port = 9443$/port = ${API_PORT}/" "$CITY/city.toml"
   local pid=""
   # WORKAROUND(identity-mismatch, ga-61pa5gih.11): on an empty server, the first start
   # creates the schema with a random project id that disagrees with the id gc derived
@@ -603,7 +729,7 @@ city() {
     GCX_CAP=$T_GC gcx gc start --dry-run "$CITY" >"$LOGS/city-dryrun.log" 2>&1 || true
     pid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("project_id",""))' "$CITY/.beads/metadata.json" 2>/dev/null || true)
     [ -n "$pid" ] || die "no project_id in $CITY/.beads/metadata.json (see $LOGS/city-dryrun.log)"
-    sed -i "s/^id = \".*\"/id = \"$pid\"/" "$CITY/.beads/identity.toml"
+    sed_inplace "s/^id = \".*\"/id = \"$pid\"/" "$CITY/.beads/identity.toml"
   fi
   write_agents "$db" "$pid"
   made "controller $CITY"
@@ -723,7 +849,7 @@ down() {
   while read -r ref; do
     if [ "${KEEP_IMAGES:-0}" = 1 ]; then retain "$ref"; continue; fi
     remove_image "$ref" || { failed=1; echo "image $ref" >> "$RUN/cleanup.leftovers"; }
-  done < <(grep '^image ' "$CREATED" 2>/dev/null | cut -d' ' -f2- | tac)
+  done < <(grep '^image ' "$CREATED" 2>/dev/null | cut -d' ' -f2- | awk '{ l[NR] = $0 } END { for (i = NR; i > 0; i--) print l[i] }')
   was_made "city $CITY" && rm -rf "$CITY" "$GCHOME" "$GCUSERHOME"
   # Verify, do not assume: nothing owned may remain.
   if was_made "cluster $HARNESS_NAME" && bounded "$T_QUERY" kind get clusters 2>/dev/null | grep -qxF "$HARNESS_NAME"; then
