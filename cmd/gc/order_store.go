@@ -222,6 +222,15 @@ func orderExecEnvWithError(cityPath string, cfg *config.City, target execStoreTa
 	}
 	applyOrderExecCanonicalDoltEnv(cityPath, target.ScopeRoot, env)
 	ensureProjectedDoltEnvExplicit(env)
+	// The env above is built from the scope the order runs in. An order of a
+	// city with an http scope can still reach that scope from a non-http one
+	// (a city order's `gc order sweep-tracking` lists every rig's
+	// order-tracking beads), and the gc or bd it runs re-projects from its own
+	// environment, where FilterInherited has stripped the ladder. Carry the
+	// operator's http credential inputs whenever the city has an http scope,
+	// as sessions do (sessionBackendEnvWithError). The Dolt keys stay as
+	// projected, and a city with no http scope is unchanged.
+	projectCityHTTPCredentialEnv(env, cityPath, cfg)
 	// Carry the controller's GitHub CLI auth token into the exec order so its
 	// `gh` calls authenticate. Projected before the [order.env] loop below so an
 	// order can still scope its own GH_TOKEN; see projectGitHubTokenExecEnv.
