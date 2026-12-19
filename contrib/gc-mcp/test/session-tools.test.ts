@@ -19,6 +19,8 @@ const asst = (ms: number, text: string): Turn => ({ role: "assistant", text, tim
 
 interface WorldOpts {
   transcripts?: Record<string, Turn[]>;
+  /** The transcript format the supervisor serves per session; "conversation" when unset. */
+  formats?: Record<string, string>;
   detail?: Record<string, Partial<SessionRef>>;
   pending?: Record<string, Record<string, unknown>>;
   peekAllow?: string[];
@@ -33,7 +35,11 @@ function world(o: WorldOpts = {}) {
       "/sessions": { items: SESS, total: SESS.length },
       "/transcript": (u: URL) => {
         const s = byId(u, "/transcript");
-        return { id: s?.id, format: "conversation", turns: transcripts[s?.id ?? ""] ?? [] };
+        return {
+          id: s?.id,
+          format: o.formats?.[s?.id ?? ""] ?? "conversation",
+          turns: transcripts[s?.id ?? ""] ?? [],
+        };
       },
       "/pending": (u: URL) => ({
         supported: true,
@@ -248,6 +254,42 @@ describe("latest_reply and read_more: long replies in speakable pieces", () => {
   it("a session that has said nothing yet is spoken as such", async () => {
     const r = await call(world().deps, "latest_reply", {});
     expect(r.text).toMatch(/has not said anything yet/);
+  });
+
+  it("a terminal-preview fallback is reported as unreadable, never as 'no reply'", async () => {
+    const owner = SESS.find((x) => x.alias === "owner-agent")!;
+    const w = world({
+      formats: { [owner.id]: "text" },
+      transcripts: {
+        [owner.id]: [{ role: "output", text: "$ make test\nok", timestamp: iso(T0) }],
+      },
+    });
+    for (const [tool, args] of [
+      ["latest_reply", {}],
+      ["read_more", { offset: 0 }],
+    ] as const) {
+      const r = await call(w.deps, tool, args);
+      expect(r.text, tool).toMatch(/transcript is unavailable/);
+      expect(r.text, tool).not.toMatch(/has not said anything|end of the reply/);
+      expect(r.structured, tool).toMatchObject({
+        reply_available: false,
+        reason: "conversation_unavailable",
+        available_projection: "terminal_preview",
+        preview: { tool: "peek_session", arguments: { session: owner.id } },
+      });
+    }
+    // peek_session is the preview: it still shows the terminal output.
+    const peek = await call(w.deps, "peek_session", {});
+    expect(peek.text).toContain("make test");
+  });
+
+  it("an unknown projection is unreadable too", async () => {
+    const owner = SESS.find((x) => x.alias === "owner-agent")!;
+    const r = await call(world({ formats: { [owner.id]: "structured" } }).deps, "latest_reply", {});
+    expect(r.structured).toMatchObject({
+      reason: "conversation_unavailable",
+      available_projection: "unknown",
+    });
   });
 
   it("ambiguous and unknown names are asked about and read nothing", async () => {

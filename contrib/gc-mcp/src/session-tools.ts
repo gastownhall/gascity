@@ -28,13 +28,66 @@ const ASSISTANT = /assistant|agent/i;
  * messages: callers take the last messages from this one segment.
  */
 export async function lastSegmentTurns(gc: GcClient, id: string): Promise<Turn[]> {
+  return (await lastSegment(gc, id)).turns;
+}
+
+/**
+ * The supervisor could not read the provider's conversation log and served a
+ * fallback instead: format "text" is a terminal capture (role "output"), not
+ * what the agent said. Reading replies from it would report "no reply" for an
+ * agent that did reply, so reply readers refuse it.
+ */
+export class ConversationUnavailable extends Error {
+  constructor(readonly projection: "terminal_preview" | "unknown") {
+    super(
+      `Conversation transcript unavailable; the supervisor served ${projection === "terminal_preview" ? "a terminal preview" : "an unknown projection"}`,
+    );
+  }
+}
+
+/** The last segment's turns as a conversation; any other projection throws ConversationUnavailable. */
+export async function conversationTurns(gc: GcClient, id: string): Promise<Turn[]> {
+  const seg = await lastSegment(gc, id);
+  if (seg.format !== "conversation") {
+    throw new ConversationUnavailable(seg.format === "text" ? "terminal_preview" : "unknown");
+  }
+  return seg.turns;
+}
+
+async function lastSegment(gc: GcClient, id: string): Promise<{ format: string; turns: Turn[] }> {
   const t = await gc.get("/session/{id}/transcript", {
     params: { id },
     query: { format: "conversation", tail: "1" },
     maxBytes: TRANSCRIPT_MAX_BYTES,
   });
   const turns = "turns" in t && Array.isArray(t.turns) ? (t.turns as Turn[]) : [];
-  return turns.filter((x) => x.text.trim() !== "" && !PLACEHOLDER.test(x.text));
+  return {
+    format: String(t.format),
+    turns: turns.filter((x) => x.text.trim() !== "" && !PLACEHOLDER.test(x.text)),
+  };
+}
+
+/** What a reply reader says when only a fallback projection is available: unreadable, never "no reply". */
+function conversationUnavailable(
+  label: string,
+  hit: SessionRef,
+  e: ConversationUnavailable,
+): ToolResult {
+  return {
+    text: clip(
+      `${speakName(label)}'s conversation transcript is unavailable, so its reply cannot be read here. Use peek_session for a terminal preview.`,
+      SPOKEN_MAX,
+    ),
+    structured: {
+      found: true,
+      id: hit.id,
+      name: label,
+      reply_available: false,
+      reason: "conversation_unavailable",
+      available_projection: e.projection,
+      preview: { tool: "peek_session", arguments: { session: hit.id } },
+    },
+  };
 }
 
 /** Names one reply (its time and text), so an offset never lands in a different message. */
@@ -259,9 +312,14 @@ export function buildSessionTools(d: Deps): ToolDef[] {
         if ("say" in f) return f.say;
         const hit = f.hit;
         const label = clip(clean(labelOf(hit)), 60);
-        const last = (await lastSegmentTurns(d.gc, hit.id))
-          .filter((t) => ASSISTANT.test(t.role))
-          .at(-1);
+        let turns: Turn[];
+        try {
+          turns = await conversationTurns(d.gc, hit.id);
+        } catch (e) {
+          if (e instanceof ConversationUnavailable) return conversationUnavailable(label, hit, e);
+          throw e;
+        }
+        const last = turns.filter((t) => ASSISTANT.test(t.role)).at(-1);
         if (!last) {
           return {
             text: `${speakName(label)} has not said anything yet.`,
@@ -287,9 +345,14 @@ export function buildSessionTools(d: Deps): ToolDef[] {
         if ("say" in f) return f.say;
         const hit = f.hit;
         const label = clip(clean(labelOf(hit)), 60);
-        const replies = (await lastSegmentTurns(d.gc, hit.id)).filter((t) =>
-          ASSISTANT.test(t.role),
-        );
+        let turns: Turn[];
+        try {
+          turns = await conversationTurns(d.gc, hit.id);
+        } catch (e) {
+          if (e instanceof ConversationUnavailable) return conversationUnavailable(label, hit, e);
+          throw e;
+        }
+        const replies = turns.filter((t) => ASSISTANT.test(t.role));
         const reply = a.reply_id
           ? replies.find((t) => replyId(t.timestamp, clean(t.text)) === a.reply_id)
           : replies.at(-1);
