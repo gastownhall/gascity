@@ -514,8 +514,9 @@ type ArchiveFilter struct {
 
 // Archive closes a message bead, retaining its body for later retrieval via
 // gc mail peek or bd show. A closed message no longer appears in inbox views
-// (all listing paths filter Status != "open"). Archiving an already-closed
-// message is idempotent and returns ErrAlreadyArchived without mutating it.
+// (all listing paths keep only open-set statuses, beads.IsOpenStatus).
+// Archiving an already-closed message is idempotent and returns
+// ErrAlreadyArchived without mutating it.
 func (p *Provider) Archive(id string) error {
 	// The cached Get can answer ErrNotFound from a stale tombstone for a bead
 	// that is still open in the backing store; read live so archive repairs it.
@@ -580,7 +581,7 @@ func (p *Provider) ArchiveCandidates(filter ArchiveFilter) ([]mail.Message, erro
 	}
 	matches := make([]mail.Message, 0, len(candidates))
 	for _, b := range candidates {
-		if b.Status != "open" {
+		if !beads.IsOpenStatus(b.Status) {
 			continue
 		}
 		if len(routes) > 0 && !matchesRecipientRoute(routes, b.Assignee) {
@@ -831,7 +832,7 @@ func (p *Provider) CheckAutoHandoffs(recipients []string) ([]mail.Message, error
 	}
 	var messages []mail.Message
 	for _, b := range candidates {
-		if b.Status != "open" ||
+		if !beads.IsOpenStatus(b.Status) ||
 			(len(routes) > 0 && !matchesRecipientRoute(routes, b.Assignee)) ||
 			hasLabel(b.Labels, "read") ||
 			!hasLabel(b.Labels, mail.AutoHandoffLabel) ||
@@ -980,7 +981,7 @@ func beadmailError(operation string, err error) error {
 // preserves that pre-sweep addressability while still hiding genuinely
 // user-removed beads.
 func isRemovedMessageBead(b beads.Bead) bool {
-	if b.Type != messageBeadType || b.Status == "open" {
+	if b.Type != messageBeadType || beads.IsOpenStatus(b.Status) {
 		return false
 	}
 	// Retention-swept mail is system-aged, not user-removed. A swept bead,
@@ -1052,7 +1053,7 @@ func (p *Provider) Thread(id string) ([]mail.Message, error) {
 	}
 	msgs := make([]mail.Message, 0, len(bs))
 	for _, b := range bs {
-		if b.Status != "open" {
+		if !beads.IsOpenStatus(b.Status) {
 			// Thread listings show only open messages, matching the list views
 			// and the pre-removal List-without-IncludeClosed behavior: a closed
 			// message bead — whether a legacy close-on-archive remnant or a
@@ -1090,7 +1091,7 @@ func (p *Provider) CountRecipients(recipients []string) (int, int, error) {
 	}
 	var total, unread int
 	for _, b := range candidates {
-		if b.Status != "open" {
+		if !beads.IsOpenStatus(b.Status) {
 			continue
 		}
 		if len(routes) > 0 && !matchesRecipientRoute(routes, b.Assignee) {
@@ -1120,7 +1121,7 @@ func (p *Provider) filterMessagesForRecipients(recipients []string, includeRead 
 	}
 	var msgs []mail.Message
 	for _, b := range candidates {
-		if b.Status != "open" {
+		if !beads.IsOpenStatus(b.Status) {
 			continue
 		}
 		if len(routes) > 0 && !matchesRecipientRoute(routes, b.Assignee) {
@@ -1202,7 +1203,7 @@ func SweepReadMessagesBefore(store beads.MailStore, cutoff time.Time, limit int,
 		if limit > 0 && closed >= limit {
 			break
 		}
-		if b.Status != "open" {
+		if !beads.IsOpenStatus(b.Status) {
 			continue
 		}
 		if err := store.SetMetadata(b.ID, "close_reason", closeReason); err != nil {
@@ -1232,7 +1233,7 @@ func CountReadMessagesBefore(store beads.MailStore, cutoff time.Time, limit int)
 		if limit > 0 && count >= limit {
 			break
 		}
-		if b.Status != "open" {
+		if !beads.IsOpenStatus(b.Status) {
 			continue
 		}
 		count++
@@ -1320,7 +1321,7 @@ func SweepUnreadMessagesBefore(store beads.MailStore, cutoff time.Time, limit in
 		if limit > 0 && closed >= limit {
 			break
 		}
-		if b.Status != "open" {
+		if !beads.IsOpenStatus(b.Status) {
 			continue
 		}
 		if err := store.SetMetadata(b.ID, "close_reason", closeReason); err != nil {
@@ -1350,7 +1351,7 @@ func CountUnreadMessagesBefore(store beads.MailStore, cutoff time.Time, limit in
 		if limit > 0 && count >= limit {
 			break
 		}
-		if b.Status != "open" {
+		if !beads.IsOpenStatus(b.Status) {
 			continue
 		}
 		count++

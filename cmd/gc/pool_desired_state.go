@@ -428,7 +428,7 @@ func computePoolDesiredStatesParkedAt(
 	unparkable := make(map[string]bool)
 	for i, wb := range assignedWorkBeads {
 		routedTo := routedToOrLegacyWorkflowTarget(wb)
-		if wb.Status != "in_progress" && wb.Status != "open" {
+		if wb.Status != "in_progress" && !beads.IsOpenStatus(wb.Status) {
 			continue
 		}
 		assignee := strings.TrimSpace(wb.Assignee)
@@ -450,7 +450,7 @@ func computePoolDesiredStatesParkedAt(
 			}
 		}
 		routedWork[routedTo] = append(routedWork[routedTo], i)
-		if wb.Status != "open" && sessionBeadID != "" {
+		if !beads.IsOpenStatus(wb.Status) && sessionBeadID != "" {
 			unparkable[sessionBeadID] = true
 		}
 	}
@@ -496,7 +496,7 @@ func computePoolDesiredStatesParkedAt(
 					// every tick. Skip before reserving the template's wake
 					// slot so a later ready bead can still take it.
 					// (gastownhall/gascity#8172)
-					if wb.Status == "open" && ready != nil && (w >= len(ready) || !ready[w]) {
+					if beads.IsOpenStatus(wb.Status) && ready != nil && (w >= len(ready) || !ready[w]) {
 						continue
 					}
 					if _, ok := wakeRequestedTemplates[template]; ok {

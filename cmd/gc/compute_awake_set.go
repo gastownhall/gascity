@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
@@ -1020,10 +1021,10 @@ func sessionHasClaimedInProgressWork(workBeads []AwakeWorkBead, named []AwakeNam
 // the work bead instead of the session bead. See ga-7fldxz.2.
 func workBeadHasAwakeDemand(bead AwakeWorkBead, now time.Time) bool {
 	var ready bool
-	switch bead.Status {
-	case "in_progress":
+	switch {
+	case bead.Status == "in_progress":
 		ready = !bead.Blocked
-	case "open":
+	case beads.IsOpenStatus(bead.Status):
 		ready = bead.Ready
 	default:
 		ready = false

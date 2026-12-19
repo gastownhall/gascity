@@ -466,7 +466,7 @@ func (p *decidePass) suspended() {
 func (p *decidePass) openAssignedWork(info session.Info) *assignedWorkView {
 	ids := sessionAssignmentIdentifiersForConfigInfo(info, p.cfg)
 	for _, w := range p.in.Demand.AssignedWork {
-		if w.Status != "open" && w.Status != "in_progress" {
+		if !beads.IsOpenStatus(w.Status) && w.Status != "in_progress" {
 			continue
 		}
 		if slices.Contains(ids, strings.TrimSpace(w.Assignee)) {

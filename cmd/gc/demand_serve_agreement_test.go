@@ -787,9 +787,10 @@ func TestClassifyDemandRowClaimabilityStatusBlocked(t *testing.T) {
 }
 
 // Wire-to-classification pin: a bd row with status "blocked", decoded by the
-// production BdStore read, must classify as status-blocked. BdStore folds the
-// status to "open"; if a later edit to its status normalization stopped keeping
-// the raw status, the cause would silently disconnect from the predicate. The
+// production BdStore read, must classify as status-blocked. BdStore passes the
+// status through and keeps it as SourceStatus; if a later edit to its status
+// normalization stopped keeping the raw status, the cause would silently
+// disconnect from the predicate. The
 // native-store decode is pinned where it lives, in internal/beads.
 func TestBdStatusBlockedRowClassifiesAsStatusBlocked(t *testing.T) {
 	runner := func(_, _ string, _ ...string) ([]byte, error) {
@@ -799,8 +800,8 @@ func TestBdStatusBlockedRowClassifiesAsStatusBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if got.Status != "open" || got.IsBlocked != nil {
-		t.Fatalf("decoded row = status %q, IsBlocked %v; want the folded production shape (open, no projection)", got.Status, got.IsBlocked)
+	if got.Status != "blocked" || got.IsBlocked != nil {
+		t.Fatalf("decoded row = status %q, IsBlocked %v; want the production shape (blocked, no projection)", got.Status, got.IsBlocked)
 	}
 	if cause := classifyDemandRowClaimability(got, time.Now()); cause != demandRowStatusBlocked {
 		t.Fatalf("classifyDemandRowClaimability(bd blocked row) = %q, want %q", cause, demandRowStatusBlocked)

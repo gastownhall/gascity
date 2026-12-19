@@ -3417,3 +3417,48 @@ var (
 	_ mail.Provider    = (*Provider)(nil)
 	_ mail.DedupSender = (*Provider)(nil)
 )
+
+// TestBlockedMessageStaysPending pins the mail read model's pending guards
+// (ga-q7x1ma): a message bead whose status is "blocked" — parked, not
+// consumed — is still pending mail. The Go-side guards classify pending by
+// the open set (beads.IsOpenStatus), so a blocked message stays addressable
+// by direct ID (it is not a removed message) and stays visible in thread
+// listings, exactly as it read on a bd-backed store when the read model
+// folded blocked into open. The inbox/count candidate scans are Live raw
+// "open" reads and keep the backing's raw answer, so blocked mail stays out
+// of those listings — that site is exact by design.
+func TestBlockedMessageStaysPending(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+	sent, err := p.Send("human", "mayor", "blocked pending", "body")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	blockedStatus := "blocked"
+	if err := store.Update(sent.ID, beads.UpdateOpts{Status: &blockedStatus}); err != nil {
+		t.Fatalf("Update(blocked): %v", err)
+	}
+
+	got, err := p.Get(sent.ID)
+	if err != nil {
+		t.Fatalf("Get(%s): %v: a blocked message is not a removed message", sent.ID, err)
+	}
+	if got.ID != sent.ID {
+		t.Fatalf("Get = %+v, want id %s", got, sent.ID)
+	}
+
+	// Read the message so it joins the sender's thread, then park the reply.
+	if _, err := p.Reply(sent.ID, "mayor", "re: blocked pending", "reply body"); err != nil {
+		t.Fatalf("Reply: %v", err)
+	}
+	thread, err := p.Thread(sent.ID)
+	if err != nil {
+		t.Fatalf("Thread: %v", err)
+	}
+	if len(thread) != 2 {
+		t.Fatalf("Thread = %d messages, want 2: a blocked message stays in thread views", len(thread))
+	}
+	if thread[0].ID != sent.ID {
+		t.Fatalf("Thread[0] = %s, want the blocked message %s first", thread[0].ID, sent.ID)
+	}
+}

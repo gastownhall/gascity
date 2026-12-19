@@ -324,10 +324,12 @@ func (c *CachingStore) collectCachedListLocked(query ListQuery, suppressed map[s
 	return cached
 }
 
-// cacheServableForListQueryLocked refuses to treat PrimeActive's open and
-// in-progress subset as a complete answer to a broader nonclosed query. A full
-// prime may answer every nonclosed status; a partial prime may answer only the
-// two status filters it actually loaded. Caller must hold c.mu.
+// cacheServableForListQueryLocked refuses to treat PrimeActive's open,
+// blocked and in-progress subset as a complete answer to a broader nonclosed
+// query. A full prime may answer every nonclosed status; a partial prime may
+// answer only the status filters it actually loaded (partialPrimeStatuses),
+// whose open and blocked legs together cover a non-Live "open" (the open set).
+// Caller must hold c.mu.
 func (c *CachingStore) cacheServableForListQueryLocked(query ListQuery) bool {
 	if !c.cacheServableLocked() {
 		return false

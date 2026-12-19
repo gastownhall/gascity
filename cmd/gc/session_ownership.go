@@ -127,7 +127,7 @@ func claimedWorkStillHeldBy(work beads.Bead, sessionID string) bool {
 	if work.Status == "closed" {
 		return false
 	}
-	if work.Status == "open" && strings.TrimSpace(work.Assignee) == "" {
+	if beads.IsOpenStatus(work.Status) && strings.TrimSpace(work.Assignee) == "" {
 		return false
 	}
 	if owner := strings.TrimSpace(work.Metadata[beadmeta.SessionIDMetadataKey]); owner != "" && owner != sessionID {
