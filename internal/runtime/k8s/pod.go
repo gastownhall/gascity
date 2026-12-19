@@ -202,11 +202,14 @@ func agentCommandShellArgs(script string, cfg runtime.Config) []string {
 // script in $HOME and tmux receives only the short fixed "sh <file>" command:
 // tmux caps a client-to-server message at about 16 KiB, so a startup prompt on
 // the agent argv cannot travel as a tmux argument. The launcher execs the
-// command so the pane process is the agent. suExports carries the main-container's
-// remote-stage identity through a login shell; Relaunch relies on the durable
-// record it writes before respawn. tmuxCommand is a fixed command selected by
-// the caller.
-func buildAgentLaunchCommand(cfg runtime.Config, tmuxCommand string, keepAlive bool, suExports string) string {
+// command so the pane process is the agent. suPrologue runs first inside the
+// login shell, which clears the pod environment: the main container's
+// remote-stage identity, then the private environment import and pre_start
+// (buildPod). Relaunch passes none: it relies on the durable record it writes
+// before respawn, and the respawned pane inherits the tmux server's environment,
+// which already carries the delivered private set. tmuxCommand is a fixed
+// command selected by the caller.
+func buildAgentLaunchCommand(cfg runtime.Config, tmuxCommand string, keepAlive bool, suPrologue string) string {
 	launchFileWrite := agentLaunchFileWrite
 	if podPreTrustsClaude(cfg) {
 		launchFileWrite = agentLaunchFileWriteTrusted
@@ -219,7 +222,7 @@ func buildAgentLaunchCommand(cfg runtime.Config, tmuxCommand string, keepAlive b
 	if user := cfg.Env["LINUX_USERNAME"]; user != "" {
 		userScript := fmt.Sprintf(
 			`%sCMD=$(base64 -d) && %s && cd %s && %s "sh $f"%s`,
-			suExports, launchFileWrite, shellquote.Quote(projectedPodWorkDir(cfg)), tmuxCommand, keepAliveSuffix,
+			suPrologue, launchFileWrite, shellquote.Quote(projectedPodWorkDir(cfg)), tmuxCommand, keepAliveSuffix,
 		)
 		return fmt.Sprintf(
 			`printf '%%s' "$@" | su - %s -c %s`,
@@ -433,6 +436,25 @@ func validateProjectedHostedStoreIdentity(cfgEnv map[string]string, prefix, mana
 // entrypoint once the controller has verified its store.
 const storeReadyMarkerAnnotation = "gc-store-ready-marker"
 
+// linuxUserSetupCommand is the root-side entrypoint prefix that creates the
+// LINUX_USERNAME account, grants it sudo, hands it the working directory and
+// points HOME at its home. It is empty when no user is requested.
+func linuxUserSetupCommand(linuxUsername, podWorkDir string) string {
+	if linuxUsername == "" {
+		return ""
+	}
+	return fmt.Sprintf(
+		`id "%s" >/dev/null 2>&1 || useradd -m -s /bin/bash "%s"; `+
+			`echo "%s ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/"%s" && chmod 0440 /etc/sudoers.d/"%s"; `+
+			`mkdir -p "%s" && chown -R "%s" "%s"; `+
+			`export HOME="/home/%s"; `,
+		linuxUsername, linuxUsername,
+		linuxUsername, linuxUsername, linuxUsername,
+		podWorkDir, linuxUsername, podWorkDir,
+		linuxUsername,
+	)
+}
+
 // buildPod creates a pod manifest compatible with gc-session-k8s.
 // Same labels, annotations, container names, volumes, and tmux-inside-pod
 // pattern so mixed-mode migration works.
@@ -493,19 +515,7 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	if linuxUsername != "" && hasConfiguredPodIdentity(p.podSecurity) {
 		return nil, fmt.Errorf("LINUX_USERNAME cannot be combined with explicit Kubernetes pod identity (session.k8s.run_as_user/run_as_group/fs_group or GC_K8S_RUN_AS_USER/GC_K8S_RUN_AS_GROUP/GC_K8S_FS_GROUP)")
 	}
-	var userSetup string
-	if linuxUsername != "" {
-		userSetup = fmt.Sprintf(
-			`id "%s" >/dev/null 2>&1 || useradd -m -s /bin/bash "%s"; `+
-				`echo "%s ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/"%s" && chmod 0440 /etc/sudoers.d/"%s"; `+
-				`mkdir -p "%s" && chown -R "%s" "%s"; `+
-				`export HOME="/home/%s"; `,
-			linuxUsername, linuxUsername,
-			linuxUsername, linuxUsername, linuxUsername,
-			podWorkDir, linuxUsername, podWorkDir,
-			linuxUsername,
-		)
-	}
+	userSetup := linuxUserSetupCommand(linuxUsername, podWorkDir)
 	credCopy := podCredCopy(cfg)
 	wsWait := ""
 	storeReadyMarker := ""
@@ -537,22 +547,37 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	enterWorkDir := fmt.Sprintf("mkdir -p %s && cd %s && ",
 		shellquote.Quote(podWorkDir), shellquote.Quote(podWorkDir))
 
+	// The private environment is read right after the last launch gate, which
+	// the controller releases only after its delivery (Provider.Start), and
+	// before pre_start, so pre_start keeps the credentials it has always had.
+	// credCopy and userSetup run earlier and depend on no private key
+	// (podSpecEnvKeep).
+	importPrivate, chownPrivate, err := privateEnvLaunchCommands(cfg, linuxUsername)
+	if err != nil {
+		return nil, err
+	}
+
 	// The launch script stays static; the command arrives in bounded positional
 	// chunks after its $0 argument and is reconstructed at runtime.
-	entrypointPrefix := credCopy + wsWait + enterWorkDir + preStartCmds
+	entrypointPrefix := credCopy + wsWait + importPrivate + enterWorkDir + preStartCmds
+	suPrologue := ""
 	if linuxUsername != "" {
 		// Run tmux as the dynamic user via su. userSetup already created and
 		// chowned podWorkDir as root; enterWorkDir is idempotent and keeps
-		// pre_start in the same directory as the historical path. su - clears
-		// the pod environment, so re-export the remote-stage identity inside
-		// the login-shell command before starting tmux.
-		entrypointPrefix = userSetup + entrypointPrefix
+		// the working directory in place. su - clears the pod environment, so
+		// the login-shell command re-exports the remote-stage identity, reads
+		// the private payload (handed to the user once the account exists),
+		// re-enters the working directory and runs pre_start there, as that
+		// user.
+		entrypointPrefix = userSetup + credCopy + wsWait + chownPrivate + enterWorkDir
+		suPrologue = suRemoteStageExports(p.cityName, ctrlCity) + importPrivate +
+			"cd " + shellquote.Quote(podWorkDir) + " && " + preStartCmds
 	}
 	tmuxCmd := entrypointPrefix + buildAgentLaunchCommand(
 		cfg,
 		fmt.Sprintf("tmux new-session -d -s %s", tmuxSession),
 		true,
-		suRemoteStageExports(p.cityName, ctrlCity),
+		suPrologue,
 	)
 
 	// Build environment, remapping K8s-specific vars.
@@ -792,32 +817,12 @@ func buildPodEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, manag
 }
 
 func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, managedServicePort string, secretEnv []runtime.K8sSecretEnv) ([]corev1.EnvVar, error) {
-	// Start with cfg.Env, removing controller-only vars.
-	// Auth creds (GC_DOLT_USER, GC_DOLT_PASSWORD, BEADS_DOLT_*_USER/PASSWORD) intentionally pass through.
+	// Start with cfg.Env, removing controller-only vars (podEnvSkipped).
 	// GC_DOLT_MANAGED_LOCAL marks a controller-local target, which
-	// projectedPodDoltEnv rewrites to the in-cluster service.
-	skip := map[string]bool{
-		"GC_BEADS":                 true,
-		"GC_RIG_PROJECTION_MARKER": true,
-		"GC_SESSION":               true,
-		"GC_EVENTS":                true,
-		"GC_K8S_DOLT_HOST":         true,
-		"GC_K8S_DOLT_PORT":         true,
-		"GC_DOLT_HOST":             true,
-		"GC_DOLT_PORT":             true,
-		"GC_DOLT_MANAGED_LOCAL":    true,
-		"BEADS_DOLT_SERVER_HOST":   true,
-		"BEADS_DOLT_SERVER_PORT":   true,
-		// cfgEnv carries the controller's own CLAUDE_CONFIG_DIR through
-		// ProviderProcessPassthroughEnv. That is a host path, so it must never
-		// reach the pod; the pod default is declared below.
-		"CLAUDE_CONFIG_DIR": true,
-	}
-	for key := range cfgEnv {
-		if strings.HasPrefix(key, "GC_K8S_CITY_") {
-			skip[key] = true
-		}
-	}
+	// projectedPodDoltEnv rewrites to the in-cluster service. Entries the
+	// shared argv predicate calls private (credentials, the incarnation token)
+	// are not Pod-spec entries at all: they travel over exec stdin
+	// (secretenv.go).
 
 	ctrlCity := controllerCityPath(cfgEnv)
 	ctrlRuntimeDir := strings.TrimSpace(cfgEnv["GC_CITY_RUNTIME_DIR"])
@@ -825,7 +830,7 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 
 	var env []corev1.EnvVar
 	for k, v := range cfgEnv {
-		if skip[k] {
+		if podEnvSkipped(k) || podEnvIsPrivate(k, v) {
 			continue
 		}
 		val := v

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -416,6 +417,262 @@ func TestGetMetaIdentityTmuxFallbackFailureIsUnavailable(t *testing.T) {
 	if err != nil || got != "" {
 		t.Fatalf("GetMeta with unset tmux key = (%q, %v), want (\"\", nil)", got, err)
 	}
+}
+
+// identityTmuxExit is the error a production exec returns when tmux ran in the
+// pod and exited non-zero: realK8sOps.execInPod wraps the pod's stderr text
+// around the exit-status error.
+func identityTmuxExit(code int, text string) error {
+	return fmt.Errorf("exec in pod worker: %s: %w", text, execerr.CodeExitError{Err: fmt.Errorf("command terminated with exit code %d", code), Code: code})
+}
+
+func identityNoEntry(key string) error {
+	return identityTmuxExit(1, "unknown variable: "+key)
+}
+
+func identitySessionRead(key string) []string {
+	return []string{"tmux", "show-environment", "-t", tmuxSession, key}
+}
+
+func identityGlobalRead(key string) []string {
+	return []string{"tmux", "show-environment", "-g", key}
+}
+
+func newIdentityReadProvider() (*fakeK8sOps, *Provider) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "worker", "worker")
+	fake.pods["worker"].Spec.Containers = []corev1.Container{{Name: "agent"}}
+	return fake, p
+}
+
+func identityExecCalls(fake *fakeK8sOps) []fakeCall {
+	var out []fakeCall
+	for _, call := range fake.calls {
+		if call.method == "execInPod" {
+			out = append(out, call)
+		}
+	}
+	return out
+}
+
+func TestGetMetaIdentityFallsBackToTmuxGlobalEnvironment(t *testing.T) {
+	const key = "GC_INSTANCE_TOKEN"
+	fake, p := newIdentityReadProvider()
+	fake.setExecResult("worker", identitySessionRead(key), "", identityNoEntry(key))
+	fake.setExecResult("worker", identityGlobalRead(key), key+"=global-sentinel\n", nil)
+
+	got, err := p.GetMeta("worker", key)
+	if err != nil || got != "global-sentinel" {
+		t.Fatalf("GetMeta(%s) = (%q, %v), want the delivered global value", key, got, err)
+	}
+	calls := identityExecCalls(fake)
+	if len(calls) != 2 {
+		t.Fatalf("exec calls = %d, want the session read then the global read", len(calls))
+	}
+	if !slices.Equal(calls[0].cmd, identitySessionRead(key)) || !slices.Equal(calls[1].cmd, identityGlobalRead(key)) {
+		t.Errorf("exec order = %v then %v, want session then global", calls[0].cmd, calls[1].cmd)
+	}
+	for _, call := range calls {
+		if call.pod != "worker" || call.container != "agent" {
+			t.Errorf("exec on %s/%s, want the serving pod's agent container", call.pod, call.container)
+		}
+		if strings.Contains(strings.Join(call.cmd, " "), "global-sentinel") {
+			t.Error("the value appeared in an exec argv")
+		}
+	}
+}
+
+// Under LINUX_USERNAME the entrypoint starts tmux as that user, so its server
+// listens on the user's socket, not root's. The identity reads must reach that
+// server through `su - <user>`, never a bare root tmux.
+func TestGetMetaIdentityReadsTheDynamicUsersTmux(t *testing.T) {
+	const key = "GC_INSTANCE_TOKEN"
+	const user = "private-agent"
+	suRead := func(scope ...string) []string {
+		script := "'tmux' show-environment"
+		for _, arg := range scope {
+			script += " '" + arg + "'"
+		}
+		return []string{"su", "-", user, "-c", script + " '" + key + "'"}
+	}
+	newProvider := func() (*fakeK8sOps, *Provider) {
+		fake, p := newIdentityReadProvider()
+		fake.pods["worker"].Spec.Containers[0].Env = []corev1.EnvVar{{Name: "LINUX_USERNAME", Value: user}}
+		return fake, p
+	}
+	assertSuWrapped := func(t *testing.T, fake *fakeK8sOps, want int) {
+		t.Helper()
+		calls := identityExecCalls(fake)
+		if len(calls) != want {
+			t.Fatalf("exec calls = %d, want %d", len(calls), want)
+		}
+		for _, call := range calls {
+			if !slices.Equal(call.cmd[:min(4, len(call.cmd))], []string{"su", "-", user, "-c"}) {
+				t.Errorf("exec %v does not start with su - %s -c", call.cmd, user)
+			}
+			if len(call.cmd) > 0 && call.cmd[0] == "tmux" {
+				t.Errorf("exec %v used a bare root tmux", call.cmd)
+			}
+		}
+	}
+
+	t.Run("global fallback", func(t *testing.T) {
+		fake, p := newProvider()
+		fake.setExecResult("worker", suRead("-t", tmuxSession), "", identityNoEntry(key))
+		fake.setExecResult("worker", suRead("-g"), key+"=global-sentinel\n", nil)
+		got, err := p.GetMeta("worker", key)
+		if err != nil || got != "global-sentinel" {
+			t.Fatalf("GetMeta(%s) = (%q, %v), want the dynamic user's global value", key, got, err)
+		}
+		assertSuWrapped(t, fake, 2)
+	})
+
+	t.Run("no server is unavailable", func(t *testing.T) {
+		fake, p := newProvider()
+		fake.setExecResult("worker", suRead("-t", tmuxSession), "", identityTmuxExit(1, "no server running on /tmp/tmux-1000/default"))
+		got, err := p.GetMeta("worker", key)
+		if !errors.Is(err, runtime.ErrRuntimeUnavailable) || got != "" {
+			t.Fatalf("GetMeta = (%q, %v), want (\"\", ErrRuntimeUnavailable)", got, err)
+		}
+		assertSuWrapped(t, fake, 1)
+	})
+}
+
+func TestGetMetaIdentitySessionValueShadowsGlobal(t *testing.T) {
+	const key = "GC_INSTANCE_TOKEN"
+	for _, tc := range []struct{ name, session, want string }{
+		{"stamped value", key + "=session-value\n", "session-value"},
+		// An empty session value is an answer, not a missing entry: the read
+		// stops there and never looks at the global environment.
+		{"empty stamped value", key + "=\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, p := newIdentityReadProvider()
+			fake.setExecResult("worker", identitySessionRead(key), tc.session, nil)
+			fake.setExecResult("worker", identityGlobalRead(key), key+"=global-sentinel\n", nil)
+			got, err := p.GetMeta("worker", key)
+			if err != nil || got != tc.want {
+				t.Fatalf("GetMeta = (%q, %v), want (%q, nil)", got, err, tc.want)
+			}
+			if n := len(identityExecCalls(fake)); n != 1 {
+				t.Fatalf("exec calls = %d, want only the session read", n)
+			}
+		})
+	}
+}
+
+func TestGetMetaIdentitySessionRemovalMarkerIsNotLookedPast(t *testing.T) {
+	const key = "GC_INSTANCE_TOKEN"
+	fake, p := newIdentityReadProvider()
+	fake.setExecResult("worker", identitySessionRead(key), "-"+key+"\n", nil)
+	fake.setExecResult("worker", identityGlobalRead(key), key+"=global-sentinel\n", nil)
+	got, err := p.GetMeta("worker", key)
+	if err != nil || got != "" {
+		t.Fatalf("GetMeta with a removal marker = (%q, %v), want (\"\", nil)", got, err)
+	}
+	if n := len(identityExecCalls(fake)); n != 1 {
+		t.Fatalf("exec calls = %d, want only the session read: the marker hides the global value", n)
+	}
+}
+
+func TestGetMetaIdentityEmptyOnlyWhenBothEnvironmentsUnset(t *testing.T) {
+	const key = "GC_INSTANCE_TOKEN"
+	fake, p := newIdentityReadProvider()
+	fake.setExecResult("worker", identitySessionRead(key), "", identityNoEntry(key))
+	fake.setExecResult("worker", identityGlobalRead(key), "", identityNoEntry(key))
+	got, err := p.GetMeta("worker", key)
+	if err != nil || got != "" {
+		t.Fatalf("GetMeta with both environments unset = (%q, %v), want (\"\", nil)", got, err)
+	}
+	if n := len(identityExecCalls(fake)); n != 2 {
+		t.Fatalf("exec calls = %d, want both reads", n)
+	}
+}
+
+func TestGetMetaIdentityTmuxFailuresStayUnavailable(t *testing.T) {
+	const key = "GC_INSTANCE_TOKEN"
+	type row struct {
+		name string
+		err  error
+	}
+	var rows []row
+	rows = append(rows,
+		row{"plain error without an exit status", errors.New("exec transport failed")},
+		row{"unknown-variable text without an exit status", errors.New("unknown variable: " + key)},
+	)
+	for _, shape := range []struct {
+		name string
+		code int
+		text string
+	}{
+		{"no server", 1, "no server running on /tmp/tmux-1000/default"},
+		{"no such session", 1, "no such session: main"},
+		{"older session wording", 1, "can't find session: main"},
+		{"no socket", 1, "error connecting to /tmp/tmux-1000/default (No such file or directory)"},
+		{"missing tmux binary", 127, "tmux: command not found"},
+	} {
+		rows = append(rows,
+			row{shape.name + " raw", execerr.CodeExitError{Err: errors.New(shape.text), Code: shape.code}},
+			row{shape.name + " wrapped", identityTmuxExit(shape.code, shape.text)},
+		)
+	}
+	for _, position := range []string{"session read", "global read after a session miss"} {
+		for _, r := range rows {
+			t.Run(position+"/"+r.name, func(t *testing.T) {
+				fake, p := newIdentityReadProvider()
+				wantCalls := 1
+				if position == "session read" {
+					fake.setExecResult("worker", identitySessionRead(key), "", r.err)
+				} else {
+					fake.setExecResult("worker", identitySessionRead(key), "", identityNoEntry(key))
+					fake.setExecResult("worker", identityGlobalRead(key), "", r.err)
+					wantCalls = 2
+				}
+				got, err := p.GetMeta("worker", key)
+				if !errors.Is(err, runtime.ErrRuntimeUnavailable) || got != "" {
+					t.Fatalf("GetMeta = (%q, %v), want (\"\", ErrRuntimeUnavailable)", got, err)
+				}
+				if n := len(identityExecCalls(fake)); n != wantCalls {
+					t.Errorf("exec calls = %d, want %d", n, wantCalls)
+				}
+			})
+		}
+	}
+}
+
+func TestGetMetaNonCapabilityKeysHaveNoGlobalFallback(t *testing.T) {
+	for _, key := range []string{"GC_SESSION_ID", "GC_RUNTIME_EPOCH"} {
+		t.Run(key, func(t *testing.T) {
+			fake, p := newIdentityReadProvider()
+			fake.setExecResult("worker", identitySessionRead(key), "", identityNoEntry(key))
+			fake.setExecResult("worker", identityGlobalRead(key), key+"=global-sentinel\n", nil)
+			got, err := p.GetMeta("worker", key)
+			if !errors.Is(err, runtime.ErrRuntimeUnavailable) || got != "" {
+				t.Fatalf("GetMeta(%s) = (%q, %v), want (\"\", ErrRuntimeUnavailable)", key, got, err)
+			}
+			for _, call := range identityExecCalls(fake) {
+				if slices.Contains(call.cmd, "-g") {
+					t.Errorf("ran a global read %v for a non-capability identity key", call.cmd)
+				}
+			}
+		})
+	}
+	t.Run("non-identity key", func(t *testing.T) {
+		const key = "SOME_OTHER_KEY"
+		fake, p := newIdentityReadProvider()
+		fake.setExecResult("worker", identitySessionRead(key), "", identityNoEntry(key))
+		fake.setExecResult("worker", identityGlobalRead(key), key+"=global-sentinel\n", nil)
+		got, err := p.GetMeta("worker", key)
+		if err != nil || got != "" {
+			t.Fatalf("GetMeta(%s) = (%q, %v), want (\"\", nil)", key, got, err)
+		}
+		for _, call := range identityExecCalls(fake) {
+			if slices.Contains(call.cmd, "-g") {
+				t.Errorf("ran a global read %v for a non-identity key", call.cmd)
+			}
+		}
+	})
 }
 
 func TestGetMetaUsesTheServingPodForIdentity(t *testing.T) {
@@ -1423,7 +1680,7 @@ func TestBuildPodEnvRemapsVars(t *testing.T) {
 	}
 	// Canonical Dolt connection vars should remain present, and local/controller
 	// endpoints should be reprojected to the in-cluster managed service target.
-	for _, key := range []string{"GC_DOLT_HOST", "GC_DOLT_PORT", "BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_PORT", "GC_DOLT_USER", "GC_DOLT_PASSWORD", "BEADS_DOLT_SERVER_USER", "BEADS_DOLT_PASSWORD"} {
+	for _, key := range []string{"GC_DOLT_HOST", "GC_DOLT_PORT", "BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_PORT"} {
 		if _, exists := envMap[key]; !exists {
 			t.Errorf("connection var %s should be preserved in agent pods", key)
 		}
@@ -1441,17 +1698,28 @@ func TestBuildPodEnvRemapsVars(t *testing.T) {
 		t.Errorf("BEADS_DOLT_SERVER_PORT = %q, want %q", envMap["BEADS_DOLT_SERVER_PORT"], podManagedDoltPort)
 	}
 
-	// Mail vars should be passed through to agent pods.
-	if envMap["GC_MAIL"] != "exec:mail" {
-		t.Errorf("GC_MAIL = %q, want exec:mail", envMap["GC_MAIL"])
+	// Credentials, mail and custom vars are private: they are not Pod-spec
+	// entries (a Pod spec is readable by anyone who can read pods) and reach the
+	// agent over exec stdin instead (secretenv.go).
+	private, err := privateEnvFromConfig(runtime.Config{Env: cfgEnv})
+	if err != nil {
+		t.Fatalf("privateEnvFromConfig: %v", err)
 	}
-	if envMap["GC_MCP_MAIL_URL"] != "http://localhost:8765" {
-		t.Errorf("GC_MCP_MAIL_URL = %q, want http://localhost:8765", envMap["GC_MCP_MAIL_URL"])
-	}
-
-	// Custom vars should be preserved.
-	if envMap["CUSTOM_VAR"] != "preserved" {
-		t.Errorf("CUSTOM_VAR = %q, want preserved", envMap["CUSTOM_VAR"])
+	for key, want := range map[string]string{
+		"GC_DOLT_USER":           "admin",
+		"GC_DOLT_PASSWORD":       "secret",
+		"BEADS_DOLT_SERVER_USER": "admin",
+		"BEADS_DOLT_PASSWORD":    "secret",
+		"GC_MAIL":                "exec:mail",
+		"GC_MCP_MAIL_URL":        "http://localhost:8765",
+		"CUSTOM_VAR":             "preserved",
+	} {
+		if _, exists := envMap[key]; exists {
+			t.Errorf("private var %s must not be a Pod-spec entry", key)
+		}
+		if private[key] != want {
+			t.Errorf("private set %s = %q, want %q", key, private[key], want)
+		}
 	}
 
 	// GC_TMUX_SESSION should be added.
