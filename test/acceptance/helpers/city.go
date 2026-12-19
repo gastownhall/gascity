@@ -74,18 +74,26 @@ func NewCityAt(t *testing.T, env *Env, cityDir string) *City {
 // on pinned bd's proxy-open stall (runInit).
 func (c *City) Init(provider string) {
 	c.t.Helper()
+	c.InitCosted(provider)
+}
+
+// InitCosted is Init that also returns what gc init cost, summed over a retry
+// (runInitCosted).
+func (c *City) InitCosted(provider string) Cost {
+	c.t.Helper()
 	args := []string{"init", "--skip-provider-readiness"}
 	if provider != "" {
 		args = append(args, "--provider", provider)
 	}
 	args = append(args, c.Dir)
-	out, err := c.runInit(args...)
+	out, cost, err := c.runInitCosted(args...)
 	if err != nil {
 		c.t.Fatalf("gc init failed: %v\n%s", err, out)
 	}
 	c.t.Cleanup(func() {
 		c.cleanupRuntime()
 	})
+	return cost
 }
 
 // InitSingleStore is Init with --storage=single: the city keeps every storage

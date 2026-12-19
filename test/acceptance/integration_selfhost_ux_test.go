@@ -81,14 +81,19 @@ func TestSelfhostUX_BinaryDriftRestart(t *testing.T) {
 	}
 }
 
+// TestSelfhostUX_OpInitFastPath holds gc init to a CPU budget, not a wall-clock
+// one: on a loaded host the same init takes 8-26 s of wall time at about 1 s of
+// CPU (ga-cgrgfxvq, tracker ga-vkhfnj), so a wall budget failed on host load
+// alone. The wall clock keeps only a backstop that catches a hang. Both limits
+// are env-tunable.
 func TestSelfhostUX_OpInitFastPath(t *testing.T) {
-	budget := durationFromEnv(t, "GC_TEST_GC_INIT_FAST_BUDGET", 5*time.Second)
+	cpuBudget := durationFromEnv(t, "GC_TEST_GC_INIT_FAST_BUDGET", 5*time.Second)
+	wallBackstop := durationFromEnv(t, "GC_TEST_GC_INIT_FAST_WALL_BACKSTOP", 60*time.Second)
 	c := helpers.NewCity(t, testEnv)
 
-	start := time.Now()
-	c.Init("claude")
-	if elapsed := time.Since(start); elapsed > budget {
-		t.Fatalf("gc init took %s, want <= %s", elapsed, budget)
+	cost := c.InitCosted("claude")
+	if err := helpers.CheckInitCost(cost, cpuBudget, wallBackstop); err != nil {
+		t.Fatal(err)
 	}
 }
 

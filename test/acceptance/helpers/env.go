@@ -510,17 +510,22 @@ func reservePort() (int, error) {
 
 // RunGC runs the gc binary with the given args in the given environment.
 func RunGC(env *Env, dir string, args ...string) (string, error) {
+	out, _, err := RunGCCosted(env, dir, args...)
+	return out, err
+}
+
+// RunGCCosted is RunGC that also returns what the run cost (runCosted).
+func RunGCCosted(env *Env, dir string, args ...string) (string, Cost, error) {
 	gcPath, err := ResolveGCPath(env)
 	if err != nil {
-		return "", err
+		return "", Cost{}, err
 	}
 	cmd := exec.Command(gcPath, args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
 	cmd.Env = env.List()
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	return runCosted(cmd)
 }
 
 // RunGCStreams runs gc and returns stdout and stderr separately. Use this

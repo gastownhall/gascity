@@ -70,9 +70,22 @@ func initRecoveringBDProxyOpenStall(init func() (string, error), armed func() bo
 // what the caller set up.
 func (c *City) runInit(args ...string) (string, error) {
 	c.t.Helper()
+	out, _, err := c.runInitCosted(args...)
+	return out, err
+}
+
+// runInitCosted is runInit that also returns what gc init cost: the sum over
+// every attempt, so a retry's work counts.
+func (c *City) runInitCosted(args ...string) (string, Cost, error) {
+	c.t.Helper()
+	var total Cost
 	startedEmpty := dirIsEmpty(c.Dir)
-	return initRecoveringBDProxyOpenStall(
-		func() (string, error) { return RunGC(c.Env, "", args...) },
+	out, err := initRecoveringBDProxyOpenStall(
+		func() (string, error) {
+			out, cost, err := RunGCCosted(c.Env, "", args...)
+			total = total.Add(cost)
+			return out, err
+		},
 		func() bool { return startedEmpty },
 		func() error { return resetBDProxiedCity(c.Dir) },
 		func(out string) {
@@ -80,6 +93,7 @@ func (c *City) runInit(args ...string) (string, error) {
 				strings.Join(args, " "), out, bdScopeLogTails(c.Dir))
 		},
 	)
+	return out, total, err
 }
 
 // dirIsEmpty reports whether dir exists and has no entries.
