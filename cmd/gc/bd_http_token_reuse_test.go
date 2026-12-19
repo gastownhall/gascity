@@ -896,9 +896,9 @@ func TestHTTPTokenEnvForBdCommandIgnoresAmbientStaticTokenItDoesNotCarry(t *test
 
 // connectedHTTPCityForDoBd is an http city whose bd records, per call, its
 // first argument and the bearer it was handed.
-func connectedHTTPCityForDoBd(t *testing.T) (city, seen string) {
+func connectedHTTPCityForDoBd(t *testing.T) (seen string) {
 	t.Helper()
-	city, _ = writeConnectedHTTPCity(t, "")
+	city, _ := writeConnectedHTTPCity(t, "")
 	seen = filepath.Join(t.TempDir(), "seen")
 	script := "#!/bin/sh\necho \"$1 tok=${BEADS_HTTP_TOKEN#*=}\" >> '" + seen + "'\necho '[]'\n"
 	binDir := t.TempDir()
@@ -913,7 +913,7 @@ func connectedHTTPCityForDoBd(t *testing.T) (city, seen string) {
 	origCityFlag, origRigFlag := cityFlag, rigFlag
 	t.Cleanup(func() { cityFlag, rigFlag = origCityFlag, origRigFlag })
 	cityFlag, rigFlag = "", ""
-	return city, seen
+	return seen
 }
 
 func readSeenLines(t *testing.T, seen string) []string {
@@ -927,7 +927,7 @@ func readSeenLines(t *testing.T, seen string) []string {
 
 // `gc bd` on an http scope hands its bd the cached token.
 func TestDoBdPassthroughCarriesHTTPToken(t *testing.T) {
-	_, seen := connectedHTTPCityForDoBd(t)
+	seen := connectedHTTPCityForDoBd(t)
 	minter := &fakeHTTPTokenMinter{outputs: []string{`{"access_token":"tok-gcbd","expires_in":90}`}}
 	installTestHTTPTokenBroker(t, minter, newTestClock())
 
@@ -947,7 +947,7 @@ func TestDoBdPassthroughCarriesHTTPToken(t *testing.T) {
 // `gc bd show <id> --watch` outlives a cached token and bd 1.4 cannot refresh
 // a fixed one, so it keeps the token command and gets no token.
 func TestDoBdWatchKeepsTheTokenCommand(t *testing.T) {
-	_, seen := connectedHTTPCityForDoBd(t)
+	seen := connectedHTTPCityForDoBd(t)
 	minter := &fakeHTTPTokenMinter{outputs: []string{`{"access_token":"tok-gcbd","expires_in":90}`}}
 	installTestHTTPTokenBroker(t, minter, newTestClock())
 
