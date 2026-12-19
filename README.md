@@ -52,7 +52,7 @@ a signed-in CLI (Claude Code, Codex or Gemini). Use fresh directories for
 `~/my-city` and `~/hello-world`. If either exists, pick unused names and
 substitute them throughout, including in the sling target and run URL.
 
-**1. Install Gas City.** Homebrew brings `bd`, `dolt`, `tmux`, `jq` and `flock`.
+**1. Install Gas City.** Homebrew brings `bd`, `dolt`, `tmux`, `jq` and, on macOS, `flock`.
 If Oh My Zsh aliases `gc` to `git commit`, run `unalias gc` first.
 
 ```bash

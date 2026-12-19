@@ -114,11 +114,11 @@ A new city takes a few minutes to finish setting up after `gc init`. Until it
 does, these signals are normal and need no action:
 
 - `gc init`'s output can end at `Adopting sessions...`.
-- `gc status` can list agents as `unknown (partial status)` and print
+- `gc status` can list agents as `unknown  (partial status)` and print
   `bead cache unavailable` or `session snapshot timed out`.
 - `gc doctor` can report the store as not running.
-- A dashboard run page can say "run projection is warming"; refresh it after a
-  minute.
+- A dashboard run page can say "This run may still be being recorded" or
+  "Loading formula run."; refresh it after a minute.
 
 If any of these persist after ten minutes, run `gc doctor`.
 
@@ -378,8 +378,8 @@ refuse a `bd` outside that range, and `gc doctor` reports it as the
 bd (found v1.2.4; this gc supports bd >= 1.3.0 and < 1.5.0)
 ```
 
-A city or rig attached to Beads Cloud with `bd connect` needs `bd` 1.4.0 or
-newer: `bd` 1.3.x cannot open a `bd connect` folder.
+A city or rig attached to Beads Cloud with `bd connect` needs a `bd` 1.4.x release (1.4.0 or newer, below 1.5.0):
+`bd` 1.3.x cannot open a `bd connect` folder.
 
 - **Unexpected version?** Check `which -a bd`, `BD_BIN` and any `BD_BIN` or
   `PATH` in `[workspace.env]`. Run `gc doctor` in the city and look for

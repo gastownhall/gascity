@@ -127,7 +127,8 @@ Under **Formula Graph**, look for **Write greet.sh** and **Write a black-box
 test**. Both can show `RUNNING` together. **Run the test and report the
 result** stays `PENDING` until both writers show `DONE`.
 
-If the page says `run projection is warming`, refresh after a minute.
+If the page says "This run may still be being recorded" or "Loading formula
+run.", refresh after a minute.
 If all three agents show `DONE` but **Finalize workflow** stays `READY`,
 [finish the run](/getting-started/troubleshooting#finalize-workflow-is-stuck).
 

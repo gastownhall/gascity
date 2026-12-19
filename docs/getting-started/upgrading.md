@@ -36,13 +36,13 @@ which -a bd
 
 | Your goal | What to do |
 |---|---|
-| Already on Gas City 1.5.2 or 1.5.3 | Upgrade `gc` and nothing else. Each store keeps the Beads schema it has. |
+| Already on Gas City 1.5.2 or 1.5.3 | Upgrade `gc` and nothing else, then run `gc start ~/my-city` to pick up the new binary. Each store keeps the Beads schema it has. With Homebrew, read the Homebrew row first: `brew upgrade gascity` can upgrade Beads and Dolt too. |
 | Keep `bd` 1.3.x | Install only the [1.5.4 binary](/getting-started/installation#direct-download). Check `gc version` and `bd version`, then run `gc start ~/my-city` to pick up the new binary. Leave the stores alone. |
 | Move from `bd` 1.3.x to 1.4.x | Install `gc` 1.5.4 first. Keep the old `bd` and Dolt for the backup below. |
 | Upgrade with Homebrew | **Stop and back up first**, even before `brew upgrade gascity`. Homebrew can upgrade Beads and Dolt in the same operation. |
 | Already installed `bd` 1.4.x | Stop the city and supervisor. Back up now and install `gc` 1.5.4 before migrating. A copy taken after 1.4 opened a store can help retry a failed migration, but cannot guarantee a return to 1.3. |
 | Coming from `bd` 1.2.x or earlier | Start with the [Beads upgrade notes](https://github.com/gastownhall/beads/blob/v1.4.0/CHANGELOG.md). Gas City 1.5.4 requires at least `bd` 1.3.0. |
-| City or rig attached to Beads Cloud with `bd connect` | Use `bd` 1.4.0 or newer: `bd` 1.3.x cannot open a `bd connect` folder. The project lives on the server, so there is no local store to back up or migrate, and the schema check skips it. |
+| City or rig attached to Beads Cloud with `bd connect` | Use a `bd` 1.4.x release (1.4.0 or newer, below 1.5.0): `bd` 1.3.x cannot open a `bd connect` folder. The project lives on the server, so there is no local store to back up or migrate, and the schema check skips it. |
 
 If you split your stores with Gas City 1.5.0, check the
 [1.5.1 upgrade notes](https://github.com/gastownhall/gascity/releases/tag/v1.5.1#upgrading-notes)
@@ -201,5 +201,5 @@ Moving it to the `bd`-owned topology is optional, is a separate step, and
 **cannot be reversed**, so take a fresh backup first and finish the schema
 migration above before you start. `gc beads city migrate-proxied` performs
 the move; the
-[migration runbook](https://github.com/gastownhall/gascity/blob/main/engdocs/runbooks/beads-migrate-proxied.md)
+[migration runbook](https://github.com/gastownhall/gascity/blob/v1.5.4/engdocs/runbooks/beads-migrate-proxied.md)
 covers the procedure, what it refuses, and how to verify it.

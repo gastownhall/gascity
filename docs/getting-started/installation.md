@@ -12,7 +12,8 @@ Gas City. Back up every store before running the upgrade.
 ## Homebrew (recommended)
 
 For a first install on macOS or Linux, [Homebrew](https://brew.sh) installs
-Gas City, Beads, Dolt, tmux, jq and flock together. If Oh My Zsh uses `gc`
+Gas City, Beads, Dolt, tmux and jq together, plus flock on macOS
+(Linux has it in util-linux). If Oh My Zsh uses `gc`
 for `git commit`, run `unalias gc` first or [remove the alias permanently](/getting-started/troubleshooting#oh-my-zsh-git-plugin-hides-gc).
 
 ```bash
@@ -41,7 +42,7 @@ Run its command in your terminal to check that you can start a session.
 Agents also need `python3` on your `PATH` to claim tasks.
 
 For a new city, use Beads (`bd`) 1.4.x and a stable Dolt release (2.6.0 or newer).
-A city or rig attached to Beads Cloud with `bd connect` needs `bd` 1.4.0 or newer.
+A city or rig attached to Beads Cloud with `bd connect` needs a `bd` 1.4.x release (1.4.0 or newer, below 1.5.0).
 For an existing city, match the tools to your Gas City build.
 
 | Gas City | Supported Beads | Minimum Dolt |

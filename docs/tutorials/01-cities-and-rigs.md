@@ -51,8 +51,7 @@ Agent: 1
 [3/8] Writing default prompts
 [4/8] Writing pack.toml
 [5/8] Writing city configuration
-Welcome to Gas City!
-Initialized city "my-city" with default provider "claude".
+Created gascity config (Level 1) in "my-city".
 [6/8] Checking provider readiness
 [7/8] Registering city with supervisor
 Registered city 'my-city' (/Users/csells/my-city)
@@ -77,8 +76,11 @@ To skip the prompts, supply the provider explicitly:
 $ gc init ~/my-city --default-provider claude
 ```
 
-Gas City created the city directory, registered it, and started it. Look
-inside:
+Gas City created the city directory, registered it, and started it.
+
+## Looking inside
+
+Look inside the city:
 
 ```shell
 ~

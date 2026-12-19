@@ -73,17 +73,21 @@ Total: 11 issues (11 open, 0 in progress)
 Status: ○ open  ◐ in_progress  ● blocked  ✓ closed  ❄ deferred
 ```
 
-The leading glyph is status, followed by ID, priority (`P2`), and title. Pass
-`--flat` for a single-level list, `--all` to include closed beads. Your
-inventory will differ — these three are created later on this page, and yours
-also holds any work from earlier tutorials. The shape is what matters.
+The seven `pancakes` beads come from cooking the formula in
+[Tutorial 05](/tutorials/05-formulas): a root bead (`mc-79s`), one bead per
+step, and the `Finalize workflow` control step the v2 compiler appends. Each is
+an independent top-level bead with its own ID; ordering lives in dependency
+edges (below). The leading glyph is status, followed by ID, priority (`P2`),
+and title. Pass `--flat` for a single-level list, `--all` to include closed
+beads. Your inventory will differ — `Refactor auth module`, `Sprint 42`, and
+`Update API docs` are created later on this page. The shape is what matters.
 
-If your list includes workflow or session beads, run `gc storage status`.
-Gas City 1.5.4 keeps all beads in the work ledger by default. A
-[split city](/getting-started/how-gas-city-works#bead) keeps infrastructure
-beads in SQLite instead. Raw `bd` reads only the work ledger. Use
-`gc bd show` with the ID printed by Gas City to inspect a workflow in either
-layout.
+Gas City 1.5.4 keeps all beads in the work ledger by default, so `bd list`
+also shows the workflow and the mayor's session bead. Run `gc storage status`
+to check your city. A [split city](/getting-started/how-gas-city-works#bead)
+keeps infrastructure beads in SQLite instead, and raw `bd` reads only the work
+ledger. Use `gc bd show` with the ID printed by Gas City to inspect a workflow
+in either layout.
 
 Every bead has:
 
