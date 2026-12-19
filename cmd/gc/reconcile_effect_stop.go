@@ -33,7 +33,9 @@ import (
 //     with nothing live, C8.8 alone (confirmStopped). Stop's return decides
 //     nothing; the fresh read after it does. A corpse counts as stopped, and
 //     the Call removes it under the corpse exception, by exact session
-//     object, when L3 passes; an attached corpse stays.
+//     object, when L3 passes; an attached corpse stays. A signaled request's
+//     confirmed stop then gives back the claims the seat's drain-ack held for
+//     it (releaseHeldClaims), before the finalize reads the seat's work.
 //  3. The finalize (D4): the intent's builder (Finish), else finalizePatch,
 //     on the close-gate work read live (none for an idle stop). A close lands as the premise close
 //     (closeSection); any other finalize is one CAS that writes its patch
@@ -110,6 +112,10 @@ type stopPlan struct {
 	// stalled is the claim an execution-stalled drain was requested for (the
 	// backstop's marker), which a confirmed stop gives back (v5.10x).
 	stalled stalledClaim
+	// held is the row whose drain-ack's held claims a confirmed stop gives
+	// back (releaseHeldClaims): a signaled request's row, zero for any other
+	// stop.
+	held session.Info
 }
 
 // stalledClaim is the claim an execution-stalled stop gives back: its bead
@@ -179,6 +185,9 @@ func stopDecide(v txView) txStep {
 	if stopReason(v.It) == executionStalledDrainReason && x7Releases(v.World, v.Meta) {
 		plan.stalled = stalledClaimOf(v.Row, v.Meta)
 	}
+	if signaledStop(v.It) {
+		plan.held = v.Row
+	}
 	switch rt := v.RT; rt.Class {
 	case rtAbsent:
 		return txStep{Pass: plan}
@@ -234,6 +243,7 @@ func stopCall(ctx context.Context, c txCaps, p stopPlan) (stopped, error) {
 	sp, now := c.stop.sp, c.stop.clock.Now
 	switch {
 	case p.foreign:
+		releaseHeldClaims(c.release, p.held, now())
 		return stopped{Confirmed: true}, nil
 	case p.verdict.Proceed:
 		v, ok := stopFenced(ctx, sp, p.verdict, p.names, now)
@@ -242,6 +252,7 @@ func stopCall(ctx context.Context, c txCaps, p stopPlan) (stopped, error) {
 		}
 		if ok {
 			clearRestartMarker(sp, p)
+			releaseHeldClaims(c.release, p.held, now())
 			releaseStalledClaim(c.release, p.stalled)
 		}
 		return stopped{Confirmed: ok, Performed: v.Proceed, Reason: v.Reason}, nil
@@ -253,8 +264,39 @@ func stopCall(ctx context.Context, c txCaps, p stopPlan) (stopped, error) {
 		removeCorpse(ctx, *k, now())
 	}
 	clearRestartMarker(sp, p)
+	releaseHeldClaims(c.release, p.held, now())
 	releaseStalledClaim(c.release, p.stalled)
 	return stopped{Confirmed: true}, nil
+}
+
+// signaledStop reports the stop of a signaled stop request, A4's verb or
+// its finalize: a drain's exit. Every other stop is direct (an
+// operator-dormant row's, an idle timeout's, a restart's, a fresh cycle's)
+// and leaves the row its seat.
+func signaledStop(it intent) bool {
+	return it.Kind == intentStop && (strings.HasPrefix(it.Reason, decideStopVerb) || strings.HasPrefix(it.Reason, decideStopFinalize))
+}
+
+// releaseHeldClaims gives back, after the confirmed stop of a signaled
+// request, the claims row's drain-ack gave up and left assigned to it,
+// marked gc.release_on_stop, while its runtime still ran
+// (holdDrainAckClaimsForStop). The confirmed stop is what they were held
+// for: until it, no other session could take work whose seat might still be
+// running it. The release is releaseHeldForStop's, legacy's own at its
+// drain-ack finalize: it writes gc.released_from and gc.released_at on each
+// claim it gives back, and keeps a claim the seat started since its ack. The
+// finalize's work read then finds the seat free of them, so a pool seat
+// closes and a fresh seat takes them, where a seat left asleep holding one
+// would be woken on a claim it had given up. It runs before
+// releaseStalledClaim, so a claim both name is given back as the one the
+// ack gave up, with the move written on it. Best effort: a claim it cannot
+// release stays assigned, and the finalize reads it as the seat's work. A
+// stop with no release capability (a drift restart's) gives nothing back.
+func releaseHeldClaims(r *closeReleases, row session.Info, now time.Time) {
+	if r == nil || strings.TrimSpace(row.ID) == "" {
+		return
+	}
+	releaseHeldForStop(seatWorkFor(r.legs, releaseScope(row, r.cfg)), row, now, r.stderr)
 }
 
 // workLadderOn reports whether w's city runs the work ladder ([daemon]
