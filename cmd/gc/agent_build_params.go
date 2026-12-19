@@ -85,6 +85,8 @@ type agentBuildParams struct {
 	// materialization in a single desired-state build. Existing session beads
 	// may still be reused, and dependency-floor prerequisites are exempt.
 	poolSessionCreateBudget *poolplan.CreateBudget
+	// poolSessionCreateFairShareSeed is reused when eligibility releases reservations.
+	poolSessionCreateFairShareSeed uint64
 
 	// retiredPoolSeats holds, by session bead ID, the pool seats legacy
 	// realization retired this build to free a slot of a full pool
