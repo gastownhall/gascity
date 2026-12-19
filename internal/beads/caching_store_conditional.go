@@ -11,6 +11,11 @@ import (
 // This file holds CachingStore's ConditionalWriter forwarding. The cache
 // rule for fenced writes is: forward, and EVICT — never patch, never adopt.
 //
+// The eviction removes the row from serving but not from close accounting: a
+// held open row is kept as the id's close baseline (evictedOpen), so a close
+// that landed behind the cache before the write was rejected stays
+// announcable by a later reconcile pass (gastownhall/gascity#5370).
+//
 // Failure side: the unconditional write paths optimistically patch the cached
 // clone when the post-write refresh fails; a conditional-write port of that
 // fallback is poison, because the patch cannot synthesize the new revision,
@@ -406,7 +411,9 @@ func (ev conditionalEviction) postWriteRevision(b Bead, expectedRevision int64) 
 }
 
 // evictForConditionalWrite removes the cached entry so the next Get re-reads
-// the backing store and re-primes (the dirty flag routes it there).
+// the backing store and re-primes (the dirty flag routes it there). A held
+// open row is first kept as the id's close baseline (evictedOpen), so the
+// eviction removes the row from serving but not from close accounting.
 // noteLocalMutationLocked keeps a concurrent scan's merge-back from
 // re-installing its stale row as CLEAN; prime's concurrent-mutation branch
 // re-adds a missing id only when no local write followed its snapshot, and
@@ -440,7 +447,9 @@ func (c *CachingStore) evictForConditionalUpdate(id string, opts UpdateOpts) con
 // the row it is about to evict, and reports whether the write owns it: a close
 // a concurrent read already installed and announced is not announced again,
 // and one a read queued is announced by the write instead of the queue. A read
-// after the eviction finds no held row, so it queues nothing.
+// after the eviction finds no held row, so it queues nothing. The baseline the
+// eviction just recorded is dropped for the same reason: the write's claim
+// owns the close, so no later pass may announce it again.
 func (c *CachingStore) evictForConditionalClose(id string, generation uint64) (conditionalEviction, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -448,12 +457,18 @@ func (c *CachingStore) evictForConditionalClose(id string, generation uint64) (c
 	// revision), so it is a new close whatever was announced before.
 	own := c.claimCloseIntentLocked(id, generation, nil, true, false)
 	ev := c.evictForConditionalWriteLocked(id)
+	delete(c.evictedOpen, id)
 	ev.closing = true
 	return ev, own
 }
 
-// evictForConditionalWriteLocked is evictForConditionalWrite's body. Caller
-// must hold c.mu in write mode.
+// evictForConditionalWriteLocked is evictForConditionalWrite's body. The
+// eviction removes the row from serving but not from close accounting: a held
+// open row is first kept as the id's close baseline (evictedOpen), so a close
+// or delete that landed behind the cache between the write's read and its
+// rejection stays announcable by a later reconcile pass. Evicting an id that
+// is not held (a repeated rejection) leaves any existing baseline as is.
+// Caller must hold c.mu in write mode.
 func (c *CachingStore) evictForConditionalWriteLocked(id string) conditionalEviction {
 	deps, hadDeps := c.deps[id]
 	row, cached := c.beads[id]
@@ -469,6 +484,9 @@ func (c *CachingStore) evictForConditionalWriteLocked(id string) conditionalEvic
 		row:      cloneBead(row),
 	}
 	ev.seq = c.noteLocalMutationLocked(id)
+	if cached && row.Status != "closed" {
+		c.noteEvictedOpenLocked(id, row)
+	}
 	delete(c.beads, id)
 	delete(c.deps, id)
 	c.dirty[id] = struct{}{}
@@ -476,6 +494,16 @@ func (c *CachingStore) evictForConditionalWriteLocked(id string) conditionalEvic
 	c.markFreshLocked(c.clockNow())
 	c.updateStatsLocked()
 	return ev
+}
+
+// noteEvictedOpenLocked keeps row, the held open row a conditional write's
+// eviction is removing, as id's close baseline (evictedOpen). Caller must hold
+// c.mu in write mode.
+func (c *CachingStore) noteEvictedOpenLocked(id string, row Bead) {
+	if c.evictedOpen == nil {
+		c.evictedOpen = make(map[string]Bead)
+	}
+	c.evictedOpen[id] = cloneBead(row)
 }
 
 // revisionMoved reports whether b can be the row a successful fenced write
