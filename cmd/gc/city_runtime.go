@@ -2477,6 +2477,11 @@ func (cr *CityRuntime) runNudgeMailSweepWatchdog(cfg *config.City, now time.Time
 	if _, err := openNudgeQueue(cr.cityPath, nudgeStore).Queue.Maintain(context.Background(), now); err != nil && cr.stderr != nil {
 		fmt.Fprintf(cr.stderr, "%s: nudge-mail-sweep watchdog: nudge queue maintenance: %v\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
 	}
+	// Dead-letter the nudges fenced to retired sessions (#4534): a pending
+	// item whose session closed for good would otherwise wait out its TTL
+	// with no seat ever claiming it. Best-effort on this pass's stores; a
+	// failure is reported and retried by the next tick.
+	cr.reportRetiredSessionSweep(sweepRetiredSessionNudges(cr.cityPath, cfg, nudgeStore, stores.Sessions(), now))
 	// Load nudge state to protect live nudge IDs. A missing state file is not an
 	// error (LoadState returns empty state), so any error here is a real
 	// read/parse failure: fail closed and skip this sweep rather than sweeping
