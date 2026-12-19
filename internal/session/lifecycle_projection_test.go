@@ -340,6 +340,7 @@ func TestProjectLifecycleRuntimeLivenessProjection(t *testing.T) {
 		wantRuntime         RuntimeProjection
 		wantReconciledState State
 		wantReset           bool
+		wantHeld            bool
 	}{
 		{
 			name: "alive runtime heals advisory state to awake",
@@ -515,11 +516,106 @@ func TestProjectLifecycleRuntimeLivenessProjection(t *testing.T) {
 			wantRuntime:         RuntimeProjectionStartRequested,
 			wantReconciledState: StateStartPending,
 		},
+		{
+			// An operator suspend leaves the runtime up until the user-hold
+			// drain stops it; healing the row to awake in that window would
+			// rewrite the suspend as awake until the drain lands (PR #9355).
+			name: "alive suspended runtime under an active hold stays suspended",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: "suspended",
+				HeldUntil:   now.Add(time.Hour).Format(time.RFC3339),
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateSuspended,
+			wantHeld:            true,
+		},
+		{
+			name: "alive suspended runtime with a lapsed hold heals to awake",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: "suspended",
+				HeldUntil:   now.Add(-time.Minute).Format(time.RFC3339),
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+		},
+		{
+			name: "alive suspended runtime without a hold heals to awake",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: "suspended",
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+		},
+		{
+			name: "alive suspended runtime whose hold ends now heals to awake",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: "suspended",
+				HeldUntil:   now.Format(time.RFC3339),
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+		},
+		{
+			name: "alive suspended runtime with an unparseable hold heals to awake",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: "suspended",
+				HeldUntil:   "not-a-time",
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+		},
+		{
+			// A suspend that landed mid-start keeps the awake projection
+			// that recoverRunningPendingCreate rolls the start back through.
+			name: "alive suspended runtime mid-start under an active hold heals to awake",
+			input: LifecycleInput{
+				Status:             "open",
+				StoredState:        "suspended",
+				HeldUntil:          now.Add(time.Hour).Format(time.RFC3339),
+				PendingCreateClaim: true,
+				Runtime:            RuntimeFacts{Observed: true, Alive: true},
+				Now:                now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+			wantHeld:            true,
+		},
+		{
+			name: "alive asleep runtime under an active hold heals to awake",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: "asleep",
+				HeldUntil:   now.Add(time.Hour).Format(time.RFC3339),
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+			wantHeld:            true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			view := ProjectLifecycle(tt.input)
+			if got := view.HasBlocker(BlockerHeld); got != tt.wantHeld {
+				t.Fatalf("HasBlocker(held) = %v, want %v (blockers %v)", got, tt.wantHeld, view.Blockers)
+			}
 			if view.RuntimeProjection != tt.wantRuntime {
 				t.Fatalf("RuntimeProjection = %q, want %q", view.RuntimeProjection, tt.wantRuntime)
 			}
@@ -1120,6 +1216,53 @@ func TestPreserveConversationOnRuntimeLoss(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := PreserveConversationOnRuntimeLoss(tt.info); got != tt.want {
 				t.Fatalf("preserve = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestProjectLifecycleAliveSuspendedFollowsHeldBlocker pins the alive
+// suspended guard to the BlockerHeld window: across held_until values, an
+// alive, suspended, unclaimed row reconciles to suspended exactly when the
+// projection reports the held blocker.
+func TestProjectLifecycleAliveSuspendedFollowsHeldBlocker(t *testing.T) {
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name      string
+		heldUntil string
+		wantHeld  bool
+	}{
+		{name: "empty", heldUntil: ""},
+		{name: "unparseable", heldUntil: "not-a-time"},
+		{name: "past", heldUntil: now.Add(-time.Minute).Format(time.RFC3339)},
+		{name: "exactly now", heldUntil: now.Format(time.RFC3339)},
+		{name: "just after now", heldUntil: now.Add(time.Second).Format(time.RFC3339), wantHeld: true},
+		{name: "far future", heldUntil: now.AddDate(100, 0, 0).Format(time.RFC3339), wantHeld: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			view := ProjectLifecycle(LifecycleInput{
+				Status:      "open",
+				StoredState: "suspended",
+				HeldUntil:   tt.heldUntil,
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			})
+			held := view.HasBlocker(BlockerHeld)
+			if held != tt.wantHeld {
+				t.Fatalf("HasBlocker(held) = %v, want %v", held, tt.wantHeld)
+			}
+			if suspended := view.ReconciledState == StateSuspended; suspended != held {
+				t.Fatalf("ReconciledState = %q while HasBlocker(held) = %v; want suspended exactly when held", view.ReconciledState, held)
+			}
+			var wantHeldUntil time.Time
+			if parsed, err := time.Parse(time.RFC3339, tt.heldUntil); err == nil {
+				wantHeldUntil = parsed
+			}
+			if !view.HeldUntil.Equal(wantHeldUntil) {
+				t.Fatalf("HeldUntil = %v, want %v", view.HeldUntil, wantHeldUntil)
 			}
 		})
 	}
