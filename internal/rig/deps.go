@@ -90,6 +90,22 @@ type Deps struct {
 	// PrepareAdopt readies provider state for --adopt (cmd/gc
 	// prepareRigAdoptProviderState). nil = skip; only consulted when req.Adopt.
 	PrepareAdopt func(cityPath, rigPath string) error
+	// ReadStorePrefix returns the issue prefix the bd store at rigPath records
+	// in its own config table (cmd/gc readAdoptedStoreIssuePrefix). bd keeps a
+	// store's prefix there and leaves .beads/config.yaml a commented template,
+	// so --adopt asks the store when config.yaml records none. It is consulted
+	// only on --adopt, only when config.yaml has no prefix and
+	// .beads/metadata.json exists. ("", nil) means the store records none. nil =
+	// config.yaml is the only source.
+	ReadStorePrefix func(rigPath string) (string, error)
+	// AdoptReadsStorePrefix reports whether --adopt of the store at rigPath
+	// takes the store's own issue prefix (#8601): the prefix default, the
+	// stored prefix, the mixed-case refusal and ReadStorePrefix. On the v1.5.x
+	// hotfix line cmd/gc answers true only for an http scope
+	// (gastownhall/gascity#10101 items 3 and 4), so every other adopt keeps
+	// v1.5.3's config.yaml-only guards byte-identical. nil = every scope, as on
+	// main.
+	AdoptReadsStorePrefix func(rigPath string) bool
 	// StoreContract reports whether the city uses the bd store contract (cmd/gc
 	// cityUsesBdStoreContract). It is a func, not a bool, because InitStore can
 	// seed provider state mid-flow and the flow re-evaluates it after init. nil =
@@ -135,6 +151,14 @@ type ProvisionRequest struct {
 	// and has no remote/API surface: a rig registered through the control plane
 	// must live somewhere that survives a controller replacement.
 	AllowEphemeralPath bool
+	// AdoptBdConnected lets a fresh add of a folder `bd connect` attached to a
+	// remote project (metadata.json "backend": "http" plus the gitignored
+	// .beads/http_target.json sidecar bd connect writes on this machine) adopt
+	// it without Adopt (gastownhall/gascity#10101 item 2). Only the local CLI
+	// sets it: an API add, and above all a folder the API just cloned, never
+	// adopts a store it did not ask for, since a cloned repo could carry a
+	// committed sidecar naming any server.
+	AdoptBdConnected bool
 }
 
 // ProvisionResult carries the structured outcome the caller renders (CLI
@@ -143,6 +167,8 @@ type ProvisionRequest struct {
 type ProvisionResult struct {
 	// Deferred reports that bead-store init was punted to the controller.
 	Deferred bool
+	// Adopted mirrors ProvisionContext.Adopted.
+	Adopted bool
 	// Warnings holds warn-and-continue messages (non-fatal steps).
 	Warnings []string
 	// Steps is the ordered progress trace (also delivered live via Deps.OnStep).
@@ -167,6 +193,10 @@ type ProvisionContext struct {
 	RigPath  string
 	Rig      config.Rig
 	Deferred bool
+	// Adopted reports that the add registered an existing store rather than
+	// initializing one: an explicit Adopt, or the implicit adopt of a
+	// bd-connected folder (ProvisionRequest.AdoptBdConnected).
+	Adopted bool
 	// Cfg is the post-write effective config (nextCfg). Treat it as
 	// read-only-except-Rigs: it is a shallow copy of the caller's config (or, on
 	// a plain re-add, the caller's config itself), so mutating a nested field

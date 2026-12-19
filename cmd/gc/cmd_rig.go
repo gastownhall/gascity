@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/builtinpacks"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -104,7 +106,12 @@ Use --start-suspended to add the rig in a suspended state (dormant-by-default).
 The rig's agents won't spawn until explicitly resumed with "gc rig resume".
 
 Use --adopt to register a directory that already has a fully initialized
-.beads/ directory (must include both metadata.json and config.yaml).
+.beads/ directory (must include both metadata.json and config.yaml). For an
+http store (bd connect), the rig takes the store's own issue prefix, from
+.beads/config.yaml or, when that records none, from the store; --prefix, if
+given, must match.
+A directory that "bd connect" attached to a remote project (metadata.json
+"backend": "http") is adopted without --adopt.
 For managed-Dolt rigs, runs an idempotent config sync (registers types.custom
 and other config into the DB, never destructively reinitializes). The git repo
 check remains informational.`,
@@ -215,7 +222,7 @@ check remains informational.`,
 	}
 	cmd.Flags().StringArrayVar(&includes, "include", nil, "pack source or pack name for rig agents (repeatable; writes canonical rig imports)")
 	cmd.Flags().StringVar(&nameFlag, "name", "", "rig name (default: directory basename, or git URL basename for --git-url)")
-	cmd.Flags().StringVar(&prefixFlag, "prefix", "", "bead ID prefix (default: derived from name)")
+	cmd.Flags().StringVar(&prefixFlag, "prefix", "", "bead ID prefix (default: derived from name; with --adopt of an http store, the store's)")
 	cmd.Flags().StringVar(&defaultBranchFlag, "default-branch", "", "mainline branch (default: auto-detect from a remote HEAD — origin preferred — or the current branch)")
 	cmd.Flags().BoolVar(&startSuspended, "start-suspended", false, "add rig in suspended state (dormant-by-default)")
 	cmd.Flags().BoolVar(&adoptFlag, "adopt", false, "adopt existing .beads/ directory (skip init)")
@@ -339,11 +346,15 @@ func doRigAddWithResult(fs fsys.FS, cityPath, rigPath string, includes []string,
 		NormalizeScopes: func(cp string, c *config.City) error {
 			return normalizeCanonicalBdScopeFiles(cp, c, io.Discard)
 		},
-		PrepareAdopt:  prepareRigAdoptProviderState,
-		StoreContract: cityUsesBdStoreContract,
-		DoltSkip:      gcDoltSkip,
+		PrepareAdopt: prepareRigAdoptProviderState,
+		ReadStorePrefix: func(p string) (string, error) {
+			return rigAdoptStorePrefix(cityPath, p)
+		},
+		AdoptReadsStorePrefix: rigAdoptReadsStorePrefix,
+		StoreContract:         cityUsesBdStoreContract,
+		DoltSkip:              gcDoltSkip,
 		PostProvision: func(pc rig.ProvisionContext) error {
-			if adopt {
+			if pc.Adopted {
 				if err := installBeadHooks(rigPath, cityPath); err != nil {
 					fmt.Fprintf(stderr, "gc rig add: installing bead hooks: %v\n", err) //nolint:errcheck // best-effort stderr
 				}
@@ -401,6 +412,9 @@ func doRigAddWithResult(fs fsys.FS, cityPath, rigPath string, includes []string,
 		StartSuspended:     startSuspended,
 		Adopt:              adopt,
 		AllowEphemeralPath: addOpts.allowEphemeralPath,
+		// The local CLI adopts a folder bd connect attached on this machine
+		// without --adopt (gastownhall/gascity#10101 item 2); API adds never do.
+		AdoptBdConnected: true,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "gc rig add: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -521,6 +535,51 @@ func prepareRigAdoptProviderState(cityPath, rigPath string) error {
 		return nil
 	}
 	return ensurePersistedScopeLocalFileStore(rigPath)
+}
+
+// rigAdoptStorePrefix is the --adopt store-prefix reader rig.Deps wires in.
+// It is a var so tests can stand in for bd.
+var rigAdoptStorePrefix = readAdoptedStoreIssuePrefix
+
+// rigAdoptReadsStorePrefix reports whether --adopt of the store at rigPath
+// takes the store's own issue prefix (#8601). On the v1.5.x hotfix line only an
+// http scope does (gastownhall/gascity#10101 items 3 and 4): bd connect leaves
+// .beads/config.yaml without an issue_prefix and the prefix lives in the
+// hosted store. Every other scope keeps v1.5.3's config.yaml-only adopt.
+func rigAdoptReadsStorePrefix(rigPath string) bool {
+	return scopeSelectsHTTPBackend(rigPath)
+}
+
+// readAdoptedStoreIssuePrefix asks bd for the issue_prefix the store at rigPath
+// records in its own config table, which is how --adopt learns the prefix of a
+// store whose .beads/config.yaml records none. Only an http scope is asked
+// (rigAdoptReadsStorePrefix); any other scope reports ("", nil) without
+// running bd.
+//
+// bd is aimed at the rig's store through the provider projection gc registers
+// types.custom under, which for an http scope carries the operator's http
+// credential inputs (BEADS_HTTP_*, BEADS_CREDENTIALS_FILE) and clears every
+// Dolt selector. config get is a read, so nothing is written before adoption
+// is decided.
+func readAdoptedStoreIssuePrefix(cityPath, rigPath string) (string, error) {
+	if !rigAdoptReadsStorePrefix(rigPath) {
+		return "", nil
+	}
+	env, err := providerOwnedScopeCustomTypesEnv(cityPath, rigPath)
+	if err != nil {
+		return "", fmt.Errorf("preparing bd environment for %s: %w", rigPath, err)
+	}
+	out, err := beads.ExecCommandRunnerWithEnv(env)(rigPath, "bd", "config", "get", "--json", "issue_prefix")
+	if err != nil {
+		return "", fmt.Errorf("bd config get issue_prefix in %s: %w", rigPath, err)
+	}
+	var row struct {
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal(out, &row); err != nil {
+		return "", fmt.Errorf("parsing bd config get issue_prefix output in %s: %w", rigPath, err)
+	}
+	return strings.TrimSpace(row.Value), nil
 }
 
 // findEnclosingRig returns the rig whose path is a prefix of dir. It does
