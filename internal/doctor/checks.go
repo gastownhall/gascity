@@ -906,6 +906,13 @@ func (c *BeadsStoreCheck) Run(_ *CheckContext) *CheckResult {
 		r.Message = proxiedFallbackStoreMessage(proxied)
 		return r
 	}
+	if result.Diagnostic.Store == beads.BeadsStoreNameBdStore && result.Diagnostic.PreflightGate == beads.BeadsGateHTTPBackend {
+		// Not a degraded fallback either: bd serves a `bd connect` scope over
+		// HTTP, and this gc reaches it through the bd CLI by design.
+		r.Status = StatusOK
+		r.Message = fmt.Sprintf("beads store on the bd CLI (expected: %s)", result.Diagnostic.PreflightReason)
+		return r
+	}
 	if result.Diagnostic.Store == beads.BeadsStoreNameBdStore {
 		r.Status = StatusWarning
 		r.Message = fmt.Sprintf(

@@ -178,6 +178,7 @@ go_test(
         "exec_timeout_linux_test.go",
         "export_integration_test.go",
         "export_test.go",
+        "factory_http_backend_test.go",
         "factory_library_backend_test.go",
         "factory_metadata_backend_test.go",
         "factory_test.go",
