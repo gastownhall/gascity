@@ -140,7 +140,7 @@ func TestExecutionBackstopReadsTheWorkStartedCell(t *testing.T) {
 				t.Fatalf("hold breadcrumb = %q, want %s", got, executionHoldExecuting)
 			}
 			// The hold is logged once as it is entered, not on every pass.
-			line := fmt.Sprintf("execution-claim-nudge: %s holds started %s after %d/%d nudge attempts; holding as executing (no drain while work_ladder is off)\n",
+			line := fmt.Sprintf("execution-claim-nudge: %s holds started %s after %d/%d nudge attempts since the nudge count last started; holding as executing (no drain while work_ladder is off)\n",
 				f.sessName, f.work.ID, idleClaimNudgeMaxAttempts, idleClaimNudgeMaxAttempts)
 			if got := strings.Count(f.stdout.String(), line); got != 1 {
 				t.Fatalf("executing-hold log lines = %d, want 1; stdout=%s", got, f.stdout.String())
