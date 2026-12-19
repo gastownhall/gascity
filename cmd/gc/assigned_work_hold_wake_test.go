@@ -17,14 +17,15 @@ import (
 // OPEN beads labeled hold:external (auto-undeferred by bd, assignee and hold
 // label retained). The controller counted them as assigned-work wake demand, so
 // it woke olivia; olivia's `gc hook --claim` refused to serve them
-// (isHeldHookCandidate) and drain-acked with reason=no_work; the controller
+// (isNonWorkHookCandidate) and drain-acked with reason=no_work; the controller
 // stopped the session, emitted session.drain_acked_with_assigned_work, and woke
 // it again on the next tick — ~470 times in 24h.
 //
 // The rule these tests pin: an OPEN assigned bead parked on a dispatch hold is
 // not work for its assignee (gas-kg6), so it is not wake demand either. The hook
-// and the controller answer with the same predicate (beadmeta.HasDispatchHold).
-// In_progress held work stays hold-transparent (ga-5736js): it is a claimed
+// and the controller answer with the same predicate
+// (beadmeta.HasServeExcludeLabel, so the decision label counts too).
+// In_progress parked work stays label-transparent (ga-5736js): it is a claimed
 // ownership fact and keeps its owner visible to recovery.
 
 func heldAssignedOpenWorkCity() *config.City {
@@ -203,9 +204,13 @@ func TestHeldHookCandidateAgreesWithDispatchHoldPredicate(t *testing.T) {
 		nil,
 		{"mysql-cutover"},
 		{"needs-mayor", "mpr-human-hold"},
+		{"needs-decision-adjacent"},
 		{beadmeta.HoldExternalLabel},
 		{"x", beadmeta.HoldMayorLabel},
 		{" Hold:External "},
+		{beadmeta.DecisionLabel},
+		{"needs-decision:pick-a-machine"},
+		{" Needs-Decision:PICK "},
 	}
 	for _, labels := range cases {
 		raw := make([]any, len(labels))
@@ -214,9 +219,9 @@ func TestHeldHookCandidateAgreesWithDispatchHoldPredicate(t *testing.T) {
 		}
 		item := map[string]any{"labels": raw}
 		bead := beads.Bead{Status: "open", Assignee: "olivia", Labels: labels}
-		hook := isHeldHookCandidate(item)
-		if want := beadmeta.HasDispatchHold(labels); hook != want {
-			t.Errorf("labels %q: isHeldHookCandidate = %v, beadmeta.HasDispatchHold = %v", labels, hook, want)
+		hook := isNonWorkHookCandidate(item)
+		if want := beadmeta.HasServeExcludeLabel(labels); hook != want {
+			t.Errorf("labels %q: isNonWorkHookCandidate = %v, beadmeta.HasServeExcludeLabel = %v", labels, hook, want)
 		}
 		if wakes := !assignedOpenWorkHeld(bead); wakes == hook {
 			t.Errorf("labels %q: hook serves=%v but controller wake gate counts=%v; they must agree", labels, !hook, wakes)

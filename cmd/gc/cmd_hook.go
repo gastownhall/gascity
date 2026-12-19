@@ -1821,7 +1821,7 @@ func filterUnreadyHookCandidates(output string, now time.Time) string {
 		if isSelfBlockedHookCandidate(obj) {
 			continue
 		}
-		if isHeldHookCandidate(obj) {
+		if isNonWorkHookCandidate(obj) {
 			continue
 		}
 		// Keep assigned workflow anchors available for continuation, but never
@@ -1982,9 +1982,11 @@ func isSelfBlockedHookCandidate(item map[string]any) bool {
 	return false
 }
 
-// isHeldHookCandidate reports whether item carries a canonical dispatch hold
-// label (beadmeta.DispatchHoldLabels) — a bead deliberately parked because its
-// required next actor or condition is, by construction, not this session.
+// isNonWorkHookCandidate reports whether item carries a label the hook's serve
+// filter refuses (beadmeta.HasServeExcludeLabel): a canonical dispatch hold
+// (beadmeta.DispatchHoldLabels) or a decision label (beadmeta.DecisionLabel) —
+// a bead deliberately parked because its required next actor or condition is,
+// by construction, not this session.
 //
 // Serving one as work is never right for ANY hook path: the assignee cannot
 // advance it, and because the assignment is never released the same bead comes
@@ -1992,26 +1994,31 @@ func isSelfBlockedHookCandidate(item map[string]any) bool {
 // permanently starved of ready work (gas-kg6). The status+assignee tests in
 // hookClaimExistingAssignment / claimFirstReadyHookAssignment cannot catch this
 // on their own — a held bead is validly in_progress and validly ours — so the
-// hold dimension is filtered here, in the one seam every hook path already runs
+// label dimension is filtered here, in the one seam every hook path already runs
 // through (the claim, the cross-store federation, and plain `gc hook`).
 //
-// Only the two canonical values match: each label is trimmed and compared
-// whole, case-insensitively, against the shared beadmeta constants, so
+// Dispatch holds match only the two canonical values: each label is trimmed and
+// compared whole, case-insensitively, against the shared beadmeta constants, so
 // unrelated labels that merely look hold-ish (`mpr-human-hold`, the routing
-// label `needs-mayor`) are ordinary work and must not be stranded.
+// label `needs-mayor`) are ordinary work and must not be stranded. The decision
+// label additionally matches its `needs-decision:<question>` prefix, because a
+// decision-parked bead is waiting on an answer no worker can give it; a label
+// that merely starts with the same word (`needs-decision-adjacent`) is ordinary
+// work.
 //
 // An absent or null labels field means "no labels", never "unknown" — bd emits
 // labels:null for an unlabeled bead — so this fails open exactly like the
 // is_blocked projection above it.
 //
 // Scope (ga-5736js): this filters what the hook SERVES as work, on every hook
-// path. The controller applies the same predicate (beadmeta.HasDispatchHold)
-// to assigned OPEN work, so a held OPEN row carries no wake readiness, does not
-// keep its assignee awake, and is not a drain-ack strand. The rest of the
-// assignment's accounting stays hold-transparent: the assigned-work snapshot,
-// orphan release, pool accounting and the in_progress tiers still count it, so
-// a held assignment keeps its owner visible to the pool and to crash recovery.
-func isHeldHookCandidate(item map[string]any) bool {
+// path. The controller applies the same predicate
+// (beadmeta.HasServeExcludeLabel) to assigned OPEN work, so a parked OPEN row
+// carries no wake readiness, does not keep its assignee awake, and is not a
+// drain-ack strand. The rest of the assignment's accounting stays
+// label-transparent: the assigned-work snapshot, orphan release, pool
+// accounting and the in_progress tiers still count it, so a parked assignment
+// keeps its owner visible to the pool and to crash recovery.
+func isNonWorkHookCandidate(item map[string]any) bool {
 	raw, ok := item["labels"].([]any)
 	if !ok {
 		return false
@@ -2022,11 +2029,11 @@ func isHeldHookCandidate(item map[string]any) bool {
 			labels = append(labels, label)
 		}
 	}
-	// One predicate for "held": the controller's wake-demand and drain-ack
+	// One predicate for "not work": the controller's wake-demand and drain-ack
 	// claimability gates (assignedOpenWorkHeld, classifyDemandRowClaimability)
 	// answer with the same function, so they cannot drift from what the hook
 	// actually refuses to serve.
-	return beadmeta.HasDispatchHold(labels)
+	return beadmeta.HasServeExcludeLabel(labels)
 }
 
 // isClosedHookCandidate reports whether item is a closed bead. Defense-in-depth

@@ -130,8 +130,11 @@ func demandRowServable(b beads.Bead) bool {
 	// LABEL: human is exact, case-sensitive, like the query's label filter;
 	// the hook does not apply a human post-filter. Dispatch holds are
 	// case-insensitive: the hook re-applies them with EqualFold
-	// (isHeldHookCandidate), so a "Hold:Mayor" bead is stripped even if the
-	// reader serves it. The worker never sees it, so it is not capacity demand.
+	// (isNonWorkHookCandidate), so a "Hold:Mayor" bead is stripped even if the
+	// reader serves it. The decision label is additionally prefix-aware in the
+	// hook (`needs-decision:<question>`), so it is asked through the same
+	// predicate rather than the exact flag match. The worker never sees either,
+	// so neither is capacity demand.
 	for _, label := range b.Labels {
 		label = strings.TrimSpace(label)
 		for _, excluded := range rules.ExcludeLabels {
@@ -139,6 +142,9 @@ func demandRowServable(b beads.Bead) bool {
 				return false
 			}
 		}
+	}
+	if beadmeta.HasDecisionLabel(b.Labels) {
+		return false
 	}
 	return true
 }
@@ -153,7 +159,8 @@ func demandRowServable(b beads.Bead) bool {
 // The reason is the answer, not a bare "not ready", because the two consumers —
 // classifyDemandTrigger and the drain-ack open arm
 // (firstOpenClaimableAssignedWorkBeadForReachableStore) — act differently on
-// each cause: a deferral or a dispatch hold is PROOF of non-claimability, while
+// each cause: a deferral, a dispatch hold or a decision label is PROOF of
+// non-claimability, while
 // an unproven blockedness reading is only a question, to be settled against live
 // deps. Naming the cause here keeps that distinction in one place. Reconstructing
 // it by elimination at a call site ("the only remaining reason is …") would be
@@ -172,12 +179,12 @@ const (
 	// (beads.IsDeferred). Both are FRESH bead-local fields — never stale — so this
 	// is proof that no worker could have claimed the row.
 	demandRowDeferred demandRowClaimability = "deferred"
-	// demandRowHeld: the row carries a canonical dispatch hold
-	// (beadmeta.HasDispatchHold). The hook never serves a held row to anyone
-	// (isHeldHookCandidate), so this is PROOF of non-claimability, read off a
+	// demandRowHeld: the row carries a canonical dispatch hold or a decision label
+	// (beadmeta.HasServeExcludeLabel). The hook never serves such a row to anyone
+	// (isNonWorkHookCandidate), so this is PROOF of non-claimability, read off a
 	// fresh bead-local field exactly like a deferral. A seat that drained past
-	// held assigned work drained correctly; reporting it as a strand is what
-	// accompanied the hold-label wake/drain loop.
+	// held or decision-parked assigned work drained correctly; reporting it as a
+	// strand is what accompanied the hold-label wake/drain loop.
 	demandRowHeld demandRowClaimability = "held"
 	// demandRowStatusBlocked: bd itself parked the row with status "blocked". A bd
 	// read folds that status to "open" and keeps the raw value in
@@ -205,8 +212,9 @@ const (
 )
 
 // classifyDemandRowClaimability answers the claimability question for one row.
-// Deferral and a dispatch hold are checked first: they are the causes that are
-// proof, so a row that is also flagged blocked classifies by the proof.
+// Deferral and a serve-excluded label (dispatch hold or decision label) are
+// checked first: they are the causes that are proof, so a row that is also
+// flagged blocked classifies by the proof.
 //
 // An ABSENT is_blocked projection is not evidence of unblockedness, and this
 // predicate does not read it as any. bd's `list --json` / `show --json` payloads
@@ -237,7 +245,7 @@ func classifyDemandRowClaimability(b beads.Bead, now time.Time) demandRowClaimab
 	if beads.IsDeferred(b, now) {
 		return demandRowDeferred
 	}
-	if beadmeta.HasDispatchHold(b.Labels) {
+	if beadmeta.HasServeExcludeLabel(b.Labels) {
 		return demandRowHeld
 	}
 	// Ahead of the is_blocked clause: the status is bead-local and fresh, so an

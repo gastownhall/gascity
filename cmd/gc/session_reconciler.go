@@ -5807,9 +5807,10 @@ func firstOpenClaimableAssignedWorkBeadForReachableStore(sw *SeatWork, info sess
 //   - deferred — a future defer_until and bd's deferred status (dated or not)
 //     are fresh bead-local fields, never stale, so this is PROOF: no worker
 //     could have claimed the row and draining past it was correct pull.
-//   - held — a canonical dispatch hold label (beadmeta.HasDispatchHold) is a
-//     fresh bead-local field too, and the hook refuses to serve a held row on
-//     every path, so this is PROOF as well: draining past it was correct pull.
+//   - held — a canonical dispatch hold label or a decision label
+//     (beadmeta.HasServeExcludeLabel) is a fresh bead-local field too, and the
+//     hook refuses to serve such a row on every path, so this is PROOF as well:
+//     draining past it was correct pull.
 //   - status_blocked — bd itself parked the row (status "blocked", read back from
 //     Bead.SourceStatus because the read folds it to "open"). A fresh bead-local
 //     field, and the seat's ready query excludes the row whatever its
