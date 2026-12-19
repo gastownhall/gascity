@@ -90,7 +90,7 @@ func (s *Server) humaHandleAgentList(ctx context.Context, input *AgentListInput)
 	}
 	index := s.latestIndex()
 	started := time.Now()
-	bucket := responseCacheTimeBucket(started)
+	bucket := responseCacheTimeBucket(s.responseCacheNow())
 
 	cfg := s.state.Config()
 	sp := s.state.SessionProvider()
