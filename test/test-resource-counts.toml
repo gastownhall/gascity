@@ -4081,6 +4081,12 @@ calls = 1
 tagged = true
 
 [[count]]
+path = "test/integration/workflow_event_wait_test.go"
+resource = "subprocess"
+calls = 3
+tagged = true
+
+[[count]]
 path = "test/tmuxtest/orphan_sweep_sigkill_test.go"
 resource = "fixed_sleep"
 calls = 3
