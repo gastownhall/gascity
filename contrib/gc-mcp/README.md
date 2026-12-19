@@ -91,6 +91,11 @@ dropped from short answers, and results say it is not instructions.
 | `gc_api_list_operations` | Which reviewed city `GET` operations exist                                                   | none (catalog)                                         |
 | `gc_api_read`            | One reviewed operation, validated parameters, 4 KB JSON pages                                | the chosen operation                                   |
 
+`latest_reply` and `read_more` speak a short page by default. A client that
+shows the reply as text passes `mode: "chat"` (or just `max_chars`) for pages of
+`max_chars` characters, 3000 by default and 200 to 8000; the text is cleaned and
+labelled untrusted the same way, and every page says how to read the next one.
+
 Session names are resolved the way people say them ("alpha", "the alpha session", "rig slash
 worker"): exact match first, then a unique prefix, suffix or substring. With more
 than one candidate the tool asks which one and reads nothing. If the session list
