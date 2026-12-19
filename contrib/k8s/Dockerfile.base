@@ -8,7 +8,7 @@
 #   make docker-base
 #   # or: docker build -f contrib/k8s/Dockerfile.base -t gc-agent-base:latest .
 
-FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS go-toolchain
+FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS go-toolchain
 
 FROM ubuntu:24.04@sha256:c4a8d5503dfb2a3eb8ab5f807da5bc69a85730fb49b5cfca2330194ebcc41c7b AS tool-builder
 
@@ -25,16 +25,16 @@ ARG GRPC_VERSION=1.83.2
 # GRPC_VERSION, THRIFT_VERSION, XNET_VERSION, JOSE_VERSION and COMPRESS_VERSION
 # in contrib/k8s/Dockerfile.agent; both files carry the same thrift floor,
 # 0.24.0, which is where CVE-2026-43871 is fixed, and the same x/net floor,
-# 0.62.0, which is where CVE-2026-78669 (0.60.0) and GO-2026-6860 /
-# GO-2026-6866 (0.62.0) are fixed. The x/crypto, x/text and x/mod overrides
-# here are gh/Dolt only.
+# 0.64.0, which is where CVE-2026-78669 (0.60.0), GO-2026-6860 / GO-2026-6866
+# (0.62.0) and GO-2026-7051 / GO-2026-7052 (0.64.0) are fixed. The x/crypto,
+# x/text and x/mod overrides here are gh/Dolt only.
 # Each build applies these in ascending-constraint order: a later `go get` can
 # roll an earlier one back, and only the rolled-back module's own assertion
 # would catch it. XMOD_VERSION is the newest constraint, so it goes last.
-ARG XCRYPTO_VERSION=0.58.0
-ARG XNET_VERSION=0.62.0
-ARG XTEXT_VERSION=0.43.0
-ARG XMOD_VERSION=0.41.0
+ARG XCRYPTO_VERSION=0.60.0
+ARG XNET_VERSION=0.64.0
+ARG XTEXT_VERSION=0.44.0
+ARG XMOD_VERSION=0.42.0
 ARG THRIFT_VERSION=0.24.0
 # Both pinned sources select klauspost/compress below 1.18.7 (gh v1.18.6, Dolt
 # v1.18.0), where CVE-2026-63209 is fixed; go.mod now pins 1.20.2, which also
@@ -163,6 +163,8 @@ ARG CLAUDE_CODE_VERSION=2.1.308
 # 2.8.4ubuntu0.1. The pinned base image ships them, and an install leaves an
 # installed package where it is, so they are upgraded by name, together: Trivy
 # reports each binary package of the source separately.
+# login and passwd carry CVE-2026-150246 (shadow), fixed in 1:4.13+dfsg1-4ubuntu3.4;
+# they are the two binary packages of that source the image installs.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
@@ -182,6 +184,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libapt-pkg6.0t64 \
     libc-bin \
     libc6 \
+    login \
+    passwd \
     && rm -rf /var/lib/apt/lists/*
 
 # git comes from the git-core PPA ("Ubuntu Git Maintainers", signing key

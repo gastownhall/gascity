@@ -588,6 +588,8 @@ func TestMCPMailImageUpgradesPatchedOSPackages(t *testing.T) {
 		"apt", "libapt-pkg7.0",
 		// zlib CVE-2026-76844 and CVE-2026-85091, fixed in 1:1.3.dfsg+really1.3.1-1+deb13u1.
 		"zlib1g",
+		// shadow set, CVE-2026-150246, fixed in 1:4.17.5-0+deb13u1.
+		"login.defs", "passwd",
 	} {
 		if !strings.Contains(upgrade, "\n    "+pkg+" \\") {
 			t.Errorf("contrib/k8s/Dockerfile.mail --only-upgrade list missing %q", pkg)
@@ -614,6 +616,8 @@ func TestAgentBaseImageUpgradesPatchedOSPackages(t *testing.T) {
 		// glibc set, CVE-2026-136270 (privilege escalation in AT_SECURE
 		// programs; the image installs setuid sudo), fixed in 2.39-0ubuntu8.13.
 		"libc6", "libc-bin",
+		// shadow set, CVE-2026-150246, fixed in 1:4.13+dfsg1-4ubuntu3.4.
+		"login", "passwd",
 	} {
 		if !strings.Contains(upgrade, "\n    "+pkg+" \\") {
 			t.Errorf("contrib/k8s/Dockerfile.base --only-upgrade list missing %q", pkg)
@@ -879,12 +883,12 @@ func TestTrivyIgnoreRejectsPathPatternAndUnscopedWaivers(t *testing.T) {
 
 // TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools enforces that the rebuilt-from-
 // source tools (bd, dolt, gh) carry no waiver at all. They are rebuilt with the Go
-// 1.27.4 toolchain, which fixes every stdlib CVE listed, and Dockerfile.base forces
+// 1.27.5 toolchain, which fixes every stdlib CVE listed, and Dockerfile.base forces
 // x/crypto, x/net, x/text and thrift forward in the gh and Dolt builds the same way
 // it forces grpc, so a waiver on those paths would let the scan gate mask a regressed
 // rebuild instead of proving the fix holds. The surviving reviewed waivers are the
-// three kubectl entries the v1.36.6 pin does not clear (CVE-2026-78669, the
-// owner-approved CVE-2026-56851 and CVE-2026-78661); kubectl is an upstream-signed
+// two kubectl entries the pinned release does not clear (CVE-2026-97044 and
+// CVE-2026-97047, both x/net); kubectl is an upstream-signed
 // prebuilt this repo installs rather than builds, so nothing here can move its
 // dependencies, and a kubectl waiver outside that reviewed set fails here too.
 // gc's module waivers are enforced separately by
@@ -929,23 +933,17 @@ func TestTrivyIgnoreDropsStdlibWaiversForRebuiltTools(t *testing.T) {
 	// Nothing rebuilt from source is waived here any more; only kubectl is, and
 	// kubectl is a prebuilt.
 	reviewedWaivers := map[string]map[string]bool{
-		// No kubectl release ships x/net >= 0.60.0 yet.
-		"CVE-2026-78669": {"usr/local/bin/kubectl": true},
-		// Owner-approved 2026-10-25 (code-scanning alert #481): no kubectl release
-		// ships x/text >= 0.41.0 yet. The statement in .trivyignore.yaml carries the
-		// reasoning.
-		"CVE-2026-56851": {"usr/local/bin/kubectl": true},
-		// Owner-approved 2026-11-06: no kubectl release ships x/net >= 0.62.0 yet,
-		// and the x/net/html parser it fixes is not compiled into kubectl. The
-		// statement in .trivyignore.yaml carries the reasoning.
-		"CVE-2026-78661": {"usr/local/bin/kubectl": true},
+		// No kubectl release ships x/net >= 0.64.0 yet (v1.38.0 ships v0.63.0).
+		// The statements in .trivyignore.yaml carry the reasoning.
+		"CVE-2026-97044": {"usr/local/bin/kubectl": true},
+		"CVE-2026-97047": {"usr/local/bin/kubectl": true},
 	}
 	foundReviewed := map[string]map[string]bool{}
 
 	for _, v := range doc.Vulnerabilities {
 		for _, p := range v.Paths {
 			if stdlibCVEs[v.ID] && rebuiltPaths[p] {
-				t.Errorf("%s still waives rebuilt tool %q for a Go-stdlib CVE the 1.27.4 rebuild clears; drop the path so the scan proves the fix stays effective", v.ID, p)
+				t.Errorf("%s still waives rebuilt tool %q for a Go-stdlib CVE the 1.27.5 rebuild clears; drop the path so the scan proves the fix stays effective", v.ID, p)
 			}
 			if allowedPaths, ok := reviewedWaivers[v.ID]; ok && allowedPaths[p] {
 				if foundReviewed[v.ID] == nil {
@@ -1032,16 +1030,18 @@ func staleKubectlWaiverStatements(pin string, doc trivyIgnoreDoc) []string {
 }
 
 // kubectlPinFloor is the minimum kubectl pin, chosen deliberately: a release
-// whose build info records golang.org/x/net >= 0.57.0 (the fix for
-// CVE-2026-39821, HIGH, golang.org/x/net/idna) and Go 1.26.10. Earlier 1.37
-// patches also carry x/net 0.57.0, but this floor stays at v1.37.2 on purpose.
-// kubectl is an upstream-signed prebuilt, so the module versions inside it
-// cannot be changed here: only the pin can move. v1.36.6 records x/net v0.56.0
-// and is flagged; v1.37.2 records v0.57.0 and is not.
-const kubectlPinFloor = "v1.37.2"
+// built with Go 1.27.5 (which clears the Go-stdlib findings v1.37.x carries),
+// golang.org/x/net >= 0.63.0 (CVE-2026-39821, CVE-2026-78661 and
+// CVE-2026-78669) and golang.org/x/text >= 0.44.0 (CVE-2026-56851). kubectl is
+// an upstream-signed prebuilt, so the module versions inside it cannot be
+// changed here: only the pin can move. v1.37.4 records Go 1.26.11, x/net v0.62.0
+// and x/text v0.43.0 and is flagged; v1.38.0 records Go 1.27.5, x/net v0.63.0
+// and x/text v0.44.0 and is not.
+const kubectlPinFloor = "v1.38.0"
 
 // TestKubectlPinClearsCVE202639821 holds the kubectl pin at or above the
-// selected minimum release, built with x/net >= 0.57.0, and keeps
+// selected minimum release, built with Go 1.27.5, x/net >= 0.63.0 and
+// x/text >= 0.44.0, and keeps
 // CVE-2026-39821 out of the kubectl waivers: the finding has a fix, so the way
 // to clear it is the pin, never a waiver.
 func TestKubectlPinClearsCVE202639821(t *testing.T) {
@@ -1057,7 +1057,7 @@ func TestKubectlPinClearsCVE202639821(t *testing.T) {
 		t.Fatal("contrib/k8s/Dockerfile.controller has no ARG KUBECTL_VERSION=; the kubectl pin moved and this guard must follow it")
 	}
 	if !semverAtLeast(parseModuleSemver(t, pin), parseModuleSemver(t, kubectlPinFloor)) {
-		t.Errorf("contrib/k8s/Dockerfile.controller pins kubectl %s, below %s, the selected minimum release (built with golang.org/x/net >= 0.57.0 and Go 1.26.10); older releases carry CVE-2026-39821 (HIGH) and the container scan fails gc-controller on it", pin, kubectlPinFloor)
+		t.Errorf("contrib/k8s/Dockerfile.controller pins kubectl %s, below %s, the selected minimum release (built with Go 1.27.5, golang.org/x/net >= 0.63.0 and golang.org/x/text >= 0.44.0); older releases carry CVE-2026-39821 (HIGH) and the container scan fails gc-controller on it", pin, kubectlPinFloor)
 	}
 
 	var doc trivyIgnoreDoc

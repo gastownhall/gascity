@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/featureflags"
 	"github.com/gastownhall/gascity/internal/rollout"
@@ -112,6 +113,13 @@ type Server struct {
 	// nothing material has changed.
 	responseCacheMu      sync.Mutex
 	responseCacheEntries map[string]responseCacheEntry
+
+	// responseCacheClock is the clock the response cache runs on (see
+	// responseCacheNow). Nil runs it on the wall clock. Tests set a
+	// clock.Fake so reads they mean to land in one time bucket cannot
+	// straddle a boundary of the wall clock, and a stalled test cannot age an
+	// entry out.
+	responseCacheClock clock.Clock
 
 	// responseCacheCfg and responseCacheCfgGen (guarded by responseCacheMu)
 	// track the config snapshot config-derived cache entries were built
