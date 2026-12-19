@@ -732,6 +732,9 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 	if err := ValidateGitHubPRMonitors(root); err != nil {
 		return nil, nil, err
 	}
+	if err := ValidateGitHubRunMonitors(root); err != nil {
+		return nil, nil, err
+	}
 	if err := ValidateK8sSecretProjection(root, path); err != nil {
 		return nil, nil, err
 	}
@@ -1180,6 +1183,10 @@ func mergeFragment(base, fragment *City, fragMeta toml.MetaData, fragPath string
 	// GitHub PR monitors: concatenate. Validation rejects duplicate repo/base
 	// ownership after patches have had a chance to adjust declarations.
 	base.GitHub.PRMonitors = append(base.GitHub.PRMonitors, fragment.GitHub.PRMonitors...)
+
+	// GitHub run monitors: concatenate. Validation rejects duplicate
+	// repo/workflow ownership the same way PR monitors do.
+	base.GitHub.RunMonitors = append(base.GitHub.RunMonitors, fragment.GitHub.RunMonitors...)
 
 	// Providers: deep-merge per-field.
 	mergeProviders(base, fragment, fragMeta, fragPath, prov)
