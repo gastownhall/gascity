@@ -8,6 +8,7 @@ const speakable = (s: string) => expect(s.length).toBeLessThan(400);
 
 const PR1_TOOLS = [
   "bead_show",
+  "briefing",
   "city_status",
   "gc_api_list_operations",
   "gc_api_read",
@@ -20,6 +21,7 @@ const PR1_TOOLS = [
   "ready_work",
   "session_state",
   "wait_for_reply",
+  "what_is_working_on",
   "whats_new",
 ];
 
@@ -345,6 +347,8 @@ describe("the supervisor client is strictly GET-only", () => {
     );
     const args: Record<string, Record<string, unknown>> = {
       city_status: {},
+      briefing: {},
+      what_is_working_on: { session: "architect" },
       list_sessions: { limit: 3, state: "active" },
       peek_session: { session: "architect", tail: 2 },
       mail_inbox: { limit: 2 },

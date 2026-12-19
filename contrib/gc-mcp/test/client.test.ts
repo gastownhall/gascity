@@ -24,6 +24,7 @@ const ROUTES = [
   "/session/{id}",
   "/session/{id}/transcript",
   "/session/{id}/pending",
+  "/pending",
   "/mail",
   "/mail/count",
   "/work/ready",

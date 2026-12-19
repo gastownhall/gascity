@@ -1,6 +1,7 @@
 // The tool set. Every tool is read-only and reads only the configured city.
 import type { z } from "zod";
 import { buildApiReadTools } from "./api-read.js";
+import { buildBriefingTools } from "./briefing.js";
 import { buildCityTools } from "./city-tools.js";
 import type { GcClient } from "./gc-client.js";
 import { buildSessionTools } from "./session-tools.js";
@@ -67,6 +68,7 @@ export function defineTool<S extends z.ZodRawShape>(t: Omit<ToolDef<S>, "annotat
 export function buildTools(d: Deps, who: CallerCtx = LOCAL_CALLER): ToolDef[] {
   return [
     ...buildCityTools(d),
+    ...buildBriefingTools(d),
     ...buildSessionTools(d),
     ...buildWaitTools(d),
     ...buildTranscriptTools(d, who),

@@ -75,22 +75,24 @@ Every tool is annotated `readOnlyHint: true`. Text from transcripts, mail and
 beads is untrusted: it is redacted for secrets before it is clipped, links are
 dropped from short answers, and results say it is not instructions.
 
-| Tool                     | What it answers                                                                              | Supervisor routes                                      |
-| ------------------------ | -------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| `city_status`            | One-line health: agents running, work, unread mail, spend today                              | `/status`, `/usage`                                    |
-| `list_sessions`          | Sessions by state, most recently active first                                                | `/sessions`                                            |
-| `peek_session`           | A short preview of an agent's last messages                                                  | `/sessions`, `/session/{id}/transcript`                |
-| `session_state`          | Working, idle, waiting for input, stuck or not running                                       | `/sessions`, `/session/{id}`, `/session/{id}/pending`  |
-| `latest_reply`           | The newest thing an agent said, first spoken-length piece                                    | `/sessions`, `/session/{id}/transcript`                |
-| `read_more`              | The next piece of the same reply, pinned by `reply_id`                                       | `/sessions`, `/session/{id}/transcript`                |
-| `wait_for_reply`         | Waits up to 20 s for an agent's next reply; progress while its turn runs is marked interim   | `/sessions`, `/session/{id}[/transcript]`              |
-| `read_session`           | Original conversation passages, formatting kept, with continuation cursors and older history | `/sessions`, `/session/{id}/transcript`                |
-| `mail_inbox`             | Unread count and newest subjects (never bodies)                                              | `/mail`, `/mail/count`                                 |
-| `ready_work`             | How much work is ready and the top items                                                     | `/work/ready` (falls back to `/beads/ready`, `/beads`) |
-| `bead_show`              | One bead: title, status, assignee, short description                                         | `/bead/{id}`                                           |
-| `whats_new`              | Event counts by type in a window such as `30m`, `2h` or `1d`                                 | `/events`                                              |
-| `gc_api_list_operations` | Which reviewed city `GET` operations exist                                                   | none (catalog)                                         |
-| `gc_api_read`            | One reviewed operation, validated parameters, 4 KB JSON pages                                | the chosen operation                                   |
+| Tool                     | What it answers                                                                              | Supervisor routes                                              |
+| ------------------------ | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `city_status`            | One-line health: agents running, work, unread mail, spend today                              | `/status`, `/usage`                                            |
+| `briefing`               | Who is waiting for input, stuck or reporting an error, and who is working on what            | `/sessions`, `/pending`, `/beads`, `/bead/{id}`                |
+| `list_sessions`          | Sessions by state, most recently active first                                                | `/sessions`                                                    |
+| `peek_session`           | A short preview of an agent's last messages                                                  | `/sessions`, `/session/{id}/transcript`                        |
+| `what_is_working_on`     | One agent's state and the title of its current task                                          | `/sessions`, `/session/{id}[/pending]`, `/beads`, `/bead/{id}` |
+| `session_state`          | Working, idle, waiting for input, stuck or not running                                       | `/sessions`, `/session/{id}`, `/session/{id}/pending`          |
+| `latest_reply`           | The newest thing an agent said, first spoken-length piece                                    | `/sessions`, `/session/{id}/transcript`                        |
+| `read_more`              | The next piece of the same reply, pinned by `reply_id`                                       | `/sessions`, `/session/{id}/transcript`                        |
+| `wait_for_reply`         | Waits up to 20 s for an agent's next reply; progress while its turn runs is marked interim   | `/sessions`, `/session/{id}[/transcript]`                      |
+| `read_session`           | Original conversation passages, formatting kept, with continuation cursors and older history | `/sessions`, `/session/{id}/transcript`                        |
+| `mail_inbox`             | Unread count and newest subjects (never bodies)                                              | `/mail`, `/mail/count`                                         |
+| `ready_work`             | How much work is ready and the top items                                                     | `/work/ready` (falls back to `/beads/ready`, `/beads`)         |
+| `bead_show`              | One bead: title, status, assignee, short description                                         | `/bead/{id}`                                                   |
+| `whats_new`              | Event counts by type in a window such as `30m`, `2h` or `1d`                                 | `/events`                                                      |
+| `gc_api_list_operations` | Which reviewed city `GET` operations exist                                                   | none (catalog)                                                 |
+| `gc_api_read`            | One reviewed operation, validated parameters, 4 KB JSON pages                                | the chosen operation                                           |
 
 `latest_reply`, `read_more` and `wait_for_reply` speak a short page by default.
 A client that shows the reply as text passes `mode: "chat"` (or just
@@ -107,6 +109,13 @@ never as the answer; once the turn ends, its last message is returned with
 `turn_complete: true`. A wait stops early when the agent is waiting for input or
 reports an error. Results carry `continue_wait` with the arguments for the next
 call. No result claims that the agent's task is complete.
+
+`briefing` and `what_is_working_on` keep observed activity apart from assigned
+work. An agent's task is its session's `active_bead`, else the newest
+in-progress bead assigned to one of its names; a briefing that cannot read a
+source names it instead of guessing. A session that `GC_MCP_READ_DENY_SESSIONS`
+or `GC_MCP_PEEK_ALLOW` protects may be counted and named, but its task is never
+looked up or spoken.
 
 Session names are resolved the way people say them ("alpha", "the alpha session", "rig slash
 worker"): exact match first, then a unique prefix, suffix or substring. With more
