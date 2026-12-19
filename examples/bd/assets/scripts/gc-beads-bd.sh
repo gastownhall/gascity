@@ -45,9 +45,10 @@
 #   GC_DOLT_INIT_LOCK_DIR — directory holding op_init's cross-process,
 #       per-database advisory locks. Every op_init step that runs bd
 #       migrations (bd init, bd migrate schema) holds its database's lock
-#       shared, and every step that discards state (a forced reinit's
-#       revalidate-then-force sequence, the interrupted-bootstrap reset)
-#       holds it exclusive, so a destructive step never lands on another
+#       shared, and every step that decides whether state may be discarded
+#       or initialized (the verify-empty revalidation before a stub-aside
+#       init, the interrupted-bootstrap reset) holds it exclusive, so a
+#       destructive step never lands on another
 #       initializer's in-flight migration (default:
 #       /tmp/gc-beads-bd-init-locks-<uid>, one directory per OS user,
 #       because a lock directory or file another user or a sudo run created
@@ -1133,7 +1134,7 @@ ensure_doltlite_runtime_custom_types() {
 }
 
 # bd_runtime_schema_state answers three ways, and every caller that would
-# force a re-initialization on the answer must honour all three:
+# initialize the store on the answer must honour all three:
 #   0  the pinned database carries a bd schema (the probe query answered)
 #   1  it does not (dolt reported the config table missing)
 #   2  unknown: the probe itself failed (server not answering, database not
@@ -1178,8 +1179,9 @@ server_sql_scalar() {
 
 # acquire_init_lock takes op_init's cross-process advisory lock for database
 # $1 (see GC_DOLT_INIT_LOCK_DIR above) on FD 8, in mode $2: "shared" for a
-# step that runs bd migrations, "exclusive" for a step that discards state
-# (the interrupted-bootstrap reset, a forced reinit). Migrations never queue
+# step that runs bd migrations, "exclusive" for a step that decides whether
+# state may be discarded or initialized (the verify-empty revalidation
+# before a stub-aside init, the interrupted-bootstrap reset). Migrations never queue
 # behind one another, as they never did before the lock existed, but a
 # destructive step waits until no migration is in flight and keeps new ones
 # out until it is done, so it never lands on another process's half-applied
@@ -1409,7 +1411,7 @@ finish_bd_schema_migrations() {
 }
 
 # bd_runtime_schema_ready is the read-only view: true only when the schema is
-# known to be present. Callers that decide to FORCE on a negative answer must
+# known to be present. Callers that would initialize on a negative answer must
 # use probe_schema_state_or_die instead, which never lets "unknown" pass for
 # "missing". It runs the same probe as bd_runtime_schema_state's 0 answer
 # rather than calling it, so it stays self-contained for the tests that lift
@@ -1444,14 +1446,44 @@ probe_schema_state_or_die() {
         fi
         sleep 1
     done
-    die "cannot tell whether database '$db' already carries a bd schema (probe failed: ${BD_SCHEMA_PROBE_ERROR:-no output}); refusing to force-reinitialize (data-safety). retry once the Dolt server answers"
+    die "cannot tell whether database '$db' already carries a bd schema (probe failed: ${BD_SCHEMA_PROBE_ERROR:-no output}); refusing to initialize (data-safety). retry once the Dolt server answers"
+}
+
+# probe_store_holds_bd_tables_or_die returns 0 when the store holds bd's own
+# tables or migration state and 1 when it is verified empty, retrying an
+# undetermined answer a few times, and refuses to go on when it stays
+# undetermined: initializing onto a database nobody could inspect is the same
+# data-safety failure the unreachable-server check refuses, and the probe's
+# own contract forbids collapsing "could not tell" into "empty". The refusal
+# names the read that last failed (BD_TABLES_PROBE_ERROR): the catalog count
+# and the schema_migrations reads fail for different reasons.
+probe_store_holds_bd_tables_or_die() {
+    local db="$1"
+    local attempt=0
+    local state
+    while :; do
+        # `|| state=$?` rather than a bare call followed by `$?`: the script
+        # runs under set -e, and a bare non-zero return aborts it unless the
+        # enclosing function happens to be called inside a condition.
+        state=0
+        bd_runtime_store_holds_bd_tables "$db" || state=$?
+        if [ "$state" -ne 2 ]; then
+            return "$state"
+        fi
+        attempt=$((attempt + 1))
+        if [ "$attempt" -ge 3 ]; then
+            break
+        fi
+        sleep 1
+    done
+    die "database '$db' could not be proven empty (${BD_TABLES_PROBE_ERROR:-the emptiness probe failed}); refusing to initialize (data-safety). retry once the Dolt server answers queries against database '$db', or inspect the store with 'bd dolt status' if the same read keeps failing."
 }
 
 # server_reachable reports whether the managed Dolt server answers a
 # trivial query. Used to distinguish a transient connection failure
 # (port drift, an exclusive lock held by a stale dolt, a slow server
 # start) from a genuinely missing schema/registration before deciding to
-# force a destructive reinit. server_sql carries the connect target, so
+# initialize over the store. server_sql carries the connect target, so
 # this stays in lockstep with bd_runtime_schema_ready / ensure_database_registered.
 server_reachable() {
     server_sql "SELECT 1" >/dev/null 2>&1
@@ -1535,9 +1567,9 @@ wait_for_bd_runtime_schema() {
 # The table names below are bd's, listed literally. That is a known ceiling on
 # how much the guard protects: if bd renames these or adds others, a populated
 # store whose tables all fall outside the list counts 0 and reads as empty, so
-# the force-reinit gets authorized again. The failure lands on the behaviour
-# that shipped before this guard existed rather than on something worse, and
-# widening the list belongs with whatever change renames the tables.
+# an init over it gets authorized again. That plain init is no worse than the
+# forced one that shipped before this guard existed, and widening the list
+# belongs with whatever change renames the tables.
 bd_runtime_bd_table_count() {
     local db="$1"
     local host output
@@ -1620,17 +1652,17 @@ bd_runtime_schema_migration_count() {
 }
 
 # bd_runtime_store_holds_bd_tables answers whether the database carries bd's own
-# tables, which is what decides whether `bd init --force` would create schema or
+# tables, which is what decides whether initializing it would create schema or
 # migrate over live rows. It has three answers and the call site needs all three:
 #
-#   0  yes, tables are present. A forced reinit re-runs bd's migrations over the
-#      existing working set, and beads refuses to migrate any table holding
-#      uncommitted changes (gastownhall/beads#4566), so the reinit aborts city
+#   0  yes, tables are present. An init over them re-runs bd's migrations over
+#      the existing working set, and beads refuses to migrate any table holding
+#      uncommitted changes (gastownhall/beads#4566), so the init aborts city
 #      init instead of repairing anything.
 #   1  no, the database is genuinely empty: zero bd tables, no schema_migrations
 #      cursor in progress, AND no migration history left behind in
 #      schema_migrations by a migrator that has since exited. This is the fresh
-#      store gc pre-seeds metadata.json for, and reinitializing it is exactly
+#      store gc pre-seeds metadata.json for, and initializing it is exactly
 #      right. Zero bd tables with a nonzero cursor is NOT this case -- it means
 #      a concurrent initializer has created schema_migrations and started
 #      migrating but hasn't reached bd's own tables yet, and answers 0 here too
@@ -1638,7 +1670,8 @@ bd_runtime_schema_migration_count() {
 #      cursor but rows still sitting in schema_migrations -- a parked store a
 #      migrator already finished with and exited (ga-m1qxc8) -- for the same
 #      reason: real prior state, not a fresh database.
-#   2  could not tell, because a query did not answer.
+#   2  could not tell, because a query did not answer. Which read it was is
+#      left in BD_TABLES_PROBE_ERROR, so a refusal can name it.
 #
 # Collapsing 2 into either of the others is the mistake this exists to prevent.
 # Folding it into 0 turns an unreadable count into a refusal to initialize a
@@ -1647,26 +1680,37 @@ bd_runtime_schema_migration_count() {
 # migration-row-count reads: either one failing on a zero table count is
 # unknown (2), not empty, because there is no way to distinguish "fresh" from
 # "settled state the probe just misread" without both answering.
+BD_TABLES_PROBE_ERROR=""
 bd_runtime_store_holds_bd_tables() {
     local db="$1"
     local count cursor mig_count
-    count=$(bd_runtime_bd_table_count "$db") || return 2
+    BD_TABLES_PROBE_ERROR=""
+    count=$(bd_runtime_bd_table_count "$db") || count=""
     case "$count" in
-        ''|*[!0-9]*) return 2 ;;
+        ''|*[!0-9]*)
+            BD_TABLES_PROBE_ERROR="the bd-table count query gave no count"
+            return 2
+            ;;
     esac
     if [ "$count" -gt 0 ]; then
         return 0
     fi
-    cursor=$(bd_runtime_schema_cursor "$db") || return 2
+    cursor=$(bd_runtime_schema_cursor "$db") || cursor=""
     case "$cursor" in
-        ''|*[!0-9]*) return 2 ;;
+        ''|*[!0-9]*)
+            BD_TABLES_PROBE_ERROR="the schema_migrations cursor read gave no version"
+            return 2
+            ;;
     esac
     if [ "$cursor" -gt 0 ]; then
         return 0
     fi
-    mig_count=$(bd_runtime_schema_migration_count "$db") || return 2
+    mig_count=$(bd_runtime_schema_migration_count "$db") || mig_count=""
     case "$mig_count" in
-        ''|*[!0-9]*) return 2 ;;
+        ''|*[!0-9]*)
+            BD_TABLES_PROBE_ERROR="the schema_migrations row count read gave no count"
+            return 2
+            ;;
     esac
     [ "$mig_count" -gt 0 ]
 }
@@ -4300,11 +4344,13 @@ run_bd_pinned() {
 # Writing it has one consequence the caller must honour: to bd, metadata beside
 # a registered database means "already initialized", and a plain `bd init`
 # aborts with "This workspace is already initialized". That is the metadata-only
-# scope the script already knows about — schema-repair on such a scope must be a
-# forced init so bd seeds the missing tables into the pinned database. So this
-# sets GC_SCOPE_METADATA_PRESEEDED=1 when it wrote, and op_init forces the init
-# when that is set and the database still has no bd schema. Never forced over a
-# database that already carries a schema: that is a live store.
+# scope the script already knows about — seeding the missing tables into the
+# pinned database on such a scope requires setting gc's stub aside. So this
+# sets GC_SCOPE_METADATA_PRESEEDED=1 when it wrote, and op_init routes the init
+# through the stub-aside helper when that is set and the database still has no
+# bd schema, over a store the locked revalidation has just proven empty. Never
+# initialized over a database that already carries a schema: that is a live
+# store.
 GC_SCOPE_METADATA_PRESEEDED=0
 ensure_current_era_scope_metadata() {
     local dir="$1"
@@ -4462,17 +4508,14 @@ dump_bd_init_forensics() {
     fi
 }
 
+# run_bd_init_pinned runs a plain server-mode bd init pinned to
+# $dolt_database, for a scope with no gc metadata stub in the way.
 run_bd_init_pinned() {
     local dir="$1"
     local prefix="$2"
     local dolt_database="$3"
     local host="$4"
-    local force_init="${5:-false}"
-    set -- init
-    if [ "$force_init" = "true" ]; then
-        set -- "$@" --force
-    fi
-    run_bd_pinned "$dir" "$@" --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
+    run_bd_pinned "$dir" init --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
         --server-host "$host" --server-port "$DOLT_PORT" "$dir" 8>&- || {
             dump_bd_init_forensics "$dolt_database"
             die "bd init failed for $dir"
@@ -4493,8 +4536,8 @@ run_bd_init_pinned() {
 # shared-store gate then refuses the resulting partial schema on the very
 # next open (ga-k8l7y9, ga-h8haz6, gastownhall/beads#6746).
 #
-# The plain-init argv below intentionally mirrors run_bd_init_pinned's
-# non-force branch; change both together if either changes.
+# The plain-init argv below intentionally mirrors run_bd_init_pinned's;
+# change both together if either changes.
 run_bd_init_pinned_over_verified_empty() {
     local dir="$1"
     local prefix="$2"
@@ -4725,8 +4768,11 @@ op_init() {
     local metadata_path="$dir/.beads/metadata.json"
     local existing_db=""
     local allow_reserved_existing=false
-    local bd_init_force=""
-    local bd_init_over_verified_empty=false
+    # bd_init_over_stub: metadata makes this scope look initialized to bd
+    # (gc pre-seeded it, or this run just wrote it), so seeding the missing
+    # schema needs gc's metadata stub set aside -- and the store proven empty
+    # under the exclusive init lock first.
+    local bd_init_over_stub=false
     if [ -z "$dir" ] || [ -z "$prefix" ]; then
         die "usage: gc-beads-bd init <dir> <prefix> [dolt_database]"
     fi
@@ -4850,7 +4896,7 @@ op_init() {
         local hosted_host
         hosted_host=$(connect_host)
         if ! run_bd_pinned "$dir" ready >/dev/null 2>&1; then
-            run_bd_init_pinned "$dir" "$prefix" "$dolt_database" "$hosted_host" ""
+            run_bd_init_pinned "$dir" "$prefix" "$dolt_database" "$hosted_host"
         fi
         ensure_beads_dir_permissions "$dir"
         exit 0
@@ -4885,25 +4931,26 @@ op_init() {
     # fresh init also reaches this branch — that is intentional. The branch
     # does NOT blindly skip init: it only exits early when the server already
     # has a live bd schema (bd_runtime_schema_ready). Otherwise it sets
-    # bd_init_force="--force" so the fall-through bd init reinitializes over
-    # the gc-pre-seeded metadata stub instead of aborting with bd's "This
-    # workspace is already initialized" guard. Gating this branch on project_id
-    # instead breaks fresh init: gc-pre-seeded metadata has no project_id, so
-    # --force is never set and bd init aborts.
+    # bd_init_over_stub=true so the fall-through bd init runs, with gc's
+    # pre-seeded metadata stub set aside, over a store the init lock just
+    # reconfirmed is empty, instead of aborting with bd's "This workspace is
+    # already initialized" guard. Gating this branch on project_id instead
+    # breaks fresh init: gc-pre-seeded metadata has no project_id, so the
+    # stub is never set aside and bd init aborts.
     if [ -f "$dir/.beads/metadata.json" ]; then
         # A pre-existing metadata.json means the store may already be
         # initialized. Both checks below run SQL against the managed Dolt
         # server, so a transient server-unreachable blip (port drift, an
         # exclusive lock held by a stale dolt process, a slow server start)
         # is indistinguishable from "schema missing" / "not registered" —
-        # and both of those branches react by forcing a DESTRUCTIVE reinit
-        # (--force), which trips bd's remote-history guard and aborts city
-        # init on an otherwise healthy store. Confirm the server actually
-        # answers before trusting a negative result; otherwise fail closed
-        # so the caller's retry loop waits for the server to come up instead
-        # of reinitializing live data.
+        # and both of those branches schedule an init over the store, which
+        # the revalidation under the init lock must prove empty first, or
+        # refuse. Confirm the server actually answers before trusting a
+        # negative result; otherwise fail closed so the caller's retry loop
+        # waits for the server to come up instead of initializing over live
+        # data.
         if ! server_reachable; then
-            die "managed Dolt server unreachable while inspecting existing store '$dolt_database'; refusing to force-reinitialize (data-safety). retry once the Dolt server is reachable."
+            die "managed Dolt server unreachable while inspecting existing store '$dolt_database'; refusing to initialize (data-safety). retry once the Dolt server is reachable."
         fi
         if ensure_database_registered "$dolt_database"; then
             local schema_ready=false
@@ -4912,13 +4959,14 @@ op_init() {
                 schema_ready=true
             else
                 # The probe found no bd schema, and the only response this branch
-                # offers is a destructive --force reinit. One failed probe cannot
-                # separate "the schema is absent" from "the server hiccuped" or
-                # "a concurrent init has not finished writing it": server_reachable
-                # above only proves a database-less SELECT 1 answered a moment
-                # earlier, on a different connection. Ask the database itself
-                # before acting, and skip the extra work entirely when it says it
-                # is empty, which is the ordinary fresh-init path.
+                # offers is an init over the store once the locked revalidation
+                # below proves it empty. One failed probe cannot separate "the
+                # schema is absent" from "the server hiccuped" or "a concurrent
+                # init has not finished writing it": server_reachable above only
+                # proves a database-less SELECT 1 answered a moment earlier, on a
+                # different connection. Ask the database itself before acting,
+                # and skip the extra work entirely when it says it is empty,
+                # which is the ordinary fresh-init path.
                 bd_runtime_store_holds_bd_tables "$dolt_database" || holds_bd_tables=$?
                 if [ "$holds_bd_tables" -ne 1 ]; then
                     if wait_for_bd_runtime_schema "$dolt_database"; then
@@ -4932,17 +4980,17 @@ op_init() {
                         # earlier read that produced holds_bd_tables is stale by
                         # however long the wait just ran.
                         if [ "$(bd_runtime_reinit_refusal_subject "$dolt_database")" = "tables" ]; then
-                            die "database '$dolt_database' holds bd tables but its bd schema stayed unreadable across retries; refusing to force-reinitialize (data-safety). a forced reinit re-runs migrations over the existing working set, which beads rejects when a table it migrates carries uncommitted changes (gastownhall/beads#4566). inspect the store with 'bd dolt status' before retrying."
+                            die "database '$dolt_database' holds bd tables but its bd schema stayed unreadable across retries; refusing to initialize (data-safety). an init over them re-runs migrations over the existing working set, which beads rejects when a table it migrates carries uncommitted changes (gastownhall/beads#4566). inspect the store with 'bd dolt status' before retrying."
                         else
-                            die "database '$dolt_database' has a schema_migrations cursor in progress but it never settled; refusing to force-reinitialize (data-safety). this means a concurrent initializer is still migrating '$dolt_database', or a previous migration crashed mid-way. a forced reinit cannot succeed here -- beads refuses to auto-apply pending migrations to a database with existing history -- and would only corrupt the store further. wait for the concurrent init to finish, or inspect the stalled migration with 'bd dolt status' before retrying."
+                            die "database '$dolt_database' has a schema_migrations cursor in progress but it never settled; refusing to initialize (data-safety). this means a concurrent initializer is still migrating '$dolt_database', or a previous migration crashed mid-way. an init cannot succeed here -- beads refuses to auto-apply pending migrations to a database with existing history -- and would only corrupt the store further. wait for the concurrent init to finish, or inspect the stalled migration with 'bd dolt status' before retrying."
                         fi
                     else
                         # Undetermined: the table count never answered, so there is
-                        # no evidence either way. Keep the pre-existing behaviour
-                        # rather than inventing a new way for init to fail, but say
-                        # so, because this is the one path that still reinitializes
-                        # on an unverified negative.
-                        echo "warning: could not determine whether '$dolt_database' holds bd tables; reinitializing on an unverified schema probe" >&2
+                        # no evidence either way. Emptiness is re-checked under the
+                        # exclusive init lock before anything is initialized (see
+                        # the revalidation below); a store that cannot be proven
+                        # empty there is refused, not initialized.
+                        echo "warning: could not determine whether '$dolt_database' holds bd tables (${BD_TABLES_PROBE_ERROR:-the emptiness probe failed}); emptiness will be re-checked under the init lock before anything is initialized" >&2
                     fi
                 fi
             fi
@@ -4975,10 +5023,10 @@ op_init() {
             fi
             echo "warning: database '$dolt_database' missing bd schema; re-initializing" >&2
             heal_interrupted_bootstrap "$dolt_database"
-            bd_init_force="--force"
+            bd_init_over_stub=true
         else
             echo "warning: database '$dolt_database' not registered; re-initializing" >&2
-            bd_init_force="--force"
+            bd_init_over_stub=true
         fi
     fi
 
@@ -5009,10 +5057,11 @@ op_init() {
     # canonical metadata is in place this path takes the same decision the
     # metadata-present branch takes: heal an interrupted bootstrap, then
     # ADOPT a present schema (finish the migrations of one this init is
-    # bootstrapping, normalize, identity) or FORCE-seed a missing one. Only a
-    # database with no bd schema reaches bd init at all.
+    # bootstrapping, normalize, identity) or seed a missing one over a store
+    # the locked revalidation proves empty. Only a database with no bd schema
+    # reaches bd init at all.
     heal_interrupted_bootstrap "$dolt_database"
-    if [ "$GC_SCOPE_METADATA_PRESEEDED" = "1" ] && [ -z "$bd_init_force" ]; then
+    if [ "$GC_SCOPE_METADATA_PRESEEDED" = "1" ] && [ "$bd_init_over_stub" != true ]; then
         if probe_schema_state_or_die "$dolt_database"; then
             # Witness BEFORE the first bd command: bd's server-branch guard
             # refuses a server-mode scope with no .local_version as a legacy
@@ -5027,88 +5076,87 @@ op_init() {
             exit 0
         fi
         # We just wrote the metadata bd reads as "initialized"; the database
-        # has no bd schema yet. Seed it the way the schema-repair path does.
-        bd_init_force="--force"
+        # has no bd schema yet. Seed it the way the schema-repair path does:
+        # with gc's stub set aside, over a store the locked revalidation
+        # below proves empty.
+        bd_init_over_stub=true
     fi
 
-    # The classification above (whichever branch set bd_init_force) can go
-    # stale before the force actually runs: ensure_database_registered,
+    # The classification above (whichever branch set bd_init_over_stub) can
+    # go stale before the init actually runs: ensure_database_registered,
     # ensure_current_era_scope_metadata and the interrupted-bootstrap heal
     # all do real work in the gap between that decision and here, during
     # which a concurrent initializer can create schema_migrations and start
-    # advancing its cursor. Revalidate immediately before forcing rather than
-    # acting on a read that is now however-old -- this is the same probe the
-    # classification above used, just re-run at the moment it actually matters.
-    if [ -n "$bd_init_force" ]; then
+    # advancing its cursor. Reconfirm emptiness immediately before
+    # initializing rather than acting on a read that is now however-old --
+    # this is the same probe the classification above used, re-run at the
+    # moment it actually matters, and it is the single fail-closed
+    # authority: every route that would initialize over a stub-carrying
+    # scope passes through it, and a store it cannot prove empty is refused.
+    if [ "$bd_init_over_stub" = true ]; then
         # Revalidating alone is not enough when the concurrent initializer
         # is a SEPARATE OS process (e.g. a second city/worktree pointed at
         # this same dolt_database): two processes can each revalidate
-        # "still empty" and each proceed to force, because neither
-        # process's revalidation can observe the other's in-flight force
-        # until that force has actually landed and mutated visible state
+        # "still empty" and each proceed to init, because neither
+        # process's revalidation can observe the other's in-flight init
+        # until that init has actually landed and mutated visible state
         # (gastownhall/beads#4566). Take a cross-process advisory lock,
         # keyed by dolt_database (the one thing guaranteed identical
         # between such processes — GC_CITY_PATH is not) and rooted outside
         # any single city's directory tree, so a second process's
-        # revalidation cannot even begin until the first's force (or
+        # revalidation cannot even begin until the first's init (or
         # refusal) has completed and made its outcome visible.
         if [ "$FLOCK_AVAILABLE" != true ]; then
-            die "flock is required to safely force-reinitialize database '$dolt_database' (data-safety): without it, two concurrent initializers cannot be serialized and could both force a destructive reinit (gastownhall/beads#4566). Install: brew install flock (macOS) or apt install util-linux (Linux)"
+            die "flock is required to safely initialize database '$dolt_database' (data-safety): without it, two concurrent initializers cannot be serialized and could both initialize over a store the other is still initializing (gastownhall/beads#4566). Install: brew install flock (macOS) or apt install util-linux (Linux)"
         fi
         acquire_init_lock "$dolt_database" exclusive
 
-        local reinit_still_empty=0
-        bd_runtime_store_holds_bd_tables "$dolt_database" || reinit_still_empty=$?
-        if [ "$reinit_still_empty" -eq 0 ]; then
+        if probe_store_holds_bd_tables_or_die "$dolt_database"; then
             if [ "$(bd_runtime_reinit_refusal_subject "$dolt_database")" = "tables" ]; then
-                die "database '$dolt_database' now holds bd tables that were not there moments ago; refusing to force-reinitialize (data-safety). a concurrent initializer completed between the freshness check and this forced reinit; forcing now would re-run migrations over its working set, which beads rejects when a table it migrates carries uncommitted changes (gastownhall/beads#4566). inspect the store with 'bd dolt status' before retrying."
+                die "database '$dolt_database' now holds bd tables that were not there moments ago; refusing to initialize (data-safety). a concurrent initializer completed between the freshness check and this init; initializing now would re-run migrations over its working set, which beads rejects when a table it migrates carries uncommitted changes (gastownhall/beads#4566). inspect the store with 'bd dolt status' before retrying."
             else
-                die "database '$dolt_database' now has a schema_migrations cursor in progress that was not there moments ago; refusing to force-reinitialize (data-safety). a concurrent initializer started migrating '$dolt_database' between the freshness check and this forced reinit, and beads refuses to auto-apply pending migrations to a database with existing history. wait for the concurrent init to finish, or inspect the migration with 'bd dolt status' before retrying."
+                die "database '$dolt_database' now has a schema_migrations cursor in progress that was not there moments ago; refusing to initialize (data-safety). a concurrent initializer started migrating '$dolt_database' between the freshness check and this init, and beads refuses to auto-apply pending migrations to a database with existing history. wait for the concurrent init to finish, or inspect the migration with 'bd dolt status' before retrying."
             fi
-        elif [ "$reinit_still_empty" -eq 2 ]; then
-            echo "warning: could not confirm '$dolt_database' is still empty immediately before forcing; proceeding on the earlier classification" >&2
-        else
-            # reinit_still_empty == 1: freshly reconfirmed genuinely empty --
-            # no bd tables, no schema_migrations history at all, not merely
-            # "not yet visible". Route the fall-through init through the
-            # verified-empty helper instead of --force: see
-            # run_bd_init_pinned_over_verified_empty for why --force has
-            # nothing to protect here and what it breaks instead
-            # (ga-k8l7y9, ga-h8haz6).
-            bd_init_over_verified_empty=true
         fi
+        # Verified empty under the lock -- no bd tables, no schema_migrations
+        # history at all, not merely "not yet visible". Fall through to
+        # run_bd_init_pinned_over_verified_empty below, which sets gc's
+        # metadata stub aside and runs a PLAIN bd init: see that helper for
+        # why --force has nothing to protect here and what it breaks instead
+        # (ga-k8l7y9, ga-h8haz6).
     fi
 
     # Run bd init in server mode through the pinned wrapper so the fallback
     # path uses the same authenticated Dolt target as the rest of init.
-    # Metadata-only scopes already look initialized to bd, so schema-repair
-    # fallback must force reinit to seed the missing tables into the pinned DB
-    # -- UNLESS the revalidation above just reconfirmed the store is
-    # genuinely empty, in which case there is nothing to reinit over and a
-    # plain init through the stub-aside helper avoids --force's destructive
-    # preflight entirely (see run_bd_init_pinned_over_verified_empty).
+    # Metadata makes the scope look initialized to bd (gc pre-seeded it, or
+    # this run just wrote it), so seeding the missing tables needs gc's stub
+    # set aside -- and the revalidation above has just reconfirmed, under the
+    # exclusive init lock, that the store is genuinely empty, so the init is
+    # the plain one through the stub-aside helper (see
+    # run_bd_init_pinned_over_verified_empty). A scope with no gc metadata
+    # takes the plain pinned init directly.
     # Always pass the pinned server database explicitly; `-p` controls the
     # visible issue prefix, while `--database` tells bd which existing Dolt
     # database to initialize. Without `--database`, bd can seed beads_<prefix>
     # and leave the pinned database schema-less.
     # A plain bd init runs migrations too, so it takes the shared init lock
-    # like every other migration step (a no-op when the force path above
+    # like every other migration step (a no-op when the revalidation above
     # already holds it exclusively).
     if [ "$FLOCK_AVAILABLE" = true ]; then
         acquire_init_lock "$dolt_database" shared
     fi
     ensure_current_era_version_witness "$dir" "$dolt_database"
-    if [ "$bd_init_over_verified_empty" = true ]; then
+    if [ "$bd_init_over_stub" = true ]; then
         run_bd_init_pinned_over_verified_empty "$dir" "$prefix" "$dolt_database" "$host"
     else
-        run_bd_init_pinned "$dir" "$prefix" "$dolt_database" "$host" "${bd_init_force:+true}"
+        run_bd_init_pinned "$dir" "$prefix" "$dolt_database" "$host"
     fi
 
     # Release the init lock promptly rather than holding it through the
-    # post-init verification below: once run_bd_init_pinned has returned, the
+    # post-init verification below: once bd init has returned, the
     # database's schema is now genuinely present, so whichever process is
     # next in line for this lock will see that in its own revalidation and
-    # correctly refuse to force again — it does not also need to wait out
+    # correctly refuse to initialize again — it does not also need to wait out
     # this process's own settle/verification below.
     release_init_lock
 
@@ -5129,7 +5177,8 @@ op_init() {
             # Keep the canonical metadata for the re-exec: bd >= 1.2 reads a
             # dolt root with no metadata beside it as a pre-1.0 workspace
             # ("legacy Dolt workspace detected") and refuses to init it. The
-            # re-exec's schema-missing branch re-seeds with a forced init.
+            # re-exec's schema-missing branch re-seeds through the same
+            # verified-empty plain init.
             echo "warning: bd schema for '$dolt_database' not visible after init; retrying init" >&2
             GC_BD_INIT_RETRY=1 exec "$0" init "$dir" "$prefix" "$dolt_database"
             die "failed to re-exec init for $dir"
