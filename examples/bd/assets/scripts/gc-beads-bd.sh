@@ -6141,6 +6141,13 @@ if ! load_runtime_layout_from_gc; then
     LOCK_FILE="${GC_DOLT_LOCK_FILE:-$PACK_STATE_DIR/dolt.lock}"
     CONFIG_FILE="${GC_DOLT_CONFIG_FILE:-$PACK_STATE_DIR/dolt-config.yaml}"
 fi
+# Ask gc before anything is created in the scope: a refused start or
+# recover must leave no managed data or pack-state directory behind. A remote
+# server has nothing to start or recover here; op_start and op_recover answer
+# that case before they ask, and so does this.
+case "$op" in
+    start|recover) is_remote || admit_managed_start ;;
+esac
 if is_doltlite_backend; then
     mkdir -p "$PACK_STATE_DIR"
 else

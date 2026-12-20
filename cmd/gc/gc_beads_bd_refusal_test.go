@@ -149,7 +149,8 @@ func (e refusedScopeEnv) requireNoSpawn(t *testing.T) {
 }
 
 // requireNothingLaunched fails when the refused scope shows any sign that a
-// managed Dolt was started in it: a sql-server launch, or a config, lock, log
+// managed Dolt was started in it: a sql-server launch, a managed data
+// directory (unless stoppedStateOK), or a config, lock, log
 // or provider-state file a launch writes. With stoppedStateOK a provider-state
 // file that records the server as not running is allowed: restart runs the
 // stop operation first, which is admitted in every scope so that a server
@@ -158,6 +159,13 @@ func (e refusedScopeEnv) requireNoSpawn(t *testing.T) {
 func (e refusedScopeEnv) requireNothingLaunched(t *testing.T, stoppedStateOK bool) {
 	t.Helper()
 	e.requireNoSpawn(t)
+	// Without a preceding stop, admission comes before anything is created in
+	// the scope, so not even the managed data directory may exist.
+	if !stoppedStateOK {
+		if _, err := os.Stat(filepath.Join(e.cityPath, ".beads", "dolt")); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("refused scope holds a managed data directory %s (stat err = %v)", filepath.Join(e.cityPath, ".beads", "dolt"), err)
+		}
+	}
 	launchFiles := map[string]bool{
 		"dolt-config.yaml":         true,
 		"dolt.lock":                true,
