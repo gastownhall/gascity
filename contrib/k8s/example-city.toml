@@ -1,5 +1,18 @@
 # Example city.toml for Kubernetes deployment.
 #
+# Layout: this file is the city's city.toml, and the pack.toml and agents/
+# directory beside it in contrib/k8s are the city's root pack, which supplies
+# the "coder" and "mayor" agents. Copy all three into a new city directory:
+#
+#    mkdir my-k8s-city
+#    cp contrib/k8s/example-city.toml my-k8s-city/city.toml
+#    cp contrib/k8s/pack.toml my-k8s-city/pack.toml
+#    cp -r contrib/k8s/agents my-k8s-city/agents
+#    gc init --from my-k8s-city --no-start <city-path>   # --no-start: start it later, per the mode below
+#    # Add --skip-provider-readiness to gc init when Claude Code is not installed
+#    # on this host: the agents run only in pods.
+#    gc doctor --fix --city <city-path>   # pins the builtin core and bd pack imports
+#
 # Two deployment modes:
 #
 # A) Local controller (demo mode):
@@ -24,8 +37,12 @@
 name = "my-k8s-city"
 provider = "claude"
 session_template = "{{.City}}-{{.Agent}}"
-# No worktree isolation in K8s Phase 1 — repo is cloned into the image.
-isolation = "none"
+# No worktree isolation in K8s Phase 1: the repo is cloned into the image.
+
+# The workspace provider must exist in the provider catalog; gc does not add
+# builtin aliases for you at load time.
+[providers.claude]
+base = "builtin:claude"
 
 # Native K8s session provider — uses client-go for direct API calls.
 # Eliminates subprocess overhead vs the exec-based gc-session-k8s script.
@@ -43,6 +60,17 @@ namespace = "gc"
 # cpu_limit = "2"
 # mem_limit = "4Gi"
 # prebaked = true                  # skip init container + staging (use with gc build-image)
+# run_as_user = 23456              # optional UID; unset lets cluster admission choose
+# run_as_group = 0                  # optional primary GID
+# fs_group = 34567                  # optional volume group for staged workspace EmptyDirs
+
+# Agent pods use Restricted-compatible security settings by default. The image
+# runs as numeric UID:GID 1001:0 when the cluster does not assign an identity;
+# writable image paths are group-writable by GID 0. For mounted staged
+# workspaces, leave fs_group unset when cluster policy assigns one, or set it
+# here for clusters that require an explicit volume group. Gas City does not
+# allocate pod UIDs. LINUX_USERNAME retains its legacy root/useradd/chown/su
+# startup and therefore cannot be admitted by Restricted Pod Security.
 
 [mail]
 provider = "exec:gc-mail-mcp-agent-mail"

@@ -29,13 +29,23 @@ var timeBucketResponseCacheTTL = 2 * time.Second
 // only changes once per timeBucketResponseCacheTTL window. Passing it where
 // the shared cache expects an event index makes an entry survive across the
 // event-sequence churn of a busy city while still expiring on a wall-clock
-// TTL.
+// TTL. Callers pass the server's responseCacheNow().
 func responseCacheTimeBucket(now time.Time) uint64 {
 	ttl := timeBucketResponseCacheTTL
 	if ttl <= 0 {
 		return uint64(now.UnixNano())
 	}
 	return uint64(now.UnixNano() / int64(ttl))
+}
+
+// responseCacheNow is the time the response cache runs on: the time bucket a
+// read or a build keys on, and a saved entry's storedAt, expiry and age. It is
+// responseCacheClock's time when a test set one, else the wall clock's.
+func (s *Server) responseCacheNow() time.Time {
+	if s.responseCacheClock != nil {
+		return s.responseCacheClock.Now()
+	}
+	return time.Now()
 }
 
 // responseCacheMaxEntries caps the in-memory cache. Query-parameter
@@ -173,7 +183,7 @@ func (s *Server) cachedResponse(key string, index uint64) (any, bool) {
 		return nil, false
 	}
 	entry, ok := s.responseCacheEntries[key]
-	if !ok || entry.index != index || time.Now().After(entry.expires()) {
+	if !ok || entry.index != index || s.responseCacheNow().After(entry.expires()) {
 		return nil, false
 	}
 	return entry.value, true
@@ -204,7 +214,7 @@ func (s *Server) storeResponseUnless(key string, index uint64, v any, keep func(
 	if exists && keep != nil && keep(cached) {
 		return
 	}
-	now := time.Now()
+	now := s.responseCacheNow()
 	if !exists && len(s.responseCacheEntries) >= responseCacheMaxEntries {
 		s.evictResponseCache(now)
 	}
@@ -255,7 +265,7 @@ func (s *Server) cachedResponseWithinAge(key string, maxAge time.Duration) (any,
 		return nil, false
 	}
 	entry, ok := s.responseCacheEntries[key]
-	if !ok || time.Since(entry.storedAt) > maxAge {
+	if !ok || s.responseCacheNow().Sub(entry.storedAt) > maxAge {
 		return nil, false
 	}
 	return entry.value, true
@@ -282,7 +292,7 @@ func (s *Server) staleResponse(key string) (value any, age time.Duration, ok boo
 	if !found {
 		return nil, 0, false
 	}
-	return entry.value, time.Since(entry.storedAt), true
+	return entry.value, s.responseCacheNow().Sub(entry.storedAt), true
 }
 
 // staleResponseAs is staleResponse for typed callers: deep-copies the cached

@@ -59,10 +59,6 @@ var reviewedMarkers = map[string]reviewedMarker{
 		"federated", 1,
 		"first-owner attachment probe (S3a): graph store or, for a v1 poured molecule, the work store",
 	},
-	"internal/api/huma_handlers_beads.go (*Server).humaHandleBeadList": {
-		"federated", 1,
-		"/beads fan-out leg: work legs and the class binding each list only their own rows",
-	},
 
 	// Relic legs: graph rows read from city and rig scope stores (S4).
 	"cmd/gc/cmd_convoy_dispatch.go findBeadScopeAcrossStores":                 {"relic", 2, "control-bead scope probe over the city and rig ledgers before the binding"},
@@ -81,14 +77,10 @@ var reviewedMarkers = map[string]reviewedMarker{
 
 	// Relic legs: order-tracking rows read from city and rig scope stores
 	// (pre-cutover tracking history).
-	"internal/api/orders_feed.go buildOrderRunFeedItems":                                {"relic", 1, "order feed ListTracking over graph, binding and scope legs"},
-	"internal/api/huma_handlers_orders.go orderHistoryBeadsAcrossStoreInfosCachedFirst": {"relic", 1, "order history list per leg"},
-	"internal/api/huma_handlers_orders.go orderHistoryBeadsAcrossStoreInfos":            {"relic", 1, "order history list per leg"},
-	"internal/api/huma_handlers_orders.go orderHistoryBeadAcrossStoreInfos":             {"relic", 1, "order history by-id probe per leg"},
-	"cmd/gc/order_dispatch.go sweepStaleOrderTrackingWithOptionsLimitMode":              {"relic", 1, "stale tracking sweep's list probe on a scope leg"},
-	"cmd/gc/order_dispatch.go sweepClosedOrderTrackingRetention":                        {"relic", 1, "retention prune's list probe on a scope leg"},
-	"cmd/gc/order_dispatch.go sweepClosedOrderTrackingRetentionBounded":                 {"relic", 1, "bounded retention prune's list probe on a scope leg"},
-	"cmd/gc/order_dispatch.go countClosedOrderTrackingRetentionEligible":                {"relic", 1, "retention count's list probe on a scope leg"},
+	"cmd/gc/order_dispatch.go sweepStaleOrderTrackingWithOptionsLimitMode": {"relic", 1, "stale tracking sweep's list probe on a scope leg"},
+	"cmd/gc/order_dispatch.go sweepClosedOrderTrackingRetention":           {"relic", 1, "retention prune's list probe on a scope leg"},
+	"cmd/gc/order_dispatch.go sweepClosedOrderTrackingRetentionBounded":    {"relic", 1, "bounded retention prune's list probe on a scope leg"},
+	"cmd/gc/order_dispatch.go countClosedOrderTrackingRetentionEligible":   {"relic", 1, "retention count's list probe on a scope leg"},
 }
 
 // markerUse is one reference to a read marker found in production code.

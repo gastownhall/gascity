@@ -139,3 +139,7 @@ func DeclaresCompleteDependencies(store Store) (answer, declared bool) {
 	}
 	return d.listIncludesCompleteDependencies(), true
 }
+
+// BdListAssigneeFanOutLimitForTest is bdListAssigneeFanOutLimit, the most
+// per-assignee bd list reads a fanned-out BdStore List runs at once.
+const BdListAssigneeFanOutLimitForTest = bdListAssigneeFanOutLimit
