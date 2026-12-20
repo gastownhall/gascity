@@ -107,11 +107,10 @@ func TestRecoverManagedDoltRefusesRedirectingWorktree(t *testing.T) {
 	}
 }
 
-// Sighting 2 of ga-2o0h0c: no city.toml anywhere, only a stray .gc/ runtime
-// root that findCity's legacy HasRuntimeRoot branch claims (a source directory
-// such as cmd/gc/ that leaked a .gc/). The same ownership default applied
-// there, with no redirect involved.
-func TestStrayRuntimeRootWithoutCityTomlDoesNotOwnAManagedDoltStore(t *testing.T) {
+// writeStrayRuntimeRoot builds the second sighting's shape: a .gc/ and a
+// .beads/ and no city.toml.
+func writeStrayRuntimeRoot(t *testing.T) string {
+	t.Helper()
 	stray := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(stray, ".gc"), 0o755); err != nil {
 		t.Fatal(err)
@@ -119,6 +118,17 @@ func TestStrayRuntimeRootWithoutCityTomlDoesNotOwnAManagedDoltStore(t *testing.T
 	if err := os.MkdirAll(filepath.Join(stray, ".beads"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	return stray
+}
+
+// Sighting 2 of ga-2o0h0c: no city.toml anywhere, only a stray .gc/ runtime
+// root that findCity's legacy HasRuntimeRoot branch claims (a source directory
+// such as cmd/gc/ that leaked a .gc/). Start and recover refuse it at
+// admission. The test asserts that refusal and never calls the ownership
+// predicate: the predicate stays a quiet classification that says nothing
+// about a scope without a city.toml (ga-bwvn5ulz).
+func TestStrayRuntimeRootWithoutCityTomlIsRefusedManagedDoltStartAndRecover(t *testing.T) {
+	stray := writeStrayRuntimeRoot(t)
 
 	err := admitManagedDoltStart(stray)
 	if err == nil {
@@ -134,6 +144,58 @@ func TestStrayRuntimeRootWithoutCityTomlDoesNotOwnAManagedDoltStore(t *testing.T
 	}
 	if _, statErr := os.Stat(filepath.Join(stray, ".beads", "dolt")); !os.IsNotExist(statErr) {
 		t.Errorf("recover left a managed data dir in the stray runtime root (stat err = %v)", statErr)
+	}
+}
+
+// The refusal above is on starting, not on looking: a server that was already
+// started in a stray runtime root must stay inspectable and stoppable, which
+// run through the plain admission (the stray counterpart of
+// TestRedirectingWorktreeStaysInspectableAndStoppable).
+func TestStrayRuntimeRootStaysInspectableAndStoppable(t *testing.T) {
+	stray := writeStrayRuntimeRoot(t)
+	if err := admitLegacyManagedDoltLifecycle(stray); err != nil {
+		t.Fatalf("admitLegacyManagedDoltLifecycle(%q) = %v, want nil so inspect/stop still run", stray, err)
+	}
+}
+
+// The redirect target is file content, so the refusal quotes it: a target
+// holding a newline must not start a second line of stderr or of the lifecycle
+// script's die text.
+func TestManagedDoltRedirectRefusalQuotesTheRedirectTarget(t *testing.T) {
+	worktree, _ := writeRedirectingWorktree(t)
+	forged := filepath.Join(t.TempDir(), "other") + "\nmanaged Dolt admitted for the real city"
+	if err := os.WriteFile(filepath.Join(worktree, ".beads", "redirect"), []byte(forged+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := admitManagedDoltStart(worktree)
+	if err == nil {
+		t.Fatalf("admitManagedDoltStart(%q) = nil, want a refusal naming the redirect", worktree)
+	}
+	if strings.ContainsAny(err.Error(), "\n\r") {
+		t.Errorf("refusal %q carries a raw line break from the redirect target", err)
+	}
+	if !strings.Contains(err.Error(), `\n`) {
+		t.Errorf("refusal %q does not show the target's line break escaped", err)
+	}
+}
+
+// A relative redirect resolves from the parent of .beads, as bd resolves it, so
+// one that names a different store is a redirect to another store and refused,
+// where the one naming the scope's own .beads (see below) is not.
+func TestManagedDoltRefusesRelativeRedirectToADifferentStore(t *testing.T) {
+	worktree, _ := writeRedirectingWorktree(t)
+	if err := os.WriteFile(filepath.Join(worktree, ".beads", "redirect"), []byte("../elsewhere/.beads\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(filepath.Dir(worktree), "elsewhere", ".beads")
+
+	err := admitManagedDoltStart(worktree)
+	if err == nil {
+		t.Fatalf("admitManagedDoltStart(%q) = nil, want a refusal naming the redirect", worktree)
+	}
+	if !strings.Contains(err.Error(), normalizePathForCompare(want)) {
+		t.Errorf("refusal %q does not name the resolved redirect target %q", err, want)
 	}
 }
 
