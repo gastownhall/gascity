@@ -286,7 +286,8 @@ func TestSyncProxiedDryRunDoesNotPush(t *testing.T) {
 }
 
 // A sole network remote is ambiguous by policy on every topology: sync never
-// sends private data to a non-local remote unless GC_DOLT_REMOTE_<DB> names it.
+// sends private data to a non-local remote unless GC_DOLT_REMOTE_<DB> names it
+// and GC_DOLT_SYNC_ALLOW_REMOTE_<DB>=1 allows it.
 func TestSyncProxiedHonorsRemoteSelectionPolicy(t *testing.T) {
 	network := []string{"FAKE_REMOTE_URLS=hq=git+ssh://git@example.invalid/hq.git"}
 
@@ -296,7 +297,7 @@ func TestSyncProxiedHonorsRemoteSelectionPolicy(t *testing.T) {
 		if err != nil {
 			t.Fatalf("proxied sync failed: %v\n%s", err, out)
 		}
-		if !strings.Contains(out, "  hq: skipped (no local remote; set GC_DOLT_REMOTE_HQ to push to a non-local remote)") {
+		if !strings.Contains(out, "  hq: skipped (no local remote; set GC_DOLT_REMOTE_HQ and GC_DOLT_SYNC_ALLOW_REMOTE_HQ=1 to push to a non-local remote)") {
 			t.Fatalf("output missing the policy skip:\n%s", out)
 		}
 		if got := fake.pushes(t, "hq"); len(got) != 0 {
@@ -304,9 +305,9 @@ func TestSyncProxiedHonorsRemoteSelectionPolicy(t *testing.T) {
 		}
 	})
 
-	t.Run("override selects the network remote", func(t *testing.T) {
+	t.Run("override and allow flag select the network remote", func(t *testing.T) {
 		cityPath, binDir, fake := newProxiedSyncCity(t)
-		out, err := runProxiedSync(t, binDir, cityPath, append(network, "GC_DOLT_REMOTE_HQ=origin"))
+		out, err := runProxiedSync(t, binDir, cityPath, append(network, "GC_DOLT_REMOTE_HQ=origin", "GC_DOLT_SYNC_ALLOW_REMOTE_HQ=1"))
 		if err != nil {
 			t.Fatalf("proxied sync failed: %v\n%s", err, out)
 		}
@@ -315,6 +316,20 @@ func TestSyncProxiedHonorsRemoteSelectionPolicy(t *testing.T) {
 		}
 		if got := fake.pushes(t, "hq"); len(got) != 1 {
 			t.Fatalf("hq pushes = %q, want one", got)
+		}
+	})
+
+	t.Run("override without the allow flag is refused", func(t *testing.T) {
+		cityPath, binDir, fake := newProxiedSyncCity(t)
+		out, err := runProxiedSync(t, binDir, cityPath, append(network, "GC_DOLT_REMOTE_HQ=origin"))
+		if err == nil {
+			t.Fatalf("proxied sync succeeded without GC_DOLT_SYNC_ALLOW_REMOTE_HQ:\n%s", out)
+		}
+		if !strings.Contains(out, "  hq: ERROR: GC_DOLT_REMOTE names non-local remote 'origin' (git+ssh://git@example.invalid/hq.git) — set GC_DOLT_SYNC_ALLOW_REMOTE_<DB>=1 to allow pushing to it") {
+			t.Fatalf("output missing the refusal:\n%s", out)
+		}
+		if got := fake.pushes(t, "hq"); len(got) != 0 {
+			t.Fatalf("pushed to a network remote without the allow flag: %q", got)
 		}
 	})
 
