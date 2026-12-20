@@ -829,10 +829,12 @@ func IsMoleculeType(t string) bool {
 // superset of the exclusion list in the bd CLI's GetReadyWork query: bd
 // natively excludes only merge-request, gate, molecule, message, agent, role
 // and rig, so a raw `bd ready` still returns step, convoy, session,
-// startup-health-episode and op. gc's stores re-filter bd's rows through
-// IsReadyCandidateForTier, which is what keeps those five out of gc's Ready().
-// The bd side is pinned by TestBdBasicCRUD/ReadyNativeTypeExclusion in
-// test/acceptance; bd is version-held (ga-drlztz), so do not bump it to close
+// startup-health-episode, op and stalled-bead-episode. gc's stores re-filter
+// bd's rows through IsReadyCandidateForTier, which is what keeps those six out
+// of gc's Ready(). The bd side is pinned by
+// TestBdBasicCRUD/ReadyNativeTypeExclusion in test/acceptance (a type added to
+// this map needs adding to one of that test's two lists too); bd is pinned
+// in lockstep with gc's linked beads (ga-drlztz), so do not bump it to close
 // the gap.
 var readyExcludeTypes = map[string]bool{
 	"merge-request":          true, // processed by automation
