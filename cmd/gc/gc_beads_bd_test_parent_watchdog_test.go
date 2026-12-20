@@ -220,7 +220,7 @@ func TestGCBeadsBDShellStartArmsTestParentWatchdog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read script: %v", err)
 	}
-	launch := regexp.MustCompile(`(?m)^\s*nohup sh -c '[^']*exec dolt sql-server[^\n]*&\n\s*local server_pid=\$!\n\s*start_dolt_test_parent_watchdog "\$server_pid"\n`)
+	launch := regexp.MustCompile(`(?m)^\s*server_pid=\$\(launch_dolt_sql_server_detached\)\n\s*start_dolt_test_parent_watchdog "\$server_pid"\n`)
 	if !launch.Match(scriptBytes) {
 		t.Fatal(`gc-beads-bd.sh: the shell dolt sql-server launch is not followed by start_dolt_test_parent_watchdog "$server_pid"`)
 	}
