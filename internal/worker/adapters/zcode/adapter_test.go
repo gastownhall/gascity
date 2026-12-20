@@ -379,6 +379,27 @@ func (s *session) signal(sig syscall.Signal) {
 	}
 }
 
+// freeze stops the adapter's whole process group, the way a runner starved of
+// CPU stops it: bytes written meanwhile queue in the pipe, signals queue as
+// pending, and nothing the adapter does is observable until thaw. Starvation
+// is the one condition under which a test's wall-clock assumptions ("by now
+// the adapter has read the line", "by now the turn has started") break, so a
+// test that claims to hold under load has to produce it on purpose.
+func (s *session) freeze() {
+	s.t.Helper()
+	if err := syscall.Kill(-s.cmd.Process.Pid, syscall.SIGSTOP); err != nil {
+		s.t.Fatalf("freeze adapter: %v\nadapter output so far:\n%s", err, s.output())
+	}
+}
+
+// thaw resumes an adapter stopped by freeze.
+func (s *session) thaw() {
+	s.t.Helper()
+	if err := syscall.Kill(-s.cmd.Process.Pid, syscall.SIGCONT); err != nil {
+		s.t.Fatalf("thaw adapter: %v\nadapter output so far:\n%s", err, s.output())
+	}
+}
+
 // adapterWaitBudget bounds every lifecycle wait in this suite. Generous on
 // purpose: it is a deadlock guard, not a timing assertion, and a loaded machine
 // must not turn a slow turn into a failure.
@@ -583,8 +604,18 @@ func TestIdleSeparatedPromptsStaySeparate(t *testing.T) {
 
 	h := newHarness(t, nil)
 	s := h.start()
+	s.waitForTurns(0)
+	// A loaded runner can hold the adapter off the CPU for longer than any
+	// fixed idle gap: starve it for one, and still require the prompts apart.
+	s.freeze()
 	s.send("first prompt")
 	time.Sleep(2500 * time.Millisecond)
+	s.thaw()
+	// The second prompt goes in only once the first turn has finished: that is
+	// the adapter being idle, whatever the clock says. Sent on a timer instead,
+	// it lands inside the first prompt's burst on a slow runner and is rightly
+	// coalesced into it.
+	s.waitForTurns(1)
 	s.send("second prompt")
 	s.waitForTurns(2)
 	if _, code := s.closeAndWait(); code != 0 {
@@ -1373,12 +1404,22 @@ func TestFiveConsecutiveFailuresBailWithoutMarker(t *testing.T) {
 func TestInterruptMidTurnContinuesTheLoop(t *testing.T) {
 	t.Parallel()
 
-	h := newHarness(t, map[string]string{"STUB_SLEEP": "5", "STUB_SID": "sess_int"})
+	// STUB_SLEEP is only a ceiling here: the turn is held open until the
+	// interrupt kills it, so how late the interrupt arrives cannot let the turn
+	// finish on its own and turn the test into a race against the stub.
+	h := newHarness(t, map[string]string{"STUB_SLEEP": "60", "STUB_SID": "sess_int"})
 	s := h.start()
+	s.waitForTurns(0)
+	// A loaded runner can delay the turn's start by seconds: starve the adapter
+	// across the moment a fixed delay would have interrupted, and still
+	// interrupt only a turn that is in flight.
+	s.freeze()
 	s.send("slow turn")
-	time.Sleep(3 * time.Second) // inside the stub's sleep
+	time.Sleep(3 * time.Second)
+	s.thaw()
+	s.waitForOutput("zcode-repl turn in flight", adapterWaitBudget)
 	s.signal(syscall.SIGINT)
-	time.Sleep(2 * time.Second)
+	s.waitForFailures(1)
 
 	if !s.alive() {
 		t.Fatalf("adapter exited on SIGINT; it must absorb it:\n%s", s.output())

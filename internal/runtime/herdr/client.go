@@ -231,9 +231,15 @@ func herdrAnswerCode(err error) string {
 // spliced into the error message so that a reader can reach herdr's half of the
 // failure without reaching the argv this client also renders there: the argv holds
 // the nudge body, and the nudge is free text. See disqualifyingCode.
-type herdrStderr struct{ Text string }
+// cause is the exit status alone, never the unredacted Stderr.
+type herdrStderr struct {
+	Text  string
+	cause error
+}
 
 func (e *herdrStderr) Error() string { return e.Text }
+
+func (e *herdrStderr) Unwrap() error { return e.cause }
 
 type envelope struct {
 	Result json.RawMessage `json:"result"`
@@ -269,7 +275,7 @@ func (c *client) runWithSecrets(ctx context.Context, declared []string, args ...
 		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
-			return nil, fmt.Errorf("herdr %v: %w", safe, &herdrStderr{Text: redactText(string(ee.Stderr), secrets)})
+			return nil, fmt.Errorf("herdr %v: %w", safe, &herdrStderr{Text: redactText(string(ee.Stderr), secrets), cause: &exec.ExitError{ProcessState: ee.ProcessState}})
 		}
 		// err here is exec's own (*exec.Error, *exec.ExitError): it carries the
 		// binary name and a status, never anything from args.
@@ -426,7 +432,7 @@ func (c *client) runRaw(ctx context.Context, args ...string) (string, error) {
 		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
-			return "", fmt.Errorf("herdr %v: %w", safe, &herdrStderr{Text: redactText(string(ee.Stderr), secrets)})
+			return "", fmt.Errorf("herdr %v: %w", safe, &herdrStderr{Text: redactText(string(ee.Stderr), secrets), cause: &exec.ExitError{ProcessState: ee.ProcessState}})
 		}
 		// See run: exec's own error carries the binary name and a status only.
 		return "", fmt.Errorf("herdr %v: %w", safe, err)
@@ -1267,6 +1273,7 @@ func (c *client) tabClose(ctx context.Context, tabID string) error {
 // Start gets a clean shell with the right cwd/env and dead panes never
 // accumulate across restarts.
 func (c *client) ensurePlacement(ctx context.Context, wsLabel, tabLabel, cwd string, env map[string]string) (tabID, paneID string, err error) {
+	env = paneCreateEnv(env)
 	wsID, err := c.findWorkspace(ctx, wsLabel)
 	if err != nil {
 		return "", "", err
@@ -1356,6 +1363,21 @@ func (c *client) probeServer() (bool, error) {
 // checking whether the server is there.
 const serverDialTimeout = 500 * time.Millisecond
 
+// serverEndpointAbsent reports whether the session server's socket is missing
+// or refuses a connect: the dial half of serverConfirmedDead, without its
+// listener-table check (none exists on Windows). A connect that succeeds,
+// times out or fails otherwise is not absent.
+func (c *client) serverEndpointAbsent(ctx context.Context) bool {
+	dctx, cancel := context.WithTimeout(ctx, serverDialTimeout)
+	defer cancel()
+	conn, err := c.dialUnix(dctx, c.socketPath())
+	if err == nil {
+		_ = conn.Close()
+		return false
+	}
+	return runtime.ClassifyControlSocketDial(err) == runtime.ControlSocketAbsent
+}
+
 // serverConfirmedDead reports whether this session's herdr server is
 // confirmed dead, the proof tmux's ServerConfirmedDead makes for its own
 // server: the socket is missing or refuses the connection, and the kernel
@@ -1365,17 +1387,10 @@ const serverDialTimeout = 500 * time.Millisecond
 // tell (a timeout, EACCES), an unreadable listener table. A dead server hosts
 // no pane, since its panes die with it.
 func (c *client) serverConfirmedDead(ctx context.Context) bool {
+	if !c.serverEndpointAbsent(ctx) {
+		return false
+	}
 	sock := c.socketPath()
-	dctx, cancel := context.WithTimeout(ctx, serverDialTimeout)
-	defer cancel()
-	conn, err := c.dialUnix(dctx, sock)
-	if err == nil {
-		_ = conn.Close()
-		return false
-	}
-	if runtime.ClassifyControlSocketDial(err) != runtime.ControlSocketAbsent {
-		return false
-	}
 	listening := c.unixListening
 	if listening == nil {
 		listening = runtime.UnixPathListening
@@ -1429,6 +1444,9 @@ func (c *client) startServer() error {
 	defer func() { _ = devnull.Close() }()
 	cmd := exec.Command(c.bin, "--session", c.session, "server")
 	cmd.Stdout, cmd.Stderr = devnull, devnull
+	// Panes boot a neutral /bin/sh; the agent's SHELL and ENV are typed back
+	// per launch (shellbootstrap_other.go).
+	cmd.Env = neutralBootstrapEnv(execenv.Environ())
 	// Launch the shared daemon in the city root, not the inherited cwd (which is
 	// often $HOME when gc is invoked from a login shell). Sessions whose --cwd is
 	// empty/nonexistent fall back to this server cwd, so a $HOME-rooted server
@@ -1438,7 +1456,9 @@ func (c *client) startServer() error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("herdr server start: %w", err)
 	}
-	_ = cmd.Process.Release() // detach; herdr owns the daemon lifetime
+	// herdr owns the daemon lifetime; reap the child when it exits so a server
+	// that dies (a restart, a SIGTERM) does not linger as a zombie of gc.
+	go func() { _ = cmd.Wait() }()
 	for i := 0; i < 40; i++ {
 		alive, err := c.probeServer()
 		if err != nil {

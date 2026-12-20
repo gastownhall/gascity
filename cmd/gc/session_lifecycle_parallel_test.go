@@ -36,6 +36,7 @@ import (
 	"github.com/gastownhall/gascity/internal/sessionlog"
 	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/testutil"
+	"github.com/gastownhall/gascity/internal/worker"
 )
 
 type failingMetadataBatchStore struct {
@@ -815,13 +816,17 @@ func TestReconcileSessionBeads_StartsIndependentWaveInParallelBeforeDependentWav
 	}
 	sp.release("worker")
 
-	select {
-	case woken := <-done:
-		if woken != 3 {
-			t.Fatalf("woken = %d, want 3", woken)
+	var woken int
+	awaitCond(t, func() bool {
+		select {
+		case woken = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("reconcile did not finish")
+	}, "reconcile finishing")
+	if woken != 3 {
+		t.Fatalf("woken = %d, want 3", woken)
 	}
 
 	if sp.maxInFlight != 2 {
@@ -1092,6 +1097,212 @@ func TestBuildPreparedStartRejectsConcretePoolTemplateWorkDir(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "resolved template work_dir") {
 		t.Fatalf("error = %v, want template work_dir rejection", err)
+	}
+}
+
+func TestPrepareStartCandidate_ConcretePoolIgnoresNamedClaimSnapshot(t *testing.T) {
+	f := newPoolTaskWorkDirFixture(t)
+	f.prepareAndLaunch(t, f.pool, f.concreteDir, true)
+}
+
+func TestPrepareStartCandidate_ConcretePoolIgnoresNamedClaimLiveStore(t *testing.T) {
+	f := newPoolTaskWorkDirFixture(t)
+	f.prepareAndLaunch(t, f.pool, f.concreteDir, false)
+	if f.store.liveInProgressAssigneeLists == 0 {
+		t.Fatal("no live assigned-work lookup occurred")
+	}
+}
+
+func TestPrepareStartCandidate_OwnedTaskWorkDirPrecedence(t *testing.T) {
+	for _, snapshot := range []bool{true, false} {
+		path := "live_store"
+		if snapshot {
+			path = "snapshot"
+		}
+		for _, ownership := range []string{"named", "session_id", "runtime_name", "alias"} {
+			t.Run(path+"/"+ownership, func(t *testing.T) {
+				f := newPoolTaskWorkDirFixture(t)
+				candidate := f.pool
+				assignees := []string{f.pool.info.ID, f.pool.name(), f.pool.info.Alias}
+				switch ownership {
+				case "named":
+					candidate = f.named
+					assignees = []string{"worker"}
+				case "runtime_name":
+					assignees = assignees[1:]
+				case "alias":
+					assignees = assignees[2:]
+				}
+				// Later, lower-priority identities have newer claims and distinct
+				// directories: neither recency nor the default can fake precedence.
+				want := ""
+				for i, assignee := range assignees {
+					dir := filepath.Join(f.city, "claimed", strconv.Itoa(i))
+					f.claim(t, assignee, dir)
+					if i == 0 {
+						want = dir
+					}
+				}
+				f.prepareAndLaunch(t, candidate, want, snapshot)
+				if snapshot && f.store.liveInProgressAssigneeLists != 0 {
+					t.Fatalf("live in-progress assignee List calls = %d, want 0 when snapshot answers", f.store.liveInProgressAssigneeLists)
+				}
+				if !snapshot && f.store.liveInProgressAssigneeLists == 0 {
+					t.Fatal("no live assigned-work lookup occurred")
+				}
+			})
+		}
+	}
+}
+
+type poolTaskWorkDirFixture struct {
+	city        string
+	cfg         *config.City
+	store       *taskWorkDirLiveListCountingStore
+	named       startCandidate
+	pool        startCandidate
+	concreteDir string
+	tasks       []beads.Bead
+}
+
+func newPoolTaskWorkDirFixture(t *testing.T) *poolTaskWorkDirFixture {
+	t.Helper()
+	f := &poolTaskWorkDirFixture{
+		city:  t.TempDir(),
+		store: &taskWorkDirLiveListCountingStore{Store: beads.NewMemStore()},
+		cfg: &config.City{
+			Workspace: config.Workspace{Name: "test-city"},
+			Agents: []config.Agent{{
+				Name: "worker", StartCommand: "true",
+				WorkDir: ".gc/worktrees/{{.AgentBase}}", MaxActiveSessions: intPtr(3),
+			}},
+			NamedSessions: []config.NamedSession{{Template: "worker", Mode: "on_demand"}},
+		},
+	}
+	namedDir := filepath.Join(f.city, ".gc", "worktrees", "worker")
+	f.concreteDir = filepath.Join(f.city, ".gc", "worktrees", "worker-1")
+	for _, dir := range []string{namedDir, f.concreteDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	namedRuntime := config.NamedSessionRuntimeName("test-city", f.cfg.Workspace, "worker")
+	for _, spec := range []struct {
+		alias, runtime, dir string
+		named               bool
+	}{
+		{alias: "worker", runtime: namedRuntime, dir: namedDir, named: true},
+		{alias: "worker-1", runtime: "concrete-worker-runtime", dir: f.concreteDir},
+	} {
+		meta := map[string]string{
+			"template": "worker", "agent_name": spec.alias, "alias": spec.alias,
+			"session_name": spec.runtime, "state": string(sessionpkg.StateStartPending),
+			beadmeta.WorkDirMetadataKey: spec.dir, beadmeta.LegacyWorkDirMetadataKey: spec.dir,
+		}
+		if spec.named {
+			meta[namedSessionMetadataKey] = "true"
+			meta[namedSessionIdentityMetadata] = "worker"
+			meta[namedSessionModeMetadata] = "on_demand"
+			meta["session_origin"] = "named"
+		} else {
+			meta["session_origin"] = "ephemeral"
+			meta["pool_slot"] = "1"
+			meta[poolManagedMetadataKey] = boolMetadata(true)
+		}
+		session, err := f.store.Create(beads.Bead{
+			Title: spec.alias, Type: sessionBeadType,
+			Labels: []string{sessionBeadLabel, "agent:" + spec.alias}, Metadata: meta,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidate := startCandidate{
+			info: sessiontest.SeedBead(t, session),
+			tp: TemplateParams{
+				TemplateName: "worker", InstanceName: spec.alias, SessionName: spec.runtime,
+				WorkDir: spec.dir, Command: "true",
+			},
+		}
+		if spec.named {
+			f.named = candidate
+		} else {
+			f.pool = candidate
+		}
+	}
+	f.claim(t, "worker", namedDir)
+	held := f.tasks[0]
+	t.Cleanup(func() {
+		after, err := f.store.Get(held.ID)
+		if err != nil {
+			t.Errorf("reading named session's held work: %v", err)
+			return
+		}
+		if after.Assignee != held.Assignee || after.Status != held.Status || !reflect.DeepEqual(after.Metadata, held.Metadata) {
+			t.Errorf("named session's held work changed: assignee=%q status=%q metadata=%v; want assignee=%q status=%q metadata=%v",
+				after.Assignee, after.Status, after.Metadata, held.Assignee, held.Status, held.Metadata)
+		}
+	})
+	return f
+}
+
+func (f *poolTaskWorkDirFixture) claim(t *testing.T, assignee, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	task, err := f.store.Create(beads.Bead{
+		Title: "held work", Type: "task",
+		Metadata: map[string]string{
+			beadmeta.LegacyWorkDirMetadataKey: dir,
+			beadmeta.WorkDirMetadataKey:       filepath.Join(f.city, "observed-directory"),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := "in_progress"
+	if err := f.store.Update(task.ID, beads.UpdateOpts{Assignee: &assignee, Status: &status}); err != nil {
+		t.Fatal(err)
+	}
+	task, err = f.store.Get(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.tasks = append(f.tasks, task)
+}
+
+func (f *poolTaskWorkDirFixture) prepareAndLaunch(t *testing.T, candidate startCandidate, want string, snapshot bool) {
+	t.Helper()
+	var resolver taskWorkDirResolver
+	if snapshot {
+		resolver = newAssignedTaskWorkDirResolver(f.city, f.tasks)
+	}
+	lease, release, err := tryRuntimeLease(f.store, f.city, candidate.name(), candidate.info.ID, sessionpkg.RuntimeLeaseTTL(0))
+	if err != nil {
+		t.Fatalf("taking launch lease: %v", err)
+	}
+	defer release()
+	candidate.lease = lease
+	sp := runtime.NewFake()
+	prepared, err := prepareStartCandidateForCity(candidate, f.city, "test-city", f.cfg, sp, f.store,
+		&clock.Fake{Time: time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)}, io.Discard, resolver, dispatchOptionSources{})
+	if err != nil {
+		t.Fatalf("prepare start for %q with its own directory %q: %v", candidate.info.Alias, want, err)
+	}
+	if prepared.cfg.WorkDir != want {
+		t.Fatalf("prepared WorkDir = %q, want %q", prepared.cfg.WorkDir, want)
+	}
+	witness, err := startPreparedStartCandidate(context.Background(), context.Background(), *prepared,
+		f.city, f.store, sp, f.cfg, &startPhaseTimings{}, nil, nil)
+	if err != nil || witness != sessionpkg.StartRuntimeWitnessProviderStart {
+		t.Fatalf("launch witness=%v error=%v, want successful Provider.Start", witness, err)
+	}
+	started := sp.LastStartConfig(candidate.name())
+	if started == nil || !sp.IsRunning(candidate.name()) {
+		t.Fatal("prepared session did not launch through the fake provider")
+	}
+	if started.WorkDir != want {
+		t.Fatalf("provider WorkDir = %q, want %q", started.WorkDir, want)
 	}
 }
 
@@ -2953,11 +3164,7 @@ func TestCityRuntimeShutdownWaitsForTrackedAsyncStartsBeforeStopSnapshot(t *test
 	}
 
 	sp.release("worker")
-	select {
-	case <-shutdownDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("shutdown did not finish after the async start completed")
-	}
+	awaitClose(t, shutdownDone, "shutdown finishing after the async start completed")
 	select {
 	case <-sp.listCalled:
 	default:
@@ -3363,11 +3570,7 @@ func TestExecutePlannedStartsTraced_AsyncRequestsFollowUpAfterCommit(t *testing.
 	}
 
 	sp.release("worker")
-	select {
-	case <-followUp:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for async completion follow-up")
-	}
+	awaitClose(t, followUp, "async completion follow-up arriving")
 }
 
 func TestAllDependenciesAliveForTemplate_TreatsPendingCreateDependencyAsNotAlive(t *testing.T) {
@@ -3444,14 +3647,14 @@ func TestDependencySessionStartInFlightIgnoresClosedMetadataMatches(t *testing.T
 		t.Fatalf("close session bead: %v", err)
 	}
 
-	if dependencySessionStartInFlight(store, "db", &config.City{}, clock.Real{}) {
+	if dependencySessionStartInFlight(store, "db", &config.City{}, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard)) {
 		t.Fatal("closed failed-create bead should not count as an in-flight dependency start")
 	}
 }
 
 func TestDependencySessionStartInFlightFailsClosedOnSessionListError(t *testing.T) {
 	store := &listErrorStore{Store: beads.NewMemStore()}
-	if !dependencySessionStartInFlight(store, "db", &config.City{}, clock.Real{}) {
+	if !dependencySessionStartInFlight(store, "db", &config.City{}, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard)) {
 		t.Fatal("session list errors should block dependent starts until the store recovers")
 	}
 }
@@ -4551,6 +4754,131 @@ func TestCommitAsyncStartResult_IgnoresCommandChangedDuringStartup(t *testing.T)
 	}
 	if got := updated.Metadata["command"]; got != "CUSTOM_VERSION=v2 report" {
 		t.Fatalf("command = %q, want current config preserved", got)
+	}
+}
+
+func TestCommitAsyncStartResult_UnansweredLivenessRestoresPriorIdentityAfterRefreshDrift(t *testing.T) {
+	store := beads.NewMemStore()
+	if err := beads.StampOpenedStore(store, "MemStore", gate.Auto, false, nil, nil); err != nil {
+		t.Fatalf("enabling conditional writes for async T1 restore: %v", err)
+	}
+	f := newLeaseStartFixture(t, store)
+	lease, release, err := tryRuntimeLease(store, f.city, "worker", f.cand.info.ID, sessionpkg.RuntimeLeaseTTL(0))
+	if err != nil {
+		t.Fatalf("taking runtime lease: %v", err)
+	}
+	defer release()
+	if err := store.SetMetadata(f.cand.info.ID, "command", "worker"); err != nil {
+		t.Fatal(err)
+	}
+	clk := &clock.Fake{Time: time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)}
+	before, persisted, err := sessionFrontDoor(store).GetPersistedResponse(f.cand.info.ID)
+	if err != nil {
+		t.Fatalf("loading pre-wake session: %v", err)
+	}
+	_, _, fold, err := preWakeCommit(before, sessionFrontDoor(store), clk)
+	if err != nil {
+		t.Fatalf("pre-waking session: %v", err)
+	}
+	attempted := before.ApplyPatch(fold)
+	undo := newPreWakeUndo(before, persisted.Metadata, fold)
+	undo.token = attempted.InstanceToken
+	if err := store.SetMetadata(f.cand.info.ID, "command", "worker-updated"); err != nil {
+		t.Fatal(err)
+	}
+	result := startResult{
+		prepared: preparedStart{
+			candidate:                 startCandidate{info: attempted, tp: f.cand.tp, lease: lease},
+			preWakeUndo:               undo,
+			preWakeLivenessUnanswered: true,
+		},
+		outcome:                             TraceOutcomeDeferred,
+		started:                             clk.Now(),
+		finished:                            clk.Now(),
+		restorePreWakeIdentity:              true,
+		restorePreWakeIdentityRequiresFence: true,
+		startBoundaryLivenessUnanswered:     true,
+		storeOnly:                           true,
+	}
+	sp := runtime.NewFake()
+
+	if commitAsyncStartResultWithContext(context.Background(), result, sp, store, clk, events.Discard, 0, ioDiscard{}, ioDiscard{}, nil) {
+		t.Fatal("unanswered-liveness result should not commit after command drift")
+	}
+	got := mustGetBead(t, store, f.cand.info.ID).Metadata
+	if got["generation"] != before.Generation || got["instance_token"] != before.InstanceToken || got["continuation_epoch"] != before.ContinuationEpoch {
+		t.Fatalf("async settle kept the attempted identity: %v, want prior fence (%q, %q, %q)", got, before.Generation, before.InstanceToken, before.ContinuationEpoch)
+	}
+	if got["last_woke_at"] != "" {
+		t.Fatalf("last_woke_at = %q, want the unanswered attempt's lease cleared", got["last_woke_at"])
+	}
+	if got["command"] != "worker-updated" {
+		t.Fatalf("command = %q, want the concurrent command update preserved", got["command"])
+	}
+	if calls := sp.SnapshotCalls(); len(calls) != 0 {
+		t.Fatalf("async settle touched the provider for an unanswered result: %#v", calls)
+	}
+}
+
+func TestCommitStartResult_IdentityRestoreRefusesMovedLease(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	enableConditionalWritesForStartTest(t, env)
+	candidate, bead, _ := identityPlannerCandidate(t, env, "active")
+	lease, release, err := tryRuntimeLease(env.store, env.city, candidate.name(), bead.ID, startRuntimeLeaseTTL(time.Minute, 0))
+	if err != nil {
+		t.Fatalf("taking runtime lease: %v", err)
+	}
+	defer release()
+
+	sessFront := sessionFrontDoor(env.store)
+	before, persisted, err := sessFront.GetPersistedResponse(bead.ID)
+	if err != nil {
+		t.Fatalf("loading pre-wake session: %v", err)
+	}
+	_, fold, err := preWakeCommitUnder(before, sessFront, env.clk, lease)
+	if err != nil {
+		t.Fatalf("pre-waking session under lease: %v", err)
+	}
+	attempted := before.ApplyPatch(fold)
+	undo := newPreWakeUndo(before, persisted.Metadata, fold)
+	undo.token = attempted.InstanceToken
+	candidate.info = attempted
+	candidate.lease = lease
+
+	if err := sessFront.ApplyPatch(bead.ID, sessionpkg.MetadataPatch{
+		sessionpkg.RuntimeLeaseHolderKey: "successor/1/nonce",
+		sessionpkg.RuntimeLeaseEpochKey:  "999",
+	}); err != nil {
+		t.Fatalf("moving runtime lease record: %v", err)
+	}
+	beforeRefusal := mustGetBead(t, env.store, bead.ID).Metadata
+	sp := runtime.NewFake()
+	result := startResult{
+		prepared: preparedStart{
+			candidate:                 candidate,
+			preWakeUndo:               undo,
+			preWakeLivenessUnanswered: true,
+		},
+		outcome:                             TraceOutcomeDeferred,
+		started:                             env.clk.Now(),
+		finished:                            env.clk.Now(),
+		restorePreWakeIdentity:              true,
+		restorePreWakeIdentityRequiresFence: true,
+		storeOnly:                           true,
+		provider:                            sp,
+	}
+	if verdict := commitStartResultTraced(result, sessFront, env.clk, events.Discard, 0, io.Discard, io.Discard, nil); verdict != startCommitFailed {
+		t.Fatalf("commit verdict = %v, want failed store-only deferral", verdict)
+	}
+	after := mustGetBead(t, env.store, bead.ID).Metadata
+	if !reflect.DeepEqual(after, beforeRefusal) {
+		t.Fatalf("moved-lease restore changed the successor's row:\nbefore: %#v\nafter:  %#v", beforeRefusal, after)
+	}
+	if after[sessionpkg.RuntimeLeaseHolderKey] != "successor/1/nonce" || after[sessionpkg.RuntimeLeaseEpochKey] != "999" {
+		t.Fatalf("runtime lease after refused restore = (%q, %q), want successor record", after[sessionpkg.RuntimeLeaseHolderKey], after[sessionpkg.RuntimeLeaseEpochKey])
+	}
+	if calls := sp.SnapshotCalls(); len(calls) != 0 {
+		t.Fatalf("moved-lease store-only restore touched provider: %#v", calls)
 	}
 }
 
@@ -5868,13 +6196,17 @@ func TestStopSessionsBounded_StopsDependentsBeforeDependencies(t *testing.T) {
 	}
 	sp.release("db")
 
-	select {
-	case stopped := <-done:
-		if stopped != 4 {
-			t.Fatalf("stopped = %d, want 4", stopped)
+	var stopped int
+	awaitCond(t, func() bool {
+		select {
+		case stopped = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("stopSessionsBounded did not finish")
+	}, "stopSessionsBounded finishing")
+	if stopped != 4 {
+		t.Fatalf("stopped = %d, want 4", stopped)
 	}
 }
 
@@ -5937,13 +6269,17 @@ func TestStopSessionsBounded_UsesSessionBeadTemplateForCustomSessionNames(t *tes
 	}
 	sp.release("custom-db")
 
-	select {
-	case stopped := <-done:
-		if stopped != 2 {
-			t.Fatalf("stopped = %d, want 2", stopped)
+	var stopped int
+	awaitCond(t, func() bool {
+		select {
+		case stopped = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("stopSessionsBounded did not finish")
+	}, "stopSessionsBounded finishing")
+	if stopped != 2 {
+		t.Fatalf("stopped = %d, want 2", stopped)
 	}
 }
 
@@ -6007,13 +6343,17 @@ func TestStopSessionsBounded_UsesLegacyAgentLabelTemplateForOrdering(t *testing.
 	}
 	sp.release("custom-db")
 
-	select {
-	case stopped := <-done:
-		if stopped != 2 {
-			t.Fatalf("stopped = %d, want 2", stopped)
+	var stopped int
+	awaitCond(t, func() bool {
+		select {
+		case stopped = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("stopSessionsBounded did not finish")
+	}, "stopSessionsBounded finishing")
+	if stopped != 2 {
+		t.Fatalf("stopped = %d, want 2", stopped)
 	}
 }
 
@@ -6041,13 +6381,17 @@ func TestInterruptSessionsBounded_BroadcastsAllTargets(t *testing.T) {
 		sp.releaseInterrupt(name)
 	}
 
-	select {
-	case interrupted := <-done:
-		if interrupted != 4 {
-			t.Fatalf("interrupted = %d, want 4", interrupted)
+	var interrupted int
+	awaitCond(t, func() bool {
+		select {
+		case interrupted = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("interruptSessionsBounded did not finish")
+	}, "interruptSessionsBounded finishing")
+	if interrupted != 4 {
+		t.Fatalf("interrupted = %d, want 4", interrupted)
 	}
 }
 
@@ -6334,13 +6678,17 @@ func TestStopTargetsBounded_FallsBackToSerialWhenTemplateUnresolved(t *testing.T
 	}
 	sp.release("custom")
 
-	select {
-	case stopped := <-done:
-		if stopped != 3 {
-			t.Fatalf("stopped = %d, want 3", stopped)
+	var stopped int
+	awaitCond(t, func() bool {
+		select {
+		case stopped = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("stopTargetsBounded did not finish")
+	}, "stopTargetsBounded finishing")
+	if stopped != 3 {
+		t.Fatalf("stopped = %d, want 3", stopped)
 	}
 
 	if !strings.Contains(stderr.String(), "falling back to serial stop order") {
@@ -6402,13 +6750,17 @@ func TestStopTargetsBounded_AllUnresolvedFallsBackToSerial(t *testing.T) {
 	}
 	sp.release("orphan-d")
 
-	select {
-	case stopped := <-done:
-		if stopped != 4 {
-			t.Fatalf("stopped = %d, want 4", stopped)
+	var stopped int
+	awaitCond(t, func() bool {
+		select {
+		case stopped = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("stopTargetsBounded did not finish")
+	}, "stopTargetsBounded finishing")
+	if stopped != 4 {
+		t.Fatalf("stopped = %d, want 4", stopped)
 	}
 
 	if sp.maxInFlight != 1 {
@@ -6658,13 +7010,17 @@ func TestInterruptTargetsBounded_BroadcastsAllTargetsConcurrently(t *testing.T) 
 		sp.releaseInterrupt(name)
 	}
 
-	select {
-	case sent := <-done:
-		if sent != len(targets) {
-			t.Fatalf("sent = %d, want %d", sent, len(targets))
+	var sent int
+	awaitCond(t, func() bool {
+		select {
+		case sent = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("interruptTargetsBounded did not finish")
+	}, "interruptTargetsBounded finishing")
+	if sent != len(targets) {
+		t.Fatalf("sent = %d, want %d", sent, len(targets))
 	}
 }
 
@@ -6693,13 +7049,17 @@ func TestInterruptTargetsBounded_RespectsInterruptCap(t *testing.T) {
 	second := sp.waitForInterrupts(t, 1)
 	sp.releaseInterrupt(second[0])
 
-	select {
-	case sent := <-done:
-		if sent != len(targets) {
-			t.Fatalf("sent = %d, want %d", sent, len(targets))
+	var sent int
+	awaitCond(t, func() bool {
+		select {
+		case sent = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("interruptTargetsBounded did not finish")
+	}, "interruptTargetsBounded finishing")
+	if sent != len(targets) {
+		t.Fatalf("sent = %d, want %d", sent, len(targets))
 	}
 }
 
@@ -6871,7 +7231,7 @@ func TestCandidateWaveOrder_FallsBackToSerialOnCycle(t *testing.T) {
 		},
 	}
 
-	waves, ok := candidateWaveOrder(candidates, cfg, map[string]TemplateParams{}, runtime.NewFake(), "city", nil, clock.Real{})
+	waves, ok := candidateWaveOrder(candidates, cfg, map[string]TemplateParams{}, runtime.NewFake(), "city", nil, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 	if ok {
 		t.Fatal("expected serial fallback for cycle")
 	}
@@ -6937,7 +7297,7 @@ func TestCandidateWaveOrder_UsesLegacyAgentLabelTemplate(t *testing.T) {
 		},
 	}
 
-	waves, ok := candidateWaveOrder(candidates, cfg, map[string]TemplateParams{}, runtime.NewFake(), "city", store, clock.Real{})
+	waves, ok := candidateWaveOrder(candidates, cfg, map[string]TemplateParams{}, runtime.NewFake(), "city", store, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 	if !ok {
 		t.Fatal("unexpected serial fallback")
 	}
@@ -8070,6 +8430,158 @@ func TestExecutePreparedStartWave_AlreadyRunningRejectsPendingCreateSessionIDMis
 	}
 	if !r.rollbackPending {
 		t.Fatal("rollbackPending = false, want true")
+	}
+}
+
+type existingSessionInitializingAfterDeadlineProvider struct {
+	*runtime.Fake
+	startCalls int
+}
+
+func (p *existingSessionInitializingAfterDeadlineProvider) Start(ctx context.Context, _ string, _ runtime.Config) error {
+	p.startCalls++
+	<-ctx.Done()
+	return runtime.ErrExistingSessionInitializing
+}
+
+// A start boundary that ended before Provider.Start must report an unanswered
+// observation and never start a runtime: the caller can no longer judge it.
+func TestStartPreparedStartCandidate_ExpiredBoundaryNeverReachesProviderStart(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		name               string
+		observation, start context.Context
+	}{
+		{name: "observation context ended", observation: canceled, start: context.Background()},
+		{name: "start context ended", observation: context.Background(), start: canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := runtime.NewFake()
+			item := preparedStart{
+				candidate: startCandidate{
+					info: sessionpkg.Info{ID: "gc-creating", SessionName: "test-agent", SessionNameMetadata: "test-agent", Template: "worker"},
+					tp:   TemplateParams{Command: "worker", SessionName: "test-agent", TemplateName: "worker"},
+				},
+				cfg: runtime.Config{Command: "worker"},
+			}
+			witness, err := startPreparedStartCandidate(tc.observation, tc.start, item, t.TempDir(), nil, sp, nil, &startPhaseTimings{}, nil, nil)
+			if !errors.Is(err, worker.ErrObservationUnanswered) || !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+				t.Fatalf("error = %v, want unanswered observation and unavailable runtime", err)
+			}
+			if witness != sessionpkg.StartRuntimeWitnessUnknown {
+				t.Fatalf("witness = %v, want unknown", witness)
+			}
+			if got := sp.CountCalls("Start", "test-agent"); got != 0 {
+				t.Fatalf("Provider.Start calls = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestRunPreparedStartCandidate_ForeignOtherEpochDefersAfterRestoringPreWakeIdentity(t *testing.T) {
+	sp := &existingSessionInitializingAfterDeadlineProvider{Fake: runtime.NewFake()}
+	for key, value := range map[string]string{
+		"GC_SESSION_ID":     "gc-creating",
+		"GC_INSTANCE_TOKEN": "tok-old",
+		"GC_RUNTIME_EPOCH":  "1",
+	} {
+		if err := sp.SetMeta("test-agent", key, value); err != nil {
+			t.Fatalf("SetMeta %s: %v", key, err)
+		}
+	}
+
+	item := preparedStart{
+		candidate: startCandidate{
+			info: sessionpkg.Info{
+				ID:                         "gc-creating",
+				SessionName:                "test-agent",
+				SessionNameMetadata:        "test-agent",
+				Template:                   "worker",
+				Generation:                 "2",
+				ContinuationEpoch:          "2",
+				InstanceToken:              "tok-new",
+				PendingCreateClaim:         true,
+				PendingCreateClaimMetadata: "true",
+			},
+			tp: TemplateParams{Command: "worker", SessionName: "test-agent", TemplateName: "worker"},
+		},
+		cfg: runtime.Config{Command: "worker"},
+		preWakeUndo: preWakeUndo{
+			before: map[string]string{
+				"generation":         "1",
+				"instance_token":     "tok-old",
+				"continuation_epoch": "1",
+			},
+			written: sessionpkg.MetadataPatch{"instance_token": "tok-new"},
+		},
+	}
+
+	got := runPreparedStartCandidate(context.Background(), item, t.TempDir(), sp, nil, nil, 20*time.Millisecond, immediateStartStabilityWaiter, nil, nil)
+	if sp.startCalls != 1 {
+		t.Fatalf("provider Start calls = %d, want 1", sp.startCalls)
+	}
+	if got.outcome != TraceOutcomeDeferred {
+		t.Fatalf("outcome = %q, want deferred for the live other-epoch runtime", got.outcome)
+	}
+	if got.err != nil {
+		t.Fatalf("deferred result error = %v, want nil", got.err)
+	}
+	if !got.restorePreWakeIdentity {
+		t.Fatal("restorePreWakeIdentity = false, want the prior runtime token to be recognized")
+	}
+	if got.rollbackPending {
+		t.Fatal("rollbackPending = true, want the other epoch's live runtime to keep the pending create")
+	}
+	if !errors.Is(got.unattributedErr, runtime.ErrExistingSessionInitializing) {
+		t.Fatalf("unattributedErr = %v, want the initializing start error retained for the lifecycle trace", got.unattributedErr)
+	}
+}
+
+func TestExecutePreparedStartWave_AlreadyRunningRejectsPendingCreateSameIDTokenMismatch(t *testing.T) {
+	sp := runtime.NewFake()
+	if err := sp.Start(context.Background(), "test-agent", runtime.Config{}); err != nil {
+		t.Fatalf("Start existing session: %v", err)
+	}
+	for key, value := range map[string]string{
+		"GC_SESSION_ID":     "gc-creating",
+		"GC_INSTANCE_TOKEN": "tok-old",
+		"GC_RUNTIME_EPOCH":  "2",
+	} {
+		if err := sp.SetMeta("test-agent", key, value); err != nil {
+			t.Fatalf("SetMeta %s: %v", key, err)
+		}
+	}
+	item := preparedStart{
+		candidate: startCandidate{
+			info: sessionpkg.Info{
+				ID:                         "gc-creating",
+				SessionName:                "test-agent",
+				SessionNameMetadata:        "test-agent",
+				Template:                   "worker",
+				Generation:                 "2",
+				InstanceToken:              "tok-new",
+				PendingCreateClaim:         true,
+				PendingCreateClaimMetadata: "true",
+			},
+			tp: TemplateParams{Command: "claude", SessionName: "test-agent", TemplateName: "worker"},
+		},
+		cfg: runtime.Config{Command: "claude"},
+	}
+
+	results := executePreparedStartWaveForCity(context.Background(), []preparedStart{item}, t.TempDir(), sp, nil, nil, 10*time.Second, 1)
+	if len(results) != 1 {
+		t.Fatalf("results = %d, want one", len(results))
+	}
+	got := results[0]
+	if !errors.Is(got.err, runtime.ErrSessionExists) {
+		t.Fatalf("result error = %v, want ErrSessionExists for the mismatched live incarnation", got.err)
+	}
+	if !got.rollbackPending {
+		t.Fatal("rollbackPending = false, want the create rejected without adopting the same-ID runtime")
+	}
+	if got.outcome != TraceOutcomeSessionExists {
+		t.Fatalf("outcome = %q, want session_exists", got.outcome)
 	}
 }
 

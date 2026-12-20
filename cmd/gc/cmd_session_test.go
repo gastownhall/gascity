@@ -96,6 +96,21 @@ func TestFormatDuration(t *testing.T) {
 	}
 }
 
+// TestSessionAttachHelpNamesHerdrAttach pins that the attach help does not
+// describe every runtime as tmux: on herdr, attach focuses the session's tab
+// and opens herdr's full client.
+func TestSessionAttachHelpNamesHerdrAttach(t *testing.T) {
+	long := newSessionAttachCmd(io.Discard, io.Discard).Long
+	for _, want := range []string{"herdr", "full UI", "tab"} {
+		if !strings.Contains(long, want) {
+			t.Errorf("gc session attach help does not mention %q:\n%s", want, long)
+		}
+	}
+	if strings.Contains(long, "If the session is active with a live tmux session, reattaches.") {
+		t.Errorf("gc session attach help still describes attach as tmux-only:\n%s", long)
+	}
+}
+
 func TestSessionKillHelpDistinguishesProviderConversationContinuity(t *testing.T) {
 	long := newSessionKillCmd(io.Discard, io.Discard).Long
 	for _, want := range []string{
