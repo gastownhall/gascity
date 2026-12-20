@@ -810,15 +810,15 @@ func TestBdBasicCRUD(t *testing.T) {
 
 	// --- Ready type exclusion ---
 
-	// gc's beads.readyExcludeTypes lists twelve infrastructure types; bd's own
+	// gc's beads.readyExcludeTypes lists thirteen infrastructure types; bd's own
 	// ready query excludes only seven of them. gc's stores re-filter bd's rows,
-	// so gc readers are unaffected, but a raw `bd ready` returns the other five.
+	// so gc readers are unaffected, but a raw `bd ready` returns the other six.
 	// This pins bd's side of that skew so the contract radar names it when bd
 	// starts (or stops) excluding a type, which is the moment gc's list and the
 	// comment on it need revisiting. ga-tzh9bl.
 	t.Run("ReadyNativeTypeExclusion", func(t *testing.T) {
 		nativelyExcluded := []string{"merge-request", "gate", "molecule", "message", "agent", "role", "rig"}
-		gcOnlyExcluded := []string{"step", "convoy", "session", "startup-health-episode", "op"}
+		gcOnlyExcluded := []string{"step", "convoy", "session", "startup-health-episode", "op", "stalled-bead-episode"}
 		all := slices.Concat(nativelyExcluded, gcOnlyExcluded)
 
 		requireBD(t, dir, "config", "set", "types.custom", strings.Join(all, ","))
