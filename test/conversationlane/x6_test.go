@@ -39,7 +39,7 @@ var x6Principals = []string{"gc:x6-p0", "gc:x6-p1", "gc:x6-p2", "gc:x6-p3", "gc:
 // notice that arrives just after a Take waits for the runtime's next boundary
 // (the 3 s quiescence after the delivery) and the next pass, which the next
 // ring starts within 50 ms of the boundary, or the lane host's wake timed to
-// the boundary when no ring is left: measured p99 3.3-3.5 s (max 3.7 s) with
+// the boundary when no ring is left: measured p99 3.2-3.6 s (max 3.2-4.0 s) with
 // the phase alone in its process, which is why the phases run sequentially
 // and X6 runs before its process's parallel tests (Bazel may still run other
 // actions beside it on the same host). The link wait
@@ -89,13 +89,15 @@ const x6SteadyCeiling = 30 * time.Second
 // x6-steady-perf) sets it, on a runner it owns: the job runs the steady phase
 // alone, five times one after another, on the runner's own cores, with the
 // local strategy and no cached result (TestX6PerfGateHasALane keeps a job
-// that sets it and selects this test). The same command runs it by hand on a
+// that sets it and selects this test). TESTING.md's command runs it by hand on a
 // host the run owns with nothing beside it (not a shared executor or a shared
 // development box); Bazel defaults to remote execution on the maintainers'
-// hosts, so the command keeps the test local:
+// hosts, so the command keeps the test local, and it prints the test's log
+// (a passing run shows no t.Log otherwise):
 //
 //	bazel test --config=ci --config=integration --strategy=TestRunner=local \
-//	  --nocache_test_results --test_env=GC_LANE_X6_PERF=1 \
+//	  --local_test_jobs=1 --nocache_test_results --runs_per_test=5 \
+//	  --test_env=GC_LANE_X6_PERF=1 --test_env=GO_TEST_WRAP_TESTV=1 --test_output=all \
 //	  --test_filter='^TestX6FanIn$/^steady$' --test_sharding_strategy=disabled \
 //	  //test/conversationlane:conversationlane_test
 //
@@ -279,6 +281,13 @@ func (c *laneCity) x6Check(ids []string, phase string, timeout time.Duration) x6
 	slices.Sort(lat.drain)
 	c.assertNoIdentifier(c.ops())
 	c.logTail(phase)
+	if phase == "steady" {
+		// Logged here, not in TestX6FanIn: the steady phase's wall-clock line
+		// and attribution belong to every steady run, and an edit inside that
+		// test's body would make its skipped "full" subtest this change's own.
+		c.t.Log(x6WallClockLine(x6GatesSLO(os.Getenv)))
+		c.logAttribution(phase)
+	}
 	return lat
 }
 
@@ -423,17 +432,26 @@ func x6WallClockLine(gated bool) string {
 	return fmt.Sprintf("x6 steady wall-clock line: p99 <= %s and max <= %s, %s", x6SteadyP99, x6SteadyMax, state)
 }
 
-// x6AttributionLine is the attribution line of a phase's log: see logAttribution.
+// x6AttributionLine is the attribution line of a phase's log: the producers'
+// longest gap between op.CreatedAt; then, from the injections' times at, the
+// longest in-stream gap with the invocations inside it, and the largest
+// interval between invocations from the first injection to the last. Below
+// three injections there is no in-stream gap and it says so.
 func x6AttributionLine(phase string, producers, at, invocations []time.Time) string {
-	return ""
+	gap := x6LongestGap(producers).Round(time.Millisecond)
+	from, to, ok := x6InStreamGap(at)
+	if !ok {
+		return fmt.Sprintf("x6 %s attribution: producers' longest gap %s; %d injections, no in-stream gap", phase, gap, len(at))
+	}
+	return fmt.Sprintf("x6 %s attribution: producers' longest gap %s; longest in-stream gap %s holds %d invocations; largest interval between invocations %s",
+		phase, gap, to.Sub(from).Round(time.Millisecond), len(x6Within(invocations, from, to)),
+		x6LongestGap(x6Within(invocations, at[0], at[len(at)-1])).Round(time.Millisecond))
 }
 
 // logAttribution logs what the steady phase's latency is made of, as numbers,
 // for every run: per injection the notices it carried and the age at injection
-// of its oldest and newest notice; the producers' longest gap between
-// op.CreatedAt; and from the fake runtime's ops.jsonl the invocations inside
-// the longest in-stream gap between injections and the largest interval
-// between invocations between the first and the last injection.
+// of its oldest and newest notice, then x6AttributionLine. It is a diagnostic:
+// a runtime invocation log it cannot read or parse is logged, never a failure.
 func (c *laneCity) logAttribution(phase string) {
 	c.t.Helper()
 	prefix := "x6 " + phase + " "
@@ -458,20 +476,15 @@ func (c *laneCity) logAttribution(phase string) {
 	}
 	data, err := os.ReadFile(filepath.Join(c.state, "ops.jsonl"))
 	if err != nil {
-		c.t.Fatalf("reading the runtime's invocation log: %v", err)
+		c.t.Logf("x6 %s attribution: reading the runtime's invocation log: %v", phase, err)
+		return
 	}
 	invocations, err := x6InvocationTimes(data)
 	if err != nil {
-		c.t.Fatal(err)
-	}
-	from, to, ok := x6InStreamGap(at)
-	if !ok {
-		c.t.Logf("x6 %s attribution: producers' longest gap %s; %d injections, no in-stream gap", phase, x6LongestGap(producers).Round(time.Millisecond), len(at))
+		c.t.Logf("x6 %s attribution: %v", phase, err)
 		return
 	}
-	c.t.Logf("x6 %s attribution: producers' longest gap %s; longest in-stream gap %s holds %d invocations; largest interval between invocations %s",
-		phase, x6LongestGap(producers).Round(time.Millisecond), to.Sub(from).Round(time.Millisecond), len(x6Within(invocations, from, to)),
-		x6LongestGap(x6Within(invocations, at[0], at[len(at)-1])).Round(time.Millisecond))
+	c.t.Log(x6AttributionLine(phase, producers, at, invocations))
 }
 
 // TestX6FanIn runs its phases one after another, never in parallel: the
@@ -500,15 +513,12 @@ func TestX6FanIn(t *testing.T) {
 		a := x6Assess(lat)
 		t.Logf("x6 steady: %d notices at 20/s in %d injections; latency p50 %s p99 %s max %s; the last injection's %d notices: max %s; all notices: p99 %s",
 			len(ids), len(c.injectionSizes("steady")), a.p50, a.p99, a.max, len(lat.drain), a.drainMax, a.allP99)
-		gated := x6GatesSLO(os.Getenv)
-		t.Log(x6WallClockLine(gated))
-		c.logAttribution("steady")
 		for _, o := range a.always {
 			t.Error(o)
 		}
-		if !gated {
+		if !x6GatesSLO(os.Getenv) {
 			for _, o := range a.slo {
-				t.Logf("x6 steady: absolute SLO not asserted (%s is not 1; the nightly X6 perf lane sets it): %s", x6PerfEnv, o)
+				t.Logf("x6 steady: absolute SLO not gated (no CI job sets %s=1; set it on a host the run owns): %s", x6PerfEnv, o)
 			}
 			return
 		}
@@ -745,8 +755,11 @@ func TestX6InStreamGap(t *testing.T) {
 	}
 }
 
-// TestX6Within pins the times strictly inside a window: an injection's own
-// runtime call lands on its edge and is not inside the gap it ends or starts.
+// TestX6Within pins the times strictly inside a window, its edges out. The
+// call an injection makes lands just before the injection's own time (the fake
+// runtime stamps the delivery after the invocation), so the call of the
+// injection that closes a gap is inside it and that of the one that opens it
+// is not.
 func TestX6Within(t *testing.T) {
 	at := x6Ats(0, 1000, 3000, 3000, 5000, 6000, 9000)
 	for _, tc := range []struct {

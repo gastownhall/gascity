@@ -241,13 +241,25 @@ jobs:
             echo "- runs found: $runs"
           } >> "$GITHUB_STEP_SUMMARY"
           [ "$runs" -gt 0 ]
-      - name: Upload the build event log and test logs
+      # The raw build event file holds the expanded command line and the remote
+      # cache's URIs, and artifacts of this public repo are world-readable: as
+      # in bazel.yml, only the fields internal/testpolicy/bepsummary/redact.jq
+      # keeps (each run's strategy, cache flags and attempt) are uploaded.
+      - name: Redact the build event log
+        if: ${{ always() }}
+        run: |
+          set -uo pipefail
+          [ -f "$RUNNER_TEMP/x6-bep.json" ] || exit 0
+          mkdir -p "$RUNNER_TEMP/x6-bep-upload"
+          jq -R -c -f internal/testpolicy/bepsummary/redact.jq "$RUNNER_TEMP/x6-bep.json" > "$RUNNER_TEMP/x6-bep-upload/x6-bep.json.tmp"
+          mv -f "$RUNNER_TEMP/x6-bep-upload/x6-bep.json.tmp" "$RUNNER_TEMP/x6-bep-upload/x6-bep.json"
+      - name: Upload the redacted build event log and test logs
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: x6-steady-perf-attempt-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/x6-bep.json
+            ${{ runner.temp }}/x6-bep-upload/x6-bep.json
             bazel-testlogs/test/conversationlane/conversationlane_test/run_*_of_*/test.log
           if-no-files-found: ignore
           retention-days: 14

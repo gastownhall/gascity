@@ -470,10 +470,12 @@ const (
 	// --local_test_jobs=1 --nocache_test_results --runs_per_test=5
 	// --test_env=GC_LANE_X6_PERF=1` step selecting `^TestX6FanIn$/^steady$` of
 	// //test/conversationlane:conversationlane_test, an `if: always()` step that
-	// writes one line per run to GITHUB_STEP_SUMMARY, and an `if: always()`
-	// pinned upload-artifact step. nightly-summary gains the job in its needs
+	// writes one line per run to GITHUB_STEP_SUMMARY, an `if: always()` step that
+	// redacts the build event file with bepsummary's redact.jq, and an
+	// `if: always()` pinned upload-artifact step of the redacted file and the
+	// test logs. nightly-summary gains the job in its needs
 	// and its fail-closed results. No new trigger, permission or secret.
-	expectedNightlyExecutionHash = "bf3f99a8e229eb008a61bd01cf290dbe3cba6295bb7cf1472a25c4eca939c1f4"
+	expectedNightlyExecutionHash = "781f6dbf5ac2c4e3b5c3a9c7bda71b93577aca169e39b83047a4304fda796a76"
 	// Setup action: reviewed delta (Go module fetch resilience) is setup-go
 	// `cache: false` and one step right after it,
 	// `uses: ./.github/actions/go-mod-download`. Then the claude-version
