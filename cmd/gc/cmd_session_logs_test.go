@@ -435,7 +435,14 @@ func TestResolveStoredSessionLogSource_UniqueWorkDirFallsBackBeyondLatestAlias(t
 // session logs says so instead of showing the work dir's newest file, which is
 // another conversation.
 func TestResolveStoredSessionLogSource_KeyedMissDoesNotShowAnotherConversation(t *testing.T) {
-	skipSlowCmdGCTest(t, "probes provider transcript lookup before workdir fallback; run make test-cmd-gc-process for full coverage")
+	// An in-memory runtime: the provider lookup runs without spawning a process.
+	t.Setenv("GC_CITY", "")
+	t.Setenv("GC_SESSION", "fake")
+	oldBuild := buildSessionProviderByName
+	buildSessionProviderByName = func(*config.City, string, config.SessionConfig, string, string) (runtime.Provider, error) {
+		return runtime.NewFake(), nil
+	}
+	t.Cleanup(func() { buildSessionProviderByName = oldBuild })
 	store := beads.NewMemStore()
 	workDir := t.TempDir()
 	searchBase := t.TempDir()
