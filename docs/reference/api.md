@@ -315,13 +315,23 @@ behavior, heartbeat suppression, and the `--seq` plain-text cursor format, see
 
 Per-city routes are available only after the supervisor marks the city
 `running=true` in `GET /v0/cities`. During startup reconciliation, a city can
-appear in the city list with `running=false` and `status=starting_agents`; in
-that window typed `/v0/city/{cityName}/...` routes return `404` with
-`not_found: city not found or not running: <cityName>`. The raw
-`/v0/city/{cityName}/svc/*` workspace-service proxy is outside the Huma-typed
-API surface and returns the static readiness detail
-`not_found: city not found or not running`. Clients should use the supervisor
-city list or lifecycle events as the readiness boundary before issuing per-city
+appear in the city list with `running=false` and a startup `status` such as
+`starting_agents`. The answer for a per-city request depends on why the city is
+not running:
+
+| City state | Response |
+|---|---|
+| Starting | `503` with `Retry-After: 5` and a `detail` that begins `city_starting:`, for example `city_starting: <cityName> is still starting (status=<status>); retry shortly`. |
+| Unknown, stopped, or failed to initialize (`init_failed`) | `404` with `code` `city-not-found` and `not_found: city not found or not running: <cityName>`. |
+
+The `503` applies to the typed `/v0/city/{cityName}/...` routes, the SSE
+streams, and the raw `/v0/city/{cityName}/svc/*` workspace-service proxy. The
+proxy sits outside the typed API surface, so its `404` carries the static detail
+`not_found: city not found or not running`. Match a starting city on the `503`
+status and the `city_starting:` prefix: other `503` responses, such as
+`supervisor unavailable`, do not mean the city is about to come up. Clients can
+retry a starting city after `Retry-After`, and should use the supervisor city
+list or lifecycle events as the readiness boundary before issuing per-city
 requests.
 
 - `GET /v0/city/{cityName}/events`
@@ -423,6 +433,35 @@ restarts it rebuilds what it has announced from that log, so it announces
 nothing twice and clears what was answered while it was down. A client
 connecting without a cursor starts at the head of the log, so it should
 read `GET /v0/city/{cityName}/pending` once and apply events from there.
+
+### Session List Changes
+
+A client that shows the city's sessions can follow the event stream
+instead of polling `GET /v0/city/{cityName}/sessions`:
+
+| Event | Fires when | Payload |
+|---|---|---|
+| `session.created` | a session joins the open set: it was created, or a closed session was reopened | `SessionCreatedPayload`: `session_id`, `template`, `title`, `alias`, `agent_name` |
+| `session.closed` | a session leaves the open set: it closed | `SessionClosedPayload`: the same fields plus `reason`, the close reason the session records |
+
+Each fires once per transition, for sessions created or closed by any
+path (the CLI, the API, or the orchestrator's own pools), whether or not
+a client is watching. Each also agrees with the session list when it
+fires: a late or out-of-date report of a session's state announces
+nothing. The envelope's `subject` and `session_id` are the session ID.
+Read the session list once when you connect, then apply these events;
+reconnect with `Last-Event-ID` (or `after_seq` / `after_cursor`) to get
+the transitions you missed.
+
+Treat the events as idempotent updates to the list you read:
+
+- After the orchestrator restarts, an open session is announced as
+  created the first time it changes, and a close can be announced a
+  second time.
+- A transition that happens while the orchestrator is down can be missed.
+- A session that closes and reopens, or reopens and closes, before the
+  orchestrator has processed the first change is announced only in the
+  state it ends in.
 
 ### Transport vs Semantic Type
 

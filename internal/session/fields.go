@@ -388,6 +388,7 @@ var registry = slices.Concat([]Field{
 	// reads it through configWakeSuppressedInfo.
 	{Key: "sleep_policy_fingerprint", Class: ClassMarker, Writers: sites(sleepPolicy[0], v2("cmd/gc/reconcile_arms_drain.go", "armDrainBegin")), Readers: sites(v2(srcSleep, "configWakeSuppressedInfoWithError"))},
 	{Key: CurrentBeadIDKey, Class: ClassMarker, Writers: sites(legacy("cmd/gc/session_bead_cycle.go", "recordCurrentBeadIDOnWake"), v2(srcHeals, "armCurrentBead"))},
+	{Key: CurrentWorkflowRootKey, Class: ClassMarker, Writers: sites(op("internal/session/store.go", "Store.RecordCurrentBeadWithRoot"), legacy("cmd/gc/session_bead_cycle.go", "recordCurrentBeadIDOnWake"), v2(srcHeals, "armCurrentBead"))},
 	{Key: beadmeta.CurrentClaimBeadIDMetadataKey, Class: ClassMarker, Writers: sites(op("internal/session/store.go", "Store.SetCurrentClaim"))},
 
 	// The work cells (PHASE1-2 §6.1): each written whole, by its one owner,
@@ -410,7 +411,24 @@ var registry = slices.Concat([]Field{
 			legacy("cmd/gc/drain_reminder.go", "drainReminderContentHeld")),
 		Clears: sites(op("internal/session/content_hold.go", "Store.ClearContentHold")),
 	},
-	{Key: ResetCommittedAtKey, Class: ClassMarker, Writers: sites(legacy(srcTransition, "RestartRequestPatch"), opUnmint), Clears: sites(opMint)},
+	// reset_committed_at stamps a restart handoff (a fresh conversation the
+	// controller committed to start); passive continuation-reset re-arms clear
+	// it so a stale handoff stamp never survives them (gascity#4067).
+	{Key: ResetCommittedAtKey, Class: ClassMarker, Writers: sites(
+		legacy(srcTransition, "RestartRequestPatch"),
+		legacy(srcTransition, "ConfigDriftResetPatch"),
+		v2(srcTransition, "ConfigDriftRestartPatch"),
+		op(srcManager, "Manager.RequestFreshRestart"),
+		opUnmint,
+	), Clears: sites(
+		opMint,
+		legacy(srcTransition, "ContinuationResetWakePatch"),
+		legacy(srcTransition, "AcknowledgeDrainPatch"),
+		legacy(srcTransition, "CompleteDrainPatch"),
+		v2(srcTransition, "ConfigDriftAsleepResetPatch"),
+		op("internal/session/lifecycle_exits.go", "ConversationResetPatch"),
+		legacy("cmd/gc/session_reconcile.go", "healStatePatchWithRollbackInfo"),
+	)},
 	{Key: "drain_finalize", Class: ClassMarker, Writers: sites(legacy("cmd/gc/session_pool_drain_deadline.go", "retirePoolSlotAtDrainDeadline"))},
 	{Key: "startup_dialog_verified", Class: ClassMarker, Writers: sites(op("internal/session/chat.go", "Manager.markStartupDialogsVerifiedLocked"))},
 	{Key: "unknown_state_first_seen", Class: ClassMarker, Writers: sites(legacy(srcReconciler, "emitSessionUnknownStateDiagnostic")), Clears: sites(v2("cmd/gc/reconcile_session_decide.go", "timerHealPatch"))},
@@ -421,7 +439,7 @@ var registry = slices.Concat([]Field{
 	{Key: "started_config_hash", Class: ClassBaseline, Premise: true, Writers: sites(legacyCommit)},
 
 	// Assignment identity (sessionAssignmentIdentifiersForConfig's reads).
-	{Key: NamedSessionIdentityMetadata, Class: ClassAssignmentIdentity, Premise: true, Writers: sites(op("cmd/gc/cmd_session.go", "cmdSessionNew"))},
+	{Key: NamedSessionIdentityMetadata, Class: ClassAssignmentIdentity, Premise: true, Writers: sites(op("cmd/gc/cmd_session.go", "cmdSessionNew"), op(srcManager, "Manager.stampConfiguredNamedSession"))},
 
 	// Launch configuration.
 	{Key: "session_key", Class: ClassLaunchConfig, Premise: true, Writers: sites(op(srcManager, "Manager.PersistSessionKey"))},
@@ -455,7 +473,7 @@ var registry = slices.Concat([]Field{
 	same(ClassBaseline, false, sites(legacyCommit), "started_provision_hash", "started_launch_hash", "started_live_hash", "live_hash", "core_hash_breakdown"),
 	same(ClassAssignmentIdentity, false, sites(legacy(srcPoolNames, "createPoolSessionBeadWithIdentifiers"), opCreate), "template", "session_name"),
 	same(ClassLaunchConfig, false, sites(legacyCreate), NamedSessionModeMetadata),
-	same(ClassAssignmentIdentity, false, sites(op("cmd/gc/cmd_session.go", "cmdSessionNew")), NamedSessionMetadataKey),
+	same(ClassAssignmentIdentity, false, sites(op("cmd/gc/cmd_session.go", "cmdSessionNew"), op(srcManager, "Manager.stampConfiguredNamedSession")), NamedSessionMetadataKey),
 	same(ClassAssignmentIdentity, false, sites(legacy(srcPoolNames, "createPoolSessionBeadWithIdentifiers")), "agent_name"),
 	same(ClassLaunchConfig, false, sites(opCreate), "session_name_explicit"),
 	same(ClassLaunchConfig, false, sites(legacyCreate, opCreate), "command"),

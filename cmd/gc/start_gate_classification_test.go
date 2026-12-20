@@ -61,17 +61,21 @@ var startOutcomeClassification = map[string]startOutcomeClass{
 	"deferred_by_async_start_limit": {records: true},
 	"deferred_by_prepare_budget":    {records: true},
 
-	"blocked_on_dependencies":       {reason: "clause (a): the candidate's own dependencies are not alive"},
-	"deferred_by_on_death_hook":     {reason: "clause (a): its own runtime name's on_death hook is pending"},
-	"deferred_by_runtime_lease":     {reason: "clause (a): its own runtime name is leased by another holder"},
-	"deferred_by_endpoint_capacity": {reason: "own hold: endpointCapacityGuard.HoldsPendingCreate already keeps the row"},
-	"user_held":                     {reason: "clause (a): the session's own state, held by the user"},
-	"context_canceled":              {reason: "the cancel rule: a canceled run commits nothing"},
+	"blocked_on_dependencies":            {reason: "clause (a): the candidate's own dependencies are not alive"},
+	"deferred_by_on_death_hook":          {reason: "clause (a): its own runtime name's on_death hook is pending"},
+	"deferred_by_runtime_lease":          {reason: "clause (a): its own runtime name is leased by another holder"},
+	"deferred_by_endpoint_capacity":      {reason: "own hold: endpointCapacityGuard.HoldsPendingCreate already keeps the row"},
+	"user_held":                          {reason: "clause (a): the session's own state, held by the user"},
+	"context_canceled":                   {reason: "the cancel rule: a canceled run commits nothing"},
+	"abandoned_at_wave":                  {reason: "lifecycle result after gate admission: wave abandonment is not an admission gate and may commit lifecycle cleanup"},
+	"start_boundary_liveness_unanswered": {reason: "lifecycle result after gate admission: an unanswered runtime observation may commit a store-only deferral"},
+	"start_store_only":                   {reason: "lifecycle result after gate admission: an unverifiable pre-start observation may commit store-only lifecycle state"},
 
 	// Post-attempt: the candidate was offered a start and the attempt ran.
 	"async_start_drift_rolled_back": {reason: "post-attempt: an async start that ran and was rolled back on drift"},
 	"async_start_refresh_failed":    {reason: "post-attempt: an async start whose result refresh failed"},
 	"stale_async_start":             {reason: "post-attempt: an async start whose prepared state went stale"},
+	"commit_unavailable":            {reason: "post-attempt: the async start's commit phase passed its bound or was refused (SESSION-RUNTIME-035)"},
 	"capacity_refused":              {reason: "post-attempt: the endpoint refused a start that was attempted"},
 	"circuit_metadata_failed":       {reason: "post-attempt: the breaker's restart accounting failed (clause c: it writes)"},
 	"failed":                        {reason: "post-attempt: the start or its runtime record failed"},
@@ -536,7 +540,7 @@ func startOutcomeSources(t *testing.T) map[string]string {
 	}
 	dir := gcCallerDir(currentFile)
 	sources := map[string]string{}
-	for _, name := range []string{"session_lifecycle_parallel.go", "session_reconciler_trace_types.go"} {
+	for _, name := range []string{"session_lifecycle_parallel.go", "session_lifecycle_post_start_bound.go", "session_reconciler_trace_types.go"} {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
 			t.Fatalf("reading %s: %v", name, err)

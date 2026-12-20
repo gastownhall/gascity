@@ -8,9 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -2743,10 +2746,14 @@ func TestBdStoreReadyFiltersFutureDeferredRows(t *testing.T) {
 // inline-dependency path: "bd ready" answers with a dependent whose
 // dependency_count matches its inline blocking edges (which is what latches
 // the inline-projection witness), and the blocker lookup that follows answers
-// with the blocker row carrying blockerMetadata. Every "bd list" arg vector is
-// recorded so a test can pin that the lookup was closed-inclusive.
+// with the blocker row carrying blockerMetadata via a targeted "bd show"
+// call. Every "bd show" arg vector is recorded so a test can pin that the
+// lookup is a targeted show of the blocker's own ID, not an unbounded
+// "bd list --status=closed --all" scan of the whole ledger — bd list has no
+// --id flag, so an IDs-filtered List degrades into exactly that scan
+// (ga-ntr7gn).
 func bdStoreWorkOutcomeReadyRunner(blockerMetadata string) (beads.CommandRunner, *[]string) {
-	listArgs := &[]string{}
+	showArgs := &[]string{}
 	readyRows := []byte(`[
 		{"id":"bd-dependent","title":"dependent","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z",
 		 "dependency_count":1,
@@ -2763,17 +2770,17 @@ func bdStoreWorkOutcomeReadyRunner(blockerMetadata string) (beads.CommandRunner,
 		switch args[0] {
 		case "ready":
 			return readyRows, nil
-		case "list":
-			*listArgs = append(*listArgs, strings.Join(args, " "))
+		case "show":
+			*showArgs = append(*showArgs, strings.Join(args, " "))
 			return blockerRows, nil
 		case "query":
-			// The wisp leg of the TierBoth blocker lookup; the blocker is not
-			// ephemeral, so it has nothing to add.
+			// The wisp-tier fallback for a blocker bd show did not resolve;
+			// the blocker is not ephemeral, so it has nothing to add.
 			return []byte(`[]`), nil
 		}
 		return nil, fmt.Errorf("unexpected command: %s %s", name, strings.Join(args, " "))
 	}
-	return runner, listArgs
+	return runner, showArgs
 }
 
 // TestBdStoreReadyExcludesDependentWhenBlockerClosedAsWorkOutcomeBlocked pins
@@ -2783,7 +2790,7 @@ func bdStoreWorkOutcomeReadyRunner(blockerMetadata string) (beads.CommandRunner,
 // the veto when the inline dependency projection is witnessed, which is why
 // the ready row carries a dependency_count matching its inline edges.
 func TestBdStoreReadyExcludesDependentWhenBlockerClosedAsWorkOutcomeBlocked(t *testing.T) {
-	runner, listArgs := bdStoreWorkOutcomeReadyRunner(`,"metadata":{"gc.work_outcome":"blocked"}`)
+	runner, showArgs := bdStoreWorkOutcomeReadyRunner(`,"metadata":{"gc.work_outcome":"blocked"}`)
 	s := beads.NewBdStore("/city", runner)
 	got, err := s.Ready()
 	if err != nil {
@@ -2792,15 +2799,20 @@ func TestBdStoreReadyExcludesDependentWhenBlockerClosedAsWorkOutcomeBlocked(t *t
 	if len(got) != 0 {
 		t.Fatalf("Ready() = %+v, want empty: a blocker closed with gc.work_outcome=blocked must not satisfy the dependent's blocking dependency", got)
 	}
-	if len(*listArgs) == 0 {
+	if len(*showArgs) == 0 {
 		t.Fatal("Ready() never issued the blocker lookup: the work-outcome veto cannot fire without it")
 	}
-	// The blocker is closed, and a closed blocker is the only kind this veto
-	// can fire on. A lookup that is not closed-inclusive returns nothing and
-	// silently makes the whole check dead code.
-	for _, args := range *listArgs {
-		if !strings.Contains(args, "--all") {
-			t.Fatalf("blocker lookup %q is not closed-inclusive: want --all", args)
+	// The lookup must be a targeted "bd show bd-blocker", not an unbounded
+	// "bd list --status=closed --all" scan of the whole ledger: bd list has
+	// no --id flag, so an IDs-filtered List degrades into a full scan of
+	// every closed bead (ga-ntr7gn). A regression back to bd list would
+	// reintroduce that scan.
+	for _, args := range *showArgs {
+		if !strings.Contains(args, "bd-blocker") {
+			t.Fatalf("blocker lookup %q does not target bd-blocker", args)
+		}
+		if strings.Contains(args, "--status") || strings.Contains(args, "--all") {
+			t.Fatalf("blocker lookup %q looks like an unbounded bd list scan, not a targeted bd show", args)
 		}
 	}
 }
@@ -2853,6 +2865,507 @@ func TestBdStoreReadyExcludesDependentWhenWorkBeadPassedWithWorkOutcomeBlocked(t
 	}
 	if len(got) != 0 {
 		t.Fatalf("Ready() = %+v, want empty: a non-step work bead closed with gc.outcome=pass and gc.work_outcome=blocked must not satisfy its dependent", got)
+	}
+}
+
+// TestBdStoreReadyChecksEphemeralBlockerWorkOutcome pins the wisp-tier
+// reach: bd show only queries the issues table (bdstore.go's Get has the
+// same gap), so a blocking dependency on an ephemeral/wisp-tier bead must
+// still be found via the per-ID both-tier exact-ID "bd query id=..."
+// confirmation, and the work-outcome veto must still fire against what it
+// finds.
+func TestBdStoreReadyChecksEphemeralBlockerWorkOutcome(t *testing.T) {
+	readyRows := []byte(`[
+		{"id":"bd-dependent","title":"dependent","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z",
+		 "dependency_count":1,
+		 "dependencies":[{"issue_id":"bd-dependent","depends_on_id":"bd-wisp-blocker","type":"blocks"}]}
+	]`)
+	wispRow := []byte(`[
+		{"id":"bd-wisp-blocker","title":"wisp blocker","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z","metadata":{"gc.work_outcome":"blocked"}}
+	]`)
+	var queryArgs []string
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		if len(args) == 0 {
+			return nil, fmt.Errorf("unexpected command: %s", name)
+		}
+		switch args[0] {
+		case "ready":
+			return readyRows, nil
+		case "show":
+			// bd show cannot see wisp-tier beads: nothing matches, the same
+			// "no issues found" envelope a real bd show emits for an
+			// all-missing batch.
+			return []byte(`{"error":"no issues found matching the provided IDs","schema_version":1}`),
+				fmt.Errorf(`exit status 1: no issue found matching "bd-wisp-blocker"`)
+		case "query":
+			queryArgs = append(queryArgs, strings.Join(args, " "))
+			return wispRow, nil
+		}
+		return nil, fmt.Errorf("unexpected command: %s %s", name, strings.Join(args, " "))
+	}
+	s := beads.NewBdStore("/city", runner)
+	got, err := s.Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("Ready() = %+v, want empty: an ephemeral blocker closed with gc.work_outcome=blocked must not satisfy the dependent's blocking dependency", got)
+	}
+	if len(queryArgs) == 0 {
+		t.Fatal("Ready() never fell back to the wisp-tier query for a blocker bd show could not see")
+	}
+}
+
+// blockerLookupCalls records the arg vectors blockerLookupRunner received for
+// the two bd commands a Ready() blocker lookup issues after "bd ready".
+type blockerLookupCalls struct {
+	show  [][]string
+	query [][]string
+}
+
+// blockerLookupRunner stands in for bd across one Ready() call: "bd ready"
+// returns readyRows, and the blocker lookup that follows is answered by show
+// (the batched "bd show") and query (the per-ID both-tier exact-ID "bd query"
+// confirming an ID bd show did not return). Every arg vector is recorded.
+func blockerLookupRunner(readyRows []byte, show, query func(args []string) ([]byte, error)) (beads.CommandRunner, *blockerLookupCalls) {
+	calls := &blockerLookupCalls{}
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		if len(args) == 0 {
+			return nil, fmt.Errorf("unexpected command: %s", name)
+		}
+		switch args[0] {
+		case "ready":
+			return readyRows, nil
+		case "show":
+			calls.show = append(calls.show, append([]string(nil), args...))
+			return show(args)
+		case "query":
+			calls.query = append(calls.query, append([]string(nil), args...))
+			return query(args)
+		}
+		return nil, fmt.Errorf("unexpected command: %s %s", name, strings.Join(args, " "))
+	}
+	return runner, calls
+}
+
+// blockedReadyRows renders "bd ready" rows for dependents that each carry one
+// inline blocking edge, with a dependency_count matching it so the
+// inline-projection witness latches and the work-outcome veto path runs.
+// pairs is dependentID, blockerID, dependentID, blockerID, ...
+func blockedReadyRows(t *testing.T, pairs ...string) []byte {
+	t.Helper()
+	if len(pairs)%2 != 0 {
+		t.Fatalf("blockedReadyRows needs dependent/blocker pairs, got %d values", len(pairs))
+	}
+	rows := make([]string, 0, len(pairs)/2)
+	for i := 0; i < len(pairs); i += 2 {
+		rows = append(rows, fmt.Sprintf(`{"id":%q,"title":%q,"status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z","dependency_count":1,"dependencies":[{"issue_id":%q,"depends_on_id":%q,"type":"blocks"}]}`,
+			pairs[i], pairs[i], pairs[i], pairs[i+1]))
+	}
+	return []byte("[" + strings.Join(rows, ",") + "]")
+}
+
+// blockerShowMiss is bd show answering that none of the requested IDs exist in
+// the issues table: the same "no issues found" envelope a real all-missing
+// batch emits, with the error text of the one-ID case for bd-blocker.
+func blockerShowMiss([]string) ([]byte, error) {
+	return []byte(`{"error":"no issues found matching the provided IDs","schema_version":1}`),
+		errors.New(`exit status 1: no issue found matching "bd-blocker"`)
+}
+
+// blockerWispAbsent is the wisp tier answering that no ephemeral bead matches:
+// the empty result bd query returns for a miss.
+func blockerWispAbsent([]string) ([]byte, error) { return []byte(`[]`), nil }
+
+// Infrastructure failures whose text happens to say "not found" (a missing bd
+// binary, Dolt's "database not found" mid-restart) say nothing about whether a
+// blocker exists. Reading one as "none of these blockers exist" fails the
+// work-outcome veto open: Ready() would serve a dependent whose blocker closed
+// with gc.work_outcome=blocked. The lookup must fail loudly instead, as an
+// error with no "not found" text at all already does (the last row). The wisp
+// tier answers cleanly here so that only the bd show classification can fail
+// the read: a failing wisp lookup would otherwise mask it, and the fallback
+// must not run at all once bd show itself has failed.
+func TestBdStoreReadyFailsLoudWhenBlockerLookupHitsInfraNotFound(t *testing.T) {
+	for _, msg := range []string{
+		`exec: "bd": executable file not found in $PATH`,
+		"exit status 1: Error: database not found: beads",
+		"exit status 1: Error 1146: table not found: wisps",
+		"exit status 1: beads workspace not found: /city/.beads",
+		"sh: 1: bd: command not found",
+		"exit status 1: Error: connection refused",
+	} {
+		t.Run(msg, func(t *testing.T) {
+			infra := func([]string) ([]byte, error) { return nil, errors.New(msg) }
+			runner, calls := blockerLookupRunner(blockedReadyRows(t, "bd-dependent", "bd-blocker"), infra, blockerWispAbsent)
+			got, err := beads.NewBdStore("/city", runner).Ready()
+			if err == nil {
+				t.Fatalf("Ready() = %+v, nil error: a blocker lookup that failed on infrastructure was served as \"no blockers\"", got)
+			}
+			if len(calls.query) != 0 {
+				t.Errorf("wisp-tier fallback ran after bd show failed on infrastructure: %v", calls.query)
+			}
+		})
+	}
+}
+
+// The exact-ID confirming query is the "this blocker is absent" verdict (Get
+// applies the same rule): when it fails for any reason other than a
+// bead-level miss, absence is unproven, so Ready() must fail rather than serve
+// a dependent whose blocker it could not read. The error names the blocker so
+// the operator can tell which lookup failed.
+func TestBdStoreReadyFailsLoudWhenWispFallbackFails(t *testing.T) {
+	for _, tc := range []struct{ name, msg string }{
+		{"query failure", "exit status 1: Error: wisps query failed: storage unavailable"},
+		{"infra not found", "exit status 1: Error: database not found: beads"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fail := func([]string) ([]byte, error) { return nil, errors.New(tc.msg) }
+			runner, calls := blockerLookupRunner(blockedReadyRows(t, "bd-dependent", "bd-blocker"), blockerShowMiss, fail)
+			got, err := beads.NewBdStore("/city", runner).Ready()
+			if err == nil {
+				t.Fatalf("Ready() = %+v, nil error: the wisp-tier blocker lookup failed and was swallowed", got)
+			}
+			if len(calls.query) == 0 {
+				t.Fatal("the wisp-tier fallback never ran, so this case does not exercise it")
+			}
+			if !strings.Contains(err.Error(), "bd-blocker") {
+				t.Errorf("Ready() error = %q, want it to name the blocker whose lookup failed", err)
+			}
+		})
+	}
+}
+
+// Control for the test above: a wisp tier that simply has no such bead is the
+// ordinary way a blocker turns out to be absent everywhere, and it must keep
+// the degrade filterReadyByWorkOutcome documents (no evidence of blocking, so
+// the dependent is served) instead of turning every unresolvable blocker into
+// a failed read.
+func TestBdStoreReadyServesDependentWhenBlockerIsAbsentFromBothTiers(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		query func([]string) ([]byte, error)
+	}{
+		{"empty wisp result", blockerWispAbsent},
+		{"bead-level miss", func([]string) ([]byte, error) {
+			return nil, errors.New(`exit status 1: no issue found matching "bd-blocker"`)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner, calls := blockerLookupRunner(blockedReadyRows(t, "bd-dependent", "bd-blocker"), blockerShowMiss, tc.query)
+			got, err := beads.NewBdStore("/city", runner).Ready()
+			if err != nil {
+				t.Fatalf("Ready() error = %v, want nil: a blocker absent from both tiers is the intended no-evidence degrade", err)
+			}
+			if len(got) != 1 || got[0].ID != "bd-dependent" {
+				t.Fatalf("Ready() = %+v, want [bd-dependent]", got)
+			}
+			// Both exact-ID legs run: the unqualified query, then the
+			// ephemeral=true-qualified wisp-tier query.
+			if len(calls.query) != 2 {
+				t.Fatalf("exact-ID confirmation ran %d queries, want 2 (unqualified, then wisp tier): %v", len(calls.query), calls.query)
+			}
+		})
+	}
+}
+
+// ephemeralOnlyBlockerQuery answers only the wisp-tier exact-ID clause for
+// bd-blocker with wisp; the unqualified id="bd-blocker" query finds nothing,
+// as it would if bd's unqualified query covered the issues table alone.
+func ephemeralOnlyBlockerQuery(wisp func() ([]byte, error)) func([]string) ([]byte, error) {
+	return func(args []string) ([]byte, error) {
+		switch {
+		case slices.Contains(args, `ephemeral=true AND id="bd-blocker"`):
+			return wisp()
+		case slices.Contains(args, `id="bd-blocker"`):
+			return []byte(`[]`), nil
+		}
+		return nil, fmt.Errorf("unexpected query: %v", args)
+	}
+}
+
+// The unqualified exact-ID query is not relied on to reach the wisp tier: a
+// wisp-tier blocker it does not return is confirmed with the explicit
+// ephemeral=true AND id=… clause Get uses, and a closed
+// gc.work_outcome=blocked row found there vetoes the dependent.
+func TestBdStoreReadyFindsWispBlockerOnlyViaEphemeralQualifiedQuery(t *testing.T) {
+	wispRow := []byte(`[{"id":"bd-blocker","title":"wisp blocker","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z","metadata":{"gc.work_outcome":"blocked"}}]`)
+	query := ephemeralOnlyBlockerQuery(func() ([]byte, error) { return wispRow, nil })
+	runner, calls := blockerLookupRunner(blockedReadyRows(t, "bd-dependent", "bd-blocker"), blockerShowMiss, query)
+	got, err := beads.NewBdStore("/city", runner).Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("Ready() = %+v, want empty: a wisp-tier blocker closed gc.work_outcome=blocked, found only by the ephemeral-qualified query, must veto its dependent", got)
+	}
+	if len(calls.query) != 2 {
+		t.Fatalf("bd query ran %d times, want 2 (unqualified, then wisp tier): %v", len(calls.query), calls.query)
+	}
+}
+
+// The same wisp-tier confirmation, but the ephemeral-qualified query fails:
+// the blocker is unproven, so Ready() must fail, naming it, rather than serve
+// the dependent.
+func TestBdStoreReadyFailsWhenEphemeralQualifiedBlockerQueryFails(t *testing.T) {
+	query := ephemeralOnlyBlockerQuery(func() ([]byte, error) {
+		return nil, errors.New("exit status 1: Error: connection refused")
+	})
+	runner, _ := blockerLookupRunner(blockedReadyRows(t, "bd-dependent", "bd-blocker"), blockerShowMiss, query)
+	got, err := beads.NewBdStore("/city", runner).Ready()
+	if err == nil {
+		t.Fatalf("Ready() = %+v, nil error: a blocker whose wisp-tier confirmation failed was served as absent", got)
+	}
+	if !strings.Contains(err.Error(), "bd-blocker") {
+		t.Errorf("Ready() error = %q, want it to name the blocker whose lookup failed", err)
+	}
+}
+
+// bd show exits 0 for a batch in which at least one ID resolves and simply
+// leaves the others out, so a lookup that mixes an issues-table blocker with a
+// wisp-tier one must resolve each from its own tier: the issues-table blocker
+// satisfies its dependent, the wisp-tier blocker closed gc.work_outcome=blocked
+// vetoes its own, and only the ID bd show left out is queried as a wisp.
+func TestBdStoreReadyResolvesMixedBlockerBatchAcrossBothTiers(t *testing.T) {
+	issueRow := []byte(`[{"id":"bd-issue-blocker","title":"issue blocker","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z"}]`)
+	wispRow := []byte(`[{"id":"bd-wisp-blocker","title":"wisp blocker","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z","metadata":{"gc.work_outcome":"blocked"}}]`)
+	show := func([]string) ([]byte, error) { return issueRow, nil }
+	query := func(args []string) ([]byte, error) {
+		if !slices.Contains(args, `id="bd-wisp-blocker"`) {
+			return nil, fmt.Errorf("unexpected wisp query for an ID bd show resolved: %v", args)
+		}
+		return wispRow, nil
+	}
+	runner, calls := blockerLookupRunner(
+		blockedReadyRows(t, "bd-dep-issue", "bd-issue-blocker", "bd-dep-wisp", "bd-wisp-blocker"), show, query)
+	got, err := beads.NewBdStore("/city", runner).Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != "bd-dep-issue" {
+		t.Fatalf("Ready() = %+v, want only [bd-dep-issue]: the wisp-tier blocker closed gc.work_outcome=blocked must veto bd-dep-wisp while the issues-table blocker satisfies bd-dep-issue", got)
+	}
+	if len(calls.show) != 1 {
+		t.Fatalf("bd show ran %d times, want one batched lookup: %v", len(calls.show), calls.show)
+	}
+	if len(calls.query) != 1 {
+		t.Fatalf("wisp-tier fallback ran %d times, want once for the ID bd show left out: %v", len(calls.query), calls.query)
+	}
+}
+
+// The step-pass rule (beads.ReadinessWorkOutcome) holds for a blocker found in
+// the wisp tier exactly as for one bd show returns: a graph.v2 step that closed
+// with gc.outcome=pass advanced the workflow whatever gc.work_outcome its worker
+// recorded, so its dependent stays ready. Reading the raw gc.work_outcome on the
+// wisp tier alone would veto a dependent that the same step releases when it
+// lives in the issues table.
+func TestBdStoreReadyKeepsDependentWhenEphemeralBlockerStepPassedDespiteWorkOutcomeBlocked(t *testing.T) {
+	wispRow := []byte(`[{"id":"bd-blocker","title":"wisp blocker","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z","metadata":{"gc.step_ref":"review","gc.outcome":"pass","gc.work_outcome":"blocked"}}]`)
+	query := func([]string) ([]byte, error) { return wispRow, nil }
+	runner, calls := blockerLookupRunner(blockedReadyRows(t, "bd-dependent", "bd-blocker"), blockerShowMiss, query)
+	got, err := beads.NewBdStore("/city", runner).Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != "bd-dependent" {
+		t.Fatalf("Ready() = %+v, want [bd-dependent]: a wisp-tier blocker whose step passed must satisfy the dependency whatever its gc.work_outcome", got)
+	}
+	if len(calls.query) != 1 {
+		t.Fatalf("wisp-tier fallback ran %d times, want once: %v", len(calls.query), calls.query)
+	}
+}
+
+// Blocker IDs come from dependency rows that agents can write, and reach bd as
+// positional arguments. One that begins with "-" would be parsed as a flag and
+// fail the whole lookup (and with it every gc ready whose candidates include
+// it), so the IDs must follow a "--" terminator.
+func TestBdStoreReadyPassesBlockerIDsToBdShowAfterDoubleDash(t *testing.T) {
+	runner, calls := blockerLookupRunner(blockedReadyRows(t, "bd-dependent", "-bd-dash-blocker"), blockerShowMiss, blockerWispAbsent)
+	if _, err := beads.NewBdStore("/city", runner).Ready(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"show", "--json", "--", "-bd-dash-blocker"}
+	if len(calls.show) != 1 || !reflect.DeepEqual(calls.show[0], want) {
+		t.Fatalf("bd show arg vectors = %v, want exactly one: %v", calls.show, want)
+	}
+}
+
+// A bd show that exits 0 but whose output cannot be decoded gives no evidence
+// about the blockers it was asked for. That must fail the read with the
+// lookup's own context, not read as "no blockers": a corrupt row is exactly
+// where a closed gc.work_outcome=blocked record could be hiding.
+func TestBdStoreReadyFailsLoudWhenBlockerShowOutputIsUnparseable(t *testing.T) {
+	for _, tc := range []struct{ name, out string }{
+		{"not json", "None"},
+		{"corrupt row", `[{"id":"bd-blocker","title":"blocker","status":"closed","issue_type":"task","created_at":"not-a-time"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			show := func([]string) ([]byte, error) { return []byte(tc.out), nil }
+			runner, calls := blockerLookupRunner(blockedReadyRows(t, "bd-dependent", "bd-blocker"), show, blockerWispAbsent)
+			got, err := beads.NewBdStore("/city", runner).Ready()
+			if err == nil {
+				t.Fatalf("Ready() = %+v, nil error: undecodable bd show output was served as \"no blockers\"", got)
+			}
+			if !strings.Contains(err.Error(), "bd show (blockers)") {
+				t.Errorf("Ready() error = %q, want the %q context", err, "bd show (blockers)")
+			}
+			if len(calls.query) != 0 {
+				t.Errorf("wisp-tier fallback ran after an undecodable bd show: %v", calls.query)
+			}
+		})
+	}
+}
+
+// dottedWispBlockerRow is a closed molecule step in the wisp tier: a dotted
+// child ID, closed with gc.work_outcome=blocked.
+const dottedWispBlockerRow = `[{"id":"bd-abc.1","title":"step","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z","metadata":{"gc.work_outcome":"blocked"}}]`
+
+// dottedWispQuery answers the exact-ID query for bd-abc.1 only when
+// it carries the ID as a quoted literal, the only form bd's query lexer reads
+// a dotted ID in.
+func dottedWispQuery(args []string) ([]byte, error) {
+	if slices.Contains(args, `id="bd-abc.1"`) {
+		return []byte(dottedWispBlockerRow), nil
+	}
+	return nil, fmt.Errorf("unexpected wisp query: %v", args)
+}
+
+// Molecule steps live in the wisp tier under dotted child IDs ("bd-abc.1").
+// bd show cannot see them, so the wisp-tier fallback must reach them with a
+// quoted exact clause; skipping them reads the blocker as absent and serves a
+// dependent whose blocker closed gc.work_outcome=blocked.
+func TestBdStoreReadyChecksDottedEphemeralBlockerWorkOutcome(t *testing.T) {
+	runner, calls := blockerLookupRunner(blockedReadyRows(t, "bd-dependent", "bd-abc.1"), blockerShowMiss, dottedWispQuery)
+	got, err := beads.NewBdStore("/city", runner).Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("Ready() = %+v, want empty: a dotted wisp-tier blocker closed with gc.work_outcome=blocked must veto its dependent", got)
+	}
+	if len(calls.query) != 1 {
+		t.Fatalf("wisp-tier fallback ran %d times, want once: %v", len(calls.query), calls.query)
+	}
+}
+
+// A mixed batch of an issues-table blocker and a dotted wisp-tier blocker
+// resolves each from its own tier: only the dotted ID bd show left out is
+// queried, and only its dependent is vetoed.
+func TestBdStoreReadyResolvesMixedBatchWithDottedWispBlocker(t *testing.T) {
+	issueRow := []byte(`[{"id":"bd-issue-blocker","title":"issue blocker","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z"}]`)
+	show := func([]string) ([]byte, error) { return issueRow, nil }
+	runner, calls := blockerLookupRunner(
+		blockedReadyRows(t, "bd-dep-issue", "bd-issue-blocker", "bd-dep-step", "bd-abc.1"), show, dottedWispQuery)
+	got, err := beads.NewBdStore("/city", runner).Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != "bd-dep-issue" {
+		t.Fatalf("Ready() = %+v, want only [bd-dep-issue]: the dotted wisp-tier blocker closed gc.work_outcome=blocked must veto bd-dep-step", got)
+	}
+	if len(calls.show) != 1 {
+		t.Fatalf("bd show ran %d times, want one batched lookup: %v", len(calls.show), calls.show)
+	}
+	if len(calls.query) != 1 {
+		t.Fatalf("wisp-tier fallback ran %d times, want once for the ID bd show left out: %v", len(calls.query), calls.query)
+	}
+}
+
+// blockerShowHTTPRefusal is bd show against a remote bd serve
+// (BEADS_SERVER_URL): stderr never says "not found", and stdout carries only
+// bd's not-found envelope, which cannot tell a missing blocker from a failed
+// lookup.
+func blockerShowHTTPRefusal([]string) ([]byte, error) {
+	return []byte(`{"error": "no issues found matching the provided IDs", "schema_version": 1}`),
+		errors.New("exit status 1: bd show is not supported against HTTP workspace http://100.64.0.1:7491: part of this command is not served over HTTP; run it in a local workspace")
+}
+
+// A bd show that fails with only the not-found envelope has not proven the
+// issues table lacks the blocker, so each blocker is confirmed with the
+// both-tier exact-ID query; a closed gc.work_outcome=blocked row it returns
+// vetoes the dependent, and the lookup does not fail.
+func TestBdStoreReadyConfirmsBlockerWhenBdShowReturnsOnlyNotFoundEnvelope(t *testing.T) {
+	blockerRow := []byte(`[{"id":"bd-blocker","title":"blocker","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z","metadata":{"gc.work_outcome":"blocked"}}]`)
+	query := func(args []string) ([]byte, error) {
+		if slices.Contains(args, `id="bd-blocker"`) {
+			return blockerRow, nil
+		}
+		return nil, fmt.Errorf("unexpected query: %v", args)
+	}
+	runner, calls := blockerLookupRunner(blockedReadyRows(t, "bd-dependent", "bd-blocker"), blockerShowHTTPRefusal, query)
+	got, err := beads.NewBdStore("/city", runner).Ready()
+	if err != nil {
+		t.Fatalf("Ready() error = %v, want nil: the both-tier query confirmed the blocker", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("Ready() = %+v, want empty: the confirmed blocker closed gc.work_outcome=blocked must veto its dependent", got)
+	}
+	if len(calls.query) != 1 {
+		t.Fatalf("bd query ran %d times, want once (the confirmation found the blocker, so no wisp leg): %v", len(calls.query), calls.query)
+	}
+}
+
+// The same envelope-only bd show, but the confirming query fails: the blocker
+// is unproven either way, so Ready() must fail rather than serve the
+// dependent.
+func TestBdStoreReadyFailsWhenEnvelopeOnlyBlockerConfirmationFails(t *testing.T) {
+	fail := func([]string) ([]byte, error) {
+		return nil, errors.New("exit status 1: Error: connection refused")
+	}
+	runner, _ := blockerLookupRunner(blockedReadyRows(t, "bd-dependent", "bd-blocker"), blockerShowHTTPRefusal, fail)
+	got, err := beads.NewBdStore("/city", runner).Ready()
+	if err == nil {
+		t.Fatalf("Ready() = %+v, nil error: a blocker whose confirming query failed was served as absent", got)
+	}
+	if !strings.Contains(err.Error(), "bd-blocker") {
+		t.Errorf("Ready() error = %q, want it to name the blocker whose lookup failed", err)
+	}
+}
+
+// omittedBlockerShow is bd show answering a batch of bd-a and bd-b with only
+// bd-a and exit 0: bd skips an ID whose own fetch failed and still succeeds
+// when any other ID resolves, so the omission says nothing about bd-b.
+func omittedBlockerShow([]string) ([]byte, error) {
+	return []byte(`[{"id":"bd-a","title":"a","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z"}]`), nil
+}
+
+// An issues-table blocker that a successful batched bd show left out is
+// confirmed with the both-tier exact-ID query; a closed
+// gc.work_outcome=blocked row it returns vetoes its dependent.
+func TestBdStoreReadyConfirmsBlockerOmittedFromSuccessfulBatch(t *testing.T) {
+	blockerRow := []byte(`[{"id":"bd-b","title":"b","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z","metadata":{"gc.work_outcome":"blocked"}}]`)
+	query := func(args []string) ([]byte, error) {
+		if slices.Contains(args, `id="bd-b"`) {
+			return blockerRow, nil
+		}
+		return nil, fmt.Errorf("unexpected query: %v", args)
+	}
+	runner, calls := blockerLookupRunner(blockedReadyRows(t, "bd-dep-a", "bd-a", "bd-dep-b", "bd-b"), omittedBlockerShow, query)
+	got, err := beads.NewBdStore("/city", runner).Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != "bd-dep-a" {
+		t.Fatalf("Ready() = %+v, want only [bd-dep-a]: the omitted blocker bd-b closed gc.work_outcome=blocked must veto bd-dep-b", got)
+	}
+	if len(calls.query) != 1 {
+		t.Fatalf("bd query ran %d times, want once for the ID bd show left out: %v", len(calls.query), calls.query)
+	}
+}
+
+// The same omitted blocker, but the confirming query fails: bd-b is unproven
+// either way, so Ready() must fail, naming it, rather than serve bd-dep-b.
+func TestBdStoreReadyFailsWhenOmittedBlockerConfirmationFails(t *testing.T) {
+	fail := func([]string) ([]byte, error) {
+		return nil, errors.New("exit status 1: Error: connection refused")
+	}
+	runner, _ := blockerLookupRunner(blockedReadyRows(t, "bd-dep-a", "bd-a", "bd-dep-b", "bd-b"), omittedBlockerShow, fail)
+	got, err := beads.NewBdStore("/city", runner).Ready()
+	if err == nil {
+		t.Fatalf("Ready() = %+v, nil error: a blocker whose confirming query failed was served as absent", got)
+	}
+	if !strings.Contains(err.Error(), "bd-b") {
+		t.Errorf("Ready() error = %q, want it to name the blocker whose lookup failed", err)
 	}
 }
 
@@ -3100,6 +3613,11 @@ func TestBdStorePurge(t *testing.T) {
 	if strings.Contains(args, "--dry-run") {
 		t.Errorf("args = %q, should not contain --dry-run", args)
 	}
+	// A real purge must confirm with --force: unforced bd purge only
+	// previews and exits non-zero when anything matches.
+	if !slices.Contains(gotArgs, "--force") {
+		t.Errorf("args = %q, want --force for a non-dry-run purge", args)
+	}
 	// Dir should be parent of beads dir.
 	if gotDir != "/city/rigs/fe" {
 		t.Errorf("dir = %q, want %q", gotDir, "/city/rigs/fe")
@@ -3128,8 +3646,12 @@ func TestBdStorePurgeDryRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := strings.Join(gotArgs, " ")
-	if !strings.Contains(args, "--dry-run") {
+	if !slices.Contains(gotArgs, "--dry-run") {
 		t.Errorf("args = %q, want --dry-run", args)
+	}
+	// A preview must never confirm the deletion.
+	if slices.Contains(gotArgs, "--force") {
+		t.Errorf("args = %q, dry-run must not contain --force", args)
 	}
 }
 
@@ -3429,24 +3951,171 @@ func TestBdStoreListForcesUnboundedForIDs(t *testing.T) {
 	}
 }
 
-// TestBdStoreListPushesCallerLimitForSortCreatedDesc pins that a bare
-// SortCreatedDesc issues-tier query (no SeekAfter/Metadata/etc.) pushes the
-// caller's real Limit to bd list. Only paginated (SeekAfter-bearing) reads
-// need the unbounded fetch — see TestSeekGatesForceClientSideLimit, which
-// pins the same baseline at the gate-function level.
+// TestBdStoreListPushesCallerLimitForSortCreatedDesc preserves the bounded
+// issues-tier fast path for callers that explicitly accept backing-order ties.
 func TestBdStoreListPushesCallerLimitForSortCreatedDesc(t *testing.T) {
-	runner := fakeRunner(map[string]struct {
-		out []byte
-		err error
+	assertBdStoreCreatedPage(t, mixedPriorityCreatedRows(), beads.ListQuery{
+		Label:                    "bounded-caller",
+		IncludeClosed:            true,
+		Limit:                    2,
+		Sort:                     beads.SortCreatedDesc,
+		AllowBackingCreatedLimit: true,
+	}, []string{"bd-new-low", "bd-middle"}, 2)
+}
+
+// TestBdStoreListCreatedDescSelectsNewestPopulation checks membership after
+// the backing has ordered and truncated a mixed-priority population (#9415).
+func TestBdStoreListCreatedDescSelectsNewestPopulation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		q    beads.ListQuery
 	}{
-		`bd list --json --label=bounded-caller --include-infra --include-gates --limit 3`: {
-			out: []byte(`[{"id":"bd-a","title":"a","status":"open","issue_type":"task","created_at":"2026-05-01T00:00:00Z","labels":["bounded-caller"]}]`),
-		},
-	})
-	s := beads.NewBdStore("/city", runner)
-	_, err := s.List(beads.ListQuery{Label: "bounded-caller", Limit: 3, Sort: beads.SortCreatedDesc})
+		{"closed_report", beads.ListQuery{Status: "closed", IncludeClosed: true}},
+		{"label_filtered", beads.ListQuery{Label: "bounded-caller", IncludeClosed: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.q.Sort = beads.SortCreatedDesc
+			tc.q.Limit = 2
+			assertBdStoreCreatedPage(t, mixedPriorityCreatedRows(), tc.q,
+				[]string{"bd-new-low", "bd-middle"}, -1)
+		})
+	}
+}
+
+func TestBdStoreListCreatedDescKeepsLargestIDsAtBoundary(t *testing.T) {
+	var rows []beads.Bead
+	for _, id := range []string{"bd-a", "bd-m", "bd-z"} {
+		row := mixedPriorityCreatedRows()[2]
+		row.ID = id
+		rows = append(rows, row)
+	}
+	for _, tc := range []struct {
+		name       string
+		backing    bool
+		want       []string
+		fetchLimit int
+	}{
+		{"exact", false, []string{"bd-z", "bd-m"}, -1},
+		{"backing_ties_opt_in", true, []string{"bd-m", "bd-a"}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertBdStoreCreatedPage(t, rows, beads.ListQuery{
+				Label:                    "bounded-caller",
+				IncludeClosed:            true,
+				Sort:                     beads.SortCreatedDesc,
+				Limit:                    2,
+				AllowBackingCreatedLimit: tc.backing,
+			}, tc.want, tc.fetchLimit)
+		})
+	}
+}
+
+func TestBdStoreListCreatedPopulationControls(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		q    beads.ListQuery
+		want []string
+	}{
+		{"unlimited", beads.ListQuery{Sort: beads.SortCreatedDesc}, []string{"bd-new-low", "bd-middle", "bd-old-high"}},
+		{"default_bounded", beads.ListQuery{Limit: 2}, []string{"bd-old-high", "bd-middle"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.q.Status = "closed"
+			tc.q.IncludeClosed = true
+			assertBdStoreCreatedPage(t, mixedPriorityCreatedRows(), tc.q, tc.want, tc.q.Limit)
+		})
+	}
+}
+
+func mixedPriorityCreatedRows() []beads.Bead {
+	base := time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC)
+	rows := make([]beads.Bead, 0, 4)
+	for i, id := range []string{"bd-old-high", "bd-middle", "bd-new-low", "bd-unrelated"} {
+		priority := i * 2
+		if priority > 4 {
+			priority = 0
+		}
+		row := beads.Bead{
+			ID: id, Title: id, Type: "task", Status: "closed", Priority: &priority,
+			CreatedAt: base.Add(time.Duration(i) * time.Hour), Labels: []string{"bounded-caller"},
+		}
+		if id == "bd-unrelated" {
+			row.Status = "open"
+			row.Labels = []string{"other-label"}
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// assertBdStoreCreatedPage models bd's default priority ASC, created_at DESC,
+// id ASC order and its --sort created variant (created_at DESC, id ASC). It
+// filters and limits that population BEFORE returning JSON to the store, so
+// client-side sorting cannot repair a prematurely truncated page.
+// wantBackingLimit=-1 leaves the exact-read fetching strategy unconstrained.
+func assertBdStoreCreatedPage(t *testing.T, rows []beads.Bead, q beads.ListQuery, want []string, wantBackingLimit int) {
+	t.Helper()
+	var calls []string
+	backingLimit := -1
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		if name != "bd" || len(args) == 0 || args[0] != "list" {
+			return nil, fmt.Errorf("unexpected command: %s %v", name, args)
+		}
+		value := func(flag string) string {
+			for i, arg := range args {
+				if arg == flag && i+1 < len(args) {
+					return args[i+1]
+				}
+				if strings.HasPrefix(arg, flag+"=") {
+					return strings.TrimPrefix(arg, flag+"=")
+				}
+			}
+			return ""
+		}
+		if _, err := fmt.Sscan(value("--limit"), &backingLimit); err != nil {
+			return nil, fmt.Errorf("reading backing limit: %w", err)
+		}
+		page := make([]beads.Bead, 0, len(rows))
+		for _, row := range rows {
+			if label := value("--label"); label != "" && !slices.Contains(row.Labels, label) {
+				continue
+			}
+			if status := value("--status"); status != "" && row.Status != status {
+				continue
+			}
+			if !slices.Contains(args, "--all") && row.Status == "closed" {
+				continue
+			}
+			page = append(page, row)
+		}
+		slices.SortFunc(page, func(a, b beads.Bead) int {
+			if value("--sort") != "created" && *a.Priority != *b.Priority {
+				return *a.Priority - *b.Priority
+			}
+			if cmp := b.CreatedAt.Compare(a.CreatedAt); cmp != 0 {
+				return cmp
+			}
+			return strings.Compare(a.ID, b.ID)
+		})
+		if backingLimit > 0 && len(page) > backingLimit {
+			page = page[:backingLimit]
+		}
+		return json.Marshal(page)
+	}
+	got, err := beads.NewBdStore("/city", runner).List(q)
 	if err != nil {
 		t.Fatalf("List: %v", err)
+	}
+	ids := make([]string, len(got))
+	for i, row := range got {
+		ids[i] = row.ID
+	}
+	if !slices.Equal(ids, want) {
+		t.Errorf("List returned IDs %v, want %v (backing calls: %v)", ids, want, calls)
+	}
+	if wantBackingLimit >= 0 && backingLimit != wantBackingLimit {
+		t.Errorf("backing limit = %d, want %d to preserve the bounded/unlimited contract; calls: %v", backingLimit, wantBackingLimit, calls)
 	}
 }
 
@@ -3863,12 +4532,14 @@ esac
 
 // --- ListByLabel ---
 
+// ListByLabel is an exact created-desc read: bd list --limit would keep
+// priority-ordered rows, so the limit is applied Go-side (--limit 0, #9415).
 func TestBdStoreListByLabel(t *testing.T) {
 	runner := fakeRunner(map[string]struct {
 		out []byte
 		err error
 	}{
-		`bd list --json --label=order-run:digest --include-infra --include-gates --limit 5`: {
+		`bd list --json --label=order-run:digest --include-infra --include-gates --limit 0`: {
 			out: []byte(`[{"id":"bd-aaa","title":"digest wisp","status":"open","issue_type":"task","created_at":"2026-02-27T10:00:00Z","labels":["order-run:digest"]}]`),
 		},
 	})
@@ -3921,7 +4592,7 @@ func TestBdStoreListByLabelEmpty(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd list --json --label=order-run:none --include-infra --include-gates --limit 1`: {out: []byte(`[]`)},
+		`bd list --json --label=order-run:none --include-infra --include-gates --limit 0`: {out: []byte(`[]`)},
 	})
 	s := beads.NewBdStore("/city", runner)
 	got, err := s.ListByLabel("order-run:none", 1)
@@ -4881,30 +5552,39 @@ func TestBdStoreListAssigneesSingleUsesAssigneeFlag(t *testing.T) {
 // route-b's row is newer than route-a's, so it must win the cut even though
 // route-a is read first.
 func TestBdStoreListAssigneesMultipleFansOutPerAssignee(t *testing.T) {
-	var calls []string
+	// The fanned-out reads run concurrently, so the runner records under a
+	// lock and reports a bad command as an error (t.Fatalf must not run off
+	// the test goroutine).
+	var (
+		callsMu sync.Mutex
+		calls   []string
+	)
 	rows := map[string]string{
 		"route-a": `{"id":"bd-route-a","title":"message","status":"open","issue_type":"message","assignee":"route-a","created_at":"2026-05-01T00:00:01Z"}`,
 		"route-b": `{"id":"bd-route-b","title":"message","status":"open","issue_type":"message","assignee":"route-b","created_at":"2026-05-01T00:00:02Z"}`,
 	}
 	runner := func(_, name string, args ...string) ([]byte, error) {
 		gotCmd := name + " " + strings.Join(args, " ")
+		callsMu.Lock()
 		calls = append(calls, gotCmd)
+		callsMu.Unlock()
 		if strings.Contains(gotCmd, "assignee=route-c") {
-			t.Fatalf("cmd = %q, a route not asked for must not be queried", gotCmd)
+			t.Errorf("cmd = %q, a route not asked for must not be queried", gotCmd)
+			return nil, fmt.Errorf("unexpected route-c read: %s", gotCmd)
 		}
 		if !strings.Contains(gotCmd, "--limit 0") {
-			t.Fatalf("cmd = %q, want each fanned-out read unlimited before the combined client limit", gotCmd)
+			t.Errorf("cmd = %q, want each fanned-out read unlimited before the combined client limit", gotCmd)
 		}
 		if !strings.Contains(gotCmd, "--status=open") || !strings.Contains(gotCmd, "--type=message") {
-			t.Fatalf("cmd = %q, want each fanned-out read to keep the query's --status and --type", gotCmd)
+			t.Errorf("cmd = %q, want each fanned-out read to keep the query's --status and --type", gotCmd)
 		}
 		for route, row := range rows {
 			if strings.Contains(gotCmd, "--assignee="+route) {
 				return []byte("[" + row + "]"), nil
 			}
 		}
-		t.Fatalf("cmd = %q, want exactly one --assignee=<route> per Assignees value", gotCmd)
-		return nil, nil
+		t.Errorf("cmd = %q, want exactly one --assignee=<route> per Assignees value", gotCmd)
+		return nil, fmt.Errorf("unexpected command: %s", gotCmd)
 	}
 	s := beads.NewBdStore("/city", runner)
 	got, err := s.List(beads.ListQuery{
@@ -5086,15 +5766,198 @@ func TestBdStoreListAssigneesFanOutReturnsPartialResults(t *testing.T) {
 	})
 }
 
+// fanOutHoldRunner answers `bd list --assignee=<route>` for routes, one row
+// per route, and holds every such read until release is closed. inFlight
+// counts the reads holding now and peak the most that ever held at once.
+func fanOutHoldRunner(routes []string, release <-chan struct{}, inFlight, peak *atomic.Int32) beads.CommandRunner {
+	return func(_, name string, args ...string) ([]byte, error) {
+		cmd := name + " " + strings.Join(args, " ")
+		route := ""
+		for _, r := range routes {
+			if strings.Contains(cmd, "--assignee="+r+" ") {
+				route = r
+				break
+			}
+		}
+		if route == "" {
+			return nil, fmt.Errorf("unexpected command: %s", cmd)
+		}
+		now := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			old := peak.Load()
+			if now <= old || peak.CompareAndSwap(old, now) {
+				break
+			}
+		}
+		<-release
+		return []byte(`[{"id":"bd-` + route + `","title":"message","status":"open","issue_type":"message","assignee":"` + route + `","created_at":"2026-05-01T00:00:00Z"}]`), nil
+	}
+}
+
+// listWithHeldReads runs query against a store whose per-assignee reads all
+// hold, waits until every goroutine of the bubble is blocked, and reports how
+// many reads were in flight then; it then releases them and returns the List's
+// result and the peak number of reads that held at once. It must run inside a
+// synctest bubble.
+func listWithHeldReads(t *testing.T, query beads.ListQuery) (inFlightWhileHeld int32, peak int32, got []beads.Bead, err error) {
+	t.Helper()
+	var inFlight, peakReads atomic.Int32
+	release := make(chan struct{})
+	s := beads.NewBdStore("/city", fanOutHoldRunner(query.Assignees, release, &inFlight, &peakReads))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		got, err = s.List(query)
+	}()
+	synctest.Wait()
+	inFlightWhileHeld = inFlight.Load()
+	close(release)
+	<-done
+	return inFlightWhileHeld, peakReads.Load(), got, err
+}
+
+// TestBdStoreListAssigneesFanOutReadsConcurrently pins that the per-assignee
+// bd list reads of a fanned-out List run at once, not one after another. Each
+// read is its own bd subprocess round trip, and a session's own inbox reads
+// three routes (id, alias, session name) on every `gc mail check --inject` and
+// `gc prime --hook`: read in series they put two extra round trips on each
+// hook's critical path (ga-59slarrd). With every read held, all three must be
+// in flight before any returns.
+func TestBdStoreListAssigneesFanOutReadsConcurrently(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		routes := []string{"route-a", "route-b", "route-c"}
+		inFlight, _, got, err := listWithHeldReads(t, beads.ListQuery{Assignees: routes, Type: "message", Status: "open", Sort: beads.SortCreatedAsc})
+		if inFlight != int32(len(routes)) {
+			t.Errorf("with every read held, %d of the %d per-assignee bd list reads were in flight; want all of them: the fan-out must not wait for one read before it starts the next", inFlight, len(routes))
+		}
+		if err != nil {
+			t.Fatalf("List() error = %v", err)
+		}
+		if ids := beadIDs(got); !reflect.DeepEqual(ids, []string{"bd-route-a", "bd-route-b", "bd-route-c"}) {
+			t.Fatalf("got ids %v, want one row per route [bd-route-a bd-route-b bd-route-c]", ids)
+		}
+	})
+}
+
+// TestBdStoreListAssigneesFanOutBoundsConcurrentReads pins the bound on that
+// concurrency: a mailbox with a long alias history reads more routes than
+// BdListAssigneeFanOutLimitForTest, and exactly that many of its bd list reads
+// are in flight while they hold — not one more, so one read cannot fork a bd
+// subprocess per route, and not one fewer — and the rest still run once slots
+// free.
+func TestBdStoreListAssigneesFanOutBoundsConcurrentReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limit := int32(beads.BdListAssigneeFanOutLimitForTest)
+		routes := make([]string, limit+2)
+		for i := range routes {
+			routes[i] = fmt.Sprintf("route-%d", i)
+		}
+		inFlight, peak, got, err := listWithHeldReads(t, beads.ListQuery{Assignees: routes, Type: "message", Status: "open"})
+		if inFlight != limit {
+			t.Errorf("with every read held, %d bd list reads were in flight; want exactly the limit %d", inFlight, limit)
+		}
+		if peak != limit {
+			t.Errorf("peak concurrent bd list reads = %d, want exactly the limit %d", peak, limit)
+		}
+		if err != nil {
+			t.Fatalf("List() error = %v", err)
+		}
+		if len(got) != len(routes) {
+			t.Fatalf("got %d rows, want one per route (%d)", len(got), len(routes))
+		}
+	})
+}
+
+// TestBdStoreListAssigneesFanOutCombinesInAssigneeOrder pins that the
+// concurrent reads are combined in Assignees order, not in the order they
+// finish: route-a's read returns only after route-b's has, and still the union
+// keeps route-a's copy of a bead both returned, and of two failed reads the
+// List reports route-a's error.
+func TestBdStoreListAssigneesFanOutCombinesInAssigneeOrder(t *testing.T) {
+	// runner answers route-b at once and route-a only after route-b's answer
+	// is out. The 10s fallback lets a fan-out that reads one assignee at a
+	// time return too; in the synctest bubble it costs no wall time.
+	runner := func(answer func(route string) ([]byte, error)) beads.CommandRunner {
+		bDone := make(chan struct{})
+		var bOnce sync.Once
+		return func(_, name string, args ...string) ([]byte, error) {
+			cmd := name + " " + strings.Join(args, " ")
+			switch {
+			case strings.Contains(cmd, "--assignee=route-b"):
+				defer bOnce.Do(func() { close(bDone) })
+				return answer("route-b")
+			case strings.Contains(cmd, "--assignee=route-a"):
+				select {
+				case <-bDone:
+				case <-time.After(10 * time.Second):
+				}
+				return answer("route-a")
+			}
+			return nil, fmt.Errorf("unexpected command: %s", cmd)
+		}
+	}
+	query := beads.ListQuery{Assignees: []string{"route-a", "route-b"}, Type: "message", Status: "open"}
+
+	t.Run("union keeps the first assignee's copy", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := beads.NewBdStore("/city", runner(func(route string) ([]byte, error) {
+				return []byte(`[{"id":"bd-moved","title":"message","status":"open","issue_type":"message","assignee":"` + route + `","created_at":"2026-05-01T00:00:01Z"}]`), nil
+			}))
+			got, err := s.List(query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || got[0].ID != "bd-moved" || got[0].Assignee != "route-a" {
+				t.Fatalf("got = %+v, want bd-moved once, as the route-a read returned it although it finished last", got)
+			}
+		})
+	})
+
+	t.Run("first assignee's error wins", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := beads.NewBdStore("/city", runner(func(route string) ([]byte, error) {
+				return nil, fmt.Errorf("%s read failed", route)
+			}))
+			got, err := s.List(query)
+			if err == nil || !strings.Contains(err.Error(), "route-a read failed") {
+				t.Fatalf("List() = %+v, %v; want route-a's error, the first in Assignees order", got, err)
+			}
+		})
+	})
+
+	t.Run("a later assignee's error still fails the List", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := beads.NewBdStore("/city", runner(func(route string) ([]byte, error) {
+				if route == "route-b" {
+					return nil, fmt.Errorf("route-b read failed")
+				}
+				return []byte(`[{"id":"bd-a","title":"message","status":"open","issue_type":"message","assignee":"route-a","created_at":"2026-05-01T00:00:01Z"}]`), nil
+			}))
+			got, err := s.List(query)
+			if err == nil || !strings.Contains(err.Error(), "route-b read failed") || got != nil {
+				t.Fatalf("List() = %+v, %v; want no rows and route-b's error: a hard error from any one read fails the whole List", got, err)
+			}
+		})
+	})
+}
+
 // TestBdStoreListBothTiersAssigneesMultipleFansOutTheListLegOnly pins both
 // legs of a multi-assignee TierBoth read, the shape of a multi-route mail
 // inbox. The bd list leg fans out to one --assignee read per route; the
 // listEphemeral bd query leg still carries no assignee clause and reads every
 // open ephemeral message, the part of GH#7794 the fan-out does not fix.
 func TestBdStoreListBothTiersAssigneesMultipleFansOutTheListLegOnly(t *testing.T) {
-	var listCalls, queryCalls []string
+	// Both legs, and the bd list leg's per-route reads, run concurrently: the
+	// runner records under a lock, and the reads are compared in sorted order.
+	var (
+		callsMu               sync.Mutex
+		listCalls, queryCalls []string
+	)
 	runner := func(_, name string, args ...string) ([]byte, error) {
 		cmd := name + " " + strings.Join(args, " ")
+		callsMu.Lock()
+		defer callsMu.Unlock()
 		switch {
 		case strings.HasPrefix(cmd, "bd list "):
 			listCalls = append(listCalls, cmd)
@@ -5121,6 +5984,7 @@ func TestBdStoreListBothTiersAssigneesMultipleFansOutTheListLegOnly(t *testing.T
 	if len(listCalls) != 2 {
 		t.Fatalf("bd list calls = %v, want one per route", listCalls)
 	}
+	slices.Sort(listCalls)
 	for i, route := range []string{"route-a", "route-b"} {
 		if !strings.Contains(listCalls[i], "--assignee="+route) || !strings.Contains(listCalls[i], "--status=open") || !strings.Contains(listCalls[i], "--type=message") {
 			t.Fatalf("bd list call %d = %q, want --assignee=%s with the query's --status and --type", i, listCalls[i], route)
@@ -5419,6 +6283,30 @@ func TestBdStoreReadyRetryBoundedReturnsErrorAfterExhaustion(t *testing.T) {
 	}
 	if calls < 2 {
 		t.Fatalf("calls = %d, want >= 2 (retry must be attempted)", calls)
+	}
+}
+
+// TestIsIssueTypeRefused pins the classifier for a store refusing a type its
+// registry does not define, however the store wrapped bd's answer.
+func TestIsIssueTypeRefused(t *testing.T) {
+	refusal := errors.New(`Error: invalid issue type "session" (valid: bug, feature, task, epic, chore, decision)`)
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"bd's answer", refusal, true},
+		{"both tiers, hard", fmt.Errorf("bd list both tiers: bd list: %w", refusal), true},
+		{"both tiers, partial", &beads.PartialResultError{Op: "bd list both tiers", Err: fmt.Errorf("bd list: %w", refusal)}, true},
+		{"a failed read is not a refusal", errors.New("bd list: dial tcp 127.0.0.1:3307: connect: connection refused"), false},
+		{"a timeout is not a refusal", errors.New("timed out after 30s"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := beads.IsIssueTypeRefused(tc.err); got != tc.want {
+				t.Fatalf("IsIssueTypeRefused(%v) = %t, want %t", tc.err, got, tc.want)
+			}
+		})
 	}
 }
 

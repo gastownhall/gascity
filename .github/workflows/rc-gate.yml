@@ -8,7 +8,7 @@ permissions:
 
 env:
   DOLT_VERSION: "2.6.0"
-  BD_VERSION: "v1.3.4"
+  BD_VERSION: "v1.4.0"
   # Bypass the systemd gascity-test.slice re-exec on CI runners. The Blacksmith
   # runners' user systemd cannot reliably create a transient --scope for the
   # heavy acceptance workloads; gc_test_slice_reexec then exec's
@@ -48,7 +48,8 @@ jobs:
   # packages (cmd/gc's process suite and every package's integration-tagged
   # tests), integration-smoke, split-strict (cmd/gc and internal/api under
   # the split-strict projection gate; gating) and, as a dispatch, the full
-  # //test/integration suite (evidence-only until G3). It replaces the
+  # //test/integration suite (evidence-only until G3) and the real-timer
+  # lanes acceptance-realtime and integration-packages-realtime (gating). It replaces the
   # go-test fast-test shards and `make check-docs-go`; the darwin build of internal/fsys is
   # mac_regression's native one.
   bazel_parity:
@@ -58,13 +59,14 @@ jobs:
       actions: write # bazel.yml's rbe job pre-warms the worker pool
       pull-requests: read # bazel.yml's rbe job lists a PR's files (split-strict lane; pull_request only)
       # issues: write and id-token: write are requested by bazel.yml's
-      # rrc-verify, split-strict-alert and repo contents cache seed jobs;
-      # GitHub validates a called workflow's permissions at startup even for
-      # jobs that skip, so the caller must grant them (startup_failure
-      # otherwise). split-strict-alert (schedule only) and the seed job
-      # (main pushes only; the mint refuses other tokens) never run for RC
-      # Gate's events; rrc-verify runs on its dispatch when the repo contents
-      # cache is on.
+      # rrc-verify, split-strict-alert, realtime-alert and repo contents
+      # cache seed jobs; GitHub validates a called workflow's permissions at
+      # startup even for jobs that skip, so the caller must grant them
+      # (startup_failure otherwise). The two alerts (schedule only) and the
+      # seed job (main pushes only; the mint refuses other tokens) never run
+      # for RC Gate's events; rrc-verify runs on its dispatch when the repo
+      # contents cache is on. The realtime lanes do run on that dispatch, and
+      # gate it.
       issues: write
       id-token: write
     uses: ./.github/workflows/bazel.yml
@@ -174,6 +176,15 @@ jobs:
         # TestSplitStorageMigratedFormulaCompletes builds gc from this tag; the
         # checkout above is shallow and tagless.
         run: git fetch --no-tags --depth=1 origin +refs/tags/v1.5.0-rc1:refs/tags/v1.5.0-rc1
+      - name: Install the bd v1.5.0-rc1 shipped with for the split-storage upgrade scenario
+        # That gc links beads v1.3.1 and refuses a store a bd >= 1.4.0 created
+        # or migrated, so the scenario runs its half on bd v1.3.1 (the tag's
+        # deps.env BD_VERSION), then upgrades the store for BD_VERSION with
+        # `bd migrate schema` when it hands the city to this build.
+        run: |
+          bin_dir="${RUNNER_TEMP}/bd-split-rc1"
+          BD_INSTALL_BIN_DIR="$bin_dir" .github/scripts/install-bd-archive.sh v1.3.1
+          echo "GC_ACCEPTANCE_SPLIT_RC1_BD_BIN=${bin_dir}/bd" >> "$GITHUB_ENV"
       - name: Run acceptance B shard
         run: GC_REQUIRE_ACCEPTANCE_SPLIT_RC1_GC=1 GO_TEST_TAGS=acceptance_b GO_TEST_TIMEOUT=10m GO_TEST_COUNT=1 ./scripts/test-go-test-shard ./test/acceptance/tier_b ${{ matrix.shard_index }} 3
 

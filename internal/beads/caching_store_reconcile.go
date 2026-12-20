@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"math"
 	"sort"
 	"time"
@@ -98,6 +97,9 @@ func (c *CachingStore) reconcileLoop(ctx context.Context, stagger time.Duration)
 // reconcileIfDue runs one reconcile when one is due, none is in flight, and
 // the reconcile gate (WithReconcileGate), if any, allows it.
 func (c *CachingStore) reconcileIfDue(now time.Time) {
+	// Counted before the gate is asked: the owner either sees this cycle in
+	// flight or the cycle sees the gate closed (WithStoreWork).
+	defer c.beginStoreWork()()
 	if c.reconcileGate != nil && !c.reconcileGate() {
 		return
 	}
@@ -227,10 +229,10 @@ func (c *CachingStore) recomputeCadenceLocked() {
 	if hadPrev && prev != next {
 		switch {
 		case prev == cacheReconcileIntervalSmall && next == cacheReconcileIntervalMedium:
-			log.Printf("beads cache: cadence promoted small→medium driver=%s p95=%.0fms window=%d",
+			c.logf("beads cache: cadence promoted small→medium driver=%s p95=%.0fms window=%d",
 				driver, c.stats.LatencyP95Ms, cacheLatencyWindowSize)
 		case prev == cacheReconcileIntervalMedium && next == cacheReconcileIntervalSmall:
-			log.Printf("beads cache: cadence demoted medium→small driver=%s p95=%.0fms window=%d",
+			c.logf("beads cache: cadence demoted medium→small driver=%s p95=%.0fms window=%d",
 				driver, c.stats.LatencyP95Ms, cacheLatencyWindowSize)
 		}
 	}
@@ -429,7 +431,7 @@ func (c *CachingStore) runReconciliation() {
 	logLine, emit := c.reconcileSuccessLogLocked(now, time.Since(start), res.adds, res.removes, res.updates)
 	c.mu.Unlock()
 	if emit {
-		log.Print(logLine)
+		c.logf("%s", logLine)
 	}
 	c.notifyChanges(ChangeScan, res.notifications)
 	// The pass may have evicted a row some read had already installed as

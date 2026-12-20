@@ -53,12 +53,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/coordclass"
+	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/storebinding"
 )
 
@@ -357,7 +357,7 @@ func workspaceClasses() (storebinding.ClassSet, error) {
 // workspaceLocator spells where the workspace is, in the same file-URL form
 // every other locator in this tree uses.
 func workspaceLocator(root string) storebinding.ComponentLocator {
-	return storebinding.ComponentLocator((&url.URL{Scheme: "file", Path: root}).String())
+	return storebinding.ComponentLocator(pathutil.FileURI(root, nil))
 }
 
 // workspaceIdentity is everything a stat of the workspace can honestly claim:
