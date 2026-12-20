@@ -181,7 +181,6 @@ go_test(
         "//internal/git",
         "//internal/orders",
         "//internal/pathutil",
-        "//internal/pidutil",
         "//internal/platform/filelock",
         "//internal/runtime",
         "//internal/runtime/programstatus",
@@ -191,7 +190,42 @@ go_test(
         "//internal/suspensionstate",
         "//internal/testenv",
         "//internal/testutil",
-    ],
+    ] + select({
+        "@rules_go//go/platform:aix": [
+            "//internal/pidutil",
+        ],
+        "@rules_go//go/platform:android": [
+            "//internal/pidutil",
+        ],
+        "@rules_go//go/platform:darwin": [
+            "//internal/pidutil",
+        ],
+        "@rules_go//go/platform:dragonfly": [
+            "//internal/pidutil",
+        ],
+        "@rules_go//go/platform:freebsd": [
+            "//internal/pidutil",
+        ],
+        "@rules_go//go/platform:illumos": [
+            "//internal/pidutil",
+        ],
+        "@rules_go//go/platform:ios": [
+            "//internal/pidutil",
+        ],
+        "@rules_go//go/platform:linux": [
+            "//internal/pidutil",
+        ],
+        "@rules_go//go/platform:netbsd": [
+            "//internal/pidutil",
+        ],
+        "@rules_go//go/platform:openbsd": [
+            "//internal/pidutil",
+        ],
+        "@rules_go//go/platform:solaris": [
+            "//internal/pidutil",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 # --- bazel_repo_srcs (managed by tools/bazel/repo_tree.py) ---
