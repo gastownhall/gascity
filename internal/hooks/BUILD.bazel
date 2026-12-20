@@ -25,6 +25,7 @@ go_library(
 go_test(
     name = "hooks_test",
     srcs = [
+        "claude_key_rotation_test.go",
         "copilot_hooks_windows_test.go",
         "hooks_family_test.go",
         "hooks_marker_normalize_test.go",
