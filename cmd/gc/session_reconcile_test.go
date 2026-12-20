@@ -3627,7 +3627,7 @@ func TestRecordAccrualNeverShortensAQuarantine(t *testing.T) {
 	} {
 		accrued := at(defaultQuarantineDuration)
 		if name == "rate limit" {
-			accrued = at(defaultRateLimitQuarantineDuration)
+			accrued = rateLimitQuarantineAt(t, "b1", now).Format(time.RFC3339)
 		}
 		for existing, want := range map[string]string{at(time.Minute): accrued, at(24 * time.Hour): at(24 * time.Hour)} {
 			store := newTestStore()

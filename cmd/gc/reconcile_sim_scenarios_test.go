@@ -532,7 +532,8 @@ func TestSimI15StabilityCarveOut(t *testing.T) {
 	// extension (no counter advanced, no quarantine reason set, last_woke_at
 	// kept: a quarantine reason the row already carries signs nothing) and
 	// one past the longest quarantine the controller writes (the #7726
-	// review).
+	// review): a rate limit's floor plus its jitter (#3279), any other
+	// quarantine's longest floor.
 	b := quarantined("active", -time.Hour, "sleep_reason", "idle", "wake_attempts", "4")
 	short := quarantined("active", -time.Hour, "quarantined_until", rowAt(time.Minute), "sleep_reason", "idle", "wake_attempts", "4")
 	shortQ := quarantined("active", -time.Hour, "quarantined_until", rowAt(time.Minute), "sleep_reason", "rate_limit")
@@ -546,6 +547,9 @@ func TestSimI15StabilityCarveOut(t *testing.T) {
 		{"an accrual's extension", short, defaultQuarantineDuration, []string{"wake_attempts", "5", "sleep_reason", "quarantine"}, ""},
 		{"a churn accrual's extension", short, defaultQuarantineDuration, []string{"churn_count", "3"}, ""},
 		{"a rate-limit quarantine's extension", short, defaultRateLimitQuarantineDuration, []string{"sleep_reason", "rate_limit"}, ""},
+		{"a jittered rate-limit quarantine's extension", short, defaultRateLimitQuarantineDuration + rateLimitQuarantineJitter - time.Second, []string{"sleep_reason", "rate_limit"}, ""},
+		{"a rate-limit extension past its jitter", short, defaultRateLimitQuarantineDuration + rateLimitQuarantineJitter + time.Second, []string{"sleep_reason", "rate_limit"}, "quarantined_until"},
+		{"an accrual's extension as long as a jittered rate limit", short, defaultRateLimitQuarantineDuration + rateLimitQuarantineJitter/2, []string{"wake_attempts", "5", "sleep_reason", "quarantine"}, "quarantined_until"},
 		{"an unsigned extension", short, defaultQuarantineDuration, nil, "quarantined_until"},
 		{"an unsigned re-extension of a quarantined row", shortQ, defaultQuarantineDuration, nil, "quarantined_until"},
 		{"a re-extension clearing last_woke_at", shortQ, defaultRateLimitQuarantineDuration, []string{"last_woke_at", ""}, ""},
