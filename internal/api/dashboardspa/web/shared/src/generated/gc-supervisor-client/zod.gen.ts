@@ -3334,7 +3334,9 @@ export const zSessionTranscriptConversationResponse = z.object({
     id: z.string(),
     pagination: zPaginationInfo.optional(),
     provider: z.string(),
+    provider_session_id: z.string().optional(),
     template: z.string(),
+    transcript_last_entry_at: z.iso.datetime().optional(),
     turns: z.array(zOutputTurn).nullish()
 });
 
@@ -3344,7 +3346,9 @@ export const zSessionTranscriptRawResponse = z.object({
     messages: z.array(zSessionRawMessageFrame).nullable(),
     pagination: zPaginationInfo.optional(),
     provider: z.string(),
-    template: z.string()
+    provider_session_id: z.string().optional(),
+    template: z.string(),
+    transcript_last_entry_at: z.iso.datetime().optional()
 });
 
 /**
@@ -3359,9 +3363,11 @@ export const zSessionTranscriptStructuredResponse = z.object({
     operation: z.literal('snapshot'),
     pagination: zPaginationInfo.optional(),
     provider: z.string(),
+    provider_session_id: z.string().optional(),
     schema_version: z.literal('session.structured.v1'),
     structured_messages: z.array(zSessionStructuredMessage),
-    template: z.string()
+    template: z.string(),
+    transcript_last_entry_at: z.iso.datetime().optional()
 });
 
 /**

@@ -567,6 +567,7 @@ go_test(
         "session_structured_stream_test.go",
         "session_structured_types_test.go",
         "session_transcript_acp_test.go",
+        "session_transcript_source_test.go",
         "session_transport_test.go",
         "session_turn_test.go",
         "split_strict_gate_test.go",
