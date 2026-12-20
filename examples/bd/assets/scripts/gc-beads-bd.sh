@@ -3963,9 +3963,10 @@ start_dolt_test_parent_watchdog() {
     esac
     [ "$parent_pid" -gt 1 ] || return 0
     # Read at once after the launch, before the pid can plausibly have been
-    # reused. A server that has already exited gives no start time and arms
-    # no watchdog.
-    started=$(ps -p "$server_pid" -o lstart= 2>/dev/null)
+    # reused. A server that has already exited arms no watchdog: ps fails for
+    # its pid, and without the || set -e would end op_start here, before it
+    # retries on another port or reports why the server exited.
+    started=$(ps -p "$server_pid" -o lstart= 2>/dev/null) || return 0
     [ -n "$started" ] || return 0
     # Detached from this script's stdio and its start lock (fd 9), so neither
     # the caller's output pipe nor the lock is held for the server's lifetime.

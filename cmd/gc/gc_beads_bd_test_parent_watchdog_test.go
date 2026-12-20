@@ -49,11 +49,11 @@ func startTestParentWatchdogFixture(t *testing.T, dirName string) *testParentWat
 }
 
 // runTestParentWatchdog runs start_dolt_test_parent_watchdog from
-// gc-beads-bd.sh for the fixture's server pid, with each KEY=VALUE of
-// extraEnv replacing KEY in the environment. It fails the test if the
-// function does not return promptly with its output pipes released: a
-// watchdog that kept them would hold the provider script's caller until the
-// test parent exits.
+// gc-beads-bd.sh for the fixture's server pid, under set -e as that script
+// runs it, with each KEY=VALUE of extraEnv replacing KEY in the environment.
+// It fails the test if the function fails or does not return promptly with
+// its output pipes released: a watchdog that kept them would hold the
+// provider script's caller until the test parent exits.
 func runTestParentWatchdog(t *testing.T, f *testParentWatchdogFixture, testMode bool, extraEnv ...string) {
 	t.Helper()
 	scriptBytes, err := os.ReadFile(gcBinGuardScriptPath(t))
@@ -83,7 +83,7 @@ func runTestParentWatchdog(t *testing.T, f *testParentWatchdogFixture, testMode 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		stdout, stderr, runErr = runGCBeadsBdCommand(t, env, "sh", "-c", fnSrc+"\nstart_dolt_test_parent_watchdog \"$1\"\n", "watchdog", strconv.Itoa(f.server.Process.Pid))
+		stdout, stderr, runErr = runGCBeadsBdCommand(t, env, "sh", "-c", "set -e\n"+fnSrc+"\nstart_dolt_test_parent_watchdog \"$1\"\n", "watchdog", strconv.Itoa(f.server.Process.Pid))
 	}()
 	if !waitClosed(done, 10*time.Second) {
 		// The fixture's cleanup kills the parent, which ends a watchdog that
@@ -155,6 +155,20 @@ func TestGCBeadsBDTestParentWatchdogOffOutsideTestMode(t *testing.T) {
 	if waitClosed(f.serverDone, 2500*time.Millisecond) {
 		t.Fatal("server stopped outside managed-Dolt test mode")
 	}
+}
+
+// TestGCBeadsBDTestParentWatchdogServerAlreadyExited covers a server that is
+// gone before the watchdog is armed, as when its port is already in use. ps
+// then fails, and under the script's set -e that must not end op_start, which
+// has yet to retry on another port or report why the server exited.
+func TestGCBeadsBDTestParentWatchdogServerAlreadyExited(t *testing.T) {
+	t.Parallel()
+	f := startTestParentWatchdogFixture(t, "")
+	if err := f.server.Process.Kill(); err != nil {
+		t.Fatalf("kill server: %v", err)
+	}
+	<-f.serverDone
+	runTestParentWatchdog(t, f, true)
 }
 
 // TestGCBeadsBDTestParentWatchdogSparesReusedPID covers pid reuse: the
