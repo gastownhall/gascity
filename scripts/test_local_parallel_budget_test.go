@@ -167,9 +167,20 @@ func TestLocalParallelKeepsACallerSuppliedLogDir(t *testing.T) {
 		t.Errorf("the runner's own mktemp directory must stay cleanup_log_dir=1, or every passing run leaks a gc-local-tests.* directory:\n%s", throwawayBranch)
 	}
 
-	removals := regexp.MustCompile(`(?m)^[^#\n]*\brm\b[^\n]*(?:log_dir|LOCAL_TEST_LOG_DIR)[^\n]*$`).FindAllString(script, -1)
+	// The fan-out also clears stale *.failed markers inside the directory so a
+	// reused caller directory cannot report a previous run's failures. That rm
+	// removes files, never the directory, so it is not a log-dir removal; any
+	// other rm naming the directory (a wider glob, -rf of the directory itself)
+	// still is, and must stay the single guarded one.
+	markerCleanup := regexp.MustCompile(`^\s*rm -f "\$(?:LOCAL_TEST_LOG_DIR|log_dir)"/\*\.failed$`)
+	var removals []string
+	for _, line := range regexp.MustCompile(`(?m)^[^#\n]*\brm\b[^\n]*(?:log_dir|LOCAL_TEST_LOG_DIR)[^\n]*$`).FindAllString(script, -1) {
+		if !markerCleanup.MatchString(line) {
+			removals = append(removals, line)
+		}
+	}
 	if len(removals) != 1 {
-		t.Errorf("want exactly one rm of the log dir, behind the success and cleanup_log_dir checks, got %d:\n%s", len(removals), strings.Join(removals, "\n"))
+		t.Errorf("want exactly one rm of the log dir (besides the *.failed marker cleanup), behind the success and cleanup_log_dir checks, got %d:\n%s", len(removals), strings.Join(removals, "\n"))
 	}
 	guardedRemoval := regexp.MustCompile(`(?m)^if \[\[ "\$status" -eq 0 \]\]; then\s+if \[\[ "\$cleanup_log_dir" -eq 1 \]\]; then\s+rm -rf "\$log_dir"\s+fi\n`)
 	if !guardedRemoval.MatchString(script) {
