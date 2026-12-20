@@ -423,6 +423,11 @@ func x6WallClockLine(gated bool) string {
 	return fmt.Sprintf("x6 steady wall-clock line: p99 <= %s and max <= %s, %s", x6SteadyP99, x6SteadyMax, state)
 }
 
+// x6AttributionLine is the attribution line of a phase's log: see logAttribution.
+func x6AttributionLine(phase string, producers, at, invocations []time.Time) string {
+	return ""
+}
+
 // logAttribution logs what the steady phase's latency is made of, as numbers,
 // for every run: per injection the notices it carried and the age at injection
 // of its oldest and newest notice; the producers' longest gap between
@@ -666,6 +671,7 @@ func TestX6LongestGap(t *testing.T) {
 		{"unsorted", x6Ats(2150, 0, 2100, 50, 100), 2 * time.Second},
 		{"a tie", x6Ats(0, 50, 100), 50 * time.Millisecond},
 		{"the stall at the end", x6Ats(0, 50, 5050), 5 * time.Second},
+		{"the stall at the start", x6Ats(0, 5000, 5050), 5 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := slices.Clone(tc.at)
@@ -826,5 +832,38 @@ func TestX6WallClockLine(t *testing.T) {
 		if got := x6WallClockLine(tc.gated); got != tc.want {
 			t.Errorf("x6WallClockLine(%v) = %q, want %q", tc.gated, got, tc.want)
 		}
+	}
+}
+
+// TestX6AttributionLine pins how the attribution line composes its helpers:
+// the producers' longest gap, the longest in-stream gap between injections
+// with the invocations inside it, and the largest interval between invocations
+// from the first injection to the last.
+func TestX6AttributionLine(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		producers, at, invocated []time.Time
+		want                     string
+	}{
+		{
+			"an in-stream gap",
+			x6Ats(0, 50, 100, 2100),
+			x6Ats(1000, 4000, 7000, 8000),
+			x6Ats(1000, 1500, 2000, 3900, 4000, 5000, 8500),
+			"x6 steady attribution: producers' longest gap 2s; longest in-stream gap 3s holds 3 invocations; largest interval between invocations 1.9s",
+		},
+		{
+			"fewer than three injections",
+			x6Ats(0, 50, 100, 2100),
+			x6Ats(0, 3000),
+			x6Ats(500),
+			"x6 steady attribution: producers' longest gap 2s; 2 injections, no in-stream gap",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := x6AttributionLine("steady", tc.producers, tc.at, tc.invocated); got != tc.want {
+				t.Errorf("x6AttributionLine = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

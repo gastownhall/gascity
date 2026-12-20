@@ -291,6 +291,8 @@ func TestX6PerfLanes(t *testing.T) {
 		{"a step env", "jobs:\n  perf:\n    steps:\n      - env:\n          GC_LANE_X6_PERF: \"1\"\n        run: bazel test " + filter + "\n", []string{"w.yml:perf"}},
 		{"a job env", "jobs:\n  perf:\n    env:\n      GC_LANE_X6_PERF: 1\n    steps:\n      - run: bazel test " + filter + "\n", []string{"w.yml:perf"}},
 		{"a workflow env", "env:\n  GC_LANE_X6_PERF: \"1\"\njobs:\n  perf:\n    steps:\n      - run: bazel test " + filter + "\n", []string{"w.yml:perf"}},
+		{"a step env of 0", "jobs:\n  perf:\n    steps:\n      - env:\n          GC_LANE_X6_PERF: \"0\"\n        run: bazel test " + filter + "\n", nil},
+		{"a shell prefix", "jobs:\n  perf:\n    steps:\n      - run: GC_LANE_X6_PERF=1 bazel test " + filter + "\n", nil},
 		{"the gate off", "jobs:\n  perf:\n    steps:\n      - run: bazel test --test_env=GC_LANE_X6_PERF=0 " + filter + "\n", nil},
 		{"the gate empty", "jobs:\n  perf:\n    env:\n      GC_LANE_X6_PERF: \"\"\n    steps:\n      - run: bazel test " + filter + "\n", nil},
 		{"no gate", "jobs:\n  perf:\n    steps:\n      - run: bazel test " + filter + "\n", nil},
