@@ -75,7 +75,12 @@ func reconcileHookSessionKey(input hookStdinInput, stderr io.Writer) {
 	}
 	// Same routing as gc prime --hook's key capture: the session class store,
 	// so a relocated session bead is the one written.
-	cfg, _ := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+	// A config that fails to load leaves cfg nil, which cliSessionStore
+	// treats as the default routing; the store read below still decides.
+	cfg, cfgErr := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+	if cfgErr != nil {
+		debug("loading city config for session %q: %v; using the default session store routing", gcSessionID, cfgErr)
+	}
 	sessFront := sessionFrontDoor(cliSessionStore(store, cfg, cityPath))
 	info, err := sessFront.Get(gcSessionID)
 	if err != nil {

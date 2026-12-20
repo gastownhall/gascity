@@ -38,8 +38,8 @@ func TestKeyedMissNeverFallsBackToAnotherConversation(t *testing.T) {
 	}
 }
 
-// Only a key resolved by the generic (Claude-style) by-id lookup is final on
-// a miss. An unset key, a family with its own finder (Copilot, Kiro,
+// Only a key resolved by the generic (Claude-style) by-id lookup, which an
+// unknown or custom provider uses too, is final on a miss. An unset key, a family with its own finder (Copilot, Kiro,
 // Antigravity, ...) and a family without SupportsIDLookup keep their existing
 // fallback rules.
 func TestKeyedMissIsFinalScope(t *testing.T) {
@@ -50,6 +50,8 @@ func TestKeyedMissIsFinalScope(t *testing.T) {
 	}{
 		{"claude/tmux-cli", key, true},
 		{"claude", key, true},
+		// An unknown or custom provider name resolves with the generic lookup.
+		{"my-custom-agent", key, true},
 		{"claude/tmux-cli", "  ", false},
 		{"copilot", key, false},
 		{"kiro", key, false},

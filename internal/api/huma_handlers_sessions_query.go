@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"strings"
@@ -719,7 +720,7 @@ type sessionStreamState struct {
 // withTranscriptSource is r with its source fields set from the transcript
 // that was read: the provider session id it
 // records and when its file was last written. A failed stat leaves the time
-// out and is logged; the transcript itself was read.
+// out and is logged without the path; the transcript itself was read.
 func (r sessionTranscriptGetResponse) withTranscriptSource(transcript *worker.TranscriptResult) sessionTranscriptGetResponse {
 	if transcript == nil {
 		return r
@@ -733,7 +734,9 @@ func (r sessionTranscriptGetResponse) withTranscriptSource(transcript *worker.Tr
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		log.Printf("gc api: transcript %s: reading its last write time: %v", path, err)
+		// Neither the path nor err (which embeds it) is logged: a transcript
+		// path carries user and project directory names.
+		log.Printf("gc api: session %s: transcript last-write time unavailable (file missing: %t); transcript_last_entry_at omitted", r.ID, errors.Is(err, fs.ErrNotExist))
 		return r
 	}
 	written := info.ModTime().UTC()
