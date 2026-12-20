@@ -55,9 +55,15 @@ func TestDiscoverFallbackPathUsesClaudeLatestSession(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := DiscoverFallbackPath([]string{base}, "claude/tmux-cli", workDir, "gc-123")
+	// Without a session key, the work dir's newest transcript is the best guess.
+	got := DiscoverFallbackPath([]string{base}, "claude/tmux-cli", workDir, "")
 	if got != fallback {
 		t.Fatalf("DiscoverFallbackPath() = %q, want %q", got, fallback)
+	}
+	// A set key names one conversation: when its file is missing, the newest
+	// file is another conversation, so nothing is resolved.
+	if got := DiscoverFallbackPath([]string{base}, "claude/tmux-cli", workDir, "gc-123"); got != "" {
+		t.Fatalf("DiscoverFallbackPath(keyed miss) = %q, want no file", got)
 	}
 }
 
@@ -91,7 +97,7 @@ func TestDiscoverFallbackPathUsesNewestClaudeLatestSessionAcrossAliases(t *testi
 		t.Fatal(err)
 	}
 
-	got := DiscoverFallbackPath([]string{base}, "claude/tmux-cli", storedWorkDir, "gc-123")
+	got := DiscoverFallbackPath([]string{base}, "claude/tmux-cli", storedWorkDir, "")
 	if got != want {
 		t.Fatalf("DiscoverFallbackPath() = %q, want newest fallback %q", got, want)
 	}
