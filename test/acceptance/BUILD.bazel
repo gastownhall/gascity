@@ -154,6 +154,7 @@ go_test(
         "beads_adopt_loopback_server_test.go",
         "beads_blocked_repair_test.go",
         "beads_cli_contract_home_isolation_test.go",
+        "beads_cli_contract_ping_test.go",
         "beads_cli_contract_port_file_test.go",
         "beads_cli_contract_test.go",
         "beads_health_test.go",

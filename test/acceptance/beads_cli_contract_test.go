@@ -799,6 +799,10 @@ func TestBdBasicCRUD(t *testing.T) {
 		assertBdPingOK(t, dir, "ping", "--db", filepath.Join(dir, ".beads"), "--json")
 	})
 
+	t.Run("PingDBFlagOutsideWorkspaceJSON", testBdPingDBFlagOutsideWorkspaceJSON)
+	t.Run("PingWithoutSelectorOutsideWorkspaceFails", testBdPingWithoutSelectorOutsideWorkspaceFails)
+	t.Run("PingFailureIncludesStderr", testBdPingFailureIncludesStderr)
+
 	t.Run("PingWithoutStoreFails", func(t *testing.T) {
 		// gc treats a non-zero exit as "store down"; a ping that exited 0
 		// with no store behind it would read as healthy.
