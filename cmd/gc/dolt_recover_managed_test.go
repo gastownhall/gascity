@@ -870,7 +870,9 @@ func TestRecoverManagedDoltProcessWithOps_CleanupCarriesProcessIdentity(t *testi
 					return cause
 				},
 			}
-			if _, err := recoverManagedDoltProcessWithOps(t.TempDir(), "127.0.0.1", "3306", "root", "warning", 2*time.Second, ops); err == nil {
+			cityPath := t.TempDir()
+			writeMinimalCityToml(t, cityPath)
+			if _, err := recoverManagedDoltProcessWithOps(cityPath, "127.0.0.1", "3306", "root", "warning", 2*time.Second, ops); err == nil {
 				t.Fatal("recover error = nil, want the injected failure")
 			}
 			if len(got) != 1 || got[0] != tt.want {
