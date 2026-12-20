@@ -59,8 +59,21 @@ func TestRouteClearFidelityConditionalLabelsConformance(t *testing.T) {
 	beadstest.RunConditionalLabelsConformance(t, "RouteClear/MemStore", decoratedMemStore, true)
 }
 
+// decoratedGuardedMemStore is the decorator over an engine that also offers
+// the assignment-guarded update, as BdStore does. The suite's
+// UpdateIfAssignment case needs that capability from the backing and a bare
+// MemStore has none, so over decoratedMemStore the case would skip.
+func decoratedGuardedMemStore(*testing.T) beads.Store {
+	return beads.WithRouteChangeClearing(guardedMem{beads.NewMemStore()}, identityNormalizer)
+}
+
 func TestRouteClearFidelityCloseNotificationConformance(t *testing.T) {
-	beadstest.RunCloseNotificationTests(t, decoratedMemStore)
+	// The suite skips a case its backing cannot run; pin that this backing
+	// can run the assignment-guarded one, so no case is left unrun.
+	if _, ok := beads.AssignmentGuardedUpdaterFor(decoratedGuardedMemStore(t)); !ok {
+		t.Fatal("the decorated engine does not resolve an assignment-guarded updater, so the suite's UpdateIfAssignment case would skip")
+	}
+	beadstest.RunCloseNotificationTests(t, decoratedGuardedMemStore)
 }
 
 // The cache over the decorator keeps passing the cache's own conformance run.

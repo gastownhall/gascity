@@ -276,27 +276,27 @@ func seamOpaque(shape seamShape, carrier seamCarrier) bool {
 type seamAttempt func(key, from, to string, stale bool) bool
 
 // forEachSeam runs run once per (shape, carrier) over a freshly seeded,
-// routed bead. Pairs whose lookup is opaque by design (seamOpaque) are
-// asserted unresolved and skipped.
+// routed bead. Pairs whose lookup is opaque by design (seamOpaque) have no
+// writer to gate, so they get no sub-test here;
+// TestRouteClearSeam_OpaquePairsStayUnresolved asserts each of them resolves
+// nothing.
 func forEachSeam(t *testing.T, run func(t *testing.T, engine seamEngine, id string, attempt seamAttempt)) {
 	t.Helper()
 	for _, kind := range seamEngineKinds {
 		for _, shape := range seamShapes() {
 			for _, carrier := range seamCarriers() {
+				if seamOpaque(shape, carrier) {
+					continue
+				}
 				t.Run(kind.name+"/"+shape.name+"/"+carrier.name, func(t *testing.T) {
 					engine := kind.new(t)
 					b := seedRoutedBead(t, engine, testOldTarget)
 					top := shape.open(t, engine)
-					opaque := seamOpaque(shape, carrier)
 					attempt := func(key, from, to string, stale bool) bool {
 						landed, err := carrier.write(t, top, engine, b.ID, key, from, to, stale)
 						switch {
-						case errors.Is(err, errUnresolved) && opaque:
-							t.Skipf("%s is non-peeling and %s hides it, as designed", carrier.name, shape.name)
 						case errors.Is(err, errUnresolved):
 							t.Fatalf("%s did not resolve through %s", carrier.name, shape.name)
-						case opaque:
-							t.Fatalf("%s resolved through %s, but the lookup is non-peeling by design", carrier.name, shape.name)
 						case err != nil:
 							t.Fatalf("write: %v", err)
 						}
@@ -306,6 +306,42 @@ func forEachSeam(t *testing.T, run func(t *testing.T, engine seamEngine, id stri
 				})
 			}
 		}
+	}
+}
+
+// The opaque (shape, carrier) pairs are non-peeling by design: the lookup finds
+// no writer through them, so a write cannot reach the engine around the gate.
+// This pins that, so a change to the lookup cannot open the pair unnoticed.
+func TestRouteClearSeam_OpaquePairsStayUnresolved(t *testing.T) {
+	pairs := 0
+	for _, kind := range seamEngineKinds {
+		for _, shape := range seamShapes() {
+			for _, carrier := range seamCarriers() {
+				if !seamOpaque(shape, carrier) {
+					continue
+				}
+				pairs++
+				t.Run(kind.name+"/"+shape.name+"/"+carrier.name, func(t *testing.T) {
+					engine := kind.new(t)
+					b := seedRoutedBead(t, engine, testOldTarget)
+					top := shape.open(t, engine)
+					landed, err := carrier.write(t, top, engine, b.ID, beadmeta.RoutedToMetadataKey, testOldTarget, testNewTarget, false)
+					if !errors.Is(err, errUnresolved) {
+						t.Fatalf("%s through %s = (landed %v, err %v), want the lookup unresolved: it is non-peeling by design", carrier.name, shape.name, landed, err)
+					}
+					if landed {
+						t.Errorf("%s through %s landed a write despite resolving nothing", carrier.name, shape.name)
+					}
+					if got := routedTo(t, engine, b.ID); got != testOldTarget {
+						t.Errorf("gc.routed_to = %q, want it untouched (%q)", got, testOldTarget)
+					}
+					assertStampsIntact(t, engine, b.ID)
+				})
+			}
+		}
+	}
+	if pairs == 0 {
+		t.Fatal("seamOpaque names no (shape, carrier) pair, so nothing was checked")
 	}
 }
 
