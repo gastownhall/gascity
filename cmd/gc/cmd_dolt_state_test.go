@@ -3258,6 +3258,7 @@ func TestDoltStateStopManagedCmdDoesNotKillImposterPortHolder(t *testing.T) {
 func TestDoltStateRecoverManagedCmdReportsReadOnlyAndRestarts(t *testing.T) {
 	skipSlowCmdGCTest(t, "spawns managed dolt recovery processes; run make test-cmd-gc-process for full coverage")
 	cityPath := t.TempDir()
+	writeMinimalCityToml(t, cityPath)
 	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
 	if err != nil {
 		t.Fatalf("resolveManagedDoltRuntimeLayout: %v", err)
@@ -3409,6 +3410,7 @@ esac
 
 func TestRecoverManagedDoltProcessReturnsWhenConcurrentStarterBecomesReady(t *testing.T) {
 	cityPath := t.TempDir()
+	writeMinimalCityToml(t, cityPath)
 	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
 	if err != nil {
 		t.Fatalf("resolveManagedDoltRuntimeLayout: %v", err)
@@ -3502,6 +3504,7 @@ func TestRecoverManagedDoltProcessReturnsWhenConcurrentStarterBecomesReady(t *te
 
 func TestRecoverManagedDoltProcessReusesHealthyManagedServerOnReboundPort(t *testing.T) {
 	cityPath := t.TempDir()
+	writeMinimalCityToml(t, cityPath)
 	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
 	if err != nil {
 		t.Fatalf("resolveManagedDoltRuntimeLayout: %v", err)
@@ -3625,6 +3628,7 @@ esac
 // but reports ready and healthy as false, with ready_inconclusive set.
 func TestRecoverManagedDoltProcessKeepsUnmeasuredServerWithoutReportingItHealthy(t *testing.T) {
 	cityPath := t.TempDir()
+	writeMinimalCityToml(t, cityPath)
 	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
 	if err != nil {
 		t.Fatalf("resolveManagedDoltRuntimeLayout: %v", err)
@@ -3708,6 +3712,7 @@ func TestRecoverManagedDoltProcessWaitsForLockHolderWhenServerIsUnmeasured(t *te
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cityPath := t.TempDir()
+			writeMinimalCityToml(t, cityPath)
 			layout, err := resolveManagedDoltRuntimeLayout(cityPath)
 			if err != nil {
 				t.Fatalf("resolveManagedDoltRuntimeLayout: %v", err)
