@@ -14,9 +14,9 @@ import (
 
 // KillRuntime terminates a runtime the process-table scan found. The runtime's
 // root leads a process group, and KillByPID signals that group, so the root's
-// PID reaches the whole tree and the kill waits for every member of it that was
-// there when it began. KillByPID reads the target's start identity
-// itself; the Unix scan does not record one yet.
+// PID reaches the whole tree and the kill waits for the members captured from
+// it when the kill began. KillByPID reads the target's start identity itself;
+// the Unix scan does not record one yet.
 func KillRuntime(live runtime.LiveRuntime) error {
 	return KillByPID(live.PID)
 }
@@ -30,8 +30,11 @@ const RescanAfterTermination = false
 // runtime.ManagedProcessStopGrace, then waits (bounded by
 // runtime.ManagedProcessReapGrace) for the process to be confirmed dead — gone
 // or a zombie — before returning. When pid leads a process group, the process
-// is not dead until every member the group had when the kill began is too: a
-// member still shutting down after the leader has exited keeps the kill waiting. Already-gone processes are success. A process
+// is not dead until every member captured from that group when the kill began
+// is dead too, or has left the group: a member still shutting down after the
+// leader has exited keeps the kill waiting. If the process table cannot be
+// read, only the leader is confirmed (see [originalGroup]).
+// Already-gone processes are success. A process
 // that survives its own SIGKILL past the reap grace (e.g. wedged in D-state
 // under I/O) yields an error so callers can refuse to start a name-reused
 // replacement that would race it for the same work.
