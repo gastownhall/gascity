@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,7 +8,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -23,50 +21,30 @@ type testParentWatchdogFixture struct {
 	serverDone chan struct{}
 }
 
-// startTestParentWatchdogFixture starts the fixture with its server's files
-// in a temp directory, under a subdirectory named dirName unless it is empty.
+// startTestParentWatchdogFixture starts the fixture with its server's config
+// path in a temp directory, under a subdirectory named dirName unless it is
+// empty. Both processes are fake dolt sql-servers: the watchdog only asks
+// whether the parent is alive, so what that process is does not matter.
 func startTestParentWatchdogFixture(t *testing.T, dirName string) *testParentWatchdogFixture {
 	t.Helper()
 	dir := t.TempDir()
-	if dirName != "" {
-		dir = filepath.Join(dir, dirName)
-		if err := os.Mkdir(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// The command line reads "<dir>/dolt sql-server --config ...", like the
-	// server the script launches.
-	fakeDolt := filepath.Join(dir, "dolt")
-	if err := os.WriteFile(fakeDolt, []byte("#!/bin/sh\ntrap 'exit 0' TERM\nwhile :; do sleep 0.1; done\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	config := filepath.Join(dir, "dolt-config.yaml")
-	f := &testParentWatchdogFixture{
-		parent:     exec.Command("sleep", "300"),
-		parentDone: make(chan struct{}),
-		server:     exec.Command(fakeDolt, "sql-server", "--config", config),
-		serverDone: make(chan struct{}),
-	}
-	for _, c := range []struct {
-		cmd  *exec.Cmd
-		done chan struct{}
-	}{{f.parent, f.parentDone}, {f.server, f.serverDone}} {
-		c.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		if err := c.cmd.Start(); err != nil {
-			t.Fatalf("start %s: %v", c.cmd.Path, err)
-		}
+	start := func(config string) (*exec.Cmd, chan struct{}) {
+		cmd := launchFakeDoltSQLServer(t, config, fakeDoltSQLServerShape{})
+		done := make(chan struct{})
 		// Reap here: an unreaped child stays a zombie that kill -0 still finds.
-		go func(cmd *exec.Cmd, done chan struct{}) {
+		go func() {
 			_ = cmd.Wait()
 			close(done)
-		}(c.cmd, c.done)
+		}()
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			<-done
+		})
+		return cmd, done
 	}
-	t.Cleanup(func() {
-		_ = f.parent.Process.Kill()
-		_ = f.server.Process.Kill()
-		<-f.parentDone
-		<-f.serverDone
-	})
+	f := &testParentWatchdogFixture{}
+	f.parent, f.parentDone = start(filepath.Join(dir, "parent-config.yaml"))
+	f.server, f.serverDone = start(filepath.Join(dir, dirName, "dolt-config.yaml"))
 	return f
 }
 
@@ -100,16 +78,20 @@ func runTestParentWatchdog(t *testing.T, f *testParentWatchdogFixture, testMode 
 			managedDoltTestParentPIDEnv+"="+strconv.Itoa(f.parent.Process.Pid),
 		)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "sh", "-c", fnSrc+"\nstart_dolt_test_parent_watchdog \"$1\"\n", "watchdog", strconv.Itoa(f.server.Process.Pid))
-	cmd.Env = env
-	out, err := cmd.CombinedOutput()
-	if ctx.Err() != nil {
-		t.Fatalf("start_dolt_test_parent_watchdog did not return within 10s (output pipe held?): %q", out)
+	var stdout, stderr string
+	var runErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		stdout, stderr, runErr = runGCBeadsBdCommand(t, env, "sh", "-c", fnSrc+"\nstart_dolt_test_parent_watchdog \"$1\"\n", "watchdog", strconv.Itoa(f.server.Process.Pid))
+	}()
+	if !waitClosed(done, 10*time.Second) {
+		// The fixture's cleanup kills the parent, which ends a watchdog that
+		// holds the pipes and so this goroutine.
+		t.Fatal("start_dolt_test_parent_watchdog did not return within 10s (output pipe held?)")
 	}
-	if err != nil {
-		t.Fatalf("start_dolt_test_parent_watchdog: %v: %q", err, out)
+	if runErr != nil {
+		t.Fatalf("start_dolt_test_parent_watchdog: %v\nstdout: %q\nstderr: %q", runErr, stdout, stderr)
 	}
 }
 
