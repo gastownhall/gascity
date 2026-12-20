@@ -49,15 +49,15 @@ import (
 //
 // A re-pin needs a fresh library handle against the new generation's port, and
 // opening one means the hermetic env window: a process-global environment
-// mutation under nativeDoltOpenEnvMu. While the native leaf is still serving the
-// tick deliberately does NOT perform it. It re-runs ADMISSION (file reads plus
-// one probe session — no library, no fork) and then marks the native handle's
-// pool stale, so the next READ reconnects through the injected reopen hook on
-// the CALLER's goroutine, which is where every other library open in this
-// package already happens. A background goroutine that mutated the process
-// environment at an arbitrary moment would be a new class of hazard for every
-// concurrent scope open and bd-child env build in the process, to save a re-pin
-// a few milliseconds.
+// mutation inside the execenv projection window. While the native leaf is
+// still serving the tick deliberately does NOT perform it. It re-runs
+// ADMISSION (file reads plus one probe session — no library, no fork) and then
+// marks the native handle's pool stale, so the next READ reconnects through
+// the injected reopen hook on the CALLER's goroutine, which is where every
+// other library open in this package already happens. A background goroutine
+// that mutated the process environment at an arbitrary moment would be a new
+// class of hazard for every concurrent scope open and bd-child env build in
+// the process, to save a re-pin a few milliseconds.
 //
 // There is exactly one state where that argument does not hold, and the tick
 // does open the library there: a handle that has ALREADY stood down
@@ -375,6 +375,16 @@ func (g *proxiedGuard) checkGeneration(ctx context.Context, pin Pin, native *Nat
 		}
 	}
 	if proxyendpoint.NewPoolKey(record, pin.Database()).SameGeneration(pin.PoolKey()) {
+		if record.RequiresDataAuth() {
+			// The cursor re-read (proxiedGuardReadCursors) is a raw
+			// proxyendpoint.Probe on the pinned port: it takes no Record, so
+			// ProbeEndpoint's BDPROXY1 decline does not cover it. A record
+			// that says the data port accepts only bd's handshake gets no
+			// plain MySQL session from this tick. Admission never pins a
+			// marked record and a bd upgrade is a generation move, so this is
+			// an in-place change nobody expects; it decides nothing.
+			return proxiedGuardUndecided
+		}
 		return proxiedGuardHeld
 	}
 
@@ -581,8 +591,9 @@ func cursorDriftAgainst(pinned, observed proxyendpoint.Cursors) (lane, dir strin
 // There is no reader to hand the work to — every read is on the bd leaf, and
 // the native reopen hook is unreachable — so the choice is not "which
 // goroutine" but "recovery or none". The window is still the hermetic one
-// under nativeDoltOpenEnvMu, so a concurrent scope open or bd-child env build
-// blocks on it rather than reading a transient value.
+// inside the projection window, so a concurrent bd-child env build reads the
+// environment the window found rather than a transient value, and a concurrent
+// scope open waits for the window until its own context ends.
 //
 // It spends NO provider verb. The reopener admission runs with nil Ops, so the
 // tick's "never forks bd" invariant survives: a recovery that needs bd to make
@@ -687,6 +698,11 @@ func (g *proxiedGuard) checkOwner(ctx context.Context, pin Pin) proxiedGuardStep
 // exist yet, over a handle that retains no idle connection for bd's idle watcher
 // to count. The cost is what the design asked for (one connection per tick) and
 // the numbers are the same numbers.
+//
+// It is the one production caller of the raw Probe primitive, which takes a
+// port rather than a Record and so does not check Record.RequiresDataAuth. The
+// tick only reaches it after checkGeneration has read the pinned generation's
+// record and returned undecided for a BDPROXY1-marked one.
 //
 // The pair it returns is the EFFECTIVE pair — the raw main cursor and the
 // ignored cursor after the library's reality floor — for the same reason
