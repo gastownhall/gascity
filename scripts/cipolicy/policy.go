@@ -460,7 +460,7 @@ const (
 	// secret. Then Beads v1.3.4 -> v1.4.0 (PHASE3 P3-04, the beads v1.4.0
 	// link): the workflow BD_VERSION env value only.
 	// Bumped again (ga-bzskl7f, the X6 steady perf lane): one new job,
-	// x6-steady-perf: ubuntu-latest, timeout-minutes 20 (set from the dispatch run
+	// x6-steady-perf: ubuntu-24.04 (pinned: ubuntu-latest is 26.04, whose libxml2.so.16 the LLVM linker cannot load), timeout-minutes 20 (set from the dispatch run
 	// 43311207223, which took 8m23s), no env, no secret.
 	// Steps: checkout, setup-bazel (no secrets: the local mode), the LLVM
 	// archive cache, setup-go (`cache: false`) followed by
@@ -475,7 +475,7 @@ const (
 	// `if: always()` pinned upload-artifact step of the redacted file and the
 	// test logs. nightly-summary gains the job in its needs
 	// and its fail-closed results. No new trigger, permission or secret.
-	expectedNightlyExecutionHash = "45831c5cf4519c04659fd3fba33f80efa436f26f2c0bba0717f6481ac110ef1b"
+	expectedNightlyExecutionHash = "617202b9473c7867eda31701cd8a55781253b7a6e9b7f467040d24e3a58d2ad5"
 	// Setup action: reviewed delta (Go module fetch resilience) is setup-go
 	// `cache: false` and one step right after it,
 	// `uses: ./.github/actions/go-mod-download`. Then the claude-version

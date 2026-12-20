@@ -184,7 +184,11 @@ jobs:
   # TestX6FanIn.
   x6-steady-perf:
     name: Conversation lane / X6 steady perf lane
-    runs-on: ubuntu-latest
+    # Pinned: the lane links with the LLVM toolchain's ld.lld, which loads
+    # libxml2.so.2, and ubuntu-latest moved to 26.04 (libxml2.so.16) after the
+    # dispatch run below, so the build failed at the first link (run
+    # 50575219473). 24.04 is the image the repo's Bazel sysroot pins.
+    runs-on: ubuntu-24.04
     # Measured by the workflow_dispatch run 43311207223: the job took 8m23s end
     # to end (7m41s of it the bazel step: build plus five 28-29s runs), so 20
     # minutes is 2.4x that, enough for a cold cache and short of hiding a hang.
