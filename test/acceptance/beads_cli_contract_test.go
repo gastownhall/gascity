@@ -820,6 +820,12 @@ func assertBdPingOK(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	out, err := runBDStdout(t, dir, args...)
 	if err != nil {
+		// runBDStdout keeps stderr out of stdout, so a bare "exit status 1"
+		// would hide why bd refused; the ExitError still carries it.
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("bd %s failed: %v\n%s\nstderr: %s", strings.Join(args, " "), err, out, exitErr.Stderr)
+		}
 		t.Fatalf("bd %s failed: %v\n%s", strings.Join(args, " "), err, out)
 	}
 	trimmed := strings.TrimSpace(out)
