@@ -105,7 +105,7 @@ func (s *Server) humaHandleOrderCheck(_ context.Context, input *OrderCheckInput)
 	cacheKey := cacheKeyFor("orders-check", input)
 	useResponseCache := !input.Fresh && !hasConditionOrder(aa)
 	if useResponseCache {
-		bucket := responseCacheTimeBucket(time.Now())
+		bucket := responseCacheTimeBucket(s.responseCacheNow())
 		if body, ok := cachedResponseAs[OrderCheckListBody](s, cacheKey, bucket); ok {
 			return &OrderCheckListOutput{Body: body}, nil
 		}
@@ -120,7 +120,7 @@ func (s *Server) humaHandleOrderCheck(_ context.Context, input *OrderCheckInput)
 
 	body := s.buildOrderCheckBody(input.Fresh)
 	if useResponseCache {
-		s.storeResponse(cacheKey, responseCacheTimeBucket(time.Now()), body)
+		s.storeResponse(cacheKey, responseCacheTimeBucket(s.responseCacheNow()), body)
 	}
 	return &OrderCheckListOutput{Body: body}, nil
 }
@@ -144,7 +144,7 @@ func (s *Server) refreshOrderCheckResponseInBackground(cacheKey string) {
 		}()
 		defer s.endResponseRefresh(cacheKey)
 		body := s.buildOrderCheckBody(false)
-		s.storeResponse(cacheKey, responseCacheTimeBucket(time.Now()), body)
+		s.storeResponse(cacheKey, responseCacheTimeBucket(s.responseCacheNow()), body)
 	})
 }
 

@@ -1100,6 +1100,212 @@ func TestBuildPreparedStartRejectsConcretePoolTemplateWorkDir(t *testing.T) {
 	}
 }
 
+func TestPrepareStartCandidate_ConcretePoolIgnoresNamedClaimSnapshot(t *testing.T) {
+	f := newPoolTaskWorkDirFixture(t)
+	f.prepareAndLaunch(t, f.pool, f.concreteDir, true)
+}
+
+func TestPrepareStartCandidate_ConcretePoolIgnoresNamedClaimLiveStore(t *testing.T) {
+	f := newPoolTaskWorkDirFixture(t)
+	f.prepareAndLaunch(t, f.pool, f.concreteDir, false)
+	if f.store.liveInProgressAssigneeLists == 0 {
+		t.Fatal("no live assigned-work lookup occurred")
+	}
+}
+
+func TestPrepareStartCandidate_OwnedTaskWorkDirPrecedence(t *testing.T) {
+	for _, snapshot := range []bool{true, false} {
+		path := "live_store"
+		if snapshot {
+			path = "snapshot"
+		}
+		for _, ownership := range []string{"named", "session_id", "runtime_name", "alias"} {
+			t.Run(path+"/"+ownership, func(t *testing.T) {
+				f := newPoolTaskWorkDirFixture(t)
+				candidate := f.pool
+				assignees := []string{f.pool.info.ID, f.pool.name(), f.pool.info.Alias}
+				switch ownership {
+				case "named":
+					candidate = f.named
+					assignees = []string{"worker"}
+				case "runtime_name":
+					assignees = assignees[1:]
+				case "alias":
+					assignees = assignees[2:]
+				}
+				// Later, lower-priority identities have newer claims and distinct
+				// directories: neither recency nor the default can fake precedence.
+				want := ""
+				for i, assignee := range assignees {
+					dir := filepath.Join(f.city, "claimed", strconv.Itoa(i))
+					f.claim(t, assignee, dir)
+					if i == 0 {
+						want = dir
+					}
+				}
+				f.prepareAndLaunch(t, candidate, want, snapshot)
+				if snapshot && f.store.liveInProgressAssigneeLists != 0 {
+					t.Fatalf("live in-progress assignee List calls = %d, want 0 when snapshot answers", f.store.liveInProgressAssigneeLists)
+				}
+				if !snapshot && f.store.liveInProgressAssigneeLists == 0 {
+					t.Fatal("no live assigned-work lookup occurred")
+				}
+			})
+		}
+	}
+}
+
+type poolTaskWorkDirFixture struct {
+	city        string
+	cfg         *config.City
+	store       *taskWorkDirLiveListCountingStore
+	named       startCandidate
+	pool        startCandidate
+	concreteDir string
+	tasks       []beads.Bead
+}
+
+func newPoolTaskWorkDirFixture(t *testing.T) *poolTaskWorkDirFixture {
+	t.Helper()
+	f := &poolTaskWorkDirFixture{
+		city:  t.TempDir(),
+		store: &taskWorkDirLiveListCountingStore{Store: beads.NewMemStore()},
+		cfg: &config.City{
+			Workspace: config.Workspace{Name: "test-city"},
+			Agents: []config.Agent{{
+				Name: "worker", StartCommand: "true",
+				WorkDir: ".gc/worktrees/{{.AgentBase}}", MaxActiveSessions: intPtr(3),
+			}},
+			NamedSessions: []config.NamedSession{{Template: "worker", Mode: "on_demand"}},
+		},
+	}
+	namedDir := filepath.Join(f.city, ".gc", "worktrees", "worker")
+	f.concreteDir = filepath.Join(f.city, ".gc", "worktrees", "worker-1")
+	for _, dir := range []string{namedDir, f.concreteDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	namedRuntime := config.NamedSessionRuntimeName("test-city", f.cfg.Workspace, "worker")
+	for _, spec := range []struct {
+		alias, runtime, dir string
+		named               bool
+	}{
+		{alias: "worker", runtime: namedRuntime, dir: namedDir, named: true},
+		{alias: "worker-1", runtime: "concrete-worker-runtime", dir: f.concreteDir},
+	} {
+		meta := map[string]string{
+			"template": "worker", "agent_name": spec.alias, "alias": spec.alias,
+			"session_name": spec.runtime, "state": string(sessionpkg.StateStartPending),
+			beadmeta.WorkDirMetadataKey: spec.dir, beadmeta.LegacyWorkDirMetadataKey: spec.dir,
+		}
+		if spec.named {
+			meta[namedSessionMetadataKey] = "true"
+			meta[namedSessionIdentityMetadata] = "worker"
+			meta[namedSessionModeMetadata] = "on_demand"
+			meta["session_origin"] = "named"
+		} else {
+			meta["session_origin"] = "ephemeral"
+			meta["pool_slot"] = "1"
+			meta[poolManagedMetadataKey] = boolMetadata(true)
+		}
+		session, err := f.store.Create(beads.Bead{
+			Title: spec.alias, Type: sessionBeadType,
+			Labels: []string{sessionBeadLabel, "agent:" + spec.alias}, Metadata: meta,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidate := startCandidate{
+			info: sessiontest.SeedBead(t, session),
+			tp: TemplateParams{
+				TemplateName: "worker", InstanceName: spec.alias, SessionName: spec.runtime,
+				WorkDir: spec.dir, Command: "true",
+			},
+		}
+		if spec.named {
+			f.named = candidate
+		} else {
+			f.pool = candidate
+		}
+	}
+	f.claim(t, "worker", namedDir)
+	held := f.tasks[0]
+	t.Cleanup(func() {
+		after, err := f.store.Get(held.ID)
+		if err != nil {
+			t.Errorf("reading named session's held work: %v", err)
+			return
+		}
+		if after.Assignee != held.Assignee || after.Status != held.Status || !reflect.DeepEqual(after.Metadata, held.Metadata) {
+			t.Errorf("named session's held work changed: assignee=%q status=%q metadata=%v; want assignee=%q status=%q metadata=%v",
+				after.Assignee, after.Status, after.Metadata, held.Assignee, held.Status, held.Metadata)
+		}
+	})
+	return f
+}
+
+func (f *poolTaskWorkDirFixture) claim(t *testing.T, assignee, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	task, err := f.store.Create(beads.Bead{
+		Title: "held work", Type: "task",
+		Metadata: map[string]string{
+			beadmeta.LegacyWorkDirMetadataKey: dir,
+			beadmeta.WorkDirMetadataKey:       filepath.Join(f.city, "observed-directory"),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := "in_progress"
+	if err := f.store.Update(task.ID, beads.UpdateOpts{Assignee: &assignee, Status: &status}); err != nil {
+		t.Fatal(err)
+	}
+	task, err = f.store.Get(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.tasks = append(f.tasks, task)
+}
+
+func (f *poolTaskWorkDirFixture) prepareAndLaunch(t *testing.T, candidate startCandidate, want string, snapshot bool) {
+	t.Helper()
+	var resolver taskWorkDirResolver
+	if snapshot {
+		resolver = newAssignedTaskWorkDirResolver(f.city, f.tasks)
+	}
+	lease, release, err := tryRuntimeLease(f.store, f.city, candidate.name(), candidate.info.ID, sessionpkg.RuntimeLeaseTTL(0))
+	if err != nil {
+		t.Fatalf("taking launch lease: %v", err)
+	}
+	defer release()
+	candidate.lease = lease
+	sp := runtime.NewFake()
+	prepared, err := prepareStartCandidateForCity(candidate, f.city, "test-city", f.cfg, sp, f.store,
+		&clock.Fake{Time: time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)}, io.Discard, resolver, dispatchOptionSources{})
+	if err != nil {
+		t.Fatalf("prepare start for %q with its own directory %q: %v", candidate.info.Alias, want, err)
+	}
+	if prepared.cfg.WorkDir != want {
+		t.Fatalf("prepared WorkDir = %q, want %q", prepared.cfg.WorkDir, want)
+	}
+	witness, err := startPreparedStartCandidate(context.Background(), context.Background(), *prepared,
+		f.city, f.store, sp, f.cfg, &startPhaseTimings{}, nil, nil)
+	if err != nil || witness != sessionpkg.StartRuntimeWitnessProviderStart {
+		t.Fatalf("launch witness=%v error=%v, want successful Provider.Start", witness, err)
+	}
+	started := sp.LastStartConfig(candidate.name())
+	if started == nil || !sp.IsRunning(candidate.name()) {
+		t.Fatal("prepared session did not launch through the fake provider")
+	}
+	if started.WorkDir != want {
+		t.Fatalf("provider WorkDir = %q, want %q", started.WorkDir, want)
+	}
+}
+
 func TestPrepareStartCandidate_UsesSessionIDForTaskWorkDir(t *testing.T) {
 	store := beads.NewMemStore()
 	session, err := store.Create(beads.Bead{
@@ -3441,14 +3647,14 @@ func TestDependencySessionStartInFlightIgnoresClosedMetadataMatches(t *testing.T
 		t.Fatalf("close session bead: %v", err)
 	}
 
-	if dependencySessionStartInFlight(store, "db", &config.City{}, clock.Real{}) {
+	if dependencySessionStartInFlight(store, "db", &config.City{}, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard)) {
 		t.Fatal("closed failed-create bead should not count as an in-flight dependency start")
 	}
 }
 
 func TestDependencySessionStartInFlightFailsClosedOnSessionListError(t *testing.T) {
 	store := &listErrorStore{Store: beads.NewMemStore()}
-	if !dependencySessionStartInFlight(store, "db", &config.City{}, clock.Real{}) {
+	if !dependencySessionStartInFlight(store, "db", &config.City{}, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard)) {
 		t.Fatal("session list errors should block dependent starts until the store recovers")
 	}
 }
@@ -7025,7 +7231,7 @@ func TestCandidateWaveOrder_FallsBackToSerialOnCycle(t *testing.T) {
 		},
 	}
 
-	waves, ok := candidateWaveOrder(candidates, cfg, map[string]TemplateParams{}, runtime.NewFake(), "city", nil, clock.Real{})
+	waves, ok := candidateWaveOrder(candidates, cfg, map[string]TemplateParams{}, runtime.NewFake(), "city", nil, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 	if ok {
 		t.Fatal("expected serial fallback for cycle")
 	}
@@ -7091,7 +7297,7 @@ func TestCandidateWaveOrder_UsesLegacyAgentLabelTemplate(t *testing.T) {
 		},
 	}
 
-	waves, ok := candidateWaveOrder(candidates, cfg, map[string]TemplateParams{}, runtime.NewFake(), "city", store, clock.Real{})
+	waves, ok := candidateWaveOrder(candidates, cfg, map[string]TemplateParams{}, runtime.NewFake(), "city", store, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 	if !ok {
 		t.Fatal("unexpected serial fallback")
 	}

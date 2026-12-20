@@ -1388,7 +1388,7 @@ func allDependenciesAliveForTemplate(
 	cityName string,
 	store beads.Store,
 ) bool {
-	return allDependenciesAliveForTemplateWithClock(template, cfg, desiredState, sp, cityName, store, clock.Real{})
+	return allDependenciesAliveForTemplateWithClock(template, cfg, desiredState, sp, cityName, store, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 }
 
 func allDependenciesAliveForTemplateWithClock(
@@ -1399,6 +1399,7 @@ func allDependenciesAliveForTemplateWithClock(
 	cityName string,
 	store beads.Store,
 	clk clock.Clock,
+	pass *dependencyProbePass,
 ) bool {
 	cfgAgent := findAgentByTemplate(cfg, template)
 	if cfgAgent == nil || len(cfgAgent.DependsOn) == 0 {
@@ -1409,7 +1410,7 @@ func allDependenciesAliveForTemplateWithClock(
 		if depCfg == nil {
 			continue // dependency not in config — skip
 		}
-		if !dependencyTemplateAlive(dep, cfg, desiredState, sp, cityName, store, clk) {
+		if !dependencyTemplateAlive(dep, cfg, desiredState, sp, cityName, store, clk, pass) {
 			return false
 		}
 	}
@@ -1427,7 +1428,7 @@ func allDependenciesAlive(
 	cityName string,
 	store beads.Store,
 ) bool {
-	return allDependenciesAliveForTemplateWithClock(normalizedSessionTemplate(session, cfg), cfg, desiredState, sp, cityName, store, clock.Real{})
+	return allDependenciesAliveForTemplateWithClock(normalizedSessionTemplate(session, cfg), cfg, desiredState, sp, cityName, store, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 }
 
 // pendingCreateSessionStillLeasedInfo reports whether a session bead's pending
@@ -7544,8 +7545,9 @@ func reachableClaimedWorkProbe(sw *SeatWork) claimedWorkProbe {
 // launch keeps the provider defaults. It never influences what the session
 // claims. Values are validated per key against the provider OptionsSchema;
 // invalid values are skipped. The two reads match different identity sets on
-// purpose: the session-store read uses taskWorkDirAssignees (including the bare
-// template and a transient pool-slot alias), the cross-leg probe the drain
+// purpose: the session-store read uses taskWorkDirAssignees (including a transient
+// pool-slot alias and the bare template, which a concrete pool session of a
+// named session's template leaves out), the cross-leg probe the drain
 // gates' sessionAssignmentIdentifiersForConfigInfo (excluding both). Keep the
 // session-store read first: the probe alone misses a claim held under those.
 func resolveDispatchOptionOverrides(candidate startCandidate, cityPath string, cfg *config.City, store beads.Store, rp *config.ResolvedProvider, sources dispatchOptionSources) map[string]string {
