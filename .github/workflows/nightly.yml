@@ -239,7 +239,7 @@ jobs:
               runs=$((runs + 1))
               status=FAIL
               grep -aq -- '--- PASS: TestX6FanIn/steady ' "$log" && status=PASS
-              figures=$(grep -ao 'x6 steady: [0-9].*' "$log" | head -1)
+              figures=$(grep -ao -m1 'x6 steady: [0-9].*' "$log" || true)
               echo "- $(basename "$(dirname "$log")") $status: ${figures:-no figures line}"
             done
             echo "- runs found: $runs"

@@ -475,7 +475,10 @@ const (
 	// `if: always()` pinned upload-artifact step of the redacted file and the
 	// test logs. nightly-summary gains the job in its needs
 	// and its fail-closed results. No new trigger, permission or secret.
-	expectedNightlyExecutionHash = "617202b9473c7867eda31701cd8a55781253b7a6e9b7f467040d24e3a58d2ad5"
+	// Then the summary step's figures read gained `-m1 … || true`, so a run
+	// with no figures line no longer stops the step under bash -e
+	// (ga-0tvs4j6i).
+	expectedNightlyExecutionHash = "c3a317565b04d611b9eb4342ba020c6b00340defef9c5286b31426f365642d29"
 	// Setup action: reviewed delta (Go module fetch resilience) is setup-go
 	// `cache: false` and one step right after it,
 	// `uses: ./.github/actions/go-mod-download`. Then the claude-version
