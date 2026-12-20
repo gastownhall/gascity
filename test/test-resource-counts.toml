@@ -3266,7 +3266,7 @@ calls = 2
 [[count]]
 path = "internal/worker/adapters/zcode/adapter_test.go"
 resource = "fixed_sleep"
-calls = 13
+calls = 12
 
 [[count]]
 path = "internal/worker/adapters/zcode/adapter_test.go"
