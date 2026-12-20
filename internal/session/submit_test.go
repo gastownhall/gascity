@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,7 +14,6 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/nudgepoller"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
-	"github.com/gastownhall/gascity/internal/pidutil"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionauto "github.com/gastownhall/gascity/internal/runtime/auto"
 	"github.com/gastownhall/gascity/internal/runtime/tmux"
@@ -615,89 +613,6 @@ func TestEnsureSessionSubmitPollerRejectsGoTestExecutable(t *testing.T) {
 	}
 }
 
-func TestExistingSessionSubmitPollerPIDRejectsUnrelatedLivePID(t *testing.T) {
-	cityPath := t.TempDir()
-	pidPath := sessionSubmitPollerPIDPath(cityPath, "s-test", "session-id")
-	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-
-	running, err := existingSessionSubmitPollerPID(pidPath, cityPath, "s-test", "session-id")
-	if err != nil {
-		t.Fatalf("existingSessionSubmitPollerPID: %v", err)
-	}
-	if running {
-		t.Fatalf("existingSessionSubmitPollerPID(%q) = true for unrelated live PID %d", pidPath, os.Getpid())
-	}
-}
-
-func TestExistingSessionSubmitPollerPIDAcceptsMatchingCitySession(t *testing.T) {
-	cityPath := filepath.Join(t.TempDir(), "city with spaces")
-	sessionName := "s-test"
-	pidPath := sessionSubmitPollerPIDPath(cityPath, sessionName, "session-id")
-	cmd := startSubmitPollerLikeProcess(t, cityPath, sessionName, "session-id")
-	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", cmd.Process.Pid)), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-
-	running, err := existingSessionSubmitPollerPID(pidPath, cityPath, sessionName, "session-id")
-	if err != nil {
-		t.Fatalf("existingSessionSubmitPollerPID: %v", err)
-	}
-	if !running {
-		t.Fatalf("existingSessionSubmitPollerPID(%q) = false for matching poller PID %d", pidPath, cmd.Process.Pid)
-	}
-}
-
-func TestExistingSessionSubmitPollerPIDRejectsDifferentCitySameSession(t *testing.T) {
-	cityPath := t.TempDir()
-	otherCityPath := t.TempDir()
-	sessionName := "s-test"
-	pidPath := sessionSubmitPollerPIDPath(cityPath, sessionName, "session-id")
-	cmd := startSubmitPollerLikeProcess(t, otherCityPath, sessionName, "session-id")
-	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", cmd.Process.Pid)), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-
-	running, err := existingSessionSubmitPollerPID(pidPath, cityPath, sessionName, "session-id")
-	if err != nil {
-		t.Fatalf("existingSessionSubmitPollerPID: %v", err)
-	}
-	if running {
-		t.Fatalf("existingSessionSubmitPollerPID(%q) = true for same-session poller in different city", pidPath)
-	}
-}
-
-func TestExistingSessionSubmitPollerPIDRejectsDifferentTargetSameCitySession(t *testing.T) {
-	cityPath := t.TempDir()
-	sessionName := "s-test"
-	pidPath := sessionSubmitPollerPIDPath(cityPath, sessionName, "session-id")
-	cmd := startSubmitPollerLikeProcess(t, cityPath, sessionName, "old-alias")
-	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", cmd.Process.Pid)), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-
-	running, err := existingSessionSubmitPollerPID(pidPath, cityPath, sessionName, "session-id")
-	if err != nil {
-		t.Fatalf("existingSessionSubmitPollerPID: %v", err)
-	}
-	if running {
-		t.Fatalf("existingSessionSubmitPollerPID(%q) = true for same-session poller with different target key", pidPath)
-	}
-}
-
 func TestSessionSubmitPollerPathsScopeSameSessionByTarget(t *testing.T) {
 	cityPath := t.TempDir()
 	sessionName := "s-test"
@@ -909,43 +824,6 @@ func TestPollerKeyFromInfoMatchesBead(t *testing.T) {
 			}
 		})
 	}
-}
-
-func startSubmitPollerLikeProcess(t *testing.T, cityPath, sessionName, agentName string) *exec.Cmd {
-	t.Helper()
-	scriptPath := filepath.Join(t.TempDir(), "gc-fake")
-	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\nread _hold\n"), 0o755); err != nil {
-		t.Fatalf("WriteFile(fake poller): %v", err)
-	}
-	cmd := exec.Command(scriptPath, nudgepoller.CommandArgs(cityPath, sessionName, agentName)...)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatalf("StdinPipe(fake poller): %v", err)
-	}
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		t.Fatalf("Start(fake poller): %v", err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_ = stdin.Close()
-		_ = cmd.Wait()
-	})
-	waitForSubmitPollerCmdline(t, cmd.Process.Pid, cityPath, sessionName, agentName)
-	return cmd
-}
-
-func waitForSubmitPollerCmdline(t *testing.T, pid int, cityPath, sessionName, agentName string) {
-	t.Helper()
-	matches := nudgepoller.CmdlineMatcher(cityPath, sessionName, agentName)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if pidutil.AliveWithCmdline(pid, matches) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("poller PID %d did not expose matching command line", pid)
 }
 
 func TestSubmitFollowUpQueuesDeferredMessageForPoolManagedSession(t *testing.T) {
@@ -2786,86 +2664,155 @@ func TestCrashedAgentStopAndKillFencesStillRefuse(t *testing.T) {
 	}
 }
 
-func TestIsGoTestExecutableForBazelRunfilesSymlink(t *testing.T) {
-	dir := t.TempDir()
-	realBin := filepath.Join(dir, "bin", "session_test_", "session_test")
-	spyBin := filepath.Join(dir, "spy", "session_test")
-	// A real gc started by a bazel integration test runs with TEST_SRCDIR set
-	// and is exec'd through its runfiles symlink; only the _test name gate
-	// keeps it from being treated as a test binary.
-	gcBin := filepath.Join(dir, "bin", "gc_", "gc")
-	for _, p := range []string{realBin, spyBin, gcBin} {
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatalf("MkdirAll: %v", err)
-		}
-		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-			t.Fatalf("WriteFile: %v", err)
-		}
+// TestIsGoTestExecutableRecognizesRunfilesSymlink pins the spawn gate for a
+// test binary reached through a symlink, the way bazel execs a test through its
+// runfiles path under local execution. The gate compares by file identity, so a
+// symlink to the running test binary must still be refused.
+func TestIsGoTestExecutableRecognizesRunfilesSymlink(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
 	}
-	// Bazel's test-setup.sh execs the test via its runfiles path, which is a
-	// symlink to the built binary under local (non-RBE) execution, while
-	// os.Executable reports the resolved target.
-	runfilesLink := filepath.Join(dir, "runfiles", "_main", "internal", "session", "session_test")
-	if err := os.MkdirAll(filepath.Dir(runfilesLink), 0o755); err != nil {
+	link := filepath.Join(t.TempDir(), "runfiles", "_main", "internal", "session", "session_test")
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
-	if err := os.Symlink(realBin, runfilesLink); err != nil {
-		t.Fatalf("Symlink: %v", err)
+	if err := os.Symlink(exe, link); err != nil {
+		t.Skipf("cannot symlink the running test binary: %v", err)
 	}
-	gcRunfilesLink := filepath.Join(dir, "runfiles", "_main", "cmd", "gc", "gc_", "gc")
-	if err := os.MkdirAll(filepath.Dir(gcRunfilesLink), 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.Symlink(gcBin, gcRunfilesLink); err != nil {
-		t.Fatalf("Symlink: %v", err)
-	}
-	resolvedReal, err := filepath.EvalSymlinks(realBin)
-	if err != nil {
-		t.Fatalf("EvalSymlinks: %v", err)
-	}
-	resolvedGC, err := filepath.EvalSymlinks(gcBin)
-	if err != nil {
-		t.Fatalf("EvalSymlinks: %v", err)
-	}
-	const srcdir = "/runfiles"
-
-	tests := []struct {
-		name       string
-		path       string
-		argv0      string
-		testSrcdir string
-		want       bool
-	}{
-		{"go test binary", filepath.Join(dir, "session.test"), "/elsewhere/x", "", true},
-		{"bazel direct exec", realBin, realBin, srcdir, true},
-		{"bazel runfiles symlink exec", resolvedReal, runfilesLink, srcdir, true},
-		{"symlink exec outside bazel", resolvedReal, runfilesLink, "", false},
-		{"renamed spy binary", spyBin, runfilesLink, srcdir, false},
-		{"renamed spy binary direct argv0", spyBin, realBin, srcdir, false},
-		{"unresolvable argv0", resolvedReal, filepath.Join(dir, "missing", "session_test"), srcdir, false},
-		{"production gc binary", "/usr/local/bin/gc", "/usr/local/bin/gc", "", false},
-		{"gc under bazel runfiles symlink exec", resolvedGC, gcRunfilesLink, srcdir, false},
-		{"gc under bazel direct exec", resolvedGC, resolvedGC, srcdir, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := isGoTestExecutableFor(tt.path, tt.argv0, tt.testSrcdir); got != tt.want {
-				t.Fatalf("isGoTestExecutableFor(%q, %q, %q) = %v, want %v", tt.path, tt.argv0, tt.testSrcdir, got, tt.want)
-			}
-		})
+	if !nudgepoller.IsGoTestExecutable(link) {
+		t.Fatalf("nudgepoller.IsGoTestExecutable(%q) = false for a symlink to the running test binary %q", link, exe)
 	}
 }
 
-// TestIsGoTestExecutableRecognizesRunningTestBinary pins the argv0 and
-// TEST_SRCDIR wiring in isGoTestExecutable, which the table above bypasses by
-// calling isGoTestExecutableFor. Plain go test names the binary *.test, which
-// matches without that wiring, so the wiring is only exercised under bazel.
+// TestIsGoTestExecutableRecognizesRunningTestBinary pins the spawn gate
+// ensureSessionSubmitPoller uses against the running test binary itself.
 func TestIsGoTestExecutableRecognizesRunningTestBinary(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
-	if !isGoTestExecutable(exe) {
-		t.Fatalf("isGoTestExecutable(%q) = false (argv0 %q, TEST_SRCDIR %q), want true for the running test binary", exe, os.Args[0], os.Getenv("TEST_SRCDIR"))
+	if !nudgepoller.IsGoTestExecutable(exe) {
+		t.Fatalf("nudgepoller.IsGoTestExecutable(%q) = false (argv0 %q, TEST_SRCDIR %q), want true for the running test binary", exe, os.Args[0], os.Getenv("TEST_SRCDIR"))
+	}
+}
+
+// TestEnsureSessionSubmitPollerRefusesOnUnidentifiablePID pins the singleton
+// gate's refusal: a recorded PID that is live but whose identity cannot be read
+// must not be replaced, or two pollers would deliver the same nudges.
+func TestEnsureSessionSubmitPollerRefusesOnUnidentifiablePID(t *testing.T) {
+	cityPath := t.TempDir()
+	const sessionName = "s-test"
+	const agentName = "session-id"
+	pidPath := sessionSubmitPollerPIDPath(cityPath, sessionName, agentName)
+	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	original := fmt.Sprintf("%d\n", os.Getpid())
+	if err := os.WriteFile(pidPath, []byte(original), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	orig := submitPollerIdentity
+	t.Cleanup(func() { submitPollerIdentity = orig })
+	submitPollerIdentity = func(int, func([]string) bool) (bool, error) {
+		return false, errors.New("unreadable")
+	}
+
+	err := ensureSessionSubmitPoller(cityPath, agentName, sessionName)
+	if err == nil || !strings.Contains(err.Error(), "checking for an existing nudge poller") {
+		t.Fatalf("ensureSessionSubmitPoller error = %v, want refusal on unidentifiable PID", err)
+	}
+	data, err := os.ReadFile(pidPath)
+	if err != nil {
+		t.Fatalf("ReadFile(pidfile): %v", err)
+	}
+	if string(data) != original {
+		t.Fatalf("pidfile = %q, want original %q left in place", data, original)
+	}
+}
+
+// keylessExitFake's runtime exits during the boundary wait; unread fails a fresh liveness read of it stopped.
+type keylessExitFake struct {
+	*runtime.Fake
+	unread bool
+}
+
+func (p keylessExitFake) WaitForInterruptBoundary(_ context.Context, name string, _ time.Time, _ time.Duration) error {
+	return errors.Join(p.Stop(name), runtime.ErrSessionNotFound)
+}
+
+func (p keylessExitFake) ObserveLivenessSince(name string, processNames []string, _ time.Time) (runtime.Liveness, error) {
+	if p.unread && !p.IsRunning(name) {
+		return runtime.Liveness{}, runtime.ErrRuntimeUnavailable
+	}
+	return runtime.ObserveLivenessWithError(p.Fake, name, processNames)
+}
+
+// TestSubmitInterruptNowKeepsRunningKeylessPoolWorker pins interrupt_now on a pool worker with no stored
+// session key (#9608): an idle or boundary timeout leaves it running unless a fresh read shows it gone.
+// Keyed workers restart; the other rows deliver as before.
+func TestSubmitInterruptNowKeepsRunningKeylessPoolWorker(t *testing.T) {
+	const msg = "apply this correction"
+	for _, tt := range []struct {
+		name, provider, key                   string
+		idleErr, boundaryErr                  error
+		stopped, pendingRestart, exit, unread bool
+		want                                  string
+	}{
+		{name: "running", provider: "codex-workers", want: `stops=0 starts=[] deliveries=1 queued=false refused=false running=true`},
+		{name: "idle_timeout", provider: "codex", idleErr: context.DeadlineExceeded, want: `stops=0 starts=[] deliveries=0 queued=false refused=true running=true`},
+		{name: "boundary_timeout", provider: "codex-workers", boundaryErr: context.DeadlineExceeded, want: `stops=0 starts=[] deliveries=0 queued=false refused=true running=true`},
+		{name: "idle_timeout_keyed", provider: "codex", key: "k1", idleErr: context.DeadlineExceeded, want: `stops=1 starts=["codex resume k1"] deliveries=0 queued=false refused=false running=true`},
+		{name: "boundary_timeout_keyed", provider: "codex-workers", key: "k1", boundaryErr: context.DeadlineExceeded, want: `stops=1 starts=["codex resume k1"] deliveries=1 queued=false refused=false running=true`},
+		{name: "boundary_exit", provider: "codex-workers", exit: true, want: `stops=2 starts=["codex"] deliveries=1 queued=false refused=false running=true`},
+		{name: "boundary_exit_unread", provider: "codex-workers", exit: true, unread: true, want: `stops=1 starts=[] deliveries=0 queued=false refused=true running=false`},
+		{name: "missing_runtime", provider: "codex-workers", stopped: true, want: `stops=0 starts=["codex"] deliveries=1 queued=false refused=false running=true`},
+		{name: "pending_restart", provider: "codex-workers", pendingRestart: true, want: `stops=0 starts=[] deliveries=1 queued=false refused=false running=true`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store, sp := beads.NewMemStore(), runtime.NewFake()
+			mgr := newTestManager(t, store, sp)
+			info, err := mgr.CreateSession(context.Background(), CreateOptions{
+				Template: "worker", Command: "codex", WorkDir: t.TempDir(), Provider: tt.provider, Resume: ProviderResume{ResumeFlag: "resume", ResumeStyle: "subcommand"},
+				ExtraMeta: map[string]string{"session_origin": "manual", "pool_managed": "true", "builtin_ancestor": "codex"},
+			})
+			if err == nil && tt.key != "" {
+				err = mgr.PersistSessionKey(info.ID, tt.key)
+				info.SessionKey = tt.key
+			}
+			if err == nil && tt.stopped {
+				err = sp.Stop(info.SessionName)
+			}
+			if err == nil && tt.pendingRestart {
+				err = store.SetMetadata(info.ID, "restart_requested", "true")
+			}
+			if err != nil {
+				t.Fatalf("setup: %v", err)
+			}
+			if tt.idleErr != nil {
+				sp.WaitForIdleErrors[info.SessionName] = tt.idleErr
+			}
+			sp.InterruptBoundaryErrors[info.SessionName] = tt.boundaryErr
+			if tt.exit {
+				mgr.sp = keylessExitFake{sp, tt.unread}
+			}
+			sp.Calls = nil
+			outcome, err := mgr.Submit(context.Background(), testActor(mgr, ActorOperator), info.ID, msg, BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir}, SubmitIntentInterruptNow)
+			stops, deliveries, starts := 0, 0, []string{}
+			for _, c := range sp.Calls {
+				switch {
+				case c.Method == "Stop":
+					stops++
+				case c.Method == "Start":
+					starts = append(starts, c.Config.Command)
+				case (c.Method == "Nudge" || c.Method == "NudgeNow") && c.Message == msg:
+					deliveries++
+				}
+			}
+			got := fmt.Sprintf("stops=%d starts=%q deliveries=%d queued=%t refused=%t running=%t", stops, starts, deliveries, outcome.Queued, errors.Is(err, ErrInterruptOutcomeUnknown), sp.IsRunning(info.SessionName))
+			if got != tt.want {
+				t.Errorf("got  %s (err %v)\nwant %s", got, err, tt.want)
+			}
+		})
 	}
 }
