@@ -24,6 +24,7 @@ var beadReconcileMaintenancePhases = []tickPhase{
 	}},
 	sweepDetachedHandoffOrphansPhase,
 	nudgeDispatchTickPhase,
+	reapOrphanedNudgePollersPhase,
 }
 
 // bootBeadReconcileMaintenancePhases is the boot pass's share, as the legacy
@@ -52,6 +53,14 @@ var nudgeDispatchTickPhase = tickPhase{name: "nudge_dispatch_tick", run: func(cr
 	if cr.cityBeadStore() != nil {
 		cr.runNudgeDispatchTick(p.ctx, p.recordPhase)
 	}
+	return false
+}}
+
+// reapOrphanedNudgePollersPhase reaps detached nudge pollers whose session is
+// gone or long-drained. It is not on the boot list, matching the legacy boot
+// reconcile, which defers the reap to the first regular tick.
+var reapOrphanedNudgePollersPhase = tickPhase{name: "reap_orphaned_nudge_pollers", run: func(cr *CityRuntime, p *tickPass) bool {
+	cr.runReapOrphanedNudgePollers(p.sessionBeads, p.recordPhase)
 	return false
 }}
 

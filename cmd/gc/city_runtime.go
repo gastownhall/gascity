@@ -276,6 +276,9 @@ type CityRuntime struct {
 
 	// Bead-driven reconciler state (Phase 2f).
 	sessionDrains *drainTracker // in-memory drain tracker; nil when bead reconciler disabled
+	// lastNudgePollerReap is when runReapOrphanedNudgePollers last scanned the
+	// pollers directory; zero until the first reap of this process.
+	lastNudgePollerReap time.Time
 	// ownerlessRuntimes is the closed-bead reap's memory of runtimes whose
 	// owner row the store does not hold, across ticks (CONTRACT v5.10j); a
 	// restart forgets it.
@@ -3773,10 +3776,27 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 	// healed only by the next nudge send). bootReconcile skips for parity
 	// with the other deferred boot sweeps.
 	if !bootReconcile && !result.SessionQueryPartial && !result.StoreQueryPartial {
-		phaseStart = time.Now()
-		cr.reapOrphanedNudgePollersTick(sessionBeads)
-		recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.reap_orphaned_nudge_pollers", phaseStart, nil)
+		cr.runReapOrphanedNudgePollers(sessionBeads, recordPhase)
 	}
+}
+
+// runReapOrphanedNudgePollers runs and records the orphaned nudge poller reap
+// for both reconcilers (the legacy beadReconcileTick and the v2 maintenance
+// phase). It skips a missing or degraded session snapshot, since an
+// incomplete keep set must not kill live pollers, and runs at most once per
+// nudgePollerReapInterval because each pass scans the whole pollers
+// directory. The first call always runs.
+func (cr *CityRuntime) runReapOrphanedNudgePollers(sessionBeads *sessionBeadSnapshot, recordPhase func(TraceSiteCode, string, time.Time, map[string]any)) {
+	if sessionBeads == nil || sessionBeads.LoadError() != nil || cr.cityPath == "" {
+		return
+	}
+	if !cr.lastNudgePollerReap.IsZero() && time.Since(cr.lastNudgePollerReap) < nudgePollerReapInterval {
+		return
+	}
+	phaseStart := time.Now()
+	cr.lastNudgePollerReap = phaseStart
+	cr.reapOrphanedNudgePollersTick(sessionBeads)
+	recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.reap_orphaned_nudge_pollers", phaseStart, nil)
 }
 
 // reapOrphanedNudgePollersTick reaps detached nudge pollers whose owning

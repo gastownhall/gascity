@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/nudgepoller"
 	"github.com/gastownhall/gascity/internal/pidutil"
@@ -28,6 +29,12 @@ import (
 // pollerDrainReapGrace is how long a session may sit drained before the
 // reconcile tick considers its nudge poller orphaned and reaps it.
 const pollerDrainReapGrace = 15 * time.Minute
+
+// nudgePollerReapInterval is the minimum time between two reconcile-tick
+// reaps. Each reap reads the whole pollers directory, which is large and slow
+// to scan on a big city, so the tick backstop is throttled; the session close
+// path reaps its own session immediately and is not throttled.
+const nudgePollerReapInterval = 5 * time.Minute
 
 // pollerReapKillWait is how long a reap waits after SIGTERM before SIGKILL.
 const pollerReapKillWait = 2 * time.Second
@@ -113,16 +120,25 @@ func reapLiveNudgePollerPIDFile(pidPath, cityPath string, keep func(sessionName,
 		matcher := nudgepoller.CmdlineMatcher(cityPath, sessionName, agentName)
 		_ = syscall.Kill(pid, syscall.SIGTERM) //nolint:errcheck // re-checked below
 		deadline := time.Now().Add(pollerReapKillWait)
-		for time.Now().Before(deadline) && pidutil.AliveWithCmdline(pid, matcher) {
+		for time.Now().Before(deadline) && nudgePollerStillLive(pid, matcher) {
 			time.Sleep(50 * time.Millisecond)
 		}
-		if pidutil.AliveWithCmdline(pid, matcher) {
+		if nudgePollerStillLive(pid, matcher) {
 			_ = syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck // best-effort escalation
 		}
 		reapedTarget = sessionName + "/" + agentName
 		return removeNudgePollerPIDFile(pidPath)
 	})
 	return reapedTarget, err
+}
+
+// nudgePollerStillLive reports whether pid is live AND verified as the
+// poller matcher describes. A live PID whose identity cannot be read counts
+// as not verified, so the reap never escalates to SIGKILL on a PID it cannot
+// identify.
+func nudgePollerStillLive(pid int, matcher func([]string) bool) bool {
+	alive, err := pidutil.AliveWithCmdline(pid, matcher)
+	return err == nil && alive
 }
 
 // removeNudgePollerPIDFile removes ONLY the .pid file. The sibling .pid.lock
@@ -146,4 +162,16 @@ func reapNudgePollersForClosedSession(cityPath, closedSessionName string, stderr
 	return reapLiveNudgePollers(cityPath, func(sessionName, _ string) bool {
 		return sessionName != closedSessionName
 	}, stderr)
+}
+
+// closedSessionPollerName is the session name a closed session's pollers
+// poll for: the resolved SessionName, falling back to the session_name
+// metadata, the same order the reconcile tick uses for its keep set.
+func closedSessionPollerName(closed beads.Bead) string {
+	info := sessionInfoFromBead(closed)
+	closedName := strings.TrimSpace(info.SessionName)
+	if closedName == "" {
+		closedName = strings.TrimSpace(info.SessionNameMetadata)
+	}
+	return closedName
 }
