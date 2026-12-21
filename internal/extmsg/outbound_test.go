@@ -10,6 +10,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // stubAdapter is a TransportAdapter that records Publish calls and returns a
@@ -507,4 +508,179 @@ func TestResolveOutbound_EmptySessionRejected(t *testing.T) {
 			}
 		})
 	}
+}
+
+// newOutboundDepsFor wires a stub adapter for ref over fabric and captures the
+// events HandleOutbound emits.
+func newOutboundDepsFor(fabric Services, ref ConversationRef) (*stubAdapter, *[]capturedEvent, OutboundDeps) {
+	adapter := newStubAdapter("stub", ref)
+	reg := NewAdapterRegistry()
+	reg.Register(AdapterKey{Provider: ref.Provider, AccountID: ref.AccountID}, adapter)
+	captured := make([]capturedEvent, 0)
+	emit := func(eventType, subject string, payload events.Payload) {
+		captured = append(captured, capturedEvent{Type: eventType, Subject: subject, Payload: payload})
+	}
+	return adapter, &captured, OutboundDeps{Services: fabric, Registry: reg, EmitEvent: emit}
+}
+
+func TestResolveOutbound_SeatKeyedParticipantMatchesLiveBeadID(t *testing.T) {
+	room := newSeatKeyedRoom(t)
+
+	decision, err := room.fabric.Groups.ResolveOutbound(context.Background(), room.ref, room.liveID)
+	if err != nil {
+		t.Fatalf("ResolveOutbound(live bead ID): %v", err)
+	}
+	if decision.Match != GroupRouteParticipantMatch || decision.Participant.ID != room.participant.ID {
+		t.Fatalf("ResolveOutbound(live bead ID) = %+v, want participant match on %s", decision, room.participant.ID)
+	}
+
+	adapter, _, deps := newOutboundDepsFor(room.fabric, room.ref)
+	if _, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+		SessionID:    room.liveID,
+		Conversation: room.ref,
+		Text:         "hello room",
+	}); err != nil {
+		t.Fatalf("HandleOutbound(live bead ID): %v", err)
+	}
+	if len(adapter.publishs) != 1 || adapter.publishs[0].SessionID != room.liveID {
+		t.Fatalf("adapter publishes = %+v, want one publish from %s", adapter.publishs, room.liveID)
+	}
+
+	unrelatedID := makeSessionBeadWith(t, room.sessions, map[string]string{"session_name": "rig/unrelated"})
+	_, err = HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+		SessionID:    unrelatedID,
+		Conversation: room.ref,
+		Text:         "intruder",
+	})
+	if err == nil || !strings.Contains(err.Error(), "no active binding for conversation") {
+		t.Fatalf("HandleOutbound(unrelated session) error = %v, want no active binding", err)
+	}
+	if len(adapter.publishs) != 1 {
+		t.Fatalf("adapter publishes = %d after unrelated publish, want 1", len(adapter.publishs))
+	}
+}
+
+func TestHandleOutbound_BindingOwnerByAnotherAddress(t *testing.T) {
+	type fixture struct {
+		fabric  Services
+		ref     ConversationRef
+		liveID  string
+		otherID string
+		resolve func(context.Context, string) (string, error)
+	}
+	setup := func(t *testing.T) fixture {
+		t.Helper()
+		freezeTestClock(t)
+		store := beads.NewMemStore()
+		directory := session.NewStore(beads.SessionStore{Store: store})
+		fabric, err := NewServicesWithSessionDirectory(beadstest.Mail(store), directory)
+		if err != nil {
+			t.Fatalf("NewServicesWithSessionDirectory: %v", err)
+		}
+		f := fixture{
+			fabric:  fabric,
+			ref:     testConversationRef(),
+			liveID:  makeSessionBeadWith(t, store, map[string]string{"session_name": "rig/worker", "alias": "wk"}),
+			otherID: makeSessionBeadWith(t, store, map[string]string{"session_name": "rig/other"}),
+			resolve: func(_ context.Context, selector string) (string, error) {
+				info, err := directory.ResolveAddress(selector, false)
+				return info.ID, err
+			},
+		}
+		binding, err := fabric.Bindings.Bind(context.Background(), testControllerCaller(), BindInput{
+			Conversation: f.ref,
+			SessionID:    "wk",
+			Now:          testNow(),
+		})
+		if err != nil {
+			t.Fatalf("Bind: %v", err)
+		}
+		if binding.SessionID != "wk" {
+			t.Fatalf("binding session = %q, want stored under alias wk", binding.SessionID)
+		}
+		return f
+	}
+	publish := func(t *testing.T, f fixture, resolve func(context.Context, string) (string, error), sessionID string) (*stubAdapter, *[]capturedEvent, error) {
+		t.Helper()
+		adapter, captured, deps := newOutboundDepsFor(f.fabric, f.ref)
+		deps.ResolveSessionSelector = resolve
+		_, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+			SessionID:    sessionID,
+			Conversation: f.ref,
+			Text:         "hello",
+		})
+		return adapter, captured, err
+	}
+	requireMismatchRejected := func(t *testing.T, adapter *stubAdapter, captured *[]capturedEvent, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "does not own binding") {
+			t.Fatalf("HandleOutbound error = %v, want does not own binding", err)
+		}
+		if len(adapter.publishs) != 0 {
+			t.Fatalf("adapter publishes = %d, want 0", len(adapter.publishs))
+		}
+		if len(*captured) != 1 || (*captured)[0].Type != events.ExtMsgOutboundChannelMismatch {
+			t.Fatalf("captured events = %+v, want one channel mismatch", *captured)
+		}
+	}
+
+	t.Run("live bead ID of the alias owner publishes", func(t *testing.T) {
+		f := setup(t)
+		adapter, captured, err := publish(t, f, f.resolve, f.liveID)
+		if err != nil {
+			t.Fatalf("HandleOutbound(live bead ID): %v", err)
+		}
+		if len(adapter.publishs) != 1 {
+			t.Fatalf("adapter publishes = %d, want 1", len(adapter.publishs))
+		}
+		for _, ev := range *captured {
+			if ev.Type == events.ExtMsgOutboundChannelMismatch {
+				t.Fatalf("captured channel mismatch event %+v for the binding owner", ev)
+			}
+		}
+	})
+
+	t.Run("different live session is rejected", func(t *testing.T) {
+		f := setup(t)
+		adapter, captured, err := publish(t, f, f.resolve, f.otherID)
+		requireMismatchRejected(t, adapter, captured, err)
+	})
+
+	t.Run("nil resolver keeps the exact contract", func(t *testing.T) {
+		f := setup(t)
+		adapter, captured, err := publish(t, f, nil, f.liveID)
+		requireMismatchRejected(t, adapter, captured, err)
+	})
+
+	t.Run("caller not found keeps the exact contract", func(t *testing.T) {
+		f := setup(t)
+		adapter, captured, err := publish(t, f, f.resolve, "rig/missing")
+		requireMismatchRejected(t, adapter, captured, err)
+	})
+
+	t.Run("owner not found keeps the exact contract", func(t *testing.T) {
+		f := setup(t)
+		resolve := func(ctx context.Context, selector string) (string, error) {
+			if selector == "wk" {
+				return "", session.ErrSessionNotFound
+			}
+			return f.resolve(ctx, selector)
+		}
+		adapter, captured, err := publish(t, f, resolve, f.liveID)
+		requireMismatchRejected(t, adapter, captured, err)
+	})
+
+	t.Run("resolver backend error fails closed without an event", func(t *testing.T) {
+		f := setup(t)
+		resolve := func(context.Context, string) (string, error) {
+			return "", unsafeSessionDirectoryError("wk")
+		}
+		adapter, captured, err := publish(t, f, resolve, f.liveID)
+		if !errors.Is(err, errTestSessionDirectoryUnavailable) {
+			t.Fatalf("HandleOutbound error = %v, want wrapped directory failure", err)
+		}
+		if len(adapter.publishs) != 0 || len(*captured) != 0 {
+			t.Fatalf("publishes = %d, events = %+v; want none", len(adapter.publishs), *captured)
+		}
+	})
 }
