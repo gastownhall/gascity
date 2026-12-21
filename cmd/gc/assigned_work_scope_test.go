@@ -473,7 +473,7 @@ func TestFilterAssignedWorkBeadsForPoolDemandDropsBdBlockedRoutedBead(t *testing
 		}
 	}
 	demandRequests := func(work []beads.Bead) []SessionRequest {
-		filtered := filterAssignedWorkBeadsForPoolDemand(cfg, "", nil, nil, work, make([]string, len(work)))
+		filtered, _ := filterAssignedWorkBeadsForPoolDemand(cfg, "", nil, nil, work, make([]string, len(work)))
 		var requests []SessionRequest
 		for _, ds := range ComputePoolDesiredStates(cfg, filtered, nil, nil) {
 			requests = append(requests, ds.Requests...)
