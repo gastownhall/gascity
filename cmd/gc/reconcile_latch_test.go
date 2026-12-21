@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -157,31 +158,68 @@ func TestV2LatchRuntimeAllowlist(t *testing.T) {
 	}
 }
 
-// TestDoctorListsLatchRefusalsUnderLegacy pins the dry run: doctor lists the
-// refusals a legacy city would hit on switching to v2, from the composed
-// config (a pack agent's max_session_age), without changing the status, and
-// no longer lists the pack agent's custom scale_check (PAR-SC).
-func TestDoctorListsLatchRefusalsUnderLegacy(t *testing.T) {
-	fs := fsys.NewFake()
-	fs.Files["/city/city.toml"] = []byte("[workspace]\nname = \"test\"\n\n[daemon]\nsession_reconciler = \"legacy\"\n\n[imports.local]\nsource = \"packs/local\"\n\n[chat_sessions]\nidle_timeout = \"1h\"\n")
-	fs.Files["/city/packs/local/pack.toml"] = []byte("[pack]\nname = \"local\"\nschema = 2\n")
-	fs.Files["/city/packs/local/agents/witness/agent.toml"] = []byte("max_session_age = \"5h\"\nscale_check = \"echo 2\"\n")
-	cfg, _, err := config.LoadWithIncludes(fs, "/city/city.toml")
-	if err != nil {
-		t.Fatalf("LoadWithIncludes: %v", err)
+// TestDoctorListsLegacyHoldsUnderLegacy pins doctor's hold inventory: a
+// city that resolves legacy lists one "legacy hold <ID>: <reason>" detail per
+// hold its composed config has (a pack agent's max_session_age, chat
+// idle_timeout, and no [storage] for the sessions and graph classes), and no
+// "v2 would refuse:" dry-run line. A pin with holds stays OK; an alias with
+// holds keeps its warning and hint; a refused explicit v2 lists the same
+// holds under its error; an unset key keeps its fallback warning, byte for
+// byte, and gains the hold lines. The pack agent's custom scale_check
+// (PAR-SC, lifted) is no hold.
+func TestDoctorListsLegacyHoldsUnderLegacy(t *testing.T) {
+	want := []string{
+		"legacy hold PAR-AGE: agent max_session_age on local.witness (max-age restarts) is not available under v2 until PAR-AGE",
+		"legacy hold PAR-CHAT: [chat_sessions] idle_timeout (chat auto-suspend) is not available under v2 until PAR-CHAT",
+		`legacy hold STORE-SPLIT: the sessions and graph class stores are on the "work" binding, and v2 needs them on a sqlite-beads binding: moving them there is a storage migration (configure [storage], then run gc storage migrate --from-work)`,
 	}
-	r := newSessionReconcilerDoctorCheck(cfg, nil).Run(&doctor.CheckContext{})
-	if r.Status != doctor.StatusOK {
-		t.Errorf("status = %v (%s), want OK: the dry run is informational", r.Status, r.Message)
-	}
-	details := strings.Join(r.Details, "\n")
-	for _, want := range []string{"v2 would refuse: agent max_session_age on local.witness", "v2 would refuse: [chat_sessions] idle_timeout"} {
-		if !strings.Contains(details, want) {
-			t.Errorf("details = %q, want a line containing %q", r.Details, want)
-		}
-	}
-	if len(r.Details) != 2 || strings.Contains(details, "scale_check") {
-		t.Errorf("details = %q, want exactly two refusals, none for scale_check", r.Details)
+	for _, tc := range []struct {
+		raw     string
+		status  doctor.CheckStatus
+		message string
+		fix     string
+	}{
+		{raw: "legacy", status: doctor.StatusOK, message: "session reconciler: legacy (set by [daemon] session_reconciler)"},
+		{raw: "auto", status: doctor.StatusWarning, message: `[daemon] session_reconciler = "auto" is a deprecated alias for legacy; session reconciler: legacy (set by [daemon] session_reconciler)`, fix: `set session_reconciler = "legacy"`},
+		{raw: "v2", status: doctor.StatusError, fix: `set session_reconciler = "legacy" to run the legacy reconciler`},
+		{raw: "", status: doctor.StatusWarning, message: "session reconciler: legacy (default fallback: session_reconciler is unset and v2 is not available: " + strings.Join([]string{
+			strings.TrimPrefix(want[0], "legacy hold PAR-AGE: "),
+			strings.TrimPrefix(want[1], "legacy hold PAR-CHAT: "),
+			strings.TrimPrefix(want[2], "legacy hold STORE-SPLIT: "),
+		}, "; ") + ")", fix: reconcilerFallbackHint},
+	} {
+		t.Run("session_reconciler="+tc.raw, func(t *testing.T) {
+			daemon := ""
+			if tc.raw != "" {
+				daemon = "\n[daemon]\nsession_reconciler = \"" + tc.raw + "\"\n"
+			}
+			fs := fsys.NewFake()
+			fs.Files["/city/city.toml"] = []byte("[workspace]\nname = \"test\"\n" + daemon + "\n[imports.local]\nsource = \"packs/local\"\n\n[chat_sessions]\nidle_timeout = \"1h\"\n")
+			fs.Files["/city/packs/local/pack.toml"] = []byte("[pack]\nname = \"local\"\nschema = 2\n")
+			fs.Files["/city/packs/local/agents/witness/agent.toml"] = []byte("max_session_age = \"5h\"\nscale_check = \"echo 2\"\n")
+			cfg, _, err := config.LoadWithIncludes(fs, "/city/city.toml")
+			if err != nil {
+				t.Fatalf("LoadWithIncludes: %v", err)
+			}
+			r := newSessionReconcilerDoctorCheck(cfg, noEnv).Run(&doctor.CheckContext{})
+			if r.Status != tc.status {
+				t.Errorf("status = %v (%s), want %v", r.Status, r.Message, tc.status)
+			}
+			if tc.message != "" && r.Message != tc.message {
+				t.Errorf("message = %q, want %q", r.Message, tc.message)
+			}
+			if r.FixHint != tc.fix {
+				t.Errorf("fix hint = %q, want %q", r.FixHint, tc.fix)
+			}
+			if !slices.Equal(r.Details, want) {
+				t.Errorf("details =\n%q\nwant exactly\n%q", r.Details, want)
+			}
+			for _, d := range r.Details {
+				if strings.Contains(d, "v2 would refuse:") || strings.Contains(d, "scale_check") {
+					t.Errorf("detail %q: want no dry-run line and no scale_check hold", d)
+				}
+			}
+		})
 	}
 }
 
