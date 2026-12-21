@@ -60,8 +60,10 @@ func wakeWillNotStart(info sessionpkg.Info, d wakeVerdictDeps, now time.Time) (w
 		return why, true
 	}
 	if name := info.SessionNameMetadata; name != "" && d.sessFront != nil {
-		if ep, err := d.sessFront.LoadStartupHealthEpisode(startupHealthEpisodeKey(info, name)); err == nil && ep.QuarantinedUntil.After(now) {
-			return "its startup-health quarantine holds it until " + ep.QuarantinedUntil.UTC().Format(time.RFC3339), true
+		if ep, err := d.sessFront.LoadStartupHealthEpisode(startupHealthEpisodeKey(info, name)); err == nil {
+			if why := startupHoldRefusal(ep, info, now); why != "" {
+				return why, true
+			}
 		}
 	}
 	policy := resolveSessionSleepPolicyInfo(info, d.cfg, d.sp)
@@ -108,6 +110,23 @@ func wakeGateRefusal(info sessionpkg.Info, d wakeVerdictDeps, agent *config.Agen
 		return fmt.Sprintf("its respawn circuit breaker is open; `gc session reset %s` clears it", info.ID)
 	}
 	return ""
+}
+
+// startupHoldRefusal is wakeWillNotStart's arm for the session's
+// startup-health episode ep: why the episode's hold, as both reconcilers'
+// start gates read it for info (startupHoldUntil), keeps the session from
+// starting at now, naming the quarantine or the retry backoff, whichever ends
+// later, or "" when no hold applies.
+func startupHoldRefusal(ep sessionpkg.StartupHealthEpisode, info sessionpkg.Info, now time.Time) string {
+	hold := startupHoldUntil(ep, info)
+	if !hold.After(now) {
+		return ""
+	}
+	what := "quarantine"
+	if ep.BackoffUntil.After(ep.QuarantinedUntil) {
+		what = "retry backoff"
+	}
+	return fmt.Sprintf("its startup-health %s holds it until %s", what, hold.UTC().Format(time.RFC3339))
 }
 
 // resumableAgentName is the agent `gc agent resume` resumes for agent, a
