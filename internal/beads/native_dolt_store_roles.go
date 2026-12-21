@@ -298,7 +298,7 @@ const nativeDepListBatchChunk = nativeServerEdgeAnchorCap
 // failure cost it as beads with no edges — a dropped link presenting as a clean
 // graph is the one answer no dependency walk can survive. A chunk that failed
 // as a request (isBdRequestRefusal: a refusal, a server error, an unreachable
-// store, a failed credential, a cancelled or expired context — the library's
+// store, a failed credential, a canceled or expired context — the library's
 // http backend renders those as bd does) is ErrDepListBatchRefused, so a
 // caller does not answer it with one per-anchor read after another against the
 // same store.
