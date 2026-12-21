@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/bazeltest"
 )
 
 func TestControllerScriptDeployProjectsOnlyExplicitCanonicalDoltTarget(t *testing.T) {
@@ -251,6 +253,29 @@ func TestControllerScriptDeployRunsAsBakedGcagentUIDWithWritableHome(t *testing.
 		if !volumes[mount.Name] {
 			t.Fatalf("volumeMount %q (at %q) has no matching entry in spec.volumes %v",
 				mount.Name, mount.MountPath, result.podVolumeNames)
+		}
+	}
+}
+
+func TestControllerScriptDeployPassesOptionalAgentPodIdentity(t *testing.T) {
+	clearDoltAndCityEnv(t)
+	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{
+		Env: map[string]string{
+			"GC_K8S_RUN_AS_USER":  "23456",
+			"GC_K8S_RUN_AS_GROUP": "0",
+			"GC_K8S_FS_GROUP":     "34567",
+		},
+	})
+	if result.err != nil {
+		t.Fatalf("gc-controller-k8s deploy error = %v\noutput:\n%s", result.err, result.output)
+	}
+	for name, want := range map[string]string{
+		"GC_K8S_RUN_AS_USER":  "23456",
+		"GC_K8S_RUN_AS_GROUP": "0",
+		"GC_K8S_FS_GROUP":     "34567",
+	} {
+		if got := result.manifestEnv[name]; got != want {
+			t.Errorf("controller env %s = %q, want %q", name, got, want)
 		}
 	}
 }
@@ -530,6 +555,9 @@ func lineIndexContaining(log, substring string) int {
 
 func controllerScriptPath(t *testing.T) string {
 	t.Helper()
+	if root := bazeltest.OverrideRoot(); root != "" {
+		return filepath.Join(root, "contrib", "session-scripts", "gc-controller-k8s")
+	}
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("runtime.Caller failed")
