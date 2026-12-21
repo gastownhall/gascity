@@ -623,6 +623,8 @@ func waitForSupervisorCity(cityPath string, wantRunning bool, timeout time.Durat
 		switch {
 		case known && running == wantRunning:
 			return nil
+		case known && !wantRunning:
+			return fmt.Errorf("city is still running under supervisor")
 		case known && wantRunning && status == "init_failed":
 			// If the supervisor reports an init failure, surface the
 			// error immediately instead of polling until timeout.

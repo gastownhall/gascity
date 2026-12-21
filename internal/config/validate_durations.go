@@ -135,6 +135,7 @@ func ValidateDurations(cfg *City, source string) []string {
 	check("[daemon]", "wisp_ttl", cfg.Daemon.WispTTL)
 	check("[daemon]", "drift_drain_timeout", cfg.Daemon.DriftDrainTimeout)
 	check("[daemon]", "start_ready_timeout", cfg.Daemon.StartReadyTimeout)
+	check("[daemon]", "start_ready_absolute_ceiling", cfg.Daemon.StartReadyAbsoluteCeiling)
 	check("[daemon]", "dolt_stop_timeout", cfg.Daemon.DoltStopTimeout)
 	check("[daemon]", "dolt_start_address_in_use_retry_window", cfg.Daemon.DoltStartAddressInUseRetryWindow)
 	check("[dolt]", "dolt_lock_release_timeout", cfg.Dolt.DoltLockReleaseTimeout)
