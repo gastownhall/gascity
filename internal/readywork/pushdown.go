@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
-	"slices"
+	"sync/atomic"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/fanout"
@@ -187,6 +187,11 @@ func predicatesPushed(q beads.ReadyQuery) bool {
 // binding read ended by relics the merge then drops, cannot occur while no work
 // prefix shadows a reserved one: boundedRead counts only the rows mergeKeeps
 // trusts (Co-resident ids above).
+//
+// The probes stop at the first held id, and an answer needing more than
+// maxRelicProbes of them is not probed at all: it is read again with plain,
+// as a hit would be. So past the cap the answer is plain's, and fails if the
+// plain read fails, where clean probes would have kept the narrowed one.
 func readNarrowed(ctx context.Context, legs []Leg, c compiled, narrowed, plain legRead) ([]beads.Bead, map[string]int, error) {
 	results := readLegs(ctx, legs, narrowed)
 	if err := firstLegError(legs, results); err != nil {
@@ -254,11 +259,31 @@ func boundedRead(c compiled, q beads.ReadyQuery, order beads.ReadyOrder, cs *cro
 	}
 }
 
+// maxRelicProbes bounds how many probes narrowedAnswerIsExact runs to prove a
+// narrowed answer exact before it gives up and lets readNarrowed read plain. It
+// counts probes, not subprocesses: each probe is one Get against an earlier
+// leg, and on a bd-backed leg a Get that misses is two bd subprocesses (`bd
+// show`, then the wisp-tier `bd query` fallback), so the cap allows up to
+// twice as many forks. The probe set is answer rows times earlier legs, so a
+// binding serving many work-shaped rows to a city with several rigs would
+// otherwise spend far more reads proving the narrowed answer than one plain
+// read per leg costs. Past the cap the plain read is the cheaper way to the
+// same answer: it is the answer the probes would fall back to if any one of
+// them hit, and the authority the narrowed read only approximates. It is a
+// fixed cost bound, deliberately not derived from LegFanOut, which sets only
+// how many probes run at once.
+const maxRelicProbes = 32
+
 // narrowedAnswerIsExact reports whether a narrowed read's answer is the plain
 // read's: true unless a row the answer takes from a class binding, under an id
 // outside the binding's reserved namespaces, is also held by an earlier leg. A
 // leg that cannot say whether it holds the id counts as holding it, and so does
 // a leg whose probe comes after ctx has ended.
+//
+// One held id settles the answer (it is not exact), so the probes stop at the
+// first one: a probe that starts after another has found its id held skips its
+// read. A probe set larger than maxRelicProbes is not run at all and counts as
+// not exact.
 func narrowedAnswerIsExact(ctx context.Context, legs []Leg, c compiled, items []beads.Bead, owners map[string]int) bool {
 	answer := c.filter(items)
 	c.order(answer)
@@ -279,16 +304,24 @@ func narrowedAnswerIsExact(ctx context.Context, legs []Leg, c compiled, items []
 			probes = append(probes, probe{leg: i, id: row.ID})
 		}
 	}
-	held := make([]bool, len(probes))
+	if len(probes) > maxRelicProbes {
+		return false
+	}
+	var held atomic.Bool
 	fanout.Bounded(len(probes), LegFanOut, func(i int) {
+		if held.Load() {
+			return
+		}
 		if ctx.Err() != nil {
-			held[i] = true
+			held.Store(true)
 			return
 		}
 		_, err := beads.LiveFor(legs[probes[i].leg].Store).Get(probes[i].id)
-		held[i] = !errors.Is(err, beads.ErrNotFound)
+		if !errors.Is(err, beads.ErrNotFound) {
+			held.Store(true)
+		}
 	})
-	return !slices.Contains(held, true)
+	return !held.Load()
 }
 
 // mergeKeeps reports whether no earlier leg can hold id, so the merge is sure
