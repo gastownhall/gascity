@@ -1056,6 +1056,52 @@ func TestAgentScriptHookBeadReportsStoreUnavailableAsFailure(t *testing.T) {
 	}
 }
 
+// TestAgentScriptHookBeadFailsOnPlainDoorUnreachableStore drives the real plain
+// door (doHook behind the observation deadline runner) with a bd failure whose
+// only stderr line is warning-shaped, and feeds what it printed to the
+// agent-script hook reader. The plain door exits 69 for an unreachable store;
+// the reader must read that as a failed read and never as an empty queue, which
+// is what its warning-only no-work rule does when the line carries no
+// store-unavailable token.
+func TestAgentScriptHookBeadFailsOnPlainDoorUnreachableStore(t *testing.T) {
+	failing := func(string, string) (string, error) {
+		return "", errors.New("running work query \"bd ready --json\": exit status 1: warning: auto-import from issues.jsonl failed: dial tcp 127.0.0.1:3307: connect: connection refused")
+	}
+	runner := hookObservationDeadlineRunner(failing)
+	var stderr, hookOut bytes.Buffer
+	exit := -1
+	_, hasWork, err := agentScriptHookBeadWithRunner(&stderr,
+		func(_ []string, _ bool, _ string, hookStdout, hookStderr io.Writer) int {
+			exit = doHook("bd ready --json", "", false, runner, hookStdout, io.MultiWriter(hookStderr, &hookOut), hookVisibility{})
+			return exit
+		})
+	if exit != exitStoreUnavailable {
+		t.Fatalf("plain door exit = %d, want %d; stderr=%q", exit, exitStoreUnavailable, hookOut.String())
+	}
+	if err == nil {
+		t.Fatalf("agent-script read an unreachable store as an empty queue (err=nil hasWork=%v); plain door stderr=%q", hasWork, hookOut.String())
+	}
+	if hasWork {
+		t.Fatal("agentScriptHookBeadWithRunner reported work for an unreachable store")
+	}
+}
+
+// TestAgentScriptHookBeadFailsOnPlainDoorStoppedStore is the companion for a
+// stopped store, whose line carries no warning text: it stays a failed read.
+func TestAgentScriptHookBeadFailsOnPlainDoorStoppedStore(t *testing.T) {
+	runner := func(string, string) (string, error) {
+		return "", &storeUnavailableError{State: storeStateStopped, Scope: "city"}
+	}
+	var stderr bytes.Buffer
+	_, hasWork, err := agentScriptHookBeadWithRunner(&stderr,
+		func(_ []string, _ bool, _ string, hookStdout, hookStderr io.Writer) int {
+			return doHook("bd ready --json", "", false, runner, hookStdout, hookStderr, hookVisibility{})
+		})
+	if err == nil || hasWork {
+		t.Fatalf("agent-script read a stopped store as an empty queue (err=%v hasWork=%v)", err, hasWork)
+	}
+}
+
 func TestAgentScriptHookBeadTreatsEmptyHookAsNoWork(t *testing.T) {
 	var stderr bytes.Buffer
 	bead, hasWork, err := agentScriptHookBeadWithRunner(&stderr,

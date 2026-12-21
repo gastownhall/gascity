@@ -20,6 +20,33 @@ import (
 // never the exit-1 no-work answer. Plain gc hook exits 2 for any other failed
 // query too (hookExitWorkQueryFailed), without the token.
 
+// TestDoHookTypedUnavailableLineCarriesToken pins that plain discovery's exit-69
+// line for a stopped, stale or unreachable store names the published
+// store-unavailable token as well as the typed state, so a consumer that keys on
+// the token (agent-script, scripts outside this repository) still reads the
+// store as down, not empty. Exit 69 and the typed text stay as they are.
+func TestDoHookTypedUnavailableLineCarriesToken(t *testing.T) {
+	for _, state := range []storeUnavailableState{storeStateStopped, storeStateStalePublication, storeStateUnreachable} {
+		t.Run(string(state), func(t *testing.T) {
+			runner := func(string, string) (string, error) {
+				return "", &storeUnavailableError{State: state, Scope: "city"}
+			}
+			var stdout, stderr bytes.Buffer
+			code := doHook("bd ready --json", "/tmp/work", false, runner, &stdout, &stderr, hookVisibility{})
+			if code != exitStoreUnavailable {
+				t.Fatalf("doHook = %d, want %d; stderr=%q", code, exitStoreUnavailable, stderr.String())
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("stdout = %q, want nothing for an unavailable store", stdout.String())
+			}
+			want := "gc hook: " + hookStoreUnavailableToken + ": store unavailable: " + string(state) + " scope=city"
+			if !strings.Contains(stderr.String(), want) {
+				t.Fatalf("stderr = %q, want the line %q", stderr.String(), want)
+			}
+		})
+	}
+}
+
 func TestDoHookStoreUnavailableExitsTwoWithToken(t *testing.T) {
 	runner := func(string, string) (string, error) {
 		return "", fmt.Errorf("running work query %q: %w", "bd ready --json", beads.ErrStoreUnavailable)
