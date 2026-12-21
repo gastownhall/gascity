@@ -7659,6 +7659,38 @@ func (fx *spawnStormFixture) state() (threshold int, starts map[string]int64) {
 	return st.Threshold, st.Starts
 }
 
+// evaluated returns, per tracked bead, the threshold the detector last
+// evaluated that bead against (the sidecar's "evaluated" map).
+func (fx *spawnStormFixture) evaluated() map[string]int {
+	fx.t.Helper()
+	data, err := os.ReadFile(filepath.Join(fx.stateDir, "spawn-storm-state.json"))
+	if err != nil {
+		fx.t.Fatalf("ReadFile(state): %v", err)
+	}
+	var st struct {
+		Evaluated map[string]int `json:"evaluated"`
+	}
+	if err := json.Unmarshal(data, &st); err != nil {
+		fx.t.Fatalf("Unmarshal(state): %v\n%s", err, data)
+	}
+	return st.Evaluated
+}
+
+// seen reads the file that keeps the updated_at each bead had when a sweep
+// last found it in the pool.
+func (fx *spawnStormFixture) seen() map[string]string {
+	fx.t.Helper()
+	data, err := os.ReadFile(filepath.Join(fx.stateDir, "spawn-storm-seen.json"))
+	if err != nil {
+		fx.t.Fatalf("ReadFile(seen): %v", err)
+	}
+	var m map[string]string
+	if err := json.Unmarshal(data, &m); err != nil {
+		fx.t.Fatalf("Unmarshal(seen): %v\n%s", err, data)
+	}
+	return m
+}
+
 // TestSpawnStormDetectAlertsOnceWhenThresholdChangesMidStorm pins item 1 of
 // the #6306 follow-up. The count moves by exactly one per sweep, so a bead
 // already past a changed threshold can never -eq it: the change itself has to
@@ -7754,11 +7786,11 @@ func TestSpawnStormDetectNoRememberedThresholdIsNotAChange(t *testing.T) {
 	}
 }
 
-// TestSpawnStormDetectRetriesThresholdChangeAlertWhenUndeliverable: the change
-// edge has no count to roll back for a bead that did not come back, so the
-// remembered threshold is what keeps it pending. It must stay put on a failed
-// send, and the retry must use the same dedup key so a mail that did land is
-// suppressed instead of duplicated.
+// TestSpawnStormDetectRetriesThresholdChangeAlertWhenUndeliverable: a bead's
+// change edge stays pending until its alert is delivered. The threshold the
+// bead was last evaluated against must not advance on a failed send, and the
+// retry must use the same dedup key so a mail that did land is suppressed
+// instead of duplicated.
 func TestSpawnStormDetectRetriesThresholdChangeAlertWhenUndeliverable(t *testing.T) {
 	fx := newSpawnStormFixture(t)
 	fx.seed(`{"ga-loop":4}`, `{"threshold":2,"starts":{"ga-loop":1700000000}}`)
@@ -7766,8 +7798,8 @@ func TestSpawnStormDetectRetriesThresholdChangeAlertWhenUndeliverable(t *testing
 	if out, err := fx.sweep("3", true); err == nil {
 		t.Fatalf("exited 0 with an undeliverable alert; want non-zero\n%s", out)
 	}
-	if got, _ := fx.state(); got != 2 {
-		t.Fatalf("remembered threshold = %d after a failed send, want 2 so the change stays pending", got)
+	if got := fx.evaluated()["ga-loop"]; got != 2 {
+		t.Fatalf("ga-loop evaluated against threshold %d after a failed send, want 2 so the change stays pending", got)
 	}
 
 	fx.mustSweep("3")
@@ -7778,8 +7810,106 @@ func TestSpawnStormDetectRetriesThresholdChangeAlertWhenUndeliverable(t *testing
 	if keys[0] != keys[1] {
 		t.Fatalf("retry used a different dedup key: %q then %q", keys[0], keys[1])
 	}
-	if got, _ := fx.state(); got != 3 {
-		t.Fatalf("remembered threshold = %d after delivery, want 3", got)
+	if got := fx.evaluated()["ga-loop"]; got != 3 {
+		t.Fatalf("ga-loop evaluated against threshold %d after delivery, want 3", got)
+	}
+
+	fx.mustSweep("3")
+	if got := len(fx.dedupKeys()); got != 2 {
+		t.Fatalf("alert attempts after a delivered change = %d, want still 2", got)
+	}
+}
+
+// TestSpawnStormDetectThresholdChangeFailedSendKeepsAWaitingBeadsRecords: a
+// bead waiting in the pool is not counted, so a failed change alert has no
+// count to roll back and must leave its ledger count and its seen stamp alone.
+// Forgetting the stamp would count the bead again on the retry, on a bead that
+// never came back.
+func TestSpawnStormDetectThresholdChangeFailedSendKeepsAWaitingBeadsRecords(t *testing.T) {
+	fx := newSpawnStormFixture(t)
+	fx.holdStamp = true
+	fx.sweeps = 1
+	const stamp = "2026-11-03T07:01:00Z"
+	fx.seed(`{"ga-loop":5}`, `{"threshold":10,"starts":{"ga-loop":1700000000}}`)
+	fx.write(filepath.Join(fx.stateDir, "spawn-storm-seen.json"), `{"ga-loop":"`+stamp+`"}`)
+
+	if out, err := fx.sweep("3", true); err == nil {
+		t.Fatalf("exited 0 with an undeliverable alert; want non-zero\n%s", out)
+	}
+	if got := fx.ledger()["ga-loop"]; got != 5 {
+		t.Fatalf("ledger count = %d after a failed send, want 5", got)
+	}
+	if got := fx.seen()["ga-loop"]; got != stamp {
+		t.Fatalf("seen stamp = %q after a failed send, want %q kept", got, stamp)
+	}
+
+	fx.mustSweep("3")
+	keys := fx.dedupKeys()
+	if len(keys) != 2 || keys[0] != keys[1] {
+		t.Fatalf("alert attempts = %v, want the failed send and a retry on the same key", keys)
+	}
+	if got := fx.ledger()["ga-loop"]; got != 5 {
+		t.Fatalf("ledger count = %d after the retry, want 5: the bead never came back", got)
+	}
+}
+
+// TestSpawnStormDetectThresholdChangeReachesABeadClaimedAtTheChange: the change
+// is pending per bead, not for one sweep. A bead that is claimed (out of the
+// pool) when the threshold changes still gets its alert the first time a sweep
+// sees it back in the pool, and only once.
+func TestSpawnStormDetectThresholdChangeReachesABeadClaimedAtTheChange(t *testing.T) {
+	fx := newSpawnStormFixture(t)
+	fx.seed(`{"ga-loop":3}`, `{"threshold":5,"starts":{"ga-loop":1700000000}}`)
+	fx.write(filepath.Join(fx.stateDir, "spawn-storm-seen.json"), `{"ga-loop":"2026-11-03T06:59:00Z"}`)
+
+	// The threshold drops to 2 while ga-loop is claimed.
+	fx.pool = nil
+	fx.setStatus("in_progress")
+	fx.mustSweep("2")
+	if keys := fx.dedupKeys(); len(keys) != 0 {
+		t.Fatalf("alerted for a bead that is out of the pool: %v", keys)
+	}
+
+	// It comes back: count 4, past the new threshold of 2.
+	fx.pool = []string{"ga-loop"}
+	fx.setStatus("open")
+	fx.mustSweep("2")
+	keys := fx.dedupKeys()
+	if len(keys) != 1 {
+		t.Fatalf("alerts after the bead came back past the new threshold = %v, want exactly 1", keys)
+	}
+	if !strings.HasPrefix(keys[0], "spawn-storm:ga-loop:1700000000:") || !strings.HasSuffix(keys[0], ":2") {
+		t.Fatalf("dedup key = %q, want one naming the storm and threshold 2", keys[0])
+	}
+
+	fx.mustSweep("2")
+	if got := len(fx.dedupKeys()); got != 1 {
+		t.Fatalf("alerts after a later sweep at the unchanged threshold = %d, want still 1", got)
+	}
+}
+
+// TestSpawnStormDetectChangeAlertKeyDiffersFromTheEarlierAlert: the threshold
+// is part of the dedup key. A storm alerted at one threshold and again after a
+// change must not share a key, or --dedup would swallow the second alert while
+// the first mail is still live.
+func TestSpawnStormDetectChangeAlertKeyDiffersFromTheEarlierAlert(t *testing.T) {
+	fx := newSpawnStormFixture(t)
+	fx.seed(`{"ga-loop":1}`, `{"threshold":2,"starts":{"ga-loop":1700000000}}`)
+
+	fx.mustSweep("2") // count 2 crosses threshold 2
+	fx.mustSweep("3") // count 3 crosses the new threshold 3
+
+	keys := fx.dedupKeys()
+	if len(keys) != 2 {
+		t.Fatalf("alerts = %v, want one at threshold 2 and one after the change to 3", keys)
+	}
+	for _, k := range keys {
+		if !strings.HasPrefix(k, "spawn-storm:ga-loop:1700000000:") {
+			t.Fatalf("dedup key %q does not name the same storm", k)
+		}
+	}
+	if keys[0] == keys[1] {
+		t.Fatalf("both alerts used dedup key %q: the threshold is missing from it", keys[0])
 	}
 }
 
