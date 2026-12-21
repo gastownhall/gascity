@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -24,8 +27,14 @@ import (
 // raw commands are typed into the pane and never register anything. State
 // files drive the scenario (registered / pane_gone / busy / name_taken /
 // agent_blocked, plus the startup-delivery verdicts prompt_stalled /
-// prompt_times_out / prompt_blocked and wait_times_out, and the startup-dialog
-// screens of startup_dialogs_test.go), and calls.log records every verb so
+// prompt_stalled_echo / prompt_times_out / prompt_blocked / prompt_not_ready_once /
+// prompt_not_ready_always / prompt_not_ready_times and wait_times_out, and
+// enter_rejects_not_ready for a turn typed ahead of the TUI, and
+// marker_above_held_turn for a not-ready line drawn above a turn still in the
+// box; hang for a herdr that never answers; and the startup-dialog screens of
+// startup_dialogs_test.go), a "screen" file that `pane read` returns when no
+// startup-dialog screen applies, and
+// calls.log records every verb so
 // tests can assert what was — and crucially was NOT — issued (the spawn storm
 // was one placement per reconcile tick). Like herdr, an `agent wait` that does
 // not name blocked holds while the agent is blocked on a dialog, until the
@@ -48,12 +57,7 @@ func newFakeHerdrProvider(t *testing.T) (*Provider, string) {
 func newFakeHerdrProviderForSession(t *testing.T, session string) (*Provider, string) {
 	t.Helper()
 	state := t.TempDir()
-	// The FIFO an `agent wait` on a blocked agent holds on: nothing writes it,
-	// so the fake's read blocks until the caller's ctx kills the fake, with no
-	// child process left to outlive the kill.
-	if err := syscall.Mkfifo(filepath.Join(state, "wait_hold"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	makeWaitHold(t, state)
 	metaDir := t.TempDir()
 	script := filepath.Join(t.TempDir(), "herdr")
 	fake := `#!/bin/sh
@@ -61,6 +65,8 @@ STATE='` + state + `'
 METADIR='` + metaDir + `'
 shift 2
 printf '%s\n' "$*" >> "$STATE/calls.log"
+# hang: a herdr CLI that never answers, so it runs until it is killed.
+if [ -e "$STATE/hang" ]; then exec sleep 3600; fi
 # herdr ≥0.8.2 reads an agent on the untrusted trust dialog as blocked, unless
 # the scenario has it read that dialog as idle (dialog_reads_idle).
 blocked() { [ -e "$STATE/trust_dialog" ] && [ ! -e "$STATE/trusted" ] && [ ! -e "$STATE/dialog_reads_idle" ]; }
@@ -136,6 +142,13 @@ agent_wait)
     printf '%s' '{"error":{"code":"agent_not_found","message":"agent target not found"}}'
   elif [ -e "$STATE/wait_times_out" ]; then
     printf '%s' '{"error":{"code":"timeout","message":"timed out waiting for agent status"}}'
+  elif [ -e "$STATE/enter_rejects_not_ready" ] && case "$*" in *"--until idle"*) false ;; *) true ;; esac; then
+    # The agent is idle from launch on and a rejected submit leaves it idle:
+    # only the readiness wait settles.
+    printf '%s' '{"error":{"code":"timeout","message":"timed out waiting for agent status"}}'
+  elif [ -e "$STATE/marker_above_held_turn" ] && case "$*" in *"--until idle"*) false ;; *) true ;; esac; then
+    # The turn never leaves the box: only the readiness wait settles.
+    printf '%s' '{"error":{"code":"timeout","message":"timed out waiting for agent status"}}'
   elif [ -p "$STATE/agent_wait_entered" ]; then
     # A boot that never idles: tell the test the wait is in flight, then hold
     # it until the caller's ctx kills it. Builtins only, so no child outlives
@@ -162,6 +175,33 @@ agent_wait)
 agent_prompt)
   if [ ! -e "$STATE/registered" ]; then
     printf '%s' '{"error":{"code":"agent_not_found","message":"agent target not found"}}'
+  elif [ -e "$STATE/enter_rejects_not_ready" ] && [ ! -e "$STATE/rejected_on_enter" ]; then
+    # Typed before the agent's TUI was up: nothing on screen changes.
+    printf '%s' '{"error":{"code":"agent_prompt_stalled","message":"no state change observed after submission"}}'
+  elif [ -e "$STATE/marker_above_held_turn" ]; then
+    # The TUI comes up drawing a not-ready line from its resumed history above
+    # a composer that still holds the typed turn, whose CR and Enters it lost:
+    # no rejection, the turn is in the box. The file says when: 0 at the first
+    # prompt's stall, N at the Nth Enter.
+    printf '%s' "$4" > "$STATE/typed"
+    if [ "$(cat "$STATE/marker_above_held_turn")" = 0 ] && [ ! -e "$STATE/held_turn_drawn" ]; then
+      printf '%s\n%s%s\n' '` + fakeNotReadyLine + `' '` + fakeComposer + `' "$4" >> "$STATE/screen"
+      : > "$STATE/held_turn_drawn"
+    fi
+    printf '%s' '{"error":{"code":"agent_prompt_stalled","message":"no state change observed after submission"}}'
+  elif [ -e "$STATE/prompt_not_ready_once" ] || [ -e "$STATE/prompt_not_ready_always" ]; then
+    # The agent consumed the submit, printed a not-ready line and stayed idle:
+    # herdr sees the same unchanged state as a swallowed CR, but the input box
+    # is empty. _once lets the next prompt through.
+    rm -f "$STATE/prompt_not_ready_once"
+    printf '%s' '` + fakeRejectedScreen + `' >> "$STATE/screen"
+    printf '%s' '{"error":{"code":"agent_prompt_stalled","message":"no state change observed after submission"}}'
+  elif [ -e "$STATE/prompt_not_ready_times" ] && [ "$(cat "$STATE/prompt_not_ready_times")" -gt 0 ]; then
+    # Rejects as not ready as many times as the file says, then lets prompts
+    # through: an agent that takes a while to become ready.
+    echo $(( $(cat "$STATE/prompt_not_ready_times") - 1 )) > "$STATE/prompt_not_ready_times"
+    printf '%s' '` + fakeRejectedScreen + `' >> "$STATE/screen"
+    printf '%s' '{"error":{"code":"agent_prompt_stalled","message":"no state change observed after submission"}}'
   elif blocked; then
     # herdr ≥0.8.2 refuses a prompt to an agent waiting at a dialog and sends
     # no text or Enter.
@@ -171,6 +211,10 @@ agent_prompt)
     # No state change inside herdr's fixed 5000ms window: the submit CR never
     # reached the TUI and the text sits unsubmitted in an idle input box.
     prompt_error '{"error":{"code":"agent_prompt_stalled","message":"no state change observed after submission"}}'
+  elif [ -e "$STATE/prompt_stalled_echo" ]; then
+    # A swallowed CR whose typed text stays on screen in the input box.
+    printf '%s\n' "$4" >> "$STATE/screen"
+    printf '%s' '{"error":{"code":"agent_prompt_stalled","message":"no state change observed after submission"}}'
   elif [ -e "$STATE/prompt_times_out" ]; then
     # The state-change gate passed (the CR landed) but no --until state was
     # observed before --timeout. herdr only reports this when --timeout
@@ -192,6 +236,7 @@ agent_prompt)
     printf '%s' '{"result":{"type":"agent_prompted"}}'
   fi ;;
 pane_run)
+  case "$4" in "unset HISTFILE"*) exit 0 ;; esac
   : > "$STATE/busy"
   printf '%s' "$4" | sed -e 's|^exec /bin/sh -c ||' -e "s/^'//" -e "s/'\$//" > "$STATE/rawcmd"
   exit 0 ;;
@@ -218,6 +263,14 @@ tab_list)
   fi ;;
 tab_create)
   printf '%s' '{"result":{"tab":{"tab_id":"t1"},"root_pane":{"pane_id":"%5"}}}' ;;
+pane_get)
+  if [ -e "$STATE/pane_no_tab" ]; then
+    printf '%s' '{"result":{"pane":{"pane_id":"'"$3"'","workspace_id":"w1"}}}'
+  else
+    printf '%s' '{"result":{"pane":{"pane_id":"'"$3"'","tab_id":"t1","workspace_id":"w1"}}}'
+  fi ;;
+tab_focus)
+  printf '%s' '{"result":{"tab":{"tab_id":"'"$3"'","focused":true}}}' ;;
 pane_read)
   # Startup-dialog screens (startup_dialogs_test.go): the trust dialog holds
   # until an enter lands; trust_stuck pins the cursor on "No, exit" and
@@ -245,8 +298,29 @@ pane_read)
     fi
   elif [ -e "$STATE/trust_dialog" ] || [ -e "$STATE/late_trust_dialog" ] || [ -e "$STATE/ready_prompt" ]; then
     printf '%s\n' '❯ '
+  elif [ -e "$STATE/screen" ]; then
+    cat "$STATE/screen"
+  else
+    printf '%s' '` + fakeIdleScreen + `'
   fi ;;
 pane_send-keys)
+  # enter_rejects_not_ready: the TUI came up holding the typed-ahead turn, and
+  # the Enter numbered in the file submits it while the agent is not ready,
+  # which consumes it and prints the not-ready line.
+  if [ -e "$STATE/enter_rejects_not_ready" ]; then
+    printf '.' >> "$STATE/enters"
+    if [ $(( $(wc -c < "$STATE/enters") )) -eq "$(cat "$STATE/enter_rejects_not_ready")" ]; then
+      printf '%s' '` + fakeRejectedScreen + `' >> "$STATE/screen"
+      : > "$STATE/rejected_on_enter"
+    fi
+  fi
+  # marker_above_held_turn: see agent_prompt; the Enter is lost.
+  if [ -e "$STATE/marker_above_held_turn" ]; then
+    printf '.' >> "$STATE/enters"
+    if [ $(( $(wc -c < "$STATE/enters") )) -eq "$(cat "$STATE/marker_above_held_turn")" ]; then
+      printf '%s\n%s%s\n' '` + fakeNotReadyLine + `' '` + fakeComposer + `' "$(cat "$STATE/typed")" >> "$STATE/screen"
+    fi
+  fi
   case " $* " in
     *" enter "*)
       if [ -e "$STATE/trust_dialog" ]; then : > "$STATE/trusted"; fi
@@ -262,11 +336,21 @@ esac
 	}
 	p := New(session, metaDir, t.TempDir(), time.Second, time.Second)
 	p.c.bin = script
+	if goruntime.GOOS == "windows" {
+		p.c.bin = newGoFakeHerdr(t, fakeHerdrSpec{Mode: "provider", State: state, MetaDir: metaDir})
+		// herdr names its Windows pipe after the socket path, and the pipe
+		// namespace is machine-wide: a path under the real config directory
+		// would serve, or dial, the pipe of a real session by that name.
+		p.c.sockPath = filepath.Join(t.TempDir(), "herdr.sock")
+	}
 	// The paste fallback's settle delay guards a real paste racing a real
 	// submit; against a shell script there is no race, and the production 1s
 	// would be per-test wall-clock the resource census cannot see (it counts
 	// only time.Sleep written directly in a _test.go).
 	p.c.settleDelay = time.Millisecond
+	// The not-ready retry delay waits for a real agent to finish loading;
+	// against a fake there is nothing to wait for.
+	p.c.rejectDelay = time.Millisecond
 	return p, state
 }
 
@@ -287,14 +371,238 @@ func setState(t *testing.T, state, flag string) {
 	}
 }
 
+func seedShellRoot(t *testing.T, p *Provider, name string, pid int, start string) {
+	t.Helper()
+	bindTestPane(t, p, name, bindModeShell)
+	for key, value := range map[string]string{
+		metaBoundName: name, metaBoundShellPID: strconv.Itoa(pid), metaBoundShellID: start,
+	} {
+		if err := p.SetMeta(name, key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func sidecarFiles(t *testing.T, p *Provider) map[string]string {
+	t.Helper()
+	dir := filepath.Join(p.metaDir, sanitize("fixture"))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make(map[string]string)
+	for _, entry := range entries {
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[entry.Name()] = string(data)
+	}
+	return files
+}
+
+func TestProcessAliveIgnoresRestoredShell(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		pid    int
+		wanted []string
+		want   bool
+	}{
+		{"mismatch_without_names", 4100, nil, false},
+		{"mismatch_matching_foreground", 4100, []string{"zsh"}, false},
+		{"owned", 4242, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newFakeHerdrProvider(t)
+			seedShellRoot(t, p, "fixture", tc.pid, "born")
+			stubProcessIdentity(t, func(int) (string, error) { return "born", nil })
+			if got := p.ProcessAlive("fixture", tc.wanted); got != tc.want {
+				t.Errorf("ProcessAlive = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProviderRestoredShellIsNotRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name, storedStart string
+		pid               int
+	}{
+		{"different_pid", "born", 4100},
+		{"reused_pid", "previous-birth", 4242},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, state := newFakeHerdrProvider(t)
+			seedShellRoot(t, p, "fixture", tc.pid, tc.storedStart)
+			stubProcessIdentity(t, func(pid int) (string, error) {
+				if tc.name == "reused_pid" && pid != 4242 {
+					t.Errorf("identity read for PID %d, want 4242", pid)
+				}
+				return "born", nil // different_pid deliberately answers the stored start for EVERY pid.
+			})
+			before := sidecarFiles(t, p)
+			if p.IsRunning("fixture") {
+				t.Error("restored shell adopted as running")
+			}
+			names, err := p.ListRunning("fixture")
+			if err != nil || slices.Contains(names, "fixture") {
+				t.Errorf("ListRunning = %v, %v; restored shell must be absent", names, err)
+			}
+			if got := p.ObserveLiveness("fixture", nil); got != (runtime.Liveness{}) {
+				t.Errorf("ObserveLiveness = %+v, want zero", got)
+			}
+			if got, err := runtime.ObserveLivenessWithError(p, "fixture", nil); err != nil || got != (runtime.Liveness{}) {
+				t.Errorf("worker observation = %+v, %v; want zero, nil", got, err)
+			}
+			if after := sidecarFiles(t, p); !maps.Equal(before, after) {
+				t.Errorf("observation changed sidecar: before=%v after=%v", before, after)
+			}
+			if calls := fakeCalls(t, state); strings.Contains(calls, " close ") || strings.Contains(calls, "kill") {
+				t.Errorf("observation performed destructive action:\n%s", calls)
+			}
+		})
+	}
+}
+
+func TestProviderLiveRawRootStaysRunning(t *testing.T) {
+	for _, flag := range []string{"idle", "rawcmd"} {
+		t.Run(flag, func(t *testing.T) {
+			p, state := newFakeHerdrProvider(t)
+			seedShellRoot(t, p, "fixture", 4242, "born")
+			stubProcessIdentity(t, func(int) (string, error) { return "born", nil })
+			if flag == "rawcmd" {
+				setState(t, state, flag)
+			}
+			if !p.IsRunning("fixture") || !p.ProcessAlive("fixture", nil) {
+				t.Error("valid Raw root is not running/alive")
+			}
+			if names, err := p.ListRunning("fixture"); err != nil || !slices.Contains(names, "fixture") {
+				t.Errorf("ListRunning = %v, %v; want fixture", names, err)
+			}
+			if got := p.ObserveLiveness("fixture", nil); !got.Running || !got.Alive {
+				t.Errorf("ObserveLiveness = %+v, want running and alive", got)
+			}
+		})
+	}
+	t.Run("probe_result_is_exactly_what_it_was", func(t *testing.T) {
+		p, state := newFakeHerdrProvider(t)
+		for _, tc := range []struct {
+			flag string
+			want paneProbe
+			pid  int
+		}{
+			{"", paneProbe{Exists: true}, 4242},
+			{"busy", paneProbe{Exists: true, Busy: true}, 4242},
+			{"rawcmd", paneProbe{Exists: true}, 4242},
+			{"pane_gone", paneProbe{}, 0},
+		} {
+			if tc.flag != "" {
+				setState(t, state, tc.flag)
+			}
+			if got, err := p.probePane(context.Background(), "%5"); err != nil || got != tc.want {
+				t.Errorf("%s probe = %+v, %v; want %+v, nil", tc.flag, got, err, tc.want)
+			}
+			got, pid, err := p.probePaneRoot(context.Background(), "%5")
+			if err != nil || got != tc.want || pid != tc.pid {
+				t.Errorf("%s root probe = %+v, %d, %v; want %+v, %d, nil", tc.flag, got, pid, err, tc.want, tc.pid)
+			}
+		}
+	})
+}
+
+func TestProviderRootIdentityUnknown(t *testing.T) {
+	p, state := newFakeHerdrProvider(t)
+	seedShellRoot(t, p, "fixture", 4242, "born")
+	stubProcessIdentity(t, func(int) (string, error) { return "", errors.New("identity denied") })
+	before := sidecarFiles(t, p)
+	if p.IsRunning("fixture") {
+		t.Error("unknown root identity reported as running")
+	}
+	err := p.start(context.Background(), "fixture", runtime.Config{})
+	if !errors.Is(err, runtime.ErrRuntimeUnavailable) || !errors.Is(err, errRootIdentityUnknown) {
+		t.Errorf("start = %v; want unavailable AND unknown root identity", err)
+	}
+	for _, forbidden := range []string{"tab close", "tab create", "workspace create", "pane run", "agent start"} {
+		if calls := fakeCalls(t, state); strings.Contains(calls, forbidden) {
+			t.Errorf("unknown identity issued %q:\n%s", forbidden, calls)
+		}
+	}
+	if after := sidecarFiles(t, p); !maps.Equal(before, after) {
+		t.Errorf("unknown identity changed sidecar: before=%v after=%v", before, after)
+	}
+}
+
+func TestProviderMissingIdentityKeepsLegacyVerdict(t *testing.T) {
+	for _, tc := range []struct{ name, pid, start string }{
+		{"none", "", ""}, {"pid_only", "4242", ""}, {"start_only", "", "born"}, {"unparseable_pid", "not-a-pid", "born"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newFakeHerdrProvider(t)
+			bindTestPane(t, p, "fixture", bindModeShell)
+			for key, value := range map[string]string{metaBoundShellPID: tc.pid, metaBoundShellID: tc.start} {
+				if err := p.SetMeta("fixture", key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stubProcessIdentity(t, func(int) (string, error) {
+				t.Error("unverified pair consulted the host identity")
+				return "", errors.New("unexpected identity read")
+			})
+			before := sidecarFiles(t, p)
+			if !p.IsRunning("fixture") {
+				t.Error("legacy shell binding stopped being running")
+			}
+			if err := p.start(context.Background(), "fixture", runtime.Config{}); !errors.Is(err, runtime.ErrSessionExists) {
+				t.Errorf("start = %v, want ErrSessionExists", err)
+			}
+			if !maps.Equal(before, sidecarFiles(t, p)) {
+				t.Error("legacy observation backfilled or changed identity")
+			}
+		})
+	}
+}
+
+func TestStartReplacesRestoredShellPane(t *testing.T) {
+	p, state := newFakeHerdrProvider(t)
+	seedShellRoot(t, p, "gastown__witness", 4100, "born")
+	stubProcessIdentity(t, func(int) (string, error) { return "born", nil })
+	setState(t, state, "stale_tabs")
+	rewriteFake(t, p,
+		"workspace_list)\n  : > \"$STATE/placement_attempted\"\n  printf '%s' '{\"result\":{\"workspaces\":[]}}' ;;",
+		"workspace_list)\n  printf '%s' '{\"result\":{\"workspaces\":[{\"workspace_id\":\"w1\",\"label\":\"gastown\"}]}}' ;;")
+	if err := p.start(context.Background(), "gastown__witness", runtime.Config{Command: "claude"}); err != nil {
+		t.Fatalf("start restored binding = %v; want real replacement", err)
+	}
+	calls := fakeCalls(t, state)
+	for _, want := range []string{"tab close t-old1", "tab create", "agent start"} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("replacement missing %q:\n%s", want, calls)
+		}
+	}
+	if strings.Contains(calls, "tab close t-other") {
+		t.Errorf("replacement closed another session's tab:\n%s", calls)
+	}
+}
+
 // listenHerdrSocket plants a live unix listener at the session's socket path so
 // ConfigureServer's serverAlive dial succeeds without launching a real server.
+// On Windows it serves the named pipe herdr would serve that path on instead,
+// which needs no directory, so none is made or removed there.
 // Must resolve the path through p.c.socketPath() itself, not a hand-rolled
 // reconstruction — a second copy of that logic silently drifts from the real
 // one (ga-nqlb8q: it did, once socketPath() started honoring XDG_CONFIG_HOME).
 func listenHerdrSocket(t *testing.T, p *Provider) {
 	t.Helper()
 	sock := p.c.socketPath()
+	if goruntime.GOOS == "windows" {
+		l, err := listenHerdrEndpoint(sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		acceptAndClose(l)
+		t.Cleanup(func() { _ = l.Close() })
+		return
+	}
 	if err := os.MkdirAll(filepath.Dir(sock), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +747,7 @@ func TestStartRawPathExecsThroughPaneShell(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	calls := fakeCalls(t, state)
-	if !strings.Contains(calls, "pane run %5 exec /bin/sh -c ") {
+	if !rawLaunchTyped(calls) {
 		t.Fatalf("Start did not exec the raw command through the pane shell:\n%s", calls)
 	}
 	if strings.Contains(calls, "agent start") {
@@ -509,6 +817,10 @@ func TestStartRecyclesAllStaleTabs(t *testing.T) {
 // rewriteFake patches the fake herdr script in place.
 func rewriteFake(t *testing.T, p *Provider, old, replacement string) {
 	t.Helper()
+	if goruntime.GOOS == "windows" {
+		rewriteGoFake(t, p, old, replacement)
+		return
+	}
 	b, err := os.ReadFile(p.c.bin)
 	if err != nil {
 		t.Fatal(err)
@@ -656,4 +968,17 @@ func TestListRunningSkipsGonePanes(t *testing.T) {
 	if err != nil || len(got) != 0 {
 		t.Fatalf("ListRunning = %v, %v; want empty", got, err)
 	}
+}
+
+// Restoration precedes launch; every other pane input remains significant.
+func callsWithoutRestoration(calls string) string {
+	var kept []string
+	for _, line := range strings.Split(calls, "\n") {
+		fields := strings.SplitN(line, " ", 4)
+		if len(fields) == 4 && fields[0] == "pane" && fields[1] == "run" && strings.HasPrefix(fields[3], "unset HISTFILE") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
 }
