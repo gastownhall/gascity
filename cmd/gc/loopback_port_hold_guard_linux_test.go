@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strconv"
 	"syscall"
@@ -121,20 +122,6 @@ func requireLoopbackPortHeld(t *testing.T, port int, domains []int) {
 	}
 }
 
-// requireLoopbackPortFree fails unless a bind of port WITHOUT SO_REUSEADDR
-// succeeds on every family in domains.
-func requireLoopbackPortFree(t *testing.T, port int, domains []int) {
-	t.Helper()
-	for _, domain := range domains {
-		fd, _, err := rawBind(domain, port, false)
-		if err != nil {
-			t.Errorf("bind %s:%d: %v, want it released", loopbackDomainName(domain), port, err)
-			continue
-		}
-		_ = syscall.Close(fd)
-	}
-}
-
 // TestPortHelpersHoldTheNumberUntilCleanup pins AC1: the helpers that pick a
 // loopback port keep it bound (127.0.0.1 and, when usable, [::1]) until the
 // test's cleanup, and release it then.
@@ -168,14 +155,16 @@ func TestPortHelpersHoldTheNumberUntilCleanup(t *testing.T) {
 	for _, p := range pickers {
 		t.Run(p.name, func(t *testing.T) {
 			var port int
+			var pinned []ownBoundSocket
 			t.Run("pick", func(t *testing.T) {
 				port = p.pick(t)
 				requireLoopbackPortHeld(t, port, domains)
+				pinned = pinHeldLoopbackSockets(t, port, domains)
 			})
 			if port == 0 {
 				t.Skip("helper skipped without a port")
 			}
-			requireLoopbackPortFree(t, port, domains)
+			requireLoopbackSocketsReleased(t, pinned, port, domains)
 		})
 	}
 }
@@ -234,6 +223,7 @@ func TestHoldLoopbackPortSkipsCandidateWhoseV6TwinIsTaken(t *testing.T) {
 	}
 	calls, first := 0, 0
 	blocker := -1
+	var pinned []ownBoundSocket
 	t.Cleanup(func() {
 		if blocker >= 0 {
 			_ = syscall.Close(blocker)
@@ -252,6 +242,7 @@ func TestHoldLoopbackPortSkipsCandidateWhoseV6TwinIsTaken(t *testing.T) {
 				_ = syscall.Close(fd)
 				return -1, 0, err
 			}
+			pinned = pinHeldLoopbackSockets(t, port, []int{syscall.AF_INET})
 		}
 		return fd, port, nil
 	}
@@ -269,7 +260,7 @@ func TestHoldLoopbackPortSkipsCandidateWhoseV6TwinIsTaken(t *testing.T) {
 	if len(fds) != 2 {
 		t.Fatalf("held %d descriptors, want the v4 socket and its [::1] twin", len(fds))
 	}
-	requireLoopbackPortFree(t, first, []int{syscall.AF_INET})
+	requireLoopbackSocketsReleased(t, pinned, first, []int{syscall.AF_INET})
 }
 
 // TestHeldLoopbackPortDescriptors pins AC3d: every held descriptor is
@@ -302,8 +293,10 @@ func TestHeldLoopbackPortDescriptors(t *testing.T) {
 	}
 }
 
-// TestHeldLoopbackPortReleaseFreesTheNumber pins AC3e: after the release a bind
-// without SO_REUSEADDR succeeds in every family the hold covered.
+// TestHeldLoopbackPortReleaseFreesTheNumber pins AC3e: after the hold's release,
+// this process holds no open socket that was bound to the number on any family
+// the hold covered. It does not probe the number with a bind: a concurrent test
+// action may legitimately hold the number again by then.
 func TestHeldLoopbackPortReleaseFreesTheNumber(t *testing.T) {
 	port, fds, err := holdLoopbackPortFDs(v4Candidate)
 	if err != nil {
@@ -314,8 +307,9 @@ func TestHeldLoopbackPortReleaseFreesTheNumber(t *testing.T) {
 		domains = append(domains, syscall.AF_INET6)
 	}
 	requireLoopbackPortHeld(t, port, domains)
+	pinned := pinHeldLoopbackSockets(t, port, domains)
 	closeFDs(fds)
-	requireLoopbackPortFree(t, port, domains)
+	requireLoopbackSocketsReleased(t, pinned, port, domains)
 }
 
 // TestStartOpenFileAndTCPListenerHoldsLoopbackV6Twin pins AC5: the open-file
@@ -363,9 +357,71 @@ type ownBoundSocket struct {
 	inode  uint64
 }
 
-// ownLoopbackSockets finds this process's sockets bound to port in domains.
-func ownLoopbackSockets(_ int, _ []int) ([]ownBoundSocket, error) {
-	return nil, errors.New("not implemented")
+// ownLoopbackSockets finds this process's sockets bound to port in domains by
+// walking /proc/self/fd. It never binds, so it cannot be fooled by another
+// process holding the number. A descriptor that is not a socket, is in another
+// family or is closed under the scan is skipped; an unlistable /proc/self/fd is
+// an error, never a skip.
+func ownLoopbackSockets(port int, domains []int) ([]ownBoundSocket, error) {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return nil, fmt.Errorf("list /proc/self/fd: %w", err)
+	}
+	var found []ownBoundSocket
+	for _, entry := range entries {
+		fd, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			return nil, fmt.Errorf("parse /proc/self/fd entry %q: %w", entry.Name(), err)
+		}
+		socket, ok, err := probeOwnSocket(fd, port, domains)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			found = append(found, socket)
+		}
+	}
+	return found, nil
+}
+
+// probeOwnSocket reports whether fd is a socket of one of domains bound to port.
+// It reads SO_DOMAIN before getsockname, so a family outside domains is skipped
+// without asking for its address. ENOTSOCK and EBADF mean fd is not a socket or
+// was closed under the scan, and an inode of 0 means it closed before the read.
+func probeOwnSocket(fd, port int, domains []int) (ownBoundSocket, bool, error) {
+	domain, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_DOMAIN)
+	if errors.Is(err, syscall.ENOTSOCK) || errors.Is(err, syscall.EBADF) {
+		return ownBoundSocket{}, false, nil
+	}
+	if err != nil {
+		return ownBoundSocket{}, false, fmt.Errorf("getsockopt(SO_DOMAIN, %d): %w", fd, err)
+	}
+	wanted := false
+	for _, d := range domains {
+		wanted = wanted || d == domain
+	}
+	if !wanted {
+		return ownBoundSocket{}, false, nil
+	}
+	sa, err := syscall.Getsockname(fd)
+	if errors.Is(err, syscall.EBADF) {
+		return ownBoundSocket{}, false, nil
+	}
+	if err != nil {
+		return ownBoundSocket{}, false, fmt.Errorf("getsockname(%d): %w", fd, err)
+	}
+	bound := -1
+	switch sa := sa.(type) {
+	case *syscall.SockaddrInet4:
+		bound = sa.Port
+	case *syscall.SockaddrInet6:
+		bound = sa.Port
+	}
+	inode := socketInode(fd)
+	if bound != port || inode == 0 {
+		return ownBoundSocket{}, false, nil
+	}
+	return ownBoundSocket{fd: fd, domain: domain, inode: inode}, true, nil
 }
 
 // socketsStillOpen returns current descriptors whose socket identities were pinned.
