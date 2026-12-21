@@ -1511,6 +1511,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gc-spawned bd keeps `BEADS_HTTP_TOKEN_COMMAND`.** gc strips every
+  inherited variable whose name contains `TOKEN` before it runs bd, and
+  passed back only the Dolt credential keys, so `gc bd`, hooks, pool scale
+  checks, sling, order exec and cross-store claims reached an HTTP beads
+  store with no credential. The HTTP credential command (a helper reference,
+  not a secret) now passes through like `BEADS_DOLT_CREDENTIAL_COMMAND`, and
+  exec orders and their condition checks get the controller's value unless
+  `[order.env]` sets their own. The raw `BEADS_HTTP_TOKEN` stays filtered.
+
 - **The supervisor retries a parked city as soon as its bd binary changes.**
   A city whose init failed waited out its backoff even after the operator
   replaced bd, and a structural failure (a bd schema gate) parked it for an

@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/execenv"
+	"github.com/gastownhall/gascity/internal/orders"
 )
 
 // hostedEnvEntriesToMap collapses KEY=VALUE entries into a map for assertions
@@ -288,7 +290,7 @@ func TestProjectBeadsHTTPTokenCommandExecEnv(t *testing.T) {
 			t.Fatalf("condition env lost BEADS_HTTP_TOKEN_COMMAND: %q", merged["BEADS_HTTP_TOKEN_COMMAND"])
 		}
 	})
-	t.Run("order env value wins", func(t *testing.T) {
+	t.Run("map value is kept", func(t *testing.T) {
 		t.Setenv("BEADS_HTTP_TOKEN_COMMAND", ambient)
 		env := map[string]string{"BEADS_HTTP_TOKEN_COMMAND": "other.example.test=x"}
 		projectBeadsHTTPTokenCommandExecEnv(env)
@@ -304,4 +306,39 @@ func TestProjectBeadsHTTPTokenCommandExecEnv(t *testing.T) {
 			t.Fatalf("want unset, got %q", v)
 		}
 	})
+}
+
+// TestOrderExecEnvProjectsHTTPTokenCommand pins the projection inside
+// orderExecEnvWithError: an exec order's env carries the ambient HTTP
+// credential command, it survives the merge over an inherited environ, and an
+// explicit [order.env] value replaces it because the [order.env] entries apply
+// after the projection.
+func TestOrderExecEnvProjectsHTTPTokenCommand(t *testing.T) {
+	t.Setenv("GC_BEADS", "bd")
+	t.Setenv("GC_DOLT", "skip")
+	t.Setenv(beadsHTTPTokenCommandEnv, "store.example.test=gc-token-helper")
+	t.Setenv("BEADS_ACTOR", "")
+	_ = os.Unsetenv("BEADS_ACTOR")
+	cityDir := t.TempDir()
+	target := execStoreTarget{ScopeRoot: cityDir, ScopeKind: "city", Prefix: "pc"}
+	a := orders.Order{Name: "check", Trigger: "cooldown", Interval: "1m", Exec: "true"}
+	env, err := orderExecEnvWithError(cityDir, nil, target, a, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := beadsHTTPTokenCommandEnv + "=store.example.test=gc-token-helper"
+	if !slices.Contains(env, want) {
+		t.Fatalf("order exec env lacks %q: %v", want, env)
+	}
+	if merged := mergeOrderExecEnv([]string{beadsHTTPTokenCommandEnv + "=ambient"}, env); !slices.Contains(merged, want) {
+		t.Fatalf("merged env lacks %q: %v", want, merged)
+	}
+	a.Env = map[string]string{beadsHTTPTokenCommandEnv: "store.example.test=order-helper"}
+	env, err = orderExecEnvWithError(cityDir, nil, target, a, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(env, beadsHTTPTokenCommandEnv+"=store.example.test=order-helper") {
+		t.Fatalf("[order.env] value did not win: %v", env)
+	}
 }

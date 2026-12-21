@@ -2730,8 +2730,10 @@ const beadsHTTPTokenCommandEnv = "BEADS_HTTP_TOKEN_COMMAND"
 // it back from preserveHostedBeadsCredentialEnv, but condition checks merge the
 // map over a filtered environment and never pass through that step, so a check
 // that runs `gc bd` or bd against an HTTP store would otherwise run
-// unauthenticated. A value already in the map (an explicit [order.env] entry)
-// wins, and an empty ambient value is not projected.
+// unauthenticated. A value already in the map is kept, and an empty ambient
+// value is not projected. An explicit [order.env] entry also wins, but not by
+// being in the map here: orderExecEnvWithError applies the [order.env] entries
+// after this projection, so they overwrite whatever it set.
 func projectBeadsHTTPTokenCommandExecEnv(env map[string]string) {
 	if env == nil || strings.TrimSpace(env[beadsHTTPTokenCommandEnv]) != "" {
 		return
