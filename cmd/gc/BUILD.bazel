@@ -892,6 +892,7 @@ go_library(
         "//internal/beads/exec",
         "//internal/beads/ledgerfeed",
         "//internal/beads/proxyendpoint",
+        "//internal/beadstall",
         "//internal/bootstrap",
         "//internal/buildimage",
         "//internal/builtinpacks",

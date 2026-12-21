@@ -12,6 +12,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/beadstall"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -520,6 +521,19 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 			registerCityStoreCheck(newRunTargetRoutedToBackfillCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newRouteRecoveryQuarantineCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newCrossStoreGatesCheck(cfg, cityPath, storeFactory))
+			// An invalid [stalled_beads] section is fatal for the alarm: report it
+			// rather than judge beads by defaults the operator did not choose.
+			if limits, err := beadstall.ResolveThresholds(cfg.StalledBeads); err != nil {
+				register(doctor.ErrorCheck("stalled-beads", fmt.Sprintf("stalled in_progress beads unknown: %v", err)))
+			} else {
+				registerCityStoreCheck(doctor.NewStalledBeadsCheck(func() (doctor.StalledBeadLister, error) {
+					store, err := storeFactory(cityPath)
+					if err != nil {
+						return nil, err
+					}
+					return store.List, nil
+				}, limits))
+			}
 			registerCityStoreCheck(newStorageRigsCheck(cfg, cityPath))
 			registerCityStoreCheck(newStorageSplitCheck(cfg, cityPath))
 			registerCityStoreCheck(newDanglingBlockingEdgesCheck(cfg, cityPath, storeFactory))

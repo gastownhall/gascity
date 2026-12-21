@@ -86,6 +86,7 @@ census-owner-liveness
 run-target-routed-to-backfill
 route-recovery-quarantine
 cross-store-gates
+stalled-beads
 storage-rigs
 storage-split
 dangling-blocking-edges
