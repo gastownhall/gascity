@@ -2062,3 +2062,61 @@ func TestSyncFailsWhenOutcomeDeclarationCannotBeWritten(t *testing.T) {
 		t.Fatalf("last output line = %q, want %q\nout:\n%s", got, wantLast, out)
 	}
 }
+
+// TestSyncGCPurgeFindsBdSpelledRoute pins that the --gc purge phase finds a
+// database's .beads directory through a routes.jsonl entry in bd's spelling
+// ("app-", as gc writes it) as well as through a legacy bare entry ("app").
+func TestSyncGCPurgeFindsBdSpelledRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		route string
+	}{
+		{"bd spelling", `{"prefix":"app-","path":"."}`},
+		{"legacy bare", `{"prefix":"app","path":"."}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(cityPath, "data", "app", ".dolt"), 0o755); err != nil {
+				t.Fatalf("mkdir db: %v", err)
+			}
+			cityBeads := filepath.Join(cityPath, ".beads")
+			if err := os.MkdirAll(cityBeads, 0o755); err != nil {
+				t.Fatalf("mkdir city .beads: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cityBeads, "routes.jsonl"), []byte(tc.route+"\n"), 0o644); err != nil {
+				t.Fatalf("write routes.jsonl: %v", err)
+			}
+
+			binDir := t.TempDir()
+			writeSyncFakeDolt(t, binDir)
+			// A gc that fails keeps routes_files on its filesystem fallback, so
+			// a gc on the host PATH cannot add routes files to the lookup.
+			if err := os.WriteFile(filepath.Join(binDir, "gc"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+				t.Fatalf("write fake gc: %v", err)
+			}
+			bdLog := filepath.Join(binDir, "bd.log")
+			bdBody := `#!/bin/sh
+printf 'BEADS_DIR=%s %s\n' "$BEADS_DIR" "$*" >> "` + bdLog + `"
+echo "purged 1"
+`
+			if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte(bdBody), 0o755); err != nil {
+				t.Fatalf("write fake bd: %v", err)
+			}
+
+			out, err := runSync(t, binDir, cityPath, nil, "--gc", "--db", "app")
+			if err != nil {
+				t.Fatalf("gc dolt sync --gc failed: %v\n%s", err, out)
+			}
+			data, err := os.ReadFile(bdLog)
+			if err != nil {
+				t.Fatalf("bd was never called (read log: %v)\noutput:\n%s", err, out)
+			}
+			if want := "BEADS_DIR=" + cityBeads + " purge"; !strings.Contains(string(data), want) {
+				t.Fatalf("bd log = %q, want a line starting %q\noutput:\n%s", data, want, out)
+			}
+			if !strings.Contains(out, "Purged 1 ephemeral bead(s) from app") {
+				t.Fatalf("output missing purge report:\n%s", out)
+			}
+		})
+	}
+}
