@@ -144,6 +144,8 @@ go_test(
         "checks_semantic_test.go",
         "checks_service_secrets_test.go",
         "checks_ssh_keepalive_test.go",
+        "checks_stalled_beads_red_stubs_test.go",
+        "checks_stalled_beads_red_test.go",
         "checks_supervisor_binary_test.go",
         "checks_supervisor_http_test.go",
         "checks_supervisor_unit_ownership_test.go",
