@@ -2713,6 +2713,32 @@ var hostedBeadsCredentialPassthroughKeys = []string{
 	"EIA_SCOPES",
 	"STS_MACHINE_URL",
 	"STS_TOKEN_URL",
+	// bd's HTTP backend credential command (host=command). Like
+	// BEADS_DOLT_CREDENTIAL_COMMAND it names a helper, not a secret value, but
+	// "TOKEN" marks it sensitive; without it every gc-spawned bd that targets an
+	// HTTP beads store runs unauthenticated. The raw BEADS_HTTP_TOKEN stays
+	// filtered: it is a secret value, not a reference.
+	beadsHTTPTokenCommandEnv,
+}
+
+// beadsHTTPTokenCommandEnv names the helper bd runs to mint a bearer token for
+// an HTTP beads store ("host=command", one host per value).
+const beadsHTTPTokenCommandEnv = "BEADS_HTTP_TOKEN_COMMAND"
+
+// projectBeadsHTTPTokenCommandExecEnv copies the controller's ambient
+// BEADS_HTTP_TOKEN_COMMAND into an exec-order env map. Order exec commands get
+// it back from preserveHostedBeadsCredentialEnv, but condition checks merge the
+// map over a filtered environment and never pass through that step, so a check
+// that runs `gc bd` or bd against an HTTP store would otherwise run
+// unauthenticated. A value already in the map (an explicit [order.env] entry)
+// wins, and an empty ambient value is not projected.
+func projectBeadsHTTPTokenCommandExecEnv(env map[string]string) {
+	if env == nil || strings.TrimSpace(env[beadsHTTPTokenCommandEnv]) != "" {
+		return
+	}
+	if ambient := strings.TrimSpace(os.Getenv(beadsHTTPTokenCommandEnv)); ambient != "" {
+		env[beadsHTTPTokenCommandEnv] = ambient
+	}
 }
 
 // githubTokenExecEnvKeys are the GitHub CLI auth env vars an exec order needs
