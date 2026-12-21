@@ -299,3 +299,49 @@ func TestActiveWorkLookupKeepsAPartialSetAndDoesNotBackOff(t *testing.T) {
 		t.Fatalf("reads over 2 responses = %d, want 2: a partial result does not back the store off", got)
 	}
 }
+
+// TestActiveWorkLookupBackedOffStoreDoesNotWaitOnItsDirtyCache: a backed-off
+// store's dirty cache is not refreshed, so the response spends none of the
+// budget waiting on the store the backoff is sparing, and the failure names
+// the backoff.
+func TestActiveWorkLookupBackedOffStoreDoesNotWaitOnItsDirtyCache(t *testing.T) {
+	pinStatusStoreReadTimeout(t, time.Second)
+	cache, backing, _ := newDirtyActiveWorkCache(t, "worker")
+	backing.delay = 750 * time.Millisecond
+	fs := newFakeState(t)
+	fs.stores = map[string]beads.Store{"myrig": cache}
+	srv := New(fs)
+	synctest.Test(t, func(t *testing.T) {
+		srv.activeWorkBackoff.failed("myrig")
+		lookup := srv.newActiveWorkLookup(context.Background())
+		start := time.Now()
+		if got := srv.findActiveBeadForAssignees(lookup, "myrig", "worker"); got != "" {
+			t.Fatalf("row = %q, want none while the store is backed off", got)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Errorf("backed-off store took %s, want no wait on its cache's refresh", elapsed)
+		}
+		if errs := lookup.failures(); len(errs) != 1 || !strings.Contains(errs[0], "next read in") {
+			t.Fatalf("failures = %q, want the backoff named", errs)
+		}
+	})
+}
+
+// TestFormatSpent: the budget earlier reads spent renders to the millisecond,
+// and a spend under a millisecond reads "under 1ms", not "0s".
+func TestFormatSpent(t *testing.T) {
+	for _, c := range []struct {
+		in   time.Duration
+		want string
+	}{
+		{0, "under 1ms"},
+		{999 * time.Microsecond, "under 1ms"},
+		{time.Millisecond, "1ms"},
+		{1499 * time.Microsecond, "1ms"},
+		{1500 * time.Millisecond, "1.5s"},
+	} {
+		if got := formatSpent(c.in); got != c.want {
+			t.Errorf("formatSpent(%s) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
