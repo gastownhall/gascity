@@ -563,7 +563,23 @@ func (c *danglingBlockingEdgesCheck) Fix(*doctor.CheckContext) error {
 // it counts as absent there: beads.GetMany takes an id an exact batch read left
 // unresolved as absent, where the batch contract (beads.ExactBatchGetter)
 // leaves that id for Get to settle, and an edge is not removed on less.
+//
+// An id that can name no bd-minted bead (beads.NamesNoBead: a typed literal
+// such as "discovered-from:<id>") is re-read with a live Get alone in each
+// store, and an error there counts as absent: a remote store may refuse such
+// an id outright rather than answer not-found, which would leave the very
+// edge this check repairs unrepairable. A store that does return it keeps the
+// edge, since bd does not enforce the id convention NamesNoBead relies on (an
+// explicit or imported id may hold a ':').
 func (c *danglingBlockingEdgesCheck) stillAbsent(id string) (bool, error) {
+	if beads.NamesNoBead(id) {
+		for _, sc := range c.scopes {
+			if _, err := beads.HandlesFor(sc.store).Live.Get(id); err == nil {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
 	for _, sc := range c.scopes {
 		found, err := beads.GetMany(sc.store, []string{id})
 		if err != nil {
