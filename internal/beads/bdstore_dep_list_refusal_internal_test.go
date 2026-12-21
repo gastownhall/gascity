@@ -12,9 +12,12 @@ import (
 const (
 	depListSkipWarnings = "Warning: resolving tst-gone: no issue found matching \"tst-gone\" (skipped)\n" +
 		"Warning: resolving tst-old: no issue found matching \"tst-old\" (skipped)\n"
-	depListRefused401 = `{"error":"resolving tst-b: bd serve at https://store.example.test answered 401 INVALID_TOKEN: token expired","schema_version":1}`
-	depListRefused429 = `{"error":"resolving tst-b: bd serve at https://store.example.test answered 429 RATE_LIMITED: slow down","schema_version":1}`
-	depListRefused503 = `{"error":"resolving tst-b: bd serve at https://store.example.test answered 503 DB_UNAVAILABLE: try again","schema_version":1}`
+	depListRefused401   = `{"error":"resolving tst-b: bd serve at https://store.example.test answered 401 INVALID_TOKEN: token expired","schema_version":1}`
+	depListRefused429   = `{"error":"resolving tst-b: bd serve at https://store.example.test answered 429 RATE_LIMITED: slow down","schema_version":1}`
+	depListRefused503   = `{"error":"resolving tst-b: bd serve at https://store.example.test answered 503 DB_UNAVAILABLE: try again","schema_version":1}`
+	depListUnreachable  = `{"error":"resolving tst-b: cannot reach bd serve at https://store.example.test: dial tcp: lookup store.example.test: no such host","schema_version":1}`
+	depListHelperFailed = `{"error":"resolving tst-b: authorizing the request to bd serve at https://store.example.test: credential command failed: exit status 1","schema_version":1}`
+	depListMalformed    = `{"error":"resolving tst-b: bd serve at https://store.example.test answered 400 BAD_REQUEST: malformed id","schema_version":1}`
 )
 
 // refusingDepListRunner answers every `bd dep list` the way the bd exec runner
@@ -68,7 +71,10 @@ func TestBdStoreDepListBatchFailureIsNeverAnEmptyAnswer(t *testing.T) {
 	}{
 		{"401", depListRefused401, true},
 		{"429", depListRefused429, true},
-		{"503", depListRefused503, false},
+		{"503", depListRefused503, true},
+		{"unreachable", depListUnreachable, true},
+		{"credential command", depListHelperFailed, true},
+		{"400", depListMalformed, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -130,9 +136,29 @@ func TestIsBdRequestRefusal(t *testing.T) {
 		"exit status 1: list: bd serve at https://x.test answered 429 RATE_LIMITED: slow":     true,
 		"exit status 1: 429 Too Many Requests":                                                true,
 		"exit status 1: list: RATE_LIMITED: subject over its request rate":                    true,
-		"exit status 1: list: bd serve at https://x.test answered 503 DB_UNAVAILABLE":         false,
+		"exit status 1: list: bd serve at https://x.test answered 503 DB_UNAVAILABLE":         true,
+		"exit status 1: list: bd serve at https://x.test answered 400 BAD_REQUEST":            false,
+		"exit status 1: list: bd serve at https://x.test answered 404 NOT_FOUND":              false,
 		"exit status 1: no issue found matching \"tst-1\"":                                    false,
+		"exit status 1: tst-5000 not found":                                                   false,
 		"exit status 1: dial tcp 127.0.0.1:1: connection refused":                             false,
+	}
+	// The rest of bd's batch stop set: any 5xx, a store that could not be
+	// reached, a credential command that failed, and a cancelled or expired
+	// command, under either server label bd's wire client uses.
+	for _, msg := range []string{
+		"list: bd serve at https://x.test answered 500",
+		"list: BDP service at https://x.test answered 502 BAD_GATEWAY",
+		"list: cannot reach bd serve at https://x.test: connection refused",
+		"list: cannot reach BDP service at https://x.test: i/o timeout",
+		"list: authorizing the request to bd serve at https://x.test: helper exited",
+		"list: refreshing the credential for bd serve at https://x.test: helper exited",
+		"list: refreshing the credential for the BDP service at https://x.test: helper exited",
+		"opening store: credential command failed: exit status 127",
+		"resolving: context canceled",
+		"resolving: context deadline exceeded",
+	} {
+		cases["exit status 1: "+msg] = true
 	}
 	for msg, want := range cases {
 		if got := isBdRequestRefusal(errors.New(msg)); got != want {
