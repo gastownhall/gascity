@@ -2817,6 +2817,59 @@ func TestBdStoreReadyExcludesDependentWhenBlockerClosedAsWorkOutcomeBlocked(t *t
 	}
 }
 
+// TestBdStoreReadyNeverLooksUpABlockerThatNamesNoBead: a ready row whose
+// blocks edges include a typed dependency literal ("discovered-from:<id>",
+// written by bd before v1.4) next to a real blocker. The work-outcome lookup
+// reads the real blocker only. A store that refuses an id holding a ':' (as a
+// remote transport does) would otherwise fail the lookup, and with it every
+// Ready, on every read, since the edge never goes away by itself.
+func TestBdStoreReadyNeverLooksUpABlockerThatNamesNoBead(t *testing.T) {
+	var looked []string
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		call := name + " " + strings.Join(args, " ")
+		looked = append(looked, call)
+		if len(args) > 0 && args[0] != "ready" && strings.Contains(call, ":") {
+			return nil, errors.New("404 ROUTE_NOT_FOUND")
+		}
+		switch {
+		case len(args) > 0 && args[0] == "ready":
+			return []byte(`[
+				{"id":"bd-dependent","title":"dependent","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z",
+				 "dependency_count":2,
+				 "dependencies":[
+					{"issue_id":"bd-dependent","depends_on_id":"bd-blocker","type":"blocks"},
+					{"issue_id":"bd-dependent","depends_on_id":"discovered-from:bd-origin","type":"blocks"}]}
+			]`), nil
+		case len(args) > 0 && args[0] == "show":
+			return []byte(`[{"id":"bd-blocker","title":"blocker","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z"}]`), nil
+		case len(args) > 0 && args[0] == "query":
+			return []byte(`[]`), nil
+		}
+		return nil, fmt.Errorf("unexpected command: %s", call)
+	}
+	s := beads.NewBdStore("/city", runner)
+	got, err := s.Ready()
+	if err != nil {
+		t.Fatalf("Ready() = %v; a blocker that names no bead must not fail the lookup", err)
+	}
+	if len(got) != 1 || got[0].ID != "bd-dependent" {
+		t.Fatalf("Ready() = %+v, want [bd-dependent]", got)
+	}
+	sawBlocker := false
+	for _, call := range looked {
+		if strings.HasPrefix(call, "bd ready") {
+			continue
+		}
+		if strings.Contains(call, "discovered-from") {
+			t.Errorf("Ready() looked up %q: a typed literal names no bead and is never read", call)
+		}
+		sawBlocker = sawBlocker || strings.Contains(call, "bd-blocker")
+	}
+	if !sawBlocker {
+		t.Errorf("Ready() ran %q, never reading the real blocker bd-blocker", looked)
+	}
+}
+
 // TestBdStoreReadyKeepsDependentWhenBlockerClosedWithNoWorkOutcome is the
 // paired negative: the same shape, but the blocker closed carrying no
 // gc.work_outcome at all (the legacy/pre-ADR-0009 case). That must still

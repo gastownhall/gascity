@@ -199,3 +199,88 @@ func TestGetManyOverACachedNativeLegIsKeyed(t *testing.T) {
 		t.Errorf("GetMany = %+v, want %s open and %s closed, gc-absent absent", found, open.ID, closed.ID)
 	}
 }
+
+// TestNamesNoBead: a minted bd id never holds a ':' or whitespace (Unicode
+// spaces included), so a target with one (a typed dependency literal stored
+// as a blocks target, a capability ref) names no bead; a plain, child,
+// hyphenated, uppercase or underscored-prefix id does.
+func TestNamesNoBead(t *testing.T) {
+	for id, want := range map[string]bool{
+		"":                        true,
+		"  ":                      true,
+		"discovered-from:gc-2":    true,
+		"related:gc-2":            true,
+		"external:rig:capability": true,
+		"gc 2":                    true,
+		"gc\v2":                   true,
+		"gc\u00a02":               true, // a Unicode space TrimSpace would trim
+		"Ops_X-a1b2":              false,
+		"gc-2\n":                  false, // trimmed, as ExternalBlockerTarget trims
+		"gc-2":                    false,
+		"gc-2.1":                  false,
+		"my-rig-a1b2c3":           false,
+		"discovered-from-gc-2":    false,
+	} {
+		if got := beads.NamesNoBead(id); got != want {
+			t.Errorf("NamesNoBead(%q) = %v, want %v", id, got, want)
+		}
+	}
+}
+
+// colonRefusingBdRunner is showOnlyBdRunner over a transport that refuses an
+// id holding a ':' outright, failing the whole `bd show` it rides in, with an
+// error that is not a bead-level not-found — the way a remote store answers a
+// ':' in a URL path.
+type colonRefusingBdRunner struct{ showOnlyBdRunner }
+
+func (r *colonRefusingBdRunner) run(dir, name string, args ...string) ([]byte, error) {
+	for _, a := range args {
+		if strings.Contains(a, ":") {
+			r.mu.Lock()
+			r.calls = append(r.calls, name+" "+strings.Join(args, " "))
+			r.mu.Unlock()
+			return nil, errors.New("404 ROUTE_NOT_FOUND")
+		}
+	}
+	return r.showOnlyBdRunner.run(dir, name, args...)
+}
+
+// TestGetManyNeverReadsATargetThatNamesNoBead: a typed literal stored as a
+// blocks target ("discovered-from:<id>") is absent from every store by
+// construction. It must not ride in the batch read of real ids: a store that
+// refuses it would fail the whole read, and with it every gate pass that
+// reads the batch, forever. It reads as absent, with no command when it is
+// the only id.
+func TestGetManyNeverReadsATargetThatNamesNoBead(t *testing.T) {
+	runner := &colonRefusingBdRunner{showOnlyBdRunner{rows: map[string]string{
+		"gc-1": `{"id":"gc-1","title":"one","status":"open","issue_type":"task"}`,
+		"gc-2": `{"id":"gc-2","title":"two","status":"closed","issue_type":"task"}`,
+	}}}
+	bd := beads.NewBdStore("/city", runner.run)
+	for _, leg := range []struct {
+		name  string
+		store beads.Store
+	}{
+		{"bare", bd},
+		{"cached", beads.NewCachingStoreForTest(bd, nil)},
+	} {
+		runner.took()
+		found, err := beads.GetMany(leg.store, []string{"gc-1", "discovered-from:gc-2", "related:gc-1"})
+		if err != nil {
+			t.Fatalf("%s: GetMany: %v", leg.name, err)
+		}
+		if len(found) != 1 || found["gc-1"].Status != "open" {
+			t.Errorf("%s: GetMany = %+v, want only gc-1: a typed literal names no bead, not the bead after its colon", leg.name, found)
+		}
+		if got, want := runner.took(), []string{"bd show --json gc-1"}; !slices.Equal(got, want) {
+			t.Errorf("%s: GetMany ran %q, want only %q", leg.name, got, want)
+		}
+		found, err = beads.GetMany(leg.store, []string{"discovered-from:gc-2"})
+		if err != nil || len(found) != 0 {
+			t.Errorf("%s: GetMany(literal only) = %+v, %v; want empty and no error", leg.name, found, err)
+		}
+		if got := runner.took(); len(got) != 0 {
+			t.Errorf("%s: GetMany(literal only) ran %q, want no command", leg.name, got)
+		}
+	}
+}

@@ -1511,6 +1511,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gc no longer sends a blocking edge target that can name no bead to a
+  store.** A blocks edge whose target is a typed dependency literal
+  (`discovered-from:<id>`, `related:<id>`), which bd before v1.4 stored as a
+  target id, is now treated as absent without a read by every batched
+  by-id read (the split-city cross-store gate, the ready-work and dispatch
+  cross-store blocker checks, rig import, storage reverse and snapshot
+  restore), by bd Ready's work-outcome filter, and by the
+  `dangling-blocking-edges` doctor check's scan. A store
+  that refuses such an id no longer fails the whole read on every pass, and
+  `gc doctor --fix` can remove the edge there; the fix still re-reads the id
+  in each store first and keeps the edge if one holds it.
+
 - **The supervisor retries a parked city as soon as its bd binary changes.**
   A city whose init failed waited out its backoff even after the operator
   replaced bd, and a structural failure (a bd schema gate) parked it for an

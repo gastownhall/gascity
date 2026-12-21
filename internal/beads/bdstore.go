@@ -3808,10 +3808,15 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	for _, c := range candidates {
 		depsByID[c.ID] = c.Dependencies
 	}
+	// A target that can name no bead (NamesNoBead: an "external:" ref, or a
+	// typed literal such as "discovered-from:<id>" stored as a blocks target)
+	// is never closed blocked, so it is not looked up: sent to bd show it
+	// would at best read as absent and at worst fail the whole lookup, and
+	// with it every Ready, on each read.
 	blockerIDSet := make(map[string]bool)
 	for _, deps := range depsByID {
 		for _, d := range deps {
-			if IsReadyBlockingDependencyType(d.Type) {
+			if IsReadyBlockingDependencyType(d.Type) && !NamesNoBead(d.DependsOnID) {
 				blockerIDSet[d.DependsOnID] = true
 			}
 		}
