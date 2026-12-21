@@ -13,8 +13,8 @@
 # updated_at each bead had when a sweep last found it in the pool, so a bead
 # that waits there counts once, not once per sweep. Closed beads are pruned
 # from both; a suspended rig's beads keep their counts, unread, until the
-# rig resumes. A third file remembers the threshold the last sweep evaluated
-# against and when each tracked bead's current storm began.
+# rig resumes. A third file remembers the threshold each tracked bead was last
+# evaluated against and when its current storm began.
 #
 # Runs as an exec order (no LLM, no agent, no wisp).
 set -euo pipefail
@@ -97,22 +97,22 @@ SEEN='{}'
 if [ -f "$SEEN_FILE" ]; then
     SEEN=$(cat "$SEEN_FILE")
 fi
-# The threshold the last sweep evaluated against, and when each tracked bead's
-# current storm began. A threshold change is its own edge: the count moves by
-# one per sweep, so a bead already past the new value can never -eq it. With
-# nothing remembered (the first sweep, or the first after an upgrade) there is
-# no change to detect.
+# The threshold each tracked bead was last evaluated against, and when each
+# one's current storm began. A threshold change is its own edge, per bead: the
+# count moves by one per sweep, so a bead already past the new value can never
+# -eq it, and a bead claimed when the value changes is only seen again later.
+# The sweep-wide threshold the last sweep ran at stands in for a bead with no
+# value of its own (a state file from before the per-bead map); with nothing
+# remembered (the first sweep, or the first after an upgrade) there is no
+# change to detect.
 STATE='{}'
 if [ -f "$STATE_FILE" ]; then
     STATE=$(cat "$STATE_FILE")
 fi
 LAST_THRESHOLD=$(jq -r '.threshold // empty' <<<"$STATE")
 STARTS=$(jq -c '.starts // {}' <<<"$STATE")
+EVALUATED=$(jq -c '.evaluated // {}' <<<"$STATE")
 NOW=$(date +%s)
-THRESHOLD_CHANGED=0
-if [ -n "$LAST_THRESHOLD" ] && [ "$LAST_THRESHOLD" != "$THRESHOLD" ]; then
-    THRESHOLD_CHANGED=1
-fi
 
 # Step 3: Count the beads that came back to the pool with rejection metadata
 # (returned for rework, or recovered by a work-health patrol) since the last
@@ -134,13 +134,20 @@ STORMS=0
 RESET=$(jq -c '[.[] | select((.metadata.rejection_reason // "") != "" or (.metadata.recovered // "") != "") | {key: .id, value: (.updated_at // "")}] | from_entries' <<<"$OPEN_BEADS")
 RESET_IDS=$(printf '%s\n%s\n' "$SEEN" "$RESET" | jq -r -n 'input as $seen | input | to_entries[] | select($seen[.key] != .value) | .key')
 SEEN_NEXT=$(printf '%s\n%s\n' "$SEEN" "$RESET" | jq -c -n 'input as $seen | input as $reset | $seen + $reset')
-# A changed threshold reaches every bead in the pool with recovery metadata,
-# not only the ones that came back this sweep: a bead that waits there is not
-# counted again, but it is still a storm the change has to reach.
-CANDIDATE_IDS="$RESET_IDS"
-if [ "$THRESHOLD_CHANGED" -eq 1 ]; then
-    CANDIDATE_IDS=$(printf '%s\n%s\n' "$RESET_IDS" "$(jq -r 'keys[]' <<<"$RESET")" | awk 'NF && !seen[$0]++')
-fi
+# A changed threshold reaches each bead in the pool with recovery metadata
+# whose stored threshold differs from this one, not only the ones that came
+# back this sweep: a bead that waits there is not counted again, but it is
+# still a storm the change has to reach. A bead out of the pool keeps its
+# stored threshold (Step 5), so the change waits for the first sweep that sees
+# it back.
+CHANGED_IDS=$(printf '%s\n%s\n' "$EVALUATED" "$RESET" | jq -r -n --arg last "$LAST_THRESHOLD" --arg t "$THRESHOLD" '
+    input as $evaluated | input | keys[] as $id
+    | (($evaluated[$id] // null) | if . == null then $last else tostring end) as $prev
+    | select($prev != "" and $prev != $t)
+    | $id')
+CANDIDATE_IDS=$(printf '%s\n%s\n' "$RESET_IDS" "$CHANGED_IDS" | awk 'NF && !seen[$0]++')
+# The beads whose alert could not be delivered: their stored threshold stays.
+FAILED_IDS='[]'
 while IFS= read -r bead_id; do
     [ -z "$bead_id" ] && continue
 
@@ -169,8 +176,12 @@ while IFS= read -r bead_id; do
     # count once the bead closes. --dedup guards the repeat-crossing case
     # (ledger reset while the previous mail is still live in the inbox).
     # A changed threshold the count has already reached alerts once as well.
+    CHANGED=0
+    if grep -qxF -- "$bead_id" <<<"$CHANGED_IDS"; then
+        CHANGED=1
+    fi
     if { [ "$COUNTED" -eq 1 ] && [ "$NEW" -eq "$THRESHOLD" ]; } \
-        || { [ "$THRESHOLD_CHANGED" -eq 1 ] && [ "$NEW" -gt 0 ] && [ "$NEW" -ge "$THRESHOLD" ]; }; then
+        || { [ "$CHANGED" -eq 1 ] && [ "$NEW" -gt 0 ] && [ "$NEW" -ge "$THRESHOLD" ]; }; then
         TITLE_JSON=$(gc bd show "$bead_id" --json 2>/dev/null || true)
         TITLE=$(echo "$TITLE_JSON" | jq -r 'if type == "array" then (.[0].title // "unknown") else "unknown" end' 2>/dev/null || echo "unknown")
         if ! gc mail send "$ESCALATION_TARGET" \
@@ -198,7 +209,8 @@ Recommended actions:
             # timestamp too: a bead still waiting in the pool counts only when
             # no timestamp matches, and the retry has to count it again.
             # A bead that did not come back has no count to roll back; the
-            # threshold left remembered (Step 5) keeps its change pending.
+            # threshold left stored for it (Step 5) keeps its change pending.
+            FAILED_IDS=$(jq -c --arg id "$bead_id" '. + [$id]' <<<"$FAILED_IDS")
             if [ "$COUNTED" -eq 1 ]; then
                 COUNTS=$(echo "$COUNTS" | jq --arg id "$bead_id" --argjson n "$PREV" '.[$id] = $n')
                 SEEN_NEXT=$(jq -c --arg id "$bead_id" 'del(.[$id])' <<<"$SEEN_NEXT")
@@ -281,16 +293,23 @@ SEEN_NEXT=$(printf '%s\n%s\n%s\n%s\n' "$COUNTS" "$RESET" "$UNREAD_IDS" "$SEEN_NE
         | ($counts | has($id)) and (.value != "" or ($reset | has($id)) or any($unread[]; . == $id))))')
 save_json "$LEDGER" "$COUNTS"
 save_json "$SEEN_FILE" "$SEEN_NEXT"
-# An undeliverable alert keeps the old threshold remembered, so the change is
-# still pending next sweep; the retry carries the same dedup key. Storm starts
-# are kept only for beads the ledger still tracks.
-SAVE_THRESHOLD="$THRESHOLD"
-if [ "$FAILED" -gt 0 ] && [ -n "$LAST_THRESHOLD" ]; then
-    SAVE_THRESHOLD="$LAST_THRESHOLD"
-fi
-STATE_NEXT=$(printf '%s\n%s\n' "$COUNTS" "$STARTS" | jq -c -n --argjson t "$SAVE_THRESHOLD" '
-    input as $counts | input
-    | {threshold: $t, starts: with_entries(select(.key as $id | $counts | has($id)))}')
+# A bead's stored threshold advances to this sweep's when a sweep finds it in
+# the pool and its alert, if one was due, was delivered. A bead out of the pool
+# keeps the value it had (or, with none, the one the last sweep ran at), and so
+# does one whose alert failed, so the retry carries the same dedup key. Storm
+# starts and stored thresholds are kept only for beads the ledger still
+# tracks. A bead with no value anywhere reads as already evaluated at this
+# threshold.
+STATE_NEXT=$(printf '%s\n%s\n%s\n%s\n' "$COUNTS" "$STARTS" "$RESET" "$EVALUATED" | jq -c -n \
+    --argjson t "$THRESHOLD" --arg last "$LAST_THRESHOLD" --argjson failed "$FAILED_IDS" '
+    input as $counts | input as $starts | input as $reset | input as $evaluated
+    | {threshold: $t,
+       starts: ($starts | with_entries(select(.key as $id | $counts | has($id)))),
+       evaluated: ($counts | with_entries(.key as $id
+           | .value = (if ($reset | has($id)) and (($failed | index($id)) == null) then $t
+                       elif $evaluated[$id] != null then $evaluated[$id]
+                       elif $last != "" then ($last | tonumber)
+                       else $t end)))}')
 save_json "$STATE_FILE" "$STATE_NEXT"
 
 if [ "$STORMS" -gt 0 ]; then
