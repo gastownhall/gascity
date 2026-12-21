@@ -114,6 +114,9 @@ func ResolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]Provi
 		resolved.ACPOmittedArgs = nil
 		resolved.OptionsSchema = nil
 		resolved.EffectiveDefaults = nil
+		// The provider's program-status declaration describes the provider's
+		// program, not the operator's replacement command line.
+		resolved.ProgramStatus = ProgramStatusBinding{}
 	}
 
 	// Step 5: default prompt_mode.
@@ -325,6 +328,8 @@ func MergeProviderOverBuiltin(base, city ProviderSpec) ProviderSpec {
 	if city.UpstreamEnv.AuthToken != "" {
 		result.UpstreamEnv.AuthToken = city.UpstreamEnv.AuthToken
 	}
+	// Program-status binding merges per sub-field (mergeProgramStatusBinding).
+	result.ProgramStatus = mergeProgramStatusBinding(base.ProgramStatus, city.ProgramStatus)
 
 	if city.TitleModel != "" {
 		result.TitleModel = city.TitleModel
@@ -336,13 +341,19 @@ func MergeProviderOverBuiltin(base, city ProviderSpec) ProviderSpec {
 	// Slice fields: replace entirely when non-nil.
 	if city.Args != nil {
 		result.Args = city.Args
+		// A more specific args masks every inherited args_append (see
+		// acpOmittedArgs); the retained list must agree with Args.
+		result.ArgsAppend = nil
 	}
 	if city.ArgsAppend != nil {
-		result.ArgsAppend = append(append([]string(nil), base.ArgsAppend...), city.ArgsAppend...)
+		result.ArgsAppend = append(append([]string(nil), result.ArgsAppend...), city.ArgsAppend...)
 		result.Args = append(append([]string(nil), result.Args...), city.ArgsAppend...)
 	}
 	if city.ProcessNames != nil {
 		result.ProcessNames = city.ProcessNames
+	}
+	if city.NotReadyMarkers != nil {
+		result.NotReadyMarkers = cloneStrings(city.NotReadyMarkers)
 	}
 	pruneOptionDefaults := map[string]bool{}
 	if city.OptionsSchema != nil {
@@ -647,6 +658,7 @@ func specToResolved(name string, spec *ProviderSpec) *ResolvedProvider {
 		TitleModel:             spec.TitleModel,
 		ACPCommand:             spec.ACPCommand,
 		UpstreamEnv:            spec.UpstreamEnv,
+		ProgramStatus:          spec.ProgramStatus.clone(),
 	}
 	// Deep-copy OptionsSchema to avoid aliasing the spec's slice.
 	if len(spec.OptionsSchema) > 0 {
@@ -678,11 +690,19 @@ func specToResolved(name string, spec *ProviderSpec) *ResolvedProvider {
 		copy(rp.Args, spec.Args)
 	}
 
-	// Strip schema-managed flags from Args. This handles backward compatibility:
-	// if a city.toml still has schema-managed flags in args (e.g.,
-	// --dangerously-skip-permissions), they get removed because the option is
-	// covered by OptionsSchema. Inferred defaults preserve user intent.
-	if len(rp.OptionsSchema) > 0 && rp.Args != nil {
+	if spec.ArgsAppend != nil {
+		rp.ArgsAppend = make([]string, len(spec.ArgsAppend))
+		copy(rp.ArgsAppend, spec.ArgsAppend)
+	}
+
+	// Strip schema-managed flags from Args and ArgsAppend. This handles
+	// backward compatibility: if a city.toml still has schema-managed flags in
+	// args (e.g., --dangerously-skip-permissions), they get removed because
+	// the option is covered by OptionsSchema. Inferred defaults preserve user
+	// intent. Both slices share one inferred-defaults map, so a flag stripped
+	// from ArgsAppend lands in EffectiveDefaults once and never reappears in
+	// Args when mergeAgentOverrides re-folds ArgsAppend.
+	if len(rp.OptionsSchema) > 0 && (rp.Args != nil || rp.ArgsAppend != nil) {
 		allFlags := CollectAllSchemaFlags(rp.OptionsSchema)
 		inferredDefaults := make(map[string]string)
 		// Seed with existing OptionDefaults; same-layer Args override them
@@ -690,7 +710,12 @@ func specToResolved(name string, spec *ProviderSpec) *ResolvedProvider {
 		for k, v := range spec.OptionDefaults {
 			inferredDefaults[k] = v
 		}
-		rp.Args = stripArgsSlice(rp.Args, allFlags, rp.OptionsSchema, inferredDefaults)
+		if rp.Args != nil {
+			rp.Args = stripArgsSlice(rp.Args, allFlags, rp.OptionsSchema, inferredDefaults)
+		}
+		if rp.ArgsAppend != nil {
+			rp.ArgsAppend = stripArgsSlice(rp.ArgsAppend, allFlags, rp.OptionsSchema, inferredDefaults)
+		}
 		// Compute EffectiveDefaults using inferred defaults (which include
 		// both the spec's OptionDefaults and any values inferred from stripped Args).
 		rp.EffectiveDefaults = ComputeEffectiveDefaults(rp.OptionsSchema, inferredDefaults, nil)
@@ -701,6 +726,7 @@ func specToResolved(name string, spec *ProviderSpec) *ResolvedProvider {
 		rp.ProcessNames = make([]string, len(spec.ProcessNames))
 		copy(rp.ProcessNames, spec.ProcessNames)
 	}
+	rp.NotReadyMarkers = cloneStrings(spec.NotReadyMarkers)
 	if len(spec.Env) > 0 {
 		rp.Env = make(map[string]string, len(spec.Env))
 		for k, v := range spec.Env {
@@ -772,6 +798,11 @@ func mergeAgentOverrides(rp *ResolvedProvider, agent *Agent) {
 	agentDefaults := cloneStringMap(agent.OptionDefaults)
 	if len(agent.Args) > 0 {
 		rp.Args, agentDefaults = normalizeAgentArgs(rp.OptionsSchema, agent.Args, agentDefaults)
+		// Agent args replace the provider's Args, which already carry the
+		// provider's args_append; re-fold it so the replace does not drop it.
+		// rp.ArgsAppend holds only non-schema entries, so no flag duplicates
+		// what EffectiveDefaults already emits.
+		rp.Args = append(rp.Args, rp.ArgsAppend...)
 	}
 	if agent.PromptMode != "" {
 		rp.PromptMode = agent.PromptMode
@@ -878,6 +909,9 @@ func resolvedChainToSpec(r ResolvedProvider, leaf ProviderSpec) ProviderSpec {
 	if r.Args != nil {
 		out.Args = append([]string(nil), r.Args...)
 	}
+	// The leaf's raw ArgsAppend would drop what ancestors contributed and
+	// still carry schema-managed flags; the resolved chain has both right.
+	out.ArgsAppend = append([]string(nil), r.ArgsAppend...)
 	if r.PromptMode != "" {
 		out.PromptMode = r.PromptMode
 	}
@@ -892,6 +926,9 @@ func resolvedChainToSpec(r ResolvedProvider, leaf ProviderSpec) ProviderSpec {
 	}
 	if r.ProcessNames != nil {
 		out.ProcessNames = append([]string(nil), r.ProcessNames...)
+	}
+	if r.NotReadyMarkers != nil {
+		out.NotReadyMarkers = append([]string(nil), r.NotReadyMarkers...)
 	}
 	// Tri-state *bool: preserve from leaf if set; else fold from the
 	// resolved value only when some chain layer explicitly contributed it.
@@ -947,6 +984,21 @@ func resolvedChainToSpec(r ResolvedProvider, leaf ProviderSpec) ProviderSpec {
 			out.Env[k] = v
 		}
 	}
+	// upstream_env is the harness's serving-env contract, and it is merged
+	// through the chain by MergeProviderOverBuiltin. Folding the resolved
+	// chain back onto the leaf has to carry it, or a provider written as
+	// `base = "builtin:claude"` loses the binding its base declares: the
+	// upstream axis then hard-errors with "declares no upstream_env.api_key
+	// binding" for a harness that does declare one. Per field, leaf wins.
+	if out.UpstreamEnv.BaseURL == "" {
+		out.UpstreamEnv.BaseURL = r.UpstreamEnv.BaseURL
+	}
+	if out.UpstreamEnv.APIKey == "" {
+		out.UpstreamEnv.APIKey = r.UpstreamEnv.APIKey
+	}
+	if out.UpstreamEnv.AuthToken == "" {
+		out.UpstreamEnv.AuthToken = r.UpstreamEnv.AuthToken
+	}
 	if r.PermissionModes != nil {
 		out.PermissionModes = make(map[string]string, len(r.PermissionModes))
 		for k, v := range r.PermissionModes {
@@ -956,6 +1008,8 @@ func resolvedChainToSpec(r ResolvedProvider, leaf ProviderSpec) ProviderSpec {
 	if r.OptionsSchema != nil {
 		out.OptionsSchema = deepCopyProviderOptions(r.OptionsSchema)
 	}
+	// The chain walk already merged every layer's binding, the leaf's included.
+	out.ProgramStatus = r.ProgramStatus.clone()
 	// EffectiveDefaults on ResolvedProvider is the normalized merged defaults;
 	// replace OptionDefaults on the folded spec so same-layer schema-managed
 	// args cannot be shadowed again by the original stale leaf map.

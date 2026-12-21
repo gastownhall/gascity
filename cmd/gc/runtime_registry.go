@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -11,7 +12,6 @@ import (
 	sessionacp "github.com/gastownhall/gascity/internal/runtime/acp"
 	sessionexec "github.com/gastownhall/gascity/internal/runtime/exec"
 	sessionherdr "github.com/gastownhall/gascity/internal/runtime/herdr"
-	sessionk8s "github.com/gastownhall/gascity/internal/runtime/k8s"
 	"github.com/gastownhall/gascity/internal/runtime/registry"
 	sessionssh "github.com/gastownhall/gascity/internal/runtime/ssh"
 	sessionsubprocess "github.com/gastownhall/gascity/internal/runtime/subprocess"
@@ -40,6 +40,17 @@ func buildRuntimeRegistry() *registry.Registry {
 			panic("building runtime registry: " + err.Error())
 		}
 	}
+	// Host capabilities each runtime guarantees (runtime.HostCapabilities).
+	// They key skill/MCP materialization (canStage1Materialize,
+	// isStage2EligibleSession): a runtime passes those gates by declaring
+	// what it guarantees here, never by being named there.
+	hostFilesystem := registry.WithHostCapabilities(registry.StaticHostCapabilities(runtime.HostCapabilities{
+		SharesHostFilesystem: true,
+	}))
+	hostFilesystemAndPreStart := registry.WithHostCapabilities(registry.StaticHostCapabilities(runtime.HostCapabilities{
+		SharesHostFilesystem: true,
+		RunsHostPreStart:     true,
+	}))
 
 	must(r.Register("fake", func(_ string, _ config.SessionConfig, _, _ string) (runtime.Provider, error) {
 		return runtime.NewFake(), nil
@@ -47,6 +58,8 @@ func buildRuntimeRegistry() *registry.Registry {
 	must(r.Register("fail", func(_ string, _ config.SessionConfig, _, _ string) (runtime.Provider, error) {
 		return runtime.NewFailFake(), nil
 	}))
+	// subprocess children read the host filesystem, but the runtime stages
+	// CopyFiles and overlays without executing cfg.PreStart.
 	must(r.Register("subprocess", func(_ string, _ config.SessionConfig, _, cityPath string) (runtime.Provider, error) {
 		// Cut-over: the subprocess provider is served through the de-conflated
 		// seams (runtime.NewProviderFromSeams), validated by the full Provider
@@ -55,7 +68,7 @@ func buildRuntimeRegistry() *registry.Registry {
 			return sessionsubprocess.NewSeamBackedWithDir(providerStateDir("subprocess", cityPath)), nil
 		}
 		return sessionsubprocess.NewSeamBacked(), nil
-	}))
+	}, hostFilesystem))
 	must(r.Register("acp", func(_ string, sc config.SessionConfig, _, cityPath string) (runtime.Provider, error) {
 		cfg := acpProviderConfig(sc.ACP)
 		if cityPath != "" {
@@ -74,30 +87,37 @@ func buildRuntimeRegistry() *registry.Registry {
 	// resolves per city via runtimeRegistryForCity. A city without that pack
 	// that selects session = "cloudflare" falls through to the tmux fallback
 	// (RUNTIME-SEL-006) — the delivery-independence boundary (RUNTIME-PLAN-004).
-	must(r.Register("k8s", func(_ string, _ config.SessionConfig, _, _ string) (runtime.Provider, error) {
-		return sessionk8s.NewSeamBacked()
+	must(r.Register("k8s", func(_ string, sc config.SessionConfig, cityName, _ string) (runtime.Provider, error) {
+		return k8sProviderFromSession(sc.K8s, cityName)
 	}))
 	// herdr (https://herdr.dev): opt-in multiplexer backend. One shared herdr
 	// session-server per city; one workspace per rig/town, one tab per agent.
 	// tmux stays the default; select "herdr" per-agent/city to pilot it. See
-	// internal/runtime/herdr-provider-design.md.
+	// internal/runtime/herdr-provider-design.md. Agents run on the host, and
+	// runPreStart executes cfg.PreStart there before the agent is created.
 	must(r.Register("herdr", func(_ string, sc config.SessionConfig, cityName, cityPath string) (runtime.Provider, error) {
 		session := cityName
 		if session == "" {
 			session = "default"
 		}
 		return sessionherdr.New(session, providerStateDir("herdr", cityPath), cityPath, sc.SetupTimeoutDuration(), sc.SetupMaxTimeoutDuration()), nil
-	}))
+	}, hostFilesystemAndPreStart))
 	must(r.Register("hybrid", func(_ string, sc config.SessionConfig, cityName, cityPath string) (runtime.Provider, error) {
 		return newHybridProvider(sc, cityName, cityPath)
 	}))
-	must(r.RegisterPrefix("exec:", func(name string, _ config.SessionConfig, _, _ string) (runtime.Provider, error) {
+	must(r.RegisterPrefix("exec:", func(name string, sc config.SessionConfig, cityName, cityPath string) (runtime.Provider, error) {
 		script := strings.TrimPrefix(name, "exec:")
 		if isLegacyT3BridgeExecScript(script) {
 			return sessiont3bridge.NewSeamBacked(), nil
 		}
-		return sessionexec.NewSeamBacked(script), nil
-	}))
+		return sessionexec.NewSeamBackedForCity(script, cityName, cityPath, execSetupTimeouts(sc)), nil
+	}, registry.WithHostCapabilities(func(name, cityName, cityPath string) runtime.HostCapabilities {
+		script := strings.TrimPrefix(name, "exec:")
+		if isLegacyT3BridgeExecScript(script) {
+			return runtime.HostCapabilities{}
+		}
+		return execRuntimeHostCapabilities(script, cityName, cityPath)
+	})))
 	// "ssh:<[user@]host[:port]>" selects the SSH backend against a fixed
 	// endpoint (the anonymous form; the named, structured form with explicit
 	// key/known_hosts is a [runtimes.<name>] ssh declaration). Key + known_hosts
@@ -112,12 +132,40 @@ func buildRuntimeRegistry() *registry.Registry {
 	// tmux registers both as an exact name and as the fallback: the exact
 	// registration makes a pack-declared runtime named "tmux" a collision
 	// error instead of a silent shadow of the default provider.
+	// tmux runs cfg.PreStart on the host before creating the session
+	// (tmux/adapter.go runPreStart), and its panes read the host filesystem.
 	tmuxFactory := func(_ string, sc config.SessionConfig, cityName, cityPath string) (runtime.Provider, error) {
 		return sessiontmux.NewSeamBackedWithConfig(tmuxConfigFromSession(sc, cityName, cityPath)), nil
 	}
-	must(r.Register("tmux", tmuxFactory))
-	r.SetFallback(tmuxFactory)
+	must(r.Register("tmux", tmuxFactory, hostFilesystemAndPreStart))
+	r.SetFallback(tmuxFactory, hostFilesystemAndPreStart)
 	return r
+}
+
+// execSetupTimeouts hands an exec provider the [session] setup budget for
+// the host pre_start and session_setup it runs for a pack sharing the host
+// filesystem.
+func execSetupTimeouts(sc config.SessionConfig) sessionexec.Option {
+	return sessionexec.WithSetupTimeouts(sc.SetupTimeoutDuration(), sc.SetupMaxTimeoutDuration())
+}
+
+// execRuntimeHostCapabilities reports what an exec session runtime — an
+// exec:<script> selection or a pack's [runtimes.<name>] — guarantees about
+// the controller's host: its handshake, read through the admission probe
+// (execReadiness, remembered per version of the script and city) and mapped
+// by sessionexec.HostCapabilities, which reads it only through
+// ProtocolInfo.SharesHostFS, the predicate the exec provider acts on. So a
+// pack declaring locality=local with fs.host reports both capabilities (gc
+// stages and runs pre_start on the host for it), and every other pack — a
+// container on the host included, or one whose handshake cannot be read —
+// reports none. It is a variable so tests can stand in a runtime that
+// reports.
+var execRuntimeHostCapabilities = func(script, cityName, cityPath string) runtime.HostCapabilities {
+	h := execReadiness(script, cityName, cityPath)
+	if h.err != nil {
+		return runtime.HostCapabilities{}
+	}
+	return sessionexec.HostCapabilities(h.info)
 }
 
 // validatePackRuntimeRegistrations fails city config loading when a
@@ -150,9 +198,11 @@ func runtimeRegistryForCity(cfg *config.City) (*registry.Registry, error) {
 	sort.Strings(names)
 	for _, name := range names {
 		rt := cfg.Runtimes[name]
-		if err := r.Register(name, func(_ string, _ config.SessionConfig, _, _ string) (runtime.Provider, error) {
-			return sessionexec.NewSeamBacked(rt.Command), nil
-		}); err != nil {
+		if err := r.Register(name, func(_ string, sc config.SessionConfig, cityName, cityPath string) (runtime.Provider, error) {
+			return sessionexec.NewSeamBackedForCity(rt.Command, cityName, cityPath, execSetupTimeouts(sc)), nil
+		}, registry.WithHostCapabilities(func(_, cityName, cityPath string) runtime.HostCapabilities {
+			return execRuntimeHostCapabilities(rt.Command, cityName, cityPath)
+		})); err != nil {
 			return nil, fmt.Errorf("pack %q: %w", rt.PackName, err)
 		}
 	}
@@ -176,6 +226,69 @@ func packRuntimeDeclarationChanged(oldCfg, newCfg *config.City, name string) boo
 		return true
 	}
 	return oldOK && (oldRT.Command != newRT.Command || oldRT.Protocol != newRT.Protocol)
+}
+
+// k8sSecretProjectionChanged reports whether a reload changes the Secret
+// projections a k8s or hybrid provider captured at construction.
+func k8sSecretProjectionChanged(oldCfg, newCfg *config.City, name string) bool {
+	if oldCfg == nil || newCfg == nil || (name != "k8s" && name != "hybrid") {
+		return false
+	}
+	return !slices.Equal(oldCfg.Session.K8s.SecretEnv, newCfg.Session.K8s.SecretEnv) ||
+		!slices.Equal(oldCfg.Session.K8s.SecretMounts, newCfg.Session.K8s.SecretMounts)
+}
+
+// k8sPodIdentityChanged reports whether a reload changes the pod identity
+// (run_as_user, run_as_group, fs_group) a k8s or hybrid provider captured at
+// construction.
+func k8sPodIdentityChanged(oldCfg, newCfg *config.City, name string) bool {
+	if oldCfg == nil || newCfg == nil || (name != "k8s" && name != "hybrid") {
+		return false
+	}
+	oldK8s, newK8s := oldCfg.Session.K8s, newCfg.Session.K8s
+	return !int64PtrEqual(oldK8s.RunAsUser, newK8s.RunAsUser) ||
+		!int64PtrEqual(oldK8s.RunAsGroup, newK8s.RunAsGroup) ||
+		!int64PtrEqual(oldK8s.FSGroup, newK8s.FSGroup)
+}
+
+// int64PtrEqual reports whether two optional values are both unset or both
+// set to the same value.
+func int64PtrEqual(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// sessionProviderRebuildNeeded reports whether a reload must rebuild the
+// session provider for reasons other than an ACP composition flip: the
+// selection name changed, the pack runtime declaration behind it changed, or
+// the k8s Secret projections or pod identity a k8s or hybrid provider
+// captured changed.
+func sessionProviderRebuildNeeded(oldCfg, newCfg *config.City, oldName, newName string) bool {
+	return oldName != newName ||
+		packRuntimeDeclarationChanged(oldCfg, newCfg, newName) ||
+		k8sSecretProjectionChanged(oldCfg, newCfg, newName) ||
+		k8sPodIdentityChanged(oldCfg, newCfg, newName)
+}
+
+// providerSwapSummaryFor describes a session provider swap for the reload
+// message: the name transition, or for an unchanged name, what changed
+// behind it.
+func providerSwapSummaryFor(oldCfg, newCfg *config.City, oldName, newName string, compositionChanged bool) string {
+	if oldName != newName {
+		return fmt.Sprintf("%s → %s", displayProviderName(oldName), displayProviderName(newName))
+	}
+	switch {
+	case compositionChanged:
+		return fmt.Sprintf("%s ACP composition changed", displayProviderName(newName))
+	case k8sSecretProjectionChanged(oldCfg, newCfg, newName):
+		return fmt.Sprintf("%s secret projection changed", displayProviderName(newName))
+	case k8sPodIdentityChanged(oldCfg, newCfg, newName):
+		return fmt.Sprintf("%s pod identity changed", displayProviderName(newName))
+	default:
+		return fmt.Sprintf("%s runtime declaration changed", displayProviderName(newName))
+	}
 }
 
 // sessionTransportCompositionChanged reports whether a reload flips whether

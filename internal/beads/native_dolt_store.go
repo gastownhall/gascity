@@ -15,6 +15,8 @@ import (
 
 	beadslib "github.com/steveyegge/beads"
 	"github.com/steveyegge/beads/issueops"
+
+	"github.com/gastownhall/gascity/internal/execenv"
 )
 
 const nativeDoltStoreActor = "gascity"
@@ -26,7 +28,6 @@ const nativeDoltStoreActor = "gascity"
 
 var (
 	nativeDoltOpenBestAvailable = beadslib.OpenBestAvailable
-	nativeDoltOpenEnvMu         sync.Mutex
 	errNativeIssueMetadataParse = ErrMetadataParse
 )
 
@@ -74,53 +75,60 @@ func nativeGraphApplyDeadline(plan *GraphApplyPlan) time.Duration {
 }
 
 // ProcessEnvSnapshotExcludingNativeDoltOpen returns a process environment
-// snapshot after any in-flight native Dolt open has restored scoped BEADS_* env.
+// snapshot that excludes any in-flight native Dolt open's projection: while an
+// open holds its projection window it is the environment as the open found it,
+// otherwise the live one. It never waits for the open.
 func ProcessEnvSnapshotExcludingNativeDoltOpen() []string {
-	nativeDoltOpenEnvMu.Lock()
-	defer nativeDoltOpenEnvMu.Unlock()
-	return os.Environ()
+	return execenv.Environ()
 }
 
-// AmbientNativeDoltOpenEnv returns the ambient process-env value for key, read
-// under nativeDoltOpenEnvMu so it reflects the restored ambient environment
-// rather than a value a concurrent native Dolt open is temporarily projecting.
-// withNativeDoltOpenEnv mutates the keys in nativeDoltOpenEnvKeys (which include
-// BEADS_DOLT_SERVER_TLS) under this mutex, so a bare os.Getenv of one of those
-// keys can observe another scope's transient projection; this guarded read
-// cannot. It mirrors os.Getenv: an unset key returns "".
+// AmbientNativeDoltOpenEnv returns the ambient process-env value for key, so it
+// reflects the environment outside any native Dolt open rather than a value a
+// concurrent open is temporarily projecting. The open mutates the keys in
+// nativeDoltOpenEnvKeys (which include BEADS_DOLT_SERVER_TLS) inside its
+// projection window, so a bare os.Getenv of one of those keys can observe
+// another scope's transient projection; this read answers from the environment
+// the window found. It never waits for the open, and mirrors os.Getenv: an
+// unset key returns "".
 func AmbientNativeDoltOpenEnv(key string) string {
-	nativeDoltOpenEnvMu.Lock()
-	defer nativeDoltOpenEnvMu.Unlock()
-	return os.Getenv(key)
+	return execenv.Getenv(key)
 }
 
 func processEnvSnapshotExcludingNativeDoltOpen() []string {
 	return ProcessEnvSnapshotExcludingNativeDoltOpen()
 }
 
-func withNativeDoltOpenEnv(env map[string]string) (func(), error) {
-	return withNativeDoltOpenEnvAndCredentialCommand(env, "")
-}
-
-func withNativeDoltOpenEnvAndCredentialCommand(env map[string]string, credentialCommand string) (func(), error) {
-	nativeDoltOpenEnvMu.Lock()
+// withNativeDoltOpenEnvAndCredentialCommand enters the process environment
+// projection window, projects the scoped native open environment inside it, and
+// returns the function that restores the environment and closes the window. It
+// fails with an error wrapping ctx's if ctx ends while another open holds the
+// window.
+func withNativeDoltOpenEnvAndCredentialCommand(ctx context.Context, env map[string]string, credentialCommand string) (func(), error) {
+	exit, err := execenv.EnterProjectionWindow(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("entering native Dolt open window: %w", err)
+	}
 	restore, err := withNativeDoltOpenEnvAndCredentialCommandLocked(env, credentialCommand)
 	if err != nil {
-		nativeDoltOpenEnvMu.Unlock()
+		exit()
 		return nil, err
 	}
 	return func() {
+		defer exit()
 		restore()
-		nativeDoltOpenEnvMu.Unlock()
 	}, nil
 }
 
 // withNativeDoltOpenEnvAndCredentialCommandLocked projects the scoped native
-// open environment while nativeDoltOpenEnvMu is already held. The lock-aware
-// form is used by hermetic opens, which must withhold the whole BEADS_ namespace
-// and project the selected keys as one indivisible environment transition.
+// open environment while the caller holds the projection window. The
+// window-aware form is used by hermetic opens, which must withhold the whole
+// BEADS_ namespace and project the selected keys as one indivisible
+// environment transition.
 // BDAllowRemoteMigrateEnvKey is projected from env as well, so the linked
-// library sees it only when the caller decided it.
+// library sees it only when the caller decided it. BDAllowMigrateEnvKey is
+// projected from no env at all, so it is unset for every open whatever env
+// carries: gc never gives it (nativeDoltOpenEnvForScopeContext also drops it
+// from the env it builds).
 func withNativeDoltOpenEnvAndCredentialCommandLocked(env map[string]string, credentialCommand string) (func(), error) {
 	restoreScoped, err := withProjectedOpenEnvLocked(nativeDoltOpenEnvKeys, env, credentialCommand)
 	if err != nil {
@@ -131,7 +139,14 @@ func withNativeDoltOpenEnvAndCredentialCommandLocked(env map[string]string, cred
 		restoreScoped()
 		return nil, err
 	}
+	restoreAllowMigrate, err := withProjectedOpenEnvLocked(bdAllowMigrateOpenEnvKeys, nil, "")
+	if err != nil {
+		restoreRemoteMigrate()
+		restoreScoped()
+		return nil, err
+	}
 	return func() {
+		restoreAllowMigrate()
 		restoreRemoteMigrate()
 		restoreScoped()
 	}, nil
@@ -146,10 +161,26 @@ func withNativeDoltOpenEnvAndCredentialCommandLocked(env map[string]string, cred
 // The proxied lane decides this key itself (proxiedOnlyOpenEnvKeys).
 const BDAllowRemoteMigrateEnvKey = "BD_ALLOW_REMOTE_MIGRATE"
 
+// BDAllowMigrateEnvKey is bd's general consent to a one-way schema migration
+// of an existing database: with beads 1.4 the linked library's MigrateUp
+// reads it, and BDAllowRemoteMigrateEnvKey, from the process environment
+// before it migrates anything. gc never consents on an operator's behalf
+// (PHASE3 P3-03, OD-P3-1), so a direct native open always runs with it unset,
+// whatever the ambient environment or the caller's open env carries
+// (bdAllowMigrateOpenEnvKeys).
+const BDAllowMigrateEnvKey = "BD_ALLOW_MIGRATE"
+
 // bdRemoteMigrateOpenEnvKeys is the projection list for
-// BDAllowRemoteMigrateEnvKey. It stays out of nativeDoltOpenEnvKeys, which
-// lists the BEADS_ keys a direct open decides.
+// BDAllowRemoteMigrateEnvKey. A listed key the caller's env omits is UNSET for
+// the open window, so an ambient value never reaches the linked library. It
+// stays out of nativeDoltOpenEnvKeys, which lists the BEADS_ keys a direct
+// open decides.
 var bdRemoteMigrateOpenEnvKeys = []string{BDAllowRemoteMigrateEnvKey}
+
+// bdAllowMigrateOpenEnvKeys lists BDAllowMigrateEnvKey, which a direct open
+// projects from no env at all: it is UNSET for every open window, so neither
+// an ambient value nor a caller's env hands the linked library consent.
+var bdAllowMigrateOpenEnvKeys = []string{BDAllowMigrateEnvKey}
 
 // withProjectedOpenEnvLocked is the projection itself, parameterised by the key
 // list it decides.
@@ -208,32 +239,10 @@ func restoreNativeDoltOpenEnv(previous map[string]*string, keys []string) {
 // beadsEnvPrefix is the namespace the upstream library configures itself from.
 const beadsEnvPrefix = "BEADS_"
 
-// withWithheldBeadsEnv unsets every ambient BEADS_-prefixed variable and
-// returns the restore.
-//
-// It is prefix-based rather than a key list on purpose. The scoped projection
-// above names the thirteen variables gc itself sets; the library reads many
-// more — a credential command, database and directory overrides, a central
-// config path — and the list grows with the library. A caller that must be
-// sure a workspace is served by its own configuration alone cannot maintain a
-// mirror of somebody else's environment surface, so it withholds the namespace.
-func withWithheldBeadsEnv() (func(), error) {
-	nativeDoltOpenEnvMu.Lock()
-	restore, err := withWithheldBeadsEnvLocked()
-	if err != nil {
-		nativeDoltOpenEnvMu.Unlock()
-		return nil, err
-	}
-	return func() {
-		restore()
-		nativeDoltOpenEnvMu.Unlock()
-	}, nil
-}
-
 // withWithheldBeadsEnvLocked performs whole-namespace withholding while
-// nativeDoltOpenEnvMu is already held. Keeping this operation on the same lock
-// as snapshots and ordinary native opens makes the process environment appear
-// atomic to every caller that uses the guarded helpers.
+// the caller holds the projection window. Doing it inside the window, with the
+// ordinary native opens, makes the process environment appear atomic to every
+// caller that reads it through the execenv helpers.
 //
 // It withholds BEADS_ and nothing else, on purpose. Direct and hosted opens are
 // the callers, and their contract is unchanged by the proxied lane: a second
@@ -243,8 +252,8 @@ func withWithheldBeadsEnvLocked() (func(), error) {
 }
 
 // withWithheldPrefixesLocked unsets every ambient variable under any of the
-// given prefixes and returns the restore, with nativeDoltOpenEnvMu already
-// held.
+// given prefixes and returns the restore, with the caller already holding the
+// projection window.
 //
 // It is prefix-parameterised rather than fixed at BEADS_ because the
 // proxied-native window has a second namespace to answer for: bd's own BD_
@@ -286,13 +295,17 @@ func withWithheldPrefixesLocked(prefixes ...string) (func(), error) {
 }
 
 // openNativeStorageWithoutAmbientEnvWithCredentialCommand opens native
-// storage while holding the same process-environment lock used by snapshots
-// and ordinary native opens. The whole BEADS_ namespace is withheld before
-// the selected scoped values are projected, and both restorations happen
-// before the lock is released.
+// storage inside the process-environment projection window that ordinary
+// native opens use. The whole BEADS_ namespace is withheld before the selected
+// scoped values are projected, and both restorations happen before the window
+// closes. It fails with an error wrapping ctx's if ctx ends while another open
+// holds the window.
 func openNativeStorageWithoutAmbientEnvWithCredentialCommand(ctx context.Context, scopeRoot, credentialCommand string, readPrefix bool) (beadslib.Storage, string, error) {
-	nativeDoltOpenEnvMu.Lock()
-	defer nativeDoltOpenEnvMu.Unlock()
+	exit, err := execenv.EnterProjectionWindow(ctx)
+	if err != nil {
+		return nil, "", fmt.Errorf("entering native Dolt open window: %w", err)
+	}
+	defer exit()
 
 	restoreNamespace, err := withWithheldBeadsEnvLocked()
 	if err != nil {
@@ -329,7 +342,8 @@ func openNativeStorageWithoutAmbientEnvWithCredentialCommand(ctx context.Context
 // naming another database, another directory, or a credential command must not
 // be able to re-point it. Passing an empty scoped environment is not enough:
 // that clears only the variables gc itself projects. BDAllowRemoteMigrateEnvKey
-// is withheld too, so an inherited unlock never migrates the workspace.
+// and BDAllowMigrateEnvKey are withheld too, so an inherited unlock never
+// migrates the workspace.
 func OpenNativeDoltStoreAtWithoutAmbientEnv(ctx context.Context, scopeRoot string, opts ...NativeDoltStoreOption) (*NativeDoltStore, error) {
 	return newNativeDoltStoreAtWithoutAmbientEnv(ctx, scopeRoot, "", opts...)
 }
@@ -381,6 +395,10 @@ type NativeDoltStore struct {
 	// pushes no type: a store whose setting could not be read, or one built
 	// directly over a storage value.
 	listPushableTypes map[string]bool
+	// infraTypes is the scope's types.infra setting as CreatedForm reads
+	// it, once (createdFormInfraTypes).
+	infraTypesOnce sync.Once
+	infraTypes     map[string]bool
 
 	// typePushdownOff latches when the backend refused a pushed issue type:
 	// the scope was provisioned without gc's type vocabulary. Listings then
@@ -401,7 +419,7 @@ type NativeDoltStore struct {
 	// tick notices the generation change from its own goroutine and sets this;
 	// the reconnect itself happens on the next READER's goroutine, through the
 	// injected reopen hook, because opening the library means mutating the
-	// process environment under nativeDoltOpenEnvMu and, while a reader exists
+	// process environment inside a projection window and, while a reader exists
 	// to carry it, a background ticker is the wrong place for that.
 	//
 	// "While a reader exists" is the whole rule, not a hedge (council pr2
@@ -701,7 +719,7 @@ func openNativeStorage(ctx context.Context, scopeRoot string, env map[string]str
 }
 
 func openNativeStorageWithCredentialCommand(ctx context.Context, scopeRoot string, env map[string]string, credentialCommand string, readPrefix bool) (beadslib.Storage, string, error) {
-	restoreEnv, err := withNativeDoltOpenEnvAndCredentialCommand(env, credentialCommand)
+	restoreEnv, err := withNativeDoltOpenEnvAndCredentialCommand(ctx, env, credentialCommand)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1650,7 +1668,7 @@ func (s *NativeDoltStore) Update(id string, opts UpdateOpts) error {
 	defer release()
 
 	// The patch is pure, so only the write needs replaying.
-	return retryOnNativeDoltSerializationConflict(func() error {
+	return retryOnNativeDoltSerializationConflict("update", id, func() error {
 		ctx, cancel := nativeDoltOperationContext(context.TODO())
 		defer cancel()
 		return s.updateOnce(ctx, storage, id, patch, opts)
@@ -2268,7 +2286,7 @@ func (s *NativeDoltStore) Close(id string) error {
 	}
 	defer release()
 
-	return retryOnNativeDoltSerializationConflict(func() error {
+	return retryOnNativeDoltSerializationConflict("close", id, func() error {
 		ctx, cancel := nativeDoltOperationContext(context.TODO())
 		defer cancel()
 		return s.closeOnce(ctx, storage, id)
@@ -2330,7 +2348,7 @@ func (s *NativeDoltStore) Reopen(id string) error {
 	}
 	defer release()
 
-	return retryOnNativeDoltSerializationConflict(func() error {
+	return retryOnNativeDoltSerializationConflict("reopen", id, func() error {
 		ctx, cancel := nativeDoltOperationContext(context.TODO())
 		defer cancel()
 		return s.reopenOnce(ctx, storage, id)
@@ -2491,7 +2509,7 @@ func (s *NativeDoltStore) stampAndClose(id string, metadata map[string]string) e
 		return nativeStoreError(id, err)
 	}
 	var updated issueops.UpdateResult
-	if err := retryOnNativeDoltSerializationConflict(func() error {
+	if err := retryOnNativeDoltSerializationConflict("stamp_and_close", id, func() error {
 		attemptCtx, attemptCancel := nativeDoltOperationContext(context.TODO())
 		defer attemptCancel()
 		var attemptErr error
@@ -2524,7 +2542,7 @@ func (s *NativeDoltStore) stampAndClose(id string, metadata map[string]string) e
 	// The close replays alone. The stamp above it already committed, so replaying
 	// the pair would re-run a write that won its race to recover one that lost.
 	reason := nativeCloseReasonFromIssue(closing)
-	if err := retryOnNativeDoltSerializationConflict(func() error {
+	if err := retryOnNativeDoltSerializationConflict("stamp_and_close", id, func() error {
 		attemptCtx, attemptCancel := nativeDoltOperationContext(context.TODO())
 		defer attemptCancel()
 		_, err := ops.Close(attemptCtx, issueops.CloseRequest{
@@ -2642,7 +2660,7 @@ func (s *NativeDoltStore) SetMetadataBatch(id string, kvs map[string]string) err
 
 	// The facade merges the keys inside the write transaction, so a replay
 	// cannot clobber a competing writer's keys the way a stale read would.
-	return retryOnNativeDoltSerializationConflict(func() error {
+	return retryOnNativeDoltSerializationConflict("set_metadata_batch", id, func() error {
 		ctx, cancel := nativeDoltOperationContext(context.TODO())
 		defer cancel()
 		ops, err := storage.IssueLifecycle()
@@ -2691,8 +2709,19 @@ const (
 // deliberate: releasing between attempts would let the handle be swapped
 // mid-retry, so a retry could run against a different storage than the one whose
 // transaction it is repeating.
-func retryOnNativeDoltSerializationConflict(attempt func() error) error {
-	return retryNativeDoltWrite(attempt, isNativeDoltSerializationConflict)
+//
+// operation is a closed store-verb token and id the bead the write targets
+// (empty when it spans several). A write that reaches the last attempt is
+// reported through recordWriteBudget: exhausted when the last attempt still
+// conflicted, recovered-final when it succeeded only on that attempt.
+func retryOnNativeDoltSerializationConflict(operation, id string, attempt func() error) error {
+	attempts := 0
+	err := retryNativeDoltWrite(func() error {
+		attempts++
+		return attempt()
+	}, isNativeDoltSerializationConflict)
+	recordWriteBudget(operation, id, attempts, nativeWriteAttempts, err, isNativeDoltSerializationConflict(err))
+	return err
 }
 
 // retryNativeDoltWrite runs attempt up to nativeWriteAttempts times, sleeping a
@@ -3398,7 +3427,7 @@ func beadFromNativeIssue(issue *beadslib.Issue) (Bead, error) {
 	if err != nil {
 		return Bead{}, fmt.Errorf("parsing metadata for bead %q: %w: %w", issue.ID, errNativeIssueMetadataParse, err)
 	}
-	status, indefinitelyDeferred := normalizedBdReadState(string(issue.Status), issue.DeferUntil)
+	status, indefinitelyDeferred := normalizedBdReadState(string(issue.Status))
 	b := Bead{
 		ID:                   issue.ID,
 		Title:                issue.Title,

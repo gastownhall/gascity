@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/storeref"
 )
 
@@ -71,13 +73,19 @@ const (
 	idleClaimNudgeBusyHoldLimit = 10 * time.Minute
 )
 
-const defaultPoolClaimNudge = "Run gc hook --claim --drain-ack --json now; if it returns work, execute it immediately."
+// defaultPoolClaimNudge is the claim line the trigger backstop, the warm-bind
+// reminder and the ladder's trigger rung send. It is the text those paths
+// deliver, not a fallback: recovery text is the SDK's, never the template's
+// configured nudge, which is startup text and can be a work procedure that
+// never says to claim (#9196).
+const defaultPoolClaimNudge = "Run " + runtime.GCCommandName + " hook --claim --drain-ack --json now; if it returns work, execute it immediately."
 
-// defaultHeldClaimNudge is the default for a seat whose claim (the %s) has
-// started its step, the execution backstop's started seat: PHASE1-2 §6.6's
-// started-rung text. It carries no --drain-ack, which on a hook answer of no
-// work, the started step gate- or hold-blocked, acked a drain and gave the
-// claim back (mc-ilr3b).
+// defaultHeldClaimNudge is the text the execution backstop sends a seat
+// whose claim (the %s) has started its step: PHASE1-2 §6.6's started-rung
+// text, the text that path delivers rather than a fallback — recovery text
+// is the SDK's, never the template's configured nudge (#9196). It carries no
+// --drain-ack, which on a hook answer of no work, the started step gate- or
+// hold-blocked, acked a drain and gave the claim back (mc-ilr3b).
 const defaultHeldClaimNudge = "You hold %s and its step has started. Continue it now (run gc hook --claim --json to re-read your assignment). If you are waiting on something, say what, then stop."
 
 // idleClaimNudgeLabel and continuationClaimNudgeLabel name the claim and
@@ -145,10 +153,10 @@ func nudgeStalledPoolClaims(
 	if sp == nil || cfg == nil || store == nil {
 		return // hot reconcile path: never panic on a half-built dependency
 	}
-	// beads.SessionStore embeds the Store interface, so a wrapper holding a nil
-	// store is still a non-nil beads.Store. Unwrap it so the half-built
-	// dependency guard also covers the SessionStore the reconciler passes.
-	if sess, ok := store.(beads.SessionStore); ok && sess.Store == nil {
+	// A typed handle over no store is still a non-nil beads.Store, so the
+	// half-built dependency guard asks IsNilStore, which sees through every
+	// class layer, to cover the SessionStore the reconciler passes.
+	if beads.IsNilStore(store) {
 		return
 	}
 	// The shared engine keys work by bead ID alone, which cannot tell two
@@ -207,7 +215,7 @@ func nudgeStalledPoolContinuations(
 	if sp == nil || cfg == nil || store == nil || snapshotPartial {
 		return
 	}
-	if sess, ok := store.(beads.SessionStore); ok && sess.Store == nil {
+	if beads.IsNilStore(store) {
 		return
 	}
 	runNudgeBackstop(
@@ -516,7 +524,7 @@ func currentSessionAssigneeIdentities(sessionBead beads.Bead) []string {
 }
 
 func (p poolClaimBackstop) governs(s beads.Bead) bool {
-	return strings.TrimSpace(s.Metadata["pool_managed"]) == "true"
+	return strings.TrimSpace(s.Metadata["pool_managed"]) == "true" || isCollapsedCanonicalSingletonPoolBead(p.cfg, s)
 }
 
 // outstandingID acts only while the trigger bead is genuinely unclaimed. A
@@ -621,9 +629,9 @@ func (p poolClaimBackstop) clearHold(store beads.Store, s *beads.Bead, stdout io
 //
 //   - activity the runtime observed within idleClaimNudgeGrace holds, as does
 //     an activity read that fails;
-//   - for a busy-readable provider family off ACP (executionSnapshotVetoApplies)
-//     a turn the screen shows running holds, as does a look that fails
-//     (turnHoldFor).
+//   - off ACP (executionSnapshotVetoApplies) a turn the screen shows running
+//     holds, as does a look that fails; a family whose turn the runtime
+//     cannot read holds nothing (turnHoldFor).
 //
 // Unlike sessionQuietHold, a runtime that reports no activity at all (zero
 // time) does not hold by itself: holding on it would leave a slot on an
@@ -632,6 +640,14 @@ func (p poolClaimBackstop) clearHold(store beads.Store, s *beads.Bead, stdout io
 // whose in-progress claim is exactly what a working agent looks like, keeps
 // the stricter rule.
 func claimNudgeBusyHold(sp runtime.Provider, s beads.Bead, sessName string, now time.Time) string {
+	hold := claimNudgeScreenHold(sp, s, sessName, now)
+	shadowHold(sp, sessName, s.ID, sessionpkg.ProviderFamilyFromMetadata(s.Metadata, ""),
+		runtime.ProgramPointClaimNudgeHold, hold != "", now, runtime.ProgramHoldVerdict)
+	return hold
+}
+
+// claimNudgeScreenHold is claimNudgeBusyHold's reading.
+func claimNudgeScreenHold(sp runtime.Provider, s beads.Bead, sessName string, now time.Time) string {
 	last, err := sp.GetLastActivity(sessName)
 	if err != nil || (!last.IsZero() && now.Sub(last) < idleClaimNudgeGrace) {
 		return executionHoldNotQuiet
@@ -649,7 +665,10 @@ const claimHoldTurnRunning = "turn_running"
 // turnHoldFor asks the backend serving sp's session sessName whether its agent
 // is running a turn now, the reading its own nudge takes before it types
 // (runtime.TurnRunningProvider): a running turn holds (claimHoldTurnRunning),
-// as does a look that fails (executionHoldSnapshotError). That reading counts
+// as does a look that fails (executionHoldSnapshotError). A runtime that
+// cannot read the session's family's turn says so with
+// runtime.ErrIdleIndeterminate, which holds nothing: the activity clock
+// decides, as it does for an indeterminate idle snapshot. That reading counts
 // only the live screen where it can place the turn's status (a Codex
 // composer's status rows), so a busy row an earlier turn left in the
 // scrollback holds nothing. A backend that takes no such reading answers with
@@ -661,6 +680,8 @@ func turnHoldFor(sp runtime.Provider, sessName string) string {
 	}
 	running, err := tr.TurnRunning(sessName)
 	switch {
+	case errors.Is(err, runtime.ErrIdleIndeterminate):
+		return ""
 	case err != nil:
 		return executionHoldSnapshotError
 	case running:
@@ -907,39 +928,50 @@ func isUnclaimedTrigger(cfg *config.City, w beads.Bead) bool {
 	return assignee == "" || isKnownPoolTemplate(assignee, cfg)
 }
 
-// claimNudgeFor resolves the slot's configured startup nudge (the worker's
-// `gc hook --claim` line) from the agent template behind this session bead.
+// claimNudgeFor is the claim instruction the legacy continuation backstop and
+// the legacy execution backstop's unstarted claim send: ladderClaimedNudge.
+// The presence of the template's configured nudge gates those two lanes: a
+// blank nudge, or a template that names no configured agent, gets "" (nothing
+// to send). The configured text itself is never sent: it is the agent's
+// startup text, which can be a work procedure rather than a claim instruction
+// (issue #9196).
 func claimNudgeFor(cfg *config.City, session beads.Bead) string {
-	nudge, _ := configuredClaimNudgeFor(cfg, session)
-	return nudge
-}
-
-func stalledPoolClaimNudgeFor(cfg *config.City, session beads.Bead) string {
-	nudge, known := configuredClaimNudgeFor(cfg, session)
-	if !known {
+	if nudge, known := configuredClaimNudgeFor(cfg, session); !known || nudge == "" {
 		return ""
 	}
-	if nudge == "" {
-		return defaultPoolClaimNudge
-	}
-	return nudge
+	return ladderClaimedNudge
 }
 
-// heldClaimNudgeFor is stalledPoolClaimNudgeFor for a seat whose claim beadID
-// has started: its configured nudge, else defaultHeldClaimNudge naming the
-// claim, and "" when its template names no configured agent. A configured
-// nudge that carries --drain-ack is not sent to a started seat either: the
-// default stands in for it, since an ack on the nudge's no-work answer is how
-// started work was lost (mc-ilr3b), and the hook's fence holds only a claim
-// whose start was recorded.
+// stalledPoolClaimNudgeFor is the claim line the trigger backstop and the
+// warm-bind reminder send: the built-in default, never the template's
+// configured nudge, which is startup text and can be a work procedure that
+// never says to claim (#9196). A template the config does not name gets no
+// text: the backstop fails closed rather than nudge a session it cannot
+// vouch for.
+func stalledPoolClaimNudgeFor(cfg *config.City, session beads.Bead) string {
+	if _, known := configuredClaimNudgeFor(cfg, session); !known {
+		return ""
+	}
+	return defaultPoolClaimNudge
+}
+
+// heldClaimNudgeFor is the text the execution backstop sends a seat whose
+// claim beadID has started: the built-in started-rung text naming the claim,
+// never the template's configured nudge, which is startup text and can be a
+// work procedure that never says to claim (#9196). The built-in text carries
+// no --drain-ack: an ack on the nudge's no-work answer is how started work
+// was lost (mc-ilr3b), and the hook's fence holds only a claim whose start
+// was recorded. A template the config does not name gets no text.
 func heldClaimNudgeFor(cfg *config.City, session beads.Bead, beadID string) string {
-	nudge, known := configuredClaimNudgeFor(cfg, session)
-	if known && (nudge == "" || strings.Contains(nudge, "--drain-ack")) {
-		return fmt.Sprintf(defaultHeldClaimNudge, strings.TrimSpace(beadID))
+	if _, known := configuredClaimNudgeFor(cfg, session); !known {
+		return ""
 	}
-	return nudge
+	return fmt.Sprintf(defaultHeldClaimNudge, strings.TrimSpace(beadID))
 }
 
+// configuredClaimNudgeFor looks up the session's template's configured
+// nudge. known reports whether the config names the template at all: the
+// recovery paths' fail-closed gate.
 func configuredClaimNudgeFor(cfg *config.City, session beads.Bead) (string, bool) {
 	template := normalizedSessionTemplate(session, cfg)
 	if template == "" {
