@@ -578,7 +578,7 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	// a collapsed identity the query env may carry), so liveness readers keep
 	// resolving the assignee to this exact session.
 	alias := strings.TrimSpace(runtimeAlias)
-	assignee := hookClaimAssigneeIdentity(alias, sessionID, agentForQuery, resolvedAgentName, sessionName)
+	assignee := hookClaimAssigneeIdentity(alias, sessionID, agentForQuery, resolvedAgentName, sessionName, overrides["GC_SESSION_ORIGIN"])
 	// IdentityCandidates governs ADOPTION of already-owned in_progress/open
 	// work (hookClaimExistingAssignment, claimFirstReadyHookAssignment, and
 	// the display path's hookCandidateVisible own-work check); it must be
@@ -1277,7 +1277,8 @@ func hookSessionAgentForQuery() string {
 // Everything after sessionID is the pre-existing fallback chain, reached only
 // when the environment carries no session bead id (a bare shell, an explicit
 // target outside a session).
-func hookClaimAssigneeIdentity(alias, sessionID, agentForQuery, resolvedAgentName, sessionName string) string {
+func hookClaimAssigneeIdentity(alias, sessionID, agentForQuery, resolvedAgentName, sessionName, sessionOrigin string) string {
+	_ = sessionOrigin
 	return firstNonEmptyHookValue(alias, sessionID, agentForQuery, resolvedAgentName, sessionName)
 }
 
