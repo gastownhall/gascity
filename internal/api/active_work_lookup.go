@@ -176,7 +176,7 @@ func (l *activeWorkLookup) list(state State, st storeref.Stores, rig string, sto
 	}
 	rows, err = statusListStoreWithTimeout(ctx, state, leg, query)
 	if err != nil && beads.IsPartialResult(err) {
-		l.note(rig, err)
+		_ = l.note(rig, err)
 		return rows, true, true
 	}
 	if err != nil {

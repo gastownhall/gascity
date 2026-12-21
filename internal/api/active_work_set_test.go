@@ -65,7 +65,7 @@ func TestActiveWorkLookupReadsEachStoreOncePerResponse(t *testing.T) {
 		}
 	}
 	// Open work assigned to a row's identity is not active work.
-	if _, err := alpha.Store.Create(beads.Bead{Title: "open", Assignee: "sess-4"}); err != nil {
+	if _, err := alpha.Create(beads.Bead{Title: "open", Assignee: "sess-4"}); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	fs := newFakeState(t)
