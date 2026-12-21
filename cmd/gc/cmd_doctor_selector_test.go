@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/doctor"
 )
 
 // newDoctorSelectorCity builds the same minimal, all-passing city the other
@@ -380,5 +382,63 @@ func TestDoctorCheckWithoutFixDoesNotRequireFixPrerequisites(t *testing.T) {
 	}
 	if got := resultNames(payload); !slices.Equal(got, []string{"packv2-import-state"}) {
 		t.Errorf("results = %v, want [packv2-import-state]", got)
+	}
+}
+
+// namedDoctorCheck is the smallest doctor.Check: it carries a name and does
+// nothing else. doctorFixPrerequisiteGaps reads only names, so the gap rules
+// can be driven without building a city.
+type namedDoctorCheck struct{ name string }
+
+func (c namedDoctorCheck) Name() string { return c.name }
+
+func (c namedDoctorCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
+	return &doctor.CheckResult{Name: c.name, Status: doctor.StatusOK}
+}
+
+func (c namedDoctorCheck) CanFix() bool                     { return false }
+func (c namedDoctorCheck) Fix(_ *doctor.CheckContext) error { return nil }
+func (c namedDoctorCheck) WarmupEligible() bool             { return false }
+
+func namedDoctorChecks(names ...string) []doctor.Check {
+	checks := make([]doctor.Check, 0, len(names))
+	for _, name := range names {
+		checks = append(checks, namedDoctorCheck{name: name})
+	}
+	return checks
+}
+
+// A prerequisite that is not registered in this workspace is no gap: there is
+// nothing to run first. gc doctor registers builtin-pack-imports and
+// packv2-import-state together, so no CLI run can reach this case; the
+// function is pure over its two check lists, so this drives it directly.
+func TestDoctorFixPrerequisiteGapsIgnoreAnUnregisteredPrerequisite(t *testing.T) {
+	selected := namedDoctorChecks("packv2-import-state")
+	registered := namedDoctorChecks("packv2-import-state")
+
+	if gaps := doctorFixPrerequisiteGaps(selected, registered); len(gaps) != 0 {
+		t.Fatalf("gaps = %q, want none: builtin-pack-imports is not registered, so there is nothing to run first", gaps)
+	}
+}
+
+func TestDoctorFixPrerequisiteGapsNameARegisteredPrerequisiteThatIsNotSelected(t *testing.T) {
+	selected := namedDoctorChecks("packv2-import-state")
+	registered := namedDoctorChecks("builtin-pack-imports", "packv2-import-state")
+
+	gaps := doctorFixPrerequisiteGaps(selected, registered)
+	if len(gaps) != 1 {
+		t.Fatalf("gaps = %q, want exactly one", gaps)
+	}
+	if !strings.Contains(gaps[0], "builtin-pack-imports") {
+		t.Errorf("gap = %q, want it to name builtin-pack-imports", gaps[0])
+	}
+}
+
+func TestDoctorFixPrerequisiteGapsAreEmptyWhenThePrerequisiteIsSelectedToo(t *testing.T) {
+	selected := namedDoctorChecks("builtin-pack-imports", "packv2-import-state")
+	registered := namedDoctorChecks("builtin-pack-imports", "packv2-import-state")
+
+	if gaps := doctorFixPrerequisiteGaps(selected, registered); len(gaps) != 0 {
+		t.Fatalf("gaps = %q, want none: both checks are named", gaps)
 	}
 }
