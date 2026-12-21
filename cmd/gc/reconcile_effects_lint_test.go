@@ -50,6 +50,8 @@ var effectBannedMethods = []string{
 	"StopUnattendedSession", "StopForCleanup",
 	"SetContentHold", "ContentHoldItem", "ClearContentHold",
 	"MintIncarnation", "ConfirmIncarnation", // the Manager's and legacy's mint: a v2 effect mints in its own CAS section
+	// CaptureCopilotTranscript is the Copilot sessionStart hook's identity write, a hook-only CAS no effect or step invokes.
+	"CaptureCopilotTranscript",
 	"NewStore", // session.NewStore: the raw session front door
 }
 

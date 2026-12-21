@@ -26,7 +26,8 @@ const powerShellGCHookPrefix = `$env:PATH = "$env:PATH;$HOME\go\bin;$HOME\.local
 // PATH offers, typically WSL's, which has no gc.
 //
 // Only a command of the bundled shape is translated: posixGCHookPrefix
-// followed by arguments that mean the same to PowerShell as to bash. An entry
+// followed by portable arguments, or the exact stock transcript-capture prime
+// command with its fixed environment marker. An entry
 // that already has a powershell field keeps it, and any other command is left
 // as it is. Every other file is returned unchanged, as is a document that does
 // not parse.
@@ -105,6 +106,9 @@ func adaptCopilotHooks(data []byte) []byte {
 }
 
 func powerShellGCHook(bash string) (string, bool) {
+	if bash == `export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && GC_COPILOT_TRANSCRIPT_CAPTURE=1 "${GC_BIN:-gc}" prime --hook` {
+		return `$env:GC_COPILOT_TRANSCRIPT_CAPTURE = '1'; ` + powerShellGCHookPrefix + "prime --hook", true
+	}
 	args, ok := strings.CutPrefix(bash, posixGCHookPrefix)
 	if !ok || !portableHookArgs(args) {
 		return "", false

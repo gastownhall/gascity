@@ -403,6 +403,16 @@ func writeJSONOverlayManaged(fs fsys.FS, dst string, data []byte) error {
 }
 
 func overlayManagedNeedsUpgrade(provider, rel string, desired []byte) func([]byte) bool {
+	if provider == "copilot" && rel == path.Join(".github", "hooks", "gascity.json") {
+		// Upgrade only the entire previous stock document, including its
+		// platform twin. Any custom command, field or timeout is preserved.
+		legacy := bytes.ReplaceAll(desired, []byte("GC_COPILOT_TRANSCRIPT_CAPTURE=1 "), nil)
+		legacy = bytes.ReplaceAll(legacy, []byte("$env:GC_COPILOT_TRANSCRIPT_CAPTURE = '1'; "), nil)
+		return func(existing []byte) bool {
+			canonical, err := overlay.CanonicalJSON(existing)
+			return err == nil && !bytes.Equal(legacy, desired) && bytes.Equal(canonical, legacy)
+		}
+	}
 	if provider == "pi" && rel == path.Join(".pi", "extensions", "gc-hooks.js") {
 		return piHookNeedsUpgrade
 	}
