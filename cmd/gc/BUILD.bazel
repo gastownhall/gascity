@@ -1216,6 +1216,7 @@ go_test(
         "autoclose_sweep_test.go",
         "backend_env_census_test.go",
         "batchfile_windows_test.go",
+        "bazel_gc_test_srcs_sync_test.go",
         "bd_batchfile_windows_test.go",
         "bd_buildinfo_test.go",
         "bd_child_migrate_consent_test.go",
@@ -2637,6 +2638,7 @@ go_test(
         "start_deferral_memo_test.go",
         "start_gate_classification_test.go",
         "start_output_test.go",
+        "start_staging_probe_drift_test.go",
         "startup_delivered_flag_comment_test.go",
         "startup_health_backoff_test.go",
         "startup_health_materialization_test.go",
@@ -2820,6 +2822,7 @@ go_test(
         "testdata/**",
         "*.go",
     ]) + [
+        "BUILD.bazel",
         "//:go.mod",
         "//:go_work_files",
         "//:repo_go_srcs",
