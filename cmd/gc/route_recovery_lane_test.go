@@ -24,6 +24,86 @@ import (
 
 const routeRecoveryTestPool = "gascity/gastown.polecat"
 
+// TestRouteRecoveryKeepsRoutesInTheirOwningRig covers both the restart scan
+// and the event-driven successor path. A step's root store ref is its scope,
+// even when the carried run target predates qualified product-rig routes.
+func TestRouteRecoveryKeepsRoutesInTheirOwningRig(t *testing.T) {
+	cases := []struct {
+		name, scope, target, want string
+		held                      bool
+	}{
+		{"product bare", "rig:demo", "gc.implementation-worker", "demo/gc.implementation-worker", false},
+		{"product cross rig", "rig:demo", "other/gc.implementation-worker", "", false},
+		{"product qualified", "rig:demo", "demo/gc.implementation-worker", "demo/gc.implementation-worker", false},
+		{"product held", "rig:demo", "gc.implementation-worker", "", true},
+		{"city bare", "city:test", "gc.implementation-worker", "gc.implementation-worker", false},
+	}
+	for _, tc := range cases {
+		for _, path := range []string{"backstop", "delta"} {
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				const held = "prior/route"
+				seed := beads.Bead{ID: "step", Title: "step", Type: "task", Status: "open", Metadata: map[string]string{
+					beadmeta.RootBeadIDMetadataKey:   "root",
+					beadmeta.RootStoreRefMetadataKey: tc.scope,
+					beadmeta.RunTargetMetadataKey:    tc.target,
+					"gc.contained_prior_routed_to":   held,
+				}}
+				if tc.held {
+					seed.Labels = []string{beadmeta.HoldExternalLabel}
+					seed.Metadata["gc.blocker"] = "operator review"
+				}
+				cr, store := routeRecoveryRuntime(t, seed)
+				var restored int
+				if path == "backstop" {
+					restored = cr.runRouteRecoveryBackstop(backstopReasonCadence).restored
+				} else {
+					cr.routeRecoveryLaneOf().observe(beadCreatedEvent(t, seed))
+					restored = cr.recoverUnroutedWorkRoutesDelta().restored
+				}
+				got, err := store.Get("step")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if route := got.Metadata[beadmeta.RoutedToMetadataKey]; route != tc.want {
+					t.Errorf("gc.routed_to = %q, want %q", route, tc.want)
+				}
+				if got.Metadata["gc.contained_prior_routed_to"] != held {
+					t.Error("containment history changed")
+				}
+				if got.Metadata["gc.blocker"] != seed.Metadata["gc.blocker"] || !slices.Equal(got.Labels, seed.Labels) {
+					t.Error("hold metadata or labels changed")
+				}
+				if tc.want == "" && restored != 0 || tc.want != "" && restored != 1 {
+					t.Errorf("restored = %d, want route-dependent count", restored)
+				}
+			})
+		}
+	}
+}
+
+func TestRouteRecoveryLegacyWorkflowRootStaysInScope(t *testing.T) {
+	for _, tc := range []struct{ scope, want string }{
+		{"rig:demo", "demo/gc.implementation-worker"},
+		{"city:test", "gc.implementation-worker"},
+	} {
+		t.Run(tc.scope, func(t *testing.T) {
+			root := beads.Bead{ID: "root", Title: "root", Type: "task", Status: "open", Metadata: map[string]string{
+				beadmeta.KindMetadataKey:         beadmeta.KindWorkflow,
+				beadmeta.RootStoreRefMetadataKey: tc.scope,
+				beadmeta.RunTargetMetadataKey:    "gc.implementation-worker",
+			}}
+			store := beads.NewMemStoreFrom(0, []beads.Bead{root}, nil)
+			restored, err := scanOneRouteRecoveryLeg(store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if restored != 1 || mustRoutedTo(t, store, root.ID) != tc.want {
+				t.Fatalf("restored=%d route=%q, want 1 and %q", restored, mustRoutedTo(t, store, root.ID), tc.want)
+			}
+		})
+	}
+}
+
 // countingRouteStore counts the store round trips a route-recovery pass issues.
 //
 // Round trips, not wall clock: on maintainer-city the work ledger answers in
