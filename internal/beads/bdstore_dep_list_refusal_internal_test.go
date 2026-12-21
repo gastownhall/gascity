@@ -159,31 +159,45 @@ func TestBdStoreDepListBatchRefusalBehindTheOtelNag(t *testing.T) {
 // constant "no issues found matching the provided IDs" envelope to stdout.
 // That envelope cannot tell a missing bead from a failed lookup, so Get must
 // not report ErrNotFound on it, and must still run the exact-ID query that
-// here finds the bead.
+// here finds the bead. The causes cover a plain failure and a malformed row
+// as well as a store that answered 503, so the test does not lean on any
+// request-failure classification to catch a Get that reads the envelope.
 func TestBdStoreGetDoesNotTurnAFailedShowIntoAMiss(t *testing.T) {
-	for _, id := range []string{"tst-abc", "tst-abc.1"} {
-		confirmed := false
-		runner := func(_, _ string, args ...string) ([]byte, error) {
-			full := strings.Join(args, " ")
-			switch {
-			case strings.HasPrefix(full, "show --json"):
-				out := []byte(`{"error":"no issues found matching the provided IDs","hint":"some IDs may reference deleted/purged records"}` + "\n")
-				return out, classifyForTest(t, "bd", out, "Error fetching "+id+": show: bd serve at https://store.example.test answered 503 DB_UNAVAILABLE: try again\n")
-			case strings.HasPrefix(full, "query --json ephemeral=true"):
-				return []byte("[]\n"), nil
-			case strings.HasPrefix(full, "query --json id="):
-				confirmed = true
-				return []byte(`[{"id":"` + id + `","title":"t","status":"open","issue_type":"task"}]` + "\n"), nil
-			}
-			t.Fatalf("unexpected bd %s", full)
-			return nil, nil
+	causes := []string{
+		"show: boom",
+		"show: invalid issue row: missing title",
+		"show: bd serve at https://store.example.test answered 503 DB_UNAVAILABLE: try again",
+	}
+	for _, cause := range causes {
+		for _, id := range []string{"tst-abc", "tst-abc.1"} {
+			checkGetDoesNotTurnAFailedShowIntoAMiss(t, id, cause)
 		}
-		_, err := NewBdStore("/city", runner).Get(id)
-		if errors.Is(err, ErrNotFound) {
-			t.Errorf("Get(%q) = ErrNotFound for a bead whose show failed: %v", id, err)
+	}
+}
+
+func checkGetDoesNotTurnAFailedShowIntoAMiss(t *testing.T, id, cause string) {
+	t.Helper()
+	confirmed := false
+	runner := func(_, _ string, args ...string) ([]byte, error) {
+		full := strings.Join(args, " ")
+		switch {
+		case strings.HasPrefix(full, "show --json"):
+			out := []byte(`{"error":"no issues found matching the provided IDs","hint":"some IDs may reference deleted/purged records"}` + "\n")
+			return out, classifyForTest(t, "bd", out, "Error fetching "+id+": "+cause+"\n")
+		case strings.HasPrefix(full, "query --json ephemeral=true"):
+			return []byte("[]\n"), nil
+		case strings.HasPrefix(full, "query --json id="):
+			confirmed = true
+			return []byte(`[{"id":"` + id + `","title":"t","status":"open","issue_type":"task"}]` + "\n"), nil
 		}
-		if !confirmed {
-			t.Errorf("Get(%q) skipped the exact-ID confirmation query", id)
-		}
+		t.Fatalf("unexpected bd %s", full)
+		return nil, nil
+	}
+	_, err := NewBdStore("/city", runner).Get(id)
+	if errors.Is(err, ErrNotFound) {
+		t.Errorf("Get(%q) = ErrNotFound for a bead whose show failed with %q: %v", id, cause, err)
+	}
+	if !confirmed {
+		t.Errorf("Get(%q) skipped the exact-ID confirmation query after %q", id, cause)
 	}
 }
