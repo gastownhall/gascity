@@ -129,6 +129,7 @@ func TestIsBdRequestRefusal(t *testing.T) {
 		"exit status 1: list: bd serve at https://x.test answered 407":                        true,
 		"exit status 1: list: bd serve at https://x.test answered 429 RATE_LIMITED: slow":     true,
 		"exit status 1: 429 Too Many Requests":                                                true,
+		"exit status 1: list: RATE_LIMITED: subject over its request rate":                    true,
 		"exit status 1: list: bd serve at https://x.test answered 503 DB_UNAVAILABLE":         false,
 		"exit status 1: no issue found matching \"tst-1\"":                                    false,
 		"exit status 1: dial tcp 127.0.0.1:1: connection refused":                             false,
@@ -136,6 +137,53 @@ func TestIsBdRequestRefusal(t *testing.T) {
 	for msg, want := range cases {
 		if got := isBdRequestRefusal(errors.New(msg)); got != want {
 			t.Errorf("isBdRequestRefusal(%q) = %v, want %v", msg, got, want)
+		}
+	}
+}
+
+// TestBdStoreDepListBatchRefusalBehindTheOtelNag: the BD_OTEL_* deprecation
+// nag is a "warning:" line too, so a refusal it precedes, alongside the skip
+// warnings, still leads the detail and still reads as a refusal.
+func TestBdStoreDepListBatchRefusalBehindTheOtelNag(t *testing.T) {
+	calls := 0
+	s := NewBdStore("/city", refusingDepListRunner(t, depListRefused429, bdOtelDeprecationWarning+"\n"+depListSkipWarnings, &calls))
+	_, err := s.DepListBatch([]string{"tst-a", "tst-b"})
+	if !errors.Is(err, ErrDepListBatchRefused) {
+		t.Fatalf("err = %v, want ErrDepListBatchRefused", err)
+	}
+}
+
+// TestBdStoreGetDoesNotTurnAFailedShowIntoAMiss: the envelope leads the
+// detail only when stderr holds nothing but warnings. `bd show --json` on a
+// lookup that failed writes "Error fetching <id>: <err>" to stderr and its
+// constant "no issues found matching the provided IDs" envelope to stdout.
+// That envelope cannot tell a missing bead from a failed lookup, so Get must
+// not report ErrNotFound on it, and must still run the exact-ID query that
+// here finds the bead.
+func TestBdStoreGetDoesNotTurnAFailedShowIntoAMiss(t *testing.T) {
+	for _, id := range []string{"tst-abc", "tst-abc.1"} {
+		confirmed := false
+		runner := func(_, _ string, args ...string) ([]byte, error) {
+			full := strings.Join(args, " ")
+			switch {
+			case strings.HasPrefix(full, "show --json"):
+				out := []byte(`{"error":"no issues found matching the provided IDs","hint":"some IDs may reference deleted/purged records"}` + "\n")
+				return out, classifyForTest(t, "bd", out, "Error fetching "+id+": show: bd serve at https://store.example.test answered 503 DB_UNAVAILABLE: try again\n")
+			case strings.HasPrefix(full, "query --json ephemeral=true"):
+				return []byte("[]\n"), nil
+			case strings.HasPrefix(full, "query --json id="):
+				confirmed = true
+				return []byte(`[{"id":"` + id + `","title":"t","status":"open","issue_type":"task"}]` + "\n"), nil
+			}
+			t.Fatalf("unexpected bd %s", full)
+			return nil, nil
+		}
+		_, err := NewBdStore("/city", runner).Get(id)
+		if errors.Is(err, ErrNotFound) {
+			t.Errorf("Get(%q) = ErrNotFound for a bead whose show failed: %v", id, err)
+		}
+		if !confirmed {
+			t.Errorf("Get(%q) skipped the exact-ID confirmation query", id)
 		}
 	}
 }

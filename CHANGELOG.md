@@ -1599,6 +1599,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A refused batched dep list is an error, not "no edges".** A multi-id
+  `bd dep list` that bd serve refuses part way through (a 401, 403, 407 or
+  429) exits with the refusal as its `--json` envelope after warning about
+  the ids it skipped. gc read the skip warnings as "not found", so the batch
+  answered an empty map: close announcements dropped their blockers and the
+  wisp GC closure walk stopped early. The batch now fails, a credential or
+  rate-limit refusal is reported as such, and close announcements leave the
+  edges unconfirmed instead of retrying with one `bd dep list` per bead
+  against the refusing store.
+
 - **The control dispatcher starts on Windows.** The core pack's
   `control-dispatcher` ran a `sh -c` script, which a Windows session refuses,
   so graph workflow control beads were never processed there. Its
