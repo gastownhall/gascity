@@ -284,10 +284,22 @@ func classifyBDExecResult(parent, ctx context.Context, name string, timeout time
 // telemetry warning for a night while the controller starved.
 //
 // So the detail leads with bd's own Error:/Hint: lines (cmd/bd/errors.go) and
-// keeps everything else verbatim, in order, after them. NOTHING is dropped, and
-// every other shape — a single line, stderr that already leads with the error,
-// stderr with no bd error line, empty stderr, a non-bd command — composes
-// byte-for-byte what it composed before.
+// keeps everything else verbatim, in order, after them. NOTHING is dropped.
+//
+// One shape leads with the stdout --json error envelope instead: stderr that
+// holds nothing but "warning:" lines (bdStderrOnlyWarnings) while stdout
+// carries an envelope stderr does not already repeat. That is a command that
+// warned and then failed with its envelope — a multi-id `bd dep list` that
+// skipped unknown ids and then stopped at a refusal from bd serve, possibly
+// after the BD_OTEL_* nag. The envelope says what ended the command, so it
+// goes first and the warnings follow it. When stderr holds any other line, the
+// detail is hoisted stderr alone, as before: `bd show --json` on a lookup that
+// failed writes the real cause ("Error fetching <id>: ...") to stderr and a
+// constant "no issues found matching the provided IDs" envelope to stdout, and
+// leading with that envelope would read a failed lookup as a confirmed miss.
+// Every other shape — a single line, stderr that already leads with the
+// error, stderr with no bd error line, empty stderr, a non-bd command —
+// composes byte-for-byte what it composed before this envelope rule.
 //
 // bd's .beads/.env notices (isBdEnvFileNotice) go last, after whatever says
 // what failed, and do not count as stderr when choosing between the streams.
@@ -310,12 +322,13 @@ func bdFailureDetail(name string, out []byte, stderr string) string {
 		// bd writes structured errors to stdout under --json while stderr is
 		// often empty.
 		detail = envelope
-	case envelope != "" && !strings.Contains(detail, envelope):
-		// The stdout envelope is what ended the command; stderr then holds
-		// only what came before it. A multi-id `bd dep list` that stops at a
-		// refusal (a 401 or a 429 from bd serve) has already warned about
-		// each id it skipped, so stderr reads "no issue found matching ...
-		// (skipped)" while the envelope says why the command failed.
+	case envelope != "" && !strings.Contains(detail, envelope) && bdStderrOnlyWarnings(detail):
+		// stderr holds only warnings, so the stdout envelope is what ended
+		// the command. A multi-id `bd dep list` that stops at a refusal (a
+		// 401 or a 429 from bd serve) has already warned about each id it
+		// skipped, so stderr reads "no issue found matching ... (skipped)"
+		// while the envelope says why the command failed. A stderr with any
+		// other line says what failed itself and takes the default case.
 		detail = envelope + "\n" + hoistBdErrorLines(detail)
 	default:
 		detail = hoistBdErrorLines(detail)
@@ -328,6 +341,20 @@ func bdFailureDetail(name string, out []byte, stderr string) string {
 	default:
 		return detail + "\n" + notices
 	}
+}
+
+// bdStderrOnlyWarnings reports whether every non-blank line of stderr is a
+// bd "warning:" line (any case), the shape of bd's per-id skip warnings and
+// its startup nags. An empty stderr counts too, though bdFailureDetail
+// handles that case before asking.
+func bdStderrOnlyWarnings(stderr string) bool {
+	for _, line := range strings.Split(stderr, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(strings.ToLower(line), "warning:") {
+			return false
+		}
+	}
+	return true
 }
 
 // isBdEnvFileNotice reports whether line is the notice bd (v1.3.3 and later,
