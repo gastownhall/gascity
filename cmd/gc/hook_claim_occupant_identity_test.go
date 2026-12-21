@@ -348,7 +348,7 @@ func hookClaimIdentityFromRuntimeEnv(env map[string]string) string {
 }
 
 // TestManualUnaliasedSessionClaimAndCloseIdentity is the manual-session sibling
-// of TestPoolWorkerClaimAndCloseIdentity (ga-u3g2r3, architect ruling D2).
+// of TestPoolWorkerClaimAndCloseIdentity.
 //
 // AssigneeIdentifier gives an unaliased MANUAL session its raw session_name:
 // only pool-managed or ephemeral sessions are claimed under the bead id. The
