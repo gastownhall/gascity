@@ -90,8 +90,6 @@ ci_required_closure: `ci_required_triggers.py /var/tmp/gc-merge-validate.ga-20s0
 
 Detailed immutable receipts, manifests and original setup results: `/var/tmp/gc-gate-ga-20s0mq52.c6VE2CQm/artifact-index.json` (73 files), SHA256 `a765ad72c34dba3f3611b1e1289604093bc8fc08d29c788db3ba2218d4324e2e`. Per-job test logs are retained separately and never deleted. Full execution record: `/var/tmp/gc-heavy-gate/runs/ga-20s0mq52.c3/evidence/execution.json`.
 
-prepush_suite: skipped
-prepush_suite_c3_evidence: /var/tmp/gc-heavy-gate/runs/ga-20s0mq52.c3/evidence
 
 ## Kept-log reader receipt
 
