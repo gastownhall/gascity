@@ -7888,6 +7888,51 @@ func TestSpawnStormDetectThresholdChangeReachesABeadClaimedAtTheChange(t *testin
 	}
 }
 
+// TestSpawnStormDetectThresholdChangeSurvivesAClaimThatSpansSweeps: a claim
+// usually outlasts a sweep. A bead out of the pool keeps the threshold it was
+// last evaluated against however many sweeps pass, because only a sweep that
+// finds it in the pool advances that value; so the change is still pending
+// when the bead comes back, and it alerts then, once.
+func TestSpawnStormDetectThresholdChangeSurvivesAClaimThatSpansSweeps(t *testing.T) {
+	fx := newSpawnStormFixture(t)
+	fx.seed(`{"ga-loop":4}`, `{"threshold":5,"starts":{"ga-loop":1700000000}}`)
+	fx.write(filepath.Join(fx.stateDir, "spawn-storm-seen.json"), `{"ga-loop":"2026-11-03T06:59:00Z"}`)
+
+	// The threshold drops to 2 while ga-loop is claimed, and it stays claimed
+	// through three sweeps.
+	fx.pool = nil
+	fx.setStatus("in_progress")
+	for sweep := 1; sweep <= 3; sweep++ {
+		fx.mustSweep("2")
+		if keys := fx.dedupKeys(); len(keys) != 0 {
+			t.Fatalf("claimed sweep %d alerted for a bead that is out of the pool: %v", sweep, keys)
+		}
+		if got := fx.evaluated()["ga-loop"]; got != 5 {
+			t.Fatalf("stored threshold after claimed sweep %d = %d, want 5 kept: only a sweep that finds the bead in the pool advances it", sweep, got)
+		}
+	}
+
+	// It comes back with count 4, past the new threshold of 2.
+	fx.pool = []string{"ga-loop"}
+	fx.setStatus("open")
+	fx.mustSweep("2")
+	keys := fx.dedupKeys()
+	if len(keys) != 1 {
+		t.Fatalf("alerts after the bead came back from a three-sweep claim = %v, want exactly 1", keys)
+	}
+	if !strings.HasPrefix(keys[0], "spawn-storm:ga-loop:1700000000:") || !strings.HasSuffix(keys[0], ":2") {
+		t.Fatalf("dedup key = %q, want one naming the storm and threshold 2", keys[0])
+	}
+	if got := fx.evaluated()["ga-loop"]; got != 2 {
+		t.Fatalf("stored threshold after the alert = %d, want 2", got)
+	}
+
+	fx.mustSweep("2")
+	if got := len(fx.dedupKeys()); got != 1 {
+		t.Fatalf("alerts after a later sweep at the unchanged threshold = %d, want still 1", got)
+	}
+}
+
 // TestSpawnStormDetectChangeAlertKeyDiffersFromTheEarlierAlert: the threshold
 // is part of the dedup key. A storm alerted at one threshold and again after a
 // change must not share a key, or --dedup would swallow the second alert while
