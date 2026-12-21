@@ -2960,10 +2960,11 @@ func TestWaitForSupervisorCityAbsoluteCeilingErrorKeepsEarlierStatusWhenFinalPol
 	}
 }
 
-func TestWaitForSupervisorCityAbsoluteCeilingNotAppliedToStopWait(t *testing.T) {
-	// wantRunning=false is the stop-wait path and must remain governed
-	// only by the existing per-tick timeout — the ceiling is scoped to
-	// start/register waits only (exit_contract item 2).
+// TestWaitForSupervisorCityStopWaitFailsFastWhileStillRunning pins the
+// wantRunning=false path exactly as it was before the absolute ceiling: a
+// city still listed as running is a failed stop, reported on the first poll,
+// and never waits out the per-tick budget or mentions the start ceiling.
+func TestWaitForSupervisorCityStopWaitFailsFastWhileStillRunning(t *testing.T) {
 	oldRunning := supervisorCityRunningHook
 	oldAlive := supervisorAliveHook
 	oldPoll := supervisorCityPollInterval
@@ -2976,24 +2977,28 @@ func TestWaitForSupervisorCityAbsoluteCeilingNotAppliedToStopWait(t *testing.T) 
 	})
 
 	supervisorCityRunningHook = func(string) (bool, string, bool) {
-		return true, "", true // still running, so the stop-wait never succeeds
+		return true, "", true // still running, so the stop wait cannot succeed
 	}
 	supervisorAliveHook = func() int { return 4242 }
 	supervisorCityPollInterval = time.Millisecond
 	supervisorCityAbsoluteCeiling = 5 * time.Millisecond
 
 	start := time.Now()
-	err := waitForSupervisorCity(t.TempDir(), false, 30*time.Millisecond, io.Discard)
+	err := waitForSupervisorCity(t.TempDir(), false, 500*time.Millisecond, io.Discard)
 	elapsed := time.Since(start)
 
 	if err == nil {
-		t.Fatal("waitForSupervisorCity returned nil, want stop-timeout error")
+		t.Fatal("waitForSupervisorCity returned nil, want the still-running error")
 	}
-	if strings.Contains(err.Error(), "gc trace") {
-		t.Fatalf("error = %q, stop-wait path must not use the absolute-ceiling message", err.Error())
+	got := err.Error()
+	if !strings.Contains(got, "city is still running under supervisor") {
+		t.Fatalf("error = %q, want the first-poll \"city is still running under supervisor\" error", got)
 	}
-	if elapsed < 25*time.Millisecond {
-		t.Fatalf("waitForSupervisorCity(wantRunning=false) returned after %v, want it to honor the 30ms per-tick timeout rather than the 5ms absolute ceiling", elapsed)
+	if strings.Contains(got, "gc trace") || strings.Contains(got, "ceiling") {
+		t.Fatalf("error = %q, stop-wait path must not use the absolute-ceiling message", got)
+	}
+	if elapsed >= 250*time.Millisecond {
+		t.Fatalf("waitForSupervisorCity(wantRunning=false) returned after %v, want it to fail on the first poll, not wait out the 500ms per-tick timeout", elapsed)
 	}
 }
 

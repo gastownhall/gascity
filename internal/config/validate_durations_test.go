@@ -181,6 +181,34 @@ func TestValidateDurationsBadDaemonFields(t *testing.T) {
 	}
 }
 
+// TestValidateDurationsStartReadyAbsoluteCeiling pins that the ceiling is
+// checked at config load like its sibling start_ready_timeout: the accessor
+// silently falls back to the 20m default on an unparseable value, so this
+// warning is the only place a typo such as "90 minutes" is ever surfaced.
+func TestValidateDurationsStartReadyAbsoluteCeiling(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  int
+	}{
+		{name: "typo warns once", value: "90 minutes", want: 1},
+		{name: "valid duration is quiet", value: "20m", want: 0},
+		{name: "unset is quiet", value: "", want: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &City{Daemon: DaemonConfig{StartReadyAbsoluteCeiling: tc.value}}
+			warnings := ValidateDurations(cfg, "city.toml")
+			if len(warnings) != tc.want {
+				t.Fatalf("StartReadyAbsoluteCeiling=%q: got %d warnings, want %d: %v", tc.value, len(warnings), tc.want, warnings)
+			}
+			if tc.want == 1 && !strings.Contains(warnings[0], "start_ready_absolute_ceiling") {
+				t.Fatalf("warning = %q, want it to name start_ready_absolute_ceiling", warnings[0])
+			}
+		})
+	}
+}
+
 func TestValidateDurationsBadBeadPolicyDuration(t *testing.T) {
 	cfg := &City{
 		Beads: BeadsConfig{
