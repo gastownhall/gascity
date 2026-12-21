@@ -451,6 +451,14 @@ func doStorageSnapshotVerify(ctx context.Context, to, id, logPrefix string, stdo
 		fmt.Fprintf(stderr, "%s: %q is not a snapshot id\n", logPrefix, id) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	// The integrity check turns a copy's path into a file URI, which reads a
+	// relative path's first element as the URI authority and fails a good
+	// snapshot. The take and the restores make --to absolute for the same reason.
+	to, err := filepath.Abs(to)
+	if err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", logPrefix, err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	dir := filepath.Join(to, id)
 	m, err := readSnapshotManifest(dir)
 	if err == nil {
