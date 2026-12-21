@@ -92,3 +92,19 @@ Detailed immutable receipts, manifests and original setup results: `/var/tmp/gc-
 
 prepush_suite: skipped
 prepush_suite_c3_evidence: /var/tmp/gc-heavy-gate/runs/ga-20s0mq52.c3/evidence
+
+## Kept-log reader receipt
+
+```text
+test_counts: PASS=168040 FAIL=0 SKIP=630
+test_log_dir: /var/tmp/gc-heavy-gate/runs/ga-20s0mq52.c3/evidence/remote/logs
+diff_tests_executed:
+  TestFilterAssignedWorkBeadsForPoolDemandDropsBdBlockedRoutedBead PASS (integration-packages-9c8cd94da10f0dd04b00.log, unit-1ab526405ace21879f85.log)
+  TestCachingStoreEventStatusPatchRestoresBlockedRowOnNextLiveOpenList PASS (integration-packages-8d820cd4c52192de043e.log, unit-a93729df64a652fced43.log)
+  TestCachingStoreLiveOpenListSkipsReGetOfBlockedRow PASS (integration-packages-8bbf7edcbd8dd14122ba.log, unit-3ee1ae2eaa26dfd63a88.log)
+  TestCachingStoreReadyWithholdsBdBlockedRow PASS (integration-packages-50e5e5740ff056c0f347.log, unit-ea4511196531bb4b8c55.log)
+  TestCachingStoreReconcileRemovesBlockedRowClosedOrDeleted PASS (integration-packages-59fcb484a3b64ddaa7a0.log, unit-0b74cd4d9bd61207e1fd.log)
+  TestCachingStoreStatuslessLiveListStillReGetsBlockedRow PASS (integration-packages-1f1f1fd03d13de1a8e5a.log, unit-363a36f2662d541bc75e.log)
+  TestCachingStoreUnblockedRowBecomesReadyAfterNextRead PASS (integration-packages-ad823e3d7eb71467b6af.log, unit-8c9c804909a3bb579837.log)
+  TestIsReadyCandidateForTierRecordedStatus PASS (integration-packages-a1f48694841e1859d61a.log, unit-0018349265fa0d9a3ea4.log)
+```
