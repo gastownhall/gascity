@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1382,14 +1383,53 @@ func (b *bdIssue) normalizedDependencies() []Dep {
 // classifyBDExecResult falls back to the stdout envelope when stderr is empty,
 // which bd's --json error path increasingly is (see classifyBDExecResult); the
 // contract corpus pins this exact phrasing.
+//
+// A request that never got an answer about the bead is not a miss, whatever
+// its text says: a credential helper that is not installed fails with the
+// shell's "...: not found", an expired helper session with "session not
+// found", and a refused key with "api key not found". Those failures, and
+// every request-level refusal (isBdRequestRefusal), are excluded before the
+// substring match.
 func isBdNotFound(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
+	if bdRequestNeverAnswered(msg) || isBdRequestRefusal(err) {
+		return false
+	}
 	return strings.Contains(msg, "not found") ||
 		strings.Contains(msg, "no issue found") ||
 		strings.Contains(msg, "no issues found")
+}
+
+// bdRequestNeverAnsweredMarkers are the phrasings, lowercased, of a bd HTTP
+// request that never reached the store or never got its answer: the
+// credential command failing (bd's own HTTP token command or the Dolt
+// credential command), bd failing to authorize the request or to refresh its
+// credential after a 401, and bd failing to reach the server at all. bd's wire
+// client names the server "bd serve" or, for a BDP service, "BDP service".
+var bdRequestNeverAnsweredMarkers = []string{
+	"credential command failed",
+	"refreshing the credential for bd serve at",
+	"refreshing the credential for the bdp service at",
+	"authorizing the request to bd serve at",
+	"cannot reach bd serve at",
+	"cannot reach bdp service at",
+}
+
+// bdRequestNeverAnswered reports whether msg, already lowercased, is a bd
+// request that never got an answer from the store (see
+// bdRequestNeverAnsweredMarkers). Such a failure says nothing about the bead,
+// so it is never a miss, and it is a request-level failure the same request
+// split per id would earn again.
+func bdRequestNeverAnswered(msg string) bool {
+	for _, m := range bdRequestNeverAnsweredMarkers {
+		if strings.Contains(msg, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // isBdNoIssueMatch reports whether err is bd's own "no issue(s) found"
@@ -1445,8 +1485,8 @@ func isBdBeadNotFound(err error) bool {
 // bdRequestRefusalMarkers are the phrasings of a store refusing the request
 // itself rather than answering about the ids in it: bd serve's credential and
 // rate-limit answers (wire.ProblemError renders "<op>: bd serve at <url>
-// answered <status> <code>: <detail>"), and the rate-limit codes in their
-// envelopes.
+// answered <status> <code>: <detail>"), the rate-limit codes in their
+// envelopes, and a command cancelled or out of time before it got its answer.
 var bdRequestRefusalMarkers = []string{
 	"answered 401",
 	"answered 403",
@@ -1454,13 +1494,24 @@ var bdRequestRefusalMarkers = []string{
 	"answered 429",
 	"rate_limited",
 	"too many requests",
+	"context canceled",
+	"context deadline exceeded",
 }
 
-// isBdRequestRefusal reports whether err is the store refusing the request
-// itself for its credential or its rate: a 401, 403, 407 or 429 from bd
-// serve. The same request split into one bd process per id goes to the same
-// store with the same credential and earns the same refusal each time, so a
-// caller with a per-id fallback must not take it on this error.
+// bdServerErrorStatus matches a 5xx answer in wire.ProblemError's rendering
+// ("... answered 503 DB_UNAVAILABLE ...").
+var bdServerErrorStatus = regexp.MustCompile(`\banswered 5[0-9][0-9]\b`)
+
+// isBdRequestRefusal reports whether err is a failure of the request itself
+// rather than an answer about the ids in it. It is the set at which bd's
+// multi-id `bd dep list` stops instead of skipping to the next id: bd serve
+// refusing the request (a 401, 403, 407 or 429) or failing it (any 5xx), the
+// request never reaching the store or never getting its answer
+// (bdRequestNeverAnswered: an unreachable server, a failed credential
+// command), and a cancelled or expired command. The same request split into
+// one bd process per id goes to the same store with the same credential and
+// fails the same way each time, so a caller with a per-id fallback must not
+// take it on this error.
 func isBdRequestRefusal(err error) bool {
 	if err == nil {
 		return false
@@ -1471,7 +1522,7 @@ func isBdRequestRefusal(err error) bool {
 			return true
 		}
 	}
-	return false
+	return bdServerErrorStatus.MatchString(msg) || bdRequestNeverAnswered(msg)
 }
 
 // isBdOperationUnsupported reports whether err is bd telling us a backend

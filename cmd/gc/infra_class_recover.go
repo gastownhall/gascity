@@ -510,8 +510,8 @@ type sourceDepReader struct {
 //
 // AN ANSWER WITH NOTHING IN IT IS NOT KEPT. A batch the store failed or
 // refused arrives as an error and fails the run above: BdStore reports a
-// credential or rate-limit refusal as ErrDepListBatchRefused and any other
-// failure as itself, never as an empty map (a backend that refuses the read as
+// request-level failure (a refusal, a server error, an unreachable store) as
+// ErrDepListBatchRefused and any other failure as itself, never as an empty map (a backend that refuses the read as
 // unsupported answers ErrDepListBatchUnsupported, handled above). An empty map
 // with no error is still not proof that no anchor has an edge: a store that
 // drops a batch's anchors would answer it, whatever edges they carry, and the
