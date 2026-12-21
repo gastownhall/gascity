@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -75,7 +76,7 @@ func TestRedirectingWorktreeDoesNotOwnAManagedDoltStore(t *testing.T) {
 	if err == nil {
 		t.Fatalf("admitManagedDoltStart(%q) = nil, want a refusal naming the redirect", worktree)
 	}
-	for _, want := range []string{normalizePathForCompare(worktree), realBeads} {
+	for _, want := range []string{normalizePathForCompare(worktree), strconv.Quote(realBeads)} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("refusal %q does not name %q", err, want)
 		}
@@ -99,7 +100,7 @@ func TestRecoverManagedDoltRefusesRedirectingWorktree(t *testing.T) {
 	if err == nil {
 		t.Fatal("recoverManagedDoltProcess on a redirecting worktree = nil, want a refusal")
 	}
-	if !strings.Contains(err.Error(), realBeads) {
+	if !strings.Contains(err.Error(), strconv.Quote(realBeads)) {
 		t.Errorf("refusal %q does not name the redirect target %q", err, realBeads)
 	}
 	if _, statErr := os.Stat(filepath.Join(worktree, ".beads", "dolt")); !os.IsNotExist(statErr) {
@@ -194,7 +195,7 @@ func TestManagedDoltRefusesRelativeRedirectToADifferentStore(t *testing.T) {
 	if err == nil {
 		t.Fatalf("admitManagedDoltStart(%q) = nil, want a refusal naming the redirect", worktree)
 	}
-	if !strings.Contains(err.Error(), normalizePathForCompare(want)) {
+	if !strings.Contains(err.Error(), strconv.Quote(normalizePathForCompare(want))) {
 		t.Errorf("refusal %q does not name the resolved redirect target %q", err, want)
 	}
 }

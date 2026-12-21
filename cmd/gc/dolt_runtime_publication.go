@@ -66,6 +66,14 @@ func readPublishedDoltRuntimeStateHint(cityPath string) (doltRuntimeState, bool,
 	return doltRuntimeState{}, false, fmt.Errorf("read published dolt runtime state hint: %w", err)
 }
 
+// managedDoltLifecycleOwned classifies who runs the Dolt server behind
+// cityPath's store: true when gc's managed lifecycle does, false when bd, a
+// storage binding or another store (a .beads redirect) does. It is a
+// classification, not an eligibility check, and it answers quietly so the
+// inspect and teardown callers can ask it freely. Whether a scope may start or
+// recover a managed server at all (a city.toml at the path, no redirect) is
+// admitManagedDoltStart's question, and only the paths that create a server ask
+// it. Do not add city-shape conditions here.
 func managedDoltLifecycleOwned(cityPath string) (bool, error) {
 	// A scope whose .beads redirects to another store owns no managed Dolt. This
 	// answers quietly so inspection paths stay quiet; the missing-city.toml case

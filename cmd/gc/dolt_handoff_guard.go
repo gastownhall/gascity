@@ -38,7 +38,7 @@ func managedDoltRedirectRefusal(cityPath string) error {
 	beadsDir := filepath.Join(cityPath, ".beads")
 	target := beadsRedirectTarget(beadsDir)
 	if target != "" && !samePath(target, beadsDir) {
-		return fmt.Errorf("managed Dolt refused for %s: its .beads is a redirect to %s, so the store lives there and not here (run against that store's city)",
+		return fmt.Errorf("managed Dolt refused for %s: its .beads is a redirect to %q, so the store lives there and not here (run against that store's city)",
 			cityPath, target)
 	}
 	return nil
