@@ -197,9 +197,10 @@ func TestProxiedNativeSafety(t *testing.T) {
 	// Unless only bd can use the proxy's data port (a bd from beads v1.4.0
 	// on): the lane can never serve such a proxy, and its settled answer is
 	// the declared refusal. The no-spawn rows below are still about the lane —
-	// its escalation ladder runs before that refusal — and so are the library
-	// rows, which open the library against a STOPPED proxy. The rows that need a
-	// served lane or a plain MySQL session on the data port give way to
+	// what its observation commands start, and who starts a server once the
+	// operator does — and so are the library rows, which open the library
+	// against a STOPPED proxy. The rows that need a served lane or a plain
+	// MySQL session on the data port give way to
 	// bd-only-port-refuses-the-library.
 	payload, result := readBeadsStorePayload(t, lane, cityRoot, "the safety city")
 	fixture.assertLaneSettled(t, payload, result, "the safety city did not settle, so none of these rows would be about the lane")
@@ -239,10 +240,19 @@ func TestProxiedNativeSafety(t *testing.T) {
 
 	t.Run("no-spawn", func(t *testing.T) {
 		// The claim. Every Dolt SERVER under this city must have been started by
-		// bd's proxy, never by gc — including through the escalation path, which
-		// is the one place gc asks for a Dolt child to exist at all. So the row
-		// stops the proxy first and then drives the flag-on lane, which spends its
-		// one ping, and bd starts a fresh Dolt behind it.
+		// bd's proxy, never by gc, and gc's observation commands start none at
+		// all. So the row stops the proxy and runs in two halves:
+		//
+		//   observation   `gc status --json` and `gc doctor --json` against the
+		//                 stopped city. They verify the stopped proxy and never
+		//                 recover it, so the sentinel must record NO Dolt server
+		//                 from any parent, and no bd ping or `bd dolt stop` may be
+		//                 spent. A gc that started a server here would break the
+		//                 verify-only contract whoever the server's parent was.
+		//   explicit start the operator's own `bd ping`. This is the positive
+		//                 control for the process owner: it must produce a Dolt
+		//                 server (so the zero above is not the instrument being
+		//                 blind), and every server it produces must be bd's.
 		if out, err := helpers.RunGC(env, cityRoot, "stop", cityRoot); err != nil {
 			t.Logf("gc stop: %v\n%s", err, out)
 		}
@@ -256,21 +266,41 @@ func TestProxiedNativeSafety(t *testing.T) {
 		if err != nil {
 			t.Logf("gc status --json after the stop: %v\n%s", err, out)
 		}
-		// And a doctor pass, so the lane has certainly opened a store and has
-		// certainly run its own dolt checks in the same window.
-		if _, _, ok := fixture.tryAccount(t, "the restarted safety city"); !ok {
-			t.Logf("doctor reported no beads-store result after the restart")
+		// And a doctor pass, so the lane has certainly been asked to open a store
+		// and has certainly run its own dolt checks in the same window.
+		if _, _, ok := fixture.tryAccount(t, "the stopped safety city"); ok {
+			t.Logf("doctor reported a beads-store result for the stopped city")
 		}
 
-		invocations := sentinel.Invocations()
-		t.Logf("after a stop and a flag-on open: %d bd fork(s) (%d ping), %d dolt exec(s):\n%s",
-			bdCalls.Count(), bdCalls.Count("ping"), len(invocations), sentinel.Describe())
+		observed := sentinel.Invocations()
+		t.Logf("observation of the stopped city: %d bd fork(s) (%d ping, %d dolt stop), %d dolt exec(s):\n%s",
+			bdCalls.Count(), bdCalls.Count("ping"), bdCalls.Count("dolt", "stop"), len(observed), sentinel.Describe())
+		if bdCalls.Count("ping") != 0 || bdCalls.Count("dolt", "stop") != 0 {
+			t.Errorf("observation of a stopped city spent %d ping(s) and %d `bd dolt stop`; status and doctor verify a stopped proxy and never recover it:\n%s",
+				bdCalls.Count("ping"), bdCalls.Count("dolt", "stop"), bdCalls.Describe())
+		}
+		for _, i := range observed {
+			if i.IsServer() {
+				t.Errorf("observation of a stopped city started a Dolt server (parent %q, ppid=%s, argv=%v); status and doctor start no server of any owner",
+					i.ParentCommand(), i.PPID, i.Argv)
+			}
+		}
+		if proxies, servers := doltFamilyPIDs(t, cityRoot); len(proxies)+len(servers) > 0 {
+			t.Errorf("observation of a stopped city left a bd proxy %v and Dolt server %v running, though gc stop had left none", proxies, servers)
+		}
+
+		// The explicit start. Everything from here is the operator's, so the
+		// window is the sentinel's log from this point.
+		sentinel.Reset()
+		fixture.restart(t, "the safety city's explicit start")
+		started := sentinel.Invocations()
+		t.Logf("after the explicit start: %d dolt exec(s):\n%s", len(started), sentinel.Describe())
 
 		// Stated as "only bd may" rather than "gc may not". The stronger form is
 		// also the honest one: a Dolt server under this city started by anything
 		// that is not bd's proxy child is a second owner for bd's process,
 		// whichever binary it turned out to be.
-		for _, i := range invocations {
+		for _, i := range started {
 			if !i.IsServer() {
 				continue
 			}
@@ -280,7 +310,7 @@ func TestProxiedNativeSafety(t *testing.T) {
 			}
 		}
 		if servers := sentinel.CountWhere(helpers.SentinelDoltInvocation.IsServer); servers == 0 {
-			t.Errorf("no Dolt server was started at all in this window, so the row proved nothing: the escalation is supposed to make BD start one:\n%s",
+			t.Errorf("no Dolt server was started by the explicit start, so the row proved nothing about who starts one:\n%s",
 				sentinel.Describe())
 		}
 	})
@@ -288,8 +318,8 @@ func TestProxiedNativeSafety(t *testing.T) {
 	// The library's OWN fence (round4 missed low; plan P2-16, design 5.2 U12).
 	//
 	// The two rows above are about gc's commands, and every command opens the
-	// library only after admission has pinged bd's proxy — so the linked
-	// library never dials a dead port there, and its auto-start fence
+	// library only after admission has verified bd's proxy is live — so the
+	// linked library never dials a dead port there, and its auto-start fence
 	// (BEADS_DOLT_SERVER_MODE=1 makes the server externally managed,
 	// BEADS_DOLT_AUTO_START=0 opts out; beads v1.3.0 internal/storage/dolt/open.go:215 resolveAutoStart)
 	// is never exercised. A beads bump that stopped honouring it would pass

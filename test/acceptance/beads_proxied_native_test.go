@@ -13,11 +13,22 @@
 // root — and reads gc's answer back through two independent instruments:
 //
 //   - the recording BD_BIN shim, which counts EVERY bd fork whatever spawned it,
-//     so "at most one ping and one recover per generation" is a measurement
-//     rather than a claim about code; and
+//     so "observation spends no ping and no recover" is a measurement rather
+//     than a claim about code; and
 //   - the `beads-store` payload of the real `gc doctor --json` front door, which
 //     carries the store gc opened, the generation it pinned, and the typed
 //     verdict if it declined.
+//
+// The observation contract: `gc status` and `gc doctor` VERIFY a stopped or
+// struggling proxy and never recover it. They do not ping it, do not ask bd to
+// stop or restart it, and start no Dolt of any owner. So every disturbance row
+// below has two halves. The first is observation: the commands run against the
+// disturbed city and the rows assert they spent no ping and no `bd dolt stop`
+// and left nothing running (observe). The second is an explicit start: the
+// operator's own `bd ping` brings bd's proxy back (restart), and only then must
+// the lane settle again, on a generation that is not the one that died. A
+// restart therefore has to be PROVEN by that explicit start, never inferred
+// from an observation having happened.
 //
 // What these rows deliberately do NOT do is script an endpoint. A scripted probe
 // can produce any verdict on demand and proves only that the switch statement
@@ -287,14 +298,17 @@ func (c *proxiedNativeCity) tryAccount(t *testing.T, label string) (beadsStorePa
 	return beadsStorePayloadDoc{}, doctorCheckResult{}, false
 }
 
-// laneServesNatively answers the question without opening a store diagnostic at
-// all: on this city `gc status --json` costs ZERO bd forks when the split store
-// serves the session snapshot and eight when the bd front door does.
+// laneServesNatively answers whether the flag-on lane serves a native store,
+// for the rows that break the scope badly enough that doctor cannot report a
+// beads-store result, and returns the census of the status read.
 //
-// It exists for the rows that break the scope badly enough that doctor cannot
-// report a beads-store result. The fork census is the one instrument that still
-// works when bd itself cannot read the scope's proxy record, and the count is
-// the same fact the P2-14 gate is built on.
+// The answer is doctor's account of the store it opened, not the fork census.
+// Before the observation contract a census of zero forks meant "the split
+// store served the snapshot natively"; now a stopped or unverifiable proxy also
+// costs zero forks, because observation declines it without opening anything,
+// so zero forks no longer tells a native read from a declined one. A beads-store
+// result naming a NativeDoltStore is the one answer that is a native read, and
+// its absence (no payload at all) is the declined answer.
 func (c *proxiedNativeCity) laneServesNatively(t *testing.T, label string) (native bool, census proxiedForkCensus) {
 	t.Helper()
 	c.reset(t)
@@ -303,19 +317,81 @@ func (c *proxiedNativeCity) laneServesNatively(t *testing.T, label string) (nati
 		t.Logf("%s: gc status --json exited non-zero: %v\n%s", label, err, out)
 	}
 	census = c.census(t)
-	return census.Total == 0, census
+	payload, _, ok := c.tryAccount(t, label)
+	return ok && payload.Store == "NativeDoltStore", census
 }
 
-// admit drives the lane's admission through `gc status --json` (the census
-// counts the bd verbs it spent), then reads the payload of the store it
-// settled on through doctor, which now finds a live proxy.
-func (c *proxiedNativeCity) admit(t *testing.T, label string) (beadsStorePayloadDoc, doctorCheckResult, proxiedForkCensus) {
+// observe drives the two observation commands against a disturbed city —
+// `gc status --json`, then `gc doctor --json` — and holds them to the
+// verify-only contract: neither may spend a bd ping or a `bd dolt stop`, and
+// neither may start a bd proxy or a Dolt server under the city. (What a
+// disturbance itself left running, such as the Dolt child a SIGKILLed proxy
+// orphans, is not observation's doing, so the check is against the processes
+// that were there before it, not against an empty table.) It
+// returns the census of the status read and whatever beads-store payload doctor
+// managed to report (none when the store is stopped, which is the expected
+// answer and not a failure).
+func (c *proxiedNativeCity) observe(t *testing.T, label string) (census proxiedForkCensus, payload beadsStorePayloadDoc, result doctorCheckResult, reported bool) {
 	t.Helper()
 	c.reset(t)
+	beforeProxies, beforeServers := doltFamilyPIDs(t, c.root)
 	if out, err := helpers.RunGC(c.lane, c.root, "status", "--json"); err != nil {
 		t.Logf("%s: gc status --json exited non-zero: %v\n%s", label, err, out)
 	}
-	census := c.census(t)
+	census = c.census(t)
+	payload, result, reported = c.tryAccount(t, label)
+	spent := c.census(t)
+	t.Logf("%s: observation spent %s (status alone: %s); doctor reported a beads-store payload: %v", label, spent, census, reported)
+	if spent.Pings != 0 || spent.DoltStops != 0 {
+		t.Errorf("%s: observation spent %s; status and doctor verify a stopped or struggling proxy and never recover it, so a ping or a `bd dolt stop` is the recovery they must not perform:\n%s",
+			label, spent, c.calls.Describe())
+	}
+	proxies, servers := doltFamilyPIDs(t, c.root)
+	if started := pidsNotIn(proxies, beforeProxies); len(started) > 0 {
+		t.Errorf("%s: observation started bd proxy %v; status and doctor start nothing", label, started)
+	}
+	if started := pidsNotIn(servers, beforeServers); len(started) > 0 {
+		t.Errorf("%s: observation started Dolt server %v; status and doctor start nothing", label, started)
+	}
+	return census, payload, result, reported
+}
+
+// restart is the explicit start path: the operator's own `bd ping`, which is the
+// verb that brings bd's proxy and its Dolt child back. It is the only thing a
+// disturbance row lets start them, and it fails the row if the start does not
+// produce a NEW bd proxy and a Dolt server behind it (a process that outlived
+// the disturbance does not count as started), so the lane settling afterwards
+// is evidence about the start and not about an observation.
+func (c *proxiedNativeCity) restart(t *testing.T, label string) {
+	t.Helper()
+	beforeProxies, _ := doltFamilyPIDs(t, c.root)
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		out, err := c.bd(t, "ping")
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: the explicit start (`bd ping`) never succeeded: %v\n%s", label, err, out)
+		}
+		t.Logf("%s: bd ping: %v\n%s", label, err, out)
+		time.Sleep(time.Second)
+	}
+	proxies, servers := doltFamilyPIDs(t, c.root)
+	if len(pidsNotIn(proxies, beforeProxies)) == 0 || len(servers) == 0 {
+		t.Fatalf("%s: `bd ping` returned but started no new bd proxy (proxies now %v, were %v) or left no Dolt server (%v), so nothing was started", label, proxies, beforeProxies, servers)
+	}
+}
+
+// admit is one disturbance row's whole recovery arc: observe the disturbed
+// city under the verify-only contract (observe), start bd's proxy with the
+// explicit start path (restart), then read the payload of the store the lane
+// settled on through doctor. The census returned is the observation's, which is
+// the part of the arc gc itself spends.
+func (c *proxiedNativeCity) admit(t *testing.T, label string) (beadsStorePayloadDoc, doctorCheckResult, proxiedForkCensus) {
+	t.Helper()
+	census, _, _, _ := c.observe(t, label)
+	c.restart(t, label)
 	payload, result := c.account(t, label)
 	return payload, result, census
 }
@@ -519,8 +595,10 @@ func TestProxiedNativeLifecycle(t *testing.T) {
 
 	t.Run("stop-ping-repin", func(t *testing.T) {
 		// The operator move. `bd dolt stop` retires the proxy AND its Dolt child
-		// and removes the record, which is the "absent record" arm: one ping, and
-		// the lane re-pins to whatever bd produced rather than demoting.
+		// and removes the record, which is the "absent record" arm. Observation
+		// verifies that and starts nothing: no ping, no recover, no process. The
+		// operator's explicit `bd ping` is what brings the proxy back, and the
+		// lane then re-pins to whatever bd produced rather than demoting.
 		if out, err := c.bd(t, "dolt", "stop"); err != nil {
 			t.Fatalf("bd dolt stop: %v\n%s", err, out)
 		}
@@ -531,15 +609,7 @@ func TestProxiedNativeLifecycle(t *testing.T) {
 		payload, result, census := c.admit(t, "a city whose proxy was stopped")
 		t.Logf("stop-ping-repin: %s; store=%q %s", census, payload.Store, describeProxiedAccount(payload))
 
-		generation := c.assertLaneSettled(t, payload, result, "the lane did not re-pin after a stop")
-		if census.Pings != 1 {
-			t.Errorf("a stopped proxy cost %d ping(s), want exactly 1 — bd either adopts or restarts its proxy, and one ask is the whole escalation an absent record is worth:\n%s",
-				census.Pings, c.calls.Describe())
-		}
-		if census.DoltStops != 0 {
-			t.Errorf("a stopped proxy cost %d `bd dolt stop`; recover is for a zombie, not for an absent record:\n%s",
-				census.DoltStops, c.calls.Describe())
-		}
+		generation := c.assertLaneSettled(t, payload, result, "the lane did not re-pin after the explicit start of a stopped proxy")
 		if generation == baseGeneration {
 			t.Errorf("the lane re-pinned to the same generation %q across a full stop/start; the generation is {pid,birth} and cannot survive one", generation)
 		}
@@ -549,7 +619,9 @@ func TestProxiedNativeLifecycle(t *testing.T) {
 	t.Run("dead-record-one-ping", func(t *testing.T) {
 		// SIGKILL the proxy itself. Nothing cleans up, so the record survives and
 		// names a pid that is gone: the "dead record" arm, decided from the
-		// process table with no dial at all, and worth exactly one ping.
+		// process table with no dial at all. Observation verifies it and spends
+		// no ping; the one ping this row is named for is the operator's explicit
+		// start.
 		proxies, _ := doltFamilyPIDs(t, c.proxyDir)
 		if len(proxies) == 0 {
 			t.Fatalf("no bd proxy under %s to kill", c.proxyDir)
@@ -570,13 +642,7 @@ func TestProxiedNativeLifecycle(t *testing.T) {
 		payload, result, census := c.admit(t, "a city whose proxy was killed")
 		t.Logf("dead-record-one-ping: %s; store=%q %s", census, payload.Store, describeProxiedAccount(payload))
 
-		generation := c.assertLaneSettled(t, payload, result, "the lane did not recover from a dead record")
-		if census.Pings != 1 {
-			t.Errorf("a dead record cost %d ping(s), want exactly 1:\n%s", census.Pings, c.calls.Describe())
-		}
-		if census.DoltStops != 0 {
-			t.Errorf("a dead record cost %d `bd dolt stop`, want 0:\n%s", census.DoltStops, c.calls.Describe())
-		}
+		generation := c.assertLaneSettled(t, payload, result, "the lane did not settle after the explicit start over a dead record")
 		if generation == baseGeneration {
 			t.Errorf("the lane re-pinned to the killed generation %q", generation)
 		}
@@ -585,8 +651,8 @@ func TestProxiedNativeLifecycle(t *testing.T) {
 
 	// Both child-crash exits. On the pinned bd both retire the proxy with its
 	// child, so the record it leaves behind names a pid that is gone: the
-	// DEAD-RECORD arm, decided from the process table with no dial, worth
-	// exactly one ping.
+	// DEAD-RECORD arm, decided from the process table with no dial. Observation
+	// spends nothing on it; the explicit `bd ping` is the one start.
 	//
 	//   kill -9    the proxy goes with its child.
 	//   kill -TERM a clean child exit. bd v1.3.0 left the proxy up with a data
@@ -598,9 +664,7 @@ func TestProxiedNativeLifecycle(t *testing.T) {
 		baseGeneration = c.childCrashRow(t, childCrashExpectation{
 			signal:    syscall.SIGKILL,
 			label:     "kill -9",
-			pings:     1,
-			doltStops: 0,
-			mechanism: "the proxy goes down with its child, so its record names a dead pid and one ping is the whole escalation a dead record is worth",
+			mechanism: "the proxy goes down with its child, so its record names a dead pid, which observation verifies from the process table and does not recover",
 		}, baseGeneration)
 	})
 
@@ -608,9 +672,7 @@ func TestProxiedNativeLifecycle(t *testing.T) {
 		baseGeneration = c.childCrashRow(t, childCrashExpectation{
 			signal:    syscall.SIGTERM,
 			label:     "kill -TERM",
-			pings:     1,
-			doltStops: 0,
-			mechanism: "bd retires the proxy when its Dolt child exits cleanly (beads#6937), so its record names a dead pid and one ping is the whole escalation a dead record is worth",
+			mechanism: "bd retires the proxy when its Dolt child exits cleanly (beads#6937), so its record names a dead pid, which observation verifies from the process table and does not recover",
 		}, baseGeneration)
 	})
 
@@ -760,23 +822,20 @@ func TestProxiedNativeLifecycle(t *testing.T) {
 	})
 }
 
-// childCrashExpectation is one crash exit and the bd spend it is allowed.
+// childCrashExpectation is one crash exit and why its record is dead.
 type childCrashExpectation struct {
 	signal    syscall.Signal
 	label     string
-	pings     int
-	doltStops int
 	mechanism string
 }
 
 // childCrashRow kills the Dolt child behind bd's proxy and reads back both how
 // the lane classified it and what it spent doing so.
 //
-// The counts are asserted EXACTLY, not as upper bounds, and both directions
-// matter. Over budget means the ladder is spending a rung twice — the failure the
-// generation sets exist to prevent. Under budget means the escalation this host
-// actually produces has changed shape, which is the fact this row exists to
-// record and not something to wave through.
+// Observation (observe, through admit) is held to spending nothing: no ping, no
+// `bd dolt stop`, and no process left running. Recovery is then the explicit
+// `bd ping` (restart), and the lane must settle on a generation other than the
+// one whose Dolt child was killed.
 func (c *proxiedNativeCity) childCrashRow(t *testing.T, want childCrashExpectation, baseGeneration string) string {
 	t.Helper()
 	proxies, servers := doltFamilyPIDs(t, c.proxyDir)
@@ -798,15 +857,32 @@ func (c *proxiedNativeCity) childCrashRow(t *testing.T, want childCrashExpectati
 	payload, result, census := c.admit(t, "a city whose dolt child took "+want.label)
 	t.Logf("%s: %s; store=%q %s", want.label, census, payload.Store, describeProxiedAccount(payload))
 
-	if census.Pings != want.pings || census.DoltStops != want.doltStops {
-		t.Errorf("%s cost %s, want %d ping(s) and %d `bd dolt stop`: %s\n%s",
-			want.label, census, want.pings, want.doltStops, want.mechanism, c.calls.Describe())
+	// admit's observation already failed the row on a ping or a `bd dolt stop`;
+	// this restates the reading with the mechanism that explains it.
+	if census.Pings != 0 || census.DoltStops != 0 {
+		t.Errorf("%s: observation cost %s, want 0 ping(s) and 0 `bd dolt stop`: %s\n%s",
+			want.label, census, want.mechanism, c.calls.Describe())
 	}
-	generation := c.assertLaneSettled(t, payload, result, want.label+": the lane did not come back after the escalation")
+	generation := c.assertLaneSettled(t, payload, result, want.label+": the lane did not come back after the explicit start")
 	if generation == baseGeneration {
 		t.Errorf("%s: the lane is still pinned to generation %q, which no longer has a Dolt child behind it", want.label, generation)
 	}
 	return generation
+}
+
+// pidsNotIn returns the pids in a that b does not contain.
+func pidsNotIn(a, b []int) []int {
+	have := make(map[int]bool, len(b))
+	for _, pid := range b {
+		have[pid] = true
+	}
+	var out []int
+	for _, pid := range a {
+		if !have[pid] {
+			out = append(out, pid)
+		}
+	}
+	return out
 }
 
 // namesNotIn returns the members of a that b does not contain.
