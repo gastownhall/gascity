@@ -1520,7 +1520,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   credential-refresh, authorization and connection failures, and any
   request-level refusal, are no longer misses. gc also stops a batched
   `bd dep list` on the same failures bd's own batch stops on (any 5xx, an
-  unreachable server, a failed credential command, a cancelled or expired
+  unreachable server, a failed credential command, a canceled or expired
   command) instead of retrying it with one `bd dep list` per bead.
 
 - **A refused batched dep list is an error, not "no edges".** A multi-id

@@ -1395,7 +1395,7 @@ func isBdNotFound(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	if bdRequestNeverAnswered(msg) || isBdRequestRefusal(err) {
+	if isBdRequestRefusal(err) {
 		return false
 	}
 	return strings.Contains(msg, "not found") ||
@@ -1486,7 +1486,7 @@ func isBdBeadNotFound(err error) bool {
 // itself rather than answering about the ids in it: bd serve's credential and
 // rate-limit answers (wire.ProblemError renders "<op>: bd serve at <url>
 // answered <status> <code>: <detail>"), the rate-limit codes in their
-// envelopes, and a command cancelled or out of time before it got its answer.
+// envelopes, and a command canceled or out of time before it got its answer.
 var bdRequestRefusalMarkers = []string{
 	"answered 401",
 	"answered 403",
@@ -1508,7 +1508,7 @@ var bdServerErrorStatus = regexp.MustCompile(`\banswered 5[0-9][0-9]\b`)
 // refusing the request (a 401, 403, 407 or 429) or failing it (any 5xx), the
 // request never reaching the store or never getting its answer
 // (bdRequestNeverAnswered: an unreachable server, a failed credential
-// command), and a cancelled or expired command. The same request split into
+// command), and a canceled or expired command. The same request split into
 // one bd process per id goes to the same store with the same credential and
 // fails the same way each time, so a caller with a per-id fallback must not
 // take it on this error.
@@ -4242,11 +4242,14 @@ func (s *BdStore) DepListBatch(ids []string) (map[string][]Dep, error) {
 		// warning) rather than failing. A failure is the request failing, and
 		// its text may still carry those warnings, so a not-found match on it
 		// would read a refused request as "no anchor has edges".
-		if isBdRequestRefusal(err) {
-			return nil, fmt.Errorf("batch dep list: %w: %w", ErrDepListBatchRefused, err)
-		}
+		// Unsupported is checked first: a backend that does not implement
+		// the read may say so inside a 5xx, and that answer must still take
+		// the per-anchor fallback rather than read as a refusal.
 		if isBdOperationUnsupported(err) {
 			return nil, fmt.Errorf("batch dep list: %w: %w", ErrDepListBatchUnsupported, err)
+		}
+		if isBdRequestRefusal(err) {
+			return nil, fmt.Errorf("batch dep list: %w: %w", ErrDepListBatchRefused, err)
 		}
 		return nil, fmt.Errorf("batch dep list: %w", err)
 	}

@@ -1025,19 +1025,19 @@ func infraPurgeInboundEdges(source beads.WorkStore, reader *sourceDepReader, row
 	return inbound, nil
 }
 
-// infraPurgeInboundEdgesInBatches reads the outbound edges of every row of
-// all, infraPurgeBatchChunk rows at a time, and keeps the edges into a
-// selected row. It reports false, with no map, when the answer cannot stand
-// for the store's edges: the store cannot batch, or a batch answered nothing.
-// A failed or refused batch is an error, never an empty map (BdStore reports
-// a request-level failure as ErrDepListBatchRefused), and fails the run. An empty map with no error is still not proof that no anchor has an
-// edge: a store that drops a batch's anchors would answer it, whatever edges
-// they carry. These are the edges `bd delete --force` would rewrite the
-// neighbors over, so such an answer is set aside, as
-// sourceDepReader.prefetch sets it aside, and with it every batch before it:
-// a partial answer would read the edges it lost as none. The price is
-// prefetch's too: on a store that omits edge-free anchors, a batch of rows
-// with no edges sends the run to the per-row reads.
+// infraPurgeInboundEdgesInBatches reads the outbound edges of every row of all,
+// infraPurgeBatchChunk rows at a time, and keeps the edges into a selected row.
+// It reports false, with no map, when the answer cannot stand for the store's
+// edges: the store cannot batch, or a batch answered nothing. A failed or
+// refused batch is an error, never an empty map (BdStore reports a
+// request-level failure as ErrDepListBatchRefused), and fails the run. An empty
+// map with no error is still not proof that no anchor has an edge: a store that
+// drops a batch's anchors would answer it, whatever edges they carry. These are
+// the edges `bd delete --force` would rewrite the neighbors over, so such an
+// answer is set aside, as sourceDepReader.prefetch sets it aside, and with it
+// every batch before it: a partial answer would read the edges it lost as none.
+// The price is prefetch's too: on a store that omits edge-free anchors, a batch
+// of rows with no edges sends the run to the per-row reads.
 func infraPurgeInboundEdgesInBatches(batch beads.DependencyBatchLister, selected map[string]bool, all []beads.Bead) (map[string][]beads.Dep, bool, error) {
 	inbound := map[string][]beads.Dep{}
 	for start := 0; start < len(all); start += infraPurgeBatchChunk {

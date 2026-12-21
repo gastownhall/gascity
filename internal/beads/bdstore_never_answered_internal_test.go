@@ -18,6 +18,7 @@ func TestBdRequestNeverAnsweredIsNotAMiss(t *testing.T) {
 		"connect":             "resolving tst-a: cannot reach bd serve at https://store.example.test: dial tcp: lookup store.example.test: no such host",
 		"dolt-cred-cmd":       "opening store: credential command failed: exit status 127: sh: 1: gc-dolt-cred: not found",
 		"refused-401":         "show: bd serve at https://store.example.test answered 401 unauthenticated: api key not found",
+		"refused-401-suffix":  "show: bd serve at https://store.example.test answered 401 unauthenticated: api key: not found",
 	}
 	for name, msg := range never {
 		env := fmt.Sprintf(`{"error":%q,"schema_version":1}`, msg)

@@ -48,11 +48,11 @@ var ErrDepListBatchUnsupported = errors.New("batched dep-edge read unsupported b
 // request rather than over any one anchor: the store refused it for its
 // credential or its rate (a 401, 403, 407 or 429 from bd serve), failed it
 // (a 5xx), or never answered it (unreachable, a failed credential command, a
-// cancelled or expired command). It is the set at which bd's own multi-id
+// canceled or expired command). It is the set at which bd's own multi-id
 // `bd dep list` stops. A caller must not answer it with per-anchor reads: they
 // go to the same store with the same credential, one request per anchor, and
 // each fails the same way.
-var ErrDepListBatchRefused = errors.New("batched dep-edge read refused by the store")
+var ErrDepListBatchRefused = errors.New("batched dep-edge read failed as a request")
 
 // DepListBatchFor returns the batched dep-edge reader behind store, if any.
 //
