@@ -16,8 +16,6 @@ import (
 	"github.com/gastownhall/gascity/internal/testutil"
 )
 
-var errStalledBeadNotImplemented = errors.New("stalled-bead alarm is not implemented")
-
 func TestBeadsCommandRegistersStallCheck(t *testing.T) {
 	t.Parallel()
 

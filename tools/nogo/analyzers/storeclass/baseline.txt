@@ -162,6 +162,8 @@ cmd/gc/beads_proxied_native.go	proxiedNativeStoreOpenerForScope	raw-result	1
 cmd/gc/beads_proxied_native.go	proxiedPrefixAgreement	raw-param	2
 cmd/gc/beads_quiescence.go	withoutSuspendedRigs	raw-param	1
 cmd/gc/beads_quiescence.go	withoutSuspendedRigs	raw-result	1
+cmd/gc/beads_stall_check.go	runBeadsStallCheck	mint	1
+cmd/gc/beads_stall_check.go	stallCheckOptions	raw-field	1
 cmd/gc/build_desired_state.go	ContinuationClaimCandidate	raw-field	1
 cmd/gc/build_desired_state.go	DesiredStateResult	raw-field	1
 cmd/gc/build_desired_state.go	appendAssignedUnique	raw-param	2

@@ -280,6 +280,29 @@ func (s *EpisodeStore) Save(ep Episode) error {
 	return nil
 }
 
+// TrackedBeadIDs returns the ID of every bead that has an open tracking bead,
+// in no particular order and without duplicates. A tracking bead with no
+// stalled-bead ID is an error, not a skip: Load and Clear could never reach it.
+func (s *EpisodeStore) TrackedBeadIDs() ([]string, error) {
+	found, err := s.store.List(beads.ListQuery{Type: EpisodeBeadType})
+	if err != nil {
+		return nil, fmt.Errorf("listing stalled-bead episodes: %w", err)
+	}
+	seen := make(map[string]bool, len(found))
+	ids := make([]string, 0, len(found))
+	for _, b := range found {
+		id := b.Metadata[stalledBeadIDKey]
+		if id == "" {
+			return nil, fmt.Errorf("stalled-bead episode %q has no %s", b.ID, stalledBeadIDKey)
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
 // Clear ends the episode for beadID by closing its tracking bead, which keeps
 // the history. Clearing when no episode exists is a no-op.
 func (s *EpisodeStore) Clear(beadID string) error {

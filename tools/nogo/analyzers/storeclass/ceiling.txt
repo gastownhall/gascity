@@ -5,8 +5,8 @@
 # coordinator decision, made by hand, and visible in review.
 cmd/gc	cache-peel	20
 cmd/gc	cap-assert	98
-cmd/gc	mint	164
-cmd/gc	raw-field	177
+cmd/gc	mint	165
+cmd/gc	raw-field	178
 cmd/gc	raw-param	1076
 cmd/gc	raw-result	268
 cmd/gc	raw-type	4

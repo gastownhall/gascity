@@ -438,6 +438,7 @@ gc beads
 | [gc beads list](#gc-beads-list) | List beads (API-routed with bd fallback) |
 | [gc beads metadata-cas](#gc-beads-metadata-cas) | Atomically compare and set one metadata key in an exact local store |
 | [gc beads show](#gc-beads-show) | Show a single bead (API-routed with bd fallback) |
+| [gc beads stall-check](#gc-beads-stall-check) | Alarm once per continuous stall of an in_progress bead |
 
 ## gc beads city
 
@@ -688,6 +689,31 @@ gc beads show ga-abc --format=json
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--format` | string | `text` | output format: text or json |
+
+## gc beads stall-check
+
+Scan every in_progress bead in the city and rig stores once and alarm on
+each one whose updated_at is older than its priority's threshold.
+
+The first sweep to see a continuous stall sends one mail to [session]
+escalation_to and writes one STALL-ALARM line to stdout. Later sweeps stay
+quiet about that stall until the bead's updated_at changes or it leaves
+in_progress; a stall whose mail failed is retried by the next sweep. With
+escalation_to unset the command only writes the STALL-ALARM lines.
+
+Thresholds come from [stalled_beads] in city.toml. The command records its
+state on separate tracking beads and never changes the stalled bead or
+recovers it.
+
+```
+gc beads stall-check
+```
+
+**Example:**
+
+```
+gc beads stall-check
+```
 
 ## gc build-image
 
