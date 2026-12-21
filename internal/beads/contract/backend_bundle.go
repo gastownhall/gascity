@@ -106,10 +106,11 @@ func RecognizeBackend(backend string) error {
 // (selfSufficientLibraryBackends); a library registration alone is not enough.
 //
 // Registration is read from the library's registry directly rather than
-// mirrored into gc's: a build that wires nothing — OSS — sees no extension
-// names at all, and a name a build's distribution wiring registers with the
-// library (process-start wiring that precedes every metadata read) needs no
-// gc-side copy. Self-sufficiency is not read from the library: the
+// mirrored into gc's: a process sees exactly the names its distribution
+// wiring registered with the library (gc's startup path registers "http"
+// before dispatch, so before every metadata read), and such a name needs no
+// gc-side copy. A process that ran no wiring — a unit test that never enters
+// gc's startup path — sees no extension names at all. Self-sufficiency is not read from the library: the
 // selfSufficientLibraryBackends allowlist is a deliberate gc-side vetting
 // gate, so a backend a library newly registers keeps the preflight verdict and
 // the bd front door until gc vets its open and lists it there. gc treats an

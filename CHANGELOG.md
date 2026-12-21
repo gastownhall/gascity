@@ -1108,6 +1108,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **gc recognizes a workspace connected to `bd serve` (backend `http`).** A
+  city or rig whose `.beads/metadata.json` names backend `http` (a workspace
+  `bd connect` converted) failed every env projection with an unknown-backend
+  error. gc now registers the beads library's http backend at startup, so such
+  a scope is a library extension: gc projects no backend env for it and bd
+  reads its own metadata and credentials. With `[beads] native_transport` at
+  its default (`auto`), gc opens the store in process through that backend,
+  and a failed open is an error rather than a fallback to the bd CLI; set
+  `native_transport = "off"` to send every store operation through bd. A
+  batched dep-edge read the in-process store fails as a request (refused, a
+  server error, unreachable, a failed credential) is reported as a refused
+  batch, as it already is for bd, rather than retried one anchor at a time.
+
 - **`gc doctor` reports the city's bd against the supported bd range
   (`bd-version-range`).** For a city whose stores run bd, the check reads
   the bd the city runs (its `[workspace.env]` `BD_BIN`/`PATH` pin, else bd on

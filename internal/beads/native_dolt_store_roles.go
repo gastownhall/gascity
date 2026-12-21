@@ -296,7 +296,12 @@ const nativeDepListBatchChunk = nativeServerEdgeAnchorCap
 // A FAILED CHUNK FAILS THE CALL. The partial map is dropped rather than returned
 // alongside the error, because a caller that walks it reads the anchors the
 // failure cost it as beads with no edges — a dropped link presenting as a clean
-// graph is the one answer no dependency walk can survive.
+// graph is the one answer no dependency walk can survive. A chunk that failed
+// as a request (isBdRequestRefusal: a refusal, a server error, an unreachable
+// store, a failed credential, a cancelled or expired context — the library's
+// http backend renders those as bd does) is ErrDepListBatchRefused, so a
+// caller does not answer it with one per-anchor read after another against the
+// same store.
 func (s *NativeDoltStore) DepListBatch(ids []string) (map[string][]Dep, error) {
 	out := make(map[string][]Dep, len(ids))
 	for start := 0; start < len(ids); start += nativeDepListBatchChunk {
@@ -320,6 +325,9 @@ func (s *NativeDoltStore) DepListBatch(ids []string) (map[string][]Dep, error) {
 			return nil
 		})
 		if err != nil {
+			if isBdRequestRefusal(err) {
+				return nil, fmt.Errorf("listing the dep edges of %d anchor(s) starting at %q: %w: %w", len(chunk), chunk[0], ErrDepListBatchRefused, err)
+			}
 			return nil, fmt.Errorf("listing the dep edges of %d anchor(s) starting at %q: %w", len(chunk), chunk[0], err)
 		}
 	}

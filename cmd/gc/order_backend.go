@@ -21,8 +21,8 @@ import (
 // is the scope's own answer even when it names nothing. A scope with no
 // backend named anywhere uses the city's configured [beads] backend, which
 // defaults to dolt. Metadata is read raw rather than through the validating
-// loader, because that loader refuses a backend this build does not project
-// (http on a build that wires no remote backend), and an order's
+// loader, because that loader refuses a backend this process does not project
+// (http in a process that registered no remote backend), and an order's
 // applicability must still be answerable there.
 func orderScopeBackend(cityPath, scopeRoot string) string {
 	if strings.TrimSpace(scopeRoot) == "" {
