@@ -1333,6 +1333,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **API: list responses read each work store once for active beads, and
+  back off a store whose read fails.** `GET /sessions`, `GET /v0/sessions`
+  and `GET /agents` read each work store's in_progress work once per
+  response and resolve every row's `active_bead` from it, instead of one
+  read per row, identity and store. A store whose live read fails is then
+  skipped for 2s, doubling per consecutive failure up to 30s and cleared by
+  a successful read; meanwhile rows its cache cannot answer carry no
+  `active_bead`, and the response names the backoff in
+  `active_work_errors` (session lists) or `partial_errors` (agent list).
+  A read that returns a partial result is reported but no longer hides the
+  active beads its decoded rows hold.
 - **The supervisor refuses to start a city on an unsupported bd.** Before
   anything runs bd, a supervised city whose stores run bd is checked against
   the supported bd range (bd >= 1.3.0 and < 1.5.0), judging the bd the city

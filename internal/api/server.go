@@ -151,6 +151,10 @@ type Server struct {
 	storeHealthComputer func(ctx context.Context) (*StatusStoreHealth, error)
 	storeHealthFlight   singleflight.Group
 
+	// activeWorkBackoff holds back list responses' live active-work reads
+	// of stores whose last such read failed.
+	activeWorkBackoff activeWorkBackoff
+
 	// componentVersions caches the dolt engine and bd CLI versions the
 	// supervisor drives for /v0/status. Binary versions are immutable for
 	// the process lifetime, so they are resolved once on first read.

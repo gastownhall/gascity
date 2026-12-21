@@ -32,7 +32,7 @@ func (s *countingStore) ListOpen(status ...string) ([]beads.Bead, error) {
 
 func (s *countingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	switch {
-	case query.Assignee != "":
+	case query.Assignee != "" || isActiveWorkSetQuery(query):
 		s.listByAssigneeCalls++
 	case query.Label != "":
 		s.listByLabelCalls++
@@ -709,7 +709,7 @@ func newGatedAssigneeStore() *gatedAssigneeStore {
 }
 
 func (s *gatedAssigneeStore) List(query beads.ListQuery) ([]beads.Bead, error) {
-	if query.Assignee != "" {
+	if query.Assignee != "" || isActiveWorkSetQuery(query) {
 		s.lookups.Add(1)
 		if s.parked.CompareAndSwap(false, true) {
 			close(s.entered)

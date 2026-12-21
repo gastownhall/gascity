@@ -21,9 +21,10 @@ import (
 )
 
 // isActiveWorkLookupQuery reports whether query is an active-bead lookup's
-// read: in_progress work assigned to one or more identities.
+// read: in_progress work assigned to one or more identities, or the set of
+// it a list response reads once per store.
 func isActiveWorkLookupQuery(query beads.ListQuery) bool {
-	return query.Status == "in_progress" && (query.Assignee != "" || len(query.Assignees) > 0)
+	return query.Status == "in_progress" && (query.Assignee != "" || len(query.Assignees) > 0) || isActiveWorkSetQuery(query)
 }
 
 // faultyActiveWorkStore stands in for a bd-backed work store whose
@@ -319,8 +320,9 @@ func (b activeWorkListBody) activeBeadOf(t *testing.T, key string) string {
 // fails, the bead store z holds for the same identity or a later one may not
 // be the winner. The row reports no work-store bead, and the response names
 // the failure: a session list in active_work_errors, the agent list in
-// partial_errors beside the errors it already had. Rows a partial result
-// decoded cannot prove the newest match either.
+// partial_errors beside the errors it already had. A partial result is
+// reported the same way; a row its decoded rows hold still resolves from
+// them, but a row they miss cannot rule out the rows that did not decode.
 func TestActiveWorkLookupPreservesPriorityAfterFailure(t *testing.T) {
 	sessionRoutes := activeWorkListRoutes[:2]
 	for _, fault := range []struct {
@@ -339,8 +341,9 @@ func TestActiveWorkLookupPreservesPriorityAfterFailure(t *testing.T) {
 				z := beads.NewMemStore()
 				fs.stores = map[string]beads.Store{"a": a, "z": z}
 				info := createTestSession(t, fs.cityBeadStore, fs.sp, "Session")
+				var inA string
 				if fault.aHoldsID {
-					addActiveWork(t, a.Store, info.ID)
+					inA = addActiveWork(t, a.Store, info.ID)
 				}
 				addActiveWork(t, z, info.ID)
 				addActiveWork(t, z, info.SessionName)
@@ -348,8 +351,8 @@ func TestActiveWorkLookupPreservesPriorityAfterFailure(t *testing.T) {
 
 				body, _ := getActiveWorkList(t, route.handler(t, fs, srv), httptest.NewRequest("GET", route.path(fs), nil))
 
-				if got := body.activeBeadOf(t, info.ID); got != "" {
-					t.Errorf("active_bead = %q, want none while store a, which outranks z, is unread", got)
+				if got := body.activeBeadOf(t, info.ID); got != inA {
+					t.Errorf("active_bead = %q, want %q: store a outranks z, so only what a returned may answer", got, inA)
 				}
 				route.checkActiveWorkFailure(t, body, "a")
 			})
@@ -628,17 +631,31 @@ func (s *slowActiveWorkStore) List(query beads.ListQuery) ([]beads.Bead, error) 
 // before it spent, so it does not read as a stall of the rig it timed out on.
 func TestActiveWorkLookupRowsShareOneBudget(t *testing.T) {
 	pinStatusStoreReadTimeout(t, 400*time.Millisecond)
-	work := &slowActiveWorkStore{Store: beads.NewMemStore(), delay: 300 * time.Millisecond}
+	// Each row reads a store of its own: rows of one store share its one read.
+	const delay = 300 * time.Millisecond
+	rigs := []string{"rig1", "rig2", "rig3"}
 	fs := newFakeState(t)
-	fs.stores = map[string]beads.Store{"myrig": work}
+	fs.stores = map[string]beads.Store{}
+	var stores []*slowActiveWorkStore
+	for _, rig := range rigs {
+		store := &slowActiveWorkStore{Store: beads.NewMemStore(), delay: delay}
+		fs.stores[rig] = store
+		stores = append(stores, store)
+	}
+	reads := func() (n int32) {
+		for _, store := range stores {
+			n += store.reads.Load()
+		}
+		return n
+	}
 	srv := New(fs)
 	synctest.Test(t, func(t *testing.T) {
-		defer func() { <-time.After(work.delay) }() // a read the budget abandoned returns
+		defer func() { <-time.After(delay) }() // a read the budget abandoned returns
 		lookup := newTestActiveWorkLookup(t)
 		start := time.Now()
 
-		for range 3 {
-			srv.findActiveBeadForAssignees(lookup, "myrig", "nobody")
+		for _, rig := range rigs {
+			srv.findActiveBeadForAssignees(lookup, rig, "nobody")
 		}
 
 		if elapsed := time.Since(start); elapsed > statusStoreReadTimeout {
@@ -646,9 +663,9 @@ func TestActiveWorkLookupRowsShareOneBudget(t *testing.T) {
 		}
 		errs := lookup.failures()
 		if len(errs) != 1 {
-			t.Fatalf("%d reads of %s each under one %s budget left failures %q, want one: each read had a budget of its own", work.reads.Load(), work.delay, statusStoreReadTimeout, errs)
+			t.Fatalf("%d reads of %s each under one %s budget left failures %q, want one: each read had a budget of its own", reads(), delay, statusStoreReadTimeout, errs)
 		}
-		if n := work.reads.Load(); n != 2 {
+		if n := reads(); n != 2 {
 			t.Fatalf("reads = %d, want 2 under one shared budget", n)
 		}
 		if want := "(earlier reads had spent 300ms of the 400ms active-work budget)"; !strings.Contains(errs[0], want) {
@@ -1003,10 +1020,10 @@ func TestListActiveWorkLookupReadsStoresInPriorityOrder(t *testing.T) {
 		if got := New(fs).findActiveBeadForAssignees(newTestActiveWorkLookup(t), "", "session-id", "alias"); got != first {
 			t.Fatalf("active bead = %q, want %q from the first store", got, first)
 		}
-		// The unmatched first identity probes both stores once, then a's
-		// "alias" match ends the lookup before z is read for it.
-		if a.listCalls != 2 || z.listCalls != 1 {
-			t.Fatalf("reads a=%d z=%d, want 2 and 1", a.listCalls, z.listCalls)
+		// The unmatched first identity reads both stores' in_progress sets
+		// once; a's "alias" match then comes from the set already read.
+		if a.listCalls != 1 || z.listCalls != 1 {
+			t.Fatalf("reads a=%d z=%d, want 1 and 1", a.listCalls, z.listCalls)
 		}
 	})
 
@@ -1031,6 +1048,7 @@ func TestListActiveWorkLookupReadsStoresInPriorityOrder(t *testing.T) {
 // store recovers, the next request rebuilds the rows. The graph-store
 // fallback still names a row's active bead while the work store is down.
 func TestAgentListActiveWorkPartialNotCached(t *testing.T) {
+	disableActiveWorkBackoff(t) // the recovered store is read at once
 	oldTTL := timeBucketResponseCacheTTL
 	timeBucketResponseCacheTTL = time.Hour
 	t.Cleanup(func() { timeBucketResponseCacheTTL = oldTTL })

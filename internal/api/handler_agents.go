@@ -405,9 +405,10 @@ func (s *Server) findLiveActiveBeadForAssignees(rig string, assignees ...string)
 // findActiveBeadForAssigneesWithFreshness returns the in_progress bead of the
 // highest-priority identity: identity order first, then store order, then
 // newest first within a store. A nil lookup reads live through
-// findLiveActiveBeadInStores. Otherwise each identity and store is read
-// through lookup.list with a targeted ListQuery with Limit=1, stopping at the
-// first match: from the store's cache when it answers, hit or authoritative
+// findLiveActiveBeadInStores. Otherwise each identity and store is resolved
+// through lookup.firstActive, stopping at the first match, against the
+// store's in_progress set, which lookup reads once per response and every row
+// shares: from the store's cache when it answers, hit or authoritative
 // miss, a clean cache even once lookup's budget is spent, else from the store
 // under that budget. A failed read fails lookup and ends the search with no
 // match. Once lookup has failed, a store its cache cannot answer is not read
@@ -431,18 +432,12 @@ func (s *Server) findActiveBeadForAssigneesWithFreshness(rig string, lookup *act
 	}
 	for _, assignee := range unique {
 		for _, rn := range rigNames {
-			query := beads.ListQuery{
-				Assignee: assignee,
-				Status:   "in_progress",
-				Limit:    1,
-				Sort:     beads.SortCreatedDesc,
-			}
-			matches, ok := lookup.list(s.state, st, rn, stores[rn], query)
+			id, ok := lookup.firstActive(s.state, st, rn, stores[rn], assignee)
 			if !ok {
 				return ""
 			}
-			if len(matches) > 0 {
-				return matches[0].ID
+			if id != "" {
+				return id
 			}
 		}
 	}
