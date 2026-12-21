@@ -67,6 +67,15 @@ func newRefusedScopeEnv(t *testing.T, shape string) refusedScopeEnv {
 			t.Fatal(err)
 		}
 	}
+	// The script's start takes its start lock with flock before it asks
+	// start-managed, so flock has to be on the PATH it gets below. util-linux
+	// installs flock in /usr/bin, but on macOS it comes from Homebrew, which
+	// that PATH leaves out, so the host's flock is linked into binDir.
+	if hostFlock, err := exec.LookPath("flock"); err == nil {
+		if err := os.Symlink(hostFlock, filepath.Join(binDir, "flock")); err != nil {
+			t.Fatal(err)
+		}
+	}
 	marker := filepath.Join(root, "spawn.log")
 	fakeDolt := "#!/bin/sh\n" +
 		"case \"$1\" in\n" +
@@ -197,6 +206,12 @@ func (e refusedScopeEnv) requireNothingLaunched(t *testing.T, stoppedStateOK boo
 // refusal is the helper's to give; the script has to treat it as fatal and not
 // as "helper unavailable", or it launches `dolt sql-server` itself.
 func TestGcBeadsBdRefusesManagedStartInRefusedScopes(t *testing.T) {
+	// Without flock the script's start dies on the missing flock before its
+	// start lock: start-managed-refusal-alone fails on that, and the start and
+	// restart cases would pass on it whether or not gc refused.
+	if _, err := exec.LookPath("flock"); err != nil {
+		t.Skip("flock not installed; gc-beads-bd.sh start needs it for its start lock")
+	}
 	for _, shape := range []string{"redirecting", "stray"} {
 		t.Run(shape+"/start", func(t *testing.T) {
 			env := newRefusedScopeEnv(t, shape)
