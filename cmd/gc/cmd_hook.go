@@ -1287,10 +1287,12 @@ func hookSessionAgentForQuery() string {
 // session's own bd close/unclaim/heartbeat (actored by BEADS_ACTOR) unable to
 // match the assignee. A pool or ephemeral origin, an unknown origin, and any
 // aliased session keep the order above, so the pool-worker contract does not
-// move.
+// move. The manual branch follows the actor-carrying agentForQuery ahead of
+// GC_SESSION_NAME, because a record with no stored session_name projects a
+// derived runtime name while its actor is the session bead id.
 func hookClaimAssigneeIdentity(alias, sessionID, agentForQuery, resolvedAgentName, sessionName, sessionOrigin string) string {
 	if strings.TrimSpace(sessionOrigin) == "manual" {
-		return firstNonEmptyHookValue(alias, sessionName, sessionID, agentForQuery, resolvedAgentName)
+		return firstNonEmptyHookValue(alias, agentForQuery, sessionName, sessionID, resolvedAgentName)
 	}
 	return firstNonEmptyHookValue(alias, sessionID, agentForQuery, resolvedAgentName, sessionName)
 }

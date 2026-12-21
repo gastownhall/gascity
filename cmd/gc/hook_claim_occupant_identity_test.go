@@ -395,6 +395,38 @@ func TestManualUnaliasedSessionClaimAndCloseIdentity(t *testing.T) {
 	}
 }
 
+// A manual session whose record has no stored session_name projects a derived
+// runtime GC_SESSION_NAME, but AssigneeIdentifier (the source of BEADS_ACTOR)
+// falls back to the bead id. The claim must follow the actor, not the derived
+// name, or the session's own close cannot match the assignee.
+func TestManualUnaliasedSessionWithoutStoredNameClaimsUnderItsActor(t *testing.T) {
+	const beadID = "gcg-session-manual-noname"
+	info := sessiontest.SeedBead(t, beads.Bead{
+		ID:     beadID,
+		Type:   sessionBeadType,
+		Status: "open",
+		Labels: []string{sessionBeadLabel, "agent:rig/claude"},
+		Metadata: map[string]string{
+			"template":       "rig/claude",
+			"agent_name":     "rig/claude",
+			"session_origin": "manual",
+		},
+	})
+
+	env := sessionpkg.RuntimeEnvWithSessionContext(info, 1, 1, "tok")
+	if env["BEADS_ACTOR"] != beadID {
+		t.Fatalf("BEADS_ACTOR = %q, want the bead id %q for a record with no stored session_name", env["BEADS_ACTOR"], beadID)
+	}
+	if env["GC_SESSION_NAME"] == "" {
+		t.Fatalf("GC_SESSION_NAME is empty, want the derived runtime name")
+	}
+
+	assignee := hookClaimIdentityFromRuntimeEnv(env)
+	if assignee != env["BEADS_ACTOR"] {
+		t.Fatalf("claim assignee %q != runtime BEADS_ACTOR %q (derived GC_SESSION_NAME %q) -- the claim must follow the actor", assignee, env["BEADS_ACTOR"], env["GC_SESSION_NAME"])
+	}
+}
+
 // The origin split must not move anyone else: an ephemeral pool worker still
 // claims under its bead id, and an aliased session of ANY origin (manual
 // included) still leads with its alias.
@@ -504,6 +536,7 @@ func TestHookClaimAssigneeIdentityManualOriginFallbacks(t *testing.T) {
 		{"manual, no session name, falls back to the bead id", "manual", "", "", "", sessionID},
 		{"manual with a name prefers the name", "manual", "", sessionName, sessionName, sessionName},
 		{"manual with an alias keeps the alias", "manual", "rig/mine", sessionName, sessionName, "rig/mine"},
+		{"manual follows the actor over a derived name", "manual", "", "s-derived", sessionID, sessionID},
 		{"ephemeral keeps the bead id over the name", "ephemeral", "", sessionName, sessionName, sessionID},
 		{"named without an alias keeps the bead id over the name", "named", "", sessionName, sessionName, sessionID},
 		{"unset origin keeps the bead id over the name", "", "", sessionName, sessionName, sessionID},
