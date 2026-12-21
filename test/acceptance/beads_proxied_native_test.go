@@ -365,17 +365,18 @@ func (c *proxiedNativeCity) observe(t *testing.T, label string) (census proxiedF
 func (c *proxiedNativeCity) restart(t *testing.T, label string) {
 	t.Helper()
 	beforeProxies, _ := doltFamilyPIDs(t, c.root)
-	deadline := time.Now().Add(90 * time.Second)
-	for {
+	// `bd ping` blocks until the proxy answers or gives up, so a retry needs no
+	// wall-clock wait; a few attempts absorb a child that was still exiting.
+	const attempts = 3
+	for attempt := 1; ; attempt++ {
 		out, err := c.bd(t, "ping")
 		if err == nil {
 			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s: the explicit start (`bd ping`) never succeeded: %v\n%s", label, err, out)
+		if attempt == attempts {
+			t.Fatalf("%s: the explicit start (`bd ping`) failed %d times: %v\n%s", label, attempts, err, out)
 		}
-		t.Logf("%s: bd ping: %v\n%s", label, err, out)
-		time.Sleep(time.Second)
+		t.Logf("%s: bd ping (attempt %d): %v\n%s", label, attempt, err, out)
 	}
 	proxies, servers := doltFamilyPIDs(t, c.root)
 	if len(pidsNotIn(proxies, beforeProxies)) == 0 || len(servers) == 0 {
