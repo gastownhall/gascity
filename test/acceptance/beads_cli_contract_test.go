@@ -825,7 +825,11 @@ func TestBdBasicCRUD(t *testing.T) {
 		typeByID := map[string]string{}
 		for _, typ := range all {
 			out := requireBD(t, dir, "create", "--json", "ready exclusion "+typ, "-t", typ)
-			typeByID[extractBeadID(t, out)] = typ
+			id := extractBeadID(t, out)
+			if id == "" {
+				t.Fatalf("bd create -t %q returned no bead ID in output:\n%s", typ, out)
+			}
+			typeByID[id] = typ
 		}
 
 		out := requireBD(t, dir, "ready", "--json", "--limit", "0")
