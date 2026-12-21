@@ -304,11 +304,20 @@ func bdFailureDetail(name string, out []byte, stderr string) string {
 		return detail
 	}
 	detail, notices := splitBdEnvFileNotices(detail)
-	if detail == "" {
+	envelope := bdStdoutErrorDetail(out)
+	switch {
+	case detail == "":
 		// bd writes structured errors to stdout under --json while stderr is
 		// often empty.
-		detail = bdStdoutErrorDetail(out)
-	} else {
+		detail = envelope
+	case envelope != "" && !strings.Contains(detail, envelope):
+		// The stdout envelope is what ended the command; stderr then holds
+		// only what came before it. A multi-id `bd dep list` that stops at a
+		// refusal (a 401 or a 429 from bd serve) has already warned about
+		// each id it skipped, so stderr reads "no issue found matching ...
+		// (skipped)" while the envelope says why the command failed.
+		detail = envelope + "\n" + hoistBdErrorLines(detail)
+	default:
 		detail = hoistBdErrorLines(detail)
 	}
 	switch {
@@ -1404,6 +1413,38 @@ func isBdBeadNotFound(err error) bool {
 		}
 	}
 	return true
+}
+
+// bdRequestRefusalMarkers are the phrasings of a store refusing the request
+// itself rather than answering about the ids in it: bd serve's credential and
+// rate-limit answers (wire.ProblemError renders "<op>: bd serve at <url>
+// answered <status> <code>: <detail>"), and the rate-limit codes in their
+// envelopes.
+var bdRequestRefusalMarkers = []string{
+	"answered 401",
+	"answered 403",
+	"answered 407",
+	"answered 429",
+	"rate_limited",
+	"too many requests",
+}
+
+// isBdRequestRefusal reports whether err is the store refusing the request
+// itself for its credential or its rate: a 401, 403, 407 or 429 from bd
+// serve. The same request split into one bd process per id goes to the same
+// store with the same credential and earns the same refusal each time, so a
+// caller with a per-id fallback must not take it on this error.
+func isBdRequestRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range bdRequestRefusalMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // isBdOperationUnsupported reports whether err is bd telling us a backend
@@ -4118,8 +4159,13 @@ func (s *BdStore) DepListBatch(ids []string) (map[string][]Dep, error) {
 	args = append(args, "--json")
 	out, err := s.runBDTransientRead(args...)
 	if err != nil {
-		if isBdNotFound(err) {
-			return make(map[string][]Dep), nil
+		// No not-found mapping: anchors always name at least two ids, and bd's
+		// multi-id dep list skips an id it cannot resolve (with a stderr
+		// warning) rather than failing. A failure is the request failing, and
+		// its text may still carry those warnings, so a not-found match on it
+		// would read a refused request as "no anchor has edges".
+		if isBdRequestRefusal(err) {
+			return nil, fmt.Errorf("batch dep list: %w: %w", ErrDepListBatchRefused, err)
 		}
 		if isBdOperationUnsupported(err) {
 			return nil, fmt.Errorf("batch dep list: %w: %w", ErrDepListBatchUnsupported, err)
