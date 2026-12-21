@@ -15,9 +15,9 @@ import (
 
 // registerLibraryBackendForTest registers name with the linked beads library
 // for the duration of the test, standing in for a build's distribution wiring
-// (the enterprise build's bdhttp.Register). A name this binary's own wiring
-// already registered is left alone: the library panics on a duplicate, and the
-// distribution's registration is then the one under test.
+// (gc's own is registerHTTPBackend, which unit tests do not run). A name the
+// process already registered is left alone: the library panics on a
+// duplicate, and that registration is then the one under test.
 func registerLibraryBackendForTest(t *testing.T, name string) {
 	t.Helper()
 	if beadsbackend.Registered(name) {

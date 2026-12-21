@@ -153,11 +153,11 @@ func TestStorageSnapshotHostedBdWorkStore(t *testing.T) {
 	// The test binary puts its own bd shim first on PATH (TestMain); the
 	// city's bd runner must reach the real bd that `bd connect` configured.
 	t.Setenv("PATH", filepath.Dir(bd)+string(os.PathListSeparator)+os.Getenv("PATH"))
-	// This (OSS) build links no HTTP client for the beads library: the
-	// enterprise build's bdhttp.Register wires one. So gc itself cannot open
-	// the hosted store here, and the JSONL's read is the one stubbed seam: the
-	// http name is registered as the distribution would (with an opener that
-	// refuses), so the window and the lane checks see the city as it ships,
+	// A test process never runs gc's startup path, so the beads library's
+	// http backend (registerHTTPBackend) is not registered here, and the
+	// JSONL's read is the one stubbed seam: the http name is registered as the
+	// startup path would (with an opener that refuses), so the window and the
+	// lane checks see the city as it ships,
 	// and the JSONL reads a store holding the rows bd serves. The exact copy,
 	// `bd export` over HTTP through the city's own bd runner, is real.
 	registerLibraryBackendForTest(t, "http")
