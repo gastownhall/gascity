@@ -192,6 +192,9 @@ func (s *NativeDoltStore) probeConditionalWriteCapability() (bool, string) {
 	if _, err := storage.BatchApplier(); err != nil {
 		return false, err.Error()
 	}
+	if s.capabilityDegraded(nativeCapBatchApply) {
+		return false, "the bead server does not serve " + nativeCapBatchApply
+	}
 	if _, err := storage.IssueReader(); err != nil {
 		return false, err.Error()
 	}
@@ -581,6 +584,16 @@ func (s *NativeDoltStore) conditionalWriteError(
 	if errors.Is(err, issueops.ErrNotFound) {
 		return fmt.Errorf("bead %q: %w: %w", id, ErrNotFound, err)
 	}
+	// A refusal that wrote nothing because the backend cannot serve this
+	// fenced write -- the batch door or the deleter not advertised, or the
+	// server refusing the ExpectedVersion guard itself -- is the capability
+	// veto, never a reason to retry unfenced. The latches only record which
+	// operation is missing, for the one-time warning.
+	if _, unsupported := nativeCapabilityRefusal(err); unsupported {
+		s.noteCapabilityAbsent(nativeCapBatchApply, "conditional assignee/status writes refused (ErrConditionalWriteUnsupported)", err)
+		s.noteCapabilityAbsent(nativeCapDeleteIssues, "deletes refused (ErrDeleteUnsupported)", err)
+		return fmt.Errorf("bead %q: %w: %w", id, ErrConditionalWriteUnsupported, err)
+	}
 	if !errors.Is(err, issueops.ErrVersionMismatch) {
 		return nativeStoreError(id, err)
 	}
@@ -642,11 +655,33 @@ func (s *NativeDoltStore) conditionalWriteError(
 //     the string encoding of expected never equals. So a refusal over such a
 //     value is retried once with the stored bytes when, and only when, its
 //     rendering equals expected.
+//
+// A SERVED BACKEND WITHOUT THE ROLE (issues.casMetadata not advertised) is
+// refused by name: ErrConditionalWriteUnsupported, nothing written, latched
+// after the first refusal. It is NOT emulated with a read plus a
+// revision-fenced update, as BdStore does over bd. The one server that lacks
+// the role, a Beads Cloud cell, does not honor revision fences either, and the
+// Beads Cloud gateway turns the cell's refusal of a fenced write into a 502
+// outcome_unknown: an emulation would send a write that comes back "maybe
+// committed" where the refusal here sends nothing.
 func (s *NativeDoltStore) CompareAndSetMetadataKey(id, key, expected, next string) (bool, error) {
 	noteSessionKeysByID(s.Get, id, map[string]string{key: next})
 	if err := s.readOnlyGuard(); err != nil {
 		return false, err
 	}
+	if s.capabilityDegraded(nativeCapCASMetadata) {
+		return false, fmt.Errorf("bead %q: %w: the server does not serve %s", id, ErrConditionalWriteUnsupported, nativeCapCASMetadata)
+	}
+	swapped, err := s.compareAndSetMetadataKeyViaRole(id, key, expected, next)
+	if s.noteCapabilityAbsent(nativeCapCASMetadata, "metadata compare-and-set refused (ErrConditionalWriteUnsupported)", err) {
+		return false, fmt.Errorf("bead %q: %w: %w", id, ErrConditionalWriteUnsupported, err)
+	}
+	return swapped, err
+}
+
+// compareAndSetMetadataKeyViaRole is CompareAndSetMetadataKey over the
+// backend's issueops.MetadataCAS role.
+func (s *NativeDoltStore) compareAndSetMetadataKeyViaRole(id, key, expected, next string) (bool, error) {
 	storage, release, err := s.acquireStorage()
 	if err != nil {
 		return false, err

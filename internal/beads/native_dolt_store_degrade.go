@@ -1,0 +1,132 @@
+package beads
+
+import (
+	"errors"
+	"sync/atomic"
+
+	beadslib "github.com/steveyegge/beads"
+)
+
+// Per-operation degradation for a served backend that does not implement every
+// optional operation.
+//
+// A bead server reached over the v0 wire advertises the operations it serves
+// in its handshake, and the beads client refuses an unadvertised one locally,
+// before anything is dialed, with an error that unwraps to a typed
+// *beadslib.ErrUnsupported whose Capability names the missing token
+// (wire.CapabilityError). That refusal is a fact about the BACKEND, not about
+// the request, and nothing was written.
+//
+// This store answers such a refusal per operation, not per store: the missing
+// operation falls back to the narrowest sound composition of operations the
+// server does serve, or fails by name when there is none, and every other
+// operation keeps the in-process route. Refusing the native transport for the
+// whole store because one optional operation is missing is what forces a city
+// onto native_transport = "off", where every controller read is a bd
+// subprocess.
+//
+//	capability          operation                          fallback
+//	issues.batchApply   Update carrying assignee/status    plain update door, no force waivers
+//	                    Store.Tx (no RunInTransaction)     the recorded writes, one at a time
+//	                    CloseAll                           per-bead loop (pre-existing)
+//	                    ApplyGraphPlan (at or under cap)   ErrGraphApplyUnsupported; molecule
+//	                                                       instantiation creates bead by bead
+//	                    ApplyGuarded                       none: ErrGuardedBatchUnsupported
+//	                    conditional assignee/status edit   none: ErrConditionalWriteUnsupported
+//	issues.casMetadata  CompareAndSetMetadataKey           none: ErrConditionalWriteUnsupported
+//	                                                       (no revision-fenced emulation)
+//	issues.delete       Delete, DeleteBatch                none: ErrDeleteUnsupported
+//	                    DeleteIfMatch                      none: ErrConditionalWriteUnsupported
+//
+// Each fallback is what the bd CLI does against the same server: `bd update`
+// sends no force waivers, BdStore.Tx applies its writes one at a time,
+// `bd create --graph` needs the same batch route, and `bd delete` reaches the
+// same refused route. Metadata compare-and-set is the one deliberate
+// difference: BdStore emulates it with a revision-fenced update, but the one
+// server without the role (a Beads Cloud cell) refuses revision fences too,
+// and the Beads Cloud gateway turns that refusal into a 502 outcome_unknown,
+// so this store refuses it by name and sends nothing.
+//
+// Only a refusal naming the operation's own capability token counts. A
+// refusal of one request FIELD (an encoder's inexpressible member, a behavior
+// token such as issues.batchApplyLarge) is a fact about that request, not
+// about the operation, and keeps its existing handling.
+//
+// The first such refusal of each capability latches it for the store's
+// lifetime and logs one warning; later calls go straight to the fallback
+// without building the refused request.
+
+const (
+	nativeCapBatchApply   = "issues.batchApply"
+	nativeCapCASMetadata  = "issues.casMetadata"
+	nativeCapDeleteIssues = "issues.delete"
+)
+
+// ErrDeleteUnsupported reports a store whose backend does not serve deletes
+// (issues.delete not advertised). Nothing was deleted. There is no fallback:
+// no composition of other operations removes a row, and the bd CLI reaches the
+// same refused route, so a caller that must delete has to surface this.
+var ErrDeleteUnsupported = errors.New("beads: the bead server does not serve deletes")
+
+// nativeDegradations is the per-store latch set. Zero value: nothing degraded.
+type nativeDegradations struct {
+	batchApply  atomic.Bool
+	casMetadata atomic.Bool
+	deleteOp    atomic.Bool
+}
+
+// nativeCapabilityRefusal reports err as any typed *beadslib.ErrUnsupported
+// refusal, whatever capability (if any) it names.
+func nativeCapabilityRefusal(err error) (*beadslib.ErrUnsupported, bool) {
+	var unsupported *beadslib.ErrUnsupported
+	if err == nil || !errors.As(err, &unsupported) {
+		return nil, false
+	}
+	return unsupported, true
+}
+
+// nativeCapabilityAbsent reports err as the backend refusing the operation
+// guarded by capability as not served: a typed *beadslib.ErrUnsupported
+// anywhere in its chain naming exactly that capability token.
+func nativeCapabilityAbsent(capability string, err error) bool {
+	if err == nil {
+		return false
+	}
+	var unsupported *beadslib.ErrUnsupported
+	return errors.As(err, &unsupported) && unsupported.Capability == capability
+}
+
+// noteCapabilityAbsent reports whether err is the backend refusing the whole
+// operation guarded by capability, before anything was written, in which case
+// the caller takes its fallback. The first such refusal latches the operation
+// off for this store and logs one warning naming the fallback.
+func (s *NativeDoltStore) noteCapabilityAbsent(capability, fallback string, err error) bool {
+	if !nativeCapabilityAbsent(capability, err) {
+		return false
+	}
+	flag := s.degradedFlag(capability)
+	if flag == nil || !flag.CompareAndSwap(false, true) {
+		return true
+	}
+	s.listLogger().Warn("native bead store: the bead server does not serve an optional operation; degrading that operation only, the native transport stays on",
+		"prefix", s.idPrefix, "capability", capability, "fallback", fallback, "err", err)
+	return true
+}
+
+// capabilityDegraded reports a capability already latched off for this store.
+func (s *NativeDoltStore) capabilityDegraded(capability string) bool {
+	flag := s.degradedFlag(capability)
+	return flag != nil && flag.Load()
+}
+
+func (s *NativeDoltStore) degradedFlag(capability string) *atomic.Bool {
+	switch capability {
+	case nativeCapBatchApply:
+		return &s.degraded.batchApply
+	case nativeCapCASMetadata:
+		return &s.degraded.casMetadata
+	case nativeCapDeleteIssues:
+		return &s.degraded.deleteOp
+	}
+	return nil
+}

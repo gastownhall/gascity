@@ -1523,7 +1523,10 @@ type BeadsConfig struct {
 	// belongs to conditional_writes/guarded_release, not this switch) fails
 	// config load. A running city keeps the stores it holds open on the value
 	// it read at boot until it restarts; every other open, by a gc command or
-	// for a single tick, reads the current value.
+	// for a single tick, reads the current value. Under "auto", a native store
+	// whose served backend does not advertise an optional operation (batch
+	// apply, metadata compare-and-set, delete) degrades that operation alone,
+	// with one warning, and keeps every other operation in-process.
 	// GC_BEADS_FORCE_FALLBACK remains a deprecated process-wide alias for
 	// "off" that overrides every city's value for one release.
 	NativeTransport string `toml:"native_transport,omitempty" jsonschema:"default=auto,enum=auto,enum=off"`
