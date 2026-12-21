@@ -28,7 +28,7 @@ type SubmoduleState struct {
 	// which case `git worktree remove` refuses to act without --force.
 	Present bool
 	// AtRisk names the submodule repositories holding work that no remote
-	// reaches: commits on HEAD or a local branch outside every
+	// reaches: commits on HEAD, a local branch or a tag outside every
 	// remote-tracking ref, or a stash. Names are relative to the worktree's
 	// modules directory (for example "lib" or "lib/modules/nested"), or
 	// absolute paths for a repository kept outside it. Sorted.
@@ -85,12 +85,14 @@ func (g *Git) SubmoduleStateResult() (SubmoduleState, error) {
 }
 
 // repoHoldsUnpushedWork reports whether the repository at gitDir has commits
-// on HEAD or a local branch that no remote-tracking ref reaches, or a stash.
-// Local branches do not count as a safe home here: the whole repository is
-// deleted along with the worktree that owns it.
+// on HEAD, a local branch or a tag that no remote-tracking ref reaches, or a
+// stash. Local branches and tags do not count as a safe home here: the whole
+// repository is deleted along with the worktree that owns it. A fetched tag
+// that no remote-tracking branch reaches also counts, which keeps a worktree
+// that could have gone rather than risk losing one that could not.
 func (g *Git) repoHoldsUnpushedWork(gitDir string) (bool, error) {
 	gitDirArg := "--git-dir=" + gitDir
-	unpushed, err := g.run(gitDirArg, "log", "--oneline", "-1", "HEAD", "--branches", "--not", "--remotes")
+	unpushed, err := g.run(gitDirArg, "log", "--oneline", "-1", "HEAD", "--branches", "--tags", "--not", "--remotes")
 	if err != nil {
 		return false, fmt.Errorf("checking unpushed commits in submodule repository %s: %w", gitDir, err)
 	}

@@ -123,6 +123,19 @@ func TestSubmoduleStateResult_UnpushedLocalBranchIsAtRisk(t *testing.T) {
 	}
 }
 
+// Reported in review of gastownhall/gascity#10153 by kyoto-bonsai.
+func TestSubmoduleStateResult_TagOnlyCommitIsAtRisk(t *testing.T) {
+	fx := newSubmoduleFixture(t)
+	runGit(t, fx.sub, gitArgs(testIdentity, "commit", "--allow-empty", "-m", "tagged only")...)
+	runGit(t, fx.sub, "tag", "keep-me")
+	runGit(t, fx.sub, "checkout", "--detach", "HEAD~1")
+
+	state := mustSubmoduleState(t, fx.worktree)
+	if want := []string{"sub"}; !reflect.DeepEqual(state.AtRisk, want) {
+		t.Errorf("AtRisk = %v, want %v: the tag and its commit die with the repository that holds them", state.AtRisk, want)
+	}
+}
+
 func TestSubmoduleStateResult_StashIsAtRisk(t *testing.T) {
 	fx := newSubmoduleFixture(t)
 	if err := os.WriteFile(filepath.Join(fx.sub, "wip.txt"), []byte("wip"), 0o644); err != nil {
