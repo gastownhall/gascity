@@ -55,15 +55,15 @@ func plainReference(t *testing.T, workRows, graphRows []beads.Bead, q Query) []R
 	return want
 }
 
-func unassignedReadsOf(s *narrowingStore) (narrowed, plain int) {
+// plainReadsOf counts the ready reads s answered without the unassigned
+// narrowing: the reads a held relic sends plain.
+func plainReadsOf(s *narrowingStore) (plain int) {
 	for _, q := range s.readyQueries() {
-		if q.Unassigned {
-			narrowed++
-		} else {
+		if !q.Unassigned {
 			plain++
 		}
 	}
-	return narrowed, plain
+	return plain
 }
 
 // TestReadRelicProbesStopAtTheFirstHeldID pins the short circuit. One earlier
@@ -97,7 +97,7 @@ func TestReadRelicProbesStopAtTheFirstHeldID(t *testing.T) {
 	if gets > LegFanOut {
 		t.Fatalf("relic probes made %d point reads after the first held id; want at most the %d already in flight", gets, LegFanOut)
 	}
-	if _, plain := unassignedReadsOf(work.narrowingStore); plain == 0 {
+	if plain := plainReadsOf(work.narrowingStore); plain == 0 {
 		t.Fatal("a held relic did not send the read plain")
 	}
 }
@@ -125,7 +125,7 @@ func TestReadRelicProbesPastTheCapReadPlain(t *testing.T) {
 	if gets := work.gets.Load(); gets != 0 {
 		t.Fatalf("relic probes made %d point reads past the cap; want 0", gets)
 	}
-	if _, plain := unassignedReadsOf(work.narrowingStore); plain == 0 {
+	if plain := plainReadsOf(work.narrowingStore); plain == 0 {
 		t.Fatal("a probe set past the cap did not send the read plain")
 	}
 }
@@ -152,7 +152,7 @@ func TestReadRelicProbesWithinTheCapKeepTheNarrowedAnswer(t *testing.T) {
 	if gets := work.gets.Load(); gets != int64(len(graphRows)) {
 		t.Fatalf("relic probes made %d point reads; want one per served binding row (%d)", gets, len(graphRows))
 	}
-	if _, plain := unassignedReadsOf(work.narrowingStore); plain != 0 {
+	if plain := plainReadsOf(work.narrowingStore); plain != 0 {
 		t.Fatalf("the work leg was read plain %d times; nothing it holds conflicts", plain)
 	}
 }
