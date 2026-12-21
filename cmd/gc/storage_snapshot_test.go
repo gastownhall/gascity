@@ -2714,3 +2714,63 @@ func TestStorageSnapshotRestoreStaleMessagesTellTheTruth(t *testing.T) {
 		t.Fatalf("message after the install = %q", cause)
 	}
 }
+
+// relativeToCwd is dir as a path relative to the test's working directory, the
+// way an operator types --to from a shell.
+func relativeToCwd(t *testing.T, dir string) string {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(wd, dir)
+	if err != nil || filepath.IsAbs(rel) {
+		t.Skipf("%s has no relative spelling from %s: %v", dir, wd, err)
+	}
+	return rel
+}
+
+// TestStorageSnapshotVerifyAcceptsARelativeTo: --verify reads the snapshot
+// the same way whatever spelling of --to names it. A relative --to once failed
+// a good snapshot as "does NOT verify ... invalid uri authority", which reads as
+// a corrupt backup.
+func TestStorageSnapshotVerifyAcceptsARelativeTo(t *testing.T) {
+	city := newSnapshotCity(t)
+	if code, _, stderr := city.snapshot(t, snapshotOptions{Binding: true}); code != 0 {
+		t.Fatal(stderr)
+	}
+	id, _ := onlySnapshot(t, city.to)
+	var stdout, stderr bytes.Buffer
+	to := relativeToCwd(t, city.to)
+	if code := doStorageSnapshotVerify(context.Background(), to, id, "gc storage snapshot", &stdout, &stderr); code != 0 {
+		t.Fatalf("a good snapshot does not verify with --to %q (exit %d): %s", to, code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "verifies") {
+		t.Fatalf("verify said %q, want it to say the snapshot verifies", stdout.String())
+	}
+}
+
+// TestStorageSnapshotRestoreBindingAcceptsARelativeTo: restore with a relative
+// --to puts back the same binding an absolute --to does.
+func TestStorageSnapshotRestoreBindingAcceptsARelativeTo(t *testing.T) {
+	city := newSnapshotCity(t)
+	if code, _, stderr := city.snapshot(t, snapshotOptions{Binding: true}); code != 0 {
+		t.Fatal(stderr)
+	}
+	id, _ := onlySnapshot(t, city.to)
+	snapshotted := bindingFingerprint(t, city.target)
+	binding := openMigratedDestination(t, city.target)
+	mustCreateInfraBead(t, binding, beads.Bead{Title: "after the snapshot", Type: "task"})
+	if err := closeBeadStoreHandle(binding); err != nil {
+		t.Fatal(err)
+	}
+	city.request.FleetStopped = true
+	var stdout, stderr bytes.Buffer
+	to := relativeToCwd(t, city.to)
+	if code := doStorageSnapshotRestore(context.Background(), city.request, to, id, "gc storage snapshot restore", &stdout, &stderr); code != 0 {
+		t.Fatalf("restore with --to %q: exit %d\n%s\n%s", to, code, stdout.String(), stderr.String())
+	}
+	if got := bindingFingerprint(t, city.target); strings.Join(got, ",") != strings.Join(snapshotted, ",") {
+		t.Fatalf("restored binding holds %v, the snapshot %v", got, snapshotted)
+	}
+}
