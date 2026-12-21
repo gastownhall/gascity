@@ -249,10 +249,15 @@ func (s *EpisodeStore) Load(beadID string) (Episode, bool, error) {
 
 // Save creates or updates the tracking bead for ep.BeadID. Every metadata key
 // is written on each save so a stale value never survives an upsert. The
-// stalled bead itself is never touched.
+// stalled bead itself is never touched. An empty or unknown alert disposition
+// is refused before anything is written, because Load would refuse the record
+// it left behind.
 func (s *EpisodeStore) Save(ep Episode) error {
 	if ep.BeadID == "" {
 		return fmt.Errorf("saving stalled-bead episode: bead ID is required")
+	}
+	if err := checkDisposition(ep.AlertDisposition); err != nil {
+		return fmt.Errorf("saving stalled-bead episode for %q: %w", ep.BeadID, err)
 	}
 	meta := encodeEpisode(ep)
 	b, ok, err := s.find(ep.BeadID)
@@ -317,12 +322,20 @@ func decodeEpisode(b beads.Bead, beadID string) (Episode, error) {
 	if ep.Priority, err = strconv.Atoi(b.Metadata[stalledBeadPriorityKey]); err != nil {
 		return Episode{}, fmt.Errorf("parsing %s %q: %w", stalledBeadPriorityKey, b.Metadata[stalledBeadPriorityKey], err)
 	}
-	switch ep.AlertDisposition {
-	case AlertNone, AlertPending, AlertSent:
-	default:
-		return Episode{}, fmt.Errorf("unknown %s %q", stalledBeadAlertKey, ep.AlertDisposition)
+	if err := checkDisposition(ep.AlertDisposition); err != nil {
+		return Episode{}, err
 	}
 	return ep, nil
+}
+
+// checkDisposition refuses a value that is not one of the AlertDisposition
+// constants, so a record Save writes is always one decodeEpisode accepts.
+func checkDisposition(d AlertDisposition) error {
+	switch d {
+	case AlertNone, AlertPending, AlertSent:
+		return nil
+	}
+	return fmt.Errorf("unknown %s %q", stalledBeadAlertKey, d)
 }
 
 func formatTime(t time.Time) string {
