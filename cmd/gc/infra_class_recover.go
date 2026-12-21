@@ -517,9 +517,9 @@ type sourceDepReader struct {
 // drops a batch's anchors would answer it, whatever edges they carry, and the
 // verify pass's own batched read would answer the same nothing and agree with
 // it. So an empty answer over a non-empty anchor list is set aside and every
-// bead is read on its own, exactly as if the store could not batch. That degrade is all-or-nothing, so an answer carrying any edge came
-// from a read that ran and its absent anchors keep the "no edges" reading
-// above. Re-reading per ABSENT anchor instead would make every store that omits
+// bead is read on its own, exactly as if the store could not batch. That
+// degrade is all-or-nothing, so an answer carrying any edge came from a read
+// that ran and its absent anchors keep the "no edges" reading above. Re-reading per ABSENT anchor instead would make every store that omits
 // edge-free anchors re-read each of them one at a time — the per-bead walk this
 // pass exists to remove, and on the failing link it was written for, a refused
 // bead per edge-free one. The guard's price is narrower: a source with no edges
