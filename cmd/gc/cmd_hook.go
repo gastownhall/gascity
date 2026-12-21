@@ -41,8 +41,10 @@ func newHookCmd(stdout, stderr io.Writer) *cobra.Command {
 
 Without --inject: prints normalized ready-only output, exits 0 if work exists,
 1 if the queue is empty, and 2 if the work query itself failed (for example bd
-missing from PATH, a store bd could not read, or a store environment that could
-not be built); the failure is named on stderr. A suspended city, rig or agent,
+missing from PATH, a store read that failed for a reason other than getting no
+answer, or a store environment that could not be built); the failure is named
+on stderr. A store that gave no answer exits 69 instead (see below). A
+suspended city, rig or agent,
 and an error before the work query is built (no agent named, a city or config
 that cannot be loaded, an unknown agent), also exit 1.
 With --inject: silent legacy Stop-hook compatibility; skips the work query and always exits 0.
@@ -60,14 +62,17 @@ the same work out.
 
 A work query that gets no answer from the bead store (a connection error, a
 timeout, a killed query, a locked database, or bd's circuit breaker failing
-fast) exits 2 and prints GC_HOOK_STORE_UNAVAILABLE on stderr: the answer is
-unknown, not empty. This applies with and without --claim. The answers that
-count as "no answer" are shared with the storage gate's transient faults and
-include a hosted bd serve answering 502, 503 or 504, "cannot reach bd serve",
-a killed bd ("signal: killed"), "too many open files", network timeouts and
-unreachable hosts (EHOSTUNREACH), and EMFILE/EAGAIN; each of these exits 2
-with the token (stdout keeps any partial output). Any other
-work-query failure exits 2 without --claim and 1 with --claim. Neither writes a
+fast), and a store that is stopped or whose publication is stale, is an unknown
+answer, not an empty one. Plain discovery exits 69 and prints
+"gc hook: GC_HOOK_STORE_UNAVAILABLE: store unavailable: <state> scope=<label>"
+on stderr, with nothing on stdout; the token stays on that line so a consumer
+that matches it still reads the store as down, not empty. --claim keeps exit 2
+and prints GC_HOOK_STORE_UNAVAILABLE on stderr. The answers that count as "no
+answer" are shared with the storage gate's transient faults and include a
+hosted bd serve answering 502, 503 or 504, "cannot reach bd serve", a killed
+bd ("signal: killed"), "too many open files", network timeouts and unreachable
+hosts (EHOSTUNREACH), and EMFILE/EAGAIN. Any other work-query failure exits 2
+without --claim and 1 with --claim. Neither writes a
 drain result. When another store the hook searches serves work, a store that
 failed is named on stderr and the work is served; when no store has work, a
 failed read of any of them is a failed query, not an empty queue, so a rig
@@ -114,10 +119,12 @@ The agent is determined from $GC_AGENT or a positional argument.`,
 				JSON:       jsonOut,
 				Worktree:   worktree,
 			}
-			// exitForCode, not `!= 0 → errExit`: the store-unavailable
-			// contract is exit 2 (reportWorkQueryFailure), and folding it
-			// into errExit renders it as the no-work exit 1 at the process
-			// boundary — the idle-agents-with-work-waiting dead-drop.
+			// exitForCode, not `!= 0 → errExit`: a failed query exits 2
+			// (reportWorkQueryFailure, and --claim's store-unavailable
+			// token) and a store that gave no answer exits 69 on plain
+			// discovery; folding either into errExit renders it as the
+			// no-work exit 1 at the process boundary — the
+			// idle-agents-with-work-waiting dead-drop.
 			return exitForCode(cmdHookWithOptions(args, opts, stdout, stderr))
 		},
 	}
@@ -1213,8 +1220,10 @@ func workQueryStoreUnavailable(err error) bool {
 // classification, so they cannot disagree. Both gc hook doors report a failed
 // work query through it (doHook directly, the claim reads via
 // reportClaimWorkQueryFailure) so the published contract cannot drift between
-// them. doHook returns hookExitWorkQueryFailed for every failure rather than
-// this code: plain gc hook keeps exit 1 for an answered, empty queue only.
+// them. doHook returns hookExitWorkQueryFailed for every failure it renders
+// here rather than this code: plain gc hook keeps exit 1 for an answered,
+// empty queue only. A typed unavailable state is rendered before this point
+// (exit 69), and carries the same token.
 func reportWorkQueryFailure(prefix string, err error, stderr io.Writer) int {
 	classified := classifyWorkQueryStoreUnavailable(err)
 	if errors.Is(classified, beads.ErrStoreUnavailable) {
@@ -1564,11 +1573,15 @@ func (v hookVisibility) leavesToAnotherSession(candidate beads.Bead) bool {
 	return hookClaimSeatLeaves(candidate, v.PoolSeat(), seatManaged)
 }
 
-// hookStoreUnavailableToken is the stderr token gc hook prints, with exit code
-// 2, when its work query got no answer from the store
-// (classifyWorkQueryStoreUnavailable), with or without --claim. It is a
-// published contract: a consumer of `gc hook` stderr matches it to tell "store
-// down" from the exit-1 no-work answer, as agentScriptHookExitIsNoWork does.
+// hookStoreUnavailableToken is the stderr token gc hook prints when its work
+// query got no answer from the store (classifyWorkQueryStoreUnavailable), with
+// or without --claim: with exit code 2 under --claim, and on plain discovery
+// on the exit-69 line "gc hook: <token>: store unavailable: <state>
+// scope=<label>" (doHook), which is also where a stopped or stale store is
+// named. It is a published contract: a consumer of `gc hook` stderr matches it
+// to tell "store down" from the exit-1 no-work answer, as
+// agentScriptHookExitIsNoWork does; that consumer reads a warning-shaped bd
+// failure as no work unless the token is present, so the 69 line keeps it.
 // Rendering an unreachable store as no work is the chronic
 // idle-agents-with-work-waiting dead-drop.
 //
@@ -1804,12 +1817,16 @@ const hookExitWorkQueryFailed = 2
 
 // doHook is the pure logic for gc hook. Runs the work query and outputs
 // results based on mode. Without inject: prints normalized ready-only output,
-// returns 0 if work exists, 1 if empty. A work query that fails returns
+// returns 0 if work exists, 1 if empty. A store that gave no answer (stopped,
+// stale, or unreachable, including a work query that overran its deadline or
+// failed to connect) returns exitStoreUnavailable (69), prints nothing on
+// stdout and names the typed state on stderr after
+// GC_HOOK_STORE_UNAVAILABLE. Any other work query failure returns
 // hookExitWorkQueryFailed (2) and names the failure on stderr
-// (reportWorkQueryFailure). One that fails because the store could not be read
-// (classifyWorkQueryStoreUnavailable) prints nothing on stdout and puts
-// GC_HOOK_STORE_UNAVAILABLE on stderr; any other failure first surfaces
-// whatever partial output the query produced. With inject: skips the work
+// (reportWorkQueryFailure), after the same token when the failure classifies
+// as the store not being read (a runner that does not report the typed state);
+// any other failure first surfaces whatever partial output the query
+// produced. With inject: skips the work
 // query and returns 0.
 func doHook(workQuery, dir string, inject bool, runner WorkQueryRunner, stdout, stderr io.Writer, visibility hookVisibility) int {
 	if inject {
@@ -1819,8 +1836,10 @@ func doHook(workQuery, dir string, inject bool, runner WorkQueryRunner, stdout, 
 	output, err := runner(workQuery, dir)
 	if down := hookStoreUnavailableOutcome(err); down != nil {
 		// Stopped, stale or unreachable: nothing on stdout, and a distinct exit
-		// so a caller does not read it as an empty queue.
-		fmt.Fprintf(stderr, "gc hook: %v\n", down) //nolint:errcheck // best-effort stderr
+		// so a caller does not read it as an empty queue. The token stays on
+		// the line: agentScriptHookExitIsNoWork reads a warning-shaped bd
+		// failure as no work without it.
+		fmt.Fprintf(stderr, "gc hook: %s: %v\n", hookStoreUnavailableToken, down) //nolint:errcheck // best-effort stderr
 		return exitStoreUnavailable
 	}
 	if err != nil {
@@ -1834,8 +1853,9 @@ func doHook(workQuery, dir string, inject bool, runner WorkQueryRunner, stdout, 
 			}
 		}
 		// Plain gc hook keeps exit 1 for an answered, empty queue, so every
-		// failure exits 2, store-unavailable or not; reportWorkQueryFailure
-		// names it on stderr, with the token when the store could not be read.
+		// failure that reaches here exits 2; reportWorkQueryFailure names it on
+		// stderr, with the token when the store could not be read. A store that
+		// gave no answer through the observation runner exits 69 above.
 		reportWorkQueryFailure("gc hook", err, stderr)
 		return hookExitWorkQueryFailed
 	}

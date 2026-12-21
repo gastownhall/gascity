@@ -201,7 +201,8 @@ query whose store read fails (bd missing from PATH, a store bd cannot read,
 output jq cannot parse) exits with that read's non-zero status and names the
 failure on stderr, instead of falling through to `[]`. One failed tier fails
 the whole query: a later tier's answer is only correct given the earlier
-ones. Plain `gc hook` then exits 2 rather than the no-work exit 1, and
+ones. Plain `gc hook` then exits 2 rather than the no-work exit 1 (a store that
+gave no answer exits 69, with `GC_HOOK_STORE_UNAVAILABLE` on the line), and
 `gc hook --claim` reports an error rather than a `no_work` drain, so a
 worker whose tools are broken does not drain itself as idle.
 

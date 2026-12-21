@@ -2262,8 +2262,10 @@ Finds routed work using the agent's work_query config.
 
 Without --inject: prints normalized ready-only output, exits 0 if work exists,
 1 if the queue is empty, and 2 if the work query itself failed (for example bd
-missing from PATH, a store bd could not read, or a store environment that could
-not be built); the failure is named on stderr. A suspended city, rig or agent,
+missing from PATH, a store read that failed for a reason other than getting no
+answer, or a store environment that could not be built); the failure is named
+on stderr. A store that gave no answer exits 69 instead (see below). A
+suspended city, rig or agent,
 and an error before the work query is built (no agent named, a city or config
 that cannot be loaded, an unknown agent), also exit 1.
 With --inject: silent legacy Stop-hook compatibility; skips the work query and always exits 0.
@@ -2281,14 +2283,17 @@ the same work out.
 
 A work query that gets no answer from the bead store (a connection error, a
 timeout, a killed query, a locked database, or bd's circuit breaker failing
-fast) exits 2 and prints GC_HOOK_STORE_UNAVAILABLE on stderr: the answer is
-unknown, not empty. This applies with and without --claim. The answers that
-count as "no answer" are shared with the storage gate's transient faults and
-include a hosted bd serve answering 502, 503 or 504, "cannot reach bd serve",
-a killed bd ("signal: killed"), "too many open files", network timeouts and
-unreachable hosts (EHOSTUNREACH), and EMFILE/EAGAIN; each of these exits 2
-with the token (stdout keeps any partial output). Any other
-work-query failure exits 2 without --claim and 1 with --claim. Neither writes a
+fast), and a store that is stopped or whose publication is stale, is an unknown
+answer, not an empty one. Plain discovery exits 69 and prints
+"gc hook: GC_HOOK_STORE_UNAVAILABLE: store unavailable: &lt;state&gt; scope=&lt;label&gt;"
+on stderr, with nothing on stdout; the token stays on that line so a consumer
+that matches it still reads the store as down, not empty. --claim keeps exit 2
+and prints GC_HOOK_STORE_UNAVAILABLE on stderr. The answers that count as "no
+answer" are shared with the storage gate's transient faults and include a
+hosted bd serve answering 502, 503 or 504, "cannot reach bd serve", a killed
+bd ("signal: killed"), "too many open files", network timeouts and unreachable
+hosts (EHOSTUNREACH), and EMFILE/EAGAIN. Any other work-query failure exits 2
+without --claim and 1 with --claim. Neither writes a
 drain result. When another store the hook searches serves work, a store that
 failed is named on stderr and the work is served; when no store has work, a
 failed read of any of them is a failed query, not an empty queue, so a rig
