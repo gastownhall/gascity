@@ -163,7 +163,11 @@ func observationProcessCensus(t *testing.T, city string, fixturePIDs ...int) []s
 			continue
 		}
 		command := strings.ReplaceAll(string(data), "\x00", " ")
-		if strings.Contains(command, city) && (pid == published.PID || slices.Contains(fixturePIDs, pid) || strings.Contains(command, "sql-server") || strings.Contains(command, "watchdog")) {
+		// The listener fixture's argv carries no path, so a process also
+		// belongs to the city when it runs inside it.
+		cwd, _ := os.Readlink(filepath.Join("/proc", entry.Name(), "cwd"))
+		inCity := strings.Contains(command, city) || cwd == city || strings.HasPrefix(cwd, city+string(os.PathSeparator))
+		if inCity && (pid == published.PID || slices.Contains(fixturePIDs, pid) || strings.Contains(command, "sql-server") || strings.Contains(command, "watchdog")) {
 			found = append(found, entry.Name()+" "+command)
 		}
 	}
@@ -457,7 +461,11 @@ func observationPortableProcessCensus(t *testing.T, city string, fixturePIDs ...
 		if err != nil {
 			continue
 		}
-		if strings.Contains(line, city) && (pid == published.PID || slices.Contains(fixturePIDs, pid) || strings.Contains(line, "sql-server") || strings.Contains(line, "watchdog")) {
+		// The listener fixture's argv carries no path, so the published owner
+		// and the named fixture processes count without it (never this test
+		// process, which an invalid publication may name).
+		owner := pid != os.Getpid() && (pid == published.PID || slices.Contains(fixturePIDs, pid))
+		if owner || strings.Contains(line, city) && (strings.Contains(line, "sql-server") || strings.Contains(line, "watchdog")) {
 			found = append(found, strings.TrimSpace(line))
 		}
 	}

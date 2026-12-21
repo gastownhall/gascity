@@ -64,8 +64,8 @@ var consentSites = map[string][]string{
 		// The proxied window's scrub list.
 		"internal/beads/native_dolt_proxied_open.go#proxiedOnlyOpenEnvKeys",
 		// The opt-in projection (beads.allow_schema_behind_migrate) and its
-		// delete without the opt-in.
-		"cmd/gc/bd_env.go#nativeDoltOpenEnvForScopeContext",
+		// delete without the opt-in, shared by the native and observation open envs.
+		"cmd/gc/bd_env.go#applyNativeOpenSchemaDecision",
 		// The bd child scrub list: every bd child env builder removes it,
 		// inherited or overridden (PHASE3 P3-03b).
 		"internal/beads/bd_migrate_consent_env.go#BDMigrateConsentEnvKeys",
@@ -82,7 +82,7 @@ var consentSites = map[string][]string{
 		// The proxied window's scrub list.
 		"internal/beads/native_dolt_proxied_open.go#proxiedOnlyOpenEnvKeys",
 		// The native open env drops it, with or without the opt-in.
-		"cmd/gc/bd_env.go#nativeDoltOpenEnvForScopeContext",
+		"cmd/gc/bd_env.go#applyNativeOpenSchemaDecision",
 		// The bd child scrub list: every bd child env builder removes it,
 		// inherited or overridden (PHASE3 P3-03b).
 		"internal/beads/bd_migrate_consent_env.go#BDMigrateConsentEnvKeys",

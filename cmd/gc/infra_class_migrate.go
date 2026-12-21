@@ -1945,6 +1945,11 @@ func confirmInfraConvergenceWith(cityPath string, target infraBindingTarget, log
 	if hold != nil {
 		return *hold
 	}
+	if opts.lease && storeRecorded {
+		if leased, ok := leasedContainmentReport(cityPath, target); ok {
+			return leased
+		}
+	}
 	report := confirmInfraContainmentWithSource(opts.source(), cityPath, target, logPrefix, stderr)
 	if report.Outcome == infraMigrationConverged && !storeRecorded && !current.empty() {
 		// A legacy marker, back-filled once by the first boot that proved

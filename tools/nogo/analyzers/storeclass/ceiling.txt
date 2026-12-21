@@ -5,14 +5,14 @@
 # coordinator decision, made by hand, and visible in review.
 cmd/gc	cache-peel	20
 cmd/gc	cap-assert	98
-cmd/gc	mint	164
-cmd/gc	raw-field	177
-cmd/gc	raw-param	1076
-cmd/gc	raw-result	268
-cmd/gc	raw-type	4
-cmd/gc	raw-var	38
+cmd/gc	mint	165
+cmd/gc	raw-field	179
+cmd/gc	raw-param	1099
+cmd/gc	raw-result	284
+cmd/gc	raw-type	6
+cmd/gc	raw-var	40
 cmd/gc	read-marker	15
-cmd/gc	unwrap	141
+cmd/gc	unwrap	142
 internal/api	mint	1
 internal/api	raw-result	2
 internal/dispatch	mint	5

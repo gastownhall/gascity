@@ -75,8 +75,15 @@ func TestK8sPodInformerControllerOptInAndCLIDirect(t *testing.T) {
 					t.Fatalf("supervisor did not reach K8s constructor: %s", stderr.String())
 				}
 			}
-			if constructions != 1 {
-				t.Errorf("K8s constructions = %d, want 1", constructions)
+			// A standalone start's warm-up doctor scan builds its own
+			// verify-only session provider from the city's config before the
+			// runtime builds the one it launches with.
+			wantConstructions := 1
+			if route == "one-shot-start" || route == "standalone-controller" {
+				wantConstructions = 2
+			}
+			if constructions != wantConstructions {
+				t.Errorf("K8s constructions = %d, want %d", constructions, wantConstructions)
 			}
 			want := 0
 			if strings.HasSuffix(route, "-controller") {

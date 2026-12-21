@@ -44,6 +44,7 @@ func configureObservationCLIForTests() {
 var observationRecoveryRoots = []string{
 	"cmdCityStatusLocalFallback", "openCityStatusStore",
 	"buildDoctorChecks", "doctorLiveSessionSinks",
+	"doctorLiveSessionInfos", "doctorLiveSessionNames", "doctorSessionRegistry",
 	"hookQueryEnv", "hookWorkQueryStores", "hookSessionDrainPending",
 	"doMailCheckFallback", "cmdMailInboxWithJSON", "doMailPeekFallback",
 	"hookCurrentSessionFrontDoor", "wispStepInjectionContent",
@@ -113,7 +114,10 @@ func observationGraph(files []*ast.File) observationSourceGraph {
 		for _, decl := range file.Decls {
 			switch d := decl.(type) {
 			case *ast.FuncDecl:
-				if d.Recv == nil {
+				// Nothing calls main, but a local variable that happens to be
+				// named main would otherwise link every function that has one
+				// to the whole command tree below it.
+				if d.Recv == nil && d.Name.Name != "main" {
 					nodes[d.Name.Name] = d.Body
 				}
 			case *ast.GenDecl:

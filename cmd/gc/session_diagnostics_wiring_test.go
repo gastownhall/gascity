@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,9 +61,9 @@ func TestTmuxConfigRuntimeDirReachesDoctorSessionDiagnostics(t *testing.T) {
 func TestDoctorNudgeUnconfirmedCheckSkipsClosedSessions(t *testing.T) {
 	city := t.TempDir()
 	store := beads.NewMemStore()
-	oldOpen := openSessionProviderStore
-	t.Cleanup(func() { openSessionProviderStore = oldOpen })
-	openSessionProviderStore = func(string) (beads.Store, error) { return store, nil }
+	oldOpen := openDoctorSessionStore
+	t.Cleanup(func() { openDoctorSessionStore = oldOpen })
+	openDoctorSessionStore = func(context.Context, string, *config.City) (beads.Store, error) { return store, nil }
 
 	for _, name := range []string{"gc-live-1", "gc-closed-1"} {
 		b, err := store.Create(beads.Bead{

@@ -9,6 +9,13 @@ import (
 	"github.com/gastownhall/gascity/internal/session"
 )
 
+// openDoctorSessionStore opens the session store the doctor's session reads
+// use, verify-only: a stopped or stale store answers a typed error without
+// being started or recovered. Overridden by tests.
+var openDoctorSessionStore = func(ctx context.Context, cityPath string, cfg *config.City) (beads.Store, error) {
+	return openObservationStoreAt(ctx, cityPath, cityPath, cfg)
+}
+
 // doctorLiveSessionInfos lists every live (non-closed) session from the
 // session store. Doctor checks that scope themselves to live sessions share it
 // so they agree on what live means.
@@ -17,7 +24,7 @@ func doctorLiveSessionInfos(cityPath string, cfg *config.City) ([]session.Info, 
 	// without being started or recovered, and the read dies with its deadline.
 	ctx, cancel := context.WithTimeout(context.Background(), statusSessionSnapshotTimeout)
 	defer cancel()
-	store, err := openObservationStoreAt(ctx, cityPath, cityPath, cfg)
+	store, err := openDoctorSessionStore(ctx, cityPath, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +79,7 @@ func doctorSessionRegistry(cityPath string, cfg *config.City) doctor.SessionRegi
 		// Verify-only and bounded, as doctorLiveSessionInfos is.
 		ctx, cancel := context.WithTimeout(context.Background(), statusSessionSnapshotTimeout)
 		defer cancel()
-		store, err := openObservationStoreAt(ctx, cityPath, cityPath, cfg)
+		store, err := openDoctorSessionStore(ctx, cityPath, cfg)
 		if err != nil {
 			return nil, err
 		}

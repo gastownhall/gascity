@@ -173,10 +173,14 @@ func resolveObservationStorageRoutes(cityPath string) (routes *storageRoutes, un
 	return resolveCLIStorageRoutesWithGate(observationStorageBootGate, cityPath)
 }
 
-// observationStorageBootGate is storageBootGate with the born-split check's
-// work-store open made verify-only.
+// observationStorageBootGate is storageBootGate with the work-store opens of
+// its containment and born-split checks made verify-only, and the containment
+// lease opted in (design doc §4.4, §4.5 slice 2). Fetching a lease only reads
+// the controller's published answer, so it starts and recovers nothing; the
+// observation commands that read the routes (hook, mail check, nudge drain)
+// stay flat in ledger size, as they were before they went verify-only.
 func observationStorageBootGate(cityPath string, cfg *config.City, logPrefix string, rec events.Recorder, stderr io.Writer) (*storageRoutes, error) {
-	return storageBootGateWithSource(openObservationInfraSource, cityPath, cfg, logPrefix, rec, stderr)
+	return storageBootGateWith(cityPath, cfg, logPrefix, rec, stderr, storageBootGateOpts{lease: true, openSource: openObservationInfraSource})
 }
 
 // cliStorageRoutesKeyed is the memoizing body of cliStorageRoutes and
@@ -370,7 +374,8 @@ func resolveCLIStorageRoutes(cityPath string) (routes *storageRoutes, unsettled 
 // (design doc §4.4, §4.5 slice 2). The CLI funnel's recovering gate is the
 // only caller that ever opts in: a one-shot command, not a long-lived
 // controller, is the process this slice exists to stop re-reading the whole
-// work ledger. The verify-only observation gate never consults a lease.
+// work ledger. The verify-only observation gate opts in too, with its own
+// opener (observationStorageBootGate).
 func cliLeasingBootGate(cityPath string, cfg *config.City, logPrefix string, rec events.Recorder, stderr io.Writer) (*storageRoutes, error) {
 	return storageBootGateWith(cityPath, cfg, logPrefix, rec, stderr, storageBootGateOpts{lease: true})
 }

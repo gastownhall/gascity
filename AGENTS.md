@@ -26,7 +26,7 @@ next to that code; read the matching file before changing it.
 |---|---|
 | Asked to run or try Gas City, not change it | README "Get it running" (no build) |
 | `internal/api/`, `internal/events/`, `internal/extmsg/`, CLI code that constructs events or calls the API client, the OpenAPI spec, or the dashboard | `internal/api/AGENTS.md` |
-| Read-only `cmd/gc` commands, store opens | `engdocs/architecture/beads.md` invariant 18 |
+| Read-only `cmd/gc` commands | `engdocs/architecture/beads.md` invariant 18 |
 | `internal/config/` (agent or rig config fields) | `internal/config/AGENTS.md` |
 | `internal/runtime/k8s/` | `internal/runtime/k8s/AGENTS.md` |
 | `internal/session/` | `internal/session/AGENTS.md` |
@@ -87,8 +87,8 @@ conflicts with the docs, DX wins. We update the docs to match.
 **Search history before rebuilding.** If a feature looks missing or
 regressed, check `git log -S <symbol>` / `git log --all --grep <keyword>`
 first; working code is often already in history, and a removal may have been
-deliberate. Treat archived plans and audits as evidence, not gospel — confirm
-against current code.
+deliberate. Treat archived plans and audits as evidence; confirm against
+current code.
 
 ## Architecture
 
@@ -210,8 +210,8 @@ These decisions are final. Do not revisit them.
 
 ## What Gas City does NOT contain
 
-These are permanent exclusions, not "not yet." Each fails the test of
-becoming more useful as models improve — it becomes LESS useful instead.
+Permanent exclusions, not "not yet." Each becomes LESS useful as models
+improve.
 
 - **No skills system** — the model IS the skill system
 - **No capability flags** — a sentence in the prompt is sufficient

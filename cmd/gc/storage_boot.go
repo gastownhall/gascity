@@ -378,12 +378,13 @@ func storageSplitShapeOf(storage config.StorageConfig) (storageSplitShape, strin
 // consult a containment lease, always run the full check — so every
 // existing caller of storageBootGate keeps it unchanged.
 type storageBootGateOpts struct {
-	// lease, true only from the CLI funnel's two call sites
-	// (cli_storage_routes.go, via storageBootGateWith), lets
+	// lease, true only from the CLI funnel's call sites (cliLeasingBootGate
+	// and observationStorageBootGate in cli_storage_routes.go, via
+	// storageBootGateWith), lets
 	// confirmInfraConvergenceWith accept a fresh controller-served
 	// containment lease instead of re-reading the work store itself
 	// (storage_containment_lease_fetch.go). Every other caller — controller
-	// boot, the v2 probe, migrate, status, doctor, preflight, reverse, the
+	// boot, the v2 probe, migrate, preflight, reverse, the
 	// recheck itself, and every test that does not opt in explicitly —
 	// leaves it false and always runs the full check.
 	lease bool
@@ -391,7 +392,7 @@ type storageBootGateOpts struct {
 	// openSource opens the work store the gate's convergence and born-split
 	// checks read. Nil means openInfraMigrationSource, the recovering opener;
 	// a verify-only caller supplies one that never recovers a managed Dolt
-	// (observation_store.go, storageBootGateWithSource).
+	// (observation_store.go, observationStorageBootGate).
 	openSource workSourceOpener
 }
 
@@ -414,14 +415,6 @@ func (o storageBootGateOpts) source() workSourceOpener {
 // caller prints it and stops.
 func storageBootGate(cityPath string, cfg *config.City, logPrefix string, rec events.Recorder, stderr io.Writer) (*storageRoutes, error) {
 	return storageBootGateWith(cityPath, cfg, logPrefix, rec, stderr, storageBootGateOpts{})
-}
-
-// storageBootGateWithSource is storageBootGate over the opener of the work
-// store its born-split check reads. A verify-only caller supplies an opener
-// that never recovers a managed Dolt (observation_store.go); the boot gate
-// itself names no recovering opener.
-func storageBootGateWithSource(openSource workSourceOpener, cityPath string, cfg *config.City, logPrefix string, rec events.Recorder, stderr io.Writer) (*storageRoutes, error) {
-	return storageBootGateWith(cityPath, cfg, logPrefix, rec, stderr, storageBootGateOpts{openSource: openSource})
 }
 
 // storageBootGateWith is storageBootGate, threading opts down to

@@ -19,7 +19,7 @@ const doctorBeadStorePreflightTimeout = 5 * time.Second
 // on an outage, and the few registered ahead of the preflight (ops-recording,
 // conversation-lanes, order-firing-current) stay listed but report "not checked".
 const (
-	doctorCityStoreCheckCount   = 28
+	doctorCityStoreCheckCount   = 29
 	doctorPerRigStoreCheckCount = 3
 )
 
