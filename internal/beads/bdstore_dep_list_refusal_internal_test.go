@@ -100,6 +100,23 @@ func TestBdStoreDepListBatchFailureIsNeverAnEmptyAnswer(t *testing.T) {
 	}
 }
 
+// TestBdStoreDepListBatchUnsupportedInsideA5xxKeepsTheFallback: a backend
+// that does not implement the batched read may say so inside a server error.
+// That answer is unsupported, not a refused request, so callers still take
+// their per-anchor fallback.
+func TestBdStoreDepListBatchUnsupportedInsideA5xxKeepsTheFallback(t *testing.T) {
+	calls := 0
+	envelope := `{"error":"list: bd serve at https://store.example.test answered 500 INTERNAL: dependency relations not supported by this backend","schema_version":1}`
+	s := NewBdStore("/city", refusingDepListRunner(t, envelope, "", &calls))
+	_, err := s.DepListBatch([]string{"tst-a", "tst-b"})
+	if !errors.Is(err, ErrDepListBatchUnsupported) {
+		t.Fatalf("err = %v, want ErrDepListBatchUnsupported", err)
+	}
+	if errors.Is(err, ErrDepListBatchRefused) {
+		t.Fatalf("an unsupported batch must not read as refused: %v", err)
+	}
+}
+
 // TestBdStoreChildrenOfAnyRefusalIsAnError: with several parents the failure
 // is the request's, not a missing parent's, so it is reported rather than
 // read as "no children" (which would cut the walk short).
@@ -144,7 +161,7 @@ func TestIsBdRequestRefusal(t *testing.T) {
 		"exit status 1: dial tcp 127.0.0.1:1: connection refused":                             false,
 	}
 	// The rest of bd's batch stop set: any 5xx, a store that could not be
-	// reached, a credential command that failed, and a cancelled or expired
+	// reached, a credential command that failed, and a canceled or expired
 	// command, under either server label bd's wire client uses.
 	for _, msg := range []string{
 		"list: bd serve at https://x.test answered 500",
