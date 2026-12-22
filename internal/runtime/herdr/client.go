@@ -47,6 +47,9 @@ type client struct {
 	// unixListening is serverConfirmedDead's kernel listener check, a test
 	// override; nil selects runtime.UnixPathListening.
 	unixListening func(path string) (bool, error)
+	// serverGone is startServer's proof that this session's server is gone, a
+	// test override; nil selects the platform's own proof.
+	serverGone func(ctx context.Context) bool
 }
 
 func newClient(session, cityRoot string) *client {

@@ -721,6 +721,44 @@ func TestServerAliveFollowsThePipeNotThePointerFile(t *testing.T) {
 	}
 }
 
+// TestPlatformServerGoneFollowsThePipe: startServer replaces a Windows server
+// only when its pipe is absent. An accepting pipe is alive, and a pipe whose
+// instances are all busy is a server that cannot be told from a live one: the
+// dial times out, which proves nothing. The pointer file a dead server leaves
+// at the path is no evidence either way.
+func TestPlatformServerGoneFollowsThePipe(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	c := newClient("gonetest", "")
+	sock := c.socketPath()
+	if err := os.MkdirAll(filepath.Dir(sock), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if !c.platformServerGone(ctx) {
+		t.Fatal("platformServerGone() = false with no pipe; want true")
+	}
+	const pointer = "31976:1790669851751981300"
+	if err := os.WriteFile(sock, []byte(pointer), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !c.platformServerGone(ctx) {
+		t.Fatal("platformServerGone() = false with only herdr's pointer file; want true")
+	}
+
+	ln, err := listenHerdrEndpoint(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	if c.platformServerGone(ctx) {
+		t.Fatal("platformServerGone() = true while the pipe is busy (no Accept pending); want false")
+	}
+	acceptAndClose(ln)
+	if c.platformServerGone(ctx) {
+		t.Fatal("platformServerGone() = true while the pipe is accepting; want false")
+	}
+}
+
 // TestProviderFakesLeaveTheHerdrConfigDirAlone: the provider fakes keep to the
 // test's own directories. With XDG_CONFIG_HOME unset, herdr's config directory
 // is APPDATA, which outside this test is the real profile's.
