@@ -7355,6 +7355,15 @@ func resolveTaskWorkDir(cityPath string, store beads.Store, assignees ...string)
 	if store == nil {
 		return ""
 	}
+	dir, _ := findTaskWorkDir(assignees, store.List, func(b beads.Bead) (string, bool) {
+		return resolveTaskBeadWorkDir(cityPath, store, b)
+	})
+	return dir
+}
+
+// findTaskWorkDir also identifies a prepared drain source, whose worktree is
+// deliberately shared with the drain item.
+func findTaskWorkDir(assignees []string, list func(beads.ListQuery) ([]beads.Bead, error), resolve func(beads.Bead) (string, bool)) (string, bool) {
 	seen := make(map[string]bool, len(assignees))
 	for _, assignee := range assignees {
 		assignee = strings.TrimSpace(assignee)
@@ -7362,7 +7371,7 @@ func resolveTaskWorkDir(cityPath string, store beads.Store, assignees ...string)
 			continue
 		}
 		seen[assignee] = true
-		assigned, err := store.List(beads.ListQuery{
+		assigned, err := list(beads.ListQuery{
 			Assignee: assignee,
 			Status:   "in_progress",
 			Live:     true,
@@ -7373,17 +7382,17 @@ func resolveTaskWorkDir(cityPath string, store beads.Store, assignees ...string)
 			continue
 		}
 		for _, b := range assigned {
-			if workDir := resolveTaskBeadWorkDir(cityPath, store, b); workDir != "" {
-				return workDir
+			if workDir, source := resolve(b); workDir != "" {
+				return workDir, source
 			}
 		}
 	}
-	return ""
+	return "", false
 }
 
-func resolveTaskBeadWorkDir(cityPath string, store beads.Store, bead beads.Bead) string {
+func resolveTaskBeadWorkDir(cityPath string, store beads.Store, bead beads.Bead) (string, bool) {
 	if sourceWorkDir := resolveDrainSourceWorkDir(cityPath, store, bead); sourceWorkDir != "" {
-		return sourceWorkDir
+		return sourceWorkDir, true
 	}
 	// Only the legacy `work_dir` key is launch authority: it is the worktree
 	// CREATOR's record. `gc.work_dir` is deliberately NOT read here — it is an
@@ -7397,13 +7406,13 @@ func resolveTaskBeadWorkDir(cityPath string, store beads.Store, bead beads.Bead)
 	// correct it.
 	workDir := strings.TrimSpace(bead.Metadata[beadmeta.LegacyWorkDirMetadataKey])
 	if workDir == "" {
-		return ""
+		return "", false
 	}
 	resolved := resolveWorkDirAgainstCity(cityPath, workDir)
 	if info, err := os.Stat(resolved); err == nil && info.IsDir() {
-		return resolved
+		return resolved, false
 	}
-	return ""
+	return "", false
 }
 
 // resolveDrainSourceWorkDir returns the prepared source anchor's worktree for
