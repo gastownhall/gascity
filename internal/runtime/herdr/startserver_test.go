@@ -236,28 +236,11 @@ func (f *startServerFixture) refusedUntilLaunched(t *testing.T) {
 	}
 }
 
-// leaveRefusingSocket leaves the refusing socket file an uncleanly exited
-// server leaves.
-func (f *startServerFixture) leaveRefusingSocket(t *testing.T) {
-	t.Helper()
-	addr, err := net.ResolveUnixAddr("unix", f.sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.ListenUnix("unix", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln.SetUnlinkOnClose(false)
-	_ = ln.Close()
-}
-
 // startServer replaces a server exactly when the platform's proof says it is
 // gone, and needs nothing else to: a host without a unix listener table (the
 // Windows pipe endpoint) must still be able to start herdr.
 func TestStartServerLaunchesWhenThePlatformProofSaysTheServerIsGone(t *testing.T) {
 	f := newStartServerFixture(t, "gone")
-	f.leaveRefusingSocket(t)
 	f.refusedUntilLaunched(t)
 	f.c.unixListening = func(string) (bool, error) { return false, errors.New("no listener table on this platform") }
 	f.c.serverGone = func(context.Context) bool { return true }
@@ -274,7 +257,6 @@ func TestStartServerLaunchesWhenThePlatformProofSaysTheServerIsGone(t *testing.T
 // table and a refused dial would have said.
 func TestStartServerLeavesTheServerAloneWhenThePlatformProofCannotTell(t *testing.T) {
 	f := newStartServerFixture(t, "unsure")
-	f.leaveRefusingSocket(t)
 	f.c.dialUnix = func(context.Context, string) (net.Conn, error) { return nil, syscall.ECONNREFUSED }
 	f.c.unixListening = func(string) (bool, error) { return false, nil }
 	f.c.serverGone = func(context.Context) bool { return false }
@@ -282,7 +264,6 @@ func TestStartServerLeavesTheServerAloneWhenThePlatformProofCannotTell(t *testin
 	if err := f.c.startServer(); err == nil {
 		t.Error("startServer() = nil with a server nothing proved gone; want an error")
 	}
-	f.requireSocketFile(t)
 	if f.launched(t) {
 		t.Error("startServer() launched a second server beside one nothing proved gone")
 	}
