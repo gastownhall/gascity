@@ -141,25 +141,25 @@ func TestActiveWorkLookupBacksOffAFailingStore(t *testing.T) {
 			t.Fatalf("failures within the backoff = %q, want the backoff of myrig named", errs)
 		}
 
-		time.Sleep(activeWorkBackoffBase)
+		<-time.After(activeWorkBackoffBase)
 		respond()
 		if work.reads.Load() != 2 {
 			t.Fatalf("reads after the backoff = %d, want 2", work.reads.Load())
 		}
-		time.Sleep(activeWorkBackoffBase)
+		<-time.After(activeWorkBackoffBase)
 		respond()
 		if work.reads.Load() != 2 {
 			t.Fatalf("reads within the doubled backoff = %d, want 2", work.reads.Load())
 		}
 
-		time.Sleep(activeWorkBackoffBase)
+		<-time.After(activeWorkBackoffBase)
 		work.err = nil
 		if got, errs := respond(); got != want || len(errs) != 0 || work.reads.Load() != 3 {
 			t.Fatalf("after the doubled backoff: bead %q, failures %q, reads %d; want %q, none, 3", got, errs, work.reads.Load(), want)
 		}
 		work.err = errors.New("bd list: too many requests")
 		respond()
-		time.Sleep(activeWorkBackoffBase)
+		<-time.After(activeWorkBackoffBase)
 		respond()
 		if work.reads.Load() != 5 {
 			t.Fatalf("reads = %d, want 5: a success resets the backoff to its base", work.reads.Load())
@@ -207,11 +207,15 @@ func TestActiveWorkListRoutesShareTheBackoff(t *testing.T) {
 }
 
 // slowStoreBackoffResponses runs n list responses' lookups of every store
-// against the real clock, as a server does, and waits out the reads the
-// budget abandoned before the test ends.
-func slowStoreBackoffResponses(t *testing.T, srv *Server, n int, abandoned time.Duration) []string {
+// against the real clock, as a server does, and waits for the reads of slow
+// that the budget abandoned to return before the test ends.
+func slowStoreBackoffResponses(t *testing.T, srv *Server, n int, slow ...*slowActiveWorkStore) []string {
 	t.Helper()
-	t.Cleanup(func() { time.Sleep(abandoned) })
+	t.Cleanup(func() {
+		for _, store := range slow {
+			store.waitReads()
+		}
+	})
 	var errs []string
 	for range n {
 		lookup := srv.newActiveWorkLookup(context.Background())
@@ -235,7 +239,7 @@ func TestActiveWorkLookupBacksOffASlowStoreReadAfterAFastOne(t *testing.T) {
 	fs.stores = map[string]beads.Store{"alpha": alpha, "beta": beta}
 	srv := New(fs)
 
-	errs := slowStoreBackoffResponses(t, srv, 3, delay)
+	errs := slowStoreBackoffResponses(t, srv, 3, beta)
 
 	if got := beta.reads.Load(); got != 1 {
 		t.Fatalf("live reads of the slow store over 3 responses = %d, want 1: the timeout backs it off", got)
@@ -258,7 +262,7 @@ func TestActiveWorkLookupDoesNotBackOffAStoreEarlierReadsStarved(t *testing.T) {
 	fs.stores = map[string]beads.Store{"alpha": alpha, "beta": beta}
 	srv := New(fs)
 
-	errs := slowStoreBackoffResponses(t, srv, 2, delay)
+	errs := slowStoreBackoffResponses(t, srv, 2, alpha, beta)
 
 	if a, b := alpha.reads.Load(), beta.reads.Load(); a != 2 || b != 2 {
 		t.Fatalf("live reads over 2 responses = %d, %d; want 2 each: neither store is backed off", a, b)

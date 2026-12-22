@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -610,18 +611,40 @@ func TestActiveWorkLookupFailureSparesCacheAnsweredRows(t *testing.T) {
 
 // slowActiveWorkStore answers every active-work read after delay, on the
 // clock of the synctest bubble it is read in, and counts those reads.
+// Each read registers a done channel before it counts itself, so a test on
+// the real clock that has seen the count can wait for the reads a budget
+// abandoned (waitReads) instead of sleeping out their delay.
 type slowActiveWorkStore struct {
 	beads.Store
 	delay time.Duration
 	reads atomic.Int32
+
+	mu      sync.Mutex
+	pending []chan struct{}
 }
 
 func (s *slowActiveWorkStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	if isActiveWorkLookupQuery(query) {
+		done := make(chan struct{})
+		defer close(done)
+		s.mu.Lock()
+		s.pending = append(s.pending, done)
+		s.mu.Unlock()
 		s.reads.Add(1)
 		<-time.After(s.delay)
 	}
 	return s.Store.List(query)
+}
+
+// waitReads waits for every active-work read of s that has counted itself to
+// return.
+func (s *slowActiveWorkStore) waitReads() {
+	s.mu.Lock()
+	pending := slices.Clone(s.pending)
+	s.mu.Unlock()
+	for _, done := range pending {
+		<-done
+	}
 }
 
 // TestActiveWorkLookupRowsShareOneBudget: every row's read draws on the one
