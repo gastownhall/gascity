@@ -36,6 +36,7 @@ func loadCityConfigWithBuiltinPacks(cityPath string, includes ...string) (*confi
 	if err := validatePackRuntimeRegistrations(cfg); err != nil {
 		return nil, nil, err
 	}
+	applyFeatureFlags(cfg)
 	return cfg, prov, nil
 }
 
@@ -146,6 +147,7 @@ func doConfigShow(validate, showProvenance, asJSON bool, stdout, stderr io.Write
 	// the rest of the city starts.
 	validationWarnings = append(validationWarnings, collectMCPCapabilityReport(cityPath, cfg).lines()...)
 	validationWarnings = append(validationWarnings, config.RigFederationWarnings(cfg.Rigs)...)
+	validationWarnings = append(validationWarnings, readyQueryLintWarnings(cfg)...)
 
 	if validate {
 		if asJSON {
