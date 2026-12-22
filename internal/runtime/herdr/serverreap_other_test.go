@@ -64,11 +64,12 @@ func TestStartServerReapsItsChildOnExit(t *testing.T) {
 		_, _ = syscall.Wait4(pid, &status, 0, nil)
 	})
 	c := &client{session: "gctest-reap", cityRoot: dir, sockPath: filepath.Join(dir, "herdr.sock"), bin: bin}
+	c.unixListening = func(string) (bool, error) { return false, nil }
 	dials := 0
 	c.dialUnix = func(context.Context, string) (net.Conn, error) {
 		dials++
-		if dials == 1 {
-			return nil, errors.New("nothing is listening")
+		if dials <= 2 {
+			return nil, syscall.ECONNREFUSED
 		}
 		left, right := net.Pipe()
 		_ = right.Close()

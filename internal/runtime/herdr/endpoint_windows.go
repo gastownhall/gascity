@@ -347,6 +347,15 @@ func tokenPipeOwners(token windows.Token) ([]*windows.SID, error) {
 	return append(owners, owned), nil
 }
 
+// platformServerGone reports whether herdr's named pipe is absent. Windows has
+// no listener table to ask, and needs none: the pipe is a kernel object that
+// disappears with its server, so an absent pipe is a gone server. A dial that
+// cannot tell (every instance busy until the timeout) is not absent, and
+// startServer then leaves the server alone.
+func (c *client) platformServerGone(ctx context.Context) bool {
+	return c.serverEndpointAbsent(ctx)
+}
+
 // removeStaleSocket has nothing to clear on Windows. herdr serves the socket
 // path as a named pipe, a kernel object that disappears with its server. The
 // pointer file it leaves at the path after an unclean exit does not stop a new

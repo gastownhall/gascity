@@ -41,14 +41,14 @@ type client struct {
 	settleDelay    time.Duration                                            // paste-fallback settle before the submit Enter (submitSettleDelay; shortened by tests against a fake herdr)
 	rejectDelay    time.Duration                                            // pause before re-prompting a startup turn the agent rejected as not ready (startupNotReadyRetryDelay; shortened by tests against a fake herdr)
 	notReadyBudget time.Duration                                            // longest re-prompting of a turn rejected as not ready runs from the first submit (startupNotReadyBudget; shortened by tests against a fake herdr)
-	serverMu       sync.Mutex                                               // serializes startServer: serverAlive → serverConfirmedDead → removeStaleSocket → launch → readiness
+	serverMu       sync.Mutex                                               // serializes startServer: serverAlive → serverIsGone → removeStaleSocket → launch → readiness
 	sockPath       string                                                   // test override for socketPath (unit tests point it at a fake server)
 	dialUnix       func(ctx context.Context, path string) (net.Conn, error) // test override for the socket connect (unit tests observe the context the dial runs under)
 	// unixListening is serverConfirmedDead's kernel listener check, a test
 	// override; nil selects runtime.UnixPathListening.
 	unixListening func(path string) (bool, error)
 	// serverGone is startServer's proof that this session's server is gone, a
-	// test override; nil selects the platform's own proof.
+	// test override; nil selects platformServerGone.
 	serverGone func(ctx context.Context) bool
 }
 
@@ -1386,6 +1386,16 @@ func (c *client) serverEndpointAbsent(ctx context.Context) bool {
 	return runtime.ClassifyControlSocketDial(err) == runtime.ControlSocketAbsent
 }
 
+// serverIsGone reports whether this session's herdr server is proven gone, the
+// proof startServer needs before it replaces one: serverGone when a test set
+// it, else platformServerGone. Every observation that cannot prove it is false.
+func (c *client) serverIsGone(ctx context.Context) bool {
+	if c.serverGone != nil {
+		return c.serverGone(ctx)
+	}
+	return c.platformServerGone(ctx)
+}
+
 // serverConfirmedDead reports whether this session's herdr server is
 // confirmed dead, the proof tmux's ServerConfirmedDead makes for its own
 // server: the socket is missing or refuses the connection, and the kernel
@@ -1438,8 +1448,8 @@ func (c *client) startServer() error {
 	// A failed dial is not a dead server: a live one with a full accept queue
 	// fails it too, and unlinking that server's socket then launching another
 	// leaves two servers whose pane ids collide (workspace ids restart at w1
-	// per server). Only a server serverConfirmedDead proves dead is replaced;
-	// any other failure is retried, then reported.
+	// per server). Only a server serverIsGone proves gone is replaced; any
+	// other failure is retried, then reported.
 	for attempt := 0; ; attempt++ {
 		alive, err := c.probeServer()
 		if err != nil {
@@ -1448,7 +1458,7 @@ func (c *client) startServer() error {
 		if alive {
 			return nil
 		}
-		if c.serverConfirmedDead(context.Background()) {
+		if c.serverIsGone(context.Background()) {
 			break
 		}
 		if attempt >= len(serverUndecidedBackoff) {

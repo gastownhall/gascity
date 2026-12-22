@@ -44,9 +44,16 @@ func dialUnix(ctx context.Context, path string) (net.Conn, error) {
 	return d.DialContext(ctx, "unix", path)
 }
 
+// platformServerGone is serverConfirmedDead: a unix socket that refuses a
+// connect is gone only if the kernel also lists no listener bound to it.
+func (c *client) platformServerGone(ctx context.Context) bool {
+	return c.serverConfirmedDead(ctx)
+}
+
 // removeStaleSocket unlinks the socket inode when it exists but nothing live is
-// listening, so a freshly launched server can bind. Guard with serverAlive
-// first — only call once liveness has already returned false.
+// listening, so a freshly launched server can bind. Call it only once
+// serverIsGone has proved the server gone: a failed dial alone does not, and a
+// live server whose accept queue is full fails one too.
 func (c *client) removeStaleSocket() {
 	if fi, err := os.Stat(c.socketPath()); err == nil && fi.Mode()&os.ModeSocket != 0 {
 		_ = os.Remove(c.socketPath())
