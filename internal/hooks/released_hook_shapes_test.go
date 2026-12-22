@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"path"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -51,7 +52,7 @@ func currentOverlay(t *testing.T, f releasedHookFixture) []byte {
 	if err != nil {
 		t.Fatalf("read embedded %s overlay: %v", f.provider, err)
 	}
-	want, err := overlay.CanonicalJSON(raw)
+	want, err := overlay.CanonicalJSON(overlay.AdaptSettingsForPlatform(filepath.FromSlash(f.overlayRel()), raw))
 	if err != nil {
 		t.Fatalf("canonicalize embedded %s overlay: %v", f.provider, err)
 	}
@@ -117,6 +118,33 @@ func TestInstallUpgradesReleasedDiscardedOutputHooks(t *testing.T) {
 	}
 	if adopted == 0 {
 		t.Fatal("no released fixtures are adopted; this test has lost its subject")
+	}
+
+	// On a platform where Install adapts the hook file (Copilot on Windows
+	// gains powershell twins), a workdir holds the release's adapted bytes,
+	// not the shipped ones; those must upgrade too.
+	for _, f := range releasedHookFixtures {
+		if !f.adopted {
+			continue
+		}
+		seeded := overlay.AdaptSettingsForPlatform(filepath.FromSlash(f.overlayRel()), []byte(f.content))
+		if bytes.Equal(seeded, []byte(f.content)) {
+			continue
+		}
+		t.Run(f.name+" platform-adapted", func(t *testing.T) {
+			want := currentOverlay(t, f)
+			fs := fsys.NewFake()
+			fs.Files[f.dst()] = seeded
+			if err := Install(fs, "/city", "/work", []string{f.provider}); err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			if got := fs.Files[f.dst()]; !bytes.Equal(got, want) {
+				t.Fatalf("platform-adapted released %s hook file was not replaced by the current overlay:\n%s", f.provider, got)
+			}
+			if backup := fs.Files[f.dst()+".bak"]; !bytes.Equal(backup, seeded) {
+				t.Fatalf("backup = %q, want the platform-adapted released bytes", backup)
+			}
+		})
 	}
 }
 

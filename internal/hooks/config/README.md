@@ -81,8 +81,10 @@ pre-compaction hook is installed because Antigravity does not expose one.
   print is lost. The plain (non-`--inject`) `nudge drain` acks what it prints
   too, so there is no safe form of either command to run from these hooks.
   Queued nudges still reach these sessions through the supervisor's nudge
-  dispatcher (or the per-session poller), which types them in; unread mail
-  gets no hook-time injection on them, which in effect it never had.
+  dispatcher (or the per-session poller), which types them in. These
+  providers lose prompt-time mail injection; the old hooks printed and
+  archived mail the provider then discarded, so unread mail now stays unread
+  until the agent checks it.
   `TestDiscardedOutputOverlaysRunNoConsumptiveHooks` pins it. Overlay staging
   never removes a hook, so `Install` replaces every released Copilot copy and
   every released Cursor copy from v1.3.0 on that still runs them (backing the

@@ -420,32 +420,41 @@ func overlayManagedNeedsUpgrade(provider, rel string) func([]byte) bool {
 	}
 	if provider == "cursor" && rel == path.Join(".cursor", "hooks.json") {
 		return func(existing []byte) bool {
-			return releasedHookNeedsUpgrade(existing, releasedCursorHookShapes)
+			return releasedHookNeedsUpgrade(filepath.FromSlash(rel), existing, releasedCursorHookShapes)
 		}
 	}
 	if provider == "copilot" && rel == path.Join(".github", "hooks", "gascity.json") {
 		return func(existing []byte) bool {
-			return releasedHookNeedsUpgrade(existing, releasedCopilotHookShapes)
+			return releasedHookNeedsUpgrade(filepath.FromSlash(rel), existing, releasedCopilotHookShapes)
 		}
 	}
 	return nil
 }
 
 // releasedHookNeedsUpgrade reports whether existing is, up to JSON formatting,
-// one of the released documents in shapes. A file that does not parse, or that
-// a user has edited, matches none of them and is left alone.
-func releasedHookNeedsUpgrade(existing []byte, shapes []string) bool {
+// one of the released documents in shapes, either as shipped or as that
+// release's Install adapted it for this platform at rel
+// (overlay.AdaptSettingsForPlatform). The adaptation is applied to the frozen
+// bytes, never derived from the current overlay. A file that does not parse,
+// or that a user has edited, matches none of them and is left alone.
+func releasedHookNeedsUpgrade(rel string, existing []byte, shapes []string) bool {
 	existingCanonical, err := overlay.CanonicalJSON(existing)
 	if err != nil {
 		return false
 	}
 	for _, shape := range shapes {
-		shapeCanonical, err := overlay.CanonicalJSON([]byte(shape))
-		if err == nil && bytes.Equal(existingCanonical, shapeCanonical) {
+		if canonicalJSONEqual(existingCanonical, []byte(shape)) ||
+			canonicalJSONEqual(existingCanonical, overlay.AdaptSettingsForPlatform(rel, []byte(shape))) {
 			return true
 		}
 	}
 	return false
+}
+
+// canonicalJSONEqual reports whether doc canonicalizes to wantCanonical.
+func canonicalJSONEqual(wantCanonical, doc []byte) bool {
+	docCanonical, err := overlay.CanonicalJSON(doc)
+	return err == nil && bytes.Equal(wantCanonical, docCanonical)
 }
 
 func piHookNeedsUpgrade(existing []byte) bool {
