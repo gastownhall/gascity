@@ -1932,15 +1932,22 @@ func resolvePreparedTaskWorkDir(
 
 // assignedPreparedWorkDir keeps an assigned checkout out of another concrete
 // pool instance's home while retaining independent and self-owned worktrees.
+// A pool whose instances all share one directory has no per-instance home: that
+// directory can be the city or rig root, which contains every worktree.
 // Drain source directories bypass this check at the caller.
 func assignedPreparedWorkDir(candidate startCandidate, cityPath string, cfg *config.City, workDir string) string {
 	_, ownDir, ok := concretePoolTemplateWorkDirs(candidate, cityPath, cfg)
-	if !ok || workDir == "" {
+	if !ok || workDir == "" || pathutil.PathWithin(ownDir, workDir) {
 		return workDir
 	}
+	cityName := preparedStartCityName(cityPath, cfg)
 	for i := range cfg.Agents {
 		a := &cfg.Agents[i]
 		if !a.SupportsMultipleSessions() || a.UsesCanonicalSingletonPoolIdentity() {
+			continue
+		}
+		sharedDir, err := workdirutil.ResolveWorkDirPathStrict(cityPath, cityName, a.QualifiedName(), *a, cfg.Rigs)
+		if err != nil {
 			continue
 		}
 		names := append([]string(nil), a.NamepoolNames...)
@@ -1963,8 +1970,11 @@ func assignedPreparedWorkDir(candidate startCandidate, cityPath string, cfg *con
 		}
 		for _, name := range names {
 			identity := workdirutil.SessionQualifiedName(cityPath, *a, cfg.Rigs, name, "")
-			dir, err := workdirutil.ResolveWorkDirPathStrict(cityPath, preparedStartCityName(cityPath, cfg), identity, *a, cfg.Rigs)
-			if err == nil && dir != "" && !samePreparedWorkDirPath(dir, ownDir) && pathutil.PathWithin(dir, workDir) {
+			dir, err := workdirutil.ResolveWorkDirPathStrict(cityPath, cityName, identity, *a, cfg.Rigs)
+			if err != nil || dir == "" || samePreparedWorkDirPath(dir, sharedDir) || samePreparedWorkDirPath(dir, ownDir) {
+				continue
+			}
+			if pathutil.PathWithin(dir, workDir) {
 				return ownDir
 			}
 		}
