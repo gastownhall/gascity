@@ -131,12 +131,106 @@ func TestNudgeStalledPoolClaims_UsesClaimFallbackWhenNudgeIsBlank(t *testing.T) 
 	}
 }
 
-func TestPoolClaimBackstopContent_PreservesExplicitNudge(t *testing.T) {
+// idleClaimProcedureNudge is a configured nudge that is a work procedure, not
+// a claim instruction: startup text the claim-recovery paths must never send
+// in place of their own claim line (issue #9196).
+const idleClaimProcedureNudge = "Check for uncommitted changes and commit them in logical groupings."
+
+func TestPoolClaimBackstopContent_IgnoresTheConfiguredNudge(t *testing.T) {
 	cfg := idleClaimTestCfg()
 	cfg.Agents[0].Nudge = "  Use the configured wake text exactly.  "
 
-	if got, want := (poolClaimBackstop{cfg: cfg}).content(idleClaimPoolSession()), "Use the configured wake text exactly."; got != want {
-		t.Fatalf("claim nudge = %q, want normalized configured value %q", got, want)
+	if got, want := (poolClaimBackstop{cfg: cfg}).content(idleClaimPoolSession()), defaultPoolClaimNudge; got != want {
+		t.Fatalf("claim nudge = %q, want the built-in claim line %q", got, want)
+	}
+}
+
+// A configured nudge that is a work procedure, not a claim instruction, must
+// not be sent verbatim as claim-backstop text: the backstop exists to make an
+// idle seat claim its routed trigger, so its text has to invoke the claim
+// protocol (issue #9196).
+func TestPoolClaimBackstopContent_ProcedureNudgeStillAsksToClaim(t *testing.T) {
+	cfg := idleClaimTestCfg()
+	cfg.Agents[0].Nudge = idleClaimProcedureNudge
+
+	got := (poolClaimBackstop{cfg: cfg}).content(idleClaimPoolSession())
+	if !strings.Contains(got, "gc hook --claim") {
+		t.Fatalf("claim backstop nudge = %q, want text that invokes gc hook --claim", got)
+	}
+}
+
+// TestClaimRecoveryTextIgnoresTheConfiguredNudge crosses the configured nudge
+// values a pack can ship with every claim-recovery site: each sends its own
+// built-in text (issue #9196). The configured nudge's presence still gates
+// the legacy continuation and unstarted-execution lanes, and a template not in
+// the config gets "" at every site.
+func TestClaimRecoveryTextIgnoresTheConfiguredNudge(t *testing.T) {
+	const bead = "work-b"
+	sites := []struct {
+		name string
+		// configuredOnly: "" for a blank nudge (the lane is gated on it).
+		configuredOnly bool
+		want           string
+		text           func(cfg *config.City, s beads.Bead) string
+	}{
+		{name: "trigger backstop", want: defaultPoolClaimNudge, text: func(cfg *config.City, s beads.Bead) string {
+			return (poolClaimBackstop{cfg: cfg}).content(s)
+		}},
+		{name: "warm-bind reminder", want: defaultPoolClaimNudge, text: warmBindClaimText},
+		{name: "execution backstop, started", want: fmt.Sprintf(defaultHeldClaimNudge, bead), text: func(cfg *config.City, s beads.Bead) string {
+			s.Metadata[executionClaimNudgeWorkKey] = bead
+			s.Metadata[executionClaimStartedKey] = startedValue(s, bead)
+			return (poolExecutionBackstop{cfg: cfg}).content(s)
+		}},
+		{name: "execution backstop, unstarted", configuredOnly: true, want: ladderClaimedNudge, text: func(cfg *config.City, s beads.Bead) string {
+			s.Metadata[executionClaimNudgeWorkKey] = bead
+			return (poolExecutionBackstop{cfg: cfg}).content(s)
+		}},
+		{name: "continuation backstop", configuredOnly: true, want: ladderClaimedNudge, text: func(cfg *config.City, s beads.Bead) string {
+			return (poolContinuationBackstop{cfg: cfg}).content(s)
+		}},
+	}
+	nudges := []struct {
+		name, nudge string
+		blank       bool
+	}{
+		{name: "empty", nudge: "", blank: true},
+		{name: "whitespace", nudge: " \t ", blank: true},
+		{name: "procedure", nudge: idleClaimProcedureNudge},
+		{name: "claim", nudge: "gc hook --claim --json"},
+		{name: "claim with drain-ack", nudge: "gc hook --claim --drain-ack --json"},
+		{name: "shipped polecat line", nudge: "Find work, create a branch, implement, push, hand off to refinery."},
+	}
+	for _, site := range sites {
+		for _, nc := range nudges {
+			t.Run(site.name+"/"+nc.name, func(t *testing.T) {
+				cfg := idleClaimTestCfg()
+				cfg.Agents[0].Nudge = nc.nudge
+				s := idleClaimPoolSession()
+				s.Metadata["instance_token"] = "tok-1"
+				want := site.want
+				if site.configuredOnly && nc.blank {
+					want = ""
+				}
+				got := site.text(cfg, s)
+				if got != want {
+					t.Fatalf("text = %q, want %q", got, want)
+				}
+				if strings.HasSuffix(site.name, ", started") && strings.Contains(got, "--drain-ack") {
+					t.Fatalf("started text %q carries --drain-ack", got)
+				}
+			})
+		}
+		t.Run(site.name+"/unknown template", func(t *testing.T) {
+			cfg := idleClaimTestCfg()
+			cfg.Agents[0].Nudge = idleClaimProcedureNudge
+			s := idleClaimPoolSession()
+			s.Metadata["instance_token"] = "tok-1"
+			s.Metadata["template"] = "unknown-agent"
+			if got := site.text(cfg, s); got != "" {
+				t.Fatalf("text for an unknown template = %q, want empty (fail closed)", got)
+			}
+		})
 	}
 }
 
@@ -398,6 +492,37 @@ func TestNudgeStalledPoolClaims_DrainsAWedgedSlotAtCap(t *testing.T) {
 	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, session.ID)}, open, nil, later, liveClaimDrain(store, drains.request), &out)
 	if len(drains.ids) != 2 {
 		t.Fatalf("drains %v, want a retry past the window", drains.ids)
+	}
+}
+
+// Kills a wedged-slot drain inside the last nudge's backoff (ga-uns4sw): a
+// quiet slot at the cap whose trigger is still open and unassigned gets the
+// full backoff after its last nudge to claim it, as every earlier nudge did,
+// and is drained once on the first pass after it.
+func TestNudgeStalledPoolClaims_WaitsOutTheLastBackoffBeforeDraining(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	s := atCapSession(base, "tok-1")
+	store := beads.NewMemStoreFrom(0, []beads.Bead{s, {ID: "work-a", Status: "open"}}, nil)
+	open := []beads.Bead{{ID: "work-a", Status: "open"}}
+	drains := &drainRecorder{}
+	var out bytes.Buffer
+	sp := quietClaimFake(t, base)
+	run := func(at time.Time) {
+		sp.SetActivity("session-a", at.Add(-time.Hour))
+		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, open, nil, at, liveClaimDrain(store, drains.request), &out)
+	}
+	for _, after := range []time.Duration{10 * time.Second, idleClaimNudgeBackoff - time.Second} {
+		run(base.Add(after))
+		got := mustGetTestBead(t, store, s.ID)
+		if len(drains.ids) != 0 || sp.CountCalls("Nudge", "session-a") != 0 || got.Metadata[idleClaimNudgeStalledKey] != "" {
+			t.Fatalf("%s after the last nudge: drains %v nudges %d latch %q, want none inside its backoff; log %q",
+				after, drains.ids, sp.CountCalls("Nudge", "session-a"), got.Metadata[idleClaimNudgeStalledKey], out.String())
+		}
+	}
+	run(base.Add(idleClaimNudgeBackoff))
+	if len(drains.ids) != 1 || drains.ids[0] != s.ID || sp.CountCalls("Nudge", "session-a") != 0 {
+		t.Fatalf("once the last backoff passed: drains %v nudges %d, want exactly one drain and no nudge; log %q",
+			drains.ids, sp.CountCalls("Nudge", "session-a"), out.String())
 	}
 }
 
@@ -878,8 +1003,8 @@ func TestNudgeStalledPoolClaims_UnconfirmedTriggerHoldsTheNudge(t *testing.T) {
 // only on bead state and never asked the runtime whether the slot was busy;
 // delivery then fell to the provider, whose wait-for-idle sends anyway once
 // its own timeout passes and whose Codex submit sequence leads with Escape.
-// A slot whose runtime shows output within the grace, or whose busy-readable
-// pane still shows the busy indicator, or whose pane cannot be read, is held
+// A slot whose runtime shows output within the grace, or whose pane still
+// reads busy, or whose pane cannot be read, is held
 // without spending an attempt; once it is quiet the still-unclaimed trigger
 // is nudged.
 func TestNudgeStalledPoolClaims_BusySlotIsNotNudged(t *testing.T) {
@@ -1001,13 +1126,25 @@ type liveTurnProvider struct {
 	*runtime.Fake
 	running bool
 	err     error
+	// turnLooks counts TurnRunning reads, so a test can assert a pass took
+	// exactly one look, or none.
+	turnLooks int
+	// script, when set, answers the looks in order in place of running, its
+	// last answer repeating: a turn that starts or ends between two looks.
+	script []bool
 }
 
 // SnapshotIdle is the capture scan's reading: busy.
 func (p *liveTurnProvider) SnapshotIdle(string) (bool, error) { return false, nil }
 
 // TurnRunning is the live screen's reading.
-func (p *liveTurnProvider) TurnRunning(string) (bool, error) { return p.running, p.err }
+func (p *liveTurnProvider) TurnRunning(string) (bool, error) {
+	p.turnLooks++
+	if len(p.script) > 0 {
+		return p.script[min(p.turnLooks, len(p.script))-1], p.err
+	}
+	return p.running, p.err
+}
 
 // Kills the claim backstop holding a stalled slot for good on an earlier
 // turn's busy row (PR #7944 review): its busy hold read the idle snapshot,
@@ -1055,6 +1192,50 @@ func TestNudgeStalledPoolClaims_HoldsOnlyALiveTurn(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The runtime leaf, not cmd/gc, decides whose turn reading it trusts: a family
+// whose turn it cannot read answers runtime.ErrIdleIndeterminate, and that
+// holds nothing, the way an indeterminate idle snapshot holds nothing
+// (snapshotHoldFor). Every other failed look still holds. With the gate
+// opened to every non-ACP family, an untrusted family's claim nudge is
+// delivered on the activity clock alone, as before.
+func TestTurnHoldForIndeterminateHoldsNothing(t *testing.T) {
+	indeterminate := fmt.Errorf("turn of gemini pane: %w", runtime.ErrIdleIndeterminate)
+	for _, tc := range []struct {
+		name    string
+		running bool
+		err     error
+		hold    string
+	}{
+		{name: "indeterminate", err: indeterminate},
+		{name: "look failed", err: errors.New("capture failed"), hold: executionHoldSnapshotError},
+		{name: "running", running: true, hold: claimHoldTurnRunning},
+		{name: "not running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := &liveTurnProvider{Fake: runtime.NewFake(), running: tc.running, err: tc.err}
+			if got := turnHoldFor(sp, "session-a"); got != tc.hold {
+				t.Fatalf("turnHoldFor = %q, want %q", got, tc.hold)
+			}
+		})
+	}
+
+	t.Run("untrusted family is nudged", func(t *testing.T) {
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		now := base.Add(idleClaimNudgeGrace + time.Second)
+		s := staleSnapshotClaimSession(base)
+		s.Metadata["provider"] = "gemini"
+		store := beads.NewMemStoreFrom(0, []beads.Bead{s, {ID: "work-a", Status: "open"}}, nil)
+		fake := quietClaimFake(t, now)
+		sp := &liveTurnProvider{Fake: fake, err: indeterminate}
+		var out bytes.Buffer
+		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{s}, []beads.Bead{{ID: "work-a", Status: "open"}}, nil, now, liveClaimDrain(store, nil), &out)
+		got := mustGetTestBead(t, store, s.ID)
+		if fake.CountCalls("Nudge", "session-a") != 1 || got.Metadata[idleClaimNudgeHoldKey] != "" {
+			t.Fatalf("nudges %d hold %q, want the quiet gemini slot nudged (log %q)", fake.CountCalls("Nudge", "session-a"), got.Metadata[idleClaimNudgeHoldKey], out.String())
+		}
+	})
 }
 
 // Kills a busy hold that never ends (PR #7944 review): a hold spends no
@@ -1125,5 +1306,64 @@ func TestNudgeStalledPoolClaims_DrainReadsTheLiveTurn(t *testing.T) {
 				t.Fatalf("drains %v, want %d (log %q)", drains.ids, want, out.String())
 			}
 		})
+	}
+}
+
+// Under [daemon] work_ladder = "off" the claim backstop paces work instead
+// of the ladder, and it must also keep rescuing a canonical-singleton pool
+// seat that the configured named session took over (collapsedSingletonRow):
+// the takeover clears pool_managed, but the seat still wears its pool name.
+func TestNudgeStalledPoolClaims_NudgesCollapsedSingletonPoolSeat(t *testing.T) {
+	cfg := collapsedSingletonCfg()
+	store := beads.NewMemStore()
+	session := collapsedSingletonRow(t, cfg, store)
+	trigger, err := store.Create(beads.Bead{Title: "routed work", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetMetadata(session.ID, testTriggerBeadIDKey, trigger.ID); err != nil {
+		t.Fatal(err)
+	}
+	session = mustGetTestBead(t, store, session.ID)
+	name := session.Metadata["session_name"]
+	sp := runningIdleClaimFake(t, name)
+	work := []beads.Bead{trigger}
+	live := liveClaimDrain(store, nil)
+	clk := &clock.Fake{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	var out bytes.Buffer
+
+	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
+	session = mustGetTestBead(t, store, session.ID)
+	if got := session.Metadata[idleClaimNudgeTriggerKey]; got != trigger.ID {
+		t.Fatalf("idle claim marker trigger = %q, want %s", got, trigger.ID)
+	}
+	clk.Advance(idleClaimNudgeGrace + time.Second)
+	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
+	if got := sp.CountCalls("Nudge", name); got != 1 {
+		t.Fatalf("Nudge calls = %d, want 1 after grace", got)
+	}
+}
+
+// A named session that was never a pool seat wears its reserved name and
+// stays out of the pool claim backstop.
+func TestNudgeStalledPoolClaims_IgnoresPlainNamedSession(t *testing.T) {
+	cfg := collapsedSingletonCfg()
+	name := config.NamedSessionRuntimeName(cfg.EffectiveCityName(), cfg.Workspace, "poller")
+	session := beads.Bead{ID: "gc-9", Status: "open", Type: "session", Metadata: map[string]string{
+		"session_name": name, "session_origin": "named", "configured_named_session": "true",
+		"template": "poller", testTriggerBeadIDKey: "work-a",
+	}}
+	sp := runningIdleClaimFake(t, name)
+	work := []beads.Bead{{ID: "work-a", Status: "open"}}
+	store := beads.NewMemStoreFrom(0, []beads.Bead{session, work[0]}, nil)
+	live := liveClaimDrain(store, nil)
+	clk := &clock.Fake{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	var out bytes.Buffer
+
+	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
+	clk.Advance(idleClaimNudgeGrace + time.Second)
+	nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{session}, work, nil, clk.Now(), live, &out)
+	if got := sp.CountCalls("Nudge", name); got != 0 {
+		t.Fatalf("Nudge calls = %d, want 0 for a plain named session", got)
 	}
 }

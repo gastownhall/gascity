@@ -72,6 +72,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -186,6 +187,9 @@ type routeRecoveryReport struct {
 	// them, so they are reported by id (offPlaneSample).
 	offPlaneInfra  int
 	offPlaneSample []string
+	// offPlaneRigs names the rigs whose own store holds offPlaneInfra rows:
+	// pre-S4 graph history `gc storage migrate --from-rigs` moves (S4b).
+	offPlaneRigs []string
 
 	// dropped counts named candidates the runtime plane could not resolve on
 	// the tick: a bead on a work leg (§ lane header), or one claimed or closed
@@ -810,6 +814,11 @@ func (l *routeRecoveryLane) backstopPassOnPlane(plan storeref.ResolvedPlan, reas
 				report.offPlaneSample = append(report.offPlaneSample, id)
 			}
 		}
+		for _, rig := range legReport.offPlaneRigs {
+			if !slices.Contains(report.offPlaneRigs, rig) {
+				report.offPlaneRigs = append(report.offPlaneRigs, rig)
+			}
+		}
 		report.flapping = append(report.flapping, legReport.flapping...)
 		return legReport.err
 	})
@@ -866,6 +875,9 @@ func (l *routeRecoveryLane) backstopLeg(leg planeLeg) routeRecoveryReport {
 				report.offPlaneInfra++
 				if len(report.offPlaneSample) < routeRecoveryOffPlaneSample {
 					report.offPlaneSample = append(report.offPlaneSample, b.ID)
+				}
+				if rig, ok := strings.CutPrefix(leg.label, "rig "); ok && rig != "" && !slices.Contains(report.offPlaneRigs, rig) {
+					report.offPlaneRigs = append(report.offPlaneRigs, rig)
 				}
 			}
 		}
@@ -938,6 +950,17 @@ func (l *routeRecoveryLane) backstopLeg(leg planeLeg) routeRecoveryReport {
 // round trips. A single candidate stays a Get, which is strictly cheaper than a
 // filtered List on a backend that cannot push the IN-list down.
 //
+// The shortcut never changes the answer: for one id it returns what the batched
+// Live "open" List returns for that id. A Get row folds a store's raw status to
+// gc's three, so the row alone decides only where it can:
+//   - a recorded SourceStatus (bd, native Dolt, DoltLite) decides, since those
+//     stores answer a Live "open" by it: a parked blocked, deferred, review,
+//     testing, hooked or pinned row is left out;
+//   - a row with no source status that is deferred into the future is the
+//     store's call (SQLite leaves it out of its raw open, MemStore and FileStore
+//     keep it), so it costs the store's own Live List for that id;
+//   - any other open row is kept.
+//
 // It returns the number of store round trips it made so the caller can budget.
 func liveOpenCandidates(store beads.Store, ids []string) ([]beads.Bead, int, error) {
 	if store == nil || len(ids) == 0 {
@@ -951,8 +974,19 @@ func liveOpenCandidates(store beads.Store, ids []string) ([]beads.Bead, int, err
 			}
 			return nil, 1, err
 		}
-		if bead.Status != "open" {
+		switch {
+		case bead.Status != "open":
 			return nil, 1, nil
+		case bead.SourceStatus != "":
+			if bead.SourceStatus != "open" {
+				return nil, 1, nil
+			}
+		case beads.LiveOpenLeavesOut(bead, time.Now()):
+			rows, err := store.List(beads.ListQuery{IDs: ids, Status: "open", Live: true})
+			if err != nil {
+				return nil, 2, err
+			}
+			return rows, 2, nil
 		}
 		return []beads.Bead{bead}, 1, nil
 	}
