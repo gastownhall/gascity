@@ -47,6 +47,7 @@ var integrationPackagesShards = map[string]int{
 	"//internal/beads/proxyendpoint:proxyendpoint_test":          1,
 	"//internal/credentialprovider:credentialprovider_test":      1,
 	"//internal/doctor:doctor_test":                              1,
+	"//internal/importsvc:importsvc_test":                        1,
 	"//internal/orders:orders_test":                              1,
 	"//internal/processgroup:processgroup_test":                  1,
 	"//internal/runtime/acp:acp_test":                            1,
@@ -269,8 +270,39 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // BDPROXY1 listener tests (forward-port of #9882): two unsharded actions of
 // about 3 s and 16 s on rbe-west, inside the second wave and shorter than
 // its tail.
-// Together with the 2026-12-04 resharding above, the pin is 95 + 2 = 97.
-const integrationPackagesTwoWaveExceptionPinned = 97
+// Raised by 1 to 98 for //internal/importsvc:importsvc_test (its real-git source test moved
+// behind the integration tag, ga-9vystb): one package-level action.
+// Together with the 2026-12-04 resharding and the two actions above, the pin is 95 + 2 + 1 = 98.
+//
+// What the pin protects is the lane's wall clock, not the farm's concurrency:
+// --jobs=64 is unchanged by a pin raise, so the in-flight footprint stays at
+// most 64 whatever the pin says. With more test actions than job slots the
+// lane runs in two waves, and Bazel does not start the longest action first,
+// so a long action that lands in the second wave adds its whole length to the
+// lane. The count is a proxy for that cost: it turns each added action into a
+// reviewed decision. The cost itself is measured from the lane's
+// ci-analytics-integration-packages-1 artifact as execution_ms minus
+// critical_path_ms, which is what the cap and scheduling add on top of the
+// longest chain of dependent actions. It was 0.9-4.7 s (median 2 s) over 12
+// lane runs on 2026-11-06..08, for example runs 42333589684 and 42156122198,
+// against lane wall times of 345-2135 s.
+//
+// Raise rule: a change that adds N integration-packages test actions raises
+// the pin by N, in its own commit, when (a) each added action is unit-sized
+// (under 30 s of exec) and (b) the latest nightly's execution_ms minus
+// critical_path_ms is under 15 s (about three times the worst of those 12).
+// To read (b):
+//
+//	gh run download <nightly run id> -n ci-analytics-integration-packages-1 -D <new empty dir>
+//	jq '.invocations[] | select(.command=="test") | .timing |
+//	    {wall_ms, execution_ms, critical_path_ms,
+//	     cap_delay_ms: (.execution_ms - .critical_path_ms)}' <dir>/ci-analytics.json
+//
+// Otherwise (a long solo target, or a measured delay of 15 s or more) it is a
+// design decision for the maintainers: the lane may then need to be split.
+// Re-open the whole question too if the farm guard (OSS queue-wait p95)
+// regresses while the lane grows.
+const integrationPackagesTwoWaveExceptionPinned = 98
 
 // checkIntegrationPackagesJobsBudget reports whether total (the lane's test
 // action count) is acceptable against effective (its --jobs). total may
@@ -286,7 +318,7 @@ func checkIntegrationPackagesJobsBudget(total, effective int) error {
 		return nil
 	}
 	if total > integrationPackagesTwoWaveExceptionPinned {
-		return fmt.Errorf("integration-packages: %d test actions, more than the pinned two-wave exception (%d) at effective --jobs=%d: the lane is already two waves (second-wave tail, see beads closed PR #7542 and gascity #7795's before/after) and should be split (e.g. shard out //cmd/gc:gc_test's long tail), not given more concurrency", total, integrationPackagesTwoWaveExceptionPinned, effective)
+		return fmt.Errorf("integration-packages: %d test actions, more than the pinned two-wave exception (%d) at effective --jobs=%d: the lane is already two waves (second-wave tail, see beads closed PR #7542 and gascity #7795's before/after) so raise the pin only by the rule on integrationPackagesTwoWaveExceptionPinned's doc comment, and do not give the lane more concurrency", total, integrationPackagesTwoWaveExceptionPinned, effective)
 	}
 	return nil
 }
