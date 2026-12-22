@@ -1,136 +1,152 @@
-# Step-reminder readiness release gate
+# Step reminder readiness release gate
 
 **Verdict:** **PASS**
 
-Deploy bead: ga-s907y58; build: ga-qi3glw4; review: ga-terdt03. Evaluated 2026-11-01T00:31:44.808465+00:00.
+Evaluated 2026-12-22T08:08:52.886127+00:00 for `ga-d6ofvseo`.
 
-- deploy_mode: remote; push_remote: fork; base_ref: origin/main
-- reviewed_commit: 3aadfee7c6323c5a3e496756ad1bb4d251b1a91a
-- gate_base_sha: 6f5e14c2f09e45282fb69315a20bd1e441d425d5
-- merge_head: 2d2f1161708d3b9571bdb8fae52b8a9e8d2256aa; merge_tree: ccabe0068c38d104905e0d2e503a52a89eb9b52b
-- merge_state: clean (origin/main@6f5e14c2f09e45282fb69315a20bd1e441d425d5)
-- gate_base_kind: current-tip
-- merge_validation: the recorded clean merge result was built, vetted and tested. MPR owns any subsequent merge-time change and merge decision.
-- reviewer_tests_verified: af8a2f9bef459f260e959331e6b0923529772c89 -> 3aadfee7c6323c5a3e496756ad1bb4d251b1a91a files=cmd/gc/wisp_step_inject_ready_test.go
+- Reviewed source: `1c7f6a6aecf5b75590fb904949eea9ee81c80e4a` (review `ga-dkf9b618`, build `ga-6l1t6tlt`).
+- Tested base: `0b4d19740274488f035294fe0affb1daa17b72cf`; canonical merged commit: `8cc8c817efbfb6644f9e17f0ab6212894accbbdf`; tree: `72296b28a6e34c4233928763ffe4a667bc63a27d`.
+- Deploy mode: remote; publication branch: `deploy/ga-d6ofvseo-gate`; source branch is provenance only.
+- Gate-source integrity: the scratch parents, tree, full reviewed SHA and successful C6 BEP were independently verified. Every lane used this canonical merge; named BASE-REF skip comparisons were kept separately.
 
-| # | Criterion | Result and evidence |
-|---|---|---|
-| 1 | Review PASS | PASS — closed review ga-terdt03 records PASS for the exact reviewed commit; reviewer-added-tests.sh independently returned reviewer-tests with the matching file. |
-| 2 | Acceptance | PASS — claimed work wins; a routed source must be claim-ready; the entry step is the first unblocked step, with dependency reads from its resident store. All 12 changed tests pass by name, including both reviewer additions. The 2026-10-15 mayor ruling retains the actionable pre-claim entry step. |
-| 3 | Full-suite tests | PASS — five fresh remote phases, the probe-cleared latency lane, all 16 native-floor steps, and all four CI dependency accounts completed. 136202 PASS / 0 FAIL / 472 SKIP result lines. No attribution or waiver. |
-| 4 | Review findings | PASS — zero unresolved HIGH/blocker/major findings; minor advisories remain nonblocking in the review. |
-| 5 | Clean source | PASS — git status --porcelain was empty at the final audit in both the role checkout and merge scratch; this record is the sole deployer edit. |
-| 6 | Build and merge state | PASS — clean merge tree at the pinned base; Bazel build //... including nogo/vet, CLI version and doctor --help smoke all exit 0. |
-| 7 | Single feature | PASS — step-reminder readiness only: cmd/gc/wisp_step_inject.go, its test file and the BUILD source entry. The source's four commits all cite the same original work (ga-qi3glw4 / ga-lu6csh7). |
-
-fast_lane: PASS 2026-10-31T23:58:47.450745+00:00; separate fresh-tree views, before the suite.
-policy_lane: make lint NOGO_BUILD_FLAGS='--keep_going --output_groups=nogo_fix --config=remote-exec --noremote_local_fallback'; make check-release-dist-ignore check-routed-test-rows check-split-topology-rows check-residency-boundary; bazel test --config=remote-exec --noremote_local_fallback //:go_format_test — all exit 0.
-drift_lane: make bazel-sync BAZEL_SYNC_FLAGS=--config=remote-exec; git diff --exit-code — exit 0, no drift.
-criterion6_command: bazel build --config=remote-exec --noremote_local_fallback //...; bazel run with the same flags //cmd/gc -- version; bazel run with the same flags //cmd/gc -- doctor --help — all exit 0.
-Evidence: /var/tmp/deploy-ga-s907y58.e185f7g9/c6-run-result.log; /var/tmp/deploy-ga-s907y58.e185f7g9/fast-run-result.log.
-
-test_cmd: gate-criterion3.sh --repo /var/tmp/gc-merge-validate.OU9Bbh --base 6f5e14c2f09e45282fb69315a20bd1e441d425d5 --bead-json /var/tmp/deploy-ga-s907y58.e185f7g9/bead.json --owned /var/tmp/deploy-ga-s907y58.e185f7g9/owned.tsv --run-dir /var/tmp/deploy-ga-s907y58.e185f7g9/c3-run/evidence, detached by gate-detached-run.sh through admission/load/isolation wrappers — exit 0.
-test_cmd_scope: full-suite
-test_counts: PASS=136202 FAIL=0 SKIP=472 (top-level result lines, summed across 530 retained logs; repeated names across jobs count per job).
-test_log_dir: /var/tmp/deploy-ga-s907y58.e185f7g9/c3-run/evidence/remote/logs
-heavy_mode: none (heavy-composite-gate.sh classify exit 0)
-waiver_ref: none
-failure_attribution: none
-ci_lane_run: n/a (no CI-config change)
-
-| Farm phase | Command after common Bazel flags | Exit | Fresh BEP results |
+| # | Criterion | Result | Evidence |
 |---|---|---|---|
-| unit | make check (bazel test //... plus shell guards) | 0 | 389 |
-| acceptance | bazel test --config=acceptance //test/acceptance:acceptance_test //test/acceptance:acceptance_solo_tests | 0 | 24 |
-| integration-packages | bazel test --config=integration //test:integration_packages | 0 | 86 |
-| integration-full | bazel test --config=integration --test_arg=-test.v --test_arg=-test.skip=REGISTRY_REGEX //test/integration:integration_test | 0 | 14 |
-| integration-latency | bazel test --config=integration --test_arg=-test.v --test_filter=REGISTRY_REGEX --test_sharding_strategy=disabled --run_under=PROBE //test/integration:integration_test | 0 | 1 |
+| 1 | Review PASS present | PASS | Closed review `ga-dkf9b618` records verdict pass on the exact reviewed source, with no style or security findings. |
+| 2 | Acceptance criteria met | PASS | Claimed work wins; routed sources must be claimable; the reminder selects the first unblocked step; unreadable/dangling blockers withhold it; raw batch edges survive live handles. All 15 owned tests pass by name. |
+| 3 | CI-equivalent tests and required checks | PASS | Fresh complete uncached remote chain: unit 317/317, acceptance 8/8, integration-packages 41/41, full integration 17/17 shards, clear-probe latency, split-strict 30/30 shards, native floor. Counts: 168277 PASS, 0 FAIL, 630 SKIP. All skips have site/reach and required pinned-base proofs. Six required CI leaf jobs accounted below. |
+| 4 | No open HIGH review findings | PASS | Reviewer findings are empty; no unresolved HIGH finding was recorded for this source. |
+| 5 | Clean final branch | PASS | Source checkout was clean. The deploy adds only this gate record; publication requires a clean status after its record-only commit. |
+| 6 | Merge state recorded; build and vet succeed | PASS | Canonical clean merge at the pinned base; full remote build/nogo succeeded (1532 targets, 29026 actions). Refreshed publication-base merge is also clean. |
+| 7 | One feature theme | PASS | Step-reminder readiness and the batch dependency-read forwarding it needs form one feature. The reviewed net diff has seven files; ancestry scope checks passed. |
 
-REGISTRY_REGEX comes from gate-latency-tests.txt; PROBE is gate-farm-probe.sh (SHA256 5fd31cdd75b202be3ab9de14bb2514f059b7969d1f14ab7fdc392c2c723e6b7b), threshold 50, max wait 600s, poll 10s. Both listed tests PASS, attempt 1, probe clear; no latency test ran in the main leg. All 514 BEP results used remote strategy, attempt 1, no cached flags, starts within their phase windows, terminal PASS. All 1,028 original log/XML hashes were independently verified. Actual common flags per phase:
+merge_state: clean (origin/main@0b4d19740274)
+gate_base_kind: current-tip
+gate_base_sha: 0b4d19740274488f035294fe0affb1daa17b72cf
+gate_base: 0b4d19740274488f035294fe0affb1daa17b72cf
+gate_head: 1c7f6a6aecf5b75590fb904949eea9ee81c80e4a
+publication_merge_state: clean (origin/main@b3a3efc8134b91f89ba2ab67525ba316f73fc002)
+merge_validation: the clean merged tree above was built and gated; final mergeability and PR CI remain the merge authority's checks.
 
-```text
-test_cmd: phase=acceptance BAZEL_FLAGS=--config=remote-exec --keep_going --config=ci --nocache_test_results --noremote_local_fallback --rewind_lost_inputs --remote_download_outputs=toplevel --test_env=GO_TEST_WRAP_TESTV=1 --build_event_json_file=/var/tmp/deploy-ga-s907y58.e185f7g9/c3-run/evidence/remote/acceptance.bep.json NOGO_BUILD_FLAGS=--keep_going --output_groups=nogo_fix --config=remote-exec
-test_cmd: phase=integration-full BAZEL_FLAGS=--config=remote-exec --keep_going --config=ci --nocache_test_results --noremote_local_fallback --rewind_lost_inputs --remote_download_outputs=toplevel --test_env=GO_TEST_WRAP_TESTV=1 --build_event_json_file=/var/tmp/deploy-ga-s907y58.e185f7g9/c3-run/evidence/remote/integration-full.bep.json NOGO_BUILD_FLAGS=--keep_going --output_groups=nogo_fix --config=remote-exec
-test_cmd: phase=integration-latency BAZEL_FLAGS=--config=remote-exec --keep_going --config=ci --nocache_test_results --noremote_local_fallback --rewind_lost_inputs --remote_download_outputs=toplevel --test_env=GO_TEST_WRAP_TESTV=1 --build_event_json_file=/var/tmp/deploy-ga-s907y58.e185f7g9/c3-run/evidence/remote/integration-latency.bep.json NOGO_BUILD_FLAGS=--keep_going --output_groups=nogo_fix --config=remote-exec
-test_cmd: phase=integration-packages BAZEL_FLAGS=--config=remote-exec --keep_going --config=ci --nocache_test_results --noremote_local_fallback --rewind_lost_inputs --remote_download_outputs=toplevel --test_env=GO_TEST_WRAP_TESTV=1 --build_event_json_file=/var/tmp/deploy-ga-s907y58.e185f7g9/c3-run/evidence/remote/integration-packages.bep.json NOGO_BUILD_FLAGS=--keep_going --output_groups=nogo_fix --config=remote-exec
-test_cmd: phase=unit BAZEL_FLAGS=--config=remote-exec --keep_going --config=ci --nocache_test_results --noremote_local_fallback --rewind_lost_inputs --remote_download_outputs=toplevel --test_env=GO_TEST_WRAP_TESTV=1 --build_event_json_file=/var/tmp/deploy-ga-s907y58.e185f7g9/c3-run/evidence/remote/unit.bep.json NOGO_BUILD_FLAGS=--keep_going --output_groups=nogo_fix --config=remote-exec
-```
+## Criterion 3 evidence
 
-diff_tests_executed:
+test_cmd_scope: full-suite
+test_exec_mode: remote-exec
+heavy_mode: none
+failure_attribution: none
+waiver_ref: none
+platform_lane_log: n/a (no Windows-only diff-owned test)
+external_lane: n/a (the launch bead has no external-lane packet)
+ci_lane_run: n/a (no CI workflow/job/matrix/timeout/required-check change)
+test_log_dir: /var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.c3/evidence/remote/logs
+test_counts: PASS=168277 FAIL=0 SKIP=630 (column-0 result lines, not distinct test names)
+skip_justification: all 688 farm/native skip events, including subtests, are accounted; 541 required measurements match the pinned base and 147 have unchanged sites with no changed package/shared hunk in their test import closure. All owned tests executed without SKIP or FAIL.
+diff_owned_evidence: /var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.c3/proof/skip-evidence/diff-owned-explain.txt
+not_owned_skip_evidence: /var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.c3/proof/skip-evidence/not-owned-skip-evidence.json
 
-```text
-diff_tests_executed:
-  TestStepReminderEntryStepIsTheFirstUnblockedStep PASS (integration-packages-f7fba3a97bc02cffff0b.log, unit-752a0bf25b15b465517a.log)
-  TestStepReminderEntryStepOfAWorkResidentMoleculeIsTheFirstUnblockedStep PASS (integration-packages-821a75e4a503601af052.log, unit-5a9df316125cd0aeff2e.log)
-  TestStepReminderNamesNoStepWhenItCannotListClaimedWork PASS (integration-packages-e4245ddf6a37030111bc.log, unit-cd6930bb0d0da8646500.log)
-  TestStepReminderNamesNoStepWhenItsDependenciesCannotBeRead PASS (integration-packages-12697e2ea0d32c278115.log, unit-f93a0ca96ccc61d0cae9.log)
-  TestStepReminderNamesNoStepWhenTheBridgeCannotListClaimedWork PASS (integration-packages-bf8ed8ba46004086b3b9.log, unit-10cc7795c0ec199a5530.log)
-  TestStepReminderNamesNoStepWhileEveryOpenStepIsBlocked PASS (integration-packages-e5330b8c981927473156.log, unit-1cc8c8ab55e59a9e03a9.log)
-  TestStepReminderPrefersClaimedWorkOverARoutedMolecule PASS (integration-packages-b72a67a2f9444af705e3.log, unit-fd986cf5bab8709b8d45.log)
-  TestStepReminderReadsEntryStepEdgesInOneBatch PASS (integration-packages-aa6cf5c138f0b61b866a.log, unit-abd97d2cb9b450225d57.log)
-  TestStepReminderRereadsEdgesTheBatchDoesNotAnswer PASS (integration-packages-56f04454dd9158a9ee8a.log, unit-088cc38d26d094729229.log)
-  TestStepReminderRoutedBridgeOffersOnlyWhatAClaimCouldTake PASS (integration-packages-830685c60d0c2dd88567.log, unit-d9e667428f972d067bd3.log)
-  TestStepReminderSkipsARoutedBeadStillBlocked PASS (integration-packages-9c8cd94da10f0dd04b00.log, unit-1ab526405ace21879f85.log)
-  TestStepReminderTreatsABlockerItCannotReadAsUnsatisfied PASS (integration-packages-9326181a736eb30b71ca.log, unit-912ab643330b35bd0b6b.log)
-GATE_TEST_EVIDENCE_RESULT ok: 12 diff-owned tests verified by name
-```
-
-skip_justification: existing OS/privilege cases, helper-only tests, unsupported optional provider capabilities, explicitly gated live/corpus tests, fixture availability and tracked legacy placeholders explain the remaining skips. Every farm environment-absence skip was selected for the native floor by package and parent test; non-owned native SKIPs are inventoried. All remaining skipped names have a printed reason, and none is diff-owned. The changed reminder tests pass in both unit and integration-package runs. Full per-name reasons stay in the retained inventory.
-
-ci_required_closure: python3 /home/jaword/projects/gc-management/packs/actual/deployer/scripts/ci_required_triggers.py /var/tmp/gc-merge-validate.OU9Bbh 6f5e14c2f09e45282fb69315a20bd1e441d425d5 3aadfee7c6323c5a3e496756ad1bb4d251b1a91a fork — exit 0; workflow blob e5b11c348505dab28dc223e874bc2c61cbbb33c5; 4 LEAF jobs need a status.
-
-| CI leaf | Status | Evidence |
-|---|---|---|
-| runner-policy | LOCAL-PASS | EVENT_NAME=pull_request PR_AUTHOR=quad341 FORCE_BLACKSMITH= GITHUB_OUTPUT=/var/tmp/deploy-ga-s907y58.e185f7g9/ci-required/runner-policy.out python3 .github/workflows/scripts/runner_policy.py; exit 0; /var/tmp/deploy-ga-s907y58.e185f7g9/ci-required/runner-policy.log |
-| changes | LOCAL-PASS | closure command above; exit 0; /var/tmp/deploy-ga-s907y58.e185f7g9/ci-required/closure.log |
-| credential-provider-windows | NOT-TRIGGERED | credential-provider-windows            LEAF       NON-LINUX ${{ needs.runner-policy.outputs.runner_windows }} NOT-TRIGGERED  if: needs.changes.outputs.credential_provider == 'true' |
-| pack-gate | NOT-TRIGGERED | pack-gate                              LEAF       linux                      NOT-TRIGGERED  if: needs.changes.outputs.packs == 'true' |
-
-ci_required_accounting: all four LEAF jobs accounted above; check and ci-required are aggregators.
-windows_reach: none; windows_reach.sh exit 0, stdout empty; closure diagnostics retained separately.
-deferred_to_pr_ci: none
-not_covered: none
-host_gaps: none
+The by-name read was repeated through gate-test-evidence-lane.py using the launch's bead JSON. Its result is:
 
 ```text
-LOAD_GATE_SUMMARY threshold=15 waited_seconds=210 wait_timed_out=0 run_start_load=14.89 run_max_load=41.49 run_mean_load=28.05 run_readings=9 wait_first_load=18.13 wait_max_load=18.70 wait_mean_load=16.75 wait_readings=8 read_errors=0
+TestStepReminderEntryStepIsTheFirstUnblockedStep PASS (integration-packages-e4245ddf6a37030111bc.log, unit-baf91b347b5e19e9c902.log)
+  TestStepReminderEntryStepOfAWorkResidentMoleculeIsTheFirstUnblockedStep PASS (integration-packages-c2ab4e7d4735e1bd66a7.log, unit-912ab643330b35bd0b6b.log)
+  TestStepReminderNamesNoStepWhenItCannotListClaimedWork PASS (integration-packages-2ab73b52d8fd4dc346df.log, unit-f93a0ca96ccc61d0cae9.log)
+  TestStepReminderNamesNoStepWhenItsDependenciesCannotBeRead PASS (integration-packages-074fc6c34a1fb2577127.log, unit-7b779dc61ead4a4b202b.log)
+  TestStepReminderNamesNoStepWhenTheBridgeCannotListClaimedWork PASS (integration-packages-509ef0a6cd81866833cc.log, unit-088cc38d26d094729229.log)
+  TestStepReminderNamesNoStepWhileEveryOpenStepIsBlocked PASS (integration-packages-821a75e4a503601af052.log, unit-2f2647bcbea0849ea83d.log)
+  TestStepReminderPrefersClaimedWorkOverARoutedMolecule PASS (integration-packages-56f04454dd9158a9ee8a.log, unit-5f5a383363926044dfbf.log)
+  TestStepReminderReadsEntryStepEdgesInOneBatch PASS (integration-packages-bf8ed8ba46004086b3b9.log, unit-263adabefbd9bcdb5787.log)
+  TestStepReminderRereadsEdgesTheBatchDoesNotAnswer PASS (integration-packages-514989cc035c0e9a8ff5.log, unit-fd5e3580c03ca31d577c.log)
+  TestStepReminderRoutedBridgeOffersOnlyWhatAClaimCouldTake PASS (integration-packages-9326181a736eb30b71ca.log, unit-3c81fb4cd7a9082c6489.log)
+  TestStepReminderSingleCandidateUsesRawEdges PASS (integration-packages-251f1cf8cede4438b2d5.log, unit-cd6930bb0d0da8646500.log)
+  TestStepReminderSingleCandidateUsesRawEdgesThroughLiveHandles PASS (integration-packages-568812e4d525bdd1f974.log, unit-5a9df316125cd0aeff2e.log)
+  TestStepReminderSkipsARoutedBeadStillBlocked PASS (integration-packages-12697e2ea0d32c278115.log, unit-abd97d2cb9b450225d57.log)
+  TestStepReminderTreatsABlockerItCannotReadAsUnsatisfied PASS (integration-packages-75af79934639abaae69c.log, unit-88978a3e14c9f0ace1ab.log)
+  TestLiveHandlesForwardDepListBatch PASS (integration-packages-20cfdbabba8f52b16e0b.log, unit-364160de6f2f808aa619.log)
+GATE_TEST_EVIDENCE_RESULT ok: 15 diff-owned tests verified by name
 ```
+
+Actual detached C3 command:
+
+```text
+env GC_GATE_REMOTE_ENABLED=1 GC_REMOTE_GATE_FLOOR_GIB=25 GC_REMOTE_GATE_CAP=2 GC_GATE_DELTA=shadow GC_GATE_LOAD_DEFER_MAX=3 ISOLATED_TEST_BEAD=ga-d6ofvseo /home/jaword/projects/gc-management/packs/actual/all/scripts/gate-criterion3.sh --repo /var/tmp/gc-merge-validate.ga-d6ofvseo.Yun4tP --base 0b4d19740274488f035294fe0affb1daa17b72cf --bead-json /var/tmp/gc-gate-ga-d6ofvseo-fresh.CDXToR/bead-c3.json --prior-bead-json /var/tmp/gc-gate-ga-d6ofvseo-fresh.CDXToR/prior.json --owned /var/tmp/gc-gate-ga-d6ofvseo-fresh.CDXToR/diff-owned.txt --run-dir /var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.c3/evidence
+```
+
+C6 command:
+
+```text
+/home/jaword/projects/gc-management/packs/actual/all/scripts/gate-step-run.py -- /home/jaword/projects/gc-management/packs/actual/all/scripts/isolated-test-run.sh --bead ga-d6ofvseo -- bazel build --config=remote-exec --noremote_local_fallback --build_event_json_file=/var/tmp/gc-gate-ga-d6ofvseo-fresh.CDXToR/c6.bep.json //...
+```
+
+policy_lane: PASS; fresh-tree-run.sh → gate-base.sh run → load-gate-run.sh → isolated-test-run.sh → make lint NOGO_BUILD_FLAGS='--keep_going --output_groups=nogo_fix --config=remote-exec --noremote_local_fallback'; make check-release-dist-ignore check-routed-test-rows check-split-topology-rows check-residency-boundary check-hooks. Log: /var/tmp/gc-gate-ga-d6ofvseo-fresh.CDXToR/fast-policy.txt
+format_lane: PASS; run-pinned-lint.sh -- make fmt-check. Log: /var/tmp/gc-gate-ga-d6ofvseo-fresh.CDXToR/fast-format.txt
+drift_lane: PASS; BAZEL_SYNC_FLAGS=--config=remote-exec make bazel-sync; git diff --exit-code. Separate fresh view, log: /var/tmp/gc-gate-ga-d6ofvseo-fresh.CDXToR/fast-drift.txt
+
+C3 native-floor load (the farm admission has no host load wait):
+
+```text
 load_threshold: 15
-load_waited_seconds: 210
+load_waited_seconds: 0
 load_wait_timed_out: 0
-run_start_load: 14.89
-run_max_load: 41.49
-run_mean_load: 28.05
-run_readings: 9
-Remote admission/load waits are separate from this native-floor measurement.
+run_start_load: 4.1
+run_max_load: 7.61
+run_mean_load: 6.58
+run_readings: 6
+```
 
-Compact execution record (test_exec_mode, test_exec_bep, rbe_state, fallback_reason, admission, farm_test_seconds, skip_inventory, owned_topup, floor_topup, latency_leg):
+Other wrapped-lane load readings:
+
+```text
+C6: LOAD_GATE_SUMMARY threshold=15 waited_seconds=0 wait_timed_out=0 run_start_load=5.40 run_max_load=8.21 run_mean_load=7.78 run_readings=9 wait_first_load=5.40 wait_max_load=5.40 wait_mean_load=5.40 wait_readings=1 read_errors=0
+format: LOAD_GATE_SUMMARY threshold=15 waited_seconds=0 wait_timed_out=0 run_start_load=8.21 run_max_load=8.40 run_mean_load=8.21 run_readings=6 wait_first_load=8.21 wait_max_load=8.21 wait_mean_load=8.21 wait_readings=1 read_errors=0
+policy: LOAD_GATE_SUMMARY threshold=15 waited_seconds=0 wait_timed_out=0 run_start_load=7.77 run_max_load=9.36 run_mean_load=9.36 run_readings=1 wait_first_load=7.77 wait_max_load=7.77 wait_mean_load=7.77 wait_readings=1 read_errors=0
+BUILD drift: LOAD_GATE_SUMMARY threshold=15 waited_seconds=1801 wait_timed_out=1 run_start_load=36.53 run_max_load=NA run_mean_load=NA run_readings=0 wait_first_load=22.64 wait_max_load=70.53 wait_mean_load=49.27 wait_readings=61 read_errors=0
+runtime prerequisite: LOAD_GATE_SUMMARY threshold=15 waited_seconds=961 wait_timed_out=0 run_start_load=14.47 run_max_load=NA run_mean_load=NA run_readings=0 wait_first_load=42.69 wait_max_load=56.65 wait_mean_load=37.69 wait_readings=33 read_errors=0
+windows-lane: LOAD_GATE_SUMMARY threshold=15 waited_seconds=0 wait_timed_out=0 run_start_load=7.07 run_max_load=12.21 run_mean_load=9.88 run_readings=6 wait_first_load=7.07 wait_max_load=7.07 wait_mean_load=7.07 wait_readings=1 read_errors=0
+pack-gate: LOAD_GATE_SUMMARY threshold=15 waited_seconds=0 wait_timed_out=0 run_start_load=9.73 run_max_load=10.88 run_mean_load=10.59 run_readings=4 wait_first_load=9.73 wait_max_load=9.73 wait_mean_load=9.73 wait_readings=1 read_errors=0
+```
+
+## Required CI job accounting
+
+ci_required_closure: python3 /home/jaword/projects/gc-management/packs/actual/deployer/scripts/ci_required_triggers.py /var/tmp/gc-merge-validate.ga-d6ofvseo.Yun4tP 0b4d19740274488f035294fe0affb1daa17b72cf 1c7f6a6aecf5b75590fb904949eea9ee81c80e4a fork; workflow blob 3e3d862bca69271ddf02df0848da25899b5a3293; 6 LEAF jobs need a status.
+ci_required_accounting:
+
+```text
+runner-policy | LOCAL-PASS | command=python3 .github/workflows/scripts/runner_policy.py; exit=0; log=/var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.ci-required/runner-policy.log
+changes | LOCAL-PASS | command=python3 /home/jaword/projects/gc-management/packs/actual/deployer/scripts/ci_required_triggers.py /var/tmp/gc-merge-validate.ga-d6ofvseo.Yun4tP 0b4d19740274488f035294fe0affb1daa17b72cf 1c7f6a6aecf5b75590fb904949eea9ee81c80e4a fork; exit=0; log=/var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.ci-required/closure.txt
+credential-provider-windows | DEFERRED-TO-PR-CI | reason=non-linux-runner; reach=none; proof=/var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.ci-required/windows-reach.json
+pack-gate | LOCAL-PASS | command=bash /var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.ci-required/pack-gate.sh; exit=0; log=/var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.ci-required/proof/pack-gate/output.txt
+windows-lane | LOCAL-PASS | command=bash /var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.ci-required/windows-lane.sh; exit=0; log=/var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.ci-required/proof/windows-lane/output.txt
+windows-lane-test | DEFERRED-TO-PR-CI | reason=non-linux-runner; reach=['internal/beads/caching_store_handles.go']; proof=/var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.ci-required/windows-native-reach.json
+```
+
+The `runner_windows` expression resolves to Blacksmith Windows; the 16/32-vCPU expressions resolve to Ubuntu. The native Windows job has its own import-closure proof, separate from credential-provider-windows; its reachable changed production input is internal/beads/caching_store_handles.go. Every package and test binary compiled for Windows in windows-lane, and macOS cross-compilation passed. Native Windows execution is left to the two named PR jobs.
+
+deferred_to_pr_ci: credential-provider-windows (non-linux-runner), windows-lane-test (non-linux-runner)
+not_covered: none
+host_gaps: none (the live registry network probe passed and the job ran)
+
+## Retained detail
+
+Full criterion-3 execution JSON retained: 6244 lines; /var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.c3/evidence/execution.json; SHA256 d1ca7403f51d2f45f2217c471ee31a0be9f7e5949031ccb99b159ff6acd84fbc.
+Full per-skip site, reach and base comparisons retained: 14966 lines; /var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.c3/proof/skip-evidence/not-owned-skip-evidence.json; SHA256 913936ddaa766a2864281063f424bd5f403f11706e560c20e3087ba918a0c210.
+Full diff ownership retained: 70 lines; /var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.c3/proof/skip-evidence/diff-owned-explain.txt; SHA256 e88d3b1a505924dbb9e63241f8ab2749eb0ef50990725f2966c3d2ffc7cac2f6.
+Full C6 build BEP retained: 5979 lines; /var/tmp/gc-gate-ga-d6ofvseo-fresh.CDXToR/c6.bep.json; SHA256 08f2b256cada1555798851a52404450281164ed1e95652ae0591dbb9810342a7.
+Full required CI accounting retained: 86 lines; /var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.ci-required/accounting.json; SHA256 b1dda4947a466c4cd613ba8c9d8203d1933df5dcc853c7996e33287e7825589a.
+
+The comparison tool's generated-name/account notes are copied verbatim:
+
+```text
+COMPARE-NOTE the remote worker's account differs between the runs in 1 SKIP(s), read as the same reason because the account is the only difference (an account is rbe-, a letter and two digits, standing alone; the logs are not changed): TestInfraScopedManagedDoltPIDIdentityUnderRealSystemd (base rbe-a15, head rbe-a04)
+COMPARE-NOTE a generated path name differs between the runs in 1 SKIP(s), read as the same reason because it is the only difference and the same file and line were printed (a generated name is the digits Go appends to a temp directory's name, the process id in the name of gascity's temp root gct<pid>-<digits>, a UUID right after a /work/ directory, which is how a Bazel remote worker names its work directory, or a Dolt commit id, which is 32 characters of 0-9 and a-v, one of them a letter from g to v, standing alone; the logs are not changed): TestNativeDoltStoreNormalizesRealUpstreamMissingIssueErrors (base 1046017194, head 534806300)
+COMPARE-NOTE a generated path name differs between the runs in 1 SKIP(s), read as the same reason because it is the only difference and the same file and line were printed (a generated name is the digits Go appends to a temp directory's name, the process id in the name of gascity's temp root gct<pid>-<digits>, a UUID right after a /work/ directory, which is how a Bazel remote worker names its work directory, or a Dolt commit id, which is 32 characters of 0-9 and a-v, one of them a letter from g to v, standing alone; the logs are not changed): TestNativeDoltStoreNormalizesRealUpstreamMissingIssueErrors (base 4017646410, head 2818709566)
+COMPARE-NOTE a generated path name differs between the runs in 1 SKIP(s), read as the same reason because it is the only difference and the same file and line were printed (a generated name is the digits Go appends to a temp directory's name, the process id in the name of gascity's temp root gct<pid>-<digits>, a UUID right after a /work/ directory, which is how a Bazel remote worker names its work directory, or a Dolt commit id, which is 32 characters of 0-9 and a-v, one of them a letter from g to v, standing alone; the logs are not changed): TestNativeDoltStoreNormalizesRealUpstreamMissingIssueErrors (base 863912661, head 2650437307)
+COMPARE-NOTE a generated path name differs between the runs in 1 SKIP(s), read as the same reason because it is the only difference and the same file and line were printed (a generated name is the digits Go appends to a temp directory's name, the process id in the name of gascity's temp root gct<pid>-<digits>, a UUID right after a /work/ directory, which is how a Bazel remote worker names its work directory, or a Dolt commit id, which is 32 characters of 0-9 and a-v, one of them a letter from g to v, standing alone; the logs are not changed): TestProxyProcessReapRegistryMatchesAnEquivalentSpelling (base 2419953150, head 2715318058)
+```
+
+Compact execution record (inventories, floor step arrays and raw logs remain at the retained paths above):
 
 ```json
-{"test_exec_mode":"remote-exec","fallback_reason":null,"exit_code":0,"test_cmd_scope":"full-suite","evidence_dir":"/var/tmp/deploy-ga-s907y58.e185f7g9/c3-run/evidence/remote","admission":{"class":"remote","floor_gib":25.0,"free_gib":49.32221221923828,"waited_seconds":0.001,"cap":2},"rbe_state":{"rc_marker_present":true,"kill_switch_absent":true,"cert_notAfter":"notAfter=Jan  9 20:13:22 2027 GMT","worker_env_tree":"sha256:1c13f58eb37a36d4961b8db0e37825d1ddc39ebce86a33bd58b50abb495bfd98","worker_env_origin_main":"sha256:1c13f58eb37a36d4961b8db0e37825d1ddc39ebce86a33bd58b50abb495bfd98"},"test_exec_bep":{"unit":{"results":389,"remote_executed":389,"cached_remotely":0,"cached_locally":0,"other_strategy":0,"retried":0,"window_ok":true},"acceptance":{"results":24,"remote_executed":24,"cached_remotely":0,"cached_locally":0,"other_strategy":0,"retried":0,"window_ok":true},"integration-packages":{"results":86,"remote_executed":86,"cached_remotely":0,"cached_locally":0,"other_strategy":0,"retried":0,"window_ok":true},"integration-full":{"results":14,"remote_executed":14,"cached_remotely":0,"cached_locally":0,"other_strategy":0,"retried":0,"window_ok":true},"integration-latency":{"results":1,"remote_executed":1,"cached_remotely":0,"cached_locally":0,"other_strategy":0,"retried":0,"window_ok":true}},"farm_test_seconds":9661.35,"criterion3_valid":true,"latency_leg":{"complete":true,"phase":"integration-latency","tests":["TestGcBdLatencyBudget","TestGcSeatHookLatencyBudget"],"attempts_allowed":2,"attempts":[{"attempt":1,"rc":0,"probe_verdict":"clear","phase":["GATE_LATENCY phase=integration-latency tests=TestGcBdLatencyBudget,TestGcSeatHookLatencyBudget regex=^(TestGcBdLatencyBudget|TestGcSeatHookLatencyBudget)$","GATE_LATENCY threshold=50 hold_max=600 poll=10 probe_text_sha256=5fd31cdd75b202be3ab9de14bb2514f059b7969d1f14ab7fdc392c2c723e6b7b"],"results":{"TestGcBdLatencyBudget":{"PASS":1},"TestGcSeatHookLatencyBudget":{"PASS":1}},"farm_test_seconds":102.764,"evidence_errors":[],"probe":["GATE_FARM_PROBE verdict=clear waited=0s load1=15.41 load5=22.51 load15=19.54 cpus=32 threshold=50 max_wait=600s"],"test":["stores: city proxied-server, rig proxied-server; cpus 32; loadavg 11.95 20.97 19.12 14/1115 52607"]}],"retired_farm_test_seconds":0.0,"main_leg":["GATE_LATENCY phase=integration-full tests=TestGcBdLatencyBudget,TestGcSeatHookLatencyBudget regex=^(TestGcBdLatencyBudget|TestGcSeatHookLatencyBudget)$"],"main_leg_verdicts":{"TestGcBdLatencyBudget":{},"TestGcSeatHookLatencyBudget":{}},"verdicts":{"TestGcBdLatencyBudget":{"PASS":1},"TestGcSeatHookLatencyBudget":{"PASS":1}},"verdict":"measured","message":"measured under probe clear: TestGcBdLatencyBudget=PASS TestGcSeatHookLatencyBudget=PASS","rc":0},"owned_topup":[],"floor_topup":{"complete":true,"steps":{"elided_array":{"items":16,"bytes":30622}},"log_dir":"/var/tmp/deploy-ga-s907y58.e185f7g9/c3-run/evidence/remote/floor-logs"},"skip_inventory":{"counts_by_reason_class":{"other":387,"environment-absence":71},"top_level_counts_by_reason_class":{"other":223,"environment-absence":42},"tests":{"elided_array":{"items":458,"bytes":163769}}},"test_cmd":{"elided_array":{"items":5,"bytes":2054}},"test_counts":{"PASS":136202,"FAIL":0,"SKIP":472},"diff_tests_executed":"diff_tests_executed:\n  TestStepReminderEntryStepIsTheFirstUnblockedStep PASS (integration-packages-f7fba3a97bc02cffff0b.log, unit-752a0bf25b15b465517a.log)\n  TestStepReminderEntryStepOfAWorkResidentMoleculeIsTheFirstUnblockedStep PASS (integration-packages-821a75e4a503601af052.log, unit-5a9df316125cd0aeff2e.log)\n  TestStepReminderNamesNoStepWhenItCannotListClaimedWork PASS (integration-packages-e4245ddf6a37030111bc.log, unit-cd6930bb0d0da8646500.log)\n  TestStepReminderNamesNoStepWhenItsDependenciesCannotBeRead PASS (integration-packages-12697e2ea0d32c278115.log, unit-f93a0ca96ccc61d0cae9.log)\n  TestStepReminderNamesNoStepWhenTheBridgeCannotListClaimedWork PASS (integration-packages-bf8ed8ba46004086b3b9.log, unit-10cc7795c0ec199a5530.log)\n  TestStepReminderNamesNoStepWhileEveryOpenStepIsBlocked PASS (integration-packages-e5330b8c981927473156.log, unit-1cc8c8ab55e59a9e03a9.log)\n  TestStepReminderPrefersClaimedWorkOverARoutedMolecule PASS (integration-packages-b72a67a2f9444af705e3.log, unit-fd986cf5bab8709b8d45.log)\n  TestStepReminderReadsEntryStepEdgesInOneBatch PASS (integration-packages-aa6cf5c138f0b61b866a.log, unit-abd97d2cb9b450225d57.log)\n  TestStepReminderRereadsEdgesTheBatchDoesNotAnswer PASS (integration-packages-56f04454dd9158a9ee8a.log, unit-088cc38d26d094729229.log)\n  TestStepReminderRoutedBridgeOffersOnlyWhatAClaimCouldTake PASS (integration-packages-830685c60d0c2dd88567.log, unit-d9e667428f972d067bd3.log)\n  TestStepReminderSkipsARoutedBeadStillBlocked PASS (integration-packages-9c8cd94da10f0dd04b00.log, unit-1ab526405ace21879f85.log)\n  TestStepReminderTreatsABlockerItCannotReadAsUnsatisfied PASS (integration-packages-9326181a736eb30b71ca.log, unit-912ab643330b35bd0b6b.log)\nGATE_TEST_EVIDENCE_RESULT ok: 12 diff-owned tests verified by name\n"}
+{"test_exec_mode":"remote-exec","fallback_reason":null,"exit_code":0,"test_cmd_scope":"full-suite","evidence_dir":"/var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.c3/evidence/remote","gate_base":"0b4d19740274488f035294fe0affb1daa17b72cf","gate_head":"1c7f6a6aecf5b75590fb904949eea9ee81c80e4a","admission":{"class":"remote","floor_gib":25.0,"free_gib":941.0703773498535,"waited_seconds":0.001,"cap":2},"rbe_state":{"rc_marker_present":true,"kill_switch_absent":true,"cert_notAfter":"notAfter=Jan  9 20:13:22 2027 GMT","worker_env_tree":"sha256:8c348277dff9e5cb0c48da6cfc98b8541b51a718499e5fd562ce9cf9e89fa021","worker_env_origin_main":"sha256:8c348277dff9e5cb0c48da6cfc98b8541b51a718499e5fd562ce9cf9e89fa021"},"delta_gate":{"mode":"shadow","decision":"full","reason":"not-gate-pr","detail":"no PR record (pr.json)","applied":false,"base":"0b4d19740274488f035294fe0affb1daa17b72cf","head":"1c7f6a6aecf5b75590fb904949eea9ee81c80e4a","merge":"8cc8c817efbfb6644f9e17f0ab6212894accbbdf","prior":null,"delta":{},"changed_labels":[],"changed_label_count":0,"tests":{},"phases":{},"plan_sha256":"f16466e852ec40c73c277af7aa26919f25a466d1e04feb77c7571cbfeeed5db3"},"test_exec_bep":{"unit":{"results":453,"remote_executed":453,"cached_remotely":0,"cached_locally":0,"other_strategy":0,"retried":0,"window_ok":true},"acceptance":{"results":26,"remote_executed":26,"cached_remotely":0,"cached_locally":0,"other_strategy":0,"retried":0,"window_ok":true},"integration-packages":{"results":98,"remote_executed":98,"cached_remotely":0,"cached_locally":0,"other_strategy":0,"retried":0,"window_ok":true},"integration-full":{"results":17,"remote_executed":17,"cached_remotely":0,"cached_locally":0,"other_strategy":0,"retried":0,"window_ok":true},"integration-latency":{"results":1,"remote_executed":1,"cached_remotely":0,"cached_locally":0,"other_strategy":0,"retried":0,"window_ok":true}},"split_strict":{"decision":"required","reason":"the change touches cmd/gc/BUILD.bazel","owed":true,"ok":true,"result":"pass","result_reason":"the workflow's Split-strict verdicts step exited 0","shards":30,"targets":["//cmd/gc:gc_split_strict_test","//internal/api:api_split_strict_test"],"evidence_errors":[],"farm_test_seconds":1478.736},"farm_test_seconds":14864.402,"criterion3_valid":true,"latency_leg":{"complete":true,"phase":"integration-latency","tests":["TestGcBdLatencyBudget","TestGcSeatHookLatencyBudget"],"attempts_allowed":2,"attempts":[{"attempt":1,"rc":0,"probe_verdict":"clear","phase":["GATE_LATENCY phase=integration-latency tests=TestGcBdLatencyBudget,TestGcSeatHookLatencyBudget regex=^(TestGcBdLatencyBudget|TestGcSeatHookLatencyBudget)$","GATE_LATENCY threshold=50 hold_max=600 poll=10 probe_text_sha256=7041e58bf7cf14360855d1b0246f923ff113bebe9eed60df14d6696752707b27"],"results":{"TestGcBdLatencyBudget":{"PASS":1},"TestGcSeatHookLatencyBudget":{"PASS":1}},"farm_test_seconds":39.088,"evidence_errors":[],"probe":["GATE_FARM_PROBE verdict=clear waited=0s load1=33.31 load5=62.35 load15=37.03 cpus=32 threshold=50 max_wait=600s","GATE_FARM_PROBE window readings=5 max_load1=33.31 over_threshold=0 threshold=50"],"test":["stores: city proxied-server, rig proxied-server; cpus 32; loadavg 25.80 58.75 36.39 9/954 40732"],"window":{"readings":5,"max_load1":"33.31","over_threshold":0,"threshold":50}}],"retired_farm_test_seconds":0.0,"main_leg":["GATE_LATENCY phase=integration-full tests=TestGcBdLatencyBudget,TestGcSeatHookLatencyBudget regex=^(TestGcBdLatencyBudget|TestGcSeatHookLatencyBudget)$"],"main_leg_verdicts":{"TestGcBdLatencyBudget":{},"TestGcSeatHookLatencyBudget":{}},"verdicts":{"TestGcBdLatencyBudget":{"PASS":1},"TestGcSeatHookLatencyBudget":{"PASS":1}},"verdict":"measured","message":"measured under probe clear: TestGcBdLatencyBudget=PASS TestGcSeatHookLatencyBudget=PASS","rc":0},"owned_topup":[],"floor_topup":{"complete":true,"steps":{"elided_array":{"items":14,"bytes":43739}},"log_dir":"/var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.c3/evidence/remote/floor-logs","load":{"threshold":15,"waited_seconds":0,"wait_timed_out":0,"run_start_load":4.1,"run_max_load":7.61,"run_mean_load":6.58,"run_readings":6,"wait_first_load":4.1,"wait_max_load":4.1,"wait_mean_load":4.1,"wait_readings":1,"read_errors":0},"remote_slot":{"released":true,"outcome":"released"}},"skip_inventory":{"counts_by_reason_class":{"other":511,"environment-absence":103},"top_level_counts_by_reason_class":{"other":252,"environment-absence":56},"tests":{"elided_array":{"items":614,"bytes":220093}}},"test_cmd":{"elided_array":{"items":5,"bytes":2054}},"test_counts":{"PASS":168277,"FAIL":0,"SKIP":630},"diff_tests_executed":"diff_tests_executed:\n  TestStepReminderEntryStepIsTheFirstUnblockedStep PASS (integration-packages-e4245ddf6a37030111bc.log, unit-baf91b347b5e19e9c902.log)\n  TestStepReminderEntryStepOfAWorkResidentMoleculeIsTheFirstUnblockedStep PASS (integration-packages-c2ab4e7d4735e1bd66a7.log, unit-912ab643330b35bd0b6b.log)\n  TestStepReminderNamesNoStepWhenItCannotListClaimedWork PASS (integration-packages-2ab73b52d8fd4dc346df.log, unit-f93a0ca96ccc61d0cae9.log)\n  TestStepReminderNamesNoStepWhenItsDependenciesCannotBeRead PASS (integration-packages-074fc6c34a1fb2577127.log, unit-7b779dc61ead4a4b202b.log)\n  TestStepReminderNamesNoStepWhenTheBridgeCannotListClaimedWork PASS (integration-packages-509ef0a6cd81866833cc.log, unit-088cc38d26d094729229.log)\n  TestStepReminderNamesNoStepWhileEveryOpenStepIsBlocked PASS (integration-packages-821a75e4a503601af052.log, unit-2f2647bcbea0849ea83d.log)\n  TestStepReminderPrefersClaimedWorkOverARoutedMolecule PASS (integration-packages-56f04454dd9158a9ee8a.log, unit-5f5a383363926044dfbf.log)\n  TestStepReminderReadsEntryStepEdgesInOneBatch PASS (integration-packages-bf8ed8ba46004086b3b9.log, unit-263adabefbd9bcdb5787.log)\n  TestStepReminderRereadsEdgesTheBatchDoesNotAnswer PASS (integration-packages-514989cc035c0e9a8ff5.log, unit-fd5e3580c03ca31d577c.log)\n  TestStepReminderRoutedBridgeOffersOnlyWhatAClaimCouldTake PASS (integration-packages-9326181a736eb30b71ca.log, unit-3c81fb4cd7a9082c6489.log)\n  TestStepReminderSingleCandidateUsesRawEdges PASS (integration-packages-251f1cf8cede4438b2d5.log, unit-cd6930bb0d0da8646500.log)\n  TestStepReminderSingleCandidateUsesRawEdgesThroughLiveHandles PASS (integration-packages-568812e4d525bdd1f974.log, unit-5a9df316125cd0aeff2e.log)\n  TestStepReminderSkipsARoutedBeadStillBlocked PASS (integration-packages-12697e2ea0d32c278115.log, unit-abd97d2cb9b450225d57.log)\n  TestStepReminderTreatsABlockerItCannotReadAsUnsatisfied PASS (integration-packages-75af79934639abaae69c.log, unit-88978a3e14c9f0ace1ab.log)\n  TestLiveHandlesForwardDepListBatch PASS (integration-packages-20cfdbabba8f52b16e0b.log, unit-364160de6f2f808aa619.log)\nGATE_TEST_EVIDENCE_RESULT ok: 15 diff-owned tests verified by name\n"}
 ```
 
-Full execution record retained: 4716 lines; /var/tmp/deploy-ga-s907y58.e185f7g9/c3-run/evidence/execution.json; SHA256 4a24c7de487c81167478318742fcd5816db2461442d6134828035ce5a6a59cba.
-
-Full farm skip inventory retained: 3666 lines; /var/tmp/deploy-ga-s907y58.e185f7g9/c3-run/evidence/remote/skip-inventory.json; SHA256 96cfbd2efc0242a887199e96abe2ff7bd7fee3b77959f8704e81a4763bed617b.
-
-Full skip-site reasons and native SKIPs retained: 1770 lines; /var/tmp/deploy-ga-s907y58.e185f7g9/skip-explanation-inventory.json; SHA256 36124e93abfad14cbc8bce6771c2041e93f6edfcfbaecc0cde233636c1457c27.
-
-Full floor step commands and results retained: 901 lines; /var/tmp/deploy-ga-s907y58.e185f7g9/c3-run/evidence/remote/floor-topup.json; SHA256 2d15c51a89a4f786c199fd3982da8f07dcbf4d003a27eac6bd074c5f2bdfcf14.
-
-Full artifact integrity audit retained: 67 lines; /var/tmp/deploy-ga-s907y58.e185f7g9/c3-run/evidence/farm-independent-audit.json; SHA256 7c608e4619bc519f290039f7ffe3a2ffcfd8523d6ff35bb4f98658351e31ee0a.
-
-Full retained log hashes retained: 532 lines; /var/tmp/deploy-ga-s907y58.e185f7g9/retained-log-sha256.json; SHA256 9ba370e73b13de82bd760ec04dccf420d03f820b77ac391afaf3a063bfb9536f.
-
-Full CI closure retained: 15 lines; /var/tmp/deploy-ga-s907y58.e185f7g9/ci-required/closure.log; SHA256 e313e5ee8b765a42633b8ab5037f47f75b1f65ae1d32f3fef1f2bebcdb2064a4.
-
-Full CI accounting retained: 35 lines; /var/tmp/deploy-ga-s907y58.e185f7g9/ci-required/accounting.json; SHA256 c15c1210549ed107cbc19c1c0508dbc5393ed4764ebe0040c3e5759a1a8a56ab.
-
-ICU loader provenance (confirmed at intake and rechecked before publication):
-
-```text
-GATE_ICU74 lib=libicui18n.so.74 file="/usr/local/lib64/icu74-compat/libicui18n.so.74.2" sha256=d90d62f0d7b6c6fbc279ae5e433cc7004aa47cdb106a71a02350099f8df9ae51 recorded=yes
-GATE_ICU74 lib=libicuuc.so.74 file="/usr/local/lib64/icu74-compat/libicuuc.so.74.2" sha256=33499dd97a5393926b32e0b535f5340f7dae14b35e59025b572e6bd9ad48a2ae recorded=yes
-GATE_ICU74 lib=libicudata.so.74 file="/usr/local/lib64/icu74-compat/libicudata.so.74.2" sha256=c891c5fdb45e3cf756b728abe256be7af1bfc97f00ca2f2fac450c96c09bd4b7 recorded=yes
-GATE_ICU74 verdict=OK provenance=recorded sonames="libicui18n.so.74 libicuuc.so.74 libicudata.so.74"
-```
+prepush_suite: skipped
+prepush_suite_c3_evidence: /var/tmp/gc-heavy-gate/runs/ga-d6ofvseo.c3/evidence
