@@ -160,7 +160,7 @@ func resolveSessionIDWithOptions(
 		return "", fmt.Errorf("resolving configured named session %q: %w", identifier, err)
 	}
 	// The exact ID lookup was already made above or by the caller.
-	if id, err := session.ResolveSessionIDByLiveIdentifier(sessions, identifier); err == nil {
+	if id, err := session.ResolveLiveSessionIDByName(sessions, identifier); err == nil {
 		if cfg != nil {
 			if info, getErr := sessionFrontDoor(store).Get(id); getErr == nil {
 				if isNamedSessionInfo(info) {

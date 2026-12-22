@@ -1071,7 +1071,7 @@ func (s *getCountingStore) Get(id string) (beads.Bead, error) {
 	return s.Store.Get(id)
 }
 
-func TestResolveSessionIDByLiveIdentifier_SkipsTheBeadIDLookup(t *testing.T) {
+func TestResolveLiveSessionIDByName_SkipsTheBeadIDLookup(t *testing.T) {
 	store := &getCountingStore{Store: beads.NewMemStore()}
 	b, _ := store.Create(beads.Bead{
 		Type:     session.BeadType,
@@ -1079,9 +1079,9 @@ func TestResolveSessionIDByLiveIdentifier_SkipsTheBeadIDLookup(t *testing.T) {
 		Metadata: map[string]string{"alias": "rig/worker"},
 	})
 
-	id, err := session.ResolveSessionIDByLiveIdentifier(beadstest.Sessions(store), "rig/worker")
+	id, err := session.ResolveLiveSessionIDByName(beadstest.Sessions(store), "rig/worker")
 	if err != nil {
-		t.Fatalf("ResolveSessionIDByLiveIdentifier(alias): %v", err)
+		t.Fatalf("ResolveLiveSessionIDByName(alias): %v", err)
 	}
 	if id != b.ID {
 		t.Fatalf("got %q, want %q", id, b.ID)
@@ -1091,15 +1091,15 @@ func TestResolveSessionIDByLiveIdentifier_SkipsTheBeadIDLookup(t *testing.T) {
 	}
 }
 
-func TestResolveSessionIDByLiveIdentifier_DoesNotResolveABeadID(t *testing.T) {
+func TestResolveLiveSessionIDByName_DoesNotResolveABeadID(t *testing.T) {
 	store := beads.NewMemStore()
 	b, _ := store.Create(beads.Bead{
 		Type:   session.BeadType,
 		Labels: []string{session.LabelSession},
 	})
 
-	if _, err := session.ResolveSessionIDByLiveIdentifier(beadstest.Sessions(store), b.ID); !errors.Is(err, session.ErrSessionNotFound) {
-		t.Fatalf("ResolveSessionIDByLiveIdentifier(bead id) = %v, want ErrSessionNotFound", err)
+	if _, err := session.ResolveLiveSessionIDByName(beadstest.Sessions(store), b.ID); !errors.Is(err, session.ErrSessionNotFound) {
+		t.Fatalf("ResolveLiveSessionIDByName(bead id) = %v, want ErrSessionNotFound", err)
 	}
 }
 
