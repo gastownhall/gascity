@@ -3439,7 +3439,9 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 	// boot pass covers the whole fleet at once on the readiness path, so it takes
 	// only the marker-gated terminal lane and leaves the fleet-proportional live
 	// lane to the first steady-state tick.
-	cr.emitDueComputeFacts(ctx, sessionBeads.OpenInfos(), bootReconcile)
+	usageStart := time.Now()
+	usageStats := cr.emitDueComputeFacts(ctx, sessionBeads.OpenInfos(), bootReconcile)
+	recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.emit_due_compute_facts", usageStart, usageStats.fields())
 	// Historical sidecar reconciliation is supervisor-owned and asynchronous.
 	// Keep it off the synchronous boot/readiness pass; the first steady-state
 	// patrol starts one bounded-batch background pass without delaying city
