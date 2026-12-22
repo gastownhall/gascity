@@ -349,7 +349,7 @@ func TestRestampHookAdoption(t *testing.T) {
 		// recovery command is prescribed (none exists for a gcg- id).
 		{name: "graph-resident route adopts as-is", actor: sessionID, canonical: legacy, err: errRestampGraphResident, wantCalls: 1, wantAdopt: true, wantAssignee: legacy, wantStderrHas: "graph-resident", wantStderrLacks: "--if-assignee"},
 		{name: "already the claim identity", actor: sessionID, canonical: sessionID, wantCalls: 0, wantAdopt: true, wantAssignee: legacy},
-		{name: "actor differs from claim identity (manual session)", actor: legacy, canonical: legacy, wantCalls: 0, wantAdopt: true, wantAssignee: legacy},
+		{name: "runtime actor differs from the selected claim identity", actor: legacy, canonical: legacy, wantCalls: 0, wantAdopt: true, wantAssignee: legacy},
 		{name: "no actor in env", actor: "", canonical: legacy, wantCalls: 0, wantAdopt: true, wantAssignee: legacy},
 		{name: "unverified readback uses the query row", actor: sessionID, canonical: "", verdict: hookAdoptionUnverified, moved: true, wantCalls: 1, wantAdopt: true, wantAssignee: sessionID},
 		// An unreadable readback makes `current` the work query's own row, so a
@@ -388,6 +388,84 @@ func TestRestampHookAdoption(t *testing.T) {
 			}
 			if tc.wantStderrLacks != "" && strings.Contains(stderr.String(), tc.wantStderrLacks) {
 				t.Fatalf("stderr prescribes %q for a bead that needs no recovery; stderr: %s", tc.wantStderrLacks, stderr.String())
+			}
+		})
+	}
+}
+
+// TestRestampHookAdoptionManualOriginMovesBeadIDClaimToSessionName composes
+// the claim writer with adoption so an older bead-ID claim moves to the
+// unaliased manual session's actor before the worker tries to close it.
+func TestRestampHookAdoptionManualOriginMovesBeadIDClaimToSessionName(t *testing.T) {
+	const (
+		sessionID   = "gcg-session-manual-worker"
+		sessionName = "s-gcg-manual-worker"
+	)
+	bead := beads.Bead{ID: "ga-held-manual", Status: "in_progress", Assignee: sessionID}
+	opts := hookClaimOptions{
+		Assignee:     hookClaimAssigneeIdentity("", sessionID, sessionName, "rig/worker", sessionName, "manual"),
+		RuntimeActor: sessionName,
+	}
+	calls := 0
+	ops := hookClaimOps{RestampAdopted: func(_ context.Context, _ string, _ []string, beadID, from, to string) (bool, error) {
+		calls++
+		if beadID != bead.ID || from != sessionID || to != sessionName {
+			t.Fatalf("RestampAdopted(%q, %q, %q), want (%q, %q, %q)", beadID, from, to, bead.ID, sessionID, sessionName)
+		}
+		return true, nil
+	}}
+	var stderr bytes.Buffer
+	got, adopt := restampHookAdoption(bead, sessionID, hookAdoptionOwned, opts, ops, "/city", &stderr)
+	if calls != 1 {
+		t.Fatalf("RestampAdopted calls = %d, want 1 to move the manual session's bead-ID claim to its session name", calls)
+	}
+	if !adopt {
+		t.Fatalf("manual session's transferred claim was not adopted; stderr: %s", stderr.String())
+	}
+	if got.Assignee != sessionName {
+		t.Fatalf("adopted assignee = %q, want the manual runtime actor %q", got.Assignee, sessionName)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("successful manual claim transfer produced stderr: %s", stderr.String())
+	}
+}
+
+// TestRestampHookAdoptionNonManualOriginsKeepBeadIDClaim composes the same
+// writer and adoption for non-manual origins: a claim already held under the
+// session bead ID is adopted without attempting a conditional transfer.
+func TestRestampHookAdoptionNonManualOriginsKeepBeadIDClaim(t *testing.T) {
+	const (
+		sessionID   = "gcg-session-worker"
+		sessionName = "s-gcg-worker"
+	)
+	for _, origin := range []string{"pool", "ephemeral", "named", "unknown", ""} {
+		name := origin
+		if name == "" {
+			name = "unset"
+		}
+		t.Run(name, func(t *testing.T) {
+			bead := beads.Bead{ID: "ga-held-nonmanual", Status: "in_progress", Assignee: sessionID}
+			opts := hookClaimOptions{
+				Assignee:     hookClaimAssigneeIdentity("", sessionID, sessionName, "rig/worker", sessionName, origin),
+				RuntimeActor: sessionID,
+			}
+			if opts.Assignee != sessionID {
+				t.Fatalf("non-manual claim identity = %q, want session bead ID %q", opts.Assignee, sessionID)
+			}
+			ops := hookClaimOps{RestampAdopted: func(_ context.Context, _ string, _ []string, beadID, from, to string) (bool, error) {
+				t.Fatalf("unexpected RestampAdopted(%q, %q, %q): the non-manual session already holds its bead-ID claim", beadID, from, to)
+				return false, nil
+			}}
+			var stderr bytes.Buffer
+			got, adopt := restampHookAdoption(bead, sessionID, hookAdoptionOwned, opts, ops, "/city", &stderr)
+			if !adopt {
+				t.Fatalf("non-manual session's existing claim was not adopted; stderr: %s", stderr.String())
+			}
+			if got.Assignee != sessionID {
+				t.Fatalf("adopted assignee = %q, want session bead ID %q", got.Assignee, sessionID)
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("adopting the existing bead-ID claim produced stderr: %s", stderr.String())
 			}
 		})
 	}
