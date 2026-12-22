@@ -17,14 +17,17 @@ go_library(
 go_test(
     name = "exec_test",
     srcs = [
+        "batchfile_windows_test.go",
         "conformance_test.go",
         "exec_test.go",
         "mcp_conformance_test.go",
         "mcp_live_test.go",
         "testenv_import_test.go",
     ],
+    data = ["//contrib:mail-scripts/gc-mail-mcp-agent-mail"],
     embed = [":exec"],
     deps = [
+        "//internal/bazeltest",
         "//internal/mail",
         "//internal/mail/mailtest",
         "//internal/testenv",

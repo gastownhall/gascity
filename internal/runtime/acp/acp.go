@@ -22,6 +22,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/platform/localsocket"
 	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -30,6 +31,11 @@ import (
 // owner's reply than the owner's own stop and reap graces, covering scheduling
 // and the socket round trip.
 const stopSocketReplyMargin = 2 * time.Second
+
+// fallbackSocketDirName namespaces the short directory that holds control
+// sockets whose canonical path under the provider directory would exceed
+// [localsocket.PathLimit].
+const fallbackSocketDirName = "gascity-acp"
 
 // Config holds ACP provider settings.
 type Config struct {
@@ -75,9 +81,11 @@ func (c *Config) stopGrace() time.Duration {
 }
 
 // stopSocketTimeout bounds a cross-process stop request: the owner replies
-// only after its stop grace and the post-SIGKILL reap grace have both run out.
+// only after its stop grace and the post-SIGKILL reap grace have both run out,
+// plus however long its SIGTERM and SIGKILL spend retrying an EPERM from a
+// member that is still exiting.
 func (c *Config) stopSocketTimeout() time.Duration {
-	return c.stopGrace() + runtime.ManagedProcessReapGrace + stopSocketReplyMargin
+	return c.stopGrace() + runtime.ManagedProcessReapGrace + processgroup.ManagedStopSignalRetryBudget + stopSocketReplyMargin
 }
 
 func (c *Config) outputBufferLines() int {
@@ -137,13 +145,17 @@ func NewProviderWithDir(dir string, cfg Config) *Provider {
 	// report a squatted directory, and failing silently at construction would
 	// hand back a Provider that writes anyway.
 	_ = runtime.EnsurePrivateDir(dir)
-	return &Provider{
+	p := &Provider{
 		dir:      dir,
 		conns:    make(map[string]*sessionConn),
 		workDirs: make(map[string]string),
 		cfg:      cfg,
 		events:   newSessionEventHub(),
 	}
+	if sd := p.socketDir(); sd != dir {
+		_ = p.ensureSocketDir(sd)
+	}
+	return p
 }
 
 // SupportsTransport reports whether this provider can host the requested
@@ -154,7 +166,8 @@ func (p *Provider) SupportsTransport(transport string) bool {
 
 // Start spawns an ACP agent process, performs the JSON-RPC handshake, and
 // optionally sends the initial nudge. Returns an error if a session with
-// that name already exists or the handshake fails.
+// that name already exists, the handshake fails, or the initial nudge cannot
+// be delivered; a start that fails after spawning the agent stops it.
 func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("acp start for %q: %w", name, err)
@@ -167,11 +180,11 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	// withhold inherited variables, as they do for the other session runtimes.
 	// The parent env is read through execenv.Environ so a native beads store
 	// open projecting its scope's BEADS_* variables cannot leak into the session.
-	// It is read before the lifecycle lock and the startup reservation:
-	// execenv.Environ waits out an in-flight open and cannot be canceled, and
-	// Stop must not wait with it. A Stop during the wait finds no session, as
-	// one before Start does; a canceled ctx, checked again after the wait,
-	// abandons the start instead.
+	// It is read before the lifecycle lock and the startup reservation, so a
+	// Stop during the read finds no session, as one before Start does; a
+	// canceled ctx, checked again after the read, abandons the start instead.
+	// execenv.Environ never waits for an open's projection window, so the read
+	// is short.
 	env := p.environ()
 	if len(cfg.Env) > 0 {
 		keys := make([]string, 0, len(cfg.Env))
@@ -522,10 +535,56 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	releaseStartup()
 
 	// Keep delivery bound to this incarnation if Stop and a retry interleave.
+	// A startup prompt the agent never received fails the start rather than
+	// leaving a session that silently lacks it; every such error precedes the
+	// prompt's delivery, so the caller's retry delivers it exactly once.
 	if cfg.Nudge != "" {
-		_ = p.nudgeConn(name, sc, runtime.TextContent(cfg.Nudge))
+		if err := p.nudgeConn(name, sc, runtime.TextContent(cfg.Nudge)); err != nil {
+			err = fmt.Errorf("delivering the startup prompt to %q: %w", name, err)
+			if stopErr := p.abandonStartup(name, sc); stopErr != nil {
+				err = errors.Join(err, fmt.Errorf("stopping %q after the failed delivery: %w", name, stopErr))
+			}
+			return err
+		}
 	}
 
+	return nil
+}
+
+// abandonStartup ends sc, the connection Start committed for name, when Start
+// cannot complete it. It acts on sc alone: when a concurrent Stop has already
+// taken sc, that Stop owns its teardown and a replacement may own name.
+func (p *Provider) abandonStartup(name string, sc *sessionConn) error {
+	lock, err := p.lockLifecycle(name, false)
+	if err != nil {
+		return err
+	}
+	defer lock.Close() //nolint:errcheck
+
+	p.mu.Lock()
+	if p.conns[name] != sc {
+		p.mu.Unlock()
+		return nil
+	}
+	delete(p.conns, name)
+	delete(p.workDirs, name)
+	p.mu.Unlock()
+
+	_ = sc.stdin.Close()
+	if err := terminateProcess(sc, p.cfg.stopGrace()); err != nil && !runtime.IsSessionGone(err) {
+		// As in Stop: keep a tree that is still held reachable, so a retry
+		// acts on the same tree rather than finding nothing.
+		if processgroup.HoldsTree(sc.cmd) {
+			p.mu.Lock()
+			if _, replaced := p.conns[name]; !replaced {
+				p.conns[name] = sc
+			}
+			p.mu.Unlock()
+		}
+		return err
+	}
+	p.cleanupOwnMeta(name, sc.token)
+	sc.emitClosed()
 	return nil
 }
 
@@ -1151,33 +1210,50 @@ func (p *Provider) CopyTo(name, src, relDst string) error {
 // classified (see probeSessionSocket) leaves its name out, so the names come
 // back with a [runtime.PartialListError] rather than as a complete list.
 func (p *Provider) ListRunning(prefix string) ([]string, error) {
-	entries, err := os.ReadDir(p.dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
+	dirs := []string{p.dir}
+	if sd := p.socketDir(); sd != p.dir {
+		// Legacy name-based sockets stay under p.dir; hashed ones may live in
+		// the fallback, which is only trusted once it proves private.
+		if _, err := os.Lstat(sd); err == nil {
+			if err := p.ensureSocketDir(sd); err != nil {
+				return nil, err
+			}
+			dirs = append(dirs, sd)
+		} else if !os.IsNotExist(err) {
+			return nil, err
 		}
-		return nil, err
 	}
+	seen := make(map[string]bool)
 	var (
 		names    []string
 		failures []error
 	)
-	for _, e := range entries {
-		n := e.Name()
-		if !strings.HasSuffix(n, ".sock") {
-			continue
-		}
-		sn := p.socketNameForEntry(strings.TrimSuffix(n, ".sock"))
-		if !strings.HasPrefix(sn, prefix) {
-			continue
-		}
-		present, err := p.probeSessionSocket(sn)
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
 		if err != nil {
-			failures = append(failures, err)
-			continue
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, err
 		}
-		if present {
-			names = append(names, sn)
+		for _, e := range entries {
+			n := e.Name()
+			if !strings.HasSuffix(n, ".sock") {
+				continue
+			}
+			sn := p.socketNameForEntry(dir, strings.TrimSuffix(n, ".sock"))
+			if !strings.HasPrefix(sn, prefix) || seen[sn] {
+				continue
+			}
+			seen[sn] = true
+			present, err := p.probeSessionSocket(sn)
+			if err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			if present {
+				names = append(names, sn)
+			}
 		}
 	}
 	if len(failures) > 0 {
@@ -1234,16 +1310,60 @@ func (p *Provider) sockKey(name string) string {
 	return "s" + hex.EncodeToString(sum[:4])
 }
 
+// fallbackSocketRoot is the owner-only root holding this user's hashed
+// fallback socket directories. The effective uid keeps two users on one host
+// from contending for the same root; Windows reports -1 and already gets a
+// per-user temporary directory from [localsocket.FallbackDir].
+func fallbackSocketRoot() string {
+	ns := fallbackSocketDirName
+	if euid := os.Geteuid(); euid >= 0 {
+		ns = fmt.Sprintf("%s-%d", ns, euid)
+	}
+	return localsocket.FallbackDir(ns)
+}
+
+// fallbackDir is the short directory for this provider's control sockets when
+// the canonical directory is too long to bind under.
+func (p *Provider) fallbackDir() string {
+	sum := sha256.Sum256([]byte(filepath.Clean(p.dir)))
+	return filepath.Join(fallbackSocketRoot(), hex.EncodeToString(sum[:8]))
+}
+
+// socketDir is where hashed control sockets for this provider live: p.dir when
+// a socket path there fits [localsocket.PathLimit], else fallbackDir. Every
+// Provider built over the same directory computes the same answer, so the
+// socket stays discoverable cross-process.
+func (p *Provider) socketDir() string {
+	candidate := filepath.Join(p.dir, p.sockKey("probe")+".sock")
+	if len(candidate) <= localsocket.PathLimit {
+		return p.dir
+	}
+	return p.fallbackDir()
+}
+
+// ensureSocketDir creates dir as owner-only state and verifies it. The
+// fallback lives under a predictable shared temporary path, so its root is
+// verified as well: a directory another user created first must fail closed
+// rather than receive the control socket.
+func (p *Provider) ensureSocketDir(dir string) error {
+	if dir != p.dir {
+		if err := runtime.EnsurePrivateDir(filepath.Dir(dir)); err != nil {
+			return err
+		}
+	}
+	return runtime.EnsurePrivateDir(dir)
+}
+
 func (p *Provider) sockPath(name string) string {
-	return filepath.Join(p.dir, p.sockKey(name)+".sock")
+	return filepath.Join(p.socketDir(), p.sockKey(name)+".sock")
 }
 
 func (p *Provider) sockNamePath(name string) string {
-	return filepath.Join(p.dir, p.sockKey(name)+".name")
+	return filepath.Join(p.socketDir(), p.sockKey(name)+".name")
 }
 
-func (p *Provider) socketNameForEntry(key string) string {
-	data, err := os.ReadFile(filepath.Join(p.dir, key+".name"))
+func (p *Provider) socketNameForEntry(dir, key string) string {
+	data, err := os.ReadFile(filepath.Join(dir, key+".name"))
 	if err != nil {
 		return key
 	}
@@ -1272,6 +1392,9 @@ func (p *Provider) ownedInterrupt(name string, owned *atomic.Pointer[sessionConn
 func (p *Provider) startControlSocket(name string, cmd *exec.Cmd, pgid int, done <-chan struct{}, owner controlCommands) (net.Listener, error) {
 	sp := p.sockPath(name)
 	namePath := p.sockNamePath(name)
+	if err := p.ensureSocketDir(filepath.Dir(sp)); err != nil {
+		return nil, err
+	}
 	os.Remove(sp) //nolint:errcheck
 	_ = os.Remove(namePath)
 	if err := runtime.WritePrivateFile(namePath, []byte(name)); err != nil {
@@ -1375,8 +1498,8 @@ const socketProbeTimeout = 500 * time.Millisecond
 //   - (false, err): no path connected and one failed another way (a dial
 //     timeout, EACCES); err wraps [runtime.ErrRuntimeUnavailable].
 func (p *Provider) probeSessionSocket(name string) (bool, error) {
-	var unknown error
-	for _, sp := range []string{p.sockPath(name), p.legacySockPath(name)} {
+	paths, unknown := p.controlSocketPaths(name)
+	for _, sp := range paths {
 		if runtime.UnixSocketPathTooLong(sp) {
 			continue
 		}
@@ -1397,6 +1520,39 @@ func (p *Provider) probeSessionSocket(name string) (bool, error) {
 	return false, nil
 }
 
+// trustedSocketDir reports whether hashed sockets under socketDir may be
+// dialed. p.dir is always trusted. A missing fallback holds no socket
+// (false, nil). A fallback that exists but fails the private check is an
+// error wrapping [runtime.ErrRuntimeUnavailable].
+func (p *Provider) trustedSocketDir() (bool, error) {
+	sd := p.socketDir()
+	if sd == p.dir {
+		return true, nil
+	}
+	if _, err := os.Lstat(sd); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w: acp fallback socket dir: %w", runtime.ErrRuntimeUnavailable, err)
+	}
+	if err := p.ensureSocketDir(sd); err != nil {
+		return false, fmt.Errorf("%w: acp fallback socket dir: %w", runtime.ErrRuntimeUnavailable, err)
+	}
+	return true, nil
+}
+
+// controlSocketPaths lists the control-socket paths to dial for name: the
+// hashed path when its directory is trusted, then the legacy name-based one.
+// The error is non-nil when the fallback directory exists but is not private;
+// the hashed path is then left out.
+func (p *Provider) controlSocketPaths(name string) ([]string, error) {
+	ok, err := p.trustedSocketDir()
+	if !ok {
+		return []string{p.legacySockPath(name)}, err
+	}
+	return []string{p.sockPath(name), p.legacySockPath(name)}, nil
+}
+
 func (p *Provider) dialSocket(path string, timeout time.Duration) (net.Conn, error) {
 	if p.dial != nil {
 		return p.dial("unix", path, timeout)
@@ -1406,11 +1562,12 @@ func (p *Provider) dialSocket(path string, timeout time.Duration) (net.Conn, err
 
 // sendSocketCommand connects to the session's control socket and sends a command.
 func (p *Provider) sendSocketCommand(name, command string, timeout time.Duration) error {
-	var (
-		lastErr            error
-		firstActionableErr error
-	)
-	for _, sp := range []string{p.sockPath(name), p.legacySockPath(name)} {
+	paths, dirErr := p.controlSocketPaths(name)
+	// An untrusted fallback directory is reported over any later legacy-path
+	// miss, so the caller sees the runtime as unavailable, never the session
+	// as gone.
+	lastErr, firstActionableErr := dirErr, dirErr
+	for _, sp := range paths {
 		if runtime.UnixSocketPathTooLong(sp) {
 			// Nothing can be bound here; a dial would fail with EINVAL.
 			lastErr = fmt.Errorf("acp control socket path is too long to bind: %w", os.ErrNotExist)

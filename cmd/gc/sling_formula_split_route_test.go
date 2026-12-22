@@ -175,3 +175,97 @@ func TestSlingFormulaRootFeedsPoolDemandOnBothTopologies(t *testing.T) {
 		}
 	})
 }
+
+// TestCmdSlingFormulaRootIgnoresRigPrefixInFormulaName pins #9561: a formula
+// name is not a bead ID, so `gc sling <city-agent> <formula> --formula` must
+// not pick the root's store from a rig whose prefix matches the start of the
+// formula name. The root of a standalone formula slung to a city-scoped agent
+// belongs in the city store.
+func TestCmdSlingFormulaRootIgnoresRigPrefixInFormulaName(t *testing.T) {
+	configureIsolatedRuntimeEnv(t)
+	t.Setenv("GC_BEADS", "file")
+
+	cityDir := t.TempDir()
+	rigDir := filepath.Join(cityDir, "product")
+	if err := os.MkdirAll(rigDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(rig): %v", err)
+	}
+	if err := ensureScopedFileStoreLayout(cityDir); err != nil {
+		t.Fatalf("ensureScopedFileStoreLayout: %v", err)
+	}
+	for _, dir := range []string{cityDir, rigDir} {
+		if err := ensurePersistedScopeLocalFileStore(dir); err != nil {
+			t.Fatalf("ensurePersistedScopeLocalFileStore(%s): %v", dir, err)
+		}
+	}
+	cityToml := `[workspace]
+name = "demo"
+
+[[rigs]]
+name = "product"
+path = "product"
+prefix = "exac"
+
+[[agent]]
+name = "mayor"
+max_active_sessions = 3
+min_active_sessions = 0
+`
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(cityToml), 0o644); err != nil {
+		t.Fatalf("WriteFile(city.toml): %v", err)
+	}
+	const formulaName = "exac-plan"
+	formulaDir := filepath.Join(cityDir, "formulas")
+	if err := os.MkdirAll(formulaDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(formulas): %v", err)
+	}
+	formulaBody := "formula = \"" + formulaName + "\"\nversion = 1\nphase = \"vapor\"\n\n[[steps]]\nid = \"work\"\ntitle = \"Work\"\n"
+	if err := os.WriteFile(filepath.Join(formulaDir, formulaName+".toml"), []byte(formulaBody), 0o644); err != nil {
+		t.Fatalf("WriteFile(formula): %v", err)
+	}
+	t.Chdir(cityDir)
+	t.Setenv("GC_CITY_PATH", cityDir)
+
+	var stdout, stderr bytes.Buffer
+	code := cmdSling(
+		[]string{"mayor", formulaName},
+		true, false, false, // isFormula, doNudge, force
+		"", nil, "",
+		false, false, false, "", // noConvoy, owned, reassign, onFormula
+		false, false, false, // noFormula, fromStdin, dryRun
+		"", "",
+		&stdout, &stderr,
+	)
+	if code != 0 {
+		t.Fatalf("gc sling --formula exit = %d, want 0\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+
+	wispRoots := func(dir string) []beads.Bead {
+		t.Helper()
+		work, err := openStoreAtForCity(dir, cityDir)
+		if err != nil {
+			t.Fatalf("openStoreAtForCity(%s): %v", dir, err)
+		}
+		// A wisp root is a graph-class row: read it through the scope's graph
+		// class store, as production resolves it, not through the work handle,
+		// which hides infrastructure rows on a split city.
+		store := resolveClassStore(cliStorageRoutes(cityDir), work, nil, cityDir, config.BeadClassGraph, nil)
+		all, err := store.List(beads.ListQuery{AllowScan: true})
+		if err != nil {
+			t.Fatalf("list %s: %v", dir, err)
+		}
+		var roots []beads.Bead
+		for _, b := range all {
+			if b.Metadata[beadmeta.KindMetadataKey] == beadmeta.KindWisp {
+				roots = append(roots, b)
+			}
+		}
+		return roots
+	}
+	if roots := wispRoots(rigDir); len(roots) != 0 {
+		t.Fatalf("rig %q store holds %d wisp root(s) %+v; the formula name %q was read as a bead ID with that rig's prefix", "product", len(roots), roots, formulaName)
+	}
+	if roots := wispRoots(cityDir); len(roots) != 1 {
+		t.Fatalf("city store holds %d wisp roots, want exactly 1: %+v", len(roots), roots)
+	}
+}

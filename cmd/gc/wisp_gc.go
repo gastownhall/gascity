@@ -141,6 +141,13 @@ var wispGCSessionPurgeBatchCap = 500
 // memoryWispGC.sessionPurgeCursor), so kept sessions do not starve the rest.
 var wispGCSessionPurgeScanCap = 2000
 
+// wispGCMailPurgeBatchCap bounds the read-message retention arm. Like
+// wispGCClosurePurgeBatchCap it caps DELETE ATTEMPTS per tick — counting
+// failures, not just successful purges — oldest message first, so a large
+// backlog of read mail, and a failing delete backend, drain across successive
+// ticks instead of one unbounded pass. Package var so tests can shrink it.
+var wispGCMailPurgeBatchCap = 500
+
 // reapOrphansEnforced reports whether orphaned-closed-wisp reaping should
 // actually delete rows (true) or run dry (false). It is a package var so tests
 // can flip it without touching the process environment. By default it reads
@@ -401,13 +408,16 @@ func (m *memoryWispGC) runGC(roots wispGCRoots, legs wispGCLegs, graphStore bead
 		// The read-message retention arm is messaging-class: its candidate query
 		// and wisp-tier delete loop live inside the messaging edge (beadmail),
 		// against the messaging store — disjoint from the graph-class purge above.
-		mailPurged, mailErr := beadmail.PurgeReadMessageWisps(mailStore, now.Add(-m.mailRetentionTTL))
+		mailPurged, mailCapped, mailErr := beadmail.PurgeReadMessageWisps(mailStore, now.Add(-m.mailRetentionTTL), wispGCMailPurgeBatchCap)
 		purged += mailPurged
 		if mailErr != nil {
 			deleteErr = errors.Join(deleteErr, mailErr)
 		}
 		if mailPurged > 0 {
 			log.Printf("wisp gc: purged %d read message wisps (retention_ttl=%s)", mailPurged, gcRetentionTTLString(m.mailRetentionTTL))
+		}
+		if mailCapped {
+			log.Printf("wisp gc: read message wisp purge stopped after %d delete attempts (cap); remaining candidates drain on later ticks", wispGCMailPurgeBatchCap)
 		}
 	}
 

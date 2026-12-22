@@ -23,6 +23,7 @@ import (
 	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/formula"
+	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/graphroute"
 	"github.com/gastownhall/gascity/internal/graphv2"
 	"github.com/gastownhall/gascity/internal/opjournal"
@@ -185,14 +186,23 @@ type slingDeps = sling.SlingDeps
 // SlingRunner is an alias for sling.SlingRunner.
 type SlingRunner = sling.SlingRunner
 
-// shellSlingRunner runs a command via sh -c and returns stdout.
+// shellSlingRunner runs a command through the platform's command interpreter
+// (runtime.ShellCommandContext: `sh -c` on Unix, PowerShell on Windows) and
+// returns stdout. A command the platform refuses
+// (runtime.ShellCommandUnavailable) starts nothing.
 // Times out after 30 seconds. If dir is non-empty, the command runs in
 // that directory (needed for rig-scoped beads whose .beads/ lives there).
 // Extra env vars are appended to the process environment.
 func shellSlingRunner(dir, command string, env map[string]string) (string, error) {
+	if reason := runtime.ShellCommandUnavailable(command); reason != "" {
+		return "", fmt.Errorf("sling query refused: %s", reason)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd, err := runtime.ShellCommandContext(ctx, command)
+	if err != nil {
+		return "", fmt.Errorf("running %q: %w", command, err)
+	}
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -498,7 +508,14 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 		return fail("session_provider_failed", fmt.Sprintf("gc sling: %v", err))
 	}
 
-	storeDir, store, errCode, errMsg := openSlingStore(cfg, cityPath, beadOrFormula, sourceBead, a)
+	// A formula name is not a bead ID (#9561): with --formula no source bead
+	// names the store, so the root's store follows the target agent instead
+	// of a rig whose prefix happens to match the formula name.
+	storeSource := beadOrFormula
+	if isFormula {
+		storeSource = ""
+	}
+	storeDir, store, errCode, errMsg := openSlingStore(cfg, cityPath, storeSource, sourceBead, a)
 	if errCode != "" {
 		return fail(errCode, errMsg)
 	}
@@ -878,6 +895,13 @@ func (cliBranchResolver) DefaultBranch(dir string) string {
 	return defaultBranchFor(dir)
 }
 
+func (cliBranchResolver) BaseRefMissing(dir, ref string) bool {
+	if dir == "" {
+		return false
+	}
+	return git.New(dir).BaseRefMissing(ref)
+}
+
 // cliNotifier implements sling.Notifier using IPC.
 type cliNotifier struct{}
 
@@ -902,9 +926,18 @@ func (r cliBeadRouter) Route(_ context.Context, req sling.RouteRequest) error {
 			if r.deps.Runner == nil {
 				return fmt.Errorf("custom sling_query requires a runner")
 			}
+			if err := sling.CheckSlingQueryBeadID(req.BeadID); err != nil {
+				return err
+			}
 			slingCmd, _ := sling.BuildSlingCommandForAgent("sling_query", agentCfg.EffectiveSlingQuery(), req.BeadID, r.deps.CityPath, r.deps.CityName, agentCfg, r.deps.Cfg.Rigs)
-			_, err := r.deps.Runner(req.WorkDir, slingCmd, req.Env)
-			return err
+			out, err := r.deps.Runner(req.WorkDir, slingCmd, req.Env)
+			if err != nil {
+				if trimmed := strings.TrimSpace(out); trimmed != "" {
+					return fmt.Errorf("%w\n%s", err, trimmed)
+				}
+				return err
+			}
+			return nil
 		}
 	}
 	// The core names the store that holds the bead when it is not the work
@@ -1351,7 +1384,22 @@ func printSourceWorkflowConflict(stderr io.Writer, conflictErr *sourceworkflow.C
 		return
 	}
 	printSourceWorkflowConflictLines(stderr, conflictErr.SourceBeadID, conflictErr.WorkflowIDs,
-		sourceWorkflowCleanupCommand(conflictErr.SourceBeadID, storeRef))
+		sourceWorkflowConflictCleanup(conflictErr, storeRef))
+}
+
+// sourceWorkflowConflictCleanup returns the commands that clear a conflict's
+// blocking roots, joined with "; ". A convoy-tracked root has no
+// gc.source_bead_id, so delete-source cannot see it and it needs `gc workflow
+// delete <root> --force` (the bare delete only previews).
+func sourceWorkflowConflictCleanup(conflictErr *sourceworkflow.ConflictError, storeRef string) string {
+	var cmds []string
+	if conflictErr.HasSourceBeadRoots() {
+		cmds = append(cmds, sourceWorkflowCleanupCommand(conflictErr.SourceBeadID, storeRef))
+	}
+	for _, id := range conflictErr.ConvoyTrackedWorkflowIDs {
+		cmds = append(cmds, shellquote.Join([]string{"gc", "workflow", "delete", id, "--force"}))
+	}
+	return strings.Join(cmds, "; ")
 }
 
 // printSourceWorkflowConflictLines prints what gc sling shows for a source
@@ -1996,10 +2044,12 @@ func deliverSlingNudge(target nudgeTarget, sp runtime.Provider, store, city bead
 		return
 	}
 	// Session observation/handle and the last-nudge-delivered stamp route to the
-	// session coordination-class store (derived from the target's cfg+cityPath); the
-	// queued-nudge enqueue below stays on the passed store (nudges class). Identity
-	// today (cliSessionStore is the identity resolver; a nil target.cfg → identity
-	// too), so byte-identical until a [beads.classes.sessions] relocation lands.
+	// session coordination-class store (derived from the target's cfg+cityPath),
+	// which is identity until a [beads.classes.sessions] relocation lands. The
+	// queued-nudge enqueue below does not use store at all: store is the slung
+	// bead's work store, which may be a rig store, and every reader and closer of
+	// a nudge shadow holds the city store. The zero beads.NudgesStore makes the
+	// enqueue open and own the city nudges-class store itself.
 	sessStore := cliSessionStore(store, target.cfg, target.cityPath)
 	obs, err := workerObserveNudgeTarget(target, sessStore, sp)
 	running := err == nil && obs.Running
@@ -2032,7 +2082,7 @@ func deliverSlingNudge(target nudgeTarget, sp runtime.Provider, store, city bead
 		}
 	}
 
-	if err := enqueueQueuedNudgeWithStore(target.cityPath, cliNudgesStore(store, target.cfg, target.cityPath), newQueuedNudgeWithOptions(target.agent.QualifiedName(), msg, "sling", now, queuedNudgeOptionsFromTarget(target))); err != nil {
+	if err := enqueueQueuedNudgeWithStore(target.cityPath, beads.NudgesStore{}, newQueuedNudgeWithOptions(target.agent.QualifiedName(), msg, "sling", now, queuedNudgeOptionsFromTarget(target))); err != nil {
 		telemetry.RecordNudge(context.Background(), target.agent.QualifiedName(), err)
 		fmt.Fprintf(stderr, "warning: bead routed but nudge failed: %v\n", err) //nolint:errcheck // best-effort
 		return
@@ -2094,6 +2144,11 @@ func dryRunSingle(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, s
 		w("  The wisp root bead (not the formula name) is routed to the agent.")
 		w("")
 	} else {
+		// routeOnly mirrors BeadCheckResult.RouteOnly as the live run applies
+		// it: the target already claims the bead and only its route is stale,
+		// so the sling re-routes without attaching a formula. --force skips
+		// the check and --reassign clears the claim; both attach as usual.
+		routeOnly := false
 		if opts.InlineText {
 			w("Work:")
 			w("  Would create new task bead with title=" + fmt.Sprintf("%q", opts.BeadOrFormula))
@@ -2111,6 +2166,14 @@ func dryRunSingle(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, s
 				w("  Without --force, sling would skip routing (exit 0).")
 				w("")
 			}
+			if check.RouteOnly && !opts.Force && !opts.Reassign {
+				routeOnly = true
+				w("Re-route only:")
+				w("  Bead " + opts.BeadOrFormula + " is assigned to " + a.QualifiedName() + " but routed elsewhere.")
+				w("  Sling would re-stamp the route without attaching a formula onto")
+				w("  the claimed work (--force attaches it; --reassign clears the claim).")
+				w("")
+			}
 		}
 
 		// Inline-text previews skip the molecule pre-check: the bead
@@ -2123,9 +2186,10 @@ func dryRunSingle(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, s
 		// ID a real run would attach to or route.
 		previewBeadID := opts.BeadOrFormula
 		if opts.InlineText {
-			previewBeadID = "<new-bead-id>"
+			previewBeadID = sling.NewBeadPreviewID
 		}
-		if opts.OnFormula != "" {
+		// A route-only bead gets no formula section: the live run attaches none.
+		if !routeOnly && opts.OnFormula != "" {
 			preCheckConclusive := true
 			if preCheck {
 				rc, conclusive := dryRunReportBlockingMolecule(opts, deps, querier, opts.OnFormula, stderr)
@@ -2149,7 +2213,7 @@ func dryRunSingle(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, s
 				w("  Pre-check: " + opts.BeadOrFormula + preCheckClaim(opts, opts.OnFormula))
 			}
 			w("")
-		} else if !opts.NoFormula && a.EffectiveDefaultSlingFormula() != "" {
+		} else if !routeOnly && !opts.NoFormula && a.EffectiveDefaultSlingFormula() != "" {
 			defaultFormula := a.EffectiveDefaultSlingFormula()
 			// Report-only pre-check: unlike explicit --on, an implicit
 			// default formula no longer hard-fails on a pre-existing
@@ -2206,7 +2270,7 @@ func dryRunSingle(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, s
 			// see the design-intent comment on the finalize() call in
 			// slingFormula (internal/sling/sling_core.go, citing #2848 and
 			// TestOnFormulaAttachesAndRoutes) -- so this must not fire there.
-			if dryRunFormulaAttachIsGraphV2(opts, deps, a) {
+			if !routeOnly && dryRunFormulaAttachIsGraphV2(opts, deps, a) {
 				w("  A wisp/workflow root is also cooked and routed to the agent.")
 			}
 		}
@@ -2272,7 +2336,13 @@ func dryRunBatch(opts slingOpts, deps slingDeps, stdout, _ io.Writer,
 	// Cross-rig section — show when container bead prefix doesn't match agent's rig.
 	printCrossRigSection(w, b.ID, a, deps.Cfg)
 
-	// Children list.
+	// Children list. routeOnly holds the open children the target already
+	// claims but that are routed elsewhere: the live batch re-routes them
+	// without attaching a formula (BeadCheckResult.RouteOnly), unless --force.
+	// skipped holds the open children already routed to the target, which the
+	// live batch neither cooks nor routes, unless --force.
+	routeOnly := make(map[string]bool)
+	skipped := make(map[string]bool)
 	w(fmt.Sprintf("  Children (%d total, %d open):", len(children), len(open)))
 	for _, c := range children {
 		clabel := sling.FormatBeadLabel(c.ID, c.Title)
@@ -2280,9 +2350,14 @@ func dryRunBatch(opts slingOpts, deps slingDeps, stdout, _ io.Writer,
 			check := sling.CheckBeadStateWithOptions(querier, c.ID, a, deps, sling.BeadCheckOptions{
 				NoConvoy: opts.NoConvoy,
 			})
-			if check.Idempotent {
+			switch {
+			case check.Idempotent && !opts.Force:
+				skipped[c.ID] = true
 				w("    " + clabel + " (open) → already routed (skip)")
-			} else {
+			case check.RouteOnly && !opts.Force:
+				routeOnly[c.ID] = true
+				w("    " + clabel + " (open) → would re-route only (claimed by target; no wisp)")
+			default:
 				suffix := " → would route"
 				if opts.OnFormula != "" || (!opts.NoFormula && a.EffectiveDefaultSlingFormula() != "") {
 					suffix = " → would route + attach wisp"
@@ -2295,31 +2370,46 @@ func dryRunBatch(opts slingOpts, deps slingDeps, stdout, _ io.Writer,
 	}
 	w("")
 
-	// Attach formula section (per open child).
-	if opts.OnFormula != "" {
-		w("Attach formula (per open child):")
-		w("  Would run:")
-		for _, c := range open {
-			w("    gc formula cook " + opts.OnFormula + " --attach " + c.ID)
+	// Attach formula section (per open child), omitted when no open child
+	// would get a formula: each is skipped or only re-routed.
+	var route, attach []beads.Bead
+	for _, c := range open {
+		if skipped[c.ID] {
+			continue
 		}
-		w("")
-	} else if !opts.NoFormula && a.EffectiveDefaultSlingFormula() != "" {
-		w("Default formula (per open child):")
-		w("  Formula: " + a.EffectiveDefaultSlingFormula())
-		w("  Would run:")
-		for _, c := range open {
-			w("    gc formula cook " + a.EffectiveDefaultSlingFormula() + " --attach " + c.ID)
+		route = append(route, c)
+		if !routeOnly[c.ID] {
+			attach = append(attach, c)
 		}
-		w("")
+	}
+	if len(attach) > 0 {
+		if opts.OnFormula != "" {
+			w("Attach formula (per open child):")
+			w("  Would run:")
+			for _, c := range attach {
+				w("    gc formula cook " + opts.OnFormula + " --attach " + c.ID)
+			}
+			w("")
+		} else if !opts.NoFormula && a.EffectiveDefaultSlingFormula() != "" {
+			w("Default formula (per open child):")
+			w("  Formula: " + a.EffectiveDefaultSlingFormula())
+			w("  Would run:")
+			for _, c := range attach {
+				w("    gc formula cook " + a.EffectiveDefaultSlingFormula() + " --attach " + c.ID)
+			}
+			w("")
+		}
 	}
 
-	// Route commands.
-	w("Route commands (not executed):")
-	for _, c := range open {
-		routeCmd, _ := sling.BuildSlingCommandForAgent("sling_query", a.EffectiveSlingQuery(), c.ID, deps.CityPath, deps.CityName, a, deps.Cfg.Rigs)
-		w("  " + routeCmd)
+	// Route commands, omitted when every open child is skipped.
+	if len(route) > 0 {
+		w("Route commands (not executed):")
+		for _, c := range route {
+			routeCmd, _ := sling.BuildSlingCommandForAgent("sling_query", a.EffectiveSlingQuery(), c.ID, deps.CityPath, deps.CityName, a, deps.Cfg.Rigs)
+			w("  " + routeCmd)
+		}
+		w("")
 	}
-	w("")
 
 	// Nudge section.
 	if opts.Nudge {

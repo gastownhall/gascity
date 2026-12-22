@@ -12,6 +12,7 @@ import (
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/overlay"
 	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
@@ -1837,6 +1838,22 @@ func TestInstallOverlayManagedProviders(t *testing.T) {
 			t.Errorf("gemini prompt hooks missing bounded command %q:\n%s", want, geminiHooks)
 		}
 	}
+	// Gemini delivers SessionStart output to the model and the startup prompt is
+	// already delivered at launch, so SessionStart (and only SessionStart) must
+	// carry the managed-hook markers that let `gc prime --hook` drop the repeat.
+	// PreCompress output is dropped by Gemini and must not be routed as SessionStart.
+	for _, want := range []string{"GC_MANAGED_SESSION_HOOK=1", "GC_HOOK_EVENT_NAME=SessionStart", "--hook-format gemini"} {
+		if !strings.Contains(strings.Join(overlayHookCommands(t, fs.Files["/work/.gemini/settings.json"], "SessionStart"), "\n"), want) {
+			t.Errorf("gemini SessionStart command missing %q:\n%s", want, geminiHooks)
+		}
+	}
+	for _, event := range []string{"PreCompress", "BeforeAgent"} {
+		for _, command := range overlayHookCommands(t, fs.Files["/work/.gemini/settings.json"], event) {
+			if strings.Contains(command, "GC_MANAGED_SESSION_HOOK") || strings.Contains(command, "GC_HOOK_EVENT_NAME") {
+				t.Errorf("gemini %s command must not carry managed-hook markers: %q", event, command)
+			}
+		}
+	}
 	for path, wants := range map[string][]string{
 		"/work/.github/hooks/gascity.json": {
 			`\"${GC_BIN:-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject`,
@@ -1903,7 +1920,8 @@ func TestInstallOverlayManagedProviders(t *testing.T) {
 	}
 	opencodeHooks := string(fs.Files["/work/.opencode/plugins/gascity.js"])
 	for _, want := range []string{
-		"const GC_OPENCODE_HOOK_VERSION = 8",
+		"const GC_OPENCODE_HOOK_VERSION = 9",
+		"if (!managedSessionIdentityPresent())",
 		"pending.child.stdin?.end();",
 		"appendVolatileSystem",
 		"const turns = new Map()",
@@ -1936,7 +1954,8 @@ func TestInstallOverlayManagedProviders(t *testing.T) {
 	mimocodeHooks := string(fs.Files["/work/.mimocode/plugin/gascity.js"])
 	for _, want := range []string{
 		"Gas City hooks for MiMo Code.",
-		"const GC_MIMOCODE_HOOK_VERSION = 4",
+		"const GC_MIMOCODE_HOOK_VERSION = 5",
+		"if (!managedSessionIdentityPresent())",
 		"pending.child.stdin?.end();",
 		"appendVolatileSystem",
 		"const turns = new Map()",
@@ -2038,8 +2057,177 @@ func TestInstallOverlayManagedProviders(t *testing.T) {
 			t.Errorf("Kiro agent config uses undocumented hook trigger %q", trigger)
 		}
 	}
+	// agentSpawn is Kiro's SessionStart analog and its output reaches the model.
+	// `< /dev/null` is load-bearing: a stdin hook_event_name overrides the env
+	// event, and /dev/null is a char device readPrimeHookStdin skips.
+	for _, hook := range kiroAgent.Hooks["agentSpawn"] {
+		for _, want := range []string{"GC_MANAGED_SESSION_HOOK=1", "GC_HOOK_EVENT_NAME=SessionStart"} {
+			if !strings.Contains(hook.Command, want) {
+				t.Errorf("Kiro agentSpawn command missing %q: %q", want, hook.Command)
+			}
+		}
+		if !strings.HasSuffix(hook.Command, "prime --hook < /dev/null") {
+			t.Errorf("Kiro agentSpawn command must end with `prime --hook < /dev/null`: %q", hook.Command)
+		}
+	}
+	for _, hook := range kiroAgent.Hooks["userPromptSubmit"] {
+		if strings.Contains(hook.Command, "GC_MANAGED_SESSION_HOOK") || strings.Contains(hook.Command, "GC_HOOK_EVENT_NAME") {
+			t.Errorf("Kiro userPromptSubmit command must not carry managed-hook markers (callback-lane fence): %q", hook.Command)
+		}
+	}
 	if strings.Contains(string(fs.Files["/work/.kiro/agents/gascity.json"]), "gc handoff") {
 		t.Error("Kiro agent config should not install unsupported compaction handoff hooks")
+	}
+}
+
+// overlayHookCommands returns every command registered under event in a
+// Gemini-style settings document ({"hooks": {event: [{"hooks": [{"command"}]}]}}).
+func overlayHookCommands(t *testing.T, doc []byte, event string) []string {
+	t.Helper()
+	var parsed struct {
+		Hooks map[string][]struct {
+			Hooks []struct {
+				Command string `json:"command"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(doc, &parsed); err != nil {
+		t.Fatalf("unmarshal settings: %v\n%s", err, doc)
+	}
+	var commands []string
+	for _, entry := range parsed.Hooks[event] {
+		for _, hook := range entry.Hooks {
+			commands = append(commands, hook.Command)
+		}
+	}
+	return commands
+}
+
+// TestGeminiSessionStartMarkerConvergesOnExistingSettings pins that a workspace
+// whose .gemini/settings.json predates the managed-hook markers converges to
+// exactly one marker-carrying SessionStart entry: the matcher-keyed merge
+// replaces the entry in place instead of appending a second prime hook.
+func TestGeminiSessionStartMarkerConvergesOnExistingSettings(t *testing.T) {
+	fs := fsys.NewFake()
+	if err := Install(fs, "/city", "/work", []string{"gemini"}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	embedded := fs.Files["/work/.gemini/settings.json"]
+	const markers = "GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart "
+	preFix := bytes.Replace(embedded, []byte(markers), nil, 1)
+	if bytes.Equal(preFix, embedded) {
+		t.Fatalf("embedded gemini settings carry no %q prefix to strip:\n%s", markers, embedded)
+	}
+
+	merged, err := overlay.MergeSettingsJSON(preFix, embedded)
+	if err != nil {
+		t.Fatalf("MergeSettingsJSON: %v", err)
+	}
+	start := overlayHookCommands(t, merged, "SessionStart")
+	if len(start) != 1 {
+		t.Fatalf("SessionStart commands after merge = %d, want exactly 1: %q", len(start), start)
+	}
+	for _, want := range []string{"GC_MANAGED_SESSION_HOOK=1", "GC_HOOK_EVENT_NAME=SessionStart"} {
+		if !strings.Contains(start[0], want) {
+			t.Errorf("merged SessionStart command missing %q: %q", want, start[0])
+		}
+	}
+	for _, event := range []string{"PreCompress", "BeforeAgent"} {
+		if got, want := len(overlayHookCommands(t, merged, event)), len(overlayHookCommands(t, preFix, event)); got != want {
+			t.Errorf("%s command count after merge = %d, want %d (unchanged)", event, got, want)
+		}
+	}
+}
+
+// TestInstallGeminiUpgradesExistingSessionStartMarkers pins that Install, not
+// only the merge function, converges an existing .gemini/settings.json that
+// predates the managed-hook markers to exactly one marker-carrying
+// SessionStart command, leaving the other events untouched.
+func TestInstallGeminiUpgradesExistingSessionStartMarkers(t *testing.T) {
+	fs := fsys.NewFake()
+	if err := Install(fs, "/city", "/work", []string{"gemini"}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	const settingsPath = "/work/.gemini/settings.json"
+	embedded := fs.Files[settingsPath]
+	const markers = "GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart "
+	preFix := bytes.Replace(embedded, []byte(markers), nil, 1)
+	if bytes.Equal(preFix, embedded) {
+		t.Fatalf("installed gemini settings carry no %q prefix to strip:\n%s", markers, embedded)
+	}
+	fs.Files[settingsPath] = preFix
+
+	if err := Install(fs, "/city", "/work", []string{"gemini"}); err != nil {
+		t.Fatalf("second Install: %v", err)
+	}
+	upgraded := fs.Files[settingsPath]
+	start := overlayHookCommands(t, upgraded, "SessionStart")
+	if len(start) != 1 {
+		t.Fatalf("SessionStart commands after Install = %d, want exactly 1: %q", len(start), start)
+	}
+	for _, want := range []string{"GC_MANAGED_SESSION_HOOK=1", "GC_HOOK_EVENT_NAME=SessionStart"} {
+		if !strings.Contains(start[0], want) {
+			t.Errorf("upgraded SessionStart command missing %q: %q", want, start[0])
+		}
+	}
+	for _, event := range []string{"PreCompress", "BeforeAgent"} {
+		commands := overlayHookCommands(t, upgraded, event)
+		if got, want := len(commands), len(overlayHookCommands(t, preFix, event)); got != want {
+			t.Errorf("%s command count after Install = %d, want %d (unchanged)", event, got, want)
+		}
+		for _, command := range commands {
+			if strings.Contains(command, "GC_MANAGED_SESSION_HOOK") || strings.Contains(command, "GC_HOOK_EVENT_NAME") {
+				t.Errorf("gemini %s command must not carry managed-hook markers: %q", event, command)
+			}
+		}
+	}
+}
+
+// TestCopilotAndCursorSessionStartHooksOmitManagedMarkers pins that the two
+// providers whose SessionStart output is not delivered as model context stay
+// marker-free (ga-m4xy49). Copilot CLI ignores sessionStart output, so routing
+// it as SessionStart would archive durable handoff mail the agent never sees.
+// Cursor needs JSON output, overrides the event through stdin
+// ("sessionStart", which never equals "SessionStart"), and captures
+// session_key from stdin, so an env marker would do nothing there either.
+func TestCopilotAndCursorSessionStartHooksOmitManagedMarkers(t *testing.T) {
+	for _, tc := range []struct{ provider, path string }{
+		{"copilot", "/work/.github/hooks/gascity.json"},
+		{"cursor", "/work/.cursor/hooks.json"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			fs := fsys.NewFake()
+			if err := Install(fs, "/city", "/work", []string{tc.provider}); err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			var doc struct {
+				Hooks map[string][]struct {
+					Command    string `json:"command"`
+					Bash       string `json:"bash"`
+					PowerShell string `json:"powershell"`
+				} `json:"hooks"`
+			}
+			if err := json.Unmarshal(fs.Files[tc.path], &doc); err != nil {
+				t.Fatalf("unmarshal %s: %v", tc.path, err)
+			}
+			var sessionStart int
+			for event, entries := range doc.Hooks {
+				if !strings.EqualFold(event, "sessionStart") {
+					continue
+				}
+				for _, entry := range entries {
+					sessionStart++
+					for _, cmd := range []string{entry.Command, entry.Bash, entry.PowerShell} {
+						if strings.Contains(cmd, "GC_MANAGED_SESSION_HOOK") || strings.Contains(cmd, "GC_HOOK_EVENT_NAME") {
+							t.Errorf("%s sessionStart command must not carry managed-hook markers: %q", tc.provider, cmd)
+						}
+					}
+				}
+			}
+			if sessionStart == 0 {
+				t.Fatalf("%s overlay has no sessionStart hook to guard:\n%s", tc.provider, fs.Files[tc.path])
+			}
+		})
 	}
 }
 
@@ -2255,7 +2443,9 @@ export default {
 		t.Fatal("legacy OMP object-export hook was preserved; expected managed upgrade")
 	}
 	for _, want := range []string{
-		"const GC_OMP_HOOK_VERSION = 2",
+		"const GC_OMP_HOOK_VERSION = 3",
+		"pendingPrimeContext",
+		`hookEnv(ctx, "SessionStart")`,
 		`export default function gascityOmpExtension(pi: ExtensionAPI)`,
 		`pi.on("session_start"`,
 		`pi.on("session_compact"`,
@@ -2277,7 +2467,7 @@ export default {
 
 func TestOMPHookNeedsUpgradeComparesParsedVersion(t *testing.T) {
 	current := []byte(`// Gas City hooks for Oh My Pi (OMP).
-const GC_OMP_HOOK_VERSION = 2;
+const GC_OMP_HOOK_VERSION = 3;
 function logRunFailure(args: string[], cwd: string | undefined, err: unknown) {}
 function providerSessionEnv(ctx: { sessionManager?: { getSessionId?: () => string } }): Record<string, string> {}
 export default function gascityOmpExtension(pi: ExtensionAPI) {
@@ -2287,11 +2477,17 @@ export default function gascityOmpExtension(pi: ExtensionAPI) {
 }
 GC_PROVIDER_SESSION_ID;
 GC_PROVIDER_SESSION_ID_REQUIRED;
+GC_MANAGED_SESSION_HOOK;
+GC_HOOK_EVENT_NAME;
+pendingPrimeContext = run();
 stdio: ["ignore", "pipe", "inherit"];
 `)
-	stale := bytes.Replace(current, []byte("GC_OMP_HOOK_VERSION = 2"), []byte("GC_OMP_HOOK_VERSION = 1"), 1)
-	future := bytes.Replace(current, []byte("GC_OMP_HOOK_VERSION = 2"), []byte("GC_OMP_HOOK_VERSION = 3"), 1)
+	stale := bytes.Replace(current, []byte("GC_OMP_HOOK_VERSION = 3"), []byte("GC_OMP_HOOK_VERSION = 2"), 1)
+	future := bytes.Replace(current, []byte("GC_OMP_HOOK_VERSION = 3"), []byte("GC_OMP_HOOK_VERSION = 4"), 1)
 	missingRequiredProvider := bytes.Replace(current, []byte("GC_PROVIDER_SESSION_ID_REQUIRED;\n"), nil, 1)
+	missingManagedHookMarkers := bytes.Replace(current, []byte("GC_MANAGED_SESSION_HOOK;\n"), nil, 1)
+	missingHookEventName := bytes.Replace(current, []byte("GC_HOOK_EVENT_NAME;\n"), nil, 1)
+	missingPendingPrimeContext := bytes.Replace(current, []byte("pendingPrimeContext = "), nil, 1)
 
 	if !ompHookNeedsUpgrade(stale) {
 		t.Fatal("stale OMP hook version did not request upgrade")
@@ -2304,6 +2500,15 @@ stdio: ["ignore", "pipe", "inherit"];
 	}
 	if !ompHookNeedsUpgrade(missingRequiredProvider) {
 		t.Fatal("OMP hook without required provider session marker did not request upgrade")
+	}
+	if !ompHookNeedsUpgrade(missingManagedHookMarkers) {
+		t.Fatal("OMP hook without GC_MANAGED_SESSION_HOOK did not request upgrade")
+	}
+	if !ompHookNeedsUpgrade(missingHookEventName) {
+		t.Fatal("OMP hook without GC_HOOK_EVENT_NAME did not request upgrade")
+	}
+	if !ompHookNeedsUpgrade(missingPendingPrimeContext) {
+		t.Fatal("OMP hook that discards the SessionStart prime output did not request upgrade")
 	}
 }
 
@@ -2348,7 +2553,8 @@ export default async function gascityPlugin() {
 		t.Fatal("stale OpenCode managed plugin was preserved; expected managed upgrade")
 	}
 	for _, want := range []string{
-		"const GC_OPENCODE_HOOK_VERSION = 8",
+		"const GC_OPENCODE_HOOK_VERSION = 9",
+		"if (!managedSessionIdentityPresent())",
 		"pending.child.stdin?.end();",
 		"appendVolatileSystem",
 		"const turns = new Map()",
@@ -2372,9 +2578,60 @@ export default async function gascityPlugin() {
 	}
 }
 
+// The unmanaged-session guard shipped as OpenCode plugin 9 and MiMo Code
+// plugin 5. An installed copy without it is replaced by the bundled plugin,
+// and the replaced file is kept as .bak, both when the copy is at the version
+// before the guard and when it is at the current version with the guard call
+// removed. The versions are literal: a plugin installed at the old number
+// must not stay current even when its body already matches, as in builds that
+// carried the guard at the old number.
+func TestInstallUpgradesPluginsFromBeforeTheManagedSessionGuard(t *testing.T) {
+	const guard = "  if (!managedSessionIdentityPresent()) {\n    return {};\n  }\n"
+	for _, tc := range []struct {
+		provider string
+		dst      string
+		current  string
+		previous string
+	}{
+		{"opencode", "/work/.opencode/plugins/gascity.js", "const GC_OPENCODE_HOOK_VERSION = 9;", "const GC_OPENCODE_HOOK_VERSION = 8;"},
+		{"mimocode", "/work/.mimocode/plugin/gascity.js", "const GC_MIMOCODE_HOOK_VERSION = 5;", "const GC_MIMOCODE_HOOK_VERSION = 4;"},
+	} {
+		for _, installed := range []struct {
+			name     string
+			old, new string
+		}{
+			{"previous version", tc.current, tc.previous},
+			{"current version without the guard call", guard, ""},
+		} {
+			t.Run(tc.provider+"/"+installed.name, func(t *testing.T) {
+				fs := fsys.NewFake()
+				if err := Install(fs, "/city", "/work", []string{tc.provider}); err != nil {
+					t.Fatalf("Install: %v", err)
+				}
+				bundled := fs.Files[tc.dst]
+				if !bytes.Contains(bundled, []byte(tc.current)) || bytes.Count(bundled, []byte(guard)) != 1 {
+					t.Fatalf("bundled %s plugin does not declare %q with one guard", tc.provider, tc.current)
+				}
+				stale := bytes.Replace(bundled, []byte(installed.old), []byte(installed.new), 1)
+				fs.Files[tc.dst] = stale
+
+				if err := Install(fs, "/city", "/work", []string{tc.provider}); err != nil {
+					t.Fatalf("reinstall: %v", err)
+				}
+				if !bytes.Equal(fs.Files[tc.dst], bundled) {
+					t.Errorf("installed plugin (%s) was not replaced by the bundled one", installed.name)
+				}
+				if !bytes.Equal(fs.Files[tc.dst+".bak"], stale) {
+					t.Errorf("replaced plugin (%s) was not kept as .bak", installed.name)
+				}
+			})
+		}
+	}
+}
+
 func TestOpenCodeHookNeedsUpgradeComparesParsedVersion(t *testing.T) {
 	current := []byte(`// Gas City hooks for OpenCode.
-const GC_OPENCODE_HOOK_VERSION = 8;
+const GC_OPENCODE_HOOK_VERSION = 9;
 const GC_BIN = process.env.GC_BIN || "gc";
 const PATH_PREFIX =
   "/opt/homebrew/bin:/usr/local/bin:${process.env.HOME}/go/bin:${process.env.HOME}/.local/bin:";
@@ -2382,6 +2639,7 @@ function logRunFailure(args, directory, err) {}
 function logRunStderr(stderr) {}
 async function runWithWarning(directory, ...args) {}
 function providerSessionEnv(sessionID) {}
+function managedSessionIdentityPresent() {}
 "experimental.session.compacting";
 logRunStderr(stderr);
 runWithWarning(directory, "handoff", "--auto", "context cycle");
@@ -2392,14 +2650,16 @@ pending.child.stdin?.end();
 function appendVolatileSystem(system, volatile) {}
 const turns = new Map();
 if (state.userMessageIDs.has(messageID)) {}
+if (!managedSessionIdentityPresent()) {}
 `)
-	stale := bytes.Replace(current, []byte("GC_OPENCODE_HOOK_VERSION = 8"), []byte("GC_OPENCODE_HOOK_VERSION = 7"), 1)
-	future := bytes.Replace(current, []byte("GC_OPENCODE_HOOK_VERSION = 8"), []byte("GC_OPENCODE_HOOK_VERSION = 9"), 1)
+	stale := bytes.Replace(current, []byte("GC_OPENCODE_HOOK_VERSION = 9"), []byte("GC_OPENCODE_HOOK_VERSION = 8"), 1)
+	future := bytes.Replace(current, []byte("GC_OPENCODE_HOOK_VERSION = 9"), []byte("GC_OPENCODE_HOOK_VERSION = 10"), 1)
 	missingStderrLog := bytes.Replace(current, []byte("logRunStderr(stderr);\n"), nil, 1)
 	openStdin := bytes.Replace(current, []byte("pending.child.stdin?.end();\n"), nil, 1)
 	volatileInHeader := bytes.Replace(current, []byte("function appendVolatileSystem(system, volatile) {}\n"), nil, 1)
 	sharedTurnState := bytes.Replace(current, []byte("const turns = new Map();\n"), []byte("let drainedTurnID = null;\n"), 1)
 	idOrderTurnGate := bytes.Replace(current, []byte("if (state.userMessageIDs.has(messageID)) {}\n"), []byte("if (messageID <= state.currentTurnID) {}\n"), 1)
+	unguarded := bytes.Replace(current, []byte("if (!managedSessionIdentityPresent()) {}\n"), nil, 1)
 
 	if !opencodeHookNeedsUpgrade(stale) {
 		t.Fatal("stale OpenCode hook version did not request upgrade")
@@ -2425,6 +2685,9 @@ if (state.userMessageIDs.has(messageID)) {}
 	if !opencodeHookNeedsUpgrade(idOrderTurnGate) {
 		t.Fatal("OpenCode hook that opens turns by message-id order did not request upgrade")
 	}
+	if !opencodeHookNeedsUpgrade(unguarded) {
+		t.Fatal("OpenCode hook without the unmanaged-session guard did not request upgrade")
+	}
 }
 
 func TestInstallOpenCodeHookPreservesUserAuthoredPlugin(t *testing.T) {
@@ -2447,26 +2710,31 @@ func TestInstallOpenCodeHookPreservesUserAuthoredPlugin(t *testing.T) {
 
 func TestMimoCodeHookNeedsUpgradeComparesParsedVersion(t *testing.T) {
 	current := []byte(`// Gas City hooks for MiMo Code.
-const GC_MIMOCODE_HOOK_VERSION = 4;
+const GC_MIMOCODE_HOOK_VERSION = 5;
 const GC_BIN = process.env.GC_BIN || "gc";
+function managedSessionIdentityPresent() {}
 pending.child.stdin?.end();
 function appendVolatileSystem(system, volatile) {}
 const turns = new Map();
 if (state.userMessageIDs.has(messageID)) {}
+if (!managedSessionIdentityPresent()) {}
 `)
 	versionless := []byte(`// Gas City hooks for MiMo Code.
 const GC_BIN = process.env.GC_BIN || "gc";
+function managedSessionIdentityPresent() {}
 pending.child.stdin?.end();
 function appendVolatileSystem(system, volatile) {}
 const turns = new Map();
 if (state.userMessageIDs.has(messageID)) {}
+if (!managedSessionIdentityPresent()) {}
 `)
-	stale := bytes.Replace(current, []byte("GC_MIMOCODE_HOOK_VERSION = 4"), []byte("GC_MIMOCODE_HOOK_VERSION = 3"), 1)
-	future := bytes.Replace(current, []byte("GC_MIMOCODE_HOOK_VERSION = 4"), []byte("GC_MIMOCODE_HOOK_VERSION = 5"), 1)
+	stale := bytes.Replace(current, []byte("GC_MIMOCODE_HOOK_VERSION = 5"), []byte("GC_MIMOCODE_HOOK_VERSION = 4"), 1)
+	future := bytes.Replace(current, []byte("GC_MIMOCODE_HOOK_VERSION = 5"), []byte("GC_MIMOCODE_HOOK_VERSION = 6"), 1)
 	openStdin := bytes.Replace(current, []byte("pending.child.stdin?.end();\n"), nil, 1)
 	volatileInHeader := bytes.Replace(current, []byte("function appendVolatileSystem(system, volatile) {}\n"), nil, 1)
 	sharedTurnState := bytes.Replace(current, []byte("const turns = new Map();\n"), []byte("let drainedTurnID = null;\n"), 1)
 	idOrderTurnGate := bytes.Replace(current, []byte("if (state.userMessageIDs.has(messageID)) {}\n"), []byte("if (messageID <= state.currentTurnID) {}\n"), 1)
+	unguarded := bytes.Replace(current, []byte("if (!managedSessionIdentityPresent()) {}\n"), nil, 1)
 
 	if !mimocodeHookNeedsUpgrade(versionless) {
 		t.Fatal("versionless managed MiMo Code hook did not request upgrade")
@@ -2492,6 +2760,9 @@ if (state.userMessageIDs.has(messageID)) {}
 	if !mimocodeHookNeedsUpgrade(idOrderTurnGate) {
 		t.Fatal("MiMo Code hook that opens turns by message-id order did not request upgrade")
 	}
+	if !mimocodeHookNeedsUpgrade(unguarded) {
+		t.Fatal("MiMo Code hook without the unmanaged-session guard did not request upgrade")
+	}
 }
 
 func TestInstallMimoCodeHookUpgradesStaleManagedPlugin(t *testing.T) {
@@ -2511,7 +2782,7 @@ export default async function gascityPlugin() {
 	if data == string(legacy) {
 		t.Fatal("stale MiMo Code managed plugin was preserved; expected managed upgrade")
 	}
-	if !strings.Contains(data, "const GC_MIMOCODE_HOOK_VERSION = 4") {
+	if !strings.Contains(data, "const GC_MIMOCODE_HOOK_VERSION = 5") {
 		t.Errorf("upgraded MiMo Code plugin missing version marker:\n%s", data)
 	}
 	backup := string(fs.Files["/work/.mimocode/plugin/gascity.js.bak"])
@@ -2827,5 +3098,247 @@ func TestInstalledWorkDirPathsMatchesInstall(t *testing.T) {
 	}
 	if got := InstalledWorkDirPaths([]string{"my-codex"}, resolver); !got[".codex/hooks.json"] {
 		t.Errorf("InstalledWorkDirPaths(my-codex -> codex) = %v, want .codex/hooks.json", got)
+	}
+}
+
+func TestInstallClaudeExplainsGeneratedRuntimeSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		hasOverride bool
+	}{
+		{name: "without override", hasOverride: false},
+		{name: "with override", hasOverride: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := fsys.NewFake()
+			const (
+				cityDir     = "/city"
+				workDir     = "/work"
+				runtimePath = "/city/.gc/settings.json"
+				readmePath  = "/city/.gc/settings.json.README"
+			)
+			if tc.hasOverride {
+				fs.Files["/city/.claude/settings.json"] = []byte(`{"override_key": true}`)
+			}
+
+			if err := Install(fs, cityDir, workDir, []string{"claude"}); err != nil {
+				t.Fatalf("first Install: %v", err)
+			}
+
+			readme, ok := fs.Files[readmePath]
+			if !ok {
+				t.Fatalf("expected README at %s", readmePath)
+			}
+			readmeStr := string(readme)
+			if !strings.Contains(readmeStr, "Generated by Gas City") {
+				t.Errorf("README missing generated notice: %s", readmeStr)
+			}
+			if !strings.Contains(readmeStr, ".claude/settings.json") {
+				t.Errorf("README missing reference to .claude/settings.json: %s", readmeStr)
+			}
+			if !strings.Contains(readmeStr, "fallback") {
+				t.Errorf("README missing reference to fallback: %s", readmeStr)
+			}
+
+			var data map[string]any
+			if err := json.Unmarshal(fs.Files[runtimePath], &data); err != nil {
+				t.Fatalf("unmarshal runtime settings: %v", err)
+			}
+			data["simulated_custom_key"] = true
+			modified, err := json.Marshal(data)
+			if err != nil {
+				t.Fatalf("marshal modified settings: %v", err)
+			}
+			fs.Files[runtimePath] = modified
+
+			if err := Install(fs, cityDir, workDir, []string{"claude"}); err != nil {
+				t.Fatalf("second Install: %v", err)
+			}
+
+			runtimeData := string(fs.Files[runtimePath])
+			if tc.hasOverride {
+				if strings.Contains(runtimeData, "simulated_custom_key") {
+					t.Errorf("runtime key should disappear when override is present: %s", runtimeData)
+				}
+				if !strings.Contains(runtimeData, "override_key") {
+					t.Errorf("override key should still be present: %s", runtimeData)
+				}
+			} else if !strings.Contains(runtimeData, "simulated_custom_key") {
+				t.Errorf("runtime key should remain without override: %s", runtimeData)
+			}
+
+			fs.Calls = nil
+			if err := Install(fs, cityDir, workDir, []string{"claude"}); err != nil {
+				t.Fatalf("third Install: %v", err)
+			}
+			for _, call := range fs.Calls {
+				if (call.Method == "WriteFile" || call.Method == "Rename") && strings.HasPrefix(call.Path, runtimePath) {
+					t.Fatalf("idempotent Install rewrote %s: %+v", call.Path, call)
+				}
+			}
+		})
+	}
+}
+
+// A failed notice write must leave the runtime customization intact.
+type claudeNoticeFailureFS struct{ *fsys.Fake }
+
+func (f *claudeNoticeFailureFS) Rename(oldpath, newpath string) error {
+	if strings.HasSuffix(newpath, "settings.json.README") {
+		return errors.New("notice write failed")
+	}
+	return f.Fake.Rename(oldpath, newpath)
+}
+
+func TestInstallClaudeNoticeFailurePreservesRuntimeSettings(t *testing.T) {
+	fs := &claudeNoticeFailureFS{Fake: fsys.NewFake()}
+	const runtimePath = "/city/.gc/settings.json"
+	const original = `{"custom_runtime": true}`
+	fs.Files[runtimePath] = []byte(original)
+	fs.Files["/city/.claude/settings.json"] = []byte(`{"override": true}`)
+	if err := Install(fs, "/city", "/work", []string{"claude"}); err == nil || !strings.Contains(err.Error(), "notice write failed") {
+		t.Fatalf("Install error = %v, want notice write failure", err)
+	}
+	if got := string(fs.Files[runtimePath]); got != original {
+		t.Fatalf("failed notice replaced runtime settings: %s", got)
+	}
+}
+
+// freshCodexCommands installs codex hooks into an empty work dir and returns
+// the current-shape managed commands for event, in document order.
+func freshCodexCommands(t *testing.T, event string) []string {
+	t.Helper()
+	fs := fsys.NewFake()
+	if err := Install(fs, "/city", "/fresh", []string{"codex"}); err != nil {
+		t.Fatalf("Install fresh: %v", err)
+	}
+	var out []string
+	for _, entry := range claudeHookEntries(t, fs.Files["/fresh/.codex/hooks.json"], event) {
+		for _, h := range entry.Hooks {
+			out = append(out, h.Command)
+		}
+	}
+	if len(out) == 0 {
+		t.Fatalf("fresh install has no %s commands", event)
+	}
+	return out
+}
+
+// codexGroupJSON renders one matcher group holding commands.
+func codexGroupJSON(t *testing.T, matcher string, commands ...string) map[string]any {
+	t.Helper()
+	hooksList := make([]any, 0, len(commands))
+	for _, c := range commands {
+		hooksList = append(hooksList, map[string]any{"type": "command", "command": c})
+	}
+	return map[string]any{"matcher": matcher, "hooks": hooksList}
+}
+
+// installCodexDoc writes a codex hooks document with the given event groups,
+// runs Install over it (the tick), and returns the resulting bytes.
+func installCodexDoc(t *testing.T, events map[string][]any) []byte {
+	t.Helper()
+	data, err := json.Marshal(map[string]any{"hooks": events})
+	if err != nil {
+		t.Fatalf("marshal doc: %v", err)
+	}
+	fs := fsys.NewFake()
+	fs.Files["/work/.codex/hooks.json"] = data
+	if err := Install(fs, "/city", "/work", []string{"codex"}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	return fs.Files["/work/.codex/hooks.json"]
+}
+
+// codexCommandsByAction groups every command under event by its managed
+// action key ("" for a user command).
+func codexCommandsByAction(t *testing.T, data []byte, event string) map[string][]string {
+	t.Helper()
+	out := map[string][]string{}
+	for _, entry := range claudeHookEntries(t, data, event) {
+		for _, h := range entry.Hooks {
+			key, _ := codexManagedActionKey(event, h.Command)
+			out[key] = append(out[key], h.Command)
+		}
+	}
+	return out
+}
+
+const legacyCodexPrefix = `export PATH="$HOME/go/bin:$HOME/.local/bin:$PATH" && `
+
+func TestInstallCodexKeepsDistinctPromptActionsInSeparateGroups(t *testing.T) {
+	for _, shape := range []string{"current", "legacy"} {
+		t.Run(shape, func(t *testing.T) {
+			nudge := `gc --city '/city' hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject --hook-format codex`
+			mail := `gc --city '/city' hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject --hook-format codex`
+			if shape == "current" {
+				fresh := freshCodexCommands(t, "UserPromptSubmit")
+				nudge, mail = fresh[0], fresh[1]
+			} else {
+				nudge, mail = legacyCodexPrefix+nudge, legacyCodexPrefix+mail
+			}
+			got := installCodexDoc(t, map[string][]any{
+				"UserPromptSubmit": {codexGroupJSON(t, "", nudge), codexGroupJSON(t, "", mail)},
+			})
+			byAction := codexCommandsByAction(t, got, "UserPromptSubmit")
+			if len(byAction["nudge drain --inject"]) != 1 || len(byAction["mail check --inject"]) != 1 {
+				t.Fatalf("want one nudge and one mail command, got %v:\n%s", byAction, got)
+			}
+		})
+	}
+}
+
+func TestInstallCodexCollapseKeepsUserCommandInLosingGroup(t *testing.T) {
+	current := freshCodexCommands(t, "SessionStart")[0]
+	legacy := legacyCodexPrefix + `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc --city '/city' prime --hook --hook-format codex`
+	legacyGroup := codexGroupJSON(t, "startup", legacy, "echo hi")
+	currentGroup := codexGroupJSON(t, "startup", current)
+	for _, tc := range []struct {
+		name   string
+		groups []any
+	}{
+		{"legacy first", []any{legacyGroup, currentGroup}},
+		{"current first", []any{currentGroup, legacyGroup}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := installCodexDoc(t, map[string][]any{"SessionStart": tc.groups})
+			byAction := codexCommandsByAction(t, got, "SessionStart")
+			if cmds := byAction["session-start"]; len(cmds) != 1 || cmds[0] != current {
+				t.Fatalf("managed SessionStart commands = %q, want exactly [%q]:\n%s", cmds, current, got)
+			}
+			if user := byAction[""]; len(user) != 1 || user[0] != "echo hi" {
+				t.Fatalf("user SessionStart commands = %q, want [echo hi]:\n%s", user, got)
+			}
+		})
+	}
+}
+
+func TestInstallCodexCollapsesLegacyAndCurrentPromptGroups(t *testing.T) {
+	fresh := freshCodexCommands(t, "UserPromptSubmit")
+	currentGroup := codexGroupJSON(t, "", fresh...)
+	legacyGroup := codexGroupJSON(t, "",
+		legacyCodexPrefix+`gc --city '/city' hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject --hook-format codex`,
+		legacyCodexPrefix+`gc --city '/city' hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject --hook-format codex`,
+	)
+	for _, tc := range []struct {
+		name   string
+		groups []any
+	}{
+		{"legacy first", []any{legacyGroup, currentGroup}},
+		{"current first", []any{currentGroup, legacyGroup}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := installCodexDoc(t, map[string][]any{"UserPromptSubmit": tc.groups})
+			byAction := codexCommandsByAction(t, got, "UserPromptSubmit")
+			for _, key := range []string{"nudge drain --inject", "mail check --inject"} {
+				cmds := byAction[key]
+				if len(cmds) != 1 || !strings.HasPrefix(cmds[0], canonicalGCPathPrefixAppend) || !strings.Contains(cmds[0], managedGCBinInvocation) {
+					t.Fatalf("%s commands = %q, want exactly one in the current shape:\n%s", key, cmds, got)
+				}
+			}
+			if len(byAction) != 2 {
+				t.Fatalf("unexpected UserPromptSubmit commands %v:\n%s", byAction, got)
+			}
+		})
 	}
 }
