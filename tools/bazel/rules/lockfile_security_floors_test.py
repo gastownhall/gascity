@@ -33,6 +33,8 @@ FLOORS: dict[str, tuple[str, str]] = {
     "tar": ("8.0.2", "GHSA-7c32-79xj-j3jp (8.0.2) and 19 more, fixed in 8.0.0 or 7.5.24"),
     "ws": ("8.23.0", "GHSA-37g9-w4hg-h9qr"),
     "react-router": ("7.18.5", "GHSA-2rq8-3rm6-2w8f, GHSA-qhgm-jj2j-75wj"),
+    # The 7.x fix; vite 8 is fixed in 8.1.7, 8.2.5 and 8.3.7.
+    "vite": ("7.3.8", "GHSA-p4f5-76q4-ffq7"),
 }
 
 # Every committed lockfile of an npm tree. mayor-chat has no pnpm-lock.yaml.
