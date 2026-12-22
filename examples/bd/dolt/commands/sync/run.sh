@@ -412,6 +412,56 @@ find_remote_sql() {
   select_remote "$db" "$pairs" || return 2
 }
 
+# branch_tip_sql <db> <query> / branch_tip_cli <db-dir> <query> — emit the
+# single hash cell of a tip probe (a missing branch yields an empty string).
+# The SQL twin goes through the live server; the CLI twin runs an offline
+# `dolt sql` inside the database directory because no server is up in CLI
+# mode. Both stay under the metadata ceiling: a tip probe is a local read.
+branch_tip_sql() {
+  bt_out=$(db_sql "$1" "$2") || return 1
+  printf '%s\n' "$bt_out" | awk 'NR == 2 { gsub(/^"|"$/, ""); print; exit }'
+}
+
+branch_tip_cli() {
+  bt_out=$(cd "$1" && run_bounded 120 dolt sql --result-format csv -q "$2") || return 1
+  printf '%s\n' "$bt_out" | awk 'NR == 2 { gsub(/^"|"$/, ""); print; exit }'
+}
+
+# verify_pushed_tip <probe-fn> <probe-target> <db> <remote> <local> <remote-branch> <prepush-tip>
+#   After a push that exited 0, confirm remotes/<remote>/<remote-branch> now
+#   points at the local branch tip. The tip read before the push and the tip
+#   read after it are both accepted: a bd writer can commit after the push
+#   (the remote then matches the pre-push tip) or between the pre-push probe
+#   and the push (the remote then matches the post-push tip). Dolt advances that tracking ref only once
+#   the remote has accepted the push, so a zero exit whose tracking ref still
+#   lags is a push that never landed — seen in production when the proxied
+#   client outlived the managed sql-server's read_timeout and exited 0, which
+#   this command then reported as "pushed". Mismatch and probe failure both
+#   return 1 with an actionable ERROR: an unverifiable push is never reported
+#   as pushed.
+verify_pushed_tip() {
+  vp_probe="$1"
+  vp_target="$2"
+  vp_db="$3"
+  vp_remote="$4"
+  vp_local_branch="$5"
+  vp_remote_branch="$6"
+  vp_prepush="$7"
+  vp_local=$("$vp_probe" "$vp_target" "SELECT hash FROM dolt_branches WHERE name = '$vp_local_branch'") || {
+    echo "  $vp_db: ERROR: push returned 0 but the local $vp_local_branch tip could not be probed — push unverified" >&2
+    return 1
+  }
+  vp_remote_tip=$("$vp_probe" "$vp_target" "SELECT hash FROM dolt_remote_branches WHERE name = 'remotes/$vp_remote/$vp_remote_branch'") || {
+    echo "  $vp_db: ERROR: push returned 0 but remotes/$vp_remote/$vp_remote_branch could not be probed — push unverified" >&2
+    return 1
+  }
+  if [ -n "$vp_remote_tip" ] && { [ "$vp_remote_tip" = "$vp_prepush" ] || [ "$vp_remote_tip" = "$vp_local" ]; }; then
+    return 0
+  fi
+  echo "  $vp_db: ERROR: push returned 0 but remote HEAD=${vp_remote_tip:-<none>} does not match local HEAD=${vp_local:-<none>} (pre-push ${vp_prepush:-<none>}) — push did not land (retry; if it persists, raise the server read timeout or push directly with dolt push)" >&2
+  return 1
+}
+
 # resolve_refspec_sql <db> — emit two lines: local-branch and remote-branch.
 # Honors GC_DOLT_REFSPEC_<DB> first, then falls back to active_branch() over SQL,
 # then to 'main' if both fail.
@@ -673,6 +723,14 @@ sync_database_sql() {
   else
     push_query="CALL DOLT_PUSH('$remote_name', '$refspec_arg')"
   fi
+  # Read the tip about to be pushed so verify_pushed_tip can accept it even if
+  # a writer commits after the push. Without it the push could not be
+  # verified, so do not push at all.
+  prepush_tip=$(branch_tip_sql "$name" "SELECT hash FROM dolt_branches WHERE name = '$local_branch'") || {
+    echo "  $name: ERROR: could not probe the local $local_branch tip before push — not pushing" >&2
+    last_fail_reason="local tip probe before push failed"
+    return 1
+  }
   push_rc=0
   # Guard mktemp: under `set -e` a bare `$(mktemp)` failure (unwritable or
   # exhausted TMPDIR) would abort the whole multi-db sync run with an opaque
@@ -690,8 +748,12 @@ sync_database_sql() {
   db_sql "$name" "$push_query" "$push_timeout" >/dev/null 2>"$push_err_tmp" || push_rc=$?
 
   if [ "$push_rc" -eq 0 ]; then
-    echo "  $name: pushed $local_branch -> $remote_name:$remote_branch ($remote_url)"
     rm -f "$push_err_tmp"
+    verify_pushed_tip branch_tip_sql "$name" "$name" "$remote_name" "$local_branch" "$remote_branch" "$prepush_tip" || {
+      last_fail_reason="push reported success but the remote tip could not be verified"
+      return 1
+    }
+    echo "  $name: pushed $local_branch -> $remote_name:$remote_branch ($remote_url)"
     return 0
   fi
 
@@ -785,6 +847,11 @@ sync_database_cli() {
   # success test — a post-`if` `$?` would read the compound's 0 and silently lose
   # the failure code. `2>&1` is preserved so dolt's stderr still reaches the
   # terminal (CLI mode has no wall-clock ceiling; exit 124 cannot occur here).
+  prepush_tip=$(branch_tip_cli "$d" "SELECT hash FROM dolt_branches WHERE name = '$local_branch'") || {
+    echo "  $name: ERROR: could not probe the local $local_branch tip before push — not pushing" >&2
+    last_fail_reason="local tip probe before push failed"
+    return 1
+  }
   cli_rc=0
   if [ "$force" = true ]; then
     (cd "$d" && dolt push --force --set-upstream "$remote_name" "$refspec_arg" 2>&1) || cli_rc=$?
@@ -793,6 +860,10 @@ sync_database_cli() {
   fi
 
   if [ "$cli_rc" -eq 0 ]; then
+    verify_pushed_tip branch_tip_cli "$d" "$name" "$remote_name" "$local_branch" "$remote_branch" "$prepush_tip" || {
+      last_fail_reason="push reported success but the remote tip could not be verified"
+      return 1
+    }
     echo "  $name: pushed $local_branch -> $remote_name:$remote_branch ($remote)"
     return 0
   fi

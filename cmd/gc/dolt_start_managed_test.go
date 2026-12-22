@@ -500,27 +500,23 @@ func TestReadManagedDoltTestWatchdogPIDTimeoutUnblocksReaderAfterClose(t *testin
 		done <- err
 	}()
 
-	select {
-	case <-reader.started:
-	case <-time.After(time.Second):
-		t.Fatal("reader did not start")
-	}
+	awaitClose(t, reader.started, "reader to start")
 
-	select {
-	case err := <-done:
-		if err == nil || !strings.Contains(err.Error(), "timed out") {
-			t.Fatalf("readManagedDoltTestWatchdogPID error = %v, want timeout", err)
+	var err error
+	awaitCond(t, func() bool {
+		select {
+		case err = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("readManagedDoltTestWatchdogPID did not time out")
+	}, "readManagedDoltTestWatchdogPID to time out")
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("readManagedDoltTestWatchdogPID error = %v, want timeout", err)
 	}
 
 	reader.Close()
-	select {
-	case <-reader.done:
-	case <-time.After(time.Second):
-		t.Fatal("watchdog PID reader goroutine stayed blocked after close")
-	}
+	awaitClose(t, reader.done, "watchdog PID reader goroutine to unblock after close")
 }
 
 func TestManagedDoltTestModeEnabledHonorsEnv(t *testing.T) {
@@ -1620,4 +1616,28 @@ func TestStartManagedDoltSQLServerWithTestWatchdogSkipsReusedPIDOnHandshakeFailu
 func TestStartManagedDoltSQLServerWithTestWatchdogTerminatesWatchdogOnHandshakeFailure(t *testing.T) {
 	signaled, logged := runFailedWatchdogSpawn(t, false, startTestWatchdogForFailedSpawn)
 	assertFailedWatchdogSpawnTerminated(t, signaled, logged)
+}
+
+// TestStartManagedDoltProcessWithOptions_ReportCarriesStartIdentity pins that
+// the start report hands the caller the start identity already captured for
+// the spawned process, so recovery cleanup can guard its termination without a
+// second /proc read.
+func TestStartManagedDoltProcessWithOptions_ReportCarriesStartIdentity(t *testing.T) {
+	cityPath := installStartManagedDoltLoopStubs(t, startManagedDoltLoopStubs{
+		startFn: func(cityPath, _, _ string, _ *os.File) (managedDoltStartedProcess, error) {
+			return managedDoltStartedProcess{CityPath: cityPath, PID: 4242, StartTimeTicks: 9999, StartIdentity: "ident-9999"}, nil
+		},
+		waitReadyFn: func(_, _, _, _ string, _ int, _ time.Duration, _ bool) (managedDoltWaitReadyReport, error) {
+			return managedDoltWaitReadyReport{Ready: true, PIDAlive: true}, nil
+		},
+		logSuffixFn:     func(string, int64) (string, error) { return "", nil },
+		portAvailableFn: func(string, int) bool { return true },
+	})
+	report, err := startManagedDoltProcessWithOptions(cityPath, "127.0.0.1", "17781", "root", "warning", -1, 2*time.Second, false)
+	if err != nil {
+		t.Fatalf("start error = %v, want nil", err)
+	}
+	if report.PID != 4242 || report.StartTimeTicks != 9999 || report.StartIdentity != "ident-9999" {
+		t.Fatalf("report pid/ticks/identity = %d/%d/%q, want 4242/9999/%q", report.PID, report.StartTimeTicks, report.StartIdentity, "ident-9999")
+	}
 }

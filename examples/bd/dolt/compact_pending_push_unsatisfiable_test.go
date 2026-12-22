@@ -20,7 +20,8 @@ const (
 // stagePendingPushMarker runs a compaction whose remote fetch fails, so the
 // database ends up with a pending-push marker naming remote=origin, then
 // optionally backdates it past the retry window the way the production marker
-// aged. It returns the fixture and the marker path.
+// aged, with its one automatic stale retry already spent. It returns the
+// fixture and the marker path.
 func stagePendingPushMarker(t *testing.T, stale bool) (compactScriptFixture, string) {
 	t.Helper()
 	fixture := newCompactScriptFixture(t)
@@ -38,6 +39,13 @@ func stagePendingPushMarker(t *testing.T, stale bool) (compactScriptFixture, str
 	}
 	if stale {
 		replaceCompactMarkerCreatedAt(t, marker, "1970-01-01T00:00:00Z")
+		// A stale marker gets one automatic retry before the age gate fails
+		// closed. Record it as already spent, so the next run reaches the
+		// recurring stale alert like a marker stranded in production.
+		retryState := "db=beads\nmarker_created_at=1970-01-01T00:00:00Z\nstale_retry_attempted=1\nstale_retry_at=1970-01-03T00:00:00Z\n"
+		if err := os.WriteFile(marker+".retry-state", []byte(retryState), 0o600); err != nil {
+			t.Fatalf("write pending-push retry state: %v", err)
+		}
 	}
 	resetCompactGCLog(t, fixture)
 	return fixture, marker
