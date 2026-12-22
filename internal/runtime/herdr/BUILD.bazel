@@ -100,6 +100,7 @@ go_test(
         "livegate_test.go",
         "liveness_test.go",
         "no_named_agent_test.go",
+        "observation_uncertainty_test.go",
         "pane_close_windows_test.go",
         "pane_identity_default_other_test.go",
         "pane_identity_test.go",

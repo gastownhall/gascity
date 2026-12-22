@@ -390,7 +390,7 @@ func (p *Provider) probePane(ctx context.Context, paneID string) (paneProbe, err
 func (p *Provider) probePaneRoot(ctx context.Context, paneID string) (paneProbe, int, error) {
 	shellPID, fg, err := p.c.processInfo(ctx, paneID)
 	if err != nil {
-		if strings.Contains(err.Error(), "not_found") || strings.Contains(err.Error(), "not found") {
+		if paneGone(err) {
 			return paneProbe{}, 0, nil
 		}
 		return paneProbe{}, 0, err
