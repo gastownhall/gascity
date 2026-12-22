@@ -124,7 +124,9 @@ func TestMergeOracleFieldCoverage(t *testing.T) {
 		"logicalReadTier": true,
 		"epoch":           true, // instance identity, fixed at construction
 		"reconcileGate":   true, // reconcile-loop gate, fixed at construction
+		"storeWork":       true, // owner's store-work hook (WithStoreWork), fixed at construction
 		"now":             true, // the clock (WithClock), fixed at construction
+		"logger":          true, // the log sink (WithLogger), fixed at construction
 		"onChange":        true, "problemf": true, "problemLog": true,
 		"lastReconcileLogAt": true, "primeMu": true, "primeRunning": true,
 		"primeCycle": true, "lastFullPrimeStartedAt": true, "primeRetryDelay": true,
@@ -134,6 +136,11 @@ func TestMergeOracleFieldCoverage(t *testing.T) {
 		"eventCheckAfter":               true, // a test-only deadline timer, fixed per instance
 		"eventCheckDeadline":            true, // event-check config, fixed at construction
 		"eventCheckBusy":                true, // the in-flight event check slot, not cache state
+		// dirtyRefreshRun is the latest refresh of the dirty rows that
+		// CachedListRefreshing starts: a run slot, not cache state. The merge
+		// neither reads nor writes it, and a merge since a run ended voids
+		// what the run found (refreshCoversLocked checks scanGen).
+		"dirtyRefreshRun": true,
 		// readyProjectionDegraded is a one-way capability latch about the
 		// BACKING STORE, set by applyReadyProjection before the seam runs and
 		// never touched by mergeSnapshotLocked. It routes readiness reads to the

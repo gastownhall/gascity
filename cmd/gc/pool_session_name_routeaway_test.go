@@ -8,6 +8,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // TestReleaseOrphanedPoolAssignments_ReleasesRoutedAwayFromLiveSourceSession is
@@ -469,13 +470,13 @@ func TestAssigneeRoutedAwayFromOwnAgent_SettleWindowGatesRelease(t *testing.T) {
 
 	// One second short of the window: preserved.
 	routeAwaySettleNow = func() time.Time { return routed.Add(routeAwaySettleWindow - time.Second) }
-	if assigneeRoutedAwayFromOwnAgent(cfg, "", source, "l1-live", "l2-erp", "", stamp, false) {
+	if assigneeRoutedAwayFromOwnAgent(cfg, "", source, "l1-live", "l2-erp", "", stamp, nil, false) {
 		t.Fatalf("inside the settle window the route-away must preserve the bead")
 	}
 
 	// Exactly at the window: released.
 	routeAwaySettleNow = func() time.Time { return routed.Add(routeAwaySettleWindow) }
-	if !assigneeRoutedAwayFromOwnAgent(cfg, "", source, "l1-live", "l2-erp", "", stamp, false) {
+	if !assigneeRoutedAwayFromOwnAgent(cfg, "", source, "l1-live", "l2-erp", "", stamp, nil, false) {
 		t.Fatalf("at the settle window the route-away must release, marker notwithstanding")
 	}
 }
@@ -517,7 +518,7 @@ func TestAssigneeRoutedAwayFromOwnAgent_ReleasesWhenRoutedAtIsInTheFuture(t *tes
 		{"a day ahead", 24 * time.Hour},
 	} {
 		stamp := now.Add(tc.skew).Format(time.RFC3339)
-		if !assigneeRoutedAwayFromOwnAgent(cfg, "", source, "l1-live", "l2-erp", "", stamp, false) {
+		if !assigneeRoutedAwayFromOwnAgent(cfg, "", source, "l1-live", "l2-erp", "", stamp, nil, false) {
 			t.Errorf("routed_at %s (%s) must not hold the assignment; a future route stamp is unusable", tc.name, stamp)
 		}
 	}
@@ -550,7 +551,7 @@ func TestAssigneeRoutedAwayFromOwnAgent_ReleasesWhenRoutedAtUnusable(t *testing.
 		{"not a timestamp", "yesterday"},
 		{"wrong layout", "2026-08-05 12:00:00"},
 	} {
-		if !assigneeRoutedAwayFromOwnAgent(cfg, "", source, "l1-live", "l2-erp", "", tc.routedAt, false) {
+		if !assigneeRoutedAwayFromOwnAgent(cfg, "", source, "l1-live", "l2-erp", "", tc.routedAt, nil, false) {
 			t.Errorf("routedAt %s must count as settled and release, not preserve", tc.name)
 		}
 	}
@@ -580,7 +581,7 @@ func TestAssigneeRoutedAwayFromOwnAgent_CityScopedOwnerNeverHandsOff(t *testing.
 			"agent_name":   "city-worker",
 		},
 	}})
-	if assigneeRoutedAwayFromOwnAgent(cfg, cityPath, owner, "city-singleton", "l2-erp", "riga", "wb-1", true) {
+	if assigneeRoutedAwayFromOwnAgent(cfg, cityPath, owner, "city-singleton", "l2-erp", "riga", "", nil, true) {
 		t.Fatalf("city-scoped owner must never be treated as a route-away handoff")
 	}
 }
@@ -611,7 +612,7 @@ func TestAssigneeRoutedAwayFromOwnAgent_StoreRefAwareReleasesReachableSourceIgno
 			"session_name": "shared-id", "template": "l2-erp-b", "agent_name": "l2-erp-b",
 		}},
 	})
-	if !assigneeRoutedAwayFromOwnAgent(cfg, cityPath, sessions, "shared-id", "l2-erp", "riga", "wb-riga", true) {
+	if !assigneeRoutedAwayFromOwnAgent(cfg, cityPath, sessions, "shared-id", "l2-erp", "riga", "", nil, true) {
 		t.Fatalf("reachable riga source (l1-support) is a genuine handoff; the rigb same-identity session is a different store and must not preserve the bead")
 	}
 }
@@ -907,5 +908,116 @@ func TestReleaseOrphanedPoolAssignments_RoutedAwayKeepsLiveOwnerInSeparateOwnerS
 	}
 	if got.Assignee != "l1-live" {
 		t.Fatalf("assignee = %q, want l1-live kept", got.Assignee)
+	}
+}
+
+// TestAssigneeRoutedAwayFromOwnAgent_ClaimRefReachableTargetOwnerPreserves pins
+// that the route-away owner scan judges store reach exactly as the ownership
+// index it bypasses (makeOpenSessionStoreRefIndex): a live owner on the routed
+// target agent that reaches the work store only through the city's claim refs
+// is still an owner, so it preserves the bead even though a same-identity source
+// session on a different agent also matches.
+func TestAssigneeRoutedAwayFromOwnAgent_ClaimRefReachableTargetOwnerPreserves(t *testing.T) {
+	cityPath := t.TempDir()
+	cfg := &config.City{
+		Rigs: []config.Rig{
+			{Name: "riga", Path: filepath.Join(cityPath, "riga")},
+			{Name: "rigb", Path: filepath.Join(cityPath, "rigb")},
+		},
+		Agents: []config.Agent{
+			{Name: "l1-support", Dir: "riga"},
+			{Name: "l2-erp", Dir: "rigb"},
+		},
+	}
+	sessions := sessionInfosFromBeads([]beads.Bead{
+		{ID: "s-source", Status: "open", Type: sessionBeadType, Metadata: map[string]string{
+			"session_name": "shared-id", "template": "l1-support", "agent_name": "l1-support",
+		}},
+		{ID: "s-target", Status: "open", Type: sessionBeadType, Metadata: map[string]string{
+			"session_name": "shared-id", "template": "l2-erp", "agent_name": "l2-erp",
+		}},
+	})
+	// The call site passes the routed agent's QualifiedName(), which for a
+	// rig-scoped agent carries its rig.
+	routedTarget := cfg.Agents[1].QualifiedName()
+	if assigneeRoutedAwayFromOwnAgent(cfg, cityPath, sessions, "shared-id", routedTarget, "riga", "", []string{"riga"}, true) {
+		t.Fatalf("an l2-erp owner reaching riga through the claim refs is a legitimate owner; the route-away must preserve the bead")
+	}
+}
+
+// TestReleaseOrphanedPoolAssignments_RoutedAwayIgnoresSourceCurrentBeadPointer
+// pins how the route-away release composes with the currently_processing_bead_id
+// holders gate (#6362): the awake L1 source session reports the escalated bead
+// as its current work, but holders accepts only reporters on the routed-to
+// agent, so that stuck pointer must not vouch for the source and the bead is
+// released once the settle window has elapsed.
+func TestReleaseOrphanedPoolAssignments_RoutedAwayIgnoresSourceCurrentBeadPointer(t *testing.T) {
+	store := beads.NewMemStore()
+	work, err := store.Create(beads.Bead{
+		Title:    "escalated ticket (source reports it as current)",
+		Assignee: "l1-live",
+		Metadata: map[string]string{
+			"gc.routed_to":               "l2-erp",
+			beadmeta.RoutedAtMetadataKey: beadmeta.FormatRoutedAt(time.Now().Add(-2 * routeAwaySettleWindow)),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create work bead: %v", err)
+	}
+	if err := store.Update(work.ID, beads.UpdateOpts{Status: stringPtr("in_progress")}); err != nil {
+		t.Fatalf("Set work status: %v", err)
+	}
+	work, err = store.Get(work.ID)
+	if err != nil {
+		t.Fatalf("Reload work bead: %v", err)
+	}
+	l1Session, err := store.Create(beads.Bead{
+		Title:  "l1 source (awake, reporting the escalated bead)",
+		Type:   sessionBeadType,
+		Status: "open",
+		Metadata: map[string]string{
+			"session_name":           "l1-live",
+			"template":               "l1-support",
+			"agent_name":             "l1-support",
+			"state":                  string(session.StateAwake),
+			session.CurrentBeadIDKey: work.ID,
+			poolManagedMetadataKey:   boolMetadata(true),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create l1 session bead: %v", err)
+	}
+	cfg := &config.City{Agents: []config.Agent{
+		{Name: "l1-support", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(5)},
+		{Name: "l2-erp", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(2)},
+	}}
+	infos := sessionInfosFromBeads([]beads.Bead{l1Session})
+	if reporters := makeCurrentBeadReporters("", cfg, nil, infos, false); len(reporters[work.ID]) != 1 {
+		t.Fatalf("fixture: the source must pass makeCurrentBeadReporters' filters, or this test pins nothing; reporters = %v", reporters)
+	}
+
+	released := releaseOrphanedPoolAssignments(
+		store,
+		beads.SessionStore{Store: store},
+		cfg,
+		"",
+		infos,
+		[]beads.Bead{work},
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+	if len(released) != 1 || released[0].ID != work.ID {
+		t.Fatalf("released = %v, want [%s] (holders must not vouch for a reporter on a different agent than gc.routed_to)", released, work.ID)
+	}
+	got, err := store.Get(work.ID)
+	if err != nil {
+		t.Fatalf("Get work bead: %v", err)
+	}
+	if got.Assignee != "" {
+		t.Fatalf("assignee = %q, want cleared so the l2-erp pool gains demand", got.Assignee)
 	}
 }
