@@ -173,6 +173,7 @@ func TestMCPMailImagePinsPatchedPythonDependencies(t *testing.T) {
 		"opentelemetry-api>=1.45.1",
 		"dnspython>=2.9.2",
 		"joserfc>=1.7.5",
+		"docutils>=0.23.1",
 	} {
 		if !strings.Contains(input, want) {
 			t.Errorf("mcp-agent-mail input requirements missing security floor %q", want)
@@ -209,6 +210,7 @@ func TestMCPMailImagePinsPatchedPythonDependencies(t *testing.T) {
 		"opentelemetry-api==1.45.1 \\",
 		"authlib==1.9.1 \\",
 		"dnspython==2.9.2 \\",
+		"docutils==0.23.2 \\",
 		// Lock-only CVE bumps: no input floor, so this pin is their only guard.
 		"bleach==6.4.0 \\",
 		"h2==4.4.1 \\",
