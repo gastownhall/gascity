@@ -403,6 +403,54 @@ exit 0
 	return logPath
 }
 
+// writeSyncFakeDoltLocalAdvancesAfterPush installs a fake dolt whose push
+// lands on pushedtip, after which a writer commits newtip locally before the
+// post-push verification probes the local tip. The local tip probe answers
+// pushedtip until the push has run and newtip afterwards; the remote-tracking
+// probe answers pushedtip.
+func writeSyncFakeDoltLocalAdvancesAfterPush(t *testing.T, dir string) {
+	t.Helper()
+	logPath := filepath.Join(dir, "dolt.log")
+	pushed := filepath.Join(dir, "pushed")
+	body := `#!/bin/sh
+printf '%s\n' "$*" >> "` + logPath + `"
+case "$*" in
+  *"SELECT name, url FROM dolt_remotes"*)
+    printf 'name,url\norigin,file:///example.invalid/repo\n'
+    ;;
+  *"CALL DOLT_FETCH("*)
+    :
+    ;;
+  *"CALL DOLT_PUSH("*|*"push origin"*)
+    : > "` + pushed + `"
+    ;;
+  *"..remotes/origin/"*)
+    printf 'n\n0\n'
+    ;;
+  *"dolt_log('remotes/origin/"*)
+    printf 'n\n1\n'
+    ;;
+  *"SELECT active_branch()"*)
+    printf 'active_branch()\nmain\n'
+    ;;
+  *"SELECT hash FROM dolt_branches WHERE name = '"*)
+    if [ -f "` + pushed + `" ]; then
+      printf 'hash\nnewtip\n'
+    else
+      printf 'hash\npushedtip\n'
+    fi
+    ;;
+  *"SELECT hash FROM dolt_remote_branches WHERE name = 'remotes/"*)
+    printf 'hash\npushedtip\n'
+    ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
+		t.Fatalf("write fake dolt: %v", err)
+	}
+}
+
 // writeSyncFakeDoltPushEchoesArgs installs a fake dolt that, on the SQL-mode
 // DOLT_PUSH call, reports whether DOLT_CLI_PASSWORD was delivered via the
 // environment and echoes its own full argv to stderr (mimicking a dolt that
@@ -2203,5 +2251,63 @@ func TestSyncCLIPushReportsSuccessButRemoteTipUnmoved(t *testing.T) {
 	}
 	if !strings.Contains(log[pushAt:], "SELECT hash FROM dolt_remote_branches WHERE name = 'remotes/origin/main'") {
 		t.Fatalf("remote tip must be re-probed after the CLI push:\n%s", log)
+	}
+}
+
+// TestSyncSQLPushAcceptsLocalAdvanceAfterPush verifies that a writer committing
+// between the push and the post-push verification does not turn a push that
+// landed into a reported failure: the remote tip matches the pre-push tip.
+func TestSyncSQLPushAcceptsLocalAdvanceAfterPush(t *testing.T) {
+	port, cleanup := startReachableTCPListener(t)
+	defer cleanup()
+
+	cityPath := t.TempDir()
+	dataDir := filepath.Join(cityPath, "data")
+	if err := os.MkdirAll(filepath.Join(dataDir, "app", ".dolt"), 0o755); err != nil {
+		t.Fatalf("mkdir db: %v", err)
+	}
+
+	binDir := t.TempDir()
+	writeSyncFakeDoltLocalAdvancesAfterPush(t, binDir)
+	_ = writeSyncFakeBeadsBD(t, cityPath)
+
+	out, err := runSync(t, binDir, cityPath, []string{fmt.Sprintf("GC_DOLT_PORT=%d", port)}, "--db", "app")
+	if err != nil {
+		t.Fatalf("a push that landed must succeed even if the local tip advanced afterwards: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "app: pushed") {
+		t.Fatalf("landed push should be reported as pushed:\n%s", out)
+	}
+	if strings.Contains(out, "ERROR") {
+		t.Fatalf("landed push must not report an error:\n%s", out)
+	}
+}
+
+// TestSyncCLIPushAcceptsLocalAdvanceAfterPush is the CLI-mode twin.
+func TestSyncCLIPushAcceptsLocalAdvanceAfterPush(t *testing.T) {
+	cityPath := t.TempDir()
+	dataDir := filepath.Join(cityPath, "data")
+	dbDir := filepath.Join(dataDir, "app")
+	if err := os.MkdirAll(filepath.Join(dbDir, ".dolt"), 0o755); err != nil {
+		t.Fatalf("mkdir db: %v", err)
+	}
+	remotes := `{"remotes":[{"name":"origin","url":"file:///example.invalid/repo"}]}`
+	if err := os.WriteFile(filepath.Join(dbDir, ".dolt", "remotes.json"), []byte(remotes), 0o644); err != nil {
+		t.Fatalf("write remotes: %v", err)
+	}
+
+	binDir := t.TempDir()
+	writeSyncFakeDoltLocalAdvancesAfterPush(t, binDir)
+	_ = writeSyncFakeBeadsBD(t, cityPath)
+
+	out, err := runSync(t, binDir, cityPath, nil, "--db", "app")
+	if err != nil {
+		t.Fatalf("a CLI push that landed must succeed even if the local tip advanced afterwards: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "app: pushed") {
+		t.Fatalf("landed CLI push should be reported as pushed:\n%s", out)
+	}
+	if strings.Contains(out, "ERROR") {
+		t.Fatalf("landed CLI push must not report an error:\n%s", out)
 	}
 }
