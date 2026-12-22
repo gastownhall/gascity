@@ -3135,3 +3135,142 @@ func TestInstallClaudeNoticeFailurePreservesRuntimeSettings(t *testing.T) {
 		t.Fatalf("failed notice replaced runtime settings: %s", got)
 	}
 }
+
+// freshCodexCommands installs codex hooks into an empty work dir and returns
+// the current-shape managed commands for event, in document order.
+func freshCodexCommands(t *testing.T, event string) []string {
+	t.Helper()
+	fs := fsys.NewFake()
+	if err := Install(fs, "/city", "/fresh", []string{"codex"}); err != nil {
+		t.Fatalf("Install fresh: %v", err)
+	}
+	var out []string
+	for _, entry := range claudeHookEntries(t, fs.Files["/fresh/.codex/hooks.json"], event) {
+		for _, h := range entry.Hooks {
+			out = append(out, h.Command)
+		}
+	}
+	if len(out) == 0 {
+		t.Fatalf("fresh install has no %s commands", event)
+	}
+	return out
+}
+
+// codexGroupJSON renders one matcher group holding commands.
+func codexGroupJSON(t *testing.T, matcher string, commands ...string) map[string]any {
+	t.Helper()
+	hooksList := make([]any, 0, len(commands))
+	for _, c := range commands {
+		hooksList = append(hooksList, map[string]any{"type": "command", "command": c})
+	}
+	return map[string]any{"matcher": matcher, "hooks": hooksList}
+}
+
+// installCodexDoc writes a codex hooks document with the given event groups,
+// runs Install over it (the tick), and returns the resulting bytes.
+func installCodexDoc(t *testing.T, events map[string][]any) []byte {
+	t.Helper()
+	data, err := json.Marshal(map[string]any{"hooks": events})
+	if err != nil {
+		t.Fatalf("marshal doc: %v", err)
+	}
+	fs := fsys.NewFake()
+	fs.Files["/work/.codex/hooks.json"] = data
+	if err := Install(fs, "/city", "/work", []string{"codex"}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	return fs.Files["/work/.codex/hooks.json"]
+}
+
+// codexCommandsByAction groups every command under event by its managed
+// action key ("" for a user command).
+func codexCommandsByAction(t *testing.T, data []byte, event string) map[string][]string {
+	t.Helper()
+	out := map[string][]string{}
+	for _, entry := range claudeHookEntries(t, data, event) {
+		for _, h := range entry.Hooks {
+			key, _ := codexManagedActionKey(event, h.Command)
+			out[key] = append(out[key], h.Command)
+		}
+	}
+	return out
+}
+
+const legacyCodexPrefix = `export PATH="$HOME/go/bin:$HOME/.local/bin:$PATH" && `
+
+func TestInstallCodexKeepsDistinctPromptActionsInSeparateGroups(t *testing.T) {
+	for _, shape := range []string{"current", "legacy"} {
+		t.Run(shape, func(t *testing.T) {
+			nudge := `gc --city '/city' hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject --hook-format codex`
+			mail := `gc --city '/city' hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject --hook-format codex`
+			if shape == "current" {
+				fresh := freshCodexCommands(t, "UserPromptSubmit")
+				nudge, mail = fresh[0], fresh[1]
+			} else {
+				nudge, mail = legacyCodexPrefix+nudge, legacyCodexPrefix+mail
+			}
+			got := installCodexDoc(t, map[string][]any{
+				"UserPromptSubmit": {codexGroupJSON(t, "", nudge), codexGroupJSON(t, "", mail)},
+			})
+			byAction := codexCommandsByAction(t, got, "UserPromptSubmit")
+			if len(byAction["nudge drain --inject"]) != 1 || len(byAction["mail check --inject"]) != 1 {
+				t.Fatalf("want one nudge and one mail command, got %v:\n%s", byAction, got)
+			}
+		})
+	}
+}
+
+func TestInstallCodexCollapseKeepsUserCommandInLosingGroup(t *testing.T) {
+	current := freshCodexCommands(t, "SessionStart")[0]
+	legacy := legacyCodexPrefix + `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc --city '/city' prime --hook --hook-format codex`
+	legacyGroup := codexGroupJSON(t, "startup", legacy, "echo hi")
+	currentGroup := codexGroupJSON(t, "startup", current)
+	for _, tc := range []struct {
+		name   string
+		groups []any
+	}{
+		{"legacy first", []any{legacyGroup, currentGroup}},
+		{"current first", []any{currentGroup, legacyGroup}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := installCodexDoc(t, map[string][]any{"SessionStart": tc.groups})
+			byAction := codexCommandsByAction(t, got, "SessionStart")
+			if cmds := byAction["session-start"]; len(cmds) != 1 || cmds[0] != current {
+				t.Fatalf("managed SessionStart commands = %q, want exactly [%q]:\n%s", cmds, current, got)
+			}
+			if user := byAction[""]; len(user) != 1 || user[0] != "echo hi" {
+				t.Fatalf("user SessionStart commands = %q, want [echo hi]:\n%s", user, got)
+			}
+		})
+	}
+}
+
+func TestInstallCodexCollapsesLegacyAndCurrentPromptGroups(t *testing.T) {
+	fresh := freshCodexCommands(t, "UserPromptSubmit")
+	currentGroup := codexGroupJSON(t, "", fresh...)
+	legacyGroup := codexGroupJSON(t, "",
+		legacyCodexPrefix+`gc --city '/city' hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject --hook-format codex`,
+		legacyCodexPrefix+`gc --city '/city' hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject --hook-format codex`,
+	)
+	for _, tc := range []struct {
+		name   string
+		groups []any
+	}{
+		{"legacy first", []any{legacyGroup, currentGroup}},
+		{"current first", []any{currentGroup, legacyGroup}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := installCodexDoc(t, map[string][]any{"UserPromptSubmit": tc.groups})
+			byAction := codexCommandsByAction(t, got, "UserPromptSubmit")
+			for _, key := range []string{"nudge drain --inject", "mail check --inject"} {
+				cmds := byAction[key]
+				if len(cmds) != 1 || !strings.HasPrefix(cmds[0], canonicalGCPathPrefixAppend) || !strings.Contains(cmds[0], managedGCBinInvocation) {
+					t.Fatalf("%s commands = %q, want exactly one in the current shape:\n%s", key, cmds, got)
+				}
+			}
+			if len(byAction) != 2 {
+				t.Fatalf("unexpected UserPromptSubmit commands %v:\n%s", byAction, got)
+			}
+		})
+	}
+}
