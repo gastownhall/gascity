@@ -427,11 +427,14 @@ func TestMacAcceptanceRetainsExternalBdContract(t *testing.T) {
 	}
 }
 
-// TestMacRegressionGateCentralizesTierRouting asserts the new centralized
+// TestMacRegressionGateCentralizesTierRouting asserts the centralized
 // `gate` job (ga-hd99jq D1 / ga-n7ef4e): it always runs (no `if:`, so an
-// all-skipped workflow run can no longer happen), computes one reason string
-// plus the three tier booleans other jobs key off of, and mirrors
-// review-formulas.yml's own paths-filter + decision-step shape.
+// all-skipped workflow run can no longer happen) and computes one reason
+// string plus the three tier booleans other jobs key off of. It branches on
+// schedule, workflow_dispatch (full/needs-mac/smoke), pull_request and
+// merge_group. A pull request is routed by its label and base branch,
+// whatever its diff, so the gate has no paths-filter step, and its decision
+// reads only the event payload, so the gate checks nothing out.
 func TestMacRegressionGateCentralizesTierRouting(t *testing.T) {
 	wf := readCriticalPathWorkflow(t, "mac-regression.yml")
 
@@ -462,50 +465,28 @@ func TestMacRegressionGateCentralizesTierRouting(t *testing.T) {
 		}
 	}
 
-	var filterStep, decideStep, checkoutStep ciCriticalPathStep
-	var hasFilter, hasDecide, hasCheckout bool
+	var decideStep ciCriticalPathStep
+	var hasDecide bool
 	for _, step := range gate.Steps {
 		if strings.HasPrefix(step.Uses, "actions/checkout@") {
-			checkoutStep, hasCheckout = step, true
+			t.Errorf("gate step %q checks out %q; the routing decision reads only the event payload", step.Name, step.With["ref"])
 		}
-		switch step.ID {
-		case "filter":
-			filterStep, hasFilter = step, true
-		case "gate":
+		if step.ID == "gate" {
 			decideStep, hasDecide = step, true
 		}
 	}
-	if !hasCheckout {
-		t.Fatal("gate job has no checkout step")
-	}
-	wantCheckoutWith := map[string]string{
-		"repository":          "${{ inputs.head_repo || github.repository }}",
-		"ref":                 "${{ inputs.head_sha || github.sha }}",
-		"persist-credentials": "false",
-	}
-	for name, want := range wantCheckoutWith {
-		if got := checkoutStep.With[name]; got != want {
-			t.Errorf("gate checkout with.%s = %q, want %q (every other mac-regression job pins the same head ref/repo and disables credential persistence; the gate job must not be the odd one out)", name, got, want)
-		}
-	}
-	if !hasFilter {
-		t.Fatal("gate job has no paths-filter step (id: filter)")
-	}
-	if !strings.Contains(filterStep.Uses, "dorny/paths-filter") {
-		t.Errorf("gate filter step uses = %q, want dorny/paths-filter (same tool review-formulas.yml uses)", filterStep.Uses)
-	}
-	// The filter's classification (docs-only or not) is pinned by
-	// TestMacRegressionGateClassifiesDocsOnlyDiffs.
 	if !hasDecide {
 		t.Fatal("gate job has no routing-decision step (id: gate)")
 	}
 
 	wantDecideEnv := map[string]string{
-		"EVENT_NAME":   "${{ github.event_name }}",
-		"SUITE_INPUT":  "${{ inputs.suite }}",
-		"PR_HEAD_REPO": "${{ github.event.pull_request.head.repo.full_name }}",
-		"PR_DRAFT":     "${{ github.event.pull_request.draft }}",
-		"NEEDS_LABEL":  "${{ contains(github.event.pull_request.labels.*.name, 'needs-mac') }}",
+		"EVENT_NAME":     "${{ github.event_name }}",
+		"SUITE_INPUT":    "${{ inputs.suite }}",
+		"PR_HEAD_REPO":   "${{ github.event.pull_request.head.repo.full_name }}",
+		"PR_DRAFT":       "${{ github.event.pull_request.draft }}",
+		"NEEDS_LABEL":    "${{ contains(github.event.pull_request.labels.*.name, 'needs-mac') }}",
+		"BASE_REF":       "${{ github.base_ref }}",
+		"DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
 	}
 	for name, want := range wantDecideEnv {
 		if got := decideStep.Env[name]; got != want {
@@ -525,6 +506,9 @@ func TestMacRegressionGateCentralizesTierRouting(t *testing.T) {
 		`"$PR_HEAD_REPO" != "${{ github.repository }}"`,
 		`"$PR_DRAFT" == "true"`,
 		`"$NEEDS_LABEL" == "true"`,
+		`"$BASE_REF" != "$DEFAULT_BRANCH"`,
+		`"$EVENT_NAME" == "merge_group"`,
+		`reason="merge_group: not a required check, no tier run"`,
 		`echo "run_smoke=$run_smoke"`,
 		`echo "run_full=$run_full"`,
 		`echo "run_review_formulas=$run_review_formulas"`,

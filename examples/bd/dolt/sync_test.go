@@ -134,7 +134,7 @@ case "$*" in
 ` + syncFakeDoltTipProbeArms + `esac
 exit 0
 `
-	if err := os.WriteFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake dolt: %v", err)
 	}
 	return logPath
@@ -164,7 +164,7 @@ case "$*" in
 ` + syncFakeDoltTipProbeArms + `esac
 exit 0
 `
-	if err := os.WriteFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake dolt: %v", err)
 	}
 	return logPath
@@ -194,7 +194,7 @@ case "$*" in
 ` + syncFakeDoltTipProbeArms + `esac
 exit 0
 `
-	if err := os.WriteFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake dolt: %v", err)
 	}
 	return logPath
@@ -215,7 +215,7 @@ case "$*" in
 esac
 exit 0
 `
-	if err := os.WriteFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake dolt: %v", err)
 	}
 	return logPath
@@ -265,7 +265,7 @@ case "$*" in
 esac
 exit 0
 `
-	if err := os.WriteFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake dolt: %v", err)
 	}
 }
@@ -308,7 +308,7 @@ case "$*" in
 esac
 exit 0
 `
-	if err := os.WriteFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake dolt: %v", err)
 	}
 }
@@ -330,7 +330,7 @@ case "$*" in
 esac
 exit 0
 `
-	if err := os.WriteFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake dolt: %v", err)
 	}
 }
@@ -397,7 +397,7 @@ case "$*" in
 esac
 exit 0
 `
-	if err := os.WriteFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake dolt: %v", err)
 	}
 	return logPath
@@ -441,7 +441,7 @@ case "$*" in
 esac
 exit 0
 `
-	if err := os.WriteFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake dolt: %v", err)
 	}
 }
@@ -456,7 +456,7 @@ func writeSyncFakeFailingMktemp(t *testing.T, dir string) {
 echo "mktemp: failed to create file" >&2
 exit 1
 `
-	if err := os.WriteFile(filepath.Join(dir, "mktemp"), []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(dir, "mktemp"), []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake mktemp: %v", err)
 	}
 }
@@ -472,7 +472,7 @@ func writeSyncFakeBeadsBD(t *testing.T, cityPath string) string {
 printf '%s\n' "$1" >> "` + logPath + `"
 exit 0
 `
-	if err := os.WriteFile(filepath.Join(scriptDir, "gc-beads-bd.sh"), []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(scriptDir, "gc-beads-bd.sh"), []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake bd script: %v", err)
 	}
 	return logPath
