@@ -167,9 +167,9 @@ func recordAnsweringTo(store beads.SessionStore, identity string, keys []string)
 // controller creates stamps one of these markers directly, so all pool
 // workers are covered. The check is intentionally broader than "pool": a
 // non-pool session stamped session_origin=ephemeral also matches, which is
-// correct because gc hook --claim records any unaliased session's claims
-// under its session bead ID. Unaliased manual sessions still fall through to
-// session_name.
+// correct because gc hook --claim records an unaliased session's claim under
+// its session bead ID, except a manual-origin one, which it records under its
+// session_name (the value AssigneeIdentifier returns for it).
 func isPoolManagedIdentity(i Info) bool {
 	if strings.TrimSpace(i.SessionOrigin) == "ephemeral" {
 		return true

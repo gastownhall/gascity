@@ -83,7 +83,7 @@ func (s *Server) humaHandleBeadList(ctx context.Context, input *BeadListInput) (
 	var bucket uint64
 	if input.All && !blocking {
 		cacheKey = cacheKeyFor("beads", input)
-		bucket = responseCacheTimeBucket(time.Now())
+		bucket = responseCacheTimeBucket(s.responseCacheNow())
 		if hit, ok := cachedResponseAs[indexedResponse[ListBody[beads.Bead]]](s, cacheKey, bucket); ok {
 			freshness := cacheAgeSeconds(work)
 			return &ListOutput[beads.Bead]{

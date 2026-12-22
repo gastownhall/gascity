@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -267,6 +268,12 @@ func (s strictCloseReasonStore) CloseAll(ids []string, metadata map[string]strin
 	reason := strings.TrimSpace(metadata["close_reason"])
 	if len(reason) < 20 {
 		return 0, fmt.Errorf("strict close validation rejected close_reason %q", reason)
+	}
+	// bd is spawned with the reason as an argv word: Go refuses a NUL byte in
+	// argv (EINVAL), and a reason that is not valid UTF-8 does not survive the
+	// round trip, so a close carrying either never lands.
+	if strings.ContainsRune(reason, 0) || !utf8.ValidString(reason) {
+		return 0, fmt.Errorf("strict close validation rejected unspawnable close_reason %q", reason)
 	}
 	return s.Store.CloseAll(ids, metadata)
 }
@@ -5483,7 +5490,7 @@ func TestCloseOrderTrackingBeadErrorsWhenVerificationStillOpen(t *testing.T) {
 	}
 	store := &noopCloseAllStore{Store: base}
 
-	err = closeOrderTrackingBead(context.Background(), store, tracking.ID)
+	err = closeOrderTrackingBead(context.Background(), store, tracking.ID, completedOrderTrackingCloseReason)
 	if err == nil {
 		t.Fatal("closeOrderTrackingBead err = nil, want read-after-close verification error")
 	}
@@ -5522,7 +5529,7 @@ func TestCloseOrderTrackingBeadRetriesTransientCloseConflict(t *testing.T) {
 	}
 	store := &flakyCloseAllStore{Store: base, failuresRemaining: 1}
 
-	if err := closeOrderTrackingBead(context.Background(), store, tracking.ID); err != nil {
+	if err := closeOrderTrackingBead(context.Background(), store, tracking.ID, completedOrderTrackingCloseReason); err != nil {
 		t.Fatalf("closeOrderTrackingBead: %v", err)
 	}
 	if store.closeCalls != 2 {
@@ -7742,20 +7749,23 @@ func slicesContain(values []string, want string) bool {
 
 func orderDispatchTestEnv(t *testing.T, envCh <-chan []string) map[string]string {
 	t.Helper()
-	select {
-	case entries := <-envCh:
-		env := map[string]string{}
-		for _, entry := range entries {
-			key, value, ok := strings.Cut(entry, "=")
-			if ok {
-				env[key] = value
-			}
+	var entries []string
+	awaitCond(t, func() bool {
+		select {
+		case entries = <-envCh:
+			return true
+		default:
+			return false
 		}
-		return env
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for order exec env")
+	}, "order exec env")
+	env := map[string]string{}
+	for _, entry := range entries {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok {
+			env[key] = value
+		}
 	}
-	return nil
+	return env
 }
 
 // --- rig-scoped dispatch tests ---
@@ -8506,11 +8516,7 @@ func TestOrderDispatchConditionUsesScopedEnv(t *testing.T) {
 
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	select {
-	case <-ran:
-	case <-time.After(2 * time.Second):
-		t.Fatal("condition order did not dispatch with scoped cwd/env")
-	}
+	awaitClose(t, ran, "condition order dispatching with scoped cwd/env")
 }
 
 func TestOrderDispatchSkipsRigCooldownWhenLegacyOpenWorkReadFails(t *testing.T) {
@@ -9068,6 +9074,82 @@ func TestOrderDispatchClosesTrackingBead(t *testing.T) {
 		}
 	}
 	t.Error("tracking bead not found")
+}
+
+// A failed exec order still closes its tracking bead, but the close_reason must
+// say it failed and why. Before, every close carried the success sentence, so a
+// failing order and a healthy one read the same in the dispatch history.
+func TestOrderDispatchFailedExecClosesTrackingBeadWithFailureReason(t *testing.T) {
+	tests := []struct {
+		name  string
+		order orders.Order
+		run   ExecRunner
+		// wantInReason are the fragments the close_reason must carry.
+		wantInReason []string
+	}{
+		{
+			name:  "non-zero exit names the status and the output tail",
+			order: orders.Order{Name: "exits-nonzero", Trigger: "cooldown", Interval: "1m", Exec: "scripts/fail.sh"},
+			run: func(_ context.Context, _, _ string, _ []string) ([]byte, error) {
+				return []byte("disk full\n"), errors.New("exit status 3")
+			},
+			wantInReason: []string{"failed", "exit status 3", "disk full"},
+		},
+		{
+			name:  "failure to start names the start error",
+			order: orders.Order{Name: "cannot-start", Trigger: "cooldown", Interval: "1m", Exec: "scripts/missing.sh"},
+			run: func(_ context.Context, _, _ string, _ []string) ([]byte, error) {
+				return nil, errors.New("fork/exec scripts/missing.sh: no such file or directory")
+			},
+			wantInReason: []string{"failed", "no such file or directory"},
+		},
+		{
+			// A script's output is arbitrary bytes. A NUL byte or a rune cut in
+			// half in the tail must not keep the tracking bead from closing.
+			name:  "output with a NUL byte and a half rune still closes the bead",
+			order: orders.Order{Name: "binary-output", Trigger: "cooldown", Interval: "1m", Exec: "scripts/binary.sh"},
+			run: func(_ context.Context, _, _ string, _ []string) ([]byte, error) {
+				return []byte("disk\x00 full \xe2\x82"), errors.New("exit status 4")
+			},
+			wantInReason: []string{"failed", "exit status 4", "disk", "full"},
+		},
+		{
+			name:  "timeout names the timeout",
+			order: orders.Order{Name: "times-out", Trigger: "cooldown", Interval: "1m", Exec: "scripts/slow.sh", Timeout: "100ms"},
+			run: func(ctx context.Context, _, _ string, _ []string) ([]byte, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+			wantInReason: []string{"failed", "order timeout of 100ms exceeded"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := strictCloseReasonStore{Store: beads.NewMemStore()}
+			ad := buildOrderDispatcherFromListExec([]orders.Order{tt.order}, store, nil, tt.run, &memRecorder{})
+
+			ad.dispatch(context.Background(), t.TempDir(), time.Now())
+			ad.drain(context.Background())
+
+			all := trackingBeads(t, store, "order-run:"+tt.order.Name)
+			if len(all) != 1 {
+				t.Fatalf("tracking beads = %d, want 1", len(all))
+			}
+			got := all[0]
+			if got.Status != "closed" {
+				t.Errorf("tracking bead status = %q, want closed", got.Status)
+			}
+			reason := got.Metadata["close_reason"]
+			if reason == completedOrderTrackingCloseReason {
+				t.Errorf("close_reason = %q, the success sentence, for a failed order", reason)
+			}
+			for _, want := range tt.wantInReason {
+				if !strings.Contains(reason, want) {
+					t.Errorf("close_reason = %q, want it to contain %q", reason, want)
+				}
+			}
+		})
+	}
 }
 
 func TestOrderDispatchSkipsOpenWork(t *testing.T) {
@@ -10149,11 +10231,7 @@ func TestOrderDispatcherDrainWaitsForInFlightDispatch(t *testing.T) {
 
 	close(release)
 
-	select {
-	case <-drainDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("drain did not return after in-flight dispatch released")
-	}
+	awaitClose(t, drainDone, "drain returning after in-flight dispatch released")
 
 	all := trackingBeads(t, store, "order-run:drain-test")
 	hasExec := false
@@ -10946,6 +11024,9 @@ func TestOrderDispatchCancelsConditionCheckOnContextCancel(t *testing.T) {
 
 	select {
 	case <-done:
+	// Latency assertion, not a generic hang guard: asserts prompt return well
+	// under the documented 30s check_timeout constant. hangBudget would be the
+	// wrong tool — it could mask a real cancellation-promptness regression.
 	case <-time.After(20 * time.Second):
 		t.Fatal("dispatch did not return within 20s of ctx cancel; want prompt return well under the 30s check_timeout")
 	}
@@ -11564,11 +11645,7 @@ func TestRunDispatchGuardedRecoversPanic(t *testing.T) {
 		m.runDispatchGuarded(context.Background(), beads.NewMemStore(), execStoreTarget{}, order, "/city", "track-x", nil, nil)
 	}()
 
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("runDispatchGuarded did not return — a dispatch-goroutine panic was not recovered")
-	}
+	awaitClose(t, done, "runDispatchGuarded returning after a recovered panic")
 	if !strings.Contains(logs.String(), "panic") {
 		t.Errorf("expected the recovered panic to be logged, got %q", logs.String())
 	}
