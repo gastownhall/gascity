@@ -2356,6 +2356,7 @@ go_test(
         "residency_namespace_test.go",
         "residency_topology_test.go",
         "resolve_context_no_builtin_refresh_test.go",
+        "resolve_context_rig_scan_heal_test.go",
         "restart_ops_test.go",
         "restart_request_test.go",
         "retired_key_strict_test.go",

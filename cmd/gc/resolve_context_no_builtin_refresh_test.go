@@ -6,12 +6,12 @@ import (
 	"testing"
 )
 
-// TestRigBindingScanSkipsBuiltinPackRefresh guards the sys-s3pd fix: enumerating
+// TestRigBindingScanSkipsBuiltinPackRefresh pins that enumerating
 // registered rig bindings (the registry scan on resolveContext's city-needing
 // hot path) must read cfg.Rigs WITHOUT materializing each city's builtin packs.
 //
 // The builtin-pack refresh (ensureBuiltinPacksForConfigLoad → EnsureBuiltinRuntimeAssets)
-// is ~400ms per city and is pure runtime-asset prep for *operating* a city — it
+// is pure runtime-asset prep for *operating* a city — it
 // has no bearing on which rigs a city declares. A default-provider city uses the
 // bd store contract, so a full loadCityConfig-with-refresh would write the
 // gc-beads-bd shim. Asserting that shim is absent after a name-based rig-binding
@@ -51,6 +51,6 @@ func TestRigBindingScanSkipsBuiltinPackRefresh(t *testing.T) {
 	// The scan must NOT have triggered builtin-pack materialization.
 	if _, err := os.Stat(shim); err == nil {
 		t.Fatalf("registry rig-binding scan materialized builtin-pack shim %s; "+
-			"the scan must not refresh builtin packs (sys-s3pd)", shim)
+			"the scan must not refresh builtin packs", shim)
 	}
 }

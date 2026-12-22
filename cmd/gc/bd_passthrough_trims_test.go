@@ -154,10 +154,9 @@ func TestGcBdPassthroughRunsNoFullConfigLoad(t *testing.T) {
 			return []string{"--city", cityDir}
 		}},
 		{"bd-level --rig", false, 0, func(*testing.T, string) []string { return []string{"--rig", "frontend"} }},
-		// The registry scans decide the city. Since the sys-s3pd fix they
-		// read cfg.Rigs without a readiness pass, so no pass runs there;
-		// the passthrough's own load is a memo hit and nothing composes
-		// twice.
+		// The registry scans decide the city. They read cfg.Rigs without a
+		// readiness pass, so no pass runs there; the passthrough's own load
+		// is a memo hit and nothing composes twice.
 		{"registered rig cwd", false, 0, func(t *testing.T, cityDir string) []string {
 			registerBdTrimsCity(t, cityDir)
 			t.Setenv("GC_CITY_PATH", "")
