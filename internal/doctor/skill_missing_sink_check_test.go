@@ -111,3 +111,64 @@ func TestSkillMissingSinkCheckCandidatesFnLazy(t *testing.T) {
 		t.Fatalf("candidatesFn called %d times, want 1", calls)
 	}
 }
+
+func writeOwnershipManifest(t *testing.T, sink string) {
+	t.Helper()
+	if err := os.MkdirAll(sink, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sink, skillOwnershipManifestFile), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSkillMissingSinkCheckManifestOnlySessionSinkIsFlagged asserts a
+// session sink holding only the materializer's ownership manifest counts
+// as having no materialized skills.
+func TestSkillMissingSinkCheckManifestOnlySessionSinkIsFlagged(t *testing.T) {
+	t.Parallel()
+	scope := t.TempDir()
+	mkSinkEntry(t, scope, "core.gc-work")
+	sess := filepath.Join(t.TempDir(), "sink")
+	writeOwnershipManifest(t, sess)
+
+	c := NewSkillMissingSinkCheck(func() []SkillMissingSinkCandidate {
+		return []SkillMissingSinkCandidate{{SessionName: "worker-1", SessionSink: sess, ScopeSink: scope}}
+	})
+	if r := c.Run(&CheckContext{}); r.Status != StatusWarning {
+		t.Fatalf("status = %v, want warning for a manifest-only session sink (%s)", r.Status, r.Message)
+	}
+}
+
+// TestSkillMissingSinkCheckManifestOnlyScopeSinkIsNotFlagged asserts a
+// scope sink holding only the ownership manifest means the agent has
+// nothing to deliver, so the session is not blamed.
+func TestSkillMissingSinkCheckManifestOnlyScopeSinkIsNotFlagged(t *testing.T) {
+	t.Parallel()
+	scope := filepath.Join(t.TempDir(), "sink")
+	writeOwnershipManifest(t, scope)
+	sess := filepath.Join(t.TempDir(), "no-such-session-sink")
+
+	c := NewSkillMissingSinkCheck(func() []SkillMissingSinkCandidate {
+		return []SkillMissingSinkCandidate{{SessionName: "worker-1", SessionSink: sess, ScopeSink: scope}}
+	})
+	if r := c.Run(&CheckContext{}); r.Status != StatusOK {
+		t.Fatalf("status = %v, want OK for a manifest-only scope sink (%s)", r.Status, r.Message)
+	}
+}
+
+// TestSkillMissingSinkCheckEmptySessionDirIsFlagged asserts an existing
+// but empty session sink directory is flagged like an absent one.
+func TestSkillMissingSinkCheckEmptySessionDirIsFlagged(t *testing.T) {
+	t.Parallel()
+	scope := t.TempDir()
+	mkSinkEntry(t, scope, "core.gc-review")
+	sess := t.TempDir()
+
+	c := NewSkillMissingSinkCheck(func() []SkillMissingSinkCandidate {
+		return []SkillMissingSinkCandidate{{SessionName: "worker-1", SessionSink: sess, ScopeSink: scope}}
+	})
+	if r := c.Run(&CheckContext{}); r.Status != StatusWarning {
+		t.Fatalf("status = %v, want warning for an empty session sink (%s)", r.Status, r.Message)
+	}
+}

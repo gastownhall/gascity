@@ -38,12 +38,26 @@ func NewSkillMissingSinkCheck(candidatesFn func() []SkillMissingSinkCandidate) *
 // Name returns the check identifier.
 func (c *SkillMissingSinkCheck) Name() string { return "skill-missing-sink" }
 
+// skillOwnershipManifestFile mirrors materialize's ownershipManifestFile:
+// bookkeeping the materializer keeps in a sink even after its last skill
+// is removed, so it is not a delivered skill.
+const skillOwnershipManifestFile = ".gc-skill-ownership.json"
+
 // sinkHasEntries reports whether dir exists and contains at least one
-// entry. A missing scope sink (no entries) means the agent has nothing to
-// deliver yet — not a defect the session-side sink can be blamed for.
+// entry other than the materializer's ownership manifest. A scope sink
+// with no such entries means the agent has nothing to deliver yet — not a
+// defect the session-side sink can be blamed for.
 func sinkHasEntries(dir string) bool {
 	entries, err := os.ReadDir(dir)
-	return err == nil && len(entries) > 0
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.Name() != skillOwnershipManifestFile {
+			return true
+		}
+	}
+	return false
 }
 
 // Run reports a warning for every candidate whose scope-root sink has
