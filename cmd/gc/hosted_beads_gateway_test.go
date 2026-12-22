@@ -317,8 +317,9 @@ func TestOrderExecEnvProjectsHTTPTokenCommand(t *testing.T) {
 	t.Setenv("GC_BEADS", "bd")
 	t.Setenv("GC_DOLT", "skip")
 	t.Setenv(beadsHTTPTokenCommandEnv, "store.example.test=gc-token-helper")
+	// Empty reads as unset to every BEADS_ACTOR reader, and the order sets its
+	// own actor, so the ambient value cannot leak into the projection.
 	t.Setenv("BEADS_ACTOR", "")
-	_ = os.Unsetenv("BEADS_ACTOR")
 	cityDir := t.TempDir()
 	target := execStoreTarget{ScopeRoot: cityDir, ScopeKind: "city", Prefix: "pc"}
 	a := orders.Order{Name: "check", Trigger: "cooldown", Interval: "1m", Exec: "true"}
