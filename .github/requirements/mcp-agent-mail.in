@@ -114,6 +114,11 @@ mcp>=1.30.0
 # constraint carries the patched release.
 dnspython>=2.9.2
 
+# Security floor: GHSA-c3cf-rq9c-2hg9 (HIGH, 8.2) in docutils < 0.23.1. docutils
+# arrives transitively via rich-rst (cyclopts, fastmcp-slim); drop once that
+# chain's constraint carries the patched release itself.
+docutils>=0.23.1
+
 # Ceiling: filelock 4.x can truncate the mail SQLite database at shutdown.
 # mcp-agent-mail's emergency fd cleanup (storage.cleanup_leaked_lockfile_fds)
 # closes leaked lock fds without clearing filelock's per-thread context, so a
