@@ -141,6 +141,7 @@ cmd_gc_integration_tests=(
   TestGcBdCreateGraphJudgeFactsRealBd
   TestGcBdMolWispRootOnlyMintsOneWorkBead
   TestGcBdSplitJudgesMetadataAsTheStoresReadItBack
+  TestHostedSnapshotDoltRetriesALostPort
   TestInfraScopedManagedDoltPIDIdentityUnderRealSystemd
   TestInitJudgeSplitBDMatchesGcBdVerdictOnRealBinaries
   TestInitializingARealEmbeddedRigLetsItCreateGcTypedBeads

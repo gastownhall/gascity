@@ -16,10 +16,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/test/dolttest"
 )
 
 // hostedSnapshotForbiddenPorts are the ports a test must never bind or reach.
@@ -54,6 +54,26 @@ func startHostedSnapshotProcess(t *testing.T, cmd *exec.Cmd) {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
 	})
+}
+
+// startHostedSnapshotDolt starts the hosted side's dolt sql-server over
+// dataDir and stops it when the test ends. dolttest.StartSQLServer retries on a
+// new pickPort when a picked port is lost before dolt binds it.
+func startHostedSnapshotDolt(t *testing.T, doltBin, dataDir string, pickPort func() (int, error)) *dolttest.SQLServer {
+	t.Helper()
+	dolt := dolttest.StartSQLServer(t, dolttest.SQLServerSpec{
+		Dolt: doltBin,
+		Args: func(port int) []string {
+			return []string{"sql-server", "--host", "127.0.0.1", "--port", strconv.Itoa(port), "--data-dir", dataDir, "--loglevel=warning"}
+		},
+		Env:      append(os.Environ(), "DOLT_ROOT_PATH="+dataDir),
+		PickPort: pickPort,
+	})
+	t.Cleanup(func() {
+		_ = dolt.Process.Kill()
+		<-dolt.Exited
+	})
+	return dolt
 }
 
 // TestHostedSnapshotDoltRetriesALostPort holds the first picked port with a
@@ -123,21 +143,9 @@ func TestStorageSnapshotHostedBdWorkStore(t *testing.T) {
 
 	// The hosted side: Dolt, a bd workspace on it, and bd serve.
 	dataDir := t.TempDir()
-	port := hostedSnapshotFreePort(t)
-	dolt := exec.Command(doltBin, "sql-server", "--host", "127.0.0.1", "--port", strconv.Itoa(port), "--data-dir", dataDir, "--loglevel=warning")
-	dolt.Env = append(os.Environ(), "DOLT_ROOT_PATH="+dataDir)
-	startHostedSnapshotProcess(t, dolt)
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		if conn, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(port), time.Second); err == nil {
-			_ = conn.Close()
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("dolt sql-server on %d never listened", port)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	port := startHostedSnapshotDolt(t, doltBin, dataDir, func() (int, error) {
+		return hostedSnapshotFreePort(t), nil
+	}).Port
 	server := t.TempDir()
 	if out, err := exec.Command("git", "-C", server, "init", "-q", ".").CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v\n%s", err, out)
