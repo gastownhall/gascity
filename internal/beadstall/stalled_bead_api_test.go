@@ -2,6 +2,8 @@ package beadstall_test
 
 import (
 	"errors"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -354,6 +356,91 @@ func TestEpisodeStorePropagatesStoreErrorsWithContext(t *testing.T) {
 			for _, part := range parts {
 				if !strings.Contains(err.Error(), part) {
 					t.Errorf("error %q omits %q", err, part)
+				}
+			}
+		})
+	}
+}
+
+// Observe writes at the persistence boundary as well as the complete store
+// snapshot, so rejecting a bad value after an attempted upsert cannot pass.
+type episodeWriteObserver struct {
+	beads.Store
+	writes int
+}
+
+func (s *episodeWriteObserver) Create(b beads.Bead) (beads.Bead, error) {
+	s.writes++
+	return s.Store.Create(b)
+}
+
+func (s *episodeWriteObserver) SetMetadataBatch(id string, meta map[string]string) error {
+	s.writes++
+	return s.Store.SetMetadataBatch(id, meta)
+}
+
+func TestEpisodeStoreRejectsInvalidDispositionBeforeWriting(t *testing.T) {
+	for _, value := range []beadstall.AlertDisposition{"", "unknown"} {
+		for _, seeded := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%q/seeded_%v", value, seeded), func(t *testing.T) {
+				raw := beads.NewMemStore()
+				observed := &episodeWriteObserver{Store: raw}
+				store := beadstall.NewEpisodeStore(beads.WorkStore{Store: observed})
+				now := time.Date(2026, time.December, 5, 12, 0, 0, 0, time.UTC)
+				valid := beadstall.Episode{BeadID: "ga-target", Priority: 1, LastKnownUpdatedAt: now.Add(-time.Hour), FirstStaleAt: now, AlertDisposition: beadstall.AlertPending}
+				if seeded {
+					if err := store.Save(valid); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before, err := raw.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				observed.writes = 0
+				invalid := valid
+				invalid.AlertDisposition = value
+				err = store.Save(invalid)
+				if err == nil || !strings.Contains(err.Error(), valid.BeadID) || !strings.Contains(err.Error(), fmt.Sprintf("%q", value)) {
+					t.Errorf("Save invalid disposition = %v, want contextual bead/value error", err)
+				}
+				if observed.writes != 0 {
+					t.Errorf("invalid Save attempted %d persistence writes", observed.writes)
+				}
+				after, err := raw.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(after, before) {
+					t.Errorf("invalid Save changed persisted records: before %+v after %+v", before, after)
+				}
+				got, ok, err := store.Load(valid.BeadID)
+				if seeded {
+					if err != nil || !ok || !reflect.DeepEqual(got, valid) {
+						t.Errorf("seeded valid episode changed: %+v,%v,%v", got, ok, err)
+					}
+				} else if err != nil || ok {
+					t.Errorf("invalid create left an episode: %+v,%v,%v", got, ok, err)
+				}
+			})
+		}
+	}
+}
+
+func TestEpisodeStoreAcceptsEveryKnownDisposition(t *testing.T) {
+	for _, value := range []beadstall.AlertDisposition{beadstall.AlertNone, beadstall.AlertPending, beadstall.AlertSent} {
+		t.Run(string(value), func(t *testing.T) {
+			store := beadstall.NewEpisodeStore(beads.WorkStore{Store: beads.NewMemStore()})
+			now := time.Date(2026, time.December, 5, 12, 0, 0, 0, time.UTC)
+			want := beadstall.Episode{BeadID: "ga-target", Priority: 1, LastKnownUpdatedAt: now.Add(-time.Hour), FirstStaleAt: now, AlertDisposition: value}
+			for _, priority := range []int{1, 0} {
+				want.Priority = priority
+				if err := store.Save(want); err != nil {
+					t.Fatal(err)
+				}
+				got, ok, err := store.Load(want.BeadID)
+				if err != nil || !ok || !reflect.DeepEqual(got, want) {
+					t.Errorf("round trip = %+v,%v,%v, want %+v", got, ok, err, want)
 				}
 			}
 		})

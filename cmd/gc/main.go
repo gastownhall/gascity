@@ -246,9 +246,14 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
 			return code
 		}
 	}
-	if target, _, findErr := root.Find(args); findErr == nil && invocationStoreMemoEligible(target) {
-		endStoreMemo := beginInvocationStoreMemo()
-		defer endInvocationStoreMemoLogged(endStoreMemo, stderr)
+	if target, _, findErr := root.Find(args); findErr == nil {
+		if invocationStoreMemoEligible(target) {
+			endStoreMemo := beginInvocationStoreMemo()
+			defer endInvocationStoreMemoLogged(endStoreMemo, stderr)
+		}
+		if invocationBdReadMemoEligible(target) {
+			defer installInvocationBdReadMemo()()
+		}
 	}
 	executedCommand, executeErr := root.ExecuteC()
 	lifecycle.attemptFinalOutcome(resolveProductMetricsFinalOutcome(executedCommand, classification))
@@ -1209,7 +1214,7 @@ func rigFromCwdDir(cityPath, cwd string, mode contextResolutionMode) string {
 	if mode.advisory || mode.cityOnly {
 		return ""
 	}
-	cfg, err := loadCityConfig(cityPath, io.Discard)
+	cfg, err := loadCityConfigForRigScan(cityPath)
 	if err != nil {
 		return ""
 	}
@@ -1399,12 +1404,28 @@ func siteBindingHasCandidate(city supervisor.CityEntry, siteBinding *config.Site
 }
 
 // loadRegisteredCityConfig loads one registered city's config for a rig-binding
-// scan. An advisory scan refuses to wait on the repo-cache lock, and takes
-// builtin packs as they already are on disk — the same staleness window shell
-// completion has always accepted.
+// scan. The scan only reads which rigs a city declares, so neither mode runs
+// the builtin-pack refresh; the command that operates the resolved city does
+// its own full load. An advisory scan additionally refuses to wait on the
+// repo-cache lock, and takes builtin packs as they already are on disk — the
+// same staleness window shell completion has always accepted.
 func loadRegisteredCityConfig(cityPath string, mode contextResolutionMode) (*config.City, error) {
 	if mode.advisory {
 		return loadCityConfigAdvisory(cityPath)
+	}
+	return loadCityConfigForRigScan(cityPath)
+}
+
+// loadCityConfigForRigScan reads a city's rigs without the builtin-pack
+// refresh. If composition over the on-disk caches fails, it falls back to the
+// full load, whose refresh can heal a rejected cache, as the scan always could.
+func loadCityConfigForRigScan(cityPath string) (*config.City, error) {
+	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+	if err == nil {
+		return cfg, nil
+	}
+	if _, ok := missingRootCityTOML(err, cityPath); ok {
+		return nil, err
 	}
 	return loadCityConfig(cityPath, io.Discard)
 }
