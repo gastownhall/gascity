@@ -3096,7 +3096,7 @@ func isTransientNotificationBead(b beads.Bead) bool {
 // dispatch gate and the stale-wisp sweeper need only the answer, while the
 // workflow delete guard also needs the ids so its refusal can name the steps.
 func storeHasOpenDescendants(store beads.Store, rootID string, skip func(beads.Bead) bool) (bool, error) {
-	open, err := storeOpenDescendantIDs(store, rootID, skip)
+	open, err := storeOpenDescendantIDsQuery(store, rootID, skip, true)
 	return len(open) > 0, err
 }
 
@@ -3127,12 +3127,19 @@ func storeHasOpenDescendants(store beads.Store, rootID string, skip func(beads.B
 // back to the authoritative tree walk before reporting the root idle, so
 // single-flight is never weakened for un-stamped or partial-stamp data.
 func storeOpenDescendantIDs(store beads.Store, rootID string, skip func(beads.Bead) bool) ([]string, error) {
+	return storeOpenDescendantIDsQuery(store, rootID, skip, false)
+}
+
+func storeOpenDescendantIDsQuery(store beads.Store, rootID string, skip func(beads.Bead) bool, existenceOnly bool) ([]string, error) {
 	reader := beads.HandlesFor(store).Live
-	members, err := reader.List(beads.ListQuery{
-		Metadata:      map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
-		IncludeClosed: true,
-		TierMode:      beads.TierBoth,
-	})
+	query := beads.ListQuery{
+		Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
+		TierMode: beads.TierBoth,
+	}
+	if existenceOnly && skip == nil {
+		query.Limit = 1
+	}
+	members, err := reader.List(query)
 	if err != nil {
 		return nil, fmt.Errorf("listing wisp members of %s: %w", rootID, err)
 	}
