@@ -529,9 +529,6 @@ func normalizeProviderLayerArgsForSchema(spec ProviderSpec, schema []ProviderOpt
 		return spec
 	}
 	allFlags := CollectAllSchemaFlags(schema)
-	if len(allFlags) == 0 {
-		return spec
-	}
 	defaults := cloneStringMap(spec.OptionDefaults)
 	if defaults == nil {
 		defaults = make(map[string]string)

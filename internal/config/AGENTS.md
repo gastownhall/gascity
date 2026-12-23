@@ -61,6 +61,14 @@ its TOML key in `siteBindingKeyOwners` / `rigSiteBindingKeyOwners` and patch it
 only in that owning writer. `TestSiteBindingFieldsHaveWriterOwner` fails on an
 unregistered field.
 
+## Schema-managed flags leave provider and agent args
+
+Resolution moves every flag the options schema manages out of `args` and
+`args_append` into the option defaults, including a value that only an open
+option's `FlagTemplate` renders. Do that through `stripArgsSlice`: matching
+`Choices` alone leaves such a value literal, and the launch line then names the
+option twice.
+
 ## Implicit agents carry no prompt_template
 
 `InjectImplicitAgents` leaves `PromptTemplate` empty. The startup prompt of an

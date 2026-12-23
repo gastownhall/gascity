@@ -415,3 +415,45 @@ func TestResolveProviderOpenArgsPlatformGuard(t *testing.T) {
 	}
 	assertOpenArgsNormalized(t, rp, "model", value, []string{"--model", value})
 }
+
+func TestResolveProviderOpenArgsCuratedNameExpandsOnce(t *testing.T) {
+	provider := openArgsProvider()
+	provider.OptionsSchema[0].Choices = append(provider.OptionsSchema[0].Choices, OptionChoice{
+		Value: "short", FlagArgs: []string{"--model", "canonical-id"},
+	})
+	provider.ArgsAppend = []string{"--model", "short"}
+	rp := resolveOpenArgs(t, &Agent{Name: "scout", Provider: "fixture"}, map[string]ProviderSpec{"fixture": provider})
+	assertOpenArgsNormalized(t, rp, "model", "short", []string{"--model", "canonical-id"})
+}
+
+func TestResolveProviderOpenArgsBareGroupedIDIsKept(t *testing.T) {
+	// Half of a curated group, with no other half: the id still renders through
+	// the template, without the group's other flag.
+	provider := openArgsProvider()
+	provider.OptionsSchema[0].Choices = append(provider.OptionsSchema[0].Choices, OptionChoice{
+		Value: "bundle", FlagArgs: []string{"--provider", "fixture", "--model", "bundle-id"},
+	})
+	provider.ArgsAppend = []string{"--model", "bundle-id"}
+	rp := resolveOpenArgs(t, &Agent{Name: "scout", Provider: "fixture"}, map[string]ProviderSpec{"fixture": provider})
+	assertOpenArgsNormalized(t, rp, "model", "bundle-id", []string{"--model", "bundle-id"})
+	if command, err := ProviderTemplateCommand(rp, "", nil, nil); err != nil || strings.Contains(command, "--provider") {
+		t.Errorf("template command = %q, error %v, want no --provider", command, err)
+	}
+}
+
+func TestResolveProviderOpenArgsCuratedNameNotWidened(t *testing.T) {
+	for name, flags := range map[string][]string{
+		"adds a flag":    {"--provider", "fixture", "--model", "bundle-id"},
+		"emits no flags": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			provider := openArgsProvider()
+			provider.OptionsSchema[0].Choices = append(provider.OptionsSchema[0].Choices, OptionChoice{Value: "named", FlagArgs: flags})
+			provider.ArgsAppend = []string{"--model", "named"}
+			rp := resolveOpenArgs(t, &Agent{Name: "scout", Provider: "fixture"}, map[string]ProviderSpec{"fixture": provider})
+			if !slices.Equal(rp.Args, provider.ArgsAppend) || rp.EffectiveDefaults["model"] != "listed-a" {
+				t.Errorf("Args = %v, defaults = %v, want the raw name kept literal and listed-a default", rp.Args, rp.EffectiveDefaults)
+			}
+		})
+	}
+}

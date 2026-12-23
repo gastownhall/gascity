@@ -856,9 +856,18 @@ func TestResolveProviderQuotesMetacharacterArgs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveProvider: %v", err)
 	}
-	want := "codex --model 'sonnet[1m]' --message 'it'\\''s ready'"
+	want := "codex --message 'it'\\''s ready'"
 	if got := rp.CommandString(); got != want {
 		t.Errorf("CommandString() = %q, want %q", got, want)
+	}
+	// --model is schema-managed even for an unlisted id, so it moves from args
+	// to the option defaults; the launch command must still quote it.
+	command, err := ProviderTemplateCommand(rp, "", nil, nil)
+	if err != nil {
+		t.Fatalf("ProviderTemplateCommand: %v", err)
+	}
+	if !strings.Contains(command, " --model 'sonnet[1m]'") || strings.Count(command, "--model") != 1 {
+		t.Errorf("template command = %q, want --model 'sonnet[1m]' exactly once", command)
 	}
 }
 

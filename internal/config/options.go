@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -498,13 +499,12 @@ func StripFlags(command string, flags [][]string) string {
 	return shellquote.Join(result)
 }
 
-// stripArgsSlice removes known flag sequences from an args slice.
-// Same logic as StripFlags but operates on []string directly instead
-// of a shell-quoted command string. Flag sequences are matched greedily
-// in declaration order.
+// stripArgsSlice removes schema-managed flags from an args slice: the known
+// flag sequences, matched greedily in declaration order as StripFlags does, and
+// any other value an open option's FlagTemplate renders.
 //
-// When a flag is stripped and it maps to a known choice value, if
-// inferDefaults is non-nil the inferred value is set. Explicit provider args
+// When a flag is stripped and it maps to an option value, if inferDefaults is
+// non-nil the inferred value is set. Explicit provider args
 // are the leaf layer in provider inheritance, so they must override defaults
 // inherited from a base provider.
 func stripArgsSlice(args []string, flags [][]string, schema []ProviderOption, inferDefaults map[string]string) []string {
@@ -515,35 +515,67 @@ func stripArgsSlice(args []string, flags [][]string, schema []ProviderOption, in
 		inferChoicesFromArgs(schema, args, inferDefaults)
 	}
 	result := make([]string, 0, len(args))
-	i := 0
-	for i < len(args) {
-		matched := false
-		for _, seq := range flags {
-			if len(seq) == 0 {
-				continue
-			}
-			if i+len(seq) > len(args) {
-				continue
-			}
-			match := true
-			for j, part := range seq {
-				if args[i+j] != part {
-					match = false
-					break
-				}
-			}
-			if match {
-				i += len(seq)
-				matched = true
-				break
-			}
+	for i := 0; i < len(args); {
+		if n := managedRunLength(schema, flags, args, i); n > 0 {
+			i += n
+			continue
 		}
-		if !matched {
-			result = append(result, args[i])
-			i++
-		}
+		result = append(result, args[i])
+		i++
 	}
 	return result
+}
+
+// managedRunLength reports how many tokens at start make up one schema-managed
+// flag, or zero. Declared sequences are tried first so curated flag groups keep
+// their own shape; open option values come second.
+func managedRunLength(schema []ProviderOption, flags [][]string, args []string, start int) int {
+	for _, seq := range flags {
+		if tokenSequenceMatchesAt(args, start, seq, nil) {
+			return len(seq)
+		}
+	}
+	match, _ := openValueMatchAt(schema, args, start, nil)
+	return match.length
+}
+
+// openValueMatchAt reports the open option value rendered by the tokens at
+// start, such as a model id the curated Choices do not list.
+func openValueMatchAt(schema []ProviderOption, args []string, start int, covered []bool) (choiceMatch, bool) {
+	for _, opt := range schema {
+		if !IsOpenOption(opt) || !tokenSequenceShapeMatchesAt(args, start, opt.FlagTemplate, covered) {
+			continue
+		}
+		run := args[start : start+len(opt.FlagTemplate)]
+		if value, ok := openValueFromRun(opt, run); ok {
+			return choiceMatch{key: opt.Key, value: value, length: len(run)}, true
+		}
+	}
+	return choiceMatch{}, false
+}
+
+// openValueFromRun reads the value out of a token run shaped like opt's
+// FlagTemplate. It refuses a value that is missing, flag-like or still
+// templated, one that does not render exactly that run, and one OptionFlagArgs
+// cannot honor. A curated choice of the same name wins over the template (an
+// alias expands to its canonical id), so it also refuses a choice that would
+// emit no flag, or more flag groups than the args asked for.
+func openValueFromRun(opt ProviderOption, run []string) (string, bool) {
+	var value string
+	for i, tok := range opt.FlagTemplate {
+		if before, after, found := strings.Cut(tok, OptionValuePlaceholder); found {
+			value = strings.TrimSuffix(strings.TrimPrefix(run[i], before), after)
+			break
+		}
+	}
+	if value == "" || strings.HasPrefix(value, "-") || isTemplateToken(value) || !slices.Equal(renderFlagTemplate(opt.FlagTemplate, value), run) {
+		return "", false
+	}
+	if choice := findChoice(opt.Choices, value); choice != nil && len(splitFlagArgs(choice.FlagArgs)) != 1 {
+		return "", false
+	}
+	_, ok := OptionFlagArgs(opt, value)
+	return value, ok
 }
 
 func inferChoicesFromArgs(schema []ProviderOption, args []string, defaults map[string]string) {
@@ -554,6 +586,9 @@ func inferChoicesFromArgs(schema []ProviderOption, args []string, defaults map[s
 			continue
 		}
 		match, ok := longestChoiceMatchAt(schema, args, i, covered)
+		if !ok {
+			match, ok = openValueMatchAt(schema, args, i, covered)
+		}
 		if !ok {
 			i++
 			continue
