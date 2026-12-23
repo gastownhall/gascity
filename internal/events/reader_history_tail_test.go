@@ -498,3 +498,58 @@ func TestReadFilteredEachStreams(t *testing.T) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
+
+func TestWalkFilteredHistoryNewestMatchesFullScan(t *testing.T) {
+	path := seedHistoryTailLayout(t)
+	filter := Filter{Types: []string{BeadCreated}}
+	full, err := ReadFilteredWithInFlightContext(context.Background(), path, filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reverseEvents(full)
+	var got []Event
+	err = WalkFilteredHistoryNewest(context.Background(), path, filter, func(batch HistoryBatch) bool {
+		got = append(got, batch.Events...)
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, full) {
+		t.Fatalf("walk = %v, full newest-first = %v", got, full)
+	}
+}
+
+func TestWalkFilteredHistoryNewestStopsBeforeOldArchive(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.jsonl")
+	writeJSONLEvents(t, path, 10, 11)
+	if err := os.WriteFile(filepath.Join(dir, formatArchiveBasename(historyStamp(0), 1, 9)), []byte("bad gzip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var got []Event
+	err := WalkFilteredHistoryNewest(context.Background(), path, Filter{}, func(batch HistoryBatch) bool {
+		got = append(got, batch.Events...)
+		return false
+	})
+	if err != nil || len(got) != 2 || got[0].Seq != 11 {
+		t.Fatalf("walk = %v, %v", got, err)
+	}
+}
+
+func TestWalkFilteredHistoryNewestCancelsInsideArchive(t *testing.T) {
+	dir := t.TempDir()
+	writeHistoryArchive(t, dir, historyStamp(0), 1, 20000)
+	// The fourth context check occurs after 4096 lines inside this archive.
+	// Cancellation is deterministic, rather than raced against a timer.
+	ctx := newCancelOnNthErr(4)
+	defer ctx.cancel()
+	called := false
+	err := WalkFilteredHistoryNewest(ctx, filepath.Join(dir, "events.jsonl"), Filter{Type: "absent"}, func(HistoryBatch) bool {
+		called = true
+		return true
+	})
+	if !errors.Is(err, context.Canceled) || called {
+		t.Fatalf("err=%v, callback=%v; want cancellation during archive read", err, called)
+	}
+}
