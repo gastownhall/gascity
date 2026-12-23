@@ -1486,11 +1486,12 @@ name = "test-city"
 }
 
 func TestLoadCityConfigFSAppliesFeatureFlags(t *testing.T) {
-	formulatest.HoldV2ForTest(t)
+	formulatest.SetV2ForTest(t, false)
 	oldGraphApply := molecule.IsGraphApplyEnabled()
 	t.Cleanup(func() {
 		molecule.SetGraphApplyEnabled(oldGraphApply)
 	})
+	molecule.SetGraphApplyEnabled(false)
 
 	fs := fsys.NewFake()
 	fs.Files["/city/city.toml"] = []byte(`[workspace]
@@ -1500,6 +1501,51 @@ name = "test-city"
 	cfg, err := loadCityConfigFS(fs, "/city/city.toml")
 	if err != nil {
 		t.Fatalf("loadCityConfigFS() error = %v", err)
+	}
+	if !cfg.Daemon.FormulaV2Enabled() {
+		t.Fatalf("cfg.Daemon.FormulaV2 = false, want true")
+	}
+	if !formula.IsFormulaV2Enabled() {
+		t.Fatalf("formula.IsFormulaV2Enabled() = false, want true")
+	}
+	if !molecule.IsGraphApplyEnabled() {
+		t.Fatalf("molecule.IsGraphApplyEnabled() = false, want true")
+	}
+}
+
+// TestLoadCityConfigWithBuiltinPacksAppliesFeatureFlags is the #6236
+// regression: the supervisor's per-city loader (loadSupervisorCityConfig ->
+// loadCityConfigWithBuiltinPacks) never called applyFeatureFlags, so a
+// supervisor-run city dispatched on the sequential instantiation path
+// (graph apply disabled) until something incidental -- the first per-city
+// API request, or a reload -- flipped the process-global flag. The CLI
+// loader (loadCityConfigFS, pinned above by
+// TestLoadCityConfigFSAppliesFeatureFlags) already applied flags correctly;
+// this mirrors that test against the loader the supervisor actually uses.
+// Kept alongside its sibling here, in an already-legacy-coupled test file,
+// rather than in cmd_config_test.go: internal/testenv/legacy_flag_freeze_test.go
+// caps cmd/gc at 5 test files referencing the legacy formula_v2 mechanism, and
+// a new file would have been the 6th.
+func TestLoadCityConfigWithBuiltinPacksAppliesFeatureFlags(t *testing.T) {
+	formulatest.SetV2ForTest(t, false)
+	oldGraphApply := molecule.IsGraphApplyEnabled()
+	t.Cleanup(func() {
+		molecule.SetGraphApplyEnabled(oldGraphApply)
+	})
+	molecule.SetGraphApplyEnabled(false)
+
+	clearGCEnv(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("GC_CITY_PATH", dir)
+	if err := os.MkdirAll(".gc", 0o755); err != nil {
+		t.Fatalf("MkdirAll(.gc): %v", err)
+	}
+	writeCityToml(t, dir, "[workspace]\nname = \"test-city\"\n")
+
+	cfg, _, err := loadCityConfigWithBuiltinPacks(dir)
+	if err != nil {
+		t.Fatalf("loadCityConfigWithBuiltinPacks() error = %v", err)
 	}
 	if !cfg.Daemon.FormulaV2Enabled() {
 		t.Fatalf("cfg.Daemon.FormulaV2 = false, want true")
@@ -1640,5 +1686,25 @@ func TestConfigWarnWriter(t *testing.T) {
 	}
 	if w := configWarnWriter(false, &stderr); w != io.Writer(&stderr) {
 		t.Fatalf("human mode: writer must be stderr")
+	}
+}
+
+// The suspend help must describe what happens to a live session of a suspended
+// template: the reconciler drains it unless the session still holds open
+// assigned work (TestAllocator_UndesiredSuspendedAgentDrainsAsSuspended,
+// session_reconciler.go's "suspended" drain), and "gc hook --claim" answers
+// with a drain instead of claiming work
+// (TestHookCommandClaimSuspendedAgentAcknowledgesDrainBeforeClaim). It used to
+// say existing sessions continue running.
+func TestAgentSuspendHelpSaysLiveSessionsDrain(t *testing.T) {
+	long := newAgentSuspendCmd(io.Discard, io.Discard).Long
+	if strings.Contains(long, "continue running") {
+		t.Fatalf("suspend help still says existing sessions continue running:\n%s", long)
+	}
+	if !strings.Contains(long, "drains a live session unless it") {
+		t.Fatalf("suspend help does not say a live session is drained unless it holds open assigned work:\n%s", long)
+	}
+	if !strings.Contains(long, "gc hook --claim") {
+		t.Fatalf("suspend help does not say gc hook --claim refuses work while suspended:\n%s", long)
 	}
 }

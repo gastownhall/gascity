@@ -561,7 +561,13 @@ It declares a step's intended config/pool target in recipe metadata, for
 steps where `assignee` cannot be used (e.g. check and control-dispatch
 steps). The stampers resolve it into `gc.routed_to` before a bead is
 persisted, so no runtime demand/claim/scale reader consults it:
-`gc.routed_to` is the sole persisted routing key (ga-eld2x). A bare
+`gc.routed_to` is the sole persisted routing key (ga-eld2x).
+This scopes routing-target resolution only: metadata that records
+something about a routing event rather than a target (for example, a
+hypothetical timestamp key such as `gc.routed_at`) is not a second
+routing key and is not covered by this rule. `gc.execution_routed_to`
+(above) is different: it does carry an execution target, and survives
+only as the narrow control-dispatch exception described there. A bare
 `gc.run_target` left on a stored bead is inert authoring provenance;
 `gc doctor --fix` backfills `gc.routed_to` for any pre-migration workflow
 root that still carries only `gc.run_target`.
@@ -720,16 +726,18 @@ select the current ownership string in this order:
 5. session bead ID when no name metadata exists
 
 `BEADS_ACTOR`, API assignment normalization, hook claims, and scripted claims
-must all use that selector. One known divergence remains: `gc hook --claim` is
-origin-blind — it records a claim under the first non-empty of `GC_ALIAS` then
-`GC_SESSION_ID`, so it selects the session bead ID whenever `GC_SESSION_ID` is
-exported. For every pool-managed and `ephemeral` session that is the selector's
-own answer (step 3), but an unaliased **manual** session in template context
-claims under its bead ID while its actor stays `session_name` (step 4).
-Adoption re-stamping deliberately does not repair that case: moving the stored
-spelling would make it differ from the actor bd checks. Making
-`hookClaimAssigneeIdentity` origin-aware is the fix; until then this paragraph
-is the contract.
+must all use that selector. `gc hook --claim` reads the origin the controller
+exported (`GC_SESSION_ORIGIN`) to do so: `hookClaimAssigneeIdentity` is
+origin-aware. An unaliased **manual** session claims under its `session_name`
+(step 4), which is also its `BEADS_ACTOR`, so its claim, its close actor and the
+readers agree. Every other origin keeps the order `GC_ALIAS`, then
+`GC_SESSION_ID` (the bead ID, the selector's own answer for a pool-managed or
+`ephemeral` session, step 3), then the agent and session-name forms. An older
+claim of such a manual session that was recorded under its bead ID is moved to
+its `session_name` when the session adopts it, by compare-and-set on the
+spelling adoption read. Two rows are still open and are not covered by this
+rule: a session whose origin is `worker`, and one with no recorded origin
+(ga-8deal70o).
 
 `GC_AGENT` mirrors the selected value only for compatibility; new ownership
 logic reads `BEADS_ACTOR` or the typed session projection rather than treating
