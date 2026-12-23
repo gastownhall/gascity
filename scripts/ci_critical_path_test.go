@@ -427,6 +427,46 @@ func TestMacAcceptanceRetainsExternalBdContract(t *testing.T) {
 	}
 }
 
+// TestMacTestStepsCarryRunIdentityIntoTheWrapper pins ga-0h0f5s5s: the Mac unit
+// and cmd/gc shard steps run behind make's env -i allowlist, so the run id,
+// attempt and job reach scripts/go-test-observable (and its identity line)
+// only through EXTRA_TEST_ENV. The unit sweep calls the wrapper directly and
+// names OBSERVABLE_*; the shard runner derives those from GITHUB_*.
+func TestMacTestStepsCarryRunIdentityIntoTheWrapper(t *testing.T) {
+	wf := readCriticalPathWorkflow(t, "mac-regression.yml")
+	for _, tc := range []struct {
+		job, step string
+		want      []string
+	}{
+		{"mac-unit", "Run make test-mac", []string{
+			`OBSERVABLE_RUN_ID="$${GITHUB_RUN_ID}"`,
+			`OBSERVABLE_RUN_ATTEMPT="$${GITHUB_RUN_ATTEMPT}"`,
+			`OBSERVABLE_JOB="$${GITHUB_JOB}"`,
+		}},
+		{"mac-cmd-gc-process", "Run cmd/gc process shard", []string{
+			`GITHUB_RUN_ID="$${GITHUB_RUN_ID}"`,
+			`GITHUB_RUN_ATTEMPT="$${GITHUB_RUN_ATTEMPT}"`,
+			`GITHUB_JOB="$${GITHUB_JOB}"`,
+		}},
+	} {
+		var found bool
+		for _, step := range wf.Jobs[tc.job].Steps {
+			if step.Name != tc.step {
+				continue
+			}
+			found = true
+			for _, want := range tc.want {
+				if !strings.Contains(step.Env["EXTRA_TEST_ENV"], want) {
+					t.Errorf("%s step %q EXTRA_TEST_ENV = %q, want it to carry %s", tc.job, tc.step, step.Env["EXTRA_TEST_ENV"], want)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s has no step %q", tc.job, tc.step)
+		}
+	}
+}
+
 // TestMacRegressionGateCentralizesTierRouting asserts the centralized
 // `gate` job (ga-hd99jq D1 / ga-n7ef4e): it always runs (no `if:`, so an
 // all-skipped workflow run can no longer happen) and computes one reason

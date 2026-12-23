@@ -243,6 +243,14 @@ func runObservableCommand(t *testing.T, tmpDir, timingFile, output string, produ
 
 func runObservableCommandWithModuleStatus(t *testing.T, tmpDir, timingFile, output string, productStatus, moduleStatus int) (int, []byte) {
 	t.Helper()
+	return runObservableCommandInDir(t, repoRoot(t), tmpDir, timingFile, output, productStatus, moduleStatus)
+}
+
+// runObservableCommandInDir runs the wrapper against a fake go whose test run
+// emits output, with dir as the working directory (the checkout the wrapper
+// must bind its identity line to).
+func runObservableCommandInDir(t *testing.T, dir, tmpDir, timingFile, output string, productStatus, moduleStatus int) (int, []byte) {
+	t.Helper()
 	repoRoot := repoRoot(t)
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.Mkdir(fakeBin, 0o755); err != nil {
@@ -272,7 +280,7 @@ exit 99
 	}
 
 	cmd := scriptCommand(repoRoot, "go-test-observable", "cmd-gc-process-1-of-12", "--", "./internal/example")
-	cmd.Dir = repoRoot
+	cmd.Dir = dir
 	env := goTestScriptEnv(t, tmpDir)
 	env = replaceScriptEnv(env, "PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	for key, value := range map[string]string{
@@ -1051,5 +1059,107 @@ func TestGoTestObservableRetentionSourceGuard(t *testing.T) { // T17
 	// so the flag is pinned here.
 	if !regexp.MustCompile(`find[[:space:]]+"\$log_dir"[[:space:]]+-ignore_readdir_race[[:space:]]`).MatchString(text) {
 		t.Error("prune find must pass -ignore_readdir_race so a log a concurrent wrapper already removed counts as gone, not as a housekeeping failure")
+	}
+}
+
+// observableResultEvents is a package pair where the same test name has
+// different outcomes, a sub-second pass, a skipped parent with a passing
+// subtest, and a failed subtest.
+var observableResultEvents = strings.Join([]string{
+	`{"Time":"2026-07-14T00:00:01Z","Action":"run","Package":"example/alpha","Test":"TestQuick"}`,
+	`{"Time":"2026-07-14T00:00:02Z","Action":"pass","Package":"example/alpha","Test":"TestQuick","Elapsed":0.01}`,
+	`{"Time":"2026-07-14T00:00:03Z","Action":"pass","Package":"example/alpha","Test":"TestTable/case_one","Elapsed":0}`,
+	`{"Time":"2026-07-14T00:00:04Z","Action":"pass","Package":"example/alpha","Test":"TestTable","Elapsed":0.02}`,
+	`{"Time":"2026-07-14T00:00:05Z","Action":"skip","Package":"example/alpha","Test":"TestSkipped","Elapsed":0}`,
+	`{"Time":"2026-07-14T00:00:06Z","Action":"pass","Package":"example/alpha","Elapsed":0.3}`,
+	`{"Time":"2026-07-14T00:00:07Z","Action":"pass","Package":"example/beta","Test":"TestQuick","Elapsed":0.02}`,
+	`{"Time":"2026-07-14T00:00:08Z","Action":"fail","Package":"example/beta","Test":"TestTable/case_two","Elapsed":0.01}`,
+	`{"Time":"2026-07-14T00:00:09Z","Action":"fail","Package":"example/beta","Test":"TestTable","Elapsed":0.02}`,
+	`{"Time":"2026-07-14T00:00:10Z","Action":"fail","Package":"example/beta","Elapsed":0.4}`,
+}, "\n") + "\n"
+
+// TestGoTestObservableRetainsEveryTerminalResult pins the retained-results
+// contract (ga-0h0f5s5s): every terminal test, subtest and package event is
+// kept as one `result: <ACTION> <package> [<test>]` line naming its package,
+// short passes included, with a SKIP never rendered as a PASS and the product
+// exit status untouched.
+func TestGoTestObservableRetainsEveryTerminalResult(t *testing.T) {
+	tmpDir := t.TempDir()
+	status, out := runObservableCommandInDir(t, repoRoot(t), tmpDir, filepath.Join(tmpDir, "timing.json"), observableResultEvents, 1, 0)
+	if status != 1 {
+		t.Fatalf("observable exit = %d, want the product's 1\n%s", status, out)
+	}
+	for _, want := range []string{
+		"observable go test: result: PASS example/alpha TestQuick\n",
+		"observable go test: result: PASS example/alpha TestTable/case_one\n",
+		"observable go test: result: PASS example/alpha TestTable\n",
+		"observable go test: result: SKIP example/alpha TestSkipped\n",
+		"observable go test: result: PASS example/alpha\n",
+		"observable go test: result: PASS example/beta TestQuick\n",
+		"observable go test: result: FAIL example/beta TestTable/case_two\n",
+		"observable go test: result: FAIL example/beta TestTable\n",
+		"observable go test: result: FAIL example/beta\n",
+	} {
+		if got := strings.Count(string(out), want); got != 1 {
+			t.Errorf("want exactly one %q, got %d:\n%s", want, got, out)
+		}
+	}
+	if strings.Contains(string(out), "result: PASS example/alpha TestSkipped") {
+		t.Errorf("a skipped test was reported as PASS:\n%s", out)
+	}
+	if got := strings.Count(string(out), "observable go test: result: "); got != 9 {
+		t.Errorf("result lines = %d, want one per terminal event (9):\n%s", got, out)
+	}
+}
+
+// gitInCheckout runs git in dir with the host's Git configuration ignored and
+// returns its trimmed standard output.
+func gitInCheckout(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %v: %v", args, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// TestGoTestObservableIdentityBindsToTheActualCheckout pins the identity
+// line: it carries the run, attempt and job from the environment and the SHA
+// of the checkout the wrapper runs in, never the SHA the environment claims
+// (a dispatched run checks out an input head, not the dispatching ref).
+func TestGoTestObservableIdentityBindsToTheActualCheckout(t *testing.T) {
+	checkout := t.TempDir()
+	gitInCheckout(t, checkout, "init", "-q", ".")
+	gitInCheckout(t, checkout, "-c", "user.name=Observable Test", "-c", "user.email=observable@example.invalid", "commit", "-q", "--allow-empty", "-m", "checkout")
+	sha := gitInCheckout(t, checkout, "rev-parse", "HEAD")
+
+	tmpDir := t.TempDir()
+	status, out := runObservableCommandInDir(t, checkout, tmpDir, filepath.Join(tmpDir, "timing.json"), observableResultEvents, 0, 0)
+	if status != 0 {
+		t.Fatalf("observable exit = %d, want 0\n%s", status, out)
+	}
+	want := "observable go test: identity: checkout_sha=" + sha +
+		" run_id=42 run_attempt=3 job=cmd-gc-process shard=cmd-gc-process-1-of-12\n"
+	if got := strings.Count(string(out), want); got != 1 {
+		t.Errorf("want one identity line %q, got %d:\n%s", want, got, out)
+	}
+	if strings.Contains(string(out), "checkout_sha=deadbeef") {
+		t.Errorf("identity trusted the environment's commit SHA instead of the checkout:\n%s", out)
+	}
+}
+
+// TestGoTestObservableIdentityWithoutACheckoutSaysUnknown keeps the identity
+// line present and honest when the wrapper runs outside any git checkout.
+func TestGoTestObservableIdentityWithoutACheckoutSaysUnknown(t *testing.T) {
+	tmpDir := t.TempDir()
+	status, out := runObservableCommandInDir(t, t.TempDir(), tmpDir, filepath.Join(tmpDir, "timing.json"), observableResultEvents, 0, 0)
+	if status != 0 {
+		t.Fatalf("observable exit = %d, want 0\n%s", status, out)
+	}
+	if want := "observable go test: identity: checkout_sha=unknown run_id=42 "; !strings.Contains(string(out), want) {
+		t.Errorf("want identity line starting %q:\n%s", want, out)
 	}
 }
