@@ -11,9 +11,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
-)
 
-const driftPdeathsigHelperEnv = "GC_TEST_DRIFT_PDEATHSIG_HELPER"
+	"github.com/gastownhall/gascity/internal/bazeltest"
+)
 
 // TestDriftSupervisorSysProcAttr pins the launch attributes every
 // harness-spawned drift supervisor gets: its own process group, the
@@ -50,7 +50,10 @@ func TestDriftSupervisorDiesWithParent(t *testing.T) {
 		t.Skip("helper-process mode")
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestDriftPdeathsigHelperParent$")
-	cmd.Env = append(os.Environ(), driftPdeathsigHelperEnv+"=1")
+	// The test binary re-executes itself: without the runner's shard and
+	// report variables stripped, the helper test can fall in another shard
+	// and never run.
+	cmd.Env = append(bazeltest.HelperProcessEnv(os.Environ()), driftPdeathsigHelperEnv+"=1")
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)

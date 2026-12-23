@@ -104,10 +104,19 @@ const (
 // tmux socket parent dir for the binary's lifetime; see TestMain.
 var tmuxSocketAliveSentinel *os.File
 
+// driftPdeathsigHelperEnv marks a re-executed test binary as the spawning
+// side of TestDriftSupervisorDiesWithParent.
+const driftPdeathsigHelperEnv = "GC_TEST_DRIFT_PDEATHSIG_HELPER"
+
 // TestMain builds the gc binary and runs pre/post sweeps of orphan sessions.
 func TestMain(m *testing.M) {
 	if os.Getenv("GC_INTEGRATION_SUPERVISOR_STOP_HELPER") == "1" {
 		select {}
+	}
+	// The parent-death helper is this binary re-executed, then SIGKILLed: run
+	// it without suite setup, whose temp dirs no defer would remove.
+	if os.Getenv(driftPdeathsigHelperEnv) != "" {
+		os.Exit(m.Run())
 	}
 
 	// Every env this suite builds starts from os.Environ(); drop the shell's
