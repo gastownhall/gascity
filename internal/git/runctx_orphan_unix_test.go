@@ -183,3 +183,35 @@ func TestDefaultBranchCtx_PipeHeldAfterExitReturnsErrorNotMain(t *testing.T) {
 		})
 	}
 }
+
+// A clone runs git outside runCtx, so it needs the same bound: a transport
+// helper that outlives the git the deadline killed must not hold Clone open.
+func TestClone_DeadlineBoundsWaitForPipeHoldingOrphan(t *testing.T) {
+	pidCh := startOrphanFake(t,
+		"sleep 30 &\n"+
+			"echo $! > \"$GC_TEST_READY_FIFO\"\n"+
+			"exec sleep 60\n")
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Clone(ctx, "https://example.invalid/x.git", filepath.Join(t.TempDir(), "dst"), CloneOptions{})
+	}()
+
+	waitOrphanPid(t, pidCh)
+	start := time.Now()
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Clone succeeded after its context was cancelled")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("Clone still waiting %s after cancel: a deadline-carrying ctx must bound the wait for a pipe holder", time.Since(start))
+	}
+	if elapsed := time.Since(start); elapsed >= 10*time.Second {
+		t.Fatalf("Clone returned %s after cancel, want under 10s (WaitDelay bound, orphan lives 30s)", elapsed)
+	}
+}
