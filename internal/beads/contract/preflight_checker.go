@@ -729,7 +729,7 @@ func newerSemverCompatibleBD(bdVersion, libraryVersion string) bool {
 // same-series pin move must re-prove the schema premise for its own pair.
 //
 // gascity's own pins do not currently produce that pairing (BD_VERSION and
-// BD_CURRENT_VERSION are both v1.4.0), so this widening is not load-bearing
+// BD_CURRENT_VERSION are both v1.4.2), so this widening is not load-bearing
 // for the current bump. It is kept so that an operator running a bd from
 // elsewhere in a series whose schema identity has been checked is not refused
 // a native store for a skew that pair does not carry.
