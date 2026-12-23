@@ -95,7 +95,7 @@ func fakeDoltHeader(logPath, branch string) string {
 
 func installFFFakeDolt(t *testing.T, dir, body string) string {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake dolt: %v", err)
 	}
 	return filepath.Join(dir, "dolt.log")
@@ -413,7 +413,7 @@ case "$*" in
 esac
 exit 0
 `
-	if err := os.WriteFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(dir, "dolt"), []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake dolt: %v", err)
 	}
 }
