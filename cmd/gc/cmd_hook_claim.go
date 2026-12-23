@@ -1146,7 +1146,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		// worker a step under a root that settled in between.
 		stopped, err = hookClaimWorkflowStop(ctx, claimed, claimed.Assignee, opts, ops, dir, stderr)
 		if err != nil {
-			return hookClaimResult{terminal: true, code: reportClaimWorkQueryFailure(err, stderr)}
+			return hookClaimResult{terminal: true, code: unwindPostClaimAncestryFailure(claimed, err, opts, ops, dir, stderr)}
 		}
 		if stopped {
 			continue
@@ -1346,7 +1346,7 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		// Re-check across the CAS, as the ready tier does.
 		stopped, err = hookClaimWorkflowStop(ctx, claimed, claimed.Assignee, opts, ops, dir, stderr)
 		if err != nil {
-			return hookClaimResult{terminal: true, code: reportClaimWorkQueryFailure(err, stderr)}
+			return hookClaimResult{terminal: true, code: unwindPostClaimAncestryFailure(claimed, err, opts, ops, dir, stderr)}
 		}
 		if stopped {
 			continue
@@ -2020,6 +2020,14 @@ func writeHookClaimResultLine(result hookClaimJSONResult, jsonOut bool, stdout i
 	return err
 }
 
+// unwindPostClaimAncestryFailure gives back a claim whose workflow ancestry
+// could not be read after the CAS landed. Only scoped continuation reports
+// that error; the bead is released rather than left in_progress undelivered.
+func unwindPostClaimAncestryFailure(claimed beads.Bead, err error, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) int {
+	cause := fmt.Sprintf("checking workflow ancestry after claiming %s: %v", claimed.ID, err)
+	return unwindUndeliveredHookClaim(hookClaimReleaseReasonUndelivered, cause, claimed, opts, ops, dir, hookStartedKeyFor(ops, dir, claimed.ID, hookClaimMinted), stderr)
+}
+
 // unwindUndeliveredHookClaim gives back a claim this invocation won but could
 // not hand to a live consumer, and returns the terminal exit code (always 1 —
 // the caller asked for work and is getting none).
@@ -2495,25 +2503,11 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 	}
 	assigned := make([]string, 0, len(siblings))
 	for _, sibling := range siblings {
-		if strings.TrimSpace(sibling.ID) == "" ||
-			(opts.RootBeadID != "" && (strings.TrimSpace(sibling.Metadata[beadmeta.RootBeadIDMetadataKey]) != rootID ||
-				strings.TrimSpace(sibling.Metadata[beadmeta.ContinuationGroupMetadataKey]) != group)) ||
-			sibling.Metadata[beadmeta.KindMetadataKey] == "workflow-finalize" ||
-			sibling.ID == bead.ID ||
-			strings.TrimSpace(sibling.Assignee) != "" ||
-			!strings.EqualFold(strings.TrimSpace(sibling.Status), "open") ||
-			!hookClaimMatchesRoute(sibling, opts.RouteTargets) ||
-			hookClaimExcludesSession(sibling, opts) ||
-			// Pre-assignment is a decision about what to DO with a bead, and a
-			// canonical dispatch hold (beadmeta.DispatchHoldLabels) means the
-			// sibling's required next actor is, by construction, not this
-			// claimant — the same beadmeta.HasDispatchHold answer the hook's
-			// serve filter (isHeldHookCandidate) gives (gas-kg6, #6026).
-			beadmeta.HasDispatchHold(sibling.Labels) ||
-			// A pin runs the sibling in this seat's directory, so a sibling
-			// whose evidence binds it to another managed worktree is left
-			// routed for a seat in that worktree, as a fresh claim leaves it.
-			hookClaimWorktreeHeldElsewhere(sibling, opts.PoolSeat.WorkDir) {
+		sibling, eligible, err := currentHookContinuationSibling(ctx, sibling, bead, opts, ops, dir)
+		if err != nil {
+			return assigned, err
+		}
+		if !eligible {
 			continue
 		}
 		stopped, err := stoppedSibling(sibling)
@@ -2537,6 +2531,54 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 		assigned = append(assigned, sibling.ID)
 	}
 	return assigned, nil
+}
+
+// hookContinuationSiblingEligible reports whether sibling is an open, unowned
+// member of the served bead's continuation group that this session may pin.
+func hookContinuationSiblingEligible(sibling, bead beads.Bead, opts hookClaimOptions) bool {
+	rootID := strings.TrimSpace(bead.Metadata[beadmeta.RootBeadIDMetadataKey])
+	group := strings.TrimSpace(bead.Metadata[beadmeta.ContinuationGroupMetadataKey])
+	if strings.TrimSpace(sibling.ID) == "" ||
+		(opts.RootBeadID != "" && (strings.TrimSpace(sibling.Metadata[beadmeta.RootBeadIDMetadataKey]) != rootID ||
+			strings.TrimSpace(sibling.Metadata[beadmeta.ContinuationGroupMetadataKey]) != group)) ||
+		sibling.Metadata[beadmeta.KindMetadataKey] == "workflow-finalize" ||
+		sibling.ID == bead.ID ||
+		strings.TrimSpace(sibling.Assignee) != "" ||
+		!strings.EqualFold(strings.TrimSpace(sibling.Status), "open") ||
+		!hookClaimMatchesRoute(sibling, opts.RouteTargets) ||
+		hookClaimExcludesSession(sibling, opts) ||
+		// Pre-assignment is a decision about what to DO with a bead, and a
+		// canonical dispatch hold (beadmeta.DispatchHoldLabels) means the
+		// sibling's required next actor is, by construction, not this
+		// claimant — the same beadmeta.HasDispatchHold answer the hook's
+		// serve filter (isHeldHookCandidate) gives (gas-kg6, #6026).
+		beadmeta.HasDispatchHold(sibling.Labels) ||
+		// A pin runs the sibling in this seat's directory, so a sibling
+		// whose evidence binds it to another managed worktree is left
+		// routed for a seat in that worktree, as a fresh claim leaves it.
+		hookClaimWorktreeHeldElsewhere(sibling, opts.PoolSeat.WorkDir) {
+		return false
+	}
+	return true
+}
+
+// currentHookContinuationSibling returns the row a reservation of sibling is
+// decided on, and whether that row is eligible. A scoped reservation is fenced
+// on the row's revision, which list rows may omit and which may have moved
+// since the listing, so it re-reads the sibling from the served bead's store
+// and re-checks eligibility there. Unscoped claims pin from the listed row.
+func currentHookContinuationSibling(ctx context.Context, sibling, bead beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string) (beads.Bead, bool, error) {
+	if !hookContinuationSiblingEligible(sibling, bead, opts) {
+		return beads.Bead{}, false, nil
+	}
+	if opts.RootBeadID == "" {
+		return sibling, true, nil
+	}
+	fresh, err := ops.WorkflowStore(ctx, dir, opts.Env, bead.ID, "").Get(sibling.ID)
+	if err != nil {
+		return beads.Bead{}, false, fmt.Errorf("reading continuation sibling %s: %w", sibling.ID, err)
+	}
+	return fresh, hookContinuationSiblingEligible(fresh, bead, opts), nil
 }
 
 // retireDoneWorkflowCandidates drops every candidate this session would serve

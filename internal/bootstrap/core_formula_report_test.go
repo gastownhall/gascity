@@ -27,16 +27,21 @@ func coreFormulaSearchPaths(t *testing.T) []string {
 
 func compileCorePolecatReport(t *testing.T) *formula.Recipe {
 	t.Helper()
+	return compileCorePolecatFormula(t, "mol-polecat-report")
+}
+
+func compileCorePolecatFormula(t *testing.T, name string) *formula.Recipe {
+	t.Helper()
 	prev := formula.IsFormulaV2Enabled()
 	formula.SetFormulaV2Enabled(true)
 	t.Cleanup(func() { formula.SetFormulaV2Enabled(prev) })
 
-	recipe, err := formula.Compile(context.Background(), "mol-polecat-report", coreFormulaSearchPaths(t), map[string]string{
+	recipe, err := formula.Compile(context.Background(), name, coreFormulaSearchPaths(t), map[string]string{
 		"convoy_id":   "gc-convoy",
 		"base_branch": "main",
 	})
 	if err != nil {
-		t.Fatalf("compile mol-polecat-report: %v", err)
+		t.Fatalf("compile %s: %v", name, err)
 	}
 	return recipe
 }
@@ -80,6 +85,18 @@ func TestCoreReportAuthoredContinuation(t *testing.T) {
 		if step.Metadata["gc.continuation_group"] != "report" || step.Metadata["gc.session_affinity"] != "require" {
 			t.Errorf("step %s lacks report session affinity: %v", name, step.Metadata)
 		}
+		if strings.TrimSpace(step.Description) == "" {
+			t.Errorf("step %s has no description", name)
+		}
+	}
+	// A variant's step replaces the base step whole, so the report formula
+	// restates the base instructions to add its continuation metadata.
+	base := compileCorePolecatFormula(t, "mol-polecat-base").StepByID("mol-polecat-base.load-context")
+	if base == nil {
+		t.Fatal("mol-polecat-base is missing load-context")
+	}
+	if got := recipe.StepByID("mol-polecat-report.load-context").Description; got != base.Description {
+		t.Errorf("load-context description differs from mol-polecat-base:\n got: %s\nwant: %s", got, base.Description)
 	}
 	for _, name := range []string{"mol-polecat-report", "mol-polecat-report.workflow-finalize"} {
 		step := recipe.StepByID(name)

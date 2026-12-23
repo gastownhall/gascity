@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -116,7 +117,7 @@ func claimRootHookWorkWithRunner(workDir string, env []string, stores []hookStor
 	}
 	// Existing assignments can refuse acquisition in this root; they never
 	// supply the root selector or transfer an obligation to this workflow.
-	otherAssignment, err := hookRootOtherAssignment(stores, opts, ops)
+	otherAssignment, err := hookRootOtherAssignment(root, stores, opts, ops)
 	if err != nil {
 		return reportClaimWorkQueryFailure(err, stderr)
 	}
@@ -191,9 +192,14 @@ func claimRootHookWorkWithRunner(workDir string, env []string, stores []hookStor
 // hookRootOtherAssignment batches the session's aliases in one live read per
 // store, including open reservations. It never infers continuation intent from
 // those assignments; they can only refuse acquisition in the requested root.
-func hookRootOtherAssignment(stores []hookStore, opts hookClaimOptions, ops hookClaimOps) (bool, error) {
+// The root's own input convoy and its members are not another workflow's work:
+// a worker claims the input it is processing while it runs the steps.
+func hookRootOtherAssignment(root beads.Bead, stores []hookStore, opts hookClaimOptions, ops hookClaimOps) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), hookWorkQueryTimeout)
 	defer cancel()
+	inputs := sync.OnceValues(func() (map[string]bool, error) {
+		return hookRootInputIDs(ctx, root, stores, opts, ops)
+	})
 	read := func(list func(beads.ListQuery) ([]beads.Bead, error)) (bool, error) {
 		rows, err := list(beads.ListQuery{Assignees: opts.IdentityCandidates, TierMode: beads.TierBoth, Live: true})
 		if err != nil {
@@ -204,7 +210,13 @@ func hookRootOtherAssignment(stores []hookStore, opts hookClaimOptions, ops hook
 				continue
 			}
 			if !hookRootTerminal(b) && !hookClaimCandidateIsMessage(b) && hookClaimHasIdentity(b.Assignee, opts.IdentityCandidates) && !hookRootContains(opts.RootBeadID, b) {
-				return true, nil
+				ownInput, err := hookRootOwnsInput(b, inputs)
+				if err != nil {
+					return false, err
+				}
+				if !ownInput {
+					return true, nil
+				}
 			}
 		}
 		return false, nil
@@ -219,6 +231,46 @@ func hookRootOtherAssignment(stores []hookStore, opts hookClaimOptions, ops hook
 		return read(ops.ClassRoute.class.List)
 	}
 	return false, nil
+}
+
+// hookRootOwnsInput reports whether b is one of the requested root's inputs. A
+// bead that names a workflow root of its own is that workflow's step, never an
+// input, so it is refused without resolving the input set.
+func hookRootOwnsInput(b beads.Bead, inputs func() (map[string]bool, error)) (bool, error) {
+	if strings.TrimSpace(b.Metadata[beadmeta.RootBeadIDMetadataKey]) != "" {
+		return false, nil
+	}
+	ids, err := inputs()
+	return ids[b.ID], err
+}
+
+// hookRootInputIDs returns the IDs of root's input convoy and its members, read
+// from the first work leg that holds the convoy. Only a proven absence moves to
+// the next leg; a root without an input convoy, or one no leg holds, has none.
+func hookRootInputIDs(ctx context.Context, root beads.Bead, stores []hookStore, opts hookClaimOptions, ops hookClaimOps) (map[string]bool, error) {
+	convoyID := strings.TrimSpace(root.Metadata[beadmeta.InputConvoyIDMetadataKey])
+	if convoyID == "" {
+		return nil, nil
+	}
+	for _, st := range stores {
+		// The empty bead ID selects the work leg on a split city.
+		store := ops.WorkflowStore(ctx, st.dir, st.env, "", opts.Assignee)
+		if _, err := store.Get(convoyID); errors.Is(err, beads.ErrNotFound) {
+			continue
+		} else if err != nil {
+			return nil, fmt.Errorf("reading workflow %s input convoy %s: %w", root.ID, convoyID, err)
+		}
+		members, err := listConvoyChildren(store, convoyID, true)
+		if err != nil {
+			return nil, fmt.Errorf("reading workflow %s input: %w", root.ID, err)
+		}
+		ids := map[string]bool{convoyID: true}
+		for _, member := range members {
+			ids[member.ID] = true
+		}
+		return ids, nil
+	}
+	return nil, nil
 }
 
 func readHookRoot(stores []hookStore, opts hookClaimOptions, ops hookClaimOps) (beads.Bead, hookStore, error) {

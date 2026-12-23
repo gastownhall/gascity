@@ -406,6 +406,12 @@ func TestHookRootDomainReadFailures(t *testing.T) {
 				if tier != "existing" && strings.Contains(fault, "before claim") && len(*claims) != 0 {
 					t.Fatalf("claimed before resolving domain state: %v", *claims)
 				}
+				if tier != "existing" && fault == "ancestry before delivery" {
+					got, err := store.Get(step.ID)
+					if err != nil || got.Status != "open" || got.Assignee != "" {
+						t.Fatalf("claim not given back: bead=%+v err=%v", got, err)
+					}
+				}
 				got, err := store.Get(sibling.ID)
 				if err != nil || got.Assignee != "" {
 					t.Fatalf("reserved sibling after unresolved read: %+v err=%v", got, err)
@@ -586,7 +592,9 @@ func TestHookRootMissingAncestry(t *testing.T) {
 					ops.StampSessionClaim = func(string, string) error { published = append(published, "session stamp"); return nil }
 					ops.PublishRunMap = func(string, string, ...string) error { published = append(published, "run map"); return nil }
 					ops.EmitExecutionStepStarted = func(beads.Bead, string, []string, string) { published = append(published, "step started") }
+					released := []string{}
 					ops.Release = func(_ context.Context, _ string, _ []string, id, _ string) (bool, error) {
+						released = append(released, id)
 						status, owner := "open", ""
 						return true, store.Update(id, beads.UpdateOpts{Status: &status, Assignee: &owner})
 					}
@@ -611,6 +619,12 @@ func TestHookRootMissingAncestry(t *testing.T) {
 					}
 					if len(*claims) != wantClaims {
 						t.Fatalf("claims=%v, want %d before failure", *claims, wantClaims)
+					}
+					if phase == "after CAS" {
+						got, err := store.Get(step.ID)
+						if len(released) != 1 || released[0] != step.ID || err != nil || got.Status != "open" || got.Assignee != "" {
+							t.Fatalf("claim not given back: released=%v bead=%+v err=%v", released, got, err)
+						}
 					}
 					if sibling.ID != "" {
 						got, err := store.Get(sibling.ID)
@@ -825,5 +839,159 @@ func TestHookRootRefusesWorktree(t *testing.T) {
 	}
 	if out.Len() != 0 {
 		t.Fatalf("refused options produced a result: %s", &out)
+	}
+}
+
+// bd list rows carry no revision, so a scoped reservation must fence on the
+// stored row rather than on the listed one.
+func TestHookRootReservationReadsStoredSibling(t *testing.T) {
+	str := func(s string) *string { return &s }
+	for _, tc := range []struct {
+		name     string
+		change   beads.UpdateOpts
+		reserved bool
+	}{
+		{"list row without revision", beads.UpdateOpts{Title: str("touched")}, true},
+		{"another owner", beads.UpdateOpts{Assignee: str("another-seat")}, false},
+		{"hold", beads.UpdateOpts{Labels: []string{beadmeta.HoldExternalLabel}}, false},
+		{"excluded claimant", beads.UpdateOpts{Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "seat"}}, false},
+		{"different group", beads.UpdateOpts{Metadata: map[string]string{beadmeta.ContinuationGroupMetadataKey: "other"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claimed, listed := scopedHookBead("step-a", "root-a", "in_progress", "seat"), scopedHookBead("next-a", "root-a", "open", "")
+			opts, ops, _, _ := scopedHookFixture(t, "open", []beads.Bead{claimed, scopedHookBead("next-a", "root-a", "open", "")})
+			opts.SessionID = "session-a"
+			store := ops.WorkflowStore(context.Background(), "/rig", nil, "", "")
+			if err := store.Update("next-a", tc.change); err != nil {
+				t.Fatal(err)
+			}
+			before, err := store.Get("next-a")
+			if err != nil || before.Revision == 0 || listed.Revision != 0 {
+				t.Fatalf("stored revision=%d listed revision=%d err=%v, want nonzero and zero", before.Revision, listed.Revision, err)
+			}
+			ops.ListContinuation = func(context.Context, string, []string, string, string) ([]beads.Bead, error) {
+				return []beads.Bead{listed}, nil
+			}
+			assigned, err := preassignHookContinuationGroup(claimed, opts, ops, "/rig")
+			if err != nil || (len(assigned) == 1 && assigned[0] == "next-a") != tc.reserved {
+				t.Fatalf("assigned=%v err=%v, want reserved=%v", assigned, err, tc.reserved)
+			}
+			want := before.Assignee
+			if tc.reserved {
+				want = "session-a"
+			}
+			got, err := store.Get("next-a")
+			if err != nil || got.Assignee != want {
+				t.Fatalf("sibling=%+v err=%v, want assignee %q", got, err, want)
+			}
+		})
+	}
+}
+
+func TestHookRootReservationSiblingReadFailure(t *testing.T) {
+	claimed, sibling := scopedHookBead("step-a", "root-a", "in_progress", "seat"), scopedHookBead("next-a", "root-a", "open", "")
+	opts, ops, _, _ := scopedHookFixture(t, "open", []beads.Bead{claimed, sibling})
+	store := ops.WorkflowStore(context.Background(), "/rig", nil, "", "").(*beads.MemStore)
+	failedReads, reservations := 0, []string{}
+	ops.WorkflowStore = func(context.Context, string, []string, string, string) beads.Store {
+		return &hookMissingAncestorStore{MemStore: store, missingID: "next-a", fail: true, failedReads: &failedReads, reservations: &reservations}
+	}
+	ops.ListContinuation = func(context.Context, string, []string, string, string) ([]beads.Bead, error) {
+		return []beads.Bead{sibling}, nil
+	}
+	assigned, err := preassignHookContinuationGroup(claimed, opts, ops, "/rig")
+	if !errors.Is(err, beads.ErrNotFound) || !strings.Contains(err.Error(), "next-a") || len(assigned) != 0 || len(reservations) != 0 || failedReads != 1 {
+		t.Fatalf("assigned=%v err=%v reservations=%v failedReads=%d", assigned, err, reservations, failedReads)
+	}
+}
+
+// hookInputFaultStore fails the input convoy lookup or its membership read.
+type hookInputFaultStore struct {
+	beads.Store
+	failGet, failDeps bool
+}
+
+func (s hookInputFaultStore) Get(id string) (beads.Bead, error) {
+	if s.failGet && id == "convoy-a" {
+		return beads.Bead{}, errors.New("injected convoy read failure")
+	}
+	return s.Store.Get(id)
+}
+
+func (s hookInputFaultStore) DepList(id, direction string) ([]beads.Dep, error) {
+	if s.failDeps && id == "convoy-a" {
+		return nil, errors.New("injected membership read failure")
+	}
+	return s.Store.DepList(id, direction)
+}
+
+func TestHookRootOwnInputAssignment(t *testing.T) {
+	for _, tc := range []struct {
+		name, held, heldRoot, action, reason, fault string
+		secondLeg                                   bool
+	}{
+		{name: "own input member", held: "input-a", action: "work", reason: "claimed"},
+		{name: "convoy on second leg", held: "input-a", action: "work", reason: "claimed", secondLeg: true},
+		{name: "another workflow's input", held: "input-b", action: "wait", reason: "different_workflow_assignment"},
+		{name: "member rooted elsewhere", held: "input-a", heldRoot: "root-b", action: "wait", reason: "different_workflow_assignment"},
+		{name: "convoy read failure", held: "input-a", fault: "convoy"},
+		{name: "membership read failure", held: "input-a", fault: "membership"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, ops, run, claims := scopedHookFixture(t, "open", []beads.Bead{scopedHookBead("step-a", "root-a", "open", "")})
+			steps := ops.WorkflowStore(context.Background(), "/rig", nil, "", "")
+			if err := steps.SetMetadata("root-a", beadmeta.InputConvoyIDMetadataKey, "convoy-a"); err != nil {
+				t.Fatal(err)
+			}
+			held := map[string]beads.Bead{"input-a": {ID: "input-a", Type: "task", Status: "open"}, "input-b": {ID: "input-b", Type: "task", Status: "open"}}
+			owned := held[tc.held]
+			owned.Status, owned.Assignee = "in_progress", "seat"
+			if tc.heldRoot != "" {
+				owned.Metadata = map[string]string{beadmeta.RootBeadIDMetadataKey: tc.heldRoot}
+			}
+			held[tc.held] = owned
+			// The session's input beads live on their own leg, apart from the
+			// workflow's steps, so the convoy lookup has to walk to it.
+			input := hookInputFaultStore{
+				Store: beads.NewMemStoreFrom(0, []beads.Bead{
+					{ID: "convoy-a", Type: "convoy", Status: "open"}, {ID: "convoy-b", Type: "convoy", Status: "open"}, held["input-a"], held["input-b"],
+				}, []beads.Dep{
+					{IssueID: "convoy-a", DependsOnID: "input-a", Type: "tracks"}, {IssueID: "convoy-b", DependsOnID: "input-b", Type: "tracks"},
+				}),
+				failGet: tc.fault == "convoy", failDeps: tc.fault == "membership",
+			}
+			stores := []hookStore{{dir: "/input"}, {dir: "/rig"}}
+			if tc.secondLeg {
+				stores = []hookStore{{dir: "/rig"}, {dir: "/input"}}
+			}
+			ops.WorkflowStore = func(_ context.Context, dir string, _ []string, _, _ string) beads.Store {
+				if dir == "/input" {
+					return input
+				}
+				return steps
+			}
+			read := ops.ReadWorkMeta
+			ops.ReadWorkMeta = func(ctx context.Context, dir string, env []string, id, actor string) (beads.Bead, error) {
+				if dir == "/input" {
+					return input.Store.Get(id)
+				}
+				return read(ctx, dir, env, id, actor)
+			}
+			var out, errOut bytes.Buffer
+			code := claimHookWorkWithRunner("unused generic query", "/rig", nil, stores, opts, ops, run, nil, &out, &errOut)
+			if tc.fault != "" {
+				if code == 0 || out.Len() != 0 || !strings.Contains(errOut.String(), "injected "+tc.fault) || len(*claims) != 0 {
+					t.Fatalf("code=%d out=%s err=%s claims=%v", code, &out, &errOut, *claims)
+				}
+				return
+			}
+			var got hookRootJSONResult
+			if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+				t.Fatal(err, out.String(), errOut.String())
+			}
+			if code != 0 || got.Action != tc.action || got.Reason != tc.reason {
+				t.Fatalf("code=%d result=%+v err=%s; want %s/%s", code, got, &errOut, tc.action, tc.reason)
+			}
+		})
 	}
 }
