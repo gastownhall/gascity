@@ -41,7 +41,7 @@ go_test(
     ],
     data = glob(["inventory/*.json"]) + ["//:go.mod"] + select({
         "//:gotags_integration": [
-            "@bd_bin_v1_4_0//:bd",
+            "@bd_bin_v1_4_2//:bd",
         ],
         "//conditions:default": [],
     }),
@@ -50,7 +50,7 @@ go_test(
     # the pinned binaries first on PATH (internal/testenv).
     env = select({
         "//:gotags_integration": {
-            "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_4_0//:bd)",
+            "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_4_2//:bd)",
         },
         "//conditions:default": {},
     }),
