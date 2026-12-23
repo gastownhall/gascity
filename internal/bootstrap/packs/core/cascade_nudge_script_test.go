@@ -795,3 +795,63 @@ func TestCascadeNudgeLeavesItsOwnBlockedCloseUnrecordedBesideAnotherBlocker(t *t
 		t.Fatalf("ga-blk's passing close must nudge worker-1; gc calls:\n%s", logged)
 	}
 }
+
+// A run killed partway, as its order timeout kills it, keeps the pairs it
+// has handled: the next run sees the same close again and must take up where
+// the killed one stopped, not nudge every dependent again. Both deliveries
+// and a pair only another blocker holds are handled before the kill. It lands
+// inside the third nudge, so that pair is unrecorded and the nudge is retried.
+func TestCascadeNudgeKeepsHandledPairsWhenKilled(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available; cascade-nudge-on-blocker-close.sh requires it")
+	}
+	dir := t.TempDir()
+	killPath := filepath.Join(dir, "kill")
+	if err := os.WriteFile(killPath, nil, 0o644); err != nil {
+		t.Fatalf("write kill marker: %v", err)
+	}
+	binDir, logPath := fakeGCBin(t, `case "$1" in
+events) cat '`+writeCascadeCloseEvent(t, "ga-blk")+`' ;;
+bd) case "$*" in
+    *"list ga-held "*) printf '%s\n' '[{"id":"ga-blk","status":"closed"},{"id":"ga-other","status":"open"}]' ;;
+    *direction=down*) printf '%s\n' '[]' ;;
+    *) printf '%s\n' '[
+        {"id":"ga-held","status":"open","assignee":"worker-held"},
+        {"id":"ga-dep1","status":"open","assignee":"worker-1"},
+        {"id":"ga-dep2","status":"open","assignee":"","metadata":{"gc.routed_to":"worker-2"}},
+        {"id":"ga-dep3","status":"open","assignee":"worker-3"},
+        {"id":"ga-dep4","status":"open","assignee":"worker-4"}]' ;;
+    esac ;;
+session)
+    if [ "$2 $3" = "nudge worker-3" ] && [ -e '`+killPath+`' ]; then
+        kill -9 "$PPID"
+        exit 1
+    fi ;;
+esac
+exit 0
+`)
+	stateDir := filepath.Join(dir, "state")
+	if out, err := runCascadeNudge(t, binDir, stateDir); err == nil {
+		t.Fatalf("the first run must be killed at its third nudge; output:\n%s", out)
+	}
+	if got, logged := countNudges(t, logPath); got != 3 {
+		t.Fatalf("nudges begun by the killed run = %d, want 3; gc calls:\n%s", got, logged)
+	}
+
+	if err := os.Remove(killPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(logPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runCascadeNudge(t, binDir, stateDir); err != nil {
+		t.Fatalf("second run: cascade-nudge-on-blocker-close.sh failed: %v\n%s", err, out)
+	}
+	got, logged := countNudges(t, logPath)
+	if got != 2 || countNudgesTo(t, logPath, "worker-3") != 1 || countNudgesTo(t, logPath, "worker-4") != 1 {
+		t.Fatalf("the second run must nudge only worker-3 and worker-4, once each; gc calls:\n%s", logged)
+	}
+	if strings.Contains(logged, "list ga-held ") {
+		t.Fatalf("the killed run recorded ga-held's pair; its blockers must not be read again; gc calls:\n%s", logged)
+	}
+}
