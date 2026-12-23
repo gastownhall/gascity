@@ -331,6 +331,23 @@ func (s *Store) SetOutcome(runID string, outcome RunOutcome) error {
 	return nil
 }
 
+// FinishRun records a finished run in one write: the outcome labels, the
+// close_reason metadata CloseRun and CloseRuns stamp, and the close itself. On a
+// bd-backed store that is one bd process, where SetOutcome followed by CloseRuns
+// is three. A failed write leaves the run open, so the caller can still stamp
+// the outcome and close it with those two.
+func (s *Store) FinishRun(runID string, outcome RunOutcome, reason string) error {
+	closed := "closed"
+	if err := s.store.Update(runID, beads.UpdateOpts{
+		Status:   &closed,
+		Labels:   outcome.Labels(),
+		Metadata: map[string]string{"close_reason": reason},
+	}); err != nil {
+		return fmt.Errorf("finishing order run %q: %w", runID, err)
+	}
+	return nil
+}
+
 // SetCursor stamps the event cursor as the label pair (order:<scoped>,
 // seq:<N>) on an existing tracking bead. Replaces the cursor-persist Update
 // sites in order_dispatch.go.

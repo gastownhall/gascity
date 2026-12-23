@@ -115,6 +115,38 @@ func TestSetCursorLabelPair(t *testing.T) {
 	}
 }
 
+// TestFinishRunIsOneWrite proves FinishRun leaves the row SetOutcome and
+// CloseRuns leave, in a single store write.
+func TestFinishRunIsOneWrite(t *testing.T) {
+	st, rec := recordingOrdersStore()
+	run, err := st.CreateRun("rig/agent", RunOpts{})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	rec.Reset()
+
+	if err := st.FinishRun(run.ID, RunOutcomeExec, "order dispatch completed"); err != nil {
+		t.Fatalf("FinishRun: %v", err)
+	}
+	calls := rec.Calls()
+	if len(calls) != 1 || calls[0].Op != "Update" {
+		t.Fatalf("calls = %+v, want one Update", calls)
+	}
+	got, err := st.store.Get(run.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Status != "closed" {
+		t.Errorf("status = %q, want closed", got.Status)
+	}
+	if want := []string{"order-run:rig/agent", "order-tracking", "exec"}; !reflect.DeepEqual(got.Labels, want) {
+		t.Errorf("labels = %v, want %v", got.Labels, want)
+	}
+	if got.Metadata["close_reason"] != "order dispatch completed" {
+		t.Errorf("close_reason = %q", got.Metadata["close_reason"])
+	}
+}
+
 // TestCloseRunStampsReasonThenCloses proves CloseRun stamps close_reason then
 // closes — matching cmd_order.go's SetMetadata(close_reason)+Close.
 func TestCloseRunStampsReasonThenCloses(t *testing.T) {
