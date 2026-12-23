@@ -56,6 +56,35 @@ func startHostedSnapshotProcess(t *testing.T, cmd *exec.Cmd) {
 	})
 }
 
+// TestHostedSnapshotDoltRetriesALostPort holds the first picked port with a
+// listener, as another process does when it takes the port between the probe
+// and dolt's bind, and checks that the hosted side's dolt comes up on a later
+// pick.
+func TestHostedSnapshotDoltRetriesALostPort(t *testing.T) {
+	doltBin, err := exec.LookPath("dolt")
+	if err != nil {
+		t.Skip("dolt not installed")
+	}
+	configureTestDoltIdentityEnv(t)
+	lostPort := hostedSnapshotFreePort(t)
+	held, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(lostPort))
+	if err != nil {
+		t.Fatalf("holding port %d: %v", lostPort, err)
+	}
+	t.Cleanup(func() { _ = held.Close() })
+	picks := 0
+	dolt := startHostedSnapshotDolt(t, doltBin, t.TempDir(), func() (int, error) {
+		picks++
+		if picks == 1 {
+			return lostPort, nil
+		}
+		return hostedSnapshotFreePort(t), nil
+	})
+	if picks < 2 || dolt.Port == lostPort {
+		t.Fatalf("dolt is on port %d after %d picks, want a later pick than the held port %d", dolt.Port, picks, lostPort)
+	}
+}
+
 // TestStorageSnapshotHostedBdWorkStore is the hosted-bd row of the design's
 // table, against a real `bd serve`: a Dolt sql-server on a free port, a bd
 // workspace on it in server mode, `bd serve` over that workspace, and the city
