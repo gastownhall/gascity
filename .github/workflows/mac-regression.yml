@@ -304,6 +304,13 @@ jobs:
           bd-version: ${{ env.BD_VERSION }}
           install-claude-cli: "false"
       - name: Run make test-mac
+        env:
+          # make's env -i allowlist drops the runner's variables; the wrapper's
+          # identity line (run, attempt, job) reaches it only through here.
+          EXTRA_TEST_ENV: >-
+            OBSERVABLE_RUN_ID="$${GITHUB_RUN_ID}"
+            OBSERVABLE_RUN_ATTEMPT="$${GITHUB_RUN_ATTEMPT}"
+            OBSERVABLE_JOB="$${GITHUB_JOB}"
         run: make test-mac
 
   # cmd/gc unit/process tests — sharded 12-way so each shard comfortably fits
@@ -337,6 +344,11 @@ jobs:
       - name: Run cmd/gc process shard
         env:
           GO_TEST_COUNT_INPUT: ${{ inputs.go_test_count || '1' }}
+          # The shard runner turns these into the wrapper's identity line.
+          EXTRA_TEST_ENV: >-
+            GITHUB_RUN_ID="$${GITHUB_RUN_ID}"
+            GITHUB_RUN_ATTEMPT="$${GITHUB_RUN_ATTEMPT}"
+            GITHUB_JOB="$${GITHUB_JOB}"
         run: |
           case "$GO_TEST_COUNT_INPUT" in
             [1-9] | 10) ;;
