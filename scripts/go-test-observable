@@ -329,11 +329,11 @@ print_results() {
       "observable go test: result: \(.Action | ascii_upcase) \(.Package // "")\(if .Test then " " + .Test else "" end)"' "$log"
 }
 
+print_identity
+
 # Capture the product process directly so a failed renderer can never close a
 # downstream pipe and replace the product exit with SIGPIPE. Rendering after
 # completion trades live progress for exact, deterministic status ownership.
-print_identity
-
 set +e
 go test -json "$@" >"$log"
 status=$?
