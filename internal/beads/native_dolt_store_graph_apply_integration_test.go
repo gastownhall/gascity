@@ -161,7 +161,7 @@ func TestNativeDoltStoreApplyGraphPlanOverCapSucceedsAtomicallyOnEmbeddedDolt(t 
 	plan := &GraphApplyPlan{CommitMessage: "gc: over-cap graph apply", Nodes: nodes}
 
 	wantItems := (childCount + 1 + fillerCount) + childCount + childCount // creates + parent links + assigns
-	req, err := nativeGraphApplyBatchRequest(plan, "graph-apply-over-cap", false, false)
+	req, err := nativeGraphApplyBatchRequest(plan, "graph-apply-over-cap", "", false, false)
 	if err != nil {
 		t.Fatalf("test construction error: compose the batch request: %v", err)
 	}

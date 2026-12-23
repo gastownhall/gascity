@@ -110,3 +110,12 @@ reviewer_tests_verified: 5943b93f75842a2858cae221301874253d037d02 -> c785d4e449a
 Native SimCoverage baseline comparison: same pinned base, unmodified canonical floor command, same name/reason; compare_rc=0, ALL PRE-EXISTING. Full native baseline proof retained: 45 lines; /var/tmp/gc-gate-ga-16a48dij-yoq5bjyd/native-skip-sim-base-result.json; SHA256 3058b0768f6872645a2a40817bfba575b05d0bffc51ee21dc75fcfc9c446ea1a.
 Full publication audit retained: 113 lines; /var/tmp/gc-gate-ga-16a48dij-yoq5bjyd/publication-evidence-audit.json; SHA256 e587a426737a02e4dedd0b4cde9bae45370807c851e1c880a0ffaea4a16507f3.
 The earlier manifest was captured while the native baseline was pending; its only changed entry was skip-closure-audit.json when that proof completed. All 1657 earlier immutable artifact hashes matched; the final manifest includes the completed native baseline logs and current summary. Earlier manifest remains retained.
+
+## After this gate run: one test renamed
+
+`TestNativeDoltStoreCreatorResolvesAmbientActorAfterOpenWindow`, listed above as
+PASS, held only while `AmbientNativeDoltOpenEnv` waited for an open window.
+`main` made that read non-waiting (#9235), so the test was rewritten to the new
+contract and is now
+`TestNativeDoltStoreCreatorAnswersFromTheAmbientEnvInAnOpenWindow`. The results
+above describe the commit that was gated, not the merged branch.

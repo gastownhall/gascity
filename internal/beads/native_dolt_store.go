@@ -634,8 +634,8 @@ func newNativeDoltStoreWithStorage(storage beadslib.Storage, actor string) *Nati
 // nativeCreatorIdentity resolves the created_by identity the way bd's
 // getActorWithGit does: BEADS_ACTOR, BD_ACTOR, git config user.name, USER. The
 // env reads go through AmbientNativeDoltOpenEnv, never a bare os.Getenv: a
-// concurrent proxied open withholds the whole BEADS_ and BD_ namespaces under
-// nativeDoltOpenEnvMu, and a bare read inside that window would see them unset
+// concurrent proxied open withholds the whole BEADS_ and BD_ namespaces for its
+// projection window, and a bare read inside that window would see them unset
 // and fall through to a different identity. git runs only when both variables
 // are empty, which is an operator terminal: the supervisor and every session
 // set BEADS_ACTOR. It returns "" when nothing resolves, which stamps nothing.
