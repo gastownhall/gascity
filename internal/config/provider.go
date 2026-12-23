@@ -417,21 +417,17 @@ func ResolveSessionCreateTransport(agentSession string, resolved *ResolvedProvid
 	}
 }
 
-// TitleModelFlagArgs resolves the TitleModel key against the "model"
-// OptionsSchema entry. Returns the CLI flag args for the title model,
-// or nil if TitleModel is empty or not found in the schema.
+// TitleModelFlagArgs resolves TitleModel against the "model" OptionsSchema
+// entry. Open options render undeclared values through their flag template;
+// closed options omit them. An empty TitleModel or missing model option returns nil.
 func (rp *ResolvedProvider) TitleModelFlagArgs() []string {
 	if rp.TitleModel == "" {
 		return nil
 	}
 	for _, opt := range rp.OptionsSchema {
-		if opt.Key != "model" {
-			continue
-		}
-		for _, c := range opt.Choices {
-			if c.Value == rp.TitleModel {
-				return c.FlagArgs
-			}
+		if opt.Key == "model" {
+			args, _ := OptionFlagArgs(opt, rp.TitleModel)
+			return args
 		}
 	}
 	return nil
