@@ -2146,6 +2146,7 @@ go_test(
         "pool_desired_state_test.go",
         "pool_desired_state_wake_test.go",
         "pool_detached_orphan_sweep_test.go",
+        "pool_external_work_regression_integration_test.go",
         "pool_fresh_slot_compat_test.go",
         "pool_fresh_wake_city_stop_convergence_test.go",
         "pool_hook_processgroup_test.go",
