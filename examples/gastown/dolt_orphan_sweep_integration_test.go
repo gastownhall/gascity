@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -106,6 +107,77 @@ func TestSweep_ReapsRealDoltDataDirAfterSIGKILL(t *testing.T) {
 	}
 	if _, err := os.Stat(dataDir); err != nil {
 		t.Fatalf("data dir %s was removed by the second sweep: %v", dataDir, err)
+	}
+}
+
+// TestSweep_RealLsofKeepsHeldStores runs the real lsof scan against stores this
+// process holds in ways a narrower scan misses: through a file that has since
+// been unlinked, through an unlinked name whose file has another hard link
+// elsewhere, and through a mapping whose descriptor is closed. The store
+// nothing holds must still go, which shows the scan ran to completion.
+func TestSweep_RealLsofKeepsHeldStores(t *testing.T) {
+	if _, err := exec.LookPath("lsof"); err != nil {
+		t.Skipf("lsof not found: %v", err)
+	}
+	root, elsewhere := t.TempDir(), t.TempDir()
+	open := func(store string) *os.File {
+		t.Helper()
+		noms := filepath.Join(root, store, ".dolt", "noms")
+		if err := os.MkdirAll(noms, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", noms, err)
+		}
+		f, err := os.Create(filepath.Join(noms, "table"))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		t.Cleanup(func() { f.Close() }) //nolint:errcheck // the mapped case closes it early
+		return f
+	}
+	unlink := func(f *os.File) {
+		t.Helper()
+		if err := os.Remove(f.Name()); err != nil {
+			t.Fatalf("Remove(%s): %v", f.Name(), err)
+		}
+	}
+
+	open("linked")
+	unlink(open("unlinked"))
+	unlink(open("unlinked with space"))
+	relinked := open("unlinked-other-link")
+	if err := os.Link(relinked.Name(), filepath.Join(elsewhere, "table")); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+	unlink(relinked)
+	mapped := open("mapped")
+	if err := mapped.Truncate(4096); err != nil {
+		t.Fatalf("Truncate: %v", err)
+	}
+	mem, err := syscall.Mmap(int(mapped.Fd()), 0, 4096, syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		t.Fatalf("Mmap: %v", err)
+	}
+	t.Cleanup(func() { syscall.Munmap(mem) }) //nolint:errcheck // best-effort test cleanup
+	if err := mapped.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := open("orphan").Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	result := doltorphan.Sweep(doltorphan.SweepConfig{
+		Root:  root,
+		Clock: &clock.Fake{Time: time.Now().Add(doltorphan.DefaultMinAge + 5*time.Minute)},
+	})
+
+	if len(result.Errors) != 0 {
+		t.Fatalf("Errors = %v, want none", result.Errors)
+	}
+	orphan := filepath.Join(root, "orphan")
+	if len(result.Removed) != 1 || result.Removed[0] != orphan {
+		t.Fatalf("Removed = %v, want only [%s]: every other store is held by this process", result.Removed, orphan)
+	}
+	if result.Skipped != 5 {
+		t.Fatalf("Skipped = %d, want 5", result.Skipped)
 	}
 }
 

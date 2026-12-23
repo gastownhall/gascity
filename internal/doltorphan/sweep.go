@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/clock"
@@ -50,7 +51,7 @@ const sentinelFileName = ".no-orphan-sweep"
 // Dolt stores.
 const noReapMarkerName = ".gc-no-reap"
 
-// defaultLsofScanTimeout bounds the real `lsof -Q -w -F n +D <root>` invocation.
+// defaultLsofScanTimeout bounds the real lsof invocation (see lsofArgs).
 const defaultLsofScanTimeout = 30 * time.Second
 
 // SweepConfig configures a single Sweep pass. Root is required; every
@@ -62,8 +63,8 @@ type SweepConfig struct {
 	MinAge time.Duration
 	// Clock supplies "now" for age comparisons. Defaults to clock.Real{}.
 	Clock clock.Clock
-	// RunLsof runs a scoped lsof query (or equivalent) and returns its raw
-	// stdout. Defaults to a full-descent scan rooted at Root. Injectable for tests.
+	// RunLsof lists the open files of every process and returns lsof's raw
+	// stdout. Defaults to a real whole-host lsof scan. Injectable for tests.
 	RunLsof func(ctx context.Context) ([]byte, error)
 	// RemoveAll removes a candidate directory. Defaults to os.RemoveAll.
 	// Injectable for tests.
@@ -169,7 +170,7 @@ func Sweep(cfg SweepConfig) SweepResult {
 		return result
 	}
 
-	held, err := lsofHeldChildren(cfg.Root, cfg.RunLsof, cfg.lsofCommand, cfg.lsofScanTimeout)
+	isHeld, err := lsofHeldChildren(cfg.Root, cfg.RunLsof, cfg.lsofCommand, cfg.lsofScanTimeout)
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Errorf("lsof scan: %w", err))
 		result.Skipped = len(candidates)
@@ -177,7 +178,7 @@ func Sweep(cfg SweepConfig) SweepResult {
 	}
 
 	for _, c := range candidates {
-		if held[c.topLevel] {
+		if isHeld(filepath.Base(c.topLevel)) {
 			result.Skipped++
 			continue
 		}
@@ -252,20 +253,30 @@ func findDoltStoreDir(dir string, depth int) (string, bool) {
 	return "", false
 }
 
-// lsofHeldChildren runs runLsof (defaulting to a real `lsof -Q -w -F n +D root`)
-// and returns the set of root's direct children that appear as a path prefix
-// of some open file, i.e. directories currently held open by a live process.
-func lsofHeldChildren(root string, runLsof func(ctx context.Context) ([]byte, error), command string, scanTimeout time.Duration) (map[string]bool, error) {
+// lsofHeldChildren runs runLsof (defaulting to a real whole-host lsof scan)
+// and returns a predicate reporting whether root's direct child of that name
+// may be held open by a live process: some open file has the child as a path
+// prefix, or lsof could not have printed the child's path as it is on disk,
+// so its output cannot show that the child is free.
+func lsofHeldChildren(root string, runLsof func(ctx context.Context) ([]byte, error), command string, scanTimeout time.Duration) (func(child string) bool, error) {
 	if runLsof == nil {
 		if command == "" {
 			command = "lsof"
 		}
 		runLsof = func(ctx context.Context) ([]byte, error) {
-			return runLsofW(ctx, command, root)
+			return runLsofScan(ctx, command)
 		}
 	}
 	if scanTimeout <= 0 {
 		scanTimeout = defaultLsofScanTimeout
+	}
+	// lsof reports absolute, resolved paths, however root was spelled.
+	resolved, err := filepath.Abs(root)
+	if err == nil {
+		resolved, err = filepath.EvalSymlinks(resolved)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve %s: %w", root, err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), scanTimeout)
 	defer cancel()
@@ -273,25 +284,65 @@ func lsofHeldChildren(root string, runLsof func(ctx context.Context) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
-	pattern := regexp.MustCompile(regexp.QuoteMeta(filepath.Clean(root)) + `/[^/\s]+`)
 	held := make(map[string]bool)
-	for _, m := range pattern.FindAllString(string(out), -1) {
-		held[m] = true
+	for _, dir := range []string{filepath.Clean(root), resolved} {
+		pattern := regexp.MustCompile(regexp.QuoteMeta(dir) + `/([^/\n]+)`)
+		for _, m := range pattern.FindAllStringSubmatch(string(out), -1) {
+			name := m[1]
+			held[name] = true
+			// lsof may append a note such as " (deleted)", and a name may
+			// itself hold spaces: count every reading of the text as held.
+			for i := range name {
+				if name[i] == ' ' {
+					held[name[:i]] = true
+				}
+			}
+		}
 	}
-	return held, nil
+	return func(child string) bool {
+		return held[child] || !lsofPrintsVerbatim(filepath.Join(resolved, child))
+	}, nil
+}
+
+// lsofPrintsVerbatim reports whether lsof prints path unchanged. It escapes
+// backslashes and unprintable bytes, and, depending on the locale, non-ASCII.
+func lsofPrintsVerbatim(path string) bool {
+	for i := range len(path) {
+		if b := path[i]; b < ' ' || b > '~' || b == '\\' {
+			return false
+		}
+	}
+	return true
 }
 
 var errLsofNoOutput = errors.New("lsof produced no output")
 
-// runLsofW scans only files below root and returns their names in field output.
-// -Q lets a successful scan with no matching open files exit successfully.
-// Exit status 1 with output is accepted because lsof can report inaccessible
-// unrelated /proc entries while still listing matches (mirroring the shell
-// heuristic's `2>/dev/null`). Launch failures, any other exit status, signal
-// termination, context expiry, and exit status 1 with empty output are fatal,
-// because an unverifiable scan must not remove any candidate.
-func runLsofW(ctx context.Context, command, root string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, command, "-Q", "-w", "-F", "n", "+D", root)
+// lsofArgs lists the open files of every process, by name only.
+//
+// It selects no files on purpose, because each selection hides held ones: +D
+// finds files by walking the tree, so it misses an open file that has been
+// unlinked, and +L<n> misses mapped files whose link count lsof cannot read.
+//
+// On Linux an unselective lsof also lists the files of every thread, which on
+// a busy host outlasts the scan timeout. -K i leaves the threads out: they
+// share their process's files unless one has deliberately unshared them. -n
+// and -P skip host and port name lookups.
+func lsofArgs() []string {
+	args := []string{"-w", "-n", "-P", "-F", "n"}
+	if runtime.GOOS == "linux" {
+		args = append(args, "-K", "i")
+	}
+	return args
+}
+
+// runLsofScan runs lsof with lsofArgs and returns its stdout. Exit status 1
+// with output is accepted because lsof exits 1 when it cannot read some other
+// process's /proc entries while the rest of its output stays valid (mirroring
+// the shell heuristic's `2>/dev/null`). Launch failures, any other exit
+// status, signal termination, context expiry and empty output are fatal,
+// because a truncated scan under-reports held directories.
+func runLsofScan(ctx context.Context, command string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, command, lsofArgs()...)
 	out, err := cmd.Output()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -300,7 +351,7 @@ func runLsofW(ctx context.Context, command, root string) ([]byte, error) {
 	if err != nil && (!errors.As(err, &exitErr) || exitErr.ExitCode() != 1) {
 		return nil, err
 	}
-	if len(out) == 0 && err != nil {
+	if len(out) == 0 {
 		return nil, errors.Join(errLsofNoOutput, err)
 	}
 	return out, nil
