@@ -186,6 +186,7 @@ go_test(
         "reserved_prefix_split_test.go",
         "reserved_prefixes_test.go",
         "resolve_args_append_test.go",
+        "resolve_open_args_test.go",
         "resolve_test.go",
         "resolved_cache_test.go",
         "retired_key_test.go",
