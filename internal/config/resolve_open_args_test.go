@@ -457,3 +457,23 @@ func TestResolveProviderOpenArgsCuratedNameNotWidened(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveProviderOpenAgentArgsKeepUnownedGroupFlag(t *testing.T) {
+	// An open value selects its option, but that must not let the option claim
+	// half of a curated group: stripping --provider would silently drop it.
+	provider := openArgsProvider()
+	provider.OptionsSchema[0].Choices = append(provider.OptionsSchema[0].Choices, OptionChoice{
+		Value: "bundle", FlagArgs: []string{"--provider", "fixture", "--model", "bundle-id"},
+	})
+	args := []string{"--provider", "fixture", "--model", openArgsModel}
+	rp := resolveOpenArgs(t, &Agent{Name: "scout", Provider: "fixture", Args: args}, map[string]ProviderSpec{"fixture": provider})
+	if !slices.Equal(rp.Args, args) || rp.EffectiveDefaults["model"] != "listed-a" {
+		t.Errorf("Args = %v, defaults = %v, want the whole agent list kept literal", rp.Args, rp.EffectiveDefaults)
+	}
+}
+
+func TestResolveProviderOpenAgentArgsLaterValueWins(t *testing.T) {
+	agent := &Agent{Name: "scout", Provider: "fixture", Args: []string{"--model", "listed-b", "--model", openArgsModel}}
+	rp := resolveOpenArgs(t, agent, map[string]ProviderSpec{"fixture": openArgsProvider()})
+	assertOpenArgsNormalized(t, rp, "model", openArgsModel, []string{"--model", openArgsModel})
+}

@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -874,13 +875,18 @@ func normalizeAgentArgs(schema []ProviderOption, args []string, defaults map[str
 	return stripped, defaults
 }
 
-// schemaFlagsBelongToSelected reports whether every schema flag group that
-// appears in args belongs to a choice of an option whose key is in selected.
+// schemaFlagsBelongToSelected reports whether stripping args would drop no
+// schema flag: every group appearing in args belongs to an option that a
+// declared choice selects, or is accounted for by a selected open value.
 func schemaFlagsBelongToSelected(schema []ProviderOption, args []string, selected map[string]string) bool {
+	declared := make(map[string]string)
+	inferChoicesFromArgs(closedSchema(schema), args, declared)
 	var selectedSchema []ProviderOption
 	for _, opt := range schema {
-		if _, ok := selected[opt.Key]; ok {
+		if _, ok := declared[opt.Key]; ok {
 			selectedSchema = append(selectedSchema, opt)
+		} else if value, ok := selected[opt.Key]; ok {
+			selectedSchema = append(selectedSchema, openSelectionOption(opt, value))
 		}
 	}
 	owned := make(map[string]bool)
@@ -893,6 +899,30 @@ func schemaFlagsBelongToSelected(schema []ProviderOption, args []string, selecte
 		}
 	}
 	return true
+}
+
+// closedSchema returns schema with every option closed, for inference over
+// declared choices alone.
+func closedSchema(schema []ProviderOption) []ProviderOption {
+	closed := slices.Clone(schema)
+	for i := range closed {
+		closed[i].FlagTemplate = nil
+	}
+	return closed
+}
+
+// openSelectionOption narrows opt to the flags an open value accounts for: the
+// run it renders, and complete one-flag choices it overrode. Part of a curated
+// group is not among them, because stripping it would silently drop it.
+func openSelectionOption(opt ProviderOption, value string) ProviderOption {
+	choices := []OptionChoice{{FlagArgs: renderFlagTemplate(opt.FlagTemplate, value)}}
+	for _, choice := range opt.Choices {
+		if len(splitFlagArgs(choice.FlagArgs)) == 1 {
+			choices = append(choices, choice)
+		}
+	}
+	opt.Choices = choices
+	return opt
 }
 
 // resolvedChainToSpec folds a chain-resolved ResolvedProvider back into
