@@ -1031,13 +1031,17 @@ func TestReconcileSessionBeads_DrainAckMarksStopPendingAndStopsAsync(t *testing.
 		t.Fatal("reconcile blocked on provider Stop; drain-ack stop must be async")
 	}
 
-	select {
-	case name := <-sp.stopStarted:
-		if name != "worker" {
-			t.Fatalf("Stop called for %q, want worker", name)
+	var name string
+	awaitCond(t, func() bool {
+		select {
+		case name = <-sp.stopStarted:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("async Stop was not started")
+	}, "async Stop to start")
+	if name != "worker" {
+		t.Fatalf("Stop called for %q, want worker", name)
 	}
 
 	got, err := env.store.Get(session.ID)
@@ -1277,11 +1281,14 @@ func TestQueueDrainAckAsyncStopTracksShutdownWait(t *testing.T) {
 	tracker := &asyncStartTracker{}
 	queueDrainAckAsyncStop(city, store, sp, &config.City{}, drainAckStopPendingForTest(t, store, "gc-worker", "worker", ""), "worker", nil, tracker, nil, &stderr)
 
-	select {
-	case <-sp.stopStarted:
-	case <-time.After(time.Second):
-		t.Fatal("async drain-ack stop did not start")
-	}
+	awaitCond(t, func() bool {
+		select {
+		case <-sp.stopStarted:
+			return true
+		default:
+			return false
+		}
+	}, "async drain-ack stop to start")
 
 	if tracker.wait(10 * time.Millisecond) {
 		t.Fatal("async drain-ack stop tracker reported drained while Stop is blocked")
@@ -1320,18 +1327,24 @@ func TestQueueDrainAckAsyncStopDedupScopedToTracker(t *testing.T) {
 	// their runtime names are locked per city.
 	cityA, cityB, storeB := t.TempDir(), t.TempDir(), beads.NewMemStore()
 	queueDrainAckAsyncStop(cityA, store, first, &config.City{}, drainAckStopPendingForTest(t, store, "gc-worker", "worker", ""), "worker", nil, firstTracker, nil, &stderr)
-	select {
-	case <-first.stopStarted:
-	case <-time.After(time.Second):
-		t.Fatal("first async drain-ack stop did not start")
-	}
+	awaitCond(t, func() bool {
+		select {
+		case <-first.stopStarted:
+			return true
+		default:
+			return false
+		}
+	}, "first async drain-ack stop to start")
 
 	queueDrainAckAsyncStop(cityB, storeB, second, &config.City{}, drainAckStopPendingForTest(t, storeB, "gc-worker", "worker", ""), "worker", nil, secondTracker, nil, &stderr)
-	select {
-	case <-second.stopStarted:
-	case <-time.After(time.Second):
-		t.Fatal("second async drain-ack stop was suppressed by another tracker scope")
-	}
+	awaitCond(t, func() bool {
+		select {
+		case <-second.stopStarted:
+			return true
+		default:
+			return false
+		}
+	}, "second async drain-ack stop to start")
 	close(first.releaseStop)
 	firstReleased = true
 	close(second.releaseStop)
@@ -1354,11 +1367,14 @@ func TestQueueDrainAckAsyncStopRecoversStopPanic(t *testing.T) {
 	tracker := &asyncStartTracker{}
 	queueDrainAckAsyncStop(t.TempDir(), store, sp, &config.City{}, drainAckStopPendingForTest(t, store, "gc-worker", "worker", ""), "worker", nil, tracker, nil, &stderr)
 
-	select {
-	case <-sp.stopStarted:
-	case <-time.After(time.Second):
-		t.Fatal("async drain-ack stop did not start")
-	}
+	awaitCond(t, func() bool {
+		select {
+		case <-sp.stopStarted:
+			return true
+		default:
+			return false
+		}
+	}, "async drain-ack stop to start")
 	if !tracker.wait(time.Second) {
 		t.Fatal("async drain-ack stop tracker did not drain after Stop panic")
 	}
@@ -1592,11 +1608,14 @@ func TestCityRuntimeShutdownWaitsForTrackedAsyncDrainAckStopsBeforeStopSnapshot(
 	}
 	queueDrainAckAsyncStop(city, store, sp, cr.cfg, drainAckStopPendingForTest(t, store, "gc-worker", "worker", ""), "worker", nil, &cr.asyncStops, nil, &synchronizedBuffer{})
 
-	select {
-	case <-sp.stopStarted:
-	case <-time.After(time.Second):
-		t.Fatal("async drain-ack stop did not start")
-	}
+	awaitCond(t, func() bool {
+		select {
+		case <-sp.stopStarted:
+			return true
+		default:
+			return false
+		}
+	}, "async drain-ack stop to start")
 
 	shutdownDone := make(chan struct{})
 	go func() {
@@ -1609,11 +1628,7 @@ func TestCityRuntimeShutdownWaitsForTrackedAsyncDrainAckStopsBeforeStopSnapshot(
 	case <-time.After(25 * time.Millisecond):
 	}
 	close(sp.releaseStop)
-	select {
-	case <-shutdownDone:
-	case <-time.After(time.Second):
-		t.Fatal("shutdown did not finish after async drain-ack stop returned")
-	}
+	awaitClose(t, shutdownDone, "shutdown to finish after async drain-ack stop returned")
 }
 
 func TestFinalizeDrainAckStopPendingSessionsClosesStoppedPoolBeforeAllocation(t *testing.T) {
@@ -1646,6 +1661,30 @@ func TestFinalizeDrainAckStopPendingSessionsClosesStoppedPoolBeforeAllocation(t 
 	}
 	if got.Metadata["state"] != "drained" {
 		t.Fatalf("state = %q, want drained", got.Metadata["state"])
+	}
+}
+
+// TestFinalizeDrainAckStopPendingSessionsPrunesDrainedPoolSlotWorkerDir
+// (gascity#8093). The stop-pending pass closes a drain-acked, unnamed pool
+// seat and reclaims its clean, pushed worker_dir exactly once: a forced
+// removal from the rig root, as the pool-freeable close does.
+func TestFinalizeDrainAckStopPendingSessionsPrunesDrainedPoolSlotWorkerDir(t *testing.T) {
+	s := newDrainAckPruneSeat(t, nil)
+	store := beads.SessionStore{Store: s.env.store}
+
+	finalized := finalizeDrainAckStopPendingSessions(
+		s.fx.cityPath, s.env.cfg, s.env.sp, store, testSeatWork(s.fx.cityPath, s.env.cfg, store, nil), []sessionpkg.Info{s.env.sessionInfo(s.id)},
+		newFakeDrainOps(), s.env.dt, nil, s.env.clk, s.env.rec, &s.env.stderr,
+	)
+	if finalized != 1 {
+		t.Fatalf("finalized = %d, want 1", finalized)
+	}
+	if status, state := s.status(t); status != "closed" || state != "drained" {
+		t.Fatalf("status/state = %q/%q, want closed/drained", status, state)
+	}
+	if len(s.removes) != 1 || s.removes[0] != s.fx.workerDir || !s.rig.removedForce {
+		t.Fatalf("rig-root removals = %q (force %v), want exactly [%s] forced; stderr=%s",
+			s.removes, s.rig.removedForce, s.fx.workerDir, s.env.stderr.String())
 	}
 }
 
@@ -5569,11 +5608,7 @@ func TestReconcileSessionBeads_DrainAckStopFailurePreservesMetadata(t *testing.T
 	if woken != 0 {
 		t.Fatalf("woken = %d, want 0", woken)
 	}
-	select {
-	case <-stopCalled:
-	case <-time.After(time.Second):
-		t.Fatal("async Stop was not called")
-	}
+	awaitClose(t, stopCalled, "async Stop to be called")
 	deadline := time.Now().Add(time.Second)
 	for !strings.Contains(stderr.String(), "session reconciler: async drain-ack stop worker: stop failed: session unavailable") && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
@@ -7060,6 +7095,70 @@ func TestReconcilerSilentRebaselineOnVersionMismatch(t *testing.T) {
 		t.Errorf("live_hash = %q, want rebaseline to %q", got.Metadata["live_hash"], expectedLive)
 	}
 	if got.Metadata["core_hash_breakdown"] == `{"version":"v0","fields":{"Command":"old"}}` {
+		t.Errorf("core_hash_breakdown was not rebaselined, still: %q", got.Metadata["core_hash_breakdown"])
+	}
+	if got.Metadata["core_hash_breakdown"] == "" {
+		t.Errorf("core_hash_breakdown was cleared but should be rebaselined to current breakdown")
+	}
+}
+
+// TestReconcilerSilentRebaselineOnFingerprintVersionBump is a regression test
+// for ga-d9y4nr, modeled on the ga-zfm/v4 precedent's own test shape directly
+// above (TestReconcilerSilentRebaselineOnVersionMismatch). This bead bumps
+// FingerprintVersion v7->v8, so a started_config_hash stamped with the now-
+// retired "v7:" prefix — what every session running before the fix has
+// stored — must be treated as legacy/mismatched and silently rebaselined,
+// the same as any other version-prefix mismatch. On unpatched code
+// (FingerprintVersion still "v7") the stored "v7:" hash matches the current
+// version, so IsLegacyOrMismatchedVersion does not flag it: the reconciler
+// compares it as same-version drift instead (TestReconcilerStillDrainsOnSameVersionRealDrift's
+// case) and drains the session. RED until the version bump lands.
+func TestReconcilerSilentRebaselineOnFingerprintVersionBump(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	env.addDesired("worker", "worker", true)
+	rec := events.NewFake()
+	env.rec = rec
+	session := env.createSessionBead("worker", "worker")
+	env.markSessionActive(&session)
+
+	// A hash stamped by a binary at the retired "v7" FingerprintVersion.
+	staleCore := "v7:" + strings.Repeat("a", 64)
+	staleLive := "v7:" + strings.Repeat("b", 64)
+	env.setSessionMetadata(&session, map[string]string{
+		"started_config_hash": staleCore,
+		"started_live_hash":   staleLive,
+		"live_hash":           staleLive,
+		"core_hash_breakdown": `{"version":"v7","fields":{"Command":"old"}}`,
+	})
+
+	env.reconcile([]beads.Bead{session})
+
+	if ds := env.dt.get(session.ID); ds != nil {
+		t.Fatalf("expected no drain when rebaselining a v7-prefixed hash after the FingerprintVersion bump, got %+v; stderr=%s", ds, env.stderr.String())
+	}
+	for _, e := range rec.Events {
+		if e.Type == events.SessionDraining {
+			t.Errorf("unexpected SessionDraining event recorded for v7->v8 silent rebaseline: %+v", e)
+		}
+	}
+
+	got, err := env.store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("Get session: %v", err)
+	}
+	expectedCore := runtime.CoreFingerprint(runtime.Config{Command: "test-cmd"})
+	expectedLive := runtime.LiveFingerprint(runtime.Config{Command: "test-cmd"})
+	if got.Metadata["started_config_hash"] != expectedCore {
+		t.Errorf("started_config_hash = %q, want rebaseline to %q", got.Metadata["started_config_hash"], expectedCore)
+	}
+	if got.Metadata["started_live_hash"] != expectedLive {
+		t.Errorf("started_live_hash = %q, want rebaseline to %q", got.Metadata["started_live_hash"], expectedLive)
+	}
+	if got.Metadata["live_hash"] != expectedLive {
+		t.Errorf("live_hash = %q, want rebaseline to %q", got.Metadata["live_hash"], expectedLive)
+	}
+	if got.Metadata["core_hash_breakdown"] == `{"version":"v7","fields":{"Command":"old"}}` {
 		t.Errorf("core_hash_breakdown was not rebaselined, still: %q", got.Metadata["core_hash_breakdown"])
 	}
 	if got.Metadata["core_hash_breakdown"] == "" {
