@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/orders"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -573,6 +575,61 @@ func strandedRoutedWorkBead(id string) beads.Bead {
 		Status:   "open",
 		Metadata: map[string]string{"gc.routed_to": "worker"},
 	}
+}
+
+// TestDetectStrandedRoutedDemandSeesOrderDispatchedPoolWisp drives the
+// production writer instead of the strandedOrderPoolDemandWisp fixture. A v1
+// order formula pours a molecule root, which Ready() excludes, so the mark the
+// order dispatcher stamps on it is the only way the detector can see the route.
+func TestDetectStrandedRoutedDemandSeesOrderDispatchedPoolWisp(t *testing.T) {
+	formulaDir := t.TempDir()
+	writeFile(t, filepath.Join(formulaDir, "mol-stranded-pour.toml"), `
+formula = "mol-stranded-pour"
+version = 1
+
+[[steps]]
+id = "work"
+title = "Do pool work"
+description = "Do the pool work."
+`)
+	store := beads.NewMemStore()
+	// No agent is configured, so no session can ever wake for the route.
+	cfg := &config.City{Demand: config.DemandConfig{StrandedRoutePolicy: "auto"}}
+	m := &memoryOrderDispatcher{
+		aa: []orders.Order{{
+			Name:         "stranded-pour",
+			Trigger:      "cooldown",
+			Interval:     "5m",
+			Formula:      "mol-stranded-pour",
+			Pool:         "ghost",
+			FormulaLayer: formulaDir,
+		}},
+		storeFn: func(_ execStoreTarget) (beads.Store, error) {
+			return store, nil
+		},
+		execRun: shellExecRunner,
+		rec:     events.Discard,
+		stderr:  io.Discard,
+		cfg:     cfg,
+	}
+
+	m.dispatch(context.Background(), t.TempDir(), time.Now())
+	m.drain(context.Background())
+
+	root := workBeadByOrderLabel(t, store, "order-run:stranded-pour")
+	if root.Type != "molecule" {
+		t.Fatalf("order root Type = %q, want molecule", root.Type)
+	}
+
+	rec := events.NewFake()
+	afterDebounce := time.Now().Add(2 * time.Minute)
+	if err := detectStrandedRoutedDemand(beads.WorkStore{Store: store}, beads.OrdersStore{Store: store}, cfg, newSessionBeadSnapshot(nil), rec, io.Discard, afterDebounce); err != nil {
+		t.Fatalf("detectStrandedRoutedDemand: %v", err)
+	}
+
+	payload := requireEventPayload(t, requireOneRoutedDemandStrandedEvent(t, rec))
+	requirePayloadString(t, payload, "template", "ghost")
+	requirePayloadIncludesBeadID(t, payload, root.ID)
 }
 
 func strandedOrderPoolDemandWisp() beads.Bead {
