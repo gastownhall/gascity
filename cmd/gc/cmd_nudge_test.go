@@ -5969,7 +5969,7 @@ func TestDeliverSlingNudgeSkipsManagedWakeWhenReconcilerUnmanaged(t *testing.T) 
 // TestDeliverSlingNudgeSkipsManagedWakeWhenObservationFails pins that an
 // observe error is not treated as a confirmed not-running session: runtime
 // state is unknown, so deliverSlingNudge must not request a managed wake (which
-// clears a drained state) and instead keeps queue-and-poke, matching gc mail
+// would start a drained session) and instead keeps queue-and-poke, matching gc mail
 // notify.
 func TestDeliverSlingNudgeSkipsManagedWakeWhenObservationFails(t *testing.T) {
 	t.Setenv("GC_BEADS", "file")
