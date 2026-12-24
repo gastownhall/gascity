@@ -195,3 +195,82 @@ func TestSelectedChoiceKeepsAnotherChoicesUnemittedGroup(t *testing.T) {
 		})
 	}
 }
+
+// codex refuses to start when --ask-for-approval sits beside the bypass flag,
+// or when a flag is given twice, so a provider layer's leftover group must not
+// reach the launch line when the option defaults repeat or replace it.
+func TestCodexSupersededProviderGroupsLeaveTheLaunchLine(t *testing.T) {
+	bypass := []string{"--dangerously-bypass-approvals-and-sandbox"}
+	suggest := []string{"--ask-for-approval", "on-request", "--sandbox", "read-only"}
+	autoEdit := []string{"--sandbox", "workspace-write", "--ask-for-approval", "never"}
+	never := []string{"--ask-for-approval", "never"}
+	workspaceWrite := []string{"--sandbox", "workspace-write"}
+	for _, tc := range []struct {
+		name string
+		raw  []string
+		// The permission_mode option_defaults of the provider and of the agent.
+		providerMode, agentMode string
+		agentArgs               []string
+		want                    []string
+	}{
+		{name: "default_mode_never", raw: never, want: bypass},
+		{name: "default_mode_never_read_only", raw: []string{"--ask-for-approval", "never", "--sandbox", "read-only"}, want: append(slices.Clone(bypass), "--sandbox", "read-only")},
+		{name: "default_mode_workspace_write", raw: workspaceWrite, want: bypass},
+		{name: "suggest_never", raw: never, providerMode: "suggest", want: suggest},
+		{name: "suggest_workspace_write", raw: workspaceWrite, providerMode: "suggest", want: suggest},
+		{name: "auto_edit_never", raw: never, providerMode: "auto-edit", want: autoEdit},
+		{name: "auto_edit_workspace_write", raw: workspaceWrite, providerMode: "auto-edit", want: autoEdit},
+		{name: "agent_default_suggest_never", raw: never, agentMode: "suggest", want: suggest},
+		{name: "agent_args_suggest_never", raw: never, agentArgs: []string{"--ask-for-approval", "on-request"}, want: suggest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shapes := []string{"args", "args_append"}
+			if tc.agentArgs != nil {
+				// Agent args replace the provider's args and keep its args_append.
+				shapes = shapes[1:]
+			}
+			for _, shape := range shapes {
+				t.Run(shape, func(t *testing.T) {
+					spec := ProviderSpec{Base: basePtr("builtin:codex")}
+					raw := append([]string{"--bespoke", "literal value"}, tc.raw...)
+					if shape == "args" {
+						spec.Args = raw
+					} else {
+						spec.ArgsAppend = raw
+					}
+					if tc.providerMode != "" {
+						spec.OptionDefaults = map[string]string{"permission_mode": tc.providerMode}
+					}
+					agent := &Agent{Name: "worker", Provider: "codex-local", Args: tc.agentArgs}
+					if tc.agentMode != "" {
+						agent.OptionDefaults = map[string]string{"permission_mode": tc.agentMode}
+					}
+					_, argv := resolvedTemplateArgs(t, agent, map[string]ProviderSpec{"codex-local": spec})
+					want := append([]string{"codex", "--bespoke", "literal value"}, tc.want...)
+					if !slices.Equal(argv, want) {
+						t.Errorf("launch argv = %q, want %q", argv, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+// pi declares --provider beside --model, so a model chosen through option
+// defaults does not replace a literal provider.
+func TestPiLiteralProviderSurvivesAModelDefault(t *testing.T) {
+	for _, model := range []string{"some-other-model", "ollama-cloud-gpt-oss-20b"} {
+		t.Run(model, func(t *testing.T) {
+			spec := ProviderSpec{
+				Base:           basePtr("builtin:pi"),
+				ArgsAppend:     []string{"--provider", "ollama-cloud"},
+				OptionDefaults: map[string]string{"model": model},
+			}
+			_, argv := resolvedTemplateArgs(t, &Agent{Name: "worker", Provider: "pi-local"}, map[string]ProviderSpec{"pi-local": spec})
+			requireLiteralFlagOnce(t, argv, "--provider", "ollama-cloud")
+			if count := countSequence(argv, []string{"--model"}); count != 1 {
+				t.Errorf("launch argv %q contains --model %d times, want exactly once", argv, count)
+			}
+		})
+	}
+}
