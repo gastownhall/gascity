@@ -11,9 +11,16 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime/runtimecontract/reference"
 )
 
+// runNonTmuxIdle is the probe for a case expected not to pass. A peek that
+// never shows the started command waits out the idle read window, so the
+// window is short. Only the window: a short OpTimeout would bound the
+// handshake and the other ops too, and on a CPU-starved host a handshake past
+// it reads as an undeclared idle-boundary SKIP (ga-bizu6). A case expected to
+// pass never waits the window out and calls runNonTmuxIdleOptions with the
+// defaults.
 func runNonTmuxIdle(t *testing.T, override map[string]string) Result {
 	t.Helper()
-	return runNonTmuxIdleOptions(t, override, Options{OpTimeout: 500 * time.Millisecond})
+	return runNonTmuxIdleOptions(t, override, Options{readWindow: 500 * time.Millisecond})
 }
 
 func runNonTmuxIdleOptions(t *testing.T, override map[string]string, opts Options) Result {
@@ -40,7 +47,7 @@ func runNonTmuxIdleOptions(t *testing.T, override map[string]string, opts Option
 }
 
 func TestNonTmuxIdleBoundaryIsGated(t *testing.T) {
-	if r := runNonTmuxIdle(t, nil); r.Status != StatusPass || !strings.Contains(r.Detail, "get-meta answers the ready prompt") {
+	if r := runNonTmuxIdleOptions(t, nil, Options{}); r.Status != StatusPass || !strings.Contains(r.Detail, "get-meta answers the ready prompt") {
 		t.Fatalf("golden = %s, %s", r.Status, r.Detail)
 	}
 	for _, tc := range []struct{ op, body string }{
@@ -70,7 +77,7 @@ func TestNonTmuxIdleBoundaryIsGated(t *testing.T) {
 func TestNonTmuxIdleBoundaryWaitsForScreen(t *testing.T) {
 	peek := `if [ ! -f "$S/peek-called" ]; then touch "$S/peek-called"; echo 'screen not rendered'; exit 0; fi
 ` + reference.NonTmuxBodies()["peek"]
-	if r := runNonTmuxIdle(t, map[string]string{"peek": peek}); r.Status != StatusPass {
+	if r := runNonTmuxIdleOptions(t, map[string]string{"peek": peek}, Options{}); r.Status != StatusPass {
 		t.Fatalf("delayed screen = %s, %s", r.Status, r.Detail)
 	}
 }
@@ -103,7 +110,7 @@ func TestNonTmuxIdleBoundaryFailureDetails(t *testing.T) {
 // of the screen the pack actually showed.
 func TestNonTmuxIdleBoundaryKeepsTheLastRealRead(t *testing.T) {
 	peek := `if [ -f "$box/peeked" ]; then exec sleep 30; fi; : > "$box/peeked"; echo first-screen`
-	r := runNonTmuxIdleOptions(t, map[string]string{"peek": peek}, Options{OpTimeout: 500 * time.Millisecond})
+	r := runNonTmuxIdle(t, map[string]string{"peek": peek})
 	if r.Status != StatusFail || !strings.Contains(r.Detail, "first-screen") || strings.Contains(r.Detail, "canceled") {
 		t.Errorf("got %s, %s; want FAIL naming first-screen, not the canceled peek", r.Status, r.Detail)
 	}
@@ -142,7 +149,7 @@ func TestNonTmuxIdleBoundaryGatesOnTheDeclaration(t *testing.T) {
 		{"unknown alongside", `"carrier.ops","carrier.future","idle-boundary","report-activity","report-attachment"`, reference.NonTmuxBodies()["peek"], StatusPass},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := runNonTmuxIdle(t, map[string]string{"protocol": `echo '{"version":0,"capabilities":[` + tc.caps + `]}'`, "peek": tc.peek})
+			r := runNonTmuxIdleOptions(t, map[string]string{"protocol": `echo '{"version":0,"capabilities":[` + tc.caps + `]}'`, "peek": tc.peek}, Options{})
 			if r.Status != tc.want {
 				t.Errorf("got %s, %s, want %s", r.Status, r.Detail, tc.want)
 			}

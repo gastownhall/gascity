@@ -1,6 +1,7 @@
 package runtimecontract
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -344,7 +345,7 @@ func probeOpsIdleBoundary(ctx context.Context, r *runner, hs runtime.ProtocolInf
 // race the command's first rendered output after start, so the window,
 // min(3s, the op timeout), bounds the whole poll, not each peek.
 func opsPeekShows(ctx context.Context, r *runner, name, sentinel string) (Status, string) {
-	readLimit := min(3*time.Second, r.opts.OpTimeout)
+	readLimit := min(3*time.Second, cmp.Or(r.opts.readWindow, r.opts.OpTimeout))
 	readCtx, cancel := context.WithTimeout(ctx, readLimit)
 	defer cancel()
 	// lastDetail describes the last peek that completed inside the window. A

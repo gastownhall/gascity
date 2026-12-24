@@ -34,6 +34,12 @@ type Options struct {
 
 	// ownWorkDir is a fresh temp work dir Run created and must remove.
 	ownWorkDir string
+
+	// readWindow, when positive, stands in for OpTimeout as the cap on the
+	// idle read window (opsPeekShows). Only this package's tests set it, to
+	// shorten that window without also bounding the handshake and the ops
+	// around it.
+	readWindow time.Duration
 }
 
 func (o *Options) applyDefaults() {
