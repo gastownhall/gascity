@@ -221,19 +221,20 @@ func TestStartServerLaunchesAtOnceWithNoSocket(t *testing.T) {
 
 // The herdr server outlives the gc that launches it, and every pane, including
 // one it restores after a restart, inherits its environment. A gc run from an
-// agent's or a herdr pane's shell must not stamp that session's identity on
-// the city's shared server; the city-wide environment stays as it is.
+// agent's or a herdr pane's shell must not stamp that session's identity or its
+// rig and agent scope on the city's shared server, and panes boot /bin/sh; the city-wide environment stays as it is.
 func TestStartServerScrubsTheServerEnvironment(t *testing.T) {
 	c, f := newServerTestClient(t, "scrub", t.TempDir())
 	var dropped []string
-	for _, k := range execenv.SessionScopedEnvKeys {
+	for _, k := range slices.Concat(
+		execenv.SessionScopedEnvKeys,
+		execenv.AgentScopedEnvKeys,
+		[]string{"HERDR_PANE_ID", "HERDR_PROBE_OTHER", "GC_BEADS", "GC_BEADS_SCOPE_ROOT", "ENV"},
+	) {
 		t.Setenv(k, "LEAKED-"+k)
 		dropped = append(dropped, k)
 	}
-	for _, k := range []string{"HERDR_PANE_ID", "HERDR_PROBE_OTHER"} {
-		t.Setenv(k, "LEAKED-"+k)
-		dropped = append(dropped, k)
-	}
+	t.Setenv("SHELL", "/leaked/zsh")
 	t.Setenv("GC_CITY", "/keep-city")
 	t.Setenv("GC_HOME", "/keep-home")
 	t.Setenv("GC_BIN", "/keep-bin/gc")
@@ -255,6 +256,9 @@ func TestStartServerScrubsTheServerEnvironment(t *testing.T) {
 		if got, ok := env[k]; !ok || got != want {
 			t.Errorf("the herdr server's %s = %q (set %v); want %q", k, got, ok, want)
 		}
+	}
+	if got := env["SHELL"]; got != "/bin/sh" {
+		t.Errorf("the herdr server's SHELL = %q; want /bin/sh", got)
 	}
 }
 
@@ -279,6 +283,36 @@ func TestServerEnvDropsCallerIdentity(t *testing.T) {
 			name: "drops_a_scoped_key_with_an_empty_value",
 			env:  []string{"GC_SESSION_ID=", "HERDR_PANE_ID=", "HOME=/h"},
 			want: []string{"HOME=/h"},
+		},
+		{
+			// Spelled out, so a key removed from execenv.AgentScopedEnvKeys fails.
+			name: "drops_agent_scope",
+			env: []string{
+				"PATH=/bin", "GC_RIG=r", "GC_RIG_ROOT=/r", "GC_PROVIDER=p", "GC_READY_PROMPT_PREFIX=>",
+				"GC_AGENT_SLICE=s", "GC_DIR=/d", "BEADS_DIR=/b", "GT_CREW=c", "GT_RIG=r", "GT_ROLE=o",
+				"GT_PROCESS_NAMES=n", "GC_RIG_OTHER=1", "GC_DIRX=2", "HOME=/h",
+			},
+			want: []string{"PATH=/bin", "GC_RIG_OTHER=1", "GC_DIRX=2", "HOME=/h"},
+		},
+		{
+			name: "drops_a_scoped_beads_provider_with_its_scope_root",
+			env:  []string{"GC_BEADS=file", "HOME=/h", "GC_BEADS_SCOPE_ROOT=/rig"},
+			want: []string{"HOME=/h"},
+		},
+		{
+			name: "keeps_a_city_wide_beads_provider",
+			env:  []string{"GC_BEADS=file", "HOME=/h"},
+			want: []string{"GC_BEADS=file", "HOME=/h"},
+		},
+		{
+			name: "keeps_a_beads_provider_with_an_empty_scope_root",
+			env:  []string{"GC_BEADS=file", "GC_BEADS_SCOPE_ROOT=", "HOME=/h"},
+			want: []string{"GC_BEADS=file", "HOME=/h"},
+		},
+		{
+			name: "keeps_a_beads_provider_with_a_blank_scope_root",
+			env:  []string{"GC_BEADS_SCOPE_ROOT=  ", "GC_BEADS=file", "HOME=/h"},
+			want: []string{"GC_BEADS=file", "HOME=/h"},
 		},
 		{
 			name: "pins_pwd_to_dir",

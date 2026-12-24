@@ -1453,16 +1453,15 @@ func (c *client) startServer() error {
 	defer func() { _ = devnull.Close() }()
 	cmd := exec.Command(c.bin, "--session", c.session, "server")
 	cmd.Stdout, cmd.Stderr = devnull, devnull
-	// Panes boot a neutral /bin/sh; the agent's SHELL and ENV are typed back
-	// per launch (shellbootstrap_other.go).
-	cmd.Env = neutralBootstrapEnv(execenv.Environ())
 	// Launch the shared daemon in the city root, not the inherited cwd (which is
 	// often $HOME when gc is invoked from a login shell). Sessions whose --cwd is
 	// empty/nonexistent fall back to this server cwd, so a $HOME-rooted server
 	// stranded ephemeral pool spawns in $HOME (unprimed, re-prompted for trust).
 	// Empty cityRoot (city-less construction) leaves cwd inherited, as before.
 	cmd.Dir = c.cityRoot
-	cmd.Env = serverEnv(execenv.Environ(), c.cityRoot)
+	// Panes boot a neutral /bin/sh; the agent's SHELL and ENV are typed back
+	// per launch (shellbootstrap_other.go).
+	cmd.Env = serverEnv(neutralBootstrapEnv(execenv.Environ()), c.cityRoot)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("herdr server start: %w", err)
 	}
@@ -1483,23 +1482,49 @@ func (c *client) startServer() error {
 }
 
 // serverEnv is the environment the shared herdr server launches with: env
-// without the session identity (execenv.SessionScopedEnvKeys) or any HERDR_*
-// entry, and with PWD pinned to dir when dir is set. The server outlives the
-// gc that launches it and every pane, including one it restores after a
-// restart, inherits its environment, so a gc run from an agent's or a herdr
-// pane's shell must not hand that session's identity to the city's server.
+// without the session identity (execenv.SessionScopedEnvKeys), the agent scope
+// (execenv.AgentScopedEnvKeys), a scoped beads provider or any HERDR_* entry,
+// and with PWD pinned to dir when dir is set. The server outlives the gc that
+// launches it and every pane, including one it restores after a restart,
+// inherits its environment, so a gc run from an agent's or a herdr pane's
+// shell must not hand that session's identity or scope to the city's server.
+//
+// GC_BEADS_SCOPE_ROOT is always dropped. GC_BEADS goes with it only when the
+// scope root is non-blank: the provider then belongs to that one scope, and
+// keeping it alone would widen it to the whole city. Without a scope root
+// GC_BEADS is a city-wide override and stays.
+//
 // herdr sets its own HERDR_* for each pane. os/exec adds PWD for cmd.Dir only
 // when cmd.Env is nil, so the pin keeps the server's PWD at its working
 // directory. Every other entry is kept verbatim and in order; env is not
 // modified.
 func serverEnv(env []string, dir string) []string {
+	beadsScoped := hasBeadsScopeRoot(env)
 	out := slices.DeleteFunc(execenv.WithoutSessionIdentity(env), func(kv string) bool {
-		return strings.HasPrefix(kv, "HERDR_") || (dir != "" && strings.HasPrefix(kv, "PWD="))
+		key, _, _ := strings.Cut(kv, "=")
+		switch key {
+		case "GC_BEADS_SCOPE_ROOT":
+			return true
+		case "GC_BEADS":
+			return beadsScoped
+		case "PWD":
+			return dir != ""
+		}
+		return strings.HasPrefix(kv, "HERDR_") || slices.Contains(execenv.AgentScopedEnvKeys, key)
 	})
 	if dir != "" {
 		out = append(out, "PWD="+dir)
 	}
 	return out
+}
+
+// hasBeadsScopeRoot reports whether env limits GC_BEADS to one scope: a
+// GC_BEADS_SCOPE_ROOT entry that is not blank.
+func hasBeadsScopeRoot(env []string) bool {
+	return slices.ContainsFunc(env, func(kv string) bool {
+		root, ok := strings.CutPrefix(kv, "GC_BEADS_SCOPE_ROOT=")
+		return ok && strings.TrimSpace(root) != ""
+	})
 }
 
 // relativeSocketError is startServer's refusal of the relative socket path
