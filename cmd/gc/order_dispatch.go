@@ -2944,7 +2944,12 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 		)
 	}
 	if a.Pool != "" {
-		update.Metadata = map[string]string{beadmeta.RoutedToMetadataKey: pool}
+		// The pool-demand mark lets the stranded routed-demand detector see a
+		// molecule root, which Ready() excludes.
+		update.Metadata = map[string]string{
+			beadmeta.RoutedToMetadataKey:       pool,
+			beadmeta.PoolDemandWispMetadataKey: boolMetadata(true),
+		}
 	}
 	if err := moleculeStore.Update(rootID, update); err != nil {
 		// Label failure is critical for duplicate-dispatch prevention.
