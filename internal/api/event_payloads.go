@@ -670,10 +670,11 @@ func BeadDeadAssigneeReopenedPayloadJSON(beadID, deadAssignee, routedTo string) 
 // RoutedDemandStrandedPayload is the typed payload for routed_demand.stranded
 // events. Emitted when one or more gc.routed_to demand beads (ready work
 // beads, or order-dispatch pool-demand molecule/wisp beads) resolve to a
-// template no session can ever wake for — a dead/misspelled route, or an
-// agent whose effective min_active_sessions is 0 with zero sessions
-// currently open. Severity mirrors the resolved demand.stranded_route_policy
-// gate mode: "warning" under Auto (never blocks), "failure" under Require
+// template no session can ever wake for: the template resolves to no
+// configured agent (dead/misspelled route), the agent is suspended, or the
+// agent cannot support a generic ephemeral session — and no session is
+// presently open for it. Severity mirrors the resolved
+// demand.stranded_route_policy gate mode: "warning" under Auto (never blocks), "failure" under Require
 // (also fails the owning order run). BeadIDs is the full, untruncated set of
 // stranded demand beads routed to Template in this tick. Emission itself is
 // throttled to first-sight plus one escalation (see FirstSeen/Escalated)
