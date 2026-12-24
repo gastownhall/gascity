@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -73,6 +74,57 @@ type Options struct {
 // failing curl echoes credentials back. A command that exits 0 while a
 // daemonized child still holds its stdio succeeds.
 func Run(ctx context.Context, command string, env map[string]string, opts Options) error {
+	out := newOutputTail(outputLimit)
+	err := execute(ctx, command, env, opts, out, true)
+	if err == nil {
+		return nil
+	}
+	if tail := out.render(runtime.SetupCommandSecrets(env)); tail != "" {
+		return fmt.Errorf("%w: %s", err, tail)
+	}
+	return err
+}
+
+// ErrOutputTooLarge is [Output]'s failure when the command writes more than
+// its limit.
+var ErrOutputTooLarge = errors.New("command output exceeds the limit")
+
+// Output executes command as [Run] does and returns its standard output, at
+// most limit bytes of it: more is [ErrOutputTooLarge]. The caller asked for
+// that output, so no failure carries any of it, nor of standard error, which
+// is discarded.
+func Output(ctx context.Context, command string, env map[string]string, opts Options, limit int) ([]byte, error) {
+	out := &boundedOutput{limit: limit}
+	err := execute(ctx, command, env, opts, out, false)
+	switch {
+	case out.exceeded:
+		return nil, ErrOutputTooLarge
+	case err != nil:
+		return nil, err
+	}
+	return out.buf, nil
+}
+
+// boundedOutput keeps what is written to it and refuses to pass limit bytes.
+type boundedOutput struct {
+	limit    int
+	buf      []byte
+	exceeded bool
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	if len(b.buf)+len(p) > b.limit {
+		b.exceeded = true
+		return 0, ErrOutputTooLarge
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+// execute runs command for [Run] and [Output], copies its standard output to
+// out, and its standard error too when withStderr is set, and returns its
+// failure without any output.
+func execute(ctx context.Context, command string, env map[string]string, opts Options, out io.Writer, withStderr bool) error {
 	if opts.Timeout <= 0 {
 		return fmt.Errorf("setup command timeout must be positive, got %v", opts.Timeout)
 	}
@@ -104,9 +156,10 @@ func Run(ctx context.Context, command string, env map[string]string, opts Option
 	for k, v := range env {
 		c.Env = append(c.Env, k+"="+v)
 	}
-	out := newOutputTail(outputLimit)
-	w := mon.Writer(out)
-	c.Stdout, c.Stderr = w, w
+	c.Stdout = mon.Writer(out)
+	if withStderr {
+		c.Stderr = c.Stdout
+	}
 	execgrace.Apply(c, grace)
 	if err := c.Run(); err != nil {
 		// ErrWaitDelay means the command itself exited successfully and only
@@ -118,9 +171,6 @@ func Run(ctx context.Context, command string, env map[string]string, opts Option
 			if cause := context.Cause(runCtx); cause != nil {
 				err = fmt.Errorf("%w: %w", cause, err)
 			}
-		}
-		if tail := out.render(runtime.SetupCommandSecrets(env)); tail != "" {
-			return fmt.Errorf("%w: %s", err, tail)
 		}
 		return err
 	}

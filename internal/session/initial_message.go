@@ -25,6 +25,15 @@ func AppendInitialMessage(nudge, msg string) string {
 	return userMessage
 }
 
+// AppendStartContext adds line, something gc tells the agent about a fresh
+// start, to that start's first prompt. Its initial message goes after it.
+func AppendStartContext(prompt, line string) string {
+	if prompt == "" || line == "" {
+		return prompt + line
+	}
+	return prompt + startupNudgeSeparator + line
+}
+
 // SplitInitialMessage reverses AppendInitialMessage: it reports the nudge
 // text was composed from, and whether text is exactly that composition of
 // msg. An empty msg composes nothing.

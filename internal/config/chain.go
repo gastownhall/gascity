@@ -404,6 +404,7 @@ func recordScalarProvenance(spec ProviderSpec, layer string, into map[string]str
 	set("resume_flag", spec.ResumeFlag)
 	set("resume_style", spec.ResumeStyle)
 	set("resume_command", spec.ResumeCommand)
+	set("transcript_probe_command", spec.TranscriptProbeCommand)
 	set("session_id_flag", spec.SessionIDFlag)
 	set("fork_flag", spec.ForkFlag)
 	set("acp_command", spec.ACPCommand)

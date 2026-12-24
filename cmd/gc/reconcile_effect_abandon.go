@@ -58,7 +58,7 @@ type startFailure struct {
 type startFailureRead struct {
 	startFailure
 	rateLimit bool          // the pane shows a provider rate-limit screen
-	keeps     bool          // the conversation's transcript is on disk (wakeFailureKeepsConversation)
+	keeps     bool          // the conversation's transcript is on disk (wakeFailureKeepsConversation), or the next start asks (asksTranscriptRoot)
 	resume    resumeFailure // what the failure tells the resume backstop (startResumeFailure)
 	lost      *bool         // a lost commit's stop (lostCommit): whether it was confirmed
 }
@@ -114,7 +114,7 @@ func readStartFailure(ctx context.Context, c txCaps, f startFailure) startFailur
 	case f.pending, f.cause == causePrepare, f.cause == causeAttribution:
 		_ = c.episode.fail(f.episode, f.launch.TemplateName, f.err, c.start.clock.Now(), c.start.rec, c.start.stderr)
 	default:
-		r.keeps = wakeFailureKeepsConversation(f.row, launchTranscriptRoots(f.cfg, f.launch))
+		r.keeps = asksTranscriptRoot(f.launch.ResolvedProvider) || wakeFailureKeepsConversation(f.row, launchTranscriptRoots(f.cfg, f.launch))
 		r.resume = startResumeFailure(f.resumed, f.died, f.row.SessionKey, f.err, pane)
 	}
 	return r

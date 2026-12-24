@@ -1357,6 +1357,10 @@
           "type": "string",
           "description": "ResumeCommand is the full shell command to run when resuming a session.\nSupports only the {{.SessionKey}} template variable. When set, takes precedence\nover ResumeFlag/ResumeStyle. When schema-managed defaults are inserted, the\nresolver tokenizes and re-emits the command; for subcommand-style resume it\ninserts after the ResumeFlag token that precedes {{.SessionKey}}. Example:\n  \"claude --resume {{.SessionKey}} --dangerously-skip-permissions\"\nSchema-managed defaults missing from a subcommand-style resume command\nare inserted before {{.SessionKey}} during provider resolution."
         },
+        "transcript_probe_command": {
+          "type": "string",
+          "description": "TranscriptProbeCommand is a shell command that names the transcript root\na start will use. Set it when the provider command is a wrapper that\npicks its config home at launch. gc runs it before each start that has a\nstored session key, with the launch's environment and work dir plus\nGC_PROBE_SESSION_KEY, for at most 5 seconds. It exits 0 and prints JSON:\n  {\"transcript_root\": \"/abs\", \"transcript_path\": \"/abs or empty\", \"env\": {\"NAME\": \"value\"}}\ngc resumes only when that root holds the key's transcript, and otherwise\nstarts fresh, naming transcript_path to the agent as read only. env is\nadded to the launch, except GC_ names, and is not part of the config\nfingerprint. A failed probe starts fresh. Empty means gc searches the\nroots it knows."
+        },
         "session_id_flag": {
           "type": "string",
           "description": "SessionIDFlag is the CLI flag for providers that support creating a\nfresh session with a caller-supplied ID. Empty means fresh starts cannot\nreceive a preselected provider session ID; resume metadata must come from\nthe provider after startup."

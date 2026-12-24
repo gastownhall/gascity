@@ -652,6 +652,9 @@ type SessionSpec struct {
 	Resume       sessionpkg.ProviderResume
 	Hints        runtime.Config
 	Metadata     map[string]string
+	// TranscriptProbeCommand is the provider's transcript_probe_command. The
+	// handle runs it before it starts a runtime on a stored session key.
+	TranscriptProbeCommand string
 }
 
 // SessionHandleConfig configures a [SessionHandle].

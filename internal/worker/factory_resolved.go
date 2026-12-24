@@ -17,6 +17,8 @@ type ResolvedRuntime struct {
 	SessionEnv map[string]string
 	Resume     sessionpkg.ProviderResume
 	Hints      runtime.Config
+	// TranscriptProbeCommand is the provider's transcript_probe_command.
+	TranscriptProbeCommand string
 }
 
 // ResolvedSessionConfig describes a new session-backed worker handle whose
@@ -99,6 +101,8 @@ func SessionSpecForResolvedRuntime(cfg ResolvedSessionConfig) (SessionSpec, erro
 		Resume:       cfg.Runtime.Resume,
 		Hints:        cfg.Runtime.Hints,
 		Metadata:     cfg.Metadata,
+
+		TranscriptProbeCommand: cfg.Runtime.TranscriptProbeCommand,
 	}, nil
 }
 
@@ -121,6 +125,7 @@ func applyResolvedRuntimeToSessionSpec(spec *SessionSpec, runtime *ResolvedRunti
 	spec.Env = normalized.SessionEnv
 	spec.Resume = normalized.Resume
 	spec.Hints = normalized.Hints
+	spec.TranscriptProbeCommand = normalized.TranscriptProbeCommand
 	if strings.TrimSpace(spec.Hints.WorkDir) == "" {
 		spec.Hints.WorkDir = strings.TrimSpace(spec.WorkDir)
 	}

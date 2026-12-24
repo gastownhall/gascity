@@ -447,6 +447,8 @@ go_darwin_check_test(
         "//internal/worker/fakecmd:fakecmd",
         "//internal/worker/transcript:transcript",
         "//internal/worker/transcript:transcript_test",
+        "//internal/worker/transcriptprobe:transcriptprobe",
+        "//internal/worker/transcriptprobe:transcriptprobe_test",
         "//internal/worker/workertest:workertest",
         "//internal/worker/workertest:workertest_test",
         "//internal/worker:worker",

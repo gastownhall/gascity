@@ -1287,7 +1287,13 @@ func prepareStartCandidateForCity(
 	// recordWakeFailure's session_key/started_config_hash) read that folded twin. The
 	// partial-Info second return is only load-bearing for recoverRunningPendingCreate's
 	// abort residue; here the prepared already carries it, so it is discarded.
-	prepared, _, err := buildPreparedStartWithWorkDirResolver(candidate, cityPath, cfg, store, workDirResolver, dispatchSources)
+	var launch launchTranscript
+	if !candidate.reuseExistingRuntime {
+		// The session mutation lock is released. Only this start's runtime
+		// lease, which its caller sized for the preparation, is held here.
+		launch = askingLaunch(context.Background())
+	}
+	prepared, _, err := buildPreparedStartWithTranscript(candidate, cityPath, cfg, store, workDirResolver, dispatchSources, launch)
 	if prepared != nil {
 		prepared.preWakeLivenessUnanswered = preWakeLivenessUnanswered
 		prepared.preWakeLivenessUnansweredErr = preWakeLivenessUnansweredErr
@@ -1384,15 +1390,16 @@ func buildPreparedStartWithWorkDirResolver(
 	workDirResolver taskWorkDirResolver,
 	dispatchSources dispatchOptionSources,
 ) (*preparedStart, sessionpkg.Info, error) {
-	return buildPreparedStartWithTranscript(candidate, cityPath, cfg, store, workDirResolver, dispatchSources, nil)
+	return buildPreparedStartWithTranscript(candidate, cityPath, cfg, store, workDirResolver, dispatchSources, launchTranscript{})
 }
 
 // buildPreparedStartWithTranscript is buildPreparedStartWithWorkDirResolver
-// with the v2 start effect's transcript option (S-1): nil for legacy. When
-// set, it is the transcript state of the candidate's session_key, which the
-// effect probed, cleared and filled in its PreWake CAS (CONTRACT v5 S1), so
-// the helper neither probes, clears nor mints the key, and folds the
-// concrete-pool work_dir repair in memory only: it writes nothing.
+// for a launch, or for a prepare that already knows its transcript. A known
+// one is the v2 start effect's (S-1): the transcript state of the
+// candidate's session_key, which the effect probed, cleared and filled in its
+// PreWake CAS (CONTRACT v5 S1), so the helper neither probes, clears nor
+// mints the key, and folds the concrete-pool work_dir repair in memory only:
+// it writes nothing.
 func buildPreparedStartWithTranscript(
 	candidate startCandidate,
 	cityPath string,
@@ -1400,7 +1407,7 @@ func buildPreparedStartWithTranscript(
 	store beads.Store,
 	workDirResolver taskWorkDirResolver,
 	dispatchSources dispatchOptionSources,
-	transcript *sessTranscriptState,
+	launch launchTranscript,
 ) (*preparedStart, sessionpkg.Info, error) {
 	if tp, swapped := templateParamsForSession(candidate.tp, candidate.info); swapped {
 		log.Printf("session %q keeps its recorded ACP transport; template %q now resolves the CLI transport; run \"gc session close %s\" to recreate it",
@@ -1455,7 +1462,7 @@ func buildPreparedStartWithTranscript(
 
 	preOverrideWorkDir := agentCfg.WorkDir
 	repairStore := store
-	if transcript != nil {
+	if launch.known {
 		repairStore = nil
 	}
 	if _, err := repairConcretePoolTemplateWorkDirOverride(&candidate, cityPath, cfg, repairStore); err != nil {
@@ -1494,8 +1501,36 @@ func buildPreparedStartWithTranscript(
 	transcriptState := sessTranscriptUnknown
 	transcriptRoots := launchTranscriptRoots(cfg, tp)
 	conversationReset, resumed := false, false
-	if transcript != nil {
-		transcriptState = *transcript
+	answer := launch.answer
+	clearStaleKey := func() {
+		var sessFront *sessionpkg.Store
+		if store != nil {
+			sessFront = sessionFrontDoor(store)
+		}
+		// Fold the stale-resume clear onto the typed twin (WI-6 W5): the batch
+		// folds byte-coherently onto candidate.info (session_key /
+		// started_config_hash / continuation_reset_pending are all in
+		// Info.ApplyPatch's switch), so no re-Get is needed for the post-prep
+		// reads (session_key at runPreparedStartCandidate; recordWakeFailure).
+		conversationReset = sessionpkg.HasStartedManualConversation(candidate.info) // read before the clear empties the key
+		candidate.info = candidate.info.ApplyPatch(clearStaleResumeKeyMetadata(candidate.info.ID, sessFront))
+	}
+	if launch.known {
+		transcriptState = launch.state
+	} else if asksTranscriptRoot(tp.ResolvedProvider) {
+		// Only the provider knows which root this launch uses, so none of
+		// the roots gc knows says whether it can resume.
+		if launch.ask != nil && strings.TrimSpace(candidate.info.SessionKey) != "" && candidate.info.WakeMode != "fresh" {
+			a, err := launch.ask(transcriptRequest(tp.ResolvedProvider, candidate.info, withLaunchEnv(agentCfg, candidate, candidate.info.InstanceToken)))
+			if err != nil {
+				return nil, candidate.info, err
+			}
+			logTranscriptAnswer(a, candidate.name())
+			answer, transcriptState = &a, answeredState(a)
+			if answerRetiresKey(a, candidate.info, tp.ResolvedProvider) {
+				clearStaleKey()
+			}
+		}
 	} else if sk := strings.TrimSpace(candidate.info.SessionKey); sk != "" && agentCfg.WorkDir != "" {
 		provider := sessionTranscriptProvider(tp.ResolvedProvider, candidate.info)
 		present, probeable := staleResumeKeyProbe(transcriptRoots, provider, agentCfg.WorkDir, sk)
@@ -1514,20 +1549,19 @@ func buildPreparedStartWithTranscript(
 		// no session_id_flag would resume any key it is handed, so its key is
 		// still cleared (staleResumeKeyClears).
 		if probeable && !present && staleResumeKeyClears(candidate.info, tp.ResolvedProvider) {
-			var sessFront *sessionpkg.Store
-			if store != nil {
-				sessFront = sessionFrontDoor(store)
-			}
-			// Fold the stale-resume clear onto the typed twin (WI-6 W5): the batch
-			// folds byte-coherently onto candidate.info (session_key /
-			// started_config_hash / continuation_reset_pending are all in
-			// Info.ApplyPatch's switch), so no re-Get is needed for the post-prep
-			// reads (session_key at runPreparedStartCandidate; recordWakeFailure).
-			conversationReset = sessionpkg.HasStartedManualConversation(candidate.info) // read before the clear empties the key
-			candidate.info = candidate.info.ApplyPatch(clearStaleResumeKeyMetadata(candidate.info.ID, sessFront))
+			clearStaleKey()
 		}
 	}
-	if transcript == nil && candidate.info.SessionKey == "" && tp.ResolvedProvider != nil && tp.ResolvedProvider.SessionIDFlag != "" {
+	if answer != nil {
+		// After the hashes above, so the env an answer adds never reads as
+		// config drift. The launch's own identity env goes over it below.
+		agentCfg.Env = mergeEnv(agentCfg.Env, answer.Env)
+		transcriptRoots = nil
+		if answer.Root != "" {
+			transcriptRoots = []string{answer.Root}
+		}
+	}
+	if !launch.known && candidate.info.SessionKey == "" && tp.ResolvedProvider != nil && tp.ResolvedProvider.SessionIDFlag != "" {
 		sessionKey, err := sessionpkg.GenerateSessionKey()
 		if err != nil {
 			return nil, candidate.info, fmt.Errorf("generating session key: %w", err)
@@ -1603,6 +1637,9 @@ func buildPreparedStartWithTranscript(
 	if !firstStart && !forceFresh && hasResumeKey {
 		resumeStartupPromptPlan(tp.Prompt, tp.Hints.Nudge).applyTo(&agentCfg)
 	}
+	if answer != nil && (firstStart || forceFresh) {
+		appendToFirstPrompt(&agentCfg, tp, answer.StartContext())
+	}
 	// Initial message: append to prompt on first start only, reusing the
 	// overrides parsed once by parseSessionTemplateOverridesForLaunch above.
 	// Schema overrides were already applied in the block above (before coreHash).
@@ -1626,14 +1663,6 @@ func buildPreparedStartWithTranscript(
 			}
 		}
 	}
-	generation, _ := strconv.Atoi(candidate.info.Generation)
-	if generation <= 0 {
-		generation = sessionpkg.DefaultGeneration
-	}
-	continuationEpoch, _ := strconv.Atoi(candidate.info.ContinuationEpoch)
-	if continuationEpoch <= 0 {
-		continuationEpoch = sessionpkg.DefaultContinuationEpoch
-	}
 	instanceToken := candidate.info.InstanceToken
 	if instanceToken == "" {
 		instanceToken = sessionpkg.NewInstanceToken()
@@ -1646,23 +1675,7 @@ func buildPreparedStartWithTranscript(
 		// recoverRunningPendingCreate / direct-call paths where it was empty.
 		candidate.info = candidate.info.ApplyPatch(sessionpkg.MetadataPatch{"instance_token": instanceToken})
 	}
-	runtimeInfo := candidate.info
-	runtimeInfo.SessionName = candidate.name()
-	runtimeEnv := sessionpkg.RuntimeEnvWithSessionContext(
-		runtimeInfo,
-		generation,
-		continuationEpoch,
-		instanceToken,
-	)
-	agentCfg.Env = mergeEnv(agentCfg.Env, runtimeEnv)
-	if gcProvider := sessionpkg.ProviderFamilyFromInfo(candidate.info, ""); gcProvider != "" {
-		agentCfg.Env = mergeEnv(agentCfg.Env, map[string]string{"GC_PROVIDER": gcProvider})
-	}
-	if demandEnv := sessionDemandSpawnEnv(candidate.info); len(demandEnv) > 0 {
-		agentCfg.Env = mergeEnv(agentCfg.Env, demandEnv)
-	}
-	agentCfg.Env = git.ApplySSHKeepaliveEnv(agentCfg.Env)
-	agentCfg = runtime.SyncWorkDirEnv(agentCfg)
+	agentCfg = withLaunchEnv(agentCfg, candidate, instanceToken)
 	return &preparedStart{
 		candidate:              candidate,
 		cfg:                    agentCfg,
@@ -1679,6 +1692,56 @@ func buildPreparedStartWithTranscript(
 		conversationReset:      conversationReset,
 		resumed:                resumed,
 	}, candidate.info, nil
+}
+
+// withLaunchEnv is cfg with the env a launch of candidate adds: the session's
+// runtime identity under instanceToken, its provider family, its demand and
+// the work dir.
+func withLaunchEnv(cfg runtime.Config, candidate startCandidate, instanceToken string) runtime.Config {
+	generation, _ := strconv.Atoi(candidate.info.Generation)
+	if generation <= 0 {
+		generation = sessionpkg.DefaultGeneration
+	}
+	continuationEpoch, _ := strconv.Atoi(candidate.info.ContinuationEpoch)
+	if continuationEpoch <= 0 {
+		continuationEpoch = sessionpkg.DefaultContinuationEpoch
+	}
+	runtimeInfo := candidate.info
+	runtimeInfo.SessionName = candidate.name()
+	runtimeEnv := sessionpkg.RuntimeEnvWithSessionContext(
+		runtimeInfo,
+		generation,
+		continuationEpoch,
+		instanceToken,
+	)
+	cfg.Env = mergeEnv(cfg.Env, runtimeEnv)
+	if gcProvider := sessionpkg.ProviderFamilyFromInfo(candidate.info, ""); gcProvider != "" {
+		cfg.Env = mergeEnv(cfg.Env, map[string]string{"GC_PROVIDER": gcProvider})
+	}
+	if demandEnv := sessionDemandSpawnEnv(candidate.info); len(demandEnv) > 0 {
+		cfg.Env = mergeEnv(cfg.Env, demandEnv)
+	}
+	cfg.Env = git.ApplySSHKeepaliveEnv(cfg.Env)
+	return runtime.SyncWorkDirEnv(cfg)
+}
+
+// appendToFirstPrompt adds text to the first prompt of a fresh start of tp,
+// where its initial message goes too: the startup nudge of a provider that
+// takes no prompt argument, else the prompt argument. An empty text adds
+// nothing.
+func appendToFirstPrompt(cfg *runtime.Config, tp TemplateParams, text string) {
+	if text == "" {
+		return
+	}
+	if (tp.ResolvedProvider != nil && tp.ResolvedProvider.PromptMode == "none") || initialMessageRidesStartupPrompt(tp.IsACP) {
+		cfg.Nudge = sessionpkg.AppendStartContext(cfg.Nudge, text)
+		return
+	}
+	existing := ""
+	if parts := shellquote.Split(cfg.PromptSuffix); len(parts) > 0 {
+		existing = parts[0]
+	}
+	cfg.PromptSuffix = shellquote.Quote(sessionpkg.AppendStartContext(existing, text))
 }
 
 // provisionMatches reports whether a stored provision hash is the prepared
@@ -3556,7 +3619,11 @@ func launchTranscriptRoots(cfg *config.City, tp TemplateParams) []string {
 // Legacy records it when the clear lands in prepare (the planned start, and
 // a launch-drift relaunch once it succeeds), v2 when its PreWake lands.
 func staleKeyConversationResetEvent(info sessionpkg.Info, tp TemplateParams) events.Event {
-	return conversationResetEvent(info, tp.DisplayName(), tp.TemplateName, "stale-key", "the transcript of its conversation is gone")
+	why := "the transcript of its conversation is gone"
+	if asksTranscriptRoot(tp.ResolvedProvider) {
+		why = "the transcript root its start uses is not known to hold its conversation"
+	}
+	return conversationResetEvent(info, tp.DisplayName(), tp.TemplateName, "stale-key", why)
 }
 
 // resumeFailedConversationResetEvent is session.conversation_reset for info,
@@ -4384,6 +4451,7 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	// infoByID — this is the async start goroutine). The persist lands via
 	// recordWakeFailure's ApplyPatchInfo/SetMarker writes.
 	rf := startResumeFailure(result.prepared.resumed, result.diedDuringStartup, result.prepared.candidate.info.SessionKey, result.err, result.diedPane)
+	rf.asks = asksTranscriptRoot(tp.ResolvedProvider)
 	_ = recordWakeFailure(result.prepared.candidate.info, result.prepared.transcriptRoots, sessFront, clk, tp.DisplayName(), rf, rec)
 	if trace != nil {
 		trace.RecordOperation(TraceSiteLifecycleStartFailed, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, traceRecordPayload{

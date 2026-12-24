@@ -389,6 +389,19 @@ as the city's, which `gc events` refuses (`refuseLocalEventsOnWorkerSite`):
 Worker sites exist in production only once the sidecar is written (CN-2),
 which waits for CN-1b2.
 
+## Providers that name their own transcript root
+
+A provider with a `transcript_probe_command` picks its config home at launch,
+so gc's own search roots decide nothing about its conversations. Every path
+that composes a start on a stored key asks `transcriptprobe.Ask` first and
+keeps no answer between attempts (`SESSION-START-029`). In the handle that is
+`withStart`: it runs the Manager call under `session.WithKeyAnswer`, asks when
+the Manager returns `ErrKeyUnanswered`, and calls again. `restartOnFailure`
+asks up front (`askedStart`), because past the stop there is no way back. Do
+not call a Manager method that may start a runtime around `withStart`, and do
+not run the command under a session lock. `StartResolvedWithWitness` with a
+command runs the caller's own composed start: the reconciler asked already.
+
 ## Injected lookups
 
 The worker reads work beads and other state it does not own through lookups

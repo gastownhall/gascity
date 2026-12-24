@@ -144,6 +144,18 @@ type ProviderSpec struct {
 	// Schema-managed defaults missing from a subcommand-style resume command
 	// are inserted before {{.SessionKey}} during provider resolution.
 	ResumeCommand string `toml:"resume_command,omitempty"`
+	// TranscriptProbeCommand is a shell command that names the transcript root
+	// a start will use. Set it when the provider command is a wrapper that
+	// picks its config home at launch. gc runs it before each start that has a
+	// stored session key, with the launch's environment and work dir plus
+	// GC_PROBE_SESSION_KEY, for at most 5 seconds. It exits 0 and prints JSON:
+	//   {"transcript_root": "/abs", "transcript_path": "/abs or empty", "env": {"NAME": "value"}}
+	// gc resumes only when that root holds the key's transcript, and otherwise
+	// starts fresh, naming transcript_path to the agent as read only. env is
+	// added to the launch, except GC_ names, and is not part of the config
+	// fingerprint. A failed probe starts fresh. Empty means gc searches the
+	// roots it knows.
+	TranscriptProbeCommand string `toml:"transcript_probe_command,omitempty"`
 	// SessionIDFlag is the CLI flag for providers that support creating a
 	// fresh session with a caller-supplied ID. Empty means fresh starts cannot
 	// receive a preselected provider session ID; resume metadata must come from
@@ -268,6 +280,7 @@ type ResolvedProvider struct {
 	ResumeFlag             string
 	ResumeStyle            string
 	ResumeCommand          string
+	TranscriptProbeCommand string
 	SessionIDFlag          string
 	ForkFlag               string
 	PermissionModes        map[string]string

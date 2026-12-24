@@ -528,3 +528,19 @@ func TestRunFailureOmitsCredentials(t *testing.T) {
 		}
 	}
 }
+
+// TestOutputReturnsStdoutAndKeepsItOutOfFailures pins Output's contract: the
+// caller gets stdout alone, and no failure repeats what the command printed.
+func TestOutputReturnsStdoutAndKeepsItOutOfFailures(t *testing.T) {
+	env := map[string]string{"NAME": sentinel}
+	got, err := Output(context.Background(), `printf '%s' "$NAME"; echo noise >&2`, env, fixed(10*time.Second), 1024)
+	if err != nil || string(got) != sentinel {
+		t.Fatalf("Output = %q, %v, want stdout alone", got, err)
+	}
+	if _, err := Output(context.Background(), `echo plain-output; echo plain-output >&2; exit 4`, nil, fixed(10*time.Second), 1024); err == nil || strings.Contains(err.Error(), "plain-output") {
+		t.Fatalf("Output failure = %v, want one without the output", err)
+	}
+	if _, err := Output(context.Background(), `echo plain-output`, nil, fixed(10*time.Second), 4); !errors.Is(err, ErrOutputTooLarge) {
+		t.Fatalf("Output past its limit = %v, want ErrOutputTooLarge", err)
+	}
+}

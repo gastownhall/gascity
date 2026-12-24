@@ -1412,7 +1412,7 @@ func TestCheckStability_AliveReturnsFalse(t *testing.T) {
 		"last_woke_at": clk.Now().Add(-10 * time.Second).Format(time.RFC3339),
 	})
 
-	if _, stab := checkStability(seedSessionInfo(session), nil, true, dt, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil); stab {
+	if _, stab := checkStability(seedSessionInfo(session), nil, true, dt, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil, false); stab {
 		t.Error("alive session should not report stability failure")
 	}
 }
@@ -1429,7 +1429,7 @@ func TestCheckStability_RapidExit(t *testing.T) {
 	})
 
 	store.persistRow(session) // the row the accrual reads fresh (mc-uhvqj)
-	_, stab := checkStability(seedSessionInfo(session), nil, false, dt, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil)
+	_, stab := checkStability(seedSessionInfo(session), nil, false, dt, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil, false)
 	syncBeadFromStore(&session, store)
 	if !stab {
 		t.Error("rapid exit should report stability failure")
@@ -1457,7 +1457,7 @@ func TestCheckStability_PendingCreateInFlightNotCounted(t *testing.T) {
 		"wake_attempts":        "0",
 	})
 
-	_, stab := checkStability(seedSessionInfo(session), nil, false, dt, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil)
+	_, stab := checkStability(seedSessionInfo(session), nil, false, dt, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil, false)
 	syncBeadFromStore(&session, store)
 	if stab {
 		t.Fatal("in-flight pending create should not be counted as a rapid exit")
@@ -1481,7 +1481,7 @@ func TestCheckStability_PendingCreateClaimNotCountedAfterStartupLeaseExpires(t *
 		"wake_attempts":        "0",
 	})
 
-	_, stab := checkStability(seedSessionInfo(session), nil, false, dt, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil)
+	_, stab := checkStability(seedSessionInfo(session), nil, false, dt, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil, false)
 	syncBeadFromStore(&session, store)
 	if stab {
 		t.Fatal("pending_create_claim should suppress stability counting until create recovery clears the claim")
@@ -1502,7 +1502,7 @@ func TestCheckStability_DrainingNotCounted(t *testing.T) {
 		"last_woke_at": now.Add(-10 * time.Second).Format(time.RFC3339),
 	})
 
-	if _, stab := checkStability(seedSessionInfo(session), nil, false, dt, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil); stab {
+	if _, stab := checkStability(seedSessionInfo(session), nil, false, dt, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil, false); stab {
 		t.Error("draining session death should not count as stability failure")
 	}
 }
@@ -1518,7 +1518,7 @@ func TestCheckStability_StableSession(t *testing.T) {
 		"last_woke_at": now.Add(-2 * time.Minute).Format(time.RFC3339),
 	})
 
-	if _, stab := checkStability(seedSessionInfo(session), nil, false, dt, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil); stab {
+	if _, stab := checkStability(seedSessionInfo(session), nil, false, dt, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil, false); stab {
 		t.Error("session that lived past threshold should not be stability failure")
 	}
 }
@@ -1537,7 +1537,7 @@ func TestCheckStability_SubprocessProviderSkipsCrashCounting(t *testing.T) {
 		"wake_attempts": "0",
 	})
 
-	_, stab := checkStability(seedSessionInfo(session), cfg, false, dt, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil)
+	_, stab := checkStability(seedSessionInfo(session), cfg, false, dt, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil, false)
 	syncBeadFromStore(&session, store)
 	if stab {
 		t.Fatal("subprocess rapid exit should not be counted as a crash")
@@ -1602,7 +1602,7 @@ func TestWakeFailureUsesConfiguredTranscriptRoots(t *testing.T) {
 	entrances := map[string]func(store *testStore, session beads.Bead, cfg *config.City){
 		"rapid crash": func(store *testStore, session beads.Bead, cfg *config.City) {
 			store.persistRow(session)
-			if _, stab := checkStability(seedSessionInfo(session), cfg, false, newDrainTracker(), sessionFrontDoor(store), t.TempDir(), clk, nil, sessionTranscriptSearchPaths(cfg), nil); !stab {
+			if _, stab := checkStability(seedSessionInfo(session), cfg, false, newDrainTracker(), sessionFrontDoor(store), t.TempDir(), clk, nil, sessionTranscriptSearchPaths(cfg), nil, false); !stab {
 				t.Fatal("rapid exit not recorded")
 			}
 		},
@@ -1667,7 +1667,7 @@ func TestResumeBackstopOnARapidCrash(t *testing.T) {
 		for crash := 1; crash <= maxResumeFailuresBeforeReset; crash++ {
 			session.Metadata["last_woke_at"] = now.Add(-10 * time.Second).Format(time.RFC3339)
 			store.persistRow(session)
-			if _, stab := checkStability(seedSessionInfo(session), nil, false, newDrainTracker(), sessionFrontDoor(store), city, clk, nil, nil, rec); !stab {
+			if _, stab := checkStability(seedSessionInfo(session), nil, false, newDrainTracker(), sessionFrontDoor(store), city, clk, nil, nil, rec, false); !stab {
 				t.Fatalf("legacy, launch %q, crash %d: not recorded", launch, crash)
 			}
 			syncBeadFromStore(&session, store)
@@ -1737,7 +1737,7 @@ func TestRapidCrashOfAnUnprobeableProvider(t *testing.T) {
 		session := makeBead("b1", maps.Clone(meta))
 		store.persistRow(session)
 		rec := events.NewFake()
-		checkStability(seedSessionInfo(session), nil, false, newDrainTracker(), sessionFrontDoor(store), t.TempDir(), &clock.Fake{Time: now}, nil, nil, rec)
+		checkStability(seedSessionInfo(session), nil, false, newDrainTracker(), sessionFrontDoor(store), t.TempDir(), &clock.Fake{Time: now}, nil, nil, rec, false)
 		syncBeadFromStore(&session, store)
 		if reset := session.Metadata["session_key"] == ""; reset != c.reset || session.Metadata["resume_failures"] != c.count || (len(rec.Events) == 1) != c.record {
 			t.Fatalf("legacy, %s: key %q resume_failures %q events %+v; want reset %v, %q, record %v", name, session.Metadata["session_key"], session.Metadata["resume_failures"], rec.Events, c.reset, c.count, c.record)
@@ -2974,7 +2974,7 @@ func TestCheckStability_RapidExitAfterHealStateKeepsStartedConfigHashCleared(t *
 	if session.Metadata["started_config_hash"] != "" {
 		t.Fatalf("healState started_config_hash = %q, want empty", session.Metadata["started_config_hash"])
 	}
-	_, stab := checkStability(seedSessionInfo(session), nil, false, nil, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil)
+	_, stab := checkStability(seedSessionInfo(session), nil, false, nil, sessionFrontDoor(store), t.TempDir(), clk, nil, nil, nil, false)
 	syncBeadFromStore(&session, store)
 	if !stab {
 		t.Fatal("checkStability should record the rapid exit")

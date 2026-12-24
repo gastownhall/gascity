@@ -969,6 +969,12 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 		}
 	}()
 	if !converged {
+		// The key this start acts on is the one its caller asked the
+		// provider about, or nothing starts (WithKeyAnswer).
+		if err := m.applyKeyAnswer(ctx, id, &b); err != nil {
+			releaseRoute(unroute)
+			return err
+		}
 		// Refuse to resume if a prior escaped process for this session could
 		// not be confirmed dead: a survivor would race this replacement for
 		// the same work bead (duplicate bd close). This is the

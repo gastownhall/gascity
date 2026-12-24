@@ -178,7 +178,8 @@ type relaunched struct {
 // row's start config prepared over the read-only stores, the anti-skew gate
 // (still launch-only, its baseline the hash form's), a key the preparation
 // would mint refused (a warm relaunch must not resume a conversation never
-// created), L3 read again just before it (C8.7, as stopFenced does), then
+// created), a conversation the provider's own transcript root does not hold
+// left to the restart, L3 read again just before it (C8.7, as stopFenced does), then
 // Relaunch. An attach holds it; any failure is the fallback's.
 func relaunchCall(ctx context.Context, c txCaps, p relaunchPlan) (relaunched, error) {
 	out := relaunched{Named: p.named, Hash: p.hash}
@@ -187,10 +188,23 @@ func relaunchCall(ctx context.Context, c txCaps, p relaunchPlan) (relaunched, er
 		out.Err = runtime.ErrRelaunchUnsupported
 		return out, nil
 	}
-	prepared, err := prepareRow(c.reads, p.w, p.row, p.tp, transcriptOf(c.reads, p.w, p.row, p.tp))
+	answer, err := askRow(ctx, c.reads, p.w, p.row, p.tp)
+	if err != nil {
+		out.Err = err
+		return out, nil
+	}
+	transcript := transcriptOf(c.reads, p.w, p.row, p.tp)
+	if answer != nil {
+		transcript = answeredState(*answer)
+	}
+	prepared, err := prepareAnsweredRow(c.reads, p.w, p.row, p.tp, transcript, answer)
 	switch {
 	case err != nil:
 		out.Err = err
+	case asksTranscriptRoot(p.tp.ResolvedProvider) && transcript != sessTranscriptPresent && strings.TrimSpace(p.row.SessionKey) != "":
+		// A fresh start needs a new key, which only the restart's PreWake
+		// writes: it asks again and tells the agent of the old transcript.
+		out.Err = errors.New("the provider's transcript root is not known to hold the conversation")
 	case prepared.coreHash != runtime.CoreFingerprint(p.hash) || !prepared.provisionMatches(p.row.StartedProvisionHash) ||
 		prepared.launchMatches(p.row.StartedLaunchHash): // the core partitions into provision and launch: a matching core is the hash form's launch too
 		out.Err = errors.New(causeRelaunchSkew)

@@ -2441,6 +2441,7 @@ func TestMergeProviderOverBuiltinFieldSync(t *testing.T) {
 		ResumeFlag:             "--resume",
 		ResumeStyle:            "flag",
 		ResumeCommand:          "custom-cmd --resume {{.SessionKey}}",
+		TranscriptProbeCommand: "custom-cmd --transcript-root",
 		SessionIDFlag:          "--session-id",
 		ForkFlag:               "--fork-session",
 		PermissionModes:        map[string]string{"yolo": "--yolo"},

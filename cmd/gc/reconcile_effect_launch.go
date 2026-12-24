@@ -18,6 +18,7 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/telemetry"
+	"github.com/gastownhall/gascity/internal/worker/transcriptprobe"
 	"github.com/gastownhall/gascity/internal/worktree"
 )
 
@@ -70,6 +71,34 @@ type startTicket struct {
 	t       *capacityTicket
 	verdict startVerdict
 	launch  launchRow
+	asked   *startAnswer
+}
+
+// startAnswer is what a Launch's provider answered (askStart) about key, the
+// session key the PreWake will leave, for a launch under token.
+type startAnswer struct {
+	key, token string
+	transcriptprobe.Answer
+}
+
+// askStart asks the launch's provider which transcript root it will use, in
+// the verb section's Call: under the row's runtime lease only, never its
+// mutation lock. It asks about the row as the PreWake will write it. Nil when
+// there is nothing to ask (askRow).
+func askStart(ctx context.Context, r effectReads, v txView, launch launchRow) (*startAnswer, error) {
+	if !asksTranscriptRoot(launch.tp.ResolvedProvider) {
+		return nil, nil
+	}
+	f := preWakeFold{token: session.NewInstanceToken()}
+	if err := f.bindRow(v, launch); err != nil {
+		return nil, nil // the PreWake's own Probe refuses it
+	}
+	next := f.wakeRow(v, launch)
+	a, err := askRow(ctx, r, launch.w, next, boundTemplate(launch.tp, next))
+	if a == nil {
+		return nil, err
+	}
+	return &startAnswer{key: strings.TrimSpace(next.SessionKey), token: f.token, Answer: *a}, nil
 }
 
 // admitTicket admits the endpoint ticket at the intent's endpoint, the one
@@ -102,6 +131,7 @@ type preWakeFold struct {
 	repair     session.MetadataPatch
 	reset      session.MetadataPatch
 	transcript sessTranscriptState
+	answer     *transcriptprobe.Answer // the provider's, about the row's key
 	notResumed error
 }
 
@@ -121,13 +151,38 @@ func foldPreWake(_ context.Context, r effectReads, v txView) (preWakeFold, error
 	}
 	tp := ticket.launch.tp
 	f := preWakeFold{token: session.NewInstanceToken()}
+	if ticket.asked != nil {
+		f.token = ticket.asked.token
+	}
 	if key, err := session.GenerateSessionKey(); err == nil {
 		f.key = key
 	}
+	if err := f.bindRow(v, ticket.launch); err != nil {
+		return f, err
+	}
+	next := f.wakeRow(v, ticket.launch)
+	if asked := ticket.asked; asked != nil && asked.key == strings.TrimSpace(next.SessionKey) {
+		f.answer, f.transcript = &asked.Answer, answeredState(asked.Answer)
+		if answerRetiresKey(asked.Answer, next, tp.ResolvedProvider) {
+			f.reset = clearStaleResumeKeyMetadata("", nil) // its patch only
+		}
+		return f, nil
+	}
+	// Only a key whose transcript is gone and that staleResumeKeyClears is
+	// reset; an allocated key no start committed yet is kept.
+	if f.transcript = transcriptOf(r, v.World, next, tp); f.transcript == sessTranscriptAbsent && staleResumeKeyClears(next, tp.ResolvedProvider) {
+		f.reset = clearStaleResumeKeyMetadata("", nil) // its patch only
+	}
+	return f, nil
+}
+
+// bindRow reads the allocation's binding of v's row into f: its patch, the
+// worktree's verdict, and why a parked seat's kept work dir was re-derived.
+func (f *preWakeFold) bindRow(v txView, launch launchRow) error {
 	if e := v.Alloc.Snapshot.Entries[v.It.Key]; e != nil && e.Binding != nil {
 		f.bind = maps.Clone(e.Binding.Patch)
 		if kept := e.Binding.KeptWorkDir; kept != "" {
-			if err := parkedWorkDirUsable(v.World.Env.Cfg, v.World.CityPath, ticket.launch.agent, kept, e.Binding.WorkDir); err != nil {
+			if err := parkedWorkDirUsable(v.World.Env.Cfg, v.World.CityPath, launch.agent, kept, e.Binding.WorkDir); err != nil {
 				f.bind, f.notResumed = withRederivedWorkDir(f.bind, v.Row, e.Binding.WorkDir), err
 			}
 		}
@@ -135,7 +190,7 @@ func foldPreWake(_ context.Context, r effectReads, v txView) (preWakeFold, error
 			report, err := verifyWorktree(*spec)
 			f.work = &workVerdict{BeadID: spec.BeadID, Fingerprint: specFingerprint(*spec), Refused: err != nil}
 			if err != nil {
-				return f, err
+				return err
 			}
 			if report.Path != "" {
 				f.bind = maps.Clone(f.bind)
@@ -146,18 +201,18 @@ func foldPreWake(_ context.Context, r effectReads, v txView) (preWakeFold, error
 			}
 		}
 	}
+	return nil
+}
+
+// wakeRow is v's row as the PreWake under f's token and binding leaves it,
+// before any stale-key reset, with the concrete-pool repair read into f.
+func (f *preWakeFold) wakeRow(v txView, launch launchRow) session.Info {
 	base := foldInfo(v.Row, v.It.folded()) // a dead committed row's heal and accrual (A6 item 4)
 	_, _, patch, class := preWakePatch(base, v.Now, f.token)
 	maps.Copy(patch, class.Fold())
 	next := foldInfo(foldInfo(base, patch), f.bind)
-	f.repair = concretePoolWorkDirRepairPatch(startCandidate{info: next, tp: tp}, v.World.CityPath, v.World.Env.Cfg)
-	next = foldInfo(next, f.repair)
-	// Only a key whose transcript is gone and that staleResumeKeyClears is
-	// reset; an allocated key no start committed yet is kept.
-	if f.transcript = transcriptOf(r, v.World, next, tp); f.transcript == sessTranscriptAbsent && staleResumeKeyClears(next, tp.ResolvedProvider) {
-		f.reset = clearStaleResumeKeyMetadata("", nil) // its patch only
-	}
-	return f, nil
+	f.repair = concretePoolWorkDirRepairPatch(startCandidate{info: next, tp: launch.tp}, v.World.CityPath, v.World.Env.Cfg)
+	return foldInfo(next, f.repair)
 }
 
 // launchPass is what the PreWake hands the launch Call: bound is the row
@@ -168,6 +223,7 @@ type launchPass struct {
 	launchRow
 	bound      session.Info
 	transcript sessTranscriptState
+	answer     *transcriptprobe.Answer // the provider's, about the key the PreWake found
 	ticket     *startTicket
 	undo       preWakeUndo // what the PreWake wrote, for a capacity refusal's restore (S3)
 	relaunched bool        // the PreWake found the row creating (#7570)
@@ -224,7 +280,7 @@ func preWakeStep(v txView, f preWakeFold, probeErr error) txStep {
 		next = foldInfo(next, session.MetadataPatch{"session_key": f.key})
 	}
 	launch := launchRow{w: v.World, row: next, tp: boundTemplate(tp, next), agent: ticket.launch.agent}
-	pass := launchPass{launchRow: launch, bound: foldInfo(base, f.bind), transcript: transcript, ticket: ticket, undo: preWakeUndoOf(v, foldClass(patch, class), len(f.reset) > 0), notResumed: f.notResumed}
+	pass := launchPass{launchRow: launch, bound: foldInfo(base, f.bind), transcript: transcript, answer: f.answer, ticket: ticket, undo: preWakeUndoOf(v, foldClass(patch, class), len(f.reset) > 0), notResumed: f.notResumed}
 	pass.undo.token, pass.relaunched = f.token, creating(v.Row)
 	facts := effectFacts{Work: f.work}
 	if heal := v.It.Heal; heal != nil && heal.Reason == decideDeadRuntimeHeal && heal.Event != nil { // the death's record, its write folded into this one
@@ -332,7 +388,10 @@ func startLaunch(ctx context.Context, c txCaps, in launchPass) (startOutcome, er
 			c.start.rec.Record(woke)
 		}
 	})
-	prepared, err := prepareRow(c.reads, in.w, in.row, in.tp, in.transcript)
+	prepared, err := prepareAnsweredRow(c.reads, in.w, in.row, in.tp, in.transcript, in.answer)
+	if err == nil && prepared.resumed && in.answer == nil && asksTranscriptRoot(in.tp.ResolvedProvider) {
+		err = errTranscriptNotAsked // never resume on a guess
+	}
 	if err != nil {
 		return startOutcome{prepErr: err, undo: in.undo, relaunched: in.relaunched, tp: in.tp}, nil
 	}
