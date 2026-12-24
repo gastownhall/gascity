@@ -210,10 +210,9 @@ func TestModelUsageFact(t *testing.T) {
 		CacheReadTokens:     10,
 		CacheCreationTokens: 5,
 	}
-	// Run chain keys on the session bead's metadata must not reach RunID.
-	bead := beads.Bead{ID: "b1", Metadata: map[string]string{"molecule_id": "mol-7", "gc.formula_name": "my-formula"}}
+	attr := runAttribution{RunRootID: "root-7", StepID: "implement", FormulaName: "my-formula"}
 
-	priced := modelUsageFact(u, bead.Metadata, bead.ID, "session-1", "myrig/polecat-1", "claude", 0.02, true, now, bead.Metadata["gc.formula_name"])
+	priced := modelUsageFact(u, "session-1", "myrig/polecat-1", "claude", 0.02, true, now, attr)
 	if priced.Kind != usage.KindModel {
 		t.Fatalf("kind = %q", priced.Kind)
 	}
@@ -229,15 +228,14 @@ func TestModelUsageFact(t *testing.T) {
 	if priced.SessionID != "session-1" {
 		t.Fatalf("SessionID = %q, want the session bead id session-1", priced.SessionID)
 	}
-	// The session bead's metadata is not step evidence either.
-	if priced.StepID != "" || priced.RunRootID != "" {
-		t.Fatalf("StepID/RunRootID = %q/%q, want empty without an attribution", priced.StepID, priced.RunRootID)
+	if priced.RunRootID != "root-7" || priced.StepID != "implement" {
+		t.Fatalf("RunRootID/StepID = %q/%q, want root-7/implement from the attribution", priced.RunRootID, priced.StepID)
 	}
 	if priced.Worker != "myrig/polecat-1" || priced.Model != "claude-opus-4-7" || priced.Provider != "claude" {
 		t.Fatalf("identity wrong: %+v", priced)
 	}
 	if priced.FormulaName != "my-formula" {
-		t.Fatalf("FormulaName = %q, want my-formula (propagated from gc.formula_name metadata)", priced.FormulaName)
+		t.Fatalf("FormulaName = %q, want my-formula from the attribution", priced.FormulaName)
 	}
 	if priced.InputTokens != 100 || priced.OutputTokens != 50 || priced.CacheReadTokens != 10 || priced.CacheCreationTokens != 5 {
 		t.Fatalf("tokens wrong: %+v", priced)
@@ -258,7 +256,7 @@ func TestModelUsageFact(t *testing.T) {
 	}
 
 	// Unpriced collapses cost to zero regardless of the cost argument.
-	unp := modelUsageFact(u, bead.Metadata, bead.ID, "session-1", "w", "claude", 0.02, false, now, "")
+	unp := modelUsageFact(u, "session-1", "w", "claude", 0.02, false, now, runAttribution{})
 	if !unp.Unpriced || unp.CostUSDEstimate != 0 {
 		t.Fatalf("unpriced fact must zero the cost and set the flag: %+v", unp)
 	}
@@ -278,9 +276,7 @@ func TestModelUsageFactPrefersEntryTimestampOverNow(t *testing.T) {
 		InputTokens: 100,
 		Timestamp:   entryTime,
 	}
-	bead := beads.Bead{ID: "b1", Metadata: map[string]string{"molecule_id": "mol-7"}}
-
-	f := modelUsageFact(u, bead.Metadata, bead.ID, "session-1", "w", "claude", 0.02, true, now, "")
+	f := modelUsageFact(u, "session-1", "w", "claude", 0.02, true, now, runAttribution{})
 	if f.At != entryTime.UnixMilli() {
 		t.Fatalf("At = %d, want the entry's own timestamp %d, not now (%d)", f.At, entryTime.UnixMilli(), now.UnixMilli())
 	}
@@ -289,7 +285,7 @@ func TestModelUsageFactPrefersEntryTimestampOverNow(t *testing.T) {
 	// extraction doesn't populate it) must fall back to now unchanged.
 	uNoTimestamp := u
 	uNoTimestamp.Timestamp = time.Time{}
-	fallback := modelUsageFact(uNoTimestamp, bead.Metadata, bead.ID, "session-1", "w", "claude", 0.02, true, now, "")
+	fallback := modelUsageFact(uNoTimestamp, "session-1", "w", "claude", 0.02, true, now, runAttribution{})
 	if fallback.At != now.UnixMilli() {
 		t.Fatalf("At = %d, want now (%d) when Timestamp is zero", fallback.At, now.UnixMilli())
 	}

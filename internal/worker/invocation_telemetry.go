@@ -192,13 +192,13 @@ func (h *SessionHandle) recordInvocationTelemetry(ctx context.Context) {
 	if agentName == "" {
 		agentName = strings.TrimSpace(info.SessionName)
 	}
-	formulaName := resolveFormulaName(h.resolveBead, h.formulaMemo, pr.Metadata, id)
 	// Model usage facts flow to the configured usage sink (gc costs / external
 	// aggregators), independent of the metrics above and of operation-event
 	// recording: a sink-only handle (CLI factory path) still emits. Resolved once
 	// per loop because the gate is per-handle.
 	emitFacts := h.usageFactRecordingEnabled()
 	now := time.Now().UTC()
+	attribute := batchAttribution(h.resolveBead, h.formulaMemo, pr.Metadata, id, now)
 	for _, u := range pending {
 		labels := telemetry.InvocationLabels{
 			AgentName: agentName,
@@ -213,7 +213,7 @@ func (h *SessionHandle) recordInvocationTelemetry(ctx context.Context) {
 			telemetry.RecordInvocationCostEstimate(ctx, labels, cost)
 		}
 		if emitFacts {
-			h.recordModelUsageFact(modelUsageFact(u, pr.Metadata, id, id, info.SessionName, providerFamily, cost, priced, now, formulaName))
+			h.recordModelUsageFact(modelUsageFact(u, id, info.SessionName, providerFamily, cost, priced, now, attribute(u.Timestamp)))
 		}
 	}
 	// Best-effort: a failed cursor write means the next prompt op may
@@ -242,37 +242,37 @@ func invocationCost(registry *pricing.Registry, family string, u sessionlog.Tail
 	})
 }
 
-// AttributionFreshnessWindow bounds the age of an attributable invocation.
+// AttributionFreshnessWindow is how old an invocation may be, when its fact is
+// recorded, for the session's acting-bead pointer to count as evidence about
+// it. The pointer is read at record time, so for an older invocation it may
+// name work the session took up afterwards. The window is two live sweep
+// periods: the 30s sweep floor plus the 30s default patrol interval, twice.
 const AttributionFreshnessWindow = 2 * time.Minute
 
-// modelUsageFact builds a model usage Fact from one transcript invocation. The
-// run id is resolved from the session bead through the shared
-// beadmeta.ResolveRunID — the same resolver the compute-fact emitter uses — so a
-// run's model and compute facts carry the same RunID and group together in
-// gc costs. The session bead id is carried verbatim as SessionID (the join key to
-// the manifold spend plane's EIA session_id and to recall transcripts), distinct
-// from the resolved RunID and from Worker (the session name). StepID is left
-// unset: model usage is attributed at run level, not per formula step (see the
-// StepID note in the body). The dedup identity is the invocation's provider message id (or the
-// transcript entry uuid when none), so the best-effort cursor races noted on
+// runAttribution is the run one invocation served, as read from the session's
+// acting bead. It describes a fact and is never part of its run id or
+// idempotency key.
+type runAttribution struct {
+	RunRootID   string
+	StepID      string
+	FormulaName string
+}
+
+// modelUsageFact builds a model usage Fact from one transcript invocation. It
+// does no lookups: the caller passes the attribution. RunID and SessionID are
+// both the session bead id, so a session's model and compute facts stay joined
+// to each other, to the manifold spend plane's EIA session_id and to recall
+// transcripts however the work underneath moves; Worker is the session name.
+// The dedup identity is the invocation's provider message id (or the transcript
+// entry uuid when none), so the best-effort cursor races noted on
 // recordInvocationTelemetry collapse a re-recorded invocation to one fact at the
 // sink via IdempotencyKey. Unpriced is true exactly when the pricing registry
 // had no entry for the (family, model) pair; cost is then left zero and must be
 // read as "not measured", never as a free invocation. At prefers the
 // transcript entry's own Timestamp when the extractor populated one, falling
 // back to now for providers whose tail extraction leaves it zero.
-func modelUsageFact(u sessionlog.TailUsage, meta map[string]string, beadID, sessionID, worker, providerFamily string, cost float64, priced bool, now time.Time, formulaName string) usage.Fact {
-	// beadID and sessionID are the session bead id and the run-id fallback — the
-	// same fields the retired ResolveRunID(bead.Metadata, bead.ID, sessionID) read
-	// from the raw bead. At the sole production call site they are equal (the
-	// handle's currentSessionID == the session bead id); the params stay distinct
-	// so the run-chain precedence contract is preserved verbatim.
-	runID := beadmeta.ResolveRunID(meta, beadID, sessionID)
-	// Model usage is attributed at run level: StepID stays unset. Per-step
-	// attribution was retired along with the gc.active_work_bead session pointer —
-	// the claim hook no longer stamps it (that was an unsafe fuzzy session-bead
-	// write), so no production source names the current step. Compute facts are
-	// already run-level, so both usage Kinds now roll up per run, matching events.
+func modelUsageFact(u sessionlog.TailUsage, sessionID, worker, providerFamily string, cost float64, priced bool, now time.Time, attr runAttribution) usage.Fact {
+	sessionID = strings.TrimSpace(sessionID)
 	reqID := usageIdentity(u)
 	if !priced {
 		cost = 0
@@ -282,11 +282,13 @@ func modelUsageFact(u sessionlog.TailUsage, meta map[string]string, beadID, sess
 		at = u.Timestamp
 	}
 	return usage.Fact{
-		RunID:     runID,
-		SessionID: strings.TrimSpace(sessionID),
-		// StepID intentionally unset — run-level attribution (see body note).
+		RunID:               sessionID,
+		SessionID:           sessionID,
+		IdentityVersion:     usage.IdentityVersion,
+		RunRootID:           attr.RunRootID,
+		StepID:              attr.StepID,
+		FormulaName:         attr.FormulaName,
 		Worker:              strings.TrimSpace(worker),
-		FormulaName:         strings.TrimSpace(formulaName),
 		Kind:                usage.KindModel,
 		Model:               strings.TrimSpace(u.Model),
 		Provider:            strings.TrimSpace(providerFamily),
@@ -298,7 +300,7 @@ func modelUsageFact(u sessionlog.TailUsage, meta map[string]string, beadID, sess
 		Unpriced:            !priced,
 		UpstreamReqID:       reqID,
 		At:                  at.UnixMilli(),
-		IdempotencyKey:      usage.ModelIdempotencyKey(runID, reqID),
+		IdempotencyKey:      usage.ModelIdempotencyKey(sessionID, reqID),
 	}
 }
 
@@ -434,71 +436,87 @@ func actingBeadID(meta map[string]string) string {
 	return strings.TrimSpace(meta[beadmeta.TriggerBeadIDMetadataKey])
 }
 
-// errFormulaBeadAbsent is formulaOfActingBead's verdict that the acting bead or
-// its run root does not exist where the resolver looks. It is an error so the
-// memo does not keep it: the bead may be reachable on a later lookup.
-var errFormulaBeadAbsent = errors.New("usage attribution: acting bead or run root not found")
+// errAttributionBeadAbsent is attributionOfActingBead's verdict that the acting
+// bead or its run root does not exist where the resolver looks. It is an error
+// so the memo does not keep it: the bead may be reachable on a later lookup.
+var errAttributionBeadAbsent = errors.New("usage attribution: acting bead or run root not found")
 
-// resolveFormulaName returns the formula the session's acting bead belongs to:
-// the gc.formula_name stamped on the acting bead's run root, empty when the
-// session has no acting bead, the bead or its root is gone, or the root was
-// not compiled from a formula. The session bead is never consulted: the
-// compiler stamps the name on the run root, and the session bead carries no
-// run chain of its own.
-//
-// It runs once per non-empty batch of invocations, after the empty-batch
-// returns, so a tick that has nothing to record pays no read. The walk costs at
-// most two reads (the acting bead, then its root when that differs) and the
-// memo makes a warm lookup free. beads.ErrNotFound is the normal miss (a
-// purged or burned wisp, or a bead in a rig that is not serving): it leaves the
-// label empty without a warning and is not remembered, so a bead that becomes
-// reachable later is attributed. Any other error leaves the label empty, warns
-// once for the batch, and is not remembered either, so the fact is still
-// emitted whole.
-func resolveFormulaName(resolve func(id string) (beads.Bead, error), memo *FormulaNameMemo, meta map[string]string, sessionID string) string {
-	actingID := actingBeadID(meta)
-	if actingID == "" || resolve == nil {
-		return ""
-	}
-	name, err := memo.resolve(actingID, func() (string, error) {
-		return formulaOfActingBead(resolve, actingID)
+// batchAttribution returns the attribution lookup for one batch of
+// invocations recorded at now. An invocation without a timestamp, or one older
+// than AttributionFreshnessWindow, is unattributed. The pointer is resolved at
+// most once per batch, and only if some invocation can use it, so a batch with
+// nothing fresh pays no read and a failing lookup warns once.
+func batchAttribution(resolve func(id string) (beads.Bead, error), memo *FormulaNameMemo, meta map[string]string, sessionID string, now time.Time) func(invokedAt time.Time) runAttribution {
+	current := sync.OnceValue(func() runAttribution {
+		return resolveRunAttribution(resolve, memo, meta, sessionID)
 	})
-	if errors.Is(err, errFormulaBeadAbsent) {
-		return ""
+	return func(invokedAt time.Time) runAttribution {
+		if invokedAt.IsZero() || now.Sub(invokedAt) > AttributionFreshnessWindow {
+			return runAttribution{}
+		}
+		return current()
 	}
-	if err != nil {
-		slog.Warn("usage attribution: formula lookup failed; recording the fact without a formula name",
-			slog.String("session_id", sessionID), slog.String("acting_bead_id", actingID), slog.Any("error", err))
-		return ""
-	}
-	return name
 }
 
-// formulaOfActingBead walks acting bead -> run root and returns the root's
-// trimmed gc.formula_name. A bead that is its own root carries its own stamp.
-func formulaOfActingBead(resolve func(id string) (beads.Bead, error), actingID string) (string, error) {
+// resolveRunAttribution returns the run the session's acting bead belongs to,
+// empty when the session has no acting bead or the bead is gone. The session
+// bead's own metadata supplies the pointer and nothing else: it carries no run
+// chain of its own.
+//
+// The walk costs at most two reads (the acting bead, then its root when that
+// differs) and the memo makes a warm lookup free. beads.ErrNotFound is the
+// normal miss (a purged or burned wisp, or a bead in a rig that is not
+// serving): it is not warned about and not remembered, so a bead that becomes
+// reachable later is attributed. Any other error warns and is not remembered
+// either. A root that cannot be read costs only the formula name: what the
+// acting bead itself answered is kept, and the fact is emitted whole.
+func resolveRunAttribution(resolve func(id string) (beads.Bead, error), memo *FormulaNameMemo, meta map[string]string, sessionID string) runAttribution {
+	actingID := actingBeadID(meta)
+	if actingID == "" || resolve == nil {
+		return runAttribution{}
+	}
+	attr, err := memo.resolve(actingID, func() (runAttribution, error) {
+		return attributionOfActingBead(resolve, actingID)
+	})
+	if err != nil && !errors.Is(err, errAttributionBeadAbsent) {
+		slog.Warn("usage attribution: bead lookup failed; recording the fact without what it would have named",
+			slog.String("session_id", sessionID), slog.String("acting_bead_id", actingID), slog.Any("error", err))
+	}
+	return attr
+}
+
+// attributionOfActingBead reads the acting bead and its run root. run_root_id
+// follows the shared run id chain, step_id is the acting bead's gc.step_id
+// verbatim, and formula_name is the root's trimmed gc.formula_name; a bead that
+// is its own root carries its own stamp. On a root failure the returned
+// attribution still holds what the acting bead answered.
+func attributionOfActingBead(resolve func(id string) (beads.Bead, error), actingID string) (runAttribution, error) {
 	acting, err := resolve(actingID)
 	if errors.Is(err, beads.ErrNotFound) {
 		slog.Debug("usage attribution: acting bead not found", slog.String("acting_bead_id", actingID))
-		return "", errFormulaBeadAbsent
+		return runAttribution{}, errAttributionBeadAbsent
 	}
 	if err != nil {
-		return "", fmt.Errorf("reading acting bead: %w", err)
+		return runAttribution{}, fmt.Errorf("reading acting bead: %w", err)
 	}
-	rootID := beadmeta.ResolveRunID(acting.Metadata, acting.ID, "")
-	if rootID == acting.ID {
-		return strings.TrimSpace(acting.Metadata[beadmeta.FormulaNameMetadataKey]), nil
+	attr := runAttribution{
+		RunRootID: beadmeta.ResolveRunID(acting.Metadata, acting.ID, ""),
+		StepID:    acting.Metadata[beadmeta.StepIDMetadataKey],
 	}
-	root, err := resolve(rootID)
-	if errors.Is(err, beads.ErrNotFound) {
-		slog.Debug("usage attribution: run root not found",
-			slog.String("acting_bead_id", actingID), slog.String("root_bead_id", rootID))
-		return "", errFormulaBeadAbsent
+	root := acting
+	if attr.RunRootID != acting.ID {
+		root, err = resolve(attr.RunRootID)
+		if errors.Is(err, beads.ErrNotFound) {
+			slog.Debug("usage attribution: run root not found",
+				slog.String("acting_bead_id", actingID), slog.String("root_bead_id", attr.RunRootID))
+			return attr, errAttributionBeadAbsent
+		}
+		if err != nil {
+			return attr, fmt.Errorf("reading run root %q: %w", attr.RunRootID, err)
+		}
 	}
-	if err != nil {
-		return "", fmt.Errorf("reading run root %q: %w", rootID, err)
-	}
-	return strings.TrimSpace(root.Metadata[beadmeta.FormulaNameMetadataKey]), nil
+	attr.FormulaName = strings.TrimSpace(root.Metadata[beadmeta.FormulaNameMetadataKey])
+	return attr, nil
 }
 
 // discoverOpenCodeInvocationTranscript resolves an OpenCode session's mirrored
@@ -824,7 +842,7 @@ func (f *Factory) sweepResolvedTranscript(ctx context.Context, family, id string
 	}
 	workerName := strings.TrimSpace(meta["session_name"])
 	agentName := sweepAgentName(meta)
-	formulaName := resolveFormulaName(f.resolveBead, f.formulaMemo, meta, id)
+	attribute := batchAttribution(f.resolveBead, f.formulaMemo, meta, id, now)
 	lastRecorded := ""
 	for _, u := range pending {
 		cost, priced := invocationCost(registry, family, u)
@@ -844,7 +862,7 @@ func (f *Factory) sweepResolvedTranscript(ctx context.Context, family, id string
 		if priced {
 			telemetry.RecordInvocationCostEstimate(ctx, labels, cost)
 		}
-		fact := modelUsageFact(u, meta, id, id, workerName, family, cost, priced, now, formulaName)
+		fact := modelUsageFact(u, id, workerName, family, cost, priced, now, attribute(u.Timestamp))
 		if recErr := sink.Record(ctx, fact); recErr != nil {
 			// Stop at the first failure and advance the cursor only through the last
 			// success, so the next sweep resumes here instead of skipping the gap.

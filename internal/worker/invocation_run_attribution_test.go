@@ -327,16 +327,18 @@ func TestSweepSessionBeadRunKeysAreNotAttribution(t *testing.T) {
 	rig.wantAttributions(runAttributionFields{})
 }
 
-// The prompt-op seam applies the same rules as the sweep.
+// The prompt-op seam applies the same rules as the sweep. Its first pass
+// records only the newest invocation, so a first prompt sets the cursor and the
+// second sees a stale and a fresh invocation together.
 func TestMessageAttributesOnlyFreshInvocations(t *testing.T) {
 	rig := newFormulaRig(t, FactoryConfig{})
 	root, step := seedStepRun(t, rig.store, attrFormulaA, "build")
 	rig.point(step.ID)
-	rig.addUsageAt("msg-1", rig.now.Add(-time.Hour))
-	rig.addUsage("msg-2")
+	rig.addUsage("msg-1")
 	rig.message()
-	rig.wantAttributions(
-		runAttributionFields{},
-		runAttributionFields{root.ID, "build", attrFormulaA},
-	)
+	rig.addUsageAt("msg-2", rig.now.Add(-time.Hour))
+	rig.addUsage("msg-3")
+	rig.message()
+	attributed := runAttributionFields{root.ID, "build", attrFormulaA}
+	rig.wantAttributions(attributed, runAttributionFields{}, attributed)
 }

@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/usage"
@@ -103,10 +102,9 @@ func isLiveModelSweepState(state string) bool {
 // the close a usage close marker records, else slept_at when present (the
 // graceful-sleep end), else now (best-effort for other terminal transitions).
 //
-// RunID is resolved from the session bead's own run chain (workflow_id ||
-// molecule_id || gc.root_bead_id-or-self || bead id). Per-work-bead attribution
-// is deferred until a dispatch/claim writer exists, so pooled sessions roll up
-// per-session for now (see engdocs/design/usage-facts-v0.md).
+// RunID is the session bead id, as SessionID is, whatever run keys the session
+// bead carries. A compute fact covers a whole awake interval, which may serve
+// several runs, so it carries no run attribution.
 func emitComputeFactForBead(ctx context.Context, sink usage.Sink, store beads.Store, bead beads.Bead, runtimeKind, city string, now time.Time, logf func(string, ...any), commit bool) bool {
 	if sink == nil || sink == usage.Discard || store == nil {
 		return false
@@ -138,16 +136,14 @@ func emitComputeFactForBead(ctx context.Context, sink usage.Sink, store beads.St
 	if wall < 0 {
 		wall = 0
 	}
-	runID := beadmeta.ResolveRunID(bead.Metadata, bead.ID, "")
+	sessionID := strings.TrimSpace(bead.ID)
 	fact := usage.Fact{
-		RunID: runID,
-		// The reconcile snapshot hands us the session bead directly, so bead.ID IS
-		// the session bead id — the same value RunID resolution and the idempotency
-		// key already consume below. Stamp it so compute facts carry the session
-		// join key symmetrically with model facts (a session-keyed cost rollup must
-		// union both Kinds; an unset SessionID here would silently drop compute/wall
-		// cost from the join).
-		SessionID:      strings.TrimSpace(bead.ID),
+		RunID:           sessionID,
+		IdentityVersion: usage.IdentityVersion,
+		// The reconcile snapshot hands us the session bead directly, so its id is
+		// the session join key model facts carry too: a session-keyed cost rollup
+		// must union both Kinds.
+		SessionID:      sessionID,
 		Worker:         strings.TrimSpace(meta["session_name"]),
 		City:           city,
 		Kind:           usage.KindCompute,
@@ -155,7 +151,7 @@ func emitComputeFactForBead(ctx context.Context, sink usage.Sink, store beads.St
 		WallSeconds:    wall,
 		UpstreamReqID:  bead.ID + ":" + startRaw,
 		At:             now.UnixMilli(),
-		IdempotencyKey: usage.ComputeIdempotencyKey(runID, bead.ID, startRaw),
+		IdempotencyKey: usage.ComputeIdempotencyKey(sessionID, bead.ID, startRaw),
 	}
 	if err := sink.Record(ctx, fact); err != nil {
 		// Surface the failure instead of dropping it silently; leave the marker

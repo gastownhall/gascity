@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -121,13 +122,20 @@ func wantAllNamed(t *testing.T, got []string, want string, n int) {
 	}
 }
 
+// attributionSweepStart anchors a rollout whose invocations are recent enough to
+// attribute. liveSweepStart's are an hour old, which no acting-bead pointer
+// describes, so they would read as unattributed whatever the rigs do.
+func attributionSweepStart() time.Time {
+	return time.Now().UTC().Add(-30 * time.Second)
+}
+
 // liveSweepWithRig builds the live-sweep harness over a city store plus the
 // given rig stores, serving or suspended per the rigs slice.
 func liveSweepWithRigs(t *testing.T, rigs []config.Rig, stores map[string]beads.Store) liveSweepHarness {
 	t.Helper()
 	workDir := t.TempDir()
 	codexRoot := t.TempDir()
-	start := liveSweepStart()
+	start := attributionSweepStart()
 	writeCodexRolloutForSweepAt(t, codexRoot, start, workDir, codexSweepSessionKey, [][3]int{{150, 100, 50}, {450, 200, 100}})
 	h := newLiveSweepHarness(t, codexRoot, liveCodexSessionMeta(start, workDir, codexSweepSessionKey))
 	h.cr.cfg.Rigs = rigs
@@ -229,8 +237,9 @@ func TestPromptOpFormulaAttributionFromRealSlingAndReconcilerPointer(t *testing.
 		t.Fatal(err)
 	}
 	entry, err := json.Marshal(map[string]any{
-		"type": "assistant",
-		"uuid": "u1",
+		"type":      "assistant",
+		"uuid":      "u1",
+		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
 		"message": map[string]any{
 			"id": "msg-1", "role": "assistant", "model": "claude-opus-4-7",
 			"usage": map[string]any{"input_tokens": 100, "output_tokens": 50},
@@ -347,7 +356,7 @@ func TestLiveSweepPointerIntoResumedRigRecoversAttribution(t *testing.T) {
 
 	workDir := t.TempDir()
 	codexRoot := t.TempDir()
-	start := liveSweepStart()
+	start := attributionSweepStart()
 	writeCodexRolloutForSweepAt(t, codexRoot, start, workDir, codexSweepSessionKey, [][3]int{{150, 100, 50}})
 	h := newLiveSweepHarness(t, codexRoot, liveCodexSessionMeta(start, workDir, codexSweepSessionKey))
 	h.cr.cfg.Rigs = []config.Rig{{Name: "alpha", Path: t.TempDir(), Prefix: "gc", Suspended: true}}

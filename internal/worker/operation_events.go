@@ -170,8 +170,8 @@ func (h *SessionHandle) populateOperationEventIdentity(payload *operationEventPa
 		}
 		// Per-operation run-root resolution off the session bead's own run chain
 		// (workflow_id || molecule_id || gc.root_bead_id-or-self || bead id ||
-		// session id for manual chat), shared with the compute-fact emitter via
-		// beadmeta.ResolveRunID so a run's model and compute facts agree. Per-work-bead
+		// session id for manual chat) through beadmeta.ResolveRunID. This is the
+		// event's run id only; usage facts are keyed by the session. Per-work-bead
 		// attribution via a mutable work-bead pointer is deferred until a dispatch/claim
 		// writer exists, so pooled sessions resolve per-session today
 		// (engdocs/design/usage-facts-v0.md).

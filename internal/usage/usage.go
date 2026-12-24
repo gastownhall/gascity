@@ -3,8 +3,8 @@
 //
 // A [Fact] accounts for one unit of resource use - either model tokens for
 // a single invocation or compute wall-seconds for one awake interval — and is
-// keyed by a run id so facts can be grouped per execution for local cost
-// insight (see the gc costs reader). A [Sink] may instead forward facts to an
+// keyed by the session that used it, with the run a model invocation served
+// recorded beside that key, for local cost insight (see the gc costs reader). A [Sink] may instead forward facts to an
 // external aggregator.
 //
 // This package is deliberately dependency-free (standard library only) and holds
@@ -32,11 +32,15 @@ const (
 	KindCompute Kind = "compute"
 )
 
-// IdentityVersion is the identity revision of a fact.
+// IdentityVersion is the revision of the identity fields a [Fact] is written
+// with. At revision 1, RunID equals SessionID on every fact and run attribution
+// travels in RunRootID, StepID and FormulaName. A fact without a revision is
+// older: its RunID was the run the emitter resolved, which may differ from
+// SessionID.
 const IdentityVersion = 1
 
-// Fact is the record of one unit of resource use. It is keyed by RunID
-// (one execution of a formula, order, or chat) and carries a stable
+// Fact is the record of one unit of resource use. It is keyed by RunID (the
+// session bead id; see [IdentityVersion]) and carries a stable
 // IdempotencyKey so a [Sink] can collapse replays.
 //
 // CostUSDEstimate is a list-price estimate computed by the emitter for local
@@ -44,16 +48,16 @@ const IdentityVersion = 1
 // (Provider, Model) pair is unknown, Unpriced is set and CostUSDEstimate is left
 // zero — consumers must treat that as "not measured", not "free".
 type Fact struct {
-	RunID     string `json:"run_id,omitempty"`     // groups facts of one execution
-	SessionID string `json:"session_id,omitempty"` // the session bead id: join key to manifold spend (EIA session_id) and recall transcripts
-	StepID    string `json:"step_id,omitempty"`    // the acting work bead id, if any
-	RunRootID string `json:"run_root_id,omitempty"`
-	Worker    string `json:"worker,omitempty"` // session name
+	RunID     string `json:"run_id,omitempty"`      // equals SessionID; see IdentityVersion
+	SessionID string `json:"session_id,omitempty"`  // the session bead id: join key to manifold spend (EIA session_id) and recall transcripts
+	StepID    string `json:"step_id,omitempty"`     // the acting work bead id, if any
+	RunRootID string `json:"run_root_id,omitempty"` // model facts: run root of the acting bead; empty = unattributed
+	Worker    string `json:"worker,omitempty"`      // session name
 	City      string `json:"city,omitempty"`
 
 	FormulaName string `json:"formula_name,omitempty"` // formula the acting bead's run root was compiled from; empty = unattributed
 
-	IdentityVersion int `json:"identity_version,omitempty"`
+	IdentityVersion int `json:"identity_version,omitempty"` // see IdentityVersion; absent on older facts
 
 	Kind Kind `json:"kind"`
 
