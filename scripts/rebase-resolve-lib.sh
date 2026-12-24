@@ -72,6 +72,16 @@
 #                        keep-both path, docs included, not only *.go. Lines
 #                        shared mid-hunk (`t.Parallel()` in two new tests)
 #                        are not caught and do not refuse.
+#                     e. a keep-both *.go hunk is a REAL conflict when either
+#                        side is unbalanced at column 1: it closes (`}` or `)`)
+#                        a declaration it did not open, or opens a func, type,
+#                        var, const or import block it does not close. "Ours
+#                        then theirs" would then move one side's lines into the
+#                        other side's declaration, and the result can still
+#                        parse (ga-5g6gne8w). Sides that add whole declarations
+#                        or only indented lines are still unioned. Raw strings
+#                        are not tracked here, so a column-1 `}` inside one
+#                        also refuses.
 #                   This is a SYNTACTIC check, not a type-check. Not covered:
 #                   two pure insertions at the same point inside one block
 #                   that redeclare a local with `:=`, and members of grouped
@@ -219,9 +229,12 @@ go_duplicate_top_level_declaration() {
 #
 # Implementation note: we do the parse/classify/rewrite in a single awk pass so
 # the logic is auditable in one place. awk exits 0 (resolved) / 1 (real
-# conflict) / 2 (malformed markers); we mirror that exit code. awk only judges
-# markers, not syntax, so for EVERY awk-resolved *.go path (whatever the
-# keep-both policy) we then run the checks listed in the header's DESIGN item 3:
+# conflict) / 2 (malformed markers); we mirror that exit code. It exits 3 when it
+# resolved every hunk but a unioned *.go side crosses a declaration boundary
+# (DESIGN item 3e): that is refused (1) after the Go checks, so their diagnostics
+# still reach the caller. awk only judges markers, not syntax, so for EVERY
+# awk-resolved *.go path (whatever the keep-both policy) we then run the checks
+# listed in the header's DESIGN item 3:
 # an unparseable result or a repeated top-level declaration is downgraded from
 # 0 to 1, and a missing gofmt returns 2 (ga-nlvpzq, ga-x7rsyi9). A diff3 base
 # section is counted, not discarded: for *.go a non-empty base on a both-sides-
@@ -261,9 +274,29 @@ resolve_conflict_markers_in_file() {
     #       *.go with a non-empty base    -> REAL CONFLICT (exit 1)
     #       allow_keepboth==1, a shared non-trivial leading/trailing line
     #                                     -> REAL CONFLICT (exit 1)
-    #       allow_keepboth==1             -> emit ours then theirs (union)
+    #       allow_keepboth==1             -> emit ours then theirs (union);
+    #                                        a *.go side crossing a declaration
+    #                                        boundary also marks exit 3
     #       else                          -> REAL CONFLICT (exit 1)
-    if awk -v allow_keepboth="$allow_keepboth" -v is_go="$is_go" '
+    local awk_rc=0
+    awk -v allow_keepboth="$allow_keepboth" -v is_go="$is_go" '
+        # True when a side is unbalanced at column 1: it closes a declaration
+        # it did not open, or opens one it does not close.
+        function crosses_decl(lines, n,   i, depth, line, opens) {
+            depth = 0
+            for (i = 1; i <= n; i++) {
+                line = lines[i]
+                sub(/[ \t\r]+$/, "", line)
+                opens = (line ~ /[[{(,][ \t]*(\/\/.*|\/\*.*\*\/)?$/)
+                if (line ~ /^[})]/) {
+                    if (depth == 0) return 1
+                    if (!opens) depth--
+                } else if (opens && line ~ /^(func|type|var|const|import)([ \t([]|$)/) {
+                    depth++
+                }
+            }
+            return depth != 0
+        }
         function flush_hunk(   i, n, ours_n, theirs_n, identical) {
             ours_n = o_count
             theirs_n = t_count
@@ -301,6 +334,7 @@ resolve_conflict_markers_in_file() {
                         if (ours[ours_n - i] != theirs[theirs_n - i]) break
                         if (ours[ours_n - i] !~ /^[ \t{}()\[\],;]*$/) { real_conflict = 1; exit 1 }
                     }
+                    if (is_go == 1 && (crosses_decl(ours, ours_n) || crosses_decl(theirs, theirs_n))) crossed = 1
                     for (i = 1; i <= ours_n; i++) print ours[i]
                     for (i = 1; i <= theirs_n; i++) print theirs[i]
                 } else {
@@ -311,7 +345,7 @@ resolve_conflict_markers_in_file() {
             # reset hunk buffers
             o_count = 0; t_count = 0; b_count = 0
         }
-        BEGIN { state = 0; o_count = 0; t_count = 0; b_count = 0; real_conflict = 0 }
+        BEGIN { state = 0; o_count = 0; t_count = 0; b_count = 0; real_conflict = 0; crossed = 0 }
         # Marker detection is anchored at column 1 and requires the canonical
         # 7-character marker so we do not misfire on a "<<<<<<<" that appears
         # mid-content (rare, but be precise).
@@ -348,9 +382,12 @@ resolve_conflict_markers_in_file() {
             # unterminated conflict marker; a real_conflict exit already
             # left state non-zero and must keep its exit status 1.
             if (state != 0 && !real_conflict) { exit 2 }
+            if (crossed && !real_conflict && !malformed) { exit 3 }
         }
-    ' "$path" > "$tmp"; then
-        # awk exited 0 — fully resolved per the marker/hunk rules. For a *.go
+    ' "$path" > "$tmp" || awk_rc=$?
+
+    if [[ $awk_rc -eq 0 || $awk_rc -eq 3 ]]; then
+        # awk exited 0 or 3 — fully resolved per the marker/hunk rules. For a *.go
         # file that is necessary but not sufficient: a union of two hunks that
         # are each a plausible edit can still be invalid Go (unbalanced brace)
         # or redeclare a top-level name, with zero markers left. Run the
@@ -378,14 +415,18 @@ resolve_conflict_markers_in_file() {
                 return 1
             fi
         fi
+        if [[ $awk_rc -eq 3 ]]; then
+            echo "resolve_conflict_markers_in_file: $path: a keep-both side crosses a top-level declaration boundary" >&2
+            rm -f "$tmp"
+            return 1
+        fi
         mv -f "$tmp" "$path"
         return 0
     else
-        local rc=$?
         rm -f "$tmp"
-        # rc==1 real conflict, rc==2 malformed; both mean "not trivially
-        # resolvable" to the caller.
-        return "$rc"
+        # 1 real conflict, 2 malformed; both mean "not trivially resolvable"
+        # to the caller.
+        return "$awk_rc"
     fi
 }
 
