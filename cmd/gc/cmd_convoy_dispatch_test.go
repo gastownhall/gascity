@@ -3089,6 +3089,72 @@ func TestCmdWorkflowReopenSourcePreRoutesToRunTarget(t *testing.T) {
 	}
 }
 
+// TestCmdWorkflowReopenSourcePlainSourceRoutedToBeatsRunTarget: on a plain
+// (kind-less) bead gc.run_target can be the stamp an earlier release left, so a
+// differing gc.routed_to is the newer route: reopen-source keeps it and blanks
+// gc.run_target. With no gc.routed_to the gc.run_target is the only route the
+// bead has, so it is used and kept.
+func TestCmdWorkflowReopenSourcePlainSourceRoutedToBeatsRunTarget(t *testing.T) {
+	cityDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	t.Setenv("GC_CITY", cityDir)
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+	prevCityFlag := cityFlag
+	cityFlag = ""
+	t.Cleanup(func() { cityFlag = prevCityFlag })
+
+	tests := []struct {
+		name          string
+		routedTo      string
+		wantRoute     string
+		wantRunTarget string
+	}{
+		{name: "differing route", routedTo: "pool", wantRoute: "pool"},
+		{name: "run_target only", wantRoute: "singleton", wantRunTarget: "singleton"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store, err := openStoreAtForCity(cityDir, cityDir)
+			if err != nil {
+				t.Fatalf("openStoreAtForCity: %v", err)
+			}
+			source, err := store.Create(beads.Bead{Title: "Source", Type: "task", Status: "closed"})
+			if err != nil {
+				t.Fatalf("Create(source): %v", err)
+			}
+			if err := store.SetMetadataBatch(source.ID, map[string]string{
+				"gc.run_target": "singleton",
+				"gc.routed_to":  tt.routedTo,
+			}); err != nil {
+				t.Fatalf("SetMetadataBatch: %v", err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			if code := cmdWorkflowReopenSource(source.ID, sourceWorkflowStoreSelector{}, &stdout, &stderr); code != 0 {
+				t.Fatalf("cmdWorkflowReopenSource returned %d; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+			}
+
+			reloaded, err := openStoreAtForCity(cityDir, cityDir)
+			if err != nil {
+				t.Fatalf("openStoreAtForCity(reload): %v", err)
+			}
+			updated, err := reloaded.Get(source.ID)
+			if err != nil {
+				t.Fatalf("Get(source): %v", err)
+			}
+			if got := updated.Metadata["gc.routed_to"]; got != tt.wantRoute {
+				t.Fatalf("gc.routed_to = %q, want %q", got, tt.wantRoute)
+			}
+			if got := updated.Metadata["gc.run_target"]; got != tt.wantRunTarget {
+				t.Fatalf("gc.run_target = %q, want %q", got, tt.wantRunTarget)
+			}
+		})
+	}
+}
+
 // TestCmdWorkflowReopenSourceDropsGraphExecutionRoute: a graph.v2 wrap leaves
 // the source carrying gc.execution_routed_to, which the detached-orphan sweep
 // reads as a workflow's bead and never re-routes. reopen-source hands the bead

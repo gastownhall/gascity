@@ -6618,3 +6618,141 @@ func TestDoSlingRouteOnlyConflictingOnFormulaReturnsConflict(t *testing.T) {
 		t.Fatalf("runner calls = %q, want none after the conflict", runner.calls)
 	}
 }
+
+// plainWriteStore hides the store's metadata compare-and-set, as a backend that
+// has only the unconditional write does. setErr, when non-nil, is what that
+// write returns for gc.run_target.
+type plainWriteStore struct {
+	beads.Store
+	setErr error
+}
+
+func (s plainWriteStore) SetMetadata(id, key, value string) error {
+	if key == beadmeta.RunTargetMetadataKey && s.setErr != nil {
+		return s.setErr
+	}
+	return s.Store.SetMetadata(id, key, value)
+}
+
+// casErrorStore offers the metadata compare-and-set and answers it with err.
+type casErrorStore struct {
+	beads.Store
+	err error
+}
+
+func (s casErrorStore) CompareAndSetMetadataKey(_, _, _, _ string) (bool, error) {
+	return false, s.err
+}
+
+// TestPlainSlingClearsStaleRunTarget: a release stamps gc.run_target on a bead
+// that carries no route, naming the seat that let go of it. A later explicit
+// sling elsewhere supersedes that route, so it drops the old gc.run_target:
+// route recovery would otherwise send the bead back to the seat the next time it
+// lost gc.routed_to. A value that names the new route, belongs to a gc.kind
+// construct, or was written by the sling_query itself stays. A rejected clear is
+// advisory: the bead is already routed.
+func TestPlainSlingClearsStaleRunTarget(t *testing.T) {
+	const stale = "singleton"
+	injected := errors.New("injected clear failure")
+	plain := func(s beads.Store) beads.Store { return plainWriteStore{Store: s} }
+	failingSet := func(s beads.Store) beads.Store { return plainWriteStore{Store: s, setErr: injected} }
+	failingCAS := func(s beads.Store) beads.Store { return casErrorStore{Store: s, err: injected} }
+	unsupportedCAS := func(s beads.Store) beads.Store {
+		return casErrorStore{Store: s, err: beads.ErrConditionalWriteUnsupported}
+	}
+	tests := []struct {
+		name        string
+		runTarget   string
+		kind        string
+		queryWrites string // the gc.run_target the sling_query itself writes
+		wrap        func(beads.Store) beads.Store
+		want        string
+		wantFailure bool
+	}{
+		{name: "stale", runTarget: stale},
+		{name: "names the new route", runTarget: "pool", want: "pool"},
+		{name: "gc.kind set", runTarget: stale, kind: beadmeta.KindWorkflow, want: stale},
+		{name: "rewritten by the sling_query", runTarget: stale, queryWrites: "chosen", want: "chosen"},
+		{name: "no compare-and-set", runTarget: stale, wrap: plain},
+		{name: "compare-and-set unsupported", runTarget: stale, wrap: unsupportedCAS},
+		{name: "rewritten by the sling_query, no compare-and-set", runTarget: stale, queryWrites: "chosen", wrap: plain, want: "chosen"},
+		{name: "rejected plain write", runTarget: stale, wrap: failingSet, want: stale, wantFailure: true},
+		{name: "rejected compare-and-set", runTarget: stale, wrap: failingCAS, want: stale, wantFailure: true},
+	}
+	for _, tt := range tests {
+		for _, batch := range []bool{false, true} {
+			name := tt.name
+			if batch {
+				name += ", batch child"
+			}
+			t.Run(name, func(t *testing.T) {
+				a := config.Agent{Name: "pool", MaxActiveSessions: intPtr(3)}
+				runner := newFakeRunner()
+				deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
+				if tt.wrap != nil {
+					deps = withStore(deps, tt.wrap(beads.NewMemStore()))
+				}
+				bead := beads.Bead{Title: "work", Type: "task", Status: "open", Metadata: map[string]string{
+					beadmeta.RunTargetMetadataKey: tt.runTarget,
+				}}
+				if tt.kind != "" {
+					bead.Metadata[beadmeta.KindMetadataKey] = tt.kind
+				}
+				target := ""
+				if batch {
+					convoy, err := deps.Store.Create(beads.Bead{Title: "convoy", Type: "convoy"})
+					if err != nil {
+						t.Fatalf("create convoy: %v", err)
+					}
+					bead.ParentID = convoy.ID
+					target = convoy.ID
+				}
+				bead, err := deps.Store.Create(bead)
+				if err != nil {
+					t.Fatalf("create bead: %v", err)
+				}
+				if tt.queryWrites != "" {
+					a.SlingQuery = "route {}"
+					deps.Runner = func(dir, command string, env map[string]string) (string, error) {
+						if err := deps.Store.SetMetadata(bead.ID, beadmeta.RunTargetMetadataKey, tt.queryWrites); err != nil {
+							return "", err
+						}
+						return runner.run(dir, command, env)
+					}
+				}
+
+				var result SlingResult
+				if batch {
+					result, err = DoSlingBatch(SlingOpts{Target: a, BeadOrFormula: target}, deps, deps.Store)
+				} else {
+					result, err = DoSling(testOpts(a, bead.ID), deps, deps.Store)
+				}
+				if err != nil {
+					t.Fatalf("sling: %v", err)
+				}
+				if len(runner.calls) != 1 {
+					t.Fatalf("runner calls = %#v, want the one plain route", runner.calls)
+				}
+				after, err := deps.Store.Get(bead.ID)
+				if err != nil {
+					t.Fatalf("Get(%s): %v", bead.ID, err)
+				}
+				if got := after.Metadata[beadmeta.RunTargetMetadataKey]; got != tt.want {
+					t.Fatalf("gc.run_target = %q after the sling, want %q", got, tt.want)
+				}
+				if !tt.wantFailure {
+					if len(result.MetadataErrors) != 0 {
+						t.Fatalf("MetadataErrors = %v, want none", result.MetadataErrors)
+					}
+					return
+				}
+				if len(result.MetadataErrors) != 1 {
+					t.Fatalf("MetadataErrors = %v, want exactly the clear failure", result.MetadataErrors)
+				}
+				if entry := result.MetadataErrors[0]; !strings.Contains(entry, bead.ID) || !strings.Contains(entry, injected.Error()) {
+					t.Fatalf("MetadataErrors entry %q must name the bead %s and the store error %q", entry, bead.ID, injected.Error())
+				}
+			})
+		}
+	}
+}

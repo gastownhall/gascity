@@ -10336,3 +10336,57 @@ func TestCliBeadRouterStampsRoutedAt(t *testing.T) {
 		t.Errorf("%s = %q, want a stamp within [%s, %s]", beadmeta.RoutedAtMetadataKey, stamp, before, after)
 	}
 }
+
+// TestReleaseStampedRunTargetDoesNotSurviveSling: releasing an unrouted bead
+// from a named singleton stamps the singleton as its gc.run_target. Slinging the
+// bead to a pool replaces that route, so a later loss of gc.routed_to must not
+// let route recovery hand the bead back to the singleton.
+func TestReleaseStampedRunTargetDoesNotSurviveSling(t *testing.T) {
+	singleton := config.Agent{Name: "singleton", MaxActiveSessions: intPtr(1)}
+	pool := config.Agent{Name: "pool", MaxActiveSessions: intPtr(3)}
+	cfg := &config.City{
+		Workspace:     config.Workspace{Name: "test-city"},
+		Agents:        []config.Agent{singleton, pool},
+		NamedSessions: []config.NamedSession{{Template: "singleton", Mode: "on_demand"}},
+	}
+	deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	// The release is conditional, which needs a store that can fence the write.
+	deps = slingDepsWithStore(deps, beads.NewMemStore())
+
+	item, err := deps.Store.Create(beads.Bead{Title: "work", Type: "task", Status: "open", Assignee: "singleton"})
+	if err != nil {
+		t.Fatalf("create bead: %v", err)
+	}
+	if err := workAssignmentForStore(deps.Store).ReleaseWorkBead(item, "singleton"); err != nil {
+		t.Fatalf("ReleaseWorkBead: %v", err)
+	}
+	released, err := deps.Store.Get(item.ID)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", item.ID, err)
+	}
+	if got := released.Metadata[beadmeta.RunTargetMetadataKey]; got != "singleton" {
+		t.Fatalf("gc.run_target = %q after the release, want the stamped seat", got)
+	}
+
+	if code := doSling(testOpts(pool, item.ID), deps, nil, stdout, stderr); code != 0 {
+		t.Fatalf("doSling returned %d; stderr: %s", code, stderr.String())
+	}
+	routed, err := deps.Store.Get(item.ID)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", item.ID, err)
+	}
+	if got := routed.Metadata[beadmeta.RoutedToMetadataKey]; got != "pool" {
+		t.Fatalf("gc.routed_to = %q after the sling, want pool", got)
+	}
+
+	if err := deps.Store.SetMetadata(item.ID, beadmeta.RoutedToMetadataKey, ""); err != nil {
+		t.Fatalf("clearing gc.routed_to: %v", err)
+	}
+	unrouted, err := deps.Store.Get(item.ID)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", item.ID, err)
+	}
+	if got := carriedPoolRoute(unrouted); got != "" {
+		t.Fatalf("carriedPoolRoute = %q, want none: the sling superseded the released seat's route", got)
+	}
+}
