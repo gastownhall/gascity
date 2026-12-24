@@ -1029,10 +1029,12 @@ func infraPurgeInboundEdges(source beads.WorkStore, reader *sourceDepReader, row
 // all, infraPurgeBatchChunk rows at a time, and keeps the edges into a
 // selected row. It reports false, with no map, when the answer cannot stand
 // for the store's edges: the store cannot batch, or a batch answered nothing.
-// BdStore answers a batch bd refuses as "not found" (one anchor bd cannot
-// resolve is enough) with an empty map and no error, whatever edges the
-// batch's other anchors carry. These are the edges `bd delete --force` would
-// rewrite the neighbors over, so such an answer is set aside, as
+// A failed or refused batch is an error, never an empty map (BdStore reports
+// a credential or rate-limit refusal as ErrDepListBatchRefused), and fails the
+// run. An empty map with no error is still not proof that no anchor has an
+// edge: a store that drops a batch's anchors would answer it, whatever edges
+// they carry. These are the edges `bd delete --force` would rewrite the
+// neighbors over, so such an answer is set aside, as
 // sourceDepReader.prefetch sets it aside, and with it every batch before it:
 // a partial answer would read the edges it lost as none. The price is
 // prefetch's too: on a store that omits edge-free anchors, a batch of rows

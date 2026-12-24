@@ -102,6 +102,11 @@ func closedSnapshots(emitter *emittingClassStore, ids []string, before map[strin
 				bead.Dependencies = []beads.Dep{}
 			}
 			bead.Needs = nil
+		case edges.refused:
+			// The store refused the batch for its credential or its rate; one
+			// read per bead would earn the same refusal once per bead. The row
+			// goes out with its edges unconfirmed, as a failed per-bead read
+			// would leave it.
 		default:
 			bead = emitter.withConfirmedEdges(bead)
 		}
@@ -112,10 +117,13 @@ func closedSnapshots(emitter *emittingClassStore, ids []string, before map[strin
 
 // downEdgesRead is the DOWN edges of a set of beads. answered names the beads
 // the read covered, with or without edges; a bead it does not name was not
-// read, and its edges are still unknown.
+// read, and its edges are still unknown. refused reports that the store
+// refused the batched read for its credential or its rate, so no bead is to be
+// read on its own either.
 type downEdgesRead struct {
 	deps     map[string][]beads.Dep
 	answered map[string]bool
+	refused  bool
 }
 
 // readDownEdges reads the DOWN edges of ids: in one batched read where the store
@@ -133,9 +141,9 @@ func (s *emittingClassStore) readDownEdges(ids []string) downEdgesRead {
 		}
 		deps = map[string][]beads.Dep{ids[0]: got}
 	default:
-		batch, ok := batchDownEdges(s.Store, ids)
+		batch, ok, refused := batchDownEdges(s.Store, ids)
 		if !ok {
-			return downEdgesRead{}
+			return downEdgesRead{refused: refused}
 		}
 		deps = batch
 	}
@@ -182,7 +190,7 @@ func withConfirmedEdgesBatch(emitter *emittingClassStore, rows []beads.Bead) []b
 			edgeless = append(edgeless, bead.ID)
 		}
 	}
-	edges, batched := batchDownEdges(emitter.Store, edgeless)
+	edges, batched, refused := batchDownEdges(emitter.Store, edgeless)
 	out := make([]beads.Bead, 0, len(rows))
 	for _, bead := range rows {
 		switch {
@@ -194,6 +202,8 @@ func withConfirmedEdgesBatch(emitter *emittingClassStore, rows []beads.Bead) []b
 				bead.Dependencies = []beads.Dep{}
 			}
 			bead.Needs = nil
+		case refused:
+			// See closedSnapshots: no per-bead fan-out against a refusing store.
 		default:
 			bead = emitter.withConfirmedEdges(bead)
 		}
@@ -203,20 +213,26 @@ func withConfirmedEdgesBatch(emitter *emittingClassStore, rows []beads.Bead) []b
 }
 
 // batchDownEdges reads the DOWN edges of several beads in one round trip, and
-// reports false when it could not (one id, no batch capability, or a failed
-// read), leaving the caller to confirm each bead's edges on its own. The beads
-// were just read back, so an id the batch answered nothing for has no edges.
-func batchDownEdges(store beads.Store, ids []string) (map[string][]beads.Dep, bool) {
+// reports batched false when it could not (one id, no batch capability, or a
+// failed read), leaving the caller to confirm each bead's edges on its own. The
+// beads were just read back, so an id the batch answered nothing for has no
+// edges.
+//
+// refused reports a read the store refused for its credential or its rate
+// (beads.ErrDepListBatchRefused). The caller then must not confirm each bead on
+// its own: under a rate limit that turns one refused request into one per
+// bead, against the same store, each refused the same way.
+func batchDownEdges(store beads.Store, ids []string) (edges map[string][]beads.Dep, batched, refused bool) {
 	lister, ok := store.(beads.DependencyBatchLister)
 	if !ok || len(ids) < 2 {
-		return nil, false
+		return nil, false, false
 	}
 	edges, err := lister.DepListBatch(ids)
 	if err != nil || edges == nil {
 		if err != nil && !errors.Is(err, beads.ErrDepListBatchUnsupported) {
 			warnClassStoreEmit(fmt.Errorf("confirming the edges of %d beads: %w", len(ids), err))
 		}
-		return nil, false
+		return nil, false, errors.Is(err, beads.ErrDepListBatchRefused)
 	}
-	return edges, true
+	return edges, true, false
 }
