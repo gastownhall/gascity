@@ -350,3 +350,101 @@ func TestGcBdCloseKeepsInlineEdgesOverTheSpeculativeRead(t *testing.T) {
 		t.Fatalf("bead.closed payload %s, want the read-back's inline demo-x edge, not the empty edge read", closes[0].Payload)
 	}
 }
+
+// TestGcBdBulkCloseDoesNotFanOutAfterARefusedEdgeRead pins that a batched
+// edge read the store refused for its rate (or its credential) is not answered
+// with one dep list per closed bead: each would go to the same store and earn
+// the same refusal. The closes are still announced, with their edges left
+// unconfirmed, as a failed per-bead read would leave them.
+func TestGcBdBulkCloseDoesNotFanOutAfterARefusedEdgeRead(t *testing.T) {
+	cityDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var batchReads, singleReads int
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		full := name + " " + strings.Join(args, " ")
+		switch {
+		case strings.HasPrefix(full, "bd show --json"):
+			return []byte(`[{"id":"demo-a","title":"a","status":"closed","issue_type":"task"},{"id":"demo-b","title":"b","status":"closed","issue_type":"task"},{"id":"demo-c","title":"c","status":"closed","issue_type":"task"}]`), nil
+		case strings.HasPrefix(full, "bd dep list"):
+			mu.Lock()
+			defer mu.Unlock()
+			if strings.Count(full, "demo-") > 1 {
+				batchReads++
+				return []byte(`{"error":"resolving demo-b: bd serve at https://store.example.test answered 429 RATE_LIMITED: slow down"}` + "\n"),
+					errors.New(`exit status 1: resolving demo-b: bd serve at https://store.example.test answered 429 RATE_LIMITED: slow down` + "\n" +
+						`Warning: resolving demo-a: no issue found matching "demo-a" (skipped)`)
+			}
+			singleReads++
+			return []byte(`[]`), nil
+		}
+		return nil, errors.New("unexpected: " + full)
+	}
+	store := beads.NewBdStore(cityDir, runner)
+	before := map[string]beads.Bead{
+		"demo-a": {ID: "demo-a", Status: "open", Type: "task"},
+		"demo-b": {ID: "demo-b", Status: "open", Type: "task"},
+		"demo-c": {ID: "demo-c", Status: "open", Type: "task"},
+	}
+
+	announceBdPassthroughCloses(cityDir, store, before, []string{"close", "demo-a", "demo-b", "demo-c"})
+
+	closes, err := events.ReadFiltered(filepath.Join(cityDir, ".gc", "events.jsonl"), events.Filter{Type: events.BeadClosed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(closes) != 3 {
+		t.Fatalf("bead.closed events = %d, want 3", len(closes))
+	}
+	for _, e := range closes {
+		if strings.Contains(string(e.Payload), `"dependencies":[]`) {
+			t.Fatalf("bead.closed payload %s claims a confirmed-empty edge set the refused read never confirmed", e.Payload)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if batchReads != 1 || singleReads != 0 {
+		t.Fatalf("dep list reads: batched %d, per-bead %d; want 1 batched and no per-bead fan-out", batchReads, singleReads)
+	}
+}
+
+// TestConfirmedEdgesBatchDoesNotFanOutAfterARefusal pins the same rule for
+// withConfirmedEdgesBatch: a batched edge read the store refused is not
+// followed by one dep list per row, and no row is stamped with a
+// confirmed-empty edge set; each row's edges stay unconfirmed.
+func TestConfirmedEdgesBatchDoesNotFanOutAfterARefusal(t *testing.T) {
+	var mu sync.Mutex
+	var batchReads, singleReads int
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		full := name + " " + strings.Join(args, " ")
+		if !strings.HasPrefix(full, "bd dep list") {
+			return nil, errors.New("unexpected: " + full)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.Count(full, "demo-") > 1 {
+			batchReads++
+			return []byte(`{"error":"resolving demo-b: bd serve at https://store.example.test answered 429 RATE_LIMITED: slow down"}` + "\n"),
+				errors.New("exit status 1: resolving demo-b: bd serve at https://store.example.test answered 429 RATE_LIMITED: slow down")
+		}
+		singleReads++
+		return []byte(`[]`), nil
+	}
+	emitter := &emittingClassStore{Store: beads.NewBdStore(t.TempDir(), runner), cityPath: t.TempDir()}
+	rows := []beads.Bead{{ID: "demo-a", Status: "closed"}, {ID: "demo-b", Status: "closed"}, {ID: "demo-c", Status: "closed"}}
+
+	got := withConfirmedEdgesBatch(emitter, rows)
+
+	for _, b := range got {
+		if b.Dependencies != nil {
+			t.Errorf("%s: Dependencies = %v, want unconfirmed (nil) after a refused read", b.ID, b.Dependencies)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if batchReads != 1 || singleReads != 0 {
+		t.Fatalf("dep list reads: batched %d, per-bead %d; want 1 batched and no per-bead fan-out", batchReads, singleReads)
+	}
+}

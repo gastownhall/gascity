@@ -508,20 +508,24 @@ type sourceDepReader struct {
 // FileStore) omit edge-free anchors by convention, and a re-read could not be
 // more current than the snapshot row being copied anyway.
 //
-// AN ANSWER WITH NOTHING IN IT IS NOT KEPT. BdStore answers a batch that bd
-// refuses as "not found" — one anchor bd cannot resolve is enough — with an
-// empty map and no error (a backend that refuses the read as unsupported
-// answers ErrDepListBatchUnsupported, handled above), whatever edges the other anchors
-// carry, and the verify pass's own batched read would answer the same nothing
-// and agree with it. So an empty answer over a non-empty anchor list is set
-// aside and every bead is read on its own, exactly as if the store could not
-// batch. That degrade is all-or-nothing, so an answer carrying any edge came
-// from a read that ran and its absent anchors keep the "no edges" reading
-// above. Re-reading per ABSENT anchor instead would make every store that omits
-// edge-free anchors re-read each of them one at a time — the per-bead walk this
-// pass exists to remove, and on the failing link it was written for, a refused
-// bead per edge-free one. The guard's price is narrower: a source with no edges
-// at all, on such a store, takes the per-bead walk.
+// AN ANSWER WITH NOTHING IN IT IS NOT KEPT. A batch the store failed or refused
+// arrives as an error and fails the run above: BdStore reports a request-level
+// failure (a refusal, a server error, an unreachable store) as
+// ErrDepListBatchRefused and any other failure as itself, never as an empty map
+// (a backend that refuses the read as unsupported answers
+// ErrDepListBatchUnsupported, handled above). An empty map with no error is
+// still not proof that no anchor has an edge: a store that drops a batch's
+// anchors would answer it, whatever edges they carry, and the verify pass's own
+// batched read would answer the same nothing and agree with it. So an empty
+// answer over a non-empty anchor list is set aside and every bead is read on
+// its own, exactly as if the store could not batch. That degrade is
+// all-or-nothing, so an answer carrying any edge came from a read that ran and
+// its absent anchors keep the "no edges" reading above. Re-reading per ABSENT
+// anchor instead would make every store that omits edge-free anchors re-read
+// each of them one at a time — the per-bead walk this pass exists to remove,
+// and on the failing link it was written for, a refused bead per edge-free one.
+// The guard's price is narrower: a source with no edges at all, on such a
+// store, takes the per-bead walk.
 func (r *sourceDepReader) prefetch(anchors []string) error {
 	batch, ok := beads.DepListBatchFor(r.source)
 	if !ok || len(anchors) == 0 {

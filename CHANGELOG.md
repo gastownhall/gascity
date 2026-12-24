@@ -1511,6 +1511,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A bd request that never reached the store is not "bead not found".** A
+  missing credential helper fails with the shell's `...: not found`, an
+  expired helper session with `session not found`, and a refused key with
+  `api key not found`; gc's not-found classifiers, for bd subprocesses and
+  for the in-process store, read those as a missing bead, so a lookup that
+  never got an answer could "prove" a live bead absent. Credential-command,
+  credential-refresh, authorization and connection failures, and any
+  request-level refusal, are no longer misses. gc also stops a batched
+  `bd dep list` on the same failures bd's own batch stops on (any 5xx, an
+  unreachable server, a failed credential command, a canceled or expired
+  command) instead of retrying it with one `bd dep list` per bead.
+
+- **A refused batched dep list is an error, not "no edges".** A multi-id
+  `bd dep list` that bd serve refuses part way through (a 401, 403, 407 or
+  429) exits with the refusal as its `--json` envelope after warning about
+  the ids it skipped. gc read the skip warnings as "not found", so the batch
+  answered an empty map: close announcements dropped their blockers and the
+  wisp GC closure walk stopped early. The batch now fails, a credential or
+  rate-limit refusal is reported as such, and close announcements leave the
+  edges unconfirmed instead of retrying with one `bd dep list` per bead
+  against the refusing store.
+
 - **The supervisor retries a parked city as soon as its bd binary changes.**
   A city whose init failed waited out its backoff even after the operator
   replaced bd, and a structural failure (a bd schema gate) parked it for an

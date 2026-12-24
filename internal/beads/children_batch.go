@@ -84,7 +84,12 @@ func (s *BdStore) ChildrenOfAny(parentIDs []string, opts ...QueryOpt) ([]Bead, e
 	args = append(args, "--direction=up", "--type=parent-child", "--json")
 	out, err := s.runBDTransientRead(args...)
 	if err != nil {
-		if isBdNotFound(err) {
+		// Only a single parent can fail as not found, and only as a bead-level
+		// miss (isBdBeadNotFound), not an infrastructure "not found". With
+		// several, bd skips a parent it cannot resolve (warning on stderr) and
+		// fails only when the request itself fails, whose text may still carry
+		// those warnings.
+		if len(parentIDs) == 1 && isBdBeadNotFound(err) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("batch children: %w", err)
