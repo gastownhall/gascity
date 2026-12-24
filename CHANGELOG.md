@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading Notes
 
-- **gc links beads v1.4.0, and CI, the k8s agent image and the pinned
-  installer move to bd v1.4.0.** The linked library's schema is v74/31 (main
+- **gc links beads v1.4.2, and CI, the k8s agent image and the pinned
+  installer move to bd v1.4.2.** The linked library's schema is v74/31 (main
   and ignored migration lanes), up from v66/26. A store a bd 1.3.x created or
   last migrated stays at v66 until an operator runs `bd migrate schema` with
   bd 1.4 (one-way; back up first with the bd you have now, since bd 1.4
@@ -22,8 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   including external servers gc does not manage: upgrade such a server to
   Dolt 2.6.0 or newer and restart it. A gc-managed server started by an older
   Dolt keeps running it until `gc stop` and `gc start`. A split city's
-  `gc bd` now also runs bd 1.4.0, and refuses bd 1.4's new `versions` command
-  there until it is vetted.
+  `gc bd` now also runs bd 1.4.0, 1.4.1 and 1.4.2, and refuses bd 1.4's new
+  `versions` command and 1.4.1's new `dolt secure-root` there until they are
+  vetted. bd 1.4.1 and later set a Dolt root password on each proxied-server
+  workspace they create, and a bd older than 1.4.1 cannot open such a
+  workspace; an existing one keeps its passwordless root.
 
 - **`beads.allow_schema_behind_migrate` never migrates a database across a
   beads series, and gc's own store opens never carry bd's

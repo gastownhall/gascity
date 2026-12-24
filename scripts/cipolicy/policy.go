@@ -458,8 +458,9 @@ const (
 	// GC_ACCEPTANCE_SPLIT_RC1_BD_BIN through GITHUB_ENV for the split-storage
 	// upgrade scenario's v1.5.0-rc1 half; no new job, trigger, permission or
 	// secret. Then Beads v1.3.4 -> v1.4.0 (PHASE3 P3-04, the beads v1.4.0
-	// link): the workflow BD_VERSION env value only.
-	expectedNightlyExecutionHash = "2d0aef164869595783c5d3baaed0017c58b44492a81564e7875aa1d0bc507912"
+	// link): the workflow BD_VERSION env value only. Then Beads v1.4.0 ->
+	// v1.4.2: the workflow BD_VERSION env value only.
+	expectedNightlyExecutionHash = "a5c1cd401c780625d565fb44142745094e8afe9c086372017858f8b0025eaa45"
 	// Setup action: reviewed delta (Go module fetch resilience) is setup-go
 	// `cache: false` and one step right after it,
 	// `uses: ./.github/actions/go-mod-download`. Then the claude-version
