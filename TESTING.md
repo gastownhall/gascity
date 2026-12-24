@@ -2501,6 +2501,10 @@ a `SKIP` never rendered as a `PASS`. The Mac lanes (`mac-unit`,
 `mac-cmd-gc-process`) hand the run, attempt and job to the wrapper through
 `EXTRA_TEST_ENV`, since `make`'s `env -i` allowlist drops the runner's
 variables; `TestMacTestStepsCarryRunIdentityIntoTheWrapper` pins that.
+`scripts/test-go-test-shard` runs plain `go test` unless it has a timing file
+or `GO_TEST_RETAIN_RESULTS=1`, which the Mac shard step sets to get these
+lines; `TestMacCmdGCJobStepsRetainNamedResultsWithoutTiming` runs the job's
+`make` recipes to pin that.
 
 Who owns the log decides who may delete it:
 
