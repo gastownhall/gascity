@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"log"
 	"strings"
 	"sync"
 	"testing"
@@ -54,6 +53,77 @@ func detachedOrphanRuntime(t *testing.T, seed ...beads.Bead) (*CityRuntime, *cou
 	return &CityRuntime{cityName: "city", standaloneCityStore: store, logPrefix: "gc", stderr: io.Discard}, store
 }
 
+func TestDetachedOrphanRecoveryNeverReplaysHistoricalRoute(t *testing.T) {
+	for _, pass := range []string{"delta", "backstop", "mixed", "metadata-hold-delta", "metadata-hold-backstop"} {
+		t.Run(pass, func(t *testing.T) {
+			oldSession := detachedOrphanSessionBead()
+			oldSession.Status = "closed"
+			work := detachedOrphanWorkBead("released-1")
+			work.Metadata[beadmeta.SessionIDMetadataKey] = oldSession.ID
+			if strings.HasPrefix(pass, "metadata-hold-") {
+				work.Metadata["gc.hold.until"] = "bead:dependency-1=closed"
+			}
+			cr, store := detachedOrphanRuntime(t, oldSession, work)
+			var log bytes.Buffer
+			cr.stderr = &log
+			for attempt := range 2 {
+				if strings.HasSuffix(pass, "delta") || (pass == "mixed" && attempt == 0) {
+					cr.detachedOrphanLaneOf().observe(beadCreatedEvent(t, work))
+					cr.sweepDetachedHandoffOrphansDelta()
+				} else {
+					cr.runDetachedOrphanBackstop(backstopReasonCadence)
+				}
+			}
+			if got := mustRoutedTo(t, store, work.ID); got != "" || store.writes != 0 {
+				t.Fatalf("released bead route=%q writes=%d; historical session is not routing authority", got, store.writes)
+			}
+			if strings.Count(log.String(), work.ID) != 1 || !strings.Contains(log.String(), "routing authority") {
+				t.Fatalf("want one explanation naming the bead and absent routing authority, got %q", log.String())
+			}
+		})
+	}
+}
+
+func TestDetachedOrphanCandidateRequiresUnclaimedRunnableWork(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(*beads.Bead)
+		want   bool
+	}{
+		{"detached", func(*beads.Bead) {}, true},
+		{"assigned", func(b *beads.Bead) { b.Assignee = "owner" }, false},
+		{"claimed", func(b *beads.Bead) { b.Status = "in_progress" }, false},
+		{"closed", func(b *beads.Bead) { b.Status = "closed" }, false},
+		{"raw blocked", func(b *beads.Bead) { b.SourceStatus = "blocked" }, false},
+		{"raw deferred", func(b *beads.Bead) { b.SourceStatus = "deferred" }, false},
+		{"deferred projection", func(b *beads.Bead) { b.IndefinitelyDeferred = true }, false},
+		{"held", func(b *beads.Bead) { b.Labels = []string{beadmeta.HoldExternalLabel} }, false},
+		{"no branch", func(b *beads.Bead) { delete(b.Metadata, beadmeta.WorkBranchMetadataKey) }, false},
+		{"no session", func(b *beads.Bead) { delete(b.Metadata, beadmeta.SessionNameMetadataKey) }, false},
+		{"session ID only", func(b *beads.Bead) {
+			delete(b.Metadata, beadmeta.SessionNameMetadataKey)
+			b.Metadata[beadmeta.SessionIDMetadataKey] = "session-1"
+		}, true},
+		{"routed", func(b *beads.Bead) { b.Metadata[beadmeta.RoutedToMetadataKey] = "route" }, false},
+		{"carried route", func(b *beads.Bead) { b.Metadata[beadmeta.RunTargetMetadataKey] = "route" }, false},
+		{"kind", func(b *beads.Bead) { b.Metadata[beadmeta.KindMetadataKey] = "workflow" }, false},
+		{"graph source", func(b *beads.Bead) { b.Metadata[beadmeta.ExecutionRoutedToMetadataKey] = "route" }, false},
+		{"graph member", func(b *beads.Bead) {
+			b.Metadata[beadmeta.ExecutionRoutedToMetadataKey] = "route"
+			b.Metadata[beadmeta.RootBeadIDMetadataKey] = "graph-1"
+		}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := detachedOrphanWorkBead("work-1")
+			tc.change(&b)
+			if got := isDetachedHandoffOrphanCandidate(b); got != tc.want {
+				t.Errorf("candidate=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestDetachedOrphanSweepSteadyTickIssuesZeroWorkLedgerReads is the slice's
 // headline property, in the unit the incident was measured in.
 //
@@ -62,8 +132,8 @@ func detachedOrphanRuntime(t *testing.T, seed ...beads.Bead) (*CityRuntime, *cou
 // candidate must now touch the stores zero times.
 //
 // The control is the same store on the SAME data one line later: the backstop
-// scans it and repairs the bead. Without that, "zero reads" would be satisfied
-// by a lane that had simply stopped working.
+// scans it and reports missing routing authority. Without that, "zero reads" would be satisfied
+// by a lane that had stopped inspecting work.
 func TestDetachedOrphanSweepSteadyTickIssuesZeroWorkLedgerReads(t *testing.T) {
 	cr, store := detachedOrphanRuntime(t,
 		detachedOrphanSessionBead(),
@@ -85,23 +155,23 @@ func TestDetachedOrphanSweepSteadyTickIssuesZeroWorkLedgerReads(t *testing.T) {
 		t.Fatalf("D-1 gc.routed_to = %q after delta-only ticks, want empty", got)
 	}
 
-	// Control: the backstop over the identical store DOES scan and DOES repair.
+	// Control: the backstop over the identical store DOES scan and finds the detached bead.
 	report := cr.runDetachedOrphanBackstop(backstopReasonCadence)
-	if report.restored != 1 {
-		t.Fatalf("backstop restored %d (err=%v), want 1 — the zero-read assertion above measured a lane that cannot repair", report.restored, report.err)
+	if report.restored != 0 || report.candidates != 1 || report.err != nil {
+		t.Fatalf("backstop restored %d (err=%v), want 0 — detached work must remain unrouted without authority", report.restored, report.err)
 	}
 	if store.scanned == 0 {
 		t.Fatal("backstop issued no open-corpus scan; the scan was deleted rather than demoted")
 	}
-	if got := mustRoutedTo(t, store, "D-1"); got != detachedOrphanTestPool {
-		t.Fatalf("D-1 gc.routed_to = %q after backstop, want %q", got, detachedOrphanTestPool)
+	if got := mustRoutedTo(t, store, "D-1"); got != "" {
+		t.Fatalf("D-1 gc.routed_to = %q after backstop, want %q", got, "")
 	}
 }
 
-// TestDetachedOrphanDeltaRepairsOnlyEventNamedBeads pins both halves of the
+// TestDetachedOrphanDeltaInspectsOnlyEventNamedBeads pins both halves of the
 // delta pass: it touches only what the journal named, and it re-verifies the
 // whole batch in ONE round trip rather than one per bead.
-func TestDetachedOrphanDeltaRepairsOnlyEventNamedBeads(t *testing.T) {
+func TestDetachedOrphanDeltaInspectsOnlyEventNamedBeads(t *testing.T) {
 	seed := []beads.Bead{
 		detachedOrphanSessionBead(),
 		detachedOrphanWorkBead("D-1"),
@@ -114,8 +184,8 @@ func TestDetachedOrphanDeltaRepairsOnlyEventNamedBeads(t *testing.T) {
 	lane.observe(beadCreatedEvent(t, detachedOrphanWorkBead("D-2")))
 
 	report := cr.sweepDetachedHandoffOrphansDelta()
-	if report.restored != 2 {
-		t.Fatalf("delta restored %d (err=%v), want 2", report.restored, report.err)
+	if report.restored != 0 || report.candidates != 2 || report.err != nil {
+		t.Fatalf("delta restored %d (err=%v), want 0", report.restored, report.err)
 	}
 	if store.scanned != 0 {
 		t.Fatalf("the delta pass issued %d open-corpus scan(s), want 0 — it is supposed to read only what was named", store.scanned)
@@ -148,8 +218,8 @@ func TestDetachedOrphanDeltaReadCountDoesNotScaleWithCandidates(t *testing.T) {
 			lane.observe(beadCreatedEvent(t, detachedOrphanWorkBead(id)))
 		}
 		report := cr.sweepDetachedHandoffOrphansDelta()
-		if report.restored != n {
-			t.Fatalf("%d candidates: restored %d (err=%v), want %d", n, report.restored, report.err, n)
+		if report.restored != 0 {
+			t.Fatalf("%d candidates: restored %d (err=%v), want 0", n, report.restored, report.err)
 		}
 		counts[n] = store.lists + store.gets
 	}
@@ -158,11 +228,11 @@ func TestDetachedOrphanDeltaReadCountDoesNotScaleWithCandidates(t *testing.T) {
 	}
 }
 
-// TestDetachedOrphanBackstopHealsWhatTheEventFeedLost is the control the whole
+// TestDetachedOrphanBackstopFindsWhatTheEventFeedLost is the control the whole
 // two-lane doctrine rests on. Events CAN be lost — an agent's bd write reaches
 // the journal through a hook chain that can be killed, and graph stores emit no
-// bead events at all — so an orphan nothing named must still be repaired.
-func TestDetachedOrphanBackstopHealsWhatTheEventFeedLost(t *testing.T) {
+// bead events at all — so an orphan nothing named must still be reported.
+func TestDetachedOrphanBackstopFindsWhatTheEventFeedLost(t *testing.T) {
 	cr, store := detachedOrphanRuntime(t,
 		detachedOrphanSessionBead(),
 		detachedOrphanWorkBead("D-1"))
@@ -171,11 +241,11 @@ func TestDetachedOrphanBackstopHealsWhatTheEventFeedLost(t *testing.T) {
 	if report := cr.sweepDetachedHandoffOrphansDelta(); report.restored != 0 {
 		t.Fatalf("the delta pass repaired %d bead(s) with no event naming any; it is scanning", report.restored)
 	}
-	if report := cr.runDetachedOrphanBackstop(backstopReasonCadence); report.restored != 1 {
-		t.Fatalf("the backstop restored %d (err=%v), want 1 — a lost event is a permanent loss", report.restored, report.err)
+	if report := cr.runDetachedOrphanBackstop(backstopReasonCadence); report.restored != 0 {
+		t.Fatalf("the backstop restored %d (err=%v), want 0 — session history is not routing authority", report.restored, report.err)
 	}
-	if got := mustRoutedTo(t, store, "D-1"); got != detachedOrphanTestPool {
-		t.Fatalf("D-1 gc.routed_to = %q, want %q", got, detachedOrphanTestPool)
+	if got := mustRoutedTo(t, store, "D-1"); got != "" {
+		t.Fatalf("D-1 gc.routed_to = %q, want %q", got, "")
 	}
 }
 
@@ -212,22 +282,22 @@ func TestDetachedOrphanRuntimePlaneReadsTheBindingAndNeverTheLedger(t *testing.T
 		t.Fatalf("a working tick issued %d ledger read(s) and %d write(s), want 0 — that is %v of tick at maintainer-city's RTT",
 			ledger.reads(), ledger.writes, time.Duration(ledger.reads())*5400*time.Millisecond)
 	}
-	// Control: the binding did the work, so the ledger zero is a routing fact
+	// Control: the binding was inspected, so the ledger zero is a routing fact
 	// and not a pass that declined to run.
-	if binding.reads() == 0 || report.restored != 1 {
-		t.Fatalf("binding reads=%d restored=%d, want non-zero and 1", binding.reads(), report.restored)
+	if binding.reads() == 0 || report.restored != 0 {
+		t.Fatalf("binding reads=%d restored=%d, want non-zero reads and zero writes", binding.reads(), report.restored)
 	}
 	// The ledger-resident orphan is NOT repaired on the tick, and the report
 	// says so rather than reporting silence.
-	if report.unresolved != 1 {
-		t.Fatalf("unresolved = %d, want 1: the ledger-resident candidate waits for the convergence lane and that must be visible", report.unresolved)
+	if report.unresolved != 2 {
+		t.Fatalf("unresolved = %d, want 2: both candidates lack current routing authority", report.unresolved)
 	}
 
-	// The reconcile plane does not narrow: it repairs both.
+	// The reconcile plane does not narrow: it inspects both.
 	plan, ledger, binding, sessions = newCity(t)
 	conv := newDetachedOrphanLane().backstopPassOnPlane(plan, sessions, backstopReasonCadence, reconcilePlane)
-	if conv.restored != 2 {
-		t.Fatalf("the convergence scan restored %d (err=%v), want 2 — a leg it skips is a leg nothing converges", conv.restored, conv.err)
+	if conv.restored != 0 {
+		t.Fatalf("the convergence scan restored %d (err=%v), want 0 — a leg it skips is a leg nothing converges", conv.restored, conv.err)
 	}
 	if ledger.reads() == 0 || binding.reads() == 0 {
 		t.Fatalf("the convergence scan read ledger=%d binding=%d, want both non-zero", ledger.reads(), binding.reads())
@@ -569,217 +639,4 @@ func TestCompletionFactIndexWiringAbsorbsAndInvalidates(t *testing.T) {
 	standalone := &CityRuntime{cityName: "city", stderr: io.Discard}
 	standalone.absorbCompletionFact(fact)
 	standalone.invalidateCompletionFacts()
-}
-
-// TestDetachedOrphanDeltaLogsEveryRestoreWithItsProvenance pins the operator
-// line the delta lane owes for each route it restores (ga-go3c392): the bead, the
-// route written, the stamped session the route came from, and the lane. The
-// backstop has always logged its restores per bead; the delta lane restored
-// silently, so a restore carried only an aggregate count and nobody could tell
-// which claim residue a route had been rebuilt from.
-//
-// A tick that restores nothing must stay silent — the steady-state tick is the
-// common case and a line per tick would bury the one that matters.
-func TestDetachedOrphanDeltaLogsEveryRestoreWithItsProvenance(t *testing.T) {
-	work := detachedOrphanWorkBead("D-1")
-	work.Metadata[beadmeta.SessionIDMetadataKey] = "S-1"
-	cr, _ := detachedOrphanRuntime(t, detachedOrphanSessionBead(), work)
-	var out bytes.Buffer
-	cr.stderr = &out
-
-	// A quiet tick names nothing and logs nothing.
-	cr.sweepDetachedHandoffOrphansDelta()
-	if out.Len() != 0 {
-		t.Fatalf("a tick that restored nothing logged %q, want no output", out.String())
-	}
-
-	cr.detachedOrphanLaneOf().observe(beadCreatedEvent(t, work))
-	report := cr.sweepDetachedHandoffOrphansDelta()
-	if report.restored != 1 {
-		t.Fatalf("delta restored %d (err=%v), want 1", report.restored, report.err)
-	}
-
-	var restoreLines []string
-	for _, line := range strings.Split(out.String(), "\n") {
-		if strings.Contains(line, "D-1") {
-			restoreLines = append(restoreLines, line)
-		}
-	}
-	if len(restoreLines) != 1 {
-		t.Fatalf("restore of D-1 logged %d line(s) naming it, want exactly 1; output:\n%s", len(restoreLines), out.String())
-	}
-	for _, want := range []string{
-		detachedOrphanTestPool,
-		"S-1",
-		detachedOrphanTestSession,
-		"lane=delta",
-	} {
-		if !strings.Contains(restoreLines[0], want) {
-			t.Errorf("restore line %q does not contain %q", restoreLines[0], want)
-		}
-	}
-
-	// The next tick has nothing new to say.
-	out.Reset()
-	cr.sweepDetachedHandoffOrphansDelta()
-	if out.Len() != 0 {
-		t.Fatalf("the tick after the restore logged %q, want no output", out.String())
-	}
-}
-
-// TestDetachedOrphanBackstopLogsEveryRestoreWithItsProvenance is the backstop
-// half of the same contract: its per-bead line carries the route, the stamped
-// session and the lane, in the fields the delta lane uses, so one grep finds a
-// restore whichever lane made it.
-func TestDetachedOrphanBackstopLogsEveryRestoreWithItsProvenance(t *testing.T) {
-	work := detachedOrphanWorkBead("D-1")
-	work.Metadata[beadmeta.SessionIDMetadataKey] = "S-1"
-	cr, _ := detachedOrphanRuntime(t, detachedOrphanSessionBead(), work)
-
-	var logBuf bytes.Buffer
-	prev := log.Writer()
-	log.SetOutput(&logBuf)
-	t.Cleanup(func() { log.SetOutput(prev) })
-
-	report := cr.runDetachedOrphanBackstop(backstopReasonCadence)
-	if report.restored != 1 {
-		t.Fatalf("backstop restored %d (err=%v), want 1", report.restored, report.err)
-	}
-
-	var restoreLines []string
-	for _, line := range strings.Split(logBuf.String(), "\n") {
-		if strings.Contains(line, "restored gc.routed_to") {
-			restoreLines = append(restoreLines, line)
-		}
-	}
-	if len(restoreLines) != 1 {
-		t.Fatalf("backstop logged %d restore line(s), want exactly 1; output:\n%s", len(restoreLines), logBuf.String())
-	}
-	for _, want := range []string{
-		"D-1",
-		detachedOrphanTestPool,
-		"S-1",
-		detachedOrphanTestSession,
-		"lane=backstop",
-	} {
-		if !strings.Contains(restoreLines[0], want) {
-			t.Errorf("backstop restore line %q does not contain %q", restoreLines[0], want)
-		}
-	}
-}
-
-// restampedScanStore hands its open-bead scan a stale copy of one bead's session
-// stamps while Get returns the backing row: the shape of a bead re-stamped
-// between the backstop's scan and its live re-read.
-type restampedScanStore struct {
-	beads.Store
-	id, staleSessionID, staleSessionName string
-}
-
-func (s *restampedScanStore) List(q beads.ListQuery) ([]beads.Bead, error) {
-	rows, err := s.Store.List(q)
-	if err != nil {
-		return rows, err
-	}
-	for i := range rows {
-		if rows[i].ID != s.id {
-			continue
-		}
-		meta := make(map[string]string, len(rows[i].Metadata))
-		for k, v := range rows[i].Metadata {
-			meta[k] = v
-		}
-		meta[beadmeta.SessionIDMetadataKey] = s.staleSessionID
-		meta[beadmeta.SessionNameMetadataKey] = s.staleSessionName
-		rows[i].Metadata = meta
-	}
-	return rows, nil
-}
-
-// TestDetachedOrphanBackstopLogsTheLiveStampsItRevalidated pins that the
-// backstop's provenance line names the stamps on the row it re-read and wrote,
-// not the scan snapshot's. The two can differ while resolving to the same route
-// (two sessions of one template), and the re-check only compares routes.
-func TestDetachedOrphanBackstopLogsTheLiveStampsItRevalidated(t *testing.T) {
-	second := detachedOrphanSessionBead()
-	second.ID = "S-2"
-	second.Metadata = map[string]string{
-		"session_name": "sess-2",
-		"template":     detachedOrphanTestPool,
-	}
-	work := detachedOrphanWorkBead("D-1")
-	work.Metadata[beadmeta.SessionIDMetadataKey] = "S-2"
-	work.Metadata[beadmeta.SessionNameMetadataKey] = "sess-2"
-	store := &restampedScanStore{
-		Store:            beads.NewMemStoreFrom(0, []beads.Bead{detachedOrphanSessionBead(), second, work}, nil),
-		id:               "D-1",
-		staleSessionID:   "S-1",
-		staleSessionName: detachedOrphanTestSession,
-	}
-	cr := &CityRuntime{cityName: "city", standaloneCityStore: store, logPrefix: "gc", stderr: io.Discard}
-
-	var logBuf bytes.Buffer
-	prev := log.Writer()
-	log.SetOutput(&logBuf)
-	t.Cleanup(func() { log.SetOutput(prev) })
-
-	report := cr.runDetachedOrphanBackstop(backstopReasonCadence)
-	if report.restored != 1 {
-		t.Fatalf("backstop restored %d (err=%v), want 1; log:\n%s", report.restored, report.err, logBuf.String())
-	}
-
-	var restoreLines []string
-	for _, line := range strings.Split(logBuf.String(), "\n") {
-		if strings.Contains(line, "restored gc.routed_to") {
-			restoreLines = append(restoreLines, line)
-		}
-	}
-	if len(restoreLines) != 1 {
-		t.Fatalf("backstop logged %d restore line(s), want exactly 1; output:\n%s", len(restoreLines), logBuf.String())
-	}
-	line := restoreLines[0]
-	for _, want := range []string{`session_id="S-2"`, `session_name="sess-2"`} {
-		if !strings.Contains(line, want) {
-			t.Errorf("restore line %q does not contain live stamp %s", line, want)
-		}
-	}
-	if strings.Contains(line, `session_id="S-1"`) {
-		t.Errorf("restore line %q names the scan snapshot's stamp, want the live row's", line)
-	}
-}
-
-// TestDetachedOrphanDeltaLeavesALoneParkedCandidateUnrouted: an orphan bd parks
-// keeps its recoverable route unstamped when it is the only candidate an event
-// named. The raw-open control is the same orphan, restored.
-func TestDetachedOrphanDeltaLeavesALoneParkedCandidateUnrouted(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		source       string
-		indefinitely bool
-		want         string
-	}{
-		{name: "deferred", source: "deferred", indefinitely: true},
-		{name: "review", source: "review"},
-		{name: "raw open control", source: "open", want: detachedOrphanTestPool},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			bead := detachedOrphanWorkBead("D-1")
-			bead.SourceStatus = tc.source
-			bead.IndefinitelyDeferred = tc.indefinitely
-			cr, store := detachedOrphanRuntime(t, detachedOrphanSessionBead(), bead)
-			cr.detachedOrphanLaneOf().observe(beadCreatedEvent(t, bead))
-
-			report := cr.sweepDetachedHandoffOrphansDelta()
-			wantRestored := 0
-			if tc.want != "" {
-				wantRestored = 1
-			}
-			if report.restored != wantRestored {
-				t.Fatalf("delta restored %d (err=%v), want %d for a %s bead", report.restored, report.err, wantRestored, tc.source)
-			}
-			if got := mustRoutedTo(t, store, "D-1"); got != tc.want {
-				t.Fatalf("D-1 gc.routed_to = %q, want %q", got, tc.want)
-			}
-		})
-	}
 }

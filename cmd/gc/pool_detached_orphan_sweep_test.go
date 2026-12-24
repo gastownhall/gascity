@@ -9,13 +9,9 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 )
 
-// A worker that cleared both gc.routed_to and assignee in a failed done
-// sequence (e.g. $REFINERY_TARGET was empty) leaves the work bead
-// open+unassigned+unrouted with a branch on origin. The pool demand probe
-// can't see it (keys on gc.routed_to) and releaseOrphanedPoolAssignments
-// can't recover it (only processes assigned work). sweepDetachedHandoffOrphans
-// finds it via gc.session_name → session bead → template.
-func TestSweepDetachedHandoffOrphans_RestoresRoute(t *testing.T) {
+// The failed-done shape remains detectable, but its session template only
+// describes historical ownership. Work stays unrouted without current authority.
+func TestSweepDetachedHandoffOrphans_LeavesRouteUnset(t *testing.T) {
 	store := beads.NewMemStore()
 
 	sessionBead, err := store.Create(beads.Bead{
@@ -48,16 +44,16 @@ func TestSweepDetachedHandoffOrphans_RestoresRoute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
-	if n != 1 {
-		t.Fatalf("restored=%d, want 1", n)
+	if n != 0 {
+		t.Fatalf("restored=%d, want 0 (historical sessions do not authorize routing)", n)
 	}
 
 	got, err := store.Get(work.ID)
 	if err != nil {
 		t.Fatalf("get work bead: %v", err)
 	}
-	if got.Metadata[beadmeta.RoutedToMetadataKey] != "gascity/gastown.polecat" {
-		t.Fatalf("gc.routed_to=%q, want gascity/gastown.polecat", got.Metadata[beadmeta.RoutedToMetadataKey])
+	if got.Metadata[beadmeta.RoutedToMetadataKey] != "" {
+		t.Fatalf("gc.routed_to=%q, want empty", got.Metadata[beadmeta.RoutedToMetadataKey])
 	}
 	if got.Assignee != "" {
 		t.Fatalf("assignee=%q, want empty", got.Assignee)
@@ -192,8 +188,8 @@ func TestSweepDetachedHandoffOrphans_SkipsWorkflowKind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
-	if n != 1 {
-		t.Fatalf("restored=%d, want 1 (the control bead only) — the route must be resolvable or the kind exclusion is not what this test measures", n)
+	if n != 0 {
+		t.Fatalf("restored=%d, want 0 (historical sessions do not authorize routing) (including the unkinded control)", n)
 	}
 
 	got, err := store.Get(root.ID)
@@ -207,8 +203,8 @@ func TestSweepDetachedHandoffOrphans_SkipsWorkflowKind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get control bead: %v", err)
 	}
-	if route := control.Metadata[beadmeta.RoutedToMetadataKey]; route != "gascity/gastown.polecat" {
-		t.Fatalf("control gc.routed_to=%q, want gascity/gastown.polecat — the session route is unresolvable and the assertion above proves nothing", route)
+	if route := control.Metadata[beadmeta.RoutedToMetadataKey]; route != "" {
+		t.Fatalf("control gc.routed_to=%q, want empty — session history is diagnostic only", route)
 	}
 }
 
@@ -286,8 +282,8 @@ func TestSweepDetachedHandoffOrphans_SkipsHeldBead(t *testing.T) {
 				t.Errorf("gc.routed_to=%q, want empty (the parker cleared it on purpose)", got)
 			}
 
-			// Lifting the hold makes it an ordinary detached orphan again: the
-			// gate defers recovery, it does not strand the bead.
+			// Lifting the hold makes it a candidate for inspection, but the
+			// session template still cannot authorize a route.
 			if err := store.Update(work.ID, beads.UpdateOpts{RemoveLabels: []string{hold}}); err != nil {
 				t.Fatalf("lift hold: %v", err)
 			}
@@ -295,11 +291,11 @@ func TestSweepDetachedHandoffOrphans_SkipsHeldBead(t *testing.T) {
 			if err != nil {
 				t.Fatalf("sweep after lifting hold: %v", err)
 			}
-			if n != 1 {
-				t.Fatalf("restored=%d after lifting the hold, want 1", n)
+			if n != 0 {
+				t.Fatalf("restored=%d after lifting the hold, want 0 (historical sessions do not authorize routing)", n)
 			}
-			if got := mustRoutedTo(t, store, work.ID); got != "repo/pack.worker" {
-				t.Errorf("gc.routed_to=%q after lifting the hold, want repo/pack.worker", got)
+			if got := mustRoutedTo(t, store, work.ID); got != "" {
+				t.Errorf("gc.routed_to=%q after lifting the hold, want empty", got)
 			}
 		})
 	}
@@ -386,14 +382,14 @@ func TestSweepDetachedHandoffOrphans_SkipsGraphWorkflowSource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
-	if n != 1 {
-		t.Fatalf("restored=%d, want 1 (the workflow member only)", n)
+	if n != 0 {
+		t.Fatalf("restored=%d, want 0 (historical sessions do not authorize routing) (the workflow member only)", n)
 	}
 	if got := mustRoutedTo(t, store, source.ID); got != "" {
 		t.Errorf("wrapped source gc.routed_to=%q, want empty (its workflow's step is its only demand unit)", got)
 	}
-	if got := mustRoutedTo(t, store, member.ID); got != "gascity/gastown.polecat" {
-		t.Errorf("workflow member gc.routed_to=%q, want gascity/gastown.polecat (a member's empty route is still a lost one)", got)
+	if got := mustRoutedTo(t, store, member.ID); got != "" {
+		t.Errorf("workflow member gc.routed_to=%q, want empty (a member's empty route is still a lost one)", got)
 	}
 }
 
@@ -526,9 +522,8 @@ func TestSweepDetachedHandoffOrphans_SkipsWhenSessionHasNoTemplate(t *testing.T)
 	}
 }
 
-// A closed session bead still carries the template we need — route recovery
-// works even after the worker session has been closed and GC-swept.
-func TestSweepDetachedHandoffOrphans_RecoverFromClosedSessionBead(t *testing.T) {
+// A closed session carries historical ownership, not current routing authority.
+func TestSweepDetachedHandoffOrphans_ClosedSessionIsNotAuthority(t *testing.T) {
 	store := beads.NewMemStore()
 
 	sessionBead, err := store.Create(beads.Bead{
@@ -565,20 +560,20 @@ func TestSweepDetachedHandoffOrphans_RecoverFromClosedSessionBead(t *testing.T) 
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
-	if n != 1 {
-		t.Fatalf("restored=%d, want 1 (closed session bead still carries template)", n)
+	if n != 0 {
+		t.Fatalf("restored=%d, want 0 (historical sessions do not authorize routing) (closed session bead still carries template)", n)
 	}
 
 	got, err := store.Get(work.ID)
 	if err != nil {
 		t.Fatalf("get work bead: %v", err)
 	}
-	if got.Metadata[beadmeta.RoutedToMetadataKey] != "gascity/gastown.polecat" {
-		t.Fatalf("gc.routed_to=%q, want gascity/gastown.polecat", got.Metadata[beadmeta.RoutedToMetadataKey])
+	if got.Metadata[beadmeta.RoutedToMetadataKey] != "" {
+		t.Fatalf("gc.routed_to=%q, want empty", got.Metadata[beadmeta.RoutedToMetadataKey])
 	}
 }
 
-// Multiple detached orphans from the same session are all recovered in one sweep.
+// Multiple detached orphans from the same session all stay unrouted.
 func TestSweepDetachedHandoffOrphans_MultipleCandidates(t *testing.T) {
 	store := beads.NewMemStore()
 
@@ -611,8 +606,8 @@ func TestSweepDetachedHandoffOrphans_MultipleCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
-	if n != 3 {
-		t.Fatalf("restored=%d, want 3", n)
+	if n != 0 {
+		t.Fatalf("restored=%d, want 0 (historical sessions do not authorize routing)", n)
 	}
 }
 
@@ -672,16 +667,16 @@ func TestSweepDetachedHandoffOrphansAcrossStores_RigOrphanCityStoredSession(t *t
 		stderr:              io.Discard,
 	}
 	report := cr.runDetachedOrphanBackstop(backstopReasonCadence)
-	if report.restored != 1 {
-		t.Fatalf("restored=%d (err=%v), want 1 (rig orphan recovered via city-stored session bead)", report.restored, report.err)
+	if report.restored != 0 {
+		t.Fatalf("restored=%d (err=%v), want 0 (historical sessions do not authorize routing) (cross-store session history is not authority)", report.restored, report.err)
 	}
 
 	got, err := rigStore.Get(work.ID)
 	if err != nil {
 		t.Fatalf("get rig work bead: %v", err)
 	}
-	if got.Metadata[beadmeta.RoutedToMetadataKey] != "gascity/gastown.polecat" {
-		t.Fatalf("gc.routed_to=%q, want gascity/gastown.polecat", got.Metadata[beadmeta.RoutedToMetadataKey])
+	if got.Metadata[beadmeta.RoutedToMetadataKey] != "" {
+		t.Fatalf("gc.routed_to=%q, want empty", got.Metadata[beadmeta.RoutedToMetadataKey])
 	}
 }
 
@@ -810,11 +805,8 @@ func TestSweepDetachedHandoffOrphans_SkipsRaceClaimedCandidate(t *testing.T) {
 	}
 }
 
-// A production claim stamps gc.work_branch, gc.session_id, AND gc.session_name
-// together in one hookClaimIdentityPatch — never a raw "branch" key. This is the
-// exact shape a detached orphan carries in production; before the branch gate read
-// gc.work_branch it was skipped and no route was ever restored. Route recovery
-// resolves through the exact gc.session_id → session-bead ID match. Pins F1.
+// Production claim metadata identifies detached work for inspection; it does
+// not authorize replaying the claiming session's template.
 func TestSweepDetachedHandoffOrphans_ClaimShapedRoute(t *testing.T) {
 	store := beads.NewMemStore()
 
@@ -852,25 +844,22 @@ func TestSweepDetachedHandoffOrphans_ClaimShapedRoute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
-	if n != 1 {
-		t.Fatalf("restored=%d, want 1 (claim-shaped orphan must be recovered via gc.work_branch)", n)
+	if n != 0 {
+		t.Fatalf("restored=%d, want 0 (historical sessions do not authorize routing) (the branch establishes candidacy, not routing authority)", n)
 	}
 
 	got, err := store.Get(work.ID)
 	if err != nil {
 		t.Fatalf("get work bead: %v", err)
 	}
-	if got.Metadata[beadmeta.RoutedToMetadataKey] != "gascity/gastown.polecat" {
-		t.Fatalf("gc.routed_to=%q, want gascity/gastown.polecat", got.Metadata[beadmeta.RoutedToMetadataKey])
+	if got.Metadata[beadmeta.RoutedToMetadataKey] != "" {
+		t.Fatalf("gc.routed_to=%q, want empty", got.Metadata[beadmeta.RoutedToMetadataKey])
 	}
 }
 
-// Two historical session beads can share a session_name while resolving to
-// different pool routes. Claimed work also carries gc.session_id — the unique
-// session-bead ID — so route recovery must prefer that exact match and restore the
-// orphan to ITS session's route, not the first duplicate's. Mirrors
-// internal/session/resolve.go preferring an exact id over an ambiguous name.
-func TestSweepDetachedHandoffOrphans_DuplicateSessionNamePrefersSessionID(t *testing.T) {
+// Exact session IDs disambiguate historical evidence. They do not authorize
+// routing released work back to that session's template.
+func TestSweepDetachedHandoffOrphans_ExactSessionIDIsNotAuthority(t *testing.T) {
 	store := beads.NewMemStore()
 
 	const sharedName = "gastown__polecat-dup"
@@ -914,20 +903,25 @@ func TestSweepDetachedHandoffOrphans_DuplicateSessionNamePrefersSessionID(t *tes
 		t.Fatalf("create work bead: %v", err)
 	}
 
+	index, indexErr := buildDetachedOrphanRouteIndex(store)
+	if indexErr != nil || index.route(sessionB.ID, sharedName) != sessionB.Metadata["template"] || index.route("", sharedName) != "" {
+		t.Fatalf("historical index = %+v, %v; want exact-ID evidence and no ambiguous name fallback", index, indexErr)
+	}
+
 	n, err := sweepDetachedHandoffOrphans(store)
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
-	if n != 1 {
-		t.Fatalf("restored=%d, want 1 (exact gc.session_id must resolve even with a duplicated name)", n)
+	if n != 0 {
+		t.Fatalf("restored=%d, want 0 (historical sessions do not authorize routing) (historical identity is separate from current routing authority)", n)
 	}
 
 	got, err := store.Get(work.ID)
 	if err != nil {
 		t.Fatalf("get work bead: %v", err)
 	}
-	if got.Metadata[beadmeta.RoutedToMetadataKey] != "gascity/gastown.polecat-b" {
-		t.Fatalf("gc.routed_to=%q, want gascity/gastown.polecat-b (session B's route, chosen by gc.session_id)", got.Metadata[beadmeta.RoutedToMetadataKey])
+	if got.Metadata[beadmeta.RoutedToMetadataKey] != "" {
+		t.Fatalf("gc.routed_to=%q, want empty (an exact historical session is not routing authority)", got.Metadata[beadmeta.RoutedToMetadataKey])
 	}
 }
 
@@ -983,11 +977,8 @@ func TestSweepDetachedHandoffOrphans_AmbiguousSessionNameWithoutSessionID(t *tes
 	}
 }
 
-// A session_name shared by sessions that all resolve to the SAME route is not
-// ambiguous — every match agrees — so an orphan carrying only that name (no
-// gc.session_id) is still recovered. Only conflicting routes force the refuse-to-
-// guess path; agreement resolves.
-func TestSweepDetachedHandoffOrphans_DuplicateSessionNameAgreeingRouteResolves(t *testing.T) {
+// Agreement between historical sessions still cannot authorize a current route.
+func TestSweepDetachedHandoffOrphans_AgreeingHistoryIsNotAuthority(t *testing.T) {
 	store := beads.NewMemStore()
 
 	const sharedName = "gastown__polecat-agree"
@@ -1021,28 +1012,21 @@ func TestSweepDetachedHandoffOrphans_DuplicateSessionNameAgreeingRouteResolves(t
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
-	if n != 1 {
-		t.Fatalf("restored=%d, want 1 (a duplicated name whose matches agree must still resolve)", n)
+	if n != 0 {
+		t.Fatalf("restored=%d, want 0 (historical sessions do not authorize routing) (agreement between historical routes does not authorize routing)", n)
 	}
 
 	got, err := store.Get(work.ID)
 	if err != nil {
 		t.Fatalf("get work bead: %v", err)
 	}
-	if got.Metadata[beadmeta.RoutedToMetadataKey] != "gascity/gastown.polecat" {
-		t.Fatalf("gc.routed_to=%q, want gascity/gastown.polecat", got.Metadata[beadmeta.RoutedToMetadataKey])
+	if got.Metadata[beadmeta.RoutedToMetadataKey] != "" {
+		t.Fatalf("gc.routed_to=%q, want empty", got.Metadata[beadmeta.RoutedToMetadataKey])
 	}
 }
 
-// A production claim may stamp gc.session_id WITHOUT gc.session_name: the hook
-// path stamps gc.session_id whenever GC_SESSION_ID is set but adds
-// gc.session_name only when GC_SESSION_NAME is also present
-// (hookClaimIdentityPatch, cmd_hook_claim.go). Such a session-ID-only orphan is
-// a valid shape, and the exact gc.session_id → session-bead ID resolver can
-// recover it — so the candidate gate must accept it even though gc.session_name
-// is absent. Before the fix isDetachedHandoffOrphanCandidate required
-// gc.session_name and stranded this orphan invisibly, unreachable by the exact-ID
-// resolver. Pins the session-ID-only candidate fix.
+// A production claim can carry only gc.session_id. The work is still a
+// candidate for diagnostics, while its session history cannot authorize routing.
 func TestSweepDetachedHandoffOrphans_SessionIDOnlyNoSessionName(t *testing.T) {
 	store := beads.NewMemStore()
 
@@ -1080,16 +1064,16 @@ func TestSweepDetachedHandoffOrphans_SessionIDOnlyNoSessionName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
-	if n != 1 {
-		t.Fatalf("restored=%d, want 1 (a gc.session_id-only orphan must recover via the exact ID match)", n)
+	if n != 0 {
+		t.Fatalf("restored=%d, want 0 (historical sessions do not authorize routing) (an exact session ID does not authorize routing)", n)
 	}
 
 	got, err := store.Get(work.ID)
 	if err != nil {
 		t.Fatalf("get work bead: %v", err)
 	}
-	if got.Metadata[beadmeta.RoutedToMetadataKey] != "gascity/gastown.polecat" {
-		t.Fatalf("gc.routed_to=%q, want gascity/gastown.polecat", got.Metadata[beadmeta.RoutedToMetadataKey])
+	if got.Metadata[beadmeta.RoutedToMetadataKey] != "" {
+		t.Fatalf("gc.routed_to=%q, want empty", got.Metadata[beadmeta.RoutedToMetadataKey])
 	}
 }
 
@@ -1160,6 +1144,11 @@ func TestSweepDetachedHandoffOrphans_PartialSessionListSkipsNameFallback(t *test
 		}},
 	}
 
+	index, indexErr := buildDetachedOrphanRouteIndex(store)
+	if indexErr != nil || index.route("", sharedName) != "" {
+		t.Fatalf("partial historical index = %+v, %v; cannot prove an unambiguous name", index, indexErr)
+	}
+
 	n, err := sweepDetachedHandoffOrphans(store)
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
@@ -1177,13 +1166,9 @@ func TestSweepDetachedHandoffOrphans_PartialSessionListSkipsNameFallback(t *test
 	}
 }
 
-// A partial session list still recovers an orphan that carries an exact
-// gc.session_id: session-bead IDs are unique, so a partial list can only omit an
-// ID entry entirely (recovered on a later complete tick), never make one
-// ambiguous. The byID map therefore stays trustworthy even when byName is
-// suppressed. This guards the fix from over-correcting into "partial list → never
-// recover anything," which would strand an exactly-identified orphan.
-func TestSweepDetachedHandoffOrphans_PartialSessionListStillResolvesByID(t *testing.T) {
+// An exact session ID remains usable for historical diagnostics under a
+// partial list, but does not authorize a current route.
+func TestSweepDetachedHandoffOrphans_PartialSessionListExactIDIsNotAuthority(t *testing.T) {
 	const sharedName = "gastown__polecat-partial-id"
 
 	backing := beads.NewMemStore()
@@ -1215,19 +1200,24 @@ func TestSweepDetachedHandoffOrphans_PartialSessionListStillResolvesByID(t *test
 		}},
 	}
 
+	index, indexErr := buildDetachedOrphanRouteIndex(store)
+	if indexErr != nil || index.route("SB-partial-id", "") != store.partialSessions[0].Metadata["template"] || index.route("", sharedName) != "" {
+		t.Fatalf("partial historical index = %+v, %v; want exact-ID evidence only", index, indexErr)
+	}
+
 	n, err := sweepDetachedHandoffOrphans(store)
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
-	if n != 1 {
-		t.Fatalf("restored=%d, want 1 (exact gc.session_id must still resolve under a partial list)", n)
+	if n != 0 {
+		t.Fatalf("restored=%d, want 0 (historical sessions do not authorize routing) (exact gc.session_id must still resolve under a partial list)", n)
 	}
 
 	got, err := backing.Get(work.ID)
 	if err != nil {
 		t.Fatalf("get work bead: %v", err)
 	}
-	if got.Metadata[beadmeta.RoutedToMetadataKey] != "gascity/gastown.polecat" {
-		t.Fatalf("gc.routed_to=%q, want gascity/gastown.polecat", got.Metadata[beadmeta.RoutedToMetadataKey])
+	if got.Metadata[beadmeta.RoutedToMetadataKey] != "" {
+		t.Fatalf("gc.routed_to=%q, want empty", got.Metadata[beadmeta.RoutedToMetadataKey])
 	}
 }
