@@ -163,3 +163,19 @@ func TestBdStoreListWithAssigneeNeedsNoLabelExclusion(t *testing.T) {
 		}
 	}
 }
+
+func TestBdStoreListReadsARowWithTwoExcludedLabelsOnce(t *testing.T) {
+	r := &bdExcludeRunner{count: `{"groups":[{"count":1,"group":"worker"}],"total":1}`}
+	s := beads.NewBdStore("/city", r.run)
+	q := censusQuery()
+	// The durable tier alone: TierBoth's merge would drop a repeat by itself.
+	q.TierMode = beads.TierIssues
+	q.ExcludeUnassignedLabels = []string{"chat", "log"}
+	got, err := s.List(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids := listedIDs(got); !slices.Equal(ids, []string{"bd-1", "bd-2"}) {
+		t.Fatalf("ids = %v, want [bd-1 bd-2]", ids)
+	}
+}

@@ -3307,6 +3307,8 @@ func (s *BdStore) fetchAssignedExcludedRows(query ListQuery) ([]Bead, *PartialRe
 		rows    []Bead
 		partial *PartialResultError
 	)
+	// A row carrying two excluded labels comes back from both labels' reads.
+	seen := make(map[string]bool)
 	for _, label := range bdListExcludedLabels(query) {
 		args := []string{"count", "--json", "--label=" + label, "--by-assignee"}
 		if query.Status != "" {
@@ -3337,7 +3339,12 @@ func (s *BdStore) fetchAssignedExcludedRows(query ListQuery) ([]Bead, *PartialRe
 			if err != nil {
 				return nil, nil, err
 			}
-			rows = append(rows, found...)
+			for _, b := range found {
+				if !seen[b.ID] {
+					seen[b.ID] = true
+					rows = append(rows, b)
+				}
+			}
 			if partial == nil {
 				partial = partialErr
 			}
