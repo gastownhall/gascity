@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/gastownhall/gascity/internal/fanout"
 )
@@ -44,6 +45,26 @@ func ExternalBlockerTarget(dependsOnID string) (target string, capability bool) 
 	return rest, false
 }
 
+// NamesNoBead reports whether id, a blocking edge's target as
+// ExternalBlockerTarget returned it, can name no bead bd or gc mints. bd ids
+// are "<prefix>-<hash>" with optional ".<n>" children; a prefix holds only
+// letters, digits, '_' and '-' (gc's initPrefixPattern), the hash is
+// alphanumeric, and gc's own explicit ids are "<prefix>-session-<hex>", so no
+// minted id contains a ':' or whitespace. The shape that reaches a reader in
+// practice is a typed dependency literal ("discovered-from:<id>",
+// "related:<id>") stored as a blocks target: bd before v1.4 accepted
+// `bd dep add <row> discovered-from:<id>` and kept the whole string as the
+// target id. Readers treat such a target as absent without sending it to a
+// store: the store's answer adds nothing, and a remote store may refuse the
+// id outright (a ':' in a URL path), failing the whole batch it rides in on
+// every read. This is a convention, not a rule bd enforces (an explicit or
+// imported id may break it), so a caller that deletes on absence, such as
+// gc doctor's dangling-edge fix, re-reads such an id first.
+func NamesNoBead(id string) bool {
+	id = strings.TrimSpace(id)
+	return id == "" || strings.ContainsFunc(id, func(r rune) bool { return r == ':' || unicode.IsSpace(r) })
+}
+
 // BdIDPrefix is bd's id prefix (types.ExtractPrefix): everything up to and
 // including the first "-", or "" for an id with none. bd judges a dependency
 // target with the same prefix as its dependent as held by the dependent's own
@@ -80,6 +101,8 @@ const getManyFanOut = 8
 //     and a store stating it holds no row under a relocated class's reserved
 //     prefix (ErrBdSQLClassRelocated) read as absent.
 //
+// An id that can name no bead (NamesNoBead) is absent without a read.
+//
 // It never lists. Neither bd (`bd list` has no --id) nor the native store can
 // narrow a listing to ids, so a listing by id walks the whole ledger, both
 // tiers, closed rows included (#8360 review, iteration 2).
@@ -91,7 +114,7 @@ func GetMany(store StoreReader, ids []string) (map[string]Bead, error) {
 	seen := make(map[string]bool, len(ids))
 	unique := make([]string, 0, len(ids))
 	for _, id := range ids {
-		if id == "" || seen[id] {
+		if seen[id] || NamesNoBead(id) {
 			continue
 		}
 		seen[id] = true
