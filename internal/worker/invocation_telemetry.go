@@ -242,6 +242,9 @@ func invocationCost(registry *pricing.Registry, family string, u sessionlog.Tail
 	})
 }
 
+// AttributionFreshnessWindow bounds the age of an attributable invocation.
+const AttributionFreshnessWindow = 2 * time.Minute
+
 // modelUsageFact builds a model usage Fact from one transcript invocation. The
 // run id is resolved from the session bead through the shared
 // beadmeta.ResolveRunID — the same resolver the compute-fact emitter uses — so a

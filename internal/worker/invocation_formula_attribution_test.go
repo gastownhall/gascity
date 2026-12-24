@@ -151,6 +151,9 @@ type formulaRig struct {
 	sinkPath   string
 	transcript string
 	entries    []map[string]any
+	// now is the sweep's clock, and the timestamp of an invocation added with
+	// addUsage, which makes that invocation fresh enough to attribute.
+	now time.Time
 }
 
 func newFormulaRig(t *testing.T, cfg FactoryConfig) *formulaRig {
@@ -161,6 +164,7 @@ func newFormulaRig(t *testing.T, cfg FactoryConfig) *formulaRig {
 		t:        t,
 		store:    beads.NewMemStore(),
 		sinkPath: filepath.Join(t.TempDir(), "usage.jsonl"),
+		now:      time.Now().UTC(),
 	}
 	cfg.CityPath = t.TempDir()
 	cfg.Store = r.store
@@ -211,11 +215,22 @@ func (r *formulaRig) point(beadID string) {
 	}
 }
 
-// addUsage appends one model invocation to the transcript.
+// addUsage appends one model invocation, made now, to the transcript.
 func (r *formulaRig) addUsage(messageID string) {
 	r.t.Helper()
+	r.addUsageAt(messageID, r.now)
+}
+
+// addUsageAt appends one model invocation to the transcript, stamped with
+// invokedAt. A zero invokedAt leaves the entry without a timestamp.
+func (r *formulaRig) addUsageAt(messageID string, invokedAt time.Time) {
+	r.t.Helper()
 	n := len(r.entries) + 1
-	r.entries = append(r.entries, usageEntryWithMessageID(fmt.Sprintf("u%d", n), messageID, 100*n, 50*n, 0, 0))
+	entry := usageEntryWithMessageID(fmt.Sprintf("u%d", n), messageID, 100*n, 50*n, 0, 0)
+	if !invokedAt.IsZero() {
+		entry["timestamp"] = invokedAt.UTC().Format(time.RFC3339Nano)
+	}
+	r.entries = append(r.entries, entry)
 	writeWorkerTestJSONL(r.t, r.transcript, r.entries)
 }
 
@@ -239,7 +254,7 @@ func (r *formulaRig) sweepWith(extra map[string]string) int {
 	for k, v := range extra {
 		meta[k] = v
 	}
-	emitted, settled, err := r.factory.SweepSessionModelUsage(context.Background(), r.sessionID, meta, time.Unix(1, 0).UTC())
+	emitted, settled, err := r.factory.SweepSessionModelUsage(context.Background(), r.sessionID, meta, r.now)
 	if err != nil {
 		r.t.Fatalf("SweepSessionModelUsage: %v", err)
 	}

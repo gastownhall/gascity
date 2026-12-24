@@ -137,7 +137,7 @@ func TestFactorySweepSessionModelUsageOpenCodeSharedWorkdir(t *testing.T) {
 	if len(byReq) != 3 {
 		t.Fatalf("want 3 distinct model facts, got %d: %+v", len(byReq), facts)
 	}
-	for req, wantRun := range map[string]string{"msg_a1": "run-ses_aaa", "msg_a2": "run-ses_aaa", "msg_b1": "run-ses_bbb"} {
+	for req, wantRun := range map[string]string{"msg_a1": idA, "msg_a2": idA, "msg_b1": idB} {
 		f := byReq[req]
 		if f.Kind != usage.KindModel || f.Provider != "opencode" || f.RunID != wantRun {
 			t.Errorf("%s: kind/provider/run = %q/%q/%q, want model/opencode/%s", req, f.Kind, f.Provider, f.RunID, wantRun)

@@ -22,6 +22,7 @@ import (
 	"github.com/gastownhall/gascity/internal/session/sessiontest"
 	"github.com/gastownhall/gascity/internal/sessionlog"
 	"github.com/gastownhall/gascity/internal/usage"
+	"github.com/gastownhall/gascity/internal/worker"
 )
 
 // TestComputeFactGetCandidate is the usage-lane Get-budget gate: emitDueComputeFacts only
@@ -96,6 +97,16 @@ func (e *erroringSink) Record(context.Context, usage.Fact) error {
 	return errors.New("disk full")
 }
 
+// A model fact is attributed to the session's current acting bead only inside
+// this window, which is two live sweep periods: the sweep floor plus the
+// default patrol interval, twice.
+func TestAttributionFreshnessWindowCoversTwoLiveSweepPeriods(t *testing.T) {
+	want := 2 * (liveModelSweepMinInterval + (&config.DaemonConfig{}).PatrolIntervalDuration())
+	if worker.AttributionFreshnessWindow != want {
+		t.Fatalf("worker.AttributionFreshnessWindow = %s, want %s", worker.AttributionFreshnessWindow, want)
+	}
+}
+
 func TestEmitComputeFactForBead(t *testing.T) {
 	store := beads.NewMemStore()
 	start := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
@@ -129,10 +140,11 @@ func TestEmitComputeFactForBead(t *testing.T) {
 	if f.WallSeconds != 90 {
 		t.Fatalf("wall = %v, want 90 (slept_at - awake_started_at)", f.WallSeconds)
 	}
-	if f.RunID != "mol-7" {
-		t.Fatalf("runID = %q, want mol-7", f.RunID)
+	// The run chain key on the session bead (molecule_id) is not the run id.
+	if f.RunID != b.ID {
+		t.Fatalf("runID = %q, want the session bead id %q", f.RunID, b.ID)
 	}
-	// SessionID is the session bead id (distinct from RunID mol-7 here), so a
+	// SessionID is the session bead id, so a
 	// session-keyed rollup joins compute facts symmetrically with model facts.
 	if f.SessionID != b.ID {
 		t.Fatalf("SessionID = %q, want the session bead id %q", f.SessionID, b.ID)
@@ -509,8 +521,8 @@ func TestEmitDueComputeFactsSweepsLiveSessionModelUsage(t *testing.T) {
 		t.Fatalf("tick 1 compute facts = %d, want 0: the awake interval has not ended", got)
 	}
 	for _, f := range facts1 {
-		if f.RunID != "run-L" {
-			t.Fatalf("fact RunID = %q, want run-L: %+v", f.RunID, f)
+		if f.RunID != h.beadID {
+			t.Fatalf("fact RunID = %q, want the session %q: %+v", f.RunID, h.beadID, f)
 		}
 		if f.Provider != "codex" {
 			t.Fatalf("model fact Provider = %q, want codex", f.Provider)
@@ -843,10 +855,10 @@ func TestEmitDueComputeFactsAlsoSweepsModelUsage(t *testing.T) {
 	}
 
 	// Every fact — compute and both model — must carry the SAME RunID so gc costs
-	// groups them under one run.
+	// groups them under one session.
 	for _, f := range facts {
-		if f.RunID != "run-Z" {
-			t.Fatalf("fact RunID = %q, want run-Z (shared across kinds): %+v", f.RunID, f)
+		if f.RunID != b.ID {
+			t.Fatalf("fact RunID = %q, want the session %q (shared across kinds): %+v", f.RunID, b.ID, f)
 		}
 	}
 	// Token deltas: the two model facts carry the per-invocation last-usage.
@@ -1106,8 +1118,8 @@ func TestEmitDueComputeFactsSweepsKeylessCodexViaWorkdir(t *testing.T) {
 		t.Fatalf("model facts = %d, want 2 (keyless codex must be swept via work_dir); facts: %+v", got, facts)
 	}
 	for _, f := range facts {
-		if f.RunID != "run-Z" {
-			t.Fatalf("fact RunID = %q, want run-Z (shared across kinds): %+v", f.RunID, f)
+		if f.RunID != b.ID {
+			t.Fatalf("fact RunID = %q, want the session %q (shared across kinds): %+v", f.RunID, b.ID, f)
 		}
 		if f.Kind == usage.KindModel && f.Provider != "codex" {
 			t.Fatalf("model fact Provider = %q, want codex (wrapped name resolved via builtin_ancestor)", f.Provider)

@@ -32,6 +32,9 @@ const (
 	KindCompute Kind = "compute"
 )
 
+// IdentityVersion is the identity revision of a fact.
+const IdentityVersion = 1
+
 // Fact is the record of one unit of resource use. It is keyed by RunID
 // (one execution of a formula, order, or chat) and carries a stable
 // IdempotencyKey so a [Sink] can collapse replays.
@@ -44,10 +47,13 @@ type Fact struct {
 	RunID     string `json:"run_id,omitempty"`     // groups facts of one execution
 	SessionID string `json:"session_id,omitempty"` // the session bead id: join key to manifold spend (EIA session_id) and recall transcripts
 	StepID    string `json:"step_id,omitempty"`    // the acting work bead id, if any
-	Worker    string `json:"worker,omitempty"`     // session name
+	RunRootID string `json:"run_root_id,omitempty"`
+	Worker    string `json:"worker,omitempty"` // session name
 	City      string `json:"city,omitempty"`
 
 	FormulaName string `json:"formula_name,omitempty"` // formula the acting bead's run root was compiled from; empty = unattributed
+
+	IdentityVersion int `json:"identity_version,omitempty"`
 
 	Kind Kind `json:"kind"`
 

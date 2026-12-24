@@ -85,7 +85,7 @@ func newUsageFactHandle(t *testing.T) (handle *SessionHandle, transcriptPath, si
 // TestMessageEmitsModelUsageFactToSink is the end-to-end regression for the
 // adopt-pr finding that real transcript model usage never reached the usage sink:
 // a transcript invocation completes, a prompt op runs, and a configured LocalSink
-// must receive a priced model fact whose RunID matches the session run root.
+// must receive a priced model fact whose RunID is the session.
 func TestMessageEmitsModelUsageFactToSink(t *testing.T) {
 	handle, transcriptPath, sinkPath := newUsageFactHandle(t)
 
@@ -112,10 +112,9 @@ func TestMessageEmitsModelUsageFactToSink(t *testing.T) {
 		t.Fatalf("kind = %q, want %q", f.Kind, usage.KindModel)
 	}
 	if f.RunID != handle.sessionID {
-		t.Fatalf("RunID = %q, want session run root %q", f.RunID, handle.sessionID)
+		t.Fatalf("RunID = %q, want the session %q", f.RunID, handle.sessionID)
 	}
-	// SessionID must carry the session bead id end to end (here it equals the run
-	// root because a manual chat has no work bead, but it is a distinct field).
+	// SessionID carries the session bead id end to end.
 	if f.SessionID != handle.sessionID {
 		t.Fatalf("SessionID = %q, want the session bead id %q", f.SessionID, handle.sessionID)
 	}
@@ -211,27 +210,28 @@ func TestModelUsageFact(t *testing.T) {
 		CacheReadTokens:     10,
 		CacheCreationTokens: 5,
 	}
-	// modelUsageFact resolves RunID from the run chain; StepID is intentionally
-	// left unset — model usage is attributed at run level, not per formula step.
+	// Run chain keys on the session bead's metadata must not reach RunID.
 	bead := beads.Bead{ID: "b1", Metadata: map[string]string{"molecule_id": "mol-7", "gc.formula_name": "my-formula"}}
 
 	priced := modelUsageFact(u, bead.Metadata, bead.ID, "session-1", "myrig/polecat-1", "claude", 0.02, true, now, bead.Metadata["gc.formula_name"])
 	if priced.Kind != usage.KindModel {
 		t.Fatalf("kind = %q", priced.Kind)
 	}
-	if priced.RunID != "mol-7" {
-		t.Fatalf("RunID = %q, want mol-7 (resolved through the shared run-id chain)", priced.RunID)
+	if priced.RunID != "session-1" {
+		t.Fatalf("RunID = %q, want the session bead id session-1", priced.RunID)
 	}
-	// SessionID is the session bead id (the sessionID arg), distinct from RunID
-	// (the resolved run root) and from Worker (the session NAME). It is the join
-	// key to the spend plane (EIA session_id) and recall transcripts.
+	if priced.IdentityVersion != usage.IdentityVersion {
+		t.Fatalf("IdentityVersion = %d, want %d", priced.IdentityVersion, usage.IdentityVersion)
+	}
+	// SessionID is the session bead id, distinct from Worker (the session NAME).
+	// It is the join key to the spend plane (EIA session_id) and recall
+	// transcripts.
 	if priced.SessionID != "session-1" {
 		t.Fatalf("SessionID = %q, want the session bead id session-1", priced.SessionID)
 	}
-	// StepID is intentionally unset: model usage is attributed at run level, not per
-	// formula step (the gc.active_work_bead session pointer was retired).
-	if priced.StepID != "" {
-		t.Fatalf("StepID = %q, want empty (run-level attribution)", priced.StepID)
+	// The session bead's metadata is not step evidence either.
+	if priced.StepID != "" || priced.RunRootID != "" {
+		t.Fatalf("StepID/RunRootID = %q/%q, want empty without an attribution", priced.StepID, priced.RunRootID)
 	}
 	if priced.Worker != "myrig/polecat-1" || priced.Model != "claude-opus-4-7" || priced.Provider != "claude" {
 		t.Fatalf("identity wrong: %+v", priced)
@@ -250,7 +250,7 @@ func TestModelUsageFact(t *testing.T) {
 	if priced.UpstreamReqID != "msg-9" {
 		t.Fatalf("UpstreamReqID = %q, want the message identity msg-9", priced.UpstreamReqID)
 	}
-	if priced.IdempotencyKey != usage.ModelIdempotencyKey("mol-7", "msg-9") {
+	if priced.IdempotencyKey != usage.ModelIdempotencyKey("session-1", "msg-9") {
 		t.Fatalf("IdempotencyKey wrong: %+v", priced)
 	}
 	if priced.At != now.UnixMilli() {
@@ -410,7 +410,7 @@ func TestFactorySweepSessionModelUsageClaude(t *testing.T) {
 		usageEntryWithMessageID("u2", "msg-2", 200, 100, 0, 0),
 	})
 
-	// Stamp the run chain so RunID resolves like a real formula step.
+	// A run chain key on the SESSION bead must not become the fact's RunID.
 	if err := store.SetMetadata(id, "molecule_id", "run-Z"); err != nil {
 		t.Fatal(err)
 	}
@@ -444,8 +444,8 @@ func TestFactorySweepSessionModelUsageClaude(t *testing.T) {
 		if f.Kind != usage.KindModel {
 			t.Fatalf("kind = %q, want model", f.Kind)
 		}
-		if f.RunID != "run-Z" || f.StepID != "" {
-			t.Fatalf("RunID/StepID = %q/%q, want run-Z/\"\" (run-level attribution)", f.RunID, f.StepID)
+		if f.RunID != id || f.StepID != "" {
+			t.Fatalf("RunID/StepID = %q/%q, want %q/\"\" (session bead keys are not attribution)", f.RunID, f.StepID, id)
 		}
 		if f.Provider != "claude" {
 			t.Fatalf("Provider = %q, want claude", f.Provider)
@@ -925,8 +925,8 @@ func TestFactorySweepSessionModelUsageKeylessCodexDiscoversByWorkdir(t *testing.
 	if f.Provider != "codex" {
 		t.Fatalf("Provider = %q, want codex", f.Provider)
 	}
-	if f.RunID != "run-Z" || f.StepID != "" {
-		t.Fatalf("RunID/StepID = %q/%q, want run-Z/\"\" (run-level attribution)", f.RunID, f.StepID)
+	if f.RunID != "gcg-codex-wisp-1" || f.StepID != "" {
+		t.Fatalf("RunID/StepID = %q/%q, want gcg-codex-wisp-1/\"\" (session bead keys are not attribution)", f.RunID, f.StepID)
 	}
 }
 
