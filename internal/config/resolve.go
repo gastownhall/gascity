@@ -791,13 +791,9 @@ func AgentHasHooks(agent *Agent, ws *Workspace, providerName string, cityProvide
 // select, which override the agent's own option_defaults for those keys.
 func mergeAgentOverrides(rp *ResolvedProvider, agent *Agent) {
 	agentDefaults := cloneStringMap(agent.OptionDefaults)
+	var agentArgs []string
 	if len(agent.Args) > 0 {
-		rp.Args, agentDefaults = normalizeAgentArgs(rp.OptionsSchema, agent.Args, agentDefaults)
-		// Agent args replace the provider's Args, which already carry the
-		// provider's args_append; re-fold it so the replace does not drop it.
-		// rp.ArgsAppend holds only non-schema entries, so no flag duplicates
-		// what EffectiveDefaults already emits.
-		rp.Args = append(rp.Args, rp.ArgsAppend...)
+		agentArgs, agentDefaults = normalizeAgentArgs(rp.OptionsSchema, agent.Args, agentDefaults)
 	}
 	if agent.PromptMode != "" {
 		rp.PromptMode = agent.PromptMode
@@ -843,16 +839,29 @@ func mergeAgentOverrides(rp *ResolvedProvider, agent *Agent) {
 			rp.EffectiveDefaults[k] = v
 		}
 	}
+
+	// The provider layers' args lose what the final defaults repeat or
+	// replace, so the defaults win over a leftover half of a grouped choice.
+	superseded := supersededFlagGroups(rp.OptionsSchema, rp.EffectiveDefaults)
+	rp.Args = stripArgsSlice(rp.Args, superseded, rp.OptionsSchema, nil)
+	rp.ArgsAppend = stripArgsSlice(rp.ArgsAppend, superseded, rp.OptionsSchema, nil)
+	if len(agent.Args) > 0 {
+		// Agent args replace the provider's Args, which already carry the
+		// provider's args_append; re-fold it so the replace does not drop it.
+		rp.Args = agentArgs
+		rp.Args = append(rp.Args, rp.ArgsAppend...)
+	}
 }
 
 // normalizeAgentArgs returns a copy of an agent's args with the
 // schema-managed flags stripped, plus defaults (the agent's own
 // option_defaults) with the options those flags select merged over them.
-// Unlike a provider layer, the args are kept as written, and defaults
-// returned unchanged, when any schema flag in them belongs to no option they
-// select, such as one group of a grouped choice: stripping it would silently
-// drop the flag and leave its option at the default, which can grant more
-// than the args asked for.
+// The args are kept as written, and defaults returned unchanged, when any
+// schema flag in them belongs to no option they select, such as one group of a
+// grouped choice: stripping it would silently drop the flag and leave its
+// option at the default, which can grant more than the args asked for. Unlike
+// a provider layer's args, agent args are never filtered against the
+// effective defaults.
 func normalizeAgentArgs(schema []ProviderOption, args []string, defaults map[string]string) ([]string, map[string]string) {
 	kept := cloneStrings(args)
 	if len(schema) == 0 {

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -505,6 +506,8 @@ func StripFlags(command string, flags [][]string) string {
 // whose flag a selected choice emits, which that choice replaces. Every other
 // group stays literal, such as pi's "--provider ollama-cloud" beside a model
 // its curated choice does not pair it with: nothing would re-emit it.
+// ResolveProvider later drops a literal group that the effective defaults
+// repeat or replace (supersededFlagGroups).
 func stripProviderLayerArgs(args []string, schema []ProviderOption, inferDefaults map[string]string) []string {
 	var managed [][]string
 	emitted := make(map[string]bool)
@@ -527,6 +530,59 @@ func stripProviderLayerArgs(args []string, schema []ProviderOption, inferDefault
 		}
 	}
 	return stripArgsSlice(args, managed, schema, inferDefaults)
+}
+
+// supersededFlagGroups returns the schema flag groups that a provider layer's
+// args cannot keep beside the default args emitted for defaults: every group
+// whose flag those args already carry, and every group of an emitting option
+// whose flag that option never declares beside an emitted one, which makes it
+// an alternative to the emitted choice and not a companion of it.
+func supersededFlagGroups(schema []ProviderOption, defaults map[string]string) [][]string {
+	var superseded [][]string
+	repeated := make(map[string]bool)
+	for _, opt := range schema {
+		if defaults[opt.Key] == "" {
+			continue
+		}
+		flagArgs, _ := OptionFlagArgs(opt, defaults[opt.Key])
+		if len(flagArgs) == 0 {
+			continue
+		}
+		emitted := make(map[string]bool)
+		for _, group := range splitFlagArgs(flagArgs) {
+			emitted[group[0]] = true
+			repeated[group[0]] = true
+		}
+		companions := companionFlags(opt, emitted)
+		for _, group := range CollectAllSchemaFlags([]ProviderOption{opt}) {
+			if !companions[group[0]] {
+				superseded = append(superseded, group)
+			}
+		}
+	}
+	for _, group := range CollectAllSchemaFlags(schema) {
+		if repeated[group[0]] {
+			superseded = append(superseded, group)
+		}
+	}
+	return superseded
+}
+
+// companionFlags returns every flag that opt declares, in one choice or alias,
+// together with one of the emitted flags.
+func companionFlags(opt ProviderOption, emitted map[string]bool) map[string]bool {
+	companions := make(map[string]bool)
+	for _, choice := range opt.Choices {
+		for _, groups := range choiceGroupedFlagSequences(choice) {
+			if !slices.ContainsFunc(groups, func(group []string) bool { return emitted[group[0]] }) {
+				continue
+			}
+			for _, group := range groups {
+				companions[group[0]] = true
+			}
+		}
+	}
+	return companions
 }
 
 // stripArgsSlice removes known flag sequences from an args slice.

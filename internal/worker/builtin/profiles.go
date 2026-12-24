@@ -392,10 +392,10 @@ var builtinProviderSpecs = map[string]BuiltinProviderSpec{
 					// suggest's sandbox, so provider or agent args written for
 					// it migrate to suggest instead of reaching codex, which
 					// rejects it. The third makes a lone on-request select
-					// suggest too. Provider-layer normalization and the launch
-					// builder strip a lone policy either way, and without a
-					// choice to infer the session would fall back to the
-					// unrestricted default. Paired with --sandbox
+					// suggest too. A provider layer drops a lone policy beside
+					// the bypass default, and the launch builder strips it
+					// either way, so without a choice to infer the session
+					// would fall back to that default. Paired with --sandbox
 					// workspace-write, either policy narrows to suggest's
 					// read-only sandbox, which fails safe. Resume completion
 					// matches a one-group alias with any approval value, so a

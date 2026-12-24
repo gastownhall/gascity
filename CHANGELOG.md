@@ -1511,6 +1511,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A provider's `args` and `args_append` keep `--provider` for an unlisted pi
+  model.** A flag that selects no option on its own, such as half of a grouped
+  choice, now stays on the launch line. For `builtin:pi`,
+  `--provider ollama-cloud` beside a model the curated list does not pair it
+  with was dropped, so pi resolved the model against its own default provider
+  (#10204). The option values still win over such a leftover: gc drops it when
+  the flags they emit already carry the same flag, or when the emitting option
+  never declares it beside them. So codex's `--ask-for-approval never` in
+  provider args is not launched beside the bypass flag, which codex rejects,
+  and `permission_mode` decides the approvals, as before.
 - **The supervisor retries a parked city as soon as its bd binary changes.**
   A city whose init failed waited out its backoff even after the operator
   replaced bd, and a structural failure (a bd schema gate) parked it for an

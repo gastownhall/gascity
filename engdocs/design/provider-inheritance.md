@@ -276,14 +276,26 @@ normalizes to `suggest`, because both groups belong to `permission_mode`.
 Otherwise the agent args are kept as written: a flag that selects nothing on
 its own, such as a lone `--ask-for-approval never` or
 `--sandbox workspace-write` (one group of codex's grouped `auto-edit`
-choice), would be dropped and leave its option at the default. Two paths
-still drop such a flag and fall back to the default (ga-kg2mqb):
-provider-layer normalization, and `BuildProviderLaunchCommand`
-(`gc session new`, API-created sessions, runtime command rebuilds), which
-strips every schema-managed group from the command, kept agent args
-included, before it appends the effective option values. For a single layer,
-explicit `args` / `args_append` choices override that same layer's
-`option_defaults`. Across inheritance, child `option_defaults` still beat
+choice), would be dropped and leave its option at the default.
+
+A provider layer's `args` / `args_append` also keep a group that selects
+nothing, so that half of a grouped choice, such as pi's
+`--provider ollama-cloud` beside an unlisted model, reaches the command. The
+effective option values win over such a leftover: `ResolveProvider` drops it
+when the flags they emit already carry the same flag, or when the emitting
+option never declares it beside any of those flags. Codex's
+`--ask-for-approval never` is therefore dropped beside the bypass flag and
+beside `suggest`'s flags, while pi's `--provider` stays beside a `--model`
+default. Agent args are not filtered this way.
+
+One path still drops every such flag and falls back to the option values
+(ga-kg2mqb): `BuildProviderLaunchCommand` (`gc session new`, API-created
+sessions, runtime command rebuilds), which strips every schema-managed group
+from the command, kept args included, before it appends the effective option
+values.
+
+For a single layer, explicit `args` / `args_append` choices override that
+same layer's `option_defaults`. Across inheritance, child `option_defaults` still beat
 parent defaults inferred from parent args. Effective precedence is:
 
 ```
