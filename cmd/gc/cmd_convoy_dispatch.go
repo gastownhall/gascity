@@ -2721,38 +2721,26 @@ func cmdWorkflowReopenSource(sourceBeadID string, selector sourceWorkflowStoreSe
 		// the rig planner instead of the correct next step, so an unset route
 		// orphans the bead if the re-sling fails to land.
 		//
-		// gc.run_target wins when present. Otherwise keep the route the bead
-		// already carries instead of blanking it (ga-20zd). Re-pooling a bead
-		// takes two separate commands — the caller writes the route with
-		// `gc bd update`, and calls reopen-source — and blanking made that pair
-		// order-dependent: a reopen landing after the route write silently
-		// erased it. The bead then looked correctly re-pooled (rejection
-		// metadata set, branch intact) while being invisible to pool-demand
-		// dispatch, which filters on gc.routed_to. Nothing healed it either:
-		// restoreCarriedWorkRoutes can only recover a route from
-		// gc.run_target, which plain work beads never carry, so the bead sat
-		// until a human re-slung it by hand.
+		// Keep the route the bead already carries instead of blanking it
+		// (ga-20zd). Re-pooling a bead takes two separate commands — the caller
+		// writes the route with `gc bd update`, and calls reopen-source — and
+		// blanking made that pair order-dependent: a reopen landing after the
+		// route write silently erased it. The bead then looked correctly
+		// re-pooled (rejection metadata set, branch intact) while being
+		// invisible to pool-demand dispatch, which filters on gc.routed_to.
 		//
 		// Preserving costs the caller nothing. A re-sling to a different target
 		// overwrites the route, and one to the same target still re-runs
 		// finalize via resolveConvoyRecovery, which sees the just-deleted
 		// workflow rather than short-circuiting as idempotent.
 		//
-		// A bead a graph workflow took over carries neither key: the wrap
-		// moved its route to gc.execution_routed_to and cleared both
-		// (restampWorkBeadRouting). That route is the last fallback. Without
-		// it such a bead would reopen unrouted and nothing would route it
-		// again: route recovery has no gc.run_target to read, and the
-		// detached-orphan sweep needs a session back-reference.
-		nextRoute := reopenSourceRoute(currentSource)
-		// The bead is back in the pool, so the execution route a graph
-		// workflow stamped on it goes in the same write. The detached-orphan
-		// sweep reads that route as a workflow's takeover and would never
-		// recover a route the bead loses from here on.
-		if err := write.owning.store.SetMetadataBatch(currentSource.ID, map[string]string{
-			beadmeta.RoutedToMetadataKey:          nextRoute,
-			beadmeta.ExecutionRoutedToMetadataKey: "",
-		}); err != nil {
+		// A bead a graph workflow took over carries neither gc.run_target nor
+		// gc.routed_to: the wrap moved its route to gc.execution_routed_to and
+		// cleared both (restampWorkBeadRouting). That route is the last
+		// fallback. Without it such a bead would reopen unrouted and nothing
+		// would route it again: route recovery has no gc.run_target to read,
+		// and the detached-orphan sweep needs a session back-reference.
+		if err := write.owning.store.SetMetadataBatch(currentSource.ID, reopenSourceRouting(currentSource)); err != nil {
 			return err
 		}
 		if err := clearSessionAffinityMetadataOnBead(write.owning.store, currentSource.ID); err != nil {
@@ -2781,16 +2769,35 @@ func cmdWorkflowReopenSource(sourceBeadID string, selector sourceWorkflowStoreSe
 	return resultCode
 }
 
-// reopenSourceRoute is the pool route reopen-source pre-routes b to: its
-// gc.run_target, else the gc.routed_to it already carries, else the
-// gc.execution_routed_to a graph workflow's wrap moved its route to.
-func reopenSourceRoute(b beads.Bead) string {
-	for _, key := range []string{beadmeta.RunTargetMetadataKey, beadmeta.RoutedToMetadataKey, beadmeta.ExecutionRoutedToMetadataKey} {
-		if route := strings.TrimSpace(b.Metadata[key]); route != "" {
-			return route
+// reopenSourceRouting is the metadata write that hands b back to its pool. A
+// gc.kind bead is routed to its gc.run_target, else its gc.routed_to. A plain
+// (kind-less) bead takes gc.routed_to first: its gc.run_target can be the stamp
+// an earlier release left, so a differing one is blanked rather than left for
+// route recovery to restore. Either falls back to the gc.execution_routed_to a
+// graph workflow's wrap moved the route to. That execution route is cleared in
+// the same write: the bead is back in the pool, and the detached-orphan sweep
+// reads the key as a workflow's takeover and would never recover a route the
+// bead loses from here on.
+func reopenSourceRouting(b beads.Bead) map[string]string {
+	plain := strings.TrimSpace(b.Metadata[beadmeta.KindMetadataKey]) == ""
+	keys := []string{beadmeta.RunTargetMetadataKey, beadmeta.RoutedToMetadataKey, beadmeta.ExecutionRoutedToMetadataKey}
+	if plain {
+		keys[0], keys[1] = keys[1], keys[0]
+	}
+	route := ""
+	for _, key := range keys {
+		if route = strings.TrimSpace(b.Metadata[key]); route != "" {
+			break
 		}
 	}
-	return ""
+	writes := map[string]string{
+		beadmeta.RoutedToMetadataKey:          route,
+		beadmeta.ExecutionRoutedToMetadataKey: "",
+	}
+	if plain && strings.TrimSpace(b.Metadata[beadmeta.RunTargetMetadataKey]) != route {
+		writes[beadmeta.RunTargetMetadataKey] = ""
+	}
+	return writes
 }
 
 // reopenTrackingConvoysForReopenedSource is the mirror image of

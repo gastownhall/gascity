@@ -1021,6 +1021,7 @@ func finalizeInStore(opts SlingOpts, deps SlingDeps, beadStore beads.MoleculeTar
 	}
 	telemetry.RecordSling(context.Background(), a.QualifiedName(), TargetType(&a), method, nil)
 	clearGraphTakeoverRoute(deps, bead, &result)
+	clearStaleRunTarget(deps.Cfg, beadStore, bead, agentutil.RoutedToIdentity(&a), &result)
 
 	// Merge strategy metadata. With no --merge flag this falls back to the
 	// rig's configured default, so a bare sling on a rig that delivers through
@@ -1266,6 +1267,44 @@ func clearGraphTakeoverRoute(deps SlingDeps, b beads.Bead, result *SlingResult) 
 		result.MetadataErrors = append(result.MetadataErrors,
 			fmt.Sprintf("clearing %s on %s: %v", beadmeta.ExecutionRoutedToMetadataKey, b.ID, err))
 	}
+}
+
+// clearStaleRunTarget drops the gc.run_target b carried before a plain sling
+// routed it to target, when it names another destination. A release stamps that
+// key on an unrouted bead with the seat that let go of it, and route recovery
+// copies it back into gc.routed_to, so left in place it would outlive the route
+// the sling chose. A bead with a gc.kind keeps it: there it is a dispatch or
+// workflow-topology target. The clear goes to store, the one that holds b.
+// Advisory like the merge-strategy stamp: the bead is already routed.
+func clearStaleRunTarget(cfg *config.City, store beads.MoleculeTarget, b beads.Bead, target string, result *SlingResult) {
+	before := b.Metadata[beadmeta.RunTargetMetadataKey]
+	stale := strings.TrimSpace(before)
+	if store.Absent() || b.ID == "" || stale == "" ||
+		strings.TrimSpace(b.Metadata[beadmeta.KindMetadataKey]) != "" ||
+		stale == agentutil.NormalizePoolRouteTarget(cfg, target) {
+		return
+	}
+	if err := clearRunTargetIfUnchanged(store, b.ID, before); err != nil {
+		result.MetadataErrors = append(result.MetadataErrors,
+			fmt.Sprintf("clearing %s on %s: %v", beadmeta.RunTargetMetadataKey, b.ID, err))
+	}
+}
+
+// clearRunTargetIfUnchanged blanks gc.run_target on id while it still reads
+// before, so a value the sling_query wrote while routing stays. It uses the
+// store's compare-and-set, or a read and a plain write where there is none.
+func clearRunTargetIfUnchanged(store beads.MoleculeTarget, id, before string) error {
+	if writer, ok := beads.MetadataCASWriterFor(store); ok {
+		_, err := writer.CompareAndSetMetadataKey(id, beadmeta.RunTargetMetadataKey, before, "")
+		if !errors.Is(err, beads.ErrConditionalWriteUnsupported) {
+			return err
+		}
+	}
+	current, err := store.Get(id)
+	if err != nil || current.Metadata[beadmeta.RunTargetMetadataKey] != before {
+		return err
+	}
+	return store.SetMetadata(id, beadmeta.RunTargetMetadataKey, "")
 }
 
 // doStartGraphWorkflow performs post-instantiation graph workflow setup.
@@ -2500,6 +2539,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 
 		telemetry.RecordSling(context.Background(), a.QualifiedName(), TargetType(&a), batchMethod, nil)
 		clearGraphTakeoverRoute(deps, child, &batchResult)
+		clearStaleRunTarget(deps.Cfg, beads.WorkMolecule(deps.Store), child, a.QualifiedName(), &batchResult)
 		childResult.Routed = true
 		batchResult.Children = append(batchResult.Children, childResult)
 		routed++
