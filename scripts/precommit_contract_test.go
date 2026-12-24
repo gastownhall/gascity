@@ -69,6 +69,21 @@ func TestPreCommitFormatterRefusesUnpinnedLinter(t *testing.T) {
 	}
 }
 
+// Neither version readable must not count as a match.
+func TestPreCommitFormatterRefusesWithoutMakefilePin(t *testing.T) {
+	out, source, _, err := runFormatterAgainstPin(t, "", "something else entirely")
+	if err == nil || !strings.Contains(out, "no GOLANGCI_LINT_VERSION in the Makefile") {
+		t.Fatalf("formatter error = %v, want a missing-pin refusal:\n%s", err, out)
+	}
+	content, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatalf("read source: %v", err)
+	}
+	if string(content) != "package main" {
+		t.Fatalf("source rewritten without a pin: %q", content)
+	}
+}
+
 func TestPreCommitFormatterAcceptsVPrefixedPinnedVersion(t *testing.T) {
 	out, source, _, err := runFormatterAgainstPin(t, "9.9.9", "golangci-lint has version v9.9.9 built with go")
 	if err != nil {

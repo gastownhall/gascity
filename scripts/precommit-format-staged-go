@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# An installed golangci-lint can be older or newer than the Makefile's pin and
+# format differently from CI, so refuse to rewrite files with any other one.
+pin=$(sed -n 's/^GOLANGCI_LINT_VERSION[[:space:]]*:=[[:space:]]*\([^[:space:]]*\)[[:space:]]*$/\1/p' "$(dirname "${BASH_SOURCE[0]}")/../Makefile")
+if [ -z "$pin" ]; then
+  echo "pre-commit: no GOLANGCI_LINT_VERSION in the Makefile" >&2
+  exit 1
+fi
+found=$(command -v golangci-lint || true)
+version=$(golangci-lint version 2>/dev/null | sed -n 's/^golangci-lint has version v\{0,1\}\([^[:space:]]*\).*/\1/p' || true)
+if [ "$version" != "$pin" ]; then
+  echo "pre-commit: ${found:-golangci-lint (not on PATH)} is version ${version:-unknown}, but the Makefile pins $pin" >&2
+  echo "pre-commit: run 'go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v$pin' and put it first on PATH" >&2
+  exit 1
+fi
+
 status=0
 
 while IFS= read -r file; do
