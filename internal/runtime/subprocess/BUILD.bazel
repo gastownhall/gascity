@@ -44,6 +44,7 @@ go_test(
         "socketdir_unix_test.go",
         "start_ctx_unix_test.go",
         "stop_not_confirmed_dead_test.go",
+        "stop_start_identity_unix_test.go",
         "subprocess_private_unix_test.go",
         "subprocess_test.go",
         "subprocess_windows_test.go",
