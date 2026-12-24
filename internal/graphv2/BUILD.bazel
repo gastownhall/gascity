@@ -2,7 +2,10 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "graphv2",
-    srcs = ["invocation.go"],
+    srcs = [
+        "exclude_claimants.go",
+        "invocation.go",
+    ],
     importpath = "github.com/gastownhall/gascity/internal/graphv2",
     visibility = ["//:__subpackages__"],
     deps = [
@@ -17,12 +20,14 @@ go_library(
 go_test(
     name = "graphv2_test",
     srcs = [
+        "exclude_claimants_test.go",
         "invocation_cleanup_test.go",
         "invocation_test.go",
         "testenv_import_test.go",
     ],
     embed = [":graphv2"],
     deps = [
+        "//internal/beadmeta",
         "//internal/beads",
         "//internal/beads/beadstest",
         "//internal/convoy",

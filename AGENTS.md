@@ -115,8 +115,8 @@ but graph orchestration is why Gas City exists.)
 
 The code-layering view — how sessions, the bead store, the event bus,
 config, prompt templates, and the dispatch/health machinery implement the
-six primitives, plus the progressive capability levels — is
-`engdocs/architecture/nine-concepts.md`.
+six primitives, plus the progressive capability levels and the
+claimant-exclusion contract — is `engdocs/architecture/nine-concepts.md`.
 
 ### Layering invariants
 

@@ -191,3 +191,80 @@ func TestPoolDemandCountStillCountsExcludedBeads(t *testing.T) {
 		t.Fatalf("EffectivePoolDemandQuery() = %q, want 1: exclusion is a per-claimant filter, not a demand filter", out)
 	}
 }
+
+// excludeQueryRawRow renders a routed work-query row whose stored
+// gc.exclude_claimants is the raw JSON value exclude, under key, or a row
+// without the key when exclude is empty.
+func excludeQueryRawRow(id, key, exclude string) string {
+	md := `"gc.routed_to":"` + excludeQueryPool + `"`
+	if exclude != "" {
+		md += `,"` + key + `":` + exclude
+	}
+	return `{"id":"` + id + `","status":"open","assignee":"","metadata":{` + md + `}}`
+}
+
+// excludeQueryEscapedKey spells gc.exclude_claimants with a JSON escape; jq
+// decodes it to the same key.
+var excludeQueryEscapedKey = strings.Replace(beadmeta.ExcludeClaimantsMetadataKey, ".", "\\"+"u002e", 1)
+
+// A gc.exclude_claimants that is neither a JSON string nor null names no
+// claimant as text, so it reads as beadmeta.ExcludeEveryClaimant, as the store
+// read edges render it: the claim filter drops such a row for every identity,
+// as it drops a string holding that member. A null names no one, and a missing
+// key and named members behave as before.
+func TestExcludeClaimantsJQClauseDropsRowsNoClaimantCanTake(t *testing.T) {
+	requireJQ(t)
+	key := beadmeta.ExcludeClaimantsMetadataKey
+	for _, tc := range []struct {
+		name    string
+		key     string
+		exclude string
+		want    []string
+	}{
+		{name: "number", key: key, exclude: `42`, want: []string{"fresh-2"}},
+		{name: "array", key: key, exclude: `["` + excludeQueryOther + `"]`, want: []string{"fresh-2"}},
+		{name: "array names reviewer", key: key, exclude: `["` + excludeQueryReviewer + `"]`, want: []string{"fresh-2"}},
+		{name: "boolean", key: key, exclude: `false`, want: []string{"fresh-2"}},
+		{name: "object", key: key, exclude: `{}`, want: []string{"fresh-2"}},
+		{name: "escaped key array", key: excludeQueryEscapedKey, exclude: `["` + excludeQueryReviewer + `"]`, want: []string{"fresh-2"}},
+		{name: "every claimant", key: key, exclude: `"` + beadmeta.ExcludeEveryClaimant + `"`, want: []string{"fresh-2"}},
+		{name: "every claimant among names", key: key, exclude: `"` + excludeQueryReviewer + ` , ` + beadmeta.ExcludeEveryClaimant + `"`, want: []string{"fresh-2"}},
+		{name: "null names no one", key: key, exclude: `null`, want: []string{"head-1", "fresh-2"}},
+		{name: "missing key", key: key, exclude: "", want: []string{"head-1", "fresh-2"}},
+		{name: "string excludes claimant", key: key, exclude: `"` + excludeQueryOther + `"`, want: []string{"fresh-2"}},
+		{name: "string names another", key: key, exclude: `"` + excludeQueryReviewer + `"`, want: []string{"head-1", "fresh-2"}},
+		{name: "star inside a name", key: key, exclude: `"` + excludeQueryReviewer + `*"`, want: []string{"head-1", "fresh-2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := `[` + excludeQueryRawRow("head-1", tc.key, tc.exclude) + `,` + excludeQueryRawRow("fresh-2", key, "") + `]`
+			out := runEffectiveWorkQuery(t, excludeQueryAgent(), map[string]string{
+				"GC_SESSION_ORIGIN": "ephemeral",
+				"GC_ALIAS":          excludeQueryOther,
+			}, excludeQueryFakeBD(rows, rows))
+			ids := workQueryOutputIDOrder(t, strings.TrimSpace(out))
+			if strings.Join(ids, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("EffectiveWorkQuery() ids = %v, want %v (head-1 %s = %s)",
+					ids, tc.want, tc.key, tc.exclude)
+			}
+		})
+	}
+}
+
+// The pool-demand count agrees with the claim filter about a bead no claimant
+// can take: it is not demand, since no seat could be served it. A bead
+// excluding named identities, and one whose stored value is null, still are.
+func TestPoolDemandCountSkipsBeadsNoClaimantCanTake(t *testing.T) {
+	requireJQ(t)
+	key := beadmeta.ExcludeClaimantsMetadataKey
+	rows := `[` +
+		excludeQueryRawRow("array-1", key, `["`+excludeQueryReviewer+`"]`) + `,` +
+		excludeQueryRawRow("every-2", key, `"`+beadmeta.ExcludeEveryClaimant+`"`) + `,` +
+		excludeQueryRawRow("named-3", key, `"`+excludeQueryReviewer+`"`) + `,` +
+		excludeQueryRawRow("null-4", key, `null`) + `,` +
+		excludeQueryRawRow("plain-5", key, "") + `]`
+	a := excludeQueryAgent()
+	out := runShellWithFakeBd(t, a.EffectivePoolDemandQuery(), nil, excludeQueryFakeBD(rows, rows))
+	if strings.TrimSpace(out) != "3" {
+		t.Fatalf("EffectivePoolDemandQuery() = %q, want 3: named-3, null-4 and plain-5 are demand, array-1 and every-2 no seat can claim", out)
+	}
+}
