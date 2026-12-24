@@ -306,10 +306,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	}
 
 	// Create control socket for cross-process discovery.
-	sc := &sessionConn{cmd: cmd, done: make(chan struct{}), reaped: make(chan struct{}), token: cfg.Env["GC_INSTANCE_TOKEN"], pgid: pgid}
-	if f, ok := runtime.InputFenceFromEnv(cfg.Env); ok {
-		sc.fence = f.Digest()
-	}
+	sc := newSessionConn(cmd, pgid, cfg.Env)
 	lis, err := p.startControlSocket(name, sc, socketDir, euid)
 	if err != nil {
 		// Socket creation failed — reap the owned tree and bail.
@@ -334,6 +331,16 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	}
 
 	return p.commitStart(ctx, name, sc, socketDir, euid, abortBound)
+}
+
+// newSessionConn returns the tracking record of a just-spawned cmd, carrying the
+// instance token and input-fence digest that env names.
+func newSessionConn(cmd *exec.Cmd, pgid int, env map[string]string) *sessionConn {
+	sc := &sessionConn{cmd: cmd, done: make(chan struct{}), reaped: make(chan struct{}), token: env["GC_INSTANCE_TOKEN"], pgid: pgid}
+	if f, ok := runtime.InputFenceFromEnv(env); ok {
+		sc.fence = f.Digest()
+	}
+	return sc
 }
 
 // commitStart records sc as name's session under the map guard and starts its
