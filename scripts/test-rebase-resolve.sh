@@ -395,6 +395,176 @@ test_git_delete_modify_refused() {
 }
 
 # ---------------------------------------------------------------------------
+# Go declaration ownership (ga-5g6gne8w, issue #10194). Adapted from the
+# city's 797b364201 fixtures; the resolver under test is this repo's copy.
+# ---------------------------------------------------------------------------
+
+ownership_upstream() {
+    printf '%s\n' \
+        $'\tt.Run("PingJSON", func(t *testing.T) {' \
+        $'\t\tassertBdPingOK(t, dir)' \
+        $'\t})' \
+        '}' '' \
+        'func assertBdPingOK(t *testing.T, dir string, args ...string) {' \
+        $'\tt.Helper()' $'\t_ = args'
+}
+
+ownership_feature() {
+    printf '%s\n' \
+        $'\tt.Run("ReadyNativeTypeExclusion", func(t *testing.T) {' \
+        $'\t\t_ = dir' $'\t})'
+}
+
+ownership_header() {
+    printf '%s\n' 'package acceptance' '' 'import "testing"' '' \
+        'func TestBdBasicCRUD(t *testing.T) {' $'\tdir := t.TempDir()'
+}
+
+# write_ownership_conflict <file> <header> <ours> <theirs> <footer>
+# Markers are materialized from placeholders, never tracked at column one.
+write_ownership_conflict() {
+    {
+        printf '%s\n' "$2" '@OURS HEAD'
+        [[ -z "$3" ]] || printf '%s\n' "$3"
+        printf '%s\n' '@SEP'
+        [[ -z "$4" ]] || printf '%s\n' "$4"
+        printf '%s\n' '@THEIRS branch' "$5"
+    } > "$1"
+    materialize_markers "$1"
+}
+
+test_resolve_go_decl_ownership_refused() {
+    local d f before rc orient ours theirs owner
+    d="$(mktemp -d "${TMPDIR:-/tmp}/gc-go-ownership.XXXXXX")"
+    f="$d/ownership_test.go"
+    { ownership_header; ownership_upstream; ownership_feature; echo '}'; } > "$d/old-union.go"
+    owner="$(awk '/^func / { owner=$2 } /t.Run\("ReadyNativeTypeExclusion"/ { print owner }' "$d/old-union.go")"
+    if gofmt -e "$d/old-union.go" >/dev/null 2>&1 && [[ "$owner" == 'assertBdPingOK(t' ]]; then
+        record_pass "resolve/go-ownership/old-union-parses-with-wrong-owner (helper is called by PingJSON)"
+    else
+        record_fail "resolve/go-ownership/old-union-fixture" "expected valid Go with ReadyNativeTypeExclusion owned by assertBdPingOK, got owner=$owner"
+    fi
+    for orient in upstream-first feature-first; do
+        if [[ "$orient" == upstream-first ]]; then
+            ours="$(ownership_upstream)"; theirs="$(ownership_feature)"
+        else
+            ours="$(ownership_feature)"; theirs="$(ownership_upstream)"
+        fi
+        write_ownership_conflict "$f" "$(ownership_header)" "$ours" "$theirs" '}'
+        cp -f "$f" "$d/before"
+        resolve_conflict_markers_in_file "$f" 1 >/dev/null 2>&1; rc=$?
+        if [[ $rc -eq 1 ]] && cmp -s "$f" "$d/before"; then
+            record_pass "resolve/go-ownership/$orient (rc1, original unchanged)"
+        else
+            record_fail "resolve/go-ownership/$orient" "expected rc1 and original conflict unchanged, got rc=$rc: $(tr '\n' '|' < "$f")"
+        fi
+    done
+    rm -rf "$d"
+}
+
+test_resolve_go_unmatched_decl_sides_refused() {
+    local d shape orient header side peer footer ours theirs rc
+    d="$(mktemp -d "${TMPDIR:-/tmp}/gc-go-unmatched.XXXXXX")"
+    peer=$'\t// an independent addition'
+    for shape in close-brace close-paren open-func open-type open-var open-const open-import; do
+        header='package widget'
+        footer='}'
+        case "$shape" in
+            close-brace) header=$'package widget\nfunc Existing() {'; side=$'\tprintln("existing")\n}'; footer='' ;;
+            close-paren) header=$'package widget\nvar ('; side=$'\tExisting = 1\n)'; footer='' ;;
+            open-func) side=$'func Added() {\n\tprintln("added")' ;;
+            open-type) side=$'type Added struct {\n\tValue int' ;;
+            open-var) side=$'var (\n\tAdded = 1'; footer=')' ;;
+            open-const) side=$'const (\n\tAdded = 1'; footer=')' ;;
+            open-import) side=$'import (\n\t"fmt"'; footer=$')\nvar _ = fmt.Sprint' ;;
+        esac
+        for orient in ours theirs; do
+            if [[ "$orient" == ours ]]; then ours="$side"; theirs="$peer"; else ours="$peer"; theirs="$side"; fi
+            # Every old union must parse: syntax errors cannot stand in for
+            # the declaration-boundary refusal this row is intended to prove.
+            printf '%s\n' "$header" "$ours" "$theirs" "$footer" > "$d/union.go"
+            if ! gofmt -e "$d/union.go" >/dev/null 2>&1; then
+                record_fail "resolve/go-unmatched/$shape/$orient/fixture" "old union does not parse"
+                continue
+            fi
+            write_ownership_conflict "$d/conflict_test.go" "$header" "$ours" "$theirs" "$footer"
+            cp -f "$d/conflict_test.go" "$d/before"
+            resolve_conflict_markers_in_file "$d/conflict_test.go" 1 >/dev/null 2>&1; rc=$?
+            if [[ $rc -eq 1 ]] && cmp -s "$d/conflict_test.go" "$d/before"; then
+                record_pass "resolve/go-unmatched/$shape/$orient (rc1, original unchanged)"
+            else
+                record_fail "resolve/go-unmatched/$shape/$orient" "expected rc1 untouched, got rc=$rc"
+            fi
+        done
+    done
+    rm -rf "$d"
+}
+
+test_resolve_go_safe_decl_additions_kept() {
+    local d shape header ours theirs footer rc
+    d="$(mktemp -d "${TMPDIR:-/tmp}/gc-go-safe-ownership.XXXXXX")"
+    for shape in whole-functions body-additions identical one-empty; do
+        header=$'package widget\nimport "testing"'
+        footer=''
+        case "$shape" in
+            whole-functions)
+                ours=$'func TestUpstream(t *testing.T) {\n\tt.Log("upstream")\n}'
+                theirs=$'func TestFeature(t *testing.T) {\n\tt.Log("feature")\n}' ;;
+            body-additions)
+                header=$'package widget\nimport "testing"\nfunc TestShared(t *testing.T) {'
+                ours=$'\tt.Log("upstream")'; theirs=$'\tt.Log("feature")'; footer='}' ;;
+            identical)
+                ours=$'func TestIdentical(t *testing.T) {\n\tt.Log("same")\n}'
+                theirs="$ours" ;;
+            one-empty)
+                ours=''; theirs=$'func TestFeature(t *testing.T) {\n\tt.Log("feature")\n}' ;;
+        esac
+        write_ownership_conflict "$d/safe_test.go" "$header" "$ours" "$theirs" "$footer"
+        printf '%s\n' "$header" "$ours" > "$d/expected.go"
+        if [[ "$shape" != identical ]]; then printf '%s\n' "$theirs" >> "$d/expected.go"; fi
+        printf '%s\n' "$footer" >> "$d/expected.go"
+        resolve_conflict_markers_in_file "$d/safe_test.go" 1 >/dev/null 2>&1; rc=$?
+        if [[ $rc -eq 0 ]] && gofmt "$d/safe_test.go" > "$d/actual" \
+           && gofmt "$d/expected.go" > "$d/expected" && cmp -s "$d/actual" "$d/expected"; then
+            record_pass "resolve/go-ownership-safe/$shape (exact expected declarations and bodies)"
+        else
+            record_fail "resolve/go-ownership-safe/$shape" "expected rc0 and exact intended union, got rc=$rc"
+        fi
+    done
+    rm -rf "$d"
+}
+
+test_git_go_decl_ownership_rebase_routes() {
+    local d base feature upstream path before_index before_head rc
+    path='test/acceptance/beads_cli_contract_test.go'
+    base="$(ownership_header)"$'\n\t_ = dir\n}\n'
+    feature="$(ownership_header)"$'\n\t_ = dir\n'"$(ownership_feature)"$'\n}\n'
+    upstream="$(ownership_header)"$'\n\t_ = dir\n'"$(ownership_upstream)"$'\n}\n'
+    d="$(make_conflict_repo "$path" "$base" "$feature" "$upstream")"
+    if ! in_conflict "$d"; then
+        record_fail "git/go-ownership-rebase-routes" "fixture produced no real rebase conflict"
+        rm -rf "$d"; return
+    fi
+    cp -f "$d/$path" "$d/original-conflict"
+    before_index="$(git -C "$d" ls-files --unmerged)"
+    before_head="$(git -C "$d" rev-parse feature)"
+    ( cd "$d" && attempt_trivial_conflict_resolution ) >/dev/null 2>&1; rc=$?
+    if [[ $rc -eq 1 ]] && cmp -s "$d/$path" "$d/original-conflict" \
+       && [[ "$(git -C "$d" ls-files --unmerged)" == "$before_index" ]] && has_markers "$d"; then
+        record_pass "git/go-ownership-rebase-routes (rc1, original file and unmerged index unchanged)"
+    else
+        record_fail "git/go-ownership-rebase-routes" "expected rc1 with original conflict and index intact, got rc=$rc"
+    fi
+    if git -C "$d" rebase --abort >/dev/null 2>&1 \
+       && [[ "$(git -C "$d" rev-parse HEAD)" == "$before_head" ]]; then
+        record_pass "git/go-ownership-rebase-abort-restores-feature"
+    else
+        record_fail "git/go-ownership-rebase-abort-restores-feature" "could not restore original feature head"
+    fi
+    rm -rf "$d"
+}
+
+# ---------------------------------------------------------------------------
 # Static guards on THIS pack's copy of the lib (new file, new assertions).
 # ---------------------------------------------------------------------------
 
@@ -1429,6 +1599,10 @@ run_all() {
     test_git_identical_take_one
     test_git_real_conflict_refused
     test_git_delete_modify_refused
+    test_resolve_go_decl_ownership_refused
+    test_resolve_go_unmatched_decl_sides_refused
+    test_resolve_go_safe_decl_additions_kept
+    test_git_go_decl_ownership_rebase_routes
     test_push_never_bare_force
     test_bounded_rebase_uses_force_with_lease
     test_bounded_rebase_protected_branch_refused
