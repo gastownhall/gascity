@@ -4,8 +4,8 @@
 // A [Fact] accounts for one unit of resource use - either model tokens for
 // a single invocation or compute wall-seconds for one awake interval — and is
 // keyed by the session that used it, with the run a model invocation served
-// recorded beside that key, for local cost insight (see the gc costs reader). A [Sink] may instead forward facts to an
-// external aggregator.
+// recorded beside that key, for local cost insight (see the gc costs reader).
+// A [Sink] may instead forward facts to an external aggregator.
 //
 // This package is deliberately dependency-free (standard library only) and holds
 // no identity or pricing logic: cost is computed by the emitter and stored on

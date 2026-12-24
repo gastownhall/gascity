@@ -869,7 +869,7 @@ func TestEmitDueComputeFactsAlsoSweepsModelUsage(t *testing.T) {
 		}
 		seen[fmt.Sprintf("%d/%d", f.InputTokens, f.OutputTokens)] = true
 		if f.StepID != "" {
-			t.Fatalf("model fact StepID = %q, want empty (run-level attribution)", f.StepID)
+			t.Fatalf("model fact StepID = %q, want empty (the session has no acting bead)", f.StepID)
 		}
 		if f.Provider != "codex" {
 			t.Fatalf("model fact Provider = %q, want codex (wrapped name resolved via builtin_ancestor)", f.Provider)

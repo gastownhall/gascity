@@ -211,9 +211,9 @@ func liveModelSweepCandidate(info session.Info) bool {
 // sweeps model usage from awake sessions. It reuses the reconcile tick's already-loaded
 // Info snapshot for the cheap candidate filters (computeFactGetCandidate,
 // liveModelSweepCandidate), then fetches the raw bead ONLY for the few sessions that
-// pass one: the usage lane genuinely needs the whole bead (ResolveRunID walks the
-// run-chain keys, and neither slept_at nor the transcript cursor is projected onto
-// session.Info), so this is the usage lane's OWN edge read rather than a snapshot
+// pass one: the usage lane genuinely needs the whole bead (neither slept_at nor
+// the transcript cursor is projected onto session.Info), so this is the usage
+// lane's OWN edge read rather than a snapshot
 // raw-half read. A steady fleet of parked sessions whose intervals are already
 // accounted issues zero Gets. Best-effort: it never blocks or fails the reconcile
 // tick.

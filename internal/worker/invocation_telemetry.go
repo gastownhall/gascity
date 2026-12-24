@@ -664,9 +664,9 @@ func usagesSinceCursor(usages []sessionlog.TailUsage, cursor string) []sessionlo
 //
 // Overlap with the prompt-op seam is safe: both stamp usage.ModelIdempotencyKey,
 // which usage.ReadFacts collapses, so an invocation recorded by both beats folds
-// to one fact. meta is the fresh session-bead metadata (RunID resolution,
-// the session_key, work dir, and cursor all read from it), and now stamps the
-// emitted facts.
+// to one fact. meta is the fresh session-bead metadata (the acting-bead
+// pointer, the session_key, work dir, and cursor all read from it), and now is
+// the record time the emitted facts and their attribution freshness go by.
 func (f *Factory) SweepSessionModelUsage(ctx context.Context, id string, meta map[string]string, now time.Time) (emitted int, settled bool, err error) {
 	return f.sweepSessionModelUsage(ctx, id, meta, now, f.discoverSweepTranscript)
 }
