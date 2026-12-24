@@ -308,7 +308,7 @@ func parkedWorkShape(info sessionpkg.Info, work []beads.Bead, ready []bool, idx 
 // parkableItem reports whether one of a seat's work beads may be parked on:
 // open, not started by the seat, not deferred.
 func parkableItem(b beads.Bead, seat releaseSeat, now time.Time) bool {
-	return strings.TrimSpace(b.Status) == "open" && !seat.started[strings.TrimSpace(b.ID)] && !beads.IsDeferred(b, now)
+	return beads.IsOpenStatus(strings.TrimSpace(b.Status)) && !seat.started[strings.TrimSpace(b.ID)] && !beads.IsDeferred(b, now)
 }
 
 // parkCountsAsWork is the work a seat can hold: no session bead and no mail,

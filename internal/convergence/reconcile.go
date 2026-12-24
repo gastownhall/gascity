@@ -379,15 +379,15 @@ func (r *Reconciler) reconcileActive(ctx context.Context, beadID string, meta ma
 					return ActionRepairedState, fmt.Errorf("setting recovered active wisp %q: %w", activeWispID, err)
 				}
 			}
-			switch wispInfo.Status {
-			case "open", "in_progress":
+			switch {
+			case beads.IsOpenStatus(wispInfo.Status) || wispInfo.Status == "in_progress":
 				// Wisp still running — nothing to do.
 				if recoveredActiveWisp {
 					return ActionRepairedState, nil
 				}
 				return ActionNoAction, nil
 
-			case "closed":
+			case wispInfo.Status == "closed":
 				// Wisp is closed. Check if it was already processed.
 				lastProcessed := meta[FieldLastProcessedWisp]
 				if lastProcessed == activeWispID {

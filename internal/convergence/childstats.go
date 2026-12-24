@@ -3,6 +3,8 @@ package convergence
 import (
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
 )
 
 // ChildStats holds the projections derived from a bead's children, filtered
@@ -54,8 +56,8 @@ func childStats(children []BeadInfo, beadID string) ChildStats {
 		}
 		iter, iterOK := ParseIterationFromKey(child.IdempotencyKey)
 
-		switch child.Status {
-		case "closed":
+		switch {
+		case child.Status == "closed":
 			stats.ClosedCount++
 			if !child.ClosedAt.IsZero() && !child.CreatedAt.IsZero() {
 				stats.CumulativeDur += child.ClosedAt.Sub(child.CreatedAt)
@@ -65,7 +67,7 @@ func childStats(children []BeadInfo, beadID string) ChildStats {
 				stats.HighestClosedIter = iter
 				stats.HighestClosedFound = true
 			}
-		case "open", "in_progress":
+		case child.Status == "in_progress" || beads.IsOpenStatus(child.Status):
 			if iterOK && iter > stats.HighestOpenIter {
 				stats.HighestOpen = child
 				stats.HighestOpenIter = iter

@@ -17,8 +17,8 @@ import "time"
 // knows what it hands the cache: a caller inferring it from a concrete type
 // would go stale the first time a store's read path changes.
 //
-// BdStore does not declare it (bd folds blocked, deferred, review and testing
-// into "open" on decode, and bd-1.0.5 cache rows drop labels); neither do
+// BdStore does not declare it (bd folds deferred, review and testing into
+// "open" on decode, and bd-1.0.5 cache rows drop labels); neither do
 // NativeDoltStore, MemStore and FileStore, whose cached ready projections still
 // differ from their live Ready. A wrapper reports false, even over a store
 // that declares it: a CachingStore stamps its ready projection only through

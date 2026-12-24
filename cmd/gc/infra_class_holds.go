@@ -14,10 +14,11 @@ package main
 //     bd's undated deferral (status=deferred with no defer_until), or any
 //     other status bd parks a bead with (blocked, the sanctioned "I cannot
 //     proceed" mark; pinned; hooked; review; testing; a custom status). A
-//     bd-backed read folds each to "open" and keeps the raw status beside it
-//     (Bead.SourceStatus, Bead.IndefinitelyDeferred); Gas City's demand reads
-//     and gc hook honor it, so the bead is parked in its source store, while
-//     the binding stores the folded "open".
+//     bd-backed read keeps blocked as its own status and folds every other
+//     one to "open", with the raw status beside it (Bead.SourceStatus,
+//     Bead.IndefinitelyDeferred); Gas City's demand reads and gc hook honor
+//     it, so the bead is parked in its source store, while the binding
+//     stores it "open".
 //
 // Either way the bead an operator or agent parked would arrive open and ready
 // in the binding, and be dispatched. The rehearsals found both on every
@@ -109,9 +110,9 @@ func infraRawStatus(b beads.Bead) string {
 }
 
 // infraCarriedStatus is the status a class binding holds a row with whose
-// status in its source store is raw: the binding records only open,
-// in_progress and closed, and a bd-backed read folds every other status to
-// open.
+// status in its source store is raw: the copy carries only open, in_progress
+// and closed, and holds every other status open, as a bd-backed read folds
+// each but blocked, which infraCarryParkedHold folds itself.
 func infraCarriedStatus(raw string) string {
 	switch raw {
 	case "in_progress", "closed":
@@ -121,8 +122,8 @@ func infraCarriedStatus(raw string) string {
 }
 
 // infraCarryParkedHold returns b as a class binding holds it when its source
-// store parks it (infraParkedStatus): deferred to infraParkedDeferUntil, the
-// hold recorded in beadmeta.MigratedParkedHoldMetadataKey. A row its source
+// store parks it (infraParkedStatus): open, deferred to infraParkedDeferUntil,
+// the hold recorded in beadmeta.MigratedParkedHoldMetadataKey. A row its source
 // store already defers to exactly infraParkedDeferUntil, with no record, keeps
 // its own status and deferral and gets the same record of them: without it,
 // the reverse would refuse the row as a parked one whose record was lost. Any
@@ -130,6 +131,11 @@ func infraCarriedStatus(raw string) string {
 // not mutate the caller's metadata map.
 func infraCarryParkedHold(b beads.Bead) beads.Bead {
 	status := infraParkedStatus(b)
+	if status != "" {
+		// A bd-backed read keeps bd's blocked as its own status; the binding
+		// holds it open, as every parked status.
+		b.Status = infraCarriedStatus(status)
+	}
 	if _, recorded := b.Metadata[beadmeta.MigratedParkedHoldMetadataKey]; status == "" && !recorded && b.DeferUntil != nil && b.DeferUntil.Equal(infraParkedDeferUntil) {
 		status = infraRawStatus(b)
 	}

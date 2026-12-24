@@ -391,3 +391,37 @@ func TestReadAnswersEveryStatusFromTheLiveHandle(t *testing.T) {
 		}
 	}
 }
+
+// TestReadStatusOpenIsTheOpenSet pins the `--status open` inventory leg
+// (ga-q7x1ma): it answers Gas City's open, the open set (open ∪ blocked),
+// because a root whose store row is blocked must stay visible to the
+// workflows pack's exhaustive root inventory — before blocked carried
+// through the read model it read "open" here, and dropping it would let the
+// root be slung a duplicate child workflow.
+func TestReadStatusOpenIsTheOpenSet(t *testing.T) {
+	backing := beads.NewMemStore()
+	open := mustCreate(t, backing, beads.Bead{Title: "open work", Type: "task"})
+	blocked := mustCreate(t, backing, beads.Bead{Title: "blocked work", Type: "task"})
+	if err := backing.Update(blocked.ID, beads.UpdateOpts{Status: &[]string{StatusBlocked}[0]}); err != nil {
+		t.Fatalf("set blocked: %v", err)
+	}
+	closed := mustCreate(t, backing, beads.Bead{Title: "closed work", Type: "task"})
+	if err := backing.Close(closed.ID); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	rows, err := Read([]Leg{testLeg("city", backing)}, Query{Status: StatusOpen})
+	if err != nil {
+		t.Fatalf("Read --status=open: %v", err)
+	}
+	got := map[string]bool{}
+	for _, row := range rows {
+		got[row.ID] = true
+	}
+	if !got[open.ID] || !got[blocked.ID] {
+		t.Fatalf("Read --status=open = %v, want the open set [%s %s]: a blocked root must stay in the open inventory", got, open.ID, blocked.ID)
+	}
+	if got[closed.ID] {
+		t.Fatalf("Read --status=open = %v, must not include the closed root %s", got, closed.ID)
+	}
+}

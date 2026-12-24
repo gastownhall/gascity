@@ -3,6 +3,7 @@ package beads
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 )
 
@@ -62,8 +63,8 @@ func TestCachingStorePartialPrimeRefusesUnknownDependencyStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create(blocker): %v", err)
 	}
-	blockedStatus := "blocked"
-	if err := backing.Update(blocker.ID, UpdateOpts{Status: &blockedStatus}); err != nil {
+	reviewStatus := "review"
+	if err := backing.Update(blocker.ID, UpdateOpts{Status: &reviewStatus}); err != nil {
 		t.Fatalf("Update(blocker): %v", err)
 	}
 	candidate, err := backing.Create(Bead{Title: "candidate"})
@@ -93,6 +94,97 @@ func TestCachingStorePartialPrimeRefusesUnknownDependencyStatus(t *testing.T) {
 		if bead.ID == candidate.ID {
 			t.Fatalf("Cached.Ready included %s despite live blocking dependency; ready=%v", candidate.ID, ready)
 		}
+	}
+}
+
+// TestCachingStorePartialPrimeKnowsBlockedDependency pins that the partial
+// prime holds blocked beads: a dependent of a blocked bead is decided from the
+// cache, and the blocked dependency keeps it out of the ready set.
+func TestCachingStorePartialPrimeKnowsBlockedDependency(t *testing.T) {
+	t.Parallel()
+
+	backing := NewMemStore()
+	blocker, err := backing.Create(Bead{Title: "blocker"})
+	if err != nil {
+		t.Fatalf("Create(blocker): %v", err)
+	}
+	blockedStatus := "blocked"
+	if err := backing.Update(blocker.ID, UpdateOpts{Status: &blockedStatus}); err != nil {
+		t.Fatalf("Update(blocker): %v", err)
+	}
+	candidate, err := backing.Create(Bead{Title: "candidate"})
+	if err != nil {
+		t.Fatalf("Create(candidate): %v", err)
+	}
+	if err := backing.DepAdd(candidate.ID, blocker.ID, "blocks"); err != nil {
+		t.Fatalf("DepAdd: %v", err)
+	}
+
+	cache := NewCachingStoreForTest(backing, nil)
+	if err := cache.PrimeActive(); err != nil {
+		t.Fatalf("PrimeActive: %v", err)
+	}
+	ready, ok := cache.CachedReady()
+	if !ok {
+		t.Fatal("CachedReady refused; a blocked dependency is inside the partial snapshot")
+	}
+	for _, bead := range ready {
+		if bead.ID == candidate.ID || bead.ID == blocker.ID {
+			t.Fatalf("CachedReady included %s; want neither the blocked bead nor its dependent; ready=%v", bead.ID, ready)
+		}
+	}
+}
+
+// TestCachingStorePrimeActiveKeepsTheLaterLegsRow pins how PrimeActive merges
+// a bead two status legs list: it installs the later leg's row, the newer
+// read. A backing write between the legs (an external claim, or an agent
+// blocking the bead) reaches no cache fence, so a merge that kept the earlier
+// row would install stale open work and mark it fresh.
+func TestCachingStorePrimeActiveKeepsTheLaterLegsRow(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		status   string
+		assignee string
+	}{
+		{name: "claimed between the legs", status: "in_progress", assignee: "worker-1"},
+		{name: "blocked between the legs", status: "blocked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			backing := &hookedListStore{MemStore: NewMemStore()}
+			created, err := backing.Create(Bead{Title: "moves between the legs", Type: "task"})
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			// The first leg, open, has read the bead open; the backing moves it
+			// before the next leg reads, with no event to the cache.
+			var moved atomic.Bool
+			backing.onList = func() {
+				if !moved.CompareAndSwap(false, true) {
+					return
+				}
+				opts := UpdateOpts{Status: &tc.status}
+				if tc.assignee != "" {
+					opts.Assignee = &tc.assignee
+				}
+				if err := backing.Update(created.ID, opts); err != nil {
+					t.Errorf("backing Update: %v", err)
+				}
+			}
+
+			cache := NewCachingStoreForTest(backing, nil)
+			if err := cache.PrimeActive(); err != nil {
+				t.Fatalf("PrimeActive: %v", err)
+			}
+			got, err := cache.Get(created.ID)
+			if err != nil {
+				t.Fatalf("cache Get: %v", err)
+			}
+			if got.Status != tc.status || got.Assignee != tc.assignee {
+				t.Fatalf("cached row = status %q assignee %q, want the later leg's %q/%q", got.Status, got.Assignee, tc.status, tc.assignee)
+			}
+		})
 	}
 }
 

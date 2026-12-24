@@ -835,11 +835,13 @@ func (l *routeRecoveryLane) backstopPassOnPlane(plan storeref.ResolvedPlan, reas
 // Get fan-out collapsed — one IN-list read per leg instead of one Get per bead.
 // Every guard it carried is preserved and separately pinned:
 //
-//   - Live on the open List is what makes Status:"open" mean open (gc-4zb).
-//     mapBdStatus folds bd's blocked/deferred/review/testing into "open", so a
-//     blocked bead is indistinguishable from ready work in every beads.Bead this
-//     code can read; only the backing store's raw --status=open filter excludes
-//     it, and only a Live query reaches that filter.
+//   - Live on the open List is what makes Status:"open" mean raw open (gc-4zb).
+//     A non-Live "open" is the open set, blocked beads included, and
+//     mapBdStatus folds bd's deferred/review/testing into "open", so such a
+//     bead is indistinguishable from ready work in every beads.Bead this code
+//     can read; only the backing store's raw --status=open filter excludes it,
+//     and only a Live query reaches that filter. A blocked bead reads as
+//     "blocked", so the exact Status checks below drop it too.
 //   - The re-verify reads through the store's authoritative, cache-bypassing
 //     handle, because a plain read can return a cached bead that predates a
 //     cross-process claim (ga-bgu). A claim flips the bead to in_progress and
@@ -943,7 +945,10 @@ func (l *routeRecoveryLane) backstopLeg(leg planeLeg) routeRecoveryReport {
 //
 // Shared by every delta lane that re-verifies event-named candidates before
 // writing: a plain read can return a bead that predates a cross-process claim
-// (ga-bgu), and Live is also what makes Status:"open" mean open (gc-4zb).
+// (ga-bgu), and Live is also what makes Status:"open" mean raw open (gc-4zb).
+// The single-candidate Get cannot filter, so it keeps only an exact "open":
+// a blocked bead reads as "blocked" and is dropped, while a bd deferred,
+// review or testing bead still reads as "open" there.
 //
 // One query for the whole set is the point: the scan it replaces issued one Get
 // per candidate, and against a remote ledger a batch of 33 Gets is 33 sequential

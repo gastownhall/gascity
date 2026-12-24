@@ -15,23 +15,23 @@ import (
 // TestCollectOpenUnassignedRoutedWorkExcludesBlocked covers gc-ft31x, the
 // build_desired_state.go sibling of gc-4zb/#4395: the controller-demand read at
 // collectOpenUnassignedRoutedWork must not count a blocked-but-routed bead as
-// spawn capacity. mapBdStatus folds bd's blocked/deferred/review/testing into
-// Gas City's "open", so a blocked routed bead decodes with Status "open" and a
-// cached (non-Live) List hands it back; only a Live read reaches bd's raw
+// spawn capacity. The read model carries blocked through as Status "blocked",
+// but a cached (non-Live) Status:"open" List answers the open set — with the
+// blocked bead in it; only a Live read reaches bd's raw
 // --status=open filter and drops it. Before the fix the cached read counted the
 // blocked bead as controller-dispatcher demand; after it, only genuinely-open
 // routed work is demand.
 func TestCollectOpenUnassignedRoutedWorkExcludesBlocked(t *testing.T) {
 	const pool = "worker"
-	blocked := beads.Bead{ID: "BLK-1", Type: "task", Status: "open", Metadata: map[string]string{
+	blocked := beads.Bead{ID: "BLK-1", Type: "task", Status: "blocked", Metadata: map[string]string{
 		beadmeta.RoutedToMetadataKey: pool,
 	}}
 	open := beads.Bead{ID: "OPN-1", Type: "task", Status: "open", Metadata: map[string]string{
 		beadmeta.RoutedToMetadataKey: pool,
 	}}
-	store := collapsedBlockedStatusStore{
+	store := blockedStatusStore{
 		Store:          beads.NewMemStore(),
-		cachedSnapshot: []beads.Bead{blocked, open}, // non-Live: blocked collapsed to "open", present
+		cachedSnapshot: []beads.Bead{blocked, open}, // non-Live: blocked rides in the open set
 		liveSnapshot:   []beads.Bead{open},          // Live: bd's raw --status=open filter dropped the blocked row
 	}
 	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
@@ -199,15 +199,16 @@ func TestBuildDesiredStateStartsColdControlDispatcherFromHealthyStoreDuringOther
 }
 
 // blockedDemandStore models the production controller-demand List reads for a
-// bead that is blocked in the backing store. mapBdStatus collapses it to Status
-// "open", so a non-Live Status:"open" read returns it (openCollapsed); a Live
+// bead that is blocked in the backing store. The read model carries that
+// through as Status "blocked", and a non-Live Status:"open" read answers the
+// open set — with the blocked bead in it (openCached); a Live
 // Status:"open" read reaches bd's raw filter and excludes it (openLive). Status
 // is honored so the in-progress demand read stays empty and every other read
 // delegates to the embedded store (Ready/Get/DepList/writes).
 type blockedDemandStore struct {
 	beads.Store
-	openCollapsed []beads.Bead // Status:"open", non-Live: blocked rows present, collapsed
-	openLive      []beads.Bead // Status:"open", Live: raw filter excluded blocked
+	openCached []beads.Bead // Status:"blocked", non-Live: open-set member, present
+	openLive   []beads.Bead // Status:"open", Live: raw filter excluded blocked
 }
 
 func (s blockedDemandStore) List(q beads.ListQuery) ([]beads.Bead, error) {
@@ -218,7 +219,7 @@ func (s blockedDemandStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 		if q.Live {
 			return append([]beads.Bead(nil), s.openLive...), nil
 		}
-		return append([]beads.Bead(nil), s.openCollapsed...), nil
+		return append([]beads.Bead(nil), s.openCached...), nil
 	default:
 		return s.Store.List(q)
 	}
@@ -230,7 +231,7 @@ func (s blockedDemandStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 // which markReadyAssigned) and the blocked-routed reaper
 // (appendOpenRoutedWorkUnique -> releaseOrphanedPoolAssignments). The fix splits
 // it: the demand consumer reads the Live tier so a blocked assigned molecule root
-// is NOT counted as wake demand, while the reaper keeps the collapsed-status read
+// is NOT counted as wake demand, while the reaper keeps the open-set read
 // so its input is unchanged and still captures the blocked-routed orphan — "do
 // not remove the blocked-routed reaper until a reviewed binary is deployed"
 // (gc-ft31x). (releaseOrphanedPoolAssignments' own live re-read then decides
@@ -243,13 +244,14 @@ func TestCollectAssignedWorkBeadsExcludesBlockedFromDemandButReaperStillSeesIt(t
 		t.Fatalf("create blocker: %v", err)
 	}
 	// A blocked graph.v2 root orphaned by a dead session: an assigned molecule
-	// root (demand candidate) that is also routed (reaper candidate), decoded as
-	// Status "open" by mapBdStatus. The blocking dep keeps it out of the Ready
-	// path so the ONLY demand route is the molecule pass under test.
+	// root (demand candidate) that is also routed (reaper candidate), carried
+	// through by the read model as Status "blocked". The blocking dep keeps it
+	// out of the Ready path so the ONLY demand route is the molecule pass under
+	// test.
 	orphan, err := live.Create(beads.Bead{
 		Title:    "orphaned blocked workflow root",
 		Type:     "wisp",
-		Status:   "open",
+		Status:   "blocked",
 		Assignee: deadAssignee,
 		Metadata: map[string]string{
 			beadmeta.KindMetadataKey:     beadmeta.KindWorkflow,
@@ -262,8 +264,8 @@ func TestCollectAssignedWorkBeadsExcludesBlockedFromDemandButReaperStillSeesIt(t
 	if err := live.DepAdd(orphan.ID, blocker.ID, "blocks"); err != nil {
 		t.Fatalf("block orphan: %v", err)
 	}
-	collapsed := beads.Bead{
-		ID: orphan.ID, Title: "orphaned blocked workflow root", Type: "wisp", Status: "open",
+	cached := beads.Bead{
+		ID: orphan.ID, Title: "orphaned blocked workflow root", Type: "wisp", Status: "blocked",
 		Assignee: deadAssignee,
 		Metadata: map[string]string{
 			beadmeta.KindMetadataKey:     beadmeta.KindWorkflow,
@@ -271,9 +273,9 @@ func TestCollectAssignedWorkBeadsExcludesBlockedFromDemandButReaperStillSeesIt(t
 		},
 	}
 	store := blockedDemandStore{
-		Store:         live,
-		openCollapsed: []beads.Bead{collapsed}, // non-Live: blocked orphan present, collapsed to "open"
-		openLive:      nil,                     // Live: bd's raw --status=open filter dropped it
+		Store:      live,
+		openCached: []beads.Bead{cached}, // non-Live: blocked orphan present as an open-set member
+		openLive:   nil,                  // Live: bd's raw --status=open filter dropped it
 	}
 	cfg := &config.City{Agents: []config.Agent{{Name: "worker", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(2)}}}
 
@@ -287,8 +289,9 @@ func TestCollectAssignedWorkBeadsExcludesBlockedFromDemandButReaperStillSeesIt(t
 			t.Fatalf("blocked assigned molecule root %s counted as demand (readyAssigned=%v) — the Live demand read must exclude it", orphan.ID, readyAssigned)
 		}
 	}
-	// Reaper: the collapsed-status read is unchanged, so the blocked-routed
-	// orphan is still captured (do not remove the blocked-routed reaper).
+	// Reaper: the open-set read still hands the blocked-routed orphan to the
+	// reaper, so it is still captured (do not remove the blocked-routed
+	// reaper).
 	if len(found) != 1 || found[0].ID != orphan.ID {
 		t.Fatalf("reaper lost the blocked-routed orphan: found=%v, want [%s]", ids(found), orphan.ID)
 	}

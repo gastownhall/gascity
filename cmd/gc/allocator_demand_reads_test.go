@@ -436,6 +436,26 @@ func TestV2DemandCachedLegDirtyRowServes(t *testing.T) {
 	}
 }
 
+// TestExactLegRawOpenExcludesBlocked pins the raw-open demand leg against the
+// open set. The exact leg's cache List answers Status:"open" as the open set
+// (ga-q7x1ma), with blocked rows riding in it, while raw-open demand means
+// the backing's own --status=open answer: Status "open" exactly, less the
+// rows a Live "open" leaves out. A blocked routed row in the cache must not
+// count as demand.
+func TestExactLegRawOpenExcludesBlocked(t *testing.T) {
+	blockedRouted := routedDemandBead("gc-blocked")
+	blockedRouted.Status = "blocked"
+	cache, _ := newDemandCache(t, true, blockedRouted, routedDemandBead("gc-open"))
+	now := time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
+	rows, err := newV2DemandReads(now, nil).RawOpen(cache)
+	if err != nil {
+		t.Fatalf("RawOpen: %v", err)
+	}
+	if !slices.Equal(ids(rows), []string{"gc-open"}) {
+		t.Errorf("RawOpen = %v, want only gc-open: a blocked row counted as raw-open demand", ids(rows))
+	}
+}
+
 // Kills: a live read inside the pass (C0.4), and bd-leg demand read from the
 // cache (EB-42o8). The cache holds a blocked bead folded to "open" — a routed
 // row and an assigned workflow root — that the leg's live raw-status read

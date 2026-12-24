@@ -74,15 +74,17 @@ func WorkflowBeadFromBead(b beads.Bead) WorkflowBead {
 // WorkflowStatus derives a workflow bead's presentation status from its bead
 // status and gc.outcome metadata: closed+fail -> "failed", closed+skipped ->
 // "skipped", closed+canceled -> "canceled", closed -> "completed", in_progress
-// with an assignee -> "active", in_progress or open -> "pending". Any other raw
+// with an assignee -> "active", in_progress or an open-set status
+// (beads.IsOpenStatus: open or blocked) -> "pending". Any other raw
 // status honors gc.outcome (fail/skipped/canceled) and otherwise passes through
 // trimmed. It is exported separately so hot loops can derive status without
 // paying the full-projection metadata clone.
 func WorkflowStatus(b beads.Bead) string {
 	outcome := strings.TrimSpace(b.Metadata[beadmeta.OutcomeMetadataKey])
 	hasAssignment := strings.TrimSpace(b.Assignee) != ""
-	switch strings.TrimSpace(b.Status) {
-	case "closed":
+	status := strings.TrimSpace(b.Status)
+	switch {
+	case status == "closed":
 		switch outcome {
 		case beadmeta.OutcomeFail:
 			return "failed"
@@ -92,12 +94,12 @@ func WorkflowStatus(b beads.Bead) string {
 			return "canceled"
 		}
 		return "completed"
-	case "in_progress":
+	case status == "in_progress":
 		if hasAssignment {
 			return "active"
 		}
 		return "pending"
-	case "open":
+	case beads.IsOpenStatus(status):
 		return "pending"
 	default:
 		switch outcome {

@@ -774,6 +774,84 @@ func TestBeadListFiltering(t *testing.T) {
 	}
 }
 
+// TestBeadListStatusServesBlockedBeads pins the status query param of
+// GET /v0/city/{name}/beads against ga-q7x1ma: a bead bd records as blocked
+// carries status "blocked" on the wire, ?status=blocked selects exactly the
+// blocked beads, and ?status=open — the non-Live open, the open set — keeps
+// serving blocked beads beside open ones, so a client that asked for open
+// work before the split keeps seeing the same rows.
+func TestBeadListStatusServesBlockedBeads(t *testing.T) {
+	state := newFakeState(t)
+	store := state.stores["myrig"]
+	open, err := store.Create(beads.Bead{Title: "Open task", Type: "task"})
+	if err != nil {
+		t.Fatalf("Create(open): %v", err)
+	}
+	blocked, err := store.Create(beads.Bead{Title: "Blocked task", Type: "task"})
+	if err != nil {
+		t.Fatalf("Create(blocked): %v", err)
+	}
+	blockedStatus := "blocked"
+	if err := store.Update(blocked.ID, beads.UpdateOpts{Status: &blockedStatus}); err != nil {
+		t.Fatalf("Update(blocked): %v", err)
+	}
+	closed, err := store.Create(beads.Bead{Title: "Closed task", Type: "task"})
+	if err != nil {
+		t.Fatalf("Create(closed): %v", err)
+	}
+	if err := store.Close(closed.ID); err != nil {
+		t.Fatalf("Close(closed): %v", err)
+	}
+	h := newTestCityHandler(t, state)
+
+	list := func(query string) (ids []string, statuses map[string]string) {
+		t.Helper()
+		req := httptest.NewRequest("GET", cityURL(state, "/beads"+query), nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /beads%s: %d: %s", query, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Items []beads.Bead `json:"items"`
+		}
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("GET /beads%s: decode: %v", query, err)
+		}
+		ids = make([]string, 0, len(resp.Items))
+		statuses = make(map[string]string, len(resp.Items))
+		for _, b := range resp.Items {
+			ids = append(ids, b.ID)
+			statuses[b.ID] = b.Status
+		}
+		return ids, statuses
+	}
+
+	// No status: the default excludes closed and keeps the open set.
+	ids, statuses := list("")
+	if len(ids) != 2 {
+		t.Errorf("no status: got %d beads (%v), want 2 (open + blocked)", len(ids), ids)
+	}
+	if statuses[blocked.ID] != "blocked" {
+		t.Errorf("no status: blocked bead Status = %q, want %q", statuses[blocked.ID], "blocked")
+	}
+
+	// ?status=open is the open set: open ∪ blocked, still no closed.
+	ids, _ = list("?status=open")
+	if len(ids) != 2 || !slices.Contains(ids, open.ID) || !slices.Contains(ids, blocked.ID) {
+		t.Errorf("?status=open: got %v, want [%s %s]", ids, open.ID, blocked.ID)
+	}
+
+	// ?status=blocked matches exactly the blocked bead.
+	ids, statuses = list("?status=blocked")
+	if len(ids) != 1 || ids[0] != blocked.ID {
+		t.Fatalf("?status=blocked: got %v, want [%s]", ids, blocked.ID)
+	}
+	if statuses[blocked.ID] != "blocked" {
+		t.Errorf("?status=blocked: Status = %q, want %q", statuses[blocked.ID], "blocked")
+	}
+}
+
 func TestBeadListCrossRig(t *testing.T) {
 	state := newFakeState(t)
 	store2 := beads.NewMemStore()

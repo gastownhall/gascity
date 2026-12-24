@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11512,6 +11513,67 @@ func TestProcessControlEmitsSkipReasonWhenNotOpen(t *testing.T) {
 	}
 	if !strings.Contains(traced, "status=in_progress") {
 		t.Fatalf("trace missing the actual status; got:\n%s", traced)
+	}
+}
+
+// TestProcessControlSkipsABlockedControlBead pins ProcessControl's
+// execute-now gate as an exact "open": a control bead parked as blocked, which
+// a store that records the status raw serves as it is, is not processed and
+// nothing is written. Its root is missing, so a gate that let it through would
+// close it as orphaned.
+func TestProcessControlSkipsABlockedControlBead(t *testing.T) {
+	t.Parallel()
+
+	store := beads.NewMemStore()
+	control, err := store.Create(beads.Bead{
+		Title:  "parked retry control",
+		Type:   "task",
+		Status: "open",
+		Metadata: map[string]string{
+			"gc.kind":           "retry",
+			"gc.max_attempts":   "3",
+			"gc.root_bead_id":   "missing-root",
+			"gc.root_store_ref": "rig:gascity",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create control: %v", err)
+	}
+	blocked := "blocked"
+	if err := store.Update(control.ID, beads.UpdateOpts{Status: &blocked}); err != nil {
+		t.Fatalf("set blocked: %v", err)
+	}
+	control = mustGetBead(t, store, control.ID)
+
+	var traceBuf bytes.Buffer
+	opts := ProcessOptions{
+		Work: beadstest.Work(store),
+		Tracef: func(format string, args ...any) {
+			fmt.Fprintf(&traceBuf, format, args...)
+			traceBuf.WriteByte('\n')
+		},
+	}
+
+	result, err := ProcessControl(beadstest.Graph(store), control, opts)
+	if err != nil {
+		t.Fatalf("ProcessControl: %v", err)
+	}
+	if result.Processed {
+		t.Fatalf("result = %+v, want a blocked control bead skipped", result)
+	}
+	after := mustGetBead(t, store, control.ID)
+	if after.Status != blocked || !maps.Equal(after.Metadata, control.Metadata) {
+		t.Fatalf("control after = status %q metadata %v, want it untouched (status blocked, metadata %v)", after.Status, after.Metadata, control.Metadata)
+	}
+	all, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("list store: %v", err)
+	}
+	if len(all) != 1 {
+		t.Fatalf("store holds %d beads after the skip, want only the control bead", len(all))
+	}
+	if traced := traceBuf.String(); !strings.Contains(traced, "skip reason=bead_not_open") || !strings.Contains(traced, "status=blocked") {
+		t.Fatalf("trace missing the blocked skip; got:\n%s", traced)
 	}
 }
 
