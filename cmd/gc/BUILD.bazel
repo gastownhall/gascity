@@ -2118,6 +2118,7 @@ go_test(
         "orders_lane_cadence_test.go",
         "orders_lane_fs_pressure_test.go",
         "orders_lane_test.go",
+        "orphan_scan_bound_test.go",
         "owner_consumer_reads_test.go",
         "pack_command_discovery_lock_test.go",
         "pack_import_formula_order_test.go",

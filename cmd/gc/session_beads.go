@@ -4091,6 +4091,19 @@ func (l *scanErrorLog) reportShape(city, shape string, now time.Time) bool {
 	return true
 }
 
+// orphanScanBudget is how long a tick-side process-table scan is waited for.
+// A walk stuck on a hung read cannot be canceled, so past this the caller
+// gives up on it (see [runtime.FindRuntimesBySessionIDBounded]).
+const orphanScanBudget = 10 * time.Second
+
+// orphanScanKey names the one process-table scan allowed in flight for
+// sessionID in the city at cityPath; "" is the orphan sweep's scan of every
+// root. session.Manager keys its start-time orphan scan the same way, so a
+// hung scan is not stacked.
+func orphanScanKey(cityPath, sessionID string) string {
+	return "orphan-scan\x00" + normalizePathForCompare(strings.TrimSpace(cityPath)) + "\x00" + sessionID
+}
+
 // sweepProcessTableOrphans terminates untracked, reparented process roots of
 // this city whose incarnation is over (processRootIncarnationOver). inv, when
 // set, is the tick's inventory view; without it, or when its pass is
