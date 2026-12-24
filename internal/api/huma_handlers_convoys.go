@@ -160,14 +160,13 @@ func (s *Server) humaHandleConvoyList(ctx context.Context, input *ConvoyListInpu
 	}, nil
 }
 
-// Only GET and DELETE accept graph workflows. Check is a background
-// reader and must leave suspended rigs cold, even for a routed id.
+// GET reports a non-convoy as not found. Check is a background reader and
+// must leave suspended rigs cold, even for a routed id.
 type convoyLookupMode int
 
 const (
 	convoyEdit convoyLookupMode = iota
 	convoyGet
-	convoyDelete
 	convoyCheck
 )
 
@@ -177,7 +176,10 @@ type convoyLookup struct {
 	graph bool
 }
 
-func (s *Server) resolveConvoy(st storeref.Stores, id string, mode convoyLookupMode) (convoyLookup, error) {
+// resolveConvoy finds convoy id in its owning work store. Only GET and DELETE
+// accept graph workflows: they pass graphProbe, which keeps the probe their own
+// read, and the others pass nil.
+func (s *Server) resolveConvoy(st storeref.Stores, id string, mode convoyLookupMode, graphProbe func() bool) (convoyLookup, error) {
 	axis := apiWorkAxis{state: s.state, st: st}
 	if mode == convoyCheck {
 		axis.skip = s.loadCacheColdRigs()
@@ -195,7 +197,7 @@ func (s *Server) resolveConvoy(st storeref.Stores, id string, mode convoyLookupM
 	}
 	// Preserve the graph probe's binding precedence, relic retirement and
 	// legacy alias order, without walking every store for a plain convoy.
-	if (mode == convoyGet || mode == convoyDelete) && (missing || isGraphConvoyBead(b)) && isGraphConvoyID(s, id) {
+	if graphProbe != nil && (missing || isGraphConvoyBead(b)) && graphProbe() {
 		return convoyLookup{graph: true}, nil
 	}
 	if missing {
@@ -230,7 +232,7 @@ func (s *Server) humaHandleConvoyGet(_ context.Context, input *ConvoyGetInput) (
 		return nil, err
 	}
 
-	conv, err := s.resolveConvoy(st, id, convoyGet)
+	conv, err := s.resolveConvoy(st, id, convoyGet, func() bool { return isGraphConvoyID(s, id) })
 	if err != nil {
 		return nil, err
 	}
@@ -349,7 +351,7 @@ func (s *Server) humaHandleConvoyCreate(_ context.Context, input *ConvoyCreateIn
 // previously-applied links so the convoy never ends up half-added.
 func (s *Server) humaHandleConvoyAdd(_ context.Context, input *ConvoyAddInput) (*OKResponse, error) {
 	id := input.ID
-	conv, err := s.resolveConvoy(s.state.Stores(), id, convoyEdit)
+	conv, err := s.resolveConvoy(s.state.Stores(), id, convoyEdit, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -381,7 +383,7 @@ func (s *Server) humaHandleConvoyAdd(_ context.Context, input *ConvoyAddInput) (
 // humaHandleConvoyRemove is the Huma-typed handler for POST /v0/convoy/{id}/remove.
 func (s *Server) humaHandleConvoyRemove(_ context.Context, input *ConvoyRemoveInput) (*OKResponse, error) {
 	id := input.ID
-	conv, err := s.resolveConvoy(s.state.Stores(), id, convoyEdit)
+	conv, err := s.resolveConvoy(s.state.Stores(), id, convoyEdit, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -487,7 +489,7 @@ func (s *Server) humaHandleConvoyCheck(_ context.Context, input *ConvoyCheckInpu
 		return nil, err
 	}
 
-	conv, err := s.resolveConvoy(st, id, convoyCheck)
+	conv, err := s.resolveConvoy(st, id, convoyCheck, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -530,7 +532,7 @@ func convoyCheckFromMembers(id string, members []beads.Bead) convoyCheckResponse
 // humaHandleConvoyClose is the Huma-typed handler for POST /v0/convoy/{id}/close.
 func (s *Server) humaHandleConvoyClose(_ context.Context, input *ConvoyCloseInput) (*OKResponse, error) {
 	id := input.ID
-	conv, err := s.resolveConvoy(s.state.Stores(), id, convoyEdit)
+	conv, err := s.resolveConvoy(s.state.Stores(), id, convoyEdit, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -542,7 +544,7 @@ func (s *Server) humaHandleConvoyClose(_ context.Context, input *ConvoyCloseInpu
 func (s *Server) humaHandleConvoyDelete(_ context.Context, input *ConvoyDeleteInput) (*OKResponse, error) {
 	id := input.ID
 
-	conv, err := s.resolveConvoy(s.state.Stores(), id, convoyDelete)
+	conv, err := s.resolveConvoy(s.state.Stores(), id, convoyEdit, func() bool { return isGraphConvoyID(s, id) })
 	if err != nil {
 		return nil, err
 	}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/beads/splittest"
 	"github.com/gastownhall/gascity/internal/config"
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
 )
@@ -648,7 +649,31 @@ func convoyReadFixture(t *testing.T) (*fakeMutatorState, *convoyReadStore, *conv
 	}, nil)}
 	state.cityBeadStore = city
 	state.stores = map[string]beads.Store{"asleep": cold, "zulu": warm}
+	// Under the split-strict gate an unsplit city serves the classes through a
+	// second view of its own store, so a class probe would count as a city work
+	// read. Give the classes the separate binding a split city has.
+	if splittest.GateEnabled() {
+		binding := beads.NewMemStore()
+		state.graphBeadStore, state.sessionsBeadStore = binding, binding
+		state.ordersBeadStore, state.nudgesBeadStore = binding, binding
+	}
 	return state, city, warm, cold
+}
+
+// sameConvoyReads compares Get counts [city warm suspended]. The split-strict
+// gate's work view reads a row again to classify it before listing its deps, so
+// under the gate a store that should be read may count more; a store that
+// should stay cold must still count nothing.
+func sameConvoyReads(got, want [3]int32) bool {
+	if !splittest.GateEnabled() {
+		return got == want
+	}
+	for i := range got {
+		if got[i] < want[i] || (want[i] == 0 && got[i] != 0) {
+			return false
+		}
+	}
+	return true
 }
 
 func TestConvoyRoutesResolveOwner(t *testing.T) {
@@ -707,7 +732,7 @@ func TestConvoyRoutesResolveOwner(t *testing.T) {
 						want[2] = 0
 					}
 				}
-				if got != want {
+				if !sameConvoyReads(got, want) {
 					t.Errorf("%s: Get counts [city warm suspended] = %v, want %v", tc.id, got, want)
 				}
 			}
@@ -725,8 +750,9 @@ func TestConvoyCheckSkipsSuspendedOwner(t *testing.T) {
 	}{{"/convoy/sl-1/check", 404, 0}, {"/convoy/sl-1", 200, 1}} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("GET", cityURL(state, tc.path), nil))
-		if rec.Code != tc.status || cold.gets.Load() != tc.reads || city.gets.Load() != 0 || warm.gets.Load() != 0 {
-			t.Errorf("%s: got %d, Get counts [city warm suspended] = [%d %d %d], want %d [0 0 %d]", tc.path, rec.Code, city.gets.Load(), warm.gets.Load(), cold.gets.Load(), tc.status, tc.reads)
+		got := [3]int32{city.gets.Load(), warm.gets.Load(), cold.gets.Load()}
+		if rec.Code != tc.status || !sameConvoyReads(got, [3]int32{0, 0, tc.reads}) {
+			t.Errorf("%s: got %d, Get counts [city warm suspended] = %v, want %d [0 0 %d]", tc.path, rec.Code, got, tc.status, tc.reads)
 		}
 	}
 }

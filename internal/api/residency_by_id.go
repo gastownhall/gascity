@@ -66,7 +66,17 @@ func (s *Server) resolveBeadOwner(id string) (beads.ResidentStore, beads.Bead, e
 // reads its other stores from st too (the work-record close gate).
 func (s *Server) resolveBeadOwnerIn(st storeref.Stores, id string) (beads.ResidentStore, beads.Bead, error) {
 	axis := apiWorkAxis{state: s.state, st: st}
-	owner, b, err := axis.lookup(id)
+	owner, b, read, err := axis.probe(id)
+	if err != nil {
+		return beads.ResidentStore{}, beads.Bead{}, beadOwnerError(id, err)
+	}
+	if read {
+		// A probe answered, and its read is the read this handler needed. Doing
+		// it again would double every by-id operation against the binding.
+		return owner, b, nil
+	}
+	// Not axis.lookup: the split-strict ratchet keys this read on this function.
+	b, err = owner.Get(id)
 	if err != nil {
 		return beads.ResidentStore{}, beads.Bead{}, beadOwnerError(id, err)
 	}
@@ -76,17 +86,28 @@ func (s *Server) resolveBeadOwnerIn(st storeref.Stores, id string) (beads.Reside
 // lookup returns the owner's row without translating errors to a particular
 // endpoint's wire contract. A probe that answered already paid for the Get.
 func (a *apiWorkAxis) lookup(id string) (beads.ResidentStore, beads.Bead, error) {
+	owner, b, read, err := a.probe(id)
+	if err != nil || read {
+		return owner, b, err
+	}
+	b, err = owner.Get(id)
+	return owner, b, err
+}
+
+// probe routes id to the store that holds it. read reports that the routing
+// probe already returned the row as b; otherwise the caller reads it from owner.
+func (a *apiWorkAxis) probe(id string) (owner beads.ResidentStore, b beads.Bead, read bool, err error) {
 	if strings.TrimSpace(id) == "" {
-		return beads.ResidentStore{}, beads.Bead{}, beads.ErrNotFound
+		return beads.ResidentStore{}, beads.Bead{}, false, beads.ErrNotFound
 	}
 	a.unrouted = false
 	topo := a.st.Topology()
 	plan, err := storeref.Plan(storeref.ByID{ID: id, WorkAxis: a}, topo)
 	if err != nil {
-		return beads.ResidentStore{}, beads.Bead{}, err
+		return beads.ResidentStore{}, beads.Bead{}, false, err
 	}
 	if a.unrouted && a.eventSubject {
-		return beads.ResidentStore{}, beads.Bead{}, beads.ErrNotFound
+		return beads.ResidentStore{}, beads.Bead{}, false, beads.ErrNotFound
 	}
 	if a.skip != nil || a.eventSubject {
 		// Route against the full epoch first. Removing a suspended owner's
@@ -104,16 +125,12 @@ func (a *apiWorkAxis) lookup(id string) (beads.ResidentStore, beads.Bead, error)
 			}
 		}
 		if len(warm) == 0 {
-			return beads.ResidentStore{}, beads.Bead{}, beads.ErrNotFound
+			return beads.ResidentStore{}, beads.Bead{}, false, beads.ErrNotFound
 		}
 		plan.Legs = warm
 	}
-	owner, err := storeref.ResolveOwnerRow(plan, id)
-	if err != nil || owner.Read {
-		return owner.Resident, owner.Bead, err
-	}
-	b, err := owner.Resident.Get(id)
-	return owner.Resident, b, err
+	row, err := storeref.ResolveOwnerRow(plan, id)
+	return row.Resident, row.Bead, row.Read, err
 }
 
 // apiWorkAxis is this plane's by-id work-axis router, declared to the resolver.
