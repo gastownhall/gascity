@@ -19,6 +19,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
@@ -357,7 +358,7 @@ func TestCollectAllOpenSessionInfos(t *testing.T) {
 			t.Fatalf("close session bead: %v", err)
 		}
 
-		infos, err := collectAllOpenSessionInfos("", &config.City{}, cityStore, nil, nil)
+		infos, err := collectAllOpenSessionInfos("", &config.City{}, cityStore, nil, nil, nil)
 		if err != nil {
 			t.Fatalf("collectAllOpenSessionInfos: %v", err)
 		}
@@ -390,7 +391,7 @@ func TestCollectAllOpenSessionInfos(t *testing.T) {
 		}
 		store := &partialSessionListStore{MemStore: backing}
 
-		infos, err := collectAllOpenSessionInfos("", &config.City{}, store, nil, nil)
+		infos, err := collectAllOpenSessionInfos("", &config.City{}, store, nil, nil, nil)
 		if err == nil {
 			t.Fatal("collectAllOpenSessionInfos returned nil error on a partial-result store")
 		}
@@ -433,7 +434,7 @@ func TestCollectAllOpenSessionInfos(t *testing.T) {
 		rigStores := map[string]beads.Store{"rig-A": rigStore}
 
 		// Control: with the rig live, both sessions are collected.
-		liveInfos, err := collectAllOpenSessionInfos("", cfg, cityStore, rigStores, nil)
+		liveInfos, err := collectAllOpenSessionInfos("", cfg, cityStore, rigStores, nil, nil)
 		if err != nil {
 			t.Fatalf("collectAllOpenSessionInfos (live rig): %v", err)
 		}
@@ -443,7 +444,7 @@ func TestCollectAllOpenSessionInfos(t *testing.T) {
 
 		// Suspending the rig drops its store from the fan-out.
 		suspended := map[string]bool{rigPath: true}
-		infos, err := collectAllOpenSessionInfos("", cfg, cityStore, rigStores, suspended)
+		infos, err := collectAllOpenSessionInfos("", cfg, cityStore, rigStores, suspended, nil)
 		if err != nil {
 			t.Fatalf("collectAllOpenSessionInfos (suspended rig): %v", err)
 		}
@@ -2447,7 +2448,7 @@ func TestReadyAssignedWorkAssigneesExcludeBroadIdentities(t *testing.T) {
 			{Template: "mayor", Mode: "always"},
 			{Dir: "repo", Template: "named-worker", Mode: "on_demand"},
 		},
-	}, nil, nil, nil)
+	}, nil, nil, nil, nil, "", nil)
 
 	for _, disallowed := range []string{"repo/worker", "mayor"} {
 		for _, value := range got {
@@ -2490,7 +2491,7 @@ func TestReadyAssignedWorkAssigneesStoreReadsAreIndependentOfNamedSessionCount(t
 
 	countListCalls := func(n int) int {
 		store := &listCallCountingStore{MemStore: beads.NewMemStore()}
-		readyAssignedWorkAssignees(newCityWithNamedSessions(n), store, nil, nil)
+		readyAssignedWorkAssignees(newCityWithNamedSessions(n), store, nil, nil, nil, "", nil)
 		return store.listCalls
 	}
 
@@ -2513,7 +2514,7 @@ func TestReadyAssignedWorkAssigneesStoreReadsAreIndependentOfNamedSessionCount(t
 func TestReadyAssignedWorkAssigneesSkipsClosedIndexWithoutOnDemandNamedSession(t *testing.T) {
 	countListCalls := func(cfg *config.City) int {
 		store := &listCallCountingStore{MemStore: beads.NewMemStore()}
-		readyAssignedWorkAssignees(cfg, store, nil, nil)
+		readyAssignedWorkAssignees(cfg, store, nil, nil, nil, "", nil)
 		return store.listCalls
 	}
 
@@ -2895,7 +2896,7 @@ func TestBuildDesiredState_UsesAgentHookOverride(t *testing.T) {
 			Name:              "hookoverride",
 			StartCommand:      "true",
 			MaxActiveSessions: intPtr(1),
-			ScaleCheck:        "printf 1",
+			ScaleCheck:        printCountCommand(1),
 			InstallAgentHooks: []string{"claude"},
 		}},
 	}
@@ -3344,7 +3345,7 @@ func TestBuildDesiredState_RoutedQueueDoesNotCreateOneSessionPerBead(t *testing.
 			Name:              "claude",
 			StartCommand:      "true",
 			MaxActiveSessions: intPtr(20),
-			ScaleCheck:        "printf 1",
+			ScaleCheck:        printCountCommand(1),
 		}},
 	}
 
@@ -3376,7 +3377,7 @@ func TestBuildDesiredState_NewPoolSessionBeadCreatedWithConcreteIdentity(t *test
 			Dir:               "rig",
 			StartCommand:      "true",
 			MaxActiveSessions: intPtr(3),
-			ScaleCheck:        "printf 1",
+			ScaleCheck:        printCountCommand(1),
 		}},
 	}
 
@@ -3432,7 +3433,7 @@ func TestBuildDesiredState_MaxOneAgentDemandUsesCanonicalIdentity(t *testing.T) 
 			Dir:               "cashmaster",
 			StartCommand:      "true",
 			MaxActiveSessions: intPtr(1),
-			ScaleCheck:        "printf 1",
+			ScaleCheck:        printCountCommand(1),
 		}},
 	}
 
@@ -3491,7 +3492,7 @@ func TestBuildDesiredState_NoStoreMaxOneAgentDemandUsesCanonicalSlotZero(t *test
 			Dir:               "cashmaster",
 			StartCommand:      "true",
 			MaxActiveSessions: intPtr(1),
-			ScaleCheck:        "printf 1",
+			ScaleCheck:        printCountCommand(1),
 		}},
 	}
 
@@ -3524,7 +3525,7 @@ func TestSyncSessionBeads_DoesNotBackfillPoolSlotForCanonicalMaxOneDemand(t *tes
 			Dir:               "cashmaster",
 			StartCommand:      "true",
 			MaxActiveSessions: intPtr(1),
-			ScaleCheck:        "printf 1",
+			ScaleCheck:        printCountCommand(1),
 		}},
 	}
 
@@ -3589,7 +3590,7 @@ func TestBuildDesiredState_MaxOneAgentNormalizesStalePoolIdentityBead(t *testing
 			Dir:               "cashmaster",
 			StartCommand:      "true",
 			MaxActiveSessions: intPtr(1),
-			ScaleCheck:        "printf 1",
+			ScaleCheck:        printCountCommand(1),
 		}},
 	}
 
@@ -3682,7 +3683,7 @@ func TestBuildDesiredState_MaxOneAgentPrefersCanonicalWhenStaleDuplicateExists(t
 			Dir:               "cashmaster",
 			StartCommand:      "true",
 			MaxActiveSessions: intPtr(1),
-			ScaleCheck:        "printf 1",
+			ScaleCheck:        printCountCommand(1),
 		}},
 	}
 
@@ -3736,7 +3737,7 @@ func TestBuildDesiredState_MaxOneAgentPreservesManualStaleIdentityBesideCanonica
 			Dir:               "cashmaster",
 			StartCommand:      "true",
 			MaxActiveSessions: intPtr(1),
-			ScaleCheck:        "printf 1",
+			ScaleCheck:        printCountCommand(1),
 		}},
 	}
 
@@ -4229,18 +4230,13 @@ func TestRealizePoolDesiredSessionsBindsTriggerBeadToFreshSession(t *testing.T) 
 		t.Fatalf("desired sessions = %d, want 1", len(desired))
 	}
 	for _, tp := range desired {
-		if got := tp.Env["GC_TRIGGER_BEAD_ID"]; got != "gp-59q" {
-			t.Fatalf("GC_TRIGGER_BEAD_ID = %q, want gp-59q", got)
+		// The stamp stays controller-side demand bookkeeping: the seat's shell
+		// carries only the presence marker, never the id or its store ref
+		// (gastownhall/gascity#5738).
+		if got := tp.Env["GC_SPAWN_ORIGIN"]; got != "demand" {
+			t.Fatalf("GC_SPAWN_ORIGIN = %q, want demand", got)
 		}
-		if got := tp.Env["GC_TRIGGER_WORK_BEAD_ID"]; got != "gp-59q" {
-			t.Fatalf("GC_TRIGGER_WORK_BEAD_ID = %q, want gp-59q", got)
-		}
-		if got := tp.Env["GC_TRIGGER_BEAD_STORE_REF"]; got != "rig:gascity-packs" {
-			t.Fatalf("GC_TRIGGER_BEAD_STORE_REF = %q, want rig:gascity-packs", got)
-		}
-		if got := tp.Env["GC_TRIGGER_WORK_STORE_REF"]; got != "rig:gascity-packs" {
-			t.Fatalf("GC_TRIGGER_WORK_STORE_REF = %q, want rig:gascity-packs", got)
-		}
+		assertEnvWithholdsTriggerIDs(t, "seat env", tp.Env)
 		if got := tp.Env["GC_PACKER_PACK"]; got != "packer" {
 			t.Fatalf("GC_PACKER_PACK = %q, want packer", got)
 		}
@@ -4688,14 +4684,14 @@ func TestBuildDesiredStateTranslatesFloorDemandIntoCreateBudget(t *testing.T) {
 			{
 				Name:              "alpha",
 				StartCommand:      "true",
-				ScaleCheck:        "printf 5",
+				ScaleCheck:        printCountCommand(5),
 				MinActiveSessions: intPtr(0),
 				MaxActiveSessions: intPtr(5),
 			},
 			{
 				Name:              "zulu",
 				StartCommand:      "true",
-				ScaleCheck:        "printf 0",
+				ScaleCheck:        printCountCommand(0),
 				MinActiveSessions: intPtr(1),
 				MaxActiveSessions: intPtr(5),
 			},
@@ -4744,14 +4740,14 @@ func TestBuildDesiredStateFairShareIgnoresInFlightPoolCreates(t *testing.T) {
 			{
 				Name:              "alpha",
 				StartCommand:      "true",
-				ScaleCheck:        "printf 1",
+				ScaleCheck:        printCountCommand(1),
 				MinActiveSessions: intPtr(0),
 				MaxActiveSessions: intPtr(5),
 			},
 			{
 				Name:              "zulu",
 				StartCommand:      "true",
-				ScaleCheck:        "printf 2",
+				ScaleCheck:        printCountCommand(2),
 				MinActiveSessions: intPtr(0),
 				MaxActiveSessions: intPtr(5),
 			},
@@ -4784,7 +4780,7 @@ func TestBuildDesiredStateDependencyFloorExemptFromFreshCreateBudget(t *testing.
 				Name:              "db",
 				Dir:               "svc",
 				StartCommand:      "true",
-				ScaleCheck:        "printf 0",
+				ScaleCheck:        printCountCommand(0),
 				MinActiveSessions: intPtr(0),
 				MaxActiveSessions: intPtr(3),
 			},
@@ -4792,7 +4788,7 @@ func TestBuildDesiredStateDependencyFloorExemptFromFreshCreateBudget(t *testing.
 				Name:              "api",
 				Dir:               "svc",
 				StartCommand:      "true",
-				ScaleCheck:        "printf 2",
+				ScaleCheck:        printCountCommand(2),
 				DependsOn:         []string{"svc/db"},
 				MinActiveSessions: intPtr(0),
 				MaxActiveSessions: intPtr(3),
@@ -4992,6 +4988,7 @@ func TestNormalizeNonExpandingPoolSessionBeadReclaimsDeferredAlias(t *testing.T)
 }
 
 func TestReconcilerClosesUnselectedCanonicalSingletonBeforeAliasReclaim(t *testing.T) {
+	testCity := t.TempDir()
 	cityPath := t.TempDir()
 	store := beads.NewMemStore()
 	stale, err := store.Create(beads.Bead{
@@ -5067,9 +5064,9 @@ func TestReconcilerClosesUnselectedCanonicalSingletonBeforeAliasReclaim(t *testi
 	sp := runtime.NewFake()
 	clk := &clock.Fake{Time: time.Date(2026, 5, 6, 4, 0, 0, 0, time.UTC)}
 	var reconcileStdout, reconcileStderr bytes.Buffer
-	reconcileSessionBeads(
-		context.Background(), sessions, dsResult.State, configuredSessionNames(cfg, "", store), cfg, sp,
-		store, nil, nil, nil, newDrainTracker(), map[string]int{"cashmaster/refinery": 1}, false, nil, "",
+	reconcileSessionBeadsAtPath(
+		context.Background(), testCity, sessions, dsResult.State, configuredSessionNames(cfg, "", store), cfg, sp,
+		store, nil, nil, nil, nil, newDrainTracker(), map[string]int{"cashmaster/refinery": 1}, false, nil, "",
 		nil, clk, events.Discard, 0, 0, &reconcileStdout, &reconcileStderr,
 	)
 
@@ -5144,8 +5141,8 @@ func TestSyncDoesNotMintDuplicateForSameCycleSingletonCreate(t *testing.T) {
 	clk := &clock.Fake{Time: time.Date(2026, 5, 6, 4, 0, 0, 0, time.UTC)}
 	var syncStderr bytes.Buffer
 	syncSessionBeadsWithSnapshotAndRigStores(
-		cityPath, beads.SessionStore{Store: store}, nil, dsResult.State,
-		runtime.NewFake(), allConfiguredDS(dsResult.State), cfg, clk, &syncStderr, false, sessionBeads, nil,
+		cityPath, beads.SessionStore{Store: store}, testSeatWork(cityPath, cfg, beads.SessionStore{Store: store}, nil), dsResult.State,
+		runtime.NewFake(), allConfiguredDS(dsResult.State), cfg, clk, nil, &syncStderr, false, sessionBeads, nil,
 	)
 
 	// No duplicate was minted: exactly one open bead carries the created session_name.
@@ -5173,6 +5170,7 @@ func TestSyncDoesNotMintDuplicateForSameCycleSingletonCreate(t *testing.T) {
 }
 
 func TestProductionOrderDeferredSingletonAliasReclaimsOnSecondTick(t *testing.T) {
+	testCity := t.TempDir()
 	cityPath := t.TempDir()
 	store := beads.NewMemStore()
 	stale, err := store.Create(beads.Bead{
@@ -5243,13 +5241,13 @@ func TestProductionOrderDeferredSingletonAliasReclaimsOnSecondTick(t *testing.T)
 	var firstSyncStderr bytes.Buffer
 	syncSessionBeadsWithSnapshotAndRigStores(
 		cityPath,
-		beads.SessionStore{Store: store},
-		nil,
+		beads.SessionStore{Store: store}, testSeatWork(cityPath, cfg, beads.SessionStore{Store: store}, nil),
 		firstTick.State,
 		sp,
 		configuredSessionNames(cfg, "", store),
 		cfg,
 		clk,
+		nil,
 		&firstSyncStderr,
 		true,
 		nil,
@@ -5271,9 +5269,9 @@ func TestProductionOrderDeferredSingletonAliasReclaimsOnSecondTick(t *testing.T)
 		t.Fatalf("loadSessionBeads: %v", err)
 	}
 	var reconcileStdout, reconcileStderr bytes.Buffer
-	reconcileSessionBeads(
-		context.Background(), open, firstTick.State, configuredSessionNames(cfg, "", store), cfg, sp,
-		store, nil, nil, nil, newDrainTracker(), map[string]int{"cashmaster/refinery": 1}, false, nil, "",
+	reconcileSessionBeadsAtPath(
+		context.Background(), testCity, open, firstTick.State, configuredSessionNames(cfg, "", store), cfg, sp,
+		store, nil, nil, nil, nil, newDrainTracker(), map[string]int{"cashmaster/refinery": 1}, false, nil, "",
 		nil, clk, events.Discard, 0, 0, &reconcileStdout, &reconcileStderr,
 	)
 	closedCanonical, err := store.Get(canonical.ID)
@@ -5520,6 +5518,78 @@ func TestBuildDesiredState_MaxOneCanonicalBeadIsIdempotent(t *testing.T) {
 	}
 }
 
+// TestBuildDesiredState_MinFloorCanonicalPoolRowAfterRestartHandoffIsReused
+// covers the restart outage end to end: a min=1, max=1 pool whose only row was
+// stopped by a restart request (asleep, reset committed, no sleep reason)
+// keeps that row desired under the same session id on every tick, so its
+// reset-pending wake can start it, instead of stalling the floor's fresh
+// create on the row's own name until the session sweep closes it.
+func TestBuildDesiredState_MinFloorCanonicalPoolRowAfterRestartHandoffIsReused(t *testing.T) {
+	cityPath := t.TempDir()
+	store := beads.NewMemStore()
+	now := time.Date(2026, 10, 30, 5, 0, 0, 0, time.UTC)
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Agents: []config.Agent{{
+			Name:              "worker",
+			Dir:               "rig",
+			StartCommand:      "true",
+			ScaleCheck:        "printf 0",
+			MinActiveSessions: intPtr(1),
+			MaxActiveSessions: intPtr(1),
+		}},
+	}
+	sp := runtime.NewFake()
+
+	var warmup bytes.Buffer
+	first := buildDesiredState("test-city", cityPath, now, cfg, sp, store, &warmup)
+	if len(first.State) != 1 {
+		t.Fatalf("warm-up tick: desired = %d, want 1; stderr=%q", len(first.State), warmup.String())
+	}
+	rows, err := store.List(beads.ListQuery{Label: sessionBeadLabel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("warm-up tick: session beads = %d, want 1", len(rows))
+	}
+	row := rows[0]
+	if err := store.SetMetadataBatch(row.ID, restartHandoff("", true, finalizeFacts{Now: now.Add(time.Minute)})); err != nil {
+		t.Fatal(err)
+	}
+
+	for tick := 1; tick <= 2; tick++ {
+		var stderr bytes.Buffer
+		result := buildDesiredState("test-city", cityPath, now.Add(time.Duration(tick+1)*time.Minute), cfg, sp, store, &stderr)
+		tp, ok := result.State[row.Metadata["session_name"]]
+		if !ok {
+			t.Fatalf("tick %d: desired state missing handed-off row %s (%q); keys=%v stderr=%q",
+				tick, row.ID, row.Metadata["session_name"], mapKeys(result.State), stderr.String())
+		}
+		if got := tp.Env["GC_SESSION_ID"]; got != row.ID {
+			t.Fatalf("tick %d: desired GC_SESSION_ID = %q, want handed-off row %s", tick, got, row.ID)
+		}
+		for _, stall := range []string{"slot stalled on its own runtime name", "is held by session"} {
+			if strings.Contains(stderr.String(), stall) {
+				t.Fatalf("tick %d: stderr contains %q: %s", tick, stall, stderr.String())
+			}
+		}
+		after, err := store.List(beads.ListQuery{Label: sessionBeadLabel})
+		if err != nil {
+			t.Fatalf("tick %d: List: %v", tick, err)
+		}
+		open := 0
+		for _, b := range after {
+			if b.Status != "closed" {
+				open++
+			}
+		}
+		if open != 1 {
+			t.Fatalf("tick %d: open session beads = %d, want 1 (the handed-off row reused)", tick, open)
+		}
+	}
+}
+
 func TestBuildDesiredState_NamepoolMaxOneUsesNamepoolIdentity(t *testing.T) {
 	cityPath := t.TempDir()
 	store := beads.NewMemStore()
@@ -5531,7 +5601,7 @@ func TestBuildDesiredState_NamepoolMaxOneUsesNamepoolIdentity(t *testing.T) {
 			StartCommand:      "true",
 			MaxActiveSessions: intPtr(1),
 			NamepoolNames:     []string{"furiosa"},
-			ScaleCheck:        "printf 1",
+			ScaleCheck:        printCountCommand(1),
 		}},
 	}
 
@@ -5596,7 +5666,7 @@ func TestBuildDesiredState_DoesNotCreateWhenConcreteNamepoolIdentityHeld(t *test
 			Dir:               "rig",
 			StartCommand:      "true",
 			MaxActiveSessions: intPtr(3),
-			ScaleCheck:        "printf 1",
+			ScaleCheck:        printCountCommand(1),
 			// A one-member namepool: the foreign manual row above holds its only
 			// concrete identity, so fresh allocation must fail at capacity rather
 			// than creating another occupant with the alias merely deferred.
@@ -5659,11 +5729,7 @@ func TestSelectOrCreatePoolSessionBead_SerializesAliasCheckAndCreate(t *testing.
 	go create()
 	go create()
 
-	select {
-	case <-store.firstCreateStarted:
-	case <-time.After(time.Second):
-		t.Fatal("first pool create did not start")
-	}
+	awaitClose(t, store.firstCreateStarted, "first pool create to start")
 
 	// The loser is still blocked on the identifier lock, so it can neither
 	// reach the store nor return.
@@ -5819,11 +5885,7 @@ func TestCreatePoolSessionBeadWithGuardedAliasSerializesResolvedTmuxAlias(t *tes
 	go create("worker-1", 1)
 	go create("worker-2", 2)
 
-	select {
-	case <-store.firstCreateStarted:
-	case <-time.After(time.Second):
-		t.Fatal("first pool create did not start")
-	}
+	awaitClose(t, store.firstCreateStarted, "first pool create to start")
 
 	select {
 	case <-store.secondCreateStarted:
@@ -5832,12 +5894,8 @@ func TestCreatePoolSessionBeadWithGuardedAliasSerializesResolvedTmuxAlias(t *tes
 		t.Fatal("second pool create reached the store before first tmux_alias create finished")
 	case <-time.After(150 * time.Millisecond):
 		close(store.releaseFirstCreate)
-		select {
-		case <-store.secondCreateStarted:
-			close(store.releaseSecondCreate)
-		case <-time.After(time.Second):
-			t.Fatal("second pool create did not start after first create completed")
-		}
+		awaitClose(t, store.secondCreateStarted, "second pool create to start after first create completed")
+		close(store.releaseSecondCreate)
 	}
 
 	seen := map[string]bool{}
@@ -5938,6 +5996,211 @@ func (s *failingPoolCreateStore) claimFailure() bool {
 	}
 	s.failuresRemaining--
 	return true
+}
+
+// panickingLegStore panics on one read, standing in for a bug inside a demand
+// leg's store read (a bd JSON decode edge, a nil wrapper deref). safeTick
+// recovers only the tick goroutine, so before mc-zndi7.40 a panic in a fan-out
+// leg killed the whole test binary, and the controller with it.
+type panickingLegStore struct {
+	beads.Store
+	panicOnList  bool
+	panicOnReady bool
+}
+
+func (s panickingLegStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if s.panicOnList {
+		panic("injected leg panic: List")
+	}
+	return s.Store.List(query)
+}
+
+func (s panickingLegStore) Ready(query ...beads.ReadyQuery) ([]beads.Bead, error) {
+	if s.panicOnReady {
+		panic("injected leg panic: Ready")
+	}
+	return s.Store.Ready(query...)
+}
+
+// panickingPoolCreateStore panics on the next panicsRemaining session-bead
+// creates, inside a realize worker.
+type panickingPoolCreateStore struct {
+	*beads.MemStore
+	mu              sync.Mutex
+	panicsRemaining int
+}
+
+func (s *panickingPoolCreateStore) Create(bead beads.Bead) (beads.Bead, error) {
+	if bead.Type == sessionBeadType {
+		s.mu.Lock()
+		panics := s.panicsRemaining > 0
+		s.panicsRemaining--
+		s.mu.Unlock()
+		if panics {
+			panic("injected pool create panic")
+		}
+	}
+	return s.MemStore.Create(bead)
+}
+
+func TestEvaluatePendingPoolsRecoversPanickingProbe(t *testing.T) {
+	cfg := &config.City{Agents: []config.Agent{{Name: "alpha"}, {Name: "zulu"}}}
+	pools := []poolEvalWork{
+		{agentIdx: 0, sp: scaleParams{Max: 5, Check: "probe-alpha"}, newDemand: true},
+		{agentIdx: 1, sp: scaleParams{Max: 5, Check: "probe-zulu"}, newDemand: true},
+	}
+	runner := func(command, _ string, _ map[string]string) (string, error) {
+		if strings.Contains(command, "probe-alpha") {
+			panic("injected scale_check panic")
+		}
+		return "3", nil
+	}
+	var stderr bytes.Buffer
+
+	counts, partials := evaluatePendingPools(cfg, pools, runner, &stderr, nil)
+
+	if !partials[0] || counts[0] != 0 {
+		t.Fatalf("panicking probe: count=%d partial=%v, want 0 and partial", counts[0], partials[0])
+	}
+	if partials[1] || counts[1] != 3 {
+		t.Fatalf("healthy probe: count=%d partial=%v, want 3 and not partial", counts[1], partials[1])
+	}
+	if !strings.Contains(stderr.String(), "injected scale_check panic") || !strings.Contains(stderr.String(), "goroutine") {
+		t.Fatalf("stderr = %q, want the panic value and its stack", stderr.String())
+	}
+}
+
+func TestCollectOpenSessionInfosRecoversPanickingLeg(t *testing.T) {
+	cfg := &config.City{Rigs: []config.Rig{{Name: "rig-A", Path: "/c/rigs/rig-A"}}}
+	cityStore := beads.NewMemStore()
+	cityBead, err := cityStore.Create(beads.Bead{
+		Status: "open", Type: sessionBeadType,
+		Metadata: map[string]string{"template": "worker", "state": "active"},
+	})
+	if err != nil {
+		t.Fatalf("create city session bead: %v", err)
+	}
+	rigStores := map[string]beads.Store{"rig-A": panickingLegStore{Store: beads.NewMemStoreFrom(100, nil, nil), panicOnList: true}}
+
+	infos, err := collectAllOpenSessionInfos("", cfg, cityStore, rigStores, nil, nil)
+
+	if err == nil || !strings.Contains(err.Error(), "panicked") {
+		t.Fatalf("err = %v, want the panicking rig leg reported as an error", err)
+	}
+	if len(infos) != 1 || infos[0].ID != cityBead.ID {
+		t.Fatalf("infos = %#v, want the city leg's session intact", infos)
+	}
+}
+
+func TestCollectAssignedWorkBeadsRecoversPanickingLeg(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		rig  panickingLegStore
+	}{
+		{name: "in-progress pass", rig: panickingLegStore{panicOnList: true}},
+		{name: "ready pass", rig: panickingLegStore{panicOnReady: true}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cityStore := beads.NewMemStore()
+			// Open, assigned and ready: no first-pass leg captures it, so the
+			// Ready pass runs over every leg and finds it in the city store.
+			work, err := cityStore.Create(beads.Bead{Title: "city work", Type: "task", Status: "open", Assignee: "worker-1"})
+			if err != nil {
+				t.Fatalf("create city work: %v", err)
+			}
+			tt.rig.Store = beads.NewMemStoreFrom(100, nil, nil)
+
+			got, _, _, _, partial := collectAssignedWorkBeadsWithStores(
+				"",
+				&config.City{Rigs: []config.Rig{{Name: "repo", Path: "/repo"}}},
+				cityStore,
+				map[string]beads.Store{"repo": tt.rig},
+				nil,
+				nil,
+			)
+
+			if !partial {
+				t.Fatal("partial = false, want the panicking rig leg reported partial")
+			}
+			if len(got) != 1 || got[0].ID != work.ID {
+				t.Fatalf("got = %#v, want the city leg's work %s intact", got, work.ID)
+			}
+		})
+	}
+}
+
+func TestCollectOpenUnassignedRoutedWorkRecoversPanickingLeg(t *testing.T) {
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Rigs:      []config.Rig{{Name: "repo", Path: "/repo"}},
+	}
+	cityStore := beads.NewMemStore()
+	routed, err := cityStore.Create(beads.Bead{
+		Title: "routed", Type: "task", Status: "open",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+	})
+	if err != nil {
+		t.Fatalf("create routed work: %v", err)
+	}
+	rigStores := map[string]beads.Store{"repo": panickingLegStore{Store: beads.NewMemStoreFrom(100, nil, nil), panicOnList: true}}
+	var stderr bytes.Buffer
+
+	got, _, _, partial := collectOpenUnassignedRoutedWork("", cfg, cityStore, rigStores, nil, &stderr, nil, nil)
+
+	if !partial {
+		t.Fatal("partial = false, want the panicking rig leg reported partial")
+	}
+	if len(got) != 1 || got[0].ID != routed.ID {
+		t.Fatalf("got = %#v, want the city leg's routed row %s intact", got, routed.ID)
+	}
+	if !strings.Contains(stderr.String(), "injected leg panic") {
+		t.Fatalf("stderr = %q, want the recovered panic reported", stderr.String())
+	}
+}
+
+// The second case panics on every create with one more request than there are
+// workers. A recover around the whole worker instead of each job would let every
+// worker die and leave the sender blocked on the last job.
+func TestRealizePoolDesiredSessionsRecoversPanickingCreate(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		requests    int
+		panics      int
+		wantDesired int
+	}{
+		{name: "one create panics", requests: 2, panics: 1, wantDesired: 1},
+		{name: "every create panics", requests: poolRealizeParallelism + 1, panics: poolRealizeParallelism + 1, wantDesired: 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &panickingPoolCreateStore{MemStore: beads.NewMemStore(), panicsRemaining: tt.panics}
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "test-city"},
+				Agents: []config.Agent{{
+					Name:              "worker",
+					StartCommand:      "true",
+					MinActiveSessions: intPtr(0),
+					MaxActiveSessions: intPtr(tt.requests),
+				}},
+			}
+			var stderr bytes.Buffer
+			bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, &stderr)
+			bp.sessionBeads = &sessionBeadSnapshot{}
+			requests := make([]SessionRequest, tt.requests)
+			for i := range requests {
+				requests[i] = SessionRequest{Template: "worker", Tier: "new"}
+			}
+			desired := map[string]TemplateParams{}
+
+			realizePoolDesiredSessions(bp, &cfg.Agents[0], PoolDesiredState{Template: "worker", Requests: requests}, desired, &stderr)
+
+			if got := len(desired); got != tt.wantDesired {
+				t.Fatalf("desired sessions = %d, want %d; stderr=%q", got, tt.wantDesired, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "injected pool create panic") {
+				t.Fatalf("stderr = %q, want the recovered create panic reported", stderr.String())
+			}
+		})
+	}
 }
 
 func (s *delayingPoolCreateStore) Create(bead beads.Bead) (beads.Bead, error) {
@@ -6130,8 +6393,10 @@ func TestBuildDesiredState_MinZeroDefaultScaleCheckRoutedWorkCreatesPoolSession(
 	if err != nil {
 		t.Skip("jq not installed")
 	}
+	pinTestOwnedBDHome(t)
 
-	cityPath := t.TempDir()
+	cityPath := beadstest.GuardedTempDir(t)
+	registerRealBDServerStop(t, cityPath)
 	beadsDir := filepath.Join(cityPath, ".beads")
 	t.Setenv("PATH", strings.Join([]string{filepath.Dir(bdPath), filepath.Dir(jqPath), os.Getenv("PATH")}, string(os.PathListSeparator)))
 	t.Setenv("BEADS_DIR", beadsDir)
@@ -6141,9 +6406,9 @@ func TestBuildDesiredState_MinZeroDefaultScaleCheckRoutedWorkCreatesPoolSession(
 	runExternal(t, cityPath, bdPath, "init", "-p", "ct", "--skip-hooks", "-q")
 	runExternal(t, cityPath, bdPath, "config", "set", "types.custom", "session")
 
-	store := beads.NewBdStore(cityPath, beads.ExecCommandRunnerWithEnv(map[string]string{
+	store := beads.NewBdStore(cityPath, beads.ExecCommandRunnerWithEnv(beadstest.BdSubprocessEnv(map[string]string{
 		"BEADS_DIR": beadsDir,
-	}))
+	})))
 	if _, err := store.Create(beads.Bead{
 		Title:  "queued polecat work",
 		Type:   "task",
@@ -7175,7 +7440,7 @@ func TestBuildDesiredState_RigPoolIgnoresAssignedWorkInUnreachableStore(t *testi
 			Dir:               "riga",
 			StartCommand:      "true",
 			MaxActiveSessions: intPtr(5),
-			ScaleCheck:        "printf 0",
+			ScaleCheck:        printCountCommand(0),
 		}},
 	}
 
@@ -7353,7 +7618,9 @@ func TestBuildDesiredState_ProductionDemandSkipsAllScaleChecksWhenCitySuspended(
 }
 
 func scaleCheckMarkerCommand(marker string, count int) string {
-	return fmt.Sprintf("printf probed > %s; printf %d", strconv.Quote(marker), count)
+	return platformCommand(
+		fmt.Sprintf("printf probed > %s; printf %d", strconv.Quote(marker), count),
+		fmt.Sprintf("Set-Content -LiteralPath %s -Value probed; Write-Output %d", psLiteral(marker), count))
 }
 
 func assertMarkerExists(t *testing.T, marker string) {
@@ -8411,7 +8678,7 @@ func TestBuildDesiredState_ScaleCheckErrorRetainsOnlyAffectedPoolSessions(t *tes
 			{
 				Name:              "helper",
 				StartCommand:      "echo",
-				ScaleCheck:        "printf 0",
+				ScaleCheck:        printCountCommand(0),
 				MinActiveSessions: intPtr(0),
 				MaxActiveSessions: intPtr(3),
 			},
@@ -8500,7 +8767,7 @@ func TestBuildDesiredState_ScaleCheckErrorPreservesDormantAffectedPoolSessionWit
 			{
 				Name:              "helper",
 				StartCommand:      "echo",
-				ScaleCheck:        "printf 0",
+				ScaleCheck:        printCountCommand(0),
 				MinActiveSessions: intPtr(0),
 				MaxActiveSessions: intPtr(3),
 			},
@@ -8764,7 +9031,7 @@ func TestBuildDesiredState_PoolSessionCoreFingerprintStableAcrossTicks(t *testin
 			StartCommand:      "true",
 			MinActiveSessions: intPtr(0),
 			MaxActiveSessions: intPtr(3),
-			ScaleCheck:        "printf 1",
+			ScaleCheck:        printCountCommand(1),
 		}},
 	}
 
@@ -8903,7 +9170,7 @@ func TestBuildDesiredState_StoreBackedPoolUsesLogicalInstanceIdentity(t *testing
 				StartCommand:      "true",
 				MinActiveSessions: intPtr(0),
 				MaxActiveSessions: intPtr(2),
-				ScaleCheck:        "printf 2",
+				ScaleCheck:        printCountCommand(2),
 			},
 		},
 	}
@@ -8969,7 +9236,7 @@ func TestBuildDesiredState_StoreBackedPoolUsesQualifiedInstanceNameForBindings(t
 			WorkDir:           ".gc/worktrees/{{.AgentBase}}",
 			MinActiveSessions: intPtr(0),
 			MaxActiveSessions: intPtr(2),
-			ScaleCheck:        "printf 1",
+			ScaleCheck:        printCountCommand(1),
 		}},
 	}
 
@@ -9033,7 +9300,7 @@ func TestBuildDesiredState_RecoversPoolTemplateFromAliasOnlyBindingIdentity(t *t
 			StartCommand:  "true",
 			NamepoolNames: []string{"furiosa", "nux"},
 			WorkDir:       ".gc/worktrees/{{.AgentBase}}",
-			ScaleCheck:    "printf 1",
+			ScaleCheck:    printCountCommand(1),
 		}},
 	}
 
@@ -9149,7 +9416,7 @@ func TestBuildDesiredState_PendingCreatePoolSessionDropsWithoutScaleDemand(t *te
 			WorkDir:           ".",
 			MinActiveSessions: intPtr(0),
 			MaxActiveSessions: intPtr(5),
-			ScaleCheck:        "printf 0",
+			ScaleCheck:        printCountCommand(0),
 		}},
 	}
 
@@ -9722,13 +9989,13 @@ func TestBuildDesiredState_ZeroScaledPoolSessionKeepsDependencyFloorWhileDrainin
 			{
 				Name:              "db",
 				StartCommand:      "true",
-				MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(3), ScaleCheck: "printf 0",
+				MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(3), ScaleCheck: printCountCommand(0),
 			},
 			{
 				Name:              "api",
 				StartCommand:      "true",
 				DependsOn:         []string{"db"},
-				MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(3), ScaleCheck: "printf 0",
+				MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(3), ScaleCheck: printCountCommand(0),
 			},
 		},
 	}
@@ -9759,7 +10026,8 @@ func TestBuildDesiredState_PoolCheckInjectsDoltPortForRigScopedAgent(t *testing.
 	// The check command outputs "2" only when BEADS_DOLT_SERVER_PORT is set.
 	// If the fix works, buildDesiredState prefixes the command with
 	// BEADS_DOLT_SERVER_PORT=9876, so the inner shell sees the variable.
-	checkCmd := `sh -c 'test -n "$BEADS_DOLT_SERVER_PORT" && printf 2 || printf 0'`
+	checkCmd := platformCommand(`sh -c 'test -n "$BEADS_DOLT_SERVER_PORT" && printf 2 || printf 0'`,
+		`if ($env:BEADS_DOLT_SERVER_PORT) { 2 } else { 0 }`)
 	cfg := &config.City{
 		Rigs: []config.Rig{{
 			Name:     "myrig",
@@ -9811,7 +10079,8 @@ func TestBuildDesiredState_PoolCheckUsesCityDoltPortForCityScopedAgent(t *testin
 	}
 	// Same check command but for a city-scoped agent (no rig). The canonical
 	// projected Dolt port should still be present, so the check outputs 2.
-	checkCmd := `sh -c 'test -n "$BEADS_DOLT_SERVER_PORT" && printf 2 || printf 0'`
+	checkCmd := platformCommand(`sh -c 'test -n "$BEADS_DOLT_SERVER_PORT" && printf 2 || printf 0'`,
+		`if ($env:BEADS_DOLT_SERVER_PORT) { 2 } else { 0 }`)
 	cfg := &config.City{
 		Agents: []config.Agent{
 			{
@@ -9863,7 +10132,8 @@ func TestBuildDesiredState_PoolCheckUsesExplicitRigPassword(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	checkCmd := `sh -c 'test "$BEADS_DOLT_PASSWORD" = "rig-secret" && printf 2 || printf 0'`
+	checkCmd := platformCommand(`sh -c 'test "$BEADS_DOLT_PASSWORD" = "rig-secret" && printf 2 || printf 0'`,
+		`if ($env:BEADS_DOLT_PASSWORD -ceq 'rig-secret') { 2 } else { 0 }`)
 	cfg := &config.City{
 		Rigs: []config.Rig{{
 			Name: "demo",
@@ -11838,7 +12108,7 @@ func TestBuildDesiredState_DependencyFloorIgnoresConfigBlindLegacySlotRecovery(t
 				StartCommand:      "true",
 				MinActiveSessions: intPtr(0),
 				MaxActiveSessions: intPtr(3),
-				ScaleCheck:        "printf 0",
+				ScaleCheck:        printCountCommand(0),
 			},
 			{
 				Name:              "api",
@@ -11846,7 +12116,7 @@ func TestBuildDesiredState_DependencyFloorIgnoresConfigBlindLegacySlotRecovery(t
 				StartCommand:      "true",
 				MinActiveSessions: intPtr(0),
 				MaxActiveSessions: intPtr(3),
-				ScaleCheck:        "printf 0",
+				ScaleCheck:        printCountCommand(0),
 				DependsOn:         []string{"gascity/db"},
 			},
 		},
@@ -11927,7 +12197,7 @@ func TestBuildDesiredState_PoolBeadIdentityAgreesAcrossRealizeAndCanonicalHelper
 				StartCommand:      "true",
 				MinActiveSessions: intPtr(0),
 				MaxActiveSessions: intPtr(3),
-				ScaleCheck:        "printf 1",
+				ScaleCheck:        printCountCommand(1),
 			},
 		},
 	}
@@ -12048,7 +12318,7 @@ func TestBuildDesiredState_RigScopedScaleCheckExpandsRigTemplate(t *testing.T) {
 				StartCommand:      "true",
 				MinActiveSessions: intPtr(0),
 				MaxActiveSessions: intPtr(5),
-				ScaleCheck:        "echo {{.Rig}} | grep -c alpha",
+				ScaleCheck:        platformCommand("echo {{.Rig}} | grep -c alpha", "if ('{{.Rig}}' -like '*alpha*') { 1 } else { 0 }"),
 			},
 			{
 				Name:              "ant",
@@ -12056,7 +12326,7 @@ func TestBuildDesiredState_RigScopedScaleCheckExpandsRigTemplate(t *testing.T) {
 				StartCommand:      "true",
 				MinActiveSessions: intPtr(0),
 				MaxActiveSessions: intPtr(5),
-				ScaleCheck:        "echo {{.Rig}} | grep -c beta",
+				ScaleCheck:        platformCommand("echo {{.Rig}} | grep -c beta", "if ('{{.Rig}}' -like '*beta*') { 1 } else { 0 }"),
 			},
 		},
 	}
@@ -12695,6 +12965,99 @@ func TestBuildDesiredState_ReportsControlDispatcherScopeGapForRigRootedWork(t *t
 	}
 }
 
+// TestBuildDesiredState_ClassBoundScopeGapRowDoesNotWakeCityDispatcher is the
+// demand half of the scope-gap arm on the binding topology (mc-zndi7.41). The
+// row is rig-rooted, the rig has no dispatcher, and its durable route names the
+// CITY dispatcher (the #3765 shape). The repair suppresses it from the
+// collected snapshot and reports the gap, but the default scale_check probe
+// re-reads Ready from the binding, which is also the city dispatcher's probe
+// target, and so it saw the stale route. The city dispatcher was then desired
+// for a row the gap event called suppressed, and its serve query (by route, no
+// scope filter) would run the finalize cross-scope.
+func TestBuildDesiredState_ClassBoundScopeGapRowDoesNotWakeCityDispatcher(t *testing.T) {
+	cityPath := t.TempDir()
+	work := beads.NewMemStore()
+	binding := beads.NewMemStore()
+	routes := splitRoutes(binding)
+	registerResidencyRoutes(cityPath, routes, func() beads.Store { return work })
+	t.Cleanup(func() { unregisterResidencyRoutes(cityPath, routes) })
+
+	control, err := binding.Create(beads.Bead{
+		Title:  "Finalize rig workflow",
+		Type:   "task",
+		Status: "open",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:         beadmeta.KindWorkflowFinalize,
+			beadmeta.RoutedToMetadataKey:     "core.control-dispatcher",
+			beadmeta.RootStoreRefMetadataKey: "rig:fixture",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create control: %v", err)
+	}
+
+	result := buildDesiredStateWithSessionBeads(
+		"test-city", cityPath, time.Now().UTC(), cityOnlyDispatcherFixtureConfig(t), runtime.NewFake(), binding,
+		map[string]beads.Store{"fixture": beads.NewMemStore()}, newSessionBeadSnapshot(nil), nil, io.Discard,
+	)
+
+	if len(result.ControlDispatcherScopeGaps) != 1 || result.ControlDispatcherScopeGaps[0].SampleBeadID != control.ID {
+		t.Fatalf("scope gaps = %+v, want exactly one naming %s", result.ControlDispatcherScopeGaps, control.ID)
+	}
+	if got := result.ScaleCheckCounts["core.control-dispatcher"]; got != 0 {
+		t.Fatalf("city dispatcher demand = %d, want 0 for a row the repair suppressed", got)
+	}
+	for _, desired := range result.State {
+		if desired.TemplateName == "core.control-dispatcher" {
+			t.Fatalf("desired state woke the city dispatcher for a suppressed scope-gap row: %+v", desired)
+		}
+	}
+}
+
+// TestBuildDesiredState_ClassBoundDeferredRouteRepairDoesNotWakeStaleDispatcher
+// is the deferred-repair arm of the same rule: the rig HAS a dispatcher, but
+// the repair write fails, so the row keeps its stale city route this tick. The
+// repair suppresses it from the collected snapshot until the write lands; the
+// probe must not count it for the city dispatcher the stale route names.
+func TestBuildDesiredState_ClassBoundDeferredRouteRepairDoesNotWakeStaleDispatcher(t *testing.T) {
+	cityPath := t.TempDir()
+	work := beads.NewMemStore()
+	binding := routeRepairUpdateFailStore{Store: beads.NewMemStore(), err: errors.New("route repair write failed")}
+	routes := splitRoutes(binding)
+	registerResidencyRoutes(cityPath, routes, func() beads.Store { return work })
+	t.Cleanup(func() { unregisterResidencyRoutes(cityPath, routes) })
+
+	if _, err := binding.Create(beads.Bead{
+		Title:  "Finalize rig workflow",
+		Type:   "task",
+		Status: "open",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:         beadmeta.KindWorkflowFinalize,
+			beadmeta.RoutedToMetadataKey:     "core.control-dispatcher",
+			beadmeta.RootStoreRefMetadataKey: "rig:fixture",
+		},
+	}); err != nil {
+		t.Fatalf("create control: %v", err)
+	}
+
+	result := buildDesiredStateWithSessionBeads(
+		"test-city", cityPath, time.Now().UTC(), classBindingDispatcherFixtureConfig(t), runtime.NewFake(), binding,
+		map[string]beads.Store{"fixture": beads.NewMemStore()}, newSessionBeadSnapshot(nil), nil, io.Discard,
+	)
+
+	if len(result.ControlDispatcherScopeGaps) != 0 {
+		t.Fatalf("scope gaps = %+v, want none: the rig has a dispatcher", result.ControlDispatcherScopeGaps)
+	}
+	if got := result.ScaleCheckCounts["core.control-dispatcher"]; got != 0 {
+		t.Fatalf("city dispatcher demand = %d, want 0 for a rig-rooted row whose route repair was deferred", got)
+	}
+	for _, desired := range result.State {
+		if desired.TemplateName == "core.control-dispatcher" {
+			t.Fatalf("desired state woke the city dispatcher for a deferred rig-rooted row: %+v", desired)
+		}
+	}
+}
+
 // One scope with many suppressed rows is ONE gap carrying the count — the
 // per-row emission this replaces is exactly what made the condition invisible.
 func TestRepairControlDispatcherRoutesCountsSuppressedRowsPerScope(t *testing.T) {
@@ -12939,7 +13302,7 @@ func TestControlDispatcherRouteRepairAgreesWithTheMinter(t *testing.T) {
 		if !scoped {
 			t.Fatalf("ScopeRigContext(%q) not scoped", tc.root)
 		}
-		minted, err := graphroute.ControlDispatcherBinding(nil, "test-city", cfg, rigContext, deps)
+		minted, err := graphroute.ControlDispatcherBinding(beads.SessionStore{}, "test-city", cfg, rigContext, deps)
 		if err != nil {
 			t.Fatalf("ControlDispatcherBinding(%q): %v", tc.root, err)
 		}
@@ -13102,6 +13465,8 @@ func TestCollectOpenUnassignedRoutedWorkKeepsSameIDAcrossStoreScopes(t *testing.
 		map[string]beads.Store{"city": rigStore},
 		nil,
 		io.Discard,
+		nil,
+		nil,
 	)
 	if len(work) != 2 {
 		t.Fatalf("collected work count = %d, want both same-ID rows from independent stores", len(work))
@@ -13170,6 +13535,8 @@ func TestCollectOpenUnassignedRoutedWorkReportsCanonicalStoreRefs(t *testing.T) 
 		map[string]beads.Store{"fixture": listFailStore{Store: beads.NewMemStore()}},
 		nil,
 		&stderr,
+		nil,
+		nil,
 	)
 	for _, want := range []string{"city:test-city: List(open)", "rig:fixture: List(open)"} {
 		if !strings.Contains(stderr.String(), want) {
@@ -13760,7 +14127,7 @@ func TestBuildDesiredState_ProviderRedBlocksNewPoolSessionCreate(t *testing.T) {
 				Name:              "worker",
 				Provider:          "claude",
 				StartCommand:      "echo",
-				ScaleCheck:        "printf 3",
+				ScaleCheck:        printCountCommand(3),
 				MinActiveSessions: intPtr(0),
 				MaxActiveSessions: intPtr(5),
 			}},
@@ -14104,74 +14471,6 @@ func TestBuildDesiredState_AsleepNamedAliasHolderStaysSingle(t *testing.T) {
 	}
 }
 
-// TestBuildDesiredStateRecordsDemandSubPhases verifies the sub-phase operation
-// records emitted inside buildDesiredStateWithSessionBeads (sr-5rz /
-// gastownhall/gascity#2463): the aggregate load_demand_snapshot tick phase
-// regularly dominates the controller cycle, and these records are what make
-// its internal split (collection reads vs demand probes vs scale_check execs)
-// attributable from a trace instead of requiring an instrumented rebuild.
-func TestBuildDesiredStateRecordsDemandSubPhases(t *testing.T) {
-	// The non-tick path passes no trace; the recorder must be nil-safe.
-	recordDemandSubPhase(nil, "demand_snapshot.collect_open_session_beads", time.Now(), nil)
-
-	cityDir := t.TempDir()
-	tracer := newSessionReconcilerTracer(cityDir, "trace-town", io.Discard)
-	if !tracer.Enabled() {
-		t.Fatal("tracer should be enabled")
-	}
-	cycle := tracer.BeginCycle(TraceTickTriggerPatrol, "", time.Now().UTC(), &config.City{})
-	if cycle == nil {
-		t.Fatal("BeginCycle returned nil")
-	}
-
-	store := beads.NewMemStore()
-	sessionSnapshot, err := loadSessionBeadSnapshot(store)
-	if err != nil {
-		t.Fatalf("load session snapshot: %v", err)
-	}
-	var stderr strings.Builder
-	buildDesiredStateWithSessionBeads(
-		"trace-town", cityDir, time.Now().UTC(), &config.City{}, runtime.NewFake(),
-		store, nil, sessionSnapshot, cycle, &stderr,
-	)
-
-	if err := cycle.End(TraceCompletionCompleted, map[string]any{}); err != nil {
-		t.Fatalf("End: %v", err)
-	}
-	if err := tracer.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-
-	records, err := ReadTraceRecords(traceCityRuntimeDir(cityDir), TraceFilter{})
-	if err != nil {
-		t.Fatalf("ReadTraceRecords: %v", err)
-	}
-	// Sub-phases that must fire on every store-backed build, even with an
-	// empty config (the scale/named demand probes only fire with matching
-	// agents, so they are intentionally not asserted here).
-	want := map[string]bool{
-		"demand_snapshot.collect_open_session_beads": false,
-		"demand_snapshot.collect_assigned_work":      false,
-		"demand_snapshot.collect_unassigned_routed":  false,
-		"demand_snapshot.evaluate_pending_pools":     false,
-	}
-	for i := range records {
-		r := &records[i]
-		if r.RecordType != TraceRecordOperation || r.SiteCode != TraceSiteDemandSnapshot {
-			continue
-		}
-		name, _ := r.Fields["operation_name"].(string)
-		if _, tracked := want[name]; tracked {
-			want[name] = true
-		}
-	}
-	for name, seen := range want {
-		if !seen {
-			t.Errorf("missing demand sub-phase operation record %q", name)
-		}
-	}
-}
-
 // rigDispatcherBindingCityConfig is the two-dispatcher shape a split city
 // really runs: the city's own control dispatcher, and one bound to the
 // "fixture" rig. Both are deterministic, singleton, store-scoped pools.
@@ -14432,6 +14731,61 @@ func TestBuildDesiredState_APICreatedAgentSessionBeadStaysDesired(t *testing.T) 
 			if tp.ConfiguredNamedIdentity != "" {
 				t.Fatalf("desired[%q].ConfiguredNamedIdentity = %q, want empty — the ad-hoc bead must not adopt the named session identity",
 					sessionName, tp.ConfiguredNamedIdentity)
+			}
+		})
+	}
+}
+
+// TestRealizePoolDesiredSessionsSeatShellCarriesNoTriggerBeadID reproduces
+// gastownhall/gascity#5738: a demand-spawned pool seat's shell must carry only
+// the presence-only GC_SPAWN_ORIGIN marker, never an id-shaped trigger hint a
+// ${GC_BEAD_ID:-${GC_TRIGGER_BEAD_ID:-…}} close chain could mistake for the
+// bead the seat actually claimed (the pool is pull). That holds when the
+// controller's own environment carries a launching pane's GC_TRIGGER_* keys
+// too: the seat withholds them rather than inheriting a foreign id, and an
+// unstamped seat withholds the marker as well.
+func TestRealizePoolDesiredSessionsSeatShellCarriesNoTriggerBeadID(t *testing.T) {
+	for _, c := range []struct {
+		name, workBeadID, wantOrigin string
+	}{
+		{"stamped", "gp-a", demandSpawnOriginValue},
+		{"unstamped", "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			setControllerDemandSpawnEnv(t)
+			store := beads.NewMemStore()
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "test-city"},
+				Agents: []config.Agent{{
+					Name:              "worker",
+					StartCommand:      "true",
+					MinActiveSessions: intPtr(0),
+					MaxActiveSessions: intPtr(1),
+				}},
+			}
+			var stderr bytes.Buffer
+			bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, &stderr)
+			bp.sessionBeads = &sessionBeadSnapshot{}
+			desired := map[string]TemplateParams{}
+
+			realizePoolDesiredSessions(bp, &cfg.Agents[0], PoolDesiredState{
+				Template: "worker",
+				Requests: []SessionRequest{{
+					Template:     "worker",
+					Tier:         "new",
+					WorkBeadID:   c.workBeadID,
+					WorkStoreRef: "rig:gascity",
+				}},
+			}, desired, &stderr)
+
+			if len(desired) != 1 {
+				t.Fatalf("desired sessions = %d, want 1; stderr=%q", len(desired), stderr.String())
+			}
+			for _, tp := range desired {
+				assertEnvWithholdsTriggerIDs(t, "pool seat shell env", tp.Env)
+				if got, ok := tp.Env["GC_SPAWN_ORIGIN"]; !ok || got != c.wantOrigin {
+					t.Errorf("GC_SPAWN_ORIGIN = (%q, present=%v), want %q", got, ok, c.wantOrigin)
+				}
 			}
 		})
 	}

@@ -165,7 +165,11 @@ func TestDisableAndPurgeBoundsInitialAndPostUploaderStateLocks(t *testing.T) {
 
 	t.Run("post-uploader state lock", func(t *testing.T) {
 		home, service, _ := newRecordServiceFixture(t, testEventIDThree)
-		service.deps.disableStateWait = 100 * time.Millisecond
+		// The initial state lock is uncontended and must be acquired, so it gets a
+		// floor-sized bound (TESTING.md "Test deadline rule"); only the final wait,
+		// which this test holds the lock against, is the 100ms subject.
+		service.deps.disableStateWait = 2 * testutil.GoroutineRaceTimeout
+		service.deps.disableFinalStateWait = 100 * time.Millisecond
 		atUploader := make(chan struct{})
 		releaseUploaderAttempt := make(chan struct{})
 		service.deps.beforeDisableUploaderLock = func() {
@@ -188,7 +192,14 @@ func TestDisableAndPurgeBoundsInitialAndPostUploaderStateLocks(t *testing.T) {
 			t.Fatal(err)
 		}
 		close(releaseUploaderAttempt)
-		outcome := receivePurgeCall(t, call)
+		// Within the floor: only the 100ms final bound can end the wait this early;
+		// the initial bound (20s) and the default (12s) cannot.
+		var outcome purgeCallResult
+		select {
+		case outcome = <-call:
+		case <-time.After(testutil.GoroutineRaceTimeout):
+			t.Fatal("post-uploader state wait outlived its 100ms bound")
+		}
 		requirePurgeErrorClass(t, outcome.err, PurgeErrorStorage)
 		if outcome.result.Outcome != PurgeCleanupPending || !outcome.result.DisabledDurable {
 			t.Fatalf("post-uploader state timeout = %+v err=%v", outcome.result, outcome.err)
@@ -196,6 +207,65 @@ func TestDisableAndPurgeBoundsInitialAndPostUploaderStateLocks(t *testing.T) {
 		if outcome.result.IncompletePhase != PurgeIncompleteLocalCleanup || outcome.result.ManualCleanupRequired ||
 			outcome.result.ManualCleanupReason != PurgeManualCleanupNone {
 			t.Fatalf("post-uploader state timeout guidance = %+v", outcome.result)
+		}
+		if after := readStateFixture(t, home); after != pending {
+			t.Fatalf("post-uploader timeout changed owner:\nbefore=%#v\nafter=%#v", pending, after)
+		}
+		if closeErr := errors.Join(locked.Release(), root.Close()); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+	})
+
+	t.Run("post-uploader state lock after a slow initial lock", func(t *testing.T) {
+		home, service, _ := newRecordServiceFixture(t, testEventIDThree)
+		service.deps.disableStateWait = 2 * testutil.GoroutineRaceTimeout
+		service.deps.disableFinalStateWait = 100 * time.Millisecond
+		// One slow syscall on the uncontended initial state lock, standing in for a
+		// loaded host: the hook runs before the lock's deadline check.
+		var slowed atomic.Bool
+		prior := service.deps.storageHooks.beforeMetadataAttempt
+		service.deps.storageHooks.beforeMetadataAttempt = func(path string) error {
+			if filepath.Base(path) == stateLockName && slowed.CompareAndSwap(false, true) {
+				time.Sleep(250 * time.Millisecond)
+			}
+			if prior != nil {
+				return prior(path)
+			}
+			return nil
+		}
+		atUploader := make(chan struct{})
+		releaseUploaderAttempt := make(chan struct{})
+		service.deps.beforeDisableUploaderLock = func() {
+			close(atUploader)
+			<-releaseUploaderAttempt
+		}
+		call := startDisableAndPurge(t, service)
+		select {
+		case <-atUploader:
+		case early := <-call:
+			t.Fatalf("DisableAndPurge returned before the uploader phase: %v", early.err)
+		case <-time.After(hangBudget):
+			t.Fatal("off did not reach uploader phase")
+		}
+		pending := readStateFixture(t, home)
+		if pending.Preference != preferenceDisabled || pending.CleanupKind != cleanupDisable {
+			t.Fatalf("post-uploader contention state = %#v", pending)
+		}
+		root := mustOpenMutableRoot(t, home)
+		locked, err := root.acquireLock(context.Background(), stateLockName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		close(releaseUploaderAttempt)
+		var outcome purgeCallResult
+		select {
+		case outcome = <-call:
+		case <-time.After(testutil.GoroutineRaceTimeout):
+			t.Fatal("post-uploader state wait outlived its 100ms bound")
+		}
+		requirePurgeErrorClass(t, outcome.err, PurgeErrorStorage)
+		if outcome.result.Outcome != PurgeCleanupPending || !outcome.result.DisabledDurable {
+			t.Fatalf("post-uploader state timeout = %+v err=%v", outcome.result, outcome.err)
 		}
 		if after := readStateFixture(t, home); after != pending {
 			t.Fatalf("post-uploader timeout changed owner:\nbefore=%#v\nafter=%#v", pending, after)
@@ -1425,7 +1495,7 @@ func TestDisableAndPurgeExactTokenConflictAndPeerCleanRecovery(t *testing.T) {
 			// Peer setup under the barrier can stretch under make test -p=N CPU
 			// contention; keep the quiescence budget above GoroutineRaceTimeout.
 			service.deps.disableUploaderWait = 2 * testutil.GoroutineRaceTimeout
-			call := startDisableAndPurge(t, service)
+			call := startDisableAndPurgeAtUploaderBarrier(t, service)
 			owner := waitForMetricsState(t, home, func(state persistedState) bool {
 				return state.Preference == preferenceDisabled && state.CleanupKind == cleanupDisable
 			})
@@ -1750,7 +1820,7 @@ func TestDisableAndPurgeRejectsUnprovenPeerSuccessor(t *testing.T) {
 			}
 			deps.disableUploaderWait = 2 * testutil.GoroutineRaceTimeout
 			service := mustOpenTestService(t, deps)
-			call := startDisableAndPurge(t, service)
+			call := startDisableAndPurgeAtUploaderBarrier(t, service)
 			owner := waitForMetricsState(t, home, func(state persistedState) bool {
 				return state.Preference == preferenceDisabled && state.CleanupKind == cleanupDisable
 			})
@@ -1827,7 +1897,7 @@ func TestDisableAndPurgeRejectsPeerSuccessorReplacedDuringCleanProof(t *testing.
 		return nil
 	}
 	service := mustOpenTestService(t, deps)
-	call := startDisableAndPurge(t, service)
+	call := startDisableAndPurgeAtUploaderBarrier(t, service)
 	owner := waitForMetricsState(t, home, func(state persistedState) bool {
 		return state.Preference == preferenceDisabled && state.CleanupKind == cleanupDisable
 	})
@@ -1852,7 +1922,8 @@ func TestDisableAndPurgeRejectsPeerSuccessorReplacedDuringCleanProof(t *testing.
 		t.Fatalf("replace peer successor during proof: %v", replaceErr)
 	}
 	if !replaced.Load() {
-		t.Fatal("peer successor was not replaced during the clean-tree proof")
+		t.Fatalf("peer successor was not replaced during the clean-tree proof; purge outcome = %+v err = %v",
+			outcome.result, outcome.err)
 	}
 	requirePurgeErrorClass(t, outcome.err, PurgeErrorStateChanged)
 	if outcome.result.Outcome != PurgeCleanupPending || !outcome.result.DisabledDurable {
@@ -2282,6 +2353,22 @@ func startDisableAndPurge(t *testing.T, service *Service) <-chan purgeCallResult
 		result <- purgeCallResult{result: purge, err: err}
 	}()
 	return result
+}
+
+// startDisableAndPurgeAtUploaderBarrier starts DisableAndPurge and returns
+// once it is about to wait for the uploader lock. The disable record becomes
+// visible the moment beginDisable renames it into place, but beginDisable still
+// syncs and reads it back under the state lock. A test that plays a peer by
+// writing config without that lock must wait for this point, or its write can
+// land inside beginDisable's read-back window and fail the purge at
+// disable-write instead of reaching the post-barrier peer checks.
+func startDisableAndPurgeAtUploaderBarrier(t *testing.T, service *Service) <-chan purgeCallResult {
+	t.Helper()
+	attempts := make(chan struct{}, 1)
+	service.deps.beforeDisableUploaderLock = func() { attempts <- struct{}{} }
+	call := startDisableAndPurge(t, service)
+	receiveUploaderAttempt(t, attempts)
+	return call
 }
 
 // waitForTestArm blocks until armed is closed, or until hangBudget, so a

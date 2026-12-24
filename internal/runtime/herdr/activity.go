@@ -93,12 +93,19 @@ type activityTracker struct {
 	cancel    context.CancelFunc
 	done      chan struct{} // closed when the run loop has fully exited
 	now       func() time.Time
+	// bound and prove let poll attribute Raw-launched sessions, which herdr
+	// lists without a registry name: bound reads a fresh snapshot of the
+	// bound sessions, prove is the read-only ownership proof of one candidate.
+	// start sets both before the seed poll; nil attributes nothing.
+	bound func() []boundSession
+	prove func(ctx context.Context, name, pane string) bool
 }
 
 // start seeds the map synchronously and launches the tracking loop, once.
 // Every caller of the first wave blocks on the seed, so no consumer ever
 // reads a cold zero for a session that is observably live. seedName is the
-// session the caller actually wants: herdr's own agent detection can lag
+// herdr registry name (herdrAgentName form, the key entries are stored
+// under) of the session the caller actually wants: herdr's own agent detection can lag
 // pane creation by a poll or two, so the seed retries until seedName appears
 // or the retry budget elapses, rather than trusting a single poll.
 func (a *activityTracker) start(p *Provider, seedName string) {
@@ -107,6 +114,7 @@ func (a *activityTracker) start(p *Provider, seedName string) {
 		if a.now == nil {
 			a.now = time.Now
 		}
+		a.bound, a.prove = p.boundSessions, p.proveBinding
 		a.mu.Unlock()
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
@@ -229,6 +237,35 @@ func (a *activityTracker) reconcileLoop(ctx context.Context, events <-chan runti
 	}
 }
 
+// provenRawKeys maps the pane id of each Raw candidate in agents to its entry
+// key (the herdrAgentName form, which GetLastActivity reads by) when a fresh
+// ownership proof holds. The candidate stage (rawFillCandidates) and the proof
+// run at every poll against a fresh sidecar snapshot, with nothing carried
+// over, so a cleared, rebound or reused binding reads as unobserved by the next
+// poll. The proofs share one activityPollTimeout deadline of their own: a
+// probe that hangs ends there, and the unproven entry is simply absent.
+func (a *activityTracker) provenRawKeys(ctx context.Context, agents []agentInfo) map[string]string {
+	a.mu.Lock()
+	bound, prove := a.bound, a.prove
+	a.mu.Unlock()
+	if bound == nil || prove == nil {
+		return nil
+	}
+	fills := rawFillCandidates(agents, bound())
+	if len(fills) == 0 {
+		return nil
+	}
+	pctx, cancel := context.WithTimeout(ctx, activityPollTimeout)
+	defer cancel()
+	keys := make(map[string]string, len(fills))
+	for _, f := range fills {
+		if prove(pctx, f.session, f.pane) {
+			keys[f.pane] = herdrAgentName(f.session)
+		}
+	}
+	return keys
+}
+
 // poll reconciles the map against one agent.list snapshot. Stamps: first
 // observation, any status change, and — only for status "unknown" — a moved
 // output revision. A failed poll keeps the previous state untouched.
@@ -239,16 +276,23 @@ func (a *activityTracker) poll(ctx context.Context, c *client) {
 	if err != nil {
 		return
 	}
+	// Proofs run before the commit lock is taken, so a slow probe never blocks
+	// a GetLastActivity read.
+	raw := a.provenRawKeys(ctx, agents)
 	now := a.now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	next := make(map[string]activityEntry, len(agents))
 	for _, ag := range agents {
-		if ag.Name == "" {
+		key := ag.Name
+		if key == "" {
+			key = raw[ag.PaneID]
+		}
+		if key == "" {
 			continue
 		}
 		status := normalizeAgentState(ag.AgentStatus)
-		prev, seen := a.entries[ag.Name]
+		prev, seen := a.entries[key]
 		e := activityEntry{status: status, revision: ag.Revision, stamp: prev.stamp}
 		switch {
 		case !seen:
@@ -258,7 +302,7 @@ func (a *activityTracker) poll(ctx context.Context, c *client) {
 		case status == agentStatusUnknown && ag.Revision != prev.revision:
 			e.stamp = now
 		}
-		next[ag.Name] = e
+		next[key] = e
 	}
 	a.entries = next
 }

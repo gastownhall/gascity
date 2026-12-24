@@ -36,13 +36,18 @@ const tailChunkSize = 64 * 1024
 
 // ExtractTailMeta reads the last portion of a session file to extract
 // model and context usage without full DAG resolution. Returns nil (no
-// error) if the file has no usable data.
+// error) if the file has no usable data. A gc ACP capture (IsACPCapturePath)
+// yields only activity, derived from its JSON-RPC prompt/response pairing.
 func ExtractTailMeta(path string) (*TailMeta, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close() //nolint:errcheck // best-effort close on read-only file
+
+	if IsACPCapturePath(path) {
+		return extractACPCaptureTailMeta(f)
+	}
 
 	data, startsMidLine, err := readTail(f)
 	if err != nil {
@@ -118,7 +123,10 @@ func readTailWindow(r io.ReadSeeker, n int64) ([]byte, bool, bool, error) {
 }
 
 // readTailWindowAt is readTailWindow against a size snapshot the caller already
-// took.
+// took. The read is bounded to that snapshot: bytes appended after the caller
+// measured size are not part of the window, so two windows derived from one
+// snapshot never count the same appended bytes twice. A file that shrank below
+// the snapshot yields the shorter data that is actually there.
 func readTailWindowAt(r io.ReadSeeker, size, n int64) ([]byte, bool, bool, error) {
 	offset := size - n
 	if offset < 0 {
@@ -127,7 +135,7 @@ func readTailWindowAt(r io.ReadSeeker, size, n int64) ([]byte, bool, bool, error
 	if _, err := r.Seek(offset, io.SeekStart); err != nil {
 		return nil, false, false, err
 	}
-	data, err := io.ReadAll(r)
+	data, err := io.ReadAll(io.LimitReader(r, size-offset))
 	if err != nil {
 		return nil, false, false, err
 	}
@@ -294,7 +302,7 @@ func isInterruptMessage(message json.RawMessage) bool {
 	if msg.Content[0] == '"' {
 		var s string
 		if json.Unmarshal(msg.Content, &s) == nil {
-			return bytes.Contains([]byte(s), []byte("[Request interrupted by user]"))
+			return containsInterruptMarker(s)
 		}
 	}
 	// Array content: [{"type":"text","text":"..."}]
@@ -303,12 +311,19 @@ func isInterruptMessage(message json.RawMessage) bool {
 	}
 	if json.Unmarshal(msg.Content, &blocks) == nil {
 		for _, b := range blocks {
-			if bytes.Contains([]byte(b.Text), []byte("[Request interrupted by user]")) {
+			if containsInterruptMarker(b.Text) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// Both native markers terminate a turn. Preserve legacy matching and require
+// the new tool-use marker to stand alone, not appear in ordinary user prose.
+func containsInterruptMarker(text string) bool {
+	return bytes.Contains([]byte(text), []byte("[Request interrupted by user]")) ||
+		bytes.Equal(bytes.TrimSpace([]byte(text)), []byte("[Request interrupted by user for tool use]"))
 }
 
 // unwrapJSONString handles JSONL files where the message field is stored

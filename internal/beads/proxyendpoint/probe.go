@@ -66,13 +66,25 @@ const (
 	ignoredCursorQuery = "SELECT COALESCE(MAX(version), 0) FROM ignored_schema_migrations"
 	cursorTableMain    = "schema_migrations"
 	cursorTableIgnored = "ignored_schema_migrations"
-	cursorExistsQuery  = "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?"
-	columnExistsQuery  = "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?"
-	// cursorExistsWithHeadQuery is cursorExistsQuery with the database's HEAD
-	// commit hash riding along as a second column. It is the FIRST statement of
-	// every probe session (the main lane's existence check), so the HEAD
-	// observation costs no statement, no round trip and no session of its own
-	// (council pr2 D-F3).
+	// tablesQuery lists every table in the session's DATABASE(), once, and the
+	// session answers each existence question (both cursor tables, every
+	// sentinel table) from that one list.
+	//
+	// It replaces one information_schema.tables point read per table. Dolt does
+	// not push that view's predicate down, so each point read materializes every
+	// table of every database on the server before filtering — ~110-165 ms per
+	// read on a sql-server hosting 20 databases under load, eight per probe,
+	// against a SHOW TABLES that costs no more than SELECT 1. SHOW TABLES cannot
+	// fail on an absent object, so like the point reads it cannot poison the
+	// session's catalog snapshot.
+	tablesQuery = "SHOW TABLES"
+	// sentinelColumnQuery lists the ignored lane's sentinel column, if its
+	// table carries it. The LIKE narrows the rows; the Field comparison is the
+	// exact one, because '_' is a LIKE wildcard.
+	sentinelColumnQuery = "SHOW COLUMNS FROM " + IgnoredSentinelColumnTable + " LIKE '" + IgnoredSentinelColumnName + "'"
+	// headQuery reads the database's HEAD commit hash. It is the FIRST statement
+	// of every probe session, so HEAD is observed before anything else the
+	// session reads (council pr2 D-F3).
 	//
 	// DOLT_HASHOF('HEAD') is a Dolt system function over the session's own
 	// DATABASE(), not a table read, so it can neither miss nor poison the
@@ -81,9 +93,8 @@ const (
 	// the server path (beads v1.3.0 internal/storage/dolt/versioned.go
 	// GetCurrentCommit, and schema/lock.go's fresh-bootstrap capture), so an
 	// engine that could not answer it is one the library does not support
-	// either. An aggregate beside a column-free scalar function is one row even
-	// when the table is absent, which is what keeps the existence answer intact.
-	cursorExistsWithHeadQuery = "SELECT COUNT(*), DOLT_HASHOF('HEAD') FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?"
+	// either.
+	headQuery = "SELECT DOLT_HASHOF('HEAD')"
 )
 
 // The IGNORED lane's sentinels, mirrored from the linked library.
@@ -94,7 +105,10 @@ const (
 // schema corroborates it, and when a sentinel is missing it clamps the cursor
 // down (beads v1.3.0 internal/storage/schema/schema.go, currentVersion ->
 // cursorRealityFloor, and ignoredSource's sentinelTables/sentinelColumns at
-// :290-311). beads documents both contradicted shapes as real in the field: a
+// :290-311; beads v1.3.1 adds sentinelFlooredTables; beads v1.4.0 moves the
+// clamp into readCursor -> cursorReality, keeping cursorRealityFloor as a
+// wrapper, and adds the wisp_id_tombstones floored table). beads documents both
+// contradicted shapes as real in the field: a
 // historical ignored-v16 ordinal collision leaves `leases` present without the
 // column 0016 adds, and a database materialized out of band can be missing the
 // wisps tables altogether.
@@ -117,6 +131,35 @@ func IgnoredSentinelTables() []string {
 	return append([]string(nil), ignoredSentinelTables...)
 }
 
+// IgnoredSentinelFlooredTable is one of the ignored lane's FLOORED sentinel
+// tables (beads v1.3.1 migrationSource.sentinelFlooredTables): a dolt_ignored
+// table a fresh clone can lack while its cursor reads at-latest. Unlike a
+// sentinel TABLE, its absence disbelieves the cursor only back to Floor, the
+// highest ignored version the table's absence still leaves believable.
+type IgnoredSentinelFlooredTable struct {
+	Table string
+	Floor int
+}
+
+// ignoredSentinelFlooredTables are in the library's probing order. events is
+// created by ignored/0019, bd_events_journal/bd_events_seq by ignored/0022 and
+// wisp_id_tombstones by ignored/0030 (beads v1.4.0, #7931), hence floors 18,
+// 21 and 29. A clone at ignored 31 that lost wisp_id_tombstones is one the
+// library believes is at 29, and its next writable open replays ignored
+// 0030-0031, re-creating the table empty.
+var ignoredSentinelFlooredTables = []IgnoredSentinelFlooredTable{
+	{Table: "events", Floor: 18},
+	{Table: "bd_events_journal", Floor: 21},
+	{Table: "bd_events_seq", Floor: 21},
+	{Table: "wisp_id_tombstones", Floor: 29},
+}
+
+// IgnoredSentinelFlooredTables returns the ignored lane's floored sentinel
+// tables, copied so a caller cannot edit the library's facts.
+func IgnoredSentinelFlooredTables() []IgnoredSentinelFlooredTable {
+	return append([]IgnoredSentinelFlooredTable(nil), ignoredSentinelFlooredTables...)
+}
+
 const (
 	// IgnoredSentinelColumnTable is the table carrying the ignored lane's
 	// single sentinel COLUMN.
@@ -135,9 +178,10 @@ const (
 // ErrNoDatabase reports a probe asked to read cursors without naming a database.
 //
 // The cursor reads are scoped by DATABASE(): with no database selected it is
-// NULL, both existence probes count zero rows, both cursors read zero, and the
-// probe reports `served` with main=0 ignored=0 — a proxy that answered and a
-// database that is catastrophically behind, which is not what happened. The
+// NULL, so a probe with no database selected cannot read evidence for its
+// cursors: both would read zero, and the probe would report `served` with
+// main=0 ignored=0 — a proxy that answered and a database that is
+// catastrophically behind, which is not what happened. The
 // design's own sketch of the session (doltpool.Open(host, port, "root", "", ""))
 // invites exactly that call, so the probe refuses it rather than answering it.
 // The refusal is not connection-level and not a timeout, so it classifies as
@@ -280,6 +324,17 @@ func (r CursorReality) EffectiveIgnored(raw int) int {
 	return raw
 }
 
+// lowered applies one absent FLOORED sentinel (a floored table or the sentinel
+// column) the way the library's cursorRealityFloor does: the first absent one
+// sets the floor, and a later one replaces it only when its floor is strictly
+// lower, so Missing names the first sentinel that reached the lowest floor.
+func (r CursorReality) lowered(floor int, missing string) CursorReality {
+	if r.Limited && floor >= r.Floor {
+		return r
+	}
+	return CursorReality{Limited: true, Floor: floor, Missing: missing}
+}
+
 // String renders the clamp for a message, or "" when nothing was missing.
 func (r CursorReality) String() string {
 	if !r.Limited {
@@ -309,9 +364,8 @@ type ProbeResult struct {
 	// ProbeServed. A gate must read it: see CursorReality.
 	Reality CursorReality
 	// Head is the database's HEAD commit hash at probe time, meaningful only
-	// for ProbeServed. It is read in the same statement as the main lane's
-	// existence check (cursorExistsWithHeadQuery), so a served probe always
-	// carries one.
+	// for ProbeServed. It is read on the session's first statement
+	// (headQuery), so a served probe always carries one.
 	//
 	// It is not schema evidence and no admission decision is made from it.
 	// It exists so a caller can re-read the same value AFTER opening the
@@ -346,6 +400,11 @@ type ProbeIO struct {
 // on driver error text, because "connection refused" and "EOF" are the driver's
 // spelling of the day, while "did anything accept me" is a property of the
 // proxy.
+//
+// Probe and DefaultProbeIO take a port, not a Record, so they do not check
+// Record.RequiresDataAuth: a direct caller must decline a BDPROXY1-marked
+// record itself (see ProbeEndpoint and ErrDataAuthRequired). The one direct
+// production caller is the proxied guard's cursor re-read, which does.
 func Probe(ctx context.Context, probeIO ProbeIO) ProbeResult {
 	return probeWithBudget(ctx, probeIO, ProbeSessionTimeout)
 }
@@ -588,6 +647,14 @@ func probeIOWithDriverTimeout(port int, database string, driverTimeout time.Dura
 	}
 }
 
+// ErrDataAuthRequired reports an endpoint whose record carries bd's
+// control_proto marker (see Record.RequiresDataAuth): its data port accepts
+// only bd's BDPROXY1 handshake, which gc cannot perform, so ProbeEndpoint
+// declines it without a dial. A plain MySQL session there gets no greeting and
+// is closed unanswered after five seconds; it would cost bd a connection and
+// the caller its whole session budget, and conclude nothing.
+var ErrDataAuthRequired = errors.New("proxyendpoint: proxy data port requires bd's BDPROXY1 handshake")
+
 // ProbeEndpoint probes a validated endpoint's data port for one database.
 //
 // The database is required: the cursors are DATABASE()-scoped, so a probe with
@@ -595,16 +662,31 @@ func probeIOWithDriverTimeout(port int, database string, driverTimeout time.Dura
 // ProbeUnknown and ErrNoDatabase instead. gc's own caller cannot reach it — the
 // connection target defaults the name to "beads" — which is precisely why the
 // refusal lives here rather than in a comment.
+//
+// A record that requires data auth (beads v1.4.0 and later) is never dialed:
+// the answer is ProbeUnknown with ErrDataAuthRequired. The refusal lives here,
+// below every caller, so nothing that reaches the data port through this
+// package can open a plain MySQL session on a BDPROXY1 port.
 func ProbeEndpoint(ctx context.Context, ep Endpoint, database string) ProbeResult {
-	return Probe(ctx, DefaultProbeIO(ep.Record.Port, database))
+	return probeEndpointWith(ctx, ep, database, DefaultProbeIO)
+}
+
+// probeEndpointWith is ProbeEndpoint with the IO constructor injected, so a
+// test can prove the data-auth decline happens before any IO is even built.
+func probeEndpointWith(ctx context.Context, ep Endpoint, database string, newIO func(port int, database string) ProbeIO) ProbeResult {
+	if ep.Record.RequiresDataAuth() {
+		return ProbeResult{Outcome: ProbeUnknown, Err: ErrDataAuthRequired}
+	}
+	return Probe(ctx, newIO(ep.Record.Port, database))
 }
 
 // readCursors reads both schema cursors over one pinned private connection.
 //
 // One connection, not two: Dolt pins a session to the catalog snapshot it had
-// when a statement failed, so an existence probe and a read that disagreed
-// about which connection they ran on could report a table as absent that the
-// other connection can see. The existence probe itself is bd's own ordering
+// when a statement failed, so a SHOW TABLES existence answer and a read that
+// disagreed about which connection they ran on could report a table as absent
+// that the other connection can see. Answering existence from SHOW TABLES
+// before any cursor read follows bd's own ordering
 // (internal/storage/schema/schema.go) and exists for the harsher version of the
 // same hazard: a bare SELECT against a not-yet-created cursor table poisons the
 // pooled connection for the rest of its life.
@@ -706,17 +788,43 @@ func readCursorsOver(ctx context.Context, connector driver.Connector) (CursorRep
 	if err := conn.PingContext(ctx); err != nil {
 		return report, err
 	}
-	if report.Cursors.Main, report.Head, err = readMainCursorAndHead(ctx, conn); err != nil {
+	return ReadCursorReportOverConn(ctx, conn)
+}
+
+// ReadCursorReportOverConn reads the database's real migration counters —
+// main lane, ignored lane, and the ignored lane's reality floor — over an
+// already-acquired, already-pinged *sql.Conn.
+//
+// It is readCursorsOver's body from "after the session is pinged" onward,
+// factored out so a caller that already holds a *sql.Conn through its own
+// connection-acquisition path (e.g. a pooled *sql.DB opened by
+// cmd/gc's managedDoltOpenDatabase family for the native-store preflight's
+// identity probe) can read the SAME cursors the proxied lane's admission gate
+// reads, without redialing or duplicating the cursor queries. It does not
+// ping or close conn; the caller owns both.
+func ReadCursorReportOverConn(ctx context.Context, conn *sql.Conn) (CursorReport, error) {
+	var (
+		report CursorReport
+		err    error
+	)
+	if report.Head, err = readHead(ctx, conn); err != nil {
 		return report, err
 	}
-	if report.Cursors.Ignored, err = readCursor(ctx, conn, cursorTableIgnored, ignoredCursorQuery); err != nil {
+	tables, err := readTables(ctx, conn)
+	if err != nil {
+		return report, err
+	}
+	if report.Cursors.Main, err = readCursorVersion(ctx, conn, cursorTableMain, mainCursorQuery, tables.has(cursorTableMain)); err != nil {
+		return report, err
+	}
+	if report.Cursors.Ignored, err = readCursorVersion(ctx, conn, cursorTableIgnored, ignoredCursorQuery, tables.has(cursorTableIgnored)); err != nil {
 		return report, err
 	}
 	// The reality check is skipped for a cursor of zero, exactly as the library
 	// skips it: currentVersion returns before cursorRealityFloor when the cursor
 	// is 0, because there is no claim to contradict.
 	if report.Cursors.Ignored > 0 {
-		if report.Reality, err = readIgnoredReality(ctx, conn); err != nil {
+		if report.Reality, err = readIgnoredReality(ctx, conn, tables); err != nil {
 			return report, err
 		}
 	}
@@ -771,84 +879,137 @@ func (c *oneSessionConnector) closeUntaken() {
 }
 
 // readIgnoredReality asks the live schema how much of the ignored lane's cursor
-// it corroborates, over the SAME pinned connection as the cursor reads.
+// it corroborates, over the SAME pinned connection as the cursor reads, with
+// every table existence answered from the session's one SHOW TABLES list.
 //
 // The order is the library's: sentinel TABLES first, because they floor at zero
-// and short-circuit — no column probe could lower that answer — and the sentinel
-// COLUMN after. Both are point reads against information_schema, which always
-// succeed, so neither can poison the session's catalog snapshot the way a bare
-// SELECT against an absent table would.
-func readIgnoredReality(ctx context.Context, conn *sql.Conn) (CursorReality, error) {
+// and short-circuit — nothing after them could lower that answer — then the
+// FLOORED sentinel tables, then the sentinel COLUMN, the lowest floor of any
+// absent one winning. Every statement is one that cannot fail on an absent
+// object — SHOW TABLES, and SHOW COLUMNS only once its table is known to exist
+// (readSentinelColumnPresent) — so none can poison the session's catalog
+// snapshot the way a bare SELECT against an absent table would, short of a
+// concurrent DROP of that table between the SHOW TABLES and SHOW COLUMNS: that
+// statement then fails, pinning the session as any failed read does, and the
+// error is returned rather than a reality.
+func readIgnoredReality(ctx context.Context, conn *sql.Conn, tables tableSet) (CursorReality, error) {
 	for _, table := range ignoredSentinelTables {
-		exists, err := readExistsCount(ctx, conn, cursorExistsQuery, table)
-		if err != nil {
-			return CursorReality{}, fmt.Errorf("probing ignored-lane sentinel table %s: %w", table, err)
-		}
-		if exists == 0 {
+		if !tables.has(table) {
 			return CursorReality{Limited: true, Floor: IgnoredSentinelTableFloor, Missing: table}, nil
 		}
 	}
-	exists, err := readExistsCount(ctx, conn, columnExistsQuery, IgnoredSentinelColumnTable, IgnoredSentinelColumnName)
+	var reality CursorReality
+	for _, floored := range ignoredSentinelFlooredTables {
+		if !tables.has(floored.Table) {
+			reality = reality.lowered(floored.Floor, floored.Table)
+		}
+	}
+	present, err := readSentinelColumnPresent(ctx, conn, tables)
 	if err != nil {
 		return CursorReality{}, fmt.Errorf("probing ignored-lane sentinel column %s.%s: %w",
 			IgnoredSentinelColumnTable, IgnoredSentinelColumnName, err)
 	}
-	if exists == 0 {
-		return CursorReality{
-			Limited: true,
-			Floor:   IgnoredSentinelColumnFloor,
-			Missing: IgnoredSentinelColumnTable + "." + IgnoredSentinelColumnName,
-		}, nil
+	if !present {
+		reality = reality.lowered(IgnoredSentinelColumnFloor, IgnoredSentinelColumnTable+"."+IgnoredSentinelColumnName)
 	}
-	return CursorReality{}, nil
+	return reality, nil
 }
 
-// readExistsCount runs one information_schema COUNT(*) and returns it.
-func readExistsCount(ctx context.Context, conn *sql.Conn, query string, args ...any) (int, error) {
-	var count int
-	if err := conn.QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
-		return 0, err
-	}
-	return count, nil
-}
-
-// readMainCursorAndHead is readCursor for the main lane, with the database's
-// HEAD commit hash read as a second column of the SAME existence statement.
+// readSentinelColumnPresent reports whether the ignored lane's sentinel column
+// exists, over the session's pinned connection.
 //
-// It is the session's first statement, so HEAD is observed before anything
-// else this session reads and at no cost in statements: a probe session issues
-// exactly what it issued before the HEAD observation existed (council pr2
-// D-F3). A HEAD that cannot be read fails the session exactly as an unreadable
-// cursor does — the classifier sees a server error, not a connection-level one,
-// and reports ProbeUnknown, which admits nothing.
-func readMainCursorAndHead(ctx context.Context, conn *sql.Conn) (int, string, error) {
-	var exists int
-	var head sql.NullString
-	if err := conn.QueryRowContext(ctx, cursorExistsWithHeadQuery, cursorTableMain).Scan(&exists, &head); err != nil {
-		return 0, "", fmt.Errorf("probing %s existence and HEAD: %w", cursorTableMain, err)
+// It does not ask information_schema.columns, though that would answer in one
+// statement that cannot fail: Dolt does not push that view's predicate down, so
+// it materializes every column of every table on the server before filtering
+// — 360-410 ms per probe on a sql-server hosting ~28 databases, against ~10 ms
+// for SHOW COLUMNS (the linked library's own hasContentHashColumn avoids it for
+// the same reason). SHOW COLUMNS fails on an absent table, and a failing
+// statement pins a Dolt session to its pre-statement catalog, so the column's
+// table is first looked up in the session's SHOW TABLES list, and an absent
+// table is an absent column.
+//
+// The LIKE pattern's '_' is a wildcard, so the Field comparison is the exact
+// one, and case-sensitive, as Dolt's LIKE already is and as the library's own
+// SHOW COLUMNS reads compare (hasContentHashColumn, and the sentinel probe
+// beads#7592 moves onto that shape). A column re-cased by hand, which no
+// migration produces, therefore reads as absent and floors the lane, where the
+// linked v1.3.1 sentinel probe — information_schema.columns, which folds case —
+// would believe it: that disagreement refuses an open, and never admits one.
+func readSentinelColumnPresent(ctx context.Context, conn *sql.Conn, tables tableSet) (bool, error) {
+	if !tables.has(IgnoredSentinelColumnTable) {
+		return false, nil
 	}
-	version, err := readCursorVersion(ctx, conn, cursorTableMain, mainCursorQuery, exists)
+	rows, err := conn.QueryContext(ctx, sentinelColumnQuery)
 	if err != nil {
-		return 0, "", err
+		return false, err
 	}
-	return version, strings.TrimSpace(head.String), nil
+	defer rows.Close() //nolint:errcheck // read-only result set on the pinned connection
+	columns, err := rows.Columns()
+	if err != nil {
+		return false, err
+	}
+	cells := make([]sql.RawBytes, len(columns))
+	dest := make([]any, len(columns))
+	for i := range cells {
+		dest[i] = &cells[i]
+	}
+	present := false
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return false, err
+		}
+		if len(cells) > 0 && string(cells[0]) == IgnoredSentinelColumnName {
+			present = true
+		}
+	}
+	return present, rows.Err()
 }
 
-// readCursor reads one cursor table's highest applied version, treating a table
-// that does not exist as version 0 — which is what it means: a database that
-// predates that lane has applied none of it.
-func readCursor(ctx context.Context, conn *sql.Conn, table, query string) (int, error) {
-	var exists int
-	if err := conn.QueryRowContext(ctx, cursorExistsQuery, table).Scan(&exists); err != nil {
-		return 0, fmt.Errorf("probing %s existence: %w", table, err)
+// tableSet is the session's SHOW TABLES answer, keyed by lower-cased name:
+// Dolt resolves table names without regard to case, and the
+// information_schema.tables point reads it replaces compared that way too.
+type tableSet map[string]bool
+
+func (t tableSet) has(table string) bool { return t[strings.ToLower(table)] }
+
+// readTables lists the tables in the session's DATABASE() with one SHOW TABLES.
+func readTables(ctx context.Context, conn *sql.Conn) (tableSet, error) {
+	rows, err := conn.QueryContext(ctx, tablesQuery)
+	if err != nil {
+		return nil, fmt.Errorf("listing tables: %w", err)
 	}
-	return readCursorVersion(ctx, conn, table, query, exists)
+	defer rows.Close() //nolint:errcheck // read-only result set on the pinned connection
+	tables := tableSet{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("listing tables: %w", err)
+		}
+		tables[strings.ToLower(name)] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("listing tables: %w", err)
+	}
+	return tables, nil
 }
 
-// readCursorVersion is the second half of a cursor read: given the existence
-// count, the table's MAX(version), or 0 for a table that is not there.
-func readCursorVersion(ctx context.Context, conn *sql.Conn, table, query string, exists int) (int, error) {
-	if exists == 0 {
+// readHead reads the database's HEAD commit hash. A HEAD that cannot be read
+// fails the session exactly as an unreadable cursor does — the classifier sees
+// a server error, not a connection-level one, and reports ProbeUnknown, which
+// admits nothing.
+func readHead(ctx context.Context, conn *sql.Conn) (string, error) {
+	var head sql.NullString
+	if err := conn.QueryRowContext(ctx, headQuery).Scan(&head); err != nil {
+		return "", fmt.Errorf("reading HEAD: %w", err)
+	}
+	return strings.TrimSpace(head.String), nil
+}
+
+// readCursorVersion reads one cursor table's highest applied version, treating a
+// table that does not exist as version 0 — which is what it means: a database
+// that predates that lane has applied none of it.
+func readCursorVersion(ctx context.Context, conn *sql.Conn, table, query string, exists bool) (int, error) {
+	if !exists {
 		return 0, nil
 	}
 	var version int
