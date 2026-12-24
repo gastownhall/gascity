@@ -58,6 +58,9 @@ type WorkLegs struct {
 	suspended []string
 	// cityName is the name a "city:<name>" store ref of this city carries.
 	cityName string
+	// cityPath is the city the legs were read for, which resolves its class
+	// bindings (graphBinding).
+	cityPath string
 }
 
 // errNoWorkStore: a WorkLegs minted without a city work store, which answers
@@ -71,7 +74,7 @@ var errNoWorkStore = errors.New("no city work store to read work from")
 // reads every leg, whatever its agent's scope: a gate that read fewer legs
 // than the cascade released from decided "no work" on stores it never saw.
 func workLegsFromCensus(cityPath string, cfg *config.City, work cityWorkLeg, rigs map[string]beads.Store) WorkLegs {
-	l := WorkLegs{cfg: cfg, work: work.store}
+	l := WorkLegs{cfg: cfg, work: work.store, cityPath: cityPath}
 	if work.store == nil {
 		return l
 	}
@@ -203,6 +206,18 @@ func (l WorkLegs) readOnly() WorkLegs {
 // workStore is l's city work store, for a by-ID residency topology (the
 // live-claim veto, the confirmed-orphan release), which plans its own legs.
 func (l WorkLegs) workStore() beads.Store { return l.work }
+
+// graphBinding is the graph-class store a root launched on these legs' city
+// is poured into: the class over the city work store, as a one-shot command
+// resolves it (cliGraphStore), which on a city that relocates nothing is the
+// city work store itself. Resolving it opens the city's class plane, so a
+// release resolves it only for a claim it probes (ReleaseOpts.Graph).
+func (l WorkLegs) graphBinding() beads.GraphStore {
+	if l.work == nil {
+		return beads.GraphStore{}
+	}
+	return cliGraphStore(l.work, l.cfg, l.cityPath)
+}
 
 // readLive reads bead id live from the store that owns it by residency
 // (byIDOwnerRowForTopology over l's topology): a relocated class binding

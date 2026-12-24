@@ -300,6 +300,10 @@ func releaseOrphanedPoolAssignments(
 	currentBeadKeepCount := 0
 
 	var released []releasedPoolAssignment
+	// The binding a root attached to a claim may be poured into, for the
+	// workflow-held keep: resolved once per sweep, and only for a claim the
+	// keep probes.
+	graph := onceGraph(func() beads.GraphStore { return cliGraphStore(store, cfg, cityPath) })
 	claimGate := newForeignClaimGate(cfg, sessionStore)
 	defer claimGate.log()
 	for i, wb := range assignedWorkBeads {
@@ -340,7 +344,19 @@ func releaseOrphanedPoolAssignments(
 		if assignee == "" && wb.Status == "in_progress" && isCanonicalWorkflowRoot(wb) {
 			continue
 		}
-		template := routedToOrLegacyWorkflowTarget(wb)
+		// A forced replacement's fence names no session, so no session answers
+		// to it, but it is no dead pool assignee either: it holds a superseded
+		// workflow's step until the replacement closes it or its rollback
+		// releases it, and a rollback that could not restore what it closed
+		// leaves it on purpose (sling.IsWorkflowReplacementFence).
+		if sling.IsWorkflowReplacementFence(assignee) {
+			keepLog.log(wb.ID, assignee, keptReplacementFence)
+			continue
+		}
+		// A graph-launched input carries no gc.routed_to; the route a
+		// workflow-held keep stamped on it is the one this sweep serves it by
+		// once its seat has closed (takenOverRunTarget).
+		template := firstNonEmpty(routedToOrLegacyWorkflowTarget(wb), takenOverRunTarget(wb))
 		if template == "" {
 			continue
 		}
@@ -467,7 +483,7 @@ func releaseOrphanedPoolAssignments(
 		}
 		// The verb's route guard is the one this sweep's pre-filter lacks:
 		// an expanded workflow root's run_target is no lane (NEW-5).
-		if out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, releaseSeat{}, cfg, ReleaseOpts{}); len(out.Released) == 0 {
+		if out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, releaseSeat{}, cfg, ReleaseOpts{Graph: graph}); len(out.Released) == 0 {
 			keepLog.log(wb.ID, assignee, out.Why[wb.ID])
 			continue
 		}
@@ -568,6 +584,11 @@ func (l *deadAssigneeKeepLog) log(id, assignee, why string) bool {
 // beads are skipped entirely rather than routed-fallback resolved. Callers must
 // reject a misaligned slice before calling — see reconcileSessionBeads, which
 // nils it and logs the mismatch.
+//
+// graph resolves the binding a root attached to a claim may be poured into,
+// for the workflow-held keep (ReleaseOpts.Graph): the reconciler passes its
+// legs' (WorkLegs.graphBinding), so a claim a live root in a relocated graph
+// store holds is kept here as on the dead-assignee sweep.
 func releaseConfirmedOrphanSessionWork(
 	cfg *config.City,
 	store beads.Store,
@@ -575,6 +596,7 @@ func releaseConfirmedOrphanSessionWork(
 	assignedWorkBeads []beads.Bead,
 	assignedWorkStores []beads.Store,
 	info session.Info,
+	graph func() beads.GraphStore,
 ) []releasedPoolAssignment {
 	if cfg == nil || store == nil || len(assignedWorkBeads) == 0 {
 		return nil
@@ -591,6 +613,7 @@ func releaseConfirmedOrphanSessionWork(
 
 	var released []releasedPoolAssignment
 	seat := releaseSeatOfInfo(info)
+	graph = onceGraph(graph)
 	for i, wb := range assignedWorkBeads {
 		if _, ok := identifiers[strings.TrimSpace(wb.Assignee)]; !ok {
 			continue
@@ -602,7 +625,7 @@ func releaseConfirmedOrphanSessionWork(
 			}
 			continue
 		}
-		if out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, seat, cfg, ReleaseOpts{}); len(out.Released) > 0 {
+		if out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, seat, cfg, ReleaseOpts{Graph: graph}); len(out.Released) > 0 {
 			released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i})
 		}
 	}
@@ -806,6 +829,10 @@ func (r currentBeadReporters) holders(wb beads.Bead, agentCfg *config.Agent, wor
 	slices.Sort(rows)
 	return rows
 }
+
+// keptReplacementFence is the keep-log reason for a claim a forced
+// replacement's fence holds (sling.IsWorkflowReplacementFence).
+const keptReplacementFence = "a forced workflow replacement's fence, not a session"
 
 // currentBeadKeepReason is the keep-log reason for a claim holders kept. The
 // rows arrive sorted, so the reason stays stable across ticks and the

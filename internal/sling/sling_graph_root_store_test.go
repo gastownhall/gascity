@@ -183,7 +183,7 @@ func TestGraphV2ReplacementSnapshotAndRollbackUseTheGraphStore(t *testing.T) {
 	if err := graph.Update(replaced.RootID, beads.UpdateOpts{Status: &closed}); err != nil {
 		t.Fatalf("closing the replaced root: %v", err)
 	}
-	if err := rollbackGraphV2ReplacementLaunch(deps.GraphStore, "", snapshot); err != nil {
+	if err := rollbackGraphV2ReplacementLaunch(deps.GraphStore, convoy.ID, "", snapshot, nil); err != nil {
 		t.Fatalf("rollbackGraphV2ReplacementLaunch: %v", err)
 	}
 	restored, err := graph.Get(replaced.RootID)
@@ -288,6 +288,12 @@ func (s *promoteFailingStore) Update(id string, opts beads.UpdateOpts) error {
 	return s.Store.Update(id, opts)
 }
 
+// ConditionalWritesResolveTarget declares the wrapped store as the
+// conditional-writes resolution target, as cmd/gc's policy store does, so the
+// forced replacement fences its close of the displaced root on that store and
+// the launch reaches the start failure this fixture exists for.
+func (s *promoteFailingStore) ConditionalWritesResolveTarget() beads.Store { return s.Store }
+
 var errRefusedPromotion = errorString("refusing the workflow promotion")
 
 type errorString string
@@ -328,8 +334,8 @@ func TestForcedGraphV2ReplacementRollbackRestoresInTheGraphStore(t *testing.T) {
 	promoteGuard.spare = first.WorkflowID
 	promoteGuard.armed = true
 
-	if _, err := DoSling(SlingOpts{Target: a, BeadOrFormula: convoy.ID, OnFormula: "graph-work", Force: true}, deps, deps.Store); err == nil {
-		t.Fatal("the second forced sling succeeded; the fixture must fail its start to reach the rollback")
+	if _, err := DoSling(SlingOpts{Target: a, BeadOrFormula: convoy.ID, OnFormula: "graph-work", Force: true}, deps, deps.Store); !errors.Is(err, errRefusedPromotion) {
+		t.Fatalf("the second forced sling error = %v; the fixture must fail its start (%v) to reach the rollback", err, errRefusedPromotion)
 	}
 
 	restored, err := graph.Get(first.WorkflowID)
