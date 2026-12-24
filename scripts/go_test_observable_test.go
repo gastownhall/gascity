@@ -1062,9 +1062,9 @@ func TestGoTestObservableRetentionSourceGuard(t *testing.T) { // T17
 	}
 }
 
-// observableResultEvents is a package pair where the same test name has
-// different outcomes, a sub-second pass, a skipped parent with a passing
-// subtest, and a failed subtest.
+// observableResultEvents is a package pair where the same test name appears in
+// both, with sub-second passes (a subtest among them), a skip, and a failed
+// subtest.
 var observableResultEvents = strings.Join([]string{
 	`{"Time":"2026-07-14T00:00:01Z","Action":"run","Package":"example/alpha","Test":"TestQuick"}`,
 	`{"Time":"2026-07-14T00:00:02Z","Action":"pass","Package":"example/alpha","Test":"TestQuick","Elapsed":0.01}`,
