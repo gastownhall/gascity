@@ -3,6 +3,7 @@ package beads
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"time"
 )
@@ -120,6 +121,13 @@ type ListQuery struct {
 	IDs           []string
 	Metadata      map[string]string
 	CreatedBefore time.Time
+	// ExcludeTypes drops beads of these types. ExcludeUnassignedLabels drops
+	// beads that carry one of these labels and have no assignee; an assigned
+	// bead is kept. Both narrow what Matches accepts, so every store applies
+	// them, pushing them to its backend where it can. They are not filters:
+	// HasFilter and AllowScan ignore them.
+	ExcludeTypes            []string
+	ExcludeUnassignedLabels []string
 	// UpdatedBefore matches beads whose UpdatedAt is before this timestamp.
 	// Legacy beads with zero UpdatedAt fall back to CreatedAt. Purge callers
 	// using CachingStore must also set Live: true to avoid stale cached timestamps.
@@ -279,9 +287,26 @@ func (q ListQuery) matchesTier(b Bead) bool {
 	}
 }
 
+// HasExclusions reports whether the query drops rows beyond its filters. A
+// store that filters or limits in its backend must apply the exclusions there,
+// or keep the limit client-side and let Matches apply them.
+func (q ListQuery) HasExclusions() bool {
+	return len(q.ExcludeTypes) > 0 || len(q.ExcludeUnassignedLabels) > 0
+}
+
+// excludes reports whether the query's exclusions drop b.
+func (q ListQuery) excludes(b Bead) bool {
+	if slices.Contains(q.ExcludeTypes, b.Type) {
+		return true
+	}
+	return b.Assignee == "" && slices.ContainsFunc(q.ExcludeUnassignedLabels, func(label string) bool {
+		return beadHasLabel(b, label)
+	})
+}
+
 // Matches reports whether the bead satisfies the query.
 func (q ListQuery) Matches(b Bead) bool {
-	if !q.matchesTier(b) {
+	if !q.matchesTier(b) || q.excludes(b) {
 		return false
 	}
 	if q.Status != "" {

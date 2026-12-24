@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -3051,9 +3052,32 @@ func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
 			return s.listViaBDListFannedOutByAssignee(query, assignees)
 		}
 	}
+	var (
+		assigned        []Bead
+		assignedPartial *PartialResultError
+		assignedErr     error
+		wg              sync.WaitGroup
+	)
+	if len(bdListExcludedLabels(query)) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			assigned, assignedPartial, assignedErr = s.fetchAssignedExcludedRows(query)
+		}()
+	}
 	result, partialErr, err := s.fetchViaBDList(query)
+	wg.Wait()
 	if err != nil {
 		return nil, err
+	}
+	// Without those rows an assigned bead is missing from the answer, so their
+	// failure is the list's.
+	if assignedErr != nil {
+		return nil, assignedErr
+	}
+	result = append(result, assigned...)
+	if partialErr == nil {
+		partialErr = assignedPartial
 	}
 	filtered := applyListQuery(result, query)
 	if partialErr != nil {
@@ -3203,6 +3227,12 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 	if !serverQuery.CreatedBefore.IsZero() {
 		args = append(args, "--created-before", serverQuery.CreatedBefore.Format(time.RFC3339Nano))
 	}
+	for _, issueType := range serverQuery.ExcludeTypes {
+		args = append(args, "--exclude-type="+issueType)
+	}
+	for _, label := range bdListExcludedLabels(query) {
+		args = append(args, "--exclude-label="+label)
+	}
 	args = append(args, "--include-infra", "--include-gates")
 	if bdListShouldIncludeTemplates(query) {
 		args = append(args, "--include-templates")
@@ -3222,7 +3252,9 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 			args = append(args, "--metadata-field", k+"="+serverQuery.Metadata[k])
 		}
 	}
-	if query.SkipLabels && serverQuery.Label == "" && s.listSkipLabelsEnabled {
+	// A label exclusion needs the labels, and bd refuses --skip-labels together
+	// with --exclude-label.
+	if query.SkipLabels && serverQuery.Label == "" && len(query.ExcludeUnassignedLabels) == 0 && s.listSkipLabelsEnabled {
 		args = append(args, "--skip-labels")
 	}
 
@@ -3244,6 +3276,74 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 		return result, &PartialResultError{Op: "bd list", Err: parseErr}, nil
 	}
 	return result, nil, nil
+}
+
+// bdListExcludedLabels is the labels of query.ExcludeUnassignedLabels that bd
+// list is asked to leave out (--exclude-label). None on an assignee read, where
+// every row is assigned and so none may be dropped. A label with a comma stays
+// with the client filter: bd would read it as two labels and drop more.
+func bdListExcludedLabels(query ListQuery) []string {
+	if query.Assignee != "" || len(query.Assignees) > 0 && !slices.Contains(query.Assignees, "") {
+		return nil
+	}
+	var labels []string
+	for _, label := range query.ExcludeUnassignedLabels {
+		if label != "" && !strings.Contains(label, ",") {
+			labels = append(labels, label)
+		}
+	}
+	return labels
+}
+
+// bdCountUnassigned is the group bd count --by-assignee puts unassigned rows in.
+const bdCountUnassigned = "(unassigned)"
+
+// fetchAssignedExcludedRows reads the assigned rows that bd list's
+// --exclude-label drops along with the unassigned ones: bd has no flag for
+// "this label and no assignee". A grouped bd count names the assignees holding
+// such a row, without reading the rows, and each gets one bd list of its own.
+func (s *BdStore) fetchAssignedExcludedRows(query ListQuery) ([]Bead, *PartialResultError, error) {
+	var (
+		rows    []Bead
+		partial *PartialResultError
+	)
+	for _, label := range bdListExcludedLabels(query) {
+		args := []string{"count", "--json", "--label=" + label, "--by-assignee"}
+		if query.Status != "" {
+			args = append(args, "--status="+query.Status)
+		}
+		out, err := s.runBDTransientRead(args...)
+		if err != nil {
+			return nil, nil, fmt.Errorf("bd count: %w", err)
+		}
+		var counted struct {
+			Groups []struct {
+				Group string `json:"group"`
+			} `json:"groups"`
+		}
+		if err := json.Unmarshal(extractJSON(out), &counted); err != nil {
+			return nil, nil, fmt.Errorf("bd count: parsing assignees of label %q: %w", label, err)
+		}
+		for _, group := range counted.Groups {
+			if group.Group == "" || group.Group == bdCountUnassigned {
+				continue
+			}
+			one := query
+			one.Label = label
+			one.Assignee = group.Group
+			one.Assignees = nil
+			one.Limit = 0
+			found, partialErr, err := s.fetchViaBDList(one)
+			if err != nil {
+				return nil, nil, err
+			}
+			rows = append(rows, found...)
+			if partial == nil {
+				partial = partialErr
+			}
+		}
+	}
+	return rows, partial, nil
 }
 
 // bdListSortArgs returns the bd list ordering flags for a bounded read. bd
@@ -3278,6 +3378,12 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	// bd-side limit would cut rows before that filter runs — fetch unbounded
 	// and let applyListQuery filter then limit.
 	if serverQuery.SeekAfter != nil {
+		return true
+	}
+	// Exclusions are applied again Go-side, and the assigned rows of an
+	// excluded label come from their own reads, so a bd-side limit could cut
+	// the page short.
+	if query.HasExclusions() {
 		return true
 	}
 	// IDs is a Go-side-only residual filter (see ListQuery.Matches): bd list
@@ -3371,6 +3477,15 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	// every metadata filter, and canApplyWispsServerLimit keeps the limit
 	// client-side whenever one is set.
 	clauses = appendBdQueryMetadataClauses(clauses, serverQuery.Metadata)
+	// The type exclusions narrow the read too. bd lowercases the value, so a
+	// spelling with capitals stays with the client filter rather than drop
+	// more than it names. bd query has no "label and no assignee" exclusion
+	// that it can filter in the database: applyListQuery applies the labels.
+	for _, issueType := range serverQuery.ExcludeTypes {
+		if issueType != "" && issueType == strings.ToLower(issueType) && isBareBdQueryValue(issueType) && !isBdQueryEmptinessValue(issueType) {
+			clauses = append(clauses, "type!="+issueType)
+		}
+	}
 
 	args := []string{"query", "--json", strings.Join(clauses, " AND ")}
 	if serverQuery.IncludeClosed || serverQuery.Status == "closed" {
@@ -3483,6 +3598,7 @@ func canApplyWispsServerLimit(query ListQuery) bool {
 	// a bd-side limit would cut rows before that filter runs — same class as
 	// CreatedBefore. So are IDs, as bdListRequiresClientLimit has it for bd list.
 	return query.Sort == SortDefault &&
+		!query.HasExclusions() &&
 		query.CreatedBefore.IsZero() &&
 		query.UpdatedBefore.IsZero() &&
 		len(query.Metadata) == 0 &&

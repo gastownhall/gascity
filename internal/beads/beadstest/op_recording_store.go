@@ -122,6 +122,8 @@ func (r *OpRecordingStore) record(op RecordedOp) {
 		op.Query.Assignees = cloneStrings(op.Query.Assignees)
 		op.Query.IDs = cloneStrings(op.Query.IDs)
 		op.Query.ParentIDs = cloneStrings(op.Query.ParentIDs)
+		op.Query.ExcludeTypes = cloneStrings(op.Query.ExcludeTypes)
+		op.Query.ExcludeUnassignedLabels = cloneStrings(op.Query.ExcludeUnassignedLabels)
 	}
 	op.Caller = callerChain()
 	r.mu.Lock()

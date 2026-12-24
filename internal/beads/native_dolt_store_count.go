@@ -119,6 +119,7 @@ func (s *NativeDoltStore) Count(ctx context.Context, query ListQuery, excludeTyp
 //     the backend's own predicate, Before() precision, the parent
 //     projection) a bare COUNT cannot be proven to reproduce — the same
 //     over-conservative gate the DoltLite Counter applies.
+//   - ExcludeTypes / ExcludeUnassignedLabels: List applies them Go-side.
 //   - Limit: the Counter contract is List cardinality, including List's
 //     post-sort limit cap.
 //
@@ -138,6 +139,7 @@ func (s *NativeDoltStore) Count(ctx context.Context, query ListQuery, excludeTyp
 // independent of it.
 func nativeDoltCountSupported(query ListQuery, excludeTypes []string) bool {
 	return len(excludeTypes) == 0 &&
+		!query.HasExclusions() &&
 		(query.TierMode == TierIssues || query.TierMode == TierBoth) &&
 		query.Status != "open" &&
 		len(query.Assignees) == 0 &&

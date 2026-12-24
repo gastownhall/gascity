@@ -30,6 +30,7 @@ import (
 	"sync"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
@@ -153,7 +154,7 @@ func (sw *SeatWork) load() {
 		sw.read[i].errs = make(map[string]error)
 		for _, status := range seatWorkStatuses {
 			if sw.ids == nil {
-				lists = append(lists, seatWorkList{leg: i, q: beads.ListQuery{Status: status, TierMode: beads.TierBoth, Live: true}})
+				lists = append(lists, seatWorkList{leg: i, q: censusQuery(status, sw.legs.isWork(sw.read[i].store))})
 				continue
 			}
 			for id := range sw.ids {
@@ -187,6 +188,24 @@ func (sw *SeatWork) load() {
 			}
 		}
 	}
+}
+
+// censusQuery is the every-assignee list of one status on a leg. It leaves out
+// the rows that are never anyone's work, so the store does not send them: mail
+// (accepts rejects every mail bead) and, on the city work store where extmsg
+// writes them (cityStore), unassigned conversation transcript entries, which are
+// created open and pile up with every chat message.
+func censusQuery(status string, cityStore bool) beads.ListQuery {
+	q := beads.ListQuery{
+		Status:       status,
+		TierMode:     beads.TierBoth,
+		Live:         true,
+		ExcludeTypes: []string{beadmail.MessageBeadType},
+	}
+	if cityStore {
+		q.ExcludeUnassignedLabels = []string{extmsg.TranscriptLabel}
+	}
+	return q
 }
 
 // match answers q: every live-confirmed hit in leg order, or only the first when

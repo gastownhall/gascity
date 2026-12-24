@@ -402,5 +402,5 @@ func readyReadIsWholeFrontier(q ReadyQuery) bool {
 // It is also the shape verifyCanonicalBdScopeStoreReady uses to gate `gc rig
 // add`, which is why this guard must never turn it into an error.
 func listReadIsWholeLedger(q ListQuery) bool {
-	return q.AllowScan && !q.HasFilter()
+	return q.AllowScan && !q.HasFilter() && !q.HasExclusions()
 }

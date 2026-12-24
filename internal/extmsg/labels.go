@@ -8,12 +8,16 @@ import (
 	"strings"
 )
 
+// TranscriptLabel marks every conversation transcript entry bead. Entries are
+// created open and are not assigned.
+const TranscriptLabel = "gc:extmsg-transcript"
+
 const (
 	labelBindingBase          = "gc:extmsg-binding"
 	labelDeliveryBase         = "gc:extmsg-delivery"
 	labelGroupBase            = "gc:extmsg-group"
 	labelGroupParticipantBase = "gc:extmsg-group-participant"
-	labelTranscriptBase       = "gc:extmsg-transcript"
+	labelTranscriptBase       = TranscriptLabel
 
 	labelGroupParticipantSessionNamePrefix = "extmsg:group:participant:session-name:v1:"
 	labelMembershipBase                    = "gc:extmsg-membership"
