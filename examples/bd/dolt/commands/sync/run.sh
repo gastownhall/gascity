@@ -1040,7 +1040,7 @@ purge_database() {
   ) || pd_rc=$?
   if [ "$pd_rc" -ne 0 ]; then
     printf '%s\n' "$pd_out" | sed "s/^/  $1: /" >&2
-    echo "  $1: ERROR: bd purge failed (exit $pd_rc)" >&2
+    echo "  $1: ERROR: the purge failed (exit $pd_rc)" >&2
     return 1
   fi
   pd_count=$(printf '%s\n' "$pd_out" | sed -n "s/.*$pd_verb \([0-9][0-9]*\) closed ephemeral bead.*/\1/p" | head -n 1)
@@ -1051,7 +1051,7 @@ purge_database() {
   else
     case "$pd_out" in
       *"No closed ephemeral beads to purge"*) ;;
-      *) printf '%s\n' "$pd_out" | sed "s/^/  $1: unrecognized bd purge output: /" >&2 ;;
+      *) printf '%s\n' "$pd_out" | sed "s/^/  $1: unrecognized purge output: /" >&2 ;;
     esac
   fi
 }

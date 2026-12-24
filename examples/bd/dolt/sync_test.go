@@ -2519,7 +2519,7 @@ func TestSyncGCReportsAPurgeFailure(t *testing.T) {
 	}
 	for _, want := range []string{
 		"hq: Error: failed to open database\n",
-		"hq: ERROR: bd purge failed (exit 1)",
+		"hq: ERROR: the purge failed (exit 1)",
 		"Purged 3 ephemeral bead(s) from web\n",
 		"sync: purge failed: hq",
 	} {

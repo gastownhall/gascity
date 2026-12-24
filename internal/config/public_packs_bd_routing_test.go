@@ -443,12 +443,12 @@ var rawBdAllowedFiles = map[string]string{
 // it against graph beads, keyed by embedded file.
 var rawBdAllowedLines = func() map[string]map[string]bool {
 	lines := map[string]map[string]bool{
-		// `gc dolt sync --purge` walks the Dolt databases and purges closed
+		// `gc dolt sync --gc` walks the Dolt databases and purges closed
 		// ephemeral beads per scope, pinning each store by its BEADS_DIR. It
 		// is store maintenance on a resolved path, not a graph-step write.
 		// It does not reach a split city's binding (a known S6 coverage gap).
 		"dolt/commands/sync/run.sh": {
-			`purged=$(BEADS_DIR="$beads_dir" bd purge $purge_args 2>/dev/null | grep -c "purged" || true)`: true,
+			`BEADS_DIR="$pd_stores" bd purge --older-than "$purge_age" "$pd_mode" 2>&1`: true,
 		},
 		// Prose: the order description names bd's backup verb; the exec runs
 		// it through gc bd.
