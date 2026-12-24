@@ -25,7 +25,11 @@ func (h *SessionHandle) Start(ctx context.Context, by sessionpkg.Actor) (err err
 	if err != nil {
 		return err
 	}
-	err = h.manager.Start(ctx, by, id, startCommand, h.runtimeHints())
+	hints, err := h.startHints()
+	if err != nil {
+		return err
+	}
+	err = h.manager.Start(ctx, by, id, startCommand, hints)
 	return err
 }
 
@@ -59,7 +63,9 @@ func (h *SessionHandle) StartResolvedWithWitness(ctx context.Context, by session
 	}
 	startHints := hints
 	if strings.TrimSpace(startHints.Command) == "" {
-		startHints = h.runtimeHints()
+		if startHints, err = h.startHints(); err != nil {
+			return witness, err
+		}
 	}
 	witness, err = h.manager.StartRuntimeOnlyWithWitness(ctx, by, id, inc, command, startHints)
 	return witness, err
@@ -79,7 +85,11 @@ func (h *SessionHandle) Attach(ctx context.Context, by sessionpkg.Actor) (err er
 	if err != nil {
 		return err
 	}
-	err = h.manager.Attach(ctx, by, id, resumeCommand, h.runtimeHints())
+	hints, err := h.startHints()
+	if err != nil {
+		return err
+	}
+	err = h.manager.Attach(ctx, by, id, resumeCommand, hints)
 	return err
 }
 
@@ -437,10 +447,14 @@ func (h *SessionHandle) Message(ctx context.Context, by sessionpkg.Actor, req Me
 	if err != nil {
 		return MessageResult{}, err
 	}
+	hints, err := h.startHints()
+	if err != nil {
+		return MessageResult{}, err
+	}
 	if req.DeliveryKey != "" {
 		ctx = runtime.WithNudgeDeliveryKey(ctx, req.DeliveryKey)
 	}
-	outcome, err := h.manager.Submit(ctx, by, id, req.Text, resumeCommand, h.runtimeHints(), submitIntent(req.Delivery))
+	outcome, err := h.manager.Submit(ctx, by, id, req.Text, resumeCommand, hints, submitIntent(req.Delivery))
 	if err != nil && req.QueueBehindPending && errors.Is(err, sessionpkg.ErrPendingInteraction) &&
 		!errors.Is(err, sessionpkg.ErrReplacementNotPrepared) {
 		if err = h.manager.QueueSubmit(id, req.Text); err != nil {
@@ -598,7 +612,11 @@ func (h *SessionHandle) restartOnFailure(by *sessionpkg.Actor, id string, onFail
 	if err != nil {
 		return nil, fmt.Errorf("interrupting session %s, restarting it on failure: %w: %w", id, ErrInterruptNotSent, err)
 	}
-	return &sessionpkg.StopTurnRestart{By: *by, ResumeCommand: resume, Hints: h.runtimeHints()}, nil
+	hints, err := h.startHints()
+	if err != nil {
+		return nil, fmt.Errorf("interrupting session %s, restarting it on failure: %w: %w", id, ErrInterruptNotSent, err)
+	}
+	return &sessionpkg.StopTurnRestart{By: *by, ResumeCommand: resume, Hints: hints}, nil
 }
 
 // replacementRefusal is why an interrupt for a replacement
@@ -666,7 +684,11 @@ func (h *SessionHandle) Nudge(ctx context.Context, by sessionpkg.Actor, req Nudg
 			result = NudgeResult{Delivered: delivered}
 			return result, nil
 		}
-		outcome, err := h.manager.Send(ctx, by, id, req.Text, resumeCommand, h.runtimeHints())
+		hints, err := h.startHints()
+		if err != nil {
+			return NudgeResult{}, err
+		}
+		outcome, err := h.manager.Send(ctx, by, id, req.Text, resumeCommand, hints)
 		if err != nil {
 			return NudgeResult{}, err
 		}
@@ -681,7 +703,11 @@ func (h *SessionHandle) Nudge(ctx context.Context, by sessionpkg.Actor, req Nudg
 			result = NudgeResult{Delivered: delivered}
 			return result, nil
 		}
-		outcome, err := h.manager.SendImmediate(ctx, by, id, req.Text, resumeCommand, h.runtimeHints())
+		hints, err := h.startHints()
+		if err != nil {
+			return NudgeResult{}, err
+		}
+		outcome, err := h.manager.SendImmediate(ctx, by, id, req.Text, resumeCommand, hints)
 		if err != nil {
 			return NudgeResult{}, err
 		}
@@ -696,7 +722,11 @@ func (h *SessionHandle) Nudge(ctx context.Context, by sessionpkg.Actor, req Nudg
 			result = NudgeResult{Delivered: delivered}
 			return result, nil
 		}
-		delivered, err := h.manager.TryWaitIdleNudge(ctx, by, id, req.Source, req.Text, resumeCommand, h.runtimeHints())
+		hints, err := h.startHints()
+		if err != nil {
+			return NudgeResult{}, err
+		}
+		delivered, err := h.manager.TryWaitIdleNudge(ctx, by, id, req.Source, req.Text, resumeCommand, hints)
 		if errors.Is(err, sessionpkg.ErrResumeHeld) {
 			// Not queued: the caller queues it and prints the held note.
 			return NudgeResult{Undelivered: NudgeUndeliveredHeld}, nil
@@ -948,6 +978,23 @@ func (h *SessionHandle) runtimeHints() runtime.Config {
 	cfg := cloneRuntimeConfig(h.session.Hints)
 	cfg.Env = mergeStringMaps(cfg.Env, h.session.Env)
 	return cfg
+}
+
+// startHints is runtimeHints for a manager call that can start or resume the
+// runtime: the session's FinalizeStartEnv, if any, completes its environment.
+// Calls that only read or reach a live runtime use runtimeHints and never pay
+// for, or fail on, the finalizer.
+func (h *SessionHandle) startHints() (runtime.Config, error) {
+	cfg := h.runtimeHints()
+	if h.session.FinalizeStartEnv == nil {
+		return cfg, nil
+	}
+	env, err := h.session.FinalizeStartEnv(cloneStringMap(cfg.Env))
+	if err != nil {
+		return runtime.Config{}, fmt.Errorf("preparing start environment for session %q: %w", h.session.Template, err)
+	}
+	cfg.Env = env
+	return cfg, nil
 }
 
 func submitIntent(intent DeliveryIntent) sessionpkg.SubmitIntent {

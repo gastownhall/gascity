@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
@@ -65,7 +68,8 @@ func workerOperatorEnvWant() map[string]string {
 		"HOME":           "/configured/provider-home",
 		"GC_HOME":        "/configured/workspace-state",
 		"PATH":           "/configured/provider-bin",
-		"ENV_PRECEDENCE": "provider",
+		"ENV_PRECEDENCE": "agent",
+		"AGENT_ONLY":     "agent",
 		"WORKSPACE_ONLY": "workspace",
 		"PROVIDER_ONLY":  "provider",
 	}
@@ -93,6 +97,9 @@ provider = "file"
 [[agent]]
 name = "runner"
 provider = "fixture"
+[agent.env]
+ENV_PRECEDENCE = "agent"
+AGENT_ONLY = "agent"
 [providers.fixture]
 command = %q
 prompt_mode = "none"
@@ -119,7 +126,9 @@ PROVIDER_ONLY = "provider"
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyWorkerCreateRuntimeInputs(&resolvedCfg, cfg, cityPath, "runner", "", resolved)
+	if err := applyWorkerCreateRuntimeInputs(&resolvedCfg, cfg, cityPath, "runner", "", "", resolved); err != nil {
+		t.Fatal(err)
+	}
 	handle, err := factory.SessionForResolvedRuntime(resolvedCfg)
 	if err != nil {
 		t.Fatal(err)
@@ -161,8 +170,11 @@ PROVIDER_ONLY = "provider"
 		t.Fatal("fixture did not carry its unconfigured native USER to Provider.Start")
 	}
 	for key, want := range workerOperatorEnvWant() {
-		if start.Env[key] != want {
-			t.Fatalf("fixture failed to reach Provider.Start with configured Env[%s]", key)
+		if key == "PATH" {
+			want = filepath.Dir(exe) + string(os.PathListSeparator) + want
+		}
+		if got := start.Env[key]; got != want {
+			t.Fatalf("Provider.Start Env[%s] = %q, want %q", key, got, want)
 		}
 	}
 	bead, err := store.Get(info.ID)
@@ -170,4 +182,91 @@ PROVIDER_ONLY = "provider"
 		t.Fatal(err)
 	}
 	return *start, bead.Metadata
+}
+
+// TestWorkerSessionHandleDefersScopeProjectionToStart pins where a resumed
+// session's storage-scope projection runs. Rebuilding a handle from its
+// session row (SessionByID, HandleForTarget: peek, kill, live-only nudges)
+// must neither pay for the projection nor fail on it; only an operation that
+// can start the runtime projects the scope, and a projection error stops that
+// start before Provider.Start.
+func TestWorkerSessionHandleDefersScopeProjectionToStart(t *testing.T) {
+	cityPath := t.TempDir()
+	resetCLIFactoryRecorders(t) // close event files before TempDir cleanup on Windows.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writePhase0InterfaceCity(t, cityPath, fmt.Sprintf(`[workspace]
+name = "scope-projection-fixture"
+[[agent]]
+name = "runner"
+provider = "fixture"
+[providers.fixture]
+command = %q
+prompt_mode = "none"
+`, exe))
+	// A city whose bead backend this build does not register: projecting its
+	// storage scope fails (TestInheritedRigSessionEnvRefusesUnregisteredCityBackend).
+	beadsDir := filepath.Join(cityPath, ".beads")
+	if err := os.MkdirAll(beadsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(beadsDir, "config.yaml"), []byte(`issue_prefix: demo
+gc.endpoint_origin: city_canonical
+gc.endpoint_status: verified
+dolt.host: leftover-dolt.example.test
+dolt.port: 3306
+dolt.auto-start: false
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(`{"database":"beads","backend":"mysql"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadCityConfig(cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sessionScopeEnv(cityPath, "", "", "", cfg.Rigs); !errors.Is(err, contract.ErrUnknownBackend) {
+		t.Fatalf("fixture: scope projection error = %v, want ErrUnknownBackend", err)
+	}
+	resolved, err := config.ResolveProvider(&cfg.Agents[0], &cfg.Workspace, cfg.Providers, func(string) (string, error) { return exe, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, sp := beads.NewMemStore(), runtime.NewFake()
+	factory, err := workerFactoryWithStaleKeyDetectionWaiter(cityPath, store, sp, cfg, func(context.Context, string) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedCfg, err := resolvedWorkerSessionConfigWithConfig(cityPath, "", "fixture", cityPath, "", "", "runner", "Scope projection fixture", "", resolved, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := factory.SessionForResolvedRuntime(resolvedCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := created.Create(t.Context(), worker.CreateModeDeferred)
+	if err != nil {
+		t.Fatalf("deferred create: %v", err)
+	}
+
+	handle, err := factory.SessionByID(info.ID)
+	if err != nil {
+		t.Fatalf("SessionByID on a city whose scope projection fails: %v", err)
+	}
+	if _, err := factory.HandleForTarget(info.ID, nil); err != nil {
+		t.Fatalf("HandleForTarget on a city whose scope projection fails: %v", err)
+	}
+	err = handle.Start(t.Context(), testActorIn(t, session.ActorOperator, cityPath))
+	if !errors.Is(err, contract.ErrUnknownBackend) {
+		t.Fatalf("Start error = %v, want the scope projection's ErrUnknownBackend", err)
+	}
+	for _, call := range sp.Calls {
+		if call.Method == "Start" {
+			t.Fatalf("Provider.Start ran for %s after the scope projection failed", call.Name)
+		}
+	}
 }
