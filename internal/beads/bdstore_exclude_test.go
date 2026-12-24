@@ -102,7 +102,9 @@ func TestBdStoreListPassesExclusionsToBd(t *testing.T) {
 	if len(counts) != 1 {
 		t.Fatalf("bd count calls = %q, want 1", counts)
 	}
-	for _, want := range []string{" --status=open ", " --label=chat ", " --by-assignee "} {
+	// Without --include-infra bd count skips no-history rows, which bd list
+	// reads: an assigned one would drop out of the answer unnoticed.
+	for _, want := range []string{" --status=open ", " --label=chat ", " --by-assignee ", " --include-infra "} {
 		if !strings.Contains(counts[0], want) {
 			t.Errorf("bd count = %q, want%q", counts[0], want)
 		}

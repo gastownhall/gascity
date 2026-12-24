@@ -3302,6 +3302,8 @@ const bdCountUnassigned = "(unassigned)"
 // --exclude-label drops along with the unassigned ones: bd has no flag for
 // "this label and no assignee". A grouped bd count names the assignees holding
 // such a row, without reading the rows, and each gets one bd list of its own.
+// The count needs --include-infra to cover the rows bd list reads: without it,
+// bd count skips no-history rows.
 func (s *BdStore) fetchAssignedExcludedRows(query ListQuery) ([]Bead, *PartialResultError, error) {
 	var (
 		rows    []Bead
@@ -3310,7 +3312,7 @@ func (s *BdStore) fetchAssignedExcludedRows(query ListQuery) ([]Bead, *PartialRe
 	// A row carrying two excluded labels comes back from both labels' reads.
 	seen := make(map[string]bool)
 	for _, label := range bdListExcludedLabels(query) {
-		args := []string{"count", "--json", "--label=" + label, "--by-assignee"}
+		args := []string{"count", "--json", "--label=" + label, "--by-assignee", "--include-infra"}
 		if query.Status != "" {
 			args = append(args, "--status="+query.Status)
 		}
