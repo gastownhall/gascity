@@ -732,6 +732,95 @@ func (h *Handler) handleSlingFailure(
 		gateConfig, gateResult, WaitSlingFailure, gateResult.Outcome, meta, now)
 }
 
+// SlingFailureError is the error a loop returns after a failed pour held it in
+// waiting_manual (sling_failure). The hold succeeded, but the loop's state
+// records only the reason, so the error carries the pour's cause for the
+// caller to log. A held loop is not processed again until the operator
+// retries it with `gc converge iterate`, so the cause is reported once.
+type SlingFailureError struct {
+	Iteration int   // the iteration whose wisp could not be poured
+	Err       error // the pour failure
+}
+
+// Error reports the pour failure and the hold it caused.
+func (e *SlingFailureError) Error() string {
+	return fmt.Sprintf("pouring wisp for iteration %d: %v; holding the loop in %s (%s) until gc converge iterate retries it",
+		e.Iteration, e.Err, StateWaitingManual, WaitSlingFailure)
+}
+
+// Unwrap returns the pour failure.
+func (e *SlingFailureError) Unwrap() error { return e.Err }
+
+// pourOrAdopt pours the wisp for key. A pour that reports an error but left a
+// live wisp under the key (it failed after writing the root) adopts that wisp.
+// Otherwise it returns the pour error, joined with the lookup's when the
+// lookup fails too. The lookup passes over a root a pour left molecule_failed
+// partway, so such a pour returns its error.
+func (h *Handler) pourOrAdopt(rootBeadID string, meta map[string]string, key string) (string, error) {
+	wispID, err := h.Store.PourWisp(rootBeadID, meta[FieldFormula], key, ExtractVars(meta), meta[FieldEvaluatePrompt])
+	if err == nil {
+		return wispID, nil
+	}
+	existingID, found, lookupErr := h.Store.FindByIdempotencyKey(key)
+	if lookupErr != nil {
+		return "", fmt.Errorf("%w; looking up a wisp the pour left under %s: %w", err, key, lookupErr)
+	}
+	if !found {
+		return "", err
+	}
+	return existingID, nil
+}
+
+// holdForSlingFailure moves a loop whose pour of nextIteration's wisp failed,
+// leaving no live wisp under the key, to waiting_manual (sling_failure). It is
+// the counterpart of handleSlingFailure for a loop with no wisp closing: a
+// trigger-gated loop whose trigger passed, or an active loop whose active wisp
+// is gone. Left as it is, the loop pours again on every tick, and a pour that
+// fails partway leaves a molecule_failed root under the key each time.
+// FindByIdempotencyKey never adopts such a root. The operator retries with
+// `gc converge iterate`.
+//
+// The loop holds after the last iteration it completed, nextIteration-1. That
+// iteration's wisp was already processed, so the hold emits no
+// ConvergenceIteration event and leaves the last_processed_wisp marker as it
+// is. It clears active_wisp and sets the iteration to the completed count,
+// which is the state transitionToWaitingManual leaves, and emits the
+// waiting_manual event. reconcileWaitingManual re-emits that event under the
+// same ID.
+//
+// After a successful hold it returns the hold's result together with a
+// *SlingFailureError that carries pourErr.
+func (h *Handler) holdForSlingFailure(rootBeadID string, meta map[string]string, nextIteration int, pourErr error) (HandlerResult, error) {
+	iteration := nextIteration - 1
+	if err := h.commit(rootBeadID,
+		[]metaWrite{
+			{FieldActiveWisp, "", "clearing active wisp"},
+			{FieldIteration, EncodeInt(iteration), "setting iteration"},
+			{FieldWaitingReason, WaitSlingFailure, "setting waiting reason"},
+			{FieldState, StateWaitingManual, "setting state to waiting_manual"},
+		},
+		nil,
+		metaWrite{},
+	); err != nil {
+		return HandlerResult{}, fmt.Errorf("pouring wisp for iteration %d: %w; holding the loop in %s: %w", nextIteration, pourErr, StateWaitingManual, err)
+	}
+
+	_, cumDur := h.computeDurations(rootBeadID, "")
+	h.emitEvent(EventWaitingManual, EventIDWaitingManual(rootBeadID, iteration), rootBeadID, WaitingManualPayload{
+		Iteration:            iteration,
+		WispID:               meta[FieldLastProcessedWisp],
+		GateMode:             meta[FieldGateMode],
+		Reason:               WaitSlingFailure,
+		CumulativeDurationMs: cumDur.Milliseconds(),
+	})
+
+	return HandlerResult{
+		Action:        ActionWaitingManual,
+		Iteration:     iteration,
+		WaitingReason: WaitSlingFailure,
+	}, &SlingFailureError{Iteration: nextIteration, Err: pourErr}
+}
+
 // evaluateGate runs the gate evaluation based on gate mode.
 func (h *Handler) evaluateGate(
 	ctx context.Context,

@@ -435,14 +435,15 @@ func (r *Reconciler) reconcileActive(ctx context.Context, beadID string, meta ma
 		if found {
 			wispID = existingID
 		} else {
-			// Pour the next wisp.
-			formula := meta[FieldFormula]
-			vars := ExtractVars(meta)
-			evaluatePrompt := meta[FieldEvaluatePrompt]
-
-			wispID, err = r.Handler.Store.PourWisp(beadID, formula, nextKey, vars, evaluatePrompt)
+			// Pour the next wisp. A pour that fails and leaves no live wisp
+			// under the key holds the loop in waiting_manual (sling_failure).
+			// Left active, the controller tick reconciles the loop again on
+			// every pass, and each pass's pour can leave another failed root
+			// under the key.
+			wispID, err = r.Handler.pourOrAdopt(beadID, meta, nextKey)
 			if err != nil {
-				return ActionPouredWisp, fmt.Errorf("pouring wisp for iter %d: %w", nextIter, err)
+				_, holdErr := r.Handler.holdForSlingFailure(beadID, meta, nextIter, err)
+				return ActionPouredWisp, holdErr
 			}
 			action = ActionPouredWisp
 		}
