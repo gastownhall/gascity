@@ -35,11 +35,11 @@ const bdInitTimeout = 60 * time.Second
 // override env vars.
 func TestBdStoreConformance(t *testing.T) {
 	requireDoltIntegration(t)
-	// bd 1.0.4 (deps.env BD_PREV_VERSION, the contract-tested floor) was tagged
-	// before #3691 restored bd's empty-DB auto-import guard, so it silently
-	// auto-imports into an empty on-disk DB and trips gascity's
-	// ErrBDSilentFallback guard (#2080). That is bd behavior, not a gascity
-	// regression; v1.0.5 is the first tag that contains #3691.
+	// A bd older than v1.0.5 lacks #3691, which restored bd's empty-DB
+	// auto-import guard: it silently auto-imports into an empty on-disk DB and
+	// trips gascity's ErrBDSilentFallback guard (#2080). That is bd behavior,
+	// not a gascity regression. Every bd pin in deps.env is newer, so this
+	// skips only when an older bd is supplied by hand.
 	helpers.RequireBDAtLeast(t, realBDBinary, "v1.0.5", "the #3691 empty-DB auto-import guard")
 	env := newIsolatedToolEnv(t, true)
 
