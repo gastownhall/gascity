@@ -170,6 +170,7 @@ go_test(
         "pack_runtimes_test.go",
         "pack_test.go",
         "pack_upstreams_test.go",
+        "partial_curated_args_test.go",
         "patch_test.go",
         "pricing_registry_test.go",
         "pricing_test.go",

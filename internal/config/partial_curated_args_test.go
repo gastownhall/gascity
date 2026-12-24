@@ -1,0 +1,167 @@
+package config
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/shellquote"
+)
+
+func resolvedTemplateArgs(t *testing.T, agent *Agent, providers map[string]ProviderSpec) (*ResolvedProvider, []string) {
+	t.Helper()
+	resolved, err := ResolveProvider(agent, nil, providers, lookPathAll)
+	if err != nil {
+		t.Fatalf("ResolveProvider: %v", err)
+	}
+	command, err := ProviderTemplateCommand(resolved, "", nil, providers)
+	if err != nil {
+		t.Fatalf("ProviderTemplateCommand: %v", err)
+	}
+	return resolved, shellquote.Split(command)
+}
+
+func requireLiteralFlagOnce(t *testing.T, argv []string, flag, value string) {
+	t.Helper()
+	if count := countSequence(argv, []string{flag, value}); count != 1 {
+		t.Errorf("launch argv %q contains %s %q %d times, want exactly once", argv, flag, value, count)
+	}
+	if count := countSequence(argv, []string{flag}); count != 1 {
+		t.Errorf("launch argv %q contains %s %d times, want exactly once", argv, flag, count)
+	}
+}
+
+func TestPiUnlistedModelKeepsLiteralProvider(t *testing.T) {
+	for _, shape := range []string{"provider_args", "provider_args_append", "inherited_args", "inherited_args_append", "agent_args"} {
+		t.Run(shape, func(t *testing.T) {
+			raw := []string{"--provider", "ollama-cloud", "--model", "some-other-model", "--bespoke", "literal value"}
+			providers := map[string]ProviderSpec{"pi-local": {Base: basePtr("builtin:pi")}}
+			agent := &Agent{Name: "worker", Provider: "pi-local"}
+			spec := providers["pi-local"]
+			switch shape {
+			case "provider_args", "inherited_args":
+				spec.Args = slices.Clone(raw)
+			case "provider_args_append", "inherited_args_append":
+				spec.ArgsAppend = slices.Clone(raw)
+			case "agent_args":
+				agent.Args = slices.Clone(raw)
+			}
+			providers["pi-local"] = spec
+			if shape == "inherited_args" || shape == "inherited_args_append" {
+				providers["pi-child"] = ProviderSpec{Base: basePtr("provider:pi-local")}
+				agent.Provider = "pi-child"
+			}
+			_, argv := resolvedTemplateArgs(t, agent, providers)
+			requireLiteralFlagOnce(t, argv, "--provider", "ollama-cloud")
+			requireLiteralFlagOnce(t, argv, "--model", "some-other-model")
+			requireLiteralFlagOnce(t, argv, "--bespoke", "literal value")
+		})
+	}
+}
+
+func TestPiListedModelStillInfersWholeCuratedChoice(t *testing.T) {
+	for _, shape := range []string{"args", "args_append", "agent_args"} {
+		t.Run(shape, func(t *testing.T) {
+			// An unrelated argument between the groups must not prevent the
+			// already-supported full curated choice from being inferred.
+			raw := []string{"--provider", "ollama-cloud", "--bespoke", "literal value", "--model", "gpt-oss:20b"}
+			spec := ProviderSpec{Base: basePtr("builtin:pi")}
+			agent := &Agent{Name: "worker", Provider: "pi-local"}
+			switch shape {
+			case "args":
+				spec.Args = raw
+			case "args_append":
+				spec.ArgsAppend = raw
+			case "agent_args":
+				agent.Args = raw
+			}
+			resolved, argv := resolvedTemplateArgs(t, agent, map[string]ProviderSpec{"pi-local": spec})
+			requireLiteralFlagOnce(t, argv, "--provider", "ollama-cloud")
+			requireLiteralFlagOnce(t, argv, "--model", "gpt-oss:20b")
+			requireLiteralFlagOnce(t, argv, "--bespoke", "literal value")
+			if got := resolved.EffectiveDefaults["model"]; got != "ollama-cloud-gpt-oss-20b" {
+				t.Errorf("full curated pair inferred %q, want ollama-cloud-gpt-oss-20b", got)
+			}
+		})
+	}
+}
+
+func TestPartialCuratedCustomGroupsPreserveUninferredArguments(t *testing.T) {
+	for _, open := range []bool{false, true} {
+		kind := "closed"
+		if open {
+			kind = "open"
+		}
+		t.Run(kind, func(t *testing.T) {
+			for _, shape := range []string{"args", "args_append"} {
+				t.Run(shape, func(t *testing.T) {
+					for _, tc := range []struct {
+						name, service, engine string
+						alias                 bool
+						inferred              bool
+					}{
+						{name: "unlisted_engine", service: "cloud", engine: "custom"},
+						{name: "unlisted_service", service: "private", engine: "stable"},
+						{name: "only_service", service: "cloud"},
+						{name: "only_bespoke"},
+						{name: "full_choice", service: "cloud", engine: "stable", inferred: true},
+						{name: "declared_alias", service: "cloud", engine: "stable", alias: true, inferred: true},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							option := ProviderOption{
+								Key: "engine", Type: "select",
+								Choices: []OptionChoice{{
+									Value:       "curated",
+									FlagArgs:    []string{"--service", "cloud", "--engine", "stable"},
+									FlagAliases: [][]string{{"--backend", "cloud", "--engine", "stable"}},
+								}},
+							}
+							if open {
+								option.FlagTemplate = []string{"--engine", OptionValuePlaceholder}
+							}
+							// Custom inheritance chain: no builtin family can account
+							// for the preservation contract in these rows.
+							base := ProviderSpec{Base: basePtr(""), Command: "custom-cli", Args: []string{"--base-flag"}, OptionsSchema: []ProviderOption{option}}
+							spec := ProviderSpec{Base: basePtr("provider:custom-base")}
+							raw := []string{"--bespoke", "literal value"}
+							if tc.service != "" {
+								flag := "--service"
+								if tc.alias {
+									flag = "--backend"
+								}
+								raw = append(raw, flag, tc.service)
+							}
+							if tc.engine != "" {
+								raw = append(raw, "--engine", tc.engine)
+							}
+							if shape == "args" {
+								spec.Args = raw
+							} else {
+								spec.ArgsAppend = raw
+							}
+							resolved, argv := resolvedTemplateArgs(t, &Agent{Name: "worker", Provider: "custom"}, map[string]ProviderSpec{"custom-base": base, "custom": spec})
+							requireLiteralFlagOnce(t, argv, "--bespoke", "literal value")
+							if tc.service != "" {
+								requireLiteralFlagOnce(t, argv, "--service", tc.service)
+							} else if slices.Contains(argv, "--service") {
+								t.Errorf("launch invented a service selector: %q", argv)
+							}
+							if tc.engine != "" {
+								requireLiteralFlagOnce(t, argv, "--engine", tc.engine)
+							} else if slices.Contains(argv, "--engine") {
+								t.Errorf("launch invented an engine selector: %q", argv)
+							}
+							if slices.Contains(argv, "--backend") {
+								t.Errorf("fully matched declared alias was not normalized: %q", argv)
+							}
+							if got := resolved.EffectiveDefaults["engine"]; tc.inferred && got != "curated" {
+								t.Errorf("full group inferred %q, want curated", got)
+							} else if !tc.inferred && got == "curated" {
+								t.Errorf("partial group incorrectly inferred the curated choice: %q", argv)
+							}
+						})
+					}
+				})
+			}
+		})
+	}
+}
