@@ -295,6 +295,7 @@ func (p *lateSuccessStartProvider) Start(ctx context.Context, name string, cfg r
 // reconcilerTestEnv holds common test infrastructure.
 type reconcilerTestEnv struct {
 	store        beads.Store
+	rigStores    map[string]beads.Store
 	sp           *runtime.Fake
 	dt           *drainTracker
 	clk          *clock.Fake
@@ -490,7 +491,7 @@ func (e *reconcilerTestEnv) reconcileWithPoolDesiredAndDrainOps(sessions []beads
 	cfgNames := configuredSessionNames(e.cfg, "", e.store)
 	return reconcileSessionBeadsAtPath(
 		context.Background(), e.city, sessions, e.desiredState, cfgNames, e.cfg, e.sp,
-		e.store, dops, nil, nil, nil, e.dt, poolDesired, false, nil, "",
+		e.store, dops, nil, e.rigStores, nil, e.dt, poolDesired, false, nil, "",
 		nil, e.clk, e.rec, 0, 0, &e.stdout, &e.stderr,
 		e.startOptions...,
 	)
@@ -15718,6 +15719,7 @@ func setupAliveNamedEnvDriftSession(t *testing.T, env *reconcilerTestEnv, shape 
 	}
 	rigPath := t.TempDir()
 	env.cfg = namedEnvDriftCity(shape, rigPath, mode, "v2")
+	env.rigStores = map[string]beads.Store{"rig-0": beads.NewMemStore()}
 	startedCfg := namedEnvDriftCity(shape, rigPath, mode, startedValue)
 
 	sessionName := config.NamedSessionRuntimeName(env.cfg.Workspace.Name, env.cfg.Workspace, shape.identity)

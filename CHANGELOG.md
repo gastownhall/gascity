@@ -9,6 +9,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading Notes
 
+- **A config that writes both the unrestricted mode and a restriction no longer
+  loads, and a restriction written alone replaces the unrestricted default.**
+  This covers the claude, codex, gemini, grok and antigravity harnesses
+  (antigravity's mode, not its `sandbox`), and a setting written as an option or
+  as a CLI flag, for a provider or an agent. Two that cannot both hold are now a
+  config error that names both and where each is written:
+  `permission_mode = "unrestricted"` (or its flag) beside a `sandbox` or an
+  approval policy that asks, or a codex `sandbox` beside a mode that passes
+  another one, such as `auto-edit`. Before, such a session ran unrestricted or
+  did not start.
+  An agent's permission option that has no effect, because the option does not
+  take the value or the provider does not have it, is a config error too, for
+  every provider. Before, the agent launched without it after a warning, and a
+  mistyped `sandbox` ran unrestricted. Only a value that restricts nothing, such
+  as `permission_mode = "unrestricted"` on a provider without modes, still
+  launches with the warning. A permission default in a config's own
+  `options_schema` counts as written: a copy of claude's built-in
+  `permission_mode` block, whose default is `auto-edit`, now launches that mode
+  instead of the unrestricted one, and asks for what it does not cover. A
+  `start_command`, and an agent's own `resume_command`, still run exactly as
+  written, but one that leaves out a restriction written for the agent, such as
+  `--sandbox read-only`, is a config error; before, the restriction was dropped.
+  So is a provider's `resume_command` that names another permission than the
+  options do, with which a session resumed with other access than it started
+  with, and a restriction beside a command line that gc does not read (see the
+  next entry). The error refuses the whole config,
+  not one agent: a running city keeps the config it has, and `gc` commands that
+  read the file fail until it is fixed, so run `gc config show --validate` with
+  the new binary before you restart a city on it. To keep the restriction,
+  remove the unrestricted mode: `option_defaults = { sandbox = "read-only" }`
+  alone launches `codex --ask-for-approval never --sandbox read-only`. To run
+  unrestricted, remove the restriction, or lift a sandbox that a base provider
+  writes with `sandbox = ""`. Session options follow the same rule: the API
+  refuses a create or a mode change that contradicts the config, and a session
+  whose stored options contradict it, ask for a permission the provider no
+  longer offers or cannot be read does not start again until that is corrected.
+  A restriction that the built-in default used to override now holds, and its
+  sessions restart once after the upgrade: check that the agent can still do its
+  work under it. With the T3 bridge, which runs every session with full access,
+  such an agent no longer starts.
+
+- **A restriction beside a command line that gc does not read is a config
+  error.** gc reads a `command`, `acp_command`, `resume_command` or
+  `start_command` of plain words: one command, or several joined by `;` or `&&`
+  of which only the last runs the harness, in bare words, `'...'` and `"..."`,
+  with `$NAME` at most. A launch adds its flags there and leaves the rest of the
+  text alone; before, `gc session new` and the API put `&&` and `$HOME` in
+  quotes, and `cd src && codex` did not start. A line with anything else in it
+  (a pipe, a redirect, a comment, a line break, `$(...)`), one with a `--` behind
+  a launcher (`aimux run codex -- ...`) and a script for `sh -c` run as written
+  with the added flags behind them, as before. New is that
+  nobody can restrict a session beside such a line, with an option, in `args` or
+  on the agent, because gc cannot tell whether the harness would get the flag.
+  The error says what in the line it does not read. Write a plain line, such as
+  `cd src && codex` for `sh -c 'cd src && codex "$@"' codex`, or write the
+  restriction into the line and nowhere else:
+  `command = "codex -s read-only -a never 2>>log"`, and the same flags in the
+  `resume_command` and the `acp_command`. gc then adds no permission flag of its
+  own, so without `-a never` codex would stop to ask. Neither does it take a flag
+  out of such a line: one with a `--model` of its own gets a second one behind it
+  from a `model` option, which a CLI may refuse. In `claude -- hello` the flags
+  now go in front of the `--`, behind which they were part of the prompt, and a
+  line break at the end of a `command` no longer cuts them off. The unrestricted
+  default is one of them: a session that had the CLI's own mode because of either
+  now runs unrestricted, unless somebody restricts it.
+
+- **A step's permission option no longer changes what the config writes, and a
+  mistyped one no longer starts an unrestricted session.**
+  `opt_permission_mode` and `opt_sandbox` metadata on a bead may set a
+  permission only where the config writes none. A bead whose value differs
+  from what the config writes, or has no effect (the option does not take it,
+  or the provider has no such option), gets no session: it is labeled `human`,
+  with the reason in `gc.launch_refused`, and leaves dispatch until somebody
+  corrects it and removes the label. Before, the bead's value won over the
+  config, and one without effect was skipped. Other `opt_*` values are skipped
+  as before. The options are read when a session launches, so a session that
+  already runs keeps its flags whichever bead it claims. A session that the
+  controller starts again now takes the permission options of every bead it has
+  claimed, in a rig's store as in the city's (its other options come from one of
+  them, as before), and does not start while two of them name different values
+  for one permission, or while its trigger bead, the city's store or the store
+  of its own rig cannot be read. Before, it started without them. Another rig's
+  store that does not answer is logged by name and stops no start; the
+  permission options of the session's last launch then hold on. A session that
+  is started again in another way (`gc session attach`, a message, the API)
+  keeps the permission options of its last launch too, where it used to come
+  back without them.
+
 - **gc links beads v1.4.0, and CI, the k8s agent image and the pinned
   installer move to bd v1.4.0.** The linked library's schema is v74/31 (main
   and ignored migration lanes), up from v66/26. A store a bd 1.3.x created or
@@ -1511,6 +1599,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A session start that dies at once is retried with the options it had.** For
+  a provider with a `resume_command`, gc went back to the command stored on the
+  session, which carries neither the `opt_*` options of the work bead nor the
+  session's own: the retry could run another model, or without the sandbox the
+  bead asked for.
+
 - **The supervisor retries a parked city as soon as its bd binary changes.**
   A city whose init failed waited out its backoff even after the operator
   replaced bd, and a structural failure (a bd schema gate) parked it for an
@@ -2160,15 +2254,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Before, `gc session new` and API-created sessions dropped such flags and
   launched the provider's default mode, so an agent that asked for approvals
   through `args` could run with the bypass flag. Agent `args` with a flag that
-  belongs to no option they select, such as a lone `--ask-for-approval never`
-  or `--sandbox workspace-write`, are kept as written, as before, and are
-  still stripped by `gc session new` and API-created sessions, which then
-  launch the default mode: for codex, the bypass flag unless `option_defaults`
-  choose another mode (ga-kg2mqb). A provider `resume_command` that names an
-  `--ask-for-approval` policy no longer gets the bypass flag added beside it,
-  which codex rejected. Suggest sessions, and sessions of agents whose `args`
-  are now normalized, restart once after the upgrade because their launch
-  command changes (#7671).
+  belongs to no option they select, such as a lone `--sandbox workspace-write`,
+  are kept as written, as before, and every start path passes them in place of
+  the default mode. A lone `--ask-for-approval never` restricts nothing, so the
+  default mode stays, without that flag: codex refuses the two together. A
+  provider `resume_command` that names an `--ask-for-approval` policy no longer
+  gets the bypass flag added beside it, which codex rejected. Suggest sessions,
+  and sessions of agents whose `args` are now normalized, restart once after
+  the upgrade because their launch command changes (#7671).
 
 - **The OpenCode and MiMo Code plugins keep the stable prime at the head of
   the system prompt and drain queued nudges once per turn, per session.**

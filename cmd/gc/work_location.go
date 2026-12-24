@@ -56,6 +56,9 @@ type WorkLegs struct {
 	// suspended names the declared, open rigs left out of rigs because they
 	// are suspended (servingRigStores).
 	suspended []string
+	// unopened names the declared rigs that serve and have no open store: no leg
+	// stands for them, so no read of the legs says that they were not read.
+	unopened []string
 	// cityName is the name a "city:<name>" store ref of this city carries.
 	cityName string
 }
@@ -81,6 +84,7 @@ func workLegsFromCensus(cityPath string, cfg *config.City, work cityWorkLeg, rig
 	suspendedPaths := buildSuspendedRigPathsForCity(cfg, cityPath)
 	l.rigs = servingRigStores(cfg, rigs, suspendedPaths)
 	l.suspended = suspendedOpenRigs(cfg, rigs, suspendedPaths)
+	l.unopened = l.unopenedRigs(suspendedPaths)
 	l.topo = residencyTopologyForCity(cityPath, cfg, work.store, l.rigs)
 	l.plan, l.err = storeref.Plan(storeref.AssignedWork{}, l.topo)
 	return l
@@ -144,6 +148,24 @@ func suspendedOpenRigs(cfg *config.City, rigs map[string]beads.Store, suspendedR
 	return out
 }
 
+// unopenedRigs names the declared rigs that are bound to a path, not suspended
+// and without an open store: the ones l.rigs lacks. The standalone opener leaves out
+// a rig whose store failed to open (buildStandaloneRigStores). A rig that has the
+// city's name is not one of them: its store is open, but the controller serves no
+// work from it (rigBeadStores), so it would hold its sessions back for good.
+func (l WorkLegs) unopenedRigs(suspendedRigPaths map[string]bool) []string {
+	var out []string
+	for _, rig := range cityRigs(l.cfg) {
+		if strings.TrimSpace(rig.Path) == "" || rig.Name == l.cityName || suspendedRigPaths[filepath.Clean(rig.Path)] {
+			continue
+		}
+		if store, ok := l.rigs[rig.Name]; !ok || store == nil {
+			out = append(out, rig.Name)
+		}
+	}
+	return out
+}
+
 // unusable is why l answers nothing: no leg set, or the zero WorkLegs,
 // which no constructor minted. Every question on it is unknown.
 func (l WorkLegs) unusable() error {
@@ -182,6 +204,19 @@ func (l WorkLegs) eachLeg(visit func(ref string, store beads.Store)) {
 	storeref.EachLeg(l.plan, func(leg storeref.Leg, _ storeref.Role, _ storeref.ErrPolicy) { // residency:allow — enumerates the plan's own legs
 		visit(string(leg.Ref), leg.Store)
 	})
+}
+
+// seatWorkLegs is every leg in plan order as a SeatWork reads it, with what the
+// plan makes of a leg that cannot be read.
+func (l WorkLegs) seatWorkLegs() []seatWorkLeg {
+	if l.unusable() != nil {
+		return nil
+	}
+	legs := make([]seatWorkLeg, len(l.plan.Legs))
+	for i, leg := range l.plan.Legs { // residency:allow — the plan's own legs, in eachLeg's order
+		legs[i] = seatWorkLeg{ref: leg.Leg.Ref, store: leg.Leg.Store, onError: leg.OnError} // residency:allow — the same leg's store
+	}
+	return legs
 }
 
 // readOnly is l with every leg's store refusing writes: what a v2 effect's

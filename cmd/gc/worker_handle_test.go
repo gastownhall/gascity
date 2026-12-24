@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -912,7 +913,7 @@ func TestResolveWorkerRuntimeProviderWithConfigMetadataIdentifiesProviderSession
 		Provider: "stored-provider",
 	}
 
-	resolved, _ := resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, "", map[string]string{
+	resolved, _, _ := resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, "", map[string]string{
 		"session_origin": "manual",
 	})
 	if resolved == nil {
@@ -926,7 +927,7 @@ func TestResolveWorkerRuntimeProviderWithConfigMetadataIdentifiesProviderSession
 		Template: "myrig/worker",
 		Provider: "agent-provider",
 	}
-	resolved, _ = resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, legacyAgentInfo, "", map[string]string{
+	resolved, _, _ = resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, legacyAgentInfo, "", map[string]string{
 		"session_origin": "manual",
 	})
 	if resolved == nil {
@@ -936,7 +937,7 @@ func TestResolveWorkerRuntimeProviderWithConfigMetadataIdentifiesProviderSession
 		t.Fatalf("legacy agent resolved.Name = %q, want agent-provider", got)
 	}
 
-	resolved, _ = resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, "", map[string]string{
+	resolved, _, _ = resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, "", map[string]string{
 		"session_origin": "manual",
 		"agent_name":     "myrig/worker",
 	})
@@ -1228,6 +1229,179 @@ func TestResolvedWorkerRuntimeWithConfigReplaysTemplateOverridesOnResume(t *test
 	}
 	if got, want := resolved.Resume.ResumeCommand, "/bin/echo --resume {{.SessionKey}} --effort high"; got != want {
 		t.Fatalf("Resume.ResumeCommand = %q, want %q", got, want)
+	}
+}
+
+// A start through a worker handle passes the permission settings in force,
+// however its command was put together: from a stored one, or from the bare
+// command where an option cannot be applied.
+func TestResolvedWorkerRuntimeHoldsCommandToPermissionSettings(t *testing.T) {
+	const (
+		skip     = "--dangerously-skip-permissions"
+		readOnly = "codex --ask-for-approval never --sandbox read-only"
+	)
+	stale := "claude --permission-mode=plan " + skip + " --effort max --settings /tmp/settings.json"
+	staleResume := "codex resume --dangerously-bypass-approvals-and-sandbox {{.SessionKey}}"
+	sandbox := map[string]string{"sandbox": "read-only"}
+	claude := "builtin:claude"
+	for _, tt := range []struct {
+		name              string
+		provider          config.ProviderSpec
+		agent             config.Agent
+		stored, overrides string
+		work              string // the permission options of its last launch's work
+		want              string // "" when the start is refused
+		storedResume      string
+		wantResume        string
+	}{
+		{
+			name:     "resume command stored before the config wrote a sandbox and dropped its own",
+			provider: config.ProviderSpec{Command: "codex", OptionDefaults: sandbox}, stored: "codex", want: readOnly,
+			storedResume: staleResume, wantResume: "codex resume {{.SessionKey}} --ask-for-approval never --sandbox read-only",
+		},
+		{
+			name:     "stored resume command where the options in force bypass too",
+			provider: config.ProviderSpec{Command: "codex"}, stored: "codex", want: "codex --dangerously-bypass-approvals-and-sandbox",
+			storedResume: staleResume, wantResume: staleResume,
+		},
+		{name: "stored before the provider wrote a mode", provider: config.ProviderSpec{Command: "claude", ArgsAppend: []string{"--permission-mode=plan"}}, stored: stale, want: "claude --permission-mode=plan --effort max"},
+		{name: "stored with another mode than the config has now", provider: config.ProviderSpec{Command: "claude", OptionDefaults: map[string]string{"permission_mode": "plan"}}, stored: "claude --permission-mode acceptEdits --effort max --settings /tmp/settings.json", want: "claude --permission-mode plan --effort max"},
+		{name: "stored where the options in force bypass too", provider: config.ProviderSpec{Command: "claude"}, stored: stale, want: stale},
+		{name: "stored without the session's mode", provider: config.ProviderSpec{Command: "claude"}, stored: "claude " + skip + " --effort max", overrides: `{"permission_mode":"plan"}`, want: "claude --permission-mode plan --effort max"},
+		{name: "override for the mode in resume_command", provider: config.ProviderSpec{Command: "claude", ResumeCommand: "claude --resume {{.SessionKey}} --permission-mode=plan"}, stored: "claude", overrides: `{"permission_mode":"unrestricted"}`, want: "claude " + skip + " --effort max"},
+		{name: "override no launch can apply", provider: config.ProviderSpec{Command: "codex", OptionDefaults: sandbox}, stored: "codex", overrides: `{"gone":"x"}`, want: readOnly},
+		{name: "agent option no launch can apply", provider: config.ProviderSpec{Command: "codex"}, agent: config.Agent{OptionDefaults: map[string]string{"sandbox": "read-only", "gone": "x"}}, stored: "codex", want: readOnly},
+		{name: "args with a bypass the agent's mode replaced", provider: config.ProviderSpec{Command: "codex", Args: []string{"--yolo"}}, agent: config.Agent{OptionDefaults: map[string]string{"permission_mode": "suggest"}}, stored: "codex", overrides: `{"gone":"x"}`, want: "codex --ask-for-approval on-request --sandbox read-only"},
+		{name: "override against a written sandbox", provider: config.ProviderSpec{Command: "codex", OptionDefaults: sandbox}, stored: "codex", overrides: `{"permission_mode":"unrestricted"}`},
+		{
+			name:     "options the last launch took from its work",
+			provider: config.ProviderSpec{Command: "codex", ResumeCommand: "codex resume {{.SessionKey}}"}, stored: "codex", work: `{"sandbox":"read-only"}`, want: readOnly,
+			storedResume: staleResume, wantResume: "codex resume --ask-for-approval never --sandbox read-only {{.SessionKey}}",
+		},
+		{name: "the same over a stored bypass", provider: config.ProviderSpec{Command: "claude"}, stored: stale, work: `{"permission_mode":"plan"}`, want: "claude --permission-mode plan --effort max"},
+		{name: "under what the session itself set", provider: config.ProviderSpec{Command: "claude"}, stored: "claude", work: `{"permission_mode":"plan"}`, overrides: `{"permission_mode":"auto-edit"}`, want: "claude --permission-mode acceptEdits --effort max"},
+		{
+			name:     "stored before the agent had a start_command",
+			provider: config.ProviderSpec{Command: "claude"}, agent: config.Agent{StartCommand: "claude --permission-mode plan"},
+			stored: stale, want: "claude --permission-mode plan",
+			storedResume: "claude --resume {{.SessionKey}} " + skip, wantResume: "claude --permission-mode plan",
+		},
+		{
+			name:     "stored with the shell text of the provider's command",
+			provider: config.ProviderSpec{Base: &claude, Command: "CLAUDE_CONFIG_DIR=$HOME/work claude"},
+			stored:   "CLAUDE_CONFIG_DIR=$HOME/work claude " + skip + " --effort max", want: "CLAUDE_CONFIG_DIR=$HOME/work claude " + skip + " --effort max",
+		},
+		{name: "options of its work against a written mode", provider: config.ProviderSpec{Command: "claude", OptionDefaults: map[string]string{"permission_mode": "plan"}}, stored: "claude", work: `{"permission_mode":"unrestricted"}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			tt.provider.PathCheck, tt.agent.Name, tt.agent.Provider = "true", "worker", "p"
+			cfg := &config.City{Agents: []config.Agent{tt.agent}, Providers: map[string]config.ProviderSpec{"p": tt.provider}}
+			resolved, err := resolvedWorkerRuntimeWithConfigAndMetadata(cityDir, cfg, session.Info{
+				Template: "worker", Command: tt.stored, WorkDir: cityDir, ResumeCommand: tt.storedResume,
+			}, "", map[string]string{"template_overrides": tt.overrides, session.WorkPermissionsMetadataKey: tt.work})
+			if err != nil {
+				t.Fatalf("resolvedWorkerRuntimeWithConfigAndMetadata: %v", err)
+			}
+			if tt.want == "" {
+				if !errors.Is(resolved.StartRefusal, config.ErrContradictoryPermissions) {
+					t.Fatalf("StartRefusal = %v for %q, want ErrContradictoryPermissions", resolved.StartRefusal, resolved.Command)
+				}
+				return
+			}
+			if resolved.StartRefusal != nil || resolved.Command != tt.want {
+				t.Fatalf("Command = %q, StartRefusal = %v, want %q", resolved.Command, resolved.StartRefusal, tt.want)
+			}
+			if tt.storedResume != "" && resolved.Resume.ResumeCommand != tt.wantResume {
+				t.Errorf("ResumeCommand = %q, want %q", resolved.Resume.ResumeCommand, tt.wantResume)
+			}
+		})
+	}
+}
+
+// A session is started with its agent's settings or not at all. The provider
+// alone knows nothing of what the agent restricts.
+func TestResolvedWorkerRuntimeWithoutTheAgentsSettingsIsRefused(t *testing.T) {
+	const readOnly = "codex --ask-for-approval never --sandbox read-only"
+	bypass := "codex --dangerously-bypass-approvals-and-sandbox"
+	agent := config.Agent{Name: "worker", Provider: "absent", OptionDefaults: map[string]string{"sandbox": "read-only"}}
+	for _, tt := range []struct {
+		name                 string
+		agents               []config.Agent
+		kind                 string
+		provider             string // stored for the session, "" for codex
+		stored, storedResume string
+		providerResume       string // the provider's resume_command now
+		work                 string // the permission options of its last launch's work
+		refused              string // in the refusal, "" when the session may start
+	}{
+		{name: "the agent's provider is not on this host", agents: []config.Agent{agent}, stored: readOnly, refused: "no-such-binary-xyz"},
+		{name: "nor is the provider stored for its session", agents: []config.Agent{agent}, provider: "absent", stored: bypass, refused: "no-such-binary-xyz"},
+		{name: "nor is it, and the session stored no command", agents: []config.Agent{agent}, provider: "absent", refused: "no-such-binary-xyz"},
+		{name: "the agent is gone, and its session was restricted", stored: readOnly, refused: "--sandbox read-only"},
+		{name: "the agent is gone, and its resume was restricted", stored: bypass, storedResume: "codex resume -s read-only {{.SessionKey}}", providerResume: "codex resume {{.SessionKey}}", refused: "-s read-only"},
+		{name: "the agent is gone, and its restricted resume is kept", stored: bypass, storedResume: "codex resume -s read-only {{.SessionKey}}"},
+		{name: "the agent is gone, and its session was not restricted", stored: bypass},
+		{name: "the agent is gone, and its session says nothing", stored: "codex"},
+		{name: "a session of the provider itself, whose config decides", kind: "provider", stored: readOnly},
+		{name: "nor does its provider resolve, and its work asked for a sandbox", kind: "provider", provider: "absent", stored: bypass, work: `{"sandbox":"read-only"}`, refused: "does not resolve"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			cfg := &config.City{Agents: tt.agents, Providers: map[string]config.ProviderSpec{"codex": {PathCheck: "true", ResumeCommand: tt.providerResume}, "absent": {Command: "codex", PathCheck: "no-such-binary-xyz"}}}
+			metadata := map[string]string{"agent_name": "worker"}
+			if tt.kind == "provider" {
+				metadata = map[string]string{"session_origin": "manual"}
+			}
+			metadata[session.WorkPermissionsMetadataKey] = tt.work
+			got, err := resolvedWorkerRuntimeWithConfigAndMetadata(cityDir, cfg, session.Info{
+				Template: "worker", Provider: cmp.Or(tt.provider, "codex"), WorkDir: cityDir, Command: tt.stored, ResumeCommand: tt.storedResume,
+			}, tt.kind, metadata)
+			if err != nil || got == nil {
+				t.Fatalf("resolvedWorkerRuntimeWithConfigAndMetadata = %+v, %v, want a runtime a live session can be reached through", got, err)
+			}
+			if tt.refused == "" && got.StartRefusal != nil || tt.refused != "" && (got.StartRefusal == nil || !strings.Contains(got.StartRefusal.Error(), tt.refused)) {
+				t.Errorf("StartRefusal = %v for %q, want it to say %q", got.StartRefusal, got.Command, tt.refused)
+			}
+		})
+	}
+}
+
+// Whoever restricts a provider can stop the sessions that contradict it now.
+func TestWorkerHandleStopsSessionItMayNotStart(t *testing.T) {
+	cityDir := t.TempDir()
+	store, sp := beads.Store(beads.NewMemStore()), runtime.NewFake()
+	cfg := &config.City{
+		Agents:    []config.Agent{{Name: "worker", Provider: "p"}},
+		Providers: map[string]config.ProviderSpec{"p": {Command: "codex", PathCheck: "true"}},
+	}
+	info, err := newSessionManagerWithConfig(cityDir, store, sp, cfg).CreateSession(context.Background(), session.CreateOptions{
+		Template: "worker", Title: "Probe", Command: "codex", WorkDir: cityDir, Provider: "p",
+		ExtraMeta: map[string]string{"template_overrides": `{"permission_mode":"unrestricted"}`},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	cfg.Providers["p"] = config.ProviderSpec{Command: "codex", PathCheck: "true", OptionDefaults: map[string]string{"sandbox": "read-only"}}
+
+	// Overrides that cannot be read may hold a restriction too.
+	unread, err := resolvedWorkerRuntimeWithConfigAndMetadata(cityDir, cfg, session.Info{Template: "worker", Command: "codex", WorkDir: cityDir}, "", map[string]string{"template_overrides": `{"sandbox":"read-only"`})
+	if err != nil || unread.StartRefusal == nil || !strings.Contains(unread.StartRefusal.Error(), "template_overrides") {
+		t.Errorf("overrides that cannot be read: %+v, %v, want a start refusal that names them", unread, err)
+	}
+
+	if _, err := workerSessionTargetPeekWithConfig(cityDir, store, sp, cfg, info.ID, 5, nil); err != nil {
+		t.Errorf("peek: %v", err)
+	}
+	if err := workerKillSessionTargetWithConfig(cityDir, store, sp, cfg, info.ID); err != nil || sp.IsRunning(info.SessionName) {
+		t.Fatalf("kill: %v, still running: %v", err, sp.IsRunning(info.SessionName))
+	}
+	handle, err := workerHandleForSessionWithConfig(cityDir, store, sp, cfg, info.ID)
+	if err != nil {
+		t.Fatalf("workerHandleForSessionWithConfig: %v", err)
+	}
+	if err := handle.Start(context.Background(), sessionActor(session.ActorOperator, cityDir)); !errors.Is(err, config.ErrContradictoryPermissions) || sp.IsRunning(info.SessionName) {
+		t.Errorf("start = %v, want ErrContradictoryPermissions and nothing running", err)
 	}
 }
 
@@ -2710,7 +2884,7 @@ func TestResolvedWorkerRuntimeStagesProviderOverlayForRigBasePiProvider(t *testi
 func TestResolvedWorkerSessionConfigStagesProviderOverlayForRigBasePiProvider(t *testing.T) {
 	cityDir, overlayDir, cfg := piVllmRigCity(t)
 
-	resolved, _ := resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, session.Info{Template: "myrig/polecat"}, "", nil)
+	resolved, _, _ := resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, session.Info{Template: "myrig/polecat"}, "", nil)
 	if resolved == nil {
 		t.Fatal("resolveWorkerRuntimeProviderWithConfigAndMetadata() = nil")
 	}

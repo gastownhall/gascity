@@ -2327,3 +2327,37 @@ func TestClearBridgeMetaRemovesTheAcknowledgementProvenance(t *testing.T) {
 		}
 	}
 }
+
+// T3 runs every session with full access. A start whose command carries a
+// restriction is refused, and no thread is created for it. Any other goes on.
+func TestStartRefusesARestrictionT3CannotCarry(t *testing.T) {
+	for _, tt := range []struct{ provider, command, refused string }{
+		{provider: "codex", command: "codex --ask-for-approval never --sandbox read-only", refused: "--sandbox read-only"},
+		{provider: "codex", command: "aimux run codex -- -s workspace-write", refused: "-s workspace-write"},
+		{provider: "claude", command: "claude --permission-mode plan --effort max", refused: "--permission-mode plan"},
+		{provider: "codex", command: "codex --dangerously-bypass-approvals-and-sandbox"},
+		{provider: "codex", command: "timeout -s KILL 3600 codex --ask-for-approval never"},
+		{provider: "claude", command: "claude"},
+	} {
+		t.Run(tt.command, func(t *testing.T) {
+			server := newStatefulT3BridgeTestServer(t)
+			defer server.Close()
+			t.Setenv("T3_BEARER_TOKEN", "test-bearer")
+			t.Setenv("T3_WS_URL", server.wsURL())
+			p := &Provider{watchers: make(map[string]context.CancelFunc), recentStarts: make(map[string]time.Time)}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			err := p.Start(ctx, "scout", runtime.Config{
+				WorkDir: t.TempDir(), Command: tt.command, PromptSuffix: "read this issue",
+				Env: map[string]string{"GC_CITY_PATH": t.TempDir(), "GC_ALIAS": "scout", "GC_TEMPLATE": "scout", "GC_PROVIDER": tt.provider, "GC_MODEL": "gpt-5.4"},
+			})
+			created := len(server.commandPayloads("thread.create"))
+			if tt.refused != "" && (err == nil || !strings.Contains(err.Error(), tt.refused) || created != 0) {
+				t.Errorf("Start = %v with %d threads created, want it refused over %s", err, created, tt.refused)
+			}
+			if tt.refused == "" && (err != nil || created != 1) {
+				t.Errorf("Start = %v with %d threads created, want one", err, created)
+			}
+		})
+	}
+}

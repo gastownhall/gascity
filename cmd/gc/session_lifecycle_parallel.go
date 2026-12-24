@@ -328,6 +328,10 @@ type preparedStart struct {
 	// manual conversation, which the caller records as
 	// session.conversation_reset (staleKeyConversationResetEvent).
 	conversationReset bool
+	// workPermissions are the permission options the launch takes from the
+	// session's work, encoded for the row (session.WorkPermissionsMetadataKey);
+	// what the row holds already when the launch reads no work.
+	workPermissions string
 	// runtimeBinding is the patch recording the thread the runtime hosts
 	// the session in, read once the start succeeded (startedRuntimeBinding);
 	// the start commit applies it.
@@ -516,6 +520,9 @@ type startExecutionOptions struct {
 	// probe across every leg the session can claim from. The zero value reads the
 	// session store only.
 	dispatchOptionSources dispatchOptionSources
+	// parkRefusedWork takes a work bead out of dispatch whose options refused a
+	// start; nil parks nothing.
+	parkRefusedWork func(*startRefusal) error
 	// capacityGuard gates starts per serving endpoint. Nil leaves every
 	// endpoint unguarded (legacy failure accounting).
 	capacityGuard *endpointCapacityGuard
@@ -624,12 +631,21 @@ func withTriggerBeadResolver(resolve warmClaimTriggerResolver) startExecutionOpt
 	}
 }
 
-// withClaimedWorkProbe installs the claimed-work probe that keeps a session
-// holding claimed work on any leg from launching with its trigger bead's opt_*
-// pins. Nil (or the option omitted) consults the session store only.
+// withClaimedWorkProbe installs the claimed-work probe: a session launches with
+// the opt_* pins of the work it has claimed on any leg, not with its trigger
+// bead's. Nil (or the option omitted) consults the session store only.
 func withClaimedWorkProbe(probe claimedWorkProbe) startExecutionOption {
 	return func(opts *startExecutionOptions) {
 		opts.dispatchOptionSources.claimedWork = probe
+	}
+}
+
+// withRefusedWorkParker installs what takes a work bead out of dispatch whose
+// options refused a start (WorkLegs.parkRefusedWork). Nil (or the option omitted)
+// parks nothing: the start is refused again, at the pace of repeated failures.
+func withRefusedWorkParker(park func(*startRefusal) error) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		opts.parkRefusedWork = park
 	}
 }
 
@@ -1416,11 +1432,15 @@ func buildPreparedStartWithTranscript(
 	// Apply template_overrides from bead metadata. These are per-session
 	// schema option overrides (e.g., {"model":"opus","effort":"high"}) that
 	// override the agent's default CLI flags for specific options.
-	// Build complete options: effective defaults + explicit overrides so
-	// unoverridden defaults are preserved when replaceSchemaFlags strips all
-	// schema flags.
-	sessionOverrides := parseSessionTemplateOverridesForLaunch(candidate.info)
-	applySchemaOptionOverridesForLaunch(&agentCfg, &tp, candidate.info.ID, sessionOverrides)
+	// The defaults they leave alone stay on the command line; one that an
+	// override replaces does not.
+	sessionOverrides, err := parseSessionTemplateOverridesForLaunch(candidate.info)
+	if err != nil {
+		return nil, candidate.info, &startRefusal{seat: candidate.info, err: err}
+	}
+	if err := applySchemaOptionOverridesForLaunch(&agentCfg, &tp, candidate.info.ID, sessionOverrides); err != nil {
+		return nil, candidate.info, &startRefusal{seat: candidate.info, err: err}
+	}
 
 	coreHash := runtime.CoreFingerprint(agentCfg)
 	coreBreakdown := runtime.CoreFingerprintBreakdown(agentCfg)
@@ -1436,21 +1456,38 @@ func buildPreparedStartWithTranscript(
 
 	// Work beads may carry one-shot provider option overrides as opt_<key>
 	// metadata, where <key> is an OptionsSchema key such as "model" or
-	// "effort". The source is the session's claimed in-progress bead, or —
+	// "effort". The source is the session's claimed in-progress work, or —
 	// when it holds none, as a pool slot spawned on unassigned demand does —
 	// its trigger bead. Apply them after core/live hash calculation because
 	// they are dispatch inputs from the current work bead, not durable session
-	// config. Explicit session template_overrides still win per key.
-	dispatchOptions := resolveDispatchOptionOverrides(candidate, cityPath, cfg, store, tp.ResolvedProvider, dispatchSources)
-	if len(dispatchOptions) > 0 {
-		launchOverrides := make(map[string]string, len(dispatchOptions))
-		for k, v := range dispatchOptions {
-			launchOverrides[k] = v
+	// config. Explicit session template_overrides still win per key. A runtime
+	// that already runs keeps the options it was launched with.
+	workPermissions := candidate.info.WorkPermissions
+	if !candidate.reuseExistingRuntime && !dispatchSources.adopts {
+		work, err := resolveDispatchOptionOverrides(candidate, cityPath, cfg, store, tp.ResolvedProvider, sessionOverrides, dispatchSources)
+		if err != nil {
+			return nil, candidate.info, err
 		}
-		for k, v := range sessionOverrides {
-			launchOverrides[k] = v
+		if len(work.values) > 0 {
+			launchOverrides := maps.Clone(work.values)
+			maps.Copy(launchOverrides, sessionOverrides)
+			agentCfg.Command = tp.Command
+			if err := applySchemaOptionOverridesForLaunch(&agentCfg, &tp, candidate.info.ID, launchOverrides); err != nil {
+				// Each of its beads could be launched alone, so none is at fault.
+				return nil, candidate.info, &startRefusal{seat: candidate.info, err: fmt.Errorf("options of the work it has claimed: %w", err)}
+			}
 		}
-		applySchemaOptionOverridesForLaunch(&agentCfg, &tp, candidate.info.ID, launchOverrides)
+		// Recorded before the launch, for the starts that read no work
+		// (session.WithWorkPermissions). A v2 effect writes them itself.
+		workPermissions = sessionpkg.EncodeWorkPermissions(work.permissions)
+		if transcript == nil && workPermissions != candidate.info.WorkPermissions {
+			if store != nil && candidate.info.ID != "" {
+				if err := sessionFrontDoor(store).SetMarker(candidate.info.ID, sessionpkg.WorkPermissionsMetadataKey, workPermissions); err != nil {
+					return nil, candidate.info, fmt.Errorf("storing the permission options of its work: %w", err)
+				}
+			}
+			candidate.info = candidate.info.ApplyPatch(sessionpkg.MetadataPatch{sessionpkg.WorkPermissionsMetadataKey: workPermissions})
+		}
 	}
 
 	preOverrideWorkDir := agentCfg.WorkDir
@@ -1582,6 +1619,7 @@ func buildPreparedStartWithTranscript(
 			return nil, candidate.info, err
 		}
 	}
+	agentCfg.FreshCommand = agentCfg.Command
 	if sk := candidate.info.SessionKey; sk != "" && tp.ResolvedProvider != nil && !tp.IsACP {
 		agentCfg.Command = resolveSessionCommand(agentCfg.Command, sk, parentSID, tp.ResolvedProvider, firstStart, forceFresh)
 		resumed = sessionCommandResumes(parentSID, tp.ResolvedProvider, firstStart, forceFresh)
@@ -1678,6 +1716,7 @@ func buildPreparedStartWithTranscript(
 		transcriptRoots:        transcriptRoots,
 		conversationReset:      conversationReset,
 		resumed:                resumed,
+		workPermissions:        workPermissions,
 	}, candidate.info, nil
 }
 
@@ -1837,47 +1876,46 @@ func sessionDemandSpawnEnv(info sessionpkg.Info) map[string]string {
 // parseSessionTemplateOverridesForLaunch decodes the per-session template_overrides
 // off the typed twin (Info.TemplateOverrides, verbatim) instead of re-projecting the
 // raw bead. template_overrides is not mutated on the start-prep path, so the
-// append-captured Info is coherent here.
-func parseSessionTemplateOverridesForLaunch(info sessionpkg.Info) map[string]string {
+// append-captured Info is coherent here. Overrides that cannot be read are an
+// error: a launch without them could leave out a restriction.
+func parseSessionTemplateOverridesForLaunch(info sessionpkg.Info) (map[string]string, error) {
 	overrides, err := sessionpkg.ParseTemplateOverridesFromInfo(info)
 	if err != nil {
-		log.Printf("session %s: invalid template_overrides JSON: %v", info.ID, err)
-		return nil
+		return nil, fmt.Errorf("session %s: reading template_overrides: %w", info.ID, err)
 	}
-	return overrides
+	return overrides, nil
 }
 
-func applySchemaOptionOverridesForLaunch(agentCfg *runtime.Config, tp *TemplateParams, sessionID string, overrides map[string]string) {
+// applySchemaOptionOverridesForLaunch applies option overrides to the launch and
+// resume commands. Overrides that cannot be applied are logged and left out,
+// except that a launch may not go ahead without a permission setting somebody
+// asked for: those are an error.
+func applySchemaOptionOverridesForLaunch(agentCfg *runtime.Config, tp *TemplateParams, sessionID string, overrides map[string]string) error {
 	if agentCfg == nil || tp == nil || len(overrides) == 0 {
-		return
+		return nil
 	}
 	resolved := tp.ResolvedProvider
-	if resolved == nil || len(resolved.OptionsSchema) == 0 {
-		return
+	if resolved == nil {
+		return nil
 	}
-	fullOptions := make(map[string]string, len(resolved.EffectiveDefaults))
-	for k, v := range resolved.EffectiveDefaults {
-		fullOptions[k] = v
+	if err := resolved.CheckPermissions(overrides); err != nil {
+		return fmt.Errorf("session %s: applying option overrides: %w", sessionID, err)
 	}
-	for k, v := range overrides {
-		if k == "initial_message" {
-			continue
-		}
-		fullOptions[k] = v
+	if len(resolved.OptionsSchema) == 0 {
+		return nil
 	}
-	args, resolveErr := config.ResolveExplicitOptions(resolved.OptionsSchema, fullOptions)
+	launch, resolveErr := resolved.ApplyOptions(agentCfg.Command, tp.IsACP, overrides)
 	if resolveErr != nil {
 		log.Printf("WARNING: session %s: unhonored template option pin (%v); schema flags not applied", sessionID, resolveErr)
-		return
+		return nil
 	}
-	if len(args) > 0 {
-		agentCfg.Command = replaceSchemaFlags(agentCfg.Command, resolved.OptionsSchema, args)
-	}
+	agentCfg.Command = launch
 	if command, err := config.BuildProviderResumeCommand(resolved, overrides); err == nil && strings.TrimSpace(command) != "" {
 		dup := *resolved
 		dup.ResumeCommand = command
 		tp.ResolvedProvider = &dup
 	}
+	return nil
 }
 
 // trigger, when non-nil, is the residency-correct by-id reader the start path
@@ -4470,13 +4508,13 @@ func recoverRunningPendingCreate(
 		defer release()
 		lease = held
 	}
-	// buildPreparedStart reads template_overrides / trigger-bead env + the
+	// The rebuild reads template_overrides / trigger-bead env + the
 	// start-prep metadata off the candidate's typed twin, so thread the caller's
 	// coherent infoByID snapshot in. It returns the post-mutation Info even on error:
 	// any persisted start-prep mutation (a stale-resume started_config_hash clear
 	// before a session-key/instance-token mint error) is folded onto it the moment it
 	// lands, so the abort residue below matches the store.
-	prepared, partialInfo, err := buildPreparedStart(startCandidate{info: info, tp: tp}, cfg, store)
+	prepared, partialInfo, err := buildPreparedStartWithWorkDirResolver(startCandidate{info: info, tp: tp}, "", cfg, store, nil, dispatchOptionSources{adopts: true})
 	if err != nil {
 		if trace != nil {
 			trace.RecordDecision(TraceSiteReconcilerPendingCreate, TraceReasonPendingCreateRebuildFailed, TraceOutcomeFailed, tp.TemplateName, tp.SessionName, traceRecordPayload{
@@ -5964,19 +6002,23 @@ func executePlannedStartsTraced(
 						}
 						continue
 					}
+					fmt.Fprintf(stderr, "session reconciler: pre-wake %s: %s\n", candidate.name(), formatLifecycleError(err)) //nolint:errcheck
+					var refusal *startRefusal
 					// A PreWake refused because the row moved (or the lease was
 					// taken over) is no restart and leaves the row's in-flight
 					// marker to whoever moved it; the next pass decides again.
-					if errors.Is(err, errPreWakeSuperseded) {
+					switch {
+					case errors.Is(err, errPreWakeSuperseded):
 						if cbRecorded {
 							cb.restoreEntrySnapshot(sessFront, candidate.lease, candidate.info.ID, identity, cbBefore, cbNow, stderr)
 						}
 						// The marker may belong to the holder that superseded this
 						// attempt, including when breaker accounting was disabled.
-					} else {
+					case errors.As(err, &refusal):
+						settleStartRefusal(refusal, candidate, startOpts.parkRefusedWork, sessFront, clk, rec, stderr)
+					default:
 						clearPendingStartInFlightLease(candidate.info.ID, sessFront, stderr)
 					}
-					fmt.Fprintf(stderr, "session reconciler: pre-wake %s: %s\n", candidate.name(), formatLifecycleError(err)) //nolint:errcheck
 					drop("failed", err)
 					continue
 				}

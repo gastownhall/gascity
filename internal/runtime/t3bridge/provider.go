@@ -26,6 +26,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/google/uuid"
@@ -2812,6 +2813,10 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	}
 	if err := ctxEnded(); err != nil {
 		return err
+	}
+	// T3 launches the provider itself, always with full access.
+	if flags := config.RestrictingFlags(cfg.Command); flags != "" {
+		return fmt.Errorf("t3bridge: start %q: T3 runs every session with full access and cannot carry %s: use another session provider, or remove the restriction", name, flags)
 	}
 	fmt.Fprintf(os.Stderr, "t3bridge: Start(%s) called, wsURL=%s\n", name, resolveWsURL())
 

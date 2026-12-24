@@ -1144,10 +1144,20 @@ func TestPrepareStartCandidate_OwnedTaskWorkDirPrecedence(t *testing.T) {
 					}
 				}
 				f.prepareAndLaunch(t, candidate, want, snapshot)
-				if snapshot && f.store.liveInProgressAssigneeLists != 0 {
-					t.Fatalf("live in-progress assignee List calls = %d, want 0 when snapshot answers", f.store.liveInProgressAssigneeLists)
+				// The launch lists the claims of each identity live for the options they
+				// ask for, once the candidate has a provider. The named one gets it from
+				// the refresh of its template.
+				optionReads := make(map[string]bool)
+				if ownership == "named" {
+					for _, identity := range taskWorkDirAssignees(candidate, f.cfg) {
+						optionReads[identity] = true
+					}
+					delete(optionReads, "")
 				}
-				if !snapshot && f.store.liveInProgressAssigneeLists == 0 {
+				if snapshot && f.store.liveInProgressAssigneeLists != len(optionReads) {
+					t.Fatalf("live in-progress assignee List calls = %d, want %d when snapshot answers", f.store.liveInProgressAssigneeLists, len(optionReads))
+				}
+				if !snapshot && f.store.liveInProgressAssigneeLists <= len(optionReads) {
 					t.Fatal("no live assigned-work lookup occurred")
 				}
 			})
@@ -8912,6 +8922,7 @@ func TestPrepareStartCandidate_PreservesRuntimeConfigAndProviderEnv(t *testing.T
 	expected.Env = mergeEnv(expected.Env, map[string]string{"GC_PROVIDER": "gemini"})
 	expected.Env = git.ApplySSHKeepaliveEnv(expected.Env)
 	expected = runtime.SyncWorkDirEnv(expected)
+	expected.FreshCommand = expected.Command
 
 	if !reflect.DeepEqual(prepared.cfg, expected) {
 		t.Fatalf("prepared cfg mismatch\n got: %#v\nwant: %#v", prepared.cfg, expected)
