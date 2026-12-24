@@ -324,23 +324,27 @@ func TestK8sSessionProviderConstructionStillRequiresClientConfig(t *testing.T) {
 }
 
 func TestK8sWorkerResolvesClientFreeSessionProvider(t *testing.T) {
-	clearGCEnv(t)
-	clearKubernetesClientConfigForDispatchTest(t)
-	t.Setenv("GC_SESSION_ID", "de-wisp-test")
-	t.Setenv("GC_SESSION_NAME", "own")
-	t.Setenv(config.K8sWorkerPodMarkerEnv, "true")
+	for _, provider := range []string{"k8s", "hybrid"} {
+		t.Run(provider, func(t *testing.T) {
+			clearGCEnv(t)
+			clearKubernetesClientConfigForDispatchTest(t)
+			t.Setenv("GC_SESSION_ID", "de-wisp-test")
+			t.Setenv("GC_SESSION_NAME", "own")
+			t.Setenv(config.K8sWorkerPodMarkerEnv, "true")
 
-	cfg := &config.City{}
-	cfg.Session.Provider = "k8s"
-	sp, err := resolveWorkerSpec(cfg, runtime.WorkerSpec{Runtime: "k8s"}, cfg.Session, "test-city", t.TempDir())
-	if err != nil {
-		t.Fatalf("resolveWorkerSpec in a marked worker without API credentials: %v", err)
-	}
-	if _, ok := sp.(*sessionk8s.WorkerProvider); !ok {
-		t.Fatalf("provider = %T, want *k8s.WorkerProvider", sp)
-	}
-	if err := sp.Stop("own"); !errors.Is(err, guard.ErrControllerOwnedRuntime) {
-		t.Fatalf("worker Stop error = %v, want ErrControllerOwnedRuntime", err)
+			cfg := &config.City{}
+			cfg.Session.Provider = provider
+			sp, err := resolveWorkerSpec(cfg, runtime.WorkerSpec{Runtime: provider}, cfg.Session, "test-city", t.TempDir())
+			if err != nil {
+				t.Fatalf("resolveWorkerSpec in a marked worker without API credentials: %v", err)
+			}
+			if _, ok := sp.(*sessionk8s.WorkerProvider); !ok {
+				t.Fatalf("provider = %T, want *k8s.WorkerProvider", sp)
+			}
+			if err := sp.Stop("own"); !errors.Is(err, guard.ErrControllerOwnedRuntime) {
+				t.Fatalf("worker Stop error = %v, want ErrControllerOwnedRuntime", err)
+			}
+		})
 	}
 }
 
