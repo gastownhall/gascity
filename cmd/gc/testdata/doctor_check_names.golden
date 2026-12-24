@@ -111,6 +111,7 @@ dolt-unbound-databases
 dolt-corrupt-aside
 dolt-compact-state
 dolt-journal-size
+dolt-fsync-latency
 dolt-log-size
 dolt-config
 dolt-version
