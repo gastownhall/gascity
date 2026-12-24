@@ -198,7 +198,25 @@ func TestParseHumanSize(t *testing.T) {
 		{"1KB", 1024, true},
 		{"5 mb", 5 * 1024 * 1024, true}, // case-insensitive, whitespace tolerant
 		{"  10gb ", 10 * 1024 * 1024 * 1024, true},
-		{"-5GB", -5 * 1024 * 1024 * 1024, true}, // accessor treats negative as unset; parser is permissive
+		{"-5GB", 0, false},
+		{"150GiB", 150 * 1024 * 1024 * 1024, true},
+		{"150.5GB", 150*1024*1024*1024 + 512*1024*1024, true},
+		{"1.5MiB", 1536 * 1024, true},
+		{" +5GB ", 5 * 1024 * 1024 * 1024, true},
+		{"2 kib", 2048, true},
+		{"1.999B", 1, true},
+		{"1.5", 1, true},
+		{"9223372036854775807", 9223372036854775807, true},
+		{"0GB", 0, false},
+		{"0.0001KB", 0, false},
+		{"1TB", 0, false},
+		{".5GB", 0, false},
+		{"5.GB", 0, false},
+		{"1e3GB", 0, false},
+		{"1,5GB", 0, false},
+		{"9000000000GB", 0, false},
+		{"17179869185GB", 0, false}, // multiplication can wrap back to positive
+		{"9223372036854775808", 0, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {

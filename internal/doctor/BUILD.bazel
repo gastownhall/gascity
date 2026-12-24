@@ -166,6 +166,7 @@ go_test(
         "store_liveness_test.go",
         "tempdir_guard_test.go",
         "testenv_import_test.go",
+        "threshold_policy_test.go",
         "zz_boolptr_test.go",
     ],
     data = glob(["testdata/**"]),

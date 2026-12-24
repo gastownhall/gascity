@@ -1790,6 +1790,7 @@ go_test(
         "doctor_storage_split_test.go",
         "doctor_store_gate_test.go",
         "doctor_store_preflight_test.go",
+        "doctor_threshold_policy_test.go",
         "doctor_unreachable_routed_work_test.go",
         "doctor_v2_checks_test.go",
         "doctor_v2_demand_migrations_test.go",
