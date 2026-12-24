@@ -344,8 +344,9 @@ jobs:
       - name: Run cmd/gc process shard
         env:
           GO_TEST_COUNT_INPUT: ${{ inputs.go_test_count || '1' }}
-          # The shard runner reports through go-test-observable, which names
-          # every terminal result, and turns the rest into its identity line.
+          # GO_TEST_RETAIN_RESULTS makes the shard runner report through
+          # go-test-observable, which names every terminal result; the
+          # GITHUB_* values fill in its identity line.
           EXTRA_TEST_ENV: >-
             GO_TEST_RETAIN_RESULTS=1
             GITHUB_RUN_ID="$${GITHUB_RUN_ID}"
