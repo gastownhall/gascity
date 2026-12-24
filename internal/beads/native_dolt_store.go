@@ -3637,6 +3637,12 @@ func nativeStoreError(id string, err error) error {
 
 func nativeUpstreamNotFound(err error) bool {
 	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	// A request that never reached the store, or that the store refused,
+	// says nothing about the bead, even when a missing credential helper's
+	// or a refused key's "...: not found" ends its text.
+	if bdRequestNeverAnswered(msg) || isBdRequestRefusal(err) {
+		return false
+	}
 	return msg == "not found" ||
 		strings.Contains(msg, "not found: issue ") ||
 		strings.Contains(msg, "issue not found: ") ||

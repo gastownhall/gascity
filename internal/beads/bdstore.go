@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -284,10 +285,22 @@ func classifyBDExecResult(parent, ctx context.Context, name string, timeout time
 // telemetry warning for a night while the controller starved.
 //
 // So the detail leads with bd's own Error:/Hint: lines (cmd/bd/errors.go) and
-// keeps everything else verbatim, in order, after them. NOTHING is dropped, and
-// every other shape — a single line, stderr that already leads with the error,
-// stderr with no bd error line, empty stderr, a non-bd command — composes
-// byte-for-byte what it composed before.
+// keeps everything else verbatim, in order, after them. NOTHING is dropped.
+//
+// One shape leads with the stdout --json error envelope instead: stderr that
+// holds nothing but "warning:" lines (bdStderrOnlyWarnings) while stdout
+// carries an envelope stderr does not already repeat. That is a command that
+// warned and then failed with its envelope — a multi-id `bd dep list` that
+// skipped unknown ids and then stopped at a refusal from bd serve, possibly
+// after the BD_OTEL_* nag. The envelope says what ended the command, so it
+// goes first and the warnings follow it. When stderr holds any other line, the
+// detail is hoisted stderr alone, as before: `bd show --json` on a lookup that
+// failed writes the real cause ("Error fetching <id>: ...") to stderr and a
+// constant "no issues found matching the provided IDs" envelope to stdout, and
+// leading with that envelope would read a failed lookup as a confirmed miss.
+// Every other shape — a single line, stderr that already leads with the
+// error, stderr with no bd error line, empty stderr, a non-bd command —
+// composes byte-for-byte what it composed before this envelope rule.
 //
 // bd's .beads/.env notices (isBdEnvFileNotice) go last, after whatever says
 // what failed, and do not count as stderr when choosing between the streams.
@@ -304,11 +317,21 @@ func bdFailureDetail(name string, out []byte, stderr string) string {
 		return detail
 	}
 	detail, notices := splitBdEnvFileNotices(detail)
-	if detail == "" {
+	envelope := bdStdoutErrorDetail(out)
+	switch {
+	case detail == "":
 		// bd writes structured errors to stdout under --json while stderr is
 		// often empty.
-		detail = bdStdoutErrorDetail(out)
-	} else {
+		detail = envelope
+	case envelope != "" && !strings.Contains(detail, envelope) && bdStderrOnlyWarnings(detail):
+		// stderr holds only warnings, so the stdout envelope is what ended
+		// the command. A multi-id `bd dep list` that stops at a refusal (a
+		// 401 or a 429 from bd serve) has already warned about each id it
+		// skipped, so stderr reads "no issue found matching ... (skipped)"
+		// while the envelope says why the command failed. A stderr with any
+		// other line says what failed itself and takes the default case.
+		detail = envelope + "\n" + hoistBdErrorLines(detail)
+	default:
 		detail = hoistBdErrorLines(detail)
 	}
 	switch {
@@ -319,6 +342,20 @@ func bdFailureDetail(name string, out []byte, stderr string) string {
 	default:
 		return detail + "\n" + notices
 	}
+}
+
+// bdStderrOnlyWarnings reports whether every non-blank line of stderr is a
+// bd "warning:" line (any case), the shape of bd's per-id skip warnings and
+// its startup nags. An empty stderr counts too, though bdFailureDetail
+// handles that case before asking.
+func bdStderrOnlyWarnings(stderr string) bool {
+	for _, line := range strings.Split(stderr, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(strings.ToLower(line), "warning:") {
+			return false
+		}
+	}
+	return true
 }
 
 // isBdEnvFileNotice reports whether line is the notice bd (v1.3.3 and later,
@@ -1359,14 +1396,53 @@ func (b *bdIssue) normalizedDependencies() []Dep {
 // classifyBDExecResult falls back to the stdout envelope when stderr is empty,
 // which bd's --json error path increasingly is (see classifyBDExecResult); the
 // contract corpus pins this exact phrasing.
+//
+// A request that never got an answer about the bead is not a miss, whatever
+// its text says: a credential helper that is not installed fails with the
+// shell's "...: not found", an expired helper session with "session not
+// found", and a refused key with "api key not found". Those failures, and
+// every request-level refusal (isBdRequestRefusal), are excluded before the
+// substring match.
 func isBdNotFound(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
+	if isBdRequestRefusal(err) {
+		return false
+	}
 	return strings.Contains(msg, "not found") ||
 		strings.Contains(msg, "no issue found") ||
 		strings.Contains(msg, "no issues found")
+}
+
+// bdRequestNeverAnsweredMarkers are the phrasings, lowercased, of a bd HTTP
+// request that never reached the store or never got its answer: the
+// credential command failing (bd's own HTTP token command or the Dolt
+// credential command), bd failing to authorize the request or to refresh its
+// credential after a 401, and bd failing to reach the server at all. bd's wire
+// client names the server "bd serve" or, for a BDP service, "BDP service".
+var bdRequestNeverAnsweredMarkers = []string{
+	"credential command failed",
+	"refreshing the credential for bd serve at",
+	"refreshing the credential for the bdp service at",
+	"authorizing the request to bd serve at",
+	"cannot reach bd serve at",
+	"cannot reach bdp service at",
+}
+
+// bdRequestNeverAnswered reports whether msg, already lowercased, is a bd
+// request that never got an answer from the store (see
+// bdRequestNeverAnsweredMarkers). Such a failure says nothing about the bead,
+// so it is never a miss, and it is a request-level failure the same request
+// split per id would earn again.
+func bdRequestNeverAnswered(msg string) bool {
+	for _, m := range bdRequestNeverAnsweredMarkers {
+		if strings.Contains(msg, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // isBdNoIssueMatch reports whether err is bd's own "no issue(s) found"
@@ -1417,6 +1493,49 @@ func isBdBeadNotFound(err error) bool {
 		}
 	}
 	return true
+}
+
+// bdRequestRefusalMarkers are the phrasings of a store refusing the request
+// itself rather than answering about the ids in it: bd serve's credential and
+// rate-limit answers (wire.ProblemError renders "<op>: bd serve at <url>
+// answered <status> <code>: <detail>"), the rate-limit codes in their
+// envelopes, and a command canceled or out of time before it got its answer.
+var bdRequestRefusalMarkers = []string{
+	"answered 401",
+	"answered 403",
+	"answered 407",
+	"answered 429",
+	"rate_limited",
+	"too many requests",
+	"context canceled",
+	"context deadline exceeded",
+}
+
+// bdServerErrorStatus matches a 5xx answer in wire.ProblemError's rendering
+// ("... answered 503 DB_UNAVAILABLE ...").
+var bdServerErrorStatus = regexp.MustCompile(`\banswered 5[0-9][0-9]\b`)
+
+// isBdRequestRefusal reports whether err is a failure of the request itself
+// rather than an answer about the ids in it. It is the set at which bd's
+// multi-id `bd dep list` stops instead of skipping to the next id: bd serve
+// refusing the request (a 401, 403, 407 or 429) or failing it (any 5xx), the
+// request never reaching the store or never getting its answer
+// (bdRequestNeverAnswered: an unreachable server, a failed credential
+// command), and a canceled or expired command. The same request split into
+// one bd process per id goes to the same store with the same credential and
+// fails the same way each time, so a caller with a per-id fallback must not
+// take it on this error.
+func isBdRequestRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range bdRequestRefusalMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return bdServerErrorStatus.MatchString(msg) || bdRequestNeverAnswered(msg)
 }
 
 // isBdOperationUnsupported reports whether err is bd telling us a backend
@@ -4134,11 +4253,19 @@ func (s *BdStore) DepListBatch(ids []string) (map[string][]Dep, error) {
 	args = append(args, "--json")
 	out, err := s.runBDTransientRead(args...)
 	if err != nil {
-		if isBdNotFound(err) {
-			return make(map[string][]Dep), nil
-		}
+		// No not-found mapping: anchors always name at least two ids, and bd's
+		// multi-id dep list skips an id it cannot resolve (with a stderr
+		// warning) rather than failing. A failure is the request failing, and
+		// its text may still carry those warnings, so a not-found match on it
+		// would read a refused request as "no anchor has edges".
+		// Unsupported is checked first: a backend that does not implement
+		// the read may say so inside a 5xx, and that answer must still take
+		// the per-anchor fallback rather than read as a refusal.
 		if isBdOperationUnsupported(err) {
 			return nil, fmt.Errorf("batch dep list: %w: %w", ErrDepListBatchUnsupported, err)
+		}
+		if isBdRequestRefusal(err) {
+			return nil, fmt.Errorf("batch dep list: %w: %w", ErrDepListBatchRefused, err)
 		}
 		return nil, fmt.Errorf("batch dep list: %w", err)
 	}
