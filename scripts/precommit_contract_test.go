@@ -13,32 +13,7 @@ import (
 
 func TestPreCommitFormatterPreservesFileMode(t *testing.T) {
 	repoRoot := repoRoot(t)
-	binDir := t.TempDir()
-	fakeLint := filepath.Join(binDir, "golangci-lint")
-	writeExecutable(t, fakeLint, `#!/usr/bin/env bash
-set -euo pipefail
-if [ "$#" -ne 2 ] || [ "$1" != "fmt" ] || [ "$2" != "--stdin" ]; then
-  echo "unexpected golangci-lint args: $*" >&2
-  exit 2
-fi
-cat
-printf '\n'
-`)
-
-	source := filepath.Join(t.TempDir(), "needs_format.go")
-	if err := os.WriteFile(source, []byte("package main"), 0o644); err != nil {
-		t.Fatalf("write source: %v", err)
-	}
-
-	cmd := exec.Command(filepath.Join(repoRoot, "scripts", "precommit-format-staged-go"))
-	cmd.Dir = repoRoot
-	cmd.Env = []string{
-		"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
-		"HOME=" + t.TempDir(),
-		"TMPDIR=" + t.TempDir(),
-	}
-	cmd.Stdin = strings.NewReader(source + "\n")
-	out, err := cmd.CombinedOutput()
+	out, source, _, err := runFormatter(t, repoRoot, "golangci-lint has version "+makefileLintPin(t, repoRoot)+" built with go")
 	if err != nil {
 		t.Fatalf("precommit formatter failed: %v\n%s", err, out)
 	}
@@ -57,6 +32,121 @@ printf '\n'
 	if string(content) != "package main\n" {
 		t.Fatalf("formatted content = %q, want package main with newline", content)
 	}
+}
+
+func TestPreCommitFormatterRefusesUnpinnedLinter(t *testing.T) {
+	for name, tc := range map[string]struct {
+		versionLine string
+		reported    string
+	}{
+		"other version":      {"golangci-lint has version 1.2.3 built with go", "1.2.3"},
+		"pin is only prefix": {"golangci-lint has version 9.9.90 built with go", "9.9.90"},
+		"unreadable version": {"something else entirely", "unknown"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, source, fakeLint, err := runFormatterAgainstPin(t, "9.9.9", tc.versionLine)
+			if err == nil {
+				t.Fatalf("formatter accepted an unpinned golangci-lint:\n%s", out)
+			}
+			for _, want := range []string{
+				fakeLint,
+				"is version " + tc.reported,
+				"pins 9.9.9",
+				"go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v9.9.9",
+			} {
+				if !strings.Contains(out, want) {
+					t.Errorf("output missing %q:\n%s", want, out)
+				}
+			}
+			content, err := os.ReadFile(source)
+			if err != nil {
+				t.Fatalf("read source: %v", err)
+			}
+			if string(content) != "package main" {
+				t.Fatalf("source rewritten by an unpinned golangci-lint: %q", content)
+			}
+		})
+	}
+}
+
+func TestPreCommitFormatterAcceptsVPrefixedPinnedVersion(t *testing.T) {
+	out, source, _, err := runFormatterAgainstPin(t, "9.9.9", "golangci-lint has version v9.9.9 built with go")
+	if err != nil {
+		t.Fatalf("precommit formatter failed: %v\n%s", err, out)
+	}
+	content, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatalf("read formatted source: %v", err)
+	}
+	if string(content) != "package main\n" {
+		t.Fatalf("formatted content = %q, want package main with newline", content)
+	}
+}
+
+// runFormatterAgainstPin runs a copy of the formatter beside a Makefile that
+// pins the given version.
+func runFormatterAgainstPin(t *testing.T, pin, versionLine string) (out, source, fakeLint string, err error) {
+	t.Helper()
+	script, err := os.ReadFile(filepath.Join(repoRoot(t), "scripts", "precommit-format-staged-go"))
+	if err != nil {
+		t.Fatalf("read formatter: %v", err)
+	}
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "Makefile"), "GOLANGCI_LINT_VERSION := "+pin+"\n")
+	writeTestFile(t, filepath.Join(root, "scripts", "keep"), "")
+	writeExecutable(t, filepath.Join(root, "scripts", "precommit-format-staged-go"), string(script))
+	return runFormatter(t, root, versionLine)
+}
+
+// runFormatter runs root's staged-Go formatter on one unformatted file, with a
+// fake golangci-lint first on PATH that reports versionLine.
+func runFormatter(t *testing.T, root, versionLine string) (out, source, fakeLint string, err error) {
+	t.Helper()
+	binDir := t.TempDir()
+	fakeLint = filepath.Join(binDir, "golangci-lint")
+	writeExecutable(t, fakeLint, fakeFormatterLint(versionLine))
+
+	source = filepath.Join(t.TempDir(), "needs_format.go")
+	writeTestFile(t, source, "package main")
+
+	cmd := exec.Command(filepath.Join(root, "scripts", "precommit-format-staged-go"))
+	cmd.Dir = root
+	cmd.Env = []string{
+		"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"HOME=" + t.TempDir(),
+		"TMPDIR=" + t.TempDir(),
+	}
+	cmd.Stdin = strings.NewReader(source + "\n")
+	combined, err := cmd.CombinedOutput()
+	return string(combined), source, fakeLint, err
+}
+
+// fakeFormatterLint is a golangci-lint that answers "version" with versionLine
+// and "fmt --stdin" by appending a newline.
+func fakeFormatterLint(versionLine string) string {
+	return `#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  version) echo '` + versionLine + `' ;;
+  "fmt --stdin") cat; printf '\n' ;;
+  *) echo "unexpected golangci-lint args: $*" >&2; exit 2 ;;
+esac
+`
+}
+
+func makefileLintPin(t *testing.T, root string) string {
+	t.Helper()
+	makefile, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	if err != nil {
+		t.Fatalf("read Makefile: %v", err)
+	}
+	for _, line := range strings.Split(string(makefile), "\n") {
+		if pin, ok := strings.CutPrefix(line, "GOLANGCI_LINT_VERSION := "); ok {
+			return strings.TrimSpace(pin)
+		}
+	}
+	t.Fatal("Makefile has no GOLANGCI_LINT_VERSION line")
+	return ""
 }
 
 func TestTestFastParallelUsesSanitizedEnvironmentAndMachineAwareConcurrency(t *testing.T) {
