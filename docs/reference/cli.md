@@ -1600,6 +1600,11 @@ depends on the workspace, because doctor registers checks conditionally —
 run without --check to see them, or name a nonexistent check to have them
 listed.
 
+--check with --fix runs only the fixes you name, so a check whose fix
+depends on another check's fix running first (packv2-import-state needs
+builtin-pack-imports) is refused until you name that check too. A refused
+run applies no fix.
+
 ```
 gc doctor [flags]
 ```
@@ -5138,8 +5143,11 @@ Suspend an active session. The session bead persists and can be resumed later.
 When a controller manages the city, suspend records an operator hold and
 returns without waiting: the controller stops the runtime process when it
 drains the hold, so the runtime can still be running when the command exits.
-A "gc session wake" before that stop cancels the suspend and the runtime keeps
-running. Without a controller, suspend stops the runtime process itself.
+A "gc session wake" before that stop cancels the suspend, and the runtime keeps
+running when the wake is allowed to start the session. If a gate stops the
+session from starting (a suspended city, rig or agent, for example), the
+controller can still stop the runtime. Without a controller, suspend stops the
+runtime process itself.
 
 Accepts a session ID (e.g., gc-42) or session alias (e.g., mayor).
 

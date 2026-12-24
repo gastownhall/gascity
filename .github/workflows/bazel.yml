@@ -1419,11 +1419,19 @@ jobs:
   # above. As the go-test arm's coverage (preflight-unit-cover-*):
   # instrumented builds are their own configuration, so this is a separate
   # job, and its first run on a cold cache compiles the world under coverage.
+  # That cold run follows every Go SDK or worker-env bump (each re-keys every
+  # action, and no other job builds this configuration), so the client gets
+  # 8 vCPU, as the unit lane that runs the same //... graph does: Bazel admits
+  # one remote action build or input upload per client processor at a time
+  # (--experimental_throttle_remote_action_building). On 2 vCPU the cold run
+  # needed about 100 minutes and was canceled at the 90-minute budget after
+  # every such bump, 2026-10-09 to 2026-12-15, while the farm's workers sat
+  # idle (ga-8pswprou; TestBazelMultiLaneCoverageRunsOnEightVCPU).
   coverage:
     name: bazel / coverage
     needs: rbe
     if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.rbe.outputs.mode == 'remote'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 90
     permissions:
       contents: read

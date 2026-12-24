@@ -17,7 +17,7 @@
 # Local build-layer image produced by Dockerfile.base, not a registry pull.
 ARG BASE_IMAGE=gc-agent-base:latest
 
-FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS bd-builder
+FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS bd-builder
 
 # BD_VERSION here is the version the source at BD_SOURCE_REF declares, i.e.
 # deps.env BD_CURRENT_VERSION -- not deps.env BD_VERSION, which is the published
@@ -30,7 +30,7 @@ ARG BD_BUILD=98652e20e06
 ARG BD_BRANCH=HEAD
 ARG GRPC_VERSION=1.83.2
 ARG THRIFT_VERSION=0.24.0
-ARG XNET_VERSION=0.62.0
+ARG XNET_VERSION=0.64.0
 ARG JOSE_VERSION=4.1.6
 # klauspost/compress below 1.20.2 is affected by GO-2026-6865 (panic on
 # two-block frames). beads v1.4.0's go.mod already requires 1.20.2, so this

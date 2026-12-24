@@ -1,6 +1,6 @@
 module github.com/gastownhall/gascity/tools/nogo
 
-go 1.27.4
+go 1.27.5
 
 require (
 	codeberg.org/polyfloyd/go-errorlint v1.9.0
@@ -11,8 +11,8 @@ require (
 	github.com/hashicorp/go-version v1.9.0
 	github.com/kisielk/errcheck v1.20.0
 	github.com/mgechev/revive v1.17.0
-	golang.org/x/mod v0.41.0
-	golang.org/x/tools v0.51.0
+	golang.org/x/mod v0.42.0
+	golang.org/x/tools v0.52.0
 	honnef.co/go/tools v0.8.1
 	mvdan.cc/unparam v0.0.0-20260823230713-2fa3d841b0c8
 )
@@ -37,7 +37,7 @@ require (
 	github.com/quasilyte/regex/syntax v0.0.0-20210819130434-b3f0c404a727 // indirect
 	github.com/quasilyte/stdinfo v0.0.0-20220114132959-f7386bf02567 // indirect
 	golang.org/x/exp/typeparams v0.0.0-20251023183803-a4bb9ffd2546 // indirect
-	golang.org/x/sync v0.24.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 )

@@ -25,6 +25,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/hooks"
+	"github.com/gastownhall/gascity/internal/overlay"
 	"github.com/gastownhall/gascity/internal/processenv"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/suspensionstate"
@@ -1182,7 +1183,7 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 	ds := dsResult.State
 	cfgNames := configuredSessionNamesWithSnapshot(cfg, cityName, sessionBeads)
 	_, sessionBeads = syncSessionBeadsWithSnapshotAndRigStores(
-		cityPath, beads.SessionStore{Store: sessStore}, newSeatWork(legs), ds, sp, cfgNames, cfg, clock.Real{}, stderr, true, sessionBeads, nil,
+		cityPath, beads.SessionStore{Store: sessStore}, newSeatWork(legs), ds, sp, cfgNames, cfg, clock.Real{}, recorder, stderr, true, sessionBeads, nil,
 	)
 
 	// Same protection as the daemon tick: wake candidates computed before the
@@ -1211,7 +1212,7 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 		ds = dsResult.State
 		cfgNames = configuredSessionNamesWithSnapshot(cfg, cityName, sessionBeads)
 		_, sessionBeads = syncSessionBeadsWithSnapshotAndRigStores(
-			cityPath, beads.SessionStore{Store: sessStore}, newSeatWork(legs), ds, sp, cfgNames, cfg, clock.Real{}, stderr, true, sessionBeads, nil,
+			cityPath, beads.SessionStore{Store: sessStore}, newSeatWork(legs), ds, sp, cfgNames, cfg, clock.Real{}, recorder, stderr, true, sessionBeads, nil,
 		)
 	}
 
@@ -1270,7 +1271,7 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 	ds = dsResult.State
 	cfgNames = configuredSessionNamesWithSnapshot(cfg, cityName, sessionBeads)
 	syncSessionBeadsWithSnapshotAndRigStores(
-		cityPath, beads.SessionStore{Store: sessStore}, newSeatWork(legs), ds, sp, cfgNames, cfg, clock.Real{}, stderr, false, sessionBeads, nil,
+		cityPath, beads.SessionStore{Store: sessStore}, newSeatWork(legs), ds, sp, cfgNames, cfg, clock.Real{}, recorder, stderr, false, sessionBeads, nil,
 	)
 
 	fmt.Fprintln(stdout, "City started.") //nolint:errcheck // best-effort stdout
@@ -1515,7 +1516,11 @@ func claudeSettingsSource(cityPath string) (src, rel string) {
 // Claude's city-level .gc/settings.json is staged here because settingsArgs
 // points --settings at the city-root path. Workdir hook files are included
 // only when they match the resolved provider or requested install-hook slots.
-func stageHookFiles(copyFiles []runtime.CopyEntry, cityPath, workDir string, hookProviders []string) []runtime.CopyEntry {
+//
+// installerOwned is the set from installerOwnedHookPaths: the work-dir paths
+// hooks.Install writes on the tick. A nil or empty set means no installer owns
+// any file, so every hook file keeps its content probe.
+func stageHookFiles(copyFiles []runtime.CopyEntry, cityPath, workDir string, hookProviders []string, installerOwned map[string]bool) []runtime.CopyEntry {
 	// Compute the relative path from cityPath to workDir so that
 	// container-side RelDst places files under the agent's WorkingDir
 	// (/workspace/<relWorkDir>/), not always at /workspace/.
@@ -1536,9 +1541,35 @@ func stageHookFiles(copyFiles []runtime.CopyEntry, cityPath, workDir string, hoo
 		for _, rel := range provider.relPaths {
 			abs := filepath.Join(workDir, rel)
 			if _, err := os.Stat(abs); err == nil {
+				// A hook file's content enters the fingerprint only when the
+				// tick makes it what session start will leave; otherwise
+				// presence only. For a gc-managed mergeable file
+				// (overlay.IsMergeablePath) that is decided by who writes it
+				// on the tick:
+				//   - hooks.Install owns it (installerOwned): the tick cannot
+				//     stage the overlay there (two writers, hybrid document),
+				//     so session-start staging is the first writer after the
+				//     fingerprint and re-merges the bundled overlay into it.
+				//     Hashing its content makes a session drift once, right
+				//     after its own start (ga-d9y4nr, ga-sf1dpe), so it is
+				//     path-only (Probed: false); presence still enters the
+				//     fingerprint via the CopyFiles entry.
+				//   - no installer owns it: the tick stages the overlay into it
+				//     before the fingerprint
+				//     (materializeProviderOverlaysBeforeFingerprint, #7944),
+				//     so the probe sees what session start leaves and a real
+				//     overlay edit is still a config change.
+				// "The tick stages it" and "the probe is content-hashed" are the
+				// same predicate: the tick skips exactly installerOwned mergeable
+				// paths.
+				probed := !overlay.IsMergeablePath(rel) || !installerOwned[rel]
+				var contentHash string
+				if probed {
+					contentHash = runtime.HashHookSettingsContent(abs, rel)
+				}
 				copyFiles = append(copyFiles, runtime.CopyEntry{
 					Src: abs, RelDst: path.Join(relWorkDir, rel),
-					Probed: true, ContentHash: runtime.HashHookSettingsContent(abs, rel),
+					Probed: probed, ContentHash: contentHash,
 				})
 			}
 		}
@@ -1602,6 +1633,16 @@ var orderedWorkDirHookProviders = []workDirHookProvider{
 		path.Join(".kimi", "config.toml"),
 		path.Join(".kimi", "hooks", "gascity-session-start.py"),
 	}},
+}
+
+// installerOwnedHookPaths returns the work-dir-relative paths hooks.Install
+// writes for installHooks, resolving each name to its built-in family against
+// providers. It is the single definition of "the installer owns this file" for
+// both consumers: the tick's overlay staging skips exactly these mergeable
+// paths (materializeProviderOverlaysBeforeFingerprint) and stageHookFiles
+// fingerprints exactly these mergeable paths by presence only.
+func installerOwnedHookPaths(installHooks []string, providers map[string]config.ProviderSpec) map[string]bool {
+	return hooks.InstalledWorkDirPaths(installHooks, func(name string) string { return config.BuiltinFamily(name, providers) })
 }
 
 func hookFileProvidersForResolved(resolved *config.ResolvedProvider, installHooks []string, providers map[string]config.ProviderSpec) []string {

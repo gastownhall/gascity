@@ -1501,8 +1501,7 @@ func certifyHookAdoption(bead beads.Bead, opts hookClaimOptions, ops hookClaimOp
 //
 // It only rewrites when RuntimeActor == Assignee, i.e. when the rewrite makes
 // the stored assignee equal the actor bd will check. Otherwise (no actor in the
-// environment, or an unaliased manual session whose actor is still its
-// session_name) the bead is adopted untouched, exactly as before.
+// environment) the bead is adopted untouched, exactly as before.
 //
 // A lost CAS means the bead changed hands between the readback and the write,
 // so it is not adopted.

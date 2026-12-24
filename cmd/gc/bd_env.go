@@ -316,7 +316,7 @@ func bdStoreForCityWithConfig(dir, cityPath string, cfg *config.City) *beads.BdS
 		dir,
 		withBdReadMemo(cityPath, bdCommandRunnerForCity(cityPath)),
 		issuePrefixForScope(dir, cityPath, cfg),
-		bdStoreOptionsForConfig(cfg)...,
+		bdStoreOptionsWithReadMemo(cityPath, cfg)...,
 	)
 }
 
@@ -338,7 +338,7 @@ func bdStoreForRig(rigDir, cityPath string, cfg *config.City, knownPrefix ...str
 		rigDir,
 		withBdReadMemo(cityPath, bdCommandRunnerForRig(cityPath, cfg, rigDir)),
 		prefix,
-		bdStoreOptionsForConfig(cfg)...,
+		bdStoreOptionsWithReadMemo(cityPath, cfg)...,
 	)
 }
 
@@ -455,7 +455,7 @@ func controlBdStoreForCity(dir, cityPath string, cfg *config.City) *beads.BdStor
 		dir,
 		withBdReadMemo(cityPath, controlBdCommandRunnerForCity(cityPath)),
 		issuePrefixForScope(dir, cityPath, cfg),
-		bdStoreOptionsForConfig(cfg)...,
+		bdStoreOptionsWithReadMemo(cityPath, cfg)...,
 	)
 }
 
@@ -474,7 +474,7 @@ func controlBdStoreForRig(rigDir, cityPath string, cfg *config.City, knownPrefix
 		rigDir,
 		withBdReadMemo(cityPath, controlBdCommandRunnerForRig(cityPath, cfg, rigDir)),
 		prefix,
-		bdStoreOptionsForConfig(cfg)...,
+		bdStoreOptionsWithReadMemo(cityPath, cfg)...,
 	)
 }
 

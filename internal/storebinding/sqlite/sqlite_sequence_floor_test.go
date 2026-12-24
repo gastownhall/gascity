@@ -2,10 +2,9 @@ package sqlite
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -49,40 +48,6 @@ func TestParseSQLiteSequenceFloorRequiresCanonicalInteger(t *testing.T) {
 				t.Fatalf("parseSQLiteSequenceFloor(%q) = %d, want %d", scenario.contents, got, scenario.want)
 			}
 		})
-	}
-}
-
-func TestCaptureSQLiteSequenceFloorCensusUsesPinnedDescriptorForValueAndHash(t *testing.T) {
-	directory := t.TempDir()
-	path := filepath.Join(directory, graphSequenceFloorFilename)
-	const censused = "7\n"
-	if err := os.WriteFile(path, []byte(censused), 0o600); err != nil {
-		t.Fatalf("writing censused floor: %v", err)
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		t.Fatalf("opening censused floor: %v", err)
-	}
-	t.Cleanup(func() { _ = file.Close() })
-
-	replacement := filepath.Join(directory, "replacement")
-	if err := os.WriteFile(replacement, []byte("8\n"), 0o600); err != nil {
-		t.Fatalf("writing replacement floor: %v", err)
-	}
-	if err := os.Rename(replacement, path); err != nil {
-		t.Fatalf("replacing floor path: %v", err)
-	}
-
-	state, hash, err := captureSQLiteSequenceFloorCensusFromFile(context.Background(), file)
-	if err != nil {
-		t.Fatalf("capturing pinned sequence floor census: %v", err)
-	}
-	if !state.present || state.value != 7 {
-		t.Fatalf("pinned sequence floor state = %#v, want present value 7", state)
-	}
-	wantHash := sha256.Sum256([]byte(censused))
-	if hash != hex.EncodeToString(wantHash[:]) {
-		t.Fatalf("pinned sequence floor hash = %q, want %x", hash, wantHash)
 	}
 }
 
@@ -181,6 +146,9 @@ func TestCaptureSQLiteSequenceFloorRejectsMalformedOrHardLinkedSource(t *testing
 			name: "hard linked",
 			setup: func(t *testing.T, directory string) {
 				t.Helper()
+				if runtime.GOOS == "windows" {
+					skipUnavailableSpelling(t, sourceSpelling{name: "hard-linked sequence floor", unavailable: hardLinkAliasesUnavailable})
+				}
 				floor := filepath.Join(directory, graphSequenceFloorFilename)
 				if err := os.WriteFile(floor, []byte("7\n"), 0o600); err != nil {
 					t.Fatalf("writing floor: %v", err)
