@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -88,57 +89,112 @@ type paneLookupOps struct {
 	// probePane inspects the bound pane. A zero probe with nil error means
 	// herdr confirmed the pane gone; a non-nil error means the probe itself
 	// failed (transport), which proves nothing either way.
-	probePane func(paneID string) (paneProbe, error)
+	// The second result is the root PID from that same process-info read.
+	probePane func(paneID string) (paneProbe, int, error)
+	// ownership checks the incarnation of the root returned by probePane.
+	ownership func(rootPID int) (rootOwnership, error)
 	// clearBinding drops a binding whose pane herdr confirmed gone, so a
 	// recycled pane id can never resurrect a dead session.
 	clearBinding func()
 }
 
-// resolveBinding resolves a session name to its herdr pane id and a running
-// verdict: registry name lookup first (a live name is a running agent), then
-// the sidecar pane binding, trusted only after a live probe. Running is
-// mode-aware: a busy pane always runs; a bare shell prompt runs only for
-// bindModeShell. A bindModeAgent pane at a bare prompt past the launch grace
-// means the agent EXITED — under tmux the pane would have died with the
+// bindingState is what classifyBinding concluded about a session's pane.
+type bindingState int
+
+const (
+	// bindingAbsent: no pane belongs to the session (the zero value).
+	bindingAbsent bindingState = iota
+	// bindingLive: the session runs in its pane.
+	bindingLive
+	// bindingLaunching: an agent pane idle at a prompt inside the launch
+	// grace; the pane resolves but the session is not running yet.
+	bindingLaunching
+	// bindingMismatch: the pane exists but its root is not the process the
+	// binding was made for (a restored shell). The pane resolves, so Stop and
+	// the other name-keyed ops still reach it, but the session is not in it.
+	bindingMismatch
+)
+
+// classifyBinding resolves a session name to its herdr pane id and a binding
+// state: registry name lookup first (a live name is a running agent), then the
+// sidecar pane binding, trusted only after a live probe. A binding whose pane
+// is confirmed gone is cleared and resolves absent; a transport failure on
+// either tier surfaces as an error and clears nothing, so the next resolution
+// still finds the pane.
+//
+// What a live pane means depends on the launch mode. A registered agent
+// (bindModeAgent) runs while its pane is busy; at a bare shell prompt past the
+// launch grace it EXITED — under tmux the pane would have died with the
 // process, so it is reaped here (pane closed, binding cleared): nothing else
 // ever reaps it for an ephemeral wisp, whose unique tab label sees no future
-// Start and whose not-running verdict means no Stop — one leaked shell pane
-// per completed wisp otherwise. Within the grace the pane resolves untouched
-// (an in-flight Start provisionally bound it). A binding whose pane is
-// confirmed gone is cleared and resolves absent; a transport failure on
-// either tier, or a reap whose close failed, surfaces as an error and clears
-// nothing, so the next resolution still finds the pane.
-func resolveBinding(ops paneLookupOps) (paneID string, running bool, err error) {
+// Start and whose not-running verdict means no Stop — one leaked shell pane per
+// completed wisp otherwise. Within the grace the pane resolves untouched (an
+// in-flight Start provisionally bound it). A shell-mode session IS its pane's
+// root process, so the incarnation of that root decides, busy or idle: herdr
+// restores every pane as a fresh shell after a server restart, and adopting
+// that shell would report a session that is not there. A root that is not the
+// bound incarnation is bindingMismatch; a root whose identity cannot be read
+// is an error wrapping errRootIdentityUnknown; a binding with no usable
+// identity keeps the verdict it had before ownership existed. Neither case
+// clears, reaps or closes anything.
+func classifyBinding(ops paneLookupOps) (paneID string, state bindingState, err error) {
 	a, ok, err := ops.getAgent()
 	if err != nil {
-		return "", false, err
+		return "", bindingAbsent, err
 	}
 	if ok && a.PaneID != "" {
-		return a.PaneID, true, nil
+		return a.PaneID, bindingLive, nil
 	}
 	pane := strings.TrimSpace(ops.boundPane())
 	if pane == "" {
-		return "", false, nil
+		return "", bindingAbsent, nil
 	}
-	probe, err := ops.probePane(pane)
+	probe, rootPID, err := ops.probePane(pane)
 	if err != nil {
-		return "", false, err
+		return "", bindingAbsent, err
 	}
 	if !probe.Exists {
 		ops.clearBinding()
-		return "", false, nil
+		return "", bindingAbsent, nil
 	}
-	if probe.Busy || ops.boundMode() == bindModeShell {
-		return pane, true, nil
+	if ops.boundMode() == bindModeShell {
+		return classifyShellPane(ops, pane, rootPID)
+	}
+	return classifyAgentPane(ops, pane, probe)
+}
+
+// classifyShellPane decides a shell-mode pane by root ownership.
+func classifyShellPane(ops paneLookupOps, pane string, rootPID int) (string, bindingState, error) {
+	own, err := ops.ownership(rootPID)
+	if err != nil {
+		return "", bindingAbsent, err
+	}
+	if own == rootMismatch {
+		return pane, bindingMismatch, nil
+	}
+	return pane, bindingLive, nil
+}
+
+// classifyAgentPane decides an agent-mode pane by busy state and launch grace.
+func classifyAgentPane(ops paneLookupOps, pane string, probe paneProbe) (string, bindingState, error) {
+	if probe.Busy {
+		return pane, bindingLive, nil
 	}
 	if ops.boundAge() > bindingLaunchGrace {
 		if err := ops.reapPane(pane); err != nil {
-			return "", false, fmt.Errorf("reaping exited agent pane %s: %w", pane, err)
+			return "", bindingAbsent, fmt.Errorf("reaping exited agent pane %s: %w", pane, err)
 		}
 		ops.clearBinding()
-		return "", false, nil
+		return "", bindingAbsent, nil
 	}
-	return pane, false, nil
+	return pane, bindingLaunching, nil
+}
+
+// resolveBinding is classifyBinding reduced to a pane id and whether the
+// session runs in it.
+func resolveBinding(ops paneLookupOps) (paneID string, running bool, err error) {
+	pane, state, err := classifyBinding(ops)
+	return pane, state == bindingLive, err
 }
 
 // bindPlacement persists the placement herdr assigned this agent plus its
@@ -146,6 +202,16 @@ func resolveBinding(ops paneLookupOps) (paneID string, running bool, err error) 
 // by Start after the agent (fresh or adopted) is up; Stop's clearMeta
 // removes it.
 func (p *Provider) bindPlacement(name string, info agentInfo, mode string) error {
+	identity := p.boundPaneIdentity(context.Background(), info.PaneID)
+	// The pid and start identity are one pair naming the pane's current root.
+	// Drop the old pair before writing the new pane, so no reader ever sees an
+	// old pair beside a new pane (a stale pair is a permanent false mismatch).
+	// A capture that failed leaves the binding without a pair: unverified.
+	for _, key := range []string{metaBoundShellPID, metaBoundShellID} {
+		if err := p.RemoveMeta(name, key); err != nil {
+			return err
+		}
+	}
 	values := map[string]string{
 		metaBoundPane:      info.PaneID,
 		metaBoundTab:       info.TabID,
@@ -154,13 +220,15 @@ func (p *Provider) bindPlacement(name string, info agentInfo, mode string) error
 		metaBoundName:      name,
 		metaBoundAt:        strconv.FormatInt(time.Now().Unix(), 10),
 	}
-	for key, val := range p.boundPaneIdentity(context.Background(), info.PaneID) {
-		values[key] = val
-	}
 	for key, val := range values {
 		if val == "" {
 			continue
 		}
+		if err := p.SetMeta(name, key, val); err != nil {
+			return err
+		}
+	}
+	for key, val := range identity {
 		if err := p.SetMeta(name, key, val); err != nil {
 			return err
 		}
@@ -174,7 +242,8 @@ func (p *Provider) clearPaneBinding(name string) {
 	_ = p.RemoveMeta(name, metaBoundPane)
 	_ = p.RemoveMeta(name, metaBoundTab)
 	_ = p.RemoveMeta(name, metaBoundWorkspace)
-	p.clearPaneBindingPlatform(name)
+	_ = p.RemoveMeta(name, metaBoundShellPID)
+	_ = p.RemoveMeta(name, metaBoundShellID)
 	_ = p.RemoveMeta(name, metaBoundMode)
 	_ = p.RemoveMeta(name, metaBoundName)
 	_ = p.RemoveMeta(name, metaBoundAt)
@@ -184,6 +253,7 @@ type boundSession struct {
 	name string
 	pane string
 	tab  string
+	mode string
 }
 
 // boundSessions enumerates sessions with a live-looking sidecar binding, for
@@ -210,9 +280,79 @@ func (p *Provider) boundSessions() []boundSession {
 			continue
 		}
 		tab, _ := readMetaFile(filepath.Join(dir, sanitize(metaBoundTab)))
-		sessions = append(sessions, boundSession{name: name, pane: pane, tab: tab})
+		mode, _ := readMetaFile(filepath.Join(dir, sanitize(metaBoundMode)))
+		sessions = append(sessions, boundSession{name: name, pane: pane, tab: tab, mode: mode})
 	}
 	return sessions
+}
+
+// rawFill is one candidate attribution: the unnamed listing entry on pane is
+// the pane of the bound gc session. A candidate attributes nothing by itself;
+// callers prove it with ownedBinding first.
+type rawFill struct {
+	pane    string
+	session string
+}
+
+// rawFillCandidates is the pure candidate stage for Raw-launched sessions,
+// which herdr lists without a registry name. An unnamed listing entry becomes a
+// candidate for session S only when all of these hold:
+//   - S's sidecar launch mode is shell (agent mode registers a name, and an
+//     empty or unknown mode is a pre-upgrade binding);
+//   - the entry's pane id is non-empty, listed exactly once, and claimed by
+//     exactly one binding of any mode;
+//   - the sidecar tab and the listed tab do not both exist and differ;
+//   - no named entry holds herdrAgentName(S) (a registry name wins), and no
+//     other candidate folds to the same registry name.
+//
+// Candidates come back in listing order. Nothing here touches herdr or the
+// sidecar, so a caller proves each one before trusting it.
+func rawFillCandidates(agents []agentInfo, bound []boundSession) []rawFill {
+	claimants := make(map[string][]boundSession, len(bound))
+	for _, b := range bound {
+		claimants[b.pane] = append(claimants[b.pane], b)
+	}
+	listed := make(map[string]int, len(agents))
+	named := make(map[string]bool, len(agents))
+	for _, a := range agents {
+		listed[a.PaneID]++
+		if a.Name != "" {
+			named[a.Name] = true
+		}
+	}
+	var fills []rawFill
+	folded := make(map[string]int)
+	for _, a := range agents {
+		if a.Name != "" || a.PaneID == "" || listed[a.PaneID] != 1 || len(claimants[a.PaneID]) != 1 {
+			continue
+		}
+		b := claimants[a.PaneID][0]
+		key := herdrAgentName(b.name)
+		if b.mode != bindModeShell || named[key] || (b.tab != "" && a.TabID != "" && b.tab != a.TabID) {
+			continue
+		}
+		fills = append(fills, rawFill{pane: a.PaneID, session: b.name})
+		folded[key]++
+	}
+	return slices.DeleteFunc(fills, func(f rawFill) bool { return folded[herdrAgentName(f.session)] > 1 })
+}
+
+// ownedBinding reports whether the session behind ops still owns pane: its
+// sidecar names the pane, herdr still has the pane, and the pane's current
+// root is the process incarnation the binding was made for. Everything else
+// (another pane, a gone pane, a probe or identity error, a binding without a
+// usable identity, a different root) is false. It is a read: it never clears
+// the binding or closes the pane.
+func ownedBinding(ops paneLookupOps, pane string) bool {
+	if pane == "" || strings.TrimSpace(ops.boundPane()) != pane {
+		return false
+	}
+	probe, rootPID, err := ops.probePane(pane)
+	if err != nil || !probe.Exists {
+		return false
+	}
+	own, err := ops.ownership(rootPID)
+	return err == nil && own == rootOwned
 }
 
 // boundSessionNames preserves the older enumeration shape for callers that
@@ -242,14 +382,21 @@ func readMetaFile(path string) (string, error) {
 // not-found is a confirmed-gone (zero probe, nil error); any other failure is
 // a transport error that proves nothing.
 func (p *Provider) probePane(ctx context.Context, paneID string) (paneProbe, error) {
+	probe, _, err := p.probePaneRoot(ctx, paneID)
+	return probe, err
+}
+
+// probePaneRoot returns the probe and its root PID from one process-info read.
+func (p *Provider) probePaneRoot(ctx context.Context, paneID string) (paneProbe, int, error) {
 	shellPID, fg, err := p.c.processInfo(ctx, paneID)
 	if err != nil {
-		if strings.Contains(err.Error(), "not_found") || strings.Contains(err.Error(), "not found") {
-			return paneProbe{}, nil
+		if paneGone(err) {
+			return paneProbe{}, 0, nil
 		}
-		return paneProbe{}, err
+		return paneProbe{}, 0, err
 	}
-	return p.shellProbe(shellPID, fg)
+	probe, err := p.shellProbe(shellPID, fg)
+	return probe, shellPID, err
 }
 
 // interactiveShells are the interactive shells a fresh pane idles in; a pane
@@ -328,10 +475,20 @@ func (p *Provider) lookupOps(ctx context.Context, name string) paneLookupOps {
 			}
 			return time.Since(time.Unix(ts, 0))
 		},
-		probePane:    func(paneID string) (paneProbe, error) { return p.probePane(ctx, paneID) },
+		probePane: func(paneID string) (paneProbe, int, error) { return p.probePaneRoot(ctx, paneID) },
+		ownership: func(rootPID int) (rootOwnership, error) {
+			pid, _ := strconv.Atoi(strings.TrimSpace(meta(metaBoundShellPID)))
+			stored := paneRoot{PID: pid, Start: strings.TrimSpace(meta(metaBoundShellID))}
+			return classifyRoot(stored, rootPID, func(pid int) (string, error) { return processIdentity(pid) })
+		},
 		reapPane:     func(paneID string) error { return p.closeExitedPane(ctx, paneID) },
 		clearBinding: func() { p.clearPaneBinding(name) },
 	}
+}
+
+// proveBinding is ownedBinding for the named session, bounded by ctx.
+func (p *Provider) proveBinding(ctx context.Context, name, pane string) bool {
+	return ownedBinding(p.lookupOps(ctx, name), pane)
 }
 
 // closeExitedPane closes an exited agent's leftover pane. A pane herdr answers

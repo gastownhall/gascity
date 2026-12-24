@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/pathutil"
 	_ "modernc.org/sqlite" // pure-Go SQLite driver, CGO_ENABLED=0 safe
 )
 
@@ -506,7 +507,14 @@ func sqliteStoreDSNWithOptions(path, mode, txlock string) string {
 	if txlock != "" {
 		query.Set("_txlock", txlock)
 	}
-	return (&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String()
+	return sqliteFileURI(path, query)
+}
+
+// sqliteFileURI renders a database path and its query as the file: URI SQLite
+// opens; pathutil.FileURI owns the spelling, including Windows drive-letter
+// paths.
+func sqliteFileURI(path string, query url.Values) string {
+	return pathutil.FileURI(path, query)
 }
 
 func (s *SQLiteStore) applySchema(ctx context.Context) error {

@@ -34,14 +34,12 @@ func TestMemStoreCreateUsesSerializableTimestamp(t *testing.T) {
 	}
 }
 
-// TestMemStoreReadyParityConformance runs the cache ready-parity suite under
-// its ledgered waiver (ga-gmf8r): MemStore has no ready projection and no
-// canonical ready order yet.
+// TestMemStoreReadyParityConformance checks cached readiness against MemStore.
 func TestMemStoreReadyParityConformance(t *testing.T) {
-	beadstest.RunReadyParityConformanceWithOptions(t, "MemStore", beadstest.ReadyParityHarness{
+	beadstest.RunReadyParityConformance(t, "MemStore", beadstest.ReadyParityHarness{
 		Open:   func(*testing.T) beads.Store { return beads.NewMemStore() },
 		Rescan: (*beads.CachingStore).ReconcileForTest,
-	}, beadstest.ReadyParityOptions{SkipCachedReadyParity: true})
+	})
 }
 
 func TestMemStoreConditionalWriterConformance(t *testing.T) {

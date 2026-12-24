@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "next_id": 218,
+  "next_id": 219,
   "permanent_ids": [
     {
       "name": "help",
@@ -187,6 +187,21 @@
       "classification": "analyze-reliability",
       "owner": "immediate",
       "id": 10
+    },
+    {
+      "path": "gc analyze work-record",
+      "aliases": [],
+      "conditional_modes": [],
+      "hidden": false,
+      "effective_hidden": false,
+      "disable_flag_parsing": false,
+      "shape": "runnable",
+      "recording_policy": "recordable",
+      "mode": "standard",
+      "notice_policy": "eligible",
+      "classification": "analyze-work-record",
+      "owner": "immediate",
+      "id": 218
     },
     {
       "path": "gc bd",
@@ -1189,6 +1204,21 @@
       "effective_hidden": true,
       "disable_flag_parsing": false,
       "shape": "runnable-group",
+      "classification": "excluded",
+      "notice_policy": "ineligible",
+      "recording_policy": "excluded",
+      "owner": "excluded",
+      "mode": "hidden-private",
+      "exclusion": "hidden-private"
+    },
+    {
+      "path": "gc dolt-state admit-start",
+      "aliases": [],
+      "conditional_modes": [],
+      "hidden": true,
+      "effective_hidden": true,
+      "disable_flag_parsing": false,
+      "shape": "runnable",
       "classification": "excluded",
       "notice_policy": "ineligible",
       "recording_policy": "excluded",
