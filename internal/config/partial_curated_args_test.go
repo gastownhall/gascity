@@ -165,3 +165,33 @@ func TestPartialCuratedCustomGroupsPreserveUninferredArguments(t *testing.T) {
 		})
 	}
 }
+
+func TestSelectedChoiceKeepsAnotherChoicesUnemittedGroup(t *testing.T) {
+	// The option is selected here, by its plain engine choice, but that
+	// choice emits no --service: the curated pair's half must stay literal.
+	option := ProviderOption{
+		Key: "engine", Type: "select",
+		Choices: []OptionChoice{
+			{Value: "curated", FlagArgs: []string{"--service", "cloud", "--engine", "stable"}},
+			{Value: "plain", FlagArgs: []string{"--engine", "other"}},
+		},
+	}
+	for _, shape := range []string{"args", "args_append"} {
+		t.Run(shape, func(t *testing.T) {
+			base := ProviderSpec{Base: basePtr(""), Command: "custom-cli", OptionsSchema: []ProviderOption{option}}
+			spec := ProviderSpec{Base: basePtr("provider:custom-base")}
+			raw := []string{"--service", "cloud", "--engine", "other"}
+			if shape == "args" {
+				spec.Args = raw
+			} else {
+				spec.ArgsAppend = raw
+			}
+			resolved, argv := resolvedTemplateArgs(t, &Agent{Name: "worker", Provider: "custom"}, map[string]ProviderSpec{"custom-base": base, "custom": spec})
+			requireLiteralFlagOnce(t, argv, "--service", "cloud")
+			requireLiteralFlagOnce(t, argv, "--engine", "other")
+			if got := resolved.EffectiveDefaults["engine"]; got != "plain" {
+				t.Errorf("engine inferred %q, want plain", got)
+			}
+		})
+	}
+}

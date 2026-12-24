@@ -528,19 +528,15 @@ func normalizeProviderLayerArgsForSchema(spec ProviderSpec, schema []ProviderOpt
 	if len(schema) == 0 {
 		return spec
 	}
-	allFlags := CollectAllSchemaFlags(schema)
-	if len(allFlags) == 0 {
-		return spec
-	}
 	defaults := cloneStringMap(spec.OptionDefaults)
 	if defaults == nil {
 		defaults = make(map[string]string)
 	}
 	if spec.Args != nil {
-		spec.Args = stripArgsSlice(spec.Args, allFlags, schema, defaults)
+		spec.Args = stripProviderLayerArgs(spec.Args, schema, defaults)
 	}
 	if spec.ArgsAppend != nil {
-		spec.ArgsAppend = stripArgsSlice(spec.ArgsAppend, allFlags, schema, defaults)
+		spec.ArgsAppend = stripProviderLayerArgs(spec.ArgsAppend, schema, defaults)
 	}
 	if len(defaults) > 0 || spec.OptionDefaults != nil {
 		spec.OptionDefaults = defaults
@@ -703,18 +699,17 @@ func specToResolved(name string, spec *ProviderSpec) *ResolvedProvider {
 	// from ArgsAppend lands in EffectiveDefaults once and never reappears in
 	// Args when mergeAgentOverrides re-folds ArgsAppend.
 	if len(rp.OptionsSchema) > 0 && (rp.Args != nil || rp.ArgsAppend != nil) {
-		allFlags := CollectAllSchemaFlags(rp.OptionsSchema)
 		inferredDefaults := make(map[string]string)
 		// Seed with existing OptionDefaults; same-layer Args override them
-		// when stripArgsSlice infers a schema-managed choice.
+		// when stripProviderLayerArgs infers a schema-managed choice.
 		for k, v := range spec.OptionDefaults {
 			inferredDefaults[k] = v
 		}
 		if rp.Args != nil {
-			rp.Args = stripArgsSlice(rp.Args, allFlags, rp.OptionsSchema, inferredDefaults)
+			rp.Args = stripProviderLayerArgs(rp.Args, rp.OptionsSchema, inferredDefaults)
 		}
 		if rp.ArgsAppend != nil {
-			rp.ArgsAppend = stripArgsSlice(rp.ArgsAppend, allFlags, rp.OptionsSchema, inferredDefaults)
+			rp.ArgsAppend = stripProviderLayerArgs(rp.ArgsAppend, rp.OptionsSchema, inferredDefaults)
 		}
 		// Compute EffectiveDefaults using inferred defaults (which include
 		// both the spec's OptionDefaults and any values inferred from stripped Args).

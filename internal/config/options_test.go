@@ -863,7 +863,8 @@ func TestStripArgsSlice_PartialOverlap_CodexSuggest(t *testing.T) {
 	//   ["--ask-for-approval", "untrusted", "--sandbox", "read-only"]
 	// After splitFlagArgs, this becomes two groups:
 	//   ["--ask-for-approval", "untrusted"] and ["--sandbox", "read-only"]
-	// If a user has only --sandbox read-only in args, it should be stripped.
+	// Handed every schema flag, stripArgsSlice strips a lone --sandbox read-only.
+	// Which groups a provider layer hands it is stripProviderLayerArgs's call.
 	schema := []ProviderOption{
 		{
 			Key: "permission_mode",

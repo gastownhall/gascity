@@ -498,6 +498,37 @@ func StripFlags(command string, flags [][]string) string {
 	return shellquote.Join(result)
 }
 
+// stripProviderLayerArgs strips from a provider layer's args or args_append
+// the schema flags that the choices selected there stand in for. args select a
+// choice when they hold every flag group of its sequence, or of one of its
+// aliases; those groups are schema-managed, and so is any other declared group
+// whose flag a selected choice emits, which that choice replaces. Every other
+// group stays literal, such as pi's "--provider ollama-cloud" beside a model
+// its curated choice does not pair it with: nothing would re-emit it.
+func stripProviderLayerArgs(args []string, schema []ProviderOption, inferDefaults map[string]string) []string {
+	var managed [][]string
+	emitted := make(map[string]bool)
+	for _, opt := range schema {
+		for _, choice := range opt.Choices {
+			for _, groups := range choiceGroupedFlagSequences(choice) {
+				if _, ok := findFlagGroupsInArgs(args, groups); !ok {
+					continue
+				}
+				managed = append(managed, groups...)
+				for _, group := range splitFlagArgs(choice.FlagArgs) {
+					emitted[group[0]] = true
+				}
+			}
+		}
+	}
+	for _, group := range CollectAllSchemaFlags(schema) {
+		if emitted[group[0]] {
+			managed = append(managed, group)
+		}
+	}
+	return stripArgsSlice(args, managed, schema, inferDefaults)
+}
+
 // stripArgsSlice removes known flag sequences from an args slice.
 // Same logic as StripFlags but operates on []string directly instead
 // of a shell-quoted command string. Flag sequences are matched greedily
