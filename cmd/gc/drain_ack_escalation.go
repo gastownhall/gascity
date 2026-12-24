@@ -88,6 +88,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -126,6 +127,11 @@ var drainAckDetectSubreapers = pidutil.DetectSubreapers
 // drainAckEscalationLabel prefixes this pass's journal lines so a terminal kill
 // is greppable next to the reminder lines that preceded it.
 const drainAckEscalationLabel = "drain-escalation"
+
+// drainAckOutcomeScanUnavailable is the forced termination's outcome when its
+// process-table scan did not return: no force was applied and nothing is
+// escalated, so the next attempt decides.
+const drainAckOutcomeScanUnavailable = "scan_unavailable"
 
 // Pacing and bounds.
 const (
@@ -558,6 +564,11 @@ func queueDrainAckForcedTermination(
 		}
 		outcome := terminateDrainAckRuntimeByProcessTable(cityPath, sp, sessionID, name, expectedToken, subreapers, now, stderr)
 		release()
+		// Nothing was learned about the runtime, so there is no outcome to
+		// report and no reason to tick early.
+		if outcome == drainAckOutcomeScanUnavailable {
+			return
+		}
 		recordDrainAckEscalation(cfg, info, name, reason, outcome, attempt, rec)
 		_ = poke(cityPath, reconcilekey.SessionRef(sessionID, name))
 	}()
@@ -616,7 +627,11 @@ func terminateDrainAckRuntimeByProcessTable(
 		fmt.Fprintf(stderr, "%s: %s force-terminate skipped: held (%s) after the ordinary stop\n", drainAckEscalationLabel, name, hold) //nolint:errcheck
 		return "held_late"
 	}
-	found, err := scanner.FindRuntimesBySessionID(sessionID)
+	found, err := runtime.FindRuntimesBySessionIDBounded(context.Background(), scanner, orphanScanKey(cityPath, sessionID), sessionID, orphanScanBudget)
+	if errors.Is(err, runtime.ErrProcessTableScanUnavailable) {
+		fmt.Fprintf(stderr, "%s: %s force-terminate deferred to the next escalation: %v\n", drainAckEscalationLabel, name, err) //nolint:errcheck
+		return drainAckOutcomeScanUnavailable
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: scanning process table for %s: %v\n", drainAckEscalationLabel, name, err) //nolint:errcheck
 	}

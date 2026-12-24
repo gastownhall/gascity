@@ -4104,11 +4104,33 @@ func orphanScanKey(cityPath, sessionID string) string {
 	return "orphan-scan\x00" + normalizePathForCompare(strings.TrimSpace(cityPath)) + "\x00" + sessionID
 }
 
+// scanOrphanRoots is the orphan sweep's process-table scan of every root,
+// waited for no longer than orphanScanBudget. scanned is false when the scan
+// did not return: nothing is then known about what is running, so the sweep
+// acts on none of it and the next one retries. trackingKnown is false when
+// IsTracked cannot be trusted.
+func scanOrphanRoots(scanner runtime.ProcessTableScanner, cityPath string, stderr io.Writer) (found []runtime.LiveRuntime, trackingKnown, scanned bool) {
+	found, err := runtime.FindRuntimesBySessionIDBounded(context.Background(), scanner, orphanScanKey(cityPath, ""), "", orphanScanBudget)
+	if errors.Is(err, runtime.ErrProcessTableScanUnavailable) {
+		fmt.Fprintf(stderr, "session reconciler: scanning process table for orphaned runtimes, reaping nothing this sweep: %v\n", err) //nolint:errcheck
+		return nil, false, false
+	}
+	if err != nil && processScanErrorLogs.report(cityPath, err, time.Now()) {
+		fmt.Fprintf(stderr, "session reconciler: scanning process table for orphaned runtimes: %s\n", proctable.SummarizeScanError(err)) //nolint:errcheck
+	}
+	// IsTracked rests on the provider's session listing and per-session
+	// GC_SESSION_ID reads. When either failed, a root of a live runtime can
+	// read untracked, so this pass admits only rule 1. Unreadable process
+	// entries only drop those processes from the results.
+	return found, !proctable.HasWholeScanFailure(err), true
+}
+
 // sweepProcessTableOrphans terminates untracked, reparented process roots of
 // this city whose incarnation is over (processRootIncarnationOver). inv, when
 // set, is the tick's inventory view; without it, or when its pass is
 // incomplete or stale, rule 2 never holds. Each kill is bound to the root's
-// scanned start identity (TerminateRuntime re-checks it).
+// scanned start identity (TerminateRuntime re-checks it). A scan that does
+// not return within orphanScanBudget reaps nothing.
 func sweepProcessTableOrphans(
 	sp runtime.Provider,
 	sessionBeads *sessionBeadSnapshot,
@@ -4140,15 +4162,10 @@ func sweepProcessTableOrphans(
 		fmt.Fprintf(stderr, "session reconciler: skipping process-table orphan sweep: session-bead snapshot incomplete: %v\n", err) //nolint:errcheck
 		return 0
 	}
-	found, err := scanner.FindRuntimesBySessionID("")
-	if err != nil && processScanErrorLogs.report(cityPath, err, time.Now()) {
-		fmt.Fprintf(stderr, "session reconciler: scanning process table for orphaned runtimes: %s\n", proctable.SummarizeScanError(err)) //nolint:errcheck
+	found, trackingKnown, scanned := scanOrphanRoots(scanner, cityPath, stderr)
+	if !scanned {
+		return 0
 	}
-	// IsTracked rests on the provider's session listing and per-session
-	// GC_SESSION_ID reads. When either failed, a root of a live runtime can
-	// read untracked, so this pass admits only rule 1. Unreadable process
-	// entries only drop those processes from the results.
-	trackingKnown := !proctable.HasWholeScanFailure(err)
 
 	cityPath = normalizePathForCompare(strings.TrimSpace(cityPath))
 	// A fenced root is reported once per process (pid + start time), not on

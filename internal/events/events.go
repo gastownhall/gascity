@@ -202,15 +202,16 @@ const (
 	// still the one we meant to stop.
 	//
 	// A fired event means the escalation RAN — not that force landed. It is
-	// emitted once per escalation on EVERY outcome, and the payload reason
-	// carries "<arm>/<outcome>": only the force_terminated outcome means a kill
-	// landed, termination_failed means force was attempted and every
-	// termination call failed, and every other outcome means no force was
-	// applied at all. That includes the outcomes where one of the preconditions
-	// above stopped holding in the meantime — the token fence and the quiet
-	// hold are re-evaluated immediately before the destructive act, so the
-	// tick's answer is not the event's. Alert on the outcome, never on the
-	// event's presence.
+	// emitted once per escalation on EVERY outcome, except that an escalation
+	// whose process-table scan does not return emits nothing and is retried.
+	// The payload reason carries "<arm>/<outcome>": only the force_terminated
+	// outcome means a kill landed, termination_failed means force was
+	// attempted and every termination call failed, and every other outcome
+	// means no force was applied at all. That includes the outcomes where one
+	// of the preconditions above stopped holding in the meantime — the token
+	// fence and the quiet hold are re-evaluated immediately before the
+	// destructive act, so the tick's answer is not the event's. Alert on the
+	// outcome, never on the event's presence.
 	//
 	// The BEAD IS NOT CLOSED HERE and the pool slot name is therefore not
 	// released by this pass, even when force did land: the close belongs to a
