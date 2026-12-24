@@ -34,6 +34,9 @@ const (
 	// of attempts remaining: a retry attempt classified hard, or a ralph
 	// iteration that failed hard (ralphIterationHardFailure).
 	attemptHardFail
+	// attemptCanceled closes the control as canceled, a terminal non-failure,
+	// regardless of attempts remaining.
+	attemptCanceled
 	// attemptContinue spawns the next attempt when attempts remain, or disposes
 	// of the exhausted control via the strategy when max_attempts is reached.
 	attemptContinue
@@ -201,6 +204,23 @@ func processAttemptControl(store beads.GraphStore, bead beads.Bead, opts Process
 		}
 		return ControlResult{Processed: true, Action: "hard-fail", Skipped: scopeResult.Skipped}, nil
 
+	case attemptCanceled:
+		closeMetadata := map[string]string{
+			beadmeta.AttemptLogMetadataKey: attemptLog,
+			beadmeta.OutcomeMetadataKey:    beadmeta.OutcomeCanceled,
+		}
+		clearControllerSpawnErrorMetadata(closeMetadata)
+		closed, err := closeWithMetadata(store, bead.ID, closeMetadata)
+		if err != nil {
+			return ControlResult{}, fmt.Errorf("%s: closing canceled: %w", bead.ID, err)
+		}
+		noteWrite(opts, bead.ID, closed)
+		scopeResult, err := reconcileTerminalScopedMemberWithOptions(store, withWrittenRow(bead, closed), opts)
+		if err != nil {
+			return ControlResult{}, fmt.Errorf("%s: reconciling enclosing scope: %w", bead.ID, err)
+		}
+		return ControlResult{Processed: true, Action: "canceled", Skipped: scopeResult.Skipped}, nil
+
 	case attemptContinue:
 		if attemptNum >= maxAttempts {
 			exhaustedResult, err := strategy.exhaust(store, bead.ID, attemptNum, eval.reason, attemptLog)
@@ -267,8 +287,8 @@ func ensurePendingAttemptConverges(store beads.GraphStore, bead, attempt beads.B
 }
 
 // evaluateRetryAttempt classifies a closed retry attempt via its worker-result
-// postconditions. classifyRetryAttempt only emits pass/hard/transient, so the
-// default branch is defensive.
+// postconditions. classifyRetryAttempt only emits pass/hard/transient/canceled,
+// so the default branch is defensive.
 func evaluateRetryAttempt(store beads.GraphStore, bead, attempt beads.Bead, _ int, opts ProcessOptions) (attemptEvaluation, error) {
 	result, err := classifyRetryAttemptWithPostconditions(store, attempt, opts)
 	if err != nil {
@@ -282,6 +302,8 @@ func evaluateRetryAttempt(store beads.GraphStore, bead, attempt beads.Bead, _ in
 		eval.disposition = attemptHardFail
 	case "transient":
 		eval.disposition = attemptContinue
+	case "canceled":
+		eval.disposition = attemptCanceled
 	default:
 		return attemptEvaluation{}, fmt.Errorf("%s: unsupported outcome %q", bead.ID, result.Outcome)
 	}
