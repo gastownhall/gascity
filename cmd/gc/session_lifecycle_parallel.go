@@ -1441,6 +1441,7 @@ func buildPreparedStartWithTranscript(
 	if err := applySchemaOptionOverridesForLaunch(&agentCfg, &tp, candidate.info.ID, sessionOverrides); err != nil {
 		return nil, candidate.info, &startRefusal{seat: candidate.info, err: err}
 	}
+	agentCfg.PermissionRestriction = tp.ResolvedProvider.WrittenRestriction(sessionOverrides)
 
 	coreHash := runtime.CoreFingerprint(agentCfg)
 	coreBreakdown := runtime.CoreFingerprintBreakdown(agentCfg)
@@ -1476,6 +1477,7 @@ func buildPreparedStartWithTranscript(
 				// Each of its beads could be launched alone, so none is at fault.
 				return nil, candidate.info, &startRefusal{seat: candidate.info, err: fmt.Errorf("options of the work it has claimed: %w", err)}
 			}
+			agentCfg.PermissionRestriction = tp.ResolvedProvider.WrittenRestriction(launchOverrides)
 		}
 		// Recorded before the launch, for the starts that read no work
 		// (session.WithWorkPermissions). A v2 effect writes them itself.

@@ -2138,3 +2138,42 @@ func TestLooser(t *testing.T) {
 		}
 	}
 }
+
+// A runtime that composes its own launch asks which setting restricts the session. One
+// that passes no flag counts, a built-in default and the unrestricted mode do not.
+func TestWrittenRestriction(t *testing.T) {
+	mode := func(value string) map[string]string { return map[string]string{"permission_mode": value} }
+	ask := ProviderSpec{Base: basePtr("builtin:claude"), OptionsSchemaMerge: "by_key", OptionsSchema: []ProviderOption{{
+		Key: "permission_mode", Default: "ask", Choices: []OptionChoice{{Value: "ask"}, {Value: "unrestricted", FlagArgs: []string{claudeSkipFlag}}},
+	}}}
+	for _, tt := range []struct {
+		name      string
+		provider  ProviderSpec
+		overrides map[string]string
+		want      string
+	}{
+		{name: "antigravity standard", provider: ProviderSpec{Base: basePtr("builtin:antigravity"), OptionDefaults: mode("standard")}, want: `permission_mode = "standard" (providers.p)`},
+		{name: "custom claude ask by default", provider: ask, want: `permission_mode = "ask" (providers.p.options_schema)`},
+		{name: "codex sandbox", provider: ProviderSpec{Base: basePtr("builtin:codex"), OptionDefaults: map[string]string{"sandbox": "read-only"}}, want: `sandbox = "read-only" (providers.p, passes --sandbox read-only)`},
+		{name: "session override", provider: ProviderSpec{Base: basePtr("builtin:antigravity")}, overrides: mode("standard"), want: `permission_mode = "standard" (session override)`},
+
+		{name: "plain claude", provider: ProviderSpec{Base: basePtr("builtin:claude")}},
+		{name: "plain codex", provider: ProviderSpec{Base: basePtr("builtin:codex")}},
+		{name: "plain antigravity", provider: ProviderSpec{Base: basePtr("builtin:antigravity")}},
+		{name: "written unrestricted", provider: ProviderSpec{Base: basePtr("builtin:antigravity"), OptionDefaults: mode("unrestricted")}},
+		{name: "unrestricted override of a written mode", provider: ProviderSpec{Base: basePtr("builtin:antigravity"), OptionDefaults: mode("standard")}, overrides: mode("unrestricted")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rp, err := ResolveProvider(&Agent{Name: "scout", Provider: "p"}, nil, map[string]ProviderSpec{"p": tt.provider}, lookPathAll)
+			if err != nil {
+				t.Fatalf("ResolveProvider: %v", err)
+			}
+			if got := rp.WrittenRestriction(tt.overrides); got != tt.want {
+				t.Errorf("WrittenRestriction(%v) = %q, want %q", tt.overrides, got, tt.want)
+			}
+		})
+	}
+	if got := (*ResolvedProvider)(nil).WrittenRestriction(nil); got != "" {
+		t.Errorf("WrittenRestriction of no provider = %q, want none", got)
+	}
+}

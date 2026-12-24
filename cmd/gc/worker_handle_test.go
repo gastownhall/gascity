@@ -3255,3 +3255,47 @@ func TestResolvedWorkerRuntimeDropsStaleResumeCommandAfterProviderSwitch(t *test
 		t.Fatalf("unexpected stderr: %s", stderr.String())
 	}
 }
+
+// A create and a resume through a worker handle name a restriction whose mode passes
+// no flag, the one the last launch took from its work included.
+func TestWorkerHandleCarriesAWrittenRestriction(t *testing.T) {
+	antigravity := "builtin:antigravity"
+	standard := `{"permission_mode":"standard"}`
+	for _, tt := range []struct {
+		name         string
+		defaults     map[string]string
+		metadata     map[string]string
+		want, resume string // on the create and on the resume
+	}{
+		{name: "config", defaults: map[string]string{"permission_mode": "standard"}, want: `permission_mode = "standard" (providers.p)`, resume: `permission_mode = "standard" (providers.p)`},
+		{name: "session override", metadata: map[string]string{"template_overrides": standard}, want: `permission_mode = "standard" (session override)`, resume: `permission_mode = "standard" (session override)`},
+		{name: "work of the last launch", metadata: map[string]string{session.WorkPermissionsMetadataKey: standard}, resume: `permission_mode = "standard" (session override)`},
+		{name: "none"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			cfg := &config.City{
+				Agents:    []config.Agent{{Name: "worker", Provider: "p"}},
+				Providers: map[string]config.ProviderSpec{"p": {Base: &antigravity, PathCheck: "true", OptionDefaults: tt.defaults}},
+			}
+			resolved, err := config.ResolveProvider(&cfg.Agents[0], nil, cfg.Providers, presentOnPath)
+			if err != nil {
+				t.Fatalf("ResolveProvider: %v", err)
+			}
+			created, err := resolvedWorkerSessionConfigWithConfig(cityDir, "", "p", cityDir, "", "", "worker", "Probe", "", resolved, tt.metadata, nil)
+			if err != nil {
+				t.Fatalf("resolvedWorkerSessionConfigWithConfig: %v", err)
+			}
+			if got := created.Runtime.Hints.PermissionRestriction; got != tt.want {
+				t.Errorf("create: PermissionRestriction = %q, want %q", got, tt.want)
+			}
+			resumed, err := resolvedWorkerRuntimeWithConfigAndMetadata(cityDir, cfg, session.Info{Template: "worker", Command: "agy", WorkDir: cityDir}, "", tt.metadata)
+			if err != nil {
+				t.Fatalf("resolvedWorkerRuntimeWithConfigAndMetadata: %v", err)
+			}
+			if got := resumed.Hints.PermissionRestriction; got != tt.resume {
+				t.Errorf("resume: PermissionRestriction = %q, want %q", got, tt.resume)
+			}
+		})
+	}
+}

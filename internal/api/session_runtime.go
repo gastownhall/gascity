@@ -598,6 +598,8 @@ func (s *Server) resolveWorkerSessionRuntimeWithMetadata(info session.Info, _ st
 	if err != nil {
 		return nil, err
 	}
+	launchOverrides, _ := session.ParseTemplateOverrides(launch) // startRefusal has the error
+	hints.PermissionRestriction = resolved.WrittenRestriction(launchOverrides)
 	runtimeCfg, err := worker.NormalizeResolvedRuntime(worker.ResolvedRuntime{
 		Command:    command,
 		WorkDir:    firstNonEmptyString(info.WorkDir, workDir),

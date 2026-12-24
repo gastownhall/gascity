@@ -2331,10 +2331,11 @@ func TestClearBridgeMetaRemovesTheAcknowledgementProvenance(t *testing.T) {
 // T3 runs every session with full access. A start whose command carries a
 // restriction is refused, and no thread is created for it. Any other goes on.
 func TestStartRefusesARestrictionT3CannotCarry(t *testing.T) {
-	for _, tt := range []struct{ provider, command, refused string }{
+	for _, tt := range []struct{ provider, command, restriction, refused string }{
 		{provider: "codex", command: "codex --ask-for-approval never --sandbox read-only", refused: "--sandbox read-only"},
 		{provider: "codex", command: "aimux run codex -- -s workspace-write", refused: "-s workspace-write"},
 		{provider: "claude", command: "claude --permission-mode plan --effort max", refused: "--permission-mode plan"},
+		{provider: "claude", command: "claude --effort max", restriction: `permission_mode = "ask" (providers.p)`, refused: `permission_mode = "ask"`},
 		{provider: "codex", command: "codex --dangerously-bypass-approvals-and-sandbox"},
 		{provider: "codex", command: "timeout -s KILL 3600 codex --ask-for-approval never"},
 		{provider: "claude", command: "claude"},
@@ -2348,7 +2349,7 @@ func TestStartRefusesARestrictionT3CannotCarry(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			err := p.Start(ctx, "scout", runtime.Config{
-				WorkDir: t.TempDir(), Command: tt.command, PromptSuffix: "read this issue",
+				WorkDir: t.TempDir(), Command: tt.command, PermissionRestriction: tt.restriction, PromptSuffix: "read this issue",
 				Env: map[string]string{"GC_CITY_PATH": t.TempDir(), "GC_ALIAS": "scout", "GC_TEMPLATE": "scout", "GC_PROVIDER": tt.provider, "GC_MODEL": "gpt-5.4"},
 			})
 			created := len(server.commandPayloads("thread.create"))

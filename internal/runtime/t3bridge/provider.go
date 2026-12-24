@@ -5,6 +5,7 @@ package t3bridge
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -2773,6 +2774,17 @@ func (p *Provider) ListRunning(prefix string) ([]string, error) {
 	return names, nil
 }
 
+// refuseRestriction is why T3 cannot start a session with cfg: it launches the
+// provider itself, always with full access. A setting may pass no flag, and the
+// command of a start_command may carry a flag that no setting names.
+func refuseRestriction(name string, cfg runtime.Config) error {
+	restriction := cmp.Or(config.RestrictingFlags(cfg.Command), cfg.PermissionRestriction)
+	if restriction == "" {
+		return nil
+	}
+	return fmt.Errorf("t3bridge: start %q: T3 runs every session with full access and cannot carry %s: use another session provider, or remove the restriction", name, restriction)
+}
+
 // Start creates or reuses a T3 thread for the named session and dispatches the
 // startup prompt and any nudge. It stops at the first phase boundary after ctx
 // ends: the worktree this call created is removed and the error wraps ctx's
@@ -2814,9 +2826,8 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	if err := ctxEnded(); err != nil {
 		return err
 	}
-	// T3 launches the provider itself, always with full access.
-	if flags := config.RestrictingFlags(cfg.Command); flags != "" {
-		return fmt.Errorf("t3bridge: start %q: T3 runs every session with full access and cannot carry %s: use another session provider, or remove the restriction", name, flags)
+	if err := refuseRestriction(name, cfg); err != nil {
+		return err
 	}
 	fmt.Fprintf(os.Stderr, "t3bridge: Start(%s) called, wsURL=%s\n", name, resolveWsURL())
 

@@ -741,7 +741,7 @@ func renderProviderExplainText(w io.Writer, r config.ResolvedProvider, name stri
 	explainDefaultsNotApplied(w, r.DefaultsNotApplied)
 	optionFlags := make(map[string]string, len(r.OptionFlags))
 	for option, flags := range r.OptionFlags {
-		optionFlags[option] = shellquote.Join(flags)
+		optionFlags[option] = strings.Join(flags, " ") // quoted for a shell already
 	}
 	explainProviderMap(w, "option_flags", optionFlags, r.Provenance.MapKeyLayer["option_flags"])
 }

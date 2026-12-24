@@ -433,6 +433,8 @@ func resolvedWorkerSessionConfigWithConfig(
 				hints := workerSessionCreateHints(resolved)
 				hints.Env = sessionEnv
 				hints.MCPServers = mcpServers
+				overrides, _ := session.ParseTemplateOverrides(metadata) // a start refuses those it cannot read
+				hints.PermissionRestriction = resolved.WrittenRestriction(overrides)
 				return hints
 			}(),
 		},
@@ -827,6 +829,8 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 	runtimeHints.Env = sessionEnv
 	runtimeHints.OperatorEnv = workerOperatorEnv(cfg, resolved)
 	runtimeHints.MCPServers = mcpServers
+	launchOverrides, _ := session.ParseTemplateOverrides(launch) // startRefusal has the error
+	runtimeHints.PermissionRestriction = resolved.WrittenRestriction(launchOverrides)
 	// Stage provider-overlay hooks on resume the same way the reconciler create
 	// path does; this resume resolver builds runtime.Config directly and never
 	// routes through resolveTemplate (gc-6bw8o).

@@ -98,6 +98,7 @@ func TestRenderProviderExplainShowsDefaultNotApplied(t *testing.T) {
 	providers := map[string]config.ProviderSpec{
 		"codex-readonly": {Base: &codex, OptionDefaults: map[string]string{"sandbox": "read-only"}},
 		"claude-plan":    {Base: &claude, ArgsAppend: []string{"--permission-mode=plan"}},
+		"codex-flag":     {Base: &codex, ArgsAppend: []string{"-s", "read-only"}},
 	}
 	for name, want := range map[string]struct {
 		text       []string
@@ -119,6 +120,11 @@ func TestRenderProviderExplainShowsDefaultNotApplied(t *testing.T) {
 			},
 			layer: "providers.claude-plan", replacedBy: "--permission-mode=plan",
 			flags: map[string]any{"permission_mode": []any{"--permission-mode=plan"}},
+		},
+		"codex-flag": {
+			text:  []string{"option_flags.sandbox         = -s read-only                    # providers.codex-flag\n"},
+			layer: "providers.codex-flag", replacedBy: "-s read-only",
+			flags: map[string]any{"sandbox": []any{"-s read-only"}},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

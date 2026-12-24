@@ -12,6 +12,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -266,5 +267,43 @@ func TestResumeWithoutTheAgentsSettingsIsRefused(t *testing.T) {
 				t.Errorf("StartRefusal = %v for %q, want it to say %q", got.StartRefusal, got.Command, tt.refused)
 			}
 		})
+	}
+}
+
+// A create and a resume name a restriction whose mode passes no flag, for a runtime
+// that composes its own launch.
+func TestSessionHintsCarryAWrittenRestriction(t *testing.T) {
+	antigravity := "builtin:antigravity"
+	fs := newSessionFakeState(t)
+	fs.cfg.Providers = map[string]config.ProviderSpec{
+		"plain":    {Base: &antigravity, PathCheck: "true"},
+		"standard": {Base: &antigravity, PathCheck: "true", OptionDefaults: map[string]string{"permission_mode": "standard"}},
+	}
+	srv := New(fs)
+	for _, tt := range []struct{ provider, overrides, want string }{
+		{provider: "standard", want: `permission_mode = "standard" (providers.standard)`},
+		{provider: "plain", overrides: `{"permission_mode":"standard"}`, want: `permission_mode = "standard" (session override)`},
+		{provider: "plain"},
+	} {
+		metadata := map[string]string{"session_origin": "manual", "template_overrides": tt.overrides}
+		resolved, err := srv.resolveBareProvider(tt.provider)
+		if err != nil {
+			t.Fatalf("resolveBareProvider(%s): %v", tt.provider, err)
+		}
+		created, err := resolvedSessionConfigForProvider(fs.cityPath, nil, runtime.ProgramStatusOff, "", "", tt.provider, "Probe", "", metadata, resolved, "", t.TempDir(), nil)
+		if err != nil {
+			t.Fatalf("resolvedSessionConfigForProvider: %v", err)
+		}
+		if got := created.Runtime.Hints.PermissionRestriction; got != tt.want {
+			t.Errorf("create on %s with overrides %q: PermissionRestriction = %q, want %q", tt.provider, tt.overrides, got, tt.want)
+		}
+		info := session.Info{ID: "gc-1", Template: tt.provider, Provider: tt.provider, WorkDir: t.TempDir(), Command: "agy"}
+		resumed, err := srv.resolveWorkerSessionRuntimeWithMetadata(info, "", metadata)
+		if err != nil {
+			t.Fatalf("resolveWorkerSessionRuntimeWithMetadata: %v", err)
+		}
+		if got := resumed.Hints.PermissionRestriction; got != tt.want {
+			t.Errorf("resume on %s with overrides %q: PermissionRestriction = %q, want %q", tt.provider, tt.overrides, got, tt.want)
+		}
 	}
 }

@@ -301,3 +301,36 @@ func TestTemplateOverridesKeepPermissionSettingsAtLaunch(t *testing.T) {
 		})
 	}
 }
+
+// The start names a restriction whose mode passes no flag, for a runtime that composes
+// its own launch and cannot see it in the command.
+func TestPreparedStartCarriesAWrittenRestriction(t *testing.T) {
+	antigravity := "builtin:antigravity"
+	plain := config.ProviderSpec{Base: &antigravity}
+	standard := map[string]string{"permission_mode": "standard"}
+	for _, tt := range []struct {
+		name      string
+		provider  config.ProviderSpec
+		overrides string
+		dispatch  map[string]string // opt_* on the claimed work bead
+		want      string
+	}{
+		{name: "config", provider: config.ProviderSpec{Base: &antigravity, OptionDefaults: standard}, want: `permission_mode = "standard" (providers.p)`},
+		{name: "session override", provider: plain, overrides: `{"permission_mode":"standard"}`, want: `permission_mode = "standard" (session override)`},
+		{name: "work bead", provider: plain, dispatch: standard, want: `permission_mode = "standard" (session override)`},
+		{name: "none", provider: plain},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tp := permissionTemplate(t, tt.provider)
+			candidate, cfg, store := newOptionSessionWithWork(t, tp.ResolvedProvider, tp.Command, tt.dispatch)
+			candidate.info.TemplateOverrides = tt.overrides
+			prepared, _, err := buildPreparedStart(candidate, cfg, store)
+			if err != nil {
+				t.Fatalf("buildPreparedStart: %v", err)
+			}
+			if got := prepared.cfg.PermissionRestriction; got != tt.want {
+				t.Errorf("PermissionRestriction = %q for %q, want %q", got, prepared.cfg.Command, tt.want)
+			}
+		})
+	}
+}

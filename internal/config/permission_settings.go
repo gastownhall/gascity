@@ -585,6 +585,24 @@ func (rp *ResolvedProvider) EffectiveOptions(overrides map[string]string) map[st
 	return d.values
 }
 
+// WrittenRestriction names the setting somebody wrote that restricts a session with
+// the given overrides, "" when none does: a built-in default is not written, and the
+// unrestricted mode restricts nothing. It also finds a mode that restricts by passing
+// no flag, which RestrictingFlags cannot see in a command. Settings that contradict
+// each other are for CheckPermissions to refuse.
+func (rp *ResolvedProvider) WrittenRestriction(overrides map[string]string) string {
+	if rp == nil {
+		return ""
+	}
+	d, _ := rp.decideOptions(overrides) // CheckPermissions reports the error
+	for _, s := range d.statements {
+		if s.written() && (s.silent || slices.ContainsFunc(s.args, permissionArg.restricts)) {
+			return s.String()
+		}
+	}
+	return ""
+}
+
 // CheckPermissions refuses session overrides that a launch or a resume could
 // only take by dropping a permission setting: one that contradicts a setting
 // written in config or another override (ErrContradictoryPermissions), one of a
