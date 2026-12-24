@@ -5,7 +5,10 @@
 # active databases. Falls back to CLI mode only when no server is running.
 # Pushes committed branch state only; it does not auto-commit working
 # changes before pushing.
-# Use --gc to purge closed ephemeral beads before syncing.
+# Use --gc to purge closed ephemeral beads before syncing: those closed more
+# than 168h ago, from the one bead store whose .beads/metadata.json declares
+# the database. A database that no store or several stores declare is not
+# purged and fails the run.
 # Use --dry-run to preview without pushing.
 #
 # On a bd-owned proxied city (see proxied_scope.sh) there is no managed server
@@ -89,7 +92,7 @@ while [ $# -gt 0 ]; do
       echo "  --dry-run   Show the per-database classification without pushing"
       echo "              (fetches read-only to classify; makes no other change)"
       echo "  --force     Force-push to remotes (bypasses the fast-forward check)"
-      echo "  --gc        Purge closed ephemeral beads before sync"
+      echo "  --gc        Purge ephemeral beads closed more than 168h ago before sync"
       echo "  --db NAME   Sync only the named database"
       echo ""
       echo "On a bd-owned proxied city each bead scope (the city and every active"
@@ -990,32 +993,83 @@ PROXIED_SCOPES
   SCOPE_RIG=""
 }
 
-# Optional GC phase: purge closed ephemerals while server is still up.
-if [ "$do_gc" = true ] && [ -d "$data_dir" ]; then
-  for d in "$data_dir"/*/; do
-    [ ! -d "$d/.dolt" ] && continue
-    name="$(basename "$d")"
-    case "$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')" in information_schema|mysql|dolt_cluster|performance_schema|sys|__gc_probe) continue ;; esac
-    [ -n "$db_filter" ] && [ "$name" != "$db_filter" ] && continue
-    beads_dir=""
-    # Find the .beads directory for this database.
-    while IFS= read -r route_file; do
-      [ -f "$route_file" ] || continue
-      if grep -q "\"$name\"" "$route_file" 2>/dev/null; then
-        beads_dir="$(dirname "$route_file")"
-        break
-      fi
-    done <<ROUTES_LIST
-$(routes_files)
-ROUTES_LIST
-    if [ -n "$beads_dir" ]; then
-      # bd purge only previews unless it is given --force.
-      purge_args="--force"
-      [ "$dry_run" = true ] && purge_args="--dry-run"
-      purged=$(BEADS_DIR="$beads_dir" bd purge $purge_args 2>/dev/null | grep -c "purged" || true)
-      [ "$purged" -gt 0 ] && echo "Purged $purged ephemeral bead(s) from $name"
+# Age limit for --gc, the core reaper's default. An open cross-store gate can
+# still be waiting on a bead that was closed a moment ago, and calling bd
+# directly skips the check `gc bd purge` makes for that.
+purge_age=168h
+
+# bead_stores_for <database> <routes-file-list> — emit the .beads directory of
+# every scope whose metadata.json declares the database, one canonical path per
+# line. The routes files cannot answer this: gc writes every prefix into each.
+bead_stores_for() {
+  printf '%s\n' "$2" | while IFS= read -r route_file; do
+    [ -n "$route_file" ] || continue
+    bs_dir=$(dirname "$route_file")
+    [ "$(proxied_metadata_field "$bs_dir/metadata.json" dolt_database)" = "$1" ] || continue
+    (CDPATH= cd -- "$bs_dir" && pwd -P)
+  done | sort -u
+}
+
+# purge_database <database> <routes-file-list> — purge (or with --dry-run,
+# preview) the closed ephemeral beads of the one scope that declares the
+# database, and report bd's count. Returns 1, having said why on stderr, when
+# there is not exactly one such scope or bd fails.
+purge_database() {
+  pd_stores=$(bead_stores_for "$1" "$2")
+  if [ -z "$pd_stores" ]; then
+    echo "  $1: ERROR: no bead store declares database $1 (dolt_database in .beads/metadata.json) — nothing purged" >&2
+    return 1
+  fi
+  if [ "$(printf '%s\n' "$pd_stores" | wc -l)" -gt 1 ]; then
+    echo "  $1: ERROR: more than one bead store declares database $1 — nothing purged: $(printf '%s' "$pd_stores" | tr '\n' ' ')" >&2
+    return 1
+  fi
+  # bd purge only previews unless it is given --force.
+  pd_mode=--force
+  pd_verb="Purged"
+  if [ "$dry_run" = true ]; then
+    pd_mode=--dry-run
+    pd_verb="Would purge"
+  fi
+  pd_rc=0
+  # BEADS_DIR names the store; an inherited database override would point bd
+  # at another one.
+  pd_out=$(
+    unset BEADS_DOLT_SERVER_DATABASE
+    BEADS_DIR="$pd_stores" bd purge --older-than "$purge_age" "$pd_mode" 2>&1
+  ) || pd_rc=$?
+  if [ "$pd_rc" -ne 0 ]; then
+    printf '%s\n' "$pd_out" | sed "s/^/  $1: /" >&2
+    echo "  $1: ERROR: bd purge failed (exit $pd_rc)" >&2
+    return 1
+  fi
+  pd_count=$(printf '%s\n' "$pd_out" | sed -n "s/.*$pd_verb \([0-9][0-9]*\) closed ephemeral bead.*/\1/p" | head -n 1)
+  if [ -n "$pd_count" ]; then
+    if [ "$pd_count" -gt 0 ]; then
+      echo "$pd_verb $pd_count ephemeral bead(s) from $1"
     fi
-  done
+  else
+    case "$pd_out" in
+      *"No closed ephemeral beads to purge"*) ;;
+      *) printf '%s\n' "$pd_out" | sed "s/^/  $1: unrecognized bd purge output: /" >&2 ;;
+    esac
+  fi
+}
+
+# Optional GC phase: purge closed ephemerals while server is still up.
+purge_failed=""
+if [ "$do_gc" = true ] && [ -d "$data_dir" ]; then
+  route_list=$(routes_files)
+  if [ -n "$db_filter" ]; then
+    purge_database "$db_filter" "$route_list" || purge_failed="$db_filter"
+  else
+    for d in "$data_dir"/*/; do
+      [ ! -d "$d/.dolt" ] && continue
+      name="$(basename "$d")"
+      case "$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')" in information_schema|mysql|dolt_cluster|performance_schema|sys|__gc_probe) continue ;; esac
+      purge_database "$name" "$route_list" || purge_failed="$purge_failed${purge_failed:+, }$name"
+    done
+  fi
 fi
 
 # Sync each database.
@@ -1064,6 +1118,7 @@ fi
 # The order runner reads the declaration only from a run that exits 0; a
 # failed run records order.failed from the failure summary below instead. An
 # unwritable declaration fails the run rather than recording a skip as success.
+[ -z "$purge_failed" ] || exit_code=1
 if [ "$exit_code" -eq 0 ]; then
   write_order_outcome || exit 1
 fi
@@ -1071,7 +1126,10 @@ fi
 # Positioned as the last line of output: an OrderFailed event built from this
 # script's output (tailForOrderFailureEvent, cmd/gc/order_dispatch.go) keeps
 # only a bounded tail, so this summary must survive that truncation window.
-if [ "$exit_code" -ne 0 ]; then
+if [ -n "$purge_failed" ]; then
+  echo "sync: purge failed: $purge_failed" >&2
+fi
+if [ "$fail_count" -gt 0 ]; then
   echo "sync: $fail_count/$total_count database(s) failed: $failed_summary" >&2
 fi
 
