@@ -1,4 +1,5 @@
 load("@rules_go//go:def.bzl", "go_test")
+load("@rules_python//python:py_test.bzl", "py_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 exports_files([
@@ -7,6 +8,15 @@ exports_files([
     "check-goreleaser-config.sh",
     "gc-session-docker",
 ])
+
+# lint-with-cache: `make lint-golangci`'s wrapper on hosts that set
+# LINT_CACHE_ROOT.
+py_test(
+    name = "lint_cache_test",
+    size = "small",
+    srcs = ["lint_cache_test.py"],
+    data = ["lint-with-cache"],
+)
 
 # The repo's shell guards (formerly preflight-static steps), each with
 # exactly the inputs it reads.
