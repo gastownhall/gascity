@@ -152,6 +152,9 @@ type FileStore struct {
 
 var _ ConditionalAssignmentReleaser = (*FileStore)(nil)
 
+// FileStore overrides the promoted MemStore projection so it refreshes first.
+var _ readyProjectionEnrichmentStore = (*FileStore)(nil)
+
 // FileStore answers the edge-payload read through the MemStore it embeds, and
 // the answer — no edge here carries a payload — is as honest for the file store
 // as it is for the store inside it: FileStore adds JSON persistence around
@@ -594,6 +597,19 @@ func (fs *FileStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 		return nil, err
 	}
 	return fs.MemStore.Ready(query...)
+}
+
+// enrichReadyProjectionForCache reloads the on-disk store before projecting, as
+// Ready does: the promoted MemStore method would stamp verdicts from a snapshot
+// another open instance may have changed, and would never report a failed
+// refresh.
+func (fs *FileStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
+	fs.fmu.Lock()
+	defer fs.fmu.Unlock()
+	if err := fs.refreshReadStateLocked(); err != nil {
+		return items, err
+	}
+	return fs.MemStore.enrichReadyProjectionForCache(items)
 }
 
 // ReadyContext vetoes ContextReadyReader for FileStore. Refreshing the JSON

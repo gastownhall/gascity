@@ -3326,7 +3326,7 @@ func TestCachingStoreApplyEventRejectsStaleProjectedIsBlockedConflict(t *testing
 			t.Parallel()
 
 			currentBlocked := tc.currentBlocked
-			backing := NewMemStore()
+			backing := unprojectedMemStore{NewMemStore()}
 			bead, err := backing.Create(Bead{
 				Title:     "before event",
 				Status:    "open",
