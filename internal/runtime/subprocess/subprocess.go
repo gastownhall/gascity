@@ -53,10 +53,10 @@ type Provider struct {
 	procs    map[string]*sessionConn // in-process tracking
 	workDirs map[string]string       // session name → workDir (for CopyTo)
 	ops      providerOps
-	// stopping holds, for each name a Stop is taking down a held tree for, a
-	// channel closed once that Stop has finished. Start and Stop wait on it,
-	// so no replacement starts, and no second Stop reports success, while the
-	// first is still confirming the tree gone.
+	// stopping holds, for each name a Stop is tearing a tracked session down
+	// for, a channel closed once that Stop has finished. Start and Stop wait on
+	// it, so no replacement starts, and no second Stop reports success, while
+	// the first is still tearing it down.
 	stopping map[string]chan struct{}
 	// starting holds, for each name a Start is in flight for, a channel closed
 	// once that Start has finished, committed or not. A second Start of the
@@ -206,7 +206,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	}
 
 	euid := os.Geteuid()
-	release, err := p.reserveStart(name)
+	release, err := p.reserveStart(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -359,15 +359,15 @@ func (p *Provider) commitStart(ctx context.Context, name string, sc *sessionConn
 }
 
 // reserveStart gives the caller the exclusive right to start name until the
-// returned release is called. It waits out a Stop of name already in progress,
-// reports [runtime.ErrSessionExists] for a name that is live or whose Start is
-// in flight, and, when a tracked session has exited but left a held tree
-// behind, stops that tree first so a replacement does not start beside its
-// members. The reservation is taken before that slow stop, and the stop runs
-// outside p.mu.
-func (p *Provider) reserveStart(name string) (release func(), err error) {
+// returned release is called. It waits out a Stop of name already in progress
+// (no longer than ctx allows), reports [runtime.ErrSessionExists] for a name
+// that is live or whose Start is in flight, and, when a tracked session has
+// exited but left a held tree behind, stops that tree first so a replacement
+// does not start beside its members. The reservation is taken before that slow
+// stop, and the stop runs outside p.mu.
+func (p *Provider) reserveStart(ctx context.Context, name string) (release func(), err error) {
 	p.mu.Lock()
-	if err := p.awaitNameLocked(name, false); err != nil {
+	if err := p.awaitNameLocked(ctx, name, false); err != nil {
 		p.mu.Unlock()
 		return nil, err
 	}
@@ -508,7 +508,7 @@ func (p *Provider) Stop(name string) error {
 	p.mu.Lock()
 	// A Start of name still in flight is waited for, so Stop never reports
 	// success while the process that Start is about to commit goes unstopped.
-	if err := p.awaitNameLocked(name, true); err != nil {
+	if err := p.awaitNameLocked(context.Background(), name, true); err != nil {
 		p.mu.Unlock()
 		return err
 	}
@@ -516,13 +516,13 @@ func (p *Provider) Stop(name string) error {
 	var stopped chan struct{}
 	if ok {
 		delete(p.procs, name)
-		// A held tree can outlive its leader, and with it the control socket
-		// that would otherwise keep a replacement out, so the name stays
-		// reserved until the tree is confirmed gone.
-		if processgroup.HoldsTree(sc.cmd) {
-			stopped = make(chan struct{})
-			p.stopping[name] = stopped
-		}
+		// The name stays reserved until teardown returns. A replacement
+		// reserved in between would make reap leave this session's identity
+		// sidecar to it, stranding the sidecar if that Start failed before
+		// reseeding; and a held tree can outlive its leader, and with it the
+		// control socket that would otherwise keep a replacement out.
+		stopped = make(chan struct{})
+		p.stopping[name] = stopped
 	}
 	p.mu.Unlock()
 
@@ -540,10 +540,8 @@ func (p *Provider) Stop(name string) error {
 				p.procs[name] = sc
 			}
 		}
-		if stopped != nil {
-			delete(p.stopping, name)
-			close(stopped)
-		}
+		delete(p.stopping, name)
+		close(stopped)
 		p.mu.Unlock()
 		return err
 	}
@@ -563,8 +561,9 @@ const stopWaitTimeout = 3*runtime.ManagedProcessStopGrace + 10*time.Second
 
 // awaitNameLocked waits for a Stop of name already in progress to finish and,
 // when waitStart is set, for a Start of name in flight to finish, releasing
-// p.mu while it waits. p.mu must be held, and is held on return.
-func (p *Provider) awaitNameLocked(name string, waitStart bool) error {
+// p.mu while it waits. The wait ends with an error wrapping ctx.Err() when ctx
+// does, or after stopWaitTimeout. p.mu must be held, and is held on return.
+func (p *Provider) awaitNameLocked(ctx context.Context, name string, waitStart bool) error {
 	deadline := time.Now().Add(stopWaitTimeout)
 	for {
 		pending, ok := p.stopping[name]
@@ -576,6 +575,9 @@ func (p *Provider) awaitNameLocked(name string, waitStart bool) error {
 		if !ok {
 			return nil
 		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("session %q is still being %s: %w", name, what, err)
+		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			return fmt.Errorf("session %q is still being %s after %s", name, what, stopWaitTimeout)
@@ -585,6 +587,7 @@ func (p *Provider) awaitNameLocked(name string, waitStart bool) error {
 		select {
 		case <-pending:
 		case <-timer.C:
+		case <-ctx.Done():
 		}
 		timer.Stop()
 		p.mu.Lock()

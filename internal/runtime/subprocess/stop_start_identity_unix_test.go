@@ -202,3 +202,43 @@ func TestStopRacingFailedStartClearsIdentity(t *testing.T) {
 		})
 	}
 }
+
+// A Start waiting out a Stop of its name gives up when its ctx ends: the Stop
+// reservation must not hold a caller past its deadline.
+func TestStartWaitingOnStopHonorsContext(t *testing.T) {
+	p := newTestProvider(t)
+	rec := newRecordingStart(p)
+	rec.killAllAtCleanup(t)
+	const name = "restarting"
+	cfg := runtime.Config{Command: cmdSleepLongExec, Env: identityEnv}
+	if err := p.Start(context.Background(), name, cfg); err != nil {
+		t.Fatalf("Start old incarnation: %v", err)
+	}
+
+	stopEntered, stopRelease := make(chan struct{}), make(chan struct{})
+	previousHook := testHookBeforeStopTeardown
+	testHookBeforeStopTeardown = func(string) {
+		close(stopEntered)
+		<-stopRelease
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- p.Stop(name) }()
+	t.Cleanup(func() {
+		close(stopRelease)
+		if err := <-stopped; err != nil {
+			t.Errorf("Stop old incarnation: %v", err)
+		}
+		testHookBeforeStopTeardown = previousHook
+	})
+	waitClosed(t, stopEntered, "Stop to untrack the old incarnation")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := runGuarded(t, "Start behind a paused Stop", func() error { return p.Start(ctx, name, cfg) })
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Start behind a paused Stop = %v, want context.DeadlineExceeded", err)
+	}
+	if got := len(rec.started()); got != 1 {
+		t.Errorf("processes started = %d, want only the old incarnation", got)
+	}
+}
