@@ -697,6 +697,9 @@ type Rig struct {
 	// a warning, for a rig that shares the city's proxy root: one proxy serves
 	// every scope on that root and carries the city's value.
 	BeadsProxiedIdleTimeout *string `toml:"beads_proxied_idle_timeout,omitempty"`
+	// Doctor is the rig's [rigs.doctor] table, overriding the [doctor] size
+	// limits for this rig.
+	Doctor *RigDoctorConfig `toml:"doctor,omitempty"`
 }
 
 // AgentOverride modifies a pack-stamped agent for a specific rig.
@@ -2917,19 +2920,45 @@ type LocalDoctorCheck struct {
 // (broken-worktree pointers, missing files) remain hardcoded since they
 // cannot be operator-tuned in any meaningful sense.
 type DoctorConfig struct {
-	// WorktreeRigWarnSize is the per-rig warning threshold for a
-	// worktree population's total disk footprint. Reported by the
-	// worktree-disk-size check for .gc/worktrees/<rig>/, and by the
-	// rig:<rig>:worktrees check for the per-bead worktrees at
-	// <rig>/worktrees/. Go-style human size string ("10GB", "500MB").
-	// Empty or unparseable falls back to the default (10 GB).
+	// WorktreeRigWarnSize is the per-rig warning limit for a worktree
+	// population's disk footprint, applied by the worktree-disk-size check
+	// to .gc/worktrees/<rig>/ and by the rig:<rig>:worktrees check to
+	// <rig>/worktrees/. A rig may override it in [rigs.doctor].
+	//
+	// Every doctor size setting is a number with an optional unit B, KB,
+	// KiB, MB, MiB, GB or GiB (any case; KB means 1024 bytes); no unit
+	// means bytes, and fractions of a byte are truncated. An empty value
+	// uses the default. An invalid, zero or negative value is reported as a
+	// config warning and ignored. An error limit below its warning limit is
+	// reported and raised to the warning limit. Only the root city.toml
+	// sets [doctor]. Default 10GB.
 	WorktreeRigWarnSize string `toml:"worktree_rig_warn_size,omitempty" jsonschema:"default=10GB"`
 
-	// WorktreeRigErrorSize is the per-rig error threshold. When a rig
-	// worktree population exceeds this, the reporting check errors
-	// rather than warns. Empty or unparseable falls back to the default
-	// (50 GB).
+	// WorktreeRigErrorSize is the per-rig error limit for a worktree
+	// population. Same units and invalid-value handling as
+	// worktree_rig_warn_size. Default 50GB.
 	WorktreeRigErrorSize string `toml:"worktree_rig_error_size,omitempty" jsonschema:"default=50GB"`
+
+	// DoltDatabaseWarnSize is the dolt-noms-size warning limit for each
+	// managed Dolt database. Same units and invalid-value handling as
+	// worktree_rig_warn_size. Default 2GB.
+	DoltDatabaseWarnSize string `toml:"dolt_database_warn_size,omitempty" jsonschema:"default=2GB"`
+
+	// DoltDatabaseErrorSize is the dolt-noms-size error limit for each
+	// managed Dolt database. Same units and invalid-value handling as
+	// worktree_rig_warn_size. Default 20GB.
+	DoltDatabaseErrorSize string `toml:"dolt_database_error_size,omitempty" jsonschema:"default=20GB"`
+
+	// DoltTotalWarnSize is the dolt-noms-size warning limit for the sum of
+	// all managed Dolt databases. Same units and invalid-value handling as
+	// worktree_rig_warn_size. Default 2GB.
+	DoltTotalWarnSize string `toml:"dolt_total_warn_size,omitempty" jsonschema:"default=2GB"`
+
+	// DoltTotalErrorSize is the dolt-noms-size error limit for the sum of
+	// all managed Dolt databases. Same units as worktree_rig_warn_size.
+	// There is no total error limit unless this is set, and an invalid
+	// value is reported and leaves it unset.
+	DoltTotalErrorSize string `toml:"dolt_total_error_size,omitempty"`
 
 	// NestedWorktreePrune escalates the nested-worktree-prune check
 	// from warning to error severity when safely-prunable nested
@@ -2945,66 +2974,35 @@ type DoctorConfig struct {
 	Checks []LocalDoctorCheck `toml:"check,omitempty"`
 }
 
-const (
-	defaultWorktreeRigWarnBytes  = int64(10) * 1024 * 1024 * 1024 // 10 GB
-	defaultWorktreeRigErrorBytes = int64(50) * 1024 * 1024 * 1024 // 50 GB
-)
+// RigDoctorConfig is a rig's [rigs.doctor] table: per-rig overrides of the
+// [doctor] size limits.
+type RigDoctorConfig struct {
+	// WorktreeRigWarnSize overrides [doctor] worktree_rig_warn_size for this
+	// rig. Same units and invalid-value handling; an empty or invalid value
+	// inherits the city's limit.
+	WorktreeRigWarnSize string `toml:"worktree_rig_warn_size,omitempty" json:"WorktreeRigWarnSize,omitempty"`
+	// WorktreeRigErrorSize overrides [doctor] worktree_rig_error_size for
+	// this rig. Same units and invalid-value handling; an empty or invalid
+	// value inherits the city's limit.
+	WorktreeRigErrorSize string `toml:"worktree_rig_error_size,omitempty" json:"WorktreeRigErrorSize,omitempty"`
+}
 
-// WorktreeRigWarnBytes returns the warning threshold in bytes. Falls
-// back to defaultWorktreeRigWarnBytes when unset, unparseable, or
-// non-positive.
+// WorktreeRigWarnBytes returns the city-wide worktree warning limit in bytes.
 func (c DoctorConfig) WorktreeRigWarnBytes() int64 {
-	if n, ok := parseHumanSize(c.WorktreeRigWarnSize); ok && n > 0 {
-		return n
-	}
-	return defaultWorktreeRigWarnBytes
+	return c.WorktreeLimits(Rig{}).Warn.Bytes
 }
 
-// WorktreeRigErrorBytes returns the error threshold in bytes. Falls
-// back to defaultWorktreeRigErrorBytes when unset, unparseable, or
-// non-positive. The error threshold is clamped to at least the warn
-// threshold to keep the two-tier semantics monotonic; if the operator
-// configures error < warn, the warn value wins.
+// WorktreeRigErrorBytes returns the city-wide worktree error limit in bytes.
+// It is never below the warning limit.
 func (c DoctorConfig) WorktreeRigErrorBytes() int64 {
-	warn := c.WorktreeRigWarnBytes()
-	n, ok := parseHumanSize(c.WorktreeRigErrorSize)
-	if !ok || n <= 0 {
-		n = defaultWorktreeRigErrorBytes
-	}
-	if n < warn {
-		return warn
-	}
-	return n
+	return c.WorktreeLimits(Rig{}).Error.Bytes
 }
 
-// parseHumanSize parses sizes like "10GB", "500 MB", "1024" (bytes
-// implied) into a byte count. Whitespace tolerant, case-insensitive.
-// Returns ok=false when the string is empty or unparseable so callers
-// can apply their own default.
+// parseHumanSize parses a doctor size setting into a byte count. ok is false
+// when s is empty or invalid, so callers can apply their own default.
 func parseHumanSize(s string) (int64, bool) {
-	s = strings.TrimSpace(strings.ToUpper(s))
-	if s == "" {
-		return 0, false
-	}
-	var unit int64 = 1
-	switch {
-	case strings.HasSuffix(s, "GB"):
-		unit = 1024 * 1024 * 1024
-		s = strings.TrimSpace(strings.TrimSuffix(s, "GB"))
-	case strings.HasSuffix(s, "MB"):
-		unit = 1024 * 1024
-		s = strings.TrimSpace(strings.TrimSuffix(s, "MB"))
-	case strings.HasSuffix(s, "KB"):
-		unit = 1024
-		s = strings.TrimSpace(strings.TrimSuffix(s, "KB"))
-	case strings.HasSuffix(s, "B"):
-		s = strings.TrimSpace(strings.TrimSuffix(s, "B"))
-	}
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return n * unit, true
+	n, reason := parseSize(s)
+	return n, reason == ""
 }
 
 // ConvergenceConfig holds convergence loop limits.

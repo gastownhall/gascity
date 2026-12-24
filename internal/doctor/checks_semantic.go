@@ -210,6 +210,8 @@ type rigSize struct {
 // disk fills silently.
 type WorktreeDiskSizeCheck struct {
 	cfg config.DoctorConfig
+	// rigs supplies the per-rig overrides, matched by directory name.
+	rigs []config.Rig
 	// measureDir is injectable so tests can avoid shelling out to du.
 	// Production uses duDirBytes from checks.go.
 	measureDir func(string) (int64, bool, error)
@@ -217,8 +219,9 @@ type WorktreeDiskSizeCheck struct {
 
 // NewWorktreeDiskSizeCheck creates a worktree disk-footprint check.
 // The cfg is read for thresholds and policy at Run time, so reload-time
-// changes propagate naturally.
-func NewWorktreeDiskSizeCheck(cfg config.DoctorConfig) *WorktreeDiskSizeCheck {
+// changes propagate naturally. rigs are the configured rigs, including
+// suspended ones, whose [rigs.doctor] tables override cfg.
+func NewWorktreeDiskSizeCheck(cfg config.DoctorConfig, rigs ...config.Rig) *WorktreeDiskSizeCheck {
 	// Wrap duDirBytes so its dolt-flavored error messages
 	// ("measure dolt data dir: ...") get re-tagged as worktree
 	// measurement failures when surfaced through this check.
@@ -229,7 +232,7 @@ func NewWorktreeDiskSizeCheck(cfg config.DoctorConfig) *WorktreeDiskSizeCheck {
 		}
 		return n, ok, nil
 	}
-	return &WorktreeDiskSizeCheck{cfg: cfg, measureDir: measure}
+	return &WorktreeDiskSizeCheck{cfg: cfg, rigs: rigs, measureDir: measure}
 }
 
 // Name returns the check identifier.
@@ -293,49 +296,30 @@ func (c *WorktreeDiskSizeCheck) Run(ctx *CheckContext) *CheckResult {
 
 	sort.Slice(sizes, func(i, j int) bool { return sizes[i].bytes > sizes[j].bytes })
 
-	warn := c.cfg.WorktreeRigWarnBytes()
-	errBytes := c.cfg.WorktreeRigErrorBytes()
-
-	var details []string
-	var overThreshold int
-	status := StatusOK
-	for _, s := range sizes {
-		switch {
-		case s.bytes >= errBytes:
-			details = append(details, fmt.Sprintf("rig %q: %s (exceeds %s error threshold)",
-				s.name, humanSize(s.bytes), humanSize(errBytes)))
-			overThreshold++
-			if status < StatusError {
-				status = StatusError
-			}
-		case s.bytes >= warn:
-			details = append(details, fmt.Sprintf("rig %q: %s (exceeds %s warn threshold)",
-				s.name, humanSize(s.bytes), humanSize(warn)))
-			overThreshold++
-			if status < StatusWarning {
-				status = StatusWarning
-			}
-		}
-	}
+	verdict := c.judge(sizes)
+	status := verdict.status
+	details := verdict.details
 	for _, e := range measureErrs {
 		details = append(details, "measure error: "+e)
 	}
 	if len(measureErrs) > 0 && status < StatusWarning {
 		status = StatusWarning
 	}
+	details = append(details, verdict.overrides...)
 
 	r.Status = status
+	named, limit := verdict.named, verdict.limit
 	switch status {
 	case StatusError:
-		r.Message = fmt.Sprintf("%d rig(s) over worktree size threshold (largest: %q at %s)",
-			overThreshold, sizes[0].name, humanSize(sizes[0].bytes))
+		r.Message = fmt.Sprintf("%d rig(s) over worktree size threshold (largest: %q at %s, exceeds %s error threshold)",
+			verdict.over, named.name, humanSize(named.bytes), humanSize(limit))
 		r.Details = details
 		r.FixHint = fmt.Sprintf("investigate %s for build-artifact accumulation; consider routing builds out of worktrees, periodic clean steps, or running `gc doctor --fix` to remove safely-prunable nested worktrees", filepath.Join(wtRoot, "<rig>"))
 	case StatusWarning:
-		if overThreshold > 0 {
-			r.Message = fmt.Sprintf("%d rig(s) approaching worktree size limit (largest: %q at %s)",
-				overThreshold, sizes[0].name, humanSize(sizes[0].bytes))
-			r.FixHint = "see fix hint for nested-worktree-prune; tune [doctor].worktree_rig_warn_size if 10 GB is too tight for this install"
+		if verdict.over > 0 {
+			r.Message = fmt.Sprintf("%d rig(s) approaching worktree size limit (largest: %q at %s, exceeds %s warn threshold)",
+				verdict.over, named.name, humanSize(named.bytes), humanSize(limit))
+			r.FixHint = fmt.Sprintf("see fix hint for nested-worktree-prune; if %s is too tight, raise worktree_rig_warn_size in that rig's [rigs.doctor] table, or in [doctor] for every rig", humanSize(limit))
 		} else {
 			r.Message = fmt.Sprintf("could not measure %d rig worktree path(s) (largest measured: %q at %s)",
 				len(measureErrs), sizes[0].name, humanSize(sizes[0].bytes))
@@ -343,11 +327,74 @@ func (c *WorktreeDiskSizeCheck) Run(ctx *CheckContext) *CheckResult {
 		}
 		r.Details = details
 	default:
-		// All under thresholds: report the worst rig as info.
+		// All under thresholds: report the largest rig as info.
 		r.Message = fmt.Sprintf("largest rig worktree: %q at %s (under %s warn)",
-			sizes[0].name, humanSize(sizes[0].bytes), humanSize(warn))
+			sizes[0].name, humanSize(sizes[0].bytes), humanSize(c.limitsFor(sizes[0].name).Warn.Bytes))
+		r.Details = verdict.overrides
 	}
 	return r
+}
+
+// worktreeVerdict is the judgement of every measured rig against its own
+// limits.
+type worktreeVerdict struct {
+	status CheckStatus
+	// over counts the rigs at or over their warning limit.
+	over int
+	// named is the largest rig at the worst status, and limit the limit it
+	// crossed.
+	named rigSize
+	limit int64
+	// details lists the rigs over a limit; overrides lists the compliant
+	// rigs that have their own limits.
+	details, overrides []string
+}
+
+// judge compares each rig, given largest first, to its effective limits.
+func (c *WorktreeDiskSizeCheck) judge(sizes []rigSize) worktreeVerdict {
+	var v worktreeVerdict
+	for _, s := range sizes {
+		limits := c.limitsFor(s.name)
+		var status CheckStatus
+		limit, tier := limits.Warn, "warn"
+		switch {
+		case s.bytes >= limits.Error.Bytes:
+			status, limit, tier = StatusError, limits.Error, "error"
+		case s.bytes >= limits.Warn.Bytes:
+			status = StatusWarning
+		default:
+			if limits.Warn.FromRig || limits.Error.FromRig {
+				v.overrides = append(v.overrides, fmt.Sprintf("rig %q: %s (within %s)",
+					s.name, humanSize(s.bytes), describeWorktreeLimits(limits, s.name)))
+			}
+			continue
+		}
+		v.over++
+		v.details = append(v.details, fmt.Sprintf("rig %q: %s (exceeds %s %s threshold from %s)",
+			s.name, humanSize(s.bytes), humanSize(limit.Bytes), tier, limit.Origin(s.name)))
+		if status > v.status {
+			v.status, v.named, v.limit = status, s, limit.Bytes
+		}
+	}
+	return v
+}
+
+// limitsFor returns the limits of the rig called name; a directory that
+// matches no configured rig gets the city-wide limits.
+func (c *WorktreeDiskSizeCheck) limitsFor(name string) config.DoctorSizeLimits {
+	for _, rig := range c.rigs {
+		if rig.Name == name {
+			return c.cfg.WorktreeLimits(rig)
+		}
+	}
+	return c.cfg.WorktreeLimits(config.Rig{})
+}
+
+// describeWorktreeLimits states a rig's limits and where each comes from.
+func describeWorktreeLimits(limits config.DoctorSizeLimits, rigName string) string {
+	return fmt.Sprintf("warn %s from %s, error %s from %s",
+		humanSize(limits.Warn.Bytes), limits.Warn.Origin(rigName),
+		humanSize(limits.Error.Bytes), limits.Error.Origin(rigName))
 }
 
 // CanFix returns false — pruning is the responsibility of

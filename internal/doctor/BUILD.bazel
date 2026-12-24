@@ -18,6 +18,7 @@ go_library(
         "checks_dolt_local_only.go",
         "checks_dolt_log_size.go",
         "checks_dolt_recovery.go",
+        "checks_dolt_size.go",
         "checks_formula_requirements.go",
         "checks_instructions_file.go",
         "checks_legacy_suspended.go",

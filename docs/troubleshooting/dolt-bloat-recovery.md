@@ -28,6 +28,29 @@ files, and verifying the result.
 4. Agents fail with Dolt connection or timeout errors, especially shortly
    after start.
 
+### Size limits
+
+`dolt-noms-size` makes two judgements and reports the worse one: the size of
+each managed database, and the sum of all of them. A size at or over a limit
+crosses it.
+
+| Judged | Warning key (default) | Error key (default) |
+|--------|-----------------------|---------------------|
+| Each database | `dolt_database_warn_size` (`2GB`) | `dolt_database_error_size` (`20GB`) |
+| All databases together | `dolt_total_warn_size` (`2GB`) | `dolt_total_error_size` (none) |
+
+A total over its warning limit with no database over its own limit is a sign of
+a large city rather than a bloated database. If that size is expected, raise the
+total limits in the city's `city.toml`:
+
+```toml
+[doctor]
+dolt_total_warn_size = "10GB"
+```
+
+See the [Configuration Reference](/reference/config) for units and for how
+invalid values are reported.
+
 ## Preconditions
 
 - **Stop all agents.** Run `gc stop` in the affected city so no session is

@@ -408,8 +408,12 @@ DoctorConfig holds settings for the gc doctor surface.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `worktree_rig_warn_size` | string |  | `10GB` | WorktreeRigWarnSize is the per-rig warning threshold for a worktree population's total disk footprint. Reported by the worktree-disk-size check for .gc/worktrees/&lt;rig&gt;/, and by the rig:&lt;rig&gt;:worktrees check for the per-bead worktrees at &lt;rig&gt;/worktrees/. Go-style human size string ("10GB", "500MB"). Empty or unparseable falls back to the default (10 GB). |
-| `worktree_rig_error_size` | string |  | `50GB` | WorktreeRigErrorSize is the per-rig error threshold. When a rig worktree population exceeds this, the reporting check errors rather than warns. Empty or unparseable falls back to the default (50 GB). |
+| `worktree_rig_warn_size` | string |  | `10GB` | WorktreeRigWarnSize is the per-rig warning limit for a worktree population's disk footprint, applied by the worktree-disk-size check to .gc/worktrees/&lt;rig&gt;/ and by the rig:&lt;rig&gt;:worktrees check to &lt;rig&gt;/worktrees/. A rig may override it in [rigs.doctor].  Every doctor size setting is a number with an optional unit B, KB, KiB, MB, MiB, GB or GiB (any case; KB means 1024 bytes); no unit means bytes, and fractions of a byte are truncated. An empty value uses the default. An invalid, zero or negative value is reported as a config warning and ignored. An error limit below its warning limit is reported and raised to the warning limit. Only the root city.toml sets [doctor]. Default 10GB. |
+| `worktree_rig_error_size` | string |  | `50GB` | WorktreeRigErrorSize is the per-rig error limit for a worktree population. Same units and invalid-value handling as worktree_rig_warn_size. Default 50GB. |
+| `dolt_database_warn_size` | string |  | `2GB` | DoltDatabaseWarnSize is the dolt-noms-size warning limit for each managed Dolt database. Same units and invalid-value handling as worktree_rig_warn_size. Default 2GB. |
+| `dolt_database_error_size` | string |  | `20GB` | DoltDatabaseErrorSize is the dolt-noms-size error limit for each managed Dolt database. Same units and invalid-value handling as worktree_rig_warn_size. Default 20GB. |
+| `dolt_total_warn_size` | string |  | `2GB` | DoltTotalWarnSize is the dolt-noms-size warning limit for the sum of all managed Dolt databases. Same units and invalid-value handling as worktree_rig_warn_size. Default 2GB. |
+| `dolt_total_error_size` | string |  |  | DoltTotalErrorSize is the dolt-noms-size error limit for the sum of all managed Dolt databases. Same units as worktree_rig_warn_size. There is no total error limit unless this is set, and an invalid value is reported and leaves it unset. |
 | `nested_worktree_prune` | boolean |  | `false` | NestedWorktreePrune escalates the nested-worktree-prune check from warning to error severity when safely-prunable nested worktrees are present, so CI / scripted doctor runs fail until the operator runs `gc doctor --fix`. Actual removal still requires --fix; this flag does not auto-prune. Safety is enforced by mechanical checks (no uncommitted changes, no unpushed commits) — never by role identity. |
 | `check` | []LocalDoctorCheck |  |  | Checks holds city-local inline doctor checks declared via [[doctor.check]] in city.toml. |
 
@@ -867,6 +871,16 @@ Rig defines an external project registered in the city.
 | `dolt_port` | string |  |  | DoltPort overrides the city-level Dolt port for this rig's beads. When set, controller commands (scale_check, work_query) prefix their shell invocations with BEADS_DOLT_SERVER_PORT=&lt;port&gt; so bd connects to the correct server instead of the city-level default. |
 | `formula_vars` | map[string]string |  |  | FormulaVars provides rig-scoped defaults for formula vars. Keys match var names declared in formula `[vars.&lt;name&gt;]` blocks. Values are used when a formula runs in this rig and the caller did not pass an explicit --var override. Takes precedence over formula-level defaults but loses to --var flags. |
 | `beads_proxied_idle_timeout` | string |  |  | BeadsProxiedIdleTimeout overrides [beads] proxied_idle_timeout for this rig's bd-owned proxied scope. Go duration; "0" means never. Ignored, with a warning, for a rig that shares the city's proxy root: one proxy serves every scope on that root and carries the city's value. |
+| `doctor` | RigDoctorConfig |  |  | Doctor is the rig's [rigs.doctor] table, overriding the [doctor] size limits for this rig. |
+
+## RigDoctorConfig
+
+RigDoctorConfig is a rig's [rigs.doctor] table: per-rig overrides of the [doctor] size limits.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `worktree_rig_warn_size` | string |  |  | WorktreeRigWarnSize overrides [doctor] worktree_rig_warn_size for this rig. Same units and invalid-value handling; an empty or invalid value inherits the city's limit. |
+| `worktree_rig_error_size` | string |  |  | WorktreeRigErrorSize overrides [doctor] worktree_rig_error_size for this rig. Same units and invalid-value handling; an empty or invalid value inherits the city's limit. |
 
 ## RigPatch
 
@@ -883,6 +897,7 @@ RigPatch modifies an existing rig identified by Name.
 | `suspended_on_start` | boolean |  |  | SuspendedOnStart overrides the rig's desired suspension state at city start. Mirrors Rig.SuspendedOnStart. |
 | `formula_vars` | map[string]string |  |  | FormulaVars adds or overrides rig-scoped formula var defaults. Additive merge: patch keys win over existing rig keys, unspecified keys are preserved. |
 | `beads_proxied_idle_timeout` | string |  |  | BeadsProxiedIdleTimeout overrides the rig's beads_proxied_idle_timeout. |
+| `doctor` | RigDoctorConfig |  |  | Doctor overrides keys of the rig's [rigs.doctor] table. A key left unset keeps the rig's value. |
 
 ## Service
 

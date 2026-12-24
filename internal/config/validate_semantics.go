@@ -151,5 +151,7 @@ func ValidateSemantics(cfg *City, source string) []string {
 		}
 	}
 
+	warnings = append(warnings, doctorSizeWarnings(cfg, source)...)
+
 	return warnings
 }

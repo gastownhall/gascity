@@ -36,10 +36,10 @@ type RigWorktreesCheck struct {
 
 // NewRigWorktreesCheck creates the per-rig worktree population check.
 // The cfg is read for thresholds at Run time, so reload-time changes
-// propagate naturally, and the thresholds are deliberately the same
-// [doctor].worktree_rig_* pair the city-scoped size check uses: the
-// question ("is a worktree population eating this disk?") is the same
-// one, and a second knob would be a second thing to keep in sync.
+// propagate naturally. The limits are the ones the city-scoped size check
+// applies to the same rig (rig [rigs.doctor], else [doctor]): the question
+// ("is a worktree population eating this disk?") is the same one, and a
+// second knob would be a second thing to keep in sync.
 func NewRigWorktreesCheck(rig config.Rig, cfg config.DoctorConfig) *RigWorktreesCheck {
 	measure := func(path string) (int64, bool, error) {
 		n, ok, err := duDirBytes(path)
@@ -110,9 +110,10 @@ func (c *RigWorktreesCheck) Run(_ *CheckContext) *CheckResult {
 		return r
 	}
 
-	warn := c.cfg.WorktreeRigWarnBytes()
-	errBytes := c.cfg.WorktreeRigErrorBytes()
-	pruneHint := "no automatic reclamation covers this population — the bead-worktree reaper is scoped to .gc/worktrees/<rig>/; inspect with `git -C " + c.rig.Path + " worktree list` and remove individually with `git worktree remove <path>`"
+	limits := c.cfg.WorktreeLimits(c.rig)
+	warn, errBytes := limits.Warn.Bytes, limits.Error.Bytes
+	r.Details = []string{"limits: " + describeWorktreeLimits(limits, c.rig.Name)}
+	pruneHint := "no automatic reclamation covers this population — the bead-worktree reaper is scoped to .gc/worktrees/<rig>/; inspect with `git -C " + c.rig.Path + " worktree list` and remove individually with `git worktree remove <path>`; if this size is expected, raise the worktree_rig_* limits in this rig's [rigs.doctor] table"
 
 	switch {
 	case bytes >= errBytes:

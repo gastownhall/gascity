@@ -23,5 +23,6 @@ func strictWarningIsNonFatal(warning string) bool {
 		config.IsAlwaysFreshWakeModeWarning(warning) ||
 		config.IsRetiredKeyWarning(warning) ||
 		config.IsSessionReconcilerAliasWarning(warning) ||
+		config.IsDoctorSizeWarning(warning) ||
 		config.IsSessionSetupTimeoutAdvisory(warning)
 }

@@ -243,6 +243,9 @@ type RigPatch struct {
 	FormulaVars map[string]string `toml:"formula_vars,omitempty" json:"FormulaVars,omitempty"`
 	// BeadsProxiedIdleTimeout overrides the rig's beads_proxied_idle_timeout.
 	BeadsProxiedIdleTimeout *string `toml:"beads_proxied_idle_timeout,omitempty"`
+	// Doctor overrides keys of the rig's [rigs.doctor] table. A key left
+	// unset keeps the rig's value.
+	Doctor *RigDoctorConfig `toml:"doctor,omitempty" json:"Doctor,omitempty"`
 }
 
 // ProviderPatch modifies an existing provider identified by Name.
@@ -776,10 +779,30 @@ func applyRigPatch(cfg *City, patch *RigPatch) error {
 					r.FormulaVars[k] = v
 				}
 			}
+			r.Doctor = overlayRigDoctor(r.Doctor, patch.Doctor)
 			return nil
 		}
 	}
 	return fmt.Errorf("rig %q %w", patch.Name, ErrPatchTargetNotFound)
+}
+
+// overlayRigDoctor returns base with patch's set keys applied, in a new value
+// so the result shares nothing with patch.
+func overlayRigDoctor(base, patch *RigDoctorConfig) *RigDoctorConfig {
+	if patch == nil {
+		return base
+	}
+	var merged RigDoctorConfig
+	if base != nil {
+		merged = *base
+	}
+	if patch.WorktreeRigWarnSize != "" {
+		merged.WorktreeRigWarnSize = patch.WorktreeRigWarnSize
+	}
+	if patch.WorktreeRigErrorSize != "" {
+		merged.WorktreeRigErrorSize = patch.WorktreeRigErrorSize
+	}
+	return &merged
 }
 
 // applyGitHubPRMonitorPatch finds a GitHub PR monitor by name and applies

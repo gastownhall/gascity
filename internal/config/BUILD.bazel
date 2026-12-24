@@ -15,6 +15,7 @@ go_library(
         "context_advisory.go",
         "diagnostic_locations.go",
         "doctor_discovery.go",
+        "doctor_thresholds.go",
         "duplicate_agent_error.go",
         "endpoint_compat_edit.go",
         "envname.go",

@@ -8337,6 +8337,18 @@
         ],
         "type": "object"
       },
+      "RigDoctorConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "WorktreeRigErrorSize": {
+            "type": "string"
+          },
+          "WorktreeRigWarnSize": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "RigPatch": {
         "additionalProperties": false,
         "properties": {
@@ -8357,6 +8369,9 @@
               "string",
               "null"
             ]
+          },
+          "Doctor": {
+            "$ref": "#/components/schemas/RigDoctorConfig"
           },
           "FormulaVars": {
             "additionalProperties": {

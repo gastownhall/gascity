@@ -5149,11 +5149,18 @@ type RigCreateSucceededPayload struct {
 	Rig string `json:"rig"`
 }
 
+// RigDoctorConfig defines model for RigDoctorConfig.
+type RigDoctorConfig struct {
+	WorktreeRigErrorSize *string `json:"WorktreeRigErrorSize,omitempty"`
+	WorktreeRigWarnSize  *string `json:"WorktreeRigWarnSize,omitempty"`
+}
+
 // RigPatch defines model for RigPatch.
 type RigPatch struct {
 	BeadsProxiedIdleTimeout *string            `json:"BeadsProxiedIdleTimeout"`
 	DefaultBranch           *string            `json:"DefaultBranch"`
 	DefaultMergeStrategy    *string            `json:"DefaultMergeStrategy"`
+	Doctor                  *RigDoctorConfig   `json:"Doctor,omitempty"`
 	FormulaVars             *map[string]string `json:"FormulaVars,omitempty"`
 	Name                    string             `json:"Name"`
 	Path                    *string            `json:"Path"`

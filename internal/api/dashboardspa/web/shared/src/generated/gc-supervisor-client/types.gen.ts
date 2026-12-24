@@ -3514,10 +3514,16 @@ export type RigCreateSucceededPayload = {
     rig: string;
 };
 
+export type RigDoctorConfig = {
+    WorktreeRigErrorSize?: string;
+    WorktreeRigWarnSize?: string;
+};
+
 export type RigPatch = {
     BeadsProxiedIdleTimeout: string | null;
     DefaultBranch: string | null;
     DefaultMergeStrategy: string | null;
+    Doctor?: RigDoctorConfig;
     FormulaVars?: {
         [key: string]: string;
     };

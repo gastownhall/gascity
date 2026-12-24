@@ -193,6 +193,9 @@ func isNonFatalLoadConfigWarning(warning string) bool {
 	if config.IsDisabledNamedSessionWarning(warning) {
 		return true
 	}
+	if config.IsDoctorSizeWarning(warning) {
+		return true
+	}
 	if config.IsSessionSetupTimeoutAdvisory(warning) {
 		return true
 	}

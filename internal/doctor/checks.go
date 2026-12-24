@@ -1992,12 +1992,6 @@ func isWorktreeValid(wtPath string) bool {
 
 // --- Managed Dolt ops checks (PR 3) ---
 
-// Thresholds for the managed Dolt data directory footprint (bytes).
-const (
-	doltNomsWarnBytes  = int64(2) * 1024 * 1024 * 1024  // 2 GB
-	doltNomsErrorBytes = int64(20) * 1024 * 1024 * 1024 // 20 GB
-)
-
 var doltVersionCommandTimeout = 10 * time.Second
 
 const doltDirMeasureTimeout = 60 * time.Second
@@ -2669,9 +2663,12 @@ func formatGB(bytes int64) string {
 	return fmt.Sprintf("%.2f GB", gb)
 }
 
-// DoltNomsSizeCheck warns when the managed Dolt database's on-disk footprint
-// is approaching or exceeds operator-set thresholds.
+// DoltNomsSizeCheck warns when a managed Dolt database, or the sum of them,
+// approaches or exceeds its [doctor] size limit on disk.
 type DoltNomsSizeCheck struct {
+	// limits holds the city's [doctor] settings; the zero value means the
+	// built-in limits.
+	limits          config.DoctorConfig
 	cityPath        string
 	skip            bool
 	measureDir      func(string) (int64, bool, error)
@@ -2687,7 +2684,12 @@ func NewDoltNomsSizeCheck(cityPath string, skip bool) *DoltNomsSizeCheck {
 
 // NewDoltNomsSizeCheckForConfig creates a Dolt size check using preloaded city config.
 func NewDoltNomsSizeCheckForConfig(cityPath string, skip bool, cfg *config.City, cfgErr error) *DoltNomsSizeCheck {
+	var limits config.DoctorConfig
+	if cfgErr == nil && cfg != nil {
+		limits = cfg.Doctor
+	}
 	return &DoltNomsSizeCheck{
+		limits:          limits,
 		cityPath:        cityPath,
 		skip:            skip,
 		measureDir:      duDirBytes,
@@ -2707,8 +2709,8 @@ func (c *DoltNomsSizeCheck) managedApplicable() bool {
 // Name returns the check identifier.
 func (c *DoltNomsSizeCheck) Name() string { return "dolt-noms-size" }
 
-// Run inspects the workspace's managed local Dolt databases and compares the
-// largest footprint to warning/error thresholds.
+// Run inspects the workspace's managed local Dolt databases and compares each
+// footprint, and their sum, to the configured limits.
 func (c *DoltNomsSizeCheck) Run(_ *CheckContext) *CheckResult {
 	r := &CheckResult{Name: c.Name()}
 	if c.skip || !c.managedApplicable() {
@@ -2733,12 +2735,7 @@ func (c *DoltNomsSizeCheck) Run(_ *CheckContext) *CheckResult {
 		return r
 	}
 
-	var (
-		worstTarget doltDataScanTarget
-		worstBytes  int64
-		totalBytes  int64
-		existsCount int
-	)
+	var databases []doltFootprint
 	measureDir := c.measureDir
 	if measureDir == nil {
 		measureDir = duDirBytes
@@ -2750,58 +2747,16 @@ func (c *DoltNomsSizeCheck) Run(_ *CheckContext) *CheckResult {
 			r.Message = fmt.Sprintf("scan dolt data dir: %v", err)
 			return r
 		}
-		if !exists {
-			continue
-		}
-		existsCount++
-		totalBytes += total
-		if total > worstBytes {
-			worstBytes = total
-			worstTarget = target
+		if exists {
+			databases = append(databases, doltFootprint{label: target.label(), bytes: total})
 		}
 	}
-	if existsCount == 0 {
+	if len(databases) == 0 {
 		r.Status = StatusOK
 		r.Message = "no dolt data yet"
 		return r
 	}
-
-	targetLabel := strings.TrimSpace(worstTarget.Database)
-	if targetLabel == "" {
-		targetLabel = "managed dolt data"
-	} else if worstTarget.Orphan {
-		targetLabel = "orphan database " + targetLabel
-	}
-	size := formatGB(worstBytes)
-	scopeNote := ""
-	if existsCount > 1 {
-		scopeNote = fmt.Sprintf(" (largest of %d databases)", existsCount)
-	}
-	switch {
-	case worstBytes >= doltNomsErrorBytes:
-		r.Status = StatusError
-		r.Message = fmt.Sprintf("dolt noms directory for %s is %s%s — excessive; recovery recommended", targetLabel, size, scopeNote)
-		r.FixHint = "see docs/troubleshooting/dolt-bloat-recovery.md"
-	case totalBytes >= doltNomsErrorBytes:
-		r.Status = StatusError
-		r.Message = fmt.Sprintf("aggregate dolt data footprint is %s across %d databases — excessive; recovery recommended", formatGB(totalBytes), existsCount)
-		r.FixHint = "see docs/troubleshooting/dolt-bloat-recovery.md"
-	case worstBytes >= doltNomsWarnBytes:
-		r.Status = StatusWarning
-		r.Message = fmt.Sprintf("dolt noms directory for %s is %s%s — approaching threshold", targetLabel, size, scopeNote)
-		r.FixHint = "see docs/troubleshooting/dolt-bloat-recovery.md"
-	case totalBytes >= doltNomsWarnBytes:
-		r.Status = StatusWarning
-		r.Message = fmt.Sprintf("aggregate dolt data footprint is %s across %d databases — approaching threshold", formatGB(totalBytes), existsCount)
-		r.FixHint = "see docs/troubleshooting/dolt-bloat-recovery.md"
-	default:
-		r.Status = StatusOK
-		if existsCount > 1 {
-			r.Message = fmt.Sprintf("aggregate dolt data footprint is %s across %d databases (largest %s: %s)", formatGB(totalBytes), existsCount, targetLabel, size)
-		} else {
-			r.Message = fmt.Sprintf("dolt data footprint for %s %s%s", targetLabel, size, scopeNote)
-		}
-	}
+	judgeDoltFootprints(r, databases, c.limits.DoltDatabaseLimits(), c.limits.DoltTotalLimits())
 	return r
 }
 

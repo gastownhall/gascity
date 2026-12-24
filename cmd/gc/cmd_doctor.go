@@ -662,12 +662,13 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	// Worktree checks deliberately run even when cfgErr != nil — they
 	// only need the city path, and a broken city.toml is exactly when
 	// silent disk-fill is most likely. The zero-value DoctorConfig
-	// produces sensible 10/50 GB defaults via its accessor methods.
+	// yields the 10/50 GB default limits.
 	var doctorCfg config.DoctorConfig
+	var doctorRigs []config.Rig
 	if cfg != nil {
-		doctorCfg = cfg.Doctor
+		doctorCfg, doctorRigs = cfg.Doctor, cfg.Rigs
 	}
-	register(doctor.NewWorktreeDiskSizeCheck(doctorCfg))
+	register(doctor.NewWorktreeDiskSizeCheck(doctorCfg, doctorRigs...))
 	register(doctor.NewNestedWorktreePruneCheck(doctorCfg))
 
 	// Custom types / hold-label conventions — city store (gated with preflight).

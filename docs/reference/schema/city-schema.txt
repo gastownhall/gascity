@@ -1620,13 +1620,32 @@
       "properties": {
         "worktree_rig_warn_size": {
           "type": "string",
-          "description": "WorktreeRigWarnSize is the per-rig warning threshold for a\nworktree population's total disk footprint. Reported by the\nworktree-disk-size check for .gc/worktrees/\u003crig\u003e/, and by the\nrig:\u003crig\u003e:worktrees check for the per-bead worktrees at\n\u003crig\u003e/worktrees/. Go-style human size string (\"10GB\", \"500MB\").\nEmpty or unparseable falls back to the default (10 GB).",
+          "description": "WorktreeRigWarnSize is the per-rig warning limit for a worktree\npopulation's disk footprint, applied by the worktree-disk-size check\nto .gc/worktrees/\u003crig\u003e/ and by the rig:\u003crig\u003e:worktrees check to\n\u003crig\u003e/worktrees/. A rig may override it in [rigs.doctor].\n\nEvery doctor size setting is a number with an optional unit B, KB,\nKiB, MB, MiB, GB or GiB (any case; KB means 1024 bytes); no unit\nmeans bytes, and fractions of a byte are truncated. An empty value\nuses the default. An invalid, zero or negative value is reported as a\nconfig warning and ignored. An error limit below its warning limit is\nreported and raised to the warning limit. Only the root city.toml\nsets [doctor]. Default 10GB.",
           "default": "10GB"
         },
         "worktree_rig_error_size": {
           "type": "string",
-          "description": "WorktreeRigErrorSize is the per-rig error threshold. When a rig\nworktree population exceeds this, the reporting check errors\nrather than warns. Empty or unparseable falls back to the default\n(50 GB).",
+          "description": "WorktreeRigErrorSize is the per-rig error limit for a worktree\npopulation. Same units and invalid-value handling as\nworktree_rig_warn_size. Default 50GB.",
           "default": "50GB"
+        },
+        "dolt_database_warn_size": {
+          "type": "string",
+          "description": "DoltDatabaseWarnSize is the dolt-noms-size warning limit for each\nmanaged Dolt database. Same units and invalid-value handling as\nworktree_rig_warn_size. Default 2GB.",
+          "default": "2GB"
+        },
+        "dolt_database_error_size": {
+          "type": "string",
+          "description": "DoltDatabaseErrorSize is the dolt-noms-size error limit for each\nmanaged Dolt database. Same units and invalid-value handling as\nworktree_rig_warn_size. Default 20GB.",
+          "default": "20GB"
+        },
+        "dolt_total_warn_size": {
+          "type": "string",
+          "description": "DoltTotalWarnSize is the dolt-noms-size warning limit for the sum of\nall managed Dolt databases. Same units and invalid-value handling as\nworktree_rig_warn_size. Default 2GB.",
+          "default": "2GB"
+        },
+        "dolt_total_error_size": {
+          "type": "string",
+          "description": "DoltTotalErrorSize is the dolt-noms-size error limit for the sum of\nall managed Dolt databases. Same units as worktree_rig_warn_size.\nThere is no total error limit unless this is set, and an invalid\nvalue is reported and leaves it unset."
         },
         "nested_worktree_prune": {
           "type": "boolean",
@@ -3050,6 +3069,10 @@
         "beads_proxied_idle_timeout": {
           "type": "string",
           "description": "BeadsProxiedIdleTimeout overrides [beads] proxied_idle_timeout for this\nrig's bd-owned proxied scope. Go duration; \"0\" means never. Ignored, with\na warning, for a rig that shares the city's proxy root: one proxy serves\nevery scope on that root and carries the city's value."
+        },
+        "doctor": {
+          "$ref": "#/$defs/RigDoctorConfig",
+          "description": "Doctor is the rig's [rigs.doctor] table, overriding the [doctor] size\nlimits for this rig."
         }
       },
       "additionalProperties": false,
@@ -3058,6 +3081,21 @@
         "name"
       ],
       "description": "Rig defines an external project registered in the city."
+    },
+    "RigDoctorConfig": {
+      "properties": {
+        "worktree_rig_warn_size": {
+          "type": "string",
+          "description": "WorktreeRigWarnSize overrides [doctor] worktree_rig_warn_size for this\nrig. Same units and invalid-value handling; an empty or invalid value\ninherits the city's limit."
+        },
+        "worktree_rig_error_size": {
+          "type": "string",
+          "description": "WorktreeRigErrorSize overrides [doctor] worktree_rig_error_size for\nthis rig. Same units and invalid-value handling; an empty or invalid\nvalue inherits the city's limit."
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "description": "RigDoctorConfig is a rig's [rigs.doctor] table: per-rig overrides of the [doctor] size limits."
     },
     "RigPatch": {
       "properties": {
@@ -3099,6 +3137,10 @@
         "beads_proxied_idle_timeout": {
           "type": "string",
           "description": "BeadsProxiedIdleTimeout overrides the rig's beads_proxied_idle_timeout."
+        },
+        "doctor": {
+          "$ref": "#/$defs/RigDoctorConfig",
+          "description": "Doctor overrides keys of the rig's [rigs.doctor] table. A key left\nunset keeps the rig's value."
         }
       },
       "additionalProperties": false,

@@ -1816,10 +1816,16 @@ export const zRigCreateSucceededPayload = z.object({
     rig: z.string()
 });
 
+export const zRigDoctorConfig = z.object({
+    WorktreeRigErrorSize: z.string().optional(),
+    WorktreeRigWarnSize: z.string().optional()
+});
+
 export const zRigPatch = z.object({
     BeadsProxiedIdleTimeout: z.string().nullable(),
     DefaultBranch: z.string().nullable(),
     DefaultMergeStrategy: z.string().nullable(),
+    Doctor: zRigDoctorConfig.optional(),
     FormulaVars: z.record(z.string(), z.string()).optional(),
     Name: z.string(),
     Path: z.string().nullable(),
