@@ -2420,6 +2420,41 @@ func TestControllerStateUpdateClosesReplacedRigStores(t *testing.T) {
 	waitForCloseStoreSpy(t, oldStore)
 }
 
+func TestReplacedBeadStoreCloseRequestsKeepPhysicalHandleOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		retiredKey uintptr
+		keptKey    uintptr
+		wantClosed int
+	}{
+		{name: "shared retired handle closes once", retiredKey: 1, wantClosed: 1},
+		{name: "kept handle stays open", retiredKey: 1, keptKey: 1},
+		{name: "distinct kept handle", retiredKey: 1, keptKey: 2, wantClosed: 1},
+		{name: "unkeyed handles stay distinct", wantClosed: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			closed := 0
+			closeHandle := func() error {
+				closed++
+				return nil
+			}
+			retired := map[string]beadStoreCloseRequest{
+				"frontend": newBeadStoreCloseRequest("frontend", closeHandle, nil, tc.retiredKey),
+				"backend":  newBeadStoreCloseRequest("backend", closeHandle, nil, tc.retiredKey),
+			}
+			kept := map[string]beadStoreCloseRequest{
+				"current": newBeadStoreCloseRequest("current", closeHandle, nil, tc.keptKey),
+			}
+			for _, request := range replacedBeadStoreCloseRequests(nil, retired, kept) {
+				request.run("previous")
+			}
+			if closed != tc.wantClosed {
+				t.Fatalf("CloseStore calls = %d, want %d", closed, tc.wantClosed)
+			}
+		})
+	}
+}
+
 func TestCloseBeadStoreHandleUnwrapsPolicyWrappedCachingStore(t *testing.T) {
 	backing := &closeStoreSpy{Store: beads.NewMemStore()}
 	cache := beads.NewCachingStore(backing, nil)
@@ -3844,11 +3879,7 @@ func TestControllerStateBeadEventWatcherReplaysEventsAfterCachePrime(t *testing.
 	})
 	cs.startBeadEventWatcher(ctx)
 
-	select {
-	case <-cs.pokeCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("bead event written after watcher start did not poke controller")
-	}
+	awaitClose(t, cs.pokeCh, "controller poke after post-start bead event")
 
 	counts, _, errs := defaultScaleCheckCounts([]defaultScaleCheckTarget{{
 		template: "claude",
@@ -3885,11 +3916,7 @@ func TestControllerStateBeadEventWatcherRetriesSetupErrors(t *testing.T) {
 	cs.pokeCh = make(chan struct{}, 1)
 	cs.startBeadEventWatcher(ctx)
 
-	select {
-	case <-ep.failed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("bead event watcher did not attempt initial watch")
-	}
+	awaitClose(t, ep.failed, "bead event watcher attempting initial watch")
 
 	created, err := backing.Create(beads.Bead{Title: "queued work", Type: "task"})
 	if err != nil {
@@ -3906,11 +3933,7 @@ func TestControllerStateBeadEventWatcherRetriesSetupErrors(t *testing.T) {
 		Payload: payload,
 	})
 
-	select {
-	case <-cs.pokeCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("bead event watcher did not recover after setup watch error")
-	}
+	awaitClose(t, cs.pokeCh, "bead event watcher recovering after setup watch error")
 }
 
 func TestControllerStateBeadEventWatcherConsumesExternalFileEvent(t *testing.T) {
@@ -3971,11 +3994,7 @@ func TestControllerStateBeadEventWatcherConsumesExternalFileEvent(t *testing.T) 
 		Payload: payload,
 	})
 
-	select {
-	case <-cs.pokeCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("external file bead event did not poke controller")
-	}
+	awaitClose(t, cs.pokeCh, "controller poke after external file bead event")
 
 	// This test's contract is that the watcher consumes the external file event
 	// and pokes the controller (asserted above). Demand-count behavior after an
@@ -4826,7 +4845,7 @@ func TestBeadEventStoresIgnoreReservedPrefixesWithoutARelocation(t *testing.T) {
 		beadStores:    map[string]beads.Store{},
 		storageRoutes: nil, // no [storage] section
 	}
-	if store, known := cs.beadEventConfiguredStoreLocked("gcg-1"); known {
+	if store, _, _, known := cs.beadEventConfiguredStoreLocked("gcg-1"); known {
 		t.Errorf("a city that relocates nothing claimed to own %q (store=%v); the reserved-prefix arm must be gated on an actual relocation", "gcg-1", store)
 	}
 }

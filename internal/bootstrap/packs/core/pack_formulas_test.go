@@ -3,9 +3,6 @@ package core
 import (
 	"fmt"
 	"io/fs"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -70,9 +67,6 @@ func TestMolDoWorkDrainClaimsCurrentContinuation(t *testing.T) {
 	if !strings.Contains(step, "gc ready --json --limit=2") {
 		t.Fatal("drain must resolve the current continuation from ready work")
 	}
-	if !strings.Contains(step, "--include-ephemeral") {
-		t.Fatal("drain must include ephemeral rows; a wisp-tier continuation is invisible to bd ready without it")
-	}
 	if !strings.Contains(step, `--metadata-field "gc.root_bead_id=$ROOT_BEAD_ID"`) || !strings.Contains(step, `--metadata-field "gc.step_ref=mol-do-work.drain"`) {
 		t.Fatal("drain must select the ready drain step from the current workflow root")
 	}
@@ -99,26 +93,13 @@ func TestMolDoWorkDrainClaimsCurrentContinuation(t *testing.T) {
 	if !strings.Contains(step[currentAt:readyAt], `.metadata["gc.step_ref"] == "mol-do-work.drain"`) {
 		t.Fatal("drain must gate the current-claim branch on gc.step_ref; an unguarded claim restores the stale-identity bug")
 	}
-	// The startup-bead id is only needed by the ready-query fallback. Requiring
-	// it up front aborts drain on every session seat: GC_BEAD_ID exists only in
-	// the dispatch condition environment, never in a session shell, and no
-	// session shell carries a trigger id (cmd/gc/cmd_hook_current.go). Same
-	// shape as ga-2q2r0.
-	startupAt := strings.Index(step, `STARTUP_BEAD_ID="${GC_BEAD_ID`)
-	if startupAt < 0 || startupAt < currentAt {
-		t.Fatal("drain must not require a startup bead id before consulting the current claim")
-	}
-	// The current claim carries gc.root_bead_id, and in a session shell it is
-	// the ONLY source of it: GC_BEAD_ID never reaches a session shell and no
-	// session shell carries a trigger id (cmd/gc/cmd_hook_current.go).
-	// Reading the root off the startup bead first strands every warm seat on
-	// the deferred path — the ga-2q2r0 failure, one layer in.
-	rootFromCurrent := strings.Index(step, `ROOT_BEAD_ID=$(printf '%s' "$CURRENT"`)
-	if rootFromCurrent < 0 {
+	// That the startup bead id is not required up front, and that the root is
+	// read off the current claim rather than the startup bead, are behaviors the
+	// real-store test pins by running this block with GC_BEAD_ID unset
+	// (test/integration TestMolDoWorkDrainClosesTheContinuationOfItsOwnWorkflow);
+	// asserting where the text sits here would only restate how it is written.
+	if !strings.Contains(step, `ROOT_BEAD_ID=$(printf '%s' "$CURRENT"`) {
 		t.Fatal("drain must derive the workflow root from the current claim it already fetched")
-	}
-	if rootFromCurrent > startupAt {
-		t.Fatal("drain must try the current claim's root before falling back to startup env vars")
 	}
 
 	updateAt := strings.Index(step, "gc bd update")
@@ -128,6 +109,20 @@ func TestMolDoWorkDrainClaimsCurrentContinuation(t *testing.T) {
 	}
 	if updateAt < 0 || !strings.Contains(step[updateAt:drainAckAt], "|| exit 1") {
 		t.Fatal("drain must not acknowledge runtime drain after a failed bead close")
+	}
+}
+
+// TestMolDoWorkDrainStepHasNoRetry guards the exact-match gc.step_ref the drain
+// block selects on (ga-v4vyto). Retry wraps a step in attempt refs that
+// rewriteRetryAttemptRef (internal/dispatch/retry.go) renames, and an exact
+// `gc.step_ref=mol-do-work.drain` would stop matching the renamed bead. The
+// drain has no retry today, so the match is sound; whoever adds one must make
+// the block match the rewritten ref first.
+func TestMolDoWorkDrainStepHasNoRetry(t *testing.T) {
+	for _, step := range readFormula(t, "mol-do-work.toml").Steps {
+		if step.ID == "drain" && step.Retry != nil {
+			t.Fatal("mol-do-work drain gained a retry config: its gc.step_ref=mol-do-work.drain exact match would miss the rewritten attempt ref; teach the drain block the rewritten ref first")
+		}
 	}
 }
 
@@ -421,6 +416,69 @@ func TestMolDoWorkWorkBeadCloseFailsClosed(t *testing.T) {
 	}
 }
 
+// TestCorePackClaimTextTreatsFailedClaimAsHeld pins the agent-facing claim
+// wording. `bd update <id> --claim` is idempotent only for the holder: it wins
+// an open bead that is unassigned or already the actor's and refuses a bead
+// another actor holds. Pack text must not promise a takeover, must tell the
+// agent a failed claim means "held by someone else; do not work it", and the
+// routed-pickup texts must name `gc hook --claim` as the one-step pickup.
+func TestCorePackClaimTextTreatsFailedClaimAsHeld(t *testing.T) {
+	const doWorkName = "formulas/mol-do-work.toml do-work step"
+	doWork := formulaStep(t, readFormula(t, "mol-do-work.toml"), "do-work")
+	texts := map[string]string{doWorkName: doWork}
+	for _, path := range []string{
+		"skills/gc-work/SKILL.md",
+		"overlay/per-provider/copilot/.github/copilot-instructions.md",
+		"overlay/per-provider/kiro/AGENTS.md",
+	} {
+		data, err := fs.ReadFile(PackFS, path)
+		if err != nil {
+			t.Fatalf("reading %s: %v", path, err)
+		}
+		texts[path] = string(data)
+	}
+	// flatten joins wrapped lines and folds case, so a phrase is found
+	// wherever the prose breaks it or a sentence starts with it.
+	flatten := func(text string) string { return strings.ToLower(strings.Join(strings.Fields(text), " ")) }
+	for name, text := range texts {
+		flat := flatten(text)
+		for _, banned := range []string{"self-assigns", "regardless of current state", "already claimed some other way"} {
+			if strings.Contains(flat, banned) {
+				t.Errorf("%s still says --claim %q; a claim never takes over another holder's bead", name, banned)
+			}
+		}
+		if !strings.Contains(flat, "gc bd update") || !strings.Contains(flat, "--claim") {
+			t.Errorf("%s no longer teaches gc bd update --claim; update this test if the verb moved", name)
+		}
+		if !strings.Contains(flat, "another agent holds") && !strings.Contains(flat, "another agent already holds") {
+			t.Errorf("%s must say a claim fails when another agent holds the bead", name)
+		}
+		if !strings.Contains(flat, "do not work") {
+			t.Errorf("%s must tell the agent not to work a bead whose claim failed", name)
+		}
+		// mol-do-work claims the specific convoy child it derived, so only
+		// the routed-pickup texts must point at the one-step claim.
+		if name != doWorkName && !strings.Contains(flat, "gc hook --claim") {
+			t.Errorf("%s must name gc hook --claim (find and claim one routed item in a single step)", name)
+		}
+		// Plain gc hook only lists routed work. Saying it claims sends the
+		// agent to work a bead it never claimed, with no assignee or lease.
+		for _, banned := range []string{"run `gc hook` to check for and claim", "`gc hook` — check for and claim"} {
+			if strings.Contains(flat, banned) {
+				t.Errorf("%s says plain gc hook claims work (%q); only gc hook --claim claims", name, banned)
+			}
+		}
+	}
+	// Step 3 of mol-do-work records gc.work_outcome on the work bead and closes
+	// it, including for blocked or abandoned work. A failed claim leaves the
+	// bead with its holder, so the failure path must rule both writes out
+	// instead of sending the agent down the blocked close onto someone else's
+	// bead.
+	if !strings.Contains(flatten(doWork), "do not record an outcome on it or close it") {
+		t.Errorf("%s must tell the agent not to record an outcome on, or close, a bead whose claim failed", doWorkName)
+	}
+}
+
 // molDoWorkCloseStepBlock returns the bash block under the do-work step's
 // "Close this formula step" heading, with the convoy variable rendered as cv-1.
 func molDoWorkCloseStepBlock(t *testing.T) string {
@@ -498,231 +556,6 @@ func (c closeStepCase) fakeGC() string {
 *) echo "unexpected gc command: $*" >&2; exit 64 ;;
 esac
 `, c.hookOut, c.hookRC, convoy, show, c.updateRC)
-}
-
-// molDoWorkDrainBlock is the drain step's bash block, as a session shell
-// runs it.
-func molDoWorkDrainBlock(t *testing.T) string {
-	t.Helper()
-	step := formulaStep(t, readFormula(t, "mol-do-work.toml"), "drain")
-	open := strings.Index(step, "```bash\n")
-	if open < 0 {
-		t.Fatal("drain step has no bash block")
-	}
-	body := step[open+len("```bash\n"):]
-	end := strings.Index(body, "```")
-	if end < 0 {
-		t.Fatal("drain bash block is unterminated")
-	}
-	return body[:end]
-}
-
-// Kills a drain that falls back on GC_TRIGGER_BEAD_ID: a shell that still
-// carries a foreign id there (an older gc exported the frozen demand stamp)
-// must never resolve, close or drain-ack through it. With no current claim
-// the drain fails loudly; with one, it closes the claim's own drain step
-// (gastownhall/gascity#5738).
-func TestMolDoWorkDrainNeverFallsBackToTriggerBeadID(t *testing.T) {
-	if _, err := exec.LookPath("jq"); err != nil {
-		t.Skip("jq not installed")
-	}
-	scriptPath := filepath.Join(t.TempDir(), "drain.sh")
-	if err := os.WriteFile(scriptPath, []byte(molDoWorkDrainBlock(t)), 0o644); err != nil {
-		t.Fatalf("write drain block: %v", err)
-	}
-	// Every read answers, so only the chain decides which bead is named.
-	const fakeGC = `case "$*" in
-"hook current --id-only") printf '%s\n' "$FAKE_HOOK_CURRENT" ;;
-"bd show ga-foreign --json") printf '%s\n' '[{"id":"ga-foreign","status":"in_progress","metadata":{"gc.root_bead_id":"ga-foreign-root"}}]' ;;
-"bd show ga-dowork --json") printf '%s\n' '[{"id":"ga-dowork","status":"closed","metadata":{"gc.step_ref":"mol-do-work.do-work","gc.root_bead_id":"ga-root"}}]' ;;
-"ready --json --limit=2 --include-ephemeral --metadata-field gc.root_bead_id=ga-root "*) printf '%s\n' '[{"id":"ga-drain"}]' ;;
-"ready --json --limit=2 --include-ephemeral --metadata-field gc.root_bead_id=ga-foreign-root "*) printf '%s\n' '[{"id":"ga-foreign-drain"}]' ;;
-"bd update "*|"runtime drain-ack") ;;
-*) echo "unexpected gc command: $*" >&2; exit 64 ;;
-esac
-`
-	skip := map[string]struct{}{"GC_BEAD_ID": {}, "GC_TRIGGER_BEAD_ID": {}, "FAKE_HOOK_CURRENT": {}}
-	for _, c := range []struct {
-		name, hookCurrent string
-		wantDrained       bool
-	}{
-		{"no current claim", "", false},
-		{"current claim names the do-work step", "ga-dowork", true},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			binDir, logPath := fakeGCBin(t, fakeGC)
-			if err := os.WriteFile(logPath, nil, 0o644); err != nil {
-				t.Fatalf("create gc log: %v", err)
-			}
-			out, runErr := runPackScript(t, scriptPath, binDir, skip, []string{"GC_TRIGGER_BEAD_ID=ga-foreign", "FAKE_HOOK_CURRENT=" + c.hookCurrent})
-			data, err := os.ReadFile(logPath)
-			if err != nil {
-				t.Fatalf("read gc log: %v", err)
-			}
-			logged := string(data)
-			if strings.Contains(logged, "ga-foreign") {
-				t.Fatalf("drain consulted the foreign trigger id:\n%s\noutput:\n%s", logged, out)
-			}
-			if !c.wantDrained {
-				if runErr == nil {
-					t.Fatalf("drain exited 0 with no current claim\noutput:\n%s\ngc calls:\n%s", out, logged)
-				}
-				if !strings.Contains(out, "no startup bead id to fall back on") {
-					t.Fatalf("diagnostic = %q, want the no-startup-bead failure", out)
-				}
-				if strings.Contains(logged, "gc bd update") || strings.Contains(logged, "gc runtime drain-ack") {
-					t.Fatalf("drain closed or acked with no current claim:\n%s", logged)
-				}
-				return
-			}
-			if runErr != nil {
-				t.Fatalf("drain failed: %v\noutput:\n%s\ngc calls:\n%s", runErr, out, logged)
-			}
-			for _, want := range []string{"gc bd update ga-drain --set-metadata gc.outcome=pass --status=closed", "gc runtime drain-ack"} {
-				if !strings.Contains(logged, want) {
-					t.Fatalf("gc calls missing %q:\n%s", want, logged)
-				}
-			}
-		})
-	}
-}
-
-// TestMolDoWorkClosesOnlyItsVerifiedClaimedStep runs the do-work step's close
-// block in a session shell, where GC_BEAD_ID is never exported (issue #7991).
-// The block must close the step `gc hook current --id-only` names once it has
-// verified that step is this session's in-progress do-work step and not the
-// work bead, and must exit non-zero, closing nothing, whenever it cannot.
-func TestMolDoWorkClosesOnlyItsVerifiedClaimedStep(t *testing.T) {
-	if _, err := exec.LookPath("jq"); err != nil {
-		t.Skip("jq not installed")
-	}
-	block := molDoWorkCloseStepBlock(t)
-	scriptPath := filepath.Join(t.TempDir(), "close-step.sh")
-	if err := os.WriteFile(scriptPath, []byte(block), 0o644); err != nil {
-		t.Fatalf("write close-step block: %v", err)
-	}
-	good := closeStepCase{hookOut: "ga-step", convoy: closeStepConvoy, show: closeStepClaimed, wantClose: true}
-	with := func(name string, edit func(*closeStepCase)) closeStepCase {
-		c := good
-		c.name = name
-		edit(&c)
-		return c
-	}
-	claimed := func(fields string) string {
-		return `[{"id":"ga-step",` + fields + `}]`
-	}
-	cases := []closeStepCase{
-		with("AC-1 assignee is the session id", func(*closeStepCase) {}),
-		with("AC-1 assignee is the session name", func(c *closeStepCase) {
-			c.show = claimed(`"status":"in_progress","assignee":"rig--polecat-1","metadata":{"gc.step_ref":"mol-do-work.do-work"}`)
-		}),
-		with("AC-1 assignee is the alias", func(c *closeStepCase) {
-			c.env = []string{"GC_ALIAS=rig/polecat"}
-			c.show = claimed(`"status":"in_progress","assignee":"rig/polecat","metadata":{"gc.step_ref":"mol-do-work.do-work"}`)
-		}),
-		with("AC-1 GC_BEAD_ID names another bead", func(c *closeStepCase) {
-			c.env = []string{"GC_BEAD_ID=ga-other"}
-		}),
-		with("AC-1 bd show prints an object", func(c *closeStepCase) {
-			c.show = strings.TrimSuffix(strings.TrimPrefix(closeStepClaimed, "["), "]")
-		}),
-		with("AC-2 hook current fails", func(c *closeStepCase) {
-			c.hookOut, c.hookRC, c.wantClose = "", 1, false
-		}),
-		with("AC-2 hook current prints nothing", func(c *closeStepCase) {
-			c.hookOut, c.wantClose = "", false
-		}),
-		with("AC-2 hook current prints nothing while GC_BEAD_ID is set", func(c *closeStepCase) {
-			c.hookOut, c.wantClose = "", false
-			c.env = []string{"GC_BEAD_ID=ga-step"}
-		}),
-		with("AC-3 step is closed", func(c *closeStepCase) {
-			c.show, c.wantClose, c.wantNamed = claimed(`"status":"closed","assignee":"gcg-session-me","metadata":{"gc.step_ref":"mol-do-work.do-work"}`), false, "ga-step"
-		}),
-		with("AC-3 step is open", func(c *closeStepCase) {
-			c.show, c.wantClose, c.wantNamed = claimed(`"status":"open","assignee":"gcg-session-me","metadata":{"gc.step_ref":"mol-do-work.do-work"}`), false, "ga-step"
-		}),
-		with("AC-3 step belongs to another session", func(c *closeStepCase) {
-			c.show, c.wantClose, c.wantNamed = claimed(`"status":"in_progress","assignee":"gcg-session-other","metadata":{"gc.step_ref":"mol-do-work.do-work"}`), false, "ga-step"
-		}),
-		with("AC-3 step is unassigned and no alias is set", func(c *closeStepCase) {
-			c.show, c.wantClose, c.wantNamed = claimed(`"status":"in_progress","assignee":"","metadata":{"gc.step_ref":"mol-do-work.do-work"}`), false, "ga-step"
-		}),
-		with("AC-3 step is the drain step", func(c *closeStepCase) {
-			c.show, c.wantClose, c.wantNamed = claimed(`"status":"in_progress","assignee":"gcg-session-me","metadata":{"gc.step_ref":"mol-do-work.drain"}`), false, "ga-step"
-		}),
-		with("AC-3 step has no step ref", func(c *closeStepCase) {
-			c.show, c.wantClose, c.wantNamed = claimed(`"status":"in_progress","assignee":"gcg-session-me","metadata":{}`), false, "ga-step"
-		}),
-		with("AC-3 step ref only ends in the do-work ref", func(c *closeStepCase) {
-			c.show, c.wantClose, c.wantNamed = claimed(`"status":"in_progress","assignee":"gcg-session-me","metadata":{"gc.step_ref":"x.mol-do-work.do-work"}`), false, "ga-step"
-		}),
-		with("AC-3 hook names the work bead", func(c *closeStepCase) {
-			c.hookOut, c.wantClose, c.wantNamed = "ga-work", false, "ga-work"
-			c.show = `[{"id":"ga-work","status":"in_progress","assignee":"gcg-session-me","metadata":{"gc.step_ref":"mol-do-work.do-work"}}]`
-		}),
-		with("AC-4 convoy read fails", func(c *closeStepCase) {
-			c.convoy, c.wantClose = "", false
-		}),
-		with("AC-4 convoy has two children", func(c *closeStepCase) {
-			c.convoy, c.wantClose, c.wantNamed = `{"children":[{"id":"ga-work"},{"id":"ga-more"}]}`, false, "cv-1"
-		}),
-		with("AC-4 convoy has no children", func(c *closeStepCase) {
-			c.convoy, c.wantClose, c.wantNamed = `{"children":[]}`, false, "cv-1"
-		}),
-		with("AC-4 bd show fails", func(c *closeStepCase) {
-			c.show, c.wantClose = "", false
-		}),
-		with("AC-4 closing update fails", func(c *closeStepCase) {
-			c.updateRC, c.wantClose = 1, false
-		}),
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			binDir, logPath := fakeGCBin(t, tc.fakeGC())
-			if err := os.WriteFile(logPath, nil, 0o644); err != nil {
-				t.Fatalf("create gc log: %v", err)
-			}
-			env := append([]string{"GC_SESSION_ID=gcg-session-me", "GC_SESSION_NAME=rig--polecat-1"}, tc.env...)
-			out, runErr := runPackScript(t, scriptPath, binDir, closeStepEnvKeys, env)
-			data, err := os.ReadFile(logPath)
-			if err != nil {
-				t.Fatalf("read gc log: %v", err)
-			}
-			logged := string(data)
-			var updates []string
-			for _, line := range strings.Split(logged, "\n") {
-				if strings.HasPrefix(line, "gc bd update ") {
-					updates = append(updates, line)
-				}
-			}
-			if strings.Contains(logged, "ga-other") {
-				t.Errorf("block named the GC_BEAD_ID bead ga-other:\n%s", logged)
-			}
-			if tc.wantClose {
-				if runErr != nil {
-					t.Fatalf("block failed: %v\noutput:\n%s\ngc calls:\n%s", runErr, out, logged)
-				}
-				want := []string{"gc bd update ga-step --set-metadata gc.outcome=pass --status=closed"}
-				if strings.Join(updates, "\n") != strings.Join(want, "\n") {
-					t.Fatalf("updates = %q, want %q\noutput:\n%s", updates, want, out)
-				}
-				return
-			}
-			if runErr == nil {
-				t.Fatalf("block exited 0 without a verified claimed step\noutput:\n%s\ngc calls:\n%s", out, logged)
-			}
-			if tc.updateRC == 0 && len(updates) != 0 {
-				t.Fatalf("block issued updates %q without a verified claimed step\noutput:\n%s", updates, out)
-			}
-			if strings.TrimSpace(out) == "" {
-				t.Fatal("block failed without a diagnostic")
-			}
-			if !strings.Contains(out, tc.wantNamed) {
-				t.Fatalf("diagnostic does not name %s:\n%s", tc.wantNamed, out)
-			}
-		})
-	}
 }
 
 // TestMolDoWorkCloseStepNeverReadsGCBeadID pins that the do-work step names

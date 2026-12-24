@@ -1,3 +1,5 @@
+//go:build unix
+
 package dolt_test
 
 import (
@@ -120,6 +122,9 @@ type compactScriptFixture struct {
 	// owns), so pre-#5958 flatten scenarios keep their full-flatten shape;
 	// watermark tests truncate or rewrite it.
 	tagStateFile string
+	// liveFaultDir holds the fake dolt's live-database fault controls; see
+	// writeCompactFakeDolt and compact_live_database_test.go.
+	liveFaultDir string
 	port         int
 }
 
@@ -204,6 +209,10 @@ func newCompactScriptFixture(t *testing.T) compactScriptFixture {
 	if err := os.WriteFile(tagStateFile, []byte("rootcommit\n"), 0o644); err != nil {
 		t.Fatalf("write fake dolt tag state: %v", err)
 	}
+	liveFaultDir := filepath.Join(binDir, "live-faults")
+	if err := os.MkdirAll(liveFaultDir, 0o755); err != nil {
+		t.Fatalf("mkdir fake dolt live fault dir: %v", err)
+	}
 	return compactScriptFixture{
 		root:          root,
 		cityPath:      cityPath,
@@ -215,6 +224,7 @@ func newCompactScriptFixture(t *testing.T) compactScriptFixture {
 		stateFile:     stateFile,
 		hashStateFile: hashStateFile,
 		tagStateFile:  tagStateFile,
+		liveFaultDir:  liveFaultDir,
 		port:          port,
 	}
 }
@@ -241,6 +251,8 @@ func (f compactScriptFixture) runWithArgs(t *testing.T, mode string, args []stri
 		"GC_DOLT_COMPACT_THRESHOLD_COMMITS",
 		"GC_DOLT_COMPACT_CALL_TIMEOUT_SECS",
 		"GC_DOLT_COMPACT_PUSH_TIMEOUT_SECS",
+		"GC_DOLT_COMPACT_LIVE_PROBE_ATTEMPTS",
+		"GC_DOLT_COMPACT_LIVE_PROBE_DELAY_SECS",
 		"GC_DOLT_COMPACT_DRY_RUN",
 		"GC_DOLT_COMPACT_ONLY_DBS",
 		"GC_DOLT_COMPACT_REMOTE",
@@ -256,7 +268,10 @@ func (f compactScriptFixture) runWithArgs(t *testing.T, mode string, args []stri
 		"GC_FAKE_DOLT_STATE_FILE",
 		"GC_FAKE_DOLT_HASH_STATE_FILE",
 		"GC_FAKE_DOLT_TAG_STATE_FILE",
+		"GC_FAKE_DOLT_LIVE_FAULT_DIR",
 		"GC_FAKE_PENDING_GC_MARKER",
+		"GC_FAKE_DOLT_LIVE_SESSIONS",
+		"GC_FAKE_DOLT_PROBE_FAIL",
 		"GC_PACK_STATE_DIR",
 		"GC_CITY_RUNTIME_DIR",
 		"GC_DOLT_COMPACT_MIN_FREE_BYTES",
@@ -273,11 +288,14 @@ func (f compactScriptFixture) runWithArgs(t *testing.T, mode string, args []stri
 		"GC_DOLT_MANAGED_LOCAL=1",
 		fmt.Sprintf("GC_DOLT_COMPACT_CALL_TIMEOUT_SECS=%d", compactScriptCallTimeoutSecs),
 		fmt.Sprintf("GC_DOLT_COMPACT_PUSH_TIMEOUT_SECS=%d", compactScriptPushTimeoutSecs),
+		// The fake dolt answers instantly, so live-probe retries need no delay.
+		"GC_DOLT_COMPACT_LIVE_PROBE_DELAY_SECS=0",
 		"GC_FAKE_DOLT_COMPACT_MODE="+mode,
 		"GC_FAKE_DOLT_COUNT_FILE="+filepath.Join(f.binDir, "row-count-calls"),
 		"GC_FAKE_DOLT_STATE_FILE="+f.stateFile,
 		"GC_FAKE_DOLT_HASH_STATE_FILE="+f.hashStateFile,
 		"GC_FAKE_DOLT_TAG_STATE_FILE="+f.tagStateFile,
+		"GC_FAKE_DOLT_LIVE_FAULT_DIR="+f.liveFaultDir,
 	)
 	cmd.Env = append(cmd.Env, extraEnv...)
 	out, err := cmd.CombinedOutput()
@@ -352,6 +370,32 @@ func assertCompactMarkerHasEvidence(t *testing.T, markerPath string, want ...str
 		}
 	}
 }
+
+func compactLogQueryIndex(log, substr string) int {
+	for i, line := range strings.Split(log, "\n") {
+		if strings.Contains(line, substr) {
+			return i
+		}
+	}
+	return -1
+}
+
+func assertCompactQueryBefore(t *testing.T, log, earlier, later string) {
+	t.Helper()
+	ei := compactLogQueryIndex(log, earlier)
+	li := compactLogQueryIndex(log, later)
+	if ei < 0 {
+		t.Fatalf("dolt log missing %q:\n%s", earlier, log)
+	}
+	if li < 0 {
+		t.Fatalf("dolt log missing %q:\n%s", later, log)
+	}
+	if ei > li {
+		t.Fatalf("want %q before %q (indices %d > %d)\n%s", earlier, later, ei, li, log)
+	}
+}
+
+const compactPreflightEvidenceRefBeads = "__gc_compact_preflight_beads"
 
 func rewriteLegacyPendingPushMarker(t *testing.T, markerPath, createdAt string) {
 	t.Helper()
@@ -505,6 +549,7 @@ func compactGCLogLinesWithPrefix(log, prefix string) []string {
 	return matches
 }
 
+//nolint:unparam // marker type stays a parameter so the alert shape is explicit at each call site
 func assertCompactBeadsQuarantineAlert(t *testing.T, fixture compactScriptFixture, recipient, markerPath, markerType, reason string) {
 	t.Helper()
 	log := readCompactGCLog(t, fixture)
@@ -536,6 +581,14 @@ func writeCompactFakeDolt(t *testing.T, binDir string) string {
 set -euo pipefail
 log=%s
 mode="${GC_FAKE_DOLT_COMPACT_MODE:-success}"
+# The mixed writer-race diff-fails variant behaves exactly like the mixed
+# writer-race mode except that the same-count table's DOLT_DIFF proof reports
+# a non-added row.
+mixed_notes_diff_nonadditive=0
+if [ "$mode" = "writer_race_with_mixed_same_count_hash_drift_diff_fails" ]; then
+  mode="writer_race_with_mixed_same_count_hash_drift"
+  mixed_notes_diff_nonadditive=1
+fi
 count_file="${GC_FAKE_DOLT_COUNT_FILE:-}"
 state_file="${GC_FAKE_DOLT_STATE_FILE:-}"
 hash_state_file="${GC_FAKE_DOLT_HASH_STATE_FILE:-}"
@@ -559,6 +612,40 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 printf 'db=%%s query=%%s\n' "$db" "$query" >> "$log"
+# Live-database faults. A file <live_fault_dir>/after-<gc|flatten>-<db> holding
+# vanish, unserved, or transient:<n> fires once, after the next DOLT_GC or
+# flatten DOLT_RESET on <db> finishes, whatever its exit status: vanish removes
+# the database's data-dir entry, unserved makes every later live probe fail,
+# and transient:<n> fails the next n live probes. A file
+# <live_fault_dir>/unserved-<db> holding always or a count drives the live
+# probe directly, and <live_fault_dir>/response-<db> replaces its answer.
+live_fault_dir="${GC_FAKE_DOLT_LIVE_FAULT_DIR:-}"
+fire_live_fault() {
+  [ -n "$live_fault_dir" ] || return 0
+  fault_file="$live_fault_dir/after-$1-$db"
+  [ -f "$fault_file" ] || return 0
+  fault="$(sed -n '1p' "$fault_file")"
+  rm -f "$fault_file"
+  case "$fault" in
+    vanish)
+      rm -rf -- "${GC_DOLT_DATA_DIR:-}/$db"
+      ;;
+    unserved)
+      printf 'always\n' > "$live_fault_dir/unserved-$db"
+      ;;
+    transient:*)
+      printf '%%s\n' "${fault#transient:}" > "$live_fault_dir/unserved-$db"
+      ;;
+  esac
+}
+case "$query" in
+  *"CALL DOLT_GC("*)
+    trap 'fire_live_fault gc' EXIT
+    ;;
+  *"CALL DOLT_RESET('--soft'"*)
+    trap 'fire_live_fault flatten' EXIT
+    ;;
+esac
 print_cell() {
   printf '+-------+\n'
   printf '| value |\n'
@@ -634,7 +721,82 @@ set_hash() {
   [ -n "$hash_state_file" ] || return 0
   printf '%%s\n' "$1" > "$hash_state_file"
 }
+# state_head reads the head state without the call-counting side effects some
+# modes attach to current_head, for the tip probes added around the push.
+state_head() {
+  if [ -n "$state_file" ] && [ -f "$state_file" ]; then
+    sed -n '1p' "$state_file"
+  else
+    printf 'headcommit\n'
+  fi
+}
+# The fake mirrors dolt's remote-tracking refs: a DOLT_PUSH that lands records
+# the pushed tip per remote/branch and the dolt_remote_branches probes answer
+# with it from then on. remote_push_tip_unmoved models the production incident
+# shape — DOLT_PUSH exits 0 but the tracking ref never advances.
+pushed_tip_file() {
+  printf '%%s.pushed.%%s.%%s\n' "$state_file" "$1" "$2"
+}
+record_push() {
+  [ -n "$state_file" ] || return 0
+  [ "$mode" = "remote_push_tip_unmoved" ] && return 0
+  state_head > "$(pushed_tip_file "$1" "$2")"
+}
+answer_pushed_tip() {
+  [ -n "$state_file" ] && [ -f "$(pushed_tip_file "$1" "$2")" ] || return 1
+  print_cell "$(sed -n '1p' "$(pushed_tip_file "$1" "$2")")"
+}
 case "$query" in
+  *"SELECT CONCAT(DATABASE(), ':', HASHOF('HEAD'))"*)
+    # Live-database probe. Reads the HEAD state directly so it never advances
+    # the HEAD-probe counters the other modes key on.
+    unserved_file="$live_fault_dir/unserved-$db"
+    if [ -n "$live_fault_dir" ] && [ -f "$unserved_file" ]; then
+      unserved="$(sed -n '1p' "$unserved_file")"
+      case "$unserved" in
+        always)
+          printf 'database not found: %%s\n' "$db" >&2
+          exit 1
+          ;;
+        ''|0)
+          rm -f "$unserved_file"
+          ;;
+        *)
+          printf '%%s\n' "$((unserved - 1))" > "$unserved_file"
+          printf 'cannot resolve default branch head for database %%s\n' "$db" >&2
+          exit 1
+          ;;
+      esac
+    fi
+    if [ -n "$live_fault_dir" ] && [ -f "$live_fault_dir/response-$db" ]; then
+      print_cell "$(sed -n '1p' "$live_fault_dir/response-$db")"
+      exit 0
+    fi
+    live_head=headcommit
+    if [ -n "$state_file" ] && [ -f "$state_file" ]; then
+      live_head="$(sed -n '1p' "$state_file")"
+    fi
+    print_cell "$db:$live_head"
+    exit 0
+    ;;
+  *"information_schema.processlist"*)
+    # Live-session quiescence probe issued before every CALL DOLT_GC. The
+    # GC_FAKE_DOLT_LIVE_SESSIONS value is a space-separated db=count list (empty
+    # by default: the server is quiescent); GC_FAKE_DOLT_PROBE_FAIL makes the
+    # probe itself fail.
+    if [ -n "${GC_FAKE_DOLT_PROBE_FAIL:-}" ]; then
+      printf 'processlist unavailable\n' >&2
+      exit 59
+    fi
+    live_count=0
+    for entry in ${GC_FAKE_DOLT_LIVE_SESSIONS:-}; do
+      case "$query" in
+        *"db = '${entry%%=*}'"*) live_count="${entry#*=}" ;;
+      esac
+    done
+    print_cell "$live_count"
+    exit 0
+    ;;
   *"FROM dolt_log ORDER BY date DESC LIMIT 1"*)
     # Legacy date-ordered "HEAD" probe. A future-dated (clock-skewed) commit
     # sorts first, so this is NOT the branch HEAD; compact must resolve HEAD
@@ -731,7 +893,11 @@ case "$query" in
     ;;
   *"SELECT COUNT(*) FROM dolt_remotes WHERE name = 'origin'"*)
     case "$mode" in
-      remote_success|remote_active_branch|remote_invalid_active_branch|remote_ahead|remote_ahead_reconciled|remote_fetch_failure|remote_fetch_failure_once|remote_push_failure|remote_advances_before_push|remote_gc_failure_once|remote_empty_head_push_failure|remote_ancestry_probe_failure|remote_writer_race_before_flatten|pending_gc_marker_disappears_remote|multiple_remotes_with_origin|backup_remote_reconcile|backup_remote_push_failure|backup_remote_filters_non_file_and_authoritative)
+      remote_exists_probe_failure|multiple_remotes_probe_failure)
+        printf 'remote existence probe unavailable\n' >&2
+        exit 60
+        ;;
+      below_threshold|remote_success|remote_active_branch|remote_invalid_active_branch|remote_ahead|remote_ahead_reconciled|remote_fetch_failure|remote_fetch_failure_once|remote_push_failure|remote_push_tip_unmoved|remote_advances_before_push|remote_gc_failure_once|remote_empty_head_push_failure|remote_ancestry_probe_failure|remote_writer_race_before_flatten|pending_gc_marker_disappears_remote|multiple_remotes_with_origin|backup_remote_reconcile|backup_remote_push_failure|backup_remote_filters_non_file_and_authoritative)
         print_cell 1
         ;;
       *)
@@ -763,10 +929,10 @@ case "$query" in
       remote_count_invalid)
         print_cell many
         ;;
-      remote_success|remote_active_branch|remote_invalid_active_branch|remote_ahead|remote_ahead_reconciled|remote_fetch_failure|remote_fetch_failure_once|remote_push_failure|remote_advances_before_push|remote_gc_failure_once|remote_empty_head_push_failure|remote_ancestry_probe_failure|remote_writer_race_before_flatten|pending_gc_marker_disappears_remote)
+      remote_success|remote_active_branch|remote_invalid_active_branch|remote_ahead|remote_ahead_reconciled|remote_fetch_failure|remote_fetch_failure_once|remote_push_failure|remote_push_tip_unmoved|remote_advances_before_push|remote_gc_failure_once|remote_empty_head_push_failure|remote_ancestry_probe_failure|remote_writer_race_before_flatten|pending_gc_marker_disappears_remote)
         print_cell 1
         ;;
-      multiple_remotes_with_origin|multiple_remotes_no_origin)
+      multiple_remotes_with_origin|multiple_remotes_no_origin|multiple_remotes_probe_failure)
         print_cell 2
         ;;
       explicit_backup_remote)
@@ -786,11 +952,11 @@ case "$query" in
     ;;
   *"SELECT name FROM dolt_remotes ORDER BY name LIMIT 1"*)
     case "$mode" in
-      multiple_remotes_no_origin|backup_remote_reconcile|backup_remote_push_failure|backup_remote_filters_non_file_and_authoritative)
+      multiple_remotes_no_origin|multiple_remotes_probe_failure|backup_remote_reconcile|backup_remote_push_failure|backup_remote_filters_non_file_and_authoritative)
         # Real Dolt always names the first remote when any exist.
         print_cell backup
         ;;
-      remote_success|remote_active_branch|remote_invalid_active_branch|remote_ahead|remote_ahead_reconciled|remote_fetch_failure|remote_fetch_failure_once|remote_push_failure|remote_advances_before_push|remote_gc_failure_once|remote_empty_head_push_failure|remote_ancestry_probe_failure|remote_writer_race_before_flatten|pending_gc_marker_disappears_remote|multiple_remotes_with_origin)
+      remote_success|remote_active_branch|remote_invalid_active_branch|remote_ahead|remote_ahead_reconciled|remote_fetch_failure|remote_fetch_failure_once|remote_push_failure|remote_push_tip_unmoved|remote_advances_before_push|remote_gc_failure_once|remote_empty_head_push_failure|remote_ancestry_probe_failure|remote_writer_race_before_flatten|pending_gc_marker_disappears_remote|multiple_remotes_with_origin)
         print_cell origin
         ;;
       explicit_backup_remote)
@@ -850,6 +1016,9 @@ case "$query" in
     exit 0
     ;;
   *"SELECT hash FROM dolt_remote_branches WHERE name = 'remotes/origin/main'"*)
+    if answer_pushed_tip origin main; then
+      exit 0
+    fi
     if [ "$mode" = "remote_advances_before_push" ] || [ "$mode" = "remote_writer_race_before_flatten" ]; then
       calls_file="$state_file.remote-head-calls"
       calls=0
@@ -875,15 +1044,28 @@ case "$query" in
     exit 0
     ;;
   *"SELECT hash FROM dolt_remote_branches WHERE name = 'remotes/origin/gascity-3'"*)
+    if answer_pushed_tip origin gascity-3; then
+      exit 0
+    fi
     print_cell headcommit
     exit 0
     ;;
   *"SELECT hash FROM dolt_remote_branches WHERE name = 'remotes/origin/trunk'"*)
+    if answer_pushed_tip origin trunk; then
+      exit 0
+    fi
     print_cell headcommit
     exit 0
     ;;
   *"SELECT hash FROM dolt_remote_branches WHERE name = 'remotes/backup/main'"*)
+    if answer_pushed_tip backup main; then
+      exit 0
+    fi
     print_cell headcommit
+    exit 0
+    ;;
+  *"SELECT hash FROM dolt_branches WHERE name = '"*)
+    print_cell "$(state_head)"
     exit 0
     ;;
   *"SELECT COUNT(*) FROM dolt_log WHERE commit_hash = 'remotecommit'"*)
@@ -1297,6 +1479,26 @@ case "$query" in
     esac
     exit 0
     ;;
+  *"DOLT_DIFF("*"'notes')"*)
+    # Same ordering requirement as the probe-table arm above: dispatch before
+    # the generic "SELECT COUNT(*) FROM"*"notes"* row-count arm.
+    # Content diff of the same-count drifted table in the mixed INSERT+UPDATE
+    # writer race: the mixed defer requires it to be additive-only.
+    case "$mode" in
+      writer_race_with_mixed_same_count_hash_drift)
+        if [ "$mixed_notes_diff_nonadditive" = "1" ]; then
+          print_cell 1
+        else
+          print_cell 0
+        fi
+        ;;
+      *)
+        printf 'unexpected DOLT_DIFF query: %%s\n' "$query" >&2
+        exit 64
+        ;;
+    esac
+    exit 0
+    ;;
   *"DOLT_DIFF("*"'beads')"*)
     # Same ordering requirement as the probe-table arm above: this query's
     # text also matches "SELECT COUNT(*) FROM"*"beads"*, so it must be
@@ -1372,6 +1574,13 @@ case "$query" in
       exit 43
     fi
     if [ "$mode" = "absorbed_ws_db_hash_drift" ]; then
+      # Production hq 2026-09-17 (ga-f5n): flatten orphans the preflight
+      # commit, auto-GC collects it, and DOLT_DIFF_STAT fails with
+      # "target commit not found" unless compact pinned that commit first.
+      if [ ! -f "${state_file}.preflight-pin" ]; then
+        printf 'target commit not found\n' >&2
+        exit 1
+      fi
       print_cell beads
       exit 0
     fi
@@ -1437,6 +1646,18 @@ case "$query" in
     fi
     printf 'unexpected DOLT_DIFF_STAT query: %%s\n' "$query" >&2
     exit 64
+    ;;
+  *"DOLT_BRANCH"*"-D"*)
+    rm -f -- "${state_file}.preflight-pin"
+    exit 0
+    ;;
+  *"DOLT_BRANCH"*)
+    if [ "$mode" = "preflight_pin_failure" ]; then
+      printf 'could not create preflight evidence branch\n' >&2
+      exit 46
+    fi
+    printf 'pinned\n' > "${state_file}.preflight-pin"
+    exit 0
     ;;
   *"DOLT_RESET"*)
     if [[ "$query" == *"--hard"* ]]; then
@@ -1510,12 +1731,15 @@ case "$query" in
       printf 'push unavailable\n' >&2
       exit 53
     fi
+    record_push origin main
     exit 0
     ;;
   *"DOLT_PUSH('--force', '--set-upstream', 'origin', 'gascity-3')"*)
+    record_push origin gascity-3
     exit 0
     ;;
   *"DOLT_PUSH('--force', '--set-upstream', 'origin', 'gascity-3:trunk')"*)
+    record_push origin trunk
     exit 0
     ;;
   *"DOLT_PUSH('--force', '--set-upstream', 'origin', 'main:gascity-3')"*)
@@ -1523,6 +1747,7 @@ case "$query" in
       printf 'push unavailable\n' >&2
       exit 53
     fi
+    record_push origin gascity-3
     exit 0
     ;;
   *"DOLT_PUSH('--force', '--set-upstream', 'backup', 'main')"*)
@@ -1530,6 +1755,7 @@ case "$query" in
       printf 'push unavailable\n' >&2
       exit 53
     fi
+    record_push backup main
     exit 0
     ;;
 esac
@@ -1617,6 +1843,158 @@ func TestCompactScriptFlattensAndVerifies(t *testing.T) {
 		if !strings.Contains(log, want) {
 			t.Fatalf("dolt log missing %s:\n%s", want, log)
 		}
+	}
+}
+
+// Flatten soft-resets to the root commit, which orphans the preflight HEAD.
+// Auto-GC then collects it, so later DOLT_DIFF_STAT(preflight, flatten) fails
+// with "target commit not found" (hq 2026-09-17 / ga-f5n). Compact must pin
+// that commit to a Dolt branch before the mutating reset.
+func TestCompactScriptPinsPreflightHeadBeforeFlatten(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	out, err := fixture.run(t, "success", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err != nil {
+		t.Fatalf("compact failed: %v\n%s", err, out)
+	}
+	data, err := os.ReadFile(fixture.doltLog)
+	if err != nil {
+		t.Fatalf("read dolt log: %v", err)
+	}
+	log := string(data)
+	wantPin := "CALL DOLT_BRANCH('-f', '" + compactPreflightEvidenceRefBeads + "', 'headcommit')"
+	if !strings.Contains(log, wantPin) {
+		t.Fatalf("compact must pin the preflight HEAD before flatten:\n%s", log)
+	}
+	assertCompactQueryBefore(t, log, wantPin, "DOLT_RESET")
+}
+
+func TestCompactScriptDeletesPreflightPinAfterSuccessfulGC(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	out, err := fixture.run(t, "success", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err != nil {
+		t.Fatalf("compact failed: %v\n%s", err, out)
+	}
+	data, err := os.ReadFile(fixture.doltLog)
+	if err != nil {
+		t.Fatalf("read dolt log: %v", err)
+	}
+	log := string(data)
+	wantDelete := "CALL DOLT_BRANCH('-D', '" + compactPreflightEvidenceRefBeads + "')"
+	if !strings.Contains(log, wantDelete) {
+		t.Fatalf("successful flatten+GC must drop the preflight evidence branch:\n%s", log)
+	}
+	assertCompactQueryBefore(t, log, "DOLT_RESET", wantDelete)
+	assertCompactQueryBefore(t, log, wantDelete, "DOLT_GC")
+}
+
+func TestCompactScriptKeepsPreflightPinWhenQuarantining(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	out, err := fixture.run(t, "same_table_replacement_with_row_gain", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err == nil {
+		t.Fatalf("compact succeeded despite same-table row-count gain with value-hash drift:\n%s", out)
+	}
+	data, err := os.ReadFile(fixture.doltLog)
+	if err != nil {
+		t.Fatalf("read dolt log: %v", err)
+	}
+	log := string(data)
+	wantPin := "CALL DOLT_BRANCH('-f', '" + compactPreflightEvidenceRefBeads + "', 'headcommit')"
+	if !strings.Contains(log, wantPin) {
+		t.Fatalf("quarantine path must still pin preflight evidence:\n%s", log)
+	}
+	if strings.Contains(log, "CALL DOLT_BRANCH('-D'") {
+		t.Fatalf("quarantine must keep the preflight evidence branch for manual DOLT_DIFF_STAT:\n%s", log)
+	}
+	marker := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-quarantine", "beads")
+	assertCompactMarkerHasEvidence(t, marker,
+		"flatten_preflight_ref="+compactPreflightEvidenceRefBeads,
+	)
+}
+
+// The quarantine auto-clear proof must DOLT_DIFF_STAT from the pinned
+// evidence branch the marker names, not the raw preflight hash flatten
+// orphaned (ga-f5n), and must drop the pin once preservation is proven. A
+// marker naming any other branch is not trusted: the proof falls back to the
+// recorded preflight hash.
+func TestCompactScriptAutoClearDiffsFromPinnedPreflightRef(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		markerRef    string
+		wantDiffFrom string
+	}{
+		{"pinned_ref", "", compactPreflightEvidenceRefBeads},
+		{"foreign_ref_falls_back_to_hash", "__gc_compact_preflight_other", "headcommit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newCompactScriptFixture(t)
+			firstOut, err := fixture.run(t, "same_count_db_hash_drift", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+			if err == nil {
+				t.Fatalf("cycle 1 should have quarantined, but compact succeeded:\n%s", firstOut)
+			}
+			marker := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-quarantine", "beads")
+			if got := compactMarkerValue(t, marker, "flatten_preflight_ref"); got != compactPreflightEvidenceRefBeads {
+				t.Fatalf("marker flatten_preflight_ref = %q, want %q", got, compactPreflightEvidenceRefBeads)
+			}
+			if got := compactMarkerValue(t, marker, "flatten_preflight_head"); got != "headcommit" {
+				t.Fatalf("marker flatten_preflight_head = %q, want headcommit", got)
+			}
+			if tc.markerRef != "" {
+				data, err := os.ReadFile(marker)
+				if err != nil {
+					t.Fatalf("read marker: %v", err)
+				}
+				rewritten := strings.Replace(string(data),
+					"flatten_preflight_ref="+compactPreflightEvidenceRefBeads,
+					"flatten_preflight_ref="+tc.markerRef, 1)
+				if err := os.WriteFile(marker, []byte(rewritten), 0o644); err != nil {
+					t.Fatalf("rewrite marker: %v", err)
+				}
+			}
+			cycleOneLog, err := os.ReadFile(fixture.doltLog)
+			if err != nil {
+				t.Fatalf("read dolt log: %v", err)
+			}
+
+			secondOut, err := fixture.run(t, "quarantine_autoclear_confined", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+			if err != nil {
+				t.Fatalf("cycle 2 should auto-clear: %v\n%s", err, secondOut)
+			}
+			if !strings.Contains(secondOut, "quarantine marker auto-cleared") {
+				t.Fatalf("output missing auto-clear notice:\n%s", secondOut)
+			}
+			data, err := os.ReadFile(fixture.doltLog)
+			if err != nil {
+				t.Fatalf("read dolt log: %v", err)
+			}
+			cycleTwoLog := strings.TrimPrefix(string(data), string(cycleOneLog))
+			wantDiff := "DOLT_DIFF_STAT('" + tc.wantDiffFrom + "', "
+			if !strings.Contains(cycleTwoLog, wantDiff) {
+				t.Fatalf("auto-clear proof must diff from %q:\n%s", tc.wantDiffFrom, cycleTwoLog)
+			}
+			wantDelete := "CALL DOLT_BRANCH('-D', '" + compactPreflightEvidenceRefBeads + "')"
+			wantPin := "CALL DOLT_BRANCH('-f', '" + compactPreflightEvidenceRefBeads + "', "
+			assertCompactQueryBefore(t, cycleTwoLog, wantDiff, wantDelete)
+			assertCompactQueryBefore(t, cycleTwoLog, wantDelete, wantPin)
+		})
+	}
+}
+
+func TestCompactScriptAbortsFlattenWhenPreflightPinFails(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	out, err := fixture.run(t, "preflight_pin_failure", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err == nil {
+		t.Fatalf("compact succeeded despite failing to pin preflight evidence:\n%s", out)
+	}
+	if !strings.Contains(out, "failed to pin preflight HEAD") {
+		t.Fatalf("output missing preflight pin failure:\n%s", out)
+	}
+	data, err := os.ReadFile(fixture.doltLog)
+	if err != nil {
+		t.Fatalf("read dolt log: %v", err)
+	}
+	log := string(data)
+	if strings.Contains(log, "DOLT_RESET") {
+		t.Fatalf("flatten must not run when the preflight evidence pin fails:\n%s", log)
 	}
 }
 
@@ -2289,7 +2667,12 @@ func TestCompactScriptRecordsPendingPushWhenRemotePushFails(t *testing.T) {
 	}
 }
 
-func TestCompactScriptBlocksStalePendingPushRetryBeforeForcePush(t *testing.T) {
+// TestCompactScriptBlocksStalePendingPushRetryAfterOneFailedAutomaticRetry pins
+// the strand gate: a marker past GC_DOLT_COMPACT_PENDING_PUSH_MAX_AGE_SECS gets
+// exactly one automatic retry (so a push that died once to a transient failure
+// self-heals), and only when that retry leaves the marker in place does the
+// gate fail closed with the manual-review message and stop force-pushing.
+func TestCompactScriptBlocksStalePendingPushRetryAfterOneFailedAutomaticRetry(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
 	firstOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err != nil {
@@ -2298,27 +2681,43 @@ func TestCompactScriptBlocksStalePendingPushRetryBeforeForcePush(t *testing.T) {
 	pendingPush := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-pending-push", "beads")
 	replaceCompactMarkerCreatedAt(t, pendingPush, "1970-01-01T00:00:00Z")
 
-	secondOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
-	if err == nil {
-		t.Fatalf("stale pending-push retry succeeded without manual review:\n%s", secondOut)
+	secondOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err != nil {
+		t.Fatalf("stale marker must get one automatic retry, which defers like any failed push: %v\n%s", err, secondOut)
 	}
 	if !strings.Contains(secondOut, "pending_push marker is stale") ||
-		!strings.Contains(secondOut, "manual review required") {
-		t.Fatalf("retry missing stale-marker manual-review explanation:\n%s", secondOut)
+		!strings.Contains(secondOut, "attempting one automatic remote push retry") ||
+		strings.Contains(secondOut, "manual review required") {
+		t.Fatalf("first stale cycle should retry, not demand manual review:\n%s", secondOut)
+	}
+	if got := compactMarkerValue(t, pendingPush, "created_at"); got != "1970-01-01T00:00:00Z" {
+		t.Fatalf("failed automatic retry must preserve marker age, got created_at=%s", got)
+	}
+
+	thirdOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err == nil {
+		t.Fatalf("stale pending-push retry succeeded after its one automatic retry without manual review:\n%s", thirdOut)
+	}
+	if !strings.Contains(thirdOut, "pending_push marker is stale") ||
+		!strings.Contains(thirdOut, "manual review required") {
+		t.Fatalf("second stale cycle missing manual-review explanation:\n%s", thirdOut)
 	}
 	logData, err := os.ReadFile(fixture.doltLog)
 	if err != nil {
 		t.Fatalf("read dolt log: %v", err)
 	}
-	if strings.Count(string(logData), "CALL DOLT_PUSH('--force', '--set-upstream', 'origin', 'main')") != 1 {
-		t.Fatalf("stale pending-push retry must not attempt another force push:\n%s", logData)
+	if got := strings.Count(string(logData), "CALL DOLT_PUSH('--force', '--set-upstream', 'origin', 'main')"); got != 2 {
+		t.Fatalf("stale marker should force-push exactly once more (initial + one automatic retry), got %d:\n%s", got, logData)
 	}
 	if _, err := os.Stat(pendingPush); err != nil {
 		t.Fatalf("stale retry should keep pending-push marker: %v", err)
 	}
 }
 
-func TestCompactScriptStalePendingPushMarkerAlertsDefaultMayorBeforeManualReview(t *testing.T) {
+// TestCompactScriptStalePendingPushMarkerAlertsDefaultMayorOnceAfterFailedAutomaticRetry
+// pins the escalation contract: no alert while the one automatic retry runs,
+// exactly one alert when the marker survives it, and silence on the cycle after.
+func TestCompactScriptStalePendingPushMarkerAlertsDefaultMayorOnceAfterFailedAutomaticRetry(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
 	firstOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err != nil {
@@ -2328,17 +2727,38 @@ func TestCompactScriptStalePendingPushMarkerAlertsDefaultMayorBeforeManualReview
 	replaceCompactMarkerCreatedAt(t, pendingPush, "1970-01-01T00:00:00Z")
 	resetCompactGCLog(t, fixture)
 
-	secondOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	secondOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err != nil {
+		t.Fatalf("automatic retry of a stale marker should defer like any failed push: %v\n%s", err, secondOut)
+	}
+	if log := readCompactGCLog(t, fixture); len(compactGCLogLinesWithPrefix(log, "gc mail send ")) != 0 {
+		t.Fatalf("automatic retry must not page the operator:\n%s", log)
+	}
+
+	thirdOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err == nil {
-		t.Fatalf("stale pending-push retry succeeded without manual review:\n%s", secondOut)
+		t.Fatalf("stale pending-push retry succeeded without manual review:\n%s", thirdOut)
 	}
-	if !strings.Contains(secondOut, "pending_push marker is stale") ||
-		!strings.Contains(secondOut, "manual review required") {
-		t.Fatalf("retry missing stale-marker manual-review explanation:\n%s", secondOut)
+	if !strings.Contains(thirdOut, "pending_push marker is stale") ||
+		!strings.Contains(thirdOut, "manual review required") {
+		t.Fatalf("retry missing stale-marker manual-review explanation:\n%s", thirdOut)
 	}
-	assertCompactBeadsQuarantineAlert(t, fixture, "mayor", pendingPush, "compact-pending-push", "pending_push marker is stale")
+	assertCompactStaleMarkerAlertedOnce(t, fixture, "mayor", pendingPush, "compact-pending-push", "pending_push marker is stale", 1)
+
+	fourthOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err == nil {
+		t.Fatalf("stranded marker must keep failing the run until an operator acts:\n%s", fourthOut)
+	}
+	if !strings.Contains(fourthOut, "manual review required") ||
+		!strings.Contains(fourthOut, "alert already sent") {
+		t.Fatalf("later cycle should explain it is not re-alerting:\n%s", fourthOut)
+	}
+	assertCompactStaleMarkerAlertedOnce(t, fixture, "mayor", pendingPush, "compact-pending-push", "pending_push marker is stale", 2)
 }
 
+// TestCompactScriptDryRunReportsStalePendingPushMarker pins that --dry-run
+// previews the strand gate without consuming the one automatic retry, writing
+// bookkeeping, or paging the operator.
 func TestCompactScriptDryRunReportsStalePendingPushMarker(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
 	firstOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
@@ -2346,9 +2766,35 @@ func TestCompactScriptDryRunReportsStalePendingPushMarker(t *testing.T) {
 		t.Fatalf("first compact should succeed locally despite remote push failure: %v\n%s", err, firstOut)
 	}
 	pendingPush := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-pending-push", "beads")
+	retryState := pendingPush + ".retry-state"
 	replaceCompactMarkerCreatedAt(t, pendingPush, "1970-01-01T00:00:00Z")
+	resetCompactGCLog(t, fixture)
 
 	dryRunOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1",
+		"GC_DOLT_COMPACT_THRESHOLD_COMMITS=500",
+		"GC_DOLT_COMPACT_DRY_RUN=1",
+	)
+	if err != nil {
+		t.Fatalf("dry run of a stale marker that still has its automatic retry should succeed: %v\n%s", err, dryRunOut)
+	}
+	if !strings.Contains(dryRunOut, "pending_push marker is stale") ||
+		!strings.Contains(dryRunOut, "would attempt one automatic remote push retry") ||
+		!strings.Contains(dryRunOut, "would retry remote push") {
+		t.Fatalf("dry-run should preview the one automatic retry:\n%s", dryRunOut)
+	}
+	if _, err := os.Stat(retryState); !os.IsNotExist(err) {
+		t.Fatalf("dry-run must not consume the automatic retry (stat err=%v)", err)
+	}
+
+	secondOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err != nil {
+		t.Fatalf("automatic retry should defer on push failure: %v\n%s", err, secondOut)
+	}
+	if _, err := os.Stat(retryState); err != nil {
+		t.Fatalf("real run should record the consumed automatic retry: %v", err)
+	}
+
+	dryRunOut, err = fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1",
 		"GC_DOLT_COMPACT_THRESHOLD_COMMITS=500",
 		"GC_DOLT_COMPACT_DRY_RUN=1",
 	)
@@ -2360,14 +2806,21 @@ func TestCompactScriptDryRunReportsStalePendingPushMarker(t *testing.T) {
 		t.Fatalf("dry-run missing stale-marker manual-review explanation:\n%s", dryRunOut)
 	}
 	if strings.Contains(dryRunOut, "would retry remote push") {
-		t.Fatalf("dry-run should not claim it would retry a stale pending push:\n%s", dryRunOut)
+		t.Fatalf("dry-run should not claim it would retry a stranded pending push:\n%s", dryRunOut)
 	}
 	logData, err := os.ReadFile(fixture.doltLog)
 	if err != nil {
 		t.Fatalf("read dolt log: %v", err)
 	}
-	if strings.Count(string(logData), "CALL DOLT_PUSH('--force', '--set-upstream', 'origin', 'main')") != 1 {
-		t.Fatalf("dry-run stale pending-push retry must not attempt another force push:\n%s", logData)
+	if got := strings.Count(string(logData), "CALL DOLT_PUSH('--force', '--set-upstream', 'origin', 'main')"); got != 2 {
+		t.Fatalf("dry runs must never force-push (want initial + one automatic retry = 2), got %d:\n%s", got, logData)
+	}
+	log := readCompactGCLog(t, fixture)
+	if mails := compactGCLogLinesWithPrefix(log, "gc mail send "); len(mails) != 0 {
+		t.Fatalf("dry-run must not page the operator, got %d mail(s):\n%s", len(mails), log)
+	}
+	if events := compactGCLogLinesWithPrefix(log, "gc event emit dolt.compact.quarantine"); len(events) != 0 {
+		t.Fatalf("dry-run must not emit quarantine events, got %d:\n%s", len(events), log)
 	}
 }
 
@@ -2724,34 +3177,70 @@ func TestCompactScriptQuarantinesMixedRowGainAndSameCountHashDriftBeforeFullGC(t
 	}
 }
 
-func TestCompactScriptQuarantinesMixedSignalsDespiteWriterRace(t *testing.T) {
+// A busy database's flatten window sees both concurrent INSERTs (row-count
+// gain + hash drift on one table) and concurrent UPDATEs (same-count hash
+// drift on another). That mixed signature is the production false-positive
+// that quarantined hq (ga-mku / bo-89f4d7): events appended and issues rows
+// updated while writers kept committing. HEAD movement past the flatten
+// commit proves the writer; the mixed INSERT+UPDATE is concurrent-writer
+// data, not corruption, so the run must defer rather than hard-quarantine.
+// Mixed signals without a proven writer still quarantine (see
+// TestCompactScriptQuarantinesMixedRowGainAndSameCountHashDriftBeforeFullGC).
+func TestCompactScriptDefersMixedSignalsWhenWriterRace(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
 	out, err := fixture.run(t, "writer_race_with_mixed_same_count_hash_drift", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
-	if err == nil {
-		t.Fatalf("compact succeeded despite proven writer plus same-count hash drift:\n%s", out)
+	if !strings.Contains(out, "table=beads gained rows during flatten") ||
+		!strings.Contains(out, "table=notes value hash changed after flatten without row-count increase") {
+		t.Fatalf("output missing mixed integrity signals:\n%s", out)
 	}
-	if !strings.Contains(out, "writer race detected") {
-		t.Fatalf("output missing proven writer evidence:\n%s", out)
+	if !strings.Contains(out, "post_verify_HEAD=writercommit") {
+		t.Fatalf("defer message should report HEAD moving past the flatten commit:\n%s", out)
+	}
+	if !strings.Contains(out, "mixed row-count gain+hash drift with same-count hash drift is concurrent-writer INSERT+UPDATE") {
+		t.Fatalf("output missing mixed INSERT+UPDATE defer message:\n%s", out)
+	}
+	assertCompactWriterRaceDeferred(t, fixture, out, err, "deferring, will retry next run")
+}
+
+// A proven writer does not by itself explain same-count hash drift: a real
+// same-count row loss alongside a concurrent append produces the same mixed
+// signature. When DOLT_DIFF shows the same-count table is not additive-only
+// against the pre-flight commit, the mixed defer must not apply and the run
+// quarantines before full GC.
+func TestCompactScriptQuarantinesMixedSignalsWhenSameCountDiffProofFails(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	out, err := fixture.run(t, "writer_race_with_mixed_same_count_hash_drift_diff_fails", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err == nil {
+		t.Fatalf("compact succeeded despite mixed signals with a failed same-count diff proof:\n%s", out)
 	}
 	if !strings.Contains(out, "table=beads gained rows during flatten") ||
 		!strings.Contains(out, "table=notes value hash changed after flatten without row-count increase") {
 		t.Fatalf("output missing mixed integrity signals:\n%s", out)
 	}
-	logData, err := os.ReadFile(fixture.doltLog)
-	if err != nil {
-		t.Fatalf("read dolt log: %v", err)
+	if !strings.Contains(out, "same-count hash drift for tables [notes] is not proven additive-only") {
+		t.Fatalf("output missing refused mixed-defer proof:\n%s", out)
+	}
+	if strings.Contains(out, "concurrent-writer INSERT+UPDATE, not corruption") {
+		t.Fatalf("mixed signals with a failed diff proof must not defer:\n%s", out)
+	}
+	logData, readErr := os.ReadFile(fixture.doltLog)
+	if readErr != nil {
+		t.Fatalf("read dolt log: %v", readErr)
 	}
 	log := string(logData)
+	if !strings.Contains(log, "DOLT_DIFF('"+compactPreflightEvidenceRefBeads+"', 'compactcommit', 'notes')") {
+		t.Fatalf("mixed defer proof must diff the same-count table from the pinned preflight ref:\n%s", log)
+	}
 	if strings.Contains(log, "DOLT_GC") {
-		t.Fatalf("mixed hard integrity signals must block full GC despite writer race:\n%s", log)
+		t.Fatalf("mixed signals with a failed diff proof must block full GC:\n%s", log)
 	}
 	quarantine := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-quarantine", "beads")
-	if _, err := os.Stat(quarantine); err != nil {
-		t.Fatalf("mixed hard integrity signals should write quarantine marker: %v", err)
+	if _, statErr := os.Stat(quarantine); statErr != nil {
+		t.Fatalf("mixed signals with a failed diff proof should write quarantine marker: %v", statErr)
 	}
 	pendingGC := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-pending-gc", "beads")
-	if _, err := os.Stat(pendingGC); !os.IsNotExist(err) {
-		t.Fatalf("mixed hard integrity signals must not write pending-GC marker; stat=%v", err)
+	if _, statErr := os.Stat(pendingGC); !os.IsNotExist(statErr) {
+		t.Fatalf("mixed signals with a failed diff proof must not write pending-GC marker; stat=%v", statErr)
 	}
 }
 

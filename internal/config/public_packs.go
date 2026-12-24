@@ -77,6 +77,8 @@ var SupersededBundledPackImportVersions = []string{
 	"sha:3dcfe0969e26aac651c5c65c0a5d73f2d8cc16c5",
 	"sha:505dcdcbce087c7b29c6a6eeb4ca37fe646b5e42",
 	"sha:2e643dc2eb5ff84d9853ecaa6961a87a8e4043ae",
+	// The pin v1.5.2 shipped from hotfix/v1.5.2-bd140 ([release-only] a68586f27, #9934, after #9902).
+	"sha:5618ef7125124542c1765d6cfe50dfcd975b126a",
 }
 
 // SupersededPublicGastownPackVersions lists previous canonical pins for the
