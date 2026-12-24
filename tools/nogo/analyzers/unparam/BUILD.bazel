@@ -20,6 +20,7 @@ go_test(
     deps = [
         ":unparam",
         "//tools/nogo/analyzers/internal/analyzertest",
+        "//tools/nogo/analyzers/internal/testunit",
     ],
 )
 

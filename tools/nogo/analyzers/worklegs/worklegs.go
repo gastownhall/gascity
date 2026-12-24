@@ -52,13 +52,16 @@ func New(cfg Config) *analysis.Analyzer {
 	return &analysis.Analyzer{
 		Name: "worklegs",
 		Doc:  "reports a work leg minted outside its reviewed sites or from a sessions store (R9)",
-		Run:  func(pass *analysis.Pass) (any, error) { return nil, run(pass, cfg) },
+		Run: func(pass *analysis.Pass) (any, error) {
+			run(pass, cfg)
+			return nil, nil
+		},
 	}
 }
 
-func run(pass *analysis.Pass, cfg Config) error {
+func run(pass *analysis.Pass, cfg Config) {
 	if pass.Pkg.Path() != cfg.Package {
-		return nil
+		return
 	}
 	scope := pass.Pkg.Scope()
 	guarded := map[*types.Var]string{}
@@ -227,7 +230,7 @@ func run(pass *analysis.Pass, cfg Config) error {
 		})
 	}
 	if source == nil {
-		return nil // a test-only pass
+		return // a test-only pass
 	}
 	var stale []string
 	for _, f := range sited {
@@ -242,7 +245,6 @@ func run(pass *analysis.Pass, cfg Config) error {
 		pass.Reportf(source.Package, "reviewed %s names nothing: drop it", s)
 	}
 	checkScope(pass, cfg)
-	return nil
 }
 
 // checkScope reports every type but cfg.ScopeImpls, the package-level types
