@@ -206,15 +206,12 @@ func TestSQLiteStoreReadOnlyConnectionsApplyTuningPragmas(t *testing.T) {
 // invariant behind the synchronous entry in sqliteMeasuredOutPragmas rather
 // than restating the pragma value.
 //
-// recoverSequence rebuilds the allocator at open from MAX(numeric suffix) over
-// durable rows. Under synchronous=FULL a commit is fsynced before Create
-// returns, so an ID the caller has already seen is durable and the allocator
-// cannot regress below it. Under NORMAL the whole WAL tail since the last
-// checkpoint can be discarded by a host crash, the allocator regresses, and the
-// next mints reissue IDs that already escaped. The test asserts the premise
-// (the persisted floor trails the ids handed out) and the consequence (the
-// write connection is at FULL) together, so it stops guarding as soon as the
-// premise stops being true instead of silently pinning a stale conclusion.
+// The allocator used to be rebuilt at open from durable rows alone, so NORMAL
+// (which can drop the WAL tail on a host crash) would regress it and reissue
+// ids that had already escaped. The persisted floor now leads the allocator: a
+// block is fsynced before any id in it is handed out. The test pins that
+// premise (floor >= every id handed out) and keeps FULL pinned too — rows the
+// caller was told exist are a separate durability decision, not this one.
 func TestSQLiteStoreKeepsFullSynchronousUntilTheSequenceFloorLeads(t *testing.T) {
 	dir := t.TempDir()
 	opened, err := OpenSQLiteStore(dir, WithSQLiteStoreIDPrefix(sqliteGraphPrefix))
@@ -236,16 +233,93 @@ func TestSQLiteStoreKeepsFullSynchronousUntilTheSequenceFloorLeads(t *testing.T)
 	if err != nil {
 		t.Fatalf("SequenceFloor: %v", err)
 	}
-	minted := store.seq.Load()
+	store.sequenceFloorMu.Lock()
+	minted := store.seq
+	store.sequenceFloorMu.Unlock()
 	if minted == 0 {
 		t.Fatal("no ids were minted, so the guard below would be vacuous")
 	}
-	if floor >= minted {
-		t.Skipf("sequence floor %d now leads the allocator at %d after minting %v; re-evaluate synchronous=NORMAL", floor, minted, escaped)
+	if floor < minted {
+		t.Fatalf("sequence floor %d trails the allocator at %d after minting %v; a crash could reissue them", floor, minted, escaped)
 	}
 
 	conn := checkoutAllConns(t, store.db, 1)[0]
 	if got := sqlitePragmaValue(t, conn, "synchronous"); got != "2" {
-		t.Errorf("write connection PRAGMA synchronous = %s, want 2 (FULL): the allocator recovers from durable rows but the persisted floor (%d) trails the %d ids already handed out (%v)", got, floor, minted, escaped)
+		t.Errorf("write connection PRAGMA synchronous = %s, want 2 (FULL): committed rows must survive a host crash (floor %d, minted %d, ids %v)", got, floor, minted, escaped)
+	}
+}
+
+// sqliteDSNBuilders are every DSN construction a store, a writer, a snapshot
+// and a restore open a database through, with the mode each one pins.
+var sqliteDSNBuilders = []struct {
+	name     string
+	build    func(path string) string
+	wantMode string
+}{
+	{name: "read-write", build: func(p string) string { return sqliteStoreDSN(p, false) }},
+	{name: "read-only", build: func(p string) string { return sqliteStoreDSN(p, true) }, wantMode: "ro"},
+	{name: "writer", build: sqliteStoreWriterDSN},
+	{name: "private recovery", build: sqliteStorePrivateRecoveryDSN, wantMode: "rw"},
+	{name: "snapshot source", build: sqliteSnapshotSourceDSN, wantMode: "ro"},
+}
+
+// A Windows drive-letter path has to come out as file:///C:/..., an empty
+// authority and a leading "/" before the drive letter. url.URL renders a path
+// with no leading "/" as file://C:..., and SQLite reads everything up to the
+// next "/" as the authority and refuses it ("invalid uri authority"). The cases
+// are lexical so they run on every OS.
+func TestSQLiteDSNRendersWindowsDrivePathsWithAnEmptyAuthority(t *testing.T) {
+	const want = "/C:/Users/Jim Wordelman/city/.gc/store/graph/beads.sqlite"
+	paths := map[string]string{
+		"backslashes":   `C:\Users\Jim Wordelman\city\.gc\store\graph\beads.sqlite`,
+		"forward slash": "C:/Users/Jim Wordelman/city/.gc/store/graph/beads.sqlite",
+	}
+	for pathName, path := range paths {
+		for _, b := range sqliteDSNBuilders {
+			t.Run(pathName+"/"+b.name, func(t *testing.T) {
+				dsn := b.build(path)
+				parsed, err := url.Parse(dsn)
+				if err != nil {
+					t.Fatalf("parsing DSN %q: %v", dsn, err)
+				}
+				if parsed.Scheme != "file" {
+					t.Errorf("DSN %q scheme = %q, want file", dsn, parsed.Scheme)
+				}
+				if parsed.Host != "" {
+					t.Errorf("DSN %q host = %q, want an empty authority (SQLite refuses file://C:...)", dsn, parsed.Host)
+				}
+				if parsed.Path != want {
+					t.Errorf("DSN %q path = %q, want %q", dsn, parsed.Path, want)
+				}
+				if got := parsed.Query().Get("mode"); got != b.wantMode {
+					t.Errorf("DSN %q mode = %q, want %q", dsn, got, b.wantMode)
+				}
+				if !slices.Contains(dsnPragmas(t, dsn), "busy_timeout(5000)") {
+					t.Errorf("DSN %q lost its busy_timeout pragma", dsn)
+				}
+			})
+		}
+	}
+}
+
+// A POSIX path renders as it always has: file:///city/..., with the path and
+// the query encoded independently so a space, '#', '?' or '%' in a directory
+// name cannot leak into the query or fragment.
+func TestSQLiteDSNKeepsPOSIXPathsUnchanged(t *testing.T) {
+	const path = "/city dir/a#b?c%d/beads.sqlite"
+	for _, b := range sqliteDSNBuilders {
+		t.Run(b.name, func(t *testing.T) {
+			dsn := b.build(path)
+			if !strings.HasPrefix(dsn, "file:///city%20dir/a%23b%3Fc%25d/beads.sqlite?") {
+				t.Errorf("DSN %q does not start with the percent-encoded POSIX path", dsn)
+			}
+			parsed, err := url.Parse(dsn)
+			if err != nil {
+				t.Fatalf("parsing DSN %q: %v", dsn, err)
+			}
+			if parsed.Host != "" || parsed.Path != path || parsed.Fragment != "" {
+				t.Errorf("DSN %q parsed to host=%q path=%q fragment=%q, want an empty host, path %q and no fragment", dsn, parsed.Host, parsed.Path, parsed.Fragment, path)
+			}
+		})
 	}
 }
