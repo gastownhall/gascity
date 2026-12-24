@@ -126,8 +126,11 @@ append_failed_db() {
     fi
 }
 
+# append_failed_detail is the only writer of FAILED_DETAILS, so every
+# diagnostic that reaches the escalation passes through redact_credentials.
 append_failed_detail() {
-    local detail_text="$2"
+    local detail_text
+    detail_text=$(printf '%s' "$2" | redact_credentials)
     [ -n "$detail_text" ] || detail_text="no diagnostic output"
     FAILED_DETAILS="$FAILED_DETAILS
   $1: $detail_text"
@@ -137,12 +140,35 @@ one_line() {
     tr '\n' ' ' <"$1" | sed 's/[[:space:]]\{1,\}/ /g; s/^ //; s/ $//'
 }
 
+# redact_credentials joins stdin onto one line and redacts the credential
+# shapes bd and its transports print: URL userinfo up to its last @ (so an
+# unescaped @ in a password stays hidden), JSON keys naming a password,
+# token, secret, API key, or authorization (prefixed or not), the same names
+# as key=value or key: value (spaces allowed around the separator, quoted
+# values whole), --flags ending in those names, and an Authorization value
+# with or without its scheme. It is idempotent, so a detail redacted twice
+# reads the same.
+redact_credentials() {
+    local key='([Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd])|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy])[A-Za-z0-9_-]*'
+    local auth='[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]'
+    local dq='"([^"\\]|\\.)*"'
+    local sq="'[^']*'"
+    local word='[^[:space:],;]+'
+    tr '\n' ' ' | sed -E \
+        -e 's#([[:alpha:]][[:alnum:]+.-]*://)[^/?[:space:]]*@#\1[redacted]@#g' \
+        -e "s/(\"[A-Za-z0-9_-]*($key|$auth)\"[[:space:]]*:[[:space:]]*)($dq|[^[:space:],;}]+)/\\1\"[redacted]\"/g" \
+        -e "s/(${auth}[[:space:]]*[=:][[:space:]]*)($dq|$sq|([A-Za-z][A-Za-z0-9-]*[[:space:]]+)?$word)/\\1[redacted]/g" \
+        -e "s/(${key}[[:space:]]*[=:][[:space:]]*)($dq|$sq|$word)/\\1[redacted]/g" \
+        -e "s/(--[A-Za-z0-9-]*${key}[[:space:]]+)($dq|$sq|$word)/\\1[redacted]/g" \
+        -e 's/[[:space:]]+/ /g; s/^ //; s/ $//'
+}
+
 classify_sync_failure() {
     local classify_rc="$1"
     local classify_err_file="$2"
     local classify_stderr=""
     if [ -s "$classify_err_file" ]; then
-        classify_stderr=$(one_line "$classify_err_file")
+        classify_stderr=$(redact_credentials <"$classify_err_file" | cut -c1-2000)
     fi
 
     if [ "$classify_rc" -eq 124 ]; then
@@ -215,6 +241,7 @@ sync_scope() {
     local sync_attempt=1
     local sync_rc
     local sync_detail=""
+    local first_sync_detail=""
 
     sync_err_tmp=$(mktemp) || {
         printf 'cannot create temp file for sync diagnostics'
@@ -231,11 +258,14 @@ sync_scope() {
             return 0
         fi
         sync_detail=$(classify_sync_failure "$sync_rc" "$sync_err_tmp")
+        if [ -z "$first_sync_detail" ]; then
+            first_sync_detail="$sync_detail"
+        fi
         echo "backup: $SCOPE_LABEL: attempt $sync_attempt/$BACKUP_SYNC_ATTEMPTS failed — $sync_detail" >&2
         sync_attempt=$((sync_attempt + 1))
     done
     rm -f "$sync_err_tmp"
-    printf '%s' "$sync_detail"
+    printf '%s' "$first_sync_detail"
     return 1
 }
 
@@ -274,7 +304,91 @@ if [ -n "${GC_BACKUP_DATABASES:-}" ]; then
 fi
 database_selected() {
     [ -z "$DATABASE_FILTER" ] && return 0
-    printf '%s\n' "$DATABASE_FILTER" | grep -qxF "$1"
+    grep -qxF -- "$1" <<<"$DATABASE_FILTER"
+}
+
+# norm_utc_rfc3339 reduces a UTC RFC3339 stamp to YYYY-MM-DDTHH:MM:SS.NNNNNNNNN
+# so two stamps compare lexicographically at full precision. The fraction is
+# right-padded with zeros to nine digits (absent means .000000000). Non-UTC
+# offsets and non-digit fractions fail; bd writes Z and +00:00.
+norm_utc_rfc3339() {
+    local s="$1" frac=""
+    case "$s" in
+        *Z) s="${s%Z}" ;;
+        *+00:00) s="${s%+00:00}" ;;
+        *-00:00) s="${s%-00:00}" ;;
+        *) return 1 ;;
+    esac
+    case "$s" in
+        *.*)
+            frac="${s#*.}"
+            s="${s%%.*}"
+            case "$frac" in
+                ''|*[!0-9]*) return 1 ;;
+            esac
+            ;;
+    esac
+    frac="${frac}000000000"
+    frac="${frac:0:9}"
+    case "$s" in
+        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9])
+            printf '%s.%s' "$s" "$frac"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# rig_is_proxied_dolt is true when the rig's .beads/metadata.json selects bd's
+# proxied-server Dolt path (contract.IsProxiedDoltMode). bd refuses backup on
+# that path, so such a rig never gets a dolt-backup-state.json to compare.
+rig_is_proxied_dolt() {
+    local meta="$1/.beads/metadata.json"
+    local backend mode
+    [ -f "$meta" ] || return 1
+    backend=$(jq -r '.backend // empty' "$meta" 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]' || true)
+    case "$backend" in
+        ''|dolt|bd) ;;
+        *) return 1 ;;
+    esac
+    mode=$(jq -r '.dolt_mode // empty' "$meta" 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]' || true)
+    [ "$mode" = "proxied-server" ]
+}
+
+# suspended_backup_needs_sync is true when a suspended rig's on-disk last
+# sync predates suspended_at (or there is no readable last sync). The
+# comparison reads dolt-backup-state.json and does not call bd: a bd call
+# would restart the rig's retired proxy. A missing suspended_at means the
+# rig is cold without a known instant (suspended_on_start); leave it cold.
+# A proxied-server rig is left cold too: bd refuses backup there, so it never
+# writes the state file and every run would otherwise wake it. That branch
+# logs its own reason and sets SUSPENDED_COLD_LOGGED.
+suspended_backup_needs_sync() {
+    local rig_path="$1"
+    local suspended_at="$2"
+    local rig_name="$3"
+    local state last_sync suspend_norm last_norm
+    [ -n "$suspended_at" ] || return 1
+    [ -n "$rig_path" ] || return 0
+    state="$rig_path/.beads/dolt-backup-state.json"
+    if rig_is_proxied_dolt "$rig_path"; then
+        echo "backup: rig:$rig_name suspended; proxied scope does not support backups; left cold" >&2
+        SUSPENDED_COLD_LOGGED=1
+        return 1
+    fi
+    if [ ! -f "$state" ]; then
+        return 0
+    fi
+    last_sync=$(jq -r '.last_sync // empty' "$state" 2>/dev/null || true)
+    [ -n "$last_sync" ] || return 0
+    suspend_norm=$(norm_utc_rfc3339 "$suspended_at" || true)
+    last_norm=$(norm_utc_rfc3339 "$last_sync" || true)
+    if [ -z "$suspend_norm" ] || [ -z "$last_norm" ]; then
+        return 0
+    fi
+    if [[ "$suspend_norm" > "$last_norm" ]]; then
+        return 0
+    fi
+    return 1
 }
 
 SCOPE_SPECS="city"
@@ -283,7 +397,25 @@ if RIG_LIST=$(cd "$CITY_ABS" && run_bounded "$BACKUP_BD_TIMEOUT_SECS" gc rig lis
         [ -n "$rig_name" ] || continue
         SCOPE_SPECS="$SCOPE_SPECS
 rig $rig_name"
-    done < <(printf '%s\n' "$RIG_LIST" | jq -r '.rigs[]? | select((.hq // false) == false) | .name // empty' 2>/dev/null)
+    done < <(printf '%s\n' "$RIG_LIST" | jq -r '.rigs[]? | select((.hq // false) == false and (.suspended // false) == false) | .name // empty' 2>/dev/null)
+    # A suspended rig is left cold once its last sync is at or after
+    # suspension. Until then, sync it once: writes made before suspension
+    # must not stay unbacked, and the next run sees the stamp bd writes.
+    while IFS="$(printf '\t')" read -r rig_name rig_path suspended_at; do
+        [ -n "$rig_name" ] || continue
+        SUSPENDED_COLD_LOGGED=0
+        if suspended_backup_needs_sync "$rig_path" "$suspended_at" "$rig_name"; then
+            echo "backup: rig:$rig_name suspended after its last sync; syncing once" >&2
+            SCOPE_SPECS="$SCOPE_SPECS
+rig $rig_name"
+        elif [ "$SUSPENDED_COLD_LOGGED" = 1 ]; then
+            :
+        elif [ -n "$suspended_at" ]; then
+            echo "backup: rig:$rig_name suspended; last sync covers suspension; left cold" >&2
+        else
+            echo "backup: rig:$rig_name suspended without a suspension instant; left cold" >&2
+        fi
+    done < <(printf '%s\n' "$RIG_LIST" | jq -r '.rigs[]? | select((.hq // false) == false and (.suspended // false) == true) | [(.name // ""), (.path // ""), (.suspended_at // "")] | @tsv' 2>/dev/null)
 else
     echo "backup: gc rig list failed; backing up the city scope only" >&2
     outcome_scope_skipped "rigs" "rig list unavailable"
@@ -389,10 +521,13 @@ if [ "$FAILED_COUNT" -gt 0 ]; then
         "Dolt backup: $FAILED_COUNT/$TOTAL databases failed to sync [MEDIUM]" \
         "Failed databases:$FAILED_DBS
 
-Each scope was attempted up to $BACKUP_SYNC_ATTEMPTS times with a ${BACKUP_SYNC_TIMEOUT_SECS}s bound per attempt. Diagnostic from the final attempt:$FAILED_DETAILS
+Each backup sync was attempted up to $BACKUP_SYNC_ATTEMPTS times with a ${BACKUP_SYNC_TIMEOUT_SECS}s bound per attempt. Diagnostics (common credential shapes redacted; a failed sync reports its first failed attempt):$FAILED_DETAILS
 
 A scope listed here has no backup newer than its last successful sync, so the recoverable copy is as old as that run. Check freshness per scope with gc bd backup status." \
-        2>/dev/null || true
+        "dolt-backup:required-sync" "$FAILED_DBS|$FAILED_DETAILS" \
+        || true
+else
+    dolt_resolve_incident "dolt-backup:required-sync" || true
 fi
 
 case "$OFFSITE_STATUS" in

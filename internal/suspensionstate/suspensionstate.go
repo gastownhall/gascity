@@ -16,7 +16,7 @@
 //
 //	{
 //	  "city":   { "suspended": true },
-//	  "rigs":   { "alpha": { "suspended": false } },
+//	  "rigs":   { "alpha": { "suspended": true, "suspended_at": "2026-05-20T..." } },
 //	  "agents": { "rig/worker": { "suspended": true } },
 //	  "updated_at": "2026-05-20T..."
 //	}
@@ -62,6 +62,11 @@ import (
 // values on write.
 type Override struct {
 	Suspended *bool `json:"suspended,omitempty"`
+	// SuspendedAt is the UTC instant this scope last transitioned to an
+	// explicit suspend. Resume clears it. A file written before the field
+	// existed leaves it empty; [RigSuspendedAt] then falls back to the
+	// document's UpdatedAt.
+	SuspendedAt *time.Time `json:"suspended_at,omitempty"`
 }
 
 // State is the runtime suspension state persisted to disk.
@@ -75,7 +80,7 @@ type State struct {
 	// future binary can write the field without breaking older
 	// readers; not consumed by any code path today.
 	Agents map[string]Override `json:"agents,omitempty"`
-	// UpdatedAt is stamped by Save on every disk write.
+	// UpdatedAt is stamped by Save and Update on every disk write.
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
@@ -97,12 +102,52 @@ func Load(fs fsys.FS, cityPath string) (State, error) {
 	return st, nil
 }
 
-// Save writes the runtime suspension state to disk atomically.
+// Save writes the runtime suspension state to disk atomically. On the OS
+// filesystem it holds the suspension [Fence] for the write, so it waits for a
+// controller that is stopping a still-suspended scope's store. A caller that
+// changes a state it loaded uses [Update] instead, so that the read is fenced
+// too.
 func Save(fs fsys.FS, cityPath string, st State) error {
+	release, err := fenceFor(fs, cityPath)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return write(fs, cityPath, st)
+}
+
+// Update applies mutate to the current runtime suspension state and writes
+// the result atomically. On the OS filesystem it holds the suspension [Fence]
+// from the read through the write, so a writer that queued behind a
+// controller's stop reads the state only once the fence is its own, and two
+// queued writers apply their changes one after the other instead of the later
+// one replacing the earlier one with the state both read before the stop.
+// mutate reports whether it changed the state; when it did not, the file is
+// left untouched (preserving UpdatedAt and the mtime).
+func Update(fs fsys.FS, cityPath string, mutate func(*State) bool) error {
+	release, err := fenceFor(fs, cityPath)
+	if err != nil {
+		return err
+	}
+	defer release()
+	st, err := Load(fs, cityPath)
+	if err != nil {
+		return err
+	}
+	if !mutate(&st) {
+		return nil
+	}
+	return write(fs, cityPath, st)
+}
+
+// write stamps and atomically writes st. The caller holds the fence when fs
+// is the OS filesystem.
+func write(fs fsys.FS, cityPath string, st State) error {
 	p := citylayout.SuspensionStateFile(cityPath)
 	if err := fs.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
+	st.Rigs = backfillLegacyRigSuspendedAt(st.Rigs, st.UpdatedAt)
 	st.UpdatedAt = time.Now().UTC()
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
@@ -110,6 +155,36 @@ func Save(fs fsys.FS, cityPath string, st State) error {
 	}
 	data = append(data, '\n')
 	return fsys.WriteFileAtomic(fs, p, data, 0o644)
+}
+
+// backfillLegacyRigSuspendedAt pins a legacy explicit rig suspend (one with no
+// SuspendedAt) to the document's previous UpdatedAt before a write moves that
+// stamp forward, so [RigSuspendedAt] keeps reporting the same instant after
+// an unrelated write. It returns a copy when it changes anything and leaves
+// rigs untouched when prevUpdatedAt is zero.
+func backfillLegacyRigSuspendedAt(rigs map[string]Override, prevUpdatedAt time.Time) map[string]Override {
+	if prevUpdatedAt.IsZero() {
+		return rigs
+	}
+	var out map[string]Override
+	for name, ov := range rigs {
+		if ov.Suspended == nil || !*ov.Suspended || ov.SuspendedAt != nil {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]Override, len(rigs))
+			for k, v := range rigs {
+				out[k] = v
+			}
+		}
+		at := prevUpdatedAt.UTC()
+		ov.SuspendedAt = &at
+		out[name] = ov
+	}
+	if out == nil {
+		return rigs
+	}
+	return out
 }
 
 // ----- City helpers -----
@@ -151,24 +226,22 @@ func SetCity(st *State, suspended *bool) {
 	st.City.Suspended = suspended
 }
 
-// SetCitySuspended is a convenience that loads state, records an
-// explicit city suspension preference, and saves. Returns without
-// rewriting the file when on-disk state already matches the
-// requested value (preserves UpdatedAt + mtime).
+// SetCitySuspended is a convenience that records an explicit city
+// suspension preference through [Update]. Returns without rewriting the
+// file when on-disk state already matches the requested value (preserves
+// UpdatedAt + mtime).
 func SetCitySuspended(fs fsys.FS, cityPath string, suspended *bool) error {
-	st, err := Load(fs, cityPath)
-	if err != nil {
-		return err
-	}
-	before, had := ExplicitCity(st)
-	switch {
-	case suspended == nil && !had:
-		return nil
-	case suspended != nil && had && before == *suspended:
-		return nil
-	}
-	SetCity(&st, suspended)
-	return Save(fs, cityPath, st)
+	return Update(fs, cityPath, func(st *State) bool {
+		before, had := ExplicitCity(*st)
+		switch {
+		case suspended == nil && !had:
+			return false
+		case suspended != nil && had && before == *suspended:
+			return false
+		}
+		SetCity(st, suspended)
+		return true
+	})
 }
 
 // ----- Rig helpers -----
@@ -207,9 +280,25 @@ func EffectiveRigSuspended(st State, name string, suspendedOnStart bool) bool {
 // nil to clear (effective state defers to SuspendedOnStart); pass
 // &true / &false to record the explicit user choice. The entry is
 // removed when no overrides remain so the JSON file stays minimal.
+//
+// Transitioning to suspended stamps SuspendedAt. A repeat of an
+// existing explicit suspend keeps the stamp already on the entry.
+// Resume and clear drop it.
 func SetRig(st *State, name string, suspended *bool) {
-	r := st.Rigs[name]
+	var r Override
+	if st.Rigs != nil {
+		r = st.Rigs[name]
+	}
+	wasSuspended := r.Suspended != nil && *r.Suspended
 	r.Suspended = suspended
+	if suspended != nil && *suspended {
+		if !wasSuspended || r.SuspendedAt == nil || r.SuspendedAt.IsZero() {
+			now := time.Now().UTC()
+			r.SuspendedAt = &now
+		}
+	} else {
+		r.SuspendedAt = nil
+	}
 	if r == (Override{}) {
 		delete(st.Rigs, name)
 		return
@@ -220,24 +309,41 @@ func SetRig(st *State, name string, suspended *bool) {
 	st.Rigs[name] = r
 }
 
-// SetRigSuspended is a convenience that loads state, records an
-// explicit rig suspension preference, and saves. Returns without
-// rewriting the file when on-disk state already matches the
-// requested value.
+// RigSuspendedAt reports when an explicitly suspended rig was suspended.
+// The per-rig SuspendedAt stamp wins. A legacy explicit suspend that has
+// no stamp falls back to the document UpdatedAt, which is at least as new
+// as the write that recorded the suspend. A rig that is not explicitly
+// suspended — including one that is cold only because of suspended_on_start
+// — has no instant and returns false.
+func RigSuspendedAt(st State, name string) (time.Time, bool) {
+	ov, ok := st.Rigs[name]
+	if !ok || ov.Suspended == nil || !*ov.Suspended {
+		return time.Time{}, false
+	}
+	if ov.SuspendedAt != nil && !ov.SuspendedAt.IsZero() {
+		return ov.SuspendedAt.UTC(), true
+	}
+	if !st.UpdatedAt.IsZero() {
+		return st.UpdatedAt.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+// SetRigSuspended is a convenience that records an explicit rig
+// suspension preference through [Update]. Returns without rewriting
+// the file when on-disk state already matches the requested value.
 func SetRigSuspended(fs fsys.FS, cityPath, name string, suspended *bool) error {
-	st, err := Load(fs, cityPath)
-	if err != nil {
-		return err
-	}
-	before, had := ExplicitRig(st, name)
-	switch {
-	case suspended == nil && !had:
-		return nil
-	case suspended != nil && had && before == *suspended:
-		return nil
-	}
-	SetRig(&st, name, suspended)
-	return Save(fs, cityPath, st)
+	return Update(fs, cityPath, func(st *State) bool {
+		before, had := ExplicitRig(*st, name)
+		switch {
+		case suspended == nil && !had:
+			return false
+		case suspended != nil && had && before == *suspended:
+			return false
+		}
+		SetRig(st, name, suspended)
+		return true
+	})
 }
 
 // SuspendedRigNames returns the set of rig names whose runtime state
