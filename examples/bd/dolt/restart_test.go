@@ -33,7 +33,7 @@ case "$1" in
 ` + cases.String() + `  *) exit 0 ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(scriptDir, "gc-beads-bd.sh"), []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(scriptDir, "gc-beads-bd.sh"), []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake bd script: %v", err)
 	}
 	enospcHelper := `#!/bin/sh
