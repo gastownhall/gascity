@@ -23,6 +23,7 @@ import (
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/fsyncprobe"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/packman"
 
@@ -240,11 +241,26 @@ func exitTestProcess(code int) {
 	os.Exit(code)
 }
 
+// maybeRunFsyncProbeWorker makes this process the fsync probe's detached
+// worker. fsyncprobe.Probe re-executes the running binary, which under test is
+// this one: unanswered, an in-process caller (gc doctor's dolt-fsync-latency
+// check) would start the whole suite again. TestMain calls it first.
+func maybeRunFsyncProbeWorker() {
+	if len(os.Args) != 5 || os.Args[1] != "dolt-state" || os.Args[2] != "fsync-probe-worker" {
+		return
+	}
+	if err := fsyncprobe.RunWorker(os.Args[4], os.NewFile(fsyncprobe.ResultFD, "fsync-probe-result")); err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
 func TestMain(m *testing.M) {
 	maybeRunHostedBeadsCredentialProvider()
 	maybeRunProductMetricsDirectChildEnvSpy()
 	maybeRunControllerTokenChildSpy()
 	maybeRunNativeFakeBd()
+	maybeRunFsyncProbeWorker()
 	maybeRunFakeDoltSQLServer()
 	maybeRunControlDispatchSigtermChild()
 	// Infrastructure spawns never probe the host's systemd user manager from

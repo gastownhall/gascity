@@ -2964,6 +2964,7 @@ go_test(
         "//internal/featureflags",
         "//internal/formula",
         "//internal/formulatest",
+        "//internal/fsyncprobe",
         "//internal/fsys",
         "//internal/gchome",
         "//internal/git",
@@ -3083,48 +3084,38 @@ go_test(
         "@org_golang_x_mod//semver",
     ] + select({
         "@rules_go//go/platform:aix": [
-            "//internal/fsyncprobe",
             "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:android": [
-            "//internal/fsyncprobe",
             "//internal/pathdurability",
             "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:darwin": [
-            "//internal/fsyncprobe",
             "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:dragonfly": [
-            "//internal/fsyncprobe",
             "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:freebsd": [
-            "//internal/fsyncprobe",
             "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:illumos": [
-            "//internal/fsyncprobe",
             "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:ios": [
-            "//internal/fsyncprobe",
             "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:js": [
             "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:linux": [
-            "//internal/fsyncprobe",
             "//internal/pathdurability",
             "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:netbsd": [
-            "//internal/fsyncprobe",
             "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:openbsd": [
-            "//internal/fsyncprobe",
             "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:osx": [
@@ -3137,7 +3128,6 @@ go_test(
             "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:solaris": [
-            "//internal/fsyncprobe",
             "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:windows": [

@@ -192,10 +192,11 @@ func TestDoltFsyncLatencyCheck_Skips(t *testing.T) {
 // that as an error, which must read as skipped and not as a warning.
 func TestDoltFsyncLatencyCheck_MissingDataDirSkips(t *testing.T) {
 	dir := setupManagedDoltCity(t)
-	dataDir := filepath.Join(dir, ".beads", "dolt")
-	if err := os.RemoveAll(dataDir); err != nil {
+	if err := os.RemoveAll(filepath.Join(dir, ".beads", "dolt")); err != nil {
 		t.Fatal(err)
 	}
+	// With no .beads/dolt the data dir resolves to the pack state directory.
+	dataDir := resolveManagedDoltDataDir(dir)
 	c := NewDoltFsyncLatencyCheck(dir, false)
 	fakeFsyncProbe(c, fsyncprobe.Result{Status: fsyncprobe.StatusError, Error: "probe directory: no such file or directory"})
 

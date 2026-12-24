@@ -43,11 +43,18 @@ reachable=$(json_field ".server.reachable")
 running=$(json_field ".server.running")
 pid=$(json_field ".server.pid")
 port=$(json_field ".server.port")
+external=$(json_field ".server.external")
 latency=$(json_field ".server.latency_ms")
 
 case "$reachable" in
   true) exit 0 ;;
   false)
+    # A managed server that is up but silent is a different fault from one that
+    # is down: restarting it cannot fix stalled storage.
+    if [ "$running" = "true" ] && [ "$external" = "false" ]; then
+      echo "Dolt server is running but did not answer a 5 s probe (pid=${pid:-0} port=${port:-unknown}); a storage stall freezes every query; see docs/troubleshooting/dolt-storage-stalls.md" >&2
+      exit 1
+    fi
     echo "Dolt server unreachable: running=${running:-unknown} pid=${pid:-0} port=${port:-unknown} latency_ms=${latency:-0}" >&2
     exit 1
     ;;

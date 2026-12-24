@@ -57,9 +57,15 @@ func TestDoltHealthCheckFailsUnreachableReportWithUsefulMessage(t *testing.T) {
 	}
 }
 
+// healthCheckCommand is the health-check script with report on stdin.
+func healthCheckCommand(root, report string) *exec.Cmd {
+	cmd := exec.Command("sh", filepath.Join(root, "commands", "health-check", "run.sh"))
+	cmd.Stdin = strings.NewReader(report)
+	return cmd
+}
+
 func TestDoltHealthCheckPassesReachableReport(t *testing.T) {
 	root := repoRoot(t)
-	script := filepath.Join(root, "commands", "health-check", "run.sh")
 	input := `{
   "server": {
     "running": true,
@@ -70,8 +76,7 @@ func TestDoltHealthCheckPassesReachableReport(t *testing.T) {
   }
 }`
 
-	cmd := exec.Command("sh", script)
-	cmd.Stdin = strings.NewReader(input)
+	cmd := healthCheckCommand(root, input)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("health-check failed: %v\n%s", err, out)
@@ -83,7 +88,6 @@ func TestDoltHealthCheckPassesReachableReport(t *testing.T) {
 // the report itself passes through untouched.
 func TestDoltHealthCheckWordingByServerState(t *testing.T) {
 	root := repoRoot(t)
-	script := filepath.Join(root, "commands", "health-check", "run.sh")
 	const (
 		stalled = "Dolt server is running but did not answer a 5 s probe (pid=123 port=3311)"
 		down    = "Dolt server unreachable: running="
@@ -130,11 +134,10 @@ func TestDoltHealthCheckWordingByServerState(t *testing.T) {
 	for _, parser := range []string{"jq", "sed"} {
 		for _, tc := range cases {
 			t.Run(parser+"/"+tc.name, func(t *testing.T) {
-				cmd := exec.Command("sh", script)
+				cmd := healthCheckCommand(root, tc.report)
 				if parser == "sed" {
 					cmd.Env = append(os.Environ(), "PATH="+noJQ)
 				}
-				cmd.Stdin = strings.NewReader(tc.report)
 				var stdout, stderr strings.Builder
 				cmd.Stdout, cmd.Stderr = &stdout, &stderr
 				err := cmd.Run()

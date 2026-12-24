@@ -65,7 +65,7 @@ fsync_stall_env_ms() {
 
 # fsync_stall_error_ms prints the `gc doctor` error threshold, 5000 unless
 # GC_DOLT_FSYNC_ERROR_MS is a positive integer. The recover guard does not
-# read it; the doctor check that does is tracked in ga-dnqmzh.
+# read it; `gc doctor`'s dolt-fsync-latency check reads the same variable.
 fsync_stall_error_ms() {
     fsync_stall_env_ms GC_DOLT_FSYNC_ERROR_MS 5000
 }
