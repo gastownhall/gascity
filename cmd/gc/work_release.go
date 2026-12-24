@@ -235,14 +235,17 @@ func (s *releaseSeat) nameWorkStarted(raw string) {
 // keepsStarted reports whether the drain-ack release keeps b as the seat's
 // started work: its started records name it, or may, and it is on no
 // dispatch hold (hold:mayor, hold:external), whose claim goes back as it
-// always has (gas-kg6).
+// always has (gas-kg6). A decision-parked bead (beadmeta.DecisionLabel) is
+// deliberately not in this exception: its asker keeps the claim and resumes
+// when the answer lands, so a drain-ack must not hand it back to the pool.
 func (s releaseSeat) keepsStarted(b beads.Bead) bool {
 	return (s.recordedUnread || s.recorded[strings.TrimSpace(b.ID)]) && !beadmeta.HasDispatchHold(b.Labels)
 }
 
 // keepsNamedIdentity reports whether the drain-ack release keeps b because it
 // is assigned to the seat's configured named identity, on the same dispatch
-// hold exception as keepsStarted. It stays out of keepsStarted on purpose:
+// hold exception as keepsStarted (and, for the same reason, no decision-label
+// exception). It stays out of keepsStarted on purpose:
 // that one also decides whether a seat's own drain-ack is refused, and a
 // named seat holding only this kind of claim must still be able to ack.
 func (s releaseSeat) keepsNamedIdentity(b beads.Bead) bool {

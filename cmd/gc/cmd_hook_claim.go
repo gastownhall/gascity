@@ -2148,7 +2148,7 @@ func hookHeldStartedClaim(sessionID string, opts hookClaimOptions, ops hookClaim
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(b.Status), "in_progress") && hookClaimHasIdentity(b.Assignee, identities) &&
-			!beadmeta.HasDispatchHold(b.Labels) {
+			!beadmeta.HasServeExcludeLabel(b.Labels) {
 			return b, nil
 		}
 	}
@@ -2291,11 +2291,12 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 			!strings.EqualFold(strings.TrimSpace(sibling.Status), "open") ||
 			!hookClaimMatchesRoute(sibling, opts.RouteTargets) ||
 			// Pre-assignment is a decision about what to DO with a bead, and a
-			// canonical dispatch hold (beadmeta.DispatchHoldLabels) means the
-			// sibling's required next actor is, by construction, not this
-			// claimant — the same beadmeta.HasDispatchHold answer the hook's
-			// serve filter (isHeldHookCandidate) gives (gas-kg6, #6026).
-			beadmeta.HasDispatchHold(sibling.Labels) ||
+			// canonical dispatch hold or a decision label
+			// (beadmeta.ServeExcludeLabels) means the sibling's required next
+			// actor is, by construction, not this claimant — the same
+			// beadmeta.HasServeExcludeLabel answer the hook's serve filter
+			// (isNonWorkHookCandidate) gives (gas-kg6, #6026).
+			beadmeta.HasServeExcludeLabel(sibling.Labels) ||
 			// A pin runs the sibling in this seat's directory, so a sibling
 			// whose evidence binds it to another managed worktree is left
 			// routed for a seat in that worktree, as a fresh claim leaves it.

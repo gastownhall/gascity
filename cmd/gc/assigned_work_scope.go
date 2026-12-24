@@ -510,15 +510,15 @@ func readyAssignedFlagsForBeads(readyAssigned map[storeScopedBeadKey]bool, beadL
 }
 
 // assignedOpenWorkHeld reports whether b is OPEN assigned work parked on a
-// canonical dispatch hold (beadmeta.HasDispatchHold). Such a row is never work
-// for its assignee — the hook's serve filter (isHeldHookCandidate) strips it
-// before claiming — so it must never be wake demand either: counting it wakes a
-// session whose hook immediately drain-acks no_work, and the controller re-wakes
-// it on the next tick, forever.
+// dispatch hold or a decision label (beadmeta.HasServeExcludeLabel). Such a row
+// is never work for its assignee — the hook's serve filter
+// (isNonWorkHookCandidate) strips it before claiming — so it must never be wake
+// demand either: counting it wakes a session whose hook immediately drain-acks
+// no_work, and the controller re-wakes it on the next tick, forever.
 //
-// Only OPEN rows qualify. An in_progress held bead is a claimed ownership fact
-// and stays hold-transparent for demand/liveness accounting (ga-5736js), so its
-// owner remains visible to crash recovery.
+// Only OPEN rows qualify. An in_progress parked bead is a claimed ownership
+// fact and stays label-transparent for demand/liveness accounting (ga-5736js),
+// so its owner remains visible to crash recovery.
 func assignedOpenWorkHeld(b beads.Bead) bool {
-	return b.Status == "open" && beadmeta.HasDispatchHold(b.Labels)
+	return b.Status == "open" && beadmeta.HasServeExcludeLabel(b.Labels)
 }

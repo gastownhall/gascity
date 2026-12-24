@@ -244,10 +244,11 @@ func (p *ladderPass) standDownSeat(row beads.Bead, off workladder.Gate) {
 // outstanding is each seat's work (§6.2), by session ID, from today's three
 // predicates: its own trigger, open and unclaimed; exactly one ready
 // continuation pinned to it; and the in_progress claims it holds under a
-// current identity. Work on a dispatch hold (hold:mayor, hold:external) is
-// not the ladder's (owner ruling 2026-10-18): it stays with its agent,
-// unnudged, until the hold lifts, and then the ladder takes it up afresh. A
-// claim whose seat asked a person and waits on their decision
+// current identity. Work on a dispatch hold (hold:mayor, hold:external) or a
+// decision label (needs-decision) is not the ladder's (owner ruling
+// 2026-10-18): it stays with its agent, unnudged, until the park lifts, and
+// then the ladder takes it up afresh. A claim whose seat asked a person and
+// waits on their decision
 // (beadmeta.AwaitsHuman, read off the claim's own bead: the same bead ID can
 // exist in another store) is the ladder's only to nudge, an hour apart, or
 // a day apart while the seat's turns show its newest turn completed
@@ -259,7 +260,7 @@ func (p *ladderPass) outstanding(s *allocSummary, raw []beads.Bead) map[string][
 	out := make(map[string][]ladderTarget)
 	held := make(map[string]bool)
 	for _, b := range slices.Concat(s.AssignedWork, s.ReadyRouted) {
-		if beadmeta.HasDispatchHold(b.Labels) {
+		if beadmeta.HasServeExcludeLabel(b.Labels) {
 			held[b.ID] = true
 		}
 	}
@@ -339,7 +340,7 @@ func (p *ladderPass) trigger(snap idleClaimWorkSnapshot, row beads.Bead) (workla
 		return workladder.ClaimKey{}, false
 	}
 	w, ok := snap.byScope[key]
-	if !ok || !isUnclaimedTrigger(p.cfg, w) || beadmeta.HasDispatchHold(w.Labels) {
+	if !ok || !isUnclaimedTrigger(p.cfg, w) || beadmeta.HasServeExcludeLabel(w.Labels) {
 		return workladder.ClaimKey{}, false
 	}
 	return workladder.ClaimKey{Store: claimStoreRef(key.StoreRef), Bead: id}, true
@@ -354,7 +355,7 @@ func (p *ladderPass) triggerRecheck(id string) func() backstopResolution {
 		switch {
 		case err != nil:
 			return backstopResolutionHold
-		case !found || !isUnclaimedTrigger(p.cfg, b) || beadmeta.HasDispatchHold(b.Labels):
+		case !found || !isUnclaimedTrigger(p.cfg, b) || beadmeta.HasServeExcludeLabel(b.Labels):
 			return backstopResolutionClear
 		}
 		return backstopResolutionOutstanding
@@ -362,10 +363,10 @@ func (p *ladderPass) triggerRecheck(id string) func() backstopResolution {
 }
 
 // unlessHeld is res, a live re-read's verdict, except that work a dispatch
-// hold parks (b, the bead that read found) is clear: not the ladder's while
-// the hold stands.
+// hold or a decision label parks (b, the bead that read found) is clear: not
+// the ladder's while the park stands.
 func unlessHeld(res backstopResolution, b beads.Bead) backstopResolution {
-	if res == backstopResolutionOutstanding && beadmeta.HasDispatchHold(b.Labels) {
+	if res == backstopResolutionOutstanding && beadmeta.HasServeExcludeLabel(b.Labels) {
 		return backstopResolutionClear
 	}
 	return res
@@ -406,7 +407,7 @@ func (p *ladderPass) carriedRecheck(row beads.Bead, w workladder.Work) func() ba
 		switch {
 		case err != nil:
 			return backstopResolutionHold
-		case !found || !slices.Contains(currentSessionAssigneeIdentities(row), strings.TrimSpace(b.Assignee)) || beadmeta.HasDispatchHold(b.Labels):
+		case !found || !slices.Contains(currentSessionAssigneeIdentities(row), strings.TrimSpace(b.Assignee)) || beadmeta.HasServeExcludeLabel(b.Labels):
 			return backstopResolutionClear
 		}
 		status := "in_progress"
@@ -1105,8 +1106,8 @@ func (p *ladderPass) release(row beads.Bead, key workladder.ClaimKey, gen int64)
 		outcome = ladderReleaseGone // finished or moved since the snapshot: nothing to release, nothing to report
 	case len(hits) != 1:
 		outcome, why = ladderReleaseKept, fmt.Sprintf("%d live hits", len(hits))
-	case beadmeta.HasDispatchHold(hits[0].bead.Labels):
-		outcome = ladderReleaseGone // parked on a hold since the snapshot: not the ladder's
+	case beadmeta.HasServeExcludeLabel(hits[0].bead.Labels):
+		outcome = ladderReleaseGone // parked on a hold or decision since the snapshot: not the ladder's
 	case awaitsHuman(hits[0].bead, row.ID):
 		outcome = ladderReleaseGone // its seat asked a person since the snapshot: never released
 	case strings.TrimSpace(hits[0].bead.Metadata[beadmeta.SessionIDMetadataKey]) == strings.TrimSpace(row.ID):

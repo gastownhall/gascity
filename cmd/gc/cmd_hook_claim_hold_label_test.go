@@ -196,3 +196,116 @@ func TestFilterUnreadyHookCandidatesKeepsNonHoldLabels(t *testing.T) {
 			beadmeta.DispatchHoldLabels, got)
 	}
 }
+
+// TestHookClaimDoesNotServeDecisionLabel is the gc-snsf.144 regression: a bead
+// parked on the decision label (beadmeta.DecisionLabel) is waiting on an answer
+// its next actor has not given, so neither the crash-recovery resume nor the
+// pre-assigned promotion may hand it back to a worker as action=work.
+func TestHookClaimDoesNotServeDecisionLabel(t *testing.T) {
+	const parkedID = "gas-parked-decision"
+	cases := []struct {
+		name   string
+		status string
+		label  string
+	}{
+		{"in_progress bare", "in_progress", beadmeta.DecisionLabel},
+		{"in_progress question", "in_progress", "needs-decision:pick-a-machine"},
+		{"open bare", "open", beadmeta.DecisionLabel},
+		{"open question", "open", "needs-decision:pick-a-machine"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := func(string, string) (string, error) {
+				return `[` + heldWorkQueryRow(parkedID, tc.status, holdTestIdentity, tc.label) + `]`, nil
+			}
+			ops := hookClaimOps{
+				Runner: runner,
+				Claim: func(_ context.Context, _ string, _ []string, id, _ string) (beads.Bead, bool, error) {
+					t.Fatalf("store.Claim called for decision-parked bead %q; a bead waiting on an answer must never reach the claim mutation", id)
+					return beads.Bead{}, false, nil
+				},
+			}
+			var stdout, stderr bytes.Buffer
+			doHookClaim("bd ready --json", "/tmp/work", holdTestClaimOptions(), ops, &stdout, &stderr)
+
+			var result hookClaimJSONResult
+			if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+				t.Fatalf("stdout is not JSON: %v\nraw: %s", err, stdout.String())
+			}
+			if result.Action != "drain" || result.Reason != hookClaimReasonNoWork {
+				t.Fatalf("want action=drain reason=%s for a hook holding only a decision-parked bead, got action=%q reason=%q bead=%q",
+					hookClaimReasonNoWork, result.Action, result.Reason, result.BeadID)
+			}
+		})
+	}
+}
+
+// TestHookClaimSkipsDecisionLabelAndClaimsOrdinaryRoutedWork is the other half
+// of gc-snsf.144's proof: excluding the decision label must not strand ordinary
+// routed work behind it.
+func TestHookClaimSkipsDecisionLabelAndClaimsOrdinaryRoutedWork(t *testing.T) {
+	const (
+		parkedID = "gas-parked-decision"
+		routedID = "gas-ordinary-routed"
+	)
+	runner := func(string, string) (string, error) {
+		return `[
+			` + heldWorkQueryRow(parkedID, "in_progress", holdTestIdentity, beadmeta.DecisionLabel) + `,
+			{"id":"` + routedID + `","status":"open","issue_type":"task","assignee":"","labels":["lane:show"],"metadata":{"gc.routed_to":"` + holdTestIdentity + `"}}
+		]`, nil
+	}
+	claimedID := ""
+	ops := hookClaimOps{
+		Runner: runner,
+		Claim: func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
+			if id == parkedID {
+				t.Fatalf("store.Claim called for decision-parked bead %q; want ordinary routed bead %q", id, routedID)
+			}
+			claimedID = id
+			return beads.Bead{ID: id, Status: "in_progress", Assignee: assignee, Type: "task"}, true, nil
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	doHookClaim("bd ready --json", "/tmp/work", holdTestClaimOptions(), ops, &stdout, &stderr)
+
+	var result hookClaimJSONResult
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("stdout is not JSON: %v\nraw: %s", err, stdout.String())
+	}
+	if result.BeadID != routedID || result.Action != "work" {
+		t.Fatalf("want ordinary routed bead %q served as work, got action=%q reason=%q bead=%q",
+			routedID, result.Action, result.Reason, result.BeadID)
+	}
+	if claimedID != routedID {
+		t.Fatalf("store.Claim claimed %q, want %q", claimedID, routedID)
+	}
+}
+
+// TestFilterUnreadyHookCandidatesDropsDecisionLabels pins the shared defensive
+// filter directly, including the `needs-decision:<question>` prefix form and the
+// load-bearing negative controls around it.
+func TestFilterUnreadyHookCandidatesDropsDecisionLabels(t *testing.T) {
+	in := `[
+		{"id":"decision-bare","status":"open","labels":["` + beadmeta.DecisionLabel + `"]},
+		{"id":"decision-question","status":"open","labels":["needs-decision:pick-a-machine"]},
+		{"id":"decision-folded","status":"open","labels":["Needs-Decision:PICK"]},
+		{"id":"decision-adjacent","status":"open","labels":["needs-decision-adjacent"]},
+		{"id":"needs-mayor","status":"open","labels":["needs-mayor"]},
+		{"id":"plain","status":"open","labels":["lane:show"]}
+	]`
+	got := filterUnreadyHookCandidates(in, time.Now())
+
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(got), &rows); err != nil {
+		t.Fatalf("filtered output is not a JSON array: %v (output %q)", err, got)
+	}
+	want := []string{"decision-adjacent", "needs-mayor", "plain"}
+	if len(rows) != len(want) {
+		t.Fatalf("filterUnreadyHookCandidates kept %d rows, want %d: %s", len(rows), len(want), got)
+	}
+	for i, id := range want {
+		if rows[i]["id"] != id {
+			t.Fatalf("row %d id = %v, want %q (decision-parked beads drop, look-alike labels stay): %s", i, rows[i]["id"], id, got)
+		}
+	}
+}

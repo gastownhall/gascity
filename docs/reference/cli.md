@@ -3870,7 +3870,8 @@ stores.
 The flags mirror the "bd ready" contract the default work_query builds:
   gc ready --metadata-field "gc.routed_to=$target" --unassigned \
            --exclude-type=epic --exclude-label "hold:mayor" \
-           --exclude-label "hold:external" --exclude-label "human" \
+           --exclude-label "hold:external" --exclude-label "needs-decision" \
+           --exclude-label "human" \
            --json --limit=20
 
 Rows are emitted in canonical ready order (priority, created_at, id) unless

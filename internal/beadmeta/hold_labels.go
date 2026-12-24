@@ -75,18 +75,78 @@ func HasHumanLabel(labels []string) bool {
 	return false
 }
 
+// DecisionLabel is the label a bead carries while it waits on a decision its
+// next actor has not made yet — the city's "park it as needs-decision"
+// convention (a `needs-decision:<question>` variant names the question). A
+// worker cannot advance such a bead, so serving it back as work burns a turn
+// each time, which is exactly the loop a dispatch hold prevents.
+//
+// It is deliberately NOT a dispatch hold (absent from DispatchHoldLabels): that
+// list is fixed at the two canonical hold values, and the hold dimension's
+// `bd set-state` ownership is a different promise. The decision label also
+// answers a narrower question than a hold does. The asker KEEPS its claim and
+// resumes when the answer lands, so the release paths that hand a held claim
+// back (releaseSeat.keepsStarted, releaseSeat.keepsNamedIdentity, the
+// execution-stalled stop) stay hold-only. Only the WORK-SERVING paths exclude
+// it: the claim and every work query tier, the pool-demand serve rules, the
+// hook's serve filter, continuation-group pre-assignment, wake readiness, the
+// drain-ack claimability classifier and the route-restore lanes — the same
+// "what to DO" side of the split DispatchHoldLabels documents. The
+// assignee-scoped existence tiers (filterReadyByAssignee, pool accounting,
+// in_progress ownership) stay transparent to it, so the asker remains visible
+// to the pool and to crash recovery while it waits.
+const DecisionLabel = "needs-decision"
+
+// ServeExcludeLabels is the label set the WORK-SERVING paths refuse: the two
+// canonical dispatch holds plus the decision label. bd's --exclude-label
+// matches exactly, so the generated work-query flags carry the bare
+// DecisionLabel; the hook's serve filter (HasServeExcludeLabel) is the last word
+// and matches the `needs-decision:` prefix too, as it does for case-folded
+// holds. Route-scoped pool demand additionally excludes bd's native human label
+// (PoolDemandServeRules.ExcludeLabels); the hook does not post-filter human, so
+// it is not in this set.
+var ServeExcludeLabels = []string{HoldMayorLabel, HoldExternalLabel, DecisionLabel}
+
+// HasDecisionLabel reports whether labels carry DecisionLabel, bare or as the
+// `needs-decision:<question>` prefix form. It is trimmed and case-insensitive,
+// the way the hook's serve filter compares (a "Needs-Decision" row is stripped
+// by the hook, so it is not work either).
+func HasDecisionLabel(labels []string) bool {
+	for _, label := range labels {
+		label = strings.TrimSpace(label)
+		if strings.EqualFold(label, DecisionLabel) {
+			return true
+		}
+		if len(label) > len(DecisionLabel) &&
+			label[len(DecisionLabel)] == ':' &&
+			strings.EqualFold(label[:len(DecisionLabel)], DecisionLabel) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasServeExcludeLabel reports whether labels carry any label the work-serving
+// paths refuse: a canonical dispatch hold (HasDispatchHold) or a decision label
+// (HasDecisionLabel). It is the single predicate the hook's serve filter and the
+// controller gates that must agree with it answer with.
+func HasServeExcludeLabel(labels []string) bool {
+	return HasDispatchHold(labels) || HasDecisionLabel(labels)
+}
+
 // HasDispatchHold reports whether labels carry one of DispatchHoldLabels. It is
 // the label comparison the hold-aware WORK-SERVING decisions answer with: the
-// hook's serve filter (isHeldHookCandidate), continuation-group pre-assignment
-// (preassignHookContinuationGroup), and three controller gates over OPEN rows —
-// wake readiness and the keep-awake probe (both through assignedOpenWorkHeld)
-// and the drain-ack claimability classifier (classifyDemandRowClaimability).
-// So held OPEN assigned work is never wake readiness, keep-awake work or a
-// drain-ack strand, which ended the wake/drain loop where an on-demand named
-// session was re-woken every tick for assigned hold:external work its hook
-// drained past as no_work. The controller's route-restore lanes consult it too
-// (isDetachedHandoffOrphanCandidate, carriedPoolRoute): a held bead's empty
-// gc.routed_to is a parking decision, not a lost route, so it is not re-stamped.
+// hook's serve filter (isNonWorkHookCandidate, through HasServeExcludeLabel),
+// continuation-group pre-assignment (preassignHookContinuationGroup), and three
+// controller gates over OPEN rows — wake readiness and the keep-awake probe
+// (both through assignedOpenWorkHeld) and the drain-ack claimability classifier
+// (classifyDemandRowClaimability). So held OPEN assigned work is never wake
+// readiness, keep-awake work or a drain-ack strand, which ended the wake/drain
+// loop where an on-demand named session was re-woken every tick for assigned
+// hold:external work its hook drained past as no_work. The controller's
+// route-restore lanes consult it too (isDetachedHandoffOrphanCandidate,
+// carriedPoolRoute): a held bead's empty gc.routed_to is a parking decision, not
+// a lost route, so it is not re-stamped.
 //
 // Two demand paths do not consult it. Pool accounting
 // (filterAssignedWorkBeadsForPoolDemandAt) still counts a held OPEN assigned

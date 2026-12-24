@@ -232,8 +232,10 @@ func TestAssignedReadyHeldOnlyFallsThroughToRoutedTier(t *testing.T) {
 						assignedOpenRow("held", identity, hold),
 						routedOpenRow(),
 					})
-					assertServed(t, got, "routed")
-					if !strings.Contains(log, "--assignee="+identity+" --exclude-label hold:mayor --exclude-label hold:external --json --limit=1") {
+					if len(got) == 0 || got[0].ID != "routed" {
+						t.Fatalf("query served %+v, want the routed step first", got)
+					}
+					if !strings.Contains(log, "--assignee="+identity+" --exclude-label hold:mayor --exclude-label hold:external --exclude-label "+beadmeta.DecisionLabel+" --json --limit=1") {
 						t.Errorf("assigned-ready read for %s does not exclude the dispatch holds before its limit; reads:\n%s", identity, log)
 					}
 				})
@@ -337,7 +339,9 @@ func TestAssignedReadyHeldWispFallsThroughToRoutedTier(t *testing.T) {
 						got, log := runFilteredQueryWithWisps(t, assignedHoldPoolAgent().EffectiveWorkQueryFor(topo), assignedHoldSeatEnv(),
 							[]fakeReaderRow{routedOpenRow()},
 							[]fakeReaderRow{assignedOpenWisp("held-wisp", identity, dependencyCount, hold)})
-						assertServed(t, got, "routed")
+						if len(got) == 0 || got[0].ID != "routed" {
+							t.Fatalf("query served %+v, want the routed step first", got)
+						}
 						if !strings.Contains(log, "bd query") {
 							t.Errorf("the wisp probe never read the ephemeral tier; reads:\n%s", log)
 						}
@@ -419,6 +423,96 @@ func TestAssignedReadyWispStaysHumanTransparent(t *testing.T) {
 					t.Fatalf("query served %+v, want the %s-labeled wisp ahead of the routed step", got, label)
 				}
 			})
+		}
+	}
+}
+
+// TestAssignedReadyDecisionLabelFallsThroughToRoutedTier pins gc-snsf.144: a
+// bead parked on the decision label — bare, question form, or a case/space
+// variant — is not served by the assigned-ready tier on any reader shape, and
+// the ordinary routed step behind it still is. The bare value rides the bd-side
+// --exclude-label; the variants are dropped by the tier's post-read decision
+// filter, which is the half bd's exact flag cannot express.
+func TestAssignedReadyDecisionLabelFallsThroughToRoutedTier(t *testing.T) {
+	labels := map[string]string{
+		"bare":         beadmeta.DecisionLabel,
+		"question":     "needs-decision:pick-a-machine",
+		"case variant": " Needs-Decision:PICK ",
+	}
+	for topoName, topo := range assignedHoldTopologies() {
+		for identityName, identity := range assignedHoldSeatIdentities() {
+			for name, label := range labels {
+				t.Run(topoName+"/"+identityName+"/"+name, func(t *testing.T) {
+					got, log := runFilteredQuery(t, assignedHoldPoolAgent().EffectiveWorkQueryFor(topo), assignedHoldSeatEnv(), []fakeReaderRow{
+						assignedOpenRow("parked", identity, label),
+						routedOpenRow(),
+					})
+					assertServed(t, got, "routed")
+					if !strings.Contains(log, "--exclude-label "+beadmeta.DecisionLabel) {
+						t.Errorf("assigned-ready read does not exclude %q before its limit; reads:\n%s", beadmeta.DecisionLabel, log)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestAssignedReadyDecisionLabelDoesNotHideUnheldAssignment: for the bare label
+// the exclusion rides the reader ahead of its --limit=1, so a decision-parked
+// assignment that sorts first cannot hide an unheld one for the same identity.
+func TestAssignedReadyDecisionLabelDoesNotHideUnheldAssignment(t *testing.T) {
+	for topoName, topo := range map[string]QueryTopology{"bd": singleStoreTopology(), "federated": federatedTopology()} {
+		t.Run(topoName, func(t *testing.T) {
+			got, log := runFilteredQuery(t, assignedHoldPoolAgent().EffectiveWorkQueryFor(topo), assignedHoldSeatEnv(), []fakeReaderRow{
+				assignedOpenRow("parked-head", assignedHoldTestAlias, beadmeta.DecisionLabel),
+				assignedOpenRow("unheld", assignedHoldTestAlias),
+				routedOpenRow(),
+			})
+			if len(got) != 1 || got[0].ID != "unheld" {
+				t.Fatalf("query served %+v, want only the unheld assignment", got)
+			}
+			if strings.Contains(log, beadmeta.RoutedToMetadataKey+"=") {
+				t.Errorf("the routed tier ran although the assigned tier had work; reads:\n%s", log)
+			}
+		})
+	}
+}
+
+// TestRoutedPoolTierDoesNotServeDecisionLabel: the route-scoped pool-demand tier
+// (bare label via the flag, question form via the post-read filter) skips the
+// decision-parked routed bead and serves the ordinary routed one.
+func TestRoutedPoolTierDoesNotServeDecisionLabel(t *testing.T) {
+	labels := map[string]string{
+		"bare":     beadmeta.DecisionLabel,
+		"question": "needs-decision:pick-a-machine",
+	}
+	for topoName, topo := range assignedHoldTopologies() {
+		for name, label := range labels {
+			t.Run(topoName+"/"+name, func(t *testing.T) {
+				parked := routedOpenRow()
+				parked.ID = "parked-routed"
+				parked.Labels = []string{label}
+				got, _ := runFilteredQuery(t, assignedHoldPoolAgent().EffectiveWorkQueryFor(topo), assignedHoldSeatEnv(), []fakeReaderRow{
+					parked,
+					routedOpenRow(),
+				})
+				assertServed(t, got, "routed")
+			})
+		}
+	}
+}
+
+// TestAssignedReadyScriptsCarryDecisionLabelExclusion pins the generator: the
+// bd-side flag and the prefix-aware post-read filter are both present on every
+// reader shape.
+func TestAssignedReadyScriptsCarryDecisionLabelExclusion(t *testing.T) {
+	for topoName, topo := range assignedHoldTopologies() {
+		got := standardAssignedReadyWorkQueryScript(topo)
+		if want := `--exclude-label "` + beadmeta.DecisionLabel + `"`; !strings.Contains(got, want) {
+			t.Errorf("%s: assigned-ready script missing %q: %q", topoName, want, got)
+		}
+		if want := `startswith("` + beadmeta.DecisionLabel + `:")`; !strings.Contains(got, want) {
+			t.Errorf("%s: assigned-ready script missing the prefix-aware decision filter %q: %q", topoName, want, got)
 		}
 	}
 }
