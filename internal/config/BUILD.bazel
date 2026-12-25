@@ -193,6 +193,7 @@ go_test(
         "resolve_args_append_test.go",
         "resolve_test.go",
         "resolved_cache_test.go",
+        "resume_wrapper_alias_test.go",
         "retired_key_test.go",
         "revision_test.go",
         "rig_federation_test.go",
