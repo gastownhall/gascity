@@ -130,6 +130,17 @@ const codexTurnStatusRows = 6
 // A Codex pane with no composer on screen cannot be read that way and falls
 // back to Codex's indicator anywhere in lines. Every other family keeps
 // paneContainsBusyIndicator.
+//
+// codex-cli 0.180.0 draws a U+2500 rule on the row above the composer and the
+// row below it when the terminal may use color. A blank row sits behind the
+// upper rule, and the status row (titled "Working", "Waiting for background
+// terminal", "Escalating…", or another label, each carrying "esc to interrupt")
+// is above that blank. A scan that treats the rule as the status block stops
+// on the blank and misses the row. While an answer is streaming there is no
+// status row at all: the footer under the lower rule says "esc to interrupt",
+// and an idle footer says "? for shortcuts". Both reads stay on the live
+// composer's own rows. The upward scan still stops at a blank, so a status
+// row left in the transcript does not count.
 func paneShowsRunningTurn(lines []string, family string) bool {
 	if family != "codex" {
 		return paneContainsBusyIndicator(lines)
@@ -144,7 +155,13 @@ func paneShowsRunningTurn(lines []string, family string) bool {
 	if composer < 0 {
 		return slices.ContainsFunc(lines, func(line string) bool { return strings.Contains(line, codexBusy) })
 	}
+	if codexComposerFooterBusy(lines, composer) {
+		return true
+	}
 	row := composer - 1
+	if row >= 0 && codexComposerFrameLine(lines[row]) {
+		row--
+	}
 	for row >= 0 && strings.TrimSpace(lines[row]) == "" {
 		row--
 	}
@@ -168,6 +185,41 @@ func paneShowsRunningTurn(lines []string, family string) bool {
 	}
 	for n := 0; row >= 0 && n < codexTurnStatusRows && strings.TrimSpace(lines[row]) != ""; row, n = row-1, n+1 {
 		if strings.Contains(lines[row], codexBusy) {
+			return true
+		}
+	}
+	return false
+}
+
+// codexComposerFrameLine reports whether line is the horizontal rule
+// codex-cli 0.180.0 draws against the live composer: U+2500 only, once the
+// indent is trimmed. A transcript row that merely contains the character
+// does not count.
+func codexComposerFrameLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	for _, r := range trimmed {
+		if r != '─' {
+			return false
+		}
+	}
+	return true
+}
+
+// codexComposerFooterBusy reports whether the live composer's footer, the
+// non-blank rows under it after its lower frame rule, says a turn is
+// running. The scan stops at the first blank row and at codexTurnStatusRows,
+// so it cannot reach a later transcript. Idle chrome says "? for shortcuts"
+// and does not match.
+func codexComposerFooterBusy(lines []string, composer int) bool {
+	row := composer + 1
+	if row < len(lines) && codexComposerFrameLine(lines[row]) {
+		row++
+	}
+	for n := 0; row < len(lines) && n < codexTurnStatusRows && strings.TrimSpace(lines[row]) != ""; row, n = row+1, n+1 {
+		if strings.Contains(lines[row], "esc to interrupt") {
 			return true
 		}
 	}

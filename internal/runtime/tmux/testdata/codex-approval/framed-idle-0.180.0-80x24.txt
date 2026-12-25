@@ -1,0 +1,11 @@
+› Show the last result
+
+• The turn finished.
+
+The composer is ready for the next message.
+
+────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────
+  gpt-6.1-sol low · ~/work
+  ← for agents · ? for shortcuts

@@ -1,0 +1,11 @@
+• Working (1m 14s • esc to interrupt) · 1 background terminal running
+
+• Queued follow-up inputs
+  ↳ After the command finishes, report the result.
+    shift+← edit last queued message
+
+────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────
+  gpt-6.1-sol low · ~/work
+  ← for agents · ? for shortcuts

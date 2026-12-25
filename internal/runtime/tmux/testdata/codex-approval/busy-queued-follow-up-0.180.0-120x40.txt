@@ -12,5 +12,5 @@
 
 › Ask Codex to do anything
 
-  GPT-6.1 Sol high · /mnt/data1/gc-scratch/ga-f43g6/repro · Run delivery regression test
+  GPT-6.1 Sol high · ~/work/repro · Run delivery regression test
   ← for agents · ? for shortcuts
