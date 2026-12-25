@@ -2,8 +2,6 @@ package scripts_test
 
 import (
 	"maps"
-	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -236,47 +234,53 @@ func TestMacRegressionManualDispatchRequiresAFullSourceSHA(t *testing.T) {
 	}
 }
 
+// macSourceFixture builds gastownhall/gascity under the working directory and
+// prints the commit each case asks for. Only the fork pull request's commit is
+// outside every branch and tag, as a fork's commit is.
+const macSourceFixture = `
+repo=gastownhall/gascity
+git init --quiet --initial-branch=main "$repo"
+tree=$(git -C "$repo" mktree </dev/null)
+commit() { git -C "$repo" commit-tree "$tree" -m "$@"; }
+older=$(commit older)
+head=$(commit head -p "$older")
+own=$(commit own -p "$older")
+tagged=$(commit tagged -p "$older")
+fork=$(commit fork -p "$older")
+git -C "$repo" update-ref refs/heads/main "$head"
+git -C "$repo" update-ref refs/heads/fix/own "$own"
+git -C "$repo" update-ref refs/tags/v1 "$tagged"
+git -C "$repo" update-ref refs/pull/71/head "$fork"
+printf '%s=%s\n' \
+  'older default branch commit' "$older" \
+  'default branch head' "$head" \
+  'own branch head' "$own" \
+  'own tag only' "$tagged" \
+  'fork pull request' "$fork"
+`
+
 // macSourceServer builds a local stand-in for the repository host and returns
-// its root URL and the commits each case asks for. Only "fork pull request"
-// is outside every branch and tag, as a fork's commit is.
+// its root URL and the fixture's commits by case name.
 func macSourceServer(t *testing.T) (string, map[string]string) {
 	t.Helper()
 	server := t.TempDir()
-	repo := filepath.Join(server, "gastownhall", "gascity")
-	git := func(args ...string) string {
-		cmd := exec.Command("git", append([]string{"-C", server}, args...)...)
-		cmd.Env = append(cmd.Environ(),
-			"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
-			"GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=fixture@example.com",
-			"GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=fixture@example.com")
-		out, err := cmd.Output()
-		if err != nil {
-			t.Fatalf("git %v: %v", args, err)
-		}
-		return strings.TrimSpace(string(out))
+	out, err := runWorkflowStepScript(t, server, macSourceFixture, map[string]string{
+		"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+		"GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.com",
+		"GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.com",
+	})
+	if err != nil {
+		t.Fatalf("build the source fixture: %v\n%s", err, out)
 	}
-	git("init", "--quiet", "--initial-branch=main", repo)
-	tree := git("-C", repo, "mktree")
-	commit := func(message, ref string, parents ...string) string {
-		args := []string{"-C", repo, "commit-tree", tree, "-m", message}
-		for _, parent := range parents {
-			args = append(args, "-p", parent)
+	commits := map[string]string{"unknown commit": strings.Repeat("c", 40)}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		name, sha, ok := strings.Cut(line, "=")
+		if !ok {
+			t.Fatalf("source fixture line %q", line)
 		}
-		sha := git(args...)
-		if ref != "" {
-			git("-C", repo, "update-ref", ref, sha)
-		}
-		return sha
+		commits[name] = sha
 	}
-	older := commit("older", "")
-	return "file://" + server, map[string]string{
-		"older default branch commit": older,
-		"default branch head":         commit("head", "refs/heads/main", older),
-		"own branch head":             commit("own", "refs/heads/fix/own", older),
-		"own tag only":                commit("tagged", "refs/tags/v1", older),
-		"fork pull request":           commit("fork", "refs/pull/71/head", older),
-		"unknown commit":              strings.Repeat("c", 40),
-	}
+	return "file://" + server, commits
 }
 
 // A fork's commit can be fetched by SHA through this repository, so neither an
