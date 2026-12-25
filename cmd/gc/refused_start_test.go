@@ -521,6 +521,29 @@ func TestNamedStartClearsTheStampOfADependencyBlockedTrigger(t *testing.T) {
 	})
 }
 
+// The blocked verdict comes from the cache of the store that owns the trigger.
+// In a split city that can be the binding: a graph step waits on a dependency
+// there, and only the binding's cache says so.
+func TestNamedStartClearsTheStampOfADependencyBlockedStepInTheBinding(t *testing.T) {
+	c := newRefusedWorkCity(t, true, namedWorkerSession, nil)
+	binding := c.graphBeadStore().Store
+	cache, ok := binding.(*beads.CachingStore)
+	if !ok {
+		t.Fatalf("the graph binding is %T, want the controller's cache", binding)
+	}
+	step, err := cache.Backing().Create(beads.Bead{Title: "step", Type: "task", Status: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockOnGate(t, cache.Backing(), cache, step.ID)
+	named := c.namedWorker(t, step.ID)
+	c.ticks(t, 1)
+	c.requireStarted(t, unrestrictedCodex)
+	if got := c.row(t, named.ID).Metadata[beadmeta.TriggerBeadIDMetadataKey]; got != "" {
+		t.Errorf("the named session keeps the stamp of the blocked step %q", got)
+	}
+}
+
 // unreadableCache is a bead cache whose cached by-id reads fail.
 type unreadableCache struct {
 	*beads.CachingStore
