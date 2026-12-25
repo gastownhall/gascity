@@ -70,6 +70,11 @@ type codexTurnPane struct {
 	// scrollback is history above the pane's live screen, as a 120-row
 	// capture returns it.
 	scrollback []string
+	// frame draws the codex-cli 0.180.0 composer rules a color terminal puts
+	// on the rows touching the composer. A streaming turn, whose Working row
+	// is still hidden, puts "esc to interrupt" in the footer under the
+	// composer; an idle footer says "? for shortcuts".
+	frame bool
 	// buffers holds tmux paste buffers loaded with load-buffer.
 	buffers map[string]string
 
@@ -234,7 +239,8 @@ func (f *codexTurnPane) abortTurn() {
 
 func (f *codexTurnPane) render(escapes bool) []string {
 	lines := append(slices.Clone(f.scrollback), ">_ OpenAI Codex (v0.162.1)", "")
-	if f.running && time.Since(f.turnStart) >= f.busyHiddenFor {
+	workingVisible := f.running && time.Since(f.turnStart) >= f.busyHiddenFor
+	if workingVisible {
 		lines = append(lines, "• Working (1s • esc to interrupt)", "")
 	}
 	if rows := strings.Split(f.draft, "\n"); len(rows) > codexComposerRows {
@@ -251,6 +257,14 @@ func (f *codexTurnPane) render(escapes bool) []string {
 			placeholder = "\x1b[2m" + placeholder + "\x1b[22m"
 		}
 		composer = codexPromptPrefix + placeholder
+	}
+	if f.frame {
+		rule := strings.Repeat("─", 40)
+		footer := "  ← for agents · ? for shortcuts"
+		if f.running && !workingVisible {
+			footer = "  ← for agents · esc to interrupt"
+		}
+		return append(lines, rule, composer, rule, "  gpt-6.1-sol low · ~/work", footer)
 	}
 	return append(lines, composer, "", "  gpt-6.1-sol low · ~/w")
 }
