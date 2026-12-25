@@ -175,6 +175,7 @@ go_test(
         "pack_test.go",
         "pack_upstreams_test.go",
         "patch_test.go",
+        "permission_followup_test.go",
         "permission_settings_test.go",
         "pricing_registry_test.go",
         "pricing_test.go",

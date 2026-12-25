@@ -213,6 +213,7 @@ go_test(
         "pending_create_lease_test.go",
         "pending_interaction_queue_test.go",
         "pending_question_test.go",
+        "permission_followup_test.go",
         "priming_lifetime_gate_test.go",
         "priming_markers_test.go",
         "productmetrics_child_env_test.go",

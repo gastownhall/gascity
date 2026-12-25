@@ -409,6 +409,10 @@ func TestPackV2ImportsScript(t *testing.T) {
 	testscript.Run(t, newTestscriptParams(t, filepath.Join("testdata", "pack-v2-imports.txtar")))
 }
 
+func TestPermissionFollowupExplainScript(t *testing.T) {
+	testscript.Run(t, newTestscriptParams(t, filepath.Join("testdata", "permission-followup-explain.txtar")))
+}
+
 // TestBdPassthroughWalkUpScript pins gc bd's routing for the walk-up shape,
 // which in-process tests cannot reach (test binaries refuse ambient discovery).
 func TestBdPassthroughWalkUpScript(t *testing.T) {

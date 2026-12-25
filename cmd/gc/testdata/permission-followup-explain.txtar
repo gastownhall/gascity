@@ -1,0 +1,28 @@
+# Explain the actual resolved chain through the CLI, without starting a provider.
+env GC_BEADS=file
+env GC_DOLT=skip
+env GC_SESSION=fake
+
+cd $WORK/city
+exec gc config explain --provider reviewed-codex
+stdout 'unrestricted \(not applied\)'
+stdout 'replaced by --approve-for-me in providers.reviewed-codex'
+
+exec gc config explain --provider restricted-claude
+stdout 'unrestricted \(not applied\)'
+stdout 'replaced by --restricted in providers.restricted-claude'
+
+-- city/.gc/.keep --
+-- city/city.toml --
+[workspace]
+name = "permission-tests"
+
+[providers.reviewed-codex]
+base = "builtin:codex"
+args_append = ["--approve-for-me"]
+path_check = "true"
+
+[providers.restricted-claude]
+base = "builtin:claude"
+args_append = ["--restricted"]
+path_check = "true"
