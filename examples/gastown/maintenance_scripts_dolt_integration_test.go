@@ -433,6 +433,8 @@ func TestReaperStaleIssueCloseSkipsDurableExtmsgRecordsRealDolt(t *testing.T) {
 	var seed strings.Builder
 	seed.WriteString("INSERT INTO issues (id, title, status, issue_type, priority, created_at, updated_at, assignee, metadata) VALUES\n")
 	seed.WriteString("  ('ord-stale', 'ordinary stale task', 'open', 'task', 2, '2020-01-01 00:00:00', '2020-01-01 00:00:00', '', '{}')")
+	seed.WriteString(",\n  ('ord-stale-2', 'another stale task', 'open', 'task', 2, '2020-01-01 00:00:00', '2020-01-01 00:00:00', '', '{}')")
+	seed.WriteString(",\n  ('kept-stale', 'kept record', 'open', 'task', 2, '2020-01-01 00:00:00', '2020-01-01 00:00:00', '', '{}'),\n  ('episode-stale', 'episode', 'open', 'startup-health-episode', 2, '2020-01-01 00:00:00', '2020-01-01 00:00:00', '', '{}')")
 	for id := range durableLabels {
 		fmt.Fprintf(&seed, ",\n  ('%s', 'durable extmsg record', 'open', 'task', 2, '2020-01-01 00:00:00', '2020-01-01 00:00:00', '', '{}')", id)
 	}
@@ -440,6 +442,7 @@ func TestReaperStaleIssueCloseSkipsDurableExtmsgRecordsRealDolt(t *testing.T) {
 	for id, label := range durableLabels {
 		fmt.Fprintf(&seed, ",\n  ('%s', '%s')", id, label)
 	}
+	seed.WriteString(",\n  ('kept-stale', 'keep:record')")
 	// Decoy: a durable label for the rig's ordinary row lives only in citydb.
 	seed.WriteString(",\n  ('rig-ord', 'gc:extmsg-group');\n")
 	// A live task blocked by a wisp: its dependency row has a NULL
@@ -510,19 +513,28 @@ exit 0
 `)
 
 	env := map[string]string{
-		"BD_CALL_LOG":        bdLog,
-		"ESCALATE_CALL_LOG":  escalateLog,
-		"GC_ESCALATE_SCRIPT": escalateScript,
-		"GC_CITY":            cityDir,
-		"GC_CITY_PATH":       cityDir,
-		"GC_DOLT_HOST":       "127.0.0.1",
-		"GC_DOLT_PORT":       fmt.Sprintf("%d", port),
-		"GC_DOLT_USER":       "root",
-		"GC_DOLT_PASSWORD":   "",
-		"FAKE_RIG_LIST_JSON": `{"rigs":[{"name":"my-rig","hq":false}]}`,
-		"FAKE_SCOPE_DBS":     "city=citydb rig:my-rig=my-rig",
-		"PATH":               binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"GC_REAPER_STALE_ISSUE_EXEMPT_LABELS": " , keep:record, ",
+		"GC_REAPER_STALE_ISSUE_BURST_MAX":     "1",
+		"BD_CALL_LOG":                         bdLog,
+		"ESCALATE_CALL_LOG":                   escalateLog,
+		"GC_ESCALATE_SCRIPT":                  escalateScript,
+		"GC_CITY":                             cityDir,
+		"GC_CITY_PATH":                        cityDir,
+		"GC_DOLT_HOST":                        "127.0.0.1",
+		"GC_DOLT_PORT":                        fmt.Sprintf("%d", port),
+		"GC_DOLT_USER":                        "root",
+		"GC_DOLT_PASSWORD":                    "",
+		"FAKE_RIG_LIST_JSON":                  `{"rigs":[{"name":"my-rig","hq":false}]}`,
+		"FAKE_SCOPE_DBS":                      "city=citydb rig:my-rig=my-rig",
+		"PATH":                                binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
 	}
+	env["GC_REAPER_DRY_RUN"] = "1"
+	dryOut, err := runScriptResult(t, coreScriptPath("reaper.sh"), env)
+	if err != nil || !strings.Contains(string(dryOut), "would_hold_stale_issues:2") || !strings.Contains(string(dryOut), "ord-stale-2") || strings.Contains(string(dryOut), "kept-stale") || strings.Contains(string(dryOut), "episode-stale") {
+		t.Fatalf("dry run counted or listed protected records: %v\n%s", err, dryOut)
+	}
+	delete(env, "GC_REAPER_DRY_RUN")
+	env["GC_REAPER_STALE_ISSUE_BURST_ACK"] = "2"
 	reaperOut, err := runScriptResult(t, coreScriptPath("reaper.sh"), env)
 	if err != nil {
 		t.Fatalf("reaper.sh failed: %v\n%s", err, reaperOut)
@@ -547,7 +559,7 @@ exit 0
 	if err != nil {
 		t.Fatalf("ReadFile(bd log): %v\nescalations:\n%s", err, escalateData)
 	}
-	if !strings.Contains(string(bdData), "close ord-stale --reason stale:auto-closed by reaper") {
+	if !strings.Contains(string(bdData), "--reason stale:auto-closed by reaper") {
 		t.Fatalf("reaper did not close the ordinary stale issue:\nbd calls:\n%s\nescalations:\n%s", bdData, escalateData)
 	}
 	for id := range durableLabels {
@@ -556,7 +568,7 @@ exit 0
 		}
 	}
 
-	want := map[string]string{"ord-stale": "closed"}
+	want := map[string]string{"ord-stale": "closed", "ord-stale-2": "closed", "kept-stale": "open", "episode-stale": "open"}
 	for id := range durableLabels {
 		want[id] = "open"
 	}

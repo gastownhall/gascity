@@ -132,6 +132,9 @@ DRY_RUN="${GC_REAPER_DRY_RUN:-}"
 # off. An ACK or a max set in the order's env ([order.env], or the env of an
 # [[orders.overrides]] entry) applies to every run until it is removed, so an
 # ACK left there releases any later burst of that size unseen.
+# Optional comma-separated labels to exclude from step 5. Empty items and
+# surrounding whitespace are ignored; an invalid item skips the whole step.
+STALE_ISSUE_EXEMPT_LABELS="${GC_REAPER_STALE_ISSUE_EXEMPT_LABELS:-}"
 STALE_ISSUE_BURST_MAX="${GC_REAPER_STALE_ISSUE_BURST_MAX:-25}"
 case "$STALE_ISSUE_BURST_MAX" in ''|*[!0-9]*) STALE_ISSUE_BURST_MAX=25 ;; esac
 # Kept as given: stale_issue_burst_acknowledged reports an ACK that is not a
@@ -297,6 +300,24 @@ scope_anomaly() {
     record_anomaly "${SCOPE_DB:-$SCOPE_LABEL}" "$@"
 }
 
+# Build SQL only from fully validated labels; never interpolate the raw value.
+build_stale_issue_exempt_labels() {
+    local LC_ALL=C
+    local remaining="$STALE_ISSUE_EXEMPT_LABELS" item
+    STALE_ISSUE_EXEMPT_SQL=""
+    while :; do
+        item=${remaining%%,*}
+        item="${item#"${item%%[![:space:]]*}"}"
+        item="${item%"${item##*[![:space:]]}"}"
+        if [ -n "$item" ]; then
+            [[ "$item" =~ ^[A-Za-z0-9._:/-]+$ ]] || return 1
+            STALE_ISSUE_EXEMPT_SQL="$STALE_ISSUE_EXEMPT_SQL, '$item'"
+        fi
+        [[ "$remaining" == *,* ]] || break
+        remaining=${remaining#*,}
+    done
+}
+
 # stale_issue_burst_over_max <count> reports whether <count> stale issues are
 # more than Step 5's burst guard lets one run close.
 stale_issue_burst_over_max() {
@@ -334,7 +355,7 @@ stale_issue_burst_acknowledged() {
 stale_issue_burst_list() {
     local ids
     ids=$(printf '%s\n' "$3" | awk -F, '$1 != "" { print $1 }')
-    echo "reaper: $1 $2 stale issue(s) in ${SCOPE_DB:-$SCOPE_LABEL}, over GC_REAPER_STALE_ISSUE_BURST_MAX=$STALE_ISSUE_BURST_MAX: $(sanitize_output "$ids"). Once you have reviewed them, release exactly this burst with: gc order run reaper --var GC_REAPER_STALE_ISSUE_BURST_ACK=$2" >&2
+    echo "reaper: $1 $2 stale issue(s) in ${SCOPE_DB:-$SCOPE_LABEL}, over GC_REAPER_STALE_ISSUE_BURST_MAX=$STALE_ISSUE_BURST_MAX: $(sanitize_output "$ids"). To protect records permanently, set GC_REAPER_STALE_ISSUE_EXEMPT_LABELS. Once you have reviewed them, release exactly this burst with: gc order run reaper --var GC_REAPER_STALE_ISSUE_BURST_ACK=$2" >&2
 }
 
 # stale_issue_burst_held <count> <rows> reports whether Step 5's burst guard
@@ -352,7 +373,7 @@ stale_issue_burst_held() {
     fi
     stale_issue_burst_list held "$count" "$2"
     order_outcome_scope_skipped "${SCOPE_LABEL:-city}" "step 5 held $count stale issue(s) over GC_REAPER_STALE_ISSUE_BURST_MAX=$STALE_ISSUE_BURST_MAX; none was closed"
-    scope_anomaly "stale-issue burst held=$count: that many open issues are stale (no update in $STALE_ISSUE_AGE), more than GC_REAPER_STALE_ISSUE_BURST_MAX=$STALE_ISSUE_BURST_MAX, so the reaper closed none of them. A burst this size usually means step 5 was starved (see budget_skipped in earlier reaper summaries) or something just released it, such as a storage split. Review them (\`gc order run reaper\` lists them), then release them for one run with \`gc order run reaper --var GC_REAPER_STALE_ISSUE_BURST_ACK=$count\`: it closes a burst of exactly that count and holds one whose count has moved. Or raise GC_REAPER_STALE_ISSUE_BURST_MAX. An ACK or a max set in [order.env] or an [[orders.overrides]] env applies to every run until removed, so an ACK left there releases any later burst of that size unseen"
+    scope_anomaly "stale-issue burst held=$count: that many open issues are stale (no update in $STALE_ISSUE_AGE), more than GC_REAPER_STALE_ISSUE_BURST_MAX=$STALE_ISSUE_BURST_MAX, so the reaper closed none of them. A burst this size usually means step 5 was starved (see budget_skipped in earlier reaper summaries) or something just released it, such as a storage split. Review them (\`gc order run reaper\` lists them), then release them for one run with \`gc order run reaper --var GC_REAPER_STALE_ISSUE_BURST_ACK=$count\`: it closes a burst of exactly that count and holds one whose count has moved. Set GC_REAPER_STALE_ISSUE_EXEMPT_LABELS to protect labels permanently, or raise GC_REAPER_STALE_ISSUE_BURST_MAX. An ACK or a max set in [order.env] or an [[orders.overrides]] env applies to every run until removed, so an ACK left there releases any later burst of that size unseen"
     return 0
 }
 
@@ -1205,13 +1226,16 @@ reap_scope() {
     # records, TTL-stamped beads and beads with an active dependency in either
     # direction). Only the city scope's issues are auto-closed; stale rig
     # issues are counted as skipped.
-    if get_sql_rows "stale issue" "
+    if ! build_stale_issue_exempt_labels; then
+        order_outcome_scope_skipped "${SCOPE_LABEL:-city}" "step 5 skipped: invalid GC_REAPER_STALE_ISSUE_EXEMPT_LABELS"
+        scope_anomaly "step 5 skipped: invalid GC_REAPER_STALE_ISSUE_EXEMPT_LABELS=$(sanitize_output "$STALE_ISSUE_EXEMPT_LABELS"); no stale issues were closed"
+    elif get_sql_rows "stale issue" "
         SELECT id, CASE WHEN COALESCE(assignee, '') = '' THEN 'bare' ELSE 'force' END
         FROM \`$DB\`.issues
         WHERE status IN ('open', 'in_progress')
         AND updated_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL $STALE_AGE_H HOUR)
         AND priority > 1
-        AND issue_type != 'epic'
+        AND issue_type NOT IN ('epic', 'startup-health-episode')
         AND (
             JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.expires_at')) IS NULL
             OR JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.expires_at')) = ''
@@ -1225,7 +1249,7 @@ reap_scope() {
                 'gc:extmsg-binding',
                 'gc:extmsg-membership',
                 'gc:extmsg-transcript-state',
-                'gc:extmsg-transcript'
+                'gc:extmsg-transcript'$STALE_ISSUE_EXEMPT_SQL
             )
         )
         AND id NOT IN (
