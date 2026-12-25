@@ -144,6 +144,7 @@ func TestResolveSessionCommand_ForkLaunch(t *testing.T) {
 	tests := []struct {
 		name       string
 		command    string
+		noKey      bool
 		parentSID  string
 		rp         *config.ResolvedProvider
 		firstStart bool
@@ -182,6 +183,7 @@ func TestResolveSessionCommand_ForkLaunch(t *testing.T) {
 		{
 			name:    "first start without session id flag keeps launch command",
 			command: "gc-runtime-nomad start",
+			noKey:   true,
 			rp: &config.ResolvedProvider{
 				Name:          "nomad-worker",
 				ResumeCommand: "gc-runtime-nomad provision",
@@ -218,9 +220,72 @@ func TestResolveSessionCommand_ForkLaunch(t *testing.T) {
 			if command == "" {
 				command = "claude"
 			}
-			got := resolveSessionCommand(command, "gc-key", tc.parentSID, tc.rp, tc.firstStart, tc.forceFresh)
+			sessionKey := "gc-key"
+			if tc.noKey {
+				sessionKey = ""
+			}
+			got := resolveSessionCommand(command, sessionKey, tc.parentSID, tc.rp, tc.firstStart, tc.forceFresh)
 			if got != tc.want {
 				t.Errorf("resolveSessionCommand = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestBuildPreparedStart_ResumeOnlyProviderFreshVersusSavedKey pins the launch
+// of a provider that can resume but cannot bind a caller-chosen session ID: a
+// first start resumes a saved key and launches bare without one, and a
+// forced-fresh wake launches bare and is not recorded as a resume.
+func TestBuildPreparedStart_ResumeOnlyProviderFreshVersusSavedKey(t *testing.T) {
+	tests := []struct {
+		name        string
+		sessionKey  string
+		wakeMode    string
+		wantCommand string
+		wantResumed bool
+	}{
+		{name: "saved key resumes", sessionKey: "k-1", wantCommand: "agent --resume k-1", wantResumed: true},
+		{name: "no key launches bare", wantCommand: "agent"},
+		{name: "forced fresh ignores the saved key", sessionKey: "k-1", wakeMode: "fresh", wantCommand: "agent"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			meta := map[string]string{
+				"session_name": "worker",
+				"template":     "worker",
+				"state":        "asleep",
+			}
+			if tc.sessionKey != "" {
+				meta["session_key"] = tc.sessionKey
+			}
+			if tc.wakeMode != "" {
+				meta["wake_mode"] = tc.wakeMode
+			}
+			session, err := store.Create(beads.Bead{
+				Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: meta,
+			})
+			if err != nil {
+				t.Fatalf("Create(session): %v", err)
+			}
+			candidate := startCandidate{
+				info: sessiontest.SeedBead(t, session),
+				tp: TemplateParams{
+					TemplateName:     "worker",
+					SessionName:      "worker",
+					Command:          "agent",
+					ResolvedProvider: &config.ResolvedProvider{Name: "codex", ResumeFlag: "--resume", ResumeStyle: "flag"},
+				},
+			}
+			prepared, _, err := buildPreparedStart(candidate, &config.City{}, store)
+			if err != nil {
+				t.Fatalf("buildPreparedStart: %v", err)
+			}
+			if prepared.cfg.Command != tc.wantCommand {
+				t.Errorf("command = %q, want %q", prepared.cfg.Command, tc.wantCommand)
+			}
+			if prepared.resumed != tc.wantResumed {
+				t.Errorf("resumed = %v, want %v", prepared.resumed, tc.wantResumed)
 			}
 		})
 	}

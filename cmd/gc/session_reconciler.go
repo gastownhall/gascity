@@ -6994,9 +6994,10 @@ func resetConfiguredNamedSessionForConfigDriftInfo(
 	// provider with session_id_flag can be told "create a conversation with
 	// this ID"; for a resume-only provider (opencode/codex/gemini)
 	// resolveSessionCommand routes any non-empty session_key onto the resume
-	// path, so a minted key becomes a resume of a conversation that was never
-	// created and the next start dies on an invalid session ID. Clearing
-	// instead lets the start launch bare and the provider mint its own key.
+	// path unless the wake is forced fresh, so a minted key becomes a resume of
+	// a conversation that was never created and the next start dies on an
+	// invalid session ID. Clearing instead lets the start launch bare and the
+	// provider mint its own key.
 	rotatedSessionKey := ""
 	clearSessionKey := false
 	if preserveResume {
@@ -8239,16 +8240,17 @@ func rebaselineLaunchDriftHashesWithBatch(id string, sessFront *sessionpkg.Store
 
 // resolveSessionCommand returns the command to use when starting a session.
 // Precedence on a first start: fork (parentSID present + provider supports it)
-// > fresh (SessionIDFlag, or the unchanged launch command when the provider
-// cannot bind a session key) > resume. The fork form resumes a parent brain
+// > fresh (SessionIDFlag) > resume. The fork form resumes a parent brain
 // session, forks it into a new conversation, and binds gc's own session key so
 // all downstream tracking treats the child as a normal session. On any
 // subsequent wake (firstStart=false) the fork branch is skipped and the forked
 // child resumes via its own key. wake_mode=fresh still mints a new conversation
-// via SessionIDFlag when supported, otherwise it retains the launch command.
-// Fork preconditions (provider support, parent staleness, wake_mode) are
-// validated upstream in buildPreparedStartWithWorkDirResolver, which fails
-// loud rather than ever silently degrading a fork to a fresh start.
+// via SessionIDFlag when supported. Without SessionIDFlag, the launch command is
+// unchanged on a forced-fresh wake or a first start with no session key, and a
+// first start with a saved key resumes it. Fork preconditions (provider
+// support, parent staleness, wake_mode) are validated upstream in
+// buildPreparedStartWithWorkDirResolver, which fails loud rather than ever
+// silently degrading a fork to a fresh start.
 func resolveSessionCommand(command, sessionKey, parentSID string, rp *config.ResolvedProvider, firstStart, forceFresh bool) string {
 	// forceFresh is part of the fork guard so this branch is self-contained: a
 	// fork resumes the parent brain, which contradicts the "discard context, start
@@ -8262,7 +8264,10 @@ func resolveSessionCommand(command, sessionKey, parentSID string, rp *config.Res
 	if (firstStart || forceFresh) && rp.SessionIDFlag != "" {
 		return command + " " + rp.SessionIDFlag + " " + sessionKey
 	}
-	if firstStart || forceFresh {
+	// The provider cannot bind a caller-chosen session ID. A forced-fresh wake
+	// launches bare. So does a first start with no saved key; a first start that
+	// does have one resumes the conversation it names.
+	if forceFresh || (firstStart && sessionKey == "") {
 		return command
 	}
 	return resolveResumeCommand(command, sessionKey, rp)
@@ -8271,11 +8276,14 @@ func resolveSessionCommand(command, sessionKey, parentSID string, rp *config.Res
 // sessionCommandResumes reports whether resolveSessionCommand, given the same
 // inputs, launches a resume of the session's own conversation: not a fresh
 // start with its own id, and not a fork, which resumes its parent (mc-bm1af).
+// It assumes a non-empty session key, which its only caller guarantees.
 func sessionCommandResumes(parentSID string, rp *config.ResolvedProvider, firstStart, forceFresh bool) bool {
 	switch {
 	case firstStart && !forceFresh && parentSID != "" && rp.ForkFlag != "" && rp.SessionIDFlag != "":
 		return false
-	case (firstStart || forceFresh) && rp.SessionIDFlag != "":
+	case forceFresh:
+		return false
+	case firstStart && rp.SessionIDFlag != "":
 		return false
 	}
 	return rp.ResumeCommand != "" || rp.ResumeFlag != ""
