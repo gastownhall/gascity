@@ -1039,3 +1039,82 @@ func TestDeliverSlingNudgeRoutesOverTheCityStoreNotTheBeads(t *testing.T) {
 	}
 	c.noticeBy(t, slingNoticePrincipal, "rg-work-1")
 }
+
+// The CLI projection routes a rig's work, then proposes its notice over the
+// city sessions store. The real lane host must request a wake for the drained
+// named holder and deliver once the fixture completes that controller start.
+func TestSlingNudgeWakesDrainedNamedSessionThroughCityLane(t *testing.T) {
+	c := newCLILaneCity(t, func(meta map[string]string) {
+		meta["state"] = string(session.StateAsleep)
+		meta["sleep_reason"] = string(session.SleepReasonDrained)
+		meta["alias"] = "worker"
+		meta["session_origin"] = "named"
+		meta[namedSessionMetadataKey] = "true"
+		meta[namedSessionIdentityMetadata] = "worker"
+		meta[namedSessionModeMetadata] = "on_demand"
+	})
+	a := config.Agent{Name: "worker", MaxActiveSessions: intPtr(1)}
+	c.cfg.Workspace.Name = "test-city"
+	c.cfg.Agents = []config.Agent{a}
+	c.cfg.NamedSessions = []config.NamedSession{{Template: a.Name, Mode: "on_demand"}}
+	writeSlingTestCity(t, c.dir, "[workspace]\nname = \"test-city\"\n[ops]\nauthoritative = [\"message\"]\n")
+	if err := c.sp.Stop(c.name); err != nil {
+		t.Fatal(err)
+	}
+	rig := beads.NewMemStoreFrom(1, []beads.Bead{{ID: "rg-work-1", Title: "rig work", Type: "task", Status: "open"}}, nil)
+	prevOpen := slingOpenCityStore
+	slingOpenCityStore = func(string) (beads.Store, error) { return c.store, nil }
+	t.Cleanup(func() { slingOpenCityStore = prevOpen })
+	deps, stdout, stderr := testDeps(c.cfg, c.sp, newFakeRunner().run)
+	deps.CityPath = c.dir
+	deps = slingDepsWithStore(deps, rig)
+	opts := testOpts(a, "rg-work-1")
+	opts.Nudge, opts.NoFormula, opts.NoConvoy = true, true, true
+	if code := doSlingBatch(opts, deps, rig, stdout, stderr); code != 0 || stderr.Len() != 0 {
+		t.Fatalf("sling --nudge = %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	work, err := rig.Get("rg-work-1")
+	if err != nil || work.Metadata["gc.routed_to"] != a.Name {
+		t.Fatalf("rig work = %+v, %v; want work routed to %s", work, err, a.Name)
+	}
+	op := c.noticeBy(t, slingNoticePrincipal, work.ID)
+	if len(c.nudges()) != 0 || c.queuedItems(t) != 0 || len(cliOpRows(t, rig)) != 0 {
+		t.Fatal("sling delivered outside the city conversation lane")
+	}
+	if _, err := rig.Get(c.id); err == nil {
+		t.Fatal("city session row leaked into the rig work store")
+	}
+	if _, err := c.store.Get(work.ID); err == nil {
+		t.Fatal("rig work leaked into the city sessions store")
+	}
+
+	hh := newLaneHostHarness(t, c.laneFixture)
+	hh.start()
+	if p := hh.nextPass(t); !p.out.res.Wake || p.out.wake != session.WakeRecorded {
+		t.Fatalf("drained named holder pass = %+v; want a recorded lane wake", p.out)
+	}
+	row, err := c.store.Get(c.id)
+	if err != nil || row.Metadata["wake_request"] == "" || len(hh.env.keys()) != 2 || len(c.nudges()) != 0 {
+		t.Fatalf("wake row = %+v, %v; enqueued %+v, nudges %+v", row.Metadata, err, hh.env.keys(), c.nudges())
+	}
+	// This fixture controls the reconciler's runtime start and row commit;
+	// the lane host, wake request and delivery are the production path.
+	tm := hh.nextTimer(t)
+	if tm.d != laneWakeRecheck {
+		t.Fatalf("recheck = %s, want %s", tm.d, laneWakeRecheck)
+	}
+	c.startRuntime(t, c.token)
+	if err := c.store.SetMetadata(c.id, "state", string(session.StateAwake)); err != nil {
+		t.Fatal(err)
+	}
+	tm.c <- c.clk.Now()
+	if p := hh.nextPass(t); p.out.res.Done != opjournal.DoneAccepted {
+		t.Fatalf("pass after wake = %+v; want delivery", p.out)
+	}
+	delivered := c.get(t, c.laneStore(t), op.ID)
+	nudges := c.nudges()
+	if delivered.Outcome.Arm != opjournal.ArmSucceeded || len(nudges) != 1 || nudges[0].Name != c.name || nudges[0].Message != reminderGolden("sling", slingNudgeText) {
+		t.Fatalf("op = %+v, nudges = %+v; want one notice on the named runtime", delivered.Outcome, nudges)
+	}
+	assertLaneNotice(t, delivered, slingNoticePrincipal, opjournal.WakeIfNeeded, reminderGolden("sling", slingNudgeText))
+}
