@@ -65,7 +65,8 @@ func TestHerdrScopesUnderRealSystemd(t *testing.T) {
 
 	shell, stdin, out := startStandIn(t, "sh", "-c", "sleep 60 & echo $!; read -r _; sleep 60 & echo $!; wait")
 	present := readPID(t, out)
-	scope := userscope.Scope{Slice: slice, Unit: userscope.UnitName(agentUnitPrefix, "itest", "session")}
+	// GC_AGENT_SLICE may name the slice without its suffix.
+	scope := userscope.Scope{Slice: strings.TrimSuffix(slice, ".slice"), Unit: userscope.UnitName(agentUnitPrefix, "itest", "session")}
 	if err := adoptPaneRoot(context.Background(), scope, []int{shell}); err != nil {
 		t.Fatalf("adoptPaneRoot: %v", err)
 	}

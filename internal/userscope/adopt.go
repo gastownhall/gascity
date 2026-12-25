@@ -50,8 +50,20 @@ func (a Adopter) Adopt(ctx context.Context, s Scope, pids []int) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, adoptTimeout)
 	defer cancel()
-	argv := startScopeArgs(s, withDescendants(pids, records))
-	if out, err := a.Run(ctx, "busctl", argv...); err != nil {
+	listed := withDescendants(pids, records)
+	out, err := a.Run(ctx, "busctl", startScopeArgs(s, listed)...)
+	if err != nil {
+		// The manager refuses the whole list when one process in it has
+		// exited, so ask once more if one has gone since the listing.
+		records, scanErr := a.Processes()
+		if scanErr == nil || errors.Is(scanErr, proctable.ErrScanIncomplete) {
+			now := withDescendants(pids, records)
+			if slices.ContainsFunc(listed, func(pid int) bool { return !slices.Contains(now, pid) }) {
+				out, err = a.Run(ctx, "busctl", startScopeArgs(s, now)...)
+			}
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("starting %s for pid %d: %w: %s", s.Unit, root, err, strings.TrimSpace(string(out)))
 	}
 	if err := a.awaitMember(ctx, s.Unit, root); err != nil {
@@ -132,7 +144,9 @@ func startScopeArgs(s Scope, pids []int) []string {
 		args = append(args, "Description", "s", s.Description)
 	}
 	if s.Slice != "" {
-		args = append(args, "Slice", "s", s.Slice)
+		// systemd-run completes a name without the suffix; this method
+		// refuses it.
+		args = append(args, "Slice", "s", strings.TrimSuffix(s.Slice, ".slice")+".slice")
 	}
 	return append(args, "0") // no auxiliary units
 }

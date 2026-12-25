@@ -1,6 +1,7 @@
 package herdr
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -90,14 +91,18 @@ func (c *client) scopes(own *userscope.Wrapper) *userscope.Wrapper {
 	return own
 }
 
+// onLinux reports whether this is a host scopes can exist on.
+func (c *client) onLinux() bool { return cmp.Or(c.goos, goruntime.GOOS) == "linux" }
+
 // serverArgv returns argv, the herdr server's, wrapped in a transient scope
 // under the infra slice when this host and caller allow one. systemd-run
-// execs argv, so the server keeps the spawned pid, argv, stdio and
-// environment.
+// execs argv, so the server keeps the spawned pid, stdio and environment;
+// systemd-run resolves argv[0] to an absolute path and passes the other words
+// unchanged.
 func (c *client) serverArgv(argv []string) []string {
 	slice, _ := userscope.InfraSlice()
 	scopes := c.scopes(c.serverScopes)
-	if goruntime.GOOS != "linux" || slice == "" || scopes == nil || !scopes.Active(slice) {
+	if !c.onLinux() || slice == "" || scopes == nil || !scopes.Active(slice) {
 		return argv
 	}
 	return userscope.ScopeArgv(userscope.Scope{
@@ -115,7 +120,7 @@ func (c *client) serverArgv(argv []string) []string {
 func (p *Provider) scopePane(ctx context.Context, name, paneID string) {
 	slice := os.Getenv(agentSliceEnv)
 	scopes := p.c.scopes(p.c.paneScopes)
-	if goruntime.GOOS != "linux" || scopes == nil || !scopes.Available(slice) {
+	if !p.c.onLinux() || scopes == nil || !scopes.Available(slice) {
 		return
 	}
 	scope := userscope.Scope{
