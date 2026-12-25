@@ -3264,6 +3264,12 @@ resource = "subprocess"
 calls = 4
 
 [[count]]
+path = "internal/userscope/expand_environment_linux_test.go"
+resource = "subprocess"
+calls = 1
+tagged = true
+
+[[count]]
 path = "internal/warmup/warmup_test.go"
 resource = "fixed_sleep"
 calls = 1
