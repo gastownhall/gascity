@@ -130,6 +130,7 @@ go_test(
         "compose_test.go",
         "config_jq_windows_test.go",
         "config_test.go",
+        "configured_default_command_test.go",
         "context_advisory_test.go",
         "diagnostic_locations_test.go",
         "doctor_config_test.go",
