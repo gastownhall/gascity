@@ -8,6 +8,7 @@ import (
 	"os"
 	goruntime "runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/userscope"
@@ -127,7 +128,8 @@ func (p *Provider) scopePane(ctx context.Context, name, paneID string) {
 		err = p.c.adoptScope(ctx, scope, []int{pid})
 	}
 	if err != nil {
-		p.c.scopeWarning("session %q stays uncapped: moving pane pid %d into %s: %v", name, pid, scope.Unit, err)
+		cgroup, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cgroup") // empty when there is no such process
+		p.c.scopeWarning("session %q stays uncapped: moving pane pid %d (cgroup %q) into %s: %v", name, pid, strings.TrimSpace(string(cgroup)), scope.Unit, err)
 	}
 }
 
