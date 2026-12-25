@@ -97,6 +97,7 @@ go_test(
         "carrier_fence_test.go",
         "carrier_test.go",
         "composite_forwarding_test.go",
+        "dialog_claude_folder_trust_test.go",
         "dialog_codex_late_test.go",
         "dialog_midsession_test.go",
         "dialog_model_switch_test.go",
