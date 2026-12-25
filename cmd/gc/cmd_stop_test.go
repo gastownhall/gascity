@@ -3416,3 +3416,38 @@ func TestCmdStopBodySweepsWhenAttestationTurnsOnDuringTheListing(t *testing.T) {
 		t.Fatalf("idler-adhoc-1 survived the stop: the blind listing was read as attested; stderr = %q", stderr.String())
 	}
 }
+
+func TestCmdStopBodyAttestedEmptyDoesNotConfirmUnprovisionedStart(t *testing.T) {
+	fake := runtime.NewFake()
+	cityDir, cfg := stopTestCityWithRecordedSessions(t, "0s", nil, fake,
+		map[string]string{"session_name": "starting-session", "template": "worker", "state": "creating"},
+	)
+	starter, err := sessionpkg.TryRuntimeLease(nil, sessionpkg.RuntimeLeaseRequest{City: cityDir, Name: "starting-session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer starter.Release()
+	var stdout, stderr lockedBuffer
+	if code := cmdStopBodyWithoutSuccess(cityDir, cfg, false, &stdout, &stderr); code == 0 {
+		t.Fatalf("stop confirmed a start in progress; stderr=%s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "starting-session is starting") {
+		t.Fatalf("stop did not report the live starter: %s", stderr.String())
+	}
+}
+
+func TestCmdStopBodyStopsNamedSessionWithStoredRuntimeName(t *testing.T) {
+	fake := runtime.NewFake()
+	startStopTestSessions(t, fake, "custom-runtime")
+	one := 1
+	cityDir, cfg := stopTestCityWithRecordedSessions(t, "0s", []config.Agent{{Name: "worker", MaxActiveSessions: &one}}, fake,
+		map[string]string{"session_name": "custom-runtime", "agent_name": "worker", "template": "worker", "state": "awake"},
+	)
+	var stdout, stderr lockedBuffer
+	if code := cmdStopBodyWithoutSuccess(cityDir, cfg, false, &stdout, &stderr); code != 0 {
+		t.Fatalf("stop = %d; stderr=%s", code, stderr.String())
+	}
+	if fake.IsRunning("custom-runtime") {
+		t.Fatal("stored runtime survived the stop")
+	}
+}
