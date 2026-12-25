@@ -8574,8 +8574,10 @@ func TestRunWorkflowServeFollowSurvivesDoltCircuitBreakerOutage(t *testing.T) {
 // transient work-query failures (a saturated/timed-out store) is treated like
 // sustained emptiness, so idleSweeps keeps climbing and the retry cap stretches
 // from the responsive 5s to the 30s deep-idle cap. That is intended
-// load-shedding — each sweep is itself a multi-fork `bd ready` scan against the
-// struggling store (#2463) — not an accident. The existing transient-timeout
+// load-shedding — each sweep is itself a Ready read per ledger leg against the
+// struggling store (#2463) — not an accident. It covers a city with no workflow
+// in progress; a running workflow, or a failed check for one, holds the 5s cap
+// (TestRunWorkflowServeFollowHoldsResponsiveCapWhileWorkflowInProgress). The existing transient-timeout
 // test stubs the wait without observing sleepDur, so it cannot see this; this
 // test captures the sleepDur passed to workflowServeWaitForWake across the
 // failure run.
@@ -8590,6 +8592,7 @@ func TestRunWorkflowServeFollowDeepIdlesUnderSustainedTransientFailures(t *testi
 	prevMax := workflowServeMaxIdleSleep
 	prevDeep := workflowServeDeepIdleSleep
 	prevThreshold := workflowServeDeepIdleThreshold
+	prevInProgress := workflowServeWorkflowInProgress
 	t.Cleanup(func() {
 		workflowServeList = prevList
 		workflowServeOpenEventsProvider = prevProvider
@@ -8598,11 +8601,13 @@ func TestRunWorkflowServeFollowDeepIdlesUnderSustainedTransientFailures(t *testi
 		workflowServeMaxIdleSleep = prevMax
 		workflowServeDeepIdleSleep = prevDeep
 		workflowServeDeepIdleThreshold = prevThreshold
+		workflowServeWorkflowInProgress = prevInProgress
 	})
 	workflowServeWakeSweepInterval = 1 * time.Second
 	workflowServeMaxIdleSleep = 5 * time.Second
 	workflowServeDeepIdleSleep = 30 * time.Second
 	workflowServeDeepIdleThreshold = 12
+	workflowServeWorkflowInProgress = func(string) (bool, error) { return false, nil }
 
 	workflowServeOpenEventsProvider = func(io.Writer) (events.Provider, error) { return ep, nil }
 
@@ -8653,6 +8658,134 @@ func TestRunWorkflowServeFollowDeepIdlesUnderSustainedTransientFailures(t *testi
 		if sleeps[i] != workflowServeDeepIdleSleep {
 			t.Errorf("sleeps[%d] = %v, want deep cap %v (sustained transient failures engage deep idle)", i, sleeps[i], workflowServeDeepIdleSleep)
 		}
+	}
+}
+
+// installIdleFollowLoop sets the production idle ladder, an always-empty control
+// queue and the given in-progress answer for a runWorkflowServeFollow test, and
+// restores every seam afterwards.
+func installIdleFollowLoop(t *testing.T, inProgress func(string) (bool, error)) {
+	t.Helper()
+	ep := newTestProvider(t, t.TempDir())
+
+	prevList := workflowServeList
+	prevProvider := workflowServeOpenEventsProvider
+	prevWait := workflowServeWaitForWake
+	prevPollInterval := workflowServeIdlePollInterval
+	prevPollAttempts := workflowServeIdlePollAttempts
+	prevSweep := workflowServeWakeSweepInterval
+	prevMax := workflowServeMaxIdleSleep
+	prevDeep := workflowServeDeepIdleSleep
+	prevThreshold := workflowServeDeepIdleThreshold
+	prevRecheck := workflowServeDeepIdleRecheckSweeps
+	prevInProgress := workflowServeWorkflowInProgress
+	t.Cleanup(func() {
+		workflowServeList = prevList
+		workflowServeOpenEventsProvider = prevProvider
+		workflowServeWaitForWake = prevWait
+		workflowServeIdlePollInterval = prevPollInterval
+		workflowServeIdlePollAttempts = prevPollAttempts
+		workflowServeWakeSweepInterval = prevSweep
+		workflowServeMaxIdleSleep = prevMax
+		workflowServeDeepIdleSleep = prevDeep
+		workflowServeDeepIdleThreshold = prevThreshold
+		workflowServeDeepIdleRecheckSweeps = prevRecheck
+		workflowServeWorkflowInProgress = prevInProgress
+	})
+	workflowServeIdlePollInterval = 0
+	workflowServeIdlePollAttempts = 0
+	workflowServeWakeSweepInterval = 1 * time.Second
+	workflowServeMaxIdleSleep = 5 * time.Second
+	workflowServeDeepIdleSleep = 30 * time.Second
+	workflowServeDeepIdleThreshold = 12
+	workflowServeDeepIdleRecheckSweeps = 60
+	workflowServeOpenEventsProvider = func(io.Writer) (events.Provider, error) { return ep, nil }
+	workflowServeList = func(_, _ string, _ map[string]string) ([]hookBead, error) { return nil, nil }
+	workflowServeWorkflowInProgress = inProgress
+}
+
+// TestRunWorkflowServeFollowHoldsResponsiveCapWhileWorkflowInProgress pins that
+// an empty queue never reaches the deep-idle cap while a workflow is running, or
+// while the check for one fails, and that the held answer is reused for the
+// recheck window instead of being asked on every sweep.
+func TestRunWorkflowServeFollowHoldsResponsiveCapWhileWorkflowInProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		inProgress bool
+		err        error
+	}{
+		{name: "in progress", inProgress: true},
+		{name: "check failed", err: errors.New("store unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storePath := t.TempDir()
+			var sleeps []time.Duration
+			var checkedAt []int
+			installIdleFollowLoop(t, func(dir string) (bool, error) {
+				if dir != storePath {
+					t.Errorf("in-progress check dir = %q, want the store path %q", dir, storePath)
+				}
+				checkedAt = append(checkedAt, len(sleeps))
+				return tc.inProgress, tc.err
+			})
+
+			// One sweep past the end of the first recheck window, so both the
+			// single check inside it and the re-ask at its end are observed.
+			stopErr := errors.New("stop serve loop")
+			samples := workflowServeDeepIdleThreshold + workflowServeDeepIdleRecheckSweeps + 1
+			workflowServeWaitForWake = func(_ <-chan workflowWatchResult, sleepDur time.Duration, _ int) (bool, error) {
+				sleeps = append(sleeps, sleepDur)
+				if len(sleeps) >= samples {
+					return false, stopErr
+				}
+				return false, nil
+			}
+
+			agent := config.Agent{Name: "control-dispatcher"}
+			err := runWorkflowServeFollow(agent, t.TempDir(), storePath, agent.EffectiveWorkQuery(), nil, io.Discard)
+			if !errors.Is(err, stopErr) {
+				t.Fatalf("runWorkflowServeFollow err = %v, want %v", err, stopErr)
+			}
+			for i, sleep := range sleeps {
+				if sleep > workflowServeMaxIdleSleep {
+					t.Errorf("sleeps[%d] = %v, want <= responsive cap %v", i, sleep, workflowServeMaxIdleSleep)
+				}
+			}
+			want := []int{workflowServeDeepIdleThreshold, workflowServeDeepIdleThreshold + workflowServeDeepIdleRecheckSweeps}
+			if !slices.Equal(checkedAt, want) {
+				t.Errorf("in-progress check ran at sweeps %v, want %v (once per recheck window)", checkedAt, want)
+			}
+		})
+	}
+}
+
+// TestRunWorkflowServeFollowLeavesDeepIdleOnWake pins that a relevant event
+// takes a deep-idle loop straight back to the base sleep.
+func TestRunWorkflowServeFollowLeavesDeepIdleOnWake(t *testing.T) {
+	installIdleFollowLoop(t, func(string) (bool, error) { return false, nil })
+
+	stopErr := errors.New("stop serve loop")
+	var sleeps []time.Duration
+	woke := false
+	workflowServeWaitForWake = func(_ <-chan workflowWatchResult, sleepDur time.Duration, _ int) (bool, error) {
+		sleeps = append(sleeps, sleepDur)
+		if woke || len(sleeps) > workflowServeDeepIdleThreshold+1 {
+			return false, stopErr
+		}
+		woke = sleepDur == workflowServeDeepIdleSleep
+		return woke, nil
+	}
+
+	agent := config.Agent{Name: "control-dispatcher"}
+	err := runWorkflowServeFollow(agent, t.TempDir(), t.TempDir(), agent.EffectiveWorkQuery(), nil, io.Discard)
+	if !errors.Is(err, stopErr) {
+		t.Fatalf("runWorkflowServeFollow err = %v, want %v", err, stopErr)
+	}
+	if !woke {
+		t.Fatalf("sleeps = %v, want the loop to reach the deep cap %v", sleeps, workflowServeDeepIdleSleep)
+	}
+	if got := sleeps[len(sleeps)-1]; got != workflowServeWakeSweepInterval {
+		t.Fatalf("sleep after the wake = %v, want base %v", got, workflowServeWakeSweepInterval)
 	}
 }
 
