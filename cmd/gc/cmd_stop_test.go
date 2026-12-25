@@ -3451,3 +3451,34 @@ func TestCmdStopBodyStopsNamedSessionWithStoredRuntimeName(t *testing.T) {
 		t.Fatal("stored runtime survived the stop")
 	}
 }
+
+type stopAttestationDropsDuringList struct {
+	*runtime.Fake
+	attested atomic.Bool
+}
+
+func (p *stopAttestationDropsDuringList) ListRunning(string) ([]string, error) {
+	p.attested.Store(false)
+	return nil, nil
+}
+
+func (p *stopAttestationDropsDuringList) ListRunningComplete() bool {
+	return p.attested.Load()
+}
+
+func TestCmdStopBodyDoesNotTrustEmptyListingWhenAttestationDrops(t *testing.T) {
+	fake := runtime.NewFake()
+	startStopTestSessions(t, fake, "recorded-runtime")
+	sp := &stopAttestationDropsDuringList{Fake: fake}
+	sp.attested.Store(true)
+	cityDir, cfg := stopTestCityWithRecordedSessions(t, "0s", nil, sp,
+		map[string]string{"session_name": "recorded-runtime", "template": "worker", "state": "awake"},
+	)
+	var stdout, stderr lockedBuffer
+	if code := cmdStopBodyWithoutSuccess(cityDir, cfg, false, &stdout, &stderr); code != 0 {
+		t.Fatalf("stop = %d; stderr=%s", code, stderr.String())
+	}
+	if fake.IsRunning("recorded-runtime") {
+		t.Fatal("the recorded runtime survived an unattested empty listing")
+	}
+}

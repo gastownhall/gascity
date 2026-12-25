@@ -668,7 +668,7 @@ func stopCityWithoutControllerForStop(cityPath string, cfg *config.City, force b
 	// retiring the store so a session appearing during the stop is not hidden.
 	emptyRuntime := false
 	if runtime.ListRunningAttested(sp) && !runtime.ListRunningShared(sp) {
-		running, complete := listRunningForStop(sp, io.Discard)
+		running, complete := listRunningAttestedForStop(sp, io.Discard)
 		emptyRuntime = complete && len(running) == 0
 	}
 	st := cfg.Workspace.SessionTemplate
@@ -790,7 +790,7 @@ func stopCityWithoutControllerForStop(cityPath string, cfg *config.City, force b
 		// A session that appeared after the empty inventory could belong to a
 		// concurrent start. Do not stop it without resolving its identity and
 		// lease; leave the stop unconfirmed for a subsequent full stop.
-		running, complete := listRunningForStop(sp, stderr)
+		running, complete := listRunningAttestedForStop(sp, stderr)
 		if !complete {
 			fmt.Fprintln(stderr, "gc stop: stop not confirmed: the runtime inventory was incomplete, so sessions outside the configuration may still be running; resolve the runtime error and run gc stop again") //nolint:errcheck // best-effort stderr
 			code = 1
@@ -1481,6 +1481,18 @@ func confirmSessionsStoppedForStop(cfg *config.City, cityPath, after, remedy str
 // stop tore the server down.
 func listRunningForStop(sp runtime.Provider, stderr io.Writer) ([]string, bool) {
 	names, err := sp.ListRunning("")
+	return classifyStopListing(names, err, stderr)
+}
+
+// listRunningAttestedForStop treats absence as proven only when both the
+// inventory and its attestation cover the same listing.
+func listRunningAttestedForStop(sp runtime.Provider, stderr io.Writer) ([]string, bool) {
+	names, attested, err := runtime.ListRunningWithAttestation(sp, "")
+	names, complete := classifyStopListing(names, err, stderr)
+	return names, attested && complete
+}
+
+func classifyStopListing(names []string, err error, stderr io.Writer) ([]string, bool) {
 	switch {
 	case err == nil:
 		return names, true
