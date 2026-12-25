@@ -3,6 +3,7 @@ package userscope
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -109,5 +110,27 @@ func TestWrapScopeReportsWhetherItWrapped(t *testing.T) {
 	down := &Wrapper{Probe: func(string) error { return errors.New("no bus") }}
 	if got, wrapped := down.WrapScope(scope, argv); wrapped || !slices.Equal(got, argv) {
 		t.Fatalf("WrapScope without a user manager = %q, %t; want %q, false", got, wrapped, argv)
+	}
+}
+
+// Pane scopes without GC_AGENT_SLICE use the user manager's default slice.
+// An empty --slice= argument is not an omitted Slice property.
+func TestScopeArgvOmitsAnUnspecifiedSlice(t *testing.T) {
+	argv := []string{"/bin/sh", "-c", "printf '%s' '${LITERAL}'"}
+	got := ScopeArgv(Scope{
+		Unit:        "gc-herdr-agent-city-session-01234567.scope",
+		Description: "herdr pane for /city",
+	}, argv)
+	separator := slices.Index(got, "--")
+	if separator < 0 || !slices.Equal(got[separator+1:], argv) {
+		t.Fatalf("ScopeArgv changed the command: %q; want unchanged %q after --", got, argv)
+	}
+	for _, arg := range got[:separator] {
+		if arg == "--slice" || strings.HasPrefix(arg, "--slice=") {
+			t.Fatalf("unspecified pane slice emitted %q; omit Slice so the user manager chooses its default", arg)
+		}
+		if strings.HasPrefix(arg, "--property=") || arg == "-p" {
+			t.Fatalf("gc supplied host-owned resource policy: %q", got)
+		}
 	}
 }
