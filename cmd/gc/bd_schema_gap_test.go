@@ -196,12 +196,30 @@ func TestBdSchemaGapNoticeNamesTheGapAndTheOperatorCommand(t *testing.T) {
 			t.Fatalf("a remote-backed database's notice must say what bd will ask:\n%s", got)
 		}
 	})
-	t.Run("behind, city opted in to schema-behind migration", func(t *testing.T) {
+	t.Run("behind within the series, city opted in to schema-behind migration", func(t *testing.T) {
 		optedIn := single
 		optedIn.allowBehind = true
+		optedIn.seriesFloor = linked.Main - 5
 		got := rigGap.notice(optedIn, "/opt/beads/bd", "")
-		if !strings.Contains(got, "beads.allow_schema_behind_migrate is on") || strings.Contains(got, "gc migrates a database only while bootstrapping it") {
+		if !strings.Contains(got, "beads.allow_schema_behind_migrate is on") || !strings.Contains(got, "migrates it the next time it opens it") || strings.Contains(got, "gc migrates a database only while bootstrapping it") {
 			t.Fatalf("an opted-in city's notice must say its own setting consents:\n%s", got)
+		}
+	})
+	t.Run("behind across the series, city opted in to schema-behind migration", func(t *testing.T) {
+		optedIn := single
+		optedIn.allowBehind = true
+		optedIn.seriesFloor = linked.Main - 4
+		got := rigGap.notice(optedIn, "/opt/beads/bd", "")
+		if strings.Contains(got, "migrates it the next time it opens it") {
+			t.Fatalf("the opt-in never crosses a beads series (PHASE3 P3-03), so the notice must not promise gc migrates it:\n%s", got)
+		}
+		for _, part := range []string{
+			"never migrates a database across a beads series",
+			"an operator migrates it with a bd at that schema: gc bd --city /srv/my-city --rig my-project migrate schema",
+		} {
+			if !strings.Contains(got, part) {
+				t.Fatalf("notice missing %q:\n%s", part, got)
+			}
 		}
 	})
 	t.Run("ahead", func(t *testing.T) {

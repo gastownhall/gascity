@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -108,9 +109,9 @@ func TestControlReadyLegsReadyClosesOwnedSourcesPerScan(t *testing.T) {
 
 	const scans = 3
 	for i := 0; i < scans; i++ {
-		ready, opened, err := controlReadyLegsReady(dir, dir, nil)
-		if err != nil || !opened {
-			t.Fatalf("scan %d: controlReadyLegsReady = opened %t, err %v; want opened, nil", i, opened, err)
+		ready, err := controlReadyLegsReady(dir, dir, nil)
+		if err != nil {
+			t.Fatalf("scan %d: controlReadyLegsReady: %v", i, err)
 		}
 		if len(ready) != 1 {
 			t.Fatalf("scan %d: ready = %d beads, want the 1 seeded ready bead", i, len(ready))
@@ -152,8 +153,8 @@ func TestControlReadyLegsReadyNeverClosesSharedBindingLeg(t *testing.T) {
 
 	const scans = 3
 	for i := 0; i < scans; i++ {
-		if _, opened, err := controlReadyLegsReady(dir, dir, nil); err != nil || !opened {
-			t.Fatalf("scan %d: controlReadyLegsReady = opened %t, err %v; want opened, nil", i, opened, err)
+		if _, err := controlReadyLegsReady(dir, dir, nil); err != nil {
+			t.Fatalf("scan %d: controlReadyLegsReady: %v", i, err)
 		}
 	}
 
@@ -184,12 +185,81 @@ func TestControlReadyLegsReadyClosesOwnedSourcesOnReadFailure(t *testing.T) {
 		return []beads.Store{failing}, []beads.Store{failing}, nil
 	})
 
-	ready, opened, err := controlReadyLegsReady(dir, dir, nil)
-	if err == nil || !opened || ready != nil {
-		t.Fatalf("controlReadyLegsReady = (%v, %t, %v), want (nil, true, error) when a leg's read fails", ready, opened, err)
+	ready, err := controlReadyLegsReady(dir, dir, nil)
+	if err == nil || ready != nil {
+		t.Fatalf("controlReadyLegsReady = (%v, %v), want (nil, error) when a leg's read fails", ready, err)
 	}
 	if got := failing.closes(); got != 1 {
 		t.Fatalf("failing scoped leg closed %d times, want 1: the read-failure return must not leak the opened handle", got)
+	}
+}
+
+// TestControlWorkflowInProgress pins the check that gates the serve loop's
+// deep-idle tier: only a workflow root that is not closed counts, on whichever
+// leg it lives, and the check releases exactly the legs it opened.
+func TestControlWorkflowInProgress(t *testing.T) {
+	workflowRoot := map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow}
+	for _, tc := range []struct {
+		name     string
+		status   string
+		metadata map[string]string
+		want     bool
+	}{
+		{name: "open root", status: "open", metadata: workflowRoot, want: true},
+		{name: "in_progress root", status: "in_progress", metadata: workflowRoot, want: true},
+		{name: "closed root", status: "closed", metadata: workflowRoot, want: false},
+		{name: "plain task", status: "open", want: false},
+	} {
+		for _, onShared := range []bool{false, true} {
+			leg := "owned leg"
+			if onShared {
+				leg = "shared leg"
+			}
+			t.Run(tc.name+" on "+leg, func(t *testing.T) {
+				shared := newCloseCountingStore(t, false)
+				owned := newCloseCountingStore(t, false)
+				holder := owned
+				if onShared {
+					holder = shared
+				}
+				bead, err := holder.Create(beads.Bead{Type: "task", Metadata: tc.metadata})
+				if err != nil {
+					t.Fatalf("seed bead: %v", err)
+				}
+				if err := holder.Update(bead.ID, beads.UpdateOpts{Status: &tc.status}); err != nil {
+					t.Fatalf("set status %q: %v", tc.status, err)
+				}
+				installControlReadyLegSourcesFn(t, func(_, _ string, _ *config.City) ([]beads.Store, []beads.Store, error) {
+					return []beads.Store{shared, owned}, []beads.Store{owned}, nil
+				})
+
+				got, err := controlWorkflowInProgress(t.TempDir())
+				if err != nil {
+					t.Fatalf("controlWorkflowInProgress: %v", err)
+				}
+				if got != tc.want {
+					t.Errorf("controlWorkflowInProgress = %t, want %t", got, tc.want)
+				}
+				if n := owned.closes(); n != 1 {
+					t.Errorf("owned leg closed %d times, want 1", n)
+				}
+				if n := shared.closes(); n != 0 {
+					t.Errorf("shared leg closed %d times, want 0", n)
+				}
+			})
+		}
+	}
+}
+
+// TestControlWorkflowInProgressReportsUnopenedLeg pins that a leg that cannot be
+// opened is an error, never "no workflow in progress".
+func TestControlWorkflowInProgressReportsUnopenedLeg(t *testing.T) {
+	openErr := errors.New("scope store unavailable")
+	installControlReadyLegSourcesFn(t, func(_, _ string, _ *config.City) ([]beads.Store, []beads.Store, error) {
+		return nil, nil, openErr
+	})
+	if _, err := controlWorkflowInProgress(t.TempDir()); !errors.Is(err, openErr) {
+		t.Fatalf("controlWorkflowInProgress err = %v, want it to wrap %v", err, openErr)
 	}
 }
 

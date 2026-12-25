@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -159,6 +161,51 @@ func TestEscapedOrderGroups(t *testing.T) {
 				t.Fatalf("escapedOrderGroups() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestEscapedOrderGroupsWithWindowsProcessRecords(t *testing.T) {
+	// Windows reports parent links, but no Unix process groups or session
+	// leadership. These rows must never become bare-PID termination targets.
+	records := []proctable.ProcessRecord{
+		{PID: 50, PPID: 1},
+		{PID: 100, PPID: 50},
+		{PID: 101, PPID: 100},
+		{PID: 102, PPID: 101},
+		{PID: 200, PPID: 1},
+	}
+	groups := escapedOrderGroups(records, 100, 100, 50, func(int) bool { return false })
+	if len(groups) != 0 {
+		t.Fatalf("escapedOrderGroups() = %v, want no groups for Windows-shaped records", groups)
+	}
+	if err := terminateProcessGroups(nil, time.Millisecond); err != nil {
+		t.Fatalf("terminateProcessGroups(nil) = %v, want nil", err)
+	}
+}
+
+func TestSnapshotEscapedOrderGroupsWithWindowsProcessRecords(t *testing.T) {
+	previous := orderExecProcessSnapshot
+	t.Cleanup(func() { orderExecProcessSnapshot = previous })
+	called := false
+	orderExecProcessSnapshot = func() ([]proctable.ProcessRecord, error) {
+		called = true
+		return []proctable.ProcessRecord{
+			{PID: 100, PPID: 50},
+			{PID: 101, PPID: 100},
+			{PID: 102, PPID: 101},
+			{PID: 200, PPID: 1},
+		}, nil
+	}
+	cmd := &exec.Cmd{Process: &os.Process{Pid: 100}}
+	groups, err := snapshotEscapedOrderGroups(cmd)
+	if err != nil {
+		t.Fatalf("snapshotEscapedOrderGroups() = %v, want nil error", err)
+	}
+	if !called {
+		t.Fatal("snapshotEscapedOrderGroups() did not read the process snapshot")
+	}
+	if len(groups) != 0 {
+		t.Fatalf("snapshotEscapedOrderGroups() = %v, want no groups for Windows-shaped records", groups)
 	}
 }
 

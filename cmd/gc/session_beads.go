@@ -20,6 +20,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/hostboot"
 	"github.com/gastownhall/gascity/internal/pidutil"
@@ -747,6 +748,7 @@ func retireDuplicateConfiguredNamedSessionBeads(
 	bySessionName map[string]beads.Bead,
 	indexBySessionName map[string]int,
 	now time.Time,
+	rec events.Recorder,
 	stderr io.Writer,
 ) []beads.Bead {
 	if store == nil || cfg == nil {
@@ -785,7 +787,7 @@ func retireDuplicateConfiguredNamedSessionBeads(
 			b := openBeads[idx]
 			oldSessionName := strings.TrimSpace(b.Metadata["session_name"])
 			if oldSessionName != "" && oldSessionName != winnerSessionName &&
-				!stopRuntimeBeforeSessionBeadMutation(cityPath, store, sp, cfg, b, "duplicate named session", stderr) {
+				!stopRuntimeBeforeSessionBeadMutation(cityPath, store, sp, cfg, b, "duplicate named session", rec, stderr) {
 				continue
 			}
 			batch := session.CellInto(b.ID, b.Metadata, session.ActorController, session.DispEvent{Kind: session.EvRetire}, now, session.RetireNamedSessionPatch(now, "duplicate-repair", identity))
@@ -841,6 +843,7 @@ func retireDuplicateConfiguredNamedSessionRows(
 	cityName string,
 	rows []session.ReconcileSession,
 	now time.Time,
+	rec events.Recorder,
 	stderr io.Writer,
 ) []session.ReconcileSession {
 	if store == nil || cfg == nil {
@@ -880,7 +883,7 @@ func retireDuplicateConfiguredNamedSessionRows(
 			info := rows[idx].Info
 			oldSessionName := strings.TrimSpace(info.SessionNameMetadata)
 			if oldSessionName != "" && oldSessionName != winnerSessionName &&
-				!stopRuntimeBeforeSessionBeadMutationInfo(cityPath, store, sp, cfg, info, "duplicate named session", stderr) {
+				!stopRuntimeBeforeSessionBeadMutationInfo(cityPath, store, sp, cfg, info, "duplicate named session", rec, stderr) {
 				continue
 			}
 			batch := session.CellIntoInfo(info, session.ActorController, session.DispEvent{Kind: session.EvRetire}, now, session.RetireNamedSessionPatch(now, "duplicate-repair", identity))
@@ -957,12 +960,13 @@ func retireRemovedConfiguredNamedSessionBead(
 	sp runtime.Provider,
 	b beads.Bead,
 	now time.Time,
+	rec events.Recorder,
 	stderr io.Writer,
 ) bool {
 	if store == nil {
 		return false
 	}
-	if !stopRuntimeBeforeSessionBeadMutation(cityPath, store, sp, nil, b, "removed named session", stderr) {
+	if !stopRuntimeBeforeSessionBeadMutation(cityPath, store, sp, nil, b, "removed named session", rec, stderr) {
 		return false
 	}
 	batch := session.CellInto(b.ID, b.Metadata, session.ActorController, session.DispEvent{Kind: session.EvRetire}, now, session.RetireNamedSessionPatch(now, "removed-configured-named-session", namedSessionIdentity(b)))
@@ -1730,6 +1734,36 @@ func reassignStateAssignedToRetiredSessionBead(store beads.Store, oldSessionID, 
 	}
 }
 
+// retiredSessionCleanupLegBudget bounds each leg (waits, then external
+// messaging) of cancelStateAssignedToRetiredSessionBead. Once the budget has
+// passed, the waits leg issues no new store call and the external messaging
+// leg starts no new removal; work already in flight (one CloseAll chunk, or
+// one extmsg removal, which may itself make several store calls) finishes.
+// What a cut-off leg leaves converges only where a backstop exists; see the
+// helper's doc comment (participants and memberships have none).
+const retiredSessionCleanupLegBudget = 10 * time.Second
+
+// cancelStateAssignedToRetiredSessionBead cancels the waits and closes the
+// external messaging bindings, participants and memberships of a retired
+// session. Errors are written to stderr and never returned.
+//
+// The two legs run in that order under independent retiredSessionCleanupLegBudget
+// deadlines, so a slow waits leg cannot starve the external messaging leg. The
+// deadline comes from context.Background() here, not from a caller: the
+// pending-create rollback chain carries no ctx, and its shutdown branch runs
+// with an already-canceled one, yet the teardown must still run. A leg that
+// returns an error after its own budget ended logs one "cut off" line naming
+// the session, the leg and the budget; any other error keeps its ordinary line.
+// A cut-off leg writes no cut-off marker; the closes it completed before the
+// budget ended persist.
+//
+// What a cut-off leg leaves converges through these backstops:
+//   - waits: the wake-state session-closed pass in prepareWaitWakeStateHooked
+//     (cmd_wait.go) cancels a wait whose session is closed;
+//   - bindings: extmsg.ReapStaleBindings, driven by tickReapStaleExtmsgBindings;
+//   - participants and memberships: none. A truncated external messaging leg
+//     leaves them, as any store error in it does, and the cut-off line is the
+//     only signal.
 func cancelStateAssignedToRetiredSessionBead(store beads.Store, sessionID string, now time.Time, stderr io.Writer) {
 	if store == nil || strings.TrimSpace(sessionID) == "" {
 		return
@@ -1738,7 +1772,10 @@ func cancelStateAssignedToRetiredSessionBead(store beads.Store, sessionID string
 		stderr = io.Discard
 	}
 	sessFront := sessionFrontDoor(store)
-	_, capped, err := sessFront.CancelWaits(sessionID, now)
+	waitsCtx, cancelWaits := context.WithTimeout(context.Background(), retiredSessionCleanupLegBudget)
+	_, capped, err := sessFront.CancelWaits(waitsCtx, sessionID, now)
+	waitsCutOff := err != nil && waitsCtx.Err() != nil
+	cancelWaits()
 	if capped {
 		stampWaitLookupCapDiagnostic(sessFront, sessionID, beads.LookupLimitError{
 			Kind:  "wait",
@@ -1746,13 +1783,27 @@ func cancelStateAssignedToRetiredSessionBead(store beads.Store, sessionID string
 			Limit: waitLookupLimit,
 		}, now, "retired-session-cleanup")
 	}
-	if err != nil {
+	if waitsCutOff {
+		logRetiredCleanupCutOff(stderr, sessionID, "waits", err)
+	} else if err != nil {
 		fmt.Fprintf(stderr, "session beads: canceling waits for retired session %s: %v\n", sessionID, err) //nolint:errcheck
 	}
 	sessions := beads.SessionStore{Store: store}
-	if err := extmsg.CloseSessionBindings(context.Background(), extmsgStoreOverSessions(sessions), sessions, sessionID, now); err != nil {
-		fmt.Fprintf(stderr, "session beads: closing external message bindings for retired session %s: %v\n", sessionID, err) //nolint:errcheck
+	extCtx, cancelExt := context.WithTimeout(context.Background(), retiredSessionCleanupLegBudget)
+	defer cancelExt()
+	if err := extmsg.CloseSessionBindings(extCtx, extmsgStoreOverSessions(sessions), sessions, sessionID, now); err != nil {
+		if extCtx.Err() != nil {
+			logRetiredCleanupCutOff(stderr, sessionID, "extmsg", err)
+		} else {
+			fmt.Fprintf(stderr, "session beads: closing external message bindings for retired session %s: %v\n", sessionID, err) //nolint:errcheck
+		}
 	}
+}
+
+// logRetiredCleanupCutOff writes the line for a cleanup leg that ended at its
+// retiredSessionCleanupLegBudget.
+func logRetiredCleanupCutOff(stderr io.Writer, sessionID, leg string, err error) {
+	fmt.Fprintf(stderr, "session beads: retired session %s: %s leg cut off at its %s budget: %v\n", sessionID, leg, retiredSessionCleanupLegBudget, err) //nolint:errcheck
 }
 
 // retiredCleanup is cancelStateAssignedToRetiredSessionBead for a v2
@@ -1812,6 +1863,7 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 	configuredNames map[string]bool,
 	cfg *config.City,
 	clk clock.Clock,
+	rec events.Recorder,
 	stderr io.Writer,
 	skipClose bool,
 	sessionBeads *sessionBeadSnapshot,
@@ -2002,7 +2054,7 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 			openBeads[i].Status = "closed"
 		}
 		openBeads = retireDuplicateConfiguredNamedSessionBeads(
-			cityPath, store, sw, sp, cfg, cityName, openBeads, bySessionName, indexBySessionName, now, stderr,
+			cityPath, store, sw, sp, cfg, cityName, openBeads, bySessionName, indexBySessionName, now, rec, stderr,
 		)
 	}
 
@@ -2623,7 +2675,7 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 						}
 						fmt.Fprintf(stderr, "session beads: keeping %s: named identity %q matches %d configured named sessions (%s)\n", b.ID, identity, len(candidates), strings.Join(names, ", ")) //nolint:errcheck
 					} else {
-						if retireRemovedConfiguredNamedSessionBead(cityPath, store, sw, sp, b, now, stderr) {
+						if retireRemovedConfiguredNamedSessionBead(cityPath, store, sw, sp, b, now, rec, stderr) {
 							if idx, ok := indexBySessionName[sn]; ok {
 								openBeads[idx].Status = "open"
 								if openBeads[idx].Metadata == nil {
@@ -3960,12 +4012,13 @@ func processRootIncarnationOver(live runtime.LiveRuntime, snapshot, store proces
 // processRootReapable is the orphan sweep's process guard (CONTRACT C4): the
 // root is not this controller, it carries a start identity the kill can bind
 // to, and it was reparented away from every tmux server, to init (PPID exactly
-// 1) or to the user subreaper, with no scanned tmux parent. An agent pane, or a
+// 1) or to the subreaper observed adopting this controller's orphans
+// (pidutil.DetectSubreapers), with no scanned tmux parent. An agent pane, or a
 // detached handoff in its own tmux session, still has its tmux server as
 // parent and is never reaped; a PPID of 0 is unreported and proves nothing.
-func processRootReapable(live runtime.LiveRuntime, selfPID, subreaperPID int) bool {
+func processRootReapable(live runtime.LiveRuntime, selfPID int, subreapers pidutil.Subreapers) bool {
 	return live.PID != selfPID && live.StartIdentity != "" &&
-		!live.ParentIsProviderInfrastructure && pidutil.IsReparentedOrphan(live.PPID, subreaperPID)
+		!live.ParentIsProviderInfrastructure && pidutil.IsReparentedOrphan(live.PPID, subreapers)
 }
 
 // processRootFence is why the sweep holds a reapable root's termination:
@@ -3999,6 +4052,10 @@ const processScanErrorLogRepeat = 10 * time.Minute
 // processScanErrorLogs paces the orphan sweep's scan-error line per city.
 var processScanErrorLogs = &scanErrorLog{last: map[string]scanErrorLogged{}}
 
+// subreaperDetectErrorLogs paces the orphan sweep's line for a failed
+// orphan-adopter detection per city.
+var subreaperDetectErrorLogs = &scanErrorLog{last: map[string]scanErrorLogged{}}
+
 // scanErrorLog remembers, per city, the last scan error the sweep logged.
 type scanErrorLog struct {
 	mu   sync.Mutex
@@ -4018,7 +4075,13 @@ func (l *scanErrorLog) report(city string, err error, now time.Time) bool {
 	if proctable.HasWholeScanFailure(err) {
 		return true
 	}
-	shape := proctable.ScanErrorShape(err)
+	return l.reportShape(city, proctable.ScanErrorShape(err), now)
+}
+
+// reportShape reports whether a failure of this shape is logged now: the
+// first time it is seen for city, and again once processScanErrorLogRepeat
+// has passed.
+func (l *scanErrorLog) reportShape(city, shape string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if prev, ok := l.last[city]; ok && prev.shape == shape && now.Sub(prev.at) < processScanErrorLogRepeat {
@@ -4084,7 +4147,12 @@ func sweepProcessTableOrphans(
 	fenced := make(map[string]struct{})
 	defer fencedInfrastructureRoots.put(cityPath, fenced)
 	selfPID := os.Getpid()
-	subreaperPID := pidutil.DetectUserSubreaperPID(selfPID)
+	// A failed detection leaves init as the only adopter: the sweep can then
+	// miss an orphan of a subreaper, never take an owned child for one.
+	subreapers, detectErr := pidutil.DetectSubreapers()
+	if detectErr != nil && subreaperDetectErrorLogs.reportShape(cityPath, "detect", time.Now()) {
+		fmt.Fprintf(stderr, "session reconciler: process-table orphan sweep counts only init as an orphan adopter: %v\n", detectErr) //nolint:errcheck
+	}
 	reaped := 0
 	for _, live := range found {
 		live.SessionID = strings.TrimSpace(live.SessionID)
@@ -4102,7 +4170,7 @@ func sweepProcessTableOrphans(
 		if cityPath != "" && normalizePathForCompare(strings.TrimSpace(live.City)) != cityPath {
 			continue
 		}
-		if !processRootReapable(live, selfPID, subreaperPID) {
+		if !processRootReapable(live, selfPID, subreapers) {
 			continue
 		}
 		// The second read must be independent of the snapshot, and a cached
@@ -4172,6 +4240,23 @@ func closeSeatIfRuntimeStopped(store beads.Store, sw *SeatWork, sp runtime.Provi
 	return closeSeat(store, sw, info, why, now, stderr)
 }
 
+// recordSessionBeadStop records the stop of a live runtime that a session-bead
+// retire or close just killed, so `gc events` shows the session going down. It
+// runs only on the path where the runtime was running and is now confirmed
+// stopped; a nil rec records nothing.
+func recordSessionBeadStop(rec events.Recorder, beadID, sessionName, reason string) {
+	if rec == nil {
+		return
+	}
+	rec.Record(events.Event{
+		Type:      events.SessionStopped,
+		Actor:     "gc",
+		Subject:   sessionName,
+		Message:   fmt.Sprintf("stopped live session before retiring its bead: %s", reason),
+		SessionID: beadID,
+	})
+}
+
 func stopRuntimeBeforeSessionBeadMutation(
 	cityPath string,
 	store beads.Store,
@@ -4179,6 +4264,7 @@ func stopRuntimeBeforeSessionBeadMutation(
 	cfg *config.City,
 	b beads.Bead,
 	reason string,
+	rec events.Recorder,
 	stderr io.Writer,
 ) bool {
 	if stderr == nil {
@@ -4199,6 +4285,7 @@ func stopRuntimeBeforeSessionBeadMutation(
 		fmt.Fprintf(stderr, "session beads: stopping %s %q (bead %s): still running after stop\n", reason, sessionName, b.ID) //nolint:errcheck
 		return false
 	}
+	recordSessionBeadStop(rec, b.ID, sessionName, reason)
 	return true
 }
 
@@ -4213,6 +4300,7 @@ func stopRuntimeBeforeSessionBeadMutationInfo(
 	cfg *config.City,
 	info session.Info,
 	reason string,
+	rec events.Recorder,
 	stderr io.Writer,
 ) bool {
 	if stderr == nil {
@@ -4233,6 +4321,7 @@ func stopRuntimeBeforeSessionBeadMutationInfo(
 		fmt.Fprintf(stderr, "session beads: stopping %s %q (bead %s): still running after stop\n", reason, sessionName, info.ID) //nolint:errcheck
 		return false
 	}
+	recordSessionBeadStop(rec, info.ID, sessionName, reason)
 	return true
 }
 

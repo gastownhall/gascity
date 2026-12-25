@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -242,7 +244,12 @@ func releaseOrphanedPoolAssignments(
 	// liveOpenSessionAssignmentExists returns false for a nil store, and false
 	// means release. Fall back to the work store, which is what the session
 	// class resolves to on a single-store city anyway.
-	if sessionStore.Store == nil {
+	//
+	// sessionsRaw is the same store as a raw handle, read once here for the
+	// route-away owner-store identity check below (sr-wz8.3).
+	sessionsRaw := sessionStore.Store
+	if sessionsRaw == nil {
+		sessionsRaw = store
 		sessionStore = beads.SessionStore{Store: store}
 	}
 	storeAware := len(assignedWorkStores) > 0
@@ -285,11 +292,27 @@ func releaseOrphanedPoolAssignments(
 		}
 	}
 
+	var currentBeadClaimRefs []string
+	if storeRefAware {
+		currentBeadClaimRefs = assignedWorkClaimRefs(cityPath, cfg, store)
+	}
+	currentBeads := makeCurrentBeadReporters(cityPath, cfg, currentBeadClaimRefs, openSessionInfos, storeRefAware)
+	currentBeadKeepCount := 0
+
 	var released []releasedPoolAssignment
 	claimGate := newForeignClaimGate(cfg, sessionStore)
 	defer claimGate.log()
 	for i, wb := range assignedWorkBeads {
 		if wb.Status != "open" && wb.Status != "in_progress" {
+			continue
+		}
+		// Deferred open work is parked, not abandoned. The live verification
+		// below lists only rows bd serves as open, so it would drop this bead
+		// anyway; skipping it here spends no read on the way to that answer,
+		// where verifying it costs a live list per candidate per tick. Only this
+		// sweep skips: releaseConfirmedOrphanSessionWork still puts a deferred
+		// claim through the live check (see its comment).
+		if isDeferredOpenWork(wb, sweepStart) {
 			continue
 		}
 		// A bead carrying bd's human label waits on a person. Route-scoped
@@ -341,29 +364,51 @@ func releaseOrphanedPoolAssignments(
 				continue
 			}
 		} else {
-			if openSessionOwnsWork(legacyOpenIdentifiers, openIdentifiers, assignee, workStoreRef, storeRefAware) {
-				continue
-			}
+			// A named session's legitimate rig-routed / cross-store claim is
+			// preserved unconditionally: releasing it would mint a duplicate backup
+			// worker on the same bead (#3453). This guard is deliberately NOT
+			// bypassed by the escalation-handoff release below — a genuine
+			// route-away to a different agent already fails this guard's template
+			// check, so the two are consistent; keeping it first states that
+			// decision explicitly.
 			if assigneePreservesNamedSessionRoute(cfg, cityPath, template, assignee, workStoreRef, storeRefAware) {
 				continue
 			}
-			// Ordered ahead of the store-listing probe below deliberately: both
-			// are pure skip-gates with no mutation, so the released set is
-			// identical either way, but this one answers from the in-memory
-			// openSessionInfos snapshot while that probe issues a live
-			// per-assignee store listing.
-			if liveEphemeralSessionForTemplate(openSessionInfos, cfg, cityPath, agentCfg, assignee, template, workStoreRef, storeRefAware) {
+			// sr-wz8.3: the live-owner gates below PRESERVE a bead a live session
+			// legitimately owns (dead-session orphans fall through them naturally
+			// and get released). When the bead has been routed AWAY to a different
+			// agent than the owning session's own agent (an L1->L2 escalation
+			// handoff) AND the gc.routed_at settle window has elapsed, the owning
+			// session is the stale source, not the legitimate owner —
+			// assigneeRoutedAwayFromOwnAgent detects that (store-ref-aware,
+			// settle-gated, over all owners, biased to preserve) and lets the
+			// release proceed past them. The live-releasable + detached-probe
+			// checks below still gate the actual write. Without this, an escalated
+			// bead stays pinned to the live source, starving the target pool of
+			// demand until the source session is closed.
+			routedAway := assigneeRoutedAwayFromOwnAgent(cfg, cityPath, openSessionInfos, assignee, agentCfg.QualifiedName(), workStoreRef, wb.Metadata[beadmeta.RoutedAtMetadataKey], currentBeadClaimRefs, storeRefAware)
+			if assigneeIdentityOwnedByOpenSession(cfg, cityPath, openSessionInfos, legacyOpenIdentifiers, openIdentifiers, agentCfg, routedAway, assignee, template, workStoreRef, storeRefAware) {
 				continue
 			}
-			// The liveness question, behind the foreign-claim gate:
-			// liveOpenSessionAssignmentExists answers from THIS city's stores
-			// only, so for an identity this city neither configures nor has a
-			// session record of, a missing session bead is unobservable rather
-			// than absent and the claim is protected instead of probed. The
-			// positive-evidence checks above can only ever SKIP a release, so
-			// running them first costs nothing and keeps the protected count
-			// reporting exactly the claims the gate saved.
-			if claimGate.claimMayStillBeHeld(assignee, wb.ID, sessionStoreLiveAssignee) {
+			// A replacement pool session can run work whose claim still names
+			// its drained predecessor: it continued the work without
+			// re-claiming, so no assignee spelling maps to it (#6362). Its own
+			// currently_processing_bead_id is then the only evidence that the
+			// work is alive, and holders accepts that evidence only from rows
+			// that can be running the work (see currentBeadReporters). The
+			// gate only retains: it rewrites neither the claim nor the session
+			// row. It runs whether or not the bead is routed away: holders
+			// counts only reporters on the routed-to agent, so it never vouches
+			// for a stale source session on a different agent, while a
+			// target-agent replacement reporting the bead is a real holder the
+			// route-away owner scan never sees (it does not answer to the
+			// assignee).
+			if holders := currentBeads.holders(wb, agentCfg, workStoreRef, storeRefAware); len(holders) > 0 {
+				currentBeadKeepCount++
+				keepLog.log(wb.ID, assignee, currentBeadKeepReason(holders))
+				continue
+			}
+			if foreignClaimGateKeeps(claimGate, routedAway, assignee, wb.ID, sessionStoreLiveAssignee) {
 				continue
 			}
 			// The sessions binding is not the only ledger that can hold a session
@@ -384,7 +429,20 @@ func releaseOrphanedPoolAssignments(
 			// ref can then resolve to DIFFERENT stores — collapsing them onto one
 			// cached answer could release a live holder's claim. Require both, and
 			// leave the fallback unmemoized rather than risk that.
-			if ownerStore != nil {
+			//
+			// sr-wz8.3: on a routed-away bead whose owner store IS the sessions
+			// store (a plain single-store city), this probe would ask the same
+			// store the same live-session question the bypass above skips, and
+			// re-find the stale source session — the escalation would deadlock
+			// exactly as before. Every session bead it could find there is in the
+			// openSessionInfos snapshot assigneeRoutedAwayFromOwnAgent already
+			// judged, so skipping it adds no owner the bypass did not evaluate.
+			// When the owner store is a DIFFERENT store (a separate graph
+			// binding), the probe still runs: a graph-resident session there is
+			// absent from that snapshot and may be a different live owner, so it
+			// keeps the claim. Foreign-claim protection (claimIsUnobservable) is
+			// unaffected either way.
+			if ownerStore != nil && (!routedAway || !sameBeadStore(ownerStore, sessionsRaw)) {
 				live := false
 				probeCallStart := time.Now()
 				if storeAware && storeRefAware {
@@ -417,12 +475,22 @@ func releaseOrphanedPoolAssignments(
 	}
 	if recordPhase != nil {
 		recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.release_orphaned_pool_assignments.release_sweep", sweepStart, map[string]any{
-			"memoized_count": memoizedProbeCount,
-			"fallback_count": fallbackProbeCount,
-			"probe_ms":       probeElapsed.Milliseconds(),
+			"memoized_count":          memoizedProbeCount,
+			"fallback_count":          fallbackProbeCount,
+			"probe_ms":                probeElapsed.Milliseconds(),
+			"current_bead_keep_count": currentBeadKeepCount,
 		})
 	}
 	return released
+}
+
+// isDeferredOpenWork reports whether wb is open work the store hides as
+// deferred at now: a status-based deferral with no date, or a defer_until still
+// in the future. Callers pass a real instant: beads.IsDeferred treats every
+// non-nil DeferUntil as future against the zero time. In_progress work is never
+// deferred work, whatever stale defer_until it still carries.
+func isDeferredOpenWork(wb beads.Bead, now time.Time) bool {
+	return wb.Status == "open" && beads.IsDeferred(wb, now)
 }
 
 // deadAssigneeKeepLog is the last logged keep reason by bead, so a claim the
@@ -476,8 +544,14 @@ func (l *deadAssigneeKeepLog) log(id, assignee, why string) bool {
 //
 // Every per-bead gate from releaseOrphanedPoolAssignments applies unchanged,
 // including the live re-read in liveWorkAssignmentStillReleasable — the tick
-// snapshot names candidates but never by itself justifies a release. The one
-// exception is the foreign-claim gate, which this site does not consult: every
+// snapshot names candidates but never by itself justifies a release — with two
+// exceptions. The first is the deferred-open skip (isDeferredOpenWork), which
+// this site does not share: it is a per-tick read saving for the sweep, and
+// this tie-break runs once per confirmed orphan, so it keeps the base behavior
+// and lets the scoped live verification decide. Where a store's Live "open" is
+// raw open (BdStore, and NativeDoltStore since #7809), that verification drops
+// a parked claim anyway, and the seat-work gates count it as parked, not work.
+// The second is the foreign-claim gate, which this site does not consult: every
 // identifier it releases under is read off this city's own orphaned session
 // bead or derived from its roster for that bead, so it already carries the
 // provenance that gate looks for (see the package comment in
@@ -628,6 +702,122 @@ func makeOpenSessionStoreRefIndex(cityPath string, cfg *config.City, leading bea
 		}
 	}
 	return index
+}
+
+// currentBeadReporters indexes the open rows whose
+// currently_processing_bead_id can be evidence that the bead is running:
+// awake ephemeral pool sessions of an agent that resolves, keyed by the bead
+// each one reports. The dead-assignee sweep consults it (holders) only after
+// every assignee-identity gate has missed.
+//
+// The pointer is weak evidence. Every writer stamps work whose assignee
+// matched the row on that tick, and nothing clears it: it changes only when
+// the row is anchored to other assigned work. So a row whose bead was handed
+// to another session keeps naming it, and once that session dies the claim
+// looks exactly like #6362: an awake row names a bead claimed by a closed row.
+// The filters admit the pointer only where #6362 can happen:
+//
+//   - awake rows only: a row in any other state (asleep, drained, draining,
+//     creating, suspended, quarantined) keeps its last pointer without
+//     running it;
+//   - ephemeral pool sessions only: a named session claims under its alias
+//     or configured named identity, which its replacement answers to, so the
+//     identity gates already keep the work a replacement continues, and a
+//     manual session has no replacement. Both are long-lived, so their stale
+//     pointers would hold a handed-off claim indefinitely.
+//     isEphemeralSessionInfoForAgent alone does not exclude a legacy manual
+//     row (session_origin=ephemeral with no pool marker), so the manual test
+//     is isManualSessionInfoForAgent, the pairing poolSlotRetireOwnsSeat uses;
+//   - a row whose agent does not resolve counts for nothing, although the
+//     identity index lets such a row match every store;
+//   - holders adds the per-claim filters: in_progress work, the work's own
+//     routed agent, and a store the row reaches.
+//
+// One case remains, because it cannot be told apart from #6362: an awake pool
+// session hands its bead to another session of the same agent, which dies
+// holding it. The first session still reports the bead, so while it has no
+// assigned work of its own the sweep keeps the dead claim. The keep lasts
+// until that session leaves the awake state or is anchored to other work,
+// which restamps its pointer
+// (TestReleaseOrphanedPoolAssignments_HandedOffPointerKeepsUntilTheRowMovesOn).
+// Every keep is logged, once per reason when the caller passes a keep log.
+// Only a caller that passes a phase recorder, the legacy controller tick,
+// also counts keeps (current_bead_keep_count); under the v2 reconciler and
+// gc start the log is the only record.
+type currentBeadReporters map[string][]currentBeadReporter
+
+// currentBeadReporter is one row of currentBeadReporters.
+type currentBeadReporter struct {
+	rowID string
+	// agent is the qualified name of the agent the row resolves to.
+	agent string
+	// storeRefs are the store refs the row reaches
+	// (openSessionReachableStoreRefInfo), nil when the sweep is not store-ref
+	// aware.
+	storeRefs []string
+}
+
+// makeCurrentBeadReporters builds currentBeadReporters from the sweep's open
+// session snapshot. claimRefs is the city-level assignedWorkClaimRefs answer,
+// read only when storeRefAware.
+func makeCurrentBeadReporters(cityPath string, cfg *config.City, claimRefs []string, openSessionInfos []session.Info, storeRefAware bool) currentBeadReporters {
+	reporters := make(currentBeadReporters)
+	for _, info := range openSessionInfos {
+		bead := strings.TrimSpace(info.CurrentlyProcessingBeadID)
+		if bead == "" || !openSessionInfoIsAwake(info) {
+			continue
+		}
+		agentCfg := sessionAgentConfigInfo(cfg, info)
+		if agentCfg == nil || !isEphemeralSessionInfoForAgent(info, agentCfg) || isManualSessionInfoForAgent(info, agentCfg) {
+			continue
+		}
+		reporter := currentBeadReporter{rowID: info.ID, agent: agentCfg.QualifiedName()}
+		if storeRefAware {
+			reporter.storeRefs = openSessionReachableStoreRefInfo(cityPath, cfg, claimRefs, info)
+		}
+		reporters[bead] = append(reporters[bead], reporter)
+	}
+	return reporters
+}
+
+// holders returns, sorted, the rows that can be running wb: the rows
+// reporting it that belong to agentCfg, the agent wb is routed to, and reach
+// workStoreRef, the store the sweep read wb from. A pointer is a bare bead
+// ID, so the store test keeps it from vouching for a same-ID bead in a store
+// the row cannot reach, and a cross-store row reaches every store, as its
+// assignee identities do. Only in_progress work has a holder: a session runs
+// work it claimed, and an open bead left on a dead assignee (the #2793
+// graph.v2 step shape) is no session's current work.
+func (r currentBeadReporters) holders(wb beads.Bead, agentCfg *config.Agent, workStoreRef string, storeRefAware bool) []string {
+	if agentCfg == nil || wb.Status != "in_progress" {
+		return nil
+	}
+	agent := agentCfg.QualifiedName()
+	var rows []string
+	for _, reporter := range r[wb.ID] {
+		if reporter.agent != agent {
+			continue
+		}
+		if storeRefAware && !slices.Contains(reporter.storeRefs, crossStoreOpenSessionStoreRef) && !slices.Contains(reporter.storeRefs, workStoreRef) {
+			continue
+		}
+		rows = append(rows, reporter.rowID)
+	}
+	slices.Sort(rows)
+	return rows
+}
+
+// currentBeadKeepReason is the keep-log reason for a claim holders kept. The
+// rows arrive sorted, so the reason stays stable across ticks and the
+// deduplicating keep log records a long keep once.
+func currentBeadKeepReason(holders []string) string {
+	return fmt.Sprintf("awake pool session %s reports it as %s", strings.Join(holders, ", "), session.CurrentBeadIDKey)
+}
+
+// openSessionInfoIsAwake reports whether a row's lifecycle projects to awake:
+// a stored "active" or "awake" state on a row that is not closed.
+func openSessionInfoIsAwake(info session.Info) bool {
+	return session.ProjectLifecycle(session.LifecycleInputFromInfo(info)).BaseState == session.BaseStateActive
 }
 
 func addOpenSessionStoreRef(index map[string]map[string]struct{}, identifier, storeRef string) {
@@ -1094,3 +1284,207 @@ func liveEphemeralSessionForTemplate(openSessionInfos []session.Info, cfg *confi
 }
 
 func stringPtr(s string) *string { return &s }
+
+// assigneeIdentityOwnedByOpenSession reports whether an open session in the
+// snapshot answers to assignee for this work bead, so
+// releaseOrphanedPoolAssignments must keep the claim. It runs the
+// identity-based live-owner gates the sr-wz8.3 route-away release bypasses:
+// openSessionOwnsWork, then liveEphemeralSessionForTemplate. A routed-away
+// bead reports false without consulting them: the session answering to the
+// assignee there is the stale source, not the owner.
+func assigneeIdentityOwnedByOpenSession(
+	cfg *config.City,
+	cityPath string,
+	openSessionInfos []session.Info,
+	legacyOpenIdentifiers map[string]struct{},
+	openIdentifiers map[string]map[string]struct{},
+	agentCfg *config.Agent,
+	routedAway bool,
+	assignee, template, workStoreRef string,
+	storeRefAware bool,
+) bool {
+	if routedAway {
+		return false
+	}
+	if openSessionOwnsWork(legacyOpenIdentifiers, openIdentifiers, assignee, workStoreRef, storeRefAware) {
+		return true
+	}
+	// Ordered ahead of the store-listing probes in the caller deliberately:
+	// both are pure skip-gates with no mutation, so the released set is
+	// identical either way, but this one answers from the in-memory
+	// openSessionInfos snapshot while those probes issue a live per-assignee
+	// store listing.
+	return liveEphemeralSessionForTemplate(openSessionInfos, cfg, cityPath, agentCfg, assignee, template, workStoreRef, storeRefAware)
+}
+
+// foreignClaimGateKeeps reports whether the foreign-claim gate keeps the claim
+// assignee holds on workID. The liveness question sits behind that gate:
+// liveOpenSessionAssignmentExists answers from THIS city's stores only, so for
+// an identity this city neither configures nor has a session record of, a
+// missing session bead is unobservable rather than absent and the claim is
+// protected instead of probed. The positive-evidence checks the caller runs
+// first can only ever SKIP a release, so running them first costs nothing and
+// keeps the protected count reporting exactly the claims the gate saved.
+//
+// A routed-away release (sr-wz8.3) skips only the live-session probe — the
+// source session IS live, that is the point — never the foreign-claim
+// protection: an identity this city cannot observe stays protected exactly as
+// on the non-route-away path.
+func foreignClaimGateKeeps(g *foreignClaimGate, routedAway bool, assignee, workID string, liveAssignee map[string]bool) bool {
+	if routedAway {
+		return g.claimIsUnobservable(assignee, workID)
+	}
+	return g.claimMayStillBeHeld(assignee, workID, liveAssignee)
+}
+
+// assigneeRoutedAwayFromOwnAgent reports whether an assigned work bead has been
+// routed to a DIFFERENT agent than every live session that legitimately owns the
+// assignee — i.e. an escalation/handoff (sr-wz8.3: L1 slings the bead to
+// l2-<family> but it stays assigned to the live L1 session). Such an assignment
+// must be releasable even while the source session is open so the routed-to
+// target pool gains demand; otherwise the escalation deadlocks until the source
+// session is closed.
+//
+// Ownership resolution mirrors openSessionOwnsWork and is deliberately biased to
+// PRESERVE (return false) — an over-release steals work a session is actively
+// doing, which is worse than a missed wake:
+//   - It scans ALL matching sessions, not just the first: one identity string can
+//     be held by two live sessions (via alias_history, or the same identity across
+//     rig stores), so a first-match resolver could pick the wrong one.
+//   - It is store-ref-aware: a matching session in a different concrete store is
+//     not an owner of this bead (gastownhall/gascity#3621 / #1544). An unresolved
+//     store-ref is treated conservatively as reachable.
+//   - A cross-store-eligible (city-scoped) owner legitimately federates work in
+//     any store regardless of routed_to (vp-kvp) and is never a handoff.
+//   - It concludes route-away only when there is at least one store-scoped owner
+//     AND every such owner resolves to a DIFFERENT, non-cross-store agent than
+//     routedTarget. Any owner that IS the routed target, is cross-store eligible,
+//     or whose agent cannot be resolved, preserves the bead.
+//   - Settle window: the handoff must have had time to land. gc sling stamps
+//     gc.routed_to (and gc.routed_at) without clearing the assignee, so for a
+//     short period after a mid-turn escalation the source may still be producing
+//     output on the bead; releasing instantly would let the target pool claim it
+//     under that live turn, racing the source's non-CAS completion write. Until
+//     routeAwaySettleWindow has elapsed since routedAt, the bead is preserved.
+//     An absent or unparseable routedAt counts as elapsed — see
+//     routeAwaySettleElapsed for why that fallback direction is mandatory.
+//
+// The settle window is deliberately NOT the owning session's
+// currently_processing_bead_id. That marker cannot serve as a liveness signal:
+// nothing ever clears it (recordCurrentBeadIDOnWake and
+// cycleAliveSessionForFreshReassign both no-op on an empty bead ID) and
+// ComputeAwakeSet keeps re-anchoring the session on the escalated bead while it
+// stays assigned and in_progress. So marker == bead is exactly the PRIMARY
+// escalation shape — L1 slinging the ticket it is working — and gating on it
+// preserves forever: the same deadlock with a gate in front of it
+// (gastownhall/gascity#4073 review).
+func assigneeRoutedAwayFromOwnAgent(cfg *config.City, cityPath string, openSessionInfos []session.Info, assignee, routedTarget, workStoreRef, routedAt string, claimRefs []string, storeRefAware bool) bool {
+	assignee = strings.TrimSpace(assignee)
+	routedTarget = strings.TrimSpace(routedTarget)
+	if cfg == nil || assignee == "" || routedTarget == "" {
+		return false
+	}
+	// Checked before any owner scan: inside the window nothing is releasable, and
+	// this is pure metadata arithmetic.
+	if !routeAwaySettleElapsed(routedAt) {
+		return false
+	}
+	ownerFound := false
+	for _, info := range openSessionInfos {
+		if info.Closed {
+			continue
+		}
+		matched := false
+		for _, id := range sessionBeadAssigneeIdentitiesForConfigInfo(info, cfg) {
+			if strings.TrimSpace(id) == assignee {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		// Resolve the owning session's own agent. If it cannot be resolved, do not
+		// risk a wrong release — treat the bead as legitimately owned.
+		ownerAgent := sessionAgentConfigInfo(cfg, info)
+		if ownerAgent == nil {
+			return false
+		}
+		// Store-ref scoping mirrors openSessionOwnsWork: a matching session owns
+		// THIS bead when its reachable store-ref is unresolved, cross-store
+		// eligible, or equal to the bead's store. A different concrete store means
+		// a different-store session — not an owner of this bead.
+		if storeRefAware {
+			// openSessionReachableStoreRefInfo returns the SET of refs a session
+			// can reach (its agent's own ref plus the city's claim refs). The
+			// caller passes the same claimRefs makeOpenSessionStoreRefIndex uses,
+			// so this scan judges reach exactly as the ownership index the bypass
+			// skips: an owner that reaches the work store only through the claim
+			// refs is still in scope and can preserve the bead.
+			reachable := openSessionReachableStoreRefInfo(cityPath, cfg, claimRefs, info)
+			owns := false
+			for _, ref := range reachable {
+				if ref == unresolvedOpenSessionStoreRef || ref == crossStoreOpenSessionStoreRef || ref == workStoreRef {
+					owns = true
+					break
+				}
+			}
+			if !owns {
+				continue
+			}
+		}
+		// A cross-store-eligible (city-scoped) owner legitimately federates work in
+		// any store regardless of routed_to (vp-kvp) — not an escalation handoff.
+		// An owner whose own agent IS the routed target is likewise legitimate.
+		// Either way, never release.
+		if agentIsCrossStoreEligible(ownerAgent) || ownerAgent.QualifiedName() == routedTarget {
+			return false
+		}
+		ownerFound = true
+	}
+	return ownerFound
+}
+
+// routeAwaySettleWindow is how long a route-away assignment is preserved after
+// gc.routed_at before releaseOrphanedPoolAssignments will reopen it. It mirrors
+// idleClaimNudgeGrace's "let the normal thing land" role: long enough that a
+// source finishing its turn normally wins the race, short enough that a genuine
+// escalation is not held hostage to it.
+//
+// This BOUNDS the race sjarmak flagged; it does not eliminate it. A source whose
+// turn outruns the window can still have a release land under it. Retiring the
+// race for real means making the source's completion write conditional (CAS) so
+// it loses to a release instead of racing it — deliberately left as a separate
+// change (gastownhall/gascity#4073).
+const routeAwaySettleWindow = 90 * time.Second
+
+// routeAwaySettleNow is overridable in tests.
+var routeAwaySettleNow = time.Now
+
+// routeAwaySettleElapsed reports whether routeAwaySettleWindow has passed since
+// routedAt (RFC3339, as stamped alongside gc.routed_to).
+//
+// Absent or unparseable timestamps report TRUE (elapsed). That direction is not
+// leniency, it is a safety requirement: the failure this whole change exists to
+// fix is a PERMANENT PRESERVE, so no input state may be able to hold a bead
+// forever. Reporting false on missing metadata would recreate exactly that for
+// every bead routed before this key existed, and would need a doctor backfill to
+// unstick. Pre-existing routed beads are old by definition, so treating them as
+// settled is also the semantically right answer.
+func routeAwaySettleElapsed(routedAt string) bool {
+	stamped, ok := beadmeta.ParseRoutedAt(routedAt)
+	if !ok {
+		return true
+	}
+	now := routeAwaySettleNow().UTC()
+	// A route cannot have happened in the future. Rig stores are written from more
+	// than one host (#3621 / #1544), so a stamp ahead of this host's clock means
+	// skew, and honoring it would hold the assignment for the whole skew — for a
+	// badly-set clock, indistinguishable from the permanent preserve this window
+	// replaced. An unusable clock reading falls back the same way an unusable
+	// stamp does: settled.
+	if stamped.After(now) {
+		return true
+	}
+	return !now.Before(stamped.Add(routeAwaySettleWindow))
+}
