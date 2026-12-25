@@ -49,7 +49,9 @@ type permissionArg struct {
 func (a permissionArg) isFlag() bool { return a.bypass || a.setting != nil }
 
 // listed reports whether the flag cannot be another program's, wherever it stands.
-func (a permissionArg) listed() bool { return !a.shared || slices.Contains(a.setting.Values, a.value) }
+func (a permissionArg) listed() bool {
+	return !a.shared || a.setting != nil && slices.Contains(a.setting.Values, a.value)
+}
 
 // known is listed for where a value that only the shell knows counts too. A path is no
 // value of a permission flag ("[ -s $DIR/env ]").
@@ -149,6 +151,9 @@ func flagText(flags []permissionArg) string {
 func (p *permissionProfile) readFirst(args []string) (permissionArg, int) {
 	if slices.Contains(p.BypassFlags, args[0]) {
 		return permissionArg{bypass: true}, 1
+	}
+	if slices.Contains(p.SharedBypassFlags, args[0]) {
+		return permissionArg{bypass: true, shared: true}, 1
 	}
 	for i := range p.Settings {
 		setting := &p.Settings[i]

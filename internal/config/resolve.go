@@ -75,6 +75,7 @@ func resolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]Provi
 		if agent.ResumeCommand != "" {
 			resolved.ResumeCommand = agent.ResumeCommand
 		}
+		resolved.startRestriction = startRestriction(agent, ws, cityProviders, agent.StartCommand)
 		return resolved, nil
 	}
 
@@ -86,7 +87,7 @@ func resolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]Provi
 	if name == "" {
 		// No provider name — check workspace start_command escape hatch.
 		if ws != nil && ws.StartCommand != "" {
-			return &ResolvedProvider{Command: ws.StartCommand, PromptMode: "none"}, nil
+			return &ResolvedProvider{Command: ws.StartCommand, PromptMode: "none", startRestriction: startRestriction(agent, ws, cityProviders, ws.StartCommand)}, nil
 		}
 		return nil, fmt.Errorf("%w: provider is required; set agent.provider or workspace.provider to a key in [providers]", ErrProviderNotFound)
 	}
@@ -150,6 +151,9 @@ func resolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]Provi
 	// command line — appending schema-derived flags would conflict with
 	// the user's explicit command.
 	if agent.StartCommand == "" && ws != nil && ws.StartCommand != "" {
+		// Dropping the schema and the defaults must not lift what somebody wrote.
+		byDefault := agent.Provider == "" || agent.Provider == agent.InheritedProvider
+		resolved.startRestriction = resolved.restrictionBeside(agent, byDefault && programFamily(ws.StartCommand) != resolved.BuiltinAncestor)
 		resolved.Command = ws.StartCommand
 		resolved.Args = nil
 		resolved.ACPOmittedArgs = nil

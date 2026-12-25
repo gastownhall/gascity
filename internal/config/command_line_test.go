@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 
@@ -31,7 +32,7 @@ func TestNoCommandLineLosesAWord(t *testing.T) {
 	for range 1000 {
 		family := pick([]string{"codex", "claude", "gemini"})
 		p := permissionProfileFor(family)
-		flags := append([]string{"-s read-only", "-c sandbox_mode=x", "'-s read-only'"}, p.BypassFlags...)
+		flags := append([]string{"-s read-only", "-c sandbox_mode=x", "'-s read-only'"}, slices.Concat(p.BypassFlags, p.SharedBypassFlags)...)
 		for _, setting := range p.Settings {
 			name := setting.Flags[rng.Intn(len(setting.Flags))].Name
 			flags = append(flags, name, name+" plan", name+"="+setting.Open, `"`+name+`" never`, "'"+name+" plan'")

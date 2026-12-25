@@ -311,6 +311,9 @@ type ResolvedProvider struct {
 	// writtenResumeCommand is ResumeCommand as its author wrote it, before
 	// options were added to it.
 	writtenResumeCommand string
+	// startRestriction is what was written that restricts an agent whose
+	// start_command runs in place of what the settings compose.
+	startRestriction string
 	// readFlags are the permission flags EffectiveDefaults were read from, as
 	// written, by option.
 	readFlags map[string][]string

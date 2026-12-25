@@ -109,7 +109,10 @@ type PermissionFlags struct {
 	// BypassFlags switch every one of Settings off. The CLI lets them win over
 	// any restriction beside them.
 	BypassFlags []string
-	Settings    []PermissionSetting
+	// SharedBypassFlags are bypass flags that other programs have as well, so one
+	// counts only behind the CLI's own program.
+	SharedBypassFlags []string
+	Settings          []PermissionSetting
 }
 
 // PermissionSetting is one permission decision the CLI takes a flag for.
@@ -562,9 +565,9 @@ var builtinProviderSpecs = map[string]BuiltinProviderSpec{
 			"plan":         "--approval-mode plan",
 			"unrestricted": "--approval-mode yolo",
 		},
-		// -y, the short form of --yolo, is left out: "npx -y" has it too.
 		PermissionFlags: &PermissionFlags{
-			BypassFlags: []string{"--yolo"},
+			BypassFlags:       []string{"--yolo"},
+			SharedBypassFlags: []string{"-y"}, // "npx -y" has it too
 			Settings: []PermissionSetting{
 				{Name: "approval_mode", Flags: []PermissionFlag{{Name: "--approval-mode"}, {Name: "--approvalMode"}}, Open: "yolo"},
 			},

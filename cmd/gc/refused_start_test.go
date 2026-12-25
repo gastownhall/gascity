@@ -44,14 +44,11 @@ func forEachRefusedWorkCity(t *testing.T, more string, fn func(t *testing.T, c r
 // nil, between each city's work beads and everything that reads them.
 func forEachRefusedWorkCityBehind(t *testing.T, more string, front func(*testing.T, beads.Store) beads.Store, fn func(t *testing.T, c refusedWorkCity)) {
 	t.Helper()
-	t.Run("one store", func(t *testing.T) {
-		// The split-strict gate hides this city's work from its own session
-		// store, a split no boot produces; the split city below is the real one.
-		if splittest.GateEnabled() {
-			t.Skip("the split city covers what the gate simulates here")
-		}
-		fn(t, newRefusedWorkCity(t, false, more, front))
-	})
+	// The split-strict gate hides this city's work from its own session store, a
+	// split no boot produces; the split city runs in every lane.
+	if !splittest.GateEnabled() {
+		t.Run("one store", func(t *testing.T) { fn(t, newRefusedWorkCity(t, false, more, front)) })
+	}
 	t.Run("split", func(t *testing.T) { fn(t, newRefusedWorkCity(t, true, more, front)) })
 }
 

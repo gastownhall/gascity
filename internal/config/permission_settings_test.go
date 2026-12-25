@@ -401,6 +401,21 @@ func TestLaunchPassesWrittenPermissionSettings(t *testing.T) {
 			want:      "gemini --yolo",
 		},
 		{
+			name:      "gemini's short bypass flag replaces the default mode",
+			providers: one(ProviderSpec{Base: basePtr("builtin:gemini"), Args: []string{"-y"}}),
+			want:      "gemini -y",
+		},
+		{
+			name:      "npx keeps its -y in the command, beside a restricting mode",
+			providers: one(ProviderSpec{Base: basePtr("builtin:gemini"), Command: "npx -y @google/gemini-cli", PathCheck: "npx", Args: []string{"--approval-mode", "plan"}}),
+			want:      "npx -y @google/gemini-cli --approval-mode plan",
+		},
+		{
+			name:      "npx keeps its -y in the args, beside a restricting mode",
+			providers: one(ProviderSpec{Base: basePtr("builtin:gemini"), Command: "npx", PathCheck: "npx", Args: []string{"-y", "@google/gemini-cli", "--approval-mode", "plan"}}),
+			want:      "npx -y @google/gemini-cli --approval-mode plan",
+		},
+		{
 			name:      "the bypass under its short name",
 			providers: one(ProviderSpec{Base: codex, Args: []string{"--yolo"}}),
 			want:      "codex --yolo",
@@ -930,6 +945,11 @@ func TestContradictoryPermissionSettingsAreRefusedAtLoad(t *testing.T) {
 			name:      "gemini bypass flag and a restricting mode",
 			providers: map[string]ProviderSpec{"p": {Base: basePtr("builtin:gemini"), Args: []string{"--yolo", "--approval-mode", "plan"}}},
 			want:      []string{"--yolo (providers.p)", "--approval-mode plan (providers.p)"},
+		},
+		{
+			name:      "gemini short bypass flag and a restricting mode",
+			providers: map[string]ProviderSpec{"p": {Base: basePtr("builtin:gemini"), Args: []string{"-y", "--approval-mode", "plan"}}},
+			want:      []string{"-y (providers.p)", "--approval-mode plan (providers.p)"},
 		},
 		{
 			name:      "bypass flag and approval flag",
@@ -2185,5 +2205,41 @@ func TestWrittenRestriction(t *testing.T) {
 	}
 	if got := (*ResolvedProvider)(nil).WrittenRestriction(nil); got != "" {
 		t.Errorf("WrittenRestriction of no provider = %q, want none", got)
+	}
+
+	// A start_command runs as written. What was written beside it still restricts.
+	antigravity := ProviderSpec{Base: basePtr("builtin:antigravity")}
+	standard := ProviderSpec{Base: basePtr("builtin:antigravity"), OptionDefaults: mode("standard")}
+	for _, tt := range []struct {
+		name     string
+		provider ProviderSpec
+		agent    Agent
+		ws       *Workspace
+		want     string
+	}{
+		{name: "the agent's start_command", provider: standard, agent: Agent{Provider: "p", StartCommand: "agy"}, want: `permission_mode = "standard" (providers.p)`},
+		{name: "the workspace's start_command", provider: standard, agent: Agent{Provider: "p"}, ws: &Workspace{StartCommand: "agy"}, want: `permission_mode = "standard" (providers.p)`},
+		{name: "the agent's line, no written mode", provider: antigravity, agent: Agent{Provider: "p", StartCommand: "agy"}},
+		{name: "the workspace's line, no written mode", provider: antigravity, agent: Agent{Provider: "p"}, ws: &Workspace{StartCommand: "agy"}},
+		{name: "the agent's line runs another program", provider: standard, agent: Agent{StartCommand: "gc serve"}, ws: &Workspace{Provider: "p"}},
+		{name: "the workspace's line runs another program", provider: standard, agent: Agent{}, ws: &Workspace{Provider: "p", StartCommand: "gc serve"}},
+		{name: "the workspace's provider, the agent's start_command", provider: standard, agent: Agent{StartCommand: "agy"}, ws: &Workspace{Provider: "p"}, want: `permission_mode = "standard" (providers.p)`},
+		{name: "the agent's own mode beside its start_command", provider: antigravity, agent: Agent{Provider: "p", StartCommand: "agy", OptionDefaults: mode("standard")}, want: `permission_mode = "standard" (agents.scout)`},
+		{name: "the agent's own mode beside a wrapper", provider: antigravity, agent: Agent{Provider: "p", StartCommand: "./start-agy", OptionDefaults: mode("standard")}, want: `permission_mode = "standard" (agents.scout)`},
+		{name: "no provider name, the workspace's start_command", provider: antigravity, agent: Agent{OptionDefaults: mode("standard")}, ws: &Workspace{StartCommand: "agy"}, want: `permission_mode = "standard" (agents.scout)`},
+		{name: "no provider name, the workspace's line runs another program", provider: antigravity, agent: Agent{OptionDefaults: mode("standard")}, ws: &Workspace{StartCommand: "gc serve"}},
+		{name: "another built-in program than the default provider's", provider: standard, agent: Agent{StartCommand: "codex"}, ws: &Workspace{Provider: "p"}},
+		{name: "the agent's own mode beside another program", provider: antigravity, agent: Agent{StartCommand: "gc serve", OptionDefaults: mode("standard")}, ws: &Workspace{Provider: "p"}, want: `permission_mode = "standard" (agents.scout)`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.agent.Name = "scout"
+			rp, err := ResolveProvider(&tt.agent, tt.ws, map[string]ProviderSpec{"p": tt.provider}, lookPathAll)
+			if err != nil {
+				t.Fatalf("ResolveProvider: %v", err)
+			}
+			if got := rp.WrittenRestriction(nil); got != tt.want {
+				t.Errorf("WrittenRestriction(nil) = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

@@ -102,15 +102,9 @@ func checkAgentPermissions(cfg *City, agent *Agent) error {
 		return err
 	}
 
-	composed, providers, family := *agent, cfg.Providers, programFamily(line)
-	composed.StartCommand, composed.ResumeCommand = "", ""
-	composed.Provider = cmp.Or(agent.Provider, ws.Provider)
+	family := programFamily(line)
 	byDefault := slices.Contains([]string{"", cfg.AgentDefaults.Provider, agent.InheritedProvider}, agent.Provider)
-	if _, ok := providers[composed.Provider]; !ok || byDefault && family != "" && family != BuiltinFamily(composed.Provider, providers) {
-		// The program says what the agent's settings mean.
-		base := BasePrefixBuiltin + family
-		composed.Provider, providers = family, map[string]ProviderSpec{family: {Base: &base}}
-	}
+	composed, providers := besideStartCommand(agent, ws.Provider, cfg.Providers, family, byDefault)
 	lines := []string{line}
 	if agent.ResumeCommand != "" {
 		lines = append(lines, agent.ResumeCommand)
@@ -137,6 +131,42 @@ func checkAgentPermissions(cfg *City, agent *Agent) error {
 		}
 	}
 	return rp.checkOwnCommand(resumeCommandField, layer, agent.ResumeCommand, alone)
+}
+
+// besideStartCommand returns what says what agent's settings mean beside a
+// start_command that runs the program of family: the agent without its own command
+// lines, and the catalog to resolve it in. byDefault says that nobody chose the
+// agent's provider for it.
+func besideStartCommand(agent *Agent, wsProvider string, providers map[string]ProviderSpec, family string, byDefault bool) (Agent, map[string]ProviderSpec) {
+	composed := *agent
+	composed.StartCommand, composed.ResumeCommand = "", ""
+	composed.Provider = cmp.Or(agent.Provider, wsProvider)
+	if _, ok := providers[composed.Provider]; !ok || byDefault && family != "" && family != BuiltinFamily(composed.Provider, providers) {
+		// The program says what the agent's settings mean.
+		base := BasePrefixBuiltin + family
+		composed.Provider, providers = family, map[string]ProviderSpec{family: {Base: &base}}
+	}
+	return composed, providers
+}
+
+// startRestriction is WrittenRestriction for an agent that runs line, a
+// start_command, with no provider composed for it.
+// Where it cannot be composed there is no provider, or the load check refuses the
+// agent. An agent that has its provider from agent_defaults counts as naming it.
+func startRestriction(agent *Agent, ws *Workspace, providers map[string]ProviderSpec, line string) string {
+	wsProvider := ""
+	if ws != nil {
+		wsProvider = ws.Provider
+	}
+	family := programFamily(line)
+	byDefault := agent.Provider == "" || agent.Provider == agent.InheritedProvider
+	composed, catalog := besideStartCommand(agent, wsProvider, providers, family, byDefault)
+	anyBinary := func(name string) (string, error) { return name, nil }
+	rp, err := resolveProvider(&composed, nil, catalog, anyBinary, []string{line})
+	if err != nil {
+		return ""
+	}
+	return rp.restrictionBeside(agent, byDefault && family != rp.BuiltinAncestor)
 }
 
 // ValidateCustomProviderOptions validates provider options after applying the

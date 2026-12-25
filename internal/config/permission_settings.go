@@ -594,9 +594,26 @@ func (rp *ResolvedProvider) WrittenRestriction(overrides map[string]string) stri
 	if rp == nil {
 		return ""
 	}
+	return cmp.Or(rp.writtenRestriction(overrides, ""), rp.startRestriction)
+}
+
+// restrictionBeside is WrittenRestriction beside a start_command. With alone set the
+// line runs another program than the provider's, so only what the agent itself wrote
+// counts, as in checkOwnCommand.
+func (rp *ResolvedProvider) restrictionBeside(agent *Agent, alone bool) string {
+	layer := ""
+	if alone {
+		layer = agentLayer(agent)
+	}
+	return rp.writtenRestriction(nil, layer)
+}
+
+// writtenRestriction is WrittenRestriction for the settings of one layer, of every
+// layer when layer is "".
+func (rp *ResolvedProvider) writtenRestriction(overrides map[string]string, layer string) string {
 	d, _ := rp.decideOptions(overrides) // CheckPermissions reports the error
 	for _, s := range d.statements {
-		if s.written() && (s.silent || slices.ContainsFunc(s.args, permissionArg.restricts)) {
+		if (layer == "" || s.layer == layer) && s.written() && (s.silent || slices.ContainsFunc(s.args, permissionArg.restricts)) {
 			return s.String()
 		}
 	}

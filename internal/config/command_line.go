@@ -136,7 +136,7 @@ func (p *permissionProfile) readLine(line string, args ...string) commandLine {
 			// A flag of a launcher, or behind the program's own "--".
 			l.aside = slices.DeleteFunc(p.read(words[:max(program, 0)]), func(arg permissionArg) bool { return !arg.isFlag() || !arg.listed() })
 			if at := slices.Index(words, "--"); first && at >= 0 {
-				l.aside = append(l.aside, slices.DeleteFunc(p.read(words[at+1:]), func(arg permissionArg) bool { return !arg.isFlag() })...)
+				l.aside = append(l.aside, slices.DeleteFunc(p.read(words[at+1:]), func(arg permissionArg) bool { return !arg.isFlag() || arg.bypass && arg.shared })...)
 			}
 		}
 		ahead := line[:starts[0]]

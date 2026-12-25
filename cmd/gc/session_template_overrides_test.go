@@ -313,20 +313,38 @@ func TestPreparedStartCarriesAWrittenRestriction(t *testing.T) {
 		provider  config.ProviderSpec
 		overrides string
 		dispatch  map[string]string // opt_* on the claimed work bead
+		start     string            // the agent's start_command
+		inWS      bool              // start is the workspace's instead
 		want      string
 	}{
 		{name: "config", provider: config.ProviderSpec{Base: &antigravity, OptionDefaults: standard}, want: `permission_mode = "standard" (providers.p)`},
+		{name: "start_command", provider: config.ProviderSpec{Base: &antigravity, OptionDefaults: standard}, start: "agy", want: `permission_mode = "standard" (providers.p)`},
+		{name: "workspace start_command", provider: config.ProviderSpec{Base: &antigravity, OptionDefaults: standard}, start: "agy", inWS: true, want: `permission_mode = "standard" (providers.p)`},
 		{name: "session override", provider: plain, overrides: `{"permission_mode":"standard"}`, want: `permission_mode = "standard" (session override)`},
 		{name: "work bead", provider: plain, dispatch: standard, want: `permission_mode = "standard" (session override)`},
 		{name: "none", provider: plain},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			tp := permissionTemplate(t, tt.provider)
+			if tt.start != "" {
+				agent, ws := config.Agent{Name: "worker", Provider: "p", StartCommand: tt.start}, config.Workspace{}
+				if tt.inWS {
+					agent.StartCommand, ws.StartCommand = "", tt.start
+				}
+				resolved, err := config.ResolveProvider(&agent, &ws, map[string]config.ProviderSpec{"p": tt.provider}, presentOnPath)
+				if err != nil {
+					t.Fatalf("ResolveProvider: %v", err)
+				}
+				tp.ResolvedProvider, tp.Command = resolved, resolved.Command
+			}
 			candidate, cfg, store := newOptionSessionWithWork(t, tp.ResolvedProvider, tp.Command, tt.dispatch)
 			candidate.info.TemplateOverrides = tt.overrides
 			prepared, _, err := buildPreparedStart(candidate, cfg, store)
 			if err != nil {
 				t.Fatalf("buildPreparedStart: %v", err)
+			}
+			if tt.start != "" && prepared.cfg.Command != tt.start {
+				t.Errorf("Command = %q, want the start_command as written, %q", prepared.cfg.Command, tt.start)
 			}
 			if got := prepared.cfg.PermissionRestriction; got != tt.want {
 				t.Errorf("PermissionRestriction = %q for %q, want %q", got, prepared.cfg.Command, tt.want)
