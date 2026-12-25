@@ -183,6 +183,7 @@ go_test(
         "progress_stall_test.go",
         "provenance_test.go",
         "provider_acp_omitted_args_test.go",
+        "provider_flag_template_test.go",
         "provider_test.go",
         "public_packs_bd_routing_test.go",
         "public_packs_test.go",

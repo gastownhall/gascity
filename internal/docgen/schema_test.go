@@ -64,6 +64,35 @@ func TestGenerateCitySchema(t *testing.T) {
 	}
 }
 
+// Changing the TOML omission rule must not make flag_template a required
+// authoring field in either generated schema.
+func TestProviderFlagTemplateSchemaOptional(t *testing.T) {
+	chdirModuleRootForBazel(t)
+	for name, generate := range map[string]func() (*jsonschema.Schema, error){
+		"city": GenerateCitySchema,
+		"pack": GeneratePackSchema,
+	} {
+		t.Run(name, func(t *testing.T) {
+			schema, err := generate()
+			if err != nil {
+				t.Fatal(err)
+			}
+			option := schema.Definitions["ProviderOption"]
+			if option == nil {
+				t.Fatal("generated schema has no ProviderOption definition")
+			}
+			if _, ok := option.Properties.Get("flag_template"); !ok {
+				t.Error("generated schema lost flag_template")
+			}
+			for _, field := range option.Required {
+				if field == "flag_template" {
+					t.Error("flag_template must remain optional")
+				}
+			}
+		})
+	}
+}
+
 func TestCitySchemaDescriptions(t *testing.T) {
 	chdirModuleRootForBazel(t)
 	s, err := GenerateCitySchema()
