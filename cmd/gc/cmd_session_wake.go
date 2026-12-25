@@ -139,10 +139,11 @@ func doSessionWake(target string, stdout, stderr io.Writer, asJSON bool, deps se
 		return 1
 	}
 	defer op.end()
-	id, start, err := admitWake(op, deps, sessStore, target)
+	var retry sessionConflictRetry
+	id, start, err := admitWake(op, deps, sessStore, target, &retry)
 	if err != nil {
 		op.finishErr(err)
-		fmt.Fprintf(stderr, "gc session wake: %v\n", err) //nolint:errcheck
+		fmt.Fprintf(stderr, "gc session wake: %s\n", sessionErrorText(err)) //nolint:errcheck
 		return 1
 	}
 	switch start {
@@ -154,7 +155,41 @@ func doSessionWake(target string, stdout, stderr io.Writer, asJSON bool, deps se
 
 	sessFront := sessionFrontDoor(sessStore)
 	suspendPending := wakeCancelsPendingSuspend(sessFront, deps.sp, id)
-	res, err := sessFront.WakeSession(id, deps.now().UTC(), session.WakeOpts{})
+	var (
+		info                                 session.Info
+		nudgeIDs                             []string
+		hasRunnableTemplate, createAbandoned bool
+		// resetRow is sticky across rounds: a wake that landed moves a
+		// suspended or drained row to asleep, so a second round no longer
+		// reads the state that asked for the reset.
+		resetRow bool
+	)
+	err = retry.do(func() error {
+		res, err := sessFront.WakeSession(id, deps.now().UTC(), session.WakeOpts{})
+		nudgeIDs = append(nudgeIDs, res.NudgeIDs...)
+		if err != nil {
+			return err
+		}
+		info = res.Info
+		hasRunnableTemplate = deps.cfg == nil || sessionWakeResolveAgentInfo(info, deps.cfg) != nil
+		startupTimeout := time.Duration(0)
+		if deps.cfg != nil {
+			startupTimeout = deps.cfg.Session.StartupTimeoutDuration()
+		}
+		createAbandoned = sessionWakeCreateAbandonedInfo(info, startupTimeout)
+		resetRow = resetRow || (!hasRunnableTemplate && (sessionWakeRequestedCreateInfo(info) || createAbandoned))
+		if !resetRow {
+			return nil
+		}
+		return sessFront.ApplyPatch(id, map[string]string{
+			"state":                     string(session.StateAsleep),
+			"state_reason":              "",
+			"pending_create_claim":      "",
+			"pending_create_started_at": "",
+			"wake_request":              "",
+			"wake_requested_at":         "",
+		})
+	})
 	if err != nil {
 		if state, conflict := session.WakeConflictState(err); conflict {
 			op.finishOutcome(cliOpRefusedOutcome(cliOpWakeConflictReason(state)))
@@ -165,60 +200,38 @@ func doSessionWake(target string, stdout, stderr io.Writer, asJSON bool, deps se
 		switch {
 		case errors.Is(err, session.ErrNotSessionBead):
 			fmt.Fprintf(stderr, "gc session wake: %s is not a session\n", id) //nolint:errcheck
-		case errors.Is(err, beads.ErrNotFound):
-			fmt.Fprintf(stderr, "gc session wake: %v\n", err) //nolint:errcheck
+		case errors.Is(err, beads.ErrNotFound), retryableSessionConflict(err):
+			fmt.Fprintf(stderr, "gc session wake: %s\n", sessionErrorText(err)) //nolint:errcheck
 		default:
 			fmt.Fprintf(stderr, "gc session wake: updating metadata: %v\n", err) //nolint:errcheck
 		}
 		return 1
 	}
-	nudgeIDs := res.NudgeIDs
-	agent := sessionWakeResolveAgentInfo(res.Info, deps.cfg)
-	hasRunnableTemplate := deps.cfg == nil || agent != nil
-	startupTimeout := time.Duration(0)
-	if deps.cfg != nil {
-		startupTimeout = deps.cfg.Session.StartupTimeoutDuration()
-	}
-	createAbandoned := sessionWakeCreateAbandonedInfo(res.Info, startupTimeout)
 	rejectStuck := false
-	switch {
-	case !hasRunnableTemplate && (sessionWakeRequestedCreateInfo(res.Info) || createAbandoned):
-		if err := sessFront.ApplyPatch(id, map[string]string{
-			"state":                     string(session.StateAsleep),
-			"state_reason":              "",
-			"pending_create_claim":      "",
-			"pending_create_started_at": "",
-			"wake_request":              "",
-			"wake_requested_at":         "",
-		}); err != nil {
-			op.finishErr(err)
-			fmt.Fprintf(stderr, "gc session wake: updating metadata: %v\n", err) //nolint:errcheck
-			return 1
-		}
 	// WakeSession has already recorded the wake on the bead (wake_request=explicit,
 	// wake_requested_at set, quarantine cleared) before this arm is reached, so the
 	// nonzero exit reports "wake cannot complete", not "nothing happened". The exit
 	// is deferred to after the cleanup block below so the waits WakeSession already
 	// canceled still get their queued nudges withdrawn.
-	case hasRunnableTemplate && createAbandoned:
+	if hasRunnableTemplate && createAbandoned {
 		since := "an unknown time"
-		if started := stuckCreatingSinceInfo(res.Info); !started.IsZero() {
+		if started := stuckCreatingSinceInfo(info); !started.IsZero() {
 			since = started.UTC().Format(time.RFC3339)
 		}
-		fmt.Fprintf(stderr, "gc session wake: session %s has been in state %q since %s without completing its create; the wake request was recorded but cannot complete now. If its runtime is gone, use `gc session close` to release the slot.\n", id, res.Info.MetadataState, since) //nolint:errcheck
+		fmt.Fprintf(stderr, "gc session wake: session %s has been in state %q since %s without completing its create; the wake request was recorded but cannot complete now. If its runtime is gone, use `gc session close` to release the slot.\n", id, info.MetadataState, since) //nolint:errcheck
 		rejectStuck = true
 	}
 	// Same "wake recorded but cannot complete" shape: the controller will not
 	// act on the wake. The one will-not-start predicate the API wake also uses
 	// says why, read on the row after the wake (and after the reset above).
-	woken := res.Info
+	woken := info
 	if !rejectStuck {
 		rigStores := deps.rigStores
 		if rigStores == nil {
 			rigStores = func() map[string]beads.Store { return nil }
 		}
-		if info, err := sessFront.Get(id); err == nil {
-			woken = info
+		if row, err := sessFront.Get(id); err == nil {
+			woken = row
 		}
 		if why, _ := wakeWillNotStart(woken, wakeVerdictDeps{
 			cfg: deps.cfg, cityPath: deps.cityPath, sessFront: sessFront, sp: deps.sp, work: cityWorkLegOf(beads.WorkStore{Store: deps.store}), rigStores: rigStores,
@@ -300,15 +313,23 @@ var errWakeNotAdmitted = errors.New("wake not admitted")
 // resolution did not end up returning is closed as target_moved, and the op
 // started over for the row it returned. A closed row named by its ID is
 // refused before any op, unless the wake's key already names one on that row
-// (refuseClosedWakeTarget).
-func admitWake(op *cliOp, deps sessionWakeDeps, sessStore beads.Store, target string) (string, cliOpStart, error) {
+// (refuseClosedWakeTarget). Resolution writes (the create, the reopen), so it
+// runs under the command's retry; a second round keeps the op already admitted
+// for the row, which starting over would close as target_moved.
+func admitWake(op *cliOp, deps sessionWakeDeps, sessStore beads.Store, target string, retry *sessionConflictRetry) (string, cliOpStart, error) {
 	admitted, start := "", cliOpStart(0)
-	id, err := resolveSessionIDMaterializingNamedBeforeReopen(deps.cityPath, deps.cfg, sessStore, target, func(closedID string) error {
-		admitted, start = closedID, op.retarget(closedID)
-		if start != cliOpExecute {
-			return errWakeNotAdmitted
-		}
-		return nil
+	var id string
+	err := retry.do(func() (err error) {
+		id, err = resolveSessionIDMaterializingNamedBeforeReopen(deps.cityPath, deps.cfg, sessStore, target, func(closedID string) error {
+			if admitted != closedID {
+				admitted, start = closedID, op.retarget(closedID)
+			}
+			if start != cliOpExecute {
+				return errWakeNotAdmitted
+			}
+			return nil
+		})
+		return err
 	})
 	switch {
 	case errors.Is(err, errWakeNotAdmitted):

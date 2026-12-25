@@ -625,7 +625,9 @@ type WakeResult struct {
 // The Get error is returned bare (errors.Is(err, beads.ErrNotFound) keeps
 // caller mapping intact). A non-session bead returns an error wrapping
 // ErrNotSessionBead. A lifecycle conflict — or a closed session when
-// opts.RejectClosed is set — returns a *WakeConflictError.
+// opts.RejectClosed is set — returns a *WakeConflictError. A wake that fails
+// after canceling waits still returns their NudgeIDs: a repeat no longer finds
+// those waits.
 func (s *Store) WakeSession(id string, now time.Time, opts WakeOpts) (WakeResult, error) {
 	b, err := s.store.Get(id)
 	if err != nil {
@@ -641,7 +643,7 @@ func (s *Store) WakeSession(id string, now time.Time, opts WakeOpts) (WakeResult
 	}
 	nudgeIDs, err := s.wakeSessionFromBead(b, now)
 	if err != nil {
-		return WakeResult{}, err
+		return WakeResult{NudgeIDs: nudgeIDs}, err
 	}
 	return WakeResult{NudgeIDs: nudgeIDs, Info: info}, nil
 }
@@ -661,7 +663,7 @@ func (s *Store) wakeSessionFromBead(sessionBead beads.Bead, now time.Time) ([]st
 	}
 	nudgeIDs, capped, err := s.cancelWaitsAndCollectNudgeIDs(context.Background(), sessionBead.ID, now)
 	if err != nil {
-		return nil, err
+		return nudgeIDs, err
 	}
 	state := State(strings.TrimSpace(sessionBead.Metadata["state"]))
 	// An operator's wake is the disposition's Wake cell: every blocker goes,
@@ -673,7 +675,7 @@ func (s *Store) wakeSessionFromBead(sessionBead beads.Bead, now time.Time) ([]st
 	}
 	batch, _, err := MoveDisposition(sessionBead.Metadata, infoFromPersistedBead(sessionBead), ActorOperator, DispEvent{Kind: EvWake}, func(Disposition, Disposition, Info) MetadataPatch { return life }, now)
 	if err != nil {
-		return nil, err
+		return nudgeIDs, err
 	}
 	if view.BaseState == BaseStateArchived && view.ContinuityEligible {
 		batch["archived_at"] = ""
@@ -683,7 +685,7 @@ func (s *Store) wakeSessionFromBead(sessionBead beads.Bead, now time.Time) ([]st
 		StampWaitLookupCapMetadata(batch, "session:"+sessionBead.ID, SessionWaitLookupLimit, now, "wake-session")
 	}
 	if err := s.store.SetMetadataBatch(sessionBead.ID, batch); err != nil {
-		return nil, err
+		return nudgeIDs, err
 	}
 	return nudgeIDs, nil
 }

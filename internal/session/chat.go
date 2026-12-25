@@ -626,6 +626,10 @@ var (
 	// ErrInteractionMismatch reports that the response does not match the
 	// currently pending interaction request.
 	ErrInteractionMismatch = errors.New("pending interaction does not match request")
+	// ErrSuspendNotRestored marks a suspend whose runtime stop failed and whose
+	// row then could not be restored: the row reads suspended over a runtime
+	// that may still be live, so repeating the suspend would not stop it.
+	ErrSuspendNotRestored = errors.New("restoring the row")
 	// ErrPendingInteraction reports that the session is blocked on a pending
 	// approval or question and cannot accept a new user turn. It is the
 	// runtime sentinel, so a refusal raised by the provider itself (for

@@ -274,6 +274,7 @@ go_library(
         "cmd_runtime_workdir_export.go",
         "cmd_service.go",
         "cmd_session.go",
+        "cmd_session_conflict_retry.go",
         "cmd_session_logs.go",
         "cmd_session_pin.go",
         "cmd_session_reset.go",

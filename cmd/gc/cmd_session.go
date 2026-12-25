@@ -2251,52 +2251,57 @@ func doSessionSuspend(target string, stdout, stderr io.Writer, asJSON bool, deps
 	}
 	defer op.end()
 
-	// Try reconciler-first path: set held_until metadata, poke controller.
-	// Only use this path when the city is managed by a standalone controller
-	// or the machine-wide supervisor — not for unmanaged ad-hoc cities. A
-	// worker site takes it too: its remote controller drains the hold.
-	if deps.cityResolved && deps.cityUsesManagedReconciler(cityPath) {
-		if pokeErr := deps.pokeController(cityPath); controllerWillReconcile(cityPath, pokeErr) {
-			// A controller will reconcile — metadata-only suspend: the operator
-			// hold (the disposition's Suspend cell), which the reconciler drains.
-			if _, err := sessionFrontDoor(sessStore).OperatorSuspend(sessionID, deps.now()); err != nil {
-				op.finishErr(err)
-				fmt.Fprintf(stderr, "gc session suspend: %v\n", err) //nolint:errcheck // best-effort stderr
-				return 1
+	var (
+		managed bool
+		pokeErr error
+	)
+	// One round of the suspend: it decides managed or direct again, so a retry
+	// acts on the city and the row as they are then.
+	var retry sessionConflictRetry
+	err = retry.do(func() error {
+		// Try reconciler-first path: set held_until metadata, poke controller.
+		// Only use this path when the city is managed by a standalone controller
+		// or the machine-wide supervisor — not for unmanaged ad-hoc cities. A
+		// worker site takes it too: its remote controller drains the hold.
+		managed = false
+		if deps.cityResolved && deps.cityUsesManagedReconciler(cityPath) {
+			if pokeErr = deps.pokeController(cityPath); controllerWillReconcile(cityPath, pokeErr) {
+				// A controller will reconcile — metadata-only suspend: the operator
+				// hold (the disposition's Suspend cell), which the reconciler drains.
+				managed = true
+				_, err := sessionFrontDoor(sessStore).OperatorSuspend(sessionID, deps.now())
+				return err
 			}
-			op.finishErr(nil)
-			// Enqueue the held session to trigger an immediate reconcile. A
-			// worker site has no controller to enqueue to; say so instead.
-			if !noteWorkerSitePoke(stderr, "gc session suspend", pokeErr) {
-				_ = sessionSuspendEnqueueController(cityPath, reconcilekey.Session(sessionID))
-			}
-			return emitSessionSuspendResult(stdout, stderr, asJSON, sessionID, "managed", op)
 		}
-	}
 
-	// Fallback: controller not running — direct suspend via worker handle.
-	sp := deps.provider
-	if sp == nil {
-		if sp, err = newSessionProvider(); err != nil {
-			op.finishErr(err)
-			fmt.Fprintf(stderr, "gc session suspend: %v\n", err) //nolint:errcheck // best-effort stderr
-			return 1
+		// Fallback: controller not running — direct suspend via worker handle.
+		sp := deps.provider
+		if sp == nil {
+			var err error
+			if sp, err = newSessionProvider(); err != nil {
+				return err
+			}
 		}
-	}
-	handle, err := workerHandleForSessionWithConfig(cityPath, sessStore, sp, cfg, sessionID)
+		handle, err := workerHandleForSessionWithConfig(cityPath, sessStore, sp, cfg, sessionID)
+		if err != nil {
+			return err
+		}
+		return handle.Stop(context.Background(), sessionActor(session.ActorOperator, cityPath))
+	})
+	op.finishErr(err)
 	if err != nil {
-		op.finishErr(err)
-		fmt.Fprintf(stderr, "gc session suspend: %v\n", err) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "gc session suspend: %s\n", sessionErrorText(err)) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-
-	if err := handle.Stop(context.Background(), sessionActor(session.ActorOperator, cityPath)); err != nil {
-		op.finishErr(err)
-		fmt.Fprintf(stderr, "gc session suspend: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
+	if !managed {
+		return emitSessionSuspendResult(stdout, stderr, asJSON, sessionID, "direct", op)
 	}
-	op.finishErr(nil)
-	return emitSessionSuspendResult(stdout, stderr, asJSON, sessionID, "direct", op)
+	// Enqueue the held session to trigger an immediate reconcile. A worker site
+	// has no controller to enqueue to; say so instead.
+	if !noteWorkerSitePoke(stderr, "gc session suspend", pokeErr) {
+		_ = sessionSuspendEnqueueController(cityPath, reconcilekey.Session(sessionID))
+	}
+	return emitSessionSuspendResult(stdout, stderr, asJSON, sessionID, "managed", op)
 }
 
 // emitSessionSuspendResult prints a suspend's success output. mode is managed
@@ -2492,14 +2497,22 @@ func doSessionClose(target string, stdout, stderr io.Writer, asJSON bool, deps s
 		return emitSessionCloseResult(stdout, stderr, asJSON, sessionID, 0, op)
 	}
 	defer op.end()
-	closeResult, err := handle.CloseDetailed(context.Background(), sessionActor(session.ActorOperator, cityPath))
+	// A round that fails after canceling waits still returns their nudges, and
+	// the next round no longer finds those waits, so the nudges accumulate.
+	var waitNudgeIDs []string
+	var retry sessionConflictRetry
+	err = retry.do(func() error {
+		closeResult, err := handle.CloseDetailed(context.Background(), sessionActor(session.ActorOperator, cityPath))
+		waitNudgeIDs = append(waitNudgeIDs, closeResult.WaitNudgeIDs...)
+		return err
+	})
 	if err != nil {
 		op.finishErr(err)
-		fmt.Fprintf(stderr, "gc session close: %v\n", err) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "gc session close: %s\n", sessionErrorText(err)) //nolint:errcheck // best-effort stderr
 		return 1
 	}
 	if deps.cityResolved {
-		if err := withdrawQueuedWaitNudges(cityPath, closeResult.WaitNudgeIDs); err != nil {
+		if err := withdrawQueuedWaitNudges(cityPath, waitNudgeIDs); err != nil {
 			fmt.Fprintf(stderr, "gc session close: warning: withdrawing queued wait nudges: %v\n", err) //nolint:errcheck // best-effort stderr
 		}
 	}
@@ -2538,7 +2551,7 @@ func doSessionClose(target string, stdout, stderr io.Writer, asJSON bool, deps s
 	// cleanup happened.
 	op.finishErr(nil)
 	op.noteReplayByID(target)
-	return emitSessionCloseResult(stdout, stderr, asJSON, sessionID, len(closeResult.WaitNudgeIDs), op)
+	return emitSessionCloseResult(stdout, stderr, asJSON, sessionID, len(waitNudgeIDs), op)
 }
 
 // emitSessionCloseResult prints a close's success output, a replay's included.

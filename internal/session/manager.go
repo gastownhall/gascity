@@ -1838,7 +1838,7 @@ func (m *Manager) Suspend(ctx context.Context, by Actor, id string, soft bool) e
 				// as it wrote them, so a write since (a wait, a quarantine)
 				// stands.
 				if rbErr := m.rollbackSuspend(id, suspended); rbErr != nil {
-					return fmt.Errorf("%w (restoring the row: %w)", err, rbErr)
+					return fmt.Errorf("%w (%w: %w)", err, ErrSuspendNotRestored, rbErr)
 				}
 				return err
 			}
