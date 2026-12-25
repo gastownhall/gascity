@@ -20,6 +20,9 @@ import (
 // actions) with beads_test at 11 shards (gascity #8083), plus
 // //test/conversationlane's six targets (OJ-12x, split by its
 // INTEGRATION_SOLO_TESTS on 2026-10-24) and //test/dolttest:dolttest_test;
+// beads_test then went 11->16 and tmux_test 3->6 (95 actions, owner
+// decision 2026-11-21, see integrationPackagesTwoWaveExceptionPinned), and
+// //internal/beads/proxyendpoint and //internal/doctor joined (97 actions);
 // recompute with
 //
 //	T=$(bazel query 'tests(//test:integration_packages)' | paste -sd+ | sed 's/+/ + /g')
@@ -40,8 +43,11 @@ var integrationPackagesShards = map[string]int{
 	"//internal/api:api_test":                                    6,
 	"//internal/bdflags:bdflags_test":                            1,
 	"//internal/beads/exec:exec_test":                            1,
-	"//internal/beads:beads_test":                                11,
+	"//internal/beads:beads_test":                                16,
+	"//internal/beads/proxyendpoint:proxyendpoint_test":          1,
 	"//internal/credentialprovider:credentialprovider_test":      1,
+	"//internal/doctor:doctor_test":                              1,
+	"//internal/importsvc:importsvc_test":                        1,
 	"//internal/orders:orders_test":                              1,
 	"//internal/processgroup:processgroup_test":                  1,
 	"//internal/runtime/acp:acp_test":                            1,
@@ -49,7 +55,7 @@ var integrationPackagesShards = map[string]int{
 	"//internal/runtime/herdr:herdr_test":                        1,
 	"//internal/runtime/ssh:ssh_test":                            1,
 	"//internal/runtime/subprocess:subprocess_test":              1,
-	"//internal/runtime/tmux:tmux_test":                          3,
+	"//internal/runtime/tmux:tmux_test":                          6,
 	"//internal/session:session_test":                            1,
 	"//internal/storebinding/beadsworkspace:beadsworkspace_test": 1,
 	"//internal/storebinding:storebinding_test":                  1,
@@ -250,7 +256,53 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // Raised to 87 for //test/dolttest:dolttest_test (one
 // unsharded action that runs in about a second locally, 3 s under host load),
 // which adds a slot to the second wave but nothing to the lane's tail.
-const integrationPackagesTwoWaveExceptionPinned = 87
+// Raised to 95 on 2026-12-04 for resharding //internal/runtime/tmux:tmux_test
+// 3->6 and //internal/beads:beads_test 11->16 (owner decision 2026-11-21,
+// ci-short-timers-design.md section 4): their slowest shards, 130/138 s and
+// 107/146 s p50/p90 on rbe-west, were the lane's floor after the
+// timer-bound conversationlane targets. Like the conversationlane split,
+// the eight new actions are those two targets' own work cut finer, so each
+// shard is shorter and whichever of them lands in the second wave costs
+// less tail, not more. This is a split, not more concurrency: --jobs stays
+// 64, so the farm's per-lane load does not grow.
+// Raised by 2 for //internal/beads/proxyendpoint:proxyendpoint_test and
+// //internal/doctor:doctor_test, which joined the lane with their fake
+// BDPROXY1 listener tests (forward-port of #9882): two unsharded actions of
+// about 3 s and 16 s on rbe-west, inside the second wave and shorter than
+// its tail.
+// Raised by 1 to 98 for //internal/importsvc:importsvc_test (its real-git source test moved
+// behind the integration tag, ga-9vystb): one package-level action.
+// Together with the 2026-12-04 resharding and the two actions above, the pin is 95 + 2 + 1 = 98.
+//
+// What the pin protects is the lane's wall clock, not the farm's concurrency:
+// --jobs=64 is unchanged by a pin raise, so the in-flight footprint stays at
+// most 64 whatever the pin says. With more test actions than job slots the
+// lane runs in two waves, and Bazel does not start the longest action first,
+// so a long action that lands in the second wave adds its whole length to the
+// lane. The count is a proxy for that cost: it turns each added action into a
+// reviewed decision. The cost itself is measured from the lane's
+// ci-analytics-integration-packages-1 artifact as execution_ms minus
+// critical_path_ms, which is what the cap and scheduling add on top of the
+// longest chain of dependent actions. It was 0.9-4.7 s (median 2 s) over 12
+// lane runs on 2026-11-06..08, for example runs 42333589684 and 42156122198,
+// against lane wall times of 345-2135 s.
+//
+// Raise rule: a change that adds N integration-packages test actions raises
+// the pin by N, in its own commit, when (a) each added action is unit-sized
+// (under 30 s of exec) and (b) the latest nightly's execution_ms minus
+// critical_path_ms is under 15 s (about three times the worst of those 12).
+// To read (b):
+//
+//	gh run download <nightly run id> -n ci-analytics-integration-packages-1 -D <new empty dir>
+//	jq '.invocations[] | select(.command=="test") | .timing |
+//	    {wall_ms, execution_ms, critical_path_ms,
+//	     cap_delay_ms: (.execution_ms - .critical_path_ms)}' <dir>/ci-analytics.json
+//
+// Otherwise (a long solo target, or a measured delay of 15 s or more) it is a
+// design decision for the maintainers: the lane may then need to be split.
+// Re-open the whole question too if the farm guard (OSS queue-wait p95)
+// regresses while the lane grows.
+const integrationPackagesTwoWaveExceptionPinned = 98
 
 // checkIntegrationPackagesJobsBudget reports whether total (the lane's test
 // action count) is acceptable against effective (its --jobs). total may
@@ -266,7 +318,7 @@ func checkIntegrationPackagesJobsBudget(total, effective int) error {
 		return nil
 	}
 	if total > integrationPackagesTwoWaveExceptionPinned {
-		return fmt.Errorf("integration-packages: %d test actions, more than the pinned two-wave exception (%d) at effective --jobs=%d: the lane is already two waves (second-wave tail, see beads closed PR #7542 and gascity #7795's before/after) and should be split (e.g. shard out //cmd/gc:gc_test's long tail), not given more concurrency", total, integrationPackagesTwoWaveExceptionPinned, effective)
+		return fmt.Errorf("integration-packages: %d test actions, more than the pinned two-wave exception (%d) at effective --jobs=%d: the lane is already two waves (second-wave tail, see beads closed PR #7542 and gascity #7795's before/after) so raise the pin only by the rule on integrationPackagesTwoWaveExceptionPinned's doc comment, and do not give the lane more concurrency", total, integrationPackagesTwoWaveExceptionPinned, effective)
 	}
 	return nil
 }

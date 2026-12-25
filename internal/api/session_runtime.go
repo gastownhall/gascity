@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -175,6 +176,7 @@ func sessionProgramStatus(mode runtime.ProgramStatusMode, resolved *config.Resol
 
 func sessionCreateHints(resolved *config.ResolvedProvider, sessionEnv map[string]string, mcpServers []runtime.MCPServerConfig, programStatus runtime.ProgramStatusArm) runtime.Config {
 	return runtime.Config{
+		ProviderName:           config.ProviderLaunchFamily(resolved),
 		Lifecycle:              runtime.Lifecycle(resolved.Lifecycle),
 		ReadyPromptPrefix:      resolved.ReadyPromptPrefix,
 		ReadyDelayMs:           resolved.ReadyDelayMs,
@@ -220,6 +222,7 @@ func legacySessionKind(metadata map[string]string) string {
 // -safety invariant (regression ga-g7go).
 func sessionResumeHints(resolved *config.ResolvedProvider, workDir string, sessionEnv map[string]string, mcpServers []runtime.MCPServerConfig, interactive bool, programStatus runtime.ProgramStatusArm) runtime.Config {
 	return runtime.Config{
+		ProviderName:           config.ProviderLaunchFamily(resolved),
 		WorkDir:                workDir,
 		Lifecycle:              runtime.Lifecycle(resolved.Lifecycle),
 		ReadyPromptPrefix:      resolved.ReadyPromptPrefix,
@@ -434,7 +437,7 @@ func (s *Server) resolveSessionTemplate(template string) (*config.ResolvedProvid
 func (s *Server) buildSessionResume(info session.Info) (string, runtime.Config, error) {
 	cmd := session.BuildResumeCommand(info)
 	metadata := s.sessionMetadata(info.ID)
-	resolved, workDir, transport, ambiguous := s.resolveSessionRuntimeWithMetadata(info, metadata)
+	resolved, workDir, transport, ambiguous, _ := s.resolveSessionRuntimeWithMetadata(info, metadata)
 	if resolved == nil {
 		return cmd, runtime.Config{WorkDir: info.WorkDir}, nil
 	}
@@ -560,9 +563,10 @@ func (s *Server) resolveWorkerSessionRuntimeWithMetadata(info session.Info, _ st
 	if metadata == nil {
 		metadata = s.sessionMetadata(info.ID)
 	}
-	resolved, workDir, transport, ambiguous := s.resolveSessionRuntimeWithMetadata(info, metadata)
+	resolved, workDir, transport, ambiguous, agent := s.resolveSessionRuntimeWithMetadata(info, metadata)
+	launch, workRefusal := session.WithWorkPermissions(resolved, metadata)
 	if resolved == nil {
-		return nil, nil
+		return worker.RefusedRuntime(info, cmp.Or(agent.StartRefusal(nil, info, "", ""), workRefusal)), nil
 	}
 	if ambiguous {
 		return nil, fmt.Errorf("%w: recreate the stopped session or resume it while ACP metadata can still be persisted", errAmbiguousLegacyACPTransport)
@@ -571,16 +575,18 @@ func (s *Server) resolveWorkerSessionRuntimeWithMetadata(info session.Info, _ st
 	if err != nil {
 		return nil, err
 	}
-	command, err := s.resolvedSessionRuntimeCommand(resolved, transport, info.Command, metadata)
+	command, err := s.resolvedSessionRuntimeCommand(resolved, transport, info.Command, launch)
 	if err != nil {
 		command = fallbackSessionRuntimeCommand(resolved, transport, info.Command, info.Provider)
 	}
-	resumeCommand := firstNonEmptyString(resolved.ResumeCommand, info.ResumeCommand)
-	if overrides, err := session.ParseTemplateOverrides(metadata); err == nil {
+	command, startRefusal := session.PermittedCommand(s.state.CityPath(), resolved, transport, command, launch)
+	resumeCommand := firstNonEmptyString(resolved.ResumeCommand, session.PermittedResumeCommand(resolved, command, info))
+	if overrides, err := session.ParseTemplateOverrides(launch); err == nil {
 		if command, err := config.BuildProviderResumeCommand(resolved, overrides); err == nil && strings.TrimSpace(command) != "" {
 			resumeCommand = command
 		}
 	}
+	startRefusal = cmp.Or(startRefusal, workRefusal, agent.StartRefusal(resolved, info, command, resumeCommand))
 	programStatusArm, providerEnv := sessionProgramStatus(configuredProgramStatusMode(s.state.Config()), resolved, transport)
 	sessionEnv := cityAnchoredSessionEnv(s.state.CityPath(), configuredWorkspaceSessionEnv(s.state.Config()), providerEnv)
 	// This resolver builds the launch hints for every API resume, so the startup
@@ -592,6 +598,8 @@ func (s *Server) resolveWorkerSessionRuntimeWithMetadata(info session.Info, _ st
 	if err != nil {
 		return nil, err
 	}
+	launchOverrides, _ := session.ParseTemplateOverrides(launch) // startRefusal has the error
+	hints.PermissionRestriction = resolved.WrittenRestriction(launchOverrides)
 	runtimeCfg, err := worker.NormalizeResolvedRuntime(worker.ResolvedRuntime{
 		Command:    command,
 		WorkDir:    firstNonEmptyString(info.WorkDir, workDir),
@@ -604,6 +612,7 @@ func (s *Server) resolveWorkerSessionRuntimeWithMetadata(info session.Info, _ st
 			ResumeCommand: resumeCommand,
 			SessionIDFlag: resolved.SessionIDFlag,
 		},
+		StartRefusal: startRefusal,
 	})
 	if err != nil {
 		return nil, err
@@ -728,21 +737,25 @@ func resolvedSessionTransport(info session.Info, resolved *config.ResolvedProvid
 	return ""
 }
 
-func (s *Server) resolveSessionRuntimeWithMetadata(info session.Info, metadata map[string]string) (*config.ResolvedProvider, string, string, bool) {
+func (s *Server) resolveSessionRuntimeWithMetadata(info session.Info, metadata map[string]string) (*config.ResolvedProvider, string, string, bool, session.MissingAgent) {
 	cfg := s.state.Config()
 	var (
 		resolved            *config.ResolvedProvider
 		workDir             string
 		configuredTransport string
+		agent               session.MissingAgent
 	)
 	if cfg != nil {
 		agentCfg, agentFound := resolveSessionTemplateAgent(cfg, info.Template)
 		sessionKind := legacySessionKind(metadata)
-		if session.UseAgentTemplateForProviderResolution(sessionKind, metadata, info.Provider, agentCfg.Provider, agentFound) {
+		if session.UseAgentTemplateForProviderResolution(sessionKind, metadata, info.Provider, agentCfg.Provider, true) {
+			agent.Gone = !agentFound
 			if agentFound {
 				candidate, err := config.ResolveProvider(&agentCfg, &cfg.Workspace, cfg.Providers, exec.LookPath)
+				agent.Err = err
 				if err == nil {
 					candidateWorkDir, workDirErr := s.resolveSessionWorkDir(agentCfg, agentCfg.QualifiedName())
+					agent.Err = workDirErr
 					if workDirErr == nil {
 						resolved = candidate
 						workDir = candidateWorkDir
@@ -762,7 +775,7 @@ func (s *Server) resolveSessionRuntimeWithMetadata(info session.Info, metadata m
 		}
 		candidate, err := s.resolveBareProvider(providerName)
 		if err != nil {
-			return nil, "", "", false
+			return nil, "", "", false, agent
 		}
 		resolved = candidate
 		workDir = info.WorkDir
@@ -775,7 +788,7 @@ func (s *Server) resolveSessionRuntimeWithMetadata(info session.Info, metadata m
 	if transport == "" && s.startedConfigHashProvesACPTransport(info, metadata, resolved, workDir, configuredTransport, legacySessionKind(metadata)) {
 		transport = "acp"
 	}
-	return resolved, workDir, transport, transport == "" && legacyACPTransportAmbiguous(resolved, configuredTransport, info.Command, metadata)
+	return resolved, workDir, transport, transport == "" && legacyACPTransportAmbiguous(resolved, configuredTransport, info.Command, metadata), agent
 }
 
 // resolveBareProvider resolves a provider by name without an agent template.

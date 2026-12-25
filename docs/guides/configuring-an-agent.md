@@ -164,6 +164,94 @@ than the one it launched for, keeps the flags it launched with. Give steps that
 need different options their own agent or pool, or set the same options on every
 step that shares a pool or a `gc.continuation_group`.
 
+### Permissions and sandbox (`option_defaults.permission_mode`, `option_defaults.sandbox`)
+
+Nobody answers a permission prompt in an unattended session, so the built-in
+`claude`, `codex`, `gemini`, `grok` and `antigravity` harnesses launch with
+`permission_mode = "unrestricted"`. That default holds only while nobody restricts
+the session: a permission setting that a provider or an agent writes replaces it,
+unless it restricts nothing itself, as codex's `--ask-for-approval never` does.
+For antigravity its mode counts; `sandbox` is passed beside the default, and what
+the CLI makes of the two together is not known.
+
+```toml
+# agents/reviewer/agent.toml — reads, never writes, never stops to ask
+provider        = "codex"
+option_defaults = { sandbox = "read-only" }   # codex --ask-for-approval never --sandbox read-only
+```
+
+```toml
+# agents/planner/agent.toml
+provider        = "claude"
+option_defaults = { permission_mode = "plan" }   # claude --permission-mode plan
+```
+
+A flag counts as much as the option, however the CLI lets you spell it:
+`args = ["-s", "read-only"]` or `args_append = ["--permission-mode=plan"]`
+replaces the default too, and launches as you wrote it. A provider's permission
+flag also outlives an agent's `args`, which replace the provider's other args,
+until the agent writes that setting itself.
+
+A flag in the provider's `command` counts as well. gc reads a command line of plain
+words: one command, or several joined by `;` or `&&` of which only the last runs the
+harness, in bare words, `'...'` and `"..."`, with `$NAME` at most. A launch takes the
+permission flags out there and adds those that hold. Any other line, one with a `--`
+behind a launcher too, runs exactly as written, with the flags of the launch behind it,
+and gc cannot tell which of them the harness gets. So beside such a line a restriction written elsewhere, as an option, in
+`args` or on the agent, is a config error. Write a plain line, or write the restriction
+into the line and nowhere else:
+
+| `command` that is refused beside `sandbox = "read-only"` | Write instead |
+|---|---|
+| `sh -c 'cd src && codex "$@"' codex` | `cd src && codex` |
+| `codex --search # with web search` | `codex --search`, and the comment in the TOML file |
+| `codex 2>>codex.log` | `codex -s read-only -a never 2>>codex.log`, without the option |
+| `codex; exec bash` | `codex -s read-only -a never; exec bash`, without the option |
+| `aimux run codex --` | `aimux run codex -- -s read-only -a never`, without the option |
+
+A permission flag anywhere in such a line replaces the default, and gc then adds none
+of its own: `-a never` is there because codex would stop to ask without it. A
+`resume_command` or `acp_command` beside the line needs the same flags.
+
+The sandbox covers every command the agent runs, `gc` and `bd` included, so try
+the agent's work under it before you rely on it. The T3 bridge
+(`session = "t3bridge"`) runs every session with full access, so an agent with a
+restriction does not start there.
+
+Two settings that cannot both hold are a config error that names both, and the
+whole config is refused: `unrestricted` beside a `sandbox`, or a `sandbox`
+beside a mode that passes another one, as codex's `auto-edit` does. One key in
+two layers is no conflict, since the agent's value wins over the provider's. To
+run an agent unrestricted under a provider that writes a sandbox, lift the
+sandbox on the agent:
+
+```toml
+option_defaults = { sandbox = "", permission_mode = "unrestricted" }
+```
+
+A permission option that cannot take effect is a config error as well: a value
+the option does not offer, or an option the provider does not have, such as
+`sandbox` on `claude`. Only `unrestricted` on a provider without modes is no more
+than a warning. A session resumes with the permissions it started with, so a
+provider's `resume_command` that names others than you wrote is a config error too.
+
+A single step can ask for a permission too, with `opt_permission_mode` or
+`opt_sandbox` metadata on its bead, but only where you wrote none. A step that
+would change what you wrote, or whose option cannot take effect, gets no
+session: its bead is labeled `human`, with the reason, and waits for a
+correction (see
+[per-dispatch provider options](/reference/specs/formula-spec-v2)).
+
+`gc config explain --provider <name>` shows a default that gave way as
+`not applied`, with the setting that replaced it.
+
+Write a restriction in the Gas City config, where these rules can see it:
+
+| Written in | What a session does with it |
+|---|---|
+| The CLI's own files: `~/.codex/config.toml` or a codex profile, `defaultMode` in `.claude/settings.json` | Launches unrestricted: the built-in default overrides it |
+| `start_command`, or an agent's `resume_command` | Runs the command exactly as written. Where a setting restricts the agent, the config loads only if the command is one that gc reads and carries the same flag |
+
 ## Axis 3 — Upstream (who serves the model)
 
 **This is the newest axis.** The *model* is *what* you ask for; the *upstream* is
