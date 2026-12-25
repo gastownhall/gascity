@@ -36,6 +36,9 @@
 #                   the other. Take the non-empty side. (Two branches
 #                   appending to different regions of the same file
 #                   frequently surface as one-side-empty hunks after rebase.)
+#                   A non-empty diff3 base section means the empty side DELETED
+#                   those lines and the other edited them: a REAL conflict on
+#                   every path (ga-2943ryqt).
 #
 #   3. ADDITIVE-BOTH on an ALLOWLISTED additive file — both sides are non-empty
 #                   and differ, AND the file path is a test / doc / fixture
@@ -72,6 +75,12 @@
 #                        keep-both path, docs included, not only *.go. Lines
 #                        shared mid-hunk (`t.Parallel()` in two new tests)
 #                        are not caught and do not refuse.
+#                     e. a keep-both *.go hunk is a REAL conflict when either
+#                        side closes a brace it did not open or leaves one open:
+#                        the union could move the other side's lines into a
+#                        sibling block, such as the next t.Run, and still parse
+#                        (ga-0f2sij4s). Braces in strings and comments count,
+#                        which only refuses more.
 #                   This is a SYNTACTIC check, not a type-check. Not covered:
 #                   two pure insertions at the same point inside one block
 #                   that redeclare a local with `:=`, and members of grouped
@@ -219,7 +228,8 @@ go_duplicate_top_level_declaration() {
 #
 # Implementation note: we do the parse/classify/rewrite in a single awk pass so
 # the logic is auditable in one place. awk exits 0 (resolved) / 1 (real
-# conflict) / 2 (malformed markers); we mirror that exit code. awk only judges
+# conflict) / 2 (malformed markers); we mirror that exit code (awk's 3, an
+# unbalanced-brace keep-both side, becomes 1 after the parse checks). awk only judges
 # markers, not syntax, so for EVERY awk-resolved *.go path (whatever the
 # keep-both policy) we then run the checks listed in the header's DESIGN item 3:
 # an unparseable result or a repeated top-level declaration is downgraded from
@@ -247,23 +257,39 @@ resolve_conflict_markers_in_file() {
     #
     # A diff3-style merge can also emit a `|||||||` "base" section between ours
     # and `=======`. The base lines are never part of a resolution, but they are
-    # counted (b_count): for a *.go file a both-non-empty-and-differ hunk with a
-    # non-empty base means both sides rewrote the same lines, which is a real
-    # conflict, not an addition. For other files the base does not change
-    # triviality.
+    # counted (b_count): with one side empty, a non-empty base means that side
+    # deleted what the other edited; for a *.go file a both-non-empty-and-differ
+    # hunk with a non-empty base means both sides rewrote the same lines. Both
+    # are real conflicts, not additions.
     #
     # For each completed hunk we decide:
     #   identical(ours,theirs)            -> emit ours
+    #   one side empty, non-empty base    -> REAL CONFLICT (exit 1)
     #   ours empty, theirs non-empty      -> emit theirs
     #   theirs empty, ours non-empty      -> emit ours
     #   both empty                        -> emit nothing (degenerate; trivial)
     #   both non-empty & differ:
     #       *.go with a non-empty base    -> REAL CONFLICT (exit 1)
+    #       allow_keepboth==1, *.go, a side with unbalanced braces
+    #                                     -> REAL CONFLICT (exit 1)
     #       allow_keepboth==1, a shared non-trivial leading/trailing line
     #                                     -> REAL CONFLICT (exit 1)
     #       allow_keepboth==1             -> emit ours then theirs (union)
     #       else                          -> REAL CONFLICT (exit 1)
-    if awk -v allow_keepboth="$allow_keepboth" -v is_go="$is_go" '
+    local awk_rc=0
+    awk -v allow_keepboth="$allow_keepboth" -v is_go="$is_go" '
+        # 1 when the side closes a brace it did not open, or leaves one open.
+        function unbalanced_braces(a, n,   i, j, c, d) {
+            d = 0
+            for (i = 1; i <= n; i++) {
+                for (j = 1; j <= length(a[i]); j++) {
+                    c = substr(a[i], j, 1)
+                    if (c == "{") d++
+                    else if (c == "}" && --d < 0) return 1
+                }
+            }
+            return (d != 0)
+        }
         function flush_hunk(   i, n, ours_n, theirs_n, identical) {
             ours_n = o_count
             theirs_n = t_count
@@ -276,8 +302,10 @@ resolve_conflict_markers_in_file() {
             }
             if (identical) {
                 for (i = 1; i <= ours_n; i++) print ours[i]
-            } else if (ours_n == 0 && theirs_n == 0) {
-                # nothing to emit
+            } else if ((ours_n == 0 || theirs_n == 0) && b_count > 0) {
+                # delete versus edit: taking the edit would undo the deletion.
+                real_conflict = 1
+                exit 1
             } else if (ours_n == 0) {
                 for (i = 1; i <= theirs_n; i++) print theirs[i]
             } else if (theirs_n == 0) {
@@ -288,6 +316,11 @@ resolve_conflict_markers_in_file() {
                     real_conflict = 1
                     exit 1
                 } else if (allow_keepboth == 1) {
+                    # Refused after the parse checks, so an unparseable union
+                    # still reports the gofmt diagnostic.
+                    if (is_go == 1 && (unbalanced_braces(ours, ours_n) || unbalanced_braces(theirs, theirs_n))) {
+                        cross_block = 1
+                    }
                     # diff3 keeps a line both sides added INSIDE the hunk, so
                     # the union would write it twice. A shared leading or
                     # trailing line that is more than blank or brace-only
@@ -348,9 +381,12 @@ resolve_conflict_markers_in_file() {
             # unterminated conflict marker; a real_conflict exit already
             # left state non-zero and must keep its exit status 1.
             if (state != 0 && !real_conflict) { exit 2 }
+            if (cross_block && !real_conflict && !malformed) { exit 3 }
         }
-    ' "$path" > "$tmp"; then
-        # awk exited 0 — fully resolved per the marker/hunk rules. For a *.go
+    ' "$path" > "$tmp" || awk_rc=$?
+    if [[ $awk_rc -eq 0 || $awk_rc -eq 3 ]]; then
+        # Resolved per the marker/hunk rules (3: with an unbalanced-brace side,
+        # refused below once the parse checks have reported). For a *.go
         # file that is necessary but not sufficient: a union of two hunks that
         # are each a plausible edit can still be invalid Go (unbalanced brace)
         # or redeclare a top-level name, with zero markers left. Run the
@@ -377,15 +413,19 @@ resolve_conflict_markers_in_file() {
                 rm -f "$tmp"
                 return 1
             fi
+            if [[ $awk_rc -eq 3 ]]; then
+                echo "resolve_conflict_markers_in_file: $path: a side has unbalanced braces; the union could move lines across blocks" >&2
+                rm -f "$tmp"
+                return 1
+            fi
         fi
         mv -f "$tmp" "$path"
         return 0
     else
-        local rc=$?
         rm -f "$tmp"
         # rc==1 real conflict, rc==2 malformed; both mean "not trivially
         # resolvable" to the caller.
-        return "$rc"
+        return "$awk_rc"
     fi
 }
 
