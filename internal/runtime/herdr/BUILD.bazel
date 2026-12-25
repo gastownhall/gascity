@@ -73,6 +73,7 @@ go_test(
         "agentname_test.go",
         "attach_live_windows_test.go",
         "attach_test.go",
+        "attachment_linux_test.go",
         "batchfile_windows_test.go",
         "claude_clear_test.go",
         "claude_text_test.go",
