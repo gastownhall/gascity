@@ -25,7 +25,6 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/session/lanesubmit"
-	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/telemetry"
 	workdirutil "github.com/gastownhall/gascity/internal/workdir"
 	"github.com/gastownhall/gascity/internal/worker"
@@ -2062,8 +2061,8 @@ func buildResumeCommand(cityPath string, cfg *config.City, info session.Info, se
 		command := resolved.CommandString()
 		resumeCommand := resolved.ResumeCommand
 		appendDefaultArgs := func() {
-			if defaultArgs := resolved.ResolveDefaultArgs(); len(defaultArgs) > 0 {
-				command = command + " " + shellquote.Join(defaultArgs)
+			if template, err := config.ProviderTemplateCommand(resolved, "", nil, nil); err == nil {
+				command = template
 			}
 		}
 		if overrides, err := session.ParseTemplateOverrides(metadata); err == nil {

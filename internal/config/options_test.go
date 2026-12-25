@@ -119,6 +119,19 @@ func TestResolveOptions_EffectiveDefaultsOverrideSchemaDefaults(t *testing.T) {
 	}
 }
 
+// Resolved defaults already include the schema's. One they lack gave way to a
+// written setting, and the schema default must not bring it back.
+func TestResolveOptions_ReplacedDefaultStaysAway(t *testing.T) {
+	codex := BuiltinProviders()["codex"]
+	args, _, err := ResolveOptions(codex.OptionsSchema, map[string]string{"model": "o3"}, map[string]string{"sandbox": "read-only"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"--model", "o3", "--sandbox", "read-only"}; !reflect.DeepEqual(args, want) {
+		t.Fatalf("args = %v, want %v", args, want)
+	}
+}
+
 func TestReplaceSchemaFlagsStripsCodexAliases(t *testing.T) {
 	codex := BuiltinProviders()["codex"]
 	defaultArgs := []string{
@@ -724,6 +737,14 @@ func TestStripArgsSlice_ExplicitArgsOverrideExistingDefault(t *testing.T) {
 	if inferDefaults["permission_mode"] != "unrestricted" {
 		t.Errorf("inferred permission_mode: got %q, want unrestricted", inferDefaults["permission_mode"])
 	}
+}
+
+// completeResumeCommandDefaults completes command for a provider without
+// permission flags of its own: every option passes the args of its default.
+func completeResumeCommandDefaults(command, resumeFlag, resumeStyle string, schema []ProviderOption, defaults map[string]string) string {
+	rp := ResolvedProvider{ResumeCommand: command, ResumeFlag: resumeFlag, ResumeStyle: resumeStyle, OptionsSchema: schema}
+	completed, _ := rp.composeResume(&optionDecision{values: defaults}, false)
+	return completed
 }
 
 func TestCompleteResumeCommandDefaultsTreatsCustomFlagValueAsPresent(t *testing.T) {

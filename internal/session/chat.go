@@ -1,6 +1,7 @@
 package session
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -425,9 +426,11 @@ func (m *Manager) retryFreshStartAfterStaleKey(
 		divergedFromKey := sessionKey != ""
 		if b.Metadata["resume_command"] != "" {
 			if divergedFromKey {
-				log.Printf("session: resume key for %q diverged from explicit resume_command; falling back to stored start command", id)
+				log.Printf("session: resume key for %q diverged from explicit resume_command; falling back to its start command", id)
 			}
-			freshCmd = freshStartCommandFromMetadata(b.Metadata, resumeCommand)
+			// The start's own launch command first: the stored one lacks the options
+			// of the session and of the work it starts for, a sandbox among them.
+			freshCmd = cmp.Or(cfg.FreshCommand, freshStartCommandFromMetadata(b.Metadata, resumeCommand))
 		} else {
 			if divergedFromKey {
 				log.Printf("session: resume key for %q diverged from bead metadata; falling back to generated resume strip", id)

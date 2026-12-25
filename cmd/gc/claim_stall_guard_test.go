@@ -514,6 +514,23 @@ func TestClaimStallGuardFollowsTheWorkBeads(t *testing.T) {
 	}
 }
 
+// A bead whose options refuse the start is parked for a person before its seat
+// closes. The template is not failing: its next bead is not held back.
+func TestClaimStallGuardIgnoresSeatsOfParkedWork(t *testing.T) {
+	h := newClaimStallHarness(t)
+	h.demand[stallTemplate] = []string{"step-1", "step-2", "step-3", "valid"}
+	h.pass(stallTemplate)
+	for _, id := range h.demand[stallTemplate][:claimStallTrip] {
+		s := h.spawn(stallTemplate, id)
+		h.workEventBead(events.BeadUpdated, beads.Bead{ID: id, Title: id, Status: "open", Type: "task", Labels: []string{beadmeta.HumanLabel}}, "")
+		h.close(s, "failed-create", time.Time{})
+		h.advance(claimStallMinSpan)
+	}
+	if got := h.pass(stallTemplate); len(h.stalls()) != 0 || !slices.Contains(got, "valid") {
+		t.Fatalf("stalls %v, demand %v, want none and the valid bead counted", h.stalls(), got)
+	}
+}
+
 // A work bead moving to in_progress under a seat's session id is that seat's
 // claim, before its session bead says so: it ends the streak, and the episode.
 func TestClaimStallGuardAWorkBeadClaimCounts(t *testing.T) {
