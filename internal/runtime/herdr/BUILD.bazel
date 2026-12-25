@@ -126,7 +126,7 @@ go_test(
         "scope_integration_test.go",
         "scope_linux_test.go",
         "scope_nohost_test.go",
-        "scope_other_test.go",
+        "scope_offlinux_test.go",
         "seedmeta_test.go",
         "server_env_test.go",
         "serveralive_test.go",

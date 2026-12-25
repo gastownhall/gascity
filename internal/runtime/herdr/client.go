@@ -54,8 +54,10 @@ type client struct {
 	// without them scopes nothing.
 	serverScopes, paneScopes *userscope.Wrapper
 	noExpandUnknown          bool // systemd-run predates --expand-environment
-	hostMu                   sync.Mutex
-	hostErr                  error // the host's remembered lack of scopes
+	// goos is a test override of the OS scoping is judged for; "" is the host's.
+	goos    string
+	hostMu  sync.Mutex
+	hostErr error // the host's remembered lack of scopes
 	// scopeWrapper, one verdict for both, adoptScope, the completed move of a
 	// pane root, and scopeStderr are the process boundary tests replace.
 	scopeWrapper *userscope.Wrapper
