@@ -460,6 +460,16 @@ func TestReadyProjectionOnAnImplementedBackendIsUnchanged(t *testing.T) {
 	}
 }
 
+// TestReadyProjectionSQLKeepsTheDerivedTable pins the query shape Dolt plans as
+// an index access (gastownhall/gascity#6155). The other tests compare against
+// readyProjectionSQL itself, so they pass for any query text.
+func TestReadyProjectionSQLKeepsTheDerivedTable(t *testing.T) {
+	query := readyProjectionSQL()
+	if !strings.Contains(query, "from (select") || !strings.HasSuffix(query, ") t") {
+		t.Errorf("readyProjectionSQL() = %q, want the UNION ALL wrapped in a derived table", query)
+	}
+}
+
 // TestReadyProjectionUnreadableMetadataFallsThroughToTheLatch keeps the gate
 // fail-open: metadata gc cannot read is not evidence about the backend, so the
 // version probe still runs and the runtime latch is what catches the refusal.

@@ -442,6 +442,7 @@ func TestLegacyRequalifiedRowKeepsBareClaimedWorkAcrossARuntimeStop(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := beads.NewMemStore()
+			rigStores := map[string]beads.Store{"contentbuild": beads.NewMemStore()}
 			cfg := requalifyCity("always")
 			cfg.Workspace.SessionTemplate = "{{.City}}-{{.Agent}}"
 			runtimeName := config.NamedSessionRuntimeName(cfg.EffectiveCityName(), cfg.Workspace, requalifyBare)
@@ -462,7 +463,7 @@ func TestLegacyRequalifiedRowKeepsBareClaimedWorkAcrossARuntimeStop(t *testing.T
 			dt := newDrainTracker()
 			var stderr bytes.Buffer
 
-			requalifyDaemonTick(t, cityPath, cfg, store, nil, transportFake{sp}, dt, clk, &stderr)
+			requalifyDaemonTick(t, cityPath, cfg, store, rigStores, transportFake{sp}, dt, clk, &stderr)
 			requalifyAssertRenamedRowHoldsWork(t, store, row, work, 1)
 
 			cfg.Workspace.SessionTemplate = tc.afterTemplate
@@ -471,7 +472,7 @@ func TestLegacyRequalifiedRowKeepsBareClaimedWorkAcrossARuntimeStop(t *testing.T
 			}
 			for tick := 2; tick <= 3; tick++ {
 				clk.Advance(time.Minute)
-				requalifyDaemonTick(t, cityPath, cfg, store, nil, transportFake{sp}, dt, clk, &stderr)
+				requalifyDaemonTick(t, cityPath, cfg, store, rigStores, transportFake{sp}, dt, clk, &stderr)
 				requalifyAssertRenamedRowHoldsWork(t, store, row, work, tick)
 			}
 			if tc.restarts && !sp.IsRunning(runtimeName) {
@@ -489,6 +490,7 @@ func TestLegacyRequalifiedRowKeepsBareClaimedWorkAcrossARuntimeStop(t *testing.T
 // name, which would lose its resume.
 func TestLegacyRequalifiedRowRestartsInPlaceAfterARuntimeStop(t *testing.T) {
 	store := beads.NewMemStore()
+	rigStores := map[string]beads.Store{"contentbuild": beads.NewMemStore()}
 	cfg := requalifyCity("always")
 	row := requalifySeedRow(t, store, "always")
 	sp := runtime.NewFake()
@@ -500,10 +502,10 @@ func TestLegacyRequalifiedRowRestartsInPlaceAfterARuntimeStop(t *testing.T) {
 	dt := newDrainTracker()
 	var stderr bytes.Buffer
 
-	requalifyDaemonTick(t, cityPath, cfg, store, nil, transportFake{sp}, dt, clk, &stderr)
+	requalifyDaemonTick(t, cityPath, cfg, store, rigStores, transportFake{sp}, dt, clk, &stderr)
 	stderr.Reset()
 	clk.Advance(time.Minute)
-	requalifyDaemonTick(t, cityPath, cfg, store, nil, transportFake{sp}, dt, clk, &stderr)
+	requalifyDaemonTick(t, cityPath, cfg, store, rigStores, transportFake{sp}, dt, clk, &stderr)
 	if s := stderr.String(); strings.Contains(s, "declining to close") {
 		t.Errorf("a running renamed row was treated as reconfigured: %s", s)
 	}
@@ -513,7 +515,7 @@ func TestLegacyRequalifiedRowRestartsInPlaceAfterARuntimeStop(t *testing.T) {
 	}
 	for tick := 3; tick <= 4; tick++ {
 		clk.Advance(time.Minute)
-		requalifyDaemonTick(t, cityPath, cfg, store, nil, transportFake{sp}, dt, clk, &stderr)
+		requalifyDaemonTick(t, cityPath, cfg, store, rigStores, transportFake{sp}, dt, clk, &stderr)
 		got, err := store.Get(row.ID)
 		if err != nil {
 			t.Fatalf("tick %d: reading the row: %v", tick, err)
@@ -603,6 +605,7 @@ func TestLegacyRequalifiedRowKeepsItsBareFormAfterASecondBinding(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := beads.NewMemStore()
+			rigStores := map[string]beads.Store{"contentbuild": beads.NewMemStore(), "other": beads.NewMemStore()}
 			cfg := requalifyCity("always")
 			cfg.Workspace.SessionTemplate = tc.template
 			runtimeName := config.NamedSessionRuntimeName(cfg.EffectiveCityName(), cfg.Workspace, requalifyBare)
@@ -623,7 +626,7 @@ func TestLegacyRequalifiedRowKeepsItsBareFormAfterASecondBinding(t *testing.T) {
 			dt := newDrainTracker()
 			var stderr bytes.Buffer
 
-			requalifyDaemonTick(t, cityPath, cfg, store, nil, transportFake{sp}, dt, clk, &stderr)
+			requalifyDaemonTick(t, cityPath, cfg, store, rigStores, transportFake{sp}, dt, clk, &stderr)
 			if got, err := store.Get(row.ID); err != nil || got.Metadata[namedSessionIdentityMetadata] != requalifyQualified {
 				t.Fatalf("test premise broken: tick 1 did not rename the row (identity %q, err %v)", got.Metadata[namedSessionIdentityMetadata], err)
 			}
@@ -632,7 +635,7 @@ func TestLegacyRequalifiedRowKeepsItsBareFormAfterASecondBinding(t *testing.T) {
 			cfg.Workspace.SessionTemplate = tc.template
 			stderr.Reset()
 			clk.Advance(time.Minute)
-			requalifyDaemonTick(t, cityPath, cfg, store, nil, transportFake{sp}, dt, clk, &stderr)
+			requalifyDaemonTick(t, cityPath, cfg, store, rigStores, transportFake{sp}, dt, clk, &stderr)
 			if s := stderr.String(); strings.Contains(s, "declining to close") {
 				t.Errorf("after the second binding the running renamed row was treated as reconfigured: %s", s)
 			}
@@ -643,7 +646,7 @@ func TestLegacyRequalifiedRowKeepsItsBareFormAfterASecondBinding(t *testing.T) {
 			secondRigSeat := false
 			for tick := 3; tick <= 4; tick++ {
 				clk.Advance(time.Minute)
-				requalifyDaemonTick(t, cityPath, cfg, store, nil, transportFake{sp}, dt, clk, &stderr)
+				requalifyDaemonTick(t, cityPath, cfg, store, rigStores, transportFake{sp}, dt, clk, &stderr)
 				got, err := store.Get(row.ID)
 				if err != nil {
 					t.Fatalf("tick %d: reading the row: %v", tick, err)

@@ -70,7 +70,7 @@ func TestAgentTemplateLaunchCommandMatchesResolveTemplate(t *testing.T) {
 		pins map[string]string
 	}{
 		{name: "provider-defaults"},
-		{name: "unrenderable-pins", pins: map[string]string{"bogus": "x", "permission_mode": "not-a-permission-mode", "effort": ""}},
+		{name: "unrenderable-pins", pins: map[string]string{"bogus": "x", "ask_user": "not-a-choice", "mcp_approval": "not-a-choice", "effort": ""}},
 	}
 	lookPath := func(name string) (string, error) { return "/bin/" + name, nil }
 

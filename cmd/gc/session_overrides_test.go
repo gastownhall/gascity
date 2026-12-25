@@ -10,7 +10,7 @@ func TestReplaceSchemaFlags_ClaudePermissionOverride(t *testing.T) {
 	providers := config.BuiltinProviders()
 	claude := providers["claude"]
 
-	got := replaceSchemaFlags(
+	got := config.ReplaceSchemaFlags(
 		"claude --dangerously-skip-permissions",
 		claude.OptionsSchema,
 		[]string{"--permission-mode", "full-auto"},
@@ -25,7 +25,7 @@ func TestReplaceSchemaFlags_ClaudeModelOverride(t *testing.T) {
 	providers := config.BuiltinProviders()
 	claude := providers["claude"]
 
-	got := replaceSchemaFlags(
+	got := config.ReplaceSchemaFlags(
 		"claude --dangerously-skip-permissions",
 		claude.OptionsSchema,
 		[]string{"--dangerously-skip-permissions", "--model", "claude-opus-4-6"},
@@ -40,7 +40,7 @@ func TestReplaceSchemaFlags_CodexPermissionOverride(t *testing.T) {
 	providers := config.BuiltinProviders()
 	codex := providers["codex"]
 
-	got := replaceSchemaFlags(
+	got := config.ReplaceSchemaFlags(
 		"codex --dangerously-bypass-approvals-and-sandbox",
 		codex.OptionsSchema,
 		[]string{"--full-auto"},
@@ -55,7 +55,7 @@ func TestReplaceSchemaFlags_ClaudeResumePreserved(t *testing.T) {
 	providers := config.BuiltinProviders()
 	claude := providers["claude"]
 
-	got := replaceSchemaFlags(
+	got := config.ReplaceSchemaFlags(
 		"claude --dangerously-skip-permissions --resume abc",
 		claude.OptionsSchema,
 		[]string{"--permission-mode", "full-auto"},
@@ -70,7 +70,7 @@ func TestReplaceSchemaFlags_NoOverrides(t *testing.T) {
 	providers := config.BuiltinProviders()
 	claude := providers["claude"]
 
-	got := replaceSchemaFlags(
+	got := config.ReplaceSchemaFlags(
 		"claude --dangerously-skip-permissions",
 		claude.OptionsSchema,
 		nil,
