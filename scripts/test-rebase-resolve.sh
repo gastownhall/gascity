@@ -1413,10 +1413,162 @@ test_bounded_rebase_restricted_fetch_refspec_still_pushes() {
 }
 
 # ---------------------------------------------------------------------------
+# Case clauses have no braces: a parse-valid keep-both union can move the
+# feature's assertion behind the other side's t.Skip in a new clause.
+write_case_ownership_fixture() {
+    local path="$1" shape="$2" edit="$3"
+    mkdir -p "$(dirname "$path")"
+    {
+        printf 'package widget\n\nimport "testing"\n\nfunc TestOwnership(t *testing.T) {\n'
+        case "$shape" in
+            select-*)
+                printf '\tready := make(chan struct{})\n\tclose(ready)\n\tselect {\n\tcase <-ready:\n'
+                ;;
+            *) printf '\tswitch 0 {\n\tcase 0:\n' ;;
+        esac
+        printf '\t\tt.Log("original case")\n'
+        case "$edit" in
+            assertion) printf '\t\tassertFast(t)\n' ;;
+            addition) printf '\t\tt.Log("main addition")\n' ;;
+            clause)
+                case "$shape" in
+                    *-default) printf '\tdefault:\n' ;;
+                    select-*) printf '\tcase <-make(chan struct{}):\n' ;;
+                    *) printf '\tcase 1:\n' ;;
+                esac
+                printf '\t\tt.Skip("slow")\n'
+                ;;
+        esac
+        printf '\t}\n}\n\nfunc assertFast(t *testing.T) { t.Helper() }\n'
+    } > "$path"
+}
+
+case_ownership_assertion_owner() {
+    awk '/^[ \t]*(case .*:|default:)[ \t]*$/ { owner=$0; sub(/^[ \t]*/, "", owner) }
+         /assertFast\(t\)/ { print owner }' "$1"
+}
+
+test_case_ownership_fixture() {
+    local shape="$1" direction="$2" root seed remote work file want feature_edit main_edit
+    root="$(mktemp -d "${TMPDIR:-/tmp}/gc-case-ownership.XXXXXX")"
+    seed="$root/seed"; remote="$root/origin.git"; work="$root/work"
+    file=pkg/ownership_test.go; want=1; feature_edit=assertion; main_edit=clause
+    case "$shape" in
+        *-same-case) want=0; main_edit=addition ;;
+        non-go-*) want=0; file=docs/clauses.md ;;
+    esac
+    if [[ "$direction" == mirrored ]]; then
+        local swap="$main_edit"; main_edit="$feature_edit"; feature_edit="$swap"
+    fi
+    if ! (
+        set -e
+        git init -q --bare -b main "$remote"
+        git init -q -b main "$seed"
+        cd "$seed"
+        git config commit.gpgsign false
+        write_case_ownership_fixture "$file" "$shape" base
+        git add -A; git commit -qm base; git push -q "$remote" main
+        git checkout -q -b feature
+        write_case_ownership_fixture "$file" "$shape" "$feature_edit"
+        git add -A; git commit -qm feature; git push -q "$remote" feature
+        git checkout -q main
+        write_case_ownership_fixture "$file" "$shape" "$main_edit"
+        git add -A; git commit -qm main; git push -q "$remote" main
+        git clone -q "$remote" "$work"
+        git -C "$work" config commit.gpgsign false
+        git -C "$work" checkout -q feature
+    ); then
+        record_fail "case-ownership/$shape/$direction/setup" "fixture repository creation failed"
+        rm -rf "$root"; return
+    fi
+    git -C "$work" -c merge.conflictStyle=diff3 rebase main >/dev/null 2>&1 || true
+    if ! in_conflict "$work"; then
+        record_fail "case-ownership/$shape/$direction/setup" "real Git produced no conflict"
+        rm -rf "$root"; return
+    fi
+    cp -f "$work/$file" "$root/conflict.before"
+    local rc owner expected_owner
+    expected_owner='case 0:'
+    case "$shape" in select-*) expected_owner='case <-ready:' ;; esac
+    if [[ $want -eq 1 ]]; then
+        ( cd "$work" && resolve_conflict_markers_in_file "$file" 0 ) > "$root/disabled.log" 2>&1; rc=$?
+        if [[ $rc -eq 1 ]] && cmp -s "$work/$file" "$root/conflict.before"; then
+            record_pass "resolve/case-ownership/$shape/$direction/keep-both-disabled (rc=1, untouched)"
+        else
+            record_fail "resolve/case-ownership/$shape/$direction/keep-both-disabled" "rc=$rc; $(cat "$root/disabled.log")"
+        fi
+    fi
+    ( cd "$work" && resolve_conflict_markers_in_file "$file" 1 ) > "$root/direct.log" 2>&1; rc=$?
+    owner="$(case_ownership_assertion_owner "$work/$file")"
+    if [[ $want -eq 1 ]]; then
+        if [[ $rc -eq 1 ]] && cmp -s "$work/$file" "$root/conflict.before"; then
+            record_pass "resolve/case-ownership/$shape/$direction (rc=1, conflict bytes untouched)"
+        else
+            record_fail "resolve/case-ownership/$shape/$direction" \
+                "want rc=1 and untouched bytes; got rc=$rc, assertFast owner=$owner; $(cat "$root/direct.log"); file: $(tr '\n' '|' < "$work/$file")"
+        fi
+    elif [[ $rc -eq 0 ]] && ! has_markers "$work" \
+         && grep -q 'assertFast(t)' "$work/$file" \
+         && { [[ "$shape" == non-go-* ]] || [[ "$owner" == "$expected_owner" ]]; }; then
+        record_pass "resolve/case-ownership/$shape/$direction/control (rc=0, additions retained)"
+    else
+        record_fail "resolve/case-ownership/$shape/$direction/control" "rc=$rc, owner=$owner; $(cat "$root/direct.log")"
+    fi
+    if ! git -C "$work" rebase --abort >/dev/null 2>&1; then
+        record_fail "case-ownership/$shape/$direction/setup" "could not abort fixture's direct rebase"
+        rm -rf "$root"; return
+    fi
+    local before remote_before real_git output status after remote_after
+    before="$(git -C "$work" rev-parse HEAD)"
+    remote_before="$(remote_sha "$remote" refs/heads/feature)"
+    cp -f "$work/$file" "$root/feature.before"
+    real_git="$(command -v git)"
+    mkdir -p "$root/bin"
+    # Intercept the actual command invocation; unchanged remote refs alone
+    # would also accept an attempted push that was rejected by its remote.
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf 'for arg do\n  if [ "$arg" = push ]; then printf "push\\n" >> %q; fi\ndone\n' "$root/pushes"
+        printf 'exec %q "$@"\n' "$real_git"
+    } > "$root/bin/git"
+    chmod +x "$root/bin/git"
+    output="$(cd "$work" && PATH="$root/bin:$PATH" attempt_bounded_self_rebase feature main 2>&1)"; rc=$?
+    after="$(git -C "$work" rev-parse HEAD)"
+    remote_after="$(remote_sha "$remote" refs/heads/feature)"
+    status="$(git -C "$work" status --porcelain)"
+    owner="$(case_ownership_assertion_owner "$work/$file")"
+    if [[ $want -eq 1 ]]; then
+        if [[ $rc -eq 12 && "$after" == "$before" && "$remote_after" == "$remote_before" && -z "$status" && ! -s "$root/pushes" ]] \
+           && cmp -s "$work/$file" "$root/feature.before"; then
+            record_pass "bounded/case-ownership/$shape/$direction (rc=12, HEAD/tree/remote restored, no push attempt)"
+        else
+            record_fail "bounded/case-ownership/$shape/$direction" \
+                "want rc=12/restored/no push; got rc=$rc HEAD=$before->$after remote=$remote_before->$remote_after status=$status pushes=$(cat "$root/pushes" 2>/dev/null) assertFast owner=$owner; $output; file: $(tr '\n' '|' < "$work/$file")"
+        fi
+    elif [[ $rc -eq 0 && "$after" != "$before" && "$after" == "$remote_after" && -z "$status" && -s "$root/pushes" ]] \
+         && ! has_markers "$work" && grep -q 'assertFast(t)' "$work/$file" \
+         && { [[ "$shape" == non-go-* ]] || [[ "$owner" == "$expected_owner" ]]; }; then
+        record_pass "bounded/case-ownership/$shape/$direction/control (rc=0, observed push, additions retained)"
+    else
+        record_fail "bounded/case-ownership/$shape/$direction/control" "rc=$rc, owner=$owner, status=$status; $output"
+    fi
+    rm -rf "$root"
+}
+
+test_case_clause_ownership() {
+    local shape direction
+    for shape in switch-case switch-default select-case select-default switch-same-case select-same-case non-go-case non-go-default; do
+        for direction in reported mirrored; do
+            test_case_ownership_fixture "$shape" "$direction"
+        done
+    done
+}
+
 # Runner
 # ---------------------------------------------------------------------------
 
 run_all() {
+    test_case_clause_ownership
     test_additive_path_classification
     test_resolve_identical_takes_one
     test_resolve_one_side_empty_takes_nonempty

@@ -70,4 +70,5 @@ func TestRebaseResolveLib(t *testing.T) {
 	if err != nil {
 		t.Fatalf("test-rebase-resolve.sh failed: %v\n%s", err, out)
 	}
+	t.Logf("shell case results:\n%s", out)
 }
