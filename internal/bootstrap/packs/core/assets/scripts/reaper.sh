@@ -119,6 +119,10 @@ SESSION_STATE_PRUNE_AGE="${GC_REAPER_SESSION_STATE_PRUNE_AGE:-24h}"
 ALERT_THRESHOLD="${GC_REAPER_ALERT_THRESHOLD:-500}"
 MAIL_ALERT_THRESHOLD="${GC_REAPER_MAIL_ALERT_THRESHOLD:-0}"  # 0 = disabled
 DRY_RUN="${GC_REAPER_DRY_RUN:-}"
+# Optional comma-separated labels whose issues step 5 never closes, counts or
+# lists. Empty items and surrounding whitespace are ignored; an invalid item
+# skips the whole step.
+STALE_ISSUE_EXEMPT_LABELS="${GC_REAPER_STALE_ISSUE_EXEMPT_LABELS:-}"
 # Step 5's burst guard. A city scope with more stale issues than
 # GC_REAPER_STALE_ISSUE_BURST_MAX closes none of them that run: it lists their
 # ids on stderr, records an anomaly, which escalates under the
@@ -132,9 +136,6 @@ DRY_RUN="${GC_REAPER_DRY_RUN:-}"
 # off. An ACK or a max set in the order's env ([order.env], or the env of an
 # [[orders.overrides]] entry) applies to every run until it is removed, so an
 # ACK left there releases any later burst of that size unseen.
-# Optional comma-separated labels to exclude from step 5. Empty items and
-# surrounding whitespace are ignored; an invalid item skips the whole step.
-STALE_ISSUE_EXEMPT_LABELS="${GC_REAPER_STALE_ISSUE_EXEMPT_LABELS:-}"
 STALE_ISSUE_BURST_MAX="${GC_REAPER_STALE_ISSUE_BURST_MAX:-25}"
 case "$STALE_ISSUE_BURST_MAX" in ''|*[!0-9]*) STALE_ISSUE_BURST_MAX=25 ;; esac
 # Kept as given: stale_issue_burst_acknowledged reports an ACK that is not a
