@@ -37,18 +37,25 @@ type refusedWorkCity struct {
 // and over a split one, whose session rows live apart from its work beads.
 func forEachRefusedWorkCity(t *testing.T, more string, fn func(t *testing.T, c refusedWorkCity)) {
 	t.Helper()
+	forEachRefusedWorkCityBehind(t, more, nil, fn)
+}
+
+// forEachRefusedWorkCityBehind is forEachRefusedWorkCity with front, when not
+// nil, between each city's work beads and everything that reads them.
+func forEachRefusedWorkCityBehind(t *testing.T, more string, front func(*testing.T, beads.Store) beads.Store, fn func(t *testing.T, c refusedWorkCity)) {
+	t.Helper()
 	t.Run("one store", func(t *testing.T) {
 		// The split-strict gate hides this city's work from its own session
 		// store, a split no boot produces; the split city below is the real one.
 		if splittest.GateEnabled() {
 			t.Skip("the split city covers what the gate simulates here")
 		}
-		fn(t, newRefusedWorkCity(t, false, more))
+		fn(t, newRefusedWorkCity(t, false, more, front))
 	})
-	t.Run("split", func(t *testing.T) { fn(t, newRefusedWorkCity(t, true, more)) })
+	t.Run("split", func(t *testing.T) { fn(t, newRefusedWorkCity(t, true, more, front)) })
 }
 
-func newRefusedWorkCity(t *testing.T, split bool, more string) refusedWorkCity {
+func newRefusedWorkCity(t *testing.T, split bool, more string, front func(*testing.T, beads.Store) beads.Store) refusedWorkCity {
 	t.Helper()
 	t.Setenv(fsPressureThresholdEnv, "100") // host IO pressure must not skip a tick
 	cityPath := t.TempDir()
@@ -80,7 +87,18 @@ max_active_sessions = 1
 	if split {
 		cfg.Storage = splitEnvStorageConfig()
 		stubInfraMigrationSource(t)
-		work = wrapStoreWithBeadPolicies(splittest.NewWorkStore(t, config.EffectiveHQPrefix(cfg)), cfg)
+		work = splittest.NewWorkStore(t, config.EffectiveHQPrefix(cfg))
+	}
+	if front != nil {
+		if split {
+			// The strict store has no ready projection for a cache to read, as
+			// bd and Dolt stores do; this stands in for it under the same prefix.
+			work = &beads.MemStore{IDPrefix: config.EffectiveHQPrefix(cfg)}
+		}
+		work = front(t, work)
+	}
+	if split || front != nil {
+		work = wrapStoreWithBeadPolicies(work, cfg)
 	}
 	fake := runtime.NewFake()
 	cr := newTestCityRuntime(t, CityRuntimeParams{
@@ -435,27 +453,154 @@ func TestParkRefusedWork(t *testing.T) {
 	}
 }
 
+const namedWorkerSession = `
+[[named_session]]
+template = "worker"
+mode = "always"
+`
+
+// namedWorker creates the row of the pending named session "worker", stamped with
+// the trigger bead.
+func (c refusedWorkCity) namedWorker(t *testing.T, trigger string) beads.Bead {
+	t.Helper()
+	named, err := c.rows.Create(beads.Bead{
+		Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"},
+		Metadata: map[string]string{
+			"session_name": "worker", "template": "worker", "agent_name": "worker", "session_origin": "named",
+			sessionpkg.NamedSessionMetadataKey: "true", sessionpkg.NamedSessionIdentityMetadata: "worker", sessionpkg.NamedSessionModeMetadata: "always",
+			"state": "start-pending", "pending_create_claim": "true", "generation": "1", beadmeta.TriggerBeadIDMetadataKey: trigger,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return named
+}
+
+// blockOnGate makes the work bead id wait for an open one, written to leaf as
+// another process would, and runs cache's next re-scan. The cache then answers
+// for the bead as blocked; a live read never does. id too must have been written
+// to leaf: a re-scan keeps the cache's own copy of a row it has just written.
+func blockOnGate(t *testing.T, leaf beads.Store, cache *beads.CachingStore, id string) {
+	t.Helper()
+	gate, err := leaf.Create(beads.Bead{Title: "gate", Type: "task", Status: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := leaf.DepAdd(id, gate.ID, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	cache.ReconcileNowForTest()
+	b, err := cache.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.IsBlocked == nil || !*b.IsBlocked {
+		t.Fatalf("fixture: bead %s reads is_blocked %v, want true", id, b.IsBlocked)
+	}
+}
+
+// A named session whose trigger waits on a dependency loses its stamp, though the
+// live read that finds the bead says nothing of that (gascity#4373).
+func TestNamedStartClearsTheStampOfADependencyBlockedTrigger(t *testing.T) {
+	var work beads.Store
+	var cache *beads.CachingStore
+	front := func(t *testing.T, leaf beads.Store) beads.Store {
+		work, cache = leaf, primedCacheOver(t, leaf)
+		return cache
+	}
+	forEachRefusedWorkCityBehind(t, namedWorkerSession, front, func(t *testing.T, c refusedWorkCity) {
+		trigger := refusedWorkCity{store: work}.work(t, "waits", nil)
+		blockOnGate(t, work, cache, trigger)
+		named := c.namedWorker(t, trigger)
+		c.ticks(t, 1)
+		c.requireStarted(t, unrestrictedCodex)
+		if got := c.row(t, named.ID).Metadata[beadmeta.TriggerBeadIDMetadataKey]; got != "" {
+			t.Errorf("the named session keeps the stamp of the blocked bead %q", got)
+		}
+	})
+}
+
+// unreadableCache is a bead cache whose cached by-id reads fail.
+type unreadableCache struct {
+	*beads.CachingStore
+	asked *int
+}
+
+func (s unreadableCache) Handles() beads.StoreHandles {
+	handles := s.CachingStore.Handles()
+	handles.Cached = unreadableCachedReader{CachedReader: handles.Cached, asked: s.asked}
+	return handles
+}
+
+type unreadableCachedReader struct {
+	beads.CachedReader
+	asked *int
+}
+
+func (r unreadableCachedReader) Get(string) (beads.Bead, error) {
+	*r.asked++
+	return beads.Bead{}, beads.ErrCacheUnavailable
+}
+
+// A stamp stays while the cache cannot say whether its bead is blocked.
+func TestNamedStartKeepsTheStampWhenTheCachedReadFails(t *testing.T) {
+	var work beads.Store
+	var cache *beads.CachingStore
+	asked := 0
+	front := func(t *testing.T, leaf beads.Store) beads.Store {
+		work, cache, asked = leaf, primedCacheOver(t, leaf), 0
+		return unreadableCache{CachingStore: cache, asked: &asked}
+	}
+	forEachRefusedWorkCityBehind(t, namedWorkerSession, front, func(t *testing.T, c refusedWorkCity) {
+		trigger := refusedWorkCity{store: work}.work(t, "waits", nil)
+		blockOnGate(t, work, cache, trigger)
+		named := c.namedWorker(t, trigger)
+		c.ticks(t, 1)
+		c.requireStarted(t, unrestrictedCodex)
+		if asked == 0 {
+			t.Error("the stamp check never asked the cache")
+		}
+		if got := c.row(t, named.ID).Metadata[beadmeta.TriggerBeadIDMetadataKey]; got != trigger {
+			t.Errorf("the named session is stamped %q, want it to keep %q", got, trigger)
+		}
+	})
+}
+
+// A pool seat launched after its trigger bead became blocked still holds the
+// restriction that bead asks for: blocked clears a named stamp, never an option.
+func TestPoolLaunchKeepsTheRestrictionOfATriggerBlockedAfterTheMint(t *testing.T) {
+	cityPath, cfg := t.TempDir(), &config.City{}
+	leaf := beads.NewMemStore()
+	cache := primedCacheOver(t, leaf)
+	work := wrapStoreWithBeadPolicies(cache, cfg)
+	trigger, err := leaf.Create(beads.Bead{Title: "restricted", Type: "task", Status: "open", Metadata: map[string]string{dispatchOptionMetadataKey("sandbox"): "read-only"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := beads.NewMemStore()
+	candidate := newTriggerSessionCandidate(t, rows, trigger.ID, nil, "")
+	tp := permissionTemplate(t, config.ProviderSpec{})
+	candidate.tp.Command, candidate.tp.ResolvedProvider = tp.Command, tp.ResolvedProvider
+	blockOnGate(t, leaf, cache, trigger.ID)
+
+	sources := reconcileDispatchOptionSources(startExecutionOptions{}, testSeatWork(cityPath, cfg, work, nil))
+	prepared, _, err := buildPreparedStartWithWorkDirResolver(candidate, "", cfg, rows, nil, sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prepared.cfg.Command != readOnlyCodex {
+		t.Errorf("launches %q, want %q", prepared.cfg.Command, readOnlyCodex)
+	}
+}
+
 // A configured named session is not rolled back over a refused start, and keeps
 // its trigger stamp. The parked bead must not refuse the starts it makes for
 // other work.
 func TestNamedSessionStartsForOtherWorkThanItsParkedTrigger(t *testing.T) {
-	forEachRefusedWorkCity(t, `
-[[named_session]]
-template = "worker"
-mode = "always"
-`, func(t *testing.T, c refusedWorkCity) {
+	forEachRefusedWorkCity(t, namedWorkerSession, func(t *testing.T, c refusedWorkCity) {
 		refused := c.work(t, "mistyped", map[string]string{"sandbox": "readonly"})
-		named, err := c.rows.Create(beads.Bead{
-			Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"},
-			Metadata: map[string]string{
-				"session_name": "worker", "template": "worker", "agent_name": "worker", "session_origin": "named",
-				sessionpkg.NamedSessionMetadataKey: "true", sessionpkg.NamedSessionIdentityMetadata: "worker", sessionpkg.NamedSessionModeMetadata: "always",
-				"state": "start-pending", "pending_create_claim": "true", "generation": "1", beadmeta.TriggerBeadIDMetadataKey: refused,
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		named := c.namedWorker(t, refused)
 		c.ticks(t, 1)
 		requireParked(t, c.bead(t, refused), `sandbox = "readonly"`)
 		c.requireStarted(t)

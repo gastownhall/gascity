@@ -2054,7 +2054,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	// a relaunch applies the trigger-bead pins its fresh start would.
 	dispatchSources := reconcileDispatchOptionSources(reconcileOpts, sw)
 	effectiveStartOptions = append(append([]startExecutionOption(nil), effectiveStartOptions...),
-		withClaimedWorkProbe(dispatchSources.claimedWork), withTriggerBeadResolver(dispatchSources.trigger), withRefusedWorkParker(sw.Legs().parkRefusedWork))
+		withClaimedWorkProbe(dispatchSources.claimedWork), withTriggerBeadResolver(dispatchSources.trigger), withNamedStampResolver(dispatchSources.namedStamp), withRefusedWorkParker(sw.Legs().parkRefusedWork))
 	if startupTimeout <= 0 && cfg != nil {
 		startupTimeout = cfg.Session.StartupTimeoutDuration()
 	}
@@ -2458,7 +2458,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					preservedInfos[k] = infoByID[orderedIDs[k]]
 				}
 				var preservedInfo sessionpkg.Info
-				preservedTP, preservedInfo, preserveErr = resolvePreservedConfiguredNamedSessionTemplate(cityPath, cityName, cfg, sp, store, dispatchSources.trigger, preservedInfos, info, clk, stderr)
+				preservedTP, preservedInfo, preserveErr = resolvePreservedConfiguredNamedSessionTemplate(cityPath, cityName, cfg, sp, store, dispatchSources.namedStamp, preservedInfos, info, clk, stderr)
 				// The resolver may have durably cleared a stale trigger stamp
 				// (bindNamedSessionTriggerBead, gascity#4373). Advance the snapshot
 				// with the post-write Info (Step 6d, group 1) so the rest of this
@@ -7508,8 +7508,12 @@ type workOptions struct {
 // leg it can claim from; trigger resolves the trigger bead by id through the city's
 // residency contract. A nil trigger reads the session store only for a same-store
 // stamp; a nil claimedWork leaves the claims in the session store as the only ones.
+// namedStamp reads the trigger for the check of a named session's stamp, which
+// asks more of it than a launch does (legsNamedStampResolver); nil reads the
+// session store.
 type dispatchOptionSources struct {
 	trigger     warmClaimTriggerResolver
+	namedStamp  warmClaimTriggerResolver
 	claimedWork claimedWorkProbe
 	// adopts prepares the commit of a runtime that already runs: nothing is
 	// launched, so no bead's options are read and none can refuse.
@@ -7531,6 +7535,9 @@ func reconcileDispatchOptionSources(opts startExecutionOptions, sw *SeatWork) di
 	}
 	if sources.trigger == nil {
 		sources.trigger = legsTriggerResolver(sw.Legs())
+	}
+	if sources.namedStamp == nil {
+		sources.namedStamp = legsNamedStampResolver(sw.Legs())
 	}
 	return sources
 }

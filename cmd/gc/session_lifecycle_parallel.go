@@ -631,6 +631,15 @@ func withTriggerBeadResolver(resolve warmClaimTriggerResolver) startExecutionOpt
 	}
 }
 
+// withNamedStampResolver installs the reader of a named session's trigger stamp
+// check (legsNamedStampResolver). Nil (or the option omitted) reads the session
+// store.
+func withNamedStampResolver(resolve warmClaimTriggerResolver) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		opts.dispatchOptionSources.namedStamp = resolve
+	}
+}
+
 // withClaimedWorkProbe installs the claimed-work probe: a session launches with
 // the opt_* pins of the work it has claimed on any leg, not with its trigger
 // bead's. Nil (or the option omitted) consults the session store only.
@@ -1295,7 +1304,7 @@ func prepareStartCandidateForCity(
 	} else {
 		candidate.info = candidate.info.ApplyPatch(fold)
 	}
-	candidate = refreshConfiguredNamedStartCandidate(candidate, cityPath, cityName, cfg, sp, store, dispatchSources.trigger, clk, stderr)
+	candidate = refreshConfiguredNamedStartCandidate(candidate, cityPath, cityName, cfg, sp, store, dispatchSources.namedStamp, clk, stderr)
 	// buildPreparedStart folds its own post-append mutations (stale-resume clears,
 	// session_key / instance_token mints) onto candidate.info at their write sites, so
 	// the returned prepared.candidate.info stays coherent with the store WITHOUT a

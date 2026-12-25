@@ -5158,7 +5158,9 @@ func namedTriggerRefIsSameStore(storeRef, cityName string) bool {
 //
 // store holds the session row and takes the write. trigger reads the target
 // from the store that owns it, which in a split city is not the session store,
-// so a miss there would pass for a bead that is gone; nil reads store.
+// so a miss there would pass for a bead that is gone; nil reads store. It must
+// also answer whether the target is blocked (legsNamedStampResolver), which a
+// live read cannot.
 func bindNamedSessionTriggerBead(store beads.Store, trigger warmClaimTriggerResolver, info session.Info, cityName string) (session.Info, error) {
 	triggerID := strings.TrimSpace(info.TriggerBeadID)
 	if triggerID == "" || store == nil {

@@ -61,6 +61,9 @@ type WorkLegs struct {
 	unopened []string
 	// cityName is the name a "city:<name>" store ref of this city carries.
 	cityName string
+	// ownerCache, when set, receives from readLive the cached reader of the
+	// store that owns a bead it found.
+	ownerCache *beads.CachedReader
 }
 
 // errNoWorkStore: a WorkLegs minted without a city work store, which answers
@@ -274,6 +277,9 @@ func (l WorkLegs) readLive(id string) (beads.Bead, bool, error) {
 	case err != nil:
 		return beads.Bead{}, false, err
 	}
+	if l.ownerCache != nil {
+		*l.ownerCache = beads.HandlesFor(owner.Store).Cached
+	}
 	return b, b.ID == id, nil
 }
 
@@ -379,6 +385,35 @@ func legsTriggerResolver(legs WorkLegs) warmClaimTriggerResolver {
 			return beads.Bead{}, err
 		case !found:
 			return beads.Bead{}, fmt.Errorf("bead %q: %w", id, beads.ErrNotFound)
+		}
+		return b, nil
+	}
+}
+
+// legsNamedStampResolver is legsTriggerResolver for the check of a named
+// session's trigger stamp, which also asks whether the bead is blocked. A live
+// read does not say: only the owner's cached ready projection does. A cached read
+// that fails leaves IsBlocked nil, which the check takes for not blocked. Launch
+// reads keep legsTriggerResolver: a bead blocked since the launch was planned
+// still restricts it.
+func legsNamedStampResolver(legs WorkLegs) warmClaimTriggerResolver {
+	if legs.unusable() != nil {
+		return nil
+	}
+	return func(id string) (beads.Bead, error) {
+		var ownerCache beads.CachedReader
+		asked := legs
+		asked.ownerCache = &ownerCache
+		b, found, err := asked.readLive(id)
+		switch {
+		case err != nil:
+			return beads.Bead{}, err
+		case !found:
+			return beads.Bead{}, fmt.Errorf("bead %q: %w", id, beads.ErrNotFound)
+		}
+		b.IsBlocked = nil
+		if cached, err := ownerCache.Get(id); err == nil {
+			b.IsBlocked = cached.IsBlocked
 		}
 		return b, nil
 	}
