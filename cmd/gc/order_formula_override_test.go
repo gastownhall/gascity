@@ -80,26 +80,67 @@ func TestOrderFormulaSearchPathsRigScopedOverrideBeatsOrderLayer(t *testing.T) {
 	}
 }
 
-// An order whose own layer is not part of the configured layers (ad-hoc or test
-// layers) still resolves from it, as the lowest-priority entry: a configured
-// layer with the same formula name wins over it.
-func TestOrderFormulaSearchPathsAdHocOrderLayerIsLowestPriorityFallback(t *testing.T) {
-	root := t.TempDir()
-	adHoc := filepath.Join(root, "adhoc", "formulas")
-	configured := filepath.Join(root, "configured", "formulas")
-	adHocOnly := writeOverrideFormula(t, adHoc, "mol-only-here", "ADHOC")
-	writeOverrideFormula(t, adHoc, "mol-shared", "ADHOC")
-	wantShared := writeOverrideFormula(t, configured, "mol-shared", "CONFIGURED")
+// A scope = "city" order in a pack that only a rig imports is registered
+// city-wide, but its layer is not among the city's layers. It keeps the formula
+// of the pack it was scanned from, even when the city's formulas/ or a pack the
+// city imports has a formula with the same name.
+func TestOrderFormulaSearchPathsCityScopedOrderFromRigOnlyPackKeepsPackFormula(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		other string // directory of the same-named formula, relative to the city
+	}{
+		{name: "no other formula"},
+		{name: "city formulas dir", other: "formulas"},
+		{name: "city-imported pack", other: "packs/ops/formulas"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			packFormulas := filepath.Join(cityDir, "packs", "fe", "formulas")
+			for _, dir := range []string{".gc", "frontend", "formulas", "packs/ops/formulas", "packs/fe/orders"} {
+				if err := os.MkdirAll(filepath.Join(cityDir, dir), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeFile(t, filepath.Join(cityDir, "pack.toml"), "[pack]\nname = \"testcity\"\nschema = 2\n\n[imports.ops]\nsource = \"./packs/ops\"\n")
+			writeFile(t, filepath.Join(cityDir, "city.toml"), "[workspace]\n\n[[rigs]]\nname = \"frontend\"\n\n[rigs.imports.fe]\nsource = \"./packs/fe\"\n")
+			writeFile(t, filepath.Join(cityDir, ".gc", "site.toml"), "workspace_name = \"testcity\"\n\n[[rig]]\nname = \"frontend\"\npath = \"./frontend\"\n")
+			writeFile(t, filepath.Join(cityDir, "packs", "ops", "pack.toml"), "[pack]\nname = \"ops\"\nschema = 2\n")
+			writeFile(t, filepath.Join(cityDir, "packs", "fe", "pack.toml"), "[pack]\nname = \"fe\"\nschema = 2\n")
+			writeFile(t, filepath.Join(cityDir, "packs", "fe", "orders", "sweep.toml"), "[order]\nformula = \"mol-sweep\"\nscope = \"city\"\ntrigger = \"cooldown\"\ninterval = \"24h\"\n")
+			want := writeOverrideFormula(t, packFormulas, "mol-sweep", "PACK")
+			if tc.other != "" {
+				writeOverrideFormula(t, filepath.Join(cityDir, tc.other), "mol-sweep", "OTHER")
+			}
 
-	cfg := &config.City{FormulaLayers: config.FormulaLayers{City: []string{configured}}}
-	a := orders.Order{Name: "adhoc", Formula: "mol-only-here", FormulaLayer: adHoc}
-	paths := orderFormulaSearchPaths(cfg, a)
+			cfg, err := loadCityConfig(cityDir)
+			if err != nil {
+				t.Fatalf("loadCityConfig: %v", err)
+			}
+			// Fixture guard: the other formula must be in a city layer and the
+			// pack's layer must not, or the assertions below prove nothing.
+			if tc.other != "" {
+				assertContainsString(t, cfg.FormulaLayers.City, filepath.Join(cityDir, tc.other))
+			}
+			assertNotContainsString(t, cfg.FormulaLayers.City, packFormulas)
 
-	if got, ok := formula.Resolve(paths, "mol-only-here"); !ok || got != adHocOnly {
-		t.Fatalf("ad-hoc layer formula resolved to (%q, %v), want %q", got, ok, adHocOnly)
-	}
-	if got, ok := formula.Resolve(paths, "mol-shared"); !ok || got != wantShared {
-		t.Fatalf("shared formula resolved to (%q, %v), want the configured layer %q", got, ok, wantShared)
+			var stderr bytes.Buffer
+			discovered, err := scanAllOrders(cityDir, cfg, &stderr, "gc order list")
+			if err != nil {
+				t.Fatalf("scanAllOrders: %v; stderr: %s", err, stderr.String())
+			}
+			order, ok := findOrder(discovered, "sweep", "")
+			if !ok {
+				t.Fatalf("city-scoped order not discovered: %#v; stderr: %s", discovered, stderr.String())
+			}
+			got, ok := formula.Resolve(orderFormulaSearchPaths(cfg, order), "mol-sweep")
+			if !ok || got != want {
+				t.Fatalf("formula resolved to (%q, %v), want the order's own pack %q", got, ok, want)
+			}
+			rigGot, ok := formula.Resolve(cfg.FormulaLayers.SearchPaths("frontend"), "mol-sweep")
+			if !ok || rigGot != want {
+				t.Fatalf("importing rig resolves to (%q, %v), want the same formula %q", rigGot, ok, want)
+			}
+		})
 	}
 }
 

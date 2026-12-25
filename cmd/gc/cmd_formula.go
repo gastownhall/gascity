@@ -543,22 +543,27 @@ func formulaSearchPathsForList(cfg *config.City) []string {
 //
 // a.FormulaLayer records where the ORDER FILE was found (for name-collision
 // precedence when the same order name appears in multiple layers). It is not
-// the set of layers the order's formula may live in (#4378), and it carries no
-// priority over the configured layers: it joins only as the lowest-priority
-// entry, and only when the configured layers do not already contain it (an
-// ad-hoc layer). Ranking it highest would let a pack's copy of a formula beat
-// a same-named override in a higher configured layer.
+// the set of layers the order's formula may live in (#4378). When the
+// configured layers already contain it, it keeps its configured position:
+// ranking it highest would let a pack's copy of a formula beat a same-named
+// override in a higher configured layer.
+//
+// A scope = "city" order from a pack that only a rig imports is the exception:
+// its layer is not among the city layers. It is appended last (highest
+// priority), so the order keeps resolving from the pack it was scanned from.
+// That matches the importing rig, where rig pack layers rank above every city
+// layer.
 func orderFormulaSearchPaths(cfg *config.City, a orders.Order) []string {
 	var searchPaths []string
 	if cfg != nil {
 		// Clone: SearchPaths hands back the stored slice, and
 		// ComputeFormulaLayers grows those slices with append, so
-		// inserting in place could write through spare capacity into
+		// appending in place could write through spare capacity into
 		// cfg.FormulaLayers.
 		searchPaths = slices.Clone(cfg.FormulaLayers.SearchPaths(a.Rig))
 	}
 	if a.FormulaLayer != "" && !slices.Contains(searchPaths, a.FormulaLayer) {
-		searchPaths = slices.Insert(searchPaths, 0, a.FormulaLayer)
+		searchPaths = append(searchPaths, a.FormulaLayer)
 	}
 	return searchPaths
 }
