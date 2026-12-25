@@ -204,6 +204,8 @@ ensure_backup_destination() {
     local db="$1"
     local err_file
     local status
+    local configured
+    local status_summary
     local url
 
     err_file=$(mktemp)
@@ -217,10 +219,29 @@ ensure_backup_destination() {
         rm -f "$err_file"
         return 1
     fi
-    if [ "$(printf '%s' "$status" | jq -r '.dolt.configured // false' 2>/dev/null)" = "true" ]; then
-        rm -f "$err_file"
-        return 0
-    fi
+    # bd always reports a single JSON object with .dolt.configured as a
+    # boolean. Empty output, a parse failure, extra documents, or a missing or
+    # non-boolean field does not say whether a destination exists, so the scope
+    # fails rather than initializing one.
+    configured=$(jq -rs '
+        if length == 1 and (.[0] | type) == "object" and (.[0].dolt | type) == "object" and (.[0].dolt.configured | type) == "boolean"
+        then .[0].dolt.configured
+        else empty
+        end
+    ' <<<"$status" 2>/dev/null) || configured=""
+    case "$configured" in
+        true)
+            rm -f "$err_file"
+            return 0
+            ;;
+        false) ;;
+        *)
+            status_summary=$(printf '%s' "$status" | tr '\n' ' ' | sed 's/[[:space:]]\{1,\}/ /g; s/^ //; s/ $//')
+            printf 'backup status did not report dolt.configured as true or false: %s' "${status_summary:-empty output}"
+            rm -f "$err_file"
+            return 1
+            ;;
+    esac
     url="file://$BACKUP_ARTIFACT_DIR/$db"
     mkdir -p "$BACKUP_ARTIFACT_DIR/$db"
     if ! scope_bd_bounded "$BACKUP_BD_TIMEOUT_SECS" backup init "$url" --json >/dev/null 2>"$err_file"; then
