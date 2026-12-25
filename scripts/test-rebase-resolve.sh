@@ -66,7 +66,7 @@ new_repo() {
 # then checks out feature and rebases it onto main — leaving the working tree
 # mid-rebase with a conflict in <file>. Echoes the repo path.
 make_conflict_repo() {
-    local file="$1" base="$2" ours="$3" theirs="$4"
+    local file="$1" base="$2" ours="$3" theirs="$4" style="${5:-merge}"
     local d; d="$(new_repo)"
     (
         cd "$d" || exit 1
@@ -80,7 +80,7 @@ make_conflict_repo() {
         printf '%s' "$theirs" > "$file"
         git add -A && git commit -qm "main change"
         git checkout -q feature
-        git rebase main >/dev/null 2>&1 || true
+        git -c merge.conflictStyle="$style" rebase main >/dev/null 2>&1 || true
     )
     printf '%s' "$d"
 }
@@ -812,8 +812,18 @@ bounded_go_scenario() {
     before_local="$(git -C "$work" rev-parse HEAD)"
     remote_before="$(remote_sha "$remote" refs/heads/feature)"
 
-    local output rc
-    output="$(cd "$work" && attempt_bounded_self_rebase feature main 2>&1)"; rc=$?
+    local output rc push_log
+    push_log="$(mktemp "${TMPDIR:-/tmp}/gc-deployer-rebase-push.XXXXXX")"
+    output="$(
+        cd "$work" || exit 1
+        # The caller redirects push output. Record attempts independently,
+        # even if a no-op push would leave the remote SHA unchanged.
+        git() {
+            [[ "${1:-}" != push ]] || printf '%s\n' attempted >> "$push_log"
+            command git "$@"
+        }
+        attempt_bounded_self_rebase feature main 2>&1
+    )"; rc=$?
 
     local after_local remote_after
     after_local="$(git -C "$work" rev-parse HEAD)"
@@ -823,6 +833,7 @@ bounded_go_scenario() {
         if [[ $rc -eq 12 \
               && "$after_local" == "$before_local" \
               && "$remote_after" == "$remote_before" \
+              && ! -s "$push_log" \
               && -z "$(git -C "$work" status --porcelain 2>/dev/null)" ]] \
            && ! has_markers "$work"; then
             record_pass "$label (rc=12, HEAD and remote unchanged, no markers)"
@@ -842,6 +853,7 @@ bounded_go_scenario() {
         fi
     fi
     rm -rf "$remote" "$work" "$seed"
+    rm -f "$push_log"
 }
 
 # Round-1 review of ga-nlvpzq (ga-x7rsyi9) probe P2: the SAME line is rewritten
@@ -1412,6 +1424,125 @@ test_bounded_rebase_restricted_fetch_refspec_still_pushes() {
     rm -rf "$remote" "$work" "$seed"
 }
 
+# A nonempty diff3 base distinguishes deleting a statement from adding one.
+# Exercise both side orientations and both direct keep-both policies against
+# real unmerged index entries, rather than manufacturing a two-way marker.
+test_git_diff3_delete_edit_refused() {
+    local base deleted edited direction policy ours theirs d before rc label path
+    for path in pkg/f_test.go docs/guide.md; do
+      if [[ "$path" == *.go ]]; then
+        base=$'package widget\n\nfunc f() {\n\tprintln("base")\n}\n'
+        deleted=$'package widget\n\nfunc f() {\n}\n'
+        edited=$'package widget\n\nfunc f() {\n\tprintln("edited")\n}\n'
+      else
+        base=$'# Guide\n\nbase paragraph\n\nend\n'
+        deleted=$'# Guide\n\nend\n'
+        edited=$'# Guide\n\nedited paragraph\n\nend\n'
+      fi
+      for direction in main-delete branch-delete; do
+        if [[ "$direction" == main-delete ]]; then
+            ours="$edited"; theirs="$deleted"
+        else
+            ours="$deleted"; theirs="$edited"
+        fi
+        for policy in 0 1; do
+            label="git/diff3-$direction-edit-refused/$path/keepboth-$policy"
+            d="$(make_conflict_repo "$path" "$base" "$ours" "$theirs" diff3)"
+            before="$(cat "$d/$path")"
+            if ! in_conflict "$d" || ! grep -q '^|||||||' "$d/$path"; then
+                record_fail "$label" "fixture did not produce a real diff3 conflict"
+            else
+                resolve_conflict_markers_in_file "$d/$path" "$policy" >/dev/null 2>&1; rc=$?
+                if [[ $rc -eq 1 && "$(cat "$d/$path")" == "$before" ]] && in_conflict "$d"; then
+                    record_pass "$label (rc=1, conflict and index untouched)"
+                else
+                    record_fail "$label" "expected rc=1 with the conflict untouched; rc=$rc content=$(tr '\n' '|' < "$d/$path")"
+                fi
+            fi
+            git -C "$d" rebase --abort >/dev/null 2>&1 || true
+            rm -rf "$d"
+        done
+        bounded_go_scenario "bounded/diff3-$direction-edit-refused/$path" refused \
+            "$path" "$base" "$ours" "$theirs"
+      done
+    done
+}
+
+test_resolve_diff3_identical_sides_still_resolve() {
+    local d policy rc label
+    d="$(new_repo)"
+    for policy in 0 1; do
+        cat > "$d/f.go" <<'GOEOF'
+package widget
+
+func f() {
+@OURS HEAD
+    println("same")
+@BASE base
+    println("old")
+@SEP
+    println("same")
+@THEIRS branch
+}
+GOEOF
+        materialize_markers "$d/f.go"
+        resolve_conflict_markers_in_file "$d/f.go" "$policy" >/dev/null 2>&1; rc=$?
+        label="resolve/diff3-identical-nonempty-base/keepboth-$policy"
+        if [[ $rc -eq 0 && "$(grep -c 'println("same")' "$d/f.go")" == 1 ]] && ! grep -q 'println("old")' "$d/f.go"; then
+            record_pass "$label (rc=0, identical side emitted once)"
+        else
+            record_fail "$label" "expected one identical side; rc=$rc content=$(tr '\n' '|' < "$d/f.go")"
+        fi
+    done
+    rm -rf "$d"
+}
+
+# A union can parse while putting featureA() in B. Refusal must preserve the
+# actual conflict and its index, in either side orientation. The balanced
+# same-block control below still resolves and keeps both A statements in A.
+test_git_sibling_subtest_union_refused() {
+    local base adds_a opens_b direction ours theirs d before rc label
+    base=$'package widget\n\nimport "testing"\n\nfunc TestF(t *testing.T) {\n\tt.Run("A", func(t *testing.T) {\n\t\tline1()\n\t})\n}\n'
+    adds_a=$'package widget\n\nimport "testing"\n\nfunc TestF(t *testing.T) {\n\tt.Run("A", func(t *testing.T) {\n\t\tline1()\n\t\tfeatureA()\n\t})\n}\n'
+    opens_b=$'package widget\n\nimport "testing"\n\nfunc TestF(t *testing.T) {\n\tt.Run("A", func(t *testing.T) {\n\t\tline1()\n\t\tmainA()\n\t})\n\tt.Run("B", func(t *testing.T) {\n\t\tmainB()\n\t})\n}\n'
+    for direction in main-opens-B branch-opens-B; do
+        if [[ "$direction" == main-opens-B ]]; then
+            ours="$adds_a"; theirs="$opens_b"
+        else
+            ours="$opens_b"; theirs="$adds_a"
+        fi
+        label="git/sibling-subtest-$direction-refused"
+        d="$(make_conflict_repo f_test.go "$base" "$ours" "$theirs" diff3)"
+        before="$(cat "$d/f_test.go")"
+        if ! in_conflict "$d"; then
+            record_fail "$label" "fixture did not produce a real conflict"
+        else
+            resolve_conflict_markers_in_file "$d/f_test.go" 1 >/dev/null 2>&1; rc=$?
+            if [[ $rc -eq 1 && "$(cat "$d/f_test.go")" == "$before" ]] && in_conflict "$d"; then
+                record_pass "$label (rc=1, conflict and index untouched)"
+            else
+                local parse=invalid owner=A
+                gofmt -e "$d/f_test.go" >/dev/null 2>&1 && parse=valid
+                if awk '/t.Run\("B"/ { in_b=1 } in_b && /featureA\(\)/ { found=1 } END { exit !found }' "$d/f_test.go"; then owner=B; fi
+                record_fail "$label" "expected refusal without changing the conflict; rc=$rc Go=$parse featureA-owner=$owner content=$(tr '\n' '|' < "$d/f_test.go")"
+            fi
+        fi
+        git -C "$d" rebase --abort >/dev/null 2>&1 || true
+        rm -rf "$d"
+        bounded_go_scenario "bounded/sibling-subtest-$direction-refused" refused \
+            pkg/f_test.go "$base" "$ours" "$theirs"
+    done
+
+    # Both branches add within A, and B already exists outside the hunk.
+    base="$opens_b"
+    # Both insert after the same existing statement, forcing a conflict
+    # whose two sides are balanced additions inside A.
+    ours="${base/mainA()/$'mainA()\n\t\tfeatureA()'}"
+    theirs="${base/mainA()/$'mainA()\n\t\totherA()'}"
+    bounded_go_scenario "bounded/balanced-same-subtest-additions-resolve" resolved \
+        pkg/f_test.go "$base" "$ours" "$theirs"
+}
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -1453,6 +1584,9 @@ run_all() {
     test_resolve_go_missing_gofmt_is_its_own_error
     test_bounded_rebase_stale_lease_returns_13
     test_bounded_rebase_restricted_fetch_refspec_still_pushes
+    test_git_diff3_delete_edit_refused
+    test_resolve_diff3_identical_sides_still_resolve
+    test_git_sibling_subtest_union_refused
 
     echo
     echo "pass=$pass fail=$fail"
