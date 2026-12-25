@@ -1,8 +1,10 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -134,5 +136,35 @@ func TestInvocationConfigMemoHandsEachCallerItsOwnRigs(t *testing.T) {
 	}
 	if second.Workspace.Name != "demo" {
 		t.Fatalf("second caller saw workspace %q, want demo", second.Workspace.Name)
+	}
+}
+
+// Every allowlist entry must name a real command, or its scope silently never
+// opens. Long-lived entry points must stay outside: inside a scope they would
+// stop seeing config edits.
+func TestInvocationConfigMemoCommandEligibility(t *testing.T) {
+	root := newRootCmdWithOptions(io.Discard, io.Discard, rootCommandOptions{})
+	opens := func(path string) bool {
+		t.Helper()
+		target, _, err := root.Find(strings.Fields(path)[1:])
+		if err != nil || target.CommandPath() != path {
+			t.Fatalf("command %q does not resolve: %v", path, err)
+		}
+		end := beginInvocationConfigMemoFor(target)
+		defer end()
+		return currentInvocationConfigMemo() != nil
+	}
+	for path := range invocationConfigMemoCommands {
+		if !opens(path) {
+			t.Errorf("%q did not open a config memo scope", path)
+		}
+		if currentInvocationConfigMemo() != nil {
+			t.Fatalf("%q left its config memo scope open", path)
+		}
+	}
+	for _, path := range []string{"gc start", "gc supervisor run", "gc nudge poll", "gc dashboard serve", "gc mail send"} {
+		if opens(path) {
+			t.Errorf("%q opened a config memo scope", path)
+		}
 	}
 }

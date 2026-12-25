@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/BurntSushi/toml"
 	"github.com/gastownhall/gascity/internal/citylayout"
@@ -147,8 +148,16 @@ func LoadWithIncludes(fs fsys.FS, path string, extraIncludes ...string) (*City, 
 	return LoadWithIncludesOptions(fs, path, LoadOptions{}, extraIncludes...)
 }
 
+var composedLoadCount atomic.Int64
+
+// ComposedLoadCount returns the process-wide number of full composition
+// attempts, including failed loads and callers that bypass CLI memoization.
+// Callers can take deltas to measure a serial operation; it is never reset.
+func ComposedLoadCount() int64 { return composedLoadCount.Load() }
+
 // LoadWithIncludesOptions loads a city.toml with the supplied load options.
 func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraIncludes ...string) (*City, *Provenance, error) {
+	composedLoadCount.Add(1)
 	// Convention trees are hashed before the load reads them so an edit that
 	// lands mid-load cannot be stamped with a revision newer than the
 	// content loaded (see conventionRevisionInputs).
