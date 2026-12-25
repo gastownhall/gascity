@@ -6,7 +6,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // codexStaleWorkingFixture is the bottom of a live codex-cli 0.162.1 pane
@@ -21,13 +24,18 @@ const codexStaleWorkingFixture = "idle-after-approve-stale-working-scrollback-0.
 
 // codexStaticPane is a tmux executor for a Codex pane whose capture is
 // always screen.
-type codexStaticPane struct{ screen string }
+type codexStaticPane struct {
+	screen string
+	keys   [][]string
+}
 
 func (f *codexStaticPane) execute(args []string) (string, error) {
 	if row, ok := fakeAgentPaneRow(args); ok {
 		return row, nil
 	}
 	switch tmuxSubcommand(args) {
+	case "send-keys", "paste-buffer":
+		f.keys = append(f.keys, slices.Clone(args))
 	case "show-environment":
 		if slices.Contains(args, "GC_PROVIDER") {
 			return "GC_PROVIDER=codex", nil
@@ -107,15 +115,26 @@ func TestTurnRunningReadsTheLiveComposer(t *testing.T) {
 func TestPaneShowsRunningTurn(t *testing.T) {
 	split := func(s string) []string { return strings.Split(s, "\n") }
 	idle := split(readCodexApprovalFixture(t, "idle-after-deny-0.162.1-80x24.txt"))
+	longQueue := []string{"• Working (1s • esc to interrupt)", "", "• Queued follow-up inputs"}
+	for range 20 {
+		longQueue = append(longQueue, "  queued continuation")
+	}
+	longQueue = append(longQueue, "", "› Ask Codex to do anything")
 	for _, tc := range []struct {
 		name   string
 		family string
 		lines  []string
 		want   bool
 	}{
+		{"codex queued footer separates the working row from the composer", "codex", split(readCodexApprovalFixture(t, "busy-queued-follow-up-0.180.0-120x40.txt")), true},
 		{"codex working row above the composer", "codex", codexWorkingWithBackgroundTerminalPane, true},
 		{"codex working row, blank row, composer", "codex", []string{"• Working (1s • esc to interrupt)", "", "› Ask Codex to do anything", "", "  gpt-6.1-sol low · ~/w"}, true},
 		{"codex working row with a queued follow-up under it", "codex", []string{"• Working (9s • esc to interrupt)", "  ↳ and then run the tests", "    ⌥ + ↑ edit", "", "› Ask Codex to do anything"}, true},
+		{"codex long queued footer", "codex", longQueue, true},
+		{"codex multiline queued input", "codex", []string{"• Working (1s • esc to interrupt)", "", "• Queued follow-up inputs", "  ↳ first paragraph", "", "    second paragraph", "", "› Ask Codex to do anything"}, true},
+		{"codex queued steering footer", "codex", []string{"• Working (1s • esc to interrupt)", "", "• Messages to be submitted after next tool call (press esc to interrupt and send immediately)", "  ↳ next task", "", "› Ask Codex to do anything"}, true},
+		{"codex footer without a running status", "codex", []string{"• Completed", "", "• Queued follow-up inputs", "  ↳ next task", "", "› Ask Codex to do anything"}, false},
+		{"codex stale queued footer above a completed response", "codex", []string{"• Working (1s • esc to interrupt)", "", "• Queued follow-up inputs", "  ↳ next task", "", "• Completed", "", "› Ask Codex to do anything"}, false},
 		{"codex idle composer", "codex", idle, false},
 		{"codex idle composer, stale working row in the scrollback", "codex", split(readCodexApprovalFixture(t, codexStaleWorkingFixture)), false},
 		{"codex idle composer under a Claude-spinner-shaped tool row", "codex", append([]string{"• Ran ./fetch-fixtures.sh", "  └ fetched 14 files (2s · 3.1 MB)", ""}, idle...), false},
@@ -127,4 +146,24 @@ func TestPaneShowsRunningTurn(t *testing.T) {
 			t.Errorf("%s: paneShowsRunningTurn = %v, want %v", tc.name, got, tc.want)
 		}
 	}
+}
+
+// A Tab-queued follow-up is a separate footer block in Codex 0.180.0. Its
+// blank separator must not let a nudge send Escape into the running turn.
+func TestCodexQueuedFollowUpDefersWithoutSendingEscape(t *testing.T) {
+	const session = "codex-queued-follow-up"
+	t.Cleanup(func() { sessionNudgeLocks.Delete(session) })
+	synctest.Test(t, func(t *testing.T) {
+		pane := &codexStaticPane{screen: readCodexApprovalFixture(t, "busy-queued-follow-up-0.180.0-120x40.txt")}
+		tm := NewTmux()
+		tm.exec = pane
+		tm.cfg.NudgeReadyTimeout = time.Second
+		err := tm.NudgeSession(session, "deferred reminder")
+		if !errors.Is(err, runtime.ErrSessionBusy) {
+			t.Fatalf("NudgeSession = %v, want runtime.ErrSessionBusy", err)
+		}
+		if len(pane.keys) != 0 {
+			t.Fatalf("busy Codex received keys %q, want none", pane.keys)
+		}
+	})
 }

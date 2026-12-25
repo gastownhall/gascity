@@ -110,8 +110,8 @@ func (t *Tmux) TurnRunning(session string) (bool, error) {
 }
 
 // codexTurnStatusRows bounds the rows read above Codex's live composer for
-// its status: the "• Working (… esc to interrupt)" row and the queued
-// follow-ups Codex lists under it.
+// its status: the "• Working (… esc to interrupt)" row and background
+// terminal details. A separate queued-input footer is skipped first.
 const codexTurnStatusRows = 6
 
 // paneShowsRunningTurn reports whether lines, the bottom of a pane running
@@ -119,8 +119,9 @@ const codexTurnStatusRows = 6
 //
 // For Codex it reads the live screen relative to the composer: the turn's
 // status row sits in the block of rows right above the live composer (the
-// last composer prompt), and only Codex's own "esc to interrupt" there
-// counts. The rest of the capture is history. Codex leaves an earlier bottom
+// last composer prompt), before any separate queued-input footer. Only
+// Codex's own "esc to interrupt" in that status block counts. The rest of
+// the capture is history. Codex leaves an earlier bottom
 // pane, Working row and composer included, in the scrollback when an approval
 // overlay redraws the screen (approvals.repeated, codex-cli 0.162.1): read
 // anywhere in the capture, that stale row held every later Escape-led submit
@@ -146,6 +147,24 @@ func paneShowsRunningTurn(lines []string, family string) bool {
 	row := composer - 1
 	for row >= 0 && strings.TrimSpace(lines[row]) == "" {
 		row--
+	}
+	// Codex 0.180.0 draws queued inputs as their own block, separated from
+	// the running status by a blank row. Read past that footer, regardless
+	// of how many rows its messages wrap to, without scanning transcript
+	// blocks above an ordinary idle composer (which can hold stale status).
+	if row >= 0 {
+		footerStart := row
+		for footerStart > 0 && (strings.TrimSpace(lines[footerStart]) == "" || strings.HasPrefix(lines[footerStart], "  ")) {
+			footerStart--
+		}
+		header := strings.TrimSpace(lines[footerStart])
+		if header == "• Queued follow-up inputs" ||
+			strings.HasPrefix(header, "• Messages to be submitted after next tool call") {
+			row = footerStart - 1
+			for row >= 0 && strings.TrimSpace(lines[row]) == "" {
+				row--
+			}
+		}
 	}
 	for n := 0; row >= 0 && n < codexTurnStatusRows && strings.TrimSpace(lines[row]) != ""; row, n = row-1, n+1 {
 		if strings.Contains(lines[row], codexBusy) {

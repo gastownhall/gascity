@@ -1,0 +1,16 @@
+• Running python3 -c 'import time; print("REPRO_COMMAND_STARTED", flush=True); time.sleep(60);
+  │ print("REPRO_COMMAND_FINISHED", flush=True)'
+
+• Working (1m 14s • esc to interrupt) · 1 background terminal running · /ps to view · /stop to close
+
+• Queued follow-up inputs
+  ↳ After the command finishes report QUEUED_0. context-0 context-1 context-2 context-3 context-4 context-5 context-6
+    context-7 context-8 context-9 context-10 context-11 context-12 context-13 context-14 context-15 context-16 context-
+    17 context-18 context-19 context-20 context-21 context-22 context-23 context-24 context-25 context-26 context-27
+    …
+    shift+← edit last queued message
+
+› Ask Codex to do anything
+
+  GPT-6.1 Sol high · /mnt/data1/gc-scratch/ga-f43g6/repro · Run delivery regression test
+  ← for agents · ? for shortcuts
