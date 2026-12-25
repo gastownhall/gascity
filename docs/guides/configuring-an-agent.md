@@ -22,7 +22,7 @@ the model without changing the box, and so on.
 | Axis | Question | Where you set it | Example |
 |------|----------|------------------|---------|
 | **Harness** | which agent CLI? | agent `provider` | `provider = "claude"` |
-| **Model** | which model label? | agent `option_defaults.model` | `option_defaults = { model = "sonnet" }` |
+| **Model** | which model label? | agent `option_defaults.model` | `option_defaults = { model = "sonnet", effort = "low" }` |
 | **Upstream** | who serves the model? | agent `upstream` + `[upstreams.<name>]` | `upstream = "bedrock"` |
 | **Transport** | how does gc drive it? | agent `session` | `session = "acp"` |
 | **Runtime** | where does it run? | city `[session] provider` / `GC_SESSION` | `provider = "k8s"` |
@@ -66,6 +66,21 @@ base            = "builtin:claude"
 option_defaults = { model = "haiku" }
 ```
 
+When `command` points to a launcher wrapper, also set `resume_command` to
+invoke that wrapper with the harness's resume arguments and `{{.SessionKey}}`.
+The inherited resume command is a separate setting; changing `command` alone
+can leave resumed sessions launching the original executable.
+
+If a wrapper redirects the harness to a private configuration directory,
+prepare required startup state in that directory too. Verify a fresh interactive
+launch as well as resume: a non-interactive prompt can skip first-run screens
+that would block an interactive agent.
+
+Keep wrapper diagnostics out of the interactive terminal so they cannot overwrite
+startup menu options. Match `process_names` to the executable actually running
+inside the wrapper, and verify that Gas City still reports the agent alive after
+startup and while it claims work.
+
 For copy-paste setup of each built-in harness — the env vars it reads and the
 direct / custom-endpoint / model permutations — see
 [Harness Recipes](/guides/harness-recipes). See
@@ -80,7 +95,7 @@ for that harness — you pick an abstract label, the harness renders the flag.
 
 ```toml
 # agents/reviewer/agent.toml
-provider        = "codex"
+provider        = "claude"
 option_defaults = { model = "sonnet", permission_mode = "plan" }
 ```
 
@@ -89,6 +104,153 @@ option_defaults = { model = "sonnet", permission_mode = "plan" }
 (see `ProviderOption` / `OptionChoice` in the [reference](/reference/config)).
 This is why you write `model = "sonnet"` and not a raw `--model` flag: the schema
 keeps the model selection portable and the flags server-side.
+
+`model` is not an agent field of its own: set it with `option_defaults` (a
+`--model` flag in `args` works too). A top-level `model = "sonnet"` in
+`agent.toml` is ignored without a warning. In a legacy city's `city.toml`
+`[[agent]]` block it is an unknown field: `gc config show` warns about it and
+`gc start --foreground` refuses to start.
+
+### Reasoning effort (`option_defaults.effort`)
+
+`effort` is an options-schema key like `model`. Its tiers are
+`low · medium · high · xhigh · max`, and the harness renders the matching flag
+(for `claude`, `--effort <tier>`). The builtin `claude` harness defaults to
+`permission_mode = "unrestricted"` (`--dangerously-skip-permissions`) and
+`effort = "max"` (`--effort max`), so set `effort` explicitly when you want
+cheaper, faster turns. Three places set it:
+
+```toml
+# city.toml — every agent on the claude harness
+[providers.claude]
+base            = "builtin:claude"
+option_defaults = { effort = "high", model = "sonnet" }
+```
+
+```toml
+# agents/reviewer/agent.toml — one agent
+provider        = "claude"
+option_defaults = { effort = "low" }
+```
+
+```toml
+# city.toml — one agent you don't own, such as one from an imported pack
+[[patches.agent]]
+name            = "mypack.planner"   # <import binding>.<agent>
+option_defaults = { effort = "medium" }
+```
+
+Agent keys win over provider keys, so the reviewer above runs at `low` while
+other claude agents run at `high`, and a patch's keys merge into the agent's
+own. A patch needs `name` and targets that one agent (`rig = "*"` reaches it
+in every rig); there is no wildcard for all agents, so use
+`[providers.claude]` for a city-wide default. Set `effort = ""` to launch
+without an `--effort` flag at all, leaving the choice to Claude Code.
+
+An agent's `args` can select an option too: `args = ["--effort", "high"]`
+launches at `high`, ahead of any `option_defaults`. An agent's `args` replace
+the provider's `args`.
+
+`gc config explain --provider claude` shows the provider-level resolved value
+and which layer set it; it does not include agent-level `option_defaults`, so
+an agent's own `effort` is read from its `agent.toml`.
+
+A single step can override these for the session launched to run it: `opt_effort`
+or `opt_model` metadata on the step's bead applies when that session launches (see
+[per-dispatch provider options](/reference/specs/formula-spec-v2)). The options
+are launch flags, so they stay with the session rather than the step: a warm
+session that runs a later step, or a pool slot that claims a different ready bead
+than the one it launched for, keeps the flags it launched with. Give steps that
+need different options their own agent or pool, or set the same options on every
+step that shares a pool or a `gc.continuation_group`.
+
+### Permissions and sandbox (`option_defaults.permission_mode`, `option_defaults.sandbox`)
+
+Nobody answers a permission prompt in an unattended session, so the built-in
+`claude`, `codex`, `gemini`, `grok` and `antigravity` harnesses launch with
+`permission_mode = "unrestricted"`. That default holds only while nobody restricts
+the session: a permission setting that a provider or an agent writes replaces it,
+unless it restricts nothing itself, as codex's `--ask-for-approval never` does.
+For antigravity its mode counts; `sandbox` is passed beside the default, and what
+the CLI makes of the two together is not known.
+
+```toml
+# agents/reviewer/agent.toml — reads, never writes, never stops to ask
+provider        = "codex"
+option_defaults = { sandbox = "read-only" }   # codex --ask-for-approval never --sandbox read-only
+```
+
+```toml
+# agents/planner/agent.toml
+provider        = "claude"
+option_defaults = { permission_mode = "plan" }   # claude --permission-mode plan
+```
+
+A flag counts as much as the option, however the CLI lets you spell it:
+`args = ["-s", "read-only"]` or `args_append = ["--permission-mode=plan"]`
+replaces the default too, and launches as you wrote it. A provider's permission
+flag also outlives an agent's `args`, which replace the provider's other args,
+until the agent writes that setting itself.
+
+A flag in the provider's `command` counts as well. gc reads a command line of plain
+words: one command, or several joined by `;` or `&&` of which only the last runs the
+harness, in bare words, `'...'` and `"..."`, with `$NAME` at most. A launch takes the
+permission flags out there and adds those that hold. Any other line, one with a `--`
+behind a launcher too, runs exactly as written, with the flags of the launch behind it,
+and gc cannot tell which of them the harness gets. So beside such a line a restriction written elsewhere, as an option, in
+`args` or on the agent, is a config error. Write a plain line, or write the restriction
+into the line and nowhere else:
+
+| `command` that is refused beside `sandbox = "read-only"` | Write instead |
+|---|---|
+| `sh -c 'cd src && codex "$@"' codex` | `cd src && codex` |
+| `codex --search # with web search` | `codex --search`, and the comment in the TOML file |
+| `codex 2>>codex.log` | `codex -s read-only -a never 2>>codex.log`, without the option |
+| `codex; exec bash` | `codex -s read-only -a never; exec bash`, without the option |
+| `aimux run codex --` | `aimux run codex -- -s read-only -a never`, without the option |
+
+A permission flag anywhere in such a line replaces the default, and gc then adds none
+of its own: `-a never` is there because codex would stop to ask without it. A
+`resume_command` or `acp_command` beside the line needs the same flags.
+
+The sandbox covers every command the agent runs, `gc` and `bd` included, so try
+the agent's work under it before you rely on it. The T3 bridge
+(`session = "t3bridge"`) runs every session with full access, so an agent with a
+restriction does not start there.
+
+Two settings that cannot both hold are a config error that names both, and the
+whole config is refused: `unrestricted` beside a `sandbox`, or a `sandbox`
+beside a mode that passes another one, as codex's `auto-edit` does. One key in
+two layers is no conflict, since the agent's value wins over the provider's. To
+run an agent unrestricted under a provider that writes a sandbox, lift the
+sandbox on the agent:
+
+```toml
+option_defaults = { sandbox = "", permission_mode = "unrestricted" }
+```
+
+A permission option that cannot take effect is a config error as well: a value
+the option does not offer, or an option the provider does not have, such as
+`sandbox` on `claude`. Only `unrestricted` on a provider without modes is no more
+than a warning. A session resumes with the permissions it started with, so a
+provider's `resume_command` that names others than you wrote is a config error too.
+
+A single step can ask for a permission too, with `opt_permission_mode` or
+`opt_sandbox` metadata on its bead, but only where you wrote none. A step that
+would change what you wrote, or whose option cannot take effect, gets no
+session: its bead is labeled `human`, with the reason, and waits for a
+correction (see
+[per-dispatch provider options](/reference/specs/formula-spec-v2)).
+
+`gc config explain --provider <name>` shows a default that gave way as
+`not applied`, with the setting that replaced it.
+
+Write a restriction in the Gas City config, where these rules can see it:
+
+| Written in | What a session does with it |
+|---|---|
+| The CLI's own files: `~/.codex/config.toml` or a codex profile, `defaultMode` in `.claude/settings.json` | Launches unrestricted: the built-in default overrides it |
+| `start_command`, or an agent's `resume_command` | Runs the command exactly as written. Where a setting restricts the agent, the config loads only if the command is one that gc reads and carries the same flag |
 
 ## Axis 3 — Upstream (who serves the model)
 

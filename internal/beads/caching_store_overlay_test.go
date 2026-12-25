@@ -23,6 +23,21 @@ type counterMemStore struct {
 	*MemStore
 }
 
+// unprojectedMemStore is a MemStore that offers its cache no ready projection,
+// the backing shape these cache-mechanics tests were written against: the rows
+// keep whatever IsBlocked the test stored, and readiness derives from deps.
+type unprojectedMemStore struct {
+	*MemStore
+}
+
+func (unprojectedMemStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
+	return items, nil
+}
+
+func (counterMemStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
+	return items, nil
+}
+
 func (s counterMemStore) Count(_ context.Context, query ListQuery, excludeTypes ...string) (int, error) {
 	rows, err := s.List(query)
 	if err != nil {
@@ -49,8 +64,10 @@ func (s counterMemStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 		return nil, err
 	}
 	statusByID := make(map[string]string, len(all))
+	workOutcomeByID := make(map[string]string, len(all))
 	for _, b := range all {
 		statusByID[b.ID] = b.Status
+		workOutcomeByID[b.ID] = ReadinessWorkOutcome(b.Metadata)
 	}
 	now := time.Now().UTC()
 	var result []Bead
@@ -65,7 +82,7 @@ func (s counterMemStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 		if derr != nil {
 			return nil, derr
 		}
-		if !cachedBeadReady(b, statusByID, deps) {
+		if !cachedBeadReady(b, statusByID, workOutcomeByID, deps) {
 			continue
 		}
 		result = append(result, cloneBead(b))
@@ -762,6 +779,12 @@ type depStrippingStore struct {
 	*MemStore
 }
 
+// enrichReadyProjectionForCache declines to project: the shim models a backing
+// whose rows carry neither edges nor a ready verdict.
+func (depStrippingStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
+	return items, nil
+}
+
 func stripDepFields(b Bead) Bead {
 	b.Needs = nil
 	b.Dependencies = nil
@@ -816,8 +839,10 @@ func (s depStrippingStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 		return nil, err
 	}
 	statusByID := make(map[string]string, len(all))
+	workOutcomeByID := make(map[string]string, len(all))
 	for _, b := range all {
 		statusByID[b.ID] = b.Status
+		workOutcomeByID[b.ID] = ReadinessWorkOutcome(b.Metadata)
 	}
 	now := time.Now().UTC()
 	var result []Bead
@@ -832,7 +857,7 @@ func (s depStrippingStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 		if derr != nil {
 			return nil, derr
 		}
-		if !cachedBeadReady(b, statusByID, deps) {
+		if !cachedBeadReady(b, statusByID, workOutcomeByID, deps) {
 			continue
 		}
 		result = append(result, stripDepFields(cloneBead(b)))

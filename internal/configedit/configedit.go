@@ -100,7 +100,7 @@ func (e *Editor) Edit(fn func(cfg *config.City) error) error {
 		return err
 	}
 
-	if err := validateCityForEdit(cfg); err != nil {
+	if err := e.validateForEdit(cfg); err != nil {
 		return err
 	}
 
@@ -124,9 +124,9 @@ func (e *Editor) EditExpanded(fn func(raw, expanded *config.City) error) error {
 		return fmt.Errorf("loading raw config: %w", err)
 	}
 
-	expanded, _, err := config.LoadWithIncludes(e.fs, e.tomlPath)
+	expanded, err := e.loadExpanded()
 	if err != nil {
-		return fmt.Errorf("loading expanded config: %w", err)
+		return err
 	}
 
 	if err := fn(raw, expanded); err != nil {
@@ -136,7 +136,7 @@ func (e *Editor) EditExpanded(fn func(raw, expanded *config.City) error) error {
 		return err
 	}
 
-	if err := validateCityForEdit(raw); err != nil {
+	if err := e.validateForEdit(raw); err != nil {
 		return err
 	}
 
@@ -156,11 +156,19 @@ func (e *Editor) Do(fn func() error) error {
 	return fn()
 }
 
-func validateCityForEdit(cfg *config.City) error {
+// cityRoot returns the city directory the edited city.toml lives in.
+func (e *Editor) cityRoot() string {
+	return filepath.Dir(e.tomlPath)
+}
+
+func validateCityForEdit(cityRoot string, cfg *config.City) error {
 	if err := config.ValidateAgents(cfg.Agents); err != nil {
 		return fmt.Errorf("%w: agents: %w", ErrValidation, err)
 	}
 	if err := config.ValidateRigs(cfg.Rigs, config.EffectiveHQPrefix(cfg)); err != nil {
+		return fmt.Errorf("%w: rigs: %w", ErrValidation, err)
+	}
+	if err := config.ValidateRigFederationLayout(cityRoot, cfg); err != nil {
 		return fmt.Errorf("%w: rigs: %w", ErrValidation, err)
 	}
 	if err := config.ValidateServices(cfg.Services); err != nil {
@@ -176,6 +184,64 @@ func validateCityForEdit(cfg *config.City) error {
 		return fmt.Errorf("%w: providers: %w", ErrValidation, err)
 	}
 	return nil
+}
+
+// validateForEdit is validateCityForEdit for this editor's city, plus the
+// checks that need the city on disk: a reserved prefix introduced on a split
+// city is refused before the write (split-default R10).
+func (e *Editor) validateForEdit(cfg *config.City) error {
+	if err := validateCityForEdit(e.cityRoot(), cfg); err != nil {
+		return err
+	}
+	if err := config.ReservedPrefixSplitRefusalForEdit(e.fs, e.tomlPath, cfg); err != nil {
+		return fmt.Errorf("%w: rigs: %w", ErrValidation, err)
+	}
+	return e.validateComposed(cfg)
+}
+
+// editedCity is the city's files as an edit of its city.toml would leave them.
+type editedCity struct {
+	fsys.FS
+	path string
+	data []byte
+}
+
+func (c editedCity) ReadFile(name string) ([]byte, error) {
+	if name == c.path {
+		return c.data, nil
+	}
+	return c.FS.ReadFile(name)
+}
+
+// validateComposed refuses an edit that would leave a provider or an agent no
+// launch accepts, such as one with contradictory permission settings: the city
+// would no longer load. The raw config does not show them all, since an agent may
+// come from elsewhere. A city that does not load already may be edited, to get it
+// out of that state.
+func (e *Editor) validateComposed(cfg *config.City) error {
+	data, err := cfg.MarshalForWrite()
+	if err != nil {
+		return err
+	}
+	load := func(fs fsys.FS, refused bool) error {
+		_, _, err := config.LoadWithIncludesOptions(fs, e.tomlPath, config.LoadOptions{SkipRevisionSnapshot: true, AllowRefusedProviders: refused})
+		return err
+	}
+	edited := editedCity{FS: e.fs, path: e.tomlPath, data: data}
+	if err = load(edited, false); err == nil || load(edited, true) != nil || load(e.fs, false) != nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrValidation, err)
+}
+
+// loadExpanded loads the composed city, with the providers and agents that no
+// launch accepts: an edit may be about to correct one.
+func (e *Editor) loadExpanded() (*config.City, error) {
+	expanded, _, err := config.LoadWithIncludesOptions(e.fs, e.tomlPath, config.LoadOptions{AllowRefusedProviders: true})
+	if err != nil {
+		return nil, fmt.Errorf("loading expanded config: %w", err)
+	}
+	return expanded, nil
 }
 
 func (e *Editor) loadForEdit() (*config.City, error) {
@@ -320,31 +386,41 @@ func boolPtr(b bool) *bool { return &b }
 // to durable config (not ephemeral session metadata).
 func (e *Editor) SuspendAgent(name string) error {
 	return e.EditExpanded(func(raw, expanded *config.City) error {
-		return mutateAgentSuspended(e.fs, filepath.Dir(e.tomlPath), raw, expanded, name, true)
+		return mutateAgentSuspended(e.fs, e.tomlPath, raw, expanded, name, true)
 	})
 }
 
 // ResumeAgent resumes a suspended agent, mirroring [Editor.SuspendAgent].
 func (e *Editor) ResumeAgent(name string) error {
 	return e.EditExpanded(func(raw, expanded *config.City) error {
-		return mutateAgentSuspended(e.fs, filepath.Dir(e.tomlPath), raw, expanded, name, false)
+		return mutateAgentSuspended(e.fs, e.tomlPath, raw, expanded, name, false)
 	})
 }
 
 // mutateAgentSuspended is the shared dispatch for SuspendAgent and
 // ResumeAgent. Branches on agent provenance:
-//   - OriginInline (city.toml [[agent]]): edit the raw struct.
+//   - OriginInline (city.toml [[agent]]): surgically toggle the on-disk
+//     suspended key so the generic EditExpanded writeback (a lossy
+//     full-struct marshal) never runs.
 //   - OriginDerived + convention-discovered (agents/<name>/): write
 //     agents/<name>/agent.toml; also strip any legacy [[patches.agent]]
-//     suspended override so it can't shadow the new value.
-//   - OriginDerived + pack-declared: add or update [[patches.agent]].
+//     suspended override (in memory and, when unambiguous, surgically on
+//     disk too) so it can't shadow the new value.
+//   - OriginDerived + pack-declared: surgically append a [[patches.agent]]
+//     block on disk, falling back to the in-memory patch (and the generic
+//     lossy writeback) only when the surgical append refuses.
 //
-// Returns [ErrUnmodified] when the change lives entirely in agent.toml
-// and raw was not touched, so EditExpanded skips the city.toml writeback.
-func mutateAgentSuspended(fs fsys.FS, cityRoot string, raw, expanded *config.City, name string, suspended bool) error {
+// Returns [ErrUnmodified] whenever the on-disk city.toml was already
+// written surgically (or the change lives entirely in agent.toml), so
+// EditExpanded skips its own city.toml writeback.
+func mutateAgentSuspended(fs fsys.FS, tomlPath string, raw, expanded *config.City, name string, suspended bool) error {
+	cityRoot := filepath.Dir(tomlPath)
 	switch AgentOrigin(raw, expanded, name) {
 	case OriginInline:
-		return SetAgentSuspended(raw, name, suspended)
+		if err := config.WriteCityAgentSuspendedForEdit(fs, tomlPath, raw, name, suspended); err != nil {
+			return err
+		}
+		return ErrUnmodified
 	case OriginDerived:
 		agent, ok, err := findLocalDiscoveredAgent(fs, expanded, cityRoot, name)
 		if err != nil {
@@ -361,13 +437,34 @@ func mutateAgentSuspended(fs fsys.FS, cityRoot string, raw, expanded *config.Cit
 			// only strip the matching patch, not a same-named entry
 			// targeting a different rig.
 			if StripAgentPatchSuspended(raw, agent.QualifiedName()) {
-				return nil
+				// raw now reflects the stripped patch in memory. Also
+				// strip it surgically on disk so EditExpanded's lossy
+				// full-struct writeback (which drops every comment)
+				// doesn't run for what is otherwise a no-op city.toml
+				// change. Refuse instead of falling back to the lossy
+				// writeback when the on-disk block can't be
+				// unambiguously located -- silently accepting comment
+				// loss here would defeat the point of the surgical edit.
+				dir, base := config.ParseQualifiedName(agent.QualifiedName())
+				if err := config.StripAgentPatchSuspendedForEdit(fs, tomlPath, raw, dir, base); err != nil {
+					if !errors.Is(err, config.ErrSurgicalAgentEditUnsupported) {
+						return err
+					}
+					return fmt.Errorf("agent %q: legacy [[patches.agent]] suspended override could not be surgically stripped: %w", name, err)
+				}
 			}
 			return ErrUnmodified
 		}
-		return AddOrUpdateAgentPatch(raw, name, func(p *config.AgentPatch) {
-			p.Suspended = boolPtr(suspended)
-		})
+		dir, base := config.ParseQualifiedName(name)
+		if err := config.AppendAgentPatchSuspendedForEdit(fs, tomlPath, raw, dir, base, suspended); err != nil {
+			if !errors.Is(err, config.ErrSurgicalAgentEditUnsupported) {
+				return err
+			}
+			return AddOrUpdateAgentPatch(raw, name, func(p *config.AgentPatch) {
+				p.Suspended = boolPtr(suspended)
+			})
+		}
+		return ErrUnmodified
 	case OriginNotFound:
 		return fmt.Errorf("%w: agent %q", ErrNotFound, name)
 	}
@@ -672,15 +769,8 @@ func removeLocalDiscoveredAgentConfig(fs fsys.FS, cityRoot string, agent config.
 // city.toml is no longer touched — `gc doctor` warns about it
 // separately.
 func (e *Editor) SuspendRig(name string) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	cfg, err := e.loadForEdit()
-	if err != nil {
+	if err := e.requireRig(name); err != nil {
 		return err
-	}
-	if !rigDeclared(cfg, name) {
-		return fmt.Errorf("%w: rig %q", ErrNotFound, name)
 	}
 	cityPath := filepath.Dir(e.tomlPath)
 	t := true
@@ -692,6 +782,24 @@ func (e *Editor) SuspendRig(name string) error {
 // even when the rig declares suspended_on_start = true, so users don't
 // have to edit city.toml to keep a committed-default rig running.
 func (e *Editor) ResumeRig(name string) error {
+	if err := e.requireRig(name); err != nil {
+		return err
+	}
+	cityPath := filepath.Dir(e.tomlPath)
+	f := false
+	return suspensionstate.SetRigSuspended(e.fs, cityPath, name, &f)
+}
+
+// requireRig checks, under the Editor's lock, that the config declares a rig
+// named name. SuspendRig and ResumeRig write the runtime state file only after
+// it returns: that write can wait on the suspension fence while a controller
+// stops a scope's store, and the wait must not hold up every other Editor
+// mutation. A caller that serializes its mutations above the Editor (the
+// controller API's publication lock) still holds them up for that wait; the
+// stall is accepted because the fence holder never waits on such a lock, so it
+// ends when the store stop does. The state write orders itself
+// (suspensionstate.Update).
+func (e *Editor) requireRig(name string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -702,9 +810,7 @@ func (e *Editor) ResumeRig(name string) error {
 	if !rigDeclared(cfg, name) {
 		return fmt.Errorf("%w: rig %q", ErrNotFound, name)
 	}
-	cityPath := filepath.Dir(e.tomlPath)
-	f := false
-	return suspensionstate.SetRigSuspended(e.fs, cityPath, name, &f)
+	return nil
 }
 
 // SuspendCity records an explicit "suspended" preference for the city
@@ -997,9 +1103,9 @@ func (e *Editor) loadExpandedForEdit() (*config.City, *config.City, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("loading raw config: %w", err)
 	}
-	expanded, _, err := config.LoadWithIncludes(e.fs, e.tomlPath)
+	expanded, err := e.loadExpanded()
 	if err != nil {
-		return nil, nil, fmt.Errorf("loading expanded config: %w", err)
+		return nil, nil, err
 	}
 	return raw, expanded, nil
 }
@@ -1063,10 +1169,13 @@ func (e *Editor) UpdateAgent(name string, patch AgentUpdate) error {
 		if err := validateLocalDiscoveredAgent(updated); err != nil {
 			return err
 		}
+		if err := config.ValidateAgentPermissions(&config.City{Workspace: expanded.Workspace, AgentDefaults: expanded.AgentDefaults, Providers: expanded.Providers, Agents: []config.Agent{updated}}); err != nil {
+			return fmt.Errorf("%w: %w", ErrValidation, err)
+		}
 		if !stripAgentPatchUpdate(raw, agent.QualifiedName(), patch) {
 			return writeLocalDiscoveredAgentUpdate(e.fs, cityRoot, updated, patch)
 		}
-		if err := validateCityForEdit(raw); err != nil {
+		if err := e.validateForEdit(raw); err != nil {
 			return err
 		}
 		return e.commitLocalDiscoveredAgentUpdate(cityRoot, agent, func() error {
@@ -1078,7 +1187,7 @@ func (e *Editor) UpdateAgent(name string, patch AgentUpdate) error {
 	for i := range raw.Agents {
 		if config.AgentMatchesIdentity(&raw.Agents[i], name) {
 			applyAgentUpdate(&raw.Agents[i], patch)
-			if err := validateCityForEdit(raw); err != nil {
+			if err := e.validateForEdit(raw); err != nil {
 				return err
 			}
 			return e.write(raw)
@@ -1125,7 +1234,7 @@ func (e *Editor) DeleteAgent(name string) error {
 				return removeLocalDiscoveredAgentConfig(e.fs, cityRoot, agent)
 			}, nil)
 		}
-		if err := validateCityForEdit(raw); err != nil {
+		if err := e.validateForEdit(raw); err != nil {
 			return err
 		}
 		return e.commitLocalDiscoveredAgentUpdate(cityRoot, agent, func() error {
@@ -1137,7 +1246,7 @@ func (e *Editor) DeleteAgent(name string) error {
 	for i := range raw.Agents {
 		if config.AgentMatchesIdentity(&raw.Agents[i], name) {
 			raw.Agents = append(raw.Agents[:i], raw.Agents[i+1:]...)
-			if err := validateCityForEdit(raw); err != nil {
+			if err := e.validateForEdit(raw); err != nil {
 				return err
 			}
 			return e.write(raw)
@@ -1226,7 +1335,7 @@ func (e *Editor) DeleteRig(name string) error {
 	}
 	cfg.Agents = kept
 
-	if err := validateCityForEdit(cfg); err != nil {
+	if err := e.validateForEdit(cfg); err != nil {
 		return err
 	}
 

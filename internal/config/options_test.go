@@ -119,6 +119,19 @@ func TestResolveOptions_EffectiveDefaultsOverrideSchemaDefaults(t *testing.T) {
 	}
 }
 
+// Resolved defaults already include the schema's. One they lack gave way to a
+// written setting, and the schema default must not bring it back.
+func TestResolveOptions_ReplacedDefaultStaysAway(t *testing.T) {
+	codex := BuiltinProviders()["codex"]
+	args, _, err := ResolveOptions(codex.OptionsSchema, map[string]string{"model": "o3"}, map[string]string{"sandbox": "read-only"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"--model", "o3", "--sandbox", "read-only"}; !reflect.DeepEqual(args, want) {
+		t.Fatalf("args = %v, want %v", args, want)
+	}
+}
+
 func TestReplaceSchemaFlagsStripsCodexAliases(t *testing.T) {
 	codex := BuiltinProviders()["codex"]
 	defaultArgs := []string{
@@ -726,6 +739,14 @@ func TestStripArgsSlice_ExplicitArgsOverrideExistingDefault(t *testing.T) {
 	}
 }
 
+// completeResumeCommandDefaults completes command for a provider without
+// permission flags of its own: every option passes the args of its default.
+func completeResumeCommandDefaults(command, resumeFlag, resumeStyle string, schema []ProviderOption, defaults map[string]string) string {
+	rp := ResolvedProvider{ResumeCommand: command, ResumeFlag: resumeFlag, ResumeStyle: resumeStyle, OptionsSchema: schema}
+	completed, _ := rp.composeResume(&optionDecision{values: defaults}, false)
+	return completed
+}
+
 func TestCompleteResumeCommandDefaultsTreatsCustomFlagValueAsPresent(t *testing.T) {
 	schema := []ProviderOption{
 		{
@@ -858,7 +879,8 @@ func TestCompleteResumeCommandDefaultsDoesNotTreatBareMultiTokenFlagAsPresent(t 
 }
 
 func TestStripArgsSlice_PartialOverlap_CodexSuggest(t *testing.T) {
-	// Codex's "suggest" choice has a multi-flag FlagArgs:
+	// A legacy codex-shaped schema (the retired untrusted spelling, kept as
+	// mechanism test data) gives "suggest" a multi-flag FlagArgs:
 	//   ["--ask-for-approval", "untrusted", "--sandbox", "read-only"]
 	// After splitFlagArgs, this becomes two groups:
 	//   ["--ask-for-approval", "untrusted"] and ["--sandbox", "read-only"]
@@ -1117,9 +1139,11 @@ func TestBuiltinProviders_CodexHasNilArgsAndOptionDefaults(t *testing.T) {
 		t.Errorf("codex OptionDefaults[permission_mode] = %q, want unrestricted",
 			codex.OptionDefaults["permission_mode"])
 	}
-	if codex.OptionDefaults["model"] != "gpt-5.5" {
-		t.Errorf("codex OptionDefaults[model] = %q, want gpt-5.5",
-			codex.OptionDefaults["model"])
+	// Model and effort are left to the user's Codex config unless chosen.
+	for _, key := range []string{"model", "effort"} {
+		if v, ok := codex.OptionDefaults[key]; ok {
+			t.Errorf("codex OptionDefaults[%s] = %q, want unset", key, v)
+		}
 	}
 	if !schemaHasChoice(codex.OptionsSchema, "model", "gpt-5.5") {
 		t.Error("codex OptionsSchema missing model choice gpt-5.5")
@@ -1306,4 +1330,27 @@ func containsArgPair(args []string, pair []string) bool {
 		}
 	}
 	return false
+}
+
+func TestFormatACPOmittedArgs(t *testing.T) {
+	got := FormatACPOmittedArgs("rig/worker", "opencode-local", "opencode acp", []string{"-m", "acme/model x"})
+	for _, want := range []string{
+		"WARNING:",
+		`agent "rig/worker"`,
+		`provider "opencode-local"`,
+		`"opencode acp"`,
+		`-m 'acme/model x'`,
+		"acp_args",
+		`session = "tmux"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("FormatACPOmittedArgs() = %q, missing %q", got, want)
+		}
+	}
+	if strings.Contains(got, "\n") {
+		t.Errorf("FormatACPOmittedArgs() = %q, want a single line", got)
+	}
+	if blank := FormatACPOmittedArgs(" ", "", "opencode acp", []string{"-m"}); !strings.Contains(blank, `agent "(unknown)"`) || !strings.Contains(blank, `provider "(unknown)"`) {
+		t.Errorf("FormatACPOmittedArgs() with blank names = %q, want (unknown) placeholders", blank)
+	}
 }

@@ -2,35 +2,28 @@ package main
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/formula"
 	"github.com/gastownhall/gascity/internal/molecule"
 )
 
-// controllerClassAccessor names a controllerState per-class accessor for the
-// identity conformance table.
+// controllerClassAccessor names a controllerState per-class store read (a
+// Stores() class handle, unwrapped to compare store pointers) for the identity
+// conformance table.
 type controllerClassAccessor struct {
 	name string
 	got  func(cs *controllerState) beads.Store
 }
 
 var controllerCityClassAccessors = []controllerClassAccessor{
-	// graphBeadStore returns the strongly-typed beads.GraphStore; unwrap its
-	// embedded .Store so the identity check compares the underlying store pointer.
-	{"graphBeadStore", func(cs *controllerState) beads.Store { return cs.graphBeadStore().Store }},
-	// sessionsBeadStore returns the strongly-typed beads.SessionStore; unwrap its
-	// embedded .Store so the identity check compares the underlying store pointer.
-	{"sessionsBeadStore", func(cs *controllerState) beads.Store { return cs.sessionsBeadStore().Store }},
-	// mailBeadStore returns the strongly-typed beads.MailStore; unwrap its
-	// embedded .Store so the identity check compares the underlying store pointer.
-	{"mailBeadStore", func(cs *controllerState) beads.Store { return cs.mailBeadStore().Store }},
-	// nudgesBeadStore returns the strongly-typed beads.NudgesStore; unwrap its
-	// embedded .Store so the identity check compares the underlying store pointer.
-	{"nudgesBeadStore", func(cs *controllerState) beads.Store { return cs.nudgesBeadStore().Store }},
-	// ordersBeadStore returns the strongly-typed beads.OrdersStore; unwrap its
-	// embedded .Store so the identity check compares the underlying store pointer.
-	{"ordersBeadStore", func(cs *controllerState) beads.Store { return cs.ordersBeadStore("").Store }},
+	{"Stores().Graph()", func(cs *controllerState) beads.Store { return cs.Stores().Graph().Store }},
+	{"Stores().Sessions()", func(cs *controllerState) beads.Store { return cs.Stores().Sessions().Store }},
+	{"Stores().Mail()", func(cs *controllerState) beads.Store { return cs.Stores().Mail().Store }},
+	{"Stores().Nudges()", func(cs *controllerState) beads.Store { return cs.Stores().Nudges().Store }},
+	{"Stores().Orders()", func(cs *controllerState) beads.Store { return cs.Stores().Orders().Store }},
 	// cityWorkStore returns the strongly-typed beads.WorkStore; unwrap its embedded
 	// .Store so the identity check compares the underlying store pointer.
 	{"cityWorkStore", func(cs *controllerState) beads.Store { return cs.cityWorkStore().Store }},
@@ -51,19 +44,6 @@ func TestControllerStateClassAccessorsAreIdentity(t *testing.T) {
 	for _, acc := range controllerCityClassAccessors {
 		if got := acc.got(cs); !sameStorePtr(got, city) {
 			t.Errorf("controllerState.%s() = %p, want CityBeadStore %p", acc.name, got, city)
-		}
-	}
-
-	work := cs.workBeadStores()
-	want := cs.BeadStores()
-	if len(work) != len(want) {
-		t.Fatalf("workBeadStores() len = %d, want %d", len(work), len(want))
-	}
-	for name, store := range want {
-		// work[name] is a strongly-typed beads.WorkStore; unwrap its embedded .Store
-		// so the identity check compares the underlying store pointer.
-		if !sameStorePtr(work[name].Store, store) {
-			t.Errorf("workBeadStores()[%q] = %p, want %p", name, work[name].Store, store)
 		}
 	}
 }
@@ -105,19 +85,6 @@ func TestCityRuntimeClassAccessorsAreIdentity(t *testing.T) {
 	}
 	if got := cr.ordersBeadStore("myrig").Store; !sameStorePtr(got, city) {
 		t.Errorf("CityRuntime.ordersBeadStore() = %p, want cityBeadStore %p", got, city)
-	}
-
-	work := cr.workBeadStores()
-	want := cr.rigBeadStores()
-	if len(work) != len(want) {
-		t.Fatalf("workBeadStores() len = %d, want %d", len(work), len(want))
-	}
-	for name, store := range want {
-		// work[name] is a strongly-typed beads.WorkStore; unwrap its embedded .Store
-		// so the identity check compares the underlying store pointer.
-		if !sameStorePtr(work[name].Store, store) {
-			t.Errorf("workBeadStores()[%q] = %p, want %p", name, work[name].Store, store)
-		}
 	}
 }
 
@@ -186,5 +153,83 @@ func TestCookOnClassRoutedRequiresAParent(t *testing.T) {
 	_, err := cookOnClassRouted(context.Background(), beads.NewMemStore(), beads.NewMemStore(), convergencePouredFormula, []string{dir}, molecule.Options{})
 	if err == nil {
 		t.Fatal("cooking with no ParentID succeeded; the attach-only contract is gone")
+	}
+}
+
+// TestCookOnClassRoutedChoosesItsStoreThroughTheLibraryEntry pins that this
+// helper contributes the CHOICE and nothing else: the compile/validate/
+// instantiate sequence around it belongs to molecule.CookChoosingStore, which
+// calls the chooser exactly once, between validation and the first write. A
+// hand-copied Cook body here would be a second implementation of that contract
+// and would drift silently the next time Cook grows an invariant.
+//
+// The chooser is built inside cookOnClassRouted, so a caller cannot count its
+// calls; what it CAN observe is the contract only the library entry has. A nil
+// choice is refused in the chooser's own vocabulary before anything is written,
+// and an inlined body has no such guard — it hands the nil store straight to
+// molecule.Instantiate, which dereferences it.
+func TestCookOnClassRoutedChoosesItsStoreThroughTheLibraryEntry(t *testing.T) {
+	dir := convergenceResidenceFormulaDir(t)
+	work := beads.NewMemStore()
+
+	// A vapor formula classifies as graph, so a nil graph store IS the chooser
+	// answering nil — the case CookChoosingStore refuses between validation and
+	// the first write.
+	_, err := cookOnClassRouted(context.Background(), work, nil, convergenceVaporFormula, []string{dir}, molecule.Options{
+		ParentID: "gc-parent-lives-in-a-third-store",
+	})
+	if err == nil {
+		t.Fatal("cooking a graph-class formula with no graph store succeeded")
+	}
+	if !strings.Contains(err.Error(), "store chooser returned nil") {
+		t.Errorf("the refusal did not come from molecule.CookChoosingStore's choice guard, so the sequence is inlined here again: %v", err)
+	}
+	if !strings.Contains(err.Error(), convergenceVaporFormula) {
+		t.Errorf("the refusal does not name the formula: %v", err)
+	}
+	if got := countBeads(t, work); got != 0 {
+		t.Errorf("the work store holds %d bead(s) from a cook that never chose a store; the choice happens before the first write", got)
+	}
+
+	// The "after validation" half: a formula that never compiles must not reach
+	// the choice at all, so the nil graph store above cannot be what a caller
+	// with a bad formula name hears about.
+	if _, err := cookOnClassRouted(context.Background(), work, nil, "conv-residence-no-such-formula", []string{dir}, molecule.Options{
+		ParentID: "gc-parent-lives-in-a-third-store",
+	}); err == nil {
+		t.Fatal("cooking a formula that does not exist succeeded")
+	} else if strings.Contains(err.Error(), "store chooser") {
+		t.Errorf("a formula that never compiled reached the store choice: %v", err)
+	}
+}
+
+// TestMoleculeClassTarget pins moleculeClassTarget: a graph-class recipe's
+// target is the graph store labeled graph, any other recipe's the work store
+// labeled work, by molecule.RecipeClass.
+func TestMoleculeClassTarget(t *testing.T) {
+	work, graph := beads.NewMemStore(), beads.NewMemStore()
+	for name, tc := range map[string]struct {
+		recipe    *formula.Recipe
+		wantGraph bool
+	}{
+		"a graph.v2 workflow": {&formula.Recipe{Steps: []formula.RecipeStep{{ID: "root", Metadata: map[string]string{"gc.kind": "workflow"}}}}, true},
+		"a root-only wisp":    {&formula.Recipe{RootOnly: true, Steps: []formula.RecipeStep{{ID: "root", Metadata: map[string]string{"gc.kind": "wisp"}}}}, true},
+		"a v1 poured recipe":  {&formula.Recipe{Steps: []formula.RecipeStep{{ID: "root", Type: "molecule"}, {ID: "step"}}}, false},
+		"no recipe":           {nil, false},
+	} {
+		got := moleculeClassTarget(tc.recipe, work, graph)
+		want := beads.Store(work)
+		if tc.wantGraph {
+			want = graph
+		}
+		if got.IsGraph() != tc.wantGraph {
+			t.Errorf("%s: IsGraph = %v, want %v", name, got.IsGraph(), tc.wantGraph)
+		}
+		if !beads.SameStore(got, want) {
+			t.Errorf("%s: the target is not the %s store", name, map[bool]string{true: "graph", false: "work"}[tc.wantGraph])
+		}
+	}
+	if !moleculeClassTarget(&formula.Recipe{}, nil, nil).Absent() {
+		t.Error("a nil choice is not an absent target")
 	}
 }

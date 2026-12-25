@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -151,6 +152,23 @@ type FileStore struct {
 
 var _ ConditionalAssignmentReleaser = (*FileStore)(nil)
 
+// FileStore overrides the promoted MemStore projection so it refreshes first.
+var _ readyProjectionEnrichmentStore = (*FileStore)(nil)
+
+// FileStore answers the edge-payload read through the MemStore it embeds, and
+// the answer — no edge here carries a payload — is as honest for the file store
+// as it is for the store inside it: FileStore adds JSON persistence around
+// MemStore's bead logic and no metadata path of its own, and its DepAdd
+// delegates straight through.
+//
+// Asserted rather than left to method promotion because a caller that cannot
+// ask a store treats it as UNABLE TO ANSWER, not as answering no — the
+// infra-class migration refuses such a source outright. A refactor that gave
+// FileStore its own DepAdd surface without this method would turn a store with
+// nothing to lose into a city that cannot cut over, and nothing else in the
+// tree would notice.
+var _ DepMetadataReader = (*FileStore)(nil)
+
 type fileFreshness struct {
 	known   bool
 	exists  bool
@@ -171,11 +189,26 @@ func (f fileFreshness) same(other fileFreshness) bool {
 	return f.size == other.size && f.modTime.Equal(other.modTime)
 }
 
+// FileStoreOption configures a FileStore at open time.
+type FileStoreOption func(*FileStore)
+
+// WithFileStoreIDPrefix sets the bead ID prefix this store mints under, mirroring
+// WithSQLiteStoreIDPrefix. Without it a file store mints "gc-<n>", so in a
+// multi-rig city every rig's file store collides on gc-N and convoy resolution
+// cannot uniquely address a bead. A blank/whitespace prefix keeps the default.
+func WithFileStoreIDPrefix(prefix string) FileStoreOption {
+	return func(s *FileStore) {
+		if strings.TrimSpace(prefix) != "" {
+			s.IDPrefix = normalizeIDPrefix(prefix)
+		}
+	}
+}
+
 // OpenFileStore opens or creates a file-backed bead store at path. All file
 // I/O goes through fs for testability. If the file exists, its contents are
 // loaded into memory. If it doesn't exist, the store starts empty. Parent
 // directories are created as needed.
-func OpenFileStore(fs fsys.FS, path string) (*FileStore, error) {
+func OpenFileStore(fs fsys.FS, path string, opts ...FileStoreOption) (*FileStore, error) {
 	if err := fs.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("opening file store: %w", err)
 	}
@@ -188,13 +221,17 @@ func OpenFileStore(fs fsys.FS, path string) (*FileStore, error) {
 	data, err := fs.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return &FileStore{
+			store := &FileStore{
 				MemStore:  NewMemStore(),
 				fs:        fs,
 				path:      path,
 				locker:    locker,
 				freshness: fileFreshness{known: true},
-			}, nil
+			}
+			for _, o := range opts {
+				o(store)
+			}
+			return store, nil
 		}
 		return nil, fmt.Errorf("opening file store: %w", err)
 	}
@@ -210,6 +247,9 @@ func OpenFileStore(fs fsys.FS, path string) (*FileStore, error) {
 		fs:       fs,
 		path:     path,
 		locker:   locker,
+	}
+	for _, o := range opts {
+		o(store)
 	}
 	// The JSON we just loaded and the file's current freshness can diverge if
 	// another handle rewrites the store between ReadFile and a follow-up Stat.
@@ -557,6 +597,19 @@ func (fs *FileStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 		return nil, err
 	}
 	return fs.MemStore.Ready(query...)
+}
+
+// enrichReadyProjectionForCache reloads the on-disk store before projecting, as
+// Ready does: the promoted MemStore method would stamp verdicts from a snapshot
+// another open instance may have changed, and would never report a failed
+// refresh.
+func (fs *FileStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
+	fs.fmu.Lock()
+	defer fs.fmu.Unlock()
+	if err := fs.refreshReadStateLocked(); err != nil {
+		return items, err
+	}
+	return fs.MemStore.enrichReadyProjectionForCache(items)
 }
 
 // ReadyContext vetoes ContextReadyReader for FileStore. Refreshing the JSON
