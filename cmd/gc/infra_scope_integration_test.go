@@ -14,8 +14,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/gastownhall/gascity/internal/userscope"
 )
 
 // infraScopeIntegrationSlice is the slice the integration test's throwaway
@@ -24,6 +22,10 @@ import (
 // bound the stand-in; elsewhere systemd creates it implicitly and removes it
 // once the test's scope is gone.
 const infraScopeIntegrationSlice = "gascity-test.slice"
+
+// Preserve the explicitly passed host runtime directory before TestMain replaces
+// XDG_RUNTIME_DIR with its isolated directory for the rest of the command tests.
+var infraScopeIntegrationRuntimeDir = os.Getenv("XDG_RUNTIME_DIR")
 
 // TestInfraScopedManagedDoltPIDIdentityUnderRealSystemd proves, against a
 // real systemd user manager, the claim the infrastructure scope rests on:
@@ -54,17 +56,20 @@ func TestInfraScopedManagedDoltPIDIdentityUnderRealSystemd(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("systemd user scopes are Linux-only")
 	}
+	if infraScopeIntegrationRuntimeDir != "" {
+		t.Setenv("XDG_RUNTIME_DIR", infraScopeIntegrationRuntimeDir)
+	}
 	t.Setenv(infraSessionIdentityEnv, "gc-infra-scope-integration")
 	t.Setenv(infraSliceEnv, infraScopeIntegrationSlice)
 	if err := infraScopeSuitsCaller(); err != nil {
 		t.Skipf("infrastructure scoping does not apply to this caller: %v", err)
 	}
-	if err := userscope.Probe(infraScopeIntegrationSlice); err != nil {
-		t.Skipf("no systemd user manager reachable: %v", err)
-	}
 	oldScope := infraScope
 	infraScope = newInfraScope()
 	t.Cleanup(func() { infraScope = oldScope })
+	if !infraScope.Active(infraScopeIntegrationSlice) {
+		t.Skip("no systemd user manager reachable")
+	}
 
 	withManagedDoltTestMode(t, false)
 	t.Setenv(managedDoltTestModeEnv, "")

@@ -86,6 +86,7 @@ go_test(
         "adapter_orphan_scan_linux_test.go",
         "adapter_test.go",
         "adapter_unit_test.go",
+        "agent_slice_old_systemd_linux_test.go",
         "agent_slice_test.go",
         "attach_probe_test.go",
         "background_work_test.go",

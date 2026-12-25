@@ -10,6 +10,7 @@ go_library(
 go_test(
     name = "userscope_test",
     srcs = [
+        "old_systemd_linux_test.go",
         "testenv_import_test.go",
         "userscope_test.go",
     ],
