@@ -21,6 +21,44 @@ standalone use intact, but reject it when any UID, GID, or `fsGroup` is
 explicitly configured through TOML or `GC_K8S_*` environment overrides. Do not
 describe those Pods as Restricted-compatible.
 
+## Private environment stays out of the Pod spec
+
+A Pod spec is the argv analog: anyone who can read pods can read every literal
+env value in it. `secretenv.go` applies `runtime.ArgvSecretEnvValue` to the
+forwarded environment and keeps what it selects (credentials, the incarnation
+token, any non-allow-listed key with a value) out of the Pod manifest and out of
+every exec argv. Requirement: RUNTIME-CONTRACT-026.
+
+- **Delivery.** `Start` delivers the private set once over `kubectl exec` stdin,
+  after the hosted verifier and before the first launch gate opens, in staged and
+  prebaked Pods. There is no gate of its own: add none, and keep the delivery the
+  last exec before the first gate touch. The launcher reads the file after the
+  last gate and before `pre_start`, as data, and removes it. A failed delivery is
+  one attempt, then cleanup and an error wrapping the cause.
+- **Consumers.** A `kubectl exec` child inherits only the Pod-spec environment.
+  A command that needs a private value (today the hosted verifier and
+  `session_setup` commands and script, at start and relaunch) goes through
+  `execWithPrivateEnv`, which puts the payload on its stdin. Every other exec
+  stays credential-free; do not add a consumer without a test that names it.
+- **Classification.** The Pod env and the private set partition the same
+  forwarded map (`podEnvSkipped`, `podEnvIsPrivate`). Keys that must stay literal
+  are an exact-name table in `secretenv.go` (`podSpecEnvKeep`); extend it only
+  together with a test, and never widen `runtime/envsecret.go` for this adapter.
+- **`LINUX_USERNAME`.** `su -` clears the environment, so the payload is read
+  inside the login shell and `pre_start` runs there, as that user. An entry
+  already defined keeps precedence over the payload only when it is defined
+  inside that login shell: Pod-spec entries do not survive `su -`.
+- **Token.** The delivered incarnation token lives in tmux's global environment,
+  never in the Pod spec. Relaunch respawns with it and does not adopt a newer
+  mint. `GetMeta` reads an identity key from the serving pod's spec, then the
+  tmux session environment, then, for the capability token key only, tmux's
+  global environment: a session value shadows the global one, a session removal
+  marker reads empty and is not looked past, and an empty answer means both
+  environments report the key unset. Any other failed tmux read is
+  `runtime.ErrRuntimeUnavailable`, never empty. Under `LINUX_USERNAME` tmux
+  runs as that user, so these reads run through `su - <user>` to reach its
+  server, not root's.
+
 ## Pod informer (controller only)
 
 Five session-pod reads are served from one shared, namespaced pod informer

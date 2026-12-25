@@ -23,6 +23,7 @@ import (
 // beads_test then went 11->16 and tmux_test 3->6 (95 actions, owner
 // decision 2026-11-21, see integrationPackagesTwoWaveExceptionPinned), and
 // //internal/beads/proxyendpoint and //internal/doctor joined (97 actions);
+// then //internal/importsvc and //internal/runtime/k8s:k8s_test (99 actions);
 // recompute with
 //
 //	T=$(bazel query 'tests(//test:integration_packages)' | paste -sd+ | sed 's/+/ + /g')
@@ -53,6 +54,7 @@ var integrationPackagesShards = map[string]int{
 	"//internal/runtime/acp:acp_test":                            1,
 	"//internal/runtime/exec:exec_test":                          1,
 	"//internal/runtime/herdr:herdr_test":                        1,
+	"//internal/runtime/k8s:k8s_test":                            1,
 	"//internal/runtime/ssh:ssh_test":                            1,
 	"//internal/runtime/subprocess:subprocess_test":              1,
 	"//internal/runtime/tmux:tmux_test":                          6,
@@ -240,7 +242,7 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // first scheduling wave. Farm owner maintainer-city-c3's before/after found
 // no lane gain and a farm guard regression (OSS queue-wait p95 8.9s->22.9s),
 // so #7795 was reverted and the lane is back to running in two waves under
-// the inherited --jobs=64. 86 test actions (aquery-verified, see
+// the inherited --jobs=64. 99 test actions (aquery-verified, see
 // integrationPackagesShards above) is accepted as a known, pinned exception
 // so the budget check still catches further growth. If the count grows
 // above this pin, that is this lane asking for a bigger second-wave tail,
@@ -273,6 +275,11 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // Raised by 1 to 98 for //internal/importsvc:importsvc_test (its real-git source test moved
 // behind the integration tag, ga-9vystb): one package-level action.
 // Together with the 2026-12-04 resharding and the two actions above, the pin is 95 + 2 + 1 = 98.
+// Raised by 1 for //internal/runtime/k8s:k8s_test
+// (ga-6uc2cnsb; ruling in its notes): one unsharded action holding the package's default-tier and
+// integration-tagged proofs, admitted while it stays at 30 s or less. A shard_count above 1, or a
+// second k8s target in this suite, is a new raise decision. Together with the raises above, the pin
+// is 98 + 1 = 99.
 //
 // What the pin protects is the lane's wall clock, not the farm's concurrency:
 // --jobs=64 is unchanged by a pin raise, so the in-flight footprint stays at
@@ -302,7 +309,7 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // design decision for the maintainers: the lane may then need to be split.
 // Re-open the whole question too if the farm guard (OSS queue-wait p95)
 // regresses while the lane grows.
-const integrationPackagesTwoWaveExceptionPinned = 98
+const integrationPackagesTwoWaveExceptionPinned = 99
 
 // checkIntegrationPackagesJobsBudget reports whether total (the lane's test
 // action count) is acceptable against effective (its --jobs). total may

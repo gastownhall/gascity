@@ -409,10 +409,9 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 
 	// The selected scope's hosted identity must be initialized and verified
 	// before the entrypoint can run pre_start or start tmux.
-	podWorkDir := projectedPodWorkDir(cfg)
-	if err := initBeadsInPod(ctx, p.ops, podName, cfg, podWorkDir, p.managedServiceHost, p.managedServicePort); err != nil {
-		cleanup("scoped beads initialization failed")
-		return fmt.Errorf("initializing scoped beads in pod for session %q: %w", name, err)
+	if reason, err := p.prepareLaunchExecs(ctx, podName, name, cfg); err != nil {
+		cleanup(reason)
+		return err
 	}
 
 	if !p.prebaked {
@@ -500,6 +499,22 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	return nil
 }
 
+// prepareLaunchExecs runs the pod's exec steps that must finish before the
+// first launch gate opens, in order: the hosted verifier, then the one-time
+// delivery of the private environment (credentials and the incarnation token,
+// kept out of the Pod spec), after the last exec that reads it, so the
+// entrypoint finds it when it reads it. On failure it returns the cleanup
+// reason with the error; the caller removes the pod rather than hand it work.
+func (p *Provider) prepareLaunchExecs(ctx context.Context, podName, name string, cfg runtime.Config) (string, error) {
+	if err := initBeadsInPod(ctx, p.ops, podName, cfg, projectedPodWorkDir(cfg), p.managedServiceHost, p.managedServicePort); err != nil {
+		return "scoped beads initialization failed", fmt.Errorf("initializing scoped beads in pod for session %q: %w", name, err)
+	}
+	if err := deliverPrivateEnv(ctx, p.ops, podName, cfg); err != nil {
+		return "private environment delivery failed", fmt.Errorf("delivering the private environment to pod %q for session %q: %w; the pod was removed rather than run without it", podName, name, err)
+	}
+	return "", nil
+}
+
 // runPodPostLaunchSetup enables pane logging and runs session_setup and
 // session_setup_script inside the pod, best-effort. Shared by Start (after the
 // entrypoint launches the agent) and Relaunch (after the respawn). k8s does not
@@ -516,8 +531,7 @@ func (p *Provider) runPodPostLaunchSetup(ctx context.Context, podName string, cf
 		if cmd == "" {
 			continue
 		}
-		_, _ = p.ops.execInPod(ctx, podName, "agent",
-			[]string{"sh", "-c", cmd}, nil)
+		_ = execWithPrivateEnv(ctx, p.ops, podName, cfg, []string{"sh", "-c", cmd}, nil)
 	}
 
 	// Run session_setup_script.
@@ -526,8 +540,7 @@ func (p *Provider) runPodPostLaunchSetup(ctx context.Context, podName string, cf
 		if err != nil {
 			fmt.Fprintf(p.stderr, "gc: warning: reading session_setup_script %q for %s: %v\n", cfg.SessionSetupScript, podName, err) //nolint:errcheck
 		} else {
-			_, _ = p.ops.execInPod(ctx, podName, "agent",
-				[]string{"sh"}, strings.NewReader(string(script)))
+			_ = execWithPrivateEnv(ctx, p.ops, podName, cfg, []string{"sh"}, strings.NewReader(string(script)))
 		}
 	}
 }
@@ -895,8 +908,9 @@ func (p *Provider) SetMeta(name, key, value string) error {
 }
 
 // GetMeta retrieves a metadata value from the tmux environment. Identity
-// keys (isPodIdentityKey) are read from the serving pod's spec first, with
-// that pod's tmux environment as the fallback (getPodIdentityMeta).
+// keys (isPodIdentityKey) are read from the serving pod's spec first, then
+// that pod's tmux session environment, then (the capability token key only)
+// tmux's global environment (getPodIdentityMeta).
 func (p *Provider) GetMeta(name, key string) (string, error) {
 	ctx := context.Background()
 	if isPodIdentityKey(key) {
@@ -923,10 +937,17 @@ func (p *Provider) GetMeta(name, key string) (string, error) {
 }
 
 // getPodIdentityMeta reads an identity key for the serving pod. A non-empty
-// value in the agent container's spec env wins. Otherwise the same pod's tmux
-// environment answers, which carries values stamped after launch by SetMeta
-// (adoption, stampAdoptedRuntime). A failed tmux read is unavailable, not
-// empty, so attribution reads unknown rather than foreign.
+// value in the agent container's spec env wins, with no exec. Otherwise the
+// same pod's tmux environment answers: the session scope first, which carries
+// values stamped after launch by SetMeta (adoption, stampAdoptedRuntime), and,
+// for a capability key only (runtime.MetaCapabilityEnvKey), tmux's global
+// scope when the session has no entry at all. The incarnation token is
+// delivered there and never reaches the Pod spec. A session entry, even an
+// empty one or a "-KEY" removal marker, is the answer and is not looked past.
+// Only tmux's own "unknown variable" reply is an absent entry; any other
+// failed read is unavailable, not empty, so attribution reads unknown rather
+// than foreign. Under LINUX_USERNAME the reads go to the dynamic user's tmux
+// server (through `su - <user>`), which is the one the entrypoint started.
 func (p *Provider) getPodIdentityMeta(ctx context.Context, name, key string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, livenessObservationTimeout)
 	defer cancel()
@@ -945,19 +966,68 @@ func (p *Provider) getPodIdentityMeta(ctx context.Context, name, key string) (st
 	if found && value != "" {
 		return value, nil
 	}
-	output, err := p.ops.execInPod(ctx, pod.Name, "agent",
-		[]string{"tmux", "show-environment", "-t", tmuxSession, key}, nil)
+	user := podEnvValue(pod, "LINUX_USERNAME")
+	value, noEntry, err := p.tmuxIdentityRead(ctx, pod.Name, user, key, "-t", tmuxSession)
 	if err != nil {
 		return "", fmt.Errorf("reading k8s session %q metadata %s: tmux environment: %w: %w", name, key, runtime.ErrRuntimeUnavailable, err)
 	}
+	if !noEntry {
+		return value, nil
+	}
+	if !runtime.MetaCapabilityEnvKey(key) {
+		return "", fmt.Errorf("reading k8s session %q metadata %s: tmux environment: %w: no session entry", name, key, runtime.ErrRuntimeUnavailable)
+	}
+	value, noEntry, err = p.tmuxIdentityRead(ctx, pod.Name, user, key, "-g")
+	if err != nil {
+		return "", fmt.Errorf("reading k8s session %q metadata %s: tmux global environment: %w: %w", name, key, runtime.ErrRuntimeUnavailable, err)
+	}
+	if noEntry {
+		return "", nil // both scopes say unset
+	}
+	return value, nil
+}
+
+// tmuxIdentityRead runs one `tmux show-environment` read on pod's agent
+// container, scoped by scope ("-t <session>" or "-g"). noEntry is true only
+// when tmux ran and answered "unknown variable" with an exit status; every
+// other failure is returned as err. A set value, an empty value and a "-KEY"
+// removal marker are answers (noEntry false): the marker reads empty. A
+// non-empty user (LINUX_USERNAME) runs the read as that user through
+// `su - <user> -c`, so it reaches the tmux server the entrypoint started as
+// that user rather than root's; su passes tmux's exit status and stderr through.
+func (p *Provider) tmuxIdentityRead(ctx context.Context, pod, user, key string, scope ...string) (value string, noEntry bool, err error) {
+	output, err := p.ops.execInPod(ctx, pod, "agent", tmuxIdentityReadArgv(user, key, scope), nil)
+	if err != nil {
+		var exited execerr.ExitError
+		if errors.As(err, &exited) && exited.Exited() && strings.Contains(err.Error(), "unknown variable") {
+			return "", true, nil
+		}
+		return "", false, err
+	}
 	output = strings.TrimSpace(output)
 	if strings.HasPrefix(output, "-") {
-		return "", nil
+		return "", false, nil
 	}
 	if _, val, ok := strings.Cut(output, "="); ok {
-		return val, nil
+		return val, false, nil
 	}
-	return "", nil
+	return "", false, nil
+}
+
+// tmuxIdentityReadArgv returns the `tmux show-environment` argv for one
+// identity read: bare when user is empty, otherwise wrapped in
+// `su - <user> -c` with every argument shell-quoted.
+func tmuxIdentityReadArgv(user, key string, scope []string) []string {
+	if user == "" {
+		argv := append([]string{"tmux", "show-environment"}, scope...)
+		return append(argv, key)
+	}
+	script := shellquote.Quote("tmux") + " show-environment"
+	for _, arg := range scope {
+		script += " " + shellquote.Quote(arg)
+	}
+	script += " " + shellquote.Quote(key)
+	return []string{"su", "-", user, "-c", script}
 }
 
 // podSpecIdentityValue returns key's literal value in pod's agent container
@@ -982,7 +1052,9 @@ func podSpecIdentityValue(pod *corev1.Pod, key string) (string, bool, error) {
 }
 
 // isPodIdentityKey reports the identity keys read from the pod spec, with the
-// tmux environment as the fallback for values SetMeta stamped after launch.
+// tmux session environment as the fallback for values SetMeta stamped after
+// launch and, for the capability token key, tmux's global environment, where a
+// credential kept out of the Pod spec is delivered.
 func isPodIdentityKey(key string) bool {
 	switch key {
 	case "GC_SESSION_ID", "GC_INSTANCE_TOKEN", "GC_RUNTIME_EPOCH":
@@ -1776,8 +1848,9 @@ func initBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime
 			`json.dump(m,open('.beads/metadata.json','w'),indent=2)"`,
 		storeRootB64, projectIDB64, prefixB64, databaseB64, doltHostB64, doltPortB64, patchB64,
 	)
-	_, err = ops.execInPod(ctx, podName, "agent", []string{"sh", "-c", initCmd}, nil)
-	return err
+	// bd reads the Dolt credentials from the private environment, so the
+	// verifier is a private-stdin consumer like the session setup commands.
+	return execWithPrivateEnv(ctx, ops, podName, cfg, []string{"sh", "-c", initCmd}, nil)
 }
 
 // verifyBeadsInPod confirms that canonical tracked .beads files are already
