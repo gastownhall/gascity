@@ -66,10 +66,10 @@ type FactoryConfig struct {
 	// only the city-resident beads; a caller that serves rig-resident work
 	// injects a resolver over its own stores.
 	ResolveBead func(id string) (beads.Bead, error)
-	// FormulaMemo remembers the formula an acting bead belongs to. A caller
-	// that builds a Factory per request or per tick holds one memo for its
-	// lifetime and passes it here, so the lookup is paid once across
-	// factories. Nil resolves on every batch.
+	// FormulaMemo remembers the formula each run root was compiled from. A
+	// caller that builds a Factory per request or per tick holds one memo for
+	// its lifetime and passes it here, so a root is read once across
+	// factories. Nil reads the root for every batch.
 	FormulaMemo *FormulaNameMemo
 	// DeferredSubmits is where the factory's manager queues a submit a
 	// session cannot take yet. Nil keeps the city's state.json queue.

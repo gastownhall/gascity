@@ -436,11 +436,6 @@ func actingBeadID(meta map[string]string) string {
 	return strings.TrimSpace(meta[beadmeta.TriggerBeadIDMetadataKey])
 }
 
-// errAttributionBeadAbsent is attributionOfActingBead's verdict that the acting
-// bead or its run root does not exist where the resolver looks. It is an error
-// so the memo does not keep it: the bead may be reachable on a later lookup.
-var errAttributionBeadAbsent = errors.New("usage attribution: acting bead or run root not found")
-
 // batchAttribution returns the attribution lookup for one batch of
 // invocations recorded at now. An invocation without a timestamp, or one older
 // than AttributionFreshnessWindow, is unattributed. The pointer is resolved at
@@ -463,39 +458,35 @@ func batchAttribution(resolve func(id string) (beads.Bead, error), memo *Formula
 // bead's own metadata supplies the pointer and nothing else: it carries no run
 // chain of its own.
 //
-// The walk costs at most two reads (the acting bead, then its root when that
-// differs) and the memo makes a warm lookup free. beads.ErrNotFound is the
-// normal miss (a purged or burned wisp, or a bead in a rig that is not
-// serving): it is not warned about and not remembered, so a bead that becomes
-// reachable later is attributed. Any other error warns and is not remembered
-// either. A root that cannot be read costs only the formula name: what the
-// acting bead itself answered is kept, and the fact is emitted whole.
+// beads.ErrNotFound is the normal miss (a purged or burned wisp, or a bead in a
+// rig that is not serving): it is not warned about. Any other error warns. A
+// root that cannot be read costs only the formula name: what the acting bead
+// itself answered is kept, and the fact is emitted whole.
 func resolveRunAttribution(resolve func(id string) (beads.Bead, error), memo *FormulaNameMemo, meta map[string]string, sessionID string) runAttribution {
 	actingID := actingBeadID(meta)
 	if actingID == "" || resolve == nil {
 		return runAttribution{}
 	}
-	attr, err := memo.resolve(actingID, func() (runAttribution, error) {
-		return attributionOfActingBead(resolve, actingID)
-	})
-	if err != nil && !errors.Is(err, errAttributionBeadAbsent) {
+	attr, err := attributionOfActingBead(resolve, memo, actingID)
+	switch {
+	case errors.Is(err, beads.ErrNotFound):
+		slog.Debug("usage attribution: bead not found",
+			slog.String("acting_bead_id", actingID), slog.Any("error", err))
+	case err != nil:
 		slog.Warn("usage attribution: bead lookup failed; recording the fact without what it would have named",
 			slog.String("session_id", sessionID), slog.String("acting_bead_id", actingID), slog.Any("error", err))
 	}
 	return attr
 }
 
-// attributionOfActingBead reads the acting bead and its run root. run_root_id
-// follows the shared run id chain, step_id is the acting bead's gc.step_id
-// verbatim, and formula_name is the root's trimmed gc.formula_name; a bead that
-// is its own root carries its own stamp. On a root failure the returned
-// attribution still holds what the acting bead answered.
-func attributionOfActingBead(resolve func(id string) (beads.Bead, error), actingID string) (runAttribution, error) {
+// attributionOfActingBead reads the acting bead and names its run.
+// run_root_id follows the shared run id chain, step_id is the acting bead's
+// gc.step_id verbatim, and formula_name is the root's trimmed gc.formula_name;
+// a bead that is its own root carries its own stamp. The acting bead is read on
+// every call; a root that differs from it is read once per memo. On a root
+// failure the returned attribution still holds what the acting bead answered.
+func attributionOfActingBead(resolve func(id string) (beads.Bead, error), memo *FormulaNameMemo, actingID string) (runAttribution, error) {
 	acting, err := resolve(actingID)
-	if errors.Is(err, beads.ErrNotFound) {
-		slog.Debug("usage attribution: acting bead not found", slog.String("acting_bead_id", actingID))
-		return runAttribution{}, errAttributionBeadAbsent
-	}
 	if err != nil {
 		return runAttribution{}, fmt.Errorf("reading acting bead: %w", err)
 	}
@@ -503,20 +494,21 @@ func attributionOfActingBead(resolve func(id string) (beads.Bead, error), acting
 		RunRootID: beadmeta.ResolveRunID(acting.Metadata, acting.ID, ""),
 		StepID:    acting.Metadata[beadmeta.StepIDMetadataKey],
 	}
-	root := acting
-	if attr.RunRootID != acting.ID {
-		root, err = resolve(attr.RunRootID)
-		if errors.Is(err, beads.ErrNotFound) {
-			slog.Debug("usage attribution: run root not found",
-				slog.String("acting_bead_id", actingID), slog.String("root_bead_id", attr.RunRootID))
-			return attr, errAttributionBeadAbsent
-		}
-		if err != nil {
-			return attr, fmt.Errorf("reading run root %q: %w", attr.RunRootID, err)
-		}
+	formulaName := func(root beads.Bead) string {
+		return strings.TrimSpace(root.Metadata[beadmeta.FormulaNameMetadataKey])
 	}
-	attr.FormulaName = strings.TrimSpace(root.Metadata[beadmeta.FormulaNameMetadataKey])
-	return attr, nil
+	if attr.RunRootID == acting.ID {
+		attr.FormulaName = formulaName(acting)
+		return attr, nil
+	}
+	attr.FormulaName, err = memo.resolve(attr.RunRootID, func() (string, error) {
+		root, err := resolve(attr.RunRootID)
+		if err != nil {
+			return "", fmt.Errorf("reading run root %q: %w", attr.RunRootID, err)
+		}
+		return formulaName(root), nil
+	})
+	return attr, err
 }
 
 // discoverOpenCodeInvocationTranscript resolves an OpenCode session's mirrored

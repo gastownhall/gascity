@@ -100,8 +100,8 @@ type Server struct {
 	// and is threaded into each factory; otherwise every poll re-parses an
 	// unchanged mirror.
 	activityMemo *worker.DerivedActivityMemo
-	// formulaMemo remembers the formula each acting bead belongs to across the
-	// per-request worker factories (usage attribution).
+	// formulaMemo remembers the formula each run root was compiled from across
+	// the per-request worker factories (usage attribution).
 	formulaMemo *worker.FormulaNameMemo
 
 	// agentVisibilityWaitTimeout overrides the POST /agents visibility wait

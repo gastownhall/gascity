@@ -460,8 +460,8 @@ var registry = slices.Concat([]Field{
 	{Key: beadmeta.OptionMetadataPrefix, Family: true, Class: ClassLaunchConfig, Writers: sites(op(srcManager, "Manager.UpdateTemplateOverrides"))},
 	{Key: beadmeta.LabelRevisionMetadataKey, Class: ClassAdvisory, NewKey: true, NoWriter: "written by internal/beads' native Dolt label CAS (LL1), outside the census dirs; a version stamp no decision reads"},
 	{Key: beadmeta.InfraMigratedFromMetadataKey, Class: ClassAdvisory, Writers: sites(legacy("cmd/gc/infra_class_migrate.go", "infraMigrationRow"))},
-	// Usage compute attributes a row by its run chain (beadmeta's runIDChainKeys).
-	{Key: beadmeta.MoleculeIDMetadataKey, Class: ClassAdvisory, NoWriter: "no session-row writer: work beads carry it; usage compute reads a row's run chain", Readers: sites(legacy("cmd/gc/usage_compute.go", "emitComputeFactForBead"))},
+	// Operation events name a run from the row's run chain (beadmeta's runIDChainKeys).
+	{Key: beadmeta.MoleculeIDMetadataKey, Class: ClassAdvisory, NoWriter: "no session-row writer: work beads carry it; operation events read a row's run chain", Readers: sites(legacy("internal/worker/operation_events.go", "SessionHandle.populateOperationEventIdentity"))},
 	// External clients' open-world family; gc itself writes only the project id.
 	{Key: "real_world_app_", Family: true, Class: ClassLaunchConfig, NoWriter: "external clients stamp real_world_app_* keys; the API exposes them, and the worker reads real_world_app_session_kind", Readers: sites(op("internal/worker/factory.go", "Factory.sessionFromRecord"))},
 	{Key: "mc_session_kind", Class: ClassAdvisory, NoWriter: "retired: legacy provider sessions carry it; nothing reads or writes it now"},

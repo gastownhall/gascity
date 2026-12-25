@@ -669,8 +669,8 @@ type SessionHandleConfig struct {
 	// attribution uses it to find the formula the session's acting bead was
 	// compiled from. Nil leaves facts unattributed.
 	ResolveBead func(id string) (beads.Bead, error)
-	// FormulaMemo remembers the formula an acting bead belongs to. Nil is
-	// valid and resolves on every batch.
+	// FormulaMemo remembers the formula each run root was compiled from. Nil
+	// is valid and reads the root for every batch.
 	FormulaMemo *FormulaNameMemo
 }
 

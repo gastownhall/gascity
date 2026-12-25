@@ -714,10 +714,10 @@ func TestSweepFormulaResolutionReadCounts(t *testing.T) {
 // returned and never cached, a success is cached, and the map is cleared
 // whole at the cap.
 func TestFormulaNameMemo(t *testing.T) {
-	derive := func(calls *int, name string, err error) func() (runAttribution, error) {
-		return func() (runAttribution, error) {
+	derive := func(calls *int, name string, err error) func() (string, error) {
+		return func() (string, error) {
 			*calls++
-			return runAttribution{FormulaName: name}, err
+			return name, err
 		}
 	}
 	t.Run("nil memo derives every time", func(t *testing.T) {
@@ -725,7 +725,7 @@ func TestFormulaNameMemo(t *testing.T) {
 		calls := 0
 		for i := 0; i < 2; i++ {
 			got, err := m.resolve("a", derive(&calls, "f", nil))
-			if err != nil || got.FormulaName != "f" {
+			if err != nil || got != "f" {
 				t.Fatalf("resolve = %+v, %v", got, err)
 			}
 		}
@@ -748,7 +748,7 @@ func TestFormulaNameMemo(t *testing.T) {
 		}
 		for i := 0; i < 3; i++ {
 			got, err := m.resolve("a", derive(&calls, "f", nil))
-			if err != nil || got.FormulaName != "f" {
+			if err != nil || got != "f" {
 				t.Fatalf("resolve = %+v, %v", got, err)
 			}
 		}
@@ -760,7 +760,7 @@ func TestFormulaNameMemo(t *testing.T) {
 		m := NewFormulaNameMemo()
 		calls := 0
 		for i := 0; i < 3; i++ {
-			if got, err := m.resolve("a", derive(&calls, "", nil)); err != nil || got.FormulaName != "" {
+			if got, err := m.resolve("a", derive(&calls, "", nil)); err != nil || got != "" {
 				t.Fatalf("resolve = %+v, %v", got, err)
 			}
 		}

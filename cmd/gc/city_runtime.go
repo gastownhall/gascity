@@ -333,7 +333,7 @@ type CityRuntime struct {
 	transcriptMetaStarted bool
 	transcriptMetaDone    chan struct{}
 
-	// formulaNameMemo is the process-lifetime memo of acting bead id to formula
+	// formulaNameMemo is the process-lifetime memo of run root id to formula
 	// name for usage attribution, built once through formulaMemoOnce. Neither
 	// field is guarded by transcriptMetaMu.
 	formulaMemoOnce sync.Once

@@ -50,7 +50,7 @@ const IdentityVersion = 1
 type Fact struct {
 	RunID     string `json:"run_id,omitempty"`      // equals SessionID; see IdentityVersion
 	SessionID string `json:"session_id,omitempty"`  // the session bead id: join key to manifold spend (EIA session_id) and recall transcripts
-	StepID    string `json:"step_id,omitempty"`     // the acting work bead id, if any
+	StepID    string `json:"step_id,omitempty"`     // model facts: the acting bead's gc.step_id verbatim, never a bead id
 	RunRootID string `json:"run_root_id,omitempty"` // model facts: run root of the acting bead; empty = unattributed
 	Worker    string `json:"worker,omitempty"`      // session name
 	City      string `json:"city,omitempty"`
