@@ -396,6 +396,11 @@ func TestLaunchPassesWrittenPermissionSettings(t *testing.T) {
 			want:      "codex --yolo",
 		},
 		{
+			name:      "gemini's bypass flag replaces the default mode",
+			providers: one(ProviderSpec{Base: basePtr("builtin:gemini"), Args: []string{"--yolo"}}),
+			want:      "gemini --yolo",
+		},
+		{
 			name:      "the bypass under its short name",
 			providers: one(ProviderSpec{Base: codex, Args: []string{"--yolo"}}),
 			want:      "codex --yolo",
@@ -920,6 +925,11 @@ func TestContradictoryPermissionSettingsAreRefusedAtLoad(t *testing.T) {
 			name:      "bypass option and sandbox flag",
 			providers: map[string]ProviderSpec{"p": {Base: codex, OptionDefaults: map[string]string{"permission_mode": "unrestricted"}, ArgsAppend: []string{"-s", "read-only"}}},
 			want:      []string{`permission_mode = "unrestricted"`, "-s read-only (providers.p)", "remove -s read-only"},
+		},
+		{
+			name:      "gemini bypass flag and a restricting mode",
+			providers: map[string]ProviderSpec{"p": {Base: basePtr("builtin:gemini"), Args: []string{"--yolo", "--approval-mode", "plan"}}},
+			want:      []string{"--yolo (providers.p)", "--approval-mode plan (providers.p)"},
 		},
 		{
 			name:      "bypass flag and approval flag",

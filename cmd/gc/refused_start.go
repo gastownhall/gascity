@@ -21,6 +21,7 @@ import (
 type startRefusal struct {
 	seat       sessionpkg.Info // the session, as its preparation left it
 	workBeadID string          // the bead at fault, "" when it is none
+	assignee   string          // of the bead at fault when its options were read, "" when it had none
 	err        error
 }
 
@@ -33,12 +34,25 @@ func (r *startRefusal) Error() string {
 
 func (r *startRefusal) Unwrap() error { return r.err }
 
+// claimedByAnother reports whether somebody claimed b since the options of the
+// refusal were read.
+func (r *startRefusal) claimedByAnother(b beads.Bead) bool {
+	assignee := strings.TrimSpace(b.Assignee)
+	return assignee != "" && assignee != r.assignee
+}
+
 // parkRefusedWork takes the work bead of a refusal out of dispatch, once. The
 // reason goes on the bead with the label for a person's decision, which pool
 // demand and the workers' query both leave out: the bead draws no further seat
 // and holds up no other work. A claim the refused session has on it goes back,
 // since it would keep waking the session. Whoever corrects the options takes the
 // label off.
+//
+// A claim made since the options were read is not the refused start's: the bead
+// is left alone. The label write is not conditional on the assignee, since the
+// store's guarded update (beads.AssignmentGuardedUpdater) carries no labels, so
+// the assignee is checked before and after it. A claim that lands between the
+// first check and the write stays, on a bead that has the label.
 func (l WorkLegs) parkRefusedWork(r *startRefusal) error {
 	owner, err := byIDOwnerRowForTopology(l.topo, r.workBeadID)
 	if err != nil {
@@ -49,7 +63,7 @@ func (l WorkLegs) parkRefusedWork(r *startRefusal) error {
 	if err != nil {
 		return err
 	}
-	if b.Status == "closed" {
+	if b.Status == "closed" || r.claimedByAnother(b) {
 		return nil
 	}
 	reason := r.err.Error()
@@ -64,7 +78,7 @@ func (l WorkLegs) parkRefusedWork(r *startRefusal) error {
 			return err
 		}
 	}
-	if strings.TrimSpace(b.Assignee) == "" {
+	if strings.TrimSpace(b.Assignee) == "" || r.claimedByAnother(b) {
 		return nil
 	}
 	out := releaseListed([]seatWorkHit{{store: owner.Store, bead: b}}, releaseRefusedStart, releaseSeatOfInfo(r.seat), l.cfg, ReleaseOpts{})

@@ -562,7 +562,9 @@ var builtinProviderSpecs = map[string]BuiltinProviderSpec{
 			"plan":         "--approval-mode plan",
 			"unrestricted": "--approval-mode yolo",
 		},
+		// -y, the short form of --yolo, is left out: "npx -y" has it too.
 		PermissionFlags: &PermissionFlags{
+			BypassFlags: []string{"--yolo"},
 			Settings: []PermissionSetting{
 				{Name: "approval_mode", Flags: []PermissionFlag{{Name: "--approval-mode"}, {Name: "--approvalMode"}}, Open: "yolo"},
 			},

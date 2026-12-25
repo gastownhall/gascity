@@ -418,7 +418,7 @@ func TestParkRefusedWork(t *testing.T) {
 	reason := "no such option"
 	park := func(id string) (beads.Bead, error) {
 		t.Helper()
-		err := legs.parkRefusedWork(&startRefusal{seat: sessionpkg.Info{ID: "gc-9", Template: "worker"}, workBeadID: id, err: errors.New(reason)})
+		err := legs.parkRefusedWork(&startRefusal{seat: sessionpkg.Info{ID: "gc-9", Template: "worker"}, workBeadID: id, assignee: "gc-9", err: errors.New(reason)})
 		b, _ := store.Get(id)
 		return b, err
 	}
@@ -443,6 +443,32 @@ func TestParkRefusedWork(t *testing.T) {
 	if b, err := park(add("in_progress", "gc-9", "nobody")); err == nil || b.Assignee != "gc-9" || !beadmeta.HasHumanLabel(b.Labels) {
 		t.Errorf("a claim no lane serves: %+v, %v, want it kept, labeled and reported", b, err)
 	}
+	// Another session claimed the bead after its options were read: the claim is
+	// not the refused start's to label or give back.
+	taken := add("in_progress", "gc-7", "worker")
+	if err := legs.parkRefusedWork(&startRefusal{seat: sessionpkg.Info{ID: "gc-9", Template: "worker"}, workBeadID: taken, err: errors.New(reason)}); err != nil {
+		t.Errorf("a claim made since the options were read: %v", err)
+	}
+	requireUntouched := func(b beads.Bead) {
+		t.Helper()
+		if beadmeta.HasHumanLabel(b.Labels) || b.Metadata[beadmeta.LaunchRefusedMetadataKey] != "" || b.Status != "in_progress" || b.Assignee != "gc-7" {
+			t.Errorf("another session's claim: %+v, want it left alone", b)
+		}
+	}
+	b, err := store.Get(taken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireUntouched(b)
+	// A claim that lands while the label is written stays too.
+	late := add("in_progress", "gc-9", "worker")
+	racing := testWorkLegs(t.TempDir(), cfg, claimedOnLabel{MemStore: store, by: "gc-7"}, nil)
+	if err := racing.parkRefusedWork(&startRefusal{seat: sessionpkg.Info{ID: "gc-9", Template: "worker"}, workBeadID: late, assignee: "gc-9", err: errors.New(reason)}); err != nil {
+		t.Errorf("a claim made while the bead was labeled: %v", err)
+	}
+	if b, err = store.Get(late); err != nil || b.Status != "in_progress" || b.Assignee != "gc-7" {
+		t.Errorf("a claim made while the bead was labeled: %+v, %v, want it kept", b, err)
+	}
 	for _, id := range []string{"gc-404", "gcg-404"} {
 		if _, err := park(id); !errors.Is(err, beads.ErrNotFound) {
 			t.Errorf("bead %s: %v, want ErrNotFound", id, err)
@@ -451,6 +477,19 @@ func TestParkRefusedWork(t *testing.T) {
 	if err := (WorkLegs{}).parkRefusedWork(&startRefusal{workBeadID: claimed, err: errors.New("x")}); err == nil {
 		t.Error("parked a bead without a store")
 	}
+}
+
+// claimedOnLabel lets another session claim a bead just as it is written to.
+type claimedOnLabel struct {
+	*beads.MemStore
+	by string
+}
+
+func (s claimedOnLabel) Update(id string, opts beads.UpdateOpts) error {
+	if err := s.MemStore.Update(id, beads.UpdateOpts{Assignee: &s.by}); err != nil {
+		return err
+	}
+	return s.MemStore.Update(id, opts)
 }
 
 const namedWorkerSession = `

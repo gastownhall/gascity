@@ -124,6 +124,7 @@ func SessionSpecForResolvedRuntime(cfg ResolvedSessionConfig) (SessionSpec, erro
 		Resume:       cfg.Runtime.Resume,
 		Hints:        cfg.Runtime.Hints,
 		Metadata:     cfg.Metadata,
+		StartRefusal: cfg.Runtime.StartRefusal,
 	}, nil
 }
 

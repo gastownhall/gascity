@@ -7617,7 +7617,7 @@ func resolveDispatchOptionOverrides(candidate startCandidate, cityPath string, c
 		asked, saw := workBeadOptionOverrides(b, rp)
 		asked = withoutOverridden(asked, sessionOverrides)
 		if err := checkWorkOptions(rp, asked, sessionOverrides); err != nil {
-			return workOptions{}, &startRefusal{seat: candidate.info, workBeadID: b.ID, err: err}
+			return workOptions{}, &startRefusal{seat: candidate.info, workBeadID: b.ID, assignee: strings.TrimSpace(b.Assignee), err: err}
 		}
 		for _, key := range slices.Sorted(maps.Keys(asked)) {
 			value := asked[key]
