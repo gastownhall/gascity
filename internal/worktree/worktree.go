@@ -275,6 +275,8 @@ func VerifyContext(ctx context.Context, spec Spec) (Report, error) {
 	return rep, err
 }
 
+// verify is VerifyContext without the check for a context that ended during a
+// probe: it runs the verification with every git subprocess bound to ctx.
 func verify(ctx context.Context, spec Spec) (Report, error) {
 	if err := spec.validateContext(ctx); err != nil {
 		return Report{}, err
@@ -919,6 +921,8 @@ func plannedProvenance(spec Spec, resolvedBase string) (Provenance, error) {
 	return plannedProvenanceContext(context.Background(), spec, resolvedBase)
 }
 
+// plannedProvenanceContext is plannedProvenance with its git subprocesses bound
+// to ctx.
 func plannedProvenanceContext(ctx context.Context, spec Spec, resolvedBase string) (Provenance, error) {
 	repoIdentity, err := canonicalCommonDir(ctx, git.New(spec.RepoDir))
 	if err != nil {
@@ -1003,6 +1007,8 @@ func readProvenance(worktreePath string) (Provenance, error) {
 	return readProvenanceContext(context.Background(), worktreePath)
 }
 
+// readProvenanceContext is readProvenance with its git subprocess bound to ctx.
+// Reading the provenance file itself is not bounded.
 func readProvenanceContext(ctx context.Context, worktreePath string) (Provenance, error) {
 	gitDir, err := git.New(worktreePath).GitDirCtx(ctx)
 	if err != nil {
