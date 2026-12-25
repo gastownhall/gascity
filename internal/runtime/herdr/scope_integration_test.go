@@ -14,7 +14,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/gastownhall/gascity/internal/userscope"
 )
@@ -46,19 +45,23 @@ func TestHerdrScopesUnderRealSystemd(t *testing.T) {
 	hostScopeProbe = userscope.Probe
 	t.Cleanup(func() { hostScopeProbe = previous })
 
-	// The stand-in server blocks in the shell's read, keeping one process.
+	// A stand-in reports each pid once it runs, so membership is already
+	// settled when it is read. The server one then blocks, keeping one process.
 	c := newClient("itest", t.TempDir())
 	c.bin = filepath.Join(t.TempDir(), "herdr")
-	if err := os.WriteFile(c.bin, []byte("#!/bin/sh\nread -r _\n"), 0o755); err != nil {
+	if err := os.WriteFile(c.bin, []byte("#!/bin/sh\necho $$\nread -r _\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	argv := c.serverArgv([]string{c.bin, "--session", c.session, "server"})
 	if argv[0] != "systemd-run" {
 		t.Fatalf("server argv = %q, want it scoped", argv)
 	}
-	server, _, _ := startStandIn(t, argv...)
+	server, _, serverOut := startStandIn(t, argv...)
+	if got := readPID(t, serverOut); got != server {
+		t.Fatalf("scoped server runs as pid %d, spawned as %d", got, server)
+	}
 	unit := argv[slices.IndexFunc(argv, func(a string) bool { return strings.HasPrefix(a, "--unit=") })]
-	awaitCgroup(t, server, slice+"/"+strings.TrimPrefix(unit, "--unit="))
+	assertCgroup(t, server, slice+"/"+strings.TrimPrefix(unit, "--unit="))
 
 	shell, stdin, out := startStandIn(t, "sh", "-c", "sleep 60 & echo $!; read -r _; sleep 60 & echo $!; wait")
 	present := readPID(t, out)
@@ -71,7 +74,7 @@ func TestHerdrScopesUnderRealSystemd(t *testing.T) {
 	}
 	later := readPID(t, out)
 	for _, pid := range []int{shell, present, later} {
-		awaitCgroup(t, pid, slice+"/"+scope.Unit)
+		assertCgroup(t, pid, slice+"/"+scope.Unit)
 	}
 }
 
@@ -112,14 +115,10 @@ func readPID(t *testing.T, r *bufio.Reader) int {
 	return pid
 }
 
-func awaitCgroup(t *testing.T, pid int, suffix string) {
+func assertCgroup(t *testing.T, pid int, suffix string) {
 	t.Helper()
-	var cgroup []byte
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		cgroup, _ = os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cgroup")
-		if strings.HasSuffix(strings.TrimSpace(string(cgroup)), "/"+suffix) {
-			return
-		}
+	cgroup, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cgroup")
+	if err != nil || !strings.HasSuffix(strings.TrimSpace(string(cgroup)), "/"+suffix) {
+		t.Fatalf("pid %d cgroup = %q (%v), want it to end in %q", pid, cgroup, err, suffix)
 	}
-	t.Fatalf("pid %d cgroup = %q, want it to end in %q", pid, cgroup, suffix)
 }

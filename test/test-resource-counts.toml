@@ -2738,6 +2738,12 @@ calls = 2
 tagged = true
 
 [[count]]
+path = "internal/runtime/herdr/scope_integration_test.go"
+resource = "subprocess"
+calls = 1
+tagged = true
+
+[[count]]
 path = "internal/runtime/herdr/server_env_test.go"
 resource = "net_listen"
 calls = 1
