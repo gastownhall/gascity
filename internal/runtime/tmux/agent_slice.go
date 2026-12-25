@@ -16,7 +16,10 @@ import (
 // user slice (e.g. "gascity-agents.slice"), makes the tmux provider wrap
 // every pane's initial command in a transient systemd user scope:
 //
-//	systemd-run --user --scope --slice=<slice> --collect --quiet -- sh -c '<command>'
+//	systemd-run --user --scope --slice=<slice> --collect --quiet --expand-environment=no -- sh -c '<command>'
+//
+// The option keeps the shell syntax in command literal; it is left out on a
+// systemd too old to accept it (see [userscope.Wrapper]).
 //
 // Rationale: systemd-enabled tmux builds (stock Ubuntu) move every pane into
 // a transient tmux-spawn-*.scope under the default user slice, so agent
@@ -73,7 +76,7 @@ func (w *agentSliceWrapper) wrap(slice, command string) string {
 	if command == "" || !w.active(slice) {
 		return command
 	}
-	return shellquote.Join(userscope.Argv(slice, []string{"sh", "-c", command}))
+	return shellquote.Join(w.scope.Wrap(slice, []string{"sh", "-c", command}))
 }
 
 // active reports whether pane commands are wrapped for the given slice: it

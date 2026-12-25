@@ -7,8 +7,12 @@ Setting the `GC_AGENT_SLICE` environment variable to a systemd user slice
 every pane's initial command in a transient systemd user scope:
 
 ```
-systemd-run --user --scope --slice=<slice> --collect --quiet -- sh -c '<command>'
+systemd-run --user --scope --slice=<slice> --collect --quiet --expand-environment=no -- sh -c '<command>'
 ```
+
+`--expand-environment=no` keeps `${VAR}` and `$$` in the pane command for the
+shell: newer `systemd-run` otherwise expands them itself. A systemd older than
+254 rejects the option, and gc wraps without it there.
 
 Default-off: when the variable is unset or empty, pane commands run
 unwrapped exactly as before.
@@ -44,8 +48,9 @@ agents collectively.
 ## Probe and fallback
 
 Before its first wrapped spawn, each tmux provider instance probes
-`systemd-run --user --scope --slice=<slice> --collect --quiet -- true`
-(bounded at 5 seconds). If the probe fails — no `systemd-run` binary, no
+`systemd-run --user --scope --slice=<slice> --collect --quiet --expand-environment=no -- true`
+(bounded at 5 seconds). If `systemd-run` rejects `--expand-environment`, the
+instance probes again without it and, on success, wraps without it. If the probe fails — no `systemd-run` binary, no
 reachable user manager, or an invalid slice — that instance logs one
 warning and every pane command it spawns runs unwrapped:
 
@@ -87,7 +92,7 @@ own:
 
 ```
 systemd-run --user --scope --slice=${GC_INFRA_SLICE:-gascity-infra.slice} --collect --quiet \
-  --unit=gascity-infra-<random>.scope --description="gascity infra: managed dolt for city <path>" -- <command>
+  --expand-environment=no --unit=gascity-infra-<random>.scope --description="gascity infra: managed dolt for city <path>" -- <command>
 ```
 
 gc wraps the spawn only when both hold:
