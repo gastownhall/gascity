@@ -82,3 +82,16 @@ and is refused beside a restriction, and each form that is read has to be read r
 `InjectImplicitAgents` leaves `PromptTemplate` empty. The startup prompt of an
 implicit agent's session is chosen in `cmd/gc` by `startupPromptTemplate`
 through `primeBuiltinPromptFile`; do not stamp a core-pack asset path in config.
+
+## Default lifecycle recovery
+
+The generated `on_death` reopens assigned in-progress work, durable and
+ephemeral. Existing `gc.run_target` and `gc.routed_to` values survive unchanged,
+and routed work is unassigned for reclaim. When both are absent,
+`Agent.PoolName` decides. If it is set, backfill `gc.run_target` with it and
+unassign the work. If it is empty, keep the assignee and add no route: the
+agent's own qualified name is not a pool route.
+
+The controller builds this command only for expanded pool instances, which
+always have a `PoolName`. That includes `max_active_sessions = 1` pools, where
+it equals the agent's own qualified name. The empty case is a guard.
