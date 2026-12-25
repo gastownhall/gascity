@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -1097,5 +1101,327 @@ func markStalledClaim(t *testing.T, store beads.Store, id, claim string) {
 	}
 	if err := store.SetMetadataBatch(id, map[string]string{executionClaimNudgeWorkKey: claim, executionClaimNudgeTokenKey: row.Metadata["instance_token"]}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The claims a drain-ack holds for the stop (SESSION-WORK-006): the stop
+// verb's part. The command's is in drain_ack_row_test.go, and the planner's,
+// end to end, is TestSimAckedSeatKeepsItsClaimUntilItsStopIsConfirmed.
+
+// ackedPoolRow is the metadata of a pool seat whose stop request is acked
+// and signaled.
+func ackedPoolRow() []string {
+	return signaled(drainOrphaned, append(ackAt("3"), "pool_managed", "true")...)
+}
+
+// heldClaim gives seat id an in-progress claim routed to its pool, and runs
+// the drain-ack's own pass over the seat (holdDrainAckClaimsForStop), which
+// marks the claim for release at the seat's stop. It returns the claim's ID.
+func heldClaim(t *testing.T, p *effectPass, store beads.Store, id string) string {
+	t.Helper()
+	claim := unheldClaim(t, store, id)
+	holdClaimsForStop(t, p, store, id)
+	if got := mustGetBead(t, store, claim); got.Status != "in_progress" || got.Assignee != id || got.Metadata[beadmeta.ReleaseOnStopMetadataKey] != id {
+		t.Fatalf("premise: claim %s is %s on %q with %s=%q, want it held for seat %s's stop", claim, got.Status, got.Assignee, beadmeta.ReleaseOnStopMetadataKey, got.Metadata[beadmeta.ReleaseOnStopMetadataKey], id)
+	}
+	return claim
+}
+
+// unheldClaim gives seat id an in-progress claim routed to its pool, which no
+// drain-ack pass has seen.
+func unheldClaim(t *testing.T, store beads.Store, id string) string {
+	t.Helper()
+	claim, err := store.Create(beads.Bead{Title: "step", Type: "task", Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inProgress := "in_progress"
+	if err := store.Update(claim.ID, beads.UpdateOpts{Status: &inProgress, Assignee: &id}); err != nil {
+		t.Fatal(err)
+	}
+	return claim.ID
+}
+
+// holdClaimsForStop runs the drain-ack's claim pass over seat id.
+func holdClaimsForStop(t *testing.T, p *effectPass, store beads.Store, id string) {
+	t.Helper()
+	holdDrainAckClaimsForStop(testWorkLegs(p.World.CityPath, p.World.Env.Cfg, store, nil), mustGetBead(t, store, id), false, time.Minute, io.Discard)
+}
+
+// withReleases gives p the release capability over store, as the planner
+// grants it to a signaled request's stop (planner.submit), journaling to w.
+func withReleases(p *effectPass, store beads.Store, w io.Writer) {
+	rel := newCloseReleases(p.World, nil, w)
+	rel.legs = testWorkLegs(p.World.CityPath, p.World.Env.Cfg, store, nil) // the pass's raw work legs, over the row's store
+	p.held.release = rel
+}
+
+// stillHeld fails unless claim is as the ack left it: in progress on seat,
+// marked for release at its stop, with no move written on it.
+func stillHeld(t *testing.T, claim beads.Bead, seat, when string) {
+	t.Helper()
+	m := claim.Metadata
+	if claim.Status != "in_progress" || claim.Assignee != seat || m[beadmeta.ReleaseOnStopMetadataKey] != seat || m[beadmeta.ReleasedFromMetadataKey] != "" || m[beadmeta.ReleasedAtMetadataKey] != "" {
+		t.Fatalf("%s: claim %s is %s on %q, metadata %v; want it in progress on seat %s, marked for its stop, with no move written", when, claim.ID, claim.Status, claim.Assignee, m, seat)
+	}
+}
+
+// TestSignaledStopGivesBackHeldClaimsOnlyOnAConfirmedStop (SESSION-WORK-006).
+// Kills a stop that gives back the claims its seat's drain-ack held before
+// the stop is confirmed: a stop the provider fails, a stop whose fresh read
+// still finds the runtime, and an attached seat the fence refuses each leave
+// the claim in progress on the seat, marked and with no move written, and
+// the seat open and signaled, however often the stop is tried. The same
+// stop, confirmed, gives the claim back with gc.released_from and
+// gc.released_at, and the seat, free of it, closes.
+func TestSignaledStopGivesBackHeldClaimsOnlyOnAConfirmedStop(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		block, clear func(*fenceLeaf)
+		cause        string
+	}{
+		{"the stop fails", func(l *fenceLeaf) { l.StopErrors["s-gc-1"] = errors.New("no answer from the host") }, func(l *fenceLeaf) { delete(l.StopErrors, "s-gc-1") }, fenceStopFailed},
+		{"the stop unconfirmed", func(l *fenceLeaf) { l.StopLeavesRunning["s-gc-1"] = true }, func(l *fenceLeaf) { delete(l.StopLeavesRunning, "s-gc-1") }, fenceStopUnconfirmed},
+		{"attached", func(l *fenceLeaf) { l.SetAttached("s-gc-1", true) }, func(l *fenceLeaf) { l.SetAttached("s-gc-1", false) }, fenceAttached},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p, it, store, leaf := admittedBeginOn(t, ackedPoolRow(), undesired(drainOrphaned))
+			if !signaledStop(it) {
+				t.Fatalf("decided %+v, want the signaled request's stop", it)
+			}
+			id := it.Key.ID
+			p.Writers[rowLeg] = fencedWriter{store: atomicClosing{store.(*beads.MemStore)}} // the premise close's store
+			var journal bytes.Buffer
+			claim := heldClaim(t, p, store, id)
+			withReleases(p, store, &journal)
+
+			c.block(leaf)
+			for try := 1; try <= 3; try++ {
+				s := runTx(context.Background(), p, it, effectSpecs[intentStop], nil)
+				row := mustGetBead(t, store, id)
+				if s.Outcome != settledRefused || s.Cause != c.cause || row.Status == "closed" || !isDrainAckStopPendingInfo(censusRowOf(t, row).Info) {
+					t.Fatalf("try %d: settlement %+v, row %s %v; want refused %q and the seat open, still signaled", try, s, row.Status, row.Metadata, c.cause)
+				}
+				stillHeld(t, mustGetBead(t, store, claim), id, fmt.Sprintf("after %d stops that did not land", try))
+			}
+			if journal.Len() != 0 {
+				t.Fatalf("the stops that did not land journaled a release:\n%s", journal.String())
+			}
+
+			c.clear(leaf)
+			before := time.Now().UTC().Truncate(time.Second)
+			s := runTx(context.Background(), p, it, effectSpecs[intentStop], nil)
+			got, row := mustGetBead(t, store, claim), mustGetBead(t, store, id)
+			if s.Outcome != settledLanded || leaf.IsRunning("s-gc-1") {
+				t.Fatalf("settlement %+v, runtime running %t; want the stop landed", s, leaf.IsRunning("s-gc-1"))
+			}
+			if got.Status != "open" || got.Assignee != "" {
+				t.Fatalf("after the confirmed stop the claim is %s on %q, want open and unassigned; journal:\n%s", got.Status, got.Assignee, journal.String())
+			}
+			if from := got.Metadata[beadmeta.ReleasedFromMetadataKey]; from != id {
+				t.Errorf("%s = %q, want the seat %s", beadmeta.ReleasedFromMetadataKey, from, id)
+			}
+			at, err := time.Parse(time.RFC3339, got.Metadata[beadmeta.ReleasedAtMetadataKey])
+			if err != nil || at.Before(before) || at.After(time.Now().UTC()) {
+				t.Errorf("%s = %q (%v), want the time of the confirmed stop, from %s on", beadmeta.ReleasedAtMetadataKey, got.Metadata[beadmeta.ReleasedAtMetadataKey], err, before.Format(time.RFC3339))
+			}
+			if mark := got.Metadata[beadmeta.ReleaseOnStopMetadataKey]; mark != "" {
+				t.Errorf("the released claim still carries %s=%q", beadmeta.ReleaseOnStopMetadataKey, mark)
+			}
+			if got.Metadata[beadmeta.RoutedToMetadataKey] != "worker" {
+				t.Errorf("the released claim is routed to %q, want its pool", got.Metadata[beadmeta.RoutedToMetadataKey])
+			}
+			if row.Status != "closed" {
+				t.Errorf("the seat's row is %s %v after its stop gave its claim back, want closed", row.Status, row.Metadata)
+			}
+			if want := "released claim " + claim + " from session " + id; !strings.Contains(journal.String(), want) {
+				t.Errorf("the journal does not say %q:\n%s", want, journal.String())
+			}
+		})
+	}
+}
+
+// TestSignaledStopWithNothingLiveGivesBackHeldClaimsOnConfirmation
+// (SESSION-WORK-006; the finalize of a runtime that died by itself). Kills a
+// finalize that gives the held claims back on the pass's read that nothing
+// is live, before C8.8 confirms it: a runtime back under the name by the
+// confirmation's fresh read leaves the claim held on the seat, which stays
+// open; confirmed, the claim is given back and the seat closes.
+func TestSignaledStopWithNothingLiveGivesBackHeldClaimsOnConfirmation(t *testing.T) {
+	for _, back := range []bool{false, true} {
+		t.Run(map[bool]string{false: "confirmed", true: "back by the confirmation"}[back], func(t *testing.T) {
+			obs := &freshObserver{Fake: runtime.NewFake(), env: map[string]string{"GC_SESSION_ID": "gc-1", "GC_INSTANCE_TOKEN": "tok-3"}}
+			var claim string
+			var work beads.Store
+			s, row, _ := stopRun(t, ackedPoolRow(), undesired(drainOrphaned), func(p *effectPass, _ *fenceLeaf, store beads.Store, id string) {
+				work = store
+				claim = heldClaim(t, p, store, id)
+				withReleases(p, store, io.Discard)
+				p.Runtime = obs.tmux()
+				p.seam = func(_ context.Context, at txSeam, _ intent, _, _ int) error {
+					if back && at == seamBeforeCall { // the fence read nothing live; C8.8 finds it back
+						obs.l = runtime.Liveness{Running: true, Alive: true, ObjectID: "$1", ObjectCreated: "1"}
+					}
+					return nil
+				}
+			})
+			got := mustGetBead(t, work, claim)
+			if back {
+				if s.Outcome != settledRefused || row.Status == "closed" {
+					t.Fatalf("settlement %+v, row %s; want refused and the seat open", s, row.Status)
+				}
+				stillHeld(t, got, row.ID, "with a runtime back under the name")
+				return
+			}
+			if s.Outcome != settledLanded || got.Status != "open" || got.Assignee != "" || got.Metadata[beadmeta.ReleasedFromMetadataKey] != row.ID || row.Status != "closed" {
+				t.Fatalf("settlement %+v, claim %s on %q %v, row %s; want landed, the claim given back from the seat, the seat closed", s, got.Status, got.Assignee, got.Metadata, row.Status)
+			}
+		})
+	}
+}
+
+// TestSignaledStopOverAnotherRowsRuntimeGivesBackHeldClaims
+// (SESSION-WORK-006, DRAIN-036/038). Kills a finalize that leaves the held
+// claims on a seat whose name another row's runtime now holds: the seat's
+// own runtime is gone, which is what the claims waited for, so they are given
+// back and the seat closes, with nothing stopped.
+func TestSignaledStopOverAnotherRowsRuntimeGivesBackHeldClaims(t *testing.T) {
+	var claim string
+	var work beads.Store
+	s, row, leaf := stopRun(t, ackedPoolRow(), undesired(drainOrphaned), func(p *effectPass, l *fenceLeaf, store beads.Store, id string) {
+		work = store
+		claim = heldClaim(t, p, store, id)
+		withReleases(p, store, io.Discard)
+		for k, v := range map[string]string{"GC_SESSION_ID": "gc-9", "GC_INSTANCE_TOKEN": "tok-9"} {
+			if err := l.SetMeta("s-gc-1", k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	got := mustGetBead(t, work, claim)
+	if s.Outcome != settledLanded || stops(leaf) != 0 || got.Status != "open" || got.Metadata[beadmeta.ReleasedFromMetadataKey] != row.ID || row.Status != "closed" {
+		t.Fatalf("settlement %+v, %d stops, claim %s %v, row %s; want finalized without a stop, the claim given back from the seat, the seat closed", s, stops(leaf), got.Status, got.Metadata, row.Status)
+	}
+}
+
+// TestStalledStopOfAnAckedSeatRecordsTheMove (SESSION-WORK-006, v5.10x).
+// Kills the execution-stalled release run ahead of the held claims': a seat
+// drained as execution-stalled that acked gave the stalled claim up itself,
+// so the claim is given back as the ack's, with gc.released_from and
+// gc.released_at written on it, where the stalled release writes no move.
+// Both confirmed exits are held to it: the stop that lands, and the finalize
+// of a runtime found gone.
+func TestStalledStopOfAnAckedSeatRecordsTheMove(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		t.Run(map[bool]string{false: "stopped", true: "found gone"}[gone], func(t *testing.T) {
+			var claim string
+			var work beads.Store
+			s, row, leaf := stopRun(t, signaled(executionStalledDrainReason, append(ackAt("3"), "pool_managed", "true")...), undesired(executionStalledDrainReason), func(p *effectPass, _ *fenceLeaf, store beads.Store, id string) {
+				work = store
+				p.World.Env.Cfg.Daemon.WorkLadder = "off" // the backstops' stop, which gives its claim back too
+				claim = heldClaim(t, p, store, id)
+				markStalledClaim(t, store, id, claim)
+				withReleases(p, store, io.Discard)
+				if gone {
+					p.Runtime = (&freshObserver{Fake: runtime.NewFake(), env: map[string]string{"GC_SESSION_ID": "gc-1", "GC_INSTANCE_TOKEN": "tok-3"}}).tmux()
+				}
+			})
+			got := mustGetBead(t, work, claim)
+			if wantStops := map[bool]int{false: 1, true: 0}[gone]; s.Outcome != settledLanded || stops(leaf) != wantStops || row.Status != "closed" {
+				t.Fatalf("settlement %+v, %d stops, row %s; want landed after %d stops and the seat closed", s, stops(leaf), row.Status, wantStops)
+			}
+			if got.Status != "open" || got.Assignee != "" || got.Metadata[beadmeta.ReleasedFromMetadataKey] != row.ID || got.Metadata[beadmeta.ReleasedAtMetadataKey] == "" {
+				t.Fatalf("claim %s is %s on %q %v; want it given back with the move from seat %s written on it", claim, got.Status, got.Assignee, got.Metadata, row.ID)
+			}
+		})
+	}
+}
+
+// TestSignaledStopGivesBackOnlyWhatTheAckGaveUp (SESSION-WORK-006). Kills a
+// confirmed stop that gives back more than the seat's drain-ack gave up: a
+// claim no ack's pass marked (a request signaled unacked once its grace had
+// passed, a claim the seat took after its ack, or a mark that could not be
+// written), a claim the seat started after its ack, and a claim marked for
+// another seat's stop each stay in progress on the seat, which then sleeps
+// holding its work as before.
+func TestSignaledStopGivesBackOnlyWhatTheAckGaveUp(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		claim func(t *testing.T, p *effectPass, store beads.Store, id string) string
+	}{
+		{"never marked", func(t *testing.T, _ *effectPass, store beads.Store, id string) string {
+			return unheldClaim(t, store, id)
+		}},
+		{"started since the ack", func(t *testing.T, p *effectPass, store beads.Store, id string) string {
+			claim := heldClaim(t, p, store, id)
+			casSetMeta(t, store, id, session.WorkStartedKey, session.EncodeWorkStarted(session.WorkStarted{}.With(session.WorkStartedEntry{Bead: claim, Via: session.WorkStartedViaClaim})))
+			return claim
+		}},
+		{"marked for another seat's stop", func(t *testing.T, _ *effectPass, store beads.Store, id string) string {
+			claim := unheldClaim(t, store, id)
+			if err := store.SetMetadata(claim, beadmeta.ReleaseOnStopMetadataKey, "gc-9"); err != nil {
+				t.Fatal(err)
+			}
+			return claim
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var claim string
+			var work beads.Store
+			var journal bytes.Buffer
+			s, row, leaf := stopRun(t, ackedPoolRow(), undesired(drainOrphaned), func(p *effectPass, _ *fenceLeaf, store beads.Store, id string) {
+				work = store
+				claim = c.claim(t, p, store, id)
+				withReleases(p, store, &journal)
+			})
+			got := mustGetBead(t, work, claim)
+			if s.Outcome != settledLanded || stops(leaf) != 1 {
+				t.Fatalf("settlement %+v with %d stops, want landed after one", s, stops(leaf))
+			}
+			if got.Status != "in_progress" || got.Assignee != row.ID || got.Metadata[beadmeta.ReleasedFromMetadataKey] != "" {
+				t.Fatalf("claim %s is %s on %q %v, want it kept in progress on the seat; journal:\n%s", claim, got.Status, got.Assignee, got.Metadata, journal.String())
+			}
+			if row.Status == "closed" || row.Metadata["state"] != "asleep" {
+				t.Fatalf("row %s %v, want the seat asleep, holding its work", row.Status, row.Metadata)
+			}
+		})
+	}
+}
+
+// TestOnlyASignaledStopGivesBackHeldClaims (SESSION-WORK-006). Kills a
+// release at any stop of a seat that carries a held claim. A mark can
+// outlive its ack: a floor seat's canceled ack, a stale ack voided, an ack
+// whose row write never landed. That seat is alive and may take the claim up
+// again, so a stop that is not a drain's exit (an operator-dormant row's
+// here) takes nothing from it, even holding the release capability; and a
+// signaled stop without the capability gives nothing back either.
+func TestOnlyASignaledStopGivesBackHeldClaims(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		meta     []string
+		signaled bool // the stop is a signaled request's
+		release  bool // the pass holds the release capability
+	}{
+		{"an operator-dormant row's stop", []string{"sleep_intent", "user-hold", "pool_managed", "true"}, false, true},
+		{"a signaled stop with no release capability", ackedPoolRow(), true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p, it, store, leaf := admittedBeginOn(t, c.meta, undesired(drainOrphaned))
+			if it.Kind != intentStop || signaledStop(it) != c.signaled {
+				t.Fatalf("decided %+v, want a stop, a signaled request's: %t", it, c.signaled)
+			}
+			id := it.Key.ID
+			p.Writers[rowLeg] = fencedWriter{store: atomicClosing{store.(*beads.MemStore)}} // the premise close's store
+			claim := heldClaim(t, p, store, id)
+			if c.release {
+				withReleases(p, store, io.Discard)
+			}
+			s := runTx(context.Background(), p, it, effectSpecs[intentStop], nil)
+			row := mustGetBead(t, store, id)
+			if s.Outcome != settledLanded || stops(leaf) != 1 || row.Status == "closed" {
+				t.Fatalf("settlement %+v, %d stops, row %s; want stopped once and the seat open", s, stops(leaf), row.Status)
+			}
+			stillHeld(t, mustGetBead(t, store, claim), id, "after the stop")
+		})
 	}
 }
