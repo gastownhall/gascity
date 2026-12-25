@@ -160,6 +160,7 @@ go_test(
         "k8s_kind_smoke_report_test.go",
         "k8s_kind_smoke_workflow_test.go",
         "lint_readonly_contract_test.go",
+        "mac_regression_dispatch_trust_test.go",
         "mac_regression_required_test.go",
         "makefile_bazel_primary_test.go",
         "makefile_cgo_test.go",
