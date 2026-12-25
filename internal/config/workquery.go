@@ -1628,9 +1628,10 @@ func buildOnDeath(a *Agent, topo QueryTopology) string {
 		`jq -r --arg assignee `+shellquote.Quote(a.QualifiedName())+` '.[] | select((.assignee // "") == $assignee) | [.id, `+jqMeta(beadmeta.RunTargetMetadataKey)+`, `+jqMeta(beadmeta.RoutedToMetadataKey)+`] | @tsv'`)
 	// Routed work returns to its route with both assignee and status reset.
 	// Unrouted pool work gets the canonical pool run_target before release.
-	// Unrouted singleton work keeps its stable assignee so the respawned
-	// singleton can reclaim it through the assigned-ready tier; its own name
-	// is not a pool route.
+	// Unrouted work of an agent without a PoolName keeps its assignee, so the
+	// same identity can reclaim it through the assigned-ready tier; the agent's
+	// own name is not a pool route. The controller does not build that shape
+	// today.
 	return `exec 3>&1; { ` +
 		listRead +
 		ephemeralRead +

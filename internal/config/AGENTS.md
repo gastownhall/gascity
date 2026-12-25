@@ -85,11 +85,13 @@ through `primeBuiltinPromptFile`; do not stamp a core-pack asset path in config.
 
 ## Default lifecycle recovery
 
-`on_death` reopens assigned in-progress work. Existing `gc.run_target` and
-`gc.routed_to` values survive unchanged, and routed work is unassigned for
-reclaim. When both route fields are absent, only an expanded pool member
-(`Agent.PoolName != ""`) may backfill `gc.run_target` with its pool name and
-release ownership. A singleton keeps its assignee on reopened work so its
-stable identity can reclaim it through the assigned-ready query. Never
-invent a pool route from a singleton's qualified name. This applies to both
-durable and ephemeral work.
+The generated `on_death` reopens assigned in-progress work, durable and
+ephemeral. Existing `gc.run_target` and `gc.routed_to` values survive unchanged,
+and routed work is unassigned for reclaim. When both are absent,
+`Agent.PoolName` decides. If it is set, backfill `gc.run_target` with it and
+unassign the work. If it is empty, keep the assignee and add no route: the
+agent's own qualified name is not a pool route.
+
+The controller builds this command only for expanded pool instances, which
+always have a `PoolName`. That includes `max_active_sessions = 1` pools, where
+it equals the agent's own qualified name. The empty case is a guard.
