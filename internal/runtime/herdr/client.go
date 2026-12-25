@@ -50,15 +50,24 @@ type client struct {
 	// unixListening is serverConfirmedDead's kernel listener check, a test
 	// override; nil selects runtime.UnixPathListening.
 	unixListening func(path string) (bool, error)
-	// Scope collaborators keep user-manager availability, completed pane moves
-	// and diagnostics injectable at the provider's process boundary.
+	// Transient scopes (scope.go). newClient sets the two verdicts; a client
+	// without them scopes nothing.
+	serverScopes, paneScopes *userscope.Wrapper
+	noExpandUnknown          bool // systemd-run predates --expand-environment
+	hostMu                   sync.Mutex
+	hostErr                  error // the host's remembered lack of scopes
+	// scopeWrapper, one verdict for both, adoptScope, the completed move of a
+	// pane root, and scopeStderr are the process boundary tests replace.
 	scopeWrapper *userscope.Wrapper
 	adoptScope   func(context.Context, userscope.Scope, []int) error
 	scopeStderr  io.Writer
 }
 
 func newClient(session, cityRoot string) *client {
-	return &client{session: session, bin: "herdr", cityRoot: cityRoot, settleDelay: submitSettleDelay, rejectDelay: startupNotReadyRetryDelay, notReadyBudget: startupNotReadyBudget, dialUnix: dialUnix}
+	c := &client{session: session, bin: "herdr", cityRoot: cityRoot, settleDelay: submitSettleDelay, rejectDelay: startupNotReadyRetryDelay, notReadyBudget: startupNotReadyBudget, dialUnix: dialUnix}
+	c.serverScopes, c.paneScopes = c.newServerScopes(), c.newPaneScopes()
+	c.adoptScope = adoptPaneRoot
+	return c
 }
 
 type herdrError struct {
@@ -1458,7 +1467,8 @@ func (c *client) startServer() error {
 		return fmt.Errorf("herdr server: open devnull: %w", err)
 	}
 	defer func() { _ = devnull.Close() }()
-	cmd := exec.Command(c.bin, "--session", c.session, "server")
+	argv := c.serverArgv([]string{c.bin, "--session", c.session, "server"})
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdout, cmd.Stderr = devnull, devnull
 	// Launch the shared daemon in the city root, not the inherited cwd (which is
 	// often $HOME when gc is invoked from a login shell). Sessions whose --cwd is

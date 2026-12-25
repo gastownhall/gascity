@@ -24,9 +24,11 @@ agents collectively.
 
 ## Scope and activation
 
-- **Tmux provider only.** The subprocess and exec session providers spawn
-  children of the gc process directly, so those already inherit gc's own
-  cgroup; only tmux panes escape and need re-parenting.
+- **Tmux and herdr providers.** The subprocess and exec session providers
+  spawn children of the gc process directly, so those already inherit gc's
+  own cgroup. Tmux panes leave it and need re-parenting, and herdr panes
+  stay in their server's (see [herdr scopes](#herdr-scopes)). The details
+  below about wrapping, probing and detection describe tmux.
 - **Env var, not `city.toml`.** This is a host-level deployment knob, not
   per-city configuration: it is set by whatever supervises the gc process
   (a systemd unit, shell profile, or CI environment) and applies to every
@@ -76,6 +78,38 @@ lingering so the user manager (and the agents) survive logout:
 ```bash
 loginctl enable-linger <user>
 ```
+
+## herdr scopes
+
+A herdr server, and every pane it spawns, would otherwise stay in the cgroup
+of the gc process that started it. On Linux with a usable systemd user
+manager, gc gives them scopes of their own, using the same two variables:
+
+| What | Unit | Slice |
+|---|---|---|
+| A herdr server gc starts | `gc-herdr-server-<city>-<random>.scope` | `GC_INFRA_SLICE`, default `gascity-infra.slice`; `off` leaves it unscoped |
+| Each new session's pane shell | `gc-herdr-agent-<city>-<session>-<random>.scope` | `GC_AGENT_SLICE` when set, else the user manager's default |
+
+In `<city>` and `<session>`, every byte outside `[A-Za-z0-9_.]` becomes `_`.
+`GC_INFRA_SLICE=off` does not turn pane scopes off, and they have no switch
+of their own.
+
+The server is started through `systemd-run`. A session's shell is already
+running when gc learns of it, so gc moves it with `busctl --user`
+(`StartTransientUnit`) before anything is typed or launched in the pane; the
+agent and its children are then born inside the scope. Both moves follow the
+[cgroup rule for city infrastructure](#city-infrastructure-gc_infra_slice):
+the server's on the gc process's cgroup, a session's on its pane shell's. A
+pane shell in a login session's scope is not moved.
+
+gc sets no resource limits. Cap the scopes on the host, through the slices
+or with prefix drop-ins such as
+`~/.config/systemd/user/gc-herdr-agent-.scope.d/limits.conf`.
+
+Scoping never blocks a start. Without a user manager gc warns once and runs
+as before. A session that cannot be moved is reported and launches in the
+server's cgroup. A server that is already running is left where it is, so
+it gets a scope only the next time gc starts it.
 
 ## City infrastructure (GC_INFRA_SLICE)
 

@@ -560,42 +560,6 @@ func TestInfraArgvWithoutUserManagerLeavesSpawnUnwrapped(t *testing.T) {
 	}
 }
 
-func TestReadInfraCallerClassifiesCgroups(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cgroup")
-	for _, tc := range []struct {
-		content string
-		want    infraCaller
-	}{
-		{"0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope\n", infraCallerUserManager},
-		{"12:pids:/user.slice\n1:name=systemd:/user.slice/user-1000.slice/user@1000.service/init.scope\n", infraCallerUserManager},
-		{"0::/user.slice/user-1000.slice/session-2.scope\n", infraCallerLoginSession},
-		{"0::/user.slice/user-1000.slice/session-c1.scope\n", infraCallerLoginSession},
-		{"12:pids:/user.slice\n1:name=systemd:/user.slice/user-1000.slice/session-2.scope\n", infraCallerLoginSession},
-		// Another user's units, matched by whole component.
-		{"0::/user.slice/user-10000.slice/user@10000.service/x.scope\n", infraCallerElsewhere},
-		{"0::/user.slice/user-10000.slice/session-2.scope\n", infraCallerElsewhere},
-		// A session scope counts only directly under the user's slice.
-		{"0::/system.slice/session-2.scope\n", infraCallerElsewhere},
-		{"0::/user.slice/user-1000.slice\n", infraCallerElsewhere},
-		{"0::/user.slice/user-1000.slice/user-runtime-dir@1000.service\n", infraCallerElsewhere},
-		{"0::/system.slice/gascity-supervisor.service\n", infraCallerElsewhere},
-		{"0::/gascity.slice/gascity-prod.slice/gascity-supervisor.service\n", infraCallerElsewhere},
-		{"0::/\n", infraCallerElsewhere},
-		{"", infraCallerElsewhere},
-	} {
-		if err := os.WriteFile(path, []byte(tc.content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		got, err := readInfraCaller(path, 1000)
-		if err != nil || got != tc.want {
-			t.Errorf("readInfraCaller(%q) = %d, %v; want %d", tc.content, got, err, tc.want)
-		}
-	}
-	if got, err := readInfraCaller(filepath.Join(t.TempDir(), "missing"), 1000); err == nil || got != infraCallerElsewhere {
-		t.Errorf("readInfraCaller(missing file) = %d, %v; want %d and the read error", got, err, infraCallerElsewhere)
-	}
-}
-
 // TestInfraScopeSuitsCallerElsewhereNeedsANamedSlice: from a cgroup outside
 // the user's login sessions and user manager an unreadable cgroup file or an
 // unset GC_INFRA_SLICE keeps the spawn in place even when the user lingers,

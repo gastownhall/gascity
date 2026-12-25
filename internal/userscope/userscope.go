@@ -37,6 +37,10 @@ type Scope struct {
 	// Description, when set, is the scope's description (systemd-run
 	// --description), which the user manager's journal records repeat.
 	Description string
+	// NoExpand passes --expand-environment=no, so systemd-run hands the
+	// command's ${VAR} words on as written. Only a systemd-run that
+	// [KnowsNoExpand] accepts the flag.
+	NoExpand bool
 }
 
 // Argv returns argv prefixed with the systemd-run invocation that places it
@@ -47,10 +51,17 @@ func Argv(slice string, argv []string) []string {
 }
 
 // ScopeArgv is [Argv] for a scope that may also carry a unit name and a
-// description.
+// description. An empty slice leaves the user manager's default.
 func ScopeArgv(s Scope, argv []string) []string {
-	out := make([]string, 0, 9+len(argv))
-	out = append(out, "systemd-run", "--user", "--scope", "--slice="+s.Slice, "--collect", "--quiet")
+	out := make([]string, 0, 10+len(argv))
+	out = append(out, "systemd-run", "--user", "--scope")
+	if s.Slice != "" {
+		out = append(out, "--slice="+s.Slice)
+	}
+	out = append(out, "--collect", "--quiet")
+	if s.NoExpand {
+		out = append(out, "--expand-environment=no")
+	}
 	if s.Unit != "" {
 		out = append(out, "--unit="+s.Unit)
 	}
@@ -82,6 +93,15 @@ func Probe(slice string) error {
 	return nil
 }
 
+// KnowsNoExpand reports whether this host's systemd-run accepts
+// --expand-environment. systemd added the flag in 254; an older one refuses
+// to start anything when given it.
+func KnowsNoExpand() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "systemd-run", "--expand-environment=no", "--version").Run() == nil
+}
+
 // Wrapper decides once whether commands are wrapped in a transient user
 // scope. The availability probe runs at most once per Wrapper, on the first
 // call with a non-empty slice; on failure Unavailable is told once and all
@@ -99,12 +119,15 @@ type Wrapper struct {
 }
 
 // Active reports whether commands are wrapped for slice: it is non-empty
-// and transient user scopes are available on this host. The first
-// non-empty slice decides availability for the Wrapper's lifetime.
+// and transient user scopes are available on this host.
 func (w *Wrapper) Active(slice string) bool {
-	if slice == "" {
-		return false
-	}
+	return slice != "" && w.Available(slice)
+}
+
+// Available reports whether transient user scopes can be made under slice,
+// or, for an empty slice, under the user manager's default. The first call
+// decides availability for the Wrapper's lifetime.
+func (w *Wrapper) Available(slice string) bool {
 	w.once.Do(func() {
 		probe := w.Probe
 		if probe == nil {

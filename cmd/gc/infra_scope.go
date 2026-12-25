@@ -1,18 +1,12 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"crypto/rand"
 	"encoding/hex"
-	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"os/user"
-	"path/filepath"
-	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/userscope"
@@ -30,10 +24,10 @@ import (
 // slice.
 const (
 	// infraSliceEnv names the systemd user slice infrastructure scopes are
-	// created under, or turns scoping off; see infraSlice.
-	infraSliceEnv = "GC_INFRA_SLICE"
+	// created under, or turns scoping off; see userscope.InfraSlice.
+	infraSliceEnv = userscope.InfraSliceEnv
 	// defaultInfraSlice is the slice used when infraSliceEnv is unset.
-	defaultInfraSlice = "gascity-infra.slice"
+	defaultInfraSlice = userscope.DefaultInfraSlice
 	// infraSessionIdentityEnv is the session identity gc gives every agent
 	// session (one of execenv.SessionScopedEnvKeys); a gc process carrying
 	// it was started from inside that session.
@@ -85,121 +79,17 @@ func infraScopeProbe(slice string) error {
 	return userscope.Probe(slice)
 }
 
-// infraCaller is where a gc process's cgroup sits relative to the current
-// user's systemd units.
-type infraCaller int
-
-const (
-	// infraCallerElsewhere is any other cgroup: a system service or slice
-	// (a supervisor run as a system service, whose agents share its
-	// cgroup), a container's root cgroup, or a cgroup file that could not
-	// be read.
-	infraCallerElsewhere infraCaller = iota
-	// infraCallerLoginSession is a login session's scope,
-	// user-<uid>.slice/session-<id>.scope.
-	infraCallerLoginSession
-	// infraCallerUserManager is anywhere under user@<uid>.service.
-	infraCallerUserManager
-)
-
 // infraScopeSuitsCaller reports nil when moving a spawn out of this gc
-// process's cgroup into a user-manager scope cannot shorten the spawn's life
-// and does not undo where the operator placed it:
-//
-//   - Under user@<uid>.service (a GC_AGENT_SLICE pane scope, tmux's own pane
-//     scopes, a launcher's user scope): always. The caller already dies with
-//     the user manager. Decided from the uid alone, so a uid without a
-//     passwd entry (containers, sandboxes) qualifies.
-//   - In a login session's scope: when the user lingers. Without lingering a
-//     user-manager scope stops at logout, while the session scope can
-//     outlive it (KillUserProcesses=no).
-//   - Anywhere else: only when GC_INFRA_SLICE names a slice and the user
-//     lingers. Such a caller has no per-session cgroup to escape, and the
-//     move would trade the cgroup the operator chose, with its memory
-//     protection, for a user slice that has none unless the operator
-//     defines it.
+// process's cgroup into a user-manager scope suits it (userscope.Host.Suits).
 func infraScopeSuitsCaller() error {
-	caller, cgroupErr := readInfraCaller(infraProcCgroupPath, os.Getuid())
-	if caller == infraCallerUserManager {
-		return nil
-	}
-	if _, named := infraSlice(); caller == infraCallerElsewhere && !named {
-		if cgroupErr != nil {
-			return fmt.Errorf("reading %s: %w", infraProcCgroupPath, cgroupErr)
-		}
-		return fmt.Errorf("gc runs outside the user's login sessions and user manager, and %s names no slice", infraSliceEnv)
-	}
-	if lingers, lingerNote := infraUserLingers(); !lingers {
-		return fmt.Errorf("%s: a user scope would stop at logout", lingerNote)
-	}
-	return nil
+	_, named := infraSlice()
+	host := userscope.Host{LingerDir: infraLingerDir, Username: infraCurrentUsername}
+	return host.Suits(infraProcCgroupPath, infraSliceEnv, named)
 }
 
-// infraUserLingers reports whether logind's linger marker exists for the
-// current user, with a note describing the outcome. A username that cannot
-// be resolved counts as not lingering.
-func infraUserLingers() (bool, string) {
-	username, err := infraCurrentUsername()
-	if err != nil {
-		return false, fmt.Sprintf("current user does not linger (username unresolvable: %v)", err)
-	}
-	marker := filepath.Join(infraLingerDir, username)
-	if _, err := os.Stat(marker); err != nil {
-		return false, fmt.Sprintf("user %q does not linger (%s)", username, marker)
-	}
-	return true, ""
-}
-
-// readInfraCaller classifies the cgroup paths in the /proc/<pid>/cgroup file
-// at path for the user uid. Of several hierarchies (cgroup v1), the one
-// closest to the user manager decides.
-func readInfraCaller(path string, uid int) (infraCaller, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return infraCallerElsewhere, err
-	}
-	caller := infraCallerElsewhere
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	for sc.Scan() {
-		// hierarchy-ID:controller-list:cgroup-path
-		if parts := strings.SplitN(sc.Text(), ":", 3); len(parts) == 3 {
-			caller = max(caller, classifyInfraCallerCgroup(parts[2], uid))
-		}
-	}
-	return caller, sc.Err()
-}
-
-// classifyInfraCallerCgroup places one cgroup path relative to the user uid's
-// systemd units, matching whole path components: a session scope counts only
-// directly under that user's user-<uid>.slice.
-func classifyInfraCallerCgroup(cgroupPath string, uid int) infraCaller {
-	components := strings.Split(cgroupPath, "/")
-	if slices.Contains(components, "user@"+strconv.Itoa(uid)+".service") {
-		return infraCallerUserManager
-	}
-	i := slices.Index(components, "user-"+strconv.Itoa(uid)+".slice")
-	if i < 0 || i+1 >= len(components) {
-		return infraCallerElsewhere
-	}
-	if next := components[i+1]; strings.HasPrefix(next, "session-") && strings.HasSuffix(next, ".scope") {
-		return infraCallerLoginSession
-	}
-	return infraCallerElsewhere
-}
-
-// infraSlice resolves GC_INFRA_SLICE: the slice city infrastructure scopes
-// are created under, and whether the operator named it. Unset or empty is
-// defaultInfraSlice, not named. "off", "0" or "false" in any case (as for
-// the GC_INJECT_* switches) turns scoping off and returns "".
+// infraSlice is userscope.InfraSlice, the GC_INFRA_SLICE verdict.
 func infraSlice() (slice string, named bool) {
-	value := strings.TrimSpace(os.Getenv(infraSliceEnv))
-	switch strings.ToLower(value) {
-	case "":
-		return defaultInfraSlice, false
-	case "off", "0", "false":
-		return "", false
-	}
-	return value, true
+	return userscope.InfraSlice()
 }
 
 // infraUnitPrefix starts the name of every transient scope unit city

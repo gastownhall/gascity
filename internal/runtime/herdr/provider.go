@@ -183,6 +183,7 @@ func (p *Provider) start(ctx context.Context, name string, cfg runtime.Config) e
 	if err != nil {
 		return err
 	}
+	p.scopePane(ctx, name, paneID)
 	info, adopted, err := p.launchCommand(ctx, name, spec, info, cfg.Env)
 	if err != nil {
 		return fmt.Errorf("herdr: start %q: %w", name, err)
