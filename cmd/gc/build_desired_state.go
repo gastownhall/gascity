@@ -5151,14 +5151,15 @@ func namedTriggerRefIsSameStore(storeRef, cityName string) bool {
 // already reflects "no ready work" -- resolvePreservedConfiguredNamedSessionTemplate
 // only replays whatever is currently stamped -- so without this check a
 // parked target re-aims every subsequent seat indefinitely (gascity#4373).
-// A target in a *different* store (info.TriggerBeadStoreRef naming a store
-// other than `store`, per namedTriggerRefIsSameStore) is left untouched: this
-// function can only see `store`, and misjudging a bead it cannot reach is
-// worse than leaving a stale stamp for one more tick. The same-store city
-// spellings do reach the status check -- the reported #4373 shape stamps one
-// ("city"/"city:<name>"), so bailing on every non-empty ref would no-op on
-// exactly the case this exists for.
-func bindNamedSessionTriggerBead(store beads.Store, info session.Info, cityName string) (session.Info, error) {
+// A stamp naming a rig's store (per namedTriggerRefIsSameStore) is left
+// untouched. The same-store city spellings do reach the status check -- the
+// reported #4373 shape stamps one ("city"/"city:<name>"), so bailing on every
+// non-empty ref would no-op on exactly the case this exists for.
+//
+// store holds the session row and takes the write. trigger reads the target
+// from the store that owns it, which in a split city is not the session store,
+// so a miss there would pass for a bead that is gone; nil reads store.
+func bindNamedSessionTriggerBead(store beads.Store, trigger warmClaimTriggerResolver, info session.Info, cityName string) (session.Info, error) {
 	triggerID := strings.TrimSpace(info.TriggerBeadID)
 	if triggerID == "" || store == nil {
 		return info, nil
@@ -5166,7 +5167,11 @@ func bindNamedSessionTriggerBead(store beads.Store, info session.Info, cityName 
 	if !namedTriggerRefIsSameStore(info.TriggerBeadStoreRef, cityName) {
 		return info, nil
 	}
-	target, err := store.Get(triggerID)
+	get := trigger
+	if get == nil {
+		get = store.Get
+	}
+	target, err := get(triggerID)
 	stale := errors.Is(err, beads.ErrNotFound)
 	if err != nil && !stale {
 		// Lookup failed for a reason other than "gone" (e.g. a transient

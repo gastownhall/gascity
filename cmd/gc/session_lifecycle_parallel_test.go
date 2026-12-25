@@ -5587,6 +5587,7 @@ func TestRefreshConfiguredNamedStartCandidateAddsCurrentSkillFingerprint(t *test
 		cfg,
 		runtime.NewFake(),
 		store,
+		nil,
 		&clock.Fake{Time: time.Date(2026, 4, 26, 12, 0, 0, 0, time.UTC)},
 		ioDiscard{},
 	)

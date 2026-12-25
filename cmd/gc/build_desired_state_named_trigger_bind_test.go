@@ -59,7 +59,7 @@ func TestBindNamedSessionTriggerBead_ClearsStampWhenTargetBlocked(t *testing.T) 
 		t.Fatalf("Get: %v", err)
 	}
 
-	bound, err := bindNamedSessionTriggerBead(rec, info, "test-city")
+	bound, err := bindNamedSessionTriggerBead(rec, nil, info, "test-city")
 	if err != nil {
 		t.Fatalf("bind: %v", err)
 	}
@@ -108,7 +108,7 @@ func TestBindNamedSessionTriggerBead_ClearsStampWhenTargetDependencyBlocked(t *t
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	bound, err := bindNamedSessionTriggerBead(rec, info, "test-city")
+	bound, err := bindNamedSessionTriggerBead(rec, nil, info, "test-city")
 	if err != nil {
 		t.Fatalf("bind: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestBindNamedSessionTriggerBead_LeavesStampWhenTargetProjectionUnavailable(
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	bound, err := bindNamedSessionTriggerBead(rec, info, "test-city")
+	bound, err := bindNamedSessionTriggerBead(rec, nil, info, "test-city")
 	if err != nil {
 		t.Fatalf("bind: %v", err)
 	}
@@ -196,7 +196,7 @@ func TestBindNamedSessionTriggerBead_LeavesStampWhenTargetLookupFails(t *testing
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	bound, err := bindNamedSessionTriggerBead(failing, info, "test-city")
+	bound, err := bindNamedSessionTriggerBead(failing, nil, info, "test-city")
 	if err != nil {
 		t.Fatalf("bind: %v", err)
 	}
@@ -237,7 +237,7 @@ func TestBindNamedSessionTriggerBead_ClearsStampWhenTargetClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	bound, err := bindNamedSessionTriggerBead(rec, info, "test-city")
+	bound, err := bindNamedSessionTriggerBead(rec, nil, info, "test-city")
 	if err != nil {
 		t.Fatalf("bind: %v", err)
 	}
@@ -260,7 +260,7 @@ func TestBindNamedSessionTriggerBead_ClearsStampWhenTargetAbsent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	bound, err := bindNamedSessionTriggerBead(rec, info, "test-city")
+	bound, err := bindNamedSessionTriggerBead(rec, nil, info, "test-city")
 	if err != nil {
 		t.Fatalf("bind: %v", err)
 	}
@@ -288,7 +288,7 @@ func TestBindNamedSessionTriggerBead_LeavesStampWhenTargetOpen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	bound, err := bindNamedSessionTriggerBead(rec, info, "test-city")
+	bound, err := bindNamedSessionTriggerBead(rec, nil, info, "test-city")
 	if err != nil {
 		t.Fatalf("bind: %v", err)
 	}
@@ -335,7 +335,7 @@ func TestBindNamedSessionTriggerBead_LeavesCrossStoreTargetUntouched(t *testing.
 			if err != nil {
 				t.Fatalf("Get: %v", err)
 			}
-			bound, err := bindNamedSessionTriggerBead(rec, info, "test-city")
+			bound, err := bindNamedSessionTriggerBead(rec, nil, info, "test-city")
 			if err != nil {
 				t.Fatalf("bind: %v", err)
 			}
@@ -388,7 +388,7 @@ func TestBindNamedSessionTriggerBead_ClearsStampForSameStoreCityRef(t *testing.T
 			if info.TriggerBeadStoreRef != tc.storeRef {
 				t.Fatalf("fixture TriggerBeadStoreRef = %q, want %q", info.TriggerBeadStoreRef, tc.storeRef)
 			}
-			bound, err := bindNamedSessionTriggerBead(rec, info, "test-city")
+			bound, err := bindNamedSessionTriggerBead(rec, nil, info, "test-city")
 			if err != nil {
 				t.Fatalf("bind: %v", err)
 			}
@@ -435,7 +435,7 @@ func TestBindNamedSessionTriggerBead_LeavesSameStoreCityRefStampWhenTargetOpen(t
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	bound, err := bindNamedSessionTriggerBead(rec, info, "test-city")
+	bound, err := bindNamedSessionTriggerBead(rec, nil, info, "test-city")
 	if err != nil {
 		t.Fatalf("bind: %v", err)
 	}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/splittest"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
@@ -27,11 +28,27 @@ import (
 // its city.toml.
 type refusedWorkCity struct {
 	*CityRuntime
-	store beads.Store
+	store beads.Store // the work beads
+	rows  beads.Store // the session rows: store itself unless the city is split
 	fake  *runtime.Fake
 }
 
-func newRefusedWorkCity(t *testing.T, more string) refusedWorkCity {
+// forEachRefusedWorkCity runs fn over a city that keeps everything in one store
+// and over a split one, whose session rows live apart from its work beads.
+func forEachRefusedWorkCity(t *testing.T, more string, fn func(t *testing.T, c refusedWorkCity)) {
+	t.Helper()
+	t.Run("one store", func(t *testing.T) {
+		// The split-strict gate hides this city's work from its own session
+		// store, a split no boot produces; the split city below is the real one.
+		if splittest.GateEnabled() {
+			t.Skip("the split city covers what the gate simulates here")
+		}
+		fn(t, newRefusedWorkCity(t, false, more))
+	})
+	t.Run("split", func(t *testing.T) { fn(t, newRefusedWorkCity(t, true, more)) })
+}
+
+func newRefusedWorkCity(t *testing.T, split bool, more string) refusedWorkCity {
 	t.Helper()
 	t.Setenv(fsPressureThresholdEnv, "100") // host IO pressure must not skip a tick
 	cityPath := t.TempDir()
@@ -59,6 +76,12 @@ max_active_sessions = 1
 		t.Fatal(err)
 	}
 	cfg, configRev := loadCityRuntimeControllerConfig(t, cityPath)
+	var work beads.Store = beads.NewMemStore()
+	if split {
+		cfg.Storage = splitEnvStorageConfig()
+		stubInfraMigrationSource(t)
+		work = wrapStoreWithBeadPolicies(splittest.NewWorkStore(t, config.EffectiveHQPrefix(cfg)), cfg)
+	}
 	fake := runtime.NewFake()
 	cr := newTestCityRuntime(t, CityRuntimeParams{
 		CityPath: cityPath, CityName: "test-city", TomlPath: tomlPath, ConfigRev: configRev, Cfg: cfg, SP: fake,
@@ -66,11 +89,18 @@ max_active_sessions = 1
 		Dops:                    newDrainOps(fake), Rec: events.Discard, Stdout: io.Discard, Stderr: io.Discard,
 	})
 	cr.od = nil
-	c := refusedWorkCity{CityRuntime: cr, store: beads.NewMemStore(), fake: fake}
-	cs := newControllerState(context.Background(), cfg, fake, events.NewFake(), "test-city", cityPath)
-	cs.cityBeadStore = c.store
+	cs := newControllerStateWithRoutes(t.Context(), cr.storageRoutes, cfg, fake, events.NewFake(), "test-city", cityPath)
+	cs.cityBeadStore = work
+	// As the controller does at boot: the demand census finds a split city's
+	// work ledger and binding through this registration.
+	registerResidencyRoutes(cityPath, cr.storageRoutes, cr.cityBeadStore)
+	t.Cleanup(func() { unregisterResidencyRoutes(cityPath, cr.storageRoutes) })
 	cr.setControllerState(cs)
 	cr.sessionDrains = newDrainTracker()
+	c := refusedWorkCity{CityRuntime: cr, store: work, rows: cr.sessionsBeadStore().Store, fake: fake}
+	if split == (c.rows == c.store) {
+		t.Fatalf("split = %t, but the session rows are in the work store = %t", split, c.rows == c.store)
+	}
 	return c
 }
 
@@ -90,6 +120,15 @@ func (c refusedWorkCity) work(t *testing.T, title string, options map[string]str
 func (c refusedWorkCity) bead(t *testing.T, id string) beads.Bead {
 	t.Helper()
 	b, err := c.store.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func (c refusedWorkCity) row(t *testing.T, id string) beads.Bead {
+	t.Helper()
+	b, err := c.rows.Get(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,11 +157,21 @@ func (c refusedWorkCity) started() []string {
 // sessions returns the open session rows.
 func (c refusedWorkCity) sessions(t *testing.T) []beads.Bead {
 	t.Helper()
-	rows, err := c.store.List(beads.ListQuery{Label: sessionBeadLabel})
+	rows, err := c.rows.List(beads.ListQuery{Label: sessionBeadLabel})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return rows
+}
+
+// firstSeat returns the first open session row, and ends the test where there is none.
+func (c refusedWorkCity) firstSeat(t *testing.T) beads.Bead {
+	t.Helper()
+	rows := c.sessions(t)
+	if len(rows) == 0 {
+		t.Fatalf("no session row; started %q", c.started())
+	}
+	return rows[0]
 }
 
 func (c refusedWorkCity) requireStarted(t *testing.T, want ...string) {
@@ -167,86 +216,88 @@ const (
 // bead of a pool of one. Released as it is, it is marked again; corrected and
 // released, it launches as it says.
 func TestRefusedWorkIsParkedOnceAndTheNextBeadLaunches(t *testing.T) {
-	c := newRefusedWorkCity(t, "")
-	refused := c.work(t, "mistyped", map[string]string{"sandbox": "readonly"})
-	c.ticks(t, 3)
-	parked := c.bead(t, refused)
-	requireParked(t, parked, `sandbox = "readonly"`)
-	c.requireStarted(t)
-	if rows := c.sessions(t); len(rows) != 0 {
-		t.Errorf("sessions %+v, want none left for a bead that starts none", rows)
-	}
+	forEachRefusedWorkCity(t, "", func(t *testing.T, c refusedWorkCity) {
+		refused := c.work(t, "mistyped", map[string]string{"sandbox": "readonly"})
+		c.ticks(t, 3)
+		parked := c.bead(t, refused)
+		requireParked(t, parked, `sandbox = "readonly"`)
+		c.requireStarted(t)
+		if rows := c.sessions(t); len(rows) != 0 {
+			t.Errorf("sessions %+v, want none left for a bead that starts none", rows)
+		}
 
-	if err := c.store.Update(refused, beads.UpdateOpts{RemoveLabels: []string{beadmeta.HumanLabel}}); err != nil {
-		t.Fatal(err)
-	}
-	c.ticks(t, 3)
-	parked = c.bead(t, refused)
-	requireParked(t, parked, `sandbox = "readonly"`)
-	c.requireStarted(t)
-
-	valid := c.work(t, "valid", map[string]string{"sandbox": "read-only"})
-	c.ticks(t, 3)
-	c.requireStarted(t, readOnlyCodex)
-	if again := c.bead(t, refused); !reflect.DeepEqual(again, parked) {
-		t.Errorf("the refused bead was written again:\n%+v\nwas\n%+v", again, parked)
-	}
-
-	if err := c.store.Close(valid); err != nil {
-		t.Fatal(err)
-	}
-	for _, row := range c.sessions(t) {
-		_ = c.fake.Stop(row.Metadata["session_name"])
-		if err := c.store.Close(row.ID); err != nil {
+		if err := c.store.Update(refused, beads.UpdateOpts{RemoveLabels: []string{beadmeta.HumanLabel}}); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := c.store.Update(refused, beads.UpdateOpts{RemoveLabels: []string{beadmeta.HumanLabel}, Metadata: map[string]string{"opt_sandbox": "read-only"}}); err != nil {
-		t.Fatal(err)
-	}
-	c.ticks(t, 2)
-	c.requireStarted(t, readOnlyCodex, readOnlyCodex)
+		c.ticks(t, 3)
+		parked = c.bead(t, refused)
+		requireParked(t, parked, `sandbox = "readonly"`)
+		c.requireStarted(t)
+
+		valid := c.work(t, "valid", map[string]string{"sandbox": "read-only"})
+		c.ticks(t, 3)
+		c.requireStarted(t, readOnlyCodex)
+		if again := c.bead(t, refused); !reflect.DeepEqual(again, parked) {
+			t.Errorf("the refused bead was written again:\n%+v\nwas\n%+v", again, parked)
+		}
+
+		if err := c.store.Close(valid); err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range c.sessions(t) {
+			_ = c.fake.Stop(row.Metadata["session_name"])
+			if err := c.rows.Close(row.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := c.store.Update(refused, beads.UpdateOpts{RemoveLabels: []string{beadmeta.HumanLabel}, Metadata: map[string]string{"opt_sandbox": "read-only"}}); err != nil {
+			t.Fatal(err)
+		}
+		c.ticks(t, 2)
+		c.requireStarted(t, readOnlyCodex, readOnlyCodex)
+	})
 }
 
 // A warm seat claims whatever its queue serves and keeps its own flags. When it
 // has to start again, the bead it holds decides, and one no launch can honor goes
 // back: kept, it would wake the seat on every pass and hold the pool's only slot.
 func TestRefusedStartGivesBackTheClaimItIsAbout(t *testing.T) {
-	c := newRefusedWorkCity(t, "")
-	first := c.work(t, "first", nil)
-	c.ticks(t, 2)
-	c.requireStarted(t, unrestrictedCodex)
-	seat := c.sessions(t)[0]
+	forEachRefusedWorkCity(t, "", func(t *testing.T, c refusedWorkCity) {
+		first := c.work(t, "first", nil)
+		c.ticks(t, 2)
+		c.requireStarted(t, unrestrictedCodex)
+		seat := c.firstSeat(t)
 
-	claimed := c.work(t, "claimed warm", map[string]string{"sandbox": "readonly"})
-	inProgress := "in_progress"
-	if err := c.store.Update(claimed, beads.UpdateOpts{Status: &inProgress, Assignee: &seat.ID, Metadata: map[string]string{beadmeta.RoutedToMetadataKey: ""}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.store.Close(first); err != nil {
-		t.Fatal(err)
-	}
-	c.ticks(t, 1)
-	if b := c.bead(t, claimed); b.Assignee != seat.ID || beadmeta.HasHumanLabel(b.Labels) {
-		t.Fatalf("the claim of a running seat is %q with labels %q, want it left alone", b.Assignee, b.Labels)
-	}
+		claimed := c.work(t, "claimed warm", map[string]string{"sandbox": "readonly"})
+		inProgress := "in_progress"
+		if err := c.store.Update(claimed, beads.UpdateOpts{Status: &inProgress, Assignee: &seat.ID, Metadata: map[string]string{beadmeta.RoutedToMetadataKey: ""}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.store.Close(first); err != nil {
+			t.Fatal(err)
+		}
+		c.ticks(t, 1)
+		if b := c.bead(t, claimed); b.Assignee != seat.ID || beadmeta.HasHumanLabel(b.Labels) {
+			t.Fatalf("the claim of a running seat is %q with labels %q, want it left alone", b.Assignee, b.Labels)
+		}
 
-	if err := c.fake.Stop(seat.Metadata["session_name"]); err != nil {
-		t.Fatal(err)
-	}
-	c.ticks(t, 3)
-	requireParked(t, c.bead(t, claimed), `sandbox = "readonly"`)
-	c.requireStarted(t, unrestrictedCodex)
-	if n := startFailures(t, c.store, seat); n != 0 {
-		t.Errorf("startup failures of the seat = %d, want none: the bead was at fault", n)
-	}
-	if row := c.bead(t, seat.ID); row.Metadata["last_woke_at"] != "" {
-		t.Errorf("last_woke_at = %q, want no start in flight", row.Metadata["last_woke_at"])
-	}
+		if err := c.fake.Stop(seat.Metadata["session_name"]); err != nil {
+			t.Fatal(err)
+		}
+		c.ticks(t, 3)
+		requireParked(t, c.bead(t, claimed), `sandbox = "readonly"`)
+		c.requireStarted(t, unrestrictedCodex)
+		if n := startFailures(t, c.rows, seat); n != 0 {
+			t.Errorf("startup failures of the seat = %d, want none: the bead was at fault", n)
+		}
+		if row := c.row(t, seat.ID); row.Metadata["last_woke_at"] != "" {
+			t.Errorf("last_woke_at = %q, want no start in flight", row.Metadata["last_woke_at"])
+		}
 
-	c.work(t, "next", map[string]string{"sandbox": "read-only"})
-	c.ticks(t, 3)
-	c.requireStarted(t, unrestrictedCodex, readOnlyCodex)
+		c.work(t, "next", map[string]string{"sandbox": "read-only"})
+		c.ticks(t, 3)
+		c.requireStarted(t, unrestrictedCodex, readOnlyCodex)
+	})
 }
 
 // A start that dies at once does not come back with the bare template command
@@ -261,33 +312,34 @@ func TestStartThatDiedKeepsItsOptions(t *testing.T) {
 		{name: "session override", overrides: `{"sandbox":"read-only"}`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			c := newRefusedWorkCity(t, "")
-			codex := c.cfg.Providers["codex"]
-			codex.ResumeCommand = "codex resume {{.SessionKey}}"
-			c.cfg.Providers["codex"] = codex
-			work := c.work(t, "step", tt.options)
-			c.ticks(t, 2)
-			seat := c.sessions(t)[0]
-			name := seat.Metadata["session_name"]
-			before := len(c.started())
+			forEachRefusedWorkCity(t, "", func(t *testing.T, c refusedWorkCity) {
+				codex := c.cfg.Providers["codex"]
+				codex.ResumeCommand = "codex resume {{.SessionKey}}"
+				c.cfg.Providers["codex"] = codex
+				work := c.work(t, "step", tt.options)
+				c.ticks(t, 2)
+				seat := c.firstSeat(t)
+				name := seat.Metadata["session_name"]
+				before := len(c.started())
 
-			// The seat claims its bead, has a conversation, and goes down.
-			inProgress := "in_progress"
-			if err := c.store.Update(work, beads.UpdateOpts{Status: &inProgress, Assignee: &seat.ID}); err != nil {
-				t.Fatal(err)
-			}
-			if err := c.store.SetMetadataBatch(seat.ID, map[string]string{"session_key": "key-1", "template_overrides": tt.overrides}); err != nil {
-				t.Fatal(err)
-			}
-			if err := c.fake.Stop(name); err != nil {
-				t.Fatal(err)
-			}
-			c.fake.StartErrors[name] = runtime.ErrSessionDiedDuringStartup
-			c.ticks(t, 2)
-			got := c.started()[before:]
-			if len(got) == 0 || slices.ContainsFunc(got, func(command string) bool { return command != readOnlyCodex }) {
-				t.Errorf("started %q, want nothing but %q", got, readOnlyCodex)
-			}
+				// The seat claims its bead, has a conversation, and goes down.
+				inProgress := "in_progress"
+				if err := c.store.Update(work, beads.UpdateOpts{Status: &inProgress, Assignee: &seat.ID}); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.rows.SetMetadataBatch(seat.ID, map[string]string{"session_key": "key-1", "template_overrides": tt.overrides}); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.fake.Stop(name); err != nil {
+					t.Fatal(err)
+				}
+				c.fake.StartErrors[name] = runtime.ErrSessionDiedDuringStartup
+				c.ticks(t, 2)
+				got := c.started()[before:]
+				if len(got) == 0 || slices.ContainsFunc(got, func(command string) bool { return command != readOnlyCodex }) {
+					t.Errorf("started %q, want nothing but %q", got, readOnlyCodex)
+				}
+			})
 		})
 	}
 }
@@ -296,38 +348,39 @@ func TestStartThatDiedKeepsItsOptions(t *testing.T) {
 // attach, a nudge, an API wake) passes the permission options its last launch took
 // from them, until the next launch takes others.
 func TestOtherStartsKeepThePermissionsOfTheLastLaunch(t *testing.T) {
-	c := newRefusedWorkCity(t, "")
-	work := c.work(t, "sandboxed", map[string]string{"sandbox": "read-only", "model": "o3"})
-	c.ticks(t, 2)
-	c.requireStarted(t, "codex --ask-for-approval never --model o3 --sandbox read-only")
-	seat := c.sessions(t)[0]
-	requireHandleStarts := func(want string) {
-		t.Helper()
-		row := c.bead(t, seat.ID)
-		got, err := resolvedWorkerRuntimeWithConfigAndMetadata(c.cityPath, c.cfg, sessionInfoFromBead(row), "", row.Metadata)
-		if err != nil {
+	forEachRefusedWorkCity(t, "", func(t *testing.T, c refusedWorkCity) {
+		work := c.work(t, "sandboxed", map[string]string{"sandbox": "read-only", "model": "o3"})
+		c.ticks(t, 2)
+		c.requireStarted(t, "codex --ask-for-approval never --model o3 --sandbox read-only")
+		seat := c.firstSeat(t)
+		requireHandleStarts := func(want string) {
+			t.Helper()
+			row := c.row(t, seat.ID)
+			got, err := resolvedWorkerRuntimeWithConfigAndMetadata(c.cityPath, c.cfg, sessionInfoFromBead(row), "", row.Metadata)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.StartRefusal != nil || got.Command != want {
+				t.Errorf("a start without the controller runs %q (refusal %v), want %q", got.Command, got.StartRefusal, want)
+			}
+		}
+		requireHandleStarts(readOnlyCodex)
+
+		inProgress := "in_progress"
+		plain := c.work(t, "plain", nil)
+		if err := c.store.Update(plain, beads.UpdateOpts{Status: &inProgress, Assignee: &seat.ID}); err != nil {
 			t.Fatal(err)
 		}
-		if got.StartRefusal != nil || got.Command != want {
-			t.Errorf("a start without the controller runs %q (refusal %v), want %q", got.Command, got.StartRefusal, want)
+		if err := c.store.Close(work); err != nil {
+			t.Fatal(err)
 		}
-	}
-	requireHandleStarts(readOnlyCodex)
-
-	inProgress := "in_progress"
-	plain := c.work(t, "plain", nil)
-	if err := c.store.Update(plain, beads.UpdateOpts{Status: &inProgress, Assignee: &seat.ID}); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.store.Close(work); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.fake.Stop(seat.Metadata["session_name"]); err != nil {
-		t.Fatal(err)
-	}
-	c.ticks(t, 2)
-	c.requireStarted(t, "codex --ask-for-approval never --model o3 --sandbox read-only", unrestrictedCodex)
-	requireHandleStarts(unrestrictedCodex)
+		if err := c.fake.Stop(seat.Metadata["session_name"]); err != nil {
+			t.Fatal(err)
+		}
+		c.ticks(t, 2)
+		c.requireStarted(t, "codex --ask-for-approval never --model o3 --sandbox read-only", unrestrictedCodex)
+		requireHandleStarts(unrestrictedCodex)
+	})
 }
 
 func TestParkRefusedWork(t *testing.T) {
@@ -386,64 +439,66 @@ func TestParkRefusedWork(t *testing.T) {
 // its trigger stamp. The parked bead must not refuse the starts it makes for
 // other work.
 func TestNamedSessionStartsForOtherWorkThanItsParkedTrigger(t *testing.T) {
-	c := newRefusedWorkCity(t, `
+	forEachRefusedWorkCity(t, `
 [[named_session]]
 template = "worker"
 mode = "always"
-`)
-	refused := c.work(t, "mistyped", map[string]string{"sandbox": "readonly"})
-	named, err := c.store.Create(beads.Bead{
-		Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"},
-		Metadata: map[string]string{
-			"session_name": "worker", "template": "worker", "agent_name": "worker", "session_origin": "named",
-			sessionpkg.NamedSessionMetadataKey: "true", sessionpkg.NamedSessionIdentityMetadata: "worker", sessionpkg.NamedSessionModeMetadata: "always",
-			"state": "start-pending", "pending_create_claim": "true", "generation": "1", beadmeta.TriggerBeadIDMetadataKey: refused,
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.ticks(t, 1)
-	requireParked(t, c.bead(t, refused), `sandbox = "readonly"`)
-	c.requireStarted(t)
-	if row := c.bead(t, named.ID); row.Status == "closed" || row.Metadata[beadmeta.TriggerBeadIDMetadataKey] != refused || startFailures(t, c.store, row) != 0 {
-		t.Errorf("the named session is %+v, want it kept with its stamp and no failure counted", row)
-	}
+`, func(t *testing.T, c refusedWorkCity) {
+		refused := c.work(t, "mistyped", map[string]string{"sandbox": "readonly"})
+		named, err := c.rows.Create(beads.Bead{
+			Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"},
+			Metadata: map[string]string{
+				"session_name": "worker", "template": "worker", "agent_name": "worker", "session_origin": "named",
+				sessionpkg.NamedSessionMetadataKey: "true", sessionpkg.NamedSessionIdentityMetadata: "worker", sessionpkg.NamedSessionModeMetadata: "always",
+				"state": "start-pending", "pending_create_claim": "true", "generation": "1", beadmeta.TriggerBeadIDMetadataKey: refused,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.ticks(t, 1)
+		requireParked(t, c.bead(t, refused), `sandbox = "readonly"`)
+		c.requireStarted(t)
+		if row := c.row(t, named.ID); row.Status == "closed" || row.Metadata[beadmeta.TriggerBeadIDMetadataKey] != refused || startFailures(t, c.rows, row) != 0 {
+			t.Errorf("the named session is %+v, want it kept with its stamp and no failure counted", row)
+		}
 
-	c.ticks(t, 2)
-	c.requireStarted(t, unrestrictedCodex)
+		c.ticks(t, 2)
+		c.requireStarted(t, unrestrictedCodex)
+	})
 }
 
 // Without a bead to park, a session whose own stored options refuse its start is
 // tried again at the pace of repeated startup failures, not on every pass.
 func TestRefusedTemplateOverridesBackOff(t *testing.T) {
-	c := newRefusedWorkCity(t, "")
-	work := c.work(t, "valid", nil)
-	if _, err := c.store.Create(beads.Bead{
-		Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"},
-		Metadata: map[string]string{
-			"session_name": "worker-1", "template": "worker", "agent_name": "worker", "pool_slot": "1",
-			"session_origin": "ephemeral", poolManagedMetadataKey: boolMetadata(true), "state": "start-pending",
-			"pending_create_claim": "true", "generation": "1", beadmeta.TriggerBeadIDMetadataKey: work,
-			"template_overrides": `{"sandbox":"readonly"}`,
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	c.ticks(t, 3)
-	before := c.sessions(t)
-	c.ticks(t, 4)
-	after := c.sessions(t)
-	c.requireStarted(t)
-	if len(before) != 1 || len(after) != 1 || before[0].Metadata["generation"] == "1" || before[0].Metadata["generation"] != after[0].Metadata["generation"] {
-		t.Errorf("rows %+v then %+v, want the one seat tried and then held back", before, after)
-	}
-	if len(after) == 1 && (startFailures(t, c.store, after[0]) == 0 || after[0].Metadata["last_woke_at"] != "") {
-		t.Errorf("startup failures = %d, last_woke_at %q, want the refusal counted and no start in flight", startFailures(t, c.store, after[0]), after[0].Metadata["last_woke_at"])
-	}
-	if b := c.bead(t, work); beadmeta.HasHumanLabel(b.Labels) {
-		t.Errorf("the work bead has labels %q for options it does not carry", b.Labels)
-	}
+	forEachRefusedWorkCity(t, "", func(t *testing.T, c refusedWorkCity) {
+		work := c.work(t, "valid", nil)
+		if _, err := c.rows.Create(beads.Bead{
+			Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"},
+			Metadata: map[string]string{
+				"session_name": "worker-1", "template": "worker", "agent_name": "worker", "pool_slot": "1",
+				"session_origin": "ephemeral", poolManagedMetadataKey: boolMetadata(true), "state": "start-pending",
+				"pending_create_claim": "true", "generation": "1", beadmeta.TriggerBeadIDMetadataKey: work,
+				"template_overrides": `{"sandbox":"readonly"}`,
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		c.ticks(t, 3)
+		before := c.sessions(t)
+		c.ticks(t, 4)
+		after := c.sessions(t)
+		c.requireStarted(t)
+		if len(before) != 1 || len(after) != 1 || before[0].Metadata["generation"] == "1" || before[0].Metadata["generation"] != after[0].Metadata["generation"] {
+			t.Errorf("rows %+v then %+v, want the one seat tried and then held back", before, after)
+		}
+		if len(after) == 1 && (startFailures(t, c.rows, after[0]) == 0 || after[0].Metadata["last_woke_at"] != "") {
+			t.Errorf("startup failures = %d, last_woke_at %q, want the refusal counted and no start in flight", startFailures(t, c.rows, after[0]), after[0].Metadata["last_woke_at"])
+		}
+		if b := c.bead(t, work); beadmeta.HasHumanLabel(b.Labels) {
+			t.Errorf("the work bead has labels %q for options it does not carry", b.Labels)
+		}
+	})
 }
 
 // A launch is for all the work its session has claimed, whichever store that lives
@@ -601,7 +656,8 @@ type darkRigCity struct {
 func newDarkRigCity(t *testing.T, rig, recorded string) darkRigCity {
 	t.Helper()
 	template := strings.TrimPrefix(rig+"/worker", "/")
-	c := darkRigCity{refusedWorkCity: refusedWorkCity{store: beads.NewMemStore(), fake: runtime.NewFake()}, alpha: &beads.MemStore{IDPrefix: "ra"}}
+	store := beads.NewMemStore()
+	c := darkRigCity{refusedWorkCity: refusedWorkCity{store: store, rows: store, fake: runtime.NewFake()}, alpha: &beads.MemStore{IDPrefix: "ra"}}
 	seat, err := c.store.Create(poolRow("", template, 1, "start-pending", "agent_name", template, "pending_create_claim", "true", sessionpkg.WorkPermissionsMetadataKey, recorded))
 	if err != nil {
 		t.Fatal(err)

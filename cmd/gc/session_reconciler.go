@@ -2458,7 +2458,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					preservedInfos[k] = infoByID[orderedIDs[k]]
 				}
 				var preservedInfo sessionpkg.Info
-				preservedTP, preservedInfo, preserveErr = resolvePreservedConfiguredNamedSessionTemplate(cityPath, cityName, cfg, sp, store, preservedInfos, info, clk, stderr)
+				preservedTP, preservedInfo, preserveErr = resolvePreservedConfiguredNamedSessionTemplate(cityPath, cityName, cfg, sp, store, dispatchSources.trigger, preservedInfos, info, clk, stderr)
 				// The resolver may have durably cleared a stale trigger stamp
 				// (bindNamedSessionTriggerBead, gascity#4373). Advance the snapshot
 				// with the post-write Info (Step 6d, group 1) so the rest of this
@@ -5443,6 +5443,7 @@ func resolvePreservedConfiguredNamedSessionTemplate(
 	cfg *config.City,
 	sp runtime.Provider,
 	store beads.Store,
+	trigger warmClaimTriggerResolver,
 	openInfos []sessionpkg.Info,
 	info sessionpkg.Info,
 	clk clock.Clock,
@@ -5461,7 +5462,7 @@ func resolvePreservedConfiguredNamedSessionTemplate(
 	}
 	bp := newAgentBuildParams(cityName, cityPath, cfg, sp, clk.Now().UTC(), store, stderr)
 	bp.sessionBeads = newSessionBeadSnapshotFromInfos(openInfos)
-	if bound, bindErr := bindNamedSessionTriggerBead(store, info, cityName); bindErr != nil {
+	if bound, bindErr := bindNamedSessionTriggerBead(store, trigger, info, cityName); bindErr != nil {
 		if stderr != nil {
 			fmt.Fprintf(stderr, "session reconciler: named session %s trigger bead %s: %v (continuing with existing stamp)\n", identity, info.TriggerBeadID, bindErr) //nolint:errcheck
 		}
