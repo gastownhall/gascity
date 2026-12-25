@@ -1072,7 +1072,7 @@ func TestIsNoServerErrorRecognizesSentinel(t *testing.T) {
 // fallback.
 func TestProcessAliveWrappedPane(t *testing.T) {
 	snapshot := newProcessSnapshot([]processRuntimeState{
-		{PID: "100", PPID: "1", Command: "systemd-run", Args: "systemd-run --user --scope --slice=gascity-agents.slice --collect --quiet -- sh -c claude"},
+		{PID: "100", PPID: "1", Command: "systemd-run", Args: "systemd-run --user --scope --slice=gascity-agents.slice --collect --quiet --expand-environment=no -- sh -c claude"},
 		{PID: "101", PPID: "100", Command: "claude", Args: "claude"},
 	})
 	pane := paneRuntimeState{Command: "systemd-run", PID: "100"}

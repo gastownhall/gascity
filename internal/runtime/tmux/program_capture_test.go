@@ -429,13 +429,47 @@ func TestRelayWrapInsideEnvUnsetInsideSlice(t *testing.T) {
 	}
 	relayed := shellquote.Join([]string{testCompanion, "relay", "--", "/bin/sh", "-c", "claude"})
 	want := shellquote.Join([]string{
-		"systemd-run", "--user", "--scope", "--slice=gascity-agents.slice", "--collect", "--quiet", "--",
+		"systemd-run", "--user", "--scope", "--slice=gascity-agents.slice", "--collect", "--quiet", "--expand-environment=no", "--",
 		"sh", "-c", "exec env -u LC_ALL " + relayed,
 	})
 	create := rec.calls[0]
 	sep := slices.Index(create, ";")
 	if sep < 1 || create[sep-1] != want {
 		t.Fatalf("pane command\n got %q\nwant %q", create, want)
+	}
+}
+
+func TestRelayScopePreservesLongPromptShellSyntax(t *testing.T) {
+	t.Setenv(AgentSliceEnv, "gascity-agents.slice")
+	work := t.TempDir()
+	command, promptFile, err := buildLaunchCommand("literal-prompt", runtime.Config{
+		Command: "custom-agent", WorkDir: work,
+		PromptSuffix: strings.Repeat("literal prompt ", maxInlinePromptLen),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if promptFile == "" || !strings.Contains(command, "${") {
+		t.Fatalf("long-prompt fixture did not produce deferred shell expansion: %q", command)
+	}
+	tm, rec, _, _ := captureTestTmux(t)
+	tm.agentSlice.probe = func(string) error { return nil }
+	rec.outs = []string{"%2"}
+	if err := tm.newSessionWithCommandAndEnv("gc-literal-prompt", work, command, nil, runtime.ProgramStatusArm{Capture: true, Relay: true}); err != nil {
+		t.Fatal(err)
+	}
+	create := rec.calls[0]
+	sep := slices.Index(create, ";")
+	if sep < 1 {
+		t.Fatalf("no captured launch command: %q", create)
+	}
+	relayed := shellquote.Join([]string{testCompanion, "relay", "--", "/bin/sh", "-c", command})
+	want := shellquote.Join([]string{
+		"systemd-run", "--user", "--scope", "--slice=gascity-agents.slice", "--collect", "--quiet", "--expand-environment=no", "--",
+		"sh", "-c", "exec " + relayed,
+	})
+	if got := create[sep-1]; got != want {
+		t.Errorf("long-prompt relay launch\n got %q\nwant %q", got, want)
 	}
 }
 
