@@ -818,6 +818,7 @@ bounded_go_scenario() {
         cd "$work" || exit 1
         # The caller redirects push output. Record attempts independently,
         # even if a no-op push would leave the remote SHA unchanged.
+        # shellcheck disable=SC2329
         git() {
             [[ "${1:-}" != push ]] || printf '%s\n' attempted >> "$push_log"
             command git "$@"
@@ -1543,6 +1544,91 @@ test_git_sibling_subtest_union_refused() {
         pkg/f_test.go "$base" "$ours" "$theirs"
 }
 
+# Braces in literals and comments are text, not structure. A side that leaves a
+# block open is still unbalanced when such a brace makes the two counts agree,
+# and a side that opens a comment would swallow the other side's lines.
+test_git_brace_in_literal_or_comment_union_refused() {
+    local head tail base adds one name direction ours theirs d before rc label
+    head=$'package widget\n\nimport "testing"\n\nfunc TestF(t *testing.T) {\n\tt.Run("A", func(t *testing.T) {\n\t\tout := render()\n'
+    tail=$'\t})\n}\n'
+    adds=$'\t\tmustA(t, out)\n'
+    for name in string rune line-comment block-comment raw-multiline comment-opened; do
+        base="$head$tail"
+        case "$name" in
+        string)
+            one=$'\t\tmustStartWith(t, out, "{")\n\t})\n\tt.Run("B", func(t *testing.T) {\n\t\tmustEndWith(t, out, "}")\n' ;;
+        rune)
+            one=$'\t\tmustStartWith(t, out, \'{\')\n\t})\n\tt.Run("B", func(t *testing.T) {\n\t\tmustEndWith(t, out, \'}\')\n' ;;
+        line-comment)
+            one=$'\t\tmainA() // opens {\n\t})\n\tt.Run("B", func(t *testing.T) {\n\t\tmainB() // closes }\n' ;;
+        block-comment)
+            one=$'\t\tmainA() /* {\n\t\t{ */\n\t})\n\tt.Run("B", func(t *testing.T) {\n\t\tmainB() /* }\n\t\t} */\n' ;;
+        raw-multiline)
+            one=$'\t\tmustStartWith(t, out, `\n{\n`)\n\t})\n\tt.Run("B", func(t *testing.T) {\n\t\tmustEndWith(t, out, `\n}\n`)\n' ;;
+        comment-opened)
+            # The context line "// old */" would close the comment main opens,
+            # so a union parses with the branch line commented out.
+            base="$head"$'\t\t// old */\n'"$tail"
+            one=$'\t\tmainA()\n\t\t/*\n' ;;
+        esac
+        for direction in main-first branch-first; do
+            if [[ "$direction" == main-first ]]; then
+                ours="${base/render()$'\n'/render()$'\n'$adds}"
+                theirs="${base/render()$'\n'/render()$'\n'$one}"
+            else
+                ours="${base/render()$'\n'/render()$'\n'$one}"
+                theirs="${base/render()$'\n'/render()$'\n'$adds}"
+            fi
+            label="git/brace-in-$name-$direction-refused"
+            d="$(make_conflict_repo f_test.go "$base" "$ours" "$theirs" diff3)"
+            before="$(cat "$d/f_test.go")"
+            if ! in_conflict "$d"; then
+                record_fail "$label" "fixture did not produce a real conflict"
+            else
+                resolve_conflict_markers_in_file "$d/f_test.go" 1 >/dev/null 2>&1; rc=$?
+                if [[ $rc -eq 1 && "$(cat "$d/f_test.go")" == "$before" ]] && in_conflict "$d"; then
+                    record_pass "$label (rc=1, conflict and index untouched)"
+                else
+                    record_fail "$label" "expected refusal without changing the conflict; rc=$rc content=$(tr '\n' '|' < "$d/f_test.go")"
+                fi
+            fi
+            git -C "$d" rebase --abort >/dev/null 2>&1 || true
+            rm -rf "$d"
+            bounded_go_scenario "bounded/brace-in-$name-$direction-refused" refused \
+                pkg/f_test.go "$base" "$ours" "$theirs"
+        done
+    done
+
+    # A hunk can start inside a raw literal opened above it. Read from there,
+    # the side below closes blocks it did not open.
+    base=$'package widget\n\nfunc f() {\n\tif true {\n\t\twant := `\nrow\n`\n\t}\n}\n'
+    ours="${base/$'row\n'/$'row\n{\n`\n\t}\n\tif false {\n\t\tother := `\n}\n'}"
+    theirs="${base/$'row\n'/$'row\nextra\n'}"
+    label="git/brace-in-raw-context-refused"
+    d="$(make_conflict_repo f.go "$base" "$ours" "$theirs" diff3)"
+    before="$(cat "$d/f.go")"
+    if ! in_conflict "$d"; then
+        record_fail "$label" "fixture did not produce a real conflict"
+    else
+        resolve_conflict_markers_in_file "$d/f.go" 1 >/dev/null 2>&1; rc=$?
+        if [[ $rc -eq 1 && "$(cat "$d/f.go")" == "$before" ]] && in_conflict "$d"; then
+            record_pass "$label (rc=1, conflict and index untouched)"
+        else
+            record_fail "$label" "expected refusal without changing the conflict; rc=$rc content=$(tr '\n' '|' < "$d/f.go")"
+        fi
+    fi
+    git -C "$d" rebase --abort >/dev/null 2>&1 || true
+    rm -rf "$d"
+
+    # Control: balanced same-block additions still resolve when their literals
+    # hold braces, quotes and comment openers.
+    base="$head$tail"
+    ours="${base/render()$'\n'/render()$'\n'$'\t\tmainA(t, out, "{}", \'"\', "/*", "a\\"b{}") // {}\n'}"
+    theirs="${base/render()$'\n'/render()$'\n'$'\t\totherA(t, out, `//{}`) /* {} */\n'}"
+    bounded_go_scenario "bounded/balanced-literal-brace-additions-resolve" resolved \
+        pkg/f_test.go "$base" "$ours" "$theirs"
+}
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -1587,6 +1673,7 @@ run_all() {
     test_git_diff3_delete_edit_refused
     test_resolve_diff3_identical_sides_still_resolve
     test_git_sibling_subtest_union_refused
+    test_git_brace_in_literal_or_comment_union_refused
 
     echo
     echo "pass=$pass fail=$fail"
