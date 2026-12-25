@@ -157,24 +157,25 @@ llvm_dist(
     # bin/lld (ld.lld, ld64.lld, wasm-ld) NEEDs libxml2.so.2, for COFF
     # manifest merging no build here does, yet the loader resolves it at
     # every start. Ubuntu 26.04 ships only libxml2.so.16, so every link failed
-    # there. lib/, lld's RUNPATH ($ORIGIN/../lib), gets noble's libxml2.so.2
-    # and the ICU 74 it NEEDs (the sysroot's pin), and lld's DT_RUNPATH
+    # there. lib/, lld's RUNPATH ($ORIGIN/../lib), gets jammy's libxml2.so.2
+    # and the ICU 70 it NEEDs, compatible with glibc 2.34, and lld's DT_RUNPATH
     # becomes DT_RPATH so the loader finds that ICU there too. The bundled
     # libraries are not action inputs: remote workers use their own
     # (tools/rbe/worker-env.txt has both). lld differs from the release by
     # that one tag byte, the same on every host, so link action keys stay
     # host-independent.
     # //third_party/cc_toolchain:llvm_dist_runtime_libs_test checks that
-    # every library the binaries load is a stable host soname or bundled.
+    # every library the binaries load is a stable host soname or bundled,
+    # and that the bundled libraries support the glibc 2.34 baseline.
     rpath_members = ["bin/lld"],
     runtime_deb_urls = NOBLE_DEB_URLS,
     runtime_debs = {
-        "pool/main/i/icu/libicu74_74.2-1ubuntu3.1_amd64.deb": "c9a70989678660eed9a1e904c74fa043da8bec8e2036856fc16e31ced79b04f8",
-        "pool/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3ubuntu3.9_amd64.deb": "6e578bc383096718c9eea8a76a3edfacfea06e525e1aa7a187ee41906436d94e",
+        "pool/main/i/icu/libicu70_70.1-2_amd64.deb": "58a154f6307289813da2276f900498ef536ae7c0522d2cf31a3c3c5cf62dfd9a",
+        "pool/main/libx/libxml2/libxml2_2.9.13+dfsg-1ubuntu0.13_amd64.deb": "825df4a2c852b4cec058ed3e95648f5c7b41f923af85e15d464ec80c14302edc",
     },
     runtime_libs = [
-        "libicudata.so.74",
-        "libicuuc.so.74",
+        "libicudata.so.70",
+        "libicuuc.so.70",
         "libxml2.so.2",
     ],
     # LLVM-22.1.8-Linux-X64.tar.xz (sha256 df0e1ecf...0006384), sliced to the

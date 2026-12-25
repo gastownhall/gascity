@@ -45,6 +45,34 @@ checked=0
 for f in "$@"; do
 	[ "$(head -c4 "$f" | od -An -c | tr -d ' ')" = '177ELF' ] || continue
 	checked=$((checked + 1))
+	case $f in
+	"$root"/lib/*.so*)
+		# Inspect version needs, not definitions: bundled libraries must load
+		# on the oldest supported glibc, including dependency versions.
+		versions=$("$readelf" --version-info "$f")
+		if ! printf '%s\n' "$versions" | awk '
+			/^Version needs section/ { needs = 1; next }
+			/^Version .* section/ { needs = 0 }
+			needs && /Name: GLIBC_/ {
+				for (i = 1; i <= NF; i++) if ($i == "Name:") {
+					v = $(i + 1); sub(/^GLIBC_/, "", v)
+					n = split(v, part, ".")
+					extra = 0
+					for (j = 3; j <= n; j++) if (part[j] > 0) extra = 1
+					if (v !~ /^[0-9]+(\.[0-9]+)*$/ || part[1] > 2 ||
+					    (part[1] == 2 && part[2] > 34) ||
+					    (part[1] == 2 && part[2] == 34 && extra)) {
+						print "requires GLIBC_" v > "/dev/stderr"; bad = 1
+					}
+				}
+			}
+			END { exit bad }
+		'; then
+			echo "FAIL: ${f#"$root"/} exceeds the glibc 2.34 baseline" >&2
+			fail=1
+		fi
+		;;
+	esac
 	while IFS= read -r soname; do
 		case $HOST_SONAMES$bundled in
 		*" $soname "*) ;;

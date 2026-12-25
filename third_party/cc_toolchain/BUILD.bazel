@@ -6,7 +6,8 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 # The pinned LLVM's own executables start on hosts newer than the RBE
 # workers' Ubuntu 24.04: every library they load is a stable host soname or
-# bundled in the distribution's lib/ (llvm_dist runtime_debs).
+# bundled in the distribution's lib/ (llvm_dist runtime_debs). Bundled
+# libraries must also support the glibc 2.34 baseline.
 sh_test(
     name = "llvm_dist_runtime_libs_test",
     size = "small",

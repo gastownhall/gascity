@@ -12,7 +12,7 @@ libxml2.so.2, which Ubuntu 26.04 replaced with libxml2.so.16). runtime_libs
 copies them out of pinned .debs into lib/, the binaries' RUNPATH
 ($ORIGIN/../lib), so the toolchain starts on such hosts too. A DT_RUNPATH
 covers only the binary's own NEEDED entries, not those of the libraries it
-loads (libxml2.so.2 NEEDs ICU's libicuuc.so.74), so the rpath_members' tag
+loads (libxml2.so.2 NEEDs ICU's libicuuc.so.70), so the rpath_members' tag
 becomes DT_RPATH, which the loader also searches for their dependencies.
 """
 
