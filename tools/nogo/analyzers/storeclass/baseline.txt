@@ -674,7 +674,7 @@ cmd/gc/cmd_runtime_drain.go	releaseUnexecutedClaimsForSessionStore	raw-param	2
 cmd/gc/cmd_runtime_drain.go	writeOperatorDrainRow	raw-param	1
 cmd/gc/cmd_runtime_heartbeat.go	doRuntimeHeartbeat	mint	1
 cmd/gc/cmd_runtime_heartbeat.go	doRuntimeHeartbeat	raw-param	1
-cmd/gc/cmd_session.go	cmdSessionClose	mint	2
+cmd/gc/cmd_session.go	cmdSessionClose	mint	1
 cmd/gc/cmd_session.go	cmdSessionNew	mint	1
 cmd/gc/cmd_session.go	resumeForAcceptedLaneOp	raw-param	1
 cmd/gc/cmd_session.go	sessionKillHandle	raw-var	1

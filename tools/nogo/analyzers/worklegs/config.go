@@ -16,7 +16,7 @@ var Analyzer = New(Config{
 			"CityRuntime.workLegs":             "cr.cityWorkStore(): the store the controller registers as the city's work leg",
 			"controllerState.WakeStartRefusal": "cs.cityWorkStore(): the API's controller work store",
 			"doSessionWake":                    "deps.store: cmdSessionWake's openCityStore",
-			"cmdSessionClose":                  "openCityStore",
+			"doSessionClose":                   "deps.workStore: cmdSessionClose's openCityStore",
 			"drainAckSeat":                     "openCityStoreAtWithConfig in openDrainAckCity (the drain-ack release and its started-claim check)",
 			"doStartStandalone":                "oneShotStore, the store the one-shot pass registers as the work leg",
 			"gather":                           "gatherEnv.WorkStore: cr.cityBeadStore (newPlannerHost)",
@@ -25,7 +25,7 @@ var Analyzer = New(Config{
 		"workLegsFromCensus": {
 			"CityRuntime.workLegs":       "over cityWorkLegOf(cr.cityWorkStore())",
 			"wakeWillNotStart":           "over wakeVerdictDeps.work, minted by its two callers",
-			"cmdSessionClose":            "over its cityWorkLegOf",
+			"doSessionClose":             "over its cityWorkLegOf",
 			"drainAckSeat":               "over its cityWorkLegOf",
 			"doStartStandalone":          "over its cityWorkLegOf",
 			"gather":                     "over its cityWorkLegOf",

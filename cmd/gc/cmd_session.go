@@ -2205,16 +2205,43 @@ func cmdSessionSuspend(args []string, key string, stdout, stderr io.Writer, asJS
 	// Every store consumer here is session-class (session-ID resolution, held_until
 	// suspend patch, session worker handle), so route the whole flow through the
 	// session coordination-class store for relocation-safety.
-	sessStore := cliSessionStore(store, cfg, cityPath)
-	sessionID, err := resolveSessionIDWithConfig(cityPath, cfg, sessStore, args[0])
+	return doSessionSuspend(args[0], stdout, stderr, asJSON, sessionSuspendDeps{
+		opKey: key, cfg: cfg, cfgErr: cfgErr, cityPath: cityPath, cityResolved: cityErr == nil,
+		store:                     cliStores(cityPath, cliSessionStore(store, cfg, cityPath)).Sessions(),
+		cityUsesManagedReconciler: sessionSuspendManagedReconciler,
+		pokeController:            sessionSuspendPokeController,
+		now:                       time.Now,
+	})
+}
+
+// sessionSuspendDeps is what doSessionSuspend works with.
+type sessionSuspendDeps struct {
+	opKey        string
+	cfg          *config.City
+	cfgErr       error
+	cityPath     string
+	cityResolved bool
+	store        beads.SessionStore
+	provider     runtime.Provider // direct path only; nil builds the configured one
+	// The managed path's controller calls, used only when cityResolved.
+	cityUsesManagedReconciler func(cityPath string) bool
+	pokeController            func(cityPath string) error
+	now                       func() time.Time
+}
+
+// doSessionSuspend suspends the session target names: by recording the operator
+// hold for a controller to drain, or else by stopping the runtime itself.
+func doSessionSuspend(target string, stdout, stderr io.Writer, asJSON bool, deps sessionSuspendDeps) int {
+	cityPath, cfg, sessStore := deps.cityPath, deps.cfg, deps.store
+	sessionID, err := resolveSessionIDWithConfig(cityPath, cfg, sessStore, target)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc session suspend: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
 
 	op, start := startCLIOp(cfg, sessStore, cliOpRequest{
-		verb: "gc session suspend", kind: opjournal.KindSuspend, key: key, conversation: sessionID,
-		cfgErr: cfgErr, asJSON: asJSON, stdout: stdout, stderr: stderr,
+		verb: "gc session suspend", kind: opjournal.KindSuspend, key: deps.opKey, conversation: sessionID,
+		cfgErr: deps.cfgErr, asJSON: asJSON, stdout: stdout, stderr: stderr,
 	})
 	switch start {
 	case cliOpRefused:
@@ -2228,11 +2255,11 @@ func cmdSessionSuspend(args []string, key string, stdout, stderr io.Writer, asJS
 	// Only use this path when the city is managed by a standalone controller
 	// or the machine-wide supervisor — not for unmanaged ad-hoc cities. A
 	// worker site takes it too: its remote controller drains the hold.
-	if cityErr == nil && sessionSuspendManagedReconciler(cityPath) {
-		if pokeErr := sessionSuspendPokeController(cityPath); controllerWillReconcile(cityPath, pokeErr) {
+	if deps.cityResolved && deps.cityUsesManagedReconciler(cityPath) {
+		if pokeErr := deps.pokeController(cityPath); controllerWillReconcile(cityPath, pokeErr) {
 			// A controller will reconcile — metadata-only suspend: the operator
 			// hold (the disposition's Suspend cell), which the reconciler drains.
-			if _, err := sessionFrontDoor(sessStore).OperatorSuspend(sessionID, time.Now()); err != nil {
+			if _, err := sessionFrontDoor(sessStore).OperatorSuspend(sessionID, deps.now()); err != nil {
 				op.finishErr(err)
 				fmt.Fprintf(stderr, "gc session suspend: %v\n", err) //nolint:errcheck // best-effort stderr
 				return 1
@@ -2248,11 +2275,13 @@ func cmdSessionSuspend(args []string, key string, stdout, stderr io.Writer, asJS
 	}
 
 	// Fallback: controller not running — direct suspend via worker handle.
-	sp, err := newSessionProvider()
-	if err != nil {
-		op.finishErr(err)
-		fmt.Fprintf(stderr, "gc session suspend: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
+	sp := deps.provider
+	if sp == nil {
+		if sp, err = newSessionProvider(); err != nil {
+			op.finishErr(err)
+			fmt.Fprintf(stderr, "gc session suspend: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
 	}
 	handle, err := workerHandleForSessionWithConfig(cityPath, sessStore, sp, cfg, sessionID)
 	if err != nil {
@@ -2390,17 +2419,40 @@ func cmdSessionClose(args []string, key string, stdout, stderr io.Writer, asJSON
 	// (unclaimWorkAssignedToRetiredSessionBeadVia) releases WORK-class beads
 	// through the generic store and clears the session bead's claim back-channel
 	// in sessStore.
-	sessStore := cliSessionStore(store, cfg, cityPath)
-	sessionID, err := resolveSessionIDWithConfig(cityPath, cfg, sessStore, args[0])
+	return doSessionClose(args[0], stdout, stderr, asJSON, sessionCloseDeps{
+		opKey: key, cfg: cfg, cfgErr: cfgErr, cityPath: cityPath, cityResolved: cityErr == nil,
+		store:     cliStores(cityPath, cliSessionStore(store, cfg, cityPath)).Sessions(),
+		workStore: beads.WorkStore{Store: store},
+	})
+}
+
+// sessionCloseDeps is what doSessionClose works with.
+type sessionCloseDeps struct {
+	opKey        string
+	cfg          *config.City
+	cfgErr       error
+	cityPath     string
+	cityResolved bool
+	store        beads.SessionStore
+	workStore    beads.WorkStore  // the city's work store, a leg of the work release
+	provider     runtime.Provider // nil builds the configured one
+}
+
+// doSessionClose closes the session target names and releases the work it holds.
+func doSessionClose(target string, stdout, stderr io.Writer, asJSON bool, deps sessionCloseDeps) int {
+	cityPath, cfg, sessStore := deps.cityPath, deps.cfg, deps.store
+	sessionID, err := resolveSessionIDWithConfig(cityPath, cfg, sessStore, target)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc session close: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
 
-	sp, err := newSessionProvider()
-	if err != nil {
-		fmt.Fprintf(stderr, "gc session close: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
+	sp := deps.provider
+	if sp == nil {
+		if sp, err = newSessionProvider(); err != nil {
+			fmt.Fprintf(stderr, "gc session close: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
 	}
 	handle, err := workerHandleForSessionWithConfig(cityPath, sessStore, sp, cfg, sessionID)
 	if err != nil {
@@ -2418,11 +2470,11 @@ func cmdSessionClose(args []string, key string, stdout, stderr io.Writer, asJSON
 	// Without the config no claim's route can be judged, so the close could
 	// release none of the session's claims: refuse while it holds any, rather
 	// than strand them all. A session holding none closes.
-	if cityErr == nil && cfg == nil {
+	if deps.cityResolved && cfg == nil {
 		scope := releaseScopeOwn(closedSessionBead)
-		legs := workLegsFromCensus(cityPath, nil, cityWorkLegOf(beads.WorkStore{Store: store}), nil)
+		legs := workLegsFromCensus(cityPath, nil, cityWorkLegOf(deps.workStore), nil)
 		if holds, err := seatWorkFor(legs, scope).has(seatWorkQuery{scope: scope, statuses: seatWorkStatuses}); holds || err != nil {
-			fmt.Fprintf(stderr, "gc session close: city config did not load (%v); refusing to close %s while it holds claims: they could not be released\n", cfgErr, sessionID) //nolint:errcheck // best-effort stderr
+			fmt.Fprintf(stderr, "gc session close: city config did not load (%v); refusing to close %s while it holds claims: they could not be released\n", deps.cfgErr, sessionID) //nolint:errcheck // best-effort stderr
 			return 1
 		}
 	}
@@ -2430,8 +2482,8 @@ func cmdSessionClose(args []string, key string, stdout, stderr io.Writer, asJSON
 	// The close op is proposed after the front-door refusal above, before the
 	// close writes the row.
 	op, start := startCLIOp(cfg, sessStore, cliOpRequest{
-		verb: "gc session close", kind: opjournal.KindClose, key: key, conversation: sessionID,
-		cfgErr: cfgErr, asJSON: asJSON, stdout: stdout, stderr: stderr,
+		verb: "gc session close", kind: opjournal.KindClose, key: deps.opKey, conversation: sessionID,
+		cfgErr: deps.cfgErr, asJSON: asJSON, stdout: stdout, stderr: stderr,
 	})
 	switch start {
 	case cliOpRefused:
@@ -2446,7 +2498,7 @@ func cmdSessionClose(args []string, key string, stdout, stderr io.Writer, asJSON
 		fmt.Fprintf(stderr, "gc session close: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	if cityErr == nil {
+	if deps.cityResolved {
 		if err := withdrawQueuedWaitNudges(cityPath, closeResult.WaitNudgeIDs); err != nil {
 			fmt.Fprintf(stderr, "gc session close: warning: withdrawing queued wait nudges: %v\n", err) //nolint:errcheck // best-effort stderr
 		}
@@ -2463,7 +2515,7 @@ func cmdSessionClose(args []string, key string, stdout, stderr io.Writer, asJSON
 	// in_progress assignee in the graph binding, which is a leg of the plan,
 	// and a city that relocates nothing still reads one store.
 	var rigStores map[string]beads.Store
-	if cityErr == nil && cfg != nil {
+	if deps.cityResolved && cfg != nil {
 		rigStores = buildStandaloneRigStoresWithConfig(cfg, cityPath, stderr)
 	}
 	// The session bead lives in the sessions-class store (sessStore), which on a
@@ -2474,10 +2526,10 @@ func cmdSessionClose(args []string, key string, stdout, stderr io.Writer, asJSON
 	// raises session.stranded_claims, which the controller's detector repeats.
 	// Work addressed to a still-configured named session's stable addresses
 	// is left untouched: the identity's next session serves it.
-	legs := workLegsFromCensus(cityPath, cfg, cityWorkLegOf(beads.WorkStore{Store: store}), rigStores)
+	legs := workLegsFromCensus(cityPath, cfg, cityWorkLegOf(deps.workStore), rigStores)
 	preserve := configuredNamedSessionStableAddresses(closedSessionBead, cfg, loadedCityName(cfg, cityPath))
 	out := unclaimWorkAssignedToRetiredSessionBeadVia(legs, sessStore, closedSessionBead, retiredSessionFallbackRoute(closedSessionBead), preserve, stderr)
-	if cityErr == nil {
+	if deps.cityResolved {
 		strand(&strandedClaimAlerts{rec: openCityRecorderAt(cityPath, stderr)}, releaseSeatOfBead(closedSessionBead), "manual", out, time.Now(), stderr)
 	}
 
@@ -2485,7 +2537,7 @@ func cmdSessionClose(args []string, key string, stdout, stderr io.Writer, asJSON
 	// leaves the op to the sweeper, and a same-key rerun is not told the
 	// cleanup happened.
 	op.finishErr(nil)
-	op.noteReplayByID(args[0])
+	op.noteReplayByID(target)
 	return emitSessionCloseResult(stdout, stderr, asJSON, sessionID, len(closeResult.WaitNudgeIDs), op)
 }
 
