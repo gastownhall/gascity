@@ -2020,18 +2020,14 @@ func runLedgerFeedOverEmbeddedDolt(t *testing.T, hooks ledgerFeedHooks, slow *at
 		got, err := cache.Get(row.ID)
 		return err == nil && got.Status == "open" && slices.Contains(lockedBeadEventsFor(t, ep, row.ID), events.BeadCreated+"/"+cacheReconcileActor)
 	}, "the out-of-band create to reach the cache")
-	if n := drain(); n == 0 {
-		t.Fatal("the out-of-band create did not wake the reconciler")
-	}
+	awaitCond(t, func() bool { return drain() > 0 }, "the out-of-band create to wake the reconciler")
 	if err := native.Close(row.ID); err != nil {
 		t.Fatalf("backing Close: %v", err)
 	}
 	awaitCond(t, func() bool {
 		return slices.Contains(lockedBeadEventsFor(t, ep, row.ID), events.BeadClosed+"/"+cacheReconcileActor)
 	}, "the out-of-band close to reach the cache")
-	if n := drain(); n == 0 {
-		t.Fatal("the out-of-band close did not wake the reconciler")
-	}
+	awaitCond(t, func() bool { return drain() > 0 }, "the out-of-band close to wake the reconciler")
 	if got := cache.Stats().LastReconcileAt; !got.IsZero() {
 		t.Fatalf("a re-scan ran at %v; the feed must have delivered without one", got)
 	}
