@@ -234,7 +234,8 @@ func TestRepairedManagedDoltRuntimeStateAcceptsSymlinkEquivalentDataDir(t *testi
 	}
 }
 
-func TestDoltStateRuntimeLayoutCmdHonorsProjectedOverrides(t *testing.T) {
+// Internal callers without a command's explicit target retain projected paths.
+func TestResolveManagedDoltRuntimeLayoutHonorsProjectedOverrides(t *testing.T) {
 	cityPath := t.TempDir()
 	t.Setenv("GC_CITY_RUNTIME_DIR", "/runtime-root")
 	t.Setenv("GC_DOLT_DATA_DIR", "/data-root")
@@ -244,12 +245,12 @@ func TestDoltStateRuntimeLayoutCmdHonorsProjectedOverrides(t *testing.T) {
 	t.Setenv("GC_DOLT_LOCK_FILE", "/state/dolt.lock")
 	t.Setenv("GC_DOLT_CONFIG_FILE", "/state/dolt-config.yaml")
 
-	var stdout, stderr bytes.Buffer
-	code := run([]string{"dolt-state", "runtime-layout", "--city", cityPath}, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("run() = %d, stderr = %s", code, stderr.String())
+	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	got := parseDoltRuntimeLayoutOutput(t, stdout.String())
+	output := strings.Join(doltRuntimeLayoutFields(layout), "\n")
+	got := parseDoltRuntimeLayoutOutput(t, output)
 	want := map[string]string{
 		"GC_PACK_STATE_DIR":   filepath.Join("/runtime-root", "packs", "dolt"),
 		"GC_DOLT_DATA_DIR":    "/data-root",
@@ -261,13 +262,14 @@ func TestDoltStateRuntimeLayoutCmdHonorsProjectedOverrides(t *testing.T) {
 	}
 	for key, wantValue := range want {
 		if got[key] != wantValue {
-			t.Fatalf("%s = %q, want %q; output=%q", key, got[key], wantValue, stdout.String())
+			t.Fatalf("%s = %q, want %q; output=%q", key, got[key], wantValue, output)
 		}
 	}
 }
 
-func clearManagedDoltRuntimeEnvForTest(t *testing.T) {
+func clearManagedDoltRuntimeEnvForTest(t *testing.T, overrides ...map[string]string) {
 	t.Helper()
+	values := make(map[string]string)
 	for _, key := range []string{
 		"GC_CITY_RUNTIME_DIR",
 		"GC_PACK_STATE_DIR",
@@ -278,7 +280,15 @@ func clearManagedDoltRuntimeEnvForTest(t *testing.T) {
 		"GC_DOLT_LOCK_FILE",
 		"GC_DOLT_CONFIG_FILE",
 	} {
-		t.Setenv(key, "")
+		values[key] = ""
+	}
+	for _, override := range overrides {
+		for key, value := range override {
+			values[key] = value
+		}
+	}
+	for key, value := range values {
+		t.Setenv(key, value)
 	}
 }
 
@@ -3202,53 +3212,38 @@ func TestDoltStateStopManagedCmdStopsManagedPID(t *testing.T) {
 	}
 }
 
-func TestDoltStateStopManagedCmdCleansStaleStateWhenNoPID(t *testing.T) {
-	cityPath := t.TempDir()
-	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
-	if err != nil {
-		t.Fatalf("resolveManagedDoltRuntimeLayout: %v", err)
-	}
-	stalePort := reserveRandomTCPPort(t)
-	if err := os.MkdirAll(filepath.Dir(layout.PIDFile), 0o755); err != nil {
-		t.Fatalf("MkdirAll(runtime dir): %v", err)
-	}
-	if err := os.WriteFile(layout.PIDFile, []byte("999999\n"), 0o644); err != nil {
-		t.Fatalf("WriteFile(pid): %v", err)
-	}
-	if err := writeDoltRuntimeStateFile(layout.StateFile, doltRuntimeState{
-		Running:   true,
-		PID:       999999,
-		Port:      stalePort,
-		DataDir:   layout.DataDir,
-		StartedAt: time.Now().UTC().Format(time.RFC3339),
-	}); err != nil {
-		t.Fatalf("writeDoltRuntimeStateFile: %v", err)
-	}
-
-	var stdout, stderr bytes.Buffer
-	code := run([]string{"dolt-state", "stop-managed", "--city", cityPath, "--port", strconv.Itoa(stalePort)}, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("run() = %d, stderr = %s", code, stderr.String())
-	}
-	got := parseDoltStateOutput(t, stdout.String())
-	if got["had_pid"] != "false" {
-		t.Fatalf("had_pid = %q, want false", got["had_pid"])
-	}
-	if _, err := os.Stat(layout.PIDFile); !os.IsNotExist(err) {
-		t.Fatalf("pid file still present, err = %v", err)
-	}
-	state, err := readDoltRuntimeStateFile(layout.StateFile)
-	if err != nil {
-		t.Fatalf("readDoltRuntimeStateFile: %v", err)
-	}
-	if state.Running {
-		t.Fatalf("state.Running = true, want false")
-	}
-	if state.PID != 0 {
-		t.Fatalf("state.PID = %d, want 0", state.PID)
-	}
-	if state.Port != stalePort {
-		t.Fatalf("state.Port = %d, want %d", state.Port, stalePort)
+func TestDoltStateStopManagedCmdPreservesFilesWhenNoPID(t *testing.T) {
+	for _, present := range []bool{false, true} {
+		t.Run(fmt.Sprintf("files_present=%t", present), func(t *testing.T) {
+			f := newDoltStateCityBoundary(t)
+			clearManagedDoltRuntimeEnvForTest(t, map[string]string{"PATH": t.TempDir()})
+			if !present {
+				for _, path := range []string{f.b.StateFile, f.b.PIDFile} {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			beforeA, beforeB := doltStateCityFiles(t, f.cityA), doltStateCityFiles(t, f.cityB)
+			var stdout, stderr bytes.Buffer
+			cmd := newDoltStateCmd(&stdout, &stderr)
+			cmd.SetArgs([]string{"stop-managed", "--city", f.cityB})
+			err := cmd.Execute()
+			assertDoltStateCityFiles(t, f.cityA, beforeA)
+			assertDoltStateCityFiles(t, f.cityB, beforeB)
+			if nativeErr := managedDoltNativeIdentitySupported(); nativeErr != nil {
+				if err == nil {
+					t.Fatal("unsupported platform accepted managed stop")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("no-PID stop failed: %v; %s", err, stderr.String())
+			}
+			if got := parseDoltStateOutput(t, stdout.String()); got["had_pid"] != "false" {
+				t.Errorf("no-PID report = %v", got)
+			}
+		})
 	}
 }
 
