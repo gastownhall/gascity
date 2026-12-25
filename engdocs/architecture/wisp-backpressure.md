@@ -33,11 +33,15 @@ max_concurrent_wisps = 10   # positive integer; omit or set to 0 for unlimited
 
 - The cap is checked in the order dispatcher's fire loop, after an order is
   due and has cleared its own open-tracking and open-work gates, and before
-  its tracking bead is written. A deferred order writes nothing, keeps its
-  place in the rotation and is considered again on the next orders pass.
+  its tracking bead is written. A deferred order writes nothing, stays due
+  and is considered again on a later orders pass.
 - The live count is read once per pass, and only when a formula order reaches
   that point. Every formula order the pass launches is added to the count, so
   a burst of due orders in one pass cannot overshoot the cap.
+- A formula dispatch from an earlier pass that has not finished pouring holds a
+  slot too, because its wisp may not be in a store yet. A pour that finishes
+  while the count is being read may briefly be counted twice, which delays an
+  order but does not exceed the cap.
 - A wisp is live while its root is open (`open` or `in_progress`) and, for a
   molecule or workflow root, while its subtree still has open work. This is
   the rule the open-work gate uses (`wispRootHasOpenWork`); a molecule root
@@ -51,7 +55,9 @@ max_concurrent_wisps = 10   # positive integer; omit or set to 0 for unlimited
   a split city is not counted: that would put a work-ledger read on the
   runtime plane.
 - If the count cannot be read, the pass defers its formula orders rather than
-  exceed a ceiling it cannot check, and logs the error.
+  exceed a ceiling it cannot check, and logs the error. On a single-store city,
+  one unreadable unsuspended rig store can therefore defer formula orders
+  city-wide.
 - Wisps already running when the cap is set or lowered are not killed.
 - Exec orders pour no wisp and are never held back. Manual `gc order run`,
   webhook-triggered orders and `gc sling` are operator- or caller-driven and
@@ -74,8 +80,8 @@ formula order fires only when both allow it. The per-pass budget spreads
 clock-driven orders across passes and does not ration due condition orders;
 the wisp cap applies to every formula order, condition orders included. An
 order the wisp cap defers spends none of the per-pass budget, so the budget
-goes to orders that can fire (exec orders, for example) and the deferred
-order's turn in the rotation is not lost.
+goes to orders that can fire (exec orders, for example). The deferred order
+stays due, but the rotation cursor can move past it when a later order fires.
 
 ## Implementation
 

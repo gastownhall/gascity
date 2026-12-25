@@ -422,6 +422,9 @@ type memoryOrderDispatcher struct {
 	inflightMu   sync.Mutex
 	inflightN    int
 	inflightDone chan struct{} // closed when inflightN returns to 0; nil when idle
+	// poursInFlight counts formula dispatches launched whose goroutine has not
+	// finished, so their wisp may not be in a store yet. Guarded by inflightMu.
+	poursInFlight int
 }
 
 type orderDispatchTrackingIndex struct {
@@ -868,7 +871,7 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 	// binding serves every scope, so the city's is the only store read. On a
 	// single-store city each scope store is its own graph store, so the city
 	// and every unsuspended rig are read, reusing the handles this pass opened.
-	wispCap := newOrderWispCap(m.cfg, func(limit int) (int, error) {
+	wispCap := newOrderWispCap(m.cfg, m.countWithPendingPours(func(limit int) (int, error) {
 		var counted []beads.Store
 		live := 0
 		for _, sweep := range orderTrackingSweepTargetsForConfig(cityPath, m.cfg) {
@@ -902,7 +905,7 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 			}
 		}
 		return live, nil
-	})
+	}))
 	defer wispCap.report(m)
 
 	// Phase 2: the fire loop, in two passes over the same rotation order.
@@ -1285,6 +1288,9 @@ func (m *memoryOrderDispatcher) launchResolvedDispatch(ctx context.Context, stor
 		return orders.OrderRun{}, err
 	}
 	m.addInflight()
+	if !a.IsExec() {
+		m.addPour()
+	}
 	m.launchDispatchOne(ctx, store, target, a, cityPath, trackingRun.ID, vars, execEnv, onDone)
 	return trackingRun, nil
 }
@@ -1320,6 +1326,49 @@ func (m *memoryOrderDispatcher) doneInflight() {
 		m.inflightDone = nil
 	}
 	m.inflightMu.Unlock()
+}
+
+// addPour records a launched formula dispatch whose wisp may not be in a store
+// yet.
+func (m *memoryOrderDispatcher) addPour() {
+	m.inflightMu.Lock()
+	m.poursInFlight++
+	m.inflightMu.Unlock()
+}
+
+// donePour records that a formula dispatch finished, whether or not it poured.
+// The count never goes below 0: a caller may run dispatchOne without addPour.
+func (m *memoryOrderDispatcher) donePour() {
+	m.inflightMu.Lock()
+	if m.poursInFlight > 0 {
+		m.poursInFlight--
+	}
+	m.inflightMu.Unlock()
+}
+
+// poursPending returns how many launched formula dispatches have not finished.
+func (m *memoryOrderDispatcher) poursPending() int {
+	m.inflightMu.Lock()
+	defer m.inflightMu.Unlock()
+	return m.poursInFlight
+}
+
+// countWithPendingPours adds the unfinished pours of earlier passes to
+// countStores, which counts the live wisps in the stores up to its limit. The
+// returned count may stop at limit too.
+//
+// Pending pours are read before the stores on purpose. A pour that finishes in
+// between is counted twice, which only delays an order; reading them after the
+// stores could miss it and exceed the cap.
+func (m *memoryOrderDispatcher) countWithPendingPours(countStores func(limit int) (int, error)) func(limit int) (int, error) {
+	return func(limit int) (int, error) {
+		pending := m.poursPending()
+		if pending >= limit {
+			return pending, nil
+		}
+		live, err := countStores(limit - pending)
+		return pending + live, err
+	}
 }
 
 // drain blocks until all in-flight dispatchOne goroutines complete or ctx
@@ -2089,6 +2138,10 @@ func (m *memoryOrderDispatcher) dispatchOne(ctx context.Context, store beads.Sto
 	// Defer order matters: doneInflight runs last, after Close makes the
 	// tracking bead outcome observable to a waiting drain.
 	defer m.doneInflight()
+	if !a.IsExec() {
+		// Runs before doneInflight, so a finished drain sees the slot released.
+		defer m.donePour()
+	}
 	// failure is the exec run's failure text ("" on success); the deferred close
 	// stamps it into the tracking bead's close_reason.
 	var failure string

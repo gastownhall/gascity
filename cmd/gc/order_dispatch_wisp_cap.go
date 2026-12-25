@@ -15,7 +15,8 @@ import (
 // Every formula order the pass launches afterwards is added to that count: the
 // wisp it pours is created on the dispatch goroutine, after the pass has moved
 // on, so a recount within the pass would not see it and a burst of due orders
-// would overshoot the cap by the size of the burst.
+// would overshoot the cap by the size of the burst. The count itself includes
+// the unfinished pours of earlier passes, whose wisps may not be in a store yet.
 //
 // A nil *orderWispCap is the unlimited cap and admits every order.
 type orderWispCap struct {

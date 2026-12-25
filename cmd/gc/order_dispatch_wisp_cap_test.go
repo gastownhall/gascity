@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/orders"
 )
 
@@ -218,5 +221,145 @@ func TestOrderDispatchWispCapCountErrorDefersAndLogs(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "wisp list unavailable") {
 		t.Fatalf("count failure not logged: %q", logs.String())
+	}
+}
+
+// blockOnFiredRecorder blocks every order.fired event until release is closed.
+// dispatchOne records that event before it pours, so a blocked dispatch is one
+// whose wisp is not in any store yet.
+type blockOnFiredRecorder struct {
+	release <-chan struct{}
+}
+
+func (r blockOnFiredRecorder) Record(e events.Event) {
+	if e.Type == events.OrderFired {
+		<-r.release
+	}
+}
+
+// A pour still in flight when the next pass starts holds a slot, although no
+// store holds its wisp yet.
+func TestOrderDispatchWispCapCountsPoursStillInFlight(t *testing.T) {
+	store := beads.NewMemStore()
+	aa := []orders.Order{
+		wispCapFormulaOrder("first", "test-formula"),
+		wispCapFormulaOrder("second", "mol-digest"),
+	}
+	m, _ := wispCapTestDispatcher(t, aa, store, intPtr(1))
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	m.rec = blockOnFiredRecorder{release: release}
+
+	cityPath := t.TempDir()
+	now := time.Now()
+	m.dispatch(context.Background(), cityPath, now)
+	m.dispatch(context.Background(), cityPath, now.Add(time.Second))
+
+	fired := 0
+	for _, name := range []string{"first", "second"} {
+		if len(trackingBeads(t, store, "order-run:"+name)) > 0 {
+			fired++
+		}
+	}
+	if fired != 1 {
+		t.Fatalf("formula orders fired while a pour was in flight under max_concurrent_wisps=1 = %d, want 1", fired)
+	}
+
+	unblock()
+	m.drain(context.Background())
+}
+
+// A pour that fails leaves no wisp, so it must give its slot back.
+func TestOrderDispatchWispCapReleasesSlotWhenPourFails(t *testing.T) {
+	store := beads.NewMemStore()
+	aa := []orders.Order{
+		wispCapFormulaOrder("broken", "no-such-formula"),
+		wispCapFormulaOrder("healthy", "test-formula"),
+	}
+	m, _ := wispCapTestDispatcher(t, aa, store, intPtr(1))
+
+	cityPath := t.TempDir()
+	now := time.Now()
+	runWispCapTick(m, cityPath, now)
+	if got := trackingBeads(t, store, "order-run:broken"); len(got) == 0 {
+		t.Fatal("first order did not launch")
+	}
+	if got := trackingBeads(t, store, "order-run:healthy"); len(got) != 0 {
+		t.Fatalf("second order fired in the pass that filled the cap: %d bead(s)", len(got))
+	}
+
+	runWispCapTick(m, cityPath, now.Add(time.Second))
+	workBeadByOrderLabel(t, store, "order-run:healthy")
+}
+
+// On a single-store city every scope store is its own graph store, so the count
+// adds the city's wisps and each rig's.
+func TestOrderDispatchWispCapCountsCityAndRigStores(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int
+		fires bool
+	}{
+		{"at cap", 2, false},
+		{"below cap", 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityStore, rigStore := beads.NewMemStore(), beads.NewMemStore()
+			seedLiveRootOnlyWisp(t, cityStore)
+			seedLiveRootOnlyWisp(t, rigStore)
+
+			m, logs := wispCapTestDispatcher(t, []orders.Order{wispCapFormulaOrder("formula-order", "test-formula")}, cityStore, intPtr(tc.limit))
+			m.cfg.Rigs = append(m.cfg.Rigs, config.Rig{Name: "rig-a", Path: t.TempDir()})
+			m.storeFn = func(target execStoreTarget) (beads.Store, error) {
+				if target.RigName == "rig-a" {
+					return rigStore, nil
+				}
+				return cityStore, nil
+			}
+
+			runWispCapTick(m, t.TempDir(), time.Now())
+
+			if fired := len(trackingBeads(t, cityStore, "order-run:formula-order")) > 0; fired != tc.fires {
+				t.Fatalf("formula order fired = %v with one live wisp per store under max_concurrent_wisps=%d, want %v; log: %q", fired, tc.limit, tc.fires, logs.String())
+			}
+		})
+	}
+}
+
+// On a split city every scope resolves to the one graph binding, so its wisps
+// are counted once, not once per scope.
+func TestOrderDispatchWispCapCountsSplitBindingOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int
+		fires bool
+	}{
+		{"at cap", 1, false},
+		{"below cap", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workStore, binding := beads.NewMemStore(), beads.NewMemStore()
+			workStore.IDPrefix = "mc"
+			binding.IDPrefix = "gcg"
+			seedLiveRootOnlyWisp(t, binding)
+
+			cityPath := t.TempDir()
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "test-city"},
+				Daemon:    config.DaemonConfig{MaxConcurrentWisps: intPtr(tc.limit)},
+				Rigs:      []config.Rig{{Name: "rig-a", Path: t.TempDir()}},
+			}
+			m := newSplitOrderDispatcher(t, cityPath, cfg, []orders.Order{wispCapFormulaOrder("formula-order", "test-formula")}, workStore, binding, events.Discard)
+
+			runWispCapTick(m, cityPath, time.Now())
+
+			// The tracking bead is born in the binding; a v1 poured molecule
+			// lands in the work store, so the binding is where a fire shows.
+			if fired := len(trackingBeads(t, binding, "order-run:formula-order")) > 0; fired != tc.fires {
+				t.Fatalf("formula order fired = %v with one live wisp in the binding under max_concurrent_wisps=%d, want %v", fired, tc.limit, tc.fires)
+			}
+		})
 	}
 }

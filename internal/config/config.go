@@ -3276,10 +3276,10 @@ type DaemonConfig struct {
 	// MaxConcurrentWisps caps how many wisps may be live at once before the
 	// controller's order dispatcher holds back formula orders. A formula order
 	// that is due and has cleared its own gates is deferred, not dropped, while
-	// the live count is at the cap: it keeps its place in the rotation and is
-	// considered again on the next orders pass. A wisp is live while its root
-	// is open and, for a molecule or workflow root, while its subtree still has
-	// open work. The count covers the graph binding on a split city and the
+	// the live count is at the cap: it stays due and is considered again on a
+	// later orders pass. A wisp is live while its root is open and, for a
+	// molecule or workflow root, while its subtree still has open work. A
+	// dispatch still pouring its wisp counts as live. The count covers the graph binding on a split city and the
 	// city and rig stores on a single-store city; a v1 poured molecule poured
 	// into a rig work ledger on a split city is not counted. Exec orders,
 	// manual `gc order run`, webhook-triggered orders and sling are not held
