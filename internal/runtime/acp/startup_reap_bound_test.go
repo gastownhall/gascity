@@ -468,6 +468,8 @@ func TestStartReapHandoverIsSingleOwner(t *testing.T) {
 // The tests above inject every bound, so they prove the mechanism and none of the
 // values a production Provider runs with. The bead fixes those: a post-SIGKILL wait
 // in Start is one reap grace, and Stop's startup-cancel wait is stop grace plus reap
+// grace. Stop's lifecycle-lock wait is the larger of the configured and default stop
+// grace, plus reap grace: another Stop may hold the lock for its whole configured
 // grace. An injected value must still win over the default.
 func TestReapBoundDefaultsAreTheGraceConstants(t *testing.T) {
 	p := &Provider{}
@@ -484,6 +486,22 @@ func TestReapBoundDefaultsAreTheGraceConstants(t *testing.T) {
 	}
 	if got := p.startupStopWaitBound(); got != 11*time.Millisecond {
 		t.Errorf("injected startup-cancel wait bound ignored: got %v, want 11ms", got)
+	}
+
+	defaultLockBound := runtime.ManagedProcessStopGrace + runtime.ManagedProcessReapGrace
+	for _, tc := range []struct {
+		name string
+		p    *Provider
+		want time.Duration
+	}{
+		{"default", &Provider{}, defaultLockBound},
+		{"long stop grace", &Provider{cfg: Config{StopGrace: 20 * time.Second}}, 20*time.Second + runtime.ManagedProcessReapGrace},
+		{"short stop grace", &Provider{cfg: Config{StopGrace: 300 * time.Millisecond}}, defaultLockBound},
+		{"injected", &Provider{cfg: Config{StopGrace: 20 * time.Second}, stopLockBound: 13 * time.Millisecond}, 13 * time.Millisecond},
+	} {
+		if got := tc.p.stopLockWaitBound(); got != tc.want {
+			t.Errorf("%s: lifecycle-lock wait bound = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

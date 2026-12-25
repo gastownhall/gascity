@@ -115,7 +115,7 @@ type Provider struct {
 	reapGate         func(done <-chan struct{}) <-chan struct{} // test seam: stands in for a process-exit channel every bounded reap wait selects on
 	reapBound        time.Duration                              // test seam: bound on a Start post-SIGKILL wait; zero is runtime.ManagedProcessReapGrace
 	startupStopBound time.Duration                              // test seam: bound on Stop's startup-cancel wait; zero is stop grace plus reap grace
-	stopLockBound    time.Duration                              // test seam: bound on Stop's lifecycle-lock wait; zero is stop grace plus reap grace
+	stopLockBound    time.Duration                              // test seam: bound on Stop's lifecycle-lock wait; zero is the larger of the configured and default stop grace, plus reap grace
 	stopLockPoll     time.Duration                              // test seam: Stop's lifecycle-lock retry interval; zero is 50ms
 	afterHandshake   func(name string)                          // test seam: runs after Start's handshake outcome is known, before the cancel recheck
 }
@@ -663,6 +663,17 @@ func (p *Provider) startupStopWaitBound() time.Duration {
 	return runtime.ManagedProcessStopGrace + runtime.ManagedProcessReapGrace
 }
 
+// stopLockWaitBound is how long Stop waits for the lifecycle lock. Another
+// Stop may hold it for the whole configured stop grace plus the reap grace.
+// A Start may hold it too, and its time does not shrink with a short stop
+// grace, so the bound never drops below the default.
+func (p *Provider) stopLockWaitBound() time.Duration {
+	if p.stopLockBound > 0 {
+		return p.stopLockBound
+	}
+	return max(p.cfg.stopGrace(), runtime.ManagedProcessStopGrace) + runtime.ManagedProcessReapGrace
+}
+
 // lifecycleLockPollInterval is how often Stop retries a held lifecycle lock.
 const lifecycleLockPollInterval = 50 * time.Millisecond
 
@@ -682,10 +693,7 @@ func (p *Provider) startNotConfirmedDead(name string, cause error) error {
 // Stop's callers branch only on [runtime.IsSessionGone], and the stop is
 // unconfirmed and retryable. Any other lock error returns at once.
 func (p *Provider) lockLifecycleBounded(name string) (*os.File, error) {
-	bound := p.stopLockBound
-	if bound <= 0 {
-		bound = runtime.ManagedProcessStopGrace + runtime.ManagedProcessReapGrace
-	}
+	bound := p.stopLockWaitBound()
 	poll := p.stopLockPoll
 	if poll <= 0 {
 		poll = lifecycleLockPollInterval

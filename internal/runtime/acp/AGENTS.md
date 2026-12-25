@@ -20,9 +20,10 @@
   status record. Keep its inode across starts; unlinking it splits contenders
   across different locks. It also fences different Provider instances while a
   failed startup has no live socket but still has cleanup pending. `Stop` polls
-  it non-blocking up to stop grace + `ManagedProcessReapGrace` rather than
-  blocking in the kernel, because another process's wedged holder would block it
-  forever; expiry is `ErrProcessNotConfirmedDead`, not `ErrSessionExists`.
+  it non-blocking up to the larger of the configured and default stop grace,
+  plus `ManagedProcessReapGrace`, rather than blocking in the kernel, because
+  another process's wedged holder would block it forever; expiry is
+  `ErrProcessNotConfirmedDead`, not `ErrSessionExists`.
 - Closing the Unix listener unlinks its socket. Do not unlink the socket again
   after Close: another provider may already have bound a replacement.
 - A dead in-memory connection can coexist with a live replacement owned by
