@@ -15,9 +15,9 @@
 # A throwaway path gets a new Bazel output base and server on every run, so the
 # run makes its own output base and removes both on every way out. A run that
 # was killed outright is removed by the next one. What is alive is read from
-# the process table, never from a file: a build folder is named for the PID of
-# the run that made it, and Bazel's client and server carry its path in their
-# arguments.
+# a lock on its marker, with process-table checks for older runs and on
+# systems without flock. Bazel clients and servers carry the output base in
+# their arguments.
 #
 # Environment:
 #   BAZEL              bazel binary (default: bazel)
@@ -32,6 +32,8 @@ readonly unlisted_list=scripts/lint-gate-unlisted.txt
 readonly sources_query='labels(srcs, kind("^go_(library|binary|test|source) rule$", //...) except attr("tags", "[\[ ]manual[,\]]", //...))'
 
 run_dir=""
+has_flock=0
+missing_reported=0
 
 log() { printf 'lint-gate: %s\n' "$*" >&2; }
 
@@ -77,10 +79,10 @@ remove_run() {
   }
 }
 
-# cleanup runs on every exit. It leaves the exit status alone.
+# cleanup runs on every exit, preserving failures and reporting cleanup errors.
 cleanup() {
+  local status=$? pid tick
   trap '' INT TERM HUP
-  local pid tick
   for pid in $(jobs -p); do
     kill -TERM "$pid" 2>/dev/null
     for ((tick = 0; tick < 600; tick++)); do
@@ -90,7 +92,20 @@ cleanup() {
     kill -KILL "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
   done
-  [[ -z "$run_dir" ]] || remove_run "$run_dir"
+  if [[ -n "$run_dir" && -d "$run_dir" ]]; then
+    # Without ps, ask Bazel to stop its own server before removing its base.
+    if ! command -v ps >/dev/null 2>&1; then
+      if ! "${BAZEL:-bazel}" --output_base="$run_dir/ob" shutdown 9>&- >/dev/null 2>&1; then
+        log "cleanup error: could not shut down the Bazel server of $run_dir/ob"
+        ((status != 0)) || status=2
+        exit "$status"
+      fi
+    fi
+    remove_run "$run_dir" || { ((status != 0)) || status=2; }
+  elif [[ -n "$run_dir" ]]; then
+    check_run_dir || { ((status != 0)) || status=2; }
+  fi
+  exit "$status"
 }
 
 # sweep_runs removes the build folders that dead runs left under $1. A folder
@@ -101,24 +116,54 @@ sweep_runs() {
     [[ -d "$dir" && ! -L "$dir" && -O "$dir" ]] || continue
     [[ "${dir##*/}" =~ ^run-([0-9]+)\.[A-Za-z0-9]+$ ]] || continue
     owner=${BASH_REMATCH[1]}
-    # The command line guards against a reused PID.
-    [[ "$(ps -ww -o args= -p "$owner" 2>/dev/null)" != *lint-gate.sh* ]] || continue
+    [[ "$dir" != "$run_dir" ]] || continue
     if [[ ! -f "$dir/$marker" ]]; then
-      # A run that died before it could mark its folder left it empty.
+      # Setup and sweep share a root lock when flock is available.
       rmdir "$dir" 2>/dev/null
       continue
     fi
-    [[ -z "$(bazel_pids "$dir/ob" client)" ]] || continue
-    log "removing the build folder of a dead run: $dir"
-    remove_run "$dir"
+    if ((has_flock)); then
+      # Hold the probe lock through removal; failure is conservatively live.
+      (
+        exec 7<"$dir/$marker" || exit 1
+        flock -n 7 || exit 1
+        sweep_run "$dir" "$owner"
+      )
+    else
+      sweep_run "$dir" "$owner"
+    fi
   done
+}
+
+# sweep_run checks legacy process liveness and removes a dead run.
+sweep_run() {
+  local dir=$1 owner=$2
+  # The command line guards against a reused PID.
+  [[ "$(ps -ww -o args= -p "$owner" 2>/dev/null)" != *lint-gate.sh* ]] || return
+  [[ -z "$(bazel_pids "$dir/ob" client)" ]] || return
+  log "removing the build folder of a dead run: $dir"
+  remove_run "$dir"
+}
+
+# Report a missing build folder once, before any later Bazel call recreates it.
+check_run_dir() {
+  [[ -d "$run_dir" ]] && return 0
+  if ((missing_reported == 0)); then
+    log "build folder disappeared during the run: $run_dir"
+    missing_reported=1
+  fi
+  return 2
 }
 
 # run_bazel runs bazel against this run's output base. It runs in the
 # background so that a signal reaches the traps while bazel is still working.
 run_bazel() {
-  "${BAZEL:-bazel}" --output_base="$run_dir/ob" "$@" &
-  wait "$!"
+  local rc=0
+  check_run_dir || return 2
+  "${BAZEL:-bazel}" --output_base="$run_dir/ob" "$@" 9>&- &
+  wait "$!" || rc=$?
+  check_run_dir || return 2
+  return "$rc"
 }
 
 # has_build_tag reports whether the //go:build line of file $1 requires or
@@ -200,10 +245,24 @@ main() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
+  if command -v flock >/dev/null 2>&1; then
+    has_flock=1
+    # Serialize folder creation and sweeping to close the interval before the
+    # new marker is locked. This lock is released before Bazel starts.
+    exec 8>"$root/.lint-gate-sweep.lock" || exit 2
+    flock -x 8 || exit 2
+  fi
   run_dir=$(mktemp -d "$root/run-$$.XXXXXX") || exit 2
-  : >"$run_dir/$marker" || exit 2
+  exec 9>"$run_dir/$marker" || exit 2
+  if ((has_flock)); then
+    flock -x 9 || exit 2
+  fi
 
   sweep_runs "$root"
+  if ((has_flock)); then
+    flock -u 8
+    exec 8>&-
+  fi
 
   check_unlisted || listing=$?
   # bazel-* links in the checkout would point into the folder this run removes,

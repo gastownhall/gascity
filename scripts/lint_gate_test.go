@@ -54,6 +54,7 @@ case "$command" in
     exit "${FAKE_QUERY_RC:-0}"
     ;;
   build)
+    if [[ -n "${FAKE_REMOVE_RUN:-}" ]]; then chmod -R u+w "${ob%/ob}"; rm -rf "${ob%/ob}"; fi
     if [[ -n "${FAKE_BUILD_READY:-}" ]]; then
       echo $$ >>"$FAKE_STATE/clients"
       mkfifo "$ob/client.fifo"
@@ -63,6 +64,7 @@ case "$command" in
     exit "${FAKE_BUILD_RC:-0}"
     ;;
   test) exit "${FAKE_TEST_RC:-0}" ;;
+  shutdown) kill "$(cat "$ob/server.pid")" 2>/dev/null; exit 0 ;;
 esac
 exit 64
 `
@@ -476,6 +478,89 @@ func TestLintGateLeavesALiveRunAlone(t *testing.T) {
 				t.Errorf("the live run's server was stopped:\n%s", output)
 			}
 		})
+	}
+}
+
+// toolPath supplies the usual shell tools while omitting selected programs.
+func toolPath(t *testing.T, omit ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	missing := map[string]bool{}
+	for _, name := range omit {
+		missing[name] = true
+	}
+	for _, name := range []string{"bash", "dirname", "mkdir", "chmod", "mkfifo", "cat", "git", "sort", "comm", "sed", "grep", "id", "mktemp", "rm", "rmdir", "sleep", "ps", "flock"} {
+		if missing[name] {
+			continue
+		}
+		path, err := exec.LookPath(name)
+		if err != nil {
+			if name == "flock" {
+				continue
+			}
+			t.Fatalf("find %s: %v", name, err)
+		}
+		if err := os.Symlink(path, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestLintGateLockedRunSurvivesInvisibleProcesses(t *testing.T) {
+	if _, err := exec.LookPath("flock"); err != nil {
+		t.Skip("flock unavailable")
+	}
+	first := newLintGateFixture(t, "")
+	second := newLintGateFixture(t, first.root)
+	cmd, output := first.startBlocked()
+	alive := first.runDirs()[0]
+	path := toolPath(t, "ps")
+	if err := os.WriteFile(filepath.Join(path, "ps"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code, log := second.run("PATH=" + path); code != 0 {
+		t.Fatalf("second exit %d: %s", code, log)
+	}
+	if _, err := os.Stat(alive); err != nil {
+		t.Fatalf("live folder removed: %v", err)
+	}
+	client := filepath.Join(alive, "ob", "client.fifo")
+	pipe, err := os.OpenFile(client, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = pipe.WriteString("done\n")
+	_ = pipe.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("first run: %v: %s", err, output())
+	}
+	first.assertNothingLeft(output())
+}
+
+func TestLintGateWithoutPS(t *testing.T) {
+	f := newLintGateFixture(t, "")
+	path := toolPath(t, "ps")
+	if code, output := f.run("PATH=" + path); code != 0 {
+		t.Fatalf("exit %d: %s", code, output)
+	}
+	f.assertNothingLeft("")
+}
+
+func TestLintGateWithoutFlock(t *testing.T) {
+	f := newLintGateFixture(t, "")
+	path := toolPath(t, "flock", "ps")
+	if code, output := f.run("PATH=" + path); code != 0 {
+		t.Fatalf("exit %d: %s", code, output)
+	}
+	f.assertNothingLeft("")
+}
+
+func TestLintGateReportsMissingRunFolder(t *testing.T) {
+	f := newLintGateFixture(t, "")
+	code, output := f.run("FAKE_REMOVE_RUN=1")
+	if code == 0 || !strings.Contains(output, "build folder disappeared") {
+		t.Fatalf("exit %d, output %s", code, output)
 	}
 }
 
