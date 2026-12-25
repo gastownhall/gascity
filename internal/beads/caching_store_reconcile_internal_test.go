@@ -1,9 +1,11 @@
 package beads
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"strings"
 	"sync"
 	"testing"
@@ -471,6 +473,34 @@ func TestRunReconciliationLogsSuccess(t *testing.T) {
 	}
 }
 
+// TestWithLoggerTakesTheCacheLog asserts WithLogger routes the cache's log
+// lines, its reconcile heartbeat and its problems alike, to the injected
+// logger and none to the standard logger.
+func TestWithLoggerTakesTheCacheLog(t *testing.T) {
+	std := captureLog(t)
+	var own bytes.Buffer
+
+	mem := NewMemStore()
+	if _, err := mem.Create(Bead{Title: "heartbeat target"}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	cs := NewCachingStoreForTest(mem, nil, WithLogger(log.New(&own, "", 0)))
+	if err := cs.Prime(t.Context()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	cs.runReconciliation()
+	cs.recordProblem("test op", errors.New("boom"))
+
+	for _, want := range []string{"beads cache: reconciled", "beads cache: test op: boom"} {
+		if !strings.Contains(own.String(), want) {
+			t.Errorf("injected logger missing %q; got:\n%s", want, own.String())
+		}
+	}
+	if std.Len() != 0 {
+		t.Errorf("standard logger got cache lines despite WithLogger:\n%s", std.String())
+	}
+}
+
 // TestRunReconciliationLogRateLimited asserts the success log line is
 // rate-limited to cacheReconcileSuccessLogWindow (one minute). Two
 // back-to-back reconciles emit exactly one line.
@@ -812,7 +842,7 @@ func TestPrimeFailureThenReconcileConverges(t *testing.T) {
 // The controller feeds every bead event on the bus — including the cache's own
 // cache-reconcile emissions — straight back into ApplyEvent on the same store.
 func TestUnchangedStatusEventDoesNotReopenTheReconcileLoop(t *testing.T) {
-	mem := NewMemStore()
+	mem := unprojectedMemStore{NewMemStore()}
 	blocker, err := mem.Create(Bead{Title: "blocker"})
 	if err != nil {
 		t.Fatalf("Create blocker: %v", err)

@@ -102,6 +102,10 @@ type LoadOptions struct {
 	// AllowMissingProviderReferences leaves provider-reference catalog errors
 	// non-fatal for repair tools that need to inspect broken configs.
 	AllowMissingProviderReferences bool
+	// AllowRefusedProviders loads a city with providers or agents no launch
+	// accepts, such as contradictory permission settings, for an edit that may
+	// correct them. ResolvedProviders stays nil then.
+	AllowRefusedProviders bool
 	// SkipRevisionSnapshot declines the load-time revision snapshot, which
 	// content-hashes every pack directory so that a later Revision() call can
 	// compare against the config as it was loaded.
@@ -732,6 +736,9 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 	if err := ValidateGitHubPRMonitors(root); err != nil {
 		return nil, nil, err
 	}
+	if err := ValidateK8sSecretProjection(root, path); err != nil {
+		return nil, nil, err
+	}
 
 	// Validate all duration strings in the fully-merged config.
 	prov.Warnings = append(prov.Warnings, ValidateDurations(root, path)...)
@@ -771,7 +778,7 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 	// they fail at config load rather than at session spawn. If the
 	// cache cannot be built, emit a warning and leave the cache nil —
 	// callers can still fall back to ResolveProvider per lookup.
-	if err := BuildResolvedProviderCache(root); err != nil {
+	if err := BuildResolvedProviderCache(root); err != nil && !opts.AllowRefusedProviders {
 		return nil, nil, fmt.Errorf("%s: provider cache build failed: %w", path, err)
 	}
 
@@ -1324,6 +1331,9 @@ func mergeFragment(base, fragment *City, fragMeta toml.MetaData, fragPath string
 	}
 	if fragMeta.IsDefined("maintenance") {
 		base.Maintenance = fragment.Maintenance
+	}
+	if fragMeta.IsDefined("stalled_beads") {
+		base.StalledBeads = fragment.StalledBeads
 	}
 	if fragMeta.IsDefined("agent_defaults") || fragMeta.IsDefined("agents") {
 		mergeAgentDefaults(&base.AgentDefaults, fragment.AgentDefaults, fragPath, prov)

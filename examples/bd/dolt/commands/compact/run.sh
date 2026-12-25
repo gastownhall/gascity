@@ -19,6 +19,16 @@
 #      table there and leaves the row uncommitted).
 #   1. Pre-flight: record row counts and value hashes for all user tables and
 #      require HEAD to remain stable across a bounded retry loop.
+#   1a. Pin the stable pre-flight HEAD to a Dolt branch
+#      (__gc_compact_preflight_<db>) BEFORE the mutating reset. Flatten
+#      orphans that commit (the flatten commit's parent becomes the
+#      gc-compact-base watermark, not the previous HEAD), and managed
+#      auto-GC then collects it. Without the pin, DOLT_DIFF_STAT/DOLT_DIFF
+#      against the recorded preflight hash fail with "target commit not
+#      found" and operators cannot prove row preservation (hq 2026-09-17 /
+#      ga-f5n). The pin is dropped only once post-flatten integrity passes,
+#      just before full GC so GC can reclaim the orphaned graph; quarantine
+#      and writer-race defer keep it.
 #   2. Soft-reset to the history-provenance watermark (the gc-compact-base
 #      tag; see "History protection" below); all data stays staged.
 #   3. Commit everything as a single "compaction: flatten history" commit.
@@ -36,17 +46,20 @@
 #      otherwise looks identical to the ambiguous gain+drift corruption signal.
 #      Quarantining that false positive blocks all future GC of the db and
 #      starves DOLT_GC until host memory is exhausted. So, mirroring the remote-
-#      push path's HEAD-stability defer, gain+drift, row-count-decrease, and
-#      same-count value-hash-drift cases are downgraded from a blocking
-#      quarantine to a skip-and-retry-next-run ONLY when a concurrent writer is
-#      proven. A writer is proven (and distinguished from the flatten's OWN
-#      commit) when either HEAD captured immediately before the mutating reset
-#      differs from the stable pre-flight HEAD (a writer landed in the
-#      preflight->reset window, before the flatten committed), or HEAD captured
-#      after verify moved past the flatten's own commit (a writer landed
-#      during/after verify). All other failures — and any of those signatures
-#      with a stable HEAD — still quarantine. Probe failure leaves the race
-#      unproven and quarantines.
+#      push path's HEAD-stability defer, gain+drift, row-count-decrease,
+#      same-count value-hash-drift, and the mixed INSERT+UPDATE of gain+drift
+#      on some tables plus same-count hash drift on others are downgraded from
+#      a blocking quarantine to a skip-and-retry-next-run ONLY when a concurrent
+#      writer is proven. Busy databases produce that mixed signature on every
+#      flatten (hq 2026-09-02 / ga-mku): append-only tables gain rows while
+#      update-in-place tables keep their count and drift their hash. A writer
+#      is proven (and distinguished from the flatten's OWN commit) when either
+#      HEAD captured immediately before the mutating reset differs from the
+#      stable pre-flight HEAD (a writer landed in the preflight->reset window,
+#      before the flatten committed), or HEAD captured after verify moved past
+#      the flatten's own commit (a writer landed during/after verify). All
+#      other failures — and any of those signatures with a stable HEAD — still
+#      quarantine. Probe failure leaves the race unproven and quarantines.
 #   4b. Committed-root drift gate. When per-table verification passed but the
 #      whole-database hash still drifted, DOLT_DIFF_STAT names the tables that
 #      differ across the flatten. Drift is benign only when every named table
@@ -58,6 +71,12 @@
 # Remote push failures are recorded in compact-pending-push markers and do not
 # fail local compaction. Later runs retry those markers before threshold skips,
 # and unverified remote heads must become ancestry-verifiable before push.
+# A push is reported as pushed (and its marker cleared) only after the remote-
+# tracking ref is re-probed and matches the local tip; a zero exit whose tip did
+# not move keeps the marker and fails the run. A marker older than
+# GC_DOLT_COMPACT_PENDING_PUSH_MAX_AGE_SECS gets one final automatic retry and,
+# if that does not clear it, a single operator alert (see
+# ensure_remote_push_retry_fresh).
 # A database marked .no-sync (same marker the sync and pull commands honor) has
 # no remote phase at all: it is never fetched or pushed, never gets a
 # pending-push marker, and an existing one is cleared so it cannot block flatten.
@@ -128,8 +147,12 @@
 #                     discovery. Shared with the health command; the
 #                     default lives in runtime.sh.
 #   GC_DOLT_COMPACT_PENDING_PUSH_MAX_AGE_SECS
-#     (default: 172800) — maximum age for automatic pending remote-push retry.
-#                       Older markers require manual review before push.
+#     (default: 172800) — age past which a pending remote-push marker gets one
+#                       final automatic retry. If that retry does not clear
+#                       the marker the run fails and alerts the operator
+#                       (subject to GC_DOLT_COMPACT_RENOTIFY_BACKSTOP_SECS);
+#                       removing the marker or its .retry-state sidecar
+#                       grants another automatic retry.
 #   GC_DOLT_COMPACT_RENOTIFY_BACKSTOP_SECS
 #     (default: 86400) — once a quarantine, pending-push, or pending-gc
 #                       marker has mailed an alert for an unchanged reason,
@@ -677,6 +700,82 @@ valid_branch_name() {
       ;;
     *) return 1 ;;
   esac
+}
+
+# preflight_evidence_ref DB — Dolt branch that keeps the pre-flight HEAD
+# reachable across flatten + auto-GC. Name is ASCII-safe: valid_database_name
+# already rejects anything outside [A-Za-z0-9_-].
+preflight_evidence_ref() {
+  _pe_db="$1"
+  valid_database_name "$_pe_db" || return 1
+  printf '__gc_compact_preflight_%s' "$_pe_db"
+}
+
+# pin_preflight_evidence DB HEAD — force-create the evidence branch at HEAD
+# before flatten. Fail closed: flattening without a pin is how the preflight
+# commit becomes unreviewable.
+pin_preflight_evidence() {
+  _pe_db="$1"
+  _pe_head="$2"
+  case "$_pe_head" in
+    ''|*[!A-Za-z0-9]*)
+      printf 'compact: db=%s preflight HEAD %s is not a pin-able commit id — aborting before flatten\n' \
+        "$_pe_db" "${_pe_head:-<empty>}" >&2
+      return 1
+      ;;
+  esac
+  flatten_preflight_ref=$(preflight_evidence_ref "$_pe_db") || {
+    printf 'compact: db=%s cannot derive preflight evidence branch name — aborting before flatten\n' \
+      "$_pe_db" >&2
+    return 1
+  }
+  valid_branch_name "$flatten_preflight_ref" || {
+    printf 'compact: db=%s preflight evidence branch %s is not a valid branch name — aborting before flatten\n' \
+      "$_pe_db" "$flatten_preflight_ref" >&2
+    flatten_preflight_ref=""
+    return 1
+  }
+  _pe_err=$(mktemp)
+  if ! dolt_query "$_pe_db" \
+    "CALL DOLT_BRANCH('-f', '$flatten_preflight_ref', '$_pe_head')" \
+    >/dev/null 2>"$_pe_err"; then
+    printf 'compact: db=%s failed to pin preflight HEAD=%s at branch %s — aborting before flatten so evidence stays reachable\n' \
+      "$_pe_db" "$_pe_head" "$flatten_preflight_ref" >&2
+    emit_error_file "$_pe_db" "$_pe_err"
+    rm -f "$_pe_err"
+    flatten_preflight_ref=""
+    return 1
+  fi
+  rm -f "$_pe_err"
+  printf 'compact: db=%s pinned preflight HEAD=%s at branch %s so flatten cannot GC the evidence commit\n' \
+    "$_pe_db" "$_pe_head" "$flatten_preflight_ref"
+  return 0
+}
+
+# unpin_preflight_evidence DB — drop the evidence branch once preservation is
+# proven (post-flatten integrity passed, or a quarantine auto-clear proved it),
+# ahead of full GC so GC can reclaim the orphaned graph. Best-effort: a missing
+# branch must not fail the compact run.
+unpin_preflight_evidence() {
+  _ue_db="$1"
+  _ue_ref=$(preflight_evidence_ref "$_ue_db") || return 0
+  valid_branch_name "$_ue_ref" || return 0
+  _ue_err=$(mktemp)
+  dolt_query "$_ue_db" "CALL DOLT_BRANCH('-D', '$_ue_ref')" \
+    >/dev/null 2>"$_ue_err" || true
+  rm -f "$_ue_err"
+  return 0
+}
+
+# preflight_diff_from HEAD — prefer the pinned evidence branch for
+# DOLT_DIFF / DOLT_DIFF_STAT so proofs survive flatten even if the raw
+# commit hash has already dropped out of dolt_log.
+preflight_diff_from() {
+  if [ -n "${flatten_preflight_ref:-}" ]; then
+    printf '%s' "$flatten_preflight_ref"
+  else
+    printf '%s' "$1"
+  fi
 }
 
 refspec_env_value() {
@@ -1366,6 +1465,17 @@ remote_branch_head() {
   valid_branch_name "$branch" || return 1
   query_single_cell "$db" "remote HEAD probe failed" \
     "SELECT hash FROM dolt_remote_branches WHERE name = 'remotes/$remote/$branch'"
+}
+
+# local_branch_head — tip of the local branch a push sends. Probed immediately
+# before the push so push_remote_after_compaction can verify afterwards that
+# the remote-tracking ref landed on exactly that commit.
+local_branch_head() {
+  db="$1"
+  branch="$2"
+  valid_branch_name "$branch" || return 1
+  query_single_cell "$db" "local branch HEAD probe failed" \
+    "SELECT hash FROM dolt_branches WHERE name = '$branch'"
 }
 
 commit_exists_in_local_log() {
@@ -2287,11 +2397,12 @@ print_existing_quarantine_marker() {
   reason="$3"
   created_at="$4"
 
-  printf 'compact: db=%s integrity quarantine marker exists at %s reason=%s created_at=%s%s%s%s%s%s%s%s%s%s%s%s%s — manual intervention required before compaction or GC\n' \
+  printf 'compact: db=%s integrity quarantine marker exists at %s reason=%s created_at=%s%s%s%s%s%s%s%s%s%s%s%s%s%s — manual intervention required before compaction or GC\n' \
     "$db" "$marker" "${reason:-<unknown>}" "${created_at:-<unknown>}" \
     "$(compact_marker_summary_value "$quarantine_dir" "$db" integrity_table_drift)" \
     "$(compact_marker_summary_value "$quarantine_dir" "$db" database_value_hash_drift)" \
     "$(compact_marker_summary_value "$quarantine_dir" "$db" flatten_preflight_head)" \
+    "$(compact_marker_summary_value "$quarantine_dir" "$db" flatten_preflight_ref)" \
     "$(compact_marker_summary_value "$quarantine_dir" "$db" flatten_pre_reset_head)" \
     "$(compact_marker_summary_value "$quarantine_dir" "$db" flatten_head)" \
     "$(compact_marker_summary_value "$quarantine_dir" "$db" flatten_post_verify_head)" \
@@ -2306,7 +2417,7 @@ print_existing_quarantine_marker() {
       "$db" "$(live_gate_data_dir_entry "$db")" "$db" "$(compact_marker_value "$quarantine_dir" "$db" live_gate_pre_compaction_head || true)" "$marker" "$db" >&2
     return 0
   fi
-  printf 'compact: db=%s quarantine recovery: keep marker unless git status is clean, the Dolt server is reachable, live bead queries are healthy, and marker diff/hash evidence proves no data loss; then remove %s and rerun gc dolt compact --gc-only --only-db %s\n' \
+  printf 'compact: db=%s quarantine recovery: keep marker unless git status is clean, the Dolt server is reachable, live bead queries are healthy, and marker diff/hash evidence proves no data loss (DOLT_DIFF_STAT the flatten_preflight_ref branch against flatten_head when the raw preflight hash is gone); then remove %s and rerun gc dolt compact --gc-only --only-db %s\n' \
     "$db" "$marker" "$db" >&2
 }
 
@@ -2317,6 +2428,7 @@ write_quarantine_marker() {
 
   write_compact_marker "$quarantine_dir" "$db" "$reason" \
     "flatten_preflight_head=${head:-}" \
+    "flatten_preflight_ref=${flatten_preflight_ref:-}" \
     "flatten_pre_reset_head=${head_before_reset:-}" \
     "flatten_head=${flatten_head:-}" \
     "flatten_post_verify_head=${post_verify_head:-}" \
@@ -2350,13 +2462,90 @@ compact_marker_created_at_epoch() {
   parse_compact_timestamp "$created_at"
 }
 
+# Stale pending-push bookkeeping. A marker older than pending_push_max_age_secs
+# used to be refused forever ("manual review required"), so a push that died
+# once to a transient failure (e.g. the managed sql-server's read_timeout)
+# stayed stranded until a human noticed. The gate now grants ONE automatic
+# retry before it fails closed. That retry bookkeeping lives in a sidecar next
+# to the marker (<marker>.retry-state) rather than in the marker itself,
+# because a failed retry rewrites the marker (write_compact_marker preserves
+# only created_at) and would erase any in-marker field. The sidecar is bound
+# to the marker it describes through marker_created_at, so a marker that is
+# removed and later re-created starts over with a fresh retry;
+# clear_compact_marker drops the sidecar with the marker, and removing just
+# the sidecar grants another automatic retry. Alerting stays with the shared
+# marker_should_notify / record_marker_notify_state bookkeeping — this gate
+# only decides whether a retry is still owed.
+pending_push_retry_state_path() {
+  printf '%s/%s.retry-state\n' "$1" "$2"
+}
+
+pending_push_retry_state_value() {
+  _rs_state=$(pending_push_retry_state_path "$1" "$2")
+  [ -f "$_rs_state" ] && [ -r "$_rs_state" ] || return 1
+  awk -v prefix="$3=" 'index($0, prefix) == 1 { print substr($0, length(prefix) + 1); exit }' "$_rs_state"
+}
+
+# pending_push_retry_state_current DIR DB
+#   True when the sidecar describes the marker currently on disk (same
+#   created_at). Anything else counts as no state at all.
+pending_push_retry_state_current() {
+  _rs_marker_created=$(compact_marker_value "$1" "$2" created_at || true)
+  _rs_state_created=$(pending_push_retry_state_value "$1" "$2" marker_created_at || true)
+  [ -n "$_rs_marker_created" ] && [ "$_rs_marker_created" = "$_rs_state_created" ]
+}
+
+pending_push_stale_retry_attempted() {
+  pending_push_retry_state_current "$1" "$2" || return 1
+  [ "$(pending_push_retry_state_value "$1" "$2" stale_retry_attempted || true)" = "1" ]
+}
+
+# record_pending_push_retry_state DIR DB
+#   Stamps the single automatic retry for the marker currently on disk. A
+#   write failure is a silent no-op — bookkeeping must never block compaction
+#   (worst case one extra retry, never a stranded push).
+record_pending_push_retry_state() {
+  dir="$1"
+  db="$2"
+
+  _rs_marker_created=$(compact_marker_value "$dir" "$db" created_at || true)
+  [ -n "$_rs_marker_created" ] || return 0
+
+  _rs_attempted_at=""
+  if pending_push_retry_state_current "$dir" "$db"; then
+    _rs_attempted_at=$(pending_push_retry_state_value "$dir" "$db" stale_retry_at || true)
+  fi
+  [ -n "$_rs_attempted_at" ] || _rs_attempted_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+  _rs_old_umask=$(umask)
+  umask 077
+  _rs_tmp=$(mktemp "$dir/$db.retry-state.tmp.XXXXXX") || {
+    umask "$_rs_old_umask"
+    return 0
+  }
+  umask "$_rs_old_umask"
+  if ! {
+    printf 'db=%s\n' "$db"
+    printf 'marker_created_at=%s\n' "$_rs_marker_created"
+    printf 'stale_retry_attempted=%s\n' 1
+    printf 'stale_retry_at=%s\n' "$_rs_attempted_at"
+  } > "$_rs_tmp" 2>/dev/null; then
+    rm -f "$_rs_tmp"
+    return 0
+  fi
+  mv -f "$_rs_tmp" "$(pending_push_retry_state_path "$dir" "$db")" || rm -f "$_rs_tmp"
+  return 0
+}
+
 # ensure_remote_push_retry_fresh DIR DB MARKER_LABEL
-#   Gates an automatic remote-push retry on marker age: markers older than
-#   pending_push_max_age_secs fail the retry and alert. The alert event
-#   fires every cycle; the alert mail is gated by marker_should_notify so
-#   an unresolved stale marker pages on first detection and then again only
-#   after the renotify backstop elapses, instead of on every single cycle
-#   (previously: unconditional mail on every invocation past max-age).
+#   Age gate for a deferred remote push. Fresh markers retry every run. A
+#   marker past pending_push_max_age_secs gets exactly one automatic retry
+#   (return 0 once); when it is still present on the next run the gate fails
+#   closed with the manual-review message and alerts. The alert event fires
+#   every cycle; the alert mail is gated by marker_should_notify so a stranded
+#   marker pages on first detection and then again only after the renotify
+#   backstop elapses, instead of on every single cycle. Dry runs report the
+#   decision without consuming the retry, recording state, or alerting.
 ensure_remote_push_retry_fresh() {
   dir="$1"
   db="$2"
@@ -2373,28 +2562,48 @@ ensure_remote_push_retry_fresh() {
   if [ "$age_secs" -lt 0 ]; then
     age_secs=0
   fi
-  if [ "$age_secs" -gt "$pending_push_max_age_secs" ]; then
-    printf 'compact: db=%s %s marker is stale age=%ss max_age=%ss — manual review required before remote push retry\n' \
-      "$db" "$marker_label" "$age_secs" "$pending_push_max_age_secs" >&2
-    stale_reason="$marker_label marker is stale"
-    stale_marker_path=$(compact_marker_path "$dir" "$db")
-    stale_marker_type=$(basename "$dir")
-    stale_created_at=$(compact_marker_value "$dir" "$db" created_at || true)
-    emit_compact_quarantine_event "$db" "$stale_marker_type" "$stale_marker_path" "$stale_reason" "$stale_created_at"
-    if marker_should_notify "$dir" "$db" "$stale_reason" "$compact_renotify_backstop_secs"; then
-      stale_seen_count=$(compact_notify_state_value "$dir" "$db" seen_count || true)
-      case "$stale_seen_count" in ''|*[!0-9]*) stale_seen_count=0 ;; esac
-      if mail_compact_quarantine_alert "$db" "$stale_marker_type" "$stale_marker_path" "$stale_reason age=${age_secs}s seen=$((stale_seen_count + 1))" "$stale_created_at"; then
-        record_marker_notify_state "$dir" "$db" "$stale_reason" 1
-      else
-        record_marker_notify_state "$dir" "$db" "$stale_reason" 0
-      fi
-    else
-      record_marker_notify_state "$dir" "$db" "$stale_reason" 0
+  if [ "$age_secs" -le "$pending_push_max_age_secs" ]; then
+    return 0
+  fi
+
+  if ! pending_push_stale_retry_attempted "$dir" "$db"; then
+    if [ -n "$dry_run" ]; then
+      printf 'compact: db=%s %s marker is stale age=%ss max_age=%ss — dry-run (would attempt one automatic remote push retry before manual review)\n' \
+        "$db" "$marker_label" "$age_secs" "$pending_push_max_age_secs" >&2
+      return 0
     fi
+    printf 'compact: db=%s %s marker is stale age=%ss max_age=%ss — attempting one automatic remote push retry before manual review\n' \
+      "$db" "$marker_label" "$age_secs" "$pending_push_max_age_secs" >&2
+    record_pending_push_retry_state "$dir" "$db"
+    return 0
+  fi
+
+  stale_reason="$marker_label marker is stale"
+  stale_marker_path=$(compact_marker_path "$dir" "$db")
+  stale_marker_type=$(basename "$dir")
+  stale_created_at=$(compact_marker_value "$dir" "$db" created_at || true)
+  stale_state_path=$(pending_push_retry_state_path "$dir" "$db")
+  stale_retry_at=$(pending_push_retry_state_value "$dir" "$db" stale_retry_at || true)
+  printf 'compact: db=%s %s marker is stale age=%ss max_age=%ss and the automatic retry at %s did not clear it — manual review required before remote push retry (remove %s to grant another automatic retry)\n' \
+    "$db" "$marker_label" "$age_secs" "$pending_push_max_age_secs" "${stale_retry_at:-<unknown>}" "$stale_state_path" >&2
+  if [ -n "$dry_run" ]; then
     return 1
   fi
-  return 0
+  emit_compact_quarantine_event "$db" "$stale_marker_type" "$stale_marker_path" "$stale_reason" "$stale_created_at"
+  if marker_should_notify "$dir" "$db" "$stale_reason" "$compact_renotify_backstop_secs"; then
+    stale_seen_count=$(compact_notify_state_value "$dir" "$db" seen_count || true)
+    case "$stale_seen_count" in ''|*[!0-9]*) stale_seen_count=0 ;; esac
+    if mail_compact_quarantine_alert "$db" "$stale_marker_type" "$stale_marker_path" "$stale_reason age=${age_secs}s seen=$((stale_seen_count + 1))" "$stale_created_at"; then
+      record_marker_notify_state "$dir" "$db" "$stale_reason" 1
+    else
+      record_marker_notify_state "$dir" "$db" "$stale_reason" 0 "$quarantine_notify_error"
+    fi
+  else
+    printf 'compact: db=%s %s stale-marker alert already sent at %s — not re-alerting until the renotify backstop elapses\n' \
+      "$db" "$marker_label" "$(compact_notify_state_value "$dir" "$db" last_notified_ts || true)" >&2
+    record_marker_notify_state "$dir" "$db" "$stale_reason" 0
+  fi
+  return 1
 }
 
 recover_legacy_pending_push_contract() {
@@ -2466,7 +2675,7 @@ recover_legacy_pending_push_contract() {
 clear_compact_marker() {
   dir="$1"
   db="$2"
-  rm -f "$(compact_marker_path "$dir" "$db")"
+  rm -f "$(compact_marker_path "$dir" "$db")" "$(pending_push_retry_state_path "$dir" "$db")"
 }
 
 # explain_full_gc_cancellation DB ERR_FILE ELAPSED
@@ -2957,6 +3166,26 @@ push_remote_after_compaction() {
     fi
   fi
 
+  # Capture the tip about to be pushed so the post-push verification below
+  # compares against exactly that commit. With no local tip there is nothing
+  # to verify a push against, so defer rather than push blind.
+  if ! local_push_head=$(local_branch_head "$db" "$local_branch"); then
+    printf 'compact: db=%s remote=%s local branch=%s HEAD probe failed before push after local compaction\n' \
+      "$db" "$remote" "$local_branch" >&2
+    write_pending_push_marker "$db" "$remote" "$expected_remote_head" "$expected_remote_head_verified" "$compacted_from_head" \
+      "flatten and full GC succeeded but local HEAD probe before push failed" "$local_branch" "$remote_branch" || return 1
+    return 0
+  fi
+  case "$local_push_head" in
+    ''|*[!A-Za-z0-9]*)
+      printf 'compact: db=%s remote=%s local branch=%s returned invalid HEAD=%s before push — fail\n' \
+        "$db" "$remote" "$local_branch" "${local_push_head:-<empty>}" >&2
+      write_pending_push_marker "$db" "$remote" "$expected_remote_head" "$expected_remote_head_verified" "$compacted_from_head" \
+        "flatten and full GC succeeded but local HEAD before push was invalid" "$local_branch" "$remote_branch" || return 1
+      return 0
+      ;;
+  esac
+
   push_rc=0
   push_err_tmp=$(mktemp)
   push_remote_refspec "$db" "$remote" "$local_branch" "$remote_branch" >/dev/null 2>"$push_err_tmp" || push_rc=$?
@@ -2970,8 +3199,44 @@ push_remote_after_compaction() {
     return 0
   fi
   rm -f "$push_err_tmp"
+
+  # A zero exit is not proof the push landed. DOLT_PUSH advances the
+  # remotes/<remote>/<branch> tracking ref only once the remote has accepted
+  # the push, so re-probing it (no second fetch: the tracking ref is local
+  # state, and DOLT_FETCH carries the #2361 crash risk) separates a push that
+  # completed from one the proxied client abandoned with rc=0 — e.g. when the
+  # managed sql-server's read_timeout killed the connection mid-push. Such a
+  # push used to be reported as "pushed" with its marker cleared, leaving the
+  # remote silently diverged. Mismatch and probe failure both keep the push
+  # pending and fail the run so the caller's failure path surfaces it.
+  if ! pushed_remote_head=$(remote_branch_head "$db" "$remote" "$remote_branch"); then
+    printf 'compact: db=%s remote=%s HEAD probe failed after push rc=0 — push unverified, remote push stays pending\n' \
+      "$db" "$remote" >&2
+    write_pending_push_marker "$db" "$remote" "$expected_remote_head" "$expected_remote_head_verified" "$compacted_from_head" \
+      "remote push reported success but remote HEAD probe after push failed" "$local_branch" "$remote_branch" || return 1
+    return 1
+  fi
+  if [ "$pushed_remote_head" != "$local_push_head" ]; then
+    printf 'compact: db=%s remote=%s push reported success rc=0 but remote HEAD=%s does not match local HEAD=%s — push did not land, remote push stays pending\n' \
+      "$db" "$remote" "${pushed_remote_head:-<empty>}" "$local_push_head" >&2
+    unmoved_remote_head="$pushed_remote_head"
+    unmoved_remote_head_verified=0
+    case "$unmoved_remote_head" in
+      *[!A-Za-z0-9]*)
+        unmoved_remote_head=""
+        ;;
+      *)
+        if [ "$unmoved_remote_head" = "$expected_remote_head" ]; then
+          unmoved_remote_head_verified="$expected_remote_head_verified"
+        fi
+        ;;
+    esac
+    write_pending_push_marker "$db" "$remote" "$unmoved_remote_head" "$unmoved_remote_head_verified" "$compacted_from_head" \
+      "remote push reported success but remote HEAD did not move" "$local_branch" "$remote_branch" || return 1
+    return 1
+  fi
   clear_compact_marker "${push_marker_dir:-$pending_push_dir}" "${push_marker_key:-$db}"
-  printf 'compact: db=%s remote=%s pushed compacted %s\n' "$db" "$remote" "$remote_branch"
+  printf 'compact: db=%s remote=%s pushed compacted %s remote_head=%s\n' "$db" "$remote" "$remote_branch" "$pushed_remote_head"
   return 0
 }
 
@@ -3405,6 +3670,33 @@ compact_shared_history_database() {
   run_bare_gc "$db" "shared-history bare GC"
 }
 
+# writer_race_gain_drift_deferrable DB — true when the post-flatten verify
+# failure is a HEAD-proven writer race whose signature is row-count gain plus
+# hash drift, optionally mixed with same-count hash drift on other tables, and
+# nothing else (no row decrease, table-list change or probe failure). The
+# mixed INSERT+UPDATE case additionally requires DOLT_DIFF to prove every
+# same-count drifted table additive-only against the pre-flight commit, the
+# same proof the standalone same-count defer requires; otherwise a real
+# same-count row loss alongside a concurrent append would skip quarantine.
+# Reads the verify_counts_* flags, writer_race_detected, head and
+# flatten_head set by flatten_database.
+writer_race_gain_drift_deferrable() {
+  _wd_db="$1"
+  [ "$writer_race_detected" = "1" ] || return 1
+  [ "${verify_counts_saw_gain:-0}" = "1" ] || return 1
+  [ "${verify_counts_saw_gain_hash_drift:-0}" = "1" ] || return 1
+  [ "${verify_counts_saw_row_decrease:-0}" != "1" ] || return 1
+  [ "${verify_counts_saw_table_list_change:-0}" != "1" ] || return 1
+  [ "${verify_counts_saw_probe_failure:-0}" != "1" ] || return 1
+  [ "${verify_counts_saw_same_count_hash_drift:-0}" = "1" ] || return 0
+  if gain_drift_is_additive_only "$_wd_db" "$(preflight_diff_from "$head")" "$flatten_head" "$verify_counts_same_count_drift_tables"; then
+    return 0
+  fi
+  printf 'compact: db=%s writer race detected during flatten, but same-count hash drift for tables [%s] is not proven additive-only via DOLT_DIFF(%s..%s) — mixed INSERT+UPDATE defer refused; quarantining\n' \
+    "$_wd_db" "${verify_counts_same_count_drift_tables# }" "$(preflight_diff_from "$head")" "$flatten_head" >&2
+  return 1
+}
+
 flatten_database() {
   db="$1"
   verify_counts_saw_gain=0
@@ -3423,10 +3715,12 @@ flatten_database() {
   flatten_head=""
   post_verify_head=""
   final_verify_head=""
+  flatten_preflight_ref=""
   preflight_hash=""
   postflight_hash=""
   writer_race_detected=0
   preflight_excluded_tables=""
+  integrity_defer_blocked_by=""
 
   if [ -n "$only_dbs" ]; then
     case ",$only_dbs," in
@@ -3451,16 +3745,29 @@ flatten_database() {
     case "${quarantine_reason:-}" in
       "post-flatten table value hash changed without row-count increase"|"post-flatten value hash changed without row-count increase"|"post-flatten table value hash changed with row-count increase"|"post-flatten value hash changed with row-count increase")
         autoclear_preflight_head=$(compact_marker_value "$quarantine_dir" "$db" flatten_preflight_head || true)
+        # Prove preservation from the pinned evidence branch when the marker
+        # names it: flatten orphaned the raw preflight commit, and auto-GC may
+        # already have collected it (ga-f5n). Only the exact branch this
+        # script pins for $db is trusted; anything else falls back to the hash.
+        autoclear_diff_from="$autoclear_preflight_head"
+        autoclear_marker_ref=$(compact_marker_value "$quarantine_dir" "$db" flatten_preflight_ref || true)
+        if [ -n "$autoclear_marker_ref" ] && \
+           [ "$autoclear_marker_ref" = "$(preflight_evidence_ref "$db" || true)" ]; then
+          autoclear_diff_from="$autoclear_marker_ref"
+        fi
         autoclear_preserved_tables_tmp=$(mktemp)
         if autoclear_current_head=$(head_commit "$db") && [ -n "$autoclear_current_head" ] && \
-           diff_stat_preserved_tables "$db" "$autoclear_preflight_head" "$autoclear_current_head" > "$autoclear_preserved_tables_tmp" && \
-           db_root_drift_within_verified_tables "$db" "$autoclear_preflight_head" "$autoclear_current_head" "$autoclear_preserved_tables_tmp"; then
+           diff_stat_preserved_tables "$db" "$autoclear_diff_from" "$autoclear_current_head" > "$autoclear_preserved_tables_tmp" && \
+           db_root_drift_within_verified_tables "$db" "$autoclear_diff_from" "$autoclear_current_head" "$autoclear_preserved_tables_tmp"; then
           rm -f "$autoclear_preserved_tables_tmp"
           printf 'compact: db=%s integrity quarantine marker auto-cleared — drift confined to content-preserved table(s) [%s] via DOLT_DIFF_STAT(%s..%s), reason=%s created_at=%s\n' \
-            "$db" "${db_root_drift_proven_tables:-}" "${autoclear_preflight_head:-<empty>}" "$autoclear_current_head" "${quarantine_reason:-<unknown>}" "${quarantine_created_at:-<unknown>}" >&2
+            "$db" "${db_root_drift_proven_tables:-}" "${autoclear_diff_from:-<empty>}" "$autoclear_current_head" "${quarantine_reason:-<unknown>}" "${quarantine_created_at:-<unknown>}" >&2
           emit_compact_quarantine_event "$db" "compact-quarantine-autoclear" "$quarantine_marker" "${quarantine_reason:-<unknown>}" "${quarantine_created_at:-<unknown>}"
           mail_compact_quarantine_alert "$db" "compact-quarantine-autoclear" "$quarantine_marker" "${quarantine_reason:-<unknown>}" "${quarantine_created_at:-<unknown>}" || true
           rm -f "$quarantine_marker"
+          # Preservation is proven, so the evidence branch has done its job;
+          # drop it so it stops holding the orphaned pre-flatten graph.
+          unpin_preflight_evidence "$db"
         else
           rm -f "$autoclear_preserved_tables_tmp"
           printf 'compact: db=%s cannot auto-clear integrity quarantine marker — preservation proof did not confirm drift is confined to content-preserved, verified tables (reason=%s)\n' \
@@ -3926,6 +4233,11 @@ flatten_database() {
     return 1
   fi
 
+  if ! pin_preflight_evidence "$db" "$head"; then
+    rm -f "$preflight_tmp"
+    return 1
+  fi
+
   table_count=$(($(wc -l < "$preflight_tmp")))
   printf 'compact: db=%s commits=%s%s tables=%s — flattening...\n' \
     "$db" "$count" "$flatten_target_detail" "$table_count"
@@ -4020,22 +4332,23 @@ flatten_database() {
     integrity_guidance="${verify_counts_failure_guidance:-post-flatten integrity check failed; investigate before re-running}"
     # Downgrade quarantine -> defer for specific integrity-failure categories
     # where a concurrent writer is proven, rather than assuming corruption.
-    # Three categories get their own proof-gated defer path below: gain+drift
+    # Four categories get their own proof-gated defer path below: gain+drift
     # (HEAD-proven writer race, or an absorbed-writer race proven
-    # additive-only via diff), row-count decrease (HEAD-proven concurrent
-    # DELETE), and same-count hash drift (HEAD-proven writer race proven
-    # additive-only via diff — a concurrent UPDATE). Table-list drift, probe
-    # failure, or any case whose specific proof fails still quarantine below
-    # unchanged.
-    if [ "$writer_race_detected" = "1" ] && \
-       [ "${verify_counts_saw_gain:-0}" = "1" ] && \
-       [ "${verify_counts_saw_gain_hash_drift:-0}" = "1" ] && \
-       [ "${verify_counts_saw_row_decrease:-0}" != "1" ] && \
-       [ "${verify_counts_saw_same_count_hash_drift:-0}" != "1" ] && \
-       [ "${verify_counts_saw_table_list_change:-0}" != "1" ] && \
-       [ "${verify_counts_saw_probe_failure:-0}" != "1" ]; then
-      printf 'compact: db=%s writer race detected during flatten (snapshot_HEAD=%s pre_reset_HEAD=%s flatten_HEAD=%s post_verify_HEAD=%s) — table value hash drift with row-count increase is concurrent-writer data, not corruption; deferring, will retry next run\n' \
-        "$db" "$head" "${head_before_reset:-<empty>}" "$flatten_head" "${post_verify_head:-<empty>}" >&2
+    # additive-only via diff), mixed gain+drift plus same-count hash drift
+    # (HEAD-proven busy-db INSERT+UPDATE whose same-count tables are proven
+    # additive-only via diff; ga-mku), row-count decrease
+    # (HEAD-proven concurrent DELETE), and same-count hash drift alone
+    # (HEAD-proven writer race proven additive-only via diff — a concurrent
+    # UPDATE). Table-list drift, probe failure, or any case whose specific
+    # proof fails still quarantine below unchanged.
+    if writer_race_gain_drift_deferrable "$db"; then
+      if [ "${verify_counts_saw_same_count_hash_drift:-0}" = "1" ]; then
+        printf 'compact: db=%s writer race detected during flatten (snapshot_HEAD=%s pre_reset_HEAD=%s flatten_HEAD=%s post_verify_HEAD=%s) — mixed row-count gain+hash drift with same-count hash drift is concurrent-writer INSERT+UPDATE, not corruption; deferring, will retry next run\n' \
+          "$db" "$head" "${head_before_reset:-<empty>}" "$flatten_head" "${post_verify_head:-<empty>}" >&2
+      else
+        printf 'compact: db=%s writer race detected during flatten (snapshot_HEAD=%s pre_reset_HEAD=%s flatten_HEAD=%s post_verify_HEAD=%s) — table value hash drift with row-count increase is concurrent-writer data, not corruption; deferring, will retry next run\n' \
+          "$db" "$head" "${head_before_reset:-<empty>}" "$flatten_head" "${post_verify_head:-<empty>}" >&2
+      fi
       if ! defer_writer_race_after_flatten "$db" "$flatten_head" \
         "$remote" "$expected_remote_head" "$expected_remote_head_verified" \
         "$compacted_from_head" "$local_branch" "$remote_branch"; then
@@ -4060,9 +4373,9 @@ flatten_database() {
        [ "${verify_counts_saw_same_count_hash_drift:-0}" != "1" ] && \
        [ "${verify_counts_saw_table_list_change:-0}" != "1" ] && \
        [ "${verify_counts_saw_probe_failure:-0}" != "1" ] && \
-       gain_drift_is_additive_only "$db" "$head" "$flatten_head" "$verify_counts_gain_drift_tables"; then
+       gain_drift_is_additive_only "$db" "$(preflight_diff_from "$head")" "$flatten_head" "$verify_counts_gain_drift_tables"; then
       printf 'compact: db=%s gain+drift proven additive-only via DOLT_DIFF(%s..%s) for tables [%s] — pre-flight rows preserved (absorbed-writer race), not corruption; deferring, will retry next run\n' \
-        "$db" "$head" "$flatten_head" "${verify_counts_gain_drift_tables# }" >&2
+        "$db" "$(preflight_diff_from "$head")" "$flatten_head" "${verify_counts_gain_drift_tables# }" >&2
       if ! defer_writer_race_after_flatten "$db" "$flatten_head" \
         "$remote" "$expected_remote_head" "$expected_remote_head_verified" \
         "${compacted_from_head:-}" "$local_branch" "$remote_branch"; then
@@ -4111,9 +4424,9 @@ flatten_database() {
        [ "${verify_counts_saw_row_decrease:-0}" != "1" ] && \
        [ "${verify_counts_saw_table_list_change:-0}" != "1" ] && \
        [ "${verify_counts_saw_probe_failure:-0}" != "1" ] && \
-       gain_drift_is_additive_only "$db" "$head" "$flatten_head" "$verify_counts_same_count_drift_tables"; then
+       gain_drift_is_additive_only "$db" "$(preflight_diff_from "$head")" "$flatten_head" "$verify_counts_same_count_drift_tables"; then
       printf 'compact: db=%s writer race detected during flatten (snapshot_HEAD=%s pre_reset_HEAD=%s flatten_HEAD=%s post_verify_HEAD=%s) — same-count table value hash drift proven additive-only via DOLT_DIFF(%s..%s) for tables [%s] is concurrent-writer UPDATE, not corruption; deferring, will retry next run\n' \
-        "$db" "$head" "${head_before_reset:-<empty>}" "$flatten_head" "${post_verify_head:-<empty>}" "$head" "$flatten_head" "${verify_counts_same_count_drift_tables# }" >&2
+        "$db" "$head" "${head_before_reset:-<empty>}" "$flatten_head" "${post_verify_head:-<empty>}" "$(preflight_diff_from "$head")" "$flatten_head" "${verify_counts_same_count_drift_tables# }" >&2
       if ! defer_writer_race_after_flatten "$db" "$flatten_head" \
         "$remote" "$expected_remote_head" "$expected_remote_head_verified" \
         "$compacted_from_head" "$local_branch" "$remote_branch"; then
@@ -4127,14 +4440,26 @@ flatten_database() {
        { [ "${verify_counts_saw_gain_hash_drift:-0}" = "1" ] || \
          [ "${verify_counts_saw_row_decrease:-0}" = "1" ] || \
          [ "${verify_counts_saw_same_count_hash_drift:-0}" = "1" ]; }; then
-      printf 'compact: db=%s writer race detected during flatten (snapshot_HEAD=%s pre_reset_HEAD=%s flatten_HEAD=%s post_verify_HEAD=%s), but additional integrity failure category prevents defer; quarantine unchanged\n' \
-        "$db" "$head" "${head_before_reset:-<empty>}" "$flatten_head" "${post_verify_head:-<empty>}" >&2
+      integrity_defer_blocked_by=""
+      [ "${verify_counts_saw_table_list_change:-0}" = "1" ] && \
+        integrity_defer_blocked_by="$integrity_defer_blocked_by table_list_change"
+      [ "${verify_counts_saw_probe_failure:-0}" = "1" ] && \
+        integrity_defer_blocked_by="$integrity_defer_blocked_by probe_failure"
+      [ "${verify_counts_saw_row_decrease:-0}" = "1" ] && \
+        [ "${verify_counts_saw_gain_hash_drift:-0}" = "1" ] && \
+        integrity_defer_blocked_by="$integrity_defer_blocked_by row_decrease_with_gain_drift"
+      [ "${verify_counts_saw_gain:-0}" != "1" ] && \
+        integrity_defer_blocked_by="$integrity_defer_blocked_by missing_row_gain"
+      integrity_defer_blocked_by=${integrity_defer_blocked_by# }
+      printf 'compact: db=%s writer race detected during flatten (snapshot_HEAD=%s pre_reset_HEAD=%s flatten_HEAD=%s post_verify_HEAD=%s), but additional integrity failure category prevents defer blocked_by=%s; quarantine unchanged\n' \
+        "$db" "$head" "${head_before_reset:-<empty>}" "$flatten_head" "${post_verify_head:-<empty>}" "${integrity_defer_blocked_by:-unspecified}" >&2
     fi
     printf 'compact: db=%s post-flatten INTEGRITY check failed — escalate (%s)\n' \
       "$db" "$integrity_guidance" >&2
     write_quarantine_marker "$db" "$integrity_reason" \
       "integrity_table_drift=${verify_counts_drift_details#;}" \
-      "integrity_failure_guidance=$integrity_guidance" || {
+      "integrity_failure_guidance=$integrity_guidance" \
+      "integrity_defer_blocked_by=${integrity_defer_blocked_by:-}" || {
       preserve_head_after_integrity_failure "$db" "$flatten_head" || true
       rm -f "$preflight_tmp"
       return 1
@@ -4247,9 +4572,9 @@ flatten_database() {
       # (gc's __gc_read_only_probe; daa 2026-08-04). Prove each drifted table
       # belongs to one of those categories; defer exactly as the proven
       # writer-race paths do. Anything else stays quarantined.
-      if db_root_drift_within_verified_tables "$db" "$head" "$flatten_head" "$preflight_tmp"; then
+      if db_root_drift_within_verified_tables "$db" "$(preflight_diff_from "$head")" "$flatten_head" "$preflight_tmp"; then
         printf 'compact: db=%s committed-root drift confined to verified table(s) [%s], first-committed unversioned table(s) [%s] and dropped dolt_ignore'"'"'d table(s) [%s] via DOLT_DIFF_STAT(%s..%s) with per-table verification passed — absorbed working-set state committed by the flatten, not corruption; deferring, will retry next run\n' \
-          "$db" "${db_root_drift_proven_tables:-}" "${db_root_drift_first_committed_tables:-}" "${db_root_drift_dropped_ignored_tables:-}" "$head" "$flatten_head" >&2
+          "$db" "${db_root_drift_proven_tables:-}" "${db_root_drift_first_committed_tables:-}" "${db_root_drift_dropped_ignored_tables:-}" "$(preflight_diff_from "$head")" "$flatten_head" >&2
         if ! defer_writer_race_after_flatten "$db" "$flatten_head" \
           "$remote" "$expected_remote_head" "$expected_remote_head_verified" \
           "$compacted_from_head" "$local_branch" "$remote_branch"; then
@@ -4305,6 +4630,11 @@ flatten_database() {
   rm -f "$preflight_tmp"
 
   after_count=$(commit_count "$db" || true)
+
+  # Integrity passed, so the preflight commit is no longer needed as
+  # review evidence. Drop the pin before full GC so the flatten's
+  # orphaned graph (including that commit) can actually be reclaimed.
+  unpin_preflight_evidence "$db"
 
   # A bare CALL DOLT_GC('--archive-level=0') only reclaims working-set chunks —
   # the bulk of the orphaned history lives in noms/oldgen/ archives that

@@ -2912,7 +2912,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 		newProviderName = sessionProviderRuntimeDefault
 	}
 	compositionChanged := sessionTransportCompositionChanged(cr.cfg, nextCfg, newProviderName)
-	if newProviderName != *lastProviderName || packRuntimeDeclarationChanged(cr.cfg, nextCfg, newProviderName) || compositionChanged {
+	if sessionProviderRebuildNeeded(cr.cfg, nextCfg, *lastProviderName, newProviderName) || compositionChanged {
 		// Build through the transport resolver, not the bare registry, so a city
 		// that routes some sessions to ACP keeps its auto composition. Legs the
 		// swap leaves unchanged carry over, so their runtimes stay reachable
@@ -3055,13 +3055,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 		if rErr != nil {
 			return swapFailed(fmt.Errorf("provider swap: %w", rErr))
 		}
-		providerSwapSummary = fmt.Sprintf("%s → %s", displayProviderName(*lastProviderName), displayProviderName(pendingProviderName))
-		if pendingProviderName == *lastProviderName {
-			providerSwapSummary = fmt.Sprintf("%s runtime declaration changed", displayProviderName(pendingProviderName))
-			if compositionChanged {
-				providerSwapSummary = fmt.Sprintf("%s ACP composition changed", displayProviderName(pendingProviderName))
-			}
-		}
+		providerSwapSummary = providerSwapSummaryFor(cr.cfg, nextCfg, *lastProviderName, pendingProviderName, compositionChanged)
 		// Stop only what the new provider cannot reach, and write no row
 		// (CONTRACT P7, F2): the next pass reads those rows' runtimes gone and
 		// restarts or frees them as after any other death. A failed stop
@@ -4442,6 +4436,7 @@ func (cr *CityRuntime) controlDispatcherTick(ctx context.Context) {
 		cfgNames,
 		filteredCfg,
 		clock.Real{},
+		cr.rec,
 		cr.stderr,
 		true,
 		sessionBeads,
@@ -4641,7 +4636,7 @@ func (cr *CityRuntime) syncBeadsAndUpdateIndex(sw *SeatWork, desiredState map[st
 	store := cr.sessionsBeadStore()
 	cfgNames := configuredSessionNamesWithSnapshot(cr.cfg, cr.cityName, sessionBeads)
 	_, updated := syncSessionBeadsWithSnapshotAndRigStores(
-		cr.cityPath, store, sw, desiredState, cr.sp, cfgNames, cr.cfg, clock.Real{}, cr.stderr, cr.sessionDrains != nil, sessionBeads, recordPhase,
+		cr.cityPath, store, sw, desiredState, cr.sp, cfgNames, cr.cfg, clock.Real{}, cr.rec, cr.stderr, cr.sessionDrains != nil, sessionBeads, recordPhase,
 	)
 	return updated
 }
@@ -5524,7 +5519,7 @@ func (cr *CityRuntime) shutdown() {
 // bounded parallel) decides, and a probe that fails keeps the name (unknown
 // is not absent; the stop reports it as unknown). That holds only where the
 // provider reports a failed probe (runtime.LivenessObserverWithError); on
-// one that does not (ssh, herdr), or an exec pack that is not v2-ready
+// one that does not, or an exec pack that is not v2-ready
 // (whose error-bearing read is its bool read with a nil error), a failed
 // probe reads as not running, and the row is passed over like a stopped
 // one. A session recorded creating is skipped: it is its start's to finish

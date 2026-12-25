@@ -244,10 +244,10 @@ func Catalog() []Entry {
 		builtin(
 			"k8s", "exact:k8s", nil,
 			waivedRuntime(
-				repoSymbol("internal/runtime/k8s", "NewSeamBacked"),
-				time.Date(2026, time.December, 16, 0, 0, 0, 0, time.UTC),
-				"no runnable harness proves NewSeamBacked() against a live Kubernetes API plus pod exec lifecycle; every k8s package test drives newProviderWithOps(fake) instead of the real constructor, and no kind/integration-tagged harness exists in internal/runtime/k8s."+
-					" Renewed by owner decision 2026-11-07; the underlying test gap must be fixed separately.",
+				repoSymbol("cmd/gc", "k8sProviderFromSession"),
+				time.Date(2027, time.January, 29, 0, 0, 0, 0, time.UTC),
+				"no runnable harness proves k8sProviderFromSession() against a live Kubernetes API plus pod exec lifecycle; focused secret-projection tests use fake K8s ops, and no kind/integration-tagged harness exists in internal/runtime/k8s."+
+					" Renewed by owner decision 2026-11-07; the underlying test gap must be fixed separately. Re-dated as a backstop under ga-a9my3dm9 because owner ga-80po0c.3 had not renewed it.",
 			),
 		),
 		builtin(

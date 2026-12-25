@@ -354,15 +354,18 @@ func TestReplaceSchemaFlagsStripsOpenAssignmentValue(t *testing.T) {
 // the resume path, which strips via CollectAllSchemaFlags directly.
 func TestReplaceResumeSchemaFlagsStripsOpenOptionValue(t *testing.T) {
 	grok := BuiltinProviders()["grok"]
-	got := replaceResumeSchemaFlags(
-		"grok --model grok-4.9-unreleased --resume {{.SessionKey}}",
-		"--resume", "flag", grok.OptionsSchema, []string{"--model", "grok-build"},
-	)
+	got, err := BuildProviderResumeCommand(&ResolvedProvider{
+		ResumeCommand: "grok --model grok-4.9-unreleased --resume {{.SessionKey}}",
+		ResumeFlag:    "--resume", ResumeStyle: "flag", OptionsSchema: grok.OptionsSchema,
+	}, map[string]string{"model": "grok-build"})
+	if err != nil {
+		t.Fatalf("BuildProviderResumeCommand: %v", err)
+	}
 	if n := strings.Count(got, "--model"); n != 1 {
-		t.Errorf("replaceResumeSchemaFlags() = %q, want exactly one --model, got %d", got, n)
+		t.Errorf("BuildProviderResumeCommand() = %q, want exactly one --model, got %d", got, n)
 	}
 	if !strings.Contains(got, "--resume {{.SessionKey}}") {
-		t.Errorf("replaceResumeSchemaFlags() = %q, lost the resume template", got)
+		t.Errorf("BuildProviderResumeCommand() = %q, lost the resume template", got)
 	}
 }
 
