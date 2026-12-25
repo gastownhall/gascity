@@ -49,25 +49,39 @@ func runMacGateStep(t *testing.T, env map[string]string) map[string]string {
 	if strings.Contains(script, "${{") {
 		t.Fatalf("gate script has an expression this test does not substitute:\n%s", script)
 	}
+	got, log, err := runMacGateScript(t, script, env)
+	if err != nil {
+		t.Fatalf("gate script: %v\n%s", err, log)
+	}
+	return got
+}
+
+// runMacGateScript also returns early refusals, before the gate writes outputs.
+func runMacGateScript(t *testing.T, script string, env map[string]string) (map[string]string, string, error) {
+	t.Helper()
 	dir := t.TempDir()
 	out := filepath.Join(dir, "github_output")
+	if err := os.WriteFile(out, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	full := map[string]string{"GITHUB_OUTPUT": out}
 	for k, v := range env {
 		full[k] = v
 	}
-	if log, err := runWorkflowStepScript(t, dir, script, full); err != nil {
-		t.Fatalf("gate script: %v\n%s", err, log)
-	}
+	log, runErr := runWorkflowStepScript(t, dir, script, full)
 	body, err := os.ReadFile(out)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := map[string]string{}
 	for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+		if line == "" {
+			continue
+		}
 		k, v, _ := strings.Cut(line, "=")
 		got[k] = v
 	}
-	return got
+	return got, log, runErr
 }
 
 // The gate routes each trigger to its tiers. A same-repository, non-draft
