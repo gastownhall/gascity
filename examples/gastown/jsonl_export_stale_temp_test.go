@@ -311,6 +311,32 @@ func TestJsonlExportStaleTempRunDirSweepHonorsAge(t *testing.T) {
 	}
 }
 
+func TestJsonlExportStaleTempRunDirSweepFollowsSymlinkedArchiveRoot(t *testing.T) {
+	f := newStaleTempFixture(t)
+	old := f.oldDirectory(t, ".jsonl-export.tmp.OLD000")
+	young := f.oldDirectory(t, ".jsonl-export.tmp.NEW000")
+	staleTempAge(t, young, 59*time.Minute)
+	outside := filepath.Join(t.TempDir(), "outside")
+	staleTempWrite(t, filepath.Join(outside, "child"), "outside directory preserved\n")
+	staleTempAge(t, outside, 61*time.Minute)
+	link := filepath.Join(f.archiveRepo, ".jsonl-export.tmp.LINK00")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(t.TempDir(), "archive-link")
+	if err := os.Symlink(f.archiveRepo, root); err != nil {
+		t.Fatal(err)
+	}
+	f.env["GC_JSONL_ARCHIVE_REPO"] = root
+	f.successfulRun(t)
+	staleTempAbsent(t, old)
+	staleTempBytes(t, filepath.Join(young, "untracked"), ".jsonl-export.tmp.NEW000 preserved\n")
+	staleTempBytes(t, filepath.Join(outside, "child"), "outside directory preserved\n")
+	if target, err := os.Readlink(link); err != nil || target != outside {
+		t.Error("run-directory sweep removed or followed a symlink inside the archive")
+	}
+}
+
 func TestJsonlExportStaleTempRunDirWithTrackedPathIsRetained(t *testing.T) {
 	t.Run("committed-and-staged", func(t *testing.T) {
 		f := newStaleTempFixture(t)

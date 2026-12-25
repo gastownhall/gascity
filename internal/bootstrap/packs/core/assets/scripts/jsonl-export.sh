@@ -1005,8 +1005,9 @@ sweep_stale_run_dirs() {
     local entry name tracked
 
     # Through a file, not process substitution: bash 3.2 (macOS) rejects
-    # <(...) in POSIX mode.
-    if ! find "$ARCHIVE_REPO" -mindepth 1 -maxdepth 1 -type d -name "${EXPORT_RUN_DIR_PREFIX}*" -mmin "+$STALE_RUN_DIR_MINUTES" -print0 >"$list" 2>/dev/null; then
+    # <(...) in POSIX mode. -H follows a symlinked archive root, but not
+    # symlinks inside it.
+    if ! find -H "$ARCHIVE_REPO" -mindepth 1 -maxdepth 1 -type d -name "${EXPORT_RUN_DIR_PREFIX}*" -mmin "+$STALE_RUN_DIR_MINUTES" -print0 >"$list" 2>/dev/null; then
         echo "jsonl-export: skipping the stale temporary directory sweep: the archive could not be listed" >&2
         return 0
     fi

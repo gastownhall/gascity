@@ -1184,9 +1184,12 @@ untracked `*/export.jsonl.tmp.*`, `*/issues.jsonl.tmp.*` and
 file, remove it by hand:
 
 ```bash
-git -C <archive> rm '*/export.jsonl.tmp.*'
+git -C <archive> rm --ignore-unmatch -- '*/export.jsonl.tmp.*' '*/issues.jsonl.tmp.*' '*/.~export.jsonl.tmp.*'
 git -C <archive> commit -m "remove committed export temp files"
 ```
+
+This removes the files from the current snapshot only. Earlier commits, and any
+remote the archive was already pushed to, still contain them.
 
 ### Enabling off-box backup
 
