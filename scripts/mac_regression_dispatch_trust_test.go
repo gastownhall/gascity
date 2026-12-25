@@ -2,6 +2,8 @@ package scripts_test
 
 import (
 	"maps"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -217,6 +219,98 @@ func TestMacRegressionManualDispatchTrustBoundary(t *testing.T) {
 					t.Errorf("refusal must identify the source trust problem; got %q", explanation)
 				}
 			})
+		}
+	}
+}
+
+// head_sha is a commit, not a ref: a ref name can resolve differently for the
+// gate than for the checkout.
+func TestMacRegressionManualDispatchRequiresAFullSourceSHA(t *testing.T) {
+	for _, value := range []string{"main", "refs/heads/main", "abc1234", strings.Repeat("a", 41)} {
+		t.Run(value, func(t *testing.T) {
+			_, log, err := macManualGate(t, macManualContext(map[string]string{"suite": "full", "head_sha": value}))
+			if err == nil {
+				t.Errorf("gate admitted head_sha %q: %s", value, log)
+			}
+		})
+	}
+}
+
+// macSourceServer builds a local stand-in for the repository host and returns
+// its root URL and the commits each case asks for. Only "fork pull request"
+// is outside every branch and tag, as a fork's commit is.
+func macSourceServer(t *testing.T) (string, map[string]string) {
+	t.Helper()
+	server := t.TempDir()
+	repo := filepath.Join(server, "gastownhall", "gascity")
+	git := func(args ...string) string {
+		cmd := exec.Command("git", append([]string{"-C", server}, args...)...)
+		cmd.Env = append(cmd.Environ(),
+			"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=fixture@example.com",
+			"GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=fixture@example.com")
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "--quiet", "--initial-branch=main", repo)
+	tree := git("-C", repo, "mktree")
+	commit := func(message, ref string, parents ...string) string {
+		args := []string{"-C", repo, "commit-tree", tree, "-m", message}
+		for _, parent := range parents {
+			args = append(args, "-p", parent)
+		}
+		sha := git(args...)
+		if ref != "" {
+			git("-C", repo, "update-ref", ref, sha)
+		}
+		return sha
+	}
+	older := commit("older", "")
+	return "file://" + server, map[string]string{
+		"older default branch commit": older,
+		"default branch head":         commit("head", "refs/heads/main", older),
+		"own branch head":             commit("own", "refs/heads/fix/own", older),
+		"own tag only":                commit("tagged", "refs/tags/v1", older),
+		"fork pull request":           commit("fork", "refs/pull/71/head", older),
+		"unknown commit":              strings.Repeat("c", 40),
+	}
+}
+
+// A fork's commit can be fetched by SHA through this repository, so neither an
+// omitted nor an own head_repo says where head_sha comes from. These cases run
+// the gate job's real verification step.
+func TestMacRegressionSourceCommitMustBeOnAnOwnRef(t *testing.T) {
+	server, commits := macSourceServer(t)
+	step := macRegressionStep(t, "gate", "Verify the requested source commit")
+	run := func(t *testing.T, url, sha string) (string, error) {
+		ctx := macManualContext(map[string]string{"head_sha": sha})
+		ctx["github.server_url"] = url
+		env := map[string]string{}
+		for key, value := range step.Env {
+			env[key] = interpolateGHTyped(t, value, ctx)
+		}
+		return runWorkflowStepScript(t, t.TempDir(), step.Run, env)
+	}
+	for name, sha := range commits {
+		t.Run(name, func(t *testing.T) {
+			want := name != "fork pull request" && name != "unknown commit"
+			if log, err := run(t, server, sha); (err == nil) != want {
+				t.Errorf("verify %s: err = %v, want admitted %v\n%s", sha, err, want, log)
+			}
+		})
+	}
+	t.Run("repository cannot be read", func(t *testing.T) {
+		if log, err := run(t, server+"/absent", commits["default branch head"]); err == nil {
+			t.Errorf("verification passed without reading the repository\n%s", log)
+		}
+	})
+	for sha, want := range map[string]bool{"": false, commits["own branch head"]: true} {
+		value, err := evalGHExprTyped(step.If, macManualContext(map[string]string{"head_sha": sha}))
+		if err != nil || ghTruthy(value) != want {
+			t.Errorf("verification step if %q for head_sha %q = %v (%v), want %v", step.If, sha, value, err, want)
 		}
 	}
 }
