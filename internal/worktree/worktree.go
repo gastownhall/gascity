@@ -15,6 +15,7 @@
 package worktree
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -245,6 +246,11 @@ func (s Spec) validate() error {
 func (s Spec) managed() bool {
 	return s.Root != "" || s.BeadID != "" || s.StoreRef != "" || s.Creator != "" ||
 		s.Owner != "" || s.Generation != "" || s.Lifecycle != "" || s.BaseSHA != ""
+}
+
+// VerifyContext is Verify with a context. It does not yet bound anything.
+func VerifyContext(_ context.Context, spec Spec) (Report, error) {
+	return Verify(spec)
 }
 
 // Verify checks that the spec's path is the root of a worktree of the

@@ -28,6 +28,7 @@ go_test(
         "cleanup_reachability_test.go",
         "lock_exclusion_unix_test.go",
         "testenv_import_test.go",
+        "verify_context_unix_test.go",
         "worktree_test.go",
     ],
     embed = [":worktree"],
