@@ -79,8 +79,13 @@
 #                        side closes a brace it did not open or leaves one open:
 #                        the union could move the other side's lines into a
 #                        sibling block, such as the next t.Run, and still parse
-#                        (ga-0f2sij4s). Braces in strings and comments count,
-#                        which only refuses more.
+#                        (ga-0f2sij4s). Braces are counted twice, as written
+#                        and over code alone (string, rune and raw literals and
+#                        comments skipped, starting from the literal or comment
+#                        the hunk opens in), and either count refuses. So a
+#                        brace in a literal cannot balance a block a side
+#                        leaves open. A side that opens or closes a raw literal
+#                        or block comment for the lines after it is refused too.
 #                   This is a SYNTACTIC check, not a type-check. Not covered:
 #                   two pure insertions at the same point inside one block
 #                   that redeclare a local with `:=`, and members of grouped
@@ -290,6 +295,44 @@ resolve_conflict_markers_in_file() {
             }
             return (d != 0)
         }
+        # Brace depth after one Go line, counting code only. lex_mode carries an
+        # open raw literal or block comment to the next line; lex_low records a
+        # closing brace with nothing open.
+        function go_code_depth(s, d,   i, c, q, len) {
+            len = length(s)
+            for (i = 1; i <= len; i++) {
+                c = substr(s, i, 1)
+                if (lex_mode == "`") {
+                    if (c == "`") lex_mode = ""
+                } else if (lex_mode == "*") {
+                    if (c == "*" && substr(s, i + 1, 1) == "/") { lex_mode = ""; i++ }
+                } else if (q != "") {
+                    if (c == "\\") i++
+                    else if (c == q) q = ""
+                } else if (c == "\"" || c == "\047") {
+                    q = c
+                } else if (c == "`") {
+                    lex_mode = c
+                } else if (c == "/" && substr(s, i + 1, 1) == "/") {
+                    break
+                } else if (c == "/" && substr(s, i + 1, 1) == "*") {
+                    lex_mode = "*"; i++
+                } else if (c == "{") {
+                    d++
+                } else if (c == "}" && --d < 0) {
+                    lex_low = 1
+                }
+            }
+            return d
+        }
+        # 1 when the code of a side, read from where the hunk starts, closes a
+        # block it did not open, leaves one open, or ends inside a different
+        # literal or comment.
+        function unbalanced_code(a, n,   i, d) {
+            lex_mode = hunk_mode; lex_low = 0; d = 0
+            for (i = 1; i <= n; i++) d = go_code_depth(a[i], d)
+            return (lex_low || d != 0 || lex_mode != hunk_mode)
+        }
         function flush_hunk(   i, n, ours_n, theirs_n, identical) {
             ours_n = o_count
             theirs_n = t_count
@@ -318,7 +361,8 @@ resolve_conflict_markers_in_file() {
                 } else if (allow_keepboth == 1) {
                     # Refused after the parse checks, so an unparseable union
                     # still reports the gofmt diagnostic.
-                    if (is_go == 1 && (unbalanced_braces(ours, ours_n) || unbalanced_braces(theirs, theirs_n))) {
+                    if (is_go == 1 && (unbalanced_braces(ours, ours_n) || unbalanced_braces(theirs, theirs_n) ||
+                                       unbalanced_code(ours, ours_n) || unbalanced_code(theirs, theirs_n))) {
                         cross_block = 1
                     }
                     # diff3 keeps a line both sides added INSIDE the hunk, so
@@ -341,16 +385,21 @@ resolve_conflict_markers_in_file() {
                     exit 1
                 }
             }
+            # Read on from the side that was kept.
+            lex_mode = hunk_mode
+            for (i = 1; i <= ours_n; i++) go_code_depth(ours[i], 0)
+            if (ours_n == 0) for (i = 1; i <= theirs_n; i++) go_code_depth(theirs[i], 0)
             # reset hunk buffers
             o_count = 0; t_count = 0; b_count = 0
         }
-        BEGIN { state = 0; o_count = 0; t_count = 0; b_count = 0; real_conflict = 0 }
+        BEGIN { state = 0; o_count = 0; t_count = 0; b_count = 0; real_conflict = 0; lex_mode = "" }
         # Marker detection is anchored at column 1 and requires the canonical
         # 7-character marker so we do not misfire on a "<<<<<<<" that appears
         # mid-content (rare, but be precise).
         /^<<<<<<< / {
             if (state != 0) { malformed = 1; exit 2 }
             state = 1; o_count = 0; t_count = 0; b_count = 0; in_base = 0
+            hunk_mode = lex_mode
             next
         }
         /^\|\|\|\|\|\|\|/ {
@@ -370,7 +419,7 @@ resolve_conflict_markers_in_file() {
             next
         }
         {
-            if (state == 0) { print; next }
+            if (state == 0) { go_code_depth($0, 0); print; next }
             if (state == 1) {
                 if (in_base) { b_count++; next }   # diff3 base: counted, never emitted
                 ours[++o_count] = $0; next
@@ -414,7 +463,7 @@ resolve_conflict_markers_in_file() {
                 return 1
             fi
             if [[ $awk_rc -eq 3 ]]; then
-                echo "resolve_conflict_markers_in_file: $path: a side has unbalanced braces; the union could move lines across blocks" >&2
+                echo "resolve_conflict_markers_in_file: $path: a side has unbalanced braces, literals or comments; the union could move lines across blocks" >&2
                 rm -f "$tmp"
                 return 1
             fi
