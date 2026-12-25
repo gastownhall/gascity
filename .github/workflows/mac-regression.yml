@@ -84,8 +84,13 @@ on:
   # needs-mac pull request (scripts/prwatchdog). Adding the label to a
   # trusted author's non-draft pull request also dispatches a run
   # (dispatch-labeled-pr-suite.yml, suite=needs-mac), which does not provide
-  # it: its checks land on the base branch's commit. For a fork pull request
-  # that dispatched run is the only Mac run.
+  # it: its checks land on the base branch's commit.
+  #
+  # The integration jobs hold an API key, so no run checks out code from
+  # anywhere but this repository: the gate fails, and no tier runs, when
+  # head_repo names another repository or head_sha is not a full SHA of a
+  # commit on one of this repository's branches or tags. A fork pull request
+  # therefore gets no Mac run, including the one its label dispatches.
   pull_request:
     branches: [main, 'hotfix/**', 'release/**']
     types:
@@ -174,7 +179,18 @@ jobs:
           NEEDS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'needs-mac') }}
           BASE_REF: ${{ github.base_ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          HEAD_REPO: ${{ inputs.head_repo }}
+          HEAD_SHA: ${{ inputs.head_sha }}
         run: |
+          if [[ -n "$HEAD_REPO" && "$HEAD_REPO" != "${{ github.repository }}" ]]; then
+            echo "::error::Refusing fork source: head_repo is not ${{ github.repository }}."
+            exit 1
+          fi
+          if [[ -n "$HEAD_SHA" && ! "$HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::Refusing untrusted source: head_sha must be a full commit SHA, not a ref such as refs/pull/<n>/head."
+            exit 1
+          fi
+
           run_smoke=false
           run_full=false
           run_review_formulas=false
@@ -223,6 +239,21 @@ jobs:
             echo "run_review_formulas=$run_review_formulas"
             echo "reason=$reason"
           } >>"$GITHUB_OUTPUT"
+
+      # head_repo does not say where head_sha comes from: a fork's commit can be
+      # fetched by SHA through this repository. A bare clone holds this
+      # repository's branches and tags only, and checks out no files.
+      - name: Verify the requested source commit
+        if: inputs.head_sha != ''
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          git clone --quiet --bare --filter=tree:0 "$REPOSITORY_URL" source.git
+          if [[ -z "$(git -C source.git for-each-ref --count=1 --contains="$HEAD_SHA" refs/heads refs/tags)" ]]; then
+            echo "::error::Refusing untrusted source: no branch or tag of this repository contains head_sha."
+            exit 1
+          fi
 
   # Fast quality gates that Linux runs on every PR. Keep these cheap so a
   # Mac-parity loop stays interactive.
