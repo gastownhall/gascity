@@ -127,6 +127,49 @@ func TestPassthroughEnvWithholdsInheritedDemandSpawnEnv(t *testing.T) {
 	}
 }
 
+// GC_PROVIDER_FAMILY is GC_-prefixed, so the sweep would copy the
+// controller's own value (the pane the process was started from) over the
+// pin and hand every agent that pane's CLI family.
+func TestPassthroughEnvWithholdsInheritedProviderFamily(t *testing.T) {
+	t.Setenv("GC_PROVIDER_FAMILY", "codex")
+	t.Setenv("GC_BEADS", "file")
+
+	got := passthroughEnv()
+
+	if val, ok := got["GC_PROVIDER_FAMILY"]; !ok || val != "" {
+		t.Errorf("passthroughEnv()[GC_PROVIDER_FAMILY] = (%q, present=%v), want (\"\", true) so the session cannot inherit the controller's copy", val, ok)
+	}
+	if got["GC_BEADS"] != "file" {
+		t.Errorf("passthroughEnv()[GC_BEADS] = %q, want %q (the exclusion must be by exact name)", got["GC_BEADS"], "file")
+	}
+}
+
+// A provider or agent config env is layered on top of the withheld pin, so
+// that session's own family still wins at start.
+func TestConfigEnvOverridesWithheldProviderFamily(t *testing.T) {
+	t.Setenv("GC_PROVIDER_FAMILY", "codex")
+
+	got := mergeEnv(passthroughEnv(), map[string]string{"GC_PROVIDER_FAMILY": "claude"})
+
+	if got["GC_PROVIDER_FAMILY"] != "claude" {
+		t.Errorf("merged GC_PROVIDER_FAMILY = %q, want %q from config env layered over the withheld controller copy", got["GC_PROVIDER_FAMILY"], "claude")
+	}
+}
+
+// Naming the family in GC_SUPERVISOR_ENV must not put the controller's copy
+// back. The opt-in widens non-GC_ vars; it does not unpin a launcher-published
+// key the sweep skips.
+func TestPassthroughEnvSupervisorEnvOptInCannotUnpinProviderFamily(t *testing.T) {
+	t.Setenv("GC_SUPERVISOR_ENV", "GC_PROVIDER_FAMILY")
+	t.Setenv("GC_PROVIDER_FAMILY", "codex")
+
+	got := passthroughEnv()
+
+	if val, ok := got["GC_PROVIDER_FAMILY"]; !ok || val != "" {
+		t.Errorf("passthroughEnv()[GC_PROVIDER_FAMILY] = (%q, present=%v), want (\"\", true) even when named in GC_SUPERVISOR_ENV", val, ok)
+	}
+}
+
 // A non-GC_-prefixed var is invisible to agent sessions by default — the
 // prefix sweep alone would never forward it, and nothing else short of
 // [workspace.env] does either.
