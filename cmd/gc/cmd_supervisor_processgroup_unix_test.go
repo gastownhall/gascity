@@ -62,7 +62,24 @@ func startWorkspaceServiceSentinel(t *testing.T, gcHome, cityPath, serviceName s
 	if !processGroupAlive(pgid) {
 		t.Fatalf("workspace-service sentinel pgid %d is not alive", pgid)
 	}
+	city := normalizePathForCompare(cityPath)
+	awaitWorkspaceServiceDiscovery(t, supervisorWorkspaceServiceCleanupScope{
+		gcHome:    normalizePathForCompare(gcHome),
+		cityPaths: map[string]string{city: city},
+	}, pgid)
 	return workspaceServiceSentinel{pgid: pgid}
+}
+
+func awaitWorkspaceServiceDiscovery(t *testing.T, scope supervisorWorkspaceServiceCleanupScope, pgid int) {
+	t.Helper()
+	t.Logf("waiting for workspace-service discovery of pgid %d in scope %#v", pgid, scope)
+	awaitCond(t, func() bool {
+		procs, err := findSupervisorWorkspaceServiceProcesses(scope)
+		if err != nil {
+			t.Fatalf("findSupervisorWorkspaceServiceProcesses for pgid %d: %v", pgid, err)
+		}
+		return slices.ContainsFunc(procs, func(proc supervisorWorkspaceServiceProcess) bool { return proc.pgid == pgid })
+	}, "workspace-service sentinel discovery before warm refresh")
 }
 
 func TestInstallSupervisorSystemdWarmRefreshStopsWorkspaceServicesBeforeStart(t *testing.T) {
@@ -140,13 +157,7 @@ func TestInstallSupervisorSystemdWarmRefreshStopsWorkspaceServicesBeforeStart(t 
 	if err != nil {
 		t.Fatalf("supervisorWorkspaceServiceCleanupScopeFromRegistry: %v", err)
 	}
-	procs, err := findSupervisorWorkspaceServiceProcesses(scope)
-	if err != nil {
-		t.Fatalf("findSupervisorWorkspaceServiceProcesses: %v", err)
-	}
-	if !slices.ContainsFunc(procs, func(proc supervisorWorkspaceServiceProcess) bool { return proc.pgid == pgid }) {
-		t.Fatalf("workspace-service discovery procs = %#v, want pgid %d", procs, pgid)
-	}
+	awaitWorkspaceServiceDiscovery(t, scope, pgid)
 
 	oldRun := supervisorSystemctlRun
 	oldActive := supervisorSystemctlActive
