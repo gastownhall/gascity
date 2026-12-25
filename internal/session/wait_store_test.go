@@ -748,6 +748,75 @@ func TestWakeSession_InfoSnapshotIsPreWake(t *testing.T) {
 	}
 }
 
+type wakeResultConflictStore struct {
+	beads.Store
+	failure       error
+	failWaitClose bool
+}
+
+func (s *wakeResultConflictStore) SetMetadataBatch(id string, patch map[string]string) error {
+	if s.failure != nil && !s.failWaitClose && patch["wake_request"] == "explicit" {
+		return s.failure
+	}
+	return s.Store.SetMetadataBatch(id, patch)
+}
+
+func (s *wakeResultConflictStore) CloseAll(ids []string, patch map[string]string) (int, error) {
+	if s.failure != nil && s.failWaitClose {
+		return 0, s.failure
+	}
+	return s.Store.CloseAll(ids, patch)
+}
+
+func TestWakeSession_ReturnsWaitNudgeIDsWithConflict(t *testing.T) {
+	for _, failWaitClose := range []bool{false, true} {
+		name := "wake write after waits canceled"
+		if failWaitClose {
+			name = "wait cancellation"
+		}
+		t.Run(name, func(t *testing.T) {
+			failure := errors.New("Error 1213 (40001): serialization failure")
+			store := &wakeResultConflictStore{
+				Store: beads.NewMemStoreFrom(3, []beads.Bead{
+					wakeSessionBeadFixture("s-wake", map[string]string{"state": "suspended"}),
+					waitBeadFixture("w-ready", "open", "s-wake", map[string]string{"state": "ready", "nudge_id": "queued-nudge"}),
+				}, nil),
+				failure: failure, failWaitClose: failWaitClose,
+			}
+			s := waitStoreOver(store)
+			res, err := s.WakeSession("s-wake", waitStoreNow, WakeOpts{})
+			if !errors.Is(err, failure) || err.Error() != failure.Error() {
+				t.Fatalf("WakeSession error = %v, want the original conflict", err)
+			}
+			if !reflect.DeepEqual(res.NudgeIDs, []string{"queued-nudge"}) {
+				t.Errorf("NudgeIDs on error = %v, want queued-nudge", res.NudgeIDs)
+			}
+			row, err := store.Get("s-wake")
+			if err != nil || row.Metadata["wake_request"] != "" || row.Metadata["state"] != "suspended" {
+				t.Fatalf("session after failed wake = %+v, %v; want unchanged", row, err)
+			}
+			wait, err := store.Get("w-ready")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !failWaitClose && (wait.Status != "closed" || wait.Metadata["state"] != "canceled") {
+				t.Fatalf("wait = %+v, want closed/canceled before the wake write failed", wait)
+			}
+			if failWaitClose && (wait.Status != "open" || wait.Metadata["state"] != "ready") {
+				t.Fatalf("wait = %+v, want open/ready after its cancellation failed", wait)
+			}
+			store.failure = nil
+			retry, err := s.WakeSession("s-wake", waitStoreNow, WakeOpts{})
+			if err != nil {
+				t.Fatalf("WakeSession retry: %v", err)
+			}
+			if !failWaitClose && len(retry.NudgeIDs) != 0 {
+				t.Errorf("retry unexpectedly rediscovered canceled waits: %v", retry.NudgeIDs)
+			}
+		})
+	}
+}
+
 // padIndex renders i as a fixed-width, lexically-sortable suffix so seeded wait
 // ids don't perturb the created-at ordering assertions.
 func padIndex(i int) string {
