@@ -15,6 +15,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/userscope"
 )
 
 // fakeServer is a stand-in herdr binary for startServer. Run as the server, it
@@ -156,6 +157,10 @@ func TestStartServerLeavesAServerItCannotConfirmDead(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, f := newServerTestClient(t, "undead", "")
+			c.scopeWrapper = &userscope.Wrapper{Probe: func(string) error {
+				t.Error("scope probe ran before the existing server was confirmed dead")
+				return errors.New("must preserve existing server")
+			}}
 			sock := c.socketPath()
 			leaveStaleSocket(t, sock)
 			c.dialUnix = f.dial(tc.dial)

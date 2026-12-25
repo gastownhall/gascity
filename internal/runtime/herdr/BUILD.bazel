@@ -51,6 +51,7 @@ go_library(
         "//internal/runtime/proctable",
         "//internal/runtime/setupcmd",
         "//internal/shellquote",
+        "//internal/userscope",
     ] + select({
         "@rules_go//go/platform:windows": [
             "//internal/pathutil",
@@ -121,6 +122,8 @@ go_test(
         "rawlaunch_windows_test.go",
         "redaction_test.go",
         "registry_stop_cleanup_windows_test.go",
+        "scope_linux_test.go",
+        "scope_other_test.go",
         "seedmeta_test.go",
         "server_env_test.go",
         "serveralive_test.go",
@@ -152,7 +155,53 @@ go_test(
         "//internal/testenv",
         "//internal/testutil",
     ] + select({
+        "@rules_go//go/platform:aix": [
+            "//internal/userscope",
+        ],
+        "@rules_go//go/platform:android": [
+            "//internal/userscope",
+        ],
+        "@rules_go//go/platform:darwin": [
+            "//internal/userscope",
+        ],
+        "@rules_go//go/platform:dragonfly": [
+            "//internal/userscope",
+        ],
+        "@rules_go//go/platform:freebsd": [
+            "//internal/userscope",
+        ],
+        "@rules_go//go/platform:illumos": [
+            "//internal/userscope",
+        ],
+        "@rules_go//go/platform:ios": [
+            "//internal/userscope",
+        ],
+        "@rules_go//go/platform:js": [
+            "//internal/userscope",
+        ],
+        "@rules_go//go/platform:linux": [
+            "//internal/userscope",
+        ],
+        "@rules_go//go/platform:netbsd": [
+            "//internal/userscope",
+        ],
+        "@rules_go//go/platform:openbsd": [
+            "//internal/userscope",
+        ],
+        "@rules_go//go/platform:osx": [
+            "//internal/userscope",
+        ],
+        "@rules_go//go/platform:plan9": [
+            "//internal/userscope",
+        ],
+        "@rules_go//go/platform:qnx": [
+            "//internal/userscope",
+        ],
+        "@rules_go//go/platform:solaris": [
+            "//internal/userscope",
+        ],
         "@rules_go//go/platform:windows": [
+            "//internal/userscope",
             "@com_github_microsoft_go_winio//:go-winio",
             "@org_golang_x_sys//windows",
         ],

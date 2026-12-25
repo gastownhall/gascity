@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -31,6 +32,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/userscope"
 )
 
 // client runs `herdr` CLI verbs against a named herdr session and decodes the
@@ -48,6 +50,11 @@ type client struct {
 	// unixListening is serverConfirmedDead's kernel listener check, a test
 	// override; nil selects runtime.UnixPathListening.
 	unixListening func(path string) (bool, error)
+	// Scope collaborators keep user-manager availability, completed pane moves
+	// and diagnostics injectable at the provider's process boundary.
+	scopeWrapper *userscope.Wrapper
+	adoptScope   func(context.Context, userscope.Scope, []int) error
+	scopeStderr  io.Writer
 }
 
 func newClient(session, cityRoot string) *client {
