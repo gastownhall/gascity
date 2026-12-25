@@ -4831,6 +4831,51 @@ func TestReaperWorkflowRootCensusKeepsItsClosesWhenTheRunBudgetRunsOut(t *testin
 	}
 }
 
+// A wisp root whose skipped outcome was not written must stay open: later runs
+// select only open roots, so a closed one would never get its outcome.
+func TestReaperClosesOnlyTheWispRootsItStamped(t *testing.T) {
+	f := newWorkflowRootCensusFixture(t, "wisp", "root-a:close root-b:close root-c:close")
+	f.env["GC_REAPER_WORKFLOW_ROOT_BATCH_SIZE"] = "3"
+	stub := filepath.Join(f.binDir, "bd")
+	if err := os.Rename(stub, stub+"-stub"); err != nil {
+		t.Fatalf("rename bd stub: %v", err)
+	}
+	// bd update reports a failed id on stderr and exits 0.
+	writeExecutable(t, stub, `#!/bin/sh
+if [ "$1" = "update" ] && [ -n "${BD_UPDATE_FAIL_ID:-}" ]; then
+  "$0-stub" "$@" | jq --arg id "$BD_UPDATE_FAIL_ID" 'map(select(.id != $id))'
+  printf 'Error updating %s\n' "$BD_UPDATE_FAIL_ID" >&2
+  exit 0
+fi
+exec "$0-stub" "$@"
+`)
+	f.env["BD_UPDATE_FAIL_ID"] = "root-b"
+
+	f.runReaper(t)
+
+	first := f.read(t, f.bdLog)
+	if got := workflowRootVerbIDs(first, "update"); got != "root-a root-b root-c" {
+		t.Fatalf("stamped %q, want every stale wisp root", got)
+	}
+	if got := workflowRootVerbIDs(first, "close"); got != "root-a root-c" {
+		t.Fatalf("closed %q, want only the roots bd stamped", got)
+	}
+	gcText := f.read(t, f.gcLog)
+	for _, want := range []string{"workflow_roots:2,", "stamping stale workflow wisp roots failed for 1 bead(s)"} {
+		if !strings.Contains(gcText, want) {
+			t.Fatalf("reaper output missing %q:\n%s", want, gcText)
+		}
+	}
+
+	delete(f.env, "BD_UPDATE_FAIL_ID")
+	f.runReaper(t)
+
+	second := strings.TrimPrefix(f.read(t, f.bdLog), first)
+	if got := workflowRootVerbIDs(second, "close"); got != "root-b" {
+		t.Fatalf("second run closed %q, want the root the first run could not stamp", got)
+	}
+}
+
 func TestReaperWorkflowRootCensusFailureClosesOnlyTheCheckedPages(t *testing.T) {
 	for _, kind := range []string{"wisp", "issue"} {
 		for _, tc := range []struct {

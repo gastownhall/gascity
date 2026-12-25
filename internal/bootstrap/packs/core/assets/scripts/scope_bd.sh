@@ -141,14 +141,15 @@ scope_resolve_db() {
 # per-id failures on stderr and may still exit 0, so success is counted from
 # the ids bd returns in its --json array, not from the exit status.
 # SCOPE_CHUNK_OK / SCOPE_CHUNK_FAILED count ids bd did / did not apply the
-# verb to; SCOPE_CHUNK_FAILED_IDS and SCOPE_CHUNK_ERRORS carry the failed ids
-# and bd's diagnostics. When SCOPE_DEADLINE (epoch seconds) is set and has
-# passed, no further chunk is issued and the ids left over are counted in
-# SCOPE_CHUNK_DEFERRED.
+# verb to; SCOPE_CHUNK_OK_IDS and SCOPE_CHUNK_FAILED_IDS carry those ids, and
+# SCOPE_CHUNK_ERRORS bd's diagnostics. When SCOPE_DEADLINE (epoch seconds) is
+# set and has passed, no further chunk is issued and the ids left over are
+# counted in SCOPE_CHUNK_DEFERRED.
 SCOPE_DEADLINE="${SCOPE_DEADLINE:-}"
 SCOPE_CHUNK_DEFERRED=0
 SCOPE_CHUNK_OK=0
 SCOPE_CHUNK_FAILED=0
+SCOPE_CHUNK_OK_IDS=""
 SCOPE_CHUNK_FAILED_IDS=""
 SCOPE_CHUNK_ERRORS=""
 scope_bd_each_chunk() {
@@ -161,11 +162,13 @@ scope_bd_each_chunk() {
     local out
     local err_file
     local applied
+    local applied_here
     local missing
 
     SCOPE_CHUNK_OK=0
     SCOPE_CHUNK_FAILED=0
     SCOPE_CHUNK_DEFERRED=0
+    SCOPE_CHUNK_OK_IDS=""
     SCOPE_CHUNK_FAILED_IDS=""
     SCOPE_CHUNK_ERRORS=""
     case "$size" in '' | *[!0-9]* | 0) size=200 ;; esac
@@ -180,15 +183,22 @@ scope_bd_each_chunk() {
         fi
         out=$(scope_bd "$verb" "${chunk[@]}" "$@" --json 2>"$err_file") || true
         applied=$(printf '%s' "$out" | jq -r 'if type == "array" then .[].id // empty elif type == "object" then .id // empty else empty end' 2>/dev/null || true)
+        applied_here=""
         missing=""
         for id in "${chunk[@]}"; do
-            if printf '%s\n' "$applied" | grep -qxF -- "$id"; then
+            # A here-string, not a pipe: grep -q stops at the first match, and
+            # under pipefail the SIGPIPE it causes would read as a miss.
+            if grep -qxF -- "$id" <<<"$applied"; then
                 SCOPE_CHUNK_OK=$((SCOPE_CHUNK_OK + 1))
+                applied_here="${applied_here:+$applied_here }$id"
             else
                 SCOPE_CHUNK_FAILED=$((SCOPE_CHUNK_FAILED + 1))
                 missing="${missing:+$missing }$id"
             fi
         done
+        if [ -n "$applied_here" ]; then
+            SCOPE_CHUNK_OK_IDS="${SCOPE_CHUNK_OK_IDS:+$SCOPE_CHUNK_OK_IDS }$applied_here"
+        fi
         if [ -n "$missing" ]; then
             SCOPE_CHUNK_FAILED_IDS="${SCOPE_CHUNK_FAILED_IDS:+$SCOPE_CHUNK_FAILED_IDS }$missing"
             SCOPE_CHUNK_ERRORS="${SCOPE_CHUNK_ERRORS}$(cat "$err_file" 2>/dev/null)${out:+ $out}
