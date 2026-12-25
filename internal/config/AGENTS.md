@@ -41,6 +41,15 @@ field to `RigPatch` and wire the merge into `applyRigPatch` so layered
 configs (fragments, patches) can override it. No field-sync test exists for
 Rig today; the patch path must be checked manually.
 
+Exception: `federation` and `namespace` (`internal/config/rig_federation.go`)
+are deliberately absent from `RigPatch`. They decide which rows of a shared
+bead store the city may act on, so only the rig's own `[[rigs]]` entry may set
+them; a pack-level patch must not be able to drop the guard. Their checks run
+in `ValidateRigFederation` on every load and in `ValidateRigFederationLayout`
+beside each `ValidateRigs` call. Unlike `ValidateRigs`, a layout failure on
+reload is a refusal (`tryReloadConfig`), not a warning: a running city must
+not adopt a config that start would refuse.
+
 ## Adding `.gc/site.toml` fields
 
 `.gc/site.toml` holds machine-local bindings and may carry tables this binary
@@ -51,3 +60,25 @@ round-trips. When adding a field to `SiteBinding` or `RigSiteBinding`, register
 its TOML key in `siteBindingKeyOwners` / `rigSiteBindingKeyOwners` and patch it
 only in that owning writer. `TestSiteBindingFieldsHaveWriterOwner` fails on an
 unregistered field.
+
+## Permission settings
+
+A built-in default never launches the unrestricted mode beside a permission
+setting that restricts a session: `decideOptions` (`permission_settings.go`) is
+the one place that decides, and `engdocs/design/provider-inheritance.md` ("Permission
+settings") has the rules. Compose a provider command through the builders in
+`launch_command.go` or `ApplyOptions`; a path that joins `Args` and option
+values itself brings the default back. The flags a CLI takes for its permission
+settings are data in its built-in profile (`PermissionFlags`): a new spelling
+goes there, never into resolver code.
+
+A command line is shell text. Never split one and join it again: that quotes its
+`&&` and `$HOME`. `command_line.go` reads a closed list of forms and calls the rest
+opaque. Do not teach it more shell: an opaque line is safe, because it runs as written
+and is refused beside a restriction, and each form that is read has to be read right.
+
+## Implicit agents carry no prompt_template
+
+`InjectImplicitAgents` leaves `PromptTemplate` empty. The startup prompt of an
+implicit agent's session is chosen in `cmd/gc` by `startupPromptTemplate`
+through `primeBuiltinPromptFile`; do not stamp a core-pack asset path in config.

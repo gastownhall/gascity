@@ -56,8 +56,14 @@ type WorkLegs struct {
 	// suspended names the declared, open rigs left out of rigs because they
 	// are suspended (servingRigStores).
 	suspended []string
+	// unopened names the declared rigs that serve and have no open store: no leg
+	// stands for them, so no read of the legs says that they were not read.
+	unopened []string
 	// cityName is the name a "city:<name>" store ref of this city carries.
 	cityName string
+	// ownerCache, when set, receives from readLive the cached reader of the
+	// store that owns a bead it found.
+	ownerCache *beads.CachedReader
 }
 
 // errNoWorkStore: a WorkLegs minted without a city work store, which answers
@@ -81,6 +87,7 @@ func workLegsFromCensus(cityPath string, cfg *config.City, work cityWorkLeg, rig
 	suspendedPaths := buildSuspendedRigPathsForCity(cfg, cityPath)
 	l.rigs = servingRigStores(cfg, rigs, suspendedPaths)
 	l.suspended = suspendedOpenRigs(cfg, rigs, suspendedPaths)
+	l.unopened = l.unopenedRigs(suspendedPaths)
 	l.topo = residencyTopologyForCity(cityPath, cfg, work.store, l.rigs)
 	l.plan, l.err = storeref.Plan(storeref.AssignedWork{}, l.topo)
 	return l
@@ -144,6 +151,24 @@ func suspendedOpenRigs(cfg *config.City, rigs map[string]beads.Store, suspendedR
 	return out
 }
 
+// unopenedRigs names the declared rigs that are bound to a path, not suspended
+// and without an open store: the ones l.rigs lacks. The standalone opener leaves out
+// a rig whose store failed to open (buildStandaloneRigStores). A rig that has the
+// city's name is not one of them: its store is open, but the controller serves no
+// work from it (rigBeadStores), so it would hold its sessions back for good.
+func (l WorkLegs) unopenedRigs(suspendedRigPaths map[string]bool) []string {
+	var out []string
+	for _, rig := range cityRigs(l.cfg) {
+		if strings.TrimSpace(rig.Path) == "" || rig.Name == l.cityName || suspendedRigPaths[filepath.Clean(rig.Path)] {
+			continue
+		}
+		if store, ok := l.rigs[rig.Name]; !ok || store == nil {
+			out = append(out, rig.Name)
+		}
+	}
+	return out
+}
+
 // unusable is why l answers nothing: no leg set, or the zero WorkLegs,
 // which no constructor minted. Every question on it is unknown.
 func (l WorkLegs) unusable() error {
@@ -184,6 +209,19 @@ func (l WorkLegs) eachLeg(visit func(ref string, store beads.Store)) {
 	})
 }
 
+// seatWorkLegs is every leg in plan order as a SeatWork reads it, with what the
+// plan makes of a leg that cannot be read.
+func (l WorkLegs) seatWorkLegs() []seatWorkLeg {
+	if l.unusable() != nil {
+		return nil
+	}
+	legs := make([]seatWorkLeg, len(l.plan.Legs))
+	for i, leg := range l.plan.Legs { // residency:allow — the plan's own legs, in eachLeg's order
+		legs[i] = seatWorkLeg{ref: leg.Leg.Ref, store: leg.Leg.Store, onError: leg.OnError} // residency:allow — the same leg's store
+	}
+	return legs
+}
+
 // readOnly is l with every leg's store refusing writes: what a v2 effect's
 // sections hold (capReadStores).
 func (l WorkLegs) readOnly() WorkLegs {
@@ -208,7 +246,8 @@ func (l WorkLegs) workStore() beads.Store { return l.work }
 // (byIDOwnerRowForTopology over l's topology): a relocated class binding
 // before the work ledger, so a stale pre-migration copy co-resident in the
 // ledger never answers, then the serving rigs and the work store. It reads
-// through that store's Live handle, past any cache. No store ref is
+// through the owner's live reader (beads.LiveFor), past any cache and any
+// class layer above it. No store ref is
 // consulted: a slot's gc.trigger_bead_store_ref names the demand leg, which on
 // a split city is the work ledger even for a step that lives only in the
 // binding (ga-bmfmt, the warm-bind probe's trap). found is false on a clean
@@ -226,19 +265,20 @@ func (l WorkLegs) readLive(id string) (beads.Bead, bool, error) {
 		return beads.Bead{}, false, nil
 	case err != nil:
 		return beads.Bead{}, false, err
-	case owner.Store == nil:
+	case beads.IsNilStore(owner.Resident):
+		// A zero handle: no store owns the id (a reserved namespace no
+		// binding serves). Read, it would panic.
 		return beads.Bead{}, false, nil
 	}
-	live := beads.HandlesFor(owner.Store).Live
-	if live == nil {
-		return beads.Bead{}, false, nil
-	}
-	b, err := live.Get(id)
+	b, err := beads.LiveFor(owner.Resident).Get(id)
 	switch {
 	case errors.Is(err, beads.ErrNotFound):
 		return beads.Bead{}, false, nil
 	case err != nil:
 		return beads.Bead{}, false, err
+	}
+	if l.ownerCache != nil {
+		*l.ownerCache = beads.HandlesFor(owner.Store).Cached
 	}
 	return b, b.ID == id, nil
 }
@@ -259,9 +299,11 @@ type workScope interface {
 }
 
 // ReleaseScope is the narrow set: the bead ID, session_name, the configured
-// named identity and the stable alias (sessionAssignmentIdentifiersForConfig).
-// It is the only set work is released under, and it gates closing a seat
-// whose runtime is dead. A transient pool slot alias is never in it.
+// named identity, the stable alias, and a requalified named session's prior
+// bare identity and its named session's runtime name
+// (sessionAssignmentIdentifiersForConfig). It is the only set work is
+// released under, and it gates closing a seat whose runtime is dead. A
+// transient pool slot alias is never in it.
 type ReleaseScope struct{ ids []string }
 
 // RefuseScope is the wide set: ReleaseScope plus the current alias and the
@@ -346,4 +388,56 @@ func legsTriggerResolver(legs WorkLegs) warmClaimTriggerResolver {
 		}
 		return b, nil
 	}
+}
+
+// legsNamedStampResolver is legsTriggerResolver for the check of a named
+// session's trigger stamp, which also asks whether the bead is blocked. A live
+// read does not say: only the owner's cached ready projection does. A cached read
+// that fails leaves IsBlocked nil, which the check takes for not blocked. Launch
+// reads keep legsTriggerResolver: a bead blocked since the launch was planned
+// still restricts it.
+func legsNamedStampResolver(legs WorkLegs) warmClaimTriggerResolver {
+	if legs.unusable() != nil {
+		return nil
+	}
+	return func(id string) (beads.Bead, error) {
+		var ownerCache beads.CachedReader
+		asked := legs
+		asked.ownerCache = &ownerCache
+		b, found, err := asked.readLive(id)
+		switch {
+		case err != nil:
+			return beads.Bead{}, err
+		case !found:
+			return beads.Bead{}, fmt.Errorf("bead %q: %w", id, beads.ErrNotFound)
+		}
+		b.IsBlocked = nil
+		if cached, err := ownerCache.Get(id); err == nil {
+			b.IsBlocked = cached.IsBlocked
+		}
+		return b, nil
+	}
+}
+
+// wispGCRoots is the pass's readers over l, the census (wispGCLegs): the
+// legs with a store that is not graph, in plan order, by ref, as the work
+// arm and the holder walk select them. A leg set that cannot be read reads
+// the graph placement alone, and answers no work leg.
+func (l WorkLegs) wispGCRoots(stores storeref.Stores, graph beads.StoreReader) wispGCRoots {
+	if err := l.unusable(); err != nil {
+		roots := wispGCGraphRoots(stores, graph)
+		roots.planErr = err
+		return roots
+	}
+	var refs []storeref.StoreRef
+	census := map[string]beads.StoreReader{}
+	for _, leg := range l.plan.Legs { // residency:allow — the census plan's own legs, in eachLeg's order; refs and stores only
+		if leg.Leg.Store == nil || beads.SameStore(leg.Leg.Store, graph) { // residency:allow — the same leg's store
+			continue
+		}
+		ref := string(leg.Leg.Ref)
+		refs = append(refs, leg.Leg.Ref)
+		census[ref] = leg.Leg.Store // residency:allow — the same leg's store
+	}
+	return planWispGCRoots(stores, graph, refs, census)
 }

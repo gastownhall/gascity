@@ -14,8 +14,11 @@ import (
 // beginLocalWrite registration. Every other exported method is a write and
 // must register, directly or through a method of the cache it calls.
 var localWriteCensusExempt = map[string]string{
+	"CachingStore.RefreshIDs":    "cache maintenance",
+	"liveStoreReader.RefreshIDs": "cache maintenance",
 	// Reads.
 	"CachingStore.CachedList":                            "read",
+	"CachingStore.CachedListRefreshing":                  "read",
 	"CachingStore.CachedReady":                           "read",
 	"CachingStore.Children":                              "read",
 	"CachingStore.ChildrenOfAny":                         "read",
@@ -38,6 +41,7 @@ var localWriteCensusExempt = map[string]string{
 	"CachingStore.Ready":                                 "read",
 	"CachingStore.ReadyBlockedByAbsent":                  "read",
 	"CachingStore.ReadyContext":                          "read",
+	"CachingStore.ReadyJudgmentContext":                  "read",
 	"CachingStore.ReadyOrdered":                          "read",
 	"CachingStore.ReadyPreferCache":                      "read",
 	"CachingStore.SawRows":                               "read",
@@ -56,6 +60,7 @@ var localWriteCensusExempt = map[string]string{
 	"cachedStoreReader.List":                             "read",
 	"cachedStoreReader.Ready":                            "read",
 	"liveStoreReader.DepList":                            "read",
+	"liveStoreReader.DepListBatch":                       "read",
 	"liveStoreReader.Get":                                "read",
 	"liveStoreReader.GetExactBatch":                      "read",
 	"liveStoreReader.List":                               "read",

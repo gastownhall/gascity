@@ -36,16 +36,15 @@ func BuildProviderLaunchCommand(cityPath string, resolved *ResolvedProvider, opt
 		return ProviderLaunchCommand{}, fmt.Errorf("unknown session transport %q", strings.TrimSpace(transport))
 	}
 
-	command := providerLaunchBaseCommand(resolved, transport)
-	if len(resolved.OptionsSchema) > 0 && hasProviderOptionValues(resolved, optionOverrides) {
-		mergedArgs, err := providerOptionArgs(resolved, optionOverrides)
-		if err != nil {
-			return ProviderLaunchCommand{}, err
-		}
-		command = ReplaceSchemaFlags(command, resolved.OptionsSchema, mergedArgs)
+	command, err := ProviderTemplateCommand(resolved, transport, nil, nil)
+	if err == nil && len(resolved.OptionsSchema) > 0 && hasProviderOptionValues(resolved, optionOverrides) {
+		command, err = resolved.ApplyOptions(command, strings.TrimSpace(transport) == SessionTransportACP, optionOverrides)
+	}
+	if err != nil {
+		return ProviderLaunchCommand{}, err
 	}
 
-	return appendProviderSettings(cityPath, providerLaunchFamily(resolved), command), nil
+	return appendProviderSettings(cityPath, ProviderLaunchFamily(resolved), command), nil
 }
 
 // BuildProviderTemplateLaunchCommand composes the launch command an agent
@@ -60,7 +59,7 @@ func BuildProviderTemplateLaunchCommand(cityPath string, resolved *ResolvedProvi
 	if err != nil {
 		return ProviderLaunchCommand{}, err
 	}
-	return appendProviderSettings(cityPath, providerLaunchFamily(resolved), command), nil
+	return appendProviderSettings(cityPath, ProviderLaunchFamily(resolved), command), nil
 }
 
 // ProviderTemplateCommand composes an agent template's provider command
@@ -77,16 +76,30 @@ func ProviderTemplateCommand(resolved *ResolvedProvider, transport string, insta
 	if !IsValidSessionTransport(transport) {
 		return "", fmt.Errorf("unknown session transport %q", strings.TrimSpace(transport))
 	}
+	line := resolved.launchLine(strings.TrimSpace(transport) == SessionTransportACP)
 	command := providerLaunchBaseCommand(resolved, transport)
-	if providerLaunchFamily(resolved) == "kimi" && installHooksIncludeFamily(installHooks, "kimi", providers) {
+	var defaultArgs []string
+	if len(resolved.OptionsSchema) > 0 {
+		options, err := resolved.decideOptions(nil)
+		switch line.kind {
+		case plainLine:
+			command = options.withoutPermissions(command)
+		case fixedLine, opaqueLine: // the line keeps its flags, and the args where gc adds none
+			_, words, _ := lastCommand(line.text)
+			if _, args := options.profile.take(words, line.args, options.strips); !line.closed() && len(args) < len(line.args) {
+				command = strings.TrimRight(line.text+" "+shellquote.Join(args), " ")
+			}
+		}
+		if err == nil { // else ResolveProvider refuses these settings
+			defaultArgs = options.render(resolved.OptionsSchema, line.closed())
+		}
+	}
+	if ProviderLaunchFamily(resolved) == "kimi" && installHooksIncludeFamily(installHooks, "kimi", providers) {
 		command = appendKimiHookConfigArg(command)
 	}
-	// Append schema-derived default args (e.g., --dangerously-skip-permissions
+	// Add schema-derived default args (e.g., --dangerously-skip-permissions
 	// from EffectiveDefaults["permission_mode"] = "unrestricted").
-	if defaultArgs := resolved.ResolveDefaultArgs(); len(defaultArgs) > 0 {
-		command = command + " " + shellquote.Join(defaultArgs)
-	}
-	return command, nil
+	return line.add(command, defaultArgs), nil
 }
 
 func installHooksIncludeFamily(installHooks []string, family string, providers map[string]ProviderSpec) bool {
@@ -132,7 +145,7 @@ func BuildProviderResumeCommand(resolved *ResolvedProvider, optionOverrides map[
 	command := strings.TrimSpace(resolved.ResumeCommand)
 	// Unlike the launch-side gate above, this deliberately checks explicit
 	// overrides only. For a provider-supplied resume_command, resolve.go has
-	// already run completeResumeCommandDefaults, inserting the missing
+	// already run composeResume, inserting the missing
 	// EffectiveDefaults flags around the template's own tokens. Gating on
 	// EffectiveDefaults here too would take the path below instead, which
 	// strips the schema's declared flags and aliases (an undeclared alias
@@ -143,17 +156,17 @@ func BuildProviderResumeCommand(resolved *ResolvedProvider, optionOverrides map[
 	// That resolve-time completion is skipped when the agent supplies its own
 	// resume_command (resolve.go's agent.ResumeCommand == "" guard). Such a
 	// template still picks up EffectiveDefaults here when an explicit override
-	// is present, since providerOptionArgs merges defaults with overrides, but
+	// is present, since strictOptions merges defaults with overrides, but
 	// with no override it keeps none of them. Widening this gate is not the fix
 	// for that, for the reason above; see issue #5659.
 	if command == "" || len(resolved.OptionsSchema) == 0 || !hasSchemaOptionOverrides(optionOverrides) {
 		return command, nil
 	}
-	mergedArgs, err := providerOptionArgs(resolved, optionOverrides)
+	options, err := resolved.strictOptions(optionOverrides)
 	if err != nil {
 		return "", err
 	}
-	return replaceResumeSchemaFlags(command, resolved.ResumeFlag, resolved.ResumeStyle, resolved.OptionsSchema, mergedArgs), nil
+	return resolved.composeResume(&options, true)
 }
 
 func providerLaunchBaseCommand(resolved *ResolvedProvider, transport string) string {
@@ -167,26 +180,6 @@ func providerLaunchBaseCommand(resolved *ResolvedProvider, transport string) str
 	}
 }
 
-func providerOptionArgs(resolved *ResolvedProvider, optionOverrides map[string]string) ([]string, error) {
-	if resolved == nil || len(resolved.OptionsSchema) == 0 {
-		return nil, nil
-	}
-	mergedOptions := make(map[string]string, providerOptionMapCapacity(len(resolved.EffectiveDefaults), len(optionOverrides)))
-	for key, value := range resolved.EffectiveDefaults {
-		mergedOptions[key] = value
-	}
-	for key, value := range optionOverrides {
-		if key == "initial_message" {
-			continue
-		}
-		mergedOptions[key] = value
-	}
-	if len(mergedOptions) == 0 {
-		return nil, nil
-	}
-	return ResolveExplicitOptions(resolved.OptionsSchema, mergedOptions)
-}
-
 func providerOptionMapCapacity(defaultsLen, overridesLen int) int {
 	if overridesLen > 0 && defaultsLen <= math.MaxInt-overridesLen {
 		return defaultsLen + overridesLen
@@ -195,7 +188,7 @@ func providerOptionMapCapacity(defaultsLen, overridesLen int) int {
 }
 
 func hasProviderOptionValues(resolved *ResolvedProvider, optionOverrides map[string]string) bool {
-	if resolved != nil && len(resolved.EffectiveDefaults) > 0 {
+	if resolved != nil && (len(resolved.EffectiveDefaults) > 0 || len(resolved.OptionFlags) > 0 || len(resolved.DefaultsNotApplied) > 0) {
 		return true
 	}
 	return hasSchemaOptionOverrides(optionOverrides)
@@ -203,36 +196,11 @@ func hasProviderOptionValues(resolved *ResolvedProvider, optionOverrides map[str
 
 func hasSchemaOptionOverrides(optionOverrides map[string]string) bool {
 	for key := range optionOverrides {
-		if key != "initial_message" {
+		if key != initialMessageOverride {
 			return true
 		}
 	}
 	return false
-}
-
-func replaceResumeSchemaFlags(command, resumeFlag, resumeStyle string, schema []ProviderOption, overrideArgs []string) string {
-	stripped := StripFlags(command, CollectAllSchemaFlags(schema))
-	// Same gap as ReplaceSchemaFlags: exact matching misses a value rendered
-	// through an open option's FlagTemplate, which would then be re-emitted
-	// alongside the override instead of replaced (ga-fyh).
-	stripped = stripShapes(stripped, CollectOpenOptionShapes(schema))
-	if len(overrideArgs) == 0 {
-		return unquoteSessionKeyTemplate(stripped)
-	}
-	if resumeStyle == "subcommand" && resumeFlag != "" {
-		tokens := shellquote.Split(stripped)
-		insertAt := subcommandResumeInsertIndex(tokens, resumeFlag)
-		out := make([]string, 0, len(tokens)+len(overrideArgs))
-		out = append(out, tokens[:insertAt]...)
-		out = append(out, overrideArgs...)
-		out = append(out, tokens[insertAt:]...)
-		return unquoteSessionKeyTemplate(shellquote.Join(out))
-	}
-	return unquoteSessionKeyTemplate(stripped + " " + shellquote.Join(overrideArgs))
-}
-
-func unquoteSessionKeyTemplate(command string) string {
-	return strings.ReplaceAll(command, "'{{.SessionKey}}'", "{{.SessionKey}}")
 }
 
 func appendProviderSettings(cityPath, providerName, command string) ProviderLaunchCommand {
@@ -248,15 +216,17 @@ func appendProviderSettings(cityPath, providerName, command string) ProviderLaun
 	}
 }
 
-func providerLaunchFamily(resolved *ResolvedProvider) string {
+// ProviderLaunchFamily is the provider family a resolved provider launches as:
+// its built-in ancestor, else its own name. Deprecated Kind is descriptive
+// metadata, not launch family. Runtimes that decide per family (herdr's
+// Claude-safe prompt delivery) read it from runtime.Config.ProviderName.
+func ProviderLaunchFamily(resolved *ResolvedProvider) string {
 	if resolved == nil {
 		return ""
 	}
 	if family := strings.TrimSpace(resolved.BuiltinAncestor); family != "" {
 		return family
 	}
-	// Keep launch composition aligned with resolvedProviderLaunchFamily in
-	// cmd/gc: deprecated Kind is descriptive metadata, not launch family.
 	return strings.TrimSpace(resolved.Name)
 }
 

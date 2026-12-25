@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -33,6 +34,7 @@ import (
 	"github.com/gastownhall/gascity/internal/reconcilekey"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/storeref"
 	"github.com/gastownhall/gascity/internal/suspensionstate"
 	"github.com/gastownhall/gascity/internal/telemetry"
 )
@@ -801,10 +803,11 @@ func recordDrainAckAssignedWorkEvent(
 //     drained correctly. The open/claimable arm
 //     (firstOpenClaimableAssignedWorkBeadForReachableStore) walks the seat's
 //     OpenAssignedTo rows (status=open) and suppresses a row ONLY when it is
-//     provably non-claimable: deferred (fresh bead-local defer_until), or blocked
-//     confirmed against LIVE deps — never on bd's denormalized is_blocked
-//     projection, which can read stale-true and would otherwise silence a strand
-//     whose deps are actually met, and which production reads do not carry at all.
+//     provably non-claimable: deferred (a fresh bead-local defer_until, or bd's
+//     deferred status), or blocked confirmed against LIVE deps — never on bd's
+//     denormalized is_blocked projection, which can read stale-true and would
+//     otherwise silence a strand whose deps are actually met, and which
+//     production reads do not carry at all.
 //     It does NOT borrow the beads.Ready projection, whose
 //     type/label exclusions (step, molecule, gate, gc:order-tracking, …) encode
 //     "not pull-claimable", not "not stranded" — so an OPEN step or other
@@ -922,6 +925,7 @@ func (r drainAckFinalizeResult) applyTo(info sessionpkg.Info) sessionpkg.Info {
 }
 
 func finalizeDrainAckStoppedSession(
+	cityPath string,
 	cfg *config.City,
 	store beads.Store,
 	sw *SeatWork,
@@ -996,6 +1000,16 @@ func finalizeDrainAckStoppedSession(
 				dt.remove(info.ID)
 			}
 			recordStopped(true)
+			// Pool worktrees are transient by design — reclaim disk when the
+			// session bead is retired, same as the stranded-repair and
+			// pool-freeable close paths below. Only unnamed pool seats: a named
+			// or non-pool session's worker_dir is a persistent agent home the
+			// git safety gates alone would not keep. Skipped under safety gates
+			// (uncommitted, unpushed) and overridable via
+			// cfg.Daemon.AutoPruneWorkerDir (gascity#8093).
+			if isPoolManagedSessionInfo(info) && !isNamedSessionInfo(info) {
+				pruneAgentHomeWorktreeIfSafeInfo(info, cityPath, cfg, stderr)
+			}
 			// write-returns-Info (Step 6d): the caller's snapshot fold is ApplyPatch(the
 			// ClosePatch) + MarkClosed (closed:true). The raw session.Status="closed"
 			// mirror is deleted — the caller's MarkClosed fold is the sole same-tick
@@ -1119,7 +1133,7 @@ func reconcileDrainAckStopPending(
 		return true, drainAckFinalizeResult{}
 	}
 	return true, finalizeDrainAckStoppedSession(
-		cfg, store, sw, info, tp.TemplateName,
+		cityPath, cfg, store, sw, info, tp.TemplateName,
 		!desired || isPoolManagedSessionInfo(info),
 		dops, dt, clk, rec, stderr,
 	)
@@ -1272,7 +1286,7 @@ func finalizeDrainAckStopPendingSessions(
 		// state=drained: open pool session beads occupy slots in the next demand
 		// calculation, while closed beads remain only as lifecycle history.
 		finalizeDrainAckStoppedSession(
-			cfg, store, sw, info,
+			cityPath, cfg, store, sw, info,
 			normalizedSessionTemplateInfo(info, cfg),
 			isPoolManagedSessionInfo(info),
 			dops, dt, clk, rec, stderr,
@@ -1376,7 +1390,7 @@ func allDependenciesAliveForTemplate(
 	cityName string,
 	store beads.Store,
 ) bool {
-	return allDependenciesAliveForTemplateWithClock(template, cfg, desiredState, sp, cityName, store, clock.Real{})
+	return allDependenciesAliveForTemplateWithClock(template, cfg, desiredState, sp, cityName, store, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 }
 
 func allDependenciesAliveForTemplateWithClock(
@@ -1387,6 +1401,7 @@ func allDependenciesAliveForTemplateWithClock(
 	cityName string,
 	store beads.Store,
 	clk clock.Clock,
+	pass *dependencyProbePass,
 ) bool {
 	cfgAgent := findAgentByTemplate(cfg, template)
 	if cfgAgent == nil || len(cfgAgent.DependsOn) == 0 {
@@ -1397,7 +1412,7 @@ func allDependenciesAliveForTemplateWithClock(
 		if depCfg == nil {
 			continue // dependency not in config — skip
 		}
-		if !dependencyTemplateAlive(dep, cfg, desiredState, sp, cityName, store, clk) {
+		if !dependencyTemplateAlive(dep, cfg, desiredState, sp, cityName, store, clk, pass) {
 			return false
 		}
 	}
@@ -1415,7 +1430,7 @@ func allDependenciesAlive(
 	cityName string,
 	store beads.Store,
 ) bool {
-	return allDependenciesAliveForTemplateWithClock(normalizedSessionTemplate(session, cfg), cfg, desiredState, sp, cityName, store, clock.Real{})
+	return allDependenciesAliveForTemplateWithClock(normalizedSessionTemplate(session, cfg), cfg, desiredState, sp, cityName, store, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 }
 
 // pendingCreateSessionStillLeasedInfo reports whether a session bead's pending
@@ -1565,6 +1580,13 @@ func pendingCreateLeaseActive(i sessionpkg.Info, inFlight, neverStartedExpired, 
 // window still handles corrupt/unparseable last_woke_at metadata and generic
 // creating-state cleanup, while never-started creates need enough time to sit
 // behind a busy pool start queue.
+//
+// A never-started create waiting only on a start gate (a site that declines a
+// ready candidate independent of its own state, refuses it nothing and writes
+// no bead; see startDeferralMemo) is kept past this lease by startDeferralMemo, up
+// to startDeferralHoldCeiling. The memo is in-memory and read by the
+// reconciler and the reaper; a reader that sees only the bead (gc session wake)
+// still judges the row by this lease alone, and a restart forgets the memo.
 const pendingCreateNeverStartedTimeout = 10 * time.Minute
 
 // wakeUndesiredGrace is how long a live session woken recently is spared the
@@ -1682,10 +1704,7 @@ func pendingCreateNeverStartedLeaseExpiredAt(i sessionpkg.Info, now time.Time) b
 	if strings.TrimSpace(i.LastWokeAt) != "" {
 		return false
 	}
-	anchor := i.CreatedAt
-	if started, ok := parseRFC3339Metadata(i.PendingCreateStartedAt); ok {
-		anchor = started
-	}
+	anchor := pendingCreateLeaseAnchor(i)
 	if anchor.IsZero() {
 		return true
 	}
@@ -2026,6 +2045,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		}
 	}
 	capacityGuard := reconcileOpts.capacityGuard
+	deferralMemo := reconcileOpts.deferralMemo
 	effectiveStartOptions := startOptions
 	if !storeQueryPartial && reconcileOpts.workDirResolver == nil && len(assignedWorkBeads) > 0 {
 		effectiveStartOptions = append(append([]startExecutionOption(nil), startOptions...), withTaskWorkDirResolver(newAssignedTaskWorkDirResolver(cityPath, assignedWorkBeads)))
@@ -2033,7 +2053,8 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	// Starts and launch-drift relaunches read the same dispatch option sources, so
 	// a relaunch applies the trigger-bead pins its fresh start would.
 	dispatchSources := reconcileDispatchOptionSources(reconcileOpts, sw)
-	effectiveStartOptions = append(append([]startExecutionOption(nil), effectiveStartOptions...), withClaimedWorkProbe(dispatchSources.claimedWork))
+	effectiveStartOptions = append(append([]startExecutionOption(nil), effectiveStartOptions...),
+		withClaimedWorkProbe(dispatchSources.claimedWork), withTriggerBeadResolver(dispatchSources.trigger), withNamedStampResolver(dispatchSources.namedStamp), withRefusedWorkParker(sw.Legs().parkRefusedWork))
 	if startupTimeout <= 0 && cfg != nil {
 		startupTimeout = cfg.Session.StartupTimeoutDuration()
 	}
@@ -2081,7 +2102,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	// rows, returning the folded row set (retired losers carry their retire batch).
 	if cfg != nil {
 		rows = retireDuplicateConfiguredNamedSessionRows(
-			cityPath, store, sw, sp, cfg, cityName, rows, clk.Now().UTC(), stderr,
+			cityPath, store, sw, sp, cfg, cityName, rows, clk.Now().UTC(), rec, stderr,
 		)
 	}
 	recordPhase(TraceSiteSessionReconcileHealRetire, "session_reconcile.heal_and_retire_duplicates", phaseStart, map[string]any{
@@ -2105,6 +2126,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	for i := range orderedRows {
 		orderedInfos[i] = orderedRows[i].Info
 	}
+	// The start executor's memo record is this snapshot's never-started creates:
+	// a create the snapshot lacks was never offered a start (see
+	// startDeferralMemo).
+	effectiveStartOptions = append(append([]startExecutionOption(nil), effectiveStartOptions...), deferralMemo.startOptions(storeQueryPartial, orderedInfos)...)
 	// tick owns the coherent typed snapshot for this tick and is the single front
 	// door for folding a mutation onto it (see reconcileTick). Every forward-pass
 	// write below routes its infoByID fold through tick.apply / tick.applyResult /
@@ -2122,6 +2147,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	tick := newReconcileTick(orderedInfos)
 	healAlive := &healAliveConfirmer{sp: sp}
 	infoByID := tick.infoByID
+	// The tick's park verdicts (ga-ylpbsy.16, withParkedSeats): pool seats
+	// asleep on their own stop holding only blocked pre-assigned work, which
+	// the pool-free branch holds instead of stranding.
+	parked := reconcileOpts.parkedSeats
 	orderedIDs := tick.orderedIDs
 
 	phaseStart = time.Now()
@@ -2285,8 +2314,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		}
 
 		// Skip beads with unrecognized states. This enables forward-compatible
-		// rollback: a newer version's states, and this binary's own archived and
-		// draining rows, are ignored rather than crashing the reconciler. An
+		// rollback: a newer gc version's states, and this binary's own parked
+		// rows it does not manage (archived, closing, a draining without its
+		// drain-ack reason), are ignored rather than crashing the reconciler. An
 		// interrupted close of this binary's own (a close code left on an open
 		// row when the status Close was lost) is finished first instead, or
 		// rolled back to asleep when its gate now refuses it, and the next tick
@@ -2428,7 +2458,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					preservedInfos[k] = infoByID[orderedIDs[k]]
 				}
 				var preservedInfo sessionpkg.Info
-				preservedTP, preservedInfo, preserveErr = resolvePreservedConfiguredNamedSessionTemplate(cityPath, cityName, cfg, sp, store, preservedInfos, info, clk, stderr)
+				preservedTP, preservedInfo, preserveErr = resolvePreservedConfiguredNamedSessionTemplate(cityPath, cityName, cfg, sp, store, dispatchSources.namedStamp, preservedInfos, info, clk, stderr)
 				// The resolver may have durably cleared a stale trigger stamp
 				// (bindNamedSessionTriggerBead, gascity#4373). Advance the snapshot
 				// with the post-write Info (Step 6d, group 1) so the rest of this
@@ -2757,7 +2787,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							continue
 						}
 						result := finalizeDrainAckStoppedSession(
-							cfg, store, sw, infoByID[id], template,
+							cityPath, cfg, store, sw, infoByID[id], template,
 							!configuredNames[name], dops, dt, clk, rec, stderr,
 						)
 						// finalizeDrainAckStoppedSession may close the bead in memory; fold
@@ -3123,7 +3153,16 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// infoPostZombie stays byte-identical throughout. Guarded by
 		// TestReconcileSessionBeads_ZombieTerminalErrorReflectedOnSnapshot.
 		infoPostZombie := infoByID[id]
-		if alive && shouldRollbackPendingCreateInfo(infoPostZombie) {
+		// A row its start committed active is no pending create, whatever its
+		// claim says: the rollback's fence refuses it (rollbackable), so a
+		// rollback decided here never lands, and deferring or holding one
+		// would skip the row's drain-ack, idle and drift handling on every
+		// tick. Its claim is the residue of a commit that stopped part way,
+		// which the pass clears below: recoverRunningPendingCreate does, or a
+		// drain-ack's stop-pending mark. Until then heal leaves the row
+		// active, so a clear that waits for the runtime lease keeps the row
+		// out of this rollback on the next tick too.
+		if alive && shouldRollbackPendingCreateInfo(infoPostZombie) && rollbackable(infoPostZombie) {
 			identity := readPendingCreateIdentity(infoPostZombie, name, sp)
 			switch identity.attribution() {
 			case pendingCreateRuntimeForeign:
@@ -3235,6 +3274,8 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							"state":    st.State.String(),
 						})
 					}
+				} else {
+					expired, capacityHeld = deferralMemo.holdPendingCreate(infoPostZombie, expired, capacityHeld, clk, stderr, trace, tp.TemplateName, name)
 				}
 			}
 			if expired {
@@ -3497,7 +3538,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						finalizeDT = nil
 					}
 					result := finalizeDrainAckStoppedSession(
-						cfg, store, sw, infoByID[id], tp.TemplateName,
+						cityPath, cfg, store, sw, infoByID[id], tp.TemplateName,
 						isPoolManagedSessionInfo(infoByID[id]),
 						dops, finalizeDT,
 						clk, rec, stderr,
@@ -3530,6 +3571,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			if lastActivityErr != nil {
 				fmt.Fprintf(stderr, "session reconciler: reading last activity before progress-stall recycle for %s: %v\n", name, lastActivityErr) //nolint:errcheck
 			}
+			lastActivity = contentAwareLastActivity(it, name, infoByID[id].Provider, infoByID[id].Transport, sp, lastActivity, clk.Now())
 			if lastActivityErr == nil && !lastActivity.IsZero() && clk.Now().Sub(lastActivity) > gateThreshold {
 				exempt := pendingInteractionKeepsAwakeInfo(infoByID[id], sp, name, clk) ||
 					pendingCreateStartInFlightInfo(infoByID[id], clk, startupTimeout)
@@ -3707,6 +3749,15 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						fmt.Fprintf(stderr, "session reconciler: stopping restart-requested %s: %v\n", name, err) //nolint:errcheck
 						continue
 					}
+					// The kill is a fact whether or not the handoff below lands:
+					// record it here, before any later step can continue past it.
+					rec.Record(events.Event{
+						Type:      events.SessionStopped,
+						Actor:     "gc",
+						Subject:   tp.DisplayName(),
+						Message:   "restart requested: stopped live session",
+						SessionID: id,
+					})
 				}
 				if identity := namedSessionIdentityInfo(infoByID[id]); identity != "" {
 					if err := resetSessionCircuitBreakerState(store, id, identity, cb); err != nil {
@@ -3884,8 +3935,12 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			tick.set(id, clearChurn(infoByID[id], sessFront))
 		}
 		if alive && shouldRollbackPendingCreateInfo(infoByID[id]) {
+			// The heal projects a claimed live row to awake, so awake is a
+			// start's post-heal face and is deferred like creating. Active is
+			// not: the heal keeps an active row with a claim active, so
+			// recovery repairs that partial commit now.
 			switch stateBeforeHeal {
-			case sessionpkg.StateStartPending, sessionpkg.StateCreating:
+			case sessionpkg.StateStartPending, sessionpkg.StateCreating, sessionpkg.StateAwake:
 				if pendingCreateStartInFlightInfo(infoByID[id], clk, startupTimeout) {
 					if trace != nil {
 						trace.RecordDecision(TraceSiteReconcilerPendingCreate, TraceReasonPendingCreateRecoveryInFlight, TraceOutcomeDeferred, tp.TemplateName, name, nil)
@@ -3924,7 +3979,12 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		driftRestartedInPlace := false
 		// Config drift: if alive and config changed, drain for restart.
 		// Live-only drift: re-apply session_live without restart.
-		if alive {
+		// Both drift checks hash tp, so they run only on a desired session.
+		// The one undesired row that reaches here is a preserved named
+		// session whose template did not resolve this tick (preserveErr
+		// above): its tp is zero, and hashing that would read as drift and
+		// restart or reset a session whose config never changed.
+		if alive && desired {
 			template := tp.TemplateName
 			if template == "" {
 				template = normalizedSessionTemplateInfo(infoByID[id], cfg)
@@ -3935,7 +3995,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// to avoid false-positive drains. Fixes #127.
 			storedHash := infoByID[id].StartedConfigHash
 			if template != "" && storedHash != "" {
-				cfgAgent := findAgentByTemplate(cfg, template)
+				cfgAgent := findSessionAgentByTemplate(cfg, template)
 				if cfgAgent != nil {
 					agentCfg := sessionCoreConfigForHashInfo(tp, infoByID[id])
 					currentHash := runtime.CoreFingerprint(agentCfg)
@@ -4117,7 +4177,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							// assigned work and drain naturally. The same shape
 							// of protection is already applied to the
 							// orphan/suspended drain at line 754.
-							hasAssignedWork, assignedErr := sessionHasOpenAssignedWorkForReachableStore(sw, infoByID[id])
+							heldBy, hasAssignedWork, assignedErr := firstOpenAssignedWorkBeadForReachableStore(sw, infoByID[id])
 							if assignedErr != nil {
 								fmt.Fprintf(stderr, "session reconciler: checking assigned work before config-drift drain for %s: %v\n", name, assignedErr) //nolint:errcheck
 								continue
@@ -4135,6 +4195,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 									}))
 								}
 								logDrainSkip(dt, stdout, id, fmt.Sprintf("Skipping config-drift drain for '%s': live assigned work found", name), clk.Now())
+								recordConfigDriftHeldWorkEpisode(infoByID[id], sessFront, tick, rec, driftDeferralHorizon(cfg), driftKey, driftedFields, heldBy.ID, clk.Now(), stderr)
 								continue
 							}
 							if launchOnlyDrift {
@@ -4266,14 +4327,14 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		infoAsleepDrift := infoByID[id]
 		skipAsleepDriftRepair := driftRestartedInPlace ||
 			pendingResumePreservingNamedRestartInfo(infoAsleepDrift, clk, startupTimeout)
-		if !alive && isNamedSessionInfo(infoByID[id]) && !skipAsleepDriftRepair {
+		if !alive && desired && isNamedSessionInfo(infoByID[id]) && !skipAsleepDriftRepair {
 			template := tp.TemplateName
 			if template == "" {
 				template = normalizedSessionTemplateInfo(infoByID[id], cfg)
 			}
 			storedHash := infoByID[id].StartedConfigHash
 			if template != "" && storedHash != "" {
-				if cfgAgent := findAgentByTemplate(cfg, template); cfgAgent != nil {
+				if cfgAgent := findSessionAgentByTemplate(cfg, template); cfgAgent != nil {
 					agentCfg := sessionCoreConfigForHashInfo(tp, infoByID[id])
 					currentHash := runtime.CoreFingerprint(agentCfg)
 					if storedHash != currentHash {
@@ -4316,6 +4377,12 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			}
 		}
 
+		// The lifecycle trackers below key a session's settings by the runtime
+		// name they were registered under: for a configured named session that
+		// a requalification renamed in place, its named session's runtime name,
+		// not the bare form's it keeps running under (lifecycleSessionNameInfo).
+		lifecycleName := lifecycleSessionNameInfo(infoByID[id], cfg, cityName, name)
+
 		// Preemptive max session age: restart sessions whose wall-clock age
 		// exceeds the agent's max_session_age threshold. Motivation: provider
 		// SDKs that cache credentials at session start (e.g., Claude Code via
@@ -4333,7 +4400,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		if maxAgeTr != nil && alive {
 			creationCompleteAt, hasAnchor := parseRFC3339Metadata(infoByID[id].CreationCompleteAt)
 			facts := sessionpkg.TimerFacts{
-				Triggered: hasAnchor && maxAgeTr.shouldRestart(name, tp.TemplateName, creationCompleteAt, clk.Now()),
+				Triggered: hasAnchor && maxAgeTr.shouldRestart(lifecycleName, tp.TemplateName, creationCompleteAt, clk.Now()),
 			}
 			if facts.Triggered {
 				facts.Blocker = maxSessionAgeBlockerInfo(infoByID[id], clk.Now())
@@ -4433,7 +4500,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		}
 		if it != nil && alive {
 			facts := sessionpkg.TimerFacts{
-				Triggered: it.checkIdle(name, tp.TemplateName, infoByID[id].Provider, infoByID[id].Transport, sp, clk.Now()),
+				Triggered: it.checkIdleUnder(name, lifecycleName, tp.TemplateName, infoByID[id].Provider, infoByID[id].Transport, sp, clk.Now()),
 			}
 			if facts.Triggered {
 				facts.Blocker = lifecycleTimerBlockerInfo(infoByID[id], clk.Now())
@@ -4492,11 +4559,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			if assignedWorkDeferTr != nil {
 				if dec.Action == sessionpkg.TimerActionDefer && dec.TraceReason == string(TraceReasonAssignedWork) {
 					anchorBeadID := strings.TrimSpace(infoByID[id].CurrentlyProcessingBeadID)
-					if assignedWorkDeferTr.recordDefer(name, tp.TemplateName, anchorBeadID) {
+					if assignedWorkDeferTr.recordDefer(lifecycleName, tp.TemplateName, anchorBeadID) {
 						dec = sessionpkg.DecideAssignedWorkExhausted()
 					}
 				} else {
-					assignedWorkDeferTr.reset(name)
+					assignedWorkDeferTr.reset(lifecycleName)
 				}
 			}
 			switch dec.Action {
@@ -4800,14 +4867,17 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			if sessionIsQuarantinedInfo(info, clk) {
 				continue // crash-loop protection
 			}
-			if episode, err := sessFront.LoadStartupHealthEpisode(startupHealthEpisodeKey(info, name)); err != nil {
+			// LoadStartupHealthEpisode returns the zero episode alongside an
+			// error, so the hold check below is a no-op on the fail-open path.
+			startupEpisode, startupEpisodeErr := sessFront.LoadStartupHealthEpisode(startupHealthEpisodeKey(info, name))
+			if startupEpisodeErr != nil {
 				// Fail open: proceed as if no quarantine episode exists rather
 				// than block every session start on a transient store-read
 				// error. Logged (matching the two LoadStartupHealthEpisode
 				// call sites in session_lifecycle_parallel.go) so the miss is
 				// observable instead of silent.
-				fmt.Fprintf(stderr, "session reconciler: loading startup-health episode for %s: %v\n", name, err) //nolint:errcheck
-			} else if !episode.QuarantinedUntil.IsZero() {
+				fmt.Fprintf(stderr, "session reconciler: loading startup-health episode for %s: %v\n", name, startupEpisodeErr) //nolint:errcheck
+			} else if !startupEpisode.QuarantinedUntil.IsZero() {
 				// Mirror the active episode onto the visible session row
 				// (ga-em8g4o) so a caller can see why a start is being held
 				// back through the typed front door alone, without a separate
@@ -4816,12 +4886,17 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				// whether "now" is still before QuarantinedUntil, so the
 				// mirrored state stays visible through the tick that lets the
 				// quarantine expire.
-				if mirrorErr := mirrorStartupHealthEpisodeMetadata(sessFront, target.info.ID, episode); mirrorErr != nil {
+				if mirrorErr := mirrorStartupHealthEpisodeMetadata(sessFront, target.info.ID, startupEpisode); mirrorErr != nil {
 					fmt.Fprintf(stderr, "session reconciler: mirroring startup-health episode for %s: %v\n", name, mirrorErr) //nolint:errcheck
 				}
-				if clk.Now().Before(episode.QuarantinedUntil) {
-					continue // startup-health crash-loop protection (pending-create failures)
-				}
+			}
+			// StartHoldUntil is the later of the threshold quarantine and the
+			// per-failure retry backoff. The mirror above stays gated on
+			// QuarantinedUntil alone: a sub-threshold backoff is the normal
+			// self-healing cadence and must not surface on the session row (or,
+			// through it, in gc doctor) as a crash-loop quarantine.
+			if hold := startupEpisode.StartHoldUntil(); !hold.IsZero() && clk.Now().Before(hold) {
+				continue // startup-health crash-loop protection (pending-create failures)
 			}
 			// A start is in flight only while its holder lives: one a crashed
 			// controller left between PreWake and its commit is relaunched
@@ -4893,7 +4968,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					"should_wake": shouldWake,
 				})
 			}
-			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, stderr); fold != nil {
+			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, stderr); fold != nil {
 				tick.apply(target.info.ID, fold)
 			}
 			// Capture-at-append: the recordCurrentBeadIDOnWake fold above lands on
@@ -4973,11 +5048,16 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					// that is already closed on a live read is pure loss, so
 					// re-check it before killing. Failing to read it falls through
 					// to the cycle: Q1 just established a complete scan with no
-					// claim, so the cycle costs no in-flight work.
-					if terminal, err := freshAnchorBeadTerminal(topo, decision.AssignedWorkBeadID); err == nil && terminal {
+					// claim, so the cycle costs no in-flight work. The same live
+					// row also decides ownership: an anchor that is now unassigned
+					// (blank assignee included) or owned outside this session's
+					// own identifiers was released or handed off since the stale
+					// snapshot, so there is nothing to cycle this session onto.
+					terminal, anchorAssignee, anchorErr := freshAnchorBeadTerminal(topo, decision.AssignedWorkBeadID)
+					if freshAnchorCycleSkippable(terminal, anchorAssignee, anchorErr, sessionAssignmentIdentifiersForConfigInfo(info, cfg)) {
 						continue
 					}
-					if ran, fold := cycleAliveSessionForFreshReassign(cityPath, infoByID[target.info.ID], target.tp, sp, store, cfg, cb, name, decision.AssignedWorkBeadID, clk.Now(), stdout, stderr, trace); ran {
+					if ran, fold := cycleAliveSessionForFreshReassign(cityPath, rec, infoByID[target.info.ID], target.tp, sp, store, cfg, cb, name, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, clk.Now(), stdout, stderr, trace); ran {
 						if fold != nil {
 							tick.apply(target.info.ID, fold)
 						}
@@ -5000,7 +5080,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// stale sibling bead instead of the session's actual current
 			// assignment (Finding 4/#3835 review). Idempotent —
 			// recordCurrentBeadIDOnWake no-ops when the bead ID is unchanged.
-			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, stderr); fold != nil {
+			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, stderr); fold != nil {
 				tick.apply(target.info.ID, fold)
 			}
 			beganIdleRespawn, idleRespawnFold, observationErr := beginIdleRespawnDrainIfIdle(info, eval, dt, sp, sessFront, clk)
@@ -5179,7 +5259,22 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				hasAssignedWork = true
 			}
 		}
+		// A seat parked on pre-assigned blocked work (ga-ylpbsy.16) is not
+		// stranded: no diagnostic, no repair. The assigned-work wake restarts
+		// it once its work is ready; past its bound it strands as below. The
+		// park ends any stranding episode an earlier tick began (a full
+		// pool's fallback): its marker clears, as an alive tick's does, so a
+		// later fallback ages a fresh one.
+		parkedSeat, parkAccepted := false, false
 		if poolFreeable && hasAssignedWork && !killedSeat {
+			parkedSeat, parkAccepted = holdsParkedSeat(sw, infoByID[target.info.ID], parked[target.info.ID], clk.Now().UTC(), stderr)
+		}
+		if parkAccepted {
+			if fold := clearStrandedEventMarker(store, infoByID[target.info.ID], snapshot, stderr); fold != nil {
+				tick.apply(target.info.ID, fold)
+			}
+		}
+		if poolFreeable && hasAssignedWork && !killedSeat && !parkedSeat {
 			// The runtime is gone but the session bead still owns
 			// in_progress work — almost always a CLI process that
 			// exited or hung without going through the clean drain
@@ -5199,8 +5294,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// reclaim it, then close the session bead to free the slot. The
 			// storeQueryPartial gate ensures a transient store miss can never clear
 			// a live claim. The confirmation window tracks CONTINUOUS non-liveness:
-			// clearStrandedEventMarker (invoked on every alive tick, above) drops
-			// the marker the instant the session is seen alive again, so a worker
+			// clearStrandedEventMarker (invoked on every alive tick and every
+			// accepted park, above) drops the marker the instant the session is
+			// seen alive again or parks, so a worker
 			// that stranded, was respawned on this same bead, and recovered must
 			// re-age a FRESH marker here — a recovered-then-drained worker cannot
 			// fire the repair on the first episode's stale timestamp. Reuses
@@ -5231,7 +5327,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				tick.markClosed(target.info.ID)
 				// Pool worktrees are transient by design — reclaim disk
 				// when the session bead is retired. Skipped under safety
-				// gates (uncommitted, unpushed, stashed) and overridable
+				// gates (uncommitted, unpushed) and overridable
 				// via cfg.Daemon.AutoPruneWorkerDir.
 				pruneAgentHomeWorktreeIfSafeInfo(infoByID[target.info.ID], cityPath, cfg, stderr)
 			}
@@ -5281,6 +5377,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		info, ok := infoByID[id]
 		return info, ok
 	}
+	// Planned starts already ran. Drop suspend drains that the resume made
+	// stale before the scan can arm GC_DRAIN_ACK on the replacement process.
+	cancelResumedSuspendDrains(dt, sp, infoLookup, wakeEvals, cfg, citySuspendedWithState(cfg, suspState), trace)
 	advanceSessionDrainsWithSessionsTraced(cityPath, dt, sp, store, infoLookup, wakeEvals, cfg, clk, trace)
 	clearMissingIdleProbes(dt, infoByID)
 	// Drain-skip lines print on transition (session_drain_skip_log.go); a
@@ -5344,6 +5443,7 @@ func resolvePreservedConfiguredNamedSessionTemplate(
 	cfg *config.City,
 	sp runtime.Provider,
 	store beads.Store,
+	trigger warmClaimTriggerResolver,
 	openInfos []sessionpkg.Info,
 	info sessionpkg.Info,
 	clk clock.Clock,
@@ -5362,7 +5462,7 @@ func resolvePreservedConfiguredNamedSessionTemplate(
 	}
 	bp := newAgentBuildParams(cityName, cityPath, cfg, sp, clk.Now().UTC(), store, stderr)
 	bp.sessionBeads = newSessionBeadSnapshotFromInfos(openInfos)
-	if bound, bindErr := bindNamedSessionTriggerBead(store, info, cityName); bindErr != nil {
+	if bound, bindErr := bindNamedSessionTriggerBead(store, trigger, info, cityName); bindErr != nil {
 		if stderr != nil {
 			fmt.Fprintf(stderr, "session reconciler: named session %s trigger bead %s: %v (continuing with existing stamp)\n", identity, info.TriggerBeadID, bindErr) //nolint:errcheck
 		}
@@ -5502,6 +5602,13 @@ func (c *healAliveConfirmer) alive(info sessionpkg.Info, name string, processNam
 // (gc-ft31x: retain rather than reap).
 func sessionHasOpenAssignedWorkForReachableStore(sw *SeatWork, info sessionpkg.Info) (bool, error) {
 	return sw.has(seatWorkQuery{scope: releaseScope(info, sw.Legs().cfg), statuses: seatWorkStatuses})
+}
+
+// firstOpenAssignedWorkBeadForReachableStore is
+// sessionHasOpenAssignedWorkForReachableStore's query answering with the
+// first open or in-progress bead it finds.
+func firstOpenAssignedWorkBeadForReachableStore(sw *SeatWork, info sessionpkg.Info) (beads.Bead, bool, error) {
+	return sw.first(seatWorkQuery{scope: releaseScope(info, sw.Legs().cfg), statuses: seatWorkStatuses})
 }
 
 // sessionHasOpenAssignedWorkForReachableStoreForCloseGate is the drain-ack
@@ -5710,12 +5817,17 @@ func firstOpenClaimableAssignedWorkBeadForReachableStore(sw *SeatWork, info sess
 // also answers with) names WHY a row is not claimable, and each cause gets the
 // treatment its evidence deserves:
 //
-//   - deferred — defer_until and bd's indefinite deferral are fresh bead-local
-//     fields, never stale, so this is PROOF: no worker could have claimed the row
-//     and draining past it was correct pull.
+//   - deferred — a future defer_until and bd's deferred status (dated or not)
+//     are fresh bead-local fields, never stale, so this is PROOF: no worker
+//     could have claimed the row and draining past it was correct pull.
 //   - held — a canonical dispatch hold label (beadmeta.HasDispatchHold) is a
 //     fresh bead-local field too, and the hook refuses to serve a held row on
 //     every path, so this is PROOF as well: draining past it was correct pull.
+//   - status_blocked — bd itself parked the row (status "blocked", read back from
+//     Bead.SourceStatus because the read folds it to "open"). A fresh bead-local
+//     field, and the seat's ready query excludes the row whatever its
+//     dependencies, so this is PROOF with no dependency read: draining past it
+//     was correct pull.
 //   - blockedness_unproven — bd's is_blocked projection reads STALE-CAPABLE true,
 //     or (the production reading) is absent entirely. Neither is proof, so the
 //     row's real blockedness is settled against live deps first
@@ -5745,7 +5857,7 @@ func firstOpenClaimableAssignedWorkBeadForReachableStore(sw *SeatWork, info sess
 // TestReconcileSessionBeads_DrainAckDepConfirmReadErrorNoFireAndLogsError.
 func openAssignedRowProvablyNonClaimable(store beads.Store, item beads.Bead, now time.Time) (bool, error) {
 	switch classifyDemandRowClaimability(item, now) {
-	case demandRowDeferred, demandRowHeld:
+	case demandRowDeferred, demandRowHeld, demandRowStatusBlocked:
 		return true, nil
 	case demandRowBlockednessUnproven:
 		return beadHasUnmetPlainBlocksDep(store, item.ID)
@@ -6020,7 +6132,8 @@ func emitSessionStrandedDiagnostic(
 }
 
 // clearStrandedEventMarker drops the stranded_event_emitted_at marker whenever
-// the session is observed ALIVE again. This is the clear-on-recovery half of the
+// the session is observed ALIVE again, or parks on pre-assigned blocked work
+// (ga-ylpbsy.16). This is the clear-on-recovery half of the
 // confirmation-window contract: strandedEventEmittedKey tracks CONTINUOUS
 // non-liveness, NOT a one-shot "ever stranded this generation" flag.
 //
@@ -6038,7 +6151,11 @@ func emitSessionStrandedDiagnostic(
 // FRESH marker: emitSessionStrandedDiagnostic re-emits per episode (restoring
 // per-episode observability) and the repair must re-confirm non-liveness across
 // a new window before it acts. alive ⟹ runtime is up ⟹ not stranded, so the
-// clear is always safe here.
+// clear is always safe here. A parked seat is not stranded either: its runtime
+// stopped by its own choice and its work cannot run yet, so a seat a full
+// pool's fallback stranded, then parked again, must not carry that episode's
+// aged marker into the next fallback, where the repair would release its pin
+// at once.
 //
 // Returns the metadata patch it applied so the reconciler folds it onto the
 // infoByID snapshot (write-returns-Info), or nil when there was nothing to clear
@@ -6168,30 +6285,27 @@ type strandedAssignedWork struct {
 	store beads.Store
 }
 
+// filterDetachedStrandedDiagnosticWork keeps the work the stranded diagnostic
+// lists: work without gc.detached, and work whose probe attests its runtime
+// dead, whose gc.detached it clears. Work whose probe reports it alive, or
+// observed nothing (error or timeout), may still run, so it is held out
+// (detachedProbeAllowsOrphanRelease): a diagnostic over held work alone
+// records no event and stamps no stranded marker, which the stranded repair
+// would release that work on once the marker aged.
 func filterDetachedStrandedDiagnosticWork(work []strandedAssignedWork) []strandedAssignedWork {
 	if len(work) == 0 {
 		return work
 	}
 	out := make([]strandedAssignedWork, 0, len(work))
 	for _, item := range work {
-		spec := strings.TrimSpace(item.bead.Metadata[detachedProbeMetadataKey])
-		if spec == "" {
-			out = append(out, item)
+		allowed, dead := detachedProbeAllowsOrphanRelease(item.bead)
+		if !allowed {
 			continue
 		}
-		result := probeDetachedWork(context.Background(), spec)
-		switch result.Status {
-		case detachedProbeAlive:
-			log.Printf("session reconciler: suppressing session.stranded for %s: detached probe alive: %s", item.bead.ID, spec)
-			continue
-		case detachedProbeDead:
-			log.Printf("session reconciler: clearing dead detached probe for %s before session.stranded: %s", item.bead.ID, spec)
+		if dead {
 			clearDetachedProbeMetadata(item.store, item.bead.ID)
-			out = append(out, item)
-		default:
-			log.Printf("session reconciler: preserving session.stranded for %s after detached probe %s: %v", item.bead.ID, result.Status, result.Err)
-			out = append(out, item)
 		}
+		out = append(out, item)
 	}
 	return out
 }
@@ -6504,6 +6618,24 @@ func recordNamedSessionConfigDriftDeferredAt(info sessionpkg.Info, sessFront *se
 	})
 }
 
+// recordConfigDriftHeldWorkEpisode is legacy's held-work drift episode
+// (#8345): an observation that writes (its first, or its one escalation
+// past horizon) folds the write into the tick and records
+// session.config_drift_deferred; a failed write is logged and records
+// nothing, for a later pass to retry. The write is driftEpisodePatch's, the
+// registered builder step.Patch comes from, so its keys resolve as advisory.
+func recordConfigDriftHeldWorkEpisode(info sessionpkg.Info, sessFront *sessionpkg.Store, tick *reconcileTick, rec events.Recorder, horizon time.Duration, driftKey string, fields []string, workBeadID string, now time.Time, stderr io.Writer) {
+	step := driftEpisode(info, driftKey, now, horizon)
+	if step.Patch == nil || sessFront == nil || info.ID == "" {
+		return
+	}
+	if err := sessFront.ApplyPatch(info.ID, driftEpisodePatch(driftKey, now, step.Escalated)); err != nil {
+		fmt.Fprintf(stderr, "session reconciler: recording config-drift deferral for %s: %v\n", info.ID, err) //nolint:errcheck
+		return
+	}
+	rec.Record(configDriftDeferredEvent(tick.apply(info.ID, step.Patch), fields, workBeadID, step.Since, now, step.Escalated))
+}
+
 func clearSessionConfigDriftDeferral(info sessionpkg.Info, sessFront *sessionpkg.Store) error {
 	if sessFront == nil || info.ID == "" {
 		return nil
@@ -6511,7 +6643,8 @@ func clearSessionConfigDriftDeferral(info sessionpkg.Info, sessFront *sessionpkg
 	if info.ConfigDriftDeferredAt == "" &&
 		info.ConfigDriftDeferredKey == "" &&
 		info.AttachedConfigDriftDeferredAt == "" &&
-		info.AttachedConfigDriftDeferredKey == "" {
+		info.AttachedConfigDriftDeferredKey == "" &&
+		info.ConfigDriftEscalatedAt == "" {
 		return nil
 	}
 	return sessFront.ApplyPatch(info.ID, map[string]string{
@@ -6519,6 +6652,7 @@ func clearSessionConfigDriftDeferral(info sessionpkg.Info, sessFront *sessionpkg
 		namedSessionConfigDriftDeferredKeyMetadata:    "",
 		sessionAttachedConfigDriftDeferredAtMetadata:  "",
 		sessionAttachedConfigDriftDeferredKeyMetadata: "",
+		configDriftEscalatedAtMetadata:                "",
 	})
 }
 
@@ -6595,7 +6729,7 @@ func sessionAttachedForConfigDrift(id string, sp runtime.Provider, cityPath stri
 		// (ErrSessionNotFound is tolerated). ResolveSessionRecordByExactID is the
 		// front-door typed twin of the raw ResolveSessionBeadByExactID — identical
 		// error contract, no bead escapes.
-		if _, _, err := sessionpkg.ResolveSessionRecordByExactID(store, id); err != nil && !errors.Is(err, sessionpkg.ErrSessionNotFound) {
+		if _, _, err := sessionpkg.ResolveSessionRecordByExactID(beads.SessionStore{Store: store}, id); err != nil && !errors.Is(err, sessionpkg.ErrSessionNotFound) {
 			return false, err
 		}
 	}
@@ -6624,7 +6758,7 @@ func sessionConfigDriftKey(info sessionpkg.Info, cfg *config.City, tp TemplatePa
 	if template == "" || storedHash == "" {
 		return ""
 	}
-	if findAgentByTemplate(cfg, template) == nil {
+	if findSessionAgentByTemplate(cfg, template) == nil {
 		return ""
 	}
 	agentCfg := sessionCoreConfigForHashInfo(tp, info)
@@ -6755,25 +6889,12 @@ func applyTemplateOverridesToConfigInfo(agentCfg *runtime.Config, info sessionpk
 	if err != nil || len(ovr) == 0 {
 		return
 	}
-	fullOptions := make(map[string]string)
-	for k, v := range tp.ResolvedProvider.EffectiveDefaults {
-		fullOptions[k] = v
-	}
-	for k, v := range ovr {
-		if k == "initial_message" {
-			continue
-		}
-		fullOptions[k] = v
-	}
-	extra, err := config.ResolveExplicitOptions(tp.ResolvedProvider.OptionsSchema, fullOptions)
+	command, err := tp.ResolvedProvider.ApplyOptions(agentCfg.Command, tp.IsACP, ovr)
 	if err != nil {
 		log.Printf("WARNING: session %s: unhonored template option pin (%v); schema flags not applied", info.ID, err)
 		return
 	}
-	if len(extra) == 0 {
-		return
-	}
-	agentCfg.Command = replaceSchemaFlags(agentCfg.Command, tp.ResolvedProvider.OptionsSchema, extra)
+	agentCfg.Command = command
 }
 
 // namedSessionActiveUseReasonInfo is the session.Info sibling of
@@ -6899,6 +7020,7 @@ func resetConfiguredNamedSessionForConfigDriftInfo(
 	batch[namedSessionConfigDriftDeferredKeyMetadata] = ""
 	batch[sessionAttachedConfigDriftDeferredAtMetadata] = ""
 	batch[sessionAttachedConfigDriftDeferredKeyMetadata] = ""
+	batch[configDriftEscalatedAtMetadata] = ""
 	if err := sessionFrontDoor(store).ApplyPatch(info.ID, batch); err != nil {
 		fmt.Fprintf(stderr, "session reconciler: recording config-drift repair for %s: %v\n", sessionName, err) //nolint:errcheck
 		return nil
@@ -7161,8 +7283,11 @@ func launchIdleProbes(
 			continue
 		}
 		go func(beadID, sessionName string, probe *idleProbeState) {
-			err := wp.WaitForIdle(ctx, sessionName, idleSleepProbeTimeoutFor(sp, sessionName))
-			dt.finishIdleProbe(beadID, probe, err == nil, clk.Now().UTC())
+			idle := runtime.ShadowIdleProof(ctx, sp, sessionName, func(ctx context.Context) bool {
+				return wp.WaitForIdle(ctx, sessionName, idleSleepProbeTimeoutFor(sp, sessionName)) == nil &&
+					!idleProofHeldByBackgroundWork(sp, sessionName)
+			})
+			dt.finishIdleProbe(beadID, probe, idle, clk.Now().UTC())
 		}(target.info.ID, name, probe)
 	}
 }
@@ -7328,132 +7453,267 @@ func dispatchOptionMetadataKey(key string) string {
 	return beadmeta.OptionMetadataPrefix + key
 }
 
-// assignedTaskOptionOverrides returns provider option choices requested by the
-// newest in-progress work bead in store assigned to the candidate's identifiers,
-// and whether any in-progress work bead is assigned to them at all. Work beads
-// use the same opt_<OptionsSchema key> metadata convention as session beads, so
-// a provider can consume opt_model, opt_effort, or future schema options without
-// a new gc.* field. Values are validated against the resolved provider
-// OptionsSchema and invalid values are skipped. err reports the first assignee
-// whose claims could not be listed; the scan still reads the rest.
-func assignedTaskOptionOverrides(store beads.Store, rp *config.ResolvedProvider, assignees ...string) (overrides map[string]string, holdsAssignedWork bool, err error) {
-	if store == nil || rp == nil || len(rp.OptionsSchema) == 0 {
-		return nil, false, nil
-	}
+// errWorkUnread is a launch that could not read the work of its session, so that
+// nobody knows which permission that work asks for. No bead is at fault, and a
+// later try may read it.
+var errWorkUnread = errors.New("reading the work of the session")
+
+// errRigStoreNotOpen: a rig that serves has no open store to read.
+var errRigStoreNotOpen = errors.New("its store is not open")
+
+// assignedTasks returns the in-progress beads in store that are assigned to one of
+// assignees, in the order of assignees and the newest first for each.
+func assignedTasks(store beads.SessionStore, assignees ...string) ([]beads.Bead, error) {
+	var tasks []beads.Bead
 	seen := make(map[string]bool, len(assignees))
 	for _, assignee := range assignees {
 		assignee = strings.TrimSpace(assignee)
-		if assignee == "" || seen[assignee] {
+		if beads.IsNilStore(store) || assignee == "" || seen[assignee] {
 			continue
 		}
 		seen[assignee] = true
-		assigned, listErr := store.List(beads.ListQuery{
+		assigned, err := store.List(beads.ListQuery{
 			Assignee: assignee,
 			Status:   "in_progress",
 			Live:     true,
 			TierMode: beads.TierBoth,
 			Sort:     beads.SortCreatedDesc,
 		})
-		if listErr != nil {
-			if err == nil {
-				err = fmt.Errorf("listing in-progress work assigned to %q: %w", assignee, listErr)
-			}
-			continue
+		if err != nil {
+			return nil, fmt.Errorf("listing in-progress work assigned to %q: %w", assignee, err)
 		}
-		if len(assigned) > 0 {
-			holdsAssignedWork = true
-		}
-		for _, b := range assigned {
-			beadOverrides, sawOptions := workBeadOptionOverrides(b, rp)
-			if sawOptions {
-				return beadOverrides, true, err
-			}
-		}
+		tasks = append(tasks, assigned...)
 	}
-	return nil, holdsAssignedWork, err
+	return tasks, nil
 }
 
-// claimedWorkProbe reports whether a session holds claimed (in-progress) work.
-type claimedWorkProbe func(info sessionpkg.Info) (bool, error)
+// seatClaims is the claimed (in-progress) work a session holds, as far as it could
+// be read.
+type seatClaims struct {
+	beads  []beads.Bead
+	unread []unreadLeg // where it could not
+}
 
-// dispatchOptionSources are the reads a launch's trigger-bead opt_* fallback
-// needs beyond the session store. trigger resolves the trigger bead by id
-// through the city's residency contract; claimedWork answers whether the session
-// already holds claimed work on any serving leg it can claim from, which beats
-// the trigger. A nil trigger reads the session store only for a same-store stamp; a
-// nil claimedWork leaves the session-store claim check as the only one.
+// claimedWorkProbe finds the claimed work of a session.
+type claimedWorkProbe func(info sessionpkg.Info) (seatClaims, error)
+
+// workOptions are the option choices a launch takes from the work of its session.
+type workOptions struct {
+	values      map[string]string // by option key
+	permissions map[string]string // those of values that set a permission
+}
+
+// dispatchOptionSources are the reads a launch's work-bead options need beyond the
+// session store. claimedWork finds the work the session has claimed on any serving
+// leg it can claim from; trigger resolves the trigger bead by id through the city's
+// residency contract. A nil trigger reads the session store only for a same-store
+// stamp; a nil claimedWork leaves the claims in the session store as the only ones.
+// namedStamp reads the trigger for the check of a named session's stamp, which
+// asks more of it than a launch does (legsNamedStampResolver); nil reads the
+// session store.
 type dispatchOptionSources struct {
 	trigger     warmClaimTriggerResolver
+	namedStamp  warmClaimTriggerResolver
 	claimedWork claimedWorkProbe
+	// adopts prepares the commit of a runtime that already runs: nothing is
+	// launched, so no bead's options are read and none can refuse.
+	adopts bool
+	// read answers with the options the caller read before (the v2 start, which
+	// records them in its PreWake); nil reads them now.
+	read func() (workOptions, error)
 }
 
 // reconcileDispatchOptionSources returns the dispatch option sources a reconcile
-// pass's starts and launch-drift relaunches read: the caller's, with the
-// cross-leg claimed-work probe filled in when the caller supplied none. The
-// probe reads sw's legs, which hold only the serving rigs: a suspended rig gets
-// no bd call at all (suspension is quiescence), so a claim held there does not
-// beat the trigger.
+// pass's starts and launch-drift relaunches read: the caller's, with those it did
+// not supply filled in over sw's legs. These hold only the serving rigs: a
+// suspended rig gets no bd call at all (suspension is quiescence), so a claim held
+// there counts for nothing.
 func reconcileDispatchOptionSources(opts startExecutionOptions, sw *SeatWork) dispatchOptionSources {
 	sources := opts.dispatchOptionSources
 	if sources.claimedWork == nil {
 		sources.claimedWork = reachableClaimedWorkProbe(sw)
 	}
+	if sources.trigger == nil {
+		sources.trigger = legsTriggerResolver(sw.Legs())
+	}
+	if sources.namedStamp == nil {
+		sources.namedStamp = legsNamedStampResolver(sw.Legs())
+	}
 	return sources
 }
 
 // reachableClaimedWorkProbe returns the claimedWorkProbe a reconcile pass hands
-// its launches: whether in-progress work is assigned to the session on any of
-// sw's legs, the ones the drain gates read. A leg that cannot be read is an
-// error, not "holds nothing".
+// its launches: the in-progress work assigned to the session on all of sw's legs,
+// the ones the drain gates read, each bead from its own store and the newest first.
+// A leg that does not answer, and a serving rig without a leg because its store is
+// not open, is unread, not "holds nothing".
 func reachableClaimedWorkProbe(sw *SeatWork) claimedWorkProbe {
-	return func(info sessionpkg.Info) (bool, error) {
-		return sessionHasInProgressAssignedWorkForConfig(sw, info)
+	return func(info sessionpkg.Info) (seatClaims, error) {
+		hits, unread, err := sw.matchLegs(seatWorkQuery{scope: releaseScope(info, sw.Legs().cfg), statuses: []string{"in_progress"}})
+		claimed := seatClaims{unread: unread}
+		for _, hit := range hits {
+			claimed.beads = append(claimed.beads, hit.bead)
+		}
+		slices.SortStableFunc(claimed.beads, func(a, b beads.Bead) int { return b.CreatedAt.Compare(a.CreatedAt) })
+		for _, rig := range sw.Legs().unopened {
+			claimed.unread = append(claimed.unread, unreadLeg{LegError: storeref.LegError{Ref: storeref.RigRef(rig), Err: errRigStoreNotOpen}, onError: storeref.PolicyPartialDegrade})
+		}
+		return claimed, err
 	}
+}
+
+// stopsStartOf reports whether a session of rig ("" for the city's) must not start
+// while leg cannot be read: the city's work store, a class store or its own rig's.
+// Another rig's store seldom holds a claim of it, and one that is down must not
+// stop the whole city.
+func (l unreadLeg) stopsStartOf(rig string) bool {
+	return l.onError != storeref.PolicyPartialDegrade || rig != "" && l.Ref == storeref.RigRef(rig)
 }
 
 // resolveDispatchOptionOverrides returns the one-shot provider option choices a
-// launch applies from work-bead opt_<OptionsSchema key> metadata. An in-progress
-// work bead assigned to the candidate is the source when the session holds one;
-// otherwise the session's trigger bead (the routed demand it was spawned for) is,
-// so a pool session spawned on unassigned demand launches with that step's pins.
-// A claimed-work read that fails is not "holds nothing": it is logged and the
-// launch keeps the provider defaults. It never influences what the session
-// claims. Values are validated per key against the provider OptionsSchema;
-// invalid values are skipped. The two reads match different identity sets on
-// purpose: the session-store read uses taskWorkDirAssignees (including the bare
-// template and a transient pool-slot alias), the cross-leg probe the drain
-// gates' sessionAssignmentIdentifiersForConfigInfo (excluding both). Keep the
-// session-store read first: the probe alone misses a claim held under those.
-func resolveDispatchOptionOverrides(candidate startCandidate, cityPath string, cfg *config.City, store beads.Store, rp *config.ResolvedProvider, sources dispatchOptionSources) map[string]string {
-	if rp == nil || len(rp.OptionsSchema) == 0 {
-		return nil
+// launch applies from the opt_<OptionsSchema key> metadata of its session's work
+// (launchWork), less those sessionOverrides set. Work beads use the same metadata
+// convention as session beads, so a provider can consume opt_model, opt_effort, or
+// future schema options without a new gc.* field.
+//
+// The first bead that has any supplies the options, except that the permission
+// options of every bead count: the session works on all of them. While another
+// rig's store cannot be read, a claim there goes unseen, and the permission options
+// its last launch recorded count like those of one more bead: this launch takes no
+// fewer. The error is a startRefusal: over a bead whose permission options no launch
+// can honor, over two that name different values for one, and over work that cannot
+// be read.
+func resolveDispatchOptionOverrides(candidate startCandidate, cityPath string, cfg *config.City, store beads.Store, rp *config.ResolvedProvider, sessionOverrides map[string]string, sources dispatchOptionSources) (workOptions, error) {
+	if sources.read != nil {
+		return sources.read()
 	}
-	assignees := taskWorkDirAssignees(candidate, cfg)
-	overrides, holdsAssignedWork, err := assignedTaskOptionOverrides(store, rp, assignees...)
+	if rp == nil {
+		return workOptions{}, nil
+	}
+	work, partial, err := launchWork(candidate, cityPath, cfg, sessionFrontDoor(store).Store(), sources)
 	if err != nil {
-		log.Printf("session %s: reading claimed work for dispatch options: %v", candidate.info.ID, err)
+		return workOptions{}, &startRefusal{seat: candidate.info, err: fmt.Errorf("%w: %w", errWorkUnread, err)}
 	}
-	if holdsAssignedWork || err != nil {
-		return overrides
+	if len(work) == 0 && !partial {
+		return workOptions{}, nil
 	}
-	return triggerBeadOptionOverrides(candidate, cityPath, cfg, store, rp, sources, assignees)
+	options := workOptions{values: make(map[string]string), permissions: make(map[string]string)}
+	namedBy := make(map[string]string) // who asks for a permission option
+	if partial {
+		recorded, err := sessionpkg.DecodeWorkPermissions(candidate.info.WorkPermissions)
+		if err == nil {
+			err = checkWorkOptions(rp, withoutOverridden(recorded, sessionOverrides), sessionOverrides)
+		}
+		if err != nil {
+			return workOptions{}, &startRefusal{seat: candidate.info, err: fmt.Errorf("the permission options its last launch took from its work, which cannot all be read now: %w", err)}
+		}
+		for key, value := range recorded {
+			options.permissions[key], namedBy[key] = value, "the work of its last launch, which cannot all be read now,"
+		}
+		options.values = withoutOverridden(recorded, sessionOverrides)
+	}
+	sawOptions := false
+	for _, b := range work {
+		asked, saw := workBeadOptionOverrides(b, rp)
+		asked = withoutOverridden(asked, sessionOverrides)
+		if err := checkWorkOptions(rp, asked, sessionOverrides); err != nil {
+			return workOptions{}, &startRefusal{seat: candidate.info, workBeadID: b.ID, assignee: strings.TrimSpace(b.Assignee), err: err}
+		}
+		for _, key := range slices.Sorted(maps.Keys(asked)) {
+			value := asked[key]
+			switch by, named := namedBy[key]; {
+			case !rp.IsPermissionOption(key):
+				if !sawOptions {
+					options.values[key] = value
+				}
+			case named && options.permissions[key] != value:
+				return workOptions{}, &startRefusal{seat: candidate.info, err: fmt.Errorf("%w: %s asks for %s = %q and work bead %s for %q, and the session has to hold to both",
+					config.ErrContradictoryPermissions, by, key, options.permissions[key], b.ID, value)}
+			default:
+				options.values[key], options.permissions[key], namedBy[key] = value, value, "work bead "+b.ID
+			}
+		}
+		sawOptions = sawOptions || saw
+	}
+	return options, nil
 }
 
-// triggerBeadOptionOverrides reads opt_* pins off the candidate's trigger bead.
+// withoutOverridden returns a copy of options without those that overrides set.
+func withoutOverridden(options, overrides map[string]string) map[string]string {
+	left := make(map[string]string, len(options))
+	for key, value := range options {
+		if _, overridden := overrides[key]; !overridden {
+			left[key] = value
+		}
+	}
+	return left
+}
+
+// checkWorkOptions is why no launch can honor the permission options among those
+// a work bead asks rp for, beside the session's own.
+func checkWorkOptions(rp *config.ResolvedProvider, asked, sessionOverrides map[string]string) error {
+	if len(asked) == 0 {
+		return nil
+	}
+	if err := rp.CheckWorkOptions(asked); err != nil {
+		return err
+	}
+	launch := maps.Clone(asked)
+	maps.Copy(launch, sessionOverrides)
+	return rp.CheckPermissions(launch)
+}
+
+// launchWork returns the work beads a launch takes options from: every bead the
+// session has claimed (in progress) or, when it has claimed none, its trigger bead
+// (the routed demand it was spawned for), so a pool session spawned on unassigned
+// demand launches with that step's pins. A read that fails is not "holds nothing":
+// it is an error, or, for the store of a rig that is not the session's own
+// (unreadLeg.stopsStartOf), logged and makes the answer partial. It never
+// influences what the session claims. The two reads of claims match different
+// identity sets on purpose: the session-store read uses taskWorkDirAssignees
+// (including a transient pool-slot alias and the bare template, which a concrete
+// pool session of a named session's template leaves out), the cross-leg probe the
+// drain gates' sessionAssignmentIdentifiersForConfigInfo (excluding both). Keep the
+// session-store read first: the probe alone misses a claim held under those.
+func launchWork(candidate startCandidate, cityPath string, cfg *config.City, store beads.SessionStore, sources dispatchOptionSources) (work []beads.Bead, partial bool, err error) {
+	assignees := taskWorkDirAssignees(candidate, cfg)
+	work, err = assignedTasks(store, assignees...)
+	if err != nil {
+		return nil, false, err
+	}
+	var claimed seatClaims
+	if sources.claimedWork != nil {
+		if claimed, err = sources.claimedWork(candidate.info); err != nil {
+			return nil, false, fmt.Errorf("listing its claimed work: %w", err)
+		}
+	}
+	for _, leg := range claimed.unread {
+		if leg.stopsStartOf(candidate.tp.RigName) {
+			return nil, false, fmt.Errorf("listing its claimed work: %w", leg.LegError)
+		}
+	}
+	for _, leg := range claimed.unread {
+		log.Printf("ERROR: session %s starts although %s cannot be read: a claim it holds there was not checked for the permission it asks for: %v", candidate.info.ID, leg.Ref, leg.Err)
+	}
+	partial = len(claimed.unread) > 0
+	if work = append(work, claimed.beads...); len(work) > 0 {
+		return work, partial, nil
+	}
+	work, err = triggerWork(candidate, cityPath, cfg, store, sources, assignees, claimed.unread)
+	return work, partial, err
+}
+
+// triggerWork returns the candidate's trigger bead while it is the session's step.
 // The bead is read through sources.trigger (the city's residency contract) when
 // one is supplied; a miss there does not fall back to store. Without a resolver
 // the session store is read only when the gc.trigger_bead_store_ref stamp names
 // that same store, so a foreign rig stamp fails closed rather than reading a
-// same-id bead from the wrong store. Unless the session has claimed the trigger
-// itself, sources.claimedWork must find no claimed work on any leg: a claim
-// elsewhere beats a stale trigger. A self-claimed trigger skips the probe, so a
-// session holding several claims launches with one claimed bead's pins (the
-// trigger's, over claims on other legs) rather than with the provider defaults,
-// which would drop the pins of a bead it genuinely claimed.
-func triggerBeadOptionOverrides(candidate startCandidate, cityPath string, cfg *config.City, store beads.Store, rp *config.ResolvedProvider, sources dispatchOptionSources, assignees []string) map[string]string {
+// same-id bead from the wrong store. One that is not found because its rig is among
+// unread is an error, like one whose read fails.
+func triggerWork(candidate startCandidate, cityPath string, cfg *config.City, store beads.SessionStore, sources dispatchOptionSources, assignees []string, unread []unreadLeg) ([]beads.Bead, error) {
 	triggerID := strings.TrimSpace(candidate.info.TriggerBeadID)
 	if triggerID == "" {
-		return nil
+		return nil, nil
 	}
 	var (
 		trigger beads.Bead
@@ -7462,58 +7722,38 @@ func triggerBeadOptionOverrides(candidate startCandidate, cityPath string, cfg *
 	switch {
 	case sources.trigger != nil:
 		trigger, err = sources.trigger(triggerID)
-	case store != nil && namedTriggerRefIsSameStore(candidate.info.TriggerBeadStoreRef, loadedCityName(cfg, cityPath)):
+	case !beads.IsNilStore(store) && namedTriggerRefIsSameStore(candidate.info.TriggerBeadStoreRef, loadedCityName(cfg, cityPath)):
 		trigger, err = store.Get(triggerID)
 	default:
-		return nil
+		return nil, nil
 	}
-	if err != nil {
-		if !errors.Is(err, beads.ErrNotFound) {
-			log.Printf("session %s: reading trigger bead %s for dispatch options: %v", candidate.info.ID, triggerID, err)
+	switch {
+	case errors.Is(err, beads.ErrNotFound):
+		for _, leg := range unread {
+			if string(leg.Ref) == strings.TrimSpace(candidate.info.TriggerBeadStoreRef) {
+				return nil, fmt.Errorf("looking for its trigger bead %s: %w", triggerID, leg.LegError)
+			}
 		}
-		return nil
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("reading its trigger bead %s: %w", triggerID, err)
+	case !triggerBeadIsLaunchStep(trigger, assignees):
+		return nil, nil
 	}
-	if !triggerBeadIsLaunchStep(trigger, assignees) {
-		return nil
-	}
-	if !triggerBeadIsClaimed(trigger) && sessionHoldsClaimedWork(candidate.info, sources.claimedWork) {
-		return nil
-	}
-	overrides, _ := workBeadOptionOverrides(trigger, rp)
-	return overrides
-}
-
-// triggerBeadIsClaimed reports whether a launch-step trigger bead is already
-// claimed (in progress), which triggerBeadIsLaunchStep has limited to the
-// candidate's own identifiers.
-func triggerBeadIsClaimed(b beads.Bead) bool {
-	return strings.EqualFold(strings.TrimSpace(b.Status), "in_progress") && strings.TrimSpace(b.Assignee) != ""
-}
-
-// sessionHoldsClaimedWork reports whether probe finds claimed work for the
-// session. A nil probe finds none. A probe error is logged and counts as held,
-// so the trigger fallback fails closed to the provider defaults.
-func sessionHoldsClaimedWork(info sessionpkg.Info, probe claimedWorkProbe) bool {
-	if probe == nil {
-		return false
-	}
-	claimed, err := probe(info)
-	if err != nil {
-		log.Printf("session %s: reading claimed work for dispatch options: %v", info.ID, err)
-		return true
-	}
-	return claimed
+	return []beads.Bead{trigger}, nil
 }
 
 // triggerBeadIsLaunchStep reports whether a trigger bead is still this session's
-// step: not closed, and unassigned or assigned to one of the candidate's identifiers.
+// step: not closed, and assigned to one of the candidate's identifiers or, when
+// unassigned, served to workers. A named session keeps its trigger stamp while the
+// bead is held or waits for a person, and starts for other work.
 func triggerBeadIsLaunchStep(b beads.Bead, assignees []string) bool {
 	if strings.EqualFold(strings.TrimSpace(b.Status), "closed") {
 		return false
 	}
 	assignee := strings.TrimSpace(b.Assignee)
 	if assignee == "" {
-		return true
+		return demandRowServable(b)
 	}
 	for _, candidate := range assignees {
 		if candidate = strings.TrimSpace(candidate); candidate != "" && candidate == assignee {
@@ -7523,28 +7763,38 @@ func triggerBeadIsLaunchStep(b beads.Bead, assignees []string) bool {
 	return false
 }
 
+// workBeadOptionOverrides reads the options b asks rp for, and reports whether it
+// names any. A value its option does not take is skipped, except in a permission
+// option: that one stays, as does a permission option rp does not have, for the
+// launch to refuse (config.CheckWorkOptions). A control bead has its options from
+// the step it controls. They are for the step's worker, not for the dispatcher
+// that runs the control, which has no such options.
 func workBeadOptionOverrides(b beads.Bead, rp *config.ResolvedProvider) (map[string]string, bool) {
 	if rp == nil {
 		return nil, false
 	}
+	control := beadmeta.IsControlKind(strings.TrimSpace(b.Metadata[beadmeta.KindMetadataKey]))
 	overrides := make(map[string]string)
 	sawOptions := false
-	for _, opt := range rp.OptionsSchema {
-		metadataKey := dispatchOptionMetadataKey(opt.Key)
-		raw, ok := b.Metadata[metadataKey]
+	for _, metadataKey := range slices.Sorted(maps.Keys(b.Metadata)) {
+		key, ok := strings.CutPrefix(metadataKey, beadmeta.OptionMetadataPrefix)
 		if !ok {
 			continue
 		}
+		permission := !control && rp.IsPermissionOption(key)
+		if !permission && !slices.ContainsFunc(rp.OptionsSchema, func(opt config.ProviderOption) bool { return opt.Key == key }) {
+			continue
+		}
 		sawOptions = true
-		value := strings.TrimSpace(raw)
+		value := strings.TrimSpace(b.Metadata[metadataKey])
 		if value == "" {
 			continue
 		}
-		if _, err := config.ResolveExplicitOptions(rp.OptionsSchema, map[string]string{opt.Key: value}); err != nil {
+		if _, err := config.ResolveExplicitOptions(rp.OptionsSchema, map[string]string{key: value}); err != nil && !permission {
 			log.Printf("work %s: ignoring %s=%q: %v", b.ID, metadataKey, value, err)
 			continue
 		}
-		overrides[opt.Key] = value
+		overrides[key] = value
 	}
 	return overrides, sawOptions
 }
@@ -7721,9 +7971,10 @@ func silentRebaselineSessionHashes(id string, sessFront *sessionpkg.Store, agent
 //
 // Returns (true, launchBatch) iff the agent was relaunched and hashes were
 // rebaselined (the caller folds launchBatch onto the typed snapshot and
-// `continue`s), and (true, nil) when another holder has the runtime lease (a
-// later tick decides again); any other lease failure is (false, nil), the
-// full-restart fallback. Returns (false, fold) when the provider cannot relaunch,
+// `continue`s), and (true, nil) when another holder has the runtime lease or the
+// session's work cannot be read now (a later tick decides again); any other lease
+// failure is (false, nil), the full-restart fallback. Returns (false, fold) when
+// the provider cannot relaunch,
 // buildPreparedStart minted a speculative resume key (a warm relaunch would
 // --resume a key naming a conversation that was never created), the
 // prepare/precondition/relaunch step failed, or the rebaseline failed — the
@@ -7809,6 +8060,11 @@ func relaunchAgentForLaunchDrift(
 	// session_key / instance_token mint) is folded onto it the moment it persists,
 	// so it is the post-prepare state on the success AND the error return.
 	prepared, preparedInfo, err := buildPreparedStartWithWorkDirResolver(startCandidate{info: info, tp: tp}, cityPath, cfg, store, nil, dispatchSources)
+	if errors.Is(err, errWorkUnread) {
+		// A full restart could not start again either: it reads the same work.
+		fmt.Fprintf(stderr, "session reconciler: relaunch %s deferred: %v\n", name, err) //nolint:errcheck
+		return true, nil
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "session reconciler: preparing relaunch config for %s: %v; falling back to full restart\n", name, err) //nolint:errcheck
 		return false, relaunchAbortResidueFold(preparedInfo, sessFront, hadResumeKeyBeforePrepare)
@@ -7846,7 +8102,16 @@ func relaunchAgentForLaunchDrift(
 		fmt.Fprintf(stderr, "session reconciler: launch-drift relaunch for %s minted a speculative resume key (no prior conversation); falling back to full restart\n", name) //nolint:errcheck
 		return false, relaunchAbortResidueFold(preparedInfo, sessFront, hadResumeKeyBeforePrepare)
 	}
-	if err := r.Relaunch(ctx, name, prepared.cfg); err != nil {
+	relaunchErr := r.Relaunch(ctx, name, prepared.cfg)
+	// A startup nudge the runtime handed back (one held behind a dialog
+	// under program_status = "on", row A20, or an un-welded exec launch's
+	// first turn) is queued, never typed or failed.
+	// A warm relaunch keeps the box's token, never the config's, so the turn
+	// binds to the live token alone (else it is queued untagged).
+	if err := queueStartupNudgeHandback(cityPath, cfg, sp, preparedInfo, name, "", relaunchErr == nil, time.Now()); err != nil {
+		fmt.Fprintf(stderr, "session reconciler: relaunch %s: %v\n", name, err) //nolint:errcheck
+	}
+	if err := relaunchErr; err != nil {
 		// ErrRelaunchUnsupported (a wrapper whose backend cannot relaunch) or a
 		// genuine failure (e.g. the warm box vanished → ErrSessionNotFound). Fall
 		// back to the full restart so the launch change is still applied.

@@ -21,6 +21,16 @@ import (
 // session bead → template and re-stamps gc.routed_to, returning each bead to
 // pool demand. Returns the count of restored beads.
 //
+// The signature it matches is claim residue — gc.work_branch, gc.session_id and
+// gc.session_name — which is provenance, not evidence: the claim path
+// (hookClaimIdentityPatch) stamps gc.work_branch, gc.session_id and, when its
+// env is present, gc.session_name, and the controller (stampRunSessionIdentity)
+// additionally stamps gc.session_name on in-progress assigned work, so it shows
+// where a claimer was and never that the work was done or pushed. The
+// sweep honors a park only as a bd status other than open, or a dispatch hold
+// label (hold:mayor, hold:external); a note-only park is not honored. Each
+// restore is logged with the bead, route, stamped session and lane.
+//
 // Recovery is judgment-free (ZFC): it reads the original pool route from the
 // session bead's own template metadata and re-stamps gc.routed_to. The bead
 // re-enters pool demand; the formula re-evaluates it from there. No role names
@@ -135,8 +145,10 @@ func sweepDetachedHandoffOrphansOnLeg(store, routeStore beads.Store, ownSessions
 			errs = append(errs, fmt.Errorf("bead %s: re-reading before route restore: %w", c.id, getErr))
 			continue
 		}
+		liveSessionID := strings.TrimSpace(live.Metadata[beadmeta.SessionIDMetadataKey])
+		liveSessionName := strings.TrimSpace(live.Metadata[beadmeta.SessionNameMetadataKey])
 		if !isDetachedHandoffOrphanCandidate(live) ||
-			routeIndex.route(strings.TrimSpace(live.Metadata[beadmeta.SessionIDMetadataKey]), strings.TrimSpace(live.Metadata[beadmeta.SessionNameMetadataKey])) != route {
+			routeIndex.route(liveSessionID, liveSessionName) != route {
 			continue // claimed, closed, or re-routed since the snapshot — don't clobber
 		}
 		result.reads++
@@ -144,7 +156,7 @@ func sweepDetachedHandoffOrphansOnLeg(store, routeStore beads.Store, ownSessions
 			errs = append(errs, fmt.Errorf("bead %s: restoring gc.routed_to=%q: %w", c.id, route, setErr))
 			continue
 		}
-		log.Printf("sweepDetachedHandoffOrphans: restored gc.routed_to=%q on detached handoff orphan %s", route, c.id)
+		log.Printf("sweepDetachedHandoffOrphans: restored gc.routed_to=%q on detached handoff orphan %s session_id=%q session_name=%q lane=backstop", route, c.id, liveSessionID, liveSessionName)
 		result.restored++
 	}
 	return result, errors.Join(errs...)
@@ -197,15 +209,29 @@ func detachedOrphanRoutesForLeg(store, routeStore beads.Store, ownSessions bool)
 
 // isDetachedHandoffOrphanCandidate reports whether b has the signature of a
 // fully-detached handoff orphan: open, unassigned, not on a dispatch hold, no
-// pool route (neither gc.routed_to nor a legacy gc.run_target), no gc.kind,
-// branch set (indicating work was done and pushed), and a session
+// pool route (neither gc.routed_to nor a legacy gc.run_target), no gc.kind, not
+// taken over by a graph workflow, gc.work_branch set, and a session
 // back-reference — gc.session_id or gc.session_name — from which the pool route
-// can be recovered. This sweep's
-// novel domain is exactly work that carries *no* self-declared route: a bead
-// that still has gc.run_target is recovered earlier in the same tick by
-// restoreCarriedWorkRoutes from its own declared route, and any non-empty
-// gc.kind is a workflow-root/control/topology bead that carriedPoolRoute
-// deliberately keeps out of pool demand.
+// can be recovered.
+//
+// The branch and the session stamps are claim residue: provenance, not evidence.
+// The claim path (hookClaimIdentityPatch) stamps gc.work_branch, gc.session_id
+// and, when its env is present, gc.session_name; the controller
+// (stampRunSessionIdentity) additionally stamps gc.session_name on in-progress
+// assigned work. gc.work_branch is where the claimer was, not proof that
+// anything was pushed. The predicate cannot tell finished work from a
+// claim that went nowhere, so it must not treat the residue as a reason to
+// re-route. What it does honor is a park: a bd status other than open (as far as
+// the caller's read can see one: Live.Get folds it into open), and a dispatch
+// hold label (hold:mayor, hold:external; beadmeta.HasDispatchHold). A park
+// recorded only in a note is not honored. The predicate is a pure function
+// of one bead's fields.
+//
+// This sweep's novel domain is exactly work that carries *no* self-declared
+// route: a bead that still has gc.run_target is recovered earlier in the same
+// tick by restoreCarriedWorkRoutes from its own declared route, and any
+// non-empty gc.kind is a workflow-root/control/topology bead that
+// carriedPoolRoute deliberately keeps out of pool demand.
 func isDetachedHandoffOrphanCandidate(b beads.Bead) bool {
 	if b.Status != "open" {
 		return false
@@ -228,6 +254,19 @@ func isDetachedHandoffOrphanCandidate(b beads.Bead) bool {
 	}
 	if strings.TrimSpace(b.Metadata[beadmeta.KindMetadataKey]) != "" {
 		return false // any non-empty kind is workflow-root/control/topology work, not fully-detached pool work
+	}
+	if strings.TrimSpace(b.Metadata[beadmeta.ExecutionRoutedToMetadataKey]) != "" &&
+		strings.TrimSpace(b.Metadata[beadmeta.RootBeadIDMetadataKey]) == "" {
+		// A graph workflow took this bead over: the sling restamp moved its
+		// route to gc.execution_routed_to and cleared the pool route, so the
+		// workflow's step is its only demand unit and its empty route is
+		// deliberate. The session back-reference is an earlier claim's. The
+		// takeover ends when a plain sling or gc workflow reopen-source hands
+		// the bead back to the pool: both drop the key. A workflow member is
+		// not exempt: a retry or ralph attempt step carries
+		// gc.execution_routed_to beside its own gc.routed_to, and an empty
+		// route there is still a lost one.
+		return false
 	}
 	if strings.TrimSpace(b.Metadata[beadmeta.WorkBranchMetadataKey]) == "" {
 		return false // no work branch → not a completed-work handoff bead
@@ -304,7 +343,8 @@ func buildDetachedOrphanRouteIndex(store beads.Store) (detachedOrphanRouteIndex,
 	var all []beads.Bead
 	listErr := beads.RelicRead(func() error {
 		var err error
-		all, err = session.ListAllSessionBeads(store, beads.ListQuery{IncludeClosed: true})
+		// store is a work leg read under RelicRead, not the sessions class: the relabel keeps its reads (typed-store T7 RoleRelic).
+		all, err = session.ListAllSessionBeads(beads.SessionStore{Store: store}, beads.ListQuery{IncludeClosed: true})
 		return err
 	})
 	// Hard errors return nil rows; surface them to the caller.

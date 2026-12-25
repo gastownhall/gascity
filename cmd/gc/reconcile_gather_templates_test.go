@@ -173,7 +173,7 @@ func TestTemplateResolverNamedMatchesLegacyWithoutRebind(t *testing.T) {
 					return newTemplateResolver(c.params()).Resolve(info), info, c
 				}
 				tp, _, err := resolvePreservedConfiguredNamedSessionTemplate(c.cityPath, "test-city", c.cfg, runtime.NewFake(), c.store,
-					[]session.Info{info}, info, &clock.Fake{Time: templatesNow}, io.Discard)
+					nil, []session.Info{info}, info, &clock.Fake{Time: templatesNow}, io.Discard)
 				return templateResolution{TP: tp, Err: err}, info, c
 			}
 			want, _, lc := resolve(true)
@@ -188,12 +188,10 @@ func TestTemplateResolverNamedMatchesLegacyWithoutRebind(t *testing.T) {
 				t.Fatalf("legacy cleared the trigger = %v, want %v", cleared, parked)
 			}
 			if parked {
-				if got.TP.Env["GC_TRIGGER_BEAD_ID"] != info.TriggerBeadID || want.TP.Env["GC_TRIGGER_BEAD_ID"] != "" {
-					t.Fatalf("trigger env: resolver %q, legacy %q; want the row's stamp and none", got.TP.Env["GC_TRIGGER_BEAD_ID"], want.TP.Env["GC_TRIGGER_BEAD_ID"])
+				if got.TP.Env["GC_SPAWN_ORIGIN"] != "demand" || want.TP.Env["GC_SPAWN_ORIGIN"] != "" {
+					t.Fatalf("demand marker: resolver %q, legacy %q; want the row's stamp marked and none", got.TP.Env["GC_SPAWN_ORIGIN"], want.TP.Env["GC_SPAWN_ORIGIN"])
 				}
-				for _, k := range []string{"GC_SPAWN_ORIGIN", "GC_TRIGGER_BEAD_ID", "GC_TRIGGER_WORK_BEAD_ID"} {
-					delete(got.TP.Env, k)
-				}
+				got.TP.Env["GC_SPAWN_ORIGIN"] = "" // withheld, as legacy's cleared stamp leaves it
 			}
 			if !reflect.DeepEqual(got.TP, want.TP) {
 				t.Fatalf("resolver = %+v, want legacy's %+v", got.TP, want.TP)
@@ -212,7 +210,7 @@ func TestTemplateResolutionExtractionLeavesLegacyUnchanged(t *testing.T) {
 	shared := t.TempDir()
 	for _, parked := range []bool{false, true} {
 		var outs [2]any
-		for i, fn := range []func(string, string, *config.City, runtime.Provider, beads.Store, []session.Info, session.Info, clock.Clock, io.Writer) (TemplateParams, session.Info, error){
+		for i, fn := range []func(string, string, *config.City, runtime.Provider, beads.Store, warmClaimTriggerResolver, []session.Info, session.Info, clock.Clock, io.Writer) (TemplateParams, session.Info, error){
 			resolvePreservedConfiguredNamedSessionTemplate, resolvePreservedNamedPreExtraction,
 		} {
 			c := newTemplateCity(t)
@@ -224,7 +222,7 @@ func TestTemplateResolutionExtractionLeavesLegacyUnchanged(t *testing.T) {
 			}
 			info := c.named(t, map[string]string{beadmeta.TriggerBeadIDMetadataKey: work.ID})
 			var stderr strings.Builder
-			tp, bound, err := fn(c.cityPath, "test-city", c.cfg, runtime.NewFake(), c.store, []session.Info{info}, info, &clock.Fake{Time: templatesNow}, &stderr)
+			tp, bound, err := fn(c.cityPath, "test-city", c.cfg, runtime.NewFake(), c.store, nil, []session.Info{info}, info, &clock.Fake{Time: templatesNow}, &stderr)
 			outs[i] = []any{tp, bound.TriggerBeadID, c.info(t, info.ID).TriggerBeadID, err, stderr.String()}
 		}
 		if !reflect.DeepEqual(outs[0], outs[1]) {
@@ -355,7 +353,7 @@ func TestGatherBuildsTemplateResolverOncePerGeneration(t *testing.T) {
 
 // resolvePreservedNamedPreExtraction is resolvePreservedConfiguredNamedSessionTemplate
 // as it was before C5a1-wire, verbatim.
-func resolvePreservedNamedPreExtraction(cityPath, cityName string, cfg *config.City, sp runtime.Provider, store beads.Store, openInfos []session.Info, info session.Info, clk clock.Clock, stderr io.Writer) (TemplateParams, session.Info, error) {
+func resolvePreservedNamedPreExtraction(cityPath, cityName string, cfg *config.City, sp runtime.Provider, store beads.Store, trigger warmClaimTriggerResolver, openInfos []session.Info, info session.Info, clk clock.Clock, stderr io.Writer) (TemplateParams, session.Info, error) {
 	if cityPath == "" {
 		cityPath = "."
 	}
@@ -369,7 +367,7 @@ func resolvePreservedNamedPreExtraction(cityPath, cityName string, cfg *config.C
 	}
 	bp := newAgentBuildParams(cityName, cityPath, cfg, sp, clk.Now().UTC(), store, stderr)
 	bp.sessionBeads = newSessionBeadSnapshotFromInfos(openInfos)
-	if bound, bindErr := bindNamedSessionTriggerBead(store, info, cityName); bindErr != nil {
+	if bound, bindErr := bindNamedSessionTriggerBead(store, trigger, info, cityName); bindErr != nil {
 		if stderr != nil {
 			fmt.Fprintf(stderr, "session reconciler: named session %s trigger bead %s: %v (continuing with existing stamp)\n", identity, info.TriggerBeadID, bindErr) //nolint:errcheck
 		}
@@ -518,6 +516,73 @@ func TestTemplateResolverResolvesFromTheRowAlone(t *testing.T) {
 	}
 	if f.gather(t); resolved != 1 {
 		t.Fatalf("gather resolved %d rows, want the row known by its common name", resolved)
+	}
+}
+
+// Kills a gather filter that drops a configured named row backed by a
+// generic scope="rig" agent. findAgentByTemplate matches no configured agent
+// for that row's rig-stamped template, the copy config.FindAgent synthesizes,
+// so the row got no memo entry: v2 refused its start as an unresolved
+// template and never saw its config drift. A named row of every backing shape
+// resolves through its named spec, an operator env change restarts it in
+// place, and unchanged config proposes no drift.
+func TestGatherResolvesNamedRowsOfEveryBackingShape(t *testing.T) {
+	withoutA7(t)
+	driftReasons := []string{decideDriftAttached, decideDriftPinned, decideDriftResolved, decideDrainBegin + drainConfigDrift, decideDriftRepair, decideLiveApply, decideDriftRestart, decideDriftRelaunch}
+	for _, shape := range namedEnvDriftShapes {
+		t.Run(shape.name, func(t *testing.T) {
+			cityPath, rigPath := t.TempDir(), t.TempDir()
+			cfg := namedEnvDriftCity(shape, rigPath, "always", "v2")
+			named := []string{
+				"template", shape.identity, "agent_name", shape.identity,
+				"session_name", config.NamedSessionRuntimeName("test-city", cfg.Workspace, shape.identity),
+				namedSessionMetadataKey, "true", namedSessionIdentityMetadata, shape.identity, namedSessionModeMetadata, "always",
+			}
+			resolver := func(env *reconcileEnv, now time.Time) templateResolver {
+				return newTemplateResolver(newAgentBuildParams("test-city", cityPath, env.Cfg, env.SP, now, beads.NewMemStore(), io.Discard))
+			}
+			info := censusRowOf(t, drainRow(named...)).Info
+			hashUnder := func(cfg *config.City) string {
+				t.Helper()
+				res := resolver(&reconcileEnv{Cfg: cfg, SP: runtime.NewFake()}, gatherNow).Resolve(info)
+				if res.Err != nil {
+					t.Fatalf("resolving %s: %v", shape.identity, res.Err)
+				}
+				return runtime.CoreFingerprint(sessionCoreConfigForHashInfo(res.TP, info))
+			}
+			current, started := hashUnder(cfg), hashUnder(namedEnvDriftCity(shape, rigPath, "always", "v1"))
+			if started == current {
+				t.Fatalf("operator env change did not move the core fingerprint (%s)", current)
+			}
+			for _, tc := range []struct {
+				name, stored string
+				drifts       bool
+			}{
+				{name: "operator env changed", stored: started, drifts: true},
+				{name: "config unchanged", stored: current},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					it, _ := decideDrain(t, append(slices.Clone(named), "started_config_hash", tc.stored), func(e *selectionEntry) {
+						e.InDesired, e.Desired = true, desireKeep
+					}, func(w *World) {
+						env := &reconcileEnv{Gen: 1, Cfg: cfg, SP: struct{ runtime.Provider }{runtime.NewFake()}} // no Relaunch
+						var memo gatherMemo
+						memo.refresh(gatherEnv{Templates: resolver, LookPath: func(name string) (string, error) { return "/bin/" + name, nil }}, env, gatherNow, w.Census.Canonical(), w.Mislabelled)
+						w.Env, w.Templates = env, memo.templates.Load()
+						w.Observed = map[rowKey]rowObservation{rowKeyOf("gc-1"): {Liveness: livenessAlive}}
+						if _, core, ok := w.coreHash(w.Census.Rows[rowKeyOf("gc-1")].Info); !ok || core != current {
+							t.Fatalf("memo core hash %q (resolved %v), want the row resolved through its named spec to %q", core, ok, current)
+						}
+					})
+					switch {
+					case tc.drifts && (it.Kind != intentDriftRestart || it.Reason != decideDriftRestart):
+						t.Fatalf("decideRow = (%q, %q), want the named row restarted in place (%q, %q)", it.Kind, it.Reason, intentDriftRestart, decideDriftRestart)
+					case !tc.drifts && slices.Contains(driftReasons, it.Reason):
+						t.Fatalf("decideRow = (%q, %q), want no drift for unchanged config", it.Kind, it.Reason)
+					}
+				})
+			}
+		})
 	}
 }
 

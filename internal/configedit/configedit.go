@@ -124,9 +124,9 @@ func (e *Editor) EditExpanded(fn func(raw, expanded *config.City) error) error {
 		return fmt.Errorf("loading raw config: %w", err)
 	}
 
-	expanded, _, err := config.LoadWithIncludes(e.fs, e.tomlPath)
+	expanded, err := e.loadExpanded()
 	if err != nil {
-		return fmt.Errorf("loading expanded config: %w", err)
+		return err
 	}
 
 	if err := fn(raw, expanded); err != nil {
@@ -156,11 +156,19 @@ func (e *Editor) Do(fn func() error) error {
 	return fn()
 }
 
-func validateCityForEdit(cfg *config.City) error {
+// cityRoot returns the city directory the edited city.toml lives in.
+func (e *Editor) cityRoot() string {
+	return filepath.Dir(e.tomlPath)
+}
+
+func validateCityForEdit(cityRoot string, cfg *config.City) error {
 	if err := config.ValidateAgents(cfg.Agents); err != nil {
 		return fmt.Errorf("%w: agents: %w", ErrValidation, err)
 	}
 	if err := config.ValidateRigs(cfg.Rigs, config.EffectiveHQPrefix(cfg)); err != nil {
+		return fmt.Errorf("%w: rigs: %w", ErrValidation, err)
+	}
+	if err := config.ValidateRigFederationLayout(cityRoot, cfg); err != nil {
 		return fmt.Errorf("%w: rigs: %w", ErrValidation, err)
 	}
 	if err := config.ValidateServices(cfg.Services); err != nil {
@@ -182,13 +190,58 @@ func validateCityForEdit(cfg *config.City) error {
 // checks that need the city on disk: a reserved prefix introduced on a split
 // city is refused before the write (split-default R10).
 func (e *Editor) validateForEdit(cfg *config.City) error {
-	if err := validateCityForEdit(cfg); err != nil {
+	if err := validateCityForEdit(e.cityRoot(), cfg); err != nil {
 		return err
 	}
 	if err := config.ReservedPrefixSplitRefusalForEdit(e.fs, e.tomlPath, cfg); err != nil {
 		return fmt.Errorf("%w: rigs: %w", ErrValidation, err)
 	}
-	return nil
+	return e.validateComposed(cfg)
+}
+
+// editedCity is the city's files as an edit of its city.toml would leave them.
+type editedCity struct {
+	fsys.FS
+	path string
+	data []byte
+}
+
+func (c editedCity) ReadFile(name string) ([]byte, error) {
+	if name == c.path {
+		return c.data, nil
+	}
+	return c.FS.ReadFile(name)
+}
+
+// validateComposed refuses an edit that would leave a provider or an agent no
+// launch accepts, such as one with contradictory permission settings: the city
+// would no longer load. The raw config does not show them all, since an agent may
+// come from elsewhere. A city that does not load already may be edited, to get it
+// out of that state.
+func (e *Editor) validateComposed(cfg *config.City) error {
+	data, err := cfg.MarshalForWrite()
+	if err != nil {
+		return err
+	}
+	load := func(fs fsys.FS, refused bool) error {
+		_, _, err := config.LoadWithIncludesOptions(fs, e.tomlPath, config.LoadOptions{SkipRevisionSnapshot: true, AllowRefusedProviders: refused})
+		return err
+	}
+	edited := editedCity{FS: e.fs, path: e.tomlPath, data: data}
+	if err = load(edited, false); err == nil || load(edited, true) != nil || load(e.fs, false) != nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrValidation, err)
+}
+
+// loadExpanded loads the composed city, with the providers and agents that no
+// launch accepts: an edit may be about to correct one.
+func (e *Editor) loadExpanded() (*config.City, error) {
+	expanded, _, err := config.LoadWithIncludesOptions(e.fs, e.tomlPath, config.LoadOptions{AllowRefusedProviders: true})
+	if err != nil {
+		return nil, fmt.Errorf("loading expanded config: %w", err)
+	}
+	return expanded, nil
 }
 
 func (e *Editor) loadForEdit() (*config.City, error) {
@@ -1050,9 +1103,9 @@ func (e *Editor) loadExpandedForEdit() (*config.City, *config.City, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("loading raw config: %w", err)
 	}
-	expanded, _, err := config.LoadWithIncludes(e.fs, e.tomlPath)
+	expanded, err := e.loadExpanded()
 	if err != nil {
-		return nil, nil, fmt.Errorf("loading expanded config: %w", err)
+		return nil, nil, err
 	}
 	return raw, expanded, nil
 }
@@ -1115,6 +1168,9 @@ func (e *Editor) UpdateAgent(name string, patch AgentUpdate) error {
 		applyAgentUpdate(&updated, patch)
 		if err := validateLocalDiscoveredAgent(updated); err != nil {
 			return err
+		}
+		if err := config.ValidateAgentPermissions(&config.City{Workspace: expanded.Workspace, AgentDefaults: expanded.AgentDefaults, Providers: expanded.Providers, Agents: []config.Agent{updated}}); err != nil {
+			return fmt.Errorf("%w: %w", ErrValidation, err)
 		}
 		if !stripAgentPatchUpdate(raw, agent.QualifiedName(), patch) {
 			return writeLocalDiscoveredAgentUpdate(e.fs, cityRoot, updated, patch)

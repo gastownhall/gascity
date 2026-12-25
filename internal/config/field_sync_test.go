@@ -221,6 +221,7 @@ func TestApplyAgentPatchCoversAllFields(t *testing.T) {
 		MaxActiveSessions:       intVal(5),
 		MinActiveSessions:       intVal(1),
 		ScaleCheck:              strVal("echo 3"),
+		ScaleCheckAuthoritative: boolPtr(true),
 		OptionDefaults:          map[string]string{"model": "sonnet"},
 	}
 
@@ -379,6 +380,7 @@ func TestApplyAgentOverrideCoversAllFields(t *testing.T) {
 		MaxActiveSessions:       intVal(5),
 		MinActiveSessions:       intVal(1),
 		ScaleCheck:              strVal("echo 3"),
+		ScaleCheckAuthoritative: boolPtr(true),
 		OptionDefaults:          map[string]string{"model": "sonnet"},
 	}
 
@@ -490,6 +492,7 @@ func TestProviderFieldSync(t *testing.T) {
 		"DisplayName":            "identity/display field, not patched",
 		"PathCheck":              "internal PATH override, not patched",
 		"ReadyPromptPrefix":      "internal ready detection, not patched",
+		"NotReadyMarkers":        "internal ready detection, not patched",
 		"ProcessNames":           "reference list, not currently patched",
 		"EmitsPermissionWarning": "tri-state *bool; merged via MergeProviderOverBuiltin, not ProviderPatch",
 		"SupportsACP":            "tri-state *bool; merged via MergeProviderOverBuiltin, not ProviderPatch",
@@ -504,6 +507,8 @@ func TestProviderFieldSync(t *testing.T) {
 		"ForkFlag":               "internal fork-launch config (claude-only), not patched",
 		"PrintArgs":              "internal print-mode args, not patched",
 		"TitleModel":             "internal title-model key, not patched",
+		"optionFlags":            "derived from args by normalization, never written in config",
+		"readFlags":              "derived from args by normalization, never written in config",
 	}
 
 	// Fields on ProviderPatch that don't map 1:1 to ProviderSpec.

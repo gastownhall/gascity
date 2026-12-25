@@ -82,7 +82,7 @@ var anyShapeRecordLookupKeys = append([]string{"session_name"}, recordLookupKeys
 // reliable even when the first partial-result error comes back with it. The
 // listings are Live reads, so a CachingStore returns a backing failure as the
 // hard error it is, not as a partial result over its cached open rows.
-func HasRecordAnsweringTo(store beads.Store, identity string) (bool, error) {
+func HasRecordAnsweringTo(store beads.SessionStore, identity string) (bool, error) {
 	id, err := recordAnsweringTo(store, strings.TrimSpace(identity), recordLookupKeys)
 	return id != "", err
 }
@@ -98,9 +98,9 @@ func HasRecordAnsweringTo(store beads.Store, identity string) (bool, error) {
 // the identity up under session_name, alias, configured named identity and
 // alias history. Error semantics match HasRecordAnsweringTo; a non-NotFound
 // Get error is a hard error.
-func RecordAnsweringTo(store beads.Store, identity string) (string, error) {
+func RecordAnsweringTo(store beads.SessionStore, identity string) (string, error) {
 	identity = strings.TrimSpace(identity)
-	if store == nil || identity == "" {
+	if store == (beads.SessionStore{}) || identity == "" {
 		return "", nil
 	}
 	if strings.Contains(identity, "/") {
@@ -130,8 +130,8 @@ func couldBeBeadID(identity string) bool {
 // recordAnsweringTo is the listing loop behind HasRecordAnsweringTo and
 // RecordAnsweringTo: one Live, closed-inclusive exact-metadata listing per key,
 // returning the first session record whose own identities include identity.
-func recordAnsweringTo(store beads.Store, identity string, keys []string) (string, error) {
-	if store == nil || identity == "" {
+func recordAnsweringTo(store beads.SessionStore, identity string, keys []string) (string, error) {
+	if store == (beads.SessionStore{}) || identity == "" {
 		return "", nil
 	}
 	var partial error
@@ -167,9 +167,9 @@ func recordAnsweringTo(store beads.Store, identity string, keys []string) (strin
 // controller creates stamps one of these markers directly, so all pool
 // workers are covered. The check is intentionally broader than "pool": a
 // non-pool session stamped session_origin=ephemeral also matches, which is
-// correct because gc hook --claim records any unaliased session's claims
-// under its session bead ID. Unaliased manual sessions still fall through to
-// session_name.
+// correct because gc hook --claim records an unaliased session's claim under
+// its session bead ID, except a manual-origin one, which it records under its
+// session_name (the value AssigneeIdentifier returns for it).
 func isPoolManagedIdentity(i Info) bool {
 	if strings.TrimSpace(i.SessionOrigin) == "ephemeral" {
 		return true

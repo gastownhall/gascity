@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"iter"
+	"maps"
 	"strings"
 )
 
@@ -45,7 +47,10 @@ func ResolveProviderChain(leafName string, leaf ProviderSpec, customProviders ma
 	return resolveProviderChain(leafName, leaf, customProviders, true)
 }
 
-func resolveProviderChain(leafName string, leaf ProviderSpec, customProviders map[string]ProviderSpec, completeResumeDefaults bool) (ResolvedProvider, error) {
+// resolveProviderChain is ResolveProviderChain. With settle false it leaves the
+// options undecided and resume_command as written, for a caller that merges
+// another layer first.
+func resolveProviderChain(leafName string, leaf ProviderSpec, customProviders map[string]ProviderSpec, settle bool) (ResolvedProvider, error) {
 	ctx := &chainResolveContext{
 		all:       customProviders,
 		builtins:  BuiltinProviders(),
@@ -68,16 +73,7 @@ func resolveProviderChain(leafName string, leaf ProviderSpec, customProviders ma
 		return ResolvedProvider{}, err
 	}
 
-	// Determine BuiltinAncestor: first hop in chain with Kind == "builtin".
-	// Chain is currently leaf → root (leaf at 0). Iterate from index 1
-	// forward (parents) to find the first built-in.
-	ancestor := ""
-	for _, hop := range ctx.chain {
-		if hop.Kind == "builtin" {
-			ancestor = hop.Name
-			break
-		}
-	}
+	ancestor := ctx.builtinAncestor()
 
 	// Validate wrapper-resume: if the resolved provider has a subcommand-
 	// style resume style inherited AND the leaf's Command differs from
@@ -88,18 +84,34 @@ func resolveProviderChain(leafName string, leaf ProviderSpec, customProviders ma
 	}
 
 	resolvedPtr := specToResolved(leafName, &merged)
-	if completeResumeDefaults {
-		completeResolvedProviderResumeCommand(resolvedPtr)
-	}
 	resolvedPtr.BuiltinAncestor = ancestor
 	resolvedPtr.Chain = ctx.chain
-	resolvedPtr.Provenance = buildProviderProvenance(ctx, customProviders)
-	resolvedPtr.ACPOmittedArgs = acpOmittedArgs(ctx.chainSpecs)
+	resolvedPtr.Provenance = buildProviderProvenance(ctx.chain, ctx.chainSpecs)
+	if settle {
+		if err := resolvedPtr.settleOptions(); err != nil {
+			return ResolvedProvider{}, err
+		}
+		if err := completeResolvedProviderResumeCommand(resolvedPtr); err != nil {
+			return ResolvedProvider{}, err
+		}
+	}
+	resolvedPtr.ACPOmittedArgs = permissionProfileFor(ancestor).without(acpOmittedArgs(ctx.chainSpecs))
 	// Kind is the legacy field; mirror BuiltinAncestor for backward compat.
 	if ancestor != "" {
 		resolvedPtr.Kind = ancestor
 	}
 	return *resolvedPtr, nil
+}
+
+// builtinAncestor returns the first built-in hop of the chain, walking from the
+// leaf to the root, or "".
+func (ctx *chainResolveContext) builtinAncestor() string {
+	for _, hop := range ctx.chain {
+		if hop.Kind == "builtin" {
+			return hop.Name
+		}
+	}
+	return ""
 }
 
 // walkFromLeaf does the recursive merge: resolve parent (if any), then
@@ -158,8 +170,7 @@ func (ctx *chainResolveContext) walkFromLeaf(name string, spec ProviderSpec, cha
 	}
 
 	// Merge leaf over parent (parent is the "base", leaf is the "city").
-	layerSchema := providerSchemaForLayerArgs(parentMerged, spec)
-	child := normalizeProviderLayerArgsForSchema(spec, layerSchema)
+	child := normalizeProviderLayer(spec, parentMerged, ctx.builtinAncestor())
 	ctx.chainSpecs[chainIndex] = child
 	return MergeProviderOverBuiltin(parentMerged, child), nil
 }
@@ -319,15 +330,15 @@ func formatHopName(id HopIdentity) string {
 // MergeProviderOverBuiltin means the leaf-most non-zero value wins;
 // provenance records that leaf's layer.
 //
-// For additive maps (Env, OptionDefaults, PermissionModes), provenance
-// is tracked per-key: each key's layer is the leaf-most layer that set
-// that key in the raw (unmerged) spec.
+// For additive maps (Env, OptionDefaults, PermissionModes, and the
+// permission flags kept from args), provenance is tracked per-key: each
+// key's layer is the leaf-most layer that set that key in the raw
+// (unmerged) spec. specs holds the normalized spec of every hop in chain.
 //
 // Runs in O(chain_depth × field_count) — negligible for typical configs.
-func buildProviderProvenance(ctx *chainResolveContext, customProviders map[string]ProviderSpec) ProviderProvenance {
-	_ = customProviders // kept for signature stability; specs come from ctx.chainSpecs
+func buildProviderProvenance(chain []HopIdentity, specs []ProviderSpec) ProviderProvenance {
 	prov := ProviderProvenance{
-		Chain:       append([]HopIdentity(nil), ctx.chain...),
+		Chain:       append([]HopIdentity(nil), chain...),
 		FieldLayer:  make(map[string]string),
 		MapKeyLayer: make(map[string]map[string]string),
 	}
@@ -335,8 +346,8 @@ func buildProviderProvenance(ctx *chainResolveContext, customProviders map[strin
 	// each scalar field. For additive maps, record per-key leaf-most. Specs are
 	// post-normalization so option_defaults inferred from args can be attributed to
 	// the layer that declared those args.
-	for i, hop := range ctx.chain {
-		spec := ctx.chainSpecs[i]
+	for i, hop := range chain {
+		spec := specs[i]
 		layer := provenanceSource(hop)
 		recordScalarProvenance(spec, layer, prov.FieldLayer)
 		recordMapProvenance(spec, layer, prov.MapKeyLayer)
@@ -393,6 +404,7 @@ func recordScalarProvenance(spec ProviderSpec, layer string, into map[string]str
 	set("prompt_flag", spec.PromptFlag)
 	setInt("ready_delay_ms", spec.ReadyDelayMs)
 	set("ready_prompt_prefix", spec.ReadyPromptPrefix)
+	setSlice("not_ready_markers", spec.NotReadyMarkers)
 	setSlice("process_names", spec.ProcessNames)
 	set("path_check", spec.PathCheck)
 	setBool("supports_acp", spec.SupportsACP)
@@ -415,23 +427,28 @@ func recordScalarProvenance(spec ProviderSpec, layer string, into map[string]str
 // recordMapProvenance marks each key of each additive map as sourced
 // from `layer`, preserving earlier (more specific) attributions.
 func recordMapProvenance(spec ProviderSpec, layer string, into map[string]map[string]string) {
-	recordKeys := func(field string, m map[string]string) {
-		if len(m) == 0 {
-			return
-		}
-		existing, ok := into[field]
-		if !ok {
-			existing = make(map[string]string)
-			into[field] = existing
-		}
-		for k := range m {
-			if _, already := existing[k]; already {
+	recordKeys := func(field string, keys iter.Seq[string]) {
+		for k := range keys {
+			if into[field] == nil {
+				into[field] = make(map[string]string)
+			}
+			if _, already := into[field][k]; already {
 				continue
 			}
-			existing[k] = layer
+			into[field][k] = layer
 		}
 	}
-	recordKeys("env", spec.Env)
-	recordKeys("permission_modes", spec.PermissionModes)
-	recordKeys("option_defaults", spec.OptionDefaults)
+	recordKeys("env", maps.Keys(spec.Env))
+	recordKeys("permission_modes", maps.Keys(spec.PermissionModes))
+	recordKeys(optionDefaultsField, maps.Keys(spec.OptionDefaults))
+	recordKeys(optionFlagsField, maps.Keys(spec.optionFlags))
+	if !builtinLayer(layer) {
+		recordKeys(schemaDefaultsField, func(yield func(string) bool) {
+			for _, opt := range spec.OptionsSchema {
+				if opt.Default != "" && !yield(opt.Key) {
+					return
+				}
+			}
+		})
+	}
 }

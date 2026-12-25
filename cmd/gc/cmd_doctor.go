@@ -56,7 +56,12 @@ registered check matches fails the run: an empty result set would read as
 a clean bill of health to a caller filtering by name. Which names exist
 depends on the workspace, because doctor registers checks conditionally —
 run without --check to see them, or name a nonexistent check to have them
-listed.`,
+listed.
+
+--check with --fix runs only the fixes you name, so a check whose fix
+depends on another check's fix running first (packv2-import-state needs
+builtin-pack-imports) is refused until you name that check too. A refused
+run applies no fix.`,
 		Example: `  gc doctor
   gc doctor --fix
   gc doctor --verbose
@@ -281,12 +286,22 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	}
 	register(newProviderCatalogDoctorCheck(cityPath))
 	register(newProviderCatalogReadinessAdvisoryCheck(cityPath))
+	register(newProviderArgsAppendDoctorCheck(cityPath))
 	register(expandedConfigLoadCheck{})
 	register(&doctor.ImplicitImportCacheCheck{})
 	register(&doctor.DeprecatedAttachmentFieldsCheck{})
 	// Reads only ctx.CityPath, so it stays outside the config gate: a broken
-	// city.toml is precisely when session diagnostics need to be visible.
-	register(doctor.NewNudgeUnconfirmedCheck())
+	// city.toml is precisely when session diagnostics need to be visible. It
+	// scopes itself to live sessions through the session store, which doctor
+	// will not start for a stopped city; there it counts every session
+	// directory and says so.
+	liveSessionNames := doctorLiveSessionNames(cityPath, cfg)
+	if cityStoreStopped {
+		liveSessionNames = func() (map[string]struct{}, error) {
+			return nil, errors.New("city store is not running")
+		}
+	}
+	register(doctor.NewNudgeUnconfirmedCheck(doctor.WithLiveSessionNames(liveSessionNames)))
 
 	// Config-dependent checks run only when city.toml loaded cleanly. If it
 	// fails, the core config check above reports the parse error.
@@ -308,6 +323,7 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 		reconcilerCheck = newSessionReconcilerDoctorCheck(cfg, reconcilerModeLookupEnv)
 		register(reconcilerCheck)
 		register(newLedgerFeedDoctorCheck(cfg, queryLedgerFeedStatus))
+		register(doctor.NewCitySuspensionCheck(cfg))
 		// Rollout gates section: one advisory line per registered gate (value +
 		// origin + notices). Never blocks the exit code.
 		for _, c := range rolloutGateChecks(opts.RolloutFlags, opts.RolloutResolveErr) {
@@ -325,7 +341,17 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 		// the purge and prune help and the types.retained setting, as the
 		// core reaper does before it purges.
 		registerCityStoreCheck(newOpsRecordingDoctorCheck(cityPath, cfg, opts.RolloutFlags, opts.RolloutResolveErr, storeGate.Skipped))
-		registerCityStoreCheck(newConversationLanesDoctorCheck(cityPath, cfg))
+		lanesCheck := newConversationLanesDoctorCheck(cityPath, cfg)
+		registerCityStoreCheck(lanesCheck)
+		// legacy-delivery reports the queue and pollers even when the city
+		// store is skipped, so it probes the sessions store through the gate
+		// rather than being replaced by the gate's stand-in.
+		register(newLegacyDeliveryDoctorCheck(cfg, func() (laneStoreFit, string, error) {
+			if err := storeGate.skipErr(cityPath); err != nil {
+				return laneStoreFitNone, "", err
+			}
+			return lanesCheck.sessionsFit()
+		}))
 		register(doctor.NewConfigRefsCheck(cfg, cityPath))
 		register(doctor.NewStaleLocalPackDirCheck(cfg.Packs, cfg.Imports, cfg.DefaultRigImports, cityPath, cfg.Rigs...))
 		register(doctor.NewPreStartScriptsCheck(cfg))
@@ -335,10 +361,12 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 		register(doctor.NewProviderParityCheck(cfg))
 		register(doctor.NewFormulaRequirementsCheck(cfg, cityPath))
 		register(doctor.NewNamedAlwaysMinConflictCheck(cfg))
+		register(doctor.NewScaleCheckWorkQueryCorrespondenceCheck(cfg))
 		register(doctor.NewInstructionsFileCheck(cfg, cityPath))
 		register(doctor.NewServiceSecretsPermsCheck(cfg, cityPath))
 		register(doctor.NewSkillCollisionCheck(cfg, cityPath))
 		register(doctor.NewSkillDanglingSinkCheck(doctorSkillStaticSinks(cityPath, cfg), materialize.LegacyOwnedRootsFor(cityPath), liveSessionSinks))
+		registerCityStoreCheck(doctor.NewSkillMissingSinkCheck(doctorSkillMissingSinkCandidates(cityPath, cfg)))
 		registerCityStoreCheck(doctor.NewOrderFiringCurrentCheck(cfg, cityPath,
 			doctor.WithOrderFiringCurrentLastRunFunc(
 				storeGate.OrderLastRun(cityPath, cfg, doctorOrderFiringCurrentLastRunFunc(cityPath, cfg, opts.Stderr))),
@@ -346,6 +374,10 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 				return orderInapplicableBackend(cityPath, cfg, a)
 			})))
 		register(doctor.NewOrderOutcomeHealthyCheck(cfg, cityPath))
+		register(doctor.NewOrderDispatchFloorCheck(cfg, cityPath,
+			doctor.WithOrderDispatchFloorInapplicableFunc(func(a orders.Order) (string, bool) {
+				return orderInapplicableBackend(cityPath, cfg, a)
+			})))
 		register(newCodexHooksDriftCheck(cityPath, codexHookWorkDirs(cityPath, cfg)))
 		register(doctor.NewRigPackCoverageCheck(cfg, cityPath))
 		register(newPackRuntimesDoctorCheck(cfg))
@@ -389,6 +421,13 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	// that will all fail for the same root cause.
 	if initNeedsBdTooling(cityPath) {
 		register(&doctor.BeadsRoleCheck{})
+		// The city's pinned bd against the range this gc supports: one
+		// root cause the store checks below would otherwise report as
+		// symptoms.
+		register(newBDVersionRangeDoctorCheck(cityPath))
+	}
+	if bdBatchFileCheckApplies(cityPath) {
+		register(newBdBatchFileCheck(cityPath))
 	}
 
 	// Controller check + supervisor HTTP check + session checks. Session
@@ -421,9 +460,10 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 				register(doctor.ErrorCheck("session-provider", err.Error()))
 				sessionSPErr = err
 			} else {
-				register(doctor.NewAgentSessionsCheck(cfg, cityName, st, sp))
+				registry := doctorSessionRegistry(cityPath, cfg)
+				register(doctor.NewAgentSessionsCheck(cfg, cityName, st, sp, registry))
 				register(doctor.NewZombieSessionsCheck(cfg, cityName, st, sp))
-				register(doctor.NewOrphanSessionsCheck(cfg, cityName, st, sp))
+				register(doctor.NewOrphanSessionsCheck(cfg, cityName, st, sp, registry))
 				sessionSP = sp
 			}
 		}
@@ -482,11 +522,20 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 			registerCityStoreCheck(newRouteRecoveryQuarantineCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newCrossStoreGatesCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newStorageRigsCheck(cfg, cityPath))
+			registerCityStoreCheck(newStorageSplitCheck(cfg, cityPath))
 			registerCityStoreCheck(newDanglingBlockingEdgesCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newHoldLabelRoutedToCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newPoolIdleRoutedWorkCheck(cfg, cityPath, storeFactory))
+			registerCityStoreCheck(newUnreachableRoutedWorkCheck(cfg, cityPath, func(path string, q beads.ListQuery) ([]beads.Bead, error) {
+				store, err := storeFactory(path)
+				if err != nil {
+					return nil, fmt.Errorf("opening bead store: %w", err)
+				}
+				return store.List(q)
+			}))
 			registerCityStoreCheck(newV2DemandMigrationsCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newV2SessionMigrationCheck(cfg, cityPath))
+			registerCityStoreCheck(newExecRuntimeIdentityCheck(cfg, cityPath, sessionSP, sessionSPErr))
 			if !cityStoreStopped {
 				reconcilerCheck.capabilities = func() ([]v2StoreCapability, error) {
 					store, err := storeFactory(cityPath)
@@ -503,6 +552,13 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 			registerCityStoreCheck(&sessionModelDoctorCheck{cfg: cfg, cityPath: cityPath, newStore: storeFactory})
 			registerCityStoreCheck(newStartupHealthEpisodesCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newOwnerlessRuntimesCheck(cfg, cityPath, storeFactory, sessionSP, sessionSPErr))
+			registerCityStoreCheck(newProgramCaptureDoctorCheck(cfg, func() (*sessionBeadSnapshot, error) {
+				store, err := storeFactory(cityPath)
+				if err != nil {
+					return nil, fmt.Errorf("opening the city bead store: %w", err)
+				}
+				return loadSessionBeadSnapshot(cliSessionStore(store, cfg, cityPath))
+			}, sessionSP, sessionSPErr))
 			// Differential probe: the preflight above just proved the store
 			// reachable with the controller's environment, so a read that
 			// fails under the gate sandbox isolates the sandbox (ga-pqlgh).
@@ -528,6 +584,15 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	// managed bd scope. The version check follows the same gate so file-backed
 	// and external Dolt workspaces do not get irrelevant local-binary warnings.
 	register(doctor.NewDoltNomsSizeCheckForConfig(cityPath, opts.SkipManagedDoltCheck, cfg, cfgErr))
+	// Read-only recovery readiness: the backup and JSONL-export orders
+	// maintain only bound scopes, so an unbound database in the shared data
+	// dir has no restore source — the database a recovery would silently
+	// drop (#1979).
+	register(doctor.NewDoltUnboundDatabasesCheckForConfig(cityPath, opts.SkipManagedDoltCheck, cfg, cfgErr))
+	// Preserved corrupt stores from start-time journal-corruption recovery
+	// are postmortem evidence; keep reporting them until the operator has
+	// confirmed the live database and removed the copy (#1979).
+	register(doctor.NewDoltCorruptAsideCheckForConfig(cityPath, opts.SkipManagedDoltCheck, cfg, cfgErr))
 	register(doctor.NewDoltCompactStateCheck(cityPath, opts.SkipManagedDoltCheck))
 	register(doctor.NewDoltJournalSizeCheckForConfig(cityPath, opts.SkipManagedDoltCheck, cfg, cfgErr))
 	// Managed Dolt server log growth canary. dolt.log is opened O_APPEND at
@@ -536,6 +601,10 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	register(doctor.NewDoltLogSizeCheckForConfig(cityPath, opts.SkipManagedDoltCheck, cfg, cfgErr))
 	register(doctor.NewDoltConfigCheckForConfig(cityPath, opts.SkipManagedDoltCheck, cfg, cfgErr))
 	register(doctor.NewScopedDoltVersionCheckForConfig(cityPath, opts.SkipManagedDoltCheck, cfg, cfgErr))
+	// gc migrates a bd database only while bootstrapping it; this names every
+	// other one whose schema differs from the linked beads library's, with
+	// the command an operator runs (see bd_schema_gap.go).
+	register(newBdSchemaDoctorCheck(cfg, activeRigs, opts.SkipRigDoltChecks))
 	register(&doctor.EventsLogCheck{})
 	register(doctor.NewEventLogSizeCheck())
 	// bd auto-backup growth canary. bd's auto-backup pipeline (upstream of
@@ -739,6 +808,12 @@ func doDoctor(opts doctorOpts, stdout, stderr io.Writer) int {
 		reportUnknownDoctorChecks(unmatched, registered, opts.JSON, stdout, stderr)
 		return 1
 	}
+	if opts.Fix {
+		if gaps := doctorFixPrerequisiteGaps(selected, registered); len(gaps) > 0 {
+			reportDoctorFixPrerequisiteGaps(gaps, opts.JSON, stdout, stderr)
+			return 1
+		}
+	}
 	for _, check := range selected {
 		d.Register(check)
 	}
@@ -785,6 +860,68 @@ const doctorUnknownCheckErrorCode = "unknown_check"
 type doctorUnknownCheckFailure struct {
 	jsonSchemaErrorPayload
 	RegisteredChecks []string `json:"registered_checks,omitempty"`
+}
+
+// doctorFixPrerequisites maps a check to the checks whose fix has to run before
+// its own. Doctor runs fixes in registration order, so a full `gc doctor --fix`
+// honors this by construction; `--check X --fix` runs only what it names and
+// would skip the handoff. packv2-import-state owns the wave-1 public-pack
+// sources that builtin-pack-imports deliberately leaves alone, and it reads
+// the imports builtin-pack-imports adds first
+// (TestDoDoctorFixConvergesWave1CityRootImportsThroughImportState).
+var doctorFixPrerequisites = map[string][]string{
+	"packv2-import-state": {"builtin-pack-imports"},
+}
+
+// doctorFixPrerequisiteGaps returns one "X's fix needs Y first" entry for each
+// selected check whose registered fix-time prerequisite is not also selected.
+// A prerequisite that is not registered in this workspace is no gap: there is
+// nothing to run first. Refusing beats pulling the prerequisite in silently,
+// because a --check run reports exactly the checks the caller named.
+func doctorFixPrerequisiteGaps(selected, registered []doctor.Check) []string {
+	named := make(map[string]struct{}, len(selected))
+	for _, c := range selected {
+		named[c.Name()] = struct{}{}
+	}
+	exists := make(map[string]struct{}, len(registered))
+	for _, name := range doctor.CheckNames(registered) {
+		exists[name] = struct{}{}
+	}
+	var gaps []string
+	for _, c := range selected {
+		for _, pre := range doctorFixPrerequisites[c.Name()] {
+			_, isNamed := named[pre]
+			if _, isRegistered := exists[pre]; isRegistered && !isNamed {
+				gaps = append(gaps, fmt.Sprintf("%s's fix needs %s to run first (add --check %s)", c.Name(), pre, pre))
+			}
+		}
+	}
+	return gaps
+}
+
+// doctorFixPrerequisiteErrorCode is the error code a --check --fix run reports
+// under --json when a selected check's fix-time prerequisite was not named.
+const doctorFixPrerequisiteErrorCode = "doctor_fix_prerequisite_missing"
+
+// reportDoctorFixPrerequisiteGaps refuses a --check --fix run before anything
+// runs, so no fix is applied out of order. The caller exits 1.
+func reportDoctorFixPrerequisiteGaps(gaps []string, jsonOut bool, stdout, stderr io.Writer) {
+	message := "--check --fix: " + strings.Join(gaps, "; ") + "; or drop --check to run every check in order"
+	if jsonOut {
+		if err := writeCLIJSONLine(stdout, jsonSchemaErrorPayload{
+			SchemaVersion: "1",
+			OK:            false,
+			Error: jsonSchemaErrorDetail{
+				Code:     doctorFixPrerequisiteErrorCode,
+				Message:  message,
+				ExitCode: 1,
+			},
+		}); err != nil {
+			fmt.Fprintf(stderr, "gc doctor: %v\n", err) //nolint:errcheck // best-effort stderr
+		}
+		return
+	}
+	fmt.Fprintf(stderr, "gc doctor: %s\n", message) //nolint:errcheck // best-effort stderr
 }
 
 // doctorBlockingFailedErrorCode is the error code a --json run reports when
@@ -1178,7 +1315,11 @@ func openStoreForCity(cityPath string) func(string) (beads.Store, error) {
 // the next check either, and re-attempting it once per check is how one
 // unreachable scope turned into a doctor run that spent its whole budget
 // failing the same way.
-func perRunStoreFactory(open func(string) (beads.Store, error)) func(string) (beads.Store, error) {
+//
+// observe, when given, is told each scope directory the factory opens, once,
+// when the open succeeds: a caller that owns the run's handles (the guided
+// split's demand repairs) closes exactly those.
+func perRunStoreFactory(open func(string) (beads.Store, error), observe ...func(dir string)) func(string) (beads.Store, error) {
 	type opened struct {
 		store beads.Store
 		err   error
@@ -1194,6 +1335,11 @@ func perRunStoreFactory(open func(string) (beads.Store, error)) func(string) (be
 		}
 		store, err := open(dirPath)
 		cache[key] = opened{store: store, err: err}
+		if err == nil {
+			for _, o := range observe {
+				o(dirPath)
+			}
+		}
 		return store, err
 	}
 }
