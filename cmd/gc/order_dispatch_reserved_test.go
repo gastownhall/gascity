@@ -200,6 +200,45 @@ func TestOrderDispatchReservedOverflowRotatesAcrossTicks(t *testing.T) {
 	}
 }
 
+func TestOrderDispatchReservedDueConditionOrderTakesNoReservedSlot(t *testing.T) {
+	condition := reservedExecOrder(t, "reserved-condition", false)
+	condition.Trigger = "condition"
+	condition.Check = "true"
+	ordersToDispatch := []orders.Order{
+		condition,
+		reservedExecOrder(t, "reserved-a", false),
+		reservedExecOrder(t, "reserved-b", false),
+		reservedExecOrder(t, "reserved-c", false),
+	}
+	recorder := &reservedDispatchExecRecorder{}
+	m := buildOrderDispatcherFromListExec(ordersToDispatch, beads.NewMemStore(), nil, recorder.run, nil).(*memoryOrderDispatcher)
+	m.maxDispatchesPerTick = 1
+
+	m.dispatch(context.Background(), t.TempDir(), time.Date(2031, 1, 2, 3, 4, 5, 0, time.UTC))
+	drainOrderDispatch(t, m)
+
+	if got := countCallsWithPrefix(recorder.counts(), "reserved-"); got != 4 {
+		t.Errorf("reserved dispatches = %d, want 4: a due condition order is outside both budgets", got)
+	}
+}
+
+func TestOrderDispatchReservedLaneAddsNoCapWithoutBudget(t *testing.T) {
+	var ordersToDispatch []orders.Order
+	for _, name := range []string{"reserved-a", "reserved-b", "reserved-c", "reserved-d", "reserved-e"} {
+		ordersToDispatch = append(ordersToDispatch, reservedExecOrder(t, name, false))
+	}
+	recorder := &reservedDispatchExecRecorder{}
+	m := buildOrderDispatcherFromListExec(ordersToDispatch, beads.NewMemStore(), nil, recorder.run, nil).(*memoryOrderDispatcher)
+	m.maxDispatchesPerTick = 0
+
+	m.dispatch(context.Background(), t.TempDir(), time.Date(2031, 1, 2, 3, 4, 5, 0, time.UTC))
+	drainOrderDispatch(t, m)
+
+	if got := countCallsWithPrefix(recorder.counts(), "reserved-"); got != 5 {
+		t.Errorf("reserved dispatches = %d, want all 5 when the dispatcher has no budget", got)
+	}
+}
+
 func TestOrderDispatchReservedOrdersRemainSubjectToSuspension(t *testing.T) {
 	tests := []struct {
 		name  string
