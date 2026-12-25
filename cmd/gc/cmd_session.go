@@ -2278,7 +2278,8 @@ func doSessionSuspend(target string, stdout, stderr io.Writer, asJSON bool, deps
 		sp := deps.provider
 		if sp == nil {
 			var err error
-			if sp, err = newSessionProvider(); err != nil {
+			sp, err = newSessionProvider()
+			if err != nil {
 				return err
 			}
 		}
@@ -2454,7 +2455,8 @@ func doSessionClose(target string, stdout, stderr io.Writer, asJSON bool, deps s
 
 	sp := deps.provider
 	if sp == nil {
-		if sp, err = newSessionProvider(); err != nil {
+		sp, err = newSessionProvider()
+		if err != nil {
 			fmt.Fprintf(stderr, "gc session close: %v\n", err) //nolint:errcheck // best-effort stderr
 			return 1
 		}
