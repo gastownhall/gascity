@@ -139,7 +139,15 @@ echo "observable go test: log=$log" >&2
 if [ -n "$log_retention_note" ]; then
   echo "$log_retention_note" >&2
 fi
-echo "observable go test: command=go test -json $*" >&2
+# A cmd/gc shard's -run regex makes this one line about 80 KB, and
+# `gh run view --log` silently stops at a line that long, hiding every result
+# after it. Only the echo is shortened; go test gets the full arguments.
+command_text="$*"
+command_text_max=4096
+if [ "${#command_text}" -gt "$command_text_max" ]; then
+  command_text="${command_text:0:$command_text_max}... [truncated, ${#command_text} characters]"
+fi
+echo "observable go test: command=go test -json $command_text" >&2
 
 print_failure_details() {
   if ! command -v jq >/dev/null 2>&1; then

@@ -1216,3 +1216,53 @@ func TestMacCmdGCJobStepsRetainNamedResultsWithoutTiming(t *testing.T) {
 		})
 	}
 }
+
+// TestGoTestShardRetainedResultsKeepLogLinesShort runs a cmd/gc-sized -run
+// regex through the retained-results path. `gh run view --log` silently stops
+// at a line that long, so the echoed command must be cut while go test still
+// receives every selected name (ga-5x4klfre).
+func TestGoTestShardRetainedResultsKeepLogLinesShort(t *testing.T) {
+	t.Parallel()
+
+	const (
+		minRegexBytes = 64 * 1024
+		maxLineBytes  = 8192
+	)
+	var want []string
+	for i := range 1500 {
+		want = append(want, fmt.Sprintf("TestSyntheticCommandBehaviorWithADescriptiveName%05d", i))
+	}
+	fixture := newGoTestShardFixtureWithExit(t, 0)
+	manifest := writeGoTestManifest(t, fixture.tmpDir, want...)
+	status, raw := runShardCommand(t, fixture.commandForShard("1", "1",
+		"GO_TEST_MANIFEST="+manifest, "GO_TEST_RETAIN_RESULTS=1"))
+	output := string(raw)
+	if status != 0 {
+		t.Fatalf("shard exit = %d, want 0\n%.4000s", status, output)
+	}
+
+	regexes := productRunRegexes(t, readFixtureFile(t, fixture.productArgsFile))
+	if len(regexes) != 1 {
+		t.Fatalf("shard ran %d go test invocations, want 1", len(regexes))
+	}
+	if len(regexes[0]) <= minRegexBytes {
+		t.Fatalf("fixture regex is only %d bytes; it must exceed %d", len(regexes[0]), minRegexBytes)
+	}
+	if got := runRegexNames(t, regexes[0]); !slices.Equal(got, want) {
+		t.Fatalf("go test received %d names, want all %d in order", len(got), len(want))
+	}
+
+	for i, line := range strings.Split(output, "\n") {
+		if len(line) > maxLineBytes {
+			t.Errorf("output line %d is %d bytes, want at most %d: %.200s", i+1, len(line), maxLineBytes, line)
+		}
+	}
+	for _, text := range []string{
+		"[truncated, ",
+		"observable go test: result: PASS github.com/gastownhall/gascity/example TestGamma",
+	} {
+		if !strings.Contains(output, text) {
+			t.Errorf("output does not contain %q:\n%.4000s", text, output)
+		}
+	}
+}

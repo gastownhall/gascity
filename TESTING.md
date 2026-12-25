@@ -2497,7 +2497,9 @@ line. The SHA is `git rev-parse HEAD` of the checkout the tests run in, never
 the ref that started it; `unknown` means no checkout or no value. After the run
 it prints one `observable go test: result: PASS|FAIL|SKIP <package> [<test>]`
 line per terminal test, subtest and package event, short passes included, with
-a `SKIP` never rendered as a `PASS`. The Mac lanes (`mac-unit`,
+a `SKIP` never rendered as a `PASS`. The echoed `command=` line is cut at 4,096
+characters, because `gh run view --log` stops at a very long line; `go test`
+still receives the full arguments. The Mac lanes (`mac-unit`,
 `mac-cmd-gc-process`) hand the run, attempt and job to the wrapper through
 `EXTRA_TEST_ENV`, since `make`'s `env -i` allowlist drops the runner's
 variables; `TestMacTestStepsCarryRunIdentityIntoTheWrapper` pins that.
