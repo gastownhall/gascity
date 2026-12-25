@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -580,7 +581,7 @@ func TestSweepPointerNamingClosedBeadIsStillAttributed(t *testing.T) {
 }
 
 // T9: the resolver runs lazily, once per non-empty batch, with a bounded read
-// count; a warm memo reads nothing.
+// count; a warm memo reads the acting bead and no run root.
 func TestSweepFormulaResolutionReadCounts(t *testing.T) {
 	t.Run("no pointer reads nothing", func(t *testing.T) {
 		resolver := newCountingResolver(beads.NewMemStore())
@@ -620,7 +621,7 @@ func TestSweepFormulaResolutionReadCounts(t *testing.T) {
 			t.Fatalf("cold reads = %d, want 1 or 2 for a two-batch of one run", got)
 		}
 	})
-	t.Run("warm memo reads nothing across factories", func(t *testing.T) {
+	t.Run("warm memo reads no run root across factories", func(t *testing.T) {
 		backend := beads.NewMemStore()
 		resolver := newCountingResolver(backend)
 		memo := NewFormulaNameMemo()
@@ -648,8 +649,8 @@ func TestSweepFormulaResolutionReadCounts(t *testing.T) {
 		rig.factory = next
 		rig.addUsage("msg-2")
 		rig.sweep()
-		if got := resolver.count(); got != 0 {
-			t.Fatalf("warm reads = %d, want 0", got)
+		if want := []string{step.ID}; !slices.Equal(resolver.reads, want) {
+			t.Fatalf("warm reads = %q, want the acting bead alone %q", resolver.reads, want)
 		}
 		wantNames(t, rig.formulaNames(), attrFormulaA, attrFormulaA)
 	})
@@ -702,8 +703,8 @@ func TestSweepFormulaResolutionReadCounts(t *testing.T) {
 		}
 		rig.addUsage("msg-2")
 		rig.message()
-		if got := resolver.count(); got != cold {
-			t.Fatalf("warm prompt-op reads: %d -> %d, want no new reads", cold, got)
+		if got := resolver.count(); got != cold+1 {
+			t.Fatalf("warm prompt-op reads: %d -> %d, want one more, the acting bead", cold, got)
 		}
 		wantNames(t, rig.formulaNames(), attrFormulaA, attrFormulaA)
 	})

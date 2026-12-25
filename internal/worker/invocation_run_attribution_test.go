@@ -268,6 +268,59 @@ func TestSweepPointerMoveAttributesEachRunUnderOneSession(t *testing.T) {
 	)
 }
 
+// A work bead keeps its id when a sling burns its molecule and attaches another,
+// so usage recorded afterwards belongs to the new run even though the pointer
+// and a long-lived memo are unchanged.
+func TestReslungBeadIsAttributedToItsNewRun(t *testing.T) {
+	seams := map[string]func(*formulaRig){
+		"sweep":     func(r *formulaRig) { r.sweep() },
+		"prompt op": func(r *formulaRig) { r.message() },
+	}
+	attach := func(t *testing.T, store beads.Store, beadID, moleculeID string) {
+		t.Helper()
+		if err := store.SetMetadata(beadID, beadmeta.MoleculeIDMetadataKey, moleculeID); err != nil {
+			t.Fatalf("SetMetadata: %v", err)
+		}
+	}
+	for name, record := range seams {
+		t.Run(name+"/molecule replaced", func(t *testing.T) {
+			rig := newFormulaRig(t, FactoryConfig{FormulaMemo: NewFormulaNameMemo()})
+			molA := createBead(t, rig.store, map[string]string{beadmeta.FormulaNameMetadataKey: attrFormulaA})
+			molB := createBead(t, rig.store, map[string]string{beadmeta.FormulaNameMetadataKey: attrFormulaB})
+			work := createBead(t, rig.store, map[string]string{beadmeta.MoleculeIDMetadataKey: molA.ID})
+			rig.point(work.ID)
+			rig.addUsage("msg-1")
+			record(rig)
+
+			attach(t, rig.store, work.ID, molB.ID)
+			rig.addUsage("msg-2")
+			record(rig)
+
+			rig.wantAttributions(
+				runAttributionFields{runRootID: molA.ID, formula: attrFormulaA},
+				runAttributionFields{runRootID: molB.ID, formula: attrFormulaB},
+			)
+		})
+		t.Run(name+"/molecule attached later", func(t *testing.T) {
+			rig := newFormulaRig(t, FactoryConfig{FormulaMemo: NewFormulaNameMemo()})
+			mol := createBead(t, rig.store, map[string]string{beadmeta.FormulaNameMetadataKey: attrFormulaA})
+			work := createBead(t, rig.store, nil)
+			rig.point(work.ID)
+			rig.addUsage("msg-1")
+			record(rig)
+
+			attach(t, rig.store, work.ID, mol.ID)
+			rig.addUsage("msg-2")
+			record(rig)
+
+			rig.wantAttributions(
+				runAttributionFields{runRootID: work.ID},
+				runAttributionFields{runRootID: mol.ID, formula: attrFormulaA},
+			)
+		})
+	}
+}
+
 // A pool slot has no processing pointer: the trigger bead the controller bound
 // it to attributes it.
 func TestSweepPoolSessionAttributesThroughTheTriggerBead(t *testing.T) {
