@@ -134,7 +134,8 @@ type agentBuildParams struct {
 	// which never latches.
 	gitLatch *gitProbeLatch
 
-	// gitProbeDeadline bounds one default-branch probe. Zero means
+	// gitProbeDeadline bounds one git probe of the build: a default-branch
+	// probe or a pool worktree verification. Zero means
 	// defaultGitProbeTimeout; tests set it small.
 	gitProbeDeadline time.Duration
 
@@ -418,7 +419,8 @@ func resolveTmuxAliasForAgentIn(cityPath, cityName string, rigs []config.Rig, ag
 	return resolved, nil
 }
 
-// defaultGitProbeTimeout bounds one default-branch probe on the build path.
+// defaultGitProbeTimeout bounds one git probe on the build path: a
+// default-branch probe or a pool worktree verification.
 const defaultGitProbeTimeout = 10 * time.Second
 
 // gitProbeLatch records that a default-branch probe did not complete within
@@ -452,7 +454,7 @@ func (l *gitProbeLatch) trip(err error) bool {
 	return first
 }
 
-// gitProbeTimeout returns the deadline for one default-branch probe.
+// gitProbeTimeout returns the deadline for one git probe of the build.
 func (p *agentBuildParams) gitProbeTimeout() time.Duration {
 	if p == nil || p.gitProbeDeadline <= 0 {
 		return defaultGitProbeTimeout

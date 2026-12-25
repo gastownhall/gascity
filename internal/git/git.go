@@ -200,7 +200,12 @@ func (g *Git) WorktreeRemove(path string, force bool) error {
 
 // WorktreeList returns all worktrees in porcelain format.
 func (g *Git) WorktreeList() ([]Worktree, error) {
-	out, err := g.run("worktree", "list", "--porcelain")
+	return g.WorktreeListCtx(context.Background())
+}
+
+// WorktreeListCtx is WorktreeList bounded by ctx.
+func (g *Git) WorktreeListCtx(ctx context.Context) ([]Worktree, error) {
+	out, err := g.runCtx(ctx, "worktree", "list", "--porcelain")
 	if err != nil {
 		return nil, fmt.Errorf("listing worktrees: %w", err)
 	}

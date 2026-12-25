@@ -71,6 +71,11 @@ func (g *Git) BaseRefMissing(ref string) bool {
 // verbatim against the local repository — no remote fallback — so an
 // explicit local base like "main" keeps its local meaning.
 func (g *Git) RevParseVerifyCommit(ref string) (string, error) {
+	return g.RevParseVerifyCommitCtx(context.Background(), ref)
+}
+
+// RevParseVerifyCommitCtx is RevParseVerifyCommit bounded by ctx.
+func (g *Git) RevParseVerifyCommitCtx(ctx context.Context, ref string) (string, error) {
 	if err := validateRefArg("ref", ref); err != nil {
 		return "", err
 	}
@@ -82,7 +87,7 @@ func (g *Git) RevParseVerifyCommit(ref string) (string, error) {
 	if appendedPeel {
 		spec = ref + "^{commit}"
 	}
-	out, err := g.run("rev-parse", "--verify", "--quiet", spec)
+	out, err := g.runCtx(ctx, "rev-parse", "--verify", "--quiet", spec)
 	if err != nil {
 		return "", fmt.Errorf("resolving ref %q: %w", ref, err)
 	}
@@ -98,7 +103,7 @@ func (g *Git) RevParseVerifyCommit(ref string) (string, error) {
 	// Only a caller-supplied peel can resolve to a ^{tree}/^{blob}, so
 	// re-verify the object type only in that case.
 	if !appendedPeel {
-		typ, err := g.run("cat-file", "-t", sha)
+		typ, err := g.runCtx(ctx, "cat-file", "-t", sha)
 		if err != nil {
 			return "", fmt.Errorf("resolving ref %q: %w", ref, err)
 		}
@@ -195,7 +200,12 @@ func (g *Git) BranchDeleteIfMerged(branch string) error {
 // All worktrees of one repository share the same common dir, which makes it
 // the repository-identity anchor for worktree verification.
 func (g *Git) CommonDir() (string, error) {
-	out, err := g.run("rev-parse", "--git-common-dir")
+	return g.CommonDirCtx(context.Background())
+}
+
+// CommonDirCtx is CommonDir bounded by ctx.
+func (g *Git) CommonDirCtx(ctx context.Context) (string, error) {
+	out, err := g.runCtx(ctx, "rev-parse", "--git-common-dir")
 	if err != nil {
 		return "", fmt.Errorf("resolving git common dir: %w", err)
 	}
@@ -210,7 +220,12 @@ func (g *Git) CommonDir() (string, error) {
 // Unlike CommonDir, this identifies one registered worktree and is therefore
 // suitable for per-worktree owner metadata.
 func (g *Git) GitDir() (string, error) {
-	out, err := g.run("rev-parse", "--git-dir")
+	return g.GitDirCtx(context.Background())
+}
+
+// GitDirCtx is GitDir bounded by ctx.
+func (g *Git) GitDirCtx(ctx context.Context) (string, error) {
+	out, err := g.runCtx(ctx, "rev-parse", "--git-dir")
 	if err != nil {
 		return "", fmt.Errorf("resolving git dir: %w", err)
 	}
@@ -224,7 +239,12 @@ func (g *Git) GitDir() (string, error) {
 // TopLevel returns the absolute path of the working-tree root containing
 // the scoped directory.
 func (g *Git) TopLevel() (string, error) {
-	out, err := g.run("rev-parse", "--show-toplevel")
+	return g.TopLevelCtx(context.Background())
+}
+
+// TopLevelCtx is TopLevel bounded by ctx.
+func (g *Git) TopLevelCtx(ctx context.Context) (string, error) {
+	out, err := g.runCtx(ctx, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return "", fmt.Errorf("resolving worktree top level: %w", err)
 	}
@@ -234,7 +254,12 @@ func (g *Git) TopLevel() (string, error) {
 // HeadSymbolicRef returns the full symbolic ref HEAD points at
 // (e.g. "refs/heads/main"). It fails when HEAD is detached.
 func (g *Git) HeadSymbolicRef() (string, error) {
-	out, err := g.run("symbolic-ref", "--quiet", "HEAD")
+	return g.HeadSymbolicRefCtx(context.Background())
+}
+
+// HeadSymbolicRefCtx is HeadSymbolicRef bounded by ctx.
+func (g *Git) HeadSymbolicRefCtx(ctx context.Context) (string, error) {
+	out, err := g.runCtx(ctx, "symbolic-ref", "--quiet", "HEAD")
 	if err != nil {
 		return "", fmt.Errorf("HEAD is not a symbolic ref (detached?): %w", err)
 	}

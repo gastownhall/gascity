@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -5267,7 +5268,11 @@ func verifyPoolTriggerWorktree(bp *agentBuildParams, spec worktree.Spec) (string
 	if bp != nil && bp.realizeProbe != nil {
 		bp.realizeProbe.worktreeVerifies.Add(1)
 	}
-	report, err := worktree.Verify(spec)
+	// One deadline covers the whole verification: this runs on the controller
+	// tick, which a git that never answers would otherwise hold.
+	ctx, cancel := context.WithTimeout(context.Background(), bp.gitProbeTimeout())
+	defer cancel()
+	report, err := worktree.VerifyContext(ctx, spec)
 	if err != nil {
 		return "", fmt.Errorf("%w: verification failed: %w", errPoolTriggerWorktreeEvidence, err)
 	}

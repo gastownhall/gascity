@@ -196,6 +196,11 @@ type CleanupReport struct {
 }
 
 func (s Spec) validate() error {
+	return s.validateContext(context.Background())
+}
+
+// validateContext is validate with ctx bounding the git it runs.
+func (s Spec) validateContext(ctx context.Context) error {
 	if s.RepoDir == "" {
 		return errors.New("worktree spec: repo dir must not be empty")
 	}
@@ -236,7 +241,7 @@ func (s Spec) validate() error {
 		if err := validateManagedPath(s); err != nil {
 			return err
 		}
-		if err := rejectRegisteredWorktreeAncestor(s); err != nil {
+		if err := rejectRegisteredWorktreeAncestor(ctx, s); err != nil {
 			return err
 		}
 	}
@@ -248,38 +253,51 @@ func (s Spec) managed() bool {
 		s.Owner != "" || s.Generation != "" || s.Lifecycle != "" || s.BaseSHA != ""
 }
 
-// VerifyContext is Verify with a context. It does not yet bound anything.
-func VerifyContext(_ context.Context, spec Spec) (Report, error) {
-	return Verify(spec)
-}
-
 // Verify checks that the spec's path is the root of a worktree of the
 // spec's repository with the spec's branch checked out on an attached HEAD.
 // It never mutates anything. A missing path returns ErrWorktreeMissing;
 // any other failure describes the postcondition that does not hold.
 func Verify(spec Spec) (Report, error) {
-	if err := spec.validate(); err != nil {
+	return VerifyContext(context.Background(), spec)
+}
+
+// VerifyContext is Verify with ctx bounding every git subprocess it runs. When
+// ctx is done and the verification has not succeeded, the error wraps
+// ctx.Err() and carries no verdict: a probe that did not answer proves nothing
+// about the worktree, so the failure it produced is discarded.
+func VerifyContext(ctx context.Context, spec Spec) (Report, error) {
+	rep, err := verify(ctx, spec)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Report{}, fmt.Errorf("verifying worktree %q: git probe did not complete: %w", spec.Path, ctxErr)
+		}
+	}
+	return rep, err
+}
+
+func verify(ctx context.Context, spec Spec) (Report, error) {
+	if err := spec.validateContext(ctx); err != nil {
 		return Report{}, err
 	}
-	rep, err := verifyGitState(spec)
+	rep, err := verifyGitState(ctx, spec)
 	if err != nil {
 		return rep, err
 	}
 	if !spec.managed() {
 		return rep, nil
 	}
-	provenance, err := readProvenance(spec.Path)
+	provenance, err := readProvenanceContext(ctx, spec.Path)
 	if err != nil {
 		return rep, fmt.Errorf("verifying worktree %q provenance: %w", spec.Path, err)
 	}
-	if err := verifyProvenance(spec, provenance); err != nil {
+	if err := verifyProvenance(ctx, spec, provenance); err != nil {
 		return rep, fmt.Errorf("verifying worktree %q provenance: %w", spec.Path, err)
 	}
 	rep.Provenance = &provenance
 	return rep, nil
 }
 
-func verifyGitState(spec Spec) (Report, error) {
+func verifyGitState(ctx context.Context, spec Spec) (Report, error) {
 	rep := Report{Path: spec.Path, Branch: spec.Branch}
 
 	if _, err := os.Stat(spec.Path); err != nil {
@@ -290,21 +308,21 @@ func verifyGitState(spec Spec) (Report, error) {
 	}
 
 	repoGit := git.New(spec.RepoDir)
-	if !repoGit.IsRepo() {
+	if !repoGit.IsRepoCtx(ctx) {
 		return rep, fmt.Errorf("verifying worktree %q: repo dir %q is not a git repository", spec.Path, spec.RepoDir)
 	}
 	wtGit := git.New(spec.Path)
-	if !wtGit.IsRepo() {
+	if !wtGit.IsRepoCtx(ctx) {
 		return rep, fmt.Errorf("verifying worktree %q: path exists but is not inside a git repository", spec.Path)
 	}
 
 	// Repository identity: every worktree of one repository shares its
 	// common git dir.
-	repoCommon, err := canonicalCommonDir(repoGit)
+	repoCommon, err := canonicalCommonDir(ctx, repoGit)
 	if err != nil {
 		return rep, fmt.Errorf("verifying worktree %q: repo %q: %w", spec.Path, spec.RepoDir, err)
 	}
-	wtCommon, err := canonicalCommonDir(wtGit)
+	wtCommon, err := canonicalCommonDir(ctx, wtGit)
 	if err != nil {
 		return rep, fmt.Errorf("verifying worktree %q: %w", spec.Path, err)
 	}
@@ -313,7 +331,7 @@ func verifyGitState(spec Spec) (Report, error) {
 	}
 
 	// The path must be the worktree root itself, not a directory inside one.
-	top, err := wtGit.TopLevel()
+	top, err := wtGit.TopLevelCtx(ctx)
 	if err != nil {
 		return rep, fmt.Errorf("verifying worktree %q: %w", spec.Path, err)
 	}
@@ -322,14 +340,14 @@ func verifyGitState(spec Spec) (Report, error) {
 	}
 
 	// Branch postcondition: attached HEAD on exactly the requested branch.
-	ref, err := wtGit.HeadSymbolicRef()
+	ref, err := wtGit.HeadSymbolicRefCtx(ctx)
 	if err != nil {
 		return rep, fmt.Errorf("verifying worktree %q: HEAD is detached: %w", spec.Path, err)
 	}
 	if want := "refs/heads/" + spec.Branch; ref != want {
 		return rep, fmt.Errorf("verifying worktree %q: checked-out ref is %q, want %q", spec.Path, ref, want)
 	}
-	head, err := wtGit.RevParseVerifyCommit("HEAD")
+	head, err := wtGit.RevParseVerifyCommitCtx(ctx, "HEAD")
 	if err != nil {
 		return rep, fmt.Errorf("verifying worktree %q: %w", spec.Path, err)
 	}
@@ -622,7 +640,7 @@ func createWorktree(repoGit *git.Git, spec Spec, branchExists bool) error {
 }
 
 func verifyCreatedWorktree(spec Spec, branchExists bool, resolvedBase string) (Report, error) {
-	created, err := verifyGitState(Spec{RepoDir: spec.RepoDir, Path: spec.Path, Branch: spec.Branch})
+	created, err := verifyGitState(context.Background(), Spec{RepoDir: spec.RepoDir, Path: spec.Path, Branch: spec.Branch})
 	if err != nil {
 		return Report{}, fmt.Errorf("worktree %q failed post-create verification: %w", spec.Path, err)
 	}
@@ -815,8 +833,8 @@ func rollbackResult(cause, rollbackErr error) error {
 
 // canonicalCommonDir returns the repository common dir with symlinks
 // resolved, so identity comparison is not defeated by symlinked paths.
-func canonicalCommonDir(g *git.Git) (string, error) {
-	common, err := g.CommonDir()
+func canonicalCommonDir(ctx context.Context, g *git.Git) (string, error) {
+	common, err := g.CommonDirCtx(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -847,8 +865,8 @@ func validateManagedPath(spec Spec) error {
 	return nil
 }
 
-func rejectRegisteredWorktreeAncestor(spec Spec) error {
-	worktrees, err := git.New(spec.RepoDir).WorktreeList()
+func rejectRegisteredWorktreeAncestor(ctx context.Context, spec Spec) error {
+	worktrees, err := git.New(spec.RepoDir).WorktreeListCtx(ctx)
 	if err != nil {
 		return fmt.Errorf("worktree spec: listing registered worktrees: %w", err)
 	}
@@ -898,7 +916,11 @@ func canonicalPathAllowMissing(path string) (string, error) {
 }
 
 func plannedProvenance(spec Spec, resolvedBase string) (Provenance, error) {
-	repoIdentity, err := canonicalCommonDir(git.New(spec.RepoDir))
+	return plannedProvenanceContext(context.Background(), spec, resolvedBase)
+}
+
+func plannedProvenanceContext(ctx context.Context, spec Spec, resolvedBase string) (Provenance, error) {
+	repoIdentity, err := canonicalCommonDir(ctx, git.New(spec.RepoDir))
 	if err != nil {
 		return Provenance{}, fmt.Errorf("resolving repository identity: %w", err)
 	}
@@ -925,8 +947,8 @@ func plannedProvenance(spec Spec, resolvedBase string) (Provenance, error) {
 	}, nil
 }
 
-func verifyProvenance(spec Spec, got Provenance) error {
-	want, err := plannedProvenance(spec, got.BaseSHA)
+func verifyProvenance(ctx context.Context, spec Spec, got Provenance) error {
+	want, err := plannedProvenanceContext(ctx, spec, got.BaseSHA)
 	if err != nil {
 		return err
 	}
@@ -978,7 +1000,11 @@ func provenanceFilePath(worktreePath string) (string, error) {
 }
 
 func readProvenance(worktreePath string) (Provenance, error) {
-	gitDir, err := git.New(worktreePath).GitDir()
+	return readProvenanceContext(context.Background(), worktreePath)
+}
+
+func readProvenanceContext(ctx context.Context, worktreePath string) (Provenance, error) {
+	gitDir, err := git.New(worktreePath).GitDirCtx(ctx)
 	if err != nil {
 		return Provenance{}, err
 	}
