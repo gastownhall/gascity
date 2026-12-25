@@ -2489,6 +2489,25 @@ through it. The wrapper always prints `observable go test: log=<path>` on
 stderr before running tests (housekeeping messages may come before it), so the
 path of the log it wrote is always recorded.
 
+The run's own output keeps every terminal result, so a CI job log is evidence
+without the raw file. Before the tests start the wrapper prints one
+`observable go test: identity: checkout_sha=<sha> run_id=<id> run_attempt=<n> job=<job> shard=<name>`
+line. The SHA is `git rev-parse HEAD` of the checkout the tests run in, never
+`OBSERVABLE_COMMIT_SHA`, because a dispatched run checks out an input head, not
+the ref that started it; `unknown` means no checkout or no value. After the run
+it prints one `observable go test: result: PASS|FAIL|SKIP <package> [<test>]`
+line per terminal test, subtest and package event, short passes included, with
+a `SKIP` never rendered as a `PASS`. The echoed `command=` line is cut at 4,096
+characters, because `gh run view --log` stops at a very long line; `go test`
+still receives the full arguments. The Mac lanes (`mac-unit`,
+`mac-cmd-gc-process`) hand the run, attempt and job to the wrapper through
+`EXTRA_TEST_ENV`, since `make`'s `env -i` allowlist drops the runner's
+variables; `TestMacTestStepsCarryRunIdentityIntoTheWrapper` pins that.
+`scripts/test-go-test-shard` runs plain `go test` unless it has a timing file
+or `GO_TEST_RETAIN_RESULTS=1`, which the Mac shard step sets to get these
+lines; `TestMacCmdGCJobStepsRetainNamedResultsWithoutTiming` runs the job's
+`make` recipes to pin that.
+
 Who owns the log decides who may delete it:
 
 | Run | Log path | Owner | Lifetime |

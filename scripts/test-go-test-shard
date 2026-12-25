@@ -140,7 +140,7 @@ run_go_test() {
 run_observable_go_test() {
   local timing_name="${GO_TEST_TIMING_NAME:-${test_pkg#./}-shard-${shard_index}-of-${shard_total}}"
   local observable_env=(
-    OBSERVABLE_TIMING_FILE="${GO_TEST_TIMING_FILE}"
+    OBSERVABLE_TIMING_FILE="${GO_TEST_TIMING_FILE:-}"
     OBSERVABLE_SHARD_ID="${timing_name}"
     OBSERVABLE_VARIANT="${GO_TEST_TIMING_VARIANT:-default}"
     OBSERVABLE_COMMIT_SHA="${GITHUB_SHA:-}"
@@ -309,6 +309,9 @@ fi
 
 shard_label="${test_pkg#./} shard ${shard_index} of ${shard_total}"
 timing_file="${GO_TEST_TIMING_FILE:-}"
+# GO_TEST_RETAIN_RESULTS=1 runs go test through go-test-observable even with no
+# timing file, so the job log keeps the run's identity and every terminal result.
+retain_results="${GO_TEST_RETAIN_RESULTS:-0}"
 chunk_timing_files=()
 chunk_cover_profiles=()
 
@@ -357,7 +360,7 @@ for chunk_i in "${!regex_chunks[@]}"; do
     chunk_args+=(-coverprofile "$chunk_cover_profile")
   fi
   chunk_status=0
-  if [[ -n "$timing_file" ]]; then
+  if [[ -n "$timing_file" || "$retain_results" == "1" ]]; then
     gc_harness_run_supervised "$chunk_label" "$watchdog_deadline" "$watchdog_quit_grace" -- \
       run_observable_go_test "${chunk_args[@]}" "$test_pkg" -run "${regex_chunks[$chunk_i]}" || chunk_status=$?
   else
