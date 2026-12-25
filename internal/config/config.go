@@ -2673,9 +2673,12 @@ type OrdersConfig struct {
 	// gates still run for them (unless the order sets no_work_gate), but
 	// those gates are keyed per order and only hold back a redispatch of an
 	// order whose previous run is still moving, so they do not bound the pass
-	// as a whole: a pass launches at most this budget plus one dispatch per
-	// condition order whose check passed on that pass. That second term grows
-	// with how many condition orders a city defines, not with this setting,
+	// as a whole: a pass launches at most this budget, plus up to three
+	// reserved_dispatch orders (their own lane, which this budget does not
+	// size and which gains nothing when the budget goes unspent), plus one
+	// dispatch per condition order whose check passed on that pass. That last
+	// term grows with how many condition orders a city defines, not with this
+	// setting,
 	// and at cold start, before any tracking bead exists, neither gate holds
 	// a simultaneously-due set back.
 	MaxDispatchesPerTick *int `toml:"max_dispatches_per_tick,omitempty"`
