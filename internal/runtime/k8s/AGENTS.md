@@ -20,3 +20,43 @@ UID 0 for account creation, sudoers setup, ownership changes, and `su`. Keep
 standalone use intact, but reject it when any UID, GID, or `fsGroup` is
 explicitly configured through TOML or `GC_K8S_*` environment overrides. Do not
 describe those Pods as Restricted-compatible.
+
+## Pod informer (controller only)
+
+Five session-pod reads are served from one shared, namespaced pod informer
+(`informer.go`) instead of a LIST per operation: `ObserveLivenessWithError`,
+`ProcessAlive`, `getPodIdentityMeta`, `findRunningPodObject` and `findPod`.
+`Start`, `Stop` and `ListRunning` stay direct; they act on, or attest to the
+completeness of, the API server's answer, so a cache must never stand in for it.
+Keep it that way when adding a call site: a read that gates a destructive action
+or a completeness claim lists directly.
+
+- **Opt-in is process-level and controller-only.** `EnablePodInformer(ctx)` is
+  called by the two controller entry points in `cmd/gc` (`doStartStandalone` in
+  controller mode, `startOneCity`) through `enableK8sPodInformer`. There is no
+  env var, config key or interface for it. A provider built while no opt-in is
+  live (CLI helpers, one-shot start, pollers) has no informer and reads
+  directly. Several opt-ins, one per supervised city, share one registry that
+  stops when the last context ends.
+- **One LIST and WATCH per (kubeconfig context, namespace) per process.** The
+  informer selects pods by the label `gc-session` (existence), resync is 0, and
+  it opts out of streamed WatchList so the API sees one LIST then one WATCH.
+  Managed fields are stripped on the way in. `podInformer.pod(name)` returns a
+  copy with name, UID, phase, deletion timestamp, init and app container
+  waiting reason and message, conditions, labels and annotations.
+- **Only three selectors are served from cache:** `gc-session=<label>`,
+  `app=gc-agent`, and the field `status.phase=Running`. Any other selector or
+  field is a counted direct read. Cached lists are sorted by name.
+- **A cache-served negative is confirmed.** When the cached answer is not
+  positive for the caller (no pod, or no running pod for the sites that need
+  one), one direct list decides before the caller acts. A failed confirming
+  list is an error, never absence (wrapped in `ErrRuntimeUnavailable` at the
+  two observation sites). For liveness, a cached running pod whose `agent`
+  container status is known not running is also a negative, because
+  `probeTmuxLiveness` treats it as definitive without exec, so it is confirmed
+  directly.
+- **An unusable informer falls back, counted.** Not synced, initial sync failed
+  or stopped each read directly, increment `fallbackCounts()[reason]`, and log
+  the reason once to the provider's stderr writer.
+- The `gc-session` label is set unconditionally in `buildPod` and has been since
+  `pod.go` was created (`0bea5715ed3`); the informer's label scope relies on it.

@@ -652,6 +652,7 @@ type SessionSpec struct {
 	Resume       sessionpkg.ProviderResume
 	Hints        runtime.Config
 	Metadata     map[string]string
+	StartRefusal error // see ResolvedRuntime.StartRefusal
 }
 
 // SessionHandleConfig configures a [SessionHandle].

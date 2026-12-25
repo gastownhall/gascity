@@ -439,7 +439,7 @@ var registry = slices.Concat([]Field{
 	{Key: "started_config_hash", Class: ClassBaseline, Premise: true, Writers: sites(legacyCommit)},
 
 	// Assignment identity (sessionAssignmentIdentifiersForConfig's reads).
-	{Key: NamedSessionIdentityMetadata, Class: ClassAssignmentIdentity, Premise: true, Writers: sites(op("cmd/gc/cmd_session.go", "cmdSessionNew"))},
+	{Key: NamedSessionIdentityMetadata, Class: ClassAssignmentIdentity, Premise: true, Writers: sites(op("cmd/gc/cmd_session.go", "cmdSessionNew"), op(srcManager, "Manager.stampConfiguredNamedSession"))},
 
 	// Launch configuration.
 	{Key: "session_key", Class: ClassLaunchConfig, Premise: true, Writers: sites(op(srcManager, "Manager.PersistSessionKey"))},
@@ -458,6 +458,8 @@ var registry = slices.Concat([]Field{
 	{Key: CanonicalPoolSlotMetadata, Class: ClassLaunchConfig, Writers: sites(legacy("cmd/gc/session_identity.go", "desiredSessionIdentity"))},
 	{Key: "real_world_app_project_id", Class: ClassLaunchConfig, Writers: sites(op("internal/api/handler_session_create.go", "Server.persistSessionMeta"))},
 	{Key: beadmeta.OptionMetadataPrefix, Family: true, Class: ClassLaunchConfig, Writers: sites(op(srcManager, "Manager.UpdateTemplateOverrides"))},
+	{Key: WorkPermissionsMetadataKey, Class: ClassLaunchConfig, Writers: sites(legacy(srcLifecycle, "buildPreparedStartWithTranscript"), v2PreWake,
+		v2("cmd/gc/reconcile_effect_restart.go", "relaunchResultStep"))},
 	{Key: beadmeta.LabelRevisionMetadataKey, Class: ClassAdvisory, NewKey: true, NoWriter: "written by internal/beads' native Dolt label CAS (LL1), outside the census dirs; a version stamp no decision reads"},
 	{Key: beadmeta.InfraMigratedFromMetadataKey, Class: ClassAdvisory, Writers: sites(legacy("cmd/gc/infra_class_migrate.go", "infraMigrationRow"))},
 	// Usage compute attributes a row by its run chain (beadmeta's runIDChainKeys).
@@ -473,7 +475,7 @@ var registry = slices.Concat([]Field{
 	same(ClassBaseline, false, sites(legacyCommit), "started_provision_hash", "started_launch_hash", "started_live_hash", "live_hash", "core_hash_breakdown"),
 	same(ClassAssignmentIdentity, false, sites(legacy(srcPoolNames, "createPoolSessionBeadWithIdentifiers"), opCreate), "template", "session_name"),
 	same(ClassLaunchConfig, false, sites(legacyCreate), NamedSessionModeMetadata),
-	same(ClassAssignmentIdentity, false, sites(op("cmd/gc/cmd_session.go", "cmdSessionNew")), NamedSessionMetadataKey),
+	same(ClassAssignmentIdentity, false, sites(op("cmd/gc/cmd_session.go", "cmdSessionNew"), op(srcManager, "Manager.stampConfiguredNamedSession")), NamedSessionMetadataKey),
 	same(ClassAssignmentIdentity, false, sites(legacy(srcPoolNames, "createPoolSessionBeadWithIdentifiers")), "agent_name"),
 	same(ClassLaunchConfig, false, sites(opCreate), "session_name_explicit"),
 	same(ClassLaunchConfig, false, sites(legacyCreate, opCreate), "command"),

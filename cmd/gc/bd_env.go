@@ -316,7 +316,7 @@ func bdStoreForCityWithConfig(dir, cityPath string, cfg *config.City) *beads.BdS
 		dir,
 		withBdReadMemo(cityPath, bdCommandRunnerForCity(cityPath)),
 		issuePrefixForScope(dir, cityPath, cfg),
-		bdStoreOptionsForConfig(cfg)...,
+		bdStoreOptionsWithReadMemo(cityPath, cfg)...,
 	)
 }
 
@@ -338,7 +338,7 @@ func bdStoreForRig(rigDir, cityPath string, cfg *config.City, knownPrefix ...str
 		rigDir,
 		withBdReadMemo(cityPath, bdCommandRunnerForRig(cityPath, cfg, rigDir)),
 		prefix,
-		bdStoreOptionsForConfig(cfg)...,
+		bdStoreOptionsWithReadMemo(cityPath, cfg)...,
 	)
 }
 
@@ -455,7 +455,7 @@ func controlBdStoreForCity(dir, cityPath string, cfg *config.City) *beads.BdStor
 		dir,
 		withBdReadMemo(cityPath, controlBdCommandRunnerForCity(cityPath)),
 		issuePrefixForScope(dir, cityPath, cfg),
-		bdStoreOptionsForConfig(cfg)...,
+		bdStoreOptionsWithReadMemo(cityPath, cfg)...,
 	)
 }
 
@@ -474,7 +474,7 @@ func controlBdStoreForRig(rigDir, cityPath string, cfg *config.City, knownPrefix
 		rigDir,
 		withBdReadMemo(cityPath, controlBdCommandRunnerForRig(cityPath, cfg, rigDir)),
 		prefix,
-		bdStoreOptionsForConfig(cfg)...,
+		bdStoreOptionsWithReadMemo(cityPath, cfg)...,
 	)
 }
 
@@ -2132,6 +2132,9 @@ func nativeDoltOpenEnvForScopeContext(ctx context.Context, cityPath string, cfg 
 	} else {
 		delete(env, beads.BDAllowRemoteMigrateEnvKey)
 	}
+	// bd's general migrate consent is never gc's to give, opt-in or not
+	// (PHASE3 P3-03, OD-P3-1); the open window unsets it as well.
+	delete(env, beads.BDAllowMigrateEnvKey)
 	return env, nil
 }
 
@@ -2687,7 +2690,11 @@ func mergeRuntimeEnv(environ []string, overrides map[string]string) []string {
 		out = append(out, key+"="+overrides[key])
 	}
 	out = preserveHostedBeadsCredentialEnv(out, environ, overrides)
-	return out
+	// Every env this builds is for a child gc runs for its own store,
+	// lifecycle or probe work, so it never carries bd's migrate consent
+	// (PHASE3 P3-03b): an operator's exported BD_ALLOW_MIGRATE must not let
+	// gc's first bd read migrate every store.
+	return beads.WithoutBDMigrateConsentEnv(out)
 }
 
 // hostedBeadsCredentialPassthroughKeys are env vars the bd provider needs to

@@ -1600,6 +1600,11 @@ depends on the workspace, because doctor registers checks conditionally —
 run without --check to see them, or name a nonexistent check to have them
 listed.
 
+--check with --fix runs only the fixes you name, so a check whose fix
+depends on another check's fix running first (packv2-import-state needs
+builtin-pack-imports) is refused until you name that check too. A refused
+run applies no fix.
+
 ```
 gc doctor [flags]
 ```
@@ -2279,6 +2284,20 @@ that leaves the session nothing to claim, each such bead is named on stderr
 with where its session runs. Without --claim, that session's output leaves
 the same work out.
 
+With --claim --root &lt;root-bead-id&gt;: continue only that workflow, using the
+canonical ready frontier with the root predicate applied before selection.
+Pass root_bead_id from the prior claim result explicitly. With --json, this
+returns schema_version "2": action "work" names an owned same-root step;
+"wait" means the root is live with no eligible work; "complete" means the
+root is terminal. Every result echoes root_bead_id. Wait reasons are
+workflow_blocked, workflow_no_ready, or different_workflow_assignment when
+this session already owns work in another workflow. Wait never acquires other
+work or acknowledges a drain. A missing root or failed store read exits
+nonzero. --root requires --claim and refuses --drain-ack and --worktree
+(--worktree provisions a separate checkout per claimed bead). Without --root,
+generic acquisition retains schema_version "1". After continuation completes
+or is released, the caller may explicitly invoke generic acquisition.
+
 A work query that gets no answer from the bead store (a connection error, a
 timeout, a killed query, a locked database, or bd's circuit breaker failing
 fast) exits 2 and prints GC_HOOK_STORE_UNAVAILABLE on stderr: the answer is
@@ -2336,6 +2355,7 @@ gc hook [agent] [flags]
 | `--drain-ack` | bool |  | with --claim, acknowledge runtime drain when no work is available |
 | `--inject` | bool |  | silent legacy Stop-hook compatibility; skip work query and exit 0 |
 | `--json` | bool |  | emit a JSON protocol result (always with --claim; on the discovery door only for a drain refusal) |
+| `--root` | string |  | with --claim, continue only this workflow root; emit v2 work/wait/complete results |
 | `--worktree` | bool |  | with --claim, create or verify a gc-owned git worktree for the claimed work (Git LFS content is not smudged) |
 
 | Subcommand | Description |
@@ -2646,7 +2666,7 @@ gc init --template gascity --default-provider claude \
 | `--adopt-store` | bool |  | initialize even though the directory already holds a .gc/store binding (a previous city's infrastructure state); without it gc init refuses |
 | `--allow-supervisor-mismatch` | bool |  | register the city even when the running supervisor is a different gc installation than this binary |
 | `--beads-target` | string |  | beads target selector: local or external (or GC_BEADS_TARGET); give with --beads-transport. Default local. external requires --dolt-host, --dolt-port and --dolt-database (or GC_DOLT_HOST/GC_DOLT_PORT/GC_DOLT_DATABASE); bd resolves the project_id itself, so --dolt-project-id is not needed with a selector |
-| `--beads-transport` | string |  | beads transport selector: direct or proxied (or GC_BEADS_TRANSPORT); give with --beads-target. Default proxied: bd owns the Dolt process, any bd read restarts it, and gc stop stops it. direct is the escape hatch and is also bd-owned (bd init --server), not the legacy gc-managed server. Every init requires bd &gt;= 1.3.0, selector or not, including the legacy --dolt-host alias |
+| `--beads-transport` | string |  | beads transport selector: direct or proxied (or GC_BEADS_TRANSPORT); give with --beads-target. Default proxied: bd owns the Dolt process, any bd read restarts it, and gc stop stops it. direct is the escape hatch and is also bd-owned (bd init --server), not the legacy gc-managed server. Every init that uses bd requires bd &gt;= 1.4.0 and &lt; 1.5.0, selector or not, including the legacy --dolt-host alias |
 | `--bootstrap-profile` | string |  | bootstrap profile to apply for hosted/container defaults |
 | `--default-provider` | string |  | default readiness-aware provider to select from --providers |
 | `--dolt-database` | string |  | hosted beads project database, e.g. bd_prj_… (or GC_DOLT_DATABASE); required with --dolt-host |
@@ -3323,8 +3343,10 @@ Close stale delivered nudge beads and read mail beads.
 Nudge beads that are past --nudge-ttl and not in the live nudge queue are
 closed. Read mail beads past --mail-ttl are closed. Closing unread mail is
 opt-in: when --unread-mail-ttl (or [mail] unread_retention_ttl) is set, unread
-mail beads past it are also closed, so mail nobody ever reads ages out instead
-of accumulating forever. A budget cap of 50 closes
+mail beads past it are also closed, so mail nobody ever reads stops showing as
+open. Closing is not deleting: a swept bead stays in the store, addressable by
+ID, until a purge reclaims it (the reaper order's closed-wisp purge on bd 1.3.1
+or newer; the opt-in wisp GC mail arm also reclaims read mail). A budget cap of 50 closes
 per invocation prevents runaway sweeps under load.
 
 Use --dry-run to log what would be closed without making any changes.
@@ -3337,10 +3359,10 @@ gc order sweep-nudge-mail [flags]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--dry-run` | bool |  | log what would be closed; make no changes |
-| `--mail-ttl` | duration | `1h0m0s` | min age before a read mail bead is GC'd; 0 disables the mail-close phase (default: cfg.Mail.RetentionTTL when set, else 1h0m0s) |
+| `--mail-ttl` | duration | `1h0m0s` | min age before a read mail bead is closed; 0 disables the mail-close phase (default: cfg.Mail.RetentionTTL when set, else 1h0m0s) |
 | `--nudge-ttl` | duration | `10m0s` | min age before a delivered nudge bead is GC'd |
 | `--quiet` | bool |  | suppress success output |
-| `--unread-mail-ttl` | duration | `0s` | min age before an unread mail bead is GC'd; 0 disables (default: cfg.Mail.UnreadRetentionTTL when set, else disabled) |
+| `--unread-mail-ttl` | duration | `0s` | min age before an unread mail bead is closed; 0 disables (default: cfg.Mail.UnreadRetentionTTL when set, else disabled) |
 
 ## gc order sweep-tracking
 
@@ -3351,10 +3373,21 @@ older than --stale-after so a fresh in-flight order is not interrupted.
 Closed order-tracking history is deleted after
 [beads.policies.order_tracking].delete_after_close, defaulting to 7d, while
 always retaining at least the latest 10 closed tracking beads per order.
-The manual command runs to completion; controller startup and watchdog sweeps
-use bounded cleanup to avoid spending an unbounded tick on stale work.
---max-delete caps how many closed tracking beads one run deletes; the run then
-exits 0 and the next run continues with what is left. The cap counts
+Expired history is deleted a chunk at a time as it clears its checks, so a
+run cut off part way keeps what it already deleted. Without --check-budget
+the command runs to completion; controller startup and watchdog sweeps use
+bounded cleanup to avoid spending an unbounded tick on stale work.
+
+--check-budget bounds how long the retention checks run, for a run that has
+to end inside a timeout; the packaged order-tracking-sweep order sets it.
+Once the budget is spent the command stops checking, deletes what already
+cleared, names on stderr each store it did not finish, and exits 0. Run as
+an exec order, it also declares the run partial (GC_ORDER_OUTCOME_FILE), so
+the run is recorded as order.skipped with outcome partial rather than as a
+plain success. The rest of the backlog waits for the next run.
+
+--max-delete caps how many closed tracking beads one run deletes; the run
+then exits 0 and the next run continues with what is left. The cap counts
 deletions only; it does not bound how long a run takes.
 
 Use --include-wisps for operator recovery of abandoned order-run wisp
@@ -3373,6 +3406,7 @@ gc order sweep-tracking [order ...] [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--check-budget` | duration | `0s` | stop the retention checks after this long and report the run as partial (0 = no limit) |
 | `--confirm` | bool |  | confirm bulk deletion when eligible count &gt; GC_BULK_DELETE_CONFIRM_THRESHOLD (default 20) |
 | `--dry-run` | bool |  | report stale order-tracking and order wisp beads without closing them |
 | `--include-wisps` | bool |  | also close stale order-run wisp subtrees with open descendants |
@@ -5124,8 +5158,11 @@ Suspend an active session. The session bead persists and can be resumed later.
 When a controller manages the city, suspend records an operator hold and
 returns without waiting: the controller stops the runtime process when it
 drains the hold, so the runtime can still be running when the command exits.
-A "gc session wake" before that stop cancels the suspend and the runtime keeps
-running. Without a controller, suspend stops the runtime process itself.
+A "gc session wake" before that stop cancels the suspend, and the runtime keeps
+running when the wake is allowed to start the session. If a gate stops the
+session from starting (a suspended city, rig or agent, for example), the
+controller can still stop the runtime. Without a controller, suspend stops the
+runtime process itself.
 
 Accepts a session ID (e.g., gc-42) or session alias (e.g., mayor).
 

@@ -12,6 +12,7 @@ v2-workspace-name
 v2-prompt-template-suffix
 provider-catalog
 provider-catalog-local-readiness
+provider-args-append
 expanded-config-load
 implicit-import-cache
 deprecated-attachment-fields
@@ -48,6 +49,7 @@ instructions-file
 service-secrets-perms
 skill-collision
 skill-dangling-sink
+skill-missing-sink
 order-firing-current
 order-outcome-healthy
 order-dispatch-floor
@@ -69,6 +71,7 @@ jq-binary
 pgrep-binary
 lsof-binary
 beads-role
+bd-version-range
 controller
 supervisor-http-api
 supervisor-unit-ownership

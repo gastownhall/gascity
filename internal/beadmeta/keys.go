@@ -67,7 +67,18 @@ const (
 	// could clear the key. It names its seat, not the step: a claim released
 	// and taken by another seat is that seat's work, whatever the key still
 	// says, and no dispatch path reads it.
-	AwaitingHumanMetadataKey  = "gc.awaiting_human"
+	AwaitingHumanMetadataKey = "gc.awaiting_human"
+	// BackoffCountMetadataKey, BackoffLastSetMetadataKey and
+	// BackoffUntilMetadataKey are the wake-backoff metadata an external actor
+	// writes on a work bead it is blocked on, out of band (the controller never
+	// writes them): the backoff's streak count, the RFC3339 instant it was last
+	// set (the anchor the controller's external-update invalidation measures
+	// from), and the RFC3339 deadline before which that one bead does not wake
+	// its assignee. The controller only reads them
+	// (applyWakeBackoffMetadata, cmd/gc/compute_awake_backoff.go).
+	BackoffCountMetadataKey   = "gc.backoff_count"
+	BackoffLastSetMetadataKey = "gc.backoff_last_set"
+	BackoffUntilMetadataKey   = "gc.backoff_until"
 	BondMetadataKey           = "gc.bond"
 	BondVarsMetadataKey       = "gc.bond_vars"
 	BoundStepIDMetadataKey    = "gc.bound_step_id"
@@ -304,15 +315,19 @@ const (
 	RootStoreRefMetadataKey          = "gc.root_store_ref"
 	RouteQuarantineMetadataKey       = "gc.route_recovery_quarantined"
 	RouteQuarantineReasonMetadataKey = "gc.route_recovery_quarantine_reason"
-	RoutedToMetadataKey              = "gc.routed_to"
-	RunTargetMetadataKey             = "gc.run_target"
-	RuntimeVarsMetadataKey           = "gc.graphv2_vars.v1"
-	ScopeKindMetadataKey             = "gc.scope_kind"
-	ScopeNameMetadataKey             = "gc.scope_name"
-	ScopeRefMetadataKey              = "gc.scope_ref"
-	ScopeRoleMetadataKey             = "gc.scope_role"
-	SessionAffinityMetadataKey       = "gc.session_affinity"
-	SessionIDMetadataKey             = "gc.session_id"
+	// RoutedAtMetadataKey records WHEN gc.routed_to was last stamped by a handoff,
+	// so a route-away release can require the route to have settled before it
+	// treats a live owning session as the stale source (sr-wz8.3).
+	RoutedAtMetadataKey        = "gc.routed_at"
+	RoutedToMetadataKey        = "gc.routed_to"
+	RunTargetMetadataKey       = "gc.run_target"
+	RuntimeVarsMetadataKey     = "gc.graphv2_vars.v1"
+	ScopeKindMetadataKey       = "gc.scope_kind"
+	ScopeNameMetadataKey       = "gc.scope_name"
+	ScopeRefMetadataKey        = "gc.scope_ref"
+	ScopeRoleMetadataKey       = "gc.scope_role"
+	SessionAffinityMetadataKey = "gc.session_affinity"
+	SessionIDMetadataKey       = "gc.session_id"
 	// StrandedMetadataKey ("true"), StrandedSessionMetadataKey (the closed
 	// session's bead ID) and StrandedAssigneeMetadataKey (the claim's assignee
 	// when it was kept) mark a claim a close kept because no lane serves it
@@ -438,6 +453,11 @@ const (
 	// through any route, an explicit RoutedToMetadataKey included — see
 	// workflowTopologyIsNonExecutable in cmd/gc (#5900).
 	WorkflowExpandedMetadataKey = "gc.workflow_expanded"
+	// HandoffBeadIDMetadataKey is the optional successor pointer a closer may
+	// stamp alongside WorkOutcomeMetadataKey = "blocked": the bead that now
+	// carries the blocked work. It is read-only information (`gc graph` shows
+	// it next to the blocker); nothing rewires dependents from it.
+	HandoffBeadIDMetadataKey = "gc.handoff_bead_id"
 )
 
 // InitiatorMetadataKey records who launched a piece of work: the key id (kid)
@@ -456,6 +476,13 @@ const (
 // caller's environment, and nothing on the bead tells it apart from a
 // grant-verified one.
 const InitiatorMetadataKey = "gc.initiator"
+
+// LaunchRefusedMetadataKey says, on a work bead, why the last launch for it was
+// refused: an opt_* permission option no launch can honor, or one that changes
+// what the config wrote. The controller writes it together with HumanLabel, which
+// keeps the bead out of dispatch until somebody corrects the option and takes the
+// label off. It is a note for that person: nothing reads it to decide.
+const LaunchRefusedMetadataKey = "gc.launch_refused"
 
 // OwnerNamespaceMetadataKey is the creation stamp a rig with federation =
 // "rig" writes on every row created through its guarded store: the rig's
@@ -482,6 +509,10 @@ const OwnerNamespaceMetadataKey = "gc.owner_namespace"
 //     (not a bare "gc.commit") to avoid collision with future commit concepts.
 //   - WorkVerificationMetadataKey ("gc.work_verification") — the verification
 //     record (gate result, "manual", or a link) backing a shipped outcome.
+//   - HandoffBeadIDMetadataKey ("gc.handoff_bead_id") — optional; on a
+//     "blocked" close, the successor bead carrying the work. Never required by
+//     the close gate and never acted on automatically: dependents stay wired to
+//     the blocked bead until an agent re-points them.
 //
 // The set of valid WorkOutcomeMetadataKey values and the "shipped requires a
 // commit on the branch" rule live with the close gate in cmd/gc.
@@ -628,6 +659,9 @@ var KnownMetadataKeys = []string{
 	AttemptLogMetadataKey,
 	AttemptMetadataKey,
 	AwaitingHumanMetadataKey,
+	BackoffCountMetadataKey,
+	BackoffLastSetMetadataKey,
+	BackoffUntilMetadataKey,
 	BondMetadataKey,
 	BondVarsMetadataKey,
 	BoundStepIDMetadataKey,
@@ -714,6 +748,7 @@ var KnownMetadataKeys = []string{
 	GateTypeMetadataKey,
 	GCExemptMetadataKey,
 	Graphv2RootKeyMetadataKey,
+	HandoffBeadIDMetadataKey,
 	IdempotencyKeyMetadataKey,
 	InitiatorMetadataKey,
 	InputConvoyIDMetadataKey,
@@ -723,6 +758,7 @@ var KnownMetadataKeys = []string{
 	KindMetadataKey,
 	LabelRevisionMetadataKey,
 	LastFailureClassMetadataKey,
+	LaunchRefusedMetadataKey,
 	LastFinalizeErrorMetadataKey,
 	LeaseOwnerMetadataKey,
 	LogicalBeadIDMetadataKey,
@@ -764,6 +800,7 @@ var KnownMetadataKeys = []string{
 	RootStoreRefMetadataKey,
 	RouteQuarantineMetadataKey,
 	RouteQuarantineReasonMetadataKey,
+	RoutedAtMetadataKey,
 	RoutedToMetadataKey,
 	RunTargetMetadataKey,
 	RuntimeVarsMetadataKey,

@@ -116,6 +116,11 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "invalid_option_value", err.Error())
 				return
 			}
+			if err := resolved.CheckPermissions(body.Options); err != nil {
+				s.idem.unreserve(idemKey)
+				writeError(w, http.StatusBadRequest, "invalid_option_value", err.Error())
+				return
+			}
 		}
 
 	case "provider":
@@ -245,7 +250,7 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if handle, handleErr := s.workerHandleForSession(store, info.ID); handleErr == nil {
-		s.enrichSessionResponse(&resp, info, s.state.Config(), handle, false, true, true, 0)
+		s.enrichSessionResponse(&resp, info, s.state.Config(), handle, false, nil, true, 0)
 	}
 	statusCode := http.StatusAccepted // always async for agent sessions
 	s.idem.storeResponse(idemKey, bodyHash, statusCode, resp)
@@ -439,7 +444,7 @@ func (s *Server) createProviderSession(w http.ResponseWriter, r *http.Request, s
 		}
 	}
 	if handle, handleErr := s.workerHandleForSession(store, info.ID); handleErr == nil {
-		s.enrichSessionResponse(&resp, info, s.state.Config(), handle, false, true, true, 0)
+		s.enrichSessionResponse(&resp, info, s.state.Config(), handle, false, nil, true, 0)
 	}
 	statusCode := http.StatusCreated
 	s.idem.storeResponse(idemKey, bodyHash, statusCode, resp)

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 )
@@ -192,36 +193,140 @@ func TestBdStoreReleaseIfCurrentAgainstRealBd(t *testing.T) {
 	// resolver prefix-matches instead, and it evaluates the CAS preconditions
 	// against whatever it resolved — so an id one character short of a held bead
 	// releases that bead and reports success. This leg drives the real resolver.
+	//
+	// The leg runs in a scope of its own, where the held bead is the only bead.
+	// bd resolves an abbreviation only when exactly one id starts with it, and it
+	// refuses an ambiguous one without resolving anything, which leaves this cell
+	// undrivable. In the shared scope the truncated id is ambiguous in about 1 run
+	// in 700. That happens when the first bead's hash starts with the same two
+	// characters ("tst-9s" matched tst-9sg and tst-9sq, ga-5wi30ie). It also
+	// happens when the held hash starts with "wi", because bd matches an
+	// abbreviation against a wisp's whole "wisp-<hash>" suffix ("tst-wi" matched
+	// tst-wid and tst-wisp-6pc, ga-0kh3gvgy).
 	t.Run("a non-exact id refuses instead of releasing a different bead", func(t *testing.T) {
-		held, err := store.Create(beads.Bead{Title: "collision target", Type: "task"})
+		isolated, _ := newConditionalIntegrationBdStore(t)
+		held, err := isolated.Create(beads.Bead{Title: "collision target", Type: "task"})
 		if err != nil {
 			t.Fatalf("Create: %v", err)
 		}
-		if err := store.Update(held.ID, beads.UpdateOpts{
+		if err := isolated.Update(held.ID, beads.UpdateOpts{
 			Status:   strPtr("in_progress"),
 			Assignee: strPtr("worker-1"),
 		}); err != nil {
 			t.Fatalf("Update to in_progress: %v", err)
 		}
 		truncated := held.ID[:len(held.ID)-1]
-		if _, getErr := store.Get(truncated); !errors.Is(getErr, beads.ErrIDCollision) {
+		if _, getErr := isolated.Get(truncated); !errors.Is(getErr, beads.ErrIDCollision) {
 			conditionalReleaseUnprovable(t, "bd did not prefix-resolve %q to another bead (Get: %v); "+
 				"the collision cell is not drivable here", truncated, getErr)
 		}
 
-		released, err := store.ReleaseIfCurrent(truncated, "worker-1")
+		released, err := isolated.ReleaseIfCurrent(truncated, "worker-1")
 		if !errors.Is(err, beads.ErrIDCollision) {
 			t.Fatalf("ReleaseIfCurrent(%q) = released=%v err=%v, want a refusal wrapping ErrIDCollision", truncated, released, err)
 		}
 		if released {
 			t.Fatal("released = true for an id that resolved to a different bead")
 		}
-		got, err := store.Get(held.ID)
+		got, err := isolated.Get(held.ID)
 		if err != nil {
 			t.Fatalf("Get(%s): %v", held.ID, err)
 		}
 		if got.Status != "in_progress" || got.Assignee != "worker-1" {
 			t.Fatalf("a bead the caller never named was released: state = (%s, %q), want (in_progress, \"worker-1\")", got.Status, got.Assignee)
+		}
+	})
+}
+
+// TestBdStoreLiveScopedListAndConditionalReleaseSkipDeferredRows drives, against
+// a REAL bd, the three facts the release sweep's cost fix (ga-y0ft4d) rests on
+// and the unit tests can only assume:
+//
+//  1. a live list scoped to one assignee and `open` returns that assignee's
+//     open bead;
+//  2. once the bead is deferred, the same list OMITS it (bd drops parked rows
+//     from --status=open server side) although Get still reports Status
+//     "open" — which is why the verification is a scoped list and not a Get;
+//  3. a fenced release (UpdateIfAssignment on open + assignee) of the deferred
+//     bead is refused by bd with nothing written, so a deferred claim that
+//     slipped past the sweep's skip is still never released.
+//
+// If leg 3 fails on the installed bd, the sweep skip is no longer a pure
+// optimisation over a safe write: stop and take it to the architect.
+func TestBdStoreLiveScopedListAndConditionalReleaseSkipDeferredRows(t *testing.T) {
+	store, scope := newConditionalIntegrationBdStore(t)
+	if !bdParsesConditionalReleaseFlags(t, scope) {
+		conditionalReleaseUnprovable(t, "installed bd does not advertise --if-assignee/--if-status")
+	}
+	const owner = "worker-1"
+
+	created, err := store.Create(beads.Bead{Title: "deferred claim row", Type: "task"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := store.Update(created.ID, beads.UpdateOpts{Assignee: strPtr(owner)}); err != nil {
+		t.Fatalf("Update assignee: %v", err)
+	}
+
+	scoped := beads.ListQuery{Status: "open", Assignee: owner, Live: true, TierMode: beads.TierBoth}
+	listed := func(t *testing.T) bool {
+		t.Helper()
+		rows, err := store.List(scoped)
+		if err != nil {
+			t.Fatalf("List(%+v): %v", scoped, err)
+		}
+		for _, r := range rows {
+			if r.ID == created.ID {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("an open claim is listed under its assignee", func(t *testing.T) {
+		if !listed(t) {
+			t.Fatalf("scoped live List omitted open bead %s held by %s", created.ID, owner)
+		}
+	})
+
+	deferUntil := time.Now().Add(72 * time.Hour).UTC().Format(time.RFC3339)
+	if out, err := newConditionalIntegrationRunner(t, scope)(scope, "bd", "update", created.ID, "--defer", deferUntil); err != nil {
+		t.Fatalf("bd update --defer %s: %v\n%s", deferUntil, err, out)
+	}
+
+	t.Run("a deferred claim drops out of the scoped list while Get still says open", func(t *testing.T) {
+		if listed(t) {
+			t.Fatalf("scoped live List still returned deferred bead %s; bd no longer parks it out of --status=open", created.ID)
+		}
+		got, err := store.Get(created.ID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if got.Status != "open" {
+			t.Fatalf("Get status = %q, want open (the read-side collapse the scoped list guards against)", got.Status)
+		}
+	})
+
+	t.Run("the fenced release of a deferred claim writes nothing", func(t *testing.T) {
+		released, err := store.UpdateIfAssignment(created.ID, "open", owner, beads.UpdateOpts{
+			Status:   strPtr("open"),
+			Assignee: strPtr(""),
+		})
+		if err != nil {
+			t.Fatalf("UpdateIfAssignment(deferred): %v", err)
+		}
+		if released {
+			t.Fatal("released a deferred claim; the sweep's deferred-open skip would no longer be redundant with the write guard")
+		}
+		got, err := store.Get(created.ID)
+		if err != nil {
+			t.Fatalf("Get after refused release: %v", err)
+		}
+		if got.Assignee != owner {
+			t.Fatalf("assignee = %q after a refused release, want %q", got.Assignee, owner)
+		}
+		if listed(t) {
+			t.Fatal("bead is listed as open again: the refused release un-deferred it")
 		}
 	})
 }

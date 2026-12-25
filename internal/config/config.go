@@ -2236,7 +2236,10 @@ type MailConfig struct {
 	RetentionTTL string `toml:"retention_ttl,omitempty"`
 	// UnreadRetentionTTL is how long a never-read mail bead stays open before
 	// the nudge-mail sweep closes it. Empty or "0" disables the unread-mail
-	// phase; it is opt-in so unread mail is never closed by default.
+	// phase; it is opt-in so unread mail is never closed by default. Closing is
+	// not reclaiming: a closed unread mail bead stays in the store, addressable
+	// by ID, and is reclaimed only by the reaper's closed-wisp purge on bd 1.3.1
+	// or newer; on an older bd it is retained indefinitely.
 	UnreadRetentionTTL string `toml:"unread_retention_ttl,omitempty"`
 }
 
@@ -4053,13 +4056,13 @@ type Agent struct {
 	// prefixed with "//" resolve against the city root.
 	PromptTemplate string `toml:"prompt_template,omitempty"`
 	// Nudge is text typed into the agent's session after startup.
-	// Used for CLI agents that don't accept command-line prompts. For a known
-	// pool session whose trigger remains unclaimed after the 90-second recovery
-	// grace period, an empty or whitespace-only Nudge does not opt out: it sends
-	// "Run gc hook --claim --drain-ack --json now; if it returns work, execute
-	// it immediately." This fallback applies only to the initial stalled-claim
-	// recovery; continuation-claim recovery remains configured-only. Unknown
-	// templates receive no fallback.
+	// Used for CLI agents that don't accept command-line prompts. Claim
+	// recovery never re-sends it: when a pool session's work stays unclaimed
+	// or unstarted past the 90-second recovery grace period, the controller
+	// sends its own built-in "gc hook --claim" instruction instead, whatever
+	// Nudge says. The legacy continuation-claim and unstarted-claim backstops
+	// still nudge only agents whose Nudge is non-empty; an empty or
+	// whitespace-only Nudge leaves those two silent.
 	Nudge string `toml:"nudge,omitempty"`
 	// Session overrides the session transport for this agent.
 	// "" (default) uses the city-level session provider (typically tmux).

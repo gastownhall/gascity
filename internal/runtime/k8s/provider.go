@@ -69,6 +69,7 @@ type Provider struct {
 	stderr             io.Writer          // warning output (default os.Stderr)
 	pokes              runtime.PokeLedger // gc's own input, discounted from GetLastActivity
 	now                func() time.Time   // the poke ledger's clock; nil is time.Now
+	informer           *podInformer       // shared pod cache; nil reads the API server directly
 }
 
 // PodSecurityConfig supplies optional numeric identities for generated agent
@@ -142,12 +143,13 @@ func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecr
 		return nil, err
 	}
 
-	return &Provider{
-		ops: &realK8sOps{
-			clientset:  clientset,
-			restConfig: restConfig,
-			namespace:  namespace,
-		},
+	ops := &realK8sOps{
+		clientset:  clientset,
+		restConfig: restConfig,
+		namespace:  namespace,
+	}
+	p := &Provider{
+		ops:                ops,
 		namespace:          namespace,
 		image:              image,
 		k8sContext:         k8sContext,
@@ -168,7 +170,9 @@ func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecr
 		priorityClassName:  scheduling.priorityClassName,
 		secretEnv:          append([]runtime.K8sSecretEnv(nil), secretEnv...),
 		secretMounts:       append([]runtime.K8sSecretMount(nil), secretMounts...),
-	}, nil
+	}
+	attachPodInformer(p, ops)
+	return p, nil
 }
 
 func resolvePodSecurityConfig(config PodSecurityConfig) (PodSecurityConfig, error) {
@@ -444,6 +448,18 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	// Enable pane logging + run session setup (shared with the relaunch tail).
 	p.runPodPostLaunchSetup(ctx, podName, cfg)
 
+	// Answer startup dialogs (workspace trust, permissions) before the
+	// liveness probe and the initial nudge, matching the tmux adapter.
+	nudgeAllowed := true
+	if k8sAcceptsStartupDialogs(cfg) {
+		allowed, err := p.runStartupDialogPass(ctx, name, cfg)
+		if err != nil {
+			cleanup("startup dialogs canceled")
+			return fmt.Errorf("accepting startup dialogs for session %q: %w", name, err)
+		}
+		nudgeAllowed = allowed
+	}
+
 	requiresPostStartLiveness := k8sRequiresPostStartLiveness(cfg)
 
 	// Post-start liveness check: verify interactive sessions survived startup.
@@ -477,7 +493,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	}
 
 	// Send initial nudge if configured (matches tmux adapter step 6).
-	if cfg.Nudge != "" {
+	if cfg.Nudge != "" && nudgeAllowed {
 		_ = p.Nudge(name, runtime.TextContent(cfg.Nudge))
 	}
 
@@ -583,8 +599,26 @@ func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config
 		return fmt.Errorf("k8s relaunch %q: respawn-pane: %w", name, err)
 	}
 
+	// The warm pane keeps the previous agent's scrollback, whose old prompt
+	// would end the startup-dialog pass before the new agent draws its dialog.
+	acceptDialogs := k8sAcceptsStartupDialogs(cfg)
+	if acceptDialogs {
+		if err := p.clearRelaunchHistory(ctx, name); err != nil {
+			return fmt.Errorf("k8s relaunch %q: clearing history: %w", name, err)
+		}
+	}
+
 	// Re-run the post-launch setup tail (pipe-pane logging + session_setup[/script]).
 	p.runPodPostLaunchSetup(ctx, podName, cfg)
+
+	nudgeAllowed := true
+	if acceptDialogs {
+		allowed, err := p.runStartupDialogPass(ctx, name, cfg)
+		if err != nil {
+			return fmt.Errorf("k8s relaunch %q: accepting startup dialogs: %w", name, err)
+		}
+		nudgeAllowed = allowed
+	}
 
 	// Post-relaunch liveness: detect an agent that dies immediately.
 	if k8sRequiresPostStartLiveness(cfg) {
@@ -604,7 +638,7 @@ func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config
 		}
 	}
 
-	if cfg.Nudge != "" {
+	if cfg.Nudge != "" && nudgeAllowed {
 		_ = p.Nudge(name, runtime.TextContent(cfg.Nudge))
 	}
 	return nil
@@ -674,7 +708,19 @@ func (p *Provider) ObserveLivenessWithError(name string, processNames []string) 
 	defer cancel()
 
 	label := SanitizeLabel(name)
-	pods, err := p.ops.listPods(ctx, "gc-session="+label, "")
+	pods, err := p.servePods(ctx, "gc-session="+label, "", func(pods []corev1.Pod) bool {
+		pod := firstRunningPod(pods)
+		if pod == nil {
+			return false
+		}
+		// A cached "agent container not running" status makes probeTmuxLiveness
+		// answer a definitive negative without exec; confirm it directly so a
+		// lagging watch cannot report a live session stopped.
+		if running, known := agentContainerRunning(pod); known && !running {
+			return false
+		}
+		return true
+	})
 	if err != nil {
 		return runtime.Liveness{}, fmt.Errorf("observing k8s session %q: listing pods: %w: %w", name, runtime.ErrRuntimeUnavailable, err)
 	}
@@ -759,7 +805,9 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 	ctx := context.Background()
 	label := SanitizeLabel(name)
 
-	pods, err := p.ops.listPods(ctx, "gc-session="+label, "")
+	pods, err := p.servePods(ctx, "gc-session="+label, "", func(pods []corev1.Pod) bool {
+		return len(pods) > 0 && pods[0].DeletionTimestamp == nil && pods[0].Status.Phase == corev1.PodRunning
+	})
 	if err != nil || len(pods) == 0 {
 		return false
 	}
@@ -882,7 +930,7 @@ func (p *Provider) GetMeta(name, key string) (string, error) {
 func (p *Provider) getPodIdentityMeta(ctx context.Context, name, key string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, livenessObservationTimeout)
 	defer cancel()
-	pods, err := p.ops.listPods(ctx, "gc-session="+SanitizeLabel(name), "")
+	pods, err := p.servePods(ctx, "gc-session="+SanitizeLabel(name), "", func(pods []corev1.Pod) bool { return firstRunningPod(pods) != nil })
 	if err != nil {
 		return "", fmt.Errorf("reading k8s session %q metadata %s: listing pods: %w: %w", name, key, runtime.ErrRuntimeUnavailable, err)
 	}
@@ -1180,7 +1228,7 @@ func (p *Provider) findRunningPod(ctx context.Context, name string) (string, err
 
 func (p *Provider) findRunningPodObject(ctx context.Context, name string) (*corev1.Pod, error) {
 	label := SanitizeLabel(name)
-	pods, err := p.ops.listPods(ctx, "gc-session="+label, "status.phase=Running")
+	pods, err := p.sessionPods(ctx, "gc-session="+label, "status.phase=Running")
 	if err != nil {
 		return nil, err
 	}
@@ -1193,7 +1241,9 @@ func (p *Provider) findRunningPodObject(ctx context.Context, name string) (*core
 // findPod finds a pod by session label (any phase).
 func (p *Provider) findPod(ctx context.Context, name string) (string, error) {
 	label := SanitizeLabel(name)
-	pods, err := p.ops.listPods(ctx, "gc-session="+label, "")
+	// A cached pod that is not running is a negative for the callers that act
+	// on the pod (exec), so it is confirmed with one direct list.
+	pods, err := p.servePods(ctx, "gc-session="+label, "", func(pods []corev1.Pod) bool { return firstRunningPod(pods) != nil })
 	if err != nil {
 		return "", err
 	}
