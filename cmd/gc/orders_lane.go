@@ -198,7 +198,7 @@ func (cr *CityRuntime) runOrdersLanePass(ctx context.Context, cityRoot, reason s
 	}
 
 	phaseStart = time.Now()
-	cr.dispatchOrdersLocked(ctx, cityRoot, generation, cfg)
+	cr.dispatchOrdersLocked(ctx, cityRoot, generation, cfg, false)
 	lane.notePass(time.Now(), reason)
 	if trace != nil {
 		trace.RecordControllerOperation(TraceSiteOrderDispatch, TraceReasonRetained, TraceOutcomeComplete,
@@ -275,18 +275,23 @@ func (cr *CityRuntime) ordersLaneShouldSkipForFSPressureLocked(lane *ordersLane,
 
 // dispatchOrders runs one dispatch outside the lane goroutine — the startup
 // pass, which must precede the cold-start session reconcile (MAINT-008). It
-// takes the same lock a lane pass does.
+// takes the same lock a lane pass does. It runs before readiness, so it defers
+// the order-tracking retention watchdog to the first orders-lane pass:
+// readiness never waits on retention's unbounded closed-set read (#6429).
 func (cr *CityRuntime) dispatchOrders(ctx context.Context, cityRoot string) {
 	lane := cr.ordersLaneOf()
 	lane.passMu.Lock()
 	defer lane.passMu.Unlock()
 	generation, cfg := cr.orderPassConfig()
-	cr.dispatchOrdersLocked(ctx, cityRoot, generation, cfg)
+	cr.dispatchOrdersLocked(ctx, cityRoot, generation, cfg, true)
 }
 
 // dispatchOrdersLocked is the dispatch body. passMu must be held; generation
-// and cfg come from orderPassConfig.
-func (cr *CityRuntime) dispatchOrdersLocked(ctx context.Context, cityRoot string, generation uint64, cfg *config.City) {
+// and cfg come from orderPassConfig. bootDispatch marks the pre-readiness
+// startup pass, which skips the order-tracking retention watchdog and leaves
+// its interval stamp untouched, so the first orders-lane pass finds it due
+// (#6429).
+func (cr *CityRuntime) dispatchOrdersLocked(ctx context.Context, cityRoot string, generation uint64, cfg *config.City, bootDispatch bool) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -307,7 +312,13 @@ func (cr *CityRuntime) dispatchOrdersLocked(ctx context.Context, cityRoot string
 	// against the outgoing dispatcher.
 	cr.installPendingOrderDispatcherLocked(ctx)
 	cr.runOrderTrackingSweepWatchdog(cfg, now)
-	cr.runOrderTrackingRetentionWatchdog(cfg, now)
+	if bootDispatch {
+		if cr.stderr != nil {
+			fmt.Fprintf(cr.stderr, "%s: order-tracking retention watchdog: deferred on boot to the first orders-lane pass\n", cr.logPrefix) //nolint:errcheck // best-effort stderr
+		}
+	} else {
+		cr.runOrderTrackingRetentionWatchdog(cfg, now)
+	}
 	cr.runNudgeMailSweepWatchdog(cfg, now)
 	if cr.od != nil {
 		cr.od.dispatch(ctx, cityRoot, now)
