@@ -1,0 +1,24 @@
+# Go files that are in no BUILD target on purpose. `make lint-gate` fails on any
+# other one, because Bazel does not lint it.
+#
+# One entry a line:
+#   <file>             that file
+#   <directory>/ <tag> files under the directory whose //go:build line has <tag>
+#   **/testdata/       files under any testdata directory, which Go ignores
+
+**/testdata/
+
+# Build tags that no Bazel target sets.
+cmd/gc/ gascity_native_beads
+cmd/gc/live_submit_probe_test.go
+internal/beads/memstore_coarse_clock_sim_test.go
+test/acceptance/tutorial_goldens/ acceptance_c
+test/acceptance/worker_inference/ acceptance_c
+test/integration/dolt_managed_chaos_test.go
+
+# Programs run with `go run`, marked //go:build ignore.
+scripts/ ignore
+
+# Needs a module cache that a test sandbox lacks (its BUILD.bazel says so). It
+# has no build tag, so neither this lint nor `bazel test` covers it.
+internal/beads/beadstest/pinned_module_hostcache_test.go
