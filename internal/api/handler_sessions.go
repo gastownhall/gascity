@@ -716,11 +716,12 @@ func (s *Server) enrichSessionResponseWithKeyedPaths(resp *sessionResponse, info
 	// A previous fix accidentally passed info.Alias as the first positional
 	// (rig) argument, which silently narrowed the search to a rig named after
 	// the alias — so alias-assigned work still disappeared from ActiveBead.
-	if pageWork != nil {
+	switch {
+	case pageWork != nil:
 		resp.ActiveBead = pageWork(info)
-	} else if activeWork == nil {
+	case activeWork == nil:
 		resp.ActiveBead = s.findLiveActiveBeadForAssignees("", info.ID, info.SessionName, info.Alias, info.Template)
-	} else {
+	default:
 		resp.ActiveBead = s.findActiveBeadForAssignees(activeWork, "", info.ID, info.SessionName, info.Alias, info.Template)
 	}
 
