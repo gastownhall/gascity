@@ -29,6 +29,9 @@ env = { GC_DOLT_COMPACT_THRESHOLD_COMMITS = "5000" }
 | `GC_DOLT_COMPACT_THRESHOLD_COMMITS` | `2000` | Skip flatten when the compactable commit count is below this. |
 | `GC_DOLT_COMPACT_MIN_FREE_BYTES` | `5368709120` (5 GiB) | Skip compact if disk free falls below this. Set to `0` to disable. |
 | `GC_DOLT_COMPACT_CALL_TIMEOUT_SECS` | `1800` | Hard timeout for each SQL CALL (flatten or GC). |
+| `GC_DOLT_COMPACT_LOCK_ROOT` | `/tmp/gc-dolt-compact-<uid>` | Directory for the lock that lets one compaction at a time run against a Dolt server. Use an absolute path to a directory used for nothing else: each run creates it when it is missing and sets it to mode `0700`. |
+
+A run that finds the lock held skips with `compact: another compaction already running for <host>:<port> — skipping`. The lock keeps apart only compactions run as the same Unix user, so run a manual compaction as the city's own Unix user, not as root or another user. If you set `GC_DOLT_COMPACT_LOCK_ROOT` in the order override's `env`, set the same value in the shell you run `gc dolt compact` from: runs that use different lock directories can compact the same server at once.
 
 ## Disk Preflight
 
@@ -58,6 +61,9 @@ If the post-flatten integrity check detects unexpected data changes, the databas
 |---------|---------|--------|
 | `order.skipped` event for `mol-dog-compactor`, or `compact: disk CRITICAL` from a manual `gc dolt compact` | Disk free below `GC_DOLT_COMPACT_MIN_FREE_BYTES`; new compaction held. The event lists each held database. | Free disk space; compact retries automatically. List held runs with `gc events --type order.skipped --payload-match order_name=mol-dog-compactor`. For a pending-GC marker, run `gc dolt compact --only-db <database>` for that one database, as the `gc doctor` recovery hint describes. |
 | Database appears in quarantine log | Post-flatten integrity check failed; DB flagged for manual review. | See [Recover from Dolt Bloat](/troubleshooting/dolt-bloat-recovery) for manual GC procedure. |
+| `compact: unable to secure lock directory <dir>` or `compact: unable to create lock directory <dir>` | The run could not make its lock directory private: another Unix user owns it, or it cannot be created. The run stopped before touching any database. | Set `GC_DOLT_COMPACT_LOCK_ROOT` to a directory you own, in the order override's `env` and in your shell, or have the directory's owner remove it. |
+| `compact: another compaction already running for <host>:<port> — skipping` on every run | A claim for the endpoint is held or cannot be cleared: `/tmp/gc-dolt-compact-<uid>/<host>-<port>.dir` (or the same name under `GC_DOLT_COMPACT_LOCK_ROOT`), or `/tmp/gc-dolt-compact/<host>-<port>.dir`, which compactors from before the per-user lock root use. A legacy claim the run cannot clear is named on stderr: `compact: legacy lock claim <dir> blocks this run`. So is a directory where the legacy `<host>-<port>.lock` file belongs: `compact: legacy lock path <path> is a directory and blocks this run`. | If the `pid` file in that directory names no running compactor, remove the directory, as its owner (for example with `sudo` for a claim a `sudo gc dolt compact` run left). Under `/tmp/gc-dolt-compact`, also remove the `<host>-<port>.lock` beside it, file or directory, while no compactor is running. |
+| `compact: WARN: unable to open legacy lock file <path>` | The run cannot open the `/tmp/gc-dolt-compact/<host>-<port>.lock` flock file that compactors from before the per-user lock root use, usually a root-owned file that such a compactor left when run with `sudo`. The run goes on and takes the legacy claim without that flock. | When no compactor is running, remove the file. You own `/tmp/gc-dolt-compact`, so you can remove it without `sudo`; the next run creates it again. |
 
 ## See Also
 

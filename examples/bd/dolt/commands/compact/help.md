@@ -146,6 +146,23 @@ gc dolt compact --gc-only --only-db hq
 gc dolt compact --gc-only --dry-run
 ```
 
+## One compaction per server
+
+A run first takes a lock for its Dolt server's host and port. When another
+compaction holds it, the run prints
+`compact: another compaction already running for <host>:<port> — skipping`
+and exits 0 without touching a database. The lock lives in
+`/tmp/gc-dolt-compact-<uid>`, a private directory per Unix user, so it keeps
+apart only compactions run as the same user. Run a manual compaction as the
+city's own Unix user, not as root or another user.
+
+`GC_DOLT_COMPACT_LOCK_ROOT` moves the lock to another absolute path. Every
+run creates that directory when it is missing and sets it to mode 0700, so
+name a directory used for nothing else. Set the same value in the
+`mol-dog-compactor` order's `env` override and in the shell you run
+`gc dolt compact` from: runs that use different lock directories can
+compact the same server at once.
+
 ## Archive level
 
 Every GC the compactor issues passes `--archive-level=0`, which writes classic
