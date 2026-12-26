@@ -1,0 +1,116 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// The supervisor unit carries the controller's non-secret inputs to bd's http
+// credential ladder, so the controller the supervisor runs (in-process http
+// opens, gc-spawned bd, the sessions and gates it starts) authenticates under
+// systemd and launchd too. Paths are absolute; the raw BEADS_HTTP_TOKEN is
+// never written to the unit file.
+func TestSupervisorServiceUnitCarriesHTTPCredentialInputsButNeverTheToken(t *testing.T) {
+	home, cwd := isolateLibraryBackendCredentialEnv(t)
+	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+	t.Setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+	credsFile, caFile := setRelativeLibraryBackendCredentialEnv(t, cwd)
+	want := map[string]string{
+		"BEADS_CREDENTIALS_FILE":   credsFile,
+		"BEADS_HTTP_TOKEN_COMMAND": testLibraryHTTPTokenCommand,
+		"BEADS_HTTP_CA_FILE":       caFile,
+	}
+
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	got := supervisorServiceEnvMap(data.ExtraEnv)
+	for key, value := range want {
+		if got[key] != value {
+			t.Fatalf("ExtraEnv[%s] = %q, want %q without a GC_SUPERVISOR_ENV opt-in", key, got[key], value)
+		}
+	}
+	if _, ok := got["BEADS_HTTP_TOKEN"]; ok {
+		t.Fatal("ExtraEnv carries BEADS_HTTP_TOKEN; the raw bearer must not be persisted in the unit file")
+	}
+
+	systemd, err := renderSupervisorTemplate(supervisorSystemdTemplate, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range want {
+		line := "Environment=" + key + "=" + strconv.Quote(value)
+		if !strings.Contains(systemd, line+"\n") {
+			t.Fatalf("systemd unit missing %s", key)
+		}
+	}
+	launchd, err := renderSupervisorTemplate(supervisorLaunchdTemplate, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range want {
+		entry := "<key>" + key + "</key>\n        <string>" + xmlEscape(value) + "</string>"
+		if !strings.Contains(launchd, entry) {
+			t.Fatalf("launchd plist missing %s", key)
+		}
+	}
+	for name, content := range map[string]string{"systemd": systemd, "launchd": launchd} {
+		if strings.Contains(content, "BEADS_HTTP_TOKEN<") || strings.Contains(content, "BEADS_HTTP_TOKEN=") ||
+			strings.Contains(content, "s3cr3t-bearer-value") {
+			t.Fatalf("%s unit persists BEADS_HTTP_TOKEN", name)
+		}
+		path := filepath.Join(t.TempDir(), "unit-"+name)
+		if err := writeSupervisorServiceFile(path, []byte(content)); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("%s unit written %v, want 0600", name, mode)
+		}
+	}
+}
+
+// A persisted raw token stays the documented GC_SUPERVISOR_ENV opt-in.
+func TestSupervisorServiceUnitPersistsHTTPTokenOnlyByExplicitOptIn(t *testing.T) {
+	home, _ := isolateLibraryBackendCredentialEnv(t)
+	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+	t.Setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+	t.Setenv("BEADS_HTTP_TOKEN", testLibraryHTTPBearer)
+	t.Setenv("GC_SUPERVISOR_ENV", "BEADS_HTTP_TOKEN")
+
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	if got := supervisorServiceEnvMap(data.ExtraEnv)["BEADS_HTTP_TOKEN"]; got != testLibraryHTTPBearer {
+		t.Fatalf("ExtraEnv[BEADS_HTTP_TOKEN] = %q, want the opted-in value", got)
+	}
+}
+
+// Regression pin: with none of the inputs set, the unit gains nothing, even
+// when bd's default credentials file exists (the supervisor resolves that
+// default itself against the HOME the unit already carries).
+func TestSupervisorServiceUnitUnchangedWithoutHTTPCredentialInputs(t *testing.T) {
+	home, _ := isolateLibraryBackendCredentialEnv(t)
+	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+	t.Setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+	writeDefaultBeadsCredentials(t, home)
+
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	got := supervisorServiceEnvMap(data.ExtraEnv)
+	for _, key := range libraryBackendCredentialTestKeys {
+		if value, ok := got[key]; ok {
+			t.Fatalf("ExtraEnv[%s] = %q, want omitted when the shell does not set it", key, value)
+		}
+	}
+}

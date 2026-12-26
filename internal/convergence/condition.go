@@ -240,26 +240,19 @@ type ConditionEnv struct {
 // backed up). An ambient BEADS_CREDENTIALS_FILE wins, because operators already
 // use it to select scoped stores. Otherwise the OS default resolved against the
 // controller's real home is used, and only when it exists — exporting a path
-// that does not resolve would mask bd's own fallback for no gain.
+// that does not resolve would mask bd's own fallback for no gain. Either way
+// the path is absolute (a relative override resolves against the controller's
+// working directory): the gate runs in another directory, and bd keeps its
+// client_credentials token cache beside the file only for an absolute path.
 func conditionBeadsCredentialsFile() string {
-	if path := strings.TrimSpace(os.Getenv("BEADS_CREDENTIALS_FILE")); path != "" {
-		return path
-	}
-	path := doltauth.DefaultCredentialsPath()
-	if path == "" {
-		return ""
-	}
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
-		return ""
-	}
-	return path
+	return doltauth.ResolveCredentialsFile(os.Getenv("BEADS_CREDENTIALS_FILE"))
 }
 
 // Environ returns the environment variable slice for exec.Cmd.
 // Only whitelisted variables: PATH (safe default), HOME, TMPDIR, convergence
 // vars, BEADS_ACTOR (conditionActor), Dolt/Beads connection env, the resolved
-// beads credentials file, and GC_INTEGRATION_REAL_BD when present for
+// beads credentials file, the http store's token command and CA bundle, and
+// GC_INTEGRATION_REAL_BD when present for
 // integration-test bd shims.
 func (ce ConditionEnv) Environ() ([]string, error) {
 	// Use CityPath as HOME to sandbox gate scripts from the
@@ -334,10 +327,21 @@ func (ce ConditionEnv) Environ() ([]string, error) {
 		"GC_DOLT_PORT",
 		"GC_DOLT_USER",
 		"GC_DOLT_PASSWORD",
+		// An http (`bd connect`) store authenticates through bd's credential
+		// ladder: the token command (a helper reference, not a secret) and
+		// the credentials file threaded above. The raw BEADS_HTTP_TOKEN does
+		// not cross the sandbox. The command runs with this sandbox's HOME,
+		// so it must not rely on "~" or $HOME.
+		"BEADS_HTTP_TOKEN_COMMAND",
 	} {
 		if value := os.Getenv(key); value != "" {
 			env = append(env, key+"="+value)
 		}
+	}
+	// The CA bundle the http store's server certificate chains to, with its
+	// path made absolute for the same reason as the credentials file.
+	if ca := doltauth.AbsoluteHostScopedPath(os.Getenv("BEADS_HTTP_CA_FILE")); ca != "" {
+		env = append(env, "BEADS_HTTP_CA_FILE="+ca)
 	}
 
 	return env, nil

@@ -2589,6 +2589,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks first is never promised an atomic transaction the store then
   applies one write at a time.
 
+- **A Beads Cloud (`bd connect`) city authenticates under the supervisor,
+  in agent sessions and in gates.** gc opens an http store in process from
+  the controller's own `BEADS_HTTP_TOKEN` / `BEADS_HTTP_TOKEN_COMMAND` /
+  credentials file, but the systemd/launchd unit `gc start` writes kept none
+  of them, agent sessions got none of them, and gates got no token command
+  or CA bundle, so the supervisor's controller, agents' own `bd` and gate
+  checks reached the server with no credential. The unit now carries
+  `BEADS_CREDENTIALS_FILE`, `BEADS_HTTP_TOKEN_COMMAND` and
+  `BEADS_HTTP_CA_FILE`; sessions of a city with an http scope (the city or
+  any rig) get them plus `BEADS_HTTP_TOKEN` when the controller itself holds
+  one (an explicit `[workspace.env]` or agent value still wins); exec orders
+  of such a city get the two paths; and gates get the token command and CA
+  bundle. Both paths are made absolute, with bd's default credentials file
+  named only when it exists, so every process names the same file and bd's
+  token cache beside it works. The raw `BEADS_HTTP_TOKEN` is never written
+  to the unit file; persisting it stays the `GC_SUPERVISOR_ENV` opt-in.
+
 ## [1.5.3] - 2026-12-16
 
 Gas City 1.5.3 is a hotfix release on the 1.5.2 line. It fixes the five

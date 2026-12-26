@@ -88,3 +88,85 @@ func TestConditionEnvOmitsMissingBeadsCredentialsFile(t *testing.T) {
 		t.Fatalf("BEADS_CREDENTIALS_FILE = %q, want absent when no credentials file exists", got)
 	}
 }
+
+// TestConditionEnvAbsolutizesRelativeBeadsCredentialsFile: bd keeps its
+// client_credentials disk cache beside the credentials file and disables it
+// for a relative path, and a gate runs in another directory than the
+// controller, so a relative operator value must cross the sandbox resolved
+// against the controller's working directory.
+func TestConditionEnvAbsolutizesRelativeBeadsCredentialsFile(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("BEADS_CREDENTIALS_FILE", filepath.Join("conf", "credentials"))
+
+	lookup := environLookup(t, ConditionEnv{BeadID: "bead-1", CityPath: "/city"})
+
+	got := lookup["BEADS_CREDENTIALS_FILE"]
+	if !filepath.IsAbs(got) {
+		t.Fatalf("BEADS_CREDENTIALS_FILE = %q, want an absolute path", got)
+	}
+	if want := filepath.Join(cwd, "conf", "credentials"); !samePathForTest(t, got, want) {
+		t.Fatalf("BEADS_CREDENTIALS_FILE = %q, want %q (relative value resolved against the controller cwd)", got, want)
+	}
+}
+
+// TestConditionEnvCarriesHTTPCredentialInputs: an http (`bd connect`) store
+// authenticates through bd's credential ladder. A gate must get the token
+// command (a helper reference) and the CA bundle the controller names, with
+// the CA path absolute, but never the raw BEADS_HTTP_TOKEN.
+func TestConditionEnvCarriesHTTPCredentialInputs(t *testing.T) {
+	want := writeFakeUserCredentials(t)
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	t.Setenv("BEADS_CREDENTIALS_FILE", "")
+	t.Setenv("BEADS_HTTP_TOKEN", "beads.example.test=s3cr3t-bearer")
+	t.Setenv("BEADS_HTTP_TOKEN_COMMAND", "beads.example.test=/opt/beads/token-helper")
+	t.Setenv("BEADS_HTTP_CA_FILE", "beads.example.test="+filepath.Join("certs", "ca.pem"))
+
+	lookup := environLookup(t, ConditionEnv{BeadID: "bead-1", CityPath: "/city"})
+
+	if got := lookup["BEADS_HTTP_TOKEN_COMMAND"]; got != "beads.example.test=/opt/beads/token-helper" {
+		t.Fatalf("BEADS_HTTP_TOKEN_COMMAND = %q, want the controller's helper", got)
+	}
+	host, path, ok := strings.Cut(lookup["BEADS_HTTP_CA_FILE"], "=")
+	if !ok || host != "beads.example.test" || !samePathForTest(t, path, filepath.Join(cwd, "certs", "ca.pem")) {
+		t.Fatalf("BEADS_HTTP_CA_FILE = %q, want beads.example.test=<cwd>/certs/ca.pem", lookup["BEADS_HTTP_CA_FILE"])
+	}
+	if got := lookup["BEADS_CREDENTIALS_FILE"]; got != want {
+		t.Fatalf("BEADS_CREDENTIALS_FILE = %q, want %q", got, want)
+	}
+	if got, ok := lookup["BEADS_HTTP_TOKEN"]; ok {
+		t.Fatalf("BEADS_HTTP_TOKEN = %q crossed the gate sandbox; the raw bearer must not", got)
+	}
+}
+
+// TestConditionEnvOmitsUnsetHTTPCredentialInputs: nothing is synthesized.
+func TestConditionEnvOmitsUnsetHTTPCredentialInputs(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, key := range []string{"BEADS_CREDENTIALS_FILE", "BEADS_HTTP_TOKEN", "BEADS_HTTP_TOKEN_COMMAND", "BEADS_HTTP_CA_FILE"} {
+		t.Setenv(key, "")
+	}
+
+	lookup := environLookup(t, ConditionEnv{BeadID: "bead-1", CityPath: "/city"})
+
+	for _, key := range []string{"BEADS_CREDENTIALS_FILE", "BEADS_HTTP_TOKEN", "BEADS_HTTP_TOKEN_COMMAND", "BEADS_HTTP_CA_FILE"} {
+		if got, ok := lookup[key]; ok {
+			t.Fatalf("%s = %q, want absent when the controller sets none", key, got)
+		}
+	}
+}
+
+// samePathForTest compares two paths after resolving symlinks, so a temp dir
+// reached through /private (darwin) or another link still matches.
+func samePathForTest(t *testing.T, a, b string) bool {
+	t.Helper()
+	resolve := func(p string) string {
+		dir, base := filepath.Split(p)
+		if real, err := filepath.EvalSymlinks(filepath.Clean(dir)); err == nil {
+			return filepath.Join(real, base)
+		}
+		return filepath.Clean(p)
+	}
+	return resolve(a) == resolve(b)
+}

@@ -176,6 +176,58 @@ func projectedPort(env map[string]string) (int, bool) {
 	return value, true
 }
 
+// ResolveCredentialsFile returns the absolute beads credentials file a child
+// process gc starts must name, given the operator's BEADS_CREDENTIALS_FILE
+// (override). A non-empty override is made absolute against the current
+// working directory. Otherwise bd's default path (DefaultCredentialsPath) is
+// returned, but only when that file exists: exporting a path that does not
+// resolve would only mask bd's own fallback. It returns "" when there is
+// nothing to name.
+//
+// The path must be absolute because the child may run elsewhere (a gate runs
+// with HOME=<city> in the store directory) and because bd keeps its
+// client_credentials token cache beside the credentials file and disables it
+// for a relative path.
+func ResolveCredentialsFile(override string) string {
+	if path := strings.TrimSpace(override); path != "" {
+		return absPath(path)
+	}
+	path := DefaultCredentialsPath()
+	if path == "" {
+		return ""
+	}
+	path = absPath(path)
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+	return path
+}
+
+// AbsoluteHostScopedPath makes the path of a host-scoped "host[:port]=path"
+// value (bd's BEADS_HTTP_CA_FILE syntax) absolute against the current working
+// directory. A value that is empty or not host-scoped is returned trimmed and
+// otherwise unchanged, so bd still refuses a malformed value itself.
+func AbsoluteHostScopedPath(raw string) string {
+	raw = strings.TrimSpace(raw)
+	host, path, ok := strings.Cut(raw, "=")
+	host, path = strings.TrimSpace(host), strings.TrimSpace(path)
+	if !ok || host == "" || path == "" {
+		return raw
+	}
+	return host + "=" + absPath(path)
+}
+
+func absPath(path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return path
+}
+
 // DefaultCredentialsPath returns the default beads credentials file path for the current OS.
 func DefaultCredentialsPath() string {
 	if runtime.GOOS == "windows" {

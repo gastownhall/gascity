@@ -3,7 +3,9 @@ package doltauth
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
@@ -213,4 +215,63 @@ func writeCredentialsFile(t *testing.T, host string, port int, password string) 
 		t.Fatalf("WriteFile(credentials): %v", err)
 	}
 	return path
+}
+
+func TestResolveCredentialsFileMakesOverrideAbsolute(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	got := ResolveCredentialsFile(" " + filepath.Join("conf", "credentials") + " ")
+	if !filepath.IsAbs(got) || filepath.Base(filepath.Dir(got)) != "conf" {
+		t.Fatalf("ResolveCredentialsFile(relative) = %q, want it absolute under the cwd", got)
+	}
+	abs := filepath.Join(cwd, "explicit")
+	if got := ResolveCredentialsFile(abs); got != abs {
+		t.Fatalf("ResolveCredentialsFile(%q) = %q, want it unchanged", abs, got)
+	}
+}
+
+func TestResolveCredentialsFileNamesDefaultOnlyWhenItExists(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("default path resolves from APPDATA on Windows")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if got := ResolveCredentialsFile(""); got != "" {
+		t.Fatalf("ResolveCredentialsFile(\"\") = %q with no default file, want empty", got)
+	}
+	path := filepath.Join(home, ".config", "beads", "credentials")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("[h:1]\npassword = p\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolveCredentialsFile(""); got != path {
+		t.Fatalf("ResolveCredentialsFile(\"\") = %q, want the existing default %q", got, path)
+	}
+}
+
+func TestAbsoluteHostScopedPath(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	abs := filepath.Join(cwd, "ca.pem")
+	for _, tc := range []struct{ in, want string }{
+		{in: "", want: ""},
+		{in: "beads.example.test=" + abs, want: "beads.example.test=" + abs},
+		{in: "beads.example.test:8443=ca.pem", want: "beads.example.test:8443=" + abs},
+		{in: "ca.pem", want: "ca.pem"},
+		{in: "=ca.pem", want: "=ca.pem"},
+		{in: "beads.example.test=", want: "beads.example.test="},
+	} {
+		got := AbsoluteHostScopedPath(tc.in)
+		if tc.in == "beads.example.test:8443=ca.pem" {
+			if host, path, _ := strings.Cut(got, "="); host != "beads.example.test:8443" || !filepath.IsAbs(path) || filepath.Base(path) != "ca.pem" {
+				t.Fatalf("AbsoluteHostScopedPath(%q) = %q, want the path made absolute", tc.in, got)
+			}
+			continue
+		}
+		if got != tc.want {
+			t.Fatalf("AbsoluteHostScopedPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
 }

@@ -403,6 +403,14 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	if err != nil {
 		return TemplateParams{}, fmt.Errorf("agent %q: building session backend env: %w", qualifiedName, err)
 	}
+	// An operator's own [workspace.env], provider or agent value for an http
+	// credential input wins over the controller's; agentEnv merges last.
+	var operatorWorkspaceEnv map[string]string
+	if p.workspace != nil {
+		operatorWorkspaceEnv = p.workspace.Env
+	}
+	withholdOperatorSetLibraryBackendEnv(sessionBackendEnv,
+		expandEnvMap(operatorWorkspaceEnv), expandEnvMap(resolved.Env), expandEnvMap(cfgAgent.Env))
 	for key, value := range sessionBackendEnv {
 		agentEnv[key] = value
 	}
@@ -988,6 +996,22 @@ func suppressStartupPromptForAgent(cfgAgent *config.Agent) bool {
 }
 
 func sessionBackendEnvWithError(cityPath, rigRoot string, rigs []config.Rig) (map[string]string, error) {
+	env, err := sessionScopeBackendEnvWithError(cityPath, rigRoot, rigs)
+	if err != nil {
+		return env, err
+	}
+	// The in-process http lane authenticates from the controller's own
+	// credential ladder; carry its inputs so the session's raw bd and gc bd
+	// reach the same store on the same credential.
+	if err := applyLibraryBackendCredentialEnv(env, cityPath, rigs, true); err != nil {
+		return env, err
+	}
+	return env, nil
+}
+
+// sessionScopeBackendEnvWithError builds the backend env for the session's own
+// bead scope (the city when rigRoot is empty).
+func sessionScopeBackendEnvWithError(cityPath, rigRoot string, rigs []config.Rig) (map[string]string, error) {
 	env := map[string]string{
 		// Suppress bd's built-in Dolt auto-start. The gc controller manages
 		// the server; bd's CLI auto-start launches rogue servers from the

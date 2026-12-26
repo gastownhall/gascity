@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/citylayout"
+	"github.com/gastownhall/gascity/internal/doltauth"
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/pidutil"
@@ -1897,6 +1898,18 @@ var supervisorServiceEnvKeys = map[string]bool{
 	"USER":                                     true,
 	"XDG_CONFIG_HOME":                          true,
 	"XDG_STATE_HOME":                           true,
+
+	// The non-secret inputs to the beads library's http credential ladder,
+	// so the controller's in-process `bd connect` (Beads Cloud) opens, and the
+	// bd, sessions and gates it spawns, authenticate under systemd/launchd
+	// (see bd_env_library_backend_credentials.go). Both paths are made
+	// absolute (normalizeSupervisorServiceCredentialPaths). The unit file is
+	// written 0600 (supervisorServiceFileMode). The raw BEADS_HTTP_TOKEN is
+	// deliberately absent: a secret at rest in the unit is the explicit
+	// GC_SUPERVISOR_ENV opt-in.
+	beadsCredentialsFileEnv:  true,
+	beadsHTTPCAFileEnv:       true,
+	beadsHTTPTokenCommandEnv: true,
 }
 
 var supervisorServiceFixedEnvKeys = map[string]bool{
@@ -1977,6 +1990,7 @@ func supervisorServiceExtraEnv() []supervisorServiceEnvVar {
 			env[key] = val
 		}
 	}
+	normalizeSupervisorServiceCredentialPaths(env)
 	// This process is a Gas City-owned recursive child. Assign the canonical
 	// fixed value after every inherited, explicit, secrets-file, and launchctl
 	// tier so none can re-enable product metrics in the service process.
@@ -1992,6 +2006,21 @@ func supervisorServiceExtraEnv() []supervisorServiceEnvVar {
 		out = append(out, supervisorServiceEnvVar{Name: key, Value: env[key]})
 	}
 	return out
+}
+
+// normalizeSupervisorServiceCredentialPaths makes the beads credentials file
+// and the http CA bundle absolute against the directory `gc start` ran in: the
+// supervisor runs elsewhere, and bd's client_credentials token cache, kept
+// beside the credentials file, is disabled for a relative path. A key no tier
+// set stays unset; the supervisor resolves bd's default credentials file from
+// the HOME the unit already carries.
+func normalizeSupervisorServiceCredentialPaths(env map[string]string) {
+	if value, ok := env[beadsCredentialsFileEnv]; ok {
+		env[beadsCredentialsFileEnv] = doltauth.ResolveCredentialsFile(value)
+	}
+	if value, ok := env[beadsHTTPCAFileEnv]; ok {
+		env[beadsHTTPCAFileEnv] = doltauth.AbsoluteHostScopedPath(value)
+	}
 }
 
 func shouldPersistSupervisorEnv(key string) bool {
