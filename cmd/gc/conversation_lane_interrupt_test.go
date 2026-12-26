@@ -1260,6 +1260,112 @@ func TestLaneInterruptACPRestartOnFailure(t *testing.T) {
 	}
 }
 
+// on_failure restart never replaces a pool worker that has no stored session
+// key and stays busy (#9797), however often the lane retries: its resume
+// would start a fresh conversation. Each attempt interrupts the turn, sees no
+// end and is released, maybe delivered, with one more failure, until the
+// interrupt's start_by passes and the op closes failed{deadline_in_flight}:
+// an interrupt may have reached the agent, and none was seen to end the turn.
+// The worker is neither stopped nor started. One with a stored key is
+// restarted on the first attempt.
+func TestLaneInterruptRestartKeepsBusyKeylessPoolWorker(t *testing.T) {
+	atomic := runtime.TurnCapabilities{Start: runtime.TurnStartRecorded, End: runtime.TurnEndRecorded, Fence: runtime.TurnFenceAtomic, Link: runtime.TurnLinkExact}
+	for _, tc := range []struct {
+		name string
+		key  string // the stored session key; with one, the restart runs
+	}{
+		{name: "keyless, busy"},
+		{name: "keyed, busy", key: "k1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTurnLaneFixture(t, runtime.ProfileACP, func(meta map[string]string) {
+				meta["transport"], meta["command"] = "acp", "claude" // the restart's start resumes the command
+				meta["pool_managed"] = "true"
+				if tc.key != "" {
+					meta["session_key"] = tc.key
+				}
+			})
+			sp := f.laneFixture.sp
+			sp.TurnCapabilityScripts = map[string][]runtime.TurnCapabilities{f.name: {atomic}}
+			sp.TurnScripts = map[string][]string{f.name: {"t1"}} // t1 never ends
+			st := f.laneStore(t)
+			op := f.propose(t, st, opjournal.Request{
+				Conversation: f.id, Kind: opjournal.KindInterrupt, Executor: opjournal.ExecutorLane, ClientKey: "stop:1:t1",
+				Producer: opjournal.Producer{Principal: "operator", Actor: opjournal.ActorOperator},
+				Scope:    opjournal.Scope{Kind: opjournal.ScopeSession, Generation: 1, Turn: "t1"},
+				Policy:   opjournal.Policy{Interrupt: opjournal.InterruptPolicy{OnFailure: opjournal.OnFailureRestart}},
+			})
+			sp.Calls = nil
+			l := f.lane(t, st)
+			calls := func() []string {
+				var out []string
+				for _, c := range sp.SnapshotCalls() {
+					switch c.Method {
+					case "InterruptTurn":
+						out = append(out, c.Method+"("+c.Key+"):"+c.Value)
+					case "Stop", "Start":
+						out = append(out, c.Method)
+					}
+				}
+				return out
+			}
+			// pass runs one lane pass and returns the op as it recorded it.
+			pass := func() opjournal.Op {
+				e, v := f.exec(t, st)
+				e.turns = func() (worker.TurnHandle, error) {
+					return laneStubTurns{
+						caps: worker.TurnCapabilities{TurnCapabilities: atomic, Source: worker.TurnSourceProtocol, Interrupt: runtime.TurnInterruptKeystroke},
+						read: func(context.Context) (runtime.TurnHistory, error) {
+							return runtime.TurnHistory{Current: runtime.TurnState{TurnID: "t1"}}, nil
+						},
+					}, nil
+				}
+				if _, err := l.Pass(context.Background(), v, e); err != nil {
+					t.Fatalf("Pass: %v", err)
+				}
+				return f.get(t, st, op.ID)
+			}
+
+			got := pass()
+			if tc.key != "" {
+				assertOutcome(t, got, opjournal.ArmSucceeded, "", "t1", opjournal.DegradationRestartedAfterFailedInterrupt)
+				if c, want := calls(), []string{"InterruptTurn(t1):sent", "Stop", "Start"}; !slices.Equal(c, want) {
+					t.Fatalf("calls = %v, want %v: the turn interrupted, then the runtime restarted", c, want)
+				}
+				return
+			}
+			// The lane decides when the op is retried and when it closes; the
+			// test only moves the clock past each retry_at.
+			var want []string
+			for n := 1; got.Status != opjournal.StatusClosed; n++ {
+				if n > opjournal.MaxFailures {
+					t.Fatalf("op %s after %d attempts, want it closed by then", got.Status, got.Attempt)
+				}
+				want = append(want, "InterruptTurn(t1):sent")
+				if got.Status != opjournal.StatusAccepted || got.Attempt != n || got.MaybeDelivered != n || got.Failures != n || !strings.HasPrefix(got.LastError, "unknown") {
+					t.Fatalf("attempt %d: op %s attempt %d maybe_delivered %d failures %d last error %q, want it released, its outcome unknown",
+						n, got.Status, got.Attempt, got.MaybeDelivered, got.Failures, got.LastError)
+				}
+				if c := calls(); !slices.Equal(c, want) {
+					t.Fatalf("attempt %d: calls = %v, want %v: interrupted again, never stopped or started", n, c, want)
+				}
+				if !sp.IsRunning(f.name) {
+					t.Fatalf("attempt %d: the worker is not running", n)
+				}
+				f.pastRetry(t, st, op.ID)
+				got = pass()
+			}
+			assertOutcome(t, got, opjournal.ArmFailed, opjournal.ReasonDeadlineInFlight, "", "")
+			if len(want) < 2 {
+				t.Fatalf("%d attempts, want the interrupt retried", len(want))
+			}
+			if c := calls(); !slices.Equal(c, want) || !sp.IsRunning(f.name) {
+				t.Fatalf("calls = %v (running %t), want %v and the worker still running", c, sp.IsRunning(f.name), want)
+			}
+		})
+	}
+}
+
 // The interrupt handle's resolution sends nothing: a session gone closes
 // the op skipped{stale}, and any other error releases it, nothing sent.
 func TestLaneInterruptHandleResolution(t *testing.T) {
