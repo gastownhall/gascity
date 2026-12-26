@@ -3527,6 +3527,7 @@ func ensureNudgePoller(cityPath, agentName, sessionName string) error {
 // never reads as that session's leaked process.
 func newNudgePollerCommand(exe string, environ []string, cityPath, sessionName, agentName string) *exec.Cmd {
 	cmd := exec.Command(exe, nudgepoller.CommandArgs(cityPath, sessionName, agentName)...)
+	cmd.Dir = cityPath
 	cmd.Env = nudgepoller.ChildEnv(environ)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
