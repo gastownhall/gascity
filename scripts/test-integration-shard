@@ -135,6 +135,7 @@ cmd_gc_integration_tests=(
   TestCapstoneIntegrationRealMinter
   TestCityRestoreRoundTripsAManagedDoltSplitWithItsWisps
   TestCmdGCIntegrationNudgeStatusPreservesAvailableStore
+  TestControlReadyScanReadsARealDoltLedgerOnlyAfterAWrite
   TestControllerDiscoversAddedCronOrderWithoutRestart
   TestGcBdBurnAndWispGCJudgesReadRealBd
   TestGcBdBurnJudgeCoversAProxiedServerCascade
