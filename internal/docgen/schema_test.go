@@ -30,6 +30,7 @@ func defProperties(t *testing.T, raw map[string]interface{}, defName string) map
 }
 
 func TestGenerateCitySchema(t *testing.T) {
+	chdirModuleRootForBazel(t)
 	s, err := GenerateCitySchema()
 	if err != nil {
 		t.Fatalf("GenerateCitySchema: %v", err)
@@ -64,6 +65,7 @@ func TestGenerateCitySchema(t *testing.T) {
 }
 
 func TestCitySchemaDescriptions(t *testing.T) {
+	chdirModuleRootForBazel(t)
 	s, err := GenerateCitySchema()
 	if err != nil {
 		t.Fatalf("GenerateCitySchema: %v", err)
@@ -92,6 +94,7 @@ func TestCitySchemaDescriptions(t *testing.T) {
 }
 
 func TestCitySchemaCommandTemplateDescriptions(t *testing.T) {
+	chdirModuleRootForBazel(t)
 	s, err := GenerateCitySchema()
 	if err != nil {
 		t.Fatalf("GenerateCitySchema: %v", err)
@@ -131,6 +134,7 @@ func TestCitySchemaCommandTemplateDescriptions(t *testing.T) {
 }
 
 func TestCitySchemaAttachmentListFieldsRemainTombstones(t *testing.T) {
+	chdirModuleRootForBazel(t)
 	s, err := GenerateCitySchema()
 	if err != nil {
 		t.Fatalf("GenerateCitySchema: %v", err)
@@ -167,6 +171,7 @@ func TestCitySchemaAttachmentListFieldsRemainTombstones(t *testing.T) {
 }
 
 func TestCitySchemaOrderOverrideIncludesLegacyGateAlias(t *testing.T) {
+	chdirModuleRootForBazel(t)
 	s, err := GenerateCitySchema()
 	if err != nil {
 		t.Fatalf("GenerateCitySchema: %v", err)
@@ -197,6 +202,7 @@ func TestCitySchemaOrderOverrideIncludesLegacyGateAlias(t *testing.T) {
 // lacked omitempty. Real cities use [imports.*] (PackV2) and ship without
 // any [[agent]] block; the schema must reflect that.
 func TestCitySchemaCityAgentNotRequired(t *testing.T) {
+	chdirModuleRootForBazel(t)
 	s, err := GenerateCitySchema()
 	if err != nil {
 		t.Fatalf("GenerateCitySchema: %v", err)
@@ -223,6 +229,7 @@ func TestCitySchemaCityAgentNotRequired(t *testing.T) {
 }
 
 func TestCitySchemaOmitsLegacyPackSourceSurface(t *testing.T) {
+	chdirModuleRootForBazel(t)
 	s, err := GenerateCitySchema()
 	if err != nil {
 		t.Fatalf("GenerateCitySchema: %v", err)
@@ -249,6 +256,7 @@ func TestCitySchemaOmitsLegacyPackSourceSurface(t *testing.T) {
 }
 
 func TestPublicImportSchemaOnlyExposesSourceAndVersion(t *testing.T) {
+	chdirModuleRootForBazel(t)
 	for _, tc := range []struct {
 		name     string
 		generate func() (interface{}, error)
@@ -271,7 +279,7 @@ func TestPublicImportSchemaOnlyExposesSourceAndVersion(t *testing.T) {
 			}
 
 			props := defProperties(t, raw, "Import")
-			for _, want := range []string{"source", "version"} {
+			for _, want := range []string{"source", "version", "agents_exclude"} {
 				if _, ok := props[want]; !ok {
 					t.Fatalf("Import schema missing public field %q in %v", want, props)
 				}
@@ -281,8 +289,8 @@ func TestPublicImportSchemaOnlyExposesSourceAndVersion(t *testing.T) {
 					t.Fatalf("Import schema exposes compatibility field %q in %v", hidden, props)
 				}
 			}
-			if len(props) != 2 {
-				t.Fatalf("Import schema properties = %v, want exactly source and version", props)
+			if len(props) != 3 {
+				t.Fatalf("Import schema properties = %v, want exactly source, version and agents_exclude", props)
 			}
 
 			defs := raw["$defs"].(map[string]interface{})
@@ -296,6 +304,7 @@ func TestPublicImportSchemaOnlyExposesSourceAndVersion(t *testing.T) {
 }
 
 func TestGeneratePackSchema(t *testing.T) {
+	chdirModuleRootForBazel(t)
 	s, err := GeneratePackSchema()
 	if err != nil {
 		t.Fatalf("GeneratePackSchema: %v", err)
@@ -320,6 +329,7 @@ func TestGeneratePackSchema(t *testing.T) {
 }
 
 func TestPackSchemaPackMetaRequired(t *testing.T) {
+	chdirModuleRootForBazel(t)
 	s, err := GeneratePackSchema()
 	if err != nil {
 		t.Fatalf("GeneratePackSchema: %v", err)
@@ -349,6 +359,7 @@ func TestPackSchemaPackMetaRequired(t *testing.T) {
 }
 
 func TestPackSchemaAliasFieldHidden(t *testing.T) {
+	chdirModuleRootForBazel(t)
 	s, err := GeneratePackSchema()
 	if err != nil {
 		t.Fatalf("GeneratePackSchema: %v", err)
@@ -490,7 +501,55 @@ func TestAddGoCommentsFilteredSkipsUntrackedTopLevelDirs(t *testing.T) {
 	}
 }
 
+// TestGitTrackedTopLevelDirsRequiresRepoRoot pins the condition behind the
+// intermittent TestSchemaFreshness failure (ga-1oomkms1, tracker ga-6a24iyhf).
+// A Bazel runfiles tree can sit at an untracked path inside an enclosing git
+// repository (a local execroot whose .git points at a worktree). There
+// `git rev-parse --git-dir` succeeds, but `git ls-tree -d --name-only HEAD`
+// lists only the cwd-relative subtree, exits 0, and prints nothing. The
+// lookup must not report that empty answer as usable: addGoCommentsFiltered
+// would then skip every directory, and the schema and config reference would
+// be generated without a single Go doc comment (0.03s instead of ~3s) and
+// differ from the committed files.
+func TestGitTrackedTopLevelDirsRequiresRepoRoot(t *testing.T) {
+	gitOK(t)
+	repo := t.TempDir()
+
+	runGit(t, repo, "init", "-q", "-b", "main")
+	runGit(t, repo, "config", "user.email", "test@example.com")
+	runGit(t, repo, "config", "user.name", "test")
+	runGit(t, repo, "config", "commit.gpgsign", "false")
+
+	if err := os.MkdirAll(filepath.Join(repo, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "pkg", "widget.go"), []byte("package pkg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "pkg")
+	runGit(t, repo, "commit", "-q", "-m", "add pkg")
+
+	t.Run("repo top level filters by tracked dirs", func(t *testing.T) {
+		tracked, ok := gitTrackedTopLevelDirs(repo)
+		if !ok || !tracked["pkg"] {
+			t.Fatalf("gitTrackedTopLevelDirs(repo root) = %v, %v; want usable set containing pkg", tracked, ok)
+		}
+	})
+
+	t.Run("untracked subdirectory of a repo is not a usable filter", func(t *testing.T) {
+		nested := filepath.Join(repo, "bazel-out", "runfiles", "_main")
+		if err := os.MkdirAll(filepath.Join(nested, "internal", "config"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		tracked, ok := gitTrackedTopLevelDirs(nested)
+		if ok {
+			t.Fatalf("gitTrackedTopLevelDirs(untracked subdir) = %v, true; want unusable so every visible directory is walked", tracked)
+		}
+	})
+}
+
 func TestCitySchemaAgentDefinition(t *testing.T) {
+	chdirModuleRootForBazel(t)
 	s, err := GenerateCitySchema()
 	if err != nil {
 		t.Fatalf("GenerateCitySchema: %v", err)

@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
-	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // TestSeamsLifecycle drives the subprocess provider through the de-conflated
@@ -22,7 +21,7 @@ func TestSeamsLifecycle(t *testing.T) {
 	ctx := context.Background()
 
 	place, err := rt.Provision(ctx, "seam", runtime.ProvisionRequest{
-		Config: runtime.Config{Command: "sleep 3600"},
+		Config: runtime.Config{Command: cmdSleepLong},
 	})
 	if err != nil {
 		t.Fatalf("provision: %v", err)
@@ -40,7 +39,7 @@ func TestSeamsLifecycle(t *testing.T) {
 
 	// A duplicate Provision of a live session is rejected (←Start ErrSessionExists).
 	if _, err := rt.Provision(ctx, "seam", runtime.ProvisionRequest{
-		Config: runtime.Config{Command: "sleep 3600"},
+		Config: runtime.Config{Command: cmdSleepLong},
 	}); !errors.Is(err, runtime.ErrSessionExists) {
 		t.Fatalf("duplicate Provision err = %v; want ErrSessionExists", err)
 	}
@@ -115,7 +114,7 @@ func TestSeamsInterrupt(t *testing.T) {
 	// lands. (Interrupt is single-shot with no retry/escalation, unlike Stop's
 	// SIGTERM→SIGKILL, which is why only this verb was exposed to the race.)
 	place, err := rt.Provision(ctx, "intr", runtime.ProvisionRequest{
-		Config: runtime.Config{Command: "exec sleep 3600"},
+		Config: runtime.Config{Command: cmdSleepLongExec},
 	})
 	if err != nil {
 		t.Fatalf("provision: %v", err)
@@ -131,10 +130,11 @@ func TestSeamsInterrupt(t *testing.T) {
 	}
 
 	// Death is now deterministic, but reaping (SIGINT delivery + cmd.Wait closing
-	// sc.done) still races the scheduler, so poll up to the shared exec-race floor
+	// sc.done) still races the scheduler, so poll up to this package's hang
+	// budget (derived from the shared exec-race floor, see hangbudget_test.go)
 	// rather than asserting a constant. The ceiling is a safety margin, not the
 	// subject under test: we prove Interrupt delegates, not that it lands within N.
-	deadline := time.Now().Add(testutil.ExecRaceTimeout)
+	deadline := time.Now().Add(hangBudget)
 	for {
 		alive, _ := place.IsRunning(ctx)
 		if !alive {
@@ -163,7 +163,7 @@ func TestSeamsStage(t *testing.T) {
 	}
 
 	place, err := rt.Provision(ctx, "stage", runtime.ProvisionRequest{
-		Config: runtime.Config{Command: "sleep 3600", WorkDir: work},
+		Config: runtime.Config{Command: cmdSleepLong, WorkDir: work},
 	})
 	if err != nil {
 		t.Fatalf("provision: %v", err)
@@ -208,5 +208,24 @@ func TestSeamsTransportShape(t *testing.T) {
 	}
 	if err := tp.Attach(context.Background(), nil, "x"); err == nil {
 		t.Fatal("Attach should be unsupported for subprocess")
+	}
+}
+
+// ListRunning is complete: a socket that cannot be classified makes the
+// listing partial instead of dropping the name, so an error-free listing is
+// proof of absence.
+// Kills: the attestation missing from the provider, so absence stays
+// unattested for acp and subprocess cities.
+func TestListRunningIsAttested(t *testing.T) {
+	if !runtime.ListRunningAttested(&Provider{}) {
+		t.Error("*Provider does not attest ListRunning")
+	}
+}
+
+// Kills: the attestation lost behind the seam adapter, which production
+// constructs.
+func TestCutoverForwardsListingAttestation(t *testing.T) {
+	if sp := seamBack(&Provider{}); !runtime.ListRunningAttested(sp) {
+		t.Errorf("%T does not forward the listing attestation", sp)
 	}
 }

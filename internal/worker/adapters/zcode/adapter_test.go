@@ -1,3 +1,9 @@
+//go:build unix
+
+// The adapter under test is a bash script driven through a POSIX pty, and the
+// harness places each run in its own process group with Setpgid. Both are the
+// substance of the test rather than scaffolding around it.
+
 package zcode_test
 
 import (
@@ -8,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -78,6 +85,10 @@ if os.environ.get("STUB_BAD_JSON"):
 rc = int(os.environ.get("STUB_RC", "0"))
 if rc:
     sys.stderr.write("stub failure\n")
+    # STUB_STDERR_LINES pads the failure with that many more stderr lines.
+    pad = int(os.environ.get("STUB_STDERR_LINES", "0"))
+    if pad:
+        sys.stderr.write(("x" * 63 + "\n") * pad)
     sys.exit(rc)
 
 # Fail only when resuming, to exercise the stale-sid recovery path.
@@ -369,6 +380,58 @@ func (s *session) signal(sig syscall.Signal) {
 	}
 }
 
+// freeze stops the adapter's whole process group: signals sent meanwhile stay
+// pending, and nothing the adapter does is observable until thaw. Tests reach
+// it through sendWhileStarved, which says where a stop stands in for a starved
+// runner and where it does not.
+func (s *session) freeze() {
+	s.t.Helper()
+	if err := syscall.Kill(-s.cmd.Process.Pid, syscall.SIGSTOP); err != nil {
+		s.t.Fatalf("freeze adapter: %v\nadapter output so far:\n%s", err, s.output())
+	}
+}
+
+// thaw resumes an adapter stopped by freeze.
+func (s *session) thaw() {
+	s.t.Helper()
+	if err := syscall.Kill(-s.cmd.Process.Pid, syscall.SIGCONT); err != nil {
+		s.t.Fatalf("thaw adapter: %v\nadapter output so far:\n%s", err, s.output())
+	}
+}
+
+// sendWhileStarved writes line to an adapter held off the CPU for starve, the
+// way a loaded runner holds it, then lets it run: the adapter can act on the
+// line only once that long has passed. Starvation is the one condition under
+// which a test's wall-clock assumptions ("by now the adapter has read the
+// line", "by now the turn has started") break, so a test that claims to hold
+// under load has to produce it on purpose.
+//
+// A stop produces it only on Linux, where it aborts the adapter's blocked read
+// before the read takes a byte (ERESTARTSYS), so the line waits in the pipe as
+// it would for a starved adapter. On macOS a stop is a Mach task suspension,
+// which parks a thread only on its way back to user mode, and a signal sent
+// meanwhile stays pending (xnu stop(), thread_hold()). So the idle wait's
+// one-byte read still completes when the line lands, taking its first byte, and
+// the read's 1 s timer fires while the thread is parked. bash 3.2 (/bin/bash on
+// macOS, and the Mac CI lane) runs `read -t` on a SIGALRM handler that longjmps
+// out of the builtin, so at thaw the byte the kernel already handed over is
+// discarded and the prompt arrives as "irst prompt" (ga-4kwlwn0y). That is the
+// timer-edge loss zcode-repl's drain calls unrecoverable, which a stop turns
+// from a microsecond window into a near-certainty. Off Linux the line is simply
+// sent: every caller follows it with a lifecycle wait, and that wait, not the
+// stop, is what keeps the test right.
+func (s *session) sendWhileStarved(line string, starve time.Duration) {
+	s.t.Helper()
+	if runtime.GOOS != "linux" {
+		s.send(line)
+		return
+	}
+	s.freeze()
+	s.send(line)
+	time.Sleep(starve)
+	s.thaw()
+}
+
 // adapterWaitBudget bounds every lifecycle wait in this suite. Generous on
 // purpose: it is a deadlock guard, not a timing assertion, and a loaded machine
 // must not turn a slow turn into a failure.
@@ -432,10 +495,27 @@ func (s *session) closeAndWait() (string, int) {
 	return s.wait()
 }
 
+// wait reaps the adapter. Like every other lifecycle wait in this suite it is
+// bounded by adapterWaitBudget: an adapter that never exits used to block here
+// until the package's go-test timeout (observed once as a 20-minute hang on a
+// host at load ~337), with no record of what the adapter was doing. Now the
+// adapter's group is killed and the test fails with its output.
 func (s *session) wait() (string, int) {
 	s.t.Helper()
+	waited := make(chan error, 1)
+	go func() { waited <- s.cmd.Wait() }()
+	var waitErr error
+	select {
+	case waitErr = <-waited:
+	case <-time.After(adapterWaitBudget):
+		_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
+		<-waited
+		<-s.done
+		s.t.Fatalf("adapter did not exit within %s; killed its process group.\nstdout:\n%s\nstderr:\n%s",
+			adapterWaitBudget, s.output(), s.errOut.String())
+	}
 	code := 0
-	if err := s.cmd.Wait(); err != nil {
+	if err := waitErr; err != nil {
 		var exitErr *exec.ExitError
 		if !asExitError(err, &exitErr) {
 			s.t.Fatalf("wait adapter: %v", err)
@@ -556,8 +636,15 @@ func TestIdleSeparatedPromptsStaySeparate(t *testing.T) {
 
 	h := newHarness(t, nil)
 	s := h.start()
-	s.send("first prompt")
-	time.Sleep(2500 * time.Millisecond)
+	s.waitForTurns(0)
+	// A loaded runner can hold the adapter off the CPU for longer than any
+	// fixed idle gap: starve it for one, and still require the prompts apart.
+	s.sendWhileStarved("first prompt", 2500*time.Millisecond)
+	// The second prompt goes in only once the first turn has finished: that is
+	// the adapter being idle, whatever the clock says. Sent on a timer instead,
+	// it lands inside the first prompt's burst on a slow runner and is rightly
+	// coalesced into it.
+	s.waitForTurns(1)
 	s.send("second prompt")
 	s.waitForTurns(2)
 	if _, code := s.closeAndWait(); code != 0 {
@@ -876,6 +963,258 @@ func TestFailingTurnPrintsErrorAndMarker(t *testing.T) {
 	}
 }
 
+// report_stderr reads only its 300-character excerpt. Folding the newlines of
+// the whole stderr first is quadratic in bash: a 16 MiB stderr held the
+// adapter inside that one expansion for well over a minute, with no ready
+// marker and its TERM trap deferred until the expansion finished.
+func TestALargeTurnStderrIsExcerptedPromptly(t *testing.T) {
+	t.Parallel()
+
+	const padLines = 262144 // 64-byte lines: 16 MiB of stderr
+	h := newHarness(t, map[string]string{"STUB_RC": "3", "STUB_STDERR_LINES": fmt.Sprint(padLines)})
+	s := h.start()
+	s.send("one")
+	s.waitForTurns(1)
+	out, code := s.closeAndWait()
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0:\n%s", code, out)
+	}
+
+	raw := "stub failure\n" + strings.Repeat(strings.Repeat("x", 63)+"\n", 5)
+	want := "zcode-repl stderr: " + strings.ReplaceAll(raw[:300], "\n", " ") + "\n"
+	if !strings.Contains(out, want) {
+		t.Fatalf("stderr excerpt is not the first 300 characters, newlines folded; want %q in:\n%s", want, out)
+	}
+}
+
+// bash 5.2 checks a read's -t timer again after storing the byte it read, so a
+// byte that lands as the idle wait's timer expires comes back with status 142
+// and the byte in the variable. The race is microseconds wide, so a BASH_ENV
+// shim makes every idle-wait byte arrive that way: the adapter must keep it.
+func TestAnIdleWaitTimeoutThatHandsBackAByteKeepsIt(t *testing.T) {
+	t.Parallel()
+
+	shim := filepath.Join(t.TempDir(), "late-timer.bash")
+	// The idle wait is the one timed read into "line". IFS is empty inside
+	// the call, so test each argument rather than a joined "$*".
+	const lateTimer = `read() {
+    local arg timed=0
+    for arg in "$@"; do [[ "$arg" == -t ]] && timed=1; done
+    if (( timed )) && [[ "${!#}" == line ]]; then
+        builtin read -r -n 1 line
+        local rc=$?
+        if (( rc == 0 )) && [[ -n "$line" ]]; then return 142; fi
+        return "$rc"
+    fi
+    builtin read "$@"
+}
+`
+	if err := os.WriteFile(shim, []byte(lateTimer), 0o644); err != nil {
+		t.Fatalf("write shim: %v", err)
+	}
+
+	h := newHarness(t, map[string]string{"BASH_ENV": shim})
+	s := h.start()
+	s.send("hello world")
+	s.waitForTurns(1)
+	if _, code := s.closeAndWait(); code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+	if got := h.prompts(); !equalStrings(got, []string{"hello world"}) {
+		t.Fatalf("prompts = %q, want [\"hello world\"]", got)
+	}
+}
+
+// TestABash32IdleWaitTimeoutIsNotEndOfInput pins the idle wait against the
+// shape bash 3.2 (/bin/bash on stock macOS) gives a timed-out read: status 1,
+// the same as end of input, with the variable left unassigned. The shim
+// replays that shape on a real timeout, so the test runs on any bash, and
+// announces each one; taking it for end of input ends the session after one
+// idle IDLE_WAKE_SECS, before the second announcement.
+func TestABash32IdleWaitTimeoutIsNotEndOfInput(t *testing.T) {
+	t.Parallel()
+
+	shim := filepath.Join(t.TempDir(), "bash32-timeout.bash")
+	const bash32Timeout = `read() {
+    local arg timed=0
+    for arg in "$@"; do [[ "$arg" == -t ]] && timed=1; done
+    if (( timed )) && [[ "${!#}" == line ]]; then
+        builtin read "$@"
+        local rc=$?
+        # A timeout in either shape: bash >= 4's, or 3.2's own when this runs
+        # under 3.2.
+        if [[ -z "${line-}" ]] && { (( rc > 128 )) || { (( rc == 1 )) && [[ -z "${line+set}" ]]; }; }; then
+            shim_idle_wakes=$(( ${shim_idle_wakes:-0} + 1 ))
+            printf 'shim idle wake %s\n' "$shim_idle_wakes"
+            unset line
+            return 1
+        fi
+        return "$rc"
+    fi
+    builtin read "$@"
+}
+`
+	if err := os.WriteFile(shim, []byte(bash32Timeout), 0o644); err != nil {
+		t.Fatalf("write shim: %v", err)
+	}
+
+	h := newHarness(t, map[string]string{"BASH_ENV": shim})
+	s := h.start()
+	// Two emulated timeouts in a row: the first did not end the session.
+	s.waitForOutput("shim idle wake 2", 20*time.Second)
+	if !s.alive() {
+		t.Fatalf("adapter took an idle read timeout for end of input and exited:\n%s", s.output())
+	}
+	s.send("after idle")
+	s.waitForTurns(1)
+	if _, code := s.closeAndWait(); code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+	if got := h.prompts(); !equalStrings(got, []string{"after idle"}) {
+		t.Fatalf("prompts = %q, want [\"after idle\"]", got)
+	}
+}
+
+// TestAnIdleWaitReadErrorEndsTheSession proves a read that fails outright is
+// end of input, not an idle timeout. A failed read returns status 1 with the
+// variable unassigned on every bash — the same shape bash 3.2 gives a timeout
+// — but it fails at once, without waiting out the timer, so the adapter must
+// exit rather than retry it in a hot loop. The shim fails the idle wait the
+// way bash 3.2 fails a read from a bad descriptor.
+func TestAnIdleWaitReadErrorEndsTheSession(t *testing.T) {
+	t.Parallel()
+
+	shim := filepath.Join(t.TempDir(), "read-error.bash")
+	const readError = `read() {
+    local arg timed=0
+    for arg in "$@"; do [[ "$arg" == -t ]] && timed=1; done
+    if (( timed )) && [[ "${!#}" == line ]]; then
+        echo "read: read error: 0: Input/output error" >&2
+        return 1
+    fi
+    builtin read "$@"
+}
+`
+	if err := os.WriteFile(shim, []byte(readError), 0o644); err != nil {
+		t.Fatalf("write shim: %v", err)
+	}
+
+	h := newHarness(t, map[string]string{"BASH_ENV": shim})
+	s := h.start()
+	// wait fails the test if the adapter is still retrying after
+	// adapterWaitBudget.
+	if _, code := s.wait(); code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+	if got := h.prompts(); len(got) != 0 {
+		t.Fatalf("prompts = %q, want none", got)
+	}
+}
+
+// The drain's one-byte peek has the same bash 5.2 race as the idle wait: a
+// byte that lands as the drain timer expires comes back with status 142 and
+// the byte in the variable. The newline is no exception — bash checks the
+// timer once more after the loop that consumed it, so a blank interior line
+// landing at the deadline is consumed with status 142 too. Dropping either
+// splits one prompt into two, one of them missing a byte. The shim makes every
+// peek return that way: it reads with the caller's own arguments minus the
+// timer, and reports any read that consumed input as having timed out, which
+// is what bash 5.2 does when the timer expires right after the byte arrives.
+func TestADrainPeekTimeoutThatHandsBackAByteKeepsIt(t *testing.T) {
+	t.Parallel()
+
+	const lateTimer = `read() {
+    local arg timed=0 skip=0
+    local -a untimed=()
+    for arg in "$@"; do
+        if (( skip )); then skip=0; continue; fi
+        if [[ "$arg" == -t ]]; then timed=1; skip=1; continue; fi
+        untimed+=("$arg")
+    done
+    if (( timed )) && [[ "${!#}" == peek ]]; then
+        builtin read "${untimed[@]}"
+        local rc=$?
+        if (( rc == 0 )); then return 142; fi
+        return "$rc"
+    fi
+    builtin read "$@"
+}
+`
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "next line's first byte", body: "line one\nline two\nline three"},
+		{name: "blank interior line", body: "paragraph one\n\nparagraph two"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			shim := filepath.Join(t.TempDir(), "late-drain-timer.bash")
+			if err := os.WriteFile(shim, []byte(lateTimer), 0o644); err != nil {
+				t.Fatalf("write shim: %v", err)
+			}
+			h := newHarness(t, map[string]string{"BASH_ENV": shim})
+			if _, code := h.run(tc.body + "\n"); code != 0 {
+				t.Fatalf("exit code = %d, want 0", code)
+			}
+			if got := h.prompts(); !equalStrings(got, []string{tc.body}) {
+				t.Fatalf("prompts = %q, want [%q]", got, tc.body)
+			}
+		})
+	}
+}
+
+// TestABash32DrainPeekTimeoutEndsOnlyTheBurst pins the drain against the shape
+// bash 3.2 (/bin/bash on stock macOS) gives a timed-out read: status 1, the
+// same as end of input and a read error. All three mean the burst is over, and
+// none of them may cost the prompt in hand or the session. The shim replays
+// that shape on a real timeout, so the test runs on any bash, and announces
+// it. A byte 3.2 takes off the fd as its timer fires is gone before the script
+// regains control, so there is no byte to recover on that shell.
+func TestABash32DrainPeekTimeoutEndsOnlyTheBurst(t *testing.T) {
+	t.Parallel()
+
+	shim := filepath.Join(t.TempDir(), "bash32-drain-timeout.bash")
+	const bash32Timeout = `read() {
+    local arg timed=0
+    for arg in "$@"; do [[ "$arg" == -t ]] && timed=1; done
+    if (( timed )) && [[ "${!#}" == peek ]]; then
+        builtin read "$@"
+        local rc=$?
+        # A timeout in either shape: bash >= 4's, or 3.2's own when this runs
+        # under 3.2.
+        if [[ -z "${peek-}" ]] && (( rc > 128 || rc == 1 )); then
+            printf 'shim drain timeout\n'
+            return 1
+        fi
+        return "$rc"
+    fi
+    builtin read "$@"
+}
+`
+	if err := os.WriteFile(shim, []byte(bash32Timeout), 0o644); err != nil {
+		t.Fatalf("write shim: %v", err)
+	}
+
+	h := newHarness(t, map[string]string{"BASH_ENV": shim})
+	s := h.start()
+	s.send("first burst\nstill first")
+	s.waitForTurns(1)
+	if !strings.Contains(s.output(), "shim drain timeout") {
+		t.Fatalf("the drain never timed out through the shim:\n%s", s.output())
+	}
+	s.send("second burst")
+	s.waitForTurns(2)
+	if _, code := s.closeAndWait(); code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+	want := []string{"first burst\nstill first", "second burst"}
+	if got := h.prompts(); !equalStrings(got, want) {
+		t.Fatalf("prompts = %q, want %q", got, want)
+	}
+}
+
 func TestUnparsableResponseIsReported(t *testing.T) {
 	t.Parallel()
 
@@ -1094,12 +1433,19 @@ func TestFiveConsecutiveFailuresBailWithoutMarker(t *testing.T) {
 func TestInterruptMidTurnContinuesTheLoop(t *testing.T) {
 	t.Parallel()
 
-	h := newHarness(t, map[string]string{"STUB_SLEEP": "5", "STUB_SID": "sess_int"})
+	// STUB_SLEEP is only a ceiling here: the turn is held open until the
+	// interrupt kills it, so how late the interrupt arrives cannot let the turn
+	// finish on its own and turn the test into a race against the stub.
+	h := newHarness(t, map[string]string{"STUB_SLEEP": "60", "STUB_SID": "sess_int"})
 	s := h.start()
-	s.send("slow turn")
-	time.Sleep(3 * time.Second) // inside the stub's sleep
+	s.waitForTurns(0)
+	// A loaded runner can delay the turn's start by seconds: starve the adapter
+	// across the moment a fixed delay would have interrupted, and still
+	// interrupt only a turn that is in flight.
+	s.sendWhileStarved("slow turn", 3*time.Second)
+	s.waitForOutput("zcode-repl turn in flight", adapterWaitBudget)
 	s.signal(syscall.SIGINT)
-	time.Sleep(2 * time.Second)
+	s.waitForFailures(1)
 
 	if !s.alive() {
 		t.Fatalf("adapter exited on SIGINT; it must absorb it:\n%s", s.output())
@@ -1198,6 +1544,71 @@ func TestTerminateExitsCleanly(t *testing.T) {
 	s.signal(syscall.SIGTERM)
 	if _, code := s.wait(); code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
+	}
+}
+
+// TERM must end the session even when it lands after bash's last trap check
+// for the idle wait's read and before read(2) blocks. bash runs a trap only
+// between commands, or when a signal interrupts the read(2) it is blocked in,
+// so a TERM in that window gets neither: its trap waits for the next byte of
+// input, which an idle pane never sends (ga-f4lela, #7088). What runs it is
+// the idle wait's timer: the read gives up every IDLE_WAKE_SECS, and the next
+// command runs the pending trap. TestTerminateExitsCleanly sends its TERM
+// after the ready marker, which aims at the window but almost never lands in
+// it, so a BASH_ENV shim puts the TERM there on every run.
+//
+// The shim sends the TERM from a command substitution in the arguments of the
+// idle wait's `builtin read`. bash checks for traps before it expands a
+// command's words and not again before read(2), so the trap is still pending
+// when the read starts: without the timer the adapter hangs on every run, on
+// bash 3.2, 5.2 and 5.3 alike. The signal comes from the substitution's own
+// child, after bash has parsed the substitution, so the trap cannot run inside
+// the expansion (the hazard TestNoSubstitutionsWhileSignalTrapsAreArmed keeps
+// out of the adapter). A TERM sent as a command of its own proves nothing: its
+// trap runs at the next command, before the read, with or without the timer.
+// The shim finds the idle wait by its variable, not by its -t, so it still
+// fires if the timer is gone.
+func TestTermBeforeTheIdleReadBlocksStillEndsTheSession(t *testing.T) {
+	t.Parallel()
+
+	const termBeforeIdleRead = `read() {
+    if [[ "${!#}" == line && -z "${term_shim_fired-}" ]]; then
+        term_shim_fired=1
+        builtin read "$@" $(kill -TERM $$; echo "shim: sent TERM ahead of the idle read" >&2)
+        return
+    fi
+    builtin read "$@"
+}
+`
+	for _, tc := range []struct {
+		name string
+		tty  bool
+	}{
+		{name: "piped"},
+		{name: "tty", tty: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			shim := filepath.Join(t.TempDir(), "term-before-idle-read.bash")
+			if err := os.WriteFile(shim, []byte(termBeforeIdleRead), 0o644); err != nil {
+				t.Fatalf("write shim: %v", err)
+			}
+			h := newHarness(t, map[string]string{"BASH_ENV": shim})
+			start := h.start
+			if tc.tty {
+				start = h.startOnTTY
+			}
+			// stdin stays open and gets nothing, so only the TERM's trap can end
+			// the session; wait fails the test if it outlives adapterWaitBudget.
+			out, code := start().wait()
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0 from the TERM trap:\n%s", code, out)
+			}
+			if !strings.Contains(out, "zcode-repl ready") {
+				t.Fatalf("adapter exited before it reached the idle wait:\n%s", out)
+			}
+		})
 	}
 }
 
@@ -1622,6 +2033,57 @@ func TestInterruptedTurnClosesTheMirrorEntry(t *testing.T) {
 	}
 	if !strings.Contains(last.Parts[0].Text, "interrupted") {
 		t.Fatalf("closing entry = %q, want the interrupt outcome", last.Parts[0].Text)
+	}
+}
+
+// Once the adapter's signal traps are armed, no shell code may expand a
+// command or process substitution. On bash 5.2 a trapped signal that lands
+// while bash is expanding one runs the trap inside that expansion: the trap's
+// own text then fails to parse ("trap: line 2: unexpected EOF while looking
+// for matching `)'"), so `exit 0` never runs, and the shell either exits 1 or
+// wedges for good — spinning, or blocked reading a comsub pipe whose write end
+// it still holds. Observed as TestInterruptedTurnClosesTheMirrorEntry failing
+// at its wait deadline on a loaded host, with exactly that stderr: its TERM
+// lands right after the error line, inside report_stderr's substitution.
+// `$(<file)` is affected too (it hung 36 of 400 standalone runs). The race is
+// a few instructions wide, so this pins the invariant structurally instead.
+func TestNoSubstitutionsWhileSignalTrapsAreArmed(t *testing.T) {
+	t.Parallel()
+
+	lines := strings.Split(string(zcodeadapter.Script()), "\n")
+	armed := -1
+	for i, line := range lines {
+		if strings.HasPrefix(line, "trap ") && strings.HasSuffix(line, " TERM") {
+			armed = i
+			break
+		}
+	}
+	if armed < 0 {
+		t.Fatal("no top-level TERM trap found in zcode-repl")
+	}
+
+	heredocEnd := ""
+	for i := armed; i < len(lines); i++ {
+		line := lines[i]
+		if heredocEnd != "" {
+			if line == heredocEnd {
+				heredocEnd = ""
+			}
+			continue
+		}
+		code := strings.TrimSpace(line)
+		if strings.HasPrefix(code, "#") {
+			continue
+		}
+		if _, tag, ok := strings.Cut(code, "<<'"); ok {
+			heredocEnd, _, _ = strings.Cut(tag, "'")
+		}
+		code = strings.ReplaceAll(code, "$((", "")
+		for _, form := range []string{"$(", "`", "<(", ">("} {
+			if strings.Contains(code, form) {
+				t.Errorf("zcode-repl:%d expands %q after the signal traps are armed: %s", i+1, form, code)
+			}
+		}
 	}
 }
 

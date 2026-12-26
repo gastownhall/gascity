@@ -146,32 +146,37 @@ func (g ProviderUnresolvedGroup) key() string { return g.Provider + "\x00" + g.C
 // controller log line and a .gc/events.jsonl entry. The reconciler trace is
 // written at the build site itself (buildDesiredStateWithSessionBeadsAt); this
 // is the half that reaches someone who is not already reading a trace.
-//
-// One alert per episode, not per tick. The desired-state build re-derives the
-// same failure every time it runs and the cached demand snapshot replays the
-// result in between, so the unlatched version of this would write a line and
-// an event on every controller tick for as long as the binary stays
-// uninstalled. Recovery clears the latch, so a provider that is installed and
-// then removed again alerts a second time.
 func (cr *CityRuntime) reportUnresolvedProviders(result DesiredStateResult) {
 	if cr == nil {
 		return
 	}
-	if len(result.ProviderUnresolved) == 0 && len(cr.providerUnresolvedAlerted) == 0 {
+	desired := len(result.State)
+	cr.alertUnresolvedProviders(result.ProviderUnresolved, &desired)
+}
+
+// alertUnresolvedProviders alerts once per episode, not once per pass. Both
+// reconcilers re-derive the same failure every time they run, so the unlatched
+// version of this would write a line and an event on every pass for as long as
+// the binary stays uninstalled. Recovery clears the latch, so a provider that
+// is installed and then removed again alerts a second time.
+// desiredSessionCount is nil under the v2 reconciler, which builds no desired
+// state.
+func (cr *CityRuntime) alertUnresolvedProviders(groups []ProviderUnresolvedGroup, desiredSessionCount *int) {
+	if len(groups) == 0 && len(cr.providerUnresolvedAlerted) == 0 {
 		return
 	}
 	if cr.providerUnresolvedAlerted == nil {
 		cr.providerUnresolvedAlerted = map[string]bool{}
 	}
-	live := make(map[string]bool, len(result.ProviderUnresolved))
-	for _, group := range result.ProviderUnresolved {
+	live := make(map[string]bool, len(groups))
+	for _, group := range groups {
 		key := group.key()
 		live[key] = true
 		if cr.providerUnresolvedAlerted[key] {
 			continue
 		}
 		cr.providerUnresolvedAlerted[key] = true
-		cr.emitProviderUnresolvedAlert(group, len(result.State))
+		cr.emitProviderUnresolvedAlert(group, desiredSessionCount)
 	}
 	for key := range cr.providerUnresolvedAlerted {
 		if !live[key] {
@@ -180,21 +185,64 @@ func (cr *CityRuntime) reportUnresolvedProviders(result DesiredStateResult) {
 	}
 }
 
+// v2UnresolvedProviders is the v2 reconciler's counterpart of the desired-state
+// build's accumulator, derived from one pass: the census rows whose template
+// did not resolve, and the always-on named sessions that have no row yet,
+// whose create fails before one is written.
+func v2UnresolvedProviders(e gatherEnv, w World, rows []censusRow) []ProviderUnresolvedGroup {
+	cfg := w.Env.Cfg
+	if w.CitySuspended {
+		return nil
+	}
+	set := newProviderUnresolvedSet()
+	suspended := func(agent *config.Agent) bool {
+		return agent != nil && (agent.Suspended || agentInSuspendedRig(e.CityPath, agent, cfg.Rigs, w.SuspendedRigPaths))
+	}
+	hasRow := make(map[string]bool)
+	for _, row := range rows {
+		if identity := row.Info.ConfiguredNamedIdentity; identity != "" {
+			hasRow[identity] = true
+		}
+		res, ok := w.Templates.lookup(row.Info)
+		if !ok || res.Err == nil || suspended(findSessionAgentByTemplate(cfg, resolvedSessionTemplateInfo(row.Info, cfg))) {
+			continue
+		}
+		set.record(resolvedSessionTemplateInfo(row.Info, cfg), res.Err)
+	}
+	if e.LookPath == nil {
+		return set.snapshot()
+	}
+	for i := range cfg.NamedSessions {
+		identity := cfg.NamedSessions[i].QualifiedName()
+		spec, ok := findNamedSessionSpec(cfg, e.CityName, identity)
+		if !ok || spec.Mode != "always" || hasRow[identity] || suspended(spec.Agent) {
+			continue
+		}
+		_, err := config.ResolveProvider(spec.Agent, &cfg.Workspace, cfg.Providers, e.LookPath)
+		set.record(identity, err)
+	}
+	return set.snapshot()
+}
+
 // emitProviderUnresolvedAlert writes one episode's alert to the controller log
 // and records it as a ProviderUnresolved event.
 //
 // The message carries desired_session_count deliberately: the reported symptom
 // was a city that started clean and stayed empty, and the number that made it
 // look normal is the number that has to appear beside its cause.
-func (cr *CityRuntime) emitProviderUnresolvedAlert(group ProviderUnresolvedGroup, desiredSessionCount int) {
+func (cr *CityRuntime) emitProviderUnresolvedAlert(group ProviderUnresolvedGroup, desiredSessionCount *int) {
 	templates := strings.Join(group.Templates, ", ")
 	if templates == "" {
 		templates = "(no template named)"
 	}
+	count := ""
+	if desiredSessionCount != nil {
+		count = fmt.Sprintf("; desired_session_count=%d", *desiredSessionCount)
+	}
 	msg := fmt.Sprintf(
-		"provider %q command %q is not on PATH: %d template(s) dropped from the desired state (%s); "+
-			"desired_session_count=%d. Install the provider CLI or repoint [providers.%s].command, then `gc doctor` (check provider-path) to confirm.",
-		group.Provider, group.Command, group.DroppedTemplates, templates, desiredSessionCount, group.Provider,
+		"provider %q command %q is not on PATH: %d template(s) cannot start (%s)%s. "+
+			"Install the provider CLI or repoint [providers.%s].command, then `gc doctor` (check provider-path) to confirm.",
+		group.Provider, group.Command, group.DroppedTemplates, templates, count, group.Provider,
 	)
 	if cr.stderr != nil {
 		fmt.Fprintf(cr.stderr, "%s: %s\n", cr.logPrefix, msg) //nolint:errcheck // best-effort stderr
@@ -202,13 +250,16 @@ func (cr *CityRuntime) emitProviderUnresolvedAlert(group ProviderUnresolvedGroup
 	if cr.rec == nil {
 		return
 	}
-	payload, _ := json.Marshal(map[string]any{ //nolint:errcheck // map of scalars and strings cannot fail
-		"provider":              group.Provider,
-		"command":               group.Command,
-		"dropped_templates":     group.DroppedTemplates,
-		"templates":             group.Templates,
-		"desired_session_count": desiredSessionCount,
-	})
+	fields := map[string]any{
+		"provider":          group.Provider,
+		"command":           group.Command,
+		"dropped_templates": group.DroppedTemplates,
+		"templates":         group.Templates,
+	}
+	if desiredSessionCount != nil {
+		fields["desired_session_count"] = *desiredSessionCount
+	}
+	payload, _ := json.Marshal(fields) //nolint:errcheck // map of scalars and strings cannot fail
 	cr.rec.Record(events.Event{
 		Type:    events.ProviderUnresolved,
 		Ts:      time.Now().UTC(),

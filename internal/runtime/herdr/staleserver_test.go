@@ -4,11 +4,21 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
+// skipOnWindowsPipes skips a socket-inode regression where herdr has no socket
+// inode: on Windows it serves a named pipe and leaves a pointer file at the path.
+func skipOnWindowsPipes(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("herdr serves a named pipe on Windows, never a socket inode; TestServerAliveFollowsThePipeNotThePointerFile covers liveness there")
+	}
+}
+
 // shortHome points socketPath()'s config-dir resolution at a short, isolated
-// temp dir via $XDG_CONFIG_HOME — the env var os.UserConfigDir() consults
+// temp dir via $XDG_CONFIG_HOME — the env var socketPath() consults
 // before $HOME (see socketPath's doc comment) — so these tests never touch
 // the real user's ~/.config/herdr/sessions/. The default t.TempDir()
 // (/var/folders/… on macOS) blows past the 104-byte unix-socket sun_path
@@ -30,6 +40,7 @@ func shortHome(t *testing.T) {
 // check), so the very next op (`herdr agent list`) hit ECONNREFUSED, the tmux→herdr
 // swap aborted, and pool polecats hung in start-pending / agent_not_found.
 func TestServerAliveRejectsStaleSocket(t *testing.T) {
+	skipOnWindowsPipes(t)
 	shortHome(t)
 
 	c := newClient("staletest", "")
@@ -63,16 +74,20 @@ func TestServerAliveRejectsStaleSocket(t *testing.T) {
 		t.Fatal("serverAlive() = true for a stale (unlistened) socket; want false")
 	}
 
-	// And the stale inode must be removable so a fresh server can bind.
-	c.removeStaleSocket()
+	// And the stale inode, its server confirmed dead, must be cleared so a
+	// fresh server can bind.
+	if err := c.clearDeadSocket(); err != nil {
+		t.Fatalf("clearDeadSocket() = %v for a confirmed-dead socket; want nil", err)
+	}
 	if _, err := os.Stat(sock); !os.IsNotExist(err) {
-		t.Fatalf("removeStaleSocket() left the inode behind: err=%v", err)
+		t.Fatalf("clearDeadSocket() left the inode behind: err=%v", err)
 	}
 }
 
 // A live server must read as alive (guards against the fix over-correcting into
 // "always restart").
 func TestServerAliveDetectsLiveServer(t *testing.T) {
+	skipOnWindowsPipes(t)
 	shortHome(t)
 
 	c := newClient("livetest", "")

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // ApplyGraphPlan creates a bead graph via a single hidden bd command so the
@@ -57,7 +58,7 @@ func (s *BdStore) ApplyGraphPlanWithStorage(_ context.Context, plan *GraphApplyP
 	if noHistory {
 		args = append(args, "--no-history")
 	}
-	out, err := s.runner(s.dir, "bd", args...)
+	out, err := s.runGraphCreate(args)
 	if err != nil {
 		return nil, fmt.Errorf("bd create --graph: %w", err)
 	}
@@ -70,6 +71,35 @@ func (s *BdStore) ApplyGraphPlanWithStorage(_ context.Context, plan *GraphApplyP
 		return nil, fmt.Errorf("bd create --graph: %w", err)
 	}
 	return &result, nil
+}
+
+// runGraphCreate runs the graph create command, replaying the identical
+// command (same argv, same plan file) when bd reports a rolled-back
+// serialization conflict. bd applies the whole graph in one transaction, so a
+// conflict that rolled back leaves nothing behind and a replay cannot build a
+// second graph. An ambiguous failure (a timeout or dropped connection) may
+// follow a commit that landed, so it is never replayed: that is the
+// gastownhall/gascity#5511 duplicate-workflow hazard. It deliberately does not
+// use runBDTransientWriteOutputWhen, which adds --dolt-auto-commit off for
+// doltlite stores.
+func (s *BdStore) runGraphCreate(args []string) ([]byte, error) {
+	shouldRetry := func(err error) bool {
+		return isBdTransientWriteError(err) && !isBdAmbiguousWriteError(err)
+	}
+	operation, id := bdWriteTarget(args)
+	var (
+		out []byte
+		err error
+	)
+	for attempt := 1; attempt <= bdTransientWriteAttempts; attempt++ {
+		out, err = s.runner(s.dir, "bd", args...)
+		if err == nil || !shouldRetry(err) || attempt == bdTransientWriteAttempts {
+			recordWriteBudget(operation, id, attempt, bdTransientWriteAttempts, err, err != nil && shouldRetry(err))
+			return out, err
+		}
+		time.Sleep(time.Duration(attempt) * 25 * time.Millisecond)
+	}
+	return out, err
 }
 
 func graphStorageFlags(storage StorageClass) (ephemeral bool, noHistory bool, err error) {

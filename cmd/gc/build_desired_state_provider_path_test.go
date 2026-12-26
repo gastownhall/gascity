@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -243,7 +245,7 @@ func TestBeadReconcileTick_MissingProvider_CarriesCountInTrace(t *testing.T) {
 			Templates:        []string{"worker"},
 		}},
 	}
-	cr.beadReconcileTick(context.Background(), result, newSessionBeadSnapshot(nil), cycle, false)
+	cr.beadReconcileTick(context.Background(), newSeatWork(cr.workLegs()), result, newSessionBeadSnapshot(nil), cycle, false)
 	if err := cycle.End(TraceCompletionCompleted, traceRecordPayload{"phase": "tick"}); err != nil {
 		t.Fatalf("cycle.End: %v", err)
 	}
@@ -273,6 +275,68 @@ func TestBeadReconcileTick_MissingProvider_CarriesCountInTrace(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "not on PATH") {
 		t.Errorf("controller log = %q, want the provider alert", stderr.String())
+	}
+}
+
+// TestGatherV2_MissingProvider_ReportsRowsAndRowlessNamedSessions covers the
+// v2 reconciler, which builds no desired state: a census row fails at template
+// resolution, and an always-on named session with no row yet fails in its
+// create. Both have to reach the report, and a recovery has to reach it too.
+func TestGatherV2_MissingProvider_ReportsRowsAndRowlessNamedSessions(t *testing.T) {
+	f := newGatherFixture(t, poolRow("gc-1", "worker", 1, "asleep"))
+	cfg := workerCity(3)
+	cfg.Providers = map[string]config.ProviderSpec{"ghost": {Command: missingProviderCommand}}
+	cfg.Agents[0].Provider, cfg.Agents[0].StartCommand = "ghost", ""
+	cfg.Agents = append(cfg.Agents, config.Agent{Name: "mayor", Provider: "ghost"})
+	cfg.NamedSessions = []config.NamedSession{{Template: "mayor", Mode: "always"}}
+	f.cur.Store(&reconcileEnv{Gen: 1, Cfg: cfg, SP: f.sp})
+	f.env.LookPath = exec.LookPath
+	f.env.Templates = func(env *reconcileEnv, now time.Time) templateResolver {
+		return newTemplateResolver(newAgentBuildParams(f.env.CityName, f.env.CityPath, env.Cfg, env.SP, now, f.cache, io.Discard))
+	}
+	var reports [][]ProviderUnresolvedGroup
+	f.env.ReportUnresolved = func(groups []ProviderUnresolvedGroup) { reports = append(reports, groups) }
+
+	f.gather(t)
+	if len(reports) != 1 || len(reports[0]) != 1 {
+		t.Fatalf("reports = %+v, want one pass with one provider group", reports)
+	}
+	group := reports[0][0]
+	if group.Provider != "ghost" || group.Command != missingProviderCommand {
+		t.Errorf("group = %+v, want provider ghost and its command", group)
+	}
+	if want := []string{"mayor", "worker"}; !slices.Equal(group.Templates, want) || group.DroppedTemplates != 2 {
+		t.Errorf("group templates = %v (%d), want %v", group.Templates, group.DroppedTemplates, want)
+	}
+
+	cfg = workerCity(3)
+	cfg.Providers = map[string]config.ProviderSpec{"ghost": {Command: "true"}}
+	cfg.Agents[0].Provider, cfg.Agents[0].StartCommand = "ghost", ""
+	f.cur.Store(&reconcileEnv{Gen: 2, Cfg: cfg, SP: f.sp})
+	f.gather(t)
+	if len(reports) != 2 || len(reports[1]) != 0 {
+		t.Fatalf("reports after recovery = %+v, want a second, empty one", reports)
+	}
+}
+
+// TestPlannerHost_ReportsUnresolvedProvidersOnce pins the v2 runtime's wiring
+// to the same once-per-episode alert, without a desired_session_count.
+func TestPlannerHost_ReportsUnresolvedProvidersOnce(t *testing.T) {
+	var stderr bytes.Buffer
+	rec := events.NewFake()
+	cr := &CityRuntime{cfg: missingProviderCity(), logPrefix: "gc supervisor", stdout: io.Discard, stderr: &stderr, rec: rec}
+	report := cr.newPlannerHost().gather.ReportUnresolved
+	if report == nil {
+		t.Fatal("the v2 planner host reports no unresolved providers")
+	}
+	groups := []ProviderUnresolvedGroup{{Provider: "ghost", Command: missingProviderCommand, DroppedTemplates: 1, Templates: []string{"worker"}}}
+	report(groups)
+	report(groups)
+	if len(rec.Events) != 1 || rec.Events[0].Type != events.ProviderUnresolved {
+		t.Fatalf("events = %+v, want one provider.unresolved", rec.Events)
+	}
+	if got := string(rec.Events[0].Payload) + stderr.String(); strings.Contains(got, "desired_session_count") {
+		t.Errorf("alert = %q, want no desired_session_count under v2", got)
 	}
 }
 

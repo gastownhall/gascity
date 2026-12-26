@@ -66,7 +66,9 @@ bearer-token gateways).
 # Direct: your existing Claude login or ambient ANTHROPIC_API_KEY
 # agents/dev/agent.toml
 provider        = "claude"
-option_defaults = { model = "sonnet" }     # opus · sonnet · haiku · opus-4-7 · fable-5
+option_defaults = { model = "sonnet", effort = "high" }
+# model:  opus · sonnet · haiku · opus-4-7 · fable-5
+# effort: low · medium · high · xhigh · max (builtin default: max)
 ```
 
 ```toml
@@ -89,8 +91,14 @@ Reads `OPENAI_BASE_URL` and `OPENAI_API_KEY`.
 ```toml
 # Direct
 provider        = "codex"
-option_defaults = { model = "gpt-5.5" }    # gpt-5.6-sol · gpt-5.6-terra · gpt-5.6-luna · gpt-5.5 · gpt-5.3-codex · o3 · o4-mini
+option_defaults = { model = "gpt-5.5" }    # any Codex model id; omit to use ~/.codex/config.toml
 ```
+
+With no `model` or `effort` set, `codex` runs on the model and reasoning
+effort from your own Codex configuration; Gas City passes no `--model` or
+`model_reasoning_effort` flag. Which models are available depends on how Codex
+is logged in (a ChatGPT-account login serves a different set than an API key),
+so pin a model only when you know the account can use it.
 
 ```toml
 # Custom endpoint (an OpenAI-compatible proxy / Azure OpenAI / vLLM)
@@ -197,6 +205,17 @@ provider = "copilot"
 upstream = "copilot-custom"
 ```
 
+Copilot sessions launch with `--yolo --no-ask-user`. Copilot's `ask_user` tool
+opens a question prompt in the pane, and an unattended worker would wait at it
+indefinitely. To restore the tool for an agent you attach to and talk with,
+such as the `mayor`, opt in:
+
+```toml
+# agent.toml
+provider = "copilot"
+option_defaults = { ask_user = "on" }   # off (default) · on
+```
+
 ### Sourcegraph AMP — `provider = "amp"`
 
 Reads `AMP_URL` and `AMP_API_KEY`.
@@ -260,6 +279,119 @@ option_defaults = { model = "opencode/big-pickle" }
 api_key     = "$MY_PROVIDER_KEY"
 api_key_env = "OPENROUTER_API_KEY"   # whatever env var the chosen provider reads
 ```
+
+### DeepSeek V4 through OpenCode
+
+OpenCode selects DeepSeek's V4 models as `deepseek/deepseek-v4-pro` and
+`deepseek/deepseek-v4-flash`; run `opencode models deepseek --refresh` to confirm
+the ids your install exposes. The built-in `model` option is open, so a pin
+needs no new provider:
+
+```toml
+# agents/worker/agent.toml
+provider        = "opencode"
+upstream        = "deepseek"
+option_defaults = { model = "deepseek/deepseek-v4-pro" }
+
+# city.toml
+[upstreams.deepseek]
+api_key     = "$DEEPSEEK_KEY"
+api_key_env = "DEEPSEEK_API_KEY"
+```
+
+To offer Pro and Flash as picker choices, and title sessions with the cheaper
+model, declare a preset on top of `builtin:opencode`. `by_key` replaces only
+the inherited `model` option; `flag_template` keeps it open, so an id missing
+from `choices` still reaches the CLI:
+
+```toml
+# city.toml
+[providers.opencode-deepseek]
+base                 = "builtin:opencode"
+display_name         = "OpenCode DeepSeek V4"
+options_schema_merge = "by_key"
+title_model          = "deepseek/deepseek-v4-flash"
+
+[[providers.opencode-deepseek.options_schema]]
+key           = "model"
+label         = "Model"
+type          = "select"
+default       = "deepseek/deepseek-v4-pro"
+flag_template = ["--model", "{value}"]
+
+  [[providers.opencode-deepseek.options_schema.choices]]
+  value     = "deepseek/deepseek-v4-pro"
+  label     = "DeepSeek V4 Pro"
+  flag_args = ["--model", "deepseek/deepseek-v4-pro"]
+
+  [[providers.opencode-deepseek.options_schema.choices]]
+  value     = "deepseek/deepseek-v4-flash"
+  label     = "DeepSeek V4 Flash"
+  flag_args = ["--model", "deepseek/deepseek-v4-flash"]
+
+# agents/triage/agent.toml — routine, high-volume work on the faster model
+# provider        = "opencode-deepseek"
+# upstream        = "deepseek"
+# option_defaults = { model = "deepseek/deepseek-v4-flash" }
+```
+
+### Permissions
+
+An unattended session that stops at a permission prompt stalls until someone
+answers it. To prevent that, the `opencode`, `groq`, and `cerebras` presets
+launch OpenCode with `OPENCODE_PERMISSION={"*":"allow"}`.
+
+OpenCode merges `OPENCODE_PERMISSION` over every config file and applies the
+last matching rule. The preset's catch-all therefore overrides the permission
+rules in the project's `opencode.json`, including one an overlay stages into
+the work directory (for example
+`agents/<name>/overlay/per-provider/opencode/opencode.json`). Pick one place
+for the policy.
+
+**Recipe A — the policy lives in `opencode.json`.** Withhold the preset
+default with an empty value:
+
+```toml
+# agents/worker/agent.toml
+provider = "opencode"
+env      = { OPENCODE_PERMISSION = "" }
+
+# or, for every agent on the harness, in city.toml:
+# [providers.opencode]   (or [providers.groq], [providers.cerebras])
+# env = { OPENCODE_PERMISSION = "" }
+```
+
+Then the `opencode.json` that reaches the work directory carries the rules:
+
+```json
+{
+  "permission": {
+    "*": "allow",
+    "bash": { "git push*": "deny" },
+    "edit": "deny"
+  }
+}
+```
+
+**Recipe B — the policy lives in the env.** Replace the preset default with
+the full rule set, and leave the `permission` block out of `opencode.json`:
+
+```toml
+# agents/worker/agent.toml
+provider = "opencode"
+env      = { OPENCODE_PERMISSION = '{"*":"allow","bash":{"git push*":"deny"},"edit":"deny"}' }
+```
+
+If both the env and the file carry rules, OpenCode merges the env over the
+file and its catch-all wins again.
+
+In both recipes, start the policy with `"*": "allow"`. Without it, OpenCode's
+own defaults ask before reading `.env` files or touching paths outside the work
+directory, and an unattended session waits at that prompt; any rule that
+resolves to `ask` stops the session the same way. Rules match command text, so
+treat them as guardrails rather than a security boundary. See OpenCode's
+[permissions documentation](https://opencode.ai/docs/permissions/) for the
+rule syntax.
 
 ---
 
