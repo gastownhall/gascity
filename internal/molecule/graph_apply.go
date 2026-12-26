@@ -2,6 +2,7 @@ package molecule
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -50,33 +51,155 @@ func graphApplyTracef(format string, args ...any) {
 	fmt.Fprintf(f, "%s %s\n", time.Now().UTC().Format(time.RFC3339Nano), fmt.Sprintf(format, args...)) //nolint:errcheck
 }
 
-func instantiateViaGraphApply(ctx context.Context, applier beads.GraphApplyStore, recipe *formula.Recipe, opts Options) (*Result, error) {
+// graphApplyAttempt is the plan one instantiateViaGraphApply call built,
+// kept so a caller can map an attempt that landed despite an error.
+type graphApplyAttempt struct {
+	plan          *beads.GraphApplyPlan
+	graphWorkflow bool
+	rootKey       string
+}
+
+func instantiateViaGraphApply(ctx context.Context, applier beads.GraphApplyStore, recipe *formula.Recipe, opts Options) (*Result, graphApplyAttempt, error) {
 	graphApplyTracef("graph-apply enter recipe=%s applier=%T", recipe.Name, applier)
 	plan, graphWorkflow, rootKey, err := buildRecipeApplyPlan(recipe, opts)
 	if err != nil {
 		graphApplyTracef("graph-apply plan-error recipe=%s err=%v", recipe.Name, err)
-		return nil, err
+		return nil, graphApplyAttempt{}, err
 	}
+	attempt := graphApplyAttempt{plan: plan, graphWorkflow: graphWorkflow, rootKey: rootKey}
 	applied, err := applier.ApplyGraphPlan(ctx, plan)
 	if err != nil {
 		graphApplyTracef("graph-apply apply-error recipe=%s err=%v", recipe.Name, err)
-		return nil, err
+		return nil, attempt, err
 	}
 	if err := beads.ValidateGraphApplyResult(plan, applied); err != nil {
 		graphApplyTracef("graph-apply validate-error recipe=%s err=%v", recipe.Name, err)
-		return nil, err
+		return nil, attempt, err
 	}
 	graphApplyTracef("graph-apply applied recipe=%s nodes=%d", recipe.Name, len(applied.IDs))
 	rootID := applied.IDs[rootKey]
 	if rootID == "" {
-		return nil, fmt.Errorf("graph apply result missing root ID for %q", rootKey)
+		return nil, attempt, fmt.Errorf("graph apply result missing root ID for %q", rootKey)
 	}
 	return &Result{
 		RootID:        rootID,
 		GraphWorkflow: graphWorkflow,
 		IDMapping:     applied.IDs,
 		Created:       len(applied.IDs),
+	}, attempt, nil
+}
+
+// adoptLandedGraphApplyAttempt runs after a graph-apply attempt failed with a
+// transient error, before anything is written again. Such an error means the
+// outcome is unknown: the runner killed the client, but its transaction may
+// have committed. It looks up the root that carries this Instantiate call's
+// instantiation ID. It returns (nil, nil) when no attempt landed and the
+// caller may write again. It adopts the root when exactly one landed. It
+// returns an error when several landed or the lookup fails, because writing
+// again could then add a duplicate workflow.
+func adoptLandedGraphApplyAttempt(store beads.MoleculeTarget, recipe *formula.Recipe, attempt graphApplyAttempt, instantiationID string, applyErr error) (*Result, error) {
+	found, err := store.List(beads.ListQuery{
+		Metadata: map[string]string{beadmeta.InstantiationIDMetadataKey: instantiationID},
+		TierMode: beads.TierBoth,
+		// A caching store never refreshes a batch whose apply returned an
+		// error, so only a read of the backing store can see it.
+		Live: true,
+	})
+	if err != nil {
+		return nil, errors.Join(applyErr, fmt.Errorf("checking whether graph apply for recipe %q landed: %w", recipe.Name, err))
+	}
+	var roots []beads.Bead
+	for _, b := range found {
+		if b.Metadata[beadmeta.InstantiationIDMetadataKey] != instantiationID ||
+			b.Status == "closed" ||
+			b.Metadata[beadmeta.MoleculeFailedMetadataKey] == "true" {
+			continue
+		}
+		roots = append(roots, b)
+	}
+	switch len(roots) {
+	case 0:
+		return nil, nil
+	case 1:
+	default:
+		ids := make([]string, 0, len(roots))
+		for _, root := range roots {
+			ids = append(ids, root.ID)
+		}
+		return nil, fmt.Errorf("graph apply for recipe %q landed %d live roots carrying %s %s: %s",
+			recipe.Name, len(roots), beadmeta.InstantiationIDMetadataKey, instantiationID, strings.Join(ids, ", "))
+	}
+	root := roots[0]
+	graphApplyTracef("graph-apply adopted-landed-attempt recipe=%s root=%s err=%v", recipe.Name, root.ID, applyErr)
+	idMapping := landedGraphApplyIDMapping(store, recipe, attempt, root)
+	created := len(idMapping)
+	if attempt.plan != nil {
+		// ApplyGraphPlan is all-or-nothing: the landed root means every
+		// planned bead landed with it, including the ones left unmapped.
+		created = len(attempt.plan.Nodes)
+	}
+	return &Result{
+		RootID:        root.ID,
+		GraphWorkflow: attempt.graphWorkflow,
+		IDMapping:     idMapping,
+		Created:       created,
 	}, nil
+}
+
+// landedGraphApplyIDMapping maps the nodes of an attempt's plan to the beads
+// of the landed root. The root key maps to root; each other node maps to the
+// one bead under root whose step ref matches the node's planned step ref. A
+// ref that no bead, or several beads or plan nodes, share is left out. A
+// failed member read is traced and yields the root-only mapping: the batch
+// exists, and RootID is what every caller depends on.
+func landedGraphApplyIDMapping(store beads.MoleculeTarget, recipe *formula.Recipe, attempt graphApplyAttempt, root beads.Bead) map[string]string {
+	idMapping := map[string]string{attempt.rootKey: root.ID}
+	if attempt.plan == nil {
+		return idMapping
+	}
+	keysByRef := make(map[string][]string, len(attempt.plan.Nodes))
+	for _, node := range attempt.plan.Nodes {
+		if node.Key == attempt.rootKey {
+			continue
+		}
+		ref := strings.TrimSpace(node.Metadata[beadmeta.StepRefMetadataKey])
+		if ref == "" {
+			ref = node.Key
+		}
+		keysByRef[ref] = append(keysByRef[ref], node.Key)
+	}
+	if len(keysByRef) == 0 {
+		return idMapping
+	}
+	members, err := store.List(beads.ListQuery{
+		Metadata:      map[string]string{beadmeta.RootBeadIDMetadataKey: root.ID},
+		IncludeClosed: true,
+		TierMode:      beads.TierBoth,
+		Live:          true,
+	})
+	if err != nil {
+		graphApplyTracef("graph-apply adopted-landed-attempt mapping-error recipe=%s root=%s err=%v", recipe.Name, root.ID, err)
+		return idMapping
+	}
+	idsByRef := make(map[string][]string, len(members))
+	for _, b := range members {
+		if b.ID == root.ID ||
+			b.Metadata[beadmeta.RootBeadIDMetadataKey] != root.ID ||
+			b.Metadata[beadmeta.MoleculeFailedMetadataKey] == "true" {
+			continue
+		}
+		if ref := strings.TrimSpace(b.Metadata[beadmeta.StepRefMetadataKey]); ref != "" {
+			idsByRef[ref] = append(idsByRef[ref], b.ID)
+		}
+	}
+	for ref, keys := range keysByRef {
+		ids := idsByRef[ref]
+		if len(keys) != 1 || len(ids) != 1 {
+			continue
+		}
+		idMapping[keys[0]] = ids[0]
+	}
+	return idMapping
 }
 
 func isTransientGraphApplyError(err error) bool {
@@ -235,6 +358,10 @@ func buildRecipeApplyPlan(recipe *formula.Recipe, opts Options) (*beads.GraphApp
 				node.Metadata[beadmeta.WorkflowExpandedMetadataKey] = "true"
 			}
 			node.Metadata = withRootMetadata(node.Metadata, opts.RootMetadata)
+			if opts.instantiationID != "" {
+				ensureGraphNodeMetadata(&node)
+				node.Metadata[beadmeta.InstantiationIDMetadataKey] = opts.instantiationID
+			}
 		} else {
 			// graph.v2 workflows and their retry/Ralph attempt sub-recipes
 			// use step beads as independently routable actionable work, not

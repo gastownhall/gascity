@@ -21,6 +21,7 @@ go_library(
         "fence_conformance.go",
         "guarded_batch_conformance.go",
         "identity_guard.go",
+        "landing_graph_apply.go",
         "metadata_cas_conformance.go",
         "op_recording_store.go",
         "pinned_id_duplicate_conformance.go",
