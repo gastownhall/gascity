@@ -18,9 +18,10 @@ import "time"
 // would go stale the first time a store's read path changes.
 //
 // BdStore does not declare it (bd folds blocked, deferred, review and testing
-// into "open" on decode, and bd-1.0.5 cache rows drop labels); neither do
-// NativeDoltStore, MemStore and FileStore, whose cached ready projections still
-// differ from their live Ready. A wrapper reports false, even over a store
+// into "open" on decode, and bd-1.0.5 cache rows drop labels); neither does
+// NativeDoltStore, whose cached ready projection still differs from its live
+// Ready. MemStore and FileStore do not declare it either, so demand reads read
+// them live. A wrapper reports false, even over a store
 // that declares it: a CachingStore stamps its ready projection only through
 // the concrete engine it wraps (SQLite's is unexported), so a cache over a
 // wrapper misses blockers the engine's live Ready honors.

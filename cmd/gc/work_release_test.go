@@ -35,6 +35,7 @@ func TestReleasePoliciesTable(t *testing.T) {
 		releaseRetired:        {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true},
 		releaseLadder:         {statuses: []string{"in_progress"}, lane: laneCarried, seatRoute: true},
 		releaseStalled:        {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true},
+		releaseRefusedStart:   {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true},
 	}
 	if !reflect.DeepEqual(releasePolicies, want) {
 		t.Fatalf("releasePolicies = %+v\nwant %+v", releasePolicies, want)
@@ -63,6 +64,7 @@ func TestReleaseListedNeverReopensAClaimWithItsDetachedProbe(t *testing.T) {
 		{"retired", releaseRetired},
 		{"ladder", releaseLadder},
 		{"stalled", releaseStalled},
+		{"refused start", releaseRefusedStart},
 	}
 	if len(paths) != len(releasePolicies) {
 		t.Fatalf("%d paths for %d release policies: give the new policy a row", len(paths), len(releasePolicies))

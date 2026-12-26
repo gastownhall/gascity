@@ -3079,3 +3079,113 @@ provider = "sqlite-beads"
 		}
 	}
 }
+
+// An edit is refused when the composed city would no longer load with it over
+// settings no launch accepts, wherever the agent is defined. A city that is
+// refused already can be edited, to get out of it.
+func TestEditRefusesSettingsNoLaunchAccepts(t *testing.T) {
+	const providers = `
+[providers.codex]
+path_check = "true"
+command = "codex"
+
+[providers.readonly]
+base = "builtin:codex"
+path_check = "true"
+option_defaults = { sandbox = "read-only" }
+`
+	useProvider := func(agent, provider string) func(ed *configedit.Editor) error {
+		return func(ed *configedit.Editor) error {
+			return ed.UpdateAgent(agent, configedit.AgentUpdate{Provider: provider})
+		}
+	}
+	for _, tt := range []struct {
+		name    string
+		builder string // the provider of the unrestricted agent before the edit
+		edit    func(ed *configedit.Editor) error
+		refused bool
+		broken  bool // the city is refused before the edit and after it
+	}{
+		{name: "a sandbox on the provider of an unrestricted agent", builder: "codex", refused: true, edit: func(ed *configedit.Editor) error {
+			return ed.UpdateProvider("codex", configedit.ProviderUpdate{OptionDefaults: map[string]string{"sandbox": "read-only"}})
+		}},
+		{name: "a sandboxed provider for an unrestricted agent", builder: "codex", refused: true, edit: useProvider("builder", "readonly")},
+		{name: "a sandboxed provider for another agent", builder: "codex", edit: useProvider("reviewer", "readonly")},
+		{name: "the edit that corrects a refused agent", builder: "readonly", edit: useProvider("builder", "codex")},
+		{name: "an edit of another agent than the refused one", builder: "readonly", edit: useProvider("reviewer", "readonly"), broken: true},
+	} {
+		agents := map[string]string{
+			"builder":  "provider = \"" + tt.builder + "\"\noption_defaults = { permission_mode = \"unrestricted\" }\n",
+			"reviewer": "provider = \"codex\"\n",
+		}
+		city := "[workspace]\nname = \"test-city\"\n"
+		inline, directories := map[string]string{}, map[string]string{"pack.toml": "[pack]\nname = \"test-city\"\nschema = 2\n", "city.toml": city + providers}
+		for name, agent := range agents {
+			city += "\n[[agent]]\nname = \"" + name + "\"\n" + agent
+			directories["agents/"+name+"/agent.toml"], directories["agents/"+name+"/prompt.template.md"] = agent, "You work.\n"
+		}
+		inline["city.toml"] = city + providers
+		for layout, files := range map[string]map[string]string{"in city.toml": inline, "in agent directories": directories} {
+			t.Run(tt.name+", agents "+layout, func(t *testing.T) {
+				dir := t.TempDir()
+				for name, content := range files {
+					path := filepath.Join(dir, name)
+					if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				path := filepath.Join(dir, "city.toml")
+				err := tt.edit(configedit.NewEditor(fsys.OSFS{}, path))
+				if tt.refused != errors.Is(err, configedit.ErrValidation) || !tt.refused && err != nil {
+					t.Errorf("the edit: %v, want it refused: %v", err, tt.refused)
+				}
+				if tt.refused && err != nil && !strings.Contains(err.Error(), `sandbox = "read-only"`) {
+					t.Errorf("the refusal %q does not name the sandbox", err)
+				}
+				if _, _, err := config.LoadWithIncludes(fsys.OSFS{}, path); (err != nil) != tt.broken {
+					t.Errorf("the city loads with %v, want it refused: %v", err, tt.broken)
+				}
+			})
+		}
+	}
+}
+
+// What restricts the city's default provider is nothing to an agent whose
+// start_command runs another program, in an edit of the agent as at load.
+func TestEditOfAnAgentThatRunsItsOwnProgram(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"pack.toml": "[pack]\nname = \"test-city\"\nschema = 2\n",
+		"city.toml": `[workspace]
+name = "test-city"
+
+[agent_defaults]
+provider = "readonly"
+
+[providers.readonly]
+base = "builtin:codex"
+path_check = "true"
+option_defaults = { sandbox = "read-only" }
+`,
+		"agents/server/agent.toml":         "start_command = \"gc serve\"\n",
+		"agents/server/prompt.template.md": "You serve.\n",
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path, suspended := filepath.Join(dir, "city.toml"), true
+	if err := configedit.NewEditor(fsys.OSFS{}, path).UpdateAgent("server", configedit.AgentUpdate{Suspended: &suspended}); err != nil {
+		t.Errorf("the edit: %v", err)
+	}
+	if _, _, err := config.LoadWithIncludes(fsys.OSFS{}, path); err != nil {
+		t.Errorf("the city no longer loads: %v", err)
+	}
+}

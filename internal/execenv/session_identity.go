@@ -29,6 +29,26 @@ var SessionScopedEnvKeys = []string{
 	"CLAUDE_CODE_SESSION_ID",
 }
 
+// AgentScopedEnvKeys are the variables that carry one agent's rig, working
+// directory, provider and role scope into its runtime. Unlike
+// SessionScopedEnvKeys they name no session, so WithoutSessionIdentity keeps
+// them: some city-level processes need the scope they were started with. A
+// process shared by every agent of a city (the herdr server) must drop them
+// too, or it hands one agent's scope to the others.
+var AgentScopedEnvKeys = []string{
+	"GC_RIG",
+	"GC_RIG_ROOT",
+	"GC_PROVIDER",
+	"GC_READY_PROMPT_PREFIX",
+	"GC_AGENT_SLICE",
+	"GC_DIR",
+	"BEADS_DIR",
+	"GT_CREW",
+	"GT_RIG",
+	"GT_ROLE",
+	"GT_PROCESS_NAMES",
+}
+
 // WithoutSessionIdentity returns a copy of env without any
 // SessionScopedEnvKeys entry. env is not modified.
 func WithoutSessionIdentity(env []string) []string {

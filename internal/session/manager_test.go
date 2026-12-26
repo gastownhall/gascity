@@ -6121,6 +6121,39 @@ func TestEnsureRunning_RetriesExplicitResumeCommandWhenResumeKeyDiverged(t *test
 	}
 }
 
+// The start command stored on the session lacks the options its start was given,
+// such as a sandbox its work asked for. A retry goes back to it only when the
+// start brought no launch command of its own.
+func TestEnsureRunning_RetryPassesTheOptionsOfTheStart(t *testing.T) {
+	for _, tt := range []struct{ fresh, want string }{
+		{fresh: "codex -s read-only", want: "codex -s read-only"},
+		{want: "codex"},
+	} {
+		store := beads.NewMemStore()
+		sp := &startupDeathProvider{Fake: runtime.NewFake()}
+		mgr := newTestManager(t, store, sp)
+		info, err := mgr.CreateSession(context.Background(), CreateOptions{Template: "worker", Command: "codex", WorkDir: "/tmp", Provider: "codex", Resume: ProviderResume{
+			ResumeFlag: "resume", ResumeStyle: "subcommand", ResumeCommand: "codex resume {{.SessionKey}}",
+		}})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		if err := store.SetMetadata(info.ID, "session_key", "key-1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.Suspend(context.Background(), testActor(mgr, ActorOperator), info.ID, false); err != nil {
+			t.Fatalf("Suspend: %v", err)
+		}
+		sp.armed = true
+		if err := mgr.Start(context.Background(), testActor(mgr, ActorOperator), info.ID, "codex resume -s read-only key-1", runtime.Config{WorkDir: "/tmp", FreshCommand: tt.fresh}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if got := sp.LastStartConfig(info.SessionName); got == nil || got.Command != tt.want {
+			t.Errorf("with FreshCommand %q the retry launches %+v, want %q", tt.fresh, got, tt.want)
+		}
+	}
+}
+
 // A first-start session launched with "claude ... --session-id <key>" carries no
 // resume flag, so the resume fallback in retryFreshStartAfterStaleKey never
 // reaches it. When the embedded session id diverges from the bead's current

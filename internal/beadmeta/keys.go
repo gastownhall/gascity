@@ -477,6 +477,13 @@ const (
 // grant-verified one.
 const InitiatorMetadataKey = "gc.initiator"
 
+// LaunchRefusedMetadataKey says, on a work bead, why the last launch for it was
+// refused: an opt_* permission option no launch can honor, or one that changes
+// what the config wrote. The controller writes it together with HumanLabel, which
+// keeps the bead out of dispatch until somebody corrects the option and takes the
+// label off. It is a note for that person: nothing reads it to decide.
+const LaunchRefusedMetadataKey = "gc.launch_refused"
+
 // OwnerNamespaceMetadataKey is the creation stamp a rig with federation =
 // "rig" writes on every row created through its guarded store: the rig's
 // identity namespace ("<rig>/" under the actor fold). It marks a gc-created row
@@ -751,6 +758,7 @@ var KnownMetadataKeys = []string{
 	KindMetadataKey,
 	LabelRevisionMetadataKey,
 	LastFailureClassMetadataKey,
+	LaunchRefusedMetadataKey,
 	LastFinalizeErrorMetadataKey,
 	LeaseOwnerMetadataKey,
 	LogicalBeadIDMetadataKey,
