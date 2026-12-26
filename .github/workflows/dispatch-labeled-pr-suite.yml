@@ -28,6 +28,11 @@ jobs:
       # repository and SHA as explicit inputs. No ref from the
       # github.event.pull_request payload is checked out
       # (scripts/pull_request_target_checkout_test.go).
+      #
+      # The Mac integration jobs hold an API key, so needs-mac is dispatched
+      # only for a head repository and SHA that the event states in full and
+      # that are in this repository. The check is made here, so it is the same
+      # for every base branch.
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           ref: ${{ github.workflow_sha }}
@@ -73,6 +78,15 @@ jobs:
           if not trusted:
               print(f"PR author {author or '<unknown>'} is not trusted for label-dispatched suites")
               raise SystemExit(0)
+
+          if label == "needs-mac":
+              head_repo = os.environ.get("PR_HEAD_REPO", "")
+              if not head_repo or not os.environ.get("PR_HEAD_SHA", ""):
+                  print("needs-mac not dispatched: the event does not state the head repository and SHA")
+                  raise SystemExit(0)
+              if head_repo != os.environ["REPOSITORY"]:
+                  print(f"needs-mac not dispatched: head source {head_repo} is a fork, and Mac tiers run this repository's code only")
+                  raise SystemExit(0)
 
           workflows = {
               "needs-mac": ("mac-regression.yml", {"suite": "needs-mac"}),

@@ -90,7 +90,7 @@ on:
   # anywhere but this repository: the gate fails, and no tier runs, when
   # head_repo names another repository or head_sha is not a full SHA of a
   # commit on one of this repository's branches or tags. A fork pull request
-  # therefore gets no Mac run, including the one its label dispatches.
+  # therefore gets no Mac tier, and the label dispatcher sends no run for it.
   pull_request:
     branches: [main, 'hotfix/**', 'release/**']
     types:
