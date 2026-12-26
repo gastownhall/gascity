@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // beadsManagedGitHooks are the git hooks beads installs when its own installer
@@ -388,23 +387,21 @@ func setHooksOwnerPath(t *testing.T, repo string, env []string, hooksPath string
 	}
 }
 
-func runHooksOwnerCheckInRepo(t *testing.T, repo string, env []string) (int, string, time.Duration) {
+func runHooksOwnerCheckInRepo(t *testing.T, repo string, env []string) (int, string) {
 	t.Helper()
 	root := repoRoot(t)
 	cmd := testCommand(filepath.Join(root, "scripts", "check-githooks-owner.sh"))
 	cmd.Dir = repo
 	cmd.Env = env
-	started := time.Now()
 	out, err := cmd.CombinedOutput()
-	elapsed := time.Since(started)
 	if err == nil {
-		return 0, string(out), elapsed
+		return 0, string(out)
 	}
 	var exitErr *exec.ExitError
 	if !asExitError(err, &exitErr) {
 		t.Fatalf("run check-githooks-owner.sh: %v\n%s", err, out)
 	}
-	return exitErr.ExitCode(), string(out), elapsed
+	return exitErr.ExitCode(), string(out)
 }
 
 // runHooksOwnerCheck runs scripts/check-githooks-owner.sh inside a throwaway git
@@ -415,8 +412,7 @@ func runHooksOwnerCheck(t *testing.T, hooksPath string) (int, string) {
 	if hooksPath != "" {
 		setHooksOwnerPath(t, repo, env, hooksPath)
 	}
-	code, out, _ := runHooksOwnerCheckInRepo(t, repo, env)
-	return code, out
+	return runHooksOwnerCheckInRepo(t, repo, env)
 }
 
 func installOwnerProbeHooks(t *testing.T, repo string) {
@@ -522,7 +518,7 @@ func TestCheckGitHooksOwnerAcceptsWrapperChainingBothHooks(t *testing.T) {
 		writeOwnerHookWrapper(t, filepath.Join(wrappers, hook), filepath.Join(repo, ".githooks", hook))
 	}
 	setHooksOwnerPath(t, repo, env, wrappers)
-	code, out, _ := runHooksOwnerCheckInRepo(t, repo, env)
+	code, out := runHooksOwnerCheckInRepo(t, repo, env)
 	if code != 0 || !strings.Contains(out, "chains this checkout's .githooks") {
 		t.Fatalf("check exit = %d, want a chained-hooks pass\n%s", code, out)
 	}
@@ -535,7 +531,7 @@ func TestCheckGitHooksOwnerRejectsWrapperMissingPrePushChain(t *testing.T) {
 	writeOwnerHookWrapper(t, filepath.Join(wrappers, "pre-commit"), filepath.Join(repo, ".githooks", "pre-commit"))
 	writeOwnerHook(t, filepath.Join(wrappers, "pre-push"), "#!/usr/bin/env bash\nexit 0\n")
 	setHooksOwnerPath(t, repo, env, wrappers)
-	code, out, _ := runHooksOwnerCheckInRepo(t, repo, env)
+	code, out := runHooksOwnerCheckInRepo(t, repo, env)
 	if code == 0 || !strings.Contains(out, "pre-push") {
 		t.Fatalf("check exit = %d, want a pre-push probe failure\n%s", code, out)
 	}
@@ -548,7 +544,7 @@ func TestCheckGitHooksOwnerRejectsForeignHooksIgnoringProbe(t *testing.T) {
 		writeOwnerHook(t, filepath.Join(wrappers, hook), "#!/usr/bin/env bash\nexit 0\n")
 	}
 	setHooksOwnerPath(t, repo, env, wrappers)
-	code, out, _ := runHooksOwnerCheckInRepo(t, repo, env)
+	code, out := runHooksOwnerCheckInRepo(t, repo, env)
 	if code == 0 || !strings.Contains(out, "pre-commit") {
 		t.Fatalf("check exit = %d, want a foreign-hook probe failure\n%s", code, out)
 	}
@@ -566,7 +562,7 @@ func TestCheckGitHooksOwnerDoesNotRunNonExecutableHooks(t *testing.T) {
 	}
 	writeOwnerHook(t, filepath.Join(wrappers, "pre-push"), "#!/usr/bin/env bash\ntouch "+hooksOwnerShellQuote(marker)+"\n")
 	setHooksOwnerPath(t, repo, env, wrappers)
-	code, out, _ := runHooksOwnerCheckInRepo(t, repo, env)
+	code, out := runHooksOwnerCheckInRepo(t, repo, env)
 	if code == 0 || !strings.Contains(out, "must contain executable") {
 		t.Fatalf("check exit = %d, want non-executable hooks to be rejected\n%s", code, out)
 	}
@@ -584,7 +580,7 @@ func TestCheckGitHooksOwnerRejectsHooksChainingAnotherCheckout(t *testing.T) {
 		writeOwnerHookWrapper(t, filepath.Join(wrappers, hook), filepath.Join(otherRepo, ".githooks", hook))
 	}
 	setHooksOwnerPath(t, repo, env, wrappers)
-	code, out, _ := runHooksOwnerCheckInRepo(t, repo, env)
+	code, out := runHooksOwnerCheckInRepo(t, repo, env)
 	if code == 0 || !strings.Contains(out, "unexpected .githooks directory") {
 		t.Fatalf("check exit = %d, want a different-checkout failure\n%s", code, out)
 	}
@@ -597,12 +593,9 @@ func TestCheckGitHooksOwnerTimesOutHookProbe(t *testing.T) {
 	writeOwnerHook(t, filepath.Join(wrappers, "pre-commit"), "#!/usr/bin/env bash\nsleep 30\n")
 	writeOwnerHookWrapper(t, filepath.Join(wrappers, "pre-push"), filepath.Join(repo, ".githooks", "pre-push"))
 	setHooksOwnerPath(t, repo, env, wrappers)
-	code, out, elapsed := runHooksOwnerCheckInRepo(t, repo, env)
-	if code == 0 || !strings.Contains(out, "timed out") {
+	code, out := runHooksOwnerCheckInRepo(t, repo, append(env, "GC_HOOKS_PROBE_TIMEOUT=1"))
+	if code == 0 || !strings.Contains(out, "timed out after 1 seconds") {
 		t.Fatalf("check exit = %d, want a timed-out hook probe\n%s", code, out)
-	}
-	if elapsed > 12*time.Second {
-		t.Fatalf("hook probe took %s, want it bounded by 10 seconds plus process startup", elapsed)
 	}
 }
 

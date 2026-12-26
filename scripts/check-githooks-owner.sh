@@ -67,15 +67,18 @@ timeout_bin="$(command -v timeout || command -v gtimeout || true)"
 
 probe="$(python3 -c 'import secrets; print(secrets.token_hex(16))')" || fail "could not create a random hooks probe."
 
+# Seconds a foreign hook may take to answer; the tests shorten it.
+probe_limit="${GC_HOOKS_PROBE_TIMEOUT:-10}"
+
 probe_hook() {
 	local hook="$1"
 	local output status want
-	if output="$("$timeout_bin" --kill-after=1s 10s env GC_HOOKS_PROBE="$probe" "$actual/$hook" </dev/null 2>&1)"; then
+	if output="$("$timeout_bin" --kill-after=1s "${probe_limit}s" env GC_HOOKS_PROBE="$probe" "$actual/$hook" </dev/null 2>&1)"; then
 		:
 	else
 		status=$?
 		if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
-			fail "$hook timed out after 10 seconds while checking its .githooks chain."
+			fail "$hook timed out after $probe_limit seconds while checking its .githooks chain."
 		fi
 		fail "$hook failed the .githooks probe (exit $status)."
 	fi
