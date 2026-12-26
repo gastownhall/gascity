@@ -105,10 +105,10 @@ func TestShardTestEnvsIgnoreUserGitConfiguration(t *testing.T) {
 				}
 			}
 			// ga-cesmzs: only test-local-parallel crosses a subprocess boundary
-			// (the xargs fan-out worker), so only it must export the variable.
+			// (the run_fan_out job scheduler), so only it must export the variable.
 			if path == "scripts/test-local-parallel" {
 				if got := strings.Count(content, "\nexport gc_test_gitconfig\n"); got != 1 {
-					t.Errorf("%s must export gc_test_gitconfig for the xargs fan-out workers (found %d)", path, got)
+					t.Errorf("%s must export gc_test_gitconfig for the run_fan_out jobs (found %d)", path, got)
 				}
 			}
 		})

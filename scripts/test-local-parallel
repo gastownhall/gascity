@@ -12,6 +12,9 @@ Environment:
   GC_TEST_INNER_P        override the per-job GOFLAGS=-p= value (default:
                          outer job budget divided across concurrent jobs)
   GO_TEST_TIMEOUT       per-package go test budget, <n>s|m|h (default: 20m)
+  LOCAL_TEST_FAIL_FAST  1 stops launching queued jobs after the first failure
+                         and drains the jobs already running (default: 0,
+                         run every job)
 USAGE
 }
 
@@ -26,8 +29,8 @@ cd "$repo_root"
 
 # One shared seeded gitconfig for every nested test env; resolved once so the
 # env -i block below cannot drift from the Makefile (scripts/test-gitconfig-path).
-# Exported because the xargs fan-out worker (run_fan_out) expands it in a child
-# process, which inherits only the environment (ga-cesmzs).
+# Exported so run_fan_out's jobs see it however they are launched: a job that
+# runs in a fresh process inherits only the environment (ga-cesmzs).
 gc_test_gitconfig="$("$repo_root/scripts/test-gitconfig-path")"
 export gc_test_gitconfig
 # shellcheck source=lib/test-slice.sh
@@ -58,8 +61,8 @@ if ! push_gate_acquire_slot "$gate_slot_dir" gate_fd "$gate_label"; then
 fi
 
 # This invocation owns every process it fans out (gas-px0). The fan-out runs as
-# one supervised process group so a signal here tears down xargs, every shard
-# runner, and every test binary beneath them, instead of leaving the tree to
+# one supervised process group so a signal here tears down the scheduler, every
+# shard runner, and every test binary beneath them, instead of leaving the tree to
 # init. The shard runners drain their own nested groups on the way out, so this
 # outer drain window is deliberately wider than theirs.
 # shellcheck source=lib/harness-reap.sh
@@ -103,6 +106,7 @@ cmd_gc_total="${CMD_GC_PROCESS_TOTAL:-6}"
 # jobspecs, so scripts/test-integration-shard keeps its own 30m default.
 # Adding it there would silently cut that budget from 30m to 20m.
 go_test_timeout="${GO_TEST_TIMEOUT:-20m}"
+fail_fast="${LOCAL_TEST_FAIL_FAST:-0}"
 
 if ! [[ "$local_jobs" =~ ^[0-9]+$ && "$local_jobs" -gt 0 ]]; then
   echo "LOCAL_TEST_JOBS must be a positive integer" >&2
@@ -110,6 +114,10 @@ if ! [[ "$local_jobs" =~ ^[0-9]+$ && "$local_jobs" -gt 0 ]]; then
 fi
 if ! [[ "$cmd_gc_total" =~ ^[0-9]+$ && "$cmd_gc_total" -gt 0 ]]; then
   echo "CMD_GC_PROCESS_TOTAL must be a positive integer" >&2
+  exit 1
+fi
+if ! [[ "$fail_fast" == 0 || "$fail_fast" == 1 ]]; then
+  echo "LOCAL_TEST_FAIL_FAST must be 0 or 1" >&2
   exit 1
 fi
 if ! [[ "$go_test_timeout" =~ ^[0-9]+[smh]$ ]]; then
@@ -161,6 +169,10 @@ add_push_gate_lock_selftest_job() {
 # resourcecensus scope=all audit total.
 add_local_concurrency_selftest_job() {
   add_job "local-concurrency-selftest" "bash scripts/test-local-concurrency.sh"
+}
+
+add_local_fail_fast_selftest_job() {
+  add_job "local-fail-fast-selftest" "bash scripts/test-local-fail-fast.sh"
 }
 
 add_cmd_gc_shards() {
@@ -215,6 +227,7 @@ case "$mode" in
     add_unit_core_job
     add_push_gate_lock_selftest_job
     add_local_concurrency_selftest_job
+    add_local_fail_fast_selftest_job
     add_cmd_gc_shards "unit-cmd-gc" "1" ""
     ;;
   cmd-gc-process)
@@ -229,6 +242,7 @@ case "$mode" in
     add_unit_core_job
     add_push_gate_lock_selftest_job
     add_local_concurrency_selftest_job
+    add_local_fail_fast_selftest_job
     add_cmd_gc_shards "cmd-gc-process" "0" ""
     add_productmetrics_testhook_job
     add_integration_jobs
@@ -289,7 +303,7 @@ export TEST_LOCAL_NICE="$nice_prefix"
 sweep_min_age_seconds="$(gc_harness_duration_seconds "$go_test_timeout")" || sweep_min_age_seconds=3600
 gc_harness_sweep_stale_orphans "$sweep_min_age_seconds"
 
-echo "Running ${#jobspecs[@]} ${mode} job(s) with LOCAL_TEST_JOBS=${local_jobs} inner_p=${inner_p}"
+echo "Running ${#jobspecs[@]} ${mode} job(s) with LOCAL_TEST_JOBS=${local_jobs} inner_p=${inner_p} LOCAL_TEST_FAIL_FAST=${fail_fast}"
 
 set +e
 # Sever gate-FD inheritance at the fan-out boundary (ga-owh20p): the slot FD
@@ -308,60 +322,132 @@ run_fan_out() {
   if [[ -n "$gate_fd" ]]; then
     eval "exec ${gate_fd}>&-"
   fi
-  printf '%s\0' "${jobspecs[@]}" | xargs -0 -n1 -P "$local_jobs" bash -c '
-  set -euo pipefail
-  spec="$1"
-  label="${spec%%::*}"
-  command="${spec#*::}"
-  safe_label="$(printf "%s" "$label" | tr -c "A-Za-z0-9._-" "_")"
-  log="$LOCAL_TEST_LOG_DIR/${safe_label}.log"
 
-  echo "[$label] start"
-  # The pane shell is pinned to /bin/sh, not forwarded from the caller: a test
-  # tmux or herdr pane running zsh under a fresh HOME opens the new-user wizard,
-  # which swallows the typed text (ga-yghhjf; mirrors Makefile TEST_ENV).
-  if ${TEST_LOCAL_NICE:-} env -i \
-    PATH="${PATH}" \
-    HOME="${HOME:-}" \
-    USER="${USER:-}" \
-    LOGNAME="${LOGNAME:-}" \
-    SHELL=/bin/sh \
-    GIT_CONFIG_NOSYSTEM=1 \
-    GIT_CONFIG_GLOBAL="$gc_test_gitconfig" \
-    LANG="${LANG:-C.UTF-8}" \
-    TMPDIR="${TMPDIR:-/var/tmp}" \
-    OBSERVABLE_TEST_LOG="${OBSERVABLE_TEST_LOG-}" \
-    OBSERVABLE_FAILURE_LINES="${OBSERVABLE_FAILURE_LINES-}" \
-    GC_TEST_NO_SLICE="${GC_TEST_NO_SLICE-}" \
-    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
-    GOPATH="${TEST_LOCAL_GOPATH}" \
-    GOCACHE="${TEST_LOCAL_GOCACHE}" \
-    GOMODCACHE="${TEST_LOCAL_GOMODCACHE}" \
-    GOTMPDIR="${TEST_LOCAL_GOTMPDIR}" \
-    GOROOT="${TEST_LOCAL_GOROOT}" \
-    GOENV="${GOENV-}" \
-    CGO_CPPFLAGS="${CGO_CPPFLAGS-}" \
-    CGO_LDFLAGS="${CGO_LDFLAGS-}" \
-    GOFLAGS="${GOFLAGS-}" \
-    GO111MODULE="${GO111MODULE-}" \
-    GOEXPERIMENT="${GOEXPERIMENT-}" \
-    GOPROXY="${GOPROXY-}" \
-    GOPRIVATE="${GOPRIVATE-}" \
-    GONOPROXY="${GONOPROXY-}" \
-    GONOSUMDB="${GONOSUMDB-}" \
-    GOSUMDB="${GOSUMDB-}" \
-    GOINSECURE="${GOINSECURE-}" \
-    GOVCS="${GOVCS-}" \
-    GOWORK="${GOWORK-}" \
-    bash -lc "$command" >"$log" 2>&1; then
-    echo "[$label] ok"
-  else
-    status=$?
-    : >"$LOCAL_TEST_LOG_DIR/${safe_label}.failed"
-    echo "[$label] FAILED (exit ${status}); log: ${log}" >&2
-    exit "$status"
-  fi
-' _
+  local total="${#jobspecs[@]}"
+  local started=0 completed=0 failed=0 skipped=0 first_status=0
+  local wait_status spec
+  local -a running_pids=()
+
+  gc_local_parallel_progress_ts() {
+    date -u '+%Y-%m-%dT%H:%M:%SZ'
+  }
+
+  gc_local_parallel_report_progress() {
+    printf 'test-local-progress timestamp=%s mode=%s total=%s started=%s completed=%s failed=%s skipped=%s\n' \
+      "$(gc_local_parallel_progress_ts)" "${mode:-}" "$total" "$started" "$completed" "$failed" "$skipped"
+  }
+
+  gc_local_parallel_start_job() {
+    local spec="$1"
+    local label="${spec%%::*}"
+    local command="${spec#*::}"
+    local safe_label log status
+    safe_label="$(printf "%s" "$label" | tr -c "A-Za-z0-9._-" "_")"
+    log="$LOCAL_TEST_LOG_DIR/${safe_label}.log"
+
+    echo "[$label] start"
+    # The pane shell is pinned to /bin/sh, not forwarded from the caller: a test
+    # tmux or herdr pane running zsh under a fresh HOME opens the new-user wizard,
+    # which swallows the typed text (ga-yghhjf; mirrors Makefile TEST_ENV).
+    if ${TEST_LOCAL_NICE:-} env -i \
+      PATH="${PATH}" \
+      HOME="${HOME:-}" \
+      USER="${USER:-}" \
+      LOGNAME="${LOGNAME:-}" \
+      SHELL=/bin/sh \
+      GIT_CONFIG_NOSYSTEM=1 \
+      GIT_CONFIG_GLOBAL="$gc_test_gitconfig" \
+      LANG="${LANG:-C.UTF-8}" \
+      TMPDIR="${TMPDIR:-/var/tmp}" \
+      OBSERVABLE_TEST_LOG="${OBSERVABLE_TEST_LOG-}" \
+      OBSERVABLE_FAILURE_LINES="${OBSERVABLE_FAILURE_LINES-}" \
+      GC_TEST_NO_SLICE="${GC_TEST_NO_SLICE-}" \
+      XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
+      GOPATH="${TEST_LOCAL_GOPATH}" \
+      GOCACHE="${TEST_LOCAL_GOCACHE}" \
+      GOMODCACHE="${TEST_LOCAL_GOMODCACHE}" \
+      GOTMPDIR="${TEST_LOCAL_GOTMPDIR}" \
+      GOROOT="${TEST_LOCAL_GOROOT}" \
+      GOENV="${GOENV-}" \
+      CGO_CPPFLAGS="${CGO_CPPFLAGS-}" \
+      CGO_LDFLAGS="${CGO_LDFLAGS-}" \
+      GOFLAGS="${GOFLAGS-}" \
+      GO111MODULE="${GO111MODULE-}" \
+      GOEXPERIMENT="${GOEXPERIMENT-}" \
+      GOPROXY="${GOPROXY-}" \
+      GOPRIVATE="${GOPRIVATE-}" \
+      GONOPROXY="${GONOPROXY-}" \
+      GONOSUMDB="${GONOSUMDB-}" \
+      GOSUMDB="${GOSUMDB-}" \
+      GOINSECURE="${GOINSECURE-}" \
+      GOVCS="${GOVCS-}" \
+      GOWORK="${GOWORK-}" \
+      bash -lc "$command" >"$log" 2>&1; then
+      echo "[$label] ok"
+    else
+      status=$?
+      : >"$LOCAL_TEST_LOG_DIR/${safe_label}.failed"
+      echo "[$label] FAILED (exit ${status}); log: ${log}" >&2
+      return "$status"
+    fi
+  }
+
+  gc_local_parallel_forget_running() {
+    local idx="$1"
+    running_pids=("${running_pids[@]:0:$idx}" "${running_pids[@]:$((idx + 1))}")
+  }
+
+  gc_local_parallel_wait_one() {
+    local idx pid status
+    while :; do
+      for idx in "${!running_pids[@]}"; do
+        pid="${running_pids[$idx]}"
+        if ! jobs -pr | grep -Fxq "$pid"; then
+          status=0
+          wait "$pid" || status=$?
+          gc_local_parallel_forget_running "$idx"
+          return "$status"
+        fi
+      done
+      sleep 0.2
+    done
+  }
+
+  # The scheduler waits on its own jobs rather than piping through xargs, so
+  # the runner exits with the first failing job's own status instead of
+  # xargs' blanket 123. With LOCAL_TEST_FAIL_FAST=1 it also stops launching
+  # queued jobs after that failure and drains only what is already running.
+  gc_local_parallel_report_progress
+  while (( started < total || ${#running_pids[@]} > 0 )); do
+    while (( skipped == 0 && ${#running_pids[@]} < local_jobs && started < total )); do
+      spec="${jobspecs[$started]}"
+      gc_local_parallel_start_job "$spec" &
+      running_pids+=("$!")
+      started=$((started + 1))
+      gc_local_parallel_report_progress
+    done
+
+    if (( ${#running_pids[@]} == 0 )); then
+      break
+    fi
+
+    wait_status=0
+    gc_local_parallel_wait_one || wait_status=$?
+    completed=$((completed + 1))
+    if (( wait_status != 0 )); then
+      failed=$((failed + 1))
+      if (( first_status == 0 )); then
+        first_status="$wait_status"
+      fi
+      if [[ "${fail_fast:-0}" == 1 ]] && (( skipped == 0 && started < total )); then
+        skipped=$((total - started))
+        echo "LOCAL_TEST_FAIL_FAST=1: not starting ${skipped} queued job(s); draining ${#running_pids[@]} running" >&2
+      fi
+    fi
+    gc_local_parallel_report_progress
+  done
+
+  return "$first_status"
 }
 
 # Each failed job leaves a .failed marker next to its log. Name every one and
