@@ -2936,20 +2936,11 @@ func (cr *CityRuntime) reloadConfigTraced(
 		appendWarning(fmt.Sprintf("config reload: %s", w))
 	}
 	resolveRigPaths(cityRoot, nextCfg.Rigs)
-	var lifecycleErr error
-	for attempt := 1; attempt <= cityRuntimeReloadLifecycleRetryLimit; attempt++ {
-		lifecycleErr = cityRuntimeStartBeadsLifecycle(cityRoot, cr.cityName, nextCfg, cr.bootCityStore, cr.stderr)
-		if lifecycleErr == nil {
-			break
-		}
-		if attempt == cityRuntimeReloadLifecycleRetryLimit || !isRetryableManagedDoltLifecycleError(lifecycleErr) {
-			break
-		}
-		appendWarning(fmt.Sprintf("config reload: transient bead lifecycle failure: %v; retrying", lifecycleErr))
-		if cityRuntimeReloadLifecycleRetryDelay > 0 {
-			time.Sleep(cityRuntimeReloadLifecycleRetryDelay)
-		}
-	}
+	// The changed revision restarts the bead lifecycle unless its inputs are
+	// known unchanged since its last successful run (#8848):
+	// runReloadBeadsLifecycle decides. Any failure below leaves no snapshot,
+	// so the next reload runs the full lifecycle.
+	lifecycleCandidate, lifecycleErr := cr.runReloadBeadsLifecycle(cityRoot, nextCfg, trace, appendWarning)
 	// The lifecycle migrates only a database it is bootstrapping. Every other
 	// one whose schema differs from the linked beads library's goes back to
 	// the operator in the reply, with the command that migrates it, whether
@@ -3079,6 +3070,11 @@ func (cr *CityRuntime) reloadConfigTraced(
 	if !cr.publishRuntimeConfig(nextCfg, nextSp, nextDops, result.Revision) {
 		return rejectSuperseded("during runtime publication")
 	}
+	// The published candidate's inputs are now the ones in force. Retain them
+	// as the snapshot only when they resolved and a re-resolve still matches
+	// what the decision compared: an input that changed during preparation
+	// must not be recorded as one successful snapshot.
+	lifecycleCandidate.retainPublished(cityRoot, nextCfg)
 	if providerChanged {
 		cr.rec.Record(events.Event{
 			Type:    events.ProviderSwapped,
