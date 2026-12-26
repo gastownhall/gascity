@@ -1113,6 +1113,107 @@ func TestPrepareStartCandidate_ConcretePoolIgnoresNamedClaimLiveStore(t *testing
 	}
 }
 
+func TestPrepareStartCandidate_AssignedWorkDirInAnotherPoolInstance(t *testing.T) {
+	for _, snapshot := range []bool{true, false} {
+		mode := "live"
+		if snapshot {
+			mode = "snapshot"
+		}
+		for _, scenario := range []string{"same_pool", "other_pool", "numbered_pool", "unlimited_bound", "bound_namepool", "own", "external", "prefix", "named", "singleton", "shared_root_own", "shared_root_external", "shared_parent_own"} {
+			t.Run(mode+"/"+scenario, func(t *testing.T) {
+				f := newPoolTaskWorkDirFixture(t)
+				f.cfg.Agents[0].NamepoolNames = []string{"worker-1", "worker-2", "a"}
+				f.cfg.Agents = append(f.cfg.Agents, config.Agent{
+					Name: "other", StartCommand: "true", WorkDir: ".gc/other/{{.AgentBase}}",
+					MaxActiveSessions: intPtr(3), NamepoolNames: []string{"other-1"},
+				})
+				var dir string
+				switch scenario {
+				case "same_pool":
+					dir = filepath.Join(f.city, ".gc", "worktrees", "worker-2", ".worktrees", "task")
+				case "other_pool":
+					dir = filepath.Join(f.city, ".gc", "other", "other-1", ".worktrees", "task")
+				case "numbered_pool":
+					f.cfg.Agents[1].NamepoolNames = nil
+					dir = filepath.Join(f.city, ".gc", "other", "other-2", ".worktrees", "task")
+				case "unlimited_bound":
+					f.cfg.Agents[1].NamepoolNames = nil
+					f.cfg.Agents[1].MaxActiveSessions = nil
+					f.cfg.Agents[1].BindingName = "pack"
+					dir = filepath.Join(f.city, ".gc", "other", "pack.other-2", ".worktrees", "task")
+				case "bound_namepool":
+					f.cfg.Agents[1].BindingName = "pack"
+					dir = filepath.Join(f.city, ".gc", "other", "pack.other-1", ".worktrees", "task")
+				case "own":
+					dir = filepath.Join(f.concreteDir, ".worktrees", "task")
+				case "shared_root_own":
+					// Every instance of this pool runs from the city directory.
+					f.cfg.Agents[1].WorkDir = ""
+					dir = filepath.Join(f.concreteDir, ".worktrees", "task")
+				case "shared_root_external":
+					f.cfg.Agents[1].WorkDir = ""
+					dir = filepath.Join(f.city, "independent", "task")
+				case "shared_parent_own":
+					f.cfg.Agents[1].WorkDir = ".gc/worktrees"
+					dir = filepath.Join(f.concreteDir, ".worktrees", "task")
+				case "external":
+					dir = filepath.Join(f.city, "independent", "task")
+				case "prefix":
+					dir = filepath.Join(f.city, ".gc", "worktrees", "ab", "task")
+				case "named":
+					dir = filepath.Join(f.city, ".gc", "other", "other-1", ".worktrees", "task")
+				case "singleton":
+					f.cfg.Agents[0].NamepoolNames = nil
+					f.cfg.Agents[0].MaxActiveSessions = intPtr(1)
+					dir = filepath.Join(f.city, ".gc", "other", "other-1", ".worktrees", "task")
+				}
+				candidate := f.pool
+				if scenario == "named" {
+					candidate = f.named
+				}
+				f.claim(t, candidate.info.ID, dir)
+				want := dir
+				if scenario == "same_pool" || scenario == "other_pool" || scenario == "numbered_pool" || scenario == "unlimited_bound" || scenario == "bound_namepool" {
+					want = f.concreteDir
+				}
+				f.prepareAndLaunch(t, candidate, want, snapshot)
+				if snapshot && f.store.liveInProgressAssigneeLists != 0 {
+					t.Fatal("snapshot should answer without a live assigned-work lookup")
+				}
+				if !snapshot && f.store.liveInProgressAssigneeLists == 0 {
+					t.Fatal("no live assigned-work lookup occurred")
+				}
+			})
+		}
+	}
+}
+
+func TestPrepareStartCandidate_DrainSourceInAnotherPoolInstance(t *testing.T) {
+	f := newPoolTaskWorkDirFixture(t)
+	f.cfg.Agents[0].NamepoolNames = []string{"worker-1", "worker-2"}
+	dir := filepath.Join(f.city, ".gc", "worktrees", "worker-2", ".worktrees", "task")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	source, err := f.store.Create(beads.Bead{Title: "source", Type: "task", Metadata: map[string]string{
+		beadmeta.WorkDirMetadataKey: dir,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := f.store.Create(beads.Bead{Title: "item", Type: "task", Metadata: map[string]string{
+		beadmeta.DrainMemberIDMetadataKey: source.ID,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, assignee := "in_progress", f.pool.info.ID
+	if err := f.store.Update(item.ID, beads.UpdateOpts{Assignee: &assignee, Status: &status}); err != nil {
+		t.Fatal(err)
+	}
+	f.prepareAndLaunch(t, f.pool, dir, false)
+}
+
 func TestPrepareStartCandidate_OwnedTaskWorkDirPrecedence(t *testing.T) {
 	for _, snapshot := range []bool{true, false} {
 		path := "live_store"

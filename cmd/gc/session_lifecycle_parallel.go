@@ -25,6 +25,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/git"
+	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/shellquote"
@@ -1961,10 +1962,74 @@ func resolvePreparedTaskWorkDir(
 	}
 	if workDirResolver != nil {
 		if workDir := workDirResolver(candidate, cfg); workDir != "" {
-			return workDir
+			return assignedPreparedWorkDir(candidate, cityPath, cfg, workDir)
 		}
 	}
-	return resolveTaskWorkDir(cityPath, store, taskWorkDirAssignees(candidate, cfg)...)
+	if store == nil {
+		return ""
+	}
+	if _, _, concrete := concretePoolTemplateWorkDirs(candidate, cityPath, cfg); !concrete {
+		return resolveTaskWorkDir(cityPath, store, taskWorkDirAssignees(candidate, cfg)...)
+	}
+	workDir, drainSource := findTaskWorkDir(taskWorkDirAssignees(candidate, cfg), store.List, func(b beads.Bead) (string, bool) {
+		return resolveTaskBeadWorkDir(cityPath, store, b)
+	})
+	if drainSource {
+		return workDir
+	}
+	return assignedPreparedWorkDir(candidate, cityPath, cfg, workDir)
+}
+
+// assignedPreparedWorkDir keeps an assigned checkout out of another concrete
+// pool instance's home while retaining independent and self-owned worktrees.
+// A pool whose instances all share one directory has no per-instance home: that
+// directory can be the city or rig root, which contains every worktree.
+// Drain source directories bypass this check at the caller.
+func assignedPreparedWorkDir(candidate startCandidate, cityPath string, cfg *config.City, workDir string) string {
+	_, ownDir, ok := concretePoolTemplateWorkDirs(candidate, cityPath, cfg)
+	if !ok || workDir == "" || pathutil.PathWithin(ownDir, workDir) {
+		return workDir
+	}
+	cityName := preparedStartCityName(cityPath, cfg)
+	for i := range cfg.Agents {
+		a := &cfg.Agents[i]
+		if !a.SupportsMultipleSessions() || a.UsesCanonicalSingletonPoolIdentity() {
+			continue
+		}
+		sharedDir, err := workdirutil.ResolveWorkDirPathStrict(cityPath, cityName, a.QualifiedName(), *a, cfg.Rigs)
+		if err != nil {
+			continue
+		}
+		names := append([]string(nil), a.NamepoolNames...)
+		if len(names) == 0 {
+			if limit := a.EffectiveMaxActiveSessions(); limit != nil && *limit > 0 {
+				for slot := 1; slot <= *limit; slot++ {
+					names = append(names, poolInstanceName(a.Name, slot, a))
+				}
+			}
+			// An unlimited pool can have a numbered instance at any slot.
+			for p := filepath.Clean(workDir); ; p = filepath.Dir(p) {
+				name := filepath.Base(p)
+				if resolvePoolSlot(name, a.BindingQualifiedName()) > 0 {
+					names = append(names, name)
+				}
+				if filepath.Dir(p) == p {
+					break
+				}
+			}
+		}
+		for _, name := range names {
+			identity := workdirutil.SessionQualifiedName(cityPath, *a, cfg.Rigs, name, "")
+			dir, err := workdirutil.ResolveWorkDirPathStrict(cityPath, cityName, identity, *a, cfg.Rigs)
+			if err != nil || dir == "" || samePreparedWorkDirPath(dir, sharedDir) || samePreparedWorkDirPath(dir, ownDir) {
+				continue
+			}
+			if pathutil.PathWithin(dir, workDir) {
+				return ownDir
+			}
+		}
+	}
+	return workDir
 }
 
 // generatedPreStartPrefixes are the exact command prefixes
