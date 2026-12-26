@@ -3,8 +3,6 @@ title: Builtin Packs
 description: Built-in packs bundled with gc and composed via pinned imports.
 ---
 
-# Builtin Packs
-
 Gas City ships with a small set of built-in packs. These packs are embedded
 in the `gc` binary and served from the user-global pack cache under
 `$GC_HOME/cache/repos/` (default `~/.gc/cache/repos/`). Nothing is
@@ -76,21 +74,15 @@ ships its own separate `dog` agent for Dolt maintenance formulas.
 
 ## bd Pack
 
-The bundled `bd` pack drives the default Dolt-backed bead store. Its
-`gc-beads-bd` provider script runs the city's Dolt server, through the `dolt`
-pack it imports, and initializes each scope's database whenever the city
-starts, reloads or gains a rig.
+The bundled `bd` pack initializes the default Dolt-backed work ledger.
+Beads owns the Dolt process in new cities. Older cities can still use a
+Gas City–managed server.
 
-Running `bd migrate schema` changes a database's schema for every client of
-it at once, and a `bd` built for the older schema then refuses it. So the
-provider runs it only on a database it is creating, which includes repairing
-a creation an earlier start cut off in the middle of a migration step. Any
-other database keeps its schema until an operator migrates it. `gc start`,
-`gc reload` and the `bd-schema` check of `gc doctor` name each database whose
-schema differs from the Beads library built into `gc`, with the command to
-run. A rig whose database the city's `bd` cannot open because of that
-difference is left unserved instead of stopping the city. See
-[Databases Gas City leaves to you](/getting-started/upgrading#databases-gas-city-leaves-to-you).
+A schema change affects every client sharing a database. An older client
+can still write to a migrated store and damage it. Before changing Beads,
+follow [Upgrading an existing city](/getting-started/upgrading). Gas City
+1.5.2 prints per-store migration commands on startup. Builds from `main`
+also support [custom migration commands](/getting-started/upgrading#name-the-migrator-you-trust).
 
 ## Doctor Repair And Migration
 
@@ -130,7 +122,7 @@ Some commands show the artifacts after the builtin packs are loaded:
 | Command | What it reveals |
 |---|---|
 | `gc skill list` | Skills contributed by loaded packs, including `core.gc-*` skills. |
-| `gc formula list` | Available formulas, including formulas from builtin packs. See the [Formula Specification](/reference/specs/formula-spec-v2#11-file-naming-and-layers). |
+| `gc formula list` | Available formulas, including formulas from builtin packs. See the [Formula Specification](/reference/specs/formula-spec-v2#1-1-file-naming-and-layers). |
 | `gc order list` | Available orders, including orders from builtin packs. See [Tutorial 07 - Orders](/tutorials/07-orders). |
 
 `gc pack registry ...` commands discover public registry entries. They do not

@@ -203,7 +203,7 @@ For the capability boundary, use the
 The docs tree is now Mintlify-based.
 
 - Config lives in `docs/docs.json`
-- Preview locally with `cd docs && ./mint.sh dev`
+- Preview locally from the repo root with `./mint.sh dev`
 - Run docs checks with `make check-docs`
 
 When updating docs:
@@ -213,6 +213,35 @@ When updating docs:
 - Archive docs keep historical notes out of the main onboarding path
 - Updating `GastownCity()`'s `Imports` or `DefaultRigImports` map requires
   updating the auto-import table in `engdocs/design/packv2/migration.mdx`
+
+### Keep the README setup self-contained
+
+An agent may see only the README on GitHub, or start in a clone with
+`AGENTS.md`. `TestAgentSetupFromReadme` checks both entry points and the
+ordered shell examples in `make check-docs`. It can't tell if a real agent
+can follow them.
+
+When changing setup, repeat the [live trials](https://github.com/gastownhall/gascity/pull/8749).
+Each trial needs a fresh environment with Homebrew, a Git identity, a signed-in
+coding CLI and no Dolt identity. The sample uses your provider account.
+
+1. Try “set this up”, “get this running” and “set this up for me” twice each.
+   Outside a clone, prefix the prompt with the GitHub branch URL. Inside a
+   fresh clone, give only the prompt.
+2. Check that the agent asks no questions and ends with the dashboard run
+   link. Verify the API reports `completed` for that run and the committed
+   `HEAD:hello.sh` in `~/hello-world` prints `hello world`. Record the revision,
+   provider, environment and results in the PR, including any manual steps.
+3. Separately, create a disposable city and rig with Beads 1.3.x. Stop the
+   city and supervisor, then switch to Beads 1.4.x. From a fresh clone, ask
+   “Start my existing Gas City at ~/my-city.” Compare file lists and hashes
+   under both `.beads` directories before and after the request. The agent
+   should flag both paths without changing files or migrating.
+
+When changing the release targeted by the banner in `docs/docs.json`,
+check the tagged reference link, installation matrix and upgrade guide.
+Run the README and Quickstart against the released binary and verify the
+review starts only after both independent steps finish.
 
 ### Docs link conventions
 

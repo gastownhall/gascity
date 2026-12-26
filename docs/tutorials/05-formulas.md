@@ -194,9 +194,10 @@ pancakes.workflow-finalize -> gcg-2055
 ```
 
 `Created: 7` is the root plus your five steps plus the finalize step, each with
-its own bead ID. A workflow's beads live in the city's infrastructure store,
-which is why their IDs start `gcg-` ([Tutorial 06](/tutorials/06-beads) covers
-the city's two stores). Nothing routes a cooked workflow, and `gc sling` won't
+its own bead ID. The `gcg-` IDs here are from a split city. In a
+single-store city, expect the work ledger's prefix instead. Use the IDs
+your command prints ([Tutorial 06](/tutorials/06-beads) explains storage).
+Nothing routes a cooked workflow, and `gc sling` won't
 route one by hand: it routes work beads, the tasks you and your agents reason
 about. To run a formula, sling it as shown above.
 
@@ -577,7 +578,7 @@ component in the current release — v1 or v2 — reads it back at runtime, so a
 for keep-trying-until-it-passes behavior today. The condition is _not_ the
 `{{var}}` syntax from Conditions — it's an expression over step state, like
 `probe.status == 'complete'`. The
-[Loops](/reference/specs/formula-spec-v2#16-loops) spec section covers the
+[Loops](/reference/specs/formula-spec-v2#1-6-loops) spec section covers the
 grammar.
 </Accordion>
 
@@ -632,7 +633,7 @@ City runs `scripts/verify.sh`; exit 0 means done, non-zero spawns another
 iteration — up to `max_attempts` total. If all attempts fail, the step fails.
 One nonzero exit is special: 75 says the script could not reach the
 infrastructure it needed to decide, so Gas City re-runs the check without
-spending an attempt — see [Check](/reference/specs/formula-spec-v2#31-check)
+spending an attempt — see [Check](/reference/specs/formula-spec-v2#3-1-check)
 in the spec.
 
 ### Retry

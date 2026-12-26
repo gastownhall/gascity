@@ -5,28 +5,19 @@ description: Quick answers to the questions newcomers ask most — what Gas City
 
 ## Why do I need Gas City when I already have a coding agent?
 
-A coding agent gives you one session: a faster pair of hands, steered live,
-and gone when it crashes. Gas City turns a fleet of them into a **software
-factory**. You write down how a job gets done once — a
-[formula](/guides/understanding-formulas) — and an orchestrator runs it across
-many agents *outside your session*: it decomposes the job, runs the
-independent pieces in parallel, reviews and gap-checks the result, and retries
-what fails until the work is done. You describe a feature once and come back
-to a finished branch. [How Gas City Works](/getting-started/how-gas-city-works)
-is the full mental model.
+For a small change you can review in one sitting, one coding agent may be
+enough. Gas City helps when work spans sessions or needs several agents.
+For example, a [formula](/guides/understanding-formulas) can split a
+feature into independent tasks and wait for both the code and tests before
+asking a reviewer to check the result. You can follow the work in the
+[dashboard](/getting-started/dashboard).
 
 ## Couldn't I get the same thing from a bash loop or CI?
 
-A loop can respawn an agent, but it has no model of the work: every iteration
-starts blind, and a crash loses whatever the last iteration knew. The
-orchestrator runs a formula as a *graph* — it holds each step until its
-dependencies close, fans the ready steps out to many agents at once, retries
-failures, and keeps every unit of work in a durable store, so progress
-survives any crash on either side. CI is complementary rather than
-competitive: CI verifies a change after you make it; a formula is what
-produces the change. See
-[Understanding Formulas](/guides/understanding-formulas) for what the
-orchestrator does that a script cannot.
+You can script the steps. Gas City keeps track of which steps are ready,
+which agent claimed each one, and which results a later step needs.
+Your existing CI can still verify the change. See
+[How Gas City Works](/getting-started/how-gas-city-works).
 
 ## How does Gas City relate to Gas Town?
 
@@ -56,21 +47,17 @@ markdown prompt templates define what each role does. A "reviewer" or
 
 ## Do I need tmux? What else does it depend on?
 
-Yes — agent sessions run in tmux. The full runtime set is tmux, jq, git,
-dolt, bd (the beads CLI), and flock; `brew install gascity` installs all of
-them for you. For the lightest possible start, `GC_BEADS=file` skips the
-dolt + bd pair. [Installation](/getting-started/installation) has the exact
-versions and the non-Homebrew paths.
+Yes. Gas City uses tmux as the default session backend and as a fallback.
+See [Installation](/getting-started/installation#prerequisites) for the
+runtime tools and supported versions. To try a file-backed ledger without
+Beads or Dolt, set `GC_BEADS=file`.
 
 ## What happens when an agent crashes mid-job?
 
-Nothing is lost. Every unit of work is a **bead** in a durable store that
-outlives any session: if an agent dies, its beads stay open and a fresh agent
-picks up the same work; if the orchestrator restarts, it adopts the live
-sessions it finds and resumes from the store. Sessions are disposable — the
-work they did is not. The [Bead
-section of How Gas City Works](/getting-started/how-gas-city-works#bead)
-explains why the system converges.
+The [bead](/getting-started/how-gas-city-works#bead) still records the task
+and its status. A replacement agent can pick up that work. Check the
+repository for uncommitted edits before retrying. A bead records work
+state, but it doesn't back up the files in your working directory.
 
 ## Can I use it with my existing repos?
 

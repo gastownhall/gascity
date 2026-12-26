@@ -8,8 +8,7 @@ provides only infrastructure. The core principle: **ZERO hardcoded roles.**
 The SDK has no built-in Mayor, Deacon, Polecat, or any other role. If a
 line of Go references a specific role name, it's a bug.
 
-You can build Gas Town in Gas City, or Ralph, or Claude Code Agent Teams,
-or any other orchestration pack — via specific configurations.
+Packs can implement Gas Town, Ralph or Claude Code Agent Teams.
 
 **Why Gas City exists:** Gas Town proved multi-agent orchestration works,
 but all its roles are hardwired in Go code. Steve realized the way work is
@@ -17,14 +16,14 @@ expressed — as beads composed into formulas — was powerful enough to abstrac
 roles into configuration. Gas City extracts that insight into an SDK where Gas
 Town becomes one configuration among many.
 
-This file holds only what applies everywhere. Rules for a specific area live
-next to that code; read the matching file before changing it.
+Read the rules beside the code before changing it.
 
 ## Read first
 
 | When you touch | Read first |
 |---|---|
-| Asked to run or try Gas City, not change it | README "Get it running" (no build) |
+| "Set this up", run or try | README "Get it running" through step 5 (no build) |
+| Start an existing city | README "Existing city" before opening stores |
 | `internal/api/`, `internal/events/`, `internal/extmsg/`, CLI code that constructs events or calls the API client, the OpenAPI spec, or the dashboard | `internal/api/AGENTS.md` |
 | `internal/config/` (agent or rig config fields) | `internal/config/AGENTS.md` |
 | `internal/runtime/k8s/` | `internal/runtime/k8s/AGENTS.md` |
