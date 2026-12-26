@@ -1297,7 +1297,7 @@ func runStartWarmup(cityPath string, cfg *config.City, controllerLock *os.File, 
 	warmupChecks := buildDoctorChecks(warmupCityPath, cfg, nil, buildDoctorChecksOpts{
 		Stderr:               io.Discard,
 		ControllerRunning:    warmupControllerRunning,
-		SkipCityDoltCheck:    skipRigDoltChecks || (!scopeUsesManagedBdStoreContract(warmupCityPath, warmupCityPath) && !workspaceNeedsCityDoltCheck(warmupCityPath, cfg)),
+		SkipCityDoltCheck:    skipRigDoltChecks || scopeSelectsHTTPBackend(warmupCityPath) || (!scopeUsesManagedBdStoreContract(warmupCityPath, warmupCityPath) && !workspaceNeedsCityDoltCheck(warmupCityPath, cfg)),
 		SkipManagedDoltCheck: managedDoltOpsCheckSkip(warmupCityPath, cfg, nil),
 		SkipRigDoltChecks:    skipRigDoltChecks,
 		SkipStorePreflight:   true,
