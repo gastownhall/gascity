@@ -643,25 +643,52 @@ func stopCityWithoutControllerForStop(cityPath string, cfg *config.City, force b
 		sessStore = nil
 	}
 
+	// Resolve configured names and observe their runtime through one snapshot.
+	// Keep the live store for lifecycle mutations and the safety sweeps below.
+	// In particular, never use a partial snapshot as proof of absence.
+	var lookupStore beads.Store
+	if sessStore != nil {
+		rows, err := loadSessionBeads(sessStore)
+		if err != nil {
+			fmt.Fprintf(stderr, "gc stop: reading session snapshot: %v\n", err) //nolint:errcheck // best-effort warning
+			storeDropped = err
+			sessStore = nil
+		} else {
+			lookupStore = beads.NewMemStoreFrom(0, rows, nil)
+		}
+	}
+
 	sp, err := sessionProviderForStop(cfg, cityPath, storeDropped != nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc stop: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	// An attested empty inventory needs no per-agent discovery. Keep the
+	// interrupted-start check below, and check the inventory again before
+	// retiring the store so a session appearing during the stop is not hidden.
+	emptyRuntime := false
+	if runtime.ListRunningAttested(sp) && !runtime.ListRunningShared(sp) {
+		running, complete := listRunningAttestedForStop(sp, io.Discard)
+		emptyRuntime = complete && len(running) == 0
+	}
 	st := cfg.Workspace.SessionTemplate
 	var sessionNames []string
 	desired := make(map[string]bool, len(cfg.Agents))
-	for _, a := range cfg.Agents {
+	agents := cfg.Agents
+	if emptyRuntime {
+		agents = nil
+	}
+	for _, a := range agents {
 		sp0 := scaleParamsFor(&a)
 		qn := a.QualifiedName()
 		if !a.SupportsInstanceExpansion() {
 			// Non-expanding template.
-			sn := lookupSessionNameOrLegacy(sessStore, cityName, qn, st)
+			sn := lookupSessionNameOrLegacy(lookupStore, cityName, qn, st)
 			sessionNames = append(sessionNames, sn)
 			desired[sn] = true
 		} else {
 			// Pool agent: resolve runtime session names from beads first, then legacy discovery.
-			for _, ref := range resolvePoolSessionRefs(sessStore, cfg, a.Name, a.Dir, sp0, &a, cityName, st, sp, stderr) {
+			for _, ref := range resolvePoolSessionRefs(lookupStore, cfg, a.Name, a.Dir, sp0, &a, cityName, st, sp, stderr) {
 				sessionNames = append(sessionNames, ref.sessionName)
 				desired[ref.sessionName] = true
 			}
@@ -748,7 +775,9 @@ func stopCityWithoutControllerForStop(cityPath string, cfg *config.City, force b
 		}
 	}
 
-	code := doStopWithoutSuccess(sessionNames, sp, cfg, sessStore, graceTimeout, recorder, stdout, stderr)
+	code := doStopWithoutSuccess(sessionNames, sp, cfg, sessStore, graceTimeout, recorder, stdout, stderr, func(names []string) map[string]stopProbe {
+		return observeStopTargets(names, sp, cfg, lookupStore)
+	})
 	if creatingLeft && code == 0 {
 		code = 1
 	}
@@ -757,7 +786,19 @@ func stopCityWithoutControllerForStop(cityPath string, cfg *config.City, force b
 	// not in the current config). An orphan sweep that could not see the
 	// whole runtime leaves the stop unconfirmed, but the remaining cleanup
 	// below still runs: it only retires things this stop owns.
-	if !stopOrphans(sp, desired, recorded, cfg, sessionFrontDoor(sessStore), graceTimeout, recorder, stdout, stderr) && code == 0 {
+	if emptyRuntime {
+		// A session that appeared after the empty inventory could belong to a
+		// concurrent start. Do not stop it without resolving its identity and
+		// lease; leave the stop unconfirmed for a subsequent full stop.
+		running, complete := listRunningAttestedForStop(sp, stderr)
+		if !complete {
+			fmt.Fprintln(stderr, "gc stop: stop not confirmed: the runtime inventory was incomplete, so sessions outside the configuration may still be running; resolve the runtime error and run gc stop again") //nolint:errcheck // best-effort stderr
+			code = 1
+		} else if len(running) > 0 {
+			fmt.Fprintln(stderr, "gc stop: stop not confirmed: the runtime inventory changed during the stop; run gc stop again") //nolint:errcheck // best-effort stderr
+			code = 1
+		}
+	} else if !stopOrphans(sp, desired, recorded, cfg, sessionFrontDoor(sessStore), graceTimeout, recorder, stdout, stderr) && code == 0 {
 		fmt.Fprintln(stderr, "gc stop: stop not confirmed: the runtime inventory was incomplete, so sessions outside the configuration may still be running; resolve the runtime error and run gc stop again") //nolint:errcheck // best-effort stderr
 		code = 1
 	}
@@ -954,8 +995,8 @@ func newStopProbeSessionProvider(cfg *config.City, cityPath string) (runtime.Pro
 }
 
 // sessionProviderForStop builds the session provider gc stop's own stop of a
-// city stops sessions through. Once the bead store refused the stop's first
-// read (storeDropped), that is the probe provider: the city's provider loads a
+// city stops sessions through. Once the bead store refused a required read
+// (storeDropped), that is the probe provider: the city's provider loads a
 // session-bead snapshot, which opens the store through its own opener and
 // lists the city's sessions again, only to be refused again. A refused
 // snapshot load yields the probe's provider anyway, its ACP routes taken from
@@ -1440,6 +1481,18 @@ func confirmSessionsStoppedForStop(cfg *config.City, cityPath, after, remedy str
 // stop tore the server down.
 func listRunningForStop(sp runtime.Provider, stderr io.Writer) ([]string, bool) {
 	names, err := sp.ListRunning("")
+	return classifyStopListing(names, err, stderr)
+}
+
+// listRunningAttestedForStop treats absence as proven only when both the
+// inventory and its attestation cover the same listing.
+func listRunningAttestedForStop(sp runtime.Provider, stderr io.Writer) ([]string, bool) {
+	names, attested, err := runtime.ListRunningWithAttestation(sp, "")
+	names, complete := classifyStopListing(names, err, stderr)
+	return names, attested && complete
+}
+
+func classifyStopListing(names []string, err error, stderr io.Writer) ([]string, bool) {
 	switch {
 	case err == nil:
 		return names, true
@@ -1614,7 +1667,7 @@ func controllerStopTimeoutError(identity controllerIdentityReply, waitingForLock
 func doStop(sessionNames []string, sp runtime.Provider, cfg *config.City, store beads.Store, timeout time.Duration, //nolint:unparam // compatibility wrapper preserves the production-shaped store seam for direct tests
 	rec events.Recorder, stdout, stderr io.Writer,
 ) int {
-	code := doStopWithoutSuccess(sessionNames, sp, cfg, store, timeout, rec, stdout, stderr)
+	code := doStopWithoutSuccess(sessionNames, sp, cfg, store, timeout, rec, stdout, stderr, nil)
 	if code == 0 {
 		fmt.Fprintln(stdout, "City stopped.") //nolint:errcheck // best-effort stdout
 	}
@@ -1622,7 +1675,7 @@ func doStop(sessionNames []string, sp runtime.Provider, cfg *config.City, store 
 }
 
 func doStopWithoutSuccess(sessionNames []string, sp runtime.Provider, cfg *config.City, store beads.Store, timeout time.Duration,
-	rec events.Recorder, stdout, stderr io.Writer,
+	rec events.Recorder, stdout, stderr io.Writer, snapshotObservations func([]string) map[string]stopProbe,
 ) int {
 	visible := map[string]bool{}
 	inventoryComplete := true
@@ -1639,7 +1692,12 @@ func doStopWithoutSuccess(sessionNames []string, sp runtime.Provider, cfg *confi
 	// unlisted holds the running names the runtime inventory did not show,
 	// so gracefulStopAll reads them per name without probing them again.
 	var unlisted map[string]bool
-	observed := observeStopTargets(sessionNames, sp, cfg, store)
+	var observed map[string]stopProbe
+	if snapshotObservations != nil {
+		observed = snapshotObservations(sessionNames)
+	} else {
+		observed = observeStopTargets(sessionNames, sp, cfg, store)
+	}
 	for _, sn := range sessionNames {
 		sn = strings.TrimSpace(sn)
 		if sn == "" {
