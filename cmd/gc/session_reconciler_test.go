@@ -295,6 +295,7 @@ func (p *lateSuccessStartProvider) Start(ctx context.Context, name string, cfg r
 // reconcilerTestEnv holds common test infrastructure.
 type reconcilerTestEnv struct {
 	store        beads.Store
+	rigStores    map[string]beads.Store
 	sp           *runtime.Fake
 	dt           *drainTracker
 	clk          *clock.Fake
@@ -490,7 +491,7 @@ func (e *reconcilerTestEnv) reconcileWithPoolDesiredAndDrainOps(sessions []beads
 	cfgNames := configuredSessionNames(e.cfg, "", e.store)
 	return reconcileSessionBeadsAtPath(
 		context.Background(), e.city, sessions, e.desiredState, cfgNames, e.cfg, e.sp,
-		e.store, dops, nil, nil, nil, e.dt, poolDesired, false, nil, "",
+		e.store, dops, nil, e.rigStores, nil, e.dt, poolDesired, false, nil, "",
 		nil, e.clk, e.rec, 0, 0, &e.stdout, &e.stderr,
 		e.startOptions...,
 	)
@@ -8646,7 +8647,7 @@ func TestResolvePreservedConfiguredNamedSessionTemplate_StoreOnlyClosedDuplicate
 	closedTwin.ID = "closed-twin"
 	closedTwin.Closed = true
 
-	preservedTP, _, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, []sessionpkg.Info{closedTwin, sessionInfo}, sessionInfo, env.clk, io.Discard)
+	preservedTP, _, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, nil, []sessionpkg.Info{closedTwin, sessionInfo}, sessionInfo, env.clk, io.Discard)
 	if err != nil {
 		t.Fatalf("resolve preserved named session: %v", err)
 	}
@@ -8689,7 +8690,7 @@ func TestResolvePreservedConfiguredNamedSessionTemplate_ClearsStaleTriggerStamp(
 	})
 	sessionInfo := env.sessionInfo(session.ID)
 
-	preservedTP, preservedInfo, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
+	preservedTP, preservedInfo, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, nil, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
 	if err != nil {
 		t.Fatalf("resolve preserved named session: %v", err)
 	}
@@ -8729,7 +8730,7 @@ func TestResolvePreservedConfiguredNamedSessionTemplate_SurvivingStampCarriesOnl
 	})
 	sessionInfo := env.sessionInfo(session.ID)
 
-	preservedTP, preservedInfo, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
+	preservedTP, preservedInfo, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, nil, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
 	if err != nil {
 		t.Fatalf("resolve preserved named session: %v", err)
 	}
@@ -8761,7 +8762,7 @@ func TestReconcileSessionBeads_PreservedRunningNamedSessionStillIdleDrains(t *te
 		namedSessionModeMetadata:     "on_demand",
 	})
 	sessionInfo := env.sessionInfo(session.ID)
-	preservedTP, _, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
+	preservedTP, _, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, nil, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
 	if err != nil {
 		t.Fatalf("resolve preserved named session: %v", err)
 	}
@@ -14583,10 +14584,19 @@ func TestResolveSessionCommand(t *testing.T) {
 		}
 	})
 
-	t.Run("first start without SessionIDFlag falls back to resume", func(t *testing.T) {
+	t.Run("first start without SessionIDFlag resumes a saved key", func(t *testing.T) {
 		noSessionID := &config.ResolvedProvider{ResumeFlag: "--resume"}
 		got := resolveSessionCommand("agent run", "key-1", "", noSessionID, true, false)
 		want := "agent run --resume key-1"
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("first start without SessionIDFlag or a saved key keeps launch command", func(t *testing.T) {
+		noSessionID := &config.ResolvedProvider{ResumeFlag: "--resume"}
+		got := resolveSessionCommand("agent run", "", "", noSessionID, true, false)
+		want := "agent run"
 		if got != want {
 			t.Errorf("got %q, want %q", got, want)
 		}
@@ -15696,7 +15706,7 @@ func namedEnvDriftCity(shape namedEnvDriftShape, rigPath, mode, value string) *c
 func namedEnvDriftTemplate(t *testing.T, env *reconcilerTestEnv, cfg *config.City, identity, id string) TemplateParams {
 	t.Helper()
 	info := env.sessionInfo(id)
-	tp, _, err := resolvePreservedConfiguredNamedSessionTemplate(env.city, cfg.Workspace.Name, cfg, env.sp, env.store, []sessionpkg.Info{info}, info, env.clk, io.Discard)
+	tp, _, err := resolvePreservedConfiguredNamedSessionTemplate(env.city, cfg.Workspace.Name, cfg, env.sp, env.store, nil, []sessionpkg.Info{info}, info, env.clk, io.Discard)
 	if err != nil {
 		t.Fatalf("resolving named session %q: %v", identity, err)
 	}
@@ -15718,6 +15728,7 @@ func setupAliveNamedEnvDriftSession(t *testing.T, env *reconcilerTestEnv, shape 
 	}
 	rigPath := t.TempDir()
 	env.cfg = namedEnvDriftCity(shape, rigPath, mode, "v2")
+	env.rigStores = map[string]beads.Store{"rig-0": beads.NewMemStore()}
 	startedCfg := namedEnvDriftCity(shape, rigPath, mode, startedValue)
 
 	sessionName := config.NamedSessionRuntimeName(env.cfg.Workspace.Name, env.cfg.Workspace, shape.identity)

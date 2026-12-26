@@ -205,6 +205,12 @@ type ProviderSpec struct {
 	// transport is the default, and an explicit ACP session that still drops
 	// args prints a warning.
 	ACPArgs []string `toml:"acp_args,omitempty"`
+	// optionFlags are the permission flags normalization found in the args, as
+	// written: see ResolvedProvider.OptionFlags. Never read from config.
+	optionFlags map[string][]string
+	// readFlags are the permission flags in the args that normalization read as
+	// the value of an option, as written, by option. Never read from config.
+	readFlags map[string][]string
 }
 
 // Reserved prefixes for the Base field.
@@ -289,10 +295,28 @@ type ResolvedProvider struct {
 	// uses Args.
 	ACPOmittedArgs []string
 	// EffectiveDefaults is the fully-merged option default map.
-	// Computed from: schema Default -> provider OptionDefaults -> agent OptionDefaults.
+	// Computed from: schema Default -> provider OptionDefaults -> agent OptionDefaults,
+	// without the defaults in DefaultsNotApplied.
 	// Used by ResolveDefaultArgs() to produce CLI flags and by the API to
 	// tell real-world apps what pre-selections to show.
 	EffectiveDefaults map[string]string
+	// OptionFlags holds the permission flags somebody wrote in args that no
+	// declared choice expresses ("-s workspace-write"), each as written and quoted
+	// for a shell, by the option they set or, for a setting without an option, by
+	// its name. A launch passes them in place of that option's flags. Args may
+	// still hold them.
+	OptionFlags map[string][]string
+	// DefaultsNotApplied lists the built-in defaults a written setting replaced.
+	DefaultsNotApplied []DefaultNotApplied
+	// writtenResumeCommand is ResumeCommand as its author wrote it, before
+	// options were added to it.
+	writtenResumeCommand string
+	// startRestriction is what was written that restricts an agent whose
+	// start_command runs in place of what the settings compose.
+	startRestriction string
+	// readFlags are the permission flags EffectiveDefaults were read from, as
+	// written, by option.
+	readFlags map[string][]string
 }
 
 const (
@@ -437,7 +461,8 @@ func (rp *ResolvedProvider) TitleModelFlagArgs() []string {
 	return nil
 }
 
-// ResolveDefaultArgs produces CLI flag args from EffectiveDefaults.
+// ResolveDefaultArgs produces CLI flag args from EffectiveDefaults and
+// OptionFlags.
 // For each schema option with an effective default, the corresponding
 // flags are emitted. Options with no effective default (or whose default is
 // "") are skipped. A value that is not a declared choice still resolves when
@@ -446,17 +471,14 @@ func (rp *ResolvedProvider) TitleModelFlagArgs() []string {
 // flag as success (ga-fyh).
 // Args are emitted in schema declaration order for deterministic output.
 func (rp *ResolvedProvider) ResolveDefaultArgs() []string {
-	var args []string
-	for _, opt := range rp.OptionsSchema {
-		value := rp.EffectiveDefaults[opt.Key]
-		if value == "" {
-			continue
-		}
-		if flagArgs, ok := OptionFlagArgs(opt, value); ok {
-			args = append(args, flagArgs...)
-		}
+	if len(rp.OptionsSchema) == 0 {
+		return nil // without a schema a launch takes no flag out of the command
 	}
-	return args
+	d, err := rp.decideOptions(nil)
+	if err != nil {
+		return nil // ResolveProvider refuses these settings
+	}
+	return shellquote.Split(strings.Join(d.render(rp.OptionsSchema, rp.launchLine(false).closed()), " "))
 }
 
 // BinaryName returns the executable token of a command string, stripping

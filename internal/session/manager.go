@@ -518,6 +518,10 @@ type Info struct {
 	// the verbatim string so that decode can be fed from Info instead of the bead map
 	// in Step 6b.
 	TemplateOverrides string // template_overrides (raw JSON)
+	// WorkPermissions is the RAW work_permissions metadata (a JSON object string):
+	// the permission options the last launch took from the session's work
+	// (WorkPermissionsMetadataKey).
+	WorkPermissions string // work_permissions (raw JSON)
 	// WakeAttemptsMetadata is the RAW wake_attempts metadata string, kept verbatim
 	// alongside the int-parsed WakeAttempts above. clearWakeFailures (cmd/gc) gates on
 	// the raw string (!= "" && != "0"), which the int form cannot reproduce (it collapses

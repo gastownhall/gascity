@@ -116,6 +116,11 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "invalid_option_value", err.Error())
 				return
 			}
+			if err := resolved.CheckPermissions(body.Options); err != nil {
+				s.idem.unreserve(idemKey)
+				writeError(w, http.StatusBadRequest, "invalid_option_value", err.Error())
+				return
+			}
 		}
 
 	case "provider":

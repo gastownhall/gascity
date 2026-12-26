@@ -185,9 +185,9 @@ func (s *readyRecordingStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 	return s.MemStore.Ready(q)
 }
 
-// A store that cannot cut in order must never be handed the bound: its own
-// Limit cuts in ITS order (insertion order, for MemStore), and a bound cut in
-// the wrong order is a wrong answer. The helper reads it whole instead.
+// A store that does not declare an ordered cut must never be handed the bound:
+// its own Limit may cut in another order, and a bound cut in the wrong order is
+// a wrong answer. The helper reads it whole instead.
 func TestReadyOrderedReadsAStoreThatCannotCutInOrderWhole(t *testing.T) {
 	store := &readyRecordingStore{MemStore: NewMemStore()}
 	for i := range 4 {

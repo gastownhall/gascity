@@ -10,50 +10,50 @@ import (
 )
 
 // TestResolveTemplateWarnsOnUnhonoredPin covers a CLOSED option: an
-// unrecognized permission_mode cannot be rendered, so launch must warn rather
-// than drop the flag and leave the agent on the CLI default (ga-fyh).
+// unrecognized ask_user cannot be rendered, so launch must warn rather than
+// drop the flag and leave the agent on the CLI default (ga-fyh). A permission
+// option is refused instead: a default may be more open than what the config
+// wrote.
 func TestResolveTemplateWarnsOnUnhonoredPin(t *testing.T) {
-	cityPath := t.TempDir()
-	var stderr bytes.Buffer
-	params := &agentBuildParams{
-		fs:              fsys.OSFS{},
-		cityName:        "boomfartville",
-		cityPath:        cityPath,
-		workspace:       &config.Workspace{Name: "boomfartville"},
-		providers:       config.BuiltinProviders(),
-		lookPath:        func(string) (string, error) { return "/usr/bin/grok", nil },
-		beaconTime:      testBeaconTime,
-		sessionTemplate: "",
-		beadNames:       make(map[string]string),
-		stderr:          &stderr,
-	}
-	agent := &config.Agent{
-		Name:     "gorkcats",
-		Provider: "grok",
-		OptionDefaults: map[string]string{
-			"model":           "grok-4.6",
-			"effort":          "high",
-			"permission_mode": "not-a-permission-mode",
-		},
+	resolve := func(provider, key, value string) (TemplateParams, string, error) {
+		var stderr bytes.Buffer
+		params := &agentBuildParams{
+			fs:              fsys.OSFS{},
+			cityName:        "boomfartville",
+			cityPath:        t.TempDir(),
+			workspace:       &config.Workspace{Name: "boomfartville"},
+			providers:       config.BuiltinProviders(),
+			lookPath:        func(name string) (string, error) { return "/usr/bin/" + name, nil },
+			beaconTime:      testBeaconTime,
+			sessionTemplate: "",
+			beadNames:       make(map[string]string),
+			stderr:          &stderr,
+		}
+		agent := &config.Agent{Name: "gorkcats", Provider: provider, OptionDefaults: map[string]string{key: value}}
+		tp, err := resolveTemplate(params, agent, "gascity/gasburger.gorkcats", nil)
+		return tp, stderr.String(), err
 	}
 
-	tp, err := resolveTemplate(params, agent, "gascity/gasburger.gorkcats", nil)
+	tp, got, err := resolve("copilot", "ask_user", "not-a-choice")
 	if err != nil {
 		t.Fatalf("resolveTemplate: %v", err)
 	}
-	if strings.Contains(tp.Command, "not-a-permission-mode") {
-		t.Fatalf("command honored unknown permission_mode: %q", tp.Command)
+	if strings.Contains(tp.Command, "not-a-choice") {
+		t.Fatalf("command honored unknown ask_user: %q", tp.Command)
 	}
-	got := stderr.String()
 	for _, want := range []string{
 		"WARNING:",
 		`agent "gascity/gasburger.gorkcats"`,
-		`permission_mode="not-a-permission-mode"`,
+		`ask_user="not-a-choice"`,
 		"flag omitted",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("stderr %q missing %q", got, want)
 		}
+	}
+
+	if tp, _, err := resolve("grok", "permission_mode", "not-a-permission-mode"); err == nil || !strings.Contains(err.Error(), `permission_mode = "not-a-permission-mode"`) {
+		t.Errorf("an unknown permission_mode launches %q, %v, want it refused", tp.Command, err)
 	}
 }
 
