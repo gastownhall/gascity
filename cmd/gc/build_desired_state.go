@@ -317,6 +317,14 @@ func (bp *agentBuildParams) configurePoolSessionCreateFairShare(states []PoolDes
 	if bp == nil || bp.poolSessionCreateBudget == nil {
 		return
 	}
+	bp.poolSessionCreateFairShareSeed = poolSessionCreateFairShareCounter.Add(1) - 1
+	bp.reconfigurePoolSessionCreateFairShare(states)
+}
+
+func (bp *agentBuildParams) reconfigurePoolSessionCreateFairShare(states []PoolDesiredState) {
+	if bp == nil || bp.poolSessionCreateBudget == nil {
+		return
+	}
 	demands := make([]poolplan.Demand, 0, len(states))
 	for _, state := range states {
 		demand := poolplan.Demand{Template: state.Template}
@@ -333,8 +341,7 @@ func (bp *agentBuildParams) configurePoolSessionCreateFairShare(states []PoolDes
 			demands = append(demands, demand)
 		}
 	}
-	seed := poolSessionCreateFairShareCounter.Add(1) - 1
-	bp.poolSessionCreateBudget.ConfigureFairShare(demands, seed)
+	bp.poolSessionCreateBudget.ConfigureFairShare(demands, bp.poolSessionCreateFairShareSeed)
 }
 
 func (bp *agentBuildParams) tryClaimPoolSessionCreate(template string) bool {
@@ -902,7 +909,6 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			parked,
 			trace,
 		)
-		bp.configurePoolSessionCreateFairShare(poolDesiredStates)
 		recordDemandSubPhase(trace, "demand_snapshot.compute_pool_desired", subPhaseStart, map[string]any{
 			"pools":      len(poolDesiredStates),
 			"work_beads": len(poolWorkBeads),
@@ -924,6 +930,11 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			}
 			targets = append(targets, poolRealizeTarget{cfgAgent: cfgAgent, state: poolState})
 		}
+		eligibleStates := make([]PoolDesiredState, 0, len(targets))
+		for _, target := range targets {
+			eligibleStates = append(eligibleStates, target.state)
+		}
+		bp.configurePoolSessionCreateFairShare(eligibleStates)
 		realized := realizePoolsDesiredSessionsAt(bp, targets, poolDecisionTime, desired, stderr)
 		bp.realizeProbe = nil
 		realizeFields := map[string]any{
@@ -4419,8 +4430,8 @@ func realizePoolDesiredSessionsAt(
 	poolDecisionTime time.Time,
 	desired map[string]TemplateParams,
 	stderr io.Writer,
-) {
-	realizePoolsDesiredSessionsAt(bp, []poolRealizeTarget{{cfgAgent: cfgAgent, state: poolState}}, poolDecisionTime, desired, stderr)
+) poolRealizeStats {
+	return realizePoolsDesiredSessionsAt(bp, []poolRealizeTarget{{cfgAgent: cfgAgent, state: poolState}}, poolDecisionTime, desired, stderr)
 }
 
 // realizePoolsDesiredSessionsAt materializes every target pool's requests
@@ -4462,20 +4473,29 @@ func realizePoolsDesiredSessionsAt(
 		if len(wave) == 0 {
 			return
 		}
-		total.waves++
+		// Reuse-only follow-ups still finalize, but run no create wave.
+		hasCreate := false
+		for _, pr := range wave {
+			for _, item := range pr.items {
+				hasCreate = hasCreate || item.plan != nil
+			}
+		}
+		if hasCreate {
+			total.waves++
+		}
 		total.create += executePoolRealizationWave(bp, wave, stderr)
 		for _, pr := range wave {
 			finalizePoolRealization(bp, pr, desired, stderr)
 		}
 		wave = nil
 	}
-	var settleRefunds func(limit int)
+	var settleRefunds func(limit int, redistribute bool)
 	plan := func(pr *poolRealization, requests []SessionRequest) {
 		if wavePlanningDependsOn(bp, wave, pr.cfgAgent) {
 			flush()
 			// A token the flushed wave refunded belongs to an earlier pool's
 			// deferred create before this pool may claim it.
-			settleRefunds(pr.order)
+			settleRefunds(pr.order, false)
 			if wavePlanningDependsOn(bp, wave, pr.cfgAgent) {
 				flush()
 			}
@@ -4484,9 +4504,11 @@ func realizePoolsDesiredSessionsAt(
 		wave = append(wave, pr)
 	}
 	// settleRefunds runs refund follow-ups for pools ordered before limit.
-	// Each one runs only after a create failed, and plans only budget-deferred
-	// requests, each of which a create attempt consumes, so it ends.
-	settleRefunds = func(limit int) {
+	// Dependency flushes retry only after a definite no-write failure. After
+	// all targets have planned, redistribute also releases unused reservations.
+	// Only budget-deferred requests are reconsidered; every productive pass
+	// consumes a request, and a pass with no create attempt ends the loop.
+	settleRefunds = func(limit int, redistribute bool) {
 		for {
 			firstFailed := -1
 			for _, pr := range pools {
@@ -4495,11 +4517,21 @@ func realizePoolsDesiredSessionsAt(
 				}
 				pr.failed = false
 			}
-			if firstFailed < 0 {
+			reallocating := firstFailed < 0 && redistribute
+			if firstFailed < 0 && !reallocating {
 				return
 			}
+			before := 0
+			if reallocating {
+				states := make([]PoolDesiredState, 0, len(pools))
+				for _, pr := range pools {
+					states = append(states, PoolDesiredState{Template: pr.template, Requests: pr.deferred})
+					before += pr.stats.creates
+				}
+				bp.reconfigurePoolSessionCreateFairShare(states)
+			}
 			for _, pr := range pools {
-				if pr.order <= firstFailed || pr.order >= limit || len(pr.deferred) == 0 {
+				if (!reallocating && pr.order <= firstFailed) || pr.order >= limit || len(pr.deferred) == 0 {
 					continue
 				}
 				requests := pr.deferred
@@ -4507,9 +4539,21 @@ func realizePoolsDesiredSessionsAt(
 				plan(pr, requests)
 			}
 			if len(wave) == 0 {
+				if redistribute && !reallocating {
+					continue
+				}
 				return
 			}
 			flush()
+			if reallocating {
+				after := 0
+				for _, pr := range pools {
+					after += pr.stats.creates
+				}
+				if before == after {
+					return
+				}
+			}
 		}
 	}
 	for order, target := range targets {
@@ -4524,7 +4568,10 @@ func realizePoolsDesiredSessionsAt(
 		plan(pr, target.state.Requests)
 	}
 	flush()
-	settleRefunds(len(targets))
+	// Dependency flushes settle only ordered refunds. At the end, reuse and
+	// gates have also resolved, so redistribute their unclaimed reservations
+	// through the same follow-up loop with the original rotation seed.
+	settleRefunds(len(targets), true)
 	for _, pr := range pools {
 		for range pr.deferred {
 			fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (fresh create deferred)\n", pr.qualifiedName, errPoolSessionCreateBudgetExhausted) //nolint:errcheck
@@ -4831,9 +4878,11 @@ func finalizePoolRealization(bp *agentBuildParams, pr *poolRealization, desired 
 		if item.plan != nil {
 			if item.createErr != nil {
 				stats.createErrors++
-				pr.failed = true
+				pr.failed = poolSessionCreateFailedWithoutWrite(item.createErr) || pr.failed
 				fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (skipping)\n", qualifiedName, item.createErr) //nolint:errcheck
-				delete(pr.usedSlots, item.plan.slot)
+				if poolSessionCreateFailedWithoutWrite(item.createErr) {
+					delete(pr.usedSlots, item.plan.slot)
+				}
 				continue
 			}
 			if pr.used[item.sessionInfo.ID] {
@@ -6475,12 +6524,33 @@ func executePlannedPoolSessionBeadCreate(
 	cfgAgent *config.Agent,
 	template string,
 	plan poolSessionCreatePlan,
-) (session.Info, error) {
-	info, err := createPoolSessionBeadWithGuardedAlias(bp, cfgAgent, template, plan.qualifiedInstance, plan.slot, plan.metadata)
-	if err != nil {
-		bp.releasePoolSessionCreate()
+) (info session.Info, err error) {
+	writing := false
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("pool %s create panic: %v", template, r)
+			if writing {
+				err = poolCreateWriteError{err: err}
+			}
+		}
+		if err != nil && poolSessionCreateFailedWithoutWrite(err) {
+			bp.releasePoolSessionCreate()
+		}
+	}()
+	if bp == nil || bp.planOnly {
+		return session.Info{}, errPlanOnlyEffect
 	}
-	return info, err
+	view := poolCreateViewOf(bp)
+	view.beforeWrite = func(string) error { writing = true; return nil }
+	return createPoolSessionBeadWithGuardedAliasUsingLock(view, cfgAgent, template, plan.qualifiedInstance, plan.slot, plan.metadata, session.WithCitySessionIdentifierLocks)
+}
+
+// poolSessionCreateFailedWithoutWrite follows the existing create-effect
+// classification: write errors are ambiguous unless the store proves refusal,
+// and an error after a durable row always consumes its create token.
+func poolSessionCreateFailedWithoutWrite(err error) bool {
+	var written poolCreateWriteError
+	return !errors.As(err, &written) || (!written.landed && createWriteRefused(err))
 }
 
 func beadIdentifiesAsCanonical(bead beads.Bead, canonical string) bool {
@@ -6548,7 +6618,6 @@ func createPoolSessionBeadWithGuardedAlias(
 	template string,
 	qualifiedInstance string,
 	slot int,
-	metadata map[string]string,
 ) (session.Info, error) {
 	if bp != nil && bp.planOnly {
 		return session.Info{}, errPlanOnlyEffect
@@ -6562,7 +6631,7 @@ func createPoolSessionBeadWithGuardedAlias(
 		template,
 		qualifiedInstance,
 		slot,
-		metadata,
+		nil,
 		session.WithCitySessionIdentifierLocks,
 	)
 }
@@ -8143,7 +8212,7 @@ func selectOrCreateDependencyPoolSessionBeadWithSlot(
 	// Dependency floors are bounded prerequisites for already-realized roots,
 	// so they bypass the ordinary fresh pool create budget. The wake budget
 	// still caps when those floor sessions can actually start.
-	info, err = createPoolSessionBeadWithGuardedAlias(bp, cfgAgent, template, plan.qualifiedInstance, plan.poolSlot, nil)
+	info, err = createPoolSessionBeadWithGuardedAlias(bp, cfgAgent, template, plan.qualifiedInstance, plan.poolSlot)
 	return info, plan.slot, err
 }
 

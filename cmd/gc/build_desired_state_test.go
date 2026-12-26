@@ -45,7 +45,7 @@ type failingSessionBeadCreateStore struct {
 
 func (s *failingSessionBeadCreateStore) Create(bead beads.Bead) (beads.Bead, error) {
 	if bead.Type == sessionBeadType {
-		return beads.Bead{}, errors.New("session bead create failed")
+		return beads.Bead{}, fmt.Errorf("session bead create failed: %w", beads.ErrStoreClosed)
 	}
 	return s.MemStore.Create(bead)
 }
@@ -5876,7 +5876,7 @@ func TestCreatePoolSessionBeadWithGuardedAliasSerializesResolvedTmuxAlias(t *tes
 		err  error
 	}, 2)
 	create := func(qualifiedInstance string, slot int) {
-		info, err := createPoolSessionBeadWithGuardedAlias(bp, cfgAgent, "worker", qualifiedInstance, slot, nil)
+		info, err := createPoolSessionBeadWithGuardedAlias(bp, cfgAgent, "worker", qualifiedInstance, slot)
 		results <- struct {
 			info sessionpkg.Info
 			err  error
@@ -5945,7 +5945,7 @@ func TestCreatePoolSessionBeadWithGuardedAliasFailsClosedWhenIdentifierLockFails
 	bp := newAgentBuildParams("test-city", cityPath, cfg, runtime.NewFake(), time.Now().UTC(), store, &stderr)
 	bp.sessionBeads = newSessionBeadSnapshot(nil)
 
-	info, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "worker", "worker-1", 1, nil)
+	info, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "worker", "worker-1", 1)
 	if err == nil || !strings.Contains(err.Error(), "session identifier lock") {
 		t.Fatalf("createPoolSessionBeadWithGuardedAlias error = %v, want identifier-lock failure", err)
 	}
@@ -5983,7 +5983,7 @@ type failingPoolCreateStore struct {
 
 func (s *failingPoolCreateStore) Create(bead beads.Bead) (beads.Bead, error) {
 	if bead.Type == sessionBeadType && s.claimFailure() {
-		return beads.Bead{}, errors.New("injected pool create failure")
+		return beads.Bead{}, fmt.Errorf("injected pool create failure: %w", beads.ErrStoreClosed)
 	}
 	return s.MemStore.Create(bead)
 }
@@ -6326,7 +6326,7 @@ func TestCreatePoolSessionBeadWithGuardedAlias_LockSetupFailureNeverCreates(t *t
 		stderr:       &stderr,
 	}
 
-	bead, err := createPoolSessionBeadWithGuardedAlias(bp, nil, "claude", "claude-1", 1, nil)
+	bead, err := createPoolSessionBeadWithGuardedAlias(bp, nil, "claude", "claude-1", 1)
 	if err == nil || !strings.Contains(err.Error(), "session identifier lock") {
 		t.Fatalf("createPoolSessionBeadWithGuardedAlias error = %v, want identifier-lock setup failure", err)
 	}
@@ -6370,7 +6370,7 @@ func TestCreatePoolSessionBeadWithGuardedAliasRejectsUnsupportedTransport(t *tes
 	sp := &acpOnlyDesiredStateProvider{Fake: runtime.NewFake()}
 	bp := newAgentBuildParams("test-city", t.TempDir(), cfg, sp, time.Now().UTC(), store, io.Discard)
 
-	_, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "worker", "worker", 0, nil)
+	_, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "worker", "worker", 0)
 	if err == nil || !strings.Contains(err.Error(), "cannot route tmux sessions") {
 		t.Fatalf("createPoolSessionBeadWithGuardedAlias error = %v, want tmux routing rejection", err)
 	}
@@ -14736,6 +14736,415 @@ func TestBuildDesiredState_APICreatedAgentSessionBeadStaysDesired(t *testing.T) 
 	}
 }
 
+// Eligible pools must receive all available fresh capacity regardless of where a
+// reusable or gated pool occurs in the serial request order.
+func TestPoolFairShareUsesEligibleCreates(t *testing.T) {
+	for _, limit := range []int{4, 5} {
+		for blocked := 0; blocked <= limit; blocked++ {
+			for _, gate := range []string{"reuse", "partial", "provider", "slots", "trigger"} {
+				t.Run(fmt.Sprintf("cap%d/pool%d/%s", limit, blocked, gate), func(t *testing.T) {
+					cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+					if limit == 4 {
+						cfg.Daemon.MaxWakesPerTick = intPtr(limit)
+					}
+					store := &poolFairShareFaultStore{Store: beads.NewMemStore(), attempts: map[string]int{}}
+					states := make([]PoolDesiredState, limit+1)
+					for i := range states {
+						name := fmt.Sprintf("pool%d", i)
+						cfg.Agents = append(cfg.Agents, config.Agent{Name: name, StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(10)})
+						states[i] = PoolDesiredState{Template: name, Requests: []SessionRequest{{Template: name, Tier: "new"}}}
+					}
+					name := states[blocked].Template
+					if gate == "provider" {
+						// Resolve a catalog provider through normal transport validation,
+						// without the StartCommand escape hatch masking catalog errors.
+						cfg.Agents[blocked].StartCommand = ""
+						cfg.Agents[blocked].Provider = "unhealthy"
+						cfg.Providers = map[string]config.ProviderSpec{"unhealthy": {Command: "true", PromptMode: "none"}}
+					}
+					var stderr bytes.Buffer
+					bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, &stderr)
+					bp.sessionBeads = &sessionBeadSnapshot{}
+					reusedID := ""
+					wantDiagnostic := ""
+					switch gate {
+					case "reuse":
+						row, err := store.Store.Create(beads.Bead{Title: name + "-1", Type: sessionBeadType, Status: "open", Labels: []string{sessionBeadLabel}, Metadata: map[string]string{"template": name, "agent_name": name + "-1", "alias": name + "-1", "session_name": name + "-existing", "state": "awake", "pool_slot": "1", poolManagedMetadataKey: "true"}})
+						if err != nil {
+							t.Fatal(err)
+						}
+						reusedID = row.ID
+						bp.sessionBeads.addInfo(sessiontest.SeedBead(t, row))
+					case "partial":
+						bp.poolScaleCheckPartialTemplates = map[string]bool{name: true}
+						wantDiagnostic = "partial demand read, fresh create blocked"
+					case "provider":
+						bp.providerHealthSnapshot = &providerHealthSnapshot{present: true, entries: map[string]bool{"unhealthy": false}}
+						wantDiagnostic = "provider red, fresh create blocked"
+					case "slots":
+						cfg.Agents[blocked].MaxActiveSessions = intPtr(0)
+						wantDiagnostic = fmt.Sprintf("pool template %q disables fresh sessions", name)
+					case "trigger":
+						states[blocked].Requests[0].WorkBeadID = "invalid-work"
+						states[blocked].Requests[0].WorktreeError = "invalid trigger evidence"
+						wantDiagnostic = "invalid trigger evidence"
+					}
+					if err := validateAgentSessionTransportForBuild(bp, &cfg.Agents[blocked], name); err != nil {
+						t.Fatalf("fixture transport must be valid before the intended gate: %v", err)
+					}
+					desired := map[string]TemplateParams{}
+					poolSessionCreateFairShareCounter.Store(0)
+					inputs := make([]poolRealizeTarget, len(states))
+					for i := range states {
+						inputs[i] = poolRealizeTarget{cfgAgent: &cfg.Agents[i], state: states[i]}
+					}
+					stats := realizeFairShareTargetsAt(bp, inputs, time.Now().UTC(), desired, &stderr)
+					if stats.creates != limit || stats.createErrors != 0 {
+						t.Fatalf("stats=%+v, want %d successful fresh attempts; stderr=%s", stats, limit, stderr.String())
+					}
+					if store.attempts[name] != 0 {
+						t.Fatalf("gated/reused pool %s had %d fresh creates", name, store.attempts[name])
+					}
+					if wantDiagnostic != "" && (!strings.Contains(stderr.String(), fmt.Sprintf("pool %q request:", name)) || !strings.Contains(stderr.String(), wantDiagnostic)) {
+						t.Fatalf("missing intended %s gate for %s: %s", gate, name, stderr.String())
+					}
+					counts := map[string]int{}
+					for _, tp := range desired {
+						counts[tp.TemplateName]++
+					}
+					for i := range states {
+						if i != blocked && (counts[states[i].Template] != 1 || store.attempts[states[i].Template] != 1) {
+							t.Fatalf("eligible pool %s: desired=%v attempts=%v", states[i].Template, counts, store.attempts)
+						}
+					}
+					want := limit
+					if gate == "reuse" {
+						want++
+						info, ok := bp.sessionBeads.FindInfoByID(reusedID)
+						if !ok || info.SessionNameMetadata != name+"-existing" || desired[name+"-existing"].TemplateName != name || counts[name] != 1 {
+							t.Fatalf("existing identity %s was not reused exactly once: info=%+v desired=%v", reusedID, info, desired)
+						}
+					} else if counts[name] != 0 {
+						t.Fatalf("gated template became desired: %v", counts)
+					}
+					rows, err := store.Store.List(beads.ListQuery{Type: sessionBeadType, IncludeClosed: true})
+					if err != nil || len(rows) != want || len(desired) != want {
+						t.Fatalf("rows=%v err=%v desired=%d want=%d; stderr=%s", rows, err, len(desired), want, stderr.String())
+					}
+					if bp.tryClaimPoolSessionCreate(name) {
+						t.Fatal("eligible creates did not exhaust the tick cap")
+					}
+				})
+			}
+		}
+	}
+}
+
+// A later failed claimed create must make capacity available to an earlier
+// denied pool, without retrying the failed request or claiming twice.
+func TestPoolFairShareReconsidersDeferredAfterRefund(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		for _, mode := range []string{"definite_refusal", "pre_write_panic"} {
+			t.Run(fmt.Sprintf("%t/%s", reverse, mode), func(t *testing.T) {
+				cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}, Daemon: config.DaemonConfig{MaxWakesPerTick: intPtr(1)}, Agents: []config.Agent{
+					{Name: "alpha", StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(10)},
+					{Name: "zulu", StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(10)},
+				}}
+				refused := "alpha"
+				if reverse {
+					refused = "zulu"
+				}
+				store := &poolFairShareFaultStore{Store: beads.NewMemStore(), refuseTemplate: refused, mode: mode, attempts: map[string]int{}}
+				var stderr bytes.Buffer
+				bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, &stderr)
+				bp.sessionBeads = &sessionBeadSnapshot{}
+				inputs := []poolRealizeTarget{}
+				for i := range cfg.Agents {
+					name := cfg.Agents[i].Name
+					inputs = append(inputs, poolRealizeTarget{cfgAgent: &cfg.Agents[i], state: PoolDesiredState{Template: name, Requests: []SessionRequest{{Template: name, Tier: "new"}}}})
+				}
+				seed := uint64(0)
+				if reverse {
+					seed = 1
+				}
+				poolSessionCreateFairShareCounter.Store(seed)
+				desired := map[string]TemplateParams{}
+				stats := realizeFairShareTargetsAt(bp, inputs, time.Now().UTC(), desired, &stderr)
+				want := "zulu"
+				if reverse {
+					want = "alpha"
+				}
+				if stats.creates != 2 || stats.createErrors != 1 || len(desired) != 1 {
+					t.Fatalf("stats=%+v desired=%v stderr=%s", stats, desired, stderr.String())
+				}
+				for _, tp := range desired {
+					if tp.TemplateName != want {
+						t.Fatalf("template=%s want=%s", tp.TemplateName, want)
+					}
+				}
+				wantRefusedCreates := 1
+				if mode == "pre_write_panic" {
+					wantRefusedCreates = 0
+					if store.preWritePanicHits != 1 || !strings.Contains(stderr.String(), "injected pre-write alias panic") {
+						t.Fatalf("pre-write panic was not consumed exactly once: hits=%d stderr=%s", store.preWritePanicHits, stderr.String())
+					}
+				}
+				if store.attempts[refused] != wantRefusedCreates || store.attempts[want] != 1 {
+					t.Fatalf("each plan must be attempted once, with no Create after a pre-write panic: %v", store.attempts)
+				}
+				rows, err := store.Store.List(beads.ListQuery{Type: sessionBeadType, IncludeClosed: true})
+				if err != nil || len(rows) != 1 || rows[0].Metadata["template"] != want || desired[rows[0].Metadata["session_name"]].TemplateName != want {
+					t.Fatalf("want one desired durable %s after refusal, rows=%v err=%v desired=%v", want, rows, err, desired)
+				}
+				if bp.tryClaimPoolSessionCreate(want) {
+					t.Fatal("fresh capacity was double-refunded")
+				}
+			})
+		}
+	}
+}
+
+// poolFairShareFaultStore injects either a definite locked-census refusal or an
+// ambiguous row-write outcome. It keeps the underlying durable rows observable.
+type poolFairShareFaultStore struct {
+	beads.Store
+	mu                sync.Mutex
+	mode              string
+	refuseTemplate    string
+	failLockedCensus  bool
+	censusFaultHits   int
+	censusFaultQuery  beads.ListQuery
+	preWritePanicHits int
+	attempts          map[string]int
+}
+
+func (s *poolFairShareFaultStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.mu.Lock()
+	// Target the live type leg of the session-census union, never an
+	// arbitrary setup, alias or metadata query.
+	fail := s.failLockedCensus && q.Live && q.Type == sessionBeadType && q.Label == "" && q.Status == "" && !q.IncludeClosed
+	if fail {
+		s.failLockedCensus = false
+		s.censusFaultHits++
+		s.censusFaultQuery = q
+	}
+	preWritePanic := s.mode == "pre_write_panic" && q.Metadata["alias"] == s.refuseTemplate+"-1"
+	if preWritePanic {
+		s.preWritePanicHits++
+	}
+	s.mu.Unlock()
+	if preWritePanic {
+		panic("injected pre-write alias panic")
+	}
+	if fail {
+		return nil, errors.New("injected locked census refusal")
+	}
+	return s.Store.List(q)
+}
+
+func (s *poolFairShareFaultStore) Create(row beads.Bead) (beads.Bead, error) {
+	if row.Type != sessionBeadType {
+		return s.Store.Create(row)
+	}
+	name := row.Metadata["template"]
+	s.mu.Lock()
+	s.attempts[name]++
+	s.mu.Unlock()
+	if name == s.refuseTemplate {
+		return beads.Bead{}, fmt.Errorf("injected pool create refusal: %w", beads.ErrStoreClosed)
+	}
+	if name != "zulu" {
+		return s.Store.Create(row)
+	}
+	if s.mode == "uncertain" {
+		return beads.Bead{}, errors.New("write response unavailable")
+	}
+	created, err := s.Store.Create(row)
+	if err != nil {
+		return created, err
+	}
+	switch s.mode {
+	case "write_then_error":
+		return beads.Bead{}, errors.New("response lost after write")
+	case "write_panic":
+		panic("panic after write")
+	}
+	return created, nil
+}
+
+func TestPoolFairShareRetainsAmbiguousCreateCapacity(t *testing.T) {
+	for _, mode := range []string{"uncertain", "write_then_error", "write_panic", "followup_refused"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}, Daemon: config.DaemonConfig{MaxWakesPerTick: intPtr(1)}, Agents: []config.Agent{
+				{Name: "alpha", StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(10)},
+				{Name: "zulu", StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(10)},
+			}}
+			store := &poolFairShareFaultStore{Store: beads.NewMemStore(), mode: mode, attempts: map[string]int{}}
+			if mode == "followup_refused" {
+				// Reuse the existing marker-write fault: a refusal after a
+				// durable Create cannot prove the Create wrote nothing.
+				store.Store = setMarkerFailStore{Store: store.Store, err: fmt.Errorf("injected marker refusal: %w", beads.ErrStoreClosed)}
+			}
+			var stderr bytes.Buffer
+			bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, &stderr)
+			bp.sessionBeads = &sessionBeadSnapshot{}
+			inputs := []poolRealizeTarget{}
+			for i := range cfg.Agents {
+				name := cfg.Agents[i].Name
+				inputs = append(inputs, poolRealizeTarget{cfgAgent: &cfg.Agents[i], state: PoolDesiredState{Template: name, Requests: []SessionRequest{{Template: name, Tier: "new"}}}})
+			}
+			poolSessionCreateFairShareCounter.Store(1) // later zulu wins; earlier alpha defers
+			desired := map[string]TemplateParams{}
+			stats := realizeFairShareTargetsAt(bp, inputs, time.Now().UTC(), desired, &stderr)
+			if stats.creates != 1 || stats.createErrors != 1 || store.attempts["zulu"] != 1 || store.attempts["alpha"] != 0 {
+				t.Fatalf("stats=%+v attempts=%v stderr=%s", stats, store.attempts, stderr.String())
+			}
+			if len(desired) != 0 {
+				t.Fatalf("failed/ambiguous creates became desired: %v", desired)
+			}
+			if mode == "followup_refused" && !strings.Contains(stderr.String(), "injected marker refusal") {
+				t.Fatalf("did not reach the durable follow-up boundary: %s", stderr.String())
+			}
+			if bp.tryClaimPoolSessionCreate("alpha") {
+				t.Fatal("ambiguous write refunded fresh capacity")
+			}
+			rows, err := store.Store.List(beads.ListQuery{Type: sessionBeadType, IncludeClosed: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 1
+			if mode == "uncertain" {
+				want = 0
+			}
+			if len(rows) != want {
+				t.Fatalf("durable rows=%d want=%d", len(rows), want)
+			}
+			for _, row := range rows {
+				if row.ID == "" || row.Metadata["template"] != "zulu" || row.Metadata["agent_name"] != "zulu-1" {
+					t.Fatalf("surviving row does not belong to the attempted zulu identity: %+v", row)
+				}
+			}
+		})
+	}
+}
+
+func TestPoolFairShareReconsidersAfterLockedCensusRefusal(t *testing.T) {
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}, Daemon: config.DaemonConfig{MaxWakesPerTick: intPtr(1)}, Agents: []config.Agent{
+		{Name: "alpha", StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(10)},
+		{Name: "zulu", StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(10)},
+	}}
+	store := &poolFairShareFaultStore{Store: beads.NewMemStore(), attempts: map[string]int{}}
+	var stderr bytes.Buffer
+	bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, &stderr)
+	bp.sessionBeads = &sessionBeadSnapshot{}
+	inputs := []poolRealizeTarget{}
+	for i := range cfg.Agents {
+		name := cfg.Agents[i].Name
+		inputs = append(inputs, poolRealizeTarget{cfgAgent: &cfg.Agents[i], state: PoolDesiredState{Template: name, Requests: []SessionRequest{{Template: name, Tier: "new"}}}})
+	}
+	store.failLockedCensus = true
+	poolSessionCreateFairShareCounter.Store(1)
+	desired := map[string]TemplateParams{}
+	stats := realizeFairShareTargetsAt(bp, inputs, time.Now().UTC(), desired, &stderr)
+	if stats.creates != 2 || stats.createErrors != 1 || store.attempts["zulu"] != 0 || store.attempts["alpha"] != 1 || len(desired) != 1 {
+		t.Fatalf("stats=%+v attempts=%v desired=%v stderr=%s", stats, store.attempts, desired, stderr.String())
+	}
+	if store.failLockedCensus || store.censusFaultHits != 1 || !store.censusFaultQuery.Live || store.censusFaultQuery.Type != sessionBeadType {
+		t.Fatalf("wrong census fault boundary: hits=%d query=%+v armed=%v", store.censusFaultHits, store.censusFaultQuery, store.failLockedCensus)
+	}
+	for _, diagnostic := range []string{`checking locked pool availability for template "zulu"`, "refreshing complete pool session availability", "listing session beads by type", "injected locked census refusal"} {
+		if !strings.Contains(stderr.String(), diagnostic) {
+			t.Fatalf("missing locked census diagnostic %q: %s", diagnostic, stderr.String())
+		}
+	}
+	rows, err := store.Store.List(beads.ListQuery{Type: sessionBeadType, IncludeClosed: true})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("durable rows=%v err=%v, want one alpha", rows, err)
+	}
+	if row := rows[0]; row.Metadata["template"] != "alpha" || row.Metadata["agent_name"] != "alpha-1" || desired[row.Metadata["session_name"]].TemplateName != "alpha" {
+		t.Fatalf("refunded capacity did not produce the desired durable alpha identity: row=%+v desired=%v", row, desired)
+	}
+	if bp.tryClaimPoolSessionCreate("zulu") {
+		t.Fatal("locked-census refusal double-refunded")
+	}
+}
+
+func TestPoolFairSharePreservesFloorElasticAndRotation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		floor   bool
+		partial bool
+		seed    uint64
+		want    map[string]int
+	}{
+		{name: "rotation_zero", want: map[string]int{"pool0": 2, "pool1": 1, "pool2": 1}},
+		{name: "rotation_one", seed: 1, want: map[string]int{"pool1": 2, "pool2": 1, "pool3": 1}},
+		{name: "rotation_two", seed: 2, want: map[string]int{"pool2": 2, "pool3": 1, "pool4": 1}},
+		{name: "rotation_three", seed: 3, want: map[string]int{"pool3": 2, "pool4": 1, "pool5": 1}},
+		{name: "rotation_four", seed: 4, want: map[string]int{"pool4": 2, "pool5": 1, "pool0": 1}},
+		{name: "rotation_five", seed: 5, want: map[string]int{"pool5": 2, "pool0": 1, "pool1": 1}},
+		{name: "floor_and_elastic", floor: true, want: map[string]int{"pool0": 1, "pool1": 1, "pool2": 1, "pool5": 1}},
+		{name: "eligible_floors_only", floor: true, partial: true, want: map[string]int{"pool1": 1, "pool2": 1, "pool3": 1, "pool5": 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}, Daemon: config.DaemonConfig{MaxWakesPerTick: intPtr(4)}}
+			for i := 0; i < 6; i++ {
+				cfg.Agents = append(cfg.Agents, config.Agent{Name: fmt.Sprintf("pool%d", i), StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(10)})
+			}
+			store := beads.NewMemStore()
+			var stderr bytes.Buffer
+			bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, &stderr)
+			bp.sessionBeads = &sessionBeadSnapshot{}
+			if tc.partial {
+				bp.poolScaleCheckPartialTemplates = map[string]bool{"pool0": true}
+			}
+			inputs := []poolRealizeTarget{}
+			for i := range cfg.Agents {
+				name := cfg.Agents[i].Name
+				state := PoolDesiredState{Template: name}
+				for j := 0; j < 3; j++ {
+					state.Requests = append(state.Requests, SessionRequest{Template: name, Tier: "new", FloorGuarantee: tc.floor && i < 5 && j == 0})
+				}
+				inputs = append(inputs, poolRealizeTarget{cfgAgent: &cfg.Agents[i], state: state})
+			}
+			poolSessionCreateFairShareCounter.Store(tc.seed)
+			desired := map[string]TemplateParams{}
+			stats := realizeFairShareTargetsAt(bp, inputs, time.Now().UTC(), desired, &stderr)
+			got := map[string]int{}
+			ids := map[string]bool{}
+			for _, tp := range desired {
+				got[tp.TemplateName]++
+				if ids[tp.SessionName] {
+					t.Fatal("duplicate desired session")
+				}
+				ids[tp.SessionName] = true
+			}
+			if stats.creates != 4 || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("creates=%d counts=%v want=%v stderr=%s", stats.creates, got, tc.want, stderr.String())
+			}
+			rows, err := store.List(beads.ListQuery{Type: sessionBeadType, IncludeClosed: true})
+			if err != nil || len(rows) != 4 {
+				t.Fatalf("durable rows=%v err=%v, want exactly four", rows, err)
+			}
+			durableCounts := map[string]int{}
+			beadIDs := map[string]bool{}
+			for _, row := range rows {
+				if row.ID == "" || beadIDs[row.ID] || !ids[row.Metadata["session_name"]] {
+					t.Fatalf("duplicate or undesired durable identity: %+v", row)
+				}
+				beadIDs[row.ID] = true
+				durableCounts[row.Metadata["template"]]++
+			}
+			if !reflect.DeepEqual(durableCounts, tc.want) {
+				t.Fatalf("durable counts=%v want=%v", durableCounts, tc.want)
+			}
+			if bp.tryClaimPoolSessionCreate("pool5") {
+				t.Fatal("all-spent budget admitted an extra create")
+			}
+		})
+	}
+}
+
 // TestRealizePoolDesiredSessionsSeatShellCarriesNoTriggerBeadID reproduces
 // gastownhall/gascity#5738: a demand-spawned pool seat's shell must carry only
 // the presence-only GC_SPAWN_ORIGIN marker, never an id-shaped trigger hint a
@@ -14788,5 +15197,115 @@ func TestRealizePoolDesiredSessionsSeatShellCarriesNoTriggerBeadID(t *testing.T)
 				}
 			}
 		})
+	}
+}
+
+func TestPoolFairShareExhaustedBudgetPreservesSeatFallback(t *testing.T) {
+	for _, managed := range []bool{false, true} {
+		for _, preferred := range []bool{false, true} {
+			t.Run(fmt.Sprintf("managed=%t/preferred=%t", managed, preferred), func(t *testing.T) {
+				_, seatDir := liveSeatManagedSpec(t, "gc-old")
+				cfg := liveSeatAgent(t, 0, 4)
+				cfg.Daemon.MaxWakesPerTick = intPtr(1)
+				store := beads.NewMemStore()
+				seat, err := store.Create(beads.Bead{Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: map[string]string{
+					"template": "worker", "agent_name": "worker-1", "session_name": "worker-1", "session_origin": "ephemeral",
+					"state": "active", "instance_token": "tok", "pool_slot": "1", poolManagedMetadataKey: "true",
+					beadmeta.TriggerBeadIDMetadataKey: "gc-old", beadmeta.WorkDirMetadataKey: seatDir, beadmeta.LegacyWorkDirMetadataKey: seatDir,
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				sp := runtime.NewFake()
+				if err := sp.Start(context.Background(), "worker-1", runtime.Config{WorkDir: seatDir}); err != nil {
+					t.Fatal(err)
+				}
+				snapshot, err := loadSessionBeadSnapshot(store)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var stderr bytes.Buffer
+				bp := newAgentBuildParams("test-city", t.TempDir(), cfg, sp, time.Now().UTC(), store, &stderr)
+				bp.sessionBeads = snapshot
+				if !bp.tryClaimPoolSessionCreate("already-created") {
+					t.Fatal("fixture must consume the tick budget")
+				}
+				request := SessionRequest{Template: "worker", Tier: "new", WorkBeadID: "gc-next", WorkStoreRef: "rig:r1"}
+				if preferred {
+					request.SessionBeadID = seat.ID
+				}
+				if managed {
+					spec, _ := liveSeatManagedSpec(t, "gc-next")
+					request.WorktreeSpec = &spec
+				}
+				desired := map[string]TemplateParams{}
+				// Both requests pass over the same live seat. Only one may reuse it.
+				stats := realizePoolDesiredSessionsAt(bp, &cfg.Agents[0], PoolDesiredState{Template: "worker", Requests: []SessionRequest{request, request}}, time.Now().UTC(), desired, &stderr)
+				want := 1
+				if managed {
+					want = 0
+					if !strings.Contains(stderr.String(), errPoolSeatRunsElsewhere.Error()) {
+						t.Fatalf("missing managed-seat refusal: %s", stderr.String())
+					}
+				}
+				if stats.creates != 0 || stats.realized != want || len(desired) != want {
+					t.Fatalf("stats=%+v desired=%v want=%d; stderr=%s", stats, desired, want, stderr.String())
+				}
+				rows, err := store.List(beads.ListQuery{Type: sessionBeadType, IncludeClosed: true})
+				if err != nil || len(rows) != 1 || rows[0].ID != seat.ID || rows[0].Metadata[beadmeta.WorkDirMetadataKey] != seatDir {
+					t.Fatalf("fallback changed the existing seat or created a row: rows=%v err=%v", rows, err)
+				}
+				if bp.tryClaimPoolSessionCreate("worker") {
+					t.Fatal("fallback refunded capacity it never claimed")
+				}
+			})
+		}
+	}
+}
+
+// realizeFairShareTargetsAt uses the production allocation before realization.
+func realizeFairShareTargetsAt(bp *agentBuildParams, targets []poolRealizeTarget, now time.Time, desired map[string]TemplateParams, stderr io.Writer) poolRealizeStats {
+	states := make([]PoolDesiredState, 0, len(targets))
+	for _, target := range targets {
+		states = append(states, target.state)
+	}
+	bp.configurePoolSessionCreateFairShare(states)
+	return realizePoolsDesiredSessionsAt(bp, targets, now, desired, stderr)
+}
+
+// A suspended rig contributes no reservation, even when its configured floor
+// is larger than the global create cap. Eligible cold demand fills that cap.
+func TestBuildDesiredStateFairShareSkipsSuspendedRigReservations(t *testing.T) {
+	cityPath := t.TempDir()
+	livePath := filepath.Join(cityPath, "rigs", "live")
+	parkedPath := filepath.Join(cityPath, "rigs", "parked")
+	for _, path := range []string{livePath, parkedPath} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Daemon:    config.DaemonConfig{MaxWakesPerTick: intPtr(4)},
+		Rigs:      []config.Rig{{Name: "live", Path: livePath}, {Name: "parked", Path: parkedPath, Suspended: true}},
+		Agents: []config.Agent{
+			{Name: "cold", Dir: "live", StartCommand: "true", ScaleCheck: printCountCommand(4), MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(10)},
+			{Name: "floor", Dir: "parked", StartCommand: "true", MinActiveSessions: intPtr(5), MaxActiveSessions: intPtr(10)},
+		},
+	}
+	store := beads.NewMemStore()
+	var stderr bytes.Buffer
+	poolSessionCreateFairShareCounter.Store(0)
+	result := buildDesiredStateWithSessionBeads("test-city", cityPath, time.Now().UTC(), cfg, runtime.NewFake(), store, map[string]beads.Store{"live": beads.NewMemStore(), "parked": beads.NewMemStore()}, newSessionBeadSnapshot(nil), nil, &stderr)
+	counts := map[string]int{}
+	for _, tp := range result.State {
+		counts[tp.TemplateName]++
+	}
+	if counts["live/cold"] != 4 || counts["parked/floor"] != 0 {
+		t.Fatalf("counts=%v want four live cold sessions and no suspended sessions; stderr=%s", counts, stderr.String())
+	}
+	rows, err := store.List(beads.ListQuery{Type: sessionBeadType, IncludeClosed: true})
+	if err != nil || len(rows) != 4 {
+		t.Fatalf("rows=%v err=%v, want exactly four durable creates", rows, err)
 	}
 }

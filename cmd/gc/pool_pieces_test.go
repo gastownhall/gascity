@@ -765,7 +765,7 @@ func TestPlanOnlyBuildParamsRefuseEffects(t *testing.T) {
 		t.Errorf("resolveTemplateForSessionBeadInfo = %v, want errPlanOnlyEffect", err)
 	}
 	installAgentSideEffects(h.bp, agent, tp, io.Discard)
-	if _, err := createPoolSessionBeadWithGuardedAlias(h.bp, agent, "worker", "worker-2", 2, nil); !errors.Is(err, errPlanOnlyEffect) {
+	if _, err := createPoolSessionBeadWithGuardedAlias(h.bp, agent, "worker", "worker-2", 2); !errors.Is(err, errPlanOnlyEffect) {
 		t.Errorf("createPoolSessionBeadWithGuardedAlias = %v, want errPlanOnlyEffect", err)
 	}
 	if _, err := bindPoolSessionTriggerBead(h.bp, agent, "worker-1", sessiontest.SeedBead(t, row), SessionRequest{WorkBeadID: "w-9"}); !errors.Is(err, errPlanOnlyEffect) {
