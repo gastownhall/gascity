@@ -18,6 +18,7 @@ import (
 	gcapi "github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
+	"github.com/gastownhall/gascity/internal/doltauth"
 	"github.com/gastownhall/gascity/internal/doltpool"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -176,12 +177,7 @@ func ensureManagedDoltProjectIDAtTarget(metadataPath string, target contract.Dol
 	metadataOK := metadataProjectID != ""
 
 	// Pooled handle owned by internal/doltpool; do not Close.
-	var db *sql.DB
-	if target.Socket != "" {
-		db, err = managedDoltOpenDatabaseSocket(target.Socket, target.User, database)
-	} else {
-		db, err = managedDoltOpenDatabase(target.Host, target.Port, target.User, database)
-	}
+	db, err := openScopeDoltDatabase(cityPath, scopeRoot, target, database)
 	if err != nil {
 		return managedDoltProjectIDReport{}, err
 	}
@@ -601,6 +597,14 @@ func formatLegacyL2L3MismatchError(l2, l3 string) error {
 // NOT Close it. The previous per-call sql.Open+Close pattern here was the
 // 2,618-TIME_WAIT hotspot (city-scale plan item 1.2).
 func managedDoltOpenDatabase(host, port, user, database string) (*sql.DB, error) {
+	return managedDoltOpenDatabaseAs(host, port, user, managedDoltPassword(), database)
+}
+
+// managedDoltOpenDatabaseAs is managedDoltOpenDatabase with an explicit
+// password, for callers that resolved the account through doltauth. An empty
+// user falls back to root: that is the account of a managed local Dolt, where
+// nothing is configured.
+func managedDoltOpenDatabaseAs(host, port, user, password, database string) (*sql.DB, error) {
 	host = managedDoltConnectHost(host)
 	port = strings.TrimSpace(port)
 	if port == "" {
@@ -614,10 +618,16 @@ func managedDoltOpenDatabase(host, port, user, database string) (*sql.DB, error)
 	if database == "" {
 		return nil, fmt.Errorf("missing database")
 	}
-	return doltpool.Open(host, port, user, managedDoltPassword(), database)
+	return doltpool.Open(host, port, user, password, database)
 }
 
 func managedDoltOpenDatabaseSocket(socket, user, database string) (*sql.DB, error) {
+	return managedDoltOpenDatabaseSocketAs(socket, user, managedDoltPassword(), database)
+}
+
+// managedDoltOpenDatabaseSocketAs is managedDoltOpenDatabaseSocket with an
+// explicit password.
+func managedDoltOpenDatabaseSocketAs(socket, user, password, database string) (*sql.DB, error) {
 	socket = strings.TrimSpace(socket)
 	if socket == "" {
 		return nil, fmt.Errorf("missing socket")
@@ -630,7 +640,33 @@ func managedDoltOpenDatabaseSocket(socket, user, database string) (*sql.DB, erro
 	if database == "" {
 		return nil, fmt.Errorf("missing database")
 	}
-	return doltpool.OpenSocket(socket, user, managedDoltPassword(), database)
+	return doltpool.OpenSocket(socket, user, password, database)
+}
+
+// openScopeDoltDatabase opens the pooled handle for a scope's resolved Dolt
+// target as the account gc is configured to use there. The handle is owned by
+// internal/doltpool; callers must NOT Close it.
+func openScopeDoltDatabase(cityPath, scopeRoot string, target contract.DoltConnectionTarget, database string) (*sql.DB, error) {
+	user, password := scopeDirectSQLAuth(cityPath, scopeRoot, target)
+	if target.Socket != "" {
+		return managedDoltOpenDatabaseSocketAs(target.Socket, user, password, database)
+	}
+	return managedDoltOpenDatabaseAs(target.Host, target.Port, user, password, database)
+}
+
+// scopeDirectSQLAuth returns the account gc's direct SQL helpers use against a
+// scope's target. For an external server it is what doltauth resolves for the
+// scope: GC_DOLT_USER, else the user bd recorded for the scope, and the
+// password from GC_DOLT_PASSWORD, the scope's .beads/.env, or the credentials
+// files. A managed local Dolt keeps its configured-nothing account: the
+// target's user, or root, with the process's GC_DOLT_PASSWORD.
+func scopeDirectSQLAuth(cityPath, scopeRoot string, target contract.DoltConnectionTarget) (user, password string) {
+	if !target.External {
+		return strings.TrimSpace(target.User), managedDoltPassword()
+	}
+	port, _ := strconv.Atoi(strings.TrimSpace(target.Port))
+	auth := doltauth.Resolve(doltauth.AuthScopeRoot(cityPath, scopeRoot, target), strings.TrimSpace(target.User), strings.TrimSpace(target.Host), port)
+	return auth.User, auth.Password
 }
 
 func readManagedMetadataProjectID(metadataPath string) (string, error) {
