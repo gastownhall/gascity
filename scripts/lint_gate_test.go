@@ -547,6 +547,46 @@ func TestLintGateWithoutPS(t *testing.T) {
 	f.assertNothingLeft("")
 }
 
+func TestLintGateWithUnusablePSStopsOnlyItsServer(t *testing.T) {
+	// Keep this PID-sensitive scenario sequential so another parallel gate
+	// cannot reuse the killed run's owner PID while the sweep checks it.
+	first := newLintGateFixture(t, "")
+	second := newLintGateFixture(t, first.root)
+	cmd, output := first.startBlocked()
+	alive := first.runDirs()[0]
+
+	path := toolPath(t, "ps")
+	if err := os.WriteFile(filepath.Join(path, "ps"), []byte("#!/bin/sh\ncase \" $* \" in *\" -ww \"*) exit 1 ;; esac\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code, log := second.run("PATH=" + path); code != 0 {
+		t.Fatalf("second exit %d: %s", code, log)
+	}
+	if got := second.runDirs(); len(got) != 1 || got[0] != alive {
+		t.Fatalf("build folders = %v, want only live run %s", got, alive)
+	}
+	if !processRunning(t, first.pids("servers")[0], "--output_base=") {
+		t.Fatal("the live run's server was stopped")
+	}
+	for _, pid := range second.pids("servers") {
+		if processRunning(t, pid, "--output_base=") {
+			t.Errorf("the current run's server %d is still running", pid)
+		}
+	}
+
+	client := filepath.Join(alive, "ob", "client.fifo")
+	pipe, err := os.OpenFile(client, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = pipe.WriteString("done\n")
+	_ = pipe.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("first run: %v: %s", err, output())
+	}
+	first.assertNothingLeft(output())
+}
+
 func TestLintGateWithoutFlock(t *testing.T) {
 	f := newLintGateFixture(t, "")
 	path := toolPath(t, "flock", "ps")

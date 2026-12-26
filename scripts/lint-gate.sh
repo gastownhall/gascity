@@ -37,29 +37,55 @@ missing_reported=0
 
 log() { printf 'lint-gate: %s\n' "$*" >&2; }
 
+# process_list prints the process table the gate uses to find Bazel servers
+# and clients. A failed listing means liveness is unknown.
+process_list() {
+  local uid
+  uid=$(id -u) || return 1
+  ps -ww -u "$uid" -o pid=,args= 2>/dev/null
+}
+
 # bazel_pids prints the PIDs of the Bazel processes of one kind that use the
 # output base $1. A server names its workspace in its arguments; a client does
 # not. $2 is "server" or "client".
 bazel_pids() {
-  local pid args kind
-  ps -ww -u "$(id -u)" -o pid=,args= 2>/dev/null | while read -r pid args; do
+  local pid args kind proc_list
+  proc_list=$(process_list) || return 1
+  while read -r pid args; do
     [[ " $args " == *" --output_base=$1 "* ]] || continue
     kind=client
     [[ " $args " != *" --workspace_directory="* ]] || kind=server
     [[ "$kind" != "$2" ]] || printf '%s\n' "$pid"
-  done
+  done <<<"$proc_list"
+}
+
+# bazel_shutdown_server asks Bazel itself to stop the server when process-table
+# inspection cannot establish whether it is still running.
+bazel_shutdown_server() {
+  log "cannot inspect processes for $1; asking Bazel to shut down its server"
+  "${BAZEL:-bazel}" --output_base="$1" shutdown 9>&- >/dev/null 2>&1 || {
+    log "cleanup error: could not shut down the Bazel server of $1"
+    return 1
+  }
 }
 
 # stop_server ends the server of output base $1: TERM, then KILL after 30s.
 stop_server() {
   local signal pids tick
   for signal in TERM KILL; do
-    pids=$(bazel_pids "$1" server)
+    if ! pids=$(bazel_pids "$1" server); then
+      bazel_shutdown_server "$1" || return 1
+      return 0
+    fi
     [[ -n "$pids" ]] || return 0
     # shellcheck disable=SC2086 # one word per PID
     kill -"$signal" $pids 2>/dev/null
     for ((tick = 0; tick < 300; tick++)); do
-      [[ -n "$(bazel_pids "$1" server)" ]] || return 0
+      if ! pids=$(bazel_pids "$1" server); then
+        bazel_shutdown_server "$1" || return 1
+        return 0
+      fi
+      [[ -n "$pids" ]] || return 0
       sleep 0.1
     done
   done
@@ -93,14 +119,6 @@ cleanup() {
     wait "$pid" 2>/dev/null
   done
   if [[ -n "$run_dir" && -d "$run_dir" ]]; then
-    # Without ps, ask Bazel to stop its own server before removing its base.
-    if ! command -v ps >/dev/null 2>&1; then
-      if ! "${BAZEL:-bazel}" --output_base="$run_dir/ob" shutdown 9>&- >/dev/null 2>&1; then
-        log "cleanup error: could not shut down the Bazel server of $run_dir/ob"
-        ((status != 0)) || status=2
-        exit "$status"
-      fi
-    fi
     remove_run "$run_dir" || { ((status != 0)) || status=2; }
   elif [[ -n "$run_dir" ]]; then
     check_run_dir || { ((status != 0)) || status=2; }
@@ -137,10 +155,18 @@ sweep_runs() {
 
 # sweep_run checks legacy process liveness and removes a dead run.
 sweep_run() {
-  local dir=$1 owner=$2
+  local dir=$1 owner=$2 owner_args clients pid args proc_list
+  # A successful process list with no matching owner means the run is dead.
+  # A failed listing cannot establish that, so leave its folder alone.
+  proc_list=$(process_list) || return
+  owner_args=""
+  while read -r pid args; do
+    [[ "$pid" != "$owner" ]] || { owner_args=$args; break; }
+  done <<<"$proc_list"
   # The command line guards against a reused PID.
-  [[ "$(ps -ww -o args= -p "$owner" 2>/dev/null)" != *lint-gate.sh* ]] || return
-  [[ -z "$(bazel_pids "$dir/ob" client)" ]] || return
+  [[ "$owner_args" != *lint-gate.sh* ]] || return
+  clients=$(bazel_pids "$dir/ob" client) || return
+  [[ -z "$clients" ]] || return
   log "removing the build folder of a dead run: $dir"
   remove_run "$dir"
 }
