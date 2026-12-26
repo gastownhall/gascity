@@ -21,6 +21,7 @@ func TestTraceCodeConstantValues(t *testing.T) {
 		TraceReasonUserHold:         "user_hold",
 		TraceReasonQuarantine:       "quarantine",
 		TraceReasonInterruptedClose: "interrupted_close",
+		TraceReasonUnmetDemand:      "unmet_demand",
 	}
 	for got, want := range reasons {
 		if string(got) != want {

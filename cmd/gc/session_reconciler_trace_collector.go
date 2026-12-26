@@ -23,6 +23,13 @@ const (
 	sessionReconcilerTraceMetadataWait       = 10 * time.Millisecond
 	sessionReconcilerTraceDurableWait        = 25 * time.Millisecond
 	sessionReconcilerTraceFlushQueueSize     = 8
+
+	// poolUnmetDemandTraceWindow is how long a pool template's scale_check
+	// demand may go without a session request, or a session already being
+	// created for it, before the template's detail trace auto-arms. It sits
+	// well inside the 10-minute auto-arm lifetime, so a wait that outlasts one
+	// arm is re-armed on the tick after the arm lapses.
+	poolUnmetDemandTraceWindow = 5 * time.Minute
 )
 
 var (
@@ -58,7 +65,12 @@ type SessionReconcilerTracer struct {
 	closeCh         chan struct{}
 	closing         bool
 	autoArmInflight int
-	enqueueWG       sync.WaitGroup
+	// unmetDemandSince holds, per pool template, the first tick whose demand
+	// compute left scale_check demand with no session request. Entries clear on
+	// the first tick the demand is met or gone; a controller restart starts
+	// every wait over.
+	unmetDemandSince map[string]time.Time
+	enqueueWG        sync.WaitGroup
 }
 
 type SessionReconcilerTraceCycle struct {
@@ -853,6 +865,57 @@ func (c *SessionReconcilerTraceCycle) ensureAutoArm(template string, reason Trac
 	return true
 }
 
+// observeUnmetPoolDemand tracks how long each pool template's demand has gone
+// unmet and records an unmet-demand decision for every template whose wait has
+// reached poolUnmetDemandTraceWindow. The decision's reason auto-arms the
+// template's detail trace, so the pool_desired.compute and inflight_reuse rows
+// of the rest of the wait are kept.
+//
+// unmet maps each template whose demand this tick produced no session request
+// to the fields its decision carries. A template absent from unmet has its wait
+// cleared, so demand that is met or gone restarts the window.
+func (c *SessionReconcilerTraceCycle) observeUnmetPoolDemand(now time.Time, unmet map[string]traceRecordPayload) {
+	if c == nil || c.tracer == nil {
+		return
+	}
+	type waiting struct {
+		template string
+		waited   time.Duration
+	}
+	var due []waiting
+	t := c.tracer
+	t.mu.Lock()
+	for template := range t.unmetDemandSince {
+		if _, ok := unmet[template]; !ok {
+			delete(t.unmetDemandSince, template)
+		}
+	}
+	for template := range unmet {
+		if t.unmetDemandSince == nil {
+			t.unmetDemandSince = make(map[string]time.Time)
+		}
+		since, ok := t.unmetDemandSince[template]
+		if !ok {
+			since = now
+			t.unmetDemandSince[template] = since
+		}
+		if waited := now.Sub(since); waited >= poolUnmetDemandTraceWindow {
+			due = append(due, waiting{template: template, waited: waited})
+		}
+	}
+	t.mu.Unlock()
+	sort.Slice(due, func(i, j int) bool { return due[i].template < due[j].template })
+	for _, d := range due {
+		fields := traceRecordPayload{}
+		for k, v := range unmet[d.template] {
+			fields[k] = v
+		}
+		fields["waiting_ms"] = int(d.waited.Milliseconds())
+		fields["window_ms"] = int(poolUnmetDemandTraceWindow.Milliseconds())
+		c.RecordDecision(TraceSitePoolDemandCompute, TraceReasonUnmetDemand, TraceOutcomeDeferred, d.template, "", fields)
+	}
+}
+
 func shouldAutoArmForTrace(reason TraceReasonCode, outcome TraceOutcomeCode) bool {
 	switch reason {
 	case TraceReasonPendingCreateRollback,
@@ -860,7 +923,8 @@ func shouldAutoArmForTrace(reason TraceReasonCode, outcome TraceOutcomeCode) boo
 		TraceReasonQuarantineEntered,
 		TraceReasonStorePartial,
 		TraceReasonConfigDrift,
-		TraceReasonUnknownStateSkipped:
+		TraceReasonUnknownStateSkipped,
+		TraceReasonUnmetDemand:
 		return true
 	}
 	switch outcome {

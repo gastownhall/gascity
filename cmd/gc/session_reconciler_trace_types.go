@@ -215,6 +215,10 @@ const (
 	TraceReasonOnDeathHookPending    TraceReasonCode = "on_death_hook_pending"
 	TraceReasonPrepareBudgetSpent    TraceReasonCode = "prepare_budget_spent"
 	TraceReasonInterruptedClose      TraceReasonCode = "interrupted_close"
+	// TraceReasonUnmetDemand marks routed pool demand that has produced no
+	// session request, and found no session already being created, for longer
+	// than poolUnmetDemandTraceWindow. It auto-arms the template's detail trace.
+	TraceReasonUnmetDemand TraceReasonCode = "unmet_demand"
 )
 
 type TraceOutcomeCode string
