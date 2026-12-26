@@ -146,6 +146,14 @@ func seedReadyParityCorpus(t *testing.T, s beads.Store) {
 	}); err != nil {
 		t.Fatalf("CloseAll(%s): %v", failedBlocker.ID, err)
 	}
+	verdictlessBody := mk(beads.Bead{Title: "closed verdict-less scope body"})
+	dep(mk(beads.Bead{Title: "blocked by verdict-less scope body"}), verdictlessBody.ID, "blocks")
+	if _, err := s.CloseAll([]string{verdictlessBody.ID}, map[string]string{
+		beadmeta.KindMetadataKey:      beadmeta.KindScope,
+		beadmeta.ScopeRoleMetadataKey: beadmeta.ScopeRoleBody,
+	}); err != nil {
+		t.Fatalf("CloseAll(%s): %v", verdictlessBody.ID, err)
+	}
 
 	future := readyParityFarFuture
 	mk(beads.Bead{Title: "deferred", DeferUntil: &future})

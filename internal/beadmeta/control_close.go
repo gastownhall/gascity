@@ -73,7 +73,7 @@ func ControlClosesNode(controlMeta map[string]string, nodeID string, nodeMeta ma
 // is the scope named by scopeRef. Authored scope refs are step-local
 // ("body") while compiled node IDs are formula-namespaced
 // ("mol-x.body"), so a namespaced suffix match counts — mirroring the
-// runtime resolution in dispatch.matchesScopeRef.
+// runtime resolution in dispatch.matchScopeRef.
 func NodeIsScope(nodeID string, nodeMeta map[string]string, scopeRef string) bool {
 	if scopeRef == "" {
 		return false

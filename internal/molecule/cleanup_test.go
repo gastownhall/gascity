@@ -469,3 +469,70 @@ func TestListSubtreeBatchedWalkMatchesPerParentWalk(t *testing.T) {
 		t.Fatalf("batched walk made %d batched reads, want one per frontier (3)", batched.batches)
 	}
 }
+
+// TestCloseSubtreeSparingTeardownRecordsTheBodyVerdict is the finalizer's
+// sweep: it spares the teardown tail, so a scope body closed out of band
+// without a verdict takes the sweep's outcome rather than withholding that
+// teardown forever. A sweep that spares nothing leaves the body alone.
+func TestCloseSubtreeSparingTeardownRecordsTheBodyVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		spare       bool
+		wantOutcome string
+	}{
+		{name: "sparing the teardown", spare: true, wantOutcome: "skipped"},
+		{name: "sparing nothing", spare: false, wantOutcome: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			root, err := store.Create(beads.Bead{Title: "root", Type: "task", Metadata: map[string]string{"gc.kind": "workflow"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := store.Create(beads.Bead{Title: "body", Type: "task", Metadata: map[string]string{
+				"gc.root_bead_id": root.ID, "gc.kind": "scope", "gc.scope_role": "body",
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			teardown, err := store.Create(beads.Bead{Title: "cleanup", Type: "task", Metadata: map[string]string{
+				"gc.root_bead_id": root.ID, "gc.scope_role": "teardown", "gc.step_id": "cleanup",
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(body.ID); err != nil {
+				t.Fatal(err)
+			}
+			var exclude func(beads.Bead) bool
+			if tc.spare {
+				members, err := ListSubtree(beadstest.GraphMolecule(store), root.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				exclude = TeardownTailExclusionFromMembers(members)
+			}
+
+			if _, err := CloseSubtreeWithMetadataExcept(beadstest.GraphMolecule(store), root.ID, map[string]string{
+				"gc.outcome":   "skipped",
+				"close_reason": "workflow settled",
+			}, exclude); err != nil {
+				t.Fatalf("CloseSubtreeWithMetadataExcept: %v", err)
+			}
+
+			got, err := store.Get(body.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Metadata["gc.outcome"] != tc.wantOutcome {
+				t.Fatalf("body gc.outcome = %q, want %q", got.Metadata["gc.outcome"], tc.wantOutcome)
+			}
+			if tc.spare && got.Metadata["close_reason"] != "" {
+				t.Fatalf("body close_reason = %q, want its own close left as it was", got.Metadata["close_reason"])
+			}
+			if after, err := store.Get(teardown.ID); err != nil || (after.Status == "open") != tc.spare {
+				t.Fatalf("teardown = %+v (err %v), want open only when spared", after, err)
+			}
+		})
+	}
+}
