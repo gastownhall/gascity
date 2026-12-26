@@ -49,9 +49,9 @@ type verbPass struct {
 	view            txView
 }
 
-// verbCall is the verb section's Call: a Launch's endpoint ticket
-// (admitTicket) and its provider's answer about the row's session key
-// (askStart), or, once an adoption's commit landed, the side effects a
+// verbCall is the verb section's Call: a Launch's endpoint ticket and work
+// options (admitTicket), and its provider's answer about the row's session
+// key (askStart), or, once an adoption's commit landed, the side effects a
 // launch installs (plan C5a3): the agent's hooks and its ACP route
 // (installAgentSideEffects), as legacy's tick installs them for every
 // desired agent. Legacy's adoption (recoverRunningPendingCreate) runs no
@@ -64,7 +64,7 @@ func verbCall(ctx context.Context, c txCaps, in verbPass) (*startTicket, error) 
 		if err != nil {
 			return nil, err
 		}
-		if ticket.asked, err = askStart(ctx, c.reads, in.view, *in.launch); err != nil {
+		if ticket.asked, err = askStart(ctx, c.reads, in.view, ticket); err != nil {
 			return nil, err
 		}
 		return ticket, nil
@@ -89,7 +89,9 @@ func prepareAdoption(_ context.Context, r effectReads, v txView) (*preparedStart
 		return nil, errTemplateUnresolved
 	}
 	repaired := foldInfo(v.Row, concretePoolWorkDirRepairPatch(startCandidate{info: v.Row, tp: res.TP}, v.World.CityPath, v.World.Env.Cfg)) // the dir prepare launches in
-	return prepareRow(r, v.World, v.Row, res.TP, transcriptOf(r, v.World, repaired, res.TP))
+	sources := rowOptionSources(r, v.World, v.Row)
+	sources.adopts = true
+	return prepareRowWith(r, v.World, v.Row, res.TP, transcriptOf(r, v.World, repaired, res.TP), sources, nil)
 }
 
 // transcriptOf is the state of row's session key's transcript in the work
@@ -133,21 +135,32 @@ var errTemplateUnresolved = errors.New("v2 start: the row's template is unresolv
 // transcript state (S-1) through the read-only stores, with legacy's task
 // work dir resolver over the pass's assigned work: it writes nothing.
 func prepareRow(r effectReads, w *World, row session.Info, tp TemplateParams, transcript sessTranscriptState) (*preparedStart, error) {
-	return prepareAnsweredRow(r, w, row, tp, transcript, nil)
+	return prepareRowWith(r, w, row, tp, transcript, rowOptionSources(r, w, row), nil)
 }
 
 // prepareAnsweredRow is prepareRow for a launch whose provider answered with
 // answer, nil when it was not asked.
 func prepareAnsweredRow(r effectReads, w *World, row session.Info, tp TemplateParams, transcript sessTranscriptState, answer *transcriptprobe.Answer) (*preparedStart, error) {
-	// The claimed-work probe reads the seat's work through the city work
-	// legs (NEW2-1), never the sessions store. The trigger, its root and its
-	// drain source are read by id through the same legs (legsTriggerResolver),
-	// as legacy's start reads them through withTriggerBeadResolver: r.city is
-	// the sessions store, which on a split city holds none of them.
-	sources := dispatchOptionSources{
+	if answer == nil {
+		return prepareRow(r, w, row, tp, transcript)
+	}
+	return prepareRowWith(r, w, row, tp, transcript, rowOptionSources(r, w, row), answer)
+}
+
+// rowOptionSources is what a launch of row reads a work bead's options from.
+// The claimed-work probe reads the seat's work through the city work
+// legs (NEW2-1), never the sessions store. The trigger, its root and its
+// drain source are read by id through the same legs (legsTriggerResolver),
+// as legacy's start reads them through withTriggerBeadResolver: r.city is
+// the sessions store, which on a split city holds none of them.
+func rowOptionSources(r effectReads, w *World, row session.Info) dispatchOptionSources {
+	return dispatchOptionSources{
 		claimedWork: reachableClaimedWorkProbe(seatWorkFor(r.legs, releaseScope(row, w.Env.Cfg))),
 		trigger:     legsTriggerResolver(r.legs),
 	}
+}
+
+func prepareRowWith(r effectReads, w *World, row session.Info, tp TemplateParams, transcript sessTranscriptState, sources dispatchOptionSources, answer *transcriptprobe.Answer) (*preparedStart, error) {
 	prepared, _, err := buildPreparedStartWithTranscript(startCandidate{info: row, tp: tp}, w.CityPath, w.Env.Cfg, r.city, taskWorkDirs(w), sources, launchTranscript{known: true, state: transcript, answer: answer})
 	return prepared, err
 }
@@ -173,7 +186,7 @@ func verbStep(adopt bool) func(txView, *preparedStart, error) txStep {
 		case !ok || res.Err != nil:
 			return healInstead(v, txStep{Refuse: causeTemplate, Err: res.Err})
 		case cause == causeNotPresent && !adopt:
-			return txStep{Pass: verbPass{launch: &launchRow{w: v.World, row: v.Row, tp: res.TP, agent: res.Agent}, view: v}}
+			return txStep{Pass: verbPass{launch: &launchRow{w: v.World, row: v.Row, bound: boundRow(v), tp: res.TP, agent: res.Agent}, view: v}}
 		case cause != "":
 			return txStep{Refuse: cause}
 		}
@@ -188,6 +201,18 @@ func verbStep(adopt bool) func(txView, *preparedStart, error) txStep {
 		adopted := &launchRow{w: v.World, row: v.Row, tp: res.TP, agent: res.Agent}
 		return txStep{Write: startCommit(prepared, v.Row, v.Now), Last: true, Facts: noted, Pass: verbPass{adopted: adopted}}
 	}
+}
+
+// boundRow is v's row with the work the PreWake binds it to: the bead a pool seat
+// is started for is stamped on the row by the start's own write.
+func boundRow(v txView) session.Info {
+	row := foldInfo(v.Row, v.It.folded())
+	if v.Alloc != nil {
+		if e := v.Alloc.Snapshot.Entries[v.It.Key]; e != nil && e.Binding != nil {
+			row = foldInfo(row, e.Binding.Patch)
+		}
+	}
+	return row
 }
 
 // healInstead is refuse, a start's refusal before its PreWake, or the A6

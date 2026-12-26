@@ -508,6 +508,8 @@ func TestProviderFieldSync(t *testing.T) {
 		"ForkFlag":               "internal fork-launch config (claude-only), not patched",
 		"PrintArgs":              "internal print-mode args, not patched",
 		"TitleModel":             "internal title-model key, not patched",
+		"optionFlags":            "derived from args by normalization, never written in config",
+		"readFlags":              "derived from args by normalization, never written in config",
 	}
 
 	// Fields on ProviderPatch that don't map 1:1 to ProviderSpec.

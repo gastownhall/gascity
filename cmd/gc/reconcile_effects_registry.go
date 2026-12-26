@@ -52,6 +52,7 @@ type effectReads struct {
 // exception 1 (§13). creates runs them. release is the closes' raw work
 // legs, for their releases and cascades. The planner sets them, create on
 // its first admitted create and release on its first close (planner.submit).
+// parkRefused writes through the pass's raw work legs too, one bead alone.
 type heldCaps struct {
 	create  *createPass
 	creates *createEffects
@@ -59,6 +60,8 @@ type heldCaps struct {
 	episode startupHealthRecord // over the sessions store
 	retire  retiredCleanup      // over the sessions store
 	release *closeReleases
+
+	parkRefused func(*startRefusal) error
 }
 
 // newEffectPass is w's and a's effectPass.
@@ -80,6 +83,7 @@ func newEffectPass(w *World, a *allocDecision) *effectPass {
 		p.reads.rigs[rig] = readOnlyStore{blindWriteRefusingStore{inner: store}}
 	}
 	p.reads.legs, p.reads.cityPath = w.WorkLegs.readOnly(), w.CityPath
+	p.held.parkRefused = w.WorkLegs.parkRefusedWork
 	stripped := *w
 	stripped.LegStores, stripped.Demand.AssignedStores = nil, nil
 	stripped.SessionsStore, stripped.RigStores, stripped.WorkLegs = nil, nil, WorkLegs{}
@@ -97,7 +101,7 @@ func newEffectPass(w *World, a *allocDecision) *effectPass {
 // (v2purity reaches a function stored in a field only through a read of
 // that field):
 var effectSpecs = map[string]effectSpec{
-	intentStart:           {class: capStarts, tokens: 1, needs: needs{Runtime: true, Lease: true}, caps: capReadStores | capProviderStart | capEpisode | capRetire, sections: startSections, around: retireAround},
+	intentStart:           {class: capStarts, tokens: 1, needs: needs{Runtime: true, Lease: true}, caps: capReadStores | capProviderStart | capEpisode | capRetire | capParkRefused, sections: startSections, around: retireAround},
 	intentAdopt:           {class: capProbing, needs: needs{Runtime: true, Lease: true}, caps: capReadStores, sections: adoptSections},
 	intentCreate:          {class: capCreates, caps: capCreate, body: createBody},                                                                                                                          // C1, C2
 	intentDriftRepair:     {class: capProbing, needs: needs{Runtime: true}, sections: healSections},                                                                                                        // A14 (C7b2): the fresh heal's, under its own kind

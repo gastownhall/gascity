@@ -2489,6 +2489,25 @@ through it. The wrapper always prints `observable go test: log=<path>` on
 stderr before running tests (housekeeping messages may come before it), so the
 path of the log it wrote is always recorded.
 
+The run's own output keeps every terminal result, so a CI job log is evidence
+without the raw file. Before the tests start the wrapper prints one
+`observable go test: identity: checkout_sha=<sha> run_id=<id> run_attempt=<n> job=<job> shard=<name>`
+line. The SHA is `git rev-parse HEAD` of the checkout the tests run in, never
+`OBSERVABLE_COMMIT_SHA`, because a dispatched run checks out an input head, not
+the ref that started it; `unknown` means no checkout or no value. After the run
+it prints one `observable go test: result: PASS|FAIL|SKIP <package> [<test>]`
+line per terminal test, subtest and package event, short passes included, with
+a `SKIP` never rendered as a `PASS`. The echoed `command=` line is cut at 4,096
+characters, because `gh run view --log` stops at a very long line; `go test`
+still receives the full arguments. The Mac lanes (`mac-unit`,
+`mac-cmd-gc-process`) hand the run, attempt and job to the wrapper through
+`EXTRA_TEST_ENV`, since `make`'s `env -i` allowlist drops the runner's
+variables; `TestMacTestStepsCarryRunIdentityIntoTheWrapper` pins that.
+`scripts/test-go-test-shard` runs plain `go test` unless it has a timing file
+or `GO_TEST_RETAIN_RESULTS=1`, which the Mac shard step sets to get these
+lines; `TestMacCmdGCJobStepsRetainNamedResultsWithoutTiming` runs the job's
+`make` recipes to pin that.
+
 Who owns the log decides who may delete it:
 
 | Run | Log path | Owner | Lifetime |
@@ -3112,7 +3131,7 @@ This table is rendered from `internal/testutil/providerledger` and checked by `b
 | `runtime.builtin.fake` | production_provider, reusable_double | `internal/runtime.Fake` | `runtime.Provider` | `internal/runtime.NewFake` | runtime.builtin/exact:fake; reusable: internal/runtime/fake.go | `runtime.Provider` | proved by internal/runtime/fake_conformance_test.go#TestFakeConformance |
 | `runtime.builtin.herdr` | production_provider | — | `runtime.Provider` | `internal/runtime/herdr.New` | runtime.builtin/exact:herdr | `runtime.Provider` | waived by ga-80po0c.3 through 2026-12-31: the full conformance run is an opt-in live journey (make test-herdr-live, or GC_FAST_UNIT=0) and skips in the unit lane, in short mode, and when the herdr executable is absent |
 | `runtime.builtin.hybrid` | production_provider | — | `runtime.Provider` | `cmd/gc.newHybridProvider` | runtime.builtin/exact:hybrid | `runtime.Provider` | waived by ga-80po0c.3 through 2026-12-26: cmd/gc.newHybridProvider is the selected registry construction boundary. It builds the K8s backend before it consults its routing predicate, so the shared runtime contract cannot run against the wrapper without a Kubernetes client configuration. Its tmux and K8s constructors are not claimed here; internal/runtime/hybrid.New is proved separately by runtime.composition.hybrid, and the wrapper's own conditional construction stays ungated. Renewed by owner decision 2026-10-05 to unblock gc 1.5.1 validation, and again on 2026-11-07; the underlying test gap must be fixed separately. |
-| `runtime.builtin.k8s` | production_provider | — | `runtime.Provider` | `cmd/gc.k8sProviderFromSession` | runtime.builtin/exact:k8s | `runtime.Provider` | waived by ga-80po0c.3 through 2026-12-16: no runnable harness proves k8sProviderFromSession() against a live Kubernetes API plus pod exec lifecycle; focused secret-projection tests use fake K8s ops, and no kind/integration-tagged harness exists in internal/runtime/k8s. Renewed by owner decision 2026-11-07; the underlying test gap must be fixed separately. |
+| `runtime.builtin.k8s` | production_provider | — | `runtime.Provider` | `cmd/gc.k8sProviderFromSession` | runtime.builtin/exact:k8s | `runtime.Provider` | waived by ga-80po0c.3 through 2027-01-29: no runnable harness proves k8sProviderFromSession() against a live Kubernetes API plus pod exec lifecycle; focused secret-projection tests use fake K8s ops, and no kind/integration-tagged harness exists in internal/runtime/k8s. Renewed by owner decision 2026-11-07; the underlying test gap must be fixed separately. Re-dated as a backstop under ga-a9my3dm9 because owner ga-80po0c.3 had not renewed it. |
 | `runtime.builtin.ssh` | production_provider | — | `runtime.Provider` | `internal/runtime/ssh.NewSeamBacked` | runtime.builtin/prefix:ssh: | `runtime.Provider` | proved by internal/runtime/ssh/conformance_integration_test.go#TestSSHConformance (hermetic ssh-client boundary; real-client transport behavior (exit-255 collapse, BatchMode/known_hosts, interactive attach) not covered) |
 | `runtime.builtin.subprocess` | production_provider | — | `runtime.Provider` | `internal/runtime/subprocess.NewSeamBacked` | runtime.builtin/exact:subprocess | `runtime.Provider` | proved by internal/runtime/subprocess/seam_conformance_test.go#TestSubprocessDefaultDirSeamConformance |
 | `runtime.builtin.subprocess` | production_provider | — | `runtime.Provider` | `internal/runtime/subprocess.NewSeamBackedWithDir` | runtime.builtin/exact:subprocess | `runtime.Provider` | proved by internal/runtime/subprocess/seam_conformance_test.go#TestSubprocessSeamConformance |

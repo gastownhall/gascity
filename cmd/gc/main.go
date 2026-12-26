@@ -247,6 +247,7 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
 		}
 	}
 	if target, _, findErr := root.Find(args); findErr == nil {
+		defer beginInvocationConfigMemoFor(target)()
 		if invocationStoreMemoEligible(target) {
 			endStoreMemo := beginInvocationStoreMemo()
 			defer endInvocationStoreMemoLogged(endStoreMemo, stderr)
@@ -1669,7 +1670,7 @@ func effectiveFileStorePrefix(scopeRoot, cityPath string) string {
 			return ""
 		}
 	}
-	cfg, _, err := config.LoadWithIncludes(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"))
+	cfg, _, err := loadComposedCityConfig(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"), skipRevisionSnapshot)
 	if err != nil {
 		return ""
 	}

@@ -133,6 +133,9 @@ func (s *Server) acceptSessionCreate(ctx context.Context, input *SessionCreateIn
 			}
 			return nil, apierr.InvalidRequest.Msg(optErr.Error())
 		}
+		if optErr := resolved.CheckPermissions(body.Options); optErr != nil {
+			return nil, apierr.InvalidRequest.Msg(optErr.Error())
+		}
 	}
 
 	title := body.Title
@@ -717,6 +720,14 @@ func (s *Server) updateSessionPermissionMode(idRef string, body SessionPermissio
 
 	mode := strings.TrimSpace(body.PermissionMode)
 	if _, optErr := config.ResolveExplicitOptions(resolved.OptionsSchema, map[string]string{sessionPermissionModeOptionKey: mode}); optErr != nil {
+		return nil, apierr.InvalidRequest.Msg(optErr.Error())
+	}
+	overrides, err := session.ParseTemplateOverrides(b.Metadata)
+	if err != nil || overrides == nil {
+		overrides = make(map[string]string, 1) // UpdateTemplateOverrides starts over from malformed ones
+	}
+	overrides[sessionPermissionModeOptionKey] = mode
+	if optErr := resolved.CheckPermissions(overrides); optErr != nil {
 		return nil, apierr.InvalidRequest.Msg(optErr.Error())
 	}
 

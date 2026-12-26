@@ -286,7 +286,9 @@ func TestV2RelaunchAsksTheProviderForItsTranscriptRoot(t *testing.T) {
 				t.Fatal(err)
 			}
 			c.w.Env = &reconcileEnv{Cfg: workerCity(1)}
-			out, err := relaunchCall(t.Context(), txCaps{reads: effectReads{city: c.store}}, relaunchPlan{w: c.w, row: row, tp: tp, hash: sessionCoreConfigForHashInfo(tp, row), name: "s-heal", leaf: leaf, now: gatherNow})
+			work := beads.NewMemStore()
+			reads := effectReads{city: c.store, legs: testWorkLegs(workDir, c.w.Env.Cfg, work, nil).readOnly()}
+			out, err := relaunchCall(t.Context(), txCaps{reads: reads}, relaunchPlan{w: c.w, row: row, tp: tp, hash: sessionCoreConfigForHashInfo(tp, row), name: "s-heal", leaf: leaf, now: gatherNow})
 			if err != nil || out.OK != (root == holds) || p.asked() != "k-1" {
 				t.Fatalf("relaunched %+v (%v), asked %q: want a warm relaunch only where the conversation is", out, err, p.asked())
 			}

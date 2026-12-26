@@ -47,8 +47,9 @@ const (
 	releaseStrandedRepair
 	releaseOrphan // the confirmed orphan and the dead-assignee sweep: one policy
 	releaseRetired
-	releaseLadder  // the work ladder's release of an unstarted claim (PHASE1-2 §6.5)
-	releaseStalled // the claim an execution-stalled stop gives back (releaseStalledClaim)
+	releaseLadder       // the work ladder's release of an unstarted claim (PHASE1-2 §6.5)
+	releaseStalled      // the claim an execution-stalled stop gives back (releaseStalledClaim)
+	releaseRefusedStart // the claim whose options refuse the seat's start (parkRefusedWork)
 )
 
 // laneRule says when a released claim's route counts as served.
@@ -116,6 +117,9 @@ var (
 //     its slot for it (ReleaseOutcome.HeldDetached);
 //   - the execution-stalled stop gives back the claim it stopped the seat
 //     for under the stranded repair's rules, without the detached hold;
+//   - a refused start gives back the claim that refuses it, started or not: the
+//     seat cannot run while it holds it, and the claim is already parked for a
+//     person, so no other seat takes it;
 //   - the other paths give a claim carrying gc.detached back unprobed. The
 //     cascade and the retired-session sweep release from a row already
 //     closed or archived: a claim they kept would stay assigned to a seat
@@ -132,6 +136,7 @@ var releasePolicies = map[releaseWhy]releasePolicy{
 	releaseRetired:        {statuses: openOrStarted, lane: laneCarried, seatRoute: true},
 	releaseLadder:         {statuses: startedOnly, lane: laneCarried, seatRoute: true},
 	releaseStalled:        {statuses: openOrStarted, lane: laneCarried, seatRoute: true},
+	releaseRefusedStart:   {statuses: openOrStarted, lane: laneCarried, seatRoute: true},
 }
 
 // Why a claim was kept or failed.

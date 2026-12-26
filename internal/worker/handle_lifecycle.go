@@ -429,6 +429,11 @@ func (h *SessionHandle) Message(ctx context.Context, by sessionpkg.Actor, req Me
 		result = MessageResult{Replayed: held}
 		return result, err
 	}
+	if req.Delivery == DeliveryIntentInterruptNow {
+		if err := h.checkRestart(id); err != nil {
+			return MessageResult{}, err
+		}
+	}
 	if req.DeliveryKey != "" {
 		ctx = runtime.WithNudgeDeliveryKey(ctx, req.DeliveryKey)
 	}
@@ -589,6 +594,9 @@ func (h *SessionHandle) stopTurnOptions(ctx context.Context, by *sessionpkg.Acto
 func (h *SessionHandle) restartOnFailure(ctx context.Context, by *sessionpkg.Actor, id string, onFailure InterruptOnFailure) (*sessionpkg.StopTurnRestart, error) {
 	if onFailure != InterruptOnFailureRestart {
 		return nil, nil
+	}
+	if err := h.checkRestart(id); err != nil {
+		return nil, fmt.Errorf("interrupting session %s, restarting it on failure: %w: %w", id, ErrInterruptNotSent, err)
 	}
 	plan, err := h.askedStart(ctx, id)
 	if err != nil {
@@ -823,12 +831,19 @@ func (h *SessionHandle) startCommand(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if h.session.StartRefusal != nil {
+		// Without a command the manager starts nothing, and reaches a live runtime.
+		if obs, err := h.manager.ObserveRuntimeForInfo(info, h.session.Hints.ProcessNames); err == nil && obs.Running {
+			return "", nil
+		}
+		return "", h.startRefused(id)
+	}
+	resumeInfo := h.resumeInfo(info)
 	if firstProviderSessionStart(info.State, pr.Metadata) &&
 		h.session.Resume.SessionIDFlag != "" &&
 		strings.TrimSpace(info.SessionKey) != "" {
-		return startCommandWithSessionID(info, h.session)
+		return startCommandWithSessionID(resumeInfo, h.session)
 	}
-	resumeInfo := h.resumeInfo(info)
 	if h.unlaunchedSessionKey(info, pr) {
 		return startCommandWithSessionID(resumeInfo, h.session)
 	}
@@ -855,6 +870,20 @@ func (h *SessionHandle) resumeInfo(info sessionpkg.Info) sessionpkg.Info {
 		resumeInfo.ResumeCommand = resumeCommand
 	}
 	return resumeInfo
+}
+
+// checkRestart refuses what may stop the live runtime and start it again when
+// the session may not be started, before anything is sent. The caller then
+// composes the start command through withStart or askedStart.
+func (h *SessionHandle) checkRestart(id string) error {
+	if h.session.StartRefusal != nil {
+		return h.startRefused(id)
+	}
+	return nil
+}
+
+func (h *SessionHandle) startRefused(id string) error {
+	return fmt.Errorf("starting session %s: %w", id, h.session.StartRefusal)
 }
 
 // unlaunchedSessionKey reports whether the row's stored session key never
@@ -964,6 +993,7 @@ func (h *SessionHandle) historyProvider(info sessionpkg.Info) string {
 func (h *SessionHandle) runtimeHints() runtime.Config {
 	cfg := cloneRuntimeConfig(h.session.Hints)
 	cfg.Env = mergeStringMaps(cfg.Env, h.session.Env)
+	cfg.FreshCommand = strings.TrimSpace(h.session.Command)
 	return cfg
 }
 

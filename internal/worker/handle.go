@@ -655,6 +655,7 @@ type SessionSpec struct {
 	// TranscriptProbeCommand is the provider's transcript_probe_command. The
 	// handle runs it before it starts a runtime on a stored session key.
 	TranscriptProbeCommand string
+	StartRefusal           error // see ResolvedRuntime.StartRefusal
 }
 
 // SessionHandleConfig configures a [SessionHandle].

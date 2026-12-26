@@ -20,7 +20,9 @@ import (
 // its own token and still settles failed with its cause (an abandon,
 // txStep.Fail with a Write):
 //   - a capacity refusal restores what PreWake wrote (commitStep);
-//   - a prepare failure clears last_woke_at and accrues #46;
+//   - a prepare failure clears last_woke_at and accrues #46; one that refuses
+//     the options of a work bead (startRefusal) parks the bead instead, and a
+//     pending create minted for it rolls back as below;
 //   - a terminal provider error parks the row (START-028); a rate-limit
 //     screen quarantines it (START-022/029);
 //   - a pending create tears down its own runtime and rolls the row back,
@@ -61,6 +63,7 @@ type startFailureRead struct {
 	keeps     bool          // the conversation's transcript is on disk (wakeFailureKeepsConversation), or the next start asks (asksTranscriptRoot)
 	resume    resumeFailure // what the failure tells the resume backstop (startResumeFailure)
 	lost      *bool         // a lost commit's stop (lostCommit): whether it was confirmed
+	parked    bool          // the work bead whose options refused the start is out of dispatch
 }
 
 // startEnd is what the commit hands its Call: the landed commit, the start
@@ -109,7 +112,14 @@ func readStartFailure(ctx context.Context, c txCaps, f startFailure) startFailur
 		r.terminal = runtime.ProviderTerminalErrorReason(pane)
 		r.rateLimit = r.terminal == "" && runtime.ContainsProviderRateLimitScreen(pane)
 	}
+	if refusal := (*startRefusal)(nil); errors.As(f.err, &refusal) && refusal.workBeadID != "" {
+		err := c.parkRefused(refusal)
+		if r.parked = err == nil; !r.parked && c.start.stderr != nil {
+			fmt.Fprintf(c.start.stderr, "v2 start %s: parking work bead %s: %v\n", f.row.ID, refusal.workBeadID, err) //nolint:errcheck // best-effort stderr
+		}
+	}
 	switch {
+	case r.parked: // the cause is gone, and it was none of the session's
 	case r.rateLimit, r.terminal != "", f.cause == causeAttribution && errors.Is(f.err, runtime.ErrSessionExists):
 	case f.pending, f.cause == causePrepare, f.cause == causeAttribution:
 		_ = c.episode.fail(f.episode, f.launch.TemplateName, f.err, c.start.clock.Now(), c.start.rec, c.start.stderr)
@@ -163,7 +173,7 @@ func abandonStep(v txView) txStep {
 	case f.rateLimit:
 		patch, class := rateLimitQuarantine(v.Row, v.Now)
 		return abandon(patch, class, facts)
-	case f.cause == causePrepare, f.pending && f.terminal == "" && f.configured && !f.died:
+	case f.cause == causePrepare && (!f.parked || !f.pending), f.pending && f.terminal == "" && f.configured && !f.died:
 		return abandon(session.MetadataPatch{"last_woke_at": ""}, session.DispositionPatch{}, facts)
 	case f.pending:
 		td, cause := ownTeardown(v)

@@ -184,11 +184,9 @@ func TestFileStore(t *testing.T) {
 	beadstest.RunFenceConformance(t, factory)
 }
 
-// TestFileStoreReadyParityConformance runs the cache ready-parity suite under
-// its ledgered waiver (ga-gmf8r): FileStore serves MemStore's Ready, which
-// has no ready projection and no canonical ready order yet.
+// TestFileStoreReadyParityConformance checks cached readiness against FileStore.
 func TestFileStoreReadyParityConformance(t *testing.T) {
-	beadstest.RunReadyParityConformanceWithOptions(t, "FileStore", beadstest.ReadyParityHarness{
+	beadstest.RunReadyParityConformance(t, "FileStore", beadstest.ReadyParityHarness{
 		Open: func(st *testing.T) beads.Store {
 			s, err := beads.OpenFileStore(fsys.OSFS{}, filepath.Join(st.TempDir(), "beads.json"))
 			if err != nil {
@@ -197,7 +195,7 @@ func TestFileStoreReadyParityConformance(t *testing.T) {
 			return s
 		},
 		Rescan: (*beads.CachingStore).ReconcileForTest,
-	}, beadstest.ReadyParityOptions{SkipCachedReadyParity: true})
+	})
 }
 
 func TestFileStoreConditionalWriterConformance(t *testing.T) {

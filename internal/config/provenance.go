@@ -1,5 +1,33 @@
 package config
 
+import (
+	"cmp"
+	"strings"
+)
+
+// Provenance fields that say who wrote an option setting.
+const (
+	optionDefaultsField = "option_defaults" // MapKeyLayer
+	optionFlagsField    = "option_flags"    // MapKeyLayer
+	schemaDefaultsField = "schema_defaults" // MapKeyLayer, defaults a config's options_schema declares
+	resumeCommandField  = "resume_command"  // FieldLayer
+	commandField        = "command"         // FieldLayer
+	acpCommandField     = "acp_command"     // FieldLayer
+)
+
+// schemaLayerSuffix marks the layer of an option value as the default in that
+// layer's options_schema. It ranks below every layer of the chain.
+const schemaLayerSuffix = ".options_schema"
+
+// Layers outside the provider chain.
+const (
+	agentLayerPrefix  = "agents."
+	sessionLayer      = "session override"
+	workBeadLayer     = "work bead"
+	workspaceLayer    = "workspace"
+	startCommandLayer = "workspace.start_command"
+)
+
 // ProviderProvenance records the layer that contributed each field of a
 // ResolvedProvider. Populated during ResolveProviderChain. Per-field
 // granularity for scalars and per-map-key granularity for additive maps
@@ -30,7 +58,51 @@ type ProviderProvenance struct {
 	//   FieldLayer["option_defaults"] is unset;
 	//   MapKeyLayer["option_defaults"]["permission_mode"] = "builtin:codex"
 	//   MapKeyLayer["option_defaults"]["effort"] = "providers.codex-max"
+	// "option_flags" does the same for ResolvedProvider.OptionFlags. A key an
+	// agent sets has the layer "agents.<name>" once ResolveProvider merged the
+	// agent.
 	MapKeyLayer map[string]map[string]string
+}
+
+// compareLayers orders two layers: negative when a is more specific than b.
+func (p ProviderProvenance) compareLayers(a, b string) int {
+	return cmp.Compare(p.layerRank(a), p.layerRank(b))
+}
+
+// layerRank numbers the layers from the most specific one: a session override,
+// the agent, then the chain from leaf to root. Any other layer comes last.
+func (p ProviderProvenance) layerRank(layer string) int {
+	if layer == sessionLayer {
+		return -2
+	}
+	if strings.HasPrefix(layer, agentLayerPrefix) {
+		return -1
+	}
+	for i, hop := range p.Chain {
+		if provenanceSource(hop) == layer {
+			return i
+		}
+	}
+	return len(p.Chain)
+}
+
+// setFieldLayer attributes a scalar field to a layer.
+func (p *ProviderProvenance) setFieldLayer(field, layer string) {
+	if p.FieldLayer == nil {
+		p.FieldLayer = make(map[string]string)
+	}
+	p.FieldLayer[field] = layer
+}
+
+// setMapKeyLayer attributes one key of a map field to a layer.
+func (p *ProviderProvenance) setMapKeyLayer(field, key, layer string) {
+	if p.MapKeyLayer == nil {
+		p.MapKeyLayer = make(map[string]map[string]string)
+	}
+	if p.MapKeyLayer[field] == nil {
+		p.MapKeyLayer[field] = make(map[string]string)
+	}
+	p.MapKeyLayer[field][key] = layer
 }
 
 // clone returns a deep copy of the provenance so callers cannot mutate
@@ -58,6 +130,9 @@ func (p ProviderProvenance) clone() ProviderProvenance {
 	}
 	return out
 }
+
+// agentLayer is the layer label of an agent's settings.
+func agentLayer(agent *Agent) string { return agentLayerPrefix + agent.QualifiedName() }
 
 // provenanceSource returns the canonical layer label for a hop. Mirrors
 // the formatHopName helper used in error messages but returns the form

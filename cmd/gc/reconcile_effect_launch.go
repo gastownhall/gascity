@@ -59,6 +59,7 @@ var startSections = append(slices.Clone(recycleSections),
 type launchRow struct {
 	w     *World
 	row   session.Info
+	bound session.Info // row as the PreWake binds it (boundRow); the verb section's
 	tp    TemplateParams
 	agent *config.Agent // whose side effects the launch installs
 }
@@ -66,11 +67,15 @@ type launchRow struct {
 // startTicket is the endpoint ticket the admit Call took, the verdict the
 // launch leaves for it, and the verb section's row and template, on which
 // the Launch's later sections key (a PreWake binding changes the row's
-// template memo key).
+// template memo key). work are the options the launch takes from the session's
+// work, or workErr why it is refused: read once, before the PreWake that records
+// the permission options among them.
 type startTicket struct {
 	t       *capacityTicket
 	verdict startVerdict
 	launch  launchRow
+	work    workOptions
+	workErr error
 	asked   *startAnswer
 }
 
@@ -85,7 +90,8 @@ type startAnswer struct {
 // the verb section's Call: under the row's runtime lease only, never its
 // mutation lock. It asks about the row as the PreWake will write it. Nil when
 // there is nothing to ask (askRow).
-func askStart(ctx context.Context, r effectReads, v txView, launch launchRow) (*startAnswer, error) {
+func askStart(ctx context.Context, r effectReads, v txView, ticket *startTicket) (*startAnswer, error) {
+	launch := ticket.launch
 	if !asksTranscriptRoot(launch.tp.ResolvedProvider) {
 		return nil, nil
 	}
@@ -94,7 +100,9 @@ func askStart(ctx context.Context, r effectReads, v txView, launch launchRow) (*
 		return nil, nil // the PreWake's own Probe refuses it
 	}
 	next := f.wakeRow(v, launch)
-	a, err := askRow(ctx, r, launch.w, next, boundTemplate(launch.tp, next))
+	sources := rowOptionSources(r, launch.w, next)
+	sources.read = func() (workOptions, error) { return ticket.work, ticket.workErr }
+	a, err := askRow(ctx, r, launch.w, next, boundTemplate(launch.tp, next), sources)
 	if a == nil {
 		return nil, err
 	}
@@ -103,7 +111,7 @@ func askStart(ctx context.Context, r effectReads, v txView, launch launchRow) (*
 
 // admitTicket admits the endpoint ticket at the intent's endpoint, the one
 // the planner gated it on, and resolves it at every exit: success once the
-// commit lands.
+// commit lands. With it, it reads the options of the session's work.
 func admitTicket(_ context.Context, c txCaps, in launchRow) (*startTicket, error) {
 	t, ok := c.start.capacity.Admit(c.it.Endpoint, in.row.ID, startCandidate{info: in.row, tp: in.tp}.logicalTemplate(in.w.Env.Cfg))
 	if !ok {
@@ -119,7 +127,18 @@ func admitTicket(_ context.Context, c txCaps, in launchRow) (*startTicket, error
 			t.guard.flush(c.start.rec, c.start.stderr)
 		}
 	})
+	st.work, st.workErr = launchWorkOptions(c.reads, in)
 	return st, nil
+}
+
+// launchWorkOptions reads the options a launch of in takes from its session's work,
+// as legacy's prepare does.
+func launchWorkOptions(r effectReads, in launchRow) (workOptions, error) {
+	overrides, err := parseSessionTemplateOverridesForLaunch(in.bound)
+	if err != nil {
+		return workOptions{}, err // the prepare refuses the launch over them
+	}
+	return resolveDispatchOptionOverrides(startCandidate{info: in.bound, tp: in.tp}, in.w.CityPath, in.w.Env.Cfg, r.city, in.tp.ResolvedProvider, overrides, rowOptionSources(r, in.w, in.bound))
 }
 
 // preWakeFold is what the PreWake's Probe read or minted. notResumed is why
@@ -282,6 +301,11 @@ func preWakeStep(v txView, f preWakeFold, probeErr error) txStep {
 	launch := launchRow{w: v.World, row: next, tp: boundTemplate(tp, next), agent: ticket.launch.agent}
 	pass := launchPass{launchRow: launch, bound: foldInfo(base, f.bind), transcript: transcript, answer: f.answer, ticket: ticket, undo: preWakeUndoOf(v, foldClass(patch, class), len(f.reset) > 0), notResumed: f.notResumed}
 	pass.undo.token, pass.relaunched = f.token, creating(v.Row)
+	// Not undone with the rest when the start fails: whoever starts the session
+	// next still has to hold to them.
+	if recorded := session.EncodeWorkPermissions(ticket.work.permissions); ticket.workErr == nil && recorded != v.Row.WorkPermissions {
+		patch[session.WorkPermissionsMetadataKey] = recorded
+	}
 	facts := effectFacts{Work: f.work}
 	if heal := v.It.Heal; heal != nil && heal.Reason == decideDeadRuntimeHeal && heal.Event != nil { // the death's record, its write folded into this one
 		facts.Events = append(facts.Events, *heal.Event)
@@ -388,7 +412,9 @@ func startLaunch(ctx context.Context, c txCaps, in launchPass) (startOutcome, er
 			c.start.rec.Record(woke)
 		}
 	})
-	prepared, err := prepareAnsweredRow(c.reads, in.w, in.row, in.tp, in.transcript, in.answer)
+	sources := rowOptionSources(c.reads, in.w, in.row)
+	sources.read = func() (workOptions, error) { return in.ticket.work, in.ticket.workErr }
+	prepared, err := prepareRowWith(c.reads, in.w, in.row, in.tp, in.transcript, sources, in.answer)
 	if err == nil && prepared.resumed && in.answer == nil && asksTranscriptRoot(in.tp.ResolvedProvider) {
 		err = errTranscriptNotAsked // never resume on a guess
 	}

@@ -394,7 +394,7 @@ which waits for CN-1b2.
 A provider with a `transcript_probe_command` picks its config home at launch,
 so gc's own search roots decide nothing about its conversations. Every path
 that composes a start on a stored key asks `transcriptprobe.Ask` first and
-keeps no answer between attempts (`SESSION-START-029`). In the handle that is
+keeps no answer between attempts (`SESSION-START-031`). In the handle that is
 `withStart`: it runs the Manager call under `session.WithKeyAnswer`, asks when
 the Manager returns `ErrKeyUnanswered`, and calls again. `restartOnFailure`
 asks up front (`askedStart`), because past the stop there is no way back. Do

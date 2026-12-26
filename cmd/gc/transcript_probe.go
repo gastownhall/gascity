@@ -83,11 +83,11 @@ var errTranscriptNotAsked = errors.New("the provider's transcript_probe_command 
 // of row, in the env and work dir its prepare gives it. Nil when there is
 // nothing to ask: no command, no key, a wake_mode that never resumes, or a
 // prepare that fails, which the launch's own prepare reports.
-func askRow(ctx context.Context, r effectReads, w *World, row session.Info, tp TemplateParams) (*transcriptprobe.Answer, error) {
+func askRow(ctx context.Context, r effectReads, w *World, row session.Info, tp TemplateParams, sources dispatchOptionSources) (*transcriptprobe.Answer, error) {
 	if !asksTranscriptRoot(tp.ResolvedProvider) || strings.TrimSpace(row.SessionKey) == "" || row.WakeMode == "fresh" {
 		return nil, nil
 	}
-	prepared, err := prepareRow(r, w, row, tp, sessTranscriptUnknown)
+	prepared, err := prepareRowWith(r, w, row, tp, sessTranscriptUnknown, sources, nil)
 	if err != nil {
 		return nil, nil
 	}
