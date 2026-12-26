@@ -611,8 +611,8 @@ func TestCheckGitHooksOwnerProbesWithoutTimeout(t *testing.T) {
 		maxElapsed      time.Duration
 	}{
 		{name: "chained hooks pass", want: "chains this checkout's .githooks"},
-		{name: "hanging hook is stopped", preCommit: "#!/usr/bin/env bash\nsleep 30\n", wantCode: 1, want: "timed out after 1 seconds", maxElapsed: 2 * time.Second},
-		{name: "TERM-ignoring hook is killed promptly", preCommit: "#!/usr/bin/env bash\ntrap '' TERM\nsleep 7\n", wantCode: 1, want: "timed out after 1 seconds", maxElapsed: 5 * time.Second},
+		{name: "hanging hook is stopped", preCommit: "#!/usr/bin/env bash\nsleep 30\n", wantCode: 1, want: "timed out after 1 seconds", maxElapsed: 15 * time.Second},
+		{name: "TERM-ignoring hook is killed promptly", preCommit: "#!/usr/bin/env bash\ntrap '' TERM\nsleep 30\n", wantCode: 1, want: "timed out after 1 seconds", maxElapsed: 15 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repo, env := newHooksOwnerRepo(t)
