@@ -274,7 +274,7 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 	default:
 		opts.BeadOrFormula = strings.TrimSpace(body.Bead)
 	}
-	result, err := sl.Dispatch(ctx, opts, store)
+	result, err := sl.Dispatch(ctx, opts, beads.WorkStore{Store: liveGetStore{store.Store}})
 	partial := err != nil && result.PartialFailure()
 	if partial {
 		// Some children were routed before others failed. A bare error would
@@ -650,6 +650,24 @@ func (n *apiNotifier) PokeControlDispatch(_ string) {
 	n.state.Enqueue(reconcilekey.ControlDispatch())
 }
 
+// liveGetStore reads single beads from the backing store instead of the
+// controller's cache. The sling core asks its querier whether a bead is already
+// routed, and answers "slung" without calling the router when it is; a cache
+// still holding a route the store lost would turn the retry of a failed sling
+// into a false success.
+type liveGetStore struct {
+	beads.Store
+}
+
+func (s liveGetStore) Get(id string) (beads.Bead, error) {
+	return beads.LiveFor(s.Store).Get(id)
+}
+
+// Handles forwards the wrapped store's handles, which embedding hides.
+func (s liveGetStore) Handles() beads.StoreHandles {
+	return beads.HandlesFor(s.Store)
+}
+
 type apiBeadRouter struct {
 	server *Server
 	store  beads.WorkStore
@@ -696,7 +714,7 @@ func (r apiBeadRouter) Route(_ context.Context, req sling.RouteRequest) error {
 	// sling's own store, unchanged. Identity is SameStore's: a class handle
 	// over the binding is the binding, where == between a handle and the raw
 	// store would be false.
-	var store beads.Writer
+	var store beads.Store
 	if r.store != (beads.WorkStore{}) {
 		store = r.store
 	}
@@ -715,6 +733,20 @@ func (r apiBeadRouter) Route(_ context.Context, req sling.RouteRequest) error {
 			return nil
 		}
 		return fmt.Errorf("setting gc.routed_to on %s: %w", req.BeadID, err)
+	}
+	// A nil from SetMetadata is not proof the write stuck. Read the bead back
+	// from the store that took the write, through its live reader: the
+	// controller's CachingStore answers Get from memory, which holds the value
+	// even when the backing store does not if the post-write refresh failed.
+	written, err := beads.LiveFor(store).Get(req.BeadID)
+	if err != nil {
+		if req.Force && errors.Is(err, beads.ErrNotFound) {
+			return nil
+		}
+		return fmt.Errorf("verifying gc.routed_to on %s after write: %w", req.BeadID, err)
+	}
+	if got := written.Metadata[beadmeta.RoutedToMetadataKey]; got != routedTo {
+		return fmt.Errorf("gc.routed_to write on %s did not take effect (wrote %q, read back %q)", req.BeadID, routedTo, got)
 	}
 	// Same handoff as the CLI router, so it records the same gc.routed_at the
 	// sr-wz8.3 settle window reads; without it, API-routed escalations would skip
