@@ -1660,7 +1660,7 @@ calls = 1
 [[count]]
 path = "examples/bd/dolt/health_test.go"
 resource = "subprocess"
-calls = 20
+calls = 21
 
 [[count]]
 path = "examples/bd/dolt/journal_recovery_runbook_test.go"
