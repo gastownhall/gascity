@@ -1179,7 +1179,9 @@ func cmdRigSuspend(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	cityPath := ctx.CityPath
-	if c := apiClient(cityPath); c != nil {
+	// The mutation route reaches a supervisor-managed city that has no
+	// standalone [api] port; a nil client takes the direct write below.
+	if c, _ := supervisorFallthroughMutationAPIClient(cityPath); c != nil {
 		err := c.SuspendRig(rigName)
 		if err == nil {
 			fmt.Fprintf(stdout, "Suspended rig '%s'\n", rigName) //nolint:errcheck // best-effort stdout
@@ -1348,7 +1350,9 @@ func cmdRigResume(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	cityPath := ctx.CityPath
-	if c := apiClient(cityPath); c != nil {
+	// The mutation route reaches a supervisor-managed city that has no
+	// standalone [api] port; a nil client takes the direct write below.
+	if c, _ := supervisorFallthroughMutationAPIClient(cityPath); c != nil {
 		err := c.ResumeRig(rigName)
 		if err == nil {
 			fmt.Fprintf(stdout, "Resumed rig '%s'\n", rigName) //nolint:errcheck // best-effort stdout

@@ -2731,43 +2731,61 @@ func (cs *controllerState) ResumeAgent(name string) error {
 	})
 }
 
-// SuspendRig writes suspended=true on the rig in city.toml.
+// SuspendRig records the rig's suspension in the runtime state file
+// (.gc/runtime/suspension-state.json). The rig flip changes the rig store's
+// background-refresh gate, so it publishes a new store generation.
 func (cs *controllerState) SuspendRig(name string) error {
 	return cs.mutateAndPoke(func() error {
 		return cs.editor.SuspendRig(name)
 	})
 }
 
-// ResumeRig clears suspended on the rig in city.toml.
+// ResumeRig records the rig's explicit resume in the runtime state file
+// (.gc/runtime/suspension-state.json). The rig flip changes the rig store's
+// background-refresh gate, so it publishes a new store generation.
 func (cs *controllerState) ResumeRig(name string) error {
 	return cs.mutateAndPoke(func() error {
 		return cs.editor.ResumeRig(name)
 	})
 }
 
-// SuspendCity sets workspace.suspended = true.
+// SuspendCity records the city's suspension in the runtime state file
+// (.gc/runtime/suspension-state.json) and wakes the reconciler.
 func (cs *controllerState) SuspendCity() error {
-	if err := cs.mutateAndPoke(func() error {
-		return cs.editor.SuspendCity()
-	}); err != nil {
-		return err
-	}
-	if cs.eventProv != nil {
-		cs.eventProv.Record(events.Event{Type: events.CitySuspended, Actor: "gc"})
-	}
-	return nil
+	return cs.setCitySuspended(true)
 }
 
-// ResumeCity sets workspace.suspended = false.
+// ResumeCity records the city's explicit resume in the runtime state file
+// (.gc/runtime/suspension-state.json) and wakes the reconciler.
 func (cs *controllerState) ResumeCity() error {
-	if err := cs.mutateAndPoke(func() error {
-		return cs.editor.ResumeCity()
-	}); err != nil {
+	return cs.setCitySuspended(false)
+}
+
+// setCitySuspended records the city's runtime suspension override and wakes
+// the reconciler. It is not a config mutation: the override lives in
+// .gc/runtime/suspension-state.json, outside the config revision and the
+// store signature, and both reconcilers and the quiescence decision read it
+// fresh on every pass. So it publishes no config: no snapshot, refresh,
+// pending mark, freshness change or dirty flag. suspensionstate.Update orders
+// the write across processes with the suspension fence, so it takes no
+// publication lock: other API config edits never wait out a fence holder's
+// store stop behind a city toggle.
+func (cs *controllerState) setCitySuspended(suspend bool) error {
+	write, typ := cs.editor.ResumeCity, events.CityResumed
+	if suspend {
+		write, typ = cs.editor.SuspendCity, events.CitySuspended
+	}
+	if err := write(); err != nil {
 		return err
 	}
 	if cs.eventProv != nil {
-		cs.eventProv.Record(events.Event{Type: events.CityResumed, Actor: "gc"})
+		cs.eventProv.Record(events.Event{Type: typ, Actor: "gc"})
 	}
+	// Enqueue marks the v2 planner dirty (the legacy reconciler's poke);
+	// WakeMaintenance runs the maintenance tick, which decides quiescence,
+	// retires suspended scopes and repairs resumed ones.
+	cs.Enqueue()
+	cs.wakeOf().WakeMaintenance()
 	return nil
 }
 
