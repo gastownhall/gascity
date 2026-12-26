@@ -139,9 +139,12 @@ Only one directory can own `core.hooksPath`, and beads' installer claims it
 for `.beads/hooks`. Those hooks exec `bd hooks run <hook>` without chaining
 onward, so while beads owns the path every gate in `.githooks` — staged-Go
 formatting, `lint-changed` (nogo), the three codegen+stage steps, and the
-push-time Bazel suite — is skipped on every commit. Nothing reports this: git simply
-stops invoking the hooks, so commits look clean while spec-derived drift lands
+push-time Bazel suite — is skipped on every commit. Git itself does not report
+this; it simply stops invoking the hooks, so commits look clean while spec-derived drift lands
 on the mainline until a later suite failure surfaces the drift.
+
+A different hooks directory passes `make check-hooks` only when both executable
+hooks prove they chain to this checkout's `.githooks`.
 
 Reclaiming the path does not disable beads. Each `.githooks` hook forwards to
 `.githooks/lib/beads-chain.sh`, which runs `bd hooks run <hook>` with the same

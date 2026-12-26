@@ -25,7 +25,8 @@ local_runtime_sonames() {
 
 # run_bounded SECONDS CMD...: CMD in its own process group, which is killed
 # after SECONDS (exit 124). timeout(1), else Homebrew's gtimeout, else perl
-# (stock macOS has neither timeout); unbounded only without all three.
+# (stock macOS has neither timeout); unbounded only without all three. perl
+# sends KILL to a group that is still there a second after TERM.
 run_bounded() {
   local seconds=$1
   shift
@@ -35,11 +36,23 @@ run_bounded() {
     gtimeout "$seconds" "$@"
   elif command -v perl >/dev/null 2>&1; then
     perl -e '
+      use POSIX qw(WNOHANG);
       my $seconds = shift;
       my $pid = fork;
       defined $pid or die "fork: $!\n";
       if (!$pid) { setpgrp(0, 0); exec { $ARGV[0] } @ARGV; exit 127 }
-      $SIG{ALRM} = sub { kill "TERM", -$pid; kill "CONT", -$pid; exit 124 };
+      $SIG{ALRM} = sub {
+        kill "TERM", -$pid;
+        kill "CONT", -$pid;
+        for (1 .. 20) {
+          my $waited = waitpid($pid, WNOHANG);
+          last if $waited == $pid || $waited == -1;
+          select undef, undef, undef, 0.05;
+        }
+        kill "KILL", -$pid;
+        waitpid($pid, 0);
+        exit 124;
+      };
       alarm $seconds;
       waitpid $pid, 0;
       exit($? & 127 ? 128 + ($? & 127) : $? >> 8);

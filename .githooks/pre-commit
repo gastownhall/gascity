@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
+repo_root="$(cd "$(git rev-parse --show-toplevel)" && pwd -P)"
+
+# The ownership check sets this probe to prove that a different hooksPath
+# forwards to this checkout before any beads or project hooks run.
+if [[ -n "${GC_HOOKS_PROBE:-}" ]]; then
+  hooks_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+  printf 'GC_HOOKS_PROBE=%s .githooks=%s\n' "$GC_HOOKS_PROBE" "$hooks_dir"
+  exit 0
+fi
 
 # Beads runs first so a bead-validation rejection short-circuits before the
 # expensive codegen below. .githooks owns core.hooksPath, so this call is the
