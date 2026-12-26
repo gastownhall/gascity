@@ -9562,6 +9562,106 @@ func TestStoreHasOpenDescendantsUsesMembershipFastPath(t *testing.T) {
 	}
 }
 
+type recordingMembershipStore struct {
+	beads.Store
+	queries []beads.ListQuery
+	rows    []int
+}
+
+func (s *recordingMembershipStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	s.queries = append(s.queries, query)
+	rows, err := s.Store.List(query)
+	s.rows = append(s.rows, len(rows))
+	return rows, err
+}
+
+func TestStoreOpenDescendantsQueriesOnlyOpenMembers(t *testing.T) {
+	store := &recordingMembershipStore{Store: beads.NewMemStore()}
+	root, err := store.Create(beads.Bead{Title: "root", Type: "molecule"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		child, err := store.Create(beads.Bead{Title: "history", Metadata: map[string]string{"gc.root_bead_id": root.ID}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(child.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	has, err := storeHasOpenDescendants(store, root.ID, nil)
+	if err != nil || has {
+		t.Fatalf("all-closed membership: has=%t err=%v", has, err)
+	}
+	if len(store.queries) == 0 || store.queries[0].IncludeClosed || store.queries[0].Limit != 1 {
+		t.Fatalf("gate membership query = %+v, want open-only limit 1", store.queries)
+	}
+	if store.rows[0] != 0 {
+		t.Fatalf("gate hydrated %d closed-history rows, want none", store.rows[0])
+	}
+	store.queries = nil
+	_, err = storeOpenDescendantIDs(store, root.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(store.queries) == 0 || store.queries[0].IncludeClosed || store.queries[0].Limit != 0 {
+		t.Fatalf("all-ID membership query = %+v, want open-only without limit", store.queries)
+	}
+}
+
+func TestStoreOpenDescendantsScansPastSkippedOpenMember(t *testing.T) {
+	store := &recordingMembershipStore{Store: beads.NewMemStore()}
+	root, err := store.Create(beads.Bead{Title: "root", Type: "molecule"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Create(beads.Bead{Title: "transient", Type: "message", Metadata: map[string]string{"gc.root_bead_id": root.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Create(beads.Bead{Title: "substantive", Metadata: map[string]string{"gc.root_bead_id": root.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	has, err := storeHasOpenDescendants(store, root.ID, isTransientNotificationBead)
+	if err != nil || !has {
+		t.Fatalf("substantive member after transient: has=%t err=%v", has, err)
+	}
+	if len(store.queries) == 0 || store.queries[0].IncludeClosed || store.queries[0].Limit != 0 {
+		t.Fatalf("skipping membership query = %+v, want open-only without limit", store.queries)
+	}
+}
+
+func TestWorkflowDeleteRefusalNamesAllOpenMembershipIDs(t *testing.T) {
+	store := &recordingMembershipStore{Store: beads.NewMemStore()}
+	root, err := store.Create(beads.Bead{Title: "root", Type: "molecule"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, title := range []string{"first", "second"} {
+		member, err := store.Create(beads.Bead{Title: title, Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: root.ID}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, member.ID)
+	}
+	if _, err := store.Create(beads.Bead{Title: "transient", Type: "message", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: root.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	err = assertWorkflowDeleteLeavesNothingStranded(store, root.ID, nil)
+	if !errors.Is(err, errWorkflowDeleteLiveDescendants) {
+		t.Fatalf("delete refusal = %v, want live-descendant error", err)
+	}
+	for _, id := range ids {
+		if !strings.Contains(err.Error(), id) {
+			t.Fatalf("delete refusal %q omits open member %s", err, id)
+		}
+	}
+	if len(store.queries) == 0 || store.queries[0].Limit != 0 || store.queries[0].IncludeClosed {
+		t.Fatalf("delete membership query = %+v, want all open members", store.queries)
+	}
+}
+
 // TestStoreHasOpenDescendantsMembershipOrphanAllClosed guards against false
 // positives: when every member carries gc.root_bead_id but all are closed, the
 // root is an orphan (ga-jra/ga-lo8c) and must NOT count as in-flight work, so a

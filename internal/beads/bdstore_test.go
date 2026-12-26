@@ -82,6 +82,52 @@ func TestBdStoreDirHandlesNilReceiver(t *testing.T) {
 	}
 }
 
+func TestBdStoreRootMembershipLimitPushesToBothBackends(t *testing.T) {
+	var callsMu sync.Mutex
+	var calls []string
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		callsMu.Lock()
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		callsMu.Unlock()
+		return []byte(`[]`), nil
+	}
+	s := beads.NewBdStore("/city", runner)
+	_, err := s.List(beads.ListQuery{Metadata: map[string]string{"gc.root_bead_id": "ga-root"}, Limit: 1, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := firstCommandWithPrefix(calls, "bd list ")
+	query := firstCommandWithPrefix(calls, "bd query ")
+	if !strings.Contains(list, "--limit 1") || !strings.Contains(list, "--metadata-field gc.root_bead_id=ga-root") || strings.Contains(list, " --all") {
+		t.Fatalf("persistent membership command = %q", list)
+	}
+	if !strings.Contains(query, "--limit 1") || !strings.Contains(query, `metadata.gc.root_bead_id="ga-root"`) || strings.Contains(query, " --all") {
+		t.Fatalf("ephemeral membership command = %q", query)
+	}
+}
+
+func TestBdStoreRootMembershipLimitKeepsUnportableValueClientSide(t *testing.T) {
+	var callsMu sync.Mutex
+	var calls []string
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		callsMu.Lock()
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		callsMu.Unlock()
+		return []byte(`[]`), nil
+	}
+	s := beads.NewBdStore("/city", runner)
+	_, err := s.List(beads.ListQuery{Metadata: map[string]string{"gc.root_bead_id": "{unportable}"}, Limit: 1, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"bd list ", "bd query "} {
+		cmd := firstCommandWithPrefix(calls, prefix)
+		if !strings.Contains(cmd, "--limit 0") {
+			t.Fatalf("%s command = %q, want client-side limit", prefix, cmd)
+		}
+	}
+}
+
 // --- Create ---
 
 func TestBdStoreCreate(t *testing.T) {
