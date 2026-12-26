@@ -147,10 +147,13 @@ func cmdSessionReset(args []string, key string, stdout, stderr io.Writer, asJSON
 	defer op.end()
 
 	if identity != "" {
+		// The clear is bookkeeping, not the reset: nothing is committed yet,
+		// and for an in-place restart the controller clears the breaker again,
+		// on its own store, before it restarts the session. A failed clear
+		// warns and the reset goes on, as gc session kill does; the op's
+		// outcome is the reset's.
 		if err := resetSessionCircuitBreakerOnController(cityPath, sessionID, identity); err != nil {
-			op.finishErr(err)
-			fmt.Fprintf(stderr, "gc session reset: clearing session circuit breaker for %q: %v\n", identity, err) //nolint:errcheck // best-effort stderr
-			return 1
+			fmt.Fprintf(stderr, "gc session reset: warning: clearing session circuit breaker for %q: %v\n", identity, err) //nolint:errcheck // best-effort stderr
 		}
 	}
 
