@@ -579,17 +579,80 @@ func ensureCrossStoreGate(store beads.GraphStore, control beads.Bead, blockerID 
 // owner -> gate itself. The gate retires when owner closes (judgeCrossStoreGate
 // reads the owner as its drain control).
 func NewCrossStoreGate(store beads.GraphStore, owner beads.Bead, blockerID string) beads.Bead {
+	gate := newCrossStoreGateShape(blockerID)
+	gate.ID = crossStoreGateID(store, owner, blockerID)
+	gate.Metadata[beadmeta.RootBeadIDMetadataKey] = crossStoreGateRoot(owner)
+	gate.Metadata[beadmeta.CrossStoreGateOwnerMetadataKey] = owner.ID
+	return gate
+}
+
+// newCrossStoreGateShape is the gate one store mints to mirror a blocker held
+// in another: its type, label, title and blocker metadata. The two mint
+// entry points (NewCrossStoreGate, NewPendingCrossStoreGate) fill in owner
+// and id on top of it, so the shape every reader keys on stays defined here.
+func newCrossStoreGateShape(blockerID string) beads.Bead {
 	return beads.Bead{
-		ID:     crossStoreGateID(store, owner, blockerID),
 		Title:  fmt.Sprintf("Waits for %s, held in another store", blockerID),
 		Type:   crossStoreGateType,
 		Labels: []string{CrossStoreGateLabel},
 		Metadata: map[string]string{
-			beadmeta.RootBeadIDMetadataKey:          crossStoreGateRoot(owner),
-			beadmeta.CrossStoreGateOwnerMetadataKey: owner.ID,
-			beadmeta.CrossStoreBlockerMetadataKey:   blockerID,
+			beadmeta.CrossStoreBlockerMetadataKey: blockerID,
 		},
 	}
+}
+
+// NewPendingCrossStoreGate returns the gate bead, not yet created, that
+// holds a launch's beads back until blockerID — a bead held in another store
+// — is satisfied, before the store that will own it exists. A launcher whose
+// owning bead does not exist yet when it mints the gate (a sling that mints
+// before instantiating the workflow the gate will hold) creates this bead and
+// the store mints the id; once the owner exists, AdoptCrossStoreGate stamps
+// it. Until adoption the gate is ownerless, and the release pass judges it by
+// its blocker alone: it is released only when its blocker really releases,
+// never retired the way a gone control's gates are, so a launch that fails
+// retires it itself (RetireCrossStoreGate).
+func NewPendingCrossStoreGate(blockerID string) beads.Bead {
+	return newCrossStoreGateShape(blockerID)
+}
+
+// AdoptCrossStoreGate stamps owner onto an open cross-store gate minted
+// pending: the owner key (whose subtree the gate closes with, and whose
+// liveness the release pass judges it by), the root it records, and the
+// owner's gc.root_store_ref when it carries one — the same fields
+// NewCrossStoreGate stamps at mint, in one SetMetadataBatch write.
+func AdoptCrossStoreGate(store beads.GraphStore, gateID string, owner beads.Bead) error {
+	gateID = strings.TrimSpace(gateID)
+	if gateID == "" || store == (beads.GraphStore{}) {
+		return nil
+	}
+	meta := map[string]string{
+		beadmeta.CrossStoreGateOwnerMetadataKey: owner.ID,
+		beadmeta.RootBeadIDMetadataKey:          crossStoreGateRoot(owner),
+	}
+	if ref := strings.TrimSpace(owner.Metadata[beadmeta.RootStoreRefMetadataKey]); ref != "" {
+		meta[beadmeta.RootStoreRefMetadataKey] = ref
+	}
+	if err := store.SetMetadataBatch(gateID, meta); err != nil {
+		return fmt.Errorf("stamping the owner on cross-store gate %s: %w", gateID, err)
+	}
+	return nil
+}
+
+// RetireCrossStoreGate closes an open cross-store gate as the controller, in
+// state retired. A launcher that minted a gate and then never handed it to a
+// live owner (the launch failed, failed to adopt it, or reused an existing
+// root) retires it so it cannot hold work back forever: a retired gate is out
+// of every release pass listing, and a gate with no owner has no drain to
+// hand it back.
+func RetireCrossStoreGate(store beads.GraphStore, gateID, reason string) error {
+	gateID = strings.TrimSpace(gateID)
+	if gateID == "" || store == (beads.GraphStore{}) {
+		return nil
+	}
+	if _, err := closeCrossStoreGate(store, gateID, CrossStoreGateStateRetired, reason); err != nil {
+		return fmt.Errorf("retiring cross-store gate %s: %w", gateID, err)
+	}
+	return nil
 }
 
 // OpenCrossStoreGatesNaming returns the open cross-store gates in store that

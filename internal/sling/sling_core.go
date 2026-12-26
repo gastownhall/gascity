@@ -765,7 +765,16 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 	if isGraph {
 		formulaVars = graphInv.Vars
 		result.Deprecations = append(result.Deprecations, graphInv.Deprecations...)
-		if err := validateSlingFormulaRuntimeVars(context.Background(), formulaName, searchPaths, molecule.Options{
+		// Compiled once: the input-blocker plan keys its ExternalDeps by the
+		// recipe's step ids, and groupExternalDeps silently drops a dep whose
+		// StepID the recipe does not have, so the plan must be computed over
+		// the same recipe that is instantiated below.
+		recipe, err := formula.CompileWithoutRuntimeVarValidation(context.Background(), formulaName, searchPaths, formulaVars)
+		if err != nil {
+			graphv2.CloseSyntheticInputConvoy(deps.Store, graphInv.InputConvoy, beadID)
+			return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
+		}
+		if err := molecule.ValidateRecipeRuntimeVars(recipe, molecule.Options{
 			Title: opts.Title,
 			Vars:  formulaVars,
 		}); err != nil {
@@ -814,18 +823,31 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 			if err != nil {
 				return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
 			}
-			mResult, err := InstantiateSlingFormula(context.Background(), formulaName, searchPaths, molecule.Options{
+			blockers, err := planInputBlockers(deps, recipe, beadID)
+			if err != nil {
+				return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
+			}
+			mResult, err := InstantiateCompiledSlingFormula(context.Background(), recipe, formulaName, molecule.Options{
 				Title:            opts.Title,
 				Vars:             formulaVars,
 				RootMetadata:     opts.rootMetadata(),
 				PriorityOverride: BeadPriorityOverride(deps.Store, graphInv.InputConvoy),
+				ExternalDeps:     blockers.ExternalDeps,
 			}, "", opts.ScopeKind, opts.ScopeRef, a, deps, opts.Force)
 			if err != nil {
-				return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
+				return result, errors.Join(fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err), discardPendingGates(deps, &blockers))
+			}
+			gateWarnings, err := settleMintedInputGates(deps, &blockers, mResult, replacedSnapshot)
+			if err != nil {
+				return result, err
 			}
 			wfResult, wfErr := doStartGraphWorkflow(mResult.RootID, "", beadID, SlingMergeStrategy(opts.Merge, beadID, deps, a), a, method, deps)
 			wfResult.FormulaName = formulaName
+			wfResult.BeadWarnings = append(wfResult.BeadWarnings, gateWarnings...)
 			if wfErr != nil {
+				if mResult.Created > 0 && len(blockers.PendingGates) > 0 {
+					return wfResult, abandonGatedGraphV2Launch(deps, mResult.RootID, replacedSnapshot, &blockers, wfErr)
+				}
 				// Same store the snapshot was taken from and the replacement
 				// root was created in: a rollback that closed the replacement
 				// through a store that does not hold it would leave the failed
