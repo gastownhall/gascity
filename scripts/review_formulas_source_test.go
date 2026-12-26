@@ -158,6 +158,10 @@ func TestReviewFormulasManualSourceMembership(t *testing.T) {
 		{"unknown omitted repo", "", strings.Repeat("f", 40), false},
 		{"unknown explicit repo", "gastownhall/gascity", strings.Repeat("f", 40), false},
 		{"invalid commit", "", "not-a-commit", false},
+		// The check and the shard's checkout must name one commit, so only a
+		// full commit id counts: a name of an own ref can move between them.
+		{"own branch name instead of commit id", "", "main", false},
+		{"abbreviated own commit id", "", f.branch[:12], false},
 		{"explicit fork", "contributor/gascity", f.other, false},
 		{"fork spelling with own commit", "contributor/gascity", f.branch, false},
 		{"omitted sha uses own github sha", "", "", true},
