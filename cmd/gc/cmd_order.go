@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -1414,24 +1413,18 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 				return last, err
 			}
 			cursorFn := orders.CursorAcross(frontDoors)
-			eventCursorStale := false
 			if a.Trigger == "event" {
-				cursor, stale, err := bdCursorAcrossStores(a.ScopedName(), ep, rawOrderStores(typedStores)...)
+				runCursor, err := bdCursorAcrossStores(a.ScopedName(), ep, rawOrderStores(typedStores)...)
 				if err != nil {
 					fmt.Fprintf(stderr, "gc order check: reading event cursor for %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
 					return 1
 				}
-				if stale {
-					eventCursorStale = true
-				} else {
-					start, err := orders.CheckEventStart(ep, cursor)
-					if err != nil {
-						fmt.Fprintf(stderr, "gc order check: %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
-						return 1
-					}
-					cursorFn = func(string) uint64 {
-						return start
-					}
+				if runCursor.Discarded > 0 {
+					fmt.Fprintf(stderr, "gc order check: %s\n", runCursor.discardedWarning(a.ScopedName())) //nolint:errcheck // best-effort stderr
+				}
+				start := runCursor.checkStart()
+				cursorFn = func(string) uint64 {
+					return start
 				}
 			}
 			triggerOpts, err := orderTriggerOptions(cityPath, cfg, a)
@@ -1439,12 +1432,7 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 				fmt.Fprintf(stderr, "gc order check: %v\n", err) //nolint:errcheck // best-effort stderr
 				return 1
 			}
-			var check orders.TriggerResult
-			if eventCursorStale {
-				check = orders.TriggerResult{Due: false, Reason: "event: every run-record seq is above the event log head (log reset?); holding"}
-			} else {
-				check = orders.CheckTriggerWithOptions(a, now, lastRunFn, ep, cursorFn, triggerOpts)
-			}
+			check := orders.CheckTriggerWithOptions(a, now, lastRunFn, ep, cursorFn, triggerOpts)
 			if lastRunErr != nil {
 				fmt.Fprintf(stderr, "gc order check: reading last run for %s: %v\n", a.ScopedName(), lastRunErr) //nolint:errcheck // best-effort stderr
 				return 1
@@ -1520,24 +1508,18 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 			return last, err
 		}
 		cursorFn := orders.CursorAcross(frontDoors)
-		eventCursorStale := false
 		if a.Trigger == "event" {
-			cursor, stale, err := bdCursorAcrossStores(a.ScopedName(), ep, rawOrderStores(typedStores)...)
+			runCursor, err := bdCursorAcrossStores(a.ScopedName(), ep, rawOrderStores(typedStores)...)
 			if err != nil {
 				fmt.Fprintf(stderr, "gc order check: reading event cursor for %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
 				return 1
 			}
-			if stale {
-				eventCursorStale = true
-			} else {
-				start, err := orders.CheckEventStart(ep, cursor)
-				if err != nil {
-					fmt.Fprintf(stderr, "gc order check: %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
-					return 1
-				}
-				cursorFn = func(string) uint64 {
-					return start
-				}
+			if runCursor.Discarded > 0 {
+				fmt.Fprintf(stderr, "gc order check: %s\n", runCursor.discardedWarning(a.ScopedName())) //nolint:errcheck // best-effort stderr
+			}
+			start := runCursor.checkStart()
+			cursorFn = func(string) uint64 {
+				return start
 			}
 		}
 		triggerOpts, err := orderTriggerOptions(cityPath, cfg, a)
@@ -1545,12 +1527,7 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 			fmt.Fprintf(stderr, "gc order check: %v\n", err) //nolint:errcheck // best-effort stderr
 			return 1
 		}
-		var result orders.TriggerResult
-		if eventCursorStale {
-			result = orders.TriggerResult{Due: false, Reason: "event: every run-record seq is above the event log head (log reset?); holding"}
-		} else {
-			result = orders.CheckTriggerWithOptions(a, now, lastRunFn, ep, cursorFn, triggerOpts)
-		}
+		result := orders.CheckTriggerWithOptions(a, now, lastRunFn, ep, cursorFn, triggerOpts)
 		if lastRunErr != nil {
 			fmt.Fprintf(stderr, "gc order check: reading last run for %s: %v\n", a.ScopedName(), lastRunErr) //nolint:errcheck // best-effort stderr
 			return 1
@@ -2248,21 +2225,24 @@ func findOrder(aa []orders.Order, name, rig string) (orders.Order, bool) {
 }
 
 // bdCursorRecentRunsLimit caps the cursor read to the newest tracking beads.
-// The seq:<n> cursor is forward-only — every new run records a seq >= all prior
-// runs — so the true max(seq) is the newest run, which the canonical
-// (created_at DESC, id DESC) order that ApplyListQuery applies places at the
-// front; a client-side prefix cut therefore always retains it. This is a
-// client-side result cap, NOT a backing pushdown: bdCursor must stay off the
-// backing's bounded created-desc read (AllowBackingCreatedLimit), whose id-ASC
-// tie-break would drop the newest largest-id row — exactly the max-seq run —
-// when a same-second burst exceeds the cap.
+// Within one event log's lifetime the seq:<n> cursor is forward-only — every
+// new run records a seq >= all prior runs — so the true max(seq) is the newest
+// run, which the canonical (created_at DESC, id DESC) order that ApplyListQuery
+// applies places at the front; a client-side prefix cut therefore always
+// retains it. A log that restarts below the seq of earlier runs breaks that
+// order; bdCursorAcrossStores bounds every seq by the log's head for it. This
+// is a client-side result cap, NOT a backing pushdown: the read must stay off
+// the backing's bounded created-desc read (AllowBackingCreatedLimit), whose
+// id-ASC tie-break would drop the newest largest-id row — exactly the max-seq
+// run — when a same-second burst exceeds the cap.
 const bdCursorRecentRunsLimit = 256
 
-// bdCursor returns the order's run-record seq cursor in one store. With a
-// nil head it is the plain max seq (main's behavior). With a head, a seq above
-// the event log's head is stale (#8567): it is ignored, and sawStale reports
-// it. sawValid reports a seq at or below head.
-func bdCursor(store beads.Store, orderName string, head *uint64) (uint64, bool, bool, error) {
+// bdCursor returns the labels of an order's newest run records in store,
+// the label sets its event cursor is reduced from.
+func bdCursor(store beads.Store, orderName string) ([][]string, error) {
+	// One leg of bdCursorAcrossStores: run records live in the orders binding
+	// and, for v1 poured order-run roots (work class), on the work legs, so a
+	// leg that holds none of them is expected to miss.
 	var beadList []beads.Bead
 	err := beads.FederatedRead(func() (err error) {
 		beadList, err = store.List(beads.ListQuery{
@@ -2275,18 +2255,18 @@ func bdCursor(store beads.Store, orderName string, head *uint64) (uint64, bool, 
 			Sort:          beads.SortCreatedDesc,
 			TierMode:      beads.TierBoth,
 			// Deliberately NOT an AllowBackingCreatedLimit caller. This read reduces to
-			// MaxSeqFromLabels — a max over seq, a DIFFERENT column than the created_at
-			// sort key — so the backing's id-ASC created-desc limit could drop the newest
-			// largest-id row carrying the max seq when a same-second burst exceeds the
-			// cap, regressing the event cursor into replaying consumed events. Fetch the
-			// full candidate set and let ApplyListQuery cut the canonical
-			// (created_at DESC, id DESC) prefix, which keeps the max-seq run at the front.
+			// a max over seq, a DIFFERENT column than the created_at sort key, so the
+			// backing's id-ASC created-desc limit could drop the newest largest-id row
+			// carrying the max seq when a same-second burst exceeds the cap, regressing
+			// the event cursor into replaying consumed events. Fetch the full candidate
+			// set and let ApplyListQuery cut the canonical (created_at DESC, id DESC)
+			// prefix, which keeps the max-seq run at the front.
 		})
 		return err
 	})
 	if err != nil {
 		if len(beadList) == 0 {
-			return 0, false, false, fmt.Errorf("listing event cursor beads for order %q: %w", orderName, err)
+			return nil, fmt.Errorf("listing event cursor beads for order %q: %w", orderName, err)
 		}
 		orderLogf("gc order: event cursor lookup partially failed for %s: %v", orderName, err)
 	}
@@ -2299,69 +2279,73 @@ func bdCursor(store beads.Store, orderName string, head *uint64) (uint64, bool, 
 			labelSets = append(labelSets, b.Labels)
 		}
 	}
-	if head == nil {
-		return orders.MaxSeqFromLabels(labelSets), true, false, nil
-	}
-	var cursor uint64
-	var sawStale, sawValid bool
-	for _, labels := range labelSets {
-		for _, l := range labels {
-			if !strings.HasPrefix(l, "seq:") {
-				continue
-			}
-			n, perr := strconv.ParseUint(l[4:], 10, 64)
-			if perr != nil {
-				continue
-			}
-			if n > *head {
-				sawStale = true
-				continue
-			}
-			sawValid = true
-			if n > cursor {
-				cursor = n
-			}
-		}
-	}
-	return cursor, sawValid, sawStale, nil
+	return labelSets, nil
 }
 
-// bdCursorAcrossStores is the max run-record seq across stores. With ep set,
-// each seq above the event log's head is stale (#8567, PR #8605 review) and
-// ignored, so the cursor is the largest seq at or below head. When every seq
-// label is above head, no cursor can be trusted: stale is true and the caller
-// holds the check. The cursor is not clamped to head in that case, because a
-// head-clamp is redone from the same stale labels on every tick and skips
-// events recorded between ticks. With ep nil, the result is the plain max.
-func bdCursorAcrossStores(orderName string, ep events.Provider, stores ...beads.Store) (cursor uint64, stale bool, err error) {
-	var head *uint64
-	if ep != nil {
-		h, herr := ep.LatestSeq()
-		if herr != nil {
-			return 0, false, fmt.Errorf("reading event head for order %q: %w", orderName, herr)
-		}
-		head = &h
+// eventOrderCursor is an event order's run cursor bounded by the event log's
+// head.
+type eventOrderCursor struct {
+	// Cursor is the highest seq:<n> of the order's run records at or below
+	// Head: the events through it are consumed.
+	Cursor uint64
+	// Head is the event log's head, read after the run records. It is 0 when
+	// there is no event log.
+	Head uint64
+	// Discarded is the highest run seq above Head, 0 when none is. Such a seq
+	// was stamped against an event log that has since restarted below it.
+	Discarded uint64
+}
+
+// hasRun reports whether the order has run, including a run whose cursor an
+// event log restart discarded.
+func (c eventOrderCursor) hasRun() bool {
+	return c.Cursor > 0 || c.Discarded > 0
+}
+
+// checkStart returns the seq a standalone event check (gc order check) reads
+// past: the run cursor once the order has run, or the head for an order that
+// has never run, as orders.CheckEventStart decides. An order whose every run
+// cursor was discarded ran against an event log that has since restarted, so
+// it reads the restarted log from its start.
+func (c eventOrderCursor) checkStart() uint64 {
+	if c.hasRun() {
+		return c.Cursor
 	}
-	var sawStale, sawValid bool
+	return c.Head
+}
+
+// discardedWarning reports that orderName's run cursor Discarded was ignored
+// for being above the event log head.
+func (c eventOrderCursor) discardedWarning(orderName string) string {
+	return fmt.Sprintf("event order %s: ignoring run cursor seq:%d above the event log head %d; the event log restarted below it", orderName, c.Discarded, c.Head)
+}
+
+// bdCursorAcrossStores reads the run cursor of the event order orderName from
+// its run records across stores, bounded by the head of ep. The run records
+// are read before the head, so a run stamped while they are read is never
+// above the head it is bounded by. Nil stores are skipped. A nil ep has no
+// head to bound by: the cursor is the highest run seq.
+func bdCursorAcrossStores(orderName string, ep events.Provider, stores ...beads.Store) (eventOrderCursor, error) {
+	var labelSets [][]string
 	for i, store := range stores {
 		if store == nil {
 			continue
 		}
-		seq, valid, staleHere, err := bdCursor(store, orderName, head)
+		sets, err := bdCursor(store, orderName)
 		if err != nil {
-			return 0, false, fmt.Errorf("store %d: %w", i, err)
+			return eventOrderCursor{}, fmt.Errorf("store %d: %w", i, err)
 		}
-		sawValid = sawValid || valid
-		sawStale = sawStale || staleHere
-		if seq > cursor {
-			cursor = seq
-		}
+		labelSets = append(labelSets, sets...)
 	}
-	if head != nil && !sawValid && sawStale {
-		orderLogf("gc order: event cursor for %s: every run record seq is above the event log head (seq:%d); holding the check until a run records a seq at or below head (#8567)", orderName, *head)
-		return 0, true, nil
+	if ep == nil {
+		return eventOrderCursor{Cursor: orders.MaxSeqFromLabels(labelSets)}, nil
 	}
-	return cursor, false, nil
+	head, err := ep.LatestSeq()
+	if err != nil {
+		return eventOrderCursor{}, fmt.Errorf("reading event head: %w", err)
+	}
+	cursor, discarded := orders.MaxSeqAtOrBelow(labelSets, head)
+	return eventOrderCursor{Cursor: cursor, Head: head, Discarded: discarded}, nil
 }
 
 // --- gc order sweep-nudge-mail ---
