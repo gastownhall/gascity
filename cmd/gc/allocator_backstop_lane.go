@@ -187,11 +187,11 @@ type legRecording struct {
 // the leg is one of its legs (own >= 0), and marks the recording gated. It
 // runs in the lane, off the pass: judging a row reads the other stores that
 // may hold its blockers (demand_cross_store_gate.go).
-func (r *legRecording) gateReady(gate *readywork.LegGate, own int) {
+func (r *legRecording) gateReady(gate *readywork.LegGate, own int, deadline time.Duration) {
 	if gate == nil || own < 0 {
 		return
 	}
-	r.ReadyAll, r.ReadyGateErr = gateReadyRows(gate, own, r.ReadyAll, r.ReadyAllErr, crossStoreGateDeadline)
+	r.ReadyAll, r.ReadyGateErr = gateReadyRows(gate, own, r.ReadyAll, r.ReadyAllErr, deadline)
 	r.ReadyGated = true
 }
 
@@ -372,6 +372,7 @@ type externalReadsLane struct {
 	now      func() time.Time
 
 	sourceDeadline   time.Duration
+	gateDeadline     time.Duration
 	scaleCheckBudget time.Duration
 	runner           ScaleCheckRunner
 	queryEnv         probeEnvFunc
@@ -434,8 +435,9 @@ func newExternalReadsLane(interval time.Duration, env func() (externalReadsEnv, 
 	}
 	l := &externalReadsLane{
 		interval: interval, env: env, onChange: onChange, safeTick: safeTick, events: rec, stderr: stderr, now: time.Now,
-		sourceDeadline: externalReadsSourceDeadline, scaleCheckBudget: parseBDProbeTimeout(stderr),
-		runner: shellScaleCheck, queryEnv: controllerQueryRuntimeEnv, wakeCh: make(chan struct{}, 1),
+		sourceDeadline: externalReadsSourceDeadline, gateDeadline: crossStoreGateDeadline,
+		scaleCheckBudget: parseBDProbeTimeout(stderr),
+		runner:           shellScaleCheck, queryEnv: controllerQueryRuntimeEnv, wakeCh: make(chan struct{}, 1),
 		results: make(map[sourceKey]sourceResult), inFlight: make(map[sourceKey]*sourceRead),
 	}
 	l.steps = []*laneStep{{name: "demand-repairs", every: externalReadsRepairInterval, legs: sourceDemand, run: l.demandRepairs}}
@@ -754,7 +756,7 @@ func (l *externalReadsLane) sources(env externalReadsEnv) []externalSource {
 			var r legRecording
 			r.RawOpen, r.RawOpenErr = guardedRead(func() ([]beads.Bead, error) { return reads.RawOpen(leg.store) })
 			r.ReadyAll, r.ReadyAllErr = guardedRead(func() ([]beads.Bead, error) { return reads.ReadyAll(leg.store) })
-			r.gateReady(gate, own)
+			r.gateReady(gate, own, l.gateDeadline)
 			return sourcePayload{Leg: r}, nil
 		})
 	}
@@ -767,7 +769,7 @@ func (l *externalReadsLane) sources(env externalReadsEnv) []externalSource {
 		add(key, func() (sourcePayload, error) {
 			var r legRecording
 			r.ReadyAll, r.ReadyAllErr = guardedRead(func() ([]beads.Bead, error) { return reads.ReadyAll(leg.Store) })
-			r.gateReady(gate, own)
+			r.gateReady(gate, own, l.gateDeadline)
 			return sourcePayload{Leg: r}, nil
 		})
 	}

@@ -139,20 +139,20 @@ func TestSplitCityV2DemandIsGatedOffThePass(t *testing.T) {
 }
 
 // TestSplitCityV2DemandIsGatedOffThePassUnderSlowReads is the same test on a
-// host too loaded to answer a read inside the lane's source deadline (ga-a6xq8yq5:
-// the flake under the full pre-push suite). The test pins the lane's clock, while
-// the lane's deadline is real time, so a slow leg must still be waited for and
-// recorded, never dropped or stamped a timeout.
+// host too loaded to finish source and gate work within the lane's deadlines
+// (ga-a6xq8yq5: the flake under the full pre-push suite). The test pins the
+// lane's clock, while the lane's deadlines are real time, so a slow leg must
+// still be waited for and recorded, never dropped or left ungated.
 func TestSplitCityV2DemandIsGatedOffThePassUnderSlowReads(t *testing.T) {
 	splitCityV2DemandIsGatedOffThePass(t, 50*time.Millisecond)
 }
 
 // splitCityV2DemandIsGatedOffThePass runs the v2 gate scenario with every read
 // of the work ledger's backing held for readStall (0: no stall). A non-zero
-// stall first sets the lane's source deadline to a tenth of it, the deadline a
-// loaded host's reads outlive, and awaitEveryRead then lifts it: drop or empty
-// that helper and the slow variant fails, because the pinned clock never
-// records the cut-off read as a timeout and the leg goes missing.
+// stall first sets the lane's source and gate deadlines to a tenth of it, the
+// deadline a loaded host's reads outlive, and awaitEveryRead then lifts them:
+// without that helper, the slow variant fails because a source read is dropped
+// or a leg's rows stay ungated.
 func splitCityV2DemandIsGatedOffThePass(t *testing.T, readStall time.Duration) {
 	t.Helper()
 	cityPath := t.TempDir()
@@ -212,8 +212,9 @@ func splitCityV2DemandIsGatedOffThePass(t *testing.T, readStall time.Duration) {
 	lane, _ := newTestBackstopLane(externalReadsEnv{CityName: "gc", CityPath: cityPath, Cfg: cfg, CityStore: binding})
 	lane.steps = nil
 	if readStall > 0 {
-		// The regression condition; awaitEveryRead below must override it.
+		// The regression conditions; awaitEveryRead below must override both.
 		lane.sourceDeadline = readStall / 10
+		lane.gateDeadline = readStall / 10
 		ledgerBacking.stall.Store(int64(readStall))
 	}
 	awaitEveryRead(lane)
