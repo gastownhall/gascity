@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -98,9 +99,9 @@ func (in claudeInput) equal(other claudeInput) bool {
 // below it, and the rule that closes it. Rows of the transcript start with the
 // same glyph but are not framed by rules, and neither is the "❯ 1. Yes" cursor
 // of a permission menu. Text drawn dim (the "Try ..." placeholder, prompt
-// suggestions) and the runtime's red error text must already have been
-// removed (see stripDimText). It reports false when no framed input box is on
-// screen.
+// suggestions), a hint drawn in grey and the runtime's red error text must
+// already have been removed (see stripInputLines). It reports false when no
+// framed input box is on screen.
 func readClaudeInput(lines []string) (claudeInput, bool) {
 	for i := len(lines) - 1; i >= 1; i-- {
 		if !isDialogRule(lines[i-1]) || !matchesPromptPrefix(lines[i], DefaultReadyPromptPrefix) {
@@ -146,7 +147,6 @@ func readClaudeInput(lines []string) (claudeInput, bool) {
 // highlighted keyword, a slash command).
 func stripDimText(line string) string {
 	var b strings.Builder
-	var attrs sgrAttrs
 	// cursor holds a reverse-video run until the next visible character
 	// shows whether a dim placeholder follows it.
 	var cursor strings.Builder
@@ -156,20 +156,33 @@ func stripDimText(line string) string {
 		}
 		cursor.Reset()
 	}
+	walkStyled(line, func(char string, attrs sgrAttrs) {
+		switch {
+		case attrs.dim:
+			settle(true)
+		case attrs.fg == sgrBasicRed:
+			settle(false)
+		case attrs.reverse:
+			cursor.WriteString(char)
+		default:
+			settle(false)
+			b.WriteString(char)
+		}
+	})
+	settle(false)
+	return b.String()
+}
+
+// walkStyled calls visit for each character of a line captured with
+// capture-pane -e, with the attributes it is drawn in, and skips the escape
+// sequences.
+func walkStyled(line string, visit func(char string, attrs sgrAttrs)) {
+	var attrs sgrAttrs
 	for i := 0; i < len(line); {
 		if line[i] != 0x1b {
-			switch {
-			case attrs.dim:
-				settle(true)
-			case attrs.red:
-				settle(false)
-			case attrs.reverse:
-				cursor.WriteByte(line[i])
-			default:
-				settle(false)
-				b.WriteByte(line[i])
-			}
-			i++
+			_, size := utf8.DecodeRuneInString(line[i:])
+			visit(line[i:i+size], attrs)
+			i += size
 			continue
 		}
 		if i+1 >= len(line) {
@@ -198,15 +211,41 @@ func stripDimText(line string) string {
 			i += 2
 		}
 	}
-	settle(false)
-	return b.String()
 }
 
-// sgrAttrs are the SGR attributes stripDimText tracks.
+// sgrBasicRed is the foreground parameter of the terminal's basic red.
+const sgrBasicRed = "31"
+
+// sgrAttrs are the SGR attributes walkStyled tracks.
 type sgrAttrs struct {
-	dim     bool // SGR 2, cleared by 22
-	reverse bool // SGR 7, cleared by 27
-	red     bool // foreground SGR 31, cleared by 39 or any other foreground
+	dim     bool   // SGR 2, cleared by 22
+	reverse bool   // SGR 7, cleared by 27
+	fg      string // foreground parameters ("31", "38;5;240"), "" for the default
+}
+
+// grey reports whether the foreground is a neutral grey: the terminal's
+// bright black, or a 256-color or RGB grey that is not close to black or
+// white, which a theme may use for plain text.
+func (a sgrAttrs) grey() bool {
+	const darkest, lightest = 48, 208
+	if a.fg == "90" {
+		return true
+	}
+	if n, ok := strings.CutPrefix(a.fg, "38;5;"); ok {
+		// Colors 232-255 are a ramp of greys from level 8 in steps of 10.
+		color, err := strconv.Atoi(n)
+		level := 8 + 10*(color-232)
+		return err == nil && color <= 255 && level >= darkest && level <= lightest
+	}
+	if rgb, ok := strings.CutPrefix(a.fg, "38;2;"); ok {
+		c := strings.Split(rgb, ";")
+		if len(c) != 3 || c[0] != c[1] || c[1] != c[2] {
+			return false
+		}
+		level, err := strconv.Atoi(c[0])
+		return err == nil && level >= darkest && level <= lightest
+	}
+	return false
 }
 
 // apply returns a after the SGR parameters params; an empty list resets.
@@ -227,15 +266,13 @@ func (a sgrAttrs) apply(params string) sgrAttrs {
 			a.reverse = true
 		case "27":
 			a.reverse = false
-		case "31":
-			a.red = true
-		case "30", "32", "33", "34", "35", "36", "37", "39",
+		case "39":
+			a.fg = ""
+		case "30", sgrBasicRed, "32", "33", "34", "35", "36", "37",
 			"90", "91", "92", "93", "94", "95", "96", "97":
-			a.red = false
+			a.fg = parts[k]
 		case "38", "48", "58": // extended color: 5;n or 2;r;g;b
-			if parts[k] == "38" {
-				a.red = false
-			}
+			start := k
 			if k+1 < len(parts) {
 				switch parts[k+1] {
 				case "5":
@@ -243,6 +280,9 @@ func (a sgrAttrs) apply(params string) sgrAttrs {
 				case "2":
 					k += 4
 				}
+			}
+			if parts[start] == "38" {
+				a.fg = strings.Join(parts[start:min(k+1, len(parts))], ";")
 			}
 		}
 	}
@@ -261,10 +301,11 @@ func (t *Tmux) readInput(target string) (claudeInput, bool, error) {
 
 // captureInputLines captures the last promptObservationLines rows of target
 // for callers that read the input box. It differs from CapturePaneLines in
-// three ways: -e keeps the escape sequences, so dim and red text can be told
-// apart; -J joins a row tmux wrapped with the row it continues on, so a long
-// draft reads as one line rather than one per pane row; and stripDimText then
-// removes the escape sequences along with the dim and red text.
+// three ways: -e keeps the escape sequences, so dim, red and grey text can be
+// told apart; -J joins a row tmux wrapped with the row it continues on, so a
+// long draft reads as one line rather than one per pane row; and
+// stripInputLines then removes the escape sequences along with the dim and red
+// text and a grey hint in the input box.
 func (t *Tmux) captureInputLines(target string) ([]string, error) {
 	out, err := t.run("capture-pane", "-p", "-e", "-J", "-t", paneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 	if err != nil {
@@ -273,11 +314,61 @@ func (t *Tmux) captureInputLines(target string) ([]string, error) {
 	if out == "" {
 		return nil, nil
 	}
-	lines := strings.Split(out, "\n")
-	for i, line := range lines {
+	return stripInputLines(strings.Split(out, "\n")), nil
+}
+
+// stripInputLines applies stripDimText to every line of a capture-pane -e
+// capture, and empties Claude Code's input box when all it shows is a hint
+// drawn in grey (isGreyHintRow). Claude Code cuts a hint to one row, so an
+// input box of several rows holds a draft. Grey text anywhere else on the
+// screen stays.
+func stripInputLines(raw []string) []string {
+	lines := make([]string, len(raw))
+	for i, line := range raw {
 		lines[i] = stripDimText(line)
 	}
-	return lines, nil
+	for i := 1; i+1 < len(lines); i++ {
+		if isDialogRule(lines[i-1]) && isDialogRule(lines[i+1]) &&
+			matchesPromptPrefix(lines[i], DefaultReadyPromptPrefix) && isGreyHintRow(raw[i]) {
+			lines[i] = strings.TrimSpace(DefaultReadyPromptPrefix)
+		}
+	}
+	return lines
+}
+
+// isGreyHintRow reports whether a prompt row captured with escapes shows one of
+// Claude Code's hints rather than typed text: everything after the prompt
+// glyph is drawn in one and the same grey. Claude Code 2.1.353 draws its
+// placeholder, its prompt suggestions and "Press up to edit queued messages"
+// that way in its light themes, and dim (see stripDimText) in its dark ones.
+// The glyph is no guide: it is grey too while a turn runs, with a hint or a
+// draft behind it, and has the default color when idle. Typed text has the
+// default color, and a slash command or highlighted keyword a color that is
+// not grey, so a row with any other visible character is a draft. The one
+// exception is a reverse-video first character, the cursor on the hint.
+func isGreyHintRow(raw string) bool {
+	glyph := strings.TrimSpace(DefaultReadyPromptPrefix)
+	afterGlyph, draft := false, false
+	visible := 0
+	hint := ""
+	walkStyled(raw, func(char string, attrs sgrAttrs) {
+		switch {
+		case !afterGlyph:
+			afterGlyph = char == glyph
+			return
+		case strings.TrimSpace(char) == "": // NBSP included
+			return
+		}
+		visible++
+		switch {
+		case visible == 1 && attrs.reverse:
+		case !attrs.grey() || (hint != "" && attrs.fg != hint):
+			draft = true
+		default:
+			hint = attrs.fg
+		}
+	})
+	return hint != "" && !draft
 }
 
 // inputClearKeys is one clearing press: Ctrl-U then Ctrl-K, sent in one

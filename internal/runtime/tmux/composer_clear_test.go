@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -138,6 +139,8 @@ type fakeClaudePane struct {
 	// placeholder is drawn dim in an empty input box, as Claude draws
 	// "Try \"write a test for <filepath>\"" at startup.
 	placeholder string
+	// placeholderSGR is how the placeholder is drawn, dim when empty.
+	placeholderSGR string
 	// stray is drawn red at the start of an empty input box by something
 	// other than Claude Code: the runtime's own error output, written
 	// straight to the terminal (see claudeRuntimeErrorPromptRows). No key
@@ -282,7 +285,7 @@ func (f *fakeClaudePane) renderStyled(escapes bool) []string {
 				}
 			} else if f.draft == "" && f.placeholder != "" {
 				if escapes {
-					row = "\x1b[2m" + f.placeholder + "\x1b[0m"
+					row = "\x1b[" + cmp.Or(f.placeholderSGR, "2") + "m" + f.placeholder + "\x1b[0m"
 				} else {
 					row = f.placeholder
 				}

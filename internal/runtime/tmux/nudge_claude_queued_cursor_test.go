@@ -178,3 +178,105 @@ func TestReadClaudeInputCursorOnPlaceholder(t *testing.T) {
 		})
 	}
 }
+
+// Claude Code 2.1.353 draws its hints dim in its dark themes, but in a plain
+// grey in its light themes, where no dim attribute tells them from a draft.
+// The rows below are capture-pane -e -J output of that version: the start-up
+// placeholder and a prompt suggestion behind a default-color prompt glyph, and
+// the queued-message hint behind a glyph of the hint's own grey. No Ctrl-U
+// deletes any of them.
+func TestClaudeInputReadsHintsEmptyInEveryTheme(t *testing.T) {
+	for _, tc := range []struct{ name, row string }{
+		{"light, 256 colors, placeholder", "\x1b[39m❯\u00a0\x1b[38;5;240mTry \"edit <filepath> to…\""},
+		{"light, 256 colors, suggestion", "\x1b[39m❯\u00a0\x1b[38;5;240mrun the tests\x1b[39m            "},
+		{"light, 256 colors, suggestion cut to the pane", "\x1b[39m❯\u00a0\x1b[38;5;240mrun the whole test suite again and fi…"},
+		{"light, 256 colors, queued", "\x1b[38;5;240m❯\u00a0Press up to edit queued messages"},
+		{"light, 256 colors, queued, then reset", "\x1b[38;5;240m❯\u00a0Press up to edit queued messages\x1b[39m"},
+		{"light, RGB, suggestion", "\x1b[39m❯\u00a0\x1b[38;2;95;95;95mrun the tests\x1b[39m            "},
+		{"light, RGB, queued", "\x1b[38;2;95;95;95m❯\u00a0Press up to edit queued messages"},
+		{"light, ANSI, suggestion", "\x1b[39m❯\u00a0\x1b[90mrun the tests\x1b[39m            "},
+		{"light, ANSI, queued", "\x1b[90m❯\u00a0Press up to edit queued messages"},
+		{"dark, 256 colors, suggestion", "\x1b[39m❯\u00a0\x1b[2mrun the tests\x1b[0m            "},
+		{"dark, 256 colors, queued", "\x1b[38;5;248m❯\u00a0\x1b[2m\x1b[39mPress up to edit queued messages"},
+		{"dark, RGB, queued", "\x1b[38;2;168;168;168m❯\u00a0\x1b[2m\x1b[39mPress up to edit queued messages\x1b[0m "},
+		// Not captured: the grey form of claudeQueuedHintUnderCursor.
+		{"light, queued, cursor drawn on it", "\x1b[38;5;240m❯\u00a0\x1b[7mP\x1b[27mress up to edit queued messages"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, ok := readClaudeInput(stripInputLines([]string{claudeLightRule, tc.row, claudeLightRule}))
+			if !ok || !in.empty() {
+				t.Fatalf("input box reads %q (found %v), want an empty input box", in.rows, ok)
+			}
+		})
+	}
+}
+
+// claudeLightRule is the input box's rule as the light theme draws it: grey
+// itself, and not a hint.
+var claudeLightRule = "\x1b[38;5;245m" + strings.Repeat("─", 80)
+
+// Typed text is never read as a hint, or gc would paste into a draft. All but
+// the last four rows are captured from Claude Code 2.1.353's light themes.
+func TestClaudeInputKeepsDraftsNextToGrey(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rows []string
+		want string
+	}{
+		{"idle", []string{"\x1b[39m❯\u00a0say pong                 "}, "say pong"},
+		{"behind a grey glyph", []string{"\x1b[38;5;240m❯\u00a0\x1b[39mdraft while busy                  "}, "draft while busy"},
+		{"behind a grey glyph, ANSI", []string{"\x1b[90m❯\u00a0\x1b[39mdraft while busy                  "}, "draft while busy"},
+		{"slash command", []string{"\x1b[38;5;240m❯\u00a0\x1b[38;5;63m/help\x1b[39m              "}, "/help"},
+		{"slash command with a grey argument hint", []string{"\x1b[39m❯\u00a0\x1b[38;5;63m/model\x1b[39m  \x1b[38;5;240m[model]\x1b[39m      "}, "/model  [model]"},
+		{"highlighted keyword", []string{"\x1b[38;5;240m❯\u00a0\x1b[38;5;160mu\x1b[38;5;130ml\x1b[38;5;94mt\x1b[38;5;29mr\x1b[38;5;26ma\x1b[39m  "}, "ultra"},
+		{"pasted text", []string{"\x1b[39m❯\u00a0[Pasted text #1 +39 lines]"}, "[Pasted text #1 +39 lines]"},
+		{"two rows", []string{"\x1b[39m❯\u00a0first row   ", "  second row"}, "first row second row"},
+		{"grey, then typed text", []string{"\x1b[38;5;240m❯\u00a0quoted\x1b[39m typed"}, "quoted typed"},
+		{"grey row above a typed one", []string{"\x1b[38;5;240m❯\u00a0quoted", "\x1b[39m  typed"}, "quoted typed"},
+		{"one color that is not grey", []string{"\x1b[38;5;63m❯\u00a0/help"}, "/help"},
+		{"explicit black", []string{"\x1b[38;2;0;0;0m❯\u00a0typed"}, "typed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, ok := readClaudeInput(stripInputLines(slices.Concat([]string{claudeLightRule}, tc.rows, []string{claudeLightRule})))
+			if !ok || in.text() != tc.want {
+				t.Fatalf("input box reads %q (found %v), want %q", in.text(), ok, tc.want)
+			}
+		})
+	}
+}
+
+// Grey is the color of much of the light theme's screen. Only the input box's
+// own row loses it: a queued message's transcript row has the hint's exact
+// form, and the footer's busy indicator is grey too.
+func TestStripInputLinesKeepsGreyOutsideTheInputBox(t *testing.T) {
+	got := stripInputLines([]string{
+		"\x1b[38;5;240m❯ queued message\x1b[39m",
+		claudeLightRule,
+		"\x1b[38;5;240m❯\u00a0Press up to edit queued messages",
+		claudeLightRule,
+		"  \x1b[38;5;240m· esc to interrupt\x1b[39m",
+	})
+	want := []string{"❯ queued message", claudeInputRule, "❯", claudeInputRule, "  · esc to interrupt"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("stripInputLines = %q, want %q", got, want)
+	}
+}
+
+// A nudge to a session showing a grey hint goes out: nothing to clear, and the
+// message is pasted into the empty input box.
+func TestNudgeSessionSendsNoCtrlUOverGreyClaudeHint(t *testing.T) {
+	pane := newFakeClaudePane("")
+	pane.placeholder = "run the tests"
+	pane.placeholderSGR = "38;5;240"
+	tm := newFakeClaudeTmux(pane)
+
+	if err := tm.NudgeSession(pane.sessionName, "hello"); err != nil {
+		t.Fatalf("NudgeSession: %v", err)
+	}
+	if !slices.Equal(pane.submitted, []string{"hello"}) {
+		t.Fatalf("Claude received %q, want only \"hello\"", pane.submitted)
+	}
+	if n := pane.keyCount("C-u"); n != 0 {
+		t.Fatalf("sent %d Ctrl-U over the hint, want none", n)
+	}
+}
