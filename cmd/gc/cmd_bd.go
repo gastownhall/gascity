@@ -816,6 +816,14 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	// [beads] create_default_priority: a single-bead create that gives no
+	// priority is filed at the city's default instead of bd's hard-coded one.
+	// The notice goes to stderr only, so --json and --silent stdout stay bd's.
+	if rewritten, inserted := bdCreateDefaultPriorityArgs(bdArgs, cfg.Beads.CreateDefaultPriority); inserted {
+		bdArgs = rewritten
+		fmt.Fprintf(stderr, "gc bd: no -p given, filed at P%d ([beads] create_default_priority)\n", *cfg.Beads.CreateDefaultPriority) //nolint:errcheck // best-effort stderr
+	}
+
 	cmd := exec.Command(bdPath, bdArgs...)
 	cmd.Dir = target.ScopeRoot
 	cmd.Stdin = os.Stdin
