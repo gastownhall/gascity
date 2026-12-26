@@ -4840,12 +4840,13 @@ func TestReaperClosesOnlyTheWispRootsItStamped(t *testing.T) {
 	if err := os.Rename(stub, stub+"-stub"); err != nil {
 		t.Fatalf("rename bd stub: %v", err)
 	}
-	// bd update reports a failed id on stderr and exits 0.
+	// bd update leaves a failed id out of its JSON, reports it on stderr and
+	// exits 1.
 	writeExecutable(t, stub, `#!/bin/sh
 if [ "$1" = "update" ] && [ -n "${BD_UPDATE_FAIL_ID:-}" ]; then
   "$0-stub" "$@" | jq --arg id "$BD_UPDATE_FAIL_ID" 'map(select(.id != $id))'
   printf 'Error updating %s\n' "$BD_UPDATE_FAIL_ID" >&2
-  exit 0
+  exit 1
 fi
 exec "$0-stub" "$@"
 `)
