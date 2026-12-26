@@ -2,7 +2,8 @@
 # gc dolt sql — Open a Dolt SQL shell or run a one-shot query.
 #
 # Connects to the running Dolt server if available, otherwise opens
-# in embedded mode using the first database directory found. Trailing
+# in embedded mode using the first database directory found, unless dolt.lock
+# is held exclusively (exit 75). Trailing
 # arguments are forwarded verbatim to `dolt sql`, so non-interactive
 # use is supported via `gc dolt sql -q "QUERY"`.
 #
@@ -57,6 +58,30 @@ else
   if [ -z "$first_db" ]; then
     echo "gc dolt sql: no dolt server running and no databases found" >&2
     exit 1
+  fi
+  # A server start holds dolt.lock while the server is not up yet (gc-beads-bd.sh takes it with `flock -n 9`), and
+  # other work on a stopped server may hold it too. Opening the data dir in embedded mode writes to it, so refuse
+  # while somebody holds the lock exclusively. The probe itself is shared (-s), so two commands probing at the same
+  # time do not refuse each other. Three states: free (no lock file, or flock takes it) -> go on; held (flock exit 1)
+  # -> refuse, exit 75; cannot tell (no flock, any other flock exit, or a lock path that cannot be stat'ed) -> warn
+  # and go on, because refusing there would break `gc dolt sql` wherever flock is missing.
+  lock_file="${GC_DOLT_LOCK_FILE:-$PACK_STATE_DIR/dolt.lock}"
+  lock_dir="${lock_file%/*}"
+  if [ -f "$lock_file" ]; then
+    if command -v flock >/dev/null 2>&1; then
+      lock_rc=0
+      flock -s -n "$lock_file" true 2>/dev/null || lock_rc=$?
+      if [ "$lock_rc" = 1 ]; then
+        echo "gc dolt sql: no dolt server running and the dolt lock is held ($lock_file): another process owns the data dir, so it is not opened in embedded mode. Retry when it ends." >&2
+        exit 75
+      elif [ "$lock_rc" != 0 ]; then
+        echo "gc dolt sql: warning: cannot probe the dolt lock $lock_file (flock exit $lock_rc); opening in embedded mode anyway" >&2
+      fi
+    else
+      echo "gc dolt sql: warning: flock is not installed, cannot tell whether the dolt lock $lock_file is held; opening in embedded mode anyway" >&2
+    fi
+  elif [ -e "$lock_file" ] || { [ -d "$lock_dir" ] && [ ! -x "$lock_dir" ]; }; then
+    echo "gc dolt sql: warning: cannot stat the dolt lock $lock_file (not a regular file, or its directory cannot be searched); opening in embedded mode anyway" >&2
   fi
   exec dolt --data-dir "$data_dir" sql "$@"
 fi
