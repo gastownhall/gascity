@@ -386,15 +386,18 @@ func routedToWorker() map[string]string {
 // TestDrainAckKeepsClaimsTheSeatStarted (T8; mc-ilr3b, PHASE1-2 §6.5): the
 // drain-ack release keeps every in_progress claim the seat's started records
 // name, its work_started cell or its execution_claim_started stamp
-// (whichever incarnation wrote it), and gives back the rest. A cell it cannot
-// read names every claim. A claim on a dispatch hold (hold:mayor,
-// hold:external) goes back whatever names it, as before (gas-kg6). A claim
-// named only by current_claim_bead_id or currently_processing_bead_id goes
-// back too: those stamp a hand-out, not a started turn, and the keep follows
-// the design's two records. Kills dropping the keep or either record,
-// keeping held claims, and widening the keep to the current stamps.
+// (whichever incarnation wrote it), and every claim its formula pinned to the
+// seat (seatBound), and gives back the rest. A cell it cannot read names
+// every claim. A claim on a dispatch hold (hold:mayor, hold:external) goes
+// back whatever names or pins it, as before (gas-kg6), its group and affinity
+// cleared like any released claim's. A claim named only by
+// current_claim_bead_id or currently_processing_bead_id goes back too: those
+// stamp a hand-out, not a started turn, and the keep follows the design's two
+// records. Kills dropping the keep, either record or the pin keep, keeping
+// held claims, pinned or not, and widening the keep to the current stamps.
 func TestDrainAckKeepsClaimsTheSeatStarted(t *testing.T) {
-	names := []string{"cell", "stamp", "unstarted", "mayor", "external", "current", "processing"}
+	names := []string{"cell", "stamp", "unstarted", "pinned", "mayor", "external", "mayor pinned", "external pinned", "current", "processing"}
+	heldPins := []string{"mayor pinned", "external pinned"}
 	for _, c := range []struct {
 		name string
 		cell func(ids map[string]string) string
@@ -402,19 +405,22 @@ func TestDrainAckKeepsClaimsTheSeatStarted(t *testing.T) {
 	}{
 		{"named", func(ids map[string]string) string {
 			w := session.WorkStarted{}
-			for _, n := range []string{"cell", "mayor", "external"} {
+			for _, n := range append([]string{"cell", "mayor", "external"}, heldPins...) {
 				w = w.With(session.WorkStartedEntry{Store: "city", Bead: ids[n], Via: session.WorkStartedViaClaim})
 			}
 			return session.EncodeWorkStarted(w)
-		}, []string{"cell", "stamp"}},
-		{"cell unreadable", func(map[string]string) string { return "{" }, []string{"cell", "stamp", "unstarted", "current", "processing"}},
+		}, []string{"cell", "stamp", "pinned"}},
+		{"cell unreadable", func(map[string]string) string { return "{" }, []string{"cell", "stamp", "unstarted", "pinned", "current", "processing"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			work := splittest.NewWorkStore(t, "gc")
 			ids := map[string]string{}
 			for _, name := range names {
 				b := beads.Bead{Title: name, Type: "task", Metadata: routedToWorker()}
-				switch name {
+				if strings.HasSuffix(name, "pinned") {
+					b.Metadata = pinnedClaimMeta("worker")
+				}
+				switch strings.TrimSuffix(name, " pinned") {
 				case "mayor":
 					b.Labels = []string{beadmeta.HoldMayorLabel}
 				case "external":
@@ -436,6 +442,15 @@ func TestDrainAckKeepsClaimsTheSeatStarted(t *testing.T) {
 				kept := status == "in_progress" && assignee == "worker-1"
 				if want := slices.Contains(c.kept, name); kept != want {
 					t.Errorf("%s claim %s: status=%q assignee=%q, kept=%v want %v; stderr=%s", name, ids[name], status, assignee, kept, want, stderr.String())
+				}
+			}
+			for _, name := range heldPins {
+				got, err := work.Get(ids[name])
+				if err != nil {
+					t.Fatalf("reading %s back: %v", ids[name], err)
+				}
+				if group, affinity := got.Metadata[beadmeta.ContinuationGroupMetadataKey], got.Metadata[beadmeta.SessionAffinityMetadataKey]; group != "" || affinity != "" {
+					t.Errorf("%s claim %s: group=%q affinity=%q, want both cleared by its release", name, ids[name], group, affinity)
 				}
 			}
 		})

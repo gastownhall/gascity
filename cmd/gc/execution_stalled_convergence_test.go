@@ -140,10 +140,38 @@ func (h *stalledConvergenceHarness) runBackstopToExhaustion(t *testing.T) {
 	}
 }
 
-// TestExecutionStalledDrainConvergesToAReclaimableRow is the end-to-end chain.
+// TestExecutionStalledDrainConvergesToAReclaimableRow is the end-to-end chain,
+// for a plain claim and for the claim a continuation group pins to its seat
+// in production (group, required affinity): the closed seat cannot resume
+// the pin, so the reopen lane gives it back with its group and affinity
+// cleared, like any claim (SESS-082).
 func TestExecutionStalledDrainConvergesToAReclaimableRow(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		meta map[string]string
+	}{
+		{"plain claim", nil},
+		{"continuation pin", map[string]string{
+			beadmeta.ContinuationGroupMetadataKey: "main",
+			beadmeta.SessionAffinityMetadataKey:   beadmeta.SessionAffinityRequire,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { stalledDrainConverges(t, tc.meta) })
+	}
+}
+
+// stalledDrainConverges runs the chain over the harness's claim, carrying
+// meta.
+func stalledDrainConverges(t *testing.T, meta map[string]string) {
+	t.Helper()
 	city := t.TempDir()
 	h := newStalledConvergenceHarness(t)
+	if meta != nil {
+		if err := h.env.store.SetMetadataBatch(h.work.ID, meta); err != nil {
+			t.Fatalf("pinning the claim: %v", err)
+		}
+		h.work, _ = h.env.store.Get(h.work.ID)
+	}
 
 	h.runBackstopToExhaustion(t)
 
@@ -191,6 +219,9 @@ func TestExecutionStalledDrainConvergesToAReclaimableRow(t *testing.T) {
 	}
 	if !strings.EqualFold(strings.TrimSpace(reopened.Status), "open") || strings.TrimSpace(reopened.Assignee) != "" {
 		t.Fatalf("reopened row = status %q assignee %q, want open and unassigned", reopened.Status, reopened.Assignee)
+	}
+	if reopened.Metadata[beadmeta.ContinuationGroupMetadataKey] != "" || reopened.Metadata[beadmeta.SessionAffinityMetadataKey] != "" {
+		t.Fatalf("reopened row group=%q affinity=%q, want both cleared", reopened.Metadata[beadmeta.ContinuationGroupMetadataKey], reopened.Metadata[beadmeta.SessionAffinityMetadataKey])
 	}
 
 	// And the loop closes: the row is countable demand again, so a fresh seat is

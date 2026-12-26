@@ -127,6 +127,20 @@ still blocked, it drains, and `gc runtime drain-ack` keeps the pin (it releases
 only unexecuted `in_progress` claims). The finalize then leaves the seat
 asleep with `sleep_reason=idle`.
 
+A release from a seat that stays open keeps a pinned claim on that seat:
+`gc runtime drain-ack` and the work ladder keep every assigned claim whose
+`gc.continuation_group` (other than the drain dispatcher's `drain:` groups)
+carries `gc.session_affinity=require`, which graphroute stamps on every
+grouped pool-routed step (`releasePolicies`, `cmd/gc/work_release.go`). A
+dispatch hold (`hold:mayor`, `hold:external`) overrides the pin: drain-ack
+gives a held `in_progress` claim back, pinned or not, and the work ladder
+leaves held work alone. Every other release gives a pinned claim back like
+any other, its group and affinity cleared, since no seat is left to resume
+it: the release of a killed seat holding no started work, which then closes
+and is replaced, the stranded repair, the orphan close and the dead-assignee
+sweep, the close cascade, the retired-session sweep and the execution-stalled
+stop.
+
 That seat is **parked**, not stranded (`cmd/gc/seat_parked.go`). A pool seat
 is parked when it is asleep on its own stop (`sleep_reason=idle`) with no hold,
 its template is not `wake_mode=fresh`, it slept less than `parkedWorkMaxHold`

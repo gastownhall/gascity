@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
@@ -219,6 +220,11 @@ func TestHoldsParkedSeatAcceptsAPark(t *testing.T) {
 	}
 }
 
+// A seat that is not parked strands, and the stranded repair closes it and
+// returns its pin to the pool, as a plain bead and as the claim a
+// continuation group pins to the seat in production (group, required
+// affinity, root), whose group and affinity the repair clears: no seat is
+// left to resume it (SESS-082).
 func TestReconcileSessionBeads_StrandsWhatIsNotParked(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -234,42 +240,60 @@ func TestReconcileSessionBeads_StrandsWhatIsNotParked(t *testing.T) {
 		{name: "a seat holding a started claim", sleptAgo: time.Hour, ready: []bool{false, false}, started: true},
 		{name: "a pass with no readiness verdict", sleptAgo: time.Hour, noView: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			env, session, pinned, rec := parkedSeatEnv(t, tc.sleptAgo, tc.meta)
-			work := []beads.Bead{pinned}
-			if tc.started {
-				claim, err := env.store.Create(beads.Bead{Title: "claimed", Type: "task", Status: "open", Assignee: session.ID})
-				if err != nil {
-					t.Fatal(err)
+		for _, pin := range []struct {
+			name string
+			meta map[string]string
+		}{
+			{"plain pin", nil},
+			{"continuation pin", pinnedClaimMeta("worker")},
+		} {
+			t.Run(tc.name+"/"+pin.name, func(t *testing.T) {
+				env, session, pinned, rec := parkedSeatEnv(t, tc.sleptAgo, tc.meta)
+				if pin.meta != nil {
+					if err := env.store.SetMetadataBatch(pinned.ID, pin.meta); err != nil {
+						t.Fatal(err)
+					}
+					pinned, _ = env.store.Get(pinned.ID)
 				}
-				inProgress := "in_progress"
-				if err := env.store.Update(claim.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
-					t.Fatal(err)
+				work := []beads.Bead{pinned}
+				if tc.started {
+					claim, err := env.store.Create(beads.Bead{Title: "claimed", Type: "task", Status: "open", Assignee: session.ID})
+					if err != nil {
+						t.Fatal(err)
+					}
+					inProgress := "in_progress"
+					if err := env.store.Update(claim.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
+						t.Fatal(err)
+					}
+					claim, _ = env.store.Get(claim.ID)
+					// Blocked, so it is no wake demand: the seat stays asleep
+					// holding a started claim, the stranding the event is for.
+					blocked := true
+					claim.IsBlocked = &blocked
+					work = append(work, claim)
 				}
-				claim, _ = env.store.Get(claim.ID)
-				// Blocked, so it is no wake demand: the seat stays asleep
-				// holding a started claim, the stranding the event is for.
-				blocked := true
-				claim.IsBlocked = &blocked
-				work = append(work, claim)
-			}
-			ready := tc.ready
-			if tc.noView {
-				ready = nil
-			}
-			runParkedTick(t, env, session.ID, work, ready)
-			if got := len(rec.strandedEvents()); got != 1 {
-				t.Fatalf("session.stranded events = %d, want 1", got)
-			}
-			env.clk.Time = env.clk.Time.Add(strandedRepairConfirmGrace + time.Minute)
-			runParkedTick(t, env, session.ID, work, ready)
-			if got, _ := env.store.Get(session.ID); got.Status != "closed" {
-				t.Fatalf("session %s, want closed by the stranded repair", got.Status)
-			}
-			if p, _ := env.store.Get(pinned.ID); p.Assignee != "" {
-				t.Fatalf("pin assignee %q, want released by the repair", p.Assignee)
-			}
-		})
+				ready := tc.ready
+				if tc.noView {
+					ready = nil
+				}
+				runParkedTick(t, env, session.ID, work, ready)
+				if got := len(rec.strandedEvents()); got != 1 {
+					t.Fatalf("session.stranded events = %d, want 1", got)
+				}
+				env.clk.Time = env.clk.Time.Add(strandedRepairConfirmGrace + time.Minute)
+				runParkedTick(t, env, session.ID, work, ready)
+				if got, _ := env.store.Get(session.ID); got.Status != "closed" {
+					t.Fatalf("session %s, want closed by the stranded repair", got.Status)
+				}
+				p, _ := env.store.Get(pinned.ID)
+				if p.Assignee != "" {
+					t.Fatalf("pin assignee %q, want released by the repair", p.Assignee)
+				}
+				if p.Metadata[beadmeta.ContinuationGroupMetadataKey] != "" || p.Metadata[beadmeta.SessionAffinityMetadataKey] != "" {
+					t.Fatalf("pin group=%q affinity=%q, want both cleared by the repair", p.Metadata[beadmeta.ContinuationGroupMetadataKey], p.Metadata[beadmeta.SessionAffinityMetadataKey])
+				}
+			})
+		}
 	}
 }
 
@@ -341,6 +365,9 @@ func TestParkedSeatFixturesEndStates(t *testing.T) {
 			}
 			if pin.Assignee != "" || pin.Status != "open" {
 				t.Fatalf("%s: pin %s/%q, want open and returned to the pool", copyName, pin.Status, pin.Assignee)
+			}
+			if pin.Metadata[beadmeta.ContinuationGroupMetadataKey] != "" || pin.Metadata[beadmeta.SessionAffinityMetadataKey] != "" {
+				t.Fatalf("%s: pin group=%q affinity=%q, want both cleared: no seat is left to resume it", copyName, pin.Metadata[beadmeta.ContinuationGroupMetadataKey], pin.Metadata[beadmeta.SessionAffinityMetadataKey])
 			}
 			if live.Status == "closed" || o.work["gw-2"].Assignee != "gc-2" {
 				t.Fatalf("%s: live seat %s, its work on %q; want it kept on its work", copyName, live.Status, o.work["gw-2"].Assignee)
