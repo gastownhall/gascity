@@ -3212,16 +3212,7 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 	if serverQuery.ParentID != "" {
 		args = append(args, "--parent", serverQuery.ParentID)
 	}
-	if len(serverQuery.Metadata) > 0 {
-		keys := make([]string, 0, len(serverQuery.Metadata))
-		for k := range serverQuery.Metadata {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			args = append(args, "--metadata-field", k+"="+serverQuery.Metadata[k])
-		}
-	}
+	args = appendBDMetadataArgs(args, serverQuery)
 	if query.SkipLabels && serverQuery.Label == "" && s.listSkipLabelsEnabled {
 		args = append(args, "--skip-labels")
 	}
@@ -3258,6 +3249,24 @@ func bdListSortArgs(serverQuery ListQuery, limit int) []string {
 	return nil
 }
 
+// appendBDMetadataArgs adds the bd list flags for the exact Metadata pairs
+// (sorted, so the argv is deterministic) and the HasMetadataKey existence
+// filter.
+func appendBDMetadataArgs(args []string, q ListQuery) []string {
+	keys := make([]string, 0, len(q.Metadata))
+	for k := range q.Metadata {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		args = append(args, "--metadata-field", k+"="+q.Metadata[k])
+	}
+	if q.HasMetadataKey != "" {
+		args = append(args, "--has-metadata-key", q.HasMetadataKey)
+	}
+	return args
+}
+
 func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssignees bool) bool {
 	// TierWisps always merges two independently-fetched legs (this bd-list
 	// leg plus the ephemeral leg in listWispsTier) and needs full candidates
@@ -3270,7 +3279,7 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if serverQuery.Sort == SortCreatedAsc || clientFilteredAssignees {
 		return true
 	}
-	if len(serverQuery.Metadata) > 0 || !serverQuery.CreatedBefore.IsZero() || !serverQuery.UpdatedBefore.IsZero() {
+	if len(serverQuery.Metadata) > 0 || serverQuery.HasMetadataKey != "" || !serverQuery.CreatedBefore.IsZero() || !serverQuery.UpdatedBefore.IsZero() {
 		return true
 	}
 	// bd list exposes no compound (created_at, id) seek flag; the boundary is
@@ -3487,6 +3496,7 @@ func canApplyWispsServerLimit(query ListQuery) bool {
 		query.UpdatedBefore.IsZero() &&
 		len(query.Metadata) == 0 &&
 		len(query.IDs) == 0 &&
+		query.HasMetadataKey == "" &&
 		query.SeekAfter == nil
 }
 

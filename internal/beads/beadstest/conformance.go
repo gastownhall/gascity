@@ -1427,6 +1427,78 @@ func RunMetadataTests(t *testing.T, newStore func() beads.Store) {
 			t.Error("Metadata[\"nonexistent\"] present, want absent")
 		}
 	})
+
+	t.Run("ListHasMetadataKeyMatchesPresentWithAnyValue", func(t *testing.T) {
+		s := newStore()
+		withValue, err := s.Create(beads.Bead{Title: "with-value", Type: "task"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetMetadata(withValue.ID, "probe", "v"); err != nil {
+			t.Fatal(err)
+		}
+		withEmpty, err := s.Create(beads.Bead{Title: "with-empty", Type: "task"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetMetadata(withEmpty.ID, "probe", ""); err != nil {
+			t.Fatal(err)
+		}
+		absent, err := s.Create(beads.Bead{Title: "absent", Type: "task"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetMetadata(absent.ID, "other", "v"); err != nil {
+			t.Fatal(err)
+		}
+		closed, err := s.Create(beads.Bead{Title: "closed-with-value", Type: "task"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetMetadata(closed.ID, "probe", "v"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(closed.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		ids := func(q beads.ListQuery) map[string]bool {
+			t.Helper()
+			got, err := s.List(q)
+			if err != nil {
+				t.Fatalf("List(%+v): %v", q, err)
+			}
+			out := make(map[string]bool, len(got))
+			for _, b := range got {
+				out[b.ID] = true
+			}
+			return out
+		}
+
+		open := ids(beads.ListQuery{Type: "task", HasMetadataKey: "probe"})
+		if !open[withValue.ID] || !open[withEmpty.ID] {
+			t.Errorf("open HasMetadataKey result %v must carry both the valued and the empty-valued row", open)
+		}
+		if open[absent.ID] {
+			t.Errorf("open HasMetadataKey result %v must not carry the row that lacks the key", open)
+		}
+		if open[closed.ID] {
+			t.Errorf("open HasMetadataKey result %v must not carry a closed row without IncludeClosed", open)
+		}
+
+		all := ids(beads.ListQuery{Type: "task", HasMetadataKey: "probe", IncludeClosed: true})
+		if !all[withValue.ID] || !all[withEmpty.ID] || !all[closed.ID] {
+			t.Errorf("IncludeClosed HasMetadataKey result %v must carry every row that has the key", all)
+		}
+		if all[absent.ID] {
+			t.Errorf("IncludeClosed HasMetadataKey result %v must not carry the row that lacks the key", all)
+		}
+
+		exact := ids(beads.ListQuery{Type: "task", HasMetadataKey: "probe", Metadata: map[string]string{"probe": "v"}, IncludeClosed: true})
+		if !exact[withValue.ID] || !exact[closed.ID] || exact[withEmpty.ID] || exact[absent.ID] {
+			t.Errorf("HasMetadataKey with an exact Metadata pair returned %v, want only the valued rows", exact)
+		}
+	})
 }
 
 // RunCloseReasonTests pins Bead.CloseReason: a closer stamps
