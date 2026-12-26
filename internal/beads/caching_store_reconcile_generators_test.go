@@ -287,6 +287,63 @@ func genMarginalStates() []mergeFixture {
 		in.confirmedClosed = map[string]Bead{"a": beadWith("a", "closed", func(b *Bead) { b.Title = "auth" })}
 		out = append(out, mergeFixture{"marg_confirmedClosed", st, in})
 	}
+	// Eviction baselines (evictedOpen): the open row a conditional write
+	// evicted. Resolved ids stay disjoint from freshByID and st.beads, as
+	// recoverMissingFromList guarantees in production.
+	// resolved + confirmed: the baseline step announces and drops it.
+	{
+		st, in := base()
+		st.evictedOpen = map[string]Bead{"b": bead("b", "open")}
+		in.resolvedBaselines = map[string]struct{}{"b": {}}
+		in.confirmedClosed = map[string]Bead{"b": beadWith("b", "closed", func(bb *Bead) { bb.Title = "auth" })}
+		out = append(out, mergeFixture{"marg_baseline_resolved_confirmed", st, in})
+	}
+	// resolved + gone (no confirmed row): announced from the baseline closed.
+	{
+		st, in := base()
+		st.evictedOpen = map[string]Bead{"b": bead("b", "open")}
+		in.resolvedBaselines = map[string]struct{}{"b": {}}
+		out = append(out, mergeFixture{"marg_baseline_resolved_gone", st, in})
+	}
+	// resolved but fenced (beadSeq past the snapshot): kept for a later pass.
+	{
+		st, in := base()
+		st.mutationSeq = uint64(160)
+		st.evictedOpen = map[string]Bead{"b": bead("b", "open")}
+		st.beadSeq = map[string]uint64{"b": 150}
+		in.resolvedBaselines = map[string]struct{}{"b": {}}
+		in.confirmedClosed = map[string]Bead{"b": bead("b", "closed")}
+		out = append(out, mergeFixture{"marg_baseline_resolved_fenced", st, in})
+	}
+	// resolved but inside the local-write hold: kept for a later pass.
+	{
+		st, in := base()
+		st.evictedOpen = map[string]Bead{"b": bead("b", "open")}
+		st.localBeadAt = map[string]time.Time{"b": fxRecent()}
+		in.resolvedBaselines = map[string]struct{}{"b": {}}
+		in.confirmedClosed = map[string]Bead{"b": bead("b", "closed")}
+		out = append(out, mergeFixture{"marg_baseline_resolved_recent", st, in})
+	}
+	// unresolved: the pass's point read never settled it; it passes through.
+	{
+		st, in := base()
+		st.evictedOpen = map[string]Bead{"b": bead("b", "open")}
+		out = append(out, mergeFixture{"marg_baseline_unresolved", st, in})
+	}
+	// held again: the pre-merge drop removes it (the held row accounts).
+	{
+		st, in := base()
+		st.evictedOpen = map[string]Bead{"b": bead("b", "open")}
+		st.beads["b"] = beadWith("b", "open", func(bb *Bead) { bb.Title = "held" })
+		out = append(out, mergeFixture{"marg_baseline_held", st, in})
+	}
+	// recovered open: the point read put it in freshByID; the install drops it.
+	{
+		st, in := base()
+		st.evictedOpen = map[string]Bead{"b": bead("b", "open")}
+		in.freshByID["b"] = bead("b", "open")
+		out = append(out, mergeFixture{"marg_baseline_in_fresh", st, in})
+	}
 	// recency "now" (zero elapsed) — council boundary cell
 	{
 		st, in := base()
