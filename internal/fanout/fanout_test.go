@@ -126,6 +126,48 @@ func TestBoundedReraisesAWorkerPanicOnTheCaller(t *testing.T) {
 	}
 }
 
+// TestBoundedMultiplePanicsChooseLowestIndex pins the panic tie-break in both
+// completion orders, including when the lowest panicking index finishes last.
+func TestBoundedMultiplePanicsChooseLowestIndex(t *testing.T) {
+	for _, order := range [][]int{{2, 1}, {1, 2}} {
+		t.Run(fmt.Sprintf("completion_order_%d_%d", order[0], order[1]), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := [3]chan struct{}{nil, make(chan struct{}), make(chan struct{})}
+				recovered := make(chan any, 1)
+				go func() {
+					defer func() { recovered <- recover() }()
+					Bounded(3, 3, func(i int) {
+						if i == 0 {
+							return
+						}
+						<-release[i]
+						panic(fmt.Sprintf("worker %d", i))
+					})
+				}()
+				synctest.Wait()
+				// Wait for the first released worker's panic to be recovered
+				// and its goroutine to finish before releasing the other one.
+				for _, i := range order {
+					close(release[i])
+					synctest.Wait()
+				}
+
+				got := <-recovered
+				p, ok := got.(*Panic)
+				if !ok {
+					t.Fatalf("recovered %T (%v), want *Panic", got, got)
+				}
+				if p.value != "worker 1" {
+					t.Errorf("panic value = %v, want worker 1 (lowest panicking index)", p.value)
+				}
+				if text := p.Error(); !strings.HasPrefix(text, "panic in concurrent worker: worker 1\n") {
+					t.Errorf("panic text = %q, want the lowest panicking index's value", text)
+				}
+			})
+		})
+	}
+}
+
 // TestBoundedWithNothingToDoReturns pins the empty edge.
 func TestBoundedWithNothingToDoReturns(t *testing.T) {
 	Bounded(0, 4, func(int) { t.Fatal("called with n == 0") })
