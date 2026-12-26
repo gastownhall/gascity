@@ -158,17 +158,18 @@ func TestDoSessionWake_PokesManagedControllerAfterStateChange(t *testing.T) {
 		t.Fatalf("store.Create(session bead): %v", err)
 	}
 
+	city := t.TempDir()
 	var calls []string
 	deps := sessionWakeDeps{
 		store:        store,
-		cityPath:     "/city",
+		cityPath:     city,
 		cityResolved: true,
 		now: func() time.Time {
 			return time.Date(2026, 7, 16, 0, 0, 0, 0, time.UTC)
 		},
 		withdrawQueuedWaitNudges: func(cityPath string, nudgeIDs []string) error {
-			if cityPath != "/city" {
-				t.Fatalf("withdraw cityPath = %q, want /city", cityPath)
+			if cityPath != city {
+				t.Fatalf("withdraw cityPath = %q, want %q", cityPath, city)
 			}
 			if len(nudgeIDs) != 0 {
 				t.Fatalf("withdraw nudge IDs = %v, want none", nudgeIDs)
@@ -177,15 +178,15 @@ func TestDoSessionWake_PokesManagedControllerAfterStateChange(t *testing.T) {
 			return nil
 		},
 		cityUsesManagedReconciler: func(cityPath string) bool {
-			if cityPath != "/city" {
-				t.Fatalf("managed-reconciler cityPath = %q, want /city", cityPath)
+			if cityPath != city {
+				t.Fatalf("managed-reconciler cityPath = %q, want %q", cityPath, city)
 			}
 			calls = append(calls, "managed")
 			return true
 		},
 		pokeController: func(cityPath string, key reconcilekey.Key) error {
-			if cityPath != "/city" {
-				t.Fatalf("poke cityPath = %q, want /city", cityPath)
+			if cityPath != city {
+				t.Fatalf("poke cityPath = %q, want %q", cityPath, city)
 			}
 			if want := reconcilekey.Session(sessionBead.ID); key != want {
 				t.Fatalf("poke key = %v, want %v", key, want)
@@ -248,7 +249,7 @@ func TestDoSessionWake_DoesNotPokeWithoutManagedController(t *testing.T) {
 	poked := false
 	deps := sessionWakeDeps{
 		store:        store,
-		cityPath:     "/city",
+		cityPath:     t.TempDir(),
 		cityResolved: true,
 		now: func() time.Time {
 			return time.Date(2026, 7, 16, 0, 0, 0, 0, time.UTC)
@@ -289,7 +290,7 @@ func TestDoSessionWake_PokeFailureWarnsWithoutFailingWake(t *testing.T) {
 
 	deps := sessionWakeDeps{
 		store:        store,
-		cityPath:     "/city",
+		cityPath:     t.TempDir(),
 		cityResolved: true,
 		now: func() time.Time {
 			return time.Date(2026, 7, 16, 0, 0, 0, 0, time.UTC)
@@ -381,7 +382,7 @@ func TestDoSessionWake_StuckInFlightAgeGate(t *testing.T) {
 			withdrawCalled := false
 			deps := sessionWakeDeps{
 				store:        store,
-				cityPath:     "/city",
+				cityPath:     t.TempDir(),
 				cityResolved: true,
 				now:          time.Now,
 				withdrawQueuedWaitNudges: func(string, []string) error {
@@ -478,7 +479,7 @@ func TestDoSessionWake_NoRunnableTemplateAgeGate(t *testing.T) {
 			if sessionWakeHasRunnableTemplateInfo(session.Info{Template: "worker"}, cfg) {
 				t.Fatal("test setup: template \"worker\" must not be runnable under this config")
 			}
-			deps := sessionWakeDeps{store: store, cfg: cfg, cityPath: "/city", now: time.Now}
+			deps := sessionWakeDeps{store: store, cfg: cfg, cityPath: t.TempDir(), now: time.Now}
 
 			// The wake is recorded (and a stale create healed), but no agent
 			// runs the template: the shared will-not-start predicate says so
@@ -629,9 +630,10 @@ func TestDoSessionWake_SuspendedRigRejectsWake(t *testing.T) {
 				Agents: []config.Agent{agent},
 				Rigs:   []config.Rig{{Name: "frontend", SuspendedOnStart: tt.rigSuspended}},
 			}
-			cityPath := "/city"
+			// Wake reads the runtime suspension state from under the city
+			// path, so the city path is a directory the test owns.
+			cityPath := t.TempDir()
 			if tt.runtimeOverride != nil {
-				cityPath = t.TempDir()
 				st := suspensionstate.State{}
 				suspensionstate.SetRig(&st, "frontend", tt.runtimeOverride)
 				if err := suspensionstate.Save(fsys.OSFS{}, cityPath, st); err != nil {
@@ -1171,7 +1173,7 @@ func TestDoSessionWake_RefusedWakeWithFailedPokePromisesNoStart(t *testing.T) {
 			deps := sessionWakeDeps{
 				store:                     store,
 				cfg:                       tc.cfg,
-				cityPath:                  "/city",
+				cityPath:                  t.TempDir(),
 				cityResolved:              true,
 				now:                       time.Now,
 				withdrawQueuedWaitNudges:  func(string, []string) error { return nil },
@@ -1230,7 +1232,7 @@ func TestDoSessionWake_RefusedWakeOfAPendingSuspendPromisesNoRunningRuntime(t *t
 			Agents: []config.Agent{{Name: "worker", Dir: "frontend"}},
 			Rigs:   []config.Rig{{Name: "frontend", SuspendedOnStart: true}},
 		},
-		cityPath:                  "/city",
+		cityPath:                  t.TempDir(),
 		cityResolved:              true,
 		now:                       time.Now,
 		withdrawQueuedWaitNudges:  func(string, []string) error { return nil },
@@ -1276,7 +1278,7 @@ func TestDoSessionWake_AcceptedWakeStatesRollbackDeadline(t *testing.T) {
 	}
 	deps := sessionWakeDeps{
 		store:                     store,
-		cityPath:                  "/city",
+		cityPath:                  t.TempDir(),
 		cityResolved:              true,
 		now:                       time.Now,
 		withdrawQueuedWaitNudges:  func(string, []string) error { return nil },

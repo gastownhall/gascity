@@ -1003,7 +1003,7 @@ func TestStartCreatesPodsAndWaits(t *testing.T) {
 		ProcessNames: []string{"claude"},
 		Env: map[string]string{
 			"GC_AGENT": "mayor",
-			"GC_CITY":  "/workspace",
+			"GC_CITY":  absentHostPath(t, "city"),
 		},
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
@@ -1054,7 +1054,7 @@ func TestStartDetectsStalePod(t *testing.T) {
 		ProcessNames: []string{"claude"},
 		Env: map[string]string{
 			"GC_AGENT": "mayor",
-			"GC_CITY":  "/workspace",
+			"GC_CITY":  absentHostPath(t, "city"),
 		},
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
@@ -1086,7 +1086,7 @@ func TestStartRejectsExistingLiveSession(t *testing.T) {
 	cfg := runtime.Config{
 		Command:      "claude",
 		ProcessNames: []string{"claude"},
-		Env:          map[string]string{"GC_AGENT": "mayor", "GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_AGENT": "mayor", "GC_CITY": absentHostPath(t, "city")},
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
 	if err == nil {
@@ -1118,7 +1118,7 @@ func TestStartTreatsYoungPodWithDeadTmuxAsInitializing(t *testing.T) {
 	cfg := runtime.Config{
 		Command:      "claude",
 		ProcessNames: []string{"claude"},
-		Env:          map[string]string{"GC_AGENT": "mayor", "GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_AGENT": "mayor", "GC_CITY": absentHostPath(t, "city")},
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
 	if err == nil {
@@ -1170,7 +1170,7 @@ func TestStartDeletesOldPodWithDeadTmux(t *testing.T) {
 		ProcessNames: []string{"claude"},
 		Env: map[string]string{
 			"GC_AGENT": "mayor",
-			"GC_CITY":  "/workspace",
+			"GC_CITY":  absentHostPath(t, "city"),
 		},
 	}
 	_ = p.Start(context.Background(), "gc-test-agent", cfg)
@@ -2099,7 +2099,7 @@ func TestStartRefusesManagedSessionWithoutResolvedStoreRoot(t *testing.T) {
 	p := newProviderWithOps(fake)
 	err := p.Start(context.Background(), "s-worker", runtime.Config{
 		Command: "agent",
-		Env:     map[string]string{"GC_SESSION_ID": "de-worker", "GC_CITY": "/city"},
+		Env:     map[string]string{"GC_SESSION_ID": "de-worker", "GC_CITY": absentHostPath(t, "city")},
 	})
 	if err == nil || !strings.Contains(err.Error(), "no resolved store root") {
 		t.Fatalf("Start error = %v, want a refusal naming the missing store root", err)
@@ -2144,13 +2144,14 @@ func TestBuildPodHoldsPrebakedEntrypointOnFreshMarker(t *testing.T) {
 }
 
 func TestStartReleasesPrebakedEntrypointOnlyAfterStoreCheck(t *testing.T) {
+	city := absentHostPath(t, "city")
 	cfg := runtime.Config{
 		Command: "agent",
-		WorkDir: "/city/rig",
+		WorkDir: filepath.Join(city, "rig"),
 		Env: map[string]string{
 			"GC_AGENT":            "rig/polecat",
-			"GC_CITY":             "/city",
-			"GC_STORE_ROOT":       "/city/custom-scope",
+			"GC_CITY":             city,
+			"GC_STORE_ROOT":       filepath.Join(city, "custom-scope"),
 			"GC_BEADS_PROJECT_ID": "project-cs",
 			"GC_BEADS_PREFIX":     "cs",
 			"GC_DOLT_DATABASE":    "bd_project_cs",
@@ -2229,13 +2230,14 @@ func TestStartFailsClosedWhenHostedBeadsFilesAreMissing(t *testing.T) {
 	fake.setExecResult("gc-test-agent",
 		[]string{"tmux", "has-session", "-t", "main"}, "", nil)
 
+	city := absentHostPath(t, "city")
 	cfg := runtime.Config{
 		Command: "claude --settings .gc/settings.json",
-		WorkDir: "/city/rig",
+		WorkDir: filepath.Join(city, "rig"),
 		Env: map[string]string{
 			"GC_AGENT":            "rig/polecat",
-			"GC_CITY":             "/city",
-			"GC_STORE_ROOT":       "/city/custom-scope",
+			"GC_CITY":             city,
+			"GC_STORE_ROOT":       filepath.Join(city, "custom-scope"),
 			"GC_BEADS_PROJECT_ID": "project-cs",
 			"GC_BEADS_PREFIX":     "cs",
 			"GC_DOLT_DATABASE":    "bd_project_cs",
@@ -2274,13 +2276,14 @@ func TestStartFailsWhenInitBeadsInPodFails(t *testing.T) {
 	fake.setExecResult("gc-test-agent",
 		[]string{"tmux", "has-session", "-t", "main"}, "", nil)
 
+	city := absentHostPath(t, "city")
 	cfg := runtime.Config{
 		Command: "claude --settings .gc/settings.json",
-		WorkDir: "/city/rig",
+		WorkDir: filepath.Join(city, "rig"),
 		Env: map[string]string{
 			"GC_AGENT":            "rig/polecat",
-			"GC_CITY":             "/city",
-			"GC_STORE_ROOT":       "/city/rig",
+			"GC_CITY":             city,
+			"GC_STORE_ROOT":       filepath.Join(city, "rig"),
 			"GC_BEADS_PROJECT_ID": "project-cs",
 			"GC_BEADS_PREFIX":     "cs",
 			"GC_DOLT_DATABASE":    "bd_project_cs",
@@ -2433,14 +2436,15 @@ func TestStartSkipsStagingWhenPrebaked(t *testing.T) {
 	fake.setExecResult("gc-test-agent",
 		[]string{"tmux", "has-session", "-t", "main"}, "", nil)
 
+	city := absentHostPath(t, "city")
 	cfg := runtime.Config{
 		Command: "claude --settings .gc/settings.json",
-		WorkDir: "/city/rig",
+		WorkDir: filepath.Join(city, "rig"),
 		Env: map[string]string{
 			"GC_AGENT": "rig/polecat",
-			"GC_CITY":  "/city",
+			"GC_CITY":  city,
 		},
-		OverlayDir: "/some/overlay",
+		OverlayDir: absentHostPath(t, "overlay"),
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
 	if err != nil {
@@ -2878,7 +2882,7 @@ func TestStartDetectsImmediateSessionDeath(t *testing.T) {
 
 	cfg := runtime.Config{
 		Command:      "claude --resume stale-key",
-		Env:          map[string]string{"GC_AGENT": "deacon", "GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_AGENT": "deacon", "GC_CITY": absentHostPath(t, "city")},
 		ProcessNames: []string{"claude"},
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
@@ -2932,7 +2936,7 @@ func TestStartAllowsOneShotLifecycleCommands(t *testing.T) {
 
 			cfg := runtime.Config{
 				Command:   tt.command,
-				Env:       map[string]string{"GC_AGENT": "hyperscale/worker", "GC_CITY": "/workspace"},
+				Env:       map[string]string{"GC_AGENT": "hyperscale/worker", "GC_CITY": absentHostPath(t, "city")},
 				Lifecycle: runtime.LifecycleOneShot,
 				Nudge:     "Check your hook for work.",
 			}
@@ -2974,7 +2978,7 @@ func TestStartChecksLivenessForScriptCommandWithoutOneShotLifecycle(t *testing.T
 
 	cfg := runtime.Config{
 		Command: "gc agent-script --script /workspace/rig/assets/scripts/hyperscale-worker.yaml",
-		Env:     map[string]string{"GC_AGENT": "hyperscale/worker", "GC_CITY": "/workspace"},
+		Env:     map[string]string{"GC_AGENT": "hyperscale/worker", "GC_CITY": absentHostPath(t, "city")},
 		Nudge:   "Check your hook for work.",
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
@@ -3006,7 +3010,7 @@ func TestStartChecksLivenessForCustomCommandWithSetupAndNudgeHints(t *testing.T)
 
 	cfg := runtime.Config{
 		Command:      "custom-agent --interactive",
-		Env:          map[string]string{"GC_AGENT": "custom/worker", "GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_AGENT": "custom/worker", "GC_CITY": absentHostPath(t, "city")},
 		SessionSetup: []string{"printf setup-ready >/tmp/agent-ready"},
 		Nudge:        "Check your hook for work.",
 	}
@@ -3035,7 +3039,7 @@ func TestStartSucceedsWhenSessionStaysAlive(t *testing.T) {
 
 	cfg := runtime.Config{
 		Command:      "claude --session-id fresh-key",
-		Env:          map[string]string{"GC_AGENT": "deacon", "GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_AGENT": "deacon", "GC_CITY": absentHostPath(t, "city")},
 		ProcessNames: []string{"claude"},
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
@@ -3067,7 +3071,7 @@ func TestStartHonorsCancellationDuringPostStartSettle(t *testing.T) {
 
 	cfg := runtime.Config{
 		Command:      "claude --session-id fresh-key",
-		Env:          map[string]string{"GC_AGENT": "deacon", "GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_AGENT": "deacon", "GC_CITY": absentHostPath(t, "city")},
 		ProcessNames: []string{"claude"},
 	}
 
@@ -3099,7 +3103,7 @@ func TestStartSendsNudge(t *testing.T) {
 		Command: "claude --settings .gc/settings.json",
 		Env: map[string]string{
 			"GC_AGENT": "deacon",
-			"GC_CITY":  "/workspace",
+			"GC_CITY":  absentHostPath(t, "city"),
 		},
 		Nudge: "Run 'gc prime' to check patrol status.",
 	}
@@ -3144,7 +3148,7 @@ func TestStartSkipsNudgeWhenEmpty(t *testing.T) {
 		Command: "claude --settings .gc/settings.json",
 		Env: map[string]string{
 			"GC_AGENT": "mayor",
-			"GC_CITY":  "/workspace",
+			"GC_CITY":  absentHostPath(t, "city"),
 		},
 	}
 	err := p.Start(context.Background(), "gc-test-agent", cfg)
@@ -3306,6 +3310,14 @@ func TestProvider_RelaunchKeepsPaneLogPipeOn(t *testing.T) {
 
 // --- Test helpers ---
 
+// absentHostPath returns a path under the test's temp dir that is never
+// created, so a provider under test that stats it finds nothing to copy,
+// whatever exists on the machine running the test.
+func absentHostPath(t *testing.T, name string) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), name)
+}
+
 func addRunningPod(fake *fakeK8sOps, name, sessionLabel string) { //nolint:unparam // name varies in future tests
 	fake.pods[name] = &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -3387,7 +3399,7 @@ func TestBuildPodServiceAccount(t *testing.T) {
 func TestInitCityInPodSkipsDolt(t *testing.T) {
 	fake := newFakeK8sOps()
 
-	err := initCityInPod(context.Background(), fake, "gc-mayor", "/city", "", nil)
+	err := initCityInPod(context.Background(), fake, "gc-mayor", absentHostPath(t, "city"), "", nil)
 	if err != nil {
 		t.Fatalf("initCityInPod: %v", err)
 	}
@@ -3751,7 +3763,7 @@ func TestInitCityInPodUsesCanonicalHQHostedIdentity(t *testing.T) {
 		Host:      "hq.dolt.example",
 		Port:      "4406",
 	}
-	if err := initCityInPod(context.Background(), fake, "gc-mayor", "/city", "", identity); err != nil {
+	if err := initCityInPod(context.Background(), fake, "gc-mayor", absentHostPath(t, "city"), "", identity); err != nil {
 		t.Fatalf("initCityInPod: %v", err)
 	}
 	if write, _, init := podCityPrefixWrite(fake); write < 0 || init < 0 || write > init {
@@ -3911,10 +3923,11 @@ func TestStartRecordsTheRemoteStageInBothModes(t *testing.T) {
 			p.cityName = "bright-lights"
 			p.postStartSettle = 0
 			fake.setExecResult("gc-test-agent", []string{"tmux", "has-session", "-t", "main"}, "", nil)
+			city := absentHostPath(t, "city")
 			cfg := runtime.Config{
 				Command: "claude",
-				WorkDir: "/city",
-				Env:     map[string]string{"GC_AGENT": "rig/polecat", "GC_CITY": "/city"},
+				WorkDir: city,
+				Env:     map[string]string{"GC_AGENT": "rig/polecat", "GC_CITY": city},
 			}
 			if err := p.Start(context.Background(), "gc-test-agent", cfg); err != nil {
 				t.Fatalf("Start: %v", err)
@@ -3923,7 +3936,7 @@ func TestStartRecordsTheRemoteStageInBothModes(t *testing.T) {
 			if !ok {
 				t.Fatalf("no remote-stage write among %d calls", len(fake.calls))
 			}
-			for _, want := range []string{`controller_city = "bright-lights"`, `controller_path = "/city"`, "staged_at = "} {
+			for _, want := range []string{`controller_city = "bright-lights"`, fmt.Sprintf("controller_path = %q", city), "staged_at = "} {
 				if !strings.Contains(call.stdin, want) {
 					t.Errorf("record %q lacks %q", call.stdin, want)
 				}
@@ -3940,8 +3953,8 @@ func TestStartRecordsTheRemoteStageInBothModes(t *testing.T) {
 					env[e.Name] = e.Value
 				}
 			}
-			if env[remoteStageControllerEnv] != "/city" || env[remoteStageCityEnv] != "bright-lights" {
-				t.Errorf("pod env %s=%q %s=%q, want /city and bright-lights", remoteStageControllerEnv, env[remoteStageControllerEnv], remoteStageCityEnv, env[remoteStageCityEnv])
+			if env[remoteStageControllerEnv] != city || env[remoteStageCityEnv] != "bright-lights" {
+				t.Errorf("pod env %s=%q %s=%q, want %q and bright-lights", remoteStageControllerEnv, env[remoteStageControllerEnv], remoteStageCityEnv, env[remoteStageCityEnv], city)
 			}
 		})
 	}
@@ -3962,7 +3975,8 @@ func TestStartFailsClosedWhenTheRemoteStageRecordFails(t *testing.T) {
 				}
 				return "", nil
 			}
-			cfg := runtime.Config{Command: "claude", WorkDir: "/city", Env: map[string]string{"GC_AGENT": "mayor", "GC_CITY": "/city"}}
+			city := absentHostPath(t, "city")
+			cfg := runtime.Config{Command: "claude", WorkDir: city, Env: map[string]string{"GC_AGENT": "mayor", "GC_CITY": city}}
 			err := p.Start(context.Background(), "gc-test-agent", cfg)
 			if err == nil || !strings.Contains(err.Error(), "remote stage") || !strings.Contains(err.Error(), "read-only file system") {
 				t.Fatalf("Start with an unwritable record = %v, want a remote-stage failure", err)

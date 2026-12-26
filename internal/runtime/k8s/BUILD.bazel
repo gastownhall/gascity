@@ -48,6 +48,7 @@ go_test(
         "controller_script_test.go",
         "example_city_test.go",
         "exec_provider_test.go",
+        "fake_exec_test.go",
         "hostenv_credentials_test.go",
         "hostenv_test.go",
         "informer_test.go",
