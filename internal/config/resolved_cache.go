@@ -253,6 +253,7 @@ func ResolvedProviderCached(cfg *City, name string) (ResolvedProvider, bool) {
 // caller's copy is independent of the cache entry.
 func deepCopyResolvedProvider(r ResolvedProvider) ResolvedProvider {
 	dup := r
+	dup.SkillVendors = cloneStrings(r.SkillVendors)
 	if r.Args != nil {
 		dup.Args = append([]string(nil), r.Args...)
 	}

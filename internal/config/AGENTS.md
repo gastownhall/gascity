@@ -95,3 +95,13 @@ agent's own qualified name is not a pool route.
 The controller builds this command only for expanded pool instances, which
 always have a `PoolName`. That includes `max_active_sessions = 1` pools, where
 it equals the agent's own qualified name. The empty case is a guard.
+
+## Provider skill sinks
+
+`ProviderSpec.SkillVendors` inherits as a presence-aware list: nil falls back
+to the provider family; an explicit empty list disables sinks. Preserve that
+distinction through chain folding, provider patches and pack-cache copies.
+Sink names and vendor validation belong to `materialize.ProviderSinks` (config
+cannot import materialize); startup/reload validates declarations alongside
+skill collisions. Every materialization and doctor path uses that resolver,
+including live sessions whose persisted provider is a wrapper name.

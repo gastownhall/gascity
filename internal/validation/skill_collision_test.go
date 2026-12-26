@@ -367,3 +367,21 @@ func TestValidateSkillCollisions(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateSkillCollisionsWrapperVendors(t *testing.T) {
+	root, standalone := t.TempDir(), ""
+	a, b := makeAgentSkillsDir(t, root, "a"), makeAgentSkillsDir(t, root, "b")
+	writeAgentSkill(t, a, "notes")
+	writeAgentSkill(t, b, "notes")
+	cfg := &config.City{
+		Providers: map[string]config.ProviderSpec{"launcher": {Base: &standalone, Command: "launcher", SkillVendors: []string{"claude", "codex", "pi"}}},
+		Agents:    []config.Agent{{Name: "a", Provider: "launcher", Scope: "city", SkillsDir: a}, {Name: "b", Provider: "launcher", Scope: "city", SkillsDir: b}},
+	}
+	if got := ValidateSkillCollisions(cfg); len(got) != 2 {
+		t.Fatalf("collisions = %+v, want one per distinct sink", got)
+	}
+	cfg.Agents[1].Provider = "pi"
+	if got := ValidateSkillCollisions(cfg); len(got) != 1 {
+		t.Fatalf("cross-provider collisions = %+v", got)
+	}
+}

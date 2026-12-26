@@ -265,6 +265,8 @@ type ProviderPatch struct {
 	ACPCommand *string `toml:"acp_command,omitempty"`
 	// Args overrides the provider args.
 	Args []string `toml:"args,omitempty"`
+	// SkillVendors replaces the provider skill vendor list, including an explicit empty list.
+	SkillVendors []string `toml:"skill_vendors,omitempty"`
 	// ACPArgs overrides the provider args for ACP transport sessions.
 	ACPArgs []string `toml:"acp_args,omitempty"`
 	// ArgsAppend overrides the provider args_append list.
@@ -863,6 +865,9 @@ func applyProviderPatch(cfg *City, patch *ProviderPatch) error {
 			newSpec.Args = make([]string, len(patch.Args))
 			copy(newSpec.Args, patch.Args)
 		}
+		if patch.SkillVendors != nil {
+			newSpec.SkillVendors = cloneStrings(patch.SkillVendors)
+		}
 		if patch.ACPArgs != nil {
 			newSpec.ACPArgs = make([]string, len(patch.ACPArgs))
 			copy(newSpec.ACPArgs, patch.ACPArgs)
@@ -908,6 +913,9 @@ func applyProviderPatch(cfg *City, patch *ProviderPatch) error {
 	if len(patch.Args) > 0 {
 		spec.Args = make([]string, len(patch.Args))
 		copy(spec.Args, patch.Args)
+	}
+	if patch.SkillVendors != nil {
+		spec.SkillVendors = cloneStrings(patch.SkillVendors)
 	}
 	if patch.ACPArgs != nil {
 		spec.ACPArgs = make([]string, len(patch.ACPArgs))

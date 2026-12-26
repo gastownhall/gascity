@@ -3091,6 +3091,7 @@ export type ProviderPatch = {
     PromptMode: string | null;
     ReadyDelayMs: number | null;
     Replace: boolean;
+    SkillVendors: Array<string> | null;
 };
 
 export type ProviderPatchSetInputBody = {

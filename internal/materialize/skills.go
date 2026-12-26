@@ -108,6 +108,45 @@ func VendorSink(provider string) (string, bool) {
 	return sink, ok
 }
 
+// ProviderSinks resolves the skill sinks a provider can read, relative to a
+// scope root or session workdir. Explicit skill_vendors (including an empty
+// list) wins over the built-in family. Sinks retain declaration order and are
+// deduplicated, since vendors such as codex and pi share a sink. Unknown
+// providers without a declaration have no sinks.
+func ProviderSinks(provider string, providers map[string]config.ProviderSpec) ([]string, error) {
+	var vendors []string
+	if spec, ok := providers[provider]; ok {
+		resolved, err := config.ResolveProviderChain(provider, spec, providers)
+		if err != nil {
+			return nil, fmt.Errorf("resolving skill sinks for provider %q: %w", provider, err)
+		}
+		vendors = resolved.SkillVendors
+	}
+	if vendors == nil {
+		family := config.BuiltinFamily(provider, providers)
+		if family == "" {
+			family = provider
+		}
+		if sink, ok := VendorSink(family); ok {
+			return []string{sink}, nil
+		}
+		return nil, nil
+	}
+	var sinks []string
+	seen := make(map[string]bool)
+	for _, vendor := range vendors {
+		sink, ok := VendorSink(vendor)
+		if !ok {
+			return nil, fmt.Errorf("provider %q: skill_vendors contains %q; allowed names: %s", provider, vendor, strings.Join(SupportedVendors(), ", "))
+		}
+		if !seen[sink] {
+			sinks = append(sinks, sink)
+			seen[sink] = true
+		}
+	}
+	return sinks, nil
+}
+
 // SupportedVendors returns the set of providers with materialization
 // sinks. Stable across calls; callers should not mutate the returned
 // slice.

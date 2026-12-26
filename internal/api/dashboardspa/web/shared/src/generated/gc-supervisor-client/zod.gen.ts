@@ -1559,7 +1559,8 @@ export const zProviderPatch = z.object({
     PromptFlag: z.string().nullable(),
     PromptMode: z.string().nullable(),
     ReadyDelayMs: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }).nullable(),
-    Replace: z.boolean()
+    Replace: z.boolean(),
+    SkillVendors: z.array(z.string()).nullable()
 });
 
 export const zListBodyProviderPatch = z.object({

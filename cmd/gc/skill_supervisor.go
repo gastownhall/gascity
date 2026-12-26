@@ -108,9 +108,13 @@ func stage1SkillRequests(cityPath string, cfg *config.City, stderr io.Writer) []
 		if !canStage1Materialize(rt, agent) {
 			continue
 		}
-		provider := effectiveAgentProviderFamily(agent, cfg.Workspace.Provider, cfg.Providers)
-		vendor, ok := materialize.VendorSink(provider)
-		if !ok {
+		provider := effectiveAgentProvider(agent, cfg.Workspace.Provider)
+		vendors, err := materialize.ProviderSinks(provider, cfg.Providers)
+		if err != nil {
+			fmt.Fprintf(stderr, "gc: stage-1 materialize-skills: %v\n", err) //nolint:errcheck // best-effort stderr
+			continue
+		}
+		if len(vendors) == 0 {
 			continue
 		}
 
@@ -137,7 +141,6 @@ func stage1SkillRequests(cityPath string, cfg *config.City, stderr io.Writer) []
 		if !filepath.IsAbs(scopeRoot) {
 			scopeRoot = filepath.Join(cityPath, scopeRoot)
 		}
-		sinkDir := filepath.Join(scopeRoot, vendor)
 
 		owned := append([]string{}, cityCat.OwnedRoots...)
 		if agentCat.OwnedRoot != "" {
@@ -147,16 +150,18 @@ func stage1SkillRequests(cityPath string, cfg *config.City, stderr io.Writer) []
 			continue
 		}
 
-		reqs = append(reqs, stage1SkillRequest{
-			Agent: agent.QualifiedName(),
-			Request: materialize.Request{
-				SinkDir:          sinkDir,
-				Desired:          desired,
-				OwnedRoots:       owned,
-				LegacyNames:      materialize.LegacyStubNames(),
-				LegacyOwnedRoots: materialize.LegacyOwnedRootsFor(cityPath),
-			},
-		})
+		for _, vendor := range vendors {
+			reqs = append(reqs, stage1SkillRequest{
+				Agent: agent.QualifiedName(),
+				Request: materialize.Request{
+					SinkDir:          filepath.Join(scopeRoot, vendor),
+					Desired:          desired,
+					OwnedRoots:       owned,
+					LegacyNames:      materialize.LegacyStubNames(),
+					LegacyOwnedRoots: materialize.LegacyOwnedRootsFor(cityPath),
+				},
+			})
+		}
 	}
 	return reqs
 }
@@ -178,6 +183,9 @@ func stage1SkillRequests(cityPath string, cfg *config.City, stderr io.Writer) []
 func checkSkillCollisions(cfg *config.City, cityPath string) error {
 	if cfg == nil {
 		return nil
+	}
+	if err := validation.ValidateSkillVendors(cfg); err != nil {
+		return err
 	}
 	collisions := validation.ValidateSkillCollisions(cfg)
 	if len(collisions) == 0 {

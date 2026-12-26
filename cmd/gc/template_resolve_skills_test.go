@@ -1026,3 +1026,59 @@ func TestResolveTemplateFrontmatterNameAnnotationKeepsFingerprints(t *testing.T)
 		})
 	}
 }
+
+func TestWrapperSkillVendorsStartupAndFingerprint(t *testing.T) {
+	city := t.TempDir()
+	writeTemplateResolveCityConfig(t, city, "file")
+	source := filepath.Join(city, "skills", "plan")
+	writeSkillSource(t, source)
+	cat := &materialize.CityCatalog{Entries: []materialize.SkillEntry{{Name: "plan", Source: source}}, OwnedRoots: []string{filepath.Dir(source)}}
+	promptFile := filepath.Join(city, "prompt.md")
+	if err := os.WriteFile(promptFile, []byte("Work on the assignment."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	standalone := ""
+	for _, separateWorkdir := range []bool{false, true} {
+		agent := &config.Agent{Name: "worker", Scope: "city", Provider: "launcher", PromptTemplate: promptFile}
+		if separateWorkdir {
+			agent.WorkDir = filepath.Join(city, "worktree")
+		}
+		resolve := func(vendors []string) TemplateParams {
+			t.Helper()
+			p := &agentBuildParams{
+				cityName: "city", cityPath: city, workspace: &config.Workspace{Provider: "launcher"},
+				providers: map[string]config.ProviderSpec{"launcher": {Base: &standalone, Command: "echo", PromptMode: "arg", SkillVendors: vendors}},
+				lookPath:  func(string) (string, error) { return "/bin/echo", nil }, fs: fsys.OSFS{},
+				beaconTime: time.Unix(0, 0), beadNames: make(map[string]string), stderr: io.Discard,
+				skillCatalog: cat, sessionProvider: "tmux",
+			}
+			tp, err := resolveTemplate(p, agent, agent.QualifiedName(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return tp
+		}
+		before := resolve(nil)
+		after := resolve([]string{"claude", "codex"})
+		hasRefresh := func(tp TemplateParams) bool {
+			for _, entry := range tp.Hints.PreStart {
+				if strings.Contains(entry, "internal materialize-skills") {
+					return true
+				}
+			}
+			return false
+		}
+		if hasRefresh(before) || hasRefresh(after) != separateWorkdir {
+			t.Fatalf("refresh before=%v after=%v separate=%v", hasRefresh(before), hasRefresh(after), separateWorkdir)
+		}
+		if strings.Contains(before.Prompt, "Skills available") || !strings.Contains(after.Prompt, "Skills available") {
+			t.Fatalf("appendix before=%q after=%q", before.Prompt, after.Prompt)
+		}
+		beforeConfig, afterConfig := templateParamsToConfig(before), templateParamsToConfig(after)
+		// Enabling sinks introduces a restart input only when a stage-2 refresh
+		// command is needed. The assigned-skills prompt alone is a next-start input.
+		if changed := runtime.CoreFingerprint(beforeConfig) != runtime.CoreFingerprint(afterConfig); changed != separateWorkdir {
+			t.Errorf("core changed=%v, separate=%v", changed, separateWorkdir)
+		}
+	}
+}
