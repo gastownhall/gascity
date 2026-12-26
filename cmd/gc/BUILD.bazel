@@ -1302,6 +1302,7 @@ go_test(
         "beads_provider_dirty_tables_test.go",
         "beads_provider_fanout_test.go",
         "beads_provider_health_publication_test.go",
+        "beads_provider_library_http_test.go",
         "beads_provider_lifecycle_fanout_test.go",
         "beads_provider_lifecycle_initlock_unix_test.go",
         "beads_provider_lifecycle_processgroup_unix_test.go",
