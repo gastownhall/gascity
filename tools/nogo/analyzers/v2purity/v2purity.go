@@ -109,14 +109,17 @@ func (r *Reaches) String() string { return "reaches " + r.Target + " via " + r.P
 // New is the analyzer for c.
 func New(c Config) *analysis.Analyzer {
 	return &analysis.Analyzer{
-		Name:      "v2purity",
-		Doc:       "the v2 reconciler's //gc:pure reachability and sealed-type rules",
-		Run:       func(pass *analysis.Pass) (any, error) { return nil, c.run(pass) },
+		Name: "v2purity",
+		Doc:  "the v2 reconciler's //gc:pure reachability and sealed-type rules",
+		Run: func(pass *analysis.Pass) (any, error) {
+			c.run(pass)
+			return nil, nil
+		},
 		FactTypes: []analysis.Fact{new(Reaches), new(Methods)},
 	}
 }
 
-func (c Config) run(pass *analysis.Pass) error {
+func (c Config) run(pass *analysis.Pass) {
 	switch path := pass.Pkg.Path(); {
 	case path == c.Package:
 		g := c.build(pass, true)
@@ -126,7 +129,6 @@ func (c Config) run(pass *analysis.Pass) error {
 	case c.Module != "" && strings.HasPrefix(path, c.Module) && !strings.HasSuffix(path, "_test"):
 		c.build(pass, false).export()
 	}
-	return nil
 }
 
 // cutover reports a missing Cutover constant, and the live exemptions left
@@ -238,7 +240,7 @@ func (g *graph) addFunc(d *ast.FuncDecl) {
 		return
 	}
 	g.nodes[fn] = &node{name: funcName(d), bodies: []ast.Node{d.Body}}
-	if directive(d.Doc, "//gc:pure") {
+	if isPure(d.Doc) {
 		g.roots = append(g.roots, fn)
 	}
 }
@@ -256,7 +258,7 @@ func (g *graph) addGen(d *ast.GenDecl) {
 				if i < len(s.Values) {
 					n.bodies = append(n.bodies, s.Values[i])
 				}
-				if directive(d.Doc, "//gc:pure") || directive(s.Doc, "//gc:pure") {
+				if isPure(d.Doc) || isPure(s.Doc) {
 					g.roots = append(g.roots, v)
 				}
 			}
@@ -266,7 +268,7 @@ func (g *graph) addGen(d *ast.GenDecl) {
 				continue
 			}
 			for _, f := range st.Fields.List {
-				if !directive(f.Doc, "//gc:pure") {
+				if !isPure(f.Doc) {
 					continue
 				}
 				for _, id := range f.Names {
@@ -1019,13 +1021,13 @@ func ident(e ast.Expr) *ast.Ident {
 	return nil
 }
 
-// directive reports a doc comment holding the directive d.
-func directive(doc *ast.CommentGroup, d string) bool {
+// isPure reports a doc comment holding the //gc:pure directive.
+func isPure(doc *ast.CommentGroup) bool {
 	if doc == nil {
 		return false
 	}
 	for _, cm := range doc.List {
-		if strings.TrimSpace(cm.Text) == d {
+		if strings.TrimSpace(cm.Text) == "//gc:pure" {
 			return true
 		}
 	}

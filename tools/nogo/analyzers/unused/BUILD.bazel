@@ -19,6 +19,7 @@ go_test(
     deps = [
         ":unused",
         "//tools/nogo/analyzers/internal/analyzertest",
+        "//tools/nogo/analyzers/internal/testunit",
     ],
 )
 

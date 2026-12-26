@@ -23,8 +23,9 @@ var Analyzer = &analysis.Analyzer{
 }
 
 func run(pass *analysis.Pass) (any, error) {
-	// Library-only units would count test-only uses as unused; see testunit.
-	if !testunit.HasTestFiles(pass) {
+	// A library unit of a tested package would count test-only uses as unused;
+	// see testunit.
+	if !testunit.SeesEveryCaller(pass) {
 		return nil, nil
 	}
 	// unused.Analyzer runs with unused.DefaultOptions, which equal
