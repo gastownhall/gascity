@@ -402,6 +402,12 @@ type hookClaimOps struct {
 	// EmitWorkStartedUnrecorded publishes work.started_unrecorded when a
 	// claim is delivered without its work_started record. Best-effort.
 	EmitWorkStartedUnrecorded func(sessionID, template, beadID string, cause error)
+	// InputWorkBeads lists the input-convoy work beads a candidate's workflow
+	// executes. Nil means the lookup is not wired and only the candidate's own
+	// gc.exclude_claimants is honored. A non-nil lookup that errors fails closed
+	// for that candidate: an excluded seat must not receive the step because the
+	// work bead could not be read.
+	InputWorkBeads func(ctx context.Context, dir string, env []string, candidate beads.Bead) ([]beads.Bead, error)
 	// WorkflowStore opens the store a candidate's workflow ancestry is read
 	// from, and a candidate stranded under a stopped workflow is closed in,
 	// writing as actor (see hookClaimWorkflowStop).
@@ -827,6 +833,9 @@ func (ops *hookClaimOps) applyDefaults() {
 	if ops.WorkflowStore == nil {
 		ops.WorkflowStore = hookWorkflowStoreWithBdStore
 	}
+	if ops.InputWorkBeads == nil {
+		ops.InputWorkBeads = hookInputWorkBeadsWithBdStore
+	}
 	if ops.EmitHookClaimReclaimedStale == nil {
 		ops.EmitHookClaimReclaimedStale = hookEmitClaimReclaimedStale
 	}
@@ -1225,7 +1234,8 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		reclaimedFrom := ""
 		// gc.exclude_claimants is checked before the reclaim lane too: an
 		// excluded session must not even revert a stale lease it cannot take.
-		if hookClaimExcludesSession(candidate, opts) {
+		// The list may live on the input work bead rather than this step.
+		if hookClaimExcludesSessionOrInputWork(ctx, candidate, opts, ops, dir, stderr) {
 			continue
 		}
 		if !hookCandidateClaimable(candidate, opts.RouteTargets, now) {
@@ -4759,6 +4769,62 @@ func hookClaimExclusionIdentities(opts hookClaimOptions) []string {
 // this session (beadmeta.ExcludesClaimant).
 func hookClaimExcludesSession(bead beads.Bead, opts hookClaimOptions) bool {
 	return beadmeta.ExcludesClaimant(bead.Metadata, hookClaimExclusionIdentities(opts)...)
+}
+
+// hookClaimExcludesSessionOrInputWork reports whether this session is excluded
+// by the candidate itself or by an input work bead of the workflow the
+// candidate executes. Pool routing stamps gc.exclude_claimants on the work
+// bead (the reviewer who must not re-claim their own recheck), not on the
+// do-work step the pool then hands out. A lookup error fails closed for that
+// candidate so the step is not handed out unread.
+func hookClaimExcludesSessionOrInputWork(ctx context.Context, bead beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
+	if hookClaimExcludesSession(bead, opts) {
+		return true
+	}
+	if ops.InputWorkBeads == nil || workflowRootIDForInputCheck(bead) == "" {
+		return false
+	}
+	works, err := ops.InputWorkBeads(ctx, dir, opts.Env, bead)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc hook --claim: not serving %s: cannot read its input work bead for %s: %v\n", bead.ID, beadmeta.ExcludeClaimantsMetadataKey, err) //nolint:errcheck
+		return true
+	}
+	for _, work := range works {
+		if hookClaimExcludesSession(work, opts) {
+			fmt.Fprintf(stderr, "gc hook --claim: not serving %s: input work bead %s %s excludes this session (%s)\n", bead.ID, work.ID, beadmeta.ExcludeClaimantsMetadataKey, opts.Assignee) //nolint:errcheck
+			return true
+		}
+	}
+	return false
+}
+
+// hookInputWorkBeadsWithBdStore loads the work beads a candidate's workflow
+// input convoy tracks. A candidate with no workflow root returns no beads and
+// does not open a store. The workflow root itself is included when it carries
+// no input convoy, so an exclusion stamped on the root is still seen.
+func hookInputWorkBeadsWithBdStore(ctx context.Context, dir string, env []string, candidate beads.Bead) ([]beads.Bead, error) {
+	rootID := workflowRootIDForInputCheck(candidate)
+	if rootID == "" {
+		return nil, nil
+	}
+	store := beads.WorkStore{Store: hookClaimBdStoreContext(ctx, dir, env, "")}
+	root := candidate
+	if rootID != candidate.ID {
+		var err error
+		root, err = store.Get(rootID)
+		if err != nil {
+			return nil, fmt.Errorf("loading workflow root %s: %w", rootID, err)
+		}
+	}
+	convoyID := strings.TrimSpace(root.Metadata[beadmeta.InputConvoyIDMetadataKey])
+	if convoyID == "" {
+		return []beads.Bead{root}, nil
+	}
+	members, err := convoy.MembersIn(convoy.MemberClasses{Convoy: store}, convoyID, true)
+	if err != nil {
+		return nil, fmt.Errorf("listing input convoy %s: %w", convoyID, err)
+	}
+	return members, nil
 }
 
 // releaseExcludedHookClaim gives back a claim this invocation just won whose
