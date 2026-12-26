@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -962,6 +963,10 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 		if !query.CreatedBefore.IsZero() || !query.UpdatedBefore.IsZero() {
 			tableLimit = 0
 		}
+		// Exclusions are applied Go-side below.
+		if query.HasExclusions() {
+			tableLimit = 0
+		}
 		rows, err := s.queryIssueTable(query, tables, extraWhere, extraArgs, tableLimit, orderBy)
 		if err != nil {
 			return nil, err
@@ -978,6 +983,9 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 		merged = filterDoltliteMetadata(merged, query.Metadata)
 	}
 	merged = filterDoltliteBeforeTimes(merged, query)
+	if query.HasExclusions() {
+		merged = slices.DeleteFunc(merged, query.excludes)
+	}
 	if orderBy == "" {
 		sortBeadsForQuery(merged, doltliteSortOrder(query.Sort))
 	}
@@ -1004,7 +1012,8 @@ func doltliteCanSelectBoundedTopN(query ListQuery, sets []doltliteTableSet, extr
 		len(query.Metadata) == 0 &&
 		query.CreatedBefore.IsZero() &&
 		query.UpdatedBefore.IsZero() &&
-		query.SeekAfter == nil
+		query.SeekAfter == nil &&
+		!query.HasExclusions()
 }
 
 // queryBoundedTopN resolves a bounded multi-table read by selecting the exact
@@ -1425,7 +1434,7 @@ func (s *DoltliteReadStore) queryIssueTable(query ListQuery, tables doltliteTabl
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if !query.SkipLabels {
+	if !query.SkipLabels || len(query.ExcludeUnassignedLabels) > 0 {
 		if err := s.hydrateLabels(beads, tables.labels); err != nil {
 			return nil, err
 		}

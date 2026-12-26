@@ -24,6 +24,10 @@ import (
 	"github.com/gastownhall/gascity/internal/session"
 )
 
+// MessageBeadType is the bead Type every mail message carries: the rule
+// IsMessageBead applies, for reads that leave mail out of a query.
+const MessageBeadType = "message"
+
 const (
 	fromSessionIDMetadataKey = mail.FromSessionIDMetadataKey
 	fromDisplayMetadataKey   = mail.FromDisplayMetadataKey
@@ -32,7 +36,7 @@ const (
 
 	// messageBeadType is the bead Type every mail message carries. It is the
 	// single confined spelling of the message-bead class marker.
-	messageBeadType = "message"
+	messageBeadType = MessageBeadType
 
 	cachedSessionBeadRefreshInterval = 30 * time.Second
 )

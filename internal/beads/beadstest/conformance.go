@@ -525,6 +525,73 @@ func RunStoreTestsWithOptions(t *testing.T, newStore func() beads.Store, opts Op
 		}
 	})
 
+	t.Run("ListAppliesExclusions", func(t *testing.T) {
+		s := newStore()
+		for _, b := range []beads.Bead{
+			{Title: "work"},
+			{Title: "assigned-work", Assignee: "worker"},
+			{Title: "chat", Labels: []string{"excluded-label"}},
+			{Title: "assigned-chat", Labels: []string{"excluded-label"}, Assignee: "worker"},
+			{Title: "mail", Type: "message"},
+			{Title: "assigned-mail", Type: "message", Assignee: "worker"},
+			{Title: "other-label", Labels: []string{"kept-label"}},
+		} {
+			if _, err := s.Create(b); err != nil {
+				t.Fatalf("Create(%q): %v", b.Title, err)
+			}
+		}
+		types := []string{"message"}
+		labels := []string{"excluded-label"}
+		for _, tc := range []struct {
+			name  string
+			query beads.ListQuery
+			want  []string
+		}{
+			{
+				name:  "types",
+				query: beads.ListQuery{AllowScan: true, ExcludeTypes: types},
+				want:  []string{"work", "assigned-work", "chat", "assigned-chat", "other-label"},
+			},
+			{
+				name:  "unassigned labels",
+				query: beads.ListQuery{AllowScan: true, ExcludeUnassignedLabels: labels},
+				want:  []string{"work", "assigned-work", "assigned-chat", "mail", "assigned-mail", "other-label"},
+			},
+			{
+				name:  "status and both tiers",
+				query: beads.ListQuery{Status: "open", TierMode: beads.TierBoth, Live: true, ExcludeTypes: types, ExcludeUnassignedLabels: labels},
+				want:  []string{"work", "assigned-work", "assigned-chat", "other-label"},
+			},
+			{
+				name:  "assignee",
+				query: beads.ListQuery{Assignee: "worker", ExcludeTypes: types, ExcludeUnassignedLabels: labels},
+				want:  []string{"assigned-work", "assigned-chat"},
+			},
+		} {
+			got, err := s.List(tc.query)
+			if err != nil {
+				t.Fatalf("%s: List: %v", tc.name, err)
+			}
+			if titles := titlesOf(got); !hasExactly(titles, tc.want...) {
+				t.Errorf("%s: titles = %v, want %v", tc.name, titles, tc.want)
+			}
+		}
+		// A limit counts the rows that survive the exclusions, not the rows
+		// read before them.
+		got, err := s.List(beads.ListQuery{AllowScan: true, ExcludeTypes: types, ExcludeUnassignedLabels: labels, Limit: 3})
+		if err != nil {
+			t.Fatalf("limit: List: %v", err)
+		}
+		if len(got) != 3 {
+			t.Errorf("limit: got %d beads %v, want 3", len(got), titlesOf(got))
+		}
+		// An exclusion is not a filter.
+		_, err = s.List(beads.ListQuery{ExcludeTypes: types, ExcludeUnassignedLabels: labels})
+		if !errors.Is(err, beads.ErrQueryRequiresScan) {
+			t.Errorf("exclusions alone: err = %v, want ErrQueryRequiresScan", err)
+		}
+	})
+
 	t.Run("ReadyReturnsOpenBeads", func(t *testing.T) {
 		s := newStore()
 		_, err := s.Create(beads.Bead{Title: "first"})

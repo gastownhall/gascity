@@ -159,6 +159,10 @@ func doltliteCountSupported(query ListQuery) bool {
 	if query.Limit > 0 {
 		return false
 	}
+	// Exclusions are applied Go-side by List.
+	if query.HasExclusions() {
+		return false
+	}
 	return true
 }
 
