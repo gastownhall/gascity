@@ -426,6 +426,17 @@ func TestCorePackClaimTextTreatsFailedClaimAsHeld(t *testing.T) {
 	const doWorkName = "formulas/mol-do-work.toml do-work step"
 	doWork := formulaStep(t, readFormula(t, "mol-do-work.toml"), "do-work")
 	texts := map[string]string{doWorkName: doWork}
+	// hostedClaimClauses holds the 1.5.x hosted-city (D38) phrases: on a bead
+	// store attached with `bd connect`, gc bd update --claim is the guarded
+	// claim gc hook --claim uses, and gc hook --claim is the preferred pickup.
+	hostedClaimClauses := map[string][]string{
+		doWorkName:                {"on a hosted city (a bead store attached with `bd connect`)", "wins only an open bead that is unassigned or slung to this session"},
+		"skills/gc-work/SKILL.md": {"on a hosted city (a bead store attached with `bd connect`)", "wins only an open bead that is unassigned or slung to this session"},
+		"overlay/per-provider/copilot/.github/copilot-instructions.md": {
+			"on a hosted city (a bead store attached with `bd connect`)",
+			"(preferred on a hosted city)",
+		},
+	}
 	for _, path := range []string{
 		"skills/gc-work/SKILL.md",
 		"overlay/per-provider/copilot/.github/copilot-instructions.md",
@@ -466,6 +477,11 @@ func TestCorePackClaimTextTreatsFailedClaimAsHeld(t *testing.T) {
 		for _, banned := range []string{"run `gc hook` to check for and claim", "`gc hook` — check for and claim"} {
 			if strings.Contains(flat, banned) {
 				t.Errorf("%s says plain gc hook claims work (%q); only gc hook --claim claims", name, banned)
+			}
+		}
+		for _, clause := range hostedClaimClauses[name] {
+			if !strings.Contains(flat, clause) {
+				t.Errorf("%s lost the hosted-city claim clause %q (D38: on a `bd connect`ed store the claim is the guarded one)", name, clause)
 			}
 		}
 	}
