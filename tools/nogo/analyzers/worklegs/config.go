@@ -40,6 +40,9 @@ var Analyzer = New(Config{
 		"workAssignment.ReleaseWorkBead":         {"releaseServed": "the verb's release of one claim"},
 		"workAssignment.ReleaseDetachedWorkBead": {"releaseServed": "the verb's release of one claim carrying gc.detached, clearing it in the release write"},
 		"releaseOrphanedPoolAssignment":          {"releaseServed": "the verb's release of one claim (the orphan write)"},
+		"workAssignment.releaseStoreBlockedWorkBead": {
+			"releaseServedStoreBlocked": "releaseServed's release of one store-blocked claim, fenced on its raw status",
+		},
 		"workAssignment.releaseWorkBead": {
 			"workAssignment.ReleaseWorkBead":         "its body",
 			"workAssignment.ReleaseDetachedWorkBead": "its body, clearing gc.detached in the release write",
@@ -48,14 +51,16 @@ var Analyzer = New(Config{
 			"releaseOrphanedPoolAssignment": "its fallback tier",
 		},
 		"releaseWorkAssignmentIfRevisionMatches": {
-			"workAssignment.releaseWorkBead": "its revision-fenced tier",
-			"releaseOrphanedPoolAssignment":  "its revision-fenced tier",
+			"workAssignment.releaseWorkBead":             "its revision-fenced tier",
+			"releaseOrphanedPoolAssignment":              "its revision-fenced tier",
+			"workAssignment.releaseStoreBlockedWorkBead": "its revision-fenced tier",
 		},
 		"releaseWorkAssignmentIfCurrent": {"workAssignment.releaseWorkBead": "its assignee-fenced tier"},
 		"releaseAssignmentFenced": {
-			"workAssignment.releaseWorkBead":   "its fenced tier",
-			"workAssignment.ReassignWorkBead":  "a reassignment's fenced write, not a release",
-			"releasePoolAssignmentWithRecheck": "its fenced write",
+			"workAssignment.releaseWorkBead":             "its fenced tier",
+			"workAssignment.ReassignWorkBead":            "a reassignment's fenced write, not a release",
+			"releasePoolAssignmentWithRecheck":           "its fenced write",
+			"workAssignment.releaseStoreBlockedWorkBead": "its fenced tier, on the raw status",
 		},
 	},
 	Scope:        "workScope",
