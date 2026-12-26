@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -858,6 +859,18 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		}, interval, stdout, stderr)
 	}
 
+	// A heartbeat's output is held back until bd exits: when bd refused it
+	// only because the server keeps no claim leases (a Beads Cloud cell does
+	// not serve issues.heartbeat), gc answers with a read-only check of the
+	// claim instead of bd's refusal (bd_heartbeat_unleased.go). Any other
+	// outcome is replayed exactly as bd wrote it.
+	heartbeat := len(bdArgs) == 2 && bdArgs[0] == "heartbeat"
+	var heartbeatStdout, heartbeatStderr bytes.Buffer
+	if heartbeat {
+		cmd.Stdout = &heartbeatStdout
+		cmd.Stderr = io.MultiWriter(&heartbeatStderr, stderrScan)
+	}
+
 	traceStart := time.Now()
 	runErr := cmd.Run()
 	traceExit := 0
@@ -870,6 +883,20 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	beads.TraceBDCall("go:gc-bd-passthrough", target.ScopeRoot, bdArgs, traceStart, traceExit, runErr)
+
+	if heartbeat {
+		claimReader := func() beadReader {
+			if guardStore == nil {
+				guardStore = bdWriteGuardStore(target.ScopeRoot, cityPath, cfg)
+			}
+			return guardStore
+		}
+		if code, answered := answerBdHeartbeatRefusal(traceExit, &heartbeatStdout, &heartbeatStderr, bdArgs[1], cmd.Env, claimReader, stdout, stderr); answered {
+			return code
+		}
+		_, _ = stdout.Write(heartbeatStdout.Bytes())
+		_, _ = stderr.Write(heartbeatStderr.Bytes())
+	}
 
 	if runErr != nil {
 		if traceExit > 0 {
