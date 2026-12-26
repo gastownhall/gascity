@@ -1,6 +1,8 @@
 package beadstest
 
 import (
+	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -116,5 +118,81 @@ func TestFakeBdCreateKeepsParentAndEphemeral(t *testing.T) {
 	}
 	if _, err := store.Get(eph.ID); err != nil {
 		t.Fatalf("bd show did not answer the ephemeral bead: %v", err)
+	}
+}
+
+// fakeBdListIDs runs a raw `bd list` against f and returns the row ids.
+func fakeBdListIDs(t *testing.T, f *FakeBd, args ...string) []string {
+	t.Helper()
+	out, err := f.Run("", "bd", append([]string{"list", "--json", "--limit", "0"}, args...)...)
+	if err != nil {
+		t.Fatalf("bd list %v: %v", args, err)
+	}
+	var rows []fakeBdIssue
+	if err := json.Unmarshal(out, &rows); err != nil {
+		t.Fatalf("decoding bd list %v: %v", args, err)
+	}
+	ids := make([]string, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// TestFakeBdListHonorsIDFlagLikeBd pins the fake's `bd list --id`: bd splits
+// the value on commas, trims each id and drops blanks, and an id set left
+// empty means no id filter at all.
+func TestFakeBdListHonorsIDFlagLikeBd(t *testing.T) {
+	f := NewFakeBd()
+	store := f.NewBdStore()
+	var ids []string
+	for _, title := range []string{"a", "b", "c"} {
+		b, err := store.Create(beads.Bead{Title: title, Type: "task"})
+		if err != nil {
+			t.Fatalf("Create(%s): %v", title, err)
+		}
+		ids = append(ids, b.ID)
+	}
+	all := slices.Sorted(slices.Values(ids))
+	for _, tc := range []struct {
+		name string
+		arg  string
+		want []string
+	}{
+		{"one id", "--id=" + ids[1], []string{ids[1]}},
+		{"comma list", "--id=" + ids[0] + "," + ids[2], slices.Sorted(slices.Values([]string{ids[0], ids[2]}))},
+		{"spaces trimmed", "--id= " + ids[0] + " , " + ids[1] + " ", slices.Sorted(slices.Values([]string{ids[0], ids[1]}))},
+		{"blank entries dropped", "--id=," + ids[2] + ",,", []string{ids[2]}},
+		{"blank-only means no filter", "--id= , ", all},
+		{"empty means no filter", "--id=", all},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := fakeBdListIDs(t, f, tc.arg); !slices.Equal(got, tc.want) {
+				t.Errorf("bd list %s = %v, want %v", tc.arg, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestFakeBdListIncludeInfraReturnsEphemeralRows pins that the fake's bd list
+// returns wisps-plane rows under --include-infra, as bd does, and hides them
+// without it.
+func TestFakeBdListIncludeInfraReturnsEphemeralRows(t *testing.T) {
+	f := NewFakeBd()
+	store := f.NewBdStore()
+	durable, err := store.Create(beads.Bead{Title: "durable", Type: "task"})
+	if err != nil {
+		t.Fatalf("Create(durable): %v", err)
+	}
+	wisp, err := store.Create(beads.Bead{Title: "wisp", Type: "task", Ephemeral: true})
+	if err != nil {
+		t.Fatalf("Create(wisp): %v", err)
+	}
+	if got := fakeBdListIDs(t, f); !slices.Equal(got, []string{durable.ID}) {
+		t.Errorf("bd list = %v, want only the durable row %s", got, durable.ID)
+	}
+	if got, want := fakeBdListIDs(t, f, "--include-infra"), slices.Sorted(slices.Values([]string{durable.ID, wisp.ID})); !slices.Equal(got, want) {
+		t.Errorf("bd list --include-infra = %v, want %v", got, want)
 	}
 }
