@@ -934,3 +934,42 @@ func TestRetireSuspendedRigScopeOncePerSuspensionEpisode(t *testing.T) {
 		t.Fatalf("provider ops = %q, want exactly one stop for the episode", ops)
 	}
 }
+
+func TestRetireSuspendedScopeReportsRestartOncePerEpisode(t *testing.T) {
+	cr, _, rig, _ := quiescenceRuntime(t, "")
+	t.Setenv("GC_SUSPENDED", "")
+	var stderr strings.Builder
+	cr.stderr = &stderr
+	oldPair, oldStop := suspendedScopePair, stopSuspendedScopeStore
+	t.Cleanup(func() { suspendedScopePair, stopSuspendedScopeStore = oldPair, oldStop })
+	suspendedScopePair = func(root string) (bool, bool) { return samePath(root, rig), samePath(root, rig) }
+	stops := 0
+	stopSuspendedScopeStore = func(_ context.Context, _, _ string, check func() error) error {
+		if err := check(); err != nil {
+			return err
+		}
+		stops++
+		return nil
+	}
+	p := &tickPass{ctx: t.Context(), sessionBeads: newSessionBeadSnapshotFromInfos(nil)}
+	tick := func() { cr.tickRetireSuspendedRigScopes(p) }
+	for episode := 1; episode <= 2; episode++ {
+		cr.cfg.Rigs[0].Suspended = true
+		// The rig's sessions have already drained for a full tick.
+		cr.drainedLastTick = map[string]bool{normalizePathForCompare(rig): true}
+		tick()
+		if stderr.Len() != 0 {
+			t.Fatalf("first stop: unexpected warning %q", stderr.String())
+		}
+		tick()
+		tick()
+		line := stderr.String()
+		if stops != 3*episode || strings.Count(line, "\n") != 1 || !strings.Contains(line, rig) ||
+			!strings.Contains(line, "read") || !strings.Contains(line, "stopping") {
+			t.Fatalf("episode %d: got %d stops and stderr %q, want three stops and one restart warning per episode", episode, stops, line)
+		}
+		stderr.Reset()
+		cr.cfg.Rigs[0].Suspended = false
+		tick()
+	}
+}

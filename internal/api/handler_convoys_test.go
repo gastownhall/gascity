@@ -12,6 +12,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/beads/splittest"
 	"github.com/gastownhall/gascity/internal/config"
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
 )
@@ -606,5 +607,152 @@ func TestConvoyListAndCheckLeaveSuspendedRigsCold(t *testing.T) {
 	}
 	if n := dead.reads.Load(); n != 0 {
 		t.Errorf("the suspended rig's store was read %d times, want 0", n)
+	}
+}
+
+// convoyReadStore counts by-id probes, including misses. Item reads for add
+// and remove are separate from the probe for the convoy itself.
+type convoyReadStore struct {
+	beads.Store
+	gets atomic.Int32
+	fail bool
+}
+
+func (s *convoyReadStore) Get(id string) (beads.Bead, error) {
+	if id != "zz-item" {
+		s.gets.Add(1)
+	}
+	if (id == "zz-failure" || id == "legacy-failure") && s.fail {
+		return beads.Bead{}, errors.New("owner offline")
+	}
+	return s.Store.Get(id)
+}
+
+func convoyReadFixture(t *testing.T) (*fakeMutatorState, *convoyReadStore, *convoyReadStore, *convoyReadStore) {
+	t.Helper()
+	state := newFakeMutatorState(t)
+	state.cfg.Workspace.Prefix = "ct"
+	state.cfg.Rigs = []config.Rig{
+		{Name: "asleep", Prefix: "sl", Suspended: true},
+		{Name: "zulu", Prefix: "zz"},
+	}
+	state.rigBits.suspended = map[string]bool{"asleep": true}
+	city := &convoyReadStore{Store: beads.NewMemStore()}
+	warm := &convoyReadStore{fail: true, Store: beads.NewMemStoreFrom(1, []beads.Bead{
+		{ID: "zz-1", Type: "convoy", Status: "open"},
+		{ID: "zz-item", Type: "task", Status: "open", ParentID: "zz-1"},
+		{ID: "zz-task", Type: "task", Status: "open"},
+	}, nil)}
+	cold := &convoyReadStore{Store: beads.NewMemStoreFrom(1, []beads.Bead{
+		{ID: "sl-1", Type: "convoy", Status: "open"},
+		{ID: "sl-root", Type: "task", Status: "open", Metadata: map[string]string{"gc.kind": "workflow"}},
+	}, nil)}
+	state.cityBeadStore = city
+	state.stores = map[string]beads.Store{"asleep": cold, "zulu": warm}
+	// Under the split-strict gate an unsplit city serves the classes through a
+	// second view of its own store, so a class probe would count as a city work
+	// read. Give the classes the separate binding a split city has.
+	if splittest.GateEnabled() {
+		binding := beads.NewMemStore()
+		state.graphBeadStore, state.sessionsBeadStore = binding, binding
+		state.ordersBeadStore, state.nudgesBeadStore = binding, binding
+	}
+	return state, city, warm, cold
+}
+
+// sameConvoyReads compares Get counts [city warm suspended]. The split-strict
+// gate's work view reads a row again to classify it before listing its deps, so
+// under the gate a store that should be read may count more; a store that
+// should stay cold must still count nothing.
+func sameConvoyReads(got, want [3]int32) bool {
+	if !splittest.GateEnabled() {
+		return got == want
+	}
+	for i := range got {
+		if got[i] < want[i] || (want[i] == 0 && got[i] != 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestConvoyRoutesResolveOwner(t *testing.T) {
+	for _, route := range []string{"get", "add", "remove", "check", "close", "delete"} {
+		t.Run(route, func(t *testing.T) {
+			state, city, warm, cold := convoyReadFixture(t)
+			h := newTestCityHandler(t, state)
+			status, code := http.StatusBadRequest, "invalid-request"
+			if route == "get" {
+				status, code = http.StatusNotFound, "convoy-not-found"
+			}
+			for _, tc := range []struct {
+				id           string
+				status       int
+				code, detail string
+			}{
+				{"zz-missing", 404, "convoy-not-found", "convoy zz-missing not found"},
+				{"zz-task", status, code, "bead zz-task is not a convoy"},
+				{"zz-failure", 500, "internal", "owner offline"},
+				{"legacy-failure", 500, "internal", "owner offline"},
+				{"zz-1", 200, "", ""},
+			} {
+				url := cityURL(state, "/convoy/"+tc.id)
+				var req *http.Request
+				switch route {
+				case "get":
+					req = httptest.NewRequest("GET", url, nil)
+				case "check":
+					req = httptest.NewRequest("GET", url+"/check", nil)
+				case "delete":
+					req = newDeleteRequest(url)
+				case "close":
+					req = newPostRequest(url+"/close", nil)
+				default:
+					req = newPostRequest(url+"/"+route, strings.NewReader(`{"items":["zz-item"]}`))
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != tc.status {
+					t.Errorf("%s: got %d %s, want %d", tc.id, rec.Code, rec.Body, tc.status)
+				} else if tc.code != "" {
+					var problem struct{ Code, Detail string }
+					if err := json.Unmarshal(rec.Body.Bytes(), &problem); err != nil || problem.Code != tc.code || problem.Detail != tc.detail {
+						t.Errorf("%s: got %s, want %s: %s", tc.id, rec.Body, tc.code, tc.detail)
+					}
+				}
+				got := [3]int32{city.gets.Swap(0), warm.gets.Swap(0), cold.gets.Swap(0)}
+				// A miss on GET and DELETE still calls the graph compatibility probe.
+				if tc.id == "zz-missing" && (route == "get" || route == "delete") {
+					continue
+				}
+				want := [3]int32{0, 1, 0}
+				if tc.id == "legacy-failure" {
+					want = [3]int32{1, 1, 1}
+					if route == "check" {
+						want[2] = 0
+					}
+				}
+				if !sameConvoyReads(got, want) {
+					t.Errorf("%s: Get counts [city warm suspended] = %v, want %v", tc.id, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestConvoyCheckSkipsSuspendedOwner(t *testing.T) {
+	state, city, warm, cold := convoyReadFixture(t)
+	h := newTestCityHandler(t, state)
+	for _, tc := range []struct {
+		path   string
+		status int
+		reads  int32
+	}{{"/convoy/sl-1/check", 404, 0}, {"/convoy/sl-1", 200, 1}} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", cityURL(state, tc.path), nil))
+		got := [3]int32{city.gets.Load(), warm.gets.Load(), cold.gets.Load()}
+		if rec.Code != tc.status || !sameConvoyReads(got, [3]int32{0, 0, tc.reads}) {
+			t.Errorf("%s: got %d, Get counts [city warm suspended] = %v, want %d [0 0 %d]", tc.path, rec.Code, got, tc.status, tc.reads)
+		}
 	}
 }

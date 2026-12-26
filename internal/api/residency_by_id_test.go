@@ -25,7 +25,7 @@ import (
 // boundary forbids of a consumer.
 func (s *Server) beadStoresForID(id string) []beads.Store {
 	st := s.state.Stores()
-	plan, err := storeref.Plan(storeref.ByID{ID: id, WorkAxis: apiWorkAxis{s: s, st: st}}, st.Topology())
+	plan, err := storeref.Plan(storeref.ByID{ID: id, WorkAxis: &apiWorkAxis{state: s.state, st: st}}, st.Topology())
 	if err != nil {
 		return nil
 	}
