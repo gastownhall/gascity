@@ -74,6 +74,14 @@ py_test(
     main = ".github/workflows/scripts/test_runner_policy.py",
 )
 
+py_test(
+    name = "dispatch_labeled_pr_suite_policy_test",
+    size = "small",
+    srcs = [".github/workflows/scripts/test_dispatch_labeled_pr_suite_policy.py"],
+    data = [".github/workflows/dispatch-labeled-pr-suite.yml"],
+    main = ".github/workflows/scripts/test_dispatch_labeled_pr_suite_policy.py",
+)
+
 # tools/bazel/ci_analytics_extract.py: the lane/coverage job step that turns
 # a BEP file, compact exec log and profile into the redacted ci-analytics
 # artifact. testdata/ci_analytics/real/* are genuine Bazel 9.2.0 output
