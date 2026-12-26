@@ -298,6 +298,23 @@ func (s *sessionBeadSnapshot) WriteBackReconcileInfos(infoByID map[string]sessio
 	}
 }
 
+// openSnapshotForDispatch builds the open-session view after writeback. The
+// trace carrier retains closed rows and its pre-reconcile name indexes; nudge
+// consumers need closed rows removed and indexes rebuilt from the folded Info.
+// This is an in-memory projection, never a store refresh or cross-tick cache.
+func (s *sessionBeadSnapshot) openSnapshotForDispatch() *sessionBeadSnapshot {
+	if s == nil || s.LoadError() != nil {
+		return s
+	}
+	var infos []sessionpkg.Info
+	for _, info := range s.OpenInfos() {
+		if !info.Closed {
+			infos = append(infos, info)
+		}
+	}
+	return newSessionBeadSnapshotFromInfos(infos)
+}
+
 // OpenForReconcile is the reconciler tick feed: a copy of every open session's
 // ReconcileSession (Info paired with its circuit-breaker cluster), in the same order as
 // OpenInfos(). OpenForReconcile()[i].Info equals OpenInfos()[i] and
