@@ -160,7 +160,10 @@ mkdir -p "$(dirname "$WT")"
 
 STAGE=""
 
-merge_stage_entry() {
+# The body is a subshell: POSIX sh has no local variables, so with a { }
+# body the recursive call overwrote the caller's SRC and DST, and the next
+# sibling entry was merged beneath the previous one.
+merge_stage_entry() (
     SRC="$1"
     DST="$2"
 
@@ -171,14 +174,14 @@ merge_stage_entry() {
             merge_stage_entry "$ENTRY" "$DST/$(basename "$ENTRY")"
         done
         rmdir "$SRC" 2>/dev/null || true
-        return 0
+        exit 0
     fi
 
     if [ -e "$DST" ]; then
-        return 0
+        exit 0
     fi
     mv "$SRC" "$DST"
-}
+)
 
 restore_stage() {
     [ -n "$STAGE" ] || return 0
