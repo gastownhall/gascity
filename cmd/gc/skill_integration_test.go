@@ -579,7 +579,7 @@ func TestBuildAssignedSkillsPromptFragmentPartitions(t *testing.T) {
 		},
 	}
 	a := &config.Agent{Name: "mayor", Scope: "city"}
-	got := buildAssignedSkillsPromptFragment(a, city, agentCat)
+	got := buildAssignedSkillsPromptFragment(a, city, agentCat, "")
 
 	mustContain := []string{
 		"## Skills available to this session",
@@ -608,7 +608,7 @@ func TestBuildAssignedSkillsPromptFragmentPartitions(t *testing.T) {
 func TestBuildAssignedSkillsPromptFragmentEmptyInputs(t *testing.T) {
 	t.Parallel()
 	a := &config.Agent{Name: "x"}
-	if got := buildAssignedSkillsPromptFragment(a, nil, materialize.AgentCatalog{}); got != "" {
+	if got := buildAssignedSkillsPromptFragment(a, nil, materialize.AgentCatalog{}, ""); got != "" {
 		t.Errorf("empty inputs should return empty fragment, got: %q", got)
 	}
 	// City-only (no agent-local) still renders, just without the Assigned section.
@@ -617,7 +617,7 @@ func TestBuildAssignedSkillsPromptFragmentEmptyInputs(t *testing.T) {
 			{Name: "gc-work", Source: "/x", Origin: "core", Description: "Work stuff"},
 		},
 	}
-	got := buildAssignedSkillsPromptFragment(a, city, materialize.AgentCatalog{})
+	got := buildAssignedSkillsPromptFragment(a, city, materialize.AgentCatalog{}, "")
 	if got == "" {
 		t.Fatal("expected non-empty fragment when city catalog has entries")
 	}
@@ -635,7 +635,7 @@ func TestBuildAssignedSkillsPromptFragmentAgentOnlyNoCity(t *testing.T) {
 	agentCat := materialize.AgentCatalog{
 		Entries: []materialize.SkillEntry{{Name: "only-mine", Source: "/x", Origin: "agent"}},
 	}
-	got := buildAssignedSkillsPromptFragment(a, nil, agentCat)
+	got := buildAssignedSkillsPromptFragment(a, nil, agentCat, "")
 	if got == "" {
 		t.Fatal("agent-local-only should still render")
 	}
@@ -655,7 +655,7 @@ func TestBuildAssignedSkillsPromptFragmentOmitsDescriptionWhenMissing(t *testing
 			{Name: "bare", Source: "/x", Origin: "city"}, // no Description
 		},
 	}
-	got := buildAssignedSkillsPromptFragment(a, city, materialize.AgentCatalog{})
+	got := buildAssignedSkillsPromptFragment(a, city, materialize.AgentCatalog{}, "")
 	// Name present, no dash-separator.
 	if !strings.Contains(got, "`bare`") {
 		t.Errorf("missing bare skill name:\n%s", got)
@@ -681,7 +681,7 @@ func TestBuildAssignedSkillsPromptFragmentShowsFrontmatterName(t *testing.T) {
 			{Name: "bare", Source: "/b", Origin: "agent", FrontmatterName: "bare-tool"},
 		},
 	}
-	got := buildAssignedSkillsPromptFragment(&config.Agent{Name: "worker", Scope: "city"}, city, agentCat)
+	got := buildAssignedSkillsPromptFragment(&config.Agent{Name: "worker", Scope: "city"}, city, agentCat, "")
 	for _, want := range []string{
 		"### Assigned to you\n\n- `local-dir` (SKILL.md name: `local-name`) — Local skill\n",
 		"- `tools.lint` (SKILL.md name: `lint`)\n",
@@ -714,10 +714,10 @@ func TestBuildAssignedSkillsPromptFragmentFrontmatterNameMatchesOrEmpty(t *testi
 	a := &config.Agent{Name: "worker", Scope: "city"}
 	got := buildAssignedSkillsPromptFragment(a,
 		&materialize.CityCatalog{Entries: entries(false)},
-		materialize.AgentCatalog{Entries: entries(false)[:2]})
+		materialize.AgentCatalog{Entries: entries(false)[:2]}, "")
 	want := buildAssignedSkillsPromptFragment(a,
 		&materialize.CityCatalog{Entries: entries(true)},
-		materialize.AgentCatalog{Entries: entries(true)[:2]})
+		materialize.AgentCatalog{Entries: entries(true)[:2]}, "")
 	if got != want {
 		t.Errorf("fragment changed for names that match or are empty:\ngot:\n%s\nwant:\n%s", got, want)
 	}
@@ -736,7 +736,7 @@ func TestBuildAssignedSkillsPromptFragmentFrontmatterNameMatchesOrEmpty(t *testi
 			{Name: "blank", Source: "/b", Origin: "city", Description: "d"},
 			{Name: "spaces", Source: "/s", Origin: "city", Description: "d", FrontmatterName: "   "},
 		}},
-		materialize.AgentCatalog{})
+		materialize.AgentCatalog{}, "")
 	for _, want := range []string{
 		"- `plan` — d *(city)*\n",
 		"- `blank` — d *(city)*\n",
@@ -744,6 +744,169 @@ func TestBuildAssignedSkillsPromptFragmentFrontmatterNameMatchesOrEmpty(t *testi
 	} {
 		if !strings.Contains(shared, want) {
 			t.Errorf("shared fragment missing %q:\n%s", want, shared)
+		}
+	}
+}
+
+// TestBuildAssignedSkillsPromptFragmentOpencodeNames pins the opencode
+// appendix: each bullet leads with the SKILL.md declared name (the name
+// opencode 1.x registers), labels a differing directory ID and the skill's
+// file, falls back to file guidance when no declared name is available
+// (including entries from snapshots written before the field existed), and
+// the guidance never claims skill bodies load automatically (#8501).
+func TestBuildAssignedSkillsPromptFragmentOpencodeNames(t *testing.T) {
+	t.Parallel()
+	city := &materialize.CityCatalog{
+		Entries: []materialize.SkillEntry{
+			{Name: "core.task-helper", Source: "/p/task-helper", Origin: "core", Description: "Help with tasks", FrontmatterName: "task-helper"},
+			{Name: "plan", Source: "/c/plan", Origin: "city", Description: "Plan the work", FrontmatterName: "plan"},
+			{Name: "core.padded", Source: "/p/padded", Origin: "core", FrontmatterName: "  padded  "},
+			// A snapshot written before declared names were recorded
+			// decodes with no FrontmatterName.
+			{Name: "core.legacy", Source: "/p/legacy", Origin: "core", Description: "Older snapshot"},
+		},
+	}
+	agentCat := materialize.AgentCatalog{
+		Entries: []materialize.SkillEntry{
+			{Name: "local-dir", Source: "/a/local-dir", Origin: "agent", Description: "Local skill", FrontmatterName: "local-name"},
+			{Name: "mine", Source: "/a/mine", Origin: "agent", FrontmatterName: "mine"},
+			{Name: "blank", Source: "/a/blank", Origin: "agent", FrontmatterName: "   "},
+		},
+	}
+	got := buildAssignedSkillsPromptFragment(&config.Agent{Name: "coder", Scope: "city"}, city, agentCat, "opencode")
+	want := "## Skills available to this session\n\n" +
+		"You are `coder`. The following skills are materialized in your provider's skill directory (`.opencode/skills`). opencode discovers them there; a skill's instructions reach you when you invoke it with the `skill` tool or read its SKILL.md file.\n\n" +
+		"Each bullet leads with the skill's declared name — the `name:` in its SKILL.md frontmatter — which is the name to pass to the `skill` tool. When the skill's directory ID differs, the bullet labels it along with the skill's file: if the `skill` tool lists skills by directory ID instead, use the labeled directory ID. If the `skill` tool lists neither name, or a skill has no declared name, read the listed SKILL.md file rather than retrying a name the tool did not list.\n\n" +
+		"### Assigned to you\n\n" +
+		"- `local-name` (directory ID `local-dir`; file `.opencode/skills/local-dir/SKILL.md`) — Local skill\n" +
+		"- `mine`\n" +
+		"- directory ID `blank` (file `.opencode/skills/blank/SKILL.md`; no declared name, so read this file)\n" +
+		"\n" +
+		"### Shared in this scope\n\n" +
+		"- `task-helper` (directory ID `core.task-helper`; file `.opencode/skills/core.task-helper/SKILL.md`) — Help with tasks *(core)*\n" +
+		"- `plan` — Plan the work *(city)*\n" +
+		"- `padded` (directory ID `core.padded`; file `.opencode/skills/core.padded/SKILL.md`) *(core)*\n" +
+		"- directory ID `core.legacy` (file `.opencode/skills/core.legacy/SKILL.md`; no declared name, so read this file) — Older snapshot *(core)*\n" +
+		"\n" +
+		"These are discovery-time hints, not execution gates — opencode discovers every skill in the sink directory regardless of what this appendix lists.\n"
+	if got != want {
+		t.Errorf("opencode fragment:\n%s\nwant:\n%s", got, want)
+	}
+	for _, banned := range []string{"load automatically", "SKILL.md name:", "/p/", "/a/"} {
+		if strings.Contains(got, banned) {
+			t.Errorf("opencode fragment contains %q:\n%s", banned, got)
+		}
+	}
+}
+
+// TestBuildAssignedSkillsPromptFragmentOpencodeCollisions pins that when
+// visible skills (after agent-local shadowing by catalog name) share a
+// declared name, every entry stays listed with its own file and origin, and
+// one note, sorted by name, points the agent at the files without naming a
+// registration winner.
+func TestBuildAssignedSkillsPromptFragmentOpencodeCollisions(t *testing.T) {
+	t.Parallel()
+	city := &materialize.CityCatalog{
+		Entries: []materialize.SkillEntry{
+			{Name: "core.review", Source: "/p/review", Origin: "core", FrontmatterName: "review"},
+			{Name: "core.task-helper", Source: "/p/task-helper", Origin: "core", Description: "Core helper", FrontmatterName: "task-helper"},
+			{Name: "extra.task-helper", Source: "/e/task-helper", Origin: "extra", Description: "Extra helper", FrontmatterName: "task-helper"},
+			// Shadowed by the agent-local plan below, so plan is no collision.
+			{Name: "plan", Source: "/c/plan", Origin: "city", FrontmatterName: "plan"},
+			{Name: "solo", Source: "/c/solo", Origin: "city", FrontmatterName: "solo"},
+		},
+	}
+	agentCat := materialize.AgentCatalog{
+		Entries: []materialize.SkillEntry{
+			{Name: "plan", Source: "/a/plan", Origin: "agent", FrontmatterName: "plan"},
+			// Same declared name as core.review, under its own directory.
+			{Name: "review", Source: "/a/review", Origin: "agent", FrontmatterName: "review"},
+		},
+	}
+	got := buildAssignedSkillsPromptFragment(&config.Agent{Name: "coder", Scope: "city"}, city, agentCat, "opencode")
+	for _, want := range []string{
+		"### Assigned to you\n\n" +
+			"- `plan`\n" +
+			"- `review` (file `.opencode/skills/review/SKILL.md`)\n\n",
+		"### Shared in this scope\n\n" +
+			"- `review` (directory ID `core.review`; file `.opencode/skills/core.review/SKILL.md`) *(core)*\n" +
+			"- `task-helper` (directory ID `core.task-helper`; file `.opencode/skills/core.task-helper/SKILL.md`) — Core helper *(core)*\n" +
+			"- `task-helper` (directory ID `extra.task-helper`; file `.opencode/skills/extra.task-helper/SKILL.md`) — Extra helper *(extra)*\n" +
+			"- `solo` *(city)*\n\n",
+		"Declared-name collisions: more than one skill here declares the same name, and the `skill` tool may register only one of them under it. Choose by file rather than by name: " +
+			"`review` is declared by `.opencode/skills/core.review/SKILL.md` and `.opencode/skills/review/SKILL.md`; " +
+			"`task-helper` is declared by `.opencode/skills/core.task-helper/SKILL.md` and `.opencode/skills/extra.task-helper/SKILL.md`.\n\n" +
+			"These are discovery-time hints",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("fragment missing %q:\n%s", want, got)
+		}
+	}
+	if n := strings.Count(got, "Declared-name collisions"); n != 1 {
+		t.Errorf("collision notes = %d, want 1:\n%s", n, got)
+	}
+	if strings.Contains(got, "`plan` is declared by") || strings.Contains(got, "/c/plan") {
+		t.Errorf("shadowed plan reported as a collision:\n%s", got)
+	}
+
+	// Three skills sharing one name are all listed in the one note.
+	three := buildAssignedSkillsPromptFragment(&config.Agent{Name: "coder", Scope: "city"},
+		&materialize.CityCatalog{Entries: []materialize.SkillEntry{
+			{Name: "a.x", Source: "/a", Origin: "a", FrontmatterName: "x"},
+			{Name: "b.x", Source: "/b", Origin: "b", FrontmatterName: "x"},
+			{Name: "c.x", Source: "/c", Origin: "c", FrontmatterName: "x"},
+		}}, materialize.AgentCatalog{}, "opencode")
+	if want := "`x` is declared by `.opencode/skills/a.x/SKILL.md`, `.opencode/skills/b.x/SKILL.md` and `.opencode/skills/c.x/SKILL.md`.\n"; !strings.Contains(three, want) {
+		t.Errorf("three-way collision missing %q:\n%s", want, three)
+	}
+
+	// Unique declared names produce no note.
+	unique := buildAssignedSkillsPromptFragment(&config.Agent{Name: "coder", Scope: "city"},
+		&materialize.CityCatalog{Entries: city.Entries[3:]}, materialize.AgentCatalog{}, "opencode")
+	if strings.Contains(unique, "collision") {
+		t.Errorf("unique names produced a collision note:\n%s", unique)
+	}
+}
+
+// TestBuildAssignedSkillsPromptFragmentOtherProvidersUnchanged pins that
+// the declared-name appendix stays opencode's: for claude, codex, pi and an
+// empty provider, mixed shared and agent-local catalogs render exactly the
+// generic fragment, byte for byte, including agent-local shadowing,
+// SKILL.md name annotations, descriptions, sections and trailer. Gemini CLI
+// and MiMo Code are not pinned here: they, too, load a skill by its
+// declared name, so the generic fragment may not be the one they need.
+func TestBuildAssignedSkillsPromptFragmentOtherProvidersUnchanged(t *testing.T) {
+	t.Parallel()
+	city := &materialize.CityCatalog{
+		Entries: []materialize.SkillEntry{
+			{Name: "core.task-helper", Source: "/p/task-helper", Origin: "core", Description: "Help with tasks", FrontmatterName: "task-helper"},
+			{Name: "extra.task-helper", Source: "/e/task-helper", Origin: "extra", FrontmatterName: "task-helper"},
+			{Name: "plan", Source: "/c/plan", Origin: "city", Description: "Shared plan", FrontmatterName: "plan"},
+			{Name: "core.legacy", Source: "/p/legacy", Origin: "core", Description: "No declared name"},
+		},
+	}
+	agentCat := materialize.AgentCatalog{
+		Entries: []materialize.SkillEntry{
+			{Name: "plan", Source: "/a/plan", Origin: "agent", Description: "My plan", FrontmatterName: "plan"},
+			{Name: "local-dir", Source: "/a/local-dir", Origin: "agent", FrontmatterName: "local-name"},
+		},
+	}
+	const want = "## Skills available to this session\n\n" +
+		"You are `worker`. The following skills are materialized in your provider's skill directory and load automatically — you don't need to invoke anything extra.\n\n" +
+		"### Assigned to you\n\n" +
+		"- `plan` — My plan\n" +
+		"- `local-dir` (SKILL.md name: `local-name`)\n" +
+		"\n" +
+		"### Shared in this scope\n\n" +
+		"- `core.task-helper` (SKILL.md name: `task-helper`) — Help with tasks *(core)*\n" +
+		"- `extra.task-helper` (SKILL.md name: `task-helper`) *(extra)*\n" +
+		"- `core.legacy` — No declared name *(core)*\n" +
+		"\n" +
+		"These are discovery-time hints, not execution gates — the vendor loads every skill from the sink directory regardless of what this appendix lists.\n"
+	for _, provider := range []string{"", "claude", "codex", "pi"} {
+		got := buildAssignedSkillsPromptFragment(&config.Agent{Name: "worker", Scope: "city"}, city, agentCat, provider)
+		if got != want {
+			t.Errorf("provider %q fragment:\n%s\nwant:\n%s", provider, got, want)
 		}
 	}
 }
