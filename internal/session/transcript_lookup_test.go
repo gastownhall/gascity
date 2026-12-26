@@ -4,12 +4,40 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/sessionlog"
 )
+
+// claudeFixtureSlug names the directory a fixture creates for workDir under a
+// Claude projects root. Off Windows it is the legacy sessionlog.ProjectSlug, so
+// Linux and macOS fixtures stay byte-identical. On Windows the legacy spelling
+// keeps ":" and a backslash, which turns filepath.Join(root, slug) into a path
+// with a "C:" element no directory can have, so the fixture spells Claude Code's
+// own current rule independently of production: every UTF-16 code unit outside
+// [A-Za-z0-9] becomes "-" (C:\Users\x is C--Users-x). It deliberately does not
+// call production's claudeSanitizedProjectSlug: the fixture pins the on-disk
+// convention and must not echo the code under test.
+func claudeFixtureSlug(workDir string) string {
+	if runtime.GOOS != "windows" {
+		return sessionlog.ProjectSlug(workDir)
+	}
+	var b strings.Builder
+	for _, u := range utf16.Encode([]rune(workDir)) {
+		switch {
+		case u >= 'a' && u <= 'z', u >= 'A' && u <= 'Z', u >= '0' && u <= '9':
+			b.WriteByte(byte(u))
+		default:
+			b.WriteByte('-')
+		}
+	}
+	return b.String()
+}
 
 // writeCodexRolloutForAnchor writes a minimal Codex rollout transcript whose
 // session_meta cwd is workDir and whose payload timestamp is startedAt, laid out
@@ -69,7 +97,7 @@ func TestResolveCodexTranscriptBySessionOrderAnchorsOnAwakeStartedAt(t *testing.
 
 func TestResolveKeyedTranscriptPathCodexUsesExactSessionKey(t *testing.T) {
 	root := t.TempDir()
-	workDir := "/data/projects/keyed-codex"
+	workDir := filepath.Join(t.TempDir(), "keyed-codex")
 	startedAt := time.Date(2026, 7, 15, 14, 30, 0, 0, time.UTC)
 	const (
 		targetKey = "019e9966-aaaa-7000-8000-26a2dd7e15b3"
@@ -94,7 +122,7 @@ func TestResolveKeyedTranscriptPathCodexUsesExactSessionKey(t *testing.T) {
 
 func TestResolveKeyedTranscriptPathsResolvesCodexPageByExactSessionKey(t *testing.T) {
 	root := t.TempDir()
-	workDir := "/data/projects/keyed-codex-page"
+	workDir := filepath.Join(t.TempDir(), "keyed-codex-page")
 	startedAt := time.Date(2026, 7, 15, 14, 30, 0, 0, time.UTC)
 	const (
 		firstKey  = "019e9966-1111-7000-8000-26a2dd7e15b3"
@@ -123,7 +151,7 @@ func TestResolveKeyedTranscriptPathsResolvesCodexPageByExactSessionKey(t *testin
 
 func TestResolveKeyedTranscriptPathsUsesFallbackProvider(t *testing.T) {
 	root := t.TempDir()
-	workDir := "/data/projects/keyed-codex-workspace-default"
+	workDir := filepath.Join(t.TempDir(), "keyed-codex-workspace-default")
 	startedAt := time.Date(2026, 7, 15, 14, 30, 0, 0, time.UTC)
 	const sessionKey = "019e9966-3333-7000-8000-26a2dd7e15b3"
 	want := writeCodexRolloutForAnchor(t, root, workDir, sessionKey, startedAt)
@@ -143,7 +171,7 @@ func TestResolveKeyedTranscriptPathsUsesFallbackProvider(t *testing.T) {
 
 func TestResolveKeyedTranscriptPathDoesNotFallBack(t *testing.T) {
 	root := t.TempDir()
-	workDir := "/data/projects/keyed-no-fallback"
+	workDir := filepath.Join(t.TempDir(), "keyed-no-fallback")
 	startedAt := time.Date(2026, 7, 15, 15, 0, 0, 0, time.UTC)
 	const decoyKey = "019e9966-cccc-7000-8000-26a2dd7e15b3"
 	writeCodexRolloutForAnchor(t, root, workDir, decoyKey, startedAt)
@@ -193,9 +221,9 @@ func TestResolveKeyedTranscriptPathDoesNotFallBack(t *testing.T) {
 
 func TestResolveKeyedTranscriptPathUsesGenericKeyedDiscovery(t *testing.T) {
 	root := t.TempDir()
-	workDir := "/data/projects/keyed-claude"
+	workDir := filepath.Join(t.TempDir(), "keyed-claude")
 	const sessionKey = "019e9966-eeee-7000-8000-26a2dd7e15b3"
-	slugDir := filepath.Join(root, sessionlog.ProjectSlug(workDir))
+	slugDir := filepath.Join(root, claudeFixtureSlug(workDir))
 	if err := os.MkdirAll(slugDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
