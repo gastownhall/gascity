@@ -1763,7 +1763,7 @@ func noSkillLiveProviderDefaults(provider string) (promptMode, promptFlag string
 	case "cursor":
 		return "arg", "", 10000, []string{"-f", "--trust"}
 	default:
-		return "arg", "", 10000, []string{"--dangerously-skip-permissions", "--effort", "max"}
+		return "arg", "", 10000, []string{"--dangerously-skip-permissions"}
 	}
 }
 
