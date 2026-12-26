@@ -92,6 +92,9 @@ const (
 	// FactsOpClose is an operator's close, read under its start lock and the
 	// runtime lease.
 	FactsOpClose FactsSite = "op.close"
+	// FactsHookSessionKey is a managed prompt hook moving session_key to the
+	// provider conversation its incarnation now runs.
+	FactsHookSessionKey FactsSite = "hook.session-key"
 )
 
 // factsSite is how a site compares Facts: without Drop's keys, or only
@@ -175,6 +178,10 @@ var factsSites = map[FactsSite]factsSite{
 	FactsLegacyExitAccrual: {
 		Only:   []string{"generation", "instance_token", "last_woke_at", "sleep_reason"},
 		Reason: "the death is the decided incarnation's, inside the wake the tick read: an operator's kill clears last_woke_at and records sleep_reason=killed, a new start moves the incarnation, and either makes the dead runtime no crash and no churn of that wake (mc-uhvqj)",
+	},
+	FactsHookSessionKey: {
+		Only:   []string{"generation", "instance_token", "session_key"},
+		Reason: "the hook writes the key for the incarnation it runs in, over the key it read: another start (a new generation or instance token) or another write of the key since refuses it",
 	},
 	FactsResumeConsume: {
 		Only:   []string{"held_until", "sleep_intent", "quarantined_until", "wait_hold", "suspended_at", "generation", "instance_token"},

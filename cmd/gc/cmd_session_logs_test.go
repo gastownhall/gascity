@@ -367,23 +367,34 @@ func TestResolveSessionLogPathPrefersKeyedTranscriptWhenPresent(t *testing.T) {
 	}
 }
 
-func TestResolveSessionLogPathFallsBackWhenSessionKeyFileMissing(t *testing.T) {
+func TestResolveSessionLogPathFallsBackOnlyWithoutSessionKey(t *testing.T) {
 	searchBase := t.TempDir()
 	workDir := t.TempDir()
 	want := writeNamedTestSession(t, searchBase, workDir, "latest-session.jsonl",
 		`{"uuid":"1","parentUuid":"","type":"user","message":{"role":"user","content":"hello"},"timestamp":"2025-01-01T00:00:00Z"}`,
 	)
 
+	// Unkeyed, the work dir's newest transcript is the best guess.
 	got := resolveSessionLogPath([]string{searchBase}, sessionLogContext{
-		workDir:    workDir,
-		sessionKey: "stale-session-key",
-		provider:   "claude",
+		workDir:  workDir,
+		provider: "claude",
 	})
 	if got != want {
 		t.Fatalf("resolveSessionLogPath() = %q, want %q", got, want)
 	}
+	// A set key whose file is missing names another conversation than the
+	// newest one, so nothing is resolved.
+	if got := resolveSessionLogPath([]string{searchBase}, sessionLogContext{
+		workDir:    workDir,
+		sessionKey: "stale-session-key",
+		provider:   "claude",
+	}); got != "" {
+		t.Fatalf("resolveSessionLogPath(keyed miss) = %q, want none", got)
+	}
 }
 
+// An unkeyed session in a unique work dir still falls back to that work dir's
+// transcript; a keyed one does not (TestResolveStoredSessionLogSource_KeyedMissDoesNotShowAnotherConversation).
 func TestResolveStoredSessionLogSource_UniqueWorkDirFallsBackBeyondLatestAlias(t *testing.T) {
 	skipSlowCmdGCTest(t, "probes provider transcript lookup before workdir fallback; run make test-cmd-gc-process for full coverage")
 	store := beads.NewMemStore()
@@ -399,7 +410,6 @@ func TestResolveStoredSessionLogSource_UniqueWorkDirFallsBackBeyondLatestAlias(t
 		Metadata: map[string]string{
 			"alias":        "mayor",
 			"provider":     "claude",
-			"session_key":  "stale-session-key",
 			"session_name": "mayor",
 			"state":        "asleep",
 			"work_dir":     workDir,
@@ -418,6 +428,50 @@ func TestResolveStoredSessionLogSource_UniqueWorkDirFallsBackBeyondLatestAlias(t
 	}
 	if got != want {
 		t.Fatalf("resolveStoredSessionLogSource() path = %q, want %q", got, want)
+	}
+}
+
+// A session_key names one conversation. When no transcript carries it, gc
+// session logs says so instead of showing the work dir's newest file, which is
+// another conversation.
+func TestResolveStoredSessionLogSource_KeyedMissDoesNotShowAnotherConversation(t *testing.T) {
+	// An in-memory runtime: the provider lookup runs without spawning a process.
+	t.Setenv("GC_CITY", "")
+	t.Setenv("GC_SESSION", "fake")
+	oldBuild := buildSessionProviderByName
+	buildSessionProviderByName = func(*config.City, string, config.SessionConfig, string, string) (runtime.Provider, error) {
+		return runtime.NewFake(), nil
+	}
+	t.Cleanup(func() { buildSessionProviderByName = oldBuild })
+	store := beads.NewMemStore()
+	workDir := t.TempDir()
+	searchBase := t.TempDir()
+	unrelated := writeNamedTestSession(t, searchBase, workDir, "unrelated-session.jsonl",
+		`{"uuid":"1","parentUuid":"","type":"user","message":{"role":"user","content":"hello"},"timestamp":"2025-01-01T00:00:00Z"}`,
+	)
+
+	_, _ = store.Create(beads.Bead{
+		Type:   session.BeadType,
+		Labels: []string{session.LabelSession},
+		Metadata: map[string]string{
+			"alias":        "helper",
+			"provider":     "claude",
+			"session_key":  "stale-session-key",
+			"session_name": "helper",
+			"state":        "asleep",
+			"work_dir":     workDir,
+		},
+	})
+
+	got, _, ok, diagnostic := resolveStoredSessionLogSource("", nil, sessionFrontDoor(store), "helper", []string{searchBase})
+	if !ok {
+		t.Fatal("resolveStoredSessionLogSource() = not found, want the session resolved")
+	}
+	if got != "" {
+		t.Fatalf("resolveStoredSessionLogSource() path = %q, want none (not the unrelated %q)", got, unrelated)
+	}
+	if !strings.Contains(diagnostic, "stale-session-key") || !strings.Contains(diagnostic, "not falling back") {
+		t.Fatalf("diagnostic = %q, want it to name the key and refuse the fallback", diagnostic)
 	}
 }
 
@@ -502,8 +556,10 @@ func TestResolveStoredSessionLogSource_DoesNotCrossAmbiguousWorkDir(t *testing.T
 	if got != "" {
 		t.Fatalf("resolveStoredSessionLogSource() path = %q, want empty for ambiguous same-workdir transcript", got)
 	}
-	if !strings.Contains(diagnostic, "ambiguous") {
-		t.Fatalf("resolveStoredSessionLogSource() diagnostic = %q, want ambiguous", diagnostic)
+	// The session has a session_key, so its keyed miss is final: no work-dir
+	// fallback is tried and the diagnostic says so.
+	if !strings.Contains(diagnostic, "not falling back") {
+		t.Fatalf("resolveStoredSessionLogSource() diagnostic = %q, want the keyed-miss refusal", diagnostic)
 	}
 }
 

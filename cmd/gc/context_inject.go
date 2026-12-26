@@ -47,6 +47,7 @@ import (
 // hookStdinInput is the subset of the provider hook JSON we need.
 type hookStdinInput struct {
 	TranscriptPath string `json:"transcript_path"`
+	SessionID      string `json:"session_id"`
 }
 
 // transcriptUsage is the usage block shape inside provider transcript entries.

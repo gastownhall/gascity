@@ -8,6 +8,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/worker"
+	workertranscript "github.com/gastownhall/gascity/internal/worker/transcript"
 )
 
 // session_logs_resolve.go holds the session-front-door-injected half of `gc
@@ -39,6 +40,11 @@ func resolveStoredSessionLogSource(cityPath string, cfg *config.City, sessFront 
 	fallbackAllowed := canFallbackStoredSessionLogByWorkDir(sessFront, logCtx)
 	if strings.TrimSpace(logCtx.sessionKey) != "" {
 		path = resolveSessionKeyedLogPath(searchPaths, logCtx)
+		// The key names one conversation: past a keyed miss, every work-dir
+		// fallback below would show another conversation's log.
+		if path == "" && workertranscript.KeyedMissIsFinal(logCtx.provider, logCtx.sessionKey) {
+			return "", logCtx.provider, true, keyedSessionLogMissDiagnostic(logCtx)
+		}
 		if path == "" && fallbackAllowed {
 			path = resolveSessionLogPath(searchPaths, logCtx)
 		}

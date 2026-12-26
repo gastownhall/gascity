@@ -5640,7 +5640,15 @@ export type SessionTranscriptConversationResponse = {
      * Producing provider identifier (claude, codex, gemini, opencode, etc.).
      */
     provider: string;
+    /**
+     * The provider session id the transcript that was read records (for the structured format, history.provider_session_id). A reader compares it with the session's session_key to tell whether the transcript is the conversation the session runs now. Absent when no transcript was read.
+     */
+    provider_session_id?: string;
     template: string;
+    /**
+     * When the transcript file that was read was last written, i.e. when its newest entry landed. A turn newer than this has not reached the transcript yet. Absent when no transcript was read.
+     */
+    transcript_last_entry_at?: string;
     /**
      * Conversation/text transcript turns.
      */
@@ -5675,7 +5683,15 @@ export type SessionTranscriptRawResponse = {
      * Producing provider identifier (claude, codex, gemini, opencode, etc.). Consumers use this to dispatch per-provider frame parsing.
      */
     provider: string;
+    /**
+     * The provider session id the transcript that was read records (for the structured format, history.provider_session_id). A reader compares it with the session's session_key to tell whether the transcript is the conversation the session runs now. Absent when no transcript was read.
+     */
+    provider_session_id?: string;
     template: string;
+    /**
+     * When the transcript file that was read was last written, i.e. when its newest entry landed. A turn newer than this has not reached the transcript yet. Absent when no transcript was read.
+     */
+    transcript_last_entry_at?: string;
 };
 
 /**
@@ -5703,6 +5719,10 @@ export type SessionTranscriptStructuredResponse = {
      */
     provider: string;
     /**
+     * The provider session id the transcript that was read records (for the structured format, history.provider_session_id). A reader compares it with the session's session_key to tell whether the transcript is the conversation the session runs now. Absent when no transcript was read.
+     */
+    provider_session_id?: string;
+    /**
      * Structured session transcript schema version.
      */
     schema_version: 'session.structured.v1';
@@ -5711,6 +5731,10 @@ export type SessionTranscriptStructuredResponse = {
      */
     structured_messages: Array<SessionStructuredMessage>;
     template: string;
+    /**
+     * When the transcript file that was read was last written, i.e. when its newest entry landed. A turn newer than this has not reached the transcript yet. Absent when no transcript was read.
+     */
+    transcript_last_entry_at?: string;
 };
 
 export type SessionTurn = {

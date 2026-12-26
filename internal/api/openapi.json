@@ -13114,7 +13114,16 @@
             "description": "Producing provider identifier (claude, codex, gemini, opencode, etc.).",
             "type": "string"
           },
+          "provider_session_id": {
+            "description": "The provider session id the transcript that was read records (for the structured format, history.provider_session_id). A reader compares it with the session's session_key to tell whether the transcript is the conversation the session runs now. Absent when no transcript was read.",
+            "type": "string"
+          },
           "template": {
+            "type": "string"
+          },
+          "transcript_last_entry_at": {
+            "description": "When the transcript file that was read was last written, i.e. when its newest entry landed. A turn newer than this has not reached the transcript yet. Absent when no transcript was read.",
+            "format": "date-time",
             "type": "string"
           },
           "turns": {
@@ -13190,7 +13199,16 @@
             "description": "Producing provider identifier (claude, codex, gemini, opencode, etc.). Consumers use this to dispatch per-provider frame parsing.",
             "type": "string"
           },
+          "provider_session_id": {
+            "description": "The provider session id the transcript that was read records (for the structured format, history.provider_session_id). A reader compares it with the session's session_key to tell whether the transcript is the conversation the session runs now. Absent when no transcript was read.",
+            "type": "string"
+          },
           "template": {
+            "type": "string"
+          },
+          "transcript_last_entry_at": {
+            "description": "When the transcript file that was read was last written, i.e. when its newest entry landed. A turn newer than this has not reached the transcript yet. Absent when no transcript was read.",
+            "format": "date-time",
             "type": "string"
           }
         },
@@ -13231,6 +13249,10 @@
             "description": "Producing provider identifier (claude, codex, gemini, opencode, etc.).",
             "type": "string"
           },
+          "provider_session_id": {
+            "description": "The provider session id the transcript that was read records (for the structured format, history.provider_session_id). A reader compares it with the session's session_key to tell whether the transcript is the conversation the session runs now. Absent when no transcript was read.",
+            "type": "string"
+          },
           "schema_version": {
             "const": "session.structured.v1",
             "description": "Structured session transcript schema version.",
@@ -13244,6 +13266,11 @@
             "type": "array"
           },
           "template": {
+            "type": "string"
+          },
+          "transcript_last_entry_at": {
+            "description": "When the transcript file that was read was last written, i.e. when its newest entry landed. A turn newer than this has not reached the transcript yet. Absent when no transcript was read.",
+            "format": "date-time",
             "type": "string"
           }
         },

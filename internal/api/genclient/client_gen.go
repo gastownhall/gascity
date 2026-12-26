@@ -6893,7 +6893,13 @@ type SessionTranscriptConversationResponse struct {
 
 	// Provider Producing provider identifier (claude, codex, gemini, opencode, etc.).
 	Provider string `json:"provider"`
-	Template string `json:"template"`
+
+	// ProviderSessionId The provider session id the transcript that was read records (for the structured format, history.provider_session_id). A reader compares it with the session's session_key to tell whether the transcript is the conversation the session runs now. Absent when no transcript was read.
+	ProviderSessionId *string `json:"provider_session_id,omitempty"`
+	Template          string  `json:"template"`
+
+	// TranscriptLastEntryAt When the transcript file that was read was last written, i.e. when its newest entry landed. A turn newer than this has not reached the transcript yet. Absent when no transcript was read.
+	TranscriptLastEntryAt *time.Time `json:"transcript_last_entry_at,omitempty"`
 
 	// Turns Conversation/text transcript turns.
 	Turns *[]OutputTurn `json:"turns,omitempty"`
@@ -6919,7 +6925,13 @@ type SessionTranscriptRawResponse struct {
 
 	// Provider Producing provider identifier (claude, codex, gemini, opencode, etc.). Consumers use this to dispatch per-provider frame parsing.
 	Provider string `json:"provider"`
-	Template string `json:"template"`
+
+	// ProviderSessionId The provider session id the transcript that was read records (for the structured format, history.provider_session_id). A reader compares it with the session's session_key to tell whether the transcript is the conversation the session runs now. Absent when no transcript was read.
+	ProviderSessionId *string `json:"provider_session_id,omitempty"`
+	Template          string  `json:"template"`
+
+	// TranscriptLastEntryAt When the transcript file that was read was last written, i.e. when its newest entry landed. A turn newer than this has not reached the transcript yet. Absent when no transcript was read.
+	TranscriptLastEntryAt *time.Time `json:"transcript_last_entry_at,omitempty"`
 }
 
 // SessionTranscriptRawResponseFormat Raw provider-native transcript format.
@@ -6939,12 +6951,18 @@ type SessionTranscriptStructuredResponse struct {
 	// Provider Producing provider identifier (claude, codex, gemini, opencode, etc.).
 	Provider string `json:"provider"`
 
+	// ProviderSessionId The provider session id the transcript that was read records (for the structured format, history.provider_session_id). A reader compares it with the session's session_key to tell whether the transcript is the conversation the session runs now. Absent when no transcript was read.
+	ProviderSessionId *string `json:"provider_session_id,omitempty"`
+
 	// SchemaVersion Structured session transcript schema version.
 	SchemaVersion string `json:"schema_version"`
 
 	// StructuredMessages Provider-normalized structured messages.
 	StructuredMessages []SessionStructuredMessage `json:"structured_messages"`
 	Template           string                     `json:"template"`
+
+	// TranscriptLastEntryAt When the transcript file that was read was last written, i.e. when its newest entry landed. A turn newer than this has not reached the transcript yet. Absent when no transcript was read.
+	TranscriptLastEntryAt *time.Time `json:"transcript_last_entry_at,omitempty"`
 }
 
 // SessionTurn defines model for SessionTurn.

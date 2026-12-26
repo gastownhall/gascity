@@ -89,8 +89,33 @@ func DiscoverPath(searchPaths []string, provider, workDir, gcSessionID string) s
 	return sessionlog.FindSessionFileForProvider(searchPaths, provider, workDir)
 }
 
-// DiscoverKeyedPath resolves only the session-id-based transcript path.
+// KeyedMissIsFinal reports whether a keyed lookup that missed must leave the
+// transcript unresolved rather than fall back to the work dir's newest file:
+// sessionKey is set and provider's family resolves it with the generic
+// (Claude-style) by-id lookup, SupportsIDLookup without a family-specific
+// finder, where the key is the transcript's own file name. Such a key names one
+// conversation, so any other file is another conversation. Families with a
+// family-specific finder or without SupportsIDLookup keep their own fallback
+// rules.
+func KeyedMissIsFinal(provider, sessionKey string) bool {
+	if strings.TrimSpace(sessionKey) == "" || !SupportsIDLookup(provider) {
+		return false
+	}
+	_, familyFinder := keyedFinders[sessionlog.ProviderFamily(provider)]
+	return !familyFinder
+}
+
+// DiscoverKeyedPath resolves only the session-id-based transcript path, for a
+// reader: a generic (Claude-style) key is also looked up outside the work
+// dir's project dirs (sessionlog.FindSessionFileByIDAnyProject).
 func DiscoverKeyedPath(searchPaths []string, provider, workDir, gcSessionID string) string {
+	return discoverKeyedPath(searchPaths, provider, workDir, gcSessionID, sessionlog.FindSessionFileByIDAnyProject)
+}
+
+// discoverKeyedPath is DiscoverKeyedPath with the generic by-id lookup given:
+// a reader's, which searches every project dir, or a resume probe's, which
+// stays on the launch dir's.
+func discoverKeyedPath(searchPaths []string, provider, workDir, gcSessionID string, findGeneric func(searchPaths []string, workDir, sessionID string) string) string {
 	if strings.TrimSpace(gcSessionID) == "" {
 		return ""
 	}
@@ -100,7 +125,7 @@ func DiscoverKeyedPath(searchPaths []string, provider, workDir, gcSessionID stri
 	if !SupportsIDLookup(provider) {
 		return ""
 	}
-	return sessionlog.FindSessionFileByID(searchPaths, workDir, gcSessionID)
+	return findGeneric(searchPaths, workDir, gcSessionID)
 }
 
 // DiscoverCodexPathInTimeWindow resolves a Codex transcript whose metadata
@@ -112,6 +137,9 @@ func DiscoverCodexPathInTimeWindow(searchPaths []string, workDir string, start, 
 // DiscoverFallbackPath resolves the narrow provider-specific fallback path to
 // use when a keyed transcript lookup misses.
 func DiscoverFallbackPath(searchPaths []string, provider, workDir, gcSessionID string) string {
+	if KeyedMissIsFinal(provider, gcSessionID) {
+		return ""
+	}
 	sessionID := strings.TrimSpace(gcSessionID)
 	family := sessionlog.ProviderFamily(provider)
 	if sessionID != "" && family == "pi" {
@@ -180,7 +208,9 @@ func HasKeyedTranscript(searchPaths []string, provider, workDir, sessionKey stri
 	if strings.TrimSpace(sessionKey) == "" || strings.TrimSpace(workDir) == "" || !ProviderHasKeyedTranscript(provider) {
 		return false, false
 	}
-	return DiscoverKeyedPath(searchPaths, provider, workDir, sessionKey) != "", true
+	// Exact to workDir: the provider resumes only conversations of the
+	// directory it is launched in, so a copy elsewhere does not count.
+	return discoverKeyedPath(searchPaths, provider, workDir, sessionKey, sessionlog.FindSessionFileByID) != "", true
 }
 
 // KeyedProbeRoots is the roots a keyed probe of provider searches. A
