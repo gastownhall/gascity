@@ -537,17 +537,22 @@ func formulaSearchPathsForList(cfg *config.City) []string {
 
 // orderFormulaSearchPaths returns the formula search paths for dispatching
 // an order: the order's own scope (SearchPaths(a.Rig), which already
-// embeds the city layers beneath any rig-specific ones), plus the order's
-// own discovery layer appended last
-// (highest priority) so a same-named formula co-located with the order
-// still wins on a collision. a.FormulaLayer records where the ORDER FILE
-// was found (for name-collision precedence when the same order name
-// appears in multiple layers) — it is not the set of layers the order's
-// FORMULA may live in. Order dispatch used to conflate the two, searching
-// only a.FormulaLayer, so an order authored in one layer (e.g. the city's
-// own orders/) could never dispatch a formula shipped by a different
-// layer (e.g. an imported pack) even though gc formula list/show resolved
-// it fine (#4378).
+// embeds the city layers beneath any rig-specific ones), in the configured
+// lowest -> highest priority order, so an order resolves its formula exactly
+// like `gc formula show`, sling and convergence do.
+//
+// a.FormulaLayer records where the ORDER FILE was found (for name-collision
+// precedence when the same order name appears in multiple layers). It is not
+// the set of layers the order's formula may live in (#4378). When the
+// configured layers already contain it, it keeps its configured position:
+// ranking it highest would let a pack's copy of a formula beat a same-named
+// override in a higher configured layer.
+//
+// A scope = "city" order from a pack that only a rig imports is the exception:
+// its layer is not among the city layers. It is appended last (highest
+// priority), so the order keeps resolving from the pack it was scanned from.
+// That matches the importing rig, where rig pack layers rank above every city
+// layer.
 func orderFormulaSearchPaths(cfg *config.City, a orders.Order) []string {
 	var searchPaths []string
 	if cfg != nil {
@@ -557,7 +562,7 @@ func orderFormulaSearchPaths(cfg *config.City, a orders.Order) []string {
 		// cfg.FormulaLayers.
 		searchPaths = slices.Clone(cfg.FormulaLayers.SearchPaths(a.Rig))
 	}
-	if a.FormulaLayer != "" {
+	if a.FormulaLayer != "" && !slices.Contains(searchPaths, a.FormulaLayer) {
 		searchPaths = append(searchPaths, a.FormulaLayer)
 	}
 	return searchPaths

@@ -302,7 +302,9 @@ A `scope = "city"` order appears once in `gc order list` with no rig qualifier;
 rig-scoped orders appear once per importing rig (mirroring `scope` on
 `[[named_session]]`). A city-scoped order keeps the formula layer of the pack it
 was scanned from, so its formula must resolve from that pack rather than from any
-one rig's local `orders/` directory.
+one rig's local `orders/` directory. When the city itself imports that pack, a
+same-named formula in a higher-priority city layer overrides the pack's copy;
+when only a rig imports it, the pack's copy is used.
 
 ## Disabling and skipping orders
 
