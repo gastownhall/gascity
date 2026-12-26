@@ -559,12 +559,12 @@ waiting for the next automatic restart.
 
 gc writes the MCP servers from your city's catalog into each provider's
 project config: `.mcp.json`, `.codex/config.toml`, `.gemini/settings.json`,
-`.cursor/mcp.json`, `opencode.json`, or `mimocode.json`, at the city root,
-each rig root, and agent work dirs. When one of those files already holds MCP
-servers the catalog does not define, or defines a server differently, such as
-a team's `.mcp.json` committed to a rig's repository, gc does not take it
-over, since that would replace the team's servers. It leaves the file as it
-is and warns:
+`.cursor/mcp.json`, `.agents/mcp_config.json`, `opencode.json`, or
+`mimocode.json`, at the city root, each rig root, and agent work dirs. When
+one of those files already holds MCP servers the catalog does not define, or
+defines a server differently, such as a team's `.mcp.json` committed to a
+rig's repository, gc does not take it over, since that would replace the
+team's servers. It leaves the file as it is and warns:
 
 ```text
 gc: warning: agent "frontend/coder" starts without gc's MCP server "notes": not adopting /src/frontend/.mcp.json: gc does not manage it yet, and adopting it would drop MCP server "team-db"; to let gc manage it, define the servers you still need in gc's MCP catalog (an mcp/ directory) and remove those entries from the file
@@ -648,7 +648,7 @@ agent without it. Every other agent starts as usual.
 
 | Provider family | Receives |
 |---|---|
-| `claude`, `codex`, `gemini`, `opencode`, `mimocode` | stdio and HTTP servers |
+| `claude`, `codex`, `gemini`, `antigravity`, `opencode`, `mimocode` | stdio and HTTP servers |
 | `cursor` | stdio servers only |
 | any other provider, such as `copilot` | no MCP servers |
 
