@@ -62,8 +62,23 @@ if [ ! -x "$actual/pre-commit" ] || [ ! -x "$actual/pre-push" ]; then
 	fail "configured hooksPath must contain executable pre-commit and pre-push hooks."
 fi
 
+# timeout(1) or gtimeout, else the perl fallback stock macOS needs.
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=../.githooks/lib/local-runtime.sh
+. "$script_dir/../.githooks/lib/local-runtime.sh"
 timeout_bin="$(command -v timeout || command -v gtimeout || true)"
-[ -n "$timeout_bin" ] || fail "timeout is unavailable, so the configured hooks cannot be checked safely."
+if [ -z "$timeout_bin" ] && ! command -v perl >/dev/null 2>&1; then
+	fail "no timeout, gtimeout or perl, so the configured hooks cannot be checked safely."
+fi
+
+# bounded_probe CMD...: CMD for at most $probe_limit seconds (exit 124).
+bounded_probe() {
+	if [ -n "$timeout_bin" ]; then
+		"$timeout_bin" --kill-after=1s "${probe_limit}s" "$@"
+	else
+		run_bounded "$probe_limit" "$@"
+	fi
+}
 
 probe="$(python3 -c 'import secrets; print(secrets.token_hex(16))')" || fail "could not create a random hooks probe."
 
@@ -73,7 +88,7 @@ probe_limit="${GC_HOOKS_PROBE_TIMEOUT:-10}"
 probe_hook() {
 	local hook="$1"
 	local output status want
-	if output="$("$timeout_bin" --kill-after=1s "${probe_limit}s" env GC_HOOKS_PROBE="$probe" "$actual/$hook" </dev/null 2>&1)"; then
+	if output="$(bounded_probe env GC_HOOKS_PROBE="$probe" "$actual/$hook" </dev/null 2>&1)"; then
 		:
 	else
 		status=$?

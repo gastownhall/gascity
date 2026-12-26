@@ -532,7 +532,7 @@ func TestCheckGitHooksOwnerRejectsWrapperMissingPrePushChain(t *testing.T) {
 	writeOwnerHook(t, filepath.Join(wrappers, "pre-push"), "#!/usr/bin/env bash\nexit 0\n")
 	setHooksOwnerPath(t, repo, env, wrappers)
 	code, out := runHooksOwnerCheckInRepo(t, repo, env)
-	if code == 0 || !strings.Contains(out, "pre-push") {
+	if code == 0 || !strings.Contains(out, "pre-push did not prove it chains") {
 		t.Fatalf("check exit = %d, want a pre-push probe failure\n%s", code, out)
 	}
 }
@@ -545,7 +545,7 @@ func TestCheckGitHooksOwnerRejectsForeignHooksIgnoringProbe(t *testing.T) {
 	}
 	setHooksOwnerPath(t, repo, env, wrappers)
 	code, out := runHooksOwnerCheckInRepo(t, repo, env)
-	if code == 0 || !strings.Contains(out, "pre-commit") {
+	if code == 0 || !strings.Contains(out, "pre-commit did not prove it chains") {
 		t.Fatalf("check exit = %d, want a foreign-hook probe failure\n%s", code, out)
 	}
 }
@@ -596,6 +596,39 @@ func TestCheckGitHooksOwnerTimesOutHookProbe(t *testing.T) {
 	code, out := runHooksOwnerCheckInRepo(t, repo, append(env, "GC_HOOKS_PROBE_TIMEOUT=1"))
 	if code == 0 || !strings.Contains(out, "timed out after 1 seconds") {
 		t.Fatalf("check exit = %d, want a timed-out hook probe\n%s", code, out)
+	}
+}
+
+// TestCheckGitHooksOwnerProbesWithoutTimeout covers stock macOS, which has
+// neither timeout(1) nor gtimeout: perl bounds the probe.
+func TestCheckGitHooksOwnerProbesWithoutTimeout(t *testing.T) {
+	path := "PATH=" + systemBinWithoutTimeout(t)
+	for _, tc := range []struct {
+		name, preCommit string
+		wantCode        int
+		want            string
+	}{
+		{name: "chained hooks pass", want: "chains this checkout's .githooks"},
+		{name: "hanging hook is stopped", preCommit: "#!/usr/bin/env bash\nsleep 30\n", wantCode: 1, want: "timed out after 1 seconds"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, env := newHooksOwnerRepo(t)
+			installOwnerProbeHooks(t, repo)
+			wrappers := filepath.Join(repo, "dispatcher-hooks")
+			for _, hook := range []string{"pre-commit", "pre-push"} {
+				writeOwnerHookWrapper(t, filepath.Join(wrappers, hook), filepath.Join(repo, ".githooks", hook))
+			}
+			env = append(env, path)
+			if tc.preCommit != "" {
+				writeOwnerHook(t, filepath.Join(wrappers, "pre-commit"), tc.preCommit)
+				env = append(env, "GC_HOOKS_PROBE_TIMEOUT=1")
+			}
+			setHooksOwnerPath(t, repo, env, wrappers)
+			code, out := runHooksOwnerCheckInRepo(t, repo, env)
+			if code != tc.wantCode || !strings.Contains(out, tc.want) {
+				t.Fatalf("check exit = %d, want %d with %q\n%s", code, tc.wantCode, tc.want, out)
+			}
+		})
 	}
 }
 
