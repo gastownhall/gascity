@@ -39,24 +39,27 @@ func TestStatusProviderCallAllowsWindowsProcessStarts(t *testing.T) {
 	t.Cleanup(func() { statusProviderTimeoutWarning = origWarn })
 	statusProviderTimeoutWarning = func() {}
 
-	wrapped := newBoundedStatusProvider(&spawningStatusProvider{Provider: runtime.NewFake(), spawns: 3})
+	budget := statusProbeTimeoutForCity(nil)
+	wrapped := newBoundedStatusProvider(&spawningStatusProvider{Provider: runtime.NewFake(), spawns: 3}, budget)
 	for i := 0; i < 3; i++ {
 		if !wrapped.IsRunning("worker") {
-			t.Fatalf("IsRunning round %d = false, want the provider's answer within %s", i, statusProviderCallTimeout)
+			t.Fatalf("IsRunning round %d = false, want the provider's answer within %s", i, budget)
 		}
 	}
 	if statusProviderPartial(wrapped) {
-		t.Fatalf("status marked partial: a provider call that starts three processes exceeded %s", statusProviderCallTimeout)
+		t.Fatalf("status marked partial: a provider call that starts three processes exceeded %s", budget)
 	}
 }
 
 // One session's observation may make two bounded provider calls in sequence;
 // it is not cut off while they run.
 func TestStatusObservationAllowsTwoBoundedProviderCalls(t *testing.T) {
-	if statusObservationTimeout <= 2*statusProviderCallTimeout {
-		t.Fatalf("statusObservationTimeout %s does not exceed two provider-call bounds (%s each)", statusObservationTimeout, statusProviderCallTimeout)
+	probeBudget := statusProbeTimeoutForCity(nil)
+	observationBudget := statusObservationTimeoutForCity(nil)
+	if observationBudget <= 2*probeBudget {
+		t.Fatalf("status observation budget %s does not exceed two provider-call bounds (%s each)", observationBudget, probeBudget)
 	}
-	took := 2*statusProviderCallTimeout + 100*time.Millisecond
+	took := 2*probeBudget + 100*time.Millisecond
 	oldObserve := observeSessionTargetForStatus
 	observeSessionTargetForStatus = func(string, beads.Store, runtime.Provider, *config.City, string) (worker.LiveObservation, error) {
 		time.Sleep(took)
@@ -68,6 +71,6 @@ func TestStatusObservationAllowsTwoBoundedProviderCalls(t *testing.T) {
 	obs := observeSessionTargetWithWarning("gc status", "/city", nil, runtime.NewFake(), &config.City{},
 		statusObservationTarget{runtimeSessionName: "worker"}, &stderr)
 	if !obs.Running || strings.Contains(stderr.String(), "timed out") {
-		t.Fatalf("observation taking %s = %+v, stderr %q; want it to complete within %s", took, obs, stderr.String(), statusObservationTimeout)
+		t.Fatalf("observation taking %s = %+v, stderr %q; want it to complete within %s", took, obs, stderr.String(), observationBudget)
 	}
 }
