@@ -2258,7 +2258,7 @@ calls = 13
 [[count]]
 path = "internal/config/config_test.go"
 resource = "subprocess"
-calls = 3
+calls = 2
 
 [[count]]
 path = "internal/config/pack_fetch_test.go"

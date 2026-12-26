@@ -142,8 +142,8 @@ func TestPackSwitchControlDispatchersStayDeterministicAndStable(t *testing.T) {
 		if !slices.Equal(d.start.ProcessNames, []string{"gc"}) {
 			t.Errorf("%s process_names = %q, want [gc]", name, d.start.ProcessNames)
 		}
-		if follow := "convoy control --serve --follow " + name; !strings.Contains(d.start.Command, follow) {
-			t.Errorf("%s start command does not run %q:\n%s", name, follow, d.start.Command)
+		if follow := runtime.ShellGCCommand() + " convoy control --serve --follow '" + name + "'"; d.start.Command != follow {
+			t.Errorf("%s start command = %q, want %q", name, d.start.Command, follow)
 		}
 		if got, prev := runtime.CoreFingerprint(d.start), runtime.CoreFingerprint(before[name].start); got != prev {
 			t.Errorf("%s core fingerprint changed across the switch: %s -> %s", name, prev, got)

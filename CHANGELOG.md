@@ -1599,6 +1599,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The control dispatcher starts on Windows.** The core pack's
+  `control-dispatcher` ran a `sh -c` script, which a Windows session refuses,
+  so graph workflow control beads were never processed there. Its
+  `start_command` is now `{{.GCBin}} convoy control --serve --follow
+  '{{.Agent}}'`: the new `{{.GCBin}}` template variable runs the gc binary
+  `GC_BIN` names, or `gc` from `PATH`, in the platform's shell (a `sh -c`
+  exec wrapper on Unix, a PowerShell call on Windows).
+  `gc convoy control --serve --follow` now picks the workflow trace itself,
+  with the same precedence (`GC_WORKFLOW_TRACE`, then
+  `GC_CONTROL_DISPATCHER_TRACE_DEFAULT`, then
+  `.gc/runtime/control-dispatcher-trace.log`), and creates its directory.
+  Each running control dispatcher restarts once after the upgrade, because
+  its start command changed.
 - **A session start that dies at once is retried with the options it had.** For
   a provider with a `resume_command`, gc went back to the command stored on the
   session, which carries neither the `opt_*` options of the work bead nor the
