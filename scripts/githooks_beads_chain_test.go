@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // beadsManagedGitHooks are the git hooks beads installs when its own installer
@@ -607,9 +608,11 @@ func TestCheckGitHooksOwnerProbesWithoutTimeout(t *testing.T) {
 		name, preCommit string
 		wantCode        int
 		want            string
+		maxElapsed      time.Duration
 	}{
 		{name: "chained hooks pass", want: "chains this checkout's .githooks"},
-		{name: "hanging hook is stopped", preCommit: "#!/usr/bin/env bash\nsleep 30\n", wantCode: 1, want: "timed out after 1 seconds"},
+		{name: "hanging hook is stopped", preCommit: "#!/usr/bin/env bash\nsleep 30\n", wantCode: 1, want: "timed out after 1 seconds", maxElapsed: 2 * time.Second},
+		{name: "TERM-ignoring hook is killed promptly", preCommit: "#!/usr/bin/env bash\ntrap '' TERM\nsleep 7\n", wantCode: 1, want: "timed out after 1 seconds", maxElapsed: 5 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repo, env := newHooksOwnerRepo(t)
@@ -624,9 +627,14 @@ func TestCheckGitHooksOwnerProbesWithoutTimeout(t *testing.T) {
 				env = append(env, "GC_HOOKS_PROBE_TIMEOUT=1")
 			}
 			setHooksOwnerPath(t, repo, env, wrappers)
+			started := time.Now()
 			code, out := runHooksOwnerCheckInRepo(t, repo, env)
+			elapsed := time.Since(started)
 			if code != tc.wantCode || !strings.Contains(out, tc.want) {
 				t.Fatalf("check exit = %d, want %d with %q\n%s", code, tc.wantCode, tc.want, out)
+			}
+			if tc.maxElapsed > 0 && elapsed >= tc.maxElapsed {
+				t.Fatalf("check took %s, want less than %s for %q", elapsed, tc.maxElapsed, tc.name)
 			}
 		})
 	}
