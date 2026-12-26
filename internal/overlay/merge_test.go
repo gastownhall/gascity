@@ -3,6 +3,7 @@ package overlay
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -112,6 +113,212 @@ func TestMergeSettingsJSON_SameMatcherReplacement(t *testing.T) {
 	cmd := innerHooks[0].(map[string]any)["command"].(string)
 	if cmd != `gc handoff --auto "context cycle"` {
 		t.Errorf("PreCompact command = %q, want gc handoff", cmd)
+	}
+}
+
+func TestMergeSettingsJSON_DedupesManagedCodexSessionStartVariants(t *testing.T) {
+	base := `{
+		"hooks": {
+			"SessionStart": [
+				{"matcher": "startup", "hooks": [{"type": "command", "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex"}]},
+				{"matcher": "", "hooks": [{"type": "command", "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && gc hook run --timeout 15s --timeout-exit-code 0 -- prime --hook --hook-format codex"}]}
+			]
+		}
+	}`
+	over := `{
+		"hooks": {
+			"SessionStart": [
+				{"matcher": "", "hooks": [{"type": "command", "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex"}]}
+			]
+		}
+	}`
+
+	result, err := MergeSettingsJSON([]byte(base), []byte(over))
+	if err != nil {
+		t.Fatalf("MergeSettingsJSON: %v", err)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(result, &doc); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	arr := doc["hooks"].(map[string]any)["SessionStart"].([]any)
+	if len(arr) != 1 {
+		t.Fatalf("SessionStart entries = %d, want 1:\n%s", len(arr), result)
+	}
+	entry := arr[0].(map[string]any)
+	if entry["matcher"] != "" {
+		t.Fatalf("SessionStart matcher = %q, want empty", entry["matcher"])
+	}
+	inner := entry["hooks"].([]any)
+	command := inner[0].(map[string]any)["command"].(string)
+	if !bytes.Contains([]byte(command), []byte("GC_MANAGED_SESSION_HOOK=1")) {
+		t.Fatalf("SessionStart command = %q, want managed direct prime", command)
+	}
+}
+
+func TestMergeSettingsJSON_DedupesCityBoundManagedCodexSessionStartVariants(t *testing.T) {
+	// Production shape: codexCityFlag emits `--city '<dir>'` whenever a city
+	// dir is set, so the real managed commands carry a --city token between
+	// `gc` and the prime/hook-run verb. The dedup must still collapse them.
+	base := `{
+		"hooks": {
+			"SessionStart": [
+				{"matcher": "startup", "hooks": [{"type": "command", "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc --city '/city' prime --hook --hook-format codex"}]},
+				{"matcher": "", "hooks": [{"type": "command", "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && gc --city '/city' hook run --timeout 15s --timeout-exit-code 0 -- prime --hook --hook-format codex"}]}
+			]
+		}
+	}`
+	over := `{
+		"hooks": {
+			"SessionStart": [
+				{"matcher": "", "hooks": [{"type": "command", "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc --city '/city' prime --hook --hook-format codex"}]}
+			]
+		}
+	}`
+
+	result, err := MergeSettingsJSON([]byte(base), []byte(over))
+	if err != nil {
+		t.Fatalf("MergeSettingsJSON: %v", err)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(result, &doc); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	arr := doc["hooks"].(map[string]any)["SessionStart"].([]any)
+	if len(arr) != 1 {
+		t.Fatalf("SessionStart entries = %d, want 1:\n%s", len(arr), result)
+	}
+	entry := arr[0].(map[string]any)
+	inner := entry["hooks"].([]any)
+	command := inner[0].(map[string]any)["command"].(string)
+	if !bytes.Contains([]byte(command), []byte("GC_MANAGED_SESSION_HOOK=1")) {
+		t.Fatalf("SessionStart command = %q, want managed direct prime", command)
+	}
+}
+
+// sessionStartCommands merges base and over and returns the SessionStart
+// commands of the result, one per entry, in order.
+func sessionStartCommands(t *testing.T, base, over string) []string {
+	t.Helper()
+	result, err := MergeSettingsJSON([]byte(base), []byte(over))
+	if err != nil {
+		t.Fatalf("MergeSettingsJSON: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(result, &doc); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	var commands []string
+	for _, e := range doc["hooks"].(map[string]any)["SessionStart"].([]any) {
+		inner := e.(map[string]any)["hooks"].([]any)
+		commands = append(commands, inner[0].(map[string]any)["command"].(string))
+	}
+	return commands
+}
+
+func TestMergeSettingsJSON_DedupesGCBinManagedCodexSessionStartVariants(t *testing.T) {
+	// Current installers spell the gc token "${GC_BIN:-gc}" (#9558); a stale
+	// bare-gc entry in base and the current overlay form are the same hook.
+	current := `export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart \"${GC_BIN:-gc}\" --city '/city' prime --hook --hook-format codex`
+	base := `{"hooks": {"SessionStart": [
+		{"matcher": "startup", "hooks": [{"type": "command", "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc --city '/city' prime --hook --hook-format codex"}]},
+		{"matcher": "startup", "hooks": [{"type": "command", "command": "` + current + `"}]}
+	]}}`
+	over := `{"hooks": {"SessionStart": [
+		{"matcher": "startup", "hooks": [{"type": "command", "command": "` + current + `"}]}
+	]}}`
+
+	commands := sessionStartCommands(t, base, over)
+	if len(commands) != 1 {
+		t.Fatalf("SessionStart commands = %q, want exactly the current managed form", commands)
+	}
+	if !strings.Contains(commands[0], `"${GC_BIN:-gc}"`) {
+		t.Fatalf("SessionStart command = %q, want the GC_BIN form", commands[0])
+	}
+}
+
+func TestMergeSettingsJSON_KeepsCityBoundManagedSessionStartBesideUnboundOverlay(t *testing.T) {
+	// The core pack's codex overlay ships an unbound managed entry, while the
+	// installer writes one bound with --city. They prime different cities, so
+	// the overlay must not replace the bound entry and drop its binding.
+	bound := `export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart \"${GC_BIN:-gc}\" --city '/city' prime --hook --hook-format codex`
+	base := `{"hooks": {"SessionStart": [
+		{"matcher": "startup", "hooks": [{"type": "command", "command": "` + bound + `"}]}
+	]}}`
+	over := `{"hooks": {"SessionStart": [
+		{"matcher": "", "hooks": [{"type": "command", "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart \"${GC_BIN:-gc}\" prime --hook --hook-format codex"}]}
+	]}}`
+
+	commands := sessionStartCommands(t, base, over)
+	if len(commands) != 2 || !strings.Contains(commands[0], "--city '/city'") {
+		t.Fatalf("SessionStart commands = %q, want the city-bound entry kept in place beside the overlay entry", commands)
+	}
+}
+
+func TestMergeSettingsJSON_KeepsUserChainedSessionStartPrimeCommand(t *testing.T) {
+	// A user command that runs its own step before gc prime is not a managed
+	// variant: collapsing it would silently drop the user's step.
+	user := `my-setup && gc prime --hook --hook-format codex`
+	base := `{"hooks": {"SessionStart": [
+		{"matcher": "startup", "hooks": [{"type": "command", "command": "` + user + `"}]}
+	]}}`
+	over := `{"hooks": {"SessionStart": [
+		{"matcher": "", "hooks": [{"type": "command", "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex"}]}
+	]}}`
+
+	commands := sessionStartCommands(t, base, over)
+	if len(commands) != 2 || commands[0] != user {
+		t.Fatalf("SessionStart commands = %q, want the user command kept beside the managed one", commands)
+	}
+}
+
+func TestMergeSettingsJSON_KeepsSameMatcherCustomSessionStartEntriesInBase(t *testing.T) {
+	// Only managed prime variants collapse. Custom base entries that share a
+	// matcher keep the merge's additive behavior.
+	base := `{"hooks": {"SessionStart": [
+		{"matcher": "startup", "hooks": [{"type": "command", "command": "first-custom"}]},
+		{"matcher": "startup", "hooks": [{"type": "command", "command": "second-custom"}]}
+	]}}`
+	over := `{"hooks": {"SessionStart": [
+		{"matcher": "", "hooks": [{"type": "command", "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex"}]}
+	]}}`
+
+	commands := sessionStartCommands(t, base, over)
+	if len(commands) != 3 || commands[0] != "first-custom" || commands[1] != "second-custom" {
+		t.Fatalf("SessionStart commands = %q, want both custom entries kept", commands)
+	}
+}
+
+func TestMergeSettingsJSON_DoesNotDedupeSameCommandAcrossNonSessionStartMatchers(t *testing.T) {
+	base := `{
+		"hooks": {
+			"PreToolUse": [
+				{"matcher": "Bash(*foo*)", "hooks": [{"type": "command", "command": "guard"}]}
+			]
+		}
+	}`
+	over := `{
+		"hooks": {
+			"PreToolUse": [
+				{"matcher": "Bash(*bar*)", "hooks": [{"type": "command", "command": "guard"}]}
+			]
+		}
+	}`
+
+	result, err := MergeSettingsJSON([]byte(base), []byte(over))
+	if err != nil {
+		t.Fatalf("MergeSettingsJSON: %v", err)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(result, &doc); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	arr := doc["hooks"].(map[string]any)["PreToolUse"].([]any)
+	if len(arr) != 2 {
+		t.Fatalf("PreToolUse entries = %d, want 2:\n%s", len(arr), result)
 	}
 }
 
