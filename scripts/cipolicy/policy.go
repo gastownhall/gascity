@@ -459,7 +459,26 @@ const (
 	// upgrade scenario's v1.5.0-rc1 half; no new job, trigger, permission or
 	// secret. Then Beads v1.3.4 -> v1.4.0 (PHASE3 P3-04, the beads v1.4.0
 	// link): the workflow BD_VERSION env value only.
-	expectedNightlyExecutionHash = "2d0aef164869595783c5d3baaed0017c58b44492a81564e7875aa1d0bc507912"
+	// Bumped again (ga-bzskl7f, the X6 steady perf lane): one new job,
+	// x6-steady-perf: ubuntu-24.04 (pinned: ubuntu-latest is 26.04, whose libxml2.so.16 the LLVM linker cannot load), timeout-minutes 20 (set from the dispatch run
+	// 43311207223, which took 8m23s), no env, no secret.
+	// Steps: checkout, setup-bazel (no secrets: the local mode), the LLVM
+	// archive cache, setup-go (`cache: false`) followed by
+	// `uses: ./.github/actions/go-mod-download`, one step that links
+	// /usr/local/go and installs tmux, lsof and openssh-client, one
+	// `bazel test --config=ci --config=integration --strategy=TestRunner=local
+	// --local_test_jobs=1 --nocache_test_results --runs_per_test=5
+	// --test_env=GC_LANE_X6_PERF=1` step selecting `^TestX6FanIn$/^steady$` of
+	// //test/conversationlane:conversationlane_test, an `if: always()` step that
+	// writes one line per run to GITHUB_STEP_SUMMARY, an `if: always()` step that
+	// redacts the build event file with bepsummary's redact.jq, and an
+	// `if: always()` pinned upload-artifact step of the redacted file and the
+	// test logs. nightly-summary gains the job in its needs
+	// and its fail-closed results. No new trigger, permission or secret.
+	// Then the summary step's figures read gained `-m1 … || true`, so a run
+	// with no figures line no longer stops the step under bash -e
+	// (ga-0tvs4j6i).
+	expectedNightlyExecutionHash = "c3a317565b04d611b9eb4342ba020c6b00340defef9c5286b31426f365642d29"
 	// Setup action: reviewed delta (Go module fetch resilience) is setup-go
 	// `cache: false` and one step right after it,
 	// `uses: ./.github/actions/go-mod-download`. Then the claude-version
