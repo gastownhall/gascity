@@ -28,6 +28,7 @@ go_test(
     ),
     embed = [":workdir"],
     deps = [
+        "//internal/agent",
         "//internal/config",
         "//internal/testenv",
     ],
