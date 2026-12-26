@@ -208,10 +208,12 @@ func (g *Git) WorktreeList() ([]Worktree, error) {
 }
 
 // HasUncommittedWork reports whether the working directory has uncommitted
-// changes (staged or unstaged) or untracked files. Used as a safety check
-// before removing a worktree to avoid losing in-progress work.
+// changes (staged or unstaged) or untracked files, including those inside
+// submodules. Used as a safety check before removing a worktree to avoid
+// losing in-progress work, so a submodule's ignore setting (diff.ignoreSubmodules,
+// submodule.<name>.ignore) must not hide changes that removal would destroy.
 func (g *Git) HasUncommittedWork() bool {
-	out, err := g.run("status", "--porcelain")
+	out, err := g.run("status", "--porcelain", "--ignore-submodules=none")
 	if err != nil {
 		return true // assume dirty on error (safe default)
 	}
