@@ -1367,7 +1367,8 @@ func cmdRigResume(args []string, stdout, stderr io.Writer) int {
 // Records an explicit "resumed" preference in .gc/runtime/suspension-state.json.
 // The legacy `suspended` field in city.toml is left untouched — `gc doctor`
 // flags it as a deprecated-field warning and users migrate by renaming
-// it to suspended_on_start (or removing it).
+// it to suspended_on_start (or removing it). A rig whose bootstrap gc keeps a
+// refusal of stays suspended (bdBootstrapRefusalHoldsRig).
 // Accepts an injected FS for testability.
 func doRigResume(fs fsys.FS, cityPath, rigName string, stdout, stderr io.Writer) int {
 	tomlPath := filepath.Join(cityPath, "city.toml")
@@ -1386,6 +1387,10 @@ func doRigResume(fs fsys.FS, cityPath, rigName string, stdout, stderr io.Writer)
 	}
 	if !found {
 		fmt.Fprintln(stderr, rigNotFoundMsg("gc rig resume", rigName, cfg)) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	if held := bdBootstrapRefusalHoldsRig(cityPath, cfg, rigName); held != nil {
+		fmt.Fprintf(stderr, "gc rig resume: %v\n", held) //nolint:errcheck // best-effort stderr
 		return 1
 	}
 

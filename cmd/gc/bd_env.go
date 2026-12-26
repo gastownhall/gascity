@@ -113,10 +113,14 @@ func workspacePinnedBdBinary(cityPath string) (string, error) {
 		return "", err
 	}
 	if _, configured := expandEnvMap(table)["PATH"]; configured {
-		return "", fmt.Errorf("workspace.env PATH is configured but contains no executable bd at an absolute path")
+		return "", errWorkspacePathHasNoBd
 	}
 	return "", nil
 }
+
+// errWorkspacePathHasNoBd is workspacePinnedBdBinary's refusal of a declared
+// workspace PATH that resolves no bd.
+var errWorkspacePathHasNoBd = errors.New("workspace.env PATH is configured but contains no executable bd at an absolute path")
 
 // workspacePinnedBdBinaryOptional resolves an explicitly configured bd
 // executable without requiring every workspace PATH customization to contain
@@ -261,6 +265,25 @@ func resolveBdBinaryForScope(cityPath, scopeRoot string) (string, error) {
 		return "", errBdNotOnPath
 	}
 	return bdPath, nil
+}
+
+// bdPackOpBdBinary resolves the bd a bd pack op for scopeRoot runs. The city
+// projection hands the workspace pin to the op of every scope alike
+// (applyWorkspacePinnedBdBinary), so a pin wins for each of them, a rig whose
+// own commands resolveBdBinaryForScope answers from PATH included. Without a
+// pin the op runs the bd resolveBdBinaryForScope finds. pinned reports the
+// pin: the operator's choice, where the bd on PATH is whichever bd the
+// process happens to find.
+func bdPackOpBdBinary(cityPath, scopeRoot string) (bdPath string, pinned bool, err error) {
+	pin, err := workspacePinnedBdBinaryOptional(cityPath)
+	if err != nil {
+		return "", false, err
+	}
+	if pin = strings.TrimSpace(pin); filepath.IsAbs(pin) {
+		return pin, true, nil
+	}
+	bdPath, err = resolveBdBinaryForScope(cityPath, scopeRoot)
+	return bdPath, false, err
 }
 
 // scopeStoreIsExternallyBound reports whether a scope's bead store is served by
