@@ -83,6 +83,7 @@ go_test(
             "//internal/processgroup/processgrouptest",
         ],
         "@rules_go//go/platform:windows": [
+            "//internal/testutil",
             "@org_golang_x_sys//windows",
         ],
         "//conditions:default": [],

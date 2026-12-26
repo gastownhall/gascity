@@ -15,6 +15,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/gastownhall/gascity/internal/testutil"
 	"golang.org/x/sys/windows"
 )
 
@@ -979,6 +980,11 @@ func TestAConsoleGroupStopKeepsMembersOutsideTheGroup(t *testing.T) {
 
 // TestAConsoleGroupStopRetiresAnEmptyJob pins the other half: once the job's
 // own accounting shows nothing left, the stop retires the tree as drained.
+//
+// The test waits for that accounting before it settles the stop. Wait returns
+// when the leader exits, and Windows does not promise that the job's count has
+// reached zero by then. A stop that reads it above zero keeps the tree, which
+// is correct and is what the test above pins.
 func TestAConsoleGroupStopRetiresAnEmptyJob(t *testing.T) {
 	cmd := exec.Command("cmd.exe", "/c", "exit 0")
 	if _, err := StartCommand(cmd, SurviveRelease); err != nil {
@@ -991,12 +997,11 @@ func TestAConsoleGroupStopRetiresAnEmptyJob(t *testing.T) {
 	if tree == nil {
 		t.Fatal("the tree is not owned")
 	}
-	active, err := tree.activeProcesses()
-	if err != nil {
+	if err := waitTreeExit(tree, testutil.ExecRaceTimeout, Options{}); err != nil {
 		_ = tree.endUse()
-		t.Fatalf("reading job count: %v", err)
+		t.Fatalf("the job did not empty after its only command exited: %v", err)
 	}
-	settleConsoleGroupStopped(cmd, tree, active, nil)
+	settleConsoleGroupStopped(cmd, tree, 0, nil)
 	if HoldsTree(cmd) {
 		t.Fatal("a console-group stop kept a job that was empty")
 	}
