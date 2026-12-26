@@ -352,10 +352,11 @@ func TestNudgeShadowCloseReasonDecode(t *testing.T) {
 	}
 }
 
-// TestStaleShadowsBeforeQueryShape pins the byte-identical retention-sweep query
-// StaleShadowsBefore emits — the same gc:nudge label, CreatedBefore cutoff,
-// oldest-first sort, and both-tier read the prior StaleCandidatesBefore used.
-// The negative limit is normalized to 0 (unbounded) before it reaches the store.
+// TestStaleShadowsBeforeQueryShape pins the retention-sweep query
+// StaleShadowsBefore emits: the gc:nudge label, CreatedBefore cutoff,
+// oldest-first sort, both-tier read, and a live read that bypasses any cache
+// (gastownhall/gascity#4299). The negative limit is normalized to 0
+// (unbounded) before it reaches the store.
 func TestStaleShadowsBeforeQueryShape(t *testing.T) {
 	capture := &listCaptureNudgeStore{Store: beads.NewMemStore()}
 	st := NewStore(beads.NudgesStore{Store: capture})
@@ -373,6 +374,7 @@ func TestStaleShadowsBeforeQueryShape(t *testing.T) {
 		Limit:         0,
 		Sort:          beads.SortCreatedAsc,
 		TierMode:      beads.TierBoth,
+		Live:          true,
 	}
 	if !reflect.DeepEqual(capture.queries[0], want) {
 		t.Errorf("query = %#v, want %#v", capture.queries[0], want)
