@@ -256,6 +256,8 @@ go_darwin_check_test(
         "//internal/pathutil:pathutil_test",
         "//internal/pendingwatch:pendingwatch",
         "//internal/pendingwatch:pendingwatch_test",
+        "//internal/pid1:pid1",
+        "//internal/pid1:pid1_test",
         "//internal/pidutil:pidutil",
         "//internal/pidutil:pidutil_test",
         "//internal/platform/filelock:filelock",
