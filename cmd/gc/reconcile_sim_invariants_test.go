@@ -591,14 +591,19 @@ func dormantChanges(b beads.Bead, a map[string]string, t time.Time, stable bool)
 // quarantineExtension reports a write's extension of b's live quarantine
 // to a that I15 accepts (the #7706 and #7726 reviews): a later deadline, no
 // later than the write's time t plus the longest quarantine the controller
-// writes, on a write carrying an accrual's or a rate-limit quarantine's
+// writes (a rate limit's: its floor plus rateLimitQuarantineJitter, #3279),
+// on a write carrying an accrual's or a rate-limit quarantine's
 // signature: its counter advanced, a quarantine reason the write itself
 // sets, or last_woke_at cleared. A quarantine reason the row already
 // carries signs nothing, and nothing shortens one.
 func quarantineExtension(b, a map[string]string, t time.Time) bool {
 	was, _ := time.Parse(time.RFC3339, b["quarantined_until"])
 	later, err := time.Parse(time.RFC3339, a["quarantined_until"])
-	if err != nil || !later.After(was) || later.After(t.Add(max(defaultQuarantineDuration, defaultRateLimitQuarantineDuration))) {
+	longest := max(defaultQuarantineDuration, defaultRateLimitQuarantineDuration)
+	if session.SleepReason(a["sleep_reason"]) == session.SleepReasonRateLimit {
+		longest = defaultRateLimitQuarantineDuration + rateLimitQuarantineJitter
+	}
+	if err != nil || !later.After(was) || later.After(t.Add(longest)) {
 		return false
 	}
 	advanced := func(k string) bool {
