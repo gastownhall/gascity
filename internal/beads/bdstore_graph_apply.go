@@ -126,7 +126,9 @@ func (s *BdStore) runGraphCreate(args []string) ([]byte, error) {
 //     advertise capability "issues.batchApply", which applyBatch requires`;
 //   - the http store's refusal of a sub-capability: `operation
 //     "BatchApplier.ApplyBatch" not supported by the http backend (capability
-//     "issues.batchApply.depAddLineage" not advertised by bd serve at <url>)`;
+//     "issues.batchApply.depAddLineage" not advertised by bd serve at <url>)`,
+//     or, from the library's own sentinel, `... (capability "<token>" not
+//     advertised)`;
 //   - a command-level refusal: `... requires server capability
 //     "issues.batchApply"; bd serve at <url> does not advertise it`.
 func isBdBatchApplyCapabilityRefusal(text string) bool {
@@ -136,7 +138,7 @@ func isBdBatchApplyCapabilityRefusal(text string) bool {
 	}
 	return strings.Contains(msg, "does not advertise capability") ||
 		strings.Contains(msg, "requires server capability") ||
-		(strings.Contains(msg, "not supported by the http backend") && strings.Contains(msg, "not advertised by bd serve"))
+		(strings.Contains(msg, "not supported by the") && strings.Contains(msg, "not advertised"))
 }
 
 func graphStorageFlags(storage StorageClass) (ephemeral bool, noHistory bool, err error) {

@@ -7,15 +7,17 @@ import (
 	"strings"
 
 	beadslib "github.com/steveyegge/beads"
+	"github.com/steveyegge/beads/issueops"
 )
 
 // GraphApplyStore is an optional store capability for atomically creating a
 // precomputed graph of beads, dependency edges, and post-create assignments.
 //
 // A store can implement the interface and still have a backend that refuses
-// the operation: a bd CLI store over a `bd connect` (http) workspace whose
-// server does not advertise issues.batchApply, as a Beads Cloud cell does not.
-// Such a refusal wraps ErrGraphApplyUnsupported.
+// the operation: a `bd connect` (http) workspace whose server does not
+// advertise issues.batchApply, as a Beads Cloud cell does not, reached through
+// the bd CLI (BdStore) or in process (NativeDoltStore over the beads library's
+// http client). Such a refusal wraps ErrGraphApplyUnsupported.
 type GraphApplyStore interface {
 	ApplyGraphPlan(ctx context.Context, plan *GraphApplyPlan) (*GraphApplyResult, error)
 }
@@ -28,13 +30,37 @@ var ErrGraphApplyUnsupported = errors.New("graph apply is not supported by this 
 
 // IsGraphApplyUnsupported reports whether err is a graph apply refused as
 // ErrGraphApplyUnsupported describes. Past the sentinel it also recognizes
-// bd's refusal text itself, so a wrapper that renders the store's error with
-// %v, dropping the sentinel, still classifies it.
+// the refusal itself: the beads library's typed one (isGraphApplyRefusal), and
+// bd's text, so a wrapper that renders the store's error with %v, dropping the
+// sentinel, still classifies it.
 func IsGraphApplyUnsupported(err error) bool {
 	if err == nil {
 		return false
 	}
-	return errors.Is(err, ErrGraphApplyUnsupported) || isBdBatchApplyCapabilityRefusal(err.Error())
+	return errors.Is(err, ErrGraphApplyUnsupported) || isGraphApplyRefusal(err)
+}
+
+// isGraphApplyRefusal reports whether err is a backend's refusal of the batch
+// apply itself, which writes nothing. In process, the beads library's http
+// client refuses an operation whose capability the server does not advertise
+// with a *wire.CapabilityError, which unwraps to an issueops.ErrUnsupported
+// naming the token; a backend with no batch applier at all refuses with one
+// naming the operation. Either counts when it names a batch-apply token, or
+// the batch apply itself with no token. Over the bd CLI the refusal arrives as
+// bd's text (isBdBatchApplyCapabilityRefusal).
+func isGraphApplyRefusal(err error) bool {
+	var unsupported *issueops.ErrUnsupported
+	if errors.As(err, &unsupported) && unsupported != nil {
+		capability := strings.ToLower(unsupported.Capability)
+		if strings.HasPrefix(capability, "issues.batchapply") {
+			return true
+		}
+		op := strings.ToLower(unsupported.Op)
+		if capability == "" && (op == "applybatch" || strings.HasPrefix(op, "batchapplier")) {
+			return true
+		}
+	}
+	return isBdBatchApplyCapabilityRefusal(err.Error())
 }
 
 // GraphApplyHandleProvider exposes a graph-apply handle for stores whose

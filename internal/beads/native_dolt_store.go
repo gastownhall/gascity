@@ -1242,6 +1242,18 @@ func (s *NativeDoltStore) CloseStore() error {
 	return storage.Close()
 }
 
+// nativeGraphApplyError wraps a batch-apply failure. A backend's refusal of
+// the batch apply itself (isGraphApplyRefusal: a `bd connect` server that does
+// not advertise issues.batchApply, as a Beads Cloud cell does not) also wraps
+// ErrGraphApplyUnsupported; it wrote nothing, so a caller can create the same
+// beads one at a time.
+func nativeGraphApplyError(err error) error {
+	if isGraphApplyRefusal(err) {
+		return fmt.Errorf("native graph apply: %w: %w", ErrGraphApplyUnsupported, err)
+	}
+	return fmt.Errorf("native graph apply: %w", err)
+}
+
 // ApplyGraphPlan creates a bead graph atomically through the native beads
 // storage layer.
 func (s *NativeDoltStore) ApplyGraphPlan(ctx context.Context, plan *GraphApplyPlan) (*GraphApplyResult, error) {
@@ -1315,11 +1327,11 @@ func (s *NativeDoltStore) ApplyGraphPlanWithStorage(parent context.Context, plan
 	if len(req.Items) <= issueops.MaxApplyBatchItems {
 		applier, err := storage.BatchApplier()
 		if err != nil {
-			return nil, fmt.Errorf("native graph apply: %w", err)
+			return nil, nativeGraphApplyError(err)
 		}
 		applyResult, err := applier.ApplyBatch(ctx, req)
 		if err != nil {
-			return nil, fmt.Errorf("native graph apply: %w", err)
+			return nil, nativeGraphApplyError(err)
 		}
 		result := &GraphApplyResult{IDs: applyResult.Keys}
 		if err := ValidateGraphApplyResult(plan, result); err != nil {
