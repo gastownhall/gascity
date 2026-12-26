@@ -1670,6 +1670,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   path binding, or an issue whose prefix routes to another store now
   fails before anything is written. An empty `--rig` and runs without
   `--rig` keep the old placement.
+- **`GET .../extmsg/transcript` no longer returns a 500 for a missing
+  conversation field.** The OpenAPI spec marks every field on that route
+  optional, but the handler mapped every lookup error to an opaque
+  `Internal` 500 instead of distinguishing client input errors, unlike its
+  sibling bind handler in the same file. A request missing a
+  conversation-identifying field, or naming an invalid one, now gets a 400
+  naming the problem.
 
 - **`gc reload --json` no longer drops the controller's warnings (ga-bbhl94).**
   The text output printed each warning to stderr, but the JSON result
