@@ -318,6 +318,7 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 // newRootCmdWithOptions constructs the built-in command tree and optionally
 // performs city/pack discovery selected from injected invocation arguments.
 func newRootCmdWithOptions(stdout, stderr io.Writer, options rootCommandOptions) *cobra.Command {
+	var versionFlag bool
 	root := &cobra.Command{
 		Use:           "gc",
 		Short:         "Gas City CLI — orchestration-builder for multi-agent workflows",
@@ -325,6 +326,10 @@ func newRootCmdWithOptions(stdout, stderr io.Writer, options rootCommandOptions)
 		SilenceUsage:  true,
 		Args:          cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if versionFlag {
+				fmt.Fprintln(stdout, formatVersionFlagOutput(version, commit, date)) //nolint:errcheck // best-effort stdout
+				return nil
+			}
 			if packCommandFlagsHaveEmptyExplicitScope(cmd) {
 				attemptProductMetricsForCommand(cmd)
 				fmt.Fprintln(stderr, "gc: --city and --rig require non-empty values") //nolint:errcheck // best-effort stderr
@@ -350,6 +355,7 @@ func newRootCmdWithOptions(stdout, stderr io.Writer, options rootCommandOptions)
 		printCommandUsageError(stderr, cmd, err)
 		return errExit
 	})
+	root.Flags().BoolVar(&versionFlag, "version", false, "Print gc version")
 	root.PersistentFlags().StringVar(&cityFlag, "city", "",
 		"path to the city directory (default: walk up from cwd)")
 	root.PersistentFlags().StringVar(&rigFlag, "rig", "",
