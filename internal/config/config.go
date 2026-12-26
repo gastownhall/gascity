@@ -4028,9 +4028,10 @@ type Agent struct {
 	// recovery never re-sends it: when a pool session's work stays unclaimed
 	// or unstarted past the 90-second recovery grace period, the controller
 	// sends its own built-in "gc hook --claim" instruction instead, whatever
-	// Nudge says. The legacy continuation-claim and unstarted-claim backstops
-	// still nudge only agents whose Nudge is non-empty; an empty or
-	// whitespace-only Nudge leaves those two silent.
+	// Nudge says. The legacy continuation-claim backstop still nudges only
+	// agents whose Nudge is non-empty, and so does the legacy unstarted-claim
+	// backstop for a one_shot agent; an empty or whitespace-only Nudge leaves
+	// those silent.
 	Nudge string `toml:"nudge,omitempty"`
 	// Session overrides the session transport for this agent.
 	// "" (default) uses the city-level session provider (typically tmux).

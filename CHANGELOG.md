@@ -2479,6 +2479,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not a secret) now passes through like `BEADS_DOLT_CREDENTIAL_COMMAND`, and
   exec orders and their condition checks get the controller's value unless
   `[order.env]` sets their own. The raw `BEADS_HTTP_TOKEN` stays filtered.
+- **The execution backstop asks a pool seat with no `nudge` before it drains
+  it.** On the legacy reconciler (the default for a city with no `[storage]`
+  section, which includes every city created before this release, and for a
+  city that configures a feature v2 defers) and on v2 with `[daemon]
+  work_ladder = "off"`, a quiet seat holding a claim it was not seen to start
+  was drained as `execution-stalled`, with no nudge, about 3 minutes after
+  its pane went quiet whenever its template sets no `nudge` (the field is
+  optional and often unset). A seat waiting out a long silent command was
+  drained before the command could finish, and so was the seat that took the
+  claim next (#6748). Such a seat now gets the built-in claim line (`gc hook
+  --claim --json`, with no `--drain-ack`), as a seat whose template sets a
+  `nudge` does: three nudges a backoff apart, and the drain only once the
+  last one's backoff has passed, about 12 minutes after its pane went quiet.
+  A seat that answers by running its claim hook is then not drained wherever
+  the hook records the claim as started: a graph step on any store, and any
+  claim on a session store with conditional writes. A `lifecycle =
+  "one_shot"` agent with no `nudge` still gets no text, as before.
+
 
 ## [1.5.3] - 2026-12-16
 

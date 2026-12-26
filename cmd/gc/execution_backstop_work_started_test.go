@@ -14,13 +14,14 @@ import (
 // TestExecutionBackstopReadsTheWorkStartedCell (ga-jfzcmp, ga-fsseyx,
 // maintainer-city 2026-10-20). Kills a backstop whose only started evidence is
 // its own stamp or a step_started event: an adopt-pr-review seat thinks for
-// many minutes with no pane output and emits neither, so with no nudge
-// configured it was drained at 0/3 the moment its grace ran out, though its
-// hook had recorded the claim in work_started at the row's generation. That
-// entry is started evidence: the seat is stamped, gets the held-claim nudge,
-// and is held as executing, never drained. An entry that does not prove this
-// incarnation started this claim, or a cell that cannot be read, is no
-// evidence, and the seat drains as before.
+// many minutes with no pane output and emits neither, so it read as unstarted
+// (and, with no nudge configured, was drained at 0/3 once its grace ran out),
+// though its hook had recorded the claim in work_started at the row's
+// generation. That entry is started evidence: the seat is stamped, gets the
+// held-claim nudge, and is held as executing, never drained. An entry that
+// does not prove this incarnation started this claim, or a cell that cannot
+// be read, is no evidence: the seat is not stamped, and is asked with the
+// unstarted claim line rather than the held-claim text.
 func TestExecutionBackstopReadsTheWorkStartedCell(t *testing.T) {
 	const (
 		token    = "incarnation-2"
@@ -112,9 +113,9 @@ func TestExecutionBackstopReadsTheWorkStartedCell(t *testing.T) {
 			f.tick(t) // the grace has run
 
 			if !tc.started {
-				if len(f.drained) != 1 || f.sessionMeta(t, executionClaimStartedKey) != "" {
-					t.Fatalf("no started evidence: drains %v, stamp %q; want one drain at 0/3 and no stamp, as before; stdout=%s",
-						f.drained, f.sessionMeta(t, executionClaimStartedKey), f.stdout.String())
+				if got := f.nudgesDelivered(); len(got) != 1 || got[0] != ladderClaimedNudge || len(f.drained) != 0 || f.sessionMeta(t, executionClaimStartedKey) != "" {
+					t.Fatalf("no started evidence: nudges %q, drains %v, stamp %q; want exactly the claim line [%q], no drain and no stamp; stdout=%s",
+						got, f.drained, f.sessionMeta(t, executionClaimStartedKey), ladderClaimedNudge, f.stdout.String())
 				}
 				return
 			}
@@ -153,13 +154,26 @@ func TestExecutionBackstopReadsTheWorkStartedCell(t *testing.T) {
 // that answers its last claim nudge by running its claim hook lands its
 // work_started entry inside that nudge's backoff. The entry vetoes the drain,
 // so the seat is never drained or reported stalled, and once the backoff has
-// passed it is held as executing.
+// passed it is held as executing. A seat whose template configures no nudge
+// gets the same nudges and the same answer window (#6748).
 func TestExecutionBackstopAnAnswerToTheLastNudgeIsNotDrained(t *testing.T) {
+	for _, tc := range []struct{ name, nudge string }{
+		{name: "a configured nudge", nudge: "gc hook --claim --drain-ack --json"},
+		{name: "no nudge configured", nudge: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testAnAnswerToTheLastNudgeIsNotDrained(t, tc.nudge)
+		})
+	}
+}
+
+func testAnAnswerToTheLastNudgeIsNotDrained(t *testing.T, nudge string) {
 	const (
 		token    = "incarnation-2"
 		storeRef = "rig:gascity"
 	)
 	f := newExecutionBackstopFixture(t)
+	f.cfg.Agents[0].Nudge = nudge
 	f.workStoreRef = "gascity" // AssignedWorkStoreRefs' bare rig name
 	f.setSessionMeta(t, map[string]string{
 		"instance_token": token,
