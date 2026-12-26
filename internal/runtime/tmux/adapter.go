@@ -295,8 +295,9 @@ func (p *Provider) RunLive(name string, cfg runtime.Config) error {
 }
 
 // Relaunch re-launches the agent inside an already-provisioned (warm) tmux
-// session without re-creating it: the box, its session environment, and any
-// staged overlay/copy files are left intact; only the agent command is respawned
+// session without re-creating it: the box, its session environment (but for the
+// published provider family, see respawnAgent), and any staged overlay/copy
+// files are left intact; only the agent command is respawned
 // (respawn-pane -k), the MouseOn options applied as Start applies them, and the
 // post-launch orchestration re-run. This is the
 // agent-half of the runtime/transport un-weld (B1) — it lets the reconciler apply
@@ -1658,10 +1659,18 @@ func (o *tmuxStartOps) createSession(name, workDir, command string, env map[stri
 // seat's own trigger ids with -e), would otherwise hand the respawned agent that
 // value for the rest of the box's life. Re-marking a key already marked is a
 // no-op, and only the keys durableWithholdKeys names are marked, so a relaunch
-// that withholds none of them costs no extra tmux call at all.
+// that withholds none of them costs no tmux call for it.
+//
+// The session environment also outlives the pane's process, so the published
+// provider family (ProviderFamilyEnvKey) is unset before the new command
+// starts: its launcher publishes its own, and one that publishes none must not
+// inherit the previous CLI's.
 func (o *tmuxStartOps) respawnAgent(name, workDir, command string, env map[string]string) error {
 	if err := o.tm.markSessionEnvRemoved(name, durableWithholdKeys(env)); err != nil {
 		return err
+	}
+	if err := o.tm.RemoveEnvironment(name, ProviderFamilyEnvKey); err != nil {
+		return fmt.Errorf("unsetting %s in session %q: %w", ProviderFamilyEnvKey, name, err)
 	}
 	// A warm box created before the agent-pane marker (or whose mark failed)
 	// is marked here while it still has only the agent's pane.

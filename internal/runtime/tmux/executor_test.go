@@ -505,8 +505,8 @@ func TestRespawnAgentMarksControllerTokenRemovedFromSessionEnv(t *testing.T) {
 	if err := ops.respawnAgent("gc-test-token-pin", "/proj", "claude", env); err != nil {
 		t.Fatalf("respawnAgent: %v", err)
 	}
-	if len(exec.calls) != 5 {
-		t.Fatalf("tmux calls = %d (%v), want 5 (set-environment, adopt check, pane lookup, respawn-pane, the input fence's environment read)", len(exec.calls), exec.calls)
+	if len(exec.calls) != 6 {
+		t.Fatalf("tmux calls = %d (%v), want 6 (set-environment -r, the family unset, adopt check, pane lookup, respawn-pane, the input fence's environment read)", len(exec.calls), exec.calls)
 	}
 
 	setEnv := strings.Join(exec.calls[0], " ")
@@ -516,8 +516,11 @@ func TestRespawnAgentMarksControllerTokenRemovedFromSessionEnv(t *testing.T) {
 	if strings.Contains(setEnv, "-u GC_CONTROLLER_TOKEN") {
 		t.Errorf("first call = %q uses -u; that unsets the session entry and re-exposes the server's global value", setEnv)
 	}
-	if respawn := strings.Join(exec.calls[3], " "); !strings.Contains(respawn, "respawn-pane") {
-		t.Errorf("fourth call = %q, want respawn-pane", respawn)
+	if unset := strings.Join(exec.calls[1], " "); !strings.Contains(unset, "set-environment -t =gc-test-token-pin -u GC_PROVIDER_FAMILY") {
+		t.Errorf("second call = %q, want the published provider family unset", unset)
+	}
+	if respawn := strings.Join(exec.calls[4], " "); !strings.Contains(respawn, "respawn-pane") {
+		t.Errorf("fifth call = %q, want respawn-pane", respawn)
 	}
 	// A non-empty key is a real value, not a withholding, and must not be
 	// marked for removal.
@@ -540,8 +543,8 @@ func TestRespawnAgentMarksControllerTokenRemovedFromSessionEnv(t *testing.T) {
 		if err := ops.respawnAgent("gc-test-beads-pin", "/proj", "claude", env); err != nil {
 			t.Fatalf("respawnAgent: %v", err)
 		}
-		if len(exec.calls) != 6 {
-			t.Fatalf("tmux calls = %d (%v), want two set-environment calls, the adopt check, the pane lookup, respawn-pane, then the input fence's environment read", len(exec.calls), exec.calls)
+		if len(exec.calls) != 7 {
+			t.Fatalf("tmux calls = %d (%v), want two set-environment -r calls, the family unset, the adopt check, the pane lookup, respawn-pane, then the input fence's environment read", len(exec.calls), exec.calls)
 		}
 		for i, key := range []string{"BEADS_DB", "BEADS_FUTURE_AUTHORITY"} {
 			setEnv := strings.Join(exec.calls[i], " ")
@@ -549,8 +552,8 @@ func TestRespawnAgentMarksControllerTokenRemovedFromSessionEnv(t *testing.T) {
 				t.Errorf("call %d = %q, want %s marked removed from the session env", i, setEnv, key)
 			}
 		}
-		if respawn := strings.Join(exec.calls[4], " "); !strings.Contains(respawn, "respawn-pane") {
-			t.Errorf("fifth call = %q, want respawn-pane", respawn)
+		if respawn := strings.Join(exec.calls[5], " "); !strings.Contains(respawn, "respawn-pane") {
+			t.Errorf("sixth call = %q, want respawn-pane", respawn)
 		}
 	})
 }
@@ -577,8 +580,8 @@ func TestRespawnAgentSkipsSessionEnvMarkingWhenNoCredentialWithheld(t *testing.T
 	if err := ops.respawnAgent("gc-test-no-pins", "/proj", "claude", env); err != nil {
 		t.Fatalf("respawnAgent: %v", err)
 	}
-	if len(exec.calls) != 4 {
-		t.Fatalf("tmux calls = %d (%v), want 4 (adopt check, pane lookup, respawn-pane and the input fence's environment read only; nesting flags must not be marked)", len(exec.calls), exec.calls)
+	if len(exec.calls) != 5 {
+		t.Fatalf("tmux calls = %d (%v), want 5 (the family unset, adopt check, pane lookup, respawn-pane and the input fence's environment read only; nesting flags must not be marked)", len(exec.calls), exec.calls)
 	}
 }
 
@@ -594,6 +597,9 @@ func TestRespawnTargetsAgentPaneNotActivePane(t *testing.T) {
 	lookup := []string{"list-panes", "-s", "-t", "=gc-test-agent-pane:", "-F", agentPaneMarkerFormat + "\t#{window_id}.#{pane_id}"}
 	// respawnAgent first checks for a lone unmarked pane to adopt.
 	adopt := []string{"list-panes", "-s", "-t", "=gc-test-agent-pane:", "-F", agentPaneMarkerFormat + "\t#{pane_id}"}
+	// respawnAgent's first call: the previous command's published provider
+	// family goes before the new one starts.
+	unset := []string{"set-environment", "-t", "=gc-test-agent-pane", "-u", "GC_PROVIDER_FAMILY"}
 	// respawn is the switch-off respawn list of command on target.
 	respawn := func(target string, command ...string) []string {
 		return tmuxArgvList([][]string{
@@ -610,7 +616,7 @@ func TestRespawnTargetsAgentPaneNotActivePane(t *testing.T) {
 	}{
 		{"respawnAgent, marked pane moved behind a human's", "orphan\t@3.%8\nagent\t@4.%7\norphan\t@4.%9", func(_ *Tmux, ops *tmuxStartOps) error {
 			return ops.respawnAgent("gc-test-agent-pane", "/proj", "claude", nil)
-		}, [][]string{adopt, lookup, respawn("=gc-test-agent-pane:@4.%7", "-c", "/proj", "claude"), {"show-environment", "-t", "=gc-test-agent-pane"}}},
+		}, [][]string{unset, adopt, lookup, respawn("=gc-test-agent-pane:@4.%7", "-c", "/proj", "claude"), {"show-environment", "-t", "=gc-test-agent-pane"}}},
 		{"unmarked session takes the first pane", "pane\t@3.%7\npane\t@3.%8", func(tm *Tmux, _ *tmuxStartOps) error {
 			return tm.RespawnPaneWithWorkDir("gc-test-agent-pane", "", "claude")
 		}, [][]string{lookup, respawn("=gc-test-agent-pane:@3.%7", "claude")}},
@@ -1426,8 +1432,8 @@ func TestSnapshotIdleSeparatesBusyFromIndeterminate(t *testing.T) {
 				// looks for DefaultReadyPromptPrefix. A busy reading then
 				// reads the pane's provider family, a claude pane here, whose
 				// busy reading the leaf trusts (busyReadingTrusted).
-				outs: []string{"", tc.pane, "GC_PROVIDER=claude"},
-				errs: []error{errors.New("unknown variable: GC_READY_PROMPT_PREFIX"), tc.captureErr},
+				outs: []string{"", tc.pane, "", "GC_PROVIDER=claude"},
+				errs: []error{errors.New("unknown variable: GC_READY_PROMPT_PREFIX"), tc.captureErr, errors.New("unknown variable: GC_PROVIDER_FAMILY")},
 			}
 			tm := &Tmux{cfg: Config{SocketName: "x"}, exec: fe}
 
@@ -1436,11 +1442,11 @@ func TestSnapshotIdleSeparatesBusyFromIndeterminate(t *testing.T) {
 			busy := !tc.wantIdle && !tc.wantIndeterminate && tc.captureErr == nil
 			wantCalls := 3
 			if busy {
-				wantCalls = 4
+				wantCalls = 5
 			}
 			if len(fe.calls) != wantCalls || !slices.Contains(fe.calls[1], "list-panes") || !slices.Contains(fe.calls[2], "capture-pane") ||
-				(busy && !slices.Contains(fe.calls[3], "GC_PROVIDER")) {
-				t.Fatalf("tmux calls = %q, want show-environment, the agent-pane lookup, one capture-pane, and for a busy reading the family lookup", fe.calls)
+				(busy && (!slices.Contains(fe.calls[3], "GC_PROVIDER_FAMILY") || !slices.Contains(fe.calls[4], "GC_PROVIDER"))) {
+				t.Fatalf("tmux calls = %q, want show-environment, the agent-pane lookup, one capture-pane, and for a busy reading the published family and provider lookups", fe.calls)
 			}
 			if idle != tc.wantIdle {
 				t.Errorf("idle = %t, want %t", idle, tc.wantIdle)

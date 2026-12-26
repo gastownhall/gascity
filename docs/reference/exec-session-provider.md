@@ -454,6 +454,18 @@ stays awake, and every wait for its idle boundary runs to its timeout:
 interrupting it (`interrupt_now`) can restart the session, and stopping a turn
 reports an error.
 
+Unlike `GC_READY_PROMPT_PREFIX`, the `GC_PROVIDER_FAMILY` variable that a
+launcher may publish to a local tmux session is not read from the box. It
+tells local tmux sessions which CLI's pane handling to use, `claude` or
+`codex`, when the launcher chooses the CLI at start: the launcher runs
+`tmux set-environment GC_PROVIDER_FAMILY <family>` at every start, before it
+execs the CLI, and leaves the variable unset for any other CLI. Only a
+launcher that chooses the CLI at start should set it. A value in a provider's
+config `env` is applied when the agent starts, and it is gone after gc
+relaunches the agent in the same tmux session: that relaunch clears the
+variable, and only the launcher publishes it again. gc does not copy its own
+`GC_PROVIDER_FAMILY` into an agent session.
+
 A script written before `idle-boundary` existed, which declares only the
 first three, gets `timed_only` until it adds `idle-boundary`: its interactive
 sessions stop sleeping, and gc stops waiting for its idle boundary. A
