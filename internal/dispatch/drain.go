@@ -1821,6 +1821,9 @@ func drainItemRuntimeVars(recipe *formula.Recipe, vars map[string]string) map[st
 	return graphv2.EffectiveRecipeRuntimeVars(recipe, vars)
 }
 
+// closeFailedDrainItemRoots settles the item roots under itemRootKey before
+// the row adopts one: failed roots are closed and chains a killed client left
+// mid-instantiation are resumed or retired (see molecule.RecoverKeyedRoots).
 func closeFailedDrainItemRoots(store beads.GraphStore, controlID, itemRootKey string) error {
 	// store may hold a graph or a v1 work molecule: a relabel until the T7 Molecule intent (typed-store T5a).
 	storeMolecule := beads.GraphMolecule(store)
@@ -1828,17 +1831,8 @@ func closeFailedDrainItemRoots(store beads.GraphStore, controlID, itemRootKey st
 	if store == (beads.GraphStore{}) || itemRootKey == "" {
 		return nil
 	}
-	matches, err := sourceworkflow.KeyedRoots(storeMolecule, beadmeta.ItemRootKeyMetadataKey, itemRootKey, beads.WithBothTiers)
-	if err != nil {
-		return fmt.Errorf("%s: looking up failed drain item roots for key %s: %w", controlID, itemRootKey, err)
-	}
-	for _, root := range matches {
-		if root.Status == "closed" || root.Metadata[beadmeta.MoleculeFailedMetadataKey] != "true" {
-			continue
-		}
-		if _, err := sourceworkflow.CloseWorkflowSubtree(storeMolecule, root.ID); err != nil {
-			return fmt.Errorf("%s: closing failed drain item root %s: %w", controlID, root.ID, err)
-		}
+	if err := molecule.RecoverKeyedRoots(storeMolecule, beadmeta.ItemRootKeyMetadataKey, itemRootKey, beads.WithBothTiers); err != nil {
+		return fmt.Errorf("%s: %w", controlID, err)
 	}
 	return nil
 }

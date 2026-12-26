@@ -14,6 +14,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/molecule"
 	beadslib "github.com/steveyegge/beads"
 )
 
@@ -117,6 +118,9 @@ func TestClassifyControllerErrorTiers(t *testing.T) {
 		{name: "boundary marker", err: markTransientControllerBoundaryError(errors.New("attach fence lost")), want: TierAvailability},
 		{name: "cas retries exhausted", err: &beads.CASRetriesExhaustedError{ID: "x", Key: "k", Attempts: 4}, want: TierAvailability},
 		{name: "conditional writes unsupported", err: fmt.Errorf("wrapped: %w", beads.ErrConditionalWriteUnsupported), want: TierAvailability},
+		// A drain item mint that lost its root's instantiation fence to a
+		// recovery pass in another process re-enters like any lost CAS.
+		{name: "instantiation fence lost to another processor", err: fmt.Errorf("gc-1: instantiating drain item formula %q: %w", "item", molecule.ErrInstantiationRetired), want: TierAvailability},
 		{name: "dolt invalid connection timeout", err: errors.New("failed to check for dependency cycle: invalid connection: i/o timeout"), want: TierAvailability},
 		{name: "mysql lock timeout", err: errors.New("Error 1205 (HY000): lock wait timeout exceeded; try restarting transaction"), want: TierAvailability},
 		{name: "mysql deadlock", err: errors.New("Error 1213 (40001): Deadlock found when trying to get lock; try restarting transaction"), want: TierAvailability},

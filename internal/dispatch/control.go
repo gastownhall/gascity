@@ -771,6 +771,13 @@ func ClassifyControllerError(err error) ControllerErrorTier {
 	if beads.IsCASRetriesExhausted(err) || beads.IsConditionalWriteUnsupported(err) {
 		return TierAvailability
 	}
+	// A mint that lost its root's instantiation fence to a recovery pass in
+	// another process is the same contention one level up: nothing it made
+	// was activated, and the next pass adopts or mints the chain the same-key
+	// lookup selects.
+	if errors.Is(err, molecule.ErrInstantiationRetired) {
+		return TierAvailability
+	}
 	msg := strings.ToLower(err.Error())
 	if isTransientWorkQueryFailure(msg) {
 		return TierAvailability

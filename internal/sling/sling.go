@@ -1709,20 +1709,11 @@ func closeFailedGraphV2Roots(store beads.GraphStore, recipe *formula.Recipe) err
 	return closeFailedGraphV2RootsByKey(beads.GraphMolecule(store), key)
 }
 
+// closeFailedGraphV2RootsByKey settles the roots under a formulas v2 root key
+// before the same-key lookup: failed roots are closed and chains a killed
+// client left mid-instantiation are retired (see molecule.RecoverKeyedRoots).
 func closeFailedGraphV2RootsByKey(store beads.MoleculeTarget, key string) error {
-	matches, err := sourceworkflow.KeyedRoots(store, beadmeta.Graphv2RootKeyMetadataKey, key, beads.WithBothTiers)
-	if err != nil {
-		return fmt.Errorf("looking up failed formulas v2 roots for key %s: %w", key, err)
-	}
-	for _, root := range matches {
-		if root.Status == "closed" || root.Metadata[beadmeta.MoleculeFailedMetadataKey] != "true" {
-			continue
-		}
-		if _, err := sourceworkflow.CloseWorkflowSubtree(store, root.ID); err != nil {
-			return fmt.Errorf("closing failed formulas v2 root %s: %w", root.ID, err)
-		}
-	}
-	return nil
+	return molecule.RecoverKeyedRoots(store, beadmeta.Graphv2RootKeyMetadataKey, key, beads.WithBothTiers)
 }
 
 func stampGraphV2RootMetadata(recipe *formula.Recipe, formulaName string, vars map[string]string, scopeKind, scopeRef string) {
@@ -1772,6 +1763,13 @@ func existingGraphV2Root(store beads.GraphStore, recipe *formula.Recipe) (*molec
 	}
 	if len(matches) > 1 {
 		return nil, fmt.Errorf("formulas v2 root key %s has multiple live roots: %s, %s", key, matches[0].ID, matches[1].ID)
+	}
+	unfinished, err := molecule.FindUnfinishedInstantiation(beads.GraphMolecule(store), matches[0])
+	if err != nil {
+		return nil, fmt.Errorf("checking formulas v2 root %s under key %s for an unfinished instantiation: %w", matches[0].ID, key, err)
+	}
+	if unfinished != nil {
+		return nil, fmt.Errorf("formulas v2 root %s under key %s has an unfinished instantiation (root fenced: %t, fenced beads: %s)", matches[0].ID, key, unfinished.RootFenced, strings.Join(unfinished.FencedBeadIDs, ", "))
 	}
 	return &molecule.Result{
 		RootID:        matches[0].ID,
