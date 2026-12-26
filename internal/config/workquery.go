@@ -745,10 +745,23 @@ func standardAssignedInProgressWorkQueryScriptDeferringGraphAnchor(topo QueryTop
 // fails the query, as the one-row read did.
 func assignedInProgressTierCommand(shellVar string, topo QueryTopology) string {
 	if topo.FederatedReady {
-		return assignedInProgressRead(shellVar, topo, excludeLabelArgs(beadmeta.DispatchHoldLabels)+" --until-unblocked", inProgressCandidatesLimit) +
+		return assignedInProgressRead(shellVar, topo, excludeLabelArgs(beadmeta.DispatchHoldLabels)+" --until-unblocked", inProgressCandidatesLimit, false) +
 			servableInProgressRowsScript(1)
 	}
-	return assignedInProgressRead(shellVar, topo, "", 1)
+	command := assignedInProgressRead(shellVar, topo, "", 1, false)
+	if topo.includeEphemeralReady() {
+		// The plain read keeps its priority: it returns the session's first
+		// ordinary in_progress row exactly as stock does. The inclusive one-row read
+		// runs only when the plain read returns no row, which is the no-history step
+		// that plain `bd list` cannot see. Reading inclusively first would let an
+		// owned ephemeral row that sorts ahead of a durable step, and that the serve
+		// gate rejects as blocked or held, hide the durable step the plain read
+		// would have returned.
+		command += `if [ -z "$r" ] || [ "$r" = "[]" ]; then ` +
+			assignedInProgressRead(shellVar, topo, "", 1, true) +
+			`fi; `
+	}
+	return command
 }
 
 // assignedInProgressCandidatesTierCommand is the bounded second read used only
@@ -757,8 +770,11 @@ func assignedInProgressTierCommand(shellVar string, topo QueryTopology) string {
 // root from hiding another in-progress step owned by the same session. The
 // federated form keeps only the window's servable rows, so the first non-anchor
 // row serveOrdinaryInProgressCandidateScript picks is one the gate can serve.
+// The single-store read of a bd-1.0.5 city includes ephemeral rows when the
+// installed bd supports it. It runs only behind an anchor, preserving the read
+// assignedInProgressTierCommand serves first.
 func assignedInProgressCandidatesTierCommand(shellVar string, topo QueryTopology) string {
-	command := assignedInProgressRead(shellVar, topo, "", inProgressCandidatesLimit)
+	command := assignedInProgressRead(shellVar, topo, "", inProgressCandidatesLimit, true)
 	if topo.FederatedReady {
 		command += servableInProgressRowsScript(0)
 	}
@@ -814,15 +830,27 @@ func servableInProgressRowsScript(limit int) string {
 // filter on its answer cannot do: a claimed mail wisp has no blocker and sorts
 // ahead of a newer claim, so the cut would end the answer at the mail and the
 // claim behind it would never be read (#5815).
-func assignedInProgressRead(shellVar string, topo QueryTopology, args string, limit int) string {
+//
+// A single-store bd-1.0.5 read includes no-history rows only when the installed
+// bd list advertises the narrow flag. Older binaries keep their plain read;
+// neither path changes configured infrastructure exclusions or hides read errors.
+func assignedInProgressRead(shellVar string, topo QueryTopology, args string, limit int, includeEphemeral bool) string {
 	reader := bdListInProgressCommand
 	if topo.FederatedReady {
 		reader = gcReadyCommand + ` --status in_progress`
 		args = ` --exclude-type=` + mailMessageBeadType + args
 	}
-	return `r=$(` + reader + ` --assignee="$` + shellVar + `"` + args + ` --json --limit=` + strconv.Itoa(limit) + `)` +
-		workQueryReadFailure(reader) + `; ` +
-		excludeClaimantsFilterScript("r")
+	read := func(readerArgs string) string {
+		return `r=$(` + reader + readerArgs + ` --assignee="$` + shellVar + `"` + args + ` --json --limit=` + strconv.Itoa(limit) + `)` +
+			workQueryReadFailure(reader) + `; ` +
+			excludeClaimantsFilterScript("r")
+	}
+	if includeEphemeral && topo.includeEphemeralReady() && !topo.FederatedReady {
+		return `gc_list_help=$(bd list --help)` + workQueryReadFailure("bd list --help") + `; ` +
+			`case "$gc_list_help" in *--include-ephemeral*) ` + read(bdReadyIncludeEphemeralArg(true)) +
+			`;; *) ` + read("") + `;; esac; `
+	}
+	return read("")
 }
 
 // standardAssignedInProgressWorkQueryScript is the crash-recovery tier.
