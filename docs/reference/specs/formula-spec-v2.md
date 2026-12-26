@@ -584,23 +584,19 @@ compile-time routing intent: at dispatch the router resolves it into
 default for that step. Per-dispatch provider options ride `opt_<key>` step
 metadata, where `<key>` is any key of the provider's options schema (for
 example `opt_model`, `opt_effort`). They are validated against that schema,
-and invalid values are skipped per key. They apply when a session is
-launched, from the first of these cases that holds:
+and invalid values are skipped per key, except in a permission option (see
+below). They apply when a session is launched, from the first of these cases
+that holds:
 
-1. The session holds a claimed (in-progress) bead in the store its session
-   bead lives in. A claimed bead with `opt_*` metadata supplies the options;
-   if none has any, the launch keeps its default options and the trigger
-   bead is not consulted.
-2. The session's trigger bead (the bead it was spawned for — the routed
-   demand a pool slot starts on) is not claimed yet, and the session holds a
-   claimed bead in any store it can claim from, other than a suspended rig's
-   store, which is not read. The trigger is ignored and the launch keeps its
-   default options.
-3. Otherwise the trigger bead supplies the options while it is still the
-   session's step (not closed, and unassigned or assigned to the session),
-   including when the session has already claimed it. A trigger the session
-   has claimed skips the check of other stores, so a session holding several
-   claims launches with the options of one claimed bead.
+1. The session holds claimed (in-progress) beads in the stores it can claim
+   from. A suspended rig's store is not one of them and is not read. A claimed
+   bead with `opt_*` metadata supplies the options (one of them, when several
+   have some); if none has any, the launch keeps its default options. The
+   trigger bead is not consulted.
+2. Otherwise the session's trigger bead (the bead it was spawned for — the
+   routed demand a pool slot starts on) supplies the options while it is still
+   the session's step (not closed, and assigned to the session or, while
+   unassigned, not held back from dispatch by a label).
 
 An explicit session `template_overrides` value wins per key. Options are
 launch flags: a warm session reused for a later step keeps the flags it
@@ -608,6 +604,30 @@ launched with, and a pool slot keeps the options it launched with even if it
 later claims a different ready bead. `gc.model` is a deprecated spelling that
 the `gc doctor` check `work-option-metadata-migration` migrates to
 `opt_model`.
+
+A permission option (`opt_permission_mode`, `opt_sandbox`) counts from every
+bead the session has claimed, and a launch that cannot honor one is refused
+instead of starting without it: when the option does not take the value, when
+the provider has no such option, when the value differs from what the city's
+configuration writes (a bead may set a permission only where the configuration
+leaves it open), and when two claimed beads name different values for it. A bead
+that is refused on its own is labeled `human`, with the reason in its
+`gc.launch_refused` metadata, and gets no session until somebody corrects the
+option and removes the label. Between two beads that disagree none is labeled.
+
+Nobody knows what a bead asks for that cannot be read. A session is not started
+while its trigger bead, the city's store, a relocated class store or the store of
+its own rig cannot be read; such a start is tried again at the pace of failed
+starts. The store of any other rig holds nothing back. While it cannot be read,
+the controller logs that a claim the session may hold there was not checked, and
+the permission options the session's last launch took from its beads count as if
+one more claimed bead named them.
+
+This checks a launch; it does not contain a step. A session that already runs
+keeps the flags it was launched with, whichever bead it claims next and whatever
+permission that bead asks for. The controller alone reads beads for a launch. A
+session that is started again in another way (`gc session attach`, a message, the
+API) gets the permission options its last launch took from its beads.
 
 **Role target aliases.** In the *value* of `gc.run_target`, `gc.<role>` is a
 semantic role alias used by imported role packs. The resolver first treats the

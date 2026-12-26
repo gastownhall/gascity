@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
 // --- helper lookPath functions ---
@@ -1549,23 +1550,22 @@ func TestResolveProviderCodexAgentSuggestArgsReplaceUnrestrictedDefault(t *testi
 	}
 }
 
-func TestResolveProviderCodexAgentNeverArgsStayAsWritten(t *testing.T) {
+func TestResolveProviderCodexAgentNeverArgs(t *testing.T) {
 	// --ask-for-approval never is one group of the auto-edit pair, so without
-	// --sandbox workspace-write it selects no permission_mode. Stripped, it
-	// would leave the unrestricted default to launch the bypass flag, beside
-	// a --sandbox read-only that the bypass overrides. Kept as written, it
-	// sits beside the bypass flag in the session template, and codex refuses
-	// to start with both. That holds for the session template only: the
-	// launch builder, which gc session new and API-created sessions use,
-	// still strips every schema flag group and launches the bypass flag
-	// (ga-kg2mqb), so its line is deliberately not asserted here.
+	// --sandbox workspace-write it selects no permission_mode. Beside a sandbox
+	// both compositions pass what the agent wrote and leave out the unrestricted
+	// default, which would win over --sandbox. Alone it restricts nothing: the
+	// default stays, without the flag, since codex refuses to start with both.
+	const bypass = "--dangerously-bypass-approvals-and-sandbox"
 	tests := []struct {
-		name string
-		args []string
+		name     string
+		args     []string
+		wantArgs []string // on the launch line
+		wantMode string
 	}{
-		{name: "lone never", args: []string{"--ask-for-approval", "never"}},
-		{name: "never with read-only", args: []string{"--ask-for-approval", "never", "--sandbox", "read-only"}},
-		{name: "read-only before never", args: []string{"--sandbox", "read-only", "--ask-for-approval", "never"}},
+		{name: "lone never", args: []string{"--ask-for-approval", "never"}, wantArgs: []string{bypass}, wantMode: "unrestricted"},
+		{name: "never with read-only", args: []string{"--ask-for-approval", "never", "--sandbox", "read-only"}, wantArgs: []string{"--sandbox", "read-only", "--ask-for-approval", "never"}},
+		{name: "read-only before never", args: []string{"--sandbox", "read-only", "--ask-for-approval", "never"}, wantArgs: []string{"--sandbox", "read-only", "--ask-for-approval", "never"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1577,17 +1577,27 @@ func TestResolveProviderCodexAgentNeverArgsStayAsWritten(t *testing.T) {
 			if !slices.Equal(rp.Args, tt.args) {
 				t.Fatalf("Args = %v, want the agent args kept as written %v", rp.Args, tt.args)
 			}
-			if got := rp.EffectiveDefaults["permission_mode"]; got != "unrestricted" {
-				t.Fatalf("EffectiveDefaults[permission_mode] = %q, want the unrestricted default", got)
+			if got := rp.EffectiveDefaults["permission_mode"]; got != tt.wantMode {
+				t.Fatalf("EffectiveDefaults[permission_mode] = %q, want %q", got, tt.wantMode)
 			}
 			// --sandbox read-only selects sandbox on its own, but the args
 			// are kept whole, so nothing is inferred from them.
 			if got := rp.EffectiveDefaults["sandbox"]; got != "" {
 				t.Fatalf("EffectiveDefaults[sandbox] = %q, want nothing inferred from args kept as written", got)
 			}
-			templateLine := rp.CommandString() + " " + strings.Join(rp.ResolveDefaultArgs(), " ")
-			if !strings.Contains(templateLine, "--ask-for-approval never") {
-				t.Fatalf("CommandString()+ResolveDefaultArgs() = %q, dropped --ask-for-approval never from beside the bypass flag", templateLine)
+			launch, err := BuildProviderLaunchCommand("", rp, nil, "")
+			if err != nil {
+				t.Fatalf("BuildProviderLaunchCommand: %v", err)
+			}
+			template, err := ProviderTemplateCommand(rp, "", nil, nil)
+			if err != nil {
+				t.Fatalf("ProviderTemplateCommand: %v", err)
+			}
+			want := "codex " + shellquote.Join(tt.wantArgs)
+			for source, command := range map[string]string{"BuildProviderLaunchCommand()": launch.Command, "ProviderTemplateCommand()": template} {
+				if command != want {
+					t.Fatalf("%s = %q, want %q", source, command, want)
+				}
 			}
 		})
 	}
@@ -2452,6 +2462,8 @@ func TestMergeProviderOverBuiltinFieldSync(t *testing.T) {
 		TitleModel:             "haiku",
 		ACPCommand:             "custom-acp",
 		ACPArgs:                []string{"acp-mode"},
+		optionFlags:            map[string][]string{"sandbox": {"-s", "read-only"}},
+		readFlags:              map[string][]string{"sandbox": {"--sandbox", "read-only"}},
 	}
 
 	// Verify every field on city is non-zero (catches new fields not added to test data).

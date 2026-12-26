@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/fsys"
 )
 
@@ -6592,6 +6591,7 @@ func TestEffectiveOnDeathDefault(t *testing.T) {
 		Name:              "dog",
 		Dir:               "myrig",
 		MinActiveSessions: ptrInt(0), MaxActiveSessions: ptrInt(5),
+		PoolName: "myrig/dog",
 	}
 	got := a.EffectiveOnDeath()
 	for _, want := range []string{"bd list --assignee=myrig/dog", "--status=in_progress", `--assignee "" --status open`, "--set-metadata 'gc.run_target=myrig/dog'"} {
@@ -6613,12 +6613,15 @@ func TestEffectiveOnDeathCustom(t *testing.T) {
 }
 
 func TestEffectiveOnDeathFixedAgent(t *testing.T) {
-	a := Agent{Name: "mayor"}
+	a := Agent{Name: "worker"}
 	got := a.EffectiveOnDeath()
-	for _, want := range []string{"bd list --assignee=mayor", "--status=in_progress", `--assignee "" --status open`, "--set-metadata 'gc.run_target=mayor'"} {
+	for _, want := range []string{"bd list --assignee=worker", "--status=in_progress", `bd update "$id" --status open`} {
 		if !strings.Contains(got, want) {
 			t.Errorf("EffectiveOnDeath() = %q, want %q", got, want)
 		}
+	}
+	if strings.Contains(got, "--set-metadata") {
+		t.Errorf("EffectiveOnDeath() = %q, want singleton recovery without route backfill", got)
 	}
 }
 
@@ -6653,6 +6656,39 @@ esac
 	}
 	if !strings.Contains(log, "--set-metadata gc.run_target=hello-world/dog") {
 		t.Fatalf("hook log = %q, want fallback route for ownerless reopened work", log)
+	}
+}
+
+func TestEffectiveOnDeathSingletonRetainsUnroutedWork(t *testing.T) {
+	a := Agent{Name: "worker", Dir: "hello-world"}
+
+	log := runLifecycleHookCommand(t, a.EffectiveOnDeath(), `#!/bin/sh
+set -eu
+case "$1" in
+  list)
+    printf '[{"id":"test-durable","assignee":"hello-world/worker","status":"in_progress","metadata":{}}]'
+    ;;
+  query)
+    printf '[{"id":"test-ephemeral","assignee":"hello-world/worker","status":"in_progress","ephemeral":true,"metadata":{}}]'
+    ;;
+  update)
+    printf '%s\n' "$*" >> "$BD_LOG"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`)
+	for _, id := range []string{"test-durable", "test-ephemeral"} {
+		if !strings.Contains(log, "update "+id+" --status open\n") {
+			t.Errorf("hook log = %q, want %s reopened with its singleton assignee retained", log, id)
+		}
+	}
+	if strings.Contains(log, "--set-metadata") {
+		t.Errorf("hook log = %q, want no pool route invented for singleton work", log)
+	}
+	if strings.Contains(log, "--assignee") {
+		t.Errorf("hook log = %q, want directly assigned singleton work to remain assigned", log)
 	}
 }
 
@@ -8231,183 +8267,20 @@ schedule = "0 3 * * *"
 	}
 }
 
-// TestControlDispatcherStartCommandTracesUnderGCRuntime pins the trace-log
-// default location for the built-in control-dispatcher worker.
-//
-// The control-dispatcher writes to ${GC_WORKFLOW_TRACE} every few seconds
-// while serving workflow control beads. The default path must live under
-// .gc/runtime/ so that the controller's recursive fsnotify watcher
-// (cmd/gc/controller.go shouldIgnoreConfigWatchEvent) ignores writes to it
-// — that function excludes the .gc and .beads path segments. Placing the
-// default at city root caused every append to fire markDirty() through the
-// 200ms debouncer, keeping patrol cycles in continuous reconciliation and
-// driving cycle duration well past the configured patrol_interval.
-//
-// Regression guard: do not move the trace default out of .gc/runtime/
-// without a paired update to the controller's watcher exclusion list.
-func TestControlDispatcherStartCommandTracesUnderGCRuntime(t *testing.T) {
-	const (
-		wantTraceExport    = `export GC_WORKFLOW_TRACE="${GC_WORKFLOW_TRACE:-${GC_CONTROL_DISPATCHER_TRACE_DEFAULT:-${GC_CITY}/` + citylayout.RuntimeDataRoot + `/control-dispatcher-trace.log}}"`
-		wantTraceDirExpr   = `trace_dir="${GC_WORKFLOW_TRACE%/*}"`
-		wantRootTraceGuard = `elif [ -z "$trace_dir" ]; then trace_dir="/"; fi`
-		wantMkdirSnip      = `mkdir -p "$trace_dir"`
-		oldTracePath       = "${GC_CITY}/control-dispatcher-trace.log"
-		qualifiedName      = "qcore/control-dispatcher"
-	)
-
-	t.Run("city-level constant", func(t *testing.T) {
-		got := ControlDispatcherStartCommand
-		if !strings.Contains(got, "GC_CONTROL_DISPATCHER_TRACE_DEFAULT") {
-			t.Errorf("ControlDispatcherStartCommand must route through GC_CONTROL_DISPATCHER_TRACE_DEFAULT so runtime-root trust decisions happen in Go\n got: %s", got)
-		}
-		if !strings.Contains(got, wantTraceExport) {
-			t.Errorf("ControlDispatcherStartCommand missing %q\n got: %s", wantTraceExport, got)
-		}
-		if !strings.Contains(got, wantTraceDirExpr) {
-			t.Errorf("ControlDispatcherStartCommand missing %q so explicit GC_WORKFLOW_TRACE overrides create their own parent dir\n got: %s", wantTraceDirExpr, got)
-		}
-		if !strings.Contains(got, wantRootTraceGuard) {
-			t.Errorf("ControlDispatcherStartCommand missing %q so absolute root trace overrides normalize to /\n got: %s", wantRootTraceGuard, got)
-		}
-		if !strings.Contains(got, wantMkdirSnip) {
-			t.Errorf("ControlDispatcherStartCommand missing %q (needed so the resolved trace parent exists on first start)\n got: %s", wantMkdirSnip, got)
-		}
-		if strings.Contains(got, oldTracePath) {
-			t.Errorf("ControlDispatcherStartCommand still references the old city-root trace path %q\n got: %s", oldTracePath, got)
-		}
-	})
-
-	t.Run("qualified-name builder", func(t *testing.T) {
-		got := ControlDispatcherStartCommandFor(qualifiedName)
-		if !strings.Contains(got, "GC_CONTROL_DISPATCHER_TRACE_DEFAULT") {
-			t.Errorf("ControlDispatcherStartCommandFor must route through GC_CONTROL_DISPATCHER_TRACE_DEFAULT so runtime-root trust decisions happen in Go\n got: %s", got)
-		}
-		if !strings.Contains(got, wantTraceExport) {
-			t.Errorf("ControlDispatcherStartCommandFor missing %q\n got: %s", wantTraceExport, got)
-		}
-		if !strings.Contains(got, wantTraceDirExpr) {
-			t.Errorf("ControlDispatcherStartCommandFor missing %q so explicit GC_WORKFLOW_TRACE overrides create their own parent dir\n got: %s", wantTraceDirExpr, got)
-		}
-		if !strings.Contains(got, wantRootTraceGuard) {
-			t.Errorf("ControlDispatcherStartCommandFor missing %q so absolute root trace overrides normalize to /\n got: %s", wantRootTraceGuard, got)
-		}
-		if !strings.Contains(got, wantMkdirSnip) {
-			t.Errorf("ControlDispatcherStartCommandFor missing %q\n got: %s", wantMkdirSnip, got)
-		}
-		if !strings.Contains(got, "--follow "+qualifiedName) {
-			t.Errorf("ControlDispatcherStartCommandFor must --follow the qualified name %q\n got: %s", qualifiedName, got)
-		}
-	})
-}
-
-func TestControlDispatcherStartCommandExecResolvesRuntimeTracePath(t *testing.T) {
-	t.Run("default runtime root", func(t *testing.T) {
-		cityDir := t.TempDir()
-		tracePath, args := runControlDispatcherStartCommand(t, ControlDispatcherStartCommand, cityDir, nil)
-		wantTracePath := filepath.Join(cityDir, citylayout.RuntimeDataRoot, "control-dispatcher-trace.log")
-		if tracePath != wantTracePath {
-			t.Fatalf("trace path = %q, want %q", tracePath, wantTracePath)
-		}
-		if args != "convoy control --serve --follow "+ControlDispatcherAgentName {
-			t.Fatalf("args = %q, want follow command for %q", args, ControlDispatcherAgentName)
-		}
-		if _, err := os.Stat(wantTracePath); err != nil {
-			t.Fatalf("trace file %q not created: %v", wantTracePath, err)
-		}
-	})
-
-	t.Run("injected trusted default override", func(t *testing.T) {
-		cityDir := t.TempDir()
-		runtimeDir := filepath.Join(t.TempDir(), "runtime-root")
-		tracePath, args := runControlDispatcherStartCommand(t, ControlDispatcherStartCommandFor("qcore/control-dispatcher"), cityDir, map[string]string{
-			"GC_CONTROL_DISPATCHER_TRACE_DEFAULT": filepath.Join(runtimeDir, "control-dispatcher-trace.log"),
-		})
-		wantTracePath := filepath.Join(runtimeDir, "control-dispatcher-trace.log")
-		if tracePath != wantTracePath {
-			t.Fatalf("trace path = %q, want %q", tracePath, wantTracePath)
-		}
-		if args != "convoy control --serve --follow qcore/control-dispatcher" {
-			t.Fatalf("args = %q, want qualified follow command", args)
-		}
-		if _, err := os.Stat(wantTracePath); err != nil {
-			t.Fatalf("trace file %q not created: %v", wantTracePath, err)
-		}
-	})
-
-	t.Run("explicit trace override ignores injected default", func(t *testing.T) {
-		cityDir := t.TempDir()
-		injectedDefault := filepath.Join(t.TempDir(), "runtime-root", "control-dispatcher-trace.log")
-		overrideTrace := filepath.Join(t.TempDir(), "override-runtime", "dispatcher.log")
-		tracePath, args := runControlDispatcherStartCommand(t, ControlDispatcherStartCommand, cityDir, map[string]string{
-			"GC_CONTROL_DISPATCHER_TRACE_DEFAULT": injectedDefault,
-			"GC_WORKFLOW_TRACE":                   overrideTrace,
-		})
-		if tracePath != overrideTrace {
-			t.Fatalf("trace path = %q, want explicit override %q", tracePath, overrideTrace)
-		}
-		if args != "convoy control --serve --follow "+ControlDispatcherAgentName {
-			t.Fatalf("args = %q, want follow command for %q", args, ControlDispatcherAgentName)
-		}
-		if _, err := os.Stat(overrideTrace); err != nil {
-			t.Fatalf("override trace file %q not created: %v", overrideTrace, err)
-		}
-	})
-}
-
-func runControlDispatcherStartCommand(t *testing.T, command, cityDir string, extraEnv map[string]string) (tracePath, args string) {
-	t.Helper()
-
-	tmp := t.TempDir()
-	resultPath := filepath.Join(tmp, "gc-result")
-	gcPath := filepath.Join(tmp, "gc")
-	gcScript := fmt.Sprintf(`#!/bin/sh
-set -eu
-trace_parent=${GC_WORKFLOW_TRACE%%/*}
-if [ "$trace_parent" = "$GC_WORKFLOW_TRACE" ]; then
-  trace_parent=.
-elif [ -z "$trace_parent" ]; then
-  trace_parent=/
-fi
-[ -d "$trace_parent" ]
-: > "$GC_WORKFLOW_TRACE"
-printf 'TRACE=%%s\nARGS=%%s\n' "$GC_WORKFLOW_TRACE" "$*" > %q
-`, resultPath)
-	if err := os.WriteFile(gcPath, []byte(gcScript), 0o755); err != nil {
-		t.Fatalf("write fake gc: %v", err)
+// TestControlDispatcherStartCommandIsShellNeutral pins the built-in
+// control-dispatcher command: {{.GCBin}} runs the session's GC_BIN in the
+// platform's shell, and the rest is words sh and PowerShell read alike. The
+// trace default is applied in Go by gc convoy control --serve --follow.
+func TestControlDispatcherStartCommandIsShellNeutral(t *testing.T) {
+	if got, want := ControlDispatcherStartCommand, `{{.GCBin}} convoy control --serve --follow 'control-dispatcher'`; got != want {
+		t.Errorf("ControlDispatcherStartCommand = %q, want %q", got, want)
 	}
-
-	cmd := exec.Command("sh", "-c", command)
-	cmd.Env = []string{
-		"PATH=" + tmp + ":" + os.Getenv("PATH"),
-		"GC_BIN=" + gcPath,
-		"GC_CITY=" + cityDir,
+	if got, want := ControlDispatcherStartCommandFor("qcore/control-dispatcher"), `{{.GCBin}} convoy control --serve --follow 'qcore/control-dispatcher'`; got != want {
+		t.Errorf("ControlDispatcherStartCommandFor = %q, want %q", got, want)
 	}
-	for key, value := range extraEnv {
-		cmd.Env = append(cmd.Env, key+"="+value)
+	if !IsDeterministicControlDispatcher(&Agent{Name: ControlDispatcherAgentName, StartCommand: ControlDispatcherStartCommandFor("{{.Agent}}")}) {
+		t.Error("IsDeterministicControlDispatcher does not recognize ControlDispatcherStartCommandFor")
 	}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("run control-dispatcher start command: %v\n%s", err, out)
-	}
-
-	data, err := os.ReadFile(resultPath)
-	if err != nil {
-		t.Fatalf("read fake gc result: %v", err)
-	}
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		switch {
-		case strings.HasPrefix(line, "TRACE="):
-			tracePath = strings.TrimPrefix(line, "TRACE=")
-		case strings.HasPrefix(line, "ARGS="):
-			args = strings.TrimPrefix(line, "ARGS=")
-		}
-	}
-	if tracePath == "" {
-		t.Fatalf("fake gc result missing trace path:\n%s", data)
-	}
-	if args == "" {
-		t.Fatalf("fake gc result missing args:\n%s", data)
-	}
-	return tracePath, args
 }
 
 // TestPreferredDeterministicControlDispatcher locks the scope-local selection

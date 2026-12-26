@@ -26,6 +26,8 @@ type goTestShardFixture struct {
 	probeFile       string
 	// listFile, when written, replaces the fake `go test -list` output.
 	listFile string
+	// eventsFile, when written, replaces the fake `go test -json` events.
+	eventsFile string
 }
 
 func newGoTestShardFixture(t *testing.T) goTestShardFixture {
@@ -47,6 +49,7 @@ func newGoTestShardFixtureWithExit(t *testing.T, productExit int) goTestShardFix
 	allTestArgsFile := filepath.Join(tmpDir, "all-test-args")
 	probeFile := filepath.Join(tmpDir, "metadata-probes")
 	listFile := filepath.Join(tmpDir, "test-list")
+	eventsFile := filepath.Join(tmpDir, "test-events")
 	fakeGo := fmt.Sprintf(`#!/bin/sh
 set -eu
 case "${1:-}" in
@@ -89,7 +92,9 @@ case "${1:-}" in
     fi
     printf '%%s\n' "$@" >> %q
     env | LC_ALL=C sort >> %q
-    if [ "$is_json" = 1 ]; then
+    if [ "$is_json" = 1 ] && [ -f %q ]; then
+      cat %q
+    elif [ "$is_json" = 1 ]; then
       case "$run_regex" in
         *TestNoEvents*) ;;
         *)
@@ -123,7 +128,7 @@ case "${1:-}" in
     ;;
   *) exit 99 ;;
 esac
-`, filepath.Join(tmpDir, "gopath"), filepath.Join(tmpDir, "gocache"), filepath.Join(tmpDir, "gomodcache"), filepath.Join(tmpDir, "gotmp"), filepath.Join(tmpDir, "goroot"), probeFile, allTestArgsFile, listFile, listFile, productArgsFile, productEnvFile, productExit)
+`, filepath.Join(tmpDir, "gopath"), filepath.Join(tmpDir, "gocache"), filepath.Join(tmpDir, "gomodcache"), filepath.Join(tmpDir, "gotmp"), filepath.Join(tmpDir, "goroot"), probeFile, allTestArgsFile, listFile, listFile, productArgsFile, productEnvFile, eventsFile, eventsFile, productExit)
 	if err := os.WriteFile(filepath.Join(binDir, "go"), []byte(fakeGo), 0o755); err != nil {
 		t.Fatalf("write fake go: %v", err)
 	}
@@ -145,6 +150,7 @@ esac
 		allTestArgsFile: allTestArgsFile,
 		probeFile:       probeFile,
 		listFile:        listFile,
+		eventsFile:      eventsFile,
 	}
 }
 
@@ -1113,4 +1119,150 @@ func TestGoTestShardChunkedTimingRemovesStaleArtifactWhenMergeFails(t *testing.T
 		t.Fatalf("an earlier run's timing artifact survived as this shard's: err=%v\n%s", err, data)
 	}
 	assertNoChunkArtifacts(t, timingFile)
+}
+
+// macCmdGCResultEvents is what a Mac cmd/gc run can report: a sub-second pass,
+// a skipped parent with a skipped subtest, and a failed test.
+var macCmdGCResultEvents = strings.Join([]string{
+	`{"Action":"run","Package":"example/cmd/gc","Test":"TestAlpha"}`,
+	`{"Action":"pass","Package":"example/cmd/gc","Test":"TestAlpha","Elapsed":0.01}`,
+	`{"Action":"skip","Package":"example/cmd/gc","Test":"TestRefusal/refused_scope","Elapsed":0}`,
+	`{"Action":"skip","Package":"example/cmd/gc","Test":"TestRefusal","Elapsed":0}`,
+	`{"Action":"fail","Package":"example/cmd/gc","Test":"TestGamma","Elapsed":0.02}`,
+	`{"Action":"fail","Package":"example/cmd/gc","Elapsed":0.3}`,
+}, "\n") + "\n"
+
+// TestMacCmdGCJobStepsRetainNamedResultsWithoutTiming runs each make recipe of
+// the Mac cmd/gc job with that step's own env from mac-regression.yml and, as
+// the job does, no timing file (ga-8g2huu6w). Every terminal result must reach
+// the job log by name under the run's identity, and the product exit must
+// survive.
+func TestMacCmdGCJobStepsRetainNamedResultsWithoutTiming(t *testing.T) {
+	t.Parallel()
+
+	job := readCriticalPathWorkflow(t, "mac-regression.yml").Jobs["mac-cmd-gc-process"]
+	for _, tc := range []struct {
+		step, shardID string
+		makeArgs      []string
+	}{
+		{
+			step:    "Run cmd/gc process shard",
+			shardID: "cmd/gc-shard-1-of-2",
+			makeArgs: []string{
+				"test-cmd-gc-process-shard", "CMD_GC_PROCESS_SHARD=1", "CMD_GC_PROCESS_TOTAL=2",
+				"CMD_GC_PROCESS_COUNT=1", "CMD_GC_PROCESS_TIMEOUT=20m",
+			},
+		},
+		{
+			step:     "Run product metrics testhook profile",
+			shardID:  "test-productmetrics-testhook",
+			makeArgs: []string{"test-productmetrics-testhook"},
+		},
+	} {
+		t.Run(tc.step, func(t *testing.T) {
+			t.Parallel()
+
+			index := slices.IndexFunc(job.Steps, func(s ciCriticalPathStep) bool { return s.Name == tc.step })
+			if index < 0 {
+				t.Fatalf("mac-cmd-gc-process has no step %q", tc.step)
+			}
+			step := job.Steps[index]
+			if !strings.Contains(step.Run, "make "+tc.makeArgs[0]) {
+				t.Fatalf("step %q no longer runs make %s:\n%s", tc.step, tc.makeArgs[0], step.Run)
+			}
+			fixture := newGoTestShardFixture(t)
+			if err := os.WriteFile(fixture.eventsFile, []byte(macCmdGCResultEvents), 0o644); err != nil {
+				t.Fatalf("write fake events: %v", err)
+			}
+			cmd := shardTestCommand("make", append([]string{"--no-print-directory", "--silent"}, tc.makeArgs...)...)
+			cmd.Dir = fixture.repoRoot
+			cmd.Env = []string{
+				"PATH=" + fixture.binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"HOME=" + fixture.homeDir,
+				"SHELL=/bin/sh",
+				"LANG=C.UTF-8",
+				"TMPDIR=" + fixture.tmpDir,
+				"GC_TEST_NO_SLICE=1",
+				"SYS_USR_CGO_FALLBACK=0",
+				"EXTRA_TEST_ENV=" + step.Env["EXTRA_TEST_ENV"],
+				"GITHUB_RUN_ID=42",
+				"GITHUB_RUN_ATTEMPT=3",
+				"GITHUB_JOB=mac-cmd-gc-process",
+			}
+
+			raw, err := cmd.CombinedOutput()
+			output := string(raw)
+			if err == nil || !strings.Contains(output, "Error 23") {
+				t.Fatalf("make %s did not preserve fake go exit 23: %v\n%s", tc.makeArgs[0], err, output)
+			}
+			identity := " run_id=42 run_attempt=3 job=mac-cmd-gc-process shard=" + tc.shardID + "\n"
+			if !strings.Contains(output, "observable go test: identity: checkout_sha=") || !strings.Contains(output, identity) {
+				t.Errorf("want an identity line ending %q:\n%s", identity, output)
+			}
+			for _, want := range []string{
+				"observable go test: result: PASS example/cmd/gc TestAlpha\n",
+				"observable go test: result: SKIP example/cmd/gc TestRefusal/refused_scope\n",
+				"observable go test: result: SKIP example/cmd/gc TestRefusal\n",
+				"observable go test: result: FAIL example/cmd/gc TestGamma\n",
+				"observable go test: result: FAIL example/cmd/gc\n",
+			} {
+				if got := strings.Count(output, want); got != 1 {
+					t.Errorf("want exactly one %q, got %d:\n%s", want, got, output)
+				}
+			}
+			if strings.Contains(output, "result: PASS example/cmd/gc TestRefusal") {
+				t.Errorf("a skipped test was reported as PASS:\n%s", output)
+			}
+		})
+	}
+}
+
+// TestGoTestShardRetainedResultsKeepLogLinesShort runs a cmd/gc-sized -run
+// regex through the retained-results path. `gh run view --log` silently stops
+// at a line that long, so the echoed command must be cut while go test still
+// receives every selected name (ga-5x4klfre).
+func TestGoTestShardRetainedResultsKeepLogLinesShort(t *testing.T) {
+	t.Parallel()
+
+	const (
+		minRegexBytes = 64 * 1024
+		maxLineBytes  = 8192
+	)
+	var want []string
+	for i := range 1500 {
+		want = append(want, fmt.Sprintf("TestSyntheticCommandBehaviorWithADescriptiveName%05d", i))
+	}
+	fixture := newGoTestShardFixtureWithExit(t, 0)
+	manifest := writeGoTestManifest(t, fixture.tmpDir, want...)
+	status, raw := runShardCommand(t, fixture.commandForShard("1", "1",
+		"GO_TEST_MANIFEST="+manifest, "GO_TEST_RETAIN_RESULTS=1"))
+	output := string(raw)
+	if status != 0 {
+		t.Fatalf("shard exit = %d, want 0\n%.4000s", status, output)
+	}
+
+	regexes := productRunRegexes(t, readFixtureFile(t, fixture.productArgsFile))
+	if len(regexes) != 1 {
+		t.Fatalf("shard ran %d go test invocations, want 1", len(regexes))
+	}
+	if len(regexes[0]) <= minRegexBytes {
+		t.Fatalf("fixture regex is only %d bytes; it must exceed %d", len(regexes[0]), minRegexBytes)
+	}
+	if got := runRegexNames(t, regexes[0]); !slices.Equal(got, want) {
+		t.Fatalf("go test received %d names, want all %d in order", len(got), len(want))
+	}
+
+	for i, line := range strings.Split(output, "\n") {
+		if len(line) > maxLineBytes {
+			t.Errorf("output line %d is %d bytes, want at most %d: %.200s", i+1, len(line), maxLineBytes, line)
+		}
+	}
+	for _, text := range []string{
+		"[truncated, ",
+		"observable go test: result: PASS github.com/gastownhall/gascity/example TestGamma",
+	} {
+		if !strings.Contains(output, text) {
+			t.Errorf("output does not contain %q:\n%.4000s", text, output)
+		}
+	}
 }

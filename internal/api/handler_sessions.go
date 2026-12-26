@@ -230,21 +230,9 @@ func sessionResponseWithReason(info session.Info, pr session.PersistedResponse, 
 		if agentTemplateOK {
 			rp, _ := resolveProviderForSessionOptions(info, pr.Metadata, cfg)
 			if rp != nil {
-				merged := make(map[string]string, len(rp.EffectiveDefaults))
-				for k, v := range rp.EffectiveDefaults {
-					merged[k] = v
-				}
-				hasOverrides := false
-				if overrides, err := session.ParseTemplateOverrides(pr.Metadata); err == nil {
-					for k, v := range overrides {
-						if k != "initial_message" {
-							merged[k] = v
-							hasOverrides = true
-						}
-					}
-				}
-				if len(rp.EffectiveDefaults) > 0 || hasOverrides {
-					r.Options = merged
+				overrides, _ := session.ParseTemplateOverrides(pr.Metadata) // malformed ones do not apply
+				if options := rp.EffectiveOptions(overrides); len(options) > 0 {
+					r.Options = options
 				}
 			}
 		}

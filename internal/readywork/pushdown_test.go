@@ -19,8 +19,8 @@ import (
 // pushdown-capable store does: it honors ReadyQuery's advisory narrowing
 // predicates exactly, and it cuts a bounded read in order after its readiness
 // filter (beads.OrderedReadyReader), the way NativeDoltStore does. Its plain
-// Ready keeps MemStore's own Limit semantics (insertion order), which is exactly
-// the cut a bounded read must never be answered with.
+// Ready does not promise an ordered cut through beads.OrderedReadyReader, so a
+// bounded read must never be answered from it.
 type narrowingStore struct {
 	*beads.MemStore
 	mu      sync.Mutex

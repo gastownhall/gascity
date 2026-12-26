@@ -19,7 +19,7 @@ func writeFakeDoltForRecover(t *testing.T) string {
 	t.Helper()
 	binDir := t.TempDir()
 	body := "#!/bin/sh\nexit 0\n"
-	if err := os.WriteFile(filepath.Join(binDir, "dolt"), []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(binDir, "dolt"), []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake dolt: %v", err)
 	}
 	return binDir

@@ -37,6 +37,7 @@ go_library(
         "//internal/execenv",
         "//internal/fsys",
         "//internal/platform/filelock",
+        "//internal/platform/localsocket",
         "//internal/processgroup",
         "//internal/runtime",
         "//internal/runtime/proctable",
@@ -71,6 +72,7 @@ go_test(
         "protocol_test.go",
         "seams_test.go",
         "socket_probe_test.go",
+        "startup_reap_bound_test.go",
         "startup_test.go",
         "stop_grace_helpers_test.go",
         "stop_grace_test.go",
@@ -99,6 +101,7 @@ go_test(
     deps = [
         "//internal/bazeltest",
         "//internal/execenv",
+        "//internal/platform/localsocket",
         "//internal/processgroup",
         "//internal/runtime",
         "//internal/runtime/auto",
