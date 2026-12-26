@@ -19,6 +19,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/dispatch"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // setHookRunExecutableForTest stubs the re-exec target of `gc hook run` to the
@@ -2019,6 +2020,7 @@ esac
 		origin     string
 		alias      string
 		session    string
+		claims     string // GC_CLAIMS_ROUTED_WORK
 		wantCode   int
 		wantRouted bool
 	}{
@@ -2043,6 +2045,14 @@ esac
 		// widened population as intent — a future tightening scoped to
 		// origin=named would redden here instead of silently regressing.
 		{name: "manual self-target", origin: "manual", alias: "worker", session: "worker", wantCode: 0, wantRouted: true},
+		// API adhoc seat: a configured-agent API create (#5009) runs as manual
+		// capacity (origin=manual) under an adhoc alias, so neither the
+		// ephemeral arm nor the self-target admit fires; its server-stamped
+		// claims_routed_work marker reaches the gate as GC_CLAIMS_ROUTED_WORK=true,
+		// which admits the routed tier.
+		{name: "API adhoc seat", origin: "manual", alias: "worker-adhoc-api", session: "test-city--worker-adhoc-api", claims: "true", wantCode: 0, wantRouted: true},
+		// Any value but "true" keeps the manual exclusion.
+		{name: "manual claims false", origin: "manual", alias: "worker-adhoc-api", session: "test-city--worker-adhoc-api", claims: "false", wantCode: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearGCEnv(t)
@@ -2055,6 +2065,7 @@ esac
 			t.Setenv("GC_SESSION_ID", "session-"+strings.ReplaceAll(tc.name, " ", "-"))
 			t.Setenv("GC_SESSION_NAME", tc.session)
 			t.Setenv("GC_SESSION_ORIGIN", tc.origin)
+			t.Setenv("GC_CLAIMS_ROUTED_WORK", tc.claims)
 			if err := os.WriteFile(logPath, nil, 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -2073,6 +2084,148 @@ esac
 			}
 			if got := strings.Contains(string(logData), "--metadata-field gc.routed_to=worker"); got != tc.wantRouted {
 				t.Fatalf("routed query executed = %v, want %v; bd log:\n%s", got, tc.wantRouted, logData)
+			}
+		})
+	}
+}
+
+// syncedSeatHookFixture is a city with a multi-session "worker" agent on its
+// default work query, and a fake bd that returns ready routed pool work
+// ("pool-work") only to the routed-pool tier's gc.routed_to=worker query and
+// logs every invocation.
+type syncedSeatHookFixture struct {
+	cityDir string
+	fakeBin string
+	logPath string
+}
+
+func newSyncedSeatHookFixture(t *testing.T) syncedSeatHookFixture {
+	t.Helper()
+	fx := syncedSeatHookFixture{
+		cityDir: t.TempDir(),
+		fakeBin: t.TempDir(),
+		logPath: filepath.Join(t.TempDir(), "bd.log"),
+	}
+	if err := os.MkdirAll(filepath.Join(fx.cityDir, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cityToml := `[workspace]
+name = "test-city"
+
+[[agent]]
+name = "worker"
+max_active_sessions = 3
+`
+	if err := os.WriteFile(filepath.Join(fx.cityDir, "city.toml"), []byte(cityToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$*" in
+  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"pool-work","title":"routed work","status":"open"}]' ;;
+  *) printf '[]' ;;
+esac
+`, fx.logPath)
+	if err := os.WriteFile(filepath.Join(fx.fakeBin, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return fx
+}
+
+// syncRowThenHook runs one controller pass (desired-state build plus session
+// bead sync) over a row seeded into a MemStore, starts the session from the
+// re-read row's runtime env, and runs the default gc hook in it. It returns
+// the re-read row, the hook's exit code and stdout, and whether the fake bd
+// saw the routed-pool tier's query.
+func (fx syncedSeatHookFixture) syncRowThenHook(t *testing.T, meta map[string]string) (beads.Bead, int, string, bool) {
+	t.Helper()
+	row := newAPICreatedAgentSessionFixture(t, "")
+	store := beads.NewMemStore()
+	b := row.seed(t, store, meta)
+	_, desired, got := row.tick(t, fx.cityDir, store, b.ID)
+	if !desired {
+		t.Fatalf("session %q missing from desired state after sync", row.sessionName)
+	}
+	env := session.RuntimeEnvWithSessionContext(sessionInfoFromBead(got), session.DefaultGeneration, session.DefaultContinuationEpoch, "")
+
+	clearGCEnv(t)
+	clearInheritedCityRoutingEnv(t)
+	t.Setenv("PATH", fx.fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GC_BEADS", "exec:"+filepath.Join(fx.fakeBin, "bd"))
+	t.Setenv("GC_CITY", fx.cityDir)
+	for k, v := range env {
+		t.Setenv(k, v)
+	}
+	if err := os.WriteFile(fx.logPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := cmdHook(nil, &stdout, &stderr)
+	logData, err := os.ReadFile(fx.logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routed := strings.Contains(string(logData), "--metadata-field gc.routed_to=worker")
+	t.Logf("hook env=%v exit=%d stderr=%s bd log:\n%s", env, code, stderr.String(), logData)
+	return got, code, stdout.String(), routed
+}
+
+// TestCmdHookAPICreatedAgentSeatClaimsRoutedWorkAfterSync is #5009 end to
+// end: a session a client created through the configured-agent API
+// (session_origin=ephemeral, claims_routed_work=true, adhoc identity, no pool
+// markers) is reclassified to manual capacity by a controller pass, and its
+// start env carries GC_CLAIMS_ROUTED_WORK=true, so its default gc hook still
+// reaches the routed-pool tier and returns the ready bead routed to its pool
+// template (SESSION-RECON-015).
+func TestCmdHookAPICreatedAgentSeatClaimsRoutedWorkAfterSync(t *testing.T) {
+	disableManagedDoltRecoveryForTest(t)
+	fx := newSyncedSeatHookFixture(t)
+	got, code, stdout, routed := fx.syncRowThenHook(t, map[string]string{session.ClaimsRoutedWorkMetadataKey: "true"})
+	if origin := got.Metadata["session_origin"]; origin != "manual" {
+		t.Errorf("session_origin after sync = %q, want manual", origin)
+	}
+	if code != 0 {
+		t.Errorf("cmdHook() = %d, want 0; stdout=%q", code, stdout)
+	}
+	if !routed {
+		t.Errorf("routed-pool tier query (gc.routed_to=worker) never ran")
+	}
+	if !strings.Contains(stdout, `"pool-work"`) {
+		t.Errorf("hook did not return the ready routed bead; stdout=%q", stdout)
+	}
+}
+
+// TestCmdHookManualSessionGetsNoRoutedWorkAfterSync pins the other side of
+// #5009's fix: a session without claims_routed_work=true (`gc session new` or
+// a kind=provider create: session_origin=manual, alias other than the probe
+// target; or an unmarked legacy row of the API-created shape) is manual after
+// a controller pass and starts with GC_CLAIMS_ROUTED_WORK empty, so its
+// default gc hook's origin gate exits before the routed-pool tier and returns
+// no work, even with ready routed work available.
+func TestCmdHookManualSessionGetsNoRoutedWorkAfterSync(t *testing.T) {
+	disableManagedDoltRecoveryForTest(t)
+	for _, tc := range []struct {
+		name string
+		meta map[string]string
+	}{
+		{name: "gc session new", meta: map[string]string{"session_origin": "manual", "alias": "worker-adhoc-manual"}},
+		{name: "marker not true", meta: map[string]string{"session_origin": "manual", "alias": "worker-adhoc-manual", session.ClaimsRoutedWorkMetadataKey: "false"}},
+		{name: "unmarked API-shaped legacy row"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newSyncedSeatHookFixture(t)
+			got, code, stdout, routed := fx.syncRowThenHook(t, tc.meta)
+			if origin := got.Metadata["session_origin"]; origin != "manual" {
+				t.Errorf("session_origin after sync = %q, want manual", origin)
+			}
+			if code != 1 {
+				t.Errorf("cmdHook() = %d, want 1 (no work); stdout=%q", code, stdout)
+			}
+			if routed {
+				t.Errorf("routed-pool tier query (gc.routed_to=worker) ran for a manual session")
+			}
+			if strings.Contains(stdout, `"pool-work"`) {
+				t.Errorf("manual session was handed routed pool work; stdout=%q", stdout)
 			}
 		})
 	}

@@ -660,6 +660,9 @@ matches the unified model:
 - `GC_ALIAS` = current public alias, if any
 - `GC_TEMPLATE` = qualified backing agent-config identity
 - `GC_SESSION_ORIGIN` = `named`, `ephemeral`, or `manual`
+- `GC_CLAIMS_ROUTED_WORK` = `true` for a session whose row carries the
+  configured-agent API's `claims_routed_work` marker, which admits it to its
+  agent's routed pool work although its origin is `manual`; empty otherwise
 - `GC_AGENT` = temporary compatibility mirror of `BEADS_ACTOR`
 - `BEADS_ACTOR` = exact ownership string the running session presents to `bd`
 

@@ -161,10 +161,14 @@ order, stopping at the first one that returns work:
 2. **Assigned, ready**: `bd ready --assignee=<identity> --limit=1` over the
    same identities, skipping dispatch-held rows.
 3. **Origin gate**: only an ephemeral (pool) session, a session with no
-   `$GC_SESSION_ORIGIN`, or a session whose `$GC_ALIAS` equals the route
-   target goes on to the routed tiers. Any other session ends the query here
-   (returning the remembered workflow root, if any), so a named session
-   cannot claim its pool's routed work.
+   `$GC_SESSION_ORIGIN`, a session whose `$GC_ALIAS` equals the route
+   target, or a session started with `$GC_CLAIMS_ROUTED_WORK=true` goes on
+   to the routed tiers. The last is a session the configured-agent API
+   created as one of its agent's workers: it stays manual capacity, and its
+   row's server-stamped `claims_routed_work` marker sets the variable at
+   every start. Any other session ends the query here (returning the
+   remembered workflow root, if any), so a named session cannot claim its
+   pool's routed work.
 4. **Graph anchor probe**: routed, unassigned ready steps whose
    `gc.root_bead_id` is the remembered workflow root. If none are ready, the
    remembered root itself is returned.

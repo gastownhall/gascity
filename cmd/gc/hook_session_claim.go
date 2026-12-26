@@ -197,7 +197,10 @@ func sessionStampableWorkDir(info session.Info) string {
 // candidate's verified worktree is this seat's own (hookClaimSeatLeaves). A pool
 // seat started for a bead with managed-worktree evidence has gc.work_dir set to
 // the verified path (poolTriggerMetadata, computePoolTriggerBindingPatch); the
-// legacy key is the fallback for rows written before the canonical one.
+// legacy key is the fallback for rows written before the canonical one. The
+// controller's live-seat placement (poolSeatPlacedElsewhere) shares it, so it
+// stays a pool-seat test: the claim adds the sessions the claims_routed_work
+// marker admits to routed work through hookClaimSeatWorkDir.
 func hookClaimPoolSeatWorkDir(info *session.Info, a *config.Agent) string {
 	if info == nil || !isPoolManagedSessionInfo(*info) || isNamedSessionInfo(*info) || isManualSessionInfoForAgent(*info, a) {
 		return ""
@@ -208,17 +211,38 @@ func hookClaimPoolSeatWorkDir(info *session.Info, a *config.Agent) string {
 	return strings.TrimSpace(info.WorkDir)
 }
 
-// hookClaimPoolSeatFor returns where the controller placed the pool seat whose
-// row the claim fence verified, info, for the session's agent a in the city at
-// cityPath: the row's work dir (hookClaimPoolSeatWorkDir) and the pool's own
+// hookClaimSeatWorkDir returns the directory the seat checks of a claim
+// (hookClaimSeatLeaves) compare candidates against for the session whose row
+// the claim fence verified, info, of agent a: a pool seat's
+// (hookClaimPoolSeatWorkDir) or, for a session carrying the claims_routed_work
+// marker, the directory its row records. A configured-agent API create stamps
+// that marker (#5009): the session stays manual capacity, so it is no pool
+// seat, but the origin gate admits it to the same routed pool queue, where the
+// controller starts a seat inside each bound bead's verified worktree. With no
+// directory the seat checks are off, and it would take that work and run it in
+// its own checkout. A named row is excluded first, as for a pool seat.
+func hookClaimSeatWorkDir(info *session.Info, a *config.Agent) string {
+	if dir := hookClaimPoolSeatWorkDir(info, a); dir != "" {
+		return dir
+	}
+	if info == nil || isNamedSessionInfo(*info) || !info.ClaimsRoutedWork {
+		return ""
+	}
+	return preparedStartSessionWorkDir(*info)
+}
+
+// hookClaimPoolSeatFor returns where the controller placed the seat whose row
+// the claim fence verified, info, for the session's agent a in the city at
+// cityPath: the row's work dir (hookClaimSeatWorkDir) and the pool's own
 // configured directory for this session, which the controller expands for the
 // session's instance (poolTriggerWorkDir). The instance is the one the
 // controller recorded on the row (sessionBeadQualifiedNameInfo), because a pool
 // work_dir names a directory per instance. It is the zero hookPoolSeat when
-// info is not a pool seat's row, and PoolDir is "" when the work_dir does not
-// expand, as the controller then places no session in it either.
+// info is neither a pool seat's row nor a marked session's, and PoolDir is ""
+// when the work_dir does not expand, as the controller then places no session
+// in it either.
 func hookClaimPoolSeatFor(cityPath, cityName string, rigs []config.Rig, info *session.Info, a *config.Agent) hookPoolSeat {
-	workDir := hookClaimPoolSeatWorkDir(info, a)
+	workDir := hookClaimSeatWorkDir(info, a)
 	if workDir == "" {
 		return hookPoolSeat{}
 	}

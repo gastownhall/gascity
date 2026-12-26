@@ -192,25 +192,28 @@ esac
 	}
 }
 
-// TestNamedSessionOriginGatesAdmitOnlySelfTarget is the per-clause mutation pin on
-// the generated gate strings themselves. Both origin gates must:
+// TestOriginGatesAdmitOnlySelfTargetOrClaimsRoutedWork is the per-clause
+// mutation pin on the generated gate strings themselves. Both origin gates must:
 //   - keep the ephemeral / no-origin arm a plain fall-through (pool seats and the
 //     reconciler's session-less demand detection are unchanged), and
 //   - admit a non-ephemeral session's routed tier only when both the alias is set
-//     and the probe target equals it ([ -n "$GC_ALIAS" ] && [ "$1" = "$GC_ALIAS" ]).
+//     and the probe target equals it ([ -n "$GC_ALIAS" ] && [ "$1" = "$GC_ALIAS" ]),
+//     or when the session claims routed work ([ "$GC_CLAIMS_ROUTED_WORK" = true ]),
+//     the self-target pair first so that sh's left-to-right && and || keep it
+//     grouped.
 //
 // The graph-anchor variant must additionally still emit a remembered assigned
 // workflow anchor on the GATED path so a named holder's launch anchor is not
 // dropped when it is not probing self-routed demand.
-func TestNamedSessionOriginGatesAdmitOnlySelfTarget(t *testing.T) {
+func TestOriginGatesAdmitOnlySelfTargetOrClaimsRoutedWork(t *testing.T) {
 	plain := poolDemandOriginGateScript()
 	anchor := poolDemandOriginGateScriptWithGraphAnchorFallback()
-	const admit = `[ -n "$GC_ALIAS" ] && [ "$1" = "$GC_ALIAS" ]`
+	const admit = `*) [ -n "$GC_ALIAS" ] && [ "$1" = "$GC_ALIAS" ] || [ "$GC_CLAIMS_ROUTED_WORK" = true ] || `
 	const unchangedArm = `case "$GC_SESSION_ORIGIN" in ephemeral|"") ;; `
 
 	for name, gate := range map[string]string{"plain": plain, "graph-anchor": anchor} {
 		if !strings.Contains(gate, admit) {
-			t.Fatalf("%s origin gate lost the self-target admit clause %q: %q", name, admit, gate)
+			t.Fatalf("%s origin gate lost the admit clauses %q: %q", name, admit, gate)
 		}
 		if !strings.HasPrefix(gate, unchangedArm) {
 			t.Fatalf("%s origin gate changed the ephemeral/no-origin fall-through arm: %q", name, gate)
@@ -241,6 +244,36 @@ func TestPoolDemandQueryHasNoOriginGate(t *testing.T) {
 			if strings.Contains(q, "GC_ALIAS") {
 				t.Fatalf("pool-demand query references GC_ALIAS: %q", q)
 			}
+		}
+	}
+}
+
+// TestOriginGatesAdmitAClaimsRoutedWorkManualSession is #5009's gate: a
+// configured-agent API session runs with GC_SESSION_ORIGIN=manual (the
+// controller keeps its lifecycle manual) and an adhoc GC_ALIAS that is not the
+// probe target, so neither the ephemeral arm nor the self-target admit fires.
+// Its server-stamped claims_routed_work marker reaches the gate as
+// GC_CLAIMS_ROUTED_WORK=true, which admits it to the routed tier of both the
+// combined and the split-tier query; any other value keeps the manual
+// exclusion.
+func TestOriginGatesAdmitAClaimsRoutedWorkManualSession(t *testing.T) {
+	a := Agent{Name: "worker"}
+	queries := map[string]string{"combined": a.EffectiveWorkQuery(), "split-tier": a.EffectiveRoutedPoolQuery()}
+	for _, tc := range []struct {
+		claims string
+		want   bool
+	}{{"true", true}, {"", false}, {"false", false}, {"1", false}} {
+		for name, q := range queries {
+			t.Run(name+"/claims="+tc.claims, func(t *testing.T) {
+				out := runShellWithFakeBd(t, q, map[string]string{
+					"GC_SESSION_ORIGIN":     "manual",
+					"GC_ALIAS":              "worker-adhoc-a9a54b3960",
+					"GC_CLAIMS_ROUTED_WORK": tc.claims,
+				}, fakeBDSelfRoutedFrontier("worker", "pool-work"))
+				if got := strings.Contains(out, "pool-work"); got != tc.want {
+					t.Fatalf("GC_CLAIMS_ROUTED_WORK=%q: routed work surfaced = %v, want %v; output %q", tc.claims, got, tc.want, out)
+				}
+			})
 		}
 	}
 }
