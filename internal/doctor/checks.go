@@ -2162,11 +2162,20 @@ func managedDoltDoctorProcCmdline(pid int) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
+	out, err := managedDoltDoctorPSCmdline(ctx, pid).Output()
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// managedDoltDoctorPSCmdline returns the ps that prints pid's command line on
+// hosts without /proc. It runs under a UTF-8 locale so a non-ASCII path in the
+// command line comes back as written.
+func managedDoltDoctorPSCmdline(ctx context.Context, pid int) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "args=")
+	pidutil.UseUTF8Locale(cmd)
+	return cmd
 }
 
 // managedDoltDoctorPortHolderPID returns the PID listening on port, checking

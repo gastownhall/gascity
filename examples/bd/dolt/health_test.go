@@ -22,6 +22,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/pidutil"
 )
 
 // healthScript is the on-disk path to the health command script. The
@@ -1926,6 +1928,119 @@ exit 1
 	}
 	if !strings.Contains(output, suspectPID) {
 		t.Errorf("suspect PID %s with mismatched dolt.pid should still be flagged as zombie; got:\n%s", suspectPID, output)
+	}
+}
+
+// TestHealthScriptZombieScanReadsANonASCIIConfigPathWhateverTheLocale covers
+// the --config path the zombie scan takes from ps. ps renders a non-ASCII byte
+// by the locale's character set (macOS prints "é" as "M-CM-)" under C). Under
+// any caller locale the scan must find the sibling dolt.pid of a config on
+// such a path, or a stray server counts as externally managed and goes
+// unreported.
+func TestHealthScriptZombieScanReadsANonASCIIConfigPathWhateverTheLocale(t *testing.T) {
+	var probe exec.Cmd
+	pidutil.UseUTF8Locale(&probe)
+	if probe.Env == nil {
+		t.Skip("no UTF-8 locale on this host to read ps output under")
+	}
+
+	cityPath := t.TempDir()
+	fakeBin := t.TempDir()
+
+	mainPort := "19906"
+	mainPID := "424601"
+	strayPID := "424602"
+	healthyPID := "424603"
+
+	// Each config has a sibling dolt.pid: the stray's names another process,
+	// the healthy server's names the server itself.
+	configs := map[string]string{}
+	for pid, recorded := range map[string]string{strayPID: "424699", healthyPID: healthyPID} {
+		dir := filepath.Join(t.TempDir(), "café")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "dolt.pid"), []byte(recorded+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		configs[pid] = filepath.Join(dir, "dolt-config.yaml")
+	}
+
+	if err := os.MkdirAll(filepath.Join(cityPath, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, ".beads", "metadata.json"),
+		[]byte(`{"dolt_database":"city"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeExecutable(t, filepath.Join(fakeBin, "gc"), "#!/bin/sh\nexit 1\n")
+	writeExecutable(t, filepath.Join(fakeBin, "pgrep"),
+		fmt.Sprintf("#!/bin/sh\necho %s\necho %s\necho %s\n", mainPID, strayPID, healthyPID))
+	lsofEnv := fakeLsofEnv(t, fakeBin,
+		fmt.Sprintf(`#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    -iTCP:%s) echo %s; exit 0 ;;
+  esac
+done
+exit 1
+`, mainPort, mainPID))
+	// Fake ps: prints the paths as written only under a UTF-8 character set,
+	// as the real one does.
+	writeExecutable(t, filepath.Join(fakeBin, "ps"), fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "-eo" ]; then
+  render() { sed 's/é/M-CM-)/g'; }
+  [ "$(locale charmap 2>/dev/null)" = "UTF-8" ] && render() { cat; }
+  render <<'EOF'
+%s Sl dolt sql-server
+%s Sl dolt sql-server --config %s
+%s Sl dolt sql-server --config %s
+EOF
+  exit 0
+fi
+if [ "$1" = "-p" ] && [ "$3" = "-o" ] && [ "$4" = "pid=" ]; then
+  printf ' %%s\n' "$2"
+  exit 0
+fi
+exit 1
+`, mainPID, strayPID, configs[strayPID], healthyPID, configs[healthyPID]))
+	writeExecutable(t, filepath.Join(fakeBin, "nc"), "#!/bin/sh\nexit 1\n")
+	writeExecutable(t, filepath.Join(fakeBin, "dolt"), "#!/bin/sh\nexit 1\n")
+
+	root := repoRoot(t)
+	for _, loc := range []struct {
+		name string
+		env  []string
+	}{
+		{"LC_ALL=C", []string{"LC_ALL=C"}},
+		{"LANG unset", nil},
+		{"caller's UTF-8 locale", probe.Env[len(probe.Env)-1:]},
+	} {
+		t.Run(loc.name, func(t *testing.T) {
+			env := append(
+				filteredEnv("PATH", "LANG", "LC_ALL", "LC_CTYPE"),
+				"GC_CITY_PATH="+cityPath,
+				"GC_PACK_DIR="+root,
+				"GC_DOLT_HOST=127.0.0.1",
+				"GC_DOLT_PORT="+mainPort,
+				"GC_DOLT_USER=root",
+				"GC_DOLT_PASSWORD=",
+				"PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+				lsofEnv,
+			)
+			out, err := newHealthScriptCmd(root, append(env, loc.env...), "--json").CombinedOutput()
+			if err != nil {
+				t.Fatalf("health.sh failed: %v\n%s", err, out)
+			}
+			output := string(out)
+			if !strings.Contains(output, `"zombie_count": 1`) || !strings.Contains(output, strayPID) {
+				t.Errorf("want the stray server %s as the only zombie; got:\n%s", strayPID, output)
+			}
+			if strings.Contains(output, healthyPID) {
+				t.Errorf("healthy managed server %s should not be in zombie_pids; got:\n%s", healthyPID, output)
+			}
+		})
 	}
 }
 

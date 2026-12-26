@@ -456,7 +456,9 @@ func managedPIDFromPSByDataDir(dataDir string) int {
 }
 
 func doltPSLines() []string {
-	out, err := exec.Command("ps", "ax", "-o", "pid,args").Output()
+	cmd := exec.Command("ps", "ax", "-o", "pid,args")
+	pidutil.UseUTF8Locale(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return nil
 	}
@@ -583,6 +585,7 @@ func processArgsFromPS(pid int, timeout time.Duration) (string, error) {
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "args=")
+	pidutil.UseUTF8Locale(cmd)
 	cmd.WaitDelay = 100 * time.Millisecond
 	processgroup.StartCommandInNewGroup(cmd)
 	cmd.Cancel = func() error {
