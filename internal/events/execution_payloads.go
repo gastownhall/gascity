@@ -18,10 +18,10 @@ func (ExecutionClaimWindowExpiredPayload) IsEventPayload() {}
 
 // ExecutionStepStalledPayload is the typed payload for execution.step_stalled.
 // It names the claim that was never executed and how many claim nudges the
-// controller's execution backstop spent before giving up, so an operator (or a
-// dashboard) can tell a stalled claim apart from a slow one without correlating
-// three other event streams. Attempts is the delivered-nudge count at
-// exhaustion, not a retry budget the consumer should act on.
+// controller's execution backstop spent since its nudge count last started (a
+// seat's progress restarts it) before giving up, so an operator (or a
+// dashboard) can tell a stalled claim from a slow one without correlating three
+// other event streams. Attempts is that count, not a retry budget to act on.
 type ExecutionStepStalledPayload struct {
 	BeadID     string `json:"bead_id"`
 	RootBeadID string `json:"root_bead_id,omitempty"`
