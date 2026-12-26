@@ -35,6 +35,8 @@ func TestArmFreshCycle(t *testing.T) {
 		want bool
 	}{
 		{name: "reassigned", want: true},
+		{name: "drained state", meta: []string{"state", "drained"}},
+		{name: "drained reason", meta: []string{"state", "asleep", "sleep_reason", "drained"}},
 		{name: "not fresh mode", meta: []string{"wake_mode", "resume"}},
 		{name: "self-claimed", meta: []string{"current_claim_bead_id", "gw-new"}},
 		{name: "no fresh cycle needed", set: func(c *healCase) { c.a.Snapshot.Entries[c.k].AssignedWork.RequiresFreshCycle = false }},

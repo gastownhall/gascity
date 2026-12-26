@@ -211,6 +211,9 @@ func TestFreshCycleRepro_OpenPreviousBeadNotOwnedBySessionCycles(t *testing.T) {
 			rig := reproMemStore()
 			reproCreate(t, rig, beads.Bead{ID: "ga-prev", Title: "open, but no longer this session's", Type: "task", Status: "open", Assignee: tc.assignee})
 			anchor := beads.Bead{ID: "ga-new", Title: "new", Type: "task", Status: "in_progress", Assignee: "witness"}
+			liveAnchor := anchor
+			liveAnchor.Status = "open"
+			reproCreate(t, rig, liveAnchor)
 
 			reconcileFreshCycleRepro(env, []beads.Bead{session}, []beads.Bead{anchor}, map[string]beads.Store{"gascity": rig})
 
@@ -403,6 +406,9 @@ func TestFreshCycleRepro_ExternalHandoffThroughPrimedCacheDoesNotDefer(t *testin
 				t.Fatalf("handing ga-prev off: %v", err)
 			}
 			anchor := beads.Bead{ID: "ga-new", Title: "routed next", Type: "task", Status: "in_progress", Assignee: "witness"}
+			liveAnchor := anchor
+			liveAnchor.Status = "open"
+			reproCreate(t, backing, liveAnchor)
 
 			reconcileFreshCycleRepro(env, []beads.Bead{session}, []beads.Bead{anchor}, map[string]beads.Store{"gascity": rig})
 
