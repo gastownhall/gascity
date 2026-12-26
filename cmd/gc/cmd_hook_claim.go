@@ -298,6 +298,10 @@ type hookClaimOps struct {
 	// ProveInputAbsent proves workflow input ids absent from every store of
 	// the city. Nil proves nothing, so no input is ever read as purged.
 	ProveInputAbsent workflowInputAbsenceProver
+	// HolderSharesLane reports whether the assignee of handed-off input is a
+	// seat serving one of the claim's route targets: a sibling, not another
+	// lane. Nil leaves the InputVerdict answer as it is.
+	HolderSharesLane hookHolderSharesLaneFunc
 	// EmitClaimRejected publishes a bead.claim_rejected event when a claim is
 	// lost to a different live claimant (ADR-0009). Best-effort.
 	EmitClaimRejected hookEmitClaimRejectedFunc
@@ -465,6 +469,7 @@ type (
 	hookDrainAckFunc              func(io.Writer) error
 	hookDrainPendingFunc          func(sessionID string) (bool, error)
 	hookInputVerdictFunc          func(ctx context.Context, dir string, env []string, candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error)
+	hookHolderSharesLaneFunc      func(holder string, routeTargets []string) (bool, error)
 	hookRetireWorkflowFunc        func(ctx context.Context, dir string, env []string, verdict workflowInputVerdict) error
 	hookEmitClaimRejectedFunc     func(beadID, existingClaimant, attemptedClaimant string)
 	hookResolveWorkBranchFunc     func(tree hookClaimWorkTree) string
@@ -2824,6 +2829,9 @@ func hookSkipIfInputDone(candidate beads.Bead, opts hookClaimOptions, ops hookCl
 	// bare name, which IdentityCandidates leaves out for adoption (#9761).
 	lane := hookClaimIdentityCandidates(append(append([]string{}, opts.IdentityCandidates...), opts.RouteTargets...)...)
 	verdict, err := ops.InputVerdict(ctx, dir, opts.Env, candidate, lane, ops.ProveInputAbsent)
+	if err == nil {
+		verdict, err = keepInputHeldBySibling(verdict, opts.RouteTargets, ops.HolderSharesLane)
+	}
 	if err != nil {
 		if opts.RootBeadID != "" {
 			return false, fmt.Errorf("checking input convoy for %s: %w", candidate.ID, err)
@@ -2851,6 +2859,27 @@ func hookSkipIfInputDone(candidate beads.Bead, opts hookClaimOptions, ops hookCl
 		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input convoy work is already terminal or handed off to another lane; root and open steps closed as skipped\n", candidate.ID, verdict.RootID) //nolint:errcheck
 	}
 	return true, nil
+}
+
+// keepInputHeldBySibling returns verdict as pending when complete input is
+// still held by a seat of the claiming seat's own lane. A pool seat claims
+// under its session id, which names no pool, so only its session row tells a
+// sibling's claim from a hand-off to another lane (#9761). An error means the
+// holder's lane could not be read; the caller then keeps the workflow.
+func keepInputHeldBySibling(verdict workflowInputVerdict, routeTargets []string, sharesLane hookHolderSharesLaneFunc) (workflowInputVerdict, error) {
+	if verdict.State != workflowInputComplete || sharesLane == nil {
+		return verdict, nil
+	}
+	for _, holder := range verdict.Holders {
+		shared, err := sharesLane(holder, routeTargets)
+		if err != nil {
+			return verdict, fmt.Errorf("reading the lane of input holder %s: %w", holder, err)
+		}
+		if shared {
+			return workflowInputVerdict{RootID: verdict.RootID, State: workflowInputPending}, nil
+		}
+	}
+	return verdict, nil
 }
 
 // workflowInputDone resolves candidate to its workflow root (through
@@ -2958,7 +2987,13 @@ func workflowInputDoneAcross(ctx context.Context, graph beads.Store, work beads.
 	if err != nil || !settled {
 		return pending, err
 	}
-	return unlessOwnDrain(workflowInputVerdict{RootID: rootID, State: workflowInputComplete}, nil)
+	var holders []string
+	for _, m := range members {
+		if !convoy.IsTerminalStatus(m.Status) {
+			holders = append(holders, strings.TrimSpace(m.Assignee))
+		}
+	}
+	return unlessOwnDrain(workflowInputVerdict{RootID: rootID, State: workflowInputComplete, Holders: holders}, nil)
 }
 
 // workflowInputMembersSettled reports whether every one of members is

@@ -111,6 +111,41 @@ func sessionDrainPendingVia(front sessionFrontGetter, sessionID string) (bool, e
 	return state == session.StateDraining, nil
 }
 
+// holderSharesLaneVia reports whether holder, the assignee of a bead, is a seat
+// serving one of routeTargets. The session row holder names (by id, name or
+// alias, closed rows included) decides through its template; a row without one
+// cannot be told apart and counts as shared. A holder with no session row is
+// read as a configured agent or pool instance name. Read errors are returned:
+// they are no proof of another lane.
+func holderSharesLaneVia(front sessionFrontGetter, cfg *config.City, holder string, routeTargets []string) (bool, error) {
+	sessFront, err := front()
+	if err != nil {
+		return false, err
+	}
+	var template string
+	id, err := sessFront.ResolveIDAllowClosed(holder)
+	switch {
+	case errors.Is(err, session.ErrSessionNotFound):
+		template = resolvedTemplateForIdentity(holder, cfg)
+	case err != nil:
+		return false, err
+	default:
+		info, err := sessFront.Get(id)
+		if err != nil {
+			return false, err
+		}
+		if template = resolvedSessionTemplateInfo(info, cfg); template == "" {
+			return true, nil
+		}
+	}
+	for _, target := range routeTargets {
+		if storedTemplateMatchesPoolTemplate(template, target, cfg) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // hookResolveSessionWorkDir returns the checkout the session identified by
 // sessionID is running in, or "" when that is not knowable. It is the production
 // implementation of the hookClaimOps.ResolveSessionWorkDir seam.

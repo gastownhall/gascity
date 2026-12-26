@@ -14,8 +14,10 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/convoy"
 	"github.com/gastownhall/gascity/internal/dispatch"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // seedDoneWorkflow builds a store holding a workflow root whose input convoy
@@ -994,4 +996,112 @@ func TestWorkflowInputDoneStillCompleteForInputItsOwnDrainDidNotTake(t *testing.
 		}
 		complete(t, store, w.open, w.root.ID)
 	})
+}
+
+// A pool seat claims under its session id, which is neither an identity nor a
+// route target of its siblings, and a sibling that has not touched the
+// workflow is recorded on none of its steps. The session row tells that
+// sibling from another lane: the workflow is kept for the first and retired
+// for the second, and kept when the row cannot tell (#9761).
+func TestRetireDoneWorkflowCandidatesReadsLaneOfInputHolder(t *testing.T) {
+	const agents = `[[agent]]
+name = "worker"
+max_active_sessions = 3
+
+[[agent]]
+name = "other"
+max_active_sessions = 3
+`
+	for _, tc := range []struct {
+		name     string
+		template string // of the holder's session row; "-" creates no row
+		closed   bool
+		holder   string // "" holds the input under the session row's id
+		storeErr error
+		retired  bool
+	}{
+		{name: "sibling session id", template: "worker"},
+		{name: "closed sibling session id", template: "worker", closed: true},
+		{name: "session row without a template", template: ""},
+		{name: "sibling instance name without a session row", template: "-", holder: "worker-2"},
+		{name: "session store cannot be read", template: "-", holder: "gc-seat-2", storeErr: errors.New("injected store failure")},
+		{name: "another lane's session id", template: "other", retired: true},
+		{name: "another lane's instance name without a session row", template: "-", holder: "other-2", retired: true},
+		{name: "no session at all", template: "-", holder: "sysadmin/gastown.refinery", retired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearGCEnv(t)
+			disableManagedDoltRecoveryForTest(t)
+			t.Setenv("GC_BEADS", "file")
+			cityDir := writeFenceTestCityAgents(t, agents)
+			cfg, err := loadCityConfig(cityDir, io.Discard)
+			if err != nil {
+				t.Fatalf("loadCityConfig: %v", err)
+			}
+			holder := tc.holder
+			if tc.template != "-" {
+				sessions := openCitySessionStoreForTest(t, cityDir)
+				seat, err := sessions.Create(beads.Bead{
+					Title:    "seat",
+					Type:     session.BeadType,
+					Labels:   []string{session.LabelSession},
+					Metadata: map[string]string{"session_name": "seat-one", "template": tc.template, "state": string(session.StateActive)},
+				})
+				if err != nil {
+					t.Fatalf("create session: %v", err)
+				}
+				if tc.closed {
+					if err := sessions.Close(seat.ID); err != nil {
+						t.Fatalf("close session: %v", err)
+					}
+				}
+				holder = seat.ID
+			}
+			if tc.storeErr != nil {
+				prev := hookCityStoreOpener
+				hookCityStoreOpener = func(string, *config.City) (beads.Store, error) { return nil, tc.storeErr }
+				t.Cleanup(func() { hookCityStoreOpener = prev })
+			}
+
+			store, root, step := seedDoneWorkflow(t, "open")
+			members, err := convoy.MembersIn(convoy.MemberClasses{Convoy: beadstest.Work(store)}, root.Metadata[beadmeta.InputConvoyIDMetadataKey], true)
+			if err != nil || len(members) != 1 {
+				t.Fatalf("convoy.Members = %d, %v; want 1 member", len(members), err)
+			}
+			if err := store.Update(members[0].ID, beads.UpdateOpts{Status: strPtr("in_progress"), Assignee: strPtr(holder)}); err != nil {
+				t.Fatalf("update work: %v", err)
+			}
+
+			retired := ""
+			ops := newHookCity(cityDir, cfg).claimOps()
+			ops.InputVerdict = func(ctx context.Context, _ string, _ []string, candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
+				return workflowInputDone(ctx, beadstest.Work(store), candidate, identityCandidates, prove)
+			}
+			ops.RetireWorkflow = func(_ context.Context, _ string, _ []string, verdict workflowInputVerdict) error {
+				retired = verdict.RootID
+				return nil
+			}
+			opts := hookClaimOptions{
+				Assignee:           "gc-seat-3",
+				IdentityCandidates: []string{"gc-seat-3", "worker-3"},
+				RouteTargets:       []string{"worker"},
+			}
+			// The step reaches this seat through the pool's route.
+			step.Metadata[beadmeta.RoutedToMetadataKey] = "worker"
+			var stderr bytes.Buffer
+			kept, err := retireDoneWorkflowCandidates([]beads.Bead{step}, opts, ops, cityDir, &stderr)
+			if err != nil {
+				t.Fatalf("retireDoneWorkflowCandidates: %v", err)
+			}
+			if got := retired == root.ID; got != tc.retired {
+				t.Fatalf("holder %q: retired = %v (stderr %q), want %v", holder, got, stderr.String(), tc.retired)
+			}
+			if got := len(kept) == 0; got != tc.retired {
+				t.Fatalf("holder %q: kept %d candidates, retired %v", holder, len(kept), tc.retired)
+			}
+			if tc.storeErr != nil && !strings.Contains(stderr.String(), tc.storeErr.Error()) {
+				t.Fatalf("stderr = %q, want the read failure reported", stderr.String())
+			}
+		})
+	}
 }
