@@ -719,11 +719,14 @@ func (d *approvalDedup) clear(session string) {
 // ---------------------------------------------------------------------------
 
 // Pending checks the tmux pane for an active Claude Code approval prompt,
-// Codex approval overlay or AskUserQuestion dialog (Kind "question"). A
+// Codex approval overlay, or AskUserQuestion dialog or plan-approval menu
+// (Kind "question"). A
 // question's Prompt is its question text, bounded, and its Options are the
 // labels Respond picks with action QuestionSelectAction: none on a page an
 // option's key does not answer (multi-select, option previews), which is
-// answered in the terminal, as free text and chat are.
+// answered in the terminal, as free text and chat are, and only the decline
+// on a plan-approval menu Respond only declines (DeclineOnly), whose metadata
+// decline_only says why.
 // Returns nil with no error if nothing is pending.
 func (t *Tmux) Pending(name string) (*runtime.PendingInteraction, error) {
 	dialog, err := t.dialogInPane(name)
@@ -821,7 +824,8 @@ func approvalOptionLabels(approval *parsedApproval) []string {
 }
 
 // checkNoApprovalPrompt returns an error wrapping runtime.ErrPendingInteraction
-// when the pane is showing a permission prompt or an AskUserQuestion dialog.
+// when the pane is showing a permission prompt, an AskUserQuestion dialog or
+// a plan-approval menu.
 // Text typed into either would be read as menu input — Enter picks the
 // highlighted option and a digit picks that option — so delivery paths call
 // this before sending any text. Capture failures are returned as-is for the
@@ -881,11 +885,15 @@ func (t *Tmux) cancelClaudeApproval(ctx context.Context, name string) (handled b
 	return true, nil
 }
 
-// questionMetadata is the metadata a pending question carries.
+// questionMetadata is the metadata a pending question carries: on a page
+// Respond only declines, why (decline_only).
 func questionMetadata(q *parsedQuestion) map[string]string {
 	metadata := map[string]string{"source": "tmux", "header": q.Header}
 	if q.Focused != "" {
 		metadata["focused"] = q.Focused
+	}
+	if q.DeclineOnly != "" {
+		metadata["decline_only"] = q.DeclineOnly
 	}
 	return metadata
 }
@@ -1075,7 +1083,8 @@ func (t *Tmux) respond(ctx context.Context, name string, response runtime.Intera
 
 // respondQuestion answers the question page q that target shows: action
 // QuestionSelectAction picks the option response.Text names
-// (questionOptionKey) with that option's number key, typed once, and the
+// (questionOptionKey) with that option's number key, or Escape for q's
+// Decline option, sent once, and the
 // answer is verified by the page leaving the pane (leftFor): the dialog's
 // next page, its review page, or none. A response naming another request is
 // refused with runtime.ErrInteractionGone, and one the page does not offer,
@@ -1097,8 +1106,14 @@ func (t *Tmux) respondQuestion(ctx context.Context, name, target string, q *pars
 		return fmt.Errorf("session %q: %w", name, err)
 	}
 	t.cancelCopyModeIfParked(inputCtx(ctx), target)
-	// key is one digit from 1 to 9, typed as given (see respond).
-	if _, err := t.runCtx(inputCtx(ctx), "send-keys", "-t", target, "-l", key); err != nil {
+	// key is one digit from 1 to 9, typed as given (see respond); the
+	// option q declines with is sent as the named key Escape instead.
+	keys := []string{"send-keys", "-t", target, "-l", key}
+	if q.Decline != 0 && key == strconv.Itoa(q.Decline) {
+		key = "Escape"
+		keys = []string{"send-keys", "-t", target, key}
+	}
+	if _, err := t.runCtx(inputCtx(ctx), keys...); err != nil {
 		switch {
 		case errors.Is(err, ErrSessionNotFound):
 			return fmt.Errorf("send-keys failed: %w: %w", runtime.ErrSessionNotFound, err)
