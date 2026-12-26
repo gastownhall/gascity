@@ -189,6 +189,7 @@ go_test(
         "filestore_foreign_id_test.go",
         "filestore_guarded_batch_test.go",
         "filestore_test.go",
+        "graph_apply_unsupported_test.go",
         "guarded_batch_export_test.go",
         "guarded_batch_test.go",
         "hangbudget_linux_test.go",

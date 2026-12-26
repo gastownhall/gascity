@@ -756,7 +756,16 @@ func appendRalphRetry(store beads.GraphStore, logicalID string, prevSubject, pre
 	cfg, _ := opts.routeConfig()
 	if molecule.IsGraphApplyEnabled() {
 		if applier, ok := beads.As[beads.GraphApplyStore](store); ok {
-			return appendRalphRetryViaGraphApply(store, applier, logicalID, prevSubject, prevCheck, attemptSet, oldAttempt, nextAttempt, oldScopeRef, newScopeRef, cfg, opts)
+			mapping, err := appendRalphRetryViaGraphApply(store, applier, logicalID, prevSubject, prevCheck, attemptSet, oldAttempt, nextAttempt, oldScopeRef, newScopeRef, cfg, opts)
+			if err == nil || !beads.IsGraphApplyUnsupported(err) {
+				return mapping, err
+			}
+			// The store's backend refused the graph apply before writing
+			// anything (a Beads Cloud cell serves no issues.batchApply), so
+			// the legacy append mints the same attempt one bead at a time. A
+			// failure part way through leaves a partial append, which the
+			// next pass's resolveExistingRalphRetryFromBeads discards.
+			opts.tracef("ralph retry-graph-apply-unsupported logical=%s next=%d err=%v; appending one bead at a time", logicalID, nextAttempt, err)
 		}
 	}
 	return appendRalphRetryLegacy(store, logicalID, prevSubject, prevCheck, attemptSet, oldAttempt, nextAttempt, oldScopeRef, newScopeRef, cfg)

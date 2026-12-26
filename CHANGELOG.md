@@ -2461,6 +2461,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Suspending a session shortly after it woke keeps its conversation.** An
   operator, idle or `gc stop` suspend no longer counts as a rapid crash or
   churn that cleared `session_key`, so the next wake resumes. (thanks @csells)
+- **Formulas run on a bead store that does not offer a batch apply.** gc
+  creates a formula's beads in one all-or-nothing `bd create --graph`, which
+  needs the server's `issues.batchApply` capability. A Beads Cloud project does
+  not advertise it, so bd refused the write, and `mol-do-work` (the default
+  sling formula) and every other formula failed there; `--no-formula` was the
+  only way to sling. When bd refuses the graph for that reason, gc now creates
+  the same beads one at a time and wires the same edges. It still tries the
+  batch apply first, so a store that offers it keeps the atomic write. If
+  creating the beads one at a time fails part way, gc deletes the beads it
+  created rather than leave part of a molecule, and marks failed
+  (`molecule_failed`) only the ones it could not delete. Fan-out fragments and
+  Ralph retries fall back the same way; a Ralph retry that fails part way is
+  discarded and retried on the next pass, as before.
 
 ## [1.5.3] - 2026-12-16
 

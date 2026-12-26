@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -60,6 +61,9 @@ func (s *BdStore) ApplyGraphPlanWithStorage(_ context.Context, plan *GraphApplyP
 	}
 	out, err := s.runGraphCreate(args)
 	if err != nil {
+		if isBdBatchApplyCapabilityRefusal(err.Error()) {
+			return nil, fmt.Errorf("bd create --graph: %w: %w", ErrGraphApplyUnsupported, err)
+		}
 		return nil, fmt.Errorf("bd create --graph: %w", err)
 	}
 
@@ -100,6 +104,39 @@ func (s *BdStore) runGraphCreate(args []string) ([]byte, error) {
 		time.Sleep(time.Duration(attempt) * 25 * time.Millisecond)
 	}
 	return out, err
+}
+
+// isBdBatchApplyCapabilityRefusal reports whether bd refused `bd create
+// --graph` because the server of its `bd connect` (http) workspace does not
+// advertise the batch-apply operation, or a batch-apply capability the plan
+// needs. A Beads Cloud cell is such a server: it serves no atomic
+// multi-record write, so it never advertises issues.batchApply.
+//
+// bd's http client checks the server's advertised capabilities before it
+// dials, so this refusal writes nothing, and the same beads can still be
+// created one at a time (ErrGraphApplyUnsupported).
+//
+// It matches bd's text because no sentinel crosses the subprocess boundary,
+// the same way isBdBlockedUnsupported does. It requires a batch-apply
+// capability token, so a refusal naming any other capability (one that a
+// one-at-a-time create would need too) stays an ordinary failure. The
+// shapes, from bd 1.4:
+//
+//   - the handshake's refusal: `bd serve at <url> (bd_version <v>) does not
+//     advertise capability "issues.batchApply", which applyBatch requires`;
+//   - the http store's refusal of a sub-capability: `operation
+//     "BatchApplier.ApplyBatch" not supported by the http backend (capability
+//     "issues.batchApply.depAddLineage" not advertised by bd serve at <url>)`;
+//   - a command-level refusal: `... requires server capability
+//     "issues.batchApply"; bd serve at <url> does not advertise it`.
+func isBdBatchApplyCapabilityRefusal(text string) bool {
+	msg := strings.ToLower(text)
+	if !strings.Contains(msg, "issues.batchapply") {
+		return false
+	}
+	return strings.Contains(msg, "does not advertise capability") ||
+		strings.Contains(msg, "requires server capability") ||
+		(strings.Contains(msg, "not supported by the http backend") && strings.Contains(msg, "not advertised by bd serve"))
 }
 
 func graphStorageFlags(storage StorageClass) (ephemeral bool, noHistory bool, err error) {
