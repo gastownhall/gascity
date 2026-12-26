@@ -9,6 +9,7 @@ usage: scripts/test-local-parallel <fast|cmd-gc-process|integration|full>
 Environment:
   LOCAL_TEST_JOBS        max concurrent jobs (default: CPU-and-memory-aware)
   CMD_GC_PROCESS_TOTAL  cmd/gc shard count (default: 6)
+  UNIT_CORE_TOTAL       unit-core shard count (default: 4)
   GC_TEST_INNER_P        override the per-job GOFLAGS=-p= value (default:
                          outer job budget divided across concurrent jobs)
   GO_TEST_TIMEOUT       per-package go test budget, <n>s|m|h (default: 20m)
@@ -89,6 +90,7 @@ unset GC_DOLT_PORT BEADS_DOLT_SERVER_PORT
 
 local_jobs="${LOCAL_TEST_JOBS:-$("$repo_root/scripts/test-local-job-count")}"
 cmd_gc_total="${CMD_GC_PROCESS_TOTAL:-6}"
+unit_core_total="${UNIT_CORE_TOTAL:-4}"
 
 # One per-package go test budget for the unit sweep and the cmd/gc shards. The
 # fan-out runs LOCAL_TEST_JOBS heavyweight test binaries at once, so a package's
@@ -110,6 +112,10 @@ if ! [[ "$local_jobs" =~ ^[0-9]+$ && "$local_jobs" -gt 0 ]]; then
 fi
 if ! [[ "$cmd_gc_total" =~ ^[0-9]+$ && "$cmd_gc_total" -gt 0 ]]; then
   echo "CMD_GC_PROCESS_TOTAL must be a positive integer" >&2
+  exit 1
+fi
+if ! [[ "$unit_core_total" =~ ^[0-9]+$ && "$unit_core_total" -gt 0 ]]; then
+  echo "UNIT_CORE_TOTAL must be a positive integer" >&2
   exit 1
 fi
 if ! [[ "$go_test_timeout" =~ ^[0-9]+[smh]$ ]]; then
@@ -141,8 +147,24 @@ add_fsys_compile_job() {
 # timeout budget. Package parallelism is bounded separately for every job by the
 # GOFLAGS -p export below (ga-04m84s), so it is not pinned on this command.
 add_unit_core_job() {
-  add_job "unit-core" \
-    "GC_FAST_UNIT=1 go test -count=1 -timeout ${go_test_timeout} \$(go list ./... | grep -v '^github.com/gastownhall/gascity/cmd/gc$')"
+  local i command
+  for ((i = 1; i <= unit_core_total; i++)); do
+    command="set -o pipefail
+    if ! package_list=\$(go list ./... | LC_ALL=C sort); then
+      echo 'unit-core: go list failed' >&2; exit 1
+    fi
+    packages=(); index=0
+    while IFS= read -r package; do
+      [[ -z \$package || \$package == github.com/gastownhall/gascity/cmd/gc ]] && continue
+      if (( index % ${unit_core_total} == ${i} - 1 )); then packages+=(\"\$package\"); fi
+      index=\$((index + 1))
+    done <<< \"\$package_list\"
+    if (( index == 0 )); then echo 'unit-core: no packages enumerated' >&2; exit 1; fi
+    if (( \${#packages[@]} > 0 )); then
+      GC_FAST_UNIT=1 go test -count=1 -timeout ${go_test_timeout} \"\${packages[@]}\"
+    fi"
+    add_job "unit-core-${i}-of-${unit_core_total}" "$command"
+  done
 }
 
 # Runs as a direct shell job rather than through a `go test` wrapper because a
