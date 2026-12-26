@@ -103,8 +103,8 @@ func closedSnapshots(emitter *emittingClassStore, ids []string, before map[strin
 			}
 			bead.Needs = nil
 		case edges.refused:
-			// The store refused the batch for its credential or its rate; one
-			// read per bead would earn the same refusal once per bead. The row
+			// The request itself failed (refused, a server error, unreachable);
+			// one read per bead would fail the same way once per bead. The row
 			// goes out with its edges unconfirmed, as a failed per-bead read
 			// would leave it.
 		default:
@@ -117,8 +117,8 @@ func closedSnapshots(emitter *emittingClassStore, ids []string, before map[strin
 
 // downEdgesRead is the DOWN edges of a set of beads. answered names the beads
 // the read covered, with or without edges; a bead it does not name was not
-// read, and its edges are still unknown. refused reports that the store
-// refused the batched read for its credential or its rate, so no bead is to be
+// read, and its edges are still unknown. refused reports that the batched
+// request itself failed (beads.ErrDepListBatchRefused), so no bead is to be
 // read on its own either.
 type downEdgesRead struct {
 	deps     map[string][]beads.Dep
@@ -218,10 +218,11 @@ func withConfirmedEdgesBatch(emitter *emittingClassStore, rows []beads.Bead) []b
 // beads were just read back, so an id the batch answered nothing for has no
 // edges.
 //
-// refused reports a read the store refused for its credential or its rate
-// (beads.ErrDepListBatchRefused). The caller then must not confirm each bead on
-// its own: under a rate limit that turns one refused request into one per
-// bead, against the same store, each refused the same way.
+// refused reports a read whose request itself failed
+// (beads.ErrDepListBatchRefused): refused for its credential or its rate,
+// failed by the server, or never answered. The caller then must not confirm
+// each bead on its own: under a rate limit that turns one refused request into
+// one per bead, against the same store, each failing the same way.
 func batchDownEdges(store beads.Store, ids []string) (edges map[string][]beads.Dep, batched, refused bool) {
 	lister, ok := store.(beads.DependencyBatchLister)
 	if !ok || len(ids) < 2 {
