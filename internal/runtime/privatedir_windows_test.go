@@ -200,6 +200,48 @@ func TestEnsurePrivateDirTightensAPreExistingWideDirectory(t *testing.T) {
 	assertOwnerOnly(t, "tightened directory", dirDACL(t, dir), sid, true)
 }
 
+// TestEnsurePrivateDirLeavesAnOwnerOnlyDirectoryAlone covers the repeat call.
+// Setting a DACL on a directory makes Windows re-propagate inheritance to the
+// entries beneath it, which on a root holding thousands of session directories
+// took a large fraction of a second per call. A directory already owner-only
+// must be confirmed without being rewritten; a widened one must still be
+// narrowed.
+func TestEnsurePrivateDirLeavesAnOwnerOnlyDirectoryAlone(t *testing.T) {
+	sid := currentSID(t)
+	root := filepath.Join(t.TempDir(), "root")
+	var applied []string
+	testHookPrivateDirDACLApplied = func(path string) { applied = append(applied, path) }
+	t.Cleanup(func() { testHookPrivateDirDACLApplied = nil })
+
+	if err := EnsurePrivateDir(root); err != nil {
+		t.Fatalf("EnsurePrivateDir: %v", err)
+	}
+	if len(applied) != 1 || applied[0] != root {
+		t.Fatalf("DACL applied to %v on creation, want exactly the new %q", applied, root)
+	}
+	if err := EnsurePrivateDir(filepath.Join(root, "session")); err != nil {
+		t.Fatalf("EnsurePrivateDir(child): %v", err)
+	}
+	applied = nil
+
+	if err := EnsurePrivateDir(root); err != nil {
+		t.Fatalf("EnsurePrivateDir on an owner-only directory: %v", err)
+	}
+	if len(applied) != 0 {
+		t.Fatalf("EnsurePrivateDir rewrote the DACL of %v, which was already owner-only", applied)
+	}
+	assertOwnerOnly(t, "unchanged directory", dirDACL(t, root), sid, true)
+
+	grantEveryone(t, root, "(OI)(CI)F")
+	if err := EnsurePrivateDir(root); err != nil {
+		t.Fatalf("EnsurePrivateDir on a widened directory: %v", err)
+	}
+	if len(applied) != 1 || applied[0] != root {
+		t.Fatalf("DACL applied to %v, want exactly the widened %q", applied, root)
+	}
+	assertOwnerOnly(t, "re-tightened directory", dirDACL(t, root), sid, true)
+}
+
 // TestEnsurePrivateDirNeverReportsAWideDirectoryAtThePathSecured is the leaf
 // that moved while it was tightened: renamed away once opened, with a wide
 // directory put at its name, so the call narrowed the renamed one and returned

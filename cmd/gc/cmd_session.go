@@ -25,7 +25,6 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/session/lanesubmit"
-	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/telemetry"
 	workdirutil "github.com/gastownhall/gascity/internal/workdir"
 	"github.com/gastownhall/gascity/internal/worker"
@@ -1787,7 +1786,10 @@ func newSessionAttachCmd(stdout, stderr io.Writer) *cobra.Command {
 		Short: "Attach to (or resume) a chat session",
 		Long: `Attach to a running session or resume a suspended one.
 
-If the session is active with a live tmux session, reattaches.
+If the session is active with a live runtime session, reattaches: in
+tmux that is the tmux session; on the herdr provider it focuses the
+session's tab and opens herdr's full UI on this terminal, so mouse
+select, copy and link clicks work.
 If the session is not running while the city's controller runs,
 asks the controller to start it (as "gc session wake" does), waits
 up to --wait-timeout for it to run, then attaches; the runtime is
@@ -1796,7 +1798,7 @@ start it (its agent, rig or city is suspended, for one), attach
 exits non-zero with the reason. A session no configured agent runs
 (a provider session) is one the controller never starts, so it is
 resumed here. With no controller running, a suspended session or
-one whose tmux session died is resumed here using the provider's
+one whose runtime session died is resumed here using the provider's
 resume mechanism (if supported) or restarted.
 
 With --no-start, attach only to a running session: a session that
@@ -2059,8 +2061,8 @@ func buildResumeCommand(cityPath string, cfg *config.City, info session.Info, se
 		command := resolved.CommandString()
 		resumeCommand := resolved.ResumeCommand
 		appendDefaultArgs := func() {
-			if defaultArgs := resolved.ResolveDefaultArgs(); len(defaultArgs) > 0 {
-				command = command + " " + shellquote.Join(defaultArgs)
+			if template, err := config.ProviderTemplateCommand(resolved, "", nil, nil); err == nil {
+				command = template
 			}
 		}
 		if overrides, err := session.ParseTemplateOverrides(metadata); err == nil {
@@ -2156,8 +2158,11 @@ func newSessionSuspendCmd(stdout, stderr io.Writer) *cobra.Command {
 When a controller manages the city, suspend records an operator hold and
 returns without waiting: the controller stops the runtime process when it
 drains the hold, so the runtime can still be running when the command exits.
-A "gc session wake" before that stop cancels the suspend and the runtime keeps
-running. Without a controller, suspend stops the runtime process itself.
+A "gc session wake" before that stop cancels the suspend, and the runtime keeps
+running when the wake is allowed to start the session. If a gate stops the
+session from starting (a suspended city, rig or agent, for example), the
+controller can still stop the runtime. Without a controller, suspend stops the
+runtime process itself.
 
 Accepts a session ID (e.g., gc-42) or session alias (e.g., mayor).`,
 		Args: cobra.ExactArgs(1),

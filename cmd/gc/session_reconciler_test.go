@@ -295,6 +295,7 @@ func (p *lateSuccessStartProvider) Start(ctx context.Context, name string, cfg r
 // reconcilerTestEnv holds common test infrastructure.
 type reconcilerTestEnv struct {
 	store        beads.Store
+	rigStores    map[string]beads.Store
 	sp           *runtime.Fake
 	dt           *drainTracker
 	clk          *clock.Fake
@@ -490,7 +491,7 @@ func (e *reconcilerTestEnv) reconcileWithPoolDesiredAndDrainOps(sessions []beads
 	cfgNames := configuredSessionNames(e.cfg, "", e.store)
 	return reconcileSessionBeadsAtPath(
 		context.Background(), e.city, sessions, e.desiredState, cfgNames, e.cfg, e.sp,
-		e.store, dops, nil, nil, nil, e.dt, poolDesired, false, nil, "",
+		e.store, dops, nil, e.rigStores, nil, e.dt, poolDesired, false, nil, "",
 		nil, e.clk, e.rec, 0, 0, &e.stdout, &e.stderr,
 		e.startOptions...,
 	)
@@ -1031,13 +1032,17 @@ func TestReconcileSessionBeads_DrainAckMarksStopPendingAndStopsAsync(t *testing.
 		t.Fatal("reconcile blocked on provider Stop; drain-ack stop must be async")
 	}
 
-	select {
-	case name := <-sp.stopStarted:
-		if name != "worker" {
-			t.Fatalf("Stop called for %q, want worker", name)
+	var name string
+	awaitCond(t, func() bool {
+		select {
+		case name = <-sp.stopStarted:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("async Stop was not started")
+	}, "async Stop to start")
+	if name != "worker" {
+		t.Fatalf("Stop called for %q, want worker", name)
 	}
 
 	got, err := env.store.Get(session.ID)
@@ -1277,11 +1282,14 @@ func TestQueueDrainAckAsyncStopTracksShutdownWait(t *testing.T) {
 	tracker := &asyncStartTracker{}
 	queueDrainAckAsyncStop(city, store, sp, &config.City{}, drainAckStopPendingForTest(t, store, "gc-worker", "worker", ""), "worker", nil, tracker, nil, &stderr)
 
-	select {
-	case <-sp.stopStarted:
-	case <-time.After(time.Second):
-		t.Fatal("async drain-ack stop did not start")
-	}
+	awaitCond(t, func() bool {
+		select {
+		case <-sp.stopStarted:
+			return true
+		default:
+			return false
+		}
+	}, "async drain-ack stop to start")
 
 	if tracker.wait(10 * time.Millisecond) {
 		t.Fatal("async drain-ack stop tracker reported drained while Stop is blocked")
@@ -1320,18 +1328,24 @@ func TestQueueDrainAckAsyncStopDedupScopedToTracker(t *testing.T) {
 	// their runtime names are locked per city.
 	cityA, cityB, storeB := t.TempDir(), t.TempDir(), beads.NewMemStore()
 	queueDrainAckAsyncStop(cityA, store, first, &config.City{}, drainAckStopPendingForTest(t, store, "gc-worker", "worker", ""), "worker", nil, firstTracker, nil, &stderr)
-	select {
-	case <-first.stopStarted:
-	case <-time.After(time.Second):
-		t.Fatal("first async drain-ack stop did not start")
-	}
+	awaitCond(t, func() bool {
+		select {
+		case <-first.stopStarted:
+			return true
+		default:
+			return false
+		}
+	}, "first async drain-ack stop to start")
 
 	queueDrainAckAsyncStop(cityB, storeB, second, &config.City{}, drainAckStopPendingForTest(t, storeB, "gc-worker", "worker", ""), "worker", nil, secondTracker, nil, &stderr)
-	select {
-	case <-second.stopStarted:
-	case <-time.After(time.Second):
-		t.Fatal("second async drain-ack stop was suppressed by another tracker scope")
-	}
+	awaitCond(t, func() bool {
+		select {
+		case <-second.stopStarted:
+			return true
+		default:
+			return false
+		}
+	}, "second async drain-ack stop to start")
 	close(first.releaseStop)
 	firstReleased = true
 	close(second.releaseStop)
@@ -1354,11 +1368,14 @@ func TestQueueDrainAckAsyncStopRecoversStopPanic(t *testing.T) {
 	tracker := &asyncStartTracker{}
 	queueDrainAckAsyncStop(t.TempDir(), store, sp, &config.City{}, drainAckStopPendingForTest(t, store, "gc-worker", "worker", ""), "worker", nil, tracker, nil, &stderr)
 
-	select {
-	case <-sp.stopStarted:
-	case <-time.After(time.Second):
-		t.Fatal("async drain-ack stop did not start")
-	}
+	awaitCond(t, func() bool {
+		select {
+		case <-sp.stopStarted:
+			return true
+		default:
+			return false
+		}
+	}, "async drain-ack stop to start")
 	if !tracker.wait(time.Second) {
 		t.Fatal("async drain-ack stop tracker did not drain after Stop panic")
 	}
@@ -1592,11 +1609,14 @@ func TestCityRuntimeShutdownWaitsForTrackedAsyncDrainAckStopsBeforeStopSnapshot(
 	}
 	queueDrainAckAsyncStop(city, store, sp, cr.cfg, drainAckStopPendingForTest(t, store, "gc-worker", "worker", ""), "worker", nil, &cr.asyncStops, nil, &synchronizedBuffer{})
 
-	select {
-	case <-sp.stopStarted:
-	case <-time.After(time.Second):
-		t.Fatal("async drain-ack stop did not start")
-	}
+	awaitCond(t, func() bool {
+		select {
+		case <-sp.stopStarted:
+			return true
+		default:
+			return false
+		}
+	}, "async drain-ack stop to start")
 
 	shutdownDone := make(chan struct{})
 	go func() {
@@ -1609,11 +1629,7 @@ func TestCityRuntimeShutdownWaitsForTrackedAsyncDrainAckStopsBeforeStopSnapshot(
 	case <-time.After(25 * time.Millisecond):
 	}
 	close(sp.releaseStop)
-	select {
-	case <-shutdownDone:
-	case <-time.After(time.Second):
-		t.Fatal("shutdown did not finish after async drain-ack stop returned")
-	}
+	awaitClose(t, shutdownDone, "shutdown to finish after async drain-ack stop returned")
 }
 
 func TestFinalizeDrainAckStopPendingSessionsClosesStoppedPoolBeforeAllocation(t *testing.T) {
@@ -1646,6 +1662,30 @@ func TestFinalizeDrainAckStopPendingSessionsClosesStoppedPoolBeforeAllocation(t 
 	}
 	if got.Metadata["state"] != "drained" {
 		t.Fatalf("state = %q, want drained", got.Metadata["state"])
+	}
+}
+
+// TestFinalizeDrainAckStopPendingSessionsPrunesDrainedPoolSlotWorkerDir
+// (gascity#8093). The stop-pending pass closes a drain-acked, unnamed pool
+// seat and reclaims its clean, pushed worker_dir exactly once: a forced
+// removal from the rig root, as the pool-freeable close does.
+func TestFinalizeDrainAckStopPendingSessionsPrunesDrainedPoolSlotWorkerDir(t *testing.T) {
+	s := newDrainAckPruneSeat(t, nil)
+	store := beads.SessionStore{Store: s.env.store}
+
+	finalized := finalizeDrainAckStopPendingSessions(
+		s.fx.cityPath, s.env.cfg, s.env.sp, store, testSeatWork(s.fx.cityPath, s.env.cfg, store, nil), []sessionpkg.Info{s.env.sessionInfo(s.id)},
+		newFakeDrainOps(), s.env.dt, nil, s.env.clk, s.env.rec, &s.env.stderr,
+	)
+	if finalized != 1 {
+		t.Fatalf("finalized = %d, want 1", finalized)
+	}
+	if status, state := s.status(t); status != "closed" || state != "drained" {
+		t.Fatalf("status/state = %q/%q, want closed/drained", status, state)
+	}
+	if len(s.removes) != 1 || s.removes[0] != s.fx.workerDir || !s.rig.removedForce {
+		t.Fatalf("rig-root removals = %q (force %v), want exactly [%s] forced; stderr=%s",
+			s.removes, s.rig.removedForce, s.fx.workerDir, s.env.stderr.String())
 	}
 }
 
@@ -5569,11 +5609,7 @@ func TestReconcileSessionBeads_DrainAckStopFailurePreservesMetadata(t *testing.T
 	if woken != 0 {
 		t.Fatalf("woken = %d, want 0", woken)
 	}
-	select {
-	case <-stopCalled:
-	case <-time.After(time.Second):
-		t.Fatal("async Stop was not called")
-	}
+	awaitClose(t, stopCalled, "async Stop to be called")
 	deadline := time.Now().Add(time.Second)
 	for !strings.Contains(stderr.String(), "session reconciler: async drain-ack stop worker: stop failed: session unavailable") && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
@@ -7067,6 +7103,70 @@ func TestReconcilerSilentRebaselineOnVersionMismatch(t *testing.T) {
 	}
 }
 
+// TestReconcilerSilentRebaselineOnFingerprintVersionBump is a regression test
+// for ga-d9y4nr, modeled on the ga-zfm/v4 precedent's own test shape directly
+// above (TestReconcilerSilentRebaselineOnVersionMismatch). This bead bumps
+// FingerprintVersion v7->v8, so a started_config_hash stamped with the now-
+// retired "v7:" prefix — what every session running before the fix has
+// stored — must be treated as legacy/mismatched and silently rebaselined,
+// the same as any other version-prefix mismatch. On unpatched code
+// (FingerprintVersion still "v7") the stored "v7:" hash matches the current
+// version, so IsLegacyOrMismatchedVersion does not flag it: the reconciler
+// compares it as same-version drift instead (TestReconcilerStillDrainsOnSameVersionRealDrift's
+// case) and drains the session. RED until the version bump lands.
+func TestReconcilerSilentRebaselineOnFingerprintVersionBump(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	env.addDesired("worker", "worker", true)
+	rec := events.NewFake()
+	env.rec = rec
+	session := env.createSessionBead("worker", "worker")
+	env.markSessionActive(&session)
+
+	// A hash stamped by a binary at the retired "v7" FingerprintVersion.
+	staleCore := "v7:" + strings.Repeat("a", 64)
+	staleLive := "v7:" + strings.Repeat("b", 64)
+	env.setSessionMetadata(&session, map[string]string{
+		"started_config_hash": staleCore,
+		"started_live_hash":   staleLive,
+		"live_hash":           staleLive,
+		"core_hash_breakdown": `{"version":"v7","fields":{"Command":"old"}}`,
+	})
+
+	env.reconcile([]beads.Bead{session})
+
+	if ds := env.dt.get(session.ID); ds != nil {
+		t.Fatalf("expected no drain when rebaselining a v7-prefixed hash after the FingerprintVersion bump, got %+v; stderr=%s", ds, env.stderr.String())
+	}
+	for _, e := range rec.Events {
+		if e.Type == events.SessionDraining {
+			t.Errorf("unexpected SessionDraining event recorded for v7->v8 silent rebaseline: %+v", e)
+		}
+	}
+
+	got, err := env.store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("Get session: %v", err)
+	}
+	expectedCore := runtime.CoreFingerprint(runtime.Config{Command: "test-cmd"})
+	expectedLive := runtime.LiveFingerprint(runtime.Config{Command: "test-cmd"})
+	if got.Metadata["started_config_hash"] != expectedCore {
+		t.Errorf("started_config_hash = %q, want rebaseline to %q", got.Metadata["started_config_hash"], expectedCore)
+	}
+	if got.Metadata["started_live_hash"] != expectedLive {
+		t.Errorf("started_live_hash = %q, want rebaseline to %q", got.Metadata["started_live_hash"], expectedLive)
+	}
+	if got.Metadata["live_hash"] != expectedLive {
+		t.Errorf("live_hash = %q, want rebaseline to %q", got.Metadata["live_hash"], expectedLive)
+	}
+	if got.Metadata["core_hash_breakdown"] == `{"version":"v7","fields":{"Command":"old"}}` {
+		t.Errorf("core_hash_breakdown was not rebaselined, still: %q", got.Metadata["core_hash_breakdown"])
+	}
+	if got.Metadata["core_hash_breakdown"] == "" {
+		t.Errorf("core_hash_breakdown was cleared but should be rebaselined to current breakdown")
+	}
+}
+
 // TestReconcilerStillDrainsOnSameVersionRealDrift enforces ga-s760.1 FR-4:
 // the silent rebaseline path must NOT swallow real drift. When stored and
 // current hashes share the current version prefix but differ in the hex
@@ -8547,7 +8647,7 @@ func TestResolvePreservedConfiguredNamedSessionTemplate_StoreOnlyClosedDuplicate
 	closedTwin.ID = "closed-twin"
 	closedTwin.Closed = true
 
-	preservedTP, _, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, []sessionpkg.Info{closedTwin, sessionInfo}, sessionInfo, env.clk, io.Discard)
+	preservedTP, _, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, nil, []sessionpkg.Info{closedTwin, sessionInfo}, sessionInfo, env.clk, io.Discard)
 	if err != nil {
 		t.Fatalf("resolve preserved named session: %v", err)
 	}
@@ -8590,7 +8690,7 @@ func TestResolvePreservedConfiguredNamedSessionTemplate_ClearsStaleTriggerStamp(
 	})
 	sessionInfo := env.sessionInfo(session.ID)
 
-	preservedTP, preservedInfo, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
+	preservedTP, preservedInfo, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, nil, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
 	if err != nil {
 		t.Fatalf("resolve preserved named session: %v", err)
 	}
@@ -8630,7 +8730,7 @@ func TestResolvePreservedConfiguredNamedSessionTemplate_SurvivingStampCarriesOnl
 	})
 	sessionInfo := env.sessionInfo(session.ID)
 
-	preservedTP, preservedInfo, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
+	preservedTP, preservedInfo, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, nil, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
 	if err != nil {
 		t.Fatalf("resolve preserved named session: %v", err)
 	}
@@ -8662,7 +8762,7 @@ func TestReconcileSessionBeads_PreservedRunningNamedSessionStillIdleDrains(t *te
 		namedSessionModeMetadata:     "on_demand",
 	})
 	sessionInfo := env.sessionInfo(session.ID)
-	preservedTP, _, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
+	preservedTP, _, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, nil, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
 	if err != nil {
 		t.Fatalf("resolve preserved named session: %v", err)
 	}
@@ -14484,10 +14584,19 @@ func TestResolveSessionCommand(t *testing.T) {
 		}
 	})
 
-	t.Run("first start without SessionIDFlag falls back to resume", func(t *testing.T) {
+	t.Run("first start without SessionIDFlag resumes a saved key", func(t *testing.T) {
 		noSessionID := &config.ResolvedProvider{ResumeFlag: "--resume"}
 		got := resolveSessionCommand("agent run", "key-1", "", noSessionID, true, false)
 		want := "agent run --resume key-1"
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("first start without SessionIDFlag or a saved key keeps launch command", func(t *testing.T) {
+		noSessionID := &config.ResolvedProvider{ResumeFlag: "--resume"}
+		got := resolveSessionCommand("agent run", "", "", noSessionID, true, false)
+		want := "agent run"
 		if got != want {
 			t.Errorf("got %q, want %q", got, want)
 		}
@@ -15597,7 +15706,7 @@ func namedEnvDriftCity(shape namedEnvDriftShape, rigPath, mode, value string) *c
 func namedEnvDriftTemplate(t *testing.T, env *reconcilerTestEnv, cfg *config.City, identity, id string) TemplateParams {
 	t.Helper()
 	info := env.sessionInfo(id)
-	tp, _, err := resolvePreservedConfiguredNamedSessionTemplate(env.city, cfg.Workspace.Name, cfg, env.sp, env.store, []sessionpkg.Info{info}, info, env.clk, io.Discard)
+	tp, _, err := resolvePreservedConfiguredNamedSessionTemplate(env.city, cfg.Workspace.Name, cfg, env.sp, env.store, nil, []sessionpkg.Info{info}, info, env.clk, io.Discard)
 	if err != nil {
 		t.Fatalf("resolving named session %q: %v", identity, err)
 	}
@@ -15619,6 +15728,7 @@ func setupAliveNamedEnvDriftSession(t *testing.T, env *reconcilerTestEnv, shape 
 	}
 	rigPath := t.TempDir()
 	env.cfg = namedEnvDriftCity(shape, rigPath, mode, "v2")
+	env.rigStores = map[string]beads.Store{"rig-0": beads.NewMemStore()}
 	startedCfg := namedEnvDriftCity(shape, rigPath, mode, startedValue)
 
 	sessionName := config.NamedSessionRuntimeName(env.cfg.Workspace.Name, env.cfg.Workspace, shape.identity)
@@ -15958,5 +16068,128 @@ func TestReconcileSessionBeads_AsleepGenericRigNamedSessionDriftRepair(t *testin
 	}
 	if got.Metadata["pending_create_claim"] != "" {
 		t.Fatalf("pending_create_claim = %q, want cleared after asleep config-drift repair", got.Metadata["pending_create_claim"])
+	}
+}
+
+// retainedNamedPane models tmux's remain-on-exit behavior: the name remains
+// occupied but IsRunning reports false. A normal Start recycles that corpse,
+// as tmux's ensureFreshSession does; a failing Start leaves it in place.
+type retainedNamedPane struct {
+	*runtime.Fake
+	name      string
+	corpse    atomic.Bool
+	starts    atomic.Int32
+	failStart bool
+	deadErr   error
+}
+
+func (p *retainedNamedPane) IsRunning(name string) bool {
+	return (name != p.name || !p.corpse.Load()) && p.Fake.IsRunning(name)
+}
+
+func (p *retainedNamedPane) ProcessAlive(name string, processes []string) bool {
+	return (name != p.name || !p.corpse.Load()) && p.Fake.ProcessAlive(name, processes)
+}
+
+func (p *retainedNamedPane) IsDeadRuntimeSession(name string) (bool, error) {
+	return name == p.name && p.corpse.Load(), p.deadErr
+}
+
+func (p *retainedNamedPane) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	p.starts.Add(1)
+	if p.failStart {
+		return errors.New("start refused")
+	}
+	if name == p.name && p.corpse.Load() {
+		if cfg.FreshOnly {
+			return runtime.ErrSessionExists
+		}
+		if err := p.Fake.Stop(name); err != nil {
+			return err
+		}
+		p.corpse.Store(false)
+	}
+	if err := p.Fake.Start(ctx, name, cfg); err != nil {
+		return err
+	}
+	return p.SetMeta(name, "GC_INSTANCE_TOKEN", cfg.Env["GC_INSTANCE_TOKEN"])
+}
+
+func (p *retainedNamedPane) Stop(name string) error {
+	if name == p.name {
+		p.corpse.Store(false)
+	}
+	return p.Fake.Stop(name)
+}
+
+func TestReconcileSessionBeads_AlwaysNamedDeadPane(t *testing.T) {
+	for _, failStart := range []bool{false, true} {
+		label := "recovers"
+		if failStart {
+			label = "start_fails"
+		}
+		t.Run(label, func(t *testing.T) {
+			env, identity, name := namedSessionEnv(t, "")
+			env.cfg.NamedSessions[0].Mode = "always"
+			env.desiredState[name] = TemplateParams{Command: "true", SessionName: name, TemplateName: "keeper", ConfiguredNamedIdentity: identity, ConfiguredNamedMode: "always"}
+			row := env.createSessionBead(name, "keeper")
+			env.setSessionMetadata(&row, map[string]string{
+				namedSessionMetadataKey: "true", namedSessionIdentityMetadata: identity,
+				namedSessionModeMetadata: "always", "state": "active",
+				"last_woke_at": env.clk.Now().Add(-time.Hour).Format(time.RFC3339),
+			})
+			p := &retainedNamedPane{Fake: runtime.NewFake(), name: name, failStart: failStart}
+			if err := p.Fake.Start(context.Background(), name, runtime.Config{Command: "true"}); err != nil {
+				t.Fatal(err)
+			}
+			p.corpse.Store(true)
+			if err := p.SetMeta(name, "GC_INSTANCE_TOKEN", row.Metadata["instance_token"]); err != nil {
+				t.Fatal(err)
+			}
+
+			for tick := 0; tick < 6; tick++ {
+				current, err := env.store.Get(row.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reconcileSessionBeadsAtPath(context.Background(), env.city, []beads.Bead{current}, env.desiredState,
+					configuredSessionNames(env.cfg, "", env.store), env.cfg, p, env.store, nil, nil, nil, nil,
+					env.dt, map[string]int{"keeper": 1}, false, nil, "", nil, env.clk, env.rec, 0, 0,
+					&env.stdout, &env.stderr, env.startOptions...)
+				env.clk.Advance(time.Minute)
+				if p.starts.Load() > 0 {
+					break
+				}
+			}
+			final, err := env.store.Get(row.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.starts.Load() == 0 {
+				t.Fatalf("no Start attempted after six ticks; state=%q stderr=%s", final.Metadata["state"], &env.stderr)
+			}
+			if final.Status != "open" {
+				t.Fatalf("status=%q, want open", final.Status)
+			}
+			if failStart {
+				if final.Metadata["state"] == "active" || final.Metadata["state"] == "awake" {
+					t.Fatalf("state=%q after failed Start over dead pane; stderr=%s", final.Metadata["state"], &env.stderr)
+				}
+				return
+			}
+			if p.corpse.Load() || !p.IsRunning(name) {
+				t.Fatalf("runtime was not replaced; stderr=%s", &env.stderr)
+			}
+			token, err := p.GetMeta(name, "GC_INSTANCE_TOKEN")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if token == "" || token != final.Metadata["instance_token"] {
+				t.Fatalf("runtime token=%q, row token=%q", token, final.Metadata["instance_token"])
+			}
+			if final.Metadata["state"] != "active" && final.Metadata["state"] != "awake" {
+				t.Fatalf("state=%q, want running; stderr=%s", final.Metadata["state"], &env.stderr)
+			}
+		})
 	}
 }

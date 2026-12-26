@@ -18,6 +18,7 @@ pnpm_lock_in_sync_test(
 )
 
 exports_files([
+    "package-lock.json",
     "package.json",
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",

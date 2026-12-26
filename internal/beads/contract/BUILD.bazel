@@ -23,6 +23,7 @@ go_library(
     deps = [
         "//internal/beadmeta",
         "//internal/fsys",
+        "//internal/pathutil",
         "//internal/pidutil",
         "@com_github_burntsushi_toml//:toml",
         "@com_github_steveyegge_beads//backend",
@@ -56,6 +57,7 @@ go_test(
         "mode_test.go",
         "preflight_bdcontext_skip_test.go",
         "preflight_checker_test.go",
+        "preflight_series_floor_test.go",
         "preflight_test.go",
         "remote_backends_test.go",
         "shared_server_test.go",

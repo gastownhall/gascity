@@ -145,7 +145,7 @@ func TestProductMetricsTesthookProfileIsFocusedAndRequired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const owners = "TestProductMetricsTaggedBinaryProcessContracts|TestProductMetricsTesthookEndpointAcceptsOnlyLoopbackHTTPS|TestProductMetricsTaggedRunnerReadsInjectionOnlyAtInvocation|TestProductMetricsTesthookCAReadIsBounded|TestProductMetricsTaggedProcessFixtureIsEnabled|TestProductMetricsTestOnlyCensusEscapeIsNarrow"
+	const owners = "TestProductMetricsTaggedBinaryProcessContracts|TestProductMetricsTesthookEndpointAcceptsOnlyLoopbackHTTPS|TestProductMetricsTaggedRunnerReadsInjectionOnlyAtInvocation|TestProductMetricsTesthookCAReadIsBounded|TestProductMetricsTaggedProcessFixtureIsEnabled|TestProductMetricsTestOnlyCensusEscapeIsNarrow|TestProductMetricsControlPTYPeer"
 	focusedRecipe := regexp.MustCompile(`(?m)^test-productmetrics-testhook:\n\t([^\n]+)$`).FindStringSubmatch(string(makefile))
 	if len(focusedRecipe) != 2 {
 		t.Fatal("Makefile has no single-command test-productmetrics-testhook target")
@@ -427,11 +427,54 @@ func TestMacAcceptanceRetainsExternalBdContract(t *testing.T) {
 	}
 }
 
-// TestMacRegressionGateCentralizesTierRouting asserts the new centralized
+// TestMacTestStepsCarryRunIdentityIntoTheWrapper pins ga-0h0f5s5s: the Mac unit
+// and cmd/gc shard steps run behind make's env -i allowlist, so the run id,
+// attempt and job reach scripts/go-test-observable (and its identity line)
+// only through EXTRA_TEST_ENV. The unit sweep calls the wrapper directly and
+// names OBSERVABLE_*; the shard runner derives those from GITHUB_*.
+func TestMacTestStepsCarryRunIdentityIntoTheWrapper(t *testing.T) {
+	wf := readCriticalPathWorkflow(t, "mac-regression.yml")
+	for _, tc := range []struct {
+		job, step string
+		want      []string
+	}{
+		{"mac-unit", "Run make test-mac", []string{
+			`OBSERVABLE_RUN_ID="$${GITHUB_RUN_ID}"`,
+			`OBSERVABLE_RUN_ATTEMPT="$${GITHUB_RUN_ATTEMPT}"`,
+			`OBSERVABLE_JOB="$${GITHUB_JOB}"`,
+		}},
+		{"mac-cmd-gc-process", "Run cmd/gc process shard", []string{
+			`GITHUB_RUN_ID="$${GITHUB_RUN_ID}"`,
+			`GITHUB_RUN_ATTEMPT="$${GITHUB_RUN_ATTEMPT}"`,
+			`GITHUB_JOB="$${GITHUB_JOB}"`,
+		}},
+	} {
+		var found bool
+		for _, step := range wf.Jobs[tc.job].Steps {
+			if step.Name != tc.step {
+				continue
+			}
+			found = true
+			for _, want := range tc.want {
+				if !strings.Contains(step.Env["EXTRA_TEST_ENV"], want) {
+					t.Errorf("%s step %q EXTRA_TEST_ENV = %q, want it to carry %s", tc.job, tc.step, step.Env["EXTRA_TEST_ENV"], want)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s has no step %q", tc.job, tc.step)
+		}
+	}
+}
+
+// TestMacRegressionGateCentralizesTierRouting asserts the centralized
 // `gate` job (ga-hd99jq D1 / ga-n7ef4e): it always runs (no `if:`, so an
-// all-skipped workflow run can no longer happen), computes one reason string
-// plus the three tier booleans other jobs key off of, and mirrors
-// review-formulas.yml's own paths-filter + decision-step shape.
+// all-skipped workflow run can no longer happen) and computes one reason
+// string plus the three tier booleans other jobs key off of. It branches on
+// schedule, workflow_dispatch (full/needs-mac/smoke), pull_request and
+// merge_group. A pull request is routed by its label and base branch,
+// whatever its diff, so the gate has no paths-filter step, and its decision
+// reads only the event payload, so the gate checks nothing out.
 func TestMacRegressionGateCentralizesTierRouting(t *testing.T) {
 	wf := readCriticalPathWorkflow(t, "mac-regression.yml")
 
@@ -462,50 +505,28 @@ func TestMacRegressionGateCentralizesTierRouting(t *testing.T) {
 		}
 	}
 
-	var filterStep, decideStep, checkoutStep ciCriticalPathStep
-	var hasFilter, hasDecide, hasCheckout bool
+	var decideStep ciCriticalPathStep
+	var hasDecide bool
 	for _, step := range gate.Steps {
 		if strings.HasPrefix(step.Uses, "actions/checkout@") {
-			checkoutStep, hasCheckout = step, true
+			t.Errorf("gate step %q checks out %q; the routing decision reads only the event payload", step.Name, step.With["ref"])
 		}
-		switch step.ID {
-		case "filter":
-			filterStep, hasFilter = step, true
-		case "gate":
+		if step.ID == "gate" {
 			decideStep, hasDecide = step, true
 		}
 	}
-	if !hasCheckout {
-		t.Fatal("gate job has no checkout step")
-	}
-	wantCheckoutWith := map[string]string{
-		"repository":          "${{ inputs.head_repo || github.repository }}",
-		"ref":                 "${{ inputs.head_sha || github.sha }}",
-		"persist-credentials": "false",
-	}
-	for name, want := range wantCheckoutWith {
-		if got := checkoutStep.With[name]; got != want {
-			t.Errorf("gate checkout with.%s = %q, want %q (every other mac-regression job pins the same head ref/repo and disables credential persistence; the gate job must not be the odd one out)", name, got, want)
-		}
-	}
-	if !hasFilter {
-		t.Fatal("gate job has no paths-filter step (id: filter)")
-	}
-	if !strings.Contains(filterStep.Uses, "dorny/paths-filter") {
-		t.Errorf("gate filter step uses = %q, want dorny/paths-filter (same tool review-formulas.yml uses)", filterStep.Uses)
-	}
-	// The filter's classification (docs-only or not) is pinned by
-	// TestMacRegressionGateClassifiesDocsOnlyDiffs.
 	if !hasDecide {
 		t.Fatal("gate job has no routing-decision step (id: gate)")
 	}
 
 	wantDecideEnv := map[string]string{
-		"EVENT_NAME":   "${{ github.event_name }}",
-		"SUITE_INPUT":  "${{ inputs.suite }}",
-		"PR_HEAD_REPO": "${{ github.event.pull_request.head.repo.full_name }}",
-		"PR_DRAFT":     "${{ github.event.pull_request.draft }}",
-		"NEEDS_LABEL":  "${{ contains(github.event.pull_request.labels.*.name, 'needs-mac') }}",
+		"EVENT_NAME":     "${{ github.event_name }}",
+		"SUITE_INPUT":    "${{ inputs.suite }}",
+		"PR_HEAD_REPO":   "${{ github.event.pull_request.head.repo.full_name }}",
+		"PR_DRAFT":       "${{ github.event.pull_request.draft }}",
+		"NEEDS_LABEL":    "${{ contains(github.event.pull_request.labels.*.name, 'needs-mac') }}",
+		"BASE_REF":       "${{ github.base_ref }}",
+		"DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
 	}
 	for name, want := range wantDecideEnv {
 		if got := decideStep.Env[name]; got != want {
@@ -525,6 +546,9 @@ func TestMacRegressionGateCentralizesTierRouting(t *testing.T) {
 		`"$PR_HEAD_REPO" != "${{ github.repository }}"`,
 		`"$PR_DRAFT" == "true"`,
 		`"$NEEDS_LABEL" == "true"`,
+		`"$BASE_REF" != "$DEFAULT_BRANCH"`,
+		`"$EVENT_NAME" == "merge_group"`,
+		`reason="merge_group: not a required check, no tier run"`,
 		`echo "run_smoke=$run_smoke"`,
 		`echo "run_full=$run_full"`,
 		`echo "run_review_formulas=$run_review_formulas"`,

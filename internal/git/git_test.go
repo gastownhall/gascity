@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/testutil"
 )
 
@@ -878,18 +879,25 @@ HEAD def456
 branch refs/heads/feature-1
 
 `
+	// Paths come back in pathutil's canonical form, which resolves symlinks on
+	// the nearest existing ancestor. For a fixed literal that form depends on
+	// the host (on macOS /home is a symlink to /System/Volumes/Data/home), so
+	// the expectation is canonicalized the same way: this test pins parsing,
+	// not the host's directory layout.
+	wantRepo := pathutil.NormalizePathForCompare("/home/user/repo")
+	wantWT := pathutil.NormalizePathForCompare("/home/user/repo-wt")
 	wts := parseWorktreeList(output)
 	if len(wts) != 2 {
 		t.Fatalf("len(worktrees) = %d, want 2", len(wts))
 	}
-	if wts[0].Path != "/home/user/repo" {
-		t.Errorf("wts[0].Path = %q, want %q", wts[0].Path, "/home/user/repo")
+	if wts[0].Path != wantRepo {
+		t.Errorf("wts[0].Path = %q, want %q", wts[0].Path, wantRepo)
 	}
 	if wts[0].Branch != "main" {
 		t.Errorf("wts[0].Branch = %q, want %q", wts[0].Branch, "main")
 	}
-	if wts[1].Path != "/home/user/repo-wt" {
-		t.Errorf("wts[1].Path = %q, want %q", wts[1].Path, "/home/user/repo-wt")
+	if wts[1].Path != wantWT {
+		t.Errorf("wts[1].Path = %q, want %q", wts[1].Path, wantWT)
 	}
 	if wts[1].Branch != "feature-1" {
 		t.Errorf("wts[1].Branch = %q, want %q", wts[1].Branch, "feature-1")
@@ -1119,5 +1127,28 @@ func TestDefaultBranchCtx_DeadlineDuringShowRefReturnsErrorNotMain(t *testing.T)
 	}
 	if n := strings.Count(calls, "show-ref"); n != 1 {
 		t.Fatalf("show-ref ran %d times, want 1: a done ctx must stop the loop at main\n%s", n, calls)
+	}
+}
+
+// TestCanonicalWorktreePath_ResolvesSymlinkedAncestorWithMissingLeaf pins
+// the ga-iawy13.7 canonical-path-at-ingest migration: canonicalWorktreePath
+// must resolve a not-yet-existing leaf reached through a symlinked ancestor
+// to the same canonical location pathutil would produce. The pre-migration
+// bare EvalSymlinks call falls back to the raw, unresolved input on
+// failure -- callers already have to re-normalize wt.Path through pathutil
+// themselves (cmd/gc/bead_worktree_reaper.go, checks_semantic.go) because of
+// this gap; migrating the source removes the need.
+func TestCanonicalWorktreePath_ResolvesSymlinkedAncestorWithMissingLeaf(t *testing.T) {
+	realDir := t.TempDir()
+	linkDir := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	viaLink := filepath.Join(linkDir, "missing-child")
+	want := filepath.Join(pathutil.NormalizePathForCompare(realDir), "missing-child")
+
+	if got := canonicalWorktreePath(viaLink); got != want {
+		t.Errorf("canonicalWorktreePath(%q) = %q, want %q", viaLink, got, want)
 	}
 }

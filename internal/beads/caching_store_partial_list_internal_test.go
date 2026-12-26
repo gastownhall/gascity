@@ -57,7 +57,7 @@ func TestCachingStorePartialPrimeDoesNotClaimCompleteNonclosedList(t *testing.T)
 func TestCachingStorePartialPrimeRefusesUnknownDependencyStatus(t *testing.T) {
 	t.Parallel()
 
-	backing := NewMemStore()
+	backing := unprojectedMemStore{NewMemStore()}
 	blocker, err := backing.Create(Bead{Title: "blocker"})
 	if err != nil {
 		t.Fatalf("Create(blocker): %v", err)

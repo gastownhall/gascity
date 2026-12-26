@@ -667,6 +667,75 @@ func TestSourceWorkflowCleanupCommandQuotesUntrustedArgs(t *testing.T) {
 	}
 }
 
+// TestPrintSourceWorkflowConflictCleanupMatchesRootShape pins ga-x9hgdu: the
+// hint must name a remedy that clears the roots it lists. `gc workflow
+// delete-source` finds roots by gc.source_bead_id, which a convoy-first launch
+// never stamps, so a convoy-tracked root needs `gc workflow delete <root>
+// --force` (the bare delete only previews).
+func TestPrintSourceWorkflowConflictCleanupMatchesRootShape(t *testing.T) {
+	const sourceCleanup = "gc workflow delete-source ga-src --store-ref rig:demo --apply"
+	for _, tc := range []struct {
+		name         string
+		err          *sourceworkflow.ConflictError
+		wantContains []string
+		wantAbsent   []string
+	}{
+		{
+			name: "convoy-tracked root only",
+			err: &sourceworkflow.ConflictError{
+				SourceBeadID:             "ga-src",
+				WorkflowIDs:              []string{"wf-9"},
+				ConvoyTrackedWorkflowIDs: []string{"wf-9"},
+			},
+			wantContains: []string{
+				"already has live workflow(s): wf-9",
+				"use --force to override, or gc workflow delete wf-9 --force to clean up",
+			},
+			wantAbsent: []string{"delete-source"},
+		},
+		{
+			name: "source-bead root only",
+			err: &sourceworkflow.ConflictError{
+				SourceBeadID: "ga-src",
+				WorkflowIDs:  []string{"wf-1"},
+			},
+			wantContains: []string{
+				"already has live workflow(s): wf-1",
+				"use --force to override, or " + sourceCleanup + " to clean up",
+			},
+			wantAbsent: []string{"gc workflow delete wf-"},
+		},
+		{
+			name: "both shapes",
+			err: &sourceworkflow.ConflictError{
+				SourceBeadID:             "ga-src",
+				WorkflowIDs:              []string{"wf-1", "wf-9"},
+				ConvoyTrackedWorkflowIDs: []string{"wf-9"},
+			},
+			wantContains: []string{
+				"already has live workflow(s): wf-1,wf-9",
+				sourceCleanup + "; gc workflow delete wf-9 --force",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			printSourceWorkflowConflict(&stderr, tc.err, "rig:demo")
+			out := stderr.String()
+			for _, want := range tc.wantContains {
+				if !strings.Contains(out, want) {
+					t.Errorf("output missing %q:\n%s", want, out)
+				}
+			}
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(out, absent) {
+					t.Errorf("output must not contain %q:\n%s", absent, out)
+				}
+			}
+		})
+	}
+}
+
 func TestDoSlingBeadToPool(t *testing.T) {
 	runner := newFakeRunner()
 	sp := runtime.NewFake()
@@ -5453,15 +5522,23 @@ func TestReloadControllerConfigUsesControllerReloadCommand(t *testing.T) {
 		t.Fatalf("reloadControllerConfig(): %v", err)
 	}
 
-	select {
-	case cmd := <-cmdCh:
-		if cmd != "reload\n" {
-			t.Fatalf("controller command = %q, want %q", cmd, "reload\n")
+	var cmd string
+	var acceptErr error
+	awaitCond(t, func() bool {
+		select {
+		case cmd = <-cmdCh:
+			return true
+		case acceptErr = <-errCh:
+			return true
+		default:
+			return false
 		}
-	case err := <-errCh:
-		t.Fatalf("controller accept/read: %v", err)
-	case <-time.After(1 * time.Second):
-		t.Fatal("timed out waiting for controller reload command")
+	}, "controller reload command arriving")
+	if acceptErr != nil {
+		t.Fatalf("controller accept/read: %v", acceptErr)
+	}
+	if cmd != "reload\n" {
+		t.Fatalf("controller command = %q, want %q", cmd, "reload\n")
 	}
 }
 
@@ -5506,15 +5583,23 @@ func TestPokeSupervisorReturnsWithoutWaitingForReloadAck(t *testing.T) {
 		t.Fatalf("pokeSupervisor() took %v, want it to return immediately after queueing reload", elapsed)
 	}
 
-	select {
-	case cmd := <-cmdCh:
-		if cmd != "reload\n" {
-			t.Fatalf("supervisor command = %q, want %q", cmd, "reload\n")
+	var cmd string
+	var acceptErr error
+	awaitCond(t, func() bool {
+		select {
+		case cmd = <-cmdCh:
+			return true
+		case acceptErr = <-errCh:
+			return true
+		default:
+			return false
 		}
-	case err := <-errCh:
-		t.Fatalf("supervisor accept/read: %v", err)
-	case <-time.After(1 * time.Second):
-		t.Fatal("timed out waiting for supervisor reload command")
+	}, "supervisor reload command arriving")
+	if acceptErr != nil {
+		t.Fatalf("supervisor accept/read: %v", acceptErr)
+	}
+	if cmd != "reload\n" {
+		t.Fatalf("supervisor command = %q, want %q", cmd, "reload\n")
 	}
 }
 
@@ -10198,5 +10283,56 @@ func TestDoSlingBatchWarnsCitySuspendedOnFormulaAndConvoy(t *testing.T) {
 				t.Errorf("stderr = %q, want city suspended warning %q", stderr.String(), citySuspendedWarning)
 			}
 		})
+	}
+}
+
+// TestCliBeadRouterStampsRoutedAt pins the write side of the sr-wz8.3 settle
+// window: a handoff records WHEN it routed, alongside where it routed to, so
+// releaseOrphanedPoolAssignments can tell a just-slung bead from one whose source
+// has had time to finish its turn. Without this stamp the window always reads as
+// elapsed and the release is as immediate as it was before.
+func TestCliBeadRouterStampsRoutedAt(t *testing.T) {
+	cityPath := t.TempDir()
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Agents: []config.Agent{{
+			Name:              "l2-erp",
+			MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(2),
+		}},
+	}
+	store := newSlingTestStore()
+	if _, err := store.Create(beads.Bead{ID: "ESC-1", Type: "task", Status: "open"}); err != nil {
+		t.Fatalf("seed ESC-1: %v", err)
+	}
+	deps := ptr(slingDepsWithStore(slingDeps{
+		CityName: "test-city",
+		CityPath: cityPath,
+		Cfg:      cfg,
+		StoreRef: "city:test-city",
+	}, store))
+
+	before := time.Now().UTC().Truncate(time.Second)
+	if err := (cliBeadRouter{deps: deps}).Route(context.Background(), sling.RouteRequest{
+		BeadID: "ESC-1",
+		Target: "l2-erp",
+	}); err != nil {
+		t.Fatalf("route should succeed, got: %v", err)
+	}
+	after := time.Now().UTC()
+
+	bead, err := store.Get("ESC-1")
+	if err != nil {
+		t.Fatalf("store.Get(ESC-1): %v", err)
+	}
+	stamp := bead.Metadata[beadmeta.RoutedAtMetadataKey]
+	if stamp == "" {
+		t.Fatalf("%s not stamped; metadata = %v", beadmeta.RoutedAtMetadataKey, bead.Metadata)
+	}
+	parsed, err := time.Parse(time.RFC3339, stamp)
+	if err != nil {
+		t.Fatalf("%s = %q, want an RFC3339 timestamp: %v", beadmeta.RoutedAtMetadataKey, stamp, err)
+	}
+	if parsed.Before(before) || parsed.After(after.Add(time.Second)) {
+		t.Errorf("%s = %q, want a stamp within [%s, %s]", beadmeta.RoutedAtMetadataKey, stamp, before, after)
 	}
 }

@@ -2054,7 +2054,11 @@ func collectAssignedWorkBeadsWithStores(
 			// never sees them — pool demand stays at 0 and the workflow stalls
 			// (issue #2793). The release loop further gates each bead on
 			// openSessionOwnsWork / liveOpenSessionAssignmentExists, so
-			// live-session step beads in the same range are skipped untouched.
+			// live-session step beads in the same range are skipped untouched —
+			// EXCEPT a bead routed away to a different agent than its owning
+			// session's own agent (an L1->L2 escalation handoff), which
+			// assigneeRoutedAwayFromOwnAgent releases so the target pool wakes
+			// (sr-wz8.3).
 			//
 			// This read stays on the collapsed-status cache tier ON PURPOSE. The
 			// gc-ft31x fix narrows only the DEMAND read above to live and leaves
@@ -5147,14 +5151,17 @@ func namedTriggerRefIsSameStore(storeRef, cityName string) bool {
 // already reflects "no ready work" -- resolvePreservedConfiguredNamedSessionTemplate
 // only replays whatever is currently stamped -- so without this check a
 // parked target re-aims every subsequent seat indefinitely (gascity#4373).
-// A target in a *different* store (info.TriggerBeadStoreRef naming a store
-// other than `store`, per namedTriggerRefIsSameStore) is left untouched: this
-// function can only see `store`, and misjudging a bead it cannot reach is
-// worse than leaving a stale stamp for one more tick. The same-store city
-// spellings do reach the status check -- the reported #4373 shape stamps one
-// ("city"/"city:<name>"), so bailing on every non-empty ref would no-op on
-// exactly the case this exists for.
-func bindNamedSessionTriggerBead(store beads.Store, info session.Info, cityName string) (session.Info, error) {
+// A stamp naming a rig's store (per namedTriggerRefIsSameStore) is left
+// untouched. The same-store city spellings do reach the status check -- the
+// reported #4373 shape stamps one ("city"/"city:<name>"), so bailing on every
+// non-empty ref would no-op on exactly the case this exists for.
+//
+// store holds the session row and takes the write. trigger reads the target
+// from the store that owns it, which in a split city is not the session store,
+// so a miss there would pass for a bead that is gone; nil reads store. It must
+// also answer whether the target is blocked (legsNamedStampResolver), which a
+// live read cannot.
+func bindNamedSessionTriggerBead(store beads.Store, trigger warmClaimTriggerResolver, info session.Info, cityName string) (session.Info, error) {
 	triggerID := strings.TrimSpace(info.TriggerBeadID)
 	if triggerID == "" || store == nil {
 		return info, nil
@@ -5162,7 +5169,11 @@ func bindNamedSessionTriggerBead(store beads.Store, info session.Info, cityName 
 	if !namedTriggerRefIsSameStore(info.TriggerBeadStoreRef, cityName) {
 		return info, nil
 	}
-	target, err := store.Get(triggerID)
+	get := trigger
+	if get == nil {
+		get = store.Get
+	}
+	target, err := get(triggerID)
 	stale := errors.Is(err, beads.ErrNotFound)
 	if err != nil && !stale {
 		// Lookup failed for a reason other than "gone" (e.g. a transient
@@ -8298,7 +8309,7 @@ func materializeProviderOverlaysBeforeFingerprint(
 	// below: it carries the per-pass write-tracking that keeps a path this pass
 	// itself wrote overridable by a later overlay layer (last-writer-wins).
 	preserveManaged := runtime.WithPreserve(hooks.PreserveManagedFile)
-	installed := hooks.InstalledWorkDirPaths(installHooks, func(name string) string { return config.BuiltinFamily(name, bp.providers) })
+	installed := installerOwnedHookPaths(installHooks, bp.providers)
 	installerOwns := func(relPath string) bool { return installed[relPath] }
 	for _, od := range packDirs {
 		if err := runtime.StageProviderOverlayDirSkippingInstalledMergeable(od, workDir, overlayProviders, installerOwns, stderr, preserveManaged); err != nil {

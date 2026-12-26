@@ -2,6 +2,7 @@ package runtime_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -16,6 +17,7 @@ import (
 // its entry is dropped.
 var unforwarded = map[string]map[string]struct{ Class, Reason, Bead string }{
 	"auto": {
+		"BackgroundWorkObserver":       {"deliberate", "background work is read on the routed leaf (cmd/gc/session_sleep.go idleProofHeldByBackgroundWork)", ""},
 		"FreshByConstruction":          {"deliberate", "a leaf's own read; readRuntime judges it on the routed leaf (cmd/gc/reconcile_effect_runtime.go freshReadable)", ""},
 		"FreshActivityProvider":        {"deliberate", "the fresh activity read is read on the routed leaf (runtime.FreshActivityFor)", ""},
 		"HeldFileProvider":             {"deliberate", "the held files are read on the routed leaf (runtime.HeldFilesFor)", ""},
@@ -38,6 +40,7 @@ var unforwarded = map[string]map[string]struct{ Class, Reason, Bead string }{
 		"TmuxSubtreeFence":             {"deliberate", "the composite's own scan reports only the PIDs its fencing default leaf reports (runtime.FindRuntimesAcross)", ""},
 	},
 	"hybrid": {
+		"BackgroundWorkObserver":       {"deliberate", "as auto's", ""},
 		"FreshByConstruction":          {"deliberate", "as auto's", ""},
 		"FreshActivityProvider":        {"deliberate", "as auto's", ""},
 		"HeldFileProvider":             {"deliberate", "as auto's", ""},
@@ -57,7 +60,7 @@ var unforwarded = map[string]map[string]struct{ Class, Reason, Bead string }{
 		"StartupNudgeHandbackProvider": {"deliberate", "as auto's", ""},
 		"TurnRunningProvider":          {"deliberate", "as auto's", ""},
 		"V2ReadinessReporter":          {"deliberate", "as auto's", ""},
-		"FreshLivenessObserver":        {"deliberate", "hybrid's read is its leaves' cached one, so a hop through it proves absence only by its attested listing (cmd/gc/reconcile_effect_runtime.go unlistedElsewhere)", ""},
+		"FreshLivenessObserver":        {"deliberate", "hybrid's read is its leaves' cached one, so a hop through it proves absence only by its attested listing (cmd/gc/reconcile_effect_runtime.go unlistedElsewhere); the per-name fresh read is resolved on the routed leaf by internal/session Manager.freshLiveness", ""},
 		"TransportCapabilityProvider":  {"deliberate", "production's hybrid is tmux over k8s (cmd/gc/providers.go newHybridProvider), and neither has it", ""},
 		"TmuxSubtreeFence":             {"deliberate", "hybrid scans its local leaf alone, whose own scan applies the leaf's fence", ""},
 	},
@@ -98,6 +101,30 @@ func TestCompositesForwardEveryLeafCapability(t *testing.T) {
 			if !slices.Contains(leaves, iface) {
 				t.Errorf("%s's entry %s: no leaf implements it", name, iface)
 			}
+		}
+	}
+}
+
+// Kills a hybrid FreshLivenessObserver entry that stops saying what reads the
+// leaf. Hybrid stays unforwarded on purpose (ruling ga-f6y5q8n): the per-name
+// fresh read is resolved by the consumer on the routed leaf, in internal/session
+// Manager.freshLiveness, and cmd/gc's unlistedElsewhere judges a hop through
+// hybrid. The reason names both readers; this pins that text, not that the
+// named code still exists.
+func TestHybridFreshLivenessEntryNamesWhatReadsTheLeaf(t *testing.T) {
+	e, ok := unforwarded["hybrid"]["FreshLivenessObserver"]
+	if !ok {
+		t.Fatal("hybrid has no FreshLivenessObserver entry: it stays unforwarded on purpose, so the entry stays")
+	}
+	if e.Class != "deliberate" {
+		t.Errorf("hybrid's FreshLivenessObserver class = %q, want deliberate", e.Class)
+	}
+	for _, reader := range []string{
+		"internal/session Manager.freshLiveness",
+		"cmd/gc/reconcile_effect_runtime.go unlistedElsewhere",
+	} {
+		if !strings.Contains(e.Reason, reader) {
+			t.Errorf("hybrid's FreshLivenessObserver reason %q does not name %q, which reads the leaf instead", e.Reason, reader)
 		}
 	}
 }

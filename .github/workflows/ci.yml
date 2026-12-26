@@ -301,6 +301,12 @@ jobs:
             go run ./scripts/windows-only-tests verify --list .github/windows-lane/test-windows-only.txt --package $package --log $log
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: Test Claude prompt suffix through the Windows launch shell
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          go test -v -count=1 -run '^TestClaudeSystemPromptFileSuffixSurvivesTheLaunchShell$' ./internal/runtime/herdr 2>&1 | Tee-Object -FilePath windows-native.log -Append
+          exit $LASTEXITCODE
       - name: Retain the native Windows test log
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

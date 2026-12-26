@@ -482,6 +482,9 @@ type BdStore struct {
 
 	listSkipLabelsEnabled bool // whether bd list may receive --skip-labels
 
+	// beforeTx runs as each Tx begins; see WithBdStoreBeforeTx.
+	beforeTx func()
+
 	// relocatedClasses names the coordination classes this ledger does not
 	// serve. Empty on every city that keeps all classes on one store, which is
 	// what makes the SQL guard inert there. See bdsql_relocation.go.
@@ -573,6 +576,16 @@ type BdStoreOption func(*BdStore)
 func WithBdStoreListSkipLabels(enabled bool) BdStoreOption {
 	return func(s *BdStore) {
 		s.listSkipLabelsEnabled = enabled
+	}
+}
+
+// WithBdStoreBeforeTx registers fn to run each time Tx begins, before the
+// callback reads anything. A caller whose runner answers repeated bd reads from
+// a memo drops that memo here, so a transaction stages its writes against the
+// beads as the ledger holds them now rather than as an earlier read saw them.
+func WithBdStoreBeforeTx(fn func()) BdStoreOption {
+	return func(s *BdStore) {
+		s.beforeTx = fn
 	}
 }
 
@@ -867,13 +880,17 @@ const (
 // its legacy BD_OTEL_* telemetry names translated (translateBdLegacyOTELEnv),
 // so inherited and override-supplied names are treated alike;
 // readsStandardOTEL is consulted only when there is something to translate.
-// Non-bd commands (e.g. direct dolt queries) pass through untouched.
+// Non-bd commands (e.g. direct dolt queries) are otherwise passed through
+// untouched.
+//
+// Whatever the child, its env never carries bd's migrate consent
+// (WithoutBDMigrateConsentEnv): a script this runner starts runs bd too.
 func execEnvFor(name string, baseEnv []string, overrides map[string]string, readsStandardOTEL func() bool) []string {
 	if name != "bd" {
-		return mergeEnv(baseEnv, overrides)
+		return WithoutBDMigrateConsentEnv(mergeEnv(baseEnv, overrides))
 	}
 	baseEnv = append(envWithout(baseEnv, bdAutoBackupOptOutEnvKey), bdAutoBackupOptOutEnvKey+"=false")
-	return translateBdLegacyOTELEnv(mergeEnv(baseEnv, overrides), readsStandardOTEL)
+	return WithoutBDMigrateConsentEnv(translateBdLegacyOTELEnv(mergeEnv(baseEnv, overrides), readsStandardOTEL))
 }
 
 // translateBdLegacyOTELEnv rewrites the legacy BD_OTEL_METRICS_URL /
@@ -2211,6 +2228,9 @@ func (s *BdStore) GetLocalString(id, key string) (string, error) {
 func (s *BdStore) Tx(_ string, fn func(Tx) error) error {
 	if fn == nil {
 		return errors.New("beads tx: nil callback")
+	}
+	if s.beforeTx != nil {
+		s.beforeTx()
 	}
 	tx := newBdStoreTx(s)
 	if err := fn(tx); err != nil {

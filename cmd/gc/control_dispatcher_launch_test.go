@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
 	"github.com/gastownhall/gascity/internal/citylayout"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -217,6 +219,76 @@ func TestApplyManagedWorkflowTraceDefault(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRunWorkflowServeFollowAppliesTraceDefault pins that only
+// runWorkflowServe's follow mode, the managed dispatcher, exports and writes
+// the default workflow trace.
+func TestRunWorkflowServeFollowAppliesTraceDefault(t *testing.T) {
+	setup := func(t *testing.T) string {
+		t.Helper()
+		clearGCEnv(t)
+		disableManagedDoltRecoveryForTest(t)
+
+		cityDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n\n[daemon]\nformula_v2 = true\n"+testControlDispatcherAgentTOML("")), 0o644); err != nil {
+			t.Fatalf("write city.toml: %v", err)
+		}
+		t.Setenv("GC_CITY", cityDir)
+		t.Setenv("GC_SESSION_ID", "gc-session-1")
+		t.Setenv("GC_SESSION_NAME", "control-dispatcher")
+		t.Setenv("GC_WORKFLOW_TRACE", "")
+		t.Setenv("GC_CONTROL_DISPATCHER_TRACE_DEFAULT", "")
+
+		prevCityFlag := cityFlag
+		cityFlag = ""
+		t.Cleanup(func() { cityFlag = prevCityFlag })
+		return cityDir
+	}
+
+	t.Run("follow", func(t *testing.T) {
+		cityDir := setup(t)
+		// Failing to open the event provider ends the follow loop before it
+		// drains or waits.
+		errStop := errors.New("stop before the follow loop")
+		prevProvider := workflowServeOpenEventsProvider
+		workflowServeOpenEventsProvider = func(io.Writer) (events.Provider, error) { return nil, errStop }
+		t.Cleanup(func() { workflowServeOpenEventsProvider = prevProvider })
+
+		if err := runWorkflowServe("control-dispatcher", true, io.Discard, io.Discard); !errors.Is(err, errStop) {
+			t.Fatalf("runWorkflowServe = %v, want %v", err, errStop)
+		}
+
+		want := citylayout.ControlDispatcherTraceDefaultPath(cityDir)
+		if got := os.Getenv("GC_WORKFLOW_TRACE"); !samePath(got, want) {
+			t.Errorf("GC_WORKFLOW_TRACE = %q, want %q", got, want)
+		}
+		if _, err := os.Stat(want); err != nil {
+			t.Errorf("trace not written: %v", err)
+		}
+	})
+
+	t.Run("one-shot", func(t *testing.T) {
+		setup(t)
+		prevList := workflowServeList
+		prevInterval := workflowServeIdlePollInterval
+		prevAttempts := workflowServeIdlePollAttempts
+		workflowServeList = func(_, _ string, _ map[string]string) ([]hookBead, error) { return nil, nil }
+		workflowServeIdlePollInterval = 0
+		workflowServeIdlePollAttempts = 0
+		t.Cleanup(func() {
+			workflowServeList = prevList
+			workflowServeIdlePollInterval = prevInterval
+			workflowServeIdlePollAttempts = prevAttempts
+		})
+
+		if err := runWorkflowServe("control-dispatcher", false, io.Discard, io.Discard); err != nil {
+			t.Fatalf("runWorkflowServe: %v", err)
+		}
+		if got := os.Getenv("GC_WORKFLOW_TRACE"); got != "" {
+			t.Errorf("GC_WORKFLOW_TRACE = %q, want it left empty", got)
+		}
+	})
 }
 
 func linkOrCopyTestBinary(t *testing.T, src, dst string) {

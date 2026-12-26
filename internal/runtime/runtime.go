@@ -1183,6 +1183,18 @@ type BackgroundWorkStopper interface {
 	StopBackgroundWork(ctx context.Context, name string) error
 }
 
+// BackgroundWorkObserver is an optional extension for runtimes that can report
+// whether a session's agent has work running outside its turn: the shells a
+// Claude Code turn left running in the background, or a Codex turn's background
+// terminals. Such an agent is idle for input, so WaitForIdle succeeds, but
+// stopping its session kills that work. The idle sleep asks it after a
+// successful idle proof and does not drain while it reports work.
+// HasBackgroundWork returns [ErrInteractionUnsupported] for sessions whose
+// provider it cannot read this from.
+type BackgroundWorkObserver interface {
+	HasBackgroundWork(name string) (bool, error)
+}
+
 // RelaunchProvider is an optional extension for runtimes that can re-launch the
 // agent inside an already-provisioned (warm) box WITHOUT re-provisioning it — the
 // runtime/transport un-weld payoff. The reconciler calls Relaunch on a launch-only
@@ -1623,6 +1635,19 @@ type Config struct {
 	// start effect sets it (CONTRACT v5 S1, I24); legacy never does.
 	// Excluded from every fingerprint.
 	FreshOnly bool
+
+	// FreshCommand is Command without its conversation: the launch command with
+	// every option of this start. The session manager relaunches it when the
+	// start dies and it would otherwise go back to the command stored on the
+	// session, which lacks the options of the session and of its work. Providers
+	// ignore it. Excluded from every fingerprint.
+	FreshCommand string
+
+	// PermissionRestriction names the written permission setting that restricts
+	// the session, "" when none does. It is for a runtime that composes its own
+	// launch: such a setting may pass no flag, and then Command does not show it.
+	// Excluded from every fingerprint.
+	PermissionRestriction string
 
 	// ProgramStatus is the session's OSC 7501 capture declaration, derived
 	// from the provider's program_status binding, the city switch and the
