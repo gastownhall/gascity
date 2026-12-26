@@ -112,6 +112,16 @@ func TestResolveProviderACPOmittedArgs(t *testing.T) {
 			wantLaunch:    "opencode --foo",
 		},
 		{
+			name:     "permission flag, which both launches pass",
+			provider: "claude-plan",
+			providers: map[string]ProviderSpec{
+				"claude-acp":  {Base: basePtr("builtin:claude"), ACPArgs: []string{"acp"}},
+				"claude-plan": {Base: basePtr("claude-acp"), Args: []string{"--permission-mode=plan"}},
+			},
+			wantTransport: SessionTransportACP,
+			wantLaunch:    "claude acp --permission-mode=plan --effort max",
+		},
+		{
 			name:     "legacy same-name override",
 			provider: "opencode",
 			providers: map[string]ProviderSpec{
@@ -443,6 +453,12 @@ func TestACPDroppedArgs(t *testing.T) {
 			name:      "agent curated model beside other args",
 			providers: builtins,
 			agent:     Agent{Name: "worker", Provider: "opencode", Args: []string{"--foo", "-m", "opencode/big-pickle"}},
+			want:      []string{"--foo"},
+		},
+		{
+			name:      "agent permission flag beside other args",
+			providers: map[string]ProviderSpec{"claude-acp": {Base: basePtr("builtin:claude"), ACPArgs: []string{"acp"}}},
+			agent:     Agent{Name: "worker", Provider: "claude-acp", Args: []string{"--foo", "--permission-mode=plan"}},
 			want:      []string{"--foo"},
 		},
 		{

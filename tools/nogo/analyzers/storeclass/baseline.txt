@@ -1362,7 +1362,6 @@ cmd/gc/scoped_store.go	scopedStoreLike	raw-param	1
 cmd/gc/scoped_store.go	scopedStoreLike	raw-result	1
 cmd/gc/seat_parked.go	liveParkedWork	mint	1
 cmd/gc/seat_parked.go	liveParkedWork	raw-field	1
-cmd/gc/seat_work.go	SeatWork.load	raw-param	1
 cmd/gc/seat_work.go	SeatWork.stores	raw-result	1
 cmd/gc/seat_work.go	seatWorkHit	raw-field	1
 cmd/gc/seat_work.go	seatWorkLeg	raw-field	1
@@ -1509,7 +1508,6 @@ cmd/gc/session_reconciler.go	abandonConfigDriftStopPendingOnClaim	raw-param	1
 cmd/gc/session_reconciler.go	allDependenciesAlive	raw-param	1
 cmd/gc/session_reconciler.go	allDependenciesAliveForTemplate	raw-param	1
 cmd/gc/session_reconciler.go	allDependenciesAliveForTemplateWithClock	raw-param	1
-cmd/gc/session_reconciler.go	assignedTaskOptionOverrides	raw-param	1
 cmd/gc/session_reconciler.go	cachedSessionPeek	raw-param	1
 cmd/gc/session_reconciler.go	clearSessionUnknownStateMarkers	raw-param	1
 cmd/gc/session_reconciler.go	clearStrandedEventMarker	raw-param	1
@@ -1551,7 +1549,6 @@ cmd/gc/session_reconciler.go	sessionHasOpenAssignedWorkForTier	raw-param	1
 cmd/gc/session_reconciler.go	sessionHasReadyAssignedWorkForTier	mint	1
 cmd/gc/session_reconciler.go	sessionHasReadyAssignedWorkForTier	raw-param	1
 cmd/gc/session_reconciler.go	strandedAssignedWork	raw-field	1
-cmd/gc/session_reconciler.go	triggerBeadOptionOverrides	raw-param	1
 cmd/gc/session_reconciler.go	v2SignaledStopHeldForAttach	raw-param	1
 cmd/gc/session_reconciler_interrupted_close.go	finishInterruptedClose	raw-param	1
 cmd/gc/session_reconciler_interrupted_close.go	rollBackInterruptedClose	raw-param	1

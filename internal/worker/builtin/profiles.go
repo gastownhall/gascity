@@ -64,6 +64,9 @@ type BuiltinProviderSpec struct {
 	// for providers with no fork verb (currently every provider except claude).
 	ForkFlag        string
 	PermissionModes map[string]string
+	// PermissionFlags are the flags the CLI takes for its permission settings.
+	// Nil means config cannot tell a permission flag in args from any other.
+	PermissionFlags *PermissionFlags
 	OptionDefaults  map[string]string
 	OptionsSchema   []BuiltinProviderOption
 	PrintArgs       []string
@@ -96,6 +99,64 @@ type BuiltinProviderSpec struct {
 	ProgramStatusDecideStartup bool
 	ProgramStatusDecideSettle  bool
 	ProgramStatusEnv           map[string]string
+}
+
+// PermissionFlags lists how a provider CLI spells its permission settings, so
+// config recognizes one that somebody wrote in args, in any form the CLI
+// accepts, and does not launch the unrestricted default on top of it. Every
+// copy of a builtin spec shares it: treat it as read-only.
+type PermissionFlags struct {
+	// BypassFlags switch every one of Settings off. The CLI lets them win over
+	// any restriction beside them.
+	BypassFlags []string
+	// SharedBypassFlags are bypass flags that other programs have as well, so one
+	// counts only behind the CLI's own program.
+	SharedBypassFlags []string
+	Settings          []PermissionSetting
+}
+
+// PermissionSetting is one permission decision the CLI takes a flag for.
+type PermissionSetting struct {
+	// Name is what the CLI calls it. It stands for the setting where no option
+	// in the schema sets it alone.
+	Name string
+	// Flags are all its spellings.
+	Flags []PermissionFlag
+	// Values are those the CLI takes, for a setting with a Shared flag.
+	Values []string
+	// Open is the value that restricts nothing, which is what BypassFlags say
+	// about this setting. Empty when it has none.
+	Open string
+	// Unwritten are the args a launch passes for this setting when another
+	// written setting replaced the bypass and nobody wrote this one. Empty
+	// leaves the setting to the CLI.
+	Unwritten []string
+}
+
+// PermissionFlag is one spelling of a permission setting: Name takes the value
+// itself, or, when Key is set, a "key=value" assignment to Key.
+type PermissionFlag struct {
+	Name string
+	Key  string
+	// Shared says that other programs have a flag of this name ("timeout -s KILL").
+	// Outside the words of this program it counts only with one of Values, or with a
+	// value that only the shell knows.
+	Shared bool
+	// NotBesideBypass says that the CLI refuses the flag beside a bypass flag.
+	NotBesideBypass bool
+}
+
+// goSwitch lists the forms in which a CLI built on Go's flag package takes a
+// switch as set: with one dash or two, alone or with a true value.
+func goSwitch(name string) []string {
+	var forms []string
+	for _, flag := range []string{"--" + name, "-" + name} {
+		forms = append(forms, flag)
+		for _, value := range []string{"1", "t", "T", "true", "TRUE", "True"} {
+			forms = append(forms, flag+"="+value)
+		}
+	}
+	return forms
 }
 
 func boolPtr(b bool) *bool { return &b }
@@ -295,6 +356,12 @@ var builtinProviderSpecs = map[string]BuiltinProviderSpec{
 			"auto-edit":    "--permission-mode acceptEdits",
 			"full-auto":    "--permission-mode dontAsk",
 		},
+		PermissionFlags: &PermissionFlags{
+			BypassFlags: []string{"--dangerously-skip-permissions"},
+			Settings: []PermissionSetting{
+				{Name: "permission_mode", Flags: []PermissionFlag{{Name: "--permission-mode"}}, Open: "bypassPermissions"},
+			},
+		},
 		OptionsSchema: []BuiltinProviderOption{
 			{
 				Key:     "permission_mode",
@@ -380,6 +447,42 @@ var builtinProviderSpecs = map[string]BuiltinProviderSpec{
 			"auto-edit":    "--sandbox workspace-write --ask-for-approval never",
 			"unrestricted": "--dangerously-bypass-approvals-and-sandbox",
 		},
+		// The bypass flag says two things: no sandbox, and never ask. Somebody
+		// who writes a sandbox answered only the first, so the launch still
+		// says never ask: an unattended session cannot answer a prompt. Codex
+		// refuses the bypass flag beside --ask-for-approval, and --sandbox
+		// given twice (codex-cli 0.169.0, which also hides --yolo as an alias
+		// of the bypass flag).
+		PermissionFlags: &PermissionFlags{
+			BypassFlags: []string{"--dangerously-bypass-approvals-and-sandbox", "--yolo"},
+			Settings: []PermissionSetting{
+				{
+					Name: "sandbox_mode",
+					Flags: []PermissionFlag{
+						{Name: "--sandbox", Shared: true},
+						{Name: "-s", Shared: true},
+						{Name: "--config", Key: "sandbox_mode"},
+						{Name: "-c", Key: "sandbox_mode"},
+						{Name: "--config", Key: "default_permissions"},
+						{Name: "-c", Key: "default_permissions"},
+					},
+					Values: []string{"read-only", "network-off", "workspace-write", "danger-full-access"},
+					Open:   "danger-full-access",
+				},
+				{
+					Name: "approval_policy",
+					Flags: []PermissionFlag{
+						{Name: "--ask-for-approval", NotBesideBypass: true},
+						{Name: "-a", Shared: true, NotBesideBypass: true},
+						{Name: "--config", Key: "approval_policy"},
+						{Name: "-c", Key: "approval_policy"},
+					},
+					Values:    []string{"untrusted", "on-failure", "on-request", "never"},
+					Open:      "never",
+					Unwritten: []string{"--ask-for-approval", "never"},
+				},
+			},
+		},
 		OptionsSchema: []BuiltinProviderOption{
 			{
 				Key:     "permission_mode",
@@ -392,15 +495,9 @@ var builtinProviderSpecs = map[string]BuiltinProviderSpec{
 					// suggest's sandbox, so provider or agent args written for
 					// it migrate to suggest instead of reaching codex, which
 					// rejects it. The third makes a lone on-request select
-					// suggest too. Provider-layer normalization and the launch
-					// builder strip a lone policy either way, and without a
-					// choice to infer the session would fall back to the
-					// unrestricted default. Paired with --sandbox
-					// workspace-write, either policy narrows to suggest's
-					// read-only sandbox, which fails safe. Resume completion
-					// matches a one-group alias with any approval value, so a
-					// resume_command that names an --ask-for-approval policy
-					// keeps it and gets no permission flags added.
+					// suggest too. Paired with --sandbox workspace-write,
+					// either policy narrows to suggest's read-only sandbox,
+					// which fails safe.
 					{
 						Value: "suggest", Label: "Suggest (ask for approval)", FlagArgs: []string{"--ask-for-approval", "on-request", "--sandbox", "read-only"},
 						FlagAliases: [][]string{
@@ -468,6 +565,13 @@ var builtinProviderSpecs = map[string]BuiltinProviderSpec{
 			"plan":         "--approval-mode plan",
 			"unrestricted": "--approval-mode yolo",
 		},
+		PermissionFlags: &PermissionFlags{
+			BypassFlags:       []string{"--yolo"},
+			SharedBypassFlags: []string{"-y"}, // "npx -y" has it too
+			Settings: []PermissionSetting{
+				{Name: "approval_mode", Flags: []PermissionFlag{{Name: "--approval-mode"}, {Name: "--approvalMode"}}, Open: "yolo"},
+			},
+		},
 		OptionsSchema: []BuiltinProviderOption{
 			{
 				Key:     "permission_mode",
@@ -525,6 +629,11 @@ var builtinProviderSpecs = map[string]BuiltinProviderSpec{
 			"plan":         "--permission-mode plan",
 			"full-auto":    "--permission-mode dontAsk",
 			"unrestricted": "--permission-mode bypassPermissions",
+		},
+		PermissionFlags: &PermissionFlags{
+			Settings: []PermissionSetting{
+				{Name: "permission_mode", Flags: []PermissionFlag{{Name: "--permission-mode"}}, Open: "bypassPermissions"},
+			},
 		},
 		OptionsSchema: []BuiltinProviderOption{
 			{
@@ -964,6 +1073,16 @@ var builtinProviderSpecs = map[string]BuiltinProviderSpec{
 			"accept-edits": "--mode accept-edits",
 			"plan":         "--mode plan",
 		},
+		// Whether the bypass flag switches --sandbox off too is not known, so that
+		// flag is not listed: the built-in default stays beside it.
+		PermissionFlags: &PermissionFlags{
+			BypassFlags: goSwitch("dangerously-skip-permissions"),
+			Settings: []PermissionSetting{
+				{Name: "mode", Flags: []PermissionFlag{{Name: "--mode", Shared: true}, {Name: "-mode", Shared: true}}, Values: []string{"accept-edits", "auto", "plan"}},
+				// The bypass switch with any other value is not set.
+				{Name: "skip_permissions", Flags: []PermissionFlag{{Name: "--dangerously-skip-permissions"}, {Name: "-dangerously-skip-permissions"}}},
+			},
+		},
 		OptionsSchema: []BuiltinProviderOption{
 			{
 				Key:     "permission_mode",
@@ -1033,6 +1152,13 @@ func BuiltinProviders() map[string]BuiltinProviderSpec {
 		out[name] = cloneBuiltinProviderSpec(spec)
 	}
 	return out
+}
+
+// ProviderPermissionFlags returns the command of a builtin provider and the
+// flags its CLI takes for permission settings, nil when it declares none.
+func ProviderPermissionFlags(name string) (command string, flags *PermissionFlags) {
+	spec := builtinProviderSpecs[name]
+	return spec.Command, spec.PermissionFlags
 }
 
 // CanonicalProfileIdentity returns the explicit compatibility identity for one

@@ -60,7 +60,19 @@ type BreakdownCopyEntry struct {
 // drains the sessions it reaches. A v6 hash is an artifact only for config
 // unchanged since (IsCoreHashArtifact), so a session whose config changed
 // under v6 still drains once; every other version is rebaselined silently.
-const FingerprintVersion = "v7"
+//
+// v8: the six gc-managed mergeable provider hook/settings files
+// (overlay.IsMergeablePath: .agents/hooks.json, .claude/settings.json,
+// .gemini/settings.json, .codex/hooks.json, .cursor/hooks.json,
+// .github/hooks/gascity.json) are path-only in workdir CopyFiles where
+// hooks.Install owns the file, and content-probed otherwise; like
+// .gc/settings.json since v4, an installer-owned file's fingerprint
+// contribution is its path alone. Session-start staging re-merges the bundled
+// overlay into these files after the pre-start fingerprint is taken, so
+// content-hashing them made every deploy that touched a bundled overlay drain
+// sessions it had just woken. The bump rebaselines existing v7 hashes
+// silently rather than draining the fleet. (ga-d9y4nr, ga-sf1dpe)
+const FingerprintVersion = "v8"
 
 // ChangePolicy is what a change to one launch input does to a running
 // session. Only a Restart input is hashed into the fingerprints that decide

@@ -845,13 +845,15 @@ func TestReadHoldsAStrandingLegsRowOnACopyItDidNotJudge(t *testing.T) {
 	})
 }
 
-// TestLegGateJudgesInFullARowACacheServesPastItsAbsentBlocker: a
-// cache's own ready projection reads a target it does not hold as no blocker
-// (the in-memory engine stamps no verdict of its own on its rows), so a cached
-// snapshot carries the row its backing store strands. That row reaches the
-// gate as a row the leg served, and the listing names it: it is judged in
-// full, and held until its blocker closes in the store that holds it, even
-// though no class binding holds that blocker.
+// TestLegGateJudgesInFullARowACacheServesPastItsAbsentBlocker: a cached
+// snapshot may carry a row whose blocker lives in another store, because a
+// backing whose ready projection reads a target it does not hold as no blocker
+// (or one that stamps no verdict) leaves the cache nothing to hold the row
+// back with. The snapshot is built by hand: a MemStore-backed cache now
+// withholds such a row itself, so it no longer produces this case. That row
+// reaches the gate as a row the leg served, and the listing names it: it is
+// judged in full, and held until its blocker closes in the store that holds
+// it, even though no class binding holds that blocker.
 func TestLegGateJudgesInFullARowACacheServesPastItsAbsentBlocker(t *testing.T) {
 	mem := beads.NewMemStore()
 	rig := beads.NewMemStore()
@@ -869,13 +871,7 @@ func TestLegGateJudgesInFullARowACacheServesPastItsAbsentBlocker(t *testing.T) {
 	if err := work.Prime(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	cached, err := beads.HandlesFor(work).Cached.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
-	if err != nil {
-		t.Fatalf("cached ready: %v", err)
-	}
-	if countID(cached, row.ID) != 1 {
-		t.Fatalf("fixture: the cache's ready projection = %v does not serve %s; the case does not arise", cached, row.ID)
-	}
+	cached := []beads.Bead{row}
 	legs := []Leg{testLeg("work", work), testLeg("rig:rg", rig), {Label: "graph", Store: binding, ClassBinding: true, ReservedPrefixes: []string{"gcg"}}}
 	q := beads.ReadyQuery{TierMode: beads.TierBoth}
 	gated, err := NewLegGate(legs, q).Gate(context.Background(), 0, cached)

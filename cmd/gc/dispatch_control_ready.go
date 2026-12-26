@@ -12,6 +12,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/shellquote"
+	"github.com/gastownhall/gascity/internal/sourceworkflow"
 )
 
 // This file cuts the gc->bd read-storm documented on ga-ak6rt1: the
@@ -392,6 +393,41 @@ func controlReadyLegsReady(dir, cityPath string, cfg *config.City) (ready []bead
 		return legs[0], nil
 	}
 	return mergeControlReadyLegs(legs...), nil
+}
+
+// controlWorkflowInProgress reports whether any ledger the control scan for
+// dir reads holds a workflow root that is not closed. An error means unknown:
+// the caller must not treat it as "none".
+func controlWorkflowInProgress(dir string) (bool, error) {
+	cityPath := cityForStoreDir(dir)
+	cfg, _ := loadCityConfig(cityPath, io.Discard)
+	sources, owned, err := controlReadyLegSourcesFn(dir, cityPath, cfg)
+	if err != nil {
+		return false, fmt.Errorf("workflow-in-progress check: opening the legs for %s: %w", dir, err)
+	}
+	defer func() {
+		for _, s := range owned {
+			if err := closeBeadStoreHandle(s); err != nil {
+				log.Printf("workflow-in-progress check: closing scope store for %s: %v", dir, err)
+			}
+		}
+	}()
+	for _, source := range sources {
+		roots, err := bindingEngine(source).List(beads.ListQuery{
+			Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow},
+			TierMode: beads.TierBoth,
+			Live:     true,
+		})
+		if err != nil {
+			return false, fmt.Errorf("workflow-in-progress check: listing workflow roots for %s: %w", dir, err)
+		}
+		for _, root := range roots {
+			if sourceworkflow.IsWorkflowRoot(root) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // controlReadyLegSources returns the ordered ledgers to read, applying the

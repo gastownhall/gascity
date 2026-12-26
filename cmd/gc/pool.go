@@ -326,6 +326,13 @@ type SessionSetupContext struct {
 	DefaultBranch string
 }
 
+// GCBin is {{.GCBin}}: the start of a command that runs the gc binary the
+// session's GC_BIN names, in the platform's command language
+// (runtime.ShellGCCommand).
+func (SessionSetupContext) GCBin() string {
+	return runtime.ShellGCCommand()
+}
+
 // expandSessionSetup expands Go text/template strings in session_setup commands.
 // On parse or execute error, the raw command is kept (graceful fallback).
 func expandSessionSetup(cmds []string, ctx SessionSetupContext) []string {

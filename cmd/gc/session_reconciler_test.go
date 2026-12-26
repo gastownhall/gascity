@@ -295,6 +295,7 @@ func (p *lateSuccessStartProvider) Start(ctx context.Context, name string, cfg r
 // reconcilerTestEnv holds common test infrastructure.
 type reconcilerTestEnv struct {
 	store        beads.Store
+	rigStores    map[string]beads.Store
 	sp           *runtime.Fake
 	dt           *drainTracker
 	clk          *clock.Fake
@@ -490,7 +491,7 @@ func (e *reconcilerTestEnv) reconcileWithPoolDesiredAndDrainOps(sessions []beads
 	cfgNames := configuredSessionNames(e.cfg, "", e.store)
 	return reconcileSessionBeadsAtPath(
 		context.Background(), e.city, sessions, e.desiredState, cfgNames, e.cfg, e.sp,
-		e.store, dops, nil, nil, nil, e.dt, poolDesired, false, nil, "",
+		e.store, dops, nil, e.rigStores, nil, e.dt, poolDesired, false, nil, "",
 		nil, e.clk, e.rec, 0, 0, &e.stdout, &e.stderr,
 		e.startOptions...,
 	)
@@ -7102,6 +7103,70 @@ func TestReconcilerSilentRebaselineOnVersionMismatch(t *testing.T) {
 	}
 }
 
+// TestReconcilerSilentRebaselineOnFingerprintVersionBump is a regression test
+// for ga-d9y4nr, modeled on the ga-zfm/v4 precedent's own test shape directly
+// above (TestReconcilerSilentRebaselineOnVersionMismatch). This bead bumps
+// FingerprintVersion v7->v8, so a started_config_hash stamped with the now-
+// retired "v7:" prefix — what every session running before the fix has
+// stored — must be treated as legacy/mismatched and silently rebaselined,
+// the same as any other version-prefix mismatch. On unpatched code
+// (FingerprintVersion still "v7") the stored "v7:" hash matches the current
+// version, so IsLegacyOrMismatchedVersion does not flag it: the reconciler
+// compares it as same-version drift instead (TestReconcilerStillDrainsOnSameVersionRealDrift's
+// case) and drains the session. RED until the version bump lands.
+func TestReconcilerSilentRebaselineOnFingerprintVersionBump(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	env.addDesired("worker", "worker", true)
+	rec := events.NewFake()
+	env.rec = rec
+	session := env.createSessionBead("worker", "worker")
+	env.markSessionActive(&session)
+
+	// A hash stamped by a binary at the retired "v7" FingerprintVersion.
+	staleCore := "v7:" + strings.Repeat("a", 64)
+	staleLive := "v7:" + strings.Repeat("b", 64)
+	env.setSessionMetadata(&session, map[string]string{
+		"started_config_hash": staleCore,
+		"started_live_hash":   staleLive,
+		"live_hash":           staleLive,
+		"core_hash_breakdown": `{"version":"v7","fields":{"Command":"old"}}`,
+	})
+
+	env.reconcile([]beads.Bead{session})
+
+	if ds := env.dt.get(session.ID); ds != nil {
+		t.Fatalf("expected no drain when rebaselining a v7-prefixed hash after the FingerprintVersion bump, got %+v; stderr=%s", ds, env.stderr.String())
+	}
+	for _, e := range rec.Events {
+		if e.Type == events.SessionDraining {
+			t.Errorf("unexpected SessionDraining event recorded for v7->v8 silent rebaseline: %+v", e)
+		}
+	}
+
+	got, err := env.store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("Get session: %v", err)
+	}
+	expectedCore := runtime.CoreFingerprint(runtime.Config{Command: "test-cmd"})
+	expectedLive := runtime.LiveFingerprint(runtime.Config{Command: "test-cmd"})
+	if got.Metadata["started_config_hash"] != expectedCore {
+		t.Errorf("started_config_hash = %q, want rebaseline to %q", got.Metadata["started_config_hash"], expectedCore)
+	}
+	if got.Metadata["started_live_hash"] != expectedLive {
+		t.Errorf("started_live_hash = %q, want rebaseline to %q", got.Metadata["started_live_hash"], expectedLive)
+	}
+	if got.Metadata["live_hash"] != expectedLive {
+		t.Errorf("live_hash = %q, want rebaseline to %q", got.Metadata["live_hash"], expectedLive)
+	}
+	if got.Metadata["core_hash_breakdown"] == `{"version":"v7","fields":{"Command":"old"}}` {
+		t.Errorf("core_hash_breakdown was not rebaselined, still: %q", got.Metadata["core_hash_breakdown"])
+	}
+	if got.Metadata["core_hash_breakdown"] == "" {
+		t.Errorf("core_hash_breakdown was cleared but should be rebaselined to current breakdown")
+	}
+}
+
 // TestReconcilerStillDrainsOnSameVersionRealDrift enforces ga-s760.1 FR-4:
 // the silent rebaseline path must NOT swallow real drift. When stored and
 // current hashes share the current version prefix but differ in the hex
@@ -8582,7 +8647,7 @@ func TestResolvePreservedConfiguredNamedSessionTemplate_StoreOnlyClosedDuplicate
 	closedTwin.ID = "closed-twin"
 	closedTwin.Closed = true
 
-	preservedTP, _, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, []sessionpkg.Info{closedTwin, sessionInfo}, sessionInfo, env.clk, io.Discard)
+	preservedTP, _, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, nil, []sessionpkg.Info{closedTwin, sessionInfo}, sessionInfo, env.clk, io.Discard)
 	if err != nil {
 		t.Fatalf("resolve preserved named session: %v", err)
 	}
@@ -8625,7 +8690,7 @@ func TestResolvePreservedConfiguredNamedSessionTemplate_ClearsStaleTriggerStamp(
 	})
 	sessionInfo := env.sessionInfo(session.ID)
 
-	preservedTP, preservedInfo, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
+	preservedTP, preservedInfo, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, nil, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
 	if err != nil {
 		t.Fatalf("resolve preserved named session: %v", err)
 	}
@@ -8665,7 +8730,7 @@ func TestResolvePreservedConfiguredNamedSessionTemplate_SurvivingStampCarriesOnl
 	})
 	sessionInfo := env.sessionInfo(session.ID)
 
-	preservedTP, preservedInfo, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
+	preservedTP, preservedInfo, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, nil, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
 	if err != nil {
 		t.Fatalf("resolve preserved named session: %v", err)
 	}
@@ -8697,7 +8762,7 @@ func TestReconcileSessionBeads_PreservedRunningNamedSessionStillIdleDrains(t *te
 		namedSessionModeMetadata:     "on_demand",
 	})
 	sessionInfo := env.sessionInfo(session.ID)
-	preservedTP, _, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
+	preservedTP, _, err := resolvePreservedConfiguredNamedSessionTemplate(".", env.cfg.Workspace.Name, env.cfg, env.sp, env.store, nil, []sessionpkg.Info{sessionInfo}, sessionInfo, env.clk, io.Discard)
 	if err != nil {
 		t.Fatalf("resolve preserved named session: %v", err)
 	}
@@ -14519,10 +14584,19 @@ func TestResolveSessionCommand(t *testing.T) {
 		}
 	})
 
-	t.Run("first start without SessionIDFlag falls back to resume", func(t *testing.T) {
+	t.Run("first start without SessionIDFlag resumes a saved key", func(t *testing.T) {
 		noSessionID := &config.ResolvedProvider{ResumeFlag: "--resume"}
 		got := resolveSessionCommand("agent run", "key-1", "", noSessionID, true, false)
 		want := "agent run --resume key-1"
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("first start without SessionIDFlag or a saved key keeps launch command", func(t *testing.T) {
+		noSessionID := &config.ResolvedProvider{ResumeFlag: "--resume"}
+		got := resolveSessionCommand("agent run", "", "", noSessionID, true, false)
+		want := "agent run"
 		if got != want {
 			t.Errorf("got %q, want %q", got, want)
 		}
@@ -15632,7 +15706,7 @@ func namedEnvDriftCity(shape namedEnvDriftShape, rigPath, mode, value string) *c
 func namedEnvDriftTemplate(t *testing.T, env *reconcilerTestEnv, cfg *config.City, identity, id string) TemplateParams {
 	t.Helper()
 	info := env.sessionInfo(id)
-	tp, _, err := resolvePreservedConfiguredNamedSessionTemplate(env.city, cfg.Workspace.Name, cfg, env.sp, env.store, []sessionpkg.Info{info}, info, env.clk, io.Discard)
+	tp, _, err := resolvePreservedConfiguredNamedSessionTemplate(env.city, cfg.Workspace.Name, cfg, env.sp, env.store, nil, []sessionpkg.Info{info}, info, env.clk, io.Discard)
 	if err != nil {
 		t.Fatalf("resolving named session %q: %v", identity, err)
 	}
@@ -15654,6 +15728,7 @@ func setupAliveNamedEnvDriftSession(t *testing.T, env *reconcilerTestEnv, shape 
 	}
 	rigPath := t.TempDir()
 	env.cfg = namedEnvDriftCity(shape, rigPath, mode, "v2")
+	env.rigStores = map[string]beads.Store{"rig-0": beads.NewMemStore()}
 	startedCfg := namedEnvDriftCity(shape, rigPath, mode, startedValue)
 
 	sessionName := config.NamedSessionRuntimeName(env.cfg.Workspace.Name, env.cfg.Workspace, shape.identity)

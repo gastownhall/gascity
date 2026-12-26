@@ -96,12 +96,30 @@ func (s *Server) humaHandleProviderPublicList(_ context.Context, _ *ProviderPubl
 	resolved := s.resolveAllProviders()
 	providers := make([]ProviderPublicResponse, 0, len(resolved))
 	for _, p := range resolved {
-		providers = append(providers, toProviderPublicResponse(p.Name, p.Merged, p.Builtin, p.CityLevel))
+		resp := toProviderPublicResponse(p.Name, p.Merged, p.Builtin, p.CityLevel)
+		s.settleEffectiveDefaults(p.Name, resp.EffectiveDefaults)
+		providers = append(providers, resp)
 	}
 	return &ProviderPublicListOutput{
 		Index: index,
 		Body:  ProviderPublicListBody{Items: providers, Total: len(providers)},
 	}, nil
+}
+
+// settleEffectiveDefaults takes the built-in option defaults that a setting
+// written for a configured provider replaced out of defaults.
+func (s *Server) settleEffectiveDefaults(name string, defaults map[string]string) {
+	anyBinary := func(binary string) (string, error) { return binary, nil }
+	resolved, err := config.ResolveProvider(&config.Agent{Provider: name}, nil, s.state.Config().Providers, anyBinary)
+	if err != nil {
+		return // not configured: a built-in with its own defaults
+	}
+	for _, def := range resolved.DefaultsNotApplied {
+		delete(defaults, def.Option)
+		if value, ok := resolved.EffectiveDefaults[def.Option]; ok {
+			defaults[def.Option] = value
+		}
+	}
 }
 
 // humaHandleProviderGet is the Huma-typed handler for GET /v0/provider/{name}.
