@@ -27,7 +27,7 @@ func (e *libraryCapabilityRefusal) Error() string {
 	if e.text != "" {
 		return e.text
 	}
-	return fmt.Sprintf("bd serve at https://cell.example (bd_version 1.4.0-rc.4) does not advertise capability %q, which %s requires", e.capability, e.op)
+	return fmt.Sprintf("bd serve at https://hosted.example (bd_version 1.4.0-rc.4) does not advertise capability %q, which %s requires", e.capability, e.op)
 }
 
 func (e *libraryCapabilityRefusal) Unwrap() []error {
@@ -91,8 +91,19 @@ func TestIsGraphApplyUnsupportedReadsTheLibrarysTypedRefusal(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "the batch applier itself, no token",
-			err:  fmt.Errorf("native graph apply: %w", &issueops.ErrUnsupported{Op: "BatchApplier.ApplyBatch", Backend: "bdp"}),
+			// An operation-only refusal names no capability the server lacks: in
+			// beads 1.4 it is the http client's own refusal to encode a member,
+			// against a server that may well serve batch apply. It is not a
+			// fallback trigger.
+			name: "the batch applier with no token",
+			err:  fmt.Errorf("native graph apply: %w", &issueops.ErrUnsupported{Op: "BatchApplier.ApplyBatch", Backend: "http"}),
+			want: false,
+		},
+		{
+			// A server that caps a batch at 100 items lacks issues.batchApplyLarge;
+			// the prefix covers it, so a large plan falls back too.
+			name: "the large-batch token",
+			err:  &issueops.ErrUnsupported{Op: "applyBatch", Backend: "http", Capability: "issues.batchApplyLarge"},
 			want: true,
 		},
 		{
@@ -114,6 +125,28 @@ func TestIsGraphApplyUnsupportedReadsTheLibrarysTypedRefusal(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := IsGraphApplyUnsupported(tc.err); got != tc.want {
 				t.Fatalf("IsGraphApplyUnsupported(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsCapabilityRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		err   error
+		token string
+		want  bool
+	}{
+		{name: "typed delete refusal", err: &issueops.ErrUnsupported{Op: "deleteIssues", Backend: "http", Capability: "issues.delete"}, token: "issues.delete", want: true},
+		{name: "bd's delete refusal", err: errors.New(`exit status 1: bd serve at http://h:1 (bd_version 1.4.2) does not advertise capability "issues.delete", which deleteIssues requires`), token: "issues.delete", want: true},
+		{name: "another token", err: &issueops.ErrUnsupported{Op: "deleteIssues", Backend: "http", Capability: "issues.delete"}, token: "issues.heartbeat", want: false},
+		{name: "a delete failure that is not a refusal", err: errors.New("exit status 1: Error: delete e2e-1: 503 Service Unavailable"), token: "issues.delete", want: false},
+		{name: "no token", err: &issueops.ErrUnsupported{Op: "deleteIssues", Backend: "http", Capability: "issues.delete"}, token: "", want: false},
+		{name: "nil", err: nil, token: "issues.delete", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsCapabilityRefusal(tc.err, tc.token); got != tc.want {
+				t.Fatalf("IsCapabilityRefusal(%v, %q) = %v, want %v", tc.err, tc.token, got, tc.want)
 			}
 		})
 	}

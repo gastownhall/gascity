@@ -1244,7 +1244,7 @@ func (s *NativeDoltStore) CloseStore() error {
 
 // nativeGraphApplyError wraps a batch-apply failure. A backend's refusal of
 // the batch apply itself (isGraphApplyRefusal: a `bd connect` server that does
-// not advertise issues.batchApply, as a Beads Cloud cell does not) also wraps
+// not advertise issues.batchApply, as a hosted server with no atomic multi-record write does not) also wraps
 // ErrGraphApplyUnsupported; it wrote nothing, so a caller can create the same
 // beads one at a time.
 func nativeGraphApplyError(err error) error {

@@ -11,10 +11,10 @@ import (
 
 // bdBatchApplyRefusal is the failure gc's bd runner returns for `bd create
 // --graph --json` in a `bd connect` workspace whose server does not advertise
-// issues.batchApply, as a Beads Cloud cell does not (OPS-1604): bd's exit
+// issues.batchApply, as a hosted server with no atomic multi-record write does not: bd's exit
 // status, then the error of its --json envelope. Captured from bd 1.4.2 (bd
 // 1.4.0 prints the same text) against bd serve behind a proxy that withholds
-// the capabilities a cell lacks. bd checks the advertised capabilities before
+// the capabilities such a server lacks. bd checks the advertised capabilities before
 // it dials, so nothing was written.
 const bdBatchApplyRefusal = `exit status 1: graph create: bd serve at http://127.0.0.1:53235 (bd_version 1.4.2) does not advertise capability "issues.batchApply", which applyBatch requires`
 

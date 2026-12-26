@@ -13390,7 +13390,7 @@ func TestProcessWorkflowFinalizeDoesNotResolveStoresAboveBlockedSource(t *testin
 
 // unsupportedGraphApplyStore refuses every graph apply the way BdStore does in
 // a `bd connect` workspace whose server does not advertise issues.batchApply,
-// as a Beads Cloud cell does not (OPS-1604).
+// as a hosted server with no atomic multi-record write does not.
 type unsupportedGraphApplyStore struct {
 	*beads.MemStore
 	applies int
@@ -13399,7 +13399,7 @@ type unsupportedGraphApplyStore struct {
 func (s *unsupportedGraphApplyStore) ApplyGraphPlan(context.Context, *beads.GraphApplyPlan) (*beads.GraphApplyResult, error) {
 	s.applies++
 	return nil, fmt.Errorf("bd create --graph: %w: %w", beads.ErrGraphApplyUnsupported,
-		errors.New(`exit status 1: graph create: bd serve at https://cell.example (bd_version 1.4.0-rc.4) does not advertise capability "issues.batchApply", which applyBatch requires`))
+		errors.New(`exit status 1: graph create: bd serve at https://hosted.example (bd_version 1.4.0-rc.4) does not advertise capability "issues.batchApply", which applyBatch requires`))
 }
 
 // TestAppendRalphRetryAppendsOneBeadAtATimeWhenGraphApplyIsUnsupported pins

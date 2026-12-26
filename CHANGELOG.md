@@ -2466,15 +2466,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needs the server's `issues.batchApply` capability. A Beads Cloud project does
   not advertise it, so the write was refused, and `mol-do-work` (the default
   sling formula) and every other formula failed there; `--no-formula` was the
-  only way to sling. When the graph is refused for that reason, through the bd
-  CLI or gc's in-process http backend, gc now creates the same beads one at a
-  time and wires the same edges. It still tries the
-  batch apply first, so a store that offers it keeps the atomic write. If
-  creating the beads one at a time fails part way, gc deletes the beads it
-  created rather than leave part of a molecule, and marks failed
-  (`molecule_failed`) only the ones it could not delete. Fan-out fragments and
-  Ralph retries fall back the same way; a Ralph retry that fails part way is
-  discarded and retried on the next pass, as before.
+  only way to sling. When the graph is refused for that reason (bd's refusal,
+  or the beads library's typed one when gc opens the store in process), gc now
+  creates the same beads one at a time and wires the edges the graph apply
+  would have written. It still tries the batch apply first, so a store that
+  offers it keeps the atomic write.
+  - If creating the beads one at a time fails part way, gc removes what it
+    created: it deletes the beads where the server serves deletes, and
+    otherwise closes them as a failed workflow (`molecule_failed`,
+    `gc.outcome=skipped`). A bead a worker claimed in the meantime, or one gc
+    can neither delete nor close, is left in place and marked
+    `molecule_failed`.
+  - A refusal that follows a timed-out graph apply is still reported rather
+    than answered, because the timed-out attempt may have committed.
+  - Fan-out fragments fall back the same way; a fragment bead the rollback
+    closes is marked as a partial fragment, so the retry builds it afresh. A
+    Ralph retry falls back to the append gc uses for stores without a graph
+    apply, which copies blocking edges only; one that fails part way is
+    discarded and redone on the next pass, as before.
 
 ## [1.5.3] - 2026-12-16
 

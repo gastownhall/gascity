@@ -15,7 +15,7 @@ import (
 //
 // A store can implement the interface and still have a backend that refuses
 // the operation: a `bd connect` (http) workspace whose server does not
-// advertise issues.batchApply, as a Beads Cloud cell does not, reached through
+// advertise issues.batchApply, as a hosted server with no atomic multi-record write does not, reached through
 // the bd CLI (BdStore) or in process (NativeDoltStore over the beads library's
 // http client). Such a refusal wraps ErrGraphApplyUnsupported.
 type GraphApplyStore interface {
@@ -41,26 +41,32 @@ func IsGraphApplyUnsupported(err error) bool {
 }
 
 // isGraphApplyRefusal reports whether err is a backend's refusal of the batch
-// apply itself, which writes nothing. In process, the beads library's http
-// client refuses an operation whose capability the server does not advertise
-// with a *wire.CapabilityError, which unwraps to an issueops.ErrUnsupported
-// naming the token; a backend with no batch applier at all refuses with one
-// naming the operation. Either counts when it names a batch-apply token, or
-// the batch apply itself with no token. Over the bd CLI the refusal arrives as
-// bd's text (isBdBatchApplyCapabilityRefusal).
+// apply itself, which writes nothing: IsCapabilityRefusal for issues.batchApply,
+// whose prefix also covers its sub-capabilities (issues.batchApply.depAddLineage)
+// and issues.batchApplyLarge, the token a server lacks when it caps a batch at
+// 100 items.
 func isGraphApplyRefusal(err error) bool {
-	var unsupported *issueops.ErrUnsupported
-	if errors.As(err, &unsupported) && unsupported != nil {
-		capability := strings.ToLower(unsupported.Capability)
-		if strings.HasPrefix(capability, "issues.batchapply") {
-			return true
-		}
-		op := strings.ToLower(unsupported.Op)
-		if capability == "" && (op == "applybatch" || strings.HasPrefix(op, "batchapplier")) {
-			return true
-		}
+	return IsCapabilityRefusal(err, "issues.batchApply")
+}
+
+// IsCapabilityRefusal reports whether err is a `bd connect` (http) server's
+// refusal of an operation because the server does not advertise a capability
+// whose token starts with token. In process, the beads library's http client
+// refuses with a *wire.CapabilityError, which unwraps to an
+// issueops.ErrUnsupported naming the token. Through the bd CLI the refusal
+// arrives as bd's text (isBdCapabilityRefusalText). Both come from the client's
+// check of the server's advertised capabilities before it dials, so the
+// refused operation wrote nothing.
+func IsCapabilityRefusal(err error, token string) bool {
+	if err == nil || token == "" {
+		return false
 	}
-	return isBdBatchApplyCapabilityRefusal(err.Error())
+	token = strings.ToLower(token)
+	var unsupported *issueops.ErrUnsupported
+	if errors.As(err, &unsupported) && unsupported != nil && strings.HasPrefix(strings.ToLower(unsupported.Capability), token) {
+		return true
+	}
+	return isBdCapabilityRefusalText(err.Error(), token)
 }
 
 // GraphApplyHandleProvider exposes a graph-apply handle for stores whose
