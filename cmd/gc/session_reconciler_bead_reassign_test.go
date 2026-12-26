@@ -975,6 +975,80 @@ func TestReconcileSessionBeads_FreshCycleEmitsNoEvent_WhenNoKill(t *testing.T) {
 	}
 }
 
+type freshCycleStopObserver struct {
+	runtime.Provider
+	beforeStop func()
+}
+
+func (p freshCycleStopObserver) Stop(name string) error {
+	p.beforeStop()
+	return p.Provider.Stop(name)
+}
+
+func TestFreshCycleRecordsPendingRestartBeforeStop(t *testing.T) {
+	env, row, name, rec := newFreshCycleEventEnv(t)
+	observed := false
+	sp := freshCycleStopObserver{Provider: env.sp, beforeStop: func() {
+		observed = true
+		got, err := env.store.Get(row.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Metadata["continuation_reset_pending"] != "true" {
+			t.Errorf("reset pending at stop = %q, want true", got.Metadata["continuation_reset_pending"])
+		}
+		if got.Metadata["session_key"] != "conversation-A" {
+			t.Errorf("session key changed before stop: %q", got.Metadata["session_key"])
+		}
+		if got.Metadata["state"] != "active" {
+			t.Errorf("state before stop = %q, want active", got.Metadata["state"])
+		}
+	}}
+	var stderr strings.Builder
+	ran, _ := cycleAliveSessionForFreshReassign(env.city, rec, sessionInfoFromBead(row), env.desiredState[name], sp, env.store, env.cfg, nil, name, "wb-new", "", time.Now(), nil, &stderr, nil)
+	if !observed || !ran {
+		t.Fatalf("observed stop = %v, ran = %v, stderr = %s", observed, ran, &stderr)
+	}
+}
+
+func TestFreshCycleDoesNotStopWhenRestartCommitDoesNotLand(t *testing.T) {
+	env, row, name, rec := newFreshCycleEventEnv(t)
+	info := sessionInfoFromBead(row)
+	const movedHold = "2026-12-12T19:00:00Z"
+	if err := env.store.SetMetadata(row.ID, "held_until", movedHold); err != nil {
+		t.Fatalf("moving the kill premise: %v", err)
+	}
+
+	var stderr strings.Builder
+	ran, fold := cycleAliveSessionForFreshReassign(env.city, rec, info, env.desiredState[name], env.sp,
+		env.store, env.cfg, nil, name, "wb-new", "", time.Now(), nil, &stderr, nil)
+	if ran || fold != nil {
+		t.Fatalf("ran = %v, fold = %v, want false, nil; stderr = %s", ran, fold, &stderr)
+	}
+	if !env.sp.IsRunning(name) {
+		t.Fatal("fresh-cycle stopped the session after its restart commit did not land")
+	}
+	got, err := env.store.Get(row.ID)
+	if err != nil {
+		t.Fatalf("reading session after refused commit: %v", err)
+	}
+	if got.Metadata["held_until"] != movedHold {
+		t.Fatalf("held_until = %q, want moved value %q", got.Metadata["held_until"], movedHold)
+	}
+	for _, key := range []string{"restart_requested", "continuation_reset_pending"} {
+		if got.Metadata[key] == "true" {
+			t.Errorf("%s = true after the restart commit did not land", key)
+		}
+	}
+	evs, err := rec.List(events.Filter{Type: events.SessionDraining})
+	if err != nil {
+		t.Fatalf("listing events: %v", err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("session.draining events = %+v, want none when the restart commit does not land", evs)
+	}
+}
+
 // TestCycleAliveSessionForFreshReassign_EarlyReturnsEmitNoEvent pins the
 // failure half of ga-uci1jl at the function level: each early return before
 // the cycle completes leaves the event stream silent and reports not-ran.
@@ -1028,6 +1102,19 @@ func (s freshCycleWriteFailStore) SetMetadataBatch(id string, kvs map[string]str
 		return errors.New("injected write failure on " + s.failKey)
 	}
 	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+func TestFreshCycleDoesNotStopWhenRestartRequestWriteFails(t *testing.T) {
+	env, row, name, rec := newFreshCycleEventEnv(t)
+	store := freshCycleWriteFailStore{Store: env.store, failKey: "continuation_reset_pending"}
+	var stderr strings.Builder
+	ran, fold := cycleAliveSessionForFreshReassign(env.city, rec, sessionInfoFromBead(row), env.desiredState[name], env.sp, store, env.cfg, nil, name, "wb-new", "", time.Now(), nil, &stderr, nil)
+	if ran || fold != nil || !env.sp.IsRunning(name) {
+		t.Fatalf("ran = %v, fold = %v, running = %v", ran, fold, env.sp.IsRunning(name))
+	}
+	if !strings.Contains(stderr.String(), "recording fresh-cycle restart request") {
+		t.Fatalf("stderr = %q", stderr.String())
+	}
 }
 
 // TestCycleAliveSessionForFreshReassign_WriteFailureAfterKillEmitsNoEvent pins
