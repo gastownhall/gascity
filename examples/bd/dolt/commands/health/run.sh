@@ -447,16 +447,25 @@ fi
 # metadata-only scan flagged every live rig DB as an orphan whenever a rig's
 # metadata.json was sparse or unreachable (e.g. externally-pathed rigs) — a
 # false positive automation could act on destructively (#3200). Reuse
-# the cleanup authority; fall back to the metadata scan only when gc/jq are
-# unavailable (gc itself may be the failure this patrol is detecting).
+# the cleanup authority; fall back to the metadata scan when gc/jq are
+# unavailable (gc itself may be the failure this patrol is detecting) or the
+# dry run did not complete cleanly: a scan that could not reach the server
+# still exits 0 with an empty dropped.names (#7681), and any force blocker
+# other than rig-protection (legacy fallback port, failed live-session probe)
+# means the candidate list was not vetted. A rig-protection blocker with no
+# errors only reports a rig whose metadata cannot name its database; the dry
+# run still protects that rig under its rig name (rigs_protected), so its list
+# stays the source. When the fallback does run, it also skips every database
+# the dry run reported in rigs_protected, so such a rig is not listed either.
 orphan_list=""
 orphan_count=0
 if [ -d "$data_dir" ]; then
   orphan_names=""
+  cleanup_json=""
   cleanup_ok=false
   if command -v gc >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
     cleanup_json=$(run_bounded 10 gc dolt-cleanup --json 2>/dev/null) || true
-    if [ -n "$cleanup_json" ] && printf '%s' "$cleanup_json" | jq -e '.dropped.names' >/dev/null 2>&1; then
+    if [ -n "$cleanup_json" ] && printf '%s' "$cleanup_json" | jq -e '.dropped.names and (.summary.errors_total // 0) == 0 and ((.force_blockers // []) | type == "array" and all(.[]; type == "object" and .kind == "rig-protection"))' >/dev/null 2>&1; then
       orphan_names=$(printf '%s' "$cleanup_json" | jq -r '.dropped.names[]? // empty' 2>/dev/null)
       cleanup_ok=true
     fi
@@ -465,8 +474,13 @@ if [ -d "$data_dir" ]; then
   if [ "$cleanup_ok" != true ]; then
     # Fallback: approximate orphans from rig metadata (every DB whose name is
     # not referenced by a rig's metadata.json dolt_database). Less reliable
-    # than the cleanup authority — used only when gc/jq are unavailable.
+    # than the cleanup authority — used only when the authority is unusable.
+    # Databases the dry run protected count as referenced, including those of
+    # rigs whose metadata.json is missing or lacks dolt_database.
     referenced=""
+    if [ -n "$cleanup_json" ]; then
+      referenced=$(printf '%s' "$cleanup_json" | jq -j '(.rigs_protected // []) | if type == "array" then .[] | objects | .db | strings | " \(.) " else empty end' 2>/dev/null) || referenced=""
+    fi
     while IFS= read -r meta; do
       [ -f "$meta" ] || continue
       db=$(metadata_db "$meta")
