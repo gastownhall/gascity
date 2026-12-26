@@ -1188,23 +1188,58 @@ func ephemeralAssignedReadyProbeScript(shellVar string, topo QueryTopology) stri
 // fails closed on the first test.
 const namedSelfTargetAdmit = `[ -n "$GC_ALIAS" ] && [ "$1" = "$GC_ALIAS" ]`
 
-// poolDemandOriginGateScript emits the plain origin gate. It is valid only at
-// `sh -c` script top level, where $1 is the probe target baked in after `--`.
+// namedSingletonHolderAdmit lets a configured named session continue to the
+// routed tier for work routed to its backing template ($1 equals its
+// GC_TEMPLATE) when its name differs from the template's (#9252). It is added
+// only for a canonical singleton template, whose named session the controller
+// wakes for the template's routed demand without starting a pool standby; see
+// originGateAdmit.
+const namedSingletonHolderAdmit = `{ [ "$GC_SESSION_ORIGIN" = named ] && [ -n "$GC_TEMPLATE" ] && [ "$1" = "$GC_TEMPLATE" ]; }`
+
+// originGateAdmit returns the condition both origin gates test for a's
+// sessions. A canonical singleton template also admits its named holder by
+// template; every other shape keeps namedSelfTargetAdmit alone, so a named
+// session on a multi-session template still leaves the template's routed work
+// to its pool. A named+pool hybrid probes its PoolName, never its GC_TEMPLATE,
+// so it stays gated either way.
+func (a *Agent) originGateAdmit() string {
+	if a.UsesCanonicalSingletonPoolIdentity() {
+		return namedSelfTargetAdmit + ` || ` + namedSingletonHolderAdmit
+	}
+	return namedSelfTargetAdmit
+}
+
+// poolDemandOriginGateScript emits the plain origin gate admitting
+// namedSelfTargetAdmit alone.
 func poolDemandOriginGateScript() string {
+	return poolDemandOriginGateScriptAdmitting(namedSelfTargetAdmit)
+}
+
+// poolDemandOriginGateScriptAdmitting emits the plain origin gate with admit as
+// its non-ephemeral admission condition. It is valid only at `sh -c` script top
+// level, where $1 is the probe target baked in after `--`.
+func poolDemandOriginGateScriptAdmitting(admit string) string {
 	return `case "$GC_SESSION_ORIGIN" in ` +
 		`ephemeral|"") ;; ` +
-		`*) ` + namedSelfTargetAdmit + ` || exit 0 ;; ` +
+		`*) ` + admit + ` || exit 0 ;; ` +
 		`esac; `
 }
 
 // poolDemandOriginGateScriptWithGraphAnchorFallback emits the origin gate used by
 // the combined work query, which flushes a remembered assigned workflow anchor
 // before short-circuiting. Like the plain gate it is valid only at `sh -c` script
-// top level, where $1 is the probe target baked in after `--`.
+// top level, where $1 is the probe target baked in after `--`. It admits
+// namedSelfTargetAdmit alone.
 func poolDemandOriginGateScriptWithGraphAnchorFallback() string {
+	return poolDemandOriginGateScriptWithGraphAnchorFallbackAdmitting(namedSelfTargetAdmit)
+}
+
+// poolDemandOriginGateScriptWithGraphAnchorFallbackAdmitting is the graph-anchor
+// origin gate with admit as its non-ephemeral admission condition.
+func poolDemandOriginGateScriptWithGraphAnchorFallbackAdmitting(admit string) string {
 	return `case "$GC_SESSION_ORIGIN" in ` +
 		`ephemeral|"") ;; ` +
-		`*) ` + namedSelfTargetAdmit + ` || { [ -z "$gc_assigned_workflow_anchor_json" ] || printf "%s" "$gc_assigned_workflow_anchor_json"; exit 0; } ;; ` +
+		`*) ` + admit + ` || { [ -z "$gc_assigned_workflow_anchor_json" ] || printf "%s" "$gc_assigned_workflow_anchor_json"; exit 0; } ;; ` +
 		`esac; `
 }
 
@@ -1232,16 +1267,22 @@ func graphWorkflowAnchorFallbackBeforeFreshPoolScript() string {
 		`printf "%s" "$gc_assigned_workflow_anchor_json"; exit 0; fi; `
 }
 
-func routedPoolWorkQueryProbeScript(topo QueryTopology, targetCount int) string {
-	script := poolDemandOriginGateScript() + poolDemandFirstRowFunctionScript(topo)
+func routedPoolWorkQueryProbeScript(topo QueryTopology, admit string, targetCount int) string {
+	script := poolDemandOriginGateScriptAdmitting(admit) + poolDemandFirstRowFunctionScript(topo)
 	for i := 1; i <= targetCount; i++ {
 		script += fmt.Sprintf(`probe_pool_demand "$%d"; `, i)
 	}
 	return script + `printf "[]"`
 }
 
+// routedPoolWorkQueryCommand is the routed-pool command admitting
+// namedSelfTargetAdmit alone.
 func routedPoolWorkQueryCommand(topo QueryTopology, targets ...string) string {
-	args := []string{"sh", "-c", routedPoolWorkQueryProbeScript(topo, len(targets)), "--"}
+	return routedPoolWorkQueryCommandAdmitting(topo, namedSelfTargetAdmit, targets...)
+}
+
+func routedPoolWorkQueryCommandAdmitting(topo QueryTopology, admit string, targets ...string) string {
+	args := []string{"sh", "-c", routedPoolWorkQueryProbeScript(topo, admit, len(targets)), "--"}
 	args = append(args, targets...)
 	return shellquote.Join(args)
 }
@@ -1363,7 +1404,7 @@ func buildWorkQuery(a *Agent, topo QueryTopology) string {
 	legacyTarget := legacyWorkflowControlQualifiedName(target)
 	if legacyTarget == "" {
 		script := standardAssignedWorkQueryScript(topo) +
-			poolDemandOriginGateScriptWithGraphAnchorFallback() +
+			poolDemandOriginGateScriptWithGraphAnchorFallbackAdmitting(a.originGateAdmit()) +
 			// Define the ordinary pool reader before the narrower anchor reader.
 			// Besides keeping the generated tiers easy to identify mechanically,
 			// function definition order does not change their invocation order:
@@ -1377,7 +1418,7 @@ func buildWorkQuery(a *Agent, topo QueryTopology) string {
 		return shellquote.Join([]string{"sh", "-c", script, "--", target})
 	}
 	script := legacyControlAssignedWorkQueryScript(topo) +
-		poolDemandOriginGateScriptWithGraphAnchorFallback() +
+		poolDemandOriginGateScriptWithGraphAnchorFallbackAdmitting(a.originGateAdmit()) +
 		poolDemandFirstRowFunctionScript(topo) +
 		assignedGraphWorkflowAnchorReadyFunctionScript(topo) +
 		`probe_assigned_graph_anchor_ready "$1"; ` +
@@ -1452,9 +1493,9 @@ func buildRoutedPoolQuery(a *Agent, topo QueryTopology) string {
 	target := a.poolDemandTarget()
 	legacyTarget := legacyWorkflowControlQualifiedName(target)
 	if legacyTarget == "" {
-		return routedPoolWorkQueryCommand(topo, target)
+		return routedPoolWorkQueryCommandAdmitting(topo, a.originGateAdmit(), target)
 	}
-	return routedPoolWorkQueryCommand(topo, target, legacyTarget)
+	return routedPoolWorkQueryCommandAdmitting(topo, a.originGateAdmit(), target, legacyTarget)
 }
 
 func legacyWorkflowControlQualifiedName(target string) string {
