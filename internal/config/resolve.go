@@ -27,15 +27,7 @@ var (
 // resolve, so callers can act on the two identifiers instead of scraping them
 // back out of a formatted string.
 //
-// The motivating bug (ob-woag): a missing provider binary dropped every
-// session using that provider from the controller's desired state, and the
-// only place the cause survived was this error's *text*, printed to a
-// supervisor log nobody reads. `gc doctor` passed, `gc start` reported
-// success, the reconciler trace computed desired_session_count=0 without the
-// word "provider" appearing anywhere in it, and .gc/events.jsonl had no
-// record. Both new diagnostics — the doctor check and the reconciler's
-// dropped-session report — need the provider name and the command as data,
-// which is why this type exists rather than another fmt.Errorf.
+// The doctor check and the reconciler's report need both as data.
 //
 // Error() reproduces the previous fmt.Errorf layout byte for byte and Unwrap
 // returns ErrProviderNotInPATH, so every existing errors.Is check and every

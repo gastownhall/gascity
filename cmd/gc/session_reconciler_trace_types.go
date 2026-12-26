@@ -68,9 +68,6 @@ const (
 	TraceSiteDesiredStateBuild   TraceSiteCode = "desired_state.build"
 	// TraceSiteDesiredStateProviderUnresolved records a template dropped
 	// from the desired set because its provider command is not on PATH.
-	// ob-woag: without it a missing binary reads exactly like no demand —
-	// desired_session_count falls to zero and the word "provider" never
-	// appears in the cycle.
 	TraceSiteDesiredStateProviderUnresolved TraceSiteCode = "desired_state.provider_unresolved"
 	TraceSiteDemandSnapshot                 TraceSiteCode = "demand_snapshot.load"
 	TraceSiteOrderDispatch                  TraceSiteCode = "orders.dispatch"

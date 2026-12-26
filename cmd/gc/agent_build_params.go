@@ -189,7 +189,7 @@ type agentBuildParams struct {
 	// the hole instead of just returning a smaller desired set. A pointer,
 	// not a slice: resolveTemplateForSessionBeadInfo (and any other seam
 	// that scopes params via `local := *bp`) must accumulate into the same
-	// place as the parent (ob-woag). Nil in focused unit fixtures that
+	// place as the parent. Nil in focused unit fixtures that
 	// build params by hand; every recording site is nil-receiver-safe.
 	providerUnresolved *providerUnresolvedSet
 }

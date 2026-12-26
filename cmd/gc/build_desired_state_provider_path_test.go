@@ -20,7 +20,7 @@ import (
 // reproduction depends on a real exec.LookPath miss (newAgentBuildParams
 // installs exec.LookPath unconditionally), so the name has to be one nothing
 // could plausibly install.
-const missingProviderCommand = "gc-provider-that-is-not-installed-ob-woag"
+const missingProviderCommand = "gc-provider-that-is-not-installed"
 
 func missingProviderCity() *config.City {
 	return &config.City{
@@ -36,17 +36,9 @@ func missingProviderCity() *config.City {
 	}
 }
 
-// TestBuildDesiredState_MissingProviderBinary_ReportsDroppedTemplates is the
-// ob-woag reproduction. A city whose only always-on template names a provider
-// whose binary is absent reconciles to an EMPTY desired set — that part is
-// correct and unchanged, because there is no way to start the session. What
-// was wrong is that the emptiness was all the caller got back: the drop sites
-// print one line to a stderr that under the supervisor is a log file, and
-// return a quietly smaller State. `gc start` then reported success and the
-// city stayed empty with no surface naming the cause.
-//
-// The assertion that matters is the second one: the result must carry the
-// reason for its own emptiness.
+// TestBuildDesiredState_MissingProviderBinary_ReportsDroppedTemplates: a city
+// whose only always-on template names an absent binary builds an empty desired
+// set, and the result has to carry the reason.
 func TestBuildDesiredState_MissingProviderBinary_ReportsDroppedTemplates(t *testing.T) {
 	tmpDir := t.TempDir()
 	var stderr bytes.Buffer
@@ -96,10 +88,8 @@ func TestBuildDesiredState_ResolvableProvider_ReportsNothing(t *testing.T) {
 	}
 }
 
-// TestBuildDesiredState_MissingProviderBinary_RecordsTrace covers the second
-// surface ob-woag named: the session-reconciler trace computed
-// desired_session_count=0 and the string "provider" appeared ZERO times in it,
-// so the trace read as "no demand" rather than "broken host".
+// TestBuildDesiredState_MissingProviderBinary_RecordsTrace keeps the trace
+// able to tell a broken host from no demand.
 func TestBuildDesiredState_MissingProviderBinary_RecordsTrace(t *testing.T) {
 	cityDir := t.TempDir()
 	writeCityTOML(t, cityDir, "provider-path-town", "mayor")
@@ -153,8 +143,7 @@ func TestBuildDesiredState_MissingProviderBinary_RecordsTrace(t *testing.T) {
 
 // TestReportUnresolvedProviders_AlertsOncePerEpisode covers the operator-facing
 // half: a controller log line and a .gc/events.jsonl record, each written once
-// per episode rather than once per tick. ob-woag found nothing in either place;
-// the failure mode of a naive fix is writing to both on every tick forever.
+// per episode rather than once per tick.
 func TestReportUnresolvedProviders_AlertsOncePerEpisode(t *testing.T) {
 	var stderr bytes.Buffer
 	rec := events.NewFake()
@@ -297,7 +286,7 @@ func TestGatherV2_MissingProvider_ReportsRowsAndRowlessNamedSessions(t *testing.
 	var reports [][]ProviderUnresolvedGroup
 	f.env.ReportUnresolved = func(groups []ProviderUnresolvedGroup) { reports = append(reports, groups) }
 
-	f.gather(t)
+	f.p.tracePass(f.env, gatherNow)
 	if len(reports) != 1 || len(reports[0]) != 1 {
 		t.Fatalf("reports = %+v, want one pass with one provider group", reports)
 	}
@@ -313,9 +302,45 @@ func TestGatherV2_MissingProvider_ReportsRowsAndRowlessNamedSessions(t *testing.
 	cfg.Providers = map[string]config.ProviderSpec{"ghost": {Command: "true"}}
 	cfg.Agents[0].Provider, cfg.Agents[0].StartCommand = "ghost", ""
 	f.cur.Store(&reconcileEnv{Gen: 2, Cfg: cfg, SP: f.sp})
-	f.gather(t)
+	f.p.tracePass(f.env, gatherNow)
 	if len(reports) != 2 || len(reports[1]) != 0 {
 		t.Fatalf("reports after recovery = %+v, want a second, empty one", reports)
+	}
+}
+
+// TestTracePassV2_MissingProvider_ReportsDemandedPoolWithoutRow covers a pool
+// template with routed work and no session row: the planner refuses the create,
+// so no row ever fails to resolve.
+func TestTracePassV2_MissingProvider_ReportsDemandedPoolWithoutRow(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		work []beads.Bead
+		want int
+	}{
+		{name: "demand", work: []beads.Bead{routedDemandBead("gc-r1")}, want: 1},
+		{name: "no demand"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGatherFixture(t, tc.work...)
+			cfg := workerCity(3)
+			cfg.Providers = map[string]config.ProviderSpec{"ghost": {Command: missingProviderCommand}}
+			cfg.Agents[0].Provider, cfg.Agents[0].StartCommand = "ghost", ""
+			f.cur.Store(&reconcileEnv{Gen: 1, Cfg: cfg, SP: f.sp})
+			f.env.LookPath = exec.LookPath
+			var got []ProviderUnresolvedGroup
+			f.env.ReportUnresolved = func(groups []ProviderUnresolvedGroup) { got = groups }
+
+			f.p.tracePass(f.env, gatherNow)
+			if rec := f.p.out.record.Load(); rec.Err != "" {
+				t.Fatalf("pass: %s", rec.Err)
+			}
+			if len(got) != tc.want {
+				t.Fatalf("groups = %+v, want %d", got, tc.want)
+			}
+			if tc.want == 1 && !slices.Equal(got[0].Templates, []string{"worker"}) {
+				t.Errorf("templates = %v, want [worker]", got[0].Templates)
+			}
+		})
 	}
 }
 

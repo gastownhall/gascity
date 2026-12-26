@@ -99,6 +99,9 @@ func (p *planner) tracePass(e gatherEnv, now time.Time) passResult {
 		rec.Err = err.Error()
 		return passResult{}
 	}
+	if e.ReportUnresolved != nil {
+		e.ReportUnresolved(v2UnresolvedProviders(e, w, a.TransportRefused))
+	}
 	rec.Alerts = a.Alerts
 	rec.IdleTraces = p.idleWants(&w, &a)
 

@@ -10,10 +10,7 @@ func notFoundLookPath(string) (string, error) {
 }
 
 // TestResolveProvider_NotInPATH_IsStructured proves the failure carries the
-// provider reference and the command as data. Before ob-woag the only place
-// those two identifiers survived was the formatted message, which is why the
-// controller could drop every session for a missing binary and report nothing
-// but a smaller number.
+// provider reference and the command as data.
 func TestResolveProvider_NotInPATH_IsStructured(t *testing.T) {
 	providers := map[string]ProviderSpec{"codex": {Command: "codex"}}
 	_, err := ResolveProvider(&Agent{Provider: "codex"}, &Workspace{}, providers, notFoundLookPath)

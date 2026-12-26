@@ -9,9 +9,8 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 )
 
-// failLookPath is a PATH lookup where nothing resolves — the host condition
-// ob-woag reported, without depending on what is installed on the machine
-// running the tests.
+// failLookPath is a PATH lookup where nothing resolves, whatever is installed
+// on the machine running the tests.
 func failLookPath(string) (string, error) { return "", errors.New("not found") }
 
 // okLookPath is a PATH lookup where everything resolves.
@@ -40,8 +39,6 @@ func TestProviderPathCheck_ResolvesCleanly(t *testing.T) {
 	}
 }
 
-// TestProviderPathCheck_FlagsMissingCommand is the check ob-woag asked for:
-// `gc doctor` passed 100 checks on a city whose provider binary was absent.
 func TestProviderPathCheck_FlagsMissingCommand(t *testing.T) {
 	r := NewProviderPathCheck(providerPathCity(), failLookPath).Run(&CheckContext{})
 	if r.Status != StatusError {
@@ -131,8 +128,7 @@ func TestProviderPathCheck_IgnoresNonPathResolutionErrors(t *testing.T) {
 }
 
 // TestProviderPathCheck_WarmupEligible pins the opt-in. `gc start` runs the
-// warm-up-eligible checks, and the reported symptom was a start that announced
-// success on a city that could not bring up a single session.
+// warm-up-eligible checks.
 func TestProviderPathCheck_WarmupEligible(t *testing.T) {
 	if !NewProviderPathCheck(providerPathCity(), okLookPath).WarmupEligible() {
 		t.Error("provider-path must run in the gc start warm-up scan")
@@ -146,5 +142,97 @@ func TestProviderPathCheck_CannotFix(t *testing.T) {
 	}
 	if err := c.Fix(&CheckContext{}); err != nil {
 		t.Errorf("Fix() = %v, want nil", err)
+	}
+}
+
+// onlyClaude is a PATH lookup on a host with claude installed and nothing else.
+func onlyClaude(cmd string) (string, error) {
+	if cmd == "claude" {
+		return "/usr/bin/claude", nil
+	}
+	return "", errors.New("not found")
+}
+
+// builtinProviders declares the named built-ins in the city's provider catalog.
+func builtinProviders(names ...string) map[string]config.ProviderSpec {
+	out := map[string]config.ProviderSpec{}
+	for _, name := range names {
+		base := "builtin:" + name
+		out[name] = config.ProviderSpec{Base: &base}
+	}
+	return out
+}
+
+// assertAdvisory checks the result for a missing provider nothing active needs.
+func assertAdvisory(t *testing.T, r *CheckResult) {
+	t.Helper()
+	if r.Status != StatusWarning || r.Severity != SeverityAdvisory {
+		t.Fatalf("status = %v, severity = %v (%s), want an advisory warning", r.Status, r.Severity, r.Message)
+	}
+	// gc start's warm-up mail shows the message and hint only.
+	if !strings.Contains(r.Message, "not used by an active configured agent") || !strings.Contains(r.Message, "codex") {
+		t.Errorf("message = %q, want the provider named as unused", r.Message)
+	}
+}
+
+func TestProviderPathCheck_UnusedListedProviderIsAdvisory(t *testing.T) {
+	cfg := &config.City{
+		Workspace: config.Workspace{Provider: "claude"},
+		Providers: builtinProviders("claude", "codex"),
+		Agents:    []config.Agent{{Name: "worker"}},
+	}
+	config.InjectImplicitAgents(cfg)
+	assertAdvisory(t, NewProviderPathCheck(cfg, onlyClaude).Run(&CheckContext{}))
+}
+
+func TestProviderPathCheck_SuspendedAgentIsAdvisory(t *testing.T) {
+	cfg := &config.City{
+		Providers: builtinProviders("codex"),
+		Agents:    []config.Agent{{Name: "worker", Provider: "codex", Suspended: true}},
+	}
+	assertAdvisory(t, NewProviderPathCheck(cfg, onlyClaude).Run(&CheckContext{}))
+}
+
+func TestProviderPathCheck_AgentInSuspendedRigIsAdvisory(t *testing.T) {
+	cfg := &config.City{
+		Providers: builtinProviders("codex"),
+		Rigs:      []config.Rig{{Name: "frontend", Path: "frontend", SuspendedOnStart: true}},
+		Agents:    []config.Agent{{Name: "worker", Dir: "frontend", Provider: "codex"}},
+	}
+	assertAdvisory(t, NewProviderPathCheck(cfg, onlyClaude).Run(&CheckContext{CityPath: t.TempDir()}))
+}
+
+func TestProviderPathCheck_MixedIsBlockingAndKeepsThemApart(t *testing.T) {
+	cfg := &config.City{
+		Providers: builtinProviders("codex", "gemini"),
+		Agents: []config.Agent{
+			{Name: "worker", Provider: "codex"},
+			{Name: "idle", Provider: "gemini", Suspended: true},
+		},
+	}
+	r := NewProviderPathCheck(cfg, onlyClaude).Run(&CheckContext{})
+	if r.Status != StatusError || r.Severity != SeverityBlocking {
+		t.Fatalf("status = %v, severity = %v (%s), want a blocking error", r.Status, r.Severity, r.Message)
+	}
+	if len(r.Details) != 2 {
+		t.Fatalf("details = %v, want one line per provider", r.Details)
+	}
+	if !strings.Contains(r.Details[0], "codex") || !strings.Contains(r.Details[0], "no session can start for worker") {
+		t.Errorf("first detail = %q, want the blocking provider first", r.Details[0])
+	}
+	if !strings.Contains(r.Details[1], "gemini") || !strings.Contains(r.Details[1], "not used by an active configured agent") {
+		t.Errorf("second detail = %q, want gemini reported as unused", r.Details[1])
+	}
+}
+
+func TestProviderPathCheck_MissingWorkspaceDefaultBlocks(t *testing.T) {
+	cfg := &config.City{
+		Workspace: config.Workspace{Provider: "codex"},
+		Providers: builtinProviders("claude", "codex"),
+		Agents:    []config.Agent{{Name: "worker", Provider: "claude"}},
+	}
+	r := NewProviderPathCheck(cfg, onlyClaude).Run(&CheckContext{})
+	if r.Status != StatusError || r.Severity != SeverityBlocking {
+		t.Fatalf("status = %v, severity = %v (%s), want a blocking error", r.Status, r.Severity, r.Message)
 	}
 }

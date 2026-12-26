@@ -607,12 +607,8 @@ const (
 	// that failed, the affected template count and sample, and, from the
 	// legacy reconciler, the desired_session_count the drop produced.
 	//
-	// It exists because ob-woag found a city that came up completely empty
-	// with no record anywhere: `gc start` reported success, `gc doctor`
-	// passed, the reconciler trace showed desired_session_count=0 without
-	// naming a provider, and this log had nothing in it at all. Latched by
-	// the emitter (CityRuntime.alertUnresolvedProviders) because the
-	// underlying failure re-derives on every pass.
+	// Latched by the emitter (CityRuntime.alertUnresolvedProviders) because
+	// the underlying failure re-derives on every pass.
 	ProviderUnresolved = "provider.unresolved"
 
 	// ReconcilerAlert is the v2 session reconciler's operator alert: a

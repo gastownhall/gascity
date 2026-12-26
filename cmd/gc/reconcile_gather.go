@@ -68,7 +68,7 @@ type gatherEnv struct {
 	// LookPath is the transport check's provider binary lookup; nil checks
 	// nothing, as validateAgentSessionTransport does.
 	LookPath config.LookPathFunc
-	// ReportUnresolved takes each pass's providers whose command is not on
+	// ReportUnresolved takes each decided pass's providers whose command is not on
 	// PATH (v2UnresolvedProviders), an empty slice included, so the
 	// controller can tell a recovery. Nil reports nothing.
 	ReportUnresolved func([]ProviderUnresolvedGroup)
@@ -302,9 +302,6 @@ func gather(e gatherEnv, p *planner, now time.Time) (World, error) {
 	}
 	p.memo.refresh(e, env, now, rows, w.Mislabelled)
 	w.SleepPolicies, w.TransportRefused, w.Templates = p.memo.sleepPolicies(cfg, env, rows), p.memo.transport, p.memo.templates.Load()
-	if e.ReportUnresolved != nil {
-		e.ReportUnresolved(v2UnresolvedProviders(e, w, rows))
-	}
 
 	// The lane-fed check reuses the demand gather's probe stores: building
 	// the demand targets again here (k1Env) cost a whole second demand

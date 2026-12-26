@@ -22,14 +22,7 @@ import (
 const providerUnresolvedTemplateSample = 8
 
 // ProviderUnresolvedGroup reports one provider whose command did not resolve
-// on PATH during a desired-state build, together with what that cost.
-//
-// This is the structured record ob-woag found missing. When a template's
-// provider binary is absent the controller drops every session using it from
-// the desired set; before this type the only trace of that was a line on the
-// supervisor's stderr, so `desired_session_count` went to 0 with the word
-// "provider" appearing nowhere in the reconciler trace and nothing at all in
-// .gc/events.jsonl.
+// on PATH, together with the templates that cost.
 type ProviderUnresolvedGroup struct {
 	// Provider is the configured provider reference that failed.
 	Provider string
@@ -141,11 +134,8 @@ func providerUnresolvedProviderNames(groups []ProviderUnresolvedGroup) []string 
 // once-per-episode alert latch.
 func (g ProviderUnresolvedGroup) key() string { return g.Provider + "\x00" + g.Command }
 
-// reportUnresolvedProviders turns a desired-state build's provider-PATH
-// failures into the two operator-visible records ob-woag found missing: a
-// controller log line and a .gc/events.jsonl entry. The reconciler trace is
-// written at the build site itself (buildDesiredStateWithSessionBeadsAt); this
-// is the half that reaches someone who is not already reading a trace.
+// reportUnresolvedProviders logs and records a desired-state build's
+// provider-PATH failures. The build site writes the trace itself.
 func (cr *CityRuntime) reportUnresolvedProviders(result DesiredStateResult) {
 	if cr == nil {
 		return
@@ -186,10 +176,12 @@ func (cr *CityRuntime) alertUnresolvedProviders(groups []ProviderUnresolvedGroup
 }
 
 // v2UnresolvedProviders is the v2 reconciler's counterpart of the desired-state
-// build's accumulator, derived from one pass: the census rows whose template
-// did not resolve, and the always-on named sessions that have no row yet,
-// whose create fails before one is written.
-func v2UnresolvedProviders(e gatherEnv, w World, rows []censusRow) []ProviderUnresolvedGroup {
+// build's accumulator, derived from one pass. A provider can stop a session in
+// three places: a census row whose template does not resolve, a demanded
+// template the planner refuses before writing a row (refused), and an
+// always-on named session with no row whose binary went missing after the
+// transport check ran, so that only its create fails.
+func v2UnresolvedProviders(e gatherEnv, w World, refused []string) []ProviderUnresolvedGroup {
 	cfg := w.Env.Cfg
 	if w.CitySuspended {
 		return nil
@@ -198,28 +190,45 @@ func v2UnresolvedProviders(e gatherEnv, w World, rows []censusRow) []ProviderUnr
 	suspended := func(agent *config.Agent) bool {
 		return agent != nil && (agent.Suspended || agentInSuspendedRig(e.CityPath, agent, cfg.Rigs, w.SuspendedRigPaths))
 	}
+	// counted holds the templates and identities already recorded, so one
+	// seen in two places counts once.
+	counted := make(map[string]bool)
 	hasRow := make(map[string]bool)
-	for _, row := range rows {
+	for _, row := range w.Census.Canonical() {
 		if identity := row.Info.ConfiguredNamedIdentity; identity != "" {
 			hasRow[identity] = true
 		}
 		res, ok := w.Templates.lookup(row.Info)
-		if !ok || res.Err == nil || suspended(findSessionAgentByTemplate(cfg, resolvedSessionTemplateInfo(row.Info, cfg))) {
+		template := resolvedSessionTemplateInfo(row.Info, cfg)
+		if !ok || res.Err == nil || suspended(findSessionAgentByTemplate(cfg, template)) {
 			continue
 		}
-		set.record(resolvedSessionTemplateInfo(row.Info, cfg), res.Err)
+		if set.record(template, res.Err) {
+			counted[template] = true
+		}
 	}
 	if e.LookPath == nil {
 		return set.snapshot()
 	}
+	probe := func(name string, agent *config.Agent) {
+		if agent == nil || counted[name] || suspended(agent) {
+			return
+		}
+		_, err := config.ResolveProvider(agent, &cfg.Workspace, cfg.Providers, e.LookPath)
+		if set.record(name, err) {
+			counted[name] = true
+		}
+	}
+	for _, template := range refused {
+		probe(template, findAgentByTemplate(cfg, template))
+	}
 	for i := range cfg.NamedSessions {
 		identity := cfg.NamedSessions[i].QualifiedName()
 		spec, ok := findNamedSessionSpec(cfg, e.CityName, identity)
-		if !ok || spec.Mode != "always" || hasRow[identity] || suspended(spec.Agent) {
+		if !ok || spec.Mode != "always" || hasRow[identity] || counted[spec.Agent.QualifiedName()] {
 			continue
 		}
-		_, err := config.ResolveProvider(spec.Agent, &cfg.Workspace, cfg.Providers, e.LookPath)
-		set.record(identity, err)
+		probe(identity, spec.Agent)
 	}
 	return set.snapshot()
 }
@@ -227,9 +236,8 @@ func v2UnresolvedProviders(e gatherEnv, w World, rows []censusRow) []ProviderUnr
 // emitProviderUnresolvedAlert writes one episode's alert to the controller log
 // and records it as a ProviderUnresolved event.
 //
-// The message carries desired_session_count deliberately: the reported symptom
-// was a city that started clean and stayed empty, and the number that made it
-// look normal is the number that has to appear beside its cause.
+// The message puts desired_session_count, when there is one, beside its
+// cause: a zero on its own reads as an idle city.
 func (cr *CityRuntime) emitProviderUnresolvedAlert(group ProviderUnresolvedGroup, desiredSessionCount *int) {
 	templates := strings.Join(group.Templates, ", ")
 	if templates == "" {

@@ -166,13 +166,9 @@ type DesiredStateResult struct {
 	SessionOccupancyInfos   []session.Info
 	BeaconTime              time.Time
 	// ProviderUnresolved names every provider whose command did not resolve
-	// on PATH during this build, with the templates it cost. It is the
-	// answer to "why is desired_session_count zero" that ob-woag could not
-	// get from any surface: the drop sites log to a supervisor stderr and
-	// otherwise return a quietly smaller State. Non-empty here means the
-	// desired set is smaller than the config asked for, and by exactly the
-	// templates listed. The controller turns it into a trace record, an
-	// event, and a once-per-episode log line.
+	// on PATH during this build, with the templates it cost. Non-empty means
+	// State is smaller than the config asked for by those templates, which
+	// State alone cannot say.
 	ProviderUnresolved []ProviderUnresolvedGroup
 	// ControlDispatcherScopeGaps summarizes, one entry per scope, the open
 	// control work this build suppressed from the demand snapshot because the
@@ -1055,11 +1051,8 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		"partial":    continuationClaimQueryPartial,
 	})
 
-	// Publish the build's provider-PATH failures before the result is
-	// assembled, and put them in the trace next to the desired-state build
-	// site. ob-woag's trace showed desired_session_count=0 with the string
-	// "provider" absent from the whole cycle, which is what made the empty
-	// city look like an absence of demand rather than a broken host.
+	// Trace the failures at the build site: without them a zero
+	// desired_session_count reads as no demand.
 	providerUnresolved := bp.providerUnresolved.snapshot()
 	for _, group := range providerUnresolved {
 		trace.RecordControllerDecision(
@@ -8361,16 +8354,8 @@ func resolveTemplatePrepared(bp *agentBuildParams, cfgAgent *config.Agent, quali
 		return TemplateParams{}, errPlanOnlyEffect
 	}
 	if err := validateAgentSessionTransportForBuild(bp, cfgAgent, qualifiedName); err != nil {
-		// Every path that drops a template from the desired set — pool
-		// instances, named sessions, dependency floors, session-bead
-		// reuse — funnels its resolution through here and then does
-		// `continue`/`return` on the error, printing one line to a stderr
-		// that under the supervisor is a log file. ob-woag: that made a
-		// missing provider binary indistinguishable from "no demand" on
-		// every surface an operator actually looks at. Recording the
-		// failure here (rather than at each of the four call sites) keeps
-		// the diagnostic and the drop at the same seam, so a future drop
-		// site cannot forget to report.
+		// Every path that drops a template from the desired set resolves it
+		// through here, so recording here means no drop site can forget to.
 		bp.recordProviderUnresolved(qualifiedName, err)
 		return TemplateParams{}, err
 	}

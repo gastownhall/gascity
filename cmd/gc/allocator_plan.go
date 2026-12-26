@@ -461,6 +461,9 @@ func (p *decidePass) realizePools() {
 		qualifiedName := cfgAgent.QualifiedName()
 		if why := p.in.TransportRefused[qualifiedName]; why != "" {
 			p.refuse(qualifiedName, "", rowKey{}, gateTransport)
+			if len(state.Requests) > 0 {
+				p.transportRefused = append(p.transportRefused, qualifiedName)
+			}
 			continue
 		}
 		bp := p.realizeParams(cfgAgent, state.Requests)
@@ -694,6 +697,9 @@ func (p *decidePass) planNamed() {
 		template := namedSessionBackingTemplate(spec)
 		if why := p.in.TransportRefused[spec.Agent.QualifiedName()]; why != "" {
 			p.refuse(template, identity, rowKey{}, gateTransport)
+			if spec.Mode == "always" || p.named.workReady[identity] {
+				p.transportRefused = append(p.transportRefused, spec.Agent.QualifiedName())
+			}
 			continue
 		}
 		if canonical, ok := session.FindCanonicalNamedSessionInfo(candidates, spec); ok {
