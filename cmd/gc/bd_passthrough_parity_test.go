@@ -171,6 +171,48 @@ func runBdParityArm(t *testing.T, legacy bool, opts bdParityOpts, setup func(t *
 	return bdParityResult{code: code, stdout: norm(stdout.String()), stderr: norm(stderr.String()), bd: norm(log)}
 }
 
+// The inventory matrix owns the wording for all memory verbs. This command
+// proof owns Cobra's exit/output plumbing and the no-forwarding boundary.
+func TestCmdBdSplitMemoryRefusalUsesCityHint(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		argv []string
+	}{
+		{"memory", []string{"remember", "fixture-key", "fixture-value"}},
+		{"ordinary refusal", []string{"doctor"}},
+		{"allowed command", []string{"version"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newBdParityCity(t, bdParityOpts{storage: bdSQLRefusalSplitStorage})
+			var stdout, stderr bytes.Buffer
+			cmd := newBdCmd(&stdout, &stderr)
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
+			cmd.SetArgs(append([]string{"--city", c.city}, tc.argv...))
+			err := cmd.Execute()
+			forwarded := readBdParityLog(t, c.scratch)
+			if tc.argv[0] == "version" {
+				if err != nil || !strings.Contains(stdout.String(), "bd version") || !strings.Contains(forwarded, "argv=version") {
+					t.Fatalf("allowed command: err=%v stdout=%q stderr=%q forwarded=%q", err, stdout.String(), stderr.String(), forwarded)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("refused command returned a successful exit")
+			}
+			if forwarded != "" || stdout.Len() != 0 {
+				t.Fatalf("refused command reached bd: forwarded=%q stdout=%q", forwarded, stdout.String())
+			}
+			if tc.argv[0] == "remember" {
+				checkMemoryRefusalHint(t, stderr.String(), "remember")
+			} else if !strings.Contains(stderr.String(), "request an addition to the allowlist") {
+				t.Errorf("ordinary refusal changed: %q", stderr.String())
+			}
+		})
+	}
+}
+
 // TestGcBdPassthroughTrimsKeepRouting runs every case twice, on the loaders
 // gc bd used before the trims (the general resolver with its rig decoration,
 // and the full self-healing load) and on the trimmed ones, and requires the

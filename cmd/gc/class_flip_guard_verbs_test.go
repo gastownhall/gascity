@@ -30,6 +30,69 @@ func splitGuardTestCity() *config.City {
 	}}
 }
 
+func checkMemoryRefusalHint(t *testing.T, refusal, verb string) {
+	t.Helper()
+	_, alternative, ok := strings.Cut(refusal, "Instead: ")
+	if !ok {
+		t.Fatalf("%s refusal has no actionable alternative: %q", verb, refusal)
+	}
+	alternative = strings.NewReplacer("`", "", "'", "", "\"", "").Replace(alternative)
+	if !strings.Contains(alternative, "bd "+verb) || strings.Contains(alternative, "gc bd "+verb) {
+		t.Errorf("%s alternative = %q, want the bare bd command with the same verb", verb, alternative)
+	}
+	if !strings.Contains(strings.ToLower(alternative), "city directory") {
+		t.Errorf("%s alternative = %q, want an explicit city-directory instruction", verb, alternative)
+	}
+}
+
+func TestGcBdSplitMemoryRefusalHints(t *testing.T) {
+	for _, argv := range [][]string{
+		{"memories"},
+		{"recall", "fixture-key"},
+		{"remember", "fixture-key", "fixture-value"},
+		{"forget", "fixture-key"},
+	} {
+		t.Run(argv[0], func(t *testing.T) {
+			matched := 0
+			for _, inv := range bdflags.Inventories() {
+				if inv.Command(argv[0]) == nil {
+					continue // This inventory does not offer the command.
+				}
+				matched++
+				t.Run(inv.Name, func(t *testing.T) {
+					got := resolveBdSplitCommand(inv, argv, "/fixture/city")
+					if got.refusal == "" {
+						t.Fatalf("%s was forwarded on a split city", argv[0])
+					}
+					checkMemoryRefusalHint(t, got.refusal, argv[0])
+				})
+			}
+			if matched == 0 {
+				t.Fatalf("no pinned inventory exercised %s", argv[0])
+			}
+		})
+	}
+}
+
+func TestGcBdSplitNonMemoryControls(t *testing.T) {
+	for _, inv := range bdflags.Inventories() {
+		t.Run(inv.Name, func(t *testing.T) {
+			ordinary := resolveBdSplitCommand(inv, []string{"doctor"}, "/fixture/city")
+			_, alternative, ok := strings.Cut(ordinary.refusal, "Instead: ")
+			if !ok || !strings.Contains(alternative, "request an addition to the allowlist") {
+				t.Fatalf("ordinary refusal lost its supported alternative: %q", ordinary.refusal)
+			}
+			if strings.Contains(alternative, "bare bd") || strings.Contains(alternative, "bd doctor") {
+				t.Errorf("ordinary refusal acquired a bare-bd bypass hint: %q", alternative)
+			}
+			allowed := resolveBdSplitCommand(inv, []string{"version"}, "/fixture/city")
+			if allowed.refusal != "" || allowed.path != "version" {
+				t.Errorf("allowed version command changed: path=%q refusal=%q", allowed.path, allowed.refusal)
+			}
+		})
+	}
+}
+
 // TestGcBdSplitAllowlistDecidesEveryCommand is the allowlist's coverage test
 // over every pinned bd inventory (internal/bdflags/inventory, dumped from bd's
 // own cobra tree, hidden commands and flags included): every command path is
