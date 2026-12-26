@@ -234,12 +234,16 @@ var errBdNotOnPath = errors.New("bd not found in PATH")
 // The city scope and rigs that inherit its backend use the workspace pin so
 // every command speaks the same schema as the managed runtime. A rig whose
 // metadata names the dolt backend but whose endpoint is inherited from the
-// city is served by the city's managed Dolt and so inherits the pin too. A rig
-// that explicitly overrides the city backend keeps the ambient lookup unless it
-// carries a complete storage binding of its own. An ambient miss is
-// errBdNotOnPath so callers can phrase their own remediation; a configured
-// but unresolvable pin is returned verbatim rather than masked as a missing
-// binary.
+// city is served by the city's managed Dolt and so inherits the pin too, and
+// so does a gc-owned proxied-server rig (what `gc rig add` creates in a
+// born-split city): its metadata names a backend of its own, but it is gc's
+// own managed store, and its runtime env starts from the city's, which carries
+// the pinned BD_BIN, so gc's own bd calls for it already run the pin (#9262).
+// A rig that explicitly overrides the city backend otherwise keeps the ambient
+// lookup unless it carries a complete storage binding of its own. An ambient
+// miss is errBdNotOnPath so callers can phrase their own remediation; a
+// configured but unresolvable pin is returned verbatim rather than masked as a
+// missing binary.
 func resolveBdBinaryForScope(cityPath, scopeRoot string) (string, error) {
 	bound, err := scopeStoreIsExternallyBound(cityPath, scopeRoot)
 	if err != nil {
@@ -247,7 +251,8 @@ func resolveBdBinaryForScope(cityPath, scopeRoot string) (string, error) {
 	}
 	usesCityBackend := samePath(cityPath, scopeRoot) || !scopeOverridesCityBackend(cityPath, scopeRoot) ||
 		scopeInheritsCityDoltEndpoint(cityPath, scopeRoot)
-	if bound || usesCityBackend {
+	gcOwnedProxied := !bound && !usesCityBackend && scopeUsesProxiedDoltMode(cityPath, scopeRoot)
+	if bound || usesCityBackend || gcOwnedProxied {
 		pinned, err := workspacePinnedBdBinary(cityPath)
 		if err != nil {
 			return "", err
