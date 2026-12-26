@@ -505,13 +505,12 @@ func primeThenStartReconciler(ctx context.Context, cs *beads.CachingStore, agent
 // Does not read or write mutable cs fields (safe to call unlocked); reads
 // the runtime suspension state file to gate per-rig cache refresh.
 func (cs *controllerState) buildStores(cfg *config.City) map[string]beads.Store {
-	cityProvider := rawBeadsProviderForScope(cs.cityPath, cs.cityPath)
 	suspState := loadSuspensionStateBestEffort(cs.cityPath)
 	stores := make(map[string]beads.Store, len(cfg.Rigs))
 
 	var sharedLegacyFileStore beads.Store
 	var sharedLegacyCachedStore beads.Store
-	if cityProvider == "file" && !fileStoreUsesScopedRoots(cs.cityPath) {
+	if legacyFileStoreCity(cs.cityPath) {
 		// Through the factory so the shared legacy store carries the
 		// boot-latched conditional-writes stamp like every other store; a
 		// direct open here left legacy-file cities silently unfenced.
@@ -546,7 +545,7 @@ func (cs *controllerState) buildStores(cfg *config.City) map[string]beads.Store 
 		scopeRoot := resolveStoreScopeRoot(cs.cityPath, rig.Path)
 		scopeProvider := rawBeadsProviderForScope(scopeRoot, cs.cityPath)
 		store := beads.Store(nil)
-		if sharedLegacyFileStore != nil && scopeProvider == "file" && !scopeUsesFileStoreContract(scopeRoot) {
+		if sharedLegacyFileStore != nil && scopeInLegacyFileStore(scopeRoot, scopeProvider) {
 			// Legacy file mode aliases every rig to the same backing store, so
 			// the cache handle must be shared too for immediate cross-rig reads.
 			if sharedLegacyCachedStore == nil {
@@ -560,6 +559,20 @@ func (cs *controllerState) buildStores(cfg *config.City) map[string]beads.Store 
 		stores[rig.Name] = wrapWithCachingStoreFeed(cs.cacheCtx, store, cs.eventProv, rigStoreBackgroundRefresh(suspState, rig), feed, cs.rigReconcileGate(rig.Name))
 	}
 	return stores
+}
+
+// legacyFileStoreCity reports whether the city at cityPath keeps its beads in
+// one file store that predates scope-local roots, which buildStores hands
+// every rig scope that scopeInLegacyFileStore names.
+func legacyFileStoreCity(cityPath string) bool {
+	return rawBeadsProviderForScope(cityPath, cityPath) == "file" && !fileStoreUsesScopedRoots(cityPath)
+}
+
+// scopeInLegacyFileStore reports whether the rig scope at scopeRoot, whose
+// provider is scopeProvider, has no file store of its own, so that in a
+// legacyFileStoreCity it shares the city's.
+func scopeInLegacyFileStore(scopeRoot, scopeProvider string) bool {
+	return scopeProvider == "file" && !scopeUsesFileStoreContract(scopeRoot)
 }
 
 // rigStoreBackgroundRefresh reports whether the controller should run
@@ -1813,6 +1826,101 @@ func (cs *controllerState) update(cfg *config.City, sp runtime.Provider) {
 	for _, request := range closeRequests {
 		request.schedule()
 	}
+}
+
+// reopenRigStores replaces the controller's handles on the named rigs' bead
+// stores with freshly opened ones and keeps every other rig's. A reload calls
+// it for the rigs its bead lifecycle has just served again: each still holds
+// the handle opened while its store could not serve, which can stay dead (an
+// unavailableStore, or an exec store whose env names no Dolt server), and a
+// reload reuses every handle while the city keeps its store topology and
+// metadata.json (runtimeUpdateCanReuseCurrentStores).
+//
+// It reports whether it published a reopened handle. A rig whose reopened
+// store does not answer a ping keeps its handle and is returned in failed,
+// with why. The stores stay in this one body: a helper taking or returning
+// one is a raw-store signature, which storeclass refuses.
+func (cs *controllerState) reopenRigStores(names []string) (reopened bool, failed []unservedRig) {
+	cs.updateMu.Lock()
+	defer cs.updateMu.Unlock()
+	if !controllerStateStoreUpdateAllowed(cs) {
+		return false, nil
+	}
+	cs.mu.RLock()
+	cfg := cs.cfg
+	cs.mu.RUnlock()
+	suspState := loadSuspensionStateBestEffort(cs.cityPath)
+	opened := make(map[string]beads.Store, len(names))
+	for _, scope := range cs.ownRigStoreScopes(cfg, names) {
+		rig := scope.rig
+		store := cs.openRigStore(scope.provider, rig.Name, scope.root, rig.EffectivePrefix(), cfg)
+		if err := store.Ping(); err != nil {
+			newBeadStoreCloseRequest(fmt.Sprintf("rig bead store %q", rig.Name), func() error { return closeBeadStoreHandle(store) }, nil, 0).run("unanswering")
+			failed = append(failed, unservedRig{name: rig.Name, err: fmt.Errorf("its store did not reopen: %w", err)})
+			continue
+		}
+		// Cached as buildStores caches it.
+		feed := cs.ledgerFeedRequest(cfg, ledgerFeedRigScope(rig.Name), cs.rigScopeGate(rig.Name))
+		opened[rig.Name] = wrapWithCachingStoreFeed(cs.cacheCtx, store, cs.eventProv, rigStoreBackgroundRefresh(suspState, rig), feed, cs.rigReconcileGate(rig.Name))
+	}
+	if len(opened) == 0 {
+		return false, failed
+	}
+	cs.mu.Lock()
+	if !controllerStateStoreUpdateAllowed(cs) {
+		cs.mu.Unlock()
+		for name, store := range opened {
+			newBeadStoreCloseRequest(fmt.Sprintf("rig bead store %q", name), func() error { return closeBeadStoreHandle(store) }, nil, 0).run("unpublished")
+		}
+		return false, failed
+	}
+	stores := make(map[string]beads.Store, len(cs.beadStores)+len(opened))
+	maps.Copy(stores, cs.beadStores)
+	var retired []beadStoreCloseRequest
+	for name, store := range opened {
+		if old := stores[name]; old != nil {
+			key, _ := storePointerKey(old)
+			stopper, _ := beads.As[interface{ StopReconciler() }](old)
+			request := newBeadStoreCloseRequest(fmt.Sprintf("rig bead store %q", name), func() error { return closeBeadStoreHandle(old) }, stopper, key)
+			request.untrackRetiring = trackRetiringBeadStoreHandle(cs, request.reconciler)
+			retired = append(retired, request)
+		}
+		stores[name] = store
+	}
+	cs.beadStores = stores
+	cs.rigStoresGen++ // the store epoch keys on it (city_stores.go)
+	cs.mu.Unlock()
+	for _, request := range retired {
+		request.schedule()
+	}
+	return true, failed
+}
+
+// rigStoreScope is a rig with the scope root and provider of its bead store.
+type rigStoreScope struct {
+	rig      config.Rig
+	root     string
+	provider string
+}
+
+// ownRigStoreScopes returns the store scopes of the rigs of cfg that names
+// lists and that buildStores gives a store of their own: bound, and not
+// sharing the city's legacy file store, whose handle every such rig shares.
+func (cs *controllerState) ownRigStoreScopes(cfg *config.City, names []string) []rigStoreScope {
+	legacyCity := legacyFileStoreCity(cs.cityPath)
+	var scopes []rigStoreScope
+	for _, rig := range rigsNamed(cfg, names) {
+		if strings.TrimSpace(rig.Path) == "" {
+			continue // unbound: it has no handle
+		}
+		root := resolveStoreScopeRoot(cs.cityPath, rig.Path)
+		provider := rawBeadsProviderForScope(root, cs.cityPath)
+		if legacyCity && scopeInLegacyFileStore(root, provider) {
+			continue
+		}
+		scopes = append(scopes, rigStoreScope{rig: rig, root: root, provider: provider})
+	}
+	return scopes
 }
 
 // beadStoreCloseRequest closes one retired bead store handle. update builds

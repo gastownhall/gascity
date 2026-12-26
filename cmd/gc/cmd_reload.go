@@ -65,6 +65,10 @@ type reloadControlReply struct {
 	Message  string        `json:"message,omitempty"`
 	Revision string        `json:"revision,omitempty"`
 	Warnings []string      `json:"warnings,omitempty"`
+	// UnservedRigs names the rigs the city's bead lifecycle has left
+	// unserved as of this reply, each with why: its init failure, or, for a
+	// rig served again, its reopened store's failure to answer.
+	UnservedRigs []unservedRigReply `json:"unserved_rigs,omitempty"`
 	// AcceptedDriftCount is set only for soft reload requests.
 	AcceptedDriftCount *int   `json:"accepted_drift_count,omitempty"`
 	Error              string `json:"error,omitempty"`
