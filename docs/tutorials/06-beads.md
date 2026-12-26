@@ -38,7 +38,7 @@ $ cat city.toml
 [workspace]
 provider = "claude"
 
-# ... yours also has [providers], [defaults.rig.imports] and [storage] tables
+# ... yours also has [providers] and [defaults.rig.imports] tables
 
 [[rigs]]
 name = "hello-world"   # from the Quickstart
@@ -77,26 +77,17 @@ The leading glyph is status, followed by ID, priority (`P2`), and title. Pass
 inventory will differ — these three are created later on this page, and yours
 also holds any work from earlier tutorials. The shape is what matters.
 
-The `pancakes` workflow you cooked in [Tutorial 05](/tutorials/05-formulas) is
-not in this list, and neither is the mayor's session. A city keeps its beads in
-two stores:
-
-| Store | Holds | Read it with |
-| --- | --- | --- |
-| **Work ledger** | The work people and agents reason about: tasks, features, bugs, convoys | `bd`, `gc bd`, and every `gc` command |
-| **Infrastructure store** (`.gc/store`) | What the city runs on: sessions, mail, workflow steps, order runs, queued nudges | `gc` commands (`gc session list`, `gc mail`, `gc ready`, and `gc bd show` or `gc bd dep tree` on one of its IDs) |
-
-`gc init` writes this split into `city.toml` as the `[storage]` section. The
-infrastructure store is a local SQLite database that keeps the city's own
-bookkeeping from competing with your work for the ledger, and its beads carry
-IDs that start `gcg-` (queued nudges: `gcnq-`). Raw `bd` reads only the work
-ledger.
+If your list includes workflow or session beads, run `gc storage status`.
+Gas City 1.5.2 keeps all beads in the work ledger by default. A
+[split city](/getting-started/how-gas-city-works#bead) keeps infrastructure
+beads in SQLite instead. Raw `bd` reads only the work ledger. Use
+`gc bd show` with the ID printed by Gas City to inspect a workflow in either
+layout.
 
 Every bead has:
 
-- **ID** — prefixed with two letters from the city or rig name (`mc-194` for
-  "my-city", `ma-12` for a rig "my-app"); beads in the infrastructure store
-  start `gcg-` (`gcnq-` for queued nudges)
+- **ID** — a prefix and a unique suffix, such as `mc-194`. The examples use
+  `gcg-` for workflow and session beads in a split city.
 - **Title** — human-readable name
 - **Status** — `open`, `in_progress`, `blocked`, `deferred`, or `closed`
 - **Type** — what kind of bead it is
@@ -197,8 +188,7 @@ tutorials.
 
 The bead stores are the execution state of the whole system — every running
 session, message in flight, and formula step is a bead with a status. To know
-what the city is doing right now, query them. Session beads live in the
-infrastructure store, so list them with `gc`:
+what the city is doing right now, query them. List sessions in either storage layout with `gc`:
 
 ```shell
 ~/my-city
@@ -209,7 +199,7 @@ gcg-2  mayor     active  session,config  mayor   mayor  /Users/you/my-city  10h 
 ```
 
 You'll see one per session in your city (the mayor, the control dispatcher,
-any pool workers), each with its own `gcg-` ID.
+any pool workers), each with its own ID.
 
 A session bead's status stays `open` while the session exists; whether it is
 running, asleep, or suspended lives in the bead's metadata, which
@@ -267,6 +257,21 @@ Internally, metadata drives session tracking (`session_name`, `alias`), routing
 (`gc.routed_to`), merge strategies, and formula references. Attach anything you
 like without touching the title or description; `--unset-metadata <key>` removes
 one.
+
+### Inspect work with Beads 1.4
+
+On a 1.4 work ledger, count the tasks assigned a reviewer in metadata
+and read just the three most recent comments on a task. Use your own task
+ID. Gas City 1.5.2 can reject newer flags through `gc bd`, so run `bd`
+directly in the workspace.
+
+```bash
+bd count --metadata-field reviewer=sky
+bd show mc-a4l --comments-tail 3
+```
+
+To rename a label across the whole work ledger, use `bd label rename frontend ui`.
+That changes every matching issue, including the ones outside this tutorial.
 
 ## Dependencies
 
@@ -478,11 +483,8 @@ Configure the backend in `city.toml`:
 provider = "file"    # or "bd" (default)
 ```
 
-That backend holds the work ledger. The infrastructure store is the
-`[storage]` section's SQLite binding under `.gc/store`, whatever the backend.
-For most users, the defaults work fine and you don't need to think about
-either. [Storage classes](/runbooks/split-storage-classes) covers the split in
-depth, including how to move a city created before it was the default.
+That backend holds the work ledger. To give infrastructure its own SQLite
+store, see [Storage classes](/runbooks/split-storage-classes).
 
 ---
 
@@ -526,11 +528,6 @@ $ bd close mc-a4l
 `(blocked by: …)` note show that its `blocks` dependency on `mc-a4l` holds it
 back. `bd show` lists that edge under `BLOCKS` and the `Sprint 42` convoy's
 `tracks` edge separately under `TRACKED BY`: grouping, not a blocker.
-
-Beads are the ground truth of the city's running state. Sessions, mail, and
-convoys are beads; a formula materializes its work as beads when run. Work
-lives in the ledger, and what the city runs on lives in the infrastructure
-store.
 
 ## What's next
 
