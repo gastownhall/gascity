@@ -8,6 +8,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -18,9 +19,7 @@ import (
 // is pure over what the probe saw and fails closed: a cycle ends a live
 // runtime, so anything it could not prove safe defers it.
 
-// causeFreshCycleDefer: the previous bead is still the session's, or this
-// incarnation already woke after it closed, or the session holds a claim, or
-// the anchor is gone, finished or unreadable.
+// causeFreshCycleDefer covers live work, stale anchors, and an unproven idle boundary.
 const causeFreshCycleDefer = "fresh-cycle-defer"
 
 // errFreshCycleUnread is why a cycle that could not be read defers: no world
@@ -102,8 +101,18 @@ func freshCycleAnchorID(v txView) string {
 
 // stopDecideAfterProbe is stopDecide, after the fresh cycle's defer.
 func stopDecideAfterProbe(v txView, prev freshCyclePrev, err error) txStep {
-	if v.It.Reason == decideFreshCycle && freshCycleDefers(v.Row, prev, err) {
-		return txStep{Refuse: causeFreshCycleDefer}
+	if v.It.Reason == decideFreshCycle {
+		if v.RT != nil && v.RT.Class == rtAlive {
+			if v.Fence.BackgroundWork {
+				return txStep{Refuse: causeFreshCycleDefer}
+			}
+			if _, ok := v.RT.leaf.(runtime.IdleSnapshotProvider); ok && v.Fence.Content != contentIdle {
+				return txStep{Refuse: causeFreshCycleDefer}
+			}
+		}
+		if freshCycleDefers(v.Row, prev, err) {
+			return txStep{Refuse: causeFreshCycleDefer}
+		}
 	}
 	return stopDecide(v)
 }
