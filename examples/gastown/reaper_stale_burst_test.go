@@ -22,6 +22,7 @@ type reaperStaleBurstRun struct {
 	output string
 	// outcome is the order outcome the run declared, or "".
 	outcome string
+	sql     string
 }
 
 // runReaperStaleBurst runs the core reaper over a city scope whose Step 5
@@ -42,6 +43,7 @@ func runReaperStaleBurstIn(t *testing.T, cityDir string, count int, env map[stri
 	bdLog := filepath.Join(t.TempDir(), "bd.log")
 	gcLog := filepath.Join(t.TempDir(), "gc.log")
 	outcome := filepath.Join(t.TempDir(), "outcome.json")
+	sqlLog := filepath.Join(t.TempDir(), "sql.log")
 
 	var rows strings.Builder
 	rows.WriteString(`id,close_mode\n`)
@@ -49,6 +51,7 @@ func runReaperStaleBurstIn(t *testing.T, cityDir string, count int, env map[stri
 		fmt.Fprintf(&rows, `ga-s%d,bare\n`, i)
 	}
 	writeExecutable(t, filepath.Join(binDir, "dolt"), `#!/bin/sh
+printf '%s\n' "$*" >> "$SQL_LOG"
 case "$*" in
   *"SHOW TABLES FROM"*"LIKE 'wisps'"*)
     printf 'Tables_in_db\nwisps\n'
@@ -77,6 +80,7 @@ printf '%s\n' "$*" >> "$GC_CALL_LOG"
 exit 0
 `)
 	base := map[string]string{
+		"SQL_LOG":               sqlLog,
 		"BD_CALL_LOG":           bdLog,
 		"GC_CALL_LOG":           gcLog,
 		"GC_CITY":               cityDir,
@@ -112,6 +116,8 @@ exit 0
 	run.gcLog = string(gcData)
 	outcomeData, _ := os.ReadFile(outcome)
 	run.outcome = string(outcomeData)
+	sqlData, _ := os.ReadFile(sqlLog)
+	run.sql = string(sqlData)
 	return run
 }
 
@@ -265,5 +271,56 @@ func TestReaperStaleIssueBurstStaysOneIncidentAsItGrows(t *testing.T) {
 	}
 	if again := runReaperStaleBurstIn(t, cityDir, 40, nil); sent(again) != 1 {
 		t.Fatalf("a new burst after a release sent %d escalation(s), want 1:\n%s", sent(again), again.gcLog)
+	}
+}
+
+func TestReaperStaleExemptionValidation(t *testing.T) {
+	for _, value := range []string{"safe, bad'quote", "safe, bad;sql", "safe, café"} {
+		t.Run(value, func(t *testing.T) {
+			run := runReaperStaleBurst(t, 1, map[string]string{"GC_REAPER_STALE_ISSUE_EXEMPT_LABELS": value, "GC_REAPER_STALE_ISSUE_BURST_ACK": "1"})
+			if run.closed != 0 || strings.Contains(run.sql, value) || strings.Contains(run.sql, "SELECT id, CASE WHEN COALESCE(assignee") {
+				t.Fatalf("invalid value reached selection or closed issues: %+v", run)
+			}
+			if !strings.Contains(run.gcLog, "GC_REAPER_STALE_ISSUE_EXEMPT_LABELS") || !strings.Contains(run.outcome, "step 5") {
+				t.Fatalf("missing anomaly or skipped outcome: %+v", run)
+			}
+		})
+	}
+}
+
+func TestReaperStaleExemptionQuery(t *testing.T) {
+	run := runReaperStaleBurst(t, 1, map[string]string{"GC_REAPER_STALE_ISSUE_EXEMPT_LABELS": " , keep:one , keep/two-2 , "})
+	for _, want := range []string{"'keep:one'", "'keep/two-2'", "'startup-health-episode'"} {
+		if !strings.Contains(run.sql, want) {
+			t.Errorf("query missing %q", want)
+		}
+	}
+	if run.closed != 1 {
+		t.Fatalf("ordinary candidate not closed: %+v", run)
+	}
+}
+
+func TestReaperStaleExemptionEmptyAndBurstAdvice(t *testing.T) {
+	plain := runReaperStaleBurst(t, 1, nil)
+	empty := runReaperStaleBurst(t, 1, map[string]string{"GC_REAPER_STALE_ISSUE_EXEMPT_LABELS": " , , "})
+	selection := func(sql string) string {
+		start := strings.Index(sql, "SELECT id, CASE WHEN COALESCE(assignee")
+		if start < 0 {
+			t.Fatal("stale issue query missing")
+		}
+		end := strings.Index(sql[start:], "--host ")
+		if end < 0 {
+			t.Fatal("next query missing")
+		}
+		return sql[start : start+end]
+	}
+	if selection(plain.sql) != selection(empty.sql) {
+		t.Fatal("empty exemption list changed the query")
+	}
+	for _, env := range []map[string]string{{}, {"GC_REAPER_DRY_RUN": "1"}} {
+		run := runReaperStaleBurst(t, 26, env)
+		if !strings.Contains(run.output, "GC_REAPER_STALE_ISSUE_EXEMPT_LABELS") {
+			t.Fatalf("burst report lacks exemption advice: %s", run.output)
+		}
 	}
 }
