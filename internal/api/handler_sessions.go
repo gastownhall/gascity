@@ -339,13 +339,14 @@ func (s *Server) handleSessionList(w http.ResponseWriter, r *http.Request) {
 	for i, row := range pageIdx {
 		pageSessions[i] = sessions[row]
 	}
+	activeWork := newActiveWorkLookup(r.Context())
+	pageWork := s.pageActiveWork(activeWork)
 	keyedTranscriptPaths := session.ResolveKeyedTranscriptPaths(sessionTranscriptLookupCandidates(pageSessions), s.sessionLogPaths(), sessionTranscriptProviderFallback(cfg))
 	items := make([]sessionResponse, len(pageSessions))
 	hasDeferredQueue := strings.TrimSpace(s.state.CityPath()) != ""
-	activeWork := newActiveWorkLookup(r.Context())
 	for i, sess := range pageSessions {
 		items[i] = sessionResponseWithReason(sess, responseByID[sess.ID], cfg, s.state.SessionProvider(), hasDeferredQueue)
-		s.enrichSessionResponseWithKeyedPaths(&items[i], sess, cfg, s.runtimeSessionResponseHandle(sess), wantPeek, activeWork, false, 0, keyedTranscriptPaths)
+		s.enrichSessionResponseWithKeyedPaths(&items[i], sess, cfg, s.runtimeSessionResponseHandle(sess), wantPeek, activeWork, false, 0, keyedTranscriptPaths, pageWork)
 	}
 
 	// nextCursor stays empty unless the request pages.
@@ -635,13 +636,59 @@ const defaultSessionPeekLines = 5
 // active bead live, for single-session views. peekLines controls the line count for the preview when wantPeek is true.
 // Zero means "use default" (defaultSessionPeekLines).
 func (s *Server) enrichSessionResponse(resp *sessionResponse, info session.Info, cfg *config.City, runtimeHandle any, wantPeek bool, activeWork *activeWorkLookup, allowWorkdirTranscriptDiscovery bool, peekLines int) {
-	s.enrichSessionResponseWithKeyedPaths(resp, info, cfg, runtimeHandle, wantPeek, activeWork, allowWorkdirTranscriptDiscovery, peekLines, nil)
+	s.enrichSessionResponseWithKeyedPaths(resp, info, cfg, runtimeHandle, wantPeek, activeWork, allowWorkdirTranscriptDiscovery, peekLines, nil, nil)
+}
+
+// pageActiveWork reads each eligible store's in-progress set at most once for
+// a sessions page. Keep the list lookup's shared timeout, cache and error
+// reporting, and preserve identity precedence before store precedence.
+func (s *Server) pageActiveWork(lookup *activeWorkLookup) func(session.Info) string {
+	var byStore []map[string]string
+	failed := -1
+	return func(info session.Info) string {
+		if byStore == nil {
+			st := s.state.Stores()
+			stores, names := activeBeadSearchScope(workStoresByName(st, s.state.CityName()), s.loadCacheColdRigs(), "")
+			byStore = make([]map[string]string, 0, len(names))
+			for _, name := range names {
+				rows, ok := lookup.list(s.state, st, name, stores[name], beads.ListQuery{Status: "in_progress", Sort: beads.SortCreatedDesc})
+				if !ok {
+					failed = len(byStore)
+					break
+				}
+				first := make(map[string]string)
+				for _, row := range rows {
+					if row.Assignee != "" && first[row.Assignee] == "" {
+						first[row.Assignee] = row.ID
+					}
+				}
+				byStore = append(byStore, first)
+			}
+		}
+		seen := make(map[string]bool, 4)
+		for _, identity := range []string{info.ID, info.SessionName, info.Alias, info.Template} {
+			identity = strings.TrimSpace(identity)
+			if identity == "" || seen[identity] {
+				continue
+			}
+			seen[identity] = true
+			for _, first := range byStore {
+				if id := first[identity]; id != "" {
+					return id
+				}
+			}
+			if failed >= 0 {
+				return "" // An unread store could hold this higher-priority identity.
+			}
+		}
+		return ""
+	}
 }
 
 // enrichSessionResponseWithKeyedPaths accepts an optional page-level map of
 // exact transcript paths. A non-nil map is authoritative, including misses,
 // so list callers can batch Codex discovery once instead of scanning per row.
-func (s *Server) enrichSessionResponseWithKeyedPaths(resp *sessionResponse, info session.Info, cfg *config.City, runtimeHandle any, wantPeek bool, activeWork *activeWorkLookup, allowWorkdirTranscriptDiscovery bool, peekLines int, keyedTranscriptPaths map[string]string) {
+func (s *Server) enrichSessionResponseWithKeyedPaths(resp *sessionResponse, info session.Info, cfg *config.City, runtimeHandle any, wantPeek bool, activeWork *activeWorkLookup, allowWorkdirTranscriptDiscovery bool, peekLines int, keyedTranscriptPaths map[string]string, pageWork func(session.Info) string) {
 	if info.Closed || runtimeHandle == nil {
 		return
 	}
@@ -669,7 +716,9 @@ func (s *Server) enrichSessionResponseWithKeyedPaths(resp *sessionResponse, info
 	// A previous fix accidentally passed info.Alias as the first positional
 	// (rig) argument, which silently narrowed the search to a rig named after
 	// the alias — so alias-assigned work still disappeared from ActiveBead.
-	if activeWork == nil {
+	if pageWork != nil {
+		resp.ActiveBead = pageWork(info)
+	} else if activeWork == nil {
 		resp.ActiveBead = s.findLiveActiveBeadForAssignees("", info.ID, info.SessionName, info.Alias, info.Template)
 	} else {
 		resp.ActiveBead = s.findActiveBeadForAssignees(activeWork, "", info.ID, info.SessionName, info.Alias, info.Template)
