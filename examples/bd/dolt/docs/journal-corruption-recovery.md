@@ -427,8 +427,7 @@ to 1.0.5 or newer, then run the commands below.
 
 ```bash
 # Run this after gc start, while the managed server is up. If the city is still
-# stopped, bring the server up with gc dolt restart: gc dolt start cannot find a
-# stopped server's port.
+# stopped, bring the server up with gc dolt restart.
 gc bd migrate schema            # city scope
 gc bd --rig <rig> migrate schema   # a rig scope, one per rig
 ```
