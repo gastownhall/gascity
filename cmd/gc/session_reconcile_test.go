@@ -2685,6 +2685,29 @@ func TestHealStatePatchProjectsRuntimeLiveness(t *testing.T) {
 				"resume_launch":                          "",
 			},
 		},
+		{
+			// An operator suspend leaves the runtime up until the user-hold
+			// drain stops it; the heal must not rewrite the suspend as awake
+			// while the hold is in force (PR #9355).
+			name:  "alive operator-suspended row under its hold is not healed",
+			alive: true,
+			session: makeBead("b1", map[string]string{
+				"state":        "suspended",
+				"sleep_intent": "user-hold",
+				"held_until":   now.Add(time.Hour).Format(time.RFC3339),
+			}),
+			want: nil,
+		},
+		{
+			name:  "alive operator-suspended row with a lapsed hold heals to awake",
+			alive: true,
+			session: makeBead("b1", map[string]string{
+				"state":        "suspended",
+				"sleep_intent": "user-hold",
+				"held_until":   now.Add(-time.Minute).Format(time.RFC3339),
+			}),
+			want: map[string]string{"state": "awake"},
+		},
 	}
 
 	for _, tt := range tests {

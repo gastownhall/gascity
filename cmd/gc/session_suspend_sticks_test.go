@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,6 +84,65 @@ func TestOperatorSuspendSticksAcrossLegacyTicks(t *testing.T) {
 		assertDrainedUserHold(t, e.reload(t, e.seat.ID), "user-hold")
 		if starts := e.readyTicks(t, work, name, 3); starts != 0 || e.sp.IsRunning(name) {
 			t.Fatalf("drained suspended seat started %d times (running=%v), want it held down", starts, e.sp.IsRunning(name))
+		}
+	})
+
+	// PR #9355: the advisory heal must not rewrite the suspend as awake while
+	// the runtime is still up. The row reads suspended on every tick of the
+	// drain window, under the one drain the suspend began.
+	t.Run("managed, row stays suspended through the drain window", func(t *testing.T) {
+		e, work, name := runningSeatWithWork(t)
+		if _, err := sessionFrontDoor(e.mem).OperatorSuspend(e.seat.ID, e.clk.Now()); err != nil {
+			t.Fatalf("OperatorSuspend: %v", err)
+		}
+		var begun time.Time
+		for elapsed := time.Duration(0); elapsed < defaultDrainTimeout; elapsed += time.Minute {
+			e.tick(t, []beads.Bead{work}, withReadyAssignedFlags([]bool{true}))
+			ds := e.dt.get(e.seat.ID)
+			if ds == nil || ds.reason != string(session.SleepReasonUserHold) {
+				t.Fatalf("+%s: drain %+v, want the user-hold drain in flight", elapsed, ds)
+			}
+			if begun.IsZero() {
+				begun = ds.startedAt
+			} else if !ds.startedAt.Equal(begun) {
+				t.Fatalf("+%s: drain began again at %s, want the one drain begun at %s", elapsed, ds.startedAt, begun)
+			}
+			if m := e.reload(t, e.seat.ID).Metadata; m["state"] != string(session.StateSuspended) || !e.sp.IsRunning(name) {
+				t.Fatalf("+%s: row state=%q running=%v, want suspended while the drain stops the runtime", elapsed, m["state"], e.sp.IsRunning(name))
+			}
+			e.advance(time.Minute)
+		}
+		e.advance(time.Minute)
+		e.tick(t, []beads.Bead{work}, withReadyAssignedFlags([]bool{true})) // stops it and completes the drain
+		assertDrainedUserHold(t, e.reload(t, e.seat.ID), "user-hold")
+	})
+
+	// The drain window's row reads suspended over a live runtime, so a city
+	// stop inside it (gc stop, gc restart) must still stop that runtime. The
+	// city-stop mark passes over a suspended row, and the sweep's suspend tears
+	// the runtime down, clearing only the wake stamp: the user hold survives.
+	t.Run("managed, a city stop in the drain window stops the runtime and keeps the hold", func(t *testing.T) {
+		e, work, name := runningSeatWithWork(t)
+		if _, err := sessionFrontDoor(e.mem).OperatorSuspend(e.seat.ID, e.clk.Now()); err != nil {
+			t.Fatalf("OperatorSuspend: %v", err)
+		}
+		e.tick(t, []beads.Bead{work}, withReadyAssignedFlags([]bool{true})) // begins the user-hold drain
+		if m := e.reload(t, e.seat.ID).Metadata; m["state"] != string(session.StateSuspended) || m["last_woke_at"] == "" || !e.sp.IsRunning(name) {
+			t.Fatalf("row state=%q last_woke_at=%q running=%v, want suspended over the live runtime, its wake stamp left to the drain (test premise)",
+				m["state"], m["last_woke_at"], e.sp.IsRunning(name))
+		}
+		// The controller shutdown's mark and its immediate stop (gracefulStopAll
+		// with no grace period).
+		markCityStopSessionSleepReason(sessionFrontDoor(e.mem), io.Discard)
+		var stderr strings.Builder
+		targets := stopTargetsForNames([]string{name}, e.cfg, e.mem, &stderr)
+		if stopped := stopTargetsBounded(targets, e.cfg, e.mem, e.sp, events.Discard, "gc", io.Discard, &stderr); stopped != 1 || e.sp.IsRunning(name) {
+			t.Fatalf("city stop reported %d stopped with the runtime running=%v (stderr %q), want it stopped", stopped, e.sp.IsRunning(name), stderr.String())
+		}
+		if m := e.reload(t, e.seat.ID).Metadata; m["state"] != string(session.StateSuspended) ||
+			m["sleep_intent"] != string(session.SleepReasonUserHold) || m["held_until"] == "" || m["last_woke_at"] != "" {
+			t.Fatalf("after the city stop: state=%q sleep_intent=%q held_until=%q last_woke_at=%q, want suspended under the user hold with the wake stamp cleared",
+				m["state"], m["sleep_intent"], m["held_until"], m["last_woke_at"])
 		}
 	})
 
