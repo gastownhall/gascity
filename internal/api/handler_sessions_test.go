@@ -280,10 +280,14 @@ func (s *cachedOnlyListStoreForSessionTest) CachedListRefreshing(_ context.Conte
 type apiListQueryCaptureStore struct {
 	beads.Store
 	listCalls []beads.ListQuery
+	listDelay time.Duration
 }
 
 func (s *apiListQueryCaptureStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	s.listCalls = append(s.listCalls, query)
+	if query.Status == "in_progress" && s.listDelay > 0 {
+		<-time.After(s.listDelay)
+	}
 	return s.Store.List(query)
 }
 
@@ -9123,5 +9127,69 @@ func TestHandleSessionListActiveBeadSkipsSuspendedRig(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("session %s not listed in %+v", info.ID, resp.Items)
+	}
+}
+
+func TestSessionPageBoundsWorkLookups(t *testing.T) {
+	for _, route := range activeWorkListRoutes[:2] {
+		for _, warm := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/warm=%v", route.name, warm), func(t *testing.T) {
+				fs := newSessionFakeState(t)
+				cold := &apiListQueryCaptureStore{Store: beads.NewMemStore()}
+				warmStore := &cachedOnlyListStoreForSessionTest{MemStore: beads.NewMemStore(), blockList: true}
+				var store beads.Store = cold
+				if warm {
+					store = warmStore
+				}
+				fs.stores["myrig"] = store
+				var id string
+				for i := 0; i < 24; i++ {
+					info := createTestSession(t, fs.cityBeadStore, fs.sp, fmt.Sprintf("s-%02d", i))
+					if i == 0 {
+						id = info.ID
+					}
+				}
+				want := addActiveWork(t, store, id)
+				body, _ := getActiveWorkList(t, route.handler(t, fs, New(fs)), httptest.NewRequest("GET", route.path(fs)+"?limit=100", nil))
+				if len(body.Items) != 24 || body.activeBeadOf(t, id) != want {
+					t.Fatalf("page size = %d, first session work = %q; want 24 and %q", len(body.Items), body.activeBeadOf(t, id), want)
+				}
+				if warm {
+					if warmStore.listCalls != 0 {
+						t.Fatalf("warm backing reads = %d, want zero", warmStore.listCalls)
+					}
+				} else {
+					if len(cold.listCalls) != 1 {
+						t.Fatalf("24 sessions, backing reads = %d, want one", len(cold.listCalls))
+					}
+					plan := beads.NativeListPlan(cold.listCalls[0])
+					if len(plan) != 1 || plan[0].Status != "in_progress" || !beads.NativeListRequestKeyed(plan[0]) {
+						t.Fatalf("page query must be one status-keyed read: %+v", cold.listCalls[0])
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSessionPageHundredSessionLatency(t *testing.T) {
+	for _, route := range activeWorkListRoutes[:2] {
+		t.Run(route.name, func(t *testing.T) {
+			fs := newSessionFakeState(t)
+			store := &apiListQueryCaptureStore{Store: beads.NewMemStore(), listDelay: 5 * time.Millisecond}
+			fs.stores["myrig"] = store
+			for i := 0; i < 100; i++ {
+				info := createTestSession(t, fs.cityBeadStore, fs.sp, fmt.Sprintf("s-%03d", i))
+				addActiveWork(t, store, info.ID)
+			}
+			body, elapsed := getActiveWorkList(t, route.handler(t, fs, New(fs)), httptest.NewRequest("GET", route.path(fs)+"?limit=100", nil))
+			t.Logf("100-session GET /sessions elapsed=%s, backing List calls=%d", elapsed, len(store.listCalls))
+			if len(body.Items) != 100 || len(store.listCalls) != 1 {
+				t.Fatalf("page size=%d, backing List calls=%d; want 100 and one", len(body.Items), len(store.listCalls))
+			}
+			if elapsed >= 2*time.Second {
+				t.Fatalf("100-session list took %s, bound 2s", elapsed)
+			}
+		})
 	}
 }

@@ -21,9 +21,10 @@ import (
 )
 
 // isActiveWorkLookupQuery reports whether query is an active-bead lookup's
-// read: in_progress work assigned to one or more identities.
+// read. Session pages query all in_progress work once; agent and detail
+// lookups may still narrow by assignee.
 func isActiveWorkLookupQuery(query beads.ListQuery) bool {
-	return query.Status == "in_progress" && (query.Assignee != "" || len(query.Assignees) > 0)
+	return query.Status == "in_progress"
 }
 
 // faultyActiveWorkStore stands in for a bd-backed work store whose

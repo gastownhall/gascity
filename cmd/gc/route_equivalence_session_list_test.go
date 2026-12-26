@@ -533,12 +533,12 @@ func TestSessionListAPIRouteRefusesAPartialAnswer(t *testing.T) {
 }
 
 // sessionListActiveWorkDownStore fails every active-work read, the
-// in_progress-by-assignee read GET /sessions makes to fill a row's
+// in_progress read GET /sessions makes to fill a row's
 // active_bead, as a rig store whose backend is down does.
 type sessionListActiveWorkDownStore struct{ beads.Store }
 
 func (s sessionListActiveWorkDownStore) List(query beads.ListQuery) ([]beads.Bead, error) {
-	if query.Status == "in_progress" && query.Assignee != "" {
+	if query.Status == "in_progress" {
 		return nil, errors.New("bd list: connection refused")
 	}
 	return s.Store.List(query)
