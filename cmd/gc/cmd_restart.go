@@ -32,8 +32,13 @@ immediate reconcile.`,
 		},
 	}
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit JSONL summary")
+	cmd.Flags().BoolVar(&allowSupervisorRestart, allowSupervisorRestartFlag, false,
+		"allow restarting the shared supervisor even when it also runs other registered cities (cycles them)")
 	return cmd
 }
+
+// restartStopHook is the stop leg of gc restart; tests replace it.
+var restartStopHook = cmdStop
 
 func cmdRestartJSON(args []string, stdout, stderr io.Writer, jsonOut bool) int {
 	// Resolve the city reference ONCE up front (accepting a path or a
@@ -50,7 +55,10 @@ func cmdRestartJSON(args []string, stdout, stderr io.Writer, jsonOut bool) int {
 	if jsonOut {
 		restartStdout = io.Discard
 	}
-	if code := cmdStop(resolvedArgs, restartStdout, stderr, 0, false); code != 0 {
+	if restartWouldRefuseDrift(cityPath, stderr) {
+		return 1
+	}
+	if code := restartStopHook(resolvedArgs, restartStdout, stderr, 0, false); code != 0 {
 		return code
 	}
 	code := doStartWithNameOverride(resolvedArgs, false /*controllerMode*/, restartStdout, stderr, nameOverride)
@@ -64,6 +72,19 @@ func cmdRestartJSON(args []string, stdout, stderr io.Writer, jsonOut bool) int {
 		CityName: nameOverride,
 		CityPath: cityPath,
 	})
+}
+
+// restartWouldRefuseDrift reports whether the start leg of gc restart would
+// refuse to restart a drifted supervisor. It checks before the stop leg so
+// a refusal stops nothing. On refusal it writes the reason to stderr.
+func restartWouldRefuseDrift(cityPath string, stderr io.Writer) bool {
+	probe, ok := probeStartDrift(cityPath)
+	if !ok || !probe.Result.Error {
+		return false
+	}
+	printStartDriftRefusal(stderr, probe)
+	fmt.Fprintln(stderr, "gc restart: nothing was stopped.") //nolint:errcheck // best-effort stderr
+	return true
 }
 
 // restartTarget resolves the restart argument once to the city path and its

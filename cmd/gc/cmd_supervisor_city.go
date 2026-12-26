@@ -300,11 +300,13 @@ func otherRegisteredCities(targetCityPath string) ([]supervisor.CityEntry, error
 // confirmCrossCitySupervisorImpact warns the operator when registering or
 // reconciling cityPath is about to interact with a supervisor that is
 // currently managing other registered cities. The reconcile path normally
-// uses a graceful socket reload (same supervisor PID), but escalates to a
-// non-graceful kill-and-respawn when the supervisor is absent, drifted
-// from the local binary, or in a zombie state after a recent
-// `gc supervisor stop`. The new supervisor inherits all previously-
-// registered cities, cycling their in-flight work without prior notice.
+// uses a graceful socket reload (same supervisor PID). Restarting a live
+// supervisor that drifted from the local binary, or refreshing its service
+// file, needs gc start's --allow-supervisor-restart while other cities are
+// registered, and no other city's kill switch may forbid it. Replacing an
+// absent supervisor, or one in a zombie state after a recent
+// `gc supervisor stop`, still starts a new supervisor that inherits all
+// previously-registered cities, cycling their in-flight work.
 //
 // This guard makes the blast radius visible: it enumerates other registered
 // cities and asks the operator to confirm before any registry mutation or
@@ -355,8 +357,15 @@ func confirmCrossCitySupervisorImpact(cityPath string, promptOnImpact bool, stde
 	for _, e := range others {
 		fmt.Fprintf(stderr, "  - %s (%s)\n", e.EffectiveName(), e.Path) //nolint:errcheck // best-effort stderr
 	}
-	fmt.Fprintln(stderr, "Reload normally uses a graceful socket reload (same supervisor PID), but escalates to a non-graceful kill-and-respawn") //nolint:errcheck // best-effort stderr
-	fmt.Fprintln(stderr, "if the supervisor is absent, drifted, or in a zombie state — which cycles those cities' in-flight work.")               //nolint:errcheck // best-effort stderr
+	// Only the verbs that do not prompt (gc start) carry
+	// --allow-supervisor-restart.
+	restartConsent := "a deliberate supervisor restart"
+	if !promptOnImpact {
+		restartConsent = "--allow-supervisor-restart (or a deliberate supervisor restart)"
+	}
+	fmt.Fprintln(stderr, "Reload normally uses a graceful socket reload (same supervisor PID). A non-graceful restart of a live, drifted") //nolint:errcheck // best-effort stderr
+	fmt.Fprintf(stderr, "supervisor needs %s; replacing an absent or zombie supervisor still happens,\n", restartConsent)                  //nolint:errcheck // best-effort stderr
+	fmt.Fprintln(stderr, "and cycles those cities' in-flight work.")                                                                       //nolint:errcheck // best-effort stderr
 	if assumeYesForSupervisorCycle {
 		fmt.Fprintln(stderr, "Continuing (--yes).") //nolint:errcheck // best-effort stderr
 		return true
@@ -477,7 +486,10 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 
 	fmt.Fprintf(stdout, "Registered city '%s' (%s)\n", entry.EffectiveName(), entry.Path) //nolint:errcheck // best-effort stdout
 
-	if ensureSupervisorRunningHook(stdout, stderr) != 0 {
+	// gc init and gc register gate cross-city impact with their own prompt;
+	// only the start verbs carry --allow-supervisor-restart.
+	refreshPolicy := newSupervisorRefreshPolicy(cityPath, commandName, !promptOnImpact, allowSupervisorRestart)
+	if ensureSupervisorRunningHook(refreshPolicy, stdout, stderr) != 0 {
 		keepRegisteredCity(entry, stderr, commandName, "supervisor did not start")
 		return 1
 	}
@@ -490,7 +502,7 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 		for supervisorAliveHook() != 0 && time.Now().Before(deadline) {
 			time.Sleep(250 * time.Millisecond)
 		}
-		if ensureSupervisorRunningHook(stdout, stderr) != 0 {
+		if ensureSupervisorRunningHook(refreshPolicy, stdout, stderr) != 0 {
 			keepRegisteredCity(entry, stderr, commandName, "supervisor did not start after retry")
 			return 1
 		}

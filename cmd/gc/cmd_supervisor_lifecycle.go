@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	ensureSupervisorRunningHook              = ensureSupervisorRunning
+	ensureSupervisorRunningHook              = ensureSupervisorRunningWithPolicy
 	reloadSupervisorHook                     = reloadSupervisor
 	supervisorAliveHook                      = supervisorAlive
 	unloadSupervisorServiceHook              = unloadSupervisorService
@@ -1116,7 +1116,16 @@ func supervisorProcessDescendsFrom(pid, ancestor int) (bool, error) {
 	}
 }
 
+// ensureSupervisorRunning is ensureSupervisorRunningWithPolicy with the
+// zero policy, which may restart the supervisor to refresh its service.
 func ensureSupervisorRunning(stdout, stderr io.Writer) int {
+	return ensureSupervisorRunningWithPolicy(supervisorRefreshPolicy{}, stdout, stderr)
+}
+
+// ensureSupervisorRunningWithPolicy makes sure a supervisor is running,
+// installing or refreshing its platform service as needed. policy decides
+// whether refreshing a changed service file may restart a live supervisor.
+func ensureSupervisorRunningWithPolicy(policy supervisorRefreshPolicy, stdout, stderr io.Writer) int {
 	delegation, delegated, err := supervisorSystemdDelegation()
 	if err != nil {
 		fmt.Fprintf(stderr, "gc: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -1179,7 +1188,7 @@ func ensureSupervisorRunning(stdout, stderr io.Writer) int {
 	}
 	// Always regenerate the service file so upgrades pick up template
 	// changes (e.g. PATH captured from the user's shell).
-	if doSupervisorInstall(stdout, stderr) != 0 {
+	if doSupervisorInstallWithPolicy(policy, stdout, stderr) != 0 {
 		if supervisorAlive() != 0 {
 			return 0
 		}
@@ -1632,7 +1641,15 @@ starts on login.`,
 	return cmd
 }
 
+// doSupervisorInstall is doSupervisorInstallWithPolicy with the zero
+// policy: gc supervisor install always refreshes a changed service.
 func doSupervisorInstall(stdout, stderr io.Writer) int {
+	return doSupervisorInstallWithPolicy(supervisorRefreshPolicy{}, stdout, stderr)
+}
+
+// doSupervisorInstallWithPolicy installs the supervisor platform service;
+// policy decides whether a changed service may restart a live supervisor.
+func doSupervisorInstallWithPolicy(policy supervisorRefreshPolicy, stdout, stderr io.Writer) int {
 	if err := refuseSupervisorOnWorkerSite(); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -1658,7 +1675,7 @@ func doSupervisorInstall(stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc supervisor install: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	return installSupervisorService(goruntime.GOOS, data, stdout, stderr)
+	return installSupervisorService(goruntime.GOOS, policy, data, stdout, stderr)
 }
 
 func newSupervisorUninstallCmd(stdout, stderr io.Writer) *cobra.Command {
@@ -2553,6 +2570,13 @@ func warnSupervisorSystemdWarmRefreshPreservedUnit(stderr io.Writer, service str
 }
 
 func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Writer) int {
+	return installSupervisorLaunchdWithPolicy(supervisorRefreshPolicy{}, data, stdout, stderr)
+}
+
+// installSupervisorLaunchdWithPolicy installs data as the launchd service.
+// When the plist changed under a live supervisor and policy blocks a
+// restart, it leaves the plist and the service alone.
+func installSupervisorLaunchdWithPolicy(policy supervisorRefreshPolicy, data *supervisorServiceData, stdout, stderr io.Writer) int {
 	sweepStaleIsolatedSupervisorServices(stderr)
 	content, err := renderSupervisorTemplate(supervisorLaunchdTemplate, data)
 	if err != nil {
@@ -2575,6 +2599,12 @@ func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Wri
 	}
 	if contentUnchanged && supervisorAliveHook() != 0 {
 		fmt.Fprintf(stdout, "Installed launchd service: %s\n", path) //nolint:errcheck // best-effort stdout
+		return 0
+	}
+	if !contentUnchanged && policy.blocksRestart() && supervisorAliveHook() != 0 {
+		// Reloading the plist restarts the supervisor every registered
+		// city shares; leave the plist and the service as they are.
+		printSupervisorRefreshDeferred(stderr, policy, "plist", path)
 		return 0
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -2694,6 +2724,13 @@ func stopSupervisorSystemdForWarmRefresh(service string) ([]string, error) {
 }
 
 func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Writer) int {
+	return installSupervisorSystemdWithPolicy(supervisorRefreshPolicy{}, data, stdout, stderr)
+}
+
+// installSupervisorSystemdWithPolicy installs data as the systemd user
+// service. When the unit changed under an active service and policy blocks
+// a restart, it leaves the unit and the service alone.
+func installSupervisorSystemdWithPolicy(policy supervisorRefreshPolicy, data *supervisorServiceData, stdout, stderr io.Writer) int {
 	sweepStaleIsolatedSupervisorServices(stderr)
 	// Check the binary guard before probing systemd so a refused install
 	// emits no systemctl calls for the install itself (the stale-service
@@ -2746,6 +2783,12 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 	}
 	contentChanged := string(existing) != content
 	active := supervisorSystemctlActive(service)
+	if contentChanged && active && policy.blocksRestart() {
+		// Refreshing the unit restarts the supervisor every registered
+		// city shares; leave the unit and the service as they are.
+		printSupervisorRefreshDeferred(stderr, policy, "unit", path)
+		return 0
+	}
 	if contentChanged && active {
 		pid, ready, err := supervisorRunningPreserveSignalReady()
 		if err != nil {

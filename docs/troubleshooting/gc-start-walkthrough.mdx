@@ -111,6 +111,20 @@ systemctl --user restart gascity-supervisor
 gc start
 ```
 
+On a host whose supervisor also serves other registered cities, `gc
+start` refuses instead and names the cities a restart would cycle: a
+supervisor restart cycles every city's orchestrator (sessions are
+preserved). Restart it deliberately once those cities are quiet (with
+the unit commands above), or authorize the cycle for this run:
+
+```bash
+gc start --allow-supervisor-restart
+```
+
+A city's `[daemon].auto_restart_on_drift = false` blocks the restart
+even with the flag, and so does another city's `city.toml` that `gc`
+cannot read.
+
 If the supervisor lifecycle is delegated to an operator-managed unit via
 `GC_SUPERVISOR_SYSTEMD_UNIT` (see "Delegating the Supervisor Lifecycle"
 in the troubleshooting guide), restart that unit instead:
