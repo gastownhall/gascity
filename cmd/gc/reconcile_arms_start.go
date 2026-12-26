@@ -129,17 +129,23 @@ func (r *rowFacts) occupantCorpseInLease() bool {
 // its start is in flight (last_woke_at plus the startup timeout and the
 // stale-key and settle allowances) or its attempt is fresh (the anchor,
 // pending_create_started_at or the row's creation, plus
-// staleCreatingStateTimeout), whichever ends later; a never-started one's
-// runs pendingCreateNeverStartedTimeout past its anchor.
+// staleCreatingStateTimeout), whichever ends later; a started one whose
+// last_woke_at does not parse holds only that fresh attempt; a never-started
+// one's (last_woke_at empty) runs pendingCreateNeverStartedTimeout past its
+// anchor.
 func (r *rowFacts) pendingCreateLeaseEnd() time.Time {
 	info := r.row.Info
 	anchor := info.CreatedAt
 	if started, ok := parseRFC3339Metadata(info.PendingCreateStartedAt); ok {
 		anchor = started
 	}
-	woke, ok := parseRFC3339Metadata(strings.TrimSpace(info.LastWokeAt))
-	if !ok {
+	lastWoke := strings.TrimSpace(info.LastWokeAt)
+	if lastWoke == "" {
 		return anchor.Add(pendingCreateNeverStartedTimeout).Add(time.Second) // expired only strictly after
+	}
+	woke, ok := parseRFC3339Metadata(lastWoke)
+	if !ok {
+		return anchor.Add(staleCreatingStateTimeout) // unparseable: a started attempt, not a never-started create
 	}
 	startup := time.Minute
 	if r.w.Env != nil && r.w.Env.Cfg != nil && r.w.Env.Cfg.Session.StartupTimeoutDuration() > 0 {
