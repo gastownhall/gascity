@@ -607,6 +607,12 @@ func libraryExtensionBackend(scopeRoot string) (string, bool) {
 // BD_SMART_GATE) reach the library as they reach bd. A backend that cannot
 // record a journal the env or workspace enables fails the open rather than
 // return a handle whose writes would go unrecorded.
+//
+// The store it returns offers no conditional (revision-fenced) writes
+// (withholdRevisionFences): a Beads Cloud cell refuses the fence and the
+// Beads Cloud gateway reports that refusal as 502 outcome_unknown, so
+// conditional writes resolve as not offered (auto degrades to the legacy
+// write path, require refuses).
 func (opts StoreOpenOptions) openLibraryExtensionStore(ctx context.Context, provider, backend string) (StoreOpenResult, error) {
 	if scopeHasExecutableBdHooks(opts.ScopeRoot) {
 		diag := BeadsDiagnostic{
@@ -622,6 +628,9 @@ func (opts StoreOpenOptions) openLibraryExtensionStore(ctx context.Context, prov
 	if err != nil {
 		return StoreOpenResult{}, fmt.Errorf("opening beads backend %q for scope %s through the linked beads library: %w", backend, opts.ScopeRoot, err)
 	}
+	if fenced, ok := native.(revisionFenceWithholder); ok {
+		fenced.withholdRevisionFences(fmt.Sprintf("revision-fenced writes are not sent to a %q (bd connect) store: a Beads Cloud cell refuses the fence and its gateway answers 502 outcome_unknown", backend))
+	}
 	return opts.stampedResult(StoreOpenResult{
 		Store: native,
 		Diagnostic: BeadsDiagnostic{
@@ -629,6 +638,14 @@ func (opts StoreOpenOptions) openLibraryExtensionStore(ctx context.Context, prov
 			NativeStoreEligible: true,
 		},
 	}, nil)
+}
+
+// revisionFenceWithholder is implemented by a store that can be told to offer
+// no conditional (revision-fenced) writes (NativeDoltStore). The
+// library-extension arm tells every store it opens: see
+// NativeDoltStore.withholdRevisionFences for why.
+type revisionFenceWithholder interface {
+	withholdRevisionFences(reason string)
 }
 
 // openProxiedNative is the proxied-server arm.

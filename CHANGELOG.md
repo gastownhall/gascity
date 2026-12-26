@@ -2574,6 +2574,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   serves it after the city's next restart, as the client's own capability
   cache does.
 
+- **gc sends no revision-fenced write to a `bd connect`ed store it opens in
+  process.** A Beads Cloud cell keeps no row revisions it can fence on, and
+  the Beads Cloud gateway reports the cell's refusal of a fenced write as
+  `502 outcome_unknown`, so every conditional write gc sent there (the
+  default `conditional_writes = "auto"`) came back "maybe committed". An http
+  scope's in-process store now offers no conditional writes: under `auto`
+  gc takes its unfenced write path and logs the degrade once per store, and
+  under `require` the write is refused rather than sent unfenced.
+
 ## [1.5.3] - 2026-12-16
 
 Gas City 1.5.3 is a hotfix release on the 1.5.2 line. It fixes the five

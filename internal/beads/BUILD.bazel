@@ -247,6 +247,7 @@ go_test(
         "native_dolt_store_graph_deadline_test.go",
         "native_dolt_store_graph_validate_test.go",
         "native_dolt_store_guarded_batch_integration_test.go",
+        "native_dolt_store_http_fences_test.go",
         "native_dolt_store_integration_test.go",
         "native_dolt_store_label_cas_integration_test.go",
         "native_dolt_store_lifecycle_test.go",

@@ -178,6 +178,9 @@ func (s *NativeDoltStore) CloseWithMetadataIfMatch(id string, expectedRevision i
 // NOT conditional-write capable, and this probe must say so rather than claim
 // unconditional support.
 func (s *NativeDoltStore) probeConditionalWriteCapability() (bool, string) {
+	if reason := s.revisionFencesWithheld; reason != "" {
+		return false, reason
+	}
 	storage, release, err := s.acquireStorage()
 	if err != nil {
 		return false, err.Error()
@@ -202,6 +205,22 @@ func (s *NativeDoltStore) probeConditionalWriteCapability() (bool, string) {
 		return false, err.Error()
 	}
 	return true, "native beads backend exposes the issueops lifecycle, deleter, batch-apply, reader and edge-reader roles"
+}
+
+// withholdRevisionFences makes the store offer no conditional
+// (revision-fenced) writes, for reason. The factory calls it on a store it
+// opened through the library-extension arm, before handing the store out, so
+// it needs no lock. ResolveConditionalWriter then reports the store incapable:
+// under auto its callers take their legacy, unfenced write path with a loud
+// degrade, and under require they are refused.
+//
+// The reason is a Beads Cloud fact. A cell keeps no row revisions it can fence
+// on (it answers 501 "BDP revisions are opaque"), and the Beads Cloud gateway
+// does not forward that 501: a refused fenced mutation comes back as 502
+// outcome_unknown. A fenced write there would therefore be reported "maybe
+// committed" every time, which is worse than not offering the fence.
+func (s *NativeDoltStore) withholdRevisionFences(reason string) {
+	s.revisionFencesWithheld = reason
 }
 
 // conditionalLabelsGuarded reports that UpdateIfMatch applies labels in the

@@ -413,6 +413,12 @@ type NativeDoltStore struct {
 	// served, one per operation; see native_dolt_store_degrade.go.
 	degraded nativeDegradations
 
+	// revisionFencesWithheld, when non-empty, is why this store offers no
+	// conditional (revision-fenced) writes: the factory sets it for a store it
+	// opened through the library-extension arm (an http `bd connect` scope),
+	// before the store is handed to anyone. See withholdRevisionFences.
+	revisionFencesWithheld string
+
 	// poolStale marks a handle whose pooled connections point at a proxy
 	// generation that has already been replaced, so the next read must reconnect
 	// BEFORE it is served rather than after it fails.
