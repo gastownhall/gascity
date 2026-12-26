@@ -276,6 +276,9 @@ type CityRuntime struct {
 
 	// Bead-driven reconciler state (Phase 2f).
 	sessionDrains *drainTracker // in-memory drain tracker; nil when bead reconciler disabled
+	// lastNudgePollerReap is when runReapOrphanedNudgePollers last scanned the
+	// pollers directory; zero until the first reap of this process.
+	lastNudgePollerReap time.Time
 	// ownerlessRuntimes is the closed-bead reap's memory of runtimes whose
 	// owner row the store does not hold, across ticks (CONTRACT v5.10j); a
 	// restart forgets it.
@@ -3764,6 +3767,96 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		)
 	}
 	recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.nudge_stalled_pool_claims", phaseStart, nil)
+
+	// Reap detached nudge pollers whose session is gone or long-drained.
+	// Pollers are their own process-group leaders, so session teardown never
+	// reaches them; without this they poll the store every cycle forever.
+	// Skipped on a partial snapshot: an incomplete keep set must not kill
+	// live pollers (a missed reap self-corrects next tick; a wrong kill is
+	// healed only by the next nudge send). bootReconcile skips for parity
+	// with the other deferred boot sweeps.
+	if !bootReconcile && !result.SessionQueryPartial && !result.StoreQueryPartial {
+		cr.runReapOrphanedNudgePollers(sessionBeads, recordPhase)
+	}
+}
+
+// runReapOrphanedNudgePollers runs and records the orphaned nudge poller reap
+// for both reconcilers (the legacy beadReconcileTick and the v2 maintenance
+// phase). It skips a missing or degraded session snapshot, since an
+// incomplete keep set must not kill live pollers, and runs at most once per
+// nudgePollerReapInterval because each pass scans the whole pollers
+// directory. The first call always runs.
+func (cr *CityRuntime) runReapOrphanedNudgePollers(sessionBeads *sessionBeadSnapshot, recordPhase func(TraceSiteCode, string, time.Time, map[string]any)) {
+	if sessionBeads == nil || sessionBeads.LoadError() != nil || cr.cityPath == "" {
+		return
+	}
+	if !cr.lastNudgePollerReap.IsZero() && time.Since(cr.lastNudgePollerReap) < nudgePollerReapInterval {
+		return
+	}
+	phaseStart := time.Now()
+	cr.lastNudgePollerReap = phaseStart
+	cr.reapOrphanedNudgePollersTick(sessionBeads)
+	recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.reap_orphaned_nudge_pollers", phaseStart, nil)
+}
+
+// reapOrphanedNudgePollersTick reaps detached nudge pollers whose owning
+// session is closed/absent from the open session set, or has sat drained past
+// pollerDrainReapGrace. A reaped poller self-heals on demand: the next nudge
+// send to its session re-spawns it via maybeStartNudgePoller.
+func (cr *CityRuntime) reapOrphanedNudgePollersTick(sessionBeads *sessionBeadSnapshot) {
+	if sessionBeads == nil || cr.cityPath == "" {
+		return
+	}
+	now := time.Now()
+	keep := make(map[string]bool)
+	for _, info := range sessionBeads.OpenInfos() {
+		if info.Closed || strings.TrimSpace(info.MetadataState) == string(sessionpkg.BaseStateClosed) {
+			continue
+		}
+		sn := strings.TrimSpace(info.SessionName)
+		if sn == "" {
+			sn = strings.TrimSpace(info.SessionNameMetadata)
+		}
+		if sn == "" {
+			continue
+		}
+		if cr.sessionDrainedPastPollerGrace(info, now) {
+			continue
+		}
+		keep[sn] = true
+	}
+	reaped := reapLiveNudgePollers(cr.cityPath, func(sessionName, _ string) bool {
+		return keep[sessionName]
+	}, cr.stderr)
+	for _, target := range reaped {
+		fmt.Fprintf(cr.stderr, "%s: reaped orphaned nudge poller %s (session closed or drained past grace)\n", cr.logPrefix, target) //nolint:errcheck
+	}
+}
+
+// sessionDrainedPastPollerGrace reports whether info has been drained longer
+// than pollerDrainReapGrace. The in-memory drain clock is preferred; the
+// bead's last-activity timestamp is the durable fallback so long-drained
+// sessions stay covered across controller restarts. Unknown age keeps the
+// poller (conservative).
+func (cr *CityRuntime) sessionDrainedPastPollerGrace(info sessionpkg.Info, now time.Time) bool {
+	drained := strings.TrimSpace(info.MetadataState) == string(sessionpkg.BaseStateDrained) ||
+		strings.TrimSpace(info.SleepReason) == "drained"
+	if !drained {
+		return false
+	}
+	if cr.sessionDrains != nil {
+		if ds := cr.sessionDrains.get(info.ID); ds != nil {
+			return now.Sub(ds.startedAt) > pollerDrainReapGrace
+		}
+	}
+	since := info.LastActive
+	if since.IsZero() {
+		since = info.CreatedAt
+	}
+	if since.IsZero() {
+		return false
+	}
+	return now.Sub(since) > pollerDrainReapGrace
 }
 
 // runDetachedHandoffOrphansDelta runs and records the detached handoff

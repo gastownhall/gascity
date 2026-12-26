@@ -1178,6 +1178,7 @@ func TestCityRuntimeV2FullTickRunsOnlyMaintenance(t *testing.T) {
 	assertLinesEqual(t, "v2 tick bead_reconcile sub-steps", subSteps, []string{
 		"bead_reconcile.sweep_detached_handoff_orphans",
 		"bead_reconcile.nudge_dispatch_tick",
+		"bead_reconcile.reap_orphaned_nudge_pollers",
 	})
 	if !transcriptMetaStarted(cr) {
 		t.Error("the v2 tick did not start the historical transcript pass")
