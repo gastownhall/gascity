@@ -5,7 +5,7 @@
 # the bead, else at its gc.routed_to target (the graph.v2 claim shape leaves
 # the assignee empty until a session claims the step), resolving a pool base
 # to its active members. Idempotent; a given (blocker, dependent) pair is
-# nudged at most once. See assets/scripts/cascade-nudge-on-blocker-close.sh.
+# nudged once. See assets/scripts/cascade-nudge-on-blocker-close.sh.
 #
 # Triggers on bead.closed — the event the close transition actually emits
 # (a closed bead only emits bead.updated on a later metadata edit), so this
