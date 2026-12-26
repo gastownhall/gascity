@@ -2434,6 +2434,7 @@ go_test(
         "seat_hook_split_city_test.go",
         "seat_parked_resume_test.go",
         "seat_parked_test.go",
+        "seat_work_exclude_test.go",
         "seat_work_helpers_test.go",
         "session_action_json_test.go",
         "session_alias_assignment_guard_test.go",

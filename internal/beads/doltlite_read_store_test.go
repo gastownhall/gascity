@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -60,6 +61,58 @@ func TestDoltliteReadStoreSkipLabels(t *testing.T) {
 	}
 	if len(rows[0].Labels) != 0 {
 		t.Fatalf("labels hydrated with SkipLabels=true: %v", rows[0].Labels)
+	}
+}
+
+func TestDoltliteReadStoreListAppliesExclusions(t *testing.T) {
+	store, closeStore := newTestDoltliteReadStore(t)
+	defer closeStore()
+
+	q := ListQuery{
+		AllowScan:               true,
+		TierMode:                TierBoth,
+		SkipLabels:              true,
+		ExcludeTypes:            []string{"session"},
+		ExcludeUnassignedLabels: []string{"gc:nudge", "tier-test"},
+	}
+	rows, err := store.List(q)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	listed := map[string]bool{}
+	for _, row := range rows {
+		listed[row.ID] = true
+	}
+	for id, want := range map[string]bool{
+		"gc-session":        false,
+		"gc-nudge":          false,
+		"gc-tier-issue":     false,
+		"gc-tier-wisp":      true,
+		"gc-tier-nohistory": true,
+		"gc-ready":          true,
+	} {
+		if listed[id] != want {
+			t.Errorf("%s listed = %v, want %v", id, listed[id], want)
+		}
+	}
+
+	// The two newest issues rows are excluded: a backend limit would be spent
+	// on them.
+	limited, err := store.List(ListQuery{
+		Status:                  "open",
+		Sort:                    SortCreatedDesc,
+		Limit:                   2,
+		ExcludeUnassignedLabels: []string{"tier-test", "gc:order-tracking"},
+	})
+	if err != nil {
+		t.Fatalf("List with limit: %v", err)
+	}
+	if len(limited) != 2 {
+		t.Fatalf("limited rows = %d, want 2", len(limited))
+	}
+
+	if _, err := store.Count(context.Background(), q); !errors.Is(err, ErrCountUnsupported) {
+		t.Fatalf("Count with exclusions: err = %v, want ErrCountUnsupported", err)
 	}
 }
 
