@@ -2529,15 +2529,13 @@ func TestSyncGCHandlesUndeclaredDatabaseBesideDeclaredStores(t *testing.T) {
 	}
 	for _, want := range []string{
 		"orphan: ERROR: no scope declares database orphan",
-		"other databases will still be handled by sync",
-		"gc dolt cleanup",
-		"gc dolt cleanup --force",
+		"nothing purged; the sync continues",
+		"'gc dolt cleanup' lists leftover databases; with --force it deletes all of them",
 		"Purged 3 ephemeral bead(s) from hq\n",
 		"Purged 3 ephemeral bead(s) from web\n",
 		"hq: pushed main -> origin:main",
 		"web: pushed main -> origin:main",
-		"sync: purge failed: orphan",
-		"other databases were handled by sync",
+		"sync: purge failed: orphan\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("output missing %q:\n%s", want, out)
@@ -2549,11 +2547,9 @@ func TestSyncGCHandlesUndeclaredDatabaseBesideDeclaredStores(t *testing.T) {
 		t.Fatalf("sync help: %v\n%s", err, help)
 	}
 	for _, want := range []string{
-		"fail on undeclared databases",
-		"sync continues for others",
-		"gc dolt cleanup",
-		"gc dolt cleanup --force",
-		"deletes beads in the selected database",
+		"A database that no scope declares is not purged",
+		"'gc dolt cleanup' lists such",
+		"with --force it deletes all of them",
 	} {
 		if !strings.Contains(help, want) {
 			t.Fatalf("help missing %q:\n%s", want, help)
