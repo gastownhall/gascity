@@ -1,5 +1,29 @@
 # scripts — change guide
 
+## Lint caches are used in place, one run per slot
+
+With `LINT_CACHE_ROOT=<absolute dir>`, `make lint-golangci` runs through
+`lint-with-cache` on `<root>/slots/<key>/<n>/{go,lint}`. Unset, it runs
+golangci-lint directly. Rules that keep a warm run both fast and correct:
+
+- **Never copy or move a slot, and never put a random path in `GOCACHE`.**
+  golangci-lint hashes the absolute path of the cgo files Go generates inside
+  `GOCACHE`, so a moved cache misses for `net` and everything importing it.
+- **`-trimpath` stays in the lint child's `GOFLAGS`.** Without it Go keys each
+  build by the checkout's directory.
+- **One run holds one slot** by `flock` on the slot directory. The lint child
+  inherits the lock, so a killed wrapper cannot free a slot that is still
+  being written. There is no PID, lock or status file.
+- **Only audited golangci-lint versions share results across checkouts**
+  (2.14.0, which stores module-relative issue positions). Other versions reuse
+  Go build objects only: they replay a deleted checkout's paths, and
+  suppressed findings then leak (ga-3w9i).
+- **`LINT_CACHE_MAX_BYTES` (16 GiB) bounds the whole root.** A run trims at its
+  start and again as it frees its slot, least recently used first, and never
+  evicts a held slot. The root can exceed the limit only while lint runs.
+
+`//scripts:lint_cache_test` covers these rules.
+
 ## Hermetic Git test config is mirrored
 
 `Makefile`'s `TEST_ENV` and the nested `env -i` wrappers in

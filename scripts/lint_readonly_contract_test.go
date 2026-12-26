@@ -79,6 +79,37 @@ func TestLintAllowsParallelRunners(t *testing.T) {
 	}
 }
 
+// LINT_CACHE_ROOT opts a host in to scripts/lint-with-cache. Every other host
+// must keep running golangci-lint itself, with the caller's caches.
+func TestLintCacheRootSelectsTheCacheWrapper(t *testing.T) {
+	fixture := newPRStaticScopeFixture(t, map[string]string{
+		"example.go": "package example\n\nfunc Value() int { return 1 }\n",
+	})
+	for name, test := range map[string]struct {
+		root string
+		want string
+	}{
+		"unset": {"", "/lint/golangci-lint run ./..."},
+		"set":   {"/cache", `python3 "` + filepath.Join(repoRoot(t), "scripts", "lint-with-cache") + `" /lint/golangci-lint run ./...`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := makeCommand("--no-print-directory", "--dry-run", "-f", fixture.productionMakefile,
+				"GOLANGCI_LINT=/lint/golangci-lint", "--assume-old=/lint/golangci-lint",
+				"LINT_CACHE_ROOT="+test.root, "lint-golangci")
+			cmd.Dir = fixture.repoRoot
+			cmd.Env = fixture.commandEnv()
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("dry run failed: %v\n%s", err, output)
+			}
+			_, got, found := strings.Cut(strings.TrimSpace(string(output)), "GOMEMLIMIT=6GiB ")
+			if got = strings.Join(strings.Fields(got), " "); !found || got != test.want {
+				t.Fatalf("lint-golangci runs %q, want %q\n%s", got, test.want, output)
+			}
+		})
+	}
+}
+
 func TestQualityGateTargetsUseReadonlyModuleDownloads(t *testing.T) {
 	makefile, err := os.ReadFile(filepath.Join(repoRoot(t), "Makefile"))
 	if err != nil {

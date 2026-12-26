@@ -372,6 +372,7 @@ LINT_GOMEMLIMIT ?= 6GiB
 LINT_ENV = GOFLAGS="$(QUALITY_GATE_GOFLAGS)" GOMEMLIMIT=$(LINT_GOMEMLIMIT)
 QUALITY_GATE_GOFLAGS = $$(go env GOFLAGS | sed -E 's/(^|[[:space:]])-mod=[^[:space:]]+//g') -mod=readonly
 CI_STATIC_SELECT := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))scripts/ci-static-select
+LINT_CACHE_RUNNER := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))scripts/lint-with-cache
 
 # Lint and vet run as nogo (//tools/nogo): go vet's analyzers plus the
 # linters .golangci.yml enables, validated beside every Go compile, so
@@ -441,9 +442,9 @@ vet: lint
 ## lint-affected, lint-full: aliases of lint, kept for gate formulas (Bazel re-analyzes only packages whose inputs changed)
 lint-affected lint-full: lint
 
-## lint-golangci: golangci-lint outside Bazel, for hosts nogo does not cover (macOS jobs: darwin-only files)
+## lint-golangci: golangci-lint outside Bazel, for hosts nogo does not cover (macOS jobs: darwin-only files); LINT_CACHE_ROOT=<dir> keeps it warm across checkouts
 lint-golangci: $(GOLANGCI_LINT)
-	$(LINT_ENV) $(GOLANGCI_LINT) run $(LINT_FLAGS) ./...
+	$(LINT_ENV) $(if $(LINT_CACHE_ROOT),python3 "$(LINT_CACHE_RUNNER)") $(GOLANGCI_LINT) run $(LINT_FLAGS) ./...
 
 ## vet-go: plain `go vet` outside Bazel, for hosts nogo does not cover (macOS jobs)
 vet-go:
