@@ -2487,8 +2487,8 @@ func TestSyncGCRefusesANameWithoutExactlyOneStore(t *testing.T) {
 		db        string
 		want      string
 	}{
-		{name: "unknown", db: "nope", want: "no bead store declares database nope"},
-		{name: "not a pattern", db: "w.b", want: "no bead store declares database w.b"},
+		{name: "unknown", db: "nope", want: "no scope declares database nope"},
+		{name: "not a pattern", db: "w.b", want: "no scope declares database w.b"},
 		{name: "ambiguous", extraRigs: []string{"web"}, db: "web", want: "more than one bead store declares database web"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2505,6 +2505,59 @@ func TestSyncGCRefusesANameWithoutExactlyOneStore(t *testing.T) {
 				t.Fatalf("output missing %q and the summary:\n%s", tc.want, out)
 			}
 		})
+	}
+}
+
+// TestSyncGCHandlesUndeclaredDatabaseBesideDeclaredStores pins that an
+// undeclared leftover fails the purge phase without preventing declared
+// databases from being purged and synced.
+func TestSyncGCHandlesUndeclaredDatabaseBesideDeclaredStores(t *testing.T) {
+	f := writeSyncGCFixture(t)
+	leftover := filepath.Join(f.cityPath, "data", "orphan", ".dolt")
+	if err := os.MkdirAll(leftover, 0o755); err != nil {
+		t.Fatalf("mkdir leftover database: %v", err)
+	}
+
+	out, calls, err := f.run(t, nil, "--gc")
+	if err == nil {
+		t.Fatalf("sync must fail for an undeclared database:\n%s", out)
+	}
+	wantCalls := "BEADS_DIR=" + f.cityBeads + " purge --older-than 168h --force\n" +
+		"BEADS_DIR=" + f.rigBeads + " purge --older-than 168h --force\n"
+	if calls != wantCalls {
+		t.Fatalf("bd calls = %q, want only declared stores %q\noutput:\n%s", calls, wantCalls, out)
+	}
+	for _, want := range []string{
+		"orphan: ERROR: no scope declares database orphan",
+		"other databases will still be handled by sync",
+		"gc dolt cleanup",
+		"gc dolt cleanup --force",
+		"Purged 3 ephemeral bead(s) from hq\n",
+		"Purged 3 ephemeral bead(s) from web\n",
+		"hq: pushed main -> origin:main",
+		"web: pushed main -> origin:main",
+		"sync: purge failed: orphan",
+		"other databases were handled by sync",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+
+	help, err := runSync(t, f.binDir, f.cityPath, nil, "--help")
+	if err != nil {
+		t.Fatalf("sync help: %v\n%s", err, help)
+	}
+	for _, want := range []string{
+		"fail on undeclared databases",
+		"sync continues for others",
+		"gc dolt cleanup",
+		"gc dolt cleanup --force",
+		"deletes beads in the selected database",
+	} {
+		if !strings.Contains(help, want) {
+			t.Fatalf("help missing %q:\n%s", want, help)
+		}
 	}
 }
 

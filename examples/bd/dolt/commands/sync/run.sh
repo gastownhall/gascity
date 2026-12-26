@@ -92,7 +92,10 @@ while [ $# -gt 0 ]; do
       echo "  --dry-run   Show the per-database classification without pushing"
       echo "              (fetches read-only to classify; makes no other change)"
       echo "  --force     Force-push to remotes (bypasses the fast-forward check)"
-      echo "  --gc        Purge ephemeral beads closed more than 168h ago before sync"
+      echo "  --gc        Purge closed ephemerals older than 168h from declared stores"
+      echo "              and fail on undeclared databases; sync continues for others."
+      echo "              Use 'gc dolt cleanup' to list/remove leftovers;"
+      echo "              'gc dolt cleanup --force' deletes beads in the selected database."
       echo "  --db NAME   Sync only the named database"
       echo ""
       echo "On a bd-owned proxied city each bead scope (the city and every active"
@@ -1017,7 +1020,12 @@ bead_stores_for() {
 purge_database() {
   pd_stores=$(bead_stores_for "$1" "$2")
   if [ -z "$pd_stores" ]; then
-    echo "  $1: ERROR: no bead store declares database $1 (dolt_database in .beads/metadata.json) — nothing purged" >&2
+    if [ -n "$db_filter" ]; then
+      pd_continuation="the selected database will still be handled by sync"
+    else
+      pd_continuation="other databases will still be handled by sync"
+    fi
+    echo "  $1: ERROR: no scope declares database $1 (dolt_database in .beads/metadata.json) — nothing purged; $pd_continuation. Run 'gc dolt cleanup' to list and remove leftover databases; 'gc dolt cleanup --force' deletes the beads in that database." >&2
     return 1
   fi
   if [ "$(printf '%s\n' "$pd_stores" | wc -l)" -gt 1 ]; then
@@ -1127,7 +1135,11 @@ fi
 # script's output (tailForOrderFailureEvent, cmd/gc/order_dispatch.go) keeps
 # only a bounded tail, so this summary must survive that truncation window.
 if [ -n "$purge_failed" ]; then
-  echo "sync: purge failed: $purge_failed" >&2
+  if [ -n "$db_filter" ]; then
+    echo "sync: purge failed: $purge_failed; sync phase continued after purge failure" >&2
+  else
+    echo "sync: purge failed: $purge_failed; other databases were handled by sync" >&2
+  fi
 fi
 if [ "$fail_count" -gt 0 ]; then
   echo "sync: $fail_count/$total_count database(s) failed: $failed_summary" >&2
