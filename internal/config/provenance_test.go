@@ -134,3 +134,23 @@ func TestProviderProvenance_NoInheritance(t *testing.T) {
 		}
 	}
 }
+
+// TestTranscriptProbeCommandReachesTheResolvedProvider pins the field through
+// the chain: a leaf inherits it, and the layer that set it is recorded.
+func TestTranscriptProbeCommandReachesTheResolvedProvider(t *testing.T) {
+	builtin, wrapped := "builtin:claude", "wrapped"
+	city := map[string]ProviderSpec{
+		"wrapped": {Base: &builtin, Command: "wrap", TranscriptProbeCommand: "wrap --transcript-root"},
+		"leaf":    {Base: &wrapped},
+	}
+	r, err := ResolveProviderChain("leaf", city["leaf"], city)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if r.TranscriptProbeCommand != "wrap --transcript-root" {
+		t.Errorf("transcript_probe_command = %q, want the parent's", r.TranscriptProbeCommand)
+	}
+	if got := r.Provenance.FieldLayer["transcript_probe_command"]; got != "providers.wrapped" {
+		t.Errorf("transcript_probe_command layer = %q, want providers.wrapped", got)
+	}
+}

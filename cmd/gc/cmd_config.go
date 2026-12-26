@@ -725,6 +725,7 @@ func renderProviderExplainText(w io.Writer, r config.ResolvedProvider, name stri
 		explainProviderField(w, "process_names", strings.Join(r.ProcessNames, ","), r.Provenance.FieldLayer["process_names"])
 	}
 	explainProviderField(w, "resume_command", r.ResumeCommand, r.Provenance.FieldLayer["resume_command"])
+	explainProviderField(w, "transcript_probe_command", r.TranscriptProbeCommand, r.Provenance.FieldLayer["transcript_probe_command"])
 	explainProviderField(w, "resume_flag", r.ResumeFlag, r.Provenance.FieldLayer["resume_flag"])
 	explainProviderField(w, "resume_style", r.ResumeStyle, r.Provenance.FieldLayer["resume_style"])
 	explainProviderField(w, "session_id_flag", r.SessionIDFlag, r.Provenance.FieldLayer["session_id_flag"])
@@ -863,6 +864,7 @@ func renderProviderExplainJSON(r config.ResolvedProvider, name string, stdout, s
 			"not_ready_markers":        r.NotReadyMarkers,
 			"process_names":            r.ProcessNames,
 			"resume_command":           r.ResumeCommand,
+			"transcript_probe_command": r.TranscriptProbeCommand,
 			"resume_flag":              r.ResumeFlag,
 			"resume_style":             r.ResumeStyle,
 			"session_id_flag":          r.SessionIDFlag,

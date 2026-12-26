@@ -391,6 +391,9 @@ func MergeProviderOverBuiltin(base, city ProviderSpec) ProviderSpec {
 	if city.ResumeCommand != "" {
 		result.ResumeCommand = city.ResumeCommand
 	}
+	if city.TranscriptProbeCommand != "" {
+		result.TranscriptProbeCommand = city.TranscriptProbeCommand
+	}
 	if city.SessionIDFlag != "" {
 		result.SessionIDFlag = city.SessionIDFlag
 	}
@@ -753,6 +756,7 @@ func specToResolved(name string, spec *ProviderSpec) *ResolvedProvider {
 		ResumeFlag:             spec.ResumeFlag,
 		ResumeStyle:            spec.ResumeStyle,
 		ResumeCommand:          spec.ResumeCommand,
+		TranscriptProbeCommand: spec.TranscriptProbeCommand,
 		SessionIDFlag:          spec.SessionIDFlag,
 		ForkFlag:               spec.ForkFlag,
 		TitleModel:             spec.TitleModel,
@@ -1112,6 +1116,9 @@ func resolvedChainToSpec(r ResolvedProvider, leaf ProviderSpec) ProviderSpec {
 	}
 	if r.ResumeCommand != "" {
 		out.ResumeCommand = r.ResumeCommand
+	}
+	if r.TranscriptProbeCommand != "" {
+		out.TranscriptProbeCommand = r.TranscriptProbeCommand
 	}
 	if r.SessionIDFlag != "" {
 		out.SessionIDFlag = r.SessionIDFlag

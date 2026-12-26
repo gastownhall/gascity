@@ -34,6 +34,7 @@ go_library(
         "info_store.go",
         "initial_message.go",
         "input_fence.go",
+        "key_answer.go",
         "kill_fence.go",
         "lifecycle.go",
         "lifecycle_exits.go",

@@ -3899,7 +3899,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// checkStability returns the write-returns-Info result (Step 6d); the input
 		// Info unchanged when no stability event was recorded, so the assignment on the
 		// true branch is the only snapshot advance. Pre-pass-masked (STEP6-PREPASS-AUDIT group 2).
-		if stabInfo, stab := checkStability(infoByID[id], cfg, alive, dt, sessFront, cityPath, clk, nil, launchTranscriptRoots(cfg, tp), rec); stab {
+		if stabInfo, stab := checkStability(infoByID[id], cfg, alive, dt, sessFront, cityPath, clk, nil, launchTranscriptRoots(cfg, tp), rec, asksTranscriptRoot(tp.ResolvedProvider)); stab {
 			tick.set(id, stabInfo)
 			continue // rapid exit recorded, skip further processing
 		}
@@ -8060,7 +8060,7 @@ func relaunchAgentForLaunchDrift(
 	// fold-coherent Info: every start-prep mutation (stale-resume clear,
 	// session_key / instance_token mint) is folded onto it the moment it persists,
 	// so it is the post-prepare state on the success AND the error return.
-	prepared, preparedInfo, err := buildPreparedStartWithWorkDirResolver(startCandidate{info: info, tp: tp}, cityPath, cfg, store, nil, dispatchSources)
+	prepared, preparedInfo, err := buildPreparedStartWithTranscript(startCandidate{info: info, tp: tp}, cityPath, cfg, store, nil, dispatchSources, askingLaunch(ctx))
 	if errors.Is(err, errWorkUnread) {
 		// A full restart could not start again either: it reads the same work.
 		fmt.Fprintf(stderr, "session reconciler: relaunch %s deferred: %v\n", name, err) //nolint:errcheck

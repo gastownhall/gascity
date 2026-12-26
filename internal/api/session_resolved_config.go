@@ -73,7 +73,8 @@ func resolvedSessionConfigForProvider(
 				ResumeCommand: resolved.ResumeCommand,
 				SessionIDFlag: resolved.SessionIDFlag,
 			},
-			Hints: hints,
+			TranscriptProbeCommand: resolved.TranscriptProbeCommand,
+			Hints:                  hints,
 		},
 	})
 }

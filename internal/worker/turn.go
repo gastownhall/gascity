@@ -874,7 +874,7 @@ func (h *SessionHandle) interruptTurn(ctx context.Context, by *sessionpkg.Actor,
 		if err := protocolTurnInterruptFenceRefusal(req.Fence, name, turn); err != nil {
 			return InterruptResult{}, err
 		}
-		restart, err := h.restartOnFailure(by, plan.info.ID, req.OnFailure)
+		restart, err := h.restartOnFailure(ctx, by, plan.info.ID, req.OnFailure)
 		if err != nil {
 			return InterruptResult{}, err
 		}
@@ -894,7 +894,7 @@ func (h *SessionHandle) interruptTurn(ctx context.Context, by *sessionpkg.Actor,
 		}
 		// The replacement was refused above where it cannot run, so the
 		// stop takes it as it is.
-		restart, err := h.restartOnFailure(by, plan.info.ID, req.OnFailure)
+		restart, err := h.restartOnFailure(ctx, by, plan.info.ID, req.OnFailure)
 		if err != nil {
 			return InterruptResult{}, err
 		}
