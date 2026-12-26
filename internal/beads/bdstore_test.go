@@ -350,6 +350,24 @@ func TestBdStoreCreateDoesNotRetryIdlessAmbiguousConnectionLoss(t *testing.T) {
 	}
 }
 
+// TestBdStoreCreateWithoutIDDoesNotRetryOwnExecTimeout guards that the
+// read-path timeout exclusion leaves write ambiguity alone: an id-less create
+// killed at its exec deadline may have committed, so it is never replayed.
+func TestBdStoreCreateWithoutIDDoesNotRetryOwnExecTimeout(t *testing.T) {
+	calls := 0
+	runner := func(_, _ string, _ ...string) ([]byte, error) {
+		calls++
+		return nil, fmt.Errorf("timed out after 2m0s: %w", beads.ErrBDCommandTimeout)
+	}
+	_, err := beads.NewBdStore("/city", runner).Create(beads.Bead{Title: "maybe committed"})
+	if !errors.Is(err, beads.ErrBDCommandTimeout) {
+		t.Fatalf("Create() error = %v, want it to wrap ErrBDCommandTimeout", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1 so an id-less timed-out create is not replayed", calls)
+	}
+}
+
 // --- Get ---
 
 func TestBdStoreGet(t *testing.T) {
@@ -661,6 +679,71 @@ func TestBdStoreGetRetriesTransientWispTierFailure(t *testing.T) {
 	}
 	if got.ID != "gc-1" || queries != 2 {
 		t.Fatalf("Get = %+v after %d wisp queries, want gc-1 after a retry", got, queries)
+	}
+}
+
+// TestBdStoreReadDoesNotRetryOwnExecTimeout pins #5256's residual: a read
+// whose own exec deadline fired is returned after one attempt instead of being
+// retried, which multiplied the 120s read budget against a wedged Dolt.
+func TestBdStoreReadDoesNotRetryOwnExecTimeout(t *testing.T) {
+	for name, timeoutErr := range map[string]error{
+		"per-command":                 fmt.Errorf("timed out after 2m0s: %w", beads.ErrBDCommandTimeout),
+		"caller deadline":             fmt.Errorf("timed out after 500ms (caller deadline): %w", beads.ErrBDCommandTimeout),
+		"per-command with stderr":     fmt.Errorf("%w: dial tcp 127.0.0.1:3306: i/o timeout", fmt.Errorf("timed out after 2m0s: %w", beads.ErrBDCommandTimeout)),
+		"caller deadline with stderr": fmt.Errorf("%w: invalid connection", fmt.Errorf("timed out after 500ms (caller deadline): %w", beads.ErrBDCommandTimeout)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			lists := 0
+			runner := func(_, _ string, args ...string) ([]byte, error) {
+				if args[0] == "list" {
+					lists++
+				}
+				return nil, timeoutErr
+			}
+			_, err := beads.NewBdStore("/city", runner).List(beads.ListQuery{Label: "order-run:dolt-health"})
+			if !errors.Is(err, beads.ErrBDCommandTimeout) {
+				t.Fatalf("List error = %v, want it to wrap ErrBDCommandTimeout", err)
+			}
+			if lists != 1 {
+				t.Fatalf("bd list ran %d times, want 1: a read whose own exec deadline fired must not be retried", lists)
+			}
+		})
+	}
+}
+
+// TestBdStoreReadRetriesTransportErrors guards that excluding the exec
+// runner's own deadline from read retry does not over-exclude: transport
+// faults, including deadline text that bd itself reported, stay retryable.
+func TestBdStoreReadRetriesTransportErrors(t *testing.T) {
+	for _, failure := range []string{
+		"invalid connection",
+		"driver: bad connection",
+		"read tcp 127.0.0.1:53001->127.0.0.1:3306: connection reset by peer",
+		"write tcp 127.0.0.1:53001->127.0.0.1:3306: broken pipe",
+		"dial tcp 127.0.0.1:3306: i/o timeout",
+		"Error: dial tcp 127.0.0.1:3306: context deadline exceeded",
+		"exit status 1: bd: query timed out after 5s",
+	} {
+		t.Run(failure, func(t *testing.T) {
+			lists := 0
+			runner := func(_, _ string, args ...string) ([]byte, error) {
+				if args[0] != "list" {
+					return nil, fmt.Errorf("unexpected bd %s", args[0])
+				}
+				lists++
+				if lists == 1 {
+					return nil, errors.New("exit status 1: " + failure)
+				}
+				return []byte(`[{"id":"gc-1","title":"run","status":"open","issue_type":"task","labels":["order-run:dolt-health"]}]`), nil
+			}
+			got, err := beads.NewBdStore("/city", runner).List(beads.ListQuery{Label: "order-run:dolt-health"})
+			if err != nil {
+				t.Fatalf("List after one %q failure: %v", failure, err)
+			}
+			if lists != 2 || len(got) != 1 || got[0].ID != "gc-1" {
+				t.Fatalf("List = %+v after %d bd list runs, want gc-1 after one retry", got, lists)
+			}
+		})
 	}
 }
 
