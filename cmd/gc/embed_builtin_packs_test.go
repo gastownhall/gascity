@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -749,9 +751,10 @@ func TestEnsureBuiltinRuntimeAssetsHydratesCacheAndShim(t *testing.T) {
 		}
 	}
 
-	// The stable shim exists, is executable, and execs the cache-resolved
-	// bundled bd lifecycle script.
+	// The stable shim exists, is executable, and resolves the bundled bd
+	// lifecycle script under the caller's gc home at execution time.
 	target := bundledGcBeadsBdScriptForTest(t)
+	gcHome := config.ImplicitGCHome()
 	shimPath := gcBeadsBdScriptPath(city)
 	info, err := os.Stat(shimPath)
 	if err != nil {
@@ -767,8 +770,19 @@ func TestEnsureBuiltinRuntimeAssetsHydratesCacheAndShim(t *testing.T) {
 	if !strings.HasPrefix(string(shim), "#!/bin/sh") {
 		t.Errorf("shim missing shebang:\n%s", shim)
 	}
-	if !strings.Contains(string(shim), target) {
-		t.Errorf("shim does not exec bundled target %s:\n%s", target, shim)
+	relPath, err := bundledGcBeadsBdScriptRelPath()
+	if err != nil {
+		t.Fatalf("bundledGcBeadsBdScriptRelPath: %v", err)
+	}
+	rel := filepath.ToSlash(relPath)
+	if !strings.Contains(string(shim), `target="$gc_home"/`+rel) {
+		t.Errorf("shim does not resolve bundled target %s under the caller's gc home:\n%s", rel, shim)
+	}
+	if strings.Contains(string(shim), target) {
+		t.Errorf("shim embeds the writer's absolute target %s:\n%s", target, shim)
+	}
+	if gcHome != "" && strings.Contains(string(shim), gcHome) {
+		t.Errorf("shim embeds the writer's gc home %s:\n%s", gcHome, shim)
 	}
 
 	// Idempotence: a second call succeeds and does not rewrite the shim.
@@ -1224,5 +1238,333 @@ func TestLoadCityConfigFSHydratesBuiltinRuntimeAssets(t *testing.T) {
 		if err := builtinpacks.ValidateSyntheticRepo(cachePath, builtinpacks.Repository, commit); err != nil {
 			t.Errorf("%s cache invalid after loadCityConfigFS: %v", name, err)
 		}
+	}
+}
+
+// gcBeadsBdShimTestTargetUnder returns where the shim resolves the bundled
+// bd script when the caller's gc home is gcHome, computed with
+// config.GlobalRepoCachePath.
+func gcBeadsBdShimTestTargetUnder(t *testing.T, gcHome string) string {
+	t.Helper()
+	source, ok := builtinpacks.Source("bd")
+	if !ok {
+		t.Fatal("bundled bd pack is not registered")
+	}
+	pack, ok := builtinpacks.ByName("bd")
+	if !ok {
+		t.Fatal("bundled bd pack has no registry entry")
+	}
+	cachePath := config.GlobalRepoCachePath(gcHome, source, bundledPackImportCommit())
+	return filepath.Join(cachePath, filepath.FromSlash(pack.Subpath), "assets", "scripts", "gc-beads-bd.sh")
+}
+
+// writeGcBeadsBdShimMarkerScript writes an executable marker script at the
+// bundled bd script path under gcHome. Running it writes label and "$*" to
+// markerPath.
+func writeGcBeadsBdShimMarkerScript(t *testing.T, gcHome, label, markerPath string) string {
+	t.Helper()
+	target := gcBeadsBdShimTestTargetUnder(t, gcHome)
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' %q > %q\nprintf '%%s\\n' \"$*\" >> %q\n", label, markerPath, markerPath)
+	if err := os.WriteFile(target, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return target
+}
+
+// writeGcBeadsBdShimForTest writes the city shim with the given writer
+// environment so the writer's gc home is deterministic on any base.
+func writeGcBeadsBdShimForTest(t *testing.T, city, home, gcHome string) string {
+	t.Helper()
+	t.Setenv("HOME", home)
+	t.Setenv("GC_HOME", gcHome)
+	if err := ensureGcBeadsBdShim(city); err != nil {
+		t.Fatalf("ensureGcBeadsBdShim: %v", err)
+	}
+	return gcBeadsBdScriptPath(city)
+}
+
+func runGcBeadsBdShimWithEnv(t *testing.T, shim string, env []string, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command(shim, args...)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// TestGcBeadsBdShimRunsTargetFromCallersGCHome proves the per-city shim
+// written by a process with personal home A runs the bundled bd script from
+// the cache under the caller's own gc home B.
+func TestGcBeadsBdShimRunsTargetFromCallersGCHome(t *testing.T) {
+	base := t.TempDir()
+	homeA := filepath.Join(base, "home-a")
+	homeB := filepath.Join(base, "home-b")
+	markerA := filepath.Join(base, "marker-a")
+	markerB := filepath.Join(base, "marker-b")
+	writeGcBeadsBdShimMarkerScript(t, filepath.Join(homeA, ".gc"), "A", markerA)
+	writeGcBeadsBdShimMarkerScript(t, filepath.Join(homeB, ".gc"), "B", markerB)
+
+	city := t.TempDir()
+	shim := writeGcBeadsBdShimForTest(t, city, homeA, filepath.Join(homeA, ".gc"))
+
+	t.Run("caller_home_fallback", func(t *testing.T) {
+		_ = os.Remove(markerA)
+		_ = os.Remove(markerB)
+		env := []string{"PATH=/usr/bin:/bin", "HOME=" + homeB}
+		if out, err := runGcBeadsBdShimWithEnv(t, shim, env, "arg1", "arg2"); err != nil {
+			t.Fatalf("shim with HOME=B failed: %v\n%s", err, out)
+		}
+		got, err := os.ReadFile(markerB)
+		if err != nil {
+			t.Fatalf("marker B was not written (shim did not run B's cache script): %v", err)
+		}
+		if want := "B\narg1 arg2\n"; string(got) != want {
+			t.Fatalf("marker B = %q, want %q", string(got), want)
+		}
+		if _, err := os.Stat(markerA); err == nil {
+			t.Fatal("marker A was written; the shim ran the writer's cache script")
+		}
+	})
+
+	t.Run("gc_home_of_caller", func(t *testing.T) {
+		homeC := filepath.Join(base, "home-c")
+		_ = os.Remove(markerA)
+		_ = os.Remove(markerB)
+		env := []string{"PATH=/usr/bin:/bin", "HOME=" + homeC, "GC_HOME=" + filepath.Join(homeB, ".gc")}
+		if out, err := runGcBeadsBdShimWithEnv(t, shim, env, "arg1"); err != nil {
+			t.Fatalf("shim with caller GC_HOME failed: %v\n%s", err, out)
+		}
+		got, err := os.ReadFile(markerB)
+		if err != nil {
+			t.Fatalf("marker B was not written: %v", err)
+		}
+		if want := "B\narg1\n"; string(got) != want {
+			t.Fatalf("marker B = %q, want %q", string(got), want)
+		}
+		if _, err := os.Stat(markerA); err == nil {
+			t.Fatal("marker A was written; the shim ran the writer's cache script")
+		}
+	})
+
+	t.Run("empty_gc_home_falls_back_to_home", func(t *testing.T) {
+		_ = os.Remove(markerA)
+		_ = os.Remove(markerB)
+		env := []string{"PATH=/usr/bin:/bin", "HOME=" + homeB, "GC_HOME="}
+		if out, err := runGcBeadsBdShimWithEnv(t, shim, env); err != nil {
+			t.Fatalf("shim with empty GC_HOME failed: %v\n%s", err, out)
+		}
+		if _, err := os.Stat(markerB); err != nil {
+			t.Fatalf("marker B was not written: %v", err)
+		}
+		if _, err := os.Stat(markerA); err == nil {
+			t.Fatal("marker A was written; the shim ran the writer's cache script")
+		}
+	})
+}
+
+// TestGcBeadsBdShimPathParityWithGo compares the path the shim resolves for
+// each caller environment to the path config.GlobalRepoCachePath computes.
+func TestGcBeadsBdShimPathParityWithGo(t *testing.T) {
+	writerBase := t.TempDir()
+	writerHome := filepath.Join(writerBase, "home-writer")
+	writerGCHome := filepath.Join(writerHome, ".gc")
+	city := t.TempDir()
+	shim := writeGcBeadsBdShimForTest(t, city, writerHome, writerGCHome)
+
+	type shimCase struct {
+		name           string
+		gcHome         *string
+		home           *string
+		expectedGCHome func(base string) string
+	}
+	strp := func(s string) *string { return &s }
+	cases := []shimCase{
+		{
+			name:           "gc_home_only",
+			gcHome:         strp("GCHOME_A"),
+			expectedGCHome: func(base string) string { return filepath.Join(base, "gc-a") },
+		},
+		{
+			name:           "empty_gc_home_home_fallback",
+			gcHome:         strp(""),
+			home:           strp("HOME_B"),
+			expectedGCHome: func(base string) string { return filepath.Join(base, "home-b", ".gc") },
+		},
+		{
+			name:           "absent_gc_home_home_fallback",
+			home:           strp("HOME_B"),
+			expectedGCHome: func(base string) string { return filepath.Join(base, "home-b", ".gc") },
+		},
+		{
+			name:           "gc_home_wins_over_home",
+			gcHome:         strp("GCHOME_A"),
+			home:           strp("HOME_B"),
+			expectedGCHome: func(base string) string { return filepath.Join(base, "gc-a") },
+		},
+		{
+			name:           "whitespace_gc_home_home_fallback",
+			gcHome:         strp("   "),
+			home:           strp("HOME_B"),
+			expectedGCHome: func(base string) string { return filepath.Join(base, "home-b", ".gc") },
+		},
+		{
+			name:           "gc_home_with_space",
+			gcHome:         strp("GCHOME_SPACE"),
+			expectedGCHome: func(base string) string { return filepath.Join(base, "a b") },
+		},
+		{
+			name:           "gc_home_trimmed",
+			gcHome:         strp("GCHOME_TRIMMED"),
+			expectedGCHome: func(base string) string { return filepath.Join(base, "gc-trim") },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			expectedGCHome := tc.expectedGCHome(base)
+			marker := filepath.Join(base, "marker")
+			target := writeGcBeadsBdShimMarkerScript(t, expectedGCHome, tc.name, marker)
+
+			env := []string{"PATH=/usr/bin:/bin"}
+			if tc.home != nil {
+				env = append(env, "HOME="+filepath.Join(base, "home-b"))
+			}
+			if tc.gcHome != nil {
+				switch *tc.gcHome {
+				case "GCHOME_A":
+					env = append(env, "GC_HOME="+filepath.Join(base, "gc-a"))
+				case "GCHOME_SPACE":
+					env = append(env, "GC_HOME="+filepath.Join(base, "a b"))
+				case "GCHOME_TRIMMED":
+					env = append(env, "GC_HOME= "+filepath.Join(base, "gc-trim")+" ")
+				default:
+					env = append(env, "GC_HOME="+*tc.gcHome)
+				}
+			}
+
+			if out, err := runGcBeadsBdShimWithEnv(t, shim, env, "parity"); err != nil {
+				t.Fatalf("shim failed: %v\n%s", err, out)
+			}
+			got, err := os.ReadFile(marker)
+			if err != nil {
+				t.Fatalf("marker not written; expected target %s: %v", target, err)
+			}
+			want := tc.name + "\nparity\n"
+			if string(got) != want {
+				t.Fatalf("shim did not run the script at %s: marker = %q, want %q", target, string(got), want)
+			}
+		})
+	}
+}
+
+// TestGcBeadsBdShimRejectsMissingGCHomeAndHome proves the shim fails with a
+// clear message instead of guessing a gc home when neither GC_HOME nor HOME
+// is set.
+func TestGcBeadsBdShimRejectsMissingGCHomeAndHome(t *testing.T) {
+	writerBase := t.TempDir()
+	city := t.TempDir()
+	shim := writeGcBeadsBdShimForTest(t, city, filepath.Join(writerBase, "home"), filepath.Join(writerBase, "home", ".gc"))
+
+	out, err := runGcBeadsBdShimWithEnv(t, shim, []string{"PATH=/usr/bin:/bin"})
+	if err == nil {
+		t.Fatalf("shim succeeded without GC_HOME or HOME:\n%s", out)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() == 0 {
+		t.Fatalf("shim error = %v, want non-zero exit", err)
+	}
+	if !strings.Contains(out, "set GC_HOME or HOME") {
+		t.Fatalf("stderr does not tell the caller to set GC_HOME or HOME:\n%s", out)
+	}
+	if strings.Contains(out, "/.gc/cache/") {
+		t.Fatalf("shim guessed a fallback path:\n%s", out)
+	}
+}
+
+// TestGcBeadsBdShimReportsMissingTarget proves the shim names the resolved
+// target and how to refresh the cache when the bundled script is missing,
+// non-executable, or a directory.
+func TestGcBeadsBdShimReportsMissingTarget(t *testing.T) {
+	writerBase := t.TempDir()
+	city := t.TempDir()
+	shim := writeGcBeadsBdShimForTest(t, city, filepath.Join(writerBase, "home"), filepath.Join(writerBase, "home", ".gc"))
+
+	for _, tc := range []struct {
+		name     string
+		populate func(t *testing.T, target string)
+	}{
+		{name: "missing", populate: func(*testing.T, string) {}},
+		{
+			name: "not_executable",
+			populate: func(t *testing.T, target string) {
+				if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(target, []byte("#!/bin/sh\nexit 0\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "directory",
+			populate: func(t *testing.T, target string) {
+				if err := os.MkdirAll(target, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			home := filepath.Join(base, "home")
+			gcHome := filepath.Join(home, ".gc")
+			target := gcBeadsBdShimTestTargetUnder(t, gcHome)
+			tc.populate(t, target)
+
+			env := []string{"PATH=/usr/bin:/bin", "HOME=" + home}
+			out, err := runGcBeadsBdShimWithEnv(t, shim, env)
+			if err == nil {
+				t.Fatalf("shim succeeded with %s target:\n%s", tc.name, out)
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() == 0 {
+				t.Fatalf("shim error = %v, want non-zero exit", err)
+			}
+			if !strings.Contains(out, "not found or not executable") {
+				t.Fatalf("stderr does not say the target is not found or not executable:\n%s", out)
+			}
+			if !strings.Contains(out, target) {
+				t.Fatalf("stderr does not name the target %s:\n%s", target, out)
+			}
+			if !strings.Contains(out, "gc doctor") || !strings.Contains(out, "load the city with gc") {
+				t.Fatalf("stderr does not explain how to refresh the cache:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestGcBeadsBdShimContentIsStableAcrossWriters proves two writers with
+// different personal homes produce byte-identical shim content.
+func TestGcBeadsBdShimContentIsStableAcrossWriters(t *testing.T) {
+	base := t.TempDir()
+	city := t.TempDir()
+	homeA := filepath.Join(base, "home-a")
+	homeB := filepath.Join(base, "home-b")
+
+	shimA := writeGcBeadsBdShimForTest(t, city, homeA, filepath.Join(homeA, ".gc"))
+	contentA, err := os.ReadFile(shimA)
+	if err != nil {
+		t.Fatalf("ReadFile after writer A: %v", err)
+	}
+
+	shimB := writeGcBeadsBdShimForTest(t, city, homeB, filepath.Join(homeB, ".gc"))
+	contentB, err := os.ReadFile(shimB)
+	if err != nil {
+		t.Fatalf("ReadFile after writer B: %v", err)
+	}
+	if string(contentA) != string(contentB) {
+		t.Fatalf("shim content differs between writers:\nA:\n%s\nB:\n%s", contentA, contentB)
 	}
 }

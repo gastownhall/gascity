@@ -941,7 +941,7 @@ calls = 1
 [[count]]
 path = "cmd/gc/embed_builtin_packs_test.go"
 resource = "subprocess"
-calls = 5
+calls = 6
 
 [[count]]
 path = "cmd/gc/fast_loop_helpers_test.go"

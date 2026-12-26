@@ -36,6 +36,9 @@ var testInitLockDir string
 // GC_PACK_STATE_DIR, GC_DOLT_STATE_FILE, and friends point the child at
 // the user's real registered city instead of the test's t.TempDir(),
 // which silently overwrites user state on every run.
+// A non-empty GC_HOME is kept: it is the test's hermetic gc home (set by
+// TestMain or clearGCEnv), and the generated gc-beads-bd shim resolves its
+// target under the caller's GC_HOME at execution time.
 // Regression for gastownhall/gascity#938.
 func sanitizedBaseEnv(extra ...string) []string {
 	// Re-exec'd helper binaries must not inherit the bazel test-runner state
@@ -51,6 +54,14 @@ func sanitizedBaseEnv(extra ...string) []string {
 			continue
 		}
 		filtered = append(filtered, kv)
+	}
+	// The generated gc-beads-bd shim resolves its target under the caller's
+	// GC_HOME at execution time. Keep the hermetic test GC_HOME (set by
+	// TestMain or clearGCEnv) instead of stripping it with the other GC_*
+	// variables; an empty or whitespace-only value stays absent so a test
+	// that unsets GC_HOME still reaches the no-GC_HOME code paths.
+	if gcHome := os.Getenv("GC_HOME"); strings.TrimSpace(gcHome) != "" {
+		filtered = append(filtered, "GC_HOME="+gcHome)
 	}
 	// An empty value would select the script's default lock directory, the
 	// real one on this host, so refuse it rather than share it silently.
