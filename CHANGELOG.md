@@ -1180,6 +1180,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them (see Fixed). Correct or delete the entry, and check that the overrides
   below it, such as an `enabled = false`, still say what you want.
 
+- **`gc dolt sync` needs a second opt-in to push to a non-local remote through
+  `GC_DOLT_REMOTE_<DB>`.** Naming a non-`file://` remote in
+  `GC_DOLT_REMOTE_<DB>` used to be enough on its own; `gc dolt pull` has
+  always also required `GC_DOLT_PULL_ALLOW_REMOTE_<DB>=1` for the same remote,
+  so the write direction was gated more weakly than the read. Sync now fails
+  that database with an error naming `GC_DOLT_SYNC_ALLOW_REMOTE_<DB>=1`, and
+  pushes nothing, unless it is set to exactly `1`. A `file://` remote named in
+  `GC_DOLT_REMOTE_<DB>` is unaffected. If you push to a network remote this
+  way, add `GC_DOLT_SYNC_ALLOW_REMOTE_<DB>=1` next to the existing
+  `GC_DOLT_REMOTE_<DB>`.
+
 - **A Kubernetes agent image whose `USER` is a name now fails to start until
   you rebuild it or set `run_as_user`.** Agent pods now run with
   `runAsNonRoot`, and Kubernetes cannot check a named user against it, so a
