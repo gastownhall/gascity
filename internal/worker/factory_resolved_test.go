@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -17,6 +18,7 @@ func TestSessionSpecForResolvedRuntimeRequiresCommand(t *testing.T) {
 }
 
 func TestSessionSpecForResolvedRuntimeDerivesProviderAndCopiesFields(t *testing.T) {
+	refused := errors.New("refused")
 	input := ResolvedSessionConfig{
 		Alias:        "worker",
 		ExplicitName: "worker-1",
@@ -25,9 +27,10 @@ func TestSessionSpecForResolvedRuntimeDerivesProviderAndCopiesFields(t *testing.
 		Transport:    "acp",
 		Metadata:     map[string]string{"kind": "named"},
 		Runtime: ResolvedRuntime{
-			Command:    "/bin/echo --verbose",
-			WorkDir:    "/tmp/workdir",
-			SessionEnv: map[string]string{"STUB_ENV": "present"},
+			StartRefusal: refused,
+			Command:      "/bin/echo --verbose",
+			WorkDir:      "/tmp/workdir",
+			SessionEnv:   map[string]string{"STUB_ENV": "present"},
 			Resume: sessionpkg.ProviderResume{
 				ResumeFlag:    "--resume",
 				ResumeStyle:   "flag",
@@ -45,6 +48,9 @@ func TestSessionSpecForResolvedRuntimeDerivesProviderAndCopiesFields(t *testing.
 	spec, err := SessionSpecForResolvedRuntime(input)
 	if err != nil {
 		t.Fatalf("SessionSpecForResolvedRuntime: %v", err)
+	}
+	if !errors.Is(spec.StartRefusal, refused) {
+		t.Fatalf("StartRefusal = %v, want %v", spec.StartRefusal, refused)
 	}
 	if spec.Provider != "/bin/echo" {
 		t.Fatalf("Provider = %q, want /bin/echo", spec.Provider)
@@ -192,6 +198,7 @@ func TestFactorySessionForResolvedRuntimeStartsResolvedSession(t *testing.T) {
 	factory, err := NewFactory(FactoryConfig{
 		Store:    store,
 		Provider: sp,
+		CityPath: t.TempDir(), // a started create takes the runtime lease in its city
 	})
 	if err != nil {
 		t.Fatalf("NewFactory: %v", err)
@@ -250,6 +257,7 @@ func TestFactorySessionForResolvedRuntimeCreatesDeferredSession(t *testing.T) {
 	factory, err := NewFactory(FactoryConfig{
 		Store:    store,
 		Provider: sp,
+		CityPath: t.TempDir(), // a started create takes the runtime lease in its city
 	})
 	if err != nil {
 		t.Fatalf("NewFactory: %v", err)

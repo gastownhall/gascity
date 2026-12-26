@@ -3,12 +3,15 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
 // setupLaunchDriftResumeEnv builds a reconciler env whose alive "worker" session
@@ -19,7 +22,17 @@ import (
 // the created session bead.
 func setupLaunchDriftResumeEnv(t *testing.T) (*reconcilerTestEnv, TemplateParams, beads.Bead) {
 	t.Helper()
-	env := newReconcilerTestEnv()
+	env := newReconcilerTestEnv(t)
+	tp, session := seedLaunchDriftResumeSession(t, env, forkClaude(), nil)
+	return env, tp, session
+}
+
+// seedLaunchDriftResumeSession seeds env with the launch-only-drift "worker"
+// session setupLaunchDriftResumeEnv describes, on provider rp. sessionMeta is
+// stamped before the baseline is taken, so it shapes the desired config the
+// stored launch half drifts from.
+func seedLaunchDriftResumeSession(t *testing.T, env *reconcilerTestEnv, rp *config.ResolvedProvider, sessionMeta map[string]string) (TemplateParams, beads.Bead) {
+	t.Helper()
 	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
 	tp := TemplateParams{
 		Command:          "claude",
@@ -28,7 +41,7 @@ func setupLaunchDriftResumeEnv(t *testing.T) (*reconcilerTestEnv, TemplateParams
 		InstanceName:     "worker",
 		Alias:            "worker",
 		Prompt:           "do the work",
-		ResolvedProvider: forkClaude(),
+		ResolvedProvider: rp,
 	}
 	env.desiredState["worker"] = tp
 	if err := env.sp.Start(context.Background(), "worker", runtime.Config{Command: "claude"}); err != nil {
@@ -36,6 +49,7 @@ func setupLaunchDriftResumeEnv(t *testing.T) (*reconcilerTestEnv, TemplateParams
 	}
 	session := env.createSessionBead("worker", "worker")
 	env.markSessionActive(&session)
+	env.setSessionMetadata(&session, sessionMeta)
 
 	// Desired (current) config and an old baseline that differs only in the
 	// launch half (Command) → provision hash matches, launch hash differs. The
@@ -51,7 +65,7 @@ func setupLaunchDriftResumeEnv(t *testing.T) (*reconcilerTestEnv, TemplateParams
 		"started_launch_hash":    runtime.LaunchFingerprint(oldCfg),
 		"started_live_hash":      runtime.LiveFingerprint(agentCfg),
 	})
-	return env, tp, session
+	return tp, session
 }
 
 // TestReconcileSessionBeads_LaunchDriftRelaunchResumesTrackedConversation is the
@@ -93,6 +107,44 @@ func TestReconcileSessionBeads_LaunchDriftRelaunchResumesTrackedConversation(t *
 	// The runtime env the durable hash-form config lacked is present.
 	if got := rc.Env["GC_SESSION_ID"]; got == "" {
 		t.Errorf("Relaunch Env[GC_SESSION_ID] empty, want session-context env merged")
+	}
+}
+
+// TestReconcileSessionBeads_LaunchDriftRelaunchAppliesRigResidentTriggerPins
+// pins that a launch-only drift relaunch of an unclaimed seat reads its trigger
+// bead through the pass's trigger resolver, as a fresh start does. The trigger
+// lives in a rig store (effort=low) and the session store holds a same-id decoy
+// (effort=high). Without the resolver the rig stamp fails closed, so the seat is
+// relaunched, and rebaselined, on provider defaults that no later tick revisits.
+func TestReconcileSessionBeads_LaunchDriftRelaunchAppliesRigResidentTriggerPins(t *testing.T) {
+	const triggerID = "fe-42"
+	env := newReconcilerTestEnv(t)
+	env.store = &beads.MemStore{HonorExplicitIDs: true}
+	rigStore := &beads.MemStore{HonorExplicitIDs: true}
+	newTriggerOptionBead(t, rigStore, triggerID, map[string]string{"effort": "low"})
+	newTriggerOptionBead(t, env.store, triggerID, map[string]string{"effort": "high"})
+	rp := forkClaude()
+	rp.OptionsSchema = optionSchemaProvider().OptionsSchema
+	_, session := seedLaunchDriftResumeSession(t, env, rp, map[string]string{
+		beadmeta.TriggerBeadIDMetadataKey:       triggerID,
+		beadmeta.TriggerBeadStoreRefMetadataKey: "rig:frontend",
+	})
+	env.startOptions = append(env.startOptions, withTriggerBeadResolver(rigStore.Get))
+
+	env.reconcile([]beads.Bead{session})
+
+	if got := env.sp.CountCalls("Relaunch", "worker"); got != 1 {
+		t.Fatalf("Relaunch calls = %d, want 1 (launch-only drift must relaunch); stderr=%s", got, env.stderr.String())
+	}
+	rc := env.sp.LastRelaunchConfig("worker")
+	if rc == nil {
+		t.Fatal("no Relaunch config recorded")
+	}
+	if !strings.Contains(rc.Command, "--effort low") {
+		t.Errorf("Relaunch Command = %q, want rig-resident trigger pin --effort low", rc.Command)
+	}
+	if strings.Contains(rc.Command, "--effort high") {
+		t.Errorf("Relaunch Command = %q, must not read the session-store decoy's --effort high", rc.Command)
 	}
 }
 
@@ -177,7 +229,7 @@ func TestRelaunchAgentForLaunchDrift_AbortClearsSpeculativeResumeKey(t *testing.
 	// Returns the drift hashes the caller passes through.
 	newDriftEnv := func(t *testing.T, priorSessionKey string, injectRelaunchErr bool) (*reconcilerTestEnv, TemplateParams, beads.Bead, string, string, string, string) {
 		t.Helper()
-		env := newReconcilerTestEnv()
+		env := newReconcilerTestEnv(t)
 		env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
 		tp := TemplateParams{
 			Command:          "claude",
@@ -220,10 +272,11 @@ func TestRelaunchAgentForLaunchDrift_AbortClearsSpeculativeResumeKey(t *testing.
 	// signature now takes, and buildPreparedStart is fed the env's store/cfg so its
 	// mint/clear side effects land on the store the assertions read back. Returns
 	// the relaunched verdict and the abort residue fold.
+	var sources dispatchOptionSources
 	callRelaunch := func(env *reconcilerTestEnv, tp TemplateParams, session *beads.Bead, storedHash, currentHash, storedProvision, storedLaunch string) (bool, map[string]string) {
 		return relaunchAgentForLaunchDrift(
 			context.Background(), env.sp, sessionFrontDoor(env.store), env.sessionInfo(session.ID), "worker",
-			tp, "", env.cfg, env.store, storedHash, currentHash, storedProvision, storedLaunch,
+			tp, env.city, env.cfg, env.store, sources, storedHash, currentHash, storedProvision, storedLaunch,
 			[]string{"Command"}, env.rec, nil, &env.stdout, &env.stderr,
 		)
 	}
@@ -301,4 +354,68 @@ func TestRelaunchAgentForLaunchDrift_AbortClearsSpeculativeResumeKey(t *testing.
 			t.Errorf("stored session_key = %q, want preserved %q", got, priorKey)
 		}
 	})
+
+	// The full restart could not read the work either, and would leave the
+	// session stopped until somebody can.
+	t.Run("work that cannot be read defers the relaunch", func(t *testing.T) {
+		env, tp, session, storedHash, currentHash, storedProvision, storedLaunch := newDriftEnv(t, "warm-conversation", false)
+		sources.claimedWork = reachableClaimedWorkProbe(testSeatWork(t.TempDir(), env.cfg, &listErrorStore{Store: env.store}, nil))
+		relaunched, fold := callRelaunch(env, tp, &session, storedHash, currentHash, storedProvision, storedLaunch)
+		if !relaunched || fold != nil || env.sp.CountCalls("Relaunch", "worker") != 0 || !env.sp.IsRunning("worker") {
+			t.Fatalf("relaunched = %v with fold %v and %d Relaunch calls, want it deferred and nothing touched; stderr=%s", relaunched, fold, env.sp.CountCalls("Relaunch", "worker"), env.stderr.String())
+		}
+	})
+}
+
+// A warm relaunch passes what the seat was launched with before while another rig's
+// store, which may hold the claim it is from, does not answer. While its own rig's
+// does not, the running session is left alone.
+func TestLaunchDriftRelaunchKeepsTheRecordedPermissions(t *testing.T) {
+	const record = `{"sandbox":"read-only"}`
+	for name, tt := range map[string]struct {
+		rig  string
+		want []string
+	}{
+		"a seat of the city": {want: []string{readOnlyCodex}},
+		"a seat of the rig":  {rig: "frontend"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newReconcilerTestEnv(t)
+			env.cfg = declaredRigsConfigWith(&config.City{Agents: []config.Agent{{Name: "worker"}}}, "frontend")
+			tp := permissionTemplate(t, config.ProviderSpec{})
+			tp.InstanceName, tp.Alias, tp.RigName = "worker", "worker", tt.rig
+			env.desiredState["worker"] = tp
+			if err := env.sp.Start(context.Background(), "worker", runtime.Config{Command: "codex"}); err != nil {
+				t.Fatal(err)
+			}
+			session := env.createSessionBead("worker", "worker")
+			env.markSessionActive(&session)
+			current := sessionCoreConfigForHashInfo(tp, env.sessionInfo(session.ID))
+			old := current
+			old.Command = "stale-" + current.Command
+			env.setSessionMetadata(&session, map[string]string{
+				"started_config_hash": runtime.CoreFingerprint(old), "started_provision_hash": runtime.ProvisionFingerprint(old),
+				"started_launch_hash": runtime.LaunchFingerprint(old), sessionpkg.WorkPermissionsMetadataKey: record,
+			})
+			dark := map[string]beads.Store{"frontend": &listErrorStore{Store: beads.NewMemStore()}}
+			relaunched, _ := relaunchAgentForLaunchDrift(
+				context.Background(), env.sp, sessionFrontDoor(env.store), env.sessionInfo(session.ID), "worker",
+				tp, env.city, env.cfg, env.store, dispatchOptionSources{claimedWork: reachableClaimedWorkProbe(testSeatWork(env.city, env.cfg, env.store, dark))},
+				runtime.CoreFingerprint(old), runtime.CoreFingerprint(current), runtime.ProvisionFingerprint(old), runtime.LaunchFingerprint(old),
+				[]string{"Command"}, env.rec, nil, &env.stdout, &env.stderr,
+			)
+			var got []string
+			for _, call := range env.sp.SnapshotCalls() {
+				if call.Method == "Relaunch" {
+					got = append(got, call.Config.Command)
+				}
+			}
+			if !relaunched || !slices.Equal(got, tt.want) || !env.sp.IsRunning("worker") {
+				t.Errorf("relaunched = %v with %q, want %q and the session running; stderr=%s", relaunched, got, tt.want, env.stderr.String())
+			}
+			if b, _ := env.store.Get(session.ID); b.Metadata[sessionpkg.WorkPermissionsMetadataKey] != record {
+				t.Errorf("the session records %q, want %q", b.Metadata[sessionpkg.WorkPermissionsMetadataKey], record)
+			}
+		})
+	}
 }

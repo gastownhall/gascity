@@ -10,6 +10,8 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/formula"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/workspacesvc"
 	"github.com/spf13/cobra"
 )
@@ -35,6 +37,7 @@ func loadCityConfigWithBuiltinPacks(cityPath string, includes ...string) (*confi
 	if err := validatePackRuntimeRegistrations(cfg); err != nil {
 		return nil, nil, err
 	}
+	applyFeatureFlags(cfg)
 	return cfg, prov, nil
 }
 
@@ -126,6 +129,9 @@ func doConfigShow(validate, showProvenance, asJSON bool, stdout, stderr io.Write
 	if err := config.ValidateRigs(cfg.Rigs, config.EffectiveHQPrefix(cfg)); err != nil {
 		validationErrors = append(validationErrors, err.Error())
 	}
+	if err := config.ValidateRigFederationLayout(cityPath, cfg); err != nil {
+		validationErrors = append(validationErrors, err.Error())
+	}
 	if err := config.ValidateWebhooks(cfg.Webhooks); err != nil {
 		validationErrors = append(validationErrors, err.Error())
 	}
@@ -136,6 +142,13 @@ func doConfigShow(validate, showProvenance, asJSON bool, stdout, stderr io.Write
 	}
 	validationErrors = append(validationErrors, validateLegacyFormulaConfigRoutes(cfg)...)
 	validationWarnings := singletonSessionMigrationWarnings(cfg)
+	// MCP servers an agent's provider cannot receive: shared-layer ones the
+	// agent starts without, and ones in its own mcp/ directory, which keep
+	// that agent from starting. Both are warnings, as gc start treats them:
+	// the rest of the city starts.
+	validationWarnings = append(validationWarnings, collectMCPCapabilityReport(cityPath, cfg).lines()...)
+	validationWarnings = append(validationWarnings, config.RigFederationWarnings(cfg.Rigs)...)
+	validationWarnings = append(validationWarnings, readyQueryLintWarnings(cfg)...)
 
 	if validate {
 		if asJSON {
@@ -353,22 +366,11 @@ func singletonSessionMigrationWarnings(cfg *config.City) []string {
 	if cfg == nil {
 		return nil
 	}
-	cityName := cfg.EffectiveCityName()
-	namedByTemplate := make(map[string]bool, len(cfg.NamedSessions))
-	for i := range cfg.NamedSessions {
-		spec, ok := findNamedSessionSpec(cfg, cityName, cfg.NamedSessions[i].QualifiedName())
-		if !ok {
-			continue
-		}
-		namedByTemplate[namedSessionBackingTemplate(spec)] = true
-	}
 	var warnings []string
 	for i := range cfg.Agents {
 		agentCfg := &cfg.Agents[i]
-		if !agentCfg.UsesCanonicalSingletonPoolIdentity() {
-			continue
-		}
-		if namedByTemplate[agentCfg.QualifiedName()] {
+		// Same shape the session API and pin/wake refuse (#6858).
+		if !session.IsDemandOnlySingletonTemplate(cfg, agentCfg) {
 			continue
 		}
 		warnings = append(warnings,
@@ -716,6 +718,9 @@ func renderProviderExplainText(w io.Writer, r config.ResolvedProvider, name stri
 		explainProviderField(w, "ready_delay_ms", fmt.Sprintf("%d", r.ReadyDelayMs), r.Provenance.FieldLayer["ready_delay_ms"])
 	}
 	explainProviderField(w, "ready_prompt_prefix", r.ReadyPromptPrefix, r.Provenance.FieldLayer["ready_prompt_prefix"])
+	if len(r.NotReadyMarkers) > 0 {
+		explainProviderField(w, "not_ready_markers", strings.Join(r.NotReadyMarkers, ","), r.Provenance.FieldLayer["not_ready_markers"])
+	}
 	if len(r.ProcessNames) > 0 {
 		explainProviderField(w, "process_names", strings.Join(r.ProcessNames, ","), r.Provenance.FieldLayer["process_names"])
 	}
@@ -733,6 +738,25 @@ func renderProviderExplainText(w io.Writer, r config.ResolvedProvider, name stri
 	explainProviderMap(w, "env", r.Env, r.Provenance.MapKeyLayer["env"])
 	explainProviderMap(w, "permission_modes", r.PermissionModes, r.Provenance.MapKeyLayer["permission_modes"])
 	explainProviderMap(w, "option_defaults", r.EffectiveDefaults, r.Provenance.MapKeyLayer["option_defaults"])
+	explainDefaultsNotApplied(w, r.DefaultsNotApplied)
+	optionFlags := make(map[string]string, len(r.OptionFlags))
+	for option, flags := range r.OptionFlags {
+		optionFlags[option] = strings.Join(flags, " ") // quoted for a shell already
+	}
+	explainProviderMap(w, "option_flags", optionFlags, r.Provenance.MapKeyLayer["option_flags"])
+}
+
+// explainDefaultsNotApplied prints the built-in option defaults that a written
+// setting replaced, with the setting and what a launch passes instead.
+func explainDefaultsNotApplied(w io.Writer, defaults []config.DefaultNotApplied) {
+	for _, def := range defaults {
+		line := fmt.Sprintf("  %-28s = %-30s  # %s, replaced by %s in %s",
+			"option_defaults."+def.Option, def.Value+" (not applied)", def.Layer, def.By, def.ByLayer)
+		if len(def.Instead) > 0 {
+			line += ", with " + shellquote.Join(def.Instead)
+		}
+		fmt.Fprintln(w, line) //nolint:errcheck
+	}
 }
 
 func explainProviderField(w io.Writer, key, value, layer string) {
@@ -814,6 +838,17 @@ func renderProviderExplainJSON(r config.ResolvedProvider, name string, stdout, s
 		}
 		return value
 	}
+	defaultsNotApplied := make([]map[string]any, 0, len(r.DefaultsNotApplied))
+	for _, def := range r.DefaultsNotApplied {
+		defaultsNotApplied = append(defaultsNotApplied, map[string]any{
+			"option":         def.Option,
+			"value":          def.Value,
+			"layer":          def.Layer,
+			"replaced_by":    def.By,
+			"replaced_layer": def.ByLayer,
+			"instead":        def.Instead,
+		})
+	}
 	payload := map[string]any{
 		"name":             name,
 		"builtin_ancestor": r.BuiltinAncestor,
@@ -825,6 +860,7 @@ func renderProviderExplainJSON(r config.ResolvedProvider, name string, stdout, s
 			"prompt_flag":              r.PromptFlag,
 			"ready_delay_ms":           r.ReadyDelayMs,
 			"ready_prompt_prefix":      r.ReadyPromptPrefix,
+			"not_ready_markers":        r.NotReadyMarkers,
 			"process_names":            r.ProcessNames,
 			"resume_command":           r.ResumeCommand,
 			"resume_flag":              r.ResumeFlag,
@@ -838,6 +874,8 @@ func renderProviderExplainJSON(r config.ResolvedProvider, name string, stdout, s
 			"env":                      r.Env,
 			"permission_modes":         r.PermissionModes,
 			"option_defaults":          r.EffectiveDefaults,
+			"option_flags":             r.OptionFlags,
+			"defaults_not_applied":     defaultsNotApplied,
 		},
 		"provenance": map[string]any{
 			"field_layer":   r.Provenance.FieldLayer,

@@ -64,7 +64,7 @@ const workerCloseReasonMetadataKey = "close_reason"
 // CAS would otherwise leave a bead assigned with no lease, which is the
 // leaseless-claim hazard the keys exist to remove.
 func workerLeaseWriter(store beads.Store) (beads.ConditionalWriter, error) {
-	writer, ok := beads.ConditionalWriterFor(store)
+	writer, ok := beads.ConditionalWriterForTarget(store)
 	if !ok {
 		return nil, apierr.NotImplemented.Msg("worker verb: the resolved store exposes no revision-fenced conditional write, so its lease stamp could not be fenced against a newer holder; refusing to stamp the lease with an unconditional update")
 	}
@@ -244,7 +244,7 @@ func (s *Server) humaHandleWorkerRelease(_ context.Context, input *WorkerRelease
 	if err != nil {
 		return nil, err
 	}
-	releaser, ok := store.(beads.ConditionalAssignmentReleaser)
+	releaser, ok := beads.As[beads.ConditionalAssignmentReleaser](store)
 	if !ok {
 		return nil, apierr.NotImplemented.Msg("worker release: the resolved store does not implement ConditionalAssignmentReleaser; refusing to emulate a conditional release with a read-then-write")
 	}
@@ -317,14 +317,15 @@ func (s *Server) humaHandleWorkerClose(ctx context.Context, input *WorkerCloseIn
 	if err != nil {
 		return nil, err
 	}
-	store, bead, err := s.resolveBeadOwner(id)
+	st := s.state.Stores()
+	store, bead, err := s.resolveBeadOwnerIn(st, id)
 	if err != nil {
 		return nil, err
 	}
 	if err := workerOwnership(bead, assignee, strings.TrimSpace(input.Body.SessionID), "worker close"); err != nil {
 		return nil, err
 	}
-	if err := s.gateWorkRecordClose(ctx, id, store, bead, record); err != nil {
+	if err := s.gateWorkRecordClose(ctx, st, id, store, bead, record); err != nil {
 		return nil, err
 	}
 	closer, ok := beads.AtomicConditionalCloserFor(store)

@@ -2,13 +2,6 @@ package beads
 
 import "errors"
 
-// ErrClaimUnsupported reports that the resolved store exposes neither claim
-// shape, so a caller asking it to claim on a named assignee's behalf has
-// nothing to delegate to. It is the claim-side sibling of
-// ErrConditionalReleaseUnsupported: an absent optional capability, not a
-// failed write.
-var ErrClaimUnsupported = errors.New("assignee-scoped claim unsupported")
-
 // ErrCommentUnsupported reports that the resolved store cannot append a
 // comment. Comments are an optional store capability like the conditional
 // writers above: the in-process stores keep no comment log, so only the
@@ -60,10 +53,10 @@ func ClaimSupported(store Store) bool {
 	if store == nil {
 		return false
 	}
-	if _, ok := store.(AssigneeClaimer); ok {
+	if _, ok := As[AssigneeClaimer](store); ok {
 		return true
 	}
-	_, ok := store.(ActorClaimer)
+	_, ok := As[ActorClaimer](store)
 	return ok
 }
 
@@ -81,10 +74,10 @@ func ClaimFor(store Store, id, assignee string) (Bead, bool, error) {
 	if !ClaimSupported(store) {
 		return Bead{}, false, ErrClaimUnsupported
 	}
-	if claimer, ok := store.(AssigneeClaimer); ok {
+	if claimer, ok := As[AssigneeClaimer](store); ok {
 		return claimer.Claim(id, assignee)
 	}
-	if claimer, ok := store.(ActorClaimer); ok {
+	if claimer, ok := As[ActorClaimer](store); ok {
 		return claimer.ClaimAs(id, assignee)
 	}
 	return Bead{}, false, ErrClaimUnsupported
@@ -96,7 +89,7 @@ func CommentOn(store Store, id, text string) error {
 	if store == nil {
 		return ErrCommentUnsupported
 	}
-	commenter, ok := store.(Commenter)
+	commenter, ok := As[Commenter](store)
 	if !ok {
 		return ErrCommentUnsupported
 	}

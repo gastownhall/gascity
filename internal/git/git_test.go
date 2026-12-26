@@ -1,12 +1,17 @@
 package git
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/testutil"
 )
 
@@ -131,6 +136,34 @@ func TestHermeticEnvStripsDiscoveryAndConfigVarsAndPinsHermeticConfig(t *testing
 	}
 	if _, ok := seen["PATH"]; !ok {
 		t.Error("HermeticEnv dropped non-git var PATH")
+	}
+}
+
+// TestSanitizedAndHermeticEnvPreserveGitTemplateDir pins the coupling to
+// internal/testenv, which points GIT_TEMPLATE_DIR at a template carrying
+// maintenance.auto=false so no repo a test creates spawns detached
+// auto-maintenance. A repo made through a SanitizedEnv or HermeticEnv command
+// is covered only while the variable survives, so stripping it as
+// "git-locating" or "config-location" would silently drop that coverage.
+func TestSanitizedAndHermeticEnvPreserveGitTemplateDir(t *testing.T) {
+	const template = "/pinned/gc-test-gittemplate"
+	t.Setenv("GIT_TEMPLATE_DIR", template)
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"SanitizedEnv", SanitizedEnv()},
+		{"HermeticEnv", HermeticEnv()},
+	} {
+		var got []string
+		for _, e := range tc.env {
+			if v, ok := strings.CutPrefix(e, "GIT_TEMPLATE_DIR="); ok {
+				got = append(got, v)
+			}
+		}
+		if len(got) != 1 || got[0] != template {
+			t.Errorf("%s GIT_TEMPLATE_DIR entries = %q, want exactly [%q]", tc.name, got, template)
+		}
 	}
 }
 
@@ -846,18 +879,25 @@ HEAD def456
 branch refs/heads/feature-1
 
 `
+	// Paths come back in pathutil's canonical form, which resolves symlinks on
+	// the nearest existing ancestor. For a fixed literal that form depends on
+	// the host (on macOS /home is a symlink to /System/Volumes/Data/home), so
+	// the expectation is canonicalized the same way: this test pins parsing,
+	// not the host's directory layout.
+	wantRepo := pathutil.NormalizePathForCompare("/home/user/repo")
+	wantWT := pathutil.NormalizePathForCompare("/home/user/repo-wt")
 	wts := parseWorktreeList(output)
 	if len(wts) != 2 {
 		t.Fatalf("len(worktrees) = %d, want 2", len(wts))
 	}
-	if wts[0].Path != "/home/user/repo" {
-		t.Errorf("wts[0].Path = %q, want %q", wts[0].Path, "/home/user/repo")
+	if wts[0].Path != wantRepo {
+		t.Errorf("wts[0].Path = %q, want %q", wts[0].Path, wantRepo)
 	}
 	if wts[0].Branch != "main" {
 		t.Errorf("wts[0].Branch = %q, want %q", wts[0].Branch, "main")
 	}
-	if wts[1].Path != "/home/user/repo-wt" {
-		t.Errorf("wts[1].Path = %q, want %q", wts[1].Path, "/home/user/repo-wt")
+	if wts[1].Path != wantWT {
+		t.Errorf("wts[1].Path = %q, want %q", wts[1].Path, wantWT)
 	}
 	if wts[1].Branch != "feature-1" {
 		t.Errorf("wts[1].Branch = %q, want %q", wts[1].Branch, "feature-1")
@@ -921,5 +961,194 @@ func TestParseWorktreeListUnquotesCQuotedPaths(t *testing.T) {
 	}
 	if got[0].Path != "/tmp/café" {
 		t.Errorf("Path = %q, want %q", got[0].Path, "/tmp/café")
+	}
+}
+
+// installBlockingGit puts a fake git first on PATH that appends its argv to a
+// log and then execs sleep, so a deadline kill reaps the sleeper directly. It
+// returns the log path.
+func installBlockingGit(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fake git is not portable to windows")
+	}
+	binDir := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "git-calls.log")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> \"$GC_TEST_GIT_LOG\"\n" +
+		"exec sleep 60\n"
+	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write blocking git: %v", err)
+	}
+	t.Setenv("GC_TEST_GIT_LOG", logPath)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return logPath
+}
+
+func readGitCalls(t *testing.T, logPath string) string {
+	t.Helper()
+	data, err := os.ReadFile(logPath)
+	if os.IsNotExist(err) {
+		return ""
+	}
+	if err != nil {
+		t.Fatalf("read fake git log: %v", err)
+	}
+	return string(data)
+}
+
+// A probe that misses its deadline returns the ctx error and no branch: it
+// must never invent "main" for a probe that did not answer.
+func TestDefaultBranchCtx_DeadlineReturnsErrorNotMain(t *testing.T) {
+	installBlockingGit(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	branch, err := New(t.TempDir()).DefaultBranchCtx(ctx)
+	if err == nil {
+		t.Fatalf("DefaultBranchCtx = %q, nil; want a deadline error", branch)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want errors.Is(context.DeadlineExceeded)", err)
+	}
+	if branch != "" {
+		t.Fatalf("branch = %q, want empty on a missed deadline", branch)
+	}
+}
+
+// runCtx itself appends ctx.Err() to a failed run: a git killed by a missed
+// deadline surfaces as errors.Is(err, context.DeadlineExceeded), not only as
+// the exec "signal: killed" exit error.
+func TestRunCtx_MissedDeadlineWrapsContextDeadlineExceeded(t *testing.T) {
+	installBlockingGit(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	out, err := New(t.TempDir()).runCtx(ctx, "status")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("runCtx err = %v, want errors.Is(context.DeadlineExceeded)", err)
+	}
+	if out != "" {
+		t.Fatalf("runCtx out = %q, want empty on a failed run", out)
+	}
+}
+
+// A ctx that is already done spawns no git process at all.
+func TestDefaultBranchCtx_DoneContextSpawnsNothing(t *testing.T) {
+	logPath := installBlockingGit(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	branch, err := New(t.TempDir()).DefaultBranchCtx(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want errors.Is(context.Canceled)", err)
+	}
+	if branch != "" {
+		t.Fatalf("branch = %q, want empty", branch)
+	}
+	if calls := readGitCalls(t, logPath); calls != "" {
+		t.Fatalf("a done ctx spawned git:\n%s", calls)
+	}
+}
+
+// An ordinary non-zero exit (origin/HEAD unset) keeps walking the candidate
+// chain under a live deadline: a master-only repo answers "master".
+func TestDefaultBranchCtx_NonZeroExitKeepsCandidateChain(t *testing.T) {
+	clone := t.TempDir()
+	runGit(t, clone, "init")
+	runGit(t, clone, "config", "user.email", "test@test.com")
+	runGit(t, clone, "config", "user.name", "Test")
+	runGit(t, clone, "commit", "--allow-empty", "-m", "init")
+	runGit(t, clone, "update-ref", "refs/remotes/origin/master", "HEAD")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	got, err := New(clone).DefaultBranchCtx(ctx)
+	if err != nil {
+		t.Fatalf("DefaultBranchCtx: %v", err)
+	}
+	if got != "master" {
+		t.Fatalf("DefaultBranchCtx = %q, want master", got)
+	}
+}
+
+// DefaultBranch keeps its no-deadline contract: with nothing answering it
+// still returns "main" and a nil error.
+func TestDefaultBranch_NoDeadlineStillFallsBackToMain(t *testing.T) {
+	got, err := New(t.TempDir()).DefaultBranch()
+	if err != nil {
+		t.Fatalf("DefaultBranch: %v", err)
+	}
+	if got != "main" {
+		t.Fatalf("DefaultBranch = %q, want main", got)
+	}
+}
+
+// installShowRefBlockingGit puts a fake git first on PATH that fails
+// symbolic-ref at once (origin/HEAD unset) and blocks on anything else, so a
+// deadline lands inside the main/master show-ref loop. It returns the log path.
+func installShowRefBlockingGit(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fake git is not portable to windows")
+	}
+	binDir := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "git-calls.log")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> \"$GC_TEST_GIT_LOG\"\n" +
+		"case \"$1\" in symbolic-ref) exit 1 ;; esac\n" +
+		"exec sleep 60\n"
+	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write show-ref blocking git: %v", err)
+	}
+	t.Setenv("GC_TEST_GIT_LOG", logPath)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return logPath
+}
+
+// A deadline that lands while the main/master show-ref loop is running returns
+// the ctx error and no branch. Falling through to the "main" fallback would
+// present a guess as an answer for a probe that never completed.
+func TestDefaultBranchCtx_DeadlineDuringShowRefReturnsErrorNotMain(t *testing.T) {
+	logPath := installShowRefBlockingGit(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	branch, err := New(t.TempDir()).DefaultBranchCtx(ctx)
+	calls := readGitCalls(t, logPath)
+	if !strings.Contains(calls, "show-ref") {
+		t.Fatalf("the deadline fired before the show-ref loop started; calls:\n%s", calls)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("DefaultBranchCtx = %q, %v; want errors.Is(context.DeadlineExceeded)", branch, err)
+	}
+	if branch != "" {
+		t.Fatalf("branch = %q, want empty: the loop must not fall back to a guessed main", branch)
+	}
+	if n := strings.Count(calls, "show-ref"); n != 1 {
+		t.Fatalf("show-ref ran %d times, want 1: a done ctx must stop the loop at main\n%s", n, calls)
+	}
+}
+
+// TestCanonicalWorktreePath_ResolvesSymlinkedAncestorWithMissingLeaf pins
+// the ga-iawy13.7 canonical-path-at-ingest migration: canonicalWorktreePath
+// must resolve a not-yet-existing leaf reached through a symlinked ancestor
+// to the same canonical location pathutil would produce. The pre-migration
+// bare EvalSymlinks call falls back to the raw, unresolved input on
+// failure -- callers already have to re-normalize wt.Path through pathutil
+// themselves (cmd/gc/bead_worktree_reaper.go, checks_semantic.go) because of
+// this gap; migrating the source removes the need.
+func TestCanonicalWorktreePath_ResolvesSymlinkedAncestorWithMissingLeaf(t *testing.T) {
+	realDir := t.TempDir()
+	linkDir := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	viaLink := filepath.Join(linkDir, "missing-child")
+	want := filepath.Join(pathutil.NormalizePathForCompare(realDir), "missing-child")
+
+	if got := canonicalWorktreePath(viaLink); got != want {
+		t.Errorf("canonicalWorktreePath(%q) = %q, want %q", viaLink, got, want)
 	}
 }

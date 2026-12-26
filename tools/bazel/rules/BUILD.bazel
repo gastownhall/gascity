@@ -1,0 +1,35 @@
+load("@rules_python//python:py_test.bzl", "py_test")
+
+# Starlark helpers for the repo's BUILD files (go_variant_test.bzl, go_test_run.bzl,
+# pnpm_lock.bzl) and the scripts they run.
+
+exports_files([
+    # go_test_run.bzl's action; read by //scripts:scripts_test
+    # (go_test_run_script_test.go).
+    "go_test_run.sh",
+    # Read by //scripts:scripts_test (bazel_go_repository_tools_test.go).
+    "go_repository_tools.bzl",
+    # Read by //scripts:scripts_test (openapi_breaking_gate_test.go).
+    "openapi_base_spec.bzl",
+    "pnpm_lock_in_sync_test.py",
+])
+
+# Every committed lockfile resolves each security-pinned package at or above the
+# version that fixes its advisories (the weekly osv-scanner gate, in make test).
+py_test(
+    name = "lockfile_security_floors_test",
+    size = "small",
+    srcs = [
+        "lockfile_security_floors_test.py",
+        "pnpm_lock_in_sync_test.py",
+    ],
+    data = [
+        "//contrib:mayor-chat/package-lock.json",
+        "//contrib/openclaw-bridge:package-lock.json",
+        "//contrib/openclaw-bridge:pnpm-lock.yaml",
+        "//internal/api/dashboardspa/web:bazel_repo_srcs",
+        "//internal/api/dashboardspa/web:pnpm-lock.yaml",
+    ],
+    imports = ["."],
+    main = "lockfile_security_floors_test.py",
+)

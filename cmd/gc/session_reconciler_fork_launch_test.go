@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"strings"
 	"testing"
 
@@ -23,6 +24,7 @@ import (
 // (#127-class drift). This FAILS against pendingCreateResidueFold(info) and PASSES
 // against pendingCreateResidueFold(partialInfo).
 func TestRecoverRunningPendingCreate_BuildFailResidueMatchesStore(t *testing.T) {
+	testCity := t.TempDir()
 	const parentSID = "brain-xyz"
 	candidate, cfg, store := newForkSessionCandidate(t, forkClaude(), parentSID, "fresh")
 	if candidate.info.StartedConfigHash != "deadbeef" {
@@ -33,10 +35,10 @@ func TestRecoverRunningPendingCreate_BuildFailResidueMatchesStore(t *testing.T) 
 	// pre-flight guard fires clearStaleResumeKeyMetadata (persisting started_config_hash="")
 	// before validateForkLaunch aborts on fork + wake_mode=fresh.
 	prevProbe := staleResumeKeyProbe
-	staleResumeKeyProbe = func(_, _, _ string) (present, probeable bool) { return false, true }
+	staleResumeKeyProbe = func(_ []string, _, _, _ string) (present, probeable bool) { return false, true }
 	t.Cleanup(func() { staleResumeKeyProbe = prevProbe })
 
-	ok, residue := recoverRunningPendingCreate(candidate.info, candidate.tp, cfg, store, clock.Real{}, nil)
+	ok, residue := recoverRunningPendingCreate(testCity, candidate.info, candidate.tp, cfg, store, nil, clock.Real{}, io.Discard, nil)
 	if ok {
 		t.Fatal("recoverRunningPendingCreate ok=true; want false (buildPreparedStart errors on fork + wake_mode=fresh)")
 	}
@@ -141,6 +143,8 @@ func TestForkLaunch_RealBuiltinClaudeSpecPinsContract(t *testing.T) {
 func TestResolveSessionCommand_ForkLaunch(t *testing.T) {
 	tests := []struct {
 		name       string
+		command    string
+		noKey      bool
 		parentSID  string
 		rp         *config.ResolvedProvider
 		firstStart bool
@@ -177,6 +181,27 @@ func TestResolveSessionCommand_ForkLaunch(t *testing.T) {
 			want:       "claude --session-id gc-key",
 		},
 		{
+			name:    "first start without session id flag keeps launch command",
+			command: "gc-runtime-nomad start",
+			noKey:   true,
+			rp: &config.ResolvedProvider{
+				Name:          "nomad-worker",
+				ResumeCommand: "gc-runtime-nomad provision",
+			},
+			firstStart: true,
+			want:       "gc-runtime-nomad start",
+		},
+		{
+			name:    "fresh wake without session id flag keeps launch command",
+			command: "gc-runtime-nomad start",
+			rp: &config.ResolvedProvider{
+				Name:       "nomad-worker",
+				ResumeFlag: "--resume",
+			},
+			forceFresh: true,
+			want:       "gc-runtime-nomad start",
+		},
+		{
 			// Self-guard (HIGH): forceFresh contradicts forking (which resumes the
 			// parent brain), so even a firstStart with a parent must take the fresh
 			// form, not the fork form. validateForkLaunch fails loud on this upstream;
@@ -191,9 +216,76 @@ func TestResolveSessionCommand_ForkLaunch(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := resolveSessionCommand("claude", "gc-key", tc.parentSID, tc.rp, tc.firstStart, tc.forceFresh)
+			command := tc.command
+			if command == "" {
+				command = "claude"
+			}
+			sessionKey := "gc-key"
+			if tc.noKey {
+				sessionKey = ""
+			}
+			got := resolveSessionCommand(command, sessionKey, tc.parentSID, tc.rp, tc.firstStart, tc.forceFresh)
 			if got != tc.want {
 				t.Errorf("resolveSessionCommand = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestBuildPreparedStart_ResumeOnlyProviderFreshVersusSavedKey pins the launch
+// of a provider that can resume but cannot bind a caller-chosen session ID: a
+// first start resumes a saved key and launches bare without one, and a
+// forced-fresh wake launches bare and is not recorded as a resume.
+func TestBuildPreparedStart_ResumeOnlyProviderFreshVersusSavedKey(t *testing.T) {
+	tests := []struct {
+		name        string
+		sessionKey  string
+		wakeMode    string
+		wantCommand string
+		wantResumed bool
+	}{
+		{name: "saved key resumes", sessionKey: "k-1", wantCommand: "agent --resume k-1", wantResumed: true},
+		{name: "no key launches bare", wantCommand: "agent"},
+		{name: "forced fresh ignores the saved key", sessionKey: "k-1", wakeMode: "fresh", wantCommand: "agent"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			meta := map[string]string{
+				"session_name": "worker",
+				"template":     "worker",
+				"state":        "asleep",
+			}
+			if tc.sessionKey != "" {
+				meta["session_key"] = tc.sessionKey
+			}
+			if tc.wakeMode != "" {
+				meta["wake_mode"] = tc.wakeMode
+			}
+			session, err := store.Create(beads.Bead{
+				Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: meta,
+			})
+			if err != nil {
+				t.Fatalf("Create(session): %v", err)
+			}
+			candidate := startCandidate{
+				info: sessiontest.SeedBead(t, session),
+				tp: TemplateParams{
+					TemplateName:     "worker",
+					SessionName:      "worker",
+					Command:          "agent",
+					ResolvedProvider: &config.ResolvedProvider{Name: "codex", ResumeFlag: "--resume", ResumeStyle: "flag"},
+				},
+			}
+			prepared, _, err := buildPreparedStart(candidate, &config.City{}, store)
+			if err != nil {
+				t.Fatalf("buildPreparedStart: %v", err)
+			}
+			if prepared.cfg.Command != tc.wantCommand {
+				t.Errorf("command = %q, want %q", prepared.cfg.Command, tc.wantCommand)
+			}
+			if prepared.resumed != tc.wantResumed {
+				t.Errorf("resumed = %v, want %v", prepared.resumed, tc.wantResumed)
 			}
 		})
 	}
@@ -416,7 +508,7 @@ func TestBuildPreparedStart_ForkValidationNotBypassedByStaleKeyRecovery(t *testi
 			prevProbe := staleResumeKeyProbe
 			// The own session_key is stale (transcript gone) so recovery fires; the
 			// parent's presence is controlled per case.
-			staleResumeKeyProbe = func(_, _, key string) (present, probeable bool) {
+			staleResumeKeyProbe = func(_ []string, _, _, key string) (present, probeable bool) {
 				if key == parentSID {
 					return tc.parentPresent, true
 				}
