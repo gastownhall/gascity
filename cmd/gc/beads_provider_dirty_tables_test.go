@@ -1,15 +1,21 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // bdDirtyTablesErrText is the refusal beads emits (verbatim, modulo the table
@@ -56,32 +62,13 @@ func TestIsBdInitDirtyTablesError(t *testing.T) {
 	}
 }
 
-// stubCommitDirtyScopeTables swaps the managed-Dolt commit seam for the test's
-// own and restores it afterwards.
-func stubCommitDirtyScopeTables(t *testing.T, fn func(cityPath, database string) (bool, error)) {
-	t.Helper()
-	prev := commitDirtyScopeTables
-	commitDirtyScopeTables = fn
-	t.Cleanup(func() { commitDirtyScopeTables = prev })
-}
-
-// The dirty set observed in the field shrank 9 -> 1 -> 0: bd init makes partial
-// progress each pass and re-dirties tables, so a single commit does not clear
-// it. Recovery must keep committing until init stops refusing.
-func TestRecoverBdInitFromDirtyTablesLoopsUntilClean(t *testing.T) {
-	var commits int
-	stubCommitDirtyScopeTables(t, func(_, database string) (bool, error) {
-		commits++
-		if database != "gsp" {
-			t.Fatalf("commit database = %q, want %q", database, "gsp")
-		}
-		return true, nil
-	})
-
+// bd init makes partial progress on each run, so the refusal can repeat before
+// the provider settles the schema: recovery keeps re-running until it stops.
+func TestRecoverBdInitFromDirtyTablesReRunsUntilInitSucceeds(t *testing.T) {
 	var reinits int
-	err := recoverBdInitFromDirtyTables("/city", "gsp", errors.New(bdDirtyTablesErrText), func() error {
+	err := recoverBdInitFromDirtyTables("gsp", errors.New(bdDirtyTablesErrText), func() error {
 		reinits++
-		if reinits < 2 {
+		if reinits < 3 {
 			return errors.New(bdDirtyTablesErrText)
 		}
 		return nil
@@ -89,143 +76,62 @@ func TestRecoverBdInitFromDirtyTablesLoopsUntilClean(t *testing.T) {
 	if err != nil {
 		t.Fatalf("recoverBdInitFromDirtyTables() = %v, want nil", err)
 	}
-	if commits != 2 {
-		t.Fatalf("commit rounds = %d, want 2", commits)
-	}
-	if reinits != 2 {
-		t.Fatalf("re-init attempts = %d, want 2", reinits)
+	if reinits != 3 {
+		t.Fatalf("re-init runs = %d, want 3", reinits)
 	}
 }
 
-// A commit that reports nothing left to commit cannot make further progress:
-// looping again would spin against an unchanged database.
-func TestRecoverBdInitFromDirtyTablesStopsWhenNothingLeftToCommit(t *testing.T) {
-	initErr := errors.New(bdDirtyTablesErrText)
-	var commits, reinits int
-	stubCommitDirtyScopeTables(t, func(string, string) (bool, error) {
-		commits++
-		return false, nil
-	})
-
-	err := recoverBdInitFromDirtyTables("/city", "gsp", initErr, func() error {
+// A database that keeps refusing stops after the bound with an error that
+// keeps the last refusal and points the operator at the working set.
+func TestRecoverBdInitFromDirtyTablesBoundsReRuns(t *testing.T) {
+	var reinits int
+	var last error
+	err := recoverBdInitFromDirtyTables("gsp", errors.New(bdDirtyTablesErrText), func() error {
 		reinits++
-		return nil
+		last = fmt.Errorf("re-run %d: %s", reinits, bdDirtyTablesErrText)
+		return last
 	})
-	if !errors.Is(err, initErr) {
-		t.Fatalf("error = %v, want the original init error", err)
+	if reinits != maxBdInitDirtyTableRounds {
+		t.Fatalf("re-init runs = %d, want %d", reinits, maxBdInitDirtyTableRounds)
 	}
-	if commits != 1 {
-		t.Fatalf("commit rounds = %d, want 1", commits)
+	if !errors.Is(err, last) {
+		t.Fatalf("error = %v, want it to wrap the last refusal %v", err, last)
 	}
-	if reinits != 0 {
-		t.Fatalf("re-init attempts = %d, want 0", reinits)
+	for _, want := range []string{`"gsp"`, strconv.Itoa(maxBdInitDirtyTableRounds) + " re-runs", "dolt_status"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, want it to mention %q", err, want)
+		}
 	}
 }
 
-// A non-dirty-table failure on the retry is the real outcome and must surface
-// unchanged rather than being retried as if it were still the deadlock.
-func TestRecoverBdInitFromDirtyTablesSurfacesUnrelatedRetryFailure(t *testing.T) {
-	stubCommitDirtyScopeTables(t, func(string, string) (bool, error) { return true, nil })
-
+// A re-run that fails for another reason is the real outcome: it surfaces
+// unchanged and stops the loop.
+func TestRecoverBdInitFromDirtyTablesSurfacesUnrelatedReRunFailure(t *testing.T) {
 	other := errors.New("bd init: connection refused")
-	err := recoverBdInitFromDirtyTables("/city", "gsp", errors.New(bdDirtyTablesErrText), func() error {
+	var reinits int
+	err := recoverBdInitFromDirtyTables("gsp", errors.New(bdDirtyTablesErrText), func() error {
+		reinits++
 		return other
 	})
-	if !errors.Is(err, other) {
-		t.Fatalf("error = %v, want %v", err, other)
+	if err != other { //nolint:errorlint // the failure must surface unchanged, not wrapped
+		t.Fatalf("error = %v, want %v unchanged", err, other)
 	}
-}
-
-// When committing itself fails, the operator needs both the refusal and the
-// reason the documented remedy could not be applied.
-func TestRecoverBdInitFromDirtyTablesSurfacesCommitFailure(t *testing.T) {
-	initErr := errors.New(bdDirtyTablesErrText)
-	commitErr := errors.New("connect to managed Dolt: dial tcp: connection refused")
-	stubCommitDirtyScopeTables(t, func(string, string) (bool, error) { return false, commitErr })
-
-	err := recoverBdInitFromDirtyTables("/city", "gsp", initErr, func() error {
-		t.Fatal("re-init must not run after a failed commit")
-		return nil
-	})
-	if !errors.Is(err, initErr) {
-		t.Fatalf("error = %v, want it to wrap the init refusal", err)
-	}
-	if !errors.Is(err, commitErr) {
-		t.Fatalf("error = %v, want it to wrap the commit failure", err)
-	}
-}
-
-// A database that never stops refusing must not spin forever.
-func TestRecoverBdInitFromDirtyTablesBoundsRounds(t *testing.T) {
-	var commits int
-	stubCommitDirtyScopeTables(t, func(string, string) (bool, error) {
-		commits++
-		return true, nil
-	})
-
-	err := recoverBdInitFromDirtyTables("/city", "gsp", errors.New(bdDirtyTablesErrText), func() error {
-		return errors.New(bdDirtyTablesErrText)
-	})
-	if err == nil {
-		t.Fatal("recoverBdInitFromDirtyTables() = nil, want an error")
-	}
-	if commits != maxBdInitDirtyTableRounds {
-		t.Fatalf("commit rounds = %d, want %d", commits, maxBdInitDirtyTableRounds)
-	}
-}
-
-// An empty database name leaves nothing to commit against, so recovery must
-// decline rather than guess at a target.
-func TestRecoverBdInitFromDirtyTablesWithoutDatabase(t *testing.T) {
-	initErr := errors.New(bdDirtyTablesErrText)
-	stubCommitDirtyScopeTables(t, func(string, string) (bool, error) {
-		t.Fatal("commit must not run without a database name")
-		return false, nil
-	})
-
-	if err := recoverBdInitFromDirtyTables("/city", "  ", initErr, func() error {
-		t.Fatal("re-init must not run without a database name")
-		return nil
-	}); !errors.Is(err, initErr) {
-		t.Fatalf("error = %v, want the original init error", err)
+	if reinits != 1 {
+		t.Fatalf("re-init runs = %d, want 1", reinits)
 	}
 }
 
 // End-to-end through the entry point `gc rig add` actually calls: a rig whose
-// fresh database comes back dirty must be recovered in-process instead of
-// handing the operator beads' circular "run 'bd dolt commit'" advice.
+// first init beads refused over a dirty working set is re-run in-process
+// instead of handing the operator beads' circular "run 'bd dolt commit'"
+// advice, and the re-run's result is what the caller sees.
 func TestInitBeadsForDirWithExecutorRecoversFromDirtyTables(t *testing.T) {
-	cityDir := t.TempDir()
-	cityConfig := `[workspace]
-name = "demo"
-
-[beads]
-provider = "bd"
-`
-	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(cityConfig), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	// This recovery belongs to an existing direct-server city. Without the
-	// persisted city marker, a fresh scope correctly takes the new
-	// provider-owned proxied-local path and never reaches legacy recovery.
-	if err := os.MkdirAll(filepath.Join(cityDir, ".beads"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cityDir, ".beads", "metadata.json"), []byte(`{"backend":"dolt","dolt_mode":"server"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	cityDir := writeDirectServerBdCity(t)
 	rigDir := filepath.Join(cityDir, "rigs", "gascity-packs")
 	if err := os.MkdirAll(rigDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-
-	var commits int
-	var gotCityPath, gotDatabase string
-	stubCommitDirtyScopeTables(t, func(cityPath, database string) (bool, error) {
-		commits++
-		gotCityPath, gotDatabase = cityPath, database
-		return true, nil
-	})
+	doltInvocations := installFailingDoltRecorder(t)
 
 	// Fail the first init the way beads does, then stop with a sentinel so the
 	// assertion stays on the recovery and never reaches the real store
@@ -245,168 +151,277 @@ provider = "bd"
 		t.Fatalf("initBeadsForDirWithExecutor error = %v, want %v", err, stopAfterRecovery)
 	}
 	if calls != 2 {
-		t.Fatalf("bd init attempts = %d, want 2 (initial + post-commit retry)", calls)
-	}
-	if commits != 1 {
-		t.Fatalf("commit rounds = %d, want 1", commits)
-	}
-	if gotCityPath != cityDir {
-		t.Fatalf("commit cityPath = %q, want %q", gotCityPath, cityDir)
-	}
-	if gotDatabase != "gsp" {
-		t.Fatalf("commit database = %q, want %q", gotDatabase, "gsp")
-	}
-}
-
-// The commit must carry an explicit --author: Dolt aborts a commit with an
-// empty committer identity, and a fresh host is not guaranteed to have a
-// global one configured. `USE` has to land before the `CALL` so the procedure
-// runs against the scope database rather than whatever the session defaults to.
-func TestDirtyScopeTablesCommitSQL(t *testing.T) {
-	got := dirtyScopeTablesCommitSQL("gsp")
-
-	wantAuthor := "'--author', 'gascity-builder <builder@gascity.local>'"
-	if !strings.Contains(got, wantAuthor) {
-		t.Fatalf("commit SQL = %q, want it to contain %q", got, wantAuthor)
-	}
-	if !strings.Contains(got, "DOLT_COMMIT('-A'") {
-		t.Fatalf("commit SQL = %q, want it to stage every table with -A", got)
-	}
-	if !strings.Contains(got, dirtyScopeTablesCommitMessage) {
-		t.Fatalf("commit SQL = %q, want it to contain message %q", got, dirtyScopeTablesCommitMessage)
-	}
-
-	use := strings.Index(got, "USE "+managedDoltQuoteIdent("gsp")+";")
-	call := strings.Index(got, "CALL DOLT_COMMIT")
-	if use != 0 {
-		t.Fatalf("commit SQL = %q, want it to start with the USE statement", got)
-	}
-	if call < use {
-		t.Fatalf("commit SQL = %q, want USE before CALL", got)
-	}
-}
-
-// The identifier is quoted, and neither fixed literal contains a quote
-// character, so the statement cannot be broken by the database name.
-func TestDirtyScopeTablesCommitSQLQuotesDatabase(t *testing.T) {
-	got := dirtyScopeTablesCommitSQL("we`ird")
-	if !strings.HasPrefix(got, "USE `we``ird`;") {
-		t.Fatalf("commit SQL = %q, want the database identifier escaped", got)
-	}
-}
-
-// TestManagedDoltDirtyTablesWithPasswordUseDirectConnection pins that a
-// configured managed password sends the dirty-table count and commit through
-// the pooled driver connection, not the dolt CLI, where a `default` dolt
-// profile's password would outrank DOLT_CLI_PASSWORD (see
-// runManagedDoltSQLContext).
-func TestManagedDoltDirtyTablesWithPasswordUseDirectConnection(t *testing.T) {
-	doltInvocations := installFailingDoltRecorder(t)
-	t.Setenv("GC_DOLT_PASSWORD", "secret")
-	prevCount, prevCommit := managedDoltDirtyTableCountDirectFn, managedDoltCommitDirtyTablesDirectFn
-	t.Cleanup(func() {
-		managedDoltDirtyTableCountDirectFn, managedDoltCommitDirtyTablesDirectFn = prevCount, prevCommit
-	})
-	var calls []string
-	managedDoltDirtyTableCountDirectFn = func(port, database string) (int, error) {
-		calls = append(calls, fmt.Sprintf("count %q %q", port, database))
-		return 3, nil
-	}
-	managedDoltCommitDirtyTablesDirectFn = func(port, database string) error {
-		calls = append(calls, fmt.Sprintf("commit %q %q", port, database))
-		return nil
-	}
-
-	if n, err := managedDoltDirtyTableCount("3311", "gsp"); err != nil || n != 3 {
-		t.Fatalf("managedDoltDirtyTableCount() = %d, %v; want 3 from the direct count", n, err)
-	}
-	if err := managedDoltCommitDirtyTables("3311", "gsp"); err != nil {
-		t.Fatalf("managedDoltCommitDirtyTables() error = %v", err)
-	}
-	want := []string{`count "3311" "gsp"`, `commit "3311" "gsp"`}
-	if !slices.Equal(calls, want) {
-		t.Fatalf("direct calls = %q, want %q", calls, want)
+		t.Fatalf("provider init runs = %d, want 2 (initial + re-run)", calls)
 	}
 	if invocations := doltInvocations(); invocations != "" {
-		t.Fatalf("dolt CLI ran with GC_DOLT_PASSWORD set: %s", invocations)
+		t.Fatalf("recovery shelled out to dolt: %s", invocations)
 	}
 }
 
-// TestManagedDoltDirtyTablesWithPasswordAgainstRealServer counts and commits a
-// dirty working set on a real passworded server while a failing dolt is first
-// on PATH, so both can only have gone over the driver connection.
-func TestManagedDoltDirtyTablesWithPasswordAgainstRealServer(t *testing.T) {
-	realDolt, err := exec.LookPath("dolt")
-	if err != nil {
-		t.Skip("dolt not installed")
+// writeDirectServerBdCity lays out an existing direct-server bd city: the
+// persisted `dolt_mode: server` marker keeps new scopes off the proxied path,
+// so their init reaches the dirty-table recovery.
+func writeDirectServerBdCity(t *testing.T) string {
+	t.Helper()
+	cityDir := t.TempDir()
+	cityConfig := "[workspace]\nname = \"demo\"\n\n[beads]\nprovider = \"bd\"\n"
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(cityConfig), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	t.Setenv("GC_DOLT_REAL_BINARY", realDolt)
-	doltInvocations := installFailingDoltRecorder(t)
-	_, port, _, cleanup := startPasswordedDoltServer(t, "",
-		"CREATE DATABASE `gsp`; USE `gsp`; CREATE TABLE dirty (k INT PRIMARY KEY); INSERT INTO dirty VALUES (1);")
-	defer cleanup()
-	portText := strconv.Itoa(port)
+	writeDirectServerMarker(t, cityDir)
+	return cityDir
+}
 
-	if n, err := managedDoltDirtyTableCount(portText, "gsp"); err != nil || n == 0 {
-		t.Fatalf("managedDoltDirtyTableCount() before the commit = %d, %v; want dirty tables", n, err)
+// writeDirectServerMarker persists the city-level direct-server bd marker.
+func writeDirectServerMarker(t *testing.T, cityDir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(cityDir, ".beads", "dolt"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if err := managedDoltCommitDirtyTables(portText, "gsp"); err != nil {
-		t.Fatalf("managedDoltCommitDirtyTables() error = %v", err)
-	}
-	if n, err := managedDoltDirtyTableCount(portText, "gsp"); err != nil || n != 0 {
-		t.Fatalf("managedDoltDirtyTableCount() after the commit = %d, %v; want 0", n, err)
-	}
-	db, err := managedDoltOpenDatabase("", portText, "root", "gsp")
-	if err != nil {
-		t.Fatalf("managedDoltOpenDatabase() error = %v", err)
-	}
-	var committer, message string
-	if err := db.QueryRow("SELECT committer, message FROM dolt_log LIMIT 1").Scan(&committer, &message); err != nil {
-		t.Fatalf("reading the recovery commit from dolt_log: %v", err)
-	}
-	if committer != "gascity-builder" || message != dirtyScopeTablesCommitMessage {
-		t.Fatalf("recovery commit = %q by %q, want %q by gascity-builder", message, committer, dirtyScopeTablesCommitMessage)
-	}
-	// commitDirtyScopeTablesViaManagedDolt reads "nothing to commit" as an
-	// already-clean database, so the driver error must still carry dolt's text.
-	err = managedDoltCommitDirtyTables(portText, "gsp")
-	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "nothing to commit") {
-		t.Fatalf("managedDoltCommitDirtyTables() on a clean working set error = %v, want dolt's nothing-to-commit refusal", err)
-	}
-	if invocations := doltInvocations(); invocations != "" {
-		t.Fatalf("dolt CLI ran with GC_DOLT_PASSWORD set: %s", invocations)
+	if err := os.WriteFile(filepath.Join(cityDir, ".beads", "metadata.json"), []byte(`{"backend":"dolt","dolt_mode":"server"}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestParseSmokeCount(t *testing.T) {
+// installRecordingDolt puts a dolt first on PATH that records each invocation,
+// answers every query with a dirty-table count of 3, and succeeds, so a code
+// path that would commit the working set gets as far as issuing the commit.
+func installRecordingDolt(t *testing.T) func() string {
+	t.Helper()
+	binDir := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "dolt-argv.log")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nprintf 'cnt\\n3\\n'\nexit 0\n", logPath)
+	if err := os.WriteFile(filepath.Join(binDir, "dolt"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() string {
+		data, err := os.ReadFile(logPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return ""
+		}
+		if err != nil {
+			t.Fatalf("reading dolt invocations: %v", err)
+		}
+		return string(data)
+	}
+}
+
+// gc cannot tell its own interrupted bootstrap from rows other clients left
+// uncommitted, so the dirty-table recovery must never write to the scope
+// database itself, even when the managed Dolt server is up and reports dirty
+// tables. It re-runs the provider init and returns that run's result.
+func TestInitBeadsForDirWithExecutorDirtyTablesRecoveryCommitsNothing(t *testing.T) {
+	cityDir := writeDirectServerBdCity(t)
+	rigDir := filepath.Join(cityDir, "rigs", "gascity-packs")
+	if err := os.MkdirAll(rigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(cityDir, ".beads", "dolt")
+	port := reserveRandomTCPPort(t)
+	listener := startTCPListenerProcessInDir(t, port, dataDir)
+	if err := writeDoltRuntimeStateFile(providerManagedDoltStatePath(cityDir), doltRuntimeState{
+		Running:   true,
+		PID:       listener.Process.Pid,
+		Port:      port,
+		DataDir:   dataDir,
+		StartedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := currentResolvableManagedDoltPort(cityDir); got != strconv.Itoa(port) {
+		t.Fatalf("precondition: managed Dolt port = %q, want %d", got, port)
+	}
+	t.Setenv("GC_DOLT_PASSWORD", "")
+	doltInvocations := installRecordingDolt(t)
+
+	sentinel := errors.New("re-run result")
+	var calls int
+	execute := func(_ string, _ []string, _ ...string) error {
+		calls++
+		if calls == 1 {
+			return errors.New(bdDirtyTablesErrText)
+		}
+		return sentinel
+	}
+
+	err := initBeadsForDirWithExecutor(cityDir, rigDir, "gsp", "gsp", execute)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("initBeadsForDirWithExecutor error = %v, want the re-run's result %v", err, sentinel)
+	}
+	if calls != 2 {
+		t.Fatalf("provider init runs = %d, want 2 (initial + re-run)", calls)
+	}
+	log := doltInvocations()
+	for _, write := range []string{"DOLT_COMMIT", "DOLT_ADD", "DOLT_RESET"} {
+		if strings.Contains(strings.ToUpper(log), write) {
+			t.Fatalf("recovery issued %s against the scope database:\n%s", write, log)
+		}
+	}
+}
+
+// A database that never stops refusing must not spin forever, and the error
+// it ends with has to tell the operator what to look at.
+func TestInitBeadsForDirWithExecutorDirtyTablesRecoveryIsBounded(t *testing.T) {
+	cityDir := writeDirectServerBdCity(t)
+	rigDir := filepath.Join(cityDir, "rigs", "gascity-packs")
+	if err := os.MkdirAll(rigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls int
+	var last error
+	execute := func(_ string, _ []string, _ ...string) error {
+		calls++
+		last = fmt.Errorf("run %d: %s", calls, bdDirtyTablesErrText)
+		return last
+	}
+
+	err := initBeadsForDirWithExecutor(cityDir, rigDir, "gsp", "gsp", execute)
+	if err == nil {
+		t.Fatal("initBeadsForDirWithExecutor() = nil, want the terminal refusal")
+	}
+	if calls != 1+maxBdInitDirtyTableRounds {
+		t.Fatalf("provider init runs = %d, want %d (initial + %d re-runs)", calls, 1+maxBdInitDirtyTableRounds, maxBdInitDirtyTableRounds)
+	}
+	if !errors.Is(err, last) {
+		t.Fatalf("error = %v, want it to wrap the last refusal %v", err, last)
+	}
+	for _, want := range []string{`"gsp"`, strconv.Itoa(maxBdInitDirtyTableRounds) + " re-runs", "dolt_status"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, want it to mention %q", err, want)
+		}
+	}
+}
+
+// A re-run that fails for some other reason is the real outcome: it surfaces
+// unchanged and is not re-run as if it were still the refusal.
+func TestInitBeadsForDirWithExecutorDirtyTablesRecoverySurfacesOtherFailure(t *testing.T) {
+	cityDir := writeDirectServerBdCity(t)
+	rigDir := filepath.Join(cityDir, "rigs", "gascity-packs")
+	if err := os.MkdirAll(rigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	other := errors.New("bd init: connection refused")
+	var calls int
+	execute := func(_ string, _ []string, _ ...string) error {
+		calls++
+		switch calls {
+		case 1:
+			return errors.New(bdDirtyTablesErrText)
+		case 2:
+			return other
+		default:
+			t.Fatalf("provider init re-ran after an unrelated failure (run %d)", calls)
+			return nil
+		}
+	}
+
+	err := initBeadsForDirWithExecutor(cityDir, rigDir, "gsp", "gsp", execute)
+	if err != other { //nolint:errorlint // the failure must surface unchanged, not wrapped
+		t.Fatalf("initBeadsForDirWithExecutor error = %v, want %v unchanged", err, other)
+	}
+	if calls != 2 {
+		t.Fatalf("provider init runs = %d, want 2", calls)
+	}
+}
+
+// Fresh rigs added one after another to a direct-server city, through both the
+// CLI and the API, each recover from a first init that beads refused over a
+// dirty working set: the provider re-runs once and the add succeeds.
+func TestRigCreationPathsRecoverDirtyTablesWithoutCommitting(t *testing.T) {
+	const rigCount = 3
 	tests := []struct {
-		name    string
-		out     string
-		want    int
-		wantErr bool
+		name string
+		add  func(t *testing.T, cityPath, rigPath, prefix string)
 	}{
-		{name: "header and value", out: "cnt\n9\n", want: 9},
-		{name: "zero rows dirty", out: "cnt\n0\n", want: 0},
-		{name: "trailing blank lines", out: "cnt\n3\n\n\n", want: 3},
-		{name: "empty output", out: "", wantErr: true},
-		{name: "whitespace only", out: "   \n\t\n", wantErr: true},
-		{name: "trailing non-numeric warning", out: "cnt\n3\nWarning: connection reset\n", wantErr: true},
+		{
+			name: "cli",
+			add: func(t *testing.T, cityPath, rigPath, prefix string) {
+				t.Helper()
+				var stdout, stderr bytes.Buffer
+				if code := doRigAdd(fsys.OSFS{}, cityPath, rigPath, nil, "", prefix, "", false, false, &stdout, &stderr); code != 0 {
+					t.Fatalf("doRigAdd(%s) = %d, stderr=%s", rigPath, code, stderr.String())
+				}
+			},
+		},
+		{
+			name: "api",
+			add: func(t *testing.T, cityPath, rigPath, prefix string) {
+				t.Helper()
+				cfg, err := config.Load(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"))
+				if err != nil {
+					t.Fatalf("loading city config: %v", err)
+				}
+				cs := newControllerState(context.Background(), cfg, runtime.NewFake(), events.NewFake(), "test-city", cityPath)
+				if err := cs.CreateRig(config.Rig{Name: filepath.Base(rigPath), Path: rigPath, Prefix: prefix}); err != nil {
+					t.Fatalf("CreateRig(%s) = %v", rigPath, err)
+				}
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseSmokeCount(tt.out)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("parseSmokeCount(%q) = %d, want an error", tt.out, got)
+			cityPath := t.TempDir()
+			writeSchema2RigCity(t, cityPath, "test-city", "[workspace]\n", "")
+			writeDirectServerMarker(t, cityPath)
+
+			countDir := t.TempDir()
+			refusal := filepath.Join(t.TempDir(), "refusal.txt")
+			if err := os.WriteFile(refusal, []byte(bdDirtyTablesErrText+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			// Each rig's first init is refused over a dirty working set;
+			// every later init of that rig succeeds.
+			script := fmt.Sprintf(`#!/bin/sh
+[ "$1" = init ] || exit 0
+f=%q/$(basename "$2")
+n=$(cat "$f" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$f"
+if [ "$n" -eq 1 ]; then cat %q >&2; exit 1; fi
+exit 0
+`, countDir, refusal)
+			provider := filepath.Join(cityPath, "gc-beads-bd")
+			if err := os.WriteFile(provider, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GC_BEADS", "exec:"+provider)
+			t.Setenv("GC_DOLT", "")
+			doltInvocations := installRecordingDolt(t)
+
+			origEnsure := initDirIfReadyEnsureBeadsProvider
+			origWait := initDirIfReadyWaitForManagedDolt
+			origFinalize := finalizeCanonicalBdScopeInitForProvider
+			t.Cleanup(func() {
+				initDirIfReadyEnsureBeadsProvider = origEnsure
+				initDirIfReadyWaitForManagedDolt = origWait
+				finalizeCanonicalBdScopeInitForProvider = origFinalize
+			})
+			initDirIfReadyEnsureBeadsProvider = func(string) error { return nil }
+			initDirIfReadyWaitForManagedDolt = func(string, time.Duration) error { return nil }
+			finalizeCanonicalBdScopeInitForProvider = func(string, string, string, string) error { return nil }
+
+			for i := 1; i <= rigCount; i++ {
+				name := fmt.Sprintf("fresh-rig-%d", i)
+				rigPath := filepath.Join(cityPath, "rigs", name)
+				if err := os.MkdirAll(rigPath, 0o755); err != nil {
+					t.Fatal(err)
 				}
-				return
+				tt.add(t, cityPath, rigPath, fmt.Sprintf("fr%d", i))
+
+				data, err := os.ReadFile(filepath.Join(countDir, name))
+				if err != nil {
+					t.Fatalf("reading init count for %s: %v", name, err)
+				}
+				if got := strings.TrimSpace(string(data)); got != "2" {
+					t.Fatalf("provider init runs for %s = %s, want 2", name, got)
+				}
 			}
-			if err != nil {
-				t.Fatalf("parseSmokeCount(%q) = %v, want %d", tt.out, err, tt.want)
-			}
-			if got != tt.want {
-				t.Fatalf("parseSmokeCount(%q) = %d, want %d", tt.out, got, tt.want)
+			if log := doltInvocations(); strings.Contains(strings.ToUpper(log), "DOLT_COMMIT") {
+				t.Fatalf("rig creation committed a scope working set:\n%s", log)
 			}
 		})
 	}
