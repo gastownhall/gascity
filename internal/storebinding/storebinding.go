@@ -398,6 +398,16 @@ var ErrNudgeDeliveryRejected = runtime.ErrNudgeRejected
 // permanent to retryable.
 var ErrNudgeSessionFenceMismatch = errors.New("queued nudge session fence mismatch")
 
+// NudgeFailureIsPermanent reports whether cause, a RecordFailure cause, means
+// redelivery can never succeed, so every [NudgeQueue] implementation
+// dead-letters the item on that first failure: a fence mismatch
+// ([ErrNudgeSessionFenceMismatch]), or a runtime with no input channel
+// ([runtime.ErrNudgeUnsupported]). Like the fence mismatch, it is contract
+// vocabulary, so every binding asks this one function.
+func NudgeFailureIsPermanent(cause error) bool {
+	return errors.Is(cause, ErrNudgeSessionFenceMismatch) || errors.Is(cause, runtime.ErrNudgeUnsupported)
+}
+
 // NudgeQueue is the closed durable nudge queue contract.
 //
 // The delivery verbs (Enqueue, ClaimDue, ListFor, ListForAgent, Ack,

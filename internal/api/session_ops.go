@@ -83,13 +83,15 @@ import (
 
 // messageSentinels maps the message paths' legacy errors onto op outcomes
 // (DES-O0API §6.3), the API's and the CLI's alike (MessageOpResult). A
-// session whose row or runtime is gone is session_gone. The delivery
+// session whose row or runtime is gone is session_gone, and one whose
+// runtime has no input channel is input_unsupported. The delivery
 // timeouts of a recorded /messages and of a recorded /submit are reported
 // as context.DeadlineExceeded. An enqueue that could not take the nudge
 // queue's lock in its budget delivered and queued nothing; a retry may
 // succeed, so it is a refusal (ga-fsp5w9).
 var messageSentinels = legacyop.Sentinels{
 	Unsupported:         []error{session.ErrTurnInterruptUnsupported},
+	InputUnsupported:    []error{runtime.ErrNudgeUnsupported},
 	ConversationClosed:  []error{session.ErrSessionClosed},
 	SessionGone:         []error{session.ErrSessionNotFound, runtime.ErrSessionNotFound},
 	ProviderUnavailable: []error{runtime.ErrRuntimeUnavailable},
@@ -935,6 +937,8 @@ func messageReplayErrorCode(operation, reason string) string {
 	switch reason {
 	case opjournal.ReasonUnsupported:
 		return turnInterruptUnsupportedCode
+	case opjournal.ReasonInputUnsupported:
+		return messageDeliveryUnsupportedCode
 	case opjournal.ReasonConversationClosed, opjournal.ReasonSessionGone:
 		return "resolve_failed"
 	case opjournal.ReasonDeadlineInFlight:

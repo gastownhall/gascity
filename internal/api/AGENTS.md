@@ -579,7 +579,16 @@ adopts it.
   provider session that comes up waiting on a pending interaction keeps
   the create: its initial message is queued as its first user turn
   (`worker.MessageRequest.QueueBehindPending`), never refused into a
-  rollback. An extmsg notice to a session waiting on one is queued too
+  rollback. One whose runtime has no input channel
+  (`runtime.ErrNudgeUnsupported`, a subprocess session) keeps the create
+  without its message: the create ends in `request.failed`
+  `message_delivery_unsupported` naming the kept session (`session_id`),
+  since a retry would only create another session that cannot take it. Any
+  other delivery failure rolls the create back. A `/submit` or `/messages`
+  to such a session fails `message_delivery_unsupported` too, its op closed
+  `failed{input_unsupported}`, with or without the lane;
+  `turn_interrupt_unsupported` stays a turn the runtime cannot interrupt.
+  An extmsg notice to a session waiting on a pending interaction is queued too
   (`session.Manager.Send` queues behind it), never dropped. An agent
   create's message rides its first start's prompt
   (`template_overrides.initial_message`) and is no lane op.

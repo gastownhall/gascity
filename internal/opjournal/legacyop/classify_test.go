@@ -10,6 +10,7 @@ import (
 
 var (
 	errUnsupported = errors.New("unsupported")
+	errNoInput     = errors.New("no input channel")
 	errStale       = errors.New("no pending interaction")
 	errInactive    = errors.New("session inactive")
 	errNotSession  = errors.New("not a session")
@@ -23,6 +24,7 @@ var (
 
 var testSentinels = Sentinels{
 	Unsupported:         []error{errUnsupported},
+	InputUnsupported:    []error{errNoInput},
 	Stale:               []error{errStale},
 	NotNeeded:           []error{errInactive},
 	NotASession:         []error{errNotSession},
@@ -45,6 +47,7 @@ func TestMessageResult(t *testing.T) {
 		{false, nil, succeeded(ViaLegacyDelivered)},
 		{true, nil, succeeded(ViaLegacyQueued)},
 		{false, wrap(errUnsupported), failed(opjournal.ReasonUnsupported)},
+		{false, wrap(errNoInput), failed(opjournal.ReasonInputUnsupported)},
 		{false, wrap(errClosed), skipped(opjournal.ReasonConversationClosed)},
 		{false, wrap(errGone), failed(opjournal.ReasonSessionGone)},
 		{false, wrap(errUnavailable), failed(opjournal.ReasonProviderUnavailable)},
