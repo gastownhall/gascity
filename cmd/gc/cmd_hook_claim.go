@@ -1411,6 +1411,12 @@ func hookCandidateClaimable(candidate beads.Bead, routeTargets []string, now tim
 // isFutureDeferredHookCandidate's fail-open shape: an absent or malformed
 // timestamp is never treated as deferred, so a bad stamp cannot wedge a
 // candidate forever.
+//
+// It is also the demand gate and the classifier input: demandServableForTemplates
+// and demandRowDeferredAt ask this same predicate at the pass clock, so a row
+// held by a strictly-future stamp is neither fresh worker demand nor a
+// demand/claim divergence. The comparison is strict (a stamp equal to now is
+// not held) and fail-open (an unparsable stamp never removes demand).
 func hookCandidateBudgetDeferred(candidate beads.Bead, now time.Time) bool {
 	raw := strings.TrimSpace(candidate.Metadata[beadmeta.BudgetDeferredUntilMetadataKey])
 	if raw == "" {

@@ -15,6 +15,17 @@ keep already-owned workflow anchors available for continuation. Update the
 shell count and Go predicates together; otherwise an unclaimable latch can
 continually wake replacement workers.
 
+A row held by a strictly-future `gc.budget_deferred_until` stamp is likewise
+not fresh worker demand. Demand, claim and the demand classifier share one
+predicate, `hookCandidateBudgetDeferred` (`cmd/gc/cmd_hook_claim.go`); the
+assigned-work arm and the parked-seat check reach it through
+`demandRowDeferredAt`, which joins it to `beads.IsDeferred`. Expired stamps
+count as demand again (the comparison is strict and fail-open: a blank or
+malformed stamp never removes demand). The pack's presence-only drop of an
+expired stamp is a documented gap, not parity. The nil-store shell count
+carries no stamp rule: it is the one deliberate exception to "update the shell
+count and Go predicates together".
+
 ## Adding agent config fields
 
 When adding a field to `config.Agent`, also add it to `AgentPatch` and
