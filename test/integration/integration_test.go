@@ -176,15 +176,11 @@ func TestMain(m *testing.M) {
 			}
 			os.Exit(0)
 		}
-		// Pre-sweep: kill this run's root plus stale sibling orphans.
-		tmuxtest.KillAllTestSessions(&mainTB{})
 	}
-	// Best-effort pre-sweep of stale "gc supervisor run" / control-dispatcher
-	// processes left by a prior interrupted or timed-out run. This is not
-	// gated to the subprocess provider: both providers boot the same shared
-	// TestMain supervisor via gcBinary/testGCHome, and a `go test -timeout`
-	// panic bypasses per-test t.Cleanup for either one.
-	sweepSubprocessTestProcesses()
+	// Pre-sweep: kill this run's root plus stale sibling orphans.
+	runIntegrationPreSweep(subprocess,
+		func() { tmuxtest.KillAllTestSessions(&mainTB{}) },
+		sweepSubprocessTestProcesses)
 	// Reap dolt sql-server orphans left by prior crashed runs (SIGKILL /
 	// timeout bypasses in-process cleanup); scoped by owner-pid liveness so
 	// concurrent runs are spared (issue #3640).
@@ -372,6 +368,19 @@ func TestMain(m *testing.M) {
 		_ = os.RemoveAll(tmuxSocketParent)
 	}
 	os.Exit(code)
+}
+
+// runIntegrationPreSweep is TestMain's pre-sweep. killTmuxSessions runs only
+// for the tmux provider. sweepSupervisor reaps stale "gc supervisor run" /
+// control-dispatcher processes left by a prior interrupted or timed-out run;
+// it is not gated to the subprocess provider, because both providers boot the
+// same shared TestMain supervisor via gcBinary/testGCHome, and a `go test
+// -timeout` panic bypasses per-test t.Cleanup for either one.
+func runIntegrationPreSweep(subprocess bool, killTmuxSessions, sweepSupervisor func()) {
+	if !subprocess {
+		killTmuxSessions()
+	}
+	sweepSupervisor()
 }
 
 func installIntegrationSignalSweeper(subprocess bool) func() {
@@ -2904,6 +2913,35 @@ func TestSubprocessTestKillSetSparesLiveForeignIntegrationRun(t *testing.T) {
 		if got[pid] {
 			t.Fatalf("kill set included pid %d from a live concurrent run: %#v", pid, got)
 		}
+	}
+}
+
+// TestIntegrationPreSweepRunsSupervisorSweepForBothProviders pins the TestMain
+// pre-sweep decision: the stale supervisor / control-dispatcher sweep runs for
+// the default tmux provider and for GC_SESSION=subprocess alike (both boot the
+// same shared TestMain supervisor), while the tmux session kill stays
+// tmux-only. The sweeps are injected, so no real process is started or killed.
+func TestIntegrationPreSweepRunsSupervisorSweepForBothProviders(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		subprocess   bool
+		wantTmuxKill int
+	}{
+		{name: "tmux provider", subprocess: false, wantTmuxKill: 1},
+		{name: "subprocess provider", subprocess: true, wantTmuxKill: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var tmuxKills, supervisorSweeps int
+			runIntegrationPreSweep(tc.subprocess,
+				func() { tmuxKills++ },
+				func() { supervisorSweeps++ })
+			if supervisorSweeps != 1 {
+				t.Fatalf("supervisor pre-sweep ran %d times for subprocess=%v, want 1", supervisorSweeps, tc.subprocess)
+			}
+			if tmuxKills != tc.wantTmuxKill {
+				t.Fatalf("tmux session kill ran %d times for subprocess=%v, want %d", tmuxKills, tc.subprocess, tc.wantTmuxKill)
+			}
+		})
 	}
 }
 
