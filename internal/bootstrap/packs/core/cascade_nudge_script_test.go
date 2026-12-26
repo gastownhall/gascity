@@ -42,6 +42,9 @@ func countNudges(t *testing.T, logPath string) (int, string) {
 	n := 0
 	for _, line := range strings.Split(string(logged), "\n") {
 		if strings.HasPrefix(line, "gc session nudge ") {
+			if !strings.HasSuffix(line, " --delivery queue") {
+				t.Errorf("session nudge must use non-blocking queue delivery; got %q", line)
+			}
 			n++
 		}
 	}
