@@ -213,6 +213,10 @@ func runManagedDoltScopeWatchdog(args []string, stdout, stderr *os.File) int {
 	}
 	defer logFile.Close() //nolint:errcheck
 
+	if err := managedDoltBinaryFloorFn(); err != nil {
+		fmt.Fprintf(stderr, "start dolt sql-server: %v\n", err) //nolint:errcheck
+		return 1
+	}
 	cmd := exec.Command("dolt", "sql-server", "--config", configFile)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile

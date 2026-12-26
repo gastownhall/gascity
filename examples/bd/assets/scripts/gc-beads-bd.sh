@@ -2883,6 +2883,39 @@ wait_for_managed_pid_ready() {
     return 1
 }
 
+# require_managed_dolt_version_floor refuses a PATH dolt below the same 2.6.0
+# floor gc start enforces. A missing or unreadable version is left to the
+# later launch failure, matching the Go managed-start gate.
+require_managed_dolt_version_floor() {
+    local line ver core major minor patch rest
+    # Do not treat a SIGPIPE from head as a failed probe: dolt may still have
+    # printed the version line we need.
+    line=$(dolt version 2>/dev/null | head -n 1 || true)
+    [ -n "$line" ] || return 0
+    ver=${line#dolt version }
+    ver=${ver%% *}
+    ver=${ver#v}
+    core=${ver%%+*}
+    case "$core" in
+        *-*)
+            die "dolt (found v${core}, need v2.6.0+)"
+            ;;
+    esac
+    major=${core%%.*}
+    rest=${core#*.}
+    [ "$rest" != "$core" ] || return 0
+    minor=${rest%%.*}
+    patch=${rest#*.}
+    [ "$patch" != "$rest" ] || return 0
+    patch=${patch%%.*}
+    case "${major}${minor}${patch}" in
+        *[!0-9]*|"") return 0 ;;
+    esac
+    if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 6 ]; }; then
+        die "dolt (found v${major}.${minor}.${patch}, need v2.6.0+)"
+    fi
+}
+
 # launch_dolt_sql_server_detached starts dolt sql-server for the start path
 # that runs without the gc helper and prints the server PID. The server is
 # city infrastructure, not part of whatever process ran the start, so it is
@@ -2895,6 +2928,7 @@ wait_for_managed_pid_ready() {
 # startup lock fd in the child so the flock is released when this starter
 # exits.
 launch_dolt_sql_server_detached() {
+    require_managed_dolt_version_floor
     (
         for key in GC_HOOK_DEADLINE GC_SESSION_ID GC_SESSION_NAME GC_ALIAS \
             GC_AGENT GC_TEMPLATE GC_SESSION_ORIGIN GC_RUNTIME_EPOCH \
@@ -3983,6 +4017,7 @@ op_start() {
     if ! command -v dolt >/dev/null 2>&1; then
         die "dolt is required but not installed. Install: https://github.com/dolthub/dolt/releases"
     fi
+    require_managed_dolt_version_floor
 
     # Create data dir and runtime state dir if needed.
     mkdir -p "$DATA_DIR" "$(dirname "$LOCK_FILE")"

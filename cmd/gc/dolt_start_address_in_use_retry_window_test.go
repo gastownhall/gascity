@@ -437,6 +437,7 @@ func installStartManagedDoltLoopStubs(t *testing.T, stubs startManagedDoltLoopSt
 	origProbe := managedDoltPortAvailableFn
 	origRetryWindow := managedDoltStartAddressInUseRetryWindowFn
 	origIdentitySupported := managedDoltNativeIdentitySupportedFn
+	origFloor := managedDoltBinaryFloorFn
 	t.Cleanup(func() {
 		managedDoltPreflightCleanupFn = origPreflight
 		managedDoltStartSQLServerFn = origStart
@@ -445,6 +446,7 @@ func installStartManagedDoltLoopStubs(t *testing.T, stubs startManagedDoltLoopSt
 		managedDoltPortAvailableFn = origProbe
 		managedDoltStartAddressInUseRetryWindowFn = origRetryWindow
 		managedDoltNativeIdentitySupportedFn = origIdentitySupported
+		managedDoltBinaryFloorFn = origFloor
 	})
 
 	// These cases are about config rendering and the retry loop, which behave
@@ -453,6 +455,10 @@ func installStartManagedDoltLoopStubs(t *testing.T, stubs startManagedDoltLoopSt
 	// that coverage on platforms where managed Dolt itself is refused;
 	// TestStartManagedDoltProcessRefusedWithoutNativeIdentity pins the gate.
 	managedDoltNativeIdentitySupportedFn = func() error { return nil }
+	// The retry-loop cases stub the spawn, so they are not exercising the
+	// PATH version gate. Skipping it keeps them independent of whichever
+	// dolt the host happens to have first on PATH.
+	managedDoltBinaryFloorFn = func() error { return nil }
 
 	if stubs.preflightCleanup != nil {
 		managedDoltPreflightCleanupFn = stubs.preflightCleanup

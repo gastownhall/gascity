@@ -173,6 +173,13 @@ func startManagedDoltProcessWithOptions(cityPath, host, port, user, logLevel str
 	if err := managedDoltNativeIdentitySupportedFn(); err != nil {
 		return managedDoltStartReport{}, err
 	}
+	// gc start already refuses a PATH dolt below 2.6.0. The managed start
+	// that gc bd and gc dolt restart use must refuse the same binary before
+	// it launches sql-server; otherwise an older first-on-PATH dolt becomes
+	// the city's server and every later bd open fails the floor.
+	if err := managedDoltBinaryFloorFn(); err != nil {
+		return managedDoltStartReport{}, err
+	}
 	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
 	if err != nil {
 		return managedDoltStartReport{}, err
@@ -466,6 +473,9 @@ func managedDoltPortAvailableForHost(host string, port int) bool {
 }
 
 func startManagedDoltSQLServer(cityPath, configFile, logFilePath string, logFile *os.File) (managedDoltStartedProcess, error) {
+	if err := managedDoltBinaryFloorFn(); err != nil {
+		return managedDoltStartedProcess{}, err
+	}
 	if managedDoltTestWatchdogEnabled() {
 		return startManagedDoltSQLServerWithTestWatchdog(cityPath, configFile, logFilePath, logFile)
 	}
@@ -1232,6 +1242,10 @@ func runManagedDoltTestWatchdog(args []string, stdout, stderr *os.File) int {
 	}
 	defer logFile.Close() //nolint:errcheck
 
+	if err := managedDoltBinaryFloorFn(); err != nil {
+		fmt.Fprintf(stderr, "start dolt sql-server: %v\n", err) //nolint:errcheck
+		return 1
+	}
 	cmd := exec.Command("dolt", "sql-server", "--config", configFile)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
