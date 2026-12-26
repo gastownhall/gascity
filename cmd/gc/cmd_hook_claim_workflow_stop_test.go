@@ -97,7 +97,7 @@ func (f *hookWorkflowStopFixture) ops() hookClaimOps {
 			out, err := json.Marshal(rows)
 			return string(out), err
 		},
-		Claim: func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
 			f.claims = append(f.claims, id)
 			current, err := f.store.Get(id)
 			if err != nil {
@@ -115,7 +115,7 @@ func (f *hookWorkflowStopFixture) ops() hookClaimOps {
 			}
 			claimed, err := f.store.Get(id)
 			return claimed, true, err
-		},
+		}),
 		Release: func(_ context.Context, _ string, _ []string, id, assignee string) (bool, error) {
 			current, err := f.store.Get(id)
 			if err != nil || current.Status != "in_progress" || current.Assignee != assignee {
@@ -461,8 +461,8 @@ func TestHookClaimWorkflowRecheckDoesNotSpendTheLandingWindow(t *testing.T) {
 				ops.InvokedAt = invokedAt
 				ops.ClaimWindow = window
 				baseClaim := ops.Claim
-				ops.Claim = func(ctx context.Context, dir string, env []string, id, assignee string) (beads.Bead, bool, error) {
-					claimed, ok, err := baseClaim(ctx, dir, env, id, assignee)
+				ops.Claim = func(ctx context.Context, dir string, env []string, req hookClaimRequest) (beads.Bead, bool, error) {
+					claimed, ok, err := baseClaim(ctx, dir, env, req)
 					clock = invokedAt.Add(tc.landing)
 					landed = true
 					return claimed, ok, err

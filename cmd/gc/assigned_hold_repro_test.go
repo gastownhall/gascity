@@ -155,10 +155,10 @@ func assignedHoldClaim(t *testing.T, workQueryOutput string) (hookClaimJSONResul
 	var claimed []string
 	ops := hookClaimOps{
 		Runner: func(string, string) (string, error) { return workQueryOutput, nil },
-		Claim: func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
 			claimed = append(claimed, id)
 			return beads.Bead{ID: id, Status: "in_progress", Assignee: assignee, Type: "task"}, true, nil
-		},
+		}),
 	}
 	opts := hookClaimOptions{
 		Assignee:           assignedHoldSession,

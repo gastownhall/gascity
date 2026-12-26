@@ -213,10 +213,10 @@ func purgeClaimOps(t *testing.T, cityDir string, cfg *config.City, store beads.S
 	city := newHookCity(cityDir, cfg)
 	ops := hookClaimOps{
 		Runner: func(string, string) (string, error) { return string(output), nil },
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimed = append(claimed, beadID)
 			return beads.Bead{ID: beadID, Assignee: assignee, Status: "in_progress"}, true, nil
-		},
+		}),
 		InputVerdict: func(ctx context.Context, _ string, _ []string, candidate beads.Bead, ids []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
 			return workflowInputDone(ctx, beadstest.Work(store), candidate, ids, prove)
 		},

@@ -59,9 +59,9 @@ func (h *failureHookHarness) run(_, dir string, _ []string) (string, error) {
 
 func (h *failureHookHarness) ops() hookClaimOps {
 	return hookClaimOps{
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee}, true, nil
-		},
+		}),
 		DrainAck:                 func(io.Writer) error { h.drained = true; return nil },
 		ReadWorkStarted:          noStartedClaims,
 		ResolveWorkBranch:        func(hookClaimWorkTree) string { return "" },

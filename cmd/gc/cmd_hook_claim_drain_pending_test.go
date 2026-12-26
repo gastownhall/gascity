@@ -56,10 +56,10 @@ func (e *drainPendingClaimEnv) ops() hookClaimOps {
 		},
 		DrainPending:    e.probe.probe,
 		ReadWorkStarted: noStartedClaims,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			e.claimed = append(e.claimed, beadID)
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee}, true, nil
-		},
+		}),
 		DrainAck: func(io.Writer) error {
 			e.drainAcked = true
 			return nil

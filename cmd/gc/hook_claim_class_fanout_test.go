@@ -101,13 +101,13 @@ func TestClassEscalationWaitsForEveryWorkLeg(t *testing.T) {
 	run := func(_, _ string, _ []string) (string, error) { return row, nil }
 
 	var claimDirs []string
-	base := hookFanoutBaseOps(func(_ context.Context, dir string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+	base := hookFanoutBaseOps(hookClaimByID(func(_ context.Context, dir string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 		claimDirs = append(claimDirs, dir)
 		if dir != "city" {
 			return beads.Bead{}, false, fmt.Errorf("claiming bead %q: %w", beadID, beads.ErrNotFound)
 		}
 		return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee}, true, nil
-	})
+	}))
 	// Residence, read through each leg's own bd context: the CITY work store
 	// holds the migration copy and the rig store does not.
 	base.ReadWorkMeta = func(_ context.Context, dir string, _ []string, beadID, assignee string) (beads.Bead, error) {
@@ -137,16 +137,16 @@ func TestClassEscalationWaitsForEveryWorkLeg(t *testing.T) {
 // not-found, no work store holds the bead, and the binding is where it lives.
 func TestClassEscalationStillReachesABindingOnlyBead(t *testing.T) {
 	class := newClaimRouteClassStore(t)
-	mintClaimRouteBead(t, class, "gcg-88", nil)
+	mintReadyWispStep(t, class, "gcg-88")
 	route := newFanoutClassRoute(t, class)
 
 	row := `[{"id":"gcg-88","status":"open","assignee":"worker-1","metadata":{"gc.kind":"wisp"}}]`
 	run := func(_, _ string, _ []string) (string, error) { return row, nil }
 	var claimDirs []string
-	base := hookFanoutBaseOps(func(_ context.Context, dir string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
+	base := hookFanoutBaseOps(hookClaimByID(func(_ context.Context, dir string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
 		claimDirs = append(claimDirs, dir)
 		return beads.Bead{}, false, fmt.Errorf("claiming bead %q: %w", beadID, beads.ErrNotFound)
-	})
+	}))
 	base.ReadWorkMeta = func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
 		return beads.Bead{}, fmt.Errorf("getting bead %q: %w", beadID, beads.ErrNotFound)
 	}
@@ -178,6 +178,17 @@ func TestClassEscalationStillReachesABindingOnlyBead(t *testing.T) {
 	}
 }
 
+// mintReadyWispStep mints id in a class binding exactly as these rows list it:
+// an open wisp step already assigned to worker-1. The claim is fenced to the
+// listed row, so the binding must hold what the reader served for the claim to
+// reach the write at all.
+func mintReadyWispStep(t *testing.T, store beads.Store, id string) {
+	t.Helper()
+	if _, err := store.Create(beads.Bead{ID: id, Title: "graph step " + id, Type: "task", Assignee: "worker-1", Metadata: map[string]string{"gc.kind": "wisp"}}); err != nil {
+		t.Fatalf("minting %s in the class binding: %v", id, err)
+	}
+}
+
 // noCASBindingLeaf is a binding leaf that cannot CAS-claim. The
 // beads.SQLiteStore it wraps HAS the capability, so it is hidden behind an
 // embedding that does not re-export it.
@@ -190,7 +201,7 @@ func newCapabilityRefusingRoute(t *testing.T, ids ...string) *hookClaimClassRout
 	t.Helper()
 	leaf := newClaimRouteClassStore(t)
 	for _, id := range ids {
-		mintClaimRouteBead(t, leaf, id, nil)
+		mintReadyWispStep(t, leaf, id)
 	}
 	hidden := noCASBindingLeaf{Store: leaf}
 	graph, err := storebinding.NewBeadsGraphStore(hidden)
@@ -200,18 +211,25 @@ func newCapabilityRefusingRoute(t *testing.T, ids ...string) *hookClaimClassRout
 	return newClaimClassRouteOver(hidden, graph)
 }
 
-// newWrapperRefusingRoute builds a route through the real constructor over a
-// forwarding wrapper (the bead-policy layer) whose leaf cannot CAS-claim. The
-// wrapper's own two-argument Claim passes newHookClaimClassRoute's door check,
-// so the leaf's missing capability surfaces only per bead, as the wrapper's
-// beads.ErrClaimUnsupported.
+// newWrapperRefusingRoute builds a route over a forwarding wrapper (the
+// class-store emitter every relocated binding is opened behind) whose leaf has
+// no revision-fenced write, so the leaf's missing capability surfaces per bead
+// as the wrapper's beads.ErrConditionalWriteUnsupported. newHookClaimClassRoute
+// refuses that wrapper at the door (TestHookClaimClassRouteRefusesABindingThatCannotFence),
+// so the route is built past it, as newCapabilityRefusingRoute's is: the row
+// states what happens if such a refusal reaches a claim anyway.
 func newWrapperRefusingRoute(t *testing.T, ids ...string) *hookClaimClassRoute {
 	t.Helper()
 	leaf := newClaimRouteClassStore(t)
 	for _, id := range ids {
-		mintClaimRouteBead(t, leaf, id, nil)
+		mintReadyWispStep(t, leaf, id)
 	}
-	return newClaimRouteFor(t, wrapStoreWithBeadPolicies(noCASBindingLeaf{Store: leaf}, nil))
+	wrapper := &emittingClassStore{Store: noCASBindingLeaf{Store: leaf}, cityPath: t.TempDir()}
+	graph, err := storebinding.NewBeadsGraphStore(wrapper)
+	if err != nil {
+		t.Fatalf("projecting the graph front door over the wrapper: %v", err)
+	}
+	return newClaimClassRouteOver(wrapper, graph)
 }
 
 // TestBindingClaimRefusalIsPerBeadNotPerTick is the control-vs-refusal pair.
@@ -229,12 +247,12 @@ func TestBindingClaimRefusalIsPerBeadNotPerTick(t *testing.T) {
 		`{"id":"gc-77","status":"open","metadata":{"gc.routed_to":"worker"}}]`
 	run := func(_, _ string, _ []string) (string, error) { return row, nil } //nolint:unparam // the runner seam returns an error the healthy rows never produce
 	newBase := func() hookClaimOps {
-		return hookFanoutBaseOps(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		return hookFanoutBaseOps(hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			if strings.HasPrefix(beadID, "gcg-") {
 				return beads.Bead{}, false, fmt.Errorf("claiming bead %q: %w", beadID, beads.ErrNotFound)
 			}
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		})
+		}))
 	}
 
 	for _, tt := range []struct {
@@ -284,9 +302,9 @@ func TestBindingClaimRefusalIsPerBeadNotPerTick(t *testing.T) {
 func TestBindingClaimRefusalAloneStillDrains(t *testing.T) {
 	row := `[{"id":"gcg-6","status":"open","assignee":"worker-1","metadata":{"gc.kind":"wisp"}}]`
 	run := func(_, _ string, _ []string) (string, error) { return row, nil }
-	base := hookFanoutBaseOps(func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
+	base := hookFanoutBaseOps(hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
 		return beads.Bead{}, false, fmt.Errorf("claiming bead %q: %w", beadID, beads.ErrNotFound)
-	})
+	}))
 	drained := false
 	base.DrainAck = func(io.Writer) error {
 		drained = true
