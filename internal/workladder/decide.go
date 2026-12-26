@@ -25,7 +25,9 @@ import (
 // (dueOn). Its pending release is dropped, and the wait's start and its end
 // each begin a new episode. A trigger still unclaimed when it is due after
 // TriggerAlert counted nudges raises AlertTriggerUnanswered, once per entry,
-// ahead of its recycle.
+// ahead of its recycle. A continuation or routed work past its threshold
+// raises its unanswered alert once and keeps being nudged at Cap: neither is
+// ever released or recycled.
 //
 // Before acting, on a pass that may act on the seat, the seat's rate-limit
 // episode takes its step (rateLimit): it opens on an answered refusal, paces
@@ -173,13 +175,13 @@ func Decide(prev Record, obs Observation, p Policy) Decision {
 				d.Actions = append(d.Actions, Recycle{Key: e.Key})
 			}
 			nudge(false)
-		case e.Kind == KindContinuation:
+		case e.Kind == KindContinuation || e.Kind == KindRouted: // only ever nudged: nothing to release or recycle
 			if nudged {
 				continue
 			}
 			if !e.Escalated {
 				e.Escalated = true
-				d.Actions = append(d.Actions, Alert{Key: e.Key, Reason: AlertContinuationUnanswered})
+				d.Actions = append(d.Actions, Alert{Key: e.Key, Reason: unansweredAlert(e.Kind)})
 			}
 			nudge(false)
 		case e.Rung == RungClaimed:
@@ -226,6 +228,15 @@ func Decide(prev Record, obs Observation, p Policy) Decision {
 		}
 	}
 	return p.settle(d, prev)
+}
+
+// unansweredAlert is the alert a continuation or routed work raises, once,
+// when it is due past its threshold unanswered.
+func unansweredAlert(k Kind) string {
+	if k == KindRouted {
+		return AlertRoutedUnanswered
+	}
+	return AlertContinuationUnanswered
 }
 
 // progressReset restarts e's count when the seat made progress at least

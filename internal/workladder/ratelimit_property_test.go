@@ -279,7 +279,7 @@ func (w *rlWorld) step() {
 			s.conv++
 		}
 		if w.chance(5) {
-			s.hold = RestartHold(w.rng.IntN(3))
+			s.hold = RestartHold(w.rng.IntN(4))
 		}
 		if i := w.rng.IntN(len(s.work) + 1); i < len(s.work) && s.work[i].Kind == KindClaim {
 			if s.work[i].AwaitsHuman {
@@ -414,7 +414,7 @@ var alertMove = map[string][]RateLimitMove{
 	AlertRateLimitedAgain:        {{RateLimitTransitionExhausted, RateLimitCauseAgain}},
 	AlertRateLimitedQuota:        {{RateLimitTransitionExhausted, RateLimitCauseQuota}},
 	AlertRateLimitedFreshRefused: {{RateLimitTransitionExhausted, RateLimitCauseFreshRefused}, {RateLimitTransitionExhausted, RateLimitCauseRestartLost}},
-	AlertRateLimitedHeld:         {{RateLimitTransitionHeld, RateLimitCauseAttached}, {RateLimitTransitionHeld, RateLimitCauseAwaitingHuman}, {RateLimitTransitionHeld, RateLimitCauseBlocked}},
+	AlertRateLimitedHeld:         {{RateLimitTransitionHeld, RateLimitCauseAttached}, {RateLimitTransitionHeld, RateLimitCauseAwaitingHuman}, {RateLimitTransitionHeld, RateLimitCauseNamedSession}, {RateLimitTransitionHeld, RateLimitCauseBlocked}},
 }
 
 // pass runs one ladder pass over seat i and checks RL1-RL9 on it.

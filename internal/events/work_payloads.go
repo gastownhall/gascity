@@ -49,6 +49,10 @@ const (
 	WorkRateLimitedCauseServed              = "served"               // closed: the provider served the seat
 	WorkRateLimitedCauseStale               = "stale"                // closed: no answered refusal for an hour
 	WorkRateLimitedCauseConversationChanged = "conversation_changed" // closed: someone else changed the seat's conversation
+
+	// WorkRateLimitedCauseNamedSession: held, the seat is a configured named
+	// session's, which the work ladder never restarts fresh.
+	WorkRateLimitedCauseNamedSession = "named_session"
 )
 
 // WorkRateLimitedPayload is the typed payload of work.rate_limited: one move

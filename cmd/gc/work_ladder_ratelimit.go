@@ -125,12 +125,15 @@ func (p *ladderPass) probeAttached(row beads.Bead) bool {
 }
 
 // restartHold is what holds seat id's fresh restart now, when the pass read
-// one is due (rt.restartDue): its work awaiting a person (seatAwaitsHuman),
-// else a person attached.
+// one is due (rt.restartDue): the seat being a configured named session's
+// (rt.named), whose conversation the ladder never replaces, else its work
+// awaiting a person (seatAwaitsHuman), else a person attached.
 func (p *ladderPass) restartHold(id string, targets []ladderTarget, rt ladderRuntime) workladder.RestartHold {
 	switch {
 	case !rt.restartDue:
 		return workladder.RestartHoldNone
+	case rt.named:
+		return workladder.RestartHoldNamedSession
 	case p.seatAwaitsHuman(id, targets):
 		return workladder.RestartHoldAwaitingHuman
 	case rt.attached:
@@ -263,6 +266,8 @@ func rateLimitAlertMessage(row beads.Bead, reason string, cause workladder.RateL
 			why = "a person attached to it"
 		case workladder.RateLimitCauseAwaitingHuman:
 			why = "its work awaiting a person"
+		case workladder.RateLimitCauseNamedSession:
+			why = "the seat being a configured named session"
 		case workladder.RateLimitCauseBlocked:
 			why = "another seat's fresh restart on the provider, a pending nudge or release, or work the ladder could not read or list"
 		}
