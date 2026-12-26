@@ -1555,6 +1555,8 @@ type Config struct {
 
 	// Nudge is text typed into the session after the agent is ready.
 	// Used for CLI agents that don't accept command-line prompts.
+	// The tmux provider appends it to a Codex session's PromptSuffix instead:
+	// keys typed into the turn that prompt starts would interrupt it.
 	Nudge string
 
 	// PreStart is a list of shell commands run before session creation,

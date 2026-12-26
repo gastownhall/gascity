@@ -16,6 +16,40 @@ import (
 // noSleep is a sleep stub so the confirm loop runs instantly under test.
 func noSleep(time.Duration) {}
 
+func TestInterruptingSubmitHoldsOnFailedBaseline(t *testing.T) {
+	calls, sends := 0, 0
+	busy := func() (bool, error) {
+		calls++
+		if calls == 1 {
+			return false, errors.New("pane unreadable")
+		}
+		return true, nil
+	}
+	_, _, sent, _ := submitAndConfirm(func(int) error { sends++; return nil }, func() {}, busy, func() (bool, error) { return true, nil }, noSleep)
+	if sends != 0 || sent != 0 {
+		t.Fatalf("sent %d Escape-led submits after unreadable baseline; reported %d", sends, sent)
+	}
+
+	calls, sends = 0, 0
+	busy = func() (bool, error) {
+		calls++
+		if calls == 1 {
+			return false, errors.New("pane unreadable")
+		}
+		return sends > 0, nil
+	}
+	confirmed, _, sent, err := submitAndConfirm(func(attempt int) error {
+		if attempt != 0 {
+			t.Fatalf("first actual submit has attempt %d", attempt)
+		}
+		sends++
+		return nil
+	}, func() {}, busy, func() (bool, error) { return true, nil }, noSleep)
+	if err != nil || !confirmed || sent != 1 {
+		t.Fatalf("after idle recovery: confirmed=%v sent=%d err=%v", confirmed, sent, err)
+	}
+}
+
 // TestSubmitEnterAndConfirmReEntersWhileIdle proves the ga-bwm fix: when the
 // first Enter is lost (the pane stays idle with the message still drafted), the
 // loop re-sends Enter, and the send that lands drives the agent busy.
