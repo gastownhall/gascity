@@ -863,7 +863,7 @@ func TestAgentSessionsCheck_AllRunning(t *testing.T) {
 	cfg := &config.City{
 		Agents: []config.Agent{{Name: "mayor"}},
 	}
-	c := NewAgentSessionsCheck(cfg, "test", "", sp, nil)
+	c := NewAgentSessionsCheck(cfg, "test", "", sp, emptySessionRegistry())
 	r := c.Run(&CheckContext{})
 	if r.Status != StatusOK {
 		t.Errorf("status = %d, want OK; msg = %s", r.Status, r.Message)
@@ -877,7 +877,7 @@ func TestAgentSessionsCheck_Missing(t *testing.T) {
 	cfg := &config.City{
 		Agents: []config.Agent{{Name: "mayor"}},
 	}
-	c := NewAgentSessionsCheck(cfg, "test", "", sp, nil)
+	c := NewAgentSessionsCheck(cfg, "test", "", sp, emptySessionRegistry())
 	r := c.Run(&CheckContext{})
 	if r.Status != StatusWarning {
 		t.Errorf("status = %d, want Warning; msg = %s", r.Status, r.Message)
@@ -891,7 +891,7 @@ func TestAgentSessionsCheck_SkipsSuspended(t *testing.T) {
 	cfg := &config.City{
 		Agents: []config.Agent{{Name: "worker", Suspended: true}},
 	}
-	c := NewAgentSessionsCheck(cfg, "test", "", sp, nil)
+	c := NewAgentSessionsCheck(cfg, "test", "", sp, emptySessionRegistry())
 	r := c.Run(&CheckContext{})
 	if r.Status != StatusOK {
 		t.Errorf("status = %d, want OK (suspended skipped); msg = %s", r.Status, r.Message)
@@ -921,14 +921,15 @@ func TestAgentSessionsCheck_RegisteredSessionCounts(t *testing.T) {
 }
 
 // A registry that cannot be read leaves the check unable to tell which agents
-// have sessions; it says so instead of naming every pool agent sessionless.
-func TestAgentSessionsCheck_UnreadableRegistryWarns(t *testing.T) {
+// have sessions; it reports the registry failure instead of naming every pool
+// agent sessionless.
+func TestAgentSessionsCheck_UnreadableRegistryIsAnError(t *testing.T) {
 	sp := runtime.NewFake()
 	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
 	registry := func() (map[string]string, error) { return nil, errors.New("session store unavailable") }
 	r := NewAgentSessionsCheck(cfg, "test", "", sp, registry).Run(&CheckContext{})
-	if r.Status != StatusWarning {
-		t.Fatalf("status = %d, want Warning; msg = %s", r.Status, r.Message)
+	if r.Status != StatusError {
+		t.Fatalf("status = %d, want Error; msg = %s", r.Status, r.Message)
 	}
 	if !strings.Contains(r.Message, "session registry") {
 		t.Fatalf("message = %q, want it to name the session registry", r.Message)
@@ -1236,7 +1237,7 @@ func TestOrphanSessionsCheck_NoOrphans(t *testing.T) {
 	cfg := &config.City{
 		Agents: []config.Agent{{Name: "mayor"}},
 	}
-	c := NewOrphanSessionsCheck(cfg, "test", "", sp, nil)
+	c := NewOrphanSessionsCheck(cfg, "test", "", sp, emptySessionRegistry())
 	r := c.Run(&CheckContext{})
 	if r.Status != StatusOK {
 		t.Errorf("status = %d, want OK; msg = %s", r.Status, r.Message)
@@ -1255,7 +1256,7 @@ func TestOrphanSessionsCheck_Found(t *testing.T) {
 	cfg := &config.City{
 		Agents: []config.Agent{{Name: "mayor"}},
 	}
-	c := NewOrphanSessionsCheck(cfg, "test", "", sp, nil)
+	c := NewOrphanSessionsCheck(cfg, "test", "", sp, emptySessionRegistry())
 	r := c.Run(&CheckContext{})
 	if r.Status != StatusWarning {
 		t.Errorf("status = %d, want Warning; msg = %s", r.Status, r.Message)
@@ -1274,7 +1275,7 @@ func TestOrphanSessionsCheck_Fix(t *testing.T) {
 	cfg := &config.City{
 		Agents: []config.Agent{{Name: "mayor"}},
 	}
-	c := NewOrphanSessionsCheck(cfg, "test", "", sp, nil)
+	c := NewOrphanSessionsCheck(cfg, "test", "", sp, emptySessionRegistry())
 	if err := c.Fix(&CheckContext{}); err != nil {
 		t.Fatalf("Fix() error: %v", err)
 	}
@@ -1308,7 +1309,7 @@ func TestOrphanSessionsCheck_FixTreatsDownedServerAsFixedButReportsStopFailures(
 			sp.StopErrors["stale-worker"] = tc.stopErr
 
 			cfg := &config.City{Agents: []config.Agent{{Name: "mayor"}}}
-			err := NewOrphanSessionsCheck(cfg, "test", "", sp, nil).Fix(&CheckContext{CityPath: t.TempDir()})
+			err := NewOrphanSessionsCheck(cfg, "test", "", sp, emptySessionRegistry()).Fix(&CheckContext{CityPath: t.TempDir()})
 			if tc.wantErr == nil {
 				if err != nil {
 					t.Fatalf("Fix() error = %v, want nil for an orphan already gone with its server", err)
@@ -1344,7 +1345,7 @@ func TestOrphanSessionsCheck_FixSkipsWhenControllerRunning(t *testing.T) {
 	cfg := &config.City{
 		Agents: []config.Agent{{Name: "mayor"}},
 	}
-	c := NewOrphanSessionsCheck(cfg, "test", "", sp, nil)
+	c := NewOrphanSessionsCheck(cfg, "test", "", sp, emptySessionRegistry())
 	err := c.Fix(&CheckContext{CityPath: cityDir})
 	if err == nil {
 		t.Fatal("Fix() error = nil, want refusal while controller is running")
@@ -1370,7 +1371,7 @@ func TestOrphanSessionsCheck_PartialListWarns(t *testing.T) {
 	}
 
 	cfg := &config.City{}
-	c := NewOrphanSessionsCheck(cfg, "test", "", sp, nil)
+	c := NewOrphanSessionsCheck(cfg, "test", "", sp, emptySessionRegistry())
 	r := c.Run(&CheckContext{})
 	if r.Status != StatusWarning {
 		t.Fatalf("status = %d, want Warning; msg = %s", r.Status, r.Message)
@@ -1390,7 +1391,7 @@ func TestOrphanSessionsCheck_FixFailsOnPartialList(t *testing.T) {
 	}
 
 	cfg := &config.City{}
-	c := NewOrphanSessionsCheck(cfg, "test", "", sp, nil)
+	c := NewOrphanSessionsCheck(cfg, "test", "", sp, emptySessionRegistry())
 	if err := c.Fix(&CheckContext{}); err == nil {
 		t.Fatal("Fix() error = nil, want partial list failure")
 	}
@@ -1432,7 +1433,7 @@ func TestOrphanSessionsCheck_RegisteredSessionsAreNotOrphans(t *testing.T) {
 }
 
 // A registry that cannot be read makes every bead-named session look orphaned;
-// Run warns without naming any, and Fix stops nothing.
+// Run errors without naming any, and Fix stops nothing.
 func TestOrphanSessionsCheck_UnreadableRegistryStopsNothing(t *testing.T) {
 	sp := runtime.NewFake()
 	if err := sp.Start(context.Background(), "worker-gcg-7", runtime.Config{}); err != nil {
@@ -1443,8 +1444,8 @@ func TestOrphanSessionsCheck_UnreadableRegistryStopsNothing(t *testing.T) {
 	registry := func() (map[string]string, error) { return nil, registryErr }
 	c := NewOrphanSessionsCheck(cfg, "test", "", sp, registry)
 	r := c.Run(&CheckContext{})
-	if r.Status != StatusWarning {
-		t.Fatalf("status = %d, want Warning; msg = %s", r.Status, r.Message)
+	if r.Status != StatusError {
+		t.Fatalf("status = %d, want Error; msg = %s", r.Status, r.Message)
 	}
 	if len(r.Details) != 0 {
 		t.Fatalf("details = %v, want none", r.Details)
