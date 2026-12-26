@@ -2622,6 +2622,57 @@ func TestWalkedTopsCoverEveryTestRoot(t *testing.T) {
 	}
 }
 
+// TestTrackedListingsWalkRootInsideAnotherRepository: a Bazel test action that
+// runs on the build host gets a runfiles tree under an execroot whose .git
+// links to the worktree. From that untracked directory git ls-files exits 0 and
+// prints nothing, and a listing that takes this for an answer hands every
+// source census an empty tree: a scan that wants a finding fails, and one that
+// only looks for violations passes without reading a file (ga-40bngr45).
+func TestTrackedListingsWalkRootInsideAnotherRepository(t *testing.T) {
+	t.Parallel()
+
+	outer := t.TempDir()
+	root := filepath.Join(outer, "bazel-out", "gc_test.runfiles", "_main")
+	for _, dir := range []string{
+		filepath.Join(outer, ".git", "objects"),
+		filepath.Join(outer, ".git", "refs"),
+		filepath.Join(root, "cmd", "gc"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, body := range map[string]string{
+		filepath.Join(outer, ".git", "HEAD"):        "ref: refs/heads/main\n",
+		filepath.Join(root, "cmd", "gc", "main.go"): "package main\n",
+		filepath.Join(root, "Makefile"):             "test:\n",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// With no repository above root, git fails and both listings walk anyway:
+	// the fixture proves nothing unless git accepts outer as a repository.
+	if _, err := gitLsFiles(outer); err != nil {
+		t.Fatalf("git does not accept the fixture's outer repository: %v", err)
+	}
+
+	goFiles, err := TrackedGoFiles(root)
+	if err != nil {
+		t.Fatalf("TrackedGoFiles: %v", err)
+	}
+	if want := []string{"cmd/gc/main.go"}; !slices.Equal(goFiles, want) {
+		t.Errorf("TrackedGoFiles(untracked root inside a repository) = %v, want %v", goFiles, want)
+	}
+	buildFiles, err := trackedBuildTargetFiles(root)
+	if err != nil {
+		t.Fatalf("trackedBuildTargetFiles: %v", err)
+	}
+	if want := []string{"Makefile"}; !slices.Equal(buildFiles, want) {
+		t.Errorf("trackedBuildTargetFiles(untracked root inside a repository) = %v, want %v", buildFiles, want)
+	}
+}
+
 func repositoryRoot(t *testing.T) string {
 	t.Helper()
 	_, file, _, ok := runtime.Caller(0)

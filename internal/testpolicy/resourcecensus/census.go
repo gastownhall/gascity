@@ -27,6 +27,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"gopkg.in/yaml.v3"
 
+	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/testpolicy/waiverclock"
 )
 
@@ -186,9 +187,22 @@ func scopeContains(scope Scope, occurrence Occurrence) bool {
 // under root — the common gitignored worktrees/<bead> pool-slot pattern —
 // contributes nothing: its files live in that worktree's own index, never
 // this one's.
+//
+// root must be the top level of its repository; any other root is an error.
+// From an untracked directory inside a repository git ls-files exits 0 and
+// prints nothing, which says that the wrong repository answered, not that root
+// holds no files. A Bazel test action that runs on the build host has such a
+// root: its runfiles tree is under an execroot whose .git links to the
+// worktree.
 func gitLsFiles(root string, pathspecs ...string) ([]string, error) {
-	args := append([]string{"-C", root, "ls-files", "-z", "--"}, pathspecs...)
-	out, err := exec.Command("git", args...).Output()
+	prefix, err := gitOutput(root, "rev-parse", "--show-prefix")
+	if err != nil {
+		return nil, fmt.Errorf("listing tracked files: %w", err)
+	}
+	if below := strings.TrimSpace(string(prefix)); below != "" {
+		return nil, fmt.Errorf("listing tracked files: %s is not a repository top level: git places it at %s", root, below)
+	}
+	out, err := gitOutput(root, append([]string{"ls-files", "-z", "--"}, pathspecs...)...)
 	if err != nil {
 		return nil, fmt.Errorf("listing tracked files: %w", err)
 	}
@@ -202,13 +216,23 @@ func gitLsFiles(root string, pathspecs ...string) ([]string, error) {
 	return files, nil
 }
 
+// gitOutput runs git in root and returns its standard output. The sanitized
+// environment makes the repository around root answer, not one that a calling
+// hook exported through GIT_DIR.
+func gitOutput(root string, args ...string) ([]byte, error) {
+	cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+	cmd.Env = git.SanitizedEnv()
+	return cmd.Output()
+}
+
 // TrackedGoFiles lists every git-tracked *.go file under root, repository-
 // relative with forward slashes.
 func TrackedGoFiles(root string) ([]string, error) {
 	files, err := gitLsFiles(root, "*.go")
 	if err != nil {
-		// Bazel runfiles trees carry no .git; walk the declared source tree
-		// so census consumers stay effective under `bazel test`.
+		// A Bazel runfiles tree is no repository's top level; walk the
+		// declared source tree so census consumers stay effective under
+		// `bazel test`.
 		return walkedTrackedGoFiles(root), nil
 	}
 	return files, nil
@@ -219,8 +243,9 @@ func TrackedGoFiles(root string) ([]string, error) {
 func trackedBuildTargetFiles(root string) ([]string, error) {
 	files, err := gitLsFiles(root, "Makefile", ".github/workflows/*.yml", ".github/workflows/*.yaml")
 	if err != nil {
-		// Bazel runfiles trees carry no .git; read the declared files directly
-		// so the build-target dimension stays effective under `bazel test`.
+		// A Bazel runfiles tree is no repository's top level; read the
+		// declared files directly so the build-target dimension stays
+		// effective under `bazel test`.
 		return walkedBuildTargetFiles(root)
 	}
 	return files, nil
