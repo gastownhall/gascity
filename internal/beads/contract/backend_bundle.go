@@ -46,11 +46,22 @@ import (
 // the whole projected namespace for it and never learns the name. The same
 // holds for a backend the linked library registered as an extension (see
 // IsLibraryExtensionBackend): it is recognized, never listed.
+//
+// HTTPBackend ("http", written by `bd connect`) is the one exception. gc serves
+// it through the external bd CLI, as the 1.5.3 hotfix line does, so gc
+// implements exactly three things for it: it routes every store open to the bd
+// subprocess store, projects no Dolt endpoint (bd reads its own
+// .beads/http_target.json), and manages no runtime (there is no local server).
+// OSS gc does not register the linked library's http client, so that lane is
+// the default. A distribution that registers it with the library
+// (IsLibraryExtensionBackend) moves http scopes onto the in-process open
+// instead.
 func compiledBackendNames() []BackendName {
 	return []BackendName{
 		UnsetBackend,
 		"dolt",
 		"doltlite",
+		HTTPBackend,
 	}
 }
 
@@ -116,7 +127,7 @@ func RecognizeBackend(backend string) error {
 // extension workspace as opaque: the library opens it, bd reads its own
 // metadata and credentials, and gc projects no backend environment and manages
 // no runtime for it. A name in the compiled bundle is never an extension, even
-// if a library also registers it.
+// if a library also registers it, except HTTPBackend (see compiledBackendNames).
 func IsLibraryExtensionBackend(backend string) bool {
 	if backend == "" {
 		return false
@@ -129,10 +140,16 @@ func IsLibraryExtensionBackend(backend string) bool {
 		// the same registry, reports the error on the scope's next read.
 		return false
 	}
-	if registry.Lookup(BackendName(backend)) == nil {
+	if !slices.Contains(selfSufficientLibraryBackends(), BackendName(backend)) {
 		return false
 	}
-	return slices.Contains(selfSufficientLibraryBackends(), BackendName(backend)) && beadsbackend.Registered(backend)
+	// A compiled name is never an extension, except http: gc serves it through
+	// the bd CLI unless the library registered its client, and then the
+	// library's in-process open wins.
+	if registry.Lookup(BackendName(backend)) == nil && !IsHTTPBackend(backend) {
+		return false
+	}
+	return beadsbackend.Registered(backend)
 }
 
 // RegisteredBackends returns the operator-selectable backend names this build
