@@ -2,6 +2,7 @@ package beads
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -10,8 +11,30 @@ import (
 
 // GraphApplyStore is an optional store capability for atomically creating a
 // precomputed graph of beads, dependency edges, and post-create assignments.
+//
+// A store can implement the interface and still have a backend that refuses
+// the operation: a bd CLI store over a `bd connect` (http) workspace whose
+// server does not advertise issues.batchApply, as a Beads Cloud cell does not.
+// Such a refusal wraps ErrGraphApplyUnsupported.
 type GraphApplyStore interface {
 	ApplyGraphPlan(ctx context.Context, plan *GraphApplyPlan) (*GraphApplyResult, error)
+}
+
+// ErrGraphApplyUnsupported marks a graph apply that the store's backend
+// refused because it does not serve the atomic multi-record write a graph
+// apply needs. The refusal comes before anything is written, so the caller
+// can create the same beads one at a time instead.
+var ErrGraphApplyUnsupported = errors.New("graph apply is not supported by this store's backend")
+
+// IsGraphApplyUnsupported reports whether err is a graph apply refused as
+// ErrGraphApplyUnsupported describes. Past the sentinel it also recognizes
+// bd's refusal text itself, so a wrapper that renders the store's error with
+// %v, dropping the sentinel, still classifies it.
+func IsGraphApplyUnsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrGraphApplyUnsupported) || isBdBatchApplyCapabilityRefusal(err.Error())
 }
 
 // GraphApplyHandleProvider exposes a graph-apply handle for stores whose
