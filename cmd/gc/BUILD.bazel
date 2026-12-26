@@ -1480,6 +1480,7 @@ go_test(
         "cmd_dolt_config_test.go",
         "cmd_dolt_state_fsync_probe_test.go",
         "cmd_dolt_state_test.go",
+        "cmd_dolt_sync_help_test.go",
         "cmd_event_emit_test.go",
         "cmd_events_bounded_test.go",
         "cmd_events_reemit_execution_test.go",
