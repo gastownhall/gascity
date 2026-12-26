@@ -3435,8 +3435,9 @@ func beadFromNativeIssue(issue *beadslib.Issue) (Bead, error) {
 		Type:                 string(issue.IssueType),
 		Priority:             nativePriorityFromIssue(issue),
 		CreatedAt:            issue.CreatedAt,
+		UpdatedAt:            issue.UpdatedAt.Truncate(time.Second),
 		Assignee:             issue.Assignee,
-		From:                 issue.Sender,
+		From:                 nativeSenderFromIssue(issue, metadata),
 		Description:          issue.Description,
 		Labels:               append([]string(nil), issue.Labels...),
 		Metadata:             metadata,
@@ -3478,6 +3479,15 @@ func nativePriorityFromIssue(issue *beadslib.Issue) *int {
 	}
 	priority := issue.Priority
 	return &priority
+}
+
+// nativeSenderFromIssue returns the issue's sender, falling back to the "from"
+// metadata key, as bdIssue.toBead does for the subprocess path.
+func nativeSenderFromIssue(issue *beadslib.Issue, metadata map[string]string) string {
+	if issue.Sender != "" {
+		return issue.Sender
+	}
+	return metadata["from"]
 }
 
 // nativeCreatedLimitPushdown reports the row limit to forward to the backing
