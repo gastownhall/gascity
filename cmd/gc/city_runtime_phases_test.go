@@ -410,6 +410,7 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"desired_state.build refresh_desired_state.after_sync",
 				"config.reload apply_soft_reload_acceptance",
 				"session_snapshot.load load_session_snapshot.after_soft_reload",
+				"controller.tick.phase bead_reconcile.emit_due_compute_facts",
 				"controller.tick.phase bead_reconcile.release_orphaned_pool_assignments",
 				"controller.tick.phase bead_reconcile.sweep_detached_handoff_orphans",
 				"controller.tick.phase bead_reconcile.sweep_undesired_pool_sessions",
@@ -505,6 +506,7 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"controller.tick.phase reap_stale_extmsg_bindings",
 				"controller.tick.phase reap_stale_extmsg_participants",
 				"desired_state.build refresh_desired_state.after_sync",
+				"controller.tick.phase bead_reconcile.emit_due_compute_facts",
 				"controller.tick.phase bead_reconcile.release_orphaned_pool_assignments",
 				"controller.tick.phase bead_reconcile.sweep_detached_handoff_orphans",
 				"controller.tick.phase bead_reconcile.sweep_undesired_pool_sessions",
@@ -644,6 +646,7 @@ func TestCityRuntimeStartupLegacyPhaseSequenceUnchanged(t *testing.T) {
 	assertLinesEqual(t, "startup operation records", operationRecords(records), []string{
 		"controller.tick.phase cleanup_dead_runtime_session_corpses",
 		"controller.tick.phase reap_runtimes_bound_to_closed_beads",
+		"controller.tick.phase bead_reconcile.emit_due_compute_facts",
 		"controller.tick.phase bead_reconcile.release_orphaned_pool_assignments",
 		"controller.tick.phase bead_reconcile.sweep_detached_handoff_orphans",
 		"pool_desired.compute bead_reconcile.compute_pool_desired",
@@ -845,6 +848,7 @@ func TestCityRuntimeTickV2RunsMaintenancePhasesOnly(t *testing.T) {
 		"controller.tick.phase sweep_process_table_orphans",
 		"controller.tick.phase reap_stale_extmsg_bindings",
 		"controller.tick.phase reap_stale_extmsg_participants",
+		"controller.tick.phase bead_reconcile.emit_due_compute_facts",
 		"controller.tick.phase bead_reconcile.sweep_detached_handoff_orphans",
 		"controller.tick.phase bead_reconcile.nudge_dispatch_tick",
 		"controller.tick.phase reconcile_execution_completions",
@@ -892,6 +896,7 @@ func TestCityRuntimeStartupV2RunsMaintenancePhasesOnly(t *testing.T) {
 	p.trace.end(TraceCompletionCompleted, traceRecordPayload{"phase": "startup"})
 	assertLinesEqual(t, "v2 startup operation records", tickOperationRecords(t, cr), []string{
 		"controller.tick.phase reap_runtimes_bound_to_closed_beads",
+		"controller.tick.phase bead_reconcile.emit_due_compute_facts",
 		"controller.tick.phase bead_reconcile.sweep_detached_handoff_orphans",
 		"controller.tick.phase bead_reconcile.nudge_dispatch_tick",
 	})
@@ -1182,5 +1187,31 @@ func TestCityRuntimeCorpseCleanupSkipsReloadWhenNothingCleaned(t *testing.T) {
 				t.Fatalf("no cleanup_dead_runtime_session_corpses record in:\n\t%s", strings.Join(ops, "\n\t"))
 			}
 		})
+	}
+}
+
+func TestUsageAccountingPhaseTrace(t *testing.T) {
+	cr, store := newPhaseFixtureRuntime(t, false, false)
+	armMaintenanceLanes(t, cr, store)
+	runFixtureTick(cr, "patrol")
+	var found []SessionReconcilerTraceRecord
+	for _, record := range closeTrace(t, cr) {
+		if record.SiteCode == TraceSiteControllerTickPhase && record.Fields["operation_name"] == "bead_reconcile.emit_due_compute_facts" {
+			found = append(found, record)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("usage phase records = %d, want 1", len(found))
+	}
+	fields := found[0].Fields
+	for key, want := range map[string]float64{"live_candidates": 1, "terminal_candidates": 0, "closed_candidates": 0} {
+		if fields[key] != want {
+			t.Errorf("%s = %v, want %v", key, fields[key], want)
+		}
+	}
+	for _, key := range []string{"store_get_ms", "transcript_ms", "sink_record_ms", "marker_write_ms", "closed_list_ms"} {
+		if v, ok := fields[key].(float64); !ok || v < 0 {
+			t.Errorf("%s = %v, want nonnegative milliseconds", key, fields[key])
+		}
 	}
 }

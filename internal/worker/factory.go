@@ -36,10 +36,12 @@ type FactoryConfig struct {
 	// configured_named_identity) from the city's own named-session spec
 	// table at creation time, instead of trusting caller-supplied
 	// ExtraMeta. Nil preserves the legacy ExtraMeta-trusting behavior.
-	CityConfig            *config.City
-	SearchPaths           []string
-	Recorder              events.Recorder
-	UsageSink             usage.Sink
+	CityConfig  *config.City
+	SearchPaths []string
+	Recorder    events.Recorder
+	UsageSink   usage.Sink
+	// UsageSweepTiming receives synchronous sweep operation durations when non-nil.
+	UsageSweepTiming      *UsageSweepTiming
 	ResolveTransport      func(template, provider string) string
 	ResolveSessionRuntime SessionRuntimeResolver
 	// StaleKeyDetectionWaiter supplies the session lifecycle signal used before
@@ -87,6 +89,7 @@ type Factory struct {
 	searchPaths           []string
 	recorder              events.Recorder
 	usageSink             usage.Sink
+	usageSweepTiming      *UsageSweepTiming
 	resolveSessionRuntime SessionRuntimeResolver
 	pricing               *pricing.Registry
 	// activityMemo is shared by every adapter and handle this factory builds —
@@ -154,6 +157,7 @@ func newFactory(manager *sessionpkg.Manager, cfg FactoryConfig) (*Factory, error
 		searchPaths:           factorySearchPaths(cfg),
 		recorder:              cfg.Recorder,
 		usageSink:             usageSink,
+		usageSweepTiming:      cfg.UsageSweepTiming,
 		resolveSessionRuntime: cfg.ResolveSessionRuntime,
 		pricing:               cfg.Pricing,
 		activityMemo:          memo,
