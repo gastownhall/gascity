@@ -14,7 +14,8 @@ import (
 // that recognize the managed dolt server by its command line. ps renders a
 // non-ASCII byte by the locale's character set (macOS prints "é" as "M-CM-)"
 // under C, procps prints "?"), so each reader must run ps under a UTF-8 locale
-// for a city path with a non-ASCII byte to match as written.
+// for a city path with a non-ASCII byte to match as written. The orphan-reap
+// scan is one of them: a mangled --config is not recognized as a test's.
 func TestDoltProcessArgsReadANonASCIIPathWhateverTheLocale(t *testing.T) {
 	if _, err := exec.LookPath("ps"); err != nil {
 		t.Skip("ps not available")
@@ -52,6 +53,25 @@ func TestDoltProcessArgsReadANonASCIIPathWhateverTheLocale(t *testing.T) {
 			if !strings.Contains(strings.Join(doltPSLines(), "\n"), config) {
 				t.Fatalf("doltPSLines() does not name %s", config)
 			}
+			if got := psLStartConfigPath(t, pid); got != config {
+				t.Fatalf("psLStartCommandLines() gives pid %d --config %q, want %q", pid, got, config)
+			}
 		})
 	}
+}
+
+// psLStartConfigPath returns the --config path the orphan-reap scan reads for
+// pid, or "" when the scan does not list pid as a dolt sql-server.
+func psLStartConfigPath(t *testing.T, pid int) string {
+	t.Helper()
+	lines, err := psLStartCommandLines()
+	if err != nil {
+		t.Fatalf("psLStartCommandLines: %v", err)
+	}
+	for _, line := range lines {
+		if proc, ok := parseDoltPSLine(line, nil); ok && proc.PID == pid {
+			return extractConfigPath(proc.Argv)
+		}
+	}
+	return ""
 }

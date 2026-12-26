@@ -527,10 +527,14 @@ func readDoltSQLServerArgv(pid int) ([]string, bool) {
 // ConfigPath/DataDir/CWDState, never on RSS), so it is not worth requesting.
 const psOutputFormat = "pid=,lstart=,command="
 
+// psLStartCommandLines lists every process as psOutputFormat lines. It runs ps
+// under a UTF-8 locale so that a path with a non-ASCII byte reads as written:
+// the reap plan matches --config paths against the home and temp dirs.
 func psLStartCommandLines() ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), psEnumerationTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ps", "-ax", "-o", psOutputFormat)
+	pidutil.UseUTF8Locale(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
