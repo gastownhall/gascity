@@ -100,8 +100,8 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 // separated so tests can drive it against a fake herdr CLI without booting a
 // real session-server socket (mirroring tmux's Start/doStartSession split).
 func (p *Provider) start(ctx context.Context, name string, cfg runtime.Config) error {
-	if p.IsRunning(name) {
-		return runtime.ErrSessionExists
+	if err := p.startGuard(ctx, name); err != nil {
+		return err
 	}
 	if err := startCommandRefusal(cfg); err != nil {
 		return fmt.Errorf("herdr: start %q: %w", name, err)
@@ -183,7 +183,7 @@ func (p *Provider) start(ctx context.Context, name string, cfg runtime.Config) e
 	if err != nil {
 		return err
 	}
-	info, adopted, err := p.launchCommand(ctx, name, spec, info)
+	info, adopted, err := p.launchCommand(ctx, name, spec, info, cfg.Env)
 	if err != nil {
 		return fmt.Errorf("herdr: start %q: %w", name, err)
 	}
@@ -206,6 +206,24 @@ func (p *Provider) start(ctx context.Context, name string, cfg runtime.Config) e
 	return p.launchOrchestration(ctx, name, cfg, launchedPane{paneID: info.PaneID, workDir: workDir, mode: mode}, startupText)
 }
 
+// startGuard refuses a Start whose session already runs in its bound pane
+// (runtime.ErrSessionExists) and defers one whose pane root's identity cannot
+// be read (an error wrapping runtime.ErrRuntimeUnavailable and
+// errRootIdentityUnknown): placing a new pane over a session that might be
+// live is the one thing a Start must not do on a guess. Everything else
+// proceeds, including a pane whose root is not the bound incarnation — a
+// restored shell holds nothing to preserve, and ensurePlacement replaces it.
+func (p *Provider) startGuard(ctx context.Context, name string) error {
+	_, state, err := classifyBinding(p.lookupOps(ctx, name))
+	switch {
+	case errors.Is(err, errRootIdentityUnknown):
+		return fmt.Errorf("herdr: start %q: %w: %w", name, runtime.ErrRuntimeUnavailable, err)
+	case err == nil && state == bindingLive:
+		return runtime.ErrSessionExists
+	}
+	return nil
+}
+
 // launchCommand runs the session's command in its placed pane and returns
 // where the session landed and whether Start adopted a live holder of its
 // name. herdr ≥0.7.5's `agent start` launches a supported agent kind's
@@ -215,7 +233,7 @@ func (p *Provider) start(ctx context.Context, name string, cfg runtime.Config) e
 // dies with the command. On agent_name_taken (a concurrent Start won the
 // name), adopt the live holder or reap a stale one and retry once — never
 // loop placement, which is the pane/PTY/process storm.
-func (p *Provider) launchCommand(ctx context.Context, name string, spec launchSpec, placed agentInfo) (info agentInfo, adopted bool, err error) {
+func (p *Provider) launchCommand(ctx context.Context, name string, spec launchSpec, placed agentInfo, cfgEnv map[string]string) (info agentInfo, adopted bool, err error) {
 	info, paneID := placed, placed.PaneID
 	switch {
 	case spec.Kind != "":
@@ -224,6 +242,9 @@ func (p *Provider) launchCommand(ctx context.Context, name string, spec launchSp
 		// (agent_pane_busy otherwise), so wait for the prompt, then retry a
 		// residual busy rejection briefly.
 		p.waitPaneShellReady(ctx, paneID)
+		if err = p.restoreShell(ctx, paneID, restoreShellLine, cfgEnv); err != nil {
+			return info, false, err
+		}
 		for attempt := 0; ; attempt++ {
 			info, adopted, err = p.startAgentAdopting(ctx, name, spec.Kind, paneID, spec.Args)
 			if err == nil || herdrCodeAnyShape(err) != "agent_pane_busy" || attempt >= paneBusyRetries {
@@ -245,11 +266,32 @@ func (p *Provider) launchCommand(ctx context.Context, name string, spec launchSp
 			_ = p.c.tabClose(ctx, placed.TabID)
 		}
 	case spec.Raw != "":
+		if err = p.restoreShell(ctx, paneID, restoreShellLine, cfgEnv); err != nil {
+			return info, false, err
+		}
 		err = p.launchRaw(ctx, paneID, spec.Raw)
 	default:
-		// Empty command: the pane's own shell is the session.
+		// Empty command: the pane's own shell is the session, so restore the
+		// agent's shell environment and exec its shell.
+		err = p.restoreShell(ctx, paneID, bareShellLine, cfgEnv)
 	}
 	return info, adopted, err
+}
+
+// restoreShell types the line build makes for the agent's SHELL and ENV into
+// the neutral pane (see shellbootstrap_other.go). An empty line types nothing.
+func (p *Provider) restoreShell(ctx context.Context, paneID string, build func(cfgEnv, ambient map[string]string) (string, error), cfgEnv map[string]string) error {
+	line, err := build(cfgEnv, ambientBootstrapEnv())
+	if err != nil {
+		return fmt.Errorf("restoring shell environment: %w", err)
+	}
+	if line == "" {
+		return nil
+	}
+	if err := p.c.paneRunCommand(ctx, paneID, line); err != nil {
+		return fmt.Errorf("restoring shell environment: %w", err)
+	}
+	return nil
 }
 
 // launchedPane is a fresh launch as Start's post-launch steps see it.
@@ -635,7 +677,9 @@ func (p *Provider) IsRunning(name string) bool {
 func (p *Provider) IsAttached(_ string) bool { return false }
 
 // ProcessAlive reports whether the agent's pane has a live foreground process,
-// optionally requiring one of processNames to be present.
+// optionally requiring one of processNames to be present. A pane whose root is
+// not the incarnation the session was bound to (a shell restored after a
+// server restart) holds no live process of the session and reads false.
 //
 // Foreground-process matching alone misses an agent that runs as a
 // descendant of a wrapper process rather than as the pane's foreground itself
@@ -649,17 +693,16 @@ func (p *Provider) IsAttached(_ string) bool { return false }
 // and foreground PIDs to catch a wanted name living deeper in the tree.
 func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 	ctx := context.Background()
-	pid, err := p.paneID(ctx, name)
-	if err != nil || pid == "" {
+	pane, state, err := classifyBinding(p.lookupOps(ctx, name))
+	if err != nil || (state != bindingLive && state != bindingLaunching) {
 		return false
 	}
-	return p.processAliveByPane(ctx, name, pid, processNames)
+	return p.processAliveByPane(ctx, name, pane, processNames)
 }
 
 // processAliveByPane reports whether the process tree rooted at paneID runs one
-// of processNames. It is the shared core of ProcessAlive and the adopt decision
-// in Start: ProcessAlive resolves the pane from the session name, while the
-// adopt path already holds the contested holder's pane id. The session-scoped
+// of processNames. ProcessAlive resolves the pane from the session name and
+// calls it only for a binding that is live or launching. The session-scoped
 // tree-walk widening (#4225) is still keyed by session name via GetMeta.
 func (p *Provider) processAliveByPane(ctx context.Context, name, paneID string, processNames []string) bool {
 	if paneID == "" {
@@ -926,7 +969,7 @@ func (p *Provider) Nudge(name string, content []runtime.ContentBlock) error {
 	if err != nil {
 		return err
 	}
-	return p.c.deliverNudge(ctx, pid, text)
+	return p.deliverNudgeClearing(ctx, name, pid, text)
 }
 
 // Peek reads the current rendered screen ("visible") — the liveness/fingerprint

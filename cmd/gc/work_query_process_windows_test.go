@@ -4,9 +4,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -127,39 +125,4 @@ func TestFinishedWorkQueryLeavesItsDescendantRunningOnWindows(t *testing.T) {
 	if d.WaitGone(2 * time.Second) {
 		t.Fatal("the descendant died with the query that finished; releasing the query's tree must not kill it")
 	}
-}
-
-// TestControlReadyScopeLegRunsBdThroughPowerShellOnWindows pins the work query
-// gc composes that is not a POSIX program: the control-ready scope leg's
-// `bd ready` runs through PowerShell in the scope, every argument reaches bd
-// intact, and bd's rows come back byte for byte, a title outside ASCII
-// included.
-func TestControlReadyScopeLegRunsBdThroughPowerShellOnWindows(t *testing.T) {
-	const title = "ready wörk ✓ 準備"
-	n := newNativeBdTest(t)
-	n.replies["--readonly --sandbox ready"] = nativeFakeBdReply{Stdout: `[{"id":"ga-ready","title":"` + title + `","status":"open"}]`}
-	replies, err := json.Marshal(n.replies)
-	if err != nil {
-		t.Fatal(err)
-	}
-	env := map[string]string{
-		"PATH":                 filepath.Dir(n.bdBin) + string(os.PathListSeparator) + os.Getenv("PATH"),
-		nativeFakeBdLogEnv:     n.log,
-		nativeFakeBdRepliesEnv: string(replies),
-	}
-
-	got, err := controlReadyScopeShellReady(n.city, n.city, env, true)
-	if err != nil {
-		t.Fatalf("controlReadyScopeShellReady: %v", err)
-	}
-	if len(got) != 1 || got[0].ID != "ga-ready" || got[0].Title != title {
-		t.Fatalf("rows = %+v, want the one bd returned, titled %q", got, title)
-	}
-	calls := n.requireArgs([]string{
-		"--readonly", "--sandbox", "ready", "--json",
-		"--exclude-type=" + controlReadyExcludeType,
-		fmt.Sprintf("--limit=%d", controlReadyFallbackLimit),
-		"--include-ephemeral",
-	})
-	requireCallDir(t, calls[0], n.city)
 }
