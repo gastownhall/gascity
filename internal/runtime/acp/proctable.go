@@ -160,7 +160,11 @@ func controlSocketAccepts(path string) bool {
 // TerminateRuntime implements [runtime.ProcessTableScanner]. It terminates the
 // runtime's process group (falling back to the pid) with SIGTERM then SIGKILL,
 // bound to the process's start-time identity so a recycled pid is never
-// signaled, and returns nil when the process is already gone.
+// signaled, and returns nil when the process is already gone. It returns nil
+// only once the group leader and every original member of its process group,
+// captured when the kill began and still in that group, are confirmed dead too.
+// If the process table cannot be read at that point, only the leader is
+// confirmed.
 func (p *Provider) TerminateRuntime(r runtime.LiveRuntime) error {
 	if r.PID <= 1 {
 		return fmt.Errorf("acp: invalid PID %d for session %s", r.PID, r.SessionID)
