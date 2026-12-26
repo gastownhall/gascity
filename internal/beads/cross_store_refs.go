@@ -80,9 +80,12 @@ const getManyFanOut = 8
 //     and a store stating it holds no row under a relocated class's reserved
 //     prefix (ErrBdSQLClassRelocated) read as absent.
 //
-// It never lists. Neither bd (`bd list` has no --id) nor the native store can
-// narrow a listing to ids, so a listing by id walks the whole ledger, both
-// tiers, closed rows included (#8360 review, iteration 2).
+// It never lists. bd list can narrow a listing to ids (--id=), but its
+// answer is a superset the caller cuts again Go-side, and the native store
+// cannot narrow a listing to ids at all, so a listing by id there walks the
+// whole ledger, both tiers, closed rows included (#8360 review, iteration 2).
+// bd show stays the batch: it is exact per id, though it reads only the
+// issues table.
 func GetMany(store StoreReader, ids []string) (map[string]Bead, error) {
 	out := make(map[string]Bead, len(ids))
 	if store == nil || len(ids) == 0 {
