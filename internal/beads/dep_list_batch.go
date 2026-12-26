@@ -44,6 +44,13 @@ type DependencyBatchLister interface {
 // reads — exactly as they would if the wrapper did not advertise it at all.
 var ErrDepListBatchUnsupported = errors.New("batched dep-edge read unsupported by backing store")
 
+// ErrDepListBatchRefused signals that the store refused a batched dep-edge
+// read for its credential or its rate (a 401, 403, 407 or 429 from bd serve).
+// A caller must not answer it with per-anchor reads: they go to the same store
+// with the same credential, one request per anchor, and each earns the same
+// refusal.
+var ErrDepListBatchRefused = errors.New("batched dep-edge read refused by the store")
+
 // DepListBatchFor returns the batched dep-edge reader behind store, if any.
 //
 // It exists so callers do not each re-invent the assertion, and so a wrapper
