@@ -33,6 +33,9 @@ func ScanBySessionID(id string) ([]runtime.LiveRuntime, error) {
 	if err := liveScanGuard(); err != nil {
 		return []runtime.LiveRuntime{}, err
 	}
+	if err := orphanScanGuard(id); err != nil {
+		return []runtime.LiveRuntime{}, err
+	}
 	if id == "" {
 		subreapers, _ := detectSubreapers() // the session sweep reports a failure; the empty set fails closed
 		return scanOrphanCandidatesWithRoot(scanRoot, subreapers)
