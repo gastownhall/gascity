@@ -5,6 +5,52 @@ import (
 	"testing"
 )
 
+func TestProviderSkillVendorsInheritanceAndCopies(t *testing.T) {
+	standalone, parent := "", "provider:launcher"
+	providers := map[string]ProviderSpec{
+		"launcher": {Base: &standalone, Command: "launcher", SkillVendors: []string{"claude", "codex"}},
+		"child":    {Base: &parent},
+	}
+	resolved, err := ResolveProviderChain("child", providers["child"], providers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"claude", "codex"}
+	if !reflect.DeepEqual(resolved.SkillVendors, want) {
+		t.Fatalf("inherited vendors = %v, want %v", resolved.SkillVendors, want)
+	}
+	if resolved.Provenance.FieldLayer["skill_vendors"] != "providers.launcher" {
+		t.Errorf("provenance = %v", resolved.Provenance.FieldLayer)
+	}
+	folded := resolvedChainToSpec(resolved, providers["child"])
+	if !reflect.DeepEqual(folded.SkillVendors, want) {
+		t.Fatalf("folded vendors = %v", folded.SkillVendors)
+	}
+	cloned := deepCopyProviderSpec(folded)
+	cloned.SkillVendors[0] = "gemini"
+	if folded.SkillVendors[0] != "claude" {
+		t.Fatal("pack copy aliases vendors")
+	}
+	resolved.SkillVendors[0] = "pi"
+	if providers["launcher"].SkillVendors[0] != "claude" || folded.SkillVendors[0] != "claude" {
+		t.Fatal("resolved vendors alias input or folded spec")
+	}
+	for _, vendors := range [][]string{{"gemini"}, {}} {
+		child := providers["child"]
+		child.SkillVendors = vendors
+		got, err := ResolveProviderChain("child", child, providers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.SkillVendors, vendors) {
+			t.Errorf("override = %#v, want %#v", got.SkillVendors, vendors)
+		}
+		if got := deepCopyProviderSpec(child); !reflect.DeepEqual(got.SkillVendors, vendors) {
+			t.Errorf("pack copy lost explicit empty list: %#v", got.SkillVendors)
+		}
+	}
+}
+
 func TestBuiltinProviders(t *testing.T) {
 	providers := BuiltinProviders()
 	order := BuiltinProviderOrder()

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -100,4 +102,47 @@ func TestDoctorSkillMissingSinkCandidatesSkipStage2IneligibleSessions(t *testing
 	if sinks := doctorLiveSessionSinks(city, cfg)(); len(sinks) != 2 {
 		t.Fatalf("dangling-sink live sinks = %v, want both sessions", sinks)
 	}
+}
+
+func TestDoctorWrapperSkillVendors(t *testing.T) {
+	for _, deadSink := range []string{".claude/skills", ".agents/skills"} {
+		t.Run(deadSink, func(t *testing.T) {
+			city, work, standalone := t.TempDir(), t.TempDir(), ""
+			cfg := &config.City{
+				Providers: map[string]config.ProviderSpec{"launcher": {Base: &standalone, SkillVendors: []string{"claude", "codex", "pi"}}},
+				Agents:    []config.Agent{{Name: "worker", Scope: "city", Provider: "launcher"}},
+			}
+			stubDoctorSessionStore(t, map[string]string{"session_name": "worker-session", "template": "worker", "agent_name": "worker", "provider": "launcher", "work_dir": work, "state": "awake"})
+			if got := doctorSkillStaticSinks(city, cfg); len(got) != 2 {
+				t.Fatalf("static sinks = %v", got)
+			}
+			if got := doctorLiveSessionSinks(city, cfg)(); len(got) != 2 {
+				t.Fatalf("live sinks = %v", got)
+			}
+			dead := filepath.Join(work, deadSink, "stale")
+			if err := os.MkdirAll(filepath.Dir(dead), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(t.TempDir(), "gone"), dead); err != nil {
+				t.Fatal(err)
+			}
+			result := doctor.NewSkillDanglingSinkCheck(doctorSkillStaticSinks(city, cfg), nil, doctorLiveSessionSinks(city, cfg)).Run(nil)
+			if result.Status != doctor.StatusWarning || !strings.Contains(strings.Join(result.Details, " "), dead) {
+				t.Fatalf("dangling check = %+v", result)
+			}
+		})
+	}
+	t.Run("each sink assessed separately", func(t *testing.T) {
+		city, work, standalone := t.TempDir(), t.TempDir(), ""
+		cfg := &config.City{Providers: map[string]config.ProviderSpec{"launcher": {Base: &standalone, SkillVendors: []string{"claude", "codex"}}}, Agents: []config.Agent{{Name: "worker", Scope: "city", Provider: "launcher"}}}
+		for _, sink := range []string{".claude/skills", ".agents/skills"} {
+			writeSkillSource(t, filepath.Join(city, sink, "plan"))
+		}
+		writeSkillSource(t, filepath.Join(work, ".claude", "skills", "plan"))
+		stubDoctorSessionStore(t, map[string]string{"session_name": "worker-session", "template": "worker", "provider": "launcher", "work_dir": work, "state": "awake"})
+		result := doctor.NewSkillMissingSinkCheck(doctorSkillMissingSinkCandidates(city, cfg)).Run(nil)
+		if result.Status != doctor.StatusWarning || len(result.Details) != 1 || !strings.Contains(result.Details[0], filepath.Join(work, ".agents", "skills")) {
+			t.Fatalf("missing check = %+v", result)
+		}
+	})
 }

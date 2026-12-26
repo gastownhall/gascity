@@ -183,7 +183,7 @@ func canonicaliseFilePath(path, base string) string {
 //
 // Empty string from this helper means "no provider configured" —
 // the materializer treats it as no vendor sink, skipping the agent.
-// A non-empty return value is still subject to materialize.VendorSink
+// A non-empty return value is still subject to materialize.ProviderSinks
 // for the actual sink-directory lookup.
 func effectiveAgentProvider(agent *config.Agent, workspaceProvider string) string {
 	if agent == nil {
@@ -203,8 +203,9 @@ func effectiveAgentProvider(agent *config.Agent, workspaceProvider string) strin
 // (e.g. materialize.VendorSink) fail closed on truly-unknown providers
 // rather than silently widening the match.
 //
-// Vendor-sink and hook-family lookups use this helper so wrapped providers
-// behave like their ancestor. cityProviders may be nil (tests, legacy
+// Hook-family lookups use this helper so wrapped providers behave like
+// their ancestor. Skill sinks use materialize.ProviderSinks, which also
+// honors an explicit skill_vendors declaration. cityProviders may be nil (tests, legacy
 // paths with no custom providers) — the helper degrades to identity
 // resolution.
 func effectiveAgentProviderFamily(agent *config.Agent, workspaceProvider string, cityProviders map[string]config.ProviderSpec) string {
@@ -231,8 +232,15 @@ func effectiveSkillsForAgent(city *materialize.CityCatalog, agent *config.Agent,
 	if agent == nil {
 		return nil
 	}
-	provider := effectiveAgentProviderFamily(agent, workspaceProvider, cityProviders)
-	if _, ok := materialize.VendorSink(provider); !ok {
+	provider := effectiveAgentProvider(agent, workspaceProvider)
+	sinks, err := materialize.ProviderSinks(provider, cityProviders)
+	if err != nil {
+		if stderr != nil {
+			fmt.Fprintf(stderr, "buildDesiredState: %v\n", err) //nolint:errcheck // best-effort stderr
+		}
+		return nil
+	}
+	if len(sinks) == 0 {
 		return nil
 	}
 

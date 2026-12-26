@@ -183,6 +183,12 @@ type ProviderSpec struct {
 	// state over the OSC 7501 Program Status Protocol and how gc captures the
 	// reports. Inert unless [session] program_status is "shadow" or "on".
 	ProgramStatus ProgramStatusBinding `toml:"program_status,omitempty"`
+	// SkillVendors names the supported CLI vendors this provider may launch.
+	// For example, ["claude", "codex"] delivers skills to both CLI sinks.
+	// Names must have a supported skill sink; arbitrary paths are not accepted.
+	// Omitted inherits from the base provider, then uses its built-in family.
+	// An explicit empty list disables skill materialization.
+	SkillVendors []string `toml:"skill_vendors,omitempty"`
 	// PrintArgs are CLI arguments that enable one-shot non-interactive mode.
 	// The provider prints its response to stdout and exits. When empty, the
 	// provider does not support one-shot invocation.
@@ -280,6 +286,7 @@ type ResolvedProvider struct {
 	OptionsSchema          []ProviderOption
 	UpstreamEnv            UpstreamEnvBinding
 	ProgramStatus          ProgramStatusBinding
+	SkillVendors           []string
 	PrintArgs              []string
 	TitleModel             string
 	ACPCommand             string

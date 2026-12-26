@@ -168,13 +168,13 @@ func materializeSkillsIntoWorkdir(cfg *config.City, agent *config.Agent, cityPat
 		return errExit
 	}
 
-	provider := effectiveAgentProviderFamily(agent, cfg.Workspace.Provider, cfg.Providers)
-	vendorSink, sinkOK := materialize.VendorSink(provider)
-	if !sinkOK {
-		// Providers outside the v0.15.1 four-vendor set (copilot,
-		// cursor, pi, omp, or an unknown provider) have no sink.
-		// Log once per session spawn per the spec and exit
-		// successfully — this is not an error condition.
+	provider := effectiveAgentProvider(agent, cfg.Workspace.Provider)
+	vendorSinks, err := materialize.ProviderSinks(provider, cfg.Providers)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc internal materialize-skills: %v\n", err) //nolint:errcheck // best-effort stderr
+		return errExit
+	}
+	if len(vendorSinks) == 0 {
 		fmt.Fprintf(stdout, "gc internal materialize-skills: provider %q has no skill sink in v0.15.1; skipping\n", provider) //nolint:errcheck // best-effort stdout
 		return nil
 	}
@@ -211,37 +211,44 @@ func materializeSkillsIntoWorkdir(cfg *config.City, agent *config.Agent, cityPat
 		return errExit
 	}
 
-	res, err := materialize.Run(materialize.Request{
-		SinkDir:          filepath.Join(absWorkdir, vendorSink),
-		Desired:          desired,
-		OwnedRoots:       owned,
-		LegacyNames:      materialize.LegacyStubNames(),
-		LegacyOwnedRoots: materialize.LegacyOwnedRootsFor(cityPath),
-	})
-	if err != nil {
-		fmt.Fprintf(stderr, "gc internal materialize-skills: %v\n", err) //nolint:errcheck // best-effort stderr
-		return errExit
-	}
+	failed := false
+	for _, vendorSink := range vendorSinks {
+		res, err := materialize.Run(materialize.Request{
+			SinkDir:          filepath.Join(absWorkdir, vendorSink),
+			Desired:          desired,
+			OwnedRoots:       owned,
+			LegacyNames:      materialize.LegacyStubNames(),
+			LegacyOwnedRoots: materialize.LegacyOwnedRootsFor(cityPath),
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "gc internal materialize-skills at %s: %v\n", filepath.Join(absWorkdir, vendorSink), err) //nolint:errcheck // best-effort stderr
+			failed = true
+			continue
+		}
 
-	// Log summary to stdout for diagnostic capture. Skipped and
-	// Warnings to stderr because they indicate something the
-	// operator may want to investigate (user-placed content
-	// blocking a sink path, transient I/O failures, etc.).
-	if len(res.Materialized) > 0 {
-		fmt.Fprintf(stdout, "materialized %d skill(s) into %s: %s\n", //nolint:errcheck // best-effort stdout
-			len(res.Materialized),
-			filepath.Join(absWorkdir, vendorSink),
-			strings.Join(res.Materialized, ", "),
-		)
+		// Log summary to stdout for diagnostic capture. Skipped and
+		// Warnings to stderr because they indicate something the
+		// operator may want to investigate (user-placed content
+		// blocking a sink path, transient I/O failures, etc.).
+		if len(res.Materialized) > 0 {
+			fmt.Fprintf(stdout, "materialized %d skill(s) into %s: %s\n", //nolint:errcheck // best-effort stdout
+				len(res.Materialized),
+				filepath.Join(absWorkdir, vendorSink),
+				strings.Join(res.Materialized, ", "),
+			)
+		}
+		if len(res.LegacyMigrated) > 0 {
+			fmt.Fprintf(stdout, "legacy stubs migrated: %s\n", strings.Join(res.LegacyMigrated, ", ")) //nolint:errcheck // best-effort stdout
+		}
+		for _, s := range res.Skipped {
+			fmt.Fprintf(stderr, "warning: skipped skill %q at %s — %s\n", s.Name, s.Path, s.Reason) //nolint:errcheck // best-effort stderr
+		}
+		for _, w := range res.Warnings {
+			fmt.Fprintf(stderr, "warning: %s\n", w) //nolint:errcheck // best-effort stderr
+		}
 	}
-	if len(res.LegacyMigrated) > 0 {
-		fmt.Fprintf(stdout, "legacy stubs migrated: %s\n", strings.Join(res.LegacyMigrated, ", ")) //nolint:errcheck // best-effort stdout
-	}
-	for _, s := range res.Skipped {
-		fmt.Fprintf(stderr, "warning: skipped skill %q at %s — %s\n", s.Name, s.Path, s.Reason) //nolint:errcheck // best-effort stderr
-	}
-	for _, w := range res.Warnings {
-		fmt.Fprintf(stderr, "warning: %s\n", w) //nolint:errcheck // best-effort stderr
+	if failed {
+		return errExit
 	}
 	return nil
 }

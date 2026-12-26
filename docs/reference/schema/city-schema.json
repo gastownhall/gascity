@@ -2693,6 +2693,13 @@
           "type": "array",
           "description": "Args overrides the provider args."
         },
+        "skill_vendors": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "description": "SkillVendors replaces the provider skill vendor list, including an explicit empty list."
+        },
         "acp_args": {
           "items": {
             "type": "string"
@@ -2911,6 +2918,13 @@
         "program_status": {
           "$ref": "#/$defs/ProgramStatusBinding",
           "description": "ProgramStatus declares whether this harness's program reports its own\nstate over the OSC 7501 Program Status Protocol and how gc captures the\nreports. Inert unless [session] program_status is \"shadow\" or \"on\"."
+        },
+        "skill_vendors": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "description": "SkillVendors names the supported CLI vendors this provider may launch.\nFor example, [\"claude\", \"codex\"] delivers skills to both CLI sinks.\nNames must have a supported skill sink; arbitrary paths are not accepted.\nOmitted inherits from the base provider, then uses its built-in family.\nAn explicit empty list disables skill materialization."
         },
         "print_args": {
           "items": {
