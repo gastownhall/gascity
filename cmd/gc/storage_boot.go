@@ -61,6 +61,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/agentutil"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
@@ -1479,6 +1480,21 @@ func strandedDegradedWarning(report infraMigrationReport, logPrefix string) stri
 // is a refusal that names the provider — never a fall-through to the work
 // store, which would serve a relocated class out of the ledger it was moved off.
 //
+// The opened store is wrapped with beads.WithRouteChangeClearing before it is
+// distributed into routes.stores: this is the sole place a graph-class
+// storage-binding store is ever constructed, so every bead reached only
+// through a storage binding -- including the findUniqueBeadAcrossStoresView
+// binding-owner path that gc convoy reopen-source uses -- gets the same
+// genuine-reroute stamp clearing as every other write-capable composition
+// root (cmd/gc/api_state.go, cmd/gc/store_rollout.go, cmd/gc/main.go).
+// Wrapping here instead of at each downstream call site means the fix also
+// covers call sites that reach a binding-owned bead this way in the future.
+//
+// The decorator is one of the layers a binding is wrapped in, so it is held to
+// the engines' method sets as the emitter and the controller's cache are
+// (TestRouteClearCarriesEveryBindingEngineCapability), and bindingEngine peels
+// it when asked which engine a class store sits on.
+//
 // The engine is stamped with the city's beads.conditional_writes mode here,
 // because no store factory opened it: unstamped, every fenced write to a
 // relocated class resolves as legacy and lands unconditionally. An auto
@@ -1491,13 +1507,16 @@ func openStorageRoutes(plan *storebinding.StoragePlan, target infraBindingTarget
 	if err != nil {
 		return nil, err
 	}
+	wrapped := beads.WithRouteChangeClearing(store, func(target string) string {
+		return agentutil.NormalizePoolRouteTarget(cfg, target)
+	})
 	routes := &storageRoutes{
 		stores:  make(map[coordclass.Class]beads.Store, len(planned.AssignedClasses.Classes())),
 		closers: []io.Closer{closer},
 		binding: target.Binding,
 	}
 	for _, class := range planned.AssignedClasses.Classes() {
-		routes.stores[class] = store
+		routes.stores[class] = wrapped
 	}
 	if target.Root != "" {
 		markers := &rigGraphMarkers{bindingRoot: target.Root, cityPath: cityPath}

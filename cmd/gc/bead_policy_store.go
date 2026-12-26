@@ -113,15 +113,39 @@ func (s *beadPolicyStore) ProxiedStore() (beads.ProxiedStoreView, bool) {
 	return beads.ProxiedStoreFrom(s.Store)
 }
 
+// unwrapBeadPolicyStore looks for a *beadPolicyStore / *beadPolicyGraphStore
+// wrapper, looking through any intervening decorator that declares a
+// beads.ConditionalWritesResolveTargeter (e.g. beads.WithRouteChangeClearing)
+// so the policy layer can still be found -- and correctly reinstated by
+// wrapWithCachingStore -- even when it isn't the outermost wrapper. The
+// bounded walk mirrors beads.followConditionalWritesResolveTarget: a
+// cycle, a typed class handle (never peeled) or an unrecognized chain degrades
+// to "not found" (returning the original, untouched store) rather than
+// looping.
 func unwrapBeadPolicyStore(store beads.Store) (beads.Store, *beadPolicyStore, bool) {
-	switch s := store.(type) {
-	case *beadPolicyGraphStore:
-		return s.Store, s.beadPolicyStore, true
-	case *beadPolicyStore:
-		return s.Store, s, true
-	default:
-		return store, nil, false
+	original := store
+	for range 8 {
+		var target beads.Store
+		switch s := store.(type) {
+		case *beadPolicyGraphStore:
+			return s.Store, s.beadPolicyStore, true
+		case *beadPolicyStore:
+			return s.Store, s, true
+		case beads.ConditionalWritesResolveTargeter:
+			target = s.ConditionalWritesResolveTarget()
+		default:
+			return original, nil, false
+		}
+		// SameStore is true for a cycle and for a typed class handle over its
+		// target, and false for a decorator over its target: the walk peels
+		// decorators and stops at a class handle, which hides its engine from the
+		// one-shot emitter on purpose (withMainStoreEmission).
+		if target == nil || beads.SameStore(target, store) {
+			return original, nil, false
+		}
+		store = target
 	}
+	return original, nil, false
 }
 
 func (s *beadPolicyStore) Create(b beads.Bead) (beads.Bead, error) {

@@ -16,6 +16,7 @@ go_library(
     importpath = "github.com/gastownhall/gascity/internal/beads",
     visibility = ["//:__subpackages__"],
     deps = [
+        "//internal/agent",
         "//internal/beadmeta",
         "//internal/beads/contract",
         "//internal/beads/proxyendpoint",
@@ -291,6 +292,15 @@ go_test(
         "query_seek_test.go",
         "ready_context_internal_test.go",
         "retryable_conflict_contract_test.go",
+        "route_clear_cache_parity_test.go",
+        "route_clear_capability_table_test.go",
+        "route_clear_children_batch_test.go",
+        "route_clear_completeness_test.go",
+        "route_clear_fidelity_test.go",
+        "route_clear_guarded_batch_test.go",
+        "route_clear_seam_test.go",
+        "route_clear_store_conformance_test.go",
+        "route_clear_store_test.go",
         "runview_lifecycle_test.go",
         "runview_roundtrip_test.go",
         "schema_cursor_drift_test.go",
@@ -332,6 +342,7 @@ go_test(
         exclude = ["BUILD.bazel"],
     ) + [
         "//:go.mod",
+        "//:repo_go_srcs",
         "@com_github_steveyegge_beads//internal/storage/issueops:drift_srcs",
         "@com_github_steveyegge_beads//internal/storage/schema:drift_srcs",
         "@com_github_steveyegge_beads//internal/storage/schema:migrations",
@@ -360,6 +371,8 @@ go_test(
     # heavy_tests.txt apart.
     shard_count = 16,
     deps = [
+        "//internal/agent",
+        "//internal/bazeltest",
         "//internal/beadmeta",
         "//internal/beads/beadstest",
         "//internal/beads/contract",
@@ -395,7 +408,6 @@ go_test(
             "//internal/processgroup/processgrouptest",
         ],
         "@rules_go//go/platform:android": [
-            "//internal/bazeltest",
             "//internal/processgroup/processgrouptest",
         ],
         "@rules_go//go/platform:darwin": [
@@ -417,7 +429,6 @@ go_test(
             "//internal/processgroup/processgrouptest",
         ],
         "@rules_go//go/platform:linux": [
-            "//internal/bazeltest",
             "//internal/processgroup/processgrouptest",
         ],
         "@rules_go//go/platform:netbsd": [

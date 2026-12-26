@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/agentutil"
 	"github.com/gastownhall/gascity/internal/beads"
 	beadsexec "github.com/gastownhall/gascity/internal/beads/exec"
 	"github.com/gastownhall/gascity/internal/citylayout"
@@ -2007,6 +2008,9 @@ func openStoreResultAtForCityScoped(storePath, cityPath string, cfg *config.City
 		return memoEntry.borrow(cfg), nil
 	}
 	result.Store = wrapStoreWithBeadPolicies(result.Store, cfg)
+	result.Store = beads.WithRouteChangeClearing(result.Store, func(target string) string {
+		return agentutil.NormalizePoolRouteTarget(cfg, target)
+	})
 	return result, nil
 }
 
