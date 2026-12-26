@@ -2,7 +2,6 @@ package events
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -285,66 +284,13 @@ func olderSegments(ctx context.Context, path string, active activeLog, afterSeq 
 // reports that it read back to the first byte. Malformed and blank lines are
 // skipped, as in ReadFilteredTail.
 func (a activeLog) scanBackward(ctx context.Context, filter Filter, limit int) ([]Event, bool, error) {
-	if a.f == nil {
-		return nil, true, nil
-	}
 	var newestFirst []Event
-	emit := func(line []byte) {
-		line = bytes.TrimSuffix(line, []byte{'\r'})
-		if len(bytes.TrimSpace(line)) == 0 {
-			return
-		}
-		var e Event
-		if json.Unmarshal(line, &e) == nil && matchesFilter(e, filter) {
-			newestFirst = append(newestFirst, e)
-		}
-	}
-	// parts are the pieces of the line that ends at the current position,
-	// nearest the line's end first. Each chunk is a fresh buffer (as in
-	// ReadFilteredTail), so the pieces can refer to it without a copy.
-	var parts [][]byte
-	partsLen := 0
-	joinLine := func(head []byte) []byte {
-		if len(parts) == 0 {
-			return head
-		}
-		line := make([]byte, 0, len(head)+partsLen)
-		line = append(line, head...)
-		for j := len(parts) - 1; j >= 0; j-- {
-			line = append(line, parts[j]...)
-		}
-		return line
-	}
-	end := a.size
-	for end > 0 && len(newestFirst) < limit {
-		if err := ctx.Err(); err != nil {
-			return reverseEvents(newestFirst), false, err
-		}
-		n := min(int64(historyTailChunkBytes), end)
-		start := end - n
-		chunk := make([]byte, n)
-		if _, err := a.f.ReadAt(chunk, start); err != nil && err != io.EOF {
-			return nil, false, fmt.Errorf("reading events tail: %w", err)
-		}
-		for len(newestFirst) < limit {
-			i := bytes.LastIndexByte(chunk, '\n')
-			if i < 0 {
-				if len(chunk) > 0 {
-					parts = append(parts, chunk)
-					partsLen += len(chunk)
-				}
-				break
-			}
-			emit(joinLine(chunk[i+1:]))
-			parts, partsLen = nil, 0
-			chunk = chunk[:i]
-		}
-		end = start
-	}
-	if end == 0 && len(newestFirst) < limit && partsLen > 0 {
-		emit(joinLine(nil)) // the first line of the file
-	}
-	return reverseEvents(newestFirst), end == 0, nil
+	stopped, err := a.walkHistoryBackward(ctx, filter, func(batch HistoryBatch) bool {
+		n := min(limit-len(newestFirst), len(batch.Events))
+		newestFirst = append(newestFirst, batch.Events[:n]...)
+		return len(newestFirst) < limit
+	})
+	return reverseEvents(newestFirst), !stopped, err
 }
 
 func reverseEvents(evts []Event) []Event {
@@ -420,7 +366,7 @@ func readLinesInto(ctx context.Context, br *bufio.Reader, filter Filter, ring *e
 			}
 		}
 		line, err := readLineContext(ctx, br)
-		if len(line) > 0 {
+		if len(line) > 0 && lineMayMatchType(line, filter) {
 			var e Event
 			if json.Unmarshal(trimLine(line), &e) == nil && matchesFilter(e, filter) {
 				ring.push(e)
