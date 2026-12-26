@@ -61,11 +61,13 @@ first heartbeat:
 gc bd update "$WORK_BEAD_ID" --claim
 ```
 `--claim` is safe to repeat when you already hold the bead, but it is not a
-takeover: it fails when another agent already holds the bead. A failed claim
-means the bead is not yours: someone else holds it, or it is no longer open. Do
-not work it, and do not record an outcome on it or close it (step 3 is for a
-bead you hold): mail `{{escalation_target}}` the bead id and the claim's error,
-then stop. After a successful claim, run
+takeover: it fails when another agent already holds the bead, and on a hosted
+city (a bead store attached with `bd connect`) it is the guarded claim
+`gc hook --claim` uses, which wins only an open bead that is unassigned or
+slung to this session. A failed claim means the bead is not yours: someone else
+holds it, or it is no longer open. Do not work it, and do not record an outcome
+on it or close it (step 3 is for a bead you hold): mail `{{escalation_target}}`
+the bead id and the claim's error, then stop. After a successful claim, run
 `gc bd heartbeat "$WORK_BEAD_ID"` now, and again before any shell command you
 expect to run for many minutes (long builds, test sweeps). It refreshes your
 claim's lease so the dashboard can tell you are alive and working rather than

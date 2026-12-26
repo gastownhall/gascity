@@ -136,6 +136,9 @@ cmd_gc_integration_tests=(
   TestCityRestoreRoundTripsAManagedDoltSplitWithItsWisps
   TestCmdGCIntegrationNudgeStatusPreservesAvailableStore
   TestControllerDiscoversAddedCronOrderWithoutRestart
+  TestD38StampingHopGcBdVerbsServeTheSessionsOwnBead
+  TestD38StampingHopHookClaimKeepsEachAgentAsHolder
+  TestD38StampingHopSessionClosesItsOwnGuardedClaim
   TestGcBdBurnAndWispGCJudgesReadRealBd
   TestGcBdBurnJudgeCoversAProxiedServerCascade
   TestGcBdCreateGraphJudgeFactsRealBd

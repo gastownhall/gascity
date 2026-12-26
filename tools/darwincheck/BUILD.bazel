@@ -78,6 +78,7 @@ go_darwin_check_test(
         "//internal/beadmeta:beadmeta",
         "//internal/beadmeta:beadmeta_test",
         "//internal/beads/bdboundary:bdboundary_test",
+        "//internal/beads/beadstest/stampinghop:stampinghop",
         "//internal/beads/beadstest:beadstest",
         "//internal/beads/beadstest:beadstest_test",
         "//internal/beads/closeorder:closeorder",
