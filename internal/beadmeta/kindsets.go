@@ -41,6 +41,7 @@ var ControlKinds = []string{
 	KindDrain,
 	KindScopeCheck,
 	KindWorkflowFinalize,
+	KindReviewQuorumFinalize,
 }
 
 // IsControlKind reports whether kind is a member of ControlKinds.
@@ -73,10 +74,10 @@ func IsControlKind(kind string) bool {
 //   - formula.markRalphBodyOutputSinks — ralph body output-sink marking
 //     (internal/formula/ralph.go) additionally exempts KindRalph at its
 //     definition site; control beads are never worker-executed, so none of
-//     these kinds can honor gc.output_json_required.
+//     these kinds use the worker's gc.output_json_required contract.
 //
-// Fanout and drain controls settle their enclosing scope at terminal close,
-// before the control itself closes (closeScopedControl in
+// Fanout, drain, and review quorum controls settle their enclosing scope at
+// terminal close, before the control itself closes (closeScopedControl in
 // internal/dispatch/scope_settle.go), so the still-open control re-drives an
 // interrupted settle and exemption from scope-check pairing never strands a
 // scope latch.
@@ -84,6 +85,7 @@ var ScopeCheckExemptKinds = []string{
 	KindScope,
 	KindScopeCheck,
 	KindWorkflowFinalize,
+	KindReviewQuorumFinalize,
 	KindFanout,
 	KindCheck,
 	KindDrain,
@@ -135,6 +137,7 @@ var GraphContractMetadataKinds = []string{
 	KindCleanup,
 	KindScopeCheck,
 	KindWorkflowFinalize,
+	KindReviewQuorumFinalize,
 	KindRetry,
 	KindRetryRun,
 	KindRetryEval,

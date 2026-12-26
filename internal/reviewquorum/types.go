@@ -68,6 +68,10 @@ type LaneOutput struct {
 	LaneID              string              `json:"lane_id"`
 	Provider            string              `json:"provider"`
 	Model               string              `json:"model"`
+	Scope               *ReviewScope        `json:"scope,omitempty"`
+	BeadID              string              `json:"bead_id,omitempty"`
+	AttemptBeadID       string              `json:"attempt_bead_id,omitempty"`
+	SessionID           string              `json:"session_id,omitempty"`
 	Verdict             string              `json:"verdict"`
 	Summary             string              `json:"summary"`
 	FindingsCount       int                 `json:"findings_count"`
@@ -122,10 +126,12 @@ type ReadOnlyEnforcement struct {
 
 // Summary is the durable synthesized review quorum result.
 type Summary struct {
-	Subject string `json:"subject"`
-	BaseRef string `json:"base_ref"`
-	Verdict string `json:"verdict"`
-	Summary string `json:"summary"`
+	Subject  string       `json:"subject"`
+	BaseRef  string       `json:"base_ref"`
+	Scope    *ReviewScope `json:"scope,omitempty"`
+	Coverage string       `json:"coverage,omitempty"`
+	Verdict  string       `json:"verdict"`
+	Summary  string       `json:"summary"`
 	// FindingsCount is the count of deduplicated synthesized findings.
 	FindingsCount       int                 `json:"findings_count"`
 	Findings            []Finding           `json:"findings"`

@@ -202,7 +202,7 @@ func assertStoreDep(t *testing.T, store beads.Store, issueID, dependsOnID, depTy
 	t.Fatalf("dependencies for %s = %+v, want %s dependency on %s", issueID, deps, depType, dependsOnID)
 }
 
-func TestBuildRecipeApplyPlanReviewQuorumSubstitutesSynthesisTarget(t *testing.T) {
+func TestBuildRecipeApplyPlanReviewQuorumBindsScope(t *testing.T) {
 	formulatest.EnableV2ForTest(t)
 
 	cwd, err := os.Getwd()
@@ -214,8 +214,11 @@ func TestBuildRecipeApplyPlanReviewQuorumSubstitutesSynthesisTarget(t *testing.T
 		repoRoot = filepath.Clean(filepath.Join(cwd, "..", ".."))
 	}
 	searchDir := filepath.Join(repoRoot, "internal", "bootstrap", "packs", "core", "formulas")
-	recipe, err := formula.Compile(context.Background(), "mol-review-quorum", []string{searchDir}, map[string]string{
+	vars := map[string]string{
 		"subject":           "PR-123",
+		"base_ref":          strings.Repeat("a", 40),
+		"head_ref":          strings.Repeat("b", 40),
+		"review_paths":      `["a.go","path with spaces/b.go"]`,
 		"lane_one_id":       "primary",
 		"lane_one_provider": "provider-a",
 		"lane_one_model":    "model-a",
@@ -224,23 +227,13 @@ func TestBuildRecipeApplyPlanReviewQuorumSubstitutesSynthesisTarget(t *testing.T
 		"lane_two_provider": "provider-b",
 		"lane_two_model":    "model-b",
 		"lane_two_target":   "target-b",
-		"synthesis_target":  "custom-review-synthesis",
-	})
+	}
+	recipe, err := formula.Compile(context.Background(), "mol-review-quorum", []string{searchDir}, vars)
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
 
-	plan, _, _, err := buildRecipeApplyPlan(recipe, Options{Vars: map[string]string{
-		"lane_one_id":       "primary",
-		"lane_one_provider": "provider-a",
-		"lane_one_model":    "model-a",
-		"lane_one_target":   "target-a",
-		"lane_two_id":       "secondary",
-		"lane_two_provider": "provider-b",
-		"lane_two_model":    "model-b",
-		"lane_two_target":   "target-b",
-		"synthesis_target":  "custom-review-synthesis",
-	}})
+	plan, _, _, err := buildRecipeApplyPlan(recipe, Options{Vars: vars})
 	if err != nil {
 		t.Fatalf("buildRecipeApplyPlan: %v", err)
 	}
@@ -254,8 +247,17 @@ func TestBuildRecipeApplyPlanReviewQuorumSubstitutesSynthesisTarget(t *testing.T
 	if synthesisNode == nil {
 		t.Fatal("synthesis node missing")
 	}
-	if got := synthesisNode.Metadata["gc.run_target"]; got != "custom-review-synthesis" {
-		t.Fatalf("synthesis gc.run_target = %q, want custom-review-synthesis", got)
+	if got := synthesisNode.Metadata[beadmeta.KindMetadataKey]; got != "review-quorum-finalize" {
+		t.Fatalf("synthesis gc.kind = %q, want review-quorum-finalize", got)
+	}
+	for key, variable := range map[string]string{
+		"gc.review_quorum_base_ref": "base_ref",
+		"gc.review_quorum_head_ref": "head_ref",
+		"gc.review_quorum_paths":    "review_paths",
+	} {
+		if got := synthesisNode.Metadata[key]; got != vars[variable] {
+			t.Fatalf("synthesis %s = %q, want %q", key, got, vars[variable])
+		}
 	}
 	wantNodes := map[string]map[string]string{
 		"mol-review-quorum.review-lane-one.attempt.1": {
@@ -286,6 +288,11 @@ func TestBuildRecipeApplyPlanReviewQuorumSubstitutesSynthesisTarget(t *testing.T
 		}
 		if got := node.Metadata["gc.output_json_schema"]; got != "review-quorum.lane.v1" {
 			t.Fatalf("%s gc.output_json_schema = %q, want review-quorum.lane.v1", key, got)
+		}
+		for _, variable := range []string{"base_ref", "head_ref", "review_paths"} {
+			if !strings.Contains(node.Description, vars[variable]) {
+				t.Fatalf("%s description missing substituted %s", key, variable)
+			}
 		}
 	}
 }

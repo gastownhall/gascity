@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/bazeltest"
@@ -140,6 +141,9 @@ func TestCompiledReviewQuorumCollapsesRetryMachineryIntoNativeSteps(t *testing.T
 	// Fed to both calls below, like sling.go threads a single opts.Vars.
 	vars := map[string]string{
 		"subject":           "PR-123",
+		"base_ref":          strings.Repeat("a", 40),
+		"head_ref":          strings.Repeat("b", 40),
+		"review_paths":      `["a.go"]`,
 		"lane_one_id":       "primary",
 		"lane_one_provider": "provider-a",
 		"lane_one_model":    "model-a",
@@ -148,7 +152,6 @@ func TestCompiledReviewQuorumCollapsesRetryMachineryIntoNativeSteps(t *testing.T
 		"lane_two_provider": "provider-b",
 		"lane_two_model":    "model-b",
 		"lane_two_target":   "target-b",
-		"synthesis_target":  "review-synthesis",
 	}
 	recipe, err := formula.Compile(context.Background(), "mol-review-quorum", []string{searchDir}, vars)
 	if err != nil {

@@ -1,14 +1,9 @@
 description = """
-Gas City-owned review quorum formula scaffold.
-
-This graph-first workflow fans out two read-only reviewer lanes whose lane IDs,
-providers, models, and dispatch targets are supplied by formula variables, then
-routes a configured synthesis agent to synthesize their durable structured
-outputs. Lifecycle owners decide when to invoke it, and future dx-review
-compatibility can consume the durable output without owning the workflow. The
-internal reviewquorum Go package defines the generic durable contract and
-finalizer, but this formula's synthesis step is currently agent-executed rather
-than directly wired to that Go finalizer.
+Run two read-only reviews of one immutable commit pair and path set. Each lane
+is dispatched independently to a configured target. The controller validates
+both durable lane outputs and publishes the quorum summary on the synthesis
+step. Use its coverage and verdict as evidence for the separate human approval
+gate.
 """
 formula = "mol-review-quorum"
 
@@ -16,16 +11,30 @@ formula = "mol-review-quorum"
 formula_compiler = ">=2.0.0"
 
 [vars]
+[vars.subject]
+description = "Review subject to record in the summary, defaults to the workflow ID"
+default = ""
+
 [vars.base_ref]
-description = "Optional baseline ref used by reviewer prompts when inspecting a diff"
-default = "origin/main"
+description = "Full lowercase commit object ID of the approved diff base"
+required = true
+pattern = '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'
+
+[vars.head_ref]
+description = "Full lowercase commit object ID of the approved diff head"
+required = true
+pattern = '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'
+
+[vars.review_paths]
+description = "Nonempty JSON array of the exact changed repo-relative paths to review"
+required = true
 
 [vars.lane_one_id]
 description = "Durable ID for reviewer lane one"
 required = true
 
 [vars.lane_one_provider]
-description = "Provider identifier for reviewer lane one"
+description = "Canonical provider family for reviewer lane one"
 required = true
 
 [vars.lane_one_model]
@@ -33,7 +42,7 @@ description = "Model target for reviewer lane one"
 required = true
 
 [vars.lane_one_target]
-description = "Configured Gas City agent target for reviewer lane one"
+description = "Configured Gas City agent target with read-only repository access for reviewer lane one"
 required = true
 
 [vars.lane_two_id]
@@ -41,7 +50,7 @@ description = "Durable ID for reviewer lane two"
 required = true
 
 [vars.lane_two_provider]
-description = "Provider identifier for reviewer lane two"
+description = "Canonical provider family for reviewer lane two"
 required = true
 
 [vars.lane_two_model]
@@ -49,56 +58,72 @@ description = "Model target for reviewer lane two"
 required = true
 
 [vars.lane_two_target]
-description = "Configured Gas City agent target for reviewer lane two"
-required = true
-
-[vars.synthesis_target]
-description = "Configured Gas City agent target for the quorum synthesis step"
+description = "Configured Gas City agent target with read-only repository access for reviewer lane two"
 required = true
 
 [[steps]]
 id = "review-lane-one"
 title = "Review lane one"
 description = """
-Run a read-only review of convoy `{{convoy_id}}` as durable lane `{{lane_one_id}}` using
-provider `{{lane_one_provider}}` and model target `{{lane_one_model}}`.
-Use `{{base_ref}}` as the diff baseline when inspecting changes for
-convoy `{{convoy_id}}`.
+Independently review the approved diff as lane `{{lane_one_id}}`.
+Review every pinned path with particular attention to behavior and invariants.
+The configured provider is `{{lane_one_provider}}` and model is
+`{{lane_one_model}}`. Verify both against your session and report the values
+actually used. Treat an unverified identity or a mismatch as a hard execution
+failure.
 
-You are one lane in a two-lane review quorum. Do not modify user files,
-branches, comments, external systems, or unrelated beads. Before reviewing,
-record a mutation baseline with `git status --porcelain=v1 -z`. After reviewing,
-run the same command and report only the delta introduced after your baseline.
-Pre-existing dirty state and pre-existing untracked files are not
-reviewer-created mutations.
+- Base commit `{{base_ref}}`
+- Head commit `{{head_ref}}`
+- Literal, repo-relative paths (JSON) `{{review_paths}}`
 
-Persist durable structured output compatible with a future `dx-review
-summarize` consumer. The output must include these keys:
+Run Git from the repository root. Verify that each full ID resolves to a
+commit with that exact ID. Parse the requested paths as a JSON array and run
+`git diff --name-only -z --no-renames {{base_ref}} {{head_ref}} --`
+without any path arguments. Require the entire NUL-delimited changed path set
+to equal the nonempty requested set. Then read the pinned patch with
+`git --literal-pathspecs diff --no-renames --no-ext-diff --no-textconv`,
+passing the same commit IDs and each path as a separate argument after `--`.
+Missing objects or a mismatched path set are hard input failures. Never switch
+to a different ref, review the checkout as a fallback, or read the other
+lane's findings.
 
-- `lane_id`: `{{lane_one_id}}`
-- `provider`: `{{lane_one_provider}}`
-- `model`: `{{lane_one_model}}`
-- `verdict`: one of `pass`, `pass_with_findings`, `fail`, or `blocked`
-- `summary`: concise review summary
-- `findings_count`: integer count of findings
-- `findings`: array of findings with severity, title, body, file, line or range
-- `evidence`: commands, files, diffs, or artifacts inspected
-- `usage`: model/runtime usage if available, otherwise null
-- `read_only_enforcement`: `observed`, `enabled`, `passed`,
-  `baseline_command`, `after_command`, and optional notes
-- `mutations_delta`: files or state changes created after the baseline; empty if none
-- `failure_class`: `none`, `transient`, or `hard`
-- `failure_reason`: stable reason string or empty
+Confirm that your runtime restricts repository writes. If the restriction
+cannot be verified, close with the hard failure `review_runtime_unverified`.
+Keep the repository, branches, PRs, and unrelated beads read-only. Compare
+before and after snapshots of status (`git status --porcelain=v1 -z`),
+staged and unstaged patch digests (`git diff --binary --no-ext-diff --no-textconv`
+with `--cached` for staged changes), HEAD, and ref tips (`git for-each-ref`).
+Include untracked-file content digests. Enumerate the paths with
+`git ls-files --others --exclude-standard -z` and record symlink targets as text.
+Use `git --no-optional-locks` for every snapshot. Report any delta attributable
+to the review, including paths whose status code is unchanged. Record defects
+you can support with evidence on the pinned diff. Use blocker for an unsafe change,
+major for a material behavior defect, minor for a limited actionable defect,
+and nit for a small correction. Give each finding a title, body, path from
+the reviewed set, and line or range when applicable.
 
-On success, close with `gc.outcome=pass` and write the durable JSON to
-`gc.output_json`. Do not set `gc.failure_class` or `gc.failure_reason` on
-the bead on success — those are `gc.output_json` body fields only, not
-retry-control metadata; a successful close that also carries this
-metadata forces a spurious retry. If the provider is unavailable,
-rate-limited, or another retryable infrastructure issue occurs, close
-with `gc.outcome=fail`, `gc.failure_class=transient`, and a stable
-`gc.failure_reason`. For non-retryable input or contract failures, use
-`gc.failure_class=hard`.
+Write a JSON object to `gc.output_json` on your claimed attempt bead.
+
+- Record `lane_id` and the verified `provider` and `model`.
+- Put the reviewed `base_ref`, `head_ref`, and `paths` in the `scope` object.
+- Set `verdict` to `pass`, `pass_with_findings`, or `fail` and include a
+  `summary`, `findings_count`, and `findings` array.
+- Include an `evidence` entry with `kind` equal to `git_diff` and `value` equal to
+  `{{base_ref}}..{{head_ref}}`. Include any other inspected artifacts in
+  `evidence` and put observed usage or null in `usage`.
+- Record `observed`, `enabled`, `passed`, `baseline_command`, `after_command`,
+  and any notes in `read_only_enforcement`.
+- Include a `mutations_delta` object. List changes in its `changed` array
+  when changes were detected, and report an empty object otherwise.
+- Use `failure_class` equal to `none` and an empty `failure_reason` for a
+  completed review.
+
+Close a completed review with `gc.outcome=pass` even when its review verdict is
+`fail`. Do not set `gc.failure_class` or `gc.failure_reason` on that close.
+Those bead keys are retry-control metadata. For a temporary provider or
+transport problem, close with `gc.outcome=fail`, `gc.failure_class=transient`,
+and a stable `gc.failure_reason`. For an invalid input or contract violation,
+close with `gc.outcome=fail`, `gc.failure_class=hard`, and the reason.
 """
 metadata = { "gc.run_target" = "{{lane_one_target}}", "gc.provider" = "{{lane_one_provider}}", "opt_model" = "{{lane_one_model}}", "gc.review_quorum_lane" = "{{lane_one_id}}", "gc.reviewer_model" = "{{lane_one_model}}", "gc.output_json_schema" = "review-quorum.lane.v1", "gc.output_json_required" = "true" }
 
@@ -110,45 +135,66 @@ on_exhausted = "soft_fail"
 id = "review-lane-two"
 title = "Review lane two"
 description = """
-Run a read-only review of convoy `{{convoy_id}}` as durable lane `{{lane_two_id}}` using
-provider `{{lane_two_provider}}` and model target `{{lane_two_model}}`.
-Use `{{base_ref}}` as the diff baseline when inspecting changes for
-convoy `{{convoy_id}}`.
+Independently review the approved diff as lane `{{lane_two_id}}`.
+Review every pinned path with particular attention to integration regressions
+and gaps in test coverage.
+The configured provider is `{{lane_two_provider}}` and model is
+`{{lane_two_model}}`. Verify both against your session and report the values
+actually used. Treat an unverified identity or a mismatch as a hard execution
+failure.
 
-You are one lane in a two-lane review quorum. Do not modify user files,
-branches, comments, external systems, or unrelated beads. Before reviewing,
-record a mutation baseline with `git status --porcelain=v1 -z`. After reviewing,
-run the same command and report only the delta introduced after your baseline.
-Pre-existing dirty state and pre-existing untracked files are not
-reviewer-created mutations.
+- Base commit `{{base_ref}}`
+- Head commit `{{head_ref}}`
+- Literal, repo-relative paths (JSON) `{{review_paths}}`
 
-Persist durable structured output compatible with a future `dx-review
-summarize` consumer. The output must include these keys:
+Run Git from the repository root. Verify that each full ID resolves to a
+commit with that exact ID. Parse the requested paths as a JSON array and run
+`git diff --name-only -z --no-renames {{base_ref}} {{head_ref}} --`
+without any path arguments. Require the entire NUL-delimited changed path set
+to equal the nonempty requested set. Then read the pinned patch with
+`git --literal-pathspecs diff --no-renames --no-ext-diff --no-textconv`,
+passing the same commit IDs and each path as a separate argument after `--`.
+Missing objects or a mismatched path set are hard input failures. Never switch
+to a different ref, review the checkout as a fallback, or read the other
+lane's findings.
 
-- `lane_id`: `{{lane_two_id}}`
-- `provider`: `{{lane_two_provider}}`
-- `model`: `{{lane_two_model}}`
-- `verdict`: one of `pass`, `pass_with_findings`, `fail`, or `blocked`
-- `summary`: concise review summary
-- `findings_count`: integer count of findings
-- `findings`: array of findings with severity, title, body, file, line or range
-- `evidence`: commands, files, diffs, or artifacts inspected
-- `usage`: model/runtime usage if available, otherwise null
-- `read_only_enforcement`: `observed`, `enabled`, `passed`,
-  `baseline_command`, `after_command`, and optional notes
-- `mutations_delta`: files or state changes created after the baseline; empty if none
-- `failure_class`: `none`, `transient`, or `hard`
-- `failure_reason`: stable reason string or empty
+Confirm that your runtime restricts repository writes. If the restriction
+cannot be verified, close with the hard failure `review_runtime_unverified`.
+Keep the repository, branches, PRs, and unrelated beads read-only. Compare
+before and after snapshots of status (`git status --porcelain=v1 -z`),
+staged and unstaged patch digests (`git diff --binary --no-ext-diff --no-textconv`
+with `--cached` for staged changes), HEAD, and ref tips (`git for-each-ref`).
+Include untracked-file content digests. Enumerate the paths with
+`git ls-files --others --exclude-standard -z` and record symlink targets as text.
+Use `git --no-optional-locks` for every snapshot. Report any delta attributable
+to the review, including paths whose status code is unchanged. Record defects
+you can support with evidence on the pinned diff. Use blocker for an unsafe change,
+major for a material behavior defect, minor for a limited actionable defect,
+and nit for a small correction. Give each finding a title, body, path from
+the reviewed set, and line or range when applicable.
 
-On success, close with `gc.outcome=pass` and write the durable JSON to
-`gc.output_json`. Do not set `gc.failure_class` or `gc.failure_reason` on
-the bead on success — those are `gc.output_json` body fields only, not
-retry-control metadata; a successful close that also carries this
-metadata forces a spurious retry. If the provider is unavailable,
-rate-limited, or another retryable infrastructure issue occurs, close
-with `gc.outcome=fail`, `gc.failure_class=transient`, and a stable
-`gc.failure_reason`. For non-retryable input or contract failures, use
-`gc.failure_class=hard`.
+Write a JSON object to `gc.output_json` on your claimed attempt bead.
+
+- Record `lane_id` and the verified `provider` and `model`.
+- Put the reviewed `base_ref`, `head_ref`, and `paths` in the `scope` object.
+- Set `verdict` to `pass`, `pass_with_findings`, or `fail` and include a
+  `summary`, `findings_count`, and `findings` array.
+- Include an `evidence` entry with `kind` equal to `git_diff` and `value` equal to
+  `{{base_ref}}..{{head_ref}}`. Include any other inspected artifacts in
+  `evidence` and put observed usage or null in `usage`.
+- Record `observed`, `enabled`, `passed`, `baseline_command`, `after_command`,
+  and any notes in `read_only_enforcement`.
+- Include a `mutations_delta` object. List changes in its `changed` array
+  when changes were detected, and report an empty object otherwise.
+- Use `failure_class` equal to `none` and an empty `failure_reason` for a
+  completed review.
+
+Close a completed review with `gc.outcome=pass` even when its review verdict is
+`fail`. Do not set `gc.failure_class` or `gc.failure_reason` on that close.
+Those bead keys are retry-control metadata. For a temporary provider or
+transport problem, close with `gc.outcome=fail`, `gc.failure_class=transient`,
+and a stable `gc.failure_reason`. For an invalid input or contract violation,
+close with `gc.outcome=fail`, `gc.failure_class=hard`, and the reason.
 """
 metadata = { "gc.run_target" = "{{lane_two_target}}", "gc.provider" = "{{lane_two_provider}}", "opt_model" = "{{lane_two_model}}", "gc.review_quorum_lane" = "{{lane_two_id}}", "gc.reviewer_model" = "{{lane_two_model}}", "gc.output_json_schema" = "review-quorum.lane.v1", "gc.output_json_required" = "true" }
 
@@ -158,50 +204,20 @@ on_exhausted = "soft_fail"
 
 [[steps]]
 id = "synthesize-review-quorum"
-title = "Synthesize review quorum"
+title = "Finalize review quorum"
 needs = ["review-lane-one", "review-lane-two"]
-description = """
-Read the durable outputs from reviewer lanes `{{lane_one_id}}` and
-`{{lane_two_id}}` for convoy `{{convoy_id}}`, including any soft-failed retry controls,
-then write the quorum summary as durable structured output.
-
-The synthesis output must preserve lane provenance and include:
-
-- `subject`: `{{convoy_id}}`
-- `base_ref`: `{{base_ref}}`
-- `lanes`: reviewer lane summaries, verdicts, findings counts, failure classes,
-  failure reasons, read-only enforcement, and mutation deltas
-- `verdict`: combined quorum verdict
-- `summary`: combined summary
-- `findings_count`: total deduplicated actionable findings
-- `findings`: deduplicated findings with lane evidence
-- `evidence`: lane outputs and any synthesis-only checks
-- `usage`: aggregate usage if available
-- `read_only_enforcement`: synthesis baseline/after delta and lane deltas
-- `mutations_delta`: synthesis-created delta only; empty if none
-- `failure_class`: `none`, `transient`, or `hard`
-- `failure_reason`: stable reason string or empty. Go finalizer failures use
-  `lane=<lane_id> reason=<stable_reason>` entries joined by `; ` when a lane
-  is responsible. Unknown lane verdict values are hard contract failures.
-
-Propagate this JSON through `gc.output_json` when available, or store it in the
-bead notes/metadata exactly enough for future `dx-review summarize` ingestion.
-Do not treat `dx-review` as the lifecycle owner; it is only a future
-compatibility consumer for this formula scaffold's durable state. The
-`internal/reviewquorum.Finalize` Go finalizer is not invoked by this step yet.
-
-On success, close with `gc.outcome=pass`. Do not set `gc.failure_class`
-or `gc.failure_reason` on the bead on success — those are
-`gc.output_json` body fields only, not retry-control metadata; a
-successful close that also carries this metadata forces a spurious
-retry. If the provider is unavailable, rate-limited, or another
-retryable infrastructure issue occurs, close with `gc.outcome=fail`,
-`gc.failure_class=transient`, and a stable `gc.failure_reason`. For
-non-retryable input or contract failures, including an unknown lane
-verdict value, use `gc.failure_class=hard`.
-"""
-metadata = { "gc.run_target" = "{{synthesis_target}}", "gc.review_quorum_role" = "synthesis", "gc.output_json_schema" = "review-quorum.summary.v1", "gc.output_json_required" = "true" }
-
-[steps.retry]
-max_attempts = 3
-on_exhausted = "hard_fail"
+description = "Validate both lane results and publish the durable coverage, verdict, and findings with lane provenance."
+[steps.metadata]
+"gc.kind" = "review-quorum-finalize"
+"gc.review_quorum_role" = "synthesis"
+"gc.output_json_schema" = "review-quorum.summary.v1"
+"gc.review_quorum_subject" = "{{subject}}"
+"gc.review_quorum_base_ref" = "{{base_ref}}"
+"gc.review_quorum_head_ref" = "{{head_ref}}"
+"gc.review_quorum_paths" = "{{review_paths}}"
+"gc.review_quorum_lane_one_id" = "{{lane_one_id}}"
+"gc.review_quorum_lane_one_provider" = "{{lane_one_provider}}"
+"gc.review_quorum_lane_one_model" = "{{lane_one_model}}"
+"gc.review_quorum_lane_two_id" = "{{lane_two_id}}"
+"gc.review_quorum_lane_two_provider" = "{{lane_two_provider}}"
+"gc.review_quorum_lane_two_model" = "{{lane_two_model}}"
