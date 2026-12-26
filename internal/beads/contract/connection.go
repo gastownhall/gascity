@@ -1207,14 +1207,39 @@ func contractPIDAlive(pid int) bool {
 	return pidutil.Alive(pid)
 }
 
+// contractDialTimeouts is the dial budget of each contractPortReachable
+// attempt. A healthy server answers within the first one, so it costs what a
+// single dial did; the later ones run only after a dial that timed out. The
+// last one is long enough to cover a kernel SYN retransmit (1s).
+var contractDialTimeouts = []time.Duration{250 * time.Millisecond, time.Second, 2 * time.Second}
+
+// contractDial is the dial contractPortReachable uses. Tests replace it to
+// produce dial errors a real socket cannot produce on demand.
+var contractDial = net.DialTimeout
+
+// contractPortReachable reports whether host:port accepts a TCP connection.
+// A dial that times out does not show that nobody is listening: a loaded host
+// with a full accept queue drops the SYN. On a local host such a dial is retried
+// with a longer budget. A refused connection is final, and a remote host gets one
+// attempt, so a dead remote endpoint does not slow every caller down.
 func contractPortReachable(host, port string) bool {
 	if strings.TrimSpace(port) == "" {
 		return false
 	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 250*time.Millisecond)
-	if err != nil {
-		return false
+	timeouts := contractDialTimeouts
+	if !managedCityHostRequiresLocalPID(host) {
+		timeouts = timeouts[:1]
 	}
-	_ = conn.Close()
-	return true
+	for _, timeout := range timeouts {
+		conn, err := contractDial("tcp", net.JoinHostPort(host, port), timeout)
+		if err == nil {
+			_ = conn.Close()
+			return true
+		}
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			return false
+		}
+	}
+	return false
 }
