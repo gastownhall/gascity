@@ -1,6 +1,8 @@
 package main
 
 import (
+	"strings"
+
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
@@ -58,9 +60,12 @@ func doctorLiveSessionNames(cityPath string, cfg *config.City) doctor.LiveSessio
 // orphaned, so the row must not account for it. It lists the rows the way gc session list
 // and the controller do (the type+label union) from the session
 // coordination-class store, so a city that relocates its sessions class is
-// read from that binding. Each call reads afresh, and a failed or partial read
-// is returned as an error, so a check that cannot read the registry says so
-// instead of calling every bead-named session orphaned.
+// read from that binding. The read is live and federated: Live bypasses any
+// CachingStore so a row a cache still holds cannot hide a live runtime from
+// the expected set, and the federated read tier makes a relocated sessions
+// binding answer its rows too. Each call reads afresh, and a failed or partial
+// read is returned as an error, so a check that cannot read the registry says
+// so instead of calling every bead-named session orphaned.
 func doctorSessionRegistry(cityPath string, cfg *config.City) doctor.SessionRegistry {
 	return func() (map[string]string, error) {
 		store, err := openSessionProviderStore(cityPath)
@@ -68,20 +73,24 @@ func doctorSessionRegistry(cityPath string, cfg *config.City) doctor.SessionRegi
 			return nil, err
 		}
 		defer closeBeadStoreHandle(store) //nolint:errcheck // best-effort close of a read-only handle
-		infos, err := cliSessionFrontDoor(store, cfg, cityPath).ListAll(session.ListAllOptions{})
+		infos, err := cliSessionFrontDoor(store, cfg, cityPath).ListAll(session.ListAllOptions{Live: true, TierMode: beads.FederatedReadTier})
 		if err != nil {
 			return nil, err
 		}
 		names := make(map[string]string, len(infos))
 		for _, info := range infos {
-			if info.Closed || info.SessionName == "" {
+			if info.Closed {
+				continue
+			}
+			name := strings.TrimSpace(info.SessionName)
+			if name == "" {
 				continue
 			}
 			template := resolvedSessionTemplateInfo(info, cfg)
 			if findSessionAgentByTemplate(cfg, template) == nil || removedNamedSessionInfo(info, cfg) {
 				continue
 			}
-			names[info.SessionName] = template
+			names[name] = template
 		}
 		return names, nil
 	}
