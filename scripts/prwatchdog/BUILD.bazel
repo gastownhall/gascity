@@ -4,6 +4,9 @@ go_library(
     name = "prwatchdog",
     srcs = [
         "evaluate.go",
+        "github.go",
+        "rewatch.go",
+        "rewatch_github.go",
         "watch.go",
     ],
     importpath = "github.com/gastownhall/gascity/scripts/prwatchdog",
@@ -14,6 +17,10 @@ go_test(
     name = "prwatchdog_test",
     srcs = [
         "evaluate_test.go",
+        "github_test.go",
+        "rewatch_github_test.go",
+        "rewatch_test.go",
+        "rewatch_workflow_policy_test.go",
         "testenv_import_test.go",
         "watch_test.go",
         "workflow_policy_test.go",
