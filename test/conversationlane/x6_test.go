@@ -14,12 +14,14 @@ package conversationlane_test
 // run holds the stream's last injection to its own bound relative to the
 // rest (x6DrainOver) and every notice to a stall ceiling (x6SteadyCeiling);
 // the absolute p99 and max are wall clock on a shared executor, so they gate
-// only under x6PerfEnv, which no CI job sets (#8240). GC_LANE_X6_FULL=1 runs
-// the literal line and logs the measurement.
+// only under x6PerfEnv, which only the nightly X6 perf lane sets (#8240).
+// GC_LANE_X6_FULL=1 runs the literal line and logs the measurement.
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -37,7 +39,7 @@ var x6Principals = []string{"gc:x6-p0", "gc:x6-p1", "gc:x6-p2", "gc:x6-p3", "gc:
 // notice that arrives just after a Take waits for the runtime's next boundary
 // (the 3 s quiescence after the delivery) and the next pass, which the next
 // ring starts within 50 ms of the boundary, or the lane host's wake timed to
-// the boundary when no ring is left: measured p99 3.3-3.5 s (max 3.7 s) with
+// the boundary when no ring is left: measured p99 3.2-3.6 s (max 3.2-4.0 s) with
 // the phase alone in its process, which is why the phases run sequentially
 // and X6 runs before its process's parallel tests (Bazel may still run other
 // actions beside it on the same host). The link wait
@@ -83,24 +85,31 @@ const x6SteadyCeiling = 30 * time.Second
 // every boundary slips (injection gaps of 5-9 s against the 3 s quiescence
 // window, steady p99 up to 11.18 s; 12 merge-queue ejections in the two
 // weeks after #8255 and #8308, each passing on a rerun), so the SLO measured
-// the executor (#8240). No CI job sets it, so no CI job enforces the
-// absolute SLO: the nightly lanes run on the same shared executors. It is a
-// manual measurement, run locally on a host the run owns with nothing
-// beside it (not a shared executor or a shared development box). Bazel
-// defaults to remote execution on the maintainers' hosts, so the command
-// keeps the test local:
+// the executor (#8240). Only the nightly X6 perf lane (nightly.yml, job
+// x6-steady-perf) sets it, on a runner it owns: the job runs the steady phase
+// alone, five times one after another, on the runner's own cores, with the
+// local strategy and no cached result (TestX6PerfGateHasALane keeps a job
+// that sets it and selects this test). TESTING.md's command runs it by hand on a
+// host the run owns with nothing beside it (not a shared executor or a shared
+// development box); Bazel defaults to remote execution on the maintainers'
+// hosts, so the command keeps the test local, and it prints the test's log
+// (a passing run shows no t.Log otherwise):
 //
 //	bazel test --config=ci --config=integration --strategy=TestRunner=local \
-//	  --test_env=GC_LANE_X6_PERF=1 --test_filter='^TestX6FanIn$/^steady$' \
+//	  --local_test_jobs=1 --nocache_test_results --runs_per_test=5 \
+//	  --test_env=GC_LANE_X6_PERF=1 --test_env=GO_TEST_WRAP_TESTV=1 --test_output=all \
+//	  --test_filter='^TestX6FanIn$/^steady$' --test_sharding_strategy=disabled \
 //	  //test/conversationlane:conversationlane_test
 //
 // Every run still logs the figures and asserts what does not measure the
 // host: x6SteadyCeiling, and x6DrainOver, which is relative to the rest's
 // max and so scales with load. The wakes the SLO watched are pinned
-// deterministically by unit tests: the busy re-probe cadence
+// deterministically by unit tests on a fake clock: the busy re-probe cadence
 // (TestLaneHostReprobesBusyRuntimeWithoutRows, TestLaneWorkerNextDelay) and
-// the wake at a boundary's quiescence deadline (#8308's executor, planner
-// and host tests).
+// the wake at a boundary's quiescence deadline: the host's timer and the
+// deadline's pass (TestLaneHostBusyBoundaryWakesAtItsDeadline over laneTestClock),
+// the planner's hint (TestPlanTakeBoundaryHint) and the executor's probe
+// (TestLaneExecProbeBoundaryAt).
 const x6PerfEnv = "GC_LANE_X6_PERF"
 
 // x6GatesSLO reports whether getenv opts this run into the steady phase's
@@ -272,6 +281,13 @@ func (c *laneCity) x6Check(ids []string, phase string, timeout time.Duration) x6
 	slices.Sort(lat.drain)
 	c.assertNoIdentifier(c.ops())
 	c.logTail(phase)
+	if phase == "steady" {
+		// Logged here, not in TestX6FanIn: the steady phase's wall-clock line
+		// and attribution belong to every steady run, and an edit inside that
+		// test's body would make its skipped "full" subtest this change's own.
+		c.t.Log(x6WallClockLine(x6GatesSLO(os.Getenv)))
+		c.logAttribution(phase)
+	}
 	return lat
 }
 
@@ -326,6 +342,149 @@ func (c *laneCity) logTail(phase string) {
 	final := gaps[len(gaps)-1]
 	c.t.Logf("x6 %s tail: sizes %v; gaps %v; final batch %d notices, final gap %s, longest in-stream gap %s, tail %s; last notice to final injection %s",
 		phase, sizes, gaps, sizes[len(sizes)-1], final, longest, (final - longest).Round(time.Millisecond), at[len(at)-1].Sub(lastNotice).Round(time.Millisecond))
+}
+
+// x6LongestGap is the longest spacing of consecutive times in at, in any
+// order: the producers' longest gap between op.CreatedAt, and the largest
+// interval between the fake runtime's invocations. It is zero below two times.
+func x6LongestGap(at []time.Time) time.Duration {
+	sorted := slices.SortedFunc(slices.Values(at), time.Time.Compare)
+	var longest time.Duration
+	for i := 1; i < len(sorted); i++ {
+		longest = max(longest, sorted[i].Sub(sorted[i-1]))
+	}
+	return longest
+}
+
+// x6NoticeAges are the ages, at injectedAt, of an injection's oldest and
+// newest notice: injectedAt less the earliest and the latest op.CreatedAt in
+// created. A notice created after its injection has a negative age, reported
+// as it is.
+func x6NoticeAges(injectedAt time.Time, created []time.Time) (oldest, newest time.Duration) {
+	if len(created) == 0 {
+		return 0, 0
+	}
+	first, last := slices.MinFunc(created, time.Time.Compare), slices.MaxFunc(created, time.Time.Compare)
+	return injectedAt.Sub(first), injectedAt.Sub(last)
+}
+
+// x6InStreamGap is the longest gap between two consecutive injections in at,
+// the final gap excluded (it is the drain's, as logTail's "longest in-stream
+// gap"); the first of equal gaps wins. ok is false below three injections.
+func x6InStreamGap(at []time.Time) (from, to time.Time, ok bool) {
+	var longest time.Duration
+	for i := 0; i+2 < len(at); i++ {
+		if gap := at[i+1].Sub(at[i]); !ok || gap > longest {
+			from, to, longest, ok = at[i], at[i+1], gap, true
+		}
+	}
+	return from, to, ok
+}
+
+// x6Within are the times in at strictly between from and to.
+func x6Within(at []time.Time, from, to time.Time) []time.Time {
+	var out []time.Time
+	for _, t := range at {
+		if t.After(from) && t.Before(to) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// x6InvocationTimes reads the time of each invocation in the fake runtime's
+// ops.jsonl, in file order. A last line that does not parse is one being
+// appended and is left for the next read; any other line that does not is an
+// error.
+func x6InvocationTimes(data []byte) ([]time.Time, error) {
+	lines := strings.Split(string(data), "\n")
+	var out []time.Time
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var inv struct {
+			At string `json:"at"`
+		}
+		err := json.Unmarshal([]byte(line), &inv)
+		var at time.Time
+		if err == nil {
+			at, err = time.Parse(time.RFC3339Nano, inv.At)
+		}
+		if err != nil {
+			if i == len(lines)-1 {
+				continue
+			}
+			return nil, fmt.Errorf("invocation line %d %q: %w", i+1, line, err)
+		}
+		out = append(out, at)
+	}
+	return out, nil
+}
+
+// x6WallClockLine names the steady phase's wall-clock assertion, its two
+// limits and whether this run asserts it.
+func x6WallClockLine(gated bool) string {
+	state := fmt.Sprintf("not asserted (%s is not 1)", x6PerfEnv)
+	if gated {
+		state = fmt.Sprintf("asserted (%s=1)", x6PerfEnv)
+	}
+	return fmt.Sprintf("x6 steady wall-clock line: p99 <= %s and max <= %s, %s", x6SteadyP99, x6SteadyMax, state)
+}
+
+// x6AttributionLine is the attribution line of a phase's log: the producers'
+// longest gap between op.CreatedAt; then, from the injections' times at, the
+// longest in-stream gap with the invocations inside it, and the largest
+// interval between invocations from the first injection to the last. Below
+// three injections there is no in-stream gap and it says so.
+func x6AttributionLine(phase string, producers, at, invocations []time.Time) string {
+	gap := x6LongestGap(producers).Round(time.Millisecond)
+	from, to, ok := x6InStreamGap(at)
+	if !ok {
+		return fmt.Sprintf("x6 %s attribution: producers' longest gap %s; %d injections, no in-stream gap", phase, gap, len(at))
+	}
+	return fmt.Sprintf("x6 %s attribution: producers' longest gap %s; longest in-stream gap %s holds %d invocations; largest interval between invocations %s",
+		phase, gap, to.Sub(from).Round(time.Millisecond), len(x6Within(invocations, from, to)),
+		x6LongestGap(x6Within(invocations, at[0], at[len(at)-1])).Round(time.Millisecond))
+}
+
+// logAttribution logs what the steady phase's latency is made of, as numbers,
+// for every run: per injection the notices it carried and the age at injection
+// of its oldest and newest notice, then x6AttributionLine. It is a diagnostic:
+// a runtime invocation log it cannot read or parse is logged, never a failure.
+func (c *laneCity) logAttribution(phase string) {
+	c.t.Helper()
+	prefix := "x6 " + phase + " "
+	created := map[string]time.Time{}
+	var producers []time.Time
+	for _, op := range c.ops() {
+		if strings.HasPrefix(op.Payload, prefix) {
+			created[op.Payload] = op.CreatedAt
+			producers = append(producers, op.CreatedAt)
+		}
+	}
+	var at []time.Time
+	for i, d := range deliveriesOf(c.deliveries(), prefix) {
+		injectedAt := d.at(c.t)
+		at = append(at, injectedAt)
+		var times []time.Time
+		for _, payload := range injectedPayloads(d.Text) {
+			times = append(times, created[payload])
+		}
+		oldest, newest := x6NoticeAges(injectedAt, times)
+		c.t.Logf("x6 %s injection %d: %d notices, oldest %s newest %s at injection", phase, i, len(times), oldest.Round(time.Millisecond), newest.Round(time.Millisecond))
+	}
+	data, err := os.ReadFile(filepath.Join(c.state, "ops.jsonl"))
+	if err != nil {
+		c.t.Logf("x6 %s attribution: reading the runtime's invocation log: %v", phase, err)
+		return
+	}
+	invocations, err := x6InvocationTimes(data)
+	if err != nil {
+		c.t.Logf("x6 %s attribution: %v", phase, err)
+		return
+	}
+	c.t.Log(x6AttributionLine(phase, producers, at, invocations))
 }
 
 // TestX6FanIn runs its phases one after another, never in parallel: the
@@ -487,6 +646,236 @@ func TestX6Assess(t *testing.T) {
 			}
 			if tc.maxWant != 0 && a.max != tc.maxWant {
 				t.Errorf("max = %s, want %s", a.max, tc.maxWant)
+			}
+		})
+	}
+}
+
+// x6At is a time x ms after a fixed origin, for the attribution tables.
+func x6At(ms int) time.Time {
+	return time.Date(2026, 11, 12, 9, 0, 0, 0, time.UTC).Add(time.Duration(ms) * time.Millisecond)
+}
+
+// x6Ats maps x6At over ms.
+func x6Ats(ms ...int) []time.Time {
+	out := make([]time.Time, len(ms))
+	for i, m := range ms {
+		out[i] = x6At(m)
+	}
+	return out
+}
+
+// TestX6LongestGap pins the longest spacing of consecutive times, in any input
+// order: the producers' longest gap between op.CreatedAt, and the largest
+// interval between the fake runtime's invocations.
+func TestX6LongestGap(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		at   []time.Time
+		want time.Duration
+	}{
+		{"none", nil, 0},
+		{"one", x6Ats(100), 0},
+		{"even pacing", x6Ats(0, 50, 100, 150), 50 * time.Millisecond},
+		{"one stall", x6Ats(0, 50, 100, 2100, 2150), 2 * time.Second},
+		{"unsorted", x6Ats(2150, 0, 2100, 50, 100), 2 * time.Second},
+		{"a tie", x6Ats(0, 50, 100), 50 * time.Millisecond},
+		{"the stall at the end", x6Ats(0, 50, 5050), 5 * time.Second},
+		{"the stall at the start", x6Ats(0, 5000, 5050), 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := slices.Clone(tc.at)
+			if got := x6LongestGap(tc.at); got != tc.want {
+				t.Errorf("x6LongestGap = %s, want %s", got, tc.want)
+			}
+			if !slices.Equal(tc.at, before) {
+				t.Errorf("x6LongestGap reordered its input: %v, was %v", tc.at, before)
+			}
+		})
+	}
+}
+
+// TestX6NoticeAges pins the age of an injection's oldest and newest notice at
+// the moment it was injected, from the notices' op.CreatedAt in any order.
+func TestX6NoticeAges(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		created        []time.Time
+		oldest, newest time.Duration
+	}{
+		{"none", nil, 0, 0},
+		{"one notice", x6Ats(1000), 2 * time.Second, 2 * time.Second},
+		{"a batch", x6Ats(100, 600, 1500, 3000), 2900 * time.Millisecond, 0},
+		{"unsorted", x6Ats(3000, 100, 1500), 2900 * time.Millisecond, 0},
+		{"the newest just before", x6Ats(0, 2999), 3 * time.Second, time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldest, newest := x6NoticeAges(x6At(3000), tc.created)
+			if oldest != tc.oldest || newest != tc.newest {
+				t.Errorf("x6NoticeAges = %s, %s; want %s, %s", oldest, newest, tc.oldest, tc.newest)
+			}
+		})
+	}
+	t.Run("a notice created after its injection", func(t *testing.T) {
+		// Clocks are the host's own, so this does not happen; a negative age
+		// is reported as it is, not clamped.
+		oldest, newest := x6NoticeAges(x6At(1000), x6Ats(900, 1100))
+		if oldest != 100*time.Millisecond || newest != -100*time.Millisecond {
+			t.Errorf("x6NoticeAges = %s, %s; want 100ms, -100ms", oldest, newest)
+		}
+	})
+}
+
+// TestX6InStreamGap pins which gap is the longest in-stream one: the final gap
+// is the drain's, so it never counts, as logTail's "longest in-stream gap".
+func TestX6InStreamGap(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		at       []time.Time
+		from, to int
+		ok       bool
+	}{
+		{"none", nil, 0, 0, false},
+		{"one injection", x6Ats(0), 0, 0, false},
+		{"two: only the final gap", x6Ats(0, 3000), 0, 0, false},
+		{"three: the one in-stream gap", x6Ats(0, 3000, 9000), 0, 3000, true},
+		{"the longest in-stream gap", x6Ats(0, 3000, 9000, 12000, 15000), 3000, 9000, true},
+		{"the final gap is longer", x6Ats(0, 3000, 6100, 20000), 3000, 6100, true},
+		{"a tie keeps the first", x6Ats(0, 3000, 6000, 9000), 0, 3000, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			from, to, ok := x6InStreamGap(tc.at)
+			if ok != tc.ok {
+				t.Fatalf("x6InStreamGap ok = %v, want %v", ok, tc.ok)
+			}
+			if ok && (!from.Equal(x6At(tc.from)) || !to.Equal(x6At(tc.to))) {
+				t.Errorf("x6InStreamGap = %s..%s, want %s..%s", from, to, x6At(tc.from), x6At(tc.to))
+			}
+		})
+	}
+}
+
+// TestX6Within pins the times strictly inside a window, its edges out. The
+// call an injection makes lands just before the injection's own time (the fake
+// runtime stamps the delivery after the invocation), so the call of the
+// injection that closes a gap is inside it and that of the one that opens it
+// is not.
+func TestX6Within(t *testing.T) {
+	at := x6Ats(0, 1000, 3000, 3000, 5000, 6000, 9000)
+	for _, tc := range []struct {
+		name     string
+		from, to int
+		want     int
+	}{
+		{"the gap", 3000, 9000, 2},
+		{"the edges are out", 1000, 5000, 2},
+		{"an empty window", 6000, 6000, 0},
+		{"an inverted window", 9000, 3000, 0},
+		{"a window with nothing", 6000, 9000, 0},
+		{"the whole stream", -1, 10000, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := x6Within(at, x6At(tc.from), x6At(tc.to))
+			if len(got) != tc.want {
+				t.Errorf("x6Within(%d, %d) = %v, want %d times", tc.from, tc.to, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestX6InvocationTimes pins the read of the fake runtime's ops.jsonl: every
+// line's `at`, in file order; a line being appended is the next read's, and a
+// complete line that is not an invocation is an error.
+func TestX6InvocationTimes(t *testing.T) {
+	line := func(at, op string) string {
+		return `{"at":"` + at + `","pid":1,"ppid":2,"op":"` + op + `"}` + "\n"
+	}
+	for _, tc := range []struct {
+		name    string
+		data    string
+		want    []time.Time
+		wantErr bool
+	}{
+		{"empty", "", nil, false},
+		{
+			"two lines", line("2026-11-12T09:00:00.5Z", "protocol") + line("2026-11-12T09:00:01Z", "nudge"),
+			[]time.Time{x6At(500), x6At(1000)},
+			false,
+		},
+		{
+			"a trailing partial line", line("2026-11-12T09:00:00Z", "nudge") + `{"at":"2026-11-12T09:00:0`,
+			[]time.Time{x6At(0)},
+			false,
+		},
+		{
+			"a blank line", line("2026-11-12T09:00:00Z", "nudge") + "\n" + line("2026-11-12T09:00:02Z", "nudge"),
+			[]time.Time{x6At(0), x6At(2000)},
+			false,
+		},
+		{"a bad time", line("yesterday", "nudge"), nil, true},
+		{"a bad line", "not json\n" + line("2026-11-12T09:00:00Z", "nudge"), nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := x6InvocationTimes([]byte(tc.data))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("x6InvocationTimes error = %v, want error %v", err, tc.wantErr)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("x6InvocationTimes = %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if !got[i].Equal(tc.want[i]) {
+					t.Errorf("time %d = %s, want %s", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+// TestX6WallClockLine pins the line that names the wall-clock assertion, its
+// two limits and whether the gate is on.
+func TestX6WallClockLine(t *testing.T) {
+	for _, tc := range []struct {
+		gated bool
+		want  string
+	}{
+		{true, "x6 steady wall-clock line: p99 <= 5s and max <= 7s, asserted (GC_LANE_X6_PERF=1)"},
+		{false, "x6 steady wall-clock line: p99 <= 5s and max <= 7s, not asserted (GC_LANE_X6_PERF is not 1)"},
+	} {
+		if got := x6WallClockLine(tc.gated); got != tc.want {
+			t.Errorf("x6WallClockLine(%v) = %q, want %q", tc.gated, got, tc.want)
+		}
+	}
+}
+
+// TestX6AttributionLine pins how the attribution line composes its helpers:
+// the producers' longest gap, the longest in-stream gap between injections
+// with the invocations inside it, and the largest interval between invocations
+// from the first injection to the last.
+func TestX6AttributionLine(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		producers, at, invocated []time.Time
+		want                     string
+	}{
+		{
+			"an in-stream gap",
+			x6Ats(0, 50, 100, 2100),
+			x6Ats(1000, 4000, 7000, 8000),
+			x6Ats(1000, 1500, 2000, 3900, 4000, 5000, 8500),
+			"x6 steady attribution: producers' longest gap 2s; longest in-stream gap 3s holds 3 invocations; largest interval between invocations 1.9s",
+		},
+		{
+			"fewer than three injections",
+			x6Ats(0, 50, 100, 2100),
+			x6Ats(0, 3000),
+			x6Ats(500),
+			"x6 steady attribution: producers' longest gap 2s; 2 injections, no in-stream gap",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := x6AttributionLine("steady", tc.producers, tc.at, tc.invocated); got != tc.want {
+				t.Errorf("x6AttributionLine = %q, want %q", got, tc.want)
 			}
 		})
 	}
