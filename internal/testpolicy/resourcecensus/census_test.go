@@ -2632,44 +2632,64 @@ func TestTrackedListingsWalkRootInsideAnotherRepository(t *testing.T) {
 	t.Parallel()
 
 	outer := t.TempDir()
-	root := filepath.Join(outer, "bazel-out", "gc_test.runfiles", "_main")
-	for _, dir := range []string{
-		filepath.Join(outer, ".git", "objects"),
-		filepath.Join(outer, ".git", "refs"),
-		filepath.Join(root, "cmd", "gc"),
-	} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for path, body := range map[string]string{
-		filepath.Join(outer, ".git", "HEAD"):        "ref: refs/heads/main\n",
-		filepath.Join(root, "cmd", "gc", "main.go"): "package main\n",
-		filepath.Join(root, "Makefile"):             "test:\n",
-	} {
-		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// With no repository above root, git fails and both listings walk anyway:
-	// the fixture proves nothing unless git accepts outer as a repository.
-	if _, err := gitLsFiles(outer); err != nil {
-		t.Fatalf("git does not accept the fixture's outer repository: %v", err)
-	}
+	writeEmptyRepository(t, outer)
+	requireWalkedListings(t, filepath.Join(outer, "bazel-out", "gc_test.runfiles", "_main"))
+}
 
+// TestTrackedListingsWalkRootDespiteExportedGitDir: a git hook exports GIT_DIR
+// to everything it runs, and git then answers for that repository from any
+// directory, with the same empty success.
+func TestTrackedListingsWalkRootDespiteExportedGitDir(t *testing.T) {
+	other := t.TempDir()
+	writeEmptyRepository(t, other)
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	requireWalkedListings(t, t.TempDir())
+}
+
+// writeEmptyRepository makes dir a git repository that tracks nothing. HEAD,
+// objects and refs are all git needs to accept one.
+func writeEmptyRepository(t *testing.T, dir string) {
+	t.Helper()
+	for _, sub := range []string{"objects", "refs"} {
+		if err := os.MkdirAll(filepath.Join(dir, ".git", sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// If git rejected the fixture, the listings would walk with or without the
+	// repository in the way, and the tests above would prove nothing.
+	if _, err := gitLsFiles(dir); err != nil {
+		t.Fatalf("git does not accept the fixture repository: %v", err)
+	}
+}
+
+// requireWalkedListings writes source under root, which no repository tracks,
+// and requires both tracked-file listings to find it.
+func requireWalkedListings(t *testing.T, root string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(root, "cmd", "gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"cmd/gc/main.go", "Makefile"} {
+		if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(name)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	goFiles, err := TrackedGoFiles(root)
 	if err != nil {
 		t.Fatalf("TrackedGoFiles: %v", err)
 	}
 	if want := []string{"cmd/gc/main.go"}; !slices.Equal(goFiles, want) {
-		t.Errorf("TrackedGoFiles(untracked root inside a repository) = %v, want %v", goFiles, want)
+		t.Errorf("TrackedGoFiles = %v, want %v", goFiles, want)
 	}
 	buildFiles, err := trackedBuildTargetFiles(root)
 	if err != nil {
 		t.Fatalf("trackedBuildTargetFiles: %v", err)
 	}
 	if want := []string{"Makefile"}; !slices.Equal(buildFiles, want) {
-		t.Errorf("trackedBuildTargetFiles(untracked root inside a repository) = %v, want %v", buildFiles, want)
+		t.Errorf("trackedBuildTargetFiles = %v, want %v", buildFiles, want)
 	}
 }
 
