@@ -21,6 +21,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // censusCountingStore counts the census reads a containment check makes of
@@ -198,8 +199,17 @@ func TestOneShotWaitersRefuseTransientlyBehindASlowHolder(t *testing.T) {
 
 	const waiters = 4
 	for i := range waiters {
-		var log bytes.Buffer
-		report := checkInfraClassConvergenceWith(cityPath, cfg, "gc", &log, storageBootGateOpts{lease: true})
+		// The bound is the assertion: a waiter returns once its own short wait
+		// is over, not when the holder's census ends, which here is never
+		// until the test releases it.
+		got := make(chan infraMigrationReport, 1)
+		go func() { got <- oneShotContainmentCheck(cityPath, cfg) }()
+		var report infraMigrationReport
+		select {
+		case report = <-got:
+		case <-time.After(testutil.GoroutineRaceTimeout):
+			t.Fatalf("waiter %d was still blocked %s after reaching a lock held past its %s wait: it waited on the holder's census instead of refusing", i, testutil.GoroutineRaceTimeout, containmentVerdictLockWait)
+		}
 		if report.Outcome != infraMigrationUncheckable || !report.Transient {
 			t.Fatalf("waiter %d behind a census past the wait = %s (transient %v), want a transient refusal", i, report.Outcome, report.Transient)
 		}

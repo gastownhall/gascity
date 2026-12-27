@@ -542,6 +542,13 @@ func TestStrandRecheckRemoteBacksOffAfterAFailedTick(t *testing.T) {
 	if got, want := s.nextInterval(), strandRecheckNextInterval(s.lastCheckDuration); got != want {
 		t.Fatalf("after a failed tick nextInterval = %s, want the adaptive %s (no refresh-ahead)", got, want)
 	}
+	// A slow failed attempt is where the two differ: three minutes failing
+	// waits the adaptive half hour, not the three-minute refresh-ahead.
+	const slowFailure = 3 * time.Minute
+	s.lastCheckDuration = slowFailure
+	if got, want := s.nextInterval(), strandRecheckNextInterval(slowFailure); got != want || got <= strandRecheckRefreshAhead(slowFailure) {
+		t.Fatalf("after a %s failed tick nextInterval = %s, want the adaptive %s, longer than the refresh-ahead %s", slowFailure, got, want, strandRecheckRefreshAhead(slowFailure))
+	}
 	after := s.routes.lease.Load()
 	if after == nil || !after.RecheckFailing || !after.TakenAt.Equal(before.TakenAt) {
 		t.Fatalf("after a failed tick the lease = %+v, want the last good one kept, flagged, taken at %s", after, before.TakenAt)
