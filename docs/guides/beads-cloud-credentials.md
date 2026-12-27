@@ -97,7 +97,7 @@ never a credential.
 | Agents' `bd` on the controller's machine | The same file, passed to each session by its absolute path. |
 | Gates and conditions | The same file by its absolute path, because gates run with `HOME` set to the city directory. |
 | Orders | The same file by its absolute path. |
-| A credentials file somewhere else | Name it in `BEADS_CREDENTIALS_FILE`, with an absolute path, in the environment `gc start` runs in. Gas City passes it on to the supervisor, gates, orders and the sessions on this machine. |
+| A credentials file somewhere else | Name it in `BEADS_CREDENTIALS_FILE`, with an absolute path, in the environment `gc start` runs in. Gas City passes it on to the supervisor, gates, orders and the sessions on the controller's machine. |
 | Agents in Kubernetes pods, on ssh boxes, or under an exec runtime whose `protocol` handshake does not declare `"locality": "local"` (the bundled `gc-session-k8s` and `gc-session-docker` among them) | Not from the controller. See [Sessions that run elsewhere](#sessions-that-run-elsewhere). |
 
 Use an absolute path: `bd` resolves a relative `BEADS_CREDENTIALS_FILE` against
@@ -138,8 +138,8 @@ authenticate `bd` there:
   user `bd` runs as owns and can write. Make both files mode 600 and owned by
   that user, and have `client_secret_file` name the key file's path on the
   box. `bd` keeps its token cache in that directory, so each box makes its own
-  exchanges: about one every 80 seconds while it runs `bd`, so some 80 busy
-  boxes on one key reach its limit of 60 a minute.
+  exchanges, about one every 80 seconds while it runs `bd`: some 80 busy boxes
+  on one key reach its limit of 60 a minute.
 - Set `BEADS_CREDENTIALS_FILE` in the agent's env to the file's absolute path
   on the box, written out in full: Gas City expands `$HOME` in an env value
   from the controller's environment.
