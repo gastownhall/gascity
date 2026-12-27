@@ -34,7 +34,7 @@ var (
 
 // bdQualifiedOperandRefusalMsg is what gc bd prints when it refuses a
 // qualified operand.
-const bdQualifiedOperandRefusalMsg = "gc bd: refused: `//NAME/ID` names a bead in another bd service, outside this city's store; run bd directly to use a named remote. Nothing was written."
+const bdQualifiedOperandRefusalMsg = "gc bd: refused: `//NAME/ID` names a bead in another bd service, outside this city's store. Nothing was written."
 
 // bdQualifiedOperandRefusal reports whether gc bd must refuse bdArgs because
 // a qualified verb has a //NAME/ID operand. inventory returns the pinned
