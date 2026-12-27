@@ -713,12 +713,19 @@ func nativeReadIssuePrefix(ctx context.Context, storage beadslib.Storage) (strin
 // openNativeStorage projects the scoped Dolt env, opens the best-available
 // native storage, and (when readPrefix) reads the configured issue prefix while
 // the env is still projected. It is shared by the initial open and the
-// read-path reconnect that recovers from a managed-Dolt hard-kill/rebind.
+// read-path reconnect that recovers from a managed-Dolt hard-kill/rebind. A
+// library-extension scope (http) opens outside the projection window instead;
+// see openLibraryExtensionStorage.
 func openNativeStorage(ctx context.Context, scopeRoot string, env map[string]string, readPrefix bool) (beadslib.Storage, string, error) {
 	return openNativeStorageWithCredentialCommand(ctx, scopeRoot, env, "", readPrefix)
 }
 
 func openNativeStorageWithCredentialCommand(ctx context.Context, scopeRoot string, env map[string]string, credentialCommand string, readPrefix bool) (beadslib.Storage, string, error) {
+	if credentialCommand == "" {
+		if _, ok := libraryExtensionBackend(scopeRoot); ok {
+			return openLibraryExtensionStorage(ctx, scopeRoot, readPrefix)
+		}
+	}
 	restoreEnv, err := withNativeDoltOpenEnvAndCredentialCommand(ctx, env, credentialCommand)
 	if err != nil {
 		return nil, "", err
@@ -728,13 +735,54 @@ func openNativeStorageWithCredentialCommand(ctx context.Context, scopeRoot strin
 	if err != nil {
 		return nil, "", err
 	}
-	var prefix string
-	if readPrefix {
-		prefix, err = nativeReadIssuePrefix(ctx, storage)
-		if err != nil {
-			_ = storage.Close()
-			return nil, "", fmt.Errorf("reading native issue prefix: %w", err)
-		}
+	return finishNativeStorageOpen(ctx, storage, readPrefix)
+}
+
+// openLibraryExtensionStorage opens a scope whose backend the linked beads
+// library registered as a self-sufficient extension (libraryExtensionBackend:
+// http, a workspace `bd connect` converted) WITHOUT entering the process
+// environment projection window.
+//
+// Such an open is network I/O end to end: the library's handshake with the
+// server, a credential the ladder may have to mint first (a client_credentials
+// exchange can take a 30 s attempt plus a bounded Retry-After, and waits on
+// bd's cross-process mint lock), and then the issue-prefix read, which is a
+// wire GetSetting. The window is one process-wide slot (execenv), and the
+// supervisor runs every city's controller in one process, so an open that held
+// it would stall every other native open in the process, local Dolt scopes
+// included, for as long as one remote server took to answer.
+//
+// The window buys such an open nothing. What it projects is the Dolt
+// connection environment (nativeDoltOpenEnvKeys, which the http backend never
+// reads), bd's two migration consents (which only a local Dolt open
+// consults), and BEADS_CREDENTIALS_FILE. The library's credential ladder reads
+// that last key from the AMBIENT environment on every request the store makes
+// after it opens, whatever the window projected for the open itself, so
+// opening outside the window makes the open read exactly what the store's
+// requests read afterwards. A credential command (the hosted Dolt-wire lane)
+// is never set for an extension scope, so a caller that passes one keeps the
+// windowed open.
+//
+// The events journal setting is read from the ambient view
+// (ambientEventsJournalEnabledFor), as any reader outside a window must.
+func openLibraryExtensionStorage(ctx context.Context, scopeRoot string, readPrefix bool) (beadslib.Storage, string, error) {
+	storage, err := openNativeDoltStorageWithJournalLookup(ctx, filepath.Join(scopeRoot, ".beads"), ambientEventsJournalEnabledFor)
+	if err != nil {
+		return nil, "", err
+	}
+	return finishNativeStorageOpen(ctx, storage, readPrefix)
+}
+
+// finishNativeStorageOpen reads the configured issue prefix when readPrefix is
+// set, closing the storage if that read fails.
+func finishNativeStorageOpen(ctx context.Context, storage beadslib.Storage, readPrefix bool) (beadslib.Storage, string, error) {
+	if !readPrefix {
+		return storage, "", nil
+	}
+	prefix, err := nativeReadIssuePrefix(ctx, storage)
+	if err != nil {
+		_ = storage.Close()
+		return nil, "", fmt.Errorf("reading native issue prefix: %w", err)
 	}
 	return storage, prefix, nil
 }
