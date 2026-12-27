@@ -2507,7 +2507,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`BD_BIN` or the `[workspace.env]` pin). With a wrapper script or a mise or
   asdf shim first on `PATH`, the split-city inventory guard refused it ("bd
   has no pinned gc bd inventory"), even though the pinned bd was a vetted
-  build. A gc-owned proxied rig now resolves the pin, as the city does
+  build. A proxied-server rig now resolves the pin, as the city does
   (#9262).
 
 ## [1.5.3] - 2026-12-16

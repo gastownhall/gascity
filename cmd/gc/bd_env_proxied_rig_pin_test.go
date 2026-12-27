@@ -51,12 +51,12 @@ func TestResolveBdBinaryForScopeProxiedRigResolvesThePin(t *testing.T) {
 	t.Run("ambient BD_BIN over a PATH wrapper", func(t *testing.T) {
 		cityDir := t.TempDir()
 		realDir := t.TempDir()
-		real := filepath.Join(realDir, "bd")
-		writeExecutable(t, real, "#!/bin/sh\nexit 0\n")
+		realBd := filepath.Join(realDir, "bd")
+		writeExecutable(t, realBd, "#!/bin/sh\nexit 0\n")
 		wrapperDir := t.TempDir()
-		writeExecutable(t, filepath.Join(wrapperDir, "bd"), "#!/bin/sh\nexec "+real+" \"$@\"\n")
+		writeExecutable(t, filepath.Join(wrapperDir, "bd"), "#!/bin/sh\nexec "+realBd+" \"$@\"\n")
 		t.Setenv("PATH", wrapperDir)
-		t.Setenv("BD_BIN", real)
+		t.Setenv("BD_BIN", realBd)
 		if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"demo\"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -66,8 +66,8 @@ func TestResolveBdBinaryForScopeProxiedRigResolvesThePin(t *testing.T) {
 		if err != nil {
 			t.Fatalf("resolveBdBinaryForScope(city, proxied rig) error = %v", err)
 		}
-		if got != real {
-			t.Fatalf("resolveBdBinaryForScope(city, proxied rig) = %q, want the ambient BD_BIN %q, not the PATH wrapper", got, real)
+		if got != realBd {
+			t.Fatalf("resolveBdBinaryForScope(city, proxied rig) = %q, want the ambient BD_BIN %q, not the PATH wrapper", got, realBd)
 		}
 	})
 }
