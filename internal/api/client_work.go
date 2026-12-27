@@ -97,6 +97,7 @@ func readyBeadFromGen(g genclient.ReadyBead) readywork.ReadyBead {
 		Type:        g.IssueType,
 		CreatedAt:   g.CreatedAt,
 		Assignee:    derefStr(g.Assignee),
+		AttemptID:   derefStr(g.AttemptId),
 		From:        derefStr(g.From),
 		ParentID:    derefStr(g.Parent),
 		Ref:         derefStr(g.Ref),

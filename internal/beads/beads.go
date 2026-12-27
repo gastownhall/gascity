@@ -125,6 +125,9 @@ var ErrBDSilentFallback = errors.New("bd silent fallback to on-disk auto-import"
 // Bead is a single unit of work in Gas City. Everything is a bead: tasks,
 // mail, molecules, convoys.
 type Bead struct {
+	// AttemptID is a read projection for correlated observations, never a
+	// lease or an authorization credential. An absent value means unknown.
+	AttemptID string    `json:"attempt_id,omitempty"`
 	ID        string    `json:"id"`
 	Title     string    `json:"title"`
 	Status    string    `json:"status"`     // "open", "in_progress", "closed"
@@ -1332,4 +1335,20 @@ type ParentProjectionWaiter interface {
 	// context error, so errors.Is reports why the wait stopped even if a
 	// backend read failed earlier with its own timeout.
 	WaitForParentProjection(ctx context.Context, id, oldParentID, newParentID string) error
+}
+
+// CurrentAttemptID returns evidence only when the durable hook stamp,
+// current owner and execution identity agree. Metadata can outlive a claim.
+func (b Bead) CurrentAttemptID() string {
+	if b.ID == "" || b.Status != "in_progress" || b.Assignee == "" ||
+		b.Assignee != b.Metadata[beadmeta.SessionIDMetadataKey] ||
+		b.Assignee != b.Metadata[beadmeta.ClaimAttemptSessionMetadataKey] || beadmeta.IsControlKind(b.Metadata[beadmeta.KindMetadataKey]) {
+		return ""
+	}
+	id := b.Metadata[beadmeta.ClaimAttemptIDMetadataKey]
+	nonce, ok := strings.CutPrefix(id, "ca_")
+	if !ok || len(nonce) != 32 || strings.Trim(nonce, "0123456789abcdef") != "" {
+		return ""
+	}
+	return id
 }

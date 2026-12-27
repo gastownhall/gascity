@@ -53,6 +53,7 @@ func fullReadyBead() readywork.ReadyBead {
 		CreatedAt:    time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC),
 		UpdatedAt:    time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC),
 		Assignee:     "worker-1",
+		AttemptID:    "ca_0123456789abcdef0123456789abcdef",
 		From:         "sender",
 		ParentID:     "gc-root",
 		Ref:          "ref-1",

@@ -2606,3 +2606,45 @@ func TestBeadPrefixAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestBeadAttemptOnDetailAndList(t *testing.T) {
+	const id = "ca_0123456789abcdef0123456789abcdef"
+	state := newFakeState(t)
+	store := state.stores["myrig"]
+	row, err := store.Create(beads.Bead{Title: "attempt", Type: "task", Assignee: "session-1", Metadata: beads.StringMap{
+		"gc.session_id": "session-1", "gc.claim_attempt_id": id, "gc.claim_attempt_session": "session-1",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct{ status, session, want string }{
+		{"in_progress", "session-1", id}, {"in_progress", "session-2", ""}, {"in_progress", "", ""}, {"open", "session-1", ""},
+	} {
+		if err := store.Update(row.ID, beads.UpdateOpts{Status: &test.status, Metadata: map[string]string{"gc.session_id": test.session}}); err != nil {
+			t.Fatal(err)
+		}
+		h := newTestCityHandler(t, state)
+		for _, path := range []string{"/bead/" + row.ID, "/beads?rig=myrig", "/bead/" + row.ID} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("GET", cityURL(state, path), nil))
+			var got struct {
+				Attempt string `json:"attempt_id"`
+				Items   []struct {
+					Attempt string `json:"attempt_id"`
+				} `json:"items"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != 200 {
+				t.Fatalf("%s HTTP %d: %s", path, rec.Code, rec.Body)
+			}
+			if path == "/beads?rig=myrig" {
+				if len(got.Items) != 1 {
+					t.Fatalf("got %d rows", len(got.Items))
+				}
+				got.Attempt = got.Items[0].Attempt
+			}
+			if got.Attempt != test.want {
+				t.Errorf("%s %+v got %q", path, test, got.Attempt)
+			}
+		}
+	}
+}

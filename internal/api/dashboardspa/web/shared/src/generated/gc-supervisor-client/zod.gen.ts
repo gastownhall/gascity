@@ -667,6 +667,7 @@ export const zDep = z.object({
 
 export const zBead = z.object({
     assignee: z.string().optional(),
+    attempt_id: z.string().optional(),
     close_reason: z.string().optional(),
     created_at: z.iso.datetime(),
     defer_until: z.iso.datetime().optional(),
@@ -1723,6 +1724,7 @@ export const zReadyBeadDep = z.object({
 
 export const zReadyBead = z.object({
     assignee: z.string().optional(),
+    attempt_id: z.string().optional(),
     blocked_by: z.array(zReadyBeadBlocker).nullish(),
     close_reason: z.string().optional(),
     created_at: z.iso.datetime(),

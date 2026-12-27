@@ -49,6 +49,9 @@ func beadFromGen(g genclient.Bead) beads.Bead {
 		Type:      g.IssueType,
 		CreatedAt: g.CreatedAt,
 	}
+	if g.AttemptId != nil {
+		out.AttemptID = *g.AttemptId
+	}
 	if g.UpdatedAt != nil {
 		out.UpdatedAt = *g.UpdatedAt
 	}

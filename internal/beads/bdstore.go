@@ -3,6 +3,7 @@ package beads
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2114,7 +2115,23 @@ func isBdSQLUnsupportedInEmbeddedMode(err error) bool {
 // return for the same refusals. The caller controls the claim actor through the
 // store's CommandRunner environment, typically BEADS_ACTOR.
 func (s *BdStore) Claim(id string) (Bead, bool, error) {
-	out, err := s.runBDTransientWriteOutput("update", id, "--claim", "--json")
+	return s.ClaimForSession(id, "")
+}
+
+// ClaimForSession records an observation token in the SAME update as a
+// fresh hook claim. Pass the session only for a claim by that session's ID.
+// The runner retries the same argv, including the same token. Adoption
+// and observation of an existing claim must not call this method.
+func (s *BdStore) ClaimForSession(id, sessionID string) (Bead, bool, error) {
+	args := []string{"update", id, "--claim"}
+	if sessionID != "" {
+		var nonce [16]byte
+		_, _ = rand.Read(nonce[:])
+		args = append(args,
+			"--set-metadata", beadmeta.ClaimAttemptIDMetadataKey+"="+fmt.Sprintf("ca_%x", nonce),
+			"--set-metadata", beadmeta.ClaimAttemptSessionMetadataKey+"="+sessionID)
+	}
+	out, err := s.runBDTransientWriteOutput(append(args, "--json")...)
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if isBdClaimConflictMessage(msg) || isBdClaimConflictMessage(err.Error()) {

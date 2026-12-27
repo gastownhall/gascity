@@ -999,6 +999,9 @@
           "assignee": {
             "type": "string"
           },
+          "attempt_id": {
+            "type": "string"
+          },
           "close_reason": {
             "type": "string"
           },
@@ -7914,6 +7917,9 @@
         "additionalProperties": false,
         "properties": {
           "assignee": {
+            "type": "string"
+          },
+          "attempt_id": {
             "type": "string"
           },
           "blocked_by": {

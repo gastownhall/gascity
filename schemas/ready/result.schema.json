@@ -40,6 +40,10 @@
       "assignee": {
         "type": "string"
       },
+      "attempt_id": {
+        "type": "string",
+        "description": "Optional observation ID for the current in-progress claim. Absence means unknown."
+      },
       "from": {
         "type": "string"
       },

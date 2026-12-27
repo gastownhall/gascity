@@ -103,6 +103,11 @@ const (
 	// cmd/gc/cmd_hook_claim.go). Feeds the created→claimed and
 	// claimed→started latency-watch transitions (OBS-001).
 	ClaimedAtMetadataKey = "gc.claimed_at"
+	// ClaimAttemptIDMetadataKey and ClaimAttemptSessionMetadataKey identify
+	// a fresh hook claim for observation. Neither conveys ownership or fences
+	// a write. Unlike claimed_at these are replaced on a new claim.
+	ClaimAttemptIDMetadataKey      = "gc.claim_attempt_id"
+	ClaimAttemptSessionMetadataKey = "gc.claim_attempt_session"
 	// ClaimGenerationMetadataKey is the scheduler-owned generation-fencing
 	// token for molecule.ClaimExact. It is a counter fenced through
 	// beads.ConditionalWriter.UpdateIfMatch on the bead's revision (distinct
@@ -683,6 +688,8 @@ var KnownMetadataKeys = []string{
 	CityPathMetadataKey,
 	CityPresenceMetadataKey,
 	ClaimedAtMetadataKey,
+	ClaimAttemptIDMetadataKey,
+	ClaimAttemptSessionMetadataKey,
 	ClaimGenerationMetadataKey,
 	ClosedByAttemptMetadataKey,
 	ContinuationGroupMetadataKey,

@@ -338,6 +338,7 @@ export type BackendCredentialResolvedPayload = {
 
 export type Bead = {
     assignee?: string;
+    attempt_id?: string;
     close_reason?: string;
     created_at: string;
     defer_until?: string;
@@ -3320,6 +3321,7 @@ export type ReadinessResponse = {
 
 export type ReadyBead = {
     assignee?: string;
+    attempt_id?: string;
     blocked_by?: Array<ReadyBeadBlocker> | null;
     close_reason?: string;
     created_at: string;
