@@ -654,13 +654,6 @@ func probeControllerIdentity(cityPath string) controllerIdentityReply {
 // (tests use a short one); a zero window selects this default.
 const defaultConfigDebounce = 200 * time.Millisecond
 
-// watchConfigTargets starts an fsnotify watcher on the given config paths and
-// sets dirty to true after a debounce window. Config source directories are
-// watched shallowly to handle vim/emacs rename-swap atomic saves; pack and
-// convention roots are watched recursively because fsnotify is non-recursive.
-// Returns a cleanup function and any watcher-creation error. If the watcher
-// cannot be created, the cleanup is a no-op and the caller can continue in
-// tick-only mode while tests fail immediately with the cause.
 type configWatchRegistrar struct {
 	watcher        *fsnotify.Watcher
 	stderr         io.Writer
@@ -810,14 +803,12 @@ func isConventionDiscoveryDirName(base string) bool {
 	return false
 }
 
-func watchConfigTargets(targets []config.WatchTarget, debounceDelay time.Duration, dirty *atomic.Bool, wake *controllerWake, stderr io.Writer) func() {
-	cleanup, err := watchConfigTargetsWithError(targets, debounceDelay, dirty, wake, stderr)
-	if err != nil {
-		fmt.Fprintf(stderr, "gc start: config watcher: %v (reload on tick only)\n", err) //nolint:errcheck // best-effort stderr
-	}
-	return cleanup
-}
-
+// watchConfigTargetsWithError starts an fsnotify watcher on the given config paths and
+// sets dirty to true after a debounce window. Config source directories are
+// watched shallowly to handle vim/emacs rename-swap atomic saves; pack and
+// convention roots are watched recursively because fsnotify is non-recursive.
+// Returns a cleanup function. If the watcher cannot be created, it returns the
+// error and a no-op cleanup, and the caller may continue on ticks alone.
 func watchConfigTargetsWithError(targets []config.WatchTarget, debounceDelay time.Duration, dirty *atomic.Bool, wake *controllerWake, stderr io.Writer) (func(), error) {
 	if debounceDelay <= 0 {
 		debounceDelay = defaultConfigDebounce

@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -746,6 +748,16 @@ func assertConfigWatcherStarted(t *testing.T, stderr string) {
 	if at := strings.Index(stderr, marker); at >= 0 {
 		t.Fatalf("config watcher failed to start: %s", strings.TrimSpace(stderr[at:]))
 	}
+}
+
+// watchConfigTargets starts a watcher for a test that reads the watcher's own
+// diagnostics from stderr.
+func watchConfigTargets(targets []config.WatchTarget, debounceDelay time.Duration, dirty *atomic.Bool, wake *controllerWake, stderr io.Writer) func() {
+	cleanup, err := watchConfigTargetsWithError(targets, debounceDelay, dirty, wake, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "config watcher: %v (reload on tick only)\n", err) //nolint:errcheck // best-effort stderr
+	}
+	return cleanup
 }
 
 func startConfigWatcherForTest(t *testing.T, targets []config.WatchTarget, dirty *atomic.Bool, wake *controllerWake, stderr *bytes.Buffer) func() {
