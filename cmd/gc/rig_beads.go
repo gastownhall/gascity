@@ -92,12 +92,15 @@ func writeRoutesFile(dir string, routes []routeEntry) error {
 
 // collectRigRoutes builds the list of all rig routes (HQ + configured rigs)
 // for route generation. Uses EffectivePrefix for consistent prefix resolution.
+// A rig whose bootstrap the schema gate refused gets no route, so bd in
+// another scope never reaches the database gc withholds
+// (bdBootstrapRefusalWithholds).
 func collectRigRoutes(cityPath string, cfg *config.City) []rigRoute {
 	hqPrefix := config.EffectiveHQPrefix(cfg)
 
 	rigs := []rigRoute{{Prefix: hqPrefix, AbsDir: cityPath}}
 	for i := range cfg.Rigs {
-		if strings.TrimSpace(cfg.Rigs[i].Path) == "" {
+		if strings.TrimSpace(cfg.Rigs[i].Path) == "" || bdBootstrapRefusalWithholds(cityPath, cfg.Rigs[i].Path) != nil {
 			continue
 		}
 		rigs = append(rigs, rigRoute{

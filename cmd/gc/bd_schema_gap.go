@@ -28,6 +28,13 @@ import (
 // that library (an OSS city can pin any bd), so the notice also names what the
 // pinned bd reports. A rig whose database the pinned bd cannot open at all is
 // left unserved rather than failing the city (bdSchemaUnservedError).
+//
+// The notice covers databases gc did not create and bootstraps by a pinned
+// bd. A bootstrap by an unpinned bd, one found on PATH, that creates a
+// database on gc's managed Dolt server ahead of the linked library is refused
+// instead, at that start and every later one until the operator settles it,
+// and the database it created is kept for the operator
+// (bd_bootstrap_schema_gate.go, bdBootstrapSchemaAheadError).
 
 // bdSchemaScope is one bd scope whose database the bd pack's init adopts on a
 // Dolt server: the only kind of database whose migration init used to run on
@@ -479,6 +486,54 @@ func (e *bdSchemaUnservedError) Error() string {
 }
 
 func (e *bdSchemaUnservedError) Unwrap() error { return e.err }
+
+// bdBootstrapRefusalPhrase opens every bdBootstrapSchemaAheadError message.
+// The supervisor reads an init failure that carries it as structural
+// (isStructuralInitFailureMessage): the same start refuses again.
+const bdBootstrapRefusalPhrase = "refusing the bootstrap of scope"
+
+// bdBootstrapSchemaAheadError is a fresh bootstrap of a database on gc's
+// managed Dolt server that a bd nobody pinned left ahead of the schema of the
+// beads library linked into gc. gc's native store could never open such a
+// database, so the init refuses it before anything adopts the store. The
+// database stays: a client may already have written to it. gc keeps the
+// refusal (bdBootstrapRefusal) and refuses the database again at every later
+// start until the operator settles it. Until then the bead lifecycle suspends
+// a rig in that state and the controller withholds its store and routes; the
+// city scope and gc rig add fail with it.
+type bdBootstrapSchemaAheadError struct {
+	scope    string
+	database string
+	// bdPath is the bd that bootstrapped the database, empty when gc resolved
+	// none and the provider op ran whichever bd its PATH found; bdVersion is
+	// what it reports about itself, empty when it could not be read.
+	bdPath    string
+	bdVersion string
+	observed  proxyendpoint.Cursors
+	linked    proxyendpoint.Cursors
+}
+
+func (e *bdBootstrapSchemaAheadError) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s: %s", bdBootstrapRefusalPhrase, e.scope, bdBootstrapBdName(e.bdPath))
+	if v := strings.TrimSpace(e.bdVersion); v != "" {
+		fmt.Fprintf(&b, " (%q)", v)
+	}
+	fmt.Fprintf(&b, ", found on PATH rather than pinned, created database %q at schema %s (main/ignored migration lanes), ahead of %s, the schema of the beads library linked into gc, so gc's native store could never open it.",
+		e.database, bdSchemaCursors(e.observed), bdSchemaCursors(e.linked))
+	fmt.Fprintf(&b, " gc keeps the database, since a client may already have written to it, and refuses it at every later start until it is settled, so nothing adopts it: a refused city does not start, and a refused rig stays suspended, with no store or route. Pin this bd with [workspace.env] BD_BIN in city.toml to accept bd-CLI-only access to the store; or pin a bd at schema %s there, then drop database %q from the city's managed Dolt server while the city is down or the rig still suspended, so the next start bootstraps it again; or run a gc built on schema %s",
+		bdSchemaCursors(e.linked), e.database, bdSchemaCursors(e.observed))
+	return b.String()
+}
+
+// bdBootstrapBdName names the bd at bdPath that bootstraps a database: the bd
+// on the provider's PATH when gc resolved none.
+func bdBootstrapBdName(bdPath string) string {
+	if bdPath = strings.TrimSpace(bdPath); bdPath != "" {
+		return fmt.Sprintf("bd %s", bdPath)
+	}
+	return "the bd on the provider's PATH"
+}
 
 // scopeReadinessError wraps the failure of a scope's post-init readiness
 // wait. It is a bdSchemaUnservedError when the scope's database reads as not

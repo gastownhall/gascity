@@ -150,6 +150,7 @@ func establishedBdCity(t *testing.T, startScript string) (cityPath, callLog stri
 	}
 	t.Setenv("GC_DOLT", "")
 	writeReachableProviderManagedDoltState(t, cityPath)
+	stubManagedDoltCatalogForTest(t, "gci")
 	return cityPath, callLog
 }
 
