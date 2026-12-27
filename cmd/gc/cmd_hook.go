@@ -23,6 +23,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/readywork"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -1484,19 +1485,58 @@ func workQueryResult(ctx context.Context, command string, out []byte, stderr *by
 var workQueryWarningSink io.Writer = os.Stderr
 
 // forwardWorkQueryWarnings writes to w each line of a successful work query's
-// stderr that carries config.WorkQueryFilterWarningPrefix: the generated
-// query's note that the bead store returned rows outside a requested metadata
-// filter and the query dropped them. The rest of a successful query's stderr
-// is not part of the answer and stays dropped.
+// stderr that carries a warning prefix the hook forwards:
+//
+//   - config.WorkQueryFilterWarningPrefix, the generated query's note that the
+//     bead store returned rows outside a requested metadata filter and the
+//     query dropped them, forwarded every time;
+//   - readywork.WarningPrefix, `gc ready`'s note that it read a store as empty
+//     because the store refused a metadata-filtered read, forwarded once per
+//     process: the hook may run the query, and so `gc ready`, several times,
+//     and the condition is the same each time (forwardedReadyWarnings).
+//
+// The rest of a successful query's stderr is not part of the answer and stays
+// dropped. Nothing is forwarded to stdout.
 func forwardWorkQueryWarnings(stderr string, w io.Writer) {
-	if w == nil || !strings.Contains(stderr, config.WorkQueryFilterWarningPrefix) {
+	if w == nil || (!strings.Contains(stderr, config.WorkQueryFilterWarningPrefix) && !strings.Contains(stderr, readywork.WarningPrefix)) {
 		return
 	}
 	for _, line := range strings.Split(stderr, "\n") {
-		if strings.HasPrefix(line, config.WorkQueryFilterWarningPrefix) {
-			fmt.Fprintln(w, line) //nolint:errcheck // best-effort stderr
+		switch {
+		case strings.HasPrefix(line, config.WorkQueryFilterWarningPrefix):
+		case strings.HasPrefix(line, readywork.WarningPrefix):
+			if !forwardedReadyWarnings.first(line) {
+				continue
+			}
+		default:
+			continue
 		}
+		fmt.Fprintln(w, line) //nolint:errcheck // best-effort stderr
 	}
+}
+
+// forwardedReadyWarnings is the set of `gc ready` warning lines this process
+// has forwarded (forwardWorkQueryWarnings).
+var forwardedReadyWarnings = &lineSet{}
+
+// lineSet is a concurrency-safe set of lines.
+type lineSet struct {
+	mu   sync.Mutex
+	seen map[string]bool
+}
+
+// first adds line and reports whether it was not in the set yet.
+func (s *lineSet) first(line string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seen[line] {
+		return false
+	}
+	if s.seen == nil {
+		s.seen = make(map[string]bool)
+	}
+	s.seen[line] = true
+	return true
 }
 
 // workQueryEnvForDir ensures the subprocess environment does not carry a

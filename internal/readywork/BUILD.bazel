@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "crossstore.go",
         "doc.go",
+        "notice.go",
         "pushdown.go",
         "query.go",
         "read.go",
@@ -30,6 +31,8 @@ go_test(
         "pushdown_test.go",
         "query_test.go",
         "testenv_import_test.go",
+        "unsupported_leg_http_test.go",
+        "unsupported_leg_test.go",
     ],
     embed = [":readywork"],
     deps = [
@@ -38,6 +41,8 @@ go_test(
         "//internal/beads/splittest",
         "//internal/fanout/fanouttest",
         "//internal/testenv",
+        "@com_github_steveyegge_beads//:beads",
+        "@com_github_steveyegge_beads//backend/http",
     ],
 )
 
