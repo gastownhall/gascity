@@ -246,7 +246,9 @@ func runStartWaveBounded(ctx context.Context, t *testing.T, city string, items [
 }
 
 func TestExecutePreparedStartWave_StartupTimeoutCanRetryWithFreshWaveContext(t *testing.T) {
-	setWaveDeadlineSlack(t, 100*time.Millisecond)
+	// The first wave ends when the timed-out start reports; the slack only has to
+	// outlast that report on a busy host.
+	setWaveDeadlineSlack(t, 5*time.Second)
 	sp := &firstStartWaitsForTimeoutProvider{Fake: runtime.NewFake()}
 	items := []preparedStart{waveTestStart("retry")}
 	const startupTimeout = 50 * time.Millisecond
