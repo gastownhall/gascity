@@ -132,13 +132,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose command tree differs is refused until gc pins it). Until they are
   vetted it refuses there bd 1.4's `versions`, 1.4.1's `dolt secure-root`,
   bd 1.5's new `auth`, `bdp`, `call`, `pull`, `reflect`, `asbuilt`, `stdlib`,
-  `remote` and `disconnect` commands, and bd 1.5's global `-R`/`--remote`
-  service selector wherever it appears. `auth login` and `remote login` are
-  also refused because they can wait on terminal input (a credential
-  helper's prompt, a token on stdin) that no agent session answers. bd 1.4.1
-  and later set a Dolt root password on each proxied-server workspace they
-  create, and a bd older than 1.4.1 cannot open such a workspace; an existing
-  one keeps its passwordless root.
+  `remote` and `disconnect` commands, and both ways bd 1.5 sends one command
+  to a named service: the global `-R`/`--remote` wherever it appears, and a
+  qualified `//NAME/ID` operand of `show`, `update`, `close` or `delete`.
+  `auth login` and `remote login` are also refused because they can wait on
+  terminal input (a credential helper's prompt, a token on stdin) that no
+  agent session answers. bd 1.4.1 and later set a Dolt root password on each
+  proxied-server workspace they create, and a bd older than 1.4.1 cannot open
+  such a workspace; an existing one keeps its passwordless root.
 
 - **`beads.allow_schema_behind_migrate` never migrates a database across a
   beads series, and gc's own store opens never carry bd's

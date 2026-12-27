@@ -67,6 +67,15 @@ on it.
   a credential helper's login, input no agent session answers). The global
   `-R`/`--remote` is refused wherever it appears, as `--remote` already
   was; the split-storage runbook's refusal table names it.
+- rc.2 has a second way to send one command to a named service: a qualified
+  `//NAME/ID` operand of `show`, `update`, `close` or `delete` (beads
+  `cmd/bd/qualified.go`, `planQualified`), which bd honours even with
+  `BEADS_DIR` and `BD_NO_PERSONAL_REMOTES` set. Review found that split
+  cities forwarded it. Split cities now refuse such an operand wherever it
+  appears among those verbs' operands, under their aliases and after `--`
+  too. `planQualified` reads only positional operands: a `show --id` value is
+  a literal local id, and bd itself refuses a `//` line in
+  `delete --from-file`. The `bdp` verbs it also reads are refused outright.
 - Contract corpus: re-vendored from the release's corpus tarball, verified
   against `checksums.txt`. It is byte-identical to rc.1's.
 
@@ -92,6 +101,24 @@ on it.
   `bd serve`, proxied-server workspaces are unchanged, and gc's proof that a
   sql-server belongs to a live bd proxy reads only the `db-proxy-child` verb
   and `--root`, so the extra flags do not change it.
+
+## Required riders
+
+No gc release may pin rc.2 without both of these merged:
+
+- gascity#10294 keeps an exported `BD_REMOTE` out of gc's bd and its agent
+  sessions;
+- gascity#10335 pins bd's personal-remote opt-out (`BD_NO_PERSONAL_REMOTES`)
+  for gc's bd, its agents, orders and gates.
+
+Together they close bd 1.5's ambient named-remote selection for gc's own
+processes. Without `-R`, bd 1.5 picks a named remote from `BD_REMOTE`, from a
+directory's `bd connect NAME` binding, or from the user's default remote. It
+skips that only when `BEADS_DIR` (or `BEADS_DB` or `BD_DB`) names a workspace
+or `BD_NO_PERSONAL_REMOTES` is set (beads `cmd/bd/remote.go`,
+`ambientRemote`). A city-scoped agent session runs raw bd with `BEADS_DIR`
+explicitly unset (`cmd/gc/template_resolve.go`), so without the riders a
+user's personal registry can redirect that session's bd to another service.
 
 ## Test evidence
 
