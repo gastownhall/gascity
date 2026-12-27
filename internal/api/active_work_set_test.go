@@ -349,3 +349,62 @@ func TestFormatSpent(t *testing.T) {
 		}
 	}
 }
+
+// TestActiveWorkLookupPartialMissHoldsPriority pins that a partial set's
+// miss stops the search: the undecoded rows of an earlier store may hold the
+// identity's winning bead, so a later store's hit must not stand in for it.
+func TestActiveWorkLookupPartialMissHoldsPriority(t *testing.T) {
+	a := &faultyActiveWorkStore{Store: beads.NewMemStore(), err: &beads.PartialResultError{Op: "bd list", Err: errors.New("bad row")}}
+	addActiveWork(t, a.Store, "someone-else")
+	z := beads.NewMemStore()
+	addActiveWork(t, z, "worker")
+	fs := newFakeState(t)
+	fs.stores = map[string]beads.Store{"a": a, "z": z}
+	srv := New(fs)
+	lookup := srv.newActiveWorkLookup(context.Background())
+	if got := srv.findActiveBeadForAssignees(lookup, "", "worker"); got != "" {
+		t.Fatalf("active bead = %q, want none: a's undecoded rows may hold worker's winning bead", got)
+	}
+}
+
+// TestActiveWorkLookupBackedOffStoreCleanCacheStillAnswers pins that a
+// backoff skips only the live read: a clean cache still answers, the common
+// case on a cached in-process lane.
+func TestActiveWorkLookupBackedOffStoreCleanCacheStillAnswers(t *testing.T) {
+	mem := beads.NewMemStore()
+	want := addActiveWork(t, mem, "worker")
+	cache := beads.NewCachingStoreForTest(mem, nil)
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	fs := newFakeState(t)
+	fs.stores = map[string]beads.Store{"myrig": cache}
+	srv := New(fs)
+	srv.activeWorkBackoff.failed("myrig")
+	lookup := srv.newActiveWorkLookup(context.Background())
+	if got := srv.findActiveBeadForAssignees(lookup, "myrig", "worker"); got != want {
+		t.Fatalf("row = %q, want %q from the clean cache while the store is backed off", got, want)
+	}
+	if errs := lookup.failures(); len(errs) != 0 {
+		t.Fatalf("failures = %q, want none", errs)
+	}
+}
+
+// TestActiveWorkLookupClientGoneDoesNotBackOff pins that a read canceled by
+// the client leaving is reported but does not back the store off: the store
+// did not fail.
+func TestActiveWorkLookupClientGoneDoesNotBackOff(t *testing.T) {
+	fs := newFakeState(t)
+	fs.stores = map[string]beads.Store{"myrig": &faultyActiveWorkStore{Store: beads.NewMemStore()}}
+	srv := New(fs)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	lookup := srv.newActiveWorkLookup(ctx)
+	srv.findActiveBeadForAssignees(lookup, "myrig", "worker")
+	if errs := lookup.failures(); len(errs) != 1 {
+		t.Fatalf("failures = %q, want the canceled read", errs)
+	}
+	if got := srv.activeWorkBackoff.remaining("myrig"); got != 0 {
+		t.Fatalf("backoff after a client disconnect = %s, want none", got)
+	}
+}
