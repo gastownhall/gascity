@@ -6,6 +6,7 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"sync/atomic"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/fanout"
@@ -68,7 +69,8 @@ import (
 //     bound it falls past) and serve the binding's. So when the binding serves
 //     a row of the answer under a work-shaped id, the earlier legs are asked
 //     whether they hold it, and if one does, or cannot say, the answer is read
-//     again without any narrowing (readNarrowed).
+//     again without any narrowing (readNarrowed). The first such answer stops
+//     the asking (narrowedAnswerIsExact).
 //   - It can count the binding's relic toward the binding's bound and then
 //     drop the relic for the work store's copy in the merge, ending the
 //     binding's read before rows of its own the answer needs. So a relic never
@@ -204,6 +206,12 @@ func predicatesPushed(q beads.ReadyQuery) bool {
 // the read, with its filter or without: the plain fallback skips it. It is
 // asked by id only for a migration relic a binding serves behind it
 // (withholdRefusedCopies).
+//
+// The probes of the legs that were not refused stop at the first held id. They
+// are not capped: a plain read is a whole, unlimited ready read of every leg,
+// so only a held or unknown id sends the read there. The probes of a refused
+// leg never stop early: each held id they find is withheld, so every one is
+// judged.
 func readNarrowed(ctx context.Context, legs []Leg, c compiled, narrowed, plain legRead) ([]beads.Bead, map[string]int, []bool, error) {
 	results := readLegs(ctx, legs, narrowed)
 	if err := firstLegError(legs, results); err != nil {
@@ -374,6 +382,15 @@ func boundedRead(c compiled, q beads.ReadyQuery, order beads.ReadyOrder, cs *cro
 // the answer is not cut to Limit before probing: withholdRefusedCopies can
 // drop rows of the top Limit, and every candidate that can move up into it is
 // probed here too.
+//
+// One held id settles the answer (it is not exact), so the probes stop at the
+// first one: a probe that starts after another has found its id held skips its
+// read. The probe set is not capped: going plain instead would trade point
+// reads for a whole, unlimited ready read of every leg, which costs more rows
+// and bytes, and on the in-process http lane can be refused outright past the
+// client's unlimited-read cap. The early stop is this function's alone:
+// withholdRefusedCopies withholds each held id it finds, so it judges every
+// probe.
 func narrowedAnswerIsExact(ctx context.Context, legs []Leg, c compiled, items []beads.Bead, owners map[string]int, refused []bool) bool {
 	answer := c.filter(items)
 	c.order(answer)
@@ -400,16 +417,23 @@ func narrowedAnswerIsExact(ctx context.Context, legs []Leg, c compiled, items []
 			probes = append(probes, probe{leg: i, id: row.ID})
 		}
 	}
-	held := make([]bool, len(probes))
+	// held is shared across the probes, unlike fanout.Bounded's usual
+	// own-index writes: it is an atomic, and every probe only ever sets it.
+	var held atomic.Bool
 	fanout.Bounded(len(probes), LegFanOut, func(i int) {
+		if held.Load() {
+			return
+		}
 		if ctx.Err() != nil {
-			held[i] = true
+			held.Store(true)
 			return
 		}
 		_, err := beads.LiveFor(legs[probes[i].leg].Store).Get(probes[i].id)
-		held[i] = !errors.Is(err, beads.ErrNotFound)
+		if !errors.Is(err, beads.ErrNotFound) {
+			held.Store(true)
+		}
 	})
-	return !slices.Contains(held, true)
+	return !held.Load()
 }
 
 // mergeKeeps reports whether no earlier leg can hold id, so the merge is sure
