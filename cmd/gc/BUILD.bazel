@@ -1237,6 +1237,7 @@ go_test(
         "bd_batchfile_windows_test.go",
         "bd_buildinfo_test.go",
         "bd_child_migrate_consent_test.go",
+        "bd_child_remote_selector_test.go",
         "bd_close_actor_test.go",
         "bd_close_events_test.go",
         "bd_credential_method_range_test.go",

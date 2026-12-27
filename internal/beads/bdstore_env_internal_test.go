@@ -723,3 +723,21 @@ func TestExecCommandRunnerChildNeverSeesAmbientMigrateConsent(t *testing.T) {
 		}
 	}
 }
+
+// TestExecEnvForNeverCarriesABDRemoteSelector pins the bd store runner's choke
+// point for bd's ambient remote selector (beads 1.5, BD_REMOTE): gc resolves
+// the scope's store itself, so a bd child it runs never carries one, inherited
+// or overridden, whatever the child is (bd itself, or a shell that runs bd).
+func TestExecEnvForNeverCarriesABDRemoteSelector(t *testing.T) {
+	base := []string{"PATH=/usr/bin", "BD_REMOTE=work"}
+	overrides := map[string]string{"BEADS_DIR": "/x/.beads", "BD_REMOTE": "other"}
+	for _, name := range []string{"bd", "sh"} {
+		got := execEnvFor(name, base, overrides, otelProbeUnused(t))
+		if v := envValues(got, "BD_REMOTE"); len(v) != 0 {
+			t.Errorf("execEnvFor(%q) carries BD_REMOTE=%v, want it absent", name, v)
+		}
+		if v := envValues(got, "BEADS_DIR"); len(v) != 1 || v[0] != "/x/.beads" {
+			t.Errorf("execEnvFor(%q) BEADS_DIR = %v, want the override kept", name, v)
+		}
+	}
+}

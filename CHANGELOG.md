@@ -1874,6 +1874,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes take the same unfenced path as a store without conditional writes, and
   under `"require"` they are refused with that reason.
 
+- **gc's bd calls and agent sessions ignore an exported `BD_REMOTE`.** From
+  Beads 1.5, `BD_REMOTE` selects a saved remote ahead of a workspace's own
+  store. gc resolves each scope's store itself, so a `BD_REMOTE` exported in
+  the shell that ran `gc start` would have sent the city's reads and writes,
+  and its agents' `bd`, to another service. gc's store, lifecycle, probe and
+  order `bd` calls and the bd provider script now run without it, and agent
+  sessions start with it unset. An explicit `bd -R <remote>` is unchanged.
+
 - **gc refuses a bd too old to read a Beads Cloud city's credential method.**
   From Beads 1.5, a credentials-file section can select a method
   (`method = client_credentials` or `method = helper`). gc's in-process store
