@@ -1255,8 +1255,43 @@ func splitStoreDirExists(path string) bool {
 	return err == nil && info.IsDir()
 }
 
+// scopeIsLibraryExtensionForDoctor reports whether scopeRoot's own
+// .beads/metadata.json names a backend the linked beads library registered as
+// a self-sufficient extension (contract.IsLibraryExtensionBackend: "http"
+// once gc registered it at startup) and carries no storage-binding fields:
+// the folder `bd connect` leaves. The store factory opens such a scope in
+// process through the library, so it has no Dolt endpoint, runtime state or
+// server for a doctor check to resolve or dial.
+func scopeIsLibraryExtensionForDoctor(scopeRoot string) bool {
+	if strings.TrimSpace(scopeRoot) == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(scopeRoot, ".beads", "metadata.json"))
+	if err != nil {
+		return false
+	}
+	var meta struct {
+		Backend         string          `json:"backend"`
+		StorageEndpoint json.RawMessage `json:"storage_endpoint"`
+		StorageDatabase json.RawMessage `json:"storage_database"`
+	}
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return false
+	}
+	if len(meta.StorageEndpoint) != 0 || len(meta.StorageDatabase) != 0 {
+		return false
+	}
+	return contract.IsLibraryExtensionBackend(strings.TrimSpace(meta.Backend))
+}
+
 func validateBDStoreTarget(cityPath, scopeRoot string) (contract.DoltConnectionTarget, string, bool, error) {
 	if !scopeUsesBDDoltStore(cityPath, scopeRoot) {
+		return contract.DoltConnectionTarget{}, "", false, nil
+	}
+	// A `bd connect`ed scope the library opens in process has no Dolt target:
+	// its store is the bd serve its sidecar names. The store open and ping the
+	// caller runs next are what check it.
+	if scopeIsLibraryExtensionForDoctor(resolveDoctorScopePath(cityPath, scopeRoot)) {
 		return contract.DoltConnectionTarget{}, "", false, nil
 	}
 	if scopeUsesBDDoltliteStore(cityPath, scopeRoot) {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/citypresence"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -559,6 +560,16 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 				}
 				return loadSessionBeadSnapshot(cliSessionStore(store, cfg, cityPath))
 			}, sessionSP, sessionSPErr))
+			// One live city per bead store (city_presence.go). The factory is
+			// the run's shared, gated one: doctor closes none of its stores,
+			// and a store it leaves cold is reported as not checked.
+			registerCityStoreCheck(newSharedBeadStoreCheck(cityPath, loadedCityName(cfg, cityPath), cityPresenceCheckTargets(cityPath, cfg), func(root string) (citypresence.Lister, func(), error) {
+				store, err := storeFactory(root)
+				if err != nil {
+					return nil, func() {}, err
+				}
+				return store, func() {}, nil
+			}))
 			// Differential probe: the preflight above just proved the store
 			// reachable with the controller's environment, so a read that
 			// fails under the gate sandbox isolates the sandbox (ga-pqlgh).
