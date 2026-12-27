@@ -80,6 +80,8 @@ func (cr *CityRuntime) retryConfigWatcher(now time.Time) {
 	}
 }
 
+// configWatcherDoctorCheck warns when the running controller has no config
+// watcher. A state it cannot read is reported as unknown, not as a warning.
 type configWatcherDoctorCheck struct {
 	query func(string) (configWatcherStatus, error)
 }
@@ -91,7 +93,10 @@ func (*configWatcherDoctorCheck) Fix(*doctor.CheckContext) error { return nil }
 func (c *configWatcherDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult {
 	st, err := c.query(ctx.CityPath)
 	if err != nil {
-		return warnCheck(c.Name(), "config watcher state unavailable: "+err.Error(), "check that the controller is running and supports config-watcher-status", nil)
+		// A stopped controller has no watcher to lose, and other checks report it.
+		r := okCheck(c.Name(), "config watcher state unknown (controller not answering, or a gc that predates the config-watcher status)")
+		r.Details = append(r.Details, err.Error())
+		return r
 	}
 	if st.Error == "" {
 		return okCheck(c.Name(), "controller config watcher is running")

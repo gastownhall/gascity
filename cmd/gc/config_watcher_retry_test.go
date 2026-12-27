@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -74,8 +76,12 @@ func TestConfigWatcherDoctorUnknown(t *testing.T) {
 	c := &configWatcherDoctorCheck{query: func(string) (configWatcherStatus, error) {
 		return configWatcherStatus{}, errors.New("controller unavailable")
 	}}
-	if got := c.Run(&doctor.CheckContext{}); got.Status == doctor.StatusOK {
-		t.Fatalf("unavailable controller reported healthy: %+v", got)
+	got := c.Run(&doctor.CheckContext{})
+	if got.Status != doctor.StatusOK || !strings.Contains(got.Message, "unknown") || strings.Contains(got.Message, "running") {
+		t.Fatalf("unavailable controller = %+v, want an unknown state without a warning", got)
+	}
+	if len(got.Details) != 1 || got.Details[0] != "controller unavailable" {
+		t.Fatalf("details = %q, want the query error", got.Details)
 	}
 }
 
@@ -103,6 +109,7 @@ func TestConfigWatcherRecoveryReloadsMissedEdit(t *testing.T) {
 	}
 }
 
+// The controller answers the status command with the live state of its city.
 func TestConfigWatcherStatusSocket(t *testing.T) {
 	var log bytes.Buffer
 	cityPath := t.TempDir()
@@ -113,12 +120,17 @@ func TestConfigWatcherStatusSocket(t *testing.T) {
 	cr.startConfigWatcher(time.Now())
 	registerConfigWatcherRuntime(cr)
 	defer unregisterConfigWatcherRuntime(cr)
-	lis, err := startControllerSocket(cityPath, controllerHostingStandalone, func() {}, nil, nil, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = lis.Close() }()
-	check := &configWatcherDoctorCheck{query: queryConfigWatcherStatus}
+	check := &configWatcherDoctorCheck{query: func(path string) (configWatcherStatus, error) {
+		server, client := net.Pipe()
+		defer func() { _ = client.Close() }()
+		go handleControllerConn(server, path, controllerHostingStandalone, func() {}, nil, nil, nil, nil, nil)
+		var st configWatcherStatus
+		if _, err := client.Write([]byte(configWatcherStatusCommand + "\n")); err != nil {
+			return st, err
+		}
+		err := json.NewDecoder(client).Decode(&st)
+		return st, err
+	}}
 	got := check.Run(&doctor.CheckContext{CityPath: cityPath})
 	if got.Status != doctor.StatusWarning || !strings.Contains(got.FixHint, "fs.inotify.max_user_instances") {
 		t.Fatalf("socket doctor = %+v", got)
@@ -127,7 +139,7 @@ func TestConfigWatcherStatusSocket(t *testing.T) {
 		return func() {}, nil
 	}
 	cr.retryConfigWatcher(time.Now().Add(2 * configWatcherRetryInterval))
-	if got = check.Run(&doctor.CheckContext{CityPath: cityPath}); got.Status != doctor.StatusOK {
+	if got = check.Run(&doctor.CheckContext{CityPath: cityPath}); got.Status != doctor.StatusOK || !strings.Contains(got.Message, "is running") {
 		t.Fatalf("recovered socket doctor = %+v", got)
 	}
 }
