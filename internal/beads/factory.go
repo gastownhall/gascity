@@ -598,8 +598,8 @@ func libraryExtensionBackend(scopeRoot string) (string, bool) {
 // the bd front door, because nothing vetted that fallback for this scope and
 // the operator needs the backend's own reason. Executable bd hooks still route
 // to the bd front door exactly as they do for a Dolt scope. A transient
-// refusal of the open (a 503 from bd serve or a gateway in front of it) is
-// retried within a small budget first; see openLibraryExtensionNative.
+// refusal of the open (a 503 from bd serve or a gateway in front of it) earns
+// at most one extra attempt first; see openLibraryExtensionNative.
 //
 // The open runs in a direct native open's env window, not the proxied lane's
 // hermetic one, and that is deliberate parity with the bd CLI door for the
@@ -626,13 +626,12 @@ func (opts StoreOpenOptions) openLibraryExtensionStore(ctx context.Context, prov
 		logNativeUnavailable(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
 		return opts.openBdFallback(provider, diag)
 	}
-	native, attempts, err := opts.openLibraryExtensionNative(ctx, backend)
+	native, note, err := opts.openLibraryExtensionNative(ctx, backend)
 	if err != nil {
-		var tries string
-		if attempts > 1 {
-			tries = fmt.Sprintf(" (%d attempts)", attempts)
+		if note != "" {
+			note = " (" + note + ")"
 		}
-		return StoreOpenResult{}, fmt.Errorf("opening beads backend %q for scope %s through the linked beads library%s: %w", backend, opts.ScopeRoot, tries, err)
+		return StoreOpenResult{}, fmt.Errorf("opening beads backend %q for scope %s through the linked beads library%s: %w", backend, opts.ScopeRoot, note, err)
 	}
 	if marker, ok := native.(libraryExtensionStoreMarker); ok {
 		marker.markLibraryExtensionStore()

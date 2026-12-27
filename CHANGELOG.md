@@ -1693,9 +1693,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "unavailable", the request was not sent), and that outlasted the beads
   library's own short retry, a one-shot command (`gc ready`, `gc bd`, an order
   or hook script) exited 1 and the order dispatcher skipped the order for the
-  tick. gc now retries such a refusal up to three more times, with jittered
-  backoff (0.5-1s, 1-2s, 2-4s, raised to a Retry-After of at most 4s), within
-  15s and the caller's deadline, and logs once how the open ended. A 4xx, any
+  tick. gc now makes one more attempt after 1-2s, or after the server's
+  Retry-After when that is longer, but only when that attempt, taking as long
+  as the first, would end within 15s of the open's start, inside the caller's
+  deadline, and inside the deadline `gc hook run` or an order's condition
+  check hands its command (`GC_STORE_OPEN_DEADLINE`). A process makes one such attempt at a time, and
+  after one is refused again it makes none for that store for 30s. A 4xx, any
   other error, and a local Dolt open are not retried.
 
 - **gc commands on a split city no longer each re-read the whole work store

@@ -2,42 +2,82 @@ package beads
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/fsys"
 	bdhttp "github.com/steveyegge/beads/backend/http"
 )
 
-// The bounded retry of a library-extension (http) backend open that the
-// server or a gateway in front of it turned away for now.
+// The retry of a library-extension (http) backend open that the server, or a
+// gateway in front of it, turned away for now.
 //
 // The open reads the workspace context first. A hosted gateway whose request
 // slots for the project are taken answers that read 503 without forwarding it,
 // and when the 503 outlasts the library's own short read retry the open fails,
 // so a one-shot command exits 1 and the order dispatcher skips the order for
-// the tick. One more round here, spread out further than the library's, gives
-// a briefly saturated gateway room to drain without the caller seeing it.
+// the tick. gc makes ONE more attempt, after the library's sub-second waits
+// are over, and only when that attempt can finish in time:
 //
-// The numbers: three retries waiting 0.5-1s, 1-2s and 2-4s (an exponential
-// base plus up to as much again of jitter, so a fleet of processes refused in
-// the same instant does not come back in the same instant), at most 7s of
-// waiting when the server names no Retry-After. A Retry-After is a floor on
-// the wait, capped at libraryOpenMaxRetryAfter. No retry starts whose wait
-// would end past libraryOpenRetryBudget from the first attempt or past the
-// caller's deadline; each attempt also carries the library's own retry, so
-// the budget, not the attempt count, is what bounds a slow open.
+//   - The wait is 1-2s (a 1s base plus jitter in [0, 1s), so a fleet refused in
+//     the same instant does not come back in the same instant), or the
+//     server's Retry-After when that is longer. A Retry-After is never cut
+//     short: coming back early only earns the same answer, so when the wait it
+//     asks for does not fit, gc gives up instead.
+//   - The attempt must fit: the time already spent, plus the wait, plus as long
+//     again as the first attempt took, must end inside libraryOpenRetryBudget,
+//     the caller's context deadline, and the process deadline a parent handed
+//     down in StoreOpenDeadlineEnv (gc hook run, a condition check), less a
+//     reserve for the work the command still has to do after the open.
+//   - The process gates it (libraryOpenRetryGate): at most
+//     libraryOpenRetryMaxInFlight extra attempts run at once in the process,
+//     and once an extra attempt was refused again, opens of that store make
+//     none until libraryOpenRetryCooldown has passed. So a burst of opens
+//     against an overloaded store adds at most a few requests, not one per
+//     open.
 const (
-	libraryOpenRetries        = 3
-	libraryOpenBaseBackoff    = 500 * time.Millisecond
-	libraryOpenMaxRetryAfter  = 4 * time.Second
-	libraryOpenRetryBudget    = 15 * time.Second
-	libraryOpenRetryLogPrefix = "beads library-backend open"
+	libraryOpenBaseBackoff = time.Second
+	libraryOpenRetryBudget = 15 * time.Second
+	// libraryOpenDeadlineReserveMax caps the time kept back from a process
+	// deadline for the command's own work after the open: a third of the time
+	// the process was given, at most this.
+	libraryOpenDeadlineReserveMax = 3 * time.Second
+	libraryOpenRetryLogPrefix     = "beads library-backend open"
 )
 
-// Test hooks: the retry's sleeper, clock and jitter source.
+// StoreOpenDeadlineEnv names the absolute time (RFC 3339, UTC) by which a
+// process must have finished: a parent that kills or discards a child at a
+// deadline (gc hook run, an order's condition check) sets it, so a store open
+// in the child makes no extra attempt it could not finish in time. A value
+// that does not parse, or has passed, leaves no time for one.
+const StoreOpenDeadlineEnv = "GC_STORE_OPEN_DEADLINE"
+
+// StoreOpenDeadlineEnvEntry renders deadline as a KEY=VALUE environment entry
+// for StoreOpenDeadlineEnv.
+func StoreOpenDeadlineEnvEntry(deadline time.Time) string {
+	return StoreOpenDeadlineEnv + "=" + deadline.UTC().Format(time.RFC3339Nano)
+}
+
+// The process-wide knobs, variables so a test can set them.
+var (
+	// libraryOpenRetryMaxInFlight caps the extra attempts running at once in
+	// this process, across every store.
+	libraryOpenRetryMaxInFlight = 1
+	// libraryOpenRetryCooldown is how long opens of a store make no extra
+	// attempt after one was refused again.
+	libraryOpenRetryCooldown = 30 * time.Second
+	libraryOpenRetryGate     = &libraryOpenRetryGateState{}
+)
+
+// Test hooks: the retry's sleeper, clock, jitter source and process start.
 var (
 	libraryOpenRetrySleep  = sleepContext
 	libraryOpenRetryNow    = time.Now
@@ -47,6 +87,7 @@ var (
 		}
 		return rand.N(n) // #nosec G404 -- retry jitter, not a secret
 	}
+	libraryOpenProcessStart = time.Now()
 )
 
 // sleepContext waits for d or until ctx is done, whichever is first.
@@ -59,6 +100,80 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+// libraryOpenRetryGateState is the process's memory of library-backend open
+// retries: how many extra attempts are running, and which stores are cooling
+// down after an extra attempt was refused again. The zero value is ready.
+type libraryOpenRetryGateState struct {
+	mu       sync.Mutex
+	inFlight int
+	cooldown map[string]time.Time
+}
+
+// reserve claims an extra attempt for the store keyed key at now. It returns a
+// release func, or the reason no attempt may be made.
+func (g *libraryOpenRetryGateState) reserve(key string, now time.Time) (func(), string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if until, ok := g.cooldown[key]; ok && now.Before(until) {
+		return nil, fmt.Sprintf("a retry of this store was refused again recently; retries resume in %s", until.Sub(now).Round(time.Second))
+	}
+	if g.inFlight >= libraryOpenRetryMaxInFlight {
+		return nil, "another store open in this process is already retrying"
+	}
+	g.inFlight++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			g.inFlight--
+			g.mu.Unlock()
+		})
+	}, ""
+}
+
+// refusedAgain starts the store's cooldown at now.
+func (g *libraryOpenRetryGateState) refusedAgain(key string, now time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.cooldown == nil {
+		g.cooldown = make(map[string]time.Time)
+	}
+	g.cooldown[key] = now.Add(libraryOpenRetryCooldown)
+}
+
+// coolingDown reports whether any store is cooling down, so a first-try
+// success pays for no key lookup in the common case.
+func (g *libraryOpenRetryGateState) coolingDown() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.cooldown) > 0
+}
+
+// opened ends the store's cooldown: it answered.
+func (g *libraryOpenRetryGateState) opened(key string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.cooldown, key)
+}
+
+// libraryOpenRetryKey names the store a scope opens for the gate: the server
+// URL and project its http_target.json names, which is what a gateway's
+// per-project slots count, so scopes on one project share one memory. A scope
+// without a readable target is keyed by its own root.
+func libraryOpenRetryKey(scopeRoot string) string {
+	data, err := fsys.OSFS{}.ReadFile(filepath.Join(scopeRoot, ".beads", "http_target.json"))
+	if err == nil {
+		var target struct {
+			URL       string `json:"url"`
+			ProjectID string `json:"expect_project_id"`
+		}
+		if json.Unmarshal(data, &target) == nil && strings.TrimSpace(target.URL) != "" {
+			return strings.TrimSpace(target.URL) + "#" + strings.TrimSpace(target.ProjectID)
+		}
+	}
+	return "scope:" + filepath.Clean(scopeRoot)
 }
 
 // transientLibraryOpenRefusal reports whether err is a refusal the library
@@ -78,58 +193,82 @@ func transientLibraryOpenRefusal(err error) (*bdhttp.ProblemError, bool) {
 	return prob, true
 }
 
-// libraryOpenRetryWait is the wait before retry number retry (0 for the
-// first): the exponential base, raised to the server's capped Retry-After,
-// plus jitter in [0, base).
-func libraryOpenRetryWait(prob *bdhttp.ProblemError, retry int) time.Duration {
-	backoff := libraryOpenBaseBackoff << retry
-	wait := max(backoff, min(prob.RetryAfter, libraryOpenMaxRetryAfter))
-	return wait + libraryOpenRetryJitter(backoff)
+// libraryOpenRetryWait is the wait before the extra attempt: the base plus
+// jitter in [0, base), or the server's Retry-After when that is longer.
+func libraryOpenRetryWait(prob *bdhttp.ProblemError) time.Duration {
+	return max(libraryOpenBaseBackoff+libraryOpenRetryJitter(libraryOpenBaseBackoff), prob.RetryAfter)
 }
 
-// openLibraryExtensionNative opens the scope's native store, retrying a
-// transient refusal (transientLibraryOpenRefusal) within the bounds above. It
-// returns the number of attempts made, and logs once, when there was more
-// than one, how the open ended.
-func (opts StoreOpenOptions) openLibraryExtensionNative(ctx context.Context, backend string) (Store, int, error) {
-	start := libraryOpenRetryNow()
-	for attempt := 1; ; attempt++ {
-		store, err := opts.openNativeStore(ctx)
-		if err == nil {
-			if attempt > 1 {
-				opts.logLibraryOpenRetry(slog.LevelInfo, "recovered from a transient refusal", backend, attempt, start, nil)
-			}
-			return store, attempt, nil
-		}
-		prob, transient := transientLibraryOpenRefusal(err)
-		if !transient || ctx.Err() != nil {
-			if attempt > 1 {
-				opts.logLibraryOpenRetry(slog.LevelWarn, "failed after retrying a transient refusal", backend, attempt, start, err)
-			}
-			return nil, attempt, err
-		}
-		if attempt > libraryOpenRetries {
-			opts.logLibraryOpenRetry(slog.LevelWarn, "gave up on a transient refusal: retries exhausted", backend, attempt, start, err)
-			return nil, attempt, err
-		}
-		wait := libraryOpenRetryWait(prob, attempt-1)
-		resume := libraryOpenRetryNow().Add(wait)
-		if resume.Sub(start) > libraryOpenRetryBudget {
-			opts.logLibraryOpenRetry(slog.LevelWarn, "gave up on a transient refusal: retry budget spent", backend, attempt, start, err)
-			return nil, attempt, err
-		}
-		if deadline, ok := ctx.Deadline(); ok && !resume.Before(deadline) {
-			opts.logLibraryOpenRetry(slog.LevelWarn, "gave up on a transient refusal: caller deadline", backend, attempt, start, err)
-			return nil, attempt, err
-		}
-		if sleepErr := libraryOpenRetrySleep(ctx, wait); sleepErr != nil {
-			opts.logLibraryOpenRetry(slog.LevelWarn, "stopped retrying a transient refusal: caller canceled", backend, attempt, start, err)
-			return nil, attempt, fmt.Errorf("%w while waiting to retry: %w", sleepErr, err)
-		}
+// processOpenDeadline is the deadline StoreOpenDeadlineEnv hands this process,
+// less the reserve for its work after the open. ok is false without one. A
+// value that does not parse leaves no time.
+func processOpenDeadline(now time.Time) (time.Time, bool) {
+	raw := strings.TrimSpace(os.Getenv(StoreOpenDeadlineEnv))
+	if raw == "" {
+		return time.Time{}, false
 	}
+	deadline, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return now, true
+	}
+	reserve := min(libraryOpenDeadlineReserveMax, deadline.Sub(libraryOpenProcessStart)/3)
+	return deadline.Add(-max(reserve, 0)), true
 }
 
-func (opts StoreOpenOptions) logLibraryOpenRetry(level slog.Level, outcome, backend string, attempts int, start time.Time, err error) {
+// openLibraryExtensionNative opens the scope's native store, making one extra
+// attempt after a transient refusal (transientLibraryOpenRefusal) when it fits
+// and the process gate allows it. note, when set, says for the error what
+// became of the retry. It logs once when it made the extra attempt.
+func (opts StoreOpenOptions) openLibraryExtensionNative(ctx context.Context, backend string) (store Store, note string, err error) {
+	start := libraryOpenRetryNow()
+	store, err = opts.openNativeStore(ctx)
+	if err == nil {
+		if libraryOpenRetryGate.coolingDown() {
+			libraryOpenRetryGate.opened(libraryOpenRetryKey(opts.ScopeRoot))
+		}
+		return store, "", nil
+	}
+	prob, transient := transientLibraryOpenRefusal(err)
+	if !transient || ctx.Err() != nil {
+		return nil, "", err
+	}
+	now := libraryOpenRetryNow()
+	attempt := now.Sub(start)
+	wait := libraryOpenRetryWait(prob)
+	end := now.Add(wait + attempt)
+	if end.Sub(start) > libraryOpenRetryBudget {
+		return nil, fmt.Sprintf("not retried: a retry after %s would end past the %s open budget", wait.Round(time.Millisecond), libraryOpenRetryBudget), err
+	}
+	if deadline, ok := ctx.Deadline(); ok && end.After(deadline) {
+		return nil, fmt.Sprintf("not retried: a retry after %s would end past the caller's deadline", wait.Round(time.Millisecond)), err
+	}
+	if deadline, ok := processOpenDeadline(now); ok && end.After(deadline) {
+		return nil, fmt.Sprintf("not retried: a retry after %s would end past this process's deadline", wait.Round(time.Millisecond)), err
+	}
+	key := libraryOpenRetryKey(opts.ScopeRoot)
+	release, refusal := libraryOpenRetryGate.reserve(key, now)
+	if refusal != "" {
+		return nil, "not retried: " + refusal, err
+	}
+	defer release()
+	if sleepErr := libraryOpenRetrySleep(ctx, wait); sleepErr != nil {
+		opts.logLibraryOpenRetry(slog.LevelWarn, "stopped waiting to retry a transient refusal: caller is done", backend, start, err)
+		return nil, "", fmt.Errorf("%w while waiting to retry: %w", sleepErr, err)
+	}
+	store, retryErr := opts.openNativeStore(ctx)
+	if retryErr == nil {
+		libraryOpenRetryGate.opened(key)
+		opts.logLibraryOpenRetry(slog.LevelInfo, "recovered from a transient refusal on its retry", backend, start, nil)
+		return store, "", nil
+	}
+	if _, again := transientLibraryOpenRefusal(retryErr); again {
+		libraryOpenRetryGate.refusedAgain(key, libraryOpenRetryNow())
+	}
+	opts.logLibraryOpenRetry(slog.LevelWarn, "failed on its retry after a transient refusal", backend, start, retryErr)
+	return nil, "retried once", retryErr
+}
+
+func (opts StoreOpenOptions) logLibraryOpenRetry(level slog.Level, outcome, backend string, start time.Time, err error) {
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -137,7 +276,6 @@ func (opts StoreOpenOptions) logLibraryOpenRetry(level slog.Level, outcome, back
 	args := []any{
 		slog.String("backend", backend),
 		slog.String("scope", opts.ScopeRoot),
-		slog.Int("attempts", attempts),
 		slog.Duration("elapsed", libraryOpenRetryNow().Sub(start).Round(time.Millisecond)),
 	}
 	if err != nil {

@@ -39,6 +39,11 @@ func TestHookRunExportsItsDeadline(t *testing.T) {
 	if deadline.Before(before.Add(10*time.Second)) || deadline.After(time.Now().Add(10*time.Second)) {
 		t.Fatalf("%s = %s, want now + 10s (run started %s)", hookDeadlineEnv, deadline, before)
 	}
+	// The same deadline bounds the child's store opens, so an http open makes
+	// no extra attempt the run would kill it in the middle of.
+	if want := beads.StoreOpenDeadlineEnv + "=" + strings.TrimSpace(m[1]); !regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(want) + `$`).MatchString(stdout.String()) {
+		t.Fatalf("gc hook run child env carries no %s:\n%s", want, stdout.String())
+	}
 }
 
 // TestNestedHookRunKeepsTheEarlierDeadline pins a gc hook run inside another:

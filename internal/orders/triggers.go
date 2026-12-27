@@ -8,12 +8,14 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/execenv"
@@ -367,7 +369,13 @@ func checkCondition(a Order, opts TriggerOptions) TriggerResult {
 	cleanupCommand := prepareConditionCommand(cmd, conditionCheckSignalGrace)
 	cmd.WaitDelay = conditionCheckPostCancelWaitDelay
 	cmd.Stdout = io.Discard
-	cmd.Env = mergeConditionEnv(os.Environ(), opts.ConditionEnv)
+	// The check is killed at its deadline, so a store open inside it makes no
+	// extra attempt after a transient refusal that it could not finish by then.
+	conditionEnv := opts.ConditionEnv
+	if deadline, ok := ctx.Deadline(); ok {
+		conditionEnv = append(slices.Clip(conditionEnv), beads.StoreOpenDeadlineEnvEntry(deadline))
+	}
+	cmd.Env = mergeConditionEnv(os.Environ(), conditionEnv)
 	secrets := conditionCheckSensitiveValues(cmd.Env)
 	captureBytes := conditionCheckStderrTailBytes
 	if len(secrets) > 0 {
