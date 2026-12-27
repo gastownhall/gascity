@@ -215,7 +215,9 @@ func (s *NativeDoltStore) ListFullScan(query ListQuery) ([]Bead, error) {
 
 // List returns beads matching the query, through the reader role's listing.
 // It sends NativeListPlan's requests over the store's own pushable type set;
-// see NativeListPlan for what a fanned-out plan reads.
+// see NativeListPlan for what a fanned-out plan reads. On a library-extension
+// store the raw-open listing is bounded so the http client sends it as one
+// request (native_list_remote_one_read.go).
 func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 	return s.list(query, s.withReadRetry)
 }
@@ -231,7 +233,7 @@ func (s *NativeDoltStore) list(query ListQuery, retry func(func(context.Context,
 	if s.typePushdownOff.Load() {
 		pushable = nil
 	}
-	plan := nativeListPlan(query, pushable)
+	plan, oneRead := s.listPlan(query, pushable)
 	s.noteUnkeyedPlan(query, plan)
 	var (
 		out   []Bead
@@ -251,7 +253,7 @@ func (s *NativeDoltStore) list(query ListQuery, retry func(func(context.Context,
 			if req.IssueType != "" && s.typePushdownOff.Load() {
 				req.IssueType = ""
 			}
-			page, err := s.listPlanRequest(ctx, reader, req, &tally)
+			page, err := s.listPlanRequestWhole(ctx, reader, req, oneRead, &tally)
 			if err != nil {
 				return err
 			}

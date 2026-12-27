@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
@@ -7796,5 +7797,50 @@ func TestSupervisorLogTail(t *testing.T) {
 	}
 	if got, want := supervisorLogTail(path, 2), "two\nthree\n"; got != want {
 		t.Fatalf("tail = %q, want %q", got, want)
+	}
+}
+
+// TestBuildSupervisorServiceDataPersistsRemoteListOneReadKillSwitch pins the
+// remedy for the one-request raw-open listing on an http work store (#10321):
+// the controller reads GC_REMOTE_LIST_ONE_READ in the supervisor's process,
+// so `GC_REMOTE_LIST_ONE_READ=off gc start` must write it into the service
+// file, and a later plain `gc start` must drop it.
+func TestBuildSupervisorServiceDataPersistsRemoteListOneReadKillSwitch(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	t.Setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+	t.Setenv("GC_SUPERVISOR_ENV", "")
+	t.Setenv(beads.RemoteListOneReadEnv, "off")
+
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	if got := supervisorServiceEnvMap(data.ExtraEnv); got[beads.RemoteListOneReadEnv] != "off" {
+		t.Fatalf("ExtraEnv[%s] = %q, want %q without a GC_SUPERVISOR_ENV opt-in (all env: %#v)", beads.RemoteListOneReadEnv, got[beads.RemoteListOneReadEnv], "off", got)
+	}
+	systemdContent, err := renderSupervisorTemplate(supervisorSystemdTemplate, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(systemdContent, "Environment="+beads.RemoteListOneReadEnv+`="off"`) {
+		t.Fatalf("systemd unit missing %s env:\n%s", beads.RemoteListOneReadEnv, systemdContent)
+	}
+	launchdContent, err := renderSupervisorTemplate(supervisorLaunchdTemplate, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(launchdContent, "<key>"+beads.RemoteListOneReadEnv+"</key>") {
+		t.Fatalf("launchd plist missing %s env:\n%s", beads.RemoteListOneReadEnv, launchdContent)
+	}
+
+	t.Setenv(beads.RemoteListOneReadEnv, "")
+	data, err = buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	if _, ok := supervisorServiceEnvMap(data.ExtraEnv)[beads.RemoteListOneReadEnv]; ok {
+		t.Fatalf("ExtraEnv still carries %s after it was unset", beads.RemoteListOneReadEnv)
 	}
 }
