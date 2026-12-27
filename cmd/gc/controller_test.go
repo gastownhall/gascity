@@ -748,9 +748,9 @@ func assertConfigWatcherStarted(t *testing.T, stderr string) {
 	}
 }
 
-func startConfigWatcherForTest(t *testing.T, targets []config.WatchTarget, debounceDelay time.Duration, dirty *atomic.Bool, wake *controllerWake, stderr *bytes.Buffer) func() {
+func startConfigWatcherForTest(t *testing.T, targets []config.WatchTarget, dirty *atomic.Bool, wake *controllerWake, stderr *bytes.Buffer) func() {
 	t.Helper()
-	cleanup, err := watchConfigTargets(targets, debounceDelay, dirty, wake, stderr)
+	cleanup, err := watchConfigTargetsWithError(targets, testConfigDebounce, dirty, wake, stderr)
 	if err != nil {
 		t.Fatalf("config watcher failed to start: %v", err)
 	}
@@ -774,7 +774,7 @@ func TestWatchConfigDirs_DetectsFileChangeAndSetsDirty(t *testing.T) {
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: dir, DiscoverConventions: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
+	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: dir, DiscoverConventions: true}}, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	// Rewrite city.toml — fsnotify watches the dir, so the write fires
@@ -839,7 +839,7 @@ func TestWatchConfigDirs_FileSeedStillWatchesFile(t *testing.T) {
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: tomlPath}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
+	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: tomlPath}}, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	if err := os.WriteFile(tomlPath, []byte("[workspace]\nname = \"test-v2\"\n"), 0o644); err != nil {
@@ -866,7 +866,7 @@ func TestWatchConfigDirs_CityRootDoesNotWatchUnrelatedNestedSubdir(t *testing.T)
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: dir, DiscoverConventions: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
+	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: dir, DiscoverConventions: true}}, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	select {
@@ -912,7 +912,7 @@ func TestWatchConfigDirs_CityRootIgnoresRuntimeTraceWrites(t *testing.T) {
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: dir, DiscoverConventions: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
+	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: dir, DiscoverConventions: true}}, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	select {
@@ -967,7 +967,7 @@ func TestWatchConfigDirs_SymlinkSeedDirWatchesNestedPreExistingDir(t *testing.T)
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: linkDir, Recursive: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
+	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: linkDir, Recursive: true}}, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	if err := os.WriteFile(promptPath, []byte("edited\n"), 0o644); err != nil {
@@ -995,7 +995,7 @@ func TestWatchConfigDirs_RecreatedRecursiveSubdirStillWatched(t *testing.T) {
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: agentsDir, Recursive: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
+	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: agentsDir, Recursive: true}}, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	if err := os.RemoveAll(agentDir); err != nil {
@@ -1060,7 +1060,7 @@ func TestWatchConfigDirs_Regression780_DetectsEditInPreExistingNestedSubdir(t *t
 	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{
 		{Path: dir, DiscoverConventions: true},
 		{Path: agentsDir, Recursive: true},
-	}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
+	}, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	// Drain any startup poke.

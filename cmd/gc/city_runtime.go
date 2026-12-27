@@ -3308,7 +3308,7 @@ func (cr *CityRuntime) restartConfigWatcher() error {
 		dirty = &atomic.Bool{}
 		cr.configDirty = dirty
 	}
-	cleanup, err := watchConfigTargets(cr.configWatcherTargets(), cr.configDebounce, dirty, cr.wakeOf(), cr.stderr)
+	cleanup, err := watchConfigTargetsWithError(cr.configWatcherTargets(), cr.configDebounce, dirty, cr.wakeOf(), cr.stderr)
 	if err != nil {
 		fmt.Fprintf(cr.stderr, "%s: config watcher: %v (reload on tick only)\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
 	}

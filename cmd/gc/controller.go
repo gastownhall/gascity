@@ -810,7 +810,15 @@ func isConventionDiscoveryDirName(base string) bool {
 	return false
 }
 
-func watchConfigTargets(targets []config.WatchTarget, debounceDelay time.Duration, dirty *atomic.Bool, wake *controllerWake, stderr io.Writer) (func(), error) {
+func watchConfigTargets(targets []config.WatchTarget, debounceDelay time.Duration, dirty *atomic.Bool, wake *controllerWake, stderr io.Writer) func() {
+	cleanup, err := watchConfigTargetsWithError(targets, debounceDelay, dirty, wake, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc start: config watcher: %v (reload on tick only)\n", err) //nolint:errcheck // best-effort stderr
+	}
+	return cleanup
+}
+
+func watchConfigTargetsWithError(targets []config.WatchTarget, debounceDelay time.Duration, dirty *atomic.Bool, wake *controllerWake, stderr io.Writer) (func(), error) {
 	if debounceDelay <= 0 {
 		debounceDelay = defaultConfigDebounce
 	}
