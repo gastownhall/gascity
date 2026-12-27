@@ -31,6 +31,7 @@ go_test(
     srcs = [
         "fence_test.go",
         "hangbudget_test.go",
+        "http_credential_projection_unix_test.go",
         "meta_privacy_test.go",
         "process_env_projection_test.go",
         "process_table_contract_test.go",
