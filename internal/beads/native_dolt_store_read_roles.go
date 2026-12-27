@@ -150,10 +150,79 @@ func (s *NativeDoltStore) Get(id string) (Bead, error) {
 	return out, err
 }
 
+// RemoteLedgerScanDeadline bounds a full scan of a library-extension store —
+// a remote one, such as http — that its caller asks for by name
+// (ListFullScan): the storage-class containment census and the cache's
+// prime and reconcile. Such a read is one request per page of rows, so it
+// takes the page count times the store's latency: a few thousand beads
+// against a hosted store that answers a page in two seconds already approach
+// the 90s read budget with nothing wrong, and a store answering more slowly
+// than usual would fail every such read, whatever the ledger held, and throw
+// away everything the server had already read for it. The retry window stays
+// the read budget, so a store that keeps failing is given up on as fast as
+// before; only a read that keeps making progress may run this long. Ten
+// minutes is the containment lease's own cap on how stale a verdict may be
+// (cmd/gc's strandRecheckFreshCap): a census that took longer could not seed
+// a lease anyone accepts.
+const RemoteLedgerScanDeadline = 10 * time.Minute
+
+// IsFullScan reports whether query reads every row of the store its tier and
+// closed-ness admit: a scan with no filter (ParentIDs included) and no limit.
+// ListFullScan gives only such a query the full-scan deadline.
+func IsFullScan(query ListQuery) bool {
+	return query.AllowScan && !query.HasFilter() && len(query.ParentIDs) == 0 && query.Limit <= 0
+}
+
+// FullScanLister is a store that can run a full scan its caller names as
+// one (ListFullScan) under a longer read deadline than an ordinary List:
+// NativeDoltStore, for a library-extension store, and the wrappers that
+// forward it.
+type FullScanLister interface {
+	ListFullScan(query ListQuery) ([]Bead, error)
+}
+
+// ListFullScan runs query, a full scan (IsFullScan) its caller vouches for —
+// the storage-class containment census, the cache's prime and reconcile —
+// through the store's FullScanLister when it is one, and through List
+// otherwise. On a library-extension store the read runs to
+// RemoteLedgerScanDeadline rather than the read budget, which still bounds
+// its retries; every other read, and every other store, keeps its own.
+func ListFullScan(lister interface {
+	List(query ListQuery) ([]Bead, error)
+}, query ListQuery,
+) ([]Bead, error) {
+	if full, ok := lister.(FullScanLister); ok {
+		return full.ListFullScan(query)
+	}
+	return lister.List(query)
+}
+
+var _ FullScanLister = (*NativeDoltStore)(nil)
+
+// ListFullScan is List for a full scan its caller names as one: on a
+// library-extension store a query that IsFullScan runs to
+// RemoteLedgerScanDeadline, with the read budget still bounding its retries.
+// Any other query, or any other store, reads exactly as List does.
+func (s *NativeDoltStore) ListFullScan(query ListQuery) ([]Bead, error) {
+	if !s.libraryExtension || !IsFullScan(query) {
+		return s.List(query)
+	}
+	budget := s.readRetryBudget()
+	return s.list(query, func(fn func(context.Context, beadslib.Storage) error) error {
+		return s.withReadRetryWindow(context.Background(), max(RemoteLedgerScanDeadline, budget), budget, fn)
+	})
+}
+
 // List returns beads matching the query, through the reader role's listing.
 // It sends NativeListPlan's requests over the store's own pushable type set;
 // see NativeListPlan for what a fanned-out plan reads.
 func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
+	return s.list(query, s.withReadRetry)
+}
+
+// list is List with the read's retry chain supplied: withReadRetry for List,
+// the full-scan deadline for ListFullScan.
+func (s *NativeDoltStore) list(query ListQuery, retry func(func(context.Context, beadslib.Storage) error) error) ([]Bead, error) {
 	if !query.HasFilter() && !query.AllowScan {
 		return nil, fmt.Errorf("listing beads: %w", ErrQueryRequiresScan)
 	}
@@ -168,7 +237,7 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 		out   []Bead
 		tally nativeListTally
 	)
-	err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+	err := retry(func(ctx context.Context, storage beadslib.Storage) error {
 		tally = nativeListTally{}
 		reader, err := storage.IssueReader()
 		if err != nil {

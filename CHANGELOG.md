@@ -1688,6 +1688,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gc commands on a split city no longer each re-read the whole work store
+  when the controller's containment lease is unavailable.** A one-shot command
+  (a hook, `gc ready`, `gc prime`, an order) that could not use the lease, for
+  example after the first boot following an upgrade, after the lease lapsed,
+  or after a recheck failed, re-ran the stranded-bead check itself. That check
+  reads every bead in the work store. With dozens of sessions on a hosted
+  (http) bead store, these concurrent scans overloaded the store, and the
+  commands whose scans failed refused to run. Now only one command per binding
+  runs the check at a time. The others wait up to 45 seconds and use the
+  verdict it leaves beside the convergence marker. A command still waiting
+  after that fails with a retryable "check in progress" error instead of
+  starting a second check. A verdict is used only under the lease's own rules:
+  the same binding files, work-store identity and build; serving or
+  degraded-serving; and no older than the lease would allow for a check that
+  slow, 10 minutes at most. A newer lease about the same state, or
+  `GC_STORAGE_CONTAINMENT_LEASE=off`, still sends a command to its own check,
+  and a build without a commit stamp shares no verdicts. The first boot after
+  an upgrade now publishes a lease when it records the work-store identity in
+  an older convergence marker. On a hosted (http) work store, the containment
+  check and the priming and periodic refresh of the controller's bead cache
+  may now run for up to 10 minutes instead of failing after 90 seconds. A
+  store that keeps failing is still given up on after 90 seconds. The
+  controller also rechecks a hosted store early enough that its lease does not
+  lapse between rechecks, as long as a recheck takes under about three
+  minutes. The bead cache no longer refreshes a store while a prime of that
+  store is still running, or the other way round.
+
 - **gc sends no revision-fenced writes to a `bd connect` (http) scope through
   the bd CLI.** bd parses `--if-revision` on such a scope too, so gc treated the
   store as offering conditional writes. A Beads Cloud cell does not serve the
