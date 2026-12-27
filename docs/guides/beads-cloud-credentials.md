@@ -160,8 +160,10 @@ section works:
   configured for the host. Run `bd auth status <url> --check` to see the
   server's answer.
 - **`gc doctor`** reports the `bd` the city runs against the range this `gc`
-  supports, and warns when a section uses `method` while the city runs a `bd`
-  older than 1.5.0.
+  supports. `gc start` and `gc doctor` refuse a section that uses `method`
+  while the city runs a `bd` older than 1.5.0, unless the section also keeps a
+  `password` for that older `bd`. `GC_BD_VERSION_GUARD=warn` turns the
+  refusal into a warning.
 - **A private certificate authority** is set per workspace with
   `bd connect --ca-file`. The orchestrator's in-process store reads the CA
   from the workspace connection only, not from `BEADS_HTTP_CA_FILE`.
