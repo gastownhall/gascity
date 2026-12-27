@@ -1960,6 +1960,34 @@ find_port_holder() {
     run_lsof -nP -t -iTCP:"$DOLT_PORT" -sTCP:LISTEN 2>/dev/null | head -1
 }
 
+# ps_utf8 runs ps with the given arguments under a UTF-8 locale. ps renders
+# a non-ASCII byte in a command line by the locale's character set: under C
+# or an unset LANG, macOS prints "é" as "M-CM-)" and procps as "?", so the
+# output no longer matches a path as written. The first UTF-8 locale the host
+# lists is used; with none, ps runs under the caller's locale.
+ps_utf8() {
+    local loc utf8_loc=""
+    for loc in $(locale -a 2>/dev/null); do
+        case "$loc" in
+            C.UTF-8|C.utf8|en_US.UTF-8|en_US.utf8)
+                utf8_loc="$loc"
+                break
+                ;;
+        esac
+    done
+    if [ -n "$utf8_loc" ]; then
+        LC_ALL="$utf8_loc" ps "$@"
+    else
+        ps "$@"
+    fi
+}
+
+# ps_args_utf8 prints the command line ps reports for a PID, read under a
+# UTF-8 locale (see ps_utf8).
+ps_args_utf8() {
+    ps_utf8 -p "$1" -o args= 2>/dev/null
+}
+
 # verify_our_server checks if a PID belongs to our server (matching data-dir).
 # Returns 0 if ours, 1 if imposter or unknown.
 verify_our_server() {
@@ -1975,7 +2003,7 @@ verify_our_server() {
 
     # Layer 2: Process args from ps — check --config or --data-dir.
     local proc_args
-    proc_args=$(ps -p "$pid" -o args= 2>/dev/null) || return 1
+    proc_args=$(ps_args_utf8 "$pid") || return 1
     case "$proc_args" in
         *"--config $CONFIG_FILE"*|*"--config=$CONFIG_FILE"*)
             return 0
@@ -3186,13 +3214,13 @@ find_dolt_pid() {
     # 3. ps grep fallback (least reliable) — try --config first, then --data-dir.
     if [ -n "$CONFIG_FILE" ]; then
         local config_pid
-        config_pid=$(ps ax -o pid,args 2>/dev/null | grep "dolt sql-server" | grep -- "--config.*$CONFIG_FILE" | grep -v grep | awk '{print $1}' | head -1)
+        config_pid=$(ps_utf8 ax -o pid,args 2>/dev/null | grep "dolt sql-server" | grep -- "--config.*$CONFIG_FILE" | grep -v grep | awk '{print $1}' | head -1)
         if [ -n "$config_pid" ]; then
             echo "$config_pid"
             return
         fi
     fi
-    ps ax -o pid,args 2>/dev/null | grep "dolt sql-server" | grep -- "--data-dir.*$(basename "$DATA_DIR")" | grep -v grep | awk '{print $1}' | head -1
+    ps_utf8 ax -o pid,args 2>/dev/null | grep "dolt sql-server" | grep -- "--data-dir.*$(basename "$DATA_DIR")" | grep -v grep | awk '{print $1}' | head -1
 }
 
 # allocate_port determines the dolt server port.

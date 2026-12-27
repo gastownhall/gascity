@@ -324,6 +324,28 @@ format_age() {
   fi
 }
 
+# ps_utf8 runs ps with the given arguments under a UTF-8 locale. ps renders a
+# non-ASCII byte in a command line by the locale's character set: under C or an
+# unset LANG, macOS prints "é" as "M-CM-)" and procps as "?", so a path in the
+# output no longer names the file. The first UTF-8 locale the host lists is
+# used; with none, ps runs under the caller's locale.
+ps_utf8() {
+  utf8_loc=""
+  for loc in $(locale -a 2>/dev/null); do
+    case "$loc" in
+      C.UTF-8|C.utf8|en_US.UTF-8|en_US.utf8)
+        utf8_loc="$loc"
+        break
+        ;;
+    esac
+  done
+  if [ -n "$utf8_loc" ]; then
+    LC_ALL="$utf8_loc" ps "$@"
+  else
+    ps "$@"
+  fi
+}
+
 path_mtime() {
   pm_value=$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0)
   case "$pm_value" in
@@ -615,7 +637,7 @@ if [ "${GC_HEALTH_SKIP_ZOMBIE_SCAN:-0}" != "1" ]; then
   # the args line it already holds, and emits `pid<TAB>config_path` so the
   # shell loop below can do the foreign-managed check without re-forking ps.
   candidate_pids=" $(pgrep -x dolt 2>/dev/null | tr '\n' ' ' || true)"
-  ps -eo pid=,stat=,args= 2>/dev/null | awk \
+  ps_utf8 -eo pid=,stat=,args= 2>/dev/null | awk \
     -v server="$server_pid" -v rigs="$rig_dolt_pids" -v cands="$candidate_pids" '
     BEGIN {
       # Build an O(1) lookup set from the pgrep candidates once. The

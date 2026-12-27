@@ -496,6 +496,7 @@ func TestFindDoltPIDTreatsANonPIDFileAsStale(t *testing.T) {
 		"kill() { return 0; }",
 		"find_port_holder() { :; }",
 		"ps() { :; }",
+		"ps_utf8() { :; }",
 		extractShellFunction(t, string(src), "find_dolt_pid"),
 		"find_dolt_pid",
 	}, "\n") + "\n"
