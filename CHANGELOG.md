@@ -1693,7 +1693,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   then skipped the bead (or drained) and `gc bd update <id> --claim` exited 1,
   so a bead that was now `in_progress` and assigned to the caller was left
   with nobody working it; a cell serves no reclaim or sweep to hand it back.
-  A failed claim is now settled by reading the bead back, never by retrying:
+  A failed claim is now settled by reading the bead back; the settle never
+  replays the claim:
   in progress and assigned to the claim's actor, it is handed out as claimed
   (`gc bd update --claim` answers as a successful claim and says why on
   stderr); in progress for someone else, or closed, it is a lost race; still

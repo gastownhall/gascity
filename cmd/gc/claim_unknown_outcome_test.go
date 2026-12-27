@@ -68,8 +68,13 @@ func TestSettleFailedHookClaim(t *testing.T) {
 			if tc.wantErr == nil && err != nil || tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}
-			if tc.readErr != nil && errors.Is(tc.readErr, beads.ErrNotFound) && !errors.Is(err, tc.claimErr) {
-				t.Fatalf("err = %v, want the claim's own error kept beside the read's not-found", err)
+			if tc.readErr != nil && errors.Is(tc.readErr, beads.ErrNotFound) {
+				if !errors.Is(err, tc.claimErr) {
+					t.Fatalf("err = %v, want the claim's own error kept beside the read's not-found", err)
+				}
+				if errors.Is(err, errHookClaimUnresolved) {
+					t.Fatalf("err = %v: a bead the read-back proves absent is no unknown outcome", err)
+				}
 			}
 			if tc.wantBead != (got.ID == "work-1") {
 				t.Fatalf("bead = %+v, want the row returned: %v", got, tc.wantBead)
@@ -330,10 +335,79 @@ func TestDoHookClaimStillSkipsAClaimThatDidNotLand(t *testing.T) {
 	}
 }
 
+// TestDoHookClaimSkipsABeadTheReadBackProvesAbsent pins the routed tier's
+// answer to a claim that failed with a miss gc does not recognize (a remote
+// store's wire 404) when the read-back finds no such bead either: the bead is
+// held nowhere here, so it is skipped and the next one claimed. Reading it as
+// an unknown outcome would stop the seat on every such bead.
+func TestDoHookClaimSkipsABeadTheReadBackProvesAbsent(t *testing.T) {
+	const wireMiss = "exit status 1: Error: claimIssue: bd serve at https://bdserve.example.test:30635 answered 404 not_found: no issue or wisp with that id"
+	var claims []string
+	original := hookClaimCommandRunnerWithEnvContext
+	t.Cleanup(func() { hookClaimCommandRunnerWithEnvContext = original })
+	hookClaimCommandRunnerWithEnvContext = func(_ context.Context, env map[string]string) beads.CommandRunner {
+		return func(_ string, name string, args ...string) ([]byte, error) {
+			cmd := strings.Join(args, " ")
+			switch {
+			case name == "bd" && cmd == "update work-1 --claim --json":
+				claims = append(claims, cmd)
+				return nil, errors.New(wireMiss)
+			case name == "bd" && cmd == "update work-2 --claim --json":
+				claims = append(claims, cmd)
+				row := openRouted("work-2", "")
+				row.Status, row.Assignee = "in_progress", env["BEADS_ACTOR"]
+				return json.Marshal([]map[string]any{bdIssueJSON(row)})
+			case name == "bd" && cmd == "show --json work-1":
+				return []byte(`{"error": "no issues found matching the provided IDs", "schema_version": 1}`), errors.New("exit status 1: Issue work-1 not found")
+			case name == "bd" && strings.HasPrefix(cmd, "query --json ephemeral=true AND id=work-1"):
+				return []byte("[]"), nil
+			case name == "bd" && cmd == "show --json work-2":
+				row := openRouted("work-2", "")
+				row.Status, row.Assignee = "in_progress", "worker-1"
+				return json.Marshal([]map[string]any{bdIssueJSON(row)})
+			default:
+				return nil, errors.New("fake bd: not modeled")
+			}
+		}
+	}
+	var claimFailed []string
+	ops := hookClaimOps{
+		Runner:            routedCandidates(t, openRouted("work-1", ""), openRouted("work-2", "")),
+		DrainAck:          func(io.Writer) error { return nil },
+		EmitClaimFailed:   func(beadID string, _ hookClaimOptions, _ error) { claimFailed = append(claimFailed, beadID) },
+		EmitClaimRejected: func(string, string, string) {},
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := doHookClaim("query", "/rig", hookClaimOptions{
+		Assignee:           "worker-1",
+		IdentityCandidates: []string{"worker-1"},
+		RouteTargets:       []string{"worker"},
+		JSON:               true,
+	}, ops, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("doHookClaim = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	var result hookClaimJSONResult
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("stdout is not JSON: %v\nraw: %s\nstderr: %s", err, stdout.String(), stderr.String())
+	}
+	if result.Action != "work" || result.BeadID != "work-2" {
+		t.Fatalf("result = %+v, want work-2 after work-1 was proved absent", result)
+	}
+	if want := []string{"update work-1 --claim --json", "update work-2 --claim --json"}; !reflect.DeepEqual(claims, want) {
+		t.Fatalf("claims = %q, want %q", claims, want)
+	}
+	if strings.Contains(stderr.String(), "claim outcome unknown") || !reflect.DeepEqual(claimFailed, []string{"work-1"}) {
+		t.Fatalf("claim_failed=%q stderr=%q, want work-1 skipped as a failed claim, not an unknown outcome", claimFailed, stderr.String())
+	}
+}
+
 // claimCellBdScript is a fake bd for `gc bd update <id> --claim` on a cell
 // whose gateway loses the answer: the claim fails with CLAIM_ERR (by default
-// the gateway's 502), or succeeds with CLAIM_OK; show answers SHOW_JSON, or
-// fails with SHOW_ERR. Every call is appended to CALL_LOG.
+// the gateway's 502), writing its --json failure to stderr as bd does, or
+// succeeds with CLAIM_OK; show answers SHOW_JSON, or fails with SHOW_ERR, or
+// reports no such issue with SHOW_MISSING. Every call is appended to CALL_LOG.
 const claimCellBdScript = `#!/bin/sh
 printf '%s\n' "$*" >> "${CALL_LOG}"
 case "$1" in
@@ -345,13 +419,17 @@ case "$1" in
     msg="${CLAIM_ERR:-updateIssue: bd serve at http://127.0.0.1:60909 answered 502 outcome_unknown: the gateway could not confirm the write; it may have been applied}"
     echo "Error updating $2: $msg" >&2
     case " $* " in
-      *" --json "*) printf '{"error":"1 of 1 issues failed to update","failed":[{"id":"%s","error":"updating issue: %s"}],"schema_version":1}\n' "$2" "$msg" ;;
+      *" --json "*) printf '{"error":"1 of 1 issues failed to update","failed":[{"id":"%s","error":"updating issue: %s"}],"schema_version":1}\n' "$2" "$msg" >&2 ;;
     esac
     exit 1
     ;;
   show)
     if [ -n "${SHOW_ERR}" ]; then
       echo "${SHOW_ERR}" >&2
+      exit 1
+    fi
+    if [ -n "${SHOW_MISSING}" ]; then
+      echo "Error: no issue found matching \"$3\"" >&2
       exit 1
     fi
     printf '%s\n' "${SHOW_JSON}"
@@ -412,8 +490,8 @@ func TestGcBdClaimAnswersAClaimThatLandedButAnswered502(t *testing.T) {
 			if msg := stderr.String(); !strings.Contains(msg, "the claim landed") || !strings.Contains(msg, "502 outcome_unknown") {
 				t.Fatalf("stderr = %q, want a note that bd's 502 hid a claim that landed", msg)
 			}
-			if strings.Contains(stdout.String(), "failed to update") {
-				t.Fatalf("stdout = %q: bd's failure must not be replayed for a claim that landed", stdout.String())
+			if strings.Contains(stdout.String(), "failed to update") || strings.Contains(stderr.String(), "failed to update") {
+				t.Fatalf("stdout=%q stderr=%q: bd's failure must not be replayed for a claim that landed", stdout.String(), stderr.String())
 			}
 			if jsonOut {
 				var got []beads.Bead
@@ -433,6 +511,7 @@ func TestGcBdClaimAnswersAClaimThatLandedButAnswered502(t *testing.T) {
 func TestGcBdClaimReplaysAFailureTheRowDoesNotContradict(t *testing.T) {
 	for _, tc := range []struct {
 		name, showJSON, claimErr, showErr, actor string
+		showMissing                              bool
 		wantReads                                int
 		wantNote                                 bool
 	}{
@@ -442,12 +521,17 @@ func TestGcBdClaimReplaysAFailureTheRowDoesNotContradict(t *testing.T) {
 		{name: "bd refused the claim by the bead's state", showJSON: heldClaimRow, claimErr: "updateIssue: bd serve at http://127.0.0.1:60909 answered 409 already_claimed: issue is claimed by another actor", actor: "rig/worker"},
 		{name: "no actor to check the claim for", showJSON: heldClaimRow},
 		{name: "the read fails", showErr: "Error: getIssue: bd serve at http://127.0.0.1:60909 answered 503 unavailable", actor: "rig/worker", wantReads: 1, wantNote: true},
+		// The store's exact read asks the wisp plane too before it reports a miss.
+		{name: "the bead is gone", showMissing: true, actor: "rig/worker", wantReads: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			callLog := claimCellSetup(t, tc.showJSON)
 			t.Setenv("BEADS_ACTOR", tc.actor)
 			t.Setenv("CLAIM_ERR", tc.claimErr)
 			t.Setenv("SHOW_ERR", tc.showErr)
+			if tc.showMissing {
+				t.Setenv("SHOW_MISSING", "1")
+			}
 
 			var stdout, stderr bytes.Buffer
 			if got := doBd([]string{"update", "demo-abc", "--claim"}, &stdout, &stderr); got != 1 {
@@ -479,6 +563,8 @@ func TestGcBdClaimSettlesOnlyAPlainClaim(t *testing.T) {
 		{args: []string{"update", "demo-abc", "--claim", "--set-metadata", "k=v"}},
 		{args: []string{"update", "demo-abc"}},
 		{args: []string{"close", "demo-abc", "--claim"}},
+		{args: []string{"update", "demo-abc", "--status", "in_progress"}},
+		{args: []string{"update", "demo-abc", "--assignee", "rig/worker"}},
 	} {
 		if _, _, ok := bdClaimPassthrough(tc.args); ok != tc.ok {
 			t.Errorf("bdClaimPassthrough(%q) = %v, want %v", tc.args, ok, tc.ok)
@@ -517,11 +603,15 @@ func TestGcBdClaimPassesASuccessfulClaimThrough(t *testing.T) {
 // error, the in-process shape of a lost answer.
 type lostAnswerGraph struct {
 	storebinding.GraphStore
-	claimErr error
-	getErr   error
+	claimErr  error
+	getErr    error
+	skipClaim bool // the write fails before it lands
 }
 
 func (g lostAnswerGraph) Claim(id, assignee string) (beads.Bead, bool, error) {
+	if g.skipClaim {
+		return beads.Bead{}, false, g.claimErr
+	}
 	if _, _, err := g.GraphStore.Claim(id, assignee); err != nil {
 		return beads.Bead{}, false, err
 	}
@@ -554,6 +644,37 @@ func TestBdByIDClaimAnswersAClaimThatLandedButErrored(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "the claim landed") {
 		t.Fatalf("stderr = %q, want a note that the error hid a claim that landed", stderr.String())
+	}
+
+	// A failed claim whose row shows it did not land is a failure, whatever
+	// the row says otherwise: an open bead, or one another worker holds.
+	for _, tc := range []struct{ id, holder string }{{id: "gcg-c03"}, {id: "gcg-c04", holder: "rig/other"}} {
+		mintClaimRouteBead(t, store, tc.id, nil)
+		if tc.holder != "" {
+			if _, ok, err := graph.Claim(tc.id, tc.holder); err != nil || !ok {
+				t.Fatalf("seeding %s held by %s: ok=%v err=%v", tc.id, tc.holder, ok, err)
+			}
+		}
+		notLanded := lostAnswerGraph{GraphStore: graph, claimErr: errors.New("i/o timeout"), skipClaim: true}
+		stdout.Reset()
+		stderr.Reset()
+		if code := doBdByIDClaim(notLanded, tc.id, "rig/worker", true, "the graph binding", &stdout, &stderr); code != 1 {
+			t.Fatalf("doBdByIDClaim(%s) = %d, want 1: the claim did not land; stdout=%q", tc.id, code, stdout.String())
+		}
+		if stdout.Len() != 0 || strings.Contains(stderr.String(), "the claim landed") || strings.Contains(stderr.String(), "may still have landed") {
+			t.Fatalf("stdout=%q stderr=%q, want only the claim's own failure", stdout.String(), stderr.String())
+		}
+	}
+
+	// A bead that is gone gets the claim's failure and no note.
+	gone := lostAnswerGraph{GraphStore: graph, claimErr: errors.New("i/o timeout"), skipClaim: true, getErr: fmt.Errorf("getting bead: %w", beads.ErrNotFound)}
+	stdout.Reset()
+	stderr.Reset()
+	if code := doBdByIDClaim(gone, "gcg-c05", "rig/worker", false, "the graph binding", &stdout, &stderr); code != 1 {
+		t.Fatalf("doBdByIDClaim(gone) = %d, want 1", code)
+	}
+	if strings.Contains(stderr.String(), "may still have landed") {
+		t.Fatalf("stderr = %q: a bead that is gone cannot hold a claim that landed", stderr.String())
 	}
 
 	// A read that fails too leaves the outcome unknown, and says so.

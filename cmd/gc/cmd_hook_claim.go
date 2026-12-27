@@ -1180,9 +1180,10 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 // agent's work-directory bd context, so a graph step in a relocated class store
 // is visible-but-unclaimable until the claim is class-routed (ga-601v2).
 // beads.ErrNotFound is the ONLY error that carries that proof: BdStore.Claim
-// wraps it when bd reports no such issue, and every other failure — a write
-// timeout, store contention, a controller-socket flap — leaves ownership
-// unresolved and must keep failing closed.
+// wraps it when bd reports no such issue, and settleFailedHookClaim wraps it
+// when the read-back of a failed claim finds no such bead. Every other failure
+// — a write timeout, store contention, a controller-socket flap — leaves
+// ownership unresolved, and is settled from the bead's row or fails closed.
 func hookClaimBeadIsElsewhere(err error) bool {
 	return errors.Is(err, beads.ErrNotFound)
 }
