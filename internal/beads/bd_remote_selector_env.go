@@ -1,6 +1,6 @@
 package beads
 
-import "strings"
+import "github.com/gastownhall/gascity/internal/processenv"
 
 // BDRemoteSelectorEnvKeys are bd's ambient remote selectors. From beads 1.5 a
 // shell can select a saved remote (`bd remote add`, `bd remote login`) for
@@ -11,10 +11,10 @@ import "strings"
 // bdContributorRoutingOptOutEnvKeys): a BD_REMOTE an operator exported for
 // their own shell would send a city's reads and writes to another service. So
 // no bd child gc starts for its store, lifecycle or probe work carries one, and
-// agent sessions start with it unset (internal/processenv pins the same name
-// empty). A bd argv's explicit -R/--remote is the caller's choice and is left
-// alone.
-var BDRemoteSelectorEnvKeys = []string{"BD_REMOTE"}
+// agent sessions start with it unset (internal/processenv pins the same names
+// empty, and owns the list). A bd argv's explicit -R/--remote is the caller's
+// choice and is left alone.
+var BDRemoteSelectorEnvKeys = processenv.BeadsRemoteSelectorEnvKeys
 
 // WithoutBDRemoteSelectorEnv returns environ without any entry for a
 // BDRemoteSelectorEnvKeys variable. Every bd child env builder applies it last,
@@ -32,11 +32,16 @@ func WithoutBDRemoteSelectorEnv(environ []string) []string {
 }
 
 func isBDRemoteSelectorEntry(entry string) bool {
-	key, _, _ := strings.Cut(entry, "=")
-	for _, selector := range BDRemoteSelectorEnvKeys {
-		if key == selector {
-			return true
+	key, _, _ := cutEnvEntry(entry)
+	return processenv.IsBeadsRemoteSelectorEnv(key)
+}
+
+// cutEnvEntry splits a KEY=VALUE entry at its first "=".
+func cutEnvEntry(entry string) (key, value string, ok bool) {
+	for i := 0; i < len(entry); i++ {
+		if entry[i] == '=' {
+			return entry[:i], entry[i+1:], true
 		}
 	}
-	return false
+	return entry, "", false
 }

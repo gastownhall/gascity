@@ -1878,9 +1878,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Beads 1.5, `BD_REMOTE` selects a saved remote ahead of a workspace's own
   store. gc resolves each scope's store itself, so a `BD_REMOTE` exported in
   the shell that ran `gc start` would have sent the city's reads and writes,
-  and its agents' `bd`, to another service. gc's store, lifecycle, probe and
-  order `bd` calls and the bd provider script now run without it, and agent
-  sessions start with it unset. An explicit `bd -R <remote>` is unchanged.
+  and its agents' `bd`, to another service. gc's store, lifecycle, probe,
+  order and order-condition `bd` calls, the API's sling queries and the bd
+  provider script now run without it; agent sessions start with it unset and
+  keep it unset across a warm relaunch; and an order's `[order.env]` may not
+  set it. An explicit `bd -R <remote>` is unchanged.
 
 - **gc refuses a bd too old to read a Beads Cloud city's credential method.**
   From Beads 1.5, a credentials-file section can select a method

@@ -5,6 +5,7 @@ package processenv
 import (
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 
@@ -275,6 +276,19 @@ func ProviderProcessPassthroughEnv() map[string]string {
 // operator's shell would point every agent's bd at another service. They are
 // pinned empty for every session, as ProviderProcessPassthroughEnv pins
 // DemandSpawnEnvKeys; a config-authored layer merged later can still set one
-// deliberately. internal/beads.BDRemoteSelectorEnvKeys is the same list for
-// gc's own bd children (a test ties the two).
+// deliberately. internal/beads.BDRemoteSelectorEnvKeys is this list, for gc's
+// own bd children.
 var BeadsRemoteSelectorEnvKeys = []string{"BD_REMOTE"}
+
+// IsBeadsRemoteSelectorEnv reports whether key is one of
+// BeadsRemoteSelectorEnvKeys. Windows environment names are case-insensitive,
+// and bd there reads bd_remote as BD_REMOTE, so the match ignores case on
+// Windows and is exact elsewhere.
+func IsBeadsRemoteSelectorEnv(key string) bool {
+	for _, selector := range BeadsRemoteSelectorEnvKeys {
+		if key == selector || (goruntime.GOOS == "windows" && strings.EqualFold(key, selector)) {
+			return true
+		}
+	}
+	return false
+}

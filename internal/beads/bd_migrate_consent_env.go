@@ -1,6 +1,9 @@
 package beads
 
-import "strings"
+import (
+	goruntime "runtime"
+	"strings"
+)
 
 // BDMigrateConsentEnvKeys are bd's migrate-consent variables. Set to a true
 // value in a bd process's environment, either one consents to a one-way schema
@@ -33,7 +36,9 @@ func WithoutBDMigrateConsentEnv(environ []string) []string {
 func isBDMigrateConsentEntry(entry string) bool {
 	key, _, _ := strings.Cut(entry, "=")
 	for _, consent := range BDMigrateConsentEnvKeys {
-		if key == consent {
+		// Windows environment names are case-insensitive, and bd there reads
+		// bd_allow_migrate as BD_ALLOW_MIGRATE.
+		if key == consent || (goruntime.GOOS == "windows" && strings.EqualFold(key, consent)) {
 			return true
 		}
 	}
