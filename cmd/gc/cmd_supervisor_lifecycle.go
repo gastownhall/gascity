@@ -1860,7 +1860,9 @@ var supervisorServiceEnvNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // GC_BD_VERSION_GUARD (bdVersionGuardEnv) is here because the supervisor's
 // bd range check (supervisorCheckBDRange) reads the override from its own
 // environment: `GC_BD_VERSION_GUARD=warn gc start` must reach the service
-// file, and units written by gc 1.5.2 carry it already.
+// file, and units written by gc 1.5.2 carry it already. GC_SHARED_STORE_GUARD
+// (sharedStoreGuardEnv) is here for the same reason: the supervisor's shared
+// bead store check (checkSharedBeadStores) reads its override there.
 var supervisorServiceEnvKeys = map[string]bool{
 	// beads' pooled per-I/O deadline overrides (#1861 rationale, like the
 	// GC_DOLT_* keys). The supervisor's in-process store opens honor ONLY the
@@ -1882,6 +1884,7 @@ var supervisorServiceEnvKeys = map[string]bool{
 	"CLAUDE_CODE_SUBAGENT_MODEL":               true,
 	"CLAUDE_CONFIG_DIR":                        true,
 	bdVersionGuardEnv:                          true,
+	sharedStoreGuardEnv:                        true,
 	"GC_DOLT_LOGLEVEL":                         true,
 	"GC_DOLT_PASSWORD":                         true,
 	"GC_DOLT_USER":                             true,

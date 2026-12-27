@@ -132,10 +132,16 @@ func finalizeInit(cityPath string, stdout, stderr io.Writer, opts initFinalizeOp
 		}
 	}
 	prefix := config.EffectiveHQPrefix(cfg)
-	if _, err := initDirIfReady(cityPath, cityPath, prefix); err != nil {
+	deferred, err := initDirIfReady(cityPath, cityPath, prefix)
+	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", opts.commandName, err)        //nolint:errcheck // best-effort stderr
 		fmt.Fprintln(stderr, `hint: run "gc doctor" for diagnostics`) //nolint:errcheck // best-effort stderr
 		return 1
+	}
+	// A city store init attached may already be another live city's. Init
+	// only warns: the supervisor's start of this city refuses it.
+	if !deferred {
+		warnSharedCityStore(cityPath, loadedCityName(cfg, cityPath), cfg, stderr, opts.commandName)
 	}
 	if opts.noStart {
 		if opts.showProgress {
