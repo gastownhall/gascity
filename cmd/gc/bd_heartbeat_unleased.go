@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/steveyegge/beads/issueops"
 )
 
@@ -27,7 +28,6 @@ type beadReader interface {
 // says which; readErr is set when the row could not be read at all.
 type heartbeatClaim struct {
 	id      string
-	actor   string
 	held    bool
 	bead    beads.Bead
 	reason  string
@@ -51,11 +51,10 @@ func isHeartbeatCapabilityRefusal(err error) bool {
 }
 
 // bdHeartbeatCapabilityRefused reports whether text is bd's refusal of a
-// heartbeat for want of the issues.heartbeat capability (bd 1.4): the
-// handshake's `bd serve at <url> (bd_version <v>) does not advertise
-// capability "issues.heartbeat", which heartbeatIssue requires`, the http
-// store's `... (capability "issues.heartbeat" not advertised ...)`, or a
-// command-level `requires server capability "issues.heartbeat"`. Any other
+// heartbeat for want of the issues.heartbeat capability (bd 1.3 through 1.4):
+// the handshake's `bd serve at <url> (bd_version <v>) does not advertise
+// capability "issues.heartbeat", which heartbeatIssue requires`, or the http
+// store's `... (capability "issues.heartbeat" not advertised ...)`. Any other
 // heartbeat failure, such as a lost or foreign claim, is not this refusal.
 func bdHeartbeatCapabilityRefused(text string) bool {
 	msg := strings.ToLower(text)
@@ -63,7 +62,6 @@ func bdHeartbeatCapabilityRefused(text string) bool {
 		return false
 	}
 	return strings.Contains(msg, "does not advertise capability") ||
-		strings.Contains(msg, "requires server capability") ||
 		(strings.Contains(msg, "not supported by the") && strings.Contains(msg, "not advertised"))
 }
 
@@ -93,7 +91,7 @@ func checkUnleasedHeartbeat(reader beadReader, id, actor string, refusal error) 
 	if strings.TrimSpace(actor) == "" || !isHeartbeatCapabilityRefusal(refusal) {
 		return heartbeatClaim{}, false
 	}
-	claim := heartbeatClaim{id: id, actor: actor}
+	claim := heartbeatClaim{id: id}
 	bead, err := reader.Get(id)
 	switch {
 	case errors.Is(err, beads.ErrNotFound):
@@ -107,7 +105,11 @@ func checkUnleasedHeartbeat(reader beadReader, id, actor string, refusal error) 
 	switch {
 	case bead.Status != "in_progress":
 		claim.reason = fmt.Sprintf("its status is %q", bead.Status)
-	case bead.Assignee != actor:
+	case strings.TrimSpace(bead.Assignee) == "":
+		claim.reason = "it is unassigned"
+	case bead.Assignee != actor && config.CanonicalActor(bead.Assignee) != config.CanonicalActor(actor):
+		// bd judges a holder by its canonical actor, so spellings that fold
+		// alike (rig--worker, rig/worker) name the same holder.
 		claim.reason = fmt.Sprintf("it is assigned to %q, and you are %q", bead.Assignee, actor)
 	default:
 		claim.held = true

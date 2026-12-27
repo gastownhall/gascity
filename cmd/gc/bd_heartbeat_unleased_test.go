@@ -82,8 +82,24 @@ func TestGcBdHeartbeatChecksTheClaimWhenTheServerKeepsNoLease(t *testing.T) {
 	if strings.Contains(stderr.String(), "Error:") || strings.Contains(stdout.String(), "Error:") {
 		t.Fatalf("stdout=%q stderr=%q: a heartbeat answered by the claim check must not print bd's refusal as an error", stdout.String(), stderr.String())
 	}
-	if calls := heartbeatBdCalls(t, callLog); !strings.Contains(calls, "heartbeat demo-abc") || !strings.Contains(calls, "show") {
+	calls := heartbeatBdCalls(t, callLog)
+	if !strings.Contains(calls, "heartbeat demo-abc") || !strings.Contains(calls, "show") {
 		t.Fatalf("bd calls = %q, want the heartbeat and then a read of the bead", calls)
+	}
+	assertOnlyHeartbeatAndReads(t, calls)
+}
+
+// assertOnlyHeartbeatAndReads pins that the claim check wrote nothing: every
+// bd call is the heartbeat itself or a read.
+func assertOnlyHeartbeatAndReads(t *testing.T, calls string) {
+	t.Helper()
+	for _, call := range strings.Split(strings.TrimSpace(calls), "\n") {
+		verb, _, _ := strings.Cut(call, " ")
+		switch verb {
+		case "heartbeat", "show", "query", "list":
+		default:
+			t.Fatalf("bd call %q: the claim check must only read; all calls = %q", call, calls)
+		}
 	}
 }
 
@@ -95,6 +111,17 @@ func TestGcBdHeartbeatFailsWhenTheClaimIsGone(t *testing.T) {
 			name:     "reopened",
 			showJSON: `[{"id":"demo-abc","title":"t","status":"open","issue_type":"task","assignee":""}]`,
 			want:     `status is "open"`,
+		},
+		{
+			name:     "in progress with no assignee",
+			showJSON: `[{"id":"demo-abc","title":"t","status":"in_progress","issue_type":"task","assignee":""}]`,
+			want:     "it is unassigned",
+		},
+		{
+			// rig__worker folds to rig_worker, not to rig/worker.
+			name:     "a spelling that folds differently",
+			showJSON: `[{"id":"demo-abc","title":"t","status":"in_progress","issue_type":"task","assignee":"rig__worker"}]`,
+			want:     `"rig__worker"`,
 		},
 		{
 			name:     "another worker holds it",
@@ -131,8 +158,8 @@ func TestGcBdHeartbeatFailsWhenTheBeadIsGone(t *testing.T) {
 	if got := doBd([]string{"heartbeat", "demo-abc"}, &stdout, &stderr); got == 0 {
 		t.Fatalf("doBd(heartbeat) = 0, want a failure for a bead that no longer exists; stdout=%q", stdout.String())
 	}
-	if msg := stderr.String(); !strings.Contains(msg, "demo-abc") {
-		t.Fatalf("stderr = %q, want it to name the bead", msg)
+	if msg := stderr.String(); !strings.Contains(msg, "demo-abc") || !strings.Contains(msg, "no longer exists") {
+		t.Fatalf("stderr = %q, want it to say the bead no longer exists", msg)
 	}
 }
 
@@ -255,5 +282,38 @@ func TestCheckUnleasedHeartbeatReadsTheTypedRefusal(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := writeHeartbeatClaim(claim, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "503 Service Unavailable") {
 		t.Fatalf("writeHeartbeatClaim = %d stderr=%q, want exit 1 naming the read failure", code, stderr.String())
+	}
+}
+
+// TestGcBdHeartbeatHoldsAClaimSpelledAnotherWay pins bd's ownership rule:
+// spellings that fold to the same canonical actor (config.CanonicalActor)
+// name the same holder, so rig--worker's claim is rig/worker's.
+func TestGcBdHeartbeatHoldsAClaimSpelledAnotherWay(t *testing.T) {
+	for _, tc := range []struct{ assignee, actor string }{
+		{assignee: "rig--worker", actor: "rig/worker"},
+		{assignee: "city__worker", actor: "city.worker"},
+	} {
+		t.Run(tc.assignee, func(t *testing.T) {
+			heartbeatCellSetup(t, `[{"id":"demo-abc","title":"t","status":"in_progress","issue_type":"task","assignee":"`+tc.assignee+`"}]`)
+			t.Setenv("BEADS_ACTOR", tc.actor)
+
+			var stdout, stderr bytes.Buffer
+			if got := doBd([]string{"heartbeat", "demo-abc"}, &stdout, &stderr); got != 0 {
+				t.Fatalf("doBd(heartbeat) = %d, want 0: %q holds %q's claim; stderr=%q", got, tc.actor, tc.assignee, stderr.String())
+			}
+		})
+	}
+}
+
+// TestGcBdHeartbeatReadsTheDeprecatedBDActor pins the actor fallback bd
+// itself uses after BEADS_ACTOR.
+func TestGcBdHeartbeatReadsTheDeprecatedBDActor(t *testing.T) {
+	heartbeatCellSetup(t, `[{"id":"demo-abc","title":"t","status":"in_progress","issue_type":"task","assignee":"rig/worker"}]`)
+	t.Setenv("BEADS_ACTOR", "")
+	t.Setenv("BD_ACTOR", "rig/worker")
+
+	var stdout, stderr bytes.Buffer
+	if got := doBd([]string{"heartbeat", "demo-abc"}, &stdout, &stderr); got != 0 {
+		t.Fatalf("doBd(heartbeat) = %d, want 0 with BD_ACTOR naming the holder; stderr=%q", got, stderr.String())
 	}
 }
