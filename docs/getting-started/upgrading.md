@@ -83,6 +83,13 @@ as well as the new `gc`. Upgrade every `bd` that reaches these databases,
 including copies elsewhere on your `PATH` (`which -a bd`). An older `bd` cannot
 open a migrated database.
 
+<Note>
+A city on Beads Cloud can replace its token command with an API key in the
+credentials file once it runs `gc` 1.6.0 or newer and every `bd` it runs is
+1.5.0 or newer. See
+[Authenticate a City to Beads Cloud](/guides/beads-cloud-credentials).
+</Note>
+
 ## Migrate the Beads schema
 
 Skip this section if your city was already running `bd` 1.3.0 or newer.
