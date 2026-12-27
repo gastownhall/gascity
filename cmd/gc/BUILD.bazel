@@ -2362,6 +2362,7 @@ go_test(
         "relic_census_boot_test.go",
         "remote_client_test.go",
         "remote_gate_test.go",
+        "remote_session_http_credentials_test.go",
         "remote_stage_test.go",
         "remote_target_test.go",
         "repro_8567_stale_event_cursor_test.go",

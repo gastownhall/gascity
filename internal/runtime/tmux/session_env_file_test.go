@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -308,5 +309,61 @@ func TestSetEnvironmentFailsClosedWhenFileUnwritable(t *testing.T) {
 	}
 	if len(fake.calls) != 0 {
 		t.Errorf("no tmux command may run once staging failed: %v", fake.calls)
+	}
+}
+
+// stagedFileReader is an executor that records each call and, for a
+// source-file launch, the staged command file's body at the moment tmux would
+// read it (it is removed right after).
+type stagedFileReader struct {
+	fakeExecutor
+	bodies []string
+}
+
+func (s *stagedFileReader) execute(args []string) (string, error) {
+	if len(args) >= 2 && args[len(args)-2] == "source-file" {
+		if body, err := os.ReadFile(args[len(args)-1]); err == nil {
+			s.bodies = append(s.bodies, string(body))
+		}
+	}
+	return s.fakeExecutor.execute(args)
+}
+
+func (s *stagedFileReader) executeCtx(_ context.Context, args []string) (string, error) {
+	return s.execute(args)
+}
+
+// TestNewSessionCarriesTheHTTPCredentialProjectionUnchanged pins that a local
+// tmux session, which runs on the controller host, receives the Beads Cloud
+// http credential projection unchanged: the host pointers and a held raw
+// BEADS_HTTP_TOKEN. Only the remote providers (k8s, ssh) filter them.
+func TestNewSessionCarriesTheHTTPCredentialProjectionUnchanged(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	projection := map[string]string{
+		"BEADS_HTTP_TOKEN":          "local-raw-bearer",
+		"BEADS_CREDENTIALS_FILE":    "/controller/home/.config/beads/credentials.json",
+		"BEADS_HTTP_TOKEN_COMMAND":  "/controller/bin/beads-token",
+		"BEADS_HTTP_CA_FILE":        "/controller/ca.pem",
+		"BEADS_HTTP_ALLOW_INSECURE": "1",
+		"HTTP_PROXY":                "http://proxy.controller:3128",
+		"HTTPS_PROXY":               "http://proxy.controller:3128",
+		"NO_PROXY":                  "localhost,.internal",
+		"http_proxy":                "http://proxy.controller:3128",
+		"https_proxy":               "http://proxy.controller:3128",
+		"no_proxy":                  "localhost,.internal",
+	}
+	reader := &stagedFileReader{}
+	tm := NewTmux()
+	tm.exec = reader
+	if err := tm.NewSessionWithCommandAndEnv("gc-test-http-projection", "/work", "claude", projection); err != nil {
+		t.Fatalf("NewSessionWithCommandAndEnv: %v", err)
+	}
+	if len(reader.bodies) != 1 {
+		t.Fatalf("session was not created from a staged command file: %v", reader.calls)
+	}
+	for key, value := range projection {
+		if !strings.Contains(reader.bodies[0], tmuxQuote(key+"="+value)) {
+			t.Errorf("local tmux session env lost %s", key)
+		}
 	}
 }

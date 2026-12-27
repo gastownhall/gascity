@@ -49,6 +49,7 @@ go_test(
         "example_city_test.go",
         "exec_provider_test.go",
         "hostenv_credentials_test.go",
+        "hostenv_http_credentials_test.go",
         "hostenv_test.go",
         "informer_test.go",
         "name_test.go",

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -75,6 +76,7 @@ type Provider struct {
 	transport       atomic.Int32       // the box's last transport state (see noteTransport); each failed episode is logged once
 	pokes           runtime.PokeLedger // gc's own input, discounted from GetLastActivity
 	now             func() time.Time   // the poke ledger's clock; nil is time.Now
+	httpTokenWarned sync.Map           // (city, agent) pairs already warned about a dropped BEADS_HTTP_TOKEN
 }
 
 var (
@@ -248,6 +250,30 @@ func (p *Provider) noteTransport(err error) {
 
 const defaultRemoteShell = "/bin/sh"
 
+// remoteSessionEnv returns the session env that may reach the box. The box is
+// another machine: the controller's http credential pointers
+// (BEADS_CREDENTIALS_FILE, BEADS_HTTP_TOKEN_COMMAND, BEADS_HTTP_CA_FILE,
+// BEADS_HTTP_ALLOW_INSECURE, the proxy keys) name the controller's files,
+// helpers and network, so only an operator-authored value is kept, and a raw
+// BEADS_HTTP_TOKEN never goes there at all: not on a command line, not in the
+// staged env files, not in the tmux session environment
+// (runtime.RemoteSessionEnv). A dropped token is reported once per city and
+// agent.
+func (p *Provider) remoteSessionEnv(cfg runtime.Config) map[string]string {
+	env, droppedToken := runtime.RemoteSessionEnv(cfg.Env, cfg.OperatorEnv)
+	if droppedToken {
+		agent := cfg.Env["GC_ALIAS"]
+		if agent == "" {
+			agent = cfg.Env["GC_AGENT"]
+		}
+		city := cfg.Env["GC_CITY"]
+		if _, warned := p.httpTokenWarned.LoadOrStore(city+"\x00"+agent, struct{}{}); !warned {
+			log.Printf("ssh provider %s: session for agent %q in city %q: BEADS_HTTP_TOKEN was not sent to the box (a raw bearer never leaves the controller host); place a Beads credentials file on the box and set BEADS_CREDENTIALS_FILE in the agent env to authenticate bd there", p.conn.ep.target(), agent, city)
+		}
+	}
+	return env
+}
+
 // Start launches the session command in a new tmux session named name on the
 // box and runs the configured startup orchestration:
 //
@@ -279,6 +305,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	if err := checkName(name); err != nil {
 		return err
 	}
+	cfg.Env = p.remoteSessionEnv(cfg)
 	if p.hasSession(ctx, name) {
 		return fmt.Errorf("%w: ssh session %q", runtime.ErrSessionExists, name)
 	}
@@ -471,6 +498,7 @@ func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config
 	if !p.hasSession(ctx, name) {
 		return fmt.Errorf("%w: ssh session %q (box must be provisioned first)", runtime.ErrSessionNotFound, name)
 	}
+	cfg.Env = p.remoteSessionEnv(cfg)
 
 	// respawn-pane takes no -e, so nothing is re-injected into the session
 	// environment; the staged file exists only so the setup prelude can export

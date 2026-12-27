@@ -1197,6 +1197,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `run_as_user`, `run_as_group` or `fs_group` (or their `GC_K8S_*`
   overrides) (#7568; thanks @chris-sanders).
 
+- **http (Beads Cloud) scopes are supported with local/tmux sessions; k8s
+  and ssh session providers with http scopes are untested in 1.6.0.** Those
+  providers no longer receive the controller's http credential inputs (see
+  Fixed), so an agent in a pod or on an ssh box authenticates `bd` only from
+  a credentials file, token helper or proxy you author for it in the agent,
+  provider or `[workspace.env]` config.
+
 ### Added
 
 - **`gc doctor` reports the city's bd against the supported bd range
@@ -2655,6 +2662,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   --ca-file` recorded, so a private CA on that lane goes through `bd connect
   --ca-file`. The raw `BEADS_HTTP_TOKEN` is never written to the unit file;
   persisting it stays the `GC_SUPERVISOR_ENV` opt-in.
+
+- **k8s and ssh sessions no longer receive the controller's Beads Cloud
+  credential inputs.** The http credential projection above also reached
+  pods and ssh boxes: `BEADS_CREDENTIALS_FILE`, `BEADS_HTTP_TOKEN_COMMAND`,
+  `BEADS_HTTP_CA_FILE`, `BEADS_HTTP_ALLOW_INSECURE` and the proxy keys named
+  the controller host's files, helpers and network there, and a held raw
+  `BEADS_HTTP_TOKEN` became a plain pod-spec env entry (stored in etcd,
+  readable with pod read access) or was staged on the box. Those providers
+  now keep the pointer keys only when the agent, provider or workspace env sets
+  them, and drop `BEADS_HTTP_TOKEN` always, with one warning per agent.
+  Local (tmux, subprocess) sessions are unchanged.
 
 ## [1.5.3] - 2026-12-16
 
