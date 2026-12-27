@@ -37,7 +37,7 @@ SCOPE_SQL_UNSUPPORTED=0
 # left out: a run that starts while a rig is suspended does not visit it,
 # because any bd read restarts its retired proxy and Dolt, so its maintenance
 # waits for it to resume. The list is taken once, when the run starts: a rig
-# suspended after that is still visited by this run until it ends (#10362).
+# suspended after that can still be visited by this run until it ends (#10362).
 # Prints nothing and returns 1 when the rig list cannot be read, so the caller
 # can record that the rig scopes were not visited.
 core_rig_names() {

@@ -1671,16 +1671,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--include-synthetic` lists them again. Convoys you create and the
   auto-convoy `gc sling` wraps a bead in are listed as before.
 
-- **A suspended rig or city is left cold.** gc no longer starts reads or
-  writes against the bead store of a suspended rig, or of any scope of a
-  suspended city. That covers cache scans, demand, order-tracking sweeps, the
-  completions sweep, convergence, `beads-health`, `/status` counts, the
-  dashboard rig probe, and the rig list each core maintenance order (reaper,
-  jsonl-export, orphan-sweep, renudge) takes when its run starts. An order run
-  already in flight when a rig is suspended can still visit it until the run
-  ends (see Known Issues), so suspension is not a maintenance fence: run
-  `gc stop` before a backup, restore or migration. Once a suspended scope's
-  sessions have drained, gc stops its bd proxy and
+- **A suspended rig or city is left cold.** gc's background work no longer
+  starts reads or writes against the bead store of a suspended rig, or of any
+  scope of a suspended city. That covers cache scans, demand, order-tracking
+  sweeps, the completions sweep, convergence, `beads-health`, `/status`
+  counts, the dashboard rig probe, and the rig list each core maintenance
+  order (reaper, jsonl-export, orphan-sweep, gate-sweep, renudge) takes when
+  its run starts. An order run already in flight when a rig or city is
+  suspended can still visit it until the run ends (see Known Issues), so
+  suspension is not a maintenance fence: run `gc stop` before a backup,
+  restore or migration. Once a suspended scope's sessions have drained, gc stops its bd proxy and
   Dolt child with `bd dolt stop`, the same step `gc stop` runs last, so a
   suspended scope holds no memory. A suspended city with no running session
   runs no controller tick and no order pass at all. `gc resume` / `gc rig
@@ -3090,21 +3090,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Known Issues
 
-- **A suspended rig can still take reads and writes from gc's maintenance
-  orders for up to 15 minutes after `gc rig suspend`.** An order run already
-  in flight when the rig was suspended keeps visiting it until the run
-  finishes or times out. That is usually `reaper`, which purges old closed
-  wisps; it can also be `jsonl-export`, `orphan-sweep`, `gate-sweep`, or on a
-  large city the hourly convoy backstop, for up to 30 minutes. Each visit
-  restarts the rig's bd proxy and Dolt server, and the controller stops them
-  again on its next tick. The controller also stops a suspended rig's proxy
-  and Dolt that you started yourself, within one tick (30 s by default).
-  Suspension is not a maintenance fence: for a backup, restore,
-  `bd migrate schema` or moving a rig's Dolt data, run `gc stop` first, as the
-  runbooks say. If the city must keep running, wait until every order that
-  fired before the suspension has finished: compare
-  `gc events --type order.fired --since 30m` with `order.completed`,
-  `order.failed` and `order.skipped` (#10362, #10364).
+- **A suspended rig or city can still take reads and writes from gc's
+  maintenance orders for up to 15 minutes (30 on a large city) after
+  `gc rig suspend` or `gc suspend`.** An order run already in flight when the
+  rig or city was suspended keeps visiting it until the run finishes or times
+  out. That is usually `reaper`, which purges old closed wisps; it can also be
+  `jsonl-export`, `orphan-sweep`, `gate-sweep`, the hourly
+  `convoy-autoclose-backstop`, or on a Dolt-backed city `mol-dog-backup`, for
+  up to 30 minutes. Each visit restarts the rig's bd proxy and Dolt server,
+  and the controller stops them again on its next tick. The controller also
+  stops a suspended rig's proxy and Dolt that you started yourself, within one
+  tick (30 s by default). The supervisor API's convoy routes also read every
+  rig's store, suspended ones included (#9206). Suspension is not a
+  maintenance fence: for a backup, restore, `bd migrate schema` or moving a
+  rig's Dolt data, run `gc stop` first, as the runbooks say. If the city must
+  keep running, wait until every order that fired before the suspension has
+  finished: compare `gc events --type order.fired --since 1h` with
+  `order.completed` and `order.failed`; an order whose latest `order.fired`
+  has neither after it is still running (#10362, #10364).
 
 - **A pool seat waiting at the prompt can be drained on a single-store Beads
   Cloud city.** On a city whose sessions live in its Beads Cloud project
