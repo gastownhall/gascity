@@ -1596,18 +1596,29 @@ func isExactIDQueryable(id string) bool {
 }
 
 // isBdClaimConflictMessage reports whether bd refused a claim because of the
-// bead's own state: another actor holds it, or its status is not claimable
-// (closed, deferred or blocked since the caller read it). bd prints the
-// latter as beads' ErrNotClaimable sentinel followed by the status, on both its
-// direct and proxied-server update paths. Either refusal wrote nothing.
+// bead's own state: another actor holds it, or it is not claimable (closed,
+// deferred or blocked since the caller read it). bd prints a status refusal
+// as beads' ErrNotClaimable sentinel followed by the status, on both its
+// direct and proxied-server update paths. From bd 1.5 a claim of an issue
+// with a live local blocker is refused too, as ErrClaimBlocked's text
+// ("cannot claim blocked issue: <id> is blocked by [<blockers>]");
+// bdClaimBlockedRefusalText spells it because the beads library gc links
+// (1.4.x) does not have the sentinel. Every one of these refusals wrote
+// nothing.
 func isBdClaimConflictMessage(msg string) bool {
 	msg = strings.ToLower(msg)
 	return strings.Contains(msg, "already assigned") ||
 		strings.Contains(msg, "already claimed") ||
 		strings.Contains(msg, "claimed by") ||
 		strings.Contains(msg, "claim conflict") ||
-		strings.Contains(msg, strings.ToLower(issueops.ErrNotClaimable.Error()))
+		strings.Contains(msg, strings.ToLower(issueops.ErrNotClaimable.Error())) ||
+		strings.Contains(msg, bdClaimBlockedRefusalText)
 }
+
+// bdClaimBlockedRefusalText is bd 1.5's ErrClaimBlocked text, lowercased: the
+// lifecycle's refusal to claim an issue that still has a live local blocker
+// (beads issueops/errors.go). bd 1.4 never prints it.
+const bdClaimBlockedRefusalText = "cannot claim blocked issue"
 
 // IsBdClaimConflictText reports whether text is bd's refusal of a claim
 // because of the bead's own state (isBdClaimConflictMessage). It is exported

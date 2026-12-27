@@ -1789,6 +1789,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   work or draining, and `gc bd update --claim` says the claim may still have
   landed.
 
+- **A claim bd 1.5 refuses as blocked is a claim not won, not a failure.**
+  From bd 1.5, `bd update <id> --claim` refuses an issue that still has an
+  open local blocker ("cannot claim blocked issue: ..."), and writes nothing.
+  gc's bd-backed store did not know that refusal, so `gc hook --claim`
+  recorded a failed claim for a routed bead and stopped with exit 1 on a
+  ready assignment. It is now treated like bd's other refusals by the bead's
+  own state: the hook moves on to other work, and `gc bd update --claim`
+  replays bd's refusal without reading the bead back. bd 1.4 never prints it.
+
 - **The supervisor retries a parked city as soon as its bd binary changes.**
   A city whose init failed waited out its backoff even after the operator
   replaced bd, and a structural failure (a bd schema gate) parked it for an
