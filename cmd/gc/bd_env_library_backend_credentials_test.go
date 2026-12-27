@@ -1,14 +1,17 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/execenv"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/orders"
 )
 
@@ -27,7 +30,18 @@ var libraryBackendCredentialTestKeys = []string{
 	"BEADS_HTTP_TOKEN",
 	"BEADS_HTTP_TOKEN_COMMAND",
 	"BEADS_HTTP_CA_FILE",
+	"BEADS_HTTP_ALLOW_INSECURE",
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+	"NO_PROXY",
+	"http_proxy",
+	"https_proxy",
+	"no_proxy",
 }
+
+// testLibraryHTTPProxy is a proxy URL with credentials in it, which is why
+// the unit file that may persist it stays 0600.
+const testLibraryHTTPProxy = "http://proxyuser:proxypass@proxy.example.test:3128"
 
 // isolateLibraryBackendCredentialEnv clears every ladder input, points HOME at
 // an empty directory and moves the test into a fresh working directory, so a
@@ -50,14 +64,16 @@ func isolateLibraryBackendCredentialEnv(t *testing.T) (string, string) {
 
 // setRelativeLibraryBackendCredentialEnv exports all four ladder inputs, with
 // the two paths relative to the controller's working directory, and returns
-// the absolute values the projection must carry for them.
+// the values the projection must carry for them: the credentials file made
+// absolute, the CA value unchanged (bd refuses a relative CA path itself, and
+// gc's children must not accept what the operator's own bd refuses).
 func setRelativeLibraryBackendCredentialEnv(t *testing.T, cwd string) (credsFile, caFile string) {
 	t.Helper()
 	t.Setenv("BEADS_HTTP_TOKEN", testLibraryHTTPBearer)
 	t.Setenv("BEADS_HTTP_TOKEN_COMMAND", testLibraryHTTPTokenCommand)
 	t.Setenv("BEADS_CREDENTIALS_FILE", filepath.Join("conf", "credentials"))
 	t.Setenv("BEADS_HTTP_CA_FILE", testLibraryHTTPCAHost+"="+filepath.Join("certs", "ca.pem"))
-	return filepath.Join(cwd, "conf", "credentials"), testLibraryHTTPCAHost + "=" + filepath.Join(cwd, "certs", "ca.pem")
+	return filepath.Join(cwd, "conf", "credentials"), testLibraryHTTPCAHost + "=" + filepath.Join("certs", "ca.pem")
 }
 
 // writeDefaultBeadsCredentials plants bd's default credentials file under home.
@@ -112,8 +128,9 @@ func requireLibraryBackendCredentialEnv(t *testing.T, env map[string]string, wan
 }
 
 // A session of a city whose own scope is the http library backend gets the
-// controller's ladder: the two paths absolute against the controller cwd, the
-// token command as set, and the raw token because the controller holds it.
+// controller's ladder: the credentials file absolute against the controller
+// cwd, the CA value and token command as set, and the raw token because the
+// controller holds it.
 func TestSessionBackendEnvForLibraryBackendCityCarriesHTTPCredentialInputs(t *testing.T) {
 	_, cwd := isolateLibraryBackendCredentialEnv(t)
 	credsFile, caFile := setRelativeLibraryBackendCredentialEnv(t, cwd)
@@ -197,6 +214,9 @@ func TestSessionBackendEnvForNonLibraryCityIsUnchangedByHTTPCredentialInputs(t *
 	t.Setenv("BEADS_HTTP_TOKEN", testLibraryHTTPBearer)
 	t.Setenv("BEADS_HTTP_TOKEN_COMMAND", testLibraryHTTPTokenCommand)
 	t.Setenv("BEADS_HTTP_CA_FILE", testLibraryHTTPCAHost+"=/etc/ssl/beads-ca.pem")
+	t.Setenv("BEADS_HTTP_ALLOW_INSECURE", "1")
+	t.Setenv("HTTPS_PROXY", testLibraryHTTPProxy)
+	t.Setenv("no_proxy", "localhost")
 
 	if got := mustSessionBackendEnv(t, cityPath, "", rigs); !reflect.DeepEqual(got, baseline) {
 		t.Fatalf("city session env changed for a non-http city:\n got keys %v\nwant keys %v", envKeysOnly(got), envKeysOnly(baseline))
@@ -204,15 +224,16 @@ func TestSessionBackendEnvForNonLibraryCityIsUnchangedByHTTPCredentialInputs(t *
 	if got := mustSessionBackendEnv(t, cityPath, rigPath, rigs); !reflect.DeepEqual(got, rigBaseline) {
 		t.Fatalf("rig session env changed for a non-http city:\n got keys %v\nwant keys %v", envKeysOnly(got), envKeysOnly(rigBaseline))
 	}
-	for _, key := range []string{"BEADS_HTTP_TOKEN", "BEADS_HTTP_TOKEN_COMMAND", "BEADS_HTTP_CA_FILE"} {
+	for _, key := range []string{"BEADS_HTTP_TOKEN", "BEADS_HTTP_TOKEN_COMMAND", "BEADS_HTTP_CA_FILE", "BEADS_HTTP_ALLOW_INSECURE", "HTTPS_PROXY", "no_proxy"} {
 		if got, ok := baseline[key]; ok {
 			t.Fatalf("%s = %q in a session of a non-http city", key, got)
 		}
 	}
 }
 
-// Exec orders (and their condition checks) of an http city get the two paths
-// absolute, alongside the token command #10173 already carries.
+// Exec orders (and their condition checks) of an http city get the
+// credentials file absolute, alongside the token command #10173 already
+// carries; the CA value reaches them unchanged.
 func TestOrderExecEnvForLibraryBackendCityCarriesAbsoluteHTTPCredentialPaths(t *testing.T) {
 	_, cwd := isolateLibraryBackendCredentialEnv(t)
 	credsFile, caFile := setRelativeLibraryBackendCredentialEnv(t, cwd)
@@ -226,6 +247,12 @@ func TestOrderExecEnvForLibraryBackendCityCarriesAbsoluteHTTPCredentialPaths(t *
 		t.Fatalf("orderExecEnvWithError() error = %v", err)
 	}
 	requireLibraryBackendCredentialEnv(t, envEntriesMap(entries), map[string]string{
+		"BEADS_CREDENTIALS_FILE":   credsFile,
+		"BEADS_HTTP_TOKEN_COMMAND": testLibraryHTTPTokenCommand,
+	})
+	// The exec runner overlays the order env on its own inherited env, which
+	// carries the CA value (no sensitive marker) as set.
+	requireLibraryBackendCredentialEnv(t, envEntriesMap(mergeOrderExecEnv(os.Environ(), entries)), map[string]string{
 		"BEADS_CREDENTIALS_FILE":   credsFile,
 		"BEADS_HTTP_TOKEN_COMMAND": testLibraryHTTPTokenCommand,
 		"BEADS_HTTP_CA_FILE":       caFile,
@@ -279,9 +306,9 @@ func TestRedactTextMasksProjectedHTTPCredentialInputs(t *testing.T) {
 	}
 }
 
-// A value already in the map wins over the controller's; a path already there
-// is only made absolute. Without includeToken no bearer is carried.
-func TestProjectLibraryBackendCredentialEnvExplicitValueWins(t *testing.T) {
+// A value already in the map wins over the controller's, and a credentials
+// file already there is only made absolute.
+func TestProjectLibraryBackendSessionEnvExplicitValueWins(t *testing.T) {
 	_, cwd := isolateLibraryBackendCredentialEnv(t)
 	setRelativeLibraryBackendCredentialEnv(t, cwd)
 	env := map[string]string{
@@ -289,15 +316,13 @@ func TestProjectLibraryBackendCredentialEnvExplicitValueWins(t *testing.T) {
 		"BEADS_HTTP_TOKEN_COMMAND": "beads.example.test=/explicit/helper",
 		"BEADS_HTTP_CA_FILE":       "beads.example.test=/explicit/ca.pem",
 	}
-	projectLibraryBackendCredentialEnv(env, false)
+	projectLibraryBackendSessionEnv(env)
 	requireLibraryBackendCredentialEnv(t, env, map[string]string{
 		"BEADS_CREDENTIALS_FILE":   filepath.Join(cwd, "explicit-credentials"),
 		"BEADS_HTTP_TOKEN_COMMAND": "beads.example.test=/explicit/helper",
 		"BEADS_HTTP_CA_FILE":       "beads.example.test=/explicit/ca.pem",
+		"BEADS_HTTP_TOKEN":         testLibraryHTTPBearer,
 	})
-	if got, ok := env["BEADS_HTTP_TOKEN"]; ok {
-		t.Fatalf("BEADS_HTTP_TOKEN = %q projected without includeToken", got)
-	}
 }
 
 // An operator's own session env layer for an http-only key wins over the
@@ -320,4 +345,199 @@ func TestWithholdOperatorSetLibraryBackendEnv(t *testing.T) {
 	if backend["BEADS_HTTP_TOKEN"] != testLibraryHTTPBearer || backend["BEADS_CREDENTIALS_FILE"] != "/controller/credentials" {
 		t.Fatalf("backend env lost a key no operator layer set (keys: %v)", envKeysOnly(backend))
 	}
+}
+
+// Stale-rung pinning: bd's ladder puts BEADS_HTTP_TOKEN and
+// BEADS_HTTP_TOKEN_COMMAND above the credentials file, and a stale copy the
+// controller no longer holds survives in tmux's global env, in sessions that
+// outlived a supervisor restart, and in older units. A session of an http
+// city therefore pins every ladder key the controller does not hold to "",
+// which tmux turns into an unset, and always names the controller's
+// credentials file ("" when it has none).
+func TestSessionBackendEnvForLibraryBackendCityPinsLadderKeysTheControllerDoesNotHold(t *testing.T) {
+	isolateLibraryBackendCredentialEnv(t)
+	t.Setenv("GC_BEADS", "bd")
+	cityPath := writeLibraryBackendScope(t)
+
+	env := mustSessionBackendEnv(t, cityPath, "", nil)
+	for _, key := range []string{
+		"BEADS_HTTP_TOKEN", "BEADS_HTTP_TOKEN_COMMAND", "BEADS_HTTP_CA_FILE",
+		"BEADS_HTTP_ALLOW_INSECURE", "BEADS_CREDENTIALS_FILE",
+	} {
+		if got, ok := env[key]; !ok || got != "" {
+			t.Fatalf("%s = (%q, present=%v), want pinned to \"\" so a stale inherited copy is unset", key, got, ok)
+		}
+	}
+	// Proxies are not ladder keys: an absent controller proxy is not pinned.
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
+		if got, ok := env[key]; ok {
+			t.Fatalf("%s = %q pinned in the session; only ladder keys are pinned", key, got)
+		}
+	}
+}
+
+// The in-process client and the token request read the proxy keys and
+// BEADS_HTTP_ALLOW_INSECURE from env, so an http city's sessions get the
+// controller's values, upper and lower case.
+func TestSessionBackendEnvForLibraryBackendCityCarriesProxyAndAllowInsecure(t *testing.T) {
+	isolateLibraryBackendCredentialEnv(t)
+	t.Setenv("GC_BEADS", "bd")
+	want := map[string]string{
+		"BEADS_HTTP_ALLOW_INSECURE": "1",
+		"HTTPS_PROXY":               testLibraryHTTPProxy,
+		"http_proxy":                testLibraryHTTPProxy,
+		"NO_PROXY":                  "localhost,127.0.0.1",
+		"no_proxy":                  "localhost",
+	}
+	for key, value := range want {
+		t.Setenv(key, value)
+	}
+	cityPath := writeLibraryBackendScope(t)
+
+	requireLibraryBackendCredentialEnv(t, mustSessionBackendEnv(t, cityPath, "", nil), want)
+}
+
+func resolveTemplateForLibraryBackendCity(t *testing.T, cityPath string, workspaceEnv map[string]string, stderr io.Writer) TemplateParams {
+	t.Helper()
+	params := &agentBuildParams{
+		cityName:   "http-city",
+		cityPath:   cityPath,
+		workspace:  &config.Workspace{Provider: "copilot", Env: workspaceEnv},
+		providers:  builtinProviderAliasesForTest("copilot"),
+		lookPath:   func(name string) (string, error) { return filepath.Join("/usr/bin", name), nil },
+		fs:         fsys.OSFS{},
+		beaconTime: time.Unix(0, 0),
+		beadNames:  make(map[string]string),
+		stderr:     stderr,
+	}
+	agentCfg := &config.Agent{Name: "worker", Provider: "copilot"}
+	tp, err := resolveTemplate(params, agentCfg, agentCfg.QualifiedName(), nil)
+	if err != nil {
+		t.Fatalf("resolveTemplate: %v", err)
+	}
+	return tp
+}
+
+// End to end through resolveTemplate: the pinned "" survives the env merge,
+// so tmux unsets a stale BEADS_HTTP_TOKEN_COMMAND, while an operator's own
+// [workspace.env] value for an http-only key still wins.
+func TestResolveTemplateForLibraryBackendCityPinsStaleTokenCommand(t *testing.T) {
+	isolateLibraryBackendCredentialEnv(t)
+	t.Setenv("GC_BEADS", "bd")
+	cityPath := writeLibraryBackendScope(t)
+
+	tp := resolveTemplateForLibraryBackendCity(t, cityPath, nil, io.Discard)
+	if got, ok := tp.Env["BEADS_HTTP_TOKEN_COMMAND"]; !ok || got != "" {
+		t.Fatalf("BEADS_HTTP_TOKEN_COMMAND = (%q, present=%v), want pinned to \"\"", got, ok)
+	}
+
+	tp = resolveTemplateForLibraryBackendCity(t, cityPath, map[string]string{"BEADS_HTTP_CA_FILE": "beads.example.test=/workspace/ca.pem"}, io.Discard)
+	if got := tp.Env["BEADS_HTTP_CA_FILE"]; got != "beads.example.test=/workspace/ca.pem" {
+		t.Fatalf("BEADS_HTTP_CA_FILE = %q, want the operator's [workspace.env] value", got)
+	}
+}
+
+// The supervisor is one process with one ambient ladder, so a per-city
+// [workspace.env] BEADS_CREDENTIALS_FILE would reach sessions but never the
+// in-process client. In an http city the controller's absolute value wins in
+// sessions, and gc warns once per city.
+func TestResolveTemplateForLibraryBackendCityControllerCredentialsFileWinsAndWarnsOnce(t *testing.T) {
+	_, cwd := isolateLibraryBackendCredentialEnv(t)
+	credsFile, _ := setRelativeLibraryBackendCredentialEnv(t, cwd)
+	t.Setenv("GC_BEADS", "bd")
+	cityPath := writeLibraryBackendScope(t)
+	t.Cleanup(func() { libraryBackendCredentialsFileWarned.Delete(cityPath) })
+	workspaceEnv := map[string]string{"BEADS_CREDENTIALS_FILE": "/workspace/credentials"}
+
+	var stderr strings.Builder
+	for i := 0; i < 2; i++ {
+		tp := resolveTemplateForLibraryBackendCity(t, cityPath, workspaceEnv, &stderr)
+		if got := tp.Env["BEADS_CREDENTIALS_FILE"]; got != credsFile {
+			t.Fatalf("BEADS_CREDENTIALS_FILE = %q, want the controller's %q over [workspace.env]", got, credsFile)
+		}
+	}
+	if n := strings.Count(stderr.String(), "gc: warning: city "); n != 1 {
+		t.Fatalf("warning printed %d times, want once per city:\n%s", n, stderr.String())
+	}
+
+	// A non-http city that sets one is not warned about.
+	plain := t.TempDir()
+	t.Cleanup(func() { libraryBackendCredentialsFileWarned.Delete(plain) })
+	stderr.Reset()
+	resolveTemplateForLibraryBackendCity(t, plain, workspaceEnv, &stderr)
+	if strings.Contains(stderr.String(), "BEADS_CREDENTIALS_FILE") {
+		t.Fatalf("non-http city warned: %s", stderr.String())
+	}
+}
+
+// The hook's work query and its claim run exactly mergeRuntimeEnv(os.Environ(),
+// hookQueryEnv): FilterInherited drops TOKEN/CREDENTIAL-marked keys, so the
+// credentials file must arrive as an override and the token command through
+// the passthrough set; the CA value, BEADS_HTTP_ALLOW_INSECURE and the proxy
+// keys carry no marker and are inherited.
+func TestHookQueryAndClaimEnvForLibraryBackendCityKeepHTTPCredentialInputs(t *testing.T) {
+	home, cwd := isolateLibraryBackendCredentialEnv(t)
+	t.Setenv("GC_BEADS", "bd")
+	cityPath := writeLibraryBackendScope(t)
+	cfg := &config.City{Workspace: config.Workspace{Name: "http-city"}}
+	agent := &config.Agent{Name: "worker"}
+
+	for _, tc := range []struct {
+		name string
+		set  func() string
+	}{
+		{name: "relative override", set: func() string {
+			credsFile, _ := setRelativeLibraryBackendCredentialEnv(t, cwd)
+			return credsFile
+		}},
+		{name: "default file", set: func() string {
+			t.Setenv("BEADS_CREDENTIALS_FILE", "")
+			return writeDefaultBeadsCredentials(t, home)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			credsFile := tc.set()
+			t.Setenv("BEADS_HTTP_TOKEN_COMMAND", testLibraryHTTPTokenCommand)
+			t.Setenv("BEADS_HTTP_CA_FILE", testLibraryHTTPCAHost+"=/etc/ssl/beads-ca.pem")
+			t.Setenv("BEADS_HTTP_ALLOW_INSECURE", "1")
+			t.Setenv("HTTPS_PROXY", testLibraryHTTPProxy)
+			t.Setenv("no_proxy", "localhost")
+			overrides, err := hookQueryEnv(cityPath, cfg, agent)
+			if err != nil {
+				t.Fatalf("hookQueryEnv: %v", err)
+			}
+			queryEnv := mergeRuntimeEnv(os.Environ(), overrides)
+			want := map[string]string{
+				"BEADS_CREDENTIALS_FILE":    credsFile,
+				"BEADS_HTTP_TOKEN_COMMAND":  testLibraryHTTPTokenCommand,
+				"BEADS_HTTP_CA_FILE":        testLibraryHTTPCAHost + "=/etc/ssl/beads-ca.pem",
+				"BEADS_HTTP_ALLOW_INSECURE": "1",
+				"HTTPS_PROXY":               testLibraryHTTPProxy,
+				"no_proxy":                  "localhost",
+			}
+			requireLibraryBackendCredentialEnv(t, envEntriesMap(queryEnv), want)
+			requireLibraryBackendCredentialEnv(t, hookClaimEnvMap(queryEnv, cityPath, "worker"), want)
+		})
+	}
+}
+
+// Gates of an http city get the proxy keys and BEADS_HTTP_ALLOW_INSECURE; a
+// non-http city's gate env does not change.
+func TestGateSandboxEnvCarriesProxyAndAllowInsecureOnlyForLibraryBackendCity(t *testing.T) {
+	isolateLibraryBackendCredentialEnv(t)
+	want := map[string]string{
+		"BEADS_HTTP_ALLOW_INSECURE": "1",
+		"HTTPS_PROXY":               testLibraryHTTPProxy,
+		"no_proxy":                  "localhost",
+	}
+	plain := t.TempDir()
+	baseline := mustGateSandboxEnv(t, plain)
+	for key, value := range want {
+		t.Setenv(key, value)
+	}
+	if got := mustGateSandboxEnv(t, plain); !reflect.DeepEqual(got, baseline) {
+		t.Fatalf("gate env of a non-http city changed with proxy/insecure inputs set")
+	}
+	cityPath := writeLibraryBackendScope(t)
+	requireLibraryBackendCredentialEnv(t, envEntriesMap(mustGateSandboxEnv(t, cityPath)), want)
 }

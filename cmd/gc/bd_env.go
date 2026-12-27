@@ -756,6 +756,18 @@ func applyCompleteNonDoltStorageBindingEnv(env map[string]string, cityPath, scop
 	if credentialsFile == "" && !hosted {
 		credentialsFile = strings.TrimSpace(ambientNativeDoltOpenEnv("BEADS_CREDENTIALS_FILE"))
 	}
+	// A library-extension (http) scope names the same absolute credentials
+	// file the controller's in-process client reads, bd's default included,
+	// so every bd gc spawns for it (gc bd, hooks and their claims, work
+	// queries, orders) shares bd's token cache beside it. FilterInherited
+	// strips the key from inherited env, so it has to be an override here.
+	if !hosted && scopeNamesLibraryExtensionBackend(scopeRoot) {
+		if credentialsFile != "" {
+			credentialsFile = doltauth.ResolveCredentialsFile(credentialsFile)
+		} else {
+			credentialsFile = libraryBackendCredentialFile()
+		}
+	}
 	setExecProjectedBackendEnvEmpty(env)
 	if credentialsFile != "" {
 		env["BEADS_CREDENTIALS_FILE"] = credentialsFile

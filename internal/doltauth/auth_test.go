@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
@@ -248,30 +247,5 @@ func TestResolveCredentialsFileNamesDefaultOnlyWhenItExists(t *testing.T) {
 	}
 	if got := ResolveCredentialsFile(""); got != path {
 		t.Fatalf("ResolveCredentialsFile(\"\") = %q, want the existing default %q", got, path)
-	}
-}
-
-func TestAbsoluteHostScopedPath(t *testing.T) {
-	cwd := t.TempDir()
-	t.Chdir(cwd)
-	abs := filepath.Join(cwd, "ca.pem")
-	for _, tc := range []struct{ in, want string }{
-		{in: "", want: ""},
-		{in: "beads.example.test=" + abs, want: "beads.example.test=" + abs},
-		{in: "beads.example.test:8443=ca.pem", want: "beads.example.test:8443=" + abs},
-		{in: "ca.pem", want: "ca.pem"},
-		{in: "=ca.pem", want: "=ca.pem"},
-		{in: "beads.example.test=", want: "beads.example.test="},
-	} {
-		got := AbsoluteHostScopedPath(tc.in)
-		if tc.in == "beads.example.test:8443=ca.pem" {
-			if host, path, _ := strings.Cut(got, "="); host != "beads.example.test:8443" || !filepath.IsAbs(path) || filepath.Base(path) != "ca.pem" {
-				t.Fatalf("AbsoluteHostScopedPath(%q) = %q, want the path made absolute", tc.in, got)
-			}
-			continue
-		}
-		if got != tc.want {
-			t.Fatalf("AbsoluteHostScopedPath(%q) = %q, want %q", tc.in, got, tc.want)
-		}
 	}
 }

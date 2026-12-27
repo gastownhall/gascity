@@ -1,10 +1,14 @@
 package convergence
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	beadsbackend "github.com/steveyegge/beads/backend"
 )
 
 // writeFakeUserCredentials plants a beads credentials file at the OS default
@@ -113,12 +117,11 @@ func TestConditionEnvAbsolutizesRelativeBeadsCredentialsFile(t *testing.T) {
 
 // TestConditionEnvCarriesHTTPCredentialInputs: an http (`bd connect`) store
 // authenticates through bd's credential ladder. A gate must get the token
-// command (a helper reference) and the CA bundle the controller names, with
-// the CA path absolute, but never the raw BEADS_HTTP_TOKEN.
+// command (a helper reference) and the CA bundle the controller names, but
+// never the raw BEADS_HTTP_TOKEN.
 func TestConditionEnvCarriesHTTPCredentialInputs(t *testing.T) {
 	want := writeFakeUserCredentials(t)
-	cwd := t.TempDir()
-	t.Chdir(cwd)
+	t.Chdir(t.TempDir())
 	t.Setenv("BEADS_CREDENTIALS_FILE", "")
 	t.Setenv("BEADS_HTTP_TOKEN", "beads.example.test=s3cr3t-bearer")
 	t.Setenv("BEADS_HTTP_TOKEN_COMMAND", "beads.example.test=/opt/beads/token-helper")
@@ -129,9 +132,10 @@ func TestConditionEnvCarriesHTTPCredentialInputs(t *testing.T) {
 	if got := lookup["BEADS_HTTP_TOKEN_COMMAND"]; got != "beads.example.test=/opt/beads/token-helper" {
 		t.Fatalf("BEADS_HTTP_TOKEN_COMMAND = %q, want the controller's helper", got)
 	}
-	host, path, ok := strings.Cut(lookup["BEADS_HTTP_CA_FILE"], "=")
-	if !ok || host != "beads.example.test" || !samePathForTest(t, path, filepath.Join(cwd, "certs", "ca.pem")) {
-		t.Fatalf("BEADS_HTTP_CA_FILE = %q, want beads.example.test=<cwd>/certs/ca.pem", lookup["BEADS_HTTP_CA_FILE"])
+	// Passed through unchanged: bd refuses a relative CA path itself, and a
+	// gate must not accept what the operator's own bd refuses.
+	if got, want := lookup["BEADS_HTTP_CA_FILE"], "beads.example.test="+filepath.Join("certs", "ca.pem"); got != want {
+		t.Fatalf("BEADS_HTTP_CA_FILE = %q, want %q unchanged", got, want)
 	}
 	if got := lookup["BEADS_CREDENTIALS_FILE"]; got != want {
 		t.Fatalf("BEADS_CREDENTIALS_FILE = %q, want %q", got, want)
@@ -169,4 +173,66 @@ func samePathForTest(t *testing.T, a, b string) bool {
 		return filepath.Clean(p)
 	}
 	return resolve(a) == resolve(b)
+}
+
+// writeLibraryBackendStore registers the http backend with the linked beads
+// library for the test and writes a store whose metadata names it.
+func writeLibraryBackendStore(t *testing.T) string {
+	t.Helper()
+	if !beadsbackend.Registered("http") {
+		refuse := func(context.Context, string) (beadsbackend.DoltStorage, error) {
+			return nil, errors.New("test backend does not open")
+		}
+		beadsbackend.Register("http", beadsbackend.Backend{Open: refuse, OpenReadOnly: refuse})
+		t.Cleanup(func() { beadsbackend.Deregister("http") })
+	}
+	store := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(store, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store, ".beads", "metadata.json"), []byte(`{"database":"dolt","backend":"http"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+// TestConditionEnvCarriesProxyAndAllowInsecureForLibraryBackendStore: the
+// http client a gate's bd builds reads the proxy keys and
+// BEADS_HTTP_ALLOW_INSECURE from env, so a gate on an http store gets them;
+// a gate on any other store does not.
+func TestConditionEnvCarriesProxyAndAllowInsecureForLibraryBackendStore(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	want := map[string]string{
+		"BEADS_HTTP_ALLOW_INSECURE": "1",
+		"HTTP_PROXY":                "http://u:p@proxy.example.test:3128",
+		"HTTPS_PROXY":               "http://u:p@proxy.example.test:3128",
+		"NO_PROXY":                  "localhost",
+		"http_proxy":                "http://u:p@proxy.example.test:3128",
+		"https_proxy":               "http://u:p@proxy.example.test:3128",
+		"no_proxy":                  "localhost",
+	}
+	for key, value := range want {
+		t.Setenv(key, value)
+	}
+
+	plain := environLookup(t, ConditionEnv{BeadID: "bead-1", CityPath: t.TempDir()})
+	for key := range want {
+		if got, ok := plain[key]; ok {
+			t.Fatalf("%s = %q in the gate env of a non-http store", key, got)
+		}
+	}
+
+	city := t.TempDir()
+	store := writeLibraryBackendStore(t)
+	lookup := environLookup(t, ConditionEnv{BeadID: "bead-1", CityPath: city, StorePath: store})
+	for key, value := range want {
+		if got := lookup[key]; got != value {
+			t.Fatalf("%s = %q, want %q for a gate on an http store", key, got, value)
+		}
+	}
+	// The city's own scope counts too (a gate with no separate store path).
+	lookup = environLookup(t, ConditionEnv{BeadID: "bead-1", CityPath: store})
+	if got := lookup["HTTPS_PROXY"]; got != want["HTTPS_PROXY"] {
+		t.Fatalf("HTTPS_PROXY = %q, want it for an http city scope", got)
+	}
 }

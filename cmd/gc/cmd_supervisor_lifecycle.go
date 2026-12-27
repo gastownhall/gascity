@@ -1900,16 +1900,27 @@ var supervisorServiceEnvKeys = map[string]bool{
 	"XDG_STATE_HOME":                           true,
 
 	// The non-secret inputs to the beads library's http credential ladder,
-	// so the controller's in-process `bd connect` (Beads Cloud) opens, and the
+	// plain-http consent and the proxy settings its client reads from env, so
+	// the controller's in-process `bd connect` (Beads Cloud) opens, and the
 	// bd, sessions and gates it spawns, authenticate under systemd/launchd
-	// (see bd_env_library_backend_credentials.go). Both paths are made
-	// absolute (normalizeSupervisorServiceCredentialPaths). The unit file is
-	// written 0600 (supervisorServiceFileMode). The raw BEADS_HTTP_TOKEN is
-	// deliberately absent: a secret at rest in the unit is the explicit
-	// GC_SUPERVISOR_ENV opt-in.
-	beadsCredentialsFileEnv:  true,
-	beadsHTTPCAFileEnv:       true,
-	beadsHTTPTokenCommandEnv: true,
+	// (see bd_env_library_backend_credentials.go). Each is written only when
+	// set. BEADS_CREDENTIALS_FILE is made absolute
+	// (normalizeSupervisorServiceCredentialPaths); BEADS_HTTP_CA_FILE is kept
+	// as set, since bd refuses a relative CA path itself. The unit file is
+	// written 0600 (supervisorServiceFileMode), which matters because a proxy
+	// URL can carry credentials. The raw BEADS_HTTP_TOKEN is deliberately
+	// absent: a secret at rest in the unit is the explicit GC_SUPERVISOR_ENV
+	// opt-in.
+	beadsCredentialsFileEnv:   true,
+	beadsHTTPAllowInsecureEnv: true,
+	beadsHTTPCAFileEnv:        true,
+	beadsHTTPTokenCommandEnv:  true,
+	"HTTP_PROXY":              true,
+	"HTTPS_PROXY":             true,
+	"NO_PROXY":                true,
+	"http_proxy":              true,
+	"https_proxy":             true,
+	"no_proxy":                true,
 }
 
 var supervisorServiceFixedEnvKeys = map[string]bool{
@@ -2009,17 +2020,14 @@ func supervisorServiceExtraEnv() []supervisorServiceEnvVar {
 }
 
 // normalizeSupervisorServiceCredentialPaths makes the beads credentials file
-// and the http CA bundle absolute against the directory `gc start` ran in: the
-// supervisor runs elsewhere, and bd's client_credentials token cache, kept
-// beside the credentials file, is disabled for a relative path. A key no tier
-// set stays unset; the supervisor resolves bd's default credentials file from
-// the HOME the unit already carries.
+// absolute against the directory `gc start` ran in: the supervisor runs
+// elsewhere, and bd's client_credentials token cache, kept beside the
+// credentials file, is disabled for a relative path. A key no tier set stays
+// unset; the supervisor resolves bd's default credentials file from the HOME
+// the unit already carries.
 func normalizeSupervisorServiceCredentialPaths(env map[string]string) {
 	if value, ok := env[beadsCredentialsFileEnv]; ok {
 		env[beadsCredentialsFileEnv] = doltauth.ResolveCredentialsFile(value)
-	}
-	if value, ok := env[beadsHTTPCAFileEnv]; ok {
-		env[beadsHTTPCAFileEnv] = doltauth.AbsoluteHostScopedPath(value)
 	}
 }
 

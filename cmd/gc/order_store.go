@@ -214,14 +214,13 @@ func orderExecEnvWithError(cityPath string, cfg *config.City, target execStoreTa
 	// Same for the HTTP beads credential command, so condition checks that call
 	// bd reach an HTTP store authenticated; see projectBeadsHTTPTokenCommandExecEnv.
 	projectBeadsHTTPTokenCommandExecEnv(env)
-	// An http (library-extension) city's orders also get the credentials
-	// file and CA bundle as absolute paths; the raw BEADS_HTTP_TOKEN is not
-	// carried (see projectLibraryBackendCredentialEnv).
+	// An http (library-extension) city's orders also get the controller's
+	// absolute credentials file (see projectLibraryBackendOrderEnv).
 	var rigs []config.Rig
 	if cfg != nil {
 		rigs = cfg.Rigs
 	}
-	if err := applyLibraryBackendCredentialEnv(env, cityPath, rigs, false); err != nil {
+	if err := applyLibraryBackendCredentialEnv(env, cityPath, rigs, projectLibraryBackendOrderEnv); err != nil {
 		return nil, fmt.Errorf("building order env for %s: %w", a.ScopedName(), err)
 	}
 	// Order-supplied [order.env] entries take effect last so they can tune

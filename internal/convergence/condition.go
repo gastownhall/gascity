@@ -16,8 +16,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/doltauth"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/gchome"
 	"github.com/gastownhall/gascity/internal/pathutil"
 )
@@ -248,10 +250,38 @@ func conditionBeadsCredentialsFile() string {
 	return doltauth.ResolveCredentialsFile(os.Getenv("BEADS_CREDENTIALS_FILE"))
 }
 
+// conditionHTTPClientEnvKeys are the non-ladder settings the http client of a
+// `bd connect` store reads from env. A proxy URL can carry credentials; these
+// values reach only the gate child, never a log.
+var conditionHTTPClientEnvKeys = []string{
+	"BEADS_HTTP_ALLOW_INSECURE",
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+	"NO_PROXY",
+	"http_proxy",
+	"https_proxy",
+	"no_proxy",
+}
+
+// conditionStoreIsLibraryBackend reports whether scopeRoot's own metadata
+// names a backend the linked beads library registered as an extension ("http"
+// for a `bd connect` store). Unreadable metadata answers false.
+func conditionStoreIsLibraryBackend(scopeRoot string) bool {
+	if strings.TrimSpace(scopeRoot) == "" {
+		return false
+	}
+	meta, ok, err := contract.LoadMetadataState(fsys.OSFS{}, filepath.Join(scopeRoot, ".beads", "metadata.json"))
+	if err != nil || !ok {
+		return false
+	}
+	return contract.IsLibraryExtensionBackend(strings.TrimSpace(meta.Backend))
+}
+
 // Environ returns the environment variable slice for exec.Cmd.
 // Only whitelisted variables: PATH (safe default), HOME, TMPDIR, convergence
 // vars, BEADS_ACTOR (conditionActor), Dolt/Beads connection env, the resolved
-// beads credentials file, the http store's token command and CA bundle, and
+// beads credentials file, the http store's token command and CA bundle (plus
+// BEADS_HTTP_ALLOW_INSECURE and the proxy keys for a gate on an http store), and
 // GC_INTEGRATION_REAL_BD when present for
 // integration-test bd shims.
 func (ce ConditionEnv) Environ() ([]string, error) {
@@ -333,15 +363,24 @@ func (ce ConditionEnv) Environ() ([]string, error) {
 		// not cross the sandbox. The command runs with this sandbox's HOME,
 		// so it must not rely on "~" or $HOME.
 		"BEADS_HTTP_TOKEN_COMMAND",
+		// The CA bundle bd trusts for an http store, passed through
+		// unchanged: bd refuses a relative path itself, and a gate must not
+		// accept what the operator's own bd refuses.
+		"BEADS_HTTP_CA_FILE",
 	} {
 		if value := os.Getenv(key); value != "" {
 			env = append(env, key+"="+value)
 		}
 	}
-	// The CA bundle the http store's server certificate chains to, with its
-	// path made absolute for the same reason as the credentials file.
-	if ca := doltauth.AbsoluteHostScopedPath(os.Getenv("BEADS_HTTP_CA_FILE")); ca != "" {
-		env = append(env, "BEADS_HTTP_CA_FILE="+ca)
+	// A gate on an http store also gets what the http client bd builds reads
+	// from env: plain-http consent and the proxy settings. Other gates keep
+	// their environment unchanged.
+	if conditionStoreIsLibraryBackend(storePath) || conditionStoreIsLibraryBackend(ce.CityPath) {
+		for _, key := range conditionHTTPClientEnvKeys {
+			if value := os.Getenv(key); value != "" {
+				env = append(env, key+"="+value)
+			}
+		}
 	}
 
 	return env, nil

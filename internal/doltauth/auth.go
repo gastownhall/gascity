@@ -204,20 +204,6 @@ func ResolveCredentialsFile(override string) string {
 	return path
 }
 
-// AbsoluteHostScopedPath makes the path of a host-scoped "host[:port]=path"
-// value (bd's BEADS_HTTP_CA_FILE syntax) absolute against the current working
-// directory. A value that is empty or not host-scoped is returned trimmed and
-// otherwise unchanged, so bd still refuses a malformed value itself.
-func AbsoluteHostScopedPath(raw string) string {
-	raw = strings.TrimSpace(raw)
-	host, path, ok := strings.Cut(raw, "=")
-	host, path = strings.TrimSpace(host), strings.TrimSpace(path)
-	if !ok || host == "" || path == "" {
-		return raw
-	}
-	return host + "=" + absPath(path)
-}
-
 func absPath(path string) string {
 	if filepath.IsAbs(path) {
 		return path

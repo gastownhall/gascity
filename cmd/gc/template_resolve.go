@@ -404,13 +404,15 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		return TemplateParams{}, fmt.Errorf("agent %q: building session backend env: %w", qualifiedName, err)
 	}
 	// An operator's own [workspace.env], provider or agent value for an http
-	// credential input wins over the controller's; agentEnv merges last.
+	// client input wins over the controller's (agentEnv merges last), except
+	// BEADS_CREDENTIALS_FILE, which must match the in-process client's.
 	var operatorWorkspaceEnv map[string]string
 	if p.workspace != nil {
 		operatorWorkspaceEnv = p.workspace.Env
 	}
-	withholdOperatorSetLibraryBackendEnv(sessionBackendEnv,
-		expandEnvMap(operatorWorkspaceEnv), expandEnvMap(resolved.Env), expandEnvMap(cfgAgent.Env))
+	operatorLayers := []map[string]string{expandEnvMap(operatorWorkspaceEnv), expandEnvMap(resolved.Env), expandEnvMap(cfgAgent.Env)}
+	withholdOperatorSetLibraryBackendEnv(sessionBackendEnv, operatorLayers...)
+	warnPerCityLibraryBackendCredentialsFile(p.stderr, p.cityPath, p.rigs, operatorLayers...)
 	for key, value := range sessionBackendEnv {
 		agentEnv[key] = value
 	}
@@ -1003,7 +1005,7 @@ func sessionBackendEnvWithError(cityPath, rigRoot string, rigs []config.Rig) (ma
 	// The in-process http lane authenticates from the controller's own
 	// credential ladder; carry its inputs so the session's raw bd and gc bd
 	// reach the same store on the same credential.
-	if err := applyLibraryBackendCredentialEnv(env, cityPath, rigs, true); err != nil {
+	if err := applyLibraryBackendCredentialEnv(env, cityPath, rigs, projectLibraryBackendSessionEnv); err != nil {
 		return env, err
 	}
 	return env, nil

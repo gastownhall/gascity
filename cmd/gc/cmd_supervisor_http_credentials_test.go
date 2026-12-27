@@ -11,17 +11,31 @@ import (
 // The supervisor unit carries the controller's non-secret inputs to bd's http
 // credential ladder, so the controller the supervisor runs (in-process http
 // opens, gc-spawned bd, the sessions and gates it starts) authenticates under
-// systemd and launchd too. Paths are absolute; the raw BEADS_HTTP_TOKEN is
-// never written to the unit file.
+// systemd and launchd too, along with BEADS_HTTP_ALLOW_INSECURE and the proxy
+// keys the in-process client and token request read. The credentials file is
+// absolute, the CA value unchanged; the raw BEADS_HTTP_TOKEN is never written
+// to the unit file, which is 0600 because a proxy URL can hold credentials.
 func TestSupervisorServiceUnitCarriesHTTPCredentialInputsButNeverTheToken(t *testing.T) {
 	home, cwd := isolateLibraryBackendCredentialEnv(t)
 	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
 	t.Setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
 	credsFile, caFile := setRelativeLibraryBackendCredentialEnv(t, cwd)
 	want := map[string]string{
-		"BEADS_CREDENTIALS_FILE":   credsFile,
-		"BEADS_HTTP_TOKEN_COMMAND": testLibraryHTTPTokenCommand,
-		"BEADS_HTTP_CA_FILE":       caFile,
+		"BEADS_CREDENTIALS_FILE":    credsFile,
+		"BEADS_HTTP_TOKEN_COMMAND":  testLibraryHTTPTokenCommand,
+		"BEADS_HTTP_CA_FILE":        caFile,
+		"BEADS_HTTP_ALLOW_INSECURE": "1",
+		"HTTP_PROXY":                testLibraryHTTPProxy,
+		"HTTPS_PROXY":               testLibraryHTTPProxy,
+		"NO_PROXY":                  "localhost,127.0.0.1",
+		"http_proxy":                testLibraryHTTPProxy,
+		"https_proxy":               testLibraryHTTPProxy,
+		"no_proxy":                  "localhost",
+	}
+	for key, value := range want {
+		if strings.HasPrefix(key, "BEADS_HTTP_ALLOW") || strings.Contains(strings.ToUpper(key), "PROXY") {
+			t.Setenv(key, value)
+		}
 	}
 
 	data, err := buildSupervisorServiceData()
@@ -94,7 +108,8 @@ func TestSupervisorServiceUnitPersistsHTTPTokenOnlyByExplicitOptIn(t *testing.T)
 	}
 }
 
-// Regression pin: with none of the inputs set, the unit gains nothing, even
+// Regression pin: with none of the inputs set (proxy keys and
+// BEADS_HTTP_ALLOW_INSECURE included), the unit gains nothing, even
 // when bd's default credentials file exists (the supervisor resolves that
 // default itself against the HOME the unit already carries).
 func TestSupervisorServiceUnitUnchangedWithoutHTTPCredentialInputs(t *testing.T) {
