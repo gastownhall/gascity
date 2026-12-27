@@ -25,7 +25,7 @@ import (
 // here — never silently unwitnessed.
 //
 // The reasons matter as much as the names. An exemption is normally a promise that
-// a copy which changed this field is still a faithful copy, and two of these six
+// a copy which changed this field is still a faithful copy, and some exemptions
 // are only true because something else witnesses the same state.
 // IndefinitelyDeferred and SourceStatus are the two exemptions that do not carry
 // that promise: the destination cannot hold them, so bd's richer status genuinely
@@ -34,7 +34,8 @@ import (
 // without preserving anything — not because the copy stays faithful. Do not cite
 // them as precedent for exempting a field the destination could hold.
 var beadCopyExemptFields = map[string]string{
-	"Revision": "store-internal optimistic-concurrency token. Each store mints and bumps its own; the destination's row is a fresh create, so its revision is unrelated to the source's by construction.",
+	"AttemptID": "HTTP read projection only. Its inputs Status, Assignee, ID and Metadata are witnessed independently. A store row has no separate attempt column.",
+	"Revision":  "store-internal optimistic-concurrency token. Each store mints and bumps its own; the destination's row is a fresh create, so its revision is unrelated to the source's by construction.",
 	"ClaimFence": "store-internal ownership fence, maintained per store like Revision. " +
 		"SQLiteStore.Create clears it explicitly (clearClaimFenceTx), so a copied row always starts at zero.",
 	"Needs": "create-time dependency shorthand, deliberately stripped by infraMigrationRow so the destination's Create " +
@@ -148,6 +149,7 @@ func beadCopyFieldMutations() map[string]func(beads.Bead) beads.Bead {
 // defect as an unwitnessed field, because it would refuse every faithful copy.
 func beadCopyExemptMutations() map[string]func(beads.Bead) beads.Bead {
 	return map[string]func(beads.Bead) beads.Bead{
+		"AttemptID":    func(b beads.Bead) beads.Bead { b.AttemptID = "ca_0123456789abcdef0123456789abcdef"; return b },
 		"Revision":     func(b beads.Bead) beads.Bead { b.Revision = 99; return b },
 		"ClaimFence":   func(b beads.Bead) beads.Bead { b.ClaimFence = 0; return b },
 		"Needs":        func(b beads.Bead) beads.Bead { b.Needs = nil; return b },
@@ -1130,4 +1132,17 @@ func importInfraRows(t *testing.T, destination, source beads.Store, rows []beads
 	}
 	_, err = importInfraSnapshot(destination, plan, infraPrepared{}, infraEngineClock{})
 	return err
+}
+
+func TestBeadCopyChecksDurableAttemptStamp(t *testing.T) {
+	base := infraEqualityFixture()
+	base.Metadata["gc.claim_attempt_id"] = "ca_0123456789abcdef0123456789abcdef"
+	copyRow := infraMigrationRow(base)
+	if diff := beadCopyDifference(base, copyRow); diff != "" {
+		t.Fatal(diff)
+	}
+	delete(copyRow.Metadata, "gc.claim_attempt_id")
+	if beadCopyDifference(base, copyRow) == "" {
+		t.Fatal("lost attempt metadata passed the copy check")
+	}
 }

@@ -2123,7 +2123,6 @@ func (s *BdStore) Claim(id string) (Bead, bool, error) {
 // The runner retries the same argv, including the same token. Adoption
 // and observation of an existing claim must not call this method.
 func (s *BdStore) ClaimForSession(id, sessionID string) (Bead, bool, error) {
-
 	args := []string{"update", id, "--claim"}
 	if sessionID != "" {
 		var nonce [16]byte

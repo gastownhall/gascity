@@ -4966,6 +4966,7 @@ type ReadinessResponse struct {
 // ReadyBead defines model for ReadyBead.
 type ReadyBead struct {
 	Assignee     *string             `json:"assignee,omitempty"`
+	AttemptId    *string             `json:"attempt_id,omitempty"`
 	BlockedBy    *[]ReadyBeadBlocker `json:"blocked_by,omitempty"`
 	CloseReason  *string             `json:"close_reason,omitempty"`
 	CreatedAt    time.Time           `json:"created_at"`

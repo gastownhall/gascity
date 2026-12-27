@@ -3310,6 +3310,7 @@ export type ReadinessResponse = {
 
 export type ReadyBead = {
     assignee?: string;
+    attempt_id?: string;
     blocked_by?: Array<ReadyBeadBlocker> | null;
     close_reason?: string;
     created_at: string;

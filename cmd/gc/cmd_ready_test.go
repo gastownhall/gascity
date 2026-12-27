@@ -393,7 +393,7 @@ func TestReadyWireFieldSetIsPinnedToTheHTTPBeadShape(t *testing.T) {
 	computedReadyWireFields := map[string]bool{"blocked_by": true}
 
 	want := []string{
-		"assignee", "blocked_by", "close_reason", "created_at", "defer_until", "dependencies",
+		"assignee", "attempt_id", "blocked_by", "close_reason", "created_at", "defer_until", "dependencies",
 		"description", "ephemeral", "from", "id", "is_blocked", "issue_type",
 		"labels", "metadata", "needs", "no_history", "parent", "priority",
 		"ref", "status", "title", "updated_at",
@@ -1528,4 +1528,19 @@ func sessionCloseConfigLoads(t *testing.T, rigNames []string) int64 {
 		t.Fatalf("cmdSessionClose with %d rigs = %d, want 0; stdout=%s stderr=%s", len(rigNames), code, stdout.String(), stderr.String())
 	}
 	return loadCityConfigCalls.Load() - before
+}
+
+func TestReadyAttemptRequiresCurrentOwnership(t *testing.T) {
+	const id = "ca_0123456789abcdef0123456789abcdef"
+	b := beads.Bead{ID: "test-1", Status: "in_progress", Assignee: "seat-1", Metadata: beads.StringMap{
+		"gc.session_id": "seat-1", "gc.claim_attempt_session": "seat-1", "gc.claim_attempt_id": id,
+	}}
+	if got := readywork.ToReadyBead(b).AttemptID; got != id {
+		t.Fatalf("missing current attempt %q", got)
+	}
+	b.AttemptID = id
+	b.Status = "open"
+	if got := readywork.ToReadyBead(b).AttemptID; got != "" {
+		t.Fatal("old attempt leaked to open task")
+	}
 }

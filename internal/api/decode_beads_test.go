@@ -168,6 +168,7 @@ func TestBeadFromGenRoundTripsEveryBeadJSONField(t *testing.T) {
 	want := beads.Bead{
 		ID:           "gc-1",
 		Title:        "every field",
+		AttemptID:    "ca_0123456789abcdef0123456789abcdef",
 		Status:       "closed",
 		Type:         "task",
 		Priority:     &priority,
