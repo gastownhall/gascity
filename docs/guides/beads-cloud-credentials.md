@@ -116,26 +116,30 @@ elsewhere use the value you set (see
 [Sessions that run elsewhere](#sessions-that-run-elsewhere)).
 
 Behind an egress proxy, set `HTTPS_PROXY` (and `NO_PROXY`) in the environment
-`gc start` runs in. Gas City carries them to the supervisor, sessions and gates
-of a city with a Beads Cloud store. The supervisor then uses the proxy for all
-of its outbound traffic, and keeps the value it captured until the service
-file is rewritten.
+`gc start` runs in. In a city with a Beads Cloud store, Gas City carries them
+to the supervisor, the gates and the sessions on the controller's machine. The
+supervisor then uses the proxy for all of its outbound traffic, and keeps the
+value it captured until the service file is rewritten.
 
 ## Sessions that run elsewhere
 
-Gas City does not send sessions in Kubernetes pods, on ssh boxes, or under an
-exec runtime whose `protocol` handshake does not declare `"locality": "local"`
-the controller's credentials file, token command, CA file, plain-http consent
-or proxy settings, because those name files and a network on the controller's
-machine. It never sends them a raw `BEADS_HTTP_TOKEN`, which would be stored
-in a pod spec or on the box. They get those settings only as `[workspace.env]`,
-a provider's or an agent's env sets them, and otherwise use the box's own. To
+Sessions in Kubernetes pods, on ssh boxes, or under an exec runtime whose
+`protocol` handshake does not declare `"locality": "local"` (a
+`gc-session-docker` container on the controller's machine included) do not
+receive the controller's credentials file, token command, CA file, plain-http
+consent (`BEADS_HTTP_ALLOW_INSECURE`) or proxy settings, because those name
+files and a network on the controller's machine. They get those settings only
+as `[workspace.env]`, a provider's or an agent's env sets them, and otherwise
+use the box's own. Gas City never sends them a raw `BEADS_HTTP_TOKEN`, even
+one set there, because it would be stored in a pod spec or on the box. To
 authenticate `bd` there:
 
 - Put a credentials file and its key file on the box, in a directory that the
-  user `bd` runs as owns and can write. Make the key file mode 600, and have
-  `client_secret_file` name its path on the box. `bd` keeps its token cache in
-  that directory, so each box makes its own exchanges.
+  user `bd` runs as owns and can write. Make both files mode 600 and owned by
+  that user, and have `client_secret_file` name the key file's path on the
+  box. `bd` keeps its token cache in that directory, so each box makes its own
+  exchanges: about one every 80 seconds while it runs `bd`, so some 80 busy
+  boxes on one key reach its limit of 60 a minute.
 - Set `BEADS_CREDENTIALS_FILE` in the agent's env to the file's absolute path
   on the box, written out in full: Gas City expands `$HOME` in an env value
   from the controller's environment.
