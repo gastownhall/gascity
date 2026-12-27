@@ -8,9 +8,20 @@ bd anchor gc keeps with it.
 - Base: `origin/main@974c790fd73bee4be74aee27f16089f0f26d638d`. The branch
   was rebased from `a389789c5255f9262bc4fe39695c03d2efab9641` to
   `d485bc27a20ed275c700351265be46db8b164af7` and then to this base. Both
-  rebases applied without a conflict and left every file's diff, and the
-  whole diff's patch-id (`6499ea905fe725880cf281d6be3c270f2c1db076` since the
-  review nits), unchanged.
+  rebases applied without a conflict, and each left every file's diff and the
+  whole diff unchanged. The patch-ids below are
+  `git diff --full-index <base> <head> | git patch-id --stable`. They use
+  `--full-index` because the branch carries a binary `.gz`, and an
+  abbreviated `index` line makes the value depend on the clone.
+  - First rebase: `a389789c52..2f7ce49505` and `d485bc27a2..52821ff8ab` are
+    both `37f21b2441fdcdce8613a955f0f8e74c876aca58`.
+  - Second rebase: `d485bc27a2..bb74016ee0` and `974c790fd7..55e5cb3fb1` are
+    both `15c525cdf6290cddb9b58bbd5da6da7bc1ca7ec2`.
+  - Between the rebases, the delta-review fold commit changed the diff from
+    `37f21b2441` to `15c525cdf6`.
+  - The merged head, `974c790fd7..2c8202c4cd`, is
+    `ace0bfd887b8728bb9bc180f32db5c283febea33`, because its PASS commit edits
+    this record.
 - Linked beads: `v1.5.0-rc.1` (tag object `f8eeea3c79`, commit
   `47964734fc0a132cfaf95fc64f88cd53a36acd3a` on release/1.5.0). release/1.5.0
   was cut at `eaf5b2b835d55dffa586855d217f6dbbd76aa45a`; after the cut it
@@ -28,7 +39,7 @@ bd anchor gc keeps with it.
 
 | # | Criterion | Result and evidence |
 |---|---|---|
-| 1 | Review PASS | PASS. An independent review at `391436294a` approved with nits and no must-fix ([review](https://github.com/gastownhall/gascity/pull/10314#issuecomment-8117880072)); a delta review at `2f7ce49505` approved with nits ([delta](https://github.com/gastownhall/gascity/pull/10314#issuecomment-8118605626)). Every later change is a rebase with the same patch-id or a docs-only fold of those nits. |
+| 1 | Review PASS | PASS. An independent review at `391436294a` approved with nits and no must-fix ([review](https://github.com/gastownhall/gascity/pull/10314#issuecomment-8117880072)); a delta review at `2f7ce49505` approved with nits ([delta](https://github.com/gastownhall/gascity/pull/10314#issuecomment-8118605626)). Every later change is a rebase that left the diff unchanged (the same full-index patch-id) or a docs-only fold of those nits. |
 | 2 | Acceptance | PASS. See "Acceptance" below. |
 | 3 | Tests and required CI | PASS on the local container runs and the real-bd lanes below, and on PR CI at every reviewed head (see "Required CI accounting"). |
 | 4 | Review findings | PASS. No must-fix. The nits are folded in, or explained in the PR body. |
@@ -163,14 +174,28 @@ fresh at v75/32.
 
 ## Required CI accounting
 
-CI was complete and green, with `CI / required` and no failures, at
-`5d00e10569`, `391436294a`, `2f7ce49505` and `bb74016ee0`. `bb74016ee0` is the
-head before the rebase onto `974c790fd7`, with the same patch-id. On the
-rebased tree, `go build`/`go vet` are clean, the Bazel sync leaves no drift,
-and these pass: readywork, `internal/beads/...`, bdflags, doctor, docsync, the
-cmd/gc metadata-defense, ready-leg and claim tests together with this PR's
-families, the `scripts` pin ties and cipolicy. `CI / required` must be green
-on the final PR head before merge.
+CI was complete and green, with `CI / required` and no failures, at every
+reviewed head and at the merged head:
+
+| Head | bazel run | CI run |
+|---|---|---|
+| `5d00e10569` (the final pins) | [52086160003](https://github.com/gastownhall/gascity/actions/runs/52086160003) | [52086160012](https://github.com/gastownhall/gascity/actions/runs/52086160012) |
+| `391436294a` | [52088678844](https://github.com/gastownhall/gascity/actions/runs/52088678844) | [52088678863](https://github.com/gastownhall/gascity/actions/runs/52088678863) |
+| `2f7ce49505` | [52096527841](https://github.com/gastownhall/gascity/actions/runs/52096527841) | [52096527920](https://github.com/gastownhall/gascity/actions/runs/52096527920) |
+| `bb74016ee0` | [52100869811](https://github.com/gastownhall/gascity/actions/runs/52100869811) | [52100869758](https://github.com/gastownhall/gascity/actions/runs/52100869758) |
+| `2c8202c4cd` (merged) | [52160474567](https://github.com/gastownhall/gascity/actions/runs/52160474567) attempt 2, then [52168878020](https://github.com/gastownhall/gascity/actions/runs/52168878020) after it was marked ready | [52160474633](https://github.com/gastownhall/gascity/actions/runs/52160474633), then [52168877173](https://github.com/gastownhall/gascity/actions/runs/52168877173) |
+
+The first attempt of bazel run 52160474567 hit remote-cache errors in three
+lanes and one acceptance timing flake
+(`proxied_suspended_rig_quiescence_test`). Its re-run of the failed jobs
+passed, with that test executed rather than cached.
+
+`bb74016ee0` is the head before the rebase onto `974c790fd7`, with the same
+full-index patch-id as `55e5cb3fb1` (see "Base" above). On the rebased tree,
+`go build`/`go vet` are clean, the Bazel sync leaves no drift, and these
+pass: readywork, `internal/beads/...`, bdflags, doctor, docsync, the cmd/gc
+metadata-defense, ready-leg and claim tests together with this PR's
+families, the `scripts` pin ties and cipolicy.
 
 PR head `5d00e10569bc15d2afde3920525c2ac770e8348e` (the final pins) ran 48
 checks green, 17 skipped (Mac lanes not routed for this PR) and 1 neutral
@@ -179,7 +204,6 @@ unit, integration-packages, acceptance, split-strict and side-by-side lanes,
 and the kind smoke probe:
 [bazel run 52086160003](https://github.com/gastownhall/gascity/actions/runs/52086160003),
 [CI run 52086160012](https://github.com/gastownhall/gascity/actions/runs/52086160012).
-`CI / required` must be green on the final PR head before merge.
 
 The earlier head `94115eab0d` linked the library while the binary pins waited
 for the release assets. Its failures were the bd 1.4.2/library 1.5 mix and the

@@ -113,12 +113,13 @@ No gc release may pin rc.2 without both of these merged:
 
 Together they close bd 1.5's ambient named-remote selection for gc's own
 processes. Without `-R`, bd 1.5 picks a named remote from `BD_REMOTE`, from a
-directory's `bd connect NAME` binding, or from the user's default remote. It
-skips that only when `BEADS_DIR` (or `BEADS_DB` or `BD_DB`) names a workspace
-or `BD_NO_PERSONAL_REMOTES` is set (beads `cmd/bd/remote.go`,
-`ambientRemote`). A city-scoped agent session runs raw bd with `BEADS_DIR`
-explicitly unset (`cmd/gc/template_resolve.go`), so without the riders a
-user's personal registry can redirect that session's bd to another service.
+directory's `bd connect NAME` binding, or, outside a workspace, from the
+user's default remote. It skips that only when `BEADS_DIR` (or `BEADS_DB` or
+`BD_DB`) names a workspace or `BD_NO_PERSONAL_REMOTES` is set (beads
+`cmd/bd/remote.go`, `ambientRemote`). A city-scoped agent session runs raw bd
+with `BEADS_DIR` explicitly unset (`cmd/gc/template_resolve.go`), so without
+the riders a user's personal registry can redirect that session's bd to
+another service.
 
 ## Test evidence
 
