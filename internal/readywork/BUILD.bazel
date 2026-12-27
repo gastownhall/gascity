@@ -28,6 +28,7 @@ go_test(
         "federate_test.go",
         "handle_legs_test.go",
         "metadata_filter_regression_test.go",
+        "pushdown_probe_test.go",
         "pushdown_test.go",
         "query_test.go",
         "testenv_import_test.go",
