@@ -59,6 +59,9 @@ func (s *NativeDoltStore) CloseWithMetadataIfMatch(id string, expectedRevision i
 	if err := s.readOnlyGuard(); err != nil {
 		return Bead{}, err
 	}
+	if err := s.refuseWithheldFence(id); err != nil {
+		return Bead{}, err
+	}
 	storage, release, err := s.acquireStorage()
 	if err != nil {
 		return Bead{}, err
@@ -207,20 +210,60 @@ func (s *NativeDoltStore) probeConditionalWriteCapability() (bool, string) {
 	return true, "native beads backend exposes the issueops lifecycle, deleter, batch-apply, reader and edge-reader roles"
 }
 
-// withholdRevisionFences makes the store offer no conditional
-// (revision-fenced) writes, for reason. The factory calls it on a store it
-// opened through the library-extension arm, before handing the store out, so
-// it needs no lock. ResolveConditionalWriter then reports the store incapable:
-// under auto its callers take their legacy, unfenced write path with a loud
-// degrade, and under require they are refused.
+// conditionalWriteVeto reports whether refusal is the backend refusing a
+// conditional write as such: it names a capability token (an operation the
+// server does not advertise), or it refuses the revision guard itself (an
+// ExpectedVersion or revision member). A refusal of any other request field
+// names neither.
+func conditionalWriteVeto(refusal *beadslib.ErrUnsupported) bool {
+	if refusal == nil {
+		return false
+	}
+	if strings.TrimSpace(refusal.Capability) != "" {
+		return true
+	}
+	op := strings.ToLower(refusal.Op)
+	return strings.Contains(op, "expectedversion") || strings.Contains(op, "revision")
+}
+
+// markLibraryExtensionStore records that the factory opened this store
+// through the library-extension arm. The factory calls it before
+// handing the store out, so it needs no lock. It has two effects:
 //
-// The reason is a Beads Cloud fact. A cell keeps no row revisions it can fence
-// on (it answers 501 "BDP revisions are opaque"), and the Beads Cloud gateway
-// does not forward that 501: a refused fenced mutation comes back as 502
-// outcome_unknown. A fenced write there would therefore be reported "maybe
-// committed" every time, which is worse than not offering the fence.
-func (s *NativeDoltStore) withholdRevisionFences(reason string) {
-	s.revisionFencesWithheld = reason
+//   - The store offers no conditional (revision-fenced) writes.
+//     ResolveConditionalWriter reports it incapable: under auto its callers
+//     take their legacy, unfenced write path with a loud degrade, and under
+//     require they are refused. A served backend may keep no row revisions it
+//     can fence on, and a front end between the client and such a backend may
+//     report the backend's refusal of a fenced mutation as an unknown outcome
+//     rather than as a refusal. A fenced write would then come back "maybe
+//     committed", which is worse than not offering the fence. The client
+//     publishes no capability that says whether a backend honors revision
+//     fences, so this is decided by the open path, not per server.
+//   - AtomicTx reports false until a batch apply has succeeded on the store,
+//     because the backend may not serve batch apply at all.
+func (s *NativeDoltStore) markLibraryExtensionStore() {
+	s.revisionFencesWithheld = libraryExtensionConditionalWritesReason
+	s.libraryExtension = true
+}
+
+// libraryExtensionConditionalWritesReason is the capability veto a
+// library-extension (http, `bd connect`) store answers with. It is worded as
+// the bd-CLI lane's veto for the same scope (BdStore over an http scope), so
+// the two lanes read alike.
+const libraryExtensionConditionalWritesReason = "conditional writes are not offered on an http (bd connect) scope: a hosted server reports a refused revision check as an unknown outcome"
+
+// refuseWithheldFence refuses a conditional write on a store whose revision
+// fences are withheld (markLibraryExtensionStore), before anything is sent.
+// ResolveConditionalWriter already reports such a store incapable; this guard
+// also covers a caller that holds the store and calls a fenced verb directly,
+// and the metadata compare-and-set, which a front end may relay to a backend
+// that refuses it as an unknown outcome too.
+func (s *NativeDoltStore) refuseWithheldFence(id string) error {
+	if reason := s.revisionFencesWithheld; reason != "" {
+		return fmt.Errorf("bead %q: %w: %s", id, ErrConditionalWriteUnsupported, reason)
+	}
+	return nil
 }
 
 // conditionalLabelsGuarded reports that UpdateIfMatch applies labels in the
@@ -246,6 +289,9 @@ func (s *NativeDoltStore) conditionalLabelsGuarded() bool { return true }
 func (s *NativeDoltStore) UpdateIfMatch(id string, expectedRevision int64, opts UpdateOpts) error {
 	noteSessionKeysByID(s.Get, id, opts.Metadata)
 	if err := s.readOnlyGuard(); err != nil {
+		return err
+	}
+	if err := s.refuseWithheldFence(id); err != nil {
 		return err
 	}
 	if err := validateConditionalUpdateOpts(opts, s.conditionalLabelsGuarded()); err != nil {
@@ -382,6 +428,9 @@ func (s *NativeDoltStore) CloseIfMatch(id string, expectedRevision int64) error 
 	if err := s.readOnlyGuard(); err != nil {
 		return err
 	}
+	if err := s.refuseWithheldFence(id); err != nil {
+		return err
+	}
 	storage, release, err := s.acquireStorage()
 	if err != nil {
 		return err
@@ -447,6 +496,9 @@ func (s *NativeDoltStore) CloseIfMatch(id string, expectedRevision int64) error 
 // upstream itself.
 func (s *NativeDoltStore) DeleteIfMatch(id string, expectedRevision int64) error {
 	if err := s.readOnlyGuard(); err != nil {
+		return err
+	}
+	if err := s.refuseWithheldFence(id); err != nil {
 		return err
 	}
 	storage, release, err := s.acquireStorage()
@@ -605,10 +657,12 @@ func (s *NativeDoltStore) conditionalWriteError(
 	}
 	// A refusal that wrote nothing because the backend cannot serve this
 	// fenced write -- the batch door or the deleter not advertised, or the
-	// server refusing the ExpectedVersion guard itself -- is the capability
-	// veto, never a reason to retry unfenced. The latches only record which
-	// operation is missing, for the one-time warning.
-	if _, unsupported := nativeCapabilityRefusal(err); unsupported {
+	// backend refusing the revision guard itself -- is the capability veto,
+	// never a reason to retry unfenced. The latches only record which
+	// operation is missing, for the one-time warning. A refusal of some other
+	// request field is not that veto (callers read ErrConditionalWriteUnsupported
+	// as "this store has no compare-and-set") and keeps its own error.
+	if refusal, unsupported := nativeCapabilityRefusal(err); unsupported && conditionalWriteVeto(refusal) {
 		s.noteCapabilityAbsent(nativeCapBatchApply, "conditional assignee/status writes refused (ErrConditionalWriteUnsupported)", err)
 		s.noteCapabilityAbsent(nativeCapDeleteIssues, "deletes refused (ErrDeleteUnsupported)", err)
 		return fmt.Errorf("bead %q: %w: %w", id, ErrConditionalWriteUnsupported, err)
@@ -678,14 +732,17 @@ func (s *NativeDoltStore) conditionalWriteError(
 // A SERVED BACKEND WITHOUT THE ROLE (issues.casMetadata not advertised) is
 // refused by name: ErrConditionalWriteUnsupported, nothing written, latched
 // after the first refusal. It is NOT emulated with a read plus a
-// revision-fenced update, as BdStore does over bd. The one server that lacks
-// the role, a Beads Cloud cell, does not honor revision fences either, and the
-// Beads Cloud gateway turns the cell's refusal of a fenced write into a 502
-// outcome_unknown: an emulation would send a write that comes back "maybe
-// committed" where the refusal here sends nothing.
+// revision-fenced update, as BdStore does over bd: a backend that does not
+// serve metadata compare-and-set may not honor revision fences either, and a
+// front end may report its refusal of a fenced write as an unknown outcome,
+// so an emulation could send a write that comes back "maybe committed" where
+// the refusal here sends nothing.
 func (s *NativeDoltStore) CompareAndSetMetadataKey(id, key, expected, next string) (bool, error) {
 	noteSessionKeysByID(s.Get, id, map[string]string{key: next})
 	if err := s.readOnlyGuard(); err != nil {
+		return false, err
+	}
+	if err := s.refuseWithheldFence(id); err != nil {
 		return false, err
 	}
 	if s.capabilityDegraded(nativeCapCASMetadata) {

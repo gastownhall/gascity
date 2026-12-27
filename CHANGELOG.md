@@ -2581,7 +2581,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default `conditional_writes = "auto"`) came back "maybe committed". An http
   scope's in-process store now offers no conditional writes: under `auto`
   gc takes its unfenced write path and logs the degrade once per store, and
-  under `require` the write is refused rather than sent unfenced.
+  under `require` the write is refused rather than sent unfenced. A caller
+  that calls a fenced write directly (an update, close or delete fenced on a
+  revision, a metadata compare-and-set, a guarded batch) is refused the same
+  way, before anything is sent. Such a store also reports its transactions
+  as non-atomic until a batch apply has succeeded on it, so a caller that
+  checks first is never promised an atomic transaction the store then
+  applies one write at a time.
 
 ## [1.5.3] - 2026-12-16
 

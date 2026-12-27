@@ -414,10 +414,13 @@ type NativeDoltStore struct {
 	degraded nativeDegradations
 
 	// revisionFencesWithheld, when non-empty, is why this store offers no
-	// conditional (revision-fenced) writes: the factory sets it for a store it
-	// opened through the library-extension arm (an http `bd connect` scope),
-	// before the store is handed to anyone. See withholdRevisionFences.
+	// conditional (revision-fenced) writes, and libraryExtension marks a store
+	// whose backend may not serve batch apply, so AtomicTx waits for one to
+	// succeed. The factory sets both for a store it opened through the
+	// library-extension arm (an http `bd connect` scope), before the store is
+	// handed to anyone. See markLibraryExtensionStore.
 	revisionFencesWithheld string
+	libraryExtension       bool
 
 	// poolStale marks a handle whose pooled connections point at a proxy
 	// generation that has already been replaced, so the next read must reconnect
@@ -1241,6 +1244,9 @@ func (s *NativeDoltStore) reconnect(ctx context.Context, observedGen uint64) err
 	// Advanced under the lock, with the install, so no reader can acquire the
 	// fresh storage and still see the marks this reopen covered as owed.
 	s.notePoolServiced(coversMarks)
+	// The fresh handle has its own client and handshake: what the old one
+	// refused, or proved it serves, is forgotten (native_dolt_store_degrade.go).
+	s.resetCapabilityLatches()
 	s.mu.Unlock()
 
 	closeStorageQuietly(old)
@@ -1391,6 +1397,7 @@ func (s *NativeDoltStore) ApplyGraphPlanWithStorage(parent context.Context, plan
 		if err != nil {
 			return nil, nativeGraphApplyError(err)
 		}
+		s.noteBatchApplyServed()
 		result := &GraphApplyResult{IDs: applyResult.Keys}
 		if err := ValidateGraphApplyResult(plan, result); err != nil {
 			return nil, fmt.Errorf("native graph apply: %w", err)
@@ -1899,6 +1906,7 @@ func (s *NativeDoltStore) updateThroughBatch(ctx context.Context, storage beadsl
 	}); err != nil {
 		return nativeStoreError(id, err)
 	}
+	s.noteBatchApplyServed()
 	return nil
 }
 
@@ -2936,10 +2944,19 @@ func runInNativeTransaction(ctx context.Context, storage beadslib.Storage, commi
 
 // AtomicTx reports that Tx is backed by a native Dolt transaction that rolls
 // back every write when the callback returns an error -- or, on a served
-// backend, by one batch-applied request. It turns false once the backend has
+// backend, by one batch-applied request. It is false once the backend has
 // refused issues.batchApply as not served, because Tx then applies its writes
-// one at a time (applyTxItemsOneAtATime).
-func (s *NativeDoltStore) AtomicTx() bool { return !s.capabilityDegraded(nativeCapBatchApply) }
+// one at a time (applyTxItemsOneAtATime). A library-extension store, whose
+// backend may not serve batch apply at all, also reports false until a batch
+// apply has succeeded on its current storage handle: a caller that checks
+// AtomicTx before its first Tx must never be promised an atomic write the
+// store then replays one at a time.
+func (s *NativeDoltStore) AtomicTx() bool {
+	if s.capabilityDegraded(nativeCapBatchApply) {
+		return false
+	}
+	return !s.libraryExtension || s.degraded.batchApplyServed.Load()
+}
 
 // nativeDoltTx adapts the Store.Tx write surface onto an open beadslib
 // transaction. Every method routes through the store's applyXInTx helpers so

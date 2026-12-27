@@ -97,6 +97,10 @@ func (s *NativeDoltStore) runTxAsBatch(ctx context.Context, storage beadslib.Sto
 	if len(recorder.items) == 0 {
 		return nil
 	}
+	// Whether this Tx was promised atomic is decided now, before any refusal
+	// can latch: a caller that read AtomicTx() == true before calling Tx must
+	// never have its writes replayed one at a time.
+	promisedAtomic := s.AtomicTx()
 	if s.capabilityDegraded(nativeCapBatchApply) {
 		return s.applyTxItemsOneAtATime(ctx, storage, commitMsg, recorder.items)
 	}
@@ -111,13 +115,34 @@ func (s *NativeDoltStore) runTxAsBatch(ctx context.Context, storage beadslib.Sto
 		// commit message, so this is where a gc-authored label survives.
 		Provenance: commitMsg,
 	}); err != nil {
-		if s.noteCapabilityAbsent(nativeCapBatchApply, "Store.Tx writes applied one at a time (not atomic)", err) {
+		latched := s.noteCapabilityAbsent(nativeCapBatchApply, "Store.Tx writes applied one at a time (not atomic)", err)
+		// A batch of more than the server's small-batch cap is refused naming
+		// issues.batchApplyLarge by a server that serves batch apply only up
+		// to that cap. That refusal is about this request's size, so it latches
+		// nothing; it is answered exactly like a batch-apply refusal.
+		large := nativeCapabilityAbsent(nativeCapBatchApplyLarge, err)
+		if latched || large {
+			// Every such refusal comes from the client before it dials, so
+			// nothing was written. A Tx promised atomic fails rather than
+			// being replayed; one that was not is replayed one write at a
+			// time, which is what its caller was told to expect.
+			if promisedAtomic {
+				return fmt.Errorf("beads tx %q: %w: %w", commitMsg, ErrTxNotAtomic, err)
+			}
 			return s.applyTxItemsOneAtATime(ctx, storage, commitMsg, recorder.items)
 		}
 		return fmt.Errorf("beads tx %q: %w", commitMsg, err)
 	}
+	s.noteBatchApplyServed()
 	return nil
 }
+
+// ErrTxNotAtomic reports a Store.Tx that was promised atomic (AtomicTx was
+// true when it was called) on a backend that turned out not to serve the
+// batch apply it needs. Nothing was written: the refusal comes from the client
+// before it dials. AtomicTx is false from then on, so the caller's retry takes
+// its non-atomic route.
+var ErrTxNotAtomic = errors.New("beads tx: the store cannot apply this transaction atomically")
 
 // applyTxItemsOneAtATime is the Store.Tx route for a served backend that has
 // neither a transaction nor the batch applier (issues.batchApply not

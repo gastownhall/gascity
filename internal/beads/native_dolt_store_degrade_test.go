@@ -42,6 +42,9 @@ type capabilityAbsentStorage struct {
 	// beforeFencedUpdate, when set, runs just before a revision-fenced update
 	// reaches the backing, to interleave a competing write.
 	beforeFencedUpdate func()
+	// failClose, when set, is refused by the lifecycle's close door, to fail a
+	// replayed write part way through a transaction.
+	failClose string
 }
 
 func newCapabilityAbsentStorage(tokens ...string) *capabilityAbsentStorage {
@@ -82,8 +85,18 @@ func (a capabilityAbsentApplier) ApplyBatch(ctx context.Context, req issueops.Ap
 	if a.storage.absent[nativeCapBatchApply] {
 		return issueops.ApplyBatchResult{}, a.storage.refuse("ApplyBatch", nativeCapBatchApply)
 	}
+	// Like the http client: a batch over the small-batch cap needs the
+	// issues.batchApplyLarge behavior token.
+	if len(req.Items) > capabilityAbsentSmallBatchCap && a.storage.absent[nativeCapBatchApplyLarge] {
+		return issueops.ApplyBatchResult{}, a.storage.refuse("ApplyBatch", nativeCapBatchApplyLarge)
+	}
 	return a.inner.ApplyBatch(ctx, req)
 }
+
+// capabilityAbsentSmallBatchCap is the double's small-batch cap: the http
+// client sends a larger batch only to a server advertising
+// issues.batchApplyLarge.
+const capabilityAbsentSmallBatchCap = 100
 
 func (s *capabilityAbsentStorage) MetadataCAS() (issueops.MetadataCAS, error) {
 	inner, err := s.nativeDoltMemStorage.MetadataCAS()
@@ -136,6 +149,13 @@ func (s *capabilityAbsentStorage) IssueLifecycle() (issueops.Lifecycle, error) {
 type fencedUpdateLifecycle struct {
 	issueops.Lifecycle
 	storage *capabilityAbsentStorage
+}
+
+func (l fencedUpdateLifecycle) Close(ctx context.Context, req issueops.CloseRequest) (issueops.CloseResult, error) {
+	if req.IssueID != "" && req.IssueID == l.storage.failClose {
+		return issueops.CloseResult{}, errors.New("injected close failure")
+	}
+	return l.Lifecycle.Close(ctx, req)
 }
 
 func (l fencedUpdateLifecycle) Update(ctx context.Context, req issueops.UpdateRequest) (issueops.UpdateResult, error) {
@@ -268,8 +288,26 @@ func TestNativeDegradeTxAppliesWritesOneAtATime(t *testing.T) {
 			return tx.Close(b.ID)
 		})
 	}
+	// This store promised an atomic Tx (a local store, AtomicTx true), so the
+	// Tx that discovers the backend cannot apply a batch fails, writing
+	// nothing, rather than being replayed one write at a time.
+	if !store.AtomicTx() {
+		t.Fatal("AtomicTx = false before anything was refused, want true")
+	}
+	if err := run(); !errors.Is(err, ErrTxNotAtomic) || !IsCapabilityRefusal(err, nativeCapBatchApply) {
+		t.Fatalf("first Tx = %v, want ErrTxNotAtomic wrapping the issues.batchApply refusal", err)
+	}
+	if gotA, _ := store.Get(a.ID); gotA.Assignee != "" || gotA.Metadata["k"] != "" {
+		t.Fatalf("a = assignee %q metadata %v, want nothing written by the refused Tx", gotA.Assignee, gotA.Metadata)
+	}
+	if store.AtomicTx() {
+		t.Error("AtomicTx = true after the backend refused batch apply, want false")
+	}
+
+	// The retry was told the Tx is not atomic, so it is replayed one write at
+	// a time, without building the refused batch again.
 	if err := run(); err != nil {
-		t.Fatalf("Tx over a batchless server: %v", err)
+		t.Fatalf("second Tx over a batchless server: %v", err)
 	}
 	gotA, _ := store.Get(a.ID)
 	if gotA.Assignee != assignee || gotA.Metadata["k"] != "v" {
@@ -278,19 +316,127 @@ func TestNativeDegradeTxAppliesWritesOneAtATime(t *testing.T) {
 	if gotB, _ := store.Get(b.ID); gotB.Status != "closed" {
 		t.Errorf("b status = %q, want closed", gotB.Status)
 	}
-	if store.AtomicTx() {
-		t.Error("AtomicTx = true after the one-at-a-time route was taken, want false")
-	}
-
-	// A second Tx goes straight to the sequential route.
-	if err := run(); err != nil {
-		t.Fatalf("second Tx: %v", err)
-	}
 	if n := storage.dials[nativeCapBatchApply]; n != 1 {
 		t.Errorf("batch requests dialed = %d, want 1", n)
 	}
 	if n := degradeWarnings(logs, nativeCapBatchApply); n != 1 {
 		t.Errorf("degradation warnings = %d, want 1", n)
+	}
+}
+
+// A one-at-a-time Tx is not atomic, and says how far it got: a write that
+// fails part way returns "applied i of n", and the writes before it stand.
+func TestNativeDegradeTxOneAtATimeReportsHowFarItGot(t *testing.T) {
+	storage := newCapabilityAbsentStorage(nativeCapBatchApply)
+	store, _ := newDegradeTestStore(t, storage)
+	store.markLibraryExtensionStore() // never promised atomic
+	a := mustCreateForDegrade(t, store, "a")
+	b := mustCreateForDegrade(t, store, "b")
+	storage.failClose = b.ID
+
+	err := store.Tx("gc: test tx", func(tx Tx) error {
+		if err := tx.Update(a.ID, UpdateOpts{Metadata: map[string]string{"k": "v"}}); err != nil {
+			return err
+		}
+		return tx.Close(b.ID)
+	})
+	if err == nil || !strings.Contains(err.Error(), "applied 1 of 2 writes one at a time") {
+		t.Fatalf("Tx = %v, want an error naming 1 of 2 writes applied", err)
+	}
+	if got, _ := store.Get(a.ID); got.Metadata["k"] != "v" {
+		t.Errorf("metadata k = %q, want the first write to stand", got.Metadata["k"])
+	}
+}
+
+// A batch over the small-batch cap, on a server that serves batch apply but
+// not issues.batchApplyLarge, is refused for its size. That latches nothing.
+// A Tx promised atomic then fails; one that was not is replayed.
+func TestNativeDegradeLargeTxReplaysOnlyWhenNotPromisedAtomic(t *testing.T) {
+	largeTx := func(store *NativeDoltStore, ids []string) error {
+		return store.Tx("gc: large tx", func(tx Tx) error {
+			for _, id := range ids {
+				if err := tx.Update(id, UpdateOpts{Metadata: map[string]string{"k": "v"}}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	seed := func(t *testing.T, store *NativeDoltStore) []string {
+		t.Helper()
+		var ids []string
+		for i := 0; i <= capabilityAbsentSmallBatchCap; i++ {
+			ids = append(ids, mustCreateForDegrade(t, store, "bead").ID)
+		}
+		return ids
+	}
+
+	t.Run("promised atomic", func(t *testing.T) {
+		storage := newCapabilityAbsentStorage(nativeCapBatchApplyLarge)
+		store, _ := newDegradeTestStore(t, storage)
+		ids := seed(t, store)
+		if err := largeTx(store, ids); !errors.Is(err, ErrTxNotAtomic) {
+			t.Fatalf("large Tx = %v, want ErrTxNotAtomic", err)
+		}
+		if got, _ := store.Get(ids[0]); got.Metadata["k"] != "" {
+			t.Errorf("metadata k = %q, want nothing written", got.Metadata["k"])
+		}
+		if store.capabilityDegraded(nativeCapBatchApply) {
+			t.Error("issues.batchApply latched off by a size refusal, want it still served")
+		}
+	})
+
+	t.Run("not promised atomic", func(t *testing.T) {
+		storage := newCapabilityAbsentStorage(nativeCapBatchApplyLarge)
+		store, _ := newDegradeTestStore(t, storage)
+		store.markLibraryExtensionStore()
+		ids := seed(t, store)
+		if err := largeTx(store, ids); err != nil {
+			t.Fatalf("large Tx on an unpromised store = %v, want it replayed", err)
+		}
+		if got, _ := store.Get(ids[len(ids)-1]); got.Metadata["k"] != "v" {
+			t.Errorf("metadata k = %q, want every write applied", got.Metadata["k"])
+		}
+		if store.capabilityDegraded(nativeCapBatchApply) {
+			t.Error("issues.batchApply latched off by a size refusal, want it still served")
+		}
+	})
+}
+
+// A reconnect installs a fresh client and handshake, so it forgets every
+// latch, every recorded refusal and any batch apply the old handle served.
+func TestNativeDegradeReconnectClearsTheLatches(t *testing.T) {
+	storage := newCapabilityAbsentStorage(nativeCapBatchApply, nativeCapDeleteIssues)
+	store, _ := newDegradeTestStore(t, storage)
+	store.markLibraryExtensionStore()
+	b := mustCreateForDegrade(t, store, "bead")
+	assignee := "worker-9"
+	if err := store.Update(b.ID, UpdateOpts{Assignee: &assignee}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	_ = store.Delete(b.ID)
+	if !store.capabilityDegraded(nativeCapBatchApply) || !store.capabilityDegraded(nativeCapDeleteIssues) {
+		t.Fatal("latches not set before the reconnect")
+	}
+
+	fresh := newNativeDoltMemStorage()
+	store.reopen = func(context.Context) (beadslib.Storage, error) { return fresh, nil }
+	store.mu.RLock()
+	gen := store.generation
+	store.mu.RUnlock()
+	if err := store.reconnect(context.Background(), gen); err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+	for _, token := range []string{nativeCapBatchApply, nativeCapDeleteIssues} {
+		if store.capabilityDegraded(token) {
+			t.Errorf("%s still latched after a reconnect", token)
+		}
+		if _, ok := store.degraded.refusals.Load(token); ok {
+			t.Errorf("%s refusal still recorded after a reconnect", token)
+		}
+	}
+	if store.AtomicTx() {
+		t.Error("AtomicTx = true right after a reconnect of a library-extension store, want false until a batch apply succeeds")
 	}
 }
 
@@ -401,10 +547,10 @@ func TestNativeDegradeConditionalAssigneeEditRefusesByName(t *testing.T) {
 }
 
 // CompareAndSetMetadataKey over a server without issues.casMetadata refuses by
-// name and writes nothing. It sends no revision-fenced emulation: the one
-// server lacking the role (a Beads Cloud cell) refuses fences too, and the
-// gateway turns that refusal into a 502 outcome_unknown, so a fenced write
-// would come back "maybe committed". Once latched it does not dial again.
+// name and writes nothing. It sends no revision-fenced emulation: a backend
+// without the role may not honor revision fences either, and a front end may
+// report the refusal of a fenced write as an unknown outcome. Once latched it
+// does not dial again.
 func TestNativeDegradeCompareAndSetRefusesByName(t *testing.T) {
 	storage := newCapabilityAbsentStorage(nativeCapCASMetadata)
 	var fencedUpdates int

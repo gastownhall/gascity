@@ -43,24 +43,29 @@ import (
 // sends no force waivers, BdStore.Tx applies its writes one at a time,
 // `bd create --graph` needs the same batch route, and `bd delete` reaches the
 // same refused route. Metadata compare-and-set is the one deliberate
-// difference: BdStore emulates it with a revision-fenced update, but the one
-// server without the role (a Beads Cloud cell) refuses revision fences too,
-// and the Beads Cloud gateway turns that refusal into a 502 outcome_unknown,
-// so this store refuses it by name and sends nothing.
+// difference: BdStore emulates it with a revision-fenced update, but a backend
+// without the role may not honor revision fences either, and a front end may
+// report its refusal of a fenced write as an unknown outcome, so this store
+// refuses it by name and sends nothing.
 //
 // Only a refusal naming the operation's own capability token counts. A
 // refusal of one request FIELD (an encoder's inexpressible member, a behavior
 // token such as issues.batchApplyLarge) is a fact about that request, not
 // about the operation, and keeps its existing handling.
 //
-// The first such refusal of each capability latches it for the store's
-// lifetime and logs one warning; later calls go straight to the fallback
-// without building the refused request.
+// The first such refusal of each capability latches it, and logs one warning;
+// later calls go straight to the fallback without building the refused
+// request. A reconnect, which installs a fresh client and handshake, clears
+// every latch (resetCapabilityLatches).
 
 const (
 	nativeCapBatchApply   = "issues.batchApply"
 	nativeCapCASMetadata  = "issues.casMetadata"
 	nativeCapDeleteIssues = "issues.delete"
+	// nativeCapBatchApplyLarge is the behavior token for a batch over the
+	// server's small-batch cap. Its refusal is about one request's size and
+	// never latches anything (runTxAsBatch).
+	nativeCapBatchApplyLarge = "issues.batchApplyLarge"
 )
 
 // ErrDeleteUnsupported reports a store whose backend does not serve deletes
@@ -78,6 +83,32 @@ type nativeDegradations struct {
 	// it, so an error built for a later call of the latched operation still
 	// classifies as that capability's refusal (latchedRefusal).
 	refusals sync.Map // capability token -> *beadslib.ErrUnsupported
+	// batchApplyServed records that a batch apply has succeeded on the
+	// current storage handle. A store whose backend may not serve batch apply
+	// (a library-extension store) reports AtomicTx false until it has: see
+	// NativeDoltStore.AtomicTx.
+	batchApplyServed atomic.Bool
+}
+
+// noteBatchApplyServed records a batch apply the backend accepted, which is
+// what lets a library-extension store promise atomic transactions.
+func (s *NativeDoltStore) noteBatchApplyServed() {
+	s.degraded.batchApplyServed.Store(true)
+}
+
+// resetCapabilityLatches forgets every latch and recorded refusal, and that a
+// batch apply was served. A reconnect installs a fresh storage handle, and
+// with it a fresh client and handshake whose advertised operations may differ
+// from the old one's, so what the old handle refused says nothing about it.
+func (s *NativeDoltStore) resetCapabilityLatches() {
+	s.degraded.batchApply.Store(false)
+	s.degraded.casMetadata.Store(false)
+	s.degraded.deleteOp.Store(false)
+	s.degraded.batchApplyServed.Store(false)
+	s.degraded.refusals.Range(func(key, _ any) bool {
+		s.degraded.refusals.Delete(key)
+		return true
+	})
 }
 
 // nativeCapabilityRefusal reports err as any typed *beadslib.ErrUnsupported

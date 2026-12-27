@@ -25,7 +25,9 @@ var (
 // than at the first write. Any other failure to reach the storage is left to
 // the call to report.
 func (s *NativeDoltStore) GuardedBatcherHandle() (GuardedBatcher, bool) {
-	if s.readOnlyGuard() != nil || s.capabilityDegraded(nativeCapBatchApply) {
+	// A guarded batch fences every item on its revision, so a store whose
+	// revision fences are withheld (markLibraryExtensionStore) offers none.
+	if s.readOnlyGuard() != nil || s.capabilityDegraded(nativeCapBatchApply) || s.revisionFencesWithheld != "" {
 		return nil, false
 	}
 	storage, release, err := s.acquireStorage()
@@ -69,6 +71,9 @@ const nativeGuardedBatchProvenance = "gc: guarded batch"
 func (s *NativeDoltStore) ApplyGuarded(ctx context.Context, b GuardedBatch) (GuardedResult, error) {
 	if err := s.readOnlyGuard(); err != nil {
 		return GuardedResult{}, err
+	}
+	if reason := s.revisionFencesWithheld; reason != "" {
+		return GuardedResult{}, fmt.Errorf("native Dolt store: %w: %s", ErrGuardedBatchUnsupported, reason)
 	}
 	if err := validateGuardedBatch(b); err != nil {
 		return GuardedResult{}, err
