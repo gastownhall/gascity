@@ -1680,9 +1680,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its run starts. An order run already in flight when a rig or city is
   suspended can still visit it until the run ends (see Known Issues), so
   suspension is not a maintenance fence: run `gc stop` before a backup,
-  restore or migration. Once a suspended scope's sessions have drained, gc stops its bd proxy and
-  Dolt child with `bd dolt stop`, the same step `gc stop` runs last, so a
-  suspended scope holds no memory. A suspended city with no running session
+  restore or migration. Once a suspended scope's sessions have drained, gc
+  stops its bd proxy and Dolt child with `bd dolt stop`, the same step
+  `gc stop` runs last, so a suspended scope holds no memory. A suspended city with no running session
   runs no controller tick and no order pass at all. `gc resume` / `gc rig
   resume` let the next command restart the pair; if something restarts a
   suspended scope's pair in the meantime, gc stops it again on its next tick.
