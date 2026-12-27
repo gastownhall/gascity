@@ -537,6 +537,15 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc bd: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	// A qualified //NAME/ID operand names a bead in another bd service, and
+	// gc bd acts on this city's store only: refuse it on every city before
+	// any guard below reads an id or runs bd (bd_qualified_operand.go).
+	if msg, refused := bdQualifiedOperandRefusal(bdArgs, workStoreClassHolds(cfg) != nil, func() (*bdflags.Inventory, error) {
+		return bdSplitInventoryResolver(cityPath, cfg, target)
+	}); refused {
+		fmt.Fprintln(stderr, msg) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	// A `--metadata @file` is read once, here, and every check below and bd
 	// read that private copy (bd_metadata_file_pin.go).
 	bdArgs, unpinMetadata, err := bdPinMetadataFiles(target.ScopeRoot, bdArgs)

@@ -526,8 +526,8 @@ func TestGcBdSplitRefusesTheBd150Verbs(t *testing.T) {
 			t.Errorf("gc bd %s was forwarded on a split city (path %q); want a refusal", strings.Join(argv, " "), res.path)
 		}
 		qualified := slices.ContainsFunc(argv, func(arg string) bool { return strings.HasPrefix(arg, "//") })
-		if qualified && !strings.Contains(res.refusal, bdSplitQualifiedOperandWhy) {
-			t.Errorf("gc bd %s refusal = %q, want the qualified-operand reason %q", strings.Join(argv, " "), res.refusal, bdSplitQualifiedOperandWhy)
+		if qualified && res.refusal != bdQualifiedOperandRefusalMsg {
+			t.Errorf("gc bd %s refusal = %q, want the qualified-operand refusal %q", strings.Join(argv, " "), res.refusal, bdQualifiedOperandRefusalMsg)
 		}
 	}
 	// Only a leading // makes an operand qualified, and only those four verbs

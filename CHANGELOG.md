@@ -1552,6 +1552,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- gc bd refuses a qualified //NAME/ID operand on every city; it acts on the
+  city's own store only. On a split city it also refuses an operand that
+  starts with // wherever an allowlisted command reads a bead id.
 - **API: list responses read each work store once for active beads, and
   back off a store whose read fails.** `GET /sessions`, `GET /v0/sessions`
   and `GET /agents` read each work store's in_progress work once per
