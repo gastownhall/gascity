@@ -2556,6 +2556,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   build. A proxied-server rig now resolves the pin, as the city does
   (#9262).
 
+- **An in-process store degrades one missing server operation, not the whole
+  store.** A Beads Cloud cell does not serve batch apply, metadata
+  compare-and-set or delete. gc's in-process store sent every assignee or
+  status edit as a one-item batch apply, so on a cell `gc sling` and every
+  status change failed, and the only way out was `native_transport = "off"`,
+  which runs a bd process for every controller read. Now, when the server
+  refuses one of those operations as not offered, gc warns once and degrades
+  that operation alone for the store's lifetime: an assignee or status edit
+  takes the plain update (the one `bd update` sends, so the server's own
+  assignee and close guards apply), a `Store.Tx` applies its writes one at a
+  time and reports itself non-atomic, `CloseAll` closes bead by bead, and a
+  metadata compare-and-set, a delete or a guarded batch is refused by name
+  (nothing is written, and no revision-fenced write is sent in its place,
+  since a cell refuses those too). Every other
+  operation stays in process. A server that starts offering an operation
+  serves it after the city's next restart, as the client's own capability
+  cache does.
+
+- **gc sends no revision-fenced write to a `bd connect`ed store it opens in
+  process.** A Beads Cloud cell keeps no row revisions it can fence on, and
+  the Beads Cloud gateway reports the cell's refusal of a fenced write as
+  `502 outcome_unknown`, so every conditional write gc sent there (the
+  default `conditional_writes = "auto"`) came back "maybe committed". An http
+  scope's in-process store now offers no conditional writes: under `auto`
+  gc takes its unfenced write path and logs the degrade once per store, and
+  under `require` the write is refused rather than sent unfenced. A caller
+  that calls a fenced write directly (an update, close or delete fenced on a
+  revision, a metadata compare-and-set, a guarded batch) is refused the same
+  way, before anything is sent. Such a store also reports its transactions
+  as non-atomic until a batch apply has succeeded on it, so a caller that
+  checks first is never promised an atomic transaction the store then
+  applies one write at a time.
+
 ## [1.5.3] - 2026-12-16
 
 Gas City 1.5.3 is a hotfix release on the 1.5.2 line. It fixes the five
