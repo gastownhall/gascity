@@ -50,3 +50,30 @@ func TestProviderProcessPassthroughEnvPinsBeadsRemoteSelectorsEmpty(t *testing.T
 		}
 	}
 }
+
+// Every session starts with bd's personal-remote opt-out on, whatever the
+// controller inherited.
+func TestProviderProcessPassthroughEnvPinsBeadsPersonalRemotesOff(t *testing.T) {
+	t.Setenv("BD_NO_PERSONAL_REMOTES", "0")
+	if got := ProviderProcessPassthroughEnv()[BeadsPersonalRemotesOptOutEnv]; got != "1" {
+		t.Fatalf("ProviderProcessPassthroughEnv()[%s] = %q, want it pinned to 1", BeadsPersonalRemotesOptOutEnv, got)
+	}
+}
+
+// The opt-out's name matches exactly off Windows and ignoring case on Windows.
+func TestIsBeadsPersonalRemotesOptOutEnvOnFollowsEachOSNameRule(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin", "windows"} {
+		windows := goos == "windows"
+		for key, want := range map[string]bool{
+			"BD_NO_PERSONAL_REMOTES":   true,
+			"bd_no_personal_remotes":   windows,
+			"BD_NO_PERSONAL_REMOTES_X": false,
+			"BD_REMOTE":                false,
+			"":                         false,
+		} {
+			if got := isBeadsPersonalRemotesOptOutEnvOn(goos, key); got != want {
+				t.Errorf("isBeadsPersonalRemotesOptOutEnvOn(%q, %q) = %v, want %v", goos, key, got, want)
+			}
+		}
+	}
+}

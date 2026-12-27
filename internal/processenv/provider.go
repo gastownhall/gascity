@@ -267,6 +267,7 @@ func ProviderProcessPassthroughEnv() map[string]string {
 	for _, key := range BeadsRemoteSelectorEnvKeys {
 		m[key] = ""
 	}
+	m[BeadsPersonalRemotesOptOutEnv] = "1"
 	return m
 }
 
@@ -281,6 +282,34 @@ func ProviderProcessPassthroughEnv() map[string]string {
 // internal/beads.BDRemoteSelectorEnvKeys is this list, for gc's own bd
 // children.
 var BeadsRemoteSelectorEnvKeys = []string{"BD_REMOTE"}
+
+// BeadsPersonalRemotesOptOutEnv is bd's orchestrator opt-out from personal
+// remotes (beads 1.5, gastownhall/beads#8971). Set truthy, bd neither selects a
+// remote ambiently (BD_REMOTE, a `bd connect NAME` directory binding, the
+// user's default remote) nor reads the user's saved logins. Without it, bd
+// sends the user's saved login for a URL-connected workspace (`bd remote login
+// <url>`) INSTEAD of the credential ladder gc projects (BEADS_HTTP_TOKEN, the
+// token command, the credentials file), so an agent's bd could authenticate as
+// a different identity than gc's in-process store, which never reads saved
+// logins. It is pinned to "1" for every session, as BeadsRemoteSelectorEnvKeys
+// are pinned empty; a config-authored layer merged later can still set it
+// deliberately, and so can naming it in GC_SUPERVISOR_ENV, which sweeps the
+// controller's own value over the pin. bd treats only 1, true and yes as on, so the pin overrides an
+// inherited "0". internal/beads pins it for gc's own bd children.
+const BeadsPersonalRemotesOptOutEnv = "BD_NO_PERSONAL_REMOTES"
+
+// IsBeadsPersonalRemotesOptOutEnv reports whether key names
+// BeadsPersonalRemotesOptOutEnv, ignoring case on Windows as
+// IsBeadsRemoteSelectorEnv does.
+func IsBeadsPersonalRemotesOptOutEnv(key string) bool {
+	return isBeadsPersonalRemotesOptOutEnvOn(goruntime.GOOS, key)
+}
+
+// isBeadsPersonalRemotesOptOutEnvOn is IsBeadsPersonalRemotesOptOutEnv under
+// goos's rule for environment names.
+func isBeadsPersonalRemotesOptOutEnvOn(goos, key string) bool {
+	return key == BeadsPersonalRemotesOptOutEnv || (goos == "windows" && strings.EqualFold(key, BeadsPersonalRemotesOptOutEnv))
+}
 
 // IsBeadsRemoteSelectorEnv reports whether key is one of
 // BeadsRemoteSelectorEnvKeys. Windows environment names are case-insensitive,

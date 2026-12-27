@@ -5073,8 +5073,10 @@ func TestProjectedKeysCoverage(t *testing.T) {
 		parentKeys = append(parentKeys, key+"=PARENT")
 	}
 	stripped := mergeRuntimeEnv(parentKeys, nil)
-	if len(stripped) != 0 {
-		t.Errorf("mergeRuntimeEnv stripped projected keys = %d entries left, want 0; entries=%v", len(stripped), stripped)
+	// mergeRuntimeEnv always ends with bd's personal-remote opt-out
+	// (beads.WithoutBDAmbientRemotes); every projected key is stripped.
+	if len(stripped) != 1 || stripped[0] != beads.BDPersonalRemotesOptOutEnv+"=1" {
+		t.Errorf("mergeRuntimeEnv stripped projected keys = %d entries left, want only the bd personal-remote opt-out; entries=%v", len(stripped), stripped)
 	}
 
 	for _, key := range projectedBeadsBackendEnvKeys {

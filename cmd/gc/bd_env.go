@@ -2742,8 +2742,10 @@ func mergeRuntimeEnv(environ []string, overrides map[string]string) []string {
 	// lifecycle or probe work, so it never carries bd's migrate consent
 	// (PHASE3 P3-03b): an operator's exported BD_ALLOW_MIGRATE must not let
 	// gc's first bd read migrate every store. Nor a bd remote selector: gc
-	// resolves the scope's store itself (beads.BDRemoteSelectorEnvKeys).
-	return beads.WithoutBDRemoteSelectorEnv(beads.WithoutBDMigrateConsentEnv(out))
+	// resolves the scope's store itself (beads.BDRemoteSelectorEnvKeys). And
+	// bd's personal-remote opt-out is pinned on, so the child authenticates
+	// through the credential ladder gc projects, never a saved login.
+	return beads.WithoutBDAmbientRemotes(beads.WithoutBDMigrateConsentEnv(out))
 }
 
 // hostedBeadsCredentialPassthroughKeys are env vars the bd provider needs to

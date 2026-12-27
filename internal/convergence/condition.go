@@ -22,6 +22,7 @@ import (
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/gchome"
 	"github.com/gastownhall/gascity/internal/pathutil"
+	"github.com/gastownhall/gascity/internal/processenv"
 )
 
 // SafePATH is the fallback PATH for gate script execution.
@@ -312,6 +313,9 @@ func (ce ConditionEnv) Environ() ([]string, error) {
 		"GC_ITERATION_DURATION_MS=" + strconv.FormatInt(ce.IterationDurationMs, 10),
 		"GC_CUMULATIVE_DURATION_MS=" + strconv.FormatInt(ce.CumulativeDurationMs, 10),
 		"GC_MAX_ITERATIONS=" + strconv.Itoa(ce.MaxIterations),
+		// bd's personal-remote opt-out: a gate's bd never selects a personal
+		// remote or sends a saved login (processenv.BeadsPersonalRemotesOptOutEnv).
+		processenv.BeadsPersonalRemotesOptOutEnv + "=1",
 	}
 	env = append(env, citylayout.CityRuntimeEnvForRuntimeDir(ce.CityPath, citylayout.TrustedAmbientCityRuntimeDir(ce.CityPath))...)
 

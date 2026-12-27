@@ -928,10 +928,10 @@ const (
 // (WithoutBDMigrateConsentEnv): a script this runner starts runs bd too.
 func execEnvFor(name string, baseEnv []string, overrides map[string]string, readsStandardOTEL func() bool) []string {
 	if name != "bd" {
-		return WithoutBDRemoteSelectorEnv(WithoutBDMigrateConsentEnv(mergeEnv(baseEnv, overrides)))
+		return WithoutBDAmbientRemotes(WithoutBDMigrateConsentEnv(mergeEnv(baseEnv, overrides)))
 	}
 	baseEnv = append(envWithout(baseEnv, bdAutoBackupOptOutEnvKey), bdAutoBackupOptOutEnvKey+"=false")
-	return WithoutBDRemoteSelectorEnv(WithoutBDMigrateConsentEnv(translateBdLegacyOTELEnv(mergeEnv(baseEnv, overrides), readsStandardOTEL)))
+	return WithoutBDAmbientRemotes(WithoutBDMigrateConsentEnv(translateBdLegacyOTELEnv(mergeEnv(baseEnv, overrides), readsStandardOTEL)))
 }
 
 // translateBdLegacyOTELEnv rewrites the legacy BD_OTEL_METRICS_URL /
