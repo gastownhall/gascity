@@ -158,6 +158,9 @@ func TestExecutePreparedStartWave_ResumeSessionKeyStaleCheckAfterInTimeStartStay
 	if elapsed <= startupTimeout {
 		t.Fatalf("wave returned in %v, which is <= startupTimeout %v; stale-key detection did not cross the deadline", elapsed, startupTimeout)
 	}
+	if elapsed < staleKeyDetectDelay {
+		t.Fatalf("wave returned in %v before stale-key detection could finish its %v wait", elapsed, staleKeyDetectDelay)
+	}
 	if r.outcome != "success" {
 		t.Fatalf("outcome = %q, err = %v; want success because Start returned before the deadline and the session stayed alive", r.outcome, r.err)
 	}
