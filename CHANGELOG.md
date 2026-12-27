@@ -2466,11 +2466,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needs the server's `issues.batchApply` capability. A Beads Cloud project does
   not advertise it, so the write was refused, and `mol-do-work` (the default
   sling formula) and every other formula failed there; `--no-formula` was the
-  only way to sling. When the graph is refused for that reason (bd's refusal,
-  or the beads library's typed one when gc opens the store in process), gc now
-  creates the same beads one at a time and wires the edges the graph apply
-  would have written. It still tries the batch apply first, so a store that
-  offers it keeps the atomic write.
+  only way to sling. When the graph is refused for that reason, gc now creates
+  the same beads one at a time and wires the edges the graph apply would have
+  written. It still tries the batch apply first, so a store that offers it
+  keeps the atomic write. A server that offers `issues.batchApply` but caps a
+  batch at 100 items (no `issues.batchApplyLarge`) refused a larger plan
+  outright before; such a plan is now also created one bead at a time.
   - If creating the beads one at a time fails part way, gc removes what it
     created: it deletes the beads where the server serves deletes, and
     otherwise closes them as a failed workflow (`molecule_failed`,

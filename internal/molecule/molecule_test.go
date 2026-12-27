@@ -4630,6 +4630,7 @@ type cellStore struct {
 	deleteErr    error // the error a failing Delete returns
 	keepOnDelete bool  // a Delete reports ErrNotFound but leaves the bead
 	failClose    bool  // every CloseAll fails before closing anything
+	strictDeps   bool  // DepAdd refuses an edge the store already holds, as a strict backend does
 	// claimBeforeCreate claims (in_progress, assignee "rig/worker") the bead of
 	// the given 1-based Create call just before the next Create, as a worker
 	// that picked it up mid-instantiation would.
@@ -4665,6 +4666,17 @@ func (s *cellStore) Create(b beads.Bead) (beads.Bead, error) {
 func (s *cellStore) DepAdd(issueID, dependsOnID, depType string) error {
 	if s.failDepAdd {
 		return errors.New("injected dep failure")
+	}
+	if s.strictDeps {
+		deps, err := s.DepList(issueID, "down")
+		if err != nil {
+			return err
+		}
+		for _, dep := range deps {
+			if dep.DependsOnID == dependsOnID && dep.Type == depType {
+				return fmt.Errorf("dependency %s -> %s (%s) already exists", issueID, dependsOnID, depType)
+			}
+		}
 	}
 	return s.MemStore.DepAdd(issueID, dependsOnID, depType)
 }
@@ -5414,5 +5426,45 @@ func TestInstantiateFragmentUnsupportedGraphApplyFallbackHonorsExternalRootDeps(
 	}
 	if !got[result.IDMapping["frag.scope.child"]+" tracks "+root.ID] {
 		t.Fatalf("edges = %v, want an ownership edge from the step whose external parent-child dep its recipe parent overrides", got)
+	}
+}
+
+// TestInstantiateUnsupportedGraphApplyFallbackAddsNoOwnershipEdgeTwice pins the
+// dedupe in the ownership wiring: a recipe that names its own step→root
+// tracks dep has that edge wired once, by the recipe's deps, and the plan's
+// copy of it is not added again. A strict store refuses a duplicate edge,
+// which would roll back the whole molecule.
+func TestInstantiateUnsupportedGraphApplyFallbackAddsNoOwnershipEdgeTwice(t *testing.T) {
+	enableGraphApplyForTest(t)
+	recipe := molDoWorkShapedRecipe(false)
+	recipe.Deps = append(recipe.Deps, formula.RecipeDep{StepID: "wf.do-work", DependsOnID: "wf", Type: "tracks"})
+	store := &cellStore{MemStore: beads.NewMemStore(), strictDeps: true}
+
+	result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), recipe, Options{})
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	if !storeEdgeSet(t, store, result.IDMapping)[result.IDMapping["wf.do-work"]+" tracks "+result.IDMapping["wf"]] {
+		t.Fatal("the recipe's own step->root tracks edge is missing")
+	}
+}
+
+// TestInstantiateFragmentUnsupportedGraphApplyFallbackAddsNoOwnershipEdgeTwice
+// is the fragment twin: a caller's external tracks dep on the workflow root is
+// wired once, at creation, and the plan's copy of it is not added again.
+func TestInstantiateFragmentUnsupportedGraphApplyFallbackAddsNoOwnershipEdgeTwice(t *testing.T) {
+	store := &cellStore{MemStore: beads.NewMemStore(), strictDeps: true}
+	root := cellFragmentRoot(t, store)
+	enableGraphApplyForTest(t)
+
+	result, err := InstantiateFragment(context.Background(), beadstest.GraphMolecule(store), cellFragmentRecipe(), FragmentOptions{
+		RootID:       root.ID,
+		ExternalDeps: []ExternalDep{{StepID: "frag.scope", DependsOnID: root.ID, Type: "tracks"}},
+	})
+	if err != nil {
+		t.Fatalf("InstantiateFragment: %v", err)
+	}
+	if !storeEdgeSet(t, store, result.IDMapping)[result.IDMapping["frag.scope"]+" tracks "+root.ID] {
+		t.Fatal("the caller's external tracks edge to the root is missing")
 	}
 }

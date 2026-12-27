@@ -13,6 +13,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/formula"
 )
 
@@ -117,7 +118,10 @@ func failSequentialInstantiation(store beads.MoleculeTarget, created []createdBe
 //
 // A bead whose status has changed since it was created (a worker claimed it,
 // or someone closed it) is left where it is: it is no longer this call's to
-// remove. Every other bead is deleted where the store serves deletes, newest
+// remove. The guard is best effort: it compares status only, a claim can land
+// between its read and the delete or close, and a cached read may not have
+// seen another process's claim yet. A claimed fragment bead it leaves open is
+// discarded by fan-out's next resume, as before. Every other bead is deleted where the store serves deletes, newest
 // first, in one batch when the store batches them (beads.BatchDeleter: a bd
 // CLI store runs one `bd delete <ids> --force`), and otherwise bead by bead. A
 // per-bead delete that reports the bead missing counts only once a read
@@ -170,6 +174,12 @@ func deleteCreated(store beads.MoleculeTarget, beadsToDelete []beads.Bead) []bea
 	oneByOne := true
 	if deleter, ok := beads.As[beads.BatchDeleter](store); ok {
 		err := deleter.DeleteBatch(ids)
+		var partial *beads.BatchDeleteError
+		if errors.As(err, &partial) {
+			for _, id := range partial.Committed {
+				deleted[id] = true
+			}
+		}
 		switch {
 		case err == nil:
 			for _, id := range ids {
@@ -178,13 +188,6 @@ func deleteCreated(store beads.MoleculeTarget, beadsToDelete []beads.Bead) []bea
 			oneByOne = false
 		case isDeleteUnsupported(err):
 			oneByOne = false
-		default:
-			var partial *beads.BatchDeleteError
-			if errors.As(err, &partial) {
-				for _, id := range partial.Committed {
-					deleted[id] = true
-				}
-			}
 		}
 		if err != nil {
 			graphApplyTracef("graph-apply fallback rollback batch-delete-error ids=%d err=%v", len(ids), err)
@@ -245,7 +248,15 @@ func closeAsFailed(store beads.MoleculeTarget, open []beads.Bead, closeMetadata 
 	maps.Copy(metadata, closeMetadata)
 	_, err := CloseMembersWithMetadataExcept(store, open, metadata, nil)
 	if err == nil {
-		return nil
+		// The close skips controller-owned rows (coordclass.ControllerOwned),
+		// so those stay open for the caller to mark.
+		var skipped []beads.Bead
+		for _, bead := range open {
+			if coordclass.ControllerOwned(bead) {
+				skipped = append(skipped, bead)
+			}
+		}
+		return skipped
 	}
 	graphApplyTracef("graph-apply fallback rollback close-error ids=%d err=%v", len(open), err)
 	var stillOpen []beads.Bead
