@@ -1874,15 +1874,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes take the same unfenced path as a store without conditional writes, and
   under `"require"` they are refused with that reason.
 
-- **gc's bd calls and agent sessions ignore an exported `BD_REMOTE`.** From
-  Beads 1.5, `BD_REMOTE` selects a saved remote ahead of a workspace's own
-  store. gc resolves each scope's store itself, so a `BD_REMOTE` exported in
-  the shell that ran `gc start` would have sent the city's reads and writes,
-  and its agents' `bd`, to another service. gc's store, lifecycle, probe,
-  order and order-condition `bd` calls, the API's sling queries and the bd
-  provider script now run without it; agent sessions start with it unset and
-  keep it unset across a warm relaunch; and an order's `[order.env]` may not
-  set it. An explicit `bd -R <remote>` is unchanged. A `[workspace.env]`,
+- **Agent sessions and gc's bd calls ignore an exported `BD_REMOTE`.** From
+  Beads 1.5, `BD_REMOTE` selects a saved remote for a `bd` call that does not
+  name its workspace in the environment (`BEADS_DIR`, `BEADS_DB` or `BD_DB`).
+  A city-scoped agent's session starts with `BEADS_DIR` unset, so its `bd`
+  finds the workspace from its directory, and a `BD_REMOTE` exported in the
+  shell that ran `gc start` would have sent that agent's reads and writes to
+  another service. Agent sessions now start with it unset and keep it unset
+  across a warm relaunch. Rig agents and gc's own `bd` calls name their store
+  in `BEADS_DIR`, which bd puts ahead of `BD_REMOTE`; they run without it too:
+  gc's store, lifecycle, probe, order and order-condition `bd` calls, the
+  API's sling queries and the bd provider script. An order's `[order.env]` may
+  not set it. An explicit `bd -R <remote>` is unchanged. A `[workspace.env]`,
   provider or agent `BD_REMOTE` still reaches that city's sessions, but gc's
   own `bd` ignores it. On Windows, this scrub and the existing migrate-consent
   scrub now match variable names regardless of case.
