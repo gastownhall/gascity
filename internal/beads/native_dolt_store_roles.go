@@ -466,6 +466,9 @@ func (s *NativeDoltStore) deleteIDs(ids []string) error {
 	defer release()
 	ctx, cancel := nativeDoltOperationContext(context.TODO())
 	defer cancel()
+	if s.capabilityDegraded(nativeCapDeleteIssues) {
+		return fmt.Errorf("%w: %w", ErrDeleteUnsupported, s.latchedRefusal(nativeCapDeleteIssues))
+	}
 	deleter, err := storage.Deleter()
 	if err != nil {
 		return err
@@ -475,6 +478,12 @@ func (s *NativeDoltStore) deleteIDs(ids []string) error {
 		IDs:   ids,
 		Force: true,
 	})
+	// No fallback exists: no composition of other operations removes a row,
+	// and `bd delete` reaches the same refused route. Refuse by name, once
+	// warned, without dialing again.
+	if s.noteCapabilityAbsent(nativeCapDeleteIssues, "deletes refused (ErrDeleteUnsupported)", err) {
+		return fmt.Errorf("%w: %w", ErrDeleteUnsupported, err)
+	}
 	return err
 }
 

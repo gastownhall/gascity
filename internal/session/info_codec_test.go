@@ -160,6 +160,7 @@ func infoFromPersistedBeadFrozen(b beads.Bead) Info {
 		RestartRequested:                b.Metadata["restart_requested"],
 		SessionIDFlag:                   b.Metadata["session_id_flag"],
 		TemplateOverrides:               b.Metadata["template_overrides"],
+		WorkPermissions:                 b.Metadata["work_permissions"],
 		WakeAttemptsMetadata:            b.Metadata["wake_attempts"],
 		WakeRefusedEventAt:              b.Metadata["wake_refused_event_at"],
 		ProviderKind:                    b.Metadata["provider_kind"],

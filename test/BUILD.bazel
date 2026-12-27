@@ -37,6 +37,7 @@ test_suite(
         "//internal/beads:beads_test",
         "//internal/credentialprovider:credentialprovider_test",
         "//internal/doctor:doctor_test",
+        "//internal/importsvc:importsvc_test",
         "//internal/orders:orders_test",
         "//internal/processgroup:processgroup_test",
         "//internal/runtime/acp:acp_test",

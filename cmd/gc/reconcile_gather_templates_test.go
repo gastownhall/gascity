@@ -173,7 +173,7 @@ func TestTemplateResolverNamedMatchesLegacyWithoutRebind(t *testing.T) {
 					return newTemplateResolver(c.params()).Resolve(info), info, c
 				}
 				tp, _, err := resolvePreservedConfiguredNamedSessionTemplate(c.cityPath, "test-city", c.cfg, runtime.NewFake(), c.store,
-					[]session.Info{info}, info, &clock.Fake{Time: templatesNow}, io.Discard)
+					nil, []session.Info{info}, info, &clock.Fake{Time: templatesNow}, io.Discard)
 				return templateResolution{TP: tp, Err: err}, info, c
 			}
 			want, _, lc := resolve(true)
@@ -210,7 +210,7 @@ func TestTemplateResolutionExtractionLeavesLegacyUnchanged(t *testing.T) {
 	shared := t.TempDir()
 	for _, parked := range []bool{false, true} {
 		var outs [2]any
-		for i, fn := range []func(string, string, *config.City, runtime.Provider, beads.Store, []session.Info, session.Info, clock.Clock, io.Writer) (TemplateParams, session.Info, error){
+		for i, fn := range []func(string, string, *config.City, runtime.Provider, beads.Store, warmClaimTriggerResolver, []session.Info, session.Info, clock.Clock, io.Writer) (TemplateParams, session.Info, error){
 			resolvePreservedConfiguredNamedSessionTemplate, resolvePreservedNamedPreExtraction,
 		} {
 			c := newTemplateCity(t)
@@ -222,7 +222,7 @@ func TestTemplateResolutionExtractionLeavesLegacyUnchanged(t *testing.T) {
 			}
 			info := c.named(t, map[string]string{beadmeta.TriggerBeadIDMetadataKey: work.ID})
 			var stderr strings.Builder
-			tp, bound, err := fn(c.cityPath, "test-city", c.cfg, runtime.NewFake(), c.store, []session.Info{info}, info, &clock.Fake{Time: templatesNow}, &stderr)
+			tp, bound, err := fn(c.cityPath, "test-city", c.cfg, runtime.NewFake(), c.store, nil, []session.Info{info}, info, &clock.Fake{Time: templatesNow}, &stderr)
 			outs[i] = []any{tp, bound.TriggerBeadID, c.info(t, info.ID).TriggerBeadID, err, stderr.String()}
 		}
 		if !reflect.DeepEqual(outs[0], outs[1]) {
@@ -353,7 +353,7 @@ func TestGatherBuildsTemplateResolverOncePerGeneration(t *testing.T) {
 
 // resolvePreservedNamedPreExtraction is resolvePreservedConfiguredNamedSessionTemplate
 // as it was before C5a1-wire, verbatim.
-func resolvePreservedNamedPreExtraction(cityPath, cityName string, cfg *config.City, sp runtime.Provider, store beads.Store, openInfos []session.Info, info session.Info, clk clock.Clock, stderr io.Writer) (TemplateParams, session.Info, error) {
+func resolvePreservedNamedPreExtraction(cityPath, cityName string, cfg *config.City, sp runtime.Provider, store beads.Store, trigger warmClaimTriggerResolver, openInfos []session.Info, info session.Info, clk clock.Clock, stderr io.Writer) (TemplateParams, session.Info, error) {
 	if cityPath == "" {
 		cityPath = "."
 	}
@@ -367,7 +367,7 @@ func resolvePreservedNamedPreExtraction(cityPath, cityName string, cfg *config.C
 	}
 	bp := newAgentBuildParams(cityName, cityPath, cfg, sp, clk.Now().UTC(), store, stderr)
 	bp.sessionBeads = newSessionBeadSnapshotFromInfos(openInfos)
-	if bound, bindErr := bindNamedSessionTriggerBead(store, info, cityName); bindErr != nil {
+	if bound, bindErr := bindNamedSessionTriggerBead(store, trigger, info, cityName); bindErr != nil {
 		if stderr != nil {
 			fmt.Fprintf(stderr, "session reconciler: named session %s trigger bead %s: %v (continuing with existing stamp)\n", identity, info.TriggerBeadID, bindErr) //nolint:errcheck
 		}

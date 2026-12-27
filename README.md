@@ -220,7 +220,7 @@ compromised eMudhra CA intermediates.
 
 ### Build from source
 
-Building requires `make`, Go 1.27.4+, and ICU for a transitive Dolt CGO
+Building requires `make`, Go 1.27.5+, and ICU for a transitive Dolt CGO
 dependency (`brew install icu4c` on macOS, `apt install libicu-dev` on Linux;
 on macOS the Makefile auto-detects the keg-only `icu4c` paths):
 
@@ -251,7 +251,7 @@ CGO_ENABLED=1 \
 CGO_CPPFLAGS="-I$ICU_DEV/include" \
 CGO_LDFLAGS="-L$ICU_LIB/lib" \
 SYS_USR_CGO_FALLBACK=0 \
-  make build      # or: go build -o bin/gc ./cmd/gc
+  make build      # or: GOEXPERIMENT=nogreenteagc go build -o bin/gc ./cmd/gc
 ```
 
 ### Developer documentation
