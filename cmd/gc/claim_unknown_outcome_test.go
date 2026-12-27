@@ -573,6 +573,7 @@ func TestGcBdClaimReplaysAFailureTheRowDoesNotContradict(t *testing.T) {
 		// name, even to bd.
 		{name: "a spelling bd folds differently is not the caller's", showJSON: `[{"id":"demo-abc","title":"t","status":"in_progress","issue_type":"task","assignee":"rig__worker"}]`, actor: "rig/worker", wantReads: 1},
 		{name: "bd refused the claim by the bead's state", showJSON: heldClaimRow, claimErr: "updateIssue: bd serve at http://127.0.0.1:60909 answered 409 already_claimed: issue is claimed by another actor", actor: "rig/worker"},
+		{name: "bd 1.5 refused the claim of a blocked issue", showJSON: heldClaimRow, claimErr: "cannot claim blocked issue: demo-abc is blocked by [demo-xyz] (use --force to override)", actor: "rig/worker"},
 		{name: "no actor to check the claim for", showJSON: heldClaimRow},
 		{name: "the read fails", showErr: "Error: getIssue: bd serve at http://127.0.0.1:60909 answered 503 unavailable", actor: "rig/worker", wantReads: 1, wantNote: true},
 		// The store's exact read asks the wisp plane too before it reports a miss.

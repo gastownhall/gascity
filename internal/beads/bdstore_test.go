@@ -6766,6 +6766,36 @@ func TestBdStoreClaimNotClaimableRefusalReturnsFalse(t *testing.T) {
 	}
 }
 
+// bdClaimBlockedRefusal is what bd 1.5 prints for `bd update <id> --claim
+// --json` when the issue still has a live local blocker (beads #8360): the
+// lifecycle's ErrClaimBlocked refusal with the --force hint on stderr, and
+// the same text in the --json failure envelope. Nothing was written.
+func bdClaimBlockedRefusal(id, blocker string) error {
+	text := fmt.Sprintf("cannot claim blocked issue: %s is blocked by [%s] (use --force to override)", id, blocker)
+	return fmt.Errorf("exit status 1: %s\n"+
+		`{"error":"1 of 1 issues failed to update","failed":[{"id":%q,"error":%q}],"schema_version":1}`,
+		text, id, text)
+}
+
+// TestBdStoreClaimBlockedRefusalReturnsFalse pins bd 1.5's refusal to claim an
+// issue with a live local blocker as a claim this caller did not win: like a
+// status refusal, it wrote nothing and leaves nothing to resolve. Before, it
+// came back as an error, so gc hook --claim logged a failed claim for a fresh
+// candidate and stopped (exit 1) on a ready assignment.
+func TestBdStoreClaimBlockedRefusalReturnsFalse(t *testing.T) {
+	runner := func(_, _ string, _ ...string) ([]byte, error) { return nil, bdClaimBlockedRefusal("bd-42", "bd-41") }
+	claimed, ok, err := beads.NewBdStore("/city", runner).Claim("bd-42")
+	if err != nil {
+		t.Fatalf("Claim error = %v, want nil: a blocked refusal is a claim not won, not a failed write", err)
+	}
+	if ok {
+		t.Fatalf("Claim ok = true, want false; claimed=%+v", claimed)
+	}
+	if !beads.IsBdClaimConflictText("cannot claim blocked issue: bd-42 is blocked by [bd-41] (use --force to override)") {
+		t.Fatal("IsBdClaimConflictText does not recognize bd 1.5's blocked-claim refusal")
+	}
+}
+
 // TestBdStoreClaimNonRefusalFailureStaysAnError keeps the false verdict to bd's
 // refusals: a claim that failed for any other reason is still an error.
 func TestBdStoreClaimNonRefusalFailureStaysAnError(t *testing.T) {
