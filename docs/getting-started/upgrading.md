@@ -157,10 +157,18 @@ set, or `bd` may reach another server.
 
 A database `bd` serves through its own proxy, the default for a new city, is
 read only while that proxy is running; Gas City never starts one to check.
-When it cannot read such a database, `gc doctor` names it and says why. If
-`bd` itself refuses to open a database until you consent to migrating it, the
-failure Gas City reports keeps `bd`'s message and adds the same `bd schema:`
-line with the command to run.
+When it cannot read such a database, `gc doctor` names it and says why. For
+such a database `bd` refuses a plain `bd migrate schema`, because migrating
+changes the schema under every program connected to the proxy, Gas City's
+own included. The line then gives `bd`'s steps in order: stop the city with
+`gc stop`, run `bd list` first if the database has a Dolt remote (and follow
+any stop it prints instead of forcing), run `bd migrate schema --force`, then
+start the city again with `gc start`. A database a team server owns is
+migrated by upgrading that server, so the line names no command for it.
+
+If `bd` itself refuses to open a database until you consent to migrating it,
+the failure Gas City reports keeps `bd`'s message and adds the same
+`bd schema:` line with the steps to take.
 
 ### Migrate both lanes
 

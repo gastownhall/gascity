@@ -1501,7 +1501,9 @@ type BeadsConfig struct {
 	// trusts. Its bd must migrate to the schema of the bd the city pins and no
 	// further: the pinned bd refuses a database migrated past its own schema.
 	// Empty uses gc's default: the pinned bd's own `bd migrate schema`, run
-	// from the scope directory with BEADS_DIR pinned to it. A template that does not
+	// from the scope directory with BEADS_DIR pinned to it (with --force on a
+	// proxied scope, where the notice brackets it with gc stop and gc start;
+	// a set command replaces only that step). A template that does not
 	// parse, or that does not render a single line for sample databases, fails
 	// config load.
 	MigrateCommand string `toml:"migrate_command,omitempty"`
