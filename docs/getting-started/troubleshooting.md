@@ -310,10 +310,9 @@ bd you have now first: bd 1.4 refuses `bd export` and `bd backup` on a store
 bd 1.3 left behind. After the upgrade, `gc start` and `gc doctor` list each
 store that needs `bd migrate schema`, which is one-way. At 1.6.0 or above,
 install a bd 1.4.x or 1.5.x release, or a Gas City release that supports bd
-1.6. A
-prerelease counts as its release (`1.5.0-rc.1` is accepted, `1.6.0-rc.1` is
-refused), and a bd whose version is not a release version (`dev`) is allowed
-with a warning.
+1.6. A prerelease counts as its release (`1.5.0-rc.1` is accepted,
+`1.6.0-rc.1` is refused), and a bd whose version is not a release version
+(`dev`) is allowed with a warning.
 
 To run an unsupported bd anyway, set `GC_BD_VERSION_GUARD=warn` (exactly that
 value) in gc's environment: gc then warns instead of refusing. `gc doctor`'s

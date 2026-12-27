@@ -1,11 +1,13 @@
-**Verdict:** **PENDING** (review and PR CI outstanding)
+**Verdict:** **PENDING** (PR CI on the rebased head outstanding)
 
 # bd / beads 1.5 link release gate
 
 Evaluated 2026-12-27 for gc 1.6.0: link the beads 1.5 library and move every
 bd anchor gc keeps with it.
 
-- Base: `origin/main@a389789c5255f9262bc4fe39695c03d2efab9641`.
+- Base: `origin/main@d485bc27a20ed275c700351265be46db8b164af7` (rebased from
+  `a389789c5255f9262bc4fe39695c03d2efab9641`; the diff is unchanged, with the
+  same patch-id).
 - Linked beads: `v1.5.0-rc.1` (tag object `f8eeea3c79`, commit
   `47964734fc0a132cfaf95fc64f88cd53a36acd3a` on release/1.5.0). release/1.5.0
   was cut at `eaf5b2b835d55dffa586855d217f6dbbd76aa45a`; after the cut it
@@ -23,10 +25,10 @@ bd anchor gc keeps with it.
 
 | # | Criterion | Result and evidence |
 |---|---|---|
-| 1 | Review PASS | PENDING. |
+| 1 | Review PASS | PASS at `2f7ce49505`. An independent review at `391436294a` approved with nits and no must-fix; a delta review at `2f7ce49505` approved with nits. The rebase onto `d485bc27a2` leaves the diff's patch-id unchanged, so whether the verdict carries is the release captain's call. |
 | 2 | Acceptance | PASS. See "Acceptance" below. |
 | 3 | Tests and required CI | PASS on the local container runs and the real-bd lanes below, and on PR CI at `5d00e10569`. |
-| 4 | Review findings | PENDING. |
+| 4 | Review findings | PASS. No must-fix. The nits are folded in, or explained in the PR body. |
 | 5 | Clean branch | PASS. The worktree was clean apart from this change when it was committed. |
 | 6 | Merge and build | PASS. Builds clean on the base: `go build ./...`, `go vet ./...`, and Bazel `//cmd/gc:gc` with both beads patches applying unchanged. |
 | 7 | One theme | PASS. One dependency link and the changes it forces. The operator-facing consent notice, the BD_REMOTE scrub and the docs follow in stacked PRs. |
@@ -55,10 +57,13 @@ bd anchor gc keeps with it.
   the PR merged onto main, over the 230,000,000 cap that main itself still
   met. On current main the link adds about 1.2-1.7 MB, mostly beads 1.5's
   larger HTTP client (`internal/httpapi/spec` and the `httpclient` packages),
-  which main links since #10174. Against the PR's base, from before #10174,
-  it adds only about 330 KB, which is what this PR's first local measurement
-  saw. `check_native_dependency_surface_test` is re-baselined to 244,000,000,
-  the same ~5.5% headroom over the CI measurement.
+  which main links since #10174. Against the PR's first base
+  (`a389789c52`, from before #10174) it adds only about 250 KB in the
+  hermetic build (this PR's first local measurement: 228,210,512 to
+  228,460,464 bytes), or about 330 KB in a release-shape
+  (`CGO_ENABLED=0 go build -trimpath`) build.
+  `check_native_dependency_surface_test` is re-baselined to 244,000,000, the
+  same ~5.5% headroom over the CI measurement.
 - `BD_PREV_VERSION` and the floor stay at v1.4.0. gc never migrates a store
   across a beads series, so a bd 1.4.x store stays at v74/31. The native-store
   preflight blocks a store behind the linked v75/32 and falls back to the
@@ -154,6 +159,9 @@ bd is v1.5.0-rc.1: fixtures that create stores with the pinned bd now start
 fresh at v75/32.
 
 ## Required CI accounting
+
+PENDING on the rebased head. Before the rebase, CI was complete and green at
+`2f7ce49505` and at `391436294a`.
 
 PR head `5d00e10569bc15d2afde3920525c2ac770e8348e` (the final pins) ran 48
 checks green, 17 skipped (Mac lanes not routed for this PR) and 1 neutral

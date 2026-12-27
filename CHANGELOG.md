@@ -128,10 +128,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   2.6.0, including external servers gc does not manage: upgrade such a server
   to Dolt 2.6.0 or newer and restart it. A gc-managed server started by an
   older Dolt keeps running it until `gc stop` and `gc start`. A split city's
-  `gc bd` now also
-  runs bd 1.4.0, 1.4.1, 1.4.2 and 1.5.0-rc.1 (a later 1.5 whose command tree
-  differs is refused until gc pins it), and refuses there, until they are
-  vetted, bd 1.4's `versions`, 1.4.1's `dolt secure-root`, and bd 1.5's new
+  `gc bd` now also runs bd 1.4.0, 1.4.1, 1.4.2 and 1.5.0-rc.1 (a later 1.5
+  whose command tree differs is refused until gc pins it), and refuses there,
+  until they are vetted, bd 1.4's `versions`, 1.4.1's `dolt secure-root`, and bd 1.5's new
   `auth`, `bdp`, `call`, `pull`, `reflect`, `asbuilt` and `stdlib` commands
   (`auth login` also because, for a credential helper, it waits on a terminal
   prompt that no agent session answers). bd 1.4.1 and later set a Dolt root
