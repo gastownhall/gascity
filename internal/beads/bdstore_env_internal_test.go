@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 )
@@ -739,5 +740,38 @@ func TestExecEnvForNeverCarriesABDRemoteSelector(t *testing.T) {
 		if v := envValues(got, "BEADS_DIR"); len(v) != 1 || v[0] != "/x/.beads" {
 			t.Errorf("execEnvFor(%q) BEADS_DIR = %v, want the override kept", name, v)
 		}
+	}
+}
+
+// The migrate-consent scrub follows each OS's rule for environment names on
+// any host: exact off Windows, and case-insensitive on Windows, whose native
+// CI lane does not run this package.
+func TestBDMigrateConsentEntryOnFollowsEachOSNameRule(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin", "windows"} {
+		windows := goos == "windows"
+		for entry, want := range map[string]bool{
+			"BD_ALLOW_MIGRATE=1":             true,
+			"BD_ALLOW_REMOTE_MIGRATE=true":   true,
+			"bd_allow_migrate=1":             windows,
+			"Bd_Allow_Remote_Migrate=1":      windows,
+			"BD_ALLOW_MIGRATE_LATER=1":       false,
+			"BD_ALLOW_MIGRATE":               true,
+			"GC_BEADS_ALLOW_SCHEMA_BEHIND=1": false,
+		} {
+			if got := isBDMigrateConsentEntryOn(goos, entry); got != want {
+				t.Errorf("isBDMigrateConsentEntryOn(%q, %q) = %v, want %v", goos, entry, got, want)
+			}
+		}
+	}
+}
+
+// The scrub gc's bd children run applies the host's rule: a lowercase
+// consent name is bd's on Windows only.
+func TestBDMigrateConsentEntryFollowsTheHostOSNameRule(t *testing.T) {
+	if got, want := isBDMigrateConsentEntry("bd_allow_migrate=1"), goruntime.GOOS == "windows"; got != want {
+		t.Fatalf(`isBDMigrateConsentEntry("bd_allow_migrate=1") = %v, want %v on %s`, got, want, goruntime.GOOS)
+	}
+	if !isBDMigrateConsentEntry("BD_ALLOW_MIGRATE=1") {
+		t.Fatal(`isBDMigrateConsentEntry("BD_ALLOW_MIGRATE=1") = false`)
 	}
 }

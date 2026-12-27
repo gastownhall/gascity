@@ -287,8 +287,14 @@ var BeadsRemoteSelectorEnvKeys = []string{"BD_REMOTE"}
 // and bd there reads bd_remote as BD_REMOTE, so the match ignores case on
 // Windows and is exact elsewhere.
 func IsBeadsRemoteSelectorEnv(key string) bool {
+	return isBeadsRemoteSelectorEnvOn(goruntime.GOOS, key)
+}
+
+// isBeadsRemoteSelectorEnvOn is IsBeadsRemoteSelectorEnv under goos's rule
+// for environment names, so both rules are testable on any host.
+func isBeadsRemoteSelectorEnvOn(goos, key string) bool {
 	for _, selector := range BeadsRemoteSelectorEnvKeys {
-		if key == selector || (goruntime.GOOS == "windows" && strings.EqualFold(key, selector)) {
+		if key == selector || (goos == "windows" && strings.EqualFold(key, selector)) {
 			return true
 		}
 	}

@@ -34,11 +34,17 @@ func WithoutBDMigrateConsentEnv(environ []string) []string {
 }
 
 func isBDMigrateConsentEntry(entry string) bool {
+	return isBDMigrateConsentEntryOn(goruntime.GOOS, entry)
+}
+
+// isBDMigrateConsentEntryOn is isBDMigrateConsentEntry under goos's rule for
+// environment names, so both rules are testable on any host.
+func isBDMigrateConsentEntryOn(goos, entry string) bool {
 	key, _, _ := strings.Cut(entry, "=")
 	for _, consent := range BDMigrateConsentEnvKeys {
 		// Windows environment names are case-insensitive, and bd there reads
 		// bd_allow_migrate as BD_ALLOW_MIGRATE.
-		if key == consent || (goruntime.GOOS == "windows" && strings.EqualFold(key, consent)) {
+		if key == consent || (goos == "windows" && strings.EqualFold(key, consent)) {
 			return true
 		}
 	}
