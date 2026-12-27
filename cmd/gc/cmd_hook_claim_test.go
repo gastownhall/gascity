@@ -569,8 +569,9 @@ func TestPreassignHookContinuationGroupSkipsHeldSiblings(t *testing.T) {
 }
 
 // TestDoHookClaimTreatsBdNotClaimableRefusalAsALostClaim drives the production
-// bd claim op against bd's refusal for a candidate whose status changed after
-// the work query read it (here it was closed). The refusal wrote nothing and
+// bd claim op against bd's refusals by the bead's own state: a candidate whose
+// status changed after the work query read it (here it was closed), and, from
+// bd 1.5, one with a live local blocker. Each refusal wrote nothing and
 // nothing is left for this session to resolve, so it is a lost claim: the
 // routed tier must drain a healthy no_work without recording a claim failure,
 // and the assigned tier must not fail the whole hook. A candidate dropped
@@ -648,7 +649,7 @@ func TestDoHookClaimTreatsBdNotClaimableRefusalAsALostClaim(t *testing.T) {
 					t.Fatalf("claim result = %+v, want drain/%s; stderr=%s", result, hookClaimReasonNoWork, stderr.String())
 				}
 				if len(claimFailed) != 0 {
-					t.Fatalf("claim_failed recorded for %q: a status refusal is a lost claim, not a failed write", claimFailed)
+					t.Fatalf("claim_failed recorded for %q: a refusal by the bead's own state is a lost claim, not a failed write", claimFailed)
 				}
 				if strings.Contains(stderr.String(), "skipping") {
 					t.Fatalf("stderr reports a skipped claim for a lost one: %s", stderr.String())

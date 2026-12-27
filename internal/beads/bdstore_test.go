@@ -6799,11 +6799,19 @@ func TestBdStoreClaimBlockedRefusalReturnsFalse(t *testing.T) {
 // TestBdStoreClaimNonRefusalFailureStaysAnError keeps the false verdict to bd's
 // refusals: a claim that failed for any other reason is still an error.
 func TestBdStoreClaimNonRefusalFailureStaysAnError(t *testing.T) {
-	runner := func(_, _ string, _ ...string) ([]byte, error) {
-		return nil, errors.New("exit status 1: Error updating bd-42: updating: table is read only")
-	}
-	_, ok, err := beads.NewBdStore("/city", runner).Claim("bd-42")
-	if err == nil || ok {
-		t.Fatalf("Claim = (ok=%v, err=%v), want an error for a failure that is not a claim refusal", ok, err)
+	for _, tc := range []struct{ name, err string }{
+		{name: "a read-only table", err: "exit status 1: Error updating bd-42: updating: table is read only"},
+		// bd's external-dependency guard refuses a claim with ErrCloseBlocked,
+		// which --force cannot waive: not the bead's own state, so it stays an
+		// error, and it pins the edge of the blocked-claim match.
+		{name: "an external dependency", err: "exit status 1: Error updating bd-42: cannot close blocked issue: bd-42 is blocked by [external:proj:cap]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := func(_, _ string, _ ...string) ([]byte, error) { return nil, errors.New(tc.err) }
+			_, ok, err := beads.NewBdStore("/city", runner).Claim("bd-42")
+			if err == nil || ok {
+				t.Fatalf("Claim = (ok=%v, err=%v), want an error for a failure that is not a claim refusal", ok, err)
+			}
+		})
 	}
 }
