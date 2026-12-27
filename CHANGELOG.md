@@ -3232,18 +3232,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Graph steps (graph.v2 formula steps) are not affected. Before a long wait,
   run `gc runtime heartbeat --duration <d>`; a foreground wait also holds a
   claude or codex seat on tmux while its busy indicator shows (#6748).
-- **The controller's demand reads can add load to a slow Beads Cloud
-  project.** On a city whose work store, or a rig's store, is a Beads Cloud
-  (`bd connect`) project opened in process, every demand pass reads that
-  store live: its open beads, and its ready set, whose blocking check reads
-  each candidate's dependency edges and then the blockers they name. When
-  the cell is slow, a read can run out its 90 s retry budget, and nothing
-  backs off after a failure, so the next pass issues the same reads again,
-  adding load and 503s. Raising `[daemon] patrol_interval` (the default is
-  `"30s"`) lowers their rate only while the reads finish quickly: a 60 s
-  interval does not space out reads that run out their 90 s budget. Cities
-  whose stores are all local (Dolt or SQLite) are not affected. A fix that
-  backs off after a failed read is planned; #10321 tracks the structural fix.
+- **A Beads Cloud project cell sustains a limited number of sessions.** On a
+  city whose work store is a Beads Cloud project, a cell on the current image
+  sustains roughly `<N>` active sessions. Past that, the routed-work and ready
+  queries, each a full store read on today's API, saturate the cell: expect
+  503s, slow hooks, and some operations failing outright, such as an order
+  whose store cannot open while the cell answers 503. Cap
+  `max_active_sessions` (in `[workspace]`, a rig or an agent) near the
+  sustainable level, and keep `[daemon] max_wakes_per_tick` at its default of
+  5 or lower to spread session starts. Server-side filtering of routed and
+  ready queries (#10321) and cell capacity work are planned.
 
 ## [1.5.3] - 2026-12-16
 
