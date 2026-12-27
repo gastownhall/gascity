@@ -94,7 +94,10 @@ type InventoryGraphPlan struct {
 type Inventory struct {
 	// Name is the inventory file's base name ("bd-1.3.2"), the id a city
 	// vouches for.
-	Name       string              `json:"-"`
+	Name string `json:"-"`
+	// Version is the exact version the dumped build reports (`bd
+	// version`): bd's Version variable at Provenance.Commit, which bd's
+	// release builds set to the same value. PinnedVersion returns it.
 	Version    string              `json:"version"`
 	Build      string              `json:"build"`
 	Provenance InventoryProvenance `json:"provenance"`
@@ -199,6 +202,12 @@ func InventoryByName(name string) *Inventory {
 	}
 	return nil
 }
+
+// PinnedVersion returns the exact version of the bd build this inventory was
+// dumped from (Version, bd's own Version variable at the dumped commit, which
+// `bd version` reports), the version a refusal or remedy names: "bd
+// 1.5.0-rc.2", never the inventory id "bd-1.5.0", which reads as a match.
+func (inv *Inventory) PinnedVersion() string { return inv.Version }
 
 // Command returns the command at path, or nil.
 func (inv *Inventory) Command(p string) *InventoryCommand { return inv.byPath[p] }

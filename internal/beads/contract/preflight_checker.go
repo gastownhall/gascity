@@ -577,9 +577,9 @@ func (c PreflightChecker) crossSeriesRefusal(mainCursor int, bdVersion string) s
 		if library.unconfirmableReason() != "" {
 			return ""
 		}
-		series = strings.TrimPrefix(semver.MajorMinor(canonicalSemver(library.Version)), "v")
+		series = strings.TrimPrefix(semver.MajorMinor(CanonicalSemver(library.Version)), "v")
 	}
-	bd := canonicalSemver(bdVersion)
+	bd := CanonicalSemver(bdVersion)
 	lib := "v" + strings.TrimPrefix(series, "v")
 	if series == "" || !semver.IsValid(bd) || !semver.IsValid(lib) {
 		return ""
@@ -590,8 +590,10 @@ func (c PreflightChecker) crossSeriesRefusal(mainCursor int, bdVersion string) s
 	return ""
 }
 
-// canonicalSemver prefixes a bare version with "v" for golang.org/x/mod/semver.
-func canonicalSemver(version string) string {
+// CanonicalSemver prefixes a bare version with "v" for golang.org/x/mod/semver,
+// after trimming surrounding space and any one leading "v". bdflags orders bd
+// versions with it too (CompareBdVersions).
+func CanonicalSemver(version string) string {
 	return "v" + strings.TrimPrefix(strings.TrimSpace(version), "v")
 }
 

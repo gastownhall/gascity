@@ -10,6 +10,7 @@ go_library(
         "inventory.go",
         "scan.go",
         "verbs.go",
+        "version.go",
     ],
     embedsrcs = [
         "inventory/bd-1.3.0-enterprise-77612097cec0.json.gz",
@@ -23,8 +24,10 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/beads",
+        "//internal/beads/contract",
         "@com_github_spf13_cobra//:cobra",
         "@com_github_spf13_pflag//:pflag",
+        "@org_golang_x_mod//semver",
     ],
 )
 
@@ -40,6 +43,7 @@ go_test(
         "testenv_import_test.go",
         "update_force_test.go",
         "verbs_test.go",
+        "version_test.go",
     ],
     data = glob(["inventory/*.json"]) + ["//:go.mod"] + select({
         "//:gotags_integration": [
@@ -60,6 +64,7 @@ go_test(
         "//internal/testenv",
         "@com_github_spf13_cobra//:cobra",
         "@com_github_spf13_pflag//:pflag",
+        "@org_golang_x_mod//semver",
     ],
 )
 
