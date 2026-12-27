@@ -2471,6 +2471,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exec orders and their condition checks get the controller's value unless
   `[order.env]` sets their own. The raw `BEADS_HTTP_TOKEN` stays filtered.
 
+- **Release builds run with the Green Tea garbage collector off.** A
+  long-running supervisor built with Go's default Green Tea collector hit
+  `fatal error: found pointer to free object` (#9156). The release, RC and
+  edge builds (GoReleaser) now set `GOEXPERIMENT=nogreenteagc` for every
+  binary, and the GoReleaser config check fails if a build entry drops it.
+  A gc built straight from source with `go build` (including a Homebrew
+  source build) does not get this setting unless its build sets
+  `GOEXPERIMENT=nogreenteagc` itself.
+
 ## [1.5.3] - 2026-12-16
 
 Gas City 1.5.3 is a hotfix release on the 1.5.2 line. It fixes the five
