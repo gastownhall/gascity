@@ -2698,6 +2698,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the city's Dolt env), and still never run `bd init` in a connected folder.
   It is best-effort; a failure names `gc doctor --fix`, as before.
 
+- **`gc doctor` no longer fails the store check on a `bd connect`ed city.**
+  With the http backend registered, gc opens such a city's store in process,
+  but the `beads-store` and rig store checks still tried to resolve a Dolt
+  endpoint for it and failed with `resolve dolt target: read dolt runtime
+  state: ... dolt-state.json: no such file or directory` on every Beads Cloud
+  city. They now treat a scope whose own metadata names the registered http
+  backend as having no Dolt target, and check it by opening and pinging the
+  store, so an unreachable server or a refused credential is still an error.
+
 ## [1.5.3] - 2026-12-16
 
 Gas City 1.5.3 is a hotfix release on the 1.5.2 line. It fixes the five

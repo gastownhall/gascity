@@ -120,6 +120,7 @@ go_test(
         "checks_formula_requirements_test.go",
         "checks_instructions_file_test.go",
         "checks_legacy_suspended_test.go",
+        "checks_library_http_scope_test.go",
         "checks_named_session_test.go",
         "checks_nudge_unconfirmed_test.go",
         "checks_order_dispatch_floor_test.go",
@@ -191,6 +192,7 @@ go_test(
         "//internal/suspensionstate",
         "//internal/testenv",
         "//internal/testutil",
+        "@com_github_steveyegge_beads//backend",
     ],
 )
 
