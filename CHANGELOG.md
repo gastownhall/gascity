@@ -1882,7 +1882,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   order and order-condition `bd` calls, the API's sling queries and the bd
   provider script now run without it; agent sessions start with it unset and
   keep it unset across a warm relaunch; and an order's `[order.env]` may not
-  set it. An explicit `bd -R <remote>` is unchanged.
+  set it. An explicit `bd -R <remote>` is unchanged. A `[workspace.env]`,
+  provider or agent `BD_REMOTE` still reaches that city's sessions, but gc's
+  own `bd` ignores it. On Windows, this scrub and the existing migrate-consent
+  scrub now match variable names regardless of case.
 
 - **gc refuses a bd too old to read a Beads Cloud city's credential method.**
   From Beads 1.5, a credentials-file section can select a method
