@@ -1237,6 +1237,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server error, unreachable, a failed credential) is reported as a refused
   batch, as it already is for bd, rather than retried one anchor at a time.
 
+- **gc refuses to start a second live city on a bead store.** Two cities on
+  one bead store (a Beads Cloud project or a Dolt database) take each
+  other's work: each adopts the other's sessions and claims the other's
+  tasks, and nothing warned. A running city now keeps a presence record in
+  every store it uses (a bead of type `agent` labeled `gc:city-presence`,
+  which no agent sees as work), rewrites it every two minutes and retires it
+  at `gc stop`; a record not rewritten for ten minutes stops counting.
+  `gc start` and the supervisor refuse a city while another live city uses
+  one of its stores as the same rig, or either city uses it as its city
+  store (city-scoped agents collide whatever the rig names), and
+  `gc rig add` and the API's rig create refuse such a rig before `city.toml`
+  changes. The message names the other city, its host and directory, when it
+  was last seen, when its record expires, and the fix. A rig shared under a
+  different rig name is a warning. `gc init` warns, `gc doctor` reports it
+  as `shared-bead-store`, and a running city logs a warning when another
+  city appears on one of its stores. A check that cannot read a store warns
+  and goes on. A supervised city that is refused is retried on the usual
+  init-failure backoff, so it starts once the other city stops.
+  `GC_SHARED_STORE_GUARD=warn` turns the refusals into warnings; `gc start`
+  and `gc supervisor install` copy it into the supervisor's service file.
+  The city's identity lives in `.gc/city-id`, and a record an earlier run
+  left from the same host and directory counts as the city's own even when
+  `.gc/` was recreated, so a restart never refuses itself; a copy of the
+  city directory that brings `.gc/` along shares the identity, and gc warns
+  when both copies run. Both cities need this gc; an older one writes no
+  record. See
+  [One live city per store](docs/guides/sharing-a-rig-store.md#one-live-city-per-store).
+
 - **`gc doctor` reports the city's bd against the supported bd range
   (`bd-version-range`).** For a city whose stores run bd, the check reads
   the bd the city runs (its `[workspace.env]` `BD_BIN`/`PATH` pin, else bd on

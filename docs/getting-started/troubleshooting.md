@@ -387,6 +387,19 @@ single-store instead (previous section). These are refused:
 | `gc init --file` of a split config, or `gc init --from` of a split source whose copy keeps the split, into a name that derives a reserved prefix | `--prefix` is refused with both; give the city another name: `gc init --from examples/gastown --name city-ops ~/gas-city-ops` |
 | `gc rig add` on a split city, for a rig whose prefix is reserved | Give the rig a prefix of its own: `gc rig add --prefix gqlgen ~/src/graphql-code-generator`, or the `prefix` field of an HTTP rig create |
 
+## `gc start` Refuses: Another Live City Uses a Bead Store
+
+`another live city uses a bead store of city "..."` means a store this city
+uses (its city store or a rig's) holds the presence record of another running
+city, as the same rig or as a city store. Two cities on one store adopt each
+other's sessions and claim each other's work, so `gc start` refuses, and
+`gc rig add` refuses a rig the same way. The message names the other city, its
+host and directory, and the fix: rename the rig in one city, attach one city to
+a store of its own, or stop the other city. A city that crashed stops counting
+ten minutes after its last refresh, at the time the message shows. `gc doctor`
+reports the same thing as its `shared-bead-store` check. See
+[One live city per store](/guides/sharing-a-rig-store#one-live-city-per-store).
+
 ## `gc bd` Refuses a Command on a Split City
 
 On a split city, `gc bd` forwards only the commands and flags it has vetted,
