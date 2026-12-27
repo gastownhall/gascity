@@ -213,6 +213,9 @@ type bdSplitRefusal struct {
 // bdSplitRefusals decides every command path that is not allowlisted. A key is
 // a path ("backup restore") or a whole verb ("jira"), which decides every path
 // under it that is neither allowlisted nor decided more specifically.
+//
+// The memory verbs point at bare bd, which this allowlist does not judge,
+// because a memory is not a bead. No verb that touches a bead may do that.
 var bdSplitRefusals = map[string]bdSplitRefusal{
 	"mol pour":          {"it instantiates every step of a formula or proto, and bd copies each step's type, labels and metadata onto the beads it mints", bdSplitAltSling},
 	"mol bond":          {"it instantiates a formula or proto into an existing molecule", bdSplitAltSling},
@@ -255,10 +258,10 @@ var bdSplitRefusals = map[string]bdSplitRefusal{
 	"audit":             {"not vetted", bdSplitAltRequest},
 	"kv":                {"not vetted", bdSplitAltRequest},
 	"config":            {"configuration changes beyond get/set/unset/list/show are not vetted", bdSplitAltRequest},
-	"remember":          {"not vetted", bdSplitAltRequest},
-	"forget":            {"not vetted", bdSplitAltRequest},
-	"memories":          {"not vetted", bdSplitAltRequest},
-	"recall":            {"not vetted", bdSplitAltRequest},
+	"remember":          {"not vetted", "run bare bd remember in the city directory"},
+	"forget":            {"not vetted", "run bare bd forget in the city directory"},
+	"memories":          {"not vetted", "run bare bd memories in the city directory"},
+	"recall":            {"not vetted", "run bare bd recall in the city directory"},
 	"formula":           {"not vetted", bdSplitAltRequest},
 	"label":             {"not vetted", bdSplitAltRequest},
 	"dep":               {"not vetted", bdSplitAltRequest},
