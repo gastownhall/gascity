@@ -51,7 +51,7 @@ func (g *serverFilterGuard) claim() bool {
 // routing value is an agent identity, and the key is enough to say which
 // filter the server ignored.
 func serverFilterWarning(scope string, dropped int, metadata map[string]string, unassigned bool) string {
-	keys := make([]string, 0, len(metadata)+1)
+	keys := make([]string, 0, len(metadata))
 	for k := range metadata {
 		keys = append(keys, k)
 	}
