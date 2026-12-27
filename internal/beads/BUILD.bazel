@@ -58,11 +58,13 @@ go_test(
         "bdstore_batch_test.go",
         "bdstore_blocked_repair_test.go",
         "bdstore_claim_integration_test.go",
+        "bdstore_conditional_http_scope_internal_test.go",
         "bdstore_conditional_integration_bridge_test.go",
         "bdstore_conditional_integration_test.go",
         "bdstore_conditional_internal_test.go",
         "bdstore_conditional_release_integration_test.go",
         "bdstore_conditional_release_test.go",
+        "bdstore_dep_list_refusal_internal_test.go",
         "bdstore_env_internal_test.go",
         "bdstore_exact_batch_test.go",
         "bdstore_exec_internal_test.go",
@@ -70,6 +72,7 @@ go_test(
         "bdstore_http_notfound_internal_test.go",
         "bdstore_inline_deps_internal_test.go",
         "bdstore_internal_test.go",
+        "bdstore_never_answered_internal_test.go",
         "bdstore_parent_projection_test.go",
         "bdstore_query_quoting_integration_test.go",
         "bdstore_ready_projection_capability_internal_test.go",
@@ -91,6 +94,7 @@ go_test(
         "caching_store_batch_reads_test.go",
         "caching_store_batch_test.go",
         "caching_store_binding_test.go",
+        "caching_store_blocked_refresh_internal_test.go",
         "caching_store_cadence_internal_test.go",
         "caching_store_change_source_test.go",
         "caching_store_claim_internal_test.go",
@@ -186,6 +190,7 @@ go_test(
         "filestore_foreign_id_test.go",
         "filestore_guarded_batch_test.go",
         "filestore_test.go",
+        "graph_apply_unsupported_test.go",
         "guarded_batch_export_test.go",
         "guarded_batch_test.go",
         "hangbudget_linux_test.go",
@@ -202,6 +207,7 @@ go_test(
         "memstore_created_order_internal_test.go",
         "memstore_honor_ids_test.go",
         "memstore_mint_prefix_test.go",
+        "memstore_ready_parity_internal_test.go",
         "memstore_test.go",
         "metadata_cas_operation_test.go",
         "metadata_empty_clear_conformance_test.go",
@@ -210,6 +216,7 @@ go_test(
         "native_dolt_events_journal_read_test.go",
         "native_dolt_events_journal_test.go",
         "native_dolt_guarded_batch_export_integration_test.go",
+        "native_dolt_library_extension_window_test.go",
         "native_dolt_open_env_window_test.go",
         "native_dolt_projection_window_test.go",
         "native_dolt_proxied_open_test.go",
@@ -227,6 +234,7 @@ go_test(
         "native_dolt_store_conformance_test.go",
         "native_dolt_store_count_refusal_test.go",
         "native_dolt_store_count_test.go",
+        "native_dolt_store_degrade_test.go",
         "native_dolt_store_dep_batch_test.go",
         "native_dolt_store_dep_metadata_batch_integration_test.go",
         "native_dolt_store_dep_remove_batch_test.go",
@@ -236,9 +244,11 @@ go_test(
         "native_dolt_store_facade_test.go",
         "native_dolt_store_graph_apply_batch_test.go",
         "native_dolt_store_graph_apply_integration_test.go",
+        "native_dolt_store_graph_apply_unsupported_test.go",
         "native_dolt_store_graph_deadline_test.go",
         "native_dolt_store_graph_validate_test.go",
         "native_dolt_store_guarded_batch_integration_test.go",
+        "native_dolt_store_http_fences_test.go",
         "native_dolt_store_integration_test.go",
         "native_dolt_store_label_cas_integration_test.go",
         "native_dolt_store_lifecycle_test.go",
@@ -336,7 +346,7 @@ go_test(
         "@com_github_steveyegge_beads//internal/types:drift_srcs",
     ] + select({
         "//:gotags_integration": [
-            "@bd_bin_v1_4_0//:bd",
+            "@bd_bin_v1_4_2//:bd",
             "@dolt_bin_v2_6_0//:dolt-linux-amd64/bin/dolt",
         ],
         "//conditions:default": [],
@@ -346,7 +356,7 @@ go_test(
     # the pinned binaries first on PATH (internal/testenv).
     env = select({
         "//:gotags_integration": {
-            "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_4_0//:bd) $(rootpath @dolt_bin_v2_6_0//:dolt-linux-amd64/bin/dolt)",
+            "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_4_2//:bd) $(rootpath @dolt_bin_v2_6_0//:dolt-linux-amd64/bin/dolt)",
         },
         "//conditions:default": {},
     }),
@@ -355,8 +365,11 @@ go_test(
     # rbe-west; 16 cuts it by about a fifth (owner decision 2026-11-21; 12-15
     # each stack more of the 10-30 s tests in one shard). The guard
     # scripts/integration_packages_shards_test.go keeps the tests in
-    # heavy_tests.txt apart.
-    shard_count = 16,
+    # heavy_tests.txt apart: at 16 the native-store degrade tests put
+    # TestRealNativeDoltStoreGuardedBatchConformance and
+    # TestNativeDoltLabelCASRace in one shard, so 14 (the largest count under
+    # the jobs budget that keeps them apart).
+    shard_count = 14,
     deps = [
         "//internal/beadmeta",
         "//internal/beads/beadstest",
@@ -456,18 +469,18 @@ go_variant_test(
 
 # The ReleaseIfCurrent CAS contract against a real bd
 # (`make test-bd-conditional-release-contract`): beads_test built with
-# -tags integration, with deps.env BD_CURRENT_REF's bd (the v1.4.0 tag,
-# @bd_bin_v1_4_0) first on PATH (GC_TEST_TOOL_PATHS, internal/testenv).
+# -tags integration, with deps.env BD_CURRENT_REF's bd (the v1.4.2 tag,
+# @bd_bin_v1_4_2) first on PATH (GC_TEST_TOOL_PATHS, internal/testenv).
 # GC_REQUIRE_BD_CONDITIONAL_RELEASE=1 turns the row's capability skip into a
 # failure. The integration-packages lane also runs the row (without that
 # switch); this target is the strict cell, and runs for fork PRs too.
 go_variant_test(
     name = "bd_conditional_release_contract_test",
     args = ["-test.run=^TestBdStoreReleaseIfCurrentAgainstRealBd$$"],
-    data = ["@bd_bin_v1_4_0//:bd"],
+    data = ["@bd_bin_v1_4_2//:bd"],
     env = {
         "GC_REQUIRE_BD_CONDITIONAL_RELEASE": "1",
-        "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_4_0//:bd)",
+        "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_4_2//:bd)",
     },
     gotags = ["integration"],
     test = ":beads_test",

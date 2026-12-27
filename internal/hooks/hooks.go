@@ -35,8 +35,8 @@ var supported = []string{"claude", "codex", "gemini", "antigravity", "kiro", "op
 
 const (
 	managedPiHookVersion       = 10
-	managedOpenCodeHookVersion = 8
-	managedMimoCodeHookVersion = 4
+	managedOpenCodeHookVersion = 9
+	managedMimoCodeHookVersion = 5
 	managedOmpHookVersion      = 3
 )
 
@@ -359,7 +359,7 @@ func installOverlayManaged(fs fsys.FS, cityDir, workDir, provider string) error 
 				data = normalized
 			}
 		}
-		return writeEmbeddedManaged(fs, dst, data, overlayManagedNeedsUpgrade(provider, rel, data))
+		return writeEmbeddedManaged(fs, dst, data, overlayManagedNeedsUpgrade(provider, rel))
 	})
 }
 
@@ -402,7 +402,10 @@ func writeJSONOverlayManaged(fs fsys.FS, dst string, data []byte) error {
 	return writeManagedData(fs, dst, data)
 }
 
-func overlayManagedNeedsUpgrade(provider, rel string, desired []byte) func([]byte) bool {
+// overlayManagedNeedsUpgrade returns the predicate that says whether an existing
+// file at rel is a known-old managed shape Install may replace, or nil when
+// Install never replaces an existing file there.
+func overlayManagedNeedsUpgrade(provider, rel string) func([]byte) bool {
 	if provider == "pi" && rel == path.Join(".pi", "extensions", "gc-hooks.js") {
 		return piHookNeedsUpgrade
 	}
@@ -417,56 +420,41 @@ func overlayManagedNeedsUpgrade(provider, rel string, desired []byte) func([]byt
 	}
 	if provider == "cursor" && rel == path.Join(".cursor", "hooks.json") {
 		return func(existing []byte) bool {
-			return cursorHookNeedsUpgrade(existing, desired)
+			return releasedHookNeedsUpgrade(filepath.FromSlash(rel), existing, releasedCursorHookShapes)
+		}
+	}
+	if provider == "copilot" && rel == path.Join(".github", "hooks", "gascity.json") {
+		return func(existing []byte) bool {
+			return releasedHookNeedsUpgrade(filepath.FromSlash(rel), existing, releasedCopilotHookShapes)
 		}
 	}
 	return nil
 }
 
-func cursorHookNeedsUpgrade(existing, desired []byte) bool {
+// releasedHookNeedsUpgrade reports whether existing is, up to JSON formatting,
+// one of the released documents in shapes, either as shipped or as that
+// release's Install adapted it for this platform at rel
+// (overlay.AdaptSettingsForPlatform). The adaptation is applied to the frozen
+// bytes, never derived from the current overlay. A file that does not parse,
+// or that a user has edited, matches none of them and is left alone.
+func releasedHookNeedsUpgrade(rel string, existing []byte, shapes []string) bool {
 	existingCanonical, err := overlay.CanonicalJSON(existing)
 	if err != nil {
 		return false
 	}
-	for _, legacy := range cursorHookLegacyVariants(desired) {
-		legacyCanonical, err := overlay.CanonicalJSON(legacy)
-		if err == nil && bytes.Equal(existingCanonical, legacyCanonical) {
+	for _, shape := range shapes {
+		if canonicalJSONEqual(existingCanonical, []byte(shape)) ||
+			canonicalJSONEqual(existingCanonical, overlay.AdaptSettingsForPlatform(rel, []byte(shape))) {
 			return true
 		}
 	}
 	return false
 }
 
-// cursorHookLegacyVariants regenerates the most recently released managed
-// .cursor/hooks.json (#3457), derived from today's desired document so the
-// match stays independent of JSON formatting. Documents released before #3457
-// differ in the command body, not just the PATH prologue, so no transformation
-// of today's document reproduces them; they are intentionally left
-// un-upgraded rather than nonexistent, and adopting one is a deliberate
-// widening decision rather than a correction. Only released shapes belong
-// here: each variant widens the set of on-disk files installOverlayManaged
-// silently overwrites as managed, so a variant no workspace can be holding
-// costs safety and buys nothing.
-func cursorHookLegacyVariants(desired []byte) [][]byte {
-	const (
-		gcAware       = `\"${GC_BIN:-gc}\"`
-		gcBare        = `gc`
-		workspacePath = `export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\"; if [ -n \"${BD_BIN:-}\" ]; then export PATH=\"${BD_BIN%/*}:$PATH\"; fi; `
-		oldPath       = `export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\"`
-	)
-	variants := make([][]byte, 0, 1)
-	// Every managed hooks.json released to date uses a bare gc command and
-	// prepends provider tool paths with &&. The BD_BIN clause and the
-	// GC_BIN-aware commands are introduced by this change, so no released
-	// document carries them and no unreleased intermediate shape needs its
-	// own variant. Pre-#3457 released documents are out of scope here by
-	// choice, not because they do not exist.
-	legacy := bytes.ReplaceAll(desired, []byte(workspacePath), []byte(oldPath+` && `))
-	legacy = bytes.ReplaceAll(legacy, []byte(gcAware), []byte(gcBare))
-	if !bytes.Equal(legacy, desired) {
-		variants = append(variants, legacy)
-	}
-	return variants
+// canonicalJSONEqual reports whether doc canonicalizes to wantCanonical.
+func canonicalJSONEqual(wantCanonical, doc []byte) bool {
+	docCanonical, err := overlay.CanonicalJSON(doc)
+	return err == nil && bytes.Equal(wantCanonical, docCanonical)
 }
 
 func piHookNeedsUpgrade(existing []byte) bool {
@@ -545,7 +533,12 @@ func opencodeHookNeedsUpgrade(existing []byte) bool {
 		// A turn opens on a user-message id the session has not seen, not
 		// on a higher one: OpenCode's ids wrap and follow the wall clock, so
 		// an id-order gate stops opening turns (#6629).
-		!hookContains(src, "state.userMessageIDs.has(messageID)") {
+		!hookContains(src, "state.userMessageIDs.has(messageID)") ||
+		// OpenCode loads the workdir plugin for human-launched sessions
+		// too; without the identity guard the plugin runs gc lifecycle
+		// commands in sessions gc does not manage. The marker is the call:
+		// the function's definition alone does not guard anything.
+		!hookContains(src, "if (!managedSessionIdentityPresent())") {
 		return true
 	}
 	for _, marker := range []string{
@@ -593,7 +586,11 @@ func mimocodeHookNeedsUpgrade(existing []byte) bool {
 		!hookContains(src, "const turns = new Map()") ||
 		// A turn opens on an unseen user-message id, not a higher one
 		// (#6629, same shape as OpenCode).
-		!hookContains(src, "state.userMessageIDs.has(messageID)")
+		!hookContains(src, "state.userMessageIDs.has(messageID)") ||
+		// MiMo Code loads the workdir plugin for human-launched sessions
+		// too; without the identity guard the plugin runs gc lifecycle
+		// commands in sessions gc does not manage (same shape as OpenCode).
+		!hookContains(src, "if (!managedSessionIdentityPresent())")
 }
 
 func mimocodeHookVersion(content string) int {
@@ -1095,32 +1092,220 @@ func normalizeCodexManagedHookEntries(root any) bool {
 		if !ok {
 			continue
 		}
-		normalized := entries[:0]
-		seenManaged := map[string]bool{}
-		for _, entry := range entries {
-			if event == "SessionStart" {
+		if event == "SessionStart" {
+			for _, entry := range entries {
 				if normalizeCodexManagedSessionStartEntry(entry) {
 					changed = true
 				}
 			}
-			if codexHookValueHasManagedCommand(entry, event) {
-				keyData, err := overlay.MarshalCanonicalJSON(entry)
-				if err == nil {
-					key := string(keyData)
-					if seenManaged[key] {
-						changed = true
-						continue
-					}
-					seenManaged[key] = true
-				}
-			}
-			normalized = append(normalized, entry)
+		}
+		normalized, collapsed := collapseManagedCodexEntries(entries, event)
+		if collapsed {
+			changed = true
 		}
 		if len(normalized) != len(entries) {
 			hooksMap[event] = normalized
 		}
 	}
 	return changed
+}
+
+// collapseManagedCodexEntries collapses duplicate managed commands for event
+// across matcher groups, one managed action at a time
+// (codexManagedActionKey). For each action carried by more than one group, a
+// single group keeps its commands for that action and every other group loses
+// only its commands for that action. A losing group is dropped from entries
+// only when that leaves its "hooks" array empty; user commands, and managed
+// commands for other actions, stay where they are.
+//
+// Before #6579, upgradeCodexHookValue always rewrote a managed command into
+// one fixed shape, so two managed entries for the same event were always
+// byte-identical by the time this ran and a plain equality dedup (keyed on
+// each entry's canonical JSON) was enough. #6579 made the upgrade preserve
+// each entry's own PATH-prefix/gc-token shape instead of normalizing it, so
+// an old-shape and a new-shape command for the same action no longer
+// converge to the same bytes and never collapsed: the stale command #6579 was
+// meant to retire kept running forever alongside the new one (ga-d9y4nr,
+// ga-sf1dpe). Keying the dedup on the managed action instead of byte
+// identity fixes that gap, and — because the action key never looks at the
+// "matcher" field — also reconciles a raw matcher:"" entry freshly merged
+// from the bundled overlay against an already-normalized matcher:"startup"
+// entry for the same command. Distinct actions for one event (nudge drain
+// and mail check under UserPromptSubmit) have distinct keys, so both survive
+// even when they sit in separate groups.
+//
+// The group that keeps an action is the first whose command for it already
+// uses the current shape (codexManagedEntryUsesCurrentShape), so a stale
+// legacy command never wins over a current one; with no current-shape
+// candidate, the first group found keeps it. Returns the possibly shortened
+// slice and whether anything was removed.
+func collapseManagedCodexEntries(entries []any, event string) ([]any, bool) {
+	keys, groupsByKey := codexManagedGroupsByActionKey(entries, event)
+	changed := false
+	emptied := map[int]bool{}
+	for _, key := range keys {
+		groups := groupsByKey[key]
+		if len(groups) < 2 {
+			continue
+		}
+		winner := codexManagedCollapseWinner(groups)
+		for _, g := range groups {
+			if g.index == winner {
+				continue
+			}
+			changed = true
+			if removeCodexManagedActionCommands(entries[g.index], event, key) {
+				emptied[g.index] = true
+			}
+		}
+	}
+	if !changed || len(emptied) == 0 {
+		return entries, changed
+	}
+	out := make([]any, 0, len(entries)-len(emptied))
+	for i, entry := range entries {
+		if !emptied[i] {
+			out = append(out, entry)
+		}
+	}
+	return out, true
+}
+
+// codexManagedGroupRef is one matcher group carrying a managed action:
+// its index in the event's entries, and whether any of its commands for that
+// action already uses the current shape.
+type codexManagedGroupRef struct {
+	index   int
+	current bool
+}
+
+// codexManagedGroupsByActionKey indexes the matcher groups in entries by the
+// managed actions their commands carry. keys lists each action in first-seen
+// order; each action's groups are in entries order, one ref per group.
+func codexManagedGroupsByActionKey(entries []any, event string) ([]string, map[string][]codexManagedGroupRef) {
+	var keys []string
+	groupsByKey := map[string][]codexManagedGroupRef{}
+	for i, entry := range entries {
+		for _, cmd := range codexHookGroupCommands(entry) {
+			command, _ := cmd["command"].(string)
+			key, ok := codexManagedActionKey(event, command)
+			if !ok {
+				continue
+			}
+			current := codexManagedEntryUsesCurrentShape(cmd)
+			groups := groupsByKey[key]
+			if n := len(groups); n > 0 && groups[n-1].index == i {
+				groups[n-1].current = groups[n-1].current || current
+				continue
+			}
+			if len(groups) == 0 {
+				keys = append(keys, key)
+			}
+			groupsByKey[key] = append(groups, codexManagedGroupRef{index: i, current: current})
+		}
+	}
+	return keys, groupsByKey
+}
+
+// codexManagedCollapseWinner returns the index of the group that keeps an
+// action: the first current-shape group, else the first group.
+func codexManagedCollapseWinner(groups []codexManagedGroupRef) int {
+	for _, g := range groups {
+		if g.current {
+			return g.index
+		}
+	}
+	return groups[0].index
+}
+
+// codexHookGroupCommands returns the command objects in a matcher group's
+// "hooks" array. A value that is not a matcher group yields none.
+func codexHookGroupCommands(entry any) []map[string]any {
+	entryMap, ok := entry.(map[string]any)
+	if !ok {
+		return nil
+	}
+	list, ok := entryMap["hooks"].([]any)
+	if !ok {
+		return nil
+	}
+	var out []map[string]any
+	for _, item := range list {
+		if cmd, ok := item.(map[string]any); ok {
+			out = append(out, cmd)
+		}
+	}
+	return out
+}
+
+// removeCodexManagedActionCommands removes from a matcher group's "hooks"
+// array every command whose managed action for event is key, and reports
+// whether the array is now empty.
+func removeCodexManagedActionCommands(entry any, event, key string) bool {
+	entryMap, ok := entry.(map[string]any)
+	if !ok {
+		return false
+	}
+	list, ok := entryMap["hooks"].([]any)
+	if !ok {
+		return false
+	}
+	kept := make([]any, 0, len(list))
+	for _, item := range list {
+		if cmd, ok := item.(map[string]any); ok {
+			command, _ := cmd["command"].(string)
+			if got, managed := codexManagedActionKey(event, command); managed && got == key {
+				continue
+			}
+		}
+		kept = append(kept, item)
+	}
+	entryMap["hooks"] = kept
+	return len(kept) == 0
+}
+
+// codexManagedActionKey returns a shape-independent identity for a managed
+// Codex command under event: "session-start" for SessionStart, "pre-compact"
+// for PreCompact, and the prompt target ("nudge drain --inject" or
+// "mail check --inject", hook-format suffix ignored) for UserPromptSubmit.
+// Two commands with the same key are the same managed action, whatever their
+// PATH prefix, gc token or hook-run wrapper. ok is false for a command that
+// is not managed for event.
+func codexManagedActionKey(event, command string) (string, bool) {
+	if !codexHookCommandLooksManaged(event, command) {
+		return "", false
+	}
+	switch event {
+	case "SessionStart":
+		return "session-start", true
+	case "PreCompact":
+		return "pre-compact", true
+	case "UserPromptSubmit":
+		_, _, _, args, ok := parseManagedGCCommand(command)
+		if !ok {
+			return "", false
+		}
+		if target, ok := codexManagedPromptTargetArgs(args, ""); ok {
+			return target, true
+		}
+		target, ok := codexManagedPromptTargetArgs(args, "codex")
+		return strings.TrimSuffix(target, " --hook-format codex"), ok
+	default:
+		return "", false
+	}
+}
+
+// codexManagedEntryUsesCurrentShape reports whether v (a command object or a
+// matcher group) carries a managed command already using the current
+// PATH-append prefix and ${GC_BIN:-gc} token (canonicalGCPathPrefixAppend /
+// managedGCBinInvocation), as opposed to a legacy shape. Used by
+// collapseManagedCodexEntries to prefer a current-shape command over a
+// legacy-shape duplicate for the same action. findCodexManagedCommandShape's
+// event-less walk recognizes any of the known managed patterns
+// (codexHookCommandLooksManaged's default case), so this reuses it.
+func codexManagedEntryUsesCurrentShape(entry any) bool {
+	prefix, gcToken, ok := findCodexManagedCommandShape(entry)
+	return ok && prefix == canonicalGCPathPrefixAppend && gcToken == managedGCBinInvocation
 }
 
 func normalizeCodexManagedSessionStartEntry(entry any) bool {

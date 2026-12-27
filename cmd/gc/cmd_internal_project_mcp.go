@@ -42,6 +42,7 @@ func newInternalProjectMCPCmd(stdout, stderr io.Writer) *cobra.Command {
 				fmt.Fprintf(stderr, "gc internal project-mcp: %v\n", err) //nolint:errcheck // best-effort stderr
 				return errExit
 			}
+			applyRegisteredCityName(cfg, cityPath, stderr)
 
 			agent, ok := resolveAgentIdentity(cfg, agentName, currentRigContext(cfg))
 			if !ok {
@@ -116,4 +117,19 @@ func newInternalProjectMCPCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&identity, "identity", "", "concrete agent/session identity for template expansion")
 	cmd.Flags().StringVar(&workdir, "workdir", "", "workdir whose native provider config should be reconciled")
 	return cmd
+}
+
+// applyRegisteredCityName gives cfg the city's supervisor registration name.
+// The supervisor routes by the registered name, which may be an alias that is
+// not on disk, so {{.CityName}} must render with the name the controller uses.
+// A registry read failure is only a warning: it must not block session start.
+func applyRegisteredCityName(cfg *config.City, cityPath string, stderr io.Writer) {
+	entry, registered, err := registeredCityEntry(cityPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc internal project-mcp: warning: reading city registry: %v\n", err) //nolint:errcheck // best-effort stderr
+		return
+	}
+	if registered {
+		applyRuntimeCityIdentity(cfg, entry.EffectiveName())
+	}
 }

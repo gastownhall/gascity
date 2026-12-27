@@ -31,6 +31,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # zlib1g carries CVE-2026-76844 and CVE-2026-85091, fixed in
 # 1:1.3.dfsg+really1.3.1-1+deb13u1 (trixie-security). It is the only installed
 # binary package of its source, so naming it alone is the whole fix.
+#
+# login.defs and passwd carry CVE-2026-150246 (shadow), fixed in
+# 1:4.17.5-0+deb13u1. They are the installed binary packages of the shadow
+# source, so both are named. login is built from util-linux on trixie, not
+# shadow, and is already listed for the util-linux set above.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends --only-upgrade \
     apt \
@@ -49,9 +54,11 @@ RUN apt-get update \
     libudev1 \
     libuuid1 \
     login \
+    login.defs \
     mount \
     openssl \
     openssl-provider-legacy \
+    passwd \
     util-linux \
     zlib1g \
     && apt-get install -y --no-install-recommends \

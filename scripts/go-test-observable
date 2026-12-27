@@ -139,7 +139,15 @@ echo "observable go test: log=$log" >&2
 if [ -n "$log_retention_note" ]; then
   echo "$log_retention_note" >&2
 fi
-echo "observable go test: command=go test -json $*" >&2
+# A cmd/gc shard's -run regex makes this one line about 80 KB, and
+# `gh run view --log` silently stops at a line that long, hiding every result
+# after it. Only the echo is shortened; go test gets the full arguments.
+command_text="$*"
+command_text_max=4096
+if [ "${#command_text}" -gt "$command_text_max" ]; then
+  command_text="${command_text:0:$command_text_max}... [truncated, ${#command_text} characters]"
+fi
+echo "observable go test: command=go test -json $command_text" >&2
 
 print_failure_details() {
   if ! command -v jq >/dev/null 2>&1; then
@@ -309,6 +317,28 @@ print_progress() {
       "\(.Time // "") \(.Action) \(.Test // .Package)"' "$log"
 }
 
+# print_identity names the run, job and checkout this wrapper's results belong
+# to. The SHA comes from the checkout the tests actually run in, never from
+# OBSERVABLE_COMMIT_SHA: a dispatched run checks out an input head, not the ref
+# that started it.
+print_identity() {
+  local checkout_sha
+  checkout_sha="$(git rev-parse HEAD 2>/dev/null)" || checkout_sha=""
+  echo "observable go test: identity: checkout_sha=${checkout_sha:-unknown} run_id=${timing_run_id:-unknown} run_attempt=${timing_run_attempt:-unknown} job=${timing_job:-unknown} shard=${timing_shard_id}" >&2
+}
+
+# print_results retains every terminal test, subtest and package outcome as one
+# line naming its package, so a short pass or a skip is as visible as a failure.
+# The action is upper-cased verbatim: a SKIP is never rendered as a PASS.
+print_results() {
+  command -v jq >/dev/null 2>&1 || return 0
+  jq -r '
+      select(.Action == "pass" or .Action == "fail" or .Action == "skip") |
+      "observable go test: result: \(.Action | ascii_upcase) \(.Package // "")\(if .Test then " " + .Test else "" end)"' "$log"
+}
+
+print_identity
+
 # Capture the product process directly so a failed renderer can never close a
 # downstream pipe and replace the product exit with SIGPIPE. Rendering after
 # completion trades live progress for exact, deterministic status ownership.
@@ -319,6 +349,10 @@ set -e
 
 if ! print_progress; then
   echo "observable go test: warning: progress rendering failed; product result is unchanged" >&2
+fi
+
+if ! print_results; then
+  echo "observable go test: warning: result rendering failed; product result is unchanged" >&2
 fi
 
 # Timing is advisory in this capture-only phase. A missing or malformed
