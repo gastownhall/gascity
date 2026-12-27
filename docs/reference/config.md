@@ -789,6 +789,7 @@ ProviderPatch modifies an existing provider identified by Name.
 | `command` | string |  |  | Command overrides the provider command. |
 | `acp_command` | string |  |  | ACPCommand overrides the provider command for ACP transport sessions. |
 | `args` | []string |  |  | Args overrides the provider args. |
+| `skill_vendors` | []string |  |  | SkillVendors replaces the provider skill vendor list, including an explicit empty list. |
 | `acp_args` | []string |  |  | ACPArgs overrides the provider args for ACP transport sessions. |
 | `args_append` | []string |  |  | ArgsAppend overrides the provider args_append list. |
 | `options_schema_merge` | string |  |  | OptionsSchemaMerge overrides the options_schema merge mode. |
@@ -835,6 +836,7 @@ ProviderSpec defines a named provider's startup parameters.
 | `options_schema` | []ProviderOption |  |  | OptionsSchema declares the configurable options this provider supports. Each option maps to CLI args via its Choices[].FlagArgs field. Serialized via a dedicated DTO (not directly to JSON) so FlagArgs stays server-side. |
 | `upstream_env` | UpstreamEnvBinding |  |  | UpstreamEnv is this harness's serving-env contract (Phase C — the Upstream axis): the env-var NAMES this CLI reads for the model-serving base URL and credential. It lets the resolver render an abstract [upstreams.&lt;name&gt;] onto the right names for this harness, so an upstream preset is portable across harnesses (claude → ANTHROPIC_*, codex → OPENAI_*). |
 | `program_status` | ProgramStatusBinding |  |  | ProgramStatus declares whether this harness's program reports its own state over the OSC 7501 Program Status Protocol and how gc captures the reports. Inert unless [session] program_status is "shadow" or "on". |
+| `skill_vendors` | []string |  |  | SkillVendors names the supported CLI vendors this provider may launch. For example, ["claude", "codex"] delivers skills to both CLI sinks. Names must have a supported skill sink; arbitrary paths are not accepted. Omitted inherits from the base provider, then uses its built-in family. An explicit empty list disables skill materialization. |
 | `print_args` | []string |  |  | PrintArgs are CLI arguments that enable one-shot non-interactive mode. The provider prints its response to stdout and exits. When empty, the provider does not support one-shot invocation. Examples: ["-p"] (claude, gemini), ["exec"] (codex), ["--quiet", "--prompt"] (kimi) |
 | `title_model` | string |  |  | TitleModel is the OptionsSchema model key used for title generation. Resolved via the "model" option in OptionsSchema to get FlagArgs. Defaults to the cheapest/fastest model for each provider. Examples: "haiku" (claude), "o4-mini" (codex), "gemini-2.5-flash" (gemini) |
 | `acp_command` | string |  |  | ACPCommand overrides Command when the session transport is ACP. When empty, Command is used for both tmux and ACP transports. |

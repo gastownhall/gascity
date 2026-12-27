@@ -1805,6 +1805,7 @@ func deepCopyProviderSpec(in ProviderSpec) ProviderSpec {
 	out.OptionDefaults = deepCopyStringMap(in.OptionDefaults)
 	out.OptionsSchema = deepCopyProviderOptions(in.OptionsSchema)
 	out.PrintArgs = append([]string(nil), in.PrintArgs...)
+	out.SkillVendors = cloneStrings(in.SkillVendors)
 	if in.ACPArgs != nil {
 		out.ACPArgs = make([]string, len(in.ACPArgs))
 		copy(out.ACPArgs, in.ACPArgs)

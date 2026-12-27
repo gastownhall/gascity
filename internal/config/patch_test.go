@@ -13,6 +13,27 @@ func ptrStr(s string) *string { return &s }
 func ptrBool(b bool) *bool    { return &b }
 func ptrInt(n int) *int       { return &n }
 
+func TestProviderSkillVendorsPatch(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		for _, vendors := range [][]string{{"codex"}, {}} {
+			cfg := &City{Providers: map[string]ProviderSpec{"launcher": {Command: "launcher", SkillVendors: []string{"claude"}}}}
+			if err := ApplyPatches(cfg, Patches{Providers: []ProviderPatch{{Name: "launcher", Replace: replace, SkillVendors: vendors}}}); err != nil {
+				t.Fatal(err)
+			}
+			got := cfg.Providers["launcher"].SkillVendors
+			if len(got) != len(vendors) || got == nil {
+				t.Fatalf("patched vendors = %#v, want %#v", got, vendors)
+			}
+			if len(vendors) > 0 {
+				vendors[0] = "gemini"
+				if got[0] != "codex" {
+					t.Fatal("patch aliases caller's vendors")
+				}
+			}
+		}
+	}
+}
+
 func TestApplyPatches_AgentSuspend(t *testing.T) {
 	cfg := &City{
 		Agents: []Agent{

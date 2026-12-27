@@ -3066,3 +3066,38 @@ upstream = "groq-prod"
 	}
 	t.Error("worker agent not found")
 }
+
+func TestProviderSkillVendorsIncludeAndCache(t *testing.T) {
+	for _, list := range []string{`["codex"]`, "[]"} {
+		fs := fsys.NewFake()
+		fs.Files["/city/city.toml"] = []byte(`
+include = ["override.toml"]
+[workspace]
+name = "test"
+[providers.launcher]
+base = ""
+command = "launcher"
+skill_vendors = ["claude"]
+`)
+		fs.Files["/city/override.toml"] = []byte("[providers.launcher]\nskill_vendors = " + list)
+		cfg, _, err := LoadWithIncludes(fs, "/city/city.toml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := cfg.Providers["launcher"].SkillVendors
+		if got == nil || (list == "[]" && len(got) != 0) || (list != "[]" && (len(got) != 1 || got[0] != "codex")) {
+			t.Fatalf("include vendors = %#v for %s", got, list)
+		}
+		first, ok := ResolvedProviderCached(cfg, "launcher")
+		if !ok || !reflect.DeepEqual(first.SkillVendors, got) {
+			t.Fatalf("cached vendors = %#v, want %#v", first.SkillVendors, got)
+		}
+		if len(first.SkillVendors) > 0 {
+			first.SkillVendors[0] = "gemini"
+			second, _ := ResolvedProviderCached(cfg, "launcher")
+			if second.SkillVendors[0] != "codex" {
+				t.Fatal("cache poisoned through returned slice")
+			}
+		}
+	}
+}

@@ -17,16 +17,18 @@ func doctorSkillStaticSinks(cityPath string, cfg *config.City) []string {
 	var sinks []string
 	for i := range cfg.Agents {
 		agent := &cfg.Agents[i]
-		provider := effectiveAgentProviderFamily(agent, cfg.Workspace.Provider, cfg.Providers)
-		vendor, ok := materialize.VendorSink(provider)
-		if !ok {
+		provider := effectiveAgentProvider(agent, cfg.Workspace.Provider)
+		vendors, err := materialize.ProviderSinks(provider, cfg.Providers)
+		if err != nil {
 			continue
 		}
 		scopeRoot := resolveAgentScopeRoot(agent, cityPath, cfg.Rigs)
 		if !filepath.IsAbs(scopeRoot) {
 			scopeRoot = filepath.Join(cityPath, scopeRoot)
 		}
-		sinks = append(sinks, filepath.Join(scopeRoot, vendor))
+		for _, vendor := range vendors {
+			sinks = append(sinks, filepath.Join(scopeRoot, vendor))
+		}
 	}
 	return sinks
 }
@@ -75,8 +77,8 @@ func doctorLiveSessionSinkCandidates(cityPath string, cfg *config.City) func() [
 			if info.WorkDir == "" {
 				continue
 			}
-			vendor, ok := materialize.VendorSink(info.Provider)
-			if !ok {
+			vendors, err := materialize.ProviderSinks(info.Provider, cfg.Providers)
+			if err != nil {
 				continue
 			}
 			agent := findSessionAgentByTemplate(cfg, resolvedSessionTemplateInfo(info, cfg))
@@ -86,12 +88,14 @@ func doctorLiveSessionSinkCandidates(cityPath string, cfg *config.City) func() [
 			// every live sink scanned regardless of scope-root equality.
 			// The missing-sink check cannot flag that case, since a
 			// directory is never "missing" relative to itself.
-			out = append(out, doctorLiveSessionSinkCandidate{
-				SessionName: info.SessionName,
-				SessionSink: filepath.Join(info.WorkDir, vendor),
-				ScopeSink:   doctorAgentScopeSink(cityPath, cfg, agent, vendor),
-				Agent:       agent,
-			})
+			for _, vendor := range vendors {
+				out = append(out, doctorLiveSessionSinkCandidate{
+					SessionName: info.SessionName,
+					SessionSink: filepath.Join(info.WorkDir, vendor),
+					ScopeSink:   doctorAgentScopeSink(cityPath, cfg, agent, vendor),
+					Agent:       agent,
+				})
+			}
 		}
 		return out
 	}

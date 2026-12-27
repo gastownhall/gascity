@@ -41,6 +41,11 @@ func (c *SkillCollisionCheck) Run(_ *CheckContext) *CheckResult {
 		return r
 	}
 
+	if err := validation.ValidateSkillVendors(c.cfg); err != nil {
+		r.Status = StatusError
+		r.Message = err.Error()
+		return r
+	}
 	collisions := validation.ValidateSkillCollisions(c.cfg)
 	if len(collisions) == 0 {
 		r.Status = StatusOK

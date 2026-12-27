@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/materialize"
 )
 
@@ -949,5 +950,125 @@ func TestSharedCatalogSnapshotFrontmatterNameCompatibility(t *testing.T) {
 	want.Entries[0].FrontmatterName = ""
 	if !reflect.DeepEqual(decoded, want) {
 		t.Fatalf("pre-FrontmatterName snapshot decoded = %+v, want %+v", decoded, want)
+	}
+}
+
+// The wrapper may pick either CLI at launch; both startup paths must refresh
+// both sinks, including links to a retired pack cache, without claiming user data.
+func TestWrapperSkillVendorsRefreshBothSinks(t *testing.T) {
+	for _, stage1 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stage1=%v", stage1), func(t *testing.T) {
+			clearGCEnv(t)
+			t.Setenv("GC_HOME", t.TempDir())
+			city, work := t.TempDir(), t.TempDir()
+			standalone := ""
+			cfg := &config.City{
+				Session:   config.SessionConfig{Provider: "tmux"},
+				Providers: map[string]config.ProviderSpec{"launcher": {Base: &standalone, Command: "launcher", SkillVendors: []string{"claude", "codex", "pi"}}},
+				Agents:    []config.Agent{{Name: "worker", Scope: "city", Provider: "launcher"}},
+			}
+			if stage1 {
+				work = city
+			}
+			var stdout, stderr bytes.Buffer
+			run := func() {
+				t.Helper()
+				var err error
+				if stage1 {
+					err = runStage1SkillMaterialization(city, cfg, &stderr)
+				} else {
+					err = materializeSkillsIntoWorkdir(cfg, &cfg.Agents[0], city, work, nil, &stdout, &stderr)
+				}
+				if err != nil {
+					t.Fatalf("materialize: %v; %s", err, stderr.String())
+				}
+			}
+			oldRoot := filepath.Join(t.TempDir(), "old-cache", "skills")
+			cfg.PackSkillsDir = oldRoot
+			writeSkillSource(t, filepath.Join(oldRoot, "plan"))
+			writeSkillSource(t, filepath.Join(oldRoot, "retired"))
+			run()
+			userRoot := t.TempDir()
+			writeSkillSource(t, filepath.Join(userRoot, "notes"))
+			for _, sink := range []string{".claude/skills", ".agents/skills"} {
+				dir := filepath.Join(work, sink)
+				if err := os.Symlink(filepath.Join(userRoot, "notes"), filepath.Join(dir, "user-link")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "user-file"), []byte("keep"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.RemoveAll(filepath.Dir(oldRoot)); err != nil {
+				t.Fatal(err)
+			}
+			cfg.PackSkillsDir = filepath.Join(t.TempDir(), "new-cache", "skills")
+			writeSkillSource(t, filepath.Join(cfg.PackSkillsDir, "plan"))
+			run()
+			for _, sink := range []string{".claude/skills", ".agents/skills"} {
+				dir := filepath.Join(work, sink)
+				target, err := os.Readlink(filepath.Join(dir, "plan"))
+				if err != nil || target != filepath.Join(cfg.PackSkillsDir, "plan") {
+					t.Errorf("plan target = %q, %v", target, err)
+				}
+				if _, err := os.Lstat(filepath.Join(dir, "retired")); !os.IsNotExist(err) {
+					t.Errorf("retired link remains: %v", err)
+				}
+				if b, err := os.ReadFile(filepath.Join(dir, "user-file")); err != nil || string(b) != "keep" {
+					t.Errorf("user file changed: %q %v", b, err)
+				}
+				target, err = os.Readlink(filepath.Join(dir, "user-link"))
+				if err != nil || target != filepath.Join(userRoot, "notes") {
+					t.Errorf("user link changed: %q %v", target, err)
+				}
+				entries, err := os.ReadDir(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, e := range entries {
+					if e.Type()&os.ModeSymlink != 0 {
+						if _, err := os.Stat(filepath.Join(dir, e.Name())); err != nil {
+							t.Errorf("dangling link %s: %v", e.Name(), err)
+						}
+					}
+				}
+			}
+			if stage1 && len(stage1SkillRequests(city, cfg, &stderr)) != 2 {
+				t.Fatal("shared codex/pi sink was not deduplicated")
+			}
+		})
+	}
+}
+
+func TestWrapperSkillVendorsContinueAfterSinkFailure(t *testing.T) {
+	clearGCEnv(t)
+	t.Setenv("GC_HOME", t.TempDir())
+	for _, stage1 := range []bool{false, true} {
+		city := t.TempDir()
+		writeSkillSource(t, filepath.Join(city, "skills", "plan"))
+		if err := os.WriteFile(filepath.Join(city, ".claude"), []byte("user file blocking sink"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		standalone := ""
+		cfg := &config.City{PackSkillsDir: filepath.Join(city, "skills"), Providers: map[string]config.ProviderSpec{"launcher": {Base: &standalone, SkillVendors: []string{"claude", "codex"}}}, Agents: []config.Agent{{Name: "worker", Scope: "city", Provider: "launcher"}}}
+		var stdout, stderr bytes.Buffer
+		if stage1 {
+			_ = runStage1SkillMaterialization(city, cfg, &stderr)
+		} else if err := materializeSkillsIntoWorkdir(cfg, &cfg.Agents[0], city, city, nil, &stdout, &stderr); err == nil {
+			t.Error("expected failure for blocked sink")
+		}
+		if _, err := os.Stat(filepath.Join(city, ".agents", "skills", "plan", "SKILL.md")); err != nil {
+			t.Errorf("second sink not materialized: %v; stderr: %s", err, stderr.String())
+		}
+		if stderr.Len() == 0 {
+			t.Error("sink failure was not reported")
+		}
+	}
+}
+
+func TestWrapperSkillVendorsInvalidSettingRefused(t *testing.T) {
+	cfg := &config.City{Providers: map[string]config.ProviderSpec{"launcher": {SkillVendors: []string{"cursor"}}}}
+	if err := checkSkillCollisions(cfg, t.TempDir()); err == nil || !strings.Contains(err.Error(), "launcher") || !strings.Contains(err.Error(), "claude") {
+		t.Fatalf("bad vendor setting = %v", err)
 	}
 }

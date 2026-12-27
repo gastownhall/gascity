@@ -7392,6 +7392,15 @@
           },
           "Replace": {
             "type": "boolean"
+          },
+          "SkillVendors": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -7400,6 +7409,7 @@
           "Command",
           "ACPCommand",
           "Args",
+          "SkillVendors",
           "ACPArgs",
           "ArgsAppend",
           "OptionsSchemaMerge",

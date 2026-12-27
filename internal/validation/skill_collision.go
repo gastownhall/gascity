@@ -44,11 +44,30 @@ type SkillCollision struct {
 	AgentNames []string
 }
 
+// ValidateSkillVendors rejects unsupported provider skill_vendors declarations,
+// including declarations on providers that currently have no agents.
+func ValidateSkillVendors(cfg *config.City) error {
+	if cfg == nil {
+		return nil
+	}
+	names := make([]string, 0, len(cfg.Providers))
+	for name := range cfg.Providers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if _, err := materialize.ProviderSinks(name, cfg.Providers); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ValidateSkillCollisions groups agents by (scope-root, resolved sink),
 // builds the multi-map agent-local-skill-name → [agent-names], and
 // returns one SkillCollision entry per name with more than one agent.
 // Returns nil when there are no collisions. The sink comes from
-// materialize.VendorSink, so this gate stays in step with what the
+// materialize.ProviderSinks, so this gate stays in step with what the
 // materializer actually writes — including providers that share a sink.
 //
 // Scope-root derivation mirrors the spec:
@@ -94,12 +113,13 @@ func ValidateSkillCollisions(cfg *config.City) []SkillCollision {
 		if vendor == "" {
 			vendor = cfg.Workspace.Provider
 		}
+		sinks, err := materialize.ProviderSinks(vendor, cfg.Providers)
+		if err != nil || len(sinks) == 0 {
+			// ValidateSkillVendors reports invalid declarations before this pass.
+			continue
+		}
 		if family := config.BuiltinFamily(vendor, cfg.Providers); family != "" {
 			vendor = family
-		}
-		sink, ok := materialize.VendorSink(vendor)
-		if !ok {
-			continue
 		}
 
 		scope := scopeRootFor(a, rigPath)
@@ -114,19 +134,21 @@ func ValidateSkillCollisions(cfg *config.City) []SkillCollision {
 			continue
 		}
 
-		key := bucketKey{scope: scope, sink: sink}
-		bucket := buckets[key]
-		if bucket == nil {
-			bucket = make(map[string]map[string]string)
-			buckets[key] = bucket
-		}
-		for _, name := range names {
-			agents := bucket[name]
-			if agents == nil {
-				agents = make(map[string]string)
-				bucket[name] = agents
+		for _, sink := range sinks {
+			key := bucketKey{scope: scope, sink: sink}
+			bucket := buckets[key]
+			if bucket == nil {
+				bucket = make(map[string]map[string]string)
+				buckets[key] = bucket
 			}
-			agents[a.QualifiedName()] = vendor
+			for _, name := range names {
+				agents := bucket[name]
+				if agents == nil {
+					agents = make(map[string]string)
+					bucket[name] = agents
+				}
+				agents[a.QualifiedName()] = vendor
+			}
 		}
 	}
 

@@ -127,3 +127,11 @@ func TestSkillCollisionCheck_NilCfg(t *testing.T) {
 		t.Fatalf("nil cfg should yield OK, got %v (msg=%q)", res.Status, res.Message)
 	}
 }
+
+func TestSkillCollisionCheckRejectsInvalidSkillVendor(t *testing.T) {
+	cfg := &config.City{Providers: map[string]config.ProviderSpec{"launcher": {SkillVendors: []string{"cursor"}}}}
+	result := NewSkillCollisionCheck(cfg, t.TempDir()).Run(nil)
+	if result.Status != StatusError || !strings.Contains(result.Message, "launcher") || !strings.Contains(result.Message, "allowed names") {
+		t.Fatalf("invalid declaration check = %+v", result)
+	}
+}

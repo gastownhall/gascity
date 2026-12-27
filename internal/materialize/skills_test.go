@@ -1640,3 +1640,52 @@ func TestRunDryRunPlansMissingSinkAndLegacyStub(t *testing.T) {
 		t.Fatalf("DryRun created the sink, stat err = %v", err)
 	}
 }
+
+func TestProviderSinks(t *testing.T) {
+	standalone, base := "", "provider:launcher"
+	providers := map[string]config.ProviderSpec{
+		"launcher": {Base: &standalone, Command: "launcher", SkillVendors: []string{"codex", "claude", "pi"}},
+		"child":    {Base: &base},
+		"custom":   {Base: &standalone, Command: "custom"},
+		"wrapped":  {Base: func() *string { s := "builtin:claude"; return &s }()},
+	}
+	for _, tc := range []struct {
+		name string
+		want []string
+	}{
+		{"launcher", []string{".agents/skills", ".claude/skills"}},
+		{"child", []string{".agents/skills", ".claude/skills"}},
+		{"wrapped", []string{".claude/skills"}},
+		{"custom", nil},
+		{"unknown", nil},
+		{"claude", []string{".claude/skills"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ProviderSinks(tc.name, providers)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("sinks = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	for _, vendor := range SupportedVendors() {
+		got, err := ProviderSinks(vendor, nil)
+		want, _ := VendorSink(vendor)
+		if err != nil || !reflect.DeepEqual(got, []string{want}) {
+			t.Errorf("builtin %s = %v, %v", vendor, got, err)
+		}
+	}
+	for _, invalid := range []string{"missing-vendor", "cursor", "../skills", ""} {
+		providers["invalid"] = config.ProviderSpec{Base: &standalone, SkillVendors: []string{invalid}}
+		_, err := ProviderSinks("invalid", providers)
+		if err == nil || !strings.Contains(err.Error(), "invalid") || !strings.Contains(err.Error(), strings.Join(SupportedVendors(), ", ")) {
+			t.Errorf("bad vendor %q: %v", invalid, err)
+		}
+	}
+	providers["child"] = config.ProviderSpec{Base: &base, SkillVendors: []string{}}
+	if got, err := ProviderSinks("child", providers); len(got) != 0 || err != nil {
+		t.Errorf("explicit empty override = %v, %v", got, err)
+	}
+}
