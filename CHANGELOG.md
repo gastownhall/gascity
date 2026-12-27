@@ -1688,6 +1688,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Opening a hosted (http) bead store now rides out a brief overload.** When
+  the store or a gateway in front of it answered the open with a 503 ("busy",
+  "unavailable", the request was not sent), and that outlasted the beads
+  library's own short retry, a one-shot command (`gc ready`, `gc bd`, an order
+  or hook script) exited 1 and the order dispatcher skipped the order for the
+  tick. gc now retries such a refusal up to three more times, with jittered
+  backoff (0.5-1s, 1-2s, 2-4s, raised to a Retry-After of at most 4s), within
+  15s and the caller's deadline, and logs once how the open ended. A 4xx, any
+  other error, and a local Dolt open are not retried.
+
 - **gc commands on a split city no longer each re-read the whole work store
   when the controller's containment lease is unavailable.** A one-shot command
   (a hook, `gc ready`, `gc prime`, an order) that could not use the lease, for
