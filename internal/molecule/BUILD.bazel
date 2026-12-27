@@ -61,6 +61,7 @@ go_test(
         "//internal/fsys",
         "//internal/rollout/gate",
         "//internal/testenv",
+        "@com_github_steveyegge_beads//issueops",
     ],
 )
 

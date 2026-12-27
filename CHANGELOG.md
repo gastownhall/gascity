@@ -2481,6 +2481,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Suspending a session shortly after it woke keeps its conversation.** An
   operator, idle or `gc stop` suspend no longer counts as a rapid crash or
   churn that cleared `session_key`, so the next wake resumes. (thanks @csells)
+- **Formulas run on a bead store that does not offer a batch apply.** gc
+  creates a formula's beads in one all-or-nothing `bd create --graph`, which
+  needs the server's `issues.batchApply` capability. A Beads Cloud project does
+  not advertise it, so the write was refused, and `mol-do-work` (the default
+  sling formula) and every other formula failed there; `--no-formula` was the
+  only way to sling. When the graph is refused for that reason, gc now creates
+  the same beads one at a time and wires the edges the graph apply would have
+  written. It still tries the batch apply first, so a store that offers it
+  keeps the atomic write. A server that offers `issues.batchApply` but caps a
+  batch at 100 items (no `issues.batchApplyLarge`) refused a larger plan
+  outright before; such a plan is now also created one bead at a time.
+  - If creating the beads one at a time fails part way, gc removes what it
+    created: it deletes the beads where the server serves deletes, and
+    otherwise closes them as a failed workflow (`molecule_failed`,
+    `gc.outcome=skipped`). A bead a worker claimed in the meantime, or one gc
+    can neither delete nor close, is left in place and marked
+    `molecule_failed`.
+  - A refusal that follows a timed-out graph apply is still reported rather
+    than answered, because the timed-out attempt may have committed.
+  - Fan-out fragments fall back the same way; a fragment bead the rollback
+    closes is marked as a partial fragment, so the retry builds it afresh. A
+    Ralph retry falls back to the append gc uses for stores without a graph
+    apply, which copies blocking edges only; one that fails part way is
+    discarded and redone on the next pass, as before.
 
 - **gc-spawned bd keeps `BEADS_HTTP_TOKEN_COMMAND`.** gc strips every
   inherited variable whose name contains `TOKEN` before it runs bd, and
