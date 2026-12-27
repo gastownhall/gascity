@@ -20,7 +20,9 @@ import (
 // production ACP provider does scan, see internal/runtime/acp/proctable.go).
 // The embedded provider still runs the agent, writes the capture, nudges and
 // stops; only CanScanProcessTable changes. Without it the pre-start orphan
-// scan would hit the native Windows scanner, which refuses to run unelevated,
+// scan would reach the native Windows scanner, which by design refuses to
+// scan the live process table under go test
+// (internal/runtime/proctable/scan_windows.go, gastownhall/gascity#2839),
 // and fail every Start for a reason unrelated to transcript discovery.
 type acpWithoutProcessScan struct{ *acp.Provider }
 

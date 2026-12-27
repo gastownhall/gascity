@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // composeAgentEnv, set in the environment of the process the ACP provider
@@ -28,7 +30,7 @@ func composeFakeACPAgentCommand() string {
 	if err != nil {
 		return "throw 'cannot locate the test binary to serve as the compose ACP agent'"
 	}
-	return fmt.Sprintf("$env:%s = '1'; & '%s'", composeAgentEnv, strings.ReplaceAll(exe, "'", "''"))
+	return fmt.Sprintf("$env:%s = '1'; & %s", composeAgentEnv, runtime.ShellQuote(exe))
 }
 
 func init() {
