@@ -2268,11 +2268,11 @@ func TestEffectiveRoutedPoolQueryDefault(t *testing.T) {
 	out := runShellWithFakeBd(t, got, nil, `#!/bin/sh
 set -eu
 case "$*" in
-  ready*"--metadata-field gc.routed_to=hello-world/worker"*) printf '[{"id":"routed-pool"}]' ;;
+  ready*"--metadata-field gc.routed_to=hello-world/worker"*) printf '[{"id":"routed-pool","metadata":{"gc.routed_to":"hello-world/worker"}}]' ;;
   *) printf '[]' ;;
 esac
 `)
-	if strings.TrimSpace(out) != `[{"id":"routed-pool"}]` {
+	if strings.TrimSpace(out) != `[{"id":"routed-pool","metadata":{"gc.routed_to":"hello-world/worker"}}]` {
 		t.Fatalf("EffectiveRoutedPoolQuery() output = %q, want routed pool work", out)
 	}
 }
@@ -2460,14 +2460,14 @@ case "$*" in
     printf '[]'
     ;;
   *"ready --metadata-field gc.routed_to=gascity/workflow-control"*"--unassigned"*"--exclude-type=epic"*"--json"*"--limit=20"*)
-    printf '[{"id":"ga-legacy-route"}]'
+    printf '[{"id":"ga-legacy-route","metadata":{"gc.routed_to":"gascity/workflow-control"}}]'
     ;;
   *)
     printf '[]'
     ;;
 esac
 `)
-	if got, want := strings.TrimSpace(out), `[{"id":"ga-legacy-route"}]`; got != want {
+	if got, want := strings.TrimSpace(out), `[{"id":"ga-legacy-route","metadata":{"gc.routed_to":"gascity/workflow-control"}}]`; got != want {
 		t.Fatalf("legacy routed work query output = %q, want %q", got, want)
 	}
 }
@@ -2489,7 +2489,7 @@ func TestEffectiveWorkQueryRoutedQueueUsesNativeCanonicalSortAcrossReadyTiers(t 
 set -eu
 case "$*" in
   "ready --metadata-field gc.routed_to=hello-world/worker --unassigned --exclude-type=epic --exclude-label hold:mayor --exclude-label hold:external --exclude-label human --json --limit=20")
-    printf '[{"id":"served-no-history","priority":2,"created_at":"2026-05-20T06:09:30Z","no_history":true}]'
+    printf '[{"id":"served-no-history","metadata":{"gc.routed_to":"hello-world/worker"},"priority":2,"created_at":"2026-05-20T06:09:30Z","no_history":true}]'
     ;;
   *)
     printf '[]'
@@ -2538,7 +2538,7 @@ func TestEffectiveWorkQueryRoutedQueueRidesReaderPriorityOrder(t *testing.T) {
 set -eu
 case "$*" in
   "ready --metadata-field gc.routed_to=hello-world/worker --unassigned --exclude-type=epic --exclude-label hold:mayor --exclude-label hold:external --exclude-label human --json --limit=20")
-    printf '[{"id":"newer-p0","priority":0,"created_at":"2026-05-21T06:09:30Z"},{"id":"older-p2","priority":2,"created_at":"2026-05-20T06:09:30Z"}]'
+    printf '[{"id":"newer-p0","metadata":{"gc.routed_to":"hello-world/worker"},"priority":0,"created_at":"2026-05-21T06:09:30Z"},{"id":"older-p2","metadata":{"gc.routed_to":"hello-world/worker"},"priority":2,"created_at":"2026-05-20T06:09:30Z"}]'
     ;;
   *)
     printf '[]'
@@ -2724,10 +2724,10 @@ set -eu
 case "$*" in
   *"--exclude-type=epic"*"--metadata-field gc.routed_to=hello-world/worker"*|\
   *"--metadata-field gc.routed_to=hello-world/worker"*"--exclude-type=epic"*)
-    printf '[{"id":"leaf-child","issue_type":"task"}]'
+    printf '[{"id":"leaf-child","issue_type":"task","metadata":{"gc.routed_to":"hello-world/worker"}}]'
     ;;
   *"--metadata-field gc.routed_to=hello-world/worker"*)
-    printf '[{"id":"parent-epic","issue_type":"epic"}]'
+    printf '[{"id":"parent-epic","issue_type":"epic","metadata":{"gc.routed_to":"hello-world/worker"}}]'
     ;;
   *)
     printf '[]'
@@ -2753,7 +2753,7 @@ func TestEffectiveWorkQueryClaimsRoutedToRoot(t *testing.T) {
 set -eu
 case "$*" in
   *"--metadata-field gc.routed_to=hello-world/worker"*)
-    printf '[{"id":"routed-root","issue_type":"workflow"}]'
+    printf '[{"id":"routed-root","issue_type":"workflow","metadata":{"gc.routed_to":"hello-world/worker"}}]'
     ;;
   *) printf '[]' ;;
 esac
@@ -2776,7 +2776,7 @@ case "$*" in
     ;;
   *"--metadata-field gc.run_target=hello-world/worker"*"--metadata-field gc.kind=workflow"*|\
   *"--metadata-field gc.kind=workflow"*"--metadata-field gc.run_target=hello-world/worker"*)
-    printf '[{"id":"legacy-root","issue_type":"workflow"}]'
+    printf '[{"id":"legacy-root","issue_type":"workflow","metadata":{"gc.kind":"workflow","gc.run_target":"hello-world/worker"}}]'
     ;;
   *) printf '[]' ;;
 esac
@@ -2818,7 +2818,7 @@ func TestEffectivePoolDemandQueryCountsRoutedTo(t *testing.T) {
 set -eu
 case "$*" in
   *"--metadata-field gc.routed_to=hello-world/worker"*)
-    printf '[{"id":"a"},{"id":"b"}]'
+    printf '[{"id":"a","metadata":{"gc.routed_to":"hello-world/worker"}},{"id":"b","metadata":{"gc.routed_to":"hello-world/worker"}}]'
     ;;
   *)
     printf '[]'
@@ -2836,12 +2836,12 @@ func TestEffectivePoolDemandQueryDoesNotCountStructuralLatches(t *testing.T) {
 	}
 	a := Agent{Name: "worker", Dir: "hello-world"}
 	rows := `[
-{"id":"expanded","metadata":{"gc.kind":"workflow","gc.workflow_expanded":"true"}},
-{"id":"scope","metadata":{"gc.kind":"scope"}},
-{"id":"spec","metadata":{"gc.kind":"spec"}},
-{"id":"spaced","metadata":{"gc.kind":" workflow ","gc.workflow_expanded":" true "}},
-{"id":"root-only","metadata":{"gc.kind":"workflow"}},
-{"id":"worker"}
+{"id":"expanded","metadata":{"gc.routed_to":"hello-world/worker","gc.kind":"workflow","gc.workflow_expanded":"true"}},
+{"id":"scope","metadata":{"gc.routed_to":"hello-world/worker","gc.kind":"scope"}},
+{"id":"spec","metadata":{"gc.routed_to":"hello-world/worker","gc.kind":"spec"}},
+{"id":"spaced","metadata":{"gc.routed_to":"hello-world/worker","gc.kind":" workflow ","gc.workflow_expanded":" true "}},
+{"id":"root-only","metadata":{"gc.routed_to":"hello-world/worker","gc.kind":"workflow"}},
+{"id":"worker","metadata":{"gc.routed_to":"hello-world/worker"}}
 ]`
 	out := runShellWithFakeBd(t, a.EffectivePoolDemandQuery(), map[string]string{"DEMAND_ROWS": rows}, `#!/bin/sh
 set -eu
@@ -2866,7 +2866,7 @@ case "$*" in
     ;;
   *"--metadata-field gc.run_target=hello-world/worker"*"--metadata-field gc.kind=workflow"*|\
   *"--metadata-field gc.kind=workflow"*"--metadata-field gc.run_target=hello-world/worker"*)
-    printf '[{"id":"legacy-root"}]'
+    printf '[{"id":"legacy-root","metadata":{"gc.kind":"workflow","gc.run_target":"hello-world/worker"}}]'
     ;;
   *)
     printf '[]'
@@ -3036,11 +3036,11 @@ func TestEffectivePoolDemandQueryDedupsMigrationOverlap(t *testing.T) {
 set -eu
 case "$*" in
   *"--metadata-field gc.routed_to=hello-world/worker"*)
-    printf '[{"id":"same-root"}]'
+    printf '[{"id":"same-root","metadata":{"gc.routed_to":"hello-world/worker"}}]'
     ;;
   *"--metadata-field gc.run_target=hello-world/worker"*"--metadata-field gc.kind=workflow"*|\
   *"--metadata-field gc.kind=workflow"*"--metadata-field gc.run_target=hello-world/worker"*)
-    printf '[{"id":"same-root"}]'
+    printf '[{"id":"same-root","metadata":{"gc.kind":"workflow","gc.run_target":"hello-world/worker"}}]'
     ;;
   *)
     printf '[]'
@@ -3098,16 +3098,16 @@ func TestPoolDemandAndWorkQueryAgreeOnRoutedSemantics(t *testing.T) {
 			name:           "one routed unassigned bead",
 			agent:          Agent{Name: "worker", Dir: "foundations"},
 			target:         "foundations/worker",
-			bdReadyOutput:  `[{"id":"fo-routed"}]`,
-			wantWorkQuery:  `[{"id":"fo-routed"}]`,
+			bdReadyOutput:  `[{"id":"fo-routed","metadata":{"gc.routed_to":"foundations/worker"}}]`,
+			wantWorkQuery:  `[{"id":"fo-routed","metadata":{"gc.routed_to":"foundations/worker"}}]`,
 			wantDemandZero: false,
 		},
 		{
 			name:           "ephemeral wisp routed work",
 			agent:          Agent{Name: "worker", Dir: "foundations"},
 			target:         "foundations/worker",
-			bdReadyOutput:  `[{"id":"fo-wisp","type":"wisp"}]`,
-			wantWorkQuery:  `[{"id":"fo-wisp","type":"wisp"}]`,
+			bdReadyOutput:  `[{"id":"fo-wisp","metadata":{"gc.routed_to":"foundations/worker"},"type":"wisp"}]`,
+			wantWorkQuery:  `[{"id":"fo-wisp","metadata":{"gc.routed_to":"foundations/worker"},"type":"wisp"}]`,
 			wantDemandZero: false,
 		},
 		{
@@ -3118,8 +3118,8 @@ func TestPoolDemandAndWorkQueryAgreeOnRoutedSemantics(t *testing.T) {
 				PoolName: "foundations/worker",
 			},
 			target:         "foundations/worker",
-			bdReadyOutput:  `[{"id":"fo-routed"}]`,
-			wantWorkQuery:  `[{"id":"fo-routed"}]`,
+			bdReadyOutput:  `[{"id":"fo-routed","metadata":{"gc.routed_to":"foundations/worker"}}]`,
+			wantWorkQuery:  `[{"id":"fo-routed","metadata":{"gc.routed_to":"foundations/worker"}}]`,
 			wantDemandZero: false,
 		},
 	}

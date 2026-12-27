@@ -3382,6 +3382,10 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 		result[i] = issues[i].toBead()
 	}
 	s.noteInlineDependencyProjection(issues, result)
+	// The caller's applyListQuery cuts the metadata filter exactly; a row
+	// outside the --metadata-field pairs this read sent is the server
+	// ignoring them, and is reported once.
+	s.noteServerFilterDrops(countOutsideMetadata(result, serverQuery.Metadata), serverQuery.Metadata, false)
 	if parseErr != nil {
 		return result, &PartialResultError{Op: "bd list", Err: parseErr}, nil
 	}
@@ -3889,6 +3893,12 @@ func (s *BdStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 			continue
 		}
 		if q.Assignee != "" && bead.Assignee != q.Assignee {
+			continue
+		}
+		// The advisory predicates are not sent to bd (bdReadyArgs), so they
+		// are applied here, before the limit, and a drop is not a server
+		// defect to report.
+		if !readyPushedPredicatesMatch(bead, q.Unassigned, q.MetadataEquals) {
 			continue
 		}
 		candidates = append(candidates, bead)

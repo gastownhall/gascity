@@ -245,6 +245,8 @@ func (s *NativeDoltStore) list(query ListQuery, retry func(func(context.Context,
 		}
 		var beads []Bead
 		seen := make(map[string]bool)
+		outside := 0
+		var pushed []map[string]string
 		for _, req := range plan {
 			if req.IssueType != "" && s.typePushdownOff.Load() {
 				req.IssueType = ""
@@ -268,6 +270,13 @@ func (s *NativeDoltStore) list(query ListQuery, retry func(func(context.Context,
 					}
 					seen[bead.ID] = true
 				}
+				if len(req.MetadataFields) > 0 && !matchesMetadata(bead, req.MetadataFields) {
+					// ApplyListQuery below drops the row; counted here only
+					// because the request pushed the filter it fails, and
+					// after the fan-out de-dupe so a row counts once.
+					outside++
+					pushed = append(pushed, req.MetadataFields)
+				}
 				beads = append(beads, bead)
 			}
 		}
@@ -279,6 +288,7 @@ func (s *NativeDoltStore) list(query ListQuery, retry func(func(context.Context,
 			sortBeadsNativeListDefaultOrder(beads)
 		}
 		out = ApplyListQuery(beads, query)
+		s.noteServerFilterDrops(outside, metadataKeys(pushed...), false)
 		return nil
 	})
 	s.listCounters.commit(tally)
@@ -397,10 +407,18 @@ func (s *NativeDoltStore) readyPage(ctx context.Context, storage beadslib.Storag
 	now := time.Now().UTC()
 	var beads []Bead
 	seen := make(map[string]bool, len(page.Items))
+	outside := 0
 	for _, row := range page.Items {
 		bead, err := beadFromNativeIssueRow(row)
 		if err != nil {
 			return nil, false, err
+		}
+		// The predicates req pushed are re-applied before anything counts the
+		// row, so ReadyOrdered's limit is filled with rows that satisfy them
+		// and grows its page past the rows a filter-ignoring server returned.
+		if !readyPushedPredicatesMatch(bead, req.Unassigned, req.MetadataFields) {
+			outside++
+			continue
 		}
 		if !IsReadyCandidateForTier(bead, now, q.TierMode) || seen[bead.ID] {
 			continue
@@ -408,6 +426,7 @@ func (s *NativeDoltStore) readyPage(ctx context.Context, storage beadslib.Storag
 		seen[bead.ID] = true
 		beads = append(beads, bead)
 	}
+	s.noteServerFilterDrops(outside, req.MetadataFields, req.Unassigned)
 	beads, err = s.filterReadyByWorkOutcome(ctx, storage, beads)
 	if err != nil {
 		return nil, false, err
@@ -1064,4 +1083,14 @@ func nativeReadNotFound(id string, err error) error {
 		return fmt.Errorf("bead %q: %w: %w", id, ErrNotFound, err)
 	}
 	return nativeStoreError(id, err)
+}
+
+// noteServerFilterDrops records that a read re-filtered dropped rows outside
+// the metadata or unassigned predicates it pushed. The first drop on this store
+// logs one warning (serverFilterGuard); a read that dropped nothing is silent.
+func (s *NativeDoltStore) noteServerFilterDrops(dropped int, metadata map[string]string, unassigned bool) {
+	if dropped == 0 || !s.serverFilter.claim() {
+		return
+	}
+	s.listLogger().Warn(serverFilterWarning(s.idPrefix, dropped, metadata, unassigned), "prefix", s.idPrefix)
 }
