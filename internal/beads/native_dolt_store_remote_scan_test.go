@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/testutil"
 	beadslib "github.com/steveyegge/beads"
 	"github.com/steveyegge/beads/issueops"
 )
@@ -113,7 +114,7 @@ func TestLibraryExtensionNarrowedReadsKeepTheReadBudget(t *testing.T) {
 		"filtered":  {Status: "in_progress", IncludeClosed: true, TierMode: TierBoth, AllowScan: true},
 		"limited":   {Limit: 1, IncludeClosed: true, TierMode: TierBoth, AllowScan: true},
 		"open only": {TierMode: TierBoth, AllowScan: true, SkipLabels: true},
-		"labelled":  {Label: "gc:session", IncludeClosed: true},
+		"labeled":   {Label: "gc:session", IncludeClosed: true},
 	}
 	for name, query := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -153,8 +154,22 @@ func TestLibraryExtensionWholeLedgerReadStillGivesUpOnAFailingStore(t *testing.T
 	store.readRetryBudgetOverride = 50 * time.Millisecond
 	store.reopen = func(context.Context) (beadslib.Storage, error) { return failing, nil }
 
+	// The bound below is the assertion itself (the census is given up on
+	// soon after the read budget, not at the whole-ledger deadline), so the
+	// listing runs beside it rather than taking the whole package down with
+	// a timeout when the retry window is missing.
 	started := time.Now()
-	_, err := store.List(remoteScanCensusQuery)
+	done := make(chan error, 1)
+	go func() {
+		_, err := store.List(remoteScanCensusQuery)
+		done <- err
+	}()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(3 * testutil.GoroutineRaceTimeout):
+		t.Fatalf("a census of a store whose every listing fails was still retrying after %s (%d attempts): the retry window does not bound it", 3*testutil.GoroutineRaceTimeout, attempts.Load())
+	}
 	elapsed := time.Since(started)
 	if err == nil {
 		t.Fatal("a census of a store whose every listing fails succeeded")
@@ -171,7 +186,7 @@ func TestLibraryExtensionWholeLedgerReadStillGivesUpOnAFailingStore(t *testing.T
 	if n := attempts.Load(); n < 2 || n > 3 {
 		t.Fatalf("the failing census was attempted %d times, want a retry or two inside the read budget's window", n)
 	}
-	if elapsed > 30*time.Second {
+	if elapsed > 3*testutil.GoroutineRaceTimeout {
 		t.Fatalf("the failing census took %s, want it given up on shortly after the read budget", elapsed)
 	}
 }

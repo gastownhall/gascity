@@ -296,11 +296,14 @@ func lockContainmentVerdict(target infraBindingTarget, wait time.Duration) (rele
 	if err != nil {
 		return nil, false
 	}
+	// A wait that is not positive is one attempt, never filelock's blocking
+	// wait, which a zero Timeout would otherwise ask for.
 	lock, err := filelock.Acquire(f, filelock.Options{
-		Mode:       filelock.Exclusive,
-		Timeout:    wait,
-		RetryEvery: containmentVerdictLockPoll,
-		Label:      path,
+		Mode:        filelock.Exclusive,
+		NonBlocking: wait <= 0,
+		Timeout:     max(wait, 0),
+		RetryEvery:  containmentVerdictLockPoll,
+		Label:       path,
 	})
 	if err != nil {
 		_ = f.Close()

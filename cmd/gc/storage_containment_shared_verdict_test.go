@@ -118,10 +118,11 @@ func concurrentOneShotChecks(t *testing.T, cityPath string, cfg *config.City, so
 			reports[i] = oneShotContainmentCheck(cityPath, cfg)
 		}()
 	}
+	deadline := time.After(hangBudget)
 	for n := 0; n < checks; n++ {
 		select {
 		case <-reached:
-		case <-time.After(time.Minute):
+		case <-deadline:
 			releaseHold()
 			wg.Wait()
 			t.Fatalf("only %d of %d concurrent one-shot checks reached the verdict lock; %d census(es) ran", n, checks, censuses.Load())
@@ -253,7 +254,7 @@ func TestSharedVerdictDistrustSendsTheCallerToTheFullCheck(t *testing.T) {
 		}},
 		{"the verdict's age past the lease's cap", func(t *testing.T, _ string, target infraBindingTarget) {
 			rewriteContainmentVerdict(t, target, func(v *containmentVerdictFile) {
-				v.Lease.FreshMS = (time.Hour).Milliseconds()
+				v.Lease.FreshMS = time.Hour.Milliseconds()
 				v.TakenAt = time.Now().Add(-containmentLeaseAcceptCap - time.Minute)
 			})
 		}},
