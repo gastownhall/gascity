@@ -1715,6 +1715,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   minutes. The bead cache no longer refreshes a store while a prime of that
   store is still running, or the other way round.
 
+- **The controller no longer repeats a live demand read that just failed.**
+  Every demand pass reads each work store live, its open work and its ready
+  set. A store that cannot answer those reads within the read budget, such as
+  a hosted HTTP bead store (Beads Cloud) under load, failed them after spending
+  the budget, and the next pass started them again, every patrol, which kept
+  the store's server busy for every other client. Now a live demand read that
+  fails, other than with a partial result, is skipped for that store for one
+  patrol interval (at least 2 seconds), twice as long after each further
+  consecutive failure, up to 5 minutes, and a successful read clears it. A pass
+  inside that window does what a pass does when the read fails: it counts the
+  store's cached rows where it has them and reports its demand partial, which
+  keeps sessions rather than draining them. The skip is logged once per window,
+  not once per assignee. The legacy demand pass and the v2 external-reads lane
+  both back off.
+
 - **gc sends no revision-fenced writes to a `bd connect` (http) scope through
   the bd CLI.** bd parses `--if-revision` on such a scope too, so gc treated the
   store as offering conditional writes. A Beads Cloud cell does not serve the

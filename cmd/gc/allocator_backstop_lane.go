@@ -48,8 +48,12 @@ import (
 // published wakes the lane, whose next pass publishes it. Only a source with
 // no result yet whose read has outlived its budget publishes
 // errSourceTimeout. A leg turns partial only when its result goes stale or
-// failed. The lane wakes the allocator when a publish changes content or
-// turns a stale source fresh.
+// failed. A demand leg's read that fails outright, or that the live-read
+// backoff skips (demand_live_backoff.go), leaves the leg's last good result in
+// place while that result is fresh, as a read in flight does, so the pass
+// serves the same rows either way, never past their freshness; the leg still
+// counts as failing for the steps (keepLastGood). The lane wakes the allocator
+// when a publish changes content or turns a stale source fresh.
 //
 // After publishing, the pass starts its due steps, each on its own goroutine
 // under a deadline, one run in flight per step, so a slow step never delays
@@ -152,11 +156,14 @@ type sourcePayload struct {
 // and ended, its error, and what it read, which a failed read keeps when the
 // reader returned rows with its error. InFlightSince, set only on a published
 // copy, is when the source's next read started, still running at publish.
+// FailedRead, on a demand leg's last good result kept in place of a newer
+// read that failed (keepLastGood), is that read's failure.
 type sourceResult struct {
 	StartedAt     time.Time
 	EndedAt       time.Time
 	InFlightSince time.Time
 	Err           error
+	FailedRead    error
 	sourcePayload
 }
 
@@ -259,7 +266,7 @@ func (r *externalReadsRecording) failing(kind sourceKind) bool {
 		return false
 	}
 	for key, s := range r.Sources {
-		if key.kind == kind && (s.Err != nil || s.Leg.RawOpenErr != nil || s.Leg.ReadyAllErr != nil) {
+		if key.kind == kind && (s.Err != nil || s.FailedRead != nil || s.Leg.RawOpenErr != nil || s.Leg.ReadyAllErr != nil) {
 			return true
 		}
 	}
@@ -422,6 +429,9 @@ type sourceRead struct {
 	started time.Time
 	// late: a pass has published without it, so its end wakes the lane.
 	late bool
+	// freshFor is how long a result stays fresh, as of the read's launch
+	// (keepLastGood): the interval may change while a read is in flight.
+	freshFor time.Duration
 }
 
 // newExternalReadsLane returns a lane paced at interval (the patrol) that
@@ -624,7 +634,7 @@ func (l *externalReadsLane) launch(sources []externalSource, started map[sourceK
 		if l.inFlight[s.key] != nil || started[s.key] {
 			continue
 		}
-		r := &sourceRead{started: l.now(), late: late}
+		r := &sourceRead{started: l.now(), late: late, freshFor: externalReadsFreshPatrols * l.interval}
 		l.inFlight[s.key] = r
 		started[s.key] = true
 		n++
@@ -641,7 +651,7 @@ func (l *externalReadsLane) readSource(s externalSource, r *sourceRead, ended ch
 	p, err := guardedRead(s.read)
 	res := sourceResult{StartedAt: r.started, EndedAt: l.now(), Err: err, sourcePayload: p}
 	l.mu.Lock()
-	l.results[s.key] = res
+	l.results[s.key] = l.keepLastGood(s.key, res, r.freshFor)
 	delete(l.inFlight, s.key)
 	late := r.late
 	l.late = l.late || late
@@ -650,6 +660,47 @@ func (l *externalReadsLane) readSource(s externalSource, r *sourceRead, ended ch
 	if late {
 		l.wake()
 	}
+}
+
+// keepLastGood is the result a source's ended read res stores. A demand leg's
+// read that failed outright, or that the live-read backoff skipped, stores the
+// leg's last good result instead while that result is fresh, marked with the
+// failure (FailedRead): a failure says nothing new about the leg's rows, so
+// the pass serves its last good rows, as it does while a read is in flight,
+// until they go stale on their own end time. A partial read answered, and
+// replaces it like a good read. Callers hold mu.
+func (l *externalReadsLane) keepLastGood(key sourceKey, res sourceResult, freshFor time.Duration) sourceResult {
+	failure := res.demandFailure()
+	if key.kind != sourceDemand || failure == nil {
+		return res
+	}
+	prev, ok := l.results[key]
+	if !ok || !prev.goodDemand() || res.EndedAt.Sub(prev.EndedAt) > freshFor {
+		return res
+	}
+	prev.FailedRead = failure
+	return prev
+}
+
+// demandFailure is a demand leg's result's outright failure: the source's own
+// error, or a leg read's error that is not a partial result; nil when every
+// read answered.
+func (s sourceResult) demandFailure() error {
+	if s.Err != nil {
+		return s.Err
+	}
+	for _, err := range []error{s.Leg.RawOpenErr, s.Leg.ReadyAllErr} {
+		if err != nil && !beads.IsPartialResult(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// goodDemand reports whether s is a demand leg's result whose every read
+// answered whole: the pass serves it as complete.
+func (s sourceResult) goodDemand() bool {
+	return s.Err == nil && s.Leg.RawOpenErr == nil && s.Leg.ReadyAllErr == nil && s.Leg.ReadyGateErr == nil
 }
 
 // collect returns what a pass publishes for sources: each one's latest ended
@@ -740,7 +791,10 @@ func (l *externalReadsLane) sources(env externalReadsEnv) []externalSource {
 		out = append(out, externalSource{key: key, budget: l.sourceDeadline, read: read})
 	}
 	demandLegs := externalReadLegs(env, l.stderr)
-	reads := legacyDemandReads{}
+	// Legacy's reads, whose live ones skip a leg that just failed them, as
+	// legacy's tick does (demand_live_backoff.go): the skip is recorded as the
+	// leg's failed read, which the pass serves as it serves the failure.
+	reads := legacyDemandReads{backoff: demandLiveBackoffFor(env.CityPath), patrol: l.interval}
 	gateLegs := crossStoreGateLegs(env.CityPath, env.Cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths)
 	var gate *readywork.LegGate
 	if gateLegs != nil {
